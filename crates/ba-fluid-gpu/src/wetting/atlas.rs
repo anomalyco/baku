@@ -332,7 +332,11 @@ pub(super) fn automatic(
         .estimate_vram_bytes()
         .saturating_add(other_bytes)
         .saturating_add((count * size_of::<GpuChart>()) as u64);
-    let budget = domain.memory_budget.max_vram_bytes;
+    let budget = if domain.memory_budget.is_auto() {
+        u64::MAX
+    } else {
+        domain.memory_budget.max_vram_bytes
+    };
     let triangles = |meshes: &[Chart]| {
         meshes
             .iter()

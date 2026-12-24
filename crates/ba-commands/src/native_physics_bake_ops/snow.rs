@@ -706,7 +706,7 @@ fn load_sequence_frame(
     upload_snow_mesh(ctx.engine, &object, &snow.mesh, &mat)?;
     let elapsed = started.elapsed();
     let attributes = attribute_names(ctx.engine, &object)?;
-    let carried: Vec<&str> = ["snow_state", "snow_stain", "custom_normal"]
+    let carried: Vec<&str> = ["snow_state", "snow_stain", "snow_glaze", "custom_normal"]
         .into_iter()
         .filter(|name| attributes.iter().any(|found| found == name))
         .collect();
@@ -876,6 +876,18 @@ fn upload_snow_mesh(
                     MeshAttributeValues::Floats(mesh.stain.as_flattened()),
                 )
                 .map_err(|error| scene::shim("setting snow_stain", error))?;
+        }
+        if mesh.glaze.len() == vertex_count {
+            let glaze_rgba: Vec<[f32; 4]> = mesh.glaze.iter().map(|&g| [g, g, g, g]).collect();
+            engine
+                .mesh_attribute_set(
+                    object,
+                    "snow_glaze",
+                    MeshAttributeDomain::Point,
+                    MeshAttributeType::FloatColor,
+                    MeshAttributeValues::Floats(glaze_rgba.as_flattened()),
+                )
+                .map_err(|error| scene::shim("setting snow_glaze", error))?;
         }
         if mesh.normals.len() == vertex_count {
             engine
@@ -1792,6 +1804,7 @@ mod tests {
             ],
             velocities: vec![[0.0; 3]; 3],
             stain: Vec::new(),
+            glaze: Vec::new(),
         };
         for frame in [1, 2] {
             cache::write_frame(

@@ -1177,20 +1177,108 @@ impl MeshingConfig {
     }
 }
 
+/// Sentinel `max_vram_bytes` value requesting automatic sizing from the GPU
+/// adapter's actual device-local VRAM (no arbitrary 4 GiB cap). `0` is also
+/// accepted as auto.
+pub const AUTO_VRAM_BYTES: u64 = u64::MAX;
+
+/// Computes the smallest uniform cell size (in metres) for which a dense grid
+/// over `[domain_min, domain_max]` with `bytes_per_cell` fits inside
+/// `limit_bytes` (optionally staggered `(nx+1)*(ny+1)*(nz+1)`).
+#[must_use]
+pub fn min_cell_size_for_binding(
+    domain_min: [f32; 3],
+    domain_max: [f32; 3],
+    bytes_per_cell: u64,
+    limit_bytes: u64,
+    staggered: bool,
+) -> f64 {
+    let lx = f64::from((domain_max[0] - domain_min[0]).max(1e-4));
+    let ly = f64::from((domain_max[1] - domain_min[1]).max(1e-4));
+    let lz = f64::from((domain_max[2] - domain_min[2]).max(1e-4));
+    let max_cells = (limit_bytes / bytes_per_cell.max(1)).max(1);
+    let pad = u128::from(staggered);
+    let fits = |dx: f64| -> bool {
+        if !dx.is_finite() || dx <= 0.0 {
+            return false;
+        }
+        let nx = (lx / dx).ceil().max(1.0) as u128 + pad;
+        let ny = (ly / dx).ceil().max(1.0) as u128 + pad;
+        let nz = (lz / dx).ceil().max(1.0) as u128 + pad;
+        nx.saturating_mul(ny).saturating_mul(nz) <= u128::from(max_cells)
+    };
+    let mut lo = ((lx * ly * lz) / max_cells as f64).cbrt() * 0.9;
+    let mut hi = lo.max(1e-4) * 1.25;
+    while !fits(hi) && hi < 1e6 {
+        lo = hi;
+        hi *= 1.5;
+    }
+    for _ in 0..48 {
+        let mid = 0.5 * (lo + hi);
+        if fits(mid) {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    hi
+}
+
+/// Formats an actionable smallest-cell-size hint for a grid buffer limit error.
+#[must_use]
+pub fn format_min_cell_hint(
+    domain_min: [f32; 3],
+    domain_max: [f32; 3],
+    bytes_per_cell: u64,
+    limit_bytes: u64,
+    staggered: bool,
+) -> String {
+    let dx = min_cell_size_for_binding(domain_min, domain_max, bytes_per_cell, limit_bytes, staggered);
+    let grid: [u32; 3] = std::array::from_fn(|a| {
+        let len = f64::from((domain_max[a] - domain_min[a]).max(1e-4));
+        (len / dx).floor().max(f64::from(MIN_GRID_RES)) as u32
+    });
+    format!(
+        "smallest uniform cell size that fits these bounds is {:.4} m ({:.2} cm, ~grid {grid:?})",
+        dx,
+        dx * 100.0
+    )
+}
+
 /// VRAM budget and sparse brick pool guardrails.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct MemoryBudgetConfig {
-    /// Hard VRAM budget in bytes (default 4 GiB).
+    /// Hard VRAM budget in bytes. Defaults to [`AUTO_VRAM_BYTES`] (auto-derived
+    /// from the GPU adapter's actual device-local VRAM; `0` also selects auto).
+    /// Set an explicit value `>= 16 MiB` to enforce a custom cap.
     pub max_vram_bytes: u64,
     /// Optional explicit cap on sparse active 8^3 bricks (0 = auto-derived from grid size & VRAM budget).
     pub max_sparse_bricks: u32,
 }
 
+impl MemoryBudgetConfig {
+    /// Returns `true` when the VRAM budget should be derived from the live GPU adapter.
+    #[must_use]
+    pub const fn is_auto(self) -> bool {
+        self.max_vram_bytes == 0 || self.max_vram_bytes == AUTO_VRAM_BYTES
+    }
+
+    /// Resolves this budget against an acquired GPU adapter's limits and VRAM.
+    #[must_use]
+    pub fn resolve(self, summary: &crate::gpu_context::GpuAdapterSummary) -> u64 {
+        if self.is_auto() {
+            summary.default_vram_budget_bytes()
+        } else {
+            self.max_vram_bytes
+        }
+    }
+}
+
 impl Default for MemoryBudgetConfig {
     fn default() -> Self {
         Self {
-            max_vram_bytes: 4 * 1024 * 1024 * 1024,
+            max_vram_bytes: AUTO_VRAM_BYTES,
             max_sparse_bricks: 0,
         }
     }
@@ -1431,6 +1519,9 @@ impl DomainConfig {
                 },
             });
         }
+        if self.memory_budget.is_auto() {
+            return None;
+        }
         let bytes = self.bytes_at(2);
         let limit = self.memory_budget.max_vram_bytes;
         (bytes > limit && self.bytes_at(1) < bytes)
@@ -1585,9 +1676,9 @@ impl DomainConfig {
                 "max_substeps must be <= 64".into(),
             ));
         }
-        if self.memory_budget.max_vram_bytes < 16 * 1024 * 1024 {
+        if !self.memory_budget.is_auto() && self.memory_budget.max_vram_bytes < 16 * 1024 * 1024 {
             return Err(FluidError::InvalidConfig(
-                "memory_budget.max_vram_bytes must be >= 16 MiB".into(),
+                "memory_budget.max_vram_bytes must be 0 (auto) or >= 16 MiB".into(),
             ));
         }
         if let Some(box_) = self.dry_witness
@@ -1611,13 +1702,27 @@ impl DomainConfig {
         self.gas.validate()?;
         self.meshing.validate()?;
 
-        let est = self.estimate_vram_bytes();
-        if est > self.memory_budget.max_vram_bytes {
-            return Err(FluidError::MemoryBudgetExceeded {
-                requested_bytes: est,
-                budget_bytes: self.memory_budget.max_vram_bytes,
-                context: format!("domain {:?} mode {:?}", self.resolution, self.mode),
-            });
+        if !self.memory_budget.is_auto() {
+            let est = self.estimate_vram_bytes();
+            if est > self.memory_budget.max_vram_bytes {
+                let bpc = match self.mode {
+                    SolverMode::Liquid => LIQUID_GRID_BYTES_PER_CELL,
+                    SolverMode::Gas => GAS_GRID_BYTES_PER_CELL,
+                    SolverMode::Coupled => LIQUID_GRID_BYTES_PER_CELL + GAS_GRID_BYTES_PER_CELL,
+                };
+                let hint = format_min_cell_hint(
+                    self.domain_min,
+                    self.domain_max,
+                    bpc,
+                    self.memory_budget.max_vram_bytes,
+                    false,
+                );
+                return Err(FluidError::MemoryBudgetExceeded {
+                    requested_bytes: est,
+                    budget_bytes: self.memory_budget.max_vram_bytes,
+                    context: format!("domain {:?} mode {:?}; {hint}", self.resolution, self.mode),
+                });
+            }
         }
         Ok(())
     }

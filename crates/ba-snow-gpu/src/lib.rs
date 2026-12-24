@@ -24,8 +24,8 @@ mod wind;
 pub use air::{PowderConfig, SnowfallConfig, WindConfig};
 pub use config::{SnowCollider, SnowConfig, SnowMaterial};
 pub use coupling::{
-    AUTO_LIQUID_TEMP_C, CoupledStepper, SnowLiquidCoupling, derive_liquid_temp_c,
-    derive_stain_color, overlap_bounds,
+    AUTO_LIQUID_TEMP_C, CoupledStepper, CouplingStats, SnowLiquidCoupling, derive_liquid_temp_c,
+    derive_specific_heat, derive_stain_color, overlap_bounds,
 };
 pub use error::{SnowError, SnowResult};
 pub use session::{Cover, SnowSceneConfig, SnowSession, Surface, Volume, VolumeShape};

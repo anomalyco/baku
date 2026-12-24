@@ -693,8 +693,9 @@ impl GpuGasSolver {
     ///   pipeline's storage-buffer count (downlevel devices).
     /// * [`FluidError::GpuExecution`] when a shader or pipeline is rejected by
     ///   the device.
-    pub fn new(ctx: Arc<GpuContext>, domain: DomainConfig) -> FluidResult<Self> {
+    pub fn new(ctx: Arc<GpuContext>, mut domain: DomainConfig) -> FluidResult<Self> {
         domain.validate()?;
+        domain.memory_budget.max_vram_bytes = domain.memory_budget.resolve(&ctx.summary);
         if matches!(domain.mode, SolverMode::Liquid) {
             return Err(FluidError::InvalidConfig(
                 "gas solver requires SolverMode::Gas or SolverMode::Coupled".to_string(),
@@ -758,14 +759,28 @@ impl GpuGasSolver {
         // One `vec4<f32>` field must fit inside a single storage-buffer binding.
         let cell_vec4_bytes = cells_u64 * 16;
         if cell_vec4_bytes > limits.max_storage_buffer_binding_size {
+            let hint = crate::config::format_min_cell_hint(
+                domain.domain_min,
+                domain.domain_max,
+                16,
+                limits.max_storage_buffer_binding_size,
+                false,
+            );
             return Err(FluidError::InvalidConfig(format!(
-                "a {cell_vec4_bytes}-byte gas field exceeds the adapter's {}-byte storage-buffer binding limit",
+                "a {cell_vec4_bytes}-byte gas field exceeds the adapter's {}-byte max_storage_buffer_binding_size; {hint}",
                 limits.max_storage_buffer_binding_size
             )));
         }
         if cell_vec4_bytes > limits.max_buffer_size {
+            let hint = crate::config::format_min_cell_hint(
+                domain.domain_min,
+                domain.domain_max,
+                16,
+                limits.max_buffer_size,
+                false,
+            );
             return Err(FluidError::InvalidConfig(format!(
-                "a {cell_vec4_bytes}-byte gas field exceeds the adapter's {}-byte buffer limit",
+                "a {cell_vec4_bytes}-byte gas field exceeds the adapter's {}-byte max_buffer_size; {hint}",
                 limits.max_buffer_size
             )));
         }

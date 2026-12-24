@@ -18,11 +18,12 @@ impl DomainConfig {
         let fixed = self.surface_fixed_bytes();
         // Leave an eighth of the free space for scene-dependent resources
         // (e.g. automatic wetting charts, sized after domain preflight).
-        let free = self
-            .memory_budget
-            .max_vram_bytes
-            .saturating_sub(other)
-            .saturating_sub(fixed);
+        let cap_bytes = if self.memory_budget.is_auto() {
+            u64::MAX
+        } else {
+            self.memory_budget.max_vram_bytes
+        };
+        let free = cap_bytes.saturating_sub(other).saturating_sub(fixed);
         let pages = ((free - free / 8) / PAGE_BYTES)
             .min(self.virtual_pages())
             .min(self.binding_pages(u64::MAX))
@@ -80,7 +81,11 @@ impl DomainConfig {
         }
         let peak = fixed + pages * PAGE_BYTES;
         let requested_bytes = other.saturating_add(peak);
-        let budget_bytes = self.memory_budget.max_vram_bytes;
+        let budget_bytes = if self.memory_budget.is_auto() {
+            u64::MAX
+        } else {
+            self.memory_budget.max_vram_bytes
+        };
         if requested_bytes > budget_bytes {
             return Err(FluidError::MemoryBudgetExceeded {
                 requested_bytes,

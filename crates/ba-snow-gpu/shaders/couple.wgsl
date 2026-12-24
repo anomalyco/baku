@@ -1,47 +1,146 @@
-// Two-way GPU coupling kernels between ba-fluid-gpu (liquid) and ba-snow-gpu (snow),
-// including physical thermal phase-change melting (latent heat of fusion 334 kJ/kg),
-// liquid cooling downslope, porous slush sinking, and localized capillary staining.
-// Zero CPU round-trips; only compiled and dispatched when coupling is enabled.
+// Physically based two-way GPU coupling between ba-fluid-gpu (FLIP/APIC liquid)
+// and ba-snow-gpu (Hencky-strain MPM porous snow) at ANY temperature:
+//   - Porous infiltration via Calonne et al. (2012) permeability + Vogel/Arrhenius
+//     temperature-dependent viscosity + van Genuchten-Mualem (Yamaguchi 2012)
+//     capillary suction (unsaturated snow is PERMEABLE, never a solid wall!).
+//   - Conservative, zero-atomic, flux-limited 3D finite-volume Darcy-Richards
+//     percolation and capillary wicking of pore-liquid mass, enthalpy, and dye.
+//   - Unconditionally stable Stefan enthalpy phase change (L_f = 334 kJ/kg):
+//     melting (ice -> 0 C meltwater, diluting dye) and refreezing (pore liquid
+//     -> refrozen ice glaze crust, closing porosity & sealing infiltration).
+//   - Saturation- and cavity-driven exfiltration into inactive FLIP particle
+//     slots at the exact pore-liquid temperature (0 CPU round-trips/substep).
+//   - Only compiled and dispatched when coupling is enabled (0% overhead off).
 
 struct CoupleParams {
-  liq_dims: vec4<u32>,     // lnx, lny, lnz, has_liquid | (has_impact<<1) | (has_temp<<2)
+  liq_dims: vec4<u32>,     // lnx, lny, lnz, flags: 1=has_liq, 2=has_impact, 4=has_pore, 8=has_infil
   liq_min_dx: vec4<f32>,   // lmin_x, lmin_y, lmin_z, ldx
   liq_max_rho: vec4<f32>,  // lmax_x, lmax_y, lmax_z, liq_rest_density
   overlap_min: vec4<u32>,  // lo_x, lo_y, lo_z, snow_particle_count
-  overlap_size: vec4<u32>, // ox, oy, oz, snow_full_blocks
+  overlap_size: vec4<u32>, // ox, oy, oz, liq_particle_count
   rates: vec4<f32>,        // momentum_transfer, wet_rate, melt_rate, porosity_drag
   stain_cfg: vec4<f32>,    // stain_r, stain_g, stain_b, stain_absorption
   extra: vec4<f32>,        // stain_wicking, solid_threshold, step_dt, frame_dt
-  thermal: vec4<f32>,      // liquid_temp_c, snow_temp_c, thermal_conductance, energy_ratio
+  thermal: vec4<f32>,      // liquid_temp_c, snow_temp_c, thermal_conductance, c_liq_j_per_kg_k
+  phys: vec4<f32>,         // mass_unit_kg, inv_mass_unit, mu_ratio_vs_water, dye_strength
+  sub: vec4<f32>,          // darcy_dt, stefan_dt, snow_ref_density, rest_pmass_kg
+};
+
+struct LiqParticle {
+  pos_mass: vec4<f32>,
+  vel_vol: vec4<f32>,
+  c0_wet: vec4<f32>,
+  c1_age: vec4<f32>,
+  c2_flags: vec4<f32>,
 };
 
 const COUPLE_SDF_FAR: f32 = 1e6;
+const RHO_ICE: f32 = 917.0;
+const GRAV: f32 = 9.80665;
+const L_FUSION: f32 = 334000.0; // J/kg
+const C_ICE: f32 = 2100.0;      // J/(kg*K)
+const S_SAT: f32 = 0.92;        // Yamaguchi (2012) max saturation (~8% trapped air)
+const S_RES: f32 = 0.09;        // Irreducible pendular residual saturation
+const PHI_CRIT: f32 = 0.03;     // 3D void percolation threshold
+const VG_M: f32 = 0.82;         // van Genuchten m for snow (n ~ 5.5)
+const TEMP_SHIFT: u32 = 23u;
+const TEMP_MASK: u32 = 0x1ffu;
 
-fn pack_stain_zw(rgb: vec3<f32>, melt: f32) -> vec2<f32> {
+// Per-snow-particle WetStain (16 bytes, packed 8 x unorm16):
+//   .x = (S_w, glaze_norm)
+//   .y = (stain_amt, reserved)
+//   .z = (stain_r, stain_g)
+//   .w = (stain_b, melt_progress)
+fn pack_ws(s_w: f32, glaze: f32, stain_amt: f32, rgb: vec3<f32>, melt: f32) -> vec4<f32> {
   let c = clamp(rgb, vec3(0.0), vec3(1.0));
-  let m = clamp(melt, 0.0, 1.0);
-  return vec2(
+  return vec4<f32>(
+    bitcast<f32>(pack2x16unorm(vec2(clamp(s_w, 0.0, 1.0), clamp(glaze, 0.0, 1.0)))),
+    bitcast<f32>(pack2x16unorm(vec2(clamp(stain_amt, 0.0, 1.0), 0.0))),
     bitcast<f32>(pack2x16unorm(vec2(c.x, c.y))),
-    bitcast<f32>(pack2x16unorm(vec2(c.z, m))),
+    bitcast<f32>(pack2x16unorm(vec2(c.z, clamp(melt, 0.0, 1.0)))),
   );
 }
 
-fn unpack_stain_rgb(ws: vec4<f32>) -> vec3<f32> {
+fn unpack_ws_wg(ws: vec4<f32>) -> vec2<f32> {
+  return unpack2x16unorm(bitcast<u32>(ws.x));
+}
+fn unpack_ws_stain_amt(ws: vec4<f32>) -> f32 {
+  return unpack2x16unorm(bitcast<u32>(ws.y)).x;
+}
+fn unpack_ws_rgb(ws: vec4<f32>) -> vec3<f32> {
   let rg = unpack2x16unorm(bitcast<u32>(ws.z));
   let bm = unpack2x16unorm(bitcast<u32>(ws.w));
   return vec3(rg.x, rg.y, bm.x);
 }
-
-fn unpack_melt(ws: vec4<f32>) -> f32 {
+fn unpack_ws_melt(ws: vec4<f32>) -> f32 {
   return unpack2x16unorm(bitcast<u32>(ws.w)).y;
 }
 
-fn pack_snow_wall_material(porosity_drag: f32, slush_frac: f32) -> f32 {
-  // Matches ba-fluid-gpu collider_sdf.wgsl wall material ABI:
-  // bit 0: has_wall, bit 1: sticky, bit 2: adh override, bit 3: fric override
-  // bits 4..16: adh * 20, bits 17..29: fric * 100
-  let adh = clamp(4.0 + 0.20 * porosity_drag + 6.0 * slush_frac, 0.0, 45.0);
-  let fric = clamp(0.50 + 0.04 * porosity_drag + 0.65 * slush_frac, 0.2, 2.5);
+// Per-overlap-cell dye (8 bytes): .x = f32 m_dye_kg, .y = pack4x8unorm(sqrt(rgb), 0)
+// sqrt encoding preserves high precision for dark linear pigments like blood G/B ~ 0.01.
+fn pack_dye(m_dye: f32, rgb: vec3<f32>) -> vec2<u32> {
+  let c = sqrt(clamp(rgb, vec3(0.0), vec3(1.0)));
+  return vec2<u32>(bitcast<u32>(max(m_dye, 0.0)), pack4x8unorm(vec4(c, 0.0)));
+}
+fn unpack_dye_mass(d: vec2<u32>) -> f32 {
+  return max(bitcast<f32>(d.x), 0.0);
+}
+fn unpack_dye_rgb(d: vec2<u32>) -> vec3<f32> {
+  let c = unpack4x8unorm(d.y).xyz;
+  return c * c;
+}
+
+fn decode_liq_temp(flags: u32, src_temp_c: f32) -> f32 {
+  let q = (flags >> TEMP_SHIFT) & TEMP_MASK;
+  if (q == 0u) { return src_temp_c; }
+  return -60.0 + (f32(q - 1u) / 510.0) * 180.0;
+}
+fn encode_liq_temp(flags: u32, t_c: f32) -> u32 {
+  let q = 1u + u32(clamp(round((t_c + 60.0) * (510.0 / 180.0)), 0.0, 510.0));
+  return (flags & ~(TEMP_MASK << TEMP_SHIFT)) | ((q & TEMP_MASK) << TEMP_SHIFT);
+}
+
+// Vogel dynamic viscosity for water (Pa*s), scaled by preset viscosity ratio.
+fn liquid_viscosity(t_c: f32, mu_ratio: f32) -> f32 {
+  let tc = clamp(t_c, -20.0, 100.0);
+  let mu_w = 2.414e-5 * pow(10.0, 247.8 / (tc + 133.15));
+  return clamp(mu_w * max(mu_ratio, 0.25), 1.5e-4, 5.0);
+}
+
+// Calonne et al. (2012) intrinsic permeability with glaze percolation cutoff.
+fn snow_ksat(rho_s: f32, phi_ice: f32, phi_glaze: f32, s_w: f32, t_c: f32, rho_l: f32, mu_ratio: f32) -> f32 {
+  let phi_dry = max(0.0, 1.0 - phi_ice);
+  let phi_eff = max(0.0, phi_dry - phi_glaze);
+  if (phi_eff <= PHI_CRIT || phi_dry <= PHI_CRIT + 1e-4) {
+    return 0.0;
+  }
+  // Wet-snow metamorphism coarsens optical grain diameter from ~0.48 mm to ~1.15 mm.
+  let d_g = mix(0.00048, 0.00115, clamp(s_w, 0.0, 1.0));
+  let k_dry = 0.75 * d_g * d_g * exp(-0.013 * clamp(rho_s, 50.0, 900.0));
+  let perc = pow(clamp((phi_eff - PHI_CRIT) / (phi_dry - PHI_CRIT), 0.0, 1.0), 4.2);
+  // Thin refrozen glaze seals pore throats rapidly in cold snow.
+  let throat_open = 1.0 - smoothstep(0.035, 0.16, phi_glaze);
+  let k_eff = k_dry * perc * throat_open;
+  let mu = liquid_viscosity(t_c, mu_ratio);
+  return k_eff * rho_l * GRAV / mu;
+}
+
+fn cell_pore_capacity(m_ice: f32, snow_occ: f32, m_glaze: f32, v_c: f32, rho_l: f32) -> f32 {
+  if (snow_occ < 0.05) {
+    return rho_l * v_c;
+  }
+  let phi_ice = clamp(m_ice / (RHO_ICE * v_c), 0.0, 0.99);
+  let phi_glaze = clamp(m_glaze / (RHO_ICE * v_c), 0.0, 1.0 - phi_ice);
+  let phi_eff = max(0.0, 1.0 - phi_ice - phi_glaze);
+  return rho_l * v_c * phi_eff * S_SAT;
+}
+
+fn pack_snow_wall_material(porosity_drag: f32, glaze_block: f32) -> f32 {
+  // Matches ba-fluid-gpu collider_sdf.wgsl wall material ABI.
+  // Refrozen ice glaze is slick (low friction/adhesion) so liquid skates over it;
+  // saturated slush has moderate wet friction.
+  let adh = mix(clamp(2.5 + 0.12 * porosity_drag, 0.0, 18.0), 0.4, glaze_block);
+  let fric = mix(clamp(0.45 + 0.025 * porosity_drag, 0.15, 1.4), 0.06, glaze_block);
   var bits: u32 = 1u | 2u | 4u | 8u;
   let qa = u32(clamp(round(adh * 20.0), 0.0, 8191.0));
   let qf = u32(clamp(round(fric * 100.0), 0.0, 8191.0));
@@ -49,8 +148,18 @@ fn pack_snow_wall_material(porosity_drag: f32, slush_frac: f32) -> f32 {
   return bitcast<f32>(bits);
 }
 
+fn hash_u32(x_in: u32) -> u32 {
+  var x = x_in;
+  x ^= x >> 16u;
+  x *= 0x7feb352du;
+  x ^= x >> 15u;
+  x *= 0x846ca68bu;
+  x ^= x >> 16u;
+  return x;
+}
+
 // ============================================================================
-// 1. Reorder WetStain alongside layout.move_particles & full.move_particles
+// Bindings (each entry point binds only the subset it statically references)
 // ============================================================================
 @group(0) @binding(0) var<storage, read> wet_in: array<vec4<f32>>;
 @group(0) @binding(1) var<storage, read_write> wet_out: array<vec4<f32>>;
@@ -58,7 +167,59 @@ fn pack_snow_wall_material(porosity_drag: f32, slush_frac: f32) -> f32 {
 @group(0) @binding(3) var<storage, read> counters_buf: array<u32>;
 @group(0) @binding(4) var<storage, read> blocks_buf: array<Block>;
 @group(0) @binding(5) var<storage, read> bins_or_cells: array<u32>;
+@group(0) @binding(6) var<uniform> frame: Frame;
+@group(0) @binding(7) var<uniform> cparams: CoupleParams;
+@group(0) @binding(8) var<storage, read> s_place: array<vec4<u32>>;
+@group(0) @binding(9) var<storage, read> s_strain_b: array<vec4<f32>>;
+@group(0) @binding(10) var<storage, read> s_motion: array<vec4<f32>>;
+@group(0) @binding(11) var<storage, read> s_full_pages: array<u32>;
+@group(0) @binding(12) var<storage, read> s_cells: array<u32>;
+@group(0) @binding(13) var<storage, read_write> snow_cell: array<vec4<f32>>;
+@group(0) @binding(14) var<storage, read_write> dyn_sdf: array<vec4<f32>>;
+@group(0) @binding(15) var<storage, read_write> dyn_vel: array<vec4<f32>>;
+@group(0) @binding(16) var<storage, read_write> dyn_porosity: array<f32>;
+@group(0) @binding(17) var<storage, read> liq_vel: array<vec4<f32>>;
+@group(0) @binding(18) var<storage, read> liq_vel_prev: array<vec4<f32>>;
+@group(0) @binding(19) var<storage, read> full_keys_buf: array<u32>;
+@group(0) @binding(20) var<storage, read_write> stir_buf: array<atomic<u32>>;
+@group(0) @binding(21) var<storage, read_write> p_strain_a: array<vec4<f32>>;
+@group(0) @binding(22) var<storage, read_write> p_strain_b: array<vec4<f32>>;
+@group(0) @binding(23) var<storage, read> p_materials: array<Material>;
+@group(0) @binding(24) var<storage, read> g_keys: array<u32>;
+@group(0) @binding(25) var<storage, read_write> g_grid: array<vec4<f32>>;
+@group(0) @binding(26) var<storage, read> pore_in: array<vec4<f32>>;
+@group(0) @binding(27) var<storage, read_write> pore_out: array<vec4<f32>>;
+@group(0) @binding(28) var<storage, read> dye_in: array<vec2<u32>>;
+@group(0) @binding(29) var<storage, read_write> dye_out: array<vec2<u32>>;
+@group(0) @binding(30) var<storage, read_write> infil_cap: array<atomic<u32>>;
+@group(0) @binding(31) var<storage, read_write> infil_mass: array<atomic<u32>>;
+@group(0) @binding(32) var<storage, read_write> infil_heat: array<atomic<i32>>;
+@group(0) @binding(33) var<storage, read_write> melt_budget: array<atomic<u32>>;
+@group(0) @binding(34) var<storage, read_write> melt_actual: array<atomic<u32>>;
+@group(0) @binding(35) var<storage, read_write> liq_particles: array<LiqParticle>;
+@group(0) @binding(36) var<storage, read> liq_obs_sdf: array<vec4<f32>>;
+@group(0) @binding(37) var<storage, read_write> dead_slots: array<u32>;
+@group(0) @binding(38) var<storage, read_write> dead_meta: array<atomic<u32>>;
 
+// ============================================================================
+// 0. GPU-only initialization of persistent pore-space grid
+// ============================================================================
+@compute @workgroup_size(64)
+fn init_pore_grid(
+  @builtin(global_invocation_id) gid: vec3<u32>,
+  @builtin(num_workgroups) nwg: vec3<u32>,
+) {
+  let flat = gid.x + gid.y * (nwg.x * 64u);
+  if (flat >= arrayLength(&pore_out)) { return; }
+  let ts = cparams.thermal.y;
+  pore_out[flat] = vec4<f32>(0.0, ts, 0.0, ts);
+  dye_out[flat] = vec2<u32>(0u, 0u);
+  snow_cell[flat] = vec4<f32>(0.0);
+}
+
+// ============================================================================
+// 1. Reorder WetStain alongside layout.move_particles & full.move_particles
+// ============================================================================
 @compute @workgroup_size(256)
 fn move_wet_layout(
   @builtin(workgroup_id) wg: vec3<u32>,
@@ -85,24 +246,10 @@ fn move_wet_full(
 }
 
 // ============================================================================
-// 2. Snow -> Liquid: rasterize snow solid fraction (accounting for melted ice
-//    voids & wet porous slush!), velocity & porosity into liquid overlap grid,
-//    then derive smooth outward normal & signed distance so blood sinks INTO
-//    melted cavities instead of floating over a flat slab!
+// 2. Snow -> Liquid: rasterize exact cell ice mass, smooth occupancy,
+//    Calonne (2012) K_sat, atomic infiltration capacity, Darcy drag, and
+//    IMPERMEABLE-ONLY barrier fraction (saturated or glazed snow ONLY!).
 // ============================================================================
-@group(0) @binding(6) var<uniform> frame: Frame;
-@group(0) @binding(7) var<uniform> cparams: CoupleParams;
-@group(0) @binding(8) var<storage, read> s_place: array<vec4<u32>>;
-@group(0) @binding(9) var<storage, read> s_strain_b: array<vec4<f32>>;
-@group(0) @binding(10) var<storage, read> s_motion: array<vec4<f32>>;
-@group(0) @binding(11) var<storage, read> s_full_pages: array<u32>;
-@group(0) @binding(12) var<storage, read> s_cells: array<u32>;
-@group(0) @binding(13) var<storage, read_write> snow_frac: array<f32>;
-@group(0) @binding(14) var<storage, read_write> dyn_sdf: array<vec4<f32>>;
-@group(0) @binding(15) var<storage, read_write> dyn_vel: array<vec4<f32>>;
-@group(0) @binding(16) var<storage, read_write> dyn_porosity: array<f32>;
-@group(0) @binding(26) var<storage, read_write> liq_temp: array<f32>;
-
 @compute @workgroup_size(64)
 fn snow_to_liquid_splat(
   @builtin(global_invocation_id) gid: vec3<u32>,
@@ -121,26 +268,31 @@ fn snow_to_liquid_splat(
   let gx = cparams.overlap_min.x + lx;
   let gy = cparams.overlap_min.y + ly;
   let gz = cparams.overlap_min.z + lz;
-  let lnx = cparams.liq_dims.x;
-  let lny = cparams.liq_dims.y;
-  let lnz = cparams.liq_dims.z;
-  if (gx >= lnx || gy >= lny || gz >= lnz) { return; }
+  if (gx >= cparams.liq_dims.x || gy >= cparams.liq_dims.y || gz >= cparams.liq_dims.z) {
+    snow_cell[flat] = vec4<f32>(0.0);
+    dyn_vel[flat] = vec4<f32>(0.0);
+    dyn_porosity[flat] = 0.0;
+    atomicStore(&infil_cap[flat], 0u);
+    return;
+  }
 
-  let liq_idx = gx + gy * lnx + gz * lnx * lny;
   let ldx = cparams.liq_min_dx.w;
-  let p = cparams.liq_min_dx.xyz + (vec3<f32>(f32(gx), f32(gy), f32(gz)) + 0.5) * ldx;
+  let lmin = cparams.liq_min_dx.xyz;
+  let v_c = ldx * ldx * ldx;
+  let rho_l = cparams.liq_max_rho.w;
+  let p = lmin + (vec3<f32>(f32(gx), f32(gy), f32(gz)) + 0.5) * ldx;
+  let g_cell = vec3<i32>(i32(gx), i32(gy), i32(gz));
 
   let s_dx = frame.origin_dx.w;
   let sc = (p - frame.origin_dx.xyz) / s_dx;
   let max_sc = vec3<f32>(frame.pages.xyz * 4u) - 1.0;
 
-  var solid_w = 0.0;
-  var slush_w = 0.0;
-  var vel_sum = vec3(0.0);
-  var total_w = 0.0;
+  var m_ice = 0.0;
+  var occ_w = 0.0;
+  var vel_sum = vec3<f32>(0.0);
+  var full_w = 1.0;
+
   if (all(sc >= vec3(1.0)) && all(sc <= max_sc - 1.0)) {
-    // Tighter kernel (1.15x) so the liquid barrier sits right at the physical
-    // snow surface rather than hovering on an air cushion above it.
     let h = max(1.15 * ldx, 1.15 * s_dx);
     let inv_h2 = 1.0 / (h * h);
     let rad = clamp(i32(ceil(h / s_dx)), 1, 4);
@@ -149,6 +301,7 @@ fn snow_to_liquid_splat(
     let max_cell = vec3<i32>(pages * 4u) - 1;
     let lo = max(base - rad, vec3(0));
     let hi = min(base + rad, max_cell);
+    let ref_mass = frame.unit.w;
 
     for (var cz = lo.z; cz <= hi.z; cz++) {
       let bz = u32(cz) >> 2u;
@@ -168,55 +321,95 @@ fn snow_to_liquid_splat(
             let attr = bitcast<u32>(s_strain_b[n].w);
             if (attr == DEAD) { continue; }
             let xp = frame.origin_dx.xyz + (vec3<f32>(s_place[n].xyz) / FX) * s_dx;
+            let fill = fill_of(attr);
+            let pc = vec3<i32>(floor((xp - lmin) / ldx));
+            if (all(pc == g_cell)) {
+              let mat = p_materials[attr & 255u];
+              m_ice += mat.bond.z * ref_mass * fill;
+            }
             let d = p - xp;
             let r2 = dot(d, d);
             if (r2 >= h * h) { continue; }
             let s = 1.0 - r2 * inv_h2;
-            let k = s * s * s;
-            let fill = max(fill_of(attr), 0.05);
-            let ws = wet_in[n];
-            let melt_v = unpack_melt(ws);
-            let wet_v = ws.x;
-            // Melted / soaked slush loses rigid solid support so warm blood
-            // sinks INTO the melting pit and porous cavities!
-            let eff_solid = fill * (1.0 - 0.82 * melt_v) * (1.0 - 0.22 * wet_v);
-            let w_raw = k * fill;
-            solid_w += k * eff_solid;
-            slush_w += k * fill * max(wet_v, melt_v);
-            vel_sum += w_raw * s_motion[n].xyz;
-            total_w += w_raw;
+            let w = s * s * s * max(fill, 0.02);
+            occ_w += w;
+            vel_sum += w * s_motion[n].xyz;
           }
         }
       }
     }
     let ratio = h / s_dx;
-    let full_w = 5.106 * ratio * ratio * ratio;
-    let frac = clamp(solid_w / max(full_w, 1e-4), 0.0, 1.5);
-    let slush_frac = select(0.0, clamp(slush_w / max(total_w, 1e-5), 0.0, 1.0), total_w > 1e-5);
-    snow_frac[flat] = frac;
-    let avg_v = select(vec3(0.0), vel_sum / max(total_w, 1e-6), total_w > 1e-6);
-    let mat_packed = select(0.0, pack_snow_wall_material(cparams.rates.w, slush_frac), total_w > 0.01 * full_w);
-    dyn_vel[liq_idx] = vec4(avg_v, mat_packed);
-
-    // Porous drag peaks in loose snow fringes AND inside soaked/melting slush
-    // (where cooled liquid seeps slowly through porous ice grains!).
-    let thresh = clamp(cparams.extra.y, 0.08, 0.75);
-    let fringe = smoothstep(0.015, thresh, frac) * (1.0 - smoothstep(thresh, thresh * 1.6, frac));
-    let cooled = 1.0 - clamp(liq_temp[flat] / max(cparams.thermal.x, 1.0), 0.0, 1.0);
-    let slush_drag = slush_frac * (0.65 + 0.85 * cooled) * smoothstep(0.02, 0.25, total_w / max(full_w, 1e-4));
-    dyn_porosity[liq_idx] = clamp(max(fringe, slush_drag), 0.0, 1.5);
-  } else {
-    snow_frac[flat] = 0.0;
-    dyn_vel[liq_idx] = vec4(0.0);
-    dyn_porosity[liq_idx] = 0.0;
+    full_w = max(5.106 * ratio * ratio * ratio, 1e-4);
   }
+
+  let snow_occ = clamp(occ_w / full_w, 0.0, 1.5);
+  let ps = pore_in[flat];
+  let m_pore = max(ps.x, 0.0);
+  let m_glaze = max(ps.z, 0.0);
+
+  if (snow_occ < 0.04 && m_ice <= 0.0) {
+    snow_cell[flat] = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    dyn_vel[flat] = vec4<f32>(0.0);
+    dyn_porosity[flat] = 0.0;
+    atomicStore(&infil_cap[flat], 0u);
+    return;
+  }
+
+  let rho_s = max(m_ice / v_c, min(snow_occ, 1.0) * cparams.sub.z);
+  let phi_ice = clamp(rho_s / RHO_ICE, 0.0, 0.99);
+  let phi_glaze = clamp(m_glaze / (RHO_ICE * v_c), 0.0, 1.0 - phi_ice);
+  let phi_eff = max(0.0, 1.0 - phi_ice - phi_glaze);
+  let m_cap = cell_pore_capacity(m_ice, snow_occ, m_glaze, v_c, rho_l);
+  let s_w = select(0.0, clamp(m_pore / max(m_cap, 1e-12), 0.0, 1.0), m_cap > 1e-12);
+
+  let t_eval = select(cparams.thermal.x, 0.5 * (ps.y + cparams.thermal.x), m_pore > 1e-9);
+  let k_sat = snow_ksat(rho_s, phi_ice, phi_glaze, s_w, t_eval, rho_l, cparams.phys.z);
+
+  // Impermeable barrier ONLY when pores are saturated, sealed by refrozen ice
+  // glaze, compacted to near-solid ice, or infiltration is explicitly disabled
+  // (wet_rate == 0). Unsaturated porous snow stays completely open!
+  let sat_block = smoothstep(0.82, 0.96, s_w);
+  let glaze_block = smoothstep(0.035, 0.14, phi_glaze);
+  let ice_block = smoothstep(0.76, 0.92, phi_ice);
+  let block = select(max(max(sat_block, glaze_block), ice_block), 1.0, cparams.rates.y <= 0.0);
+  let barrier_frac = snow_occ * block;
+
+  snow_cell[flat] = vec4<f32>(m_ice, snow_occ, barrier_frac, k_sat);
+
+  let avg_v = select(vec3<f32>(0.0), vel_sum / max(occ_w, 1e-6), occ_w > 1e-6);
+  // Only emit sticky wall material on actual impermeable barrier cells so
+  // unsaturated snow never glues droplets to the surface.
+  let mat_packed = select(0.0, pack_snow_wall_material(cparams.rates.w, glaze_block), barrier_frac > 0.12);
+  dyn_vel[flat] = vec4<f32>(avg_v, mat_packed);
+
+  // Darcy-Forchheimer porous drag multiplier inside snowpack (stronger as
+  // saturation rises or porosity drops).
+  let occ_clamped = clamp(snow_occ, 0.0, 1.0);
+  let drag_mult = occ_clamped * (0.95 + 2.6 * s_w + 1.6 * (1.0 - phi_eff));
+  dyn_porosity[flat] = clamp(drag_mult, 0.0, 6.0);
+
+  // Per-frame infiltration mass capacity (kg -> fixed-point quanta).
+  // Driven by gravity + Yamaguchi (2012) capillary suction head into dry pores.
+  var cap_q = 0u;
+  if (cparams.rates.y > 0.0 && snow_occ >= 0.08 && phi_eff > PHI_CRIT && m_pore < m_cap && k_sat > 0.0) {
+    let m_avail = max(0.0, m_cap - m_pore);
+    let infil_scale = cparams.rates.y / 3.5;
+    let d_g = mix(0.00048, 0.00115, s_w);
+    let alpha_vg = clamp(4.4e6 * pow(max(rho_s / d_g, 1e4), -0.98), 8.0, 80.0);
+    let i_cap = clamp(1.0 / (alpha_vg * ldx), 0.5, 6.0) * (1.0 - s_w);
+    let q_in = k_sat * (1.0 + i_cap) * infil_scale;
+    let m_flux = rho_l * q_in * (ldx * ldx) * cparams.extra.w;
+    let m_grant = min(m_avail, m_flux);
+    cap_q = u32(clamp(round(m_grant * cparams.phys.y), 0.0, 2.0e9));
+  }
+  atomicStore(&infil_cap[flat], cap_q);
 }
 
-fn fetch_snow_frac(lx: i32, ly: i32, lz: i32, ox: u32, oy: u32, oz: u32) -> f32 {
+fn fetch_barrier(lx: i32, ly: i32, lz: i32, ox: u32, oy: u32, oz: u32) -> f32 {
   if (lx < 0 || ly < 0 || lz < 0 || lx >= i32(ox) || ly >= i32(oy) || lz >= i32(oz)) {
     return 0.0;
   }
-  return snow_frac[u32(lx) + u32(ly) * ox + u32(lz) * ox * oy];
+  return snow_cell[u32(lx) + u32(ly) * ox + u32(lz) * ox * oy].z;
 }
 
 @compute @workgroup_size(64)
@@ -234,71 +427,503 @@ fn snow_to_liquid_sdf(
   let lx = i32(flat % ox);
   let ly = i32((flat / ox) % oy);
   let lz = i32(flat / (ox * oy));
-  let gx = cparams.overlap_min.x + u32(lx);
-  let gy = cparams.overlap_min.y + u32(ly);
-  let gz = cparams.overlap_min.z + u32(lz);
-  let lnx = cparams.liq_dims.x;
-  let lny = cparams.liq_dims.y;
-  let lnz = cparams.liq_dims.z;
-  if (gx >= lnx || gy >= lny || gz >= lnz) { return; }
 
-  let liq_idx = gx + gy * lnx + gz * lnx * lny;
-  let thresh = clamp(cparams.extra.y, 0.08, 0.75);
-  let f_raw = snow_frac[flat];
-  let fx_p = fetch_snow_frac(lx + 1, ly, lz, ox, oy, oz);
-  let fx_m = fetch_snow_frac(lx - 1, ly, lz, ox, oy, oz);
-  let fy_p = fetch_snow_frac(lx, ly + 1, lz, ox, oy, oz);
-  let fy_m = fetch_snow_frac(lx, ly - 1, lz, ox, oy, oz);
-  let fz_p = fetch_snow_frac(lx, ly, lz + 1, ox, oy, oz);
-  let fz_m = fetch_snow_frac(lx, ly, lz - 1, ox, oy, oz);
-  let max_nb = max(max(max(fx_p, fx_m), max(fy_p, fy_m)), max(fz_p, fz_m));
-
-  if (f_raw < 0.005 && max_nb < 0.05) {
-    dyn_sdf[liq_idx] = vec4(0.0, 0.0, 1.0, COUPLE_SDF_FAR);
+  let f_raw = snow_cell[flat].z;
+  let max_nb = max(
+    max(fetch_barrier(lx + 1, ly, lz, ox, oy, oz), fetch_barrier(lx - 1, ly, lz, ox, oy, oz)),
+    max(
+      max(fetch_barrier(lx, ly + 1, lz, ox, oy, oz), fetch_barrier(lx, ly - 1, lz, ox, oy, oz)),
+      max(fetch_barrier(lx, ly, lz + 1, ox, oy, oz), fetch_barrier(lx, ly, lz - 1, ox, oy, oz)),
+    ),
+  );
+  if (f_raw < 0.01 && max_nb < 0.06) {
+    dyn_sdf[flat] = vec4<f32>(0.0, 0.0, 1.0, COUPLE_SDF_FAR);
     return;
   }
 
-  // Smooth 3x3x3 Gaussian filter eliminates voxel stair-stepping on sloped snowpacks
-  // while preserving crisp melted cavities and steep pit walls.
   var f_smooth = 0.0;
-  var g_acc = vec3(0.0);
+  var g_acc = vec3<f32>(0.0);
   for (var dz = -1; dz <= 1; dz++) {
     let wz = select(1.0, 2.0, dz == 0);
     for (var dy = -1; dy <= 1; dy++) {
       let wy = select(1.0, 2.0, dy == 0);
       for (var dx_i = -1; dx_i <= 1; dx_i++) {
         let wx = select(1.0, 2.0, dx_i == 0);
-        let fv = fetch_snow_frac(lx + dx_i, ly + dy, lz + dz, ox, oy, oz);
-        let w = wx * wy * wz;
-        f_smooth += w * fv;
-        g_acc += vec3(f32(dx_i) * wy * wz, f32(dy) * wx * wz, f32(dz) * wx * wy) * fv;
+        let fv = fetch_barrier(lx + dx_i, ly + dy, lz + dz, ox, oy, oz);
+        f_smooth += wx * wy * wz * fv;
+        g_acc += vec3<f32>(f32(dx_i) * wy * wz, f32(dy) * wx * wz, f32(dz) * wx * wy) * fv;
       }
     }
   }
   let f0 = f_smooth / 64.0;
   let grad = g_acc / 32.0;
   let glen = length(grad);
-  let normal = select(vec3(0.0, 0.0, 1.0), -grad / max(glen, 1e-6), glen > 1e-4);
+  let normal = select(vec3<f32>(0.0, 0.0, 1.0), -grad / max(glen, 1e-6), glen > 1e-4);
+  let thresh = clamp(cparams.extra.y, 0.08, 0.75);
   let slope = max(glen, 0.28);
-  // Slight inward seating bias (0.20*ldx) in porous snow so blood meshes nest
-  // cleanly inside the granular snow/slush pits instead of hovering above!
-  let d_cells = clamp((thresh - f0) / slope + 0.20, -2.5, 2.5);
-  let phi = d_cells * cparams.liq_min_dx.w;
-  dyn_sdf[liq_idx] = vec4(normal, phi);
+  // Inward seating bias (+0.28*ldx) seats pooled liquid cleanly inside saturated
+  // cavities with zero floating air gap above the snow mesh.
+  let d_cells = clamp((thresh - f0) / slope + 0.28, -2.5, 2.5);
+  dyn_sdf[flat] = vec4<f32>(normal, d_cells * cparams.liq_min_dx.w);
 }
 
 // ============================================================================
-// Liquid sampling helpers (zero-copy direct read of ba-fluid-gpu MAC grid)
+// 3. Free-surface liquid convective heat exchange (for ponded / flowing liquid
+//    still alive on top of saturated or glazed snow). Updates per-particle
+//    9-bit temperature in c2_flags.w and deposits exact heat into infil_heat.
 // ============================================================================
-@group(0) @binding(17) var<storage, read> liq_vel: array<vec4<f32>>;
-@group(0) @binding(18) var<storage, read> liq_vel_prev: array<vec4<f32>>;
+@compute @workgroup_size(128)
+fn cool_free_liquid_particles(
+  @builtin(global_invocation_id) gid: vec3<u32>,
+  @builtin(num_workgroups) nwg: vec3<u32>,
+) {
+  let pid = gid.x + gid.y * (nwg.x * 128u);
+  let count = min(cparams.overlap_size.w, arrayLength(&liq_particles));
+  if (pid >= count) { return; }
+  let cond = cparams.thermal.z;
+  if (cond <= 0.0) { return; }
 
+  let p = liq_particles[pid];
+  let flags = bitcast<u32>(p.c2_flags.w);
+  if ((flags & 1u) == 0u || !(p.pos_mass.w > 0.0)) { return; }
+
+  let ldx = cparams.liq_min_dx.w;
+  let g = (p.pos_mass.xyz - cparams.liq_min_dx.xyz) / ldx;
+  if (any(g != g)) { return; }
+  let lc = vec3<i32>(floor(g)) - vec3<i32>(cparams.overlap_min.xyz);
+  let sz = vec3<i32>(cparams.overlap_size.xyz);
+  if (any(lc < vec3<i32>(0)) || any(lc >= sz)) { return; }
+
+  let ox = cparams.overlap_size.x;
+  let slice = ox * cparams.overlap_size.y;
+  var dst_idx = u32(lc.x) + u32(lc.y) * ox + u32(lc.z) * slice;
+  var occ = snow_cell[dst_idx].y;
+  if (occ < 0.08 && lc.z > 0) {
+    let below = dst_idx - slice;
+    let ob = snow_cell[below].y;
+    if (ob >= 0.08) {
+      dst_idx = below;
+      occ = ob;
+    }
+  }
+  if (occ < 0.08) { return; }
+
+  let t_p = decode_liq_temp(flags, cparams.thermal.x);
+  let t_s = pore_in[dst_idx].w;
+  // Target 0 C when warm liquid melts ice, or t_s when sub-freezing.
+  let t_eq = select(0.0, min(t_s, 0.0), t_p <= 0.0);
+  let spd = length(p.vel_vol.xyz);
+  // Convective Nusselt enhancement for flowing streams; faster inside snow.
+  let k_conv = cond * clamp(occ, 0.2, 1.0) * (3.5 + 2.5 * min(spd, 5.0));
+  let alpha = 1.0 - exp(-k_conv * cparams.extra.w);
+  let dt_p = (t_p - t_eq) * alpha;
+  if (abs(dt_p) < 0.05) { return; }
+
+  let t_new = clamp(t_p - dt_p, -60.0, 120.0);
+  let actual_dt = t_p - t_new;
+  let m_q = p.pos_mass.w * cparams.phys.y;
+  let heat_q = i32(round(m_q * 0.01 * actual_dt));
+  if (heat_q != 0) {
+    atomicAdd(&infil_heat[dst_idx], heat_q);
+    liq_particles[pid].c2_flags.w = bitcast<f32>(encode_liq_temp(flags, t_new));
+  }
+}
+
+// ============================================================================
+// 4. Shared Stefan enthalpy projection helper (melting & refreezing)
+// ============================================================================
+struct PhaseResult {
+  m_pore: f32,
+  t_pore: f32,
+  m_glaze: f32,
+  t_snow: f32,
+  m_ice_rem: f32,
+  dm_ice_melt: f32,
+};
+
+fn solve_stefan(
+  m_l_in: f32,
+  q_liq_j_in: f32, // sensible energy of liquid relative to 0 C (J), may be < 0
+  m_ice_in: f32,
+  m_glaze_in: f32,
+  t_snow_in: f32,
+  snow_occ: f32,
+  dt_th: f32,
+  force_full_if_dry: bool,
+) -> PhaseResult {
+  var r: PhaseResult;
+  r.m_pore = m_l_in;
+  r.m_glaze = m_glaze_in;
+  r.t_snow = min(t_snow_in, 0.0);
+  r.m_ice_rem = m_ice_in;
+  r.dm_ice_melt = 0.0;
+
+  let c_liq = max(cparams.thermal.w, 1000.0);
+  let cond = cparams.thermal.z;
+  let melt_rate = cparams.rates.z;
+  let m_s = m_ice_in + m_glaze_in;
+  var q_liq = q_liq_j_in;
+
+  if (m_s <= 1e-12 || cond <= 0.0) {
+    r.t_pore = select(r.t_snow, clamp(q_liq / max(m_l_in * c_liq, 1e-12), -60.0, 120.0), m_l_in > 1e-12);
+    return r;
+  }
+
+  let q_cold = m_s * C_ICE * max(-r.t_snow, 0.0);
+  // In porous snow (SSA ~ 10-40 m^2/kg, Wakao-Kaguei), thermal equilibration
+  // timescale is ~20-80 ms -> rate ~ 24 s^-1.
+  let eq_base = 1.0 - exp(-24.0 * cond * dt_th);
+  let eq = select(eq_base, 1.0, force_full_if_dry && m_l_in <= 1e-10);
+
+  if (q_liq > 0.0 && q_liq >= q_cold) {
+    let q_xfer = q_liq * eq;
+    let q_warm = min(q_xfer, q_cold);
+    r.t_snow = min(0.0, r.t_snow + q_warm / max(m_s * C_ICE, 1e-12));
+    var q_used = q_warm;
+    let q_avail_melt = max(0.0, q_xfer - q_warm);
+    if (melt_rate > 0.0 && q_avail_melt > 0.0) {
+      // At melt_rate == 1.0, exact SI Stefan melting: dm = Q / L_f.
+      let dm_want = (q_avail_melt * melt_rate) / L_FUSION;
+      let dm_glaze = min(r.m_glaze, dm_want);
+      let dm_ice = min(r.m_ice_rem, dm_want - dm_glaze);
+      let dm_tot = dm_glaze + dm_ice;
+      q_used += (dm_tot * L_FUSION) / max(melt_rate, 1e-4);
+      r.m_glaze -= dm_glaze;
+      r.m_pore += dm_glaze; // glaze melts immediately into 0 C pore liquid
+      r.m_ice_rem -= dm_ice;
+      r.dm_ice_melt = dm_ice; // credited to m_pore in commit_meltwater after exact particle removal
+    }
+    q_liq = max(0.0, q_liq - q_used);
+    r.t_pore = select(0.0, clamp(q_liq / max(r.m_pore * c_liq, 1e-12), 0.0, 120.0), r.m_pore > 1e-12);
+    return r;
+  }
+
+  // Freezing / cold-content branch: either sub-freezing liquid (q_liq <= 0) or
+  // cold snow whose cold content exceeds the liquid's sensible heat (q_cold > q_liq).
+  let ldx = cparams.liq_min_dx.w;
+  var q_amb = 0.0;
+  // Sub-freezing liquid / exposed freezing surface also sheds latent heat to
+  // cold ambient air & deeper snowpack, forming a thin crisp ice glaze crust.
+  if (q_liq <= 0.0 && cparams.thermal.y < -0.05 && snow_occ > 0.05) {
+    let exposed = clamp(1.2 - snow_occ, 0.25, 1.0);
+    q_amb = 2200.0 * cond * exposed * (ldx * ldx) * max(-cparams.thermal.y, 0.0) * dt_th;
+  }
+  let q_net_def = max(0.0, q_cold - q_liq) * eq + q_amb;
+  if (r.m_pore > 1e-12 && q_net_def > 0.0) {
+    let dm_freeze = min(r.m_pore, q_net_def / L_FUSION);
+    r.m_pore -= dm_freeze;
+    r.m_glaze += dm_freeze;
+    let q_rel = dm_freeze * L_FUSION;
+    // First bring supercooled liquid (if any) up to 0 C, then warm snow skeleton.
+    let q_for_liq = select(0.0, min(-q_liq, q_rel), q_liq < 0.0);
+    let q_for_snow = max(0.0, q_rel - q_for_liq - q_amb) + max(q_liq, 0.0) * eq;
+    let m_s_new = max(r.m_ice_rem + r.m_glaze, 1e-12);
+    if (r.m_pore <= 1e-12) {
+      let rem_cold = max(0.0, q_cold + max(-q_liq, 0.0) - q_rel);
+      r.t_snow = clamp(-rem_cold / (m_s_new * C_ICE), -100.0, 0.0);
+      r.t_pore = r.t_snow;
+    } else {
+      r.t_snow = clamp(r.t_snow + q_for_snow / max(m_s * C_ICE, 1e-12), -100.0, 0.0);
+      let q_liq_after = select(q_liq * (1.0 - eq), min(0.0, q_liq + q_for_liq), q_liq < 0.0);
+      r.t_pore = clamp(q_liq_after / max(r.m_pore * c_liq, 1e-12), -60.0, 120.0);
+    }
+  } else {
+    // No pore liquid to freeze: direct sensible cooling/warming of snow skeleton.
+    let q_xfer = q_liq * eq;
+    r.t_snow = clamp(r.t_snow + q_xfer / max(m_s * C_ICE, 1e-12), -100.0, 0.0);
+    r.t_pore = r.t_snow;
+  }
+  return r;
+}
+
+// ============================================================================
+// 5. Ingest newly absorbed liquid & free-surface contact heat into pore grid
+// ============================================================================
+@compute @workgroup_size(64)
+fn ingest_infiltration(
+  @builtin(global_invocation_id) gid: vec3<u32>,
+  @builtin(num_workgroups) nwg: vec3<u32>,
+) {
+  let flat = gid.x + gid.y * (nwg.x * 64u);
+  let total = cparams.overlap_size.x * cparams.overlap_size.y * cparams.overlap_size.z;
+  if (flat >= total) { return; }
+
+  let mass_q = atomicLoad(&infil_mass[flat]);
+  let heat_q = atomicLoad(&infil_heat[flat]);
+  if (mass_q == 0u && heat_q == 0) { return; }
+
+  let mass_unit = cparams.phys.x;
+  let dm_in = f32(mass_q) * mass_unit;
+  let h_in_deg_kg = f32(heat_q) * (mass_unit * 100.0);
+  let c_liq = max(cparams.thermal.w, 1000.0);
+
+  let ps = pore_out[flat];
+  let m_old = max(ps.x, 0.0);
+  let t_old = ps.y;
+  let m_glaze = max(ps.z, 0.0);
+  let t_snow = ps.w;
+
+  let m_l0 = m_old + dm_in;
+  let q_liq_j = (m_old * t_old + h_in_deg_kg) * c_liq;
+
+  // Mix incoming pigment dye conservatively (0 for clear water!).
+  let pd = dye_out[flat];
+  var m_dye = unpack_dye_mass(pd);
+  var rgb = unpack_dye_rgb(pd);
+  let dm_dye = dm_in * cparams.phys.w;
+  if (dm_dye > 0.0) {
+    let in_rgb = clamp(cparams.stain_cfg.xyz, vec3(0.0), vec3(1.0));
+    let tot_d = m_dye + dm_dye;
+    rgb = (rgb * m_dye + in_rgb * dm_dye) / max(tot_d, 1e-12);
+    m_dye = tot_d;
+  }
+
+  var sc = snow_cell[flat];
+  // Run immediate interfacial exchange when free-surface heat arrives on a
+  // dry/nearly-dry cell (prevents t_pore spike when m_l0 ~ 0) or for initial
+  // contact of freshly absorbed liquid.
+  let dt_init = cparams.extra.w * 0.35;
+  let res = solve_stefan(m_l0, q_liq_j, sc.x, m_glaze, t_snow, sc.y, dt_init, true);
+  if (res.dm_ice_melt > 0.0) {
+    let mq = u32(clamp(round(res.dm_ice_melt * cparams.phys.y), 0.0, 2.0e9));
+    if (mq > 0u) {
+      atomicAdd(&melt_budget[flat], mq);
+    }
+    sc.x = res.m_ice_rem;
+    snow_cell[flat] = sc;
+  }
+  pore_out[flat] = vec4<f32>(res.m_pore, res.t_pore, res.m_glaze, res.t_snow);
+  // Keep dye mass bounded by remaining liquid + frozen glaze residue.
+  dye_out[flat] = pack_dye(min(m_dye, res.m_pore + res.m_glaze), rgb);
+}
+
+// ============================================================================
+// 6. Conservative, zero-atomic, flux-limited 3D FV Darcy-Richards step
+//    (gravity percolation + Yamaguchi 2012 capillary suction + upwind T & dye)
+// ============================================================================
+fn is_static_ground(lx: i32, ly: i32, lz: i32, sc_j: vec4<f32>) -> bool {
+  let gx = cparams.overlap_min.x + u32(lx);
+  let gy = cparams.overlap_min.y + u32(ly);
+  let gz = cparams.overlap_min.z + u32(lz);
+  let lnx = cparams.liq_dims.x;
+  let lny = cparams.liq_dims.y;
+  if (gx >= lnx || gy >= lny || gz >= cparams.liq_dims.z) { return true; }
+  let phi = liq_obs_sdf[gx + gy * lnx + gz * lnx * lny].w;
+  let ldx = cparams.liq_min_dx.w;
+  // Open (non-snow) cell with negative SDF is solid ground/rock.
+  if (sc_j.y < 0.05 && phi <= 0.0) { return true; }
+  // Snow cell that is NOT itself a saturated/glazed barrier, yet deeply inside
+  // a negative SDF, is buried inside a static collider.
+  if (sc_j.z < 0.15 && phi <= -0.35 * ldx) { return true; }
+  return false;
+}
+
+// Pure deterministic mass flux (kg) from donor cell `a` to receiver cell `b`.
+// Both `a` and `b` call this exact function with the same arguments, so
+// outflows and inflows telescope to ZERO net mass error without atomics!
+fn directed_flux(
+  idx_a: u32,
+  idx_b: u32,
+  b_coord: vec3<i32>,
+  is_down: bool,
+  v_c: f32,
+  ldx: f32,
+  rho_l: f32,
+  dt_sub: f32,
+) -> f32 {
+  let pa = pore_in[idx_a];
+  let m_a = max(pa.x, 0.0);
+  if (m_a <= 1e-12) { return 0.0; }
+
+  let sc_a = snow_cell[idx_a];
+  let sc_b = snow_cell[idx_b];
+  let pb = pore_in[idx_b];
+
+  // Never flow laterally/upward into empty air (only into snow pores, or
+  // straight downward through an open melted cavity toward snow/ground below).
+  let b_is_snow = sc_b.y >= 0.05;
+  if (!b_is_snow && !is_down) { return 0.0; }
+  if (is_static_ground(b_coord.x, b_coord.y, b_coord.z, sc_b)) { return 0.0; }
+
+  let cap_a = cell_pore_capacity(sc_a.x, sc_a.y, max(pa.z, 0.0), v_c, rho_l);
+  let cap_b = cell_pore_capacity(sc_b.x, sc_b.y, max(pb.z, 0.0), v_c, rho_l);
+  let m_free_b = max(0.0, cap_b - max(pb.x, 0.0));
+  if (m_free_b <= 1e-12) { return 0.0; }
+
+  let a_is_snow = sc_a.y >= 0.05;
+  let m_res_a = select(0.0, S_RES * cap_a, a_is_snow);
+  let m_mob_a = max(0.0, m_a - m_res_a);
+  if (m_mob_a <= 1e-12) { return 0.0; }
+
+  let s_a = select(1.0, clamp(m_a / max(cap_a, 1e-12), 0.0, 1.0), a_is_snow);
+  let s_b = select(0.0, clamp(max(pb.x, 0.0) / max(cap_b, 1e-12), 0.0, 1.0), b_is_snow);
+
+  // Blocked if receiver snow is sealed by refrozen glaze.
+  let k_a = select(1.4, sc_a.w, a_is_snow);
+  let k_b = select(1.4, sc_b.w, b_is_snow);
+  if (b_is_snow && k_b <= 1e-7) { return 0.0; }
+
+  var f_grav = 0.0;
+  if (is_down) {
+    let k_face = select(0.0, 2.0 * k_a * k_b / (k_a + k_b), k_a + k_b > 1e-9);
+    var k_r = 1.0;
+    if (a_is_snow) {
+      let s_e = clamp((s_a - S_RES) / (1.0 - S_RES), 0.0, 0.999);
+      let t1 = 1.0 - pow(max(1.0 - pow(s_e, 1.0 / VG_M), 0.0), VG_M);
+      k_r = sqrt(s_e) * t1 * t1;
+    }
+    let q_g = k_face * k_r;
+    // Also allow over-saturated excess (m_a > cap_a) to drain briskly.
+    let raw_g = rho_l * q_g * (ldx * ldx) * dt_sub;
+    f_grav = min(raw_g, min(0.46 * m_mob_a, 0.48 * m_free_b));
+  }
+
+  var f_cap = 0.0;
+  if (b_is_snow && s_a > s_b + 0.005) {
+    let k_face = select(0.0, 2.0 * k_a * k_b / (k_a + k_b), k_a + k_b > 1e-9);
+    let wick_scale = clamp(cparams.extra.x / 0.18, 0.0, 4.0);
+    // Tight physical capillary diffusivity (~1e-4 .. 1.5e-3 m^2/s), capped for
+    // crisp localized wicking (1-3 cells) and unconditional stability.
+    let s_e = clamp((s_a - S_RES) / (1.0 - S_RES), 0.0, 0.98);
+    // Open melted cavities & near-saturated cells drive stronger lateral seepage
+    // (carving natural undercut melt-pit walls and realistic wet-snow spreading).
+    let head_boost = select(1.0 + 3.5 * smoothstep(0.55, 0.95, s_a), 4.5, !a_is_snow);
+    let d_cap = min(k_face * 0.0065 * (0.18 + s_e) * head_boost * wick_scale, 0.12 * ldx * ldx / max(dt_sub, 1e-6));
+    let phi_face = 0.5 * (cap_a + cap_b) / max(rho_l * v_c, 1e-12);
+    let raw_c = rho_l * phi_face * d_cap * (s_a - s_b) * ldx * dt_sub;
+    // Lateral/upward limit: 6 * 0.085 = 0.51; + 0.46 grav = 0.97 < 1.0 (strict positivity!).
+    f_cap = min(raw_c, min(0.085 * m_mob_a, 0.085 * m_free_b));
+  }
+
+  return f_grav + f_cap;
+}
+
+@compute @workgroup_size(64)
+fn darcy_richards_step(
+  @builtin(global_invocation_id) gid: vec3<u32>,
+  @builtin(num_workgroups) nwg: vec3<u32>,
+) {
+  let flat = gid.x + gid.y * (nwg.x * 64u);
+  let ox = cparams.overlap_size.x;
+  let oy = cparams.overlap_size.y;
+  let oz = cparams.overlap_size.z;
+  let total = ox * oy * oz;
+  if (flat >= total) { return; }
+
+  let lx = i32(flat % ox);
+  let ly = i32((flat / ox) % oy);
+  let lz = i32(flat / (ox * oy));
+  let me = vec3<i32>(lx, ly, lz);
+  let sz = vec3<i32>(i32(ox), i32(oy), i32(oz));
+
+  let p0 = pore_in[flat];
+  let d0 = dye_in[flat];
+  let m0 = max(p0.x, 0.0);
+  let t0 = p0.y;
+  let md0 = unpack_dye_mass(d0);
+  let rgb0 = unpack_dye_rgb(d0);
+  let c0 = select(0.0, min(md0 / max(m0, 1e-12), 1.0), m0 > 1e-12);
+
+  let ldx = cparams.liq_min_dx.w;
+  let v_c = ldx * ldx * ldx;
+  let rho_l = cparams.liq_max_rho.w;
+  let dt_sub = cparams.sub.x;
+
+  var m_new = m0;
+  var e_new = m0 * t0; // kg * C (proportional to sensible enthalpy)
+  var md_new = md0;
+  var md_rgb = md0 * rgb0;
+
+  let dirs = array<vec3<i32>, 6>(
+    vec3<i32>(1, 0, 0),
+    vec3<i32>(-1, 0, 0),
+    vec3<i32>(0, 1, 0),
+    vec3<i32>(0, -1, 0),
+    vec3<i32>(0, 0, 1),
+    vec3<i32>(0, 0, -1),
+  );
+
+  for (var k = 0u; k < 6u; k++) {
+    let dir = dirs[k];
+    let nb = me + dir;
+    if (any(nb < vec3<i32>(0)) || any(nb >= sz)) { continue; }
+    let nidx = u32(nb.x) + u32(nb.y) * ox + u32(nb.z) * ox * oy;
+
+    let f_out = directed_flux(flat, nidx, nb, dir.z == -1, v_c, ldx, rho_l, dt_sub);
+    if (f_out > 0.0) {
+      m_new -= f_out;
+      e_new -= f_out * t0;
+      let d_out = f_out * c0;
+      md_new -= d_out;
+      md_rgb -= d_out * rgb0;
+    }
+
+    let f_in = directed_flux(nidx, flat, me, dir.z == 1, v_c, ldx, rho_l, dt_sub);
+    if (f_in > 0.0) {
+      let pn = pore_in[nidx];
+      let dn = dye_in[nidx];
+      let mn = max(pn.x, 0.0);
+      let mdn = unpack_dye_mass(dn);
+      let rgbn = unpack_dye_rgb(dn);
+      let cn = select(0.0, min(mdn / max(mn, 1e-12), 1.0), mn > 1e-12);
+      m_new += f_in;
+      e_new += f_in * pn.y;
+      let d_in = f_in * cn;
+      md_new += d_in;
+      md_rgb += d_in * rgbn;
+    }
+  }
+
+  m_new = max(m_new, 0.0);
+  md_new = max(md_new, 0.0);
+  let t_new = select(p0.w, clamp(e_new / max(m_new, 1e-12), -60.0, 120.0), m_new > 1e-12);
+  let rgb_new = select(rgb0, clamp(md_rgb / max(md_new, 1e-12), vec3(0.0), vec3(1.0)), md_new > 1e-12);
+
+  pore_out[flat] = vec4<f32>(m_new, t_new, p0.z, p0.w);
+  dye_out[flat] = pack_dye(md_new, rgb_new);
+}
+
+// ============================================================================
+// 7. Stefan enthalpy phase-change step (runs after Darcy percolation rounds so
+//    hot percolating water melts deeper snow layers vertically!)
+// ============================================================================
+@compute @workgroup_size(64)
+fn stefan_enthalpy_step(
+  @builtin(global_invocation_id) gid: vec3<u32>,
+  @builtin(num_workgroups) nwg: vec3<u32>,
+) {
+  let flat = gid.x + gid.y * (nwg.x * 64u);
+  let total = cparams.overlap_size.x * cparams.overlap_size.y * cparams.overlap_size.z;
+  if (flat >= total) { return; }
+
+  let ps = pore_out[flat];
+  let m_l = max(ps.x, 0.0);
+  if (m_l <= 1e-12) { return; }
+  var sc = snow_cell[flat];
+  if (sc.x + max(ps.z, 0.0) <= 1e-12) { return; }
+
+  let c_liq = max(cparams.thermal.w, 1000.0);
+  let q_liq_j = m_l * ps.y * c_liq;
+  let res = solve_stefan(m_l, q_liq_j, sc.x, max(ps.z, 0.0), ps.w, sc.y, cparams.sub.y, false);
+  if (res.dm_ice_melt > 0.0) {
+    let mq = u32(clamp(round(res.dm_ice_melt * cparams.phys.y), 0.0, 2.0e9));
+    if (mq > 0u) {
+      atomicAdd(&melt_budget[flat], mq);
+    }
+    sc.x = res.m_ice_rem;
+    snow_cell[flat] = sc;
+  }
+  pore_out[flat] = vec4<f32>(res.m_pore, res.t_pore, res.m_glaze, res.t_snow);
+}
+
+// ============================================================================
+// Liquid sampling helpers (for momentum impulse & dynamic-pressure fracture)
+// ============================================================================
 struct LiqSample {
   vel: vec3<f32>,
   vel_post: vec3<f32>,
   occ: f32,
   outward_dir: vec3<f32>,
-  temp_c: f32,
 };
 
 fn liq_face_idx(x: u32, y: u32, z: u32) -> u32 {
@@ -307,71 +932,33 @@ fn liq_face_idx(x: u32, y: u32, z: u32) -> u32 {
   return x + y * fx + z * fx * fy;
 }
 
-struct LiqCell {
-  vel: vec3<f32>,
-  vel_post: vec3<f32>,
-  occ: f32,
-};
-
-fn liq_cell_velocity(cx: u32, cy: u32, cz: u32) -> LiqCell {
-  var r: LiqCell;
+fn liq_cell_velocity(cx: u32, cy: u32, cz: u32) -> vec4<f32> {
+  // Returns (vel.xyz, occ)
   let i000 = liq_face_idx(cx, cy, cz);
   let i100 = liq_face_idx(cx + 1u, cy, cz);
   let i010 = liq_face_idx(cx, cy + 1u, cz);
   let i001 = liq_face_idx(cx, cy, cz + 1u);
-
   let v000 = liq_vel[i000];
   let occ_end = clamp(v000.w, 0.0, 1.5);
-  let v_post = vec3(
+  let v_post = vec3<f32>(
     0.5 * (v000.x + liq_vel[i100].x),
     0.5 * (v000.y + liq_vel[i010].y),
     0.5 * (v000.z + liq_vel[i001].z),
   );
-
   if ((cparams.liq_dims.w & 2u) != 0u) {
-    let cidx = cx + cy * cparams.liq_dims.x + cz * cparams.liq_dims.x * cparams.liq_dims.y;
-    let acc = liq_vel_prev[cidx];
-    let occ_acc = clamp(acc.w, 0.0, 1.5);
-    let occ = max(occ_end, occ_acc);
-    if (occ <= 0.003) {
-      return r;
+    let lo = cparams.overlap_min.xyz;
+    let sz = cparams.overlap_size.xyz;
+    if (cx >= lo.x && cy >= lo.y && cz >= lo.z && cx < lo.x + sz.x && cy < lo.y + sz.y && cz < lo.z + sz.z) {
+      let oidx = (cx - lo.x) + (cy - lo.y) * sz.x + (cz - lo.z) * sz.x * sz.y;
+      let acc = liq_vel_prev[oidx];
+      let occ = max(occ_end, clamp(acc.w, 0.0, 1.5));
+      if (occ <= 0.003) { return vec4<f32>(0.0); }
+      let v_acc = select(v_post, acc.xyz / max(acc.w, 1e-5), acc.w > 0.003);
+      return vec4<f32>(select(v_post, 0.75 * v_acc + 0.25 * v_post, acc.w > 0.003), occ);
     }
-    let v_acc = select(v_post, acc.xyz / max(acc.w, 1e-5), acc.w > 0.003);
-    r.vel = select(v_post, 0.75 * v_acc + 0.25 * v_post, acc.w > 0.003);
-    r.vel_post = v_post;
-    r.occ = occ;
-    return r;
   }
-
-  if (occ_end <= 0.003) {
-    return r;
-  }
-  let p000 = liq_vel_prev[i000];
-  let pbits = bitcast<u32>(p000.w);
-  let v_pre = vec3(
-    0.5 * (p000.x + liq_vel_prev[i100].x),
-    0.5 * (p000.y + liq_vel_prev[i010].y),
-    0.5 * (p000.z + liq_vel_prev[i001].z),
-  );
-  r.vel = select(v_post, 0.70 * v_pre + 0.30 * v_post, (pbits & 7u) != 0u);
-  r.vel_post = v_post;
-  r.occ = occ_end;
-  return r;
-}
-
-fn read_cell_temp(cx: u32, cy: u32, cz: u32) -> f32 {
-  let src_t = cparams.thermal.x;
-  if ((cparams.liq_dims.w & 4u) == 0u) {
-    return src_t;
-  }
-  let lo = cparams.overlap_min.xyz;
-  let sz = cparams.overlap_size.xyz;
-  if (cx < lo.x || cy < lo.y || cz < lo.z || cx >= lo.x + sz.x || cy >= lo.y + sz.y || cz >= lo.z + sz.z) {
-    return src_t;
-  }
-  let flat = (cx - lo.x) + (cy - lo.y) * sz.x + (cz - lo.z) * sz.x * sz.y;
-  let t = liq_temp[flat];
-  return select(t, src_t, t <= -99.0);
+  if (occ_end <= 0.003) { return vec4<f32>(0.0); }
+  return vec4<f32>(v_post, occ_end);
 }
 
 fn sample_liquid_contact(world_p: vec3<f32>) -> LiqSample {
@@ -379,7 +966,7 @@ fn sample_liquid_contact(world_p: vec3<f32>) -> LiqSample {
   let ldx = cparams.liq_min_dx.w;
   let lmin = cparams.liq_min_dx.xyz;
   let lmax = cparams.liq_max_rho.xyz;
-  if (any(world_p < lmin - 2.0 * ldx) || any(world_p > lmax + 2.0 * ldx)) {
+  if (any(world_p < lmin - 1.5 * ldx) || any(world_p > lmax + 1.5 * ldx)) {
     return out;
   }
   let g = (world_p - lmin) / ldx;
@@ -389,11 +976,9 @@ fn sample_liquid_contact(world_p: vec3<f32>) -> LiqSample {
   let base = vec3<i32>(floor(g));
 
   var best_occ = 0.0;
-  var vel_sum = vec3(0.0);
-  var post_sum = vec3(0.0);
-  var temp_sum = 0.0;
+  var vel_sum = vec3<f32>(0.0);
   var w_sum = 0.0;
-  var core_offset = vec3(0.0);
+  var core_offset = vec3<f32>(0.0);
 
   for (var dz = -1; dz <= 1; dz++) {
     let cz = base.z + dz;
@@ -405,104 +990,37 @@ fn sample_liquid_contact(world_p: vec3<f32>) -> LiqSample {
         let cx = base.x + dx_i;
         if (cx < 0 || cx >= lnx) { continue; }
         let s = liq_cell_velocity(u32(cx), u32(cy), u32(cz));
-        if (s.occ <= 0.003) { continue; }
+        if (s.w <= 0.003) { continue; }
         let cell_p = lmin + (vec3<f32>(f32(cx), f32(cy), f32(cz)) + 0.5) * ldx;
         let diff = world_p - cell_p;
         let dist2 = dot(diff, diff) / (ldx * ldx);
-        let kernel = 1.0 / (1.0 + 0.65 * dist2);
-        let w = kernel * s.occ;
-        vel_sum += w * s.vel;
-        post_sum += w * s.vel_post;
-        temp_sum += w * read_cell_temp(u32(cx), u32(cy), u32(cz));
+        let kernel = 1.0 / (1.0 + 0.85 * dist2);
+        let w = kernel * s.w;
+        vel_sum += w * s.xyz;
         w_sum += w;
-        best_occ = max(best_occ, s.occ * kernel);
+        best_occ = max(best_occ, s.w * kernel);
         core_offset += w * diff;
       }
     }
   }
   if (w_sum > 1e-5) {
     out.vel = vel_sum / w_sum;
-    out.vel_post = post_sum / w_sum;
-    out.temp_c = temp_sum / w_sum;
+    out.vel_post = out.vel;
     out.occ = clamp(best_occ, 0.0, 1.0);
     let dl = length(core_offset);
-    out.outward_dir = select(vec3(0.0), core_offset / max(dl, 1e-6), dl > 1e-5);
+    out.outward_dir = select(vec3<f32>(0.0), core_offset / max(dl, 1e-6), dl > 1e-5);
   }
   return out;
 }
 
 // ============================================================================
-// 2b. Liquid thermal field update: fresh fast jet replenishes liquid_temp_c;
-//     stagnant or thin runoff in contact with cold/melting snow cools toward 0 C
+// 8. Wake sleeping snow blocks touched by free liquid, pore liquid, or melt!
 // ============================================================================
-@compute @workgroup_size(64)
-fn update_liquid_temp(
-  @builtin(global_invocation_id) gid: vec3<u32>,
-  @builtin(num_workgroups) nwg: vec3<u32>,
-) {
-  let flat = gid.x + gid.y * (nwg.x * 64u);
-  let ox = cparams.overlap_size.x;
-  let oy = cparams.overlap_size.y;
-  let oz = cparams.overlap_size.z;
-  let total = ox * oy * oz;
-  if (flat >= total) { return; }
-
-  let lx = flat % ox;
-  let ly = (flat / ox) % oy;
-  let lz = flat / (ox * oy);
-  let gx = cparams.overlap_min.x + lx;
-  let gy = cparams.overlap_min.y + ly;
-  let gz = cparams.overlap_min.z + lz;
-  if (gx >= cparams.liq_dims.x || gy >= cparams.liq_dims.y || gz >= cparams.liq_dims.z) { return; }
-
-  let src_t = cparams.thermal.x;
-  let s = liq_cell_velocity(gx, gy, gz);
-  if (s.occ <= 0.003) {
-    // Empty air resets to sentinel (-100) so newly arriving warm blood enters hot!
-    liq_temp[flat] = -100.0;
-    return;
-  }
-
-  var cur_t = liq_temp[flat];
-  if (cur_t <= -99.0) {
-    cur_t = src_t;
-  }
-
-  // Check if snow is immediately adjacent (within 1 cell) to extract heat.
-  let f0 = snow_frac[flat];
-  let f_nb = max(
-    max(fetch_snow_frac(i32(lx) + 1, i32(ly), i32(lz), ox, oy, oz),
-        fetch_snow_frac(i32(lx) - 1, i32(ly), i32(lz), ox, oy, oz)),
-    max(max(fetch_snow_frac(i32(lx), i32(ly) + 1, i32(lz), ox, oy, oz),
-            fetch_snow_frac(i32(lx), i32(ly) - 1, i32(lz), ox, oy, oz)),
-        max(fetch_snow_frac(i32(lx), i32(ly), i32(lz) + 1, ox, oy, oz),
-            fetch_snow_frac(i32(lx), i32(ly), i32(lz) - 1, ox, oy, oz)))
-  );
-  let snow_contact = clamp(max(f0, f_nb), 0.0, 1.0);
-  let dt = cparams.extra.w;
-  let spd = length(s.vel);
-
-  // Fast jet advection replenishes hot blood; thin slow pools against cold snow cool down!
-  let replenish = clamp(spd * 0.45 * dt * 4.0, 0.0, 0.75);
-  cur_t = mix(cur_t, src_t, replenish);
-
-  // Cooling rate is inversely proportional to liquid thickness (thin films cool
-  // rapidly; thick hot streams stay warm longer!).
-  let thin_factor = 1.0 / max(s.occ, 0.12);
-  let cool_rate = 0.22 * cparams.thermal.z * snow_contact * min(thin_factor, 4.5);
-  cur_t = cur_t * exp(-cool_rate * dt);
-  liq_temp[flat] = clamp(cur_t, 0.0, max(src_t, 0.0));
-}
-
-// ============================================================================
-// 3. Liquid -> Snow Wake: wake sleeping snow blocks contacted by liquid
-// ============================================================================
-@group(0) @binding(19) var<storage, read> full_keys_buf: array<u32>;
-@group(0) @binding(20) var<storage, read_write> stir_buf: array<atomic<u32>>;
-
 @compute @workgroup_size(64)
 fn wake_from_liquid(@builtin(global_invocation_id) id: vec3<u32>) {
-  if ((cparams.liq_dims.w & 1u) == 0u) { return; }
+  let has_liq = (cparams.liq_dims.w & 1u) != 0u;
+  let has_pore = (cparams.liq_dims.w & 4u) != 0u;
+  if (!has_liq && !has_pore) { return; }
   let n = min(counters_buf[4], arrayLength(&full_keys_buf) - 1u);
   if (id.x >= n) { return; }
   let key = full_keys_buf[id.x];
@@ -518,21 +1036,36 @@ fn wake_from_liquid(@builtin(global_invocation_id) id: vec3<u32>) {
 
   let lo = clamp(vec3<i32>(floor((bmin - lmin) / ldx)), vec3(0), vec3<i32>(cparams.liq_dims.xyz) - 1);
   let hi = clamp(vec3<i32>(floor((bmax - lmin) / ldx)), vec3(0), vec3<i32>(cparams.liq_dims.xyz) - 1);
+  let ov_lo = vec3<i32>(cparams.overlap_min.xyz);
+  let ov_sz = vec3<i32>(cparams.overlap_size.xyz);
+  let ox = cparams.overlap_size.x;
+  let oy = cparams.overlap_size.y;
+  let min_pore = cparams.phys.x * 50.0;
 
-  let step = max((hi - lo) / 3, vec3(1));
-  var found_liquid = false;
-  for (var z = lo.z; z <= hi.z && !found_liquid; z += step.z) {
-    for (var y = lo.y; y <= hi.y && !found_liquid; y += step.y) {
+  let step = max((hi - lo) / 4, vec3(1));
+  var found = false;
+  for (var z = lo.z; z <= hi.z && !found; z += step.z) {
+    for (var y = lo.y; y <= hi.y && !found; y += step.y) {
       for (var x = lo.x; x <= hi.x; x += step.x) {
-        let m = liq_vel[liq_face_idx(u32(x), u32(y), u32(z))].w;
-        if (m > 0.004) {
-          found_liquid = true;
+        if (has_liq && liq_vel[liq_face_idx(u32(x), u32(y), u32(z))].w > 0.004) {
+          found = true;
           break;
+        }
+        if (has_pore) {
+          let lc = vec3<i32>(x, y, z) - ov_lo;
+          if (all(lc >= vec3<i32>(0)) && all(lc < ov_sz)) {
+            let oidx = u32(lc.x) + u32(lc.y) * ox + u32(lc.z) * ox * oy;
+            let ps = pore_in[oidx];
+            if (ps.x > min_pore || ps.z > min_pore || atomicLoad(&melt_budget[oidx]) > 0u) {
+              found = true;
+              break;
+            }
+          }
         }
       }
     }
   }
-  if (found_liquid) {
+  if (found) {
     let stamp = frame.control.x * 4u + 3u;
     if (atomicLoad(&stir_buf[key]) < stamp) {
       atomicMax(&stir_buf[key], stamp);
@@ -541,20 +1074,26 @@ fn wake_from_liquid(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 
 // ============================================================================
-// 4. Liquid -> Snow Particles: thermal phase-change melting (334 kJ/kg latent
-//    heat -> shrinks fill & removes fully melted ice as DEAD!), wetness,
-//    localized stain absorption & jet dynamic-pressure bond fracture.
+// 9. Pore/Liquid -> Snow Particles: sample S_w, glaze, adsorbed dye stain,
+//    and atomically claim exact Stefan melt_budget to dissolve ice particles!
 // ============================================================================
-@group(0) @binding(21) var<storage, read_write> p_strain_a: array<vec4<f32>>;
-@group(0) @binding(22) var<storage, read_write> p_strain_b: array<vec4<f32>>;
-@group(0) @binding(23) var<storage, read> p_materials: array<Material>;
+fn try_claim_melt(idx: u32, req_q: u32) -> u32 {
+  var cur = atomicLoad(&melt_budget[idx]);
+  for (var attempt = 0u; attempt < 16u; attempt++) {
+    if (cur == 0u) { return 0u; }
+    let take = min(cur, req_q);
+    let res = atomicCompareExchangeWeak(&melt_budget[idx], cur, cur - take);
+    if (res.exchanged) { return take; }
+    cur = res.old_value;
+  }
+  return 0u;
+}
 
 @compute @workgroup_size(256)
 fn liquid_to_snow_particles(
   @builtin(workgroup_id) wg: vec3<u32>,
   @builtin(local_invocation_index) li: u32,
 ) {
-  if ((cparams.liq_dims.w & 1u) == 0u) { return; }
   let i = (wg.x + wg.y * ROW) * 256u + li;
   if (i >= counters_buf[1]) { return; }
 
@@ -564,102 +1103,344 @@ fn liquid_to_snow_particles(
 
   let s_dx = frame.origin_dx.w;
   let world_p = frame.origin_dx.xyz + (vec3<f32>(s_place[i].xyz) / FX) * s_dx;
-  let liq = sample_liquid_contact(world_p);
-  if (liq.occ <= 0.004) { return; }
+  let ldx = cparams.liq_min_dx.w;
+  let lmin = cparams.liq_min_dx.xyz;
+  let g = (world_p - lmin) / ldx;
+  let ov_lo = vec3<i32>(cparams.overlap_min.xyz);
+  let ov_sz = vec3<i32>(cparams.overlap_size.xyz);
+  let lc = vec3<i32>(floor(g)) - ov_lo;
+  if (any(lc < vec3<i32>(0)) || any(lc >= ov_sz)) { return; }
 
-  let dt = cparams.extra.w; // frame_dt
-  var ws = wet_out[i];
-  var wetness = ws.x;
-  var stain_amt = ws.y;
-  var stain_rgb = unpack_stain_rgb(ws);
-  var melt = unpack_melt(ws);
+  let ox = cparams.overlap_size.x;
+  let oy = cparams.overlap_size.y;
+  let slice = ox * oy;
+  let flat = u32(lc.x) + u32(lc.y) * ox + u32(lc.z) * slice;
+  let v_c = ldx * ldx * ldx;
+  let rho_l = cparams.liq_max_rho.w;
+  let mat = p_materials[attr & 255u];
 
-  // Boost sensitivity for isolated warm droplets/blobs so stray drops still
-  // melt crisp recessed crimson pits instead of sitting on top!
-  let contact = clamp(sqrt(liq.occ), 0.0, 1.0);
+  let ws = wet_out[i];
+  let wg_old = unpack_ws_wg(ws);
+  var s_w = wg_old.x;
+  var glaze = wg_old.y;
+  var stain_amt = unpack_ws_stain_amt(ws);
+  var stain_rgb = unpack_ws_rgb(ws);
+  var melt = unpack_ws_melt(ws);
 
-  // 1. Wetness & slush soaking
-  let wet_rate = cparams.rates.y;
-  if (wet_rate > 0.0) {
-    wetness = min(1.0, wetness + wet_rate * contact * dt * (1.0 - 0.30 * wetness));
-  }
-
-  // 2. Dye / blood stain absorption
-  let stain_rate = cparams.stain_cfg.w;
-  if (stain_rate > 0.0) {
-    let add = stain_rate * contact * dt;
-    let target_rgb = clamp(cparams.stain_cfg.xyz, vec3(0.0), vec3(1.0));
-    let total_w = stain_amt + add;
-    if (total_w > 1e-6) {
-      stain_rgb = (stain_rgb * stain_amt + target_rgb * add) / total_w;
+  // Smooth 8-tap trilinear sample of pore saturation, glaze, and dye so
+  // staining and wet-darkening have crisp organic edges (no voxel blocks).
+  let gf = g - vec3<f32>(0.5) - vec3<f32>(ov_lo);
+  let b0 = vec3<i32>(floor(gf));
+  let fr = gf - vec3<f32>(b0);
+  var sw_sum = 0.0;
+  var gl_sum = 0.0;
+  var dye_sum = 0.0;
+  var rgb_sum = vec3<f32>(0.0);
+  var wt_sum = 0.0;
+  for (var k = 0u; k < 8u; k++) {
+    let o = vec3<i32>(i32(k & 1u), i32((k >> 1u) & 1u), i32(k >> 2u));
+    let c = b0 + o;
+    if (any(c < vec3<i32>(0)) || any(c >= ov_sz)) { continue; }
+    let wx = select(1.0 - fr.x, fr.x, o.x == 1);
+    let wy = select(1.0 - fr.y, fr.y, o.y == 1);
+    let wz = select(1.0 - fr.z, fr.z, o.z == 1);
+    let w = wx * wy * wz;
+    if (w <= 1e-4) { continue; }
+    let ci = u32(c.x) + u32(c.y) * ox + u32(c.z) * slice;
+    let sc_c = snow_cell[ci];
+    let ps_c = pore_in[ci];
+    let m_p = max(ps_c.x, 0.0);
+    let m_g = max(ps_c.z, 0.0);
+    let cap_c = cell_pore_capacity(sc_c.x, max(sc_c.y, 0.1), m_g, v_c, rho_l);
+    let melted_c = atomicLoad(&melt_budget[ci]) > 0u || atomicLoad(&melt_actual[ci]) > 0u;
+    let sw_c = max(clamp(m_p / max(cap_c, 1e-12), 0.0, 1.0), select(0.0, 0.72, melted_c));
+    let phi_g = clamp(m_g / (RHO_ICE * v_c), 0.0, 1.0);
+    let pd_c = dye_in[ci];
+    let md_c = unpack_dye_mass(pd_c);
+    let dye_c = clamp(md_c / max(cap_c, 1e-12), 0.0, 1.0);
+    sw_sum += w * sw_c;
+    gl_sum += w * phi_g;
+    dye_sum += w * dye_c;
+    if (dye_c > 1e-5) {
+      rgb_sum += (w * dye_c) * unpack_dye_rgb(pd_c);
     }
-    stain_amt = min(1.0, stain_amt + add * (1.0 - 0.40 * stain_amt));
+    wt_sum += w;
   }
 
-  // 3. Physical Thermal Phase-Change Melting (latent heat L_f = 334 kJ/kg):
-  //    Warm liquid (e.g. 37 C arterial blood) transfers heat into -4 C snow,
-  //    dissolving solid ice mass (shrinking fill and removing melted grains as
-  //    DEAD so deep ragged pits, channels, and droplet dimples melt into snow!).
-  //    Cold liquid (~0.5 C) has near-zero delta_t -> melts virtually no snow!
-  let melt_rate = cparams.rates.z;
-  let cond = cparams.thermal.z;
-  let delta_t = max(liq.temp_c, 0.0);
+  // Also include the particle's own cell peak so freshly wetted single-cell
+  // droplet dimples register immediately without being smoothed away.
+  let ps_self = pore_in[flat];
+  let sc_self = snow_cell[flat];
+  let cap_self = cell_pore_capacity(sc_self.x, max(sc_self.y, 0.1), max(ps_self.z, 0.0), v_c, rho_l);
+  let sw_self = clamp(max(ps_self.x, 0.0) / max(cap_self, 1e-12), 0.0, 1.0);
+  let phi_g_self = clamp(max(ps_self.z, 0.0) / (RHO_ICE * v_c), 0.0, 1.0);
+
+  if (wt_sum > 1e-4) {
+    let sw_tri = sw_sum / wt_sum;
+    let sw_pore = max(sw_tri, 0.75 * sw_self);
+    // Wet-snow metamorphism: as bulk pore water drains, saturated slush
+    // (S_w > 0.48) drains down to damp coarsened wet snow (~0.42-0.48) and
+    // stays visibly damp rather than snapping back to dry white powder in 1 s.
+    let damp_decay = select(s_w * 0.996, max(0.46, s_w * 0.96), s_w > 0.46);
+    let drained = max(mat.limits.y, damp_decay);
+    s_w = clamp(max(sw_pore, drained), 0.0, 1.0);
+
+    let phi_g = max(gl_sum / wt_sum, 0.85 * phi_g_self);
+    // Normalize phi_glaze above microscopic ~1.5% cold-fringe refreezing so
+    // warm/cold pours don't get a glossy rim while true freezing builds 1.0 crust.
+    let g_new = smoothstep(0.015, 0.12, phi_g);
+    glaze = select(g_new, max(glaze * 0.98, g_new), g_new > 0.0);
+
+    let dye_tri = dye_sum / wt_sum;
+    let pd_self = dye_in[flat];
+    let dye_self = clamp(unpack_dye_mass(pd_self) / max(cap_self, 1e-12), 0.0, 1.0);
+    let dye_eff = max(dye_tri, 0.70 * dye_self);
+    if (dye_eff > 1e-4 && cparams.stain_cfg.w > 0.0) {
+      let gain = 1.0 + 0.45 * cparams.stain_cfg.w;
+      let target_amt = clamp(1.0 - exp(-dye_eff * gain), 0.0, 1.0);
+      let in_rgb = select(
+        unpack_dye_rgb(pd_self),
+        rgb_sum / max(dye_sum, 1e-8),
+        dye_sum > 1e-6,
+      );
+      if (target_amt > stain_amt) {
+        let add = target_amt - stain_amt;
+        stain_rgb = (stain_rgb * stain_amt + in_rgb * add) / max(target_amt, 1e-6);
+        stain_amt = target_amt;
+      }
+    }
+  }
+
+  // Exact mass-conserving Stefan ice melting from melt_budget[flat].
   var new_attr = attr;
   var sa = p_strain_a[i];
-  let v_snow = s_motion[i].xyz;
-  let v_rel = liq.vel - v_snow;
-  let rel_spd = length(v_rel);
-
-  if (melt_rate > 0.0 && cond > 0.0 && delta_t > 0.0) {
-    // energy_ratio = 334 / (334 + 2.1 * max(-snow_temp_c, 0))
-    let energy_ratio = cparams.thermal.w;
-    // Granular spatial variation creates jagged, pitted, organic melt walls!
-    let grain_var = 0.72 + 0.60 * noise_of(attr);
-    // Convective Nusselt enhancement under moving streams + steady conduction under pools/droplets.
-    let conv = 0.90 + 0.55 * min(rel_spd, 6.0);
-    let dm = (delta_t / 37.0) * melt_rate * cond * energy_ratio * contact * conv * grain_var * dt * 1.65;
-    melt = min(1.0, melt + dm);
-
-    // Soften/break ice bonds as crystal bridges melt.
-    sa.w = min(1.0, sa.w + dm * 1.4);
-
-    if (melt >= 0.96) {
-      // Solid ice grain has completely melted into meltwater/slush -> remove solid particle!
-      new_attr = DEAD;
-    } else {
-      let rem_fill = clamp(1.0 - 0.82 * melt, 0.14, 1.0);
-      let old_fill = fill_of(attr);
-      let new_fill = min(old_fill, rem_fill);
-      let fill_q = clamp(u32(round(new_fill * 1023.0)), 1u, 1023u);
-      new_attr = (attr & ~(1023u << 8u)) | (fill_q << 8u);
+  let old_fill = fill_of(attr);
+  let m_full = mat.bond.z * frame.unit.w;
+  let m_p = m_full * old_fill;
+  if (m_p > 0.0 && atomicLoad(&melt_budget[flat]) > 0u) {
+    let inv_mu = cparams.phys.y;
+    let req_q = max(1u, u32(clamp(round(m_p * inv_mu), 1.0, 2.0e9)));
+    let granted_q = try_claim_melt(flat, req_q);
+    if (granted_q > 0u) {
+      let frac_lost = f32(granted_q) / f32(req_q);
+      let new_fill = old_fill * (1.0 - frac_lost);
+      if (granted_q >= req_q || new_fill < 0.06) {
+        // Entire ice grain melted -> remove solid particle, credit exact mass!
+        new_attr = DEAD;
+        atomicAdd(&melt_actual[flat], req_q);
+        melt = 1.0;
+      } else {
+        let fill_q = clamp(u32(round(new_fill * 1023.0)), 1u, 1023u);
+        let quant_fill = f32(fill_q) / 1023.0;
+        let lost_fill = max(old_fill - quant_fill, 0.0);
+        let lost_q = u32(clamp(round(m_full * lost_fill * inv_mu), 0.0, 2.0e9));
+        if (lost_q > 0u) {
+          atomicAdd(&melt_actual[flat], lost_q);
+        }
+        new_attr = (attr & ~(1023u << 8u)) | (fill_q << 8u);
+        melt = clamp(melt + frac_lost * (1.0 - melt), 0.0, 0.99);
+        sa.w = min(1.0, sa.w + frac_lost * 1.2);
+      }
     }
   }
 
-  // 4. Jet dynamic pressure bond fracture (crater carving)
-  let v2 = dot(v_rel, v_rel);
-  let rho_liq = cparams.liq_max_rho.w;
-  let q_dyn = 0.5 * rho_liq * v2 * liq.occ * max(cparams.rates.x, 0.0);
-  let mat = p_materials[attr & 255u];
-  let strength = max(mat.strength.w * 0.5, 120.0);
-  if (q_dyn > strength * 0.25) {
-    let dmg_add = clamp((q_dyn / strength) * dt * 2.5, 0.0, 0.85);
-    sa.w = min(1.0, sa.w + dmg_add);
+  // Free-surface contact staining (e.g. ponded blood on saturated/glazed snow)
+  // and jet dynamic-pressure bond fracture.
+  if (new_attr != DEAD && (cparams.liq_dims.w & 1u) != 0u) {
+    let liq = sample_liquid_contact(world_p);
+    if (liq.occ > 0.01) {
+      let dt = cparams.extra.w;
+      // Only stain from free-surface liquid actually occupying this particle's
+      // own cell (prevents pre-staining snow beneath a still-airborne droplet!).
+      let own_liq = liq_cell_velocity(
+        cparams.overlap_min.x + u32(lc.x),
+        cparams.overlap_min.y + u32(lc.y),
+        cparams.overlap_min.z + u32(lc.z),
+      );
+      if (own_liq.w > 0.06 && cparams.phys.w > 0.0 && cparams.stain_cfg.w > 0.0 && glaze < 0.7) {
+        let add = cparams.stain_cfg.w * 0.45 * cparams.phys.w * own_liq.w * dt * (1.0 - glaze);
+        let in_rgb = clamp(cparams.stain_cfg.xyz, vec3(0.0), vec3(1.0));
+        let tot = stain_amt + add;
+        if (tot > 1e-6) {
+          stain_rgb = (stain_rgb * stain_amt + in_rgb * add) / tot;
+          stain_amt = min(1.0, stain_amt + add * (1.0 - 0.5 * stain_amt));
+        }
+      }
+      let v_rel = liq.vel - s_motion[i].xyz;
+      let q_dyn = 0.5 * rho_l * dot(v_rel, v_rel) * liq.occ * max(cparams.rates.x, 0.0);
+      let strength = max(mat.strength.w * 0.5 * (1.0 + 2.0 * glaze), 120.0);
+      if (q_dyn > strength * 0.25) {
+        sa.w = min(1.0, sa.w + clamp((q_dyn / strength) * dt * 2.2, 0.0, 0.85));
+      }
+    }
   }
-  p_strain_a[i] = sa;
 
-  let zw = pack_stain_zw(stain_rgb, melt);
-  wet_out[i] = vec4(wetness, stain_amt, zw.x, zw.y);
+  p_strain_a[i] = sa;
+  wet_out[i] = pack_ws(s_w, glaze, stain_amt, stain_rgb, melt);
   if (new_attr != attr) {
-    p_strain_b[i] = vec4(sb.xyz, bitcast<f32>(new_attr));
+    p_strain_b[i] = vec4<f32>(sb.xyz, bitcast<f32>(new_attr));
   }
 }
 
 // ============================================================================
-// 5. Liquid -> Snow Grid Momentum Impulse (runs after grid.settle per substep)
+// 10. Commit exact melted ice mass into 0 C pore meltwater (diluting T & dye)
+//     and refund any unspent melt_budget back to pore sensible heat.
 // ============================================================================
-@group(0) @binding(24) var<storage, read> g_keys: array<u32>;
-@group(0) @binding(25) var<storage, read_write> g_grid: array<vec4<f32>>;
+@compute @workgroup_size(64)
+fn commit_meltwater(
+  @builtin(global_invocation_id) gid: vec3<u32>,
+  @builtin(num_workgroups) nwg: vec3<u32>,
+) {
+  let flat = gid.x + gid.y * (nwg.x * 64u);
+  let total = cparams.overlap_size.x * cparams.overlap_size.y * cparams.overlap_size.z;
+  if (flat >= total) { return; }
 
+  let act_q = atomicLoad(&melt_actual[flat]);
+  let rem_q = atomicLoad(&melt_budget[flat]);
+  if (act_q == 0u && rem_q == 0u) { return; }
+
+  let mu = cparams.phys.x;
+  let dm_melt = f32(act_q) * mu;
+  let dm_unspent = f32(rem_q) * mu;
+  let c_liq = max(cparams.thermal.w, 1000.0);
+  let melt_rate = max(cparams.rates.z, 1e-4);
+
+  let ps = pore_out[flat];
+  let m_old = max(ps.x, 0.0);
+  let m_new = m_old + dm_melt;
+  // Melted ice enters at 0 C; any unspent budget returns its latent heat.
+  let q_refund = select(0.0, (dm_unspent * L_FUSION) / melt_rate, cparams.rates.z > 0.0);
+  let q_new = m_old * ps.y * c_liq + q_refund;
+  let t_new = select(0.0, clamp(q_new / max(m_new * c_liq, 1e-12), -60.0, 120.0), m_new > 1e-12);
+  pore_out[flat] = vec4<f32>(m_new, t_new, ps.z, ps.w);
+}
+
+// ============================================================================
+// 11. Saturation- & cavity-driven exfiltration into inactive FLIP particle
+//     slots (zero CPU round-trips; exact mass conservation; born at t_pore!).
+// ============================================================================
+@compute @workgroup_size(128)
+fn collect_dead_slots(
+  @builtin(global_invocation_id) gid: vec3<u32>,
+  @builtin(num_workgroups) nwg: vec3<u32>,
+) {
+  let pid = gid.x + gid.y * (nwg.x * 128u);
+  let count = min(cparams.overlap_size.w, arrayLength(&liq_particles));
+  if (pid >= count) { return; }
+  let flags = bitcast<u32>(liq_particles[pid].c2_flags.w);
+  if ((flags & 1u) != 0u) { return; }
+  let slot = atomicAdd(&dead_meta[0], 1u);
+  if (slot < arrayLength(&dead_slots)) {
+    dead_slots[slot] = pid;
+  }
+}
+
+@compute @workgroup_size(64)
+fn exfiltrate_pore_liquid(
+  @builtin(global_invocation_id) gid: vec3<u32>,
+  @builtin(num_workgroups) nwg: vec3<u32>,
+) {
+  let flat = gid.x + gid.y * (nwg.x * 64u);
+  let ox = cparams.overlap_size.x;
+  let oy = cparams.overlap_size.y;
+  let oz = cparams.overlap_size.z;
+  let total = ox * oy * oz;
+  if (flat >= total) { return; }
+
+  let dead_total = min(atomicLoad(&dead_meta[0]), arrayLength(&dead_slots));
+  if (dead_total == 0u) { return; }
+
+  let ps = pore_out[flat];
+  let m_pore = max(ps.x, 0.0);
+  let rest_pmass = cparams.sub.w;
+  if (m_pore < rest_pmass || rest_pmass <= 0.0) { return; }
+
+  let lx = i32(flat % ox);
+  let ly = i32((flat / ox) % oy);
+  let lz = i32(flat / (ox * oy));
+  let slice = ox * oy;
+  let ldx = cparams.liq_min_dx.w;
+  let v_c = ldx * ldx * ldx;
+  let rho_l = cparams.liq_max_rho.w;
+  let sc = snow_cell[flat];
+
+  var m_ex = 0.0;
+  var spawn_z = lz;
+
+  if (sc.y < 0.06 && sc.x <= 1e-9) {
+    // Open melted-out cavity: exfiltrate once water reaches impermeable ground
+    // or a saturated/glazed snow floor below (otherwise Darcy drains it down).
+    var supported = lz == 0;
+    if (!supported) {
+      let bidx = flat - slice;
+      let sc_b = snow_cell[bidx];
+      if (is_static_ground(lx, ly, lz - 1, sc_b)) {
+        supported = true;
+      } else if (sc_b.y >= 0.06 && (sc_b.z >= 0.45 * sc_b.y || sc_b.w <= 1e-6)) {
+        supported = true;
+      }
+    }
+    if (supported && !is_static_ground(lx, ly, lz, sc)) {
+      m_ex = m_pore;
+      spawn_z = lz;
+    }
+  } else {
+    // Over-saturated snow cell (e.g. meltwater/compaction exceeded pore space)
+    // with open air directly above -> seep excess out onto the cavity floor.
+    let cap = cell_pore_capacity(sc.x, sc.y, max(ps.z, 0.0), v_c, rho_l);
+    if (m_pore > cap * 1.03 && lz + 1 < i32(oz)) {
+      let aidx = flat + slice;
+      let sc_a = snow_cell[aidx];
+      if (sc_a.y < 0.12 && !is_static_ground(lx, ly, lz + 1, sc_a)) {
+        m_ex = m_pore - cap;
+        spawn_z = lz + 1;
+      }
+    }
+  }
+
+  if (m_ex < rest_pmass) { return; }
+  let want = min(u32(floor(m_ex / rest_pmass)), 8u);
+  let base = atomicAdd(&dead_meta[1], want);
+  if (base >= dead_total) { return; }
+  let got = min(want, dead_total - base);
+
+  let gx = cparams.overlap_min.x + u32(lx);
+  let gy = cparams.overlap_min.y + u32(ly);
+  let gz = cparams.overlap_min.z + u32(spawn_z);
+  let cell_min = cparams.liq_min_dx.xyz + vec3<f32>(f32(gx), f32(gy), f32(gz)) * ldx;
+  let vol = rest_pmass / max(rho_l, 1.0);
+  let flags = encode_liq_temp(1u, ps.y);
+
+  for (var k = 0u; k < got; k++) {
+    let pid = dead_slots[base + k];
+    let h0 = hash_u32(flat * 747796405u ^ (k + 1u) * 2891336453u ^ frame.control.x * 1664525u);
+    let h1 = hash_u32(h0 ^ 0x9e3779b9u);
+    let h2 = hash_u32(h1 ^ 0x85ebca6bu);
+    let j = vec3<f32>(
+      0.18 + 0.64 * (f32(h0 & 1023u) / 1023.0),
+      0.18 + 0.64 * (f32(h1 & 1023u) / 1023.0),
+      0.15 + 0.55 * (f32(h2 & 1023u) / 1023.0),
+    );
+    var np: LiqParticle;
+    np.pos_mass = vec4<f32>(cell_min + j * ldx, rest_pmass);
+    np.vel_vol = vec4<f32>(0.0, 0.0, -0.02, vol);
+    np.c0_wet = vec4<f32>(0.0);
+    np.c1_age = vec4<f32>(0.0, 0.0, 0.0, 1e-4);
+    np.c2_flags = vec4<f32>(0.0, 0.0, 0.0, bitcast<f32>(flags));
+    liq_particles[pid] = np;
+  }
+
+  let spawned_mass = f32(got) * rest_pmass;
+  let m_rem = max(0.0, m_pore - spawned_mass);
+  let keep = m_rem / max(m_pore, 1e-12);
+  pore_out[flat] = vec4<f32>(m_rem, ps.y, ps.z, ps.w);
+  let pd = dye_out[flat];
+  dye_out[flat] = pack_dye(unpack_dye_mass(pd) * keep, unpack_dye_rgb(pd));
+}
+
+// ============================================================================
+// 12. Liquid -> Snow Grid Momentum Impulse (runs after grid.settle per substep)
+// ============================================================================
 @compute @workgroup_size(64)
 fn liquid_to_snow_grid(
   @builtin(workgroup_id) wg: vec3<u32>,
@@ -685,24 +1466,20 @@ fn liquid_to_snow_grid(
   let snow_rho = max(frame.unit.w / max(sp * sp * sp, 1e-9), 80.0);
   let rho_ratio = clamp(cparams.liq_max_rho.w / snow_rho, 0.5, 8.0);
 
-  let k_drag = cparams.rates.x * liq.occ * (5.0 + 6.5 * rel_spd) * rho_ratio;
+  let k_drag = cparams.rates.x * liq.occ * (4.0 + 5.0 * rel_spd) * rho_ratio;
   let alpha = 1.0 - exp(-k_drag * step_dt);
   var v_new = v_snow + alpha * v_rel;
 
   let spd_pre = length(liq.vel);
-  if (spd_pre > 0.6) {
+  if (spd_pre > 1.2) {
     let jet_dir = liq.vel / max(spd_pre, 1e-5);
-    var lateral = liq.outward_dir - jet_dir * dot(liq.outward_dir, jet_dir);
-    let splash_lat = liq.vel_post - jet_dir * dot(liq.vel_post, jet_dir);
-    if (length(splash_lat) > 0.1) {
-      lateral = lateral + normalize(splash_lat) * 0.8;
-    }
+    let lateral = liq.outward_dir - jet_dir * dot(liq.outward_dir, jet_dir);
     let lat_len = length(lateral);
     if (lat_len > 0.05) {
-      let rim_dir = normalize(lateral / lat_len - 0.25 * jet_dir);
-      let eject_target = rim_dir * (spd_pre * 0.85);
-      let eject_alpha = 1.0 - exp(-cparams.rates.x * liq.occ * 8.0 * rho_ratio * step_dt);
-      v_new = mix(v_new, eject_target, eject_alpha * 0.65);
+      let rim_dir = normalize(lateral / lat_len - 0.22 * jet_dir);
+      let eject_target = rim_dir * (spd_pre * 0.72);
+      let eject_alpha = 1.0 - exp(-cparams.rates.x * liq.occ * 6.0 * rho_ratio * step_dt);
+      v_new = mix(v_new, eject_target, eject_alpha * 0.55);
     }
   }
 
@@ -711,12 +1488,12 @@ fn liquid_to_snow_grid(
   if (fastest > 0.5) {
     v_cell *= 0.5 / fastest;
   }
-  g_grid[at] = vec4(v_cell, g.w);
+  g_grid[at] = vec4<f32>(v_cell, g.w);
 }
 
 // ============================================================================
-// 6. Tight Localized Capillary Wicking: feathers wetness & stain 1-2 cells
-//    around soaked melt rims while strictly clamping untouched snow to 0.0!
+// 13. Tight 1-cell grain-level capillary rim feathering (keeps untouched snow
+//     strictly 0.0 white even over long multi-second runs).
 // ============================================================================
 @compute @workgroup_size(256)
 fn wick_stain(
@@ -728,15 +1505,25 @@ fn wick_stain(
   if (i >= counters_buf[0]) { return; }
 
   let own = wet_in[i];
-  if (wick <= 0.0 || (cparams.liq_dims.w & 1u) == 0u) {
+  if (wick <= 0.0) {
     wet_out[i] = own;
     return;
   }
 
   let s_dx = frame.origin_dx.w;
   let world_p = frame.origin_dx.xyz + (vec3<f32>(s_place[i].xyz) / FX) * s_dx;
-  let pad = 4.0 * s_dx;
+  let pad = 3.0 * s_dx;
   if (any(world_p < cparams.liq_min_dx.xyz - pad) || any(world_p > cparams.liq_max_rho.xyz + pad)) {
+    wet_out[i] = own;
+    return;
+  }
+
+  let own_wg = unpack_ws_wg(own);
+  let own_stain = unpack_ws_stain_amt(own);
+  let own_rgb = unpack_ws_rgb(own);
+  let own_melt = unpack_ws_melt(own);
+  // Frozen glaze stops capillary wicking.
+  if (own_wg.y > 0.5) {
     wet_out[i] = own;
     return;
   }
@@ -746,17 +1533,17 @@ fn wick_stain(
   let pages = frame.pages.xyz;
   let max_cell = vec3<i32>(pages * 4u) - 1;
 
-  var max_wet = own.x;
-  var max_stain = own.y;
-  var rgb_sum = vec3(0.0);
+  var max_wet = own_wg.x;
+  var max_stain = own_stain;
+  var rgb_sum = vec3<f32>(0.0);
   var rgb_w = 0.0;
   var samples = 0u;
 
   for (var dz = -1; dz <= 1 && samples < 24u; dz++) {
     for (var dy = -1; dy <= 1 && samples < 24u; dy++) {
       for (var dx_i = -1; dx_i <= 1 && samples < 24u; dx_i++) {
-        let c = base + vec3(dx_i, dy, dz);
-        if (any(c < vec3(0)) || any(c > max_cell)) { continue; }
+        let c = base + vec3<i32>(dx_i, dy, dz);
+        if (any(c < vec3<i32>(0)) || any(c > max_cell)) { continue; }
         let b = vec3<u32>(c) >> vec3(2u);
         let slot = s_full_pages[page_of(b, pages)];
         if (slot == 0u) { continue; }
@@ -766,11 +1553,13 @@ fn wick_stain(
         let end = min(s_cells[bin + 1u], start + 2u);
         for (var n = start; n < end && samples < 24u; n++) {
           let nb = wet_in[n];
-          if (nb.x > max_wet) { max_wet = nb.x; }
-          if (nb.y > max_stain) { max_stain = nb.y; }
-          if (nb.y > 0.20) {
-            rgb_sum += nb.y * unpack_stain_rgb(nb);
-            rgb_w += nb.y;
+          let nb_w = unpack_ws_wg(nb).x;
+          let nb_s = unpack_ws_stain_amt(nb);
+          if (nb_w > max_wet) { max_wet = nb_w; }
+          if (nb_s > max_stain) { max_stain = nb_s; }
+          if (nb_s > 0.25) {
+            rgb_sum += nb_s * unpack_ws_rgb(nb);
+            rgb_w += nb_s;
           }
           samples += 1u;
         }
@@ -778,21 +1567,17 @@ fn wick_stain(
     }
   }
 
-  // Strict capillary threshold: only wicks 1-2 cells (~2-4 cm) from saturated
-  // slush (max_stain > 0.25), decaying to exact 0.0 beyond ~3 cm so untouched
-  // snow stays 100% crisp cold white even over long multi-second simulations!
-  let rate = clamp(wick * cparams.extra.w * 5.0, 0.0, 0.35);
-  let target_wet = max(max_wet - 0.20, 0.0) * 0.70;
-  let target_stain = max(max_stain - 0.24, 0.0) * 0.65;
-  let new_wet = select(own.x, mix(own.x, target_wet, rate), target_wet > own.x);
-  var new_stain = own.y;
-  var new_rgb = unpack_stain_rgb(own);
-  if (target_stain > own.y && rgb_w > 1e-6) {
+  let rate = clamp(wick * cparams.extra.w * 4.0, 0.0, 0.30);
+  let target_wet = max(max_wet - 0.28, 0.0) * 0.58;
+  let target_stain = max(max_stain - 0.30, 0.0) * 0.55;
+  let new_wet = select(own_wg.x, mix(own_wg.x, target_wet, rate), target_wet > own_wg.x);
+  var new_stain = own_stain;
+  var new_rgb = own_rgb;
+  if (target_stain > own_stain && rgb_w > 1e-6) {
     let nb_rgb = rgb_sum / rgb_w;
-    let added = (target_stain - own.y) * rate;
-    new_rgb = (new_rgb * own.y + nb_rgb * added) / max(own.y + added, 1e-6);
-    new_stain = own.y + added;
+    let added = (target_stain - own_stain) * rate;
+    new_rgb = (new_rgb * own_stain + nb_rgb * added) / max(own_stain + added, 1e-6);
+    new_stain = own_stain + added;
   }
-  let zw = pack_stain_zw(new_rgb, unpack_melt(own));
-  wet_out[i] = vec4(clamp(new_wet, 0.0, 1.0), clamp(new_stain, 0.0, 1.0), zw.x, zw.y);
+  wet_out[i] = pack_ws(new_wet, own_wg.y, new_stain, new_rgb, own_melt);
 }

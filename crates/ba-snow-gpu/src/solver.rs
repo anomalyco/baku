@@ -687,7 +687,7 @@ impl SnowSolver {
                         .materials
                         .get(p.material as usize)
                         .map_or(0.0, |m| m.wetness);
-                    [w, 0.0, 0.0, 0.0]
+                    crate::coupling::pack_wet_stain_init(w)
                 })
                 .collect();
             q.write_buffer(
@@ -1190,8 +1190,8 @@ impl SnowSolver {
         }
         let mut encoder = self.ctx.device.create_command_encoder(&Default::default());
         encoder.clear_buffer(&self.buffers[&Load], 0, None);
-        if let Some((liq, _)) = coupled {
-            self.encode_liquid_to_snow_particles(&mut encoder, liq);
+        if let Some((liq, cfg)) = coupled {
+            self.encode_liquid_to_snow_particles(&mut encoder, liq, cfg);
         }
         let mut done = 0;
         let mut step = 0;
@@ -1423,12 +1423,20 @@ impl SnowSolver {
         pass.dispatch_workgroups_indirect(&self.buffers[&Args], 0);
     }
 
+    pub(crate) fn ensure_materials_uploaded(&mut self) -> SnowResult<()> {
+        let table = self.material_table();
+        self.upload(Materials, "snow materials", &table)
+    }
+
     fn encode_wake_from_liquid(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         liq: &ba_fluid_gpu::LiquidCouplingView<'_>,
     ) {
         let Some(gpu) = &self.coupling else {
+            return;
+        };
+        let (Some([pore_a, _]), Some(mb)) = (&gpu.pore_state, &gpu.melt_budget) else {
             return;
         };
         let bind = gpu.wake_from_liquid.bind(
@@ -1440,6 +1448,8 @@ impl SnowSolver {
                 (17, liq.grid_vel),
                 (19, &self.buffers[&Found]),
                 (20, &self.buffers[&Stir]),
+                (26, pore_a),
+                (33, mb),
             ],
         );
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -1455,8 +1465,18 @@ impl SnowSolver {
         &self,
         encoder: &mut wgpu::CommandEncoder,
         liq: &ba_fluid_gpu::LiquidCouplingView<'_>,
+        cfg: &crate::SnowLiquidCoupling,
     ) {
         let Some(gpu) = &self.coupling else {
+            return;
+        };
+        let (Some(sc), Some([pore_a, _]), Some([dye_a, _]), Some(mb), Some(ma)) = (
+            &gpu.snow_cell,
+            &gpu.pore_state,
+            &gpu.pore_dye,
+            &gpu.melt_budget,
+            &gpu.melt_actual,
+        ) else {
             return;
         };
         let p = self.particle_side;
@@ -1469,14 +1489,59 @@ impl SnowSolver {
                 (7, &gpu.params),
                 (8, &self.buffers[&Place(p)]),
                 (10, &self.buffers[&Motion(p)]),
+                (13, sc),
                 (17, liq.grid_vel),
                 (18, liq.impact_accum.unwrap_or(liq.grid_vel_prev)),
                 (21, &self.buffers[&StrainA(p)]),
                 (22, &self.buffers[&StrainB(p)]),
                 (23, &self.buffers[&Materials]),
-                (26, gpu.liq_temp.as_ref().expect("liq_temp")),
+                (26, pore_a),
+                (28, dye_a),
+                (33, mb),
+                (34, ma),
             ],
         );
+        let ov_total = gpu.last_overlap_size[0]
+            .saturating_mul(gpu.last_overlap_size[1])
+            .saturating_mul(gpu.last_overlap_size[2]);
+        let do_exfil =
+            ov_total > 0 && liq.particle_count > 0 && cfg.wet_rate > 0.0 && gpu.dead_slots.is_some();
+        if do_exfil {
+            encoder.clear_buffer(&gpu.dead_meta, 0, None);
+        }
+        let commit_bind = (ov_total > 0).then(|| {
+            gpu.commit_meltwater
+                .bind(&self.ctx, &[(7, &gpu.params), (27, pore_a), (33, mb), (34, ma)])
+        });
+        let exfil_binds = if do_exfil {
+            let ds = gpu.dead_slots.as_ref().expect("dead_slots");
+            let collect = gpu.collect_dead_slots.bind(
+                &self.ctx,
+                &[
+                    (7, &gpu.params),
+                    (35, liq.particles),
+                    (37, ds),
+                    (38, &gpu.dead_meta),
+                ],
+            );
+            let exfil = gpu.exfiltrate_pore_liquid.bind(
+                &self.ctx,
+                &[
+                    (6, &self.buffers[&Now]),
+                    (7, &gpu.params),
+                    (13, sc),
+                    (27, pore_a),
+                    (29, dye_a),
+                    (35, liq.particles),
+                    (36, liq.obs_sdf),
+                    (37, ds),
+                    (38, &gpu.dead_meta),
+                ],
+            );
+            Some((collect, exfil))
+        } else {
+            None
+        };
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("snow liquid particles"),
             timestamp_writes: None,
@@ -1484,6 +1549,22 @@ impl SnowSolver {
         pass.set_pipeline(&gpu.liquid_to_snow_particles.pipeline);
         pass.set_bind_group(0, &bind, &[]);
         pass.dispatch_workgroups_indirect(&self.buffers[&Args], 16);
+        if let Some(cb) = &commit_bind {
+            let (gx, gy, gz) = crate::coupling::flat_groups(ov_total, 64);
+            pass.set_pipeline(&gpu.commit_meltwater.pipeline);
+            pass.set_bind_group(0, cb, &[]);
+            pass.dispatch_workgroups(gx, gy, gz);
+        }
+        if let Some((collect, exfil)) = &exfil_binds {
+            let (px, py, pz) = crate::coupling::flat_groups(liq.particle_count, 128);
+            pass.set_pipeline(&gpu.collect_dead_slots.pipeline);
+            pass.set_bind_group(0, collect, &[]);
+            pass.dispatch_workgroups(px, py, pz);
+            let (gx, gy, gz) = crate::coupling::flat_groups(ov_total, 64);
+            pass.set_pipeline(&gpu.exfiltrate_pore_liquid.pipeline);
+            pass.set_bind_group(0, exfil, &[]);
+            pass.dispatch_workgroups(gx, gy, gz);
+        }
     }
 
     fn encode_wick_stain(&self, encoder: &mut wgpu::CommandEncoder) {
@@ -1599,7 +1680,6 @@ impl SnowSolver {
                 (18, liq.impact_accum.unwrap_or(liq.grid_vel_prev)),
                 (24, &self.buffers[&Keys(l)]),
                 (25, &self.buffers[&Grid(l)]),
-                (26, gpu.liq_temp.as_ref().expect("liq_temp")),
             ],
         );
 

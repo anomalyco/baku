@@ -216,7 +216,9 @@ pub(super) fn rain_attribute(
     let mesh_id = scene::id(4, i);
     let mesh = &graph.meshes[&mesh_id];
     anyhow::ensure!(values.len() == mesh.positions.len(), "invalid rain weights");
-    graph.entities.get_mut(&scene::id(3, i)).unwrap().visibility &= !32;
+    if matches!(label, ".cycles.attr.rain_weight" | ".cycles.attr.wet_mask") {
+        graph.entities.get_mut(&scene::id(3, i)).unwrap().visibility &= !32;
+    }
     scene::mesh_attribute_hashed(
         &mut graph.assets,
         mesh,

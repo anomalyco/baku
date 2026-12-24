@@ -229,8 +229,11 @@ impl FluidSession {
         if let Some(charts) = self.charts.get() {
             return Ok(charts);
         }
-        let charts =
-            wetting::automatic(self.require_domain()?, &self.colliders, self.film_config())?;
+        let mut resolved = self.require_domain()?.clone();
+        if let Some(ctx) = &self.ctx {
+            resolved.memory_budget.max_vram_bytes = resolved.memory_budget.resolve(&ctx.summary);
+        }
+        let charts = wetting::automatic(&resolved, &self.colliders, self.film_config())?;
         Ok(self.charts.get_or_init(|| charts))
     }
 

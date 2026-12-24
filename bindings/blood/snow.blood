@@ -393,7 +393,7 @@ pub fn Scene.snow_contact(s: Scene, index: u32, solid: u32) -> [f32; 6] needs { 
 /// flash one by one.
 priv fn snow_look(s: Scene, name: str, grain: f32, sparkle: f32) -> Mat needs { Baku } fails { BaError } {
     let g = s.graph(name)?
-    let state = g.attribute(".cycles.attr.snow_state")?
+    let state = g.attribute(".cycles.attr.snow_state")?.vec("missing", [0.0, 0.0, 0.0])?.float("missing_alpha", 0.0)?
     let rgb = g.node("separate_color")?.input("color", state, "color")?
     let pos = g.geometry()?
     let packed = g.map_range(0.04, 0.5, 0.0, 1.0, true)?.input("value", rgb, "r")?
@@ -417,46 +417,90 @@ priv fn snow_look(s: Scene, name: str, grain: f32, sparkle: f32) -> Mat needs { 
 
     let rough = g.map_range(0.0, 1.0, 0.82, 0.42, true)?.input("value", packed, "result")?
     let depth = g.map_range(0.0, 1.0, 0.016, 0.0015, true)?.input("value", packed, "result")?
-    // Explicitly set missing_alpha=0 AND gate on length(stain.color)>0 so ordinary
-    // static meshes without snow_stain ALWAYS render as bright dry white snow (never black chrome!).
+    // Multi-phase porous snow / wet-snow / stained-slush / refrozen-glaze optics.
+    // All missing attributes default to 0 (and stain alpha is gated by length(color))
+    // so ordinary static meshes always render as bright crisp white dry snow.
     let stain = g.attribute(".cycles.attr.snow_stain")?.vec("missing", [0.0, 0.0, 0.0])?.float("missing_alpha", 0.0)?
+    let glaze_attr = g.attribute(".cycles.attr.snow_glaze")?.vec("missing", [0.0, 0.0, 0.0])?.float("missing_alpha", 0.0)?
+    let glaze_sep = g.node("separate_color")?.input("color", glaze_attr, "color")?
+    let glaze_inv = g.map_range(0.0, 1.0, 1.0, 0.0, true)?.input("value", glaze_sep, "r")?
+
     let stain_len = g.vector_math("length")?.input("vector1", stain, "color")?
     let color_present = g.map_range(0.005, 0.03, 0.0, 1.0, true)?.input("value", stain_len, "value")?
     let stain_safe = g.math("multiply")?.input("value1", stain, "alpha")?.input("value2", color_present, "result")?
 
-    let slush_noise = g.noise(115.0, 6.0, 0.72)?.input("vector", pos, "position")?
-    let slush_jitter = g.map_range(0.25, 0.75, -0.09, 0.09, true)?.input("value", slush_noise, "fac")?
-    let stain_raw = g.math("add")?.input("value1", stain_safe, "value")?.input("value2", slush_jitter, "result")?
-    let stain_gate = g.map_range(0.02, 0.08, 0.0, 1.0, true)?.input("value", stain_safe, "value")?
+    let slush_noise = g.noise(145.0, 10.0, 0.82)?.input("vector", pos, "position")?
+    let grain_vor = g.voronoi(900.0, "f1")?.input("vector", pos, "position")?
+    let grain_jitter = g.map_range(0.28, 0.72, -0.10, 0.10, true)?.input("value", fine, "fac")?
+    let slush_jitter = g.map_range(0.28, 0.72, -0.11, 0.11, true)?.input("value", slush_noise, "fac")?
+    let total_jitter = g.math("add")?.input("value1", grain_jitter, "result")?.input("value2", slush_jitter, "result")?
+
+    let wet_base = g.map_range(0.06, 0.88, 0.0, 1.0, true)?.input("value", rgb, "b")?
+    let wet_raw = g.math("add")?.input("value1", wet_base, "result")?.input("value2", total_jitter, "value")?
+    let wet_gate = g.map_range(0.01, 0.10, 0.0, 1.0, true)?.input("value", wet_base, "result")?
+    let wet_eff = g.math("multiply")?.input("value1", wet_raw, "value")?.input("value2", wet_gate, "result")?
+
+    let stain_raw = g.math("add")?.input("value1", stain_safe, "value")?.input("value2", total_jitter, "value")?
+    let stain_gate = g.map_range(0.01, 0.07, 0.0, 1.0, true)?.input("value", stain_safe, "value")?
     let stain_eff = g.math("multiply")?.input("value1", stain_raw, "value")?.input("value2", stain_gate, "result")?
+    let wet_or_stain = g.math("maximum")?.input("value1", wet_eff, "value")?.input("value2", stain_eff, "value")?
 
-    let slush_bump_str = g.map_range(0.05, 0.65, 0.0, 1.25, true)?.input("value", stain_eff, "value")?
-    let b3 = g.bump(1.0, 0.0085)?.input("strength", slush_bump_str, "result")?.input("height", slush_noise, "fac")?.input("normal", b2, "normal")?
+    let grain_bump_raw = g.map_range(0.04, 0.55, 0.0, 0.85, true)?.input("value", wet_or_stain, "value")?
+    let grain_bump_str = g.math("multiply")?.input("value1", grain_bump_raw, "result")?.input("value2", glaze_inv, "result")?
+    let b3 = g.bump(1.0, 0.0022)?.input("strength", grain_bump_str, "value")?.input("height", grain_vor, "distance")?.input("normal", b2, "normal")?
+    let pit_bump_raw = g.map_range(0.05, 0.60, 0.0, 1.15, true)?.input("value", wet_or_stain, "value")?
+    let pit_bump_str = g.math("multiply")?.input("value1", pit_bump_raw, "result")?.input("value2", glaze_inv, "result")?
+    let b4 = g.bump(1.0, 0.0075)?.input("strength", pit_bump_str, "value")?.input("height", slush_noise, "fac")?.input("normal", b3, "normal")?
+    let coat_bump_str = g.map_range(0.0, 1.0, 0.90, 0.0, true)?.input("value", glaze_sep, "r")?
+    let b_coat = g.bump(1.0, 0.0024)?.input("strength", coat_bump_str, "result")?.input("height", grain_vor, "distance")?
 
-    let deep_stain = g.vector_math("scale")?.input("vector1", stain, "color")?.float("scale", 0.20)?
-    let sat_fac = g.map_range(0.28, 0.80, 0.0, 1.0, true)?.input("value", stain_eff, "value")?
+    let wet_dark_fac = g.map_range(0.0, 0.62, 0.0, 0.88, true)?.input("value", wet_eff, "value")?
+    let wet_color = g.mix_color("mix", 0.0)?.input("fac", wet_dark_fac, "result")?.input("a", color, "vector")?.vec("b", [0.16, 0.21, 0.29])?
+
+    let deep_stain = g.vector_math("scale")?.input("vector1", stain, "color")?.float("scale", 0.24)?
+    let sat_fac = g.map_range(0.32, 0.90, 0.0, 1.0, true)?.input("value", stain_eff, "value")?
     let stain_albedo = g.mix_color("mix", 0.0)?.input("fac", sat_fac, "result")?.input("a", stain, "color")?.input("b", deep_stain, "vector")?
-    let albedo_fac = g.map_range(0.04, 0.48, 0.0, 0.98, true)?.input("value", stain_eff, "value")?
-    let final_color = g.mix_color("mix", 0.0)?.input("fac", albedo_fac, "result")?.input("a", color, "vector")?.input("b", stain_albedo, "result")?
-    let rough_scale = g.map_range(0.08, 0.70, 1.0, 0.48, true)?.input("value", stain_eff, "value")?
-    let final_rough = g.math("multiply")?.input("value1", rough, "result")?.input("value2", rough_scale, "result")?
-    let wet_coat = g.map_range(0.22, 0.80, 0.0, 0.28, true)?.input("value", stain_eff, "value")?
-    let stain_sss_scaled = g.vector_math("scale")?.input("vector1", stain, "color")?.float("scale", 2.0)?
-    let stain_sss = g.vector_math("add")?.input("vector1", stain_sss_scaled, "vector")?.vec("vector2", [0.12, 0.03, 0.03])?
-    let sss_fac = g.map_range(0.06, 0.55, 0.0, 1.0, true)?.input("value", stain_eff, "value")?
+    let grain_shade = g.map_range(0.28, 0.72, 0.58, 1.38, true)?.input("value", slush_noise, "fac")?
+    let stain_grained = g.vector_math("scale")?.input("vector1", stain_albedo, "result")?.input("scale", grain_shade, "result")?
+    let albedo_fac = g.map_range(0.02, 0.36, 0.0, 0.98, true)?.input("value", stain_eff, "value")?
+    let final_color = g.mix_color("mix", 0.0)?.input("fac", albedo_fac, "result")?.input("a", wet_color, "result")?.input("b", stain_grained, "vector")?
+
+    let damp_rough = g.map_range(0.0, 0.68, 1.0, 0.86, true)?.input("value", wet_eff, "value")?
+    let slush_rough = g.map_range(0.68, 0.96, 1.0, 0.52, true)?.input("value", wet_eff, "value")?
+    let rough_mul = g.math("multiply")?.input("value1", damp_rough, "result")?.input("value2", slush_rough, "result")?
+    let rough_wet = g.math("multiply")?.input("value1", rough, "result")?.input("value2", rough_mul, "value")?
+    let grain_r_var = g.map_range(0.05, 0.65, -0.10, 0.14, true)?.input("value", grain_vor, "distance")?
+    let grain_r_gated = g.math("multiply")?.input("value1", grain_r_var, "result")?.input("value2", wet_or_stain, "value")?
+    let rough_grained = g.math("add")?.input("value1", rough_wet, "value")?.input("value2", grain_r_gated, "value")?
+    let final_rough = g.map_range(0.0, 1.0, 0.22, 0.92, true)?.input("value", rough_grained, "value")?
+
+    let slush_coat_base = g.map_range(0.68, 0.95, 0.0, 0.28, true)?.input("value", wet_base, "result")?
+    let grain_crest = g.map_range(0.05, 0.48, 1.0, 0.15, true)?.input("value", grain_vor, "distance")?
+    let slush_coat = g.math("multiply")?.input("value1", slush_coat_base, "result")?.input("value2", grain_crest, "result")?
+    let glaze_coat = g.map_range(0.02, 0.70, 0.0, 0.92, true)?.input("value", glaze_sep, "r")?
+    let final_coat = g.math("maximum")?.input("value1", slush_coat, "value")?.input("value2", glaze_coat, "result")?
+    let coat_rough = g.map_range(0.0, 0.70, 0.20, 0.035, true)?.input("value", glaze_sep, "r")?
+
+    let stain_sss_scaled = g.vector_math("scale")?.input("vector1", stain, "color")?.float("scale", 2.2)?
+    let stain_sss = g.vector_math("add")?.input("vector1", stain_sss_scaled, "vector")?.vec("vector2", [0.02, 0.02, 0.02])?
+    let sss_fac = g.map_range(0.05, 0.50, 0.0, 1.0, true)?.input("value", stain_eff, "value")?
     let final_sss = g.mix_color("mix", 0.0)?.input("fac", sss_fac, "result")?.vec("a", [0.55, 0.76, 1.0])?.input("b", stain_sss, "vector")?
-    let depth_scale = g.map_range(0.06, 0.55, 1.0, 0.14, true)?.input("value", stain_eff, "value")?
+    let sss_weight = g.map_range(0.0, 0.85, 1.0, 0.22, true)?.input("value", wet_or_stain, "value")?
+    let depth_scale = g.map_range(0.05, 0.65, 1.0, 0.14, true)?.input("value", wet_or_stain, "value")?
     let final_depth = g.math("multiply")?.input("value1", depth, "result")?.input("value2", depth_scale, "result")?
     let body = g.bsdf()
+        .float("ior", 1.31)?
+        .float("specular_ior_level", 0.50)?
+        .float("coat_ior", 1.333)?
         .input("base_color", final_color, "result")?
-        .input("roughness", final_rough, "value")?
-        .input("coat", wet_coat, "result")?
-        .float("coat_roughness", 0.18)?
-        .float("subsurface_weight", 1.0)?
+        .input("roughness", final_rough, "result")?
+        .input("coat", final_coat, "value")?
+        .input("coat_roughness", coat_rough, "result")?
+        .input("coat_normal", b_coat, "normal")?
+        .input("subsurface_weight", sss_weight, "result")?
         .input("subsurface_radius", final_sss, "result")?
         .input("subsurface_scale", final_depth, "value")?
-        .float("specular_ior_level", 0.32)?
-        .input("normal", b3, "normal")?
+        .input("normal", b4, "normal")?
 
     // Facets: every cell is one crystal with its own mirror direction.
     let cells = g.voronoi(1250.0, "f1")?.input("vector", pos, "position")?
@@ -467,8 +511,10 @@ priv fn snow_look(s: Scene, name: str, grain: f32, sparkle: f32) -> Mat needs { 
     let facet = g.vector_math("normalize")?.input("vector1", facing, "vector")?
     let lit = g.map_range(1.0 - sparkle, 1.0 - sparkle + 0.004, 0.0, 0.6, true)?.input("value", chance, "b")?
     let mirror = g.node("glossy_bsdf")?.vec("color", [0.95, 0.97, 1.0])?.float("roughness", 0.13)?.input("normal", facet, "vector")?
-    let dry_sparkle = g.map_range(0.0, 0.35, 1.0, 0.0, true)?.input("value", stain_safe, "value")?
-    let final_lit = g.math("multiply")?.input("value1", lit, "result")?.input("value2", dry_sparkle, "result")?
+    let dry_sparkle = g.map_range(0.0, 0.35, 1.0, 0.0, true)?.input("value", wet_or_stain, "value")?
+    let slush_glint = g.map_range(0.68, 0.95, 0.0, 0.65, true)?.input("value", wet_base, "result")?
+    let sparkle_mask = g.math("maximum")?.input("value1", dry_sparkle, "result")?.input("value2", slush_glint, "result")?
+    let final_lit = g.math("multiply")?.input("value1", lit, "result")?.input("value2", sparkle_mask, "value")?
     let mix = g.mix_shader(0.0)?
         .input("fac", final_lit, "value")?
         .input("closure1", body, "BSDF")?

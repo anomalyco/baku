@@ -1383,6 +1383,7 @@ impl GpuMesher {
     /// two-dimensional dispatch.
     pub fn new(ctx: Arc<GpuContext>, mut config: DomainConfig) -> FluidResult<Self> {
         config.validate()?;
+        config.memory_budget.max_vram_bytes = config.memory_budget.resolve(&ctx.summary);
 
         let limits = ctx.device.limits();
         let scale = config.effective_surface_scale(

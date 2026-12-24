@@ -205,6 +205,25 @@ pub struct GpuAdapterSummary {
     pub max_buffer_size: u64,
     /// Largest storage-buffer binding the device will accept, in bytes.
     pub max_storage_buffer_binding_size: u64,
+    /// Total device-local VRAM reported by the backend, in bytes (`0` when unavailable).
+    #[serde(default)]
+    pub device_local_vram_bytes: u64,
+}
+
+impl GpuAdapterSummary {
+    /// Default VRAM budget derived from the adapter when `MemoryBudgetConfig` is auto.
+    ///
+    /// Uses 90% of reported device-local VRAM (leaving headroom for the driver,
+    /// OS and renderer), or falls back to `max_buffer_size` when the backend
+    /// does not expose physical heap sizes.
+    #[must_use]
+    pub fn default_vram_budget_bytes(&self) -> u64 {
+        if self.device_local_vram_bytes > 0 {
+            self.device_local_vram_bytes.saturating_mul(9) / 10
+        } else {
+            self.max_buffer_size.max(4 * 1024 * 1024 * 1024)
+        }
+    }
 }
 
 /// The shared `wgpu` device and queue used by every GPU fluid pipeline.
@@ -333,6 +352,7 @@ impl GpuContext {
         #[cfg(not(target_os = "linux"))]
         let (device, queue) = request()?;
         let limits = device.limits();
+        let device_local_vram_bytes = query_device_local_vram(&adapter);
         let summary = GpuAdapterSummary {
             name: info.name,
             backend: info.backend.to_string(),
@@ -340,6 +360,7 @@ impl GpuContext {
             max_storage_buffers: limits.max_storage_buffers_per_shader_stage,
             max_buffer_size: limits.max_buffer_size,
             max_storage_buffer_binding_size: limits.max_storage_buffer_binding_size,
+            device_local_vram_bytes,
         };
 
         // Only now, with a live device in hand, does the process count as
@@ -597,6 +618,36 @@ fn negotiate_limits(adapter_limits: &wgpu::Limits) -> wgpu::Limits {
         // Defensive: never hand a device request limits its adapter rejected.
         limits.or_worse_values_from(adapter_limits)
     }
+}
+
+/// Queries the largest `DEVICE_LOCAL` Vulkan memory heap on Linux; returns `0`
+/// when running on another backend or when the HAL handle is unavailable.
+fn query_device_local_vram(adapter: &wgpu::Adapter) -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: read-only query of Vulkan physical device memory properties
+        // on the live adapter handle while the adapter is borrowed.
+        unsafe {
+            if let Some(hal) = adapter.as_hal::<wgpu::hal::api::Vulkan>() {
+                let instance = hal.shared_instance().raw_instance();
+                let props = instance.get_physical_device_memory_properties(hal.raw_physical_device());
+                let count = (props.memory_heap_count as usize).min(props.memory_heaps.len());
+                let mut best = 0_u64;
+                for heap in &props.memory_heaps[..count] {
+                    if heap
+                        .flags
+                        .contains(ash::vk::MemoryHeapFlags::DEVICE_LOCAL)
+                    {
+                        best = best.max(heap.size);
+                    }
+                }
+                return best;
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = adapter;
+    0
 }
 
 /// Stable string form of a `wgpu` adapter class for [`GpuAdapterSummary`].

@@ -78,7 +78,7 @@ fn hash_coupling(
     resolved_temp_c: f32,
 ) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
-    h.update(b"ba_snow_liquid_coupled_v2");
+    h.update(b"ba_snow_liquid_coupled_v3");
     h.update(&liq_hash);
     h.update(&snow_hash);
     h.update(&[u8::from(cfg.enabled)]);

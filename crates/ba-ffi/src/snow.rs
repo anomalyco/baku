@@ -1083,6 +1083,8 @@ fn built_snow_graph(d: &mut Document, grain: f32, sparkle: f32) -> Result<Materi
     let mut g = MaterialGraph::principled([0.8; 3]);
     let state = shader::add(&mut g, "attribute")?;
     shader::set(&mut g, state, "attribute", Str(".cycles.attr.snow_state".into()))?;
+    shader::set(&mut g, state, "missing", F3([0.0, 0.0, 0.0]))?;
+    shader::set(&mut g, state, "missing_alpha", F32(0.0))?;
     let rgb = shader::add(&mut g, "separate_color")?;
     shader::link(&mut g, state, "color", rgb, "color")?;
     let pos = shader::add(&mut g, "geometry")?;
@@ -1158,124 +1160,242 @@ fn built_snow_graph(d: &mut Document, grain: f32, sparkle: f32) -> Result<Materi
     let depth = map_range(&mut g, r::DEPTH_RANGE)?;
     shader::link(&mut g, packed, "result", depth, "value")?;
 
-    // Optional snow-liquid coupling stain & thermal melt slush response from
-    // `.cycles.attr.snow_stain` (color = linear pigment RGB, alpha = stain_amount 0..1).
-    // Strict lower cutoff (0.04) guarantees untouched snow stays 100% crisp cold white.
+    let math2 = |g: &mut MaterialGraph, op: &str| -> Result<u32> {
+        let id = shader::add(g, "math")?;
+        shader::set(g, id, "math_type", Enum(op.into()))?;
+        Ok(id)
+    };
+    let mix_c = |g: &mut MaterialGraph, op: &str| -> Result<u32> {
+        let id = shader::add(g, "mix")?;
+        shader::set(g, id, "mix_type", Enum(op.into()))?;
+        shader::set(g, id, "use_clamp", Bool(true))?;
+        Ok(id)
+    };
+
+    // Multi-phase porous snow / wet-snow / stained-slush / refrozen-glaze optics:
+    //   - `snow_state.b` = pore-water saturation S_w in [0, 1] (0.05 base for packed snow)
+    //   - `snow_stain`   = (linear pigment RGB, stain_amount A in [0, 1])
+    //   - `snow_glaze.r` = refrozen ice glaze G in [0, 1]
+    // All three default to 0 on static meshes without attributes -> crisp bright white snow!
     let stain = shader::add(&mut g, "attribute")?;
     shader::set(&mut g, stain, "attribute", Str(".cycles.attr.snow_stain".into()))?;
     shader::set(&mut g, stain, "missing", F3([0.0, 0.0, 0.0]))?;
     shader::set(&mut g, stain, "missing_alpha", F32(0.0))?;
 
+    let glaze_attr = shader::add(&mut g, "attribute")?;
+    shader::set(&mut g, glaze_attr, "attribute", Str(".cycles.attr.snow_glaze".into()))?;
+    shader::set(&mut g, glaze_attr, "missing", F3([0.0, 0.0, 0.0]))?;
+    shader::set(&mut g, glaze_attr, "missing_alpha", F32(0.0))?;
+    let glaze_sep = shader::add(&mut g, "separate_color")?;
+    shader::link(&mut g, glaze_attr, "color", glaze_sep, "color")?;
+    let glaze_inv = map_range(&mut g, [0.0, 1.0, 1.0, 0.0])?;
+    shader::link(&mut g, glaze_sep, "r", glaze_inv, "value")?;
+
     // Fail-safe guard for static meshes without snow_stain (even in engines where
-    // missing attribute alpha defaults to 1.0): missing color is [0,0,0] so
-    // length(stain.color) == 0 forces stain_amt === 0.0 (bright white dry snow,
-    // never black chrome!).
+    // missing attribute alpha defaults to 1.0): length(stain.color) == 0 forces 0.
     let stain_len = shader::add(&mut g, "vector_math")?;
     shader::set(&mut g, stain_len, "math_type", Enum("length".into()))?;
     shader::link(&mut g, stain, "color", stain_len, "vector1")?;
     let color_present = map_range(&mut g, [0.005, 0.03, 0.0, 1.0])?;
     shader::link(&mut g, stain_len, "value", color_present, "value")?;
-    let stain_safe = shader::add(&mut g, "math")?;
-    shader::set(&mut g, stain_safe, "math_type", Enum("multiply".into()))?;
+    let stain_safe = math2(&mut g, "multiply")?;
     shader::link(&mut g, stain, "alpha", stain_safe, "value1")?;
     shader::link(&mut g, color_present, "result", stain_safe, "value2")?;
 
-    // Granular crystal-scale noise modulates the capillary wicking boundary and
-    // adds coarse pitted icy-slush bump along melted rims (never smooth wax!).
-    let slush_noise = noise(&mut g, [115.0, 6.0, 0.72])?;
-    let slush_jitter = map_range(&mut g, [0.25, 0.75, -0.09, 0.09])?;
+    // Organic multi-octave fractal crushed-ice noise (no circular polka dots!)
+    // paired with fine ~1.1 mm (900 m^-1) Voronoi F1 micro-crystal bump/glints.
+    let slush_noise = noise(&mut g, [145.0, 10.0, 0.82])?;
+    let grain_vor = shader::add(&mut g, "voronoi_texture")?;
+    shader::set(&mut g, grain_vor, "scale", F32(900.0))?;
+    shader::set(&mut g, grain_vor, "feature", Enum("f1".into()))?;
+    shader::link(&mut g, pos, "position", grain_vor, "vector")?;
+
+    // Drive capillary-rim jitter from fine (420 m^-1) + slush (145 m^-1) fractal
+    // noise so wicking feathers organically like real porous snow crystals.
+    let grain_jitter = map_range(&mut g, [0.28, 0.72, -0.10, 0.10])?;
+    shader::link(&mut g, fine, "fac", grain_jitter, "value")?;
+    let slush_jitter = map_range(&mut g, [0.28, 0.72, -0.11, 0.11])?;
     shader::link(&mut g, slush_noise, "fac", slush_jitter, "value")?;
-    let stain_raw = shader::add(&mut g, "math")?;
-    shader::set(&mut g, stain_raw, "math_type", Enum("add".into()))?;
+    let total_jitter = math2(&mut g, "add")?;
+    shader::link(&mut g, grain_jitter, "result", total_jitter, "value1")?;
+    shader::link(&mut g, slush_jitter, "result", total_jitter, "value2")?;
+
+    // Effective pore saturation S_w above dry-packed baseline (0.06 -> 0.0).
+    let wet_base = map_range(&mut g, [0.06, 0.88, 0.0, 1.0])?;
+    shader::link(&mut g, rgb, "b", wet_base, "value")?;
+    let wet_raw = math2(&mut g, "add")?;
+    shader::link(&mut g, wet_base, "result", wet_raw, "value1")?;
+    shader::link(&mut g, total_jitter, "value", wet_raw, "value2")?;
+    let wet_gate = map_range(&mut g, [0.01, 0.10, 0.0, 1.0])?;
+    shader::link(&mut g, wet_base, "result", wet_gate, "value")?;
+    let wet_eff = math2(&mut g, "multiply")?;
+    shader::link(&mut g, wet_raw, "value", wet_eff, "value1")?;
+    shader::link(&mut g, wet_gate, "result", wet_eff, "value2")?;
+
+    // Effective pigment stain modulated by irregular fractal snow-grain noise.
+    let stain_raw = math2(&mut g, "add")?;
     shader::link(&mut g, stain_safe, "value", stain_raw, "value1")?;
-    shader::link(&mut g, slush_jitter, "result", stain_raw, "value2")?;
-    let stain_gate = map_range(&mut g, [0.02, 0.08, 0.0, 1.0])?;
+    shader::link(&mut g, total_jitter, "value", stain_raw, "value2")?;
+    let stain_gate = map_range(&mut g, [0.01, 0.07, 0.0, 1.0])?;
     shader::link(&mut g, stain_safe, "value", stain_gate, "value")?;
-    let stain_eff = shader::add(&mut g, "math")?;
-    shader::set(&mut g, stain_eff, "math_type", Enum("multiply".into()))?;
+    let stain_eff = math2(&mut g, "multiply")?;
     shader::link(&mut g, stain_raw, "value", stain_eff, "value1")?;
     shader::link(&mut g, stain_gate, "result", stain_eff, "value2")?;
 
-    // Coarse pitted icy-slush bump layered on top of snow grain bump where soaked/melted.
+    let wet_or_stain = math2(&mut g, "maximum")?;
+    shader::link(&mut g, wet_eff, "value", wet_or_stain, "value1")?;
+    shader::link(&mut g, stain_eff, "value", wet_or_stain, "value2")?;
+
+    // Fine 1.1 mm Voronoi crystal-facet bump + rugged 7 mm fractal slush-pit bump.
+    let grain_bump_raw = map_range(&mut g, [0.04, 0.55, 0.0, 0.85])?;
+    shader::link(&mut g, wet_or_stain, "value", grain_bump_raw, "value")?;
+    let grain_bump_str = math2(&mut g, "multiply")?;
+    shader::link(&mut g, grain_bump_raw, "result", grain_bump_str, "value1")?;
+    shader::link(&mut g, glaze_inv, "result", grain_bump_str, "value2")?;
     let b3 = shader::add(&mut g, "bump")?;
-    let slush_bump_str = map_range(&mut g, [0.05, 0.65, 0.0, 1.25])?;
-    shader::link(&mut g, stain_eff, "value", slush_bump_str, "value")?;
-    shader::link(&mut g, slush_bump_str, "result", b3, "strength")?;
-    shader::set(&mut g, b3, "distance", F32(0.0085))?;
-    shader::link(&mut g, slush_noise, "fac", b3, "height")?;
+    shader::link(&mut g, grain_bump_str, "value", b3, "strength")?;
+    shader::set(&mut g, b3, "distance", F32(0.0022))?;
+    shader::link(&mut g, grain_vor, "distance", b3, "height")?;
     shader::link(&mut g, b2, "normal", b3, "normal")?;
 
-    // Beer-Lambert darkening: bright granular crimson at soaked rim -> deep dark-garnet
-    // sunken slush in saturated melt pits.
+    let pit_bump_raw = map_range(&mut g, [0.05, 0.60, 0.0, 1.15])?;
+    shader::link(&mut g, wet_or_stain, "value", pit_bump_raw, "value")?;
+    let pit_bump_str = math2(&mut g, "multiply")?;
+    shader::link(&mut g, pit_bump_raw, "result", pit_bump_str, "value1")?;
+    shader::link(&mut g, glaze_inv, "result", pit_bump_str, "value2")?;
+    let b4 = shader::add(&mut g, "bump")?;
+    shader::link(&mut g, pit_bump_str, "value", b4, "strength")?;
+    shader::set(&mut g, b4, "distance", F32(0.0075))?;
+    shader::link(&mut g, slush_noise, "fac", b4, "height")?;
+    shader::link(&mut g, b3, "normal", b4, "normal")?;
+
+    // Separate grain-broken Coat Normal so saturated slush glints on individual
+    // ice grains (never a flat plastic sheet!), while glaze (G=1) is smooth ice.
+    let coat_bump_str = map_range(&mut g, [0.0, 1.0, 0.90, 0.0])?;
+    shader::link(&mut g, glaze_sep, "r", coat_bump_str, "value")?;
+    let b_coat = shader::add(&mut g, "bump")?;
+    shader::link(&mut g, coat_bump_str, "result", b_coat, "strength")?;
+    shader::set(&mut g, b_coat, "distance", F32(0.0024))?;
+    shader::link(&mut g, grain_vor, "distance", b_coat, "height")?;
+
+    // Stage 1: Clear-water refractive-index-matching darkening (n_ice=1.31,
+    // n_water=1.333 vs air 1.0 -> unmistakable cool slate-blue wet granular snow).
+    let wet_dark_fac = map_range(&mut g, [0.0, 0.62, 0.0, 0.88])?;
+    shader::link(&mut g, wet_eff, "value", wet_dark_fac, "value")?;
+    let wet_color = mix_c(&mut g, "mix")?;
+    shader::link(&mut g, wet_dark_fac, "result", wet_color, "fac")?;
+    shader::link(&mut g, color, "vector", wet_color, "color1")?;
+    shader::set(&mut g, wet_color, "color2", F3([0.16, 0.21, 0.29]))?;
+
+    // Stage 2: Beer-Lambert / Kubelka-Munk pigment staining:
+    // vivid crimson-scarlet capillary rim -> rich granular arterial red -> deep oxblood slush.
     let deep_stain = shader::add(&mut g, "vector_math")?;
     shader::set(&mut g, deep_stain, "math_type", Enum("scale".into()))?;
     shader::link(&mut g, stain, "color", deep_stain, "vector1")?;
-    shader::set(&mut g, deep_stain, "scale", F32(0.20))?;
-
-    let sat_fac = map_range(&mut g, [0.28, 0.80, 0.0, 1.0])?;
+    shader::set(&mut g, deep_stain, "scale", F32(0.24))?;
+    let sat_fac = map_range(&mut g, [0.32, 0.90, 0.0, 1.0])?;
     shader::link(&mut g, stain_eff, "value", sat_fac, "value")?;
-    let stain_albedo = shader::add(&mut g, "mix")?;
-    shader::set(&mut g, stain_albedo, "mix_type", Enum("mix".into()))?;
-    shader::set(&mut g, stain_albedo, "use_clamp", Bool(true))?;
+    let stain_albedo = mix_c(&mut g, "mix")?;
     shader::link(&mut g, sat_fac, "result", stain_albedo, "fac")?;
     shader::link(&mut g, stain, "color", stain_albedo, "color1")?;
     shader::link(&mut g, deep_stain, "vector", stain_albedo, "color2")?;
 
-    let albedo_fac = map_range(&mut g, [0.04, 0.48, 0.0, 0.98])?;
+    // Organic fractal grain-level shading (brighter ruby crystal crests, deeper
+    // soaked pore crevices — zero circular polka dots!).
+    let grain_shade = map_range(&mut g, [0.28, 0.72, 0.58, 1.38])?;
+    shader::link(&mut g, slush_noise, "fac", grain_shade, "value")?;
+    let stain_grained = shader::add(&mut g, "vector_math")?;
+    shader::set(&mut g, stain_grained, "math_type", Enum("scale".into()))?;
+    shader::link(&mut g, stain_albedo, "color", stain_grained, "vector1")?;
+    shader::link(&mut g, grain_shade, "result", stain_grained, "scale")?;
+
+    // Blend smoothly from wet snow into vivid crimson stain with a clean tight rim.
+    let albedo_fac = map_range(&mut g, [0.02, 0.36, 0.0, 0.98])?;
     shader::link(&mut g, stain_eff, "value", albedo_fac, "value")?;
-    let final_color = shader::add(&mut g, "mix")?;
-    shader::set(&mut g, final_color, "mix_type", Enum("mix".into()))?;
-    shader::set(&mut g, final_color, "use_clamp", Bool(true))?;
+    let final_color = mix_c(&mut g, "mix")?;
     shader::link(&mut g, albedo_fac, "result", final_color, "fac")?;
-    shader::link(&mut g, color, "vector", final_color, "color1")?;
-    shader::link(&mut g, stain_albedo, "color", final_color, "color2")?;
+    shader::link(&mut g, wet_color, "color", final_color, "color1")?;
+    shader::link(&mut g, stain_grained, "vector", final_color, "color2")?;
 
-    // Damp granular roughness + subtle wet icy-crystal sheen on soaked slush
-    // (clearly distinct from mirror-glossy liquid blood pooled inside the melt cavity).
-    let rough_scale = map_range(&mut g, [0.08, 0.70, 1.0, 0.48])?;
-    shader::link(&mut g, stain_eff, "value", rough_scale, "value")?;
-    let final_rough = shader::add(&mut g, "math")?;
-    shader::set(&mut g, final_rough, "math_type", Enum("multiply".into()))?;
-    shader::link(&mut g, rough, "result", final_rough, "value1")?;
-    shader::link(&mut g, rough_scale, "result", final_rough, "value2")?;
+    // Roughness: unsaturated wet/stained snow (S_w < 0.70) stays MATTE-TO-DAMP
+    // (0.62..0.82); only saturated slush (S_w >= 0.70) drops to ~0.34 with
+    // per-grain Voronoi variation; refrozen glaze drops to smooth ice.
+    let damp_rough = map_range(&mut g, [0.0, 0.68, 1.0, 0.86])?;
+    shader::link(&mut g, wet_eff, "value", damp_rough, "value")?;
+    let slush_rough = map_range(&mut g, [0.68, 0.96, 1.0, 0.52])?;
+    shader::link(&mut g, wet_eff, "value", slush_rough, "value")?;
+    let rough_mul = math2(&mut g, "multiply")?;
+    shader::link(&mut g, damp_rough, "result", rough_mul, "value1")?;
+    shader::link(&mut g, slush_rough, "result", rough_mul, "value2")?;
+    let rough_wet = math2(&mut g, "multiply")?;
+    shader::link(&mut g, rough, "result", rough_wet, "value1")?;
+    shader::link(&mut g, rough_mul, "value", rough_wet, "value2")?;
+    let grain_r_var = map_range(&mut g, [0.05, 0.65, -0.10, 0.14])?;
+    shader::link(&mut g, grain_vor, "distance", grain_r_var, "value")?;
+    let grain_r_gated = math2(&mut g, "multiply")?;
+    shader::link(&mut g, grain_r_var, "result", grain_r_gated, "value1")?;
+    shader::link(&mut g, wet_or_stain, "value", grain_r_gated, "value2")?;
+    let rough_grained = math2(&mut g, "add")?;
+    shader::link(&mut g, rough_wet, "value", rough_grained, "value1")?;
+    shader::link(&mut g, grain_r_gated, "value", rough_grained, "value2")?;
+    let final_rough = map_range(&mut g, [0.0, 1.0, 0.22, 0.92])?;
+    shader::link(&mut g, rough_grained, "value", final_rough, "value")?;
 
-    let wet_coat = map_range(&mut g, [0.22, 0.80, 0.0, 0.28])?;
-    shader::link(&mut g, stain_eff, "value", wet_coat, "value")?;
+    // Coat Weight: STRICTLY 0.0 for all unsaturated snow (S_w < 0.68)!
+    // Subtle grain-broken wet glint on saturated slush (S_w >= 0.68);
+    // hard crisp clearcoat on refrozen ice glaze (G > 0).
+    let slush_coat_base = map_range(&mut g, [0.68, 0.95, 0.0, 0.28])?;
+    shader::link(&mut g, wet_base, "result", slush_coat_base, "value")?;
+    let grain_crest = map_range(&mut g, [0.05, 0.48, 1.0, 0.15])?;
+    shader::link(&mut g, grain_vor, "distance", grain_crest, "value")?;
+    let slush_coat = math2(&mut g, "multiply")?;
+    shader::link(&mut g, slush_coat_base, "result", slush_coat, "value1")?;
+    shader::link(&mut g, grain_crest, "result", slush_coat, "value2")?;
+    let glaze_coat = map_range(&mut g, [0.02, 0.70, 0.0, 0.92])?;
+    shader::link(&mut g, glaze_sep, "r", glaze_coat, "value")?;
+    let final_coat = math2(&mut g, "maximum")?;
+    shader::link(&mut g, slush_coat, "value", final_coat, "value1")?;
+    shader::link(&mut g, glaze_coat, "result", final_coat, "value2")?;
+    let coat_rough = map_range(&mut g, [0.0, 0.70, 0.20, 0.035])?;
+    shader::link(&mut g, glaze_sep, "r", coat_rough, "value")?;
 
-    // Warm crimson SSS radius & shorter Beer-Lambert mean free path in soaked slush,
-    // preserving crisp cold icy-blue SSS on untouched dry snow.
+    // Subsurface scattering: icy-blue for dry & clear-water wet snow; shifts to
+    // pigment-tinted short-MFP SSS ONLY when stained (no red tint on clear water!).
     let stain_sss_scaled = shader::add(&mut g, "vector_math")?;
     shader::set(&mut g, stain_sss_scaled, "math_type", Enum("scale".into()))?;
     shader::link(&mut g, stain, "color", stain_sss_scaled, "vector1")?;
-    shader::set(&mut g, stain_sss_scaled, "scale", F32(2.0))?;
+    shader::set(&mut g, stain_sss_scaled, "scale", F32(2.2))?;
     let stain_sss = shader::add(&mut g, "vector_math")?;
     shader::set(&mut g, stain_sss, "math_type", Enum("add".into()))?;
     shader::link(&mut g, stain_sss_scaled, "vector", stain_sss, "vector1")?;
-    shader::set(&mut g, stain_sss, "vector2", F3([0.12, 0.03, 0.03]))?;
-    let sss_fac = map_range(&mut g, [0.06, 0.55, 0.0, 1.0])?;
+    shader::set(&mut g, stain_sss, "vector2", F3([0.02, 0.02, 0.02]))?;
+    let sss_fac = map_range(&mut g, [0.05, 0.50, 0.0, 1.0])?;
     shader::link(&mut g, stain_eff, "value", sss_fac, "value")?;
-    let final_sss = shader::add(&mut g, "mix")?;
-    shader::set(&mut g, final_sss, "mix_type", Enum("mix".into()))?;
-    shader::set(&mut g, final_sss, "use_clamp", Bool(true))?;
+    let final_sss = mix_c(&mut g, "mix")?;
     shader::link(&mut g, sss_fac, "result", final_sss, "fac")?;
     shader::set(&mut g, final_sss, "color1", F3(r::SUBSURFACE_RADIUS))?;
     shader::link(&mut g, stain_sss, "vector", final_sss, "color2")?;
 
-    shader::set(&mut g, 1, "subsurface_weight", F32(r::SUBSURFACE_WEIGHT))?;
-    shader::set(&mut g, 1, "specular_ior_level", F32(r::SPECULAR))?;
-    shader::set(&mut g, 1, "coat_roughness", F32(0.18))?;
-    shader::link(&mut g, final_color, "color", 1, "base_color")?;
-    shader::link(&mut g, final_rough, "value", 1, "roughness")?;
-    shader::link(&mut g, wet_coat, "result", 1, "coat")?;
-    let depth_scale = map_range(&mut g, [0.06, 0.55, 1.0, 0.14])?;
-    shader::link(&mut g, stain_eff, "value", depth_scale, "value")?;
-    let final_depth = shader::add(&mut g, "math")?;
-    shader::set(&mut g, final_depth, "math_type", Enum("multiply".into()))?;
+    let sss_weight = map_range(&mut g, [0.0, 0.85, r::SUBSURFACE_WEIGHT, 0.22])?;
+    shader::link(&mut g, wet_or_stain, "value", sss_weight, "value")?;
+    let depth_scale = map_range(&mut g, [0.05, 0.65, 1.0, 0.14])?;
+    shader::link(&mut g, wet_or_stain, "value", depth_scale, "value")?;
+    let final_depth = math2(&mut g, "multiply")?;
     shader::link(&mut g, depth, "result", final_depth, "value1")?;
     shader::link(&mut g, depth_scale, "result", final_depth, "value2")?;
+
+    shader::set(&mut g, 1, "ior", F32(1.31))?;
+    shader::set(&mut g, 1, "specular_ior_level", F32(0.50))?;
+    shader::set(&mut g, 1, "coat_ior", F32(1.333))?;
+    shader::link(&mut g, sss_weight, "result", 1, "subsurface_weight")?;
+    shader::link(&mut g, final_color, "color", 1, "base_color")?;
+    shader::link(&mut g, final_rough, "result", 1, "roughness")?;
+    shader::link(&mut g, final_coat, "value", 1, "coat")?;
+    shader::link(&mut g, coat_rough, "result", 1, "coat_roughness")?;
+    shader::link(&mut g, b_coat, "normal", 1, "coat_normal")?;
     shader::link(&mut g, final_sss, "color", 1, "subsurface_radius")?;
     shader::link(&mut g, final_depth, "value", 1, "subsurface_scale")?;
-    shader::link(&mut g, b3, "normal", 1, "normal")?;
+    shader::link(&mut g, b4, "normal", 1, "normal")?;
 
     let cells = shader::add(&mut g, "voronoi_texture")?;
     shader::set(&mut g, cells, "scale", F32(r::VORONOI_SCALE))?;
@@ -1313,11 +1433,15 @@ fn built_snow_graph(d: &mut Document, grain: f32, sparkle: f32) -> Result<Materi
     shader::set(&mut g, mirror, "roughness", F32(r::MIRROR_ROUGHNESS))?;
     shader::link(&mut g, facet, "vector", mirror, "normal")?;
     let dry_sparkle = map_range(&mut g, [0.0, 0.35, 1.0, 0.0])?;
-    shader::link(&mut g, stain_safe, "value", dry_sparkle, "value")?;
-    let final_lit = shader::add(&mut g, "math")?;
-    shader::set(&mut g, final_lit, "math_type", Enum("multiply".into()))?;
+    shader::link(&mut g, wet_or_stain, "value", dry_sparkle, "value")?;
+    let slush_glint = map_range(&mut g, [0.68, 0.95, 0.0, 0.65])?;
+    shader::link(&mut g, wet_base, "result", slush_glint, "value")?;
+    let sparkle_mask = math2(&mut g, "maximum")?;
+    shader::link(&mut g, dry_sparkle, "result", sparkle_mask, "value1")?;
+    shader::link(&mut g, slush_glint, "result", sparkle_mask, "value2")?;
+    let final_lit = math2(&mut g, "multiply")?;
     shader::link(&mut g, lit, "result", final_lit, "value1")?;
-    shader::link(&mut g, dry_sparkle, "result", final_lit, "value2")?;
+    shader::link(&mut g, sparkle_mask, "value", final_lit, "value2")?;
     let mix = shader::add(&mut g, "mix_shader")?;
     shader::link(&mut g, final_lit, "value", mix, "fac")?;
     shader::link(&mut g, 1, "BSDF", mix, "closure1")?;
@@ -1744,6 +1868,10 @@ impl Source {
         let mut surface_attrs = vec![(".cycles.attr.snow_state", mesh.surface)];
         if !mesh.stain.is_empty() {
             surface_attrs.push((".cycles.attr.snow_stain", mesh.stain));
+        }
+        if !mesh.glaze.is_empty() {
+            let glaze_rgba: Vec<[f32; 4]> = mesh.glaze.iter().map(|&g| [g, g, g, g]).collect();
+            surface_attrs.push((".cycles.attr.snow_glaze", glaze_rgba));
         }
         add_mesh(
             "Surface",
@@ -2916,9 +3044,26 @@ mod tests {
         );
         assert_eq!(
             graph.nodes.values().filter(|n| n.ty == "map_range").count(),
-            18
+            34
         );
-        assert_eq!(graph.nodes.values().filter(|n| n.ty == "bump").count(), 3);
+        assert_eq!(graph.nodes.values().filter(|n| n.ty == "bump").count(), 5);
+        assert_eq!(
+            graph
+                .nodes
+                .values()
+                .filter(|n| n.ty == "voronoi_texture")
+                .count(),
+            2
+        );
+        assert!(graph.nodes.values().any(|n| {
+            n.ty == "attribute"
+                && n.params.get("attribute")
+                    == Some(&ba_scene_graph::shader::Value::Str(
+                        ".cycles.attr.snow_glaze".to_owned(),
+                    ))
+                && n.params.get("missing")
+                    == Some(&ba_scene_graph::shader::Value::F3([0.0, 0.0, 0.0]))
+        }));
         assert!(graph.nodes.values().any(|n| {
             n.ty == "attribute"
                 && n.params.get("attribute")
@@ -3027,6 +3172,7 @@ mod tests {
                 surface: vec![[0.2, 0.1, 0.0, 1.0]; 3],
                 velocities: vec![[0.0; 3]; 3],
                 stain: Vec::new(),
+                glaze: Vec::new(),
             },
             air: Vec::new(),
         };

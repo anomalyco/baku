@@ -113,7 +113,9 @@ fn advance_coupled(
     var damage = sa.w;
     let m = materials[attr & 255u];
     let ws_cur = wet_stain[id];
-    let extra_wet = clamp(ws_cur.x - m.limits.y, 0.0, 1.0);
+    let wg_cur = unpack2x16unorm(bitcast<u32>(ws_cur.x));
+    let extra_wet = clamp(wg_cur.x - m.limits.y, 0.0, 1.0);
+    let glaze_cur = wg_cur.y;
     let melt_cur = unpack2x16unorm(bitcast<u32>(ws_cur.w)).y;
     if (awake) {
       if ((attr & FRESH) != 0u) {
@@ -145,17 +147,20 @@ fn advance_coupled(
       let first = vec3<f32>(origin * 4u);
       p = clamp(p, vec3(7.0) - first, vec3<f32>(frame.pages.xyz * 4u) - 7.0 - first);
     }
-    let flow = snow_flow_wet(m, noise_of(attr), e, compaction, damage, extra_wet, melt_cur);
+    let flow = snow_flow_wet(m, noise_of(attr), e, compaction, damage, extra_wet, melt_cur, glaze_cur);
     if (awake) {
       place[id] = vec4(corner + bitcast<vec3<u32>>(vec3<i32>(round(p * FX))), bitcast<u32>(flow.compaction));
       strain_a[id] = vec4(flow.strain.d, flow.damage);
       strain_b[id] = vec4(flow.strain.o, bitcast<f32>(attr & ~FRESH));
-      let damp = min(m.extra.y + extra_wet * 0.08, 0.5);
+      let damp = min(m.extra.y + extra_wet * 0.12, 0.55);
       c = c - (0.5 * damp) * (c + transpose(c));
     }
     let fill = fill_of(attr);
-    // Soaked slush carries extra liquid water mass, making it heavier so it slumps downhill!
-    let mass = m.bond.z * fill * (1.0 + 0.55 * extra_wet);
+    // Absorbed pore water adds real gravitational weight: phi_0 * rho_w / rho_0,
+    // derived from m.elastic.w = ln(917 / rho_0), capped to stay far inside MASS_FX.
+    let phi_ice_0 = clamp(exp(-m.elastic.w), 0.08, 0.98);
+    let pore_ratio = clamp(((1.0 - phi_ice_0) * 1000.0) / (917.0 * phi_ice_0), 0.25, 2.5);
+    let mass = m.bond.z * fill * (1.0 + pore_ratio * extra_wet + 0.45 * glaze_cur);
     let push = m.bond.w * fill;
     let base = floor(p - 0.5);
     let f = p - base;

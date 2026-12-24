@@ -870,7 +870,7 @@ fn append_overlay_snow(
             mesh.tri_flags.fill(1);
         }
         let hashes = crate::scene::compute_mesh_hashes(&mesh);
-        let mut has_attribute = false;
+        let mut is_rain_film = false;
         for (attr_index, label, values) in &rain {
             if *attr_index != index {
                 continue;
@@ -901,7 +901,9 @@ fn append_overlay_snow(
                 },
             )
             .map_err(|error| (BaStatus::Engine, format!("{error:#}")))?;
-            has_attribute = true;
+            if matches!(*label, ".cycles.attr.rain_weight" | ".cycles.attr.wet_mask") {
+                is_rain_film = true;
+            }
         }
         let name = scene
             .resources
@@ -911,7 +913,7 @@ fn append_overlay_snow(
         let mut entity = ba_scene_graph::Entity::new(entity_id);
         entity.geometry = mesh_id;
         entity.name = name;
-        if has_attribute {
+        if is_rain_film {
             entity.visibility &= !32;
         }
         scene.entities.insert(entity_id, entity);

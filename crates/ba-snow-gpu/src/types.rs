@@ -32,6 +32,9 @@ pub struct SnowMesh {
     /// Optional per-vertex liquid pigment stain: `[r, g, b, stain_amount]` in `0..1`.
     /// Empty when snow-liquid coupling is not active (zero overhead).
     pub stain: Vec<[f32; 4]>,
+    /// Optional per-vertex refrozen ice glaze fraction in `0..1`.
+    /// Empty when snow-liquid coupling is not active (zero overhead).
+    pub glaze: Vec<f32>,
 }
 
 /// Airborne crystal, aggregate or powder grain.

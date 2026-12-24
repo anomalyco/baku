@@ -60,6 +60,11 @@ fn unpack(packed: &[PackedVertex], indices: &[u8], with_stain: bool) -> SnowMesh
         } else {
             Vec::new()
         },
+        glaze: if with_stain {
+            vec![0.0; n]
+        } else {
+            Vec::new()
+        },
     };
     let workers = std::thread::available_parallelism()
         .map_or(4, usize::from)
@@ -72,6 +77,7 @@ fn unpack(packed: &[PackedVertex], indices: &[u8], with_stain: bool) -> SnowMesh
         velocities,
         indices: out,
         stain,
+        glaze,
     } = &mut mesh;
     std::thread::scope(|scope| {
         scope.spawn(|| bytemuck::cast_slice_mut::<u32, u8>(out).copy_from_slice(indices));
@@ -82,8 +88,9 @@ fn unpack(packed: &[PackedVertex], indices: &[u8], with_stain: bool) -> SnowMesh
                 .zip(normals.chunks_mut(chunk))
                 .zip(surface.chunks_mut(chunk))
                 .zip(velocities.chunks_mut(chunk))
-                .zip(stain.chunks_mut(chunk));
-            for (((((v, p), n), s), u), st) in parts {
+                .zip(stain.chunks_mut(chunk))
+                .zip(glaze.chunks_mut(chunk));
+            for ((((((v, p), n), s), u), st), gl) in parts {
                 scope.spawn(move || {
                     for (i, v) in v.iter().enumerate() {
                         p[i] = v.position;
@@ -95,6 +102,8 @@ fn unpack(packed: &[PackedVertex], indices: &[u8], with_stain: bool) -> SnowMesh
                             half(v.velocity[1] as u16),
                         ];
                         st[i] = v.spare.to_le_bytes().map(|b| f32::from(b) / 255.0);
+                        let g = half((v.velocity[1] >> 16) as u16);
+                        gl[i] = if g.is_finite() { g.clamp(0.0, 1.0) } else { 0.0 };
                     }
                 });
             }

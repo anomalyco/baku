@@ -128,6 +128,7 @@ fn emit_vertices_coupled(
     var speed = vec3(0.0);
     var stain_amt_sum = 0.0;
     var stain_rgb_sum = vec3(0.0);
+    var glaze_sum = 0.0;
     var weight = 0.0;
     var near = 0.0;
     for (var k = 0u; k < 27u; k++) {
@@ -142,12 +143,15 @@ fn emit_vertices_coupled(
         let attr = bitcast<u32>(strain_b[n].w);
         if (attr == DEAD) { continue; }
         let ws = wet_stain[n];
+        let wg_u = unpack2x16unorm(bitcast<u32>(ws.x));
+        let sc_u = unpack2x16unorm(bitcast<u32>(ws.y));
         let melt_v = unpack2x16unorm(bitcast<u32>(ws.w)).y;
-        let wet = max(materials[attr & 255u].limits.y, max(ws.x, melt_v));
+        let wet = max(materials[attr & 255u].limits.y, wg_u.x);
         state += w * vec3(bitcast<f32>(place[n].w), max(strain_a[n].w, melt_v), wet);
         speed += w * motion[n].xyz;
-        stain_amt_sum += w * ws.y;
-        stain_rgb_sum += (w * ws.y) * unpack_rgb(ws);
+        stain_amt_sum += w * sc_u.x;
+        stain_rgb_sum += (w * sc_u.x) * unpack_rgb(ws);
+        glaze_sum += w * wg_u.y;
         weight += w;
         near += 1.0;
       }
@@ -165,7 +169,9 @@ fn emit_vertices_coupled(
       clamp(1.0 - near / 24.0, 0.0, 1.0),
     ));
     let vel = speed * inv;
-    out.velocity = array<u32, 2>(pack2x16float(vel.xy), pack2x16float(vec2(vel.z, 0.0)));
+    let glaze_v = clamp(glaze_sum * inv, 0.0, 1.0);
+    // Pack refrozen ice glaze in the unused high f16 of velocity[1] (0 extra bytes).
+    out.velocity = array<u32, 2>(pack2x16float(vel.xy), pack2x16float(vec2(vel.z, glaze_v)));
     let amt = clamp(stain_amt_sum * inv, 0.0, 1.0);
     let rgb = select(vec3(0.0), clamp(stain_rgb_sum / max(stain_amt_sum, 1e-6), vec3(0.0), vec3(1.0)), stain_amt_sum > 1e-6);
     out.spare = pack4x8unorm(vec4(rgb, amt));
