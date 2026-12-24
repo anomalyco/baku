@@ -83,7 +83,7 @@ extern "C" {
  *               (a fourth index of 0xFFFFFFFF makes the face a triangle);
  *             u32 face_slot[face_count]     when slot_count > 1;
  *             u8  face_mask[(face_count + 7) / 8], padded to 4, when FACE_MASK
- *               (a set bit drops the face: use it for covered skin);
+ *               (a set bit drops the face: use it for faces another part covers);
  *             uv_count * { str name; f32 uv[2 * corner_count]; }
  *           attribute_count * attribute;
  *           extras up to record_bytes.
