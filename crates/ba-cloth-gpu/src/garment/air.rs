@@ -76,6 +76,7 @@ struct Scene {
     body: Vec<V>,
     surface: Buffer,
     body_points: Buffer,
+    body_speeds: Buffer,
 }
 
 pub(crate) struct Air {
@@ -90,7 +91,7 @@ pub(crate) struct Air {
     travel: Travel,
     scene: Scene,
     lee: Option<Lee>,
-    /// Share of the wind kept from each triangle, at both ends of the frame.
+    /// Air that each triangle finds instead of the wind, at both ends of the frame.
     shelter: Buffer,
     #[cfg(test)]
     panels: Buffer,
@@ -157,7 +158,7 @@ impl Air {
         });
         let panels =
             gpu::storage::<[V; 3]>(ctx, "cloth air panels", core.triangles, Usage::empty())?;
-        let shelter = gpu::storage::<[f32; 2]>(ctx, "cloth lee", core.triangles, Usage::empty())?;
+        let shelter = gpu::storage::<[V; 2]>(ctx, "cloth lee", core.triangles, Usage::empty())?;
         let mut body_faces = vec![];
         let mut body: Vec<V> = vec![];
         for b in bodies {
@@ -170,6 +171,7 @@ impl Air {
             rest: cloth.positions.clone(),
             surface: gpu::upload(ctx, "cloth air surface", &surface)?,
             body_points: gpu::upload(ctx, "cloth lee bodies", &body)?,
+            body_speeds: gpu::storage::<V>(ctx, "cloth lee speeds", body.len(), Usage::empty())?,
             body_faces,
             body,
         };
@@ -225,6 +227,7 @@ impl Air {
             Access::Read,
             Access::Read,
             Access::Read,
+            Access::Read,
         ];
         let layout = gpu::layout(ctx, "cloth lee", &access, false);
         let source = format!(
@@ -241,6 +244,7 @@ impl Air {
             &body.nodes,
             &gpu::upload(ctx, "cloth lee faces", &scene.body_faces)?,
             &scene.body_points,
+            &scene.body_speeds,
         ];
         Ok(Lee {
             hide: gpu::kernel(ctx, &module, "hide", &core.layout, Some(&layout)),
@@ -295,8 +299,18 @@ impl Stage for Air {
         };
         let queue = &core.ctx.queue;
         queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
-        for (own, p) in self.scene.body.iter_mut().zip(frame.bodies) {
-            own[..3].copy_from_slice(p);
+        let mut speeds = vec![[0f32; 4]; self.scene.body.len()];
+        for ((own, p), v) in self
+            .scene
+            .body
+            .iter_mut()
+            .zip(frame.bodies)
+            .zip(&mut speeds)
+        {
+            for k in 0..3 {
+                v[k] = (p[k] - own[k]) * self.fps;
+                own[k] = p[k];
+            }
         }
         if speed > 0. {
             if self.lee.is_none() {
@@ -304,6 +318,7 @@ impl Stage for Air {
             }
             let body = bytemuck::cast_slice(&self.scene.body);
             queue.write_buffer(&self.scene.body_points, 0, body);
+            queue.write_buffer(&self.scene.body_speeds, 0, bytemuck::cast_slice(&speeds));
         }
         self.travel.way += velocity.as_dvec3() * (seconds / wind.eddy as f64);
         self.travel.gust += seconds / GUST;
@@ -497,8 +512,7 @@ mod tests {
                 assert!(relative <= 20., "{substeps}: {relative}");
                 last = relative;
             }
-            // Crumpled cloth hides from the wind and is carried off more slowly.
-            assert!(last < 10., "{substeps}: {last}");
+            assert!(last < 3., "{substeps}: {last}");
         }
     }
 

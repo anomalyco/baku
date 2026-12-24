@@ -24,7 +24,7 @@ struct Panel { normal: vec4f, relative: vec4f, wind: vec4f } // w = pressure, fr
 @group(1) @binding(2) var<storage, read> start: array<u32>;
 @group(1) @binding(3) var<storage, read> list: array<u32>;
 @group(1) @binding(4) var<storage, read_write> panels: array<Panel>;
-@group(1) @binding(5) var<storage, read> shelter: array<vec2f>;
+@group(1) @binding(5) var<storage, read> shelter: array<array<vec4f, 2>>;
 
 fn scramble(p: vec3u) -> vec3u {
     var h = p * 1664525u + 1013904223u;
@@ -119,8 +119,8 @@ fn press(@builtin(global_invocation_id) id: vec3u) {
     let doubled = length(across);
     var normal = vec3f(0.);
     if doubled > 0. { normal = across / doubled; }
-    let hidden = mix(shelter[id.x].x, shelter[id.x].y, u.time.y);
-    let wind = (1. - hidden) * wind_at((a + b + c) / 3., u.time.y * air.seconds);
+    let lee = mix(shelter[id.x][0], shelter[id.x][1], u.time.y);
+    let wind = lee.xyz + (1. - lee.w) * wind_at((a + b + c) / 3., u.time.y * air.seconds);
     let own = (v[s.ids[0]].xyz + v[s.ids[1]].xyz + v[s.ids[2]].xyz) / 3.;
     let r = wind - own;
     let speed = length(r);
