@@ -523,3 +523,29 @@ fn shrinkwrap_offset_and_cancelling_world_motion() {
     body.admit_take(vec![first; 130], id, &expected, 1 << 20, || false)
         .unwrap();
 }
+
+#[test]
+#[ignore = "requires GPU"]
+fn damping_can_travel_with_the_targets() {
+    let lag = |follow: f32| {
+        let settings = Settings {
+            gravity: [0.; 3],
+            damping: 20.,
+            follow,
+            speed_limit: 50.,
+            ..Default::default()
+        };
+        let mut solver = Solver::new(sheet(), settings, &[], &[]).unwrap();
+        let mut x = 0.;
+        let mut p = vec![];
+        for k in 1..=48 {
+            // Up to walking pace over a second, then steady.
+            x += 1.3 / 24. * (k as f32 / 24.).min(1.);
+            let goals = [[x, 0., 0.02], [x + 0.1, 0., 0.02], [x, 0.1, 0.02], [x + 0.1, 0.1, 0.02]];
+            p = solver.advance(&goals, &[]).unwrap();
+        }
+        x - p[2][0]
+    };
+    let (air, body) = (lag(0.), lag(1.));
+    assert!(air > 1e-4 && body.abs() < 0.1 * air, "{air} {body}");
+}

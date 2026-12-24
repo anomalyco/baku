@@ -6,6 +6,7 @@ struct Step {
     air: vec4f, // drag, lift, friction, speed cap
     distances: vec4f, // outer, self, pin compliance, collider cell
     time: vec4f, // current and previous fraction, collider band, yielding fit
+    follow: vec4f, // share of the decay relative to the moving targets, 1 = take on their speed
     counts: vec4u, // cloth count, collider face count, hash mask, sweep
     batch: vec4u, // offset, length, embedded vertex count (zero for cloth)
 }
@@ -48,7 +49,8 @@ fn predict(@builtin(global_invocation_id) gid:vec3u){
         return;
     }
     let dt=u.gravity.w;
-    var vel=particles[i].vel.xyz;
+    let carried=(goal-anchor(i,u.time.y))/dt;
+    var vel=mix(particles[i].vel.xyz,carried,u.follow.y);
     if u.time.w>0. {
         // Symmetric one-ring dashpots damp relative motion, leaving
         // translation unchanged. Frozen inverse masses, common pair
@@ -73,7 +75,7 @@ fn predict(@builtin(global_invocation_id) gid:vec3u){
             force+=0.102*length(area)*abs(vn)*(u.air.x*rel+u.air.y*(vn*normal-rel));
         }
     }
-    let v=vel*u.wind.w+dt*u.gravity.xyz+cap(dt*p.w*force,length(rel));
+    let v=vel*u.wind.w+u.follow.x*(1.-u.wind.w)*carried+dt*u.gravity.xyz+cap(dt*p.w*force,length(rel));
     let pin=motion[i].a.w;
     let weight=p.w*dt*dt*pin;
     let blend=weight/max(weight+u.distances.z*(1.-pin),1e-20);

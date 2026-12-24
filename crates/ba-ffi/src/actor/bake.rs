@@ -17,9 +17,13 @@ const DEFAULT_GUIDES: u32 = 1024;
 const DEFAULT_SUBSTEPS: u32 = 12;
 const DEFAULT_THICKNESS: f32 = 0.003;
 const PIN_COMPLIANCE: f32 = 1e-4;
+/// Square metres between strands of different groups.
+const GROUPS_APART: f32 = 100.;
+/// Strand attribute whose value splits a set into groups that swing on their own.
+const GROUP_ATTRIBUTE: &str = "sim_group";
 const GRAVITY: Vec3 = Vec3::new(0., 0., -9.81);
 /// Changes whenever equal inputs would give a different bake.
-const SOLVER_VERSION: u32 = 1;
+const SOLVER_VERSION: u32 = 2;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Bake {
@@ -40,7 +44,8 @@ pub struct BaActorBake {
     pub last: i32,
     /// Frames simulated in the first pose before anything is recorded.
     pub settle: u32,
-    /// Strands simulated per set; the others follow their neighbours.
+    /// Strands simulated per set; the others follow their neighbours. 0 takes
+    /// what each part asks for.
     pub guides: u32,
     pub wind: [f32; 3],
 }
@@ -287,10 +292,12 @@ fn resample(line: &[Vec3], keys: usize) -> Vec<Vec3> {
 }
 
 /// Spread guides over the strands by root position and direction, and give
-/// every strand its three nearest.
+/// every strand its three nearest. Strands of different groups move apart, so
+/// they share guides only when their own group has too few.
 fn choose_guides(
     points: &[Vec3],
     offsets: &[u32],
+    groups: Option<&[f32]>,
     wanted: usize,
 ) -> (Vec<u32>, Vec<[(u32, f32); 3]>) {
     let count = offsets.len() - 1;
@@ -308,7 +315,8 @@ fn choose_guides(
         .collect();
     let distance = |a: usize, b: usize| {
         let ([p, d], [q, e]) = (features[a], features[b]);
-        p.distance_squared(q) + d.distance_squared(e)
+        let apart = groups.is_some_and(|g| g[a] != g[b]);
+        p.distance_squared(q) + d.distance_squared(e) + if apart { GROUPS_APART } else { 0. }
     };
     let mut nearest = vec![[(0u32, f32::INFINITY); 3]; count];
     let mut guides = Vec::with_capacity(wanted);
@@ -405,14 +413,25 @@ impl StrandPart {
         obstacles: &Obstacles,
     ) -> DomResult<(Self, StrandMap)> {
         let named = |e: String| fail(format!("cannot simulate strands '{}': {e}", curves.name));
-        let settings = clock.settings(sim, &curves.name)?;
+        // Hair is damped by the hair around it, which travels with the body.
+        let settings = Settings { follow: 1., ..clock.settings(sim, &curves.name)? };
         let topology = curves.topology.as_ref().expect("a bake evaluates complete output");
         let offsets = &topology.offsets;
         if offsets.len() < 2 {
             return Err(named("there are none".into()));
         }
         let base = points(&curves.positions, world);
-        let (guides, weights) = choose_guides(&base, offsets, wanted);
+        let wanted = [wanted as u32, sim.guides, DEFAULT_GUIDES].into_iter().find(|&n| n > 0);
+        let groups = curves
+            .attributes
+            .iter()
+            .find(|a| a.name == GROUP_ATTRIBUTE && a.domain == EvalDomain::Strand && a.components == 1);
+        let (guides, weights) = choose_guides(
+            &base,
+            offsets,
+            groups.map(|a| &a.values[..]),
+            wanted.unwrap_or(DEFAULT_GUIDES) as usize,
+        );
         let most = offsets.windows(2).map(|w| w[1] - w[0]).max().unwrap_or(2);
         let keys = most.clamp(8, 32) as usize;
         let centres = Self::centres(&base, offsets, &guides, keys);
@@ -617,6 +636,11 @@ impl Take {
         })
     }
 
+    fn launch(&mut self) {
+        self.cloth.iter_mut().for_each(|c| c.solver.launch());
+        self.strands.iter_mut().for_each(|s| s.solver.launch());
+    }
+
     /// One frame of displacements in the entity's space.
     fn advance(&mut self, output: &EvalOutput, world: Mat4) -> DomResult<Vec<Vec3>> {
         let mut solid = obstacles(output, world);
@@ -728,12 +752,7 @@ fn simulate(
                 fps: request.fps,
                 wind: options.wind.into(),
             };
-            let wanted = if options.guides == 0 {
-                DEFAULT_GUIDES
-            } else {
-                options.guides
-            };
-            let mut take = Take::new(&output, world, &clock, wanted as usize)?;
+            let mut take = Take::new(&output, world, &clock, options.guides as usize)?;
             let layout = Layout {
                 key: 0,
                 first: options.first,
@@ -744,6 +763,8 @@ fn simulate(
             for _ in 0..options.settle {
                 still = take.advance(&output, world)?;
             }
+            // A take may begin in the middle of a stride.
+            take.launch();
             displacement = still;
             state.insert((take, Writer::new(&folder, layout)?))
         };
@@ -933,15 +954,21 @@ mod tests {
             points.extend([root, root + Vec3::Z * 0.5, root + Vec3::Z]);
             offsets.push(points.len() as u32);
         }
-        let (guides, weights) = choose_guides(&points, &offsets, 12);
+        let (guides, weights) = choose_guides(&points, &offsets, None, 12);
         assert_eq!(guides.iter().collect::<HashSet<_>>().len(), 12);
         for (strand, w) in weights.iter().enumerate() {
             assert!((w.iter().map(|w| w.1).sum::<f32>() - 1.).abs() < 1e-5);
             let near = points[guides[w[0].0 as usize] as usize * 3];
             assert!(near.distance(points[strand * 3]) < 4.);
         }
-        let (all, own) = choose_guides(&points, &offsets, 100);
+        let (all, own) = choose_guides(&points, &offsets, None, 100);
         assert_eq!((all.len(), own[42][0]), (100, (42, 1.)));
+        let groups: Vec<f32> = (0..100).map(|i| (i % 7 == 0) as u32 as f32).collect();
+        let (guides, weights) = choose_guides(&points, &offsets, Some(&groups), 12);
+        for (strand, w) in weights.iter().enumerate() {
+            let foreign = w.iter().filter(|w| groups[guides[w.0 as usize] as usize] != groups[strand]);
+            assert!(foreign.map(|w| w.1).sum::<f32>() < 0.02, "strand {strand}: {w:?}");
+        }
     }
 
     #[test]

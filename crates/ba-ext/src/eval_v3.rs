@@ -75,6 +75,8 @@ pub struct EvalSim {
     pub friction: f32,
     pub mass: f32,
     pub pins: String,
+    /// Strands to simulate; 0 leaves it to the host.
+    pub guides: u32,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -313,6 +315,7 @@ fn read_extras(r: &mut Reader<'_>) -> NativeExtResult<Option<EvalSim>> {
             friction,
             mass,
             pins: s.str()?,
+            guides: if s.done() { 0 } else { s.u32()? },
         });
     }
     Ok(sim)

@@ -109,6 +109,7 @@ typedef struct BaEvalSim {
     uint32_t kind, flags, substeps;
     float stiffness, damping, gravity, thickness, friction, mass;
     const char *pins;
+    uint32_t guides;                /* strands: how many are simulated, 0 = the host decides */
 } BaEvalSim;
 
 typedef struct BaEvalMesh {
@@ -177,7 +178,7 @@ static inline void ba_w_sim(BaWriter *w, const BaEvalSim *s) {
     if (!s) return;
     const uint32_t name = s->pins ? (uint32_t)strlen(s->pins) : 0;
     ba_w_u32(w, BA_EVAL_EXTRA_SIM);
-    ba_w_u32(w, 9 * 4 + 4 + ((name + 3) & ~3u));
+    ba_w_u32(w, 9 * 4 + 4 + ((name + 3) & ~3u) + 4);
     ba_w_u32(w, s->kind);
     ba_w_u32(w, s->flags);
     ba_w_u32(w, s->substeps);
@@ -188,6 +189,7 @@ static inline void ba_w_sim(BaWriter *w, const BaEvalSim *s) {
     ba_w_f32(w, s->friction);
     ba_w_f32(w, s->mass);
     ba_w_str(w, s->pins);
+    ba_w_u32(w, s->guides);
 }
 static inline void ba_eval_mesh(BaWriter *w, const BaEvalMesh *m) {
     const size_t v = m->vertex_count, f = m->face_count, c = m->corner_count;

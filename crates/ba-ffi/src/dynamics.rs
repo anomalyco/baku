@@ -458,6 +458,7 @@ fn deform(
         speed_limit: c.speed_limit,
         budget_mb: c.budget_mb,
         relax_pins: c.relax_pins != 0,
+        follow: 0.,
     };
     let geo = &film::mesh(d, id)?.geometry;
     let mut structural = vec![];

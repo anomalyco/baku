@@ -63,6 +63,8 @@ pub struct Settings {
     pub gravity: Point,
     pub wind: Point,
     pub damping: f32,
+    /// 0 damps against still air, 1 against the motion of the targets.
+    pub follow: f32,
     pub substeps: u32,
     pub iterations: u32,
     pub thickness: f32,
@@ -80,6 +82,7 @@ impl Default for Settings {
             gravity: [0., 0., -9.81],
             wind: [0.; 3],
             damping: 0.7,
+            follow: 0.,
             substeps: 12,
             iterations: 1,
             thickness: 0.003,
@@ -100,6 +103,7 @@ impl Settings {
             || !(0.00001..=10.).contains(&self.thickness)
             || !(0.0..=10.).contains(&self.self_distance)
             || !(0.001..=1000.).contains(&self.speed_limit)
+            || !(0.0..=1.).contains(&self.follow)
             || ![self.pin_compliance, self.damping]
                 .into_iter()
                 .all(|x| (0.0..=1e6).contains(&x))
