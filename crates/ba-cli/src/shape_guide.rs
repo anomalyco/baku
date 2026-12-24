@@ -1,29 +1,31 @@
 //! Tiered, self-contained CLI documentation for Blood 0.0.20 direct-engine workflows.
 //! Kept out of the MCP tool catalog so tools/list pays zero extra bytes.
 
-const MANIFEST: &str = r##"Baku guide topics (run: ba guide <topic>)
-  blood      Blood 0.0.20 SDK (ba run *.blood, program.run, Scene, Obj, MatGraph, Fluid, Snow, Film)
-  run        Single-command `ba run` workflow flags & examples
-  shape      Blood modeling, LODs, UVs, vertex colors & attributes (aliases: model, modeling, lod, uv)
+const MANIFEST: &str = r##"Baku guide sections (run: ba guide <section>)
+  run        `ba run` workflow, multi-file modules, `-- key=val` CLI args & flags
+  edit       Native video assembly, contact sheets, multi-stem audio, BS.1770 mastering & inspect
+  shape      Modeling, LODs, UVs, vertex colors & attributes (aliases: model, modeling, lod, uv)
   materials  PBR materials, slots, images, UDIMs & packed saves (aliases: mat, lookdev, studio)
-  shaders    Blood MatGraph Cycles shader node graphs & wiring (aliases: shader, graph, nodes)
-  bake       BakeOptions, Cycles bakes, lightmaps & ba bake / ba bake.maps / ba bake.snow (aliases: baking, lightmap, lightmaps)
+  shaders    MatGraph Cycles shader node graphs & wiring (aliases: shader, graph, nodes)
+  bake       Cycles bakes, lightmaps & ba bake / ba bake.maps / ba bake.snow (aliases: baking, lightmap, lightmaps)
   assets     Game-asset import/export, animation & vertex-color modes (aliases: asset, export, import, gltf, pipeline)
   snow       GPU MPM snow, porous snow-liquid coupling, materialize & snow bake maps
   fluid      GPU APIC/FLIP fluids, smoke, rain & Beer-Lambert optics (aliases: liquid, smoke, rain)
   rig        Skeletal rigging, humanoid staging, armature pose & IK
   scene      Groups, animation, physics, cameras, lighting & rendering
   qa         Inline spatial QA, clearance, contact sheets & BA1xx-BA5xx error codes
-  all        Concatenation of all topics
+  all        Concatenation of all sections
 "##;
 
 const BLOOD: &str = r##"blood — Baku Blood 0.0.20 direct-engine SDK (`ba run *.blood` & `ba program.run`)
 
-WORKFLOW (BLAKE3-cached cdylib hot-load into NativeEngine; atomic rollback on error):
+WORKFLOW (cached compile, atomic rollback on error, multi-file modules & zero-recompile CLI args):
   ba run scene.blood --render hero.png --spp 32 --device GPU
+  ba run ./shot_dir/ -- beat=2 spp=96 out=b2   # sibling .blood modules + typed CLI args
   ba run scene.blood --session s01 --views four_angles --rulers --render sheet.png --device GPU
   ba run relight.blood --session s01 --render after.png --spp 64 --device GPU
   ba program.run --path scene.blood --render hero.png --device GPU
+  CLI args in Blood: baku.arg(k), arg_str(k,d), arg_u32(k,d), arg_i32(k,d), arg_f32(k,d), arg_bool(k,d).
   (Override compiler path via BLOOD=... or BA_BLOOD_BIN=...; expects blood 0.0.20.)
 
 ENTRYPOINT & RETURN-TYPE RULE:
@@ -605,13 +607,59 @@ ERROR CODES (single-line diagnostics with got, help and copy-pasteable fix):
 More: ba guide scene | bake | assets | snow | fluid | all
 "##;
 
-const RUN: &str = r##"run — single-command Blood 0.0.20 direct-engine workflow
-Usage: ba run <program.blood | -> [options]
-  Compiles Blood 0.0.20 source into a BLAKE3-cached cdylib, executes `pub fn run(s: baku.Scene)`
-  atomically in-place on NativeEngine (with rollback on error), appends inline QA, and optionally
-  renders/exports. Pass `--session NAME` to reuse a warm `ba-daemon` + warm Cycles worker.
+const EDIT: &str = r##"edit — native video assembly, contact sheets, multi-stem audio & inspection
+Use `ba edit` for all PNG/EXR/audio-to-MP4 encoding, contact sheets, mixing, mastering and
+media inspection — typed flags only, no external video/audio tools required.
+
+Assemble & build:
+  ba edit conform --project reel --images "frames/*.png" --fps 24 --size 1280x720 --audio mix.wav --fade-out-ms 25 --lufs -16 --out shot.mp4
+  ba edit conform --project reel --images "frames/*.png" --hold 12 --fps 24 --out shot.mp4
+  ba edit build --project reel --out shot.mp4
+
+Labeled contact sheets:
+  ba edit sheet --project reel --images "frames/*.png" --cols 3 --rows 3 --labels --out contact.png
+  ba edit sheet --project reel --out contact.png
+
+Multi-stem audio mixing & BS.1770-4 mastering:
+  ba edit stem set --project reel --id vo --role dialogue --source voice.wav --at 24000
+  ba edit stem set --project reel --id bed --role music --source music.wav --at 0 --gain-db -3 --fade-in-ms 10 --fade-out-ms 12 --duck-by vo --duck-db -18
+  ba edit stem remove --project reel --id bed
+  ba edit master --project reel --lufs -16 --true-peak -1.5
+
+Overlays & takes (never delete an existing project directory between retakes):
+  ba edit overlay set --project reel --id card --path card.png --start 240 --end 312 --fade-in 6 --fade-out 6 --z 10
+  ba edit overlay remove --project reel --id card
+  ba edit sync --project reel --pick-latest
+  ba edit take pick --project reel --shot impact --take hot
+
+Verify, inspect & export:
+  ba edit verify --project reel --stems
+  ba edit inspect --project reel --audio shot.mp4
+  ba edit inspect --project reel --mix --meter
+  ba edit export --project reel --out check --audio-only --stems vo,bed
+  ba edit export --project reel --out take_pkg --format take
+"##;
+
+const RUN: &str = r##"run — single-command Blood 0.0.20 workflow
+Usage: ba run <program.blood | dir/ | -> [options] [-- key=val ...]
+  Compiles Blood 0.0.20 source into a cached plugin, executes `pub fn run(s: baku.Scene)`
+  atomically (with rollback on error), appends inline QA, and optionally renders/exports.
+  Pass `--session NAME` to reuse a warm `ba-daemon` + warm Cycles worker.
+
+  Multi-file local modules:
+    Pass `ba run shot/main.blood` or `ba run ./shot/` to compile sibling `.blood` files
+    (e.g. `lib.blood`, `robot.blood`, `scene.blood`) together automatically. All local
+    `.blood` files are hashed so editing any module recompiles cleanly.
+
+  Typed CLI arguments (zero recompile on parameter tweaks):
+    Pass `-- beat=2 spp=96 out=b2`, `-- --beat 2`, or repeatable `--arg key=val`.
+    Args are excluded from the compiled artifact hash (instant cache hit).
+    Read in Blood: `baku.arg("k")`, `baku.arg_str("k", "d")`, `baku.arg_u32("k", 1u32)`,
+    `baku.arg_i32("k", 0)`, `baku.arg_f32("k", 1.0)`, `baku.arg_bool("k", false)`.
+
   Flags:
     --session NAME           Use a persistent warm session (default: ephemeral in-process run)
+    --arg KEY=VAL            Pass a runtime argument to the script (repeatable; or after `--`)
     --in FILE                Import .blend/.glb/.gltf asset inside the transaction (repeatable)
     --root DIR               Working directory for relative asset/output paths (default: .)
     --preview                Fast 400x400 @ 8 spp render (requires --render)
@@ -622,24 +670,33 @@ Usage: ba run <program.blood | -> [options]
     --target NAME            Restrict --views framing to named object (repeatable)
     --size WxH               Render resolution (default 960x960)
     --spp N                  Samples per pixel (default 32)
-    --device GPU|CPU         Cycles device (default CPU; pass GPU for OptiX/Metal)
+    --device GPU|CPU         Cycles device (AUTO, CPU, GPU, OPTIX, METAL; default CPU)
     --denoise / --no-denoise Enable/disable OpenImageDenoise (default: ON for post-render)
     --out FILE.glb           Export binary glTF
     --save FILE.blend        Save .blend snapshot
     --frames N --out-dir DIR Render frames 1..N sequence into DIR (--frame-size WxH --frame-spp N)
-    --no-qa                  Omit inline QA from JSON output
+    --no-qa                  Omit inline QA from output
 
 Examples:
   ba run scene.blood --preview --render check.png --device GPU
+  ba run ./shot/ -- beat=2 spp=96 frames=32,33 out=b2
   ba run scene.blood --session s01 --views four_angles --rulers --render sheet.png --spp 16 --device GPU
   ba run scene.blood --render final.png --spp 32 --size 960x960 --out model.glb --device GPU
   ba run --session desk relight.blood --render edited.png --frames 4 --out-dir frames --device GPU
   ba bake --object Hero --path lm.exr --type DIFFUSE --pass-filter DIRECT,INDIRECT --uv-map Lightmap --resolution 2048 --samples 192 --margin 6 --device GPU
-  ba bake.maps --low HeroLow --high HeroHigh --directory maps --maps '["normal","ao"]'
   ba bake.snow --snow-index 0 --frame 12 --output-dir maps --format exr32 --width 1024 --height 1024
   ba asset.import --path hero.glb
   ba asset.export --path hero.glb --export_animations true --export_animation_mode ACTIONS
 "##;
+
+fn edit_section() -> String {
+    ba_spec::guide::core()
+        .trim()
+        .split("\n\n")
+        .find(|block| block.starts_with("edit\n"))
+        .map(|block| format!("{block}\n"))
+        .unwrap_or_else(|| EDIT.to_owned())
+}
 
 pub fn manifest() -> &'static str {
     MANIFEST
@@ -647,8 +704,10 @@ pub fn manifest() -> &'static str {
 
 pub fn lookup(name: &str) -> Option<String> {
     match name.to_ascii_lowercase().as_str() {
-        "blood" | "baku" | "sdk" | "program" => Some(BLOOD.to_owned()),
+        // Silent alias: Baku has one unified Blood-native guide.
+        "overview" | "blood" | "baku" | "sdk" | "program" => Some(BLOOD.to_owned()),
         "run" | "cli" => Some(RUN.to_owned()),
+        "edit" | "video" | "audio" | "mix" | "conform" => Some(edit_section()),
         "shape" | "model" | "modeling" | "lod" | "uv" => Some(CORE.to_owned()),
         "materials" | "mat" | "lookdev" | "studio" => Some(MATERIALS.to_owned()),
         "shaders" | "shader" | "graph" | "nodes" => Some(SHADERS.to_owned()),
@@ -660,7 +719,8 @@ pub fn lookup(name: &str) -> Option<String> {
         "scene" | "anim" | "doc" | "groups" => Some(SCENE.to_owned()),
         "qa" | "errors" | "diagnostics" => Some(QA.to_owned()),
         "all" => Some(format!(
-            "{BLOOD}\n{RUN}\n{CORE}\n{MATERIALS}\n{SHADERS}\n{BAKE}\n{ASSETS}\n{SNOW}\n{FLUID}\n{RIG}\n{SCENE}\n{QA}"
+            "{BLOOD}\n{RUN}\n{}\n{CORE}\n{MATERIALS}\n{SHADERS}\n{BAKE}\n{ASSETS}\n{SNOW}\n{FLUID}\n{RIG}\n{SCENE}\n{QA}",
+            edit_section()
         )),
         _ => None,
     }
@@ -671,8 +731,8 @@ mod tests {
     use super::*;
 
     const TOPICS: &[&str] = &[
-        "blood",
         "run",
+        "edit",
         "shape",
         "materials",
         "shaders",
@@ -695,9 +755,23 @@ mod tests {
             .find(|l| !l.trim().is_empty())
             .expect("manifest must have topics");
         assert!(
-            first_topic.trim_start().starts_with("blood "),
-            "blood must be listed first in ba guide --list: {list}"
+            first_topic.trim_start().starts_with("run "),
+            "run must be listed first in ba guide --list: {list}"
         );
+        assert!(
+            !list.lines().any(|l| l.trim_start().starts_with("blood ")),
+            "blood must not be listed as a separate topic in ba guide --list: {list}"
+        );
+        let edit_doc = lookup("edit").expect("ba guide edit must exist");
+        assert!(edit_doc.contains("ba edit conform"));
+        assert!(edit_doc.contains("ba edit sheet"));
+        assert!(edit_doc.contains("ba edit stem set"));
+        assert!(edit_doc.contains("ba edit master"));
+        assert!(edit_doc.contains("ba edit inspect"));
+        assert!(!edit_doc.contains("--args"));
+        assert!(!edit_doc.contains("--ops"));
+        assert!(!edit_doc.to_ascii_lowercase().contains("ffmpeg"));
+        assert!(!edit_doc.to_ascii_lowercase().contains("ffprobe"));
 
         let blood = lookup("blood").expect("ba guide blood must exist");
         for needle in [

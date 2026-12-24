@@ -212,6 +212,9 @@ pub(crate) fn prepare_coupled_frame(doc: &Document, frame: u32) -> anyhow::Resul
         };
         let coupled_hash = hash_coupling(l_hash, s_hash, &cfg, resolved_stain, resolved_temp_c);
 
+        if let Some(dir) = sn.cache_dir() {
+            liq.set_cache_dir_if_unset(dir.join("liquid"));
+        }
         liq.set_coupled_hash(coupled_hash);
         sn.set_coupled_hash(coupled_hash);
 

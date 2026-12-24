@@ -5,6 +5,12 @@ mod identity {
 
 fn main() {
     identity::main();
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
+        println!("cargo:rustc-link-arg-bins=-Wl,-rpath,$ORIGIN/../lib");
+        println!("cargo:rustc-link-arg-bins=-Wl,-rpath,$ORIGIN");
+    } else if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        println!("cargo:rustc-link-arg-bins=-Wl,-rpath,@executable_path/../lib");
+    }
     if std::env::var_os("CARGO_FEATURE_FARM").is_some() {
         let full = std::process::Command::new("git")
             .args(["rev-parse", "HEAD"])

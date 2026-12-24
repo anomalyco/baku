@@ -2785,7 +2785,7 @@ fn host_api_v3_layout_and_size() {
     assert_eq!(api.struct_size as usize, std::mem::size_of::<BaHostApi>());
     assert_eq!(
         std::mem::size_of::<BaHostApi>(),
-        8 + 295 * std::mem::size_of::<usize>()
+        8 + 298 * std::mem::size_of::<usize>()
     );
 }
 
@@ -4425,4 +4425,156 @@ fn direct_engine_game_asset_pipeline_primitives() {
             );
         }
     });
+}
+
+#[test]
+fn host_args_slots_295_to_297_roundtrip_and_restore() {
+    let api = unsafe { &*ba_ffi::ba_host_api() };
+    let mut count = 99u32;
+    assert_eq!(unsafe { (api.host_arg_count)(&mut count) }, BaStatus::Ok);
+    assert_eq!(count, 0);
+
+    let args = vec![
+        ("beat".to_owned(), "1".to_owned()),
+        ("spp".to_owned(), "96".to_owned()),
+        ("beat".to_owned(), "2".to_owned()),
+        ("long".to_owned(), "x".repeat(300)),
+    ];
+    ba_ffi::with_host_args(args, || unsafe {
+        let mut n = 0u32;
+        assert_eq!((api.host_arg_count)(&mut n), BaStatus::Ok);
+        assert_eq!(n, 4);
+
+        // Last duplicate key wins.
+        let mut buf = [0u8; 16];
+        let mut out_len = 0usize;
+        let mut found = 0u32;
+        assert_eq!(
+            (api.host_arg_get)(c"beat".as_ptr(), buf.as_mut_ptr(), buf.len(), &mut out_len, &mut found),
+            BaStatus::Ok
+        );
+        assert_eq!(found, 1);
+        assert_eq!(&buf[..out_len], b"2");
+
+        // Missing key returns found=0, BA_OK.
+        assert_eq!(
+            (api.host_arg_get)(c"missing".as_ptr(), buf.as_mut_ptr(), buf.len(), &mut out_len, &mut found),
+            BaStatus::Ok
+        );
+        assert_eq!(found, 0);
+        assert_eq!(out_len, 0);
+
+        // BufferTooSmall reports exact required length.
+        assert_eq!(
+            (api.host_arg_get)(c"long".as_ptr(), buf.as_mut_ptr(), buf.len(), &mut out_len, &mut found),
+            BaStatus::BufferTooSmall
+        );
+        assert_eq!(found, 1);
+        assert_eq!(out_len, 300);
+        let mut big = vec![0u8; out_len];
+        assert_eq!(
+            (api.host_arg_get)(c"long".as_ptr(), big.as_mut_ptr(), big.len(), &mut out_len, &mut found),
+            BaStatus::Ok
+        );
+        assert_eq!(big, vec![b'x'; 300]);
+
+        // Indexed lookup.
+        let mut kbuf = [0u8; 16];
+        let mut vbuf = [0u8; 16];
+        let mut klen = 0usize;
+        let mut vlen = 0usize;
+        assert_eq!(
+            (api.host_arg_at)(1, kbuf.as_mut_ptr(), kbuf.len(), &mut klen, vbuf.as_mut_ptr(), vbuf.len(), &mut vlen),
+            BaStatus::Ok
+        );
+        assert_eq!(&kbuf[..klen], b"spp");
+        assert_eq!(&vbuf[..vlen], b"96");
+        assert_eq!(
+            (api.host_arg_at)(99, kbuf.as_mut_ptr(), kbuf.len(), &mut klen, vbuf.as_mut_ptr(), vbuf.len(), &mut vlen),
+            BaStatus::InvalidArgument
+        );
+    });
+
+    // Guard restores empty args on exit.
+    assert_eq!(unsafe { (api.host_arg_count)(&mut count) }, BaStatus::Ok);
+    assert_eq!(count, 0);
+}
+
+#[test]
+fn heavy_scene_mesh_swap_and_60_camera_target_keys_complete_fast() {
+    let mut engine = NativeEngine::new().expect("engine");
+    let mut overlay = ba_ffi::EngineOverlay::default();
+
+    // Populate a heavy background mesh (120k vertices / 40k triangles) simulating a solved hillside.
+    let tri_count = 40_000usize;
+    let mut verts = Vec::with_capacity(tri_count * 9);
+    let mut indices = Vec::with_capacity(tri_count * 3);
+    let mut faces = Vec::with_capacity(tri_count);
+    for t in 0..tri_count {
+        let x = (t % 200) as f32 * 0.1;
+        let y = (t / 200) as f32 * 0.1;
+        verts.extend_from_slice(&[x, y, 0.0, x + 0.08, y, 0.0, x, y + 0.08, 0.02]);
+        let b = (t * 3) as i32;
+        indices.extend_from_slice(&[b, b + 1, b + 2]);
+        faces.push(3i32);
+    }
+    engine
+        .mesh_upload("HeavyHillside", &verts, &indices, &faces, true)
+        .expect("upload heavy mesh");
+    engine
+        .mesh_upload(
+            "Prop",
+            &[0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.5, 0.0],
+            &[0, 1, 2],
+            &[3],
+            false,
+        )
+        .expect("upload prop");
+    engine.flush_deferred().expect("initial flush");
+
+    // Create a small prop to swap and key the camera across 60 frames inside defer_edit_no_flush.
+    let t0 = std::time::Instant::now();
+    let _cp = engine.checkpoint();
+    let _ocp = overlay.checkpoint();
+    engine
+        .defer_edit_no_flush(|eng| {
+            let ((), edited) = ba_ffi::with_engine_scene_overlay(eng, &mut overlay, |s| unsafe {
+                let prop = find_id(s, "Prop");
+                let new_xyz: [f32; 9] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.5];
+                let new_tris: [u32; 3] = [0, 1, 2];
+                ok(
+                    ba_scene_update_mesh(
+                        s,
+                        prop,
+                        new_xyz.as_ptr(),
+                        new_xyz.len(),
+                        std::ptr::null(),
+                        0,
+                        new_tris.as_ptr(),
+                        new_tris.len(),
+                    ),
+                    "swap prop mesh",
+                );
+                for f in 0..60u32 {
+                    let angle = f as f32 * 0.05;
+                    ok(
+                        ba_camera_key_loc(s, f, angle.cos() * 6.0, angle.sin() * 6.0, 2.5),
+                        "camera_key_loc",
+                    );
+                    ok(
+                        ba_camera_key_target(s, f, 0.0, 0.0, 0.5),
+                        "camera_key_target",
+                    );
+                }
+            });
+            assert!(edited);
+            Ok(())
+        })
+        .expect("deferred edit");
+    let edit_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    println!("heavy scene (120k verts) mesh swap + 60 camera loc/target keys: {edit_ms:.2} ms");
+    assert!(
+        edit_ms < 5_000.0,
+        "expected mesh swap + 60 camera_key_target calls in ms, took {edit_ms:.2} ms"
+    );
 }

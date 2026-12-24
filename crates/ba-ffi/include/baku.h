@@ -1474,6 +1474,15 @@ BaStatus ba_scene_snow_bake_maps(BaScene scene, uint32_t snow_index, uint32_t fr
                                  const char *opts_json);
 /* Find an image data-block by name and write its ID. */
 BaStatus ba_scene_find_image(BaScene scene, const char *name, uint32_t *out_id);
+/* Return the number of CLI arguments bound to the active ba run invocation. */
+BaStatus ba_host_arg_count(uint32_t *out_count);
+/* Look up the last CLI argument matching key; sets *out_found to 1 if present. */
+BaStatus ba_host_arg_get(const char *key, uint8_t *out_buf, size_t cap,
+                         size_t *out_len, uint32_t *out_found);
+/* Read the (key, value) CLI argument at zero-based index. */
+BaStatus ba_host_arg_at(uint32_t index, uint8_t *out_key, size_t key_cap,
+                        size_t *out_key_len, uint8_t *out_val, size_t val_cap,
+                        size_t *out_val_len);
 
 /* In-process warm-session host vtable for hot-loaded Blood scripts (ba run *.blood). */
 #define BA_HOST_ABI_VERSION 3u
@@ -2017,6 +2026,12 @@ typedef struct BaHostApi {
   BaStatus (*scene_snow_bake_maps)(BaScene scene, uint32_t snow_index, uint32_t frame,
       const char *opts_json);
   BaStatus (*scene_find_image)(BaScene scene, const char *name, uint32_t *out_id);
+  BaStatus (*host_arg_count)(uint32_t *out_count);
+  BaStatus (*host_arg_get)(const char *key, uint8_t *out_buf, size_t cap,
+      size_t *out_len, uint32_t *out_found);
+  BaStatus (*host_arg_at)(uint32_t index, uint8_t *out_key, size_t key_cap,
+      size_t *out_key_len, uint8_t *out_val, size_t val_cap,
+      size_t *out_val_len);
 } BaHostApi;
 
 /* Generic Native Extension API (ba-ext v2) & Armature Pose / Full-Body IK */

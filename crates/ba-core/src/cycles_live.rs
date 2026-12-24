@@ -186,6 +186,7 @@ fn discovery_candidates() -> Vec<PathBuf> {
     let name = executable_name();
     let mut roots = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
+        let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
         let mut cursor = exe.parent();
         for _ in 0..6 {
             if let Some(dir) = cursor {
@@ -195,6 +196,9 @@ fn discovery_candidates() -> Vec<PathBuf> {
                 break;
             }
         }
+    }
+    if let Some(home_cycles) = home_cycles_dir(&|key| std::env::var_os(key)) {
+        roots.push(home_cycles);
     }
     if let Ok(cwd) = std::env::current_dir() {
         roots.push(cwd);
@@ -350,15 +354,42 @@ fn discover(
 /// A caller that ships its own worker passes the absolute directories that
 /// may hold it in `bundled`. They are searched after the environment
 /// overrides and before `PATH`, where an older worker may be installed.
+fn with_exe_bundled_dirs(bundled: &[PathBuf]) -> Vec<PathBuf> {
+    let mut dirs = bundled.to_vec();
+    if let Ok(exe) = std::env::current_exe() {
+        let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
+        if let Some(bin_dir) = exe.parent() {
+            if let Some(prefix) = bin_dir.parent() {
+                let lib_cycles = prefix.join("lib").join("cycles");
+                if !dirs.contains(&lib_cycles) {
+                    dirs.push(lib_cycles);
+                }
+            }
+            let bin = bin_dir.to_path_buf();
+            if !dirs.contains(&bin) {
+                dirs.push(bin);
+            }
+        }
+    }
+    if let Some(home_cycles) = home_cycles_dir(&|key| std::env::var_os(key))
+        && !dirs.contains(&home_cycles)
+    {
+        dirs.push(home_cycles);
+    }
+    dirs
+}
+
 pub fn discover_worker(bundled: &[PathBuf]) -> Result<PathBuf> {
-    discover(bundled, |key| std::env::var_os(key), discovery_candidates)
+    let dirs = with_exe_bundled_dirs(bundled);
+    discover(&dirs, |key| std::env::var_os(key), discovery_candidates)
 }
 
 /// Locate an installed/bundled standard Cycles worker without consulting
 /// `BA_CORE_CYCLES_WORKER`, `BA_CYCLES_WORKER`, `BA_CCL_WORKER`, or
 /// `BA_BLOOD_CYCLES`.
 pub fn discover_installed_worker(bundled: &[PathBuf]) -> Result<PathBuf> {
-    discover_installed(bundled, &|key| std::env::var_os(key), discovery_candidates)
+    let dirs = with_exe_bundled_dirs(bundled);
+    discover_installed(&dirs, &|key| std::env::var_os(key), discovery_candidates)
 }
 
 fn ocio_in_dir(dir: &Path) -> Option<PathBuf> {

@@ -1021,15 +1021,23 @@ pub(crate) fn camera_key_target(
     check_finite3([x, y, z], "camera target")?;
     let (obj, _) = camera_view(ctx)?;
     let mut eye = world_position(ctx, obj);
-    let name = ctx.object_name_str(obj);
-    let snapshot = ctx.snapshot_for_render(Some(frame))?;
-    if let Some(id) = ctx.engine.object_entity_id(&name)
-        && let Some(entity) = snapshot.entity(id)
-    {
-        let t = entity.transform;
-        let candidate = [t[3], t[7], t[11]];
+    if let Some(world) = ctx.world_matrix_at_frame(obj, frame as f32) {
+        let p = world.w_axis.truncate();
+        let candidate = [p.x, p.y, p.z];
         if candidate.iter().all(|v| v.is_finite()) {
             eye = candidate;
+        }
+    } else {
+        let name = ctx.object_name_str(obj);
+        let snapshot = ctx.engine_snapshot_without_overlay(Some(frame))?;
+        if let Some(id) = ctx.engine.object_entity_id(&name)
+            && let Some(entity) = snapshot.entity(id)
+        {
+            let t = entity.transform;
+            let candidate = [t[3], t[7], t[11]];
+            if candidate.iter().all(|v| v.is_finite()) {
+                eye = candidate;
+            }
         }
     }
     let pose = aim(eye, [x, y, z])?;

@@ -271,6 +271,7 @@ pub fn validate(params: &Value) -> Result<Value, CommandError> {
             "plugin"
                 | "cwd"
                 | "inputs"
+                | "args"
                 | "denoise"
                 | "post_render"
                 | "background"
@@ -706,7 +707,35 @@ pub fn handle_with_runtime(
                                         }
                                     }
                                 }
-                                dlopen_and_invoke(&plugin_path, scene_handle)
+                                let mut script_args: Vec<(String, String)> = Vec::new();
+                                if let Some(raw_args) = params.get("args") {
+                                    if let Some(arr) = raw_args.as_array() {
+                                        for item in arr {
+                                            if let Some(pair) = item.as_array()
+                                                && pair.len() == 2
+                                                && let (Some(k), Some(v)) =
+                                                    (pair[0].as_str(), pair[1].as_str())
+                                            {
+                                                script_args.push((k.to_owned(), v.to_owned()));
+                                            } else if let Some(s) = item.as_str()
+                                                && let Some((k, v)) = s.split_once('=')
+                                            {
+                                                script_args.push((k.to_owned(), v.to_owned()));
+                                            }
+                                        }
+                                    } else if let Some(map) = raw_args.as_object() {
+                                        for (k, v) in map {
+                                            let val = match v {
+                                                Value::String(s) => s.clone(),
+                                                other => other.to_string(),
+                                            };
+                                            script_args.push((k.clone(), val));
+                                        }
+                                    }
+                                }
+                                ba_ffi::with_host_args(script_args, || {
+                                    dlopen_and_invoke(&plugin_path, scene_handle)
+                                })
                             })
                         },
                     )

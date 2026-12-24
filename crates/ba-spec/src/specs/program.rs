@@ -48,6 +48,12 @@ pub fn specs() -> Vec<CommandSpec> {
                     "title": "Input .blend/.glb/.gltf files imported before execution",
                     "description": "Optional .blend, .glb or .gltf inputs imported before the program executes."
                 },
+                "args": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "title": "Runtime key=value arguments passed to the Blood script",
+                    "description": "Optional key=value arguments exposed via baku.arg / baku.arg_str / baku.arg_u32 / baku.arg_i32 / baku.arg_f32 / baku.arg_bool without invalidating the compiled plugin cache."
+                },
                 "denoise": {
                     "type": "boolean",
                     "default": true,

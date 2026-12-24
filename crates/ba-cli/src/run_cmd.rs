@@ -18,7 +18,7 @@ struct Opts {
     blood: bool,
     inputs: Vec<PathBuf>,
     root: Option<PathBuf>,
-    params: Map<String, Value>,
+    script_args: Vec<(String, String)>,
     render: Option<PathBuf>,
     preview: bool,
     views: Option<String>,
@@ -58,13 +58,48 @@ fn parse_frame_arg(s: &str) -> Result<u32> {
         .context("error[BA404]: --at/--frame expects a non-negative frame integer (e.g. 6 or f6)")
 }
 
+fn parse_script_kv(raw: &str) -> Result<(String, String)> {
+    let (k, v) = raw
+        .split_once('=')
+        .with_context(|| format!("error[BA404]: expected key=value argument, got '{raw}'"))?;
+    let key = k.trim();
+    ensure!(!key.is_empty(), "error[BA404]: argument key cannot be empty");
+    Ok((key.to_owned(), v.to_owned()))
+}
+
+fn parse_trailing_script_args(tokens: &[String], out: &mut Vec<(String, String)>) -> Result<()> {
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = tokens[i].as_str();
+        if let Some(rest) = tok.strip_prefix("--") {
+            if let Some((k, v)) = rest.split_once('=') {
+                ensure!(!k.is_empty(), "error[BA404]: argument key cannot be empty");
+                out.push((k.to_owned(), v.to_owned()));
+            } else {
+                ensure!(!rest.is_empty(), "error[BA404]: empty '--' script argument");
+                let next_is_val = tokens.get(i + 1).is_some_and(|n| !n.starts_with("--"));
+                if next_is_val {
+                    i += 1;
+                    out.push((rest.to_owned(), tokens[i].clone()));
+                } else {
+                    out.push((rest.to_owned(), "true".to_owned()));
+                }
+            }
+        } else {
+            out.push(parse_script_kv(tok)?);
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
 fn parse_opts(args: &[String]) -> Result<Opts> {
     let mut opts = Opts {
         script: String::new(),
         blood: false,
         inputs: Vec::new(),
         root: None,
-        params: Map::new(),
+        script_args: Vec::new(),
         render: None,
         preview: false,
         views: None,
@@ -114,14 +149,13 @@ fn parse_opts(args: &[String]) -> Result<Opts> {
             }
             "--in" | "--open" => opts.inputs.push(PathBuf::from(next(&mut i, a)?)),
             "--root" => opts.root = Some(PathBuf::from(next(&mut i, "--root")?)),
-            "--set" => {
-                let kv = next(&mut i, "--set")?;
-                let (k, v) = kv
-                    .split_once('=')
-                    .context("error[BA404]: --set expects key=value")?;
-                let parsed =
-                    serde_json::from_str::<Value>(v).unwrap_or_else(|_| Value::String(v.to_owned()));
-                opts.params.insert(k.to_owned(), parsed);
+            "--arg" | "--set" => {
+                let kv = next(&mut i, a)?;
+                opts.script_args.push(parse_script_kv(&kv)?);
+            }
+            "--" => {
+                parse_trailing_script_args(&args[i + 1..], &mut opts.script_args)?;
+                break;
             }
             "--render" | "--sheet" | "--still" => {
                 opts.render = Some(PathBuf::from(next(&mut i, a)?))
@@ -194,27 +228,46 @@ fn exec_blood(globals: &Globals, opts: Opts) -> std::result::Result<Value, CliEr
     let t_all = Instant::now();
     let cwd = std::env::current_dir().map_err(|e| CliError::internal(e.to_string()))?;
 
-    let (source, display_name) = if opts.script.is_empty() {
+    let (source, display_name, modules) = if opts.script.is_empty() {
         (
             "use baku\npub fn run(s: baku.Scene) {\n    let _ = s\n}\n".to_owned(),
             "<empty>".to_owned(),
+            Vec::new(),
         )
     } else if opts.script == "-" {
         let mut buf = String::new();
         std::io::stdin()
             .read_to_string(&mut buf)
             .map_err(|e| CliError::validation(format!("cannot read stdin: {e}")))?;
-        (buf, "<stdin>".to_owned())
+        (buf, "<stdin>".to_owned(), Vec::new())
     } else {
-        let p = PathBuf::from(&opts.script);
-        let text = fs::read_to_string(&p).map_err(|e| {
-            CliError::not_found(format!("cannot read Blood script '{}': {e}", p.display()))
+        let raw_path = PathBuf::from(&opts.script);
+        let is_dir = raw_path.is_dir();
+        let entry = if is_dir {
+            raw_path.join("main.blood")
+        } else {
+            raw_path
+        };
+        let text = fs::read_to_string(&entry).map_err(|e| {
+            CliError::not_found(format!("cannot read Blood script '{}': {e}", entry.display()))
         })?;
-        (text, opts.script.clone())
+        let mods = blood_compile::collect_local_modules(&entry, is_dir)
+            .map_err(|e| CliError::validation(format!("{e:#}")))?;
+        let disp = if is_dir {
+            entry.display().to_string()
+        } else {
+            opts.script.clone()
+        };
+        (text, disp, mods)
     };
 
     let runtime_root = session::runtime_root(globals);
-    let compiled = match blood_compile::compile_or_cached(&runtime_root, &source, &display_name) {
+    let compiled = match blood_compile::compile_or_cached_with_modules(
+        &runtime_root,
+        &source,
+        &display_name,
+        &modules,
+    ) {
         Ok(c) => c,
         Err(err) => {
             if let Some(te) = err.downcast_ref::<blood_compile::BloodToolchainError>() {
@@ -309,6 +362,14 @@ fn exec_blood(globals: &Globals, opts: Opts) -> std::result::Result<Value, CliEr
     req_params.insert("include_qa".into(), json!(opts.qa));
     if !abs_inputs.is_empty() {
         req_params.insert("inputs".into(), json!(abs_inputs));
+    }
+    if !opts.script_args.is_empty() {
+        let encoded: Vec<String> = opts
+            .script_args
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+        req_params.insert("args".into(), json!(encoded));
     }
     if !post_render.is_empty() {
         req_params.insert("post_render".into(), Value::Object(post_render));

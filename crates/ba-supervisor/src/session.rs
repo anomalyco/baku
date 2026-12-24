@@ -741,6 +741,15 @@ impl SessionManager {
                 }
             }
         }
+        if let Some(home) = std::env::home_dir() {
+            let candidate = home
+                .join(".local/share/baku/current/bin")
+                .join(DAEMON_PROGRAM);
+            searched.push(candidate.display().to_string());
+            if is_executable(&candidate) {
+                return Ok(candidate);
+            }
+        }
         if let Some(path) = std::env::var_os("PATH") {
             for dir in std::env::split_paths(&path) {
                 let candidate = dir.join(DAEMON_PROGRAM);
@@ -830,6 +839,31 @@ impl SessionManager {
             .len();
 
         let mut command = Command::new(&program);
+        // Ensure bundled ../lib (e.g. libba_ffi) is discoverable with zero user env vars.
+        if let Some(lib_dir) = std::fs::canonicalize(&program)
+            .unwrap_or_else(|_| program.clone())
+            .parent()
+            .and_then(Path::parent)
+            .map(|p| p.join("lib"))
+            .filter(|p| p.is_dir())
+        {
+            #[cfg(target_os = "linux")]
+            let var = "LD_LIBRARY_PATH";
+            #[cfg(target_os = "macos")]
+            let var = "DYLD_LIBRARY_PATH";
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            {
+                let mut paths: Vec<PathBuf> = std::env::var_os(var)
+                    .map(|v| std::env::split_paths(&v).collect())
+                    .unwrap_or_default();
+                if !paths.contains(&lib_dir) {
+                    paths.push(lib_dir);
+                    if let Ok(joined) = std::env::join_paths(paths) {
+                        command.env(var, joined);
+                    }
+                }
+            }
+        }
         // Extensions bind strictly per-request from the calling client; never leak one client's
         // env var into a shared daemon that other clients may attach to.
         command

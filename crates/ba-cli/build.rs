@@ -5,6 +5,12 @@ use std::{env, fs, path::Path};
 
 fn main() {
     build_identity::main();
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
+        println!("cargo:rustc-link-arg-bins=-Wl,-rpath,$ORIGIN/../lib");
+        println!("cargo:rustc-link-arg-bins=-Wl,-rpath,$ORIGIN");
+    } else if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        println!("cargo:rustc-link-arg-bins=-Wl,-rpath,@executable_path/../lib");
+    }
     println!("cargo:rerun-if-changed=../../changelog");
     let mut versions = Vec::new();
     for file in fs::read_dir("../../changelog").unwrap() {

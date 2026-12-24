@@ -961,6 +961,23 @@ pub struct BaHostApi {
         unsafe extern "C" fn(u64, u32, u32, *const c_char) -> BaStatus,
     pub scene_find_image:
         unsafe extern "C" fn(u64, *const c_char, *mut u32) -> BaStatus,
+    pub host_arg_count: unsafe extern "C" fn(*mut u32) -> BaStatus,
+    pub host_arg_get: unsafe extern "C" fn(
+        *const c_char,
+        *mut u8,
+        usize,
+        *mut usize,
+        *mut u32,
+    ) -> BaStatus,
+    pub host_arg_at: unsafe extern "C" fn(
+        u32,
+        *mut u8,
+        usize,
+        *mut usize,
+        *mut u8,
+        usize,
+        *mut usize,
+    ) -> BaStatus,
 }
 
 pub static BA_HOST_API: BaHostApi = BaHostApi {
@@ -1261,6 +1278,9 @@ pub static BA_HOST_API: BaHostApi = BaHostApi {
     scene_snow_materialize: ba_scene_snow_materialize,
     scene_snow_bake_maps: ba_scene_snow_bake_maps,
     scene_find_image: ba_scene_find_image,
+    host_arg_count: ba_host_arg_count,
+    host_arg_get: ba_host_arg_get,
+    host_arg_at: ba_host_arg_at,
 };
 
 #[unsafe(no_mangle)]
@@ -1334,6 +1354,144 @@ where
         .unwrap_or(None);
     let _dir_guard = DirGuard(prev_dir);
     worker::with_live_render_full(live_render, f)
+}
+
+thread_local! {
+    static HOST_ARGS: RefCell<Vec<(String, String)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Bind typed CLI `key=value` arguments for the duration of a hot-loaded Blood
+/// script invocation (`ba run script.blood -- key=val`). Never affects the
+/// compiled plugin's artifact hash.
+pub fn with_host_args<T>(args: Vec<(String, String)>, f: impl FnOnce() -> T) -> T {
+    struct ArgsGuard(Vec<(String, String)>);
+    impl Drop for ArgsGuard {
+        fn drop(&mut self) {
+            let prev = std::mem::take(&mut self.0);
+            let _ = HOST_ARGS.try_with(|slot| slot.replace(prev));
+        }
+    }
+    let prev = HOST_ARGS
+        .try_with(|slot| slot.replace(args))
+        .unwrap_or_default();
+    let _guard = ArgsGuard(prev);
+    f()
+}
+
+/// Return the number of CLI arguments bound to the active script invocation.
+///
+/// # Safety
+/// `out_count` must be a valid writable pointer to one `u32`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_host_arg_count(out_count: *mut u32) -> BaStatus {
+    boundary(|| {
+        let out = pointer(out_count)?;
+        let len = HOST_ARGS.try_with(|slot| slot.borrow().len()).unwrap_or(0);
+        let count = u32::try_from(len).map_err(|_| invalid("too many host arguments"))?;
+        unsafe { out.write(count) };
+        Ok(())
+    })
+}
+
+/// Look up the last CLI argument matching `key` for the active script invocation.
+/// Writes `*out_found = 1` and copies UTF-8 bytes into `out_buf` (setting
+/// `*out_len` to the required byte length, returning `BA_BUFFER_TOO_SMALL` if
+/// `cap < len`), or writes `*out_found = 0` and `*out_len = 0` when absent.
+///
+/// # Safety
+/// `key` must be a valid NUL-terminated UTF-8 string. `out_len` and `out_found`
+/// must be valid writable pointers. `out_buf` must be writable for `cap` bytes
+/// when `cap > 0`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_host_arg_get(
+    key: *const c_char,
+    out_buf: *mut u8,
+    cap: usize,
+    out_len: *mut usize,
+    out_found: *mut u32,
+) -> BaStatus {
+    boundary(|| {
+        let key_str = unsafe { text(key)? };
+        let out_len = pointer(out_len)?;
+        let out_found = pointer(out_found)?;
+        let found = HOST_ARGS
+            .try_with(|slot| {
+                slot.borrow()
+                    .iter()
+                    .rev()
+                    .find(|(k, _)| k == &key_str)
+                    .map(|(_, v)| v.clone())
+            })
+            .ok()
+            .flatten();
+        let Some(val) = found else {
+            unsafe {
+                out_len.write(0);
+                out_found.write(0);
+            }
+            return Ok(());
+        };
+        let bytes = val.as_bytes();
+        unsafe {
+            out_len.write(bytes.len());
+            out_found.write(1);
+        }
+        if cap < bytes.len() {
+            return Err((BaStatus::BufferTooSmall, "host arg buffer too small".into()));
+        }
+        if !bytes.is_empty() {
+            let dst = pointer(out_buf)?;
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst.as_ptr(), bytes.len());
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Read the `(key, value)` CLI argument at zero-based `index`.
+///
+/// # Safety
+/// `out_key_len` and `out_val_len` must be valid writable pointers. `out_key`
+/// and `out_val` must be writable for `key_cap` and `val_cap` bytes respectively
+/// when non-zero.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_host_arg_at(
+    index: u32,
+    out_key: *mut u8,
+    key_cap: usize,
+    out_key_len: *mut usize,
+    out_val: *mut u8,
+    val_cap: usize,
+    out_val_len: *mut usize,
+) -> BaStatus {
+    boundary(|| {
+        let out_key_len = pointer(out_key_len)?;
+        let out_val_len = pointer(out_val_len)?;
+        let pair = HOST_ARGS
+            .try_with(|slot| slot.borrow().get(index as usize).cloned())
+            .ok()
+            .flatten()
+            .ok_or_else(|| invalid("host arg index out of range"))?;
+        let kb = pair.0.as_bytes();
+        let vb = pair.1.as_bytes();
+        unsafe {
+            out_key_len.write(kb.len());
+            out_val_len.write(vb.len());
+        }
+        if key_cap < kb.len() || val_cap < vb.len() {
+            return Err((BaStatus::BufferTooSmall, "host arg buffer too small".into()));
+        }
+        if !kb.is_empty() {
+            let dst = pointer(out_key)?;
+            unsafe { std::ptr::copy_nonoverlapping(kb.as_ptr(), dst.as_ptr(), kb.len()) };
+        }
+        if !vb.is_empty() {
+            let dst = pointer(out_val)?;
+            unsafe { std::ptr::copy_nonoverlapping(vb.as_ptr(), dst.as_ptr(), vb.len()) };
+        }
+        Ok(())
+    })
 }
 
 pub type HostBakeFn =
@@ -2359,10 +2517,10 @@ mod tests {
         let api = unsafe { &*ba_host_api() };
         assert_eq!(api.abi_version, BA_HOST_ABI_VERSION);
         assert_eq!(api.struct_size as usize, size_of::<BaHostApi>());
-        // 8-byte header (abi_version + struct_size) + 295 function pointers.
+        // 8-byte header (abi_version + struct_size) + 298 function pointers.
         assert_eq!(
             size_of::<BaHostApi>(),
-            8 + 295 * size_of::<usize>(),
+            8 + 298 * size_of::<usize>(),
             "BaHostApi field count drifted from baku.h"
         );
 

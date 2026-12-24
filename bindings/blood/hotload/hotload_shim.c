@@ -1066,3 +1066,15 @@ BA_HIDDEN BaStatus ba_scene_snow_bake_maps(BaScene scene, uint32_t snow_index, u
 BA_HIDDEN BaStatus ba_scene_find_image(BaScene scene, const char *name, uint32_t *out_id) {
   BA_REQ_API(); return BA_TLS_HOST->scene_find_image(scene, name, out_id);
 }
+BA_HIDDEN BaStatus ba_host_arg_count(uint32_t *out_count) {
+  BA_REQ_API(); return BA_TLS_HOST->host_arg_count(out_count);
+}
+BA_HIDDEN BaStatus ba_host_arg_get(const char *key, uint8_t *out_buf, size_t cap,
+                                   size_t *out_len, uint32_t *out_found) {
+  BA_REQ_API(); return BA_TLS_HOST->host_arg_get(key, out_buf, cap, out_len, out_found);
+}
+BA_HIDDEN BaStatus ba_host_arg_at(uint32_t index, uint8_t *out_key, size_t key_cap,
+                                  size_t *out_key_len, uint8_t *out_val, size_t val_cap,
+                                  size_t *out_val_len) {
+  BA_REQ_API(); return BA_TLS_HOST->host_arg_at(index, out_key, key_cap, out_key_len, out_val, val_cap, out_val_len);
+}

@@ -260,7 +260,9 @@ fn admit_render(eng: &NativeEngine, engine: Option<&str>) -> Result<(), CommandE
         .map(str::to_string)
         .or_else(|| rna_str(eng, "scene.render.engine"))
         .unwrap_or_default();
-    let daemon_gpu_free = !eng.gpu_enabled() && super::gpu::has_daemon_session();
+    let daemon_gpu_free = !eng.gpu_enabled()
+        && !crate::render_executor::enabled()
+        && super::gpu::has_daemon_session();
     if effective == "BLENDER_WORKBENCH" && !daemon_gpu_free {
         if !super::gpu::cpu_renders_queue() {
             super::gpu::skip_slot();
@@ -1141,6 +1143,7 @@ impl Drop for CameraOverride {
 struct DeviceOverride {
     previous: Option<String>,
     previous_reason: Option<String>,
+    previous_gpu: Option<bool>,
     scene_checkpoint: Option<Checkpoint>,
     active: bool,
 }
@@ -1158,10 +1161,10 @@ impl DeviceOverride {
         if requested == "AUTO" {
             return Ok(None);
         }
-        if !matches!(requested.as_str(), "CPU" | "GPU") {
+        if !matches!(requested.as_str(), "CPU" | "GPU" | "OPTIX" | "METAL") {
             return Err(invalid(
                 format!("Unknown device '{requested}'"),
-                "Use AUTO (the scene's device), CPU or GPU.",
+                "Use AUTO (the scene's device), CPU, GPU, OPTIX, or METAL.",
             ));
         }
         let effective = engine
@@ -1184,6 +1187,7 @@ impl DeviceOverride {
         let mut guard = Self {
             previous: last_cycles_device(),
             previous_reason: cycles_device_reason(),
+            previous_gpu: None,
             scene_checkpoint: None,
             active: false,
         };
@@ -1194,19 +1198,49 @@ impl DeviceOverride {
             super::gpu::skip_slot();
         } else {
             if !ctx.engine.gpu_enabled() {
-                return Err(CommandError::new(
-                    ErrorCode::InvalidState,
-                    "device GPU needs the GPU, but this daemon was started without GPU init (gpu = false)",
-                )
-                .with_hint(GPU_OPT_IN_HINT));
+                let lazy_gpu_allowed = crate::render_executor::enabled()
+                    || (!matches!(ctx.config.gpu, ba_protocol::GpuMode::Off)
+                        && super::gpu::state(false, true)["enabled"] == true);
+                if !lazy_gpu_allowed {
+                    return Err(CommandError::new(
+                        ErrorCode::InvalidState,
+                        format!(
+                            "device {requested} needs the GPU, but this daemon was started without GPU init (gpu = false)"
+                        ),
+                    )
+                    .with_hint(GPU_OPT_IN_HINT));
+                }
+                guard.previous_gpu = Some(false);
+                ctx.engine.set_gpu_enabled(true);
             }
-            activate_cycles_gpu_device(ctx.engine)?;
+            let activated = if requested == "GPU" {
+                activate_cycles_gpu_device(ctx.engine).map(|_| ())
+            } else {
+                activate_cycles_device(ctx.engine, &requested)
+                    .map(|_| ())
+                    .map_err(|e| {
+                        CommandError::new(
+                            ErrorCode::InvalidState,
+                            format!("device {requested}: no usable Cycles {requested} device here ({e})"),
+                        )
+                        .with_hint("Render with device GPU, AUTO, or CPU.")
+                    })
+            };
+            if let Err(err) = activated {
+                if let Some(prev_gpu) = guard.previous_gpu.take() {
+                    ctx.engine.set_gpu_enabled(prev_gpu);
+                }
+                return Err(err);
+            }
             guard.active = true;
             if rna_str(ctx.engine, "scene.cycles.device").as_deref() != Some("GPU") {
                 guard.scene_checkpoint = Some(ctx.engine.checkpoint());
-                ctx.engine
-                    .rna_set_str("scene.cycles.device", "GPU")
-                    .map_err(|e| err_hint(e, "Could not have this render use the GPU."))?;
+                if let Err(e) = ctx.engine.rna_set_str("scene.cycles.device", "GPU") {
+                    if let Some(prev_gpu) = guard.previous_gpu.take() {
+                        ctx.engine.set_gpu_enabled(prev_gpu);
+                    }
+                    return Err(err_hint(e, "Could not have this render use the GPU."));
+                }
             }
         }
         Ok(Some(guard))
@@ -1227,6 +1261,9 @@ impl DeviceOverride {
         self.restore_global();
         if let Some(cp) = self.scene_checkpoint.take() {
             let _ = eng.restore(&cp);
+        }
+        if let Some(prev_gpu) = self.previous_gpu.take() {
+            eng.set_gpu_enabled(prev_gpu);
         }
     }
 }
@@ -4121,7 +4158,9 @@ fn handle_frame_inner(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
     // explicit engine/preset requests on the normal device admission path.
     let canonical_req =
         requested.map(|raw| ba_spec::deprecated::canonical_value("render.frame", "engine", raw));
-    let daemon_gpu_free = !eng.gpu_enabled() && super::gpu::has_daemon_session();
+    let daemon_gpu_free = !eng.gpu_enabled()
+        && !crate::render_executor::enabled()
+        && super::gpu::has_daemon_session();
     let fallback = (!daemon_gpu_free && canonical_req == Some("BLENDER_EEVEE"))
         || (canonical_req.is_none()
             && rna_str(eng, "scene.render.engine").as_deref() == Some("BLENDER_EEVEE"));
@@ -7179,10 +7218,10 @@ fn preflight_requested_device(params: &Value) -> Result<String, CommandError> {
         return Ok("AUTO".to_owned());
     };
     let requested = raw.to_uppercase();
-    if !matches!(requested.as_str(), "AUTO" | "CPU" | "GPU") {
+    if !matches!(requested.as_str(), "AUTO" | "CPU" | "GPU" | "OPTIX" | "METAL") {
         return Err(invalid(
             format!("Unknown device '{requested}'"),
-            "Use AUTO (the scene's device), CPU or GPU.",
+            "Use AUTO (the scene's device), CPU, GPU, OPTIX, or METAL.",
         ));
     }
     Ok(requested)
@@ -7387,7 +7426,9 @@ fn bin_device_str(tag: u8) -> Result<&'static str, CommandError> {
     match tag {
         0 => Ok("AUTO"),
         1 => Ok("CPU"),
-        2..=4 => Ok("GPU"),
+        2 => Ok("GPU"),
+        3 => Ok("OPTIX"),
+        4 => Ok("METAL"),
         _ => Err(invalid(
             format!("Unknown binary device tag {tag}"),
             "Use 0 (AUTO), 1 (CPU), 2 (GPU), 3 (OPTIX), or 4 (METAL).",
@@ -8542,7 +8583,7 @@ fn dispatch_render(
                 .as_str()
             {
                 "CPU" => true,
-                "GPU" => false,
+                "GPU" | "OPTIX" | "METAL" => false,
                 _ => {
                     ctx.config.cycles_device == "CPU"
                         || cycles_device_state(ctx.engine).scene_device != "GPU"
@@ -9509,6 +9550,83 @@ mod tests {
         }
         assert_eq!(last_cycles_device(), None);
 
+        match saved.0 {
+            Some(d) => record_cycles_device(&d, saved.1),
+            None => clear_last_cycles_device(),
+        }
+    }
+
+    #[test]
+    fn device_override_allows_explicit_gpu_on_lazy_gpu_daemon_and_rejects_gpu_off() {
+        let mut eng = NativeEngine::init_default(false).unwrap();
+        let mut state = crate::SessionState::new("lazy-gpu-test");
+        let mut cfg = ba_protocol::BaConfig {
+            gpu: ba_protocol::GpuMode::Off,
+            ..Default::default()
+        };
+        let specs = ba_spec::SpecRegistry::load_all();
+        let saved = (last_cycles_device(), cycles_device_reason());
+        {
+            let mut ctx = CommandContext {
+                engine: &mut eng,
+                state: &mut state,
+                config: &mut cfg,
+                registry: &specs,
+                registered_commands: &[],
+            };
+            // Explicit --no-gpu / GpuMode::Off must still reject GPU.
+            let err = DeviceOverride::apply(
+                &mut ctx,
+                &json!({"device": "GPU"}),
+                Some("CYCLES"),
+                "test",
+            )
+            .err()
+            .expect("GpuMode::Off must reject device GPU");
+            assert_eq!(err.code, ErrorCode::InvalidState);
+            assert!(err.message.contains("gpu = false"), "{}", err.message);
+        }
+
+        // Lazy GPU daemon: engine.gpu_enabled() is false, renderer_state reports enabled: true.
+        cfg.gpu = ba_protocol::GpuMode::On;
+        crate::handlers::gpu::renderer_state(
+            json!({"enabled": true, "backend": "lazy", "cycles_device": "AUTO"}),
+            None,
+        );
+        let backend = if cfg!(target_os = "macos") {
+            "METAL"
+        } else {
+            "OPTIX"
+        };
+        for req in ["GPU", backend] {
+            let mut ctx = CommandContext {
+                engine: &mut eng,
+                state: &mut state,
+                config: &mut cfg,
+                registry: &specs,
+                registered_commands: &[],
+            };
+            let guard = DeviceOverride::apply(
+                &mut ctx,
+                &json!({"device": req}),
+                Some("CYCLES"),
+                "test",
+            )
+            .unwrap_or_else(|e| panic!("lazy GPU must accept device {req}: {}", e.message))
+            .expect("guard");
+            assert!(ctx.engine.gpu_enabled());
+            assert_eq!(
+                rna_str(ctx.engine, "scene.cycles.device").as_deref(),
+                Some("GPU")
+            );
+            guard.restore(ctx.engine);
+            assert!(!ctx.engine.gpu_enabled(), "restore resets lazy flag");
+        }
+        // Reset renderer_state so sibling tests see disabled state.
+        crate::handlers::gpu::renderer_state(
+            json!({"enabled": false, "backend": "NONE", "cycles_device": "CPU"}),
+            None,
+        );
         match saved.0 {
             Some(d) => record_cycles_device(&d, saved.1),
             None => clear_last_cycles_device(),

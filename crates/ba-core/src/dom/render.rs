@@ -220,6 +220,11 @@ impl NativeEngine {
     pub fn gpu_enabled(&self) -> bool {
         self.gpu
     }
+    /// Lazily toggle GPU capability for this engine (used when a GPU-capable
+    /// daemon started with lazy GPU init executes an explicit GPU render).
+    pub fn set_gpu_enabled(&mut self, enabled: bool) {
+        self.gpu = enabled;
+    }
     pub fn gpu_info_json(&self) -> Result<String> {
         let device = self.renderer.as_ref().map(|r| r.config().device.as_str());
         let backend = if !self.gpu {

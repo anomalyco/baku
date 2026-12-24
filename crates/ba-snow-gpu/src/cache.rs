@@ -10,8 +10,16 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::thread::{self, JoinHandle};
 
 pub const MAGIC: [u8; 8] = *b"BSNOW001";
+pub const MAGIC_V2: [u8; 8] = *b"BSNOW002";
 pub const HEADER_SIZE: usize = 128;
+const V2_HEADER_SIZE: usize = 32 + HEADER_SIZE;
 const VERSION: u32 = 1;
+const VERSION_V2: u32 = 2;
+const V2_FLAG_DEDUP: u32 = 1;
+const V2_CODEC_RAW: u8 = 0;
+const V2_CODEC_ZSTD: u8 = 1;
+const V2_CHUNK_DIR: &str = "chunks";
+const V2_GENERIC_CHUNK: usize = 64 * 1024;
 const VERT_CHUNK: usize = 16384;
 const INDEX_CHUNK: usize = 256;
 const AIR_RECORD: usize = 39;
@@ -19,7 +27,7 @@ const FLAG_INDEX_PACKED: u32 = 1;
 const FLAG_HAS_STAIN: u32 = 2;
 const FLAG_HAS_GLAZE: u32 = 4;
 const POS_CHUNK_STRIDE: usize = 24 + VERT_CHUNK * 6;
-const WRITER_QUEUE: usize = 4;
+const WRITER_QUEUE: usize = 2;
 const PAD: u8 = 0xa5;
 
 fn checksum(bytes: &[u8]) -> blake3::Hash {
@@ -254,6 +262,14 @@ fn read_f32(bytes: &[u8], off: usize) -> SnowResult<f32> {
 }
 
 fn parse_header(bytes: &[u8]) -> SnowResult<(Header, Layout)> {
+    let (header, layout) = parse_header_meta(bytes)?;
+    if layout.total_len > bytes.len() {
+        return Err(corrupt("truncated .bsnow frame"));
+    }
+    Ok((header, layout))
+}
+
+fn parse_header_meta(bytes: &[u8]) -> SnowResult<(Header, Layout)> {
     if bytes.len() < HEADER_SIZE {
         return Err(corrupt("truncated .bsnow header"));
     }
@@ -334,9 +350,6 @@ fn parse_header(bytes: &[u8]) -> SnowResult<(Header, Layout)> {
         if got != want {
             return Err(corrupt("header section offset mismatch"));
         }
-    }
-    if layout.total_len > bytes.len() {
-        return Err(corrupt("truncated .bsnow frame"));
     }
     let header = Header {
         version,
@@ -1048,6 +1061,13 @@ fn check_padding(bytes: &[u8], layout: &Layout) -> SnowResult<()> {
 }
 
 pub fn decode(bytes: &[u8]) -> SnowResult<SnowFrame> {
+    if bytes.get(..8) == Some(MAGIC_V2.as_slice()) {
+        return decode_v2(bytes, None);
+    }
+    decode_v1(bytes)
+}
+
+fn decode_v1(bytes: &[u8]) -> SnowResult<SnowFrame> {
     let (h, layout) = parse_header(bytes)?;
     if layout.total_len != bytes.len() {
         return Err(corrupt("snow frame length mismatch"));
@@ -1537,9 +1557,375 @@ fn create_temp(dir: &Path, frame: u32) -> SnowResult<(File, PathBuf)> {
     }
 }
 
+fn hex_encode_32(bytes: &[u8; 32]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn zstd_compress_chunk(raw: &[u8]) -> (u8, Vec<u8>) {
+    if raw.len() < 64 {
+        return (V2_CODEC_RAW, raw.to_vec());
+    }
+    let compressed =
+        ruzstd::encoding::compress_to_vec(raw, ruzstd::encoding::CompressionLevel::Fastest);
+    if compressed.len() < raw.len() {
+        (V2_CODEC_ZSTD, compressed)
+    } else {
+        (V2_CODEC_RAW, raw.to_vec())
+    }
+}
+
+fn zstd_decompress_into(codec: u8, stored: &[u8], dst: &mut [u8]) -> SnowResult<()> {
+    match codec {
+        V2_CODEC_RAW => {
+            if stored.len() != dst.len() {
+                return Err(corrupt("BSNOW002 raw chunk length mismatch"));
+            }
+            dst.copy_from_slice(stored);
+            Ok(())
+        }
+        V2_CODEC_ZSTD => {
+            use std::io::Read;
+            let mut decoder = ruzstd::decoding::StreamingDecoder::new(stored)
+                .map_err(|e| corrupt(format!("invalid BSNOW002 zstd chunk: {e}")))?;
+            let mut filled = 0usize;
+            while filled < dst.len() {
+                let n = decoder
+                    .read(&mut dst[filled..])
+                    .map_err(|e| corrupt(format!("corrupt BSNOW002 zstd chunk: {e}")))?;
+                if n == 0 {
+                    return Err(corrupt("truncated BSNOW002 zstd chunk"));
+                }
+                filled += n;
+            }
+            let mut extra = [0u8; 1];
+            if decoder
+                .read(&mut extra)
+                .map_err(|e| corrupt(format!("corrupt BSNOW002 zstd trailer: {e}")))?
+                != 0
+            {
+                return Err(corrupt("BSNOW002 zstd chunk exceeds expected length"));
+            }
+            Ok(())
+        }
+        other => Err(corrupt(format!("unknown BSNOW002 chunk codec {other}"))),
+    }
+}
+
+/// Partition the `BSNOW001` payload (`[HEADER_SIZE..total_len]`) into
+/// section-aligned chunks so unchanged regions of a snowpack (e.g. a 90% static
+/// hillside) keep identical chunk hashes across frames even when airborne
+/// counts or later sections change length.
+fn v2_chunk_ranges(layout: &Layout) -> Vec<(usize, usize)> {
+    let mut sections: Vec<(usize, usize)> = vec![
+        (layout.positions, POS_CHUNK_STRIDE),
+        (layout.normals, VERT_CHUNK * 4),
+        (layout.surface, VERT_CHUNK * 4),
+        (layout.velocities, VERT_CHUNK * 6),
+        (layout.indices, V2_GENERIC_CHUNK),
+        (layout.air, V2_GENERIC_CHUNK),
+    ];
+    if layout.has_stain {
+        sections.push((layout.stain, VERT_CHUNK * 4));
+    }
+    if layout.has_glaze {
+        sections.push((layout.glaze, VERT_CHUNK));
+    }
+    let mut ranges = Vec::new();
+    for (idx, &(start, stride)) in sections.iter().enumerate() {
+        let end = sections
+            .get(idx + 1)
+            .map_or(layout.total_len, |&(next_start, _)| next_start);
+        let mut pos = start;
+        while pos < end {
+            let next = pos.saturating_add(stride).min(end);
+            ranges.push((pos, next));
+            pos = next;
+        }
+    }
+    ranges
+}
+
+fn write_v2_header(
+    out: &mut Vec<u8>,
+    flags: u32,
+    frame: u32,
+    chunk_count: u32,
+    raw_len: u64,
+    v1_header: &[u8],
+) {
+    out.extend_from_slice(&MAGIC_V2);
+    out.extend_from_slice(&VERSION_V2.to_le_bytes());
+    out.extend_from_slice(&flags.to_le_bytes());
+    out.extend_from_slice(&frame.to_le_bytes());
+    out.extend_from_slice(&chunk_count.to_le_bytes());
+    out.extend_from_slice(&raw_len.to_le_bytes());
+    out.extend_from_slice(v1_header);
+}
+
+/// Encode a self-contained, zstd-compressed `BSNOW002` frame (inline chunks).
+pub fn encode_v2(frame: &SnowFrame) -> SnowResult<Vec<u8>> {
+    use rayon::prelude::*;
+    let v1 = encode(frame)?;
+    let (header, layout) = parse_header(&v1)?;
+    let ranges = v2_chunk_ranges(&layout);
+    let chunk_count =
+        u32::try_from(ranges.len()).map_err(|_| invalid("too many BSNOW002 chunks"))?;
+    let raw_len = u64::try_from(v1.len()).map_err(|_| invalid("snow frame length overflow"))?;
+    let compressed: Vec<(u32, u8, Vec<u8>)> = ranges
+        .par_iter()
+        .map(|&(start, end)| {
+            let slice = &v1[start..end];
+            let (codec, data) = zstd_compress_chunk(slice);
+            (slice.len() as u32, codec, data)
+        })
+        .collect();
+    let payload_len: usize = compressed
+        .iter()
+        .map(|(_, _, data)| 12 + data.len())
+        .sum();
+    let mut out = Vec::with_capacity(V2_HEADER_SIZE + payload_len);
+    write_v2_header(
+        &mut out,
+        0,
+        header.frame,
+        chunk_count,
+        raw_len,
+        &v1[..HEADER_SIZE],
+    );
+    for (raw_chunk_len, codec, data) in compressed {
+        let stored_len =
+            u32::try_from(data.len()).map_err(|_| invalid("BSNOW002 chunk length overflow"))?;
+        out.extend_from_slice(&raw_chunk_len.to_le_bytes());
+        out.extend_from_slice(&stored_len.to_le_bytes());
+        out.extend_from_slice(&u32::from(codec).to_le_bytes());
+        out.extend_from_slice(&data);
+    }
+    Ok(out)
+}
+
+fn write_chunk_blob(chunks_dir: &Path, hash: &[u8; 32], raw: &[u8]) -> SnowResult<()> {
+    let name = format!("{}.bchk", hex_encode_32(hash));
+    let path = chunks_dir.join(&name);
+    if fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
+        return Ok(());
+    }
+    let (codec, data) = zstd_compress_chunk(raw);
+    let (mut file, tmp) = loop {
+        let serial = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp = chunks_dir.join(format!(".{name}_{}_{serial}.tmp", std::process::id()));
+        match OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(file) => break (file, tmp),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        }
+    };
+    let written = (|| -> SnowResult<()> {
+        file.write_all(&[codec])?;
+        file.write_all(&data)?;
+        Ok(())
+    })();
+    if let Err(error) = written {
+        drop(file);
+        return Err(cleanup_temp(&tmp, error));
+    }
+    drop(file);
+    match fs::rename(&tmp, &path) {
+        Ok(()) => Ok(()),
+        Err(_) if fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) => {
+            let _ = fs::remove_file(&tmp);
+            Ok(())
+        }
+        Err(error) => Err(cleanup_temp(&tmp, error.into())),
+    }
+}
+
+fn encode_v2_dedup(dir: &Path, frame: &SnowFrame) -> SnowResult<Vec<u8>> {
+    use rayon::prelude::*;
+    let v1 = encode(frame)?;
+    let (header, layout) = parse_header(&v1)?;
+    let ranges = v2_chunk_ranges(&layout);
+    let chunk_count =
+        u32::try_from(ranges.len()).map_err(|_| invalid("too many BSNOW002 chunks"))?;
+    let raw_len = u64::try_from(v1.len()).map_err(|_| invalid("snow frame length overflow"))?;
+    let chunks_dir = dir.join(V2_CHUNK_DIR);
+    if !ranges.is_empty() {
+        fs::create_dir_all(&chunks_dir)?;
+    }
+    let records: Vec<([u8; 32], u32)> = ranges
+        .par_iter()
+        .map(|&(start, end)| -> SnowResult<([u8; 32], u32)> {
+            let slice = &v1[start..end];
+            let hash = *blake3::hash(slice).as_bytes();
+            write_chunk_blob(&chunks_dir, &hash, slice)?;
+            let len = u32::try_from(slice.len())
+                .map_err(|_| invalid("BSNOW002 chunk length overflow"))?;
+            Ok((hash, len))
+        })
+        .collect::<SnowResult<Vec<_>>>()?;
+    let mut out = Vec::with_capacity(V2_HEADER_SIZE + records.len() * 36);
+    write_v2_header(
+        &mut out,
+        V2_FLAG_DEDUP,
+        header.frame,
+        chunk_count,
+        raw_len,
+        &v1[..HEADER_SIZE],
+    );
+    for (hash, len) in records {
+        out.extend_from_slice(&hash);
+        out.extend_from_slice(&len.to_le_bytes());
+    }
+    Ok(out)
+}
+
+fn decode_v2(bytes: &[u8], dir: Option<&Path>) -> SnowResult<SnowFrame> {
+    if bytes.len() < V2_HEADER_SIZE {
+        return Err(corrupt("truncated BSNOW002 header"));
+    }
+    let version = read_u32(bytes, 8)?;
+    if version != VERSION_V2 {
+        return Err(corrupt(format!("unsupported BSNOW002 version {version}")));
+    }
+    let flags = read_u32(bytes, 12)?;
+    if flags & !V2_FLAG_DEDUP != 0 {
+        return Err(corrupt("unknown BSNOW002 flags"));
+    }
+    let frame = read_u32(bytes, 16)?;
+    let chunk_count = usize::try_from(read_u32(bytes, 20)?)
+        .map_err(|_| corrupt("BSNOW002 chunk count overflow"))?;
+    let raw_len =
+        usize::try_from(read_u64(bytes, 24)?).map_err(|_| corrupt("BSNOW002 length overflow"))?;
+    let v1_header = &bytes[32..V2_HEADER_SIZE];
+    let (h, layout) = parse_header_meta(v1_header)?;
+    if h.frame != frame {
+        return Err(corrupt("BSNOW002 frame header mismatch"));
+    }
+    if layout.total_len != raw_len || raw_len < HEADER_SIZE {
+        return Err(corrupt("BSNOW002 raw length mismatch"));
+    }
+
+    if flags & V2_FLAG_DEDUP != 0 {
+        let Some(dir) = dir else {
+            return Err(corrupt(
+                "deduplicated BSNOW002 frame requires a cache directory",
+            ));
+        };
+        let table_len = chunk_count
+            .checked_mul(36)
+            .ok_or_else(|| corrupt("BSNOW002 chunk table overflow"))?;
+        if V2_HEADER_SIZE.checked_add(table_len) != Some(bytes.len()) {
+            return Err(corrupt("BSNOW002 chunk table length mismatch"));
+        }
+        let mut records = Vec::with_capacity(chunk_count);
+        let mut total = HEADER_SIZE;
+        let mut off = V2_HEADER_SIZE;
+        for _ in 0..chunk_count {
+            let hash: [u8; 32] = bytes[off..off + 32]
+                .try_into()
+                .map_err(|_| corrupt("truncated BSNOW002 chunk hash"))?;
+            let len = usize::try_from(read_u32(bytes, off + 32)?)
+                .map_err(|_| corrupt("BSNOW002 chunk length overflow"))?;
+            total = total
+                .checked_add(len)
+                .ok_or_else(|| corrupt("BSNOW002 payload overflow"))?;
+            records.push((hash, len));
+            off += 36;
+        }
+        if total != raw_len {
+            return Err(corrupt("BSNOW002 chunk lengths do not sum to raw_len"));
+        }
+        let chunks_dir = dir.join(V2_CHUNK_DIR);
+        let mut v1 = vec![0u8; raw_len];
+        v1[..HEADER_SIZE].copy_from_slice(v1_header);
+        let mut cursor = HEADER_SIZE;
+        for (hash, len) in records {
+            let path = chunks_dir.join(format!("{}.bchk", hex_encode_32(&hash)));
+            let meta = fs::symlink_metadata(&path)?;
+            if !meta.is_file() {
+                return Err(corrupt(format!(
+                    "BSNOW002 chunk is not a regular file: {}",
+                    path.display()
+                )));
+            }
+            let blob = fs::read(&path)?;
+            let (&codec, stored) = blob
+                .split_first()
+                .ok_or_else(|| corrupt("empty BSNOW002 chunk blob"))?;
+            zstd_decompress_into(codec, stored, &mut v1[cursor..cursor + len])?;
+            cursor += len;
+        }
+        decode_v1(&v1)
+    } else {
+        let mut slices = Vec::with_capacity(chunk_count);
+        let mut total = HEADER_SIZE;
+        let mut off = V2_HEADER_SIZE;
+        for _ in 0..chunk_count {
+            let raw_chunk_len = usize::try_from(read_u32(bytes, off)?)
+                .map_err(|_| corrupt("BSNOW002 chunk length overflow"))?;
+            let stored_len = usize::try_from(read_u32(bytes, off + 4)?)
+                .map_err(|_| corrupt("BSNOW002 stored length overflow"))?;
+            let codec_u32 = read_u32(bytes, off + 8)?;
+            let codec =
+                u8::try_from(codec_u32).map_err(|_| corrupt("unknown BSNOW002 chunk codec"))?;
+            let data_start = off
+                .checked_add(12)
+                .ok_or_else(|| corrupt("BSNOW002 offset overflow"))?;
+            let data_end = data_start
+                .checked_add(stored_len)
+                .ok_or_else(|| corrupt("BSNOW002 offset overflow"))?;
+            let stored = bytes
+                .get(data_start..data_end)
+                .ok_or_else(|| corrupt("truncated BSNOW002 inline chunk"))?;
+            total = total
+                .checked_add(raw_chunk_len)
+                .ok_or_else(|| corrupt("BSNOW002 payload overflow"))?;
+            slices.push((codec, raw_chunk_len, stored));
+            off = data_end;
+        }
+        if off != bytes.len() || total != raw_len {
+            return Err(corrupt("BSNOW002 inline chunk length mismatch"));
+        }
+        let mut v1 = vec![0u8; raw_len];
+        v1[..HEADER_SIZE].copy_from_slice(v1_header);
+        let mut cursor = HEADER_SIZE;
+        for (codec, raw_chunk_len, stored) in slices {
+            zstd_decompress_into(codec, stored, &mut v1[cursor..cursor + raw_chunk_len])?;
+            cursor += raw_chunk_len;
+        }
+        decode_v1(&v1)
+    }
+}
+
+/// Fast O(1) presence check for a cached `BSNOW001` or `BSNOW002` frame without
+/// reading or decompressing the frame payload.
+pub fn has_frame(dir: &Path, frame: u32) -> bool {
+    use std::io::Read;
+    let path = dir.join(frame_name(frame));
+    let Ok(meta) = fs::symlink_metadata(&path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() < HEADER_SIZE as u64 {
+        return false;
+    }
+    let Ok(mut file) = File::open(&path) else {
+        return false;
+    };
+    let mut magic = [0u8; 8];
+    if file.read_exact(&mut magic).is_err() {
+        return false;
+    }
+    magic == MAGIC || (magic == MAGIC_V2 && meta.len() >= V2_HEADER_SIZE as u64)
+}
+
 pub fn write_frame(dir: &Path, frame: &SnowFrame) -> SnowResult<PathBuf> {
     fs::create_dir_all(dir)?;
-    let bytes = encode(frame)?;
+    let bytes = encode_v2_dedup(dir, frame)?;
     let path = dir.join(frame_name(frame.frame));
     let (mut file, tmp) = create_temp(dir, frame.frame)?;
     let written = (|| -> SnowResult<()> {
@@ -1568,7 +1954,11 @@ pub fn read_frame(dir: &Path, frame: u32) -> SnowResult<SnowFrame> {
         )));
     }
     let bytes = fs::read(&path)?;
-    decode(&bytes)
+    if bytes.get(..8) == Some(MAGIC_V2.as_slice()) {
+        decode_v2(&bytes, Some(dir))
+    } else {
+        decode_v1(&bytes)
+    }
 }
 
 #[derive(Clone)]
@@ -2156,5 +2546,136 @@ mod tests {
         );
         assert_eq!(decoded.mesh.positions.len(), vertex_count);
         assert_eq!(decoded.mesh.indices.len(), 9_000_000);
+    }
+
+    fn dir_bytes(dir: &Path) -> u64 {
+        let mut total = 0u64;
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path).unwrap();
+            if meta.is_dir() {
+                total += dir_bytes(&path);
+            } else if meta.is_file() {
+                total += meta.len();
+            }
+        }
+        total
+    }
+
+    #[test]
+    fn bsnow002_roundtrip_dedup_compression_and_v1_compat() {
+        // 10 vertex chunks (163,840 verts): 90% static hillside, 10% changing each frame.
+        let vertex_count = VERT_CHUNK * 10;
+        let mut base_pos = Vec::with_capacity(vertex_count);
+        let mut base_nrm = Vec::with_capacity(vertex_count);
+        let mut base_surf = Vec::with_capacity(vertex_count);
+        let mut base_vel = Vec::with_capacity(vertex_count);
+        let mut base_stain = Vec::with_capacity(vertex_count);
+        let mut base_glaze = Vec::with_capacity(vertex_count);
+        for i in 0..vertex_count {
+            let x = (i % 512) as f32 * 0.05;
+            let y = (i / 512) as f32 * 0.05;
+            let z = 0.25 * y + 0.1 * (x * 0.3).sin();
+            base_pos.push([x, y, z]);
+            base_nrm.push(norm([0.0, -0.24, 0.97]));
+            base_surf.push([0.35, 0.0, 0.05, 1.0]);
+            base_vel.push([0.0, 0.0, 0.0]);
+            base_stain.push([0.0, 0.0, 0.0, 0.0]);
+            base_glaze.push(0.0);
+        }
+        let mut indices = Vec::with_capacity((vertex_count / 3) * 3);
+        for t in 0..(vertex_count / 3) as u32 {
+            let b = t * 3;
+            indices.extend_from_slice(&[b, b + 1, b + 2]);
+        }
+
+        let make_frame = |f: u32| -> SnowFrame {
+            let mut positions = base_pos.clone();
+            let mut velocities = base_vel.clone();
+            let mut stain = base_stain.clone();
+            let mut glaze = base_glaze.clone();
+            // Mutate only the final 10% chunk (active footprint/blood trail).
+            for i in (VERT_CHUNK * 9)..vertex_count {
+                positions[i][2] -= 0.002 * (f as f32 + 1.0);
+                velocities[i] = [0.0, 0.0, -0.1 * (f as f32 + 1.0)];
+                stain[i] = [0.55, 0.02, 0.02, ((f as f32 + 1.0) * 0.05).min(1.0)];
+                glaze[i] = ((f as f32) * 0.02).min(1.0);
+            }
+            SnowFrame {
+                frame: f,
+                mesh: SnowMesh {
+                    positions,
+                    normals: base_nrm.clone(),
+                    indices: indices.clone(),
+                    surface: base_surf.clone(),
+                    velocities,
+                    stain,
+                    glaze,
+                },
+                air: Vec::new(),
+            }
+        };
+
+        let f0 = make_frame(0);
+        let raw_array_bytes_per_frame = (vertex_count * (12 + 12 + 16 + 12 + 16 + 4)
+            + indices.len() * 4) as u64;
+
+        // Inline BSNOW002 round-trip matches BSNOW001 bit-for-bit after decode.
+        let v1_bytes = encode(&f0).unwrap();
+        let v2_inline = encode_v2(&f0).unwrap();
+        assert_eq!(&v2_inline[..8], &MAGIC_V2);
+        assert!(
+            (v2_inline.len() as u64) * 3 < raw_array_bytes_per_frame,
+            "inline BSNOW002 {} vs raw {}",
+            v2_inline.len(),
+            raw_array_bytes_per_frame
+        );
+        let dec_v1 = decode(&v1_bytes).unwrap();
+        let dec_v2 = decode(&v2_inline).unwrap();
+        assert_eq!(dec_v1, dec_v2);
+
+        // Deduplicated BSNOW002 across 12 frames of a 90%-static hillside.
+        let dir = tempfile::tempdir().unwrap();
+        let frame_count = 12u32;
+        for f in 0..frame_count {
+            let path = write_frame(dir.path(), &make_frame(f)).unwrap();
+            let head = fs::read(&path).unwrap();
+            assert_eq!(&head[..8], &MAGIC_V2);
+            assert!(has_frame(dir.path(), f));
+        }
+        assert!(!has_frame(dir.path(), 999));
+
+        let total_disk = dir_bytes(dir.path());
+        let total_raw = raw_array_bytes_per_frame * u64::from(frame_count);
+        let total_v1 = v1_bytes.len() as u64 * u64::from(frame_count);
+        let ratio_vs_raw = total_raw as f64 / total_disk as f64;
+        let ratio_vs_v1 = total_v1 as f64 / total_disk as f64;
+        println!(
+            "BSNOW002 12x 90%-static hillside: disk={total_disk} B, v1={total_v1} B ({ratio_vs_v1:.1}x), raw={total_raw} B ({ratio_vs_raw:.1}x)"
+        );
+        assert!(
+            ratio_vs_raw >= 10.0,
+            "expected >=10x savings vs raw arrays, got {ratio_vs_raw:.2}x (disk={total_disk}, raw={total_raw})"
+        );
+        assert!(
+            ratio_vs_v1 >= 5.0,
+            "expected >=5x savings vs BSNOW001, got {ratio_vs_v1:.2}x (disk={total_disk}, v1={total_v1})"
+        );
+
+        // Verify exact backward-seek fidelity against BSNOW001 decode.
+        for f in [11u32, 0, 5] {
+            let expected = decode(&encode(&make_frame(f)).unwrap()).unwrap();
+            let got = read_frame(dir.path(), f).unwrap();
+            assert_eq!(got, expected, "frame {f} mismatch");
+        }
+
+        // Backward compatibility: legacy BSNOW001 file on disk still reads cleanly.
+        let legacy_dir = tempfile::tempdir().unwrap();
+        fs::write(legacy_dir.path().join(frame_name(7)), encode(&make_frame(7)).unwrap()).unwrap();
+        assert!(has_frame(legacy_dir.path(), 7));
+        let legacy = read_frame(legacy_dir.path(), 7).unwrap();
+        assert_eq!(legacy.frame, 7);
+        assert_eq!(legacy.mesh.positions.len(), vertex_count);
     }
 }

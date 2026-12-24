@@ -43,7 +43,7 @@ const BAKU_PACKAGE_MANIFEST: &str = "Package {\n\
     version: \"0.1.0\"\n\
     ffi: .Some { value: Ffi {\n\
         symbols: [\n\
-            \"ba_hotload_*\",\n\
+            \"ba_hotload_*\", \"ba_host_arg_*\",\n\
             \"ba_scene_*\", \"ba_edit_*\", \"ba_mesh_*\", \"ba_shader_*\", \"ba_object_*\",\n\
             \"ba_light_*\", \"ba_anim_*\", \"ba_material_*\", \"ba_collection_*\",\n\
             \"ba_image_*\", \"ba_texture_*\", \"ba_camera_*\", \"ba_spatial_*\", \"ba_visual_diff*\",\n\
@@ -182,6 +182,23 @@ pub fn discover_blood() -> Result<PathBuf> {
                 fix_hint: blood_version_fix_hint(),
             }
             .into());
+        }
+    }
+    if let Ok(cur) = std::env::current_exe() {
+        let cur = fs::canonicalize(&cur).unwrap_or(cur);
+        if let Some(dir) = cur.parent() {
+            let cand = dir.join(&exe);
+            if is_executable(&cand) {
+                return Ok(fs::canonicalize(&cand).unwrap_or(cand));
+            }
+        }
+    }
+    if let Some(home) = std::env::home_dir() {
+        let pinned = home
+            .join(format!(".local/share/blood-{EXPECTED_BLOOD_VERSION}"))
+            .join(&exe);
+        if is_executable(&pinned) {
+            return Ok(fs::canonicalize(&pinned).unwrap_or(pinned));
         }
     }
     if let Some(path_var) = std::env::var_os("PATH") {
@@ -485,20 +502,227 @@ fn clean_diagnostics(raw: &str, ws_dir: &Path, display_name: &str) -> String {
         .to_owned()
 }
 
+/// Discover the bundled Blood SDK directory in priority order:
+/// 1. `$BAKU_BLOOD_SDK`
+/// 2. `<current_exe>/../bindings/blood`
+/// 3. `~/.local/share/baku/current/bindings/blood`
+#[allow(dead_code)]
+pub fn discover_blood_sdk() -> Option<PathBuf> {
+    if let Some(explicit) = std::env::var_os("BAKU_BLOOD_SDK").filter(|s| !s.is_empty()) {
+        let p = PathBuf::from(explicit);
+        if p.join("baku.blood").is_file() {
+            return Some(fs::canonicalize(&p).unwrap_or(p));
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let exe = fs::canonicalize(&exe).unwrap_or(exe);
+        if let Some(prefix) = exe.parent().and_then(Path::parent) {
+            let cand = prefix.join("bindings/blood");
+            if cand.join("baku.blood").is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    if let Some(home) = std::env::home_dir() {
+        let cand = home.join(".local/share/baku/current/bindings/blood");
+        if cand.join("baku.blood").is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn has_pub_fn_run(source: &str) -> bool {
+    source.lines().any(|line| {
+        let t = line.trim_start();
+        !t.starts_with("//") && (t.starts_with("pub fn run(") || t.starts_with("pub fn run ("))
+    })
+}
+
+fn walk_blood_files(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) -> Result<()> {
+    let mut entries: Vec<PathBuf> = fs::read_dir(dir)?
+        .filter_map(|e| e.ok().map(|x| x.path()))
+        .collect();
+    entries.sort();
+    for path in entries {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        if path.is_dir() {
+            walk_blood_files(root, &path, out)?;
+        } else if path.is_file()
+            && name.ends_with(".blood")
+            && name != "package.blood"
+            && name != "workspace.blood"
+            && let Ok(rel) = path.strip_prefix(root)
+        {
+            let rel_str = rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/");
+            out.push((rel_str, path));
+        }
+    }
+    Ok(())
+}
+
+/// Collect sibling/nested `.blood` module files belonging to `entry_path`'s
+/// local directory. When `entry_dir` contains `package.blood` or the caller
+/// passed a directory (`is_dir_entry`), every `.blood` file is included;
+/// otherwise sibling files declaring their own `pub fn run(` are skipped so
+/// folders of standalone scripts (such as `examples/`) never collide.
+pub fn collect_local_modules(
+    entry_path: &Path,
+    is_dir_entry: bool,
+) -> Result<Vec<(String, String)>> {
+    let canonical_entry = fs::canonicalize(entry_path).unwrap_or_else(|_| entry_path.to_path_buf());
+    let Some(dir) = canonical_entry.parent() else {
+        return Ok(Vec::new());
+    };
+    let is_package = is_dir_entry || dir.join("package.blood").is_file();
+    let mut files = Vec::new();
+    walk_blood_files(dir, dir, &mut files)?;
+    let mut modules = Vec::new();
+    for (rel, path) in files {
+        let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        if canon == canonical_entry {
+            continue;
+        }
+        let text = fs::read_to_string(&path)
+            .with_context(|| format!("reading local Blood module '{}'", path.display()))?;
+        if !is_package && has_pub_fn_run(&text) {
+            continue;
+        }
+        modules.push((rel, text));
+    }
+    modules.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(modules)
+}
+
+fn prepare_module_source(
+    source: &str,
+    default_ns: &str,
+    ext_pkgs: &[String],
+    local_mod_names: &[String],
+) -> String {
+    let mut has_ns = false;
+    let lines: Vec<&str> = source.split('\n').collect();
+    for raw in &lines {
+        let t = raw.trim_start();
+        if t.is_empty() || t.starts_with("//") {
+            continue;
+        }
+        if t.starts_with("namespace ") {
+            has_ns = true;
+            break;
+        }
+    }
+    let mut injected = has_ns;
+    let mut out = Vec::with_capacity(lines.len());
+    for raw in &lines {
+        let cr = raw.ends_with('\r');
+        let line = if cr { &raw[..raw.len() - 1] } else { *raw };
+        let trimmed = line.trim();
+        let is_use_pkg = |pkg: &str| -> bool {
+            let prefix = format!("use {pkg}");
+            trimmed == prefix
+                || trimmed == format!("{prefix};")
+                || trimmed.starts_with(&format!("{prefix} "))
+                || trimmed.starts_with(&format!("{prefix};//"))
+                || trimmed.starts_with(&format!("{prefix} //"))
+        };
+        let is_mod_local = local_mod_names.iter().any(|m| {
+            let prefix = format!("mod {m}");
+            trimmed == prefix
+                || trimmed == format!("{prefix};")
+                || trimmed.starts_with(&format!("{prefix};//"))
+                || trimmed.starts_with(&format!("{prefix} //"))
+        });
+        let is_stripped = is_use_pkg("baku")
+            || ext_pkgs.iter().any(|p| is_use_pkg(p))
+            || is_mod_local;
+        let rewritten = if is_stripped {
+            if !injected {
+                injected = true;
+                format!("namespace {default_ns} // {trimmed}")
+            } else {
+                format!("// {trimmed}")
+            }
+        } else if !injected && !trimmed.is_empty() && !trimmed.starts_with("//") {
+            injected = true;
+            format!("namespace {default_ns}; {line}")
+        } else {
+            line.to_owned()
+        };
+        if cr {
+            out.push(format!("{rewritten}\r"));
+        } else {
+            out.push(rewritten);
+        }
+    }
+    if !injected {
+        out.push(format!("namespace {default_ns}"));
+    }
+    out.join("\n")
+}
+
+fn clean_script_dir(script_dir: &Path) -> Result<()> {
+    if !script_dir.is_dir() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(script_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if entry.file_name() == "package.blood" {
+            continue;
+        }
+        if path.is_dir() {
+            let _ = fs::remove_dir_all(&path);
+        } else {
+            let _ = fs::remove_file(&path);
+        }
+    }
+    Ok(())
+}
+
 pub fn compile_or_cached(
     runtime_root: &Path,
     source: &str,
     display_name: &str,
 ) -> Result<CompiledBlood> {
-    let blood_bin = discover_blood()?;
-    compile_or_cached_with_bin(runtime_root, &blood_bin, source, display_name)
+    compile_or_cached_with_modules(runtime_root, source, display_name, &[])
 }
 
+pub fn compile_or_cached_with_modules(
+    runtime_root: &Path,
+    source: &str,
+    display_name: &str,
+    modules: &[(String, String)],
+) -> Result<CompiledBlood> {
+    let blood_bin = discover_blood()?;
+    compile_or_cached_with_bin_and_modules(runtime_root, &blood_bin, source, display_name, modules)
+}
+
+#[cfg(test)]
 fn compile_or_cached_with_bin(
     runtime_root: &Path,
     blood_bin: &Path,
     source: &str,
     display_name: &str,
+) -> Result<CompiledBlood> {
+    compile_or_cached_with_bin_and_modules(runtime_root, blood_bin, source, display_name, &[])
+}
+
+fn compile_or_cached_with_bin_and_modules(
+    runtime_root: &Path,
+    blood_bin: &Path,
+    source: &str,
+    display_name: &str,
+    modules: &[(String, String)],
 ) -> Result<CompiledBlood> {
     let t0 = Instant::now();
     let (bin_size, bin_mtime) = binary_stamp(blood_bin);
@@ -537,7 +761,30 @@ fn compile_or_cached_with_bin(
     }
     let combined_sdk_hex = sdk_hasher.finalize().to_hex().to_string();
 
-    let (ns, prepared_source) = prepare_user_source_with_exts(source, &ext_pkg_names);
+    let local_mod_names: Vec<String> = modules
+        .iter()
+        .filter_map(|(rel, _)| {
+            Path::new(rel)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(str::to_owned)
+        })
+        .collect();
+    let (ns, raw_prepared) = prepare_user_source_with_exts(source, &ext_pkg_names);
+    let prepared_source = if local_mod_names.is_empty() {
+        raw_prepared
+    } else {
+        prepare_module_source(&raw_prepared, &ns, &ext_pkg_names, &local_mod_names)
+    };
+    let prepared_modules: Vec<(String, String)> = modules
+        .iter()
+        .map(|(rel, content)| {
+            (
+                rel.clone(),
+                prepare_module_source(content, &ns, &ext_pkg_names, &local_mod_names),
+            )
+        })
+        .collect();
     let entry_source = generate_entry_trampoline(&ns);
 
     let mut hasher = blake3::Hasher::new();
@@ -548,6 +795,12 @@ fn compile_or_cached_with_bin(
     hasher.update(prepared_source.as_bytes());
     hasher.update(b"\0");
     hasher.update(entry_source.as_bytes());
+    for (rel, content) in &prepared_modules {
+        hasher.update(b"\0mod:");
+        hasher.update(rel.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(content.as_bytes());
+    }
     let artifact_hash = hasher.finalize().to_hex().to_string();
 
     let ext = std::env::consts::DLL_EXTENSION;
@@ -584,8 +837,21 @@ fn compile_or_cached_with_bin(
     let ws_dir = cache_dir.join("workspace");
     ensure_workspace_staged(&ws_dir, &combined_sdk_hex, &ext_pkgs)?;
     let script_dir = ws_dir.join("ba_script");
+    clean_script_dir(&script_dir)?;
     fs::write(script_dir.join("user_script.blood"), &prepared_source)?;
     fs::write(script_dir.join("__ba_entry.blood"), &entry_source)?;
+    for (rel, content) in &prepared_modules {
+        let safe_rel = if rel == "user_script.blood" || rel == "__ba_entry.blood" {
+            format!("__mod_{rel}")
+        } else {
+            rel.clone()
+        };
+        let dst = script_dir.join(&safe_rel);
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(dst, content)?;
+    }
 
     let tmp_build_dir = tempfile::Builder::new()
         .prefix(".tmp-blood-")

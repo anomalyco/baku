@@ -847,6 +847,176 @@ impl EngineCtx<'_> {
         world
     }
 
+    fn local_matrix_at_frame(
+        &self,
+        object: Handle,
+        frame: f32,
+        actions_cache: &mut Option<(Vec<ba_blend::rig::Action>, ba_anim::fmodifier::Stacks)>,
+    ) -> Option<Mat4> {
+        let val = self.engine.value(object).ok()?;
+        if val.list("constraints").next().is_some() {
+            return None;
+        }
+        let mut location = self.json_vec::<3>(object, "location").unwrap_or([0.0; 3]);
+        let mut scale = self.json_vec::<3>(object, "scale").unwrap_or([1.0; 3]);
+        let mode = self
+            .engine
+            .get_json(object, "rotation_mode")
+            .ok()
+            .and_then(|value| value.as_str().map(str::to_owned))
+            .unwrap_or_else(|| "XYZ".to_owned());
+        let mut quat_arr = self
+            .json_vec::<4>(object, "rotation_quaternion")
+            .unwrap_or([1.0, 0.0, 0.0, 0.0]);
+        let mut axis_angle = self
+            .json_vec::<4>(object, "rotation_axis_angle")
+            .unwrap_or([0.0, 0.0, 1.0, 0.0]);
+        let mut euler = self
+            .json_vec::<3>(object, "rotation_euler")
+            .unwrap_or([0.0; 3]);
+
+        let mut sampled = ba_anim::action::Values::new();
+        if let Some(data) = ba_anim::action::anim_data(val)
+            && (data.action != 0 || !data.tracks.is_empty())
+        {
+            let blend = self.engine.document();
+            let (actions, stacks) = actions_cache.get_or_insert_with(|| {
+                let acts: Vec<_> = blend.actions().collect();
+                let st = ba_anim::fmodifier::stacks(blend, &acts);
+                (acts, st)
+            });
+            if let Ok(vals) = ba_anim::action::evaluate_with(
+                &data,
+                actions,
+                frame,
+                &ba_anim::action::Values::new(),
+                stacks,
+            ) {
+                sampled = vals;
+            }
+        }
+        if let Ok(drivers) = ba_anim::driver::Drivers::read_at(val, frame) {
+            let _ = drivers.evaluate(frame, &mut sampled);
+        }
+        if !sampled.is_empty() {
+            for (i, slot) in location.iter_mut().enumerate() {
+                if let Some(&v) = sampled.get(&("location".to_owned(), i as i32)) {
+                    *slot = v;
+                }
+            }
+            for (i, slot) in scale.iter_mut().enumerate() {
+                if let Some(&v) = sampled.get(&("scale".to_owned(), i as i32)) {
+                    *slot = v;
+                }
+            }
+            for (i, slot) in euler.iter_mut().enumerate() {
+                if let Some(&v) = sampled.get(&("rotation_euler".to_owned(), i as i32)) {
+                    *slot = v;
+                }
+            }
+            for (i, slot) in quat_arr.iter_mut().enumerate() {
+                if let Some(&v) = sampled.get(&("rotation_quaternion".to_owned(), i as i32)) {
+                    *slot = v;
+                }
+            }
+            for (i, slot) in axis_angle.iter_mut().enumerate() {
+                if let Some(&v) = sampled.get(&("rotation_axis_angle".to_owned(), i as i32)) {
+                    *slot = v;
+                }
+            }
+        }
+
+        let rotation = if mode == "QUATERNION" {
+            let quat = Quat::from_xyzw(quat_arr[1], quat_arr[2], quat_arr[3], quat_arr[0]);
+            if quat.is_finite() && quat.length_squared() > 1e-24 {
+                quat.normalize()
+            } else {
+                Quat::IDENTITY
+            }
+        } else if mode == "AXIS_ANGLE" {
+            let axis = Vec3::new(axis_angle[0], axis_angle[1], axis_angle[2]);
+            if axis.is_finite() && axis.length_squared() > 1e-24 && axis_angle[3].is_finite() {
+                Quat::from_axis_angle(axis.normalize(), axis_angle[3])
+            } else {
+                Quat::IDENTITY
+            }
+        } else {
+            let [x, y, z] = euler;
+            match mode.as_str() {
+                "XZY" => Quat::from_euler(EulerRot::YZX, y, z, x),
+                "YXZ" => Quat::from_euler(EulerRot::ZXY, z, x, y),
+                "YZX" => Quat::from_euler(EulerRot::XZY, x, z, y),
+                "ZXY" => Quat::from_euler(EulerRot::YXZ, y, x, z),
+                "ZYX" => Quat::from_euler(EulerRot::XYZ, x, y, z),
+                _ => Quat::from_euler(EulerRot::ZYX, z, y, x),
+            }
+        };
+        Some(Mat4::from_scale_rotation_translation(
+            Vec3::from_array(scale),
+            rotation,
+            Vec3::from_array(location),
+        ))
+    }
+
+    /// Evaluate an object's world matrix at `frame` directly from its (and its
+    /// ancestors') animation channels and drivers without flushing meshes,
+    /// building a BSG1 snapshot, or materializing snow/liquid overlays.
+    /// Returns `None` if any object in the parent chain carries constraints.
+    pub fn world_matrix_at_frame(&self, obj: Handle, frame: f32) -> Option<Mat4> {
+        let mut actions_cache = None;
+        let mut chain: Vec<(Mat4, Mat4)> = Vec::new();
+        let mut seen = HashSet::new();
+        let mut current = obj;
+        let mut world = loop {
+            let local = self.local_matrix_at_frame(current, frame, &mut actions_cache)?;
+            if !seen.insert(current.old()) {
+                break local;
+            }
+            let parent = self
+                .engine
+                .ptr(current, "parent")
+                .ok()
+                .flatten()
+                .filter(|&parent| {
+                    parent != current && self.engine.kind(parent).ok() == Some(Kind::Object)
+                });
+            let Some(parent) = parent else {
+                break local;
+            };
+            chain.push((local, self.parent_inverse(current)));
+            current = parent;
+        };
+        for (local, inverse) in chain.into_iter().rev() {
+            world = world * inverse * local;
+        }
+        Some(world)
+    }
+
+    /// Evaluate a `NativeEngine` snapshot at `frame` without materializing or
+    /// merging snow/liquid/smoke overlays (used only for constrained transform queries).
+    pub fn engine_snapshot_without_overlay(
+        &mut self,
+        frame: Option<u32>,
+    ) -> Result<Arc<ba_scene_graph::Snapshot>> {
+        let target = frame
+            .map(|target| i32::try_from(target).map_err(|_| invalid("frame outside scene range")))
+            .transpose()?;
+        let need_switch = target.is_some_and(|target| target != self.engine.frame());
+        let checkpoint = need_switch.then(|| self.engine.checkpoint());
+        let result = (|| -> Result<Arc<ba_scene_graph::Snapshot>> {
+            if let Some(target) = target.filter(|_| need_switch) {
+                self.engine.frame_set(target).map_err(shim_err)?;
+            }
+            self.engine.flush_deferred_eval().map_err(shim_err)?;
+            self.engine.flush_deferred().map_err(shim_err)?;
+            Ok(self.engine.snapshot())
+        })();
+        if let Some(checkpoint) = checkpoint {
+            self.engine.restore(&checkpoint).map_err(shim_err)?;
+        }
+        result
+    }
+
     pub fn world_bounds(&self, obj: Handle, evaluated: bool) -> Result<BaBounds> {
         let corners = self
             .engine

@@ -3,7 +3,7 @@ Package {
     version: "0.1.0"
     ffi: .Some { value: Ffi {
         symbols: [
-            "ba_hotload_*",
+            "ba_hotload_*", "ba_host_arg_*",
             "ba_scene_*", "ba_edit_*", "ba_mesh_*", "ba_shader_*", "ba_object_*",
             "ba_light_*", "ba_anim_*", "ba_material_*", "ba_collection_*",
             "ba_image_*", "ba_texture_*", "ba_camera_*", "ba_spatial_*", "ba_visual_diff*",

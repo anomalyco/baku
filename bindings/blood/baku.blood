@@ -719,6 +719,9 @@ pub extern service Baku {
     fn scene_snow_materialize(scene: u64, snow_index: u32, frame: u32, name: std.ffi.CStr, mut out_id: u32) -> i32 = "ba_scene_snow_materialize";
     fn scene_snow_bake_maps(scene: u64, snow_index: u32, frame: u32, opts_json: Option<std.ffi.CStr>) -> i32 = "ba_scene_snow_bake_maps";
     fn scene_find_image(scene: u64, name: std.ffi.CStr, mut out_id: u32) -> i32 = "ba_scene_find_image";
+    fn host_arg_count(mut out_count: u32) -> i32 = "ba_host_arg_count";
+    fn host_arg_get(key: std.ffi.CStr, mut out_buf: [u8], mut out_len: u64, mut out_found: u32) -> i32 = "ba_host_arg_get";
+    fn host_arg_at(index: u32, mut out_key: [u8], mut out_key_len: u64, mut out_val: [u8], mut out_val_len: u64) -> i32 = "ba_host_arg_at";
 }
 
 
@@ -773,6 +776,241 @@ priv fn split_nul_strings(buf: Vec<u8>, n: u64) -> Vec<str> fails { BaError } {
         out.push(s)
     }
     out
+}
+
+/// Number of CLI arguments passed to `ba run script.blood -- key=val`.
+pub fn arg_count() -> u32 needs { Baku } {
+    let n = 0u32
+    let st = Baku.host_arg_count(mut n)
+    if st == BA_OK { n } else { 0u32 }
+}
+
+/// Look up a CLI argument passed after `--` (or via `--arg key=val`).
+/// Arguments are never folded into the compiled plugin hash, so changing them
+/// reuses the cached `.so` with zero recompile.
+pub fn arg(key: str) -> Option<str> needs { Baku } {
+    let buf: Vec<u8> = Vec.filled(256u64, 0u8)
+    let n = 0u64
+    let found = 0u32
+    let ok = try {
+        provide { std.mem.Arena } {
+            let k = cstr(key)?
+            let st = Baku.host_arg_get(k, mut std.Vec.view_of_mut(mut buf), mut n, mut found)
+            if st == BA_BUFFER_TOO_SMALL {
+                buf = Vec.filled(n, 0u8)
+                expect_ok(Baku.host_arg_get(k, mut std.Vec.view_of_mut(mut buf), mut n, mut found))?
+            } else {
+                expect_ok(st)?
+            }
+        }
+        true
+    } catch {
+        BaError { .. } => false
+    }
+    if !ok || found == 0u32 {
+        return .None
+    }
+    buf.truncate(n)
+    try {
+        .Some { value: std.text.from_utf8_slice(buf.view_of())? }
+    } catch {
+        std.Malformed { .. } => .None
+    }
+}
+
+/// One `(key, value)` CLI argument entry returned by `baku.arg_at`.
+pub struct HostArg {
+    pub key: str
+    pub value: str
+}
+
+/// Read the CLI argument at zero-based `index`.
+pub fn arg_at(index: u32) -> Option<HostArg> needs { Baku } {
+    let kbuf: Vec<u8> = Vec.filled(64u64, 0u8)
+    let vbuf: Vec<u8> = Vec.filled(256u64, 0u8)
+    let kn = 0u64
+    let vn = 0u64
+    let st = Baku.host_arg_at(index, mut std.Vec.view_of_mut(mut kbuf), mut kn, mut std.Vec.view_of_mut(mut vbuf), mut vn)
+    if st == BA_BUFFER_TOO_SMALL {
+        if kn > kbuf.len() { kbuf = Vec.filled(kn, 0u8) }
+        if vn > vbuf.len() { vbuf = Vec.filled(vn, 0u8) }
+        let st2 = Baku.host_arg_at(index, mut std.Vec.view_of_mut(mut kbuf), mut kn, mut std.Vec.view_of_mut(mut vbuf), mut vn)
+        if st2 != BA_OK { return .None }
+    } else if st != BA_OK {
+        return .None
+    }
+    kbuf.truncate(kn)
+    vbuf.truncate(vn)
+    try {
+        let k = std.text.from_utf8_slice(kbuf.view_of())?
+        let v = std.text.from_utf8_slice(vbuf.view_of())?
+        .Some { value: HostArg { key: k, value: v } }
+    } catch {
+        std.Malformed { .. } => .None
+    }
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn parse_u32_ascii(s: str) -> Option<u32> {
+    let len = s.len()
+    let i = 0u64
+    while i < len && is_ascii_ws(std.text.byte(s, i)) { i = i + 1u64 }
+    let end = len
+    while end > i && is_ascii_ws(std.text.byte(s, end - 1u64)) { end = end - 1u64 }
+    if i < end && std.text.byte(s, i) == 43u8 { i = i + 1u64 }
+    if i >= end { return .None }
+    let acc = 0u64
+    while i < end {
+        let b = std.text.byte(s, i)
+        if b < 48u8 || b > 57u8 { return .None }
+        acc = acc * 10u64 + (b - 48u8).to_u64()
+        if acc > 4294967295u64 { return .None }
+        i = i + 1u64
+    }
+    .Some { value: acc.to_u32() }
+}
+
+priv fn parse_i32_ascii(s: str) -> Option<i32> {
+    let len = s.len()
+    let i = 0u64
+    while i < len && is_ascii_ws(std.text.byte(s, i)) { i = i + 1u64 }
+    let end = len
+    while end > i && is_ascii_ws(std.text.byte(s, end - 1u64)) { end = end - 1u64 }
+    let neg = false
+    if i < end && std.text.byte(s, i) == 45u8 {
+        neg = true
+        i = i + 1u64
+    } else if i < end && std.text.byte(s, i) == 43u8 {
+        i = i + 1u64
+    }
+    if i >= end { return .None }
+    let acc = 0i64
+    let limit = if neg { 2147483648i64 } else { 2147483647i64 }
+    while i < end {
+        let b = std.text.byte(s, i)
+        if b < 48u8 || b > 57u8 { return .None }
+        acc = acc * 10i64 + (b - 48u8).to_i64()
+        if acc > limit { return .None }
+        i = i + 1u64
+    }
+    let signed = if neg { 0i64 - acc } else { acc }
+    .Some { value: signed.to_i32() }
+}
+
+priv fn parse_f32_ascii(s: str) -> Option<f32> {
+    let len = s.len()
+    let i = 0u64
+    while i < len && is_ascii_ws(std.text.byte(s, i)) { i = i + 1u64 }
+    let end = len
+    while end > i && is_ascii_ws(std.text.byte(s, end - 1u64)) { end = end - 1u64 }
+    let neg = false
+    if i < end && std.text.byte(s, i) == 45u8 {
+        neg = true
+        i = i + 1u64
+    } else if i < end && std.text.byte(s, i) == 43u8 {
+        i = i + 1u64
+    }
+    let val = 0.0f64
+    let digits = 0u64
+    while i < end {
+        let b = std.text.byte(s, i)
+        if b < 48u8 || b > 57u8 { break }
+        val = val * 10.0f64 + (b - 48u8).to_f64()
+        digits = digits + 1u64
+        i = i + 1u64
+    }
+    if i < end && std.text.byte(s, i) == 46u8 {
+        i = i + 1u64
+        let scale = 0.1f64
+        while i < end {
+            let b = std.text.byte(s, i)
+            if b < 48u8 || b > 57u8 { break }
+            val = val + (b - 48u8).to_f64() * scale
+            scale = scale * 0.1f64
+            digits = digits + 1u64
+            i = i + 1u64
+        }
+    }
+    if digits == 0u64 { return .None }
+    if i < end && (std.text.byte(s, i) == 101u8 || std.text.byte(s, i) == 69u8) {
+        i = i + 1u64
+        let exp_neg = false
+        if i < end && std.text.byte(s, i) == 45u8 {
+            exp_neg = true
+            i = i + 1u64
+        } else if i < end && std.text.byte(s, i) == 43u8 {
+            i = i + 1u64
+        }
+        let exp = 0u64
+        let ed = 0u64
+        while i < end {
+            let b = std.text.byte(s, i)
+            if b < 48u8 || b > 57u8 { return .None }
+            if exp < 400u64 { exp = exp * 10u64 + (b - 48u8).to_u64() }
+            ed = ed + 1u64
+            i = i + 1u64
+        }
+        if ed == 0u64 { return .None }
+        let k = 0u64
+        while k < exp {
+            val = if exp_neg { val * 0.1f64 } else { val * 10.0f64 }
+            k = k + 1u64
+        }
+    }
+    if i != end { return .None }
+    let out = if neg { 0.0f64 - val } else { val }
+    .Some { value: out.to_f32() }
+}
+
+/// Read a string CLI argument or return `default` when absent.
+pub fn arg_str(key: str, default: str) -> str needs { Baku } {
+    match arg(key) {
+        .Some { value } => value,
+        .None => default,
+    }
+}
+
+/// Read an unsigned 32-bit integer CLI argument or return `default`.
+pub fn arg_u32(key: str, default: u32) -> u32 needs { Baku } {
+    match arg(key) {
+        .Some { value } => match parse_u32_ascii(value) { .Some { value: n } => n, .None => default },
+        .None => default,
+    }
+}
+
+/// Read a signed 32-bit integer CLI argument or return `default`.
+pub fn arg_i32(key: str, default: i32) -> i32 needs { Baku } {
+    match arg(key) {
+        .Some { value } => match parse_i32_ascii(value) { .Some { value: n } => n, .None => default },
+        .None => default,
+    }
+}
+
+/// Read a 32-bit float CLI argument or return `default`.
+pub fn arg_f32(key: str, default: f32) -> f32 needs { Baku } {
+    match arg(key) {
+        .Some { value } => match parse_f32_ascii(value) { .Some { value: n } => n, .None => default },
+        .None => default,
+    }
+}
+
+/// Read a boolean CLI argument (`true`/`1`/`yes`/`on` or `false`/`0`/`no`/`off`).
+pub fn arg_bool(key: str, default: bool) -> bool needs { Baku } {
+    match arg(key) {
+        .Some { value } => {
+            if value == "true" || value == "1" || value == "yes" || value == "on" || value == "TRUE" {
+                true
+            } else if value == "false" || value == "0" || value == "no" || value == "off" || value == "FALSE" {
+                false
+            } else {
+                default
+            }
+        },
+        .None => default,
+    }
 }
 
 /// Borrowed error text for the last status call on this thread.

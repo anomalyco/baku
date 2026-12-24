@@ -1555,12 +1555,136 @@ pub(super) fn emit_mist(
     )
 }
 
+pub(crate) const DEFAULT_SIM_RAM_BUDGET_BYTES: usize = 512 * 1024 * 1024;
+const DISK_BACKED_SNOW_RAM_WINDOW: usize = 2;
+
+/// Process-wide per-cache RAM budget for solved simulation frames.
+/// Defaults to 512 MiB and is configurable via `BAKU_SIM_RAM_BUDGET_MB`.
+/// Callers always retain at least the single most recently inserted frame.
+pub(crate) fn sim_ram_budget_bytes() -> usize {
+    std::env::var("BAKU_SIM_RAM_BUDGET_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|mb| mb.saturating_mul(1024 * 1024))
+        .unwrap_or(DEFAULT_SIM_RAM_BUDGET_BYTES)
+}
+
+fn snow_frame_heap_bytes(frame: &SnowFrame) -> usize {
+    let m = &frame.mesh;
+    m.positions.len().saturating_mul(size_of::<[f32; 3]>())
+        .saturating_add(m.normals.len().saturating_mul(size_of::<[f32; 3]>()))
+        .saturating_add(m.indices.len().saturating_mul(size_of::<u32>()))
+        .saturating_add(m.surface.len().saturating_mul(size_of::<[f32; 4]>()))
+        .saturating_add(m.velocities.len().saturating_mul(size_of::<[f32; 3]>()))
+        .saturating_add(m.stain.len().saturating_mul(size_of::<[f32; 4]>()))
+        .saturating_add(m.glaze.len().saturating_mul(size_of::<f32>()))
+        .saturating_add(
+            frame
+                .air
+                .len()
+                .saturating_mul(size_of::<ba_snow_gpu::AirborneSnow>()),
+        )
+}
+
+struct CoupledSnowCache {
+    entries: std::collections::BTreeMap<u32, (SnowFrame, usize, u64)>,
+    lru: std::collections::BTreeMap<u64, u32>,
+    next_tick: u64,
+    total_bytes: usize,
+    budget_bytes: usize,
+    max_frames: Option<usize>,
+}
+
+impl CoupledSnowCache {
+    fn new(disk_backed: bool) -> Self {
+        Self::with_limits(
+            sim_ram_budget_bytes(),
+            disk_backed.then_some(DISK_BACKED_SNOW_RAM_WINDOW),
+        )
+    }
+
+    fn with_limits(budget_bytes: usize, max_frames: Option<usize>) -> Self {
+        Self {
+            entries: std::collections::BTreeMap::new(),
+            lru: std::collections::BTreeMap::new(),
+            next_tick: 1,
+            total_bytes: 0,
+            budget_bytes,
+            max_frames,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.lru.clear();
+        self.total_bytes = 0;
+    }
+
+    fn contains(&self, frame: u32) -> bool {
+        self.entries.contains_key(&frame)
+    }
+
+    fn get(&mut self, frame: u32) -> Option<&SnowFrame> {
+        let tick = self.next_tick;
+        let entry = self.entries.get_mut(&frame)?;
+        self.lru.remove(&entry.2);
+        entry.2 = tick;
+        self.lru.insert(tick, frame);
+        self.next_tick = self.next_tick.wrapping_add(1);
+        Some(&entry.0)
+    }
+
+    fn insert(&mut self, frame: u32, solved: SnowFrame) {
+        let bytes = snow_frame_heap_bytes(&solved);
+        if let Some((_, old_bytes, old_tick)) = self.entries.remove(&frame) {
+            self.lru.remove(&old_tick);
+            self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
+        }
+        let tick = self.next_tick;
+        self.next_tick = self.next_tick.wrapping_add(1);
+        self.entries.insert(frame, (solved, bytes, tick));
+        self.lru.insert(tick, frame);
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.evict_keeping(frame);
+    }
+
+    fn evict_keeping(&mut self, keep: u32) {
+        while self.entries.len() > 1 {
+            let over_frames = self.max_frames.is_some_and(|max| self.entries.len() > max.max(1));
+            let over_bytes = self.total_bytes > self.budget_bytes;
+            if !over_frames && !over_bytes {
+                break;
+            }
+            let Some((&oldest_tick, &oldest_frame)) = self.lru.iter().next() else {
+                break;
+            };
+            if oldest_frame == keep {
+                break;
+            }
+            self.lru.remove(&oldest_tick);
+            if let Some((_, removed_bytes, _)) = self.entries.remove(&oldest_frame) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed_bytes);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+}
+
 pub(super) struct Source {
     scene_config: SnowSceneConfig,
     config_hash: [u8; 32],
     coupled_hash: Option<[u8; 32]>,
     active_coupled_hash: Option<[u8; 32]>,
-    coupled_cache: std::collections::BTreeMap<u32, SnowFrame>,
+    coupled_cache: CoupledSnowCache,
     cache_dir: Option<PathBuf>,
     look: ResolvedLook,
     fps: f32,
@@ -1588,7 +1712,7 @@ impl Source {
             config_hash,
             coupled_hash: None,
             active_coupled_hash: None,
-            coupled_cache: std::collections::BTreeMap::new(),
+            coupled_cache: CoupledSnowCache::new(cache_dir.is_some()),
             cache_dir,
             look,
             fps,
@@ -1617,6 +1741,10 @@ impl Source {
         self.config_hash
     }
 
+    pub(crate) fn cache_dir(&self) -> Option<&std::path::Path> {
+        self.cache_dir.as_deref()
+    }
+
     pub(crate) fn set_coupled_hash(&mut self, hash: [u8; 32]) {
         if self.coupled_hash != Some(hash) {
             self.coupled_hash = Some(hash);
@@ -1642,11 +1770,29 @@ impl Source {
     }
 
     pub(crate) fn has_cached_frame(&mut self, hash: [u8; 32], frame: u32) -> anyhow::Result<bool> {
-        if self.coupled_hash == Some(hash) && self.coupled_cache.contains_key(&frame) {
+        if self.coupled_hash != Some(hash) {
+            return Ok(false);
+        }
+        if self.coupled_cache.contains(frame) {
             return Ok(true);
         }
-        if self.coupled_hash == Some(hash) && self.read_cached(frame)?.is_some() {
+        let Some(dir) = self.cache_key_dir() else {
+            return Ok(false);
+        };
+        if cache::has_frame(&dir, frame) {
             return Ok(true);
+        }
+        // The wanted frame may still be queued in the background writer thread.
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.current_frame() >= frame)
+            && let Some(writer) = self.writer.take()
+        {
+            writer.finish().map_err(|e| anyhow::anyhow!(e))?;
+            if cache::has_frame(&dir, frame) {
+                return Ok(true);
+            }
         }
         Ok(false)
     }
@@ -1777,7 +1923,7 @@ impl Source {
 
     fn frame(&mut self, target: u32) -> anyhow::Result<SnowFrame> {
         if self.coupled_hash.is_some()
-            && let Some(frame) = self.coupled_cache.get(&target)
+            && let Some(frame) = self.coupled_cache.get(target)
         {
             return Ok(frame.clone());
         }
@@ -3380,5 +3526,84 @@ mod tests {
         assert_eq!(unsafe { ba_scene_free(s3) }, BaStatus::Ok);
         assert_eq!(unsafe { ba_scene_free(s2) }, BaStatus::Ok);
         assert_eq!(unsafe { ba_scene_free(s) }, BaStatus::Ok);
+    }
+
+    fn synthetic_snow_frame(frame: u32, verts: usize) -> SnowFrame {
+        let mut positions = Vec::with_capacity(verts);
+        let mut normals = Vec::with_capacity(verts);
+        let mut surface = Vec::with_capacity(verts);
+        let mut velocities = Vec::with_capacity(verts);
+        for i in 0..verts {
+            positions.push([(i % 64) as f32 * 0.1, (i / 64) as f32 * 0.1, frame as f32 * 0.01]);
+            normals.push([0.0, 0.0, 1.0]);
+            surface.push([0.4, 0.0, 0.1, 1.0]);
+            velocities.push([0.0, 0.0, -0.05 * frame as f32]);
+        }
+        let mut indices = Vec::with_capacity((verts / 3) * 3);
+        for t in 0..(verts / 3) as u32 {
+            indices.extend_from_slice(&[t * 3, t * 3 + 1, t * 3 + 2]);
+        }
+        SnowFrame {
+            frame,
+            mesh: ba_snow_gpu::SnowMesh {
+                positions,
+                normals,
+                indices,
+                surface,
+                velocities,
+                stain: Vec::new(),
+                glaze: Vec::new(),
+            },
+            air: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn coupled_snow_cache_stays_bounded_across_60_frames_and_reloads_from_disk() {
+        let one = synthetic_snow_frame(0, 3_000);
+        let one_bytes = snow_frame_heap_bytes(&one);
+        assert!(one_bytes > 100_000);
+
+        // Without cache_dir: strictly bounded by byte budget (O(1) with frame count), 0 disk writes.
+        let budget = one_bytes * 2;
+        let mut mem_only = CoupledSnowCache::with_limits(budget, None);
+        let mut peak_bytes = 0usize;
+        for f in 0..60u32 {
+            mem_only.insert(f, synthetic_snow_frame(f, 3_000));
+            peak_bytes = peak_bytes.max(mem_only.total_bytes());
+            assert!(mem_only.total_bytes() <= budget);
+            assert!(mem_only.contains(f));
+        }
+        assert!(mem_only.len() <= 2);
+        assert!(!mem_only.contains(0));
+        assert!(peak_bytes <= budget);
+
+        // Even when a single frame exceeds the budget, the latest frame is always retained.
+        let mut tiny = CoupledSnowCache::with_limits(1, None);
+        for f in 0..10u32 {
+            tiny.insert(f, synthetic_snow_frame(f, 3_000));
+            assert_eq!(tiny.len(), 1);
+            assert!(tiny.contains(f));
+        }
+
+        // With cache_dir: RAM window capped at <= 2 frames while all 60 frames reload via BSNOW002.
+        let dir = tempfile::tempdir().unwrap();
+        let mut disk_cache = CoupledSnowCache::with_limits(DEFAULT_SIM_RAM_BUDGET_BYTES, Some(DISK_BACKED_SNOW_RAM_WINDOW));
+        for f in 0..60u32 {
+            let solved = synthetic_snow_frame(f, 3_000);
+            cache::write_frame(dir.path(), &solved).unwrap();
+            disk_cache.insert(f, solved);
+            assert!(disk_cache.len() <= DISK_BACKED_SNOW_RAM_WINDOW);
+            assert!(disk_cache.total_bytes() <= one_bytes * DISK_BACKED_SNOW_RAM_WINDOW);
+        }
+        assert!(!disk_cache.contains(0));
+        assert!(!disk_cache.contains(17));
+        assert!(cache::has_frame(dir.path(), 0));
+        assert!(cache::has_frame(dir.path(), 17));
+        for f in [0u32, 17, 42] {
+            let expected = cache::decode(&cache::encode(&synthetic_snow_frame(f, 3_000)).unwrap()).unwrap();
+            let reloaded = cache::read_frame(dir.path(), f).unwrap();
+            assert_eq!(reloaded, expected);
+        }
     }
 }

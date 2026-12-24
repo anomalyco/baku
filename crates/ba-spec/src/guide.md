@@ -238,100 +238,29 @@ extensions
   CLI: ba extension install <dir|archive>, list --query <q> --limit 3, verify, remove <id>.
 
 edit
-  Use ba edit instead of ffmpeg for PNG cuts, holds and WAV trim/fade/mux. In a new project:
-  ba edit conform --project reel --args '{"clips":[{"images":"frames/*.png","hold_frames":12},{"still":"card.png","duration":24}],"audio":{"path":"track.wav","trim_start":0,"trim_end":18.12,"fade_out_ms":25,"pad_to_video":true}}'
-  Project-relative paths, matching raster (default 1920x1080, 24/1), mono or stereo audio, trims in seconds.
-  images: directory/glob sorted by last number then name, or ordered paths (repeats OK).
-  range:[1,121] requires 1..120 once each; frames_per_image:2 plays twos; hold_frames adds
-  repeats of the last image. Top-level hold_until_audio_end extends picture to cover the WAV.
-  conform builds and verifies; repeat with --rev N for changed inputs. See ba edit help conform.
-  ba edit build --project reel reuses pinned inputs and unchanged GOPs; then verify and sheet.
-  For PNG, EXR, WebP or JPEG, take.add source {"kind":"raster","path":"card.jpg"} holds
-  one pinned image; use "shot_####.exr","first":1 for numbered frames. For a live layer apply
-  {"op":"overlay.set","id":"url","at":[1410,1560],"path":"cards/url.png","fade_in":6,"z":10}
-  or {"op":"overlay.remove","id":"url"}. Same formats and numbering. Swap the file and build
-  again. x,y are top-left canvas pixels; scale and opacity default to 1. See ba edit help mix.
-  Movies need Linux x64 or a matching BAKU_EDIT_LIB_DIR. For verified render reuse, set the same
-  absolute BAKU_FRAME_STORE before daemon and editor start. Keep frames.json for kind:"sequence".
-  For a project cut, use take.add with source {kind:"png",images:["a.png","b.png"]} and
-  available:[0,2] (one slot per image). Other takes are rendered
-  sequences, .blend scenes or title/end cards (source kind "card"); clips cut, slip, roll and
-  beat-cut; 48 kHz stereo stems mix with gain, fades and ducking; grade and mastering.
-  build publishes verified masters (faststart MP4, H.264 or HEVC with 48 kHz AAC); verify
-  rechecks the movie, audio and beats; sheet makes a 16-frame review sheet.
-  ba edit init --project reel --rate 24/1 --size 1920x1080, then ba edit apply --project reel
-  --rev N --id KEY --ops '[...]' (atomic, replayed by id), then ba edit build --project reel.
-  ba edit help <op> prints one operation's example. MCP: ba mcp --edit DIR adds the edit tool.
-  Its build action accepts args.conform with the same cut object.
-  Open take: ba edit export --project reel --out out [--format take] [--rev N]
-  A new directory with take.json (baku.take/1), exact [num,den], sampled joins/retimes,
-  resolved events, associated linear RGBA HALF EXRs and stereo 48 kHz PCM24 WAVs starting at
-  sample zero (fades, automation, pan, ducking; before mastering). sources.json maps clips to
-  selected shot takes with handles. Render scene handles to the shared store first.
-  Blood Motion default extension: use the exported directory as root and call
-    ba.extensions.use("baku.blood-motion").toBloodMotionEdit(".", {out:"edit.json"})
-  For 3D passes use a fresh root, set Cycles and call the extension API:
-    let bm = ba.extensions.use("baku.blood-motion")
-    bm.importCamera(JSON.parse(fs.read("solve.json"))); // solved bm.camera/1, key each absolute frame
-    bm.renderTake({range:[1,3],rate:[30000,1001],passes:["beauty","shadow_mult","indirect_add"]});
-  For radial camera-move supply {map:cameraMapReceipt} as importCamera's second argument, then
-  warp the padded pinhole EXRs with that camera-map. renderPass("normal",{frame:1,path}) encodes
-  linear XY about 0.5; "stmap" exports UV+coverage in FLOAT32; "aov.Name" uses an existing AOV.
-  Metal refract: renderNormalLayer({frame:1,path:"n.png"}) for the normal painter layer.
-  Use the FLOAT EXR as refract mode "stmap" src. EXR picture layers need --engine linear.
-  OPEN_EXR receipts: inclusive file dataWindow/displayWindow, Blender border [xmin,ymin,xmax,ymax]
-  from bottom left and gate render_window [x,y,w,h] from top left. For crops feed ROLE.windows.json
-  to motion project warp-exr. Live: prepareLive(["beauty","shadow_mult"]) before session.save
-  configures full-gate HALF and named compositor groups. Linear import-take needs plate or --plate.
-  Native film mix (ba edit help mix). Use ba edit alone, including inspection. No Python, ffprobe, external mixer or manual project-file edits.
-  NEVER rm -rf an existing ba edit project between retakes. Keep project.json, history and caches.
-  render.sequence or render.frame into shots/SHOT/frames/TAKE/ seals a take (changes become TAKE~2). ba edit get lists picks and disk takes; ba edit sync imports complete ones (--pick-latest to switch).
-  Apply {"op":"take.pick","shot":"s","take":"alt"} even before sync. Use path instead of take to probe media; {"op":"media.set","shot":"s","path":"cuts/new"} keeps v1, v2, … and picks the new version.
-  Check cleaned stems without pictures: ba edit export --project reel --out check --audio-only [--stem ID | --stems ID,ID]
-  Only audio.json and aligned stereo 48 kHz PCM24 WAVs are written (post-FX and ducking, pre-master). Unselected keys still drive ducking.
-  Use audio[].path from the receipt: ba edit get --project check --args '{"wav":"stem-0.wav"}'
-  For source format and 48 kHz levels: ba edit get --project reel --args '{"audio":"voice.mp3"}' (alias: wav)
-  Meter post-FX pre-master stems: ba edit verify --project reel --stems or get --args '{"mix":true,"meter":true}' (optional "stem_ids":["bed"]); peak_sample & rms_dbfs match aligned PCM24, active_rms_dbfs spans the cue.
-  get --args '{"audio":"film.mp4","step_ms":250}' (also wav or "mix":true pre-AAC master); or "windows":[[0,48000]] half-open, unit samples (48 kHz), seconds or frames (file needs "rate":[30,1]); ≤4096 slices, peak_sample local, timeline_peak_sample absolute.
-  Audio inspection also reports clipped_samples (|x| ≥ .999), clipped_runs per channel, dc_offset (largest absolute channel mean, signed), noise_floor_p10_dbfs and estimated_snr_db (P90−P10 of 50 ms RMS, ignore a tail under 25 ms after a full frame; silence/undefined = null). Use "analyze":false for levels only.
-  bands_dbfs edges: 40/160/300/3000/8000 Hz. hum_peaks: strongest 30–1000 Hz DC-removed Blackman-Harris Welch peaks (Hz, main-lobe RMS dBFS, prominence ≥8 dB over local median). warnings are advisory: speech and music can also produce peaks; compare before cutting.
-  Optional ordered fx on stem.set (after source mapping, before trim/duck/pan; duck keys stay dry) or mastering.set (after sum, before mastering). ba edit export --out prints stem fx only. Max 16 inserts per chain, one denoise.
-  Example stem field: "fx":[{"kind":"highpass","hz":80,"order":4},{"kind":"notch","hz":60,"q":24,"harmonics":3},{"kind":"denoise","strength":0.6}]
-  kind highpass/lowpass: hz 1..23999, order 2 (default) or 4 Butterworth; optional q for order 2 only. bandpass/notch: hz, q 0.1..100; notch harmonics 1..6 including fundamental, all below 24 kHz. peaking/low_shelf/high_shelf: hz, q, gain_db ±24.
-  gate/compressor/deesser: threshold_db -120..0, ratio 1..100, attack_ms and release_ms 0.01..10000. Linked stereo. Gate also needs floor_db -120..0, hold_ms 0..10000, hysteresis_db 0..36. Compressor options: detector rms (default) or peak, knee_db 0..48 and makeup_db ±24 (both default 0). Deesser needs max_reduction_db 0..60, defaults hz 6500, q 2.
-  soft_clip: drive_db ±24 and ceiling_db -60..0 (both default 0). denoise: mode spectral, strength 0..1 (0.8), floor_db -80..0 (-24). Adaptive noise tracking waits for diffuse audio before learning a noise floor; use a notch for steady hum.
-  For all pinned cues and mastering settings: ba edit get --project reel --args '{"mix":true}'
-  Read ba edit get --project reel (current revision, shots, source handles); apply only changes at that revision with a fresh --id, then build and verify. Don't reconform a multistem timeline.
-  Example: existing 2-second picture at revision 1; put mono/stereo WAVs in reel/ (music ≥2 s).
-  ba edit apply --project reel --rev 1 --id mix1 --ops '[
-    {"op":"stem.set","stem":{"id":"vo","role":"dialogue","source":"voice.wav","at":24000}},
-    {"op":"stem.set","stem":{"id":"bed","role":"music","source":"music.wav","at":0,"source_in":0,"samples":96000,"gain_db":-3,"fade_in_ms":10,"fade_out_ms":12,"fade_curve":"linear","duck":{"key":"vo","duck_db":-18,"attack_ms":10,"hold_ms":80,"release_ms":250,"headroom_db":12},"silence":[[48000,54000]],"duck_ranges":[{"at":[72000,84000],"duck_db":-9}]}},
-    {"op":"stem.set","stem":{"id":"hit","role":"sfx","source":"hit.wav","at":60000,"gain_db":-6}},
-    {"op":"mastering.set","mastering":{"loudness_lufs":-16,"true_peak_dbtp":-1.5}}
-  ]'
-  ba edit build --project reel --rev 2
-  ba edit verify --project reel --rev 2
-  stem.set replaces one whole cue by id. Use distinct ids to cut the same source repeatedly.
-  source = project-relative WAV (PCM16/24/32 or float32), MP3, M4A/AAC, FLAC or Ogg Vorbis; or media = registered audio id. Mono/stereo 8–192 kHz auto-converts to 48 kHz stereo, cached by source SHA-256.
-  role: dialogue (default), music, sfx, ambience. All audio positions are integer 48 kHz sample frames (48/ms).
-  at = signed timeline start (0); source_in = source start (0); samples = length (0/omitted: rest of source). Picture fixes end.
-  gain_db = trim (-120..36, default 0) times gain_ratio [1,1] (linear 0..64); pan -1 left to 1 right (0).
-  fade_in_ms/fade_out_ms: whole ms (0), or fade_in/fade_out in samples (0); sum ≤ samples. fade_curve: linear (default) or exponential.
-  Optional automation.gain / automation.pan: sorted [{ "at":0,"value":1 }] in cue-local samples, linear interpolation; gain multiplies (0..64), pan overrides (-1..1).
-  Optional doppler: apex (local sample 0), speed (0 m/s), closest (1 m), sound_speed (343 m/s); absolute speed below sound_speed.
-  duck (off unless object on bed): key = dialogue stem id (omit for all unducked dialogue); pre-gain peak above threshold_db (-30 dBFS, -120..0).
-  duck_db: negative trim [-60,0), default -6. attack_ms 20 / release_ms 500 exponential time constants, hold_ms 80 after trigger (0 for legacy key without duck_db); whole ms 0..10000.
-  headroom_db (off; 0..60) deepens attenuation for that key-over-bed peak margin (100 ms decay, key after static trim).
-  Legacy positive depth_db 6 and attack/release 960/24000 samples: use one spelling per control.
-  silence and duck_ranges default []; sorted disjoint absolute timeline [start,end) pairs per list. Hard mute wins, else deepest duck_db (-120 to <0) wins. For total silence mute every stem.
-  mastering.set replaces settings. loudness_lufs (off, -60..0) targets BS.1770-4 / EBU R128 integrated loudness (needs ≥400 ms measurable audio).
-  true_peak_dbtp (-60..0, default -1) is a ceiling, not a target. Either field enables stereo 4× look-ahead limiting. Legacy: gain_ratio [1,1], ceiling_mdbtp -1000 (milli-dBTP), static attenuation.
-  build and verify: movies[] reports decoded integrated_lufs (±0.2 LU when targeted), true_peak_dbtp, lag_samples (null if ambiguous), master_gain_db (static gain, before dynamic limiting), duck_events (trigger runs + explicit dips). Unattainable targets fail publication.
-  Picture-only retake example at revision 2 (existing shot end uses source frames [0,24)):
-  ba edit apply --project reel --rev 2 --id end2 --ops '[{"op":"take.add","shot":"end","take":"v2","media":{"available":[0,24],"source":{"kind":"solid","rgb":[70,100,130]}}},{"op":"take.pick","shot":"end","take":"v2"}]'
-  ba edit build --project reel --rev 3
-  ba edit verify --project reel --rev 3
-  Use clip.set for a replacement placement, stem.set for a cue. Unchanged GOPs and audio are reused byte-for-byte (copied_gops, aac_encoded:false, remixed_blocks:0).
+  Use ba edit for all PNG/EXR cuts, holds, contact sheets, multi-stem audio mixing, BS.1770-4 mastering, MP4 output and media inspection (no external tools or raw JSON needed):
+  ba edit conform --project reel --images "frames/*.png" --hold 12 --fps 24 --size 1280x720 --audio track.wav --fade-out-ms 25 --lufs -16 --out shot.mp4
+  ba edit build --project reel --out shot.mp4
+  ba edit sheet --project reel --images "frames/*.png" --cols 3 --rows 3 --labels --out contact.png
+  ba edit sheet --project reel --out contact.png
+  ba edit stem set --project reel --id vo --role dialogue --source voice.wav --at 24000
+  ba edit stem set --project reel --id bed --role music --source music.wav --at 0 --gain-db -3 --fade-in-ms 10 --fade-out-ms 12 --duck-by vo --duck-db -18
+  ba edit stem remove --project reel --id bed
+  ba edit master --project reel --lufs -16 --true-peak -1.5
+  ba edit overlay set --project reel --id card --path card.png --start 240 --end 312 --fade-in 6 --fade-out 6 --z 10
+  ba edit overlay remove --project reel --id card
+  ba edit sync --project reel --pick-latest
+  ba edit take pick --project reel --shot impact --take hot
+  ba edit verify --project reel --stems
+  ba edit inspect --project reel --audio shot.mp4
+  ba edit inspect --project reel --mix --meter
+  ba edit export --project reel --out check --audio-only --stems vo,bed
+  ba edit export --project reel --out take_pkg --format take
+  Paths are project-relative (defaults 1920x1080, 24 fps); audio positions are 48 kHz sample frames (48/ms); roles: dialogue, music, sfx, ambience.
+  build publishes verified faststart MP4 (H.264/HEVC + 48 kHz AAC) and reuses unchanged GOPs and audio.
+  Never delete an existing ba edit project between retakes; keep history and caches. Pass --rev N to replace a conform or pin a revision.
+  render.sequence or render.frame into shots/SHOT/frames/TAKE/ seals a take; ba edit sync imports complete takes.
+  For verified render reuse set the same absolute BAKU_FRAME_STORE before daemon and editor start. MCP: ba mcp --edit DIR. See ba edit --help and ba edit help mix for FX/automation details.
 
 farm
   ba worker pools other machines for render.sequence frames and missing contact-sheet tiles.
@@ -494,7 +423,7 @@ ba --session s1 run scene.blood --render /path/to/r1.png
 ba --session s1 program.run --path scene.blood --render /path/to/r1.png
 ```
   `ba run <file.blood>` (or `ba program.run`) compiles and executes Blood 0.0.20 in-place on the warm session; out.previews holds rendered previews.
-  Run `ba guide blood` for the Blood SDK reference (`use baku;`, `Scene`, `Obj`, `MatGraph`, `Fluid`, `Snow`, `Film`, `beats`, `render_video`, and bundled `~/.local/share/baku/current/bindings/blood/*.blood` files).
+  Run `ba guide` (or `ba guide --list`) for the unified reference and sections (`run`, `edit`, `shape`, `materials`, `shaders`, `bake`, `assets`, `snow`, `fluid`, `rig`, `scene`, `qa`).
   Flags are snake_case as in the schema (--module_paths, --tile_width). After a ba update:
   session.save, then ba daemon restart --session <name>, and session.open the file again.
   Task coordination (config tasks, on by default); every

@@ -6,26 +6,43 @@ use crate::output;
 use ba_spec::{CommandSpec, SpecRegistry, describe};
 use serde_json::{Value, json};
 
-const STUDIO: &str = r#"Quick start: Blood 0.0.20 direct-engine scripting (`ba run scene.blood`)
+const STUDIO: &str = r#"Baku — Blood 0.0.20 3D, simulation, rendering & media engine
+
+Quick start (`ba run` — cached compile, atomic rollback, inline QA, zero env vars needed):
 cat <<'EOF' > scene.blood
 use baku;
 
 pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    let beat = baku.arg_u32("beat", 1u32)
     s.sky(0.08, 0.11, 0.16)?
     let clay = s.material("Clay", baku.pbr(0.6, 0.25, 0.1, 0.0, 0.5))?
-    let _ = s.box("Box", 2.0, 2.0, 2.0)?.at(0.0, 0.0, 1.0)?.mat(clay)?
+    let _ = s.box("Box", 2.0, 2.0, 2.0)?.at(0.0, 0.0, beat.to_f32())?.mat(clay)?
     let _ = s.light(baku.area(180.0, 1.6).at(-2.0, -3.0, 3.0).look_at(0.0, 0.0, 1.0))?.hide_from_camera()?
     s.shot(baku.Shot { frame: 0, name: "Hero", camera: baku.camera(45.0).at(0.0, -6.0, 2.2).look_at(0.0, 0.0, 1.0) })?
     s.lint()?
 }
 EOF
-ba run scene.blood --render studio.png --spp 16 --device GPU
+ba run scene.blood --render studio.png --spp 16 --device GPU -- beat=1
+ba run ./shot_dir/ --session s01 -- beat=2 spp=64     # multi-file modules; args never recompile
 ba run scene.blood --session s01 --views four_angles --rulers --render sheet.png --device GPU
-ba program.run --path scene.blood --render studio.png --device GPU
+ba edit conform --project reel --images "frames/*.png" --fps 24 --audio mix.wav --lufs -16 --out shot.mp4
+ba edit sheet --project reel --images "frames/*.png" --cols 3 --rows 3 --labels --out contact.png
 
-Run `ba guide blood` for the Blood SDK quick reference (Scene, Obj, MatGraph, Fluid, Snow,
-Film, beats, render_video, ray visibility, and bundled SDK file locations), or `ba guide --list`
-for all topics. Native rendering and baking require ba-cycles-worker.
+Guide sections (`ba guide <section>` or `ba guide --list`):
+  run        ba run flags, multi-file local modules, -- key=val CLI args
+  edit       ba edit video/MP4, contact sheets, multi-stem audio, BS.1770 mastering, verify/inspect
+  shape      modeling, LODs, UVs, vertex colors, attributes
+  materials  PBR materials, slots, images, UDIMs, packed saves
+  shaders    MatGraph Cycles shader node graphs (134 nodes)
+  bake       ba bake, ba bake.maps, ba bake.snow, lightmaps
+  assets     glTF/FBX/blend import & export, animation modes
+  snow       GPU MPM snow, snow-liquid coupling, BSNOW002 cache, snow bake maps
+  fluid      GPU APIC/FLIP liquids, smoke, rain, Beer-Lambert optics
+  rig        skeletal rigging, armature pose, IK
+  scene      groups, animation, cloth/rigid physics, cameras, lighting, rendering
+  qa         spatial QA, clearance, contact sheets, BA1xx-BA5xx errors
+  Farm/jobs: ba farm | ba worker | ba status | ba job.wait
+  SDK files: ~/.local/share/baku/current/bindings/blood/*.blood (or bindings/blood/*.blood)
 
 "#;
 
@@ -39,12 +56,12 @@ keeps a session in process).
 Quick start: Blood 0.0.20 direct-engine scripting
   ba run scene.blood --render hero.png --spp 32 --out model.glb --device GPU
   ba program.run --path scene.blood --render hero.png --device GPU
-  ba guide blood        # Blood SDK (Scene, Obj, MatGraph, Fluid, Snow, Film)
-  ba guide --list       # list all guide topics (blood, run, shaders, ...)
+  ba guide              # Single Baku guide (quickstart, SDK, edit, physics)
+  ba guide --list       # list all guide sections (run, edit, shaders, ...)
   Native rendering and baking require ba-cycles-worker.
 
 Capabilities
-  Blood       ba run | ba program.run | ba guide blood
+  Run         ba run | ba program.run | ba guide run
   Scene       ba session.open | ba scene.inspect | ba session.save
   Mesh        ba mesh.boolean | ba mesh.remesh | ba mesh.decimate
   Sculpt      ba mesh.sculpt_strokes | ba snapshot.save | ba snapshot.restore
@@ -54,7 +71,7 @@ Capabilities
   Spatial     ba spatial.clearance | ba spatial.section | ba camera.fit
   Checks      ba lint | ba image stats | ba image diff
   Assets      ba asset.import | ba asset.export | ba export.glb
-  Edit        ba edit (video and audio)
+  Edit        ba edit (conform MP4, sheet, stem mix, master, inspect, verify)
   Physics     ba fluid | ba rigid | ba cloth | ba softbody
 "#,
         env!("BA_BUILD_VERSION")
@@ -68,7 +85,7 @@ Capabilities
   Updates     ba update | ba changelog
 
 Discovery
-  ba guide [TOPIC]             Full reference or one section (try: ba guide blood)
+  ba guide [SECTION]           Full reference or one section (run, edit, ...)
   ba help [TOPIC|CMD]          Same as ba guide; both accept commands
   ba describe <CMD> [--full]   Signature and example or full specification
   ba search <WORDS>            Find matching commands
@@ -755,7 +772,11 @@ mod tests {
         assert!(text.lines().count() <= 75, "help too long: {} lines", text.lines().count());
         assert!(text.contains("ba run scene.blood"), "{text}");
         assert!(text.contains("ba program.run"), "{text}");
-        assert!(text.contains("ba guide blood"), "{text}");
+        assert!(text.contains("ba guide"), "{text}");
+        assert!(!text.contains("ba guide blood"), "{text}");
+        assert!(text.contains("ba edit"), "{text}");
+        assert!(!text.to_ascii_lowercase().contains("ffmpeg"), "{text}");
+        assert!(!text.to_ascii_lowercase().contains("ffprobe"), "{text}");
         for forbidden in ["ba script", "scene.js", "ba.shape", "ba macro", "script <FILE"] {
             assert!(
                 !text.contains(forbidden),

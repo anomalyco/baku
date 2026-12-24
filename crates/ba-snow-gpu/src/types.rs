@@ -69,7 +69,7 @@ pub enum AirKind {
 }
 
 /// Everything one frame hands to a renderer.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct SnowFrame {
     pub frame: u32,
     pub mesh: SnowMesh,

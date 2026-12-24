@@ -22,6 +22,8 @@ pub(crate) struct Conform {
     audio: Option<Audio>,
     #[serde(default)]
     hold_until_audio_end: bool,
+    #[serde(default)]
+    mastering: Option<crate::Mastering>,
 }
 
 #[derive(Deserialize)]
@@ -188,6 +190,7 @@ impl Conform {
             rate: self.rate,
             grade: self.grade,
             canvas: self.canvas.unwrap_or([1920, 1080]),
+            mastering: self.mastering.unwrap_or_default(),
             ..Default::default()
         };
         cut.validate()?;
