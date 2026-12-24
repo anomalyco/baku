@@ -1,10 +1,24 @@
 // Bending. The first pass measures every fold (`measure`) and adds up the moment
-// around every vertex (`gather`). Later passes measure how far the folds around it
-// have turned since (`follow`). Each pass ends with the forces on every vertex
-// (`push`), in its present pose: corners of a sharp fold move along an arc.
-// A dispatch costs more than what it reads here, so `push` finds the torques of the
-// folds around it from the moments, though each fold is then done four times.
-struct Pass { carry: f32, step: f32, room: f32, flags: u32, part: f32, usual: f32 }
+// around every node (`gather`). Later passes compute each fold's angle change once
+// (`reangle`) and gather the updated node moments (`follow`). Each pass then
+// evaluates every fold's torque once into a compact `f32` buffer (`torque`) and
+// accumulates the vertex forces in the present pose (`push`), so corners of a sharp
+// fold move along an arc without repeating the two-hop `ends -> moments` gather
+// six times per fold or spilling a large `End` prefetch array.
+struct Pass {
+    carry: f32,
+    step: f32,
+    room: f32,
+    flags: u32,
+    part: f32,
+    usual: f32,
+    folds: u32,
+    nodes: u32,
+    ends: u32,
+    pad0: u32,
+    pad1: u32,
+    pad2: u32,
+}
 struct Fold { ids: vec4u, heights: vec2f } // squared, at rest
 struct Slip { most: f32, give: f32, rate: f32 } // torque that slips, radians per torque, 1/s
 struct Node {
@@ -13,11 +27,11 @@ struct Node {
     hardening: f32,
     damping: f32,
     fastest: f32,
-    pad: vec2u,
+    owner: u32, // 1 on the single node that copies x[vertex] into flight[vertex]
+    pad: u32,
 }
 struct End { moment: vec3f, node: u32 }
-// The edge goes from the vertex to `along`, with `left` and `right` across.
-struct Spoke { moment: vec3f, fold: u32, along: u32, left: u32, right: u32 }
+struct Spoke { moment: vec3f, fold: u32 }
 struct Share { ids: array<u32, 2>, folds: array<u32, 3> } // the top bit of a fold is its sign
 @group(1) @binding(0) var<uniform> now: Pass;
 @group(1) @binding(1) var<storage, read_write> states: array<vec2f>; // angle at rest and last
@@ -26,25 +40,34 @@ struct Share { ids: array<u32, 2>, folds: array<u32, 3> } // the top bit of a fo
 @group(1) @binding(4) var<storage, read_write> first: array<vec4f>; // moment in free flight, growth
 @group(1) @binding(5) var<storage, read_write> moments: array<vec4f>;
 @group(1) @binding(6) var<storage, read_write> flight: array<vec4f>; // positions the passes start from
-@group(1) @binding(7) var<storage, read> folds: array<Fold>;
-@group(1) @binding(8) var<storage, read> slips: array<Slip>;
-@group(1) @binding(9) var<storage, read> ends: array<array<End, 2>>; // of every fold
-@group(1) @binding(10) var<storage, read> nodes: array<Node>;
-@group(1) @binding(11) var<storage, read> spokes: array<Spoke>;
-@group(1) @binding(12) var<storage, read> starts: array<u32>; // shares of a vertex
-@group(1) @binding(13) var<storage, read> shares: array<Share>;
-@group(1) @binding(14) var<storage, read> here: array<vec4f>; // ways after the last pass
-@group(1) @binding(15) var<storage, read_write> other: array<vec4f>; // the pass before, then the next
+@group(1) @binding(7) var<storage, read_write> fold_val: array<f32>; // delta angle (reangle->follow), then torque (torque->push)
+@group(1) @binding(8) var<storage, read> folds: array<Fold>;
+@group(1) @binding(9) var<storage, read> slips: array<Slip>;
+@group(1) @binding(10) var<storage, read> ends: array<array<End, 2>>; // of every fold
+@group(1) @binding(11) var<storage, read> nodes: array<Node>;
+@group(1) @binding(12) var<storage, read> spokes: array<Spoke>;
+@group(1) @binding(13) var<storage, read> starts: array<u32>; // shares of a vertex
+@group(1) @binding(14) var<storage, read> shares: array<Share>;
+@group(1) @binding(15) var<storage, read> here: array<vec4f>; // ways after the last pass
+@group(1) @binding(16) var<storage, read_write> other: array<vec4f>; // the pass before, then the next
 
-const URGE: u32 = 60u; // status word
 const CALM: f32 = 25.;
 const TAU: f32 = 6.28318530718;
 // Squared sine of a corner that is no corner. Below, rounding decides the area.
 const NO_CORNER: f32 = 1e-10;
+// Floor well above f32 min normal so reciprocals and inverseSqrt stay finite.
+const TINY_SQ: f32 = 1e-30;
+// Sentinel squeeze for a fold with a degenerate triangle.
+const DEGENERATE: f32 = 1e30;
+// Largest f32 strictly representable as u32.
+const MAX_U32_F32: f32 = 4294967040.;
 
-// Neighbours are fetched this many at a time. One by one, a thread would spend its
-// time waiting: for the index, then for what it points to, and again for the next.
-const BATCH: u32 = 6u;
+// Neighbours are fetched in batches to overlap indirect load latency. Because
+// `torque` and `reangle` materialize scalar values per fold, no `End` or `e/p/q`
+// arrays are held live across the batch.
+const BATCH: u32 = 8u;
+
+var<workgroup> wg_urge: atomic<u32>;
 
 struct Turned { angle: f32, squeeze: f32 }
 
@@ -61,16 +84,25 @@ fn angle(f: Fold, a: vec3f, b: vec3f, c: vec3f, d: vec3f, last: f32) -> Turned {
     let ll = dot(l, l);
     let rr = dot(r, r);
     let known = last < 1e8;
-    if ll <= NO_CORNER * ee * dot(p, p) || rr <= NO_CORNER * ee * dot(q, q) { return Turned(select(0., last, known), 1e30); }
-    let turned = atan2(dot(e, cross(l, r)) * inverseSqrt(ee), dot(l, r));
-    let squeeze = ee * max(f.heights.x / ll, f.heights.y / rr);
+    let fallback = Turned(select(0., last, known), DEGENERATE);
+    if !(ee > TINY_SQ)
+        || !(ll > max(NO_CORNER * ee * dot(p, p), TINY_SQ))
+        || !(rr > max(NO_CORNER * ee * dot(q, q), TINY_SQ))
+    {
+        return fallback;
+    }
+    let sy = dot(e * inverseSqrt(ee), cross(l, r));
+    let cx = dot(l, r);
+    if sy == 0. && cx == 0. { return fallback; }
+    let turned = atan2(sy, cx);
+    let squeeze = min(ee * max(f.heights.x / ll, f.heights.y / rr), DEGENERATE);
     return Turned(select(turned, turned + TAU * round((last - turned) / TAU), known), squeeze);
 }
 
 @compute @workgroup_size(64)
 fn measure(@builtin(global_invocation_id) id: vec3u) {
     let j = id.x;
-    if j >= arrayLength(&folds) { return; }
+    if j >= now.folds { return; }
     let f = folds[j];
     var state = states[j];
     // Threads slip where the torque asks for more than the crease angle. Going by
@@ -78,11 +110,11 @@ fn measure(@builtin(global_invocation_id) id: vec3u) {
     // crease only ever takes energy out and never keeps a ripple that nothing
     // presses.
     let slip = slips[j];
-    if slip.rate > 0. {
+    if slip.rate > 0. && j < now.ends {
         let e = ends[j];
-        let torque = dot(e[0].moment, stress[e[0].node].xyz) + dot(e[1].moment, stress[e[1].node].xyz);
-        let past = abs(torque) - slip.most;
-        if past > 0. { state.x += sign(torque) * past * slip.give * (1. - exp(-slip.rate * u.gravity.w)); }
+        let t = dot(e[0].moment, stress[e[0].node].xyz) + dot(e[1].moment, stress[e[1].node].xyz);
+        let past = abs(t) - slip.most;
+        if past > 0. { state.x += sign(t) * past * slip.give * (1. - exp(-slip.rate * u.gravity.w)); }
     }
     let a = origin[f.ids.x].xyz;
     let before = angle(f, a, origin[f.ids.y].xyz, origin[f.ids.z].xyz, origin[f.ids.w].xyz, state.y).angle;
@@ -92,43 +124,147 @@ fn measure(@builtin(global_invocation_id) id: vec3u) {
 }
 
 @compute @workgroup_size(64)
-fn gather(@builtin(global_invocation_id) id: vec3u) {
+fn gather(
+    @builtin(global_invocation_id) id: vec3u,
+    @builtin(local_invocation_index) lid: u32,
+) {
+    // Workgroup memory is not zero-initialized by the pipeline.
+    if lid == 0u { atomicStore(&wg_urge, 0u); }
+    var my_urge = 0u;
     let j = id.x;
-    if j >= arrayLength(&nodes) { return; }
-    let node = nodes[j];
-    flight[node.vertex] = x[node.vertex];
-    var bent = vec3f(0.);
-    var change = vec3f(0.);
-    var squeeze = 1.;
-    var sharp = 0.;
-    for (var begins = node.spokes.x; begins < node.spokes.y; begins += BATCH) {
-      var around: array<Spoke, BATCH>;
-      for (var k = 0u; k < BATCH; k++) { around[k] = spokes[min(begins + k, node.spokes.y - 1u)]; }
-      var turned: array<vec4f, BATCH>;
-      for (var k = 0u; k < BATCH; k++) { turned[k] = turns[around[k].fold]; }
-      for (var k = 0u; k < BATCH; k++) {
-        if begins + k >= node.spokes.y { break; }
-        let s = around[k];
-        let t = turned[k];
-        bent += s.moment * t.x;
-        change += s.moment * t.y;
-        squeeze = max(squeeze, t.z);
-        sharp = max(sharp, abs(t.x));
-      }
+    if j < now.nodes {
+        let node = nodes[j];
+        if node.owner != 0u {
+            flight[node.vertex] = x[node.vertex];
+        }
+        var bent = vec3f(0.);
+        var change = vec3f(0.);
+        var squeeze = 1.;
+        var sharp = 0.;
+        for (var begins = node.spokes.x; begins < node.spokes.y; begins += BATCH) {
+            var m: array<vec3f, BATCH>;
+            var fid: array<u32, BATCH>;
+            for (var k = 0u; k < BATCH; k++) {
+                let s = spokes[min(begins + k, node.spokes.y - 1u)];
+                m[k] = s.moment;
+                fid[k] = s.fold;
+            }
+            var turned: array<vec4f, BATCH>;
+            for (var k = 0u; k < BATCH; k++) { turned[k] = turns[fid[k]]; }
+            for (var k = 0u; k < BATCH; k++) {
+                if begins + k >= node.spokes.y { break; }
+                let t = turned[k];
+                bent += m[k] * t.x;
+                change += m[k] * t.y;
+                squeeze = max(squeeze, t.z);
+                if t.z < DEGENERATE {
+                    sharp = max(sharp, abs(t.x));
+                }
+            }
+        }
+        let harder = node.hardening * dot(bent, bent);
+        let rate = node.damping * u.time.z;
+        // Triangles that lost their height, sharp folds that hardened and strong torques
+        // that turn with their triangles would act faster than the passes can follow.
+        // They get what is stable.
+        let growth = 1. + 3. * harder + rate;
+        var share = 0.;
+        if squeeze < DEGENERATE {
+            let demand = (growth + sharp) * squeeze * node.fastest;
+            if demand > 0. {
+                share = min(1., now.room / max(demand, TINY_SQ));
+            } else if demand == 0. {
+                share = 1.;
+            }
+            if sharp > 0. && node.fastest > 0. && now.usual > 0. {
+                // A non-interpenetrating hinge turns at most half a turn (pi);
+                // multi-turn unwrapped angles are already softened by `share`
+                // above and must not inflate the whole frame's substep count.
+                let turn = min(sharp, 0.5 * TAU);
+                let ask = ceil(turn * sqrt(min(node.fastest / CALM, now.usual)));
+                if ask > 0. {
+                    my_urge = u32(min(ask, MAX_U32_F32));
+                }
+            }
+        }
+        bent *= 1. + harder;
+        stress[j] = vec4f(share * bent, 0.);
+        let moment = share * (bent + rate * change);
+        first[j] = vec4f(moment, share * growth);
+        moments[j] = vec4f(moment, 0.);
     }
-    let harder = node.hardening * dot(bent, bent);
-    let rate = node.damping * u.time.z;
-    // Triangles that lost their height, sharp folds that hardened and strong torques
-    // that turn with their triangles would act faster than the passes can follow.
-    // They get what is stable.
-    let growth = 1. + 3. * harder + rate;
-    let share = min(1., now.room / max((growth + sharp) * squeeze * node.fastest, 1e-30));
-    atomicMax(&status[URGE], u32(ceil(sharp * sqrt(min(node.fastest / CALM, now.usual)))));
-    bent *= 1. + harder;
-    stress[j] = vec4f(share * bent, 0.);
-    let moment = share * (bent + rate * change);
-    first[j] = vec4f(moment, share * growth);
-    moments[j] = vec4f(moment, 0.);
+    workgroupBarrier();
+    if my_urge > 0u { atomicMax(&wg_urge, my_urge); }
+    workgroupBarrier();
+    if lid == 0u {
+        let best = atomicLoad(&wg_urge);
+        if best > 0u { atomicMax(&status[STATUS_BEND_URGE], best); }
+    }
+}
+
+fn way(i: u32) -> vec3f { return here[i].xyz; }
+
+@compute @workgroup_size(64)
+fn reangle(@builtin(global_invocation_id) id: vec3u) {
+    let j = id.x;
+    if j >= now.folds { return; }
+    let ids = folds[j].ids;
+    let a = flight[ids.x].xyz;
+    let own = way(ids.x);
+    let e = flight[ids.y].xyz - a + (way(ids.y) - own);
+    let p = flight[ids.z].xyz - a + (way(ids.z) - own);
+    let q = flight[ids.w].xyz - a + (way(ids.w) - own);
+    let l = cross(e, p);
+    let r = cross(q, e);
+    let ee = dot(e, e);
+    let ll = dot(l, l);
+    let rr = dot(r, r);
+    var delta = 0.;
+    if (ee > TINY_SQ)
+        && (ll > max(NO_CORNER * ee * dot(p, p), TINY_SQ))
+        && (rr > max(NO_CORNER * ee * dot(q, q), TINY_SQ))
+    {
+        let sy = dot(e * inverseSqrt(ee), cross(l, r));
+        let cx = dot(l, r);
+        if sy != 0. || cx != 0. {
+            let turned = atan2(sy, cx) - turns[j].w;
+            delta = turned - TAU * round(turned / TAU);
+        }
+    }
+    fold_val[j] = delta;
+}
+
+@compute @workgroup_size(64)
+fn follow(@builtin(global_invocation_id) id: vec3u) {
+    let j = id.x;
+    if j >= now.nodes { return; }
+    let node = nodes[j];
+    var more = vec3f(0.);
+    for (var begins = node.spokes.x; begins < node.spokes.y; begins += BATCH) {
+        var m: array<vec3f, BATCH>;
+        var fid: array<u32, BATCH>;
+        for (var k = 0u; k < BATCH; k++) {
+            let s = spokes[min(begins + k, node.spokes.y - 1u)];
+            m[k] = s.moment;
+            fid[k] = s.fold;
+        }
+        var d: array<f32, BATCH>;
+        for (var k = 0u; k < BATCH; k++) { d[k] = fold_val[fid[k]]; }
+        for (var k = 0u; k < BATCH; k++) {
+            if begins + k >= node.spokes.y { break; }
+            more += m[k] * d[k];
+        }
+    }
+    let start = first[j];
+    moments[j] = vec4f(start.xyz + start.w * more, 0.);
+}
+
+@compute @workgroup_size(64)
+fn torque(@builtin(global_invocation_id) id: vec3u) {
+    let j = id.x;
+    if j >= now.ends || j >= now.folds { return; }
+    let e = ends[j];
+    fold_val[j] = dot(e[0].moment, moments[e[0].node].xyz) + dot(e[1].moment, moments[e[1].node].xyz);
 }
 
 // Two sides of a triangle from a corner, and what turns heights into angles.
@@ -137,47 +273,13 @@ struct Shape { normal: vec3f, along: f32, across: f32, both: f32, least: f32 }
 fn shape(p: vec3f, q: vec3f) -> Shape {
     let n = cross(p, q);
     let nn = dot(n, n);
-    if nn <= NO_CORNER * dot(p, p) * dot(q, q) { return Shape(); }
-    let least = inverseSqrt(nn);
-    return Shape(n * least, length(p), length(q), dot(p, q), least);
-}
-
-fn way(i: u32) -> vec3f { return here[i].xyz; }
-
-@compute @workgroup_size(64)
-fn follow(@builtin(global_invocation_id) id: vec3u) {
-    let j = id.x;
-    if j >= arrayLength(&nodes) { return; }
-    let node = nodes[j];
-    let a = flight[node.vertex].xyz;
-    let own = way(node.vertex);
-    var more = vec3f(0.);
-    for (var begins = node.spokes.x; begins < node.spokes.y; begins += BATCH) {
-        var around: array<Spoke, BATCH>;
-        for (var k = 0u; k < BATCH; k++) { around[k] = spokes[min(begins + k, node.spokes.y - 1u)]; }
-        var e: array<vec3f, BATCH>;
-        var p: array<vec3f, BATCH>;
-        var q: array<vec3f, BATCH>;
-        var before: array<f32, BATCH>;
-        for (var k = 0u; k < BATCH; k++) {
-            let s = around[k];
-            e[k] = flight[s.along].xyz - a + (way(s.along) - own);
-            p[k] = flight[s.left].xyz - a + (way(s.left) - own);
-            q[k] = flight[s.right].xyz - a + (way(s.right) - own);
-            before[k] = turns[s.fold].w;
-        }
-        for (var k = 0u; k < BATCH; k++) {
-            if begins + k >= node.spokes.y { break; }
-            let l = cross(e[k], p[k]);
-            let r = cross(q[k], e[k]);
-            let ee = dot(e[k], e[k]);
-            if dot(l, l) <= NO_CORNER * ee * dot(p[k], p[k]) || dot(r, r) <= NO_CORNER * ee * dot(q[k], q[k]) { continue; }
-            let turned = atan2(dot(e[k], cross(l, r)) * inverseSqrt(ee), dot(l, r)) - before[k];
-            more += around[k].moment * (turned - TAU * round(turned / TAU));
-        }
+    let pp = dot(p, p);
+    let qq = dot(q, q);
+    if !(pp > TINY_SQ) || !(qq > TINY_SQ) || !(nn > max(NO_CORNER * pp * qq, TINY_SQ)) {
+        return Shape();
     }
-    let start = first[j];
-    moments[j] = vec4f(start.xyz + start.w * more, 0.);
+    let least = inverseSqrt(nn);
+    return Shape(n * least, sqrt(pp), sqrt(qq), dot(p, q), least);
 }
 
 @compute @workgroup_size(64)
@@ -188,7 +290,9 @@ fn push(@builtin(global_invocation_id) id: vec3u) {
     // with every pass.
     var next = vec3f(0.);
     let p = flight[i];
-    if p.w > 0. {
+    let count = min(now.ends, now.folds);
+    if p.w > 0. && count > 0u {
+        let last_end = count - 1u;
         let begin = (now.flags & 1u) != 0u;
         let last = select(way(i), vec3f(0.), begin);
         var force = vec3f(0.);
@@ -196,9 +300,9 @@ fn push(@builtin(global_invocation_id) id: vec3u) {
         for (var begins = starts[i]; begins < end; begins += BATCH) {
             var around: array<Share, BATCH>;
             for (var k = 0u; k < BATCH; k++) { around[k] = shares[min(begins + k, end - 1u)]; }
-            var bent: array<array<End, 2>, 3 * BATCH>;
             var b: array<vec3f, BATCH>;
             var d: array<vec3f, BATCH>;
+            var tq: array<vec3f, BATCH>;
             for (var k = 0u; k < BATCH; k++) {
                 let c = around[k];
                 b[k] = flight[c.ids[0]].xyz - p.xyz;
@@ -207,24 +311,19 @@ fn push(@builtin(global_invocation_id) id: vec3u) {
                     b[k] += way(c.ids[0]) - last;
                     d[k] += way(c.ids[1]) - last;
                 }
-                for (var m = 0u; m < 3u; m++) { bent[3u * k + m] = ends[min(c.folds[m] & 0x7fffffffu, arrayLength(&ends) - 1u)]; }
-            }
-            var torque: array<vec3f, BATCH>;
-            for (var k = 0u; k < BATCH; k++) {
                 for (var m = 0u; m < 3u; m++) {
-                    let fold = around[k].folds[m];
-                    let e = bent[3u * k + m];
-                    let t = dot(e[0].moment, moments[e[0].node].xyz) + dot(e[1].moment, moments[e[1].node].xyz);
-                    torque[k][m] = select(select(t, -t, (fold >> 31u) == 1u), 0., fold == 0xffffffffu);
+                    let fold = c.folds[m];
+                    let t = fold_val[min(fold & 0x7fffffffu, last_end)];
+                    tq[k][m] = select(select(t, -t, (fold >> 31u) == 1u), 0., fold == 0xffffffffu);
                 }
             }
             for (var k = 0u; k < BATCH; k++) {
                 if begins + k >= end { break; }
                 let s = shape(b[k], d[k]);
                 if s.least == 0. { continue; }
-                force += s.normal * s.least * (length(d[k] - b[k]) * torque[k].z
-                    - (s.along - s.both / s.along) * torque[k].x
-                    - (s.across - s.both / s.across) * torque[k].y);
+                force += s.normal * s.least * (length(d[k] - b[k]) * tq[k].z
+                    - (s.along - s.both / s.along) * tq[k].x
+                    - (s.across - s.both / s.across) * tq[k].y);
             }
         }
         next = now.step * p.w * force;
@@ -234,6 +333,9 @@ fn push(@builtin(global_invocation_id) id: vec3u) {
             next += last + now.carry * (last - before);
         }
     }
-    other[i] = vec4f(next, 0.);
-    if (now.flags & 2u) != 0u { shift(i, p, now.part * next); }
+    if (now.flags & 2u) != 0u {
+        if p.w > 0. { shift(i, p, now.part * next); }
+    } else {
+        other[i] = vec4f(next, 0.);
+    }
 }

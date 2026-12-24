@@ -12,7 +12,7 @@ use super::Frame;
 use super::assembly::Assembly;
 use super::gpu::ComputePass;
 use super::gpu::{self, Access};
-use super::sim::{Core, Stage, Tick, V};
+use super::sim::{Core, STATUS_BEND_URGE, Stage, Tick, V};
 use crate::Result;
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
@@ -29,8 +29,6 @@ const ROOM: f64 = 1.05;
 /// Share of the cloth whose folds may be too fast for the passes. Such folds,
 /// between slivers, stay stable but bend softer.
 const FAST: f64 = 0.001;
-/// Status word with the substeps per second that sharp folds ask for.
-const URGE: usize = 60;
 /// Stiffness of a fold over the inertia of a substep, for a turn of one radian from
 /// edge to edge, up to which the stages after this one can hold it. Beyond, every
 /// substep opens it and the threads throw it back.
@@ -70,7 +68,9 @@ struct Node {
     damping: f32,
     /// Bound of the fastest motion it takes part in, 1/s².
     fastest: f32,
-    pad: [u32; 2],
+    /// 1 on the single node that copies `x[vertex]` into `flight[vertex]`.
+    owner: u32,
+    pad: u32,
 }
 
 /// Moment of the node at one end of a fold per radian.
@@ -87,11 +87,6 @@ struct End {
 struct Spoke {
     moment: [f32; 3],
     fold: u32,
-    /// Other end of the edge, and the corners left and right of the way there.
-    along: u32,
-    left: u32,
-    right: u32,
-    pad: u32,
 }
 
 /// Triangle at a vertex: its next two corners, and the folds over the edges to
@@ -117,7 +112,11 @@ struct Pass {
     part: f32,
     /// Fastest rate that is no sliver's, 1/s² over `CALM`.
     usual: f32,
-    pad: [u32; 2],
+    /// Explicit element counts so empty or padded buffers are never indexed OOB.
+    folds: u32,
+    nodes: u32,
+    ends: u32,
+    pad: [u32; 3],
 }
 
 /// Passes over one substep, for a decay rate up to `reach` / substep², and the share
@@ -151,8 +150,14 @@ struct Speed {
 
 /// Largest rate, when the slivers are left out.
 fn largest(speeds: &[Speed], rate: impl Fn(&Speed) -> f64) -> f64 {
-    let total: f64 = speeds.iter().map(|s| s.area).sum();
-    let mut order: Vec<(f64, f64)> = speeds.iter().map(|s| (rate(s), s.area)).collect();
+    let mut order: Vec<(f64, f64)> = speeds
+        .iter()
+        .filter_map(|s| {
+            let r = rate(s);
+            (r.is_finite() && s.area > 0.).then_some((r, s.area))
+        })
+        .collect();
+    let total: f64 = order.iter().map(|(_, area)| *area).sum();
     order.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
     let mut left = FAST * total;
     let need = order.iter().find(|(_, area)| {
@@ -222,12 +227,20 @@ impl Net {
                 let at = |j: usize| cloth.corners[t][(k + j) % 3];
                 let e = at(1) - at(0);
                 let c = at(2) - at(0);
-                let foot = e.dot(c) / e.length_squared();
-                let foot = if ahead.is_some() { foot } else { 1. - foot };
-                (e.perp_dot(c).abs() / e.length(), foot, e.length())
+                let ee = e.length_squared();
+                if ee > 0. {
+                    let long = ee.sqrt();
+                    let foot = e.dot(c) / ee;
+                    let foot = if ahead.is_some() { foot } else { 1. - foot };
+                    (e.perp_dot(c).abs() / long, foot, long)
+                } else {
+                    (0., 0., 0.)
+                }
             });
             let [(p, f, long), (q, g, _)] = sides;
-            slopes.push([(1. - f) / p + (1. - g) / q, f / p + g / q, -1. / p, -1. / q]);
+            let ip = if p > 0. { 1. / p } else { 0. };
+            let iq = if q > 0. { 1. / q } else { 0. };
+            slopes.push([(1. - f) * ip + (1. - g) * iq, f * ip + g * iq, -ip, -iq]);
             areas.push(long * (p + q) / 6.);
             let heights = [p * p, q * q];
             folds.push(Fold {
@@ -293,7 +306,7 @@ impl Net {
             let own = rest.partition_point(|k| k.vertex as usize == v);
             let (own, others) = rest.split_at(own);
             rest = others;
-            for node in own {
+            for (idx, node) in own.iter().enumerate() {
                 let id = net.nodes.len() as u32;
                 let first = net.spokes.len() as u32;
                 let start = net.weights.len();
@@ -306,15 +319,9 @@ impl Net {
                     let end = usize::from(ids[0] as usize != v);
                     let moment = s.moment.to_array();
                     net.ends[fold][end] = End { moment, node: id };
-                    // Seen from its other end, left and right of a fold change places.
-                    let [left, right] = [ids[2 + end], ids[3 - end]];
                     net.spokes.push(Spoke {
                         moment,
                         fold: s.hinge,
-                        along: ids[1 - end],
-                        left,
-                        right,
-                        pad: 0,
                     });
                     for (i, slope) in ids.into_iter().zip(slopes[fold]) {
                         let weight = s.moment * slope;
@@ -331,7 +338,8 @@ impl Net {
                     hardening: node.hardening,
                     damping: node.damping,
                     fastest: 0.,
-                    pad: [0; 2],
+                    owner: u32::from(idx == 0),
+                    pad: 0,
                 });
                 net.speeds.push(Speed {
                     elastic: 0.,
@@ -344,6 +352,7 @@ impl Net {
                 net.first_weight.push(net.weights.len());
                 net.nodes.push(Node {
                     vertex: v as u32,
+                    owner: 1,
                     ..Node::zeroed()
                 });
                 net.speeds.push(Speed {
@@ -415,7 +424,9 @@ const UNKNOWN: f32 = 1e9;
 pub(crate) struct Bending {
     measure: wgpu::ComputePipeline,
     gather: wgpu::ComputePipeline,
+    reangle: wgpu::ComputePipeline,
     follow: wgpu::ComputePipeline,
+    torque: wgpu::ComputePipeline,
     push: wgpu::ComputePipeline,
     layout: wgpu::BindGroupLayout,
     /// Bindings from 1 on, without the moves at the end.
@@ -438,6 +449,7 @@ pub(crate) struct Bending {
     binds: Option<[wgpu::BindGroup; 2]>,
     folds: usize,
     nodes: usize,
+    ends: usize,
 }
 
 impl Bending {
@@ -446,20 +458,22 @@ impl Bending {
         let net = Net::new(cloth);
         let stiff = net.speeds.iter().any(|s| s.elastic > 0.);
         let states: Vec<[f32; 2]> = cloth.hinges.iter().map(|h| [h.angle, UNKNOWN]).collect();
-        let mut access = vec![Access::Read; 16];
+        let mut access = vec![Access::Read; 17];
         access[0] = Access::Uniform;
-        access[1..=6].fill(Access::Write);
-        access[15] = Access::Write;
+        access[1..=7].fill(Access::Write);
+        access[16] = Access::Write;
         let layout = gpu::layout(ctx, "cloth bending", &access, true);
         let module = gpu::shader(ctx, "cloth bending", include_str!("bend.wgsl"));
         let kernel = |entry| gpu::kernel(ctx, &module, entry, &core.layout, Some(&layout));
         let states = gpu::upload(ctx, "cloth fold angles", &states)?;
-        let (folds, nodes) = (net.folds.len(), net.nodes.len());
+        let (folds, nodes, ends) = (net.folds.len(), net.nodes.len(), net.ends.len());
         let blank = |label, len| gpu::storage::<V>(ctx, label, len, Usage::empty());
         Ok(Self {
             measure: kernel("measure"),
             gather: kernel("gather"),
+            reangle: kernel("reangle"),
             follow: kernel("follow"),
+            torque: kernel("torque"),
             push: kernel("push"),
             buffers: vec![
                 states.clone(),
@@ -468,6 +482,7 @@ impl Bending {
                 blank("cloth first moments", nodes)?,
                 blank("cloth moments", nodes)?,
                 blank("cloth free flight", core.vertices)?,
+                gpu::storage::<f32>(ctx, "cloth fold scalar", folds, Usage::empty())?,
                 gpu::upload(ctx, "cloth folds", &net.folds)?,
                 gpu::upload(ctx, "cloth creases", &net.slips)?,
                 gpu::upload(ctx, "cloth ends of folds", &net.ends)?,
@@ -493,6 +508,7 @@ impl Bending {
             binds: None,
             folds: if stiff { folds } else { 0 },
             nodes,
+            ends: if stiff { ends } else { 0 },
         })
     }
 
@@ -514,7 +530,10 @@ impl Bending {
                     | u32::from(k == 1) << 2,
                 part: part as f32,
                 usual: (self.usual / CALM) as f32,
-                pad: [0; 2],
+                folds: self.folds as u32,
+                nodes: self.nodes as u32,
+                ends: self.ends as u32,
+                pad: [0; 3],
             };
             slot[..size_of::<Pass>()].copy_from_slice(bytemuck::bytes_of(&pass));
         }
@@ -568,16 +587,20 @@ impl Stage for Bending {
                 core.dispatch(pass, self.folds, 64);
                 pass.set_pipeline(&self.gather);
             } else {
+                pass.set_pipeline(&self.reangle);
+                core.dispatch(pass, self.folds, 64);
                 pass.set_pipeline(&self.follow);
             }
             core.dispatch(pass, self.nodes, 64);
+            pass.set_pipeline(&self.torque);
+            core.dispatch(pass, self.ends, 64);
             pass.set_pipeline(&self.push);
             core.dispatch(pass, core.vertices, 64);
         }
     }
 
     fn done(&mut self, status: &[u32]) {
-        self.urge = status[URGE] as f32;
+        self.urge = status[STATUS_BEND_URGE] as f32;
     }
 
     fn substeps(&self, seconds: f32) -> u32 {
@@ -966,20 +989,22 @@ mod tests {
                     let own: Vec<_> = net.spokes[first..end]
                         .iter()
                         .flat_map(|s| {
-                            let at = |i: u32| shape[i as usize] - shape[v];
-                            let [e, p, q] = [at(s.along), at(s.left), at(s.right)];
-                            let [l, r] = [e.cross(p), q.cross(e)].map(|n| n.normalize());
                             let h = &cloth.hinges[s.fold as usize];
-                            let swap = h.ids[0] as usize != v;
+                            let end = usize::from(h.ids[0] as usize != v);
+                            let (along, left, right) =
+                                (h.ids[1 - end], h.ids[2 + end], h.ids[3 - end]);
+                            let at = |i: u32| shape[i as usize] - shape[v];
+                            let [e, p, q] = [at(along), at(left), at(right)];
+                            let [l, r] = [e.cross(p), q.cross(e)].map(|n| n.normalize());
                             let sides = [0, 1].map(|side| {
-                                let t = h.triangles[side ^ usize::from(swap)] as usize;
+                                let t = h.triangles[side ^ end] as usize;
                                 let rest = |id: u32| {
                                     let k = cloth.triangles[t].iter().position(|&i| i == id);
                                     cloth.corners[t][k.unwrap()]
                                 };
                                 let a = rest(v as u32);
-                                let e = rest(s.along) - a;
-                                let c = rest([s.left, s.right][side]) - a;
+                                let e = rest(along) - a;
+                                let c = rest([left, right][side]) - a;
                                 (
                                     e.length() / e.perp_dot(c).abs(),
                                     e.dot(c) / e.length_squared(),
@@ -989,9 +1014,9 @@ mod tests {
                             let [(a, f), (b, g)] = sides;
                             [
                                 (v, m, l * a * (1. - f) + r * b * (1. - g)),
-                                (s.along as usize, m, l * a * f + r * b * g),
-                                (s.left as usize, m, -l * a),
-                                (s.right as usize, m, -r * b),
+                                (along as usize, m, l * a * f + r * b * g),
+                                (left as usize, m, -l * a),
+                                (right as usize, m, -r * b),
                             ]
                         })
                         .collect();
@@ -1146,5 +1171,65 @@ mod tests {
         assert!((80. ..120.).contains(&of("cotton_poplin")));
         assert!((125. ..160.).contains(&of("wool_suiting")));
         assert!(of("linen") + 10. < of("cotton_poplin"));
+    }
+
+    #[test]
+    fn pinch_vertex_has_one_flight_owner_and_stays_finite() {
+        // Two separate folded triangle pairs meeting only at vertex 0.
+        let points = vec![
+            [0., 0., 0.],
+            [0.01, 0., 0.],
+            [0.005, 0.008, 0.002],
+            [0.005, -0.008, 0.002],
+            [-0.01, 0., 0.],
+            [-0.005, -0.008, 0.002],
+            [-0.005, 0.008, 0.002],
+        ];
+        let faces = vec![[0, 1, 2], [1, 0, 3], [0, 4, 5], [4, 0, 6]];
+        let mut g = Garment::new("bowtie", points, faces, cotton());
+        g.folds = RestFold::Flat;
+        let cloth = Assembly::new(std::slice::from_ref(&g)).unwrap();
+        let net = Net::new(&cloth);
+        let mut counts = vec![0u32; cloth.positions.len()];
+        let mut owners = vec![0u32; cloth.positions.len()];
+        for node in &net.nodes {
+            counts[node.vertex as usize] += 1;
+            owners[node.vertex as usize] += node.owner;
+        }
+        assert!(
+            counts[0] >= 2,
+            "expected multiple nodes at pinch vertex: {counts:?}"
+        );
+        assert!(
+            owners.iter().all(|&o| o == 1),
+            "each vertex needs one owner: {owners:?}"
+        );
+        if !gpu() {
+            return;
+        }
+        let mut sim = bending_only(floating(24., 10), &g);
+        let out = sim.advance(&Frame::default()).unwrap();
+        assert!(out.iter().flatten().all(|x| x.is_finite()));
+    }
+
+    #[test]
+    fn single_triangle_without_folds_and_status_word_isolation() {
+        if !gpu() {
+            return;
+        }
+        let points = vec![[0., 0., 0.], [0.01, 0., 0.], [0., 0.01, 0.]];
+        let g = Garment::new("one", points, vec![[0, 1, 2]], cotton());
+        let mut sim = bending_only(floating(24., 4), &g);
+        let out = sim.advance(&Frame::default()).unwrap();
+        assert!(out.iter().flatten().all(|x| x.is_finite()));
+
+        // `done` must read STATUS_BEND_URGE and ignore STATUS_CLOSE.
+        let cloth = Assembly::new(std::slice::from_ref(&g)).unwrap();
+        let mut bending = Bending::new(sim.core(), &cloth).unwrap();
+        let mut status = [0u32; super::super::sim::STATUS_WORDS];
+        status[super::super::sim::STATUS_CLOSE] = 50_000;
+        status[STATUS_BEND_URGE] = 240;
+        bending.done(&status);
+        assert_eq!(bending.substeps(1. / 24.), 10);
     }
 }
