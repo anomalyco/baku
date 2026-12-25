@@ -1,0 +1,24 @@
+[package]
+name = "ba-host-bridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+description = "Unified shared libba_ffi cdylib exporting ba-ffi plus the zero-JSON C ABI bridge for pure-Blood ba and ba-daemon"
+
+[lib]
+name = "ba_host_ffi"
+crate-type = ["cdylib"]
+
+[features]
+default = ["farm"]
+farm = ["ba-cli/farm", "ba-daemon/farm"]
+
+[dependencies]
+ba-ffi = { path = "../ba-ffi" }
+ba-cli = { path = "../ba-cli", default-features = false }
+ba-daemon = { path = "../ba-daemon", default-features = false }
+ba-supervisor = { path = "../ba-supervisor" }
+ba-ext = { path = "../ba-ext" }
+blake3.workspace = true

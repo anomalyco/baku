@@ -1,0 +1,179 @@
+namespace ba_daemon
+
+// Connection preface detection and BKU1/BKU2/legacy client dispatch for the
+// pure-Blood ba-daemon host.
+//
+// Ownership contract: handle_client ALWAYS owns `fd` and either closes it via
+// Dsock.close_fd(fd) or transfers ownership to one of:
+//   - ba_bridge.Bridge.daemon_bku1_stream_fd
+//   - ba_bridge.Bridge.daemon_serve_bku2_fd
+//   - ba_bridge.Bridge.daemon_serve_legacy_fd
+// Those bridge functions take ownership of `fd` ONLY when they return 0.
+
+pub const CLIENT_IO_TIMEOUT_MS: i32 = 30000
+
+fn send_bku1_error_and_close(fd: i32, id: u32, msg: str) -> i32 needs { Dsock } {
+    let frame = encode_bku1_error(id, msg)
+    let _ = Dsock.write_all(fd, frame, CLIENT_IO_TIMEOUT_MS)
+    Dsock.close_fd(fd)
+    0
+}
+
+fn handoff_bku2(handle: u64, fd: i32) -> i32 needs { ba_bridge.Bridge, Dsock } {
+    if Dsock.set_blocking(fd, 1) != 0 {
+        Dsock.close_fd(fd)
+        return -1
+    }
+    let rc = ba_bridge.Bridge.daemon_serve_bku2_fd(handle, fd)
+    if rc != 0 {
+        Dsock.close_fd(fd)
+        return -1
+    }
+    0
+}
+
+fn handoff_legacy(handle: u64, fd: i32, preface: [u8]) -> i32 needs { ba_bridge.Bridge, Dsock } {
+    if Dsock.set_blocking(fd, 1) != 0 {
+        Dsock.close_fd(fd)
+        return -1
+    }
+    let rc = ba_bridge.Bridge.daemon_serve_legacy_fd(handle, fd, preface)
+    if rc != 0 {
+        Dsock.close_fd(fd)
+        return -1
+    }
+    0
+}
+
+fn handle_bku1(handle: u64, fd: i32, token: str, session_id: str) -> i32 needs { ba_bridge.Bridge, Dsock } {
+    let env_buf = Vec.filled(BKU1_ENVELOPE_LEN, 0u8)
+    let n = Dsock.read_exact(fd, mut env_buf, BKU1_ENVELOPE_LEN, CLIENT_IO_TIMEOUT_MS)
+    if n != BKU1_ENVELOPE_LEN.to_i64() {
+        if n == 0 || n == -2 {
+            // Matches server.rs:binary_session where out.binary starts at Some(0).
+            let _ = send_bku1_error_and_close(fd, 0, BKU1_ERR_UNEXPECTED_EOF)
+            return -1
+        }
+        Dsock.close_fd(fd)
+        return -1
+    }
+
+    let .Ok(hdr) = try decode_bku1_header(env_buf) else {
+        return send_bku1_error_and_close(fd, 0, BKU1_ERR_INVALID_FRAME)
+    }
+
+    let body_len = hdr.body_bytes.to_u64()
+    let body = if body_len > 0 { Vec.filled(body_len, 0u8) } else { Vec.new<u8>() }
+    if body_len > 0 {
+        let bn = Dsock.read_exact(fd, mut body, body_len, CLIENT_IO_TIMEOUT_MS)
+        if bn != body_len.to_i64() {
+            if bn == 0 || bn == -2 {
+                let _ = send_bku1_error_and_close(fd, 0, BKU1_ERR_UNEXPECTED_EOF)
+                return -1
+            }
+            Dsock.close_fd(fd)
+            return -1
+        }
+    }
+
+    let .Ok(prefix) = try parse_bku1_prefix(hdr.flags, body) else {
+        return send_bku1_error_and_close(fd, 0, BKU1_ERR_INVALID_FRAME)
+    }
+
+    if !check_bku1_auth(token, prefix) {
+        return send_bku1_error_and_close(fd, hdr.id, BKU1_ERR_AUTH)
+    }
+
+    let kind = classify_opcode(hdr.op)
+    if kind == .Unknown {
+        return send_bku1_error_and_close(fd, hdr.id, BKU1_ERR_INVALID_FRAME)
+    }
+
+    let body_view = body.view_of()
+    let payload = body_view[prefix.payload_offset .. body_view.len]
+
+    if !session_id.is_empty() && op_has_session(hdr.op) {
+        let .Ok(req_session) = try peek_bku1_session(payload) else {
+            return send_bku1_error_and_close(fd, hdr.id, BKU1_ERR_INVALID_FRAME)
+        }
+        if req_session != session_id {
+            return send_bku1_error_and_close(fd, hdr.id, BKU1_ERR_INVALID_INPUT)
+        }
+    }
+
+    if kind == .Stream {
+        if Dsock.set_blocking(fd, 1) != 0 {
+            Dsock.close_fd(fd)
+            return -1
+        }
+        let rc = ba_bridge.Bridge.daemon_bku1_stream_fd(handle, fd, hdr.op, hdr.id, payload)
+        if rc != 0 {
+            let err = ba_bridge.take_err_str()
+            let msg = if err.is_empty() { BKU1_ERR_SESSION_DEFAULT } else { err }
+            let _ = send_bku1_error_and_close(fd, hdr.id, msg)
+            return -1
+        }
+        return 0
+    }
+
+    let rc = ba_bridge.Bridge.daemon_bku1_dispatch(handle, hdr.op, hdr.id, payload)
+    if rc != 0 {
+        let err = ba_bridge.take_err_str()
+        let msg = if err.is_empty() { BKU1_ERR_SESSION_DEFAULT } else { err }
+        return send_bku1_error_and_close(fd, hdr.id, msg)
+    }
+
+    let reply = ba_bridge.take_out_bytes()
+    if reply.len() > 0 {
+        let wn = Dsock.write_all(fd, reply, CLIENT_IO_TIMEOUT_MS)
+        Dsock.close_fd(fd)
+        if wn != reply.len().to_i64() {
+            return -1
+        }
+        return 0
+    }
+    Dsock.close_fd(fd)
+    0
+}
+
+/// Detect the client connection preface and serve or hand off `fd`.
+/// Always takes ownership of `fd`.
+pub fn handle_client(handle: u64, fd: i32, token: str, session_id: str) -> i32 needs { ba_bridge.Bridge, Dsock } {
+    let first = Vec.filled(BKU1_PREFACE_LEN, 0u8)
+    let n = Dsock.read_exact(fd, mut first, BKU1_PREFACE_LEN, CLIENT_IO_TIMEOUT_MS)
+    if n == 0 {
+        Dsock.close_fd(fd)
+        return 0
+    }
+    if n != BKU1_PREFACE_LEN.to_i64() {
+        Dsock.close_fd(fd)
+        return -1
+    }
+
+    match classify_preface4(first) {
+        .Bku1 => handle_bku1(handle, fd, token, session_id)
+        .Bku2 => handoff_bku2(handle, fd)
+        .NeedBakuVersion => {
+            let ver = Vec.filled(1, 0u8)
+            let vn = Dsock.read_exact(fd, mut ver, 1, CLIENT_IO_TIMEOUT_MS)
+            if vn != 1 {
+                Dsock.close_fd(fd)
+                return -1
+            }
+            if classify_baku_version(ver[0]) == .Bku1 {
+                return handle_bku1(handle, fd, token, session_id)
+            }
+            // binary::detect rejects "BAKU" + version != 1 as InvalidData,
+            // which server.rs answers with a legacy PARSE_ERROR frame.
+            // Forward all 5 bytes to the legacy handler so it emits that
+            // rejection without constructing JSON in Blood.
+            let preface5: Vec<u8> = [first[0], first[1], first[2], first[3], ver[0]]
+            handoff_legacy(handle, fd, preface5)
+        }
+        .Legacy => handoff_legacy(handle, fd, first)
+        .Invalid => {
+            Dsock.close_fd(fd)
+            -1
+        }
+    }
+}

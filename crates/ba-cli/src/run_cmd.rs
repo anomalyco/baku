@@ -13,34 +13,65 @@ use std::{
     time::Instant,
 };
 
-struct Opts {
-    script: String,
-    blood: bool,
-    inputs: Vec<PathBuf>,
-    root: Option<PathBuf>,
-    script_args: Vec<(String, String)>,
-    render: Option<PathBuf>,
-    preview: bool,
-    views: Option<String>,
-    rulers: bool,
-    at_frame: Option<u32>,
-    targets: Vec<String>,
-    steps: u32,
-    columns: u32,
-    size: Option<(u32, u32)>,
-    spp: Option<u32>,
-    device: String,
-    denoise: bool,
-    out_glb: Option<PathBuf>,
-    save_blend: Option<PathBuf>,
-    frames: Option<u32>,
-    frame_size: Option<(u32, u32)>,
-    frame_spp: Option<u32>,
-    out_dir: Option<PathBuf>,
-    qa: bool,
+pub(crate) struct Opts {
+    pub(crate) script: String,
+    pub(crate) blood: bool,
+    pub(crate) inputs: Vec<PathBuf>,
+    pub(crate) root: Option<PathBuf>,
+    pub(crate) script_args: Vec<(String, String)>,
+    pub(crate) render: Option<PathBuf>,
+    pub(crate) preview: bool,
+    pub(crate) views: Option<String>,
+    pub(crate) rulers: bool,
+    pub(crate) at_frame: Option<u32>,
+    pub(crate) targets: Vec<String>,
+    pub(crate) steps: u32,
+    pub(crate) columns: u32,
+    pub(crate) size: Option<(u32, u32)>,
+    pub(crate) spp: Option<u32>,
+    pub(crate) device: String,
+    pub(crate) denoise: bool,
+    pub(crate) out_glb: Option<PathBuf>,
+    pub(crate) save_blend: Option<PathBuf>,
+    pub(crate) frames: Option<u32>,
+    pub(crate) frame_size: Option<(u32, u32)>,
+    pub(crate) frame_spp: Option<u32>,
+    pub(crate) out_dir: Option<PathBuf>,
+    pub(crate) qa: bool,
 }
 
-fn parse_size(s: &str) -> Result<(u32, u32)> {
+impl Default for Opts {
+    fn default() -> Self {
+        Self {
+            script: String::new(),
+            blood: false,
+            inputs: Vec::new(),
+            root: None,
+            script_args: Vec::new(),
+            render: None,
+            preview: false,
+            views: None,
+            rulers: false,
+            at_frame: None,
+            targets: Vec::new(),
+            steps: 12,
+            columns: 0,
+            size: None,
+            spp: None,
+            device: "CPU".into(),
+            denoise: true,
+            out_glb: None,
+            save_blend: None,
+            frames: None,
+            frame_size: None,
+            frame_spp: None,
+            out_dir: None,
+            qa: true,
+        }
+    }
+}
+
+pub(crate) fn parse_size(s: &str) -> Result<(u32, u32)> {
     let (w, h) = s
         .split_once('x')
         .or_else(|| s.split_once('X'))
@@ -51,14 +82,14 @@ fn parse_size(s: &str) -> Result<(u32, u32)> {
     Ok((w, h))
 }
 
-fn parse_frame_arg(s: &str) -> Result<u32> {
+pub(crate) fn parse_frame_arg(s: &str) -> Result<u32> {
     let digits = s.strip_prefix('f').or_else(|| s.strip_prefix('F')).unwrap_or(s);
     digits
         .parse::<u32>()
         .context("error[BA404]: --at/--frame expects a non-negative frame integer (e.g. 6 or f6)")
 }
 
-fn parse_script_kv(raw: &str) -> Result<(String, String)> {
+pub(crate) fn parse_script_kv(raw: &str) -> Result<(String, String)> {
     let (k, v) = raw
         .split_once('=')
         .with_context(|| format!("error[BA404]: expected key=value argument, got '{raw}'"))?;
@@ -283,6 +314,27 @@ fn exec_blood(globals: &Globals, opts: Opts) -> std::result::Result<Value, CliEr
         }
     };
 
+    let source_needs_gpu = source.contains(".blood_jet(")
+        || source.contains(".jet(")
+        || source.contains(".blood_rain(")
+        || source.contains(".rain(")
+        || source.contains(".vdb_smoke(")
+        || source.contains(".cloth(")
+        || source.contains(".soft_body(")
+        || source.contains(".hair(")
+        || source.contains(".rigid(");
+    exec_compiled_blood(globals, &cwd, opts, compiled, source_needs_gpu, t_all)
+}
+
+pub(crate) fn exec_compiled_blood(
+    globals: &Globals,
+    cwd: &Path,
+    opts: Opts,
+    compiled: blood_compile::CompiledBlood,
+    source_needs_gpu: bool,
+    t_all: Instant,
+) -> std::result::Result<Value, CliError> {
+    let cwd = cwd.to_path_buf();
     let work_cwd = opts
         .root
         .as_deref()
@@ -455,16 +507,7 @@ fn exec_blood(globals: &Globals, opts: Opts) -> std::result::Result<Value, CliEr
     } else {
         let slot_already_held =
             std::env::var_os("BA_GPU_SLOT_HELD").is_some_and(|s| !s.is_empty());
-        let needs_gpu = opts.device != "CPU"
-            || source.contains(".blood_jet(")
-            || source.contains(".jet(")
-            || source.contains(".blood_rain(")
-            || source.contains(".rain(")
-            || source.contains(".vdb_smoke(")
-            || source.contains(".cloth(")
-            || source.contains(".soft_body(")
-            || source.contains(".hair(")
-            || source.contains(".rigid(");
+        let needs_gpu = opts.device != "CPU" || source_needs_gpu;
         let _gpu_guard = if needs_gpu && !slot_already_held {
             crate::gpu_cmd::acquire(globals, "ba-run-blood")?
         } else {

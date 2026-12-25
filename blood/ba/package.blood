@@ -1,0 +1,26 @@
+Package {
+    name: "ba_cli"
+    version: "0.7.5"
+    entry: "ba_cli.main"
+    deps: [
+        Dep { name: "ba_bridge", allow_ffi: true }
+        Dep { name: "baku_client", allow_ffi: true, caps: [.Net, .Fs, .Clock, .Env] }
+    ]
+    ffi: .Some { value: Ffi {
+        symbols: ["ba_bridge_*", "baku_poll_fds", "baku_scm_*", "connect"]
+        macos: Link {
+            libs: ["ba_ffi"]
+            ld_flags: [
+                "-Wl,-rpath,@executable_path/../lib"
+                "-Wl,-rpath,@loader_path/../lib"
+            ]
+        }
+        linux: Link {
+            libs: ["ba_ffi"]
+            ld_flags: [
+                "-Wl,-rpath,$$ORIGIN"
+                "-Wl,-rpath,$$ORIGIN/lib"
+            ]
+        }
+    } }
+}

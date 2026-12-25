@@ -4,7 +4,8 @@
 //! 1. Only shared libraries inside the canonical `<runtime>/blood-cache/<64-hex>.<dll>` directory
 //!    are accepted.
 //! 2. `ctx.engine.checkpoint()` and `overlay.checkpoint()` are captured before execution.
-//! 3. `ba_blood_entry(&BA_HOST_API, engine_scene_handle)` runs inside `catch_unwind` with a RAII
+//! 3. `ba_blood_entry_direct(engine_scene_handle)` (or legacy
+//!    `ba_blood_entry(&BA_HOST_API, engine_scene_handle)`) runs inside `catch_unwind` with a RAII
 //!    `dlclose` guard and Blood's `blood_thread_enter` / `blood_thread_leave` TLS lifecycle hooks.
 //! 4. Any non-`BA_OK` status, Blood runtime trap (`blood_cdylib_last_trap() != 0`), or panic
 //!    atomically restores both the engine overlay and `ctx.engine` and surfaces `ba_last_error()`.
@@ -365,20 +366,38 @@ fn dlopen_and_invoke(plugin: &Path, scene_handle: u64) -> Result<InvokeOutcome, 
         }
     }
 
+    type BaBloodEntryDirectFn = unsafe extern "C" fn(u64) -> i32;
     type ThreadEnterFn = unsafe extern "C" fn() -> i32;
     type ThreadLeaveFn = unsafe extern "C" fn();
     type TrapIntFn = unsafe extern "C" fn() -> i32;
     type TrapMsgFn = unsafe extern "C" fn() -> *const c_char;
 
-    let entry: BaBloodEntryFn = unsafe { sym(handle, c"ba_blood_entry") }.ok_or_else(|| {
-        CommandError::new(
+    enum BloodEntry {
+        Direct(BaBloodEntryDirectFn),
+        Legacy(BaBloodEntryFn),
+    }
+
+    // Prefer the direct entry point (linked straight against libba_ffi, no BaHostApi vtable);
+    // fall back to the legacy BaHostApi trampoline entry for older cached/Rust-built plugins.
+    let entry = if let Some(direct) =
+        // SAFETY: `handle` is a live dlopen handle and the symbol name is a valid C string.
+        unsafe { sym::<BaBloodEntryDirectFn>(handle, c"ba_blood_entry_direct") }
+    {
+        BloodEntry::Direct(direct)
+    } else if let Some(legacy) =
+        // SAFETY: `handle` is a live dlopen handle and the symbol name is a valid C string.
+        unsafe { sym::<BaBloodEntryFn>(handle, c"ba_blood_entry") }
+    {
+        BloodEntry::Legacy(legacy)
+    } else {
+        return Err(CommandError::new(
             ErrorCode::ValidationError,
             format!(
-                "compiled Blood library '{}' does not export 'ba_blood_entry'",
+                "compiled Blood library '{}' does not export 'ba_blood_entry_direct' or 'ba_blood_entry'",
                 plugin.display()
             ),
-        )
-    })?;
+        ));
+    };
     let thread_enter: Option<ThreadEnterFn> = unsafe { sym(handle, c"blood_thread_enter") };
     let thread_leave: Option<ThreadLeaveFn> = unsafe { sym(handle, c"blood_thread_leave") };
     let cdylib_trap: Option<TrapIntFn> = unsafe { sym(handle, c"blood_cdylib_last_trap") };
@@ -405,9 +424,13 @@ fn dlopen_and_invoke(plugin: &Path, scene_handle: u64) -> Result<InvokeOutcome, 
     let _tls_guard = BloodThreadGuard(thread_leave);
 
     let call = catch_unwind(AssertUnwindSafe(|| {
-        // SAFETY: `BA_HOST_API` is static and `@repr(C)`-matched to `BaHostApi`; `scene_handle`
-        // is a valid borrowed engine scene handle while the host context is active.
-        let status = unsafe { entry(&BA_HOST_API, scene_handle) };
+        // SAFETY: `scene_handle` is a valid borrowed engine scene handle while the host context
+        // is active. Direct plugins resolve `ba_*` symbols against the already-loaded
+        // `libba_ffi`; legacy plugins receive the static `@repr(C)`-matched `BA_HOST_API`.
+        let status = match entry {
+            BloodEntry::Direct(entry_direct) => unsafe { entry_direct(scene_handle) },
+            BloodEntry::Legacy(entry_legacy) => unsafe { entry_legacy(&BA_HOST_API, scene_handle) },
+        };
         let trapped = cdylib_trap.map_or(0, |f| unsafe { f() });
         let trap_code = if trapped != 0 {
             last_trap_code.map_or(trapped, |f| unsafe { f() })

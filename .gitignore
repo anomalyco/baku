@@ -9,3 +9,4 @@ bench_out/
 /tmp/
 .tear-failures/
 node_modules/
+.blood/

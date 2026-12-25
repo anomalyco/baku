@@ -1164,7 +1164,11 @@ fn supervise(mode: &str, activate: bool, flags: &[String]) -> Result<()> {
 #[inline(never)]
 pub fn entry() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    match args.as_slice() {
+    entry_with_args(&args)
+}
+
+pub fn entry_with_args(args: &[String]) -> Result<()> {
+    match args {
         [mode] if mode == "--render-child" => match child::serve() {
             Err(error) if error.is::<child::BackendUnavailable>() => {
                 eprintln!("ba-daemon: {error:#}");

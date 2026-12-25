@@ -1,0 +1,180 @@
+namespace ba_bridge
+
+// Zero-JSON C ABI bridge between pure-Blood `ba` / `ba-daemon` and the single
+// shared Rust engine library `libba_ffi.{so,dylib}` (built from crates/ba-host-bridge).
+//
+// All variable-length lists use packed little-endian BSL1 encoding:
+//   count: u32 LE, followed by `count` items of (len: u32 LE, bytes: [u8; len]).
+// Key/value maps use BSL1 with 2*N items: [k0, v0, k1, v1, ...].
+// Output and error payloads are returned via thread-local buffers in libba_ffi
+// so Blood callers never need raw pointer arithmetic or std.Unsafe.
+
+pub extern service Bridge {
+    // Thread-local output / error buffers
+    fn out_len() -> u64 = "ba_bridge_out_len";
+    fn out_copy(mut dst: [u8]) -> u64 = "ba_bridge_out_copy";
+    fn err_len() -> u64 = "ba_bridge_err_len";
+    fn err_copy(mut dst: [u8]) -> u64 = "ba_bridge_err_copy";
+
+    // Common / version / hashing / paths / locks / SDK discovery
+    fn version() -> i32 = "ba_bridge_version";
+    fn daemon_version() -> i32 = "ba_bridge_daemon_version";
+    fn build_id() -> i32 = "ba_bridge_build_id";
+    fn current_exe() -> i32 = "ba_bridge_current_exe";
+    fn current_dir() -> i32 = "ba_bridge_current_dir";
+    fn canonicalize(path: [u8]) -> i32 = "ba_bridge_canonicalize";
+    fn blake3_hex(data: [u8]) -> i32 = "ba_bridge_blake3_hex";
+    fn file_stamp(path: [u8]) -> i32 = "ba_bridge_file_stamp";
+    fn is_executable(path: [u8]) -> i32 = "ba_bridge_is_executable";
+    fn resolve_runtime_root(override_path: [u8]) -> i32 = "ba_bridge_resolve_runtime_root";
+    fn socket_path_for(root: [u8], session: [u8]) -> i32 = "ba_bridge_socket_path_for";
+    fn prune_stale_scratch(root: [u8]) -> i32 = "ba_bridge_prune_stale_scratch";
+    fn seed_cycles_env() -> i32 = "ba_bridge_seed_cycles_env";
+    fn file_lock_acquire(path: [u8]) -> i64 = "ba_bridge_file_lock_acquire";
+    fn file_lock_release(handle: i64) = "ba_bridge_file_lock_release";
+    fn sdk_files_pack() -> i32 = "ba_bridge_sdk_files_pack";
+    fn discover_blood_exts() -> i32 = "ba_bridge_discover_blood_exts";
+    fn run_process(argv_bsl: [u8], cwd: [u8], env_bsl: [u8]) -> i32 = "ba_bridge_run_process";
+    fn monotonic_ns() -> u64 = "ba_bridge_monotonic_ns";
+    fn os_arch() -> i32 = "ba_bridge_os_arch";
+
+    // Daemon engine & session host (for pure-Blood ba-daemon)
+    fn daemon_farm_entry(argv_bsl: [u8]) -> i32 = "ba_bridge_daemon_farm_entry";
+    fn daemon_render_worker() -> i32 = "ba_bridge_daemon_render_worker";
+    fn daemon_boot_stage(stage: u32) = "ba_bridge_daemon_boot_stage";
+    fn daemon_renamed_env_notice() -> i32 = "ba_bridge_daemon_renamed_env_notice";
+    fn daemon_new(opts_bsl: [u8]) -> u64 = "ba_bridge_daemon_new";
+    fn daemon_register_session(handle: u64, pid: u32) -> i32 = "ba_bridge_daemon_register_session";
+    fn daemon_unregister_session(handle: u64) -> i32 = "ba_bridge_daemon_unregister_session";
+    fn daemon_shutdown_flag(handle: u64) -> i32 = "ba_bridge_daemon_shutdown_flag";
+    fn daemon_request_shutdown(handle: u64) = "ba_bridge_daemon_request_shutdown";
+    fn daemon_active_jobs(handle: u64) -> u64 = "ba_bridge_daemon_active_jobs";
+    fn daemon_active_conns(handle: u64) -> u64 = "ba_bridge_daemon_active_conns";
+    fn daemon_idle_secs(handle: u64) -> u64 = "ba_bridge_daemon_idle_secs";
+    fn daemon_last_activity_ms_ago(handle: u64) -> u64 = "ba_bridge_daemon_last_activity_ms_ago";
+    fn daemon_touch_activity(handle: u64) = "ba_bridge_daemon_touch_activity";
+    fn daemon_unclaimed_expired(handle: u64) -> i32 = "ba_bridge_daemon_unclaimed_expired";
+    fn daemon_producer_gen(handle: u64) -> u64 = "ba_bridge_daemon_producer_gen";
+    fn daemon_bku1_dispatch(handle: u64, op: u8, id: u32, body: [u8]) -> i32 = "ba_bridge_daemon_bku1_dispatch";
+    fn daemon_bku1_stream_fd(handle: u64, fd: i32, op: u8, id: u32, body: [u8]) -> i32 = "ba_bridge_daemon_bku1_stream_fd";
+    fn daemon_serve_bku2_fd(handle: u64, fd: i32) -> i32 = "ba_bridge_daemon_serve_bku2_fd";
+    fn daemon_serve_legacy_fd(handle: u64, fd: i32, preface: [u8]) -> i32 = "ba_bridge_daemon_serve_legacy_fd";
+    fn daemon_run_blood_direct(handle: u64, plugin: [u8], args_bsl: [u8], opts_bsl: [u8]) -> i32 = "ba_bridge_daemon_run_blood_direct";
+    fn daemon_free(handle: u64) = "ba_bridge_daemon_free";
+
+    // CLI engine, registry, edit, farm, mcp, and command dispatch (for pure-Blood ba)
+    fn cli_capture_cloud_keys() = "ba_bridge_cli_capture_cloud_keys";
+    fn cli_init(globals_bsl: [u8]) -> i32 = "ba_bridge_cli_init";
+    fn cli_registry(verb: u32, globals_bsl: [u8], args_bsl: [u8]) -> i32 = "ba_bridge_cli_registry";
+    fn cli_edit_exec(globals_bsl: [u8], args_bsl: [u8]) -> i32 = "ba_bridge_cli_edit_exec";
+    fn cli_subcmd(verb: [u8], globals_bsl: [u8], args_bsl: [u8]) -> i32 = "ba_bridge_cli_subcmd";
+    fn cli_run_command(cmd: [u8], globals_bsl: [u8], args_bsl: [u8]) -> i32 = "ba_bridge_cli_run_command";
+    fn cli_program_run_rpc(globals_bsl: [u8], req_bsl: [u8]) -> i32 = "ba_bridge_cli_program_run_rpc";
+    fn cli_ensure_daemon(globals_bsl: [u8]) -> i32 = "ba_bridge_cli_ensure_daemon";
+    fn cli_print_error(code: [u8], message: [u8], hint: [u8], exit_code: i32, pretty: u32) -> i32 = "ba_bridge_cli_print_error";
+    fn cli_is_diff_cmd(cmd: [u8]) -> i32 = "ba_bridge_cli_is_diff_cmd";
+    fn cli_is_tasks_word(cmd: [u8]) -> i32 = "ba_bridge_cli_is_tasks_word";
+    fn cli_cloud_selected(args_bsl: [u8]) -> i32 = "ba_bridge_cli_cloud_selected";
+}
+
+// Registry verb constants for Bridge.cli_registry
+pub const REG_HELP: u32 = 0
+pub const REG_COMMANDS: u32 = 1
+pub const REG_DESCRIBE: u32 = 2
+pub const REG_SEARCH: u32 = 3
+pub const REG_GUIDE: u32 = 4
+pub const REG_LINT_HELP: u32 = 5
+pub const REG_BAKE_HELP: u32 = 6
+pub const REG_CLOTH_PRESETS: u32 = 7
+pub const REG_SOFTBODY_PRESETS: u32 = 8
+
+// Boot stage constants for Bridge.daemon_boot_stage
+pub const BOOT_SETUP: u32 = 0
+pub const BOOT_ENGINE: u32 = 1
+pub const BOOT_READY: u32 = 2
+
+pub fn take_out_bytes() -> Vec<u8> needs { Bridge } {
+    let n = Bridge.out_len()
+    if n == 0 {
+        return Vec.new<u8>()
+    }
+    let buf = Vec.with_capacity<u8>(n)
+    let i: u64 = 0
+    while i < n {
+        buf.push(0)
+        i = i + 1
+    }
+    let _ = Bridge.out_copy(mut buf)
+    buf
+}
+
+pub fn take_out_str() -> str needs { Bridge } {
+    let bytes = take_out_bytes()
+    try { std.text.from_utf8(bytes)? } catch { std.Malformed { .. } => "" }
+}
+
+pub fn take_err_str() -> str needs { Bridge } {
+    let n = Bridge.err_len()
+    if n == 0 {
+        return ""
+    }
+    let buf = Vec.with_capacity<u8>(n)
+    let i: u64 = 0
+    while i < n {
+        buf.push(0)
+        i = i + 1
+    }
+    let _ = Bridge.err_copy(mut buf)
+    try { std.text.from_utf8(buf)? } catch { std.Malformed { .. } => "" }
+}
+
+pub fn encode_bsl(items: Vec<str>) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(items.len().to_u32())
+    let i: u64 = 0
+    while i < items.len() {
+        let s = items[i]
+        b.push_u32_le(s.len().to_u32())
+        b.push_str(s)
+        i = i + 1
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn decode_bsl(data: [u8]) -> Vec<str> {
+    let out = Vec.new<str>()
+    if data.len() < 4 {
+        return out
+    }
+    let count = read_u32_le(data, 0).to_u64()
+    let pos: u64 = 4
+    let i: u64 = 0
+    while i < count {
+        if pos + 4 > data.len() {
+            break
+        }
+        let n = read_u32_le(data, pos).to_u64()
+        pos = pos + 4
+        if pos + n > data.len() {
+            break
+        }
+        let s = try { std.text.from_utf8_slice(data[pos..pos + n])? } catch { std.Malformed { .. } => "" }
+        out.push(move s)
+        pos = pos + n
+        i = i + 1
+    }
+    out
+}
+
+pub fn read_u32_le(data: [u8], off: u64) -> u32 {
+    let b0 = data[off].to_u32()
+    let b1 = data[off + 1].to_u32()
+    let b2 = data[off + 2].to_u32()
+    let b3 = data[off + 3].to_u32()
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+pub fn push_kv(mut list: Vec<str>, key: str, val: str) {
+    list.push(key.clone())
+    list.push(val.clone())
+}

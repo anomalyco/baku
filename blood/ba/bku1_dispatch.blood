@@ -1,0 +1,178 @@
+namespace ba_cli
+
+// Direct AF_UNIX BKU1 (`baku.bin-rpc/1`) dispatch backed by `baku_client.PlateClient`.
+// Covers SessionInfo (0x0f/0x8f), RenderFrame (0x10/0x90), and RenderSequence (0x1a/0x9a).
+// Does not alter `ba status` or `ba session.info` stdout formatting; `bku1_probe` is
+// exposed solely via the internal `ba __bku1_ping` verb.
+
+pub struct Bku1Endpoint {
+    pub socket_path: str
+    pub token: str
+    pub session_id: str
+}
+
+/// Resolve `[socket_path, token, session_id]` from explicit `Globals` (`--socket`)
+/// or via `Bridge.cli_ensure_daemon`.
+pub fn bku1_resolve_endpoint(g: Globals) -> Bku1Endpoint
+    needs { ba_bridge.Bridge, std.sys.Env }
+    fails { baku_client.PlateError } {
+    if !g.socket.is_empty() {
+        let tok = if !g.token.is_empty() {
+            g.token.clone()
+        } else {
+            std.sys.Env.var("BAKU_TOKEN") ?? ""
+        }
+        return Bku1Endpoint {
+            socket_path: g.socket.clone(),
+            token: tok,
+            session_id: session_name(g),
+        }
+    }
+
+    let rc = ba_bridge.Bridge.cli_ensure_daemon(globals_to_bsl(g))
+    if rc != 0 {
+        let msg = ba_bridge.take_err_str()
+        let detail = if msg.is_empty() {
+            "cli_ensure_daemon failed (exit $rc)"
+        } else {
+            msg
+        }
+        fail baku_client.PlateError.NotConfigured { message: detail }
+    }
+
+    let items = ba_bridge.decode_bsl(ba_bridge.take_out_bytes())
+    if items.len() < 3 || items[0].is_empty() {
+        fail baku_client.PlateError.Protocol {
+            message: "cli_ensure_daemon returned invalid [socket_path, token, session_id] BSL1",
+        }
+    }
+    let socket_path = items[0].clone()
+    let token = if !g.token.is_empty() { g.token.clone() } else { items[1].clone() }
+    let session_id = if !items[2].is_empty() { items[2].clone() } else { session_name(g) }
+    Bku1Endpoint { socket_path, token, session_id }
+}
+
+/// Construct a configured `baku_client.PlateClient` for `g`.
+pub fn bku1_client(g: Globals) -> baku_client.PlateClient
+    needs { ba_bridge.Bridge, std.sys.Env }
+    fails { baku_client.PlateError } {
+    let ep = bku1_resolve_endpoint(g)?
+    let cl = baku_client.PlateClient.for_socket(ep.session_id, ep.socket_path, ep.token)
+    if !g.timeout_secs.is_empty() {
+        let parsed_secs: Option<u64> = try std.num.parse_u64(g.timeout_secs)
+        if parsed_secs is .Some(secs) {
+            if secs > 0 {
+                // Guard against i32 millisecond overflow (2_147_483 * 1000 <= i32::MAX).
+                let ms: i32 = if secs > 2147483u64 {
+                    2147483647i32
+                } else {
+                    (secs * 1000u64).to_i32()
+                }
+                cl.timeout_ms = ms
+            }
+        }
+    }
+    cl
+}
+
+/// Call BKU1 `SessionInfo` (`0x0f` / `0x8f`) over `AF_UNIX`.
+pub fn bku1_session_info(g: Globals) -> baku_client.SessionInfo
+    needs {
+        ba_bridge.Bridge,
+        baku_client.SceneSocket,
+        std.os.Libc,
+        std.sys.Net,
+        std.sys.Fs,
+        std.sys.Clock,
+        std.sys.Env,
+    }
+    fails { baku_client.PlateError } {
+    bku1_session_info_opts(g, false, .None)?
+}
+
+/// Call BKU1 `SessionInfo` (`0x0f` / `0x8f`) with optional sequence digest and camera.
+pub fn bku1_session_info_opts(
+    g: Globals,
+    want_digest: bool,
+    camera: Option<str>,
+) -> baku_client.SessionInfo
+    needs {
+        ba_bridge.Bridge,
+        baku_client.SceneSocket,
+        std.os.Libc,
+        std.sys.Net,
+        std.sys.Fs,
+        std.sys.Clock,
+        std.sys.Env,
+    }
+    fails { baku_client.PlateError } {
+    let cl = bku1_client(g)?
+    cl.session_info(want_digest, camera)?
+}
+
+/// Call BKU1 `RenderFrame` (`0x10` / `0x90`) over `AF_UNIX`.
+pub fn bku1_render_frame(
+    g: Globals,
+    req: baku_client.RenderFrameReq,
+) -> baku_client.RenderFrameReceipt
+    needs {
+        ba_bridge.Bridge,
+        baku_client.SceneSocket,
+        std.os.Libc,
+        std.sys.Net,
+        std.sys.Fs,
+        std.sys.Clock,
+        std.sys.Env,
+    }
+    fails { baku_client.PlateError } {
+    let cl = bku1_client(g)?
+    cl.render_frame(req)?
+}
+
+/// Call BKU1 `RenderSequence` (`0x1a` / `0x9a`) over `AF_UNIX`.
+pub fn bku1_render_sequence(
+    g: Globals,
+    req: baku_client.RenderSequenceReq,
+) -> baku_client.RenderSequenceReceipt
+    needs {
+        ba_bridge.Bridge,
+        baku_client.SceneSocket,
+        std.os.Libc,
+        std.sys.Net,
+        std.sys.Fs,
+        std.sys.Clock,
+        std.sys.Env,
+    }
+    fails { baku_client.PlateError } {
+    let cl = bku1_client(g)?
+    cl.render_sequence(req)?
+}
+
+/// Internal `ba __bku1_ping` probe: performs a real BKU1 `SessionInfo` (`0x0f`/`0x8f`)
+/// round-trip over `AF_UNIX` and prints a plain key=value status line.
+pub fn bku1_probe(g: Globals) -> i32
+    needs {
+        ba_bridge.Bridge,
+        baku_client.SceneSocket,
+        std.os.Libc,
+        std.sys.Net,
+        std.sys.Fs,
+        std.sys.Clock,
+        std.sys.Env,
+        std.sys.Stdio,
+    } {
+    let res = try bku1_session_info(g)
+    match res {
+        .Ok(info) => {
+            let dirty = if info.dirty { "1" } else { "0" }
+            let line = "bku1 ok session=${info.session_id} pid=${info.pid} gen=${info.producer_generation} scene=${info.scene} dirty=$dirty\n"
+            std.sys.Stdio.write_out(std.bytes.of_str(line)) ?? ()
+            EXIT_OK
+        }
+        .Err(err) => {
+            let desc = baku_client.PlateError.describe(err)
+            std.sys.Stdio.eprintln("bku1 err $desc")
+            EXIT_FAILURE
+        }
+    }
+}

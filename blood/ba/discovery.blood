@@ -1,0 +1,155 @@
+namespace ba_cli
+
+// Executable-relative discovery helpers for the pure-Blood `ba` CLI.
+
+fn canonical_or_self(path: str) -> str needs { ba_bridge.Bridge } {
+    let rc = ba_bridge.Bridge.canonicalize(std.bytes.of_str(path))
+    if rc == 0 {
+        let resolved = ba_bridge.take_out_str()
+        if !resolved.is_empty() {
+            return resolved
+        }
+    }
+    path.clone()
+}
+
+fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) ?? false
+}
+
+fn is_exec(path: str) -> bool needs { ba_bridge.Bridge } {
+    if path.is_empty() {
+        return false
+    }
+    ba_bridge.Bridge.is_executable(std.bytes.of_str(path)) == 1
+}
+
+fn parent_dir(path: str) -> Option<str> {
+    let res = try std.path.parent(path)
+    match res {
+        .Ok(p) => if p.is_empty() { .None } else { .Some(p) }
+        .Err(_) => .None
+    }
+}
+
+fn has_libba_ffi(dir: str) -> bool needs { std.sys.Fs } {
+    path_exists(std.path.join(dir, "libba_ffi.so")) ||
+        path_exists(std.path.join(dir, "libba_ffi.dylib"))
+}
+
+fn has_blood_sdk(dir: str) -> bool needs { std.sys.Fs } {
+    path_exists(std.path.join(dir, "baku.blood"))
+}
+
+/// Directory containing the currently running `ba` executable (canonicalized when possible).
+pub fn exe_dir() -> Option<str> needs { ba_bridge.Bridge } {
+    if ba_bridge.Bridge.current_exe() != 0 {
+        return .None
+    }
+    let exe = ba_bridge.take_out_str()
+    if exe.is_empty() {
+        return .None
+    }
+    let resolved = canonical_or_self(exe)
+    parent_dir(resolved)
+}
+
+/// Locate the `ba-daemon` binary:
+/// 1. `$BAKU_DAEMON_BIN`
+/// 2. `$BA_DAEMON_BIN`
+/// 3. `<exe_dir>/ba-daemon`
+pub fn find_sibling_daemon() -> Option<str> needs { ba_bridge.Bridge, std.sys.Env } {
+    if std.sys.Env.var("BAKU_DAEMON_BIN") is .Some(p) {
+        if is_exec(p) {
+            return .Some(canonical_or_self(p))
+        }
+    }
+    if std.sys.Env.var("BA_DAEMON_BIN") is .Some(p) {
+        if is_exec(p) {
+            return .Some(canonical_or_self(p))
+        }
+    }
+    let .Some(dir) = exe_dir() else {
+        return .None
+    }
+    let cand = std.path.join(dir, "ba-daemon")
+    if is_exec(cand) {
+        return .Some(cand)
+    }
+    .None
+}
+
+/// Locate the directory holding `libba_ffi.{so,dylib}`:
+/// 1. `$BAKU_LIB_DIR`
+/// 2. `<exe_dir>`
+/// 3. `<exe_dir>/lib`
+/// 4. `<exe_dir>/../lib`
+/// 5. `<exe_dir>/..`
+/// 6. `<exe_dir>/../../target/release` and `<exe_dir>/../../target/debug`
+pub fn find_libba_ffi_dir() -> Option<str>
+    needs { ba_bridge.Bridge, std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var("BAKU_LIB_DIR") is .Some(p) {
+        if !p.is_empty() && has_libba_ffi(p) {
+            return .Some(canonical_or_self(p))
+        }
+    }
+    let .Some(dir) = exe_dir() else {
+        return .None
+    }
+    let cands = Vec.new<str>()
+    cands.push(dir.clone())
+    cands.push(std.path.join(dir, "lib"))
+    if parent_dir(dir) is .Some(prefix) {
+        cands.push(std.path.join(prefix, "lib"))
+        cands.push(prefix.clone())
+        if parent_dir(prefix) is .Some(root) {
+            cands.push(std.path.join(root, "target/release"))
+            cands.push(std.path.join(root, "target/debug"))
+        }
+    }
+    for cand in cands {
+        if has_libba_ffi(cand) {
+            return .Some(canonical_or_self(cand))
+        }
+    }
+    .None
+}
+
+/// Discover the bundled Blood SDK directory (containing `baku.blood`):
+/// 1. `$BAKU_BLOOD_SDK`
+/// 2. `<exe_dir>/../bindings/blood`
+/// 3. `<exe_dir>/bindings/blood`
+/// 4. `<exe_dir>/../../bindings/blood`
+/// 5. `$HOME/.local/share/baku/current/bindings/blood`
+pub fn find_blood_sdk_dir() -> Option<str>
+    needs { ba_bridge.Bridge, std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var("BAKU_BLOOD_SDK") is .Some(p) {
+        if !p.is_empty() && has_blood_sdk(p) {
+            return .Some(canonical_or_self(p))
+        }
+    }
+    if exe_dir() is .Some(dir) {
+        let cands = Vec.new<str>()
+        if parent_dir(dir) is .Some(prefix) {
+            cands.push(std.path.join(prefix, "bindings/blood"))
+            if parent_dir(prefix) is .Some(root) {
+                cands.push(std.path.join(root, "bindings/blood"))
+            }
+        }
+        cands.push(std.path.join(dir, "bindings/blood"))
+        for cand in cands {
+            if has_blood_sdk(cand) {
+                return .Some(canonical_or_self(cand))
+            }
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if !home.is_empty() {
+            let cand = std.path.join(home, ".local/share/baku/current/bindings/blood")
+            if has_blood_sdk(cand) {
+                return .Some(canonical_or_self(cand))
+            }
+        }
+    }
+    .None
+}

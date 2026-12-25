@@ -255,7 +255,7 @@ The ba-daemon installed beside this ba performs the operation, in this runtime f
 (--runtime-dir, BAKU_RUNTIME_DIR, ~/.baku).
 ";
 
-fn parse_mcp_args(rest: &[String]) -> Result<McpArgs, CliError> {
+pub fn parse_mcp_args(rest: &[String]) -> Result<McpArgs, CliError> {
     let mut args = McpArgs::default();
     let mut i = 0;
     while let Some(arg) = rest.get(i) {

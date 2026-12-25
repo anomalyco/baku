@@ -1,22 +1,56 @@
-//! Library half of the `ba` CLI: argv parsing, typed flag coercion and the CLI error type, so
-//! tests can drive them in-process. The binary (`src/main.rs`) uses these modules from here.
+//! Library half of the `ba` CLI: argv parsing, typed flag coercion, the CLI error type,
+//! and the shared command/host-bridge entry points used by both `src/main.rs` and
+//! `crates/ba-host-bridge`.
+
+extern crate self as ba_cli;
 
 pub mod args;
 pub mod error;
+pub mod host_bridge;
 pub mod params;
 
-// Let Tear drive the same offline transport seam as the binary's update tests.
+use args::Globals;
+use error::CliError;
+#[cfg(feature = "farm")]
+use host_bridge::attach_recovery;
+use host_bridge::run_session_list;
+use output as out;
+
+mod blood_compile;
 #[cfg(feature = "test-hooks")]
 pub mod changelog;
-#[cfg(feature = "test-hooks")]
+#[cfg(not(feature = "test-hooks"))]
+mod changelog;
 #[allow(dead_code)]
 mod client;
+#[cfg(feature = "farm")]
+mod cloud;
+mod diag_cmd;
+mod diff_cmd;
+mod edit;
 #[cfg(feature = "test-hooks")]
 pub mod extension_cmd;
-#[cfg(feature = "test-hooks")]
-#[allow(dead_code)]
-mod session;
+#[cfg(not(feature = "test-hooks"))]
+mod extension_cmd;
+mod fluid_cmd;
+mod gpu_cmd;
+mod image;
+mod native;
+mod observe;
 #[cfg(feature = "test-hooks")]
 pub mod output;
+#[cfg(not(feature = "test-hooks"))]
+mod output;
+mod registry_cmds;
+mod run_cmd;
+#[allow(dead_code)]
+mod session;
+mod shape_guide;
+mod tasks_cmd;
+mod texture;
 #[cfg(feature = "test-hooks")]
 pub mod update;
+#[cfg(not(feature = "test-hooks"))]
+mod update;
+#[cfg(feature = "farm")]
+mod worker;

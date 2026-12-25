@@ -1,0 +1,9 @@
+Workspace {
+    members: [
+        "bindings/blood",
+        "bindings/blood/baku_client",
+        "blood/ba_bridge",
+        "blood/ba",
+        "blood/ba-daemon",
+    ]
+}

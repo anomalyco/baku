@@ -1,0 +1,270 @@
+namespace ba_daemon
+
+fn bsl_find_first(items: Vec<str>, key: str) -> Option<str> {
+    let i: u64 = 0
+    while i + 1 < items.len() {
+        if items[i] == key {
+            return .Some(items[i + 1].clone())
+        }
+        i = i + 2
+    }
+    .None
+}
+
+fn bsl_find_all(items: Vec<str>, key: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    while i + 1 < items.len() {
+        if items[i] == key {
+            out.push(items[i + 1].clone())
+        }
+        i = i + 2
+    }
+    out
+}
+
+test "parse_bool matches truthy and falsy values" {
+    assert parse_bool("1")
+    assert parse_bool("true")
+    assert parse_bool("TRUE")
+    assert parse_bool("  Yes ")
+    assert parse_bool("On\n")
+    assert !parse_bool("")
+    assert !parse_bool("0")
+    assert !parse_bool("false")
+    assert !parse_bool("no")
+    assert !parse_bool("off")
+    assert !parse_bool("auto")
+    assert !parse_bool("2")
+}
+
+test "is_farm_flag recognizes all farm entry flags" {
+    assert is_farm_flag("--farm-home")
+    assert is_farm_flag("--farm-worker")
+    assert is_farm_flag("--farm-admin")
+    assert is_farm_flag("--render-child")
+    assert is_farm_flag("--farm-verify")
+    assert !is_farm_flag("--render-worker")
+    assert !is_farm_flag("--gpu")
+    assert !is_farm_flag("")
+}
+
+test "parse_args defaults with empty args and env" {
+    let args = Vec.new<str>()
+    let res = parse_args(args, EnvInput.empty())
+    let .Ok { opts, warnings } = move res else {
+        assert false
+        return
+    }
+    assert warnings.is_empty()
+    assert !opts.has_socket
+    assert opts.session_id == "default"
+    assert !opts.has_token
+    assert opts.token == ""
+    assert !opts.gpu_set
+    assert !opts.gpu
+    assert !opts.in_process_gpu
+    assert !opts.has_idle_shutdown
+    assert !opts.has_config
+    assert !opts.park_on_idle
+    assert opts.max_jobs == 256
+    assert !opts.has_log_level
+    assert !opts.has_runtime_root
+    assert !opts.no_default_extensions
+    assert opts.disable_extensions.is_empty()
+}
+
+test "parse_args applies env vars and BA_INIT_GPU deprecation" {
+    let env = EnvInput {
+        baku_token: .Some("secret-tok"),
+        baku_gpu_set: false,
+        ba_init_gpu: .Some(" yes "),
+        baku_idle_shutdown_secs: .Some(" 120 "),
+        baku_config: .Some("/etc/baku/config.toml"),
+        baku_runtime_dir: .Some("/tmp/baku-rt"),
+    }
+    let res = parse_args(Vec.new<str>(), env)
+    let .Ok { opts, warnings } = move res else {
+        assert false
+        return
+    }
+    assert warnings.len() == 1
+    assert warnings[0] == "[ba-daemon] warning: BA_INIT_GPU is deprecated; use BAKU_GPU instead"
+    assert opts.has_token && opts.token == "secret-tok"
+    assert opts.gpu_set && opts.gpu && opts.gpu_reason == "env BA_INIT_GPU=yes"
+    assert opts.has_idle_shutdown && opts.idle_shutdown_secs == 120
+    assert opts.has_config && opts.config_path == "/etc/baku/config.toml"
+    assert opts.has_runtime_root && opts.runtime_root == "/tmp/baku-rt"
+}
+
+test "parse_args ignores empty BAKU_TOKEN, invalid idle env, and BA_INIT_GPU when BAKU_GPU is set" {
+    let env = EnvInput {
+        baku_token: .Some(""),
+        baku_gpu_set: true,
+        ba_init_gpu: .Some("1"),
+        baku_idle_shutdown_secs: .Some("not-a-number"),
+        baku_config: .Some("   "),
+        baku_runtime_dir: .Some("  "),
+    }
+    let res = parse_args(Vec.new<str>(), env)
+    let .Ok { opts, warnings } = move res else {
+        assert false
+        return
+    }
+    assert warnings.is_empty()
+    assert !opts.has_token
+    assert !opts.gpu_set
+    assert !opts.has_idle_shutdown
+    assert !opts.has_config
+    assert !opts.has_runtime_root
+}
+
+test "parse_args parses all CLI flags and clamps max-jobs to 8" {
+    let args: Vec<str> = [
+        "--no-default-extensions",
+        "--disable-extension", "ext.alpha",
+        "--disable-extension", "ext_beta-2",
+        "--socket", "/tmp/test.sock",
+        "--session", "shot01",
+        "--token", "cli-tok",
+        "--init-gpu",
+        "--idle-shutdown", "45",
+        "--config", "/tmp/cfg.toml",
+        "--park-on-idle",
+        "--max-jobs", "3",
+        "--log-level", "debug",
+        "--runtime-dir", "/tmp/rt",
+    ]
+    let res = parse_args(args, EnvInput.empty())
+    let .Ok { opts, warnings } = move res else {
+        assert false
+        return
+    }
+    assert warnings.is_empty()
+    assert opts.no_default_extensions
+    assert opts.disable_extensions.len() == 2
+    assert opts.disable_extensions[0] == "ext.alpha"
+    assert opts.disable_extensions[1] == "ext_beta-2"
+    assert opts.has_socket && opts.socket_path == "/tmp/test.sock"
+    assert opts.session_id == "shot01"
+    assert opts.has_token && opts.token == "cli-tok"
+    assert opts.gpu_set && opts.gpu && opts.gpu_reason == "--gpu"
+    assert opts.has_idle_shutdown && opts.idle_shutdown_secs == 45
+    assert opts.has_config && opts.config_path == "/tmp/cfg.toml"
+    assert opts.park_on_idle
+    assert opts.max_jobs == 8
+    assert opts.has_log_level && opts.log_level == "debug"
+    assert opts.has_runtime_root && opts.runtime_root == "/tmp/rt"
+}
+
+test "parse_args handles idle aliases, --no-idle, --in-process-gpu, and --help" {
+    let r1 = parse_args(["--idle-shutdown-secs", "90"], EnvInput.empty())
+    let .Ok { opts: o1, .. } = move r1 else { assert false; return }
+    assert o1.has_idle_shutdown && o1.idle_shutdown_secs == 90
+
+    let r2 = parse_args(["--idle-timeout", "30", "--no-idle", "--in-process-gpu"], EnvInput.empty())
+    let .Ok { opts: o2, .. } = move r2 else { assert false; return }
+    assert o2.has_idle_shutdown && o2.idle_shutdown_secs == 0
+    assert o2.in_process_gpu && o2.gpu_set && o2.gpu && o2.gpu_reason == "--in-process-gpu"
+
+    let r3 = parse_args(["--session", "s", "--help"], EnvInput.empty())
+    assert r3 is .Help
+
+    let r4 = parse_args(["-h"], EnvInput.empty())
+    assert r4 is .Help
+}
+
+test "parse_args rejects unknown flags, missing values, bad numbers, and conflicts" {
+    let r_unk = parse_args(["--bogus"], EnvInput.empty())
+    let .Err { message: m_unk, show_usage: u_unk } = move r_unk else { assert false; return }
+    assert m_unk == "ba-daemon: unknown argument '--bogus'"
+    assert u_unk
+
+    let r_miss = parse_args(["--socket"], EnvInput.empty())
+    let .Err { message: m_miss, show_usage: u_miss } = move r_miss else { assert false; return }
+    assert m_miss == "ba-daemon: unknown argument '--socket'"
+    assert u_miss
+
+    let r_idle = parse_args(["--idle-shutdown", "abc"], EnvInput.empty())
+    let .Err { message: m_idle, show_usage: u_idle } = move r_idle else { assert false; return }
+    assert m_idle == "ba-daemon: invalid --idle-shutdown value 'abc' (expected seconds)"
+    assert !u_idle
+
+    let r_jobs = parse_args(["--max-jobs", "-1"], EnvInput.empty())
+    let .Err { message: m_jobs, show_usage: u_jobs } = move r_jobs else { assert false; return }
+    assert m_jobs == "ba-daemon: invalid --max-jobs value '-1'"
+    assert !u_jobs
+
+    let r_conf = parse_args(["--no-gpu", "--in-process-gpu"], EnvInput.empty())
+    let .Err { message: m_conf, show_usage: u_conf } = move r_conf else { assert false; return }
+    assert m_conf == "ba-daemon: --in-process-gpu conflicts with --no-gpu"
+    assert !u_conf
+
+    let r_ext = parse_args(["--disable-extension", "BadId"], EnvInput.empty())
+    let .Err { message: m_ext, show_usage: u_ext } = move r_ext else { assert false; return }
+    assert m_ext.contains("must start with a lowercase ASCII letter")
+    assert !u_ext
+}
+
+test "opts_to_bsl encodes defaults without unset optionals and includes all set fields" {
+    let def = DaemonOptions.defaults()
+    def.socket_path = "/tmp/d.sock"
+    def.runtime_root = "/tmp/rt"
+    let def_items = ba_bridge.decode_bsl(opts_to_bsl(def))
+    assert (bsl_find_first(def_items, "socket") ?? "") == "/tmp/d.sock"
+    assert (bsl_find_first(def_items, "session") ?? "") == "default"
+    assert (bsl_find_first(def_items, "runtime_root") ?? "") == "/tmp/rt"
+    assert (bsl_find_first(def_items, "max_jobs") ?? "") == "256"
+    assert (bsl_find_first(def_items, "in_process_gpu") ?? "") == "0"
+    assert (bsl_find_first(def_items, "park_on_idle") ?? "") == "0"
+    assert (bsl_find_first(def_items, "no_default_extensions") ?? "") == "0"
+    assert bsl_find_first(def_items, "token").is_none()
+    assert bsl_find_first(def_items, "gpu").is_none()
+    assert bsl_find_first(def_items, "gpu_reason").is_none()
+    assert bsl_find_first(def_items, "idle_shutdown_secs").is_none()
+    assert bsl_find_first(def_items, "config").is_none()
+    assert bsl_find_first(def_items, "log_level").is_none()
+    assert bsl_find_all(def_items, "disable_extension").is_empty()
+
+    let args: Vec<str> = [
+        "--socket", "/tmp/s.sock",
+        "--session", "s1",
+        "--token", "t1",
+        "--no-gpu",
+        "--idle-shutdown", "0",
+        "--config", "/tmp/c.toml",
+        "--park-on-idle",
+        "--max-jobs", "64",
+        "--log-level", "warn",
+        "--runtime-dir", "/tmp/r1",
+        "--no-default-extensions",
+        "--disable-extension", "ext.one",
+        "--disable-extension", "ext.two",
+    ]
+    let .Ok { opts, .. } = parse_args(args, EnvInput.empty()) else { assert false; return }
+    let items = ba_bridge.decode_bsl(opts_to_bsl(opts))
+    assert (bsl_find_first(items, "socket") ?? "") == "/tmp/s.sock"
+    assert (bsl_find_first(items, "session") ?? "") == "s1"
+    assert (bsl_find_first(items, "token") ?? "") == "t1"
+    assert (bsl_find_first(items, "gpu") ?? "") == "0"
+    assert (bsl_find_first(items, "gpu_reason") ?? "") == "--no-gpu"
+    assert (bsl_find_first(items, "idle_shutdown_secs") ?? "") == "0"
+    assert (bsl_find_first(items, "config") ?? "") == "/tmp/c.toml"
+    assert (bsl_find_first(items, "park_on_idle") ?? "") == "1"
+    assert (bsl_find_first(items, "max_jobs") ?? "") == "64"
+    assert (bsl_find_first(items, "log_level") ?? "") == "warn"
+    assert (bsl_find_first(items, "runtime_root") ?? "") == "/tmp/r1"
+    assert (bsl_find_first(items, "no_default_extensions") ?? "") == "1"
+    let disabled = bsl_find_all(items, "disable_extension")
+    assert disabled.len() == 2
+    assert disabled[0] == "ext.one"
+    assert disabled[1] == "ext.two"
+}
+
+test "usage_text includes version and options" {
+    let text = usage_text("0.7.5")
+    assert text.starts_with("ba-daemon 0.7.5\n\nUsage: ba-daemon [OPTIONS]\n")
+    assert text.contains("--no-default-extensions")
+    assert text.contains("--in-process-gpu")
+    assert text.contains("Farm broker: ba-daemon (--farm-home | --farm-worker) --resume [OPTIONS]")
+}

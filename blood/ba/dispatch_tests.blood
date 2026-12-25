@@ -1,0 +1,228 @@
+namespace ba_cli
+
+priv fn assert_vec_eq(actual: Vec<str>, expected: Vec<str>) {
+    assert actual.len() == expected.len()
+    let i: u64 = 0
+    while i < actual.len() {
+        assert actual[i] == expected[i]
+        i = i + 1
+    }
+}
+
+test "normalize_bake_tokens rewrites cycles aliases and csv arrays" {
+    let tokens: Vec<str> = [
+        "--object",
+        "Hero",
+        "--pass-filter",
+        "DIRECT,INDIRECT",
+        "--no-pass-direct",
+        "--no-pass-indirect",
+        "--no-pass-color",
+        "--selected-to-active",
+        "--selected-to-active=false",
+        "--sources",
+        "High,HighDetail",
+        "--high=Alt",
+        "--material-slots",
+        "0,1",
+        "--margin-type",
+        "ADJACENT_FACES",
+        "--normal-space",
+        "TANGENT",
+        "--normal-swizzle",
+        "POS_X,NEG_Y,POS_Z",
+        "--cage-extrusion",
+        "0.05",
+        "--cage-object",
+        "Cage",
+        "--format",
+        "png8",
+    ]
+    let expected: Vec<str> = [
+        "--object",
+        "Hero",
+        "--pass_filter=[\"DIRECT\",\"INDIRECT\"]",
+        "--pass_direct=false",
+        "--pass_indirect=false",
+        "--pass_color=false",
+        "--use_selected_to_active",
+        "--use_selected_to_active=false",
+        "--source_objects=[\"High\",\"HighDetail\"]",
+        "--source_objects=[\"Alt\"]",
+        "--material_slots=[0,1]",
+        "--margin_type",
+        "ADJACENT_FACES",
+        "--normal_space",
+        "TANGENT",
+        "--normal_swizzle",
+        "POS_X,NEG_Y,POS_Z",
+        "--cage_extrusion",
+        "0.05",
+        "--cage_object",
+        "Cage",
+        "--format",
+        "png8",
+    ]
+    let got = normalize_bake_tokens(tokens, true)
+    assert_vec_eq(got, expected)
+}
+
+test "normalize_bake_tokens preserves bracketed arrays and inline equals" {
+    let bracketed: Vec<str> = ["--sources", "[\"A\",\"B\"]", "--pass-filter= [\"COLOR\"]"]
+    let expected_bracketed: Vec<str> = [
+        "--source_objects",
+        "[\"A\",\"B\"]",
+        "--pass_filter= [\"COLOR\"]",
+    ]
+    assert_vec_eq(normalize_bake_tokens(bracketed, true), expected_bracketed)
+
+    let inline_eq: Vec<str> = [
+        "--uv-map=UV-Main=1",
+        "--image-name=",
+        "--no-pass-direct=true",
+        "--no-pass-indirect=false",
+        "--no-pass-color=1",
+    ]
+    let expected_inline: Vec<str> = [
+        "--uv_map=UV-Main=1",
+        "--image_name=",
+        "--no_pass_direct=true",
+        "--no_pass_indirect=false",
+        "--no_pass_color=1",
+    ]
+    assert_vec_eq(normalize_bake_tokens(inline_eq, true), expected_inline)
+}
+
+test "normalize_bake_tokens csv edge cases and escaping" {
+    let tokens: Vec<str> = [
+        "--material-slots",
+        " 0 , +2 , -1 , ",
+        "--material-slots=0,bad",
+        "--material-slots=",
+        "--sources",
+        "A\"B, C\\D",
+        "--sources",
+        "--format",
+        "exr32",
+        "--high",
+    ]
+    let expected: Vec<str> = [
+        "--material_slots=[0,2,-1]",
+        "--material_slots=[\"0\",\"bad\"]",
+        "--material_slots=[]",
+        "--source_objects=[\"A\\\"B\",\"C\\\\D\"]",
+        "--source_objects",
+        "--format",
+        "exr32",
+        "--source_objects",
+    ]
+    assert_vec_eq(normalize_bake_tokens(tokens, true), expected)
+}
+
+test "normalize_bake_tokens snow mode skips cycles aliases" {
+    let tokens: Vec<str> = [
+        "--output-dir",
+        "snow-out",
+        "--cache-dir=/tmp/snow-cache",
+        "--high",
+        "X",
+        "--sources",
+        "A,B",
+        "--selected-to-active",
+        "--no-pass-direct",
+        "--no-pass-indirect",
+        "--no-pass-color",
+    ]
+    let expected: Vec<str> = [
+        "--output_dir",
+        "snow-out",
+        "--cache_dir=/tmp/snow-cache",
+        "--high",
+        "X",
+        "--sources",
+        "A,B",
+        "--selected_to_active",
+        "--no_pass_direct",
+        "--no_pass_indirect",
+        "--no_pass_color",
+    ]
+    assert_vec_eq(normalize_bake_tokens(tokens, false), expected)
+}
+
+test "normalize_bake_tokens preserves double dash and positionals" {
+    let tokens: Vec<str> = [
+        "pos-one",
+        "-h",
+        "--uv-map",
+        "my-uv-map",
+        "--",
+        "--uv-map",
+        "--no-pass-direct",
+        "--sources",
+        "A,B",
+        "tail-arg",
+    ]
+    let expected: Vec<str> = [
+        "pos-one",
+        "-h",
+        "--uv_map",
+        "my-uv-map",
+        "--",
+        "--uv-map",
+        "--no-pass-direct",
+        "--sources",
+        "A,B",
+        "tail-arg",
+    ]
+    assert_vec_eq(normalize_bake_tokens(tokens, true), expected)
+}
+
+test "classify_command routes subcommands aliases and registry commands" {
+    assert classify_command("farm", false) == CommandRoute.Subcmd { verb: "farm" }
+    assert classify_command("worker", false) == CommandRoute.Subcmd { verb: "worker" }
+    assert classify_command("ext", false) == CommandRoute.Subcmd { verb: "extension" }
+    assert classify_command("extension", false) == CommandRoute.Subcmd { verb: "extension" }
+    assert classify_command("mcp", true) == CommandRoute.Subcmd { verb: "mcp" }
+    assert classify_command("update", true) == CommandRoute.Subcmd { verb: "update" }
+    assert classify_command("changelog", true) == CommandRoute.Subcmd { verb: "changelog" }
+    assert classify_command("daemon", false) == CommandRoute.Subcmd { verb: "daemon" }
+    assert classify_command("observe", false) == CommandRoute.Subcmd { verb: "observe" }
+    assert classify_command("fluid", false) == CommandRoute.Subcmd { verb: "fluid" }
+    assert classify_command("diag", true) == CommandRoute.Subcmd { verb: "diag" }
+    assert classify_command("gpu", false) == CommandRoute.Subcmd { verb: "gpu" }
+    assert classify_command("image", false) == CommandRoute.Subcmd { verb: "image" }
+    assert classify_command("texture", false) == CommandRoute.Subcmd { verb: "texture" }
+    assert classify_command("edit", false) == CommandRoute.Edit
+
+    assert classify_command("render.sequence", false) == CommandRoute.RenderSequence
+    assert classify_command("status", true) == CommandRoute.StatusEmpty
+    assert classify_command("status", false) == CommandRoute.Registry { cmd: "status", bake: BakeNorm.None }
+
+    assert canonical_command("lint") == "scene.lint"
+    assert classify_command("lint", false) == CommandRoute.Registry { cmd: "scene.lint", bake: BakeNorm.None }
+    assert classify_command("scene.lint", false) == CommandRoute.Registry { cmd: "scene.lint", bake: BakeNorm.None }
+
+    assert classify_command("bake", false) == CommandRoute.Registry { cmd: "bake", bake: BakeNorm.Cycles }
+    assert classify_command("bake.cycles", false) == CommandRoute.Registry { cmd: "bake.cycles", bake: BakeNorm.Cycles }
+    assert classify_command("bake.snow", false) == CommandRoute.Registry { cmd: "bake.snow", bake: BakeNorm.KebabOnly }
+    assert classify_command("bake.maps", false) == CommandRoute.Registry { cmd: "bake.maps", bake: BakeNorm.None }
+    assert classify_command("bake.physics", false) == CommandRoute.Registry { cmd: "bake.physics", bake: BakeNorm.None }
+
+    assert classify_command("asset.import", false) == CommandRoute.Registry { cmd: "asset.import", bake: BakeNorm.None }
+    assert classify_command("render.frame", false) == CommandRoute.Registry { cmd: "render.frame", bake: BakeNorm.None }
+    assert classify_command("spatial.lasso", false) == CommandRoute.Registry { cmd: "spatial.lasso", bake: BakeNorm.None }
+    assert classify_command("session.info", true) == CommandRoute.Registry { cmd: "session.info", bake: BakeNorm.None }
+}
+
+test "has_help_flag and prepend_arg helpers" {
+    let none: Vec<str> = ["--object", "Hero"]
+    let short_h: Vec<str> = ["--object", "-h"]
+    let long_h: Vec<str> = ["--help"]
+    assert !has_help_flag(none)
+    assert has_help_flag(short_h)
+    assert has_help_flag(long_h)
+
+    let tail: Vec<str> = ["--a", "1"]
+    let expected: Vec<str> = ["spatial.visual_diff", "--a", "1"]
+    assert_vec_eq(prepend_arg("spatial.visual_diff", tail), expected)
+}

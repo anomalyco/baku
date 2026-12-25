@@ -1,0 +1,1124 @@
+namespace ba_cli
+
+// Global flag parsing and command dispatch table for the pure-Blood `ba` CLI.
+// Mirrors `crates/ba-cli/src/args.rs` for full parity.
+
+pub const EXIT_OK: i32 = 0
+pub const EXIT_FAILURE: i32 = 1
+pub const EXIT_USAGE: i32 = 2
+pub const EXIT_NOT_FOUND: i32 = 3
+pub const EXIT_STATE: i32 = 5
+pub const EXIT_CHECK_FAILED: i32 = 6
+
+/// Matches `ba_supervisor::receipt::MAX_KEY_BYTES`.
+pub const MAX_REQUEST_KEY_BYTES: u64 = 128
+
+/// Shared global options contract used by all `blood/ba/*.blood` modules.
+pub struct Globals {
+    pub session: str
+    pub has_session: bool
+    pub runtime_dir: str
+    pub socket: str
+    pub token: str
+    pub native: bool
+    pub native_strict: bool
+    pub daemon: bool
+    pub no_start: bool
+    pub pretty: bool
+    pub quiet: bool
+    pub request_key: str
+    pub timeout_secs: str
+    pub gpu: str            // "", "true", "false"
+    pub no_default_exts: bool
+    pub disable_exts: Vec<str>
+    pub extra_kv: Vec<str>  // any additional Globals fields as [k, v, ...]
+}
+
+pub fn default_globals() -> Globals {
+    Globals {
+        session: "",
+        has_session: false,
+        runtime_dir: "",
+        socket: "",
+        token: "",
+        native: false,
+        native_strict: false,
+        daemon: false,
+        no_start: false,
+        pretty: false,
+        quiet: false,
+        request_key: "",
+        timeout_secs: "",
+        gpu: "",
+        no_default_exts: false,
+        disable_exts: Vec.new<str>(),
+        extra_kv: Vec.new<str>(),
+    }
+}
+
+fn bool_flag_str(v: bool) -> str {
+    if v { "1" } else { "0" }
+}
+
+pub fn extra_kv_get(g: Globals, key: str) -> Option<str> {
+    let i: u64 = 0
+    while i + 1 < g.extra_kv.len() {
+        if g.extra_kv[i] == key {
+            return .Some(g.extra_kv[i + 1].clone())
+        }
+        i = i + 2
+    }
+    .None
+}
+
+pub fn extra_kv_set(mut g: Globals, key: str, val: str) {
+    let i: u64 = 0
+    while i + 1 < g.extra_kv.len() {
+        if g.extra_kv[i] == key {
+            let _ = std.Vec.replace(mut g.extra_kv, i + 1, val.clone()) ?? ""
+            return
+        }
+        i = i + 2
+    }
+    g.extra_kv.push(key.clone())
+    g.extra_kv.push(val.clone())
+}
+
+/// Encode `Globals` as packed little-endian BSL1 key/value pairs.
+///
+/// `extra_kv` keys emitted by `parse_args`:
+///   - `"idle_shutdown_secs"`: decimal u64 string when `--idle-shutdown` is given.
+///   - `"has_token"`: `"1"` when `--token ""` (explicit empty token) is given.
+pub fn globals_to_bsl(g: Globals) -> Vec<u8> {
+    let kv = Vec.new<str>()
+    if g.has_session {
+        ba_bridge.push_kv(mut kv, "session", g.session)
+    }
+    if !g.runtime_dir.is_empty() {
+        ba_bridge.push_kv(mut kv, "runtime_dir", g.runtime_dir)
+    }
+    if !g.socket.is_empty() {
+        ba_bridge.push_kv(mut kv, "socket", g.socket)
+    }
+    let explicit_empty_token = match extra_kv_get(g, "has_token") {
+        .Some(v) => v == "1"
+        .None => false
+    }
+    if !g.token.is_empty() || explicit_empty_token {
+        ba_bridge.push_kv(mut kv, "token", g.token)
+    }
+    ba_bridge.push_kv(mut kv, "native", bool_flag_str(g.native))
+    ba_bridge.push_kv(mut kv, "native_strict", bool_flag_str(g.native_strict))
+    ba_bridge.push_kv(mut kv, "daemon", bool_flag_str(g.daemon))
+    ba_bridge.push_kv(mut kv, "no_start", bool_flag_str(g.no_start))
+    ba_bridge.push_kv(mut kv, "pretty", bool_flag_str(g.pretty))
+    ba_bridge.push_kv(mut kv, "quiet", bool_flag_str(g.quiet))
+    if !g.request_key.is_empty() {
+        ba_bridge.push_kv(mut kv, "request_key", g.request_key)
+    }
+    if !g.timeout_secs.is_empty() {
+        ba_bridge.push_kv(mut kv, "timeout_secs", g.timeout_secs)
+    }
+    if !g.gpu.is_empty() {
+        ba_bridge.push_kv(mut kv, "gpu", g.gpu)
+    }
+    ba_bridge.push_kv(mut kv, "no_default_exts", bool_flag_str(g.no_default_exts))
+    for ext in g.disable_exts {
+        ba_bridge.push_kv(mut kv, "disable_ext", ext)
+    }
+    let i: u64 = 0
+    while i + 1 < g.extra_kv.len() {
+        ba_bridge.push_kv(mut kv, g.extra_kv[i], g.extra_kv[i + 1])
+        i = i + 2
+    }
+    ba_bridge.encode_bsl(kv)
+}
+
+/// Precedence: `--session`, then `$BAKU_SESSION`, then `"default"`.
+pub fn session_name(g: Globals) -> str needs { std.sys.Env } {
+    if g.has_session {
+        return g.session.clone()
+    }
+    if std.sys.Env.var("BAKU_SESSION") is .Some(s) {
+        if !s.is_empty() {
+            return s
+        }
+    }
+    "default"
+}
+
+pub struct ParseError {
+    pub code: str
+    pub message: str
+    pub hint: str
+    pub exit_code: i32
+}
+
+fn parse_err(message: str) -> ParseError {
+    ParseError {
+        code: "PARSE_ERROR",
+        message: message.clone(),
+        hint: "",
+        exit_code: EXIT_USAGE,
+    }
+}
+
+fn parse_err_hint(message: str, hint: str) -> ParseError {
+    ParseError {
+        code: "PARSE_ERROR",
+        message: message.clone(),
+        hint: hint.clone(),
+        exit_code: EXIT_USAGE,
+    }
+}
+
+fn validation_err_hint(message: str, hint: str) -> ParseError {
+    ParseError {
+        code: "VALIDATION_ERROR",
+        message: message.clone(),
+        hint: hint.clone(),
+        exit_code: EXIT_USAGE,
+    }
+}
+
+pub enum Invocation {
+    Help
+    SubHelp(str)
+    Version
+    Guide(Vec<str>)
+    Describe(Vec<str>)
+    Commands(Vec<str>)
+    Search(Vec<str>)
+    Daemon(Vec<str>)
+    SessionList(Vec<str>)
+    Observe(Vec<str>)
+    Extension(Vec<str>)
+    ClothPresets
+    SoftbodyPresets
+    Fluid(Vec<str>)
+    Worker(Vec<str>)
+    Mcp(Vec<str>)
+    Update(Vec<str>)
+    Changelog(Vec<str>)
+    RunScript(Vec<str>)
+    Run { cmd: str, args: Vec<str> }
+}
+
+pub struct Parsed {
+    pub command: Option<str>
+    pub globals: Globals
+    pub invocation: Invocation
+    pub warning: str
+}
+
+const MCP_USAGE: str = "Usage: ba mcp [--session NAME] [--runtime-dir PATH] [--edit DIR] [--extensions DIR] [--no-output-schema]"
+
+pub const BAKE_USAGE: str = "Usage: ba bake --object NAME --path FILE.png|.exr [OPTIONS]\n\nBake one map of a scene object's material to an image (Cycles bake through ba-cycles-worker).\n  --object NAME           object to bake\n  --path FILE             output image path (.png or .exr)\n  --type TYPE             COMBINED (default), DIFFUSE, GLOSSY, TRANSMISSION, AO, SHADOW, EMIT,\n                          ENVIRONMENT, NORMAL, ROUGHNESS, UV or POSITION\n  --resolution N          square image size in pixels (default 1024; up to 16384)\n  --width N               image width in pixels (up to 16384)\n  --height N              image height in pixels (up to 16384)\n  --samples N             samples per pixel (default 16)\n  --margin N              margin around UV islands in pixels (default 16)\n  --margin-type TYPE      EXTEND or ADJACENT_FACES (default ADJACENT_FACES)\n  --device DEVICE         AUTO (default), GPU, CPU, METAL, OPTIX, CUDA, HIP or ONEAPI\n  --pass-filter CSV       comma-separated passes: DIRECT,INDIRECT,COLOR,DIFFUSE,GLOSSY,TRANSMISSION,EMIT\n  --pass-direct BOOL      include direct lighting (--no-pass-direct to omit)\n  --pass-indirect BOOL    include indirect lighting (--no-pass-indirect to omit)\n  --pass-color BOOL       multiply by surface color (--no-pass-color to omit)\n  --normal-space SPACE    TANGENT (default), OBJECT or WORLD (NORMAL bakes)\n  --normal-r AXIS         swizzle for red: POS_X, POS_Y, POS_Z, NEG_X, NEG_Y or NEG_Z\n  --normal-g AXIS         swizzle for green: POS_X, POS_Y, POS_Z, NEG_X, NEG_Y or NEG_Z\n  --normal-b AXIS         swizzle for blue: POS_X, POS_Y, POS_Z, NEG_X, NEG_Y or NEG_Z\n  --normal-swizzle AXES   comma-separated swizzle, e.g. POS_X,NEG_Y,POS_Z\n  --material-slots CSV    material slot indices to bake (e.g. 0,1)\n  --selected-to-active    bake from source objects onto this object (high-to-low)\n  --sources CSV           source objects for --selected-to-active (alias --high)\n  --use-cage BOOL         cast rays through a cage mesh (default false)\n  --cage-object NAME      cage mesh object for --use-cage\n  --cage-extrusion N      cage extrusion distance (default 0.1)\n  --max-ray-distance N    maximum ray distance for selected-to-active and cage rays\n  --uv-map NAME           target UV layer to bake into (defaults to active UV)\n  --format FORMAT         auto (default), exr32, png16 or png8\n  --image-name NAME       output image name\n  --frame N               frame to evaluate before baking\n  --unwrap true           unwrap first; only for meshes missing UVs\n  --uv JSON_PAIRS         supply one [u,v] pair per triangle corner instead\n\nExamples:\n  ba bake --object Hero --path hero_ao.png --type AO\n  ba bake --object Hero --path hero_lightmap.exr --type COMBINED --samples 128 --resolution 1024 --margin 16 --margin-type ADJACENT_FACES --device GPU\n  ba bake --object Hero --path hero_normal.png --type NORMAL --selected-to-active --sources High --cage-object Cage --cage-extrusion 0.05 --normal-space TANGENT --normal-swizzle POS_X,NEG_Y,POS_Z --format png8\n"
+
+pub const RIGID_USAGE: str = "Usage: ba rigid <presets|solve> [OPTIONS]\n\nRigid-body solve: same as bake.physics with kind forced to RIGIDBODY (alias RIGID_BODY), to_keyframes true by default.\n  presets                                      list solver quality presets (preview, balanced, quality)\n  solve [--objects NAMES] [--frame_start N] [--frame_end N] [--frame_step N]\n        [--solver AUTO|BULLET|GPU] [--rigid_preset preview|balanced|quality]\n        [--to_keyframes true|false] [--overwrite true|false]\n\nExamples:\n  ba rigid presets\n  ba rigid solve --frame_start 1 --frame_end 48 --solver GPU --rigid_preset preview\n"
+
+pub const WORKER_USAGE: str = "Usage:\n  ba worker join                     print this worker's public id, then read one ticket (hidden tty)\n  ba worker join -                   the same, reading one bounded ticket line from stdin\n  ba worker join --token --ephemeral\n                                     run a disposable foreground worker until disconnected;\n                                     read BAKU_JOIN_TOKEN or one bounded line from a private pipe\n  ba [--session NAME] worker invite [--lifetime SECONDS]\n                                     write one single-use cloud ticket to a private stdout pipe;\n                                     lifetime 1-86400 seconds (default 3600), redeem within 5 min;\n                                     stderr shows the public id for render.sequence --invite or revoke\n  ba [--session NAME] worker host <worker-id>\n                                     authorize NAME (default: the selected session) on a worker;\n                                     print its ticket, or nothing when the worker is already trusted\n  ba [--session NAME] worker unhost <worker-id>\n                                     remove the named render grant, which survives session shutdown\n  ba worker revoke <id>              revoke an invite or remove every grant to that worker\n\nA worker or home id is 64 hex characters; an invite id is 32. Never put a ticket in argv or logs.\nCloud invites require relay enabled in farm-policy.json (or loopback in an isolated test).\nThe ba-daemon installed beside this ba performs the operation, in this runtime folder\n(--runtime-dir, BAKU_RUNTIME_DIR, ~/.baku).\n"
+
+fn is_value_global(name: str) -> bool {
+    name == "session" ||
+        name == "socket" ||
+        name == "token" ||
+        name == "runtime-dir" ||
+        name == "request-key" ||
+        name == "idle-shutdown" ||
+        name == "disable-extension"
+}
+
+fn is_bool_global(name: str) -> bool {
+    name == "pretty" ||
+        name == "no-start" ||
+        name == "no-default-extensions" ||
+        name == "daemon" ||
+        name == "legacy-blender"
+}
+
+fn is_global_name(name: str) -> bool {
+    is_value_global(name) || is_bool_global(name)
+}
+
+fn env_enabled(name: str) -> bool needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => v == "1"
+        .None => false
+    }
+}
+
+fn check_backend_conflict(g: Globals) -> Option<ParseError> {
+    if g.daemon && (g.native || g.native_strict) {
+        return .Some(parse_err_hint(
+            "cannot combine --daemon with --native or --native-strict",
+            "Choose one host (BA_DAEMON=1 conflicts with BA_NATIVE=1); omit both for the default.",
+        ))
+    }
+    .None
+}
+
+fn substr_owned(s: str, start: u64, end: u64) -> str {
+    let v: view str = s[start..end]
+    v.to_owned()
+}
+
+fn expand_home_with(raw: str, home: str) -> str {
+    if home.is_empty() {
+        return raw.clone()
+    }
+    if raw == "~" {
+        return home.clone()
+    }
+    if raw.starts_with("~/") {
+        let tail = substr_owned(raw, 2, raw.len())
+        return std.path.join(home, tail)
+    }
+    raw.clone()
+}
+
+fn make_absolute(raw: str, home: str, cwd: str) -> str {
+    let expanded = expand_home_with(raw, home)
+    if expanded.starts_with("/") || cwd.is_empty() {
+        return expanded
+    }
+    std.path.join(cwd, expanded)
+}
+
+fn split_global(arg: str) -> Option<(str, str)> {
+    if !arg.starts_with("--") {
+        return .None
+    }
+    let body: view str = arg[2..arg.len()]
+    let eq_res = try body.find("=")
+    let eq = match eq_res {
+        .Ok(idx) => idx
+        .Err(_) => return .None
+    }
+    if eq == 0 {
+        return .None
+    }
+    let name = substr_owned(arg, 2, 2 + eq)
+    let val = substr_owned(arg, 3 + eq, arg.len())
+    .Some((name, val))
+}
+
+fn ascii_lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c >= 65u8 && c <= 90u8 {
+            b.push_byte(c + 32u8)
+        } else {
+            b.push_byte(c)
+        }
+        i = i + 1
+    }
+    try { b.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+fn parse_bool(raw: str) -> Option<bool> {
+    let v = ascii_lower(raw.trim())
+    if v == "1" || v == "true" || v == "yes" || v == "on" {
+        return .Some(true)
+    }
+    if v == "0" || v == "false" || v == "no" || v == "off" {
+        return .Some(false)
+    }
+    .None
+}
+
+fn non_empty(flag: str, value: str) -> Result<str, ParseError> {
+    if value.is_empty() {
+        let example = if flag == "session" {
+            "--session hero"
+        } else if flag == "socket" {
+            "--socket /path/to/daemon.sock"
+        } else if flag == "request-key" {
+            "--request-key open-shot04-1"
+        } else {
+            "--runtime-dir /path/to/runtime"
+        }
+        return .Err(parse_err_hint(
+            "--$flag must not be empty",
+            "Pass a value, e.g. $example, or leave --$flag out.",
+        ))
+    }
+    .Ok(value.clone())
+}
+
+fn check_conflict(flag: str, has_existing: bool, existing: str, incoming: str) -> Option<ParseError> {
+    if has_existing && existing != incoming {
+        return .Some(parse_err_hint(
+            "conflicting --$flag values: '$existing' vs '$incoming'",
+            "Pass --$flag only once.",
+        ))
+    }
+    .None
+}
+
+fn validate_request_key(key: str) -> Option<ParseError> {
+    let ok = key.len() <= MAX_REQUEST_KEY_BYTES
+    let i: u64 = 0
+    while ok && i < key.len() {
+        let c = key.byte(i)
+        if c < 0x21u8 || c > 0x7eu8 {
+            ok = false
+        }
+        i = i + 1
+    }
+    if ok {
+        return .None
+    }
+    .Some(validation_err_hint(
+        "--request-key must be 1-$MAX_REQUEST_KEY_BYTES printable ASCII characters",
+        "Use one stable key per logical open/reset attempt, e.g. --request-key open-shot04-1.",
+    ))
+}
+
+fn validate_extension_id(id: str) -> Option<ParseError> {
+    if id.len() < 2 || id.len() > 64 {
+        return .Some(parse_err("extension id '$id' must be 2..=64 ASCII characters"))
+    }
+    let first = id.byte(0)
+    if first < 97u8 || first > 122u8 {
+        return .Some(parse_err("extension id '$id' must start with a lowercase ASCII letter"))
+    }
+    let last = id.byte(id.len() - 1)
+    if last == 46u8 || last == 45u8 || last == 95u8 || id.contains("..") {
+        return .Some(parse_err("extension id '$id' has invalid punctuation"))
+    }
+    let i: u64 = 0
+    while i < id.len() {
+        let c = id.byte(i)
+        let is_lower = c >= 97u8 && c <= 122u8
+        let is_digit = c >= 48u8 && c <= 57u8
+        let is_punct = c == 46u8 || c == 95u8 || c == 45u8
+        if !is_lower && !is_digit && !is_punct {
+            return .Some(parse_err("extension id '$id' contains disallowed characters"))
+        }
+        i = i + 1
+    }
+    .None
+}
+
+fn apply_global(
+    mut g: Globals,
+    mut has_token: bool,
+    name: str,
+    value: str,
+    home: str,
+) -> Option<ParseError> {
+    if name == "session" {
+        let clean = match non_empty(name, value) {
+            .Ok(v) => v
+            .Err(e) => return .Some(e)
+        }
+        if check_conflict("session", g.has_session, g.session, clean) is .Some(e) {
+            return .Some(e)
+        }
+        g.session = clean
+        g.has_session = true
+        return .None
+    }
+    if name == "socket" {
+        let clean = match non_empty(name, value) {
+            .Ok(v) => v
+            .Err(e) => return .Some(e)
+        }
+        if check_conflict("socket", !g.socket.is_empty(), g.socket, clean) is .Some(e) {
+            return .Some(e)
+        }
+        g.socket = expand_home_with(clean, home)
+        return .None
+    }
+    if name == "token" {
+        if has_token && g.token != value {
+            return .Some(parse_err_hint("conflicting --token values", "Pass --token only once."))
+        }
+        g.token = value.clone()
+        has_token = true
+        return .None
+    }
+    if name == "request-key" {
+        let clean = match non_empty(name, value) {
+            .Ok(v) => v
+            .Err(e) => return .Some(e)
+        }
+        if check_conflict("request-key", !g.request_key.is_empty(), g.request_key, clean) is .Some(e) {
+            return .Some(e)
+        }
+        if validate_request_key(clean) is .Some(e) {
+            return .Some(e)
+        }
+        g.request_key = clean
+        return .None
+    }
+    if name == "runtime-dir" {
+        let clean = match non_empty(name, value) {
+            .Ok(v) => v
+            .Err(e) => return .Some(e)
+        }
+        if check_conflict("runtime-dir", !g.runtime_dir.is_empty(), g.runtime_dir, clean) is .Some(e) {
+            return .Some(e)
+        }
+        g.runtime_dir = expand_home_with(clean, home)
+        return .None
+    }
+    if name == "idle-shutdown" {
+        let clean = match non_empty(name, value) {
+            .Ok(v) => v
+            .Err(e) => return .Some(e)
+        }
+        if extra_kv_get(g, "idle_shutdown_secs") is .Some(prev) {
+            if check_conflict("idle-shutdown", true, prev, clean) is .Some(e) {
+                return .Some(e)
+            }
+        }
+        let secs_opt: Option<u64> = try std.num.parse_u64(clean)
+        let secs = match secs_opt {
+            .Some(n) => n
+            .None => return .Some(parse_err_hint(
+                "--idle-shutdown expects non-negative seconds, got '$clean'",
+                "Pass --idle-shutdown 0 to disable idle shutdown.",
+            ))
+        }
+        extra_kv_set(mut g, "idle_shutdown_secs", "$secs")
+        return .None
+    }
+    if name == "disable-extension" {
+        if validate_extension_id(value) is .Some(e) {
+            return .Some(e)
+        }
+        if !g.disable_exts.contains(value) {
+            g.disable_exts.push(value.clone())
+        }
+        return .None
+    }
+    if name == "no-default-extensions" {
+        match parse_bool(value) {
+            .Some(b) => {
+                g.no_default_exts = b
+                return .None
+            }
+            .None => return .Some(parse_err("expected true or false"))
+        }
+    }
+    if name == "pretty" {
+        match parse_bool(value) {
+            .Some(b) => {
+                g.pretty = b
+                return .None
+            }
+            .None => return .Some(parse_err_hint(
+                "--pretty expects true/false, got '$value'",
+                "Use a bare --pretty, or --pretty=true|false (also 1/0, yes/no, on/off).",
+            ))
+        }
+    }
+    if name == "no-start" {
+        match parse_bool(value) {
+            .Some(b) => {
+                g.no_start = b
+                return .None
+            }
+            .None => return .Some(parse_err_hint(
+                "--no-start expects true/false, got '$value'",
+                "Use a bare --no-start, or --no-start=true|false (also 1/0, yes/no, on/off).",
+            ))
+        }
+    }
+    if name == "daemon" || name == "legacy-blender" {
+        match parse_bool(value) {
+            .Some(b) => {
+                g.daemon = b
+                return check_backend_conflict(g)
+            }
+            .None => return .Some(parse_err_hint(
+                "--daemon expects true/false, got '$value'",
+                "Use a bare --daemon, or --daemon=true|false (also 1/0, yes/no, on/off).",
+            ))
+        }
+    }
+    .Some(parse_err_hint(
+        "unknown global flag '--$name'",
+        "See ba --help for global flags.",
+    ))
+}
+
+fn misplaced_flag(flag: str) -> ParseError {
+    parse_err_hint(
+        "unknown global flag '$flag'",
+        "See ba --help for the global flags; a command's parameters go after the command name.",
+    )
+}
+
+fn set_mcp_edit(mut edit: Option<str>, raw: str, home: str, cwd: str) -> Option<ParseError> {
+    let value = raw.trim()
+    if value.is_empty() || value.starts_with("-") {
+        return .Some(parse_err_hint("--edit needs a project directory, not a flag", MCP_USAGE))
+    }
+    let path = make_absolute(value, home, cwd)
+    if edit is .Some(prev) {
+        if prev != path {
+            return .Some(parse_err_hint(
+                "conflicting --edit values: '$prev' vs '$value'",
+                "Bind one project directory: pass --edit once.",
+            ))
+        }
+    }
+    edit = .Some(path)
+    .None
+}
+
+fn parse_mcp_args(rest: Vec<str>, home: str, cwd: str) -> Result<Vec<str>, ParseError> {
+    let no_output_schema = false
+    let edit: Option<str> = .None
+    let extensions: Option<str> = .None
+    let i: u64 = 0
+    while i < rest.len() {
+        let arg = rest[i]
+        if arg == "--no-output-schema" {
+            no_output_schema = true
+            i = i + 1
+        } else if arg == "--edit" {
+            if i + 1 >= rest.len() {
+                return .Err(parse_err_hint("--edit needs a project directory", MCP_USAGE))
+            }
+            if set_mcp_edit(mut edit, rest[i + 1], home, cwd) is .Some(e) {
+                return .Err(e)
+            }
+            i = i + 2
+        } else if arg == "--extensions" {
+            if i + 1 >= rest.len() {
+                return .Err(parse_err_hint("--extensions expects a directory path", MCP_USAGE))
+            }
+            extensions = .Some(make_absolute(rest[i + 1], home, cwd))
+            i = i + 2
+        } else if arg.starts_with("--extensions=") {
+            let val = substr_owned(arg, 13, arg.len())
+            if val.is_empty() {
+                return .Err(parse_err_hint("--extensions expects a directory path", MCP_USAGE))
+            }
+            extensions = .Some(make_absolute(val, home, cwd))
+            i = i + 1
+        } else if arg.starts_with("--edit=") {
+            let val = substr_owned(arg, 7, arg.len())
+            if set_mcp_edit(mut edit, val, home, cwd) is .Some(e) {
+                return .Err(e)
+            }
+            i = i + 1
+        } else {
+            return .Err(parse_err_hint("unexpected argument '$arg' for mcp", MCP_USAGE))
+        }
+    }
+    let out = Vec.new<str>()
+    if no_output_schema {
+        out.push("--no-output-schema")
+    }
+    if edit is .Some(dir) {
+        out.push("--edit")
+        out.push(dir)
+    }
+    if extensions is .Some(dir) {
+        out.push("--extensions")
+        out.push(dir)
+    }
+    .Ok(out)
+}
+
+fn slice_from(items: Vec<str>, start: u64) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i = start
+    while i < items.len() {
+        out.push(items[i].clone())
+        i = i + 1
+    }
+    out
+}
+
+fn prepend_str(head: str, items: Vec<str>) -> Vec<str> {
+    let out = Vec.with_capacity<str>(items.len() + 1)
+    out.push(head.clone())
+    for item in items {
+        out.push(item.clone())
+    }
+    out
+}
+
+fn has_item(items: Vec<str>, needle: str) -> bool {
+    for item in items {
+        if item == needle {
+            return true
+        }
+    }
+    false
+}
+
+fn is_mesh_subcmd(s: str) -> bool {
+    s == "from_buffers" ||
+        s == "compare" ||
+        s == "evaluate" ||
+        s == "inspect" ||
+        s == "remesh" ||
+        s == "boolean" ||
+        s == "decimate"
+}
+
+fn finalize_globals(mut g: Globals, has_token: bool) {
+    if has_token && g.token.is_empty() {
+        extra_kv_set(mut g, "has_token", "1")
+    }
+}
+
+/// Parse CLI arguments (excluding `argv[0]`) using the live process environment.
+pub fn parse_args(argv: Vec<str>) -> Result<Parsed, ParseError>
+    needs { std.sys.Env, std.sys.Stdio } {
+    let env_native = env_enabled("BA_NATIVE")
+    let env_daemon = env_enabled("BA_DAEMON") || env_enabled("BA_LEGACY_BLENDER")
+    let home = std.sys.Env.var("HOME") ?? ""
+    let cwd = std.sys.Env.var("PWD") ?? ""
+    let res = parse_args_with_env(argv, env_native, env_daemon, home, cwd)
+    match res {
+        .Ok(parsed) => {
+            if !parsed.warning.is_empty() {
+                std.sys.Stdio.eprintln(parsed.warning)
+            }
+            .Ok(parsed)
+        }
+        .Err(err) => .Err(err)
+    }
+}
+
+/// Pure, deterministic argument parser (excluding `argv[0]`).
+pub fn parse_args_with_env(
+    argv: Vec<str>,
+    env_native: bool,
+    env_daemon: bool,
+    home: str,
+    cwd: str,
+) -> Result<Parsed, ParseError> {
+    let globals = default_globals()
+    globals.native = env_native
+    globals.daemon = env_daemon
+    if check_backend_conflict(globals) is .Some(e) {
+        return .Err(e)
+    }
+
+    let has_token = false
+    let command: Option<str> = .None
+    let rest = Vec.new<str>()
+    let i: u64 = 0
+
+    while i < argv.len() {
+        let arg = argv[i]
+
+        // Everything after "--" goes verbatim to the command.
+        if arg == "--" {
+            if command.is_some() {
+                rest.push("--")
+                let j = i + 1
+                while j < argv.len() {
+                    rest.push(argv[j].clone())
+                    j = j + 1
+                }
+            } else if i + 1 < argv.len() {
+                command = .Some(argv[i + 1].clone())
+                let j = i + 2
+                while j < argv.len() {
+                    rest.push(argv[j].clone())
+                    j = j + 1
+                }
+            }
+            break
+        }
+
+        // Before the command, -h/--help and -V/--version short-circuit.
+        if command.is_none() && (arg == "-h" || arg == "--help") {
+            finalize_globals(mut globals, has_token)
+            return .Ok(Parsed {
+                command: .None,
+                globals,
+                invocation: .Help,
+                warning: "",
+            })
+        }
+        if command.is_none() && (arg == "-V" || arg == "--version") {
+            finalize_globals(mut globals, has_token)
+            return .Ok(Parsed {
+                command: .None,
+                globals,
+                invocation: .Version,
+                warning: "",
+            })
+        }
+
+        // Handle --name=value global flags anywhere before "--".
+        if split_global(arg) is .Some(pair) {
+            let name = pair.0
+            let value = pair.1
+            if is_global_name(name) {
+                if apply_global(mut globals, mut has_token, name, value, home) is .Some(e) {
+                    return .Err(e)
+                }
+                i = i + 1
+                continue
+            }
+            if command.is_none() {
+                return .Err(misplaced_flag(arg))
+            }
+            rest.push(arg.clone())
+            i = i + 1
+            continue
+        }
+
+        // `ba worker join --token --ephemeral`: `--token` takes NO value here.
+        let is_worker_join_token = arg == "--token" &&
+            (match command { .Some(c) => c == "worker", .None => false }) &&
+            rest.len() == 1 &&
+            rest[0] == "join" &&
+            i + 1 < argv.len() &&
+            argv[i + 1] == "--ephemeral"
+        if is_worker_join_token {
+            rest.push(arg.clone())
+            i = i + 1
+            continue
+        }
+
+        // Standalone global flags anywhere before "--".
+        if arg == "--pretty" || arg == "-p" {
+            globals.pretty = true
+            i = i + 1
+            continue
+        }
+        if arg == "--no-default-extensions" {
+            globals.no_default_exts = true
+            i = i + 1
+            continue
+        }
+        if arg == "--native" || arg == "--native-strict" {
+            globals.native = true
+            if arg == "--native-strict" {
+                globals.native_strict = true
+            }
+            if check_backend_conflict(globals) is .Some(e) {
+                return .Err(e)
+            }
+            i = i + 1
+            continue
+        }
+        if arg == "--daemon" || arg == "--legacy-blender" {
+            globals.daemon = true
+            if check_backend_conflict(globals) is .Some(e) {
+                return .Err(e)
+            }
+            i = i + 1
+            continue
+        }
+        if arg == "--no-start" {
+            globals.no_start = true
+            i = i + 1
+            continue
+        }
+        if arg == "--session" ||
+            arg == "--socket" ||
+            arg == "--token" ||
+            arg == "--runtime-dir" ||
+            arg == "--request-key" ||
+            arg == "--idle-shutdown" ||
+            arg == "--disable-extension" {
+            if i + 1 >= argv.len() {
+                return .Err(parse_err_hint(
+                    "$arg expects a value",
+                    "Example: ba --session hero session.ping",
+                ))
+            }
+            let flag_name = substr_owned(arg, 2, arg.len())
+            if apply_global(mut globals, mut has_token, flag_name, argv[i + 1], home) is .Some(e) {
+                return .Err(e)
+            }
+            i = i + 2
+            continue
+        }
+
+        if command.is_none() {
+            if arg.starts_with("-") && arg != "-" {
+                return .Err(misplaced_flag(arg))
+            }
+            command = .Some(arg.clone())
+            i = i + 1
+            continue
+        }
+
+        // Keep payload-bearing command flags paired with their value so a raw
+        // payload or path is never scanned as a global flag.
+        let cmd_str = match command { .Some(c) => c.clone(), .None => "" }
+        let json_switch = cmd_str == "changelog" ||
+            cmd_str == "update" ||
+            cmd_str == "session.list" ||
+            (cmd_str == "session" && rest.len() > 0 && rest[0] == "list")
+        if arg == "--params" || arg == "--file" || arg == "-f" || (arg == "--json" && !json_switch) {
+            rest.push(arg.clone())
+            if i + 1 < argv.len() {
+                rest.push(argv[i + 1].clone())
+                i = i + 2
+            } else {
+                i = i + 1
+            }
+            continue
+        }
+
+        rest.push(arg.clone())
+        i = i + 1
+    }
+
+    finalize_globals(mut globals, has_token)
+
+    let .Some(cmd) = command else {
+        return .Ok(Parsed {
+            command: .None,
+            globals,
+            invocation: .Help,
+            warning: "",
+        })
+    }
+
+    let wants_help = false
+    for tok in rest {
+        if tok == "--" {
+            break
+        }
+        if tok == "-h" || tok == "--help" {
+            wants_help = true
+            break
+        }
+    }
+    let first: Option<str> = if rest.len() > 0 { .Some(rest[0].clone()) } else { .None }
+    if wants_help {
+        if subcommand_help(cmd, first) is .Some(text) {
+            return .Ok(Parsed {
+                command: .Some(cmd),
+                globals,
+                invocation: .SubHelp(text),
+                warning: "",
+            })
+        }
+    }
+
+    if !globals.socket.is_empty() &&
+        has_item(rest, "--all") &&
+        (cmd == "session.shutdown" || (cmd == "session" && rest.len() > 0 && rest[0] == "stop")) {
+        return .Err(parse_err("cannot combine --socket and --all"))
+    }
+
+    let warning = ""
+    let invocation: Invocation = if cmd == "commands" {
+        .Commands(rest)
+    } else if cmd == "guide" || cmd == "help" {
+        .Guide(rest)
+    } else if cmd == "describe" {
+        .Describe(rest)
+    } else if cmd == "update" {
+        .Update(rest)
+    } else if cmd == "changelog" {
+        .Changelog(rest)
+    } else if cmd == "search" {
+        .Search(rest)
+    } else if cmd == "daemon" {
+        .Daemon(rest)
+    } else if cmd == "session" && rest.len() > 0 &&
+        (rest[0] == "list" || rest[0] == "watch" || rest[0] == "preview") {
+        .Observe(rest)
+    } else if cmd == "session.list" && has_item(rest, "--peer") {
+        .Observe(prepend_str("list", rest))
+    } else if cmd == "session" && rest.len() > 0 && rest[0] == "stop" {
+        .Daemon(rest)
+    } else if cmd == "session.shutdown" && rest.len() > 0 && rest[0] == "--all" {
+        .Daemon(prepend_str("stop", rest))
+    } else if cmd == "session.list" {
+        .SessionList(rest)
+    } else if cmd == "extension" || cmd == "ext" {
+        .Extension(rest)
+    } else if cmd == "cloth" || cmd == "cloth.solve" || cmd == "cloth.presets" {
+        let sub = ""
+        let tail = Vec.new<str>()
+        if cmd == "cloth" {
+            if rest.len() > 0 {
+                sub = rest[0].clone()
+                tail = slice_from(rest, 1)
+            }
+        } else {
+            sub = substr_owned(cmd, 6, cmd.len())
+            tail = rest
+        }
+        if sub == "presets" && tail.is_empty() {
+            .ClothPresets
+        } else if sub == "solve" {
+            tail.push("--kind")
+            tail.push("CLOTH")
+            tail.push("--solver")
+            tail.push("GPU")
+            .Run { cmd: "bake.physics", args: tail }
+        } else {
+            return .Err(parse_err(
+                "Usage: ba cloth presets | solve [--objects '[\"Coat\"]'] [--gpu_cloth '{\"preset\":\"denim\"}']",
+            ))
+        }
+    } else if cmd == "softbody" || cmd == "softbody.solve" || cmd == "softbody.presets" {
+        let sub = ""
+        let tail = Vec.new<str>()
+        if cmd == "softbody" {
+            if rest.len() > 0 {
+                sub = rest[0].clone()
+                tail = slice_from(rest, 1)
+            }
+        } else {
+            sub = substr_owned(cmd, 9, cmd.len())
+            tail = rest
+        }
+        if sub == "presets" && tail.is_empty() {
+            .SoftbodyPresets
+        } else if sub == "solve" {
+            tail.push("--kind")
+            tail.push("SOFT_BODY")
+            let has_solver = false
+            for a in tail {
+                if a == "--solver" || a.starts_with("--solver=") {
+                    has_solver = true
+                    break
+                }
+            }
+            if !has_solver {
+                tail.push("--solver")
+                tail.push("AUTO")
+            }
+            .Run { cmd: "bake.physics", args: tail }
+        } else {
+            return .Err(parse_err(
+                "Usage: ba softbody presets | solve [--objects '[\"Blob\"]'] [--gpu_softbody '{\"preset\":\"flesh\"}'] [--solver AUTO|GPU|BLENDER]",
+            ))
+        }
+    } else if cmd == "bake" {
+        .Run { cmd: "bake", args: rest }
+    } else if cmd == "fluid" {
+        .Fluid(rest)
+    } else if cmd == "rigid" {
+        if rest.is_empty() {
+            .SubHelp(RIGID_USAGE)
+        } else if rest[0] == "solve" {
+            .Run { cmd: "rigid.solve", args: slice_from(rest, 1) }
+        } else if rest[0] == "presets" {
+            .Run { cmd: "rigid.presets", args: slice_from(rest, 1) }
+        } else {
+            .Run { cmd: "rigid", args: rest }
+        }
+    } else if cmd == "worker" {
+        .Worker(rest)
+    } else if cmd == "run" {
+        .RunScript(rest)
+    } else if cmd == "mcp" {
+        match parse_mcp_args(rest, home, cwd) {
+            .Ok(mcp_args) => .Mcp(mcp_args)
+            .Err(e) => return .Err(e)
+        }
+    } else if cmd == "version" {
+        .Version
+    } else if cmd == "mesh" && rest.len() > 0 && is_mesh_subcmd(rest[0]) {
+        let sub = rest[0].clone()
+        .Run { cmd: "mesh.$sub", args: slice_from(rest, 1) }
+    } else if cmd == "job" {
+        if rest.is_empty() {
+            return .Err(parse_err_hint(
+                "'ba $cmd' needs a subcommand",
+                "Example: ba $cmd list.",
+            ))
+        }
+        let sub = rest[0].clone()
+        warning = "[ba] warning: ba $cmd $sub is deprecated; use ba $cmd.$sub instead"
+        .Run { cmd: "$cmd.$sub", args: slice_from(rest, 1) }
+    } else {
+        .Run { cmd: cmd.clone(), args: rest }
+    }
+
+    .Ok(Parsed {
+        command: .Some(cmd),
+        globals,
+        invocation,
+        warning,
+    })
+}
+
+/// Usage of the CLI's own subcommands for `--help`. Registry commands return `.None`
+/// so they print their `describe` text instead.
+pub fn subcommand_help(command: str, first: Option<str>) -> Option<str> {
+    if command == "session" {
+        if first is .Some(s) {
+            if s == "list" || s == "watch" || s == "preview" {
+                return .Some("ba session list [--peer PEER] [--json]\nba session watch [--peer PEER] SESSION [--interval-ms 100] [--once] [--format binary|json]\nba session preview --peer PEER SESSION --out LOCAL.png [--samples 4]\n")
+            }
+        }
+    }
+    let bare = match first {
+        .Some(arg) => arg.starts_with("-")
+        .None => true
+    }
+    if command == "changelog" {
+        return .Some("Usage: ba changelog [--json]       current release (latest on dev); --json works with any form\n       ba changelog --since VER    releases newer than VER, newest first\n       ba changelog --version VER  show one release\n       ba changelog --check VER    fail if release notes are missing\n       ba changelog --all | --list all notes or just versions, newest first\n")
+    }
+    if command == "update" {
+        return .Some("Usage: ba update [--channel stable|dev] [--check | --force] [--notes] [--prefix DIR] [--install-dir DIR]\nVerify the signed release checksums and install the latest build for this platform.\n--check verifies metadata and reports versions without writing files. --force reinstalls the same version.\n--notes includes the new changelog entries in the JSON receipt. --json is optional.\nChannel: --channel, BAKU_CHANNEL, install.json, then stable. Paths override BAKU_PREFIX and BAKU_INSTALL.\nThe previous version stays available to running sessions. Restart clients to reload the bundled skill.\n")
+    }
+    if command == "extension" || command == "ext" {
+        return .Some("Usage: ba ext <install|list|describe|verify|remove|enable|disable> [OPTIONS]\n\nManage verified, BLAKE3-locked Baku extensions for a project:\n  install <dir|archive> [--project DIR] [--grant e1,e2] [--fetch-assets]  verify & lock a package\n  fetch [ID] [--project DIR]                             stage verified remote assets\n  list [--project DIR]                                   origin, enabled and shadow status\n  enable|disable ID|--all-defaults [--project DIR]        persist user or project policy\n  list --query <q> [--limit 1..3] [--project DIR]        1-turn ranked search (max 3)\n  describe <id|ext:sel> [--operation OP] [--full]        inspect one operation schema\n  verify [--project DIR]                                 re-verify lock, blobs & index\n  remove <id> [--project DIR]                            remove from lock & re-index\n")
+    }
+    if command == "gpu" {
+        return .Some("Usage: ba gpu status | ba [--session NAME] gpu run -- PROGRAM [ARG...]\nRun an external GPU workload in the host queue. Baku renders and fluid solves already queue.\n")
+    }
+    if command == "rigid" {
+        return .Some(RIGID_USAGE)
+    }
+    if command == "bake" {
+        return .Some(BAKE_USAGE)
+    }
+    if command == "fluid.solve" || command == "ba.fluid.solve" {
+        return .Some("ba fluid solve --scene blood --frames 24 --out-dir /tmp/fluid\n  Standalone GPU simulation; prints JSON. Choose --preset, --recipe JSON, --res,\n  --format bfluid|ply|obj|vdb or --no-mesh. See ba fluid presets and ba fluid --help.\n  Runs in the session and can publish the surface into the scene. For collider,\n  wetting and cache options see ba describe bake.physics --full.\n\nRain: pinned puddle and glass droplets (world metres):\n  await ba.fluid.solve({scenario:'rain',frames:8,playback:'keyed',output_object:'Rain',\n    rain:{preset:'heavy_downpour',show_streaks:false,\n      puddle:{preset:'asphalt_puddle',center:[0,-1],radius:[1.5,1],road_z:0},\n      surface_drops:{preset:'glass_rain',origin:[-1,2,0.5],width_m:2,height_m:1.5,\n        count:4000,sliding:500}}});\n  ba fluid solve --scene rain --frames 8 --rain '{\"show_streaks\":false,\"surface_drops\":{\"preset\":\"glass_rain\"}}' --out-dir rain-cache\n  Use a new or empty directory. Pass just the inner rain object to --rain.\n  ba fluid presets lists rain_presets, receiver_presets.puddles and receiver_presets.surface_drops.\n  Use either or both receivers. show_streaks:false hides airborne streaks but keeps impacts and beads.\n  puddle replaces shallow_water. Set center:[x,y], radius:[rx,ry] and road_z in metres.\n  loop_frames:8..240 repeats only the puddle waves. Seek layer 'shallow_water'.\n  surface_drops replaces thin_film. Seek layer 'surface_drops'. count includes sliding;\n  min_mm and max_mm are footprint radii. mist:0..1 adds condensation cleared by trails.\n  From the bottom-left origin, tangent_u and tangent_v default to +X and +Z; wind:[0,3]\n  blows into the front (-Y). Use curvature (signed radians about V) or a sampled chart:\n  {resolution:[nx,ny],points:[[x,y,z],...]} in world metres, U fastest, max 65x65.\n  For macro, use a small shot patch and subdivisions:48. For Cycles shadow caustics,\n  name both caustic_light and caustic_receiver (a separate diffuse backing).\n  Set glass_contact:true only against solid refractive glass; leave false for a transparent proxy.\n\nTerrain example (metres):\n  await ba.fluid.solve({preset:'water',frames:48,fps:24,layers:['shallow_water'],\n    sequence_dir:'sheet',playback:'none',shallow_water:{resolution:[128,128],\n      origin_xy:[0,0],size_xy:[4,4],surface_z:0,base_depth_m:0.002,drag_rate:1,\n      capillary:{yield_pa:0,pool:{center:[2,2],radii:[1,1],depth_m:0.0015}}}})\n  shallow_water.bed or capillary.bed: one signed offset per cell, row-major,\n    from surface_z - base_depth_m. Initial depth = max(base_depth_m - bed, 0).\n    Set local_depth_m for a bed-following film (0 starts dry) and combine with\n    pool:{center,radii,depth_m} to add a localized pool on top of a dry slope.\n  shallow_water.sinks: [{center:[x,y],radius_m,rate_m_s?}] for street gullies/drains\n    (omit rate_m_s for full drain each step; finite rate drains up to rate_m_s*dt).\n  shallow_water.warmup_steps (alias settle_steps, 0..=2048): fast-forward GPU steps\n    before frame 1 without writing intermediate outputs.\n  shallow_water.capillary: sigma_n_m, density_kg_m3, viscosity, yield_pa, damping_s,\n    driver (keyed box), grout:{spacing,offset,width_m,depth_m}, and\n    drops:[{frame,center:[x,y],radius_m,impulse_m_s,volume_ml}] (same frame OK).\n  shallow_water.rain or capillary.rain: {rate_mm_hr|total_depth_mm,drop_radius_m,\n    seed,start_frame,end_frame}; frames are one-based and inclusive. total_depth_mm\n    distributes a storm evenly across start_frame..=end_frame (or warmup_steps).\n  shallow_water.textures: {out_dir,format:'png'|'exr'} writes raw depth, wetness,\n    flow, flow_accum (cumulative sum(h*|u|*dt) m^2) and maps.<fmt>.json (listed in\n    result.textures).\n  wetting.bake_uv: {out_dir,format,resolution:8..4096,object|receiver|collider}\n    auto-binds a UV-mapped scene mesh (or sticky mesh collider / corner_uvs):\n    // Create UV plane 'Wall' facing -X at x=0.55, then bake UV wetness maps:\n    await ba.fluid.solve({scenario:'wall_splat_rivulets',frames:24,playback:'none',\n      wetting:{bake_uv:{out_dir:'wet_uv',format:'png',resolution:256,object:'Wall'}}});\n")
+    }
+    if command == "cloth" {
+        return .Some("Usage: ba cloth presets | solve [bake.physics options]. See ba describe cloth.solve and ba describe bake.physics.\n")
+    }
+    if command == "softbody" {
+        return .Some("Usage: ba softbody presets | solve [bake.physics options]. See ba describe softbody.solve and ba describe bake.physics.\n")
+    }
+    if command == "fluid" {
+        return .Some("Usage: ba fluid <presets|solve|bench> [OPTIONS]\n\nRun the standalone pure-Rust + WGSL GPU fluid solver: no daemon, no Python.\nFor a release, build the visible set first. In ba.fluid.solve use <=25 mm cells, one head,\n  a sealed lintel/jamb and matching collider keyframes:[{frame:12,translation:[0,0,0]},\n  {frame:35,translation:[1,0,0]}]. Check every opening frame with scene.overlaps exact:true.\n  Mark walls, doors or props sticky:true. receivers:\"auto\" (default) catches wet trails on\n  all faces, including shaft returns. Explicit box-face lists override it; [] disables it.\n  Read ba describe bake.physics --full for wetting, meshing.surface_scale:2 and timing.\n  presets                                     list scenarios, liquid/gas/adhesion/rain presets (no GPU)\n  solve --scene rain --out-dir DIR [--preset NAME] [--rain JSON] [--particles P] [--frames F] [--frame-start N]\n  solve [--scene SCENARIO] [--preset NAME] [--recipe JSON] [--res N|x,y,z] [--frames F]\n        [--particles P] [--out-dir DIR] [--format bfluid|ply|obj|vdb] [--no-mesh]\n        [--layers liquid,spray,wetting,thin_film,shallow_water,vdb] [--thin-film] [--shallow-water] [--receivers auto|none]\n        [--frame-start N] [--preroll N] [--stride N] [--surface-scale 1|2] [--allow-coarse]\n  Default --surface-scale 2 uses sparse half-pitch sheets. --allow-coarse permits >25 mm preview cells.\n                                              simulate a scenario, print a JSON summary\n  bench [--scene blood|fireball] [--res N] [--frames F] [--particles P] [--no-mesh]\n                                              run the canonical GPU benchmark (JSON BenchReport)\n\nRain: bake a pinned puddle and glass droplets to a new or empty directory:\n  ba fluid solve --scene rain --preset heavy_downpour --frames 8 --rain '{\"show_streaks\":false,\"puddle\":{\"preset\":\"asphalt_puddle\",\"radius\":[1.5,1]},\"surface_drops\":{\"preset\":\"glass_rain\"}}' --out-dir rain-cache\n  Writes rain.json and samples. Frame numbers are absolute, starting at 1.\n  Default preset: steady_rain. --particles sets drops (1..=250000); rate_mm_hr sets intensity.\n  Supply preset and drops once, via flags or --rain JSON. Other keys include camera and canopies.\n  Use either or both receivers. show_streaks:false keeps impacts and beads while hiding airborne streaks.\n  Use puddle (radius:[rx,ry] in metres) or shallow_water; surface_drops or thin_film.\n  ba fluid presets lists rain_presets, receiver_presets.puddles and receiver_presets.surface_drops.\n  See ba describe fluid.solve for placement and script examples.\n\nLiquid recipes                 kg/m³    Pa·s     N/m     IOR    appearance\n  water                         1000    0.001    .072   1.333   clear, mobile\n  blood (= arterial_blood)      1060    0.0045   .058   1.380   garnet body, ruby thin sheets\n  thick_blood                   1080    0.35     .064   1.380   slow, clinging crimson\n  slime                         1080    0.68     .052   1.395   translucent green gel\n  goo (= ooze)                  1250    2.5      .080   1.420   dense green paste\n  honey                         1420    6        .068   1.490   clear amber ropes\n  oil                            895    0.077    .031   1.465   glossy gold film\n  milk                          1030    0.002    .048   1.345   scattering ivory\n  mercury                      13534    0.00153  .485      —   reflective, non-foaming\n  custom                        raw physics, meshing and optics; also omit preset on raw input\n\n  ba fluid solve --scene blood_spray --preset blood --recipe '{\"viscosity\":0.012,\"optics\":{\"roughness\":0.031}}'\n  Nested adhesion, whitewater, foam, meshing and optics patches inherit all omitted values.\n  ba fluid presets prints every setting. Use optics.absorption:[r,g,b] in m⁻¹, micro_ripple_scale in m.\n  V5: ba.fluid.solve supports emitters[].phase:{preset:\"honey\",viscosity:1.2,color:[1,0.5,0.05]}.\n  mixing_rate (s⁻¹) controls blending; 0 preserves ribbons. foam:{edge_affinity:2,dissolve_rate_s:0.8}.\n  4M slots, 12 surface markers/cell, 3–4 cell Narrow-Band FLIP collar at ≥1M slots.\n  --recipe '{\"narrow_band\":true}' forces it. --particles 10000000 expands the budget.\n  Half-pitch extraction defaults to 3 SDF passes and 2 Taubin pairs; check surface_scale for fallback.\n  Sheets: shallow_water or thin_film with resolution:[512,512] and capillary:{pool,grout,driver,drops}.\n  Use ba describe bake.physics --full for a keyed blade, pinning and independent waves up to 1024².\n\nHigh-level scenarios (pick one first — automatically couples the right 3D + 2D solvers):\n  wall_splat_rivulets  1 blood impact + sticky wall + 2D GPU thin-film rivulets (zero popcorn)\n  lake_splash          1 water plunge + 2D GPU shallow-water waves/wakes\n  swamp_plunge         1 viscous murky plunge + 2D GPU shallow-water damped wake\n  blood_spray          1 directional arterial spray + whitewater mist + Spatial PCA sheets\n  fireball             sparse 8^3-brick combustion fireball + smoke -> OpenVDB (.vdb)\n  smoke_plume          rising turbulent smoke plume -> OpenVDB (.vdb)\n\nAnimated layers: ba fluid solve --scene wall_splat_rivulets --frames 24 --out-dir /tmp/splat\n  Writes sequence.json + all enabled layers; --layers selects a comma-separated subset.\n  .bfluid = Baku Fluid, the generic binary fluid cache. Liquid: frame_0001.bfluid; spray: spray_0001.bfluid.\n  Water, beer, espresso, honey and blood use the same format. Smoke/fire volumes: frame_0001.vdb.\n  Farm: set a mesh's baku_fluid_sequence_dir to //take and baku_fluid_layer to liquid, spray, wetting, thin_film or shallow_water.\n  Local and farm: optional baku_fluid_frames JSON string (e.g. [1,4,7,8,9]) maps scene frames 1..N to solver frames before cache stride.\n  wetting_0001.ba_mseq: local contact trails on sticky colliders; --receivers none disables.\n  thin_film_0001.ba_mseq: closed wall mesh with thickness (m) + wet_mask;\n  shallow_water_0001.ba_mseq: displaced wave grid with height (m) + foam crest mask.\n  --format obj|ply adds per-layer mesh files. --thin-film / --shallow-water attach a grid.\n  --preroll warms up before frame 1 (or --frame-start); --stride holds samples without skipping physics.\n  In a session: ba.fluid.import_sequence({sequence_dir:'/tmp/splat'}) then ba.render.sequence(...).\n  Native Cycles Beer-Lambert materials are automatic; materials:{liquid:'Custom'} or auto_material:false.\n  Seek: ba.fluid.load_sequence_frame({object:'Wet',sequence_dir:'/tmp/splat',layer:'thin_film',frame:8}).\n\nAuthoring rules (enforced fail-closed with fix_hint):\n  1) Use ONE clean connected emitter (or a scenario preset) — NEVER stack overlapping spheres.\n  2) Every emitter must start strictly OUTSIDE solid colliders (never inside a wall).\nDefaults: solve blood, 24 frames, 128^3, 200000 particles; bench blood, 100 frames.\nOnly solve and bench initialize the GPU; presets and help never touch the GPU.\n")
+    }
+    if command == "mcp" {
+        return .Some("Usage: ba mcp [--session NAME] [--edit DIR] [--extensions DIR] [--no-output-schema]\n\nServe the command registry as MCP tools over stdio (scene.inspect -> scene_inspect,\nplus ba_describe). Stateless MCP: session_open/session_reset without a session\nreturns a new id. Pass session on subsequent calls; session_list lists ids.\nLegacy MCP: --session selects the initial session, ba_session_use switches it.\nThe session's daemon starts on first use, with the GPU when the machine has one\n(BAKU_GPU=1/0 forces it). Keep the outputSchemas for code mode;\n--no-output-schema omits result schemas from tools/list.\n--edit DIR adds one local, session-less edit tool bound to the canonical existing\nproject directory (the catalog is unchanged without it); ba_describe edit shows\nits project, transaction, history, build and review actions.\n")
+    }
+    if command == "daemon" {
+        return .Some("Usage: ba daemon <start|stop|status|restart|list> [NAME] [--session NAME] [--all]\n\nManage session daemons: start, stop, restart or report one session (NAME or\n--session, default \"default\"), list every session, or stop them all with --all.\n")
+    }
+    if command == "session.list" {
+        return .Some("Usage: ba session.list [--pretty]\n\nList the running, starting, pending and parked session ids of this runtime root as JSON\n(always; --json is accepted for symmetry), without starting a daemon or pinging a\nsession. 'ba daemon list' stays the physical view: pids, sockets and stale records.\n")
+    }
+    if command == "worker" {
+        return .Some(WORKER_USAGE)
+    }
+    if command == "guide" || command == "help" {
+        return .Some("Usage: ba guide [TOPIC|CMD]\n       ba help [TOPIC|CMD]\n\nPrint the full reference, one topic (e.g. physics or \"The loop\"),\nor a command description (e.g. render.sequence).\n")
+    }
+    if command == "commands" {
+        return .Some("Usage: ba commands [--full] [--json] [--category NAME]\n\nList each category with its commands; --full adds every summary (or every spec with --json).\n")
+    }
+    if command == "describe" {
+        return .Some("Usage: ba describe <command> [--full] [--json]\n       ba describe --errors [--json]\n\nPrint a command's signature (parameters with types, units and defaults, result keys)\nand one example; --full adds the full description, parameter texts, result schema and\nevery example. --errors lists every error code with its meaning, fix and retryability.\n")
+    }
+    if command == "search" {
+        return .Some("Usage: ba search <term> [--json]\n\nFind commands whose name, summary or description matches.\n")
+    }
+    if command == "job" && bare {
+        return .Some("Usage: ba job <list|status|wait|cancel> [--param value ...]\n\nDeprecated shorthand (use ba job.<sub>) for job.list, job.status, job.wait and job.cancel; ba describe job.wait\nshows a subcommand's parameters.\n")
+    }
+    .None
+}

@@ -291,7 +291,7 @@ impl Shared {
 
     /// The first real operation claims an eager start: from here it is an ordinary session, its
     /// jobs are never expired with it and the lease no longer applies.
-    fn claim(&self, command: &str) {
+    pub(crate) fn claim(&self, command: &str) {
         // The anonymous creator is provisional. Only a subsequent user
         // operation adopts it; diagnostic probes must never extend the lease.
         if self.awaiting_creator.swap(false, Ordering::SeqCst) && replaces_scene(command) {
@@ -763,29 +763,50 @@ fn binary_session(
     tx: &Sender<ActorMsg>,
     opts: &ServerOptions,
 ) {
-    use ba_protocol::watch::Query;
-    use ba_ui_rpc::binary::{Call, Request};
-    let mut out = crate::observe::Reply::new(socket);
-    out.binary = Some(0);
-    let result = (|| -> io::Result<()> {
-        let req = Request::read(
-            &mut io::BufReader::new(&mut socket),
-            ba_protocol::watch::HEADER,
-        )?;
-        out.binary = Some(req.id);
-        if req.peer.is_some()
-            || opts
-                .token
-                .as_ref()
-                .is_some_and(|t| req.token.as_ref() != Some(t))
-        {
-            out.fail("AUTH_ERROR");
-            return Ok(());
+    use ba_ui_rpc::binary::Request;
+    let req = match Request::read(
+        &mut io::BufReader::new(&mut socket),
+        ba_protocol::watch::HEADER,
+    ) {
+        Ok(req) => req,
+        Err(err) => {
+            let mut out = crate::observe::Reply::new(socket);
+            out.binary = Some(0);
+            out.fail(&err.to_string());
+            return;
         }
-        if req.call.session().is_some_and(|s| s != shared.session_id) {
+    };
+    if req.peer.is_some()
+        || opts
+            .token
+            .as_ref()
+            .is_some_and(|t| req.token.as_ref() != Some(t))
+    {
+        let mut out = crate::observe::Reply::new(socket);
+        out.binary = Some(req.id);
+        out.fail("AUTH_ERROR");
+        return;
+    }
+    binary_dispatch_call(socket, shared, tx, opts, req.id, req.call);
+}
+
+pub(crate) fn binary_dispatch_call(
+    socket: &Stream,
+    shared: &Shared,
+    tx: &Sender<ActorMsg>,
+    opts: &ServerOptions,
+    id: u32,
+    call: ba_ui_rpc::binary::Call,
+) {
+    use ba_protocol::watch::Query;
+    use ba_ui_rpc::binary::Call;
+    let mut out = crate::observe::Reply::new(socket);
+    out.binary = Some(id);
+    let result = (|| -> io::Result<()> {
+        if call.session().is_some_and(|s| s != shared.session_id) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let query = match req.call {
+        let query = match call {
             Call::SetFrame { session, frame } => Query::SetFrame { session, frame },
             Call::ExtList { session } => Query::ExtList { session },
             Call::ExtPanel {
@@ -830,7 +851,7 @@ fn binary_session(
             call @ (Call::SessionInfo { .. }
             | Call::RenderFrame { .. }
             | Call::RenderSequence { .. }) => {
-                return serve_bin_rpc(&mut out, req.id, shared, tx, call);
+                return serve_bin_rpc(&mut out, id, shared, tx, call);
             }
             other => {
                 return crate::observe::binary_read(
@@ -850,10 +871,20 @@ fn binary_session(
 }
 
 fn connection_loop(
+    writer: Stream,
+    shared: Arc<Shared>,
+    tx: Sender<ActorMsg>,
+    opts: Arc<ServerOptions>,
+) {
+    connection_loop_with_preface(writer, shared, tx, opts, None);
+}
+
+pub(crate) fn connection_loop_with_preface(
     mut writer: Stream,
     shared: Arc<Shared>,
     tx: Sender<ActorMsg>,
     opts: Arc<ServerOptions>,
+    mut initial_preface: Option<Vec<u8>>,
 ) {
     shared.connections.fetch_add(1, Ordering::SeqCst);
     let _ = writer.set_write_timeout(Some(Duration::from_secs(30)));
@@ -877,8 +908,11 @@ fn connection_loop(
     while !shared.shutdown.load(Ordering::SeqCst) {
         let request = if first {
             first = false;
-            use ba_ui_rpc::binary::{self, Preface};
             let mut input = reader.as_ref();
+            if let Some(bytes) = initial_preface.take() {
+                read_frame(&mut bytes.as_slice().chain(input))
+            } else {
+            use ba_ui_rpc::binary::{self, Preface};
             match binary::detect(&mut input) {
                 Ok(Preface::Eof) => break,
                 Ok(Preface::Binary) => {
@@ -891,6 +925,7 @@ fn connection_loop(
                 }
                 Ok(Preface::Legacy(bytes)) => read_frame(&mut bytes.as_slice().chain(input)),
                 Err(err) => Err(err),
+            }
             }
         } else {
             read_frame(&mut reader.as_ref())
@@ -1257,7 +1292,7 @@ pub(crate) struct InFlight<'a> {
 impl<'a> InFlight<'a> {
     /// Register one request or queued job, or refuse it with `PARKING` while a park holds
     /// admission. A refused request did not run and is not counted; the client repeats it.
-    fn new(shared: &'a Shared) -> Result<Self, CommandError> {
+    pub(crate) fn new(shared: &'a Shared) -> Result<Self, CommandError> {
         let closed = shared.park_closed.lock().unwrap_or_else(|e| e.into_inner());
         if *closed {
             return Err(if shared.stopping() {
@@ -1390,7 +1425,7 @@ fn specs() -> &'static SpecRegistry {
 
 /// The command validation of every request that goes to the actor, done as it arrives: a request
 /// that can't run is answered at once, not after the jobs and commands queued before it.
-fn admit(req: &Request) -> Result<Admitted, CommandError> {
+pub(crate) fn admit(req: &Request) -> Result<Admitted, CommandError> {
     static HANDLERS: OnceLock<HandlerRegistry> = OnceLock::new();
     HANDLERS
         .get_or_init(HandlerRegistry::new)

@@ -1,0 +1,154 @@
+namespace ba_daemon
+
+/// Portable AF_UNIX server socket, exact-I/O, and signal helpers backed by `dsock.c`.
+pub extern service Dsock {
+    fn read_exact(fd: i32, mut buf: [u8], n: u64, timeout_ms: i32) -> i64 = "ba_dsock_read_exact";
+    fn write_all(fd: i32, buf: [u8], timeout_ms: i32) -> i64 = "ba_dsock_write_all";
+    fn close_fd(fd: i32) = "ba_dsock_close";
+    fn set_blocking(fd: i32, blocking: i32) -> i32 = "ba_dsock_set_blocking";
+    fn listen_unix(path: [u8], backlog: i32) -> i32 = "ba_dsock_listen_unix";
+    fn accept_unix(listen_fd: i32) -> i32 = "ba_dsock_accept_unix";
+    fn poll_read(fd: i32, timeout_ms: i32) -> i32 = "ba_dsock_poll_read";
+    fn install_signals() -> i32 = "ba_dsock_install_signals";
+    fn signal_received() -> i32 = "ba_dsock_signal_received";
+    fn close_inherited_fds() = "ba_dsock_close_inherited_fds";
+    fn getpid() -> u32 = "ba_dsock_getpid";
+    fn unlink_path(path: [u8]) -> i32 = "ba_dsock_unlink_path";
+    fn mkdir_parent_0700(path: [u8]) -> i32 = "ba_dsock_mkdir_parent_0700";
+    fn flush_stdout() = "ba_dsock_flush_stdout";
+    fn last_errno() -> i32 = "ba_dsock_last_errno";
+}
+
+const LISTEN_BACKLOG: i32 = 128
+const POLL_TICK_MS: i32 = 250
+const MAX_IDLE_SECS_NO_OVERFLOW: u64 = 18446744073709551
+
+pub fn write_stdout(text: str) -> bool needs { std.sys.Stdio } {
+    let bytes = std.bytes.of_str(text)
+    try {
+        std.sys.Stdio.write_out(bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+fn should_stop(handle: u64) -> bool needs { ba_bridge.Bridge, Dsock } {
+    Dsock.signal_received() != 0 || ba_bridge.Bridge.daemon_shutdown_flag(handle) != 0
+}
+
+/// Start the resident engine host, bind `opts.socket_path`, print `READY <socket>`,
+/// run the `poll()` accept loop until signal/shutdown/idle/unclaimed expiry, and tear down.
+pub fn run_server(opts: DaemonOptions) -> i32 needs { ba_bridge.Bridge, Dsock, std.sys.Stdio } {
+    if Dsock.install_signals() != 0 {
+        let eno = Dsock.last_errno()
+        std.sys.Stdio.eprintln("daemon error: failed to install signal handlers (errno ${eno})")
+        return 1
+    }
+
+    ba_bridge.Bridge.daemon_boot_stage(ba_bridge.BOOT_ENGINE)
+    let opts_bsl = opts_to_bsl(opts)
+    let handle = ba_bridge.Bridge.daemon_new(opts_bsl)
+    if handle == 0 {
+        let err = ba_bridge.take_err_str()
+        if err.is_empty() {
+            std.sys.Stdio.eprintln("daemon error: failed to initialize daemon host")
+        } else {
+            std.sys.Stdio.eprintln("daemon error: ${err}")
+        }
+        return 1
+    }
+
+    let sock_bytes = std.bytes.of_str(opts.socket_path)
+    let listen_fd = Dsock.listen_unix(sock_bytes, LISTEN_BACKLOG)
+    if listen_fd < 0 {
+        let eno = Dsock.last_errno()
+        std.sys.Stdio.eprintln("daemon error: cannot bind ${opts.socket_path} (errno ${eno})")
+        ba_bridge.Bridge.daemon_free(handle)
+        return 1
+    }
+
+    let pid = Dsock.getpid()
+    if ba_bridge.Bridge.daemon_register_session(handle, pid) != 0 {
+        let err = ba_bridge.take_err_str()
+        if err.is_empty() {
+            std.sys.Stdio.eprintln("daemon error: failed to register session '${opts.session_id}'")
+        } else {
+            std.sys.Stdio.eprintln("daemon error: ${err}")
+        }
+        Dsock.close_fd(listen_fd)
+        let _ = Dsock.unlink_path(sock_bytes)
+        ba_bridge.Bridge.daemon_free(handle)
+        return 1
+    }
+
+    ba_bridge.Bridge.daemon_boot_stage(ba_bridge.BOOT_READY)
+    let _ = write_stdout("READY ${opts.socket_path}\n")
+    Dsock.flush_stdout()
+
+    let producer_gen = ba_bridge.Bridge.daemon_producer_gen(handle)
+    while true {
+        if should_stop(handle) {
+            break
+        }
+
+        let ready = Dsock.poll_read(listen_fd, POLL_TICK_MS)
+        if should_stop(handle) {
+            break
+        }
+        if ready < 0 {
+            let eno = Dsock.last_errno()
+            std.sys.Stdio.eprintln("ba-daemon: poll failed (errno ${eno})")
+            break
+        }
+
+        if ready > 0 {
+            while true {
+                let client_fd = Dsock.accept_unix(listen_fd)
+                if client_fd == -2 {
+                    break
+                }
+                if client_fd < 0 {
+                    let eno = Dsock.last_errno()
+                    std.sys.Stdio.eprintln("ba-daemon: accept failed (errno ${eno})")
+                    break
+                }
+                ba_bridge.Bridge.daemon_touch_activity(handle)
+                let _ = handle_client(handle, client_fd, opts.token, opts.session_id)
+                if should_stop(handle) {
+                    break
+                }
+            }
+            if should_stop(handle) {
+                break
+            }
+        }
+
+        let next_gen = ba_bridge.Bridge.daemon_producer_gen(handle)
+        if next_gen != producer_gen {
+            producer_gen = next_gen
+        }
+
+        let active_jobs = ba_bridge.Bridge.daemon_active_jobs(handle)
+        let active_conns = ba_bridge.Bridge.daemon_active_conns(handle)
+        if active_jobs == 0 && active_conns == 0 {
+            if ba_bridge.Bridge.daemon_unclaimed_expired(handle) != 0 {
+                break
+            }
+            let idle_secs = ba_bridge.Bridge.daemon_idle_secs(handle)
+            if idle_secs > 0 && idle_secs <= MAX_IDLE_SECS_NO_OVERFLOW {
+                let last_ms_ago = ba_bridge.Bridge.daemon_last_activity_ms_ago(handle)
+                if last_ms_ago >= idle_secs * 1000 {
+                    break
+                }
+            }
+        }
+    }
+
+    ba_bridge.Bridge.daemon_request_shutdown(handle)
+    Dsock.close_fd(listen_fd)
+    let _ = Dsock.unlink_path(sock_bytes)
+    let _ = ba_bridge.Bridge.daemon_unregister_session(handle)
+    ba_bridge.Bridge.daemon_free(handle)
+    0
+}

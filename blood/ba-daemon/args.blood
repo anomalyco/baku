@@ -1,0 +1,396 @@
+namespace ba_daemon
+
+/// Environment variables consulted by `ba-daemon` before CLI flags are parsed.
+pub struct EnvInput {
+    pub baku_token: Option<str>,
+    pub baku_gpu_set: bool,
+    pub ba_init_gpu: Option<str>,
+    pub baku_idle_shutdown_secs: Option<str>,
+    pub baku_config: Option<str>,
+    pub baku_runtime_dir: Option<str>,
+}
+
+pub fn EnvInput.empty() -> EnvInput {
+    EnvInput {
+        baku_token: .None,
+        baku_gpu_set: false,
+        ba_init_gpu: .None,
+        baku_idle_shutdown_secs: .None,
+        baku_config: .None,
+        baku_runtime_dir: .None,
+    }
+}
+
+pub fn read_env() -> EnvInput needs { std.sys.Env } {
+    EnvInput {
+        baku_token: std.sys.Env.var("BAKU_TOKEN"),
+        baku_gpu_set: std.sys.Env.var_bytes("BAKU_GPU").is_some(),
+        ba_init_gpu: std.sys.Env.var("BA_INIT_GPU"),
+        baku_idle_shutdown_secs: std.sys.Env.var("BAKU_IDLE_SHUTDOWN_SECS"),
+        baku_config: std.sys.Env.var("BAKU_CONFIG"),
+        baku_runtime_dir: std.sys.Env.var("BAKU_RUNTIME_DIR"),
+    }
+}
+
+/// Parsed `ba-daemon` startup options (matches `crates/ba-daemon/src/main.rs`).
+pub struct DaemonOptions {
+    pub socket_path: str,
+    pub has_socket: bool,
+    pub session_id: str,
+    pub token: str,
+    pub has_token: bool,
+    pub gpu_set: bool,
+    pub gpu: bool,
+    pub gpu_reason: str,
+    pub in_process_gpu: bool,
+    pub has_idle_shutdown: bool,
+    pub idle_shutdown_secs: u64,
+    pub config_path: str,
+    pub has_config: bool,
+    pub park_on_idle: bool,
+    pub max_jobs: u64,
+    pub log_level: str,
+    pub has_log_level: bool,
+    pub runtime_root: str,
+    pub has_runtime_root: bool,
+    pub no_default_extensions: bool,
+    pub disable_extensions: Vec<str>,
+}
+
+pub fn DaemonOptions.defaults() -> DaemonOptions {
+    DaemonOptions {
+        socket_path: "",
+        has_socket: false,
+        session_id: "default",
+        token: "",
+        has_token: false,
+        gpu_set: false,
+        gpu: false,
+        gpu_reason: "",
+        in_process_gpu: false,
+        has_idle_shutdown: false,
+        idle_shutdown_secs: 0,
+        config_path: "",
+        has_config: false,
+        park_on_idle: false,
+        max_jobs: 256,
+        log_level: "",
+        has_log_level: false,
+        runtime_root: "",
+        has_runtime_root: false,
+        no_default_extensions: false,
+        disable_extensions: Vec.new<str>(),
+    }
+}
+
+pub enum ParseResult {
+    Ok { opts: DaemonOptions, warnings: Vec<str> },
+    Help,
+    Err { message: str, show_usage: bool },
+}
+
+fn ascii_lower(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 {
+            std.text.push_byte(mut out, b + 32)
+        } else if b < 128 {
+            std.text.push_byte(mut out, b)
+        } else {
+            return ""
+        }
+        i = i + 1
+    }
+    out
+}
+
+/// Match `crates/ba-daemon/src/main.rs::parse_bool`: `1`, `true`, `yes`, `on` (ASCII case-insensitive, trimmed).
+pub fn parse_bool(raw: str) -> bool {
+    let trimmed = raw.trim()
+    let low = ascii_lower(trimmed)
+    low == "1" || low == "true" || low == "yes" || low == "on"
+}
+
+/// Whether `arg` selects one of the farm/child entry points handled before daemon startup.
+pub fn is_farm_flag(arg: str) -> bool {
+    arg == "--farm-home"
+        || arg == "--farm-worker"
+        || arg == "--farm-admin"
+        || arg == "--render-child"
+        || arg == "--farm-verify"
+}
+
+fn try_parse_u64(raw: str) -> Option<u64> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    try {
+        let v = std.text.parse_u64(trimmed)?
+        Option.Some(v)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => Option.None,
+    }
+}
+
+fn is_ascii_lower(b: u8) -> bool {
+    b >= 97 && b <= 122
+}
+
+fn is_ascii_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+/// Match `ba_ext::manifest::validate_extension_id` so invalid `--disable-extension` exits 2.
+pub fn validate_extension_id(id: str) -> Option<str> {
+    let n = id.len()
+    if n < 2 || n > 64 {
+        return .Some("extension id '${id}' must be 2..=64 ASCII characters")
+    }
+    if !is_ascii_lower(id.byte(0)) {
+        return .Some("extension id '${id}' must start with a lowercase ASCII letter")
+    }
+    let last = id.byte(n - 1)
+    if last == 46 || last == 45 || last == 95 || id.contains("..") {
+        return .Some("extension id '${id}' has invalid punctuation")
+    }
+    let i: u64 = 0
+    while i < n {
+        let b = id.byte(i)
+        if !(is_ascii_lower(b) || is_ascii_digit(b) || b == 46 || b == 95 || b == 45) {
+            return .Some("extension id '${id}' contains disallowed characters")
+        }
+        i = i + 1
+    }
+    .None
+}
+
+/// Exact usage text matching `crates/ba-daemon/src/main.rs::usage()` (with default `farm` feature).
+pub fn usage_text(version: str) -> str {
+    let out = "ba-daemon ${version}\n\n"
+    out.push("Usage: ba-daemon [OPTIONS]\n\n")
+    out.push("Options:\n")
+    out.push("  --no-default-extensions   Disable all bundled extensions\n")
+    out.push("  --disable-extension ID    Disable an extension (repeatable)\n")
+    out.push("  --socket PATH            Local socket to listen on (default: <runtime folder>/sockets/<session>.sock)\n")
+    out.push("  --session NAME           Session id reported by session.info (default 'default')\n")
+    out.push("  --token TOKEN            Required request token (or BAKU_TOKEN)\n")
+    out.push("  --gpu | --init-gpu       Use Blender's GPU backend (Vulkan, Metal or OpenGL) and Cycles GPU devices.\n")
+    out.push("                           Default: BAKU_GPU, else config gpu (auto = when a usable GPU\n")
+    out.push("                           device exists). Editors stay GPU-free; render workers start on demand.\n")
+    out.push("  --in-process-gpu         Render on the author GPU without worker isolation (opt-in)\n")
+    out.push("  --no-gpu                 Force GPU-free mode\n")
+    out.push("  --idle-shutdown SECS     Exit after SECS idle with no clients/jobs (0 disables)\n")
+    out.push("  --no-idle                Disable idle shutdown\n")
+    out.push("  --config PATH            Config file to load/persist (default: the platform config folder)\n")
+    out.push("  --park-on-idle           Checkpoint eligible scenes at idle timeout even in CPU-only mode\n")
+    out.push("  --max-jobs N             Finished jobs kept for job.list (default 256)\n")
+    out.push("  --log-level LEVEL        trace|debug|info|warn|error\n")
+    out.push("  -h, --help               Show this help\n\n")
+    out.push("\nFarm broker: ba-daemon (--farm-home | --farm-worker) --resume [OPTIONS]\n")
+    out.push("  --edit-project DIR       Allow an absolute project directory (repeat to replace the policy list)\n")
+    out.push("  --read-only              Disable remote project writes for this run\n")
+    out.push("  --cpu                    Use CPU only (worker only)\n")
+    out
+}
+
+/// Parse environment defaults and CLI arguments (excluding `argv[0]`).
+pub fn parse_args(args: Vec<str>, env: EnvInput) -> ParseResult {
+    let opts = DaemonOptions.defaults()
+    let warnings = Vec.new<str>()
+
+    if env.baku_token is .Some(tok) {
+        if !tok.is_empty() {
+            opts.token = tok.clone()
+            opts.has_token = true
+        }
+    }
+
+    if !env.baku_gpu_set {
+        if env.ba_init_gpu is .Some(raw) {
+            warnings.push("[ba-daemon] warning: BA_INIT_GPU is deprecated; use BAKU_GPU instead")
+            let trimmed = raw.trim()
+            opts.gpu_set = true
+            opts.gpu = parse_bool(raw)
+            opts.gpu_reason = "env BA_INIT_GPU=${trimmed}"
+        }
+    }
+
+    if env.baku_idle_shutdown_secs is .Some(raw) {
+        if try_parse_u64(raw) is .Some(secs) {
+            opts.has_idle_shutdown = true
+            opts.idle_shutdown_secs = secs
+        }
+    }
+
+    if env.baku_config is .Some(raw) {
+        if !raw.trim().is_empty() {
+            opts.config_path = raw.clone()
+            opts.has_config = true
+        }
+    }
+
+    if env.baku_runtime_dir is .Some(raw) {
+        if !raw.trim().is_empty() {
+            opts.runtime_root = raw.clone()
+            opts.has_runtime_root = true
+        }
+    }
+
+    let index: u64 = 0
+    let n = args.len()
+    while index < n {
+        let arg = args[index]
+        let has_next = index + 1 < n
+        if arg == "--no-default-extensions" {
+            opts.no_default_extensions = true
+            index = index + 1
+        } else if arg == "--disable-extension" && has_next {
+            let id = args[index + 1]
+            if validate_extension_id(id) is .Some(err) {
+                return .Err { message: "ba-daemon: ${err}", show_usage: false }
+            }
+            opts.disable_extensions.push(id.clone())
+            index = index + 2
+        } else if arg == "--socket" && has_next {
+            opts.socket_path = args[index + 1].clone()
+            opts.has_socket = true
+            index = index + 2
+        } else if arg == "--session" && has_next {
+            opts.session_id = args[index + 1].clone()
+            index = index + 2
+        } else if arg == "--token" && has_next {
+            opts.token = args[index + 1].clone()
+            opts.has_token = true
+            index = index + 2
+        } else if arg == "--gpu" || arg == "--init-gpu" {
+            opts.gpu_set = true
+            opts.gpu = true
+            opts.gpu_reason = "--gpu"
+            index = index + 1
+        } else if arg == "--in-process-gpu" {
+            opts.in_process_gpu = true
+            index = index + 1
+        } else if arg == "--park-on-idle" {
+            opts.park_on_idle = true
+            index = index + 1
+        } else if arg == "--no-gpu" {
+            opts.gpu_set = true
+            opts.gpu = false
+            opts.gpu_reason = "--no-gpu"
+            index = index + 1
+        } else if (arg == "--idle-shutdown" || arg == "--idle-shutdown-secs" || arg == "--idle-timeout") && has_next {
+            let raw = args[index + 1]
+            match try_parse_u64(raw) {
+                .Some(secs) => {
+                    opts.has_idle_shutdown = true
+                    opts.idle_shutdown_secs = secs
+                },
+                .None => {
+                    return .Err {
+                        message: "ba-daemon: invalid --idle-shutdown value '${raw}' (expected seconds)",
+                        show_usage: false,
+                    }
+                },
+            }
+            index = index + 2
+        } else if arg == "--no-idle" {
+            opts.has_idle_shutdown = true
+            opts.idle_shutdown_secs = 0
+            index = index + 1
+        } else if arg == "--config" && has_next {
+            opts.config_path = args[index + 1].clone()
+            opts.has_config = true
+            index = index + 2
+        } else if arg == "--max-jobs" && has_next {
+            let raw = args[index + 1]
+            match try_parse_u64(raw) {
+                .Some(count) => {
+                    opts.max_jobs = if count < 8 { 8 } else { count }
+                },
+                .None => {
+                    return .Err {
+                        message: "ba-daemon: invalid --max-jobs value '${raw}'",
+                        show_usage: false,
+                    }
+                },
+            }
+            index = index + 2
+        } else if arg == "--log-level" && has_next {
+            opts.log_level = args[index + 1].clone()
+            opts.has_log_level = true
+            index = index + 2
+        } else if arg == "--runtime-dir" && has_next {
+            opts.runtime_root = args[index + 1].clone()
+            opts.has_runtime_root = true
+            index = index + 2
+        } else if arg == "--help" || arg == "-h" {
+            return .Help
+        } else {
+            return .Err {
+                message: "ba-daemon: unknown argument '${arg}'",
+                show_usage: true,
+            }
+        }
+    }
+
+    if opts.in_process_gpu {
+        if opts.gpu_set && !opts.gpu && opts.gpu_reason == "--no-gpu" {
+            return .Err {
+                message: "ba-daemon: --in-process-gpu conflicts with --no-gpu",
+                show_usage: false,
+            }
+        }
+        opts.gpu_set = true
+        opts.gpu = true
+        opts.gpu_reason = "--in-process-gpu"
+    }
+
+    .Ok { opts: move opts, warnings: move warnings }
+}
+
+fn bool_str(v: bool) -> str {
+    if v { "1" } else { "0" }
+}
+
+fn u64_str(v: u64) -> str {
+    let s = ""
+    std.text.push_u64(mut s, v)
+    s
+}
+
+/// Encode `DaemonOptions` as a BSL1 key/value map for `ba_bridge.Bridge.daemon_new`.
+pub fn opts_to_bsl(opts: DaemonOptions) -> Vec<u8> {
+    let kv = Vec.new<str>()
+    ba_bridge.push_kv(mut kv, "socket", opts.socket_path)
+    ba_bridge.push_kv(mut kv, "session", opts.session_id)
+    if opts.has_token {
+        ba_bridge.push_kv(mut kv, "token", opts.token)
+    }
+    if opts.gpu_set {
+        ba_bridge.push_kv(mut kv, "gpu", bool_str(opts.gpu))
+        ba_bridge.push_kv(mut kv, "gpu_reason", opts.gpu_reason)
+    }
+    ba_bridge.push_kv(mut kv, "in_process_gpu", bool_str(opts.in_process_gpu))
+    if opts.has_idle_shutdown {
+        ba_bridge.push_kv(mut kv, "idle_shutdown_secs", u64_str(opts.idle_shutdown_secs))
+    }
+    if opts.has_config {
+        ba_bridge.push_kv(mut kv, "config", opts.config_path)
+    }
+    ba_bridge.push_kv(mut kv, "park_on_idle", bool_str(opts.park_on_idle))
+    ba_bridge.push_kv(mut kv, "max_jobs", u64_str(opts.max_jobs))
+    if opts.has_log_level {
+        ba_bridge.push_kv(mut kv, "log_level", opts.log_level)
+    }
+    ba_bridge.push_kv(mut kv, "runtime_root", opts.runtime_root)
+    ba_bridge.push_kv(mut kv, "no_default_extensions", bool_str(opts.no_default_extensions))
+    let i: u64 = 0
+    while i < opts.disable_extensions.len() {
+        ba_bridge.push_kv(mut kv, "disable_extension", opts.disable_extensions[i])
+        i = i + 1
+    }
+    ba_bridge.encode_bsl(kv)
+}
