@@ -30,6 +30,9 @@ priv const BKU2_AUX_HAS_REQ_ID: u64 = 262144
 
 priv const BKU2_POOL_ID: u32 = 1
 priv const BKU2_POOL_SLOTS: u64 = 3
+// Per-slot packed layout: in_use:u8 + generation:u32 + wfd:i32 + rfd:i32 + capacity:u64.
+priv const BKU2_POOL_SLOT_BYTES: u64 = 21
+priv const BKU2_IDEM_MAX: u64 = 128
 
 // --- Global ExtState subscriber registry (GSLOT_BKU2_HANDLE) ---
 
@@ -171,12 +174,13 @@ priv fn bku2_sess_new(fd: i32, peer_caps: u32, peer_inline_limit: u32, runtime_r
     let _ = Os.box_set(root_box, str_to_bytes(runtime_root))
 
     let pool_box = Os.box_new()
-    let pw = BinWriter.with_capacity(BKU2_POOL_SLOTS * 17u64)
+    let pw = BinWriter.with_capacity(BKU2_POOL_SLOTS * BKU2_POOL_SLOT_BYTES)
     let i: u64 = 0u64
     while i < BKU2_POOL_SLOTS {
         pw.write_u8(0u8)    // in_use
         pw.write_u32(0u32)  // generation
-        pw.write_i32(-1i32) // shm fd
+        pw.write_i32(-1i32) // wfd (O_RDWR)
+        pw.write_i32(-1i32) // rfd (O_RDONLY)
         pw.write_u64(0u64)  // capacity
         i = i + 1u64
     }
@@ -280,9 +284,14 @@ priv fn bku2_sess_free(s: Bku2Sess) needs { Os } {
     while i < BKU2_POOL_SLOTS {
         let _ = r.read_u8()
         let _ = r.read_u32()
-        if r.read_i32() is .Some(sfd) {
-            if sfd >= 0 {
-                Os.close_fd(sfd)
+        if r.read_i32() is .Some(wfd) {
+            if wfd >= 0 {
+                Os.close_fd(wfd)
+            }
+        }
+        if r.read_i32() is .Some(rfd) {
+            if rfd >= 0 {
+                Os.close_fd(rfd)
             }
         }
         let _ = r.read_u64()
@@ -398,6 +407,31 @@ priv fn bku2_enqueue_envelope_patched(
     bku2_enqueue_frame(s, fk, prio, false, 0u64, -1i32, false, payload)
 }
 
+priv fn bku2_enqueue_live_pose_envelope(s: Bku2Sess, env: [u8]) -> bool needs { Os } {
+    let r = BinReader.new(env)
+    let .Some(fk) = r.read_u8() else { return false }
+    let .Some(prio) = r.read_u8() else { return false }
+    let .Some(payload) = r.read_lp() else { return false }
+    if fk == BKU2_FK_EPHEMERAL && payload.len() >= 13u64 {
+        let out = slice_to_vec(payload)
+        let eph_seq = Os.atomic_add(s.eph_seq, 1u64)
+        // Ephemeral header: topic:u8 (0) + key:u32 LE (1..5) + seq:u64 LE (5..13).
+        out[0u64] = BKU2_TOPIC_STUDIO_OVERLAY
+        out[1u64] = 1u8
+        out[2u64] = 0u8
+        out[3u64] = 0u8
+        out[4u64] = 0u8
+        let i: u64 = 0u64
+        while i < 8u64 {
+            let shift = i * 8u64
+            out[5u64 + i] = ((eph_seq >> shift) & 0xffu64).to_u8()
+            i = i + 1u64
+        }
+        return bku2_enqueue_frame(s, fk, prio, false, 0u64, -1i32, false, out)
+    }
+    bku2_enqueue_frame(s, fk, prio, false, 0u64, -1i32, false, payload)
+}
+
 priv fn bku2_update_acked_seq(s: Bku2Sess, seq: u64) needs { Os } {
     loop {
         let cur = Os.atomic_load(s.acked_seq)
@@ -486,10 +520,11 @@ priv struct Bku2InStream {
 
 priv struct Bku2Assembler {
     streams: Vec<Bku2InStream>,
+    buffered_bytes: u64,
 }
 
 priv fn bku2_asm_new() -> Bku2Assembler {
-    Bku2Assembler { streams: Vec.new<Bku2InStream>() }
+    Bku2Assembler { streams: Vec.new<Bku2InStream>(), buffered_bytes: 0u64 }
 }
 
 priv enum Bku2AsmOut {
@@ -502,13 +537,6 @@ priv fn bku2_asm_push(mut asm: Bku2Assembler, hdr: Bku2ChunkHeader, chunk: [u8])
     let is_first = (hdr.chunk_flags & BKU2_FLAG_FIRST) != 0u8
     let is_last = (hdr.chunk_flags & BKU2_FLAG_LAST) != 0u8
 
-    if is_first && is_last {
-        if chunk.len() > BKU2_MAX_FRAME_BYTES {
-            return .Err
-        }
-        return .Frame { frame_kind: hdr.frame_kind, payload: slice_to_vec(chunk) }
-    }
-
     // Locate existing in-flight stream.
     let found_idx: u64 = asm.streams.len()
     let i: u64 = 0u64
@@ -520,6 +548,16 @@ priv fn bku2_asm_push(mut asm: Bku2Assembler, hdr: Bku2ChunkHeader, chunk: [u8])
         i = i + 1u64
     }
 
+    if is_first && is_last {
+        if found_idx < asm.streams.len() {
+            return .Err
+        }
+        if chunk.len() > BKU2_MAX_FRAME_BYTES {
+            return .Err
+        }
+        return .Frame { frame_kind: hdr.frame_kind, payload: slice_to_vec(chunk) }
+    }
+
     if is_first {
         if found_idx < asm.streams.len() {
             return .Err
@@ -527,7 +565,7 @@ priv fn bku2_asm_push(mut asm: Bku2Assembler, hdr: Bku2ChunkHeader, chunk: [u8])
         if asm.streams.len() >= BKU2_MAX_INFLIGHT_STREAMS {
             return .Err
         }
-        if chunk.len() > BKU2_MAX_FRAME_BYTES {
+        if chunk.len() > BKU2_MAX_FRAME_BYTES || asm.buffered_bytes > BKU2_MAX_FRAME_BYTES - chunk.len() {
             return .Err
         }
         let b = std.bytes.Bytes.with_capacity(chunk.len())
@@ -537,6 +575,7 @@ priv fn bku2_asm_push(mut asm: Bku2Assembler, hdr: Bku2ChunkHeader, chunk: [u8])
             frame_kind: hdr.frame_kind,
             buf: move b,
         })
+        asm.buffered_bytes = asm.buffered_bytes + chunk.len()
         return .NeedMore
     }
 
@@ -546,14 +585,20 @@ priv fn bku2_asm_push(mut asm: Bku2Assembler, hdr: Bku2ChunkHeader, chunk: [u8])
     if asm.streams[found_idx].frame_kind != hdr.frame_kind {
         return .Err
     }
-    if asm.streams[found_idx].buf.len() + chunk.len() > BKU2_MAX_FRAME_BYTES {
+    if chunk.len() > BKU2_MAX_FRAME_BYTES
+        || asm.streams[found_idx].buf.len() > BKU2_MAX_FRAME_BYTES - chunk.len()
+        || asm.buffered_bytes > BKU2_MAX_FRAME_BYTES - chunk.len()
+    {
         return .Err
     }
     asm.streams[found_idx].buf.push_bytes(chunk)
+    asm.buffered_bytes = asm.buffered_bytes + chunk.len()
     if !is_last {
         return .NeedMore
     }
     let .Ok(finished) = try asm.streams.remove(found_idx) else { return .Err }
+    let done_len = finished.buf.len()
+    asm.buffered_bytes = if asm.buffered_bytes >= done_len { asm.buffered_bytes - done_len } else { 0u64 }
     .Frame {
         frame_kind: finished.frame_kind,
         payload: std.bytes.Bytes.into_vec(move finished.buf),
@@ -923,18 +968,20 @@ priv fn bku2_pool_release(s: Bku2Sess, pool: u32, slot: u16, gen: u32) needs { O
     Os.mutex_lock(s.pool_mtx)
     let raw = os_box_get(s.pool_box)
     let r = BinReader.new(raw)
-    let w = BinWriter.with_capacity(BKU2_POOL_SLOTS * 17u64)
+    let w = BinWriter.with_capacity(BKU2_POOL_SLOTS * BKU2_POOL_SLOT_BYTES)
     let i: u64 = 0u64
     let target = slot.to_u64()
     while i < BKU2_POOL_SLOTS {
         let in_use = match r.read_u8() { .Some(v) => v, .None => 0u8 }
         let g = match r.read_u32() { .Some(v) => v, .None => 0u32 }
-        let sfd = match r.read_i32() { .Some(v) => v, .None => -1i32 }
+        let wfd = match r.read_i32() { .Some(v) => v, .None => -1i32 }
+        let rfd = match r.read_i32() { .Some(v) => v, .None => -1i32 }
         let cap = match r.read_u64() { .Some(v) => v, .None => 0u64 }
         let next_use = if i == target && g == gen { 0u8 } else { in_use }
         w.write_u8(next_use)
         w.write_u32(g)
-        w.write_i32(sfd)
+        w.write_i32(wfd)
+        w.write_i32(rfd)
         w.write_u64(cap)
         i = i + 1u64
     }
@@ -942,8 +989,9 @@ priv fn bku2_pool_release(s: Bku2Sess, pool: u32, slot: u16, gen: u32) needs { O
     Os.mutex_unlock(s.pool_mtx)
 }
 
-/// Try to acquire a free PoolSlot, allocate/grow SHM if needed, and write `data`.
-/// Returns `(slot, gen, fd_to_attach_or_neg1)`.
+/// Try to acquire a free PoolSlot, allocate/grow a sealed `(wfd, rfd)` SHM pair if needed,
+/// and write `data`. Returns `(slot, gen, dup_rfd_to_attach_or_neg1)`; when `>= 0`, the
+/// caller owns the dup'd `O_RDONLY` fd and must pass `close_fd_after = true`.
 priv fn bku2_pool_try_write(s: Bku2Sess, data: [u8]) -> Option<(u16, u32, i32)> needs { Os } {
     if data.is_empty() {
         return .None
@@ -953,13 +1001,15 @@ priv fn bku2_pool_try_write(s: Bku2Sess, data: [u8]) -> Option<(u16, u32, i32)> 
     let r = BinReader.new(raw)
     let uses = Vec.new<u8>()
     let gens = Vec.new<u32>()
-    let fds = Vec.new<i32>()
+    let wfds = Vec.new<i32>()
+    let rfds = Vec.new<i32>()
     let caps = Vec.new<u64>()
     let i: u64 = 0u64
     while i < BKU2_POOL_SLOTS {
         uses.push(match r.read_u8() { .Some(v) => v, .None => 0u8 })
         gens.push(match r.read_u32() { .Some(v) => v, .None => 0u32 })
-        fds.push(match r.read_i32() { .Some(v) => v, .None => -1i32 })
+        wfds.push(match r.read_i32() { .Some(v) => v, .None => -1i32 })
+        rfds.push(match r.read_i32() { .Some(v) => v, .None => -1i32 })
         caps.push(match r.read_u64() { .Some(v) => v, .None => 0u64 })
         i = i + 1u64
     }
@@ -978,7 +1028,9 @@ priv fn bku2_pool_try_write(s: Bku2Sess, data: [u8]) -> Option<(u16, u32, i32)> 
         return .None
     }
 
-    let need_alloc = fds[picked] < 0 || caps[picked] < data.len()
+    let old_wfd = wfds[picked]
+    let old_rfd = rfds[picked]
+    let need_alloc = old_wfd < 0 || old_rfd < 0 || caps[picked] < data.len()
     let attach_fd = -1i32
     if need_alloc {
         let alloc_sz: u64 = 65536u64
@@ -989,36 +1041,55 @@ priv fn bku2_pool_try_write(s: Bku2Sess, data: [u8]) -> Option<(u16, u32, i32)> 
             }
             alloc_sz = alloc_sz * 2u64
         }
-        let nfd = Os.shm_create(alloc_sz)
-        if nfd < 0 {
+        let pair = Vec.filled(2u64, -1i32)
+        if Os.shm_create_pair(alloc_sz, mut pair) != 0 {
             Os.mutex_unlock(s.pool_mtx)
             return .None
         }
-        if fds[picked] >= 0 {
-            Os.close_fd(fds[picked])
+        let new_wfd = pair[0]
+        let new_rfd = pair[1]
+        if Os.shm_write(new_wfd, 0u64, data) != 0 {
+            if new_wfd >= 0 { Os.close_fd(new_wfd) }
+            if new_rfd >= 0 { Os.close_fd(new_rfd) }
+            Os.mutex_unlock(s.pool_mtx)
+            return .None
         }
-        fds[picked] = nfd
+        let dup_rfd = Os.dup_cloexec(new_rfd)
+        if dup_rfd < 0 {
+            if new_wfd >= 0 { Os.close_fd(new_wfd) }
+            if new_rfd >= 0 { Os.close_fd(new_rfd) }
+            Os.mutex_unlock(s.pool_mtx)
+            return .None
+        }
+        wfds[picked] = new_wfd
+        rfds[picked] = new_rfd
         caps[picked] = alloc_sz
-        attach_fd = nfd
-    }
-    if Os.shm_write(fds[picked], 0u64, data) != 0 {
-        Os.mutex_unlock(s.pool_mtx)
-        return .None
+        attach_fd = dup_rfd
+    } else {
+        if Os.shm_write(old_wfd, 0u64, data) != 0 {
+            Os.mutex_unlock(s.pool_mtx)
+            return .None
+        }
     }
     let next_gen = gens[picked] + 1u32
     uses[picked] = 1u8
     gens[picked] = next_gen
 
-    let w = BinWriter.with_capacity(BKU2_POOL_SLOTS * 17u64)
+    let w = BinWriter.with_capacity(BKU2_POOL_SLOTS * BKU2_POOL_SLOT_BYTES)
     let k: u64 = 0u64
     while k < BKU2_POOL_SLOTS {
         w.write_u8(uses[k])
         w.write_u32(gens[k])
-        w.write_i32(fds[k])
+        w.write_i32(wfds[k])
+        w.write_i32(rfds[k])
         w.write_u64(caps[k])
         k = k + 1u64
     }
     let _ = Os.box_set(s.pool_box, BinWriter.into_vec(move w))
+    if need_alloc {
+        if old_wfd >= 0 { Os.close_fd(old_wfd) }
+        if old_rfd >= 0 { Os.close_fd(old_rfd) }
+    }
     Os.mutex_unlock(s.pool_mtx)
     .Some((picked.to_u16(), next_gen, attach_fd))
 }
@@ -1525,6 +1596,9 @@ priv fn bku2_action_is_coalescible(a: Bku2Action) -> bool {
     if a.coalesce_key == 0u32 {
         return false
     }
+    if !a.packed_call.is_empty() && a.packed_call[0] == 255u8 {
+        return false
+    }
     if !a.packed_call.is_empty() && a.packed_call[0] == 6u8 {
         // DragHandle: only coalesce intermediate move (phase == 1).
         let r = BinReader.new(a.packed_call)
@@ -1556,6 +1630,37 @@ priv fn bku2_save_idem(s: Bku2Sess, a: Bku2Action, rep: Bku2Reply) needs { Os } 
     if !a.has_idem || a.idem.len() != 16u64 {
         return
     }
+    // 1-byte sentinel key is strictly disjoint from 16-byte idempotency keys.
+    let order_key: Vec<u8> = [0u8]
+    let prev = match os_kv_get(s.idem_kv, order_key) {
+        .Some(v) => move v,
+        .None => Vec.new<u8>(),
+    }
+    let kept = std.bytes.Bytes.with_capacity(prev.len() + 16u64)
+    let off: u64 = 0u64
+    while off + 16u64 <= prev.len() {
+        let entry = prev[off..(off + 16u64)]
+        if !ct_eq_bytes(entry, a.idem) {
+            kept.push_bytes(entry)
+        }
+        off = off + 16u64
+    }
+    let kept_vec = std.bytes.Bytes.into_vec(move kept)
+    let count = kept_vec.len() / 16u64
+    let start_idx: u64 = 0u64
+    while count - start_idx >= BKU2_IDEM_MAX {
+        let evict_off = start_idx * 16u64
+        let _ = Os.kv_del(s.idem_kv, kept_vec[evict_off..(evict_off + 16u64)])
+        start_idx = start_idx + 1u64
+    }
+    let next_order = std.bytes.Bytes.with_capacity((count - start_idx + 1u64) * 16u64)
+    let rem_off = start_idx * 16u64
+    if rem_off < kept_vec.len() {
+        next_order.push_bytes(kept_vec[rem_off..kept_vec.len()])
+    }
+    next_order.push_bytes(a.idem)
+    let _ = Os.kv_put(s.idem_kv, order_key, std.bytes.Bytes.into_vec(move next_order))
+
     let w = BinWriter.with_capacity(32u64 + rep.code.len() + rep.msg.len() + rep.val.len())
     w.write_u64(rep.rev)
     w.write_u8(rep.status)
@@ -1567,6 +1672,9 @@ priv fn bku2_save_idem(s: Bku2Sess, a: Bku2Action, rep: Bku2Reply) needs { Os } 
 }
 
 priv fn bku2_lookup_idem(s: Bku2Sess, idem: [u8]) -> Option<Bku2Reply> needs { Os } {
+    if idem.len() != 16u64 {
+        return .None
+    }
     let .Some(raw) = os_kv_get(s.idem_kv, idem) else { return .None }
     let r = BinReader.new(raw)
     let .Some(rev) = r.read_u64() else { return .None }
@@ -1715,8 +1823,8 @@ priv fn bku2_emit_cycles_ephemeral(
                 BKU2_EPH_CYCLES_PROGRESSIVE, meta,
                 BKU2_POOL_ID, slot, gen, rgba.len().to_u32(),
             )
-            // close_fd_after = false because PoolSlot owns and reuses the SHM fd.
-            let _ = bku2_enqueue_frame(s, BKU2_FK_EPHEMERAL, BKU2_PRIO_OUTPUT, false, 0u64, attach_fd, false, ep)
+            // attach_fd (when >= 0) is a freshly dup'd O_RDONLY fd; writer closes it after send.
+            let _ = bku2_enqueue_frame(s, BKU2_FK_EPHEMERAL, BKU2_PRIO_OUTPUT, false, 0u64, attach_fd, attach_fd >= 0, ep)
             return
         }
     }
@@ -1761,6 +1869,13 @@ priv fn bku2_exec_action(
     let r = BinReader.new(a.packed_call)
     let .Some(tag) = r.read_u8() else {
         return bku2_rep_err(cur_rev, "INVALID_ARGS", "empty action call")
+    }
+    if tag == 255u8 {
+        let msg = match r.read_lp_str() {
+            .Some(m) => if m.is_empty() { "invalid action arguments" } else { m },
+            .None => "invalid action arguments",
+        }
+        return bku2_rep_err(cur_rev, "INVALID_ARGS", msg)
     }
 
     let entered = false
@@ -1868,7 +1983,7 @@ priv fn bku2_exec_action_inner(
         let rr = BinReader.new(rest)
         if rr.read_lp() is .Some(eph_env) {
             if !eph_env.is_empty() {
-                let _ = bku2_enqueue_envelope_patched(s, eph_env, false, 0u64)
+                let _ = bku2_enqueue_live_pose_envelope(s, eph_env)
             }
         }
         if phase == 2u8 {
@@ -2014,8 +2129,13 @@ priv fn bku2_exec_action_inner(
     if tag == 12u8 {
         // PerfDump
         let trig = ba_bridge.u32_le_bytes(1u32)
-        let _ = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_PERF_RING_FLUSH, trig)
-        return bku2_rep_ok_val(cur_rev, Vec.new<u8>())
+        let rc = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_PERF_RING_FLUSH, trig)
+        if rc != 0 {
+            let err = ba_bridge.take_err_str()
+            let msg = if err.is_empty() { "perf ring flush failed" } else { err }
+            return bku2_rep_err(cur_rev, "PERF_DUMP_ERROR", msg)
+        }
+        return bku2_rep_ok_val(cur_rev, ba_bridge.take_out_bytes())
     }
 
     if tag == 13u8 {

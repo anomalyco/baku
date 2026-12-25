@@ -1,4 +1,4 @@
-//! End-to-end properties for the zero-split pure-Blood `ba` and `ba-daemon` (`P-BH-1`..`P-BH-14`, `P-BD-15`..`P-BD-20`).
+//! End-to-end properties for the zero-split pure-Blood `ba` and `ba-daemon` (`P-BH-1`..`P-BH-14`, `P-BD-15`..`P-BD-25`).
 //!
 //! Covers idle parking, failed-bind checkpoint preservation, `LifeLock` release ordering,
 //! non-blocking write deadlines, concurrent/slowloris clients and `BKU1` `0x81` heartbeat
@@ -3660,13 +3660,8 @@ fn p_bd_19_bku2_mux_scm_rights_and_idle_hold() {
             let region = unsafe { ba_scene_graph::lease::Region::from_file(fs::File::from(fd)) }
                 .expect("P-BD-19: Region::from_file");
             let view = region.map(map_len as usize).expect("P-BD-19: map region");
-            let bsg_hash = ba_scene_graph::wire::slab_hash(
-                13,
-                7,
-                12,
-                u64::from(mesh_rec.vertices),
-                &view[..],
-            );
+            let bsg_hash =
+                ba_scene_graph::wire::slab_hash(13, 7, 12, u64::from(mesh_rec.vertices), &view[..]);
             assert_eq!(
                 bsg_hash, pos_hash,
                 "P-BD-19: SCM_RIGHTS RegionFd BSG1 slab hash mismatch"
@@ -3888,5 +3883,938 @@ fn p_bd_20_zero_split_lifecycle_invariants() {
         !ba_supervisor::parking::is_parked(&rt_d, sess_d)
             .expect("P-BD-20d: is_parked after shutdown"),
         "P-BD-20d: explicit session.shutdown left a stale parked checkpoint"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// P-BD-21..P-BD-25: Dual-review regression properties
+// ---------------------------------------------------------------------------
+
+fn bku1_call_frame(
+    sock: &Path,
+    id: u32,
+    token: Option<&str>,
+    call: &ba_ui_rpc::binary::Call,
+    timeout: Duration,
+) -> io::Result<ba_ui_rpc::binary::Frame> {
+    use ba_ui_rpc::binary::{Frame as BinFrame, Response as BinResponse};
+    let wire = call.request(id, token, None)?;
+    let mut stream = UnixStream::connect(sock)?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+    stream.write_all(&wire)?;
+    stream.flush()?;
+    let mut reader = io::BufReader::new(stream);
+    loop {
+        let frame = BinFrame::read(&mut reader, id)?;
+        if matches!(frame.response, BinResponse::Heartbeat {}) {
+            continue;
+        }
+        return Ok(frame);
+    }
+}
+
+fn legacy_watch_rpc(
+    sock: &Path,
+    token: Option<&str>,
+    cmd: &str,
+    params: Value,
+    timeout: Duration,
+) -> io::Result<Value> {
+    let mut stream = UnixStream::connect(sock)?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+    let req = Request {
+        id: Some("wrpc-1".to_string()),
+        cmd: cmd.to_string(),
+        params,
+        token: token.map(str::to_string),
+        protocol: PROTOCOL_VERSION,
+        extensions: None,
+    };
+    write_frame(&mut stream, &req)?;
+    loop {
+        let msg: Value = read_frame(&mut stream)?.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "EOF reading session_rpc reply",
+            )
+        })?;
+        if msg.get("idle") == Some(&json!(true)) {
+            continue;
+        }
+        return Ok(msg);
+    }
+}
+
+/// P-BD-21: `BKU1` `AnimKeysEdit` claims `BAKU_UNCLAIMED` lease (A-4), `BKU1` `SetFrame`
+/// returns monotonic 0-based `scene_revision` rather than randomized `producer_generation`
+/// (A-19), and `BKU1` `PlaybackPack` 12-byte optional bounds decode cleanly (A-17).
+#[test]
+fn p_bd_21_bku1_claim_scene_rev_and_playback_pack() {
+    use ba_ui_rpc::binary::{BinVal, Call, Response as BinResponse};
+    use std::collections::BTreeMap;
+
+    let Some(bins) = Bins::require_blood("P-BD-21", false, false) else {
+        return;
+    };
+    let tmp = short_tempdir();
+    let rt = tmp.path().join("rt");
+    let cfg = tmp.path().join("cfg");
+    let sock = rt.join("d.sock");
+    let session = "bd21";
+    let tok = "tok-bd21";
+
+    let mut d = DaemonProc::start(
+        "P-BD-21",
+        &bins.blood_daemon,
+        &rt,
+        &cfg,
+        &sock,
+        session,
+        &["--token", tok, "--idle-shutdown", "0"],
+        &[("BAKU_UNCLAIMED", "2")],
+        "d",
+    );
+
+    // (a) BKU1 AnimKeysEdit claims the BAKU_UNCLAIMED lease (A-4).
+    let edit_call = Call::AnimKeysEdit {
+        session: session.to_string(),
+        operation: "anim.clip.set_loop".to_string(),
+        input: BinVal::Map(BTreeMap::from([("loop".into(), BinVal::Bool(true))])),
+    };
+    let _ = bku1_call_frame(&sock, 1, Some(tok), &edit_call, Duration::from_secs(10))
+        .expect("P-BD-21a: BKU1 AnimKeysEdit roundtrip");
+    thread::sleep(Duration::from_millis(3500));
+    assert!(
+        d.try_wait().is_none(),
+        "P-BD-21a: daemon exited after BKU1 AnimKeysEdit (lease not claimed); stderr={}",
+        d.stderr_log()
+    );
+    let _ = rpc_ok("P-BD-21a", &sock, Some(tok), "session.ping", json!({}));
+
+    // (b) BKU1 SetFrame returns monotonic 0-based scene_revision, not producer_generation (A-19).
+    let info_wire = encode_bku1_req(
+        OP_SESSION_INFO,
+        2,
+        Some(tok),
+        &session_info_payload(session),
+    );
+    let info_reply = bku1_roundtrip_skip_hb(&sock, &info_wire, Duration::from_secs(10))
+        .expect("P-BD-21b: BKU1 SessionInfo");
+    assert_eq!(info_reply.op, OP_SESSION_INFO_REPLY);
+    let (_, _, prod_gen) = decode_session_info_head(&info_reply.body);
+
+    let sf1 = bku1_call_frame(
+        &sock,
+        3,
+        Some(tok),
+        &Call::SetFrame {
+            session: session.to_string(),
+            frame: 5,
+        },
+        Duration::from_secs(10),
+    )
+    .expect("P-BD-21b: SetFrame(5)");
+    let BinResponse::SetFrame {
+        frame: f1,
+        revision: r1,
+    } = sf1.response
+    else {
+        panic!("P-BD-21b: expected SetFrame reply, got {:?}", sf1.response);
+    };
+    assert_eq!(f1, 5);
+
+    let sf2 = bku1_call_frame(
+        &sock,
+        4,
+        Some(tok),
+        &Call::SetFrame {
+            session: session.to_string(),
+            frame: 12,
+        },
+        Duration::from_secs(10),
+    )
+    .expect("P-BD-21b: SetFrame(12)");
+    let BinResponse::SetFrame {
+        frame: f2,
+        revision: r2,
+    } = sf2.response
+    else {
+        panic!("P-BD-21b: expected SetFrame reply, got {:?}", sf2.response);
+    };
+    assert_eq!(f2, 12);
+    assert!(
+        r1 < 1000 && r2 < 1000 && r2 > r1 && r1 != prod_gen && r2 != prod_gen,
+        "P-BD-21b: expected small monotonic scene_revision (got r1={r1}, r2={r2}, prod_gen={prod_gen})"
+    );
+
+    // (c) BKU1 PlaybackPack 12-byte optional bounds decode cleanly (A-17).
+    let pp1 = bku1_call_frame(
+        &sock,
+        5,
+        Some(tok),
+        &Call::PlaybackPack {
+            session: session.to_string(),
+            frame_start: Some(2),
+            frame_end: Some(4),
+            include_skin: Some(false),
+        },
+        Duration::from_secs(10),
+    )
+    .expect("P-BD-21c: PlaybackPack(Some(2), Some(4), Some(false))");
+    let BinResponse::PlaybackPack { pack: p1 } = pp1.response else {
+        panic!("P-BD-21c: expected PlaybackPack, got {:?}", pp1.response);
+    };
+    assert_eq!(p1.start, 2, "P-BD-21c: unexpected start");
+    assert_eq!(p1.end, 4, "P-BD-21c: unexpected end");
+    assert!(!p1.include_skin, "P-BD-21c: expected include_skin=false");
+
+    let pp2 = bku1_call_frame(
+        &sock,
+        6,
+        Some(tok),
+        &Call::PlaybackPack {
+            session: session.to_string(),
+            frame_start: None,
+            frame_end: Some(3),
+            include_skin: None,
+        },
+        Duration::from_secs(10),
+    )
+    .expect("P-BD-21c: PlaybackPack(None, Some(3), None)");
+    let BinResponse::PlaybackPack { pack: p2 } = pp2.response else {
+        panic!("P-BD-21c: expected PlaybackPack, got {:?}", pp2.response);
+    };
+    assert_eq!(p2.end, 3, "P-BD-21c: unexpected end for partial bounds");
+}
+
+/// P-BD-22: `job.cancel` repeat cancel reports `cancelled: false` (A-12), `job_name` and
+/// `total_frames` are preserved on `daemon.selftest` (A-14), `BJHB` v2 park/resume preserves
+/// `name`, `frames_done`, `total_frames`, `last_frame`, and `queued`/`running` events (A-13),
+/// and non-streaming `job.wait` emits keepalives under rapid progress events (A-11).
+#[test]
+fn p_bd_22_jobs_cancel_meta_bjhb_v2_and_wait_keepalive() {
+    use ba_core::dom::{NativeEngine, ResetSpec};
+
+    let Some(bins) = Bins::require_blood("P-BD-22", false, false) else {
+        return;
+    };
+    let tmp = short_tempdir();
+    let cfg = tmp.path().join("cfg");
+    let tok = "tok-bd22";
+
+    // (a) Repeat job.cancel & (b) non-streaming job.wait keepalive under rapid progress.
+    let rt_a = tmp.path().join("rt-a");
+    let sock_a = rt_a.join("d.sock");
+    let _da = DaemonProc::start(
+        "P-BD-22a",
+        &bins.blood_daemon,
+        &rt_a,
+        &cfg,
+        &sock_a,
+        "bd22a",
+        &["--token", tok, "--idle-shutdown", "0"],
+        &[],
+        "da",
+    );
+
+    let submit = |sock: &Path, steps: u64, step_ms: u64, name: &str| -> String {
+        let res = rpc_ok(
+            "P-BD-22",
+            sock,
+            Some(tok),
+            "daemon.selftest",
+            json!({"steps": steps, "step_ms": step_ms, "background": true, "job_name": name}),
+        );
+        res["job_id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("P-BD-22: missing job_id in {res}"))
+            .to_string()
+    };
+
+    let blocker = submit(&sock_a, 500, 20, "blocker");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let st = rpc_ok(
+            "P-BD-22a",
+            &sock_a,
+            Some(tok),
+            "job.status",
+            json!({"job_id": blocker}),
+        );
+        if st["state"] == "running" {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "P-BD-22a: blocker not running: {st}"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    let doomed = submit(&sock_a, 50, 20, "doomed");
+    let c1 = rpc_ok(
+        "P-BD-22a",
+        &sock_a,
+        Some(tok),
+        "job.cancel",
+        json!({"job_id": doomed}),
+    );
+    assert_eq!(c1["cancelled"], true, "P-BD-22a: first queued cancel: {c1}");
+    let c2 = rpc_ok(
+        "P-BD-22a",
+        &sock_a,
+        Some(tok),
+        "job.cancel",
+        json!({"job_id": doomed}),
+    );
+    assert_eq!(
+        c2["cancelled"], false,
+        "P-BD-22a: repeat queued cancel must be false: {c2}"
+    );
+
+    let cb1 = rpc_ok(
+        "P-BD-22a",
+        &sock_a,
+        Some(tok),
+        "job.cancel",
+        json!({"job_id": blocker}),
+    );
+    assert_eq!(
+        cb1["cancelled"], true,
+        "P-BD-22a: first running cancel: {cb1}"
+    );
+    let _ = rpc_ok(
+        "P-BD-22a",
+        &sock_a,
+        Some(tok),
+        "job.wait",
+        json!({"job_id": blocker, "timeout_ms": 10_000}),
+    );
+    let cb2 = rpc_ok(
+        "P-BD-22a",
+        &sock_a,
+        Some(tok),
+        "job.cancel",
+        json!({"job_id": blocker}),
+    );
+    assert_eq!(
+        cb2["cancelled"], false,
+        "P-BD-22a: repeat cancel after terminal must be false: {cb2}"
+    );
+
+    // (b) Rapid progress (15 ms << 100 ms recv slice, ~900 ms total > 200 ms keepalive interval).
+    let rapid = submit(&sock_a, 60, 15, "rapid-ka");
+    let mut stream = UnixStream::connect(&sock_a).expect("P-BD-22b: connect");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(15)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(15)))
+        .unwrap();
+    write_frame(
+        &mut stream,
+        &Request {
+            id: Some("ka-1".to_string()),
+            cmd: "job.wait".to_string(),
+            params: json!({"job_id": rapid, "stream_progress": false, "timeout_ms": 15_000}),
+            token: Some(tok.to_string()),
+            protocol: PROTOCOL_VERSION,
+            extensions: None,
+        },
+    )
+    .expect("P-BD-22b: write job.wait");
+    let mut keepalives = 0usize;
+    let final_msg = loop {
+        let msg: Value = read_frame(&mut stream)
+            .expect("P-BD-22b: read frame")
+            .expect("P-BD-22b: EOF during job.wait");
+        if msg.get("keepalive") == Some(&json!(true)) {
+            keepalives += 1;
+            continue;
+        }
+        if msg.get("ok").is_some() {
+            break msg;
+        }
+    };
+    assert_eq!(final_msg["ok"], true, "P-BD-22b: {final_msg}");
+    assert_eq!(
+        final_msg["result"]["state"], "succeeded",
+        "P-BD-22b: {final_msg}"
+    );
+    assert!(
+        keepalives >= 1,
+        "P-BD-22b: expected >= 1 keepalive during non-streaming job.wait under rapid progress, got 0"
+    );
+
+    // (c) job_name + total_frames (A-14) and BJHB v2 park/resume (A-13).
+    let rt_c = tmp.path().join("rt-c");
+    let sock_c = rt_c.join("d.sock");
+    let sess_c = "bd22c";
+    let bytes = ResetSpec {
+        width: 64,
+        height: 64,
+        samples: 1,
+        fps: 24,
+        factory: true,
+    }
+    .encode()
+    .unwrap();
+    let eng = NativeEngine::from_bytes(&bytes).unwrap();
+    let blend_c = tmp.path().join("c.blend");
+    eng.file_save_exact(&blend_c).unwrap();
+    drop(eng);
+
+    let mut dc1 = DaemonProc::start(
+        "P-BD-22c1",
+        &bins.blood_daemon,
+        &rt_c,
+        &cfg,
+        &sock_c,
+        sess_c,
+        &["--token", tok, "--park-on-idle", "--idle-shutdown", "2"],
+        &[],
+        "dc1",
+    );
+    let _ = rpc_ok(
+        "P-BD-22c1",
+        &sock_c,
+        Some(tok),
+        "session.open",
+        json!({"path": blend_c}),
+    );
+    let jid = submit(&sock_c, 4, 15, "bjhb-v2-job");
+    let _ = rpc_ok(
+        "P-BD-22c1",
+        &sock_c,
+        Some(tok),
+        "job.wait",
+        json!({"job_id": jid, "timeout_ms": 10_000}),
+    );
+    let before = rpc_ok(
+        "P-BD-22c1",
+        &sock_c,
+        Some(tok),
+        "job.status",
+        json!({"job_id": jid}),
+    );
+    assert_eq!(before["name"], "bjhb-v2-job", "P-BD-22c: {before}");
+    assert_eq!(before["total_frames"], 4, "P-BD-22c: {before}");
+    assert_eq!(before["frames_done"], 4, "P-BD-22c: {before}");
+    let orig_frame = before["frame"].clone();
+
+    let st1 = dc1.wait_exit("P-BD-22c1", Duration::from_secs(15));
+    assert_eq!(st1.code(), Some(0), "P-BD-22c1: {st1}");
+    assert!(
+        ba_supervisor::parking::is_parked(&rt_c, sess_c).expect("P-BD-22c: is_parked"),
+        "P-BD-22c: expected parked checkpoint"
+    );
+
+    let _dc2 = DaemonProc::start(
+        "P-BD-22c2",
+        &bins.blood_daemon,
+        &rt_c,
+        &cfg,
+        &sock_c,
+        sess_c,
+        &["--token", tok, "--park-on-idle", "--idle-shutdown", "30"],
+        &[],
+        "dc2",
+    );
+    let after = rpc_ok(
+        "P-BD-22c2",
+        &sock_c,
+        Some(tok),
+        "job.status",
+        json!({"job_id": jid}),
+    );
+    assert_eq!(after["state"], "succeeded", "P-BD-22c: {after}");
+    assert_eq!(after["name"], "bjhb-v2-job", "P-BD-22c: {after}");
+    assert_eq!(after["total_frames"], 4, "P-BD-22c: {after}");
+    assert_eq!(after["frames_done"], 4, "P-BD-22c: {after}");
+    assert_eq!(after["frame"], orig_frame, "P-BD-22c: {after}");
+
+    let (wresp, events) = rpc_call_with_progress(
+        &sock_c,
+        Some(tok),
+        "job.wait",
+        json!({"job_id": jid, "stream_progress": true, "timeout_ms": 10_000}),
+    );
+    assert!(
+        wresp.ok,
+        "P-BD-22c: replay job.wait failed: {:?}",
+        wresp.error
+    );
+    let has_ev = |label: &str| {
+        events.iter().any(|ev| {
+            ev.get("stage").and_then(Value::as_str) == Some(label)
+                || ev.get("state").and_then(Value::as_str) == Some(label)
+                || ev.get("event").and_then(Value::as_str) == Some(label)
+        })
+    };
+    assert!(
+        has_ev("queued") && has_ev("running"),
+        "P-BD-22c: expected queued and running events preserved across BJHB v2 resume, got {events:?}"
+    );
+}
+
+/// P-BD-23: `BKU2` malformed `Action` args returns `INVALID_ARGS` while keeping the connection
+/// alive (A-21), `BKU2` `AnimKeysEdit` rejects unknown op with `INVALID_OP` (A-22), and `BKU2`
+/// `PerfDump` returns a non-empty `.bperf` path (A-25).
+#[test]
+fn p_bd_23_bku2_invalid_args_anim_op_and_perf_dump() {
+    use ba_ui_rpc::binary::BinVal;
+    use ba_ui_rpc::bku2::{
+        ALL_LOCAL_CAPS, Action, ActionCall, ActionOp, DEFAULT_INLINE_LIMIT, Frame,
+        PRIO_INTERACTIVE, ReplyStatus, Topic,
+    };
+    use std::collections::BTreeMap;
+
+    let Some(bins) = Bins::require_blood("P-BD-23", false, false) else {
+        return;
+    };
+    let tmp = short_tempdir();
+    let rt = tmp.path().join("rt");
+    let cfg = tmp.path().join("cfg");
+    let sock = rt.join("d.sock");
+    let tok = "tok-bd23";
+
+    let _d = DaemonProc::start(
+        "P-BD-23",
+        &bins.blood_daemon,
+        &rt,
+        &cfg,
+        &sock,
+        "bd23",
+        &["--token", tok, "--idle-shutdown", "0"],
+        &[],
+        "d",
+    );
+
+    let mut client =
+        Bku2MiniClient::connect(&sock, ALL_LOCAL_CAPS, DEFAULT_INLINE_LIMIT, tok.as_bytes())
+            .expect("P-BD-23: BKU2 handshake");
+
+    let recv_reply = |c: &mut Bku2MiniClient, seq: u64| -> ba_ui_rpc::bku2::Reply {
+        loop {
+            let inb = c.recv().expect("P-BD-23: recv BKU2 frame");
+            if let Frame::Reply(r) = inb.frame
+                && r.seq == seq
+            {
+                return r;
+            }
+        }
+    };
+
+    // (a) Malformed SetFrame args (1 byte instead of 4-byte i32) -> INVALID_ARGS, conn stays open.
+    let bad = Action {
+        seq: 1,
+        trace_id: 0x2301,
+        topic: Topic::Scene,
+        coalesce_key: 0,
+        idempotency_key: None,
+        op: ActionOp::SetFrame as u16,
+        args: vec![0xaa],
+    };
+    client
+        .send(&Frame::Action(bad), PRIO_INTERACTIVE)
+        .expect("P-BD-23a: send malformed Action");
+    let r1 = recv_reply(&mut client, 1);
+    assert_eq!(r1.status, ReplyStatus::Err, "P-BD-23a: {r1:?}");
+    assert_eq!(
+        r1.error.as_ref().map(|(c, _)| c.as_str()),
+        Some("INVALID_ARGS"),
+        "P-BD-23a: {r1:?}"
+    );
+
+    // (b) Same connection: AnimKeysEdit with unknown op -> INVALID_OP.
+    let bad_op = ActionCall::AnimKeysEdit {
+        operation: "anim.bogus.op".to_string(),
+        input: BinVal::Map(BTreeMap::new()),
+    }
+    .into_action(2, 0x2302, Topic::AnimTimeline, 0, None)
+    .expect("P-BD-23b: encode AnimKeysEdit");
+    client
+        .send(&Frame::Action(bad_op), PRIO_INTERACTIVE)
+        .expect("P-BD-23b: send AnimKeysEdit");
+    let r2 = recv_reply(&mut client, 2);
+    assert_eq!(r2.status, ReplyStatus::Err, "P-BD-23b: {r2:?}");
+    assert_eq!(
+        r2.error.as_ref().map(|(c, _)| c.as_str()),
+        Some("INVALID_OP"),
+        "P-BD-23b: {r2:?}"
+    );
+
+    // (c) Same connection: PerfDump returns a non-empty .bperf path.
+    let perf = ActionCall::PerfDump
+        .into_action(3, 0x2303, Topic::Scene, 0, None)
+        .expect("P-BD-23c: encode PerfDump");
+    client
+        .send(&Frame::Action(perf), PRIO_INTERACTIVE)
+        .expect("P-BD-23c: send PerfDump");
+    let r3 = recv_reply(&mut client, 3);
+    assert_eq!(r3.status, ReplyStatus::Ok, "P-BD-23c: {r3:?}");
+    let raw = r3.value.expect("P-BD-23c: missing PerfDump value");
+    let path_str = String::from_utf8(raw).expect("P-BD-23c: PerfDump path UTF-8");
+    assert!(
+        !path_str.is_empty() && path_str.ends_with(".bperf"),
+        "P-BD-23c: expected non-empty .bperf path, got {path_str:?}"
+    );
+    assert!(
+        Path::new(&path_str).is_file(),
+        "P-BD-23c: .bperf file missing at {path_str}"
+    );
+}
+
+/// P-BD-24: Legacy `scene.set_frame` and `anim.keys.list` `session_rpc` succeed (A-16),
+/// `SIGTERM` cancels a running `daemon.selftest` job promptly and exits cleanly (A-8), and
+/// `--socket` inside a `0755` user-owned directory leaves that directory `0755` (K-14).
+#[test]
+fn p_bd_24_legacy_session_rpc_sigterm_cancel_and_sock_dir_mode() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let Some(bins) = Bins::require_blood("P-BD-24", false, false) else {
+        return;
+    };
+    let tmp = short_tempdir();
+    let rt = tmp.path().join("rt");
+    let cfg = tmp.path().join("cfg");
+    let sock_dir = tmp.path().join("pub0755");
+    fs::create_dir_all(&sock_dir).expect("P-BD-24: create sock_dir");
+    fs::set_permissions(&sock_dir, fs::Permissions::from_mode(0o755)).expect("P-BD-24: chmod 0755");
+    let sock = sock_dir.join("d.sock");
+    let session = "bd24";
+    let tok = "tok-bd24";
+
+    let mut d = DaemonProc::start(
+        "P-BD-24",
+        &bins.blood_daemon,
+        &rt,
+        &cfg,
+        &sock,
+        session,
+        &["--token", tok, "--idle-shutdown", "0"],
+        &[],
+        "d",
+    );
+
+    // (a) Existing 0755 user-owned parent directory stays 0755 (K-14).
+    let mode = fs::metadata(&sock_dir)
+        .expect("P-BD-24a: stat sock_dir")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        mode, 0o755,
+        "P-BD-24a: expected sock_dir mode 0755 preserved, got {mode:04o}"
+    );
+
+    // (b) Legacy scene.set_frame and anim.keys.list session_rpc succeed (A-16).
+    let sf = legacy_watch_rpc(
+        &sock,
+        Some(tok),
+        "scene.set_frame",
+        json!({"session": session, "frame": 7}),
+        Duration::from_secs(10),
+    )
+    .expect("P-BD-24b: legacy scene.set_frame");
+    assert!(
+        sf.get("error").is_none(),
+        "P-BD-24b: scene.set_frame returned error: {sf}"
+    );
+    assert_eq!(sf["frame"], 7, "P-BD-24b: unexpected set_frame reply: {sf}");
+
+    let kl = legacy_watch_rpc(
+        &sock,
+        Some(tok),
+        "anim.keys.list",
+        json!({"session": session}),
+        Duration::from_secs(10),
+    )
+    .expect("P-BD-24b: legacy anim.keys.list");
+    assert!(
+        kl.get("error").is_none(),
+        "P-BD-24b: anim.keys.list returned error: {kl}"
+    );
+
+    // (c) SIGTERM cancels a long-running daemon.selftest job promptly and exits cleanly (A-8).
+    let sub = rpc_ok(
+        "P-BD-24c",
+        &sock,
+        Some(tok),
+        "daemon.selftest",
+        json!({"steps": 2000, "step_ms": 50, "background": true, "job_name": "long-sigterm"}),
+    );
+    let jid = sub["job_id"]
+        .as_str()
+        .expect("P-BD-24c: job_id")
+        .to_string();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let st = rpc_ok(
+            "P-BD-24c",
+            &sock,
+            Some(tok),
+            "job.status",
+            json!({"job_id": jid}),
+        );
+        if st["state"] == "running" {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "P-BD-24c: job never started: {st}"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    let t0 = Instant::now();
+    // SAFETY: d.pid is our live child process.
+    unsafe {
+        libc::kill(d.pid as libc::pid_t, libc::SIGTERM);
+    }
+    let exit_st = d.wait_exit("P-BD-24c", Duration::from_secs(8));
+    let elapsed = t0.elapsed();
+    assert!(
+        exit_st.success() && elapsed < Duration::from_secs(8),
+        "P-BD-24c: expected prompt clean exit on SIGTERM, got status={exit_st} elapsed={elapsed:?}"
+    );
+    let diag_path = ba_supervisor::logs_dir(&rt).join(format!("{session}.diag.json"));
+    let diag_raw = fs::read_to_string(&diag_path).expect("P-BD-24c: read diag.json");
+    let diag: Value = serde_json::from_str(&diag_raw).expect("P-BD-24c: parse diag.json");
+    assert_eq!(diag["clean_exit"], json!(true), "P-BD-24c: {diag}");
+}
+
+/// P-BD-25: `ba_os_shm_create_pair` returns an `O_RDONLY` reader fd (with
+/// `F_SEAL_SEAL|F_SEAL_SHRINK|F_SEAL_GROW` on Linux), exact size, and working `pwrite`/`pread`
+/// (K-3/K-4), and continuous `BKU1` `Watch` delivers monotonic incremental `Cursor` revisions
+/// across edits and reports `removed` on object delete (A-18).
+#[test]
+fn p_bd_25_watch_cursor_removed_and_shm_create_pair() {
+    use ba_core::dom::{NativeEngine, ResetSpec};
+    use ba_ui_rpc::binary::{Call, Frame as BinFrame, Response as BinResponse};
+
+    let tmp = short_tempdir();
+    let root = repo_root();
+
+    // (a) Direct C probe against blood/ba-daemon/os_rt.c (K-3/K-4).
+    let c_src = tmp.path().join("os_rt_shm_pair.c");
+    fs::write(
+        &c_src,
+        r#"
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE
+#else
+#define _GNU_SOURCE
+#endif
+#include <errno.h>
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+int32_t ba_os_shm_create_pair(uint64_t size, int32_t *out2, size_t out2_len);
+
+int main(void) {
+    const uint64_t sz = 65536ULL;
+    int32_t pair[2] = { -1, -1 };
+    if (ba_os_shm_create_pair(sz, pair, 2) != 0) {
+        fprintf(stderr, "shm_create_pair failed errno=%d\n", errno);
+        return 2;
+    }
+    int wfd = pair[0];
+    int rfd = pair[1];
+    if (wfd < 0 || rfd < 0) return 3;
+
+    int wfl = fcntl(wfd, F_GETFL);
+    int rfl = fcntl(rfd, F_GETFL);
+    if (wfl < 0 || (wfl & O_ACCMODE) != O_RDWR) return 4;
+    if (rfl < 0 || (rfl & O_ACCMODE) != O_RDONLY) return 5;
+
+    int wfd_fl = fcntl(wfd, F_GETFD);
+    int rfd_fl = fcntl(rfd, F_GETFD);
+    if (wfd_fl < 0 || (wfd_fl & FD_CLOEXEC) == 0) return 6;
+    if (rfd_fl < 0 || (rfd_fl & FD_CLOEXEC) == 0) return 7;
+
+    struct stat wst, rst;
+    if (fstat(wfd, &wst) != 0 || fstat(rfd, &rst) != 0) return 8;
+    if ((uint64_t)wst.st_size != sz || (uint64_t)rst.st_size != sz) return 9;
+
+#ifdef __linux__
+    int seals = fcntl(rfd, F_GET_SEALS);
+    int want = F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW;
+    if (seals < 0 || (seals & want) != want) {
+        fprintf(stderr, "bad seals=%d want=%d errno=%d\n", seals, want, errno);
+        return 10;
+    }
+#endif
+
+    const char msg[] = "baku-shm-pair-ok";
+    if (pwrite(wfd, msg, sizeof(msg), 128) != (ssize_t)sizeof(msg)) return 11;
+    char buf[sizeof(msg)];
+    memset(buf, 0, sizeof(buf));
+    if (pread(rfd, buf, sizeof(buf), 128) != (ssize_t)sizeof(buf)) return 12;
+    if (memcmp(msg, buf, sizeof(msg)) != 0) return 13;
+
+    errno = 0;
+    if (pwrite(rfd, msg, sizeof(msg), 0) != -1 || errno != EBADF) return 14;
+
+    close(wfd);
+    close(rfd);
+    return 0;
+}
+"#,
+    )
+    .expect("P-BD-25a: write os_rt_shm_pair.c");
+    let prog = tmp.path().join("os_rt_shm_pair");
+    let mut cc = Command::new("cc");
+    cc.arg("-std=c11")
+        .arg("-pthread")
+        .arg(&c_src)
+        .arg(root.join("blood/ba-daemon/os_rt.c"))
+        .arg("-o")
+        .arg(&prog);
+    if cfg!(target_os = "linux") {
+        cc.arg("-ldl");
+    }
+    let cc_out = cc.output().expect("P-BD-25a: invoke cc");
+    assert!(
+        cc_out.status.success(),
+        "P-BD-25a: compiling os_rt.c probe failed: {}",
+        String::from_utf8_lossy(&cc_out.stderr)
+    );
+    let run_out = Command::new(&prog).output().expect("P-BD-25a: run probe");
+    assert!(
+        run_out.status.success(),
+        "P-BD-25a: os_rt_shm_pair failed: status={} stderr={:?}",
+        run_out.status,
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+
+    // (b) Continuous BKU1 Watch monotonic incremental Cursor revisions and removed (A-18).
+    let Some(bins) = Bins::require_blood("P-BD-25", false, false) else {
+        return;
+    };
+    let rt = tmp.path().join("rt");
+    let cfg = tmp.path().join("cfg");
+    let sock = rt.join("d.sock");
+    let session = "bd25";
+    let tok = "tok-bd25";
+
+    let save_blend = |name: &str, factory: bool| -> PathBuf {
+        let bytes = ResetSpec {
+            width: 64,
+            height: 64,
+            samples: 1,
+            fps: 24,
+            factory,
+        }
+        .encode()
+        .unwrap();
+        let eng = NativeEngine::from_bytes(&bytes).unwrap();
+        let path = tmp.path().join(name);
+        eng.file_save_exact(&path).unwrap();
+        path
+    };
+    let with_cube = save_blend("with_cube.blend", true);
+    let empty_scene = save_blend("empty.blend", false);
+
+    let _d = DaemonProc::start(
+        "P-BD-25b",
+        &bins.blood_daemon,
+        &rt,
+        &cfg,
+        &sock,
+        session,
+        &["--token", tok, "--idle-shutdown", "0"],
+        &[],
+        "d",
+    );
+    let _ = rpc_ok(
+        "P-BD-25b",
+        &sock,
+        Some(tok),
+        "session.open",
+        json!({"path": with_cube}),
+    );
+
+    let watch_id = 77u32;
+    let watch_wire = Call::Watch {
+        session: session.to_string(),
+        interval_ms: 50,
+    }
+    .request(watch_id, Some(tok), None)
+    .expect("P-BD-25b: encode Watch");
+    let mut ws = UnixStream::connect(&sock).expect("P-BD-25b: connect Watch");
+    ws.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    ws.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
+    ws.write_all(&watch_wire).expect("P-BD-25b: write Watch");
+    ws.flush().unwrap();
+    let mut wr = io::BufReader::new(ws);
+
+    let next_scene = |r: &mut io::BufReader<UnixStream>| -> ba_ui_rpc::binary::Delta {
+        loop {
+            let f = BinFrame::read(r, watch_id).expect("P-BD-25b: read Watch frame");
+            match f.response {
+                BinResponse::Heartbeat {} => continue,
+                BinResponse::Scene { delta } => return delta,
+                other => panic!("P-BD-25b: unexpected Watch frame: {other:?}"),
+            }
+        }
+    };
+
+    let d0 = next_scene(&mut wr);
+    let mut prev_rev = d0.revision;
+
+    let _ = bku1_call_frame(
+        &sock,
+        78,
+        Some(tok),
+        &Call::SetFrame {
+            session: session.to_string(),
+            frame: 9,
+        },
+        Duration::from_secs(10),
+    )
+    .expect("P-BD-25b: SetFrame(9)");
+    let d1 = next_scene(&mut wr);
+    assert!(
+        d1.revision > prev_rev,
+        "P-BD-25b: expected monotonic Watch revision after edit ({} <= {prev_rev})",
+        d1.revision
+    );
+    prev_rev = d1.revision;
+
+    // Replace with empty scene (removes Cube) and confirm incremental `removed` lists Cube.
+    let _ = rpc_ok(
+        "P-BD-25b",
+        &sock,
+        Some(tok),
+        "session.open",
+        json!({"path": empty_scene}),
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut saw_removed_cube = false;
+    while Instant::now() < deadline {
+        let dn = next_scene(&mut wr);
+        assert!(
+            dn.revision > prev_rev,
+            "P-BD-25b: non-monotonic Watch revision ({} <= {prev_rev})",
+            dn.revision
+        );
+        prev_rev = dn.revision;
+        if dn
+            .removed
+            .iter()
+            .any(|&sid| dn.strings.get(sid as usize).map(String::as_str) == Some("Cube"))
+        {
+            saw_removed_cube = true;
+            break;
+        }
+    }
+    assert!(
+        saw_removed_cube,
+        "P-BD-25b: Watch did not report removed 'Cube' after deleting it"
     );
 }

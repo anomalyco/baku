@@ -29,7 +29,7 @@ fn executable(name: &str) -> PathBuf {
         // Refuse it *before* handing it even a dummy credential. Search the binary
         // once, in bounded space; this string exists only in the gated transport.
         let marker = b"BAKU_FARM_MOCK_HTTP";
-        let contains_marker = |path: &Path| -> bool {
+        let contains_bytes = |path: &Path, needle: &[u8]| -> bool {
             let Ok(mut file) = File::open(path) else {
                 return false;
             };
@@ -42,24 +42,25 @@ fn executable(name: &str) -> PathBuf {
                 }
                 let end = carry + n;
                 if buf[..end]
-                    .split(|b| *b == b'B')
+                    .split(|b| *b == needle[0])
                     .skip(1)
-                    .any(|rest| rest.starts_with(&marker[1..]))
+                    .any(|rest| rest.starts_with(&needle[1..]))
                 {
                     return true;
                 }
-                carry = end.min(marker.len() - 1);
+                carry = end.min(needle.len() - 1);
                 buf.copy_within(end - carry..end, 0);
             }
         };
         let ba_path = dir.join(format!("ba{}", env::consts::EXE_SUFFIX));
         assert!(ba_path.is_file(), "missing ba");
         // For dynamic Blood builds, the Rust farm transport lives in ../lib/libba_ffi.{so,dylib}.
-        let has_hook = contains_marker(&ba_path)
+        let has_hook = contains_bytes(&ba_path, marker)
             || dir.parent().is_some_and(|prefix| {
-                ["libba_ffi.so", "libba_ffi.dylib"]
-                    .iter()
-                    .any(|name| contains_marker(&prefix.join("lib").join(name)))
+                ["libba_ffi.so", "libba_ffi.dylib"].iter().any(|name| {
+                    contains_bytes(&ba_path, name.as_bytes())
+                        && contains_bytes(&prefix.join("lib").join(name), marker)
+                })
             });
         assert!(has_hook, "build ba-cli with --features test-hooks");
         dir

@@ -41,7 +41,14 @@ BAKU_INSTALL_DIR="${BAKU_INSTALL_DIR:-$HOME/.local/share/baku/current}"
 BLOOD="${BLOOD:-${BA_BLOOD_BIN:-$HOME/.local/share/blood-0.0.20/blood}}"
 BA_CYCLES_WORKER="${BA_CYCLES_WORKER:-$BAKU_INSTALL_DIR/lib/cycles/ba-cycles-worker}"
 OCIO="${OCIO:-$BAKU_INSTALL_DIR/lib/cycles/colormanagement/config.ocio}"
-BA_MEDIA_LIB="${BA_MEDIA_LIB:-$BAKU_INSTALL_DIR/lib/edit/libba_media.so}"
+HOST_OS="$(uname -s)"
+if [ "$HOST_OS" = "Darwin" ]; then
+  LIB_PATH_VAR="DYLD_LIBRARY_PATH"
+  BA_MEDIA_LIB="${BA_MEDIA_LIB:-$BAKU_INSTALL_DIR/lib/edit/libba_media.dylib}"
+else
+  LIB_PATH_VAR="LD_LIBRARY_PATH"
+  BA_MEDIA_LIB="${BA_MEDIA_LIB:-$BAKU_INSTALL_DIR/lib/edit/libba_media.so}"
+fi
 
 if [ -z "${RUST_BA:-}" ]; then
   if [ -x "$REPO_ROOT/target/release/ba" ]; then
@@ -176,16 +183,37 @@ now_ms() {
   elif [ -r /proc/uptime ]; then
     awk '{ printf "%.0f\n", $1 * 1000 }' /proc/uptime
   else
-    date +%s%3N
+    local d
+    d="$(date +%s%3N 2>/dev/null || true)"
+    case "$d" in
+      ''|*N*)
+        if command -v perl >/dev/null 2>&1; then
+          perl -MTime::HiRes=time -e 'printf "%d\n", int(time()*1000)'
+        else
+          printf '%s000\n' "$(date +%s)"
+        fi
+        ;;
+      *)
+        printf '%s\n' "$d"
+        ;;
+    esac
   fi
 }
 
 file_size() {
-  stat -c '%s' "$1"
+  if [ "$HOST_OS" = "Darwin" ]; then
+    stat -f '%z' "$1"
+  else
+    stat -c '%s' "$1"
+  fi
 }
 
 file_sha256() {
-  sha256sum "$1" | awk '{print $1}'
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  else
+    shasum -a 256 "$1" | awk '{print $1}'
+  fi
 }
 
 read_proc_kb() {
@@ -193,7 +221,14 @@ read_proc_kb() {
   if [ -r "/proc/$pid/status" ]; then
     awk -v k="$key:" '$1 == k { print $2; exit }' "/proc/$pid/status"
   else
-    echo ""
+    case "$key" in
+      VmRSS|VmHWM)
+        ps -o rss= -p "$pid" 2>/dev/null | awk '{print $1}'
+        ;;
+      *)
+        echo ""
+        ;;
+    esac
   fi
 }
 
@@ -259,12 +294,12 @@ fi
 # Extract a simple scalar field from a single-line CLI response without Python/JS/jq.
 extract_bool() {
   local text="$1" key="$2"
-  printf '%s\n' "$text" | sed -n "s/.*\"$key\"[[:space:]]*:[[:space:]]*\(true\|false\).*/\1/p" | head -n 1
+  printf '%s\n' "$text" | sed -E -n "s/.*\"$key\"[[:space:]]*:[[:space:]]*(true|false).*/\1/p" | head -n 1
 }
 
 extract_num() {
   local text="$1" key="$2"
-  printf '%s\n' "$text" | sed -n "s/.*\"$key\"[[:space:]]*:[[:space:]]*\([0-9][0-9.eE+-]*\|null\).*/\1/p" | head -n 1
+  printf '%s\n' "$text" | sed -E -n "s/.*\"$key\"[[:space:]]*:[[:space:]]*([0-9][0-9.eE+-]*|null).*/\1/p" | head -n 1
 }
 
 extract_str() {
@@ -395,7 +430,7 @@ start_daemon() {
   tok="parity-${side}-${tag}-$$"
   log="$rt/daemon.log"
 
-  local ld_path="${LD_LIBRARY_PATH:-}"
+  local ld_path="${!LIB_PATH_VAR:-}"
   if [ -n "$lib_prefix" ]; then
     ld_path="${lib_prefix}${ld_path:+:$ld_path}"
   fi
@@ -408,7 +443,7 @@ start_daemon() {
     "BAKU_RUNTIME_DIR=$rt"
     "BAKU_DAEMON_BIN=$bin"
     "BAKU_SIM_RAM_BUDGET_MB=$BAKU_SIM_RAM_BUDGET_MB"
-    "LD_LIBRARY_PATH=$ld_path"
+    "$LIB_PATH_VAR=$ld_path"
   )
   if [ -n "$liquid_cache" ]; then
     mkdir -p "$liquid_cache"
@@ -463,7 +498,7 @@ run_ba() {
       lib_prefix="$BLOOD_HOST_DIR/lib"
     fi
   fi
-  local ld_path="${LD_LIBRARY_PATH:-}"
+  local ld_path="${!LIB_PATH_VAR:-}"
   if [ -n "$lib_prefix" ]; then
     ld_path="${lib_prefix}${ld_path:+:$ld_path}"
   fi
@@ -474,7 +509,7 @@ run_ba() {
     "OCIO=$OCIO" \
     "BAKU_RUNTIME_DIR=$rt" \
     "BAKU_DAEMON_BIN=$dbin" \
-    "LD_LIBRARY_PATH=$ld_path" \
+    "$LIB_PATH_VAR=$ld_path" \
     "$bin" --socket "$sock" --token "$tok" --no-start "$@"
 }
 
@@ -490,11 +525,11 @@ run_ba_local() {
       lib_prefix="$BLOOD_HOST_DIR/lib"
     fi
   fi
-  local ld_path="${LD_LIBRARY_PATH:-}"
+  local ld_path="${!LIB_PATH_VAR:-}"
   if [ -n "$lib_prefix" ]; then
     ld_path="${lib_prefix}${ld_path:+:$ld_path}"
   fi
-  timeout "$CMD_TIMEOUT" env "LD_LIBRARY_PATH=$ld_path" "$bin" "$@"
+  timeout "$CMD_TIMEOUT" env "$LIB_PATH_VAR=$ld_path" "$bin" "$@"
 }
 
 # Compare two rendered images via sha256sum and `ba image diff`.

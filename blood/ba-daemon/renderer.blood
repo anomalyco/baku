@@ -233,14 +233,17 @@ priv fn rend_reap_if_dead(mut st: RendState) -> bool needs { Os } {
     false
 }
 
+const REND_LOG_RING_SIZE: u64 = 8
+
 priv fn rend_stderr_log_path(runtime_root: str, session_id: str, seq: u64) -> str {
     if runtime_root.is_empty() {
         return ""
     }
-    let seq_s = ""
-    std.text.push_u64(mut seq_s, seq)
+    let slot = seq % REND_LOG_RING_SIZE
+    let slot_s = ""
+    std.text.push_u64(mut slot_s, slot)
     let sid = if session_id.is_empty() { "default" } else { session_id }
-    "${runtime_root}/logs/${sid}.renderer-${seq_s}.log"
+    "${runtime_root}/logs/${sid}.renderer-${slot_s}.log"
 }
 
 priv fn rend_spawn_child(mut st: RendState, cfg_path: str, rt_root: str) -> Option<str> needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
@@ -272,18 +275,21 @@ priv fn rend_spawn_child(mut st: RendState, cfg_path: str, rt_root: str) -> Opti
     if !eff_rt.is_empty() {
         ba_bridge.push_kv(mut env_kv, "BAKU_RUNTIME_DIR", eff_rt)
     }
-    // Clear any inherited session token in the worker environment.
-    // (Do not set BAKU_REQUIRE_CHECKPOINT="" because callers test presence with var_os().is_some().)
-    ba_bridge.push_kv(mut env_kv, "BAKU_TOKEN", "")
     let env_bsl = codec_encode_bsl_strs(env_kv)
+
+    // Unset inherited session token and checkpoint-requirement flag in the worker.
+    let unset_vars = Vec.new<str>()
+    unset_vars.push("BAKU_TOKEN")
+    unset_vars.push("BAKU_REQUIRE_CHECKPOINT")
+    let unset_bsl = codec_encode_bsl_strs(unset_vars)
 
     st.spawn_seq = st.spawn_seq + 1u64
     let log_path = rend_stderr_log_path(eff_rt, st.session_id, st.spawn_seq)
     let exe_b = str_to_bytes(exe)
     let log_b = str_to_bytes(log_path)
 
-    // `renderer::serve()` inherits the duplex socketpair on fd 0 (stdin).
-    let pid = Os.spawn_with_fd(exe_b, argv_bsl, env_bsl, child_fd, 0i32, log_b)
+    // `renderer::serve()` inherits the duplex socketpair on fd 0 (stdin); stdout goes to /dev/null.
+    let pid = Os.spawn_worker(exe_b, argv_bsl, env_bsl, unset_bsl, child_fd, 0i32, log_b, 1i32)
     let saved_errno = Os.last_errno()
     Os.close_fd(child_fd)
 
@@ -363,13 +369,12 @@ priv fn rend_handle_call(h: RendHandles, input: [u8]) -> i32 needs { Os, ba_brid
         }
 
         if !rend_write_frame(st.parent_fd, req_frame, REND_IO_TIMEOUT_MS) {
-            let e = Os.last_errno()
             let (dpid, dfd) = rend_take_child(mut st)
             rend_save_state(h, st)
             Os.mutex_unlock(h.mtx)
             rend_kill_and_reap(dpid, dfd)
-            rend_set_err("failed to write request frame to render worker (errno=${e})")
-            return -1
+            // Previously-live worker exited/broke while idle; ask caller to retry once.
+            return 2i32
         }
         let pid = st.pid
         st.is_idle = false

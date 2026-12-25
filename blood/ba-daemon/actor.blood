@@ -36,8 +36,13 @@ priv struct ActorState {
     pub upgrade_epoch: u64,
     pub upgrade_target: str,
     pub upgrade_reply_chan: u64,
+    pub log_info: bool,
     pub plugins: PluginCache,
 }
+
+// Matches `ba_ui_rpc::bku2::ActorRole`.
+priv const ACTOR_ROLE_ANIMATOR: u64 = 0
+priv const ACTOR_ROLE_AGENT: u64 = 1
 
 priv const ACTOR_WORK_COMMAND: u8 = 0
 priv const ACTOR_WORK_PANEL: u8 = 1
@@ -106,6 +111,20 @@ priv fn actor_flag(flags: u32, bit: u32) -> bool {
     (flags & bit) != 0u32
 }
 
+priv fn actor_log_info_enabled(opts: DaemonOptions) -> bool {
+    if !opts.has_log_level {
+        return true
+    }
+    let lvl = opts.log_level.trim()
+    lvl != "error" && lvl != "warn" && lvl != "ERROR" && lvl != "WARN"
+}
+
+priv fn actor_log_info(st: ActorState, msg: str) needs { std.sys.Stdio } {
+    if st.log_info {
+        os_log(msg)
+    }
+}
+
 priv fn actor_apply_base_flags(ctx: DaemonCtx, mut st: ActorState, flags: u32, set_agent_role: bool) needs { Os } {
     st.dirty = actor_flag(flags, ba_bridge.FLAG_DIRTY)
     st.has_snapshots = actor_flag(flags, ba_bridge.FLAG_HAS_SNAPSHOTS)
@@ -114,7 +133,7 @@ priv fn actor_apply_base_flags(ctx: DaemonCtx, mut st: ActorState, flags: u32, s
     }
     if actor_flag(flags, ba_bridge.FLAG_SCENE_CHANGED) {
         if set_agent_role {
-            Os.atomic_store(ctx.last_actor_role, 1u64)
+            Os.atomic_store(ctx.last_actor_role, ACTOR_ROLE_AGENT)
         }
         let _ = ctx_scene_changed(ctx)
     }
@@ -388,14 +407,18 @@ priv fn actor_drain_jobs(
             break
         }
         actor_mark_work(ctx)
-        os_log("job ${job.id} started: ${job.cmd}")
+        actor_log_info(st, "job ${job.id} started: ${job.cmd}")
 
-        let w = BinWriter.with_capacity(32u64 + job.id.len() + job.cmd.len() + job.params_blob.len() + job.req_id.len())
+        let w = BinWriter.with_capacity(
+            40u64 + job.id.len() + job.cmd.len() + job.params_blob.len() + job.req_id.len() + job.extensions.len(),
+        )
         w.write_u8(job.kind)
         w.write_lp_str(job.id)
         w.write_lp_str(job.cmd)
         w.write_lp(job.params_blob)
         w.write_lp_str(job.req_id)
+        w.write_lp_str(job.extensions)
+        w.write_i32(job.total_frames)
         let job_bin = BinWriter.into_vec(move w)
 
         let cptr = actor_cancel_ptr(job.cancel_h)
@@ -431,7 +454,7 @@ priv fn actor_drain_jobs(
             }
             if parsed {
                 Os.atomic_store(ctx.producer_gen, producer_gen)
-                actor_apply_base_flags(ctx, mut st, flags, false)
+                actor_apply_base_flags(ctx, mut st, flags, true)
                 if actor_flag(flags, ba_bridge.FLAG_CONFIG_CHANGED) && !config_blob.is_empty() {
                     ctx_publish_config(ctx, config_blob)
                 }
@@ -545,7 +568,7 @@ priv fn actor_handle_dispatch(
 
     if rc == 0 {
         let out = ba_bridge.take_out_bytes()
-        actor_finish_cmd_out(ctx, mut st, out, work_kind == ACTOR_WORK_COMMAND, reply_chan)
+        actor_finish_cmd_out(ctx, mut st, out, true, reply_chan)
     } else {
         let err = ba_bridge.take_err_str()
         let detail = if err.is_empty() { "ba_eng_exec_cmd failed" } else { err }
@@ -696,9 +719,13 @@ priv fn actor_handle_bin_rpc(
         return
     }
 
+    let bw = BinWriter.with_capacity(8u64 + body.len())
+    bw.write_u64(ctx_scene_rev(ctx))
+    bw.write_bytes(body)
+    let prefixed_body = BinWriter.into_vec(move bw)
     let cptr = actor_cancel_ptr(cancel_h)
     ctx_set_running(ctx, actor_bku1_op_name(op), "", cancel_h)
-    let rc = ba_bridge.Bridge.eng_exec_bku1(eng, op, req_id, body, cptr)
+    let rc = ba_bridge.Bridge.eng_exec_bku1(eng, op, req_id, prefixed_body, cptr)
     ctx_clear_running(ctx)
 
     if rc == 0 {
@@ -724,7 +751,7 @@ priv fn actor_handle_bin_rpc(
         }
         if ok_parse {
             Os.atomic_store(ctx.producer_gen, producer_gen)
-            actor_apply_base_flags(ctx, mut st, flags, false)
+            actor_apply_base_flags(ctx, mut st, flags, true)
             if !status_blob.is_empty() {
                 ctx_publish_status(ctx, status_blob)
             }
@@ -776,7 +803,18 @@ priv fn actor_handle_bku2(
         actor_mark_work(ctx)
     }
 
-    let rc = ba_bridge.Bridge.eng_exec_bku2(eng, kind, payload)
+    // For `BKU2_KIND_ACTOR_REQ`, layout starts with `sub: u8 + caller_scene_rev: u64 LE`
+    // (bytes 1..9); stamp the live `ctx_scene_rev(ctx)` on the actor thread right before exec.
+    let exec_payload = slice_to_vec(payload)
+    if kind == ba_bridge.BKU2_KIND_ACTOR_REQ && exec_payload.len() >= 9u64 {
+        let rev_bytes = codec_u64_le(ctx_scene_rev(ctx))
+        let ri: u64 = 0u64
+        while ri < 8u64 {
+            exec_payload[1u64 + ri] = rev_bytes[ri]
+            ri = ri + 1u64
+        }
+    }
+    let rc = ba_bridge.Bridge.eng_exec_bku2(eng, kind, exec_payload)
     if kind == ba_bridge.BKU2_KIND_ACTOR_REQ {
         if rc == 0 {
             let out = ba_bridge.take_out_bytes()
@@ -801,6 +839,9 @@ priv fn actor_handle_bku2(
             }
             if ok_parse {
                 Os.atomic_store(ctx.producer_gen, producer_gen)
+                if actor_flag(flags, ba_bridge.FLAG_SCENE_CHANGED) {
+                    Os.atomic_store(ctx.last_actor_role, ACTOR_ROLE_ANIMATOR)
+                }
                 actor_apply_base_flags(ctx, mut st, flags, false)
                 if !status_blob.is_empty() {
                     ctx_publish_status(ctx, status_blob)
@@ -840,6 +881,9 @@ priv fn actor_handle_bku2(
                 }
             }
             if ok_parse {
+                if actor_flag(flags, ba_bridge.FLAG_SCENE_CHANGED) {
+                    Os.atomic_store(ctx.last_actor_role, ACTOR_ROLE_ANIMATOR)
+                }
                 actor_apply_base_flags(ctx, mut st, flags, false)
                 if !push_bytes.is_empty() {
                     bku2_broadcast_ext_state(push_bytes)
@@ -1046,18 +1090,10 @@ priv fn actor_unclaimed_expired(ctx: DaemonCtx) -> bool needs { Os } {
         && ctx_idle_elapsed_ns(ctx) >= ctx.lease_ns
 }
 
-/// Close admission, verify `jobs_is_idle()` while no new request can enter, and
-/// only then publish `stop_requested = 1` (matching `server.rs::begin_idle_exit`).
+/// Close admission, verify `jobs_is_idle()` under `park_mtx`, and publish
+/// `stop_requested = 1` atomically (matching `server.rs::begin_idle_exit`).
 priv fn actor_try_begin_idle_exit(ctx: DaemonCtx) -> bool needs { Os } {
-    if !ctx_begin_park(ctx) {
-        return false
-    }
-    if !jobs_is_idle() {
-        ctx_abort_park(ctx)
-        return false
-    }
-    ctx_commit_idle_exit(ctx)
-    true
+    ctx_begin_idle_exit(ctx)
 }
 
 /// Run the single-owner actor loop on the main OS thread until shutdown, signal,
@@ -1079,6 +1115,7 @@ pub fn actor_run(
         upgrade_epoch: 0u64,
         upgrade_target: "",
         upgrade_reply_chan: 0u64,
+        log_info: actor_log_info_enabled(opts),
         plugins: PluginCache.new(),
     }
 
@@ -1087,7 +1124,7 @@ pub fn actor_run(
     let gpu_s = if gpu_on { "true" } else { "false" }
     let idle_s = ""
     std.text.push_u64(mut idle_s, init_idle)
-    os_log("session '${opts.session_id}' ready (gpu=${gpu_s}, idle_shutdown=${idle_s}s, config=${config_path})")
+    actor_log_info(st, "session '${opts.session_id}' ready (gpu=${gpu_s}, idle_shutdown=${idle_s}s, config=${config_path})")
 
     let handoff: u64 = 0u64
     let reason = "shutdown"
@@ -1296,8 +1333,13 @@ pub fn actor_run(
         }
     }
 
-    // Shutdown drain: refuse everything still queued and release all handles.
+    // Shutdown drain: lock `job_gate_mtx`, publish stop and close both mailboxes
+    // before draining so no sender can race behind the drain.
+    Os.mutex_lock(ctx.job_gate_mtx)
     Os.atomic_store(ctx.stop_requested, 1u64)
+    Os.chan_close(ctx.actor_chan)
+    observe_close()
+    Os.mutex_unlock(ctx.job_gate_mtx)
     actor_decline_upgrade(actor_take_upgrade(mut st))
 
     loop {
@@ -1323,7 +1365,7 @@ pub fn actor_run(
     // Stop honouring cross-thread cancel before the engine is dropped by lifecycle.
     actor_set_engine_ready(false)
     diag_perf_flush_shutdown()
-    os_log("shutting down (${reason}) - dropping Blender to release VRAM")
+    actor_log_info(st, "shutting down (${reason}) - dropping Blender to release VRAM")
 
     if !close_err.is_empty() {
         return ActorResult { ok: false, handoff_lock: handoff, error: move close_err }

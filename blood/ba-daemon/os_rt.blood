@@ -117,6 +117,7 @@ pub extern service Os {
     fn shutdown_fd(fd: i32, how: i32) -> i32 = "ba_os_shutdown_fd";
     fn set_blocking(fd: i32, blocking: i32) -> i32 = "ba_os_set_blocking";
     fn set_cloexec(fd: i32, on: i32) -> i32 = "ba_os_set_cloexec";
+    fn dup_cloexec(fd: i32) -> i32 = "ba_os_dup_cloexec";
     fn read_exact(fd: i32, mut buf: [u8], n: u64, timeout_ms: i32) -> i64 = "ba_os_read_exact";
     fn write_all(fd: i32, buf: [u8], timeout_ms: i32) -> i64 = "ba_os_write_all";
     fn recv_nb(fd: i32, mut buf: [u8]) -> i64 = "ba_os_recv_nb";
@@ -127,6 +128,7 @@ pub extern service Os {
     fn send_fd(sock_fd: i32, data: [u8], send_fd: i32) -> i64 = "ba_os_send_fd";
     fn recv_fd(sock_fd: i32, mut buf: [u8], mut out_fd: [i32]) -> i64 = "ba_os_recv_fd";
     fn shm_create(size: u64) -> i32 = "ba_os_shm_create";
+    fn shm_create_pair(size: u64, mut out2: [i32]) -> i32 = "ba_os_shm_create_pair";
     fn shm_create_sealed(data: [u8]) -> i32 = "ba_os_shm_create_sealed";
     fn shm_write(fd: i32, off: u64, data: [u8]) -> i32 = "ba_os_shm_write";
     fn shm_read(fd: i32, off: u64, mut buf: [u8]) -> i32 = "ba_os_shm_read";
@@ -155,6 +157,7 @@ pub extern service Os {
     fn dlsym(handle: u64, name: [u8]) -> u64 = "ba_os_dlsym";
     fn dlerror() -> i32 = "ba_os_dlerror";
     fn call_u64_fn0(fn_addr: u64) -> u64 = "ba_os_call_u64_fn0";
+    fn spawn_worker(exe: [u8], argv_bsl: [u8], env_bsl: [u8], unset_bsl: [u8], pass_fd: i32, target_fd: i32, stderr_path: [u8], stdout_null: i32) -> i64 = "ba_os_spawn_worker";
     fn spawn_with_fd(exe: [u8], argv_bsl: [u8], env_bsl: [u8], pass_fd: i32, target_fd: i32, stderr_path: [u8]) -> i64 = "ba_os_spawn_with_fd";
     fn waitpid_nb(pid: i64, mut out_status: [i32]) -> i32 = "ba_os_waitpid_nb";
     fn kill_pid(pid: i64, sig: i32) -> i32 = "ba_os_kill";

@@ -127,6 +127,14 @@ pub fn bku1_serve_conn(
         let _ = proto_write_all(fd, encode_bku1_error(hdr.id, BKU1_ERR_SESSION_DEFAULT))
         return
     }
+    let .Some(requires_control) = r.read_u8() else {
+        let _ = proto_write_all(fd, encode_bku1_error(hdr.id, BKU1_ERR_SESSION_DEFAULT))
+        return
+    }
+    let .Some(claims_session) = r.read_u8() else {
+        let _ = proto_write_all(fd, encode_bku1_error(hdr.id, BKU1_ERR_SESSION_DEFAULT))
+        return
+    }
 
     if has_session && !meta.session_id.is_empty() && req_session != meta.session_id {
         let _ = proto_write_all(fd, encode_bku1_error(hdr.id, BKU1_ERR_INVALID_INPUT))
@@ -142,7 +150,7 @@ pub fn bku1_serve_conn(
         observe_serve_bku1(ctx, fd, hdr.id, observe_kind, observe_args, meta.runtime_root)
         return
     }
-    bku1_serve_actor_rpc(ctx, fd, hdr.id, is_render, packed_call)
+    bku1_serve_actor_rpc(ctx, fd, hdr.id, is_render, requires_control, claims_session, packed_call)
 }
 
 priv fn bku1_pack_op_id_body(op: u8, id: u32, body: [u8]) -> Vec<u8> {
@@ -181,10 +189,12 @@ priv fn bku1_serve_actor_rpc(
     fd: i32,
     id: u32,
     is_render: bool,
+    requires_control: u8,
+    claims_session: u8,
     packed_call: [u8],
 ) needs { Os, ba_bridge.Bridge } {
     let entered = false
-    if is_render {
+    if is_render || requires_control != 0u8 {
         if !ctx_in_flight_enter(ctx) {
             let frame = encode_bku1_error_full(
                 id,
@@ -231,8 +241,9 @@ priv fn bku1_serve_actor_rpc(
         let _ = proto_write_all(fd, frame)
         return
     }
-    if is_render {
-        let _ = ctx_claim(ctx, "render.binary")
+    if is_render || claims_session != 0u8 {
+        let reason = if is_render { "render.binary" } else { "bku1.rpc" }
+        let _ = ctx_claim(ctx, reason)
     }
     // Retain one ref each for the actor thread.
     Os.chan_retain(reply_chan)

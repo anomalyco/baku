@@ -20,6 +20,7 @@
     (literal (param "RPATH")))
 (allow file-read* file-map-executable
     (literal (param "EXEC"))
+    (literal (string-append (param "RPATH") "/libba_ffi.dylib"))
     (subpath (param "LIB"))
     (subpath "/System/Library" "/usr/lib" "/Library/Apple/System/Library"))
 (allow file-read*

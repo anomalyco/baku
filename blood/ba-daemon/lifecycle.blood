@@ -209,9 +209,11 @@ priv fn lc_same_stat(a: Option<(u64, u64)>, b: Option<(u64, u64)>) -> bool {
     ad == bd && ai == bi
 }
 
-priv fn lc_request_actor_stop(ctx: DaemonCtx) needs { Os } {
+priv fn lc_request_actor_stop(ctx: DaemonCtx) needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
     Os.atomic_store(ctx.stop_requested, 1u64)
     Os.atomic_store(ctx.shutdown, 1u64)
+    jobs_cancel_running("Daemon interrupted by signal")
+    ba_bridge.Bridge.eng_cancel_render(1u32)
     let _ = os_chan_send_empty(ctx.actor_chan, MSG_STOP, 0u64, 0u64)
     ctx_wake_actor(ctx)
 }
@@ -229,10 +231,10 @@ priv fn lc_abort_startup(
     lock_path: str,
 ) needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
     renderer_shutdown()
-    ba_bridge.Bridge.eng_install_hooks(0u64, 0u64, 0u64)
     if eng != 0u64 {
         ba_bridge.Bridge.eng_free(eng)
     }
+    ba_bridge.Bridge.eng_install_hooks(0u64, 0u64, 0u64)
     lc_set_engine_ready(false)
     let rss = Os.rss_bytes()
     let peak = if rss > initial_rss { rss } else { initial_rss }
@@ -303,22 +305,29 @@ pub fn lifecycle_watcher_thread() needs { Os, ba_bridge.Bridge, std.sys.Stdio } 
 
         let old_fd = ctx_get_listen_fd(ctx)
         ctx_set_listen_fd(ctx, new_fd)
+        let new_h = Os.thread_spawn(THREAD_ACCEPT, new_fd.to_u64(), 0i32)
+        if new_h == 0u64 {
+            std.sys.Stdio.eprintln("ba-daemon: failed to spawn accept thread for rebound socket")
+            ctx_set_listen_fd(ctx, old_fd)
+            Os.close_fd(new_fd)
+            // Force a retry on the next tick in case the previous accept thread
+            // already observed `new_fd` and exited.
+            bound_id = .None
+            continue
+        }
         bound_id = os_stat_pair(socket_path)
         std.sys.Stdio.eprintln(
             "ba-daemon: the socket file ${socket_path} was removed or replaced; bound it again"
         )
-
-        let new_h = Os.thread_spawn(THREAD_ACCEPT, new_fd.to_u64(), 0i32)
-        if new_h == 0u64 {
-            std.sys.Stdio.eprintln("ba-daemon: failed to spawn accept thread for rebound socket")
-        }
         let prev_h = Os.atomic_swap(ctx.accept_handle_atomic, new_h)
         if old_fd >= 0 && old_fd != new_fd {
             let _ = Os.shutdown_fd(old_fd, OS_SHUT_RDWR)
-            Os.close_fd(old_fd)
         }
         if prev_h != 0u64 {
             let _ = Os.thread_join(prev_h)
+        }
+        if old_fd >= 0 && old_fd != new_fd {
+            Os.close_fd(old_fd)
         }
     }
 }
@@ -465,17 +474,6 @@ pub fn lifecycle_serve(opts: DaemonOptions) -> i32 needs { Os, ba_bridge.Bridge,
         return 1
     }
 
-    if has_restore {
-        if ba_bridge.Bridge.eng_checkpoint(eng, ba_bridge.CKPT_RESUMED, rs_bsl) != 0 {
-            let err = lc_err_or("failed to mark checkpoint resumed")
-            std.sys.Stdio.eprintln("daemon error: ${err}")
-            Os.close_fd(listen_fd)
-            let _ = os_unlink_str(socket_path)
-            lc_abort_startup(eng, root, session, pid, initial_rss, lock_fd, lock_path)
-            return 1
-        }
-    }
-
     // 7. Parse optional eager-start unclaimed lease.
     let unclaimed_lease_ns: u64 = match std.sys.Env.var("BAKU_UNCLAIMED") {
         .Some(raw) => {
@@ -527,46 +525,72 @@ pub fn lifecycle_serve(opts: DaemonOptions) -> i32 needs { Os, ba_bridge.Bridge,
     ctx_publish_status(ctx, status_blob)
     let _ = ba_bridge.rt_call_empty(ba_bridge.RT_MARK_WORK)
 
-    // 9. Signal readiness and start background threads.
-    ba_bridge.rt_boot_stage(ba_bridge.BOOT_READY)
-    let _ = os_write_stdout("READY ${socket_path}\n")
-    Os.flush_stdout()
-
+    // 9. Spawn and verify both accept and watcher threads BEFORE calling
+    // `CKPT_RESUMED` or printing `READY`.
     let accept_h = Os.thread_spawn(THREAD_ACCEPT, listen_fd.to_u64(), 0i32)
     Os.atomic_store(ctx.accept_handle_atomic, accept_h)
     let watcher_h = Os.thread_spawn(THREAD_WATCHER, 0u64, 0i32)
-    let diag_h = Os.thread_spawn(THREAD_DIAG, 0u64, 0i32)
 
-    // 10. Run the single-owner actor loop on the MAIN OS THREAD.
-    let result = if accept_h == 0u64 {
+    let startup_err = ""
+    if accept_h == 0u64 {
+        startup_err = "failed to spawn accept thread"
+    } else if watcher_h == 0u64 {
+        startup_err = "failed to spawn watcher thread"
+    } else if has_restore {
+        if ba_bridge.Bridge.eng_checkpoint(eng, ba_bridge.CKPT_RESUMED, rs_bsl) != 0 {
+            startup_err = lc_err_or("failed to mark checkpoint resumed")
+        }
+    }
+
+    // 10. Signal readiness and run the single-owner actor loop on the MAIN OS THREAD.
+    // On startup failure, fall through to teardown with `ok: false` so both threads
+    // are stopped/joined and the parked checkpoint is preserved (no `CKPT_CLOSE`).
+    let diag_h: u64 = 0u64
+    let result = if !startup_err.is_empty() {
+        Os.atomic_store(ctx.stop_requested, 1u64)
+        Os.atomic_store(ctx.shutdown, 1u64)
+        Os.chan_close(ctx.actor_chan)
+        observe_close()
         ActorResult {
             ok: false,
             handoff_lock: 0u64,
-            error: "failed to spawn accept thread",
+            error: move startup_err,
         }
     } else {
+        diag_h = Os.thread_spawn(THREAD_DIAG, 0u64, 0i32)
+        ba_bridge.rt_boot_stage(ba_bridge.BOOT_READY)
+        let _ = os_write_stdout("READY ${socket_path}\n")
+        Os.flush_stdout()
         actor_run(ctx, eng, opts, init_dirty, config_path)
     }
 
     // --- Strict teardown order (matches crates/ba-daemon/src/lib.rs:1015-1064) ---
 
-    // (1) Stop & join THREAD_DIAG; write final diagnostics (unless lock ownership was lost).
+    // (1) Stop & join THREAD_DIAG; if lock ownership was lost, exit immediately
+    // before `eng_free` so `OwnedDir` drop never deletes recovery snapshots.
     Os.atomic_store(ctx.diag_stop, 1u64)
     if diag_h != 0u64 {
         let _ = Os.thread_join(diag_h)
     }
-    let owns_at_diag = Os.atomic_load(ctx.life_lock_ok) != 0u64 && lc_fd_still_at_path(lock_fd, lock_path)
-    if owns_at_diag {
-        let final_rss = Os.rss_bytes()
-        let prev_peak = Os.atomic_load(ctx.peak_rss)
-        let final_peak = if final_rss > prev_peak { final_rss } else { prev_peak }
-        diag_write(root, session, pid, final_rss, final_peak, result.ok)
+    let owns_at_diag = Os.atomic_load(ctx.life_lock_ok) != 0u64 && lifecycle_life_lock_still_held(ctx, lock_path)
+    if !owns_at_diag {
+        if Os.atomic_swap(ctx.life_lock_ok, 0u64) != 0u64 {
+            std.sys.Stdio.eprintln(
+                "ba-daemon: the session lock file ${lock_path} was removed or replaced; exiting without touching the session's files"
+            )
+        }
+        Os.exit_now(3i32)
+        return 3
     }
+    let final_rss = Os.rss_bytes()
+    let prev_peak = Os.atomic_load(ctx.peak_rss)
+    let final_peak = if final_rss > prev_peak { final_rss } else { prev_peak }
+    diag_write(root, session, pid, final_rss, final_peak, result.ok)
 
-    // (2) Stop renderer, uninstall hooks, and free EngineBox on the main thread.
+    // (2) Stop renderer, free EngineBox on the main thread, then uninstall hooks.
     renderer_shutdown()
-    ba_bridge.Bridge.eng_install_hooks(0u64, 0u64, 0u64)
     ba_bridge.Bridge.eng_free(eng)
+    ba_bridge.Bridge.eng_install_hooks(0u64, 0u64, 0u64)
 
     // (3) Stop & join THREAD_WATCHER FIRST so nothing rebinds the socket after unlink.
     Os.atomic_store(ctx.watcher_stop, 1u64)
@@ -574,25 +598,22 @@ pub fn lifecycle_serve(opts: DaemonOptions) -> i32 needs { Os, ba_bridge.Bridge,
         let _ = Os.thread_join(watcher_h)
     }
 
-    // (4) Mark shutdown, wake accept, shut down streams, close listen_fd, join accept, drain clients.
+    // (4) Mark shutdown, shut down streams & listen_fd, join accept FIRST, then close listen_fd, drain clients.
+    // Listener is nonblocking and polled every 100 ms; never self-connect here.
     Os.atomic_store(ctx.shutdown, 1u64)
     let owns_session = Os.atomic_load(ctx.life_lock_ok) != 0u64 && lc_fd_still_at_path(lock_fd, lock_path)
-    if owns_session {
-        let wake_fd = Os.connect_unix(socket_bytes)
-        if wake_fd >= 0 {
-            Os.close_fd(wake_fd)
-        }
-    }
     ctx_shutdown_all_streams(ctx)
     let cur_listen = ctx_get_listen_fd(ctx)
     ctx_set_listen_fd(ctx, -1i32)
     if cur_listen >= 0 {
         let _ = Os.shutdown_fd(cur_listen, OS_SHUT_RDWR)
-        Os.close_fd(cur_listen)
     }
     let last_accept_h = Os.atomic_swap(ctx.accept_handle_atomic, 0u64)
     if last_accept_h != 0u64 {
         let _ = Os.thread_join(last_accept_h)
+    }
+    if cur_listen >= 0 {
+        Os.close_fd(cur_listen)
     }
     let all_drained = ctx_wait_threads(ctx, LC_DRAIN_TIMEOUT_MS)
 

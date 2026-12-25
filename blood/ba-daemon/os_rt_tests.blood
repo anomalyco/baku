@@ -203,6 +203,40 @@ test "os_rt SCM_RIGHTS fd passing and shm read/write" {
     }
 }
 
+test "os_rt shm_create_pair and dup_cloexec" {
+    provide { Os } {
+        let pair = Vec.filled(2u64, -1i32)
+        assert Os.shm_create_pair(4096u64, mut pair) == 0
+        let wfd = pair[0]
+        let rfd = pair[1]
+        assert wfd >= 0 && rfd >= 0 && wfd != rfd
+        assert Os.shm_size(wfd) == 4096i64
+        assert Os.shm_size(rfd) == 4096i64
+
+        let msg = str_to_bytes("pair-shm-payload")
+        assert Os.shm_write(wfd, 64u64, msg) == 0
+        // Read-only fd must reject writes.
+        assert Os.shm_write(rfd, 0u64, msg) == -1
+
+        let got = Vec.filled(msg.len(), 0u8)
+        assert Os.shm_read(rfd, 64u64, mut got) == 0
+        assert bytes_eq(got, msg)
+
+        let dfd = Os.dup_cloexec(rfd)
+        assert dfd >= 0 && dfd != rfd && dfd != wfd
+        assert Os.shm_size(dfd) == 4096i64
+        assert Os.shm_write(dfd, 0u64, msg) == -1
+        let got2 = Vec.filled(msg.len(), 0u8)
+        assert Os.shm_read(dfd, 64u64, mut got2) == 0
+        assert bytes_eq(got2, msg)
+        assert Os.dup_cloexec(-1) == -1
+
+        Os.close_fd(dfd)
+        Os.close_fd(rfd)
+        Os.close_fd(wfd)
+    }
+}
+
 test "os_rt flock, stat_id, write_atomic, and listen_unix dir refusal" {
     provide { Os } {
         let base = test_tmp_path("fs")

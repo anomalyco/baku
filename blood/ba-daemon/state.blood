@@ -580,14 +580,15 @@ pub fn ctx_in_flight_leave(ctx: DaemonCtx) needs { Os } {
     }
 }
 
-/// Close admission for a park. Caller must also verify `JobQueue` is idle (and call
-/// `ctx_abort_park` if not; no new job can be admitted while `park_closed == 1`).
+/// Close admission for a park, verifying `jobs_is_idle()` under `park_mtx`
+/// (matching `server.rs::Shared::close_idle_gate`).
 pub fn ctx_begin_park(ctx: DaemonCtx) -> bool needs { Os } {
     Os.mutex_lock(ctx.park_mtx)
     let busy = Os.atomic_load(ctx.park_closed) != 0u64
         || Os.atomic_load(ctx.in_flight) != 0u64
         || Os.atomic_load(ctx.ui_subscribers) != 0u64
         || Os.atomic_load(ctx.stop_requested) != 0u64
+        || !jobs_is_idle()
     if busy {
         Os.mutex_unlock(ctx.park_mtx)
         return false
@@ -603,12 +604,14 @@ pub fn ctx_abort_park(ctx: DaemonCtx) needs { Os } {
     Os.mutex_unlock(ctx.park_mtx)
 }
 
-/// Close admission and publish `stop_requested = 1` atomically under `park_mtx`.
+/// Close admission and publish `stop_requested = 1` atomically under `park_mtx`,
+/// verifying `jobs_is_idle()` inside the lock so there is no transient `PARKING` window.
 pub fn ctx_begin_idle_exit(ctx: DaemonCtx) -> bool needs { Os } {
     Os.mutex_lock(ctx.park_mtx)
     let busy = Os.atomic_load(ctx.park_closed) != 0u64
         || Os.atomic_load(ctx.in_flight) != 0u64
         || Os.atomic_load(ctx.ui_subscribers) != 0u64
+        || !jobs_is_idle()
     if busy {
         Os.mutex_unlock(ctx.park_mtx)
         return false

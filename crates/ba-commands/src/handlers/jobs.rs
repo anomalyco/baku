@@ -439,7 +439,8 @@ thread_local! {
 }
 
 fn read_external_cancel(slot: &RwLock<usize>) -> bool {
-    let addr = *slot.read().unwrap_or_else(|e| e.into_inner());
+    let guard = slot.read().unwrap_or_else(|e| e.into_inner());
+    let addr = *guard;
     if addr == 0 {
         return false;
     }

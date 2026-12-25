@@ -22,6 +22,7 @@ pub const OBS_READ_PACK: u8 = 1
 pub const OBS_READ_LINT: u8 = 2
 pub const OBS_READ_PREVIEW: u8 = 3
 pub const OBS_READ_LIST: u8 = 4
+pub const OBS_READ_RELEASE_CURSOR: u8 = 4
 
 /// `PROTO_BKU1_DECODE_CALL` `observe_kind` tags.
 priv const OBS_BKU1_SNAPSHOT: u8 = 0
@@ -54,6 +55,15 @@ pub fn observe_init() needs { Os } {
     }
     let ch = Os.chan_new()
     Os.global_set(GSLOT_OBSERVE_HANDLE, ch)
+}
+
+/// Close the global observer mailbox so no new reads can be pushed,
+/// while keeping the handle alive for the actor's shutdown drain.
+pub fn observe_close() needs { Os } {
+    let ch = Os.global_get(GSLOT_OBSERVE_HANDLE)
+    if ch != 0u64 {
+        Os.chan_close(ch)
+    }
 }
 
 /// Close, drain (releasing retained handles), and free the global observer mailbox.
@@ -153,6 +163,40 @@ fn obs_encode_pack_args(frame_start: i32, frame_end: i32, include_skin: bool) ->
     w.write_i32(frame_end)
     w.write_i32(if include_skin { 1i32 } else { 0i32 })
     BinWriter.into_vec(move w)
+}
+
+/// Encode `Pack` args in the 12-byte presence-tagged layout:
+/// `has_start: u8 + start: i32 LE + has_end: u8 + end: i32 LE + has_skin: u8 + skin: u8`.
+priv fn obs_encode_pack_args_opt(
+    has_start: bool,
+    frame_start: i32,
+    has_end: bool,
+    frame_end: i32,
+    has_skin: bool,
+    include_skin: bool,
+) -> Vec<u8> {
+    let w = BinWriter.with_capacity(12u64)
+    w.write_u8(if has_start { 1u8 } else { 0u8 })
+    w.write_i32(frame_start)
+    w.write_u8(if has_end { 1u8 } else { 0u8 })
+    w.write_i32(frame_end)
+    w.write_u8(if has_skin { 1u8 } else { 0u8 })
+    w.write_u8(if include_skin { 1u8 } else { 0u8 })
+    BinWriter.into_vec(move w)
+}
+
+/// Enqueue a fire-and-forget `ReleaseCursor` (kind = 4) without being dropped
+/// by `OBS_MAX_OBSERVERS` so persistent watch cursors never leak.
+priv fn obs_push_release_cursor(ctx: DaemonCtx, cursor_id: u64) needs { Os } {
+    let ch = Os.global_get(GSLOT_OBSERVE_HANDLE)
+    if ch == 0u64 {
+        return
+    }
+    let cid_bytes = codec_u64_le(cursor_id)
+    let rel_bin = obs_encode_read(OBS_READ_RELEASE_CURSOR, cid_bytes)
+    if Os.chan_send(ch, 0u32, 0u64, 0u64, rel_bin) == 0 {
+        ctx_wake_actor(ctx)
+    }
 }
 
 fn obs_parse_u64(raw: str) -> Option<u64> {
@@ -415,8 +459,6 @@ priv fn obs_loop_inner(
 ) -> Option<str> needs { Os, ba_bridge.Bridge } {
     let heartbeat_ns = Os.monotonic_ns()
     let seen: u64 = 0u64
-    let has_scene = false
-    let last_scene_hdr = Vec.new<u8>()
     let interval_ns = obs_ms_to_ns_sat(interval_ms)
 
     loop {
@@ -473,17 +515,14 @@ priv fn obs_loop_inner(
             return obs_send_sample(mut s, sample_bin)
         }
 
-        // `eng_observe` (kind=0) currently runs a fresh `Cursor::default()` per call;
-        // suppress duplicate unchanged snapshots when the revision and header match.
-        let changed = !has_scene || revision != seen || !bytes_eq(hdr_bytes, last_scene_hdr)
+        // `eng_observe` (kind=0) keeps a persistent per-observer `Cursor` for
+        // continuous watches and returns an empty header when nothing changed.
         seen = revision
-        if changed && !hdr_bytes.is_empty() {
+        if !hdr_bytes.is_empty() {
             if obs_send_sample(mut s, sample_bin) is .Some(err) {
                 return .Some(err)
             }
             heartbeat_ns = Os.monotonic_ns()
-            last_scene_hdr = move hdr_bytes
-            has_scene = true
         }
 
         if interval_ms == 0u64 {
@@ -539,7 +578,20 @@ priv fn obs_run(
         let _ = ba_bridge.rt_call_empty(ba_bridge.RT_MARK_WORK)
     }
 
-    let err = obs_loop_inner(mut s, ctx, read_bin, interval_ms)
+    let cursor_id: u64 = 0u64
+    let eff_read = if is_ui_sub && !read_bin.is_empty() && read_bin[0u64] == OBS_READ_SCENE {
+        cursor_id = Os.random_u64() | 1u64
+        let cid_bytes = codec_u64_le(cursor_id)
+        obs_encode_read(OBS_READ_SCENE, cid_bytes)
+    } else {
+        slice_to_vec(read_bin)
+    }
+
+    let err = obs_loop_inner(mut s, ctx, eff_read, interval_ms)
+
+    if cursor_id != 0u64 {
+        obs_push_release_cursor(ctx, cursor_id)
+    }
 
     if is_ui_sub {
         ctx_mark_work(ctx)
@@ -680,15 +732,19 @@ pub fn observe_serve_legacy(
     } else if obs_kind == "3" {
         obs_encode_read(OBS_READ_PREVIEW, params_blob)
     } else if obs_kind == "1" {
+        let has_fs = false
         let fs: i32 = 0i32
+        let has_fe = false
         let fe: i32 = 0i32
-        let skin = true
+        let has_skin = false
+        let skin = false
         if obs_kv_find(extra, "frame_start") is .Some(raw_fs) {
             if !raw_fs.is_empty() {
                 let .Some(v) = obs_parse_i32(raw_fs) else {
                     obs_fail(mut reply, "invalid input parameter")
                     return
                 }
+                has_fs = true
                 fs = v
             }
         }
@@ -698,13 +754,17 @@ pub fn observe_serve_legacy(
                     obs_fail(mut reply, "invalid input parameter")
                     return
                 }
+                has_fe = true
                 fe = v
             }
         }
         if obs_kv_find(extra, "include_skin") is .Some(raw_skin) {
-            skin = raw_skin != "0" && raw_skin != "false"
+            if !raw_skin.is_empty() {
+                has_skin = true
+                skin = raw_skin != "0" && raw_skin != "false"
+            }
         }
-        let pack_args = obs_encode_pack_args(fs, fe, skin)
+        let pack_args = obs_encode_pack_args_opt(has_fs, fs, has_fe, fe, has_skin, skin)
         obs_encode_read(OBS_READ_PACK, pack_args)
     } else {
         obs_fail(mut reply, "invalid input parameter")

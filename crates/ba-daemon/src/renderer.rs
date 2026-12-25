@@ -705,11 +705,13 @@ impl CallbackExecutor {
         }
     }
 
+    /// Returns `Ok(None)` when `rc == 2` (write to a previously-live idle worker
+    /// failed and Blood already shut down/reaped it; caller may retry once).
     fn ensure_send(
         &mut self,
         start_frame: &[u8],
         req_frame: &[u8],
-    ) -> Result<(bool, u32), CommandError> {
+    ) -> Result<Option<(bool, u32)>, CommandError> {
         let cfg_path = config::config_path();
         let cfg_s = cfg_path.to_string_lossy();
         let rt_s = self.runtime.to_string_lossy();
@@ -722,6 +724,11 @@ impl CallbackExecutor {
         push_lp_u32(&mut buf, start_frame);
         push_lp_u32(&mut buf, req_frame);
         let (rc, out) = self.invoke(RENDER_CB_CALL, &buf);
+        if rc == 2 {
+            self.alive_pid = None;
+            self.working = false;
+            return Ok(None);
+        }
         if rc != 0 {
             let msg = String::from_utf8_lossy(&out);
             return Err(failure(if msg.is_empty() {
@@ -737,7 +744,7 @@ impl CallbackExecutor {
             0
         };
         self.alive_pid = (pid != 0).then_some(pid);
-        Ok((spawned, pid))
+        Ok(Some((spawned, pid)))
     }
 
     fn send_only(&mut self, req_frame: &[u8]) -> Result<u32, CommandError> {
@@ -931,7 +938,14 @@ impl RenderExecutor for CallbackExecutor {
             memory::rss().unwrap_or(0),
         ))?;
         let reserve_frame = encode_be_frame(&Request::Reserve)?;
-        let (spawned, _pid) = self.ensure_send(&start_frame, &reserve_frame)?;
+        let (spawned, _pid) = match self.ensure_send(&start_frame, &reserve_frame)? {
+            Some(pair) => pair,
+            None => {
+                // Previously-live worker exited while idle; spawn a fresh worker once.
+                self.ensure_send(&start_frame, &[])?
+                    .ok_or_else(|| failure("process exited while idle"))?
+            }
+        };
         if !spawned {
             match self.receive(None) {
                 Ok(Message::Ready(status)) => {
@@ -948,11 +962,19 @@ impl RenderExecutor for CallbackExecutor {
                 Err(_) => {
                     // Idle eviction raced the handshake; spawn a fresh worker once.
                     self.retire();
-                    let _ = self.ensure_send(&start_frame, &[])?;
+                    self.ensure_send(&start_frame, &[])?
+                        .ok_or_else(|| failure("process exited while idle"))?;
                 }
             }
         }
-        match self.receive(None)? {
+        let greeting = match self.receive(None) {
+            Ok(msg) => msg,
+            Err(e) => {
+                self.retire();
+                return Err(e);
+            }
+        };
+        match greeting {
             Message::Ready(status) => {
                 self.working = true;
                 self.status(status);
@@ -964,8 +986,12 @@ impl RenderExecutor for CallbackExecutor {
                         json!({"enabled":false,"backend":"NONE","cycles_device":"CPU","reason":err.message}),
                         None,
                     );
+                    let _ = self.invoke(RENDER_CB_SHUTDOWN, &[]);
+                    self.alive_pid = None;
+                    self.working = false;
+                } else {
+                    self.retire();
                 }
-                self.retire();
                 Err(remote(err))
             }
             _ => Err(self.broken("unexpected renderer greeting")),

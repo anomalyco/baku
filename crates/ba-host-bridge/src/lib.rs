@@ -209,6 +209,7 @@ pub(crate) fn decode_bsl_kv(data: &[u8]) -> Result<Vec<(String, String)>, String
 }
 
 fn finish_res(res: Result<Vec<u8>, String>) -> i32 {
+    clear_tls();
     match res {
         Ok(out) => {
             set_out_vec(out);
@@ -222,6 +223,7 @@ fn finish_res(res: Result<Vec<u8>, String>) -> i32 {
 }
 
 fn finish_reply(res: Result<engine_ops::OpReply, String>) -> i32 {
+    clear_tls();
     match res {
         Ok(reply) => {
             set_out_vec(reply.out);

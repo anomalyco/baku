@@ -105,7 +105,7 @@ pub const CTRL_AUTH_ERR: u32 = 17;
 pub const CTRL_WATCH_FRAME: u32 = 18;
 
 const BJHB_MAGIC: &[u8; 4] = b"BJHB";
-const BJHB_VERSION: u32 = 1;
+const BJHB_VERSION: u32 = 2;
 const HISTORY_FORMAT: &str = "ba-jobs/1";
 
 /// Outcome of a `proto` or `exec_bku2` call that may return a non-zero status
@@ -501,6 +501,9 @@ pub unsafe fn install_hooks(job_cb: u64, render_cb: u64, ctx: u64) {
         Some((cb, ctx))
     };
     *RENDER_HOOK.write().unwrap_or_else(|e| e.into_inner()) = hook;
+    if render_cb == 0 {
+        ba_commands::render_executor::install(None);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -733,7 +736,7 @@ fn job_wait_value(rec: JobViewBin, timed_out: bool) -> Value {
     view
 }
 
-/// Encode `ba-jobs/1` `job_history` JSON into packed LE `BJHB` v1.
+/// Encode `ba-jobs/1` `job_history` JSON into packed LE `BJHB` v2.
 fn encode_bjhb(meta: &Value) -> Result<Vec<u8>, String> {
     let history = meta.get("job_history").unwrap_or(meta);
     let jobs = history
@@ -798,11 +801,21 @@ fn encode_bjhb(meta: &Value) -> Result<Vec<u8>, String> {
         for ev in events {
             push_lp(&mut out, &to_json_bytes(ev)?);
         }
+        // BJHB v2 trailing fields.
+        let frames_done = row["frames_done"].as_i64().unwrap_or(0) as i32;
+        let total_frames = row["total_frames"].as_i64().unwrap_or(0) as i32;
+        let last_frame = row["last_frame"].as_i64().unwrap_or(0) as i32;
+        let cancel_requested = row["cancel_requested"].as_bool().unwrap_or(state == 4);
+        push_str(&mut out, name);
+        out.extend_from_slice(&frames_done.to_le_bytes());
+        out.extend_from_slice(&total_frames.to_le_bytes());
+        out.extend_from_slice(&last_frame.to_le_bytes());
+        out.push(u8::from(cancel_requested));
     }
     Ok(out)
 }
 
-/// Decode packed LE `BJHB` v1 into `ba-jobs/1` `job_history` JSON (for `parking::commit`).
+/// Decode packed LE `BJHB` v1/v2 into `ba-jobs/1` `job_history` JSON (for `parking::commit`).
 fn decode_bjhb(data: &[u8], session_id: &str) -> Result<Value, String> {
     if data.is_empty() {
         return Ok(json!({
@@ -820,7 +833,7 @@ fn decode_bjhb(data: &[u8], session_id: &str) -> Result<Value, String> {
         return Err("job history: invalid BJHB magic".into());
     }
     let version = r.u32()?;
-    if version != BJHB_VERSION {
+    if version != 1 && version != BJHB_VERSION {
         return Err(format!("job history: unsupported BJHB version {version}"));
     }
     let next_seq = r.u64()?;
@@ -852,6 +865,31 @@ fn decode_bjhb(data: &[u8], session_id: &str) -> Result<Value, String> {
                 events.push(ev);
             }
         }
+        let (name, frames_done, total_frames, last_frame, cancel_requested) = if version == 2 {
+            let v2_name = r.lp_str()?.to_owned();
+            let fd = r.i32()?;
+            let tf = r.i32()?;
+            let lf = r.i32()?;
+            let cr = r.u8()? != 0;
+            let resolved_name = if !v2_name.is_empty() {
+                v2_name
+            } else if !message.is_empty() {
+                message
+            } else {
+                cmd.clone()
+            };
+            (resolved_name, fd, tf, lf, cr)
+        } else {
+            let (fd, tf, lf) = events
+                .last()
+                .map_or((0, 0, 0), |e| (e.frames_done, e.total_frames, e.frame));
+            let resolved_name = if message.is_empty() {
+                cmd.clone()
+            } else {
+                message
+            };
+            (resolved_name, fd, tf, lf, state == 4)
+        };
         if state < 2 {
             return Err(format!(
                 "job history: '{id}' ({cmd}) is {}; a session with active work cannot be parked",
@@ -861,14 +899,6 @@ fn decode_bjhb(data: &[u8], session_id: &str) -> Result<Value, String> {
         if let Some(n) = id.strip_prefix("job-").and_then(|s| s.parse::<u64>().ok()) {
             next_id = next_id.max(n);
         }
-        let (frames_done, total_frames, last_frame) = events
-            .last()
-            .map_or((0, 0, 0), |e| (e.frames_done, e.total_frames, e.frame));
-        let name = if message.is_empty() {
-            cmd.clone()
-        } else {
-            message
-        };
         let created_at = created_ms as f64 / 1000.0;
         let started_at = (started_ms != 0).then_some(started_ms as f64 / 1000.0);
         let finished_at = (finished_ms != 0).then_some(finished_ms as f64 / 1000.0);
@@ -906,7 +936,7 @@ fn decode_bjhb(data: &[u8], session_id: &str) -> Result<Value, String> {
             total_frames,
             last_frame,
             stage: stage.clone(),
-            cancel_requested: state == 4,
+            cancel_requested,
             session_id: session_id.to_owned(),
             created_ms,
             started_ms,
@@ -933,7 +963,7 @@ fn decode_bjhb(data: &[u8], session_id: &str) -> Result<Value, String> {
             "total_frames": total_frames,
             "last_frame": last_frame,
             "stage": stage,
-            "cancel_requested": state == 4,
+            "cancel_requested": cancel_requested,
             "total_ms": total_ms,
             "result": result,
             "error": error,
@@ -1048,6 +1078,7 @@ pub struct EngineBox {
     cached_entities: Option<(u64, u64)>,
     registered_names: Vec<String>,
     playback: handlers::watch::Playback,
+    observe_cursors: HashMap<u64, (handlers::watch::Cursor, Option<u64>)>,
     bku2_cache: ActorBku2Cache,
     bku2_blobs: BlobCas,
     opts: ServerOptions,
@@ -1489,6 +1520,7 @@ pub fn eng_new(opts_kv: &[(String, String)], direct_abi_tag: u64) -> Result<(u64
             cached_entities: None,
             registered_names,
             playback: Default::default(),
+            observe_cursors: HashMap::new(),
             bku2_cache: Default::default(),
             bku2_blobs: Default::default(),
             opts,
@@ -1777,12 +1809,13 @@ pub unsafe fn eng_exec_job(
         let cmd = r.lp_str()?.to_owned();
         let raw_params = r.lp()?;
         let req_id = r.lp_str()?.to_owned();
-        let ext_dir = if r.remaining() >= 4 {
+        let ext_str = if r.remaining() >= 4 {
             let s = r.lp_str()?;
-            (!s.is_empty()).then(|| PathBuf::from(s))
+            (!s.is_empty()).then(|| s.to_owned())
         } else {
             None
         };
+        let ext_dir = ext_str.as_deref().map(PathBuf::from);
         let total_frames = if r.remaining() >= 4 { r.i32()? } else { 0 };
 
         let params: Value = if raw_params.is_empty() {
@@ -1828,7 +1861,6 @@ pub unsafe fn eng_exec_job(
             .with_total_frames(total_frames),
         );
 
-        crate::actor::log(&format!("job {job_id} started: {cmd}"));
         let started = Instant::now();
         handlers::session::work_started();
         let prev_ext = eng.state.extensions_project.clone();
@@ -1857,6 +1889,7 @@ pub unsafe fn eng_exec_job(
                         if !req_id.is_empty() {
                             req.id = Some(req_id.clone());
                         }
+                        req.extensions = ext_str.clone();
                         let admitted = server::admit(&req)?.queued();
                         #[cfg(feature = "farm")]
                         let _cloud = {
@@ -1971,6 +2004,11 @@ pub unsafe fn eng_exec_bku1(
 ) -> Result<Vec<u8>, String> {
     let eng = unsafe { borrow_eng(handle) }?;
     eng.with_rt(|eng| {
+        if body.len() < 8 {
+            return Err("truncated eng_exec_bku1 body (missing caller_scene_rev)".into());
+        }
+        let caller_scene_rev = u64::from_le_bytes(body[..8].try_into().unwrap());
+        let body = &body[8..];
         let req = match decode_bku1_request(op, id, body) {
             Ok(r) => r,
             Err(msg) => {
@@ -2182,7 +2220,7 @@ pub unsafe fn eng_exec_bku1(
                             id,
                             &json!({
                                 "frame": frame,
-                                "scene_revision": eng.state.producer_generation(),
+                                "scene_revision": caller_scene_rev.saturating_add(1),
                             }),
                         )?
                     }
@@ -2227,14 +2265,13 @@ pub unsafe fn eng_exec_bku1(
                                 scene_changed = true;
                                 eng.playback.invalidate();
                                 let mut result = resp.result.unwrap_or(Value::Null);
-                                let rev = result
-                                    .as_object_mut()
-                                    .and_then(|o| o.remove("scene_revision"))
-                                    .unwrap_or_else(|| eng.state.producer_generation().into());
+                                if let Some(o) = result.as_object_mut() {
+                                    o.remove("scene_revision");
+                                }
                                 json!({
                                     "anim_edit": true,
                                     "result": result,
-                                    "scene_revision": rev,
+                                    "scene_revision": caller_scene_rev.saturating_add(1),
                                 })
                             }
                         }
@@ -2647,8 +2684,8 @@ pub unsafe fn eng_exec_bku2(handle: u64, kind: u32, payload: &[u8]) -> Result<Op
                             let meta = d.meta.to_bytes().to_vec();
                             let data = d.data.encode(d.meta.bone_count).map_err(|e| e.to_string())?;
                             let eph = Frame::Ephemeral(Ephemeral {
-                                topic: Topic::Scene,
-                                key: 0,
+                                topic: Topic::StudioOverlay,
+                                key: 1,
                                 seq,
                                 acked_seq: seq,
                                 trace_id,
@@ -2738,25 +2775,63 @@ pub unsafe fn eng_exec_bku2(handle: u64, kind: u32, payload: &[u8]) -> Result<Op
                         Err(_) => Err(("INTERNAL_ERROR".into(), "no reply".into())),
                     }
                 }
-                // 7 = NativeStudioPanel(has_character_tab: u8, selection_bsl)
+                // 7 = NativeStudioPanel(has_character_tab: u8, selection_bsl, optional lp(ext_id))
                 7 => {
-                    let has_character_tab = r.u8()? != 0;
+                    let _has_character_tab_hint = r.u8()? != 0;
                     let selection = r.bsl()?;
-                    let (tx, rx) = mpsc::channel();
-                    run_req(
-                        eng,
-                        Bku2ActorReq::NativeStudioPanel {
-                            selection,
-                            has_character_tab,
-                            reply: tx,
-                        },
-                    );
-                    match rx.recv() {
-                        Ok(Ok((_rev, val))) => to_json_bytes(&val)
-                            .map_err(|e| ("INTERNAL_ERROR".into(), e)),
-                        Ok(Err(e)) => Err(("INTERNAL_ERROR".into(), e)),
-                        Err(_) => Err(("INTERNAL_ERROR".into(), "no reply".into())),
-                    }
+                    let ext_id = if r.remaining() >= 4 {
+                        let s = r.lp_str()?;
+                        if s.is_empty() { "baku.humanoid" } else { s }
+                    } else {
+                        "baku.humanoid"
+                    };
+                    (|| -> Result<Vec<u8>, String> {
+                        let project = session_rpc::resolve_extensions_project(None);
+                        let registry =
+                            session_rpc::cached_registry(project).map_err(|e| e.to_string())?;
+                        let spec = registry
+                            .panel(ext_id)
+                            .map_err(|e| e.to_string())?
+                            .ok_or_else(|| "no enabled panel".to_owned())?;
+                        let selector = registry
+                            .selector(ext_id, Some(&spec.state_op))
+                            .map_err(|e| e.to_string())?;
+                        let op = registry.resolve(&selector).map_err(|e| e.to_string())?;
+                        let mut input = json!({"selection": &selection});
+                        if op.schema["additionalProperties"] == false
+                            && op.schema["properties"].get("selection").is_none()
+                        {
+                            input = json!({});
+                        }
+                        op.validate_input(&input).map_err(|e| e.to_string())?;
+                        if ext_id == "baku.humanoid" {
+                            let has_character_tab =
+                                ["character_preset", "face", "skin", "hair", "dress"]
+                                    .iter()
+                                    .all(|op_name| spec.actions.iter().any(|a| a == op_name));
+                            let (tx, rx) = mpsc::channel();
+                            run_req(
+                                eng,
+                                Bku2ActorReq::NativeStudioPanel {
+                                    selection,
+                                    has_character_tab,
+                                    reply: tx,
+                                },
+                            );
+                            if let Ok(Ok((_rev, val))) = rx.recv()
+                                && ba_ext::validate_panel(&spec, &val).is_ok()
+                                && let Ok(bytes) =
+                                    binary::from_header(&val).and_then(|r| r.encode_body())
+                            {
+                                return Ok(bytes);
+                            }
+                        }
+                        Err(
+                            "v1 JavaScript extensions have been removed; use ba-ext v2 native Blood extensions"
+                                .to_owned(),
+                        )
+                    })()
+                    .map_err(|e| ("EXT_PANEL_ERROR".into(), e))
                 }
                 // 8 = AnimKeysEdit(operation, raw_params_or_action_args, trace_id, seq)
                 8 => {
@@ -2764,42 +2839,49 @@ pub unsafe fn eng_exec_bku2(handle: u64, kind: u32, payload: &[u8]) -> Result<Op
                     let raw_params = r.lp()?;
                     let trace_id = r.u64()?;
                     let seq = r.u64()?;
-                    let params: Value = if raw_params.is_empty() {
-                        json!({})
+                    if !session_rpc::BKU2_ANIM_EDIT_OPS.contains(&operation.as_str()) {
+                        Err((
+                            "INVALID_OP".into(),
+                            format!("unknown anim.keys.edit operation '{operation}'"),
+                        ))
                     } else {
-                        serde_json::from_slice(raw_params)
-                            .map_err(|e| format!("invalid AnimKeysEdit params: {e}"))?
-                    };
-                    let (tx, rx) = mpsc::channel();
-                    run_req(
-                        eng,
-                        Bku2ActorReq::AnimKeysEdit {
-                            operation,
-                            params,
-                            trace_id,
-                            seq,
-                            reply: tx,
-                        },
-                    );
-                    match rx.recv() {
-                        Ok(Ok((_rev, bin, tl))) => (|| -> Result<Vec<u8>, String> {
-                            let val_bytes =
-                                binary::encode_binval(&bin).map_err(|e| e.to_string())?;
-                            let tl_env = pack_timeline_sample(
-                                tl,
-                                seq,
+                        let params: Value = if raw_params.is_empty() {
+                            json!({})
+                        } else {
+                            serde_json::from_slice(raw_params)
+                                .map_err(|e| format!("invalid AnimKeysEdit params: {e}"))?
+                        };
+                        let (tx, rx) = mpsc::channel();
+                        run_req(
+                            eng,
+                            Bku2ActorReq::AnimKeysEdit {
+                                operation,
+                                params,
                                 trace_id,
-                                ActorRole::Animator,
-                                inline_limit,
-                            )?;
-                            let mut b = Vec::new();
-                            push_lp(&mut b, &val_bytes);
-                            push_lp(&mut b, &tl_env);
-                            Ok(b)
-                        })()
-                        .map_err(|e| ("INTERNAL_ERROR".into(), e)),
-                        Ok(Err(e)) => Err((e.code.as_str().to_owned(), e.message)),
-                        Err(_) => Err(("INTERNAL_ERROR".into(), "no reply".into())),
+                                seq,
+                                reply: tx,
+                            },
+                        );
+                        match rx.recv() {
+                            Ok(Ok((_rev, bin, tl))) => (|| -> Result<Vec<u8>, String> {
+                                let val_bytes =
+                                    binary::encode_binval(&bin).map_err(|e| e.to_string())?;
+                                let tl_env = pack_timeline_sample(
+                                    tl,
+                                    seq,
+                                    trace_id,
+                                    ActorRole::Animator,
+                                    inline_limit,
+                                )?;
+                                let mut b = Vec::new();
+                                push_lp(&mut b, &val_bytes);
+                                push_lp(&mut b, &tl_env);
+                                Ok(b)
+                            })()
+                            .map_err(|e| ("INTERNAL_ERROR".into(), e)),
+                            Ok(Err(e)) => Err((e.code.as_str().to_owned(), e.message)),
+                            Err(_) => Err(("INTERNAL_ERROR".into(), "no reply".into())),
+                        }
                     }
                 }
                 // 9 = SceneLint(include_static: u8, top: u32, rig: u8)
@@ -2863,7 +2945,7 @@ pub unsafe fn eng_exec_bku2(handle: u64, kind: u32, payload: &[u8]) -> Result<Op
 
             let mut reply_bytes = Vec::new();
             let mut flags = eng.base_flags() | FLAG_HAS_STATUS;
-            if bumped_cell.get() {
+            if bumped_cell.get() || notify_cell.get() {
                 flags |= FLAG_SCENE_CHANGED;
             }
             match reply_body.as_mut() {
@@ -2914,6 +2996,15 @@ pub unsafe fn eng_observe(
         let mut r = Reader::new(read_bin);
         let kind = r.u8()?;
         let args = r.lp()?;
+        // 4 = ReleaseCursor(cursor_id: u64 LE)
+        if kind == 4 {
+            if args.len() != 8 {
+                return Err(format!("invalid ReleaseCursor args length {}", args.len()));
+            }
+            let cursor_id = u64::from_le_bytes(args.try_into().unwrap());
+            eng.observe_cursors.remove(&cursor_id);
+            return Ok(Vec::new());
+        }
         if cancel_ptr_is_set(cancel_ptr) {
             return Err("observer cancelled".into());
         }
@@ -2922,11 +3013,29 @@ pub unsafe fn eng_observe(
                 .flush_deferred_eval()
                 .map_err(|e| e.to_string())?;
             let (header_bytes, payload_bytes) = match kind {
-                // 0 = Scene
+                // 0 = Scene (optional cursor_id: u64 LE; 0 = one-shot)
                 0 => {
+                    let cursor_id = if args.len() == 8 {
+                        u64::from_le_bytes(args.try_into().unwrap())
+                    } else if args.is_empty() {
+                        0
+                    } else {
+                        return Err(format!("invalid Scene observe args length {}", args.len()));
+                    };
                     let next = eng.playback.sample(&eng.engine)?;
-                    let mut cursor = handlers::watch::Cursor::default();
-                    let delta = cursor.advance_after(Arc::clone(&next), true)?;
+                    let delta = if cursor_id == 0 {
+                        let mut cursor = handlers::watch::Cursor::default();
+                        cursor.advance_after(Arc::clone(&next), true)?
+                    } else {
+                        let (cursor, seen) = eng
+                            .observe_cursors
+                            .entry(cursor_id)
+                            .or_insert_with(|| (handlers::watch::Cursor::default(), None));
+                        let committed = seen.is_none_or(|prev| prev != revision);
+                        let d = cursor.advance_after(Arc::clone(&next), committed)?;
+                        *seen = Some(revision);
+                        d
+                    };
                     match delta {
                         Some(mut header) => {
                             header["scene_revision"] = revision.into();
@@ -2956,8 +3065,8 @@ pub unsafe fn eng_observe(
                     }
                 }
                 // 1 = Pack:
-                //   11-byte exact: has_start:u8 + start:i32 + has_end:u8 + end:i32 + has_skin:u8 + skin:u8
-                //   (or 12-byte: start:i32 + end:i32 + include_skin:i32; or empty = all None)
+                //   12-byte exact: has_start:u8 + start:i32 + has_end:u8 + end:i32 + has_skin:u8 + skin:u8
+                //   (or empty = all None)
                 1 => {
                     let range = if args.is_empty() {
                         playback::Range {
@@ -2965,7 +3074,7 @@ pub unsafe fn eng_observe(
                             frame_end: None,
                             include_skin: None,
                         }
-                    } else if args.len() == 11 {
+                    } else if args.len() == 12 {
                         let mut ar = Reader::new(args);
                         let hs = ar.u8()? != 0;
                         let s = ar.i32()?;
@@ -2979,21 +3088,7 @@ pub unsafe fn eng_observe(
                             include_skin: hk.then_some(k),
                         }
                     } else {
-                        let mut ar = Reader::new(args);
-                        let s = ar.i32()?;
-                        let e = ar.i32()?;
-                        let k = if ar.remaining() >= 4 {
-                            Some(ar.i32()? != 0)
-                        } else if ar.remaining() >= 1 {
-                            Some(ar.u8()? != 0)
-                        } else {
-                            None
-                        };
-                        playback::Range {
-                            frame_start: Some(s),
-                            frame_end: Some(e),
-                            include_skin: k,
-                        }
+                        return Err(format!("invalid PlaybackPack args length {}", args.len()));
                     };
                     let (header, bytes) =
                         handlers::playback::capture(&mut eng.engine, range, revision)?;
@@ -3059,12 +3154,6 @@ pub unsafe fn eng_observe(
                     };
                     let hdr = to_json_bytes(&json!({"png_bytes": png.len()}))?;
                     (hdr, png)
-                }
-                // 4 = List (logical sessions)
-                4 => {
-                    let val = ba_supervisor::logical::list(&eng.opts.runtime_root)
-                        .map_err(|e| e.to_string())?;
-                    (to_json_bytes(&val)?, Vec::new())
                 }
                 other => return Err(format!("unknown observe kind {other}")),
             };
@@ -3833,6 +3922,8 @@ pub fn eng_proto(op: u32, payload: &[u8]) -> Result<OpReply, String> {
                 push_lp(&mut out, &[]);
                 out.push(5u8);
                 push_lp(&mut out, &[]);
+                out.push(0u8); // requires_control
+                out.push(0u8); // claims_session
                 return Ok(OpReply::ok(out));
             }
             let req = match decode_bku1_request(b_op, id, body) {
@@ -3843,6 +3934,16 @@ pub fn eng_proto(op: u32, payload: &[u8]) -> Result<OpReply, String> {
                 }
             };
             let sess = req.call.session().map(str::to_owned);
+            let requires_control = u8::from(req.call.requires_control());
+            // Matches server.rs:717 (renders) and server/session_rpc.rs:350-352
+            // (!kind.read(): SetFrame uses ReplyKind::Raw so it skips claim;
+            // ExtInvoke is rejected before dispatch since v1 JS extensions were removed).
+            let claims_session = u8::from(matches!(
+                req.call,
+                Call::RenderFrame { .. }
+                    | Call::RenderSequence { .. }
+                    | Call::AnimKeysEdit { .. }
+            ));
             let (route, is_render, obs_kind, obs_args): (u8, u8, u8, Vec<u8>) = match req.call {
                 Call::SessionInfo { .. } => (0, 0, 5, Vec::new()),
                 Call::RenderFrame { .. } | Call::RenderSequence { .. } => (0, 1, 5, Vec::new()),
@@ -3863,7 +3964,7 @@ pub fn eng_proto(op: u32, payload: &[u8]) -> Result<OpReply, String> {
                     include_skin,
                     ..
                 } => {
-                    let mut a = Vec::with_capacity(11);
+                    let mut a = Vec::with_capacity(12);
                     a.push(u8::from(frame_start.is_some()));
                     a.extend_from_slice(&frame_start.unwrap_or(0).to_le_bytes());
                     a.push(u8::from(frame_end.is_some()));
@@ -3917,6 +4018,8 @@ pub fn eng_proto(op: u32, payload: &[u8]) -> Result<OpReply, String> {
             }
             out.push(obs_kind);
             push_lp(&mut out, &obs_args);
+            out.push(requires_control);
+            out.push(claims_session);
             Ok(OpReply::ok(out))
         }
         PROTO_BKU1_ENCODE_ERR => {
@@ -4223,26 +4326,29 @@ pub fn eng_proto(op: u32, payload: &[u8]) -> Result<OpReply, String> {
 
             let scene_replace = u8::from(server::replaces_scene(&req.cmd));
             if job_opts.background {
-                let job_kind = if req.cmd == "daemon.selftest" {
+                let (job_kind, norm_params) = if req.cmd == "daemon.selftest" {
                     if let Err(err) = server::validate_job_params(&req.cmd, &coerced) {
                         let resp =
                             Response::err(req_id, err.to_body(), 0.0).with_build(server::build());
                         return Ok(OpReply::code(1, to_json_bytes(&resp)?));
                     }
-                    let steps = cleaned_params
+                    let (_, selftest_params) = cmd_jobs::extract_job_options(&coerced);
+                    let steps = selftest_params
                         .get("steps")
                         .and_then(Value::as_i64)
                         .unwrap_or(20)
                         .clamp(1, 5000);
                     extra.extend(["total_frames".into(), steps.to_string()]);
-                    1u8
+                    (1u8, to_json_bytes(&selftest_params)?)
                 } else {
-                    if let Err(err) = server::admit(&req) {
-                        let resp =
-                            Response::err(req_id, err.to_body(), 0.0).with_build(server::build());
-                        return Ok(OpReply::code(1, to_json_bytes(&resp)?));
+                    match server::admit(&req) {
+                        Ok(admitted) => (0u8, to_json_bytes(admitted.params())?),
+                        Err(err) => {
+                            let resp = Response::err(req_id, err.to_body(), 0.0)
+                                .with_build(server::build());
+                            return Ok(OpReply::code(1, to_json_bytes(&resp)?));
+                        }
                     }
-                    0u8
                 };
                 return Ok(OpReply::ok(pack_admit(
                     1,
@@ -4254,7 +4360,7 @@ pub fn eng_proto(op: u32, payload: &[u8]) -> Result<OpReply, String> {
                     None,
                     None,
                     &req.cmd,
-                    &to_json_bytes(&cleaned_params)?,
+                    &norm_params,
                     &warnings,
                     &extra,
                 )));
@@ -4440,8 +4546,10 @@ pub fn eng_proto(op: u32, payload: &[u8]) -> Result<OpReply, String> {
                         "warning": "This scene was parked on a GPU worker and resumed on CPU. Cycles will use the CPU; GPU-only commands are unavailable.",
                     }),
                 );
+                Ok(OpReply::ok(to_json_bytes(&resp)?))
+            } else {
+                Ok(OpReply::code(1, raw_resp.to_vec()))
             }
-            Ok(OpReply::ok(to_json_bytes(&resp)?))
         }
         PROTO_LEGACY_EXTRACT_PROG => {
             let Ok(req) = serde_json::from_slice::<Request>(payload) else {
@@ -4547,7 +4655,15 @@ pub fn eng_proto(op: u32, payload: &[u8]) -> Result<OpReply, String> {
                         }
                     }
                     out.extend_from_slice(&a.op.to_le_bytes());
-                    let packed_call = pack_bku2_action_call(a.op, &a.args)?;
+                    let packed_call = match pack_bku2_action_call(a.op, &a.args) {
+                        Ok(b) => b,
+                        Err(msg) => {
+                            let mut b = Vec::with_capacity(1 + 4 + msg.len());
+                            b.push(0xffu8);
+                            push_str(&mut b, &msg);
+                            b
+                        }
+                    };
                     push_lp(&mut out, &packed_call);
                 }
                 Frame::Ephemeral(e) => {
@@ -4591,6 +4707,9 @@ pub fn eng_proto(op: u32, payload: &[u8]) -> Result<OpReply, String> {
                 // 0 = Server Hello(client_caps: u32)
                 0 => {
                     let client_caps = r.u32()?;
+                    #[cfg(unix)]
+                    let server_caps = bku2::ALL_LOCAL_CAPS;
+                    #[cfg(not(unix))]
                     let server_caps = bku2::ALL_REMOTE_CAPS;
                     let frame = Frame::Hello(Hello {
                         proto: bku2::PROTO_VERSION,
@@ -4724,6 +4843,145 @@ pub fn eng_proto(op: u32, payload: &[u8]) -> Result<OpReply, String> {
                         .map_err(|e| e.to_string())?;
                     Ok(OpReply::ok(out))
                 }
+                // 4 = Legacy session_rpc parse/admit(lp(session_id), lp(raw_req))
+                //     for scene.set_frame, anim.keys.list, anim.keys.edit
+                4 => {
+                    let session_id = r.lp_str()?;
+                    let raw = r.lp()?;
+                    struct ParsedRpc {
+                        requires_control: u8,
+                        claims_session: u8,
+                        reply_kind: u8,
+                        work_kind: u8,
+                        frame_i32: i32,
+                        cmd: String,
+                        synth_bytes: Vec<u8>,
+                    }
+                    let parsed = (|| -> Result<ParsedRpc, String> {
+                        let req: Request =
+                            serde_json::from_slice(raw).map_err(|e| e.to_string())?;
+                        let (_, q) =
+                            Query::parse(req, Some(session_id)).map_err(|e| e.to_string())?;
+                        if q.session() != Some(session_id) {
+                            return Err(
+                                std::io::Error::from(std::io::ErrorKind::InvalidInput).to_string()
+                            );
+                        }
+                        let requires_control = u8::from(q.requires_control());
+                        match q {
+                            Query::SetFrame { frame, .. } => {
+                                let synth =
+                                    Request::new("scene.set_frame", json!({"frame": frame}));
+                                Ok(ParsedRpc {
+                                    requires_control,
+                                    claims_session: 0, // ReplyKind::Raw skips claim
+                                    reply_kind: 0,     // Raw
+                                    work_kind: 3,      // Work::SetFrame
+                                    frame_i32: frame,
+                                    cmd: "scene.set_frame".to_owned(),
+                                    synth_bytes: to_json_bytes(&synth)?,
+                                })
+                            }
+                            Query::AnimKeysList { .. } => {
+                                let synth = Request::new("anim.keys.list", json!({}));
+                                server::admit(&synth).map_err(|e| e.to_string())?;
+                                Ok(ParsedRpc {
+                                    requires_control,
+                                    claims_session: 0, // ReplyKind::Raw skips claim
+                                    reply_kind: 0,     // Raw
+                                    work_kind: 1,      // Work::Panel
+                                    frame_i32: 0,
+                                    cmd: "anim.keys.list".to_owned(),
+                                    synth_bytes: to_json_bytes(&synth)?,
+                                })
+                            }
+                            Query::AnimKeysEdit {
+                                operation, input, ..
+                            } => {
+                                if !session_rpc::BKU2_ANIM_EDIT_OPS.contains(&operation.as_str()) {
+                                    return Err("unknown anim.keys.edit operation".to_owned());
+                                }
+                                let synth = Request::new(&operation, input);
+                                server::admit(&synth).map_err(|e| e.to_string())?;
+                                Ok(ParsedRpc {
+                                    requires_control,
+                                    claims_session: 1, // ReplyKind::AnimEdit claims session
+                                    reply_kind: 1,     // AnimEdit
+                                    work_kind: 2,      // Work::Invoke
+                                    frame_i32: 0,
+                                    cmd: operation,
+                                    synth_bytes: to_json_bytes(&synth)?,
+                                })
+                            }
+                            _ => Err("unsupported session_rpc query".to_owned()),
+                        }
+                    })();
+                    match parsed {
+                        Ok(p) => {
+                            let mut out =
+                                Vec::with_capacity(8 + 8 + p.cmd.len() + p.synth_bytes.len());
+                            out.push(p.requires_control);
+                            out.push(p.claims_session);
+                            out.push(p.reply_kind);
+                            out.push(p.work_kind);
+                            out.extend_from_slice(&p.frame_i32.to_le_bytes());
+                            push_str(&mut out, &p.cmd);
+                            push_lp(&mut out, &p.synth_bytes);
+                            Ok(OpReply::ok(out))
+                        }
+                        Err(msg) => {
+                            let mut out = Vec::new();
+                            write_frame_with_limit(&mut out, &json!({"error": msg}), HEADER)
+                                .map_err(|e| e.to_string())?;
+                            Ok(OpReply::code(1, out))
+                        }
+                    }
+                }
+                // 5 = Legacy session_rpc format reply(reply_kind: u8, scene_rev: u64 LE, lp(resp_wire_bytes))
+                5 => {
+                    let reply_kind = r.u8()?;
+                    let scene_rev = r.u64()?;
+                    let raw_resp = r.lp()?;
+                    let response: Response =
+                        serde_json::from_slice(raw_resp).map_err(|e| e.to_string())?;
+                    let body = if let Some(error) = response.error {
+                        json!({"error": error})
+                    } else if let Some(mut receipt) = response.result {
+                        match reply_kind {
+                            0 => {
+                                if let Some(obj) = receipt.as_object_mut() {
+                                    obj.remove("scene_revision");
+                                }
+                                receipt
+                            }
+                            1 => {
+                                let removed = receipt
+                                    .as_object_mut()
+                                    .and_then(|o| o.remove("scene_revision"));
+                                let rev = if scene_rev != 0 {
+                                    Value::from(scene_rev)
+                                } else {
+                                    removed.unwrap_or(Value::Null)
+                                };
+                                json!({
+                                    "anim_edit": true,
+                                    "result": receipt,
+                                    "scene_revision": rev,
+                                })
+                            }
+                            other => {
+                                return Err(format!(
+                                    "unknown PROTO_BKU1_SESSION_RPC reply_kind {other}"
+                                ));
+                            }
+                        }
+                    } else {
+                        json!({"error": "missing operation result"})
+                    };
+                    let mut out = Vec::new();
+                    write_frame_with_limit(&mut out, &body, HEADER).map_err(|e| e.to_string())?;
+                    Ok(OpReply::ok(out))
+                }
                 other => Err(format!("unknown PROTO_BKU1_SESSION_RPC sub {other}")),
             }
         }
@@ -4755,10 +5013,26 @@ fn pack_bku2_action_call(op: u16, args: &[u8]) -> Result<Vec<u8>, String> {
             operation,
             input,
         } => {
-            out.push(5);
-            push_str(&mut out, &ext_id);
-            push_str(&mut out, &operation);
-            push_lp(&mut out, &to_json_bytes(&input.into_input())?);
+            let is_clip_select =
+                operation == "clip_select" || operation.ends_with(".clip_select");
+            if is_clip_select
+                && let binary::BinVal::Map(ref m) = input
+                && let Some(binary::BinVal::Str(clip_name)) = m.get("clip")
+            {
+                let actor_name = match m.get("actor") {
+                    Some(binary::BinVal::Str(a)) => a.as_str(),
+                    _ => "",
+                };
+                out.push(7);
+                push_str(&mut out, &ext_id);
+                push_str(&mut out, actor_name);
+                push_str(&mut out, clip_name);
+            } else {
+                out.push(5);
+                push_str(&mut out, &ext_id);
+                push_str(&mut out, &operation);
+                push_lp(&mut out, &to_json_bytes(&input.into_input())?);
+            }
         }
         ActionCall::DragHandle {
             ext_id,
@@ -5007,8 +5281,14 @@ pub fn perf_ring_config(root: &Path, session: &str) {
     ba_core::perf_ring::global().configure(ba_core::perf_ring::PerfRole::Daemon, root, session);
 }
 
-pub fn perf_ring_flush(_trigger: u32) {
-    let _ = ba_core::perf_ring::global().flush(ba_core::perf_ring::FlushTrigger::Shutdown);
+pub fn perf_ring_flush(trigger: u32) -> Result<Option<PathBuf>, String> {
+    let trig = u8::try_from(trigger)
+        .ok()
+        .and_then(ba_core::perf_ring::FlushTrigger::from_u8)
+        .ok_or_else(|| format!("unknown perf ring flush trigger {trigger}"))?;
+    ba_core::perf_ring::global()
+        .flush(trig)
+        .map_err(|e| e.to_string())
 }
 
 pub fn tasks_job_ended(root: &Path, session: &str, job_id: &str, state: &str) -> Result<(), String> {

@@ -294,8 +294,20 @@ pub(crate) fn runtime_dispatch(op: u32, payload: &[u8]) -> i32 {
             } else {
                 0
             };
-            engine_ops::perf_ring_flush(trigger);
-            0
+            match engine_ops::perf_ring_flush(trigger) {
+                Ok(Some(path)) => {
+                    set_out(path.to_string_lossy().as_bytes());
+                    0
+                }
+                Ok(None) => {
+                    set_out(b"");
+                    0
+                }
+                Err(e) => {
+                    set_err(e);
+                    -1
+                }
+            }
         }
         RT_BLAKE3_HEX => {
             let hex = blake3::hash(payload).to_hex();
