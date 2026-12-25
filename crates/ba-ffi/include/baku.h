@@ -1258,6 +1258,7 @@ BaStatus ba_collection_objects(BaScene scene, uint32_t id, uint32_t recursive, u
 BaStatus ba_scene_materials(BaScene scene, uint32_t *out_ids, size_t cap, size_t *out_len);
 BaStatus ba_scene_lights(BaScene scene, uint32_t *out_ids, size_t cap, size_t *out_len);
 BaStatus ba_scene_cameras(BaScene scene, uint32_t *out_ids, size_t cap, size_t *out_len);
+/* Links once: after BA_BUFFER_TOO_SMALL the same call with more room gets the ids. */
 BaStatus ba_scene_link_asset(BaScene scene, const char *blend_path, const char *name,
                               uint32_t make_override, uint32_t *out_ids, size_t cap,
                               size_t *out_len);
@@ -2138,6 +2139,9 @@ typedef struct BaHostApi {
 /* Generic Native Extension API (ba-ext v2) & Armature Pose / Full-Body IK */
 BaStatus ba_ext_discover(const char *search_dirs_opt, uint32_t *out_count);
 BaStatus ba_ext_load(const char *manifest_or_lib_path, uint8_t *out_id_buf, size_t out_id_cap, size_t *out_id_len);
+/* The operation runs once. If out_cap is too small, BA_BUFFER_TOO_SMALL reports the size
+ * and the reply is kept: the same call again, with room for it and before any other
+ * ba_ext_call on this thread, delivers it without running the operation again. */
 BaStatus ba_ext_call(BaScene scene, const char *op_name, const uint8_t *req_ptr, size_t req_len,
                      uint8_t *out_ptr, size_t out_cap, size_t *out_len);
 BaStatus ba_ext_state_get(BaScene scene, const char *entity_name, const char *slot_id,

@@ -1480,20 +1480,21 @@ fn direct_engine_link_asset_with_override() {
     engine
         .defer_edit_no_flush(|engine| {
             let ((), edited) = ba_ffi::with_engine_scene(engine, |s| {
-                ok(
-                    unsafe {
+                // Asking for the size first must not link it a second time.
+                for (room, status) in [(0, BaStatus::BufferTooSmall), (8, BaStatus::Ok)] {
+                    let linked = unsafe {
                         ba_scene_link_asset(
                             s,
                             c_path.as_ptr(),
                             c"MasterCrate".as_ptr(),
                             1,
                             out_ids.as_mut_ptr(),
-                            out_ids.len(),
+                            room,
                             &mut out_len,
                         )
-                    },
-                    "scene_link_asset",
-                );
+                    };
+                    assert_eq!(linked, status);
+                }
                 assert_eq!(out_len, 1);
                 let id = out_ids[0];
                 assert_ne!(id, BA_INVALID_ID);
@@ -1508,6 +1509,11 @@ fn direct_engine_link_asset_with_override() {
     assert!(edited_flag);
     engine.flush_deferred().unwrap();
 
+    let copies = (engine.items(Kind::Object).into_iter())
+        .filter(|&o| engine.get_json(o, "name").unwrap().as_str().unwrap().starts_with("MasterCrate"))
+        .count();
+    // The object in its library and the override of it.
+    assert_eq!(copies, 2);
     let object = engine.find(Kind::Object, "MasterCrate").unwrap();
     let mesh = engine.ptr(object, "data").unwrap().unwrap();
     let geometry = engine.mesh_geometry(mesh).unwrap();

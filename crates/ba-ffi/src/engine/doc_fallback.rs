@@ -1234,10 +1234,17 @@ pub unsafe extern "C" fn ba_scene_link_asset(
                 "library linking with overrides requires an engine-backed scene (ba run or ba_scene_open_native)".into(),
             ));
         }
-        let ids = super::with_engine(scene, |ctx| {
-            super::spatial_render::link_asset(ctx, &blend_path, &name, make_override != 0)
-        })?;
-        out_u32(&ids, out_ids, cap, out_len)
+        pointer(out_len)?;
+        let arguments = [blend_path.as_bytes(), name.as_bytes(), &make_override.to_le_bytes()];
+        crate::reply::once(
+            crate::reply::call("ba_scene_link_asset", scene, &arguments),
+            || {
+                super::with_engine(scene, |ctx| {
+                    super::spatial_render::link_asset(ctx, &blend_path, &name, make_override != 0)
+                })
+            },
+            |ids: &Vec<u32>| out_u32(ids, out_ids, cap, out_len),
+        )
     })
 }
 

@@ -664,3 +664,56 @@ fn an_edited_document_is_the_file_it_saves() {
     assert_eq!(file.blocks(), parsed.blocks());
     assert_eq!(file.as_bytes(), engine.exact_save());
 }
+
+/// An operation that counts how often it ran, in a reply longer than the first buffer.
+#[test]
+fn an_operation_runs_once_however_small_the_first_buffer() {
+    extensions();
+    const COUNT: &std::ffi::CStr = c"baku.test_actor.count";
+    let mut out = vec![0u8; 8192];
+    let mut call = |scene: u64, request: &[u8], room: usize| {
+        let mut len = usize::MAX;
+        let status = unsafe {
+            ba_ext_call(
+                scene,
+                COUNT.as_ptr(),
+                request.as_ptr(),
+                request.len(),
+                out.as_mut_ptr(),
+                room,
+                &mut len,
+            )
+        };
+        (status, len, u32::from_le_bytes(out[..4].try_into().unwrap()))
+    };
+    let mut engine = NativeEngine::new().unwrap();
+    on(&mut engine, |scene| {
+        let first = call(scene, b"a", 8192).2;
+        // Too small twice over, then large enough: one run, one reply.
+        for room in [0, 100] {
+            let (status, len, _) = call(scene, b"a", room);
+            assert_eq!((status, len), (BaStatus::BufferTooSmall, 5000));
+        }
+        assert_eq!(call(scene, b"a", 5000), (BaStatus::Ok, 5000, first + 1));
+        // The reply is gone once it is delivered: the same call is a new one.
+        assert_eq!(call(scene, b"a", 5000), (BaStatus::Ok, 5000, first + 2));
+        // Another request never gets it.
+        assert_eq!(call(scene, b"a", 10).0, BaStatus::BufferTooSmall);
+        assert_eq!(call(scene, b"b", 5000), (BaStatus::Ok, 5000, first + 4));
+        assert_eq!(call(scene, b"a", 5000), (BaStatus::Ok, 5000, first + 5));
+        // Without a place for the length nothing runs.
+        let status = unsafe {
+            ba_ext_call(
+                scene,
+                COUNT.as_ptr(),
+                std::ptr::null(),
+                0,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(status, BaStatus::InvalidArgument);
+        assert_eq!(call(scene, b"a", 5000).2, first + 6);
+    });
+}

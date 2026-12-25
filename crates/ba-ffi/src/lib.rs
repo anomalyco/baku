@@ -23,6 +23,7 @@ mod objects;
 mod optics;
 mod passes;
 mod physical;
+mod reply;
 mod scene;
 mod shader;
 pub mod sim_persist;
