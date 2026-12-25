@@ -772,6 +772,31 @@ pub fn LightHandle.hide_from_camera(l: LightHandle) -> LightHandle needs { Baku 
 pub fn LightHandle.show_in_camera(l: LightHandle) -> LightHandle needs { Baku } fails { BaError } {
     l.ray_visibility(RAY_ALL)?
 }
+priv fn link(l: LightHandle, links: u32, objects: [Obj], exclude: u32) -> LightHandle needs { Baku } fails { BaError } {
+    let ids: Vec<u32> = []
+    for o in objects {
+        same(l.scene, o.scene)?
+        ids.push(o.id)
+    }
+    expect_ok(Baku.light_link(l.scene.handle, l.id, links, ids, exclude))?
+    l
+}
+/// Light these objects and nothing else. Children of an object are not included.
+pub fn LightHandle.only(l: LightHandle, objects: [Obj]) -> LightHandle needs { Baku } fails { BaError } {
+    link(l, 1u32, objects, 0u32)?
+}
+/// Light everything but these objects. An empty list lights everything again.
+pub fn LightHandle.except(l: LightHandle, objects: [Obj]) -> LightHandle needs { Baku } fails { BaError } {
+    link(l, 1u32, objects, 1u32)?
+}
+/// Only these objects cast a shadow in this light.
+pub fn LightHandle.shadow_only(l: LightHandle, objects: [Obj]) -> LightHandle needs { Baku } fails { BaError } {
+    link(l, 2u32, objects, 0u32)?
+}
+/// These objects cast no shadow in this light, not even on themselves. With an empty list everything does again.
+pub fn LightHandle.shadow_except(l: LightHandle, objects: [Obj]) -> LightHandle needs { Baku } fails { BaError } {
+    link(l, 2u32, objects, 1u32)?
+}
 pub fn LightHandle.interp(l: LightHandle, mode: Interp) -> LightHandle needs { Baku } fails { BaError } {
     expect_ok(Baku.anim_set_interpolation(l.scene.handle, l.id, 5u32, interp_code(mode)))?
     l

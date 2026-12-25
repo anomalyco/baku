@@ -1109,3 +1109,7 @@ BA_HIDDEN BaStatus ba_scene_get_render_settings(BaScene scene, BaRenderSettings 
 BA_HIDDEN BaStatus ba_scene_set_render_settings(BaScene scene, const BaRenderSettings *settings) {
   BA_REQ_API(); return BA_TLS_HOST->scene_set_render_settings(scene, settings);
 }
+BA_HIDDEN BaStatus ba_light_link(BaScene scene, uint32_t id, uint32_t links,
+                                 const uint32_t *objects, size_t count, uint32_t exclude) {
+  BA_REQ_API(); return BA_TLS_HOST->light_link(scene, id, links, objects, count, exclude);
+}

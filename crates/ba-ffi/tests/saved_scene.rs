@@ -300,3 +300,148 @@ for m in s.world.node_tree.nodes if s.world and s.world.node_tree else []:
     let floor = picture[(16, 16)];
     assert!(floor[1] > 120, "the clear surface casts a solid shadow: {floor:?}");
 }
+/// The four quarters of the picture of a floor in two halves, lit from above through a
+/// board that shades its upper half: upper left, upper right, lower left, lower right.
+unsafe fn linked_floor(scene: u64, links: u32, objects: &[&str], exclude: u32) {
+    let floor = unsafe { material(scene, "Floor") };
+    const PRINCIPLED: u32 = 1;
+    unsafe {
+        ok(
+            ba_shader_set_vec(
+                scene,
+                floor,
+                PRINCIPLED,
+                c"base_color".as_ptr(),
+                [0.8f32; 3].as_ptr(),
+            ),
+            "floor colour",
+        );
+        let mut ids = Vec::new();
+        // The board hangs above the camera.
+        for (name, [x0, y0, x1, y1], z) in [
+            ("Left", [-1.0f32, -1.0, 0.0, 1.0], 0.0f32),
+            ("Right", [0.0, -1.0, 1.0, 1.0], 0.0),
+            ("Board", [-2.0, 0.0, 2.0, 2.0], 4.0),
+        ] {
+            let xyz = [x0, y0, z, x1, y0, z, x1, y1, z, x0, y1, z];
+            let label = CString::new(name).unwrap();
+            let (tris, mut mesh) = ([0u32, 1, 2, 0, 2, 3], 0u32);
+            ok(
+                ba_scene_add_mesh(
+                    scene,
+                    label.as_ptr(),
+                    xyz.as_ptr(),
+                    4,
+                    tris.as_ptr(),
+                    2,
+                    &mut mesh,
+                ),
+                "mesh",
+            );
+            ok(ba_scene_assign(scene, mesh, floor), "assign");
+            if objects.contains(&name) {
+                ids.push(mesh);
+            }
+        }
+        let sun = BaLight {
+            kind: 2,
+            eye: [0.0, 0.0, 9.0],
+            target: [0.0; 3],
+            rgb: [1.0; 3],
+            energy: 3.0,
+            size: 0.0,
+            kelvin: 0.0,
+            angle: 1.0,
+            blend: 0.0,
+        };
+        let mut light = 0u32;
+        ok(ba_scene_add_light(scene, &sun, &mut light), "sun");
+        camera(scene);
+        if links != 0 {
+            ok(
+                ba_light_link(scene, light, links, ids.as_ptr(), ids.len(), exclude),
+                "link",
+            );
+        }
+    }
+}
+
+/// A light leaves out objects and shadows, here and in a file that Blender opens.
+#[test]
+fn lights_reach_the_objects_they_are_linked_to() {
+    const DARK: &str = "for m in s.world.node_tree.nodes if s.world and s.world.node_tree else []:
+    if m.type == 'BACKGROUND': m.inputs['Strength'].default_value = 0";
+    let quarters = |picture: &image::RgbImage| {
+        [(8, 8), (24, 8), (8, 24), (24, 24)].map(|at| u8::from(picture[at][1] > 100))
+    };
+    let blender = stock_blender();
+    let worker = std::env::var_os("BA_CYCLES_WORKER").is_some();
+    if !worker {
+        eprintln!("skipped our own picture: BA_CYCLES_WORKER is not set");
+    }
+    for (links, objects, exclude, lit) in [
+        (0, &[][..], 0, [0, 0, 1, 1]),
+        (BA_LINK_LIGHT, &["Right"][..], 0, [0, 0, 0, 1]),
+        (BA_LINK_LIGHT, &["Right"], 1, [0, 0, 1, 0]),
+        (BA_LINK_SHADOW, &["Board"], 1, [1, 1, 1, 1]),
+        (BA_LINK_SHADOW, &["Board"], 0, [0, 0, 1, 1]),
+        (BA_LINK_SHADOW, &["Left"], 0, [1, 1, 1, 1]),
+        (BA_LINK_LIGHT | BA_LINK_SHADOW, &["Left"], 0, [1, 0, 1, 0]),
+        (BA_LINK_LIGHT, &[], 1, [0, 0, 1, 1]),
+    ] {
+        let what = format!("links {links}, objects {objects:?}, exclude {exclude}");
+        if let Some(blender) = &blender {
+            let picture = in_blender(
+                blender.clone(),
+                |scene| unsafe { linked_floor(scene, links, objects, exclude) },
+                DARK,
+            );
+            assert_eq!(quarters(&picture), lit, "Blender: {what}");
+        }
+        if worker {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("own.png");
+            let png = CString::new(path.to_str().unwrap()).unwrap();
+            let film = BaFilm {
+                width: 32,
+                height: 32,
+                samples: 4,
+                columns: 0,
+                shutter: 0.0,
+            };
+            let mut engine = NativeEngine::new().unwrap();
+            ba_ffi::with_engine_scene(&mut engine, |scene| unsafe {
+                linked_floor(scene, links, objects, exclude);
+                let frame = 1u32;
+                ok(
+                    ba_scene_render_ex(scene, &film, c"CPU".as_ptr(), &frame, 1, 1, png.as_ptr()),
+                    "render",
+                );
+            });
+            let picture = image::open(path).unwrap().to_rgb8();
+            assert_eq!(quarters(&picture), lit, "Baku: {what}");
+        }
+    }
+}
+
+#[test]
+fn light_links_refuse_what_they_cannot_do() {
+    let mut engine = NativeEngine::new().unwrap();
+    ba_ffi::with_engine_scene(&mut engine, |scene| unsafe {
+        linked_floor(scene, 0, &[], 0);
+        let ids = [0u32, 99];
+        for (light, links, count, exclude, what) in [
+            (0, 0, 1, 0, "BA_LINK_"),
+            (0, 4, 1, 0, "BA_LINK_"),
+            (0, BA_LINK_LIGHT, 1, 2, "exclude"),
+            (0, BA_LINK_LIGHT, 0, 0, "needs an object"),
+            (0, BA_LINK_LIGHT, 2, 0, "object"),
+            (7, BA_LINK_LIGHT, 1, 0, "light"),
+        ] {
+            let status = ba_light_link(scene, light, links, ids.as_ptr(), count, exclude);
+            let error = std::ffi::CStr::from_ptr(ba_last_error()).to_str().unwrap();
+            assert_ne!(status, BaStatus::Ok);
+            assert!(error.contains(what), "{error}");
+        }
+    });
+}

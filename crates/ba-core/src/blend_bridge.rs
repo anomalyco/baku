@@ -16,6 +16,7 @@ mod groups;
 mod image;
 pub use image::texture;
 pub use geometry::smooth_by_angle;
+pub(crate) use surface::light_settings::check_links as check_light_links;
 pub use surface::{add_medium, add_smoke, add_smoke_ex, material_graph};
 mod modifiers;
 mod operations;

@@ -1147,6 +1147,14 @@ BaStatus ba_light_key_color(BaScene scene, uint32_t id, uint32_t frame, float r,
 BaStatus ba_light_key_temperature(BaScene scene, uint32_t id, uint32_t frame, float kelvin);
 BaStatus ba_light_set_spread(BaScene scene, uint32_t id, float radians);
 BaStatus ba_light_set_visibility(BaScene scene, uint32_t id, uint32_t mask);
+/* Link a light to these objects alone, or with exclude = 1 to all but these, in
+ * place of its links so far. BA_LINK_LIGHT: what it shines on. BA_LINK_SHADOW: what
+ * casts a shadow in its light. Both may be given. Excluding no objects removes the
+ * links. Children of an object are not included. Needs an engine-backed scene
+ * (`ba run` or ba_scene_open_native). */
+enum { BA_LINK_LIGHT = 1, BA_LINK_SHADOW = 2 };
+BaStatus ba_light_link(BaScene scene, uint32_t id, uint32_t links, const uint32_t *objects,
+                       size_t count, uint32_t exclude);
 BaStatus ba_scene_world_fog(BaScene scene, const BaWorldFog *cfg);
 BaStatus ba_scene_world_sky(BaScene scene, const BaWorldSky *cfg);
 BaStatus ba_scene_world_hdri_ex(BaScene scene, const char *path, float strength, float rotation,
@@ -2160,6 +2168,8 @@ typedef struct BaHostApi {
   BaStatus (*garment_material)(const char *name, BaGarmentMaterial *out);
   BaStatus (*scene_get_render_settings)(BaScene scene, BaRenderSettings *settings);
   BaStatus (*scene_set_render_settings)(BaScene scene, const BaRenderSettings *settings);
+  BaStatus (*light_link)(BaScene scene, uint32_t id, uint32_t links, const uint32_t *objects,
+                         size_t count, uint32_t exclude);
 } BaHostApi;
 
 /* Generic Native Extension API (ba-ext v2) & Armature Pose / Full-Body IK */

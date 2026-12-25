@@ -1920,6 +1920,36 @@ pub extern "C" fn ba_light_set_visibility(scene: u64, id: u32, mask: u32) -> BaS
     })
 }
 
+pub const BA_LINK_LIGHT: u32 = 1;
+pub const BA_LINK_SHADOW: u32 = 2;
+
+/// # Safety
+/// See baku.h. objects borrows count consecutive u32 values.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_light_link(
+    scene: u64,
+    id: u32,
+    links: u32,
+    objects: *const u32,
+    count: usize,
+    exclude: u32,
+) -> BaStatus {
+    boundary(|| {
+        if !engine::is_engine_scene(scene) {
+            return Err(invalid(
+                "light links need an engine-backed scene: use `ba run` or ba_scene_open_native",
+            ));
+        }
+        if links == 0 || links > (BA_LINK_LIGHT | BA_LINK_SHADOW) || exclude > 1 {
+            return Err(invalid("expected BA_LINK_* flags and exclude 0 or 1"));
+        }
+        let objects = unsafe { slice(objects, count)? };
+        engine::with_engine(scene, |ctx| {
+            engine::light_cam::light_link(ctx, id, links, objects, exclude == 1)
+        })
+    })
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn ba_scene_frame(scene: u64, frame: u32) -> BaStatus {
     if engine::is_engine_scene(scene) {
