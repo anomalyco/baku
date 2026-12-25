@@ -121,8 +121,8 @@ fn sample_frame(
     membership: Option<&HashSet<u64>>,
     frame: f32,
     raw: &[Object],
+    computed: &DeformSample,
 ) -> Result<Frame> {
-    let computed = frame_data::sample(file, frame)?;
     let mut objects = raw.to_vec();
     let influences = animation::sample(file, &mut objects, frame);
     let rigs::Sample {
@@ -165,7 +165,7 @@ fn sample_frame(
         if let Some(entity) = scene.entities.get(&temp_id(object.old)) {
             transforms.insert(object.old, entity.transform);
         }
-        if let Some(positions) = deform_positions(file, object, frame, &skins, &computed) {
+        if let Some(positions) = deform_positions(file, object, frame, &skins, computed) {
             deform.insert(object.old, positions);
         }
     }
@@ -626,9 +626,10 @@ pub(super) fn import(file: &Blend<'_>, scene: &mut Scene, dir: &Path) -> Result<
         *names.entry(object.name.as_str()).or_default() += 1;
     }
     let cameras: HashSet<u64> = file.cameras().map(|camera| camera.old).collect();
-    let frames: Vec<Frame> = relative
-        .iter()
-        .map(|value| sample_frame(file, dir, membership.as_ref(), base_frame + value, &objects))
+    let moments: Vec<f32> = relative.iter().map(|value| base_frame + value).collect();
+    let computed = frame_data::sample(file, &moments)?;
+    let frames: Vec<Frame> = (moments.into_iter().zip(computed))
+        .map(|(at, computed)| sample_frame(file, dir, membership.as_ref(), at, &objects, &computed))
         .collect::<Result<_>>()?;
     let samples = times.len() as u32;
     let mut records = Vec::new();

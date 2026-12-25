@@ -749,7 +749,7 @@ fn simulate(
             &actor,
             frame as f32,
         )?;
-        let output = evaluate(&binding.eval_id, &request, &[])?;
+        let output = Round::new(Need::Scene).evaluate(&binding.eval_id, &request, &[])?;
         let displacement;
         let (_, writer) = if let Some(state) = &mut state {
             displacement = state.0.advance(&output, world)?;
@@ -827,7 +827,9 @@ pub(super) fn drop_misfit(ctx: &mut EngineCtx<'_>, entity: &str) -> Result {
     let value = ctx.engine.value(object).map_err(shim_err)?;
     let request =
         request(ctx.engine.document(), value, &binding, &actor, time).map_err(shim_err)?;
-    let output = evaluate(&binding.eval_id, &request, &[]).map_err(shim_err)?;
+    let output = Round::new(Need::Scene)
+        .evaluate(&binding.eval_id, &request, &[])
+        .map_err(shim_err)?;
     if cache.fits(&output).is_err() {
         binding.bake = None;
         write_binding(ctx.engine, object, &binding).map_err(shim_err)?;

@@ -15,6 +15,7 @@ use ba_ext::eval_v3::{
     ChannelKind, ChannelValue, EvalOutput, channel_hash, decode_eval, encode_inputs,
 };
 use ba_ext::native_v2::{NativeActorInfo, NativeExtError};
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_char;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -298,50 +299,117 @@ fn request(
     })
 }
 
-/// Outputs evaluated for the current and the previous scene time. A still with
-/// motion blur, a restore after rendering and a repeated frame all reuse them.
+/// What outputs are asked for. The scene and the exposure of a frame need different ones,
+/// each again and again.
+#[derive(Clone, Copy)]
+enum Need {
+    Scene,
+    Exposure,
+}
+
+struct Kept {
+    /// The last round of each need that used it, counted from 1.
+    used: [u64; 2],
+    output: Arc<EvalOutput>,
+}
+
+/// Outputs that the last two rounds of a need used. A still with motion blur, a restore
+/// after rendering and a repeated frame all reuse them. A round that asks for nothing but
+/// what the last one used counts as the same.
 #[derive(Default)]
 struct Cache {
-    generation: u64,
-    time: u32,
-    outputs: HashMap<(u64, u64), (u64, Arc<EvalOutput>)>,
+    rounds: [u64; 2],
+    outputs: HashMap<(u64, u64), Kept>,
+}
+
+impl Cache {
+    /// An output, and whether the last round of this need did without it.
+    fn get(&mut self, need: Need, key: (u64, u64)) -> Option<(Arc<EvalOutput>, bool)> {
+        let kept = self.outputs.get_mut(&key)?;
+        let (used, rounds) = (&mut kept.used[need as usize], self.rounds[need as usize]);
+        let new = *used == 0 || *used < rounds;
+        *used = rounds + 1;
+        Some((Arc::clone(&kept.output), new))
+    }
+
+    fn insert(&mut self, need: Need, key: (u64, u64), output: Arc<EvalOutput>) {
+        let mut used = [0; 2];
+        used[need as usize] = self.rounds[need as usize] + 1;
+        self.outputs.insert(key, Kept { used, output });
+    }
+
+    fn end_round(&mut self, need: Need) {
+        self.rounds[need as usize] += 1;
+        let rounds = self.rounds;
+        self.outputs
+            .retain(|_, kept| (0..2).any(|n| kept.used[n] != 0 && kept.used[n] + 1 >= rounds[n]));
+    }
 }
 
 static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
 
-fn evaluate(eval_id: &str, request: &Request, resident: &[u64]) -> DomResult<Arc<EvalOutput>> {
-    let held: Vec<u8> = resident.iter().flat_map(|h| h.to_le_bytes()).collect();
-    let key = (request.key, digest(&[&held]));
-    {
-        let mut guard = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-        let cache = guard.get_or_insert_default();
-        let generation = cache.generation;
-        if let Some((used, output)) = cache.outputs.get_mut(&key) {
-            *used = generation;
-            return Ok(Arc::clone(output));
-        }
-    }
-    let inputs = encode_inputs(request.frame, request.fps, &request.inputs, resident);
-    let bytes = native_ext_registry()
-        .eval(eval_id, &request.state, request.frame, &inputs)
-        .map_err(ext_error)?;
-    let output = Arc::new(decode_eval(&bytes).map_err(ext_error)?);
+fn with_cache<T>(f: impl FnOnce(&mut Cache) -> T) -> T {
     let mut guard = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-    let cache = guard.get_or_insert_default();
-    let generation = cache.generation;
-    cache.outputs.insert(key, (generation, Arc::clone(&output)));
-    Ok(output)
+    f(guard.get_or_insert_default())
 }
 
-fn advance_cache(time: f32) {
-    let mut guard = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-    let cache = guard.get_or_insert_default();
-    if cache.time != time.to_bits() {
-        cache.time = time.to_bits();
-        cache.generation += 1;
-        let oldest = cache.generation - 1;
-        cache.outputs.retain(|_, (used, _)| *used >= oldest);
+/// One refresh of the scene or one exposure. Every evaluation belongs to one. When it ends,
+/// also by an error, what is no longer used goes.
+struct Round {
+    need: Need,
+    /// Whether it used anything that the last one did not.
+    new: Cell<bool>,
+}
+
+impl Round {
+    fn new(need: Need) -> Self {
+        let new = Cell::new(false);
+        Self { need, new }
     }
+
+    fn evaluate(
+        &self,
+        eval_id: &str,
+        request: &Request,
+        resident: &[u64],
+    ) -> DomResult<Arc<EvalOutput>> {
+        let key = output_key(request, resident);
+        if let Some(output) = self.held(key) {
+            return Ok(output);
+        }
+        let inputs = encode_inputs(request.frame, request.fps, &request.inputs, resident);
+        let bytes = native_ext_registry()
+            .eval(eval_id, &request.state, request.frame, &inputs)
+            .map_err(ext_error)?;
+        let output = Arc::new(decode_eval(&bytes).map_err(ext_error)?);
+        self.new.set(true);
+        with_cache(|cache| cache.insert(self.need, key, Arc::clone(&output)));
+        Ok(output)
+    }
+
+    fn held(&self, key: (u64, u64)) -> Option<Arc<EvalOutput>> {
+        let (output, new) = with_cache(|cache| cache.get(self.need, key))?;
+        self.new.set(self.new.get() || new);
+        Some(output)
+    }
+
+    /// The scene already shows this output, and may ask for it again.
+    fn keep(&self, request: &Request, resident: &[u64]) {
+        self.held(output_key(request, resident));
+    }
+}
+
+impl Drop for Round {
+    fn drop(&mut self) {
+        if self.new.get() {
+            with_cache(|cache| cache.end_round(self.need));
+        }
+    }
+}
+
+fn output_key(request: &Request, resident: &[u64]) -> (u64, u64) {
+    let held: Vec<u8> = resident.iter().flat_map(|h| h.to_le_bytes()).collect();
+    (request.key, digest(&[&held]))
 }
 
 fn resident(binding: &Binding, holds: impl Fn(usize) -> bool) -> Vec<u64> {
@@ -368,7 +436,7 @@ pub(crate) fn write_binding(
     engine.idprop_set_bytes(object, BINDING_KEY, &binding.encode())
 }
 
-fn refresh_object(engine: &mut NativeEngine, object: Handle) -> DomResult<()> {
+fn refresh_object(engine: &mut NativeEngine, object: Handle, round: &Round) -> DomResult<()> {
     let Some(mut binding) = read_binding(engine, object)? else {
         return Ok(());
     };
@@ -376,7 +444,6 @@ fn refresh_object(engine: &mut NativeEngine, object: Handle) -> DomResult<()> {
     let named = |error: ShimError| fail(format!("actor '{entity}': {}", error.message));
     let actor = describe(&binding.eval_id).map_err(named)?;
     let time = engine.frame() as f32 + engine.subframe();
-    advance_cache(time);
     let request = {
         let blend = engine.document();
         let value = engine.value(object)?;
@@ -386,11 +453,12 @@ fn refresh_object(engine: &mut NativeEngine, object: Handle) -> DomResult<()> {
     let applied = digest(&[&request.key.to_le_bytes(), &bake.to_le_bytes()]).max(1);
     let objects = parts::resolve(engine.document(), object.old(), &binding);
     let intact = objects.iter().all(Option::is_some);
+    let held = resident(&binding, |part| objects[part].is_some());
     if intact && binding.applied == applied {
+        round.keep(&request, &held);
         return Ok(());
     }
-    let held = resident(&binding, |part| objects[part].is_some());
-    let output = evaluate(&binding.eval_id, &request, &held).map_err(named)?;
+    let output = round.evaluate(&binding.eval_id, &request, &held).map_err(named)?;
     let output = bake::displace(&binding, output, time).map_err(named)?;
     if parts::lacks_materials(engine, &output) {
         // An actor brought over from another file without its parts has none of them.
@@ -420,50 +488,56 @@ impl FrameEvaluator for ActorHost {
                     .is_ok_and(|value| frame_data::binding(value).is_some())
             })
             .collect();
+        let round = Round::new(Need::Scene);
         for object in bound {
-            refresh_object(engine, object)?;
+            refresh_object(engine, object, &round)?;
         }
         Ok(())
     }
 
-    fn sample(&self, blend: &ba_blend::Blend<'_>, frame: f32) -> DomResult<DeformSample> {
-        let mut out = DeformSample::new();
-        for object in blend.ids("OB") {
-            let Some(bytes) = frame_data::binding(object) else {
+    fn sample(&self, blend: &ba_blend::Blend<'_>, frames: &[f32]) -> DomResult<Vec<DeformSample>> {
+        let round = Round::new(Need::Exposure);
+        frames.iter().map(|&frame| sample_at(blend, frame, &round)).collect()
+    }
+}
+
+fn sample_at(blend: &ba_blend::Blend<'_>, frame: f32, round: &Round) -> DomResult<DeformSample> {
+    let mut out = DeformSample::new();
+    for object in blend.ids("OB") {
+        let Some(bytes) = frame_data::binding(object) else {
+            continue;
+        };
+        let entity = object.id_name();
+        let named = |error: ShimError| fail(format!("actor '{entity}': {}", error.message));
+        let binding = Binding::decode(bytes).map_err(named)?;
+        let actor = describe(&binding.eval_id).map_err(named)?;
+        let request = request(blend, object, &binding, &actor, frame).map_err(named)?;
+        let held = resident(&binding, |_| true);
+        let output = round.evaluate(&binding.eval_id, &request, &held).map_err(named)?;
+        let output = bake::displace(&binding, output, frame).map_err(named)?;
+        let targets = parts::resolve(blend, object.old(), &binding);
+        for (part, target) in binding.parts.iter().zip(targets) {
+            let points = match part.kind {
+                PartKind::Mesh => output
+                    .meshes
+                    .iter()
+                    .find(|m| m.name == part.name)
+                    .map(|m| &m.positions),
+                PartKind::Curves => output
+                    .curves
+                    .iter()
+                    .find(|c| c.name == part.name)
+                    .map(|c| &c.positions),
+            };
+            let Some(points) = points.filter(|p| p.len() == part.points as usize) else {
                 continue;
             };
-            let entity = object.id_name();
-            let named = |error: ShimError| fail(format!("actor '{entity}': {}", error.message));
-            let binding = Binding::decode(bytes).map_err(named)?;
-            let actor = describe(&binding.eval_id).map_err(named)?;
-            let request = request(blend, object, &binding, &actor, frame).map_err(named)?;
-            let held = resident(&binding, |_| true);
-            let output = evaluate(&binding.eval_id, &request, &held).map_err(named)?;
-            let output = bake::displace(&binding, output, frame).map_err(named)?;
-            let targets = parts::resolve(blend, object.old(), &binding);
-            for (part, target) in binding.parts.iter().zip(targets) {
-                let points = match part.kind {
-                    PartKind::Mesh => output
-                        .meshes
-                        .iter()
-                        .find(|m| m.name == part.name)
-                        .map(|m| &m.positions),
-                    PartKind::Curves => output
-                        .curves
-                        .iter()
-                        .find(|c| c.name == part.name)
-                        .map(|c| &c.positions),
-                };
-                let Some(points) = points.filter(|p| p.len() == part.points as usize) else {
-                    continue;
-                };
-                if let Some(target) = target {
-                    out.insert(target, Arc::new(points.clone()));
-                }
+            if let Some(target) = target {
+                out.insert(target, Arc::new(points.clone()));
             }
         }
-        Ok(out)
     }
+    Ok(out)
 }
 
 /// Install the actor evaluator. Every entry point that hosts extensions calls it.
@@ -842,5 +916,49 @@ mod tests {
         let mut old = binding;
         old.parts[0].hidden = None;
         assert_eq!(Binding::decode(&bytes[..bytes.len() - 5]).unwrap(), old);
+    }
+
+    /// Runs a round that needs `wanted` and says how many of them were not there any more.
+    fn round(cache: &mut Cache, need: Need, wanted: &[u64]) -> usize {
+        let (mut evaluated, mut changed) = (0, false);
+        for &key in wanted {
+            if let Some((_, new)) = cache.get(need, (key, 0)) {
+                changed |= new;
+            } else {
+                cache.insert(need, (key, 0), Arc::default());
+                evaluated += 1;
+            }
+        }
+        if changed || evaluated > 0 {
+            cache.end_round(need);
+        }
+        evaluated
+    }
+
+    #[test]
+    fn outputs_stay_while_they_are_used_and_no_longer() {
+        let cache = &mut Cache::default();
+        // Two actors at frame 1, rendered with an open shutter, twice.
+        assert_eq!(round(cache, Need::Scene, &[1, 2]), 2);
+        assert_eq!(round(cache, Need::Exposure, &[10, 1, 11, 20, 2, 21]), 4);
+        assert_eq!(round(cache, Need::Exposure, &[10, 1, 11, 20, 2, 21]), 0);
+        // Another frame, and back.
+        assert_eq!(round(cache, Need::Scene, &[3, 4]), 2);
+        assert_eq!(round(cache, Need::Exposure, &[30, 3, 31, 40, 4, 41]), 4);
+        assert_eq!(round(cache, Need::Scene, &[1, 2]), 0);
+        // One actor changes at that frame, and the other keeps what it needs. Which of the
+        // two asks first makes no difference.
+        for state in 100..200 {
+            let needs = [(Need::Scene, vec![state, 2]), (Need::Exposure, vec![state + 1000, state, 20, 2])];
+            let first = (state % 3 == 0) as usize;
+            let evaluated = [first, 1 - first].map(|n| round(cache, needs[n].0, &needs[n].1));
+            assert_eq!(evaluated.iter().sum::<usize>(), 2);
+        }
+        assert_eq!(cache.outputs.len(), 6, "two states and their exposures, and the other actor");
+        // Nothing changes but the shutter.
+        for open in 5000..5100 {
+            assert_eq!(round(cache, Need::Exposure, &[open, 199, 2]), 1);
+        }
+        assert_eq!(cache.outputs.len(), 5, "two shutters, both actors, one state before");
     }
 }

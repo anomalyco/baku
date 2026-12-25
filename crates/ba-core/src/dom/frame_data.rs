@@ -22,8 +22,8 @@ pub trait FrameEvaluator: Send + Sync {
     /// Bring every bound object's data up to date with the engine's current
     /// frame. Must leave the document untouched when nothing is stale.
     fn apply(&self, engine: &mut NativeEngine) -> Result<()>;
-    /// Points of every bound object's data at an arbitrary time.
-    fn sample(&self, blend: &Blend<'_>, frame: f32) -> Result<DeformSample>;
+    /// Points of every bound object's data at each of `frames`, the times of one exposure.
+    fn sample(&self, blend: &Blend<'_>, frames: &[f32]) -> Result<Vec<DeformSample>>;
 }
 
 static EVALUATOR: OnceLock<&'static dyn FrameEvaluator> = OnceLock::new();
@@ -57,12 +57,12 @@ pub fn has_bindings(blend: &Blend<'_>) -> bool {
     blend.ids("OB").any(|object| binding(object).is_some())
 }
 
-/// Sample every bound object, or nothing when the document has none.
-pub(crate) fn sample(blend: &Blend<'_>, frame: f32) -> Result<DeformSample> {
+/// Sample every bound object at each of `frames`, or nothing when the document has none.
+pub(crate) fn sample(blend: &Blend<'_>, frames: &[f32]) -> Result<Vec<DeformSample>> {
     if has_bindings(blend) {
-        installed()?.sample(blend, frame)
+        installed()?.sample(blend, frames)
     } else {
-        Ok(DeformSample::new())
+        Ok(vec![DeformSample::new(); frames.len()])
     }
 }
 
