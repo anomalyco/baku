@@ -1559,7 +1559,20 @@ pub type HostBakeFn =
 pub type HostExportFn =
     dyn FnMut(&mut ba_core::dom::NativeEngine, &serde_json::Value) -> anyhow::Result<serde_json::Value>;
 
+/// What an import added to the document.
+pub struct HostImport {
+    /// The mesh objects with the names they have in the file.
+    pub parts: Vec<(String, ba_core::dom::Handle)>,
+    /// The other objects, such as armatures.
+    pub others: Vec<ba_core::dom::Handle>,
+}
+
+/// Adds the objects of a file to the document, or nothing if it cannot read such files.
+pub type HostImportFn =
+    dyn FnMut(&mut ba_core::dom::NativeEngine, &Path) -> anyhow::Result<Option<HostImport>>;
+
 thread_local! {
+    static HOST_IMPORT_HOOK: Cell<Option<*mut HostImportFn>> = const { Cell::new(None) };
     static HOST_BAKE_HOOK: Cell<Option<*mut HostBakeFn>> = const { Cell::new(None) };
     static HOST_EXPORT_HOOK: Cell<Option<*mut HostExportFn>> = const { Cell::new(None) };
 }
@@ -1567,27 +1580,33 @@ thread_local! {
 struct HostPipelineGuard {
     bake: Option<*mut HostBakeFn>,
     export: Option<*mut HostExportFn>,
+    import: Option<*mut HostImportFn>,
 }
 
 impl Drop for HostPipelineGuard {
     fn drop(&mut self) {
         let _ = HOST_BAKE_HOOK.try_with(|slot| slot.set(self.bake));
         let _ = HOST_EXPORT_HOOK.try_with(|slot| slot.set(self.export));
+        let _ = HOST_IMPORT_HOOK.try_with(|slot| slot.set(self.import));
     }
 }
 
 pub fn with_host_pipeline_ops<T>(
     bake: Option<&mut HostBakeFn>,
     export: Option<&mut HostExportFn>,
+    import: Option<&mut HostImportFn>,
     f: impl FnOnce() -> T,
 ) -> T {
     let next_bake = bake.map(|callback| callback as *mut HostBakeFn);
     let next_export = export.map(|callback| callback as *mut HostExportFn);
+    let next_import = import.map(|callback| callback as *mut HostImportFn);
     let prev_bake = HOST_BAKE_HOOK.with(|slot| slot.replace(next_bake));
     let prev_export = HOST_EXPORT_HOOK.with(|slot| slot.replace(next_export));
+    let prev_import = HOST_IMPORT_HOOK.with(|slot| slot.replace(next_import));
     let _guard = HostPipelineGuard {
         bake: prev_bake,
         export: prev_export,
+        import: prev_import,
     };
     f()
 }
@@ -1612,6 +1631,19 @@ pub(crate) fn try_host_export(
     // `with_host_pipeline_ops`; its RAII guard restores the previous slot when the call ends.
     let callback = unsafe { &mut *hook };
     Some(callback(engine, params))
+}
+
+pub(crate) fn try_host_import(
+    engine: &mut ba_core::dom::NativeEngine,
+    path: &Path,
+) -> anyhow::Result<Option<HostImport>> {
+    let Some(hook) = HOST_IMPORT_HOOK.with(|slot| slot.get()) else {
+        return Ok(None);
+    };
+    // SAFETY: `hook` points to a live `&mut HostImportFn` installed on this thread by
+    // `with_host_pipeline_ops`; its RAII guard restores the previous slot when the call ends.
+    let callback = unsafe { &mut *hook };
+    callback(engine, path)
 }
 
 #[derive(Clone)]

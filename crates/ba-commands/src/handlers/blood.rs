@@ -676,6 +676,10 @@ pub fn handle_with_runtime(
                     crate::native_assets_ops::export::asset_export(&mut context, params)
                         .map_err(|error| anyhow::Error::msg(error.message))
                 };
+            let mut import_hook = |engine: &mut NativeEngine, path: &std::path::Path| {
+                crate::native_assets_ops::import::objects(engine, path)
+                    .map_err(|error| anyhow::Error::msg(error.message))
+            };
             Ok(ba_ffi::with_host_context_full(
                 cwd.clone(),
                 Some(&mut hook),
@@ -683,6 +687,7 @@ pub fn handle_with_runtime(
                     ba_ffi::with_host_pipeline_ops(
                         Some(&mut bake_hook as &mut ba_ffi::HostBakeFn),
                         Some(&mut export_hook as &mut ba_ffi::HostExportFn),
+                        Some(&mut import_hook as &mut ba_ffi::HostImportFn),
                         || {
                             ba_ffi::with_engine_scene_overlay(eng, overlay, |scene_handle| {
                                 // Optional `--in` asset imports execute inside the checkpointed transaction.

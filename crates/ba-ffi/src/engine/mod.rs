@@ -783,7 +783,7 @@ impl EngineCtx<'_> {
         Some(out)
     }
 
-    fn local_matrix(&self, object: Handle) -> Mat4 {
+    pub(crate) fn local_matrix(&self, object: Handle) -> Mat4 {
         let location = self.json_vec::<3>(object, "location").unwrap_or([0.0; 3]);
         let scale = self.json_vec::<3>(object, "scale").unwrap_or([1.0; 3]);
         let mode = self

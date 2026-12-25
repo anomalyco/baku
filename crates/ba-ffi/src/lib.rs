@@ -58,7 +58,7 @@ pub use game_ops::{
     ba_scene_purge_orphans, ba_scene_save_blend_ex,
 };
 pub use host::*;
-pub use host::{HostBakeFn, HostExportFn, with_host_pipeline_ops};
+pub use host::{HostBakeFn, HostExportFn, HostImport, HostImportFn, with_host_pipeline_ops};
 pub use liquid::*;
 pub use model::*;
 pub use objects::*;

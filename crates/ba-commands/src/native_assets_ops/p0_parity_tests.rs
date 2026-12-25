@@ -1,7 +1,7 @@
 //! Track P0-D Asset I/O Full Cutover Parity tests covering Audit #10, #11, #12, #13, #14, #15, and #16.
 
 use super::{
-    NativeContext, bvh, dispatch, fbx, files::DirectFiles, gltf, gltf_rig, model, obj, stl, svg,
+    NativeContext, bvh, dispatch, fbx, files::DirectFiles, gltf, gltf_rig, import, model, obj, stl, svg,
     uv_layout,
 };
 use ba_core::dom::{Kind, NativeEngine};
@@ -827,6 +827,7 @@ fn p0_audit16_ply_obj_mtl_multiframe_ascii_stl_and_usda_round_trip() {
     assert_eq!(imp_usd["datablocks"]["cameras"], json!(["Camera"]));
     assert_eq!(imp_usd["datablocks"]["lights"], json!(["Light"]));
 }
+
 /// COLOR_0 multiplies the base colour, as glTF says and Blender does, unless the material is
 /// also on a mesh without colours.
 #[test]
@@ -887,4 +888,225 @@ fn gltf_vertex_colours_are_seen() {
     assert_eq!(format!("{:?}", mix.params["blend_type"]), r#"Enum("multiply")"#);
     assert_eq!(format!("{:?}", mix.params["a"]), "F3([0.5, 0.25, 1.0])");
     assert!(!mix.params.contains_key("b"), "the colours are not linked: {mix:?}");
+}
+
+/// Runs `f` on the live scene of a document, with the importer that `ba run` gives it.
+fn in_live_scene<T>(engine: &mut NativeEngine, f: impl FnOnce(u64) -> T) -> T {
+    let mut hook = |engine: &mut NativeEngine, path: &Path| {
+        import::objects(engine, path).map_err(|error| anyhow::Error::msg(error.message))
+    };
+    let mut overlay = ba_ffi::EngineOverlay::default();
+    engine
+        .defer_edit_no_flush(|engine| {
+            Ok(ba_ffi::with_host_pipeline_ops(
+                None,
+                None,
+                Some(&mut hook as &mut ba_ffi::HostImportFn),
+                || ba_ffi::with_engine_scene_overlay(engine, &mut overlay, f).0,
+            ))
+        })
+        .unwrap()
+}
+
+fn done(status: ba_ffi::BaStatus, what: &str) {
+    let message = ba_ffi::last_error_string();
+    assert_eq!(status, ba_ffi::BaStatus::Ok, "{what}: {message}");
+}
+
+/// A post with two bones, a colour that runs up it and a second shape, beside a lamp.
+fn rigged_post() -> NativeEngine {
+    let mut engine = NativeEngine::new().unwrap();
+    let data = engine.create(Kind::Armature, "PostRig").unwrap();
+    let rig = engine.create_object("PostRig", Some(data)).unwrap();
+    let lower = engine
+        .create_bone(data, "Lower", [0.0; 3], [0.0, 0.0, 1.0], None)
+        .unwrap();
+    engine
+        .create_bone(data, "Upper", [0.0, 0.0, 1.0], [0.0, 0.0, 2.0], Some(lower))
+        .unwrap();
+    engine.ensure_object_pose(rig).unwrap();
+    let mesh = engine.create(Kind::Mesh, "Post").unwrap();
+    let post = engine.create_object("Post", Some(mesh)).unwrap();
+    let positions: Vec<[f32; 3]> = (0..=4)
+        .flat_map(|z| [-0.2, 0.2].map(|x| [x, 0.0, z as f32 * 0.5]))
+        .collect();
+    let corner_verts: Vec<i32> = (0..4)
+        .flat_map(|z| [0, 1, 3, 2].map(|v| 2 * z + v))
+        .collect();
+    let colours: Vec<f32> = (corner_verts.iter())
+        .flat_map(|&v| [positions[v as usize][2] / 2.0, 0.25, 0.5, 1.0])
+        .collect();
+    engine
+        .mesh_replace(
+            mesh,
+            &ba_core::dom::mesh::MeshGeometry {
+                edges: vec![],
+                face_offsets: (0..=4).map(|f| f * 4).collect(),
+                uvs: vec![[0.5; 2]; corner_verts.len()],
+                corner_verts,
+                material_indices: vec![],
+                sharp_face: vec![],
+                sharp_edge: vec![],
+                positions: positions.clone(),
+            },
+        )
+        .unwrap();
+    engine
+        .mesh_attribute_set(
+            mesh,
+            "Paint",
+            ba_core::dom::MeshAttributeDomain::Corner,
+            ba_core::dom::MeshAttributeType::FloatColor,
+            ba_core::dom::MeshAttributeValues::Floats(&colours),
+        )
+        .unwrap();
+    for (bone, vertices) in [("Lower", [0, 1, 2, 3, 4, 5].as_slice()), ("Upper", &[6, 7, 8, 9])] {
+        engine
+            .vertex_group_assign(post, bone, vertices, &vec![1.0; vertices.len()], 0)
+            .unwrap();
+    }
+    let skin = engine.create_modifier(post, "ARMATURE", "Armature").unwrap();
+    engine.set_ptr(skin, "object", Some(rig)).unwrap();
+    engine.shape_key_add(post, "Basis", false).unwrap();
+    let wide = engine.shape_key_add(post, "Wide", false).unwrap();
+    let flat: Vec<f32> = positions.iter().flat_map(|p| [p[0] * 2.0, p[1], p[2]]).collect();
+    engine.key_block_set_points_flat(wide, &flat).unwrap();
+    engine.set_json(wide, "value", json!(0.0)).unwrap();
+    let lamp = engine.create(Kind::Light, "Lamp").unwrap();
+    engine.create_object("Lamp", Some(lamp)).unwrap();
+    engine
+}
+
+#[test]
+fn scripts_import_rigs_colours_and_shapes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut source = rigged_post();
+    let glb = dir.path().join("post.glb");
+    let blend = dir.path().join("post.blend");
+    run(&mut source, "asset.export", json!({"path": text(&glb)})).unwrap();
+    std::fs::write(&blend, source.exact_save()).unwrap();
+    for (path, kind) in [(&glb, 3), (&blend, 2)] {
+        let what = text(path);
+        let file = std::ffi::CString::new(what.clone()).unwrap();
+        let mut engine = NativeEngine::new().unwrap();
+        // The names of the file are taken: the parts keep theirs all the same.
+        let taken = engine.create(Kind::Mesh, "Post").unwrap();
+        engine.create_object("Post", Some(taken)).unwrap();
+        let bounds = |engine: &mut NativeEngine| {
+            in_live_scene(engine, |scene| {
+                let mut part = 0;
+                let mut bounds = ba_ffi::BaBounds::default();
+                unsafe {
+                    done(ba_ffi::ba_scene_part(scene, 0, c"Post".as_ptr(), &mut part), &what);
+                    done(ba_ffi::ba_object_bounds(scene, part, 1, &mut bounds), &what);
+                }
+                [bounds.min, bounds.max].map(|p| p.map(|v| (v * 1000.0).round() / 1000.0 + 0.0))
+            })
+        };
+        in_live_scene(&mut engine, |scene| {
+            let mut asset = u32::MAX;
+            done(
+                unsafe { ba_ffi::ba_scene_import(scene, file.as_ptr(), kind, &mut asset) },
+                &what,
+            );
+            assert_eq!(asset, 0);
+        });
+        assert_eq!(bounds(&mut engine), [[-0.2, 0.0, 0.0], [0.2, 0.0, 2.0]], "{what}");
+        assert!(engine.items(Kind::Light).is_empty(), "{what}: a light came along");
+
+        let rig = engine.find(Kind::Object, "PostRig").unwrap();
+        let post = engine.find(Kind::Object, "Post.001").unwrap();
+        let mesh = engine.ptr(post, "data").unwrap().unwrap();
+        let (_, shapes) = gltf_rig::read_shape_keys(&engine, mesh).unwrap();
+        assert_eq!(shapes.len(), 1, "{what}");
+        assert_eq!(shapes[0].0, "Wide", "{what}");
+        let colours: Vec<_> = (engine.mesh_attributes(mesh).unwrap().into_iter())
+            .filter(|attribute| attribute.data_type == "FLOAT_COLOR")
+            .collect();
+        assert_eq!(colours.len(), 1, "{what}: {colours:?}");
+
+        // A bone moves the vertices it holds, and only those.
+        let pose = engine.ensure_object_pose(rig).unwrap().unwrap();
+        for bone in engine.collection_items(pose, "bones").unwrap() {
+            if engine.value(bone).unwrap().string("name") == "Upper" {
+                engine.set_str(bone, "rotation_mode", "XYZ").unwrap();
+                let quarter = std::f32::consts::FRAC_PI_2;
+                engine.set_vec(bone, "rotation_euler", &[quarter, 0.0, 0.0]).unwrap();
+            }
+        }
+        let bent = bounds(&mut engine);
+        assert!(bent[1][2] < 1.6 && bent[1][1] - bent[0][1] > 0.8, "{what}: {bent:?}");
+
+        // The asset moves as a whole, also after saving.
+        in_live_scene(&mut engine, |scene| {
+            let at = unsafe {
+                ba_ffi::ba_scene_asset_pose(scene, 0, 0, c"".as_ptr(), 10.0, 0.0, 0.0)
+            };
+            done(at, "place");
+        });
+        let moved = bent.map(|[x, y, z]| [x + 10.0, y, z]);
+        assert_eq!(bounds(&mut engine), moved, "{what}");
+        assert_eq!(engine.get_json(rig, "location").unwrap()[0], json!(10.0));
+        let mut opened = NativeEngine::from_bytes(engine.exact_save()).unwrap();
+        assert_eq!(bounds(&mut opened), moved, "{what}: after opening");
+    }
+
+    // A character needs a rig; a failed import leaves nothing.
+    let file = std::ffi::CString::new(text(&dir.path().join("plain.glb"))).unwrap();
+    let mut plain = NativeEngine::new().unwrap();
+    let mesh = plain.create(Kind::Mesh, "Plain").unwrap();
+    let from = source.find(Kind::Object, "Post").unwrap();
+    let from = source.ptr(from, "data").unwrap().unwrap();
+    plain
+        .mesh_replace(mesh, &source.mesh_geometry(from).unwrap())
+        .unwrap();
+    plain.create_object("Plain", Some(mesh)).unwrap();
+    run(&mut plain, "asset.export", json!({"path": file.to_str().unwrap()})).unwrap();
+    let mut engine = NativeEngine::new().unwrap();
+    let before = engine.exact_save().to_vec();
+    in_live_scene(&mut engine, |scene| {
+        let mut asset = 0;
+        let status = unsafe { ba_ffi::ba_scene_import(scene, file.as_ptr(), 3, &mut asset) };
+        assert_ne!(status, ba_ffi::BaStatus::Ok);
+        assert!(ba_ffi::last_error_string().contains("no bound skin"));
+    });
+    assert_eq!(engine.exact_save(), before);
+}
+
+#[test]
+fn an_imported_object_with_keys_can_be_placed() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut source = rigged_post();
+    let post = source.find(Kind::Object, "Post").unwrap();
+    for modifier in source.modifiers(post).unwrap() {
+        source.remove_modifier(post, modifier).unwrap();
+    }
+    source
+        .keyframes_insert(
+            post,
+            "location",
+            &[(0.0, vec![0.0; 3]), (10.0, vec![0.0, 3.0, 0.0])],
+        )
+        .unwrap();
+    let path = dir.path().join("moving.blend");
+    std::fs::write(&path, source.exact_save()).unwrap();
+    let file = std::ffi::CString::new(text(&path)).unwrap();
+    let mut engine = NativeEngine::new().unwrap();
+    in_live_scene(&mut engine, |scene| {
+        let mut asset = 0;
+        unsafe {
+            done(ba_ffi::ba_scene_import(scene, file.as_ptr(), 0, &mut asset), "import");
+            for x in [5.0, 20.0] {
+                done(
+                    ba_ffi::ba_scene_asset_pose(scene, asset, 0, c"".as_ptr(), x, 0.0, 0.0),
+                    "place",
+                );
+            }
+        }
+    });
+    for (frame, y) in [(0, 0.0), (10, 3.0)] {
+        engine.frame_set(frame).unwrap();
+        let place = engine.evaluated_mesh_named("Post").unwrap().transform;
+        assert_eq!([place[3], place[7], place[11]], [20.0, y, 0.0], "frame {frame}");
+    }
 }

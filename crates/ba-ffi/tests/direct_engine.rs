@@ -5990,11 +5990,13 @@ fn assets_are_imported_into_a_live_scene() {
                 "place",
             );
         });
-        // The edges of a cube stay sharp.
+        // A mesh of a `.blend` keeps its shading: this one is smooth all over.
         if ext == "blend" {
-            let object = engine.find(Kind::Object, "Asset.0.Mesh.0").unwrap();
+            let object = engine.find(Kind::Object, "Left").unwrap();
             let mesh = engine.ptr(object, "data").unwrap().unwrap();
-            assert_eq!(engine.mesh_geometry(mesh).unwrap().sharp_edge, [true; 12]);
+            let geometry = engine.mesh_geometry(mesh).unwrap();
+            assert_eq!(geometry.sharp_face, [false; 6]);
+            assert_eq!(geometry.sharp_edge, [false; 12]);
         }
         let mut opened = NativeEngine::from_bytes(engine.exact_save()).unwrap();
         for engine in [&mut engine, &mut opened] {
@@ -6007,7 +6009,7 @@ fn assets_are_imported_into_a_live_scene() {
                         .unwrap()
                         .to_owned()
                 })
-                .filter(|name| name.starts_with("Asset."))
+                .filter(|name| name.starts_with("Asset.") || name == "Left" || name == "Right")
                 .collect();
             on_scene(engine, &mut EngineOverlay::default(), |scene| {
                 let extent = |id: u32| {

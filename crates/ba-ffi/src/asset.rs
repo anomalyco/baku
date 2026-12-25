@@ -232,9 +232,6 @@ pub(crate) struct Import {
     asset: Asset,
     pub(crate) objects: Vec<MeshObject>,
     pub(crate) materials: Vec<Shader>,
-    /// The addresses of the first materials in a `.blend`, which a live scene can take over
-    /// as they are.
-    pub(crate) originals: Vec<u64>,
     pub(crate) graph: ba_scene_graph::Scene,
 }
 
@@ -261,7 +258,6 @@ impl Import {
                 ..Default::default()
             });
             ids.insert(m.old, id);
-            out.originals.push(m.old);
         }
         let mut skins: HashMap<u64, Vec<usize>> = HashMap::new();
         for o in file.objects().filter(|o| o.visible && o.kind == "MESH") {
