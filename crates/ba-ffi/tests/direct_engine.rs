@@ -5118,3 +5118,167 @@ fn joined_objects_keep_their_materials() {
         .collect();
     assert_eq!(faces, expected);
 }
+
+fn body(scene: u64, id: u32, shape: u32, half: [f32; 3], mass: f32) -> BaBody {
+    BaBody {
+        scene,
+        id,
+        shape,
+        half,
+        mass,
+        velocity: [0.0; 3],
+        angular_velocity: [0.0; 3],
+        friction: 0.5,
+        restitution: 0.1,
+        linear_damping: 0.0,
+        angular_damping: 0.0,
+    }
+}
+
+fn bake_rigid(scene: u64, frames: u32, bodies: &[BaBody]) -> BaStatus {
+    let config = BaRigid {
+        frames,
+        fps: 24.0,
+        gravity: [0.0, 0.0, -9.81],
+        substeps: 6,
+        iterations: 4,
+        budget_bytes: 1 << 30,
+    };
+    unsafe { ba_scene_rigid(scene, &config, bodies.as_ptr(), bodies.len()) }
+}
+
+/// A tilted box above a floor that is lifted from frame 24 on.
+fn rigid_boxes(scene: u64) -> [BaBody; 2] {
+    let mut ids = [0; 2];
+    for (id, (name, size)) in ids
+        .iter_mut()
+        .zip([(c"Floor", [6.0, 6.0, 0.2]), (c"Crate", [1.0, 0.6, 0.4])])
+    {
+        let [x, y, z] = size;
+        ok(
+            unsafe { ba_scene_primitive(scene, name.as_ptr(), 0, x, y, z, 0, id) },
+            "box",
+        );
+    }
+    for (channel, id, frame, [x, y, z]) in [
+        (0, ids[1], 0, [0.0, 0.0, 2.5]),
+        (1, ids[1], 0, [0.4, 0.0, 0.0]),
+        (3, ids[0], 24, [0.0; 3]),
+        (3, ids[0], 47, [0.0, 0.0, 1.0]),
+    ] {
+        ok(ba_scene_pose(scene, id, channel, frame, x, y, z), "pose");
+    }
+    [
+        body(scene, ids[0], 0, [3.0, 3.0, 0.1], 0.0),
+        body(scene, ids[1], 0, [0.5, 0.3, 0.2], 1.0),
+    ]
+}
+
+#[test]
+fn direct_engine_rigid_bodies_move_as_in_a_standalone_scene() {
+    let frames = [0, 6, 12, 23, 47];
+    let mut standalone = 0u64;
+    ok(unsafe { ba_scene_new(&mut standalone) }, "scene_new");
+    let bodies = rigid_boxes(standalone);
+    ok(bake_rigid(standalone, 48, &bodies), "standalone bake");
+    let expected = frames.map(|frame| {
+        ok(ba_scene_frame(standalone, frame), "scene frame");
+        object_bounds(standalone, bodies[1].id, true)
+    });
+    unsafe { ba_scene_free(standalone) };
+
+    let mut engine = NativeEngine::new().unwrap();
+    let mut overlay = EngineOverlay::default();
+    on_scene(&mut engine, &mut overlay, |scene| {
+        ok(bake_rigid(scene, 48, &rigid_boxes(scene)), "bake");
+    });
+    let lowest = |engine: &mut NativeEngine, overlay: &mut EngineOverlay, frame| {
+        world_points(&export_scene_snapshot(engine, overlay, frame), "Crate")
+            .iter()
+            .fold([f32::MAX, f32::MIN], |[lo, hi], p| [lo.min(p.z), hi.max(p.z)])
+    };
+    for (frame, want) in frames.into_iter().zip(expected) {
+        let [lo, hi] = lowest(&mut engine, &mut overlay, frame);
+        assert!((lo - want.min[2]).abs() < 1e-3, "frame {frame}: {lo} is not {want:?}");
+        assert!((hi - want.max[2]).abs() < 1e-3, "frame {frame}: {hi} is not {want:?}");
+    }
+    let heights = frames.map(|frame| lowest(&mut engine, &mut overlay, frame)[0]);
+    assert!(heights[0] > 2.0 && heights[3] < 0.2, "the crate did not fall: {heights:?}");
+    assert!(heights[4] > 1.0, "the floor did not lift the crate: {heights:?}");
+
+    // The result is part of the document, not of the session.
+    let crate_object = engine.find(Kind::Object, "Crate").unwrap();
+    assert!(engine.bound_action(crate_object).unwrap().is_some());
+    let mut nothing = EngineOverlay::default();
+    assert_eq!(lowest(&mut engine, &mut nothing, 23)[0], heights[3]);
+
+    // A second bake replaces the first, however long that was.
+    let bake = |engine: &mut NativeEngine, overlay: &mut EngineOverlay, frames| {
+        on_scene(engine, overlay, |scene| {
+            let [floor, falling] = ["Floor", "Crate"].map(|name| find_id(scene, name));
+            let bodies = [
+                body(scene, floor, 0, [3.0, 3.0, 0.1], 0.0),
+                body(scene, falling, 0, [0.5, 0.3, 0.2], 1.0),
+            ];
+            (bake_rigid(scene, frames, &bodies), ba_ffi::last_error_string())
+        })
+    };
+    let actions = engine.items(Kind::Action).len();
+    engine.frame_set(30).unwrap();
+    assert_eq!(bake(&mut engine, &mut overlay, 7).0, BaStatus::Ok);
+    assert_eq!(engine.items(Kind::Action).len(), actions);
+    assert!((lowest(&mut engine, &mut overlay, 6)[0] - heights[1]).abs() < 1e-3);
+    assert_eq!(
+        lowest(&mut engine, &mut overlay, 23),
+        lowest(&mut engine, &mut overlay, 6)
+    );
+}
+
+#[test]
+fn direct_engine_rigid_body_with_a_pose_of_its_own_is_refused() {
+    let mut engine = NativeEngine::new().unwrap();
+    let mut overlay = EngineOverlay::default();
+    on_scene(&mut engine, &mut overlay, |scene| {
+        let [floor, falling] = rigid_boxes(scene);
+        ok(ba_scene_pose(scene, falling.id, 3, 0, 0.0, 0.0, 2.5), "key");
+        assert_eq!(bake_rigid(scene, 12, &[floor, falling]), BaStatus::InvalidArgument);
+        assert!(ba_ffi::last_error_string().contains("'Crate' must have no parent"));
+        assert_eq!(bake_rigid(scene, 12, &[floor, floor]), BaStatus::InvalidArgument);
+        assert!(ba_ffi::last_error_string().contains("'Floor' is given twice"));
+    });
+}
+
+#[test]
+fn direct_engine_rigid_bodies_see_parents_and_hidden_objects() {
+    let mut engine = NativeEngine::new().unwrap();
+    let mut overlay = EngineOverlay::default();
+    on_scene(&mut engine, &mut overlay, |scene| {
+        let mut bodies = rigid_boxes(scene);
+        let mut lift = 0;
+        ok(
+            unsafe {
+                ba_scene_primitive(scene, c"Lift".as_ptr(), 0, 0.1, 0.1, 0.1, 0, &mut lift)
+            },
+            "box",
+        );
+        let mut table = 0;
+        ok(
+            unsafe {
+                ba_scene_primitive(scene, c"Table".as_ptr(), 0, 4.0, 4.0, 0.2, 0, &mut table)
+            },
+            "box",
+        );
+        ok(ba_scene_pose(scene, lift, 3, 0, 0.0, 0.0, 1.0), "key");
+        ok(ba_scene_pose(scene, lift, 3, 30, 0.0, 0.0, 1.3), "key");
+        ok(ba_scene_parent(scene, table, lift), "parent");
+        ok(ba_object_set_hidden(scene, table, 1), "hide");
+        bodies[0] = body(scene, table, 0, [2.0, 2.0, 0.1], 0.0);
+        ok(ba_scene_pose(scene, bodies[1].id, 1, 0, 0.4, 0.3, 0.2), "pose");
+        ok(bake_rigid(scene, 48, &bodies), "bake");
+    });
+    let snapshot = export_scene_snapshot(&mut engine, &mut overlay, 47);
+    let low = world_points(&snapshot, "Crate")
+        .iter()
+        .fold(f32::MAX, |low, p| low.min(p.z));
+    assert!((low - 1.4).abs() < 0.01, "the crate is not on the lifted table: {low}");
+}

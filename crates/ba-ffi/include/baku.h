@@ -212,7 +212,10 @@ typedef struct {
 } BaRigid;
 enum { BA_BODY_BOX, BA_BODY_SPHERE, BA_BODY_CAPSULE, BA_BODY_HULL, BA_BODY_MESH };
 /* half: world half extents, sphere radius, or capsule radius/half segment.
- * Hull and mesh use the object's scaled geometry. Mass zero is kinematic. */
+ * Hull and mesh use the object's scaled geometry. Mass zero is kinematic.
+ * In a live scene the dynamic bodies get linear location and rotation keys from
+ * frame 0 on, which are saved with it. They must have no parent, constraints or
+ * keys of their own; another bake replaces the keys of the last. */
 typedef struct {
   BaScene scene;
   uint32_t id, shape;

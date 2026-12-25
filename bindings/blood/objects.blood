@@ -163,6 +163,7 @@ pub fn Obj.cloth(o: Obj, c: Cloth, pins: [f32], colliders: [u32]) -> Obj needs {
 pub fn Obj.body(o: Obj, shape: u32, half: [f32; 3], mass: f32) -> Body {
     Body { scene: o.scene.handle, id: o.id, shape, half, mass }
 }
+/// Solves the bodies from frame 0. Dynamic ones get one location and rotation key per frame.
 pub fn Scene.rigid(s: Scene, c: Rigid, bodies: [Body]) needs { Baku } fails { BaError } {
     let cfg: [Rigid; 1] = [c]
     expect_ok(Baku.rigid(s.handle,cfg,bodies))?

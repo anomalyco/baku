@@ -1,6 +1,7 @@
 //! Synchronous GPU bakes. Publish complete, seekable tracks only on success.
 use super::*;
 use ba_cloth_gpu::{self as cloth, softbody};
+use ba_core::dom::Handle;
 use ba_hair_gpu as hair;
 use ba_rigid_gpu as rigid;
 use glam::{EulerRot, Quat, Vec3};
@@ -30,31 +31,39 @@ pub struct BaColliderConfig {
     pub thickness: f32,
 }
 
-pub(super) fn ensure_overlay_mesh(ctx: &mut engine::EngineCtx<'_>, id: u32) -> Result<u32> {
-    let (obj, mesh_h) = ctx.resolve_mesh_object(id)?;
+/// The mesh of an object with its modifiers applied, as the document has it.
+fn evaluated_geometry(
+    ctx: &mut engine::EngineCtx<'_>,
+    obj: Handle,
+    mesh_h: Handle,
+) -> Result<ba_core::dom::mesh::MeshGeometry> {
     let has_modifiers = !ctx
         .engine
         .modifiers(obj)
         .map_err(engine::shim_err)?
         .is_empty();
-    let dom_geo = if has_modifiers {
-        ctx.engine.flush_deferred().map_err(engine::shim_err)?;
-        match ctx.engine.evaluated_polygon_mesh(obj) {
-            Ok(Some(mesh)) => ba_core::dom::mesh::MeshGeometry {
-                positions: mesh.positions,
-                edges: mesh.edges,
-                face_offsets: mesh.face_offsets,
-                corner_verts: mesh.corner_verts,
-                uvs: mesh.uvs.as_ref().to_vec(),
-                material_indices: mesh.material_indices,
-                sharp_face: mesh.sharp_face,
-                sharp_edge: mesh.sharp_edge,
-            },
-            Ok(None) | Err(_) => ctx.engine.mesh_geometry(mesh_h).map_err(engine::shim_err)?,
-        }
-    } else {
-        ctx.engine.mesh_geometry(mesh_h).map_err(engine::shim_err)?
-    };
+    if !has_modifiers {
+        return ctx.engine.mesh_geometry(mesh_h).map_err(engine::shim_err);
+    }
+    ctx.engine.flush_deferred().map_err(engine::shim_err)?;
+    match ctx.engine.evaluated_polygon_mesh(obj) {
+        Ok(Some(mesh)) => Ok(ba_core::dom::mesh::MeshGeometry {
+            positions: mesh.positions,
+            edges: mesh.edges,
+            face_offsets: mesh.face_offsets,
+            corner_verts: mesh.corner_verts,
+            uvs: mesh.uvs.as_ref().to_vec(),
+            material_indices: mesh.material_indices,
+            sharp_face: mesh.sharp_face,
+            sharp_edge: mesh.sharp_edge,
+        }),
+        Ok(None) | Err(_) => ctx.engine.mesh_geometry(mesh_h).map_err(engine::shim_err),
+    }
+}
+
+pub(super) fn ensure_overlay_mesh(ctx: &mut engine::EngineCtx<'_>, id: u32) -> Result<u32> {
+    let (obj, mesh_h) = ctx.resolve_mesh_object(id)?;
+    let dom_geo = evaluated_geometry(ctx, obj, mesh_h)?;
     let name = ctx.object_name_str(obj);
     if dom_geo.positions.is_empty() || dom_geo.face_offsets.len() <= 1 {
         return Err(invalid(&format!(
@@ -587,112 +596,270 @@ pub unsafe extern "C" fn ba_scene_rigid(
         if specs.is_empty() || c.frames == 0 {
             return Err(invalid("rigid bake needs bodies and frames"));
         }
-        let refs: Vec<u32> = specs.iter().map(|body| body.id).collect();
-        edit_document(scene, &refs, |d, map| {
-        let settings = rigid::Settings {
-            frames: c.frames,
-            fps: c.fps,
-            gravity: c.gravity.into(),
-            substeps: c.substeps,
-            iterations: c.iterations,
-            budget_bytes: c.budget_bytes,
-        };
-        let mut ids = std::collections::HashSet::new();
-        let mut bodies = vec![];
-        let s = d.film.geometry(&d.scene, 0)?;
-        for b in specs {
-            if b.scene != scene {
+        if engine::is_engine_scene(scene) {
+            if specs.iter().any(|b| b.scene != scene) {
                 return Err(bad_handle());
             }
-            let local_id = map.get(&b.id).copied().unwrap_or(b.id);
-            if !ids.insert(b.id)
-                || b.mass != 0.
-                    && (d.film.has_tracks(local_id)
-                        || d.film.objects.cloth.contains_key(&local_id))
-            {
-                return Err(invalid(
-                    "dynamic bodies require distinct unparented meshes without pose keys",
-                ));
+            return engine::with_engine(scene, |ctx| rigid_in_engine(ctx, &c, specs));
+        }
+        with(&SCENES, scene, |d| {
+            let mut ids = std::collections::HashSet::new();
+            let mut bodies = vec![];
+            let s = d.film.geometry(&d.scene, 0)?;
+            for b in specs {
+                if b.scene != scene {
+                    return Err(bad_handle());
+                }
+                if !ids.insert(b.id)
+                    || b.mass != 0.
+                        && (d.film.has_tracks(b.id) || d.film.objects.cloth.contains_key(&b.id))
+                {
+                    return Err(invalid(
+                        "dynamic bodies require distinct unparented meshes without pose keys",
+                    ));
+                }
+                let o = s
+                    .meshes
+                    .get(b.id as usize)
+                    .ok_or_else(|| invalid("rigid mesh"))?;
+                bodies.push(rigid_body(
+                    b,
+                    pose(&o.transform),
+                    o.transform.scale.into(),
+                    || Ok(model::unpack(&o.geometry)),
+                )?);
             }
-            let o = s
-                .meshes
-                .get(local_id as usize)
-                .ok_or_else(|| invalid("rigid mesh"))?;
-            let shape = match b.shape {
-                0 => rigid::Shape::Box {
-                    half: b.half.into(),
-                },
-                1 => rigid::Shape::Sphere { radius: b.half[0] },
-                2 => rigid::Shape::Capsule {
-                    radius: b.half[0],
-                    half_segment: b.half[1],
-                },
-                3 | 4 => {
-                    let g = model::unpack(&o.geometry);
-                    let vertices = g
-                        .positions
-                        .into_iter()
-                        .map(|p| Vec3::from(p) * Vec3::from(o.transform.scale))
-                        .collect();
-                    if b.shape == 3 {
-                        rigid::Shape::Hull {
-                            vertices,
-                            faces: g.indices,
-                        }
-                    } else {
-                        rigid::Shape::Mesh {
-                            vertices,
-                            faces: g.indices,
+            if specs.iter().any(|b| b.mass == 0. && d.film.has_tracks(b.id)) {
+                for f in 0..c.frames {
+                    let s = d.film.geometry(&d.scene, f)?;
+                    for (b, body) in specs.iter().zip(&mut bodies) {
+                        if b.mass == 0. && d.film.has_tracks(b.id) {
+                            body.keyframes
+                                .push(pose(&s.meshes[b.id as usize].transform))
                         }
                     }
                 }
-                _ => return Err(invalid("rigid shape")),
-            };
-            let init = pose(&o.transform);
-            bodies.push(rigid::Body {
-                shape,
-                position: init.position,
-                rotation: init.rotation,
-                mass: b.mass,
-                velocity: b.velocity.into(),
-                angular_velocity: b.angular_velocity.into(),
-                friction: b.friction,
-                restitution: b.restitution,
-                linear_damping: b.linear_damping,
-                angular_damping: b.angular_damping,
-                keyframes: vec![],
-            });
-        }
-        if specs.iter().any(|b| {
-            let local_id = map.get(&b.id).copied().unwrap_or(b.id);
-            b.mass == 0. && d.film.has_tracks(local_id)
-        }) {
-            for f in 0..c.frames {
-                let s = d.film.geometry(&d.scene, f)?;
-                for (b, body) in specs.iter().zip(&mut bodies) {
-                    let local_id = map.get(&b.id).copied().unwrap_or(b.id);
-                    if b.mass == 0. && d.film.has_tracks(local_id) {
-                        body.keyframes
-                            .push(pose(&s.meshes[local_id as usize].transform))
-                    }
+            }
+            let frames = solve_rigid(&c, &bodies)?;
+            for (index, b) in specs.iter().enumerate() {
+                if b.mass > 0. {
+                    let track = frames.iter().map(|f| f[index]).collect();
+                    d.film.objects.rigid.insert(b.id, track);
                 }
             }
-        }
-        rigid::estimate_bytes(&bodies, settings).map_err(engine)?;
-        let gpu = ba_fluid_gpu::gpu_context::GpuContext::acquire().map_err(engine)?;
-        let frames = rigid::solve(&gpu.device, &gpu.queue, &bodies, settings).map_err(engine)?;
-        for (index, b) in specs.iter().enumerate() {
-            if b.mass > 0. {
-                let local_id = map.get(&b.id).copied().unwrap_or(b.id);
-                d.film
-                    .objects
-                    .rigid
-                    .insert(local_id, frames.iter().map(|f| f[index]).collect());
-            }
-        }
-        Ok(())
+            d.edited = true;
+            Ok(())
         })
     })
+}
+
+fn rigid_body(
+    b: &BaBody,
+    start: rigid::Pose,
+    scale: Vec3,
+    mesh: impl FnOnce() -> Result<ba_shape::Geometry>,
+) -> Result<rigid::Body> {
+    let shape = match b.shape {
+        0 => rigid::Shape::Box {
+            half: b.half.into(),
+        },
+        1 => rigid::Shape::Sphere { radius: b.half[0] },
+        2 => rigid::Shape::Capsule {
+            radius: b.half[0],
+            half_segment: b.half[1],
+        },
+        3 | 4 => {
+            let g = mesh()?;
+            let vertices = g
+                .positions
+                .into_iter()
+                .map(|p| Vec3::from(p) * scale)
+                .collect();
+            if b.shape == 3 {
+                rigid::Shape::Hull {
+                    vertices,
+                    faces: g.indices,
+                }
+            } else {
+                rigid::Shape::Mesh {
+                    vertices,
+                    faces: g.indices,
+                }
+            }
+        }
+        _ => return Err(invalid("rigid shape")),
+    };
+    Ok(rigid::Body {
+        shape,
+        position: start.position,
+        rotation: start.rotation,
+        mass: b.mass,
+        velocity: b.velocity.into(),
+        angular_velocity: b.angular_velocity.into(),
+        friction: b.friction,
+        restitution: b.restitution,
+        linear_damping: b.linear_damping,
+        angular_damping: b.angular_damping,
+        keyframes: vec![],
+    })
+}
+
+/// Poses of all bodies, frame by frame.
+fn solve_rigid(c: &BaRigid, bodies: &[rigid::Body]) -> Result<Vec<Vec<rigid::Pose>>> {
+    let settings = rigid::Settings {
+        frames: c.frames,
+        fps: c.fps,
+        gravity: c.gravity.into(),
+        substeps: c.substeps,
+        iterations: c.iterations,
+        budget_bytes: c.budget_bytes,
+    };
+    rigid::estimate_bytes(bodies, settings).map_err(engine)?;
+    let gpu = ba_fluid_gpu::gpu_context::GpuContext::acquire().map_err(engine)?;
+    rigid::solve(&gpu.device, &gpu.queue, bodies, settings).map_err(engine)
+}
+
+/// Marks the action a bake wrote, so that the next bake may replace it.
+const RIGID_BAKE_PROP: &str = "baku_rigid_bake";
+
+/// Solves the bodies of an engine scene and writes the dynamic ones back as
+/// location and rotation keys, one per frame.
+fn rigid_in_engine(ctx: &mut engine::EngineCtx<'_>, c: &BaRigid, specs: &[BaBody]) -> Result {
+    let shim = engine::shim_err;
+    let mut objects = vec![];
+    let mut moving = vec![];
+    let mut baked = vec![];
+    for b in specs {
+        let (object, _) = ctx.resolve_mesh_object(b.id)?;
+        let name = ctx.object_name_str(object);
+        if objects.contains(&object) {
+            return Err(invalid(&format!("rigid body '{name}' is given twice")));
+        }
+        let value = ctx.engine.value(object).map_err(shim)?;
+        let bound = value.ptr("parent") != 0 || value.list("constraints").next().is_some();
+        let animated = value.ptr("adt") != 0;
+        let action = ctx.engine.bound_action(object).map_err(shim)?;
+        let mut earlier = None;
+        if b.mass != 0. {
+            if let Some((action, _)) = action {
+                let marks = ctx.engine.idprop_keys(action).map_err(shim)?;
+                earlier = marks
+                    .iter()
+                    .any(|k| k == RIGID_BAKE_PROP)
+                    .then_some(action);
+            }
+            if bound || action.is_some() && earlier.is_none() {
+                return Err(invalid(&format!(
+                    "dynamic rigid body '{name}' must have no parent, constraints or keys"
+                )));
+            }
+        }
+        moving.push(b.mass == 0. && (bound || animated));
+        baked.push(earlier);
+        objects.push(object);
+    }
+    let checkpoint = ctx.engine.checkpoint();
+    let sampled = sample_bodies(ctx, c, specs, &objects, &moving);
+    let restored = ctx.engine.restore(&checkpoint).map_err(shim);
+    let bodies = sampled?;
+    restored?;
+    let frames = solve_rigid(c, &bodies)?;
+    for (i, &object) in objects.iter().enumerate() {
+        if specs[i].mass == 0. {
+            continue;
+        }
+        if let Some(action) = baked[i] {
+            ctx.engine.bind_action(object, None).map_err(shim)?;
+            ctx.engine.remove(action).map_err(shim)?;
+        }
+        let mut last = Vec3::from(ctx.euler(object));
+        let mut location = vec![];
+        let mut rotation = vec![];
+        for (frame, poses) in frames.iter().enumerate() {
+            last = nearest_euler(poses[i].rotation, last);
+            location.push((frame as f64, poses[i].position.to_array().to_vec()));
+            rotation.push((frame as f64, last.to_array().to_vec()));
+        }
+        ctx.engine
+            .set_str(object, "rotation_mode", "XYZ")
+            .map_err(shim)?;
+        ctx.engine
+            .keyframes_insert_batch(
+                object,
+                &[
+                    ("location".to_owned(), location),
+                    ("rotation_euler".to_owned(), rotation),
+                ],
+            )
+            .map_err(shim)?;
+        let (action, _) = ctx
+            .engine
+            .bound_action(object)
+            .map_err(shim)?
+            .ok_or_else(|| engine("the rigid bake left no action"))?;
+        ctx.engine
+            .idprop_set_bytes(action, RIGID_BAKE_PROP, &[1])
+            .map_err(shim)?;
+    }
+    ctx.mark_edited();
+    Ok(())
+}
+
+/// The bodies as they stand at frame 0, with the path of those that move by
+/// themselves. The caller restores the document.
+fn sample_bodies(
+    ctx: &mut engine::EngineCtx<'_>,
+    c: &BaRigid,
+    specs: &[BaBody],
+    objects: &[Handle],
+    moving: &[bool],
+) -> Result<Vec<rigid::Body>> {
+    let shim = engine::shim_err;
+    let mut bodies: Vec<rigid::Body> = vec![];
+    let last = if moving.contains(&true) { c.frames } else { 1 };
+    for frame in 0..last {
+        let at = i32::try_from(frame).map_err(|_| invalid("too many rigid frames"))?;
+        ctx.engine.frame_set(at).map_err(shim)?;
+        ctx.engine.flush_deferred_eval().map_err(shim)?;
+        ctx.engine.flush_deferred().map_err(shim)?;
+        let snapshot = ctx.engine.snapshot();
+        for (i, &object) in objects.iter().enumerate() {
+            if frame > 0 && !moving[i] {
+                continue;
+            }
+            let name = ctx.object_name_str(object);
+            let entity = ctx
+                .engine
+                .object_entity_id(&name)
+                .and_then(|id| snapshot.entity(id))
+                .ok_or_else(|| invalid(&format!("rigid body '{name}' is not in the scene")))?;
+            let matrix = garment::affine(entity.transform);
+            let (scale, rotation, position) = matrix.to_scale_rotation_translation();
+            let pose = rigid::Pose { position, rotation };
+            if frame == 0 {
+                bodies.push(rigid_body(&specs[i], pose, scale, || {
+                    let (_, mesh) = ctx.resolve_mesh_object(specs[i].id)?;
+                    let geometry = evaluated_geometry(ctx, object, mesh)?;
+                    Ok(model::unpack(&engine::mesh_ops::dom_to_writer_geo(&geometry)))
+                })?);
+            }
+            if moving[i] {
+                bodies[i].keyframes.push(pose);
+            }
+        }
+    }
+    Ok(bodies)
+}
+
+/// XYZ angles of a rotation, of all that mean the same those closest to `last`.
+fn nearest_euler(rotation: Quat, last: Vec3) -> Vec3 {
+    let (z, y, x) = rotation.to_euler(EulerRot::ZYX);
+    let pi = std::f32::consts::PI;
+    [Vec3::new(x, y, z), Vec3::new(x + pi, pi - y, z + pi)]
+        .map(|e| e - ((e - last) / (2. * pi)).round() * 2. * pi)
+        .into_iter()
+        .min_by(|a, b| a.distance(last).total_cmp(&b.distance(last)))
+        .unwrap()
 }
 
 #[repr(C)]

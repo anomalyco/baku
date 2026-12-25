@@ -765,6 +765,11 @@ impl EngineCtx<'_> {
         }
     }
 
+    /// The object's stored XYZ angles.
+    pub(crate) fn euler(&self, object: Handle) -> [f32; 3] {
+        self.json_vec(object, "rotation_euler").unwrap_or_default()
+    }
+
     fn json_vec<const N: usize>(&self, object: Handle, property: &str) -> Option<[f32; N]> {
         let value = self.engine.get_json(object, property).ok()?;
         let items = value.as_array()?;
