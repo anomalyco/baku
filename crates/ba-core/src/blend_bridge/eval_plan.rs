@@ -1997,7 +1997,8 @@ pub(super) fn lower_frame_incremental(
                         color_source,
                         default_color.as_deref(),
                         &mut lowered,
-                        &mut mesh_res_scene,
+                        &cached.base_scene.materials,
+                        &mut mesh_res_scene.resources,
                     )?;
                 }
                 if staged_geom_ids.contains(&id) {
@@ -2684,5 +2685,84 @@ mod tests {
         eng.file_reset(320, 240, 4, 24).unwrap();
         assert_ne!(eng.authored_rev(), rev_before_reset);
         assert!(eng.find(Kind::Object, "StaticProp_0").is_err());
+    }
+
+    /// Vertex colours stay on a mesh that moves, with a material that reads them and with
+    /// none, whether shape keys or a rig move it.
+    #[test]
+    fn a_deformed_mesh_keeps_its_vertex_colours() {
+        use crate::dom::{MeshAttributeDomain, MeshAttributeType, MeshAttributeValues};
+        let mut eng = factory();
+        let cube = eng.find(Kind::Object, "Cube").unwrap();
+        let source = eng.ptr(cube, "data").unwrap().unwrap();
+        eng.clear_materials(source).unwrap();
+        let paint: Vec<f32> = (0..24).flat_map(|i| [i as f32 / 24.0, 0.5, 0.25, 1.0]).collect();
+        eng.mesh_attribute_set(
+            source,
+            "Paint",
+            MeshAttributeDomain::Corner,
+            MeshAttributeType::FloatColor,
+            MeshAttributeValues::Floats(&paint),
+        )
+        .unwrap();
+        let reader = eng.create(Kind::Material, "Reader").unwrap();
+        eng.enable_nodes(reader).unwrap();
+        let tree = eng.node_tree(reader).unwrap().unwrap();
+        let node = eng.create_node(tree, "ShaderNodeAttribute", "Paint").unwrap();
+        let colour = eng.create_output_socket(node, "NodeSocketColor", "Color", "Color").unwrap();
+        eng.set_str(node, "attribute_name", "Paint").unwrap();
+        let shader = eng.nodes(tree).unwrap().into_iter()
+            .find(|&n| eng.value(n).unwrap().string("idname") == "ShaderNodeBsdfPrincipled")
+            .unwrap();
+        let input = eng.find_socket(shader, "Base Color").unwrap();
+        eng.create_link(tree, node, colour, shader, input).unwrap();
+
+        let data = eng.create(Kind::Armature, "Rig").unwrap();
+        let rig = eng.create_object("Rig", Some(data)).unwrap();
+        eng.create_bone(data, "Bone", [0.0; 3], [0.0, 0.0, 1.0], None).unwrap();
+        eng.ensure_object_pose(rig).unwrap();
+        eng.keyframes_insert(
+            rig,
+            "pose.bones[\"Bone\"].location",
+            &[(1.0, vec![0.0; 3]), (10.0, vec![0.0, 2.0, 0.0])],
+        )
+        .unwrap();
+        let names = ["KeyPlain", "KeyRead", "RigPlain", "RigRead"];
+        for name in names {
+            let mesh = eng.copy_id(source).unwrap();
+            if name.ends_with("Read") {
+                eng.append_material(mesh, reader).unwrap();
+            }
+            let object = eng.create_object(name, Some(mesh)).unwrap();
+            if name.starts_with("Rig") {
+                eng.vertex_group_assign(object, "Bone", &[], &[1.0; 8], 0).unwrap();
+                let skin = eng.create_modifier(object, "ARMATURE", "Skin").unwrap();
+                eng.set_ptr(skin, "object", Some(rig)).unwrap();
+            } else {
+                eng.shape_key_add(object, "Basis", false).unwrap();
+                let key = eng.shape_key_add(object, "Up", false).unwrap();
+                let points = eng.key_block_points(key).unwrap();
+                let raised: Vec<f32> = points.iter().flat_map(|p| [p[0], p[1], p[2] + 1.0]).collect();
+                eng.key_block_set_points_flat(key, &raised).unwrap();
+                eng.keyframes_insert(key, "value", &[(1.0, vec![0.0]), (10.0, vec![1.0])]).unwrap();
+            }
+        }
+        for frame in [1, 5, 10, 3] {
+            eng.frame_set(frame).unwrap();
+            assert_matches_uncached(&eng, &names, &format!("frame {frame}"));
+            let fresh = NativeEngine::from_bytes(eng.exact_save()).unwrap();
+            let [here, there] = [&eng, &fresh].map(|engine| {
+                let scene = crate::scene::rebuild(&engine.snapshot()).unwrap();
+                let mut streams: Vec<Vec<u8>> = (scene.assets.0.values())
+                    .filter(|data| data.starts_with(b"BAATTR"))
+                    // Without the identity of the object, which every document gives anew.
+                    .map(|data| [&data[..72], &data[88..]].concat())
+                    .collect();
+                streams.sort();
+                streams
+            });
+            assert_eq!(here.len(), 2, "frame {frame}: both that read the colours have them");
+            assert!(here == there, "frame {frame}: colours differ from a fresh evaluation");
+        }
     }
 }

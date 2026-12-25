@@ -1164,14 +1164,14 @@ fn encode_color_stream(
 
 fn push_color_attribute(
     lowered: &mut SceneMesh,
-    scene: &mut ba_scene_graph::Scene,
+    resources: &mut ba_scene_graph::Resources,
     name: &str,
     domain: u16,
     bytes: Vec<u8>,
 ) -> Result<()> {
     use ba_scene_graph::Attribute;
     lowered.attrs.push(Attribute {
-        name: scene.resources.string(name)?,
+        name: resources.string(name)?,
         domain,
         format: 8,
         semantic: 0,
@@ -1181,7 +1181,7 @@ fn push_color_attribute(
         } else {
             3 * lowered.indices.len() as u64
         },
-        data: scene.resources.raw(8, bytes)?,
+        data: resources.raw(8, bytes)?,
     });
     Ok(())
 }
@@ -1194,25 +1194,26 @@ pub(super) fn colors(
     lowered: &mut SceneMesh,
     scene: &mut ba_scene_graph::Scene,
 ) -> Result<()> {
-    colors_with_default(mesh, None, lowered, scene)
+    colors_with_default(mesh, None, lowered, &scene.materials, &mut scene.resources)
 }
 
 pub(super) fn colors_with_default(
     mesh: &BlendMesh,
     preferred_default: Option<&str>,
     lowered: &mut SceneMesh,
-    scene: &mut ba_scene_graph::Scene,
+    materials: &std::collections::BTreeMap<Id, ba_scene_graph::MaterialGraph>,
+    resources: &mut ba_scene_graph::Resources,
 ) -> Result<()> {
     use ba_scene_graph::shader::Value;
-    let mut requested: std::collections::HashSet<_> = lowered
-        .slots
-        .iter()
-        .flat_map(|id| scene.materials[id].nodes.values())
-        .filter_map(|node| match node.params.get("attribute") {
-            Some(Value::Str(name)) => Some(name.clone()),
-            _ => None,
-        })
-        .collect();
+    let mut requested = std::collections::HashSet::new();
+    for id in &lowered.slots {
+        let material = materials.get(id).ok_or_else(|| anyhow!("missing material"))?;
+        for node in material.nodes.values() {
+            if let Some(Value::Str(name)) = node.params.get("attribute") {
+                requested.insert(name.clone());
+            }
+        }
+    }
     let wants_default = requested.remove(".cycles.default_color");
     let default_index = wants_default
         .then(|| {
@@ -1249,12 +1250,12 @@ pub(super) fn colors_with_default(
             continue;
         };
         if named {
-            push_color_attribute(lowered, scene, &color.name, domain, bytes.clone())?;
+            push_color_attribute(lowered, resources, &color.name, domain, bytes.clone())?;
         }
         if default {
             push_color_attribute(
                 lowered,
-                scene,
+                resources,
                 ".cycles.default_color",
                 domain,
                 bytes,

@@ -2444,7 +2444,8 @@ fn lower_impl(
                     color_source,
                     default_color,
                     &mut lowered,
-                    &mut scene,
+                    &scene.materials,
+                    &mut scene.resources,
                 )?;
             }
             if collect_cache {
