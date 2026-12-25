@@ -611,13 +611,13 @@ pub(crate) fn materialize_overlay_to_engine(
             eng.set_json(object_h, "scale", serde_json::json!([1.0, 1.0, 1.0]))?;
 
             eng.clear_materials(mesh_h)?;
-            eng.mesh_replace_dropping_attrs(mesh_h, &geometry)?;
             for &doc_index in &unique {
                 let material = *material_handles
                     .get(&doc_index)
                     .ok_or_else(|| ShimError::invalid("missing fluid material handle"))?;
                 eng.append_material(mesh_h, material)?;
             }
+            eng.mesh_replace_dropping_attrs(mesh_h, &geometry)?;
 
             if let Some((_, values)) = normals.iter().find(|(index, _)| *index == mesh_index) {
                 if values.iter().flatten().any(|value| !value.is_finite()) {

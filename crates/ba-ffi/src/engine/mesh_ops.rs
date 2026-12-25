@@ -1612,7 +1612,7 @@ pub(crate) fn join(ctx: &mut EngineCtx<'_>, target_id: u32, other_ids: &[u32]) -
         if !vg_batch.is_empty() {
             eng.mesh_clear_vertex_groups(target_mesh)?;
         }
-        eng.mesh_replace_dropping_attrs(target_mesh, &geometry)?;
+        // Slots before faces: a face needs its slot, and clearing them moves every face to 0.
         eng.clear_materials(target_mesh)?;
         for material in merged_mats_ref {
             match material {
@@ -1620,6 +1620,7 @@ pub(crate) fn join(ctx: &mut EngineCtx<'_>, target_id: u32, other_ids: &[u32]) -
                 None => eng.append_empty_material_slot(target_mesh)?,
             }
         }
+        eng.mesh_replace_dropping_attrs(target_mesh, &geometry)?;
         if !vg_batch.is_empty() {
             eng.vertex_groups_assign_batch(snapshots[0].object, &vg_batch)?;
         }

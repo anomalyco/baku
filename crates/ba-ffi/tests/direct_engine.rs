@@ -5061,3 +5061,54 @@ fn direct_engine_garment_pins_follow_shape_keys_of_a_mirrored_mesh() {
     let stats = garment_stats(&mut engine, &mut overlay);
     assert!(stats.warp[1] < 0.1 && stats.warp[0] > -0.2, "{stats:?}");
 }
+
+/// Joined objects keep their materials, face by face, whatever slots the target had.
+#[test]
+fn joined_objects_keep_their_materials() {
+    let mut engine = NativeEngine::new().unwrap();
+    let mut overlay = EngineOverlay::default();
+    let cube = cube_geometry();
+    let materials: Vec<_> = (["Brass", "Red", "Blue"].iter())
+        .map(|name| engine.create(Kind::Material, name).unwrap())
+        .collect();
+    // Which materials each object has, and the slot of its faces: the last one.
+    let parts = [
+        ("Rim", vec![0]),
+        ("Gem", vec![1]),
+        ("Pin", vec![2, 0]),
+        ("Cap", vec![1]),
+    ];
+    for (name, slots) in &parts {
+        let object = create_mesh_object(&mut engine, name, &cube);
+        for &slot in slots {
+            engine.append_material(object, materials[slot]).unwrap();
+        }
+        let mut geometry = cube.clone();
+        let faces = geometry.face_offsets.len() - 1;
+        geometry.material_indices = vec![slots.len() as i32 - 1; faces];
+        engine.mesh_replace(object, &geometry).unwrap();
+    }
+    engine.flush_deferred().unwrap();
+    on_scene(&mut engine, &mut overlay, |scene| {
+        let rim = find_id(scene, "Rim");
+        let others = ["Gem", "Pin", "Cap"].map(|name| find_id(scene, name));
+        ok(
+            unsafe { ba_mesh_join(scene, rim, others.as_ptr(), others.len()) },
+            "join",
+        );
+    });
+    let rim = engine.find(Kind::Object, "Rim").unwrap();
+    let slots = engine.material_slots(rim).unwrap();
+    assert_eq!(
+        slots,
+        materials.iter().copied().map(Some).collect::<Vec<_>>()
+    );
+    let mesh = engine.ptr(rim, "data").unwrap().unwrap();
+    let faces = engine.mesh_geometry(mesh).unwrap().material_indices;
+    let per_part = cube.face_offsets.len() - 1;
+    let expected: Vec<i32> = [0, 1, 0, 1]
+        .into_iter()
+        .flat_map(|slot| vec![slot; per_part])
+        .collect();
+    assert_eq!(faces, expected);
+}
