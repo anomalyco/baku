@@ -1084,6 +1084,90 @@ fn pose_key(asset_id: u32) -> String {
     format!("ba_asset_{asset_id}_pose")
 }
 
+/// Location, rotation and scale.
+type Placement = [[f32; 3]; 3];
+const UNPLACED: Placement = [[0.0; 3], [0.0; 3], [1.0; 3]];
+
+/// Placements in a custom property, nine numbers each: those hold numbers, not lists.
+fn store_placements(
+    ctx: &mut EngineCtx<'_>,
+    scene: Handle,
+    key: &str,
+    placements: &[Placement],
+) -> Result {
+    let flat = placements.as_flattened().as_flattened();
+    dom(ctx.engine.idprop_set(scene, key, json!(flat)))
+}
+
+fn push_len_str(out: &mut Vec<u8>, s: &str) -> Result {
+    let len = u32::try_from(s.len()).map_err(|_| invalid("asset metadata string too long"))?;
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(s.as_bytes());
+    Ok(())
+}
+
+fn take_u32(bytes: &[u8], pos: &mut usize) -> Result<u32> {
+    let end = pos
+        .checked_add(4)
+        .ok_or_else(|| invalid("corrupt asset metadata"))?;
+    let chunk: [u8; 4] = bytes
+        .get(*pos..end)
+        .ok_or_else(|| invalid("corrupt asset metadata"))?
+        .try_into()
+        .map_err(|_| invalid("corrupt asset metadata"))?;
+    *pos = end;
+    Ok(u32::from_le_bytes(chunk))
+}
+
+fn take_len_str(bytes: &[u8], pos: &mut usize) -> Result<String> {
+    let len = take_u32(bytes, pos)? as usize;
+    let end = pos
+        .checked_add(len)
+        .ok_or_else(|| invalid("corrupt asset metadata"))?;
+    let slice = bytes
+        .get(*pos..end)
+        .ok_or_else(|| invalid("corrupt asset metadata"))?;
+    *pos = end;
+    std::str::from_utf8(slice)
+        .map(str::to_owned)
+        .map_err(|_| invalid("corrupt asset metadata utf8"))
+}
+
+fn store_strings(ctx: &mut EngineCtx<'_>, scene: Handle, key: &str, items: &[String]) -> Result {
+    let count = u32::try_from(items.len()).map_err(|_| invalid("too many asset entries"))?;
+    let mut buf = Vec::with_capacity(4 + items.iter().map(|s| 4 + s.len()).sum::<usize>());
+    buf.extend_from_slice(&count.to_le_bytes());
+    for item in items {
+        push_len_str(&mut buf, item)?;
+    }
+    dom(ctx.engine.idprop_set_bytes(scene, key, &buf))
+}
+
+fn read_strings(ctx: &EngineCtx<'_>, scene: Handle, key: &str) -> Result<Vec<String>> {
+    let Ok(bytes) = ctx.engine.idprop_get_bytes(scene, key) else {
+        return Ok(Vec::new());
+    };
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut pos = 0usize;
+    let count = take_u32(&bytes, &mut pos)? as usize;
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        out.push(take_len_str(&bytes, &mut pos)?);
+    }
+    Ok(out)
+}
+
+fn read_placements(ctx: &EngineCtx<'_>, scene: Handle, key: &str) -> Vec<Placement> {
+    let stored = ctx.engine.idprop_get(scene, key).unwrap_or_default();
+    let flat: Vec<f32> = (stored.as_array().into_iter().flatten())
+        .filter_map(|value| value.as_f64().map(|value| value as f32))
+        .collect();
+    let rows = flat.as_chunks::<3>().0;
+    rows.as_chunks::<3>().0.to_vec()
+}
+
 fn extract_mesh_names(path: &Path) -> Vec<String> {
     let ext = path
         .extension()
@@ -1169,19 +1253,11 @@ fn store_imported_asset_meta(ctx: &mut EngineCtx<'_>, asset_id: u32, path: &Path
         };
         count = i + 1;
         handles.push(obj);
-        let loc = ctx
-            .engine
-            .get_json(obj, "location")
-            .unwrap_or_else(|_| json!([0.0, 0.0, 0.0]));
-        let rot = ctx
-            .engine
-            .get_json(obj, "rotation_euler")
-            .unwrap_or_else(|_| json!([0.0, 0.0, 0.0]));
-        let scale = ctx
-            .engine
-            .get_json(obj, "scale")
-            .unwrap_or_else(|_| json!([1.0, 1.0, 1.0]));
-        bases.push(json!([loc, rot, scale]));
+        let vector = |key| {
+            let value = dom(ctx.engine.get_json(obj, key))?;
+            Ok(vec3_from_json(&value, [0.0; 3]))
+        };
+        bases.push([vector("location")?, vector("rotation_euler")?, vector("scale")?]);
     }
     if names.len() < count {
         for i in names.len()..count {
@@ -1199,17 +1275,10 @@ fn store_imported_asset_meta(ctx: &mut EngineCtx<'_>, asset_id: u32, path: &Path
         ctx.map.assets.resize(slot + 1, Vec::new());
     }
     ctx.map.assets[slot] = entries;
-    dom(ctx
-        .engine
-        .idprop_set(scene, &names_key(asset_id), json!(names)))?;
-    dom(ctx
-        .engine
-        .idprop_set(scene, &base_key(asset_id), json!(bases)))?;
-    dom(ctx.engine.idprop_set(
-        scene,
-        &pose_key(asset_id),
-        json!([[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0]]),
-    ))?;
+    // Store asset part names as packed LE binary bytes (zero JSON).
+    store_strings(ctx, scene, &names_key(asset_id), &names)?;
+    store_placements(ctx, scene, &base_key(asset_id), &bases)?;
+    store_placements(ctx, scene, &pose_key(asset_id), &[UNPLACED])?;
     let total = scene_asset_meta_count(ctx).max(u64::from(asset_id) + 1);
     set_asset_count(ctx, total)?;
     Ok(())
@@ -1310,6 +1379,8 @@ fn legacy_import_asset(ctx: &mut EngineCtx<'_>, path: &str, kind: Option<u32>) -
             .engine
             .set_vec(object, "rotation_euler", &obj.transform.rotation))?;
         dom(ctx.engine.set_vec(object, "scale", &obj.transform.scale))?;
+        let id = ctx.intern_object(object);
+        super::mesh_ops::shading(ctx, id, crate::model::AUTO)?;
     }
 
     store_imported_asset_meta(ctx, asset_id, &resolved)?;
@@ -1354,12 +1425,8 @@ pub(crate) fn asset_part(ctx: &mut EngineCtx<'_>, asset_id: u32, name: &str) -> 
         return Ok(id);
     }
     let scene = dom(ctx.engine.active_scene())?;
-    let mut index = None;
-    if let Ok(value) = ctx.engine.idprop_get(scene, &names_key(asset_id))
-        && let Some(list) = value.as_array()
-    {
-        index = list.iter().position(|v| v.as_str() == Some(name));
-    }
+    let names = read_strings(ctx, scene, &names_key(asset_id))?;
+    let index = names.iter().position(|entry| entry == name);
     let candidates = match index {
         Some(i) => vec![format!("Asset.{asset_id}.Mesh.{i}")],
         None => vec![name.to_owned(), format!("Asset.{asset_id}.Mesh.{name}")],
@@ -1391,31 +1458,11 @@ fn mat4_from_trs(loc: [f32; 3], rot: [f32; 3], scale: [f32; 3]) -> Mat4 {
 
 fn apply_asset_placement(ctx: &mut EngineCtx<'_>, asset_id: u32) -> Result {
     let scene = dom(ctx.engine.active_scene())?;
-    let pose = ctx
-        .engine
-        .idprop_get(scene, &pose_key(asset_id))
-        .unwrap_or_else(|_| json!([[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0]]));
-    let Some(parts) = pose.as_array().filter(|a| a.len() == 3) else {
-        return Ok(());
-    };
-    let loc = vec3_from_json(&parts[0], [0.0; 3]);
-    let rot = vec3_from_json(&parts[1], [0.0; 3]);
-    let scale = vec3_from_json(&parts[2], [1.0; 3]);
+    let pose = read_placements(ctx, scene, &pose_key(asset_id));
+    let [loc, rot, scale] = pose.first().copied().unwrap_or(UNPLACED);
     let placement = mat4_from_trs(loc, rot, scale);
-    let bases = ctx
-        .engine
-        .idprop_get(scene, &base_key(asset_id))
-        .unwrap_or_else(|_| json!([]));
-    let Some(bases) = bases.as_array() else {
-        return Ok(());
-    };
-    for (i, base) in bases.iter().enumerate() {
-        let Some(parts) = base.as_array().filter(|a| a.len() == 3) else {
-            continue;
-        };
-        let base_loc = vec3_from_json(&parts[0], [0.0; 3]);
-        let base_rot = vec3_from_json(&parts[1], [0.0; 3]);
-        let base_scale = vec3_from_json(&parts[2], [1.0; 3]);
+    let bases = read_placements(ctx, scene, &base_key(asset_id));
+    for (i, [base_loc, base_rot, base_scale]) in bases.into_iter().enumerate() {
         let combined = placement * mat4_from_trs(base_loc, base_rot, base_scale);
         let (scale, rotation, translation) = combined.to_scale_rotation_translation();
         let (z, y, x) = rotation.to_euler(EulerRot::ZYX);
@@ -1450,19 +1497,11 @@ pub(crate) fn asset_pose(
                 return Err(invalid("invalid pose channel or scale"));
             }
             let scene = dom(ctx.engine.active_scene())?;
-            let mut pose = ctx
-                .engine
-                .idprop_get(scene, &pose_key(asset_id))
-                .unwrap_or_else(|_| json!([[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0]]));
-            if let Some(parts) = pose.as_array_mut().filter(|a| a.len() == 3) {
-                parts[channel as usize] = json!(v);
-            } else {
-                pose = json!([[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0]]);
-                if let Some(parts) = pose.as_array_mut() {
-                    parts[channel as usize] = json!(v);
-                }
-            }
-            dom(ctx.engine.idprop_set(scene, &pose_key(asset_id), pose))?;
+            let key = pose_key(asset_id);
+            let pose = read_placements(ctx, scene, &key);
+            let mut pose = pose.first().copied().unwrap_or(UNPLACED);
+            pose[channel as usize] = v;
+            store_placements(ctx, scene, &key, &[pose])?;
             apply_asset_placement(ctx, asset_id)?;
         }
         3 => {

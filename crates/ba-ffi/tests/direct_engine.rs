@@ -5933,3 +5933,116 @@ fn a_mesh_is_read_as_it_is_and_as_its_modifiers_leave_it() {
         assert_eq!(smooth.sizes.uvs, smooth.sizes.corners);
     });
 }
+
+/// A red cube at x = -2 and a turned blue one at x = 3, as files bring them.
+fn two_cubes(dir: &std::path::Path, name: &str) -> CString {
+    let path = CString::new(dir.join(name).to_str().unwrap()).unwrap();
+    let mut engine = NativeEngine::new().unwrap();
+    for (name, x, turn) in [("Left", -2.0, 0.0), ("Right", 3.0, 0.5)] {
+        let object = create_mesh_object(&mut engine, name, &cube_geometry());
+        let material = engine.create(Kind::Material, name).unwrap();
+        engine.append_material(object, material).unwrap();
+        engine.set_vec(object, "location", &[x, 0.0, 0.0]).unwrap();
+        engine
+            .set_vec(object, "rotation_euler", &[0.0, 0.0, turn])
+            .unwrap();
+    }
+    engine.flush_deferred().unwrap();
+    if name.ends_with(".blend") {
+        std::fs::write(dir.join(name), engine.exact_save()).unwrap();
+        return path;
+    }
+    ba_ffi::with_engine_scene(&mut engine, |scene| {
+        ok(
+            unsafe { ba_scene_export_asset(scene, 1, path.as_ptr()) },
+            "export",
+        );
+    });
+    path
+}
+
+/// Files of every kind come into a live scene, with their parts by name, can be placed, and
+/// are still known after saving and opening.
+#[test]
+fn assets_are_imported_into_a_live_scene() {
+    let dir = tempfile::tempdir().unwrap();
+    // Whether the parts of a file go by its own names.
+    for (ext, apart) in [
+        ("glb", true),
+        ("blend", true),
+        ("obj", true),
+        ("fbx", false),
+        ("usda", false),
+        ("ply", false),
+        ("stl", false),
+    ] {
+        let path = two_cubes(dir.path(), &format!("two.{ext}"));
+        let mut engine = NativeEngine::new().unwrap();
+        let mut asset = u32::MAX;
+        on_scene(&mut engine, &mut EngineOverlay::default(), |scene| unsafe {
+            match ext {
+                "glb" => ok(ba_scene_import(scene, path.as_ptr(), 1, &mut asset), ext),
+                "blend" => ok(ba_scene_import(scene, path.as_ptr(), 0, &mut asset), ext),
+                _ => ok(ba_scene_import_asset(scene, path.as_ptr(), &mut asset), ext),
+            }
+            ok(
+                ba_scene_asset_pose(scene, asset, 0, c"".as_ptr(), 10.0, 0.0, 0.0),
+                "place",
+            );
+        });
+        // The edges of a cube stay sharp.
+        if ext == "blend" {
+            let object = engine.find(Kind::Object, "Asset.0.Mesh.0").unwrap();
+            let mesh = engine.ptr(object, "data").unwrap().unwrap();
+            assert_eq!(engine.mesh_geometry(mesh).unwrap().sharp_edge, [true; 12]);
+        }
+        let mut opened = NativeEngine::from_bytes(engine.exact_save()).unwrap();
+        for engine in [&mut engine, &mut opened] {
+            let objects: Vec<String> = (engine.items(Kind::Object).into_iter())
+                .map(|object| {
+                    engine
+                        .get_json(object, "name")
+                        .unwrap()
+                        .as_str()
+                        .unwrap()
+                        .to_owned()
+                })
+                .filter(|name| name.starts_with("Asset."))
+                .collect();
+            on_scene(engine, &mut EngineOverlay::default(), |scene| {
+                let extent = |id: u32| {
+                    let mut bounds = BaBounds::default();
+                    ok(
+                        unsafe { ba_object_bounds(scene, id, 1, &mut bounds) },
+                        "bounds",
+                    );
+                    (bounds.min[0], bounds.max[0])
+                };
+                let part = |name: &std::ffi::CStr| {
+                    let mut part = 0u32;
+                    ok(
+                        unsafe { ba_scene_part(scene, asset, name.as_ptr(), &mut part) },
+                        ext,
+                    );
+                    extent(part)
+                };
+                let near = |(a, b): (f32, f32), (c, d): (f32, f32)| {
+                    assert!(
+                        (a - c).abs() < 1e-3 && (b - d).abs() < 1e-3,
+                        "{ext}: {a} {b}, not {c} {d}"
+                    );
+                };
+                // Half the width of the cube turned by half a radian.
+                let half = 0.5f32.cos() + 0.5f32.sin();
+                if apart {
+                    near(part(c"Left"), (7.0, 9.0));
+                    near(part(c"Right"), (13.0 - half, 13.0 + half));
+                }
+                let all = (objects.iter().map(|name| extent(find_id(scene, name))))
+                    .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
+                    .unwrap();
+                near(all, (7.0, 13.0 + half));
+            });
+        }
+    }
+}
