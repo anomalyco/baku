@@ -384,65 +384,73 @@ fn discover_blood_ext_packages() -> Vec<ba_ext::native_v2::BloodPackageSpec> {
     pkgs
 }
 
-fn copy_blood_pkg_files(src: &Path, dst: &Path, hasher: &mut blake3::Hasher) -> Result<()> {
-    fs::create_dir_all(dst)?;
-    let mut entries: Vec<PathBuf> = fs::read_dir(src)?
-        .filter_map(|e| e.ok().map(|x| x.path()))
-        .collect();
-    entries.sort();
-    for path in entries {
-        let Some(name) = path.file_name() else {
-            continue;
-        };
-        let name_str = name.to_string_lossy();
-        if name_str.starts_with('.') {
-            continue;
-        }
-        if path.is_dir() {
-            copy_blood_pkg_files(&path, &dst.join(name), hasher)?;
-        } else if path.is_file() {
-            let bytes = fs::read(&path)?;
-            hasher.update(name_str.as_bytes());
-            hasher.update(b"\0");
-            hasher.update(&bytes);
-            hasher.update(b"\0");
-            fs::write(dst.join(name), &bytes)?;
-        }
-    }
-    Ok(())
+/// An extension's Blood package: every file by its path in the package.
+struct BloodPackage {
+    name: String,
+    files: Vec<(String, Vec<u8>)>,
 }
 
-fn hash_blood_pkg_dir(src: &Path, hasher: &mut blake3::Hasher) {
-    let Ok(rd) = fs::read_dir(src) else {
-        return;
+/// Read once, so that what is staged is what was hashed.
+fn read_blood_package(name: &str, dir: &Path) -> Result<BloodPackage> {
+    fn walk(root: &Path, dir: &Path, files: &mut Vec<(String, Vec<u8>)>) -> Result<()> {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if entry.file_name().to_string_lossy().starts_with('.') {
+                continue;
+            }
+            if path.is_dir() {
+                walk(root, &path, files)?;
+            } else if path.is_file() {
+                let parts: Vec<_> = (path.strip_prefix(root)?.components())
+                    .map(|part| part.as_os_str().to_string_lossy().into_owned())
+                    .collect();
+                files.push((parts.join("/"), fs::read(&path)?));
+            }
+        }
+        Ok(())
+    }
+    let mut files = Vec::new();
+    walk(dir, dir, &mut files)
+        .with_context(|| format!("reading Blood package '{name}' in '{}'", dir.display()))?;
+    files.sort();
+    Ok(BloodPackage {
+        name: name.to_owned(),
+        files,
+    })
+}
+
+/// What a script is compiled against: this build's SDK and the extension packages.
+fn combined_hash(sdk_hex: &str, packages: &[BloodPackage]) -> String {
+    let mut h = blake3::Hasher::new();
+    let mut part = |bytes: &[u8]| {
+        h.update(&(bytes.len() as u64).to_le_bytes());
+        h.update(bytes);
     };
-    let mut entries: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|x| x.path())).collect();
-    entries.sort();
-    for path in entries {
-        let Some(name) = path.file_name() else {
-            continue;
-        };
-        let name_str = name.to_string_lossy();
-        if name_str.starts_with('.') {
-            continue;
-        }
-        if path.is_dir() {
-            hash_blood_pkg_dir(&path, hasher);
-        } else if path.is_file()
-            && let Ok(bytes) = fs::read(&path)
-        {
-            hasher.update(name_str.as_bytes());
-            hasher.update(b"\0");
-            hasher.update(&bytes);
-            hasher.update(b"\0");
+    part(sdk_hex.as_bytes());
+    for package in packages {
+        part(b"ext");
+        part(package.name.as_bytes());
+        for (path, bytes) in &package.files {
+            part(path.as_bytes());
+            part(bytes);
         }
     }
+    h.finalize().to_hex().to_string()
 }
 
+/// The folder a build compiles in. Builds that share a runtime folder bring different SDK
+/// files, so each SDK has its own.
+fn workspace_dir(cache_dir: &Path, sdk_hex: &str) -> PathBuf {
+    cache_dir.join(format!("workspace-{}", &sdk_hex[..16]))
+}
+
+/// Make the workspace hold exactly this SDK and these packages. Only the compiler's own
+/// store stays.
 fn ensure_workspace_staged(
     ws_dir: &Path,
     combined_sdk_hex: &str,
-    ext_pkgs: &[ba_ext::native_v2::BloodPackageSpec],
+    packages: &[BloodPackage],
 ) -> Result<()> {
     let stamp_file = ws_dir.join(".sdk-hash");
     if fs::read_to_string(&stamp_file).ok().as_deref() == Some(combined_sdk_hex)
@@ -450,6 +458,22 @@ fn ensure_workspace_staged(
         && ws_dir.join("ba_script/package.blood").is_file()
     {
         return Ok(());
+    }
+    fs::create_dir_all(ws_dir)?;
+    // The stamp goes first: a staging that is cut short must not pass for a finished one.
+    if stamp_file.exists() {
+        fs::remove_file(&stamp_file)?;
+    }
+    for entry in fs::read_dir(ws_dir)? {
+        let entry = entry?;
+        if entry.file_name() == ".blood" {
+            continue;
+        }
+        if entry.file_type()?.is_dir() {
+            fs::remove_dir_all(entry.path())?;
+        } else {
+            fs::remove_file(entry.path())?;
+        }
     }
     let baku_dir = ws_dir.join("baku");
     let inc_dir = baku_dir.join("include");
@@ -459,17 +483,18 @@ fn ensure_workspace_staged(
 
     let mut members = vec![r#""baku""#.to_owned(), r#""ba_script""#.to_owned()];
     let mut deps = vec![r#"Dep { name: "baku", allow_ffi: true }"#.to_owned()];
-    let mut dummy_hasher = blake3::Hasher::new();
-    for pkg in ext_pkgs {
-        let dst = ws_dir.join(&pkg.package_name);
-        if dst.exists() {
-            let _ = fs::remove_dir_all(&dst);
+    for package in packages {
+        for (path, bytes) in &package.files {
+            let dst = ws_dir.join(&package.name).join(path);
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(dst, bytes)?;
         }
-        copy_blood_pkg_files(&pkg.package_dir, &dst, &mut dummy_hasher)?;
-        members.push(format!(r#""{}""#, pkg.package_name));
+        members.push(format!(r#""{}""#, package.name));
         deps.push(format!(
             r#"Dep {{ name: "{}", allow_ffi: true }}"#,
-            pkg.package_name
+            package.name
         ));
     }
     let ws_manifest = format!("Workspace {{ members: [{}] }}\n", members.join(", "));
@@ -842,17 +867,12 @@ fn compile_or_cached_with_bin_and_modules(
     }
 
     let base_sdk_hex = sdk_hash_hex();
-    let ext_pkgs = discover_blood_ext_packages();
-    let ext_pkg_names: Vec<String> = ext_pkgs.iter().map(|p| p.package_name.clone()).collect();
-    let mut sdk_hasher = blake3::Hasher::new();
-    sdk_hasher.update(base_sdk_hex.as_bytes());
-    for pkg in &ext_pkgs {
-        sdk_hasher.update(b"\0ext:");
-        sdk_hasher.update(pkg.package_name.as_bytes());
-        sdk_hasher.update(b"\0");
-        hash_blood_pkg_dir(&pkg.package_dir, &mut sdk_hasher);
-    }
-    let combined_sdk_hex = sdk_hasher.finalize().to_hex().to_string();
+    let ext_pkgs = discover_blood_ext_packages()
+        .iter()
+        .map(|pkg| read_blood_package(&pkg.package_name, &pkg.package_dir))
+        .collect::<Result<Vec<_>>>()?;
+    let ext_pkg_names: Vec<String> = ext_pkgs.iter().map(|p| p.name.clone()).collect();
+    let combined_sdk_hex = combined_hash(base_sdk_hex, &ext_pkgs);
 
     let (prepared_source, entry_source, prepared_modules, artifact_hash) =
         prepare_and_hash_artifact(
@@ -895,7 +915,7 @@ fn compile_or_cached_with_bin_and_modules(
         });
     }
 
-    let ws_dir = cache_dir.join("workspace");
+    let ws_dir = workspace_dir(&cache_dir, base_sdk_hex);
     ensure_workspace_staged(&ws_dir, &combined_sdk_hex, &ext_pkgs)?;
     let script_dir = ws_dir.join("ba_script");
     clean_script_dir(&script_dir)?;
@@ -1058,13 +1078,91 @@ mod tests {
         );
         // Workspace must never be staged when version check fails.
         assert!(
-            !runtime
-                .path()
-                .join(ba_commands::handlers::blood::BLOOD_CACHE_SUBDIR)
-                .join("workspace")
-                .exists(),
+            !workspace_dir(
+                &runtime
+                    .path()
+                    .join(ba_commands::handlers::blood::BLOOD_CACHE_SUBDIR),
+                sdk_hash_hex()
+            )
+            .exists(),
             "workspace should not be staged on version mismatch"
         );
+    }
+
+    fn files_in(dir: &Path) -> Vec<String> {
+        let package = read_blood_package("all", dir).unwrap();
+        package.files.into_iter().map(|(path, _)| path).collect()
+    }
+
+    /// Another build that shares the runtime folder may bring SDK files this one does not
+    /// know. They must not get into its compilation, nor its files into theirs.
+    #[test]
+    fn builds_that_share_a_runtime_folder_do_not_share_a_workspace() {
+        let cache = tempfile::tempdir().unwrap();
+        let other = "f".repeat(64);
+        assert_ne!(
+            workspace_dir(cache.path(), sdk_hash_hex()),
+            workspace_dir(cache.path(), &other)
+        );
+        if discover_blood().is_err() {
+            return;
+        }
+        let cache = cache
+            .path()
+            .join(ba_commands::handlers::blood::BLOOD_CACHE_SUBDIR);
+        // A second home for something `objects.blood` declares, where builds up to now
+        // staged and where another build stages now.
+        let declared = "namespace baku\npub struct MeshCounts { pub verts: u64 }\n";
+        let foreign = [cache.join("workspace"), workspace_dir(&cache, &other)];
+        for dir in &foreign {
+            fs::create_dir_all(dir.join("baku")).unwrap();
+            fs::write(dir.join("baku/newer.blood"), declared).unwrap();
+        }
+        let source = "use baku\npub fn run(s: baku.Scene) needs { baku.Baku } \
+                      fails { baku.BaError } {\n    s.lint()?\n}\n";
+        compile_or_cached(cache.parent().unwrap(), source, "scene.blood").unwrap();
+        for dir in &foreign {
+            assert_eq!(files_in(dir), ["baku/newer.blood"]);
+        }
+    }
+
+    #[test]
+    fn a_workspace_holds_exactly_what_its_stamp_says() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let ws = dir.path().join("ws");
+        fs::create_dir_all(source.join("deep")).unwrap();
+        fs::write(source.join("a.blood"), "namespace pack\n").unwrap();
+        fs::write(source.join("deep/b.blood"), "namespace pack\n").unwrap();
+        fs::write(source.join(".hidden"), "").unwrap();
+        let stage = || {
+            let packages = [read_blood_package("pack", &source).unwrap()];
+            let hash = combined_hash(sdk_hash_hex(), &packages);
+            ensure_workspace_staged(&ws, &hash, &packages).unwrap();
+            hash
+        };
+        let first = stage();
+        assert_eq!(files_in(&ws.join("pack")), ["a.blood", "deep/b.blood"]);
+        let sdk = files_in(&ws.join("baku"));
+        assert!(sdk.contains(&"objects.blood".to_owned()) && sdk.contains(&"include/baku.h".to_owned()));
+
+        // Moving a file changes what is compiled, so it changes the hash.
+        fs::rename(source.join("deep/b.blood"), source.join("b.blood")).unwrap();
+        let second = stage();
+        assert_ne!(first, second);
+        assert_eq!(files_in(&ws.join("pack")), ["a.blood", "b.blood"]);
+
+        // What is left of a staging that was cut short, or of a package that is gone, does
+        // not survive the next one. The compiler's store does.
+        fs::remove_file(ws.join(".sdk-hash")).unwrap();
+        fs::write(ws.join("baku/stray.blood"), "").unwrap();
+        fs::create_dir_all(ws.join("gone")).unwrap();
+        fs::create_dir_all(ws.join(".blood")).unwrap();
+        fs::write(ws.join(".blood/store"), "kept").unwrap();
+        assert_eq!(stage(), second);
+        assert_eq!(files_in(&ws.join("baku")), sdk);
+        assert!(!ws.join("gone").exists());
+        assert!(ws.join(".blood/store").is_file());
     }
 
     #[test]
