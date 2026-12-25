@@ -128,6 +128,11 @@ struct Stream final : OutputDriver {
     if (denoise)
       check_denoise(scene, settings.width, settings.height,
                     scene.integrator->get_denoise_use_gpu());
+    // A job without denoising leaves its passes noisy for good. This one may want the
+    // denoised picture, and would read it from a pass that holds none.
+    for (Pass *pass : scene.passes)
+      if (pass->get_name() == "Combined")
+        pass->set_mode(PassMode::DENOISED);
     scene.integrator->set_use_denoise(denoise);
     scene.integrator->set_denoise_start_sample(request.denoise_start);
     params.samples = settings.samples;

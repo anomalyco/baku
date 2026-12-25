@@ -725,4 +725,42 @@ mod tests {
         assert_eq!(explicit.as_deref(), Some("some/worker"));
         assert_eq!(resolve(explicit).unwrap(), Path::new("some/worker"));
     }
+
+    /// The process that renders stays from one picture to the next. One with denoising
+    /// after one without used to come back black.
+    #[test]
+    fn a_denoised_picture_follows_a_noisy_one() -> Result<()> {
+        // As elsewhere: without a worker there is nothing to render with.
+        if std::env::var_os("BA_CYCLES_WORKER").is_none() {
+            return Ok(());
+        }
+        let mut engine = ba_core::dom::NativeEngine::new().map_err(crate::engine::shim_err)?;
+        let view = crate::BaCamera {
+            eye: [0.0, -7.0, 2.4],
+            target: [0.0, 0.0, 1.0],
+            lens_mm: 40.0,
+            focus_m: 0.0,
+            fstop: 0.0,
+            shutter: 0.0,
+            shutter_open: 0.0,
+            shutter_close: 0.0,
+            continuous: 0,
+        };
+        let (snapshot, _) = crate::with_engine_scene(&mut engine, |scene| {
+            let shot = unsafe { crate::ba_scene_shot(scene, 0, c"View".as_ptr(), &view) };
+            assert_eq!(shot, BaStatus::Ok);
+            assert_eq!(crate::ba_scene_sky(scene, 0.4, 0.4, 0.45), BaStatus::Ok);
+            crate::engine::with_engine(scene, |ctx| ctx.snapshot_for_render(Some(0)))
+        });
+        let snapshot = snapshot?;
+        let mut warm = WarmCycles::new();
+        let mut means = Vec::new();
+        for denoise in [false, true, false, true] {
+            let frame = warm.render(snapshot.clone(), 48, 32, 4, "CPU", denoise)?;
+            let sum: u64 = frame.rgba8.iter().map(|&v| u64::from(v)).sum();
+            means.push(sum / frame.rgba8.len() as u64);
+        }
+        assert!(means[0] > 100 && means.iter().all(|mean| mean.abs_diff(means[0]) < 3), "{means:?}");
+        Ok(())
+    }
 }
