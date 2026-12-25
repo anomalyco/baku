@@ -852,8 +852,8 @@ fn sample_bodies(
 }
 
 /// XYZ angles of a rotation, of all that mean the same those closest to `last`.
-fn nearest_euler(rotation: Quat, last: Vec3) -> Vec3 {
-    let (z, y, x) = rotation.to_euler(EulerRot::ZYX);
+fn nearest_euler(rotation: glam::Quat, last: Vec3) -> Vec3 {
+    let (z, y, x) = rotation.to_euler(glam::EulerRot::ZYX);
     let pi = std::f32::consts::PI;
     [Vec3::new(x, y, z), Vec3::new(x + pi, pi - y, z + pi)]
         .map(|e| e - ((e - last) / (2. * pi)).round() * 2. * pi)
