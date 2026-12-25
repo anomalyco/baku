@@ -1306,7 +1306,24 @@ fn legacy_import_asset(ctx: &mut EngineCtx<'_>, path: &str, kind: Option<u32>) -
         }
     };
     let mut material_handles = Vec::with_capacity(import.materials.len());
-    for (i, shader) in import.materials.into_iter().enumerate() {
+    if !import.originals.is_empty() {
+        let bytes = std::fs::read(&resolved).map_err(io_err)?;
+        let source = ba_blend::Blend::parse(&bytes).map_err(engine_err)?;
+        let path = resolved.to_string_lossy();
+        let mode = ba_blend::linker::Mode::Append;
+        material_handles = dom(ctx.engine.load_ids(&source, &path, &import.originals, mode))?;
+        for (i, &material) in material_handles.iter().enumerate() {
+            let name = json!(format!("Asset.{asset_id}.Mat.{i}"));
+            dom(ctx.engine.set_json(material, "name", name))?;
+        }
+    }
+    let mut images = super::shader_ops::GraphImages {
+        name: format!("Asset.{asset_id}.Image"),
+        files: &import.graph.assets,
+        made: std::collections::HashMap::new(),
+    };
+    let taken = material_handles.len();
+    for (i, shader) in import.materials.into_iter().enumerate().skip(taken) {
         let name = format!("Asset.{asset_id}.Mat.{i}");
         let material = crate::film::BaMaterial {
             rgb: [
@@ -1328,6 +1345,11 @@ fn legacy_import_asset(ctx: &mut EngineCtx<'_>, path: &str, kind: Option<u32>) -
         };
         let id = super::shader_ops::create_material(ctx, &name, &material)?;
         let handle = ctx.resolve_material(id)?;
+        if let Some(graph) = import.graph.materials.get(&crate::scene::id(5, i))
+            && graph.nodes.values().any(|node| node.ty == "image_texture")
+        {
+            super::shader_ops::install_textured_graph(ctx.engine, handle, graph, &mut images)?;
+        }
         material_handles.push(handle);
     }
 

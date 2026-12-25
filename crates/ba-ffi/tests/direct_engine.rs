@@ -6046,3 +6046,128 @@ fn assets_are_imported_into_a_live_scene() {
         }
     }
 }
+
+/// A GLB with one triangle whose colour, normal, roughness and metal come from images.
+fn textured_glb(path: &std::path::Path, colour: &[u8], data: &[u8]) {
+    let mut bin: Vec<u8> = Vec::new();
+    let floats = |values: &[f32]| {
+        values
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>()
+    };
+    let mut views = Vec::new();
+    for part in [
+        floats(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
+        floats(&[0.0, 0.0, 1.0, 0.0, 0.0, 1.0]),
+        colour.to_vec(),
+        data.to_vec(),
+    ] {
+        views.push(
+            serde_json::json!({"buffer": 0, "byteOffset": bin.len(), "byteLength": part.len()}),
+        );
+        bin.extend(part);
+        bin.resize(bin.len().next_multiple_of(4), 0);
+    }
+    let json = serde_json::json!({
+        "asset": {"version": "2.0"}, "scene": 0,
+        "scenes": [{"nodes": [0]}],
+        "nodes": [{"mesh": 0, "name": "Sign"}],
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0, "TEXCOORD_0": 1}, "material": 0}]}],
+        "materials": [{
+            "pbrMetallicRoughness": {
+                "baseColorTexture": {"index": 0},
+                "metallicRoughnessTexture": {"index": 1},
+            },
+            "normalTexture": {"index": 1},
+        }],
+        "textures": [{"source": 0}, {"source": 1}],
+        "images": [
+            {"bufferView": 2, "mimeType": "image/png"},
+            {"bufferView": 3, "mimeType": "image/png"},
+        ],
+        "accessors": [
+            {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3",
+             "min": [0.0, 0.0, 0.0], "max": [1.0, 1.0, 0.0]},
+            {"bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC2"},
+        ],
+        "bufferViews": views,
+        "buffers": [{"byteLength": bin.len()}],
+    });
+    let mut json = json.to_string().into_bytes();
+    json.resize(json.len().next_multiple_of(4), b' ');
+    let mut file = b"glTF".to_vec();
+    let total = 12 + 8 + json.len() + 8 + bin.len();
+    for word in [2, total as u32, json.len() as u32] {
+        file.extend(word.to_le_bytes());
+    }
+    file.extend(b"JSON");
+    file.extend(json);
+    file.extend((bin.len() as u32).to_le_bytes());
+    file.extend(b"BIN\0");
+    file.extend(bin);
+    std::fs::write(path, file).unwrap();
+}
+
+/// Imported materials bring their images, and a `.blend` its materials as they are.
+#[test]
+fn imported_materials_keep_their_images() {
+    let dir = tempfile::tempdir().unwrap();
+    let png = |rgb: [u8; 3]| {
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::RgbImage::from_pixel(4, 4, image::Rgb(rgb))
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .unwrap();
+        bytes.into_inner()
+    };
+    let (colour, data) = (png([200, 40, 20]), png([128, 128, 255]));
+    textured_glb(&dir.path().join("sign.glb"), &colour, &data);
+
+    let import = |file: &str, kind: u32| {
+        let path = CString::new(dir.path().join(file).to_str().unwrap()).unwrap();
+        let mut engine = NativeEngine::new().unwrap();
+        on_scene(&mut engine, &mut EngineOverlay::default(), |scene| {
+            let mut asset = 0u32;
+            ok(
+                unsafe { ba_scene_import(scene, path.as_ptr(), kind, &mut asset) },
+                file,
+            );
+        });
+        engine
+    };
+    // The nodes of a material, and its images with what they are read as.
+    let look = |engine: &NativeEngine| {
+        let object = engine.find(Kind::Object, "Asset.0.Mesh.0").unwrap();
+        let material = engine.material_slots(object).unwrap()[0].unwrap();
+        let tree = engine.node_tree(material).unwrap().unwrap();
+        let mut nodes: Vec<String> = (engine.nodes(tree).unwrap().into_iter())
+            .map(|node| engine.value(node).unwrap().string("idname").to_owned())
+            .collect();
+        nodes.sort();
+        let mut images: Vec<_> = (engine.items(Kind::Image).into_iter())
+            .map(|image| {
+                let space = engine.get_json(image, "colorspace_settings.name").unwrap();
+                let bytes = engine.image_packed_bytes(image).unwrap().unwrap();
+                (space.as_str().unwrap().to_owned(), bytes)
+            })
+            .collect();
+        images.sort();
+        (nodes, images)
+    };
+    let glb = import("sign.glb", 1);
+    let (nodes, images) = look(&glb);
+    let count = |name: &str| nodes.iter().filter(|node| *node == name).count();
+    assert_eq!(
+        (count("ShaderNodeTexImage"), count("ShaderNodeNormalMap")),
+        (4, 1),
+        "{nodes:?}"
+    );
+    // One image for all that read the same file the same way.
+    assert_eq!(
+        images,
+        [("Non-Color".to_owned(), data), ("sRGB".to_owned(), colour)]
+    );
+
+    std::fs::write(dir.path().join("sign.blend"), glb.exact_save()).unwrap();
+    assert_eq!(look(&import("sign.blend", 0)), (nodes, images));
+}

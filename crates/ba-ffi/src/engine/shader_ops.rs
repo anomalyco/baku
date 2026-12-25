@@ -5428,11 +5428,69 @@ fn install_graph_volume(
     connect_sockets(engine, tree, volume, from, output, to, true)
 }
 
+/// The image files that a material graph names by hash, and the images made of them.
+pub(crate) struct GraphImages<'a> {
+    pub name: String,
+    pub files: &'a ba_scene_graph::AssetIndex,
+    pub made: HashMap<(ba_scene_graph::H, String), Handle>,
+}
+
+impl GraphImages<'_> {
+    /// Give an image node its image.
+    fn bind(
+        &mut self,
+        engine: &mut NativeEngine,
+        node: Handle,
+        params: &std::collections::BTreeMap<&'static str, GraphValue>,
+    ) -> Result {
+        let Some(GraphValue::Asset(hash)) = params.get("filename") else {
+            return Err(invalid("an image node names no image"));
+        };
+        let space = match params.get("colorspace") {
+            Some(GraphValue::Str(space)) => space.clone(),
+            _ => "sRGB".to_owned(),
+        };
+        let key = (*hash, space);
+        let image = match self.made.get(&key) {
+            Some(&image) => image,
+            None => {
+                let file = (self.files.0)
+                    .get(&hash[..16])
+                    .ok_or_else(|| invalid("an image is missing"))?;
+                let name = format!("{}.{}", self.name, self.made.len());
+                let image = store_image_for_node(engine, &name, "", file, &key.1)?;
+                self.made.insert(key, image);
+                image
+            }
+        };
+        engine.set_ptr(node, "id", Some(image)).map_err(shim_err)
+    }
+}
+
 pub(crate) fn install_material_graph(
     engine: &mut NativeEngine,
     mat_h: Handle,
     graph: &ba_scene_graph::MaterialGraph,
     meta: Option<&crate::optics::OpticsMatMeta>,
+) -> Result {
+    install_graph(engine, mat_h, graph, meta, None)
+}
+
+pub(crate) fn install_textured_graph(
+    engine: &mut NativeEngine,
+    mat_h: Handle,
+    graph: &ba_scene_graph::MaterialGraph,
+    images: &mut GraphImages<'_>,
+) -> Result {
+    install_graph(engine, mat_h, graph, None, Some(images))
+}
+
+fn install_graph(
+    engine: &mut NativeEngine,
+    mat_h: Handle,
+    graph: &ba_scene_graph::MaterialGraph,
+    meta: Option<&crate::optics::OpticsMatMeta>,
+    mut images: Option<&mut GraphImages<'_>>,
 ) -> Result {
     if engine.kind(mat_h).map_err(shim_err)? != Kind::Material {
         return Err(invalid("expected a material"));
@@ -5480,7 +5538,15 @@ pub(crate) fn install_material_graph(
         if idname == "ShaderNodeMix" {
             set_node_property(engine, handle, "data_type", json!("RGBA"))?;
         }
+        let image = images.as_mut().filter(|_| node.ty == "image_texture");
+        let textured = image.is_some();
+        if let Some(images) = image {
+            images.bind(engine, handle, &node.params)?;
+        }
         for (&key, value) in &node.params {
+            if textured && matches!(key, "filename" | "colorspace" | "alpha_type") {
+                continue;
+            }
             if idname == "ShaderNodeValToRGB" && key == "color_ramp" {
                 continue;
             }
