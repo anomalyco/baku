@@ -190,11 +190,12 @@ impl Decoder {
             ensure!(p.kind == codec.kind && p.id == codec.id, "unexpected codec");
             match kind {
                 Kind::Picture(v) => {
-                    let tags = if v.hdr { [9, 16, 9] } else { [1, 1, 1] };
+                    let signal = [p.primaries, p.transfer, p.space];
                     ensure!(
                         [p.w as u32, p.h as u32] == v.size
                             && p.format == kind.format(av)
-                            && [p.primaries, p.transfer, p.space] == tags
+                            // Masters built before the sRGB tag say BT.709.
+                            && (signal == tags(v.hdr) || !v.hdr && signal == [1, 1, 1])
                             && p.range == 1
                             && stream.clock == [1, v.rate.num as i32],
                         "wrong video signal, dimensions or clock"
@@ -574,7 +575,7 @@ fn movie_frames(
             let size = size.map(|n| n as u32);
             let data = planes.each_ref().map(Vec::as_slice);
             let full = f.range == 2 || f.format == jpeg;
-            let rgb = if hdr || (f.space == 1 && !full && f.transfer != 13) {
+            let rgb = if hdr {
                 color::to_rgb(size, data, hdr)?
             } else {
                 sdr_rgb(size, data, full, f.space == 1)
@@ -618,8 +619,9 @@ fn movie_frames(
     Ok(count)
 }
 
-// Ordinary camera/graphics sources can use JPEG range or a 601 matrix.
-// Treat untagged YUV as the conventional 601 conversion to display RGB.
+// Take the codes as players show them. Ordinary camera/graphics sources can
+// use JPEG range or a 601 matrix. Treat untagged YUV as the conventional 601
+// conversion to display RGB.
 fn sdr_rgb([w, h]: [u32; 2], [y, u, v]: [&[u8]; 3], full: bool, bt709: bool) -> RgbImage {
     let (kr, kb) = if bt709 {
         (0.2126_f32, 0.0722)
@@ -712,7 +714,7 @@ mod tests {
     fn silent_mov_in_display_order() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("silent.mov");
-        silent_mov(&path)?;
+        silent_mov(&path, [2; 3])?;
         assert_eq!(probe_movie(&path)?, 7);
         let project = crate::Project::open(dir.path())?;
         project.init(crate::Timeline {
@@ -746,9 +748,41 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    #[ignore = "requires the bundled edit codec SDK"]
+    fn bt709_video_keeps_its_codes_in_and_out() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let [source, master] = ["camera.mov", "master.mp4"].map(|name| dir.path().join(name));
+        silent_mov(&source, [1, 1, 1])?;
+        let read = |path: &Path| -> Result<Vec<RgbImage>> {
+            let mut frames = Vec::new();
+            import_movie(path, |frame| {
+                frames.push(frame);
+                Ok(())
+            })?;
+            Ok(frames)
+        };
+        let frames = read(&source)?;
+        let codes: Vec<_> = frames.iter().map(|f| f[(48, 32)][0]).collect();
+        for (i, &code) in codes.iter().enumerate() {
+            let shown = (30. * i as f32 * 255. / 219.).round() as u8;
+            assert!(code.abs_diff(shown) <= 2, "{codes:?}");
+        }
+        let v = video(false);
+        let samples = v.rate.sample(7)?;
+        let sound = audio(&vec![0.; 2 * samples as usize])?;
+        let segment = picture(v, 7, |i| Ok(frames[i].clone()))?;
+        mux(&master, v, &[segment], &sound, samples)?;
+        for (frame, code) in read(&master)?.iter().zip(codes) {
+            let shown = frame[(48, 32)].0;
+            assert!(shown.iter().all(|c| c.abs_diff(code) <= 2), "{shown:?} {code}");
+        }
+        Ok(())
+    }
+
     // The production encoder and muxer deliberately forbid B-frames. Use
-    // x264 directly for an untagged, reordered, video-only QuickTime file.
-    fn silent_mov(path: &Path) -> Result<()> {
+    // x264 directly for a reordered, video-only QuickTime file.
+    fn silent_mov(path: &Path, signal: [i32; 3]) -> Result<()> {
         let av = sys::get()?;
         let path = filename(path)?;
         let kind = Kind::Picture(video(false));
@@ -770,7 +804,7 @@ mod tests {
             stream.clock = [1, 24];
             let p = stream.params.as_mut().context("video parameters")?;
             kind.configure(av, p)?;
-            [p.primaries, p.transfer, p.space] = [2; 3];
+            [p.primaries, p.transfer, p.space] = signal;
             let ctx = Owned::new((av.avcodec_alloc_context3)(codec), av.avcodec_free_context)?;
             av.check((av.avcodec_parameters_to_context)(ctx.0, p))?;
             let mut opts = Options::new(av);

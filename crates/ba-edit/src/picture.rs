@@ -277,9 +277,9 @@ impl<'a> Cut<'a> {
         }
         let id = key(
             if self.linear_base(s) {
-                "linear-gop:v1"
+                "linear-gop:v2"
             } else {
-                "closed-gop:v2"
+                "closed-gop:v3"
             },
             &(
                 codec::identity()?,

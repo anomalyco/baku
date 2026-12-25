@@ -44,6 +44,11 @@ pub fn identity() -> Result<&'static str> {
     Ok(&sys::get()?.identity)
 }
 
+/// Primaries, transfer and matrix (ITU-T H.273). SDR pictures carry sRGB codes.
+const fn tags(hdr: bool) -> [i32; 3] {
+    if hdr { [9, 16, 9] } else { [1, 13, 1] }
+}
+
 #[derive(Clone, Copy)]
 enum Kind {
     Picture(Video),
@@ -93,7 +98,7 @@ impl Kind {
                 p.rate = [v.rate.num.try_into()?, v.rate.den.try_into()?];
                 p.sar = [1, 1];
                 p.range = 1;
-                [p.primaries, p.transfer, p.space] = if v.hdr { [9, 16, 9] } else { [1, 1, 1] };
+                [p.primaries, p.transfer, p.space] = tags(v.hdr);
                 if v.hdr {
                     p.tag = u32::from_le_bytes(*b"hvc1");
                 }

@@ -559,3 +559,66 @@ fn warm_build_rejects_same_length_edits_with_restored_mtime() -> Result<()> {
     assert!(p.build(None).is_err());
     Ok(())
 }
+
+#[test]
+#[ignore = "requires the bundled FFmpeg SDK"]
+fn pictures_reach_the_master_as_they_are_and_fade_in_light() -> Result<()> {
+    let patches = [
+        [0; 3], [16; 3], [64; 3], [128; 3], [192; 3], [235; 3], [255; 3], [196, 140, 100],
+    ];
+    let next = [235, 60, 20];
+    let light = |c: u8| {
+        let c = f64::from(c) / 255.;
+        if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+    };
+    let code = |l: f64| {
+        let c = if l <= 0.003_130_8 { 12.92 * l } else { 1.055 * l.powf(1. / 2.4) - 0.055 };
+        (255. * c).round() as u8
+    };
+    // The plain path, then the linear compositor.
+    for grade in [json!({}), json!({"filter":"lanczos3"})] {
+        let dir = tempfile::tempdir()?;
+        let picture = RgbImage::from_fn(256, 64, |x, _| Rgb(patches[x as usize / 32]));
+        for i in 0..16 {
+            picture.save(dir.path().join(format!("f_{i:04}.png")))?;
+        }
+        let p = Project::open(dir.path())?.with_gpu(false);
+        p.init(serde_json::from_value(json!({
+            "schema":"baku.edit/1","rate":[24,1],"canvas":[256,64],"grade":grade,
+            "shots":{
+                "a":{"pick":"a","takes":{"a":{"available":[0,16],"source":{"kind":"png","images":"f_*.png"}}}},
+                "b":{"pick":"b","takes":{"b":{"available":[-4,16],"source":{"kind":"solid","rgb":next}}}}},
+            "clips":[{"id":"a","shot":"a","at":[0,10]},
+                {"id":"b","shot":"b","at":[10,20],"transition":{"kind":"dissolve","left":2,"right":3}}]
+        }))?)?;
+        let b = p.build(None)?;
+        let path = dir.path().join("masters").join(&b.generation).join("sdr.mp4");
+        let v = ba_edit::codec::Video {
+            rate: ba_edit::time::Rate::new(24, 1)?,
+            size: [256, 64],
+            hdr: false,
+            crf: 16,
+        };
+        let samples = usize::try_from(v.rate.sample(20)?)?;
+        ba_edit::codec::decode(&path, v, 20, samples, |i, planes| {
+            // Frames 8 to 12 are the fade; frame 10 is its middle.
+            let mix = [0., 0., 0., 0., 0., 0., 0., 0., 0., 0.25, 0.5, 0.75, 1.];
+            let t = mix.get(i as usize).copied().unwrap_or(1.);
+            for (n, patch) in patches.iter().enumerate() {
+                // Apply the matrix and nothing else, as players do.
+                let x = n * 32 + 16;
+                let y = (f64::from(planes[0][32 * 256 + x]) - 16.) / 219.;
+                let [cb, cr] = [1, 2].map(|c| (f64::from(planes[c][16 * 128 + x / 2]) - 128.) / 224.);
+                let got = [y + 1.5748 * cr, y - 0.187_324 * cb - 0.468_124 * cr, y + 1.8556 * cb]
+                    .map(|c| (255. * c).round().clamp(0., 255.) as u8);
+                for c in 0..3 {
+                    let want = code((1. - t) * light(patch[c]) + t * light(next[c]));
+                    assert!(got[c].abs_diff(want) <= 2, "frame {i}, {patch:?}: {got:?}, not {want}");
+                }
+            }
+            Ok(())
+        })?;
+        p.verify(None)?;
+    }
+    Ok(())
+}

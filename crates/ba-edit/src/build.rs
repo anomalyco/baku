@@ -125,7 +125,7 @@ fn versions_key(proof: &str) -> Result<String> {
 }
 
 fn verified_key(proof: &str, pictures: &str) -> Result<String> {
-    key("verified-build:v2", &(codec::identity()?, proof, pictures))
+    key("verified-build:v3", &(codec::identity()?, proof, pictures))
 }
 
 fn decode_movie(

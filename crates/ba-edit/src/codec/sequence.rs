@@ -320,9 +320,7 @@ fn encode_prores_mov(
             p.rate = [rate.num.try_into()?, rate.den.try_into()?];
             p.sar = [1, 1];
             p.range = 1;
-            p.primaries = 1;
-            p.transfer = 1;
-            p.space = 1;
+            [p.primaries, p.transfer, p.space] = tags(false);
             p.tag = u32::from_le_bytes(*b"apch");
         }
         av.check((av.avcodec_parameters_to_context)(v_ctx.0, v_params.0))?;
@@ -344,9 +342,7 @@ fn encode_prores_mov(
             f.w = size[0] as i32;
             f.h = size[1] as i32;
             f.range = 1;
-            f.primaries = 1;
-            f.transfer = 1;
-            f.space = 1;
+            [f.primaries, f.transfer, f.space] = tags(false);
         }
         av.check((av.av_frame_get_buffer)(frame.0, 0))?;
         let enc_pkt = Owned::new((av.av_packet_alloc)(), av.av_packet_free)?;
@@ -370,9 +366,7 @@ fn encode_prores_mov(
         av.check((av.avcodec_parameters_from_context)(vs_params, v_ctx.0))?;
         vs_params.tag = u32::from_le_bytes(*b"apch");
         vs_params.range = 1;
-        vs_params.primaries = 1;
-        vs_params.transfer = 1;
-        vs_params.space = 1;
+        [vs_params.primaries, vs_params.transfer, vs_params.space] = tags(false);
         v_stream.fps = [rate.num as i32, rate.den as i32];
         v_stream.clock = [1, rate.num as i32];
 

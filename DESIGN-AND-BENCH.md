@@ -263,7 +263,8 @@ bytes. Old immutable pages stay reachable after restart. `at_revision` and
   or B frames. Cache hits require payload+recipe integrity. The muxer checks
   equal headers and stamps cumulative frames in `1/p` units. SDR, phone
   (short edge ≤720), web and HDR10 use distinct video recipes. Input is
-  display-referred sRGB. HDR10 maps diffuse white to 203 nits in BT.2020
+  display-referred sRGB. SDR keeps those codes and is tagged with the sRGB
+  transfer, so players show the picture as it is. HDR10 maps diffuse white to 203 nits in BT.2020
   PQ, 10-bit HEVC `hvc1`; it does not recover scene-linear highlights.
   Web is a quality preset, not a guaranteed byte cap.
 * Sound uses 48 kHz mono/stereo PCM16/24/32 or float32 WAV, rational gain,

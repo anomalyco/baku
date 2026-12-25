@@ -90,7 +90,7 @@ fn edit_lists_and_independent_gops() -> Result<()> {
         );
         assert_eq!(
             video["color_transfer"],
-            if hdr { "smpte2084" } else { "bt709" }
+            if hdr { "smpte2084" } else { "iec61966-2-1" }
         );
         assert_eq!(video["codec_tag_string"], if hdr { "hvc1" } else { "avc1" });
         assert_eq!(audio["time_base"], "1/48000");
