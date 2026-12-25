@@ -66,7 +66,7 @@ struct Face { ids: vec3u, corners: u32, sides: vec3u } // bits of the vertices t
 @group(1) @binding(9) var<storage, read_write> sums: array<atomic<i32>>; // 8 per vertex: motion, weights, lift, cuts
 @group(1) @binding(10) var<storage, read_write> counts: array<atomic<u32>>;
 @group(1) @binding(11) var<storage, read_write> pairs: array<Pair>;
-@group(1) @binding(12) var<storage, read_write> pushes: array<vec4f>; // by pair: total push of the last solve, kg m
+@group(1) @binding(12) var<storage, read_write> pushes: array<vec4f>; // by pair: total push of the last solve scaled by dot(abs(w), mass), m
 @group(1) @binding(13) var<storage, read_write> contacts: array<Contact>;
 @group(1) @binding(14) var<storage, read_write> cuts: array<Cut>;
 @group(1) @binding(15) var<storage, read> nodes: array<BvhNode>;
@@ -210,9 +210,10 @@ fn turns(p: mat4x3f, q: mat4x3f, edge: bool, n: vec3f, m: vec3f, least: f32) -> 
         lo = vec3f(max(a.y, max(a.z, a.w)), max(b.y, max(b.z, b.w)), max(c.y, max(c.z, c.w)));
         hi = vec3f(a.x, b.x, c.x);
     }
-    // The offset moves evenly from the middle of the first gap to that of the last.
-    let level = 0.25 * (lo.x + hi.x + lo.z + hi.z);
-    return hi.x - lo.x > some && hi.z - lo.z > least && hi.y - level > some && level - lo.y > some;
+    // For any i on side + and j on side -, n(t) . (x_i(t) - x_j(t)) is bounded
+    // below by the Bernstein polynomial with coefficients (hi - lo), and
+    // |n(t)| <= 1 for unit n, m, so all three positive certifies separation.
+    return hi.x - lo.x > some && hi.y - lo.y > some && hi.z - lo.z > least;
 }
 
 /// Way of a vertex over the substep, as it will be carried out.

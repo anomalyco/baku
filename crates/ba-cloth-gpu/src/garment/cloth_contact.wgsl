@@ -374,10 +374,18 @@ fn touch(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) groups: v
     let friction = 0.5 * (abs(w.x) * t0.yz + abs(w.y) * t1.yz + abs(w.z) * t2.yz + abs(w.w) * t3.yz);
     contacts[k] = Contact(ids, w, n, dot(n, p * w), distance, friction.x, friction.y, i);
     // Start from the push of the last substep, so that cloth at rest needs no
-    // time to find it again.
-    let push = in_cone(u.keep.y * pushes[i].xyz, n, friction.x, friction.y);
-    pushes[i] = vec4f(push, 0.);
+    // time to find it again. Stored scaled by `dot(abs(w), mass)` (in metres) so
+    // a vertex whose effective inverse mass jumps (e.g. lifting off a body,
+    // where `body.wgsl` scales `x.w` by 1e-3) never receives a 1000x impulse.
     let mass = vec4f(x0.w, x1.w, x2.w, x3.w);
+    let scale = dot(abs(w), mass);
+    var stored = vec3f(0.);
+    var push = vec3f(0.);
+    if scale > 0. {
+        stored = in_cone(u.keep.y * pushes[i].xyz, n, friction.x, friction.y);
+        push = stored / scale;
+    }
+    pushes[i] = vec4f(stored, 0.);
     for (var c = 0u; c < 4u; c++) {
         atomicAdd(&sums[8u * ids[c] + 3u], i32(ceil(abs(w[c]) / SHARE)));
         add_motion(ids[c], mass[c] * w[c] * push);
@@ -401,25 +409,27 @@ fn relax(i: u32) {
     let l2 = lifted[c.ids.z];
     let l3 = lifted[c.ids.w];
     let mass = vec4f(m0.w, m1.w, m2.w, m3.w);
+    let scale = dot(abs(c.w), mass);
     let give = dot(abs(c.w) * mass, vec4f(l0.w, l1.w, l2.w, l3.w));
-    if give == 0. { return; }
+    if give == 0. || scale == 0. { return; }
     let way = mat4x3f(m0.xyz, m1.xyz, m2.xyz, m3.xyz) * c.w;
     let raised = dot(c.n, mat4x3f(l0.xyz, l1.xyz, l2.xyz, l3.xyz) * c.w);
     let along = dot(c.n, way);
     let miss = along + max(c.gap - c.distance, 0.);
-    let push = pushes[c.pair];
-    let wanted = push.xyz - (miss * c.n + (way - along * c.n)) / give;
+    let raw = pushes[c.pair];
+    let push = raw.xyz / scale;
+    let wanted = push - (miss * c.n + (way - along * c.n)) / give;
     let next = in_cone(wanted, c.n, c.grip, c.slide);
     let climb = min(max(c.distance - c.gap, 0.), tune.recovery * u.gravity.w);
-    let lift = max(push.w - (raised - climb) / give, 0.);
-    pushes[c.pair] = vec4f(next, lift);
-    let change = next - push.xyz;
-    let rise = (lift - push.w) * c.n;
+    let lift = max(raw.w - (raised - climb) / give, 0.);
+    pushes[c.pair] = vec4f(next * scale, lift);
+    let change = next - push;
+    let rise = (lift - raw.w) * c.n;
     for (var k = 0u; k < 4u; k++) {
         let own = mass[k] * c.w[k];
         if own == 0. { continue; }
         add_motion(c.ids[k], own * change);
-        if lift != push.w {
+        if lift != raw.w {
             let q = vec3i(round(own * rise / UNIT));
             atomicAdd(&sums[8u * c.ids[k] + 4u], q.x);
             atomicAdd(&sums[8u * c.ids[k] + 5u], q.y);

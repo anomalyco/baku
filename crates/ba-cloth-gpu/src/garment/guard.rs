@@ -26,6 +26,8 @@ pub(crate) struct Guard {
     check: ComputePipeline,
     cut: ComputePipeline,
     yield_way: ComputePipeline,
+    cut_held: ComputePipeline,
+    yield_held: ComputePipeline,
     plan_zones: ComputePipeline,
     untie: ComputePipeline,
     tie: ComputePipeline,
@@ -57,6 +59,8 @@ impl Guard {
             check: kernel("check"),
             cut: kernel("cut"),
             yield_way: kernel("yield_way"),
+            cut_held: kernel("cut_held"),
+            yield_held: kernel("yield_held"),
             plan_zones: planner("plan_zones"),
             untie: kernel("untie"),
             tie: kernel("tie"),
@@ -119,6 +123,10 @@ impl Guard {
             to.sized(&self.clear_totals, size::MOVED);
             to.sized(&self.gather, size::MOVED);
             to.sized(&self.carry, size::MOVED);
+            if round > 0 {
+                to.sized(&self.cut_held, size::CUTS);
+                to.sized(&self.yield_held, size::MOVED);
+            }
             // Zones have the last word. A body that kept moving parts of them away
             // would never let them settle.
             if round < FENCED {
