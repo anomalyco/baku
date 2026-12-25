@@ -1,6 +1,7 @@
 //! Synchronous GPU bakes. Publish complete, seekable tracks only on success.
 use super::*;
 use ba_cloth_gpu::{self as cloth, softbody};
+use ba_core::dom::Handle;
 use ba_hair_gpu as hair;
 use ba_rigid_gpu as rigid;
 use glam::{EulerRot, Quat, Vec3};
@@ -30,31 +31,39 @@ pub struct BaColliderConfig {
     pub thickness: f32,
 }
 
-pub(super) fn ensure_overlay_mesh(ctx: &mut engine::EngineCtx<'_>, id: u32) -> Result<u32> {
-    let (obj, mesh_h) = ctx.resolve_mesh_object(id)?;
+/// The mesh of an object with its modifiers applied, as the document has it.
+fn evaluated_geometry(
+    ctx: &mut engine::EngineCtx<'_>,
+    obj: Handle,
+    mesh_h: Handle,
+) -> Result<ba_core::dom::mesh::MeshGeometry> {
     let has_modifiers = !ctx
         .engine
         .modifiers(obj)
         .map_err(engine::shim_err)?
         .is_empty();
-    let dom_geo = if has_modifiers {
-        ctx.engine.flush_deferred().map_err(engine::shim_err)?;
-        match ctx.engine.evaluated_polygon_mesh(obj) {
-            Ok(Some(mesh)) => ba_core::dom::mesh::MeshGeometry {
-                positions: mesh.positions,
-                edges: mesh.edges,
-                face_offsets: mesh.face_offsets,
-                corner_verts: mesh.corner_verts,
-                uvs: mesh.uvs.as_ref().to_vec(),
-                material_indices: mesh.material_indices,
-                sharp_face: mesh.sharp_face,
-                sharp_edge: mesh.sharp_edge,
-            },
-            Ok(None) | Err(_) => ctx.engine.mesh_geometry(mesh_h).map_err(engine::shim_err)?,
-        }
-    } else {
-        ctx.engine.mesh_geometry(mesh_h).map_err(engine::shim_err)?
-    };
+    if !has_modifiers {
+        return ctx.engine.mesh_geometry(mesh_h).map_err(engine::shim_err);
+    }
+    ctx.engine.flush_deferred().map_err(engine::shim_err)?;
+    match ctx.engine.evaluated_polygon_mesh(obj) {
+        Ok(Some(mesh)) => Ok(ba_core::dom::mesh::MeshGeometry {
+            positions: mesh.positions,
+            edges: mesh.edges,
+            face_offsets: mesh.face_offsets,
+            corner_verts: mesh.corner_verts,
+            uvs: mesh.uvs.as_ref().to_vec(),
+            material_indices: mesh.material_indices,
+            sharp_face: mesh.sharp_face,
+            sharp_edge: mesh.sharp_edge,
+        }),
+        Ok(None) | Err(_) => ctx.engine.mesh_geometry(mesh_h).map_err(engine::shim_err),
+    }
+}
+
+pub(super) fn ensure_overlay_mesh(ctx: &mut engine::EngineCtx<'_>, id: u32) -> Result<u32> {
+    let (obj, mesh_h) = ctx.resolve_mesh_object(id)?;
+    let dom_geo = evaluated_geometry(ctx, obj, mesh_h)?;
     let name = ctx.object_name_str(obj);
     if dom_geo.positions.is_empty() || dom_geo.face_offsets.len() <= 1 {
         return Err(invalid(&format!(
@@ -368,17 +377,7 @@ pub unsafe extern "C" fn ba_scene_cloth(
         let c = unsafe { *pointer(cfg.cast_mut())?.as_ref() };
         let pins = unsafe { slice(pins, n)? };
         let colliders = unsafe { slice(colliders, count)? };
-        let mut refs = Vec::with_capacity(1 + colliders.len());
-        refs.push(id);
-        refs.extend_from_slice(colliders);
-        edit_document(scene, &refs, |d, map| {
-            let local_id = map.get(&id).copied().unwrap_or(id);
-            let local_colliders: Vec<u32> = colliders
-                .iter()
-                .map(|collider| map.get(collider).copied().unwrap_or(*collider))
-                .collect();
-            deform(d, local_id, c, pins, &local_colliders, None)
-        })
+        bake_cloth(scene, id, c, Pins::Weights(pins), colliders, None)
     })
 }
 
@@ -412,39 +411,175 @@ pub unsafe extern "C" fn ba_scene_soft_body(
         let solid = unsafe { pointer(solid.cast_mut())?.read() };
         let pins = unsafe { slice(pins, n)? };
         let colliders = unsafe { slice(colliders, count)? };
-        let mut refs = Vec::with_capacity(1 + colliders.len());
-        refs.push(id);
-        refs.extend_from_slice(colliders);
-        edit_document(scene, &refs, |d, map| {
-            let local_id = map.get(&id).copied().unwrap_or(id);
-            let local_colliders: Vec<u32> = colliders
-                .iter()
-                .map(|collider| map.get(collider).copied().unwrap_or(*collider))
-                .collect();
-            deform(d, local_id, c, pins, &local_colliders, Some(solid))
-        })
+        bake_cloth(scene, id, c, Pins::Weights(pins), colliders, Some(solid))
     })
 }
 
-fn deform(
-    d: &mut Document,
+enum Pins<'a> {
+    Weights(&'a [f32]),
+    /// A vertex group, or nothing pinned.
+    Group(Option<String>),
+}
+
+/// What the solver needs to know of a frame, in world space.
+struct ClothFrame {
+    points: Vec<cloth::Point>,
+    matrix: glam::Mat4,
+    body: (Vec<cloth::Point>, Vec<cloth::Face>),
+}
+
+fn bake_cloth(
+    scene: u64,
     id: u32,
     c: BaCloth,
-    pins: &[f32],
+    pins: Pins<'_>,
     colliders: &[u32],
     solid: Option<BaSoftBody>,
 ) -> Result {
-    if c.frames == 0
-        || c.relax_pins > 1
-        || colliders.contains(&id)
-        || d.film.objects.shapes.contains_key(&id)
-        || d.film.objects.curves.contains_key(&id)
-        || d.film.objects.rigid.contains_key(&id)
-        || d.film.objects.cloth.contains_key(&id)
-    {
-        return Err(invalid("cloth needs frames and an unbaked mesh"));
+    if c.frames == 0 || c.relax_pins > 1 || colliders.contains(&id) {
+        return Err(invalid("cloth needs frames and a mesh that is no collider"));
     }
-    let (gravity, wind, _) = combine_force_fields(&d.film.force_fields, c.gravity, c.wind, 0);
+    if engine::is_engine_scene(scene) {
+        return engine::with_engine(scene, |ctx| {
+            cloth_in_engine(ctx, id, &c, pins, colliders, solid)
+        });
+    }
+    with(&SCENES, scene, |d| {
+        if d.film.objects.shapes.contains_key(&id)
+            || d.film.objects.curves.contains_key(&id)
+            || d.film.objects.rigid.contains_key(&id)
+            || d.film.objects.cloth.contains_key(&id)
+        {
+            return Err(invalid("cloth needs an unbaked mesh"));
+        }
+        let geometry = film::mesh(d, id)?.geometry.clone();
+        let pins = match pins {
+            Pins::Weights(weights) => weights.to_vec(),
+            Pins::Group(None) => vec![0.; geometry.positions.len()],
+            Pins::Group(Some(group)) => d
+                .film
+                .objects
+                .vertex_groups
+                .get(&(id, group))
+                .cloned()
+                .ok_or_else(|| invalid("unknown pin vertex group"))?,
+        };
+        let fields = d.film.force_fields.clone();
+        let frames = solve_cloth(&c, &fields, &geometry, &pins, solid, |frame| {
+            let s = d.film.geometry(&d.scene, frame)?;
+            let (points, _) = collider_frame(&s, &[id])?;
+            Ok(ClothFrame {
+                points,
+                matrix: scene::mat4_from_transform(&s.meshes[id as usize].transform)
+                    .map_err(engine)?,
+                body: collider_frame(&s, colliders)?,
+            })
+        })?;
+        d.film.objects.cloth.insert(id, frames);
+        d.edited = true;
+        Ok(())
+    })
+}
+
+/// Solves cloth or a soft body of an engine scene. The mesh stays as it is in
+/// the document; the solved points take its place in every frame that is read.
+fn cloth_in_engine(
+    ctx: &mut engine::EngineCtx<'_>,
+    id: u32,
+    c: &BaCloth,
+    pins: Pins<'_>,
+    colliders: &[u32],
+    solid: Option<BaSoftBody>,
+) -> Result {
+    let shim = engine::shim_err;
+    let (object, mesh) = ctx.resolve_mesh_object(id)?;
+    let name = ctx.object_name_str(object);
+    let mut worn = ctx.overlay.dressing();
+    if garment::wears(&worn.garments, object)? {
+        return Err(invalid(&format!("'{name}' is already a garment")));
+    }
+    worn.cloths.retain(|cloth| cloth.object != object);
+    let bodies = colliders
+        .iter()
+        .map(|&id| Ok(ctx.object_name_str(ctx.resolve_mesh_object(id)?.0)))
+        .collect::<Result<Vec<_>>>()?;
+    let geometry = ctx.engine.mesh_geometry(mesh).map_err(shim)?;
+    let geometry = engine::mesh_ops::dom_to_writer_geo(&geometry);
+    let count = geometry.positions.len();
+    let pins = match pins {
+        Pins::Weights(weights) => weights.to_vec(),
+        Pins::Group(None) => vec![0.; count],
+        Pins::Group(Some(group)) => {
+            let names = ctx.engine.mesh_vertex_group_names(object).map_err(shim)?;
+            if !names.contains(&group) {
+                return Err(invalid(&format!("'{name}' has no vertex group '{group}'")));
+            }
+            ctx.engine
+                .mesh_vertex_group_weights(object, &group)
+                .map_err(shim)?
+        }
+    };
+    let fields = ctx.overlay.ensure_doc().film.force_fields.clone();
+    let checkpoint = ctx.engine.checkpoint();
+    let eng = &mut *ctx.engine;
+    let solved = garment::mute(eng, object, false).and_then(|()| {
+        solve_cloth(c, &fields, &geometry, &pins, solid, |frame| {
+            let at = i32::try_from(frame).map_err(|_| invalid("too many cloth frames"))?;
+            eng.frame_set(at).map_err(shim)?;
+            garment::dress(eng, &worn, frame)?;
+            eng.flush_deferred_eval().map_err(shim)?;
+            eng.flush_deferred().map_err(shim)?;
+            let snapshot = eng.snapshot();
+            let (_, matrix, points) = garment::evaluated(eng, &snapshot, &name)?
+                .ok_or_else(|| invalid(&format!("'{name}' is not in the scene")))?;
+            if points.len() != count {
+                return Err(invalid(&format!(
+                    "a modifier before the cloth of '{name}' changes its vertices"
+                )));
+            }
+            let world = |matrix: glam::Mat4, points: Vec<[f32; 3]>| {
+                points
+                    .into_iter()
+                    .map(move |p| matrix.transform_point3(p.into()).to_array())
+            };
+            let mut body = (vec![], vec![]);
+            for name in &bodies {
+                let (mesh, matrix, points) = garment::evaluated(eng, &snapshot, name)?
+                    .ok_or_else(|| invalid(&format!("collider '{name}' is not in the scene")))?;
+                let base = u32::try_from(body.0.len() + points.len())
+                    .map_err(|_| invalid("collider vertex count"))?
+                    - points.len() as u32;
+                body.0.extend(world(matrix, points));
+                let triangles = garment::mesh_triangles(&snapshot, mesh);
+                body.1.extend(triangles.map(|t| t.map(|i| base + i)));
+            }
+            Ok(ClothFrame {
+                points: world(matrix, points).collect(),
+                matrix,
+                body,
+            })
+        })
+    });
+    ctx.engine.restore(&checkpoint).map_err(shim)?;
+    let frames = Arc::new(solved?);
+    let doc = ctx.overlay.ensure_doc();
+    doc.film.cloths.retain(|cloth| cloth.object != object);
+    doc.film.cloths.push(garment::Baked { object, frames });
+    doc.edited = true;
+    ctx.mark_edited();
+    Ok(())
+}
+
+/// Points of the cloth in its own space, frame by frame.
+fn solve_cloth(
+    c: &BaCloth,
+    fields: &[BaForceField],
+    geometry: &ba_blend::writer::Geometry,
+    pins: &[f32],
+    solid: Option<BaSoftBody>,
+    mut at: impl FnMut(u32) -> Result<ClothFrame>,
+) -> Result<Vec<Vec<[f32; 3]>>> {
+    let (gravity, wind, _) = combine_force_fields(fields, c.gravity, c.wind, 0);
     let settings = cloth::Settings {
         fps: c.fps,
         gravity,
@@ -460,10 +595,10 @@ fn deform(
         relax_pins: c.relax_pins != 0,
         follow: 0.,
     };
-    let geo = &film::mesh(d, id)?.geometry;
+    let tri = model::unpack(geometry).indices;
     let mut structural = vec![];
-    for w in geo.face_offsets.windows(2) {
-        let corners = &geo.corner_verts[w[0] as usize..w[1] as usize];
+    for w in geometry.face_offsets.windows(2) {
+        let corners = &geometry.corner_verts[w[0] as usize..w[1] as usize];
         structural.extend(
             corners
                 .iter()
@@ -475,9 +610,11 @@ fn deform(
     let mut soft_solver = None;
     let mut output = vec![];
     for f in 0..c.frames {
-        let s = d.film.geometry(&d.scene, f)?;
-        let (targets, tri) = collider_frame(&s, &[id])?;
-        let (body, faces) = collider_frame(&s, colliders)?;
+        let ClothFrame {
+            points: targets,
+            matrix,
+            body: (body, faces),
+        } = at(f)?;
         let points = if let Some(solver) = &mut soft_solver {
             softbody::SoftSolver::advance(solver, &targets, &body).map_err(engine)?
         } else if let Some(b) = solid {
@@ -526,9 +663,7 @@ fn deform(
             solver = Some(cloth::Solver::new(topology, settings, &body, &faces).map_err(engine)?);
             targets
         };
-        let to_local = scene::mat4_from_transform(&s.meshes[id as usize].transform)
-            .map_err(engine)?
-            .inverse();
+        let to_local = matrix.inverse();
         output.push(
             points
                 .into_iter()
@@ -536,8 +671,7 @@ fn deform(
                 .collect(),
         );
     }
-    d.film.objects.cloth.insert(id, output);
-    Ok(())
+    Ok(output)
 }
 
 #[repr(C)]
@@ -587,112 +721,270 @@ pub unsafe extern "C" fn ba_scene_rigid(
         if specs.is_empty() || c.frames == 0 {
             return Err(invalid("rigid bake needs bodies and frames"));
         }
-        let refs: Vec<u32> = specs.iter().map(|body| body.id).collect();
-        edit_document(scene, &refs, |d, map| {
-        let settings = rigid::Settings {
-            frames: c.frames,
-            fps: c.fps,
-            gravity: c.gravity.into(),
-            substeps: c.substeps,
-            iterations: c.iterations,
-            budget_bytes: c.budget_bytes,
-        };
-        let mut ids = std::collections::HashSet::new();
-        let mut bodies = vec![];
-        let s = d.film.geometry(&d.scene, 0)?;
-        for b in specs {
-            if b.scene != scene {
+        if engine::is_engine_scene(scene) {
+            if specs.iter().any(|b| b.scene != scene) {
                 return Err(bad_handle());
             }
-            let local_id = map.get(&b.id).copied().unwrap_or(b.id);
-            if !ids.insert(b.id)
-                || b.mass != 0.
-                    && (d.film.has_tracks(local_id)
-                        || d.film.objects.cloth.contains_key(&local_id))
-            {
-                return Err(invalid(
-                    "dynamic bodies require distinct unparented meshes without pose keys",
-                ));
+            return engine::with_engine(scene, |ctx| rigid_in_engine(ctx, &c, specs));
+        }
+        with(&SCENES, scene, |d| {
+            let mut ids = std::collections::HashSet::new();
+            let mut bodies = vec![];
+            let s = d.film.geometry(&d.scene, 0)?;
+            for b in specs {
+                if b.scene != scene {
+                    return Err(bad_handle());
+                }
+                if !ids.insert(b.id)
+                    || b.mass != 0.
+                        && (d.film.has_tracks(b.id) || d.film.objects.cloth.contains_key(&b.id))
+                {
+                    return Err(invalid(
+                        "dynamic bodies require distinct unparented meshes without pose keys",
+                    ));
+                }
+                let o = s
+                    .meshes
+                    .get(b.id as usize)
+                    .ok_or_else(|| invalid("rigid mesh"))?;
+                bodies.push(rigid_body(
+                    b,
+                    pose(&o.transform),
+                    o.transform.scale.into(),
+                    || Ok(model::unpack(&o.geometry)),
+                )?);
             }
-            let o = s
-                .meshes
-                .get(local_id as usize)
-                .ok_or_else(|| invalid("rigid mesh"))?;
-            let shape = match b.shape {
-                0 => rigid::Shape::Box {
-                    half: b.half.into(),
-                },
-                1 => rigid::Shape::Sphere { radius: b.half[0] },
-                2 => rigid::Shape::Capsule {
-                    radius: b.half[0],
-                    half_segment: b.half[1],
-                },
-                3 | 4 => {
-                    let g = model::unpack(&o.geometry);
-                    let vertices = g
-                        .positions
-                        .into_iter()
-                        .map(|p| Vec3::from(p) * Vec3::from(o.transform.scale))
-                        .collect();
-                    if b.shape == 3 {
-                        rigid::Shape::Hull {
-                            vertices,
-                            faces: g.indices,
-                        }
-                    } else {
-                        rigid::Shape::Mesh {
-                            vertices,
-                            faces: g.indices,
+            if specs.iter().any(|b| b.mass == 0. && d.film.has_tracks(b.id)) {
+                for f in 0..c.frames {
+                    let s = d.film.geometry(&d.scene, f)?;
+                    for (b, body) in specs.iter().zip(&mut bodies) {
+                        if b.mass == 0. && d.film.has_tracks(b.id) {
+                            body.keyframes
+                                .push(pose(&s.meshes[b.id as usize].transform))
                         }
                     }
                 }
-                _ => return Err(invalid("rigid shape")),
-            };
-            let init = pose(&o.transform);
-            bodies.push(rigid::Body {
-                shape,
-                position: init.position,
-                rotation: init.rotation,
-                mass: b.mass,
-                velocity: b.velocity.into(),
-                angular_velocity: b.angular_velocity.into(),
-                friction: b.friction,
-                restitution: b.restitution,
-                linear_damping: b.linear_damping,
-                angular_damping: b.angular_damping,
-                keyframes: vec![],
-            });
-        }
-        if specs.iter().any(|b| {
-            let local_id = map.get(&b.id).copied().unwrap_or(b.id);
-            b.mass == 0. && d.film.has_tracks(local_id)
-        }) {
-            for f in 0..c.frames {
-                let s = d.film.geometry(&d.scene, f)?;
-                for (b, body) in specs.iter().zip(&mut bodies) {
-                    let local_id = map.get(&b.id).copied().unwrap_or(b.id);
-                    if b.mass == 0. && d.film.has_tracks(local_id) {
-                        body.keyframes
-                            .push(pose(&s.meshes[local_id as usize].transform))
-                    }
+            }
+            let frames = solve_rigid(&c, &bodies)?;
+            for (index, b) in specs.iter().enumerate() {
+                if b.mass > 0. {
+                    let track = frames.iter().map(|f| f[index]).collect();
+                    d.film.objects.rigid.insert(b.id, track);
                 }
             }
-        }
-        rigid::estimate_bytes(&bodies, settings).map_err(engine)?;
-        let gpu = ba_fluid_gpu::gpu_context::GpuContext::acquire().map_err(engine)?;
-        let frames = rigid::solve(&gpu.device, &gpu.queue, &bodies, settings).map_err(engine)?;
-        for (index, b) in specs.iter().enumerate() {
-            if b.mass > 0. {
-                let local_id = map.get(&b.id).copied().unwrap_or(b.id);
-                d.film
-                    .objects
-                    .rigid
-                    .insert(local_id, frames.iter().map(|f| f[index]).collect());
-            }
-        }
-        Ok(())
+            d.edited = true;
+            Ok(())
         })
     })
+}
+
+fn rigid_body(
+    b: &BaBody,
+    start: rigid::Pose,
+    scale: Vec3,
+    mesh: impl FnOnce() -> Result<ba_shape::Geometry>,
+) -> Result<rigid::Body> {
+    let shape = match b.shape {
+        0 => rigid::Shape::Box {
+            half: b.half.into(),
+        },
+        1 => rigid::Shape::Sphere { radius: b.half[0] },
+        2 => rigid::Shape::Capsule {
+            radius: b.half[0],
+            half_segment: b.half[1],
+        },
+        3 | 4 => {
+            let g = mesh()?;
+            let vertices = g
+                .positions
+                .into_iter()
+                .map(|p| Vec3::from(p) * scale)
+                .collect();
+            if b.shape == 3 {
+                rigid::Shape::Hull {
+                    vertices,
+                    faces: g.indices,
+                }
+            } else {
+                rigid::Shape::Mesh {
+                    vertices,
+                    faces: g.indices,
+                }
+            }
+        }
+        _ => return Err(invalid("rigid shape")),
+    };
+    Ok(rigid::Body {
+        shape,
+        position: start.position,
+        rotation: start.rotation,
+        mass: b.mass,
+        velocity: b.velocity.into(),
+        angular_velocity: b.angular_velocity.into(),
+        friction: b.friction,
+        restitution: b.restitution,
+        linear_damping: b.linear_damping,
+        angular_damping: b.angular_damping,
+        keyframes: vec![],
+    })
+}
+
+/// Poses of all bodies, frame by frame.
+fn solve_rigid(c: &BaRigid, bodies: &[rigid::Body]) -> Result<Vec<Vec<rigid::Pose>>> {
+    let settings = rigid::Settings {
+        frames: c.frames,
+        fps: c.fps,
+        gravity: c.gravity.into(),
+        substeps: c.substeps,
+        iterations: c.iterations,
+        budget_bytes: c.budget_bytes,
+    };
+    rigid::estimate_bytes(bodies, settings).map_err(engine)?;
+    let gpu = ba_fluid_gpu::gpu_context::GpuContext::acquire().map_err(engine)?;
+    rigid::solve(&gpu.device, &gpu.queue, bodies, settings).map_err(engine)
+}
+
+/// Marks the action a bake wrote, so that the next bake may replace it.
+const RIGID_BAKE_PROP: &str = "baku_rigid_bake";
+
+/// Solves the bodies of an engine scene and writes the dynamic ones back as
+/// location and rotation keys, one per frame.
+fn rigid_in_engine(ctx: &mut engine::EngineCtx<'_>, c: &BaRigid, specs: &[BaBody]) -> Result {
+    let shim = engine::shim_err;
+    let mut objects = vec![];
+    let mut moving = vec![];
+    let mut baked = vec![];
+    for b in specs {
+        let (object, _) = ctx.resolve_mesh_object(b.id)?;
+        let name = ctx.object_name_str(object);
+        if objects.contains(&object) {
+            return Err(invalid(&format!("rigid body '{name}' is given twice")));
+        }
+        let value = ctx.engine.value(object).map_err(shim)?;
+        let bound = value.ptr("parent") != 0 || value.list("constraints").next().is_some();
+        let animated = value.ptr("adt") != 0;
+        let action = ctx.engine.bound_action(object).map_err(shim)?;
+        let mut earlier = None;
+        if b.mass != 0. {
+            if let Some((action, _)) = action {
+                let marks = ctx.engine.idprop_keys(action).map_err(shim)?;
+                earlier = marks
+                    .iter()
+                    .any(|k| k == RIGID_BAKE_PROP)
+                    .then_some(action);
+            }
+            if bound || action.is_some() && earlier.is_none() {
+                return Err(invalid(&format!(
+                    "dynamic rigid body '{name}' must have no parent, constraints or keys"
+                )));
+            }
+        }
+        moving.push(b.mass == 0. && (bound || animated));
+        baked.push(earlier);
+        objects.push(object);
+    }
+    let checkpoint = ctx.engine.checkpoint();
+    let sampled = sample_bodies(ctx, c, specs, &objects, &moving);
+    let restored = ctx.engine.restore(&checkpoint).map_err(shim);
+    let bodies = sampled?;
+    restored?;
+    let frames = solve_rigid(c, &bodies)?;
+    for (i, &object) in objects.iter().enumerate() {
+        if specs[i].mass == 0. {
+            continue;
+        }
+        if let Some(action) = baked[i] {
+            ctx.engine.bind_action(object, None).map_err(shim)?;
+            ctx.engine.remove(action).map_err(shim)?;
+        }
+        let mut last = Vec3::from(ctx.euler(object));
+        let mut location = vec![];
+        let mut rotation = vec![];
+        for (frame, poses) in frames.iter().enumerate() {
+            last = nearest_euler(poses[i].rotation, last);
+            location.push((frame as f64, poses[i].position.to_array().to_vec()));
+            rotation.push((frame as f64, last.to_array().to_vec()));
+        }
+        ctx.engine
+            .set_str(object, "rotation_mode", "XYZ")
+            .map_err(shim)?;
+        ctx.engine
+            .keyframes_insert_batch(
+                object,
+                &[
+                    ("location".to_owned(), location),
+                    ("rotation_euler".to_owned(), rotation),
+                ],
+            )
+            .map_err(shim)?;
+        let (action, _) = ctx
+            .engine
+            .bound_action(object)
+            .map_err(shim)?
+            .ok_or_else(|| engine("the rigid bake left no action"))?;
+        ctx.engine
+            .idprop_set_bytes(action, RIGID_BAKE_PROP, &[1])
+            .map_err(shim)?;
+    }
+    ctx.mark_edited();
+    Ok(())
+}
+
+/// The bodies as they stand at frame 0, with the path of those that move by
+/// themselves. The caller restores the document.
+fn sample_bodies(
+    ctx: &mut engine::EngineCtx<'_>,
+    c: &BaRigid,
+    specs: &[BaBody],
+    objects: &[Handle],
+    moving: &[bool],
+) -> Result<Vec<rigid::Body>> {
+    let shim = engine::shim_err;
+    let mut bodies: Vec<rigid::Body> = vec![];
+    let last = if moving.contains(&true) { c.frames } else { 1 };
+    for frame in 0..last {
+        let at = i32::try_from(frame).map_err(|_| invalid("too many rigid frames"))?;
+        ctx.engine.frame_set(at).map_err(shim)?;
+        ctx.engine.flush_deferred_eval().map_err(shim)?;
+        ctx.engine.flush_deferred().map_err(shim)?;
+        let snapshot = ctx.engine.snapshot();
+        for (i, &object) in objects.iter().enumerate() {
+            if frame > 0 && !moving[i] {
+                continue;
+            }
+            let name = ctx.object_name_str(object);
+            let entity = ctx
+                .engine
+                .object_entity_id(&name)
+                .and_then(|id| snapshot.entity(id))
+                .ok_or_else(|| invalid(&format!("rigid body '{name}' is not in the scene")))?;
+            let matrix = garment::affine(entity.transform);
+            let (scale, rotation, position) = matrix.to_scale_rotation_translation();
+            let pose = rigid::Pose { position, rotation };
+            if frame == 0 {
+                bodies.push(rigid_body(&specs[i], pose, scale, || {
+                    let (_, mesh) = ctx.resolve_mesh_object(specs[i].id)?;
+                    let geometry = evaluated_geometry(ctx, object, mesh)?;
+                    Ok(model::unpack(&engine::mesh_ops::dom_to_writer_geo(&geometry)))
+                })?);
+            }
+            if moving[i] {
+                bodies[i].keyframes.push(pose);
+            }
+        }
+    }
+    Ok(bodies)
+}
+
+/// XYZ angles of a rotation, of all that mean the same those closest to `last`.
+fn nearest_euler(rotation: glam::Quat, last: Vec3) -> Vec3 {
+    let (z, y, x) = rotation.to_euler(glam::EulerRot::ZYX);
+    let pi = std::f32::consts::PI;
+    [Vec3::new(x, y, z), Vec3::new(x + pi, pi - y, z + pi)]
+        .map(|e| e - ((e - last) / (2. * pi)).round() * 2. * pi)
+        .into_iter()
+        .min_by(|a, b| a.distance(last).total_cmp(&b.distance(last)))
+        .unwrap()
 }
 
 #[repr(C)]
@@ -854,27 +1146,7 @@ pub unsafe extern "C" fn ba_scene_cloth_vgroup(
         } else {
             None
         };
-        let mut refs = Vec::with_capacity(1 + cols.len());
-        refs.push(id);
-        refs.extend_from_slice(cols);
-        edit_document(scene, &refs, |d, map| {
-            let local_id = map.get(&id).copied().unwrap_or(id);
-            let local_cols: Vec<u32> = cols
-                .iter()
-                .map(|collider| map.get(collider).copied().unwrap_or(*collider))
-                .collect();
-            let pins = if let Some(group) = &group {
-                d.film
-                    .objects
-                    .vertex_groups
-                    .get(&(local_id, group.clone()))
-                    .cloned()
-                    .ok_or_else(|| invalid("unknown pin vertex group"))?
-            } else {
-                Vec::new()
-            };
-            deform(d, local_id, c, &pins, &local_cols, None)
-        })
+        bake_cloth(scene, id, c, Pins::Group(group), cols, None)
     })
 }
 
@@ -915,17 +1187,7 @@ pub unsafe extern "C" fn ba_scene_cloth_ex(
         c.friction = max_fric.min(1.0);
         c.damping = (c.damping + max_sticky * 0.5).min(10.0);
         c.thickness = max_thick;
-        let mut refs = Vec::with_capacity(1 + col_ids.len());
-        refs.push(id);
-        refs.extend_from_slice(&col_ids);
-        edit_document(scene, &refs, |d, map| {
-            let local_id = map.get(&id).copied().unwrap_or(id);
-            let local_cols: Vec<u32> = col_ids
-                .iter()
-                .map(|collider| map.get(collider).copied().unwrap_or(*collider))
-                .collect();
-            deform(d, local_id, c, pin_slice, &local_cols, None)
-        })
+        bake_cloth(scene, id, c, Pins::Weights(pin_slice), &col_ids, None)
     })
 }
 
@@ -950,27 +1212,7 @@ pub unsafe extern "C" fn ba_scene_soft_body_vgroup(
         } else {
             None
         };
-        let mut refs = Vec::with_capacity(1 + cols.len());
-        refs.push(id);
-        refs.extend_from_slice(cols);
-        edit_document(scene, &refs, |d, map| {
-            let local_id = map.get(&id).copied().unwrap_or(id);
-            let local_cols: Vec<u32> = cols
-                .iter()
-                .map(|collider| map.get(collider).copied().unwrap_or(*collider))
-                .collect();
-            let pins = if let Some(group) = &group {
-                d.film
-                    .objects
-                    .vertex_groups
-                    .get(&(local_id, group.clone()))
-                    .cloned()
-                    .ok_or_else(|| invalid("unknown pin vertex group"))?
-            } else {
-                Vec::new()
-            };
-            deform(d, local_id, c, &pins, &local_cols, Some(s))
-        })
+        bake_cloth(scene, id, c, Pins::Group(group), cols, Some(s))
     })
 }
 

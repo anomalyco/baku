@@ -2889,3 +2889,135 @@ fn count_mesh_geometry(geometry: &MeshGeometry) -> Result<(u64, u64, u64)> {
     }
     Ok((verts, faces, tris))
 }
+
+/// See `BaMeshInfo` in baku.h.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct BaMeshInfo {
+    pub struct_size: u32,
+    pub reserved: u32,
+    pub points: u64,
+    pub corners: u64,
+    pub faces: u64,
+    pub triangles: u64,
+    pub sharp_edges: u64,
+    pub uvs: u64,
+    pub matrix_world: [f32; 16],
+}
+
+/// Copy `values` to `out` unless that is null. The caller has checked the room.
+unsafe fn put<T>(out: *mut T, values: impl IntoIterator<Item = T>) {
+    if !out.is_null() {
+        for (i, value) in values.into_iter().enumerate() {
+            unsafe { out.add(i).write(value) };
+        }
+    }
+}
+
+/// # Safety
+/// See baku.h. info is readable and writable; every array is null or has the room it states.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn ba_mesh_read(
+    scene: u64,
+    id: u32,
+    evaluated: u32,
+    info: *mut BaMeshInfo,
+    positions: *mut f32,
+    uvs: *mut f32,
+    face_offsets: *mut u32,
+    corner_points: *mut u32,
+    face_materials: *mut u32,
+    face_flat: *mut u8,
+    triangles: *mut u32,
+    triangle_faces: *mut u32,
+    sharp_edges: *mut u32,
+) -> BaStatus {
+    boundary(|| {
+        let info = pointer(info)?.as_ptr();
+        // SAFETY: every version of the struct starts with its size.
+        if unsafe { (&raw const (*info).struct_size).read() } as usize != size_of::<BaMeshInfo>() {
+            return Err(invalid("BaMeshInfo has an unknown size"));
+        }
+        let room = unsafe { info.read() };
+        if evaluated > 1 || room.reserved != 0 {
+            return Err(invalid("expected evaluated 0 or 1 and reserved 0"));
+        }
+        if !crate::engine::is_engine_scene(scene) {
+            return Err(invalid(
+                "reading a mesh needs an engine-backed scene: use `ba run` or ba_scene_open_native",
+            ));
+        }
+        let (mesh, matrix) = crate::engine::with_engine(scene, |ctx| {
+            let (object, data) = ctx.resolve_mesh_object(id)?;
+            let mesh = if evaluated == 1 {
+                dom(ctx.engine.require_polygon_mesh(object))?
+            } else {
+                dom(ctx.engine.mesh_read(data))?
+            };
+            Ok((mesh, ctx.world_matrix(object)))
+        })?;
+        let split = ba_core::dom::face_triangles(&mesh);
+        let sharp: Vec<_> = (mesh.edges.iter().zip(&mesh.sharp_edge))
+            .filter_map(|(edge, sharp)| sharp.then_some(edge.map(|v| v as u32)))
+            .collect();
+        let found = BaMeshInfo {
+            struct_size: room.struct_size,
+            reserved: 0,
+            points: mesh.positions.len() as u64,
+            corners: mesh.corner_verts.len() as u64,
+            faces: mesh.face_count() as u64,
+            triangles: split.len() as u64,
+            sharp_edges: sharp.len() as u64,
+            uvs: mesh.uvs.len() as u64,
+            matrix_world: matrix.to_cols_array(),
+        };
+        unsafe { info.write(found) };
+        for (what, wanted, room, number) in [
+            ("points", !positions.is_null(), room.points, found.points),
+            ("uvs", !uvs.is_null(), room.uvs, found.uvs),
+            ("corners", !corner_points.is_null(), room.corners, found.corners),
+            (
+                "faces",
+                !(face_offsets.is_null() && face_materials.is_null() && face_flat.is_null()),
+                room.faces,
+                found.faces,
+            ),
+            (
+                "triangles",
+                !(triangles.is_null() && triangle_faces.is_null()),
+                room.triangles,
+                found.triangles,
+            ),
+            ("sharp_edges", !sharp_edges.is_null(), room.sharp_edges, found.sharp_edges),
+        ] {
+            if wanted && room < number {
+                return Err((
+                    BaStatus::BufferTooSmall,
+                    format!("the mesh has {number} {what}, there is room for {room}"),
+                ));
+            }
+        }
+        let per_face = |values: &[i32]| -> Vec<u32> {
+            (0..mesh.face_count()).map(|f| values.get(f).map_or(0, |&v| v as u32)).collect()
+        };
+        // A mesh without faces may come without its first offset.
+        let offsets = std::iter::once(0).chain(mesh.face_offsets.iter().skip(1).map(|&o| o as u32));
+        // SAFETY: the room of every array was checked against what is written to it.
+        unsafe {
+            put(positions, mesh.positions.iter().flatten().copied());
+            put(uvs, mesh.uvs.iter().flatten().copied());
+            put(face_offsets, offsets);
+            put(corner_points, mesh.corner_verts.iter().map(|&v| v as u32));
+            put(face_materials, per_face(&mesh.material_indices));
+            put(
+                face_flat,
+                (0..mesh.face_count()).map(|f| mesh.sharp_face.get(f).is_some_and(|&s| s).into()),
+            );
+            put(triangles, split.iter().flat_map(|(corners, _)| corners.map(|c| c as u32)));
+            put(triangle_faces, split.iter().map(|&(_, face)| face as u32));
+            put(sharp_edges, sharp.into_iter().flatten());
+        }
+        Ok(())
+    })
+}

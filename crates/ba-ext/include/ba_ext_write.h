@@ -112,6 +112,8 @@ typedef struct BaEvalSim {
     uint32_t guides;                /* strands: how many are simulated, 0 = the host decides */
 } BaEvalSim;
 
+/* A part is known by its name. As long as that stays, the scene keeps its object and all
+ * that is bound to it, whatever its layout: do not put a choice such as a style into it. */
 typedef struct BaEvalMesh {
     const char *name;
     uint32_t flags;

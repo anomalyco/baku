@@ -47,6 +47,8 @@ pub(crate) struct Part {
     pub topology: u64,
     /// Digest of materials, attributes and settings, to skip equal writes.
     pub extras: u64,
+    /// Whether the evaluator last hid the part; None in a binding that does not say.
+    pub hidden: Option<bool>,
 }
 
 /// The document side of a bound actor.
@@ -105,6 +107,9 @@ impl Binding {
             out.extend(bake.first.to_le_bytes());
             out.extend(bake.last.to_le_bytes());
         }
+        // Last, where readers that do not know it stop.
+        u32s(&mut out, self.parts.len());
+        out.extend(self.parts.iter().map(|p| p.hidden.map_or(2, u8::from)));
         out
     }
 
@@ -157,6 +162,7 @@ impl Binding {
                 points: r.u32()?,
                 topology: r.u64()?,
                 extras: r.u64()?,
+                hidden: None,
             });
         }
         if version >= 2 && r.u32()? != 0 {
@@ -167,6 +173,12 @@ impl Binding {
                 first: r.u32()? as i32,
                 last: r.u32()? as i32,
             });
+        }
+        if !r.0.is_empty() {
+            let n = r.u32()? as usize;
+            for (part, &hidden) in out.parts.iter_mut().zip(r.take(n)?) {
+                part.hidden = (hidden < 2).then_some(hidden == 1);
+            }
         }
         Ok(out)
     }
@@ -332,12 +344,13 @@ fn advance_cache(time: f32) {
     }
 }
 
-fn resident(binding: &Binding, holds: impl Fn(&Part) -> bool) -> Vec<u64> {
+fn resident(binding: &Binding, holds: impl Fn(usize) -> bool) -> Vec<u64> {
     binding
         .parts
         .iter()
-        .filter(|part| part.topology != 0 && holds(part))
-        .map(|part| part.topology)
+        .enumerate()
+        .filter(|&(i, part)| part.topology != 0 && holds(i))
+        .map(|(_, part)| part.topology)
         .collect()
 }
 
@@ -371,16 +384,22 @@ fn refresh_object(engine: &mut NativeEngine, object: Handle) -> DomResult<()> {
     };
     let bake = binding.bake.as_ref().map_or(0, |bake| bake.key);
     let applied = digest(&[&request.key.to_le_bytes(), &bake.to_le_bytes()]).max(1);
-    let intact = binding
-        .parts
-        .iter()
-        .all(|part| parts::find(engine, part).is_some());
+    let objects = parts::resolve(engine.document(), object.old(), &binding);
+    let intact = objects.iter().all(Option::is_some);
     if intact && binding.applied == applied {
         return Ok(());
     }
-    let held = resident(&binding, |part| parts::find(engine, part).is_some());
+    let held = resident(&binding, |part| objects[part].is_some());
     let output = evaluate(&binding.eval_id, &request, &held).map_err(named)?;
     let output = bake::displace(&binding, output, time).map_err(named)?;
+    if parts::lacks_materials(engine, &output) {
+        // An actor brought over from another file without its parts has none of them.
+        let eval_id = &binding.eval_id;
+        let (outcome, _) = engine::with_engine_scene(engine, |scene| {
+            run_setup(eval_id, scene, &entity, &request.state)
+        });
+        outcome.map_err(failure).map_err(named)?;
+    }
     parts::apply(engine, object, &entity, &mut binding, &output).map_err(named)?;
     binding.applied = applied;
     write_binding(engine, object, &binding)
@@ -421,7 +440,8 @@ impl FrameEvaluator for ActorHost {
             let held = resident(&binding, |_| true);
             let output = evaluate(&binding.eval_id, &request, &held).map_err(named)?;
             let output = bake::displace(&binding, output, frame).map_err(named)?;
-            for part in &binding.parts {
+            let targets = parts::resolve(blend, object.old(), &binding);
+            for (part, target) in binding.parts.iter().zip(targets) {
                 let points = match part.kind {
                     PartKind::Mesh => output
                         .meshes
@@ -437,8 +457,8 @@ impl FrameEvaluator for ActorHost {
                 let Some(points) = points.filter(|p| p.len() == part.points as usize) else {
                     continue;
                 };
-                if let Some(target) = blend.ids("OB").find(|o| o.id_name() == part.object) {
-                    out.insert(target.old(), Arc::new(points.clone()));
+                if let Some(target) = target {
+                    out.insert(target, Arc::new(points.clone()));
                 }
             }
         }
@@ -493,8 +513,10 @@ pub(crate) fn state_changed(scene: u64, entity: &str, slot_id: &str, state: &[u8
 /// Report the host call that made a setup callback give up, not only its status.
 fn run_setup(eval_id: &str, scene: u64, entity: &str, state: &[u8]) -> Result {
     clear_last_error();
-    native_ext_registry()
-        .actor_setup(eval_id, scene, entity, state)
+    let before = engine::with_engine(scene, |ctx| Ok(parts::looks(ctx.engine)))?;
+    let outcome = native_ext_registry().actor_setup(eval_id, scene, entity, state);
+    engine::with_engine(scene, |ctx| parts::claim(ctx.engine, &before).map_err(shim_err))?;
+    outcome
         .map(|_| ())
         .map_err(|error| {
             let cause = last_error_string();
@@ -649,12 +671,15 @@ pub unsafe extern "C" fn ba_actor_unbind(
         let entity = unsafe { text(entity)? };
         engine::with_engine(scene, |ctx| {
             let (object, binding) = bound(ctx, &entity)?;
+            let held = parts::find(ctx.engine, object, &binding);
             ctx.engine
                 .idprop_remove(object, BINDING_KEY)
                 .map_err(shim_err)?;
-            if keep_parts == 0 {
-                for part in &binding.parts {
+            for part in held.into_iter().flatten() {
+                if keep_parts == 0 {
                     parts::remove(ctx.engine, part).map_err(shim_err)?;
+                } else {
+                    parts::release(ctx.engine, part.0).map_err(shim_err)?;
                 }
             }
             ctx.mark_edited();
@@ -700,14 +725,10 @@ pub unsafe extern "C" fn ba_actor_parts(
         engine_only(scene)?;
         let entity = unsafe { text(entity)? };
         let ids = engine::with_engine(scene, |ctx| {
-            let (_, binding) = bound(ctx, &entity)?;
-            let mut ids = Vec::new();
-            for part in &binding.parts {
-                if let Some((object, _)) = parts::find(ctx.engine, part) {
-                    ids.push(ctx.intern_object(object));
-                }
-            }
-            Ok(ids)
+            let (object, binding) = bound(ctx, &entity)?;
+            let held = parts::find(ctx.engine, object, &binding);
+            let objects = held.into_iter().flatten();
+            Ok(objects.map(|(object, _)| ctx.intern_object(object)).collect::<Vec<_>>())
         })?;
         unsafe { engine::write_u32_buf(&ids, out, cap, out_len) }
     })
@@ -727,13 +748,11 @@ pub unsafe extern "C" fn ba_actor_part(
         let out = pointer(out)?;
         let (entity, name) = unsafe { (text(entity)?, text(part)?) };
         let id = engine::with_engine(scene, |ctx| {
-            let (_, binding) = bound(ctx, &entity)?;
-            let object = binding
-                .parts
-                .iter()
-                .find(|part| part.name == name)
-                .and_then(|part| parts::find(ctx.engine, part))
-                .map(|(object, _)| object)
+            let (object, binding) = bound(ctx, &entity)?;
+            let held = parts::find(ctx.engine, object, &binding);
+            let object = (binding.parts.iter().zip(held))
+                .find(|(part, _)| part.name == name)
+                .and_then(|(_, held)| Some(held?.0))
                 .ok_or_else(|| invalid(&format!("actor '{entity}' has no part '{name}'")))?;
             Ok(ctx.intern_object(object))
         })?;
@@ -780,7 +799,9 @@ pub fn actor_part_objects(engine: &NativeEngine) -> std::result::Result<HashSet<
     let mut names = HashSet::new();
     for object in engine.items(Kind::Object) {
         if let Some(binding) = read_binding(engine, object).map_err(|e| e.message)? {
-            names.extend(binding.parts.into_iter().map(|part| part.object));
+            for (object, _) in parts::find(engine, object, &binding).into_iter().flatten() {
+                names.insert(engine.value(object).map_err(|e| e.message)?.id_name().to_owned());
+            }
         }
     }
     Ok(names)
@@ -804,6 +825,7 @@ mod tests {
                 points: 9,
                 topology: 3,
                 extras: 4,
+                hidden: Some(true),
             }],
             bake: Some(bake::Bake {
                 path: "/tmp/a.bsc".into(),
@@ -816,5 +838,9 @@ mod tests {
         let bytes = binding.encode();
         assert_eq!(Binding::decode(&bytes).unwrap(), binding);
         assert!(Binding::decode(&bytes[..bytes.len() - 1]).is_err());
+        // Bindings from before parts told whether they are hidden end five bytes earlier.
+        let mut old = binding;
+        old.parts[0].hidden = None;
+        assert_eq!(Binding::decode(&bytes[..bytes.len() - 5]).unwrap(), old);
     }
 }

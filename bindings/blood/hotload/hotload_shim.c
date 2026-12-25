@@ -1103,3 +1103,22 @@ BA_HIDDEN BaStatus ba_scene_garment_stats(BaScene scene, uint32_t index, BaGarme
 BA_HIDDEN BaStatus ba_garment_material(const char *name, BaGarmentMaterial *out) {
   BA_REQ_API(); return BA_TLS_HOST->garment_material(name, out);
 }
+BA_HIDDEN BaStatus ba_scene_get_render_settings(BaScene scene, BaRenderSettings *settings) {
+  BA_REQ_API(); return BA_TLS_HOST->scene_get_render_settings(scene, settings);
+}
+BA_HIDDEN BaStatus ba_scene_set_render_settings(BaScene scene, const BaRenderSettings *settings) {
+  BA_REQ_API(); return BA_TLS_HOST->scene_set_render_settings(scene, settings);
+}
+BA_HIDDEN BaStatus ba_light_link(BaScene scene, uint32_t id, uint32_t links,
+                                 const uint32_t *objects, size_t count, uint32_t exclude) {
+  BA_REQ_API(); return BA_TLS_HOST->light_link(scene, id, links, objects, count, exclude);
+}
+BA_HIDDEN BaStatus ba_mesh_read(BaScene scene, uint32_t id, uint32_t evaluated, BaMeshInfo *info,
+                                float *positions, float *uvs,
+                                uint32_t *face_offsets, uint32_t *corner_points,
+                                uint32_t *face_materials, uint8_t *face_flat, uint32_t *triangles,
+                                uint32_t *triangle_faces, uint32_t *sharp_edges) {
+  BA_REQ_API(); return BA_TLS_HOST->mesh_read(scene, id, evaluated, info, positions, uvs, face_offsets,
+                                         corner_points, face_materials, face_flat, triangles,
+                                         triangle_faces, sharp_edges);
+}

@@ -1480,20 +1480,21 @@ fn direct_engine_link_asset_with_override() {
     engine
         .defer_edit_no_flush(|engine| {
             let ((), edited) = ba_ffi::with_engine_scene(engine, |s| {
-                ok(
-                    unsafe {
+                // Asking for the size first must not link it a second time.
+                for (room, status) in [(0, BaStatus::BufferTooSmall), (8, BaStatus::Ok)] {
+                    let linked = unsafe {
                         ba_scene_link_asset(
                             s,
                             c_path.as_ptr(),
                             c"MasterCrate".as_ptr(),
                             1,
                             out_ids.as_mut_ptr(),
-                            out_ids.len(),
+                            room,
                             &mut out_len,
                         )
-                    },
-                    "scene_link_asset",
-                );
+                    };
+                    assert_eq!(linked, status);
+                }
                 assert_eq!(out_len, 1);
                 let id = out_ids[0];
                 assert_ne!(id, BA_INVALID_ID);
@@ -1508,6 +1509,11 @@ fn direct_engine_link_asset_with_override() {
     assert!(edited_flag);
     engine.flush_deferred().unwrap();
 
+    let copies = (engine.items(Kind::Object).into_iter())
+        .filter(|&o| engine.get_json(o, "name").unwrap().as_str().unwrap().starts_with("MasterCrate"))
+        .count();
+    // The object in its library and the override of it.
+    assert_eq!(copies, 2);
     let object = engine.find(Kind::Object, "MasterCrate").unwrap();
     let mesh = engine.ptr(object, "data").unwrap().unwrap();
     let geometry = engine.mesh_geometry(mesh).unwrap();
@@ -2785,7 +2791,7 @@ fn host_api_v3_layout_and_size() {
     assert_eq!(api.struct_size as usize, std::mem::size_of::<BaHostApi>());
     assert_eq!(
         std::mem::size_of::<BaHostApi>(),
-        8 + 302 * std::mem::size_of::<usize>()
+        8 + 306 * std::mem::size_of::<usize>()
     );
 }
 
@@ -5111,4 +5117,1110 @@ fn direct_engine_child_of_follows_its_target() {
             assert_vec3([t[3], t[7], t[11]], place);
         }
     }
+}
+
+/// Joined objects keep their materials, face by face, whatever slots the target had.
+#[test]
+fn joined_objects_keep_their_materials() {
+    let mut engine = NativeEngine::new().unwrap();
+    let mut overlay = EngineOverlay::default();
+    let cube = cube_geometry();
+    let materials: Vec<_> = (["Brass", "Red", "Blue"].iter())
+        .map(|name| engine.create(Kind::Material, name).unwrap())
+        .collect();
+    // Which materials each object has, and the slot of its faces: the last one.
+    let parts = [
+        ("Rim", vec![0]),
+        ("Gem", vec![1]),
+        ("Pin", vec![2, 0]),
+        ("Cap", vec![1]),
+    ];
+    for (name, slots) in &parts {
+        let object = create_mesh_object(&mut engine, name, &cube);
+        for &slot in slots {
+            engine.append_material(object, materials[slot]).unwrap();
+        }
+        let mut geometry = cube.clone();
+        let faces = geometry.face_offsets.len() - 1;
+        geometry.material_indices = vec![slots.len() as i32 - 1; faces];
+        engine.mesh_replace(object, &geometry).unwrap();
+    }
+    engine.flush_deferred().unwrap();
+    on_scene(&mut engine, &mut overlay, |scene| {
+        let rim = find_id(scene, "Rim");
+        let others = ["Gem", "Pin", "Cap"].map(|name| find_id(scene, name));
+        ok(
+            unsafe { ba_mesh_join(scene, rim, others.as_ptr(), others.len()) },
+            "join",
+        );
+    });
+    let rim = engine.find(Kind::Object, "Rim").unwrap();
+    let slots = engine.material_slots(rim).unwrap();
+    assert_eq!(
+        slots,
+        materials.iter().copied().map(Some).collect::<Vec<_>>()
+    );
+    let mesh = engine.ptr(rim, "data").unwrap().unwrap();
+    let faces = engine.mesh_geometry(mesh).unwrap().material_indices;
+    let per_part = cube.face_offsets.len() - 1;
+    let expected: Vec<i32> = [0, 1, 0, 1]
+        .into_iter()
+        .flat_map(|slot| vec![slot; per_part])
+        .collect();
+    assert_eq!(faces, expected);
+}
+
+fn body(scene: u64, id: u32, shape: u32, half: [f32; 3], mass: f32) -> BaBody {
+    BaBody {
+        scene,
+        id,
+        shape,
+        half,
+        mass,
+        velocity: [0.0; 3],
+        angular_velocity: [0.0; 3],
+        friction: 0.5,
+        restitution: 0.1,
+        linear_damping: 0.0,
+        angular_damping: 0.0,
+    }
+}
+
+fn bake_rigid(scene: u64, frames: u32, bodies: &[BaBody]) -> BaStatus {
+    let config = BaRigid {
+        frames,
+        fps: 24.0,
+        gravity: [0.0, 0.0, -9.81],
+        substeps: 6,
+        iterations: 4,
+        budget_bytes: 1 << 30,
+    };
+    unsafe { ba_scene_rigid(scene, &config, bodies.as_ptr(), bodies.len()) }
+}
+
+/// A tilted box above a floor that is lifted from frame 24 on.
+fn rigid_boxes(scene: u64) -> [BaBody; 2] {
+    let mut ids = [0; 2];
+    for (id, (name, size)) in ids
+        .iter_mut()
+        .zip([(c"Floor", [6.0, 6.0, 0.2]), (c"Crate", [1.0, 0.6, 0.4])])
+    {
+        let [x, y, z] = size;
+        ok(
+            unsafe { ba_scene_primitive(scene, name.as_ptr(), 0, x, y, z, 0, id) },
+            "box",
+        );
+    }
+    for (channel, id, frame, [x, y, z]) in [
+        (0, ids[1], 0, [0.0, 0.0, 2.5]),
+        (1, ids[1], 0, [0.4, 0.0, 0.0]),
+        (3, ids[0], 24, [0.0; 3]),
+        (3, ids[0], 47, [0.0, 0.0, 1.0]),
+    ] {
+        ok(ba_scene_pose(scene, id, channel, frame, x, y, z), "pose");
+    }
+    [
+        body(scene, ids[0], 0, [3.0, 3.0, 0.1], 0.0),
+        body(scene, ids[1], 0, [0.5, 0.3, 0.2], 1.0),
+    ]
+}
+
+#[test]
+fn direct_engine_rigid_bodies_move_as_in_a_standalone_scene() {
+    let frames = [0, 6, 12, 23, 47];
+    let mut standalone = 0u64;
+    ok(unsafe { ba_scene_new(&mut standalone) }, "scene_new");
+    let bodies = rigid_boxes(standalone);
+    ok(bake_rigid(standalone, 48, &bodies), "standalone bake");
+    let expected = frames.map(|frame| {
+        ok(ba_scene_frame(standalone, frame), "scene frame");
+        object_bounds(standalone, bodies[1].id, true)
+    });
+    unsafe { ba_scene_free(standalone) };
+
+    let mut engine = NativeEngine::new().unwrap();
+    let mut overlay = EngineOverlay::default();
+    on_scene(&mut engine, &mut overlay, |scene| {
+        ok(bake_rigid(scene, 48, &rigid_boxes(scene)), "bake");
+    });
+    let lowest = |engine: &mut NativeEngine, overlay: &mut EngineOverlay, frame| {
+        world_points(&export_scene_snapshot(engine, overlay, frame), "Crate")
+            .iter()
+            .fold([f32::MAX, f32::MIN], |[lo, hi], p| [lo.min(p.z), hi.max(p.z)])
+    };
+    for (frame, want) in frames.into_iter().zip(expected) {
+        let [lo, hi] = lowest(&mut engine, &mut overlay, frame);
+        assert!((lo - want.min[2]).abs() < 1e-3, "frame {frame}: {lo} is not {want:?}");
+        assert!((hi - want.max[2]).abs() < 1e-3, "frame {frame}: {hi} is not {want:?}");
+    }
+    let heights = frames.map(|frame| lowest(&mut engine, &mut overlay, frame)[0]);
+    assert!(heights[0] > 2.0 && heights[3] < 0.2, "the crate did not fall: {heights:?}");
+    assert!(heights[4] > 1.0, "the floor did not lift the crate: {heights:?}");
+
+    // The result is part of the document, not of the session.
+    let crate_object = engine.find(Kind::Object, "Crate").unwrap();
+    assert!(engine.bound_action(crate_object).unwrap().is_some());
+    let mut nothing = EngineOverlay::default();
+    assert_eq!(lowest(&mut engine, &mut nothing, 23)[0], heights[3]);
+
+    // A second bake replaces the first, however long that was.
+    let bake = |engine: &mut NativeEngine, overlay: &mut EngineOverlay, frames| {
+        on_scene(engine, overlay, |scene| {
+            let [floor, falling] = ["Floor", "Crate"].map(|name| find_id(scene, name));
+            let bodies = [
+                body(scene, floor, 0, [3.0, 3.0, 0.1], 0.0),
+                body(scene, falling, 0, [0.5, 0.3, 0.2], 1.0),
+            ];
+            (bake_rigid(scene, frames, &bodies), ba_ffi::last_error_string())
+        })
+    };
+    let actions = engine.items(Kind::Action).len();
+    engine.frame_set(30).unwrap();
+    assert_eq!(bake(&mut engine, &mut overlay, 7).0, BaStatus::Ok);
+    assert_eq!(engine.items(Kind::Action).len(), actions);
+    assert!((lowest(&mut engine, &mut overlay, 6)[0] - heights[1]).abs() < 1e-3);
+    assert_eq!(
+        lowest(&mut engine, &mut overlay, 23),
+        lowest(&mut engine, &mut overlay, 6)
+    );
+}
+
+#[test]
+fn direct_engine_rigid_body_with_a_pose_of_its_own_is_refused() {
+    let mut engine = NativeEngine::new().unwrap();
+    let mut overlay = EngineOverlay::default();
+    on_scene(&mut engine, &mut overlay, |scene| {
+        let [floor, falling] = rigid_boxes(scene);
+        ok(ba_scene_pose(scene, falling.id, 3, 0, 0.0, 0.0, 2.5), "key");
+        assert_eq!(bake_rigid(scene, 12, &[floor, falling]), BaStatus::InvalidArgument);
+        assert!(ba_ffi::last_error_string().contains("'Crate' must have no parent"));
+        assert_eq!(bake_rigid(scene, 12, &[floor, floor]), BaStatus::InvalidArgument);
+        assert!(ba_ffi::last_error_string().contains("'Floor' is given twice"));
+    });
+}
+
+#[test]
+fn direct_engine_rigid_bodies_see_parents_and_hidden_objects() {
+    let mut engine = NativeEngine::new().unwrap();
+    let mut overlay = EngineOverlay::default();
+    on_scene(&mut engine, &mut overlay, |scene| {
+        let mut bodies = rigid_boxes(scene);
+        let mut lift = 0;
+        ok(
+            unsafe {
+                ba_scene_primitive(scene, c"Lift".as_ptr(), 0, 0.1, 0.1, 0.1, 0, &mut lift)
+            },
+            "box",
+        );
+        let mut table = 0;
+        ok(
+            unsafe {
+                ba_scene_primitive(scene, c"Table".as_ptr(), 0, 4.0, 4.0, 0.2, 0, &mut table)
+            },
+            "box",
+        );
+        ok(ba_scene_pose(scene, lift, 3, 0, 0.0, 0.0, 1.0), "key");
+        ok(ba_scene_pose(scene, lift, 3, 30, 0.0, 0.0, 1.3), "key");
+        ok(ba_scene_parent(scene, table, lift), "parent");
+        ok(ba_object_set_hidden(scene, table, 1), "hide");
+        bodies[0] = body(scene, table, 0, [2.0, 2.0, 0.1], 0.0);
+        ok(ba_scene_pose(scene, bodies[1].id, 1, 0, 0.4, 0.3, 0.2), "pose");
+        ok(bake_rigid(scene, 48, &bodies), "bake");
+    });
+    let snapshot = export_scene_snapshot(&mut engine, &mut overlay, 47);
+    let low = world_points(&snapshot, "Crate")
+        .iter()
+        .fold(f32::MAX, |low, p| low.min(p.z));
+    assert!((low - 1.4).abs() < 0.01, "the crate is not on the lifted table: {low}");
+}
+
+fn cloth_config(frames: u32) -> BaCloth {
+    BaCloth {
+        frames,
+        fps: 24.0,
+        gravity: [0.0, 0.0, -9.81],
+        wind: [0.0; 3],
+        damping: 0.1,
+        substeps: 10,
+        iterations: 1,
+        thickness: 0.01,
+        self_distance: 0.0,
+        pin_compliance: 0.0,
+        speed_limit: 20.0,
+        budget_mb: 512,
+        relax_pins: 0,
+        fabric: 0,
+        kg_m2: 0.0,
+        stretch: 0.0,
+        shear: 0.0,
+        bend: 0.0,
+        drag: 0.0,
+        lift: 0.0,
+        friction: 0.0,
+    }
+}
+
+const JELLY: BaSoftBody = BaSoftBody {
+    resolution: 4,
+    material: 4,
+    density: 0.0,
+    young: 0.0,
+    poisson: 0.0,
+    damping: 0.0,
+    friction: 0.0,
+};
+
+/// A sheet in the air, turned and moved from the origin, with its first edge
+/// as pins, and a block that rises below it.
+fn cloth_and_block(scene: u64) -> ([u32; 2], Vec<f32>) {
+    let n = 12u32;
+    let points: Vec<[f32; 3]> = (0..=n)
+        .flat_map(|y| (0..=n).map(move |x| [x, y].map(|v| v as f32 / n as f32 - 0.5)))
+        .map(|[x, y]| [x, y, 0.0])
+        .collect();
+    let faces: Vec<[u32; 3]> = (0..n)
+        .flat_map(|y| (0..n).map(move |x| y * (n + 1) + x))
+        .flat_map(|i| [[i, i + 1, i + n + 2], [i, i + n + 2, i + n + 1]])
+        .collect();
+    let mut ids = [0; 2];
+    unsafe {
+        ok(
+            ba_scene_add_mesh(
+                scene,
+                c"Sheet".as_ptr(),
+                points.as_ptr().cast(),
+                points.len(),
+                faces.as_ptr().cast(),
+                faces.len(),
+                &mut ids[0],
+            ),
+            "sheet",
+        );
+        ok(
+            ba_scene_primitive(scene, c"Block".as_ptr(), 0, 0.4, 0.4, 0.4, 0, &mut ids[1]),
+            "block",
+        );
+    }
+    for (channel, id, frame, [x, y, z]) in [
+        (0, ids[0], 0, [0.3, 0.0, 1.0]),
+        (1, ids[0], 0, [0.0, 0.0, 0.5]),
+        (3, ids[1], 0, [0.3, 0.0, 0.2]),
+        (3, ids[1], 12, [0.3, 0.0, 0.7]),
+    ] {
+        ok(ba_scene_pose(scene, id, channel, frame, x, y, z), "pose");
+    }
+    let pins = (0..points.len()).map(|i| (i <= n as usize) as u32 as f32);
+    (ids, pins.collect())
+}
+
+fn standalone_points(scene: u64, id: u32, frame: u32) -> BaBounds {
+    ok(ba_scene_frame(scene, frame), "scene frame");
+    object_bounds(scene, id, true)
+}
+
+fn point_bounds(points: &[glam::Vec3]) -> BaBounds {
+    BaBounds {
+        min: points.iter().fold(glam::Vec3::MAX, |a, &b| a.min(b)).into(),
+        max: points.iter().fold(glam::Vec3::MIN, |a, &b| a.max(b)).into(),
+    }
+}
+
+#[test]
+fn direct_engine_cloth_and_soft_body_move_as_in_a_standalone_scene() {
+    let solve = |scene: u64, soft: bool| {
+        let ([sheet, block], pins) = cloth_and_block(scene);
+        let config = cloth_config(16);
+        // A soft body needs a volume: the block falls onto the sheet's place.
+        let status = unsafe {
+            if soft {
+                ba_scene_soft_body(
+                    scene,
+                    block,
+                    &config,
+                    &JELLY,
+                    [0.0; 8].as_ptr(),
+                    8,
+                    &sheet,
+                    1,
+                )
+            } else {
+                ba_scene_cloth(scene, sheet, &config, pins.as_ptr(), pins.len(), &block, 1)
+            }
+        };
+        ok(status, "solve");
+        [sheet, block][soft as usize]
+    };
+    for (soft, name) in [(false, "Sheet"), (true, "Block")] {
+        let mut standalone = 0u64;
+        ok(unsafe { ba_scene_new(&mut standalone) }, "scene_new");
+        let id = solve(standalone, soft);
+        let mut engine = NativeEngine::new().unwrap();
+        let mut overlay = EngineOverlay::default();
+        on_scene(&mut engine, &mut overlay, |scene| {
+            solve(scene, soft);
+        });
+        let start = world_points(&export_scene_snapshot(&mut engine, &mut overlay, 0), name);
+        for frame in [0, 5, 12, 15, 40] {
+            let want = standalone_points(standalone, id, frame);
+            let points = world_points(&export_scene_snapshot(&mut engine, &mut overlay, frame), name);
+            let got = point_bounds(&points);
+            for (a, b) in got.min.iter().chain(&got.max).zip(want.min.iter().chain(&want.max)) {
+                assert!((a - b).abs() < 2e-3, "{name} at {frame}: {got:?} is not {want:?}");
+            }
+            if frame == 15 {
+                let moved = points.iter().zip(&start).map(|(a, b)| a.distance(*b));
+                assert!(moved.fold(0.0, f32::max) > 0.1, "{name} did not move");
+            }
+        }
+        unsafe { ba_scene_free(standalone) };
+    }
+}
+
+#[test]
+fn direct_engine_cloth_leaves_the_document_alone() {
+    let (mut engine, mut overlay) = garment_test_engine();
+    let cape = engine.find(Kind::Object, "Cape").unwrap();
+    let skinned = world_points(&export_scene_snapshot(&mut engine, &mut overlay, 8), "Cape");
+    engine.frame_set(0).unwrap();
+    let before = engine.exact_save().to_vec();
+    let drape = |engine: &mut NativeEngine, overlay: &mut EngineOverlay, group: &std::ffi::CStr| {
+        on_scene(engine, overlay, |scene| {
+            let ids = ["Cape", "Torso"].map(|name| find_id(scene, name));
+            let config = cloth_config(10);
+            let status = unsafe {
+                ba_scene_cloth_vgroup(scene, ids[0], &config, group.as_ptr(), &ids[1], 1)
+            };
+            (status, ba_ffi::last_error_string())
+        })
+    };
+    let (status, message) = drape(&mut engine, &mut overlay, c"Nothing");
+    assert_eq!(status, BaStatus::InvalidArgument);
+    assert!(message.contains("'Cape' has no vertex group 'Nothing'"), "{message}");
+    assert_eq!(drape(&mut engine, &mut overlay, c"Pin").0, BaStatus::Ok);
+    assert_eq!(engine.exact_save(), before, "solving left edits behind");
+
+    // The pins follow the rig, the rest hangs and swings.
+    let cloth = world_points(&export_scene_snapshot(&mut engine, &mut overlay, 8), "Cape");
+    for i in 72..81 {
+        assert!(cloth[i].distance(skinned[i]) < 1e-3, "pin {i} left the rig");
+    }
+    assert!(cloth[4].distance(skinned[4]) > 0.05, "the free edge is still skinned");
+    engine.frame_set(0).unwrap();
+    assert_eq!(engine.exact_save(), before, "rendering changed the document");
+
+    // Modifiers after the rig see the solved cloth, and another solve replaces it.
+    let solid = engine.create_modifier(cape, "SOLIDIFY", "Thickness").unwrap();
+    engine
+        .set_json(solid, "thickness", serde_json::json!(0.02))
+        .unwrap();
+    assert_eq!(drape(&mut engine, &mut overlay, c"Pin").0, BaStatus::Ok);
+    let thick = world_points(&export_scene_snapshot(&mut engine, &mut overlay, 8), "Cape");
+    assert_eq!(thick.len(), 2 * cloth.len());
+    for (i, p) in cloth.iter().enumerate() {
+        let near = thick.iter().map(|q| q.distance(*p)).fold(f32::MAX, f32::min);
+        assert!(near < 0.022, "vertex {i} is {near} from the thick cloth");
+    }
+
+    // One mesh cannot be a cloth and a garment.
+    on_scene(&mut engine, &mut overlay, |scene| {
+        let status = TestWardrobe::cape(scene, 4).declare(scene).0;
+        assert_eq!(status, BaStatus::InvalidArgument);
+        assert!(ba_ffi::last_error_string().contains("already has cloth"));
+    });
+}
+
+/// Settings read as the scene has them, leave it alone when written back, and reach the
+/// saved scene and its export.
+#[test]
+fn render_settings_reach_the_scene_and_its_export() {
+    let mut engine = NativeEngine::new().unwrap();
+    let mut overlay = EngineOverlay::default();
+    create_mesh_object(&mut engine, "Sheet", &sheet_geometry(2));
+    engine.flush_deferred().unwrap();
+    let untouched = engine.exact_save().to_vec();
+    let mut found = BaRenderSettings {
+        struct_size: size_of::<BaRenderSettings>() as u32,
+        ..Default::default()
+    };
+    let ((), edited) = with_engine_scene_overlay(&mut engine, &mut overlay, |scene| unsafe {
+        ok(ba_scene_get_render_settings(scene, &mut found), "read");
+        ok(ba_scene_set_render_settings(scene, &found), "write back");
+    });
+    let standard = BaRenderSettings {
+        max_bounces: 12,
+        diffuse_bounces: 4,
+        glossy_bounces: 4,
+        transmission_bounces: 12,
+        transparent_max_bounces: 8,
+        clamp_direct: 0.0,
+        clamp_indirect: 10.0,
+        adaptive_threshold: 0.01,
+        denoise_prefilter: BA_PREFILTER_ACCURATE,
+        ..found
+    };
+    assert_eq!(found, standard);
+    assert!(!edited);
+    assert_eq!(engine.exact_save(), untouched);
+    // The profile lines of an export and its prefilter code.
+    let exported = |engine: &mut NativeEngine, overlay: &mut EngineOverlay| {
+        let snapshot = export_scene_snapshot(engine, overlay, 1);
+        let find = |tag: &[u8]| {
+            let hit = |slab: &&[u8]| slab.windows(tag.len()).any(|part| part == tag);
+            snapshot
+                .slabs()
+                .map(|slab| slab.bytes())
+                .find(hit)
+                .unwrap()
+                .to_vec()
+        };
+        let text = String::from_utf8(find(b"\ncycles-v1 ")[4..].to_vec()).unwrap();
+        let lines: Vec<_> = text.lines().map(str::to_owned).collect();
+        (lines, u32::from(find(b"BACYC001")[49]))
+    };
+    let (before, prefilter) = exported(&mut engine, &mut overlay);
+    assert_eq!(prefilter, BA_PREFILTER_ACCURATE);
+
+    let wanted = BaRenderSettings {
+        max_bounces: 64,
+        diffuse_bounces: 5,
+        glossy_bounces: 48,
+        transmission_bounces: 33,
+        transparent_max_bounces: 128,
+        clamp_direct: 3.5,
+        clamp_indirect: 0.0,
+        adaptive_threshold: 0.25,
+        denoise_prefilter: BA_PREFILTER_NONE,
+        ..found
+    };
+    on_scene(&mut engine, &mut overlay, |scene| unsafe {
+        ok(ba_scene_set_render_settings(scene, &wanted), "write");
+        for bad in [
+            BaRenderSettings {
+                glossy_bounces: 1025,
+                max_bounces: 7,
+                ..wanted
+            },
+            BaRenderSettings {
+                clamp_direct: f32::NAN,
+                max_bounces: 7,
+                ..wanted
+            },
+            BaRenderSettings {
+                clamp_indirect: -1.0,
+                max_bounces: 7,
+                ..wanted
+            },
+            BaRenderSettings {
+                adaptive_threshold: 1.5,
+                max_bounces: 7,
+                ..wanted
+            },
+            BaRenderSettings {
+                denoise_prefilter: 0,
+                max_bounces: 7,
+                ..wanted
+            },
+            BaRenderSettings {
+                struct_size: 36,
+                max_bounces: 7,
+                ..wanted
+            },
+        ] {
+            assert_eq!(
+                ba_scene_set_render_settings(scene, &bad),
+                BaStatus::InvalidArgument,
+                "{bad:?}"
+            );
+        }
+        // Putting settings back after a failure keeps its reason.
+        let reason = host::last_error_string();
+        assert!(reason.contains("size"), "{reason}");
+        ok_keeping(ba_scene_set_render_settings(scene, &wanted), &reason);
+        let mut read = found;
+        ok(ba_scene_get_render_settings(scene, &mut read), "read again");
+        assert_eq!(read, wanted);
+    });
+    let (after, prefilter) = exported(&mut engine, &mut overlay);
+    assert_eq!(prefilter, BA_PREFILTER_NONE);
+    assert_eq!(before.len(), after.len());
+    let changed: Vec<_> = (before.iter().zip(&after).filter(|(a, b)| a != b))
+        .map(|(_, line)| line.as_str())
+        .collect();
+    assert_eq!(
+        changed,
+        [
+            "cycles-v1 64 5 48 33 128 0 3.5 0 1 1 1 0 1 0 0 1 0 1 10",
+            "cycles-v2 1 0.25 0 1"
+        ]
+    );
+}
+
+fn ok_keeping(status: BaStatus, reason: &str) {
+    assert_eq!(status, BaStatus::Ok);
+    assert_eq!(host::last_error_string(), reason);
+}
+
+/// Light that has to pass twelve clear sheets needs more than the eight a scene allows,
+/// in this scene and in the file it is saved to.
+#[test]
+fn pictures_follow_the_bounce_limits() {
+    if std::env::var_os("BA_CYCLES_WORKER").is_none() {
+        eprintln!("skipped: BA_CYCLES_WORKER is not set");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let shot = |scene: u64, name: &str| {
+        let path = dir.path().join(name);
+        let png = CString::new(path.to_str().unwrap()).unwrap();
+        let film = BaFilm {
+            width: 32,
+            height: 32,
+            samples: 4,
+            columns: 0,
+            shutter: 0.0,
+        };
+        ok(
+            unsafe {
+                ba_scene_render_ex(
+                    scene,
+                    &film,
+                    c"CPU".as_ptr(),
+                    [1u32].as_ptr(),
+                    1,
+                    1,
+                    png.as_ptr(),
+                )
+            },
+            "render",
+        );
+        image::open(path).unwrap().to_rgb8()[(16, 16)][1]
+    };
+    let mut engine = NativeEngine::new().unwrap();
+    let mut overlay = EngineOverlay::default();
+    on_scene(&mut engine, &mut overlay, |scene| unsafe {
+        let mut mats = [0u32; 2];
+        for (mat, kind, socket) in [
+            (0, c"emission", c"emission"),
+            (1, c"transparent_bsdf", c"BSDF"),
+        ] {
+            let base: BaMaterial = std::mem::zeroed();
+            ok(
+                ba_scene_material(scene, kind.as_ptr(), &base, &mut mats[mat]),
+                "material",
+            );
+            let mut node = 0u32;
+            ok(
+                ba_shader_node_add(scene, mats[mat], kind.as_ptr(), &mut node),
+                "node",
+            );
+            ok(
+                ba_shader_output(scene, mats[mat], c"surface".as_ptr(), node, socket.as_ptr()),
+                "output",
+            );
+        }
+        for i in 0..=12 {
+            let z = i as f32 * 0.05;
+            let xyz = [-1.0f32, -1.0, z, 1.0, -1.0, z, 1.0, 1.0, z, -1.0, 1.0, z];
+            let name = CString::new(format!("Sheet{i}")).unwrap();
+            let mut id = 0u32;
+            ok(
+                ba_scene_add_mesh(
+                    scene,
+                    name.as_ptr(),
+                    xyz.as_ptr(),
+                    4,
+                    [0u32, 1, 2, 0, 2, 3].as_ptr(),
+                    2,
+                    &mut id,
+                ),
+                "sheet",
+            );
+            ok(
+                ba_scene_assign(scene, id, mats[usize::from(i > 0)]),
+                "assign",
+            );
+        }
+        let mut view: BaCamera = std::mem::zeroed();
+        (view.eye, view.lens_mm) = ([0.0, -0.001, 2.5], 50.0);
+        let mut camera = 0u32;
+        ok(
+            ba_camera_add(scene, c"View".as_ptr(), &view, &mut camera),
+            "camera",
+        );
+        ok(ba_camera_set_active(scene, camera), "active camera");
+        let standard = shot(scene, "standard.png");
+        let mut settings = BaRenderSettings {
+            struct_size: size_of::<BaRenderSettings>() as u32,
+            ..Default::default()
+        };
+        ok(ba_scene_get_render_settings(scene, &mut settings), "read");
+        settings.transparent_max_bounces = 16;
+        ok(ba_scene_set_render_settings(scene, &settings), "write");
+        let more = shot(scene, "more.png");
+        assert!(
+            standard < 5 && more > 150,
+            "standard {standard}, more {more}"
+        );
+    });
+    let mut opened = NativeEngine::from_bytes(engine.exact_save()).unwrap();
+    on_scene(&mut opened, &mut EngineOverlay::default(), |scene| {
+        let more = shot(scene, "opened.png");
+        assert!(more > 150, "opened {more}");
+    });
+}
+
+struct MeshRead {
+    sizes: BaMeshInfo,
+    positions: Vec<f32>,
+    uvs: Vec<f32>,
+    face_offsets: Vec<u32>,
+    corner_points: Vec<u32>,
+    face_materials: Vec<u32>,
+    face_flat: Vec<u8>,
+    triangles: Vec<u32>,
+    triangle_faces: Vec<u32>,
+    sharp_edges: Vec<u32>,
+}
+
+/// Ask for the sizes, then for everything.
+fn read_mesh(scene: u64, id: u32, evaluated: u32) -> MeshRead {
+    use std::ptr::null_mut;
+    let mut sizes = BaMeshInfo {
+        struct_size: size_of::<BaMeshInfo>() as u32,
+        ..Default::default()
+    };
+    ok(
+        unsafe {
+            ba_mesh_read(
+                scene,
+                id,
+                evaluated,
+                &mut sizes,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+            )
+        },
+        "sizes",
+    );
+    let n = |count: u64| count as usize;
+    let mut read = MeshRead {
+        sizes,
+        positions: vec![0.0; 3 * n(sizes.points)],
+        uvs: vec![0.0; 2 * n(sizes.uvs)],
+        face_offsets: vec![0; n(sizes.faces) + 1],
+        corner_points: vec![0; n(sizes.corners)],
+        face_materials: vec![0; n(sizes.faces)],
+        face_flat: vec![0; n(sizes.faces)],
+        triangles: vec![0; 3 * n(sizes.triangles)],
+        triangle_faces: vec![0; n(sizes.triangles)],
+        sharp_edges: vec![0; 2 * n(sizes.sharp_edges)],
+    };
+    ok(
+        unsafe {
+            ba_mesh_read(
+                scene,
+                id,
+                evaluated,
+                &mut read.sizes,
+                read.positions.as_mut_ptr(),
+                read.uvs.as_mut_ptr(),
+                read.face_offsets.as_mut_ptr(),
+                read.corner_points.as_mut_ptr(),
+                read.face_materials.as_mut_ptr(),
+                read.face_flat.as_mut_ptr(),
+                read.triangles.as_mut_ptr(),
+                read.triangle_faces.as_mut_ptr(),
+                read.sharp_edges.as_mut_ptr(),
+            )
+        },
+        "mesh",
+    );
+    assert_eq!(read.sizes, sizes);
+    read
+}
+
+/// A house front: a square and a gable of five corners with an inward point, in two
+/// materials, with UVs, a flat face and a sharp edge.
+#[test]
+fn a_mesh_is_read_as_it_is_and_as_its_modifiers_leave_it() {
+    let mut engine = NativeEngine::new().unwrap();
+    let mut overlay = EngineOverlay::default();
+    let positions = vec![
+        [0.0, 0.0, 0.0],
+        [2.0, 0.0, 0.0],
+        [2.0, 2.0, 0.0],
+        [0.0, 2.0, 0.0],
+        [2.0, 4.0, 0.0],
+        [1.0, 2.5, 0.0],
+        [0.0, 4.0, 0.0],
+    ];
+    let corner_verts = vec![0, 1, 2, 3, 3, 2, 4, 5, 6];
+    let uvs: Vec<[f32; 2]> = (0..9)
+        .map(|i| [i as f32 * 0.1, 1.0 - i as f32 * 0.1])
+        .collect();
+    let mut geometry = MeshGeometry {
+        positions: positions.clone(),
+        edges: vec![
+            [0, 1],
+            [1, 2],
+            [2, 3],
+            [3, 0],
+            [2, 4],
+            [4, 5],
+            [5, 6],
+            [6, 3],
+        ],
+        face_offsets: vec![0, 4, 9],
+        corner_verts: corner_verts.clone(),
+        uvs: uvs.clone(),
+        material_indices: vec![0, 1],
+        sharp_face: vec![true, false],
+        sharp_edge: vec![false, false, true, false, false, false, false, false],
+    };
+    // The second material has to be there before a face can use it.
+    let materials = std::mem::take(&mut geometry.material_indices);
+    let front = create_mesh_object(&mut engine, "Front", &geometry);
+    for name in ["Wall", "Gable"] {
+        let material = engine.create(Kind::Material, name).unwrap();
+        engine.append_material(front, material).unwrap();
+    }
+    geometry.material_indices = materials;
+    engine.mesh_replace(front, &geometry).unwrap();
+    engine.set_vec(front, "location", &[5.0, 0.0, 0.0]).unwrap();
+    let mut sheet = sheet_geometry(1);
+    sheet.uvs.clear();
+    create_mesh_object(&mut engine, "Bare", &sheet);
+    engine.flush_deferred().unwrap();
+    on_scene(&mut engine, &mut overlay, |scene| {
+        let id = find_id(scene, "Front");
+        let read = read_mesh(scene, id, 0);
+        // In its own space, wherever the object stands.
+        assert_eq!(read.positions, positions.as_flattened());
+        assert_eq!(read.uvs, uvs.as_flattened());
+        assert_eq!(read.face_offsets, [0, 4, 9]);
+        assert_eq!(
+            read.corner_points,
+            corner_verts.iter().map(|&v| v as u32).collect::<Vec<_>>()
+        );
+        assert_eq!(read.face_materials, [0, 1]);
+        assert_eq!(read.face_flat, [1, 0]);
+        assert_eq!(read.sharp_edges, [2, 3]);
+        assert_eq!(read.triangle_faces, [0, 0, 1, 1, 1]);
+        // The triangles cover the faces, facing the same way, the inward point included.
+        let area: Vec<f32> = (read.triangles.as_chunks::<3>().0.iter())
+            .map(|t| {
+                let [a, b, c] =
+                    [t[0], t[1], t[2]].map(|c| positions[corner_verts[c as usize] as usize]);
+                ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])) / 2.0
+            })
+            .collect();
+        assert!(area.iter().all(|a| *a > 0.0), "{area:?}");
+        assert!((area[0] + area[1] - 4.0).abs() < 1e-6);
+        assert!(
+            (area[2..].iter().sum::<f32>() - 2.5).abs() < 1e-6,
+            "{area:?}"
+        );
+
+        let bare = read_mesh(scene, find_id(scene, "Bare"), 0);
+        assert_eq!((bare.sizes.uvs, bare.sizes.sharp_edges), (0, 0));
+
+        assert_eq!(read_mesh(scene, id, 1).positions, read.positions);
+        assert_eq!(read.sizes.matrix_world[12..], [5.0, 0.0, 0.0, 1.0]);
+
+        // Too little room, an unknown layout and what is no mesh are refused.
+        let mut sizes = BaMeshInfo {
+            points: 3,
+            ..read.sizes
+        };
+        let mut some = vec![0.0f32; 9];
+        use std::ptr::null_mut;
+        let mut ask = |sizes: &mut BaMeshInfo, id| unsafe {
+            ba_mesh_read(
+                scene,
+                id,
+                0,
+                sizes,
+                some.as_mut_ptr(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+            )
+        };
+        assert_eq!(ask(&mut sizes, id), BaStatus::BufferTooSmall);
+        assert_eq!(sizes, read.sizes);
+        sizes.struct_size = 8;
+        assert_eq!(ask(&mut sizes, id), BaStatus::InvalidArgument);
+        assert_eq!(
+            ask(&mut read_mesh(scene, id, 0).sizes, 9999),
+            BaStatus::InvalidArgument
+        );
+    });
+    let modifier = engine.create_modifier(front, "SUBSURF", "Smooth").unwrap();
+    engine
+        .set_json(modifier, "levels", serde_json::json!(1))
+        .unwrap();
+    engine
+        .set_json(modifier, "render_levels", serde_json::json!(1))
+        .unwrap();
+    on_scene(&mut engine, &mut overlay, |scene| {
+        let id = find_id(scene, "Front");
+        assert_eq!(read_mesh(scene, id, 0).sizes.points, 7);
+        let smooth = read_mesh(scene, id, 1);
+        // One quad per corner; a point per point, edge and face.
+        assert_eq!((smooth.sizes.faces, smooth.sizes.points), (9, 7 + 8 + 2));
+        assert_eq!(smooth.face_materials, [0, 0, 0, 0, 1, 1, 1, 1, 1]);
+        assert_eq!(smooth.sizes.uvs, smooth.sizes.corners);
+    });
+}
+
+/// A red cube at x = -2 and a turned blue one at x = 3, as files bring them.
+fn two_cubes(dir: &std::path::Path, name: &str) -> CString {
+    let path = CString::new(dir.join(name).to_str().unwrap()).unwrap();
+    let mut engine = NativeEngine::new().unwrap();
+    for (name, x, turn) in [("Left", -2.0, 0.0), ("Right", 3.0, 0.5)] {
+        let object = create_mesh_object(&mut engine, name, &cube_geometry());
+        let material = engine.create(Kind::Material, name).unwrap();
+        engine.append_material(object, material).unwrap();
+        engine.set_vec(object, "location", &[x, 0.0, 0.0]).unwrap();
+        engine
+            .set_vec(object, "rotation_euler", &[0.0, 0.0, turn])
+            .unwrap();
+    }
+    engine.flush_deferred().unwrap();
+    if name.ends_with(".blend") {
+        std::fs::write(dir.join(name), engine.exact_save()).unwrap();
+        return path;
+    }
+    ba_ffi::with_engine_scene(&mut engine, |scene| {
+        ok(
+            unsafe { ba_scene_export_asset(scene, 1, path.as_ptr()) },
+            "export",
+        );
+    });
+    path
+}
+
+/// Files of every kind come into a live scene, with their parts by name, can be placed, and
+/// are still known after saving and opening.
+#[test]
+fn assets_are_imported_into_a_live_scene() {
+    let dir = tempfile::tempdir().unwrap();
+    // Whether the parts of a file go by its own names.
+    for (ext, apart) in [
+        ("glb", true),
+        ("blend", true),
+        ("obj", true),
+        ("fbx", false),
+        ("usda", false),
+        ("ply", false),
+        ("stl", false),
+    ] {
+        let path = two_cubes(dir.path(), &format!("two.{ext}"));
+        let mut engine = NativeEngine::new().unwrap();
+        let mut asset = u32::MAX;
+        on_scene(&mut engine, &mut EngineOverlay::default(), |scene| unsafe {
+            match ext {
+                "glb" => ok(ba_scene_import(scene, path.as_ptr(), 1, &mut asset), ext),
+                "blend" => ok(ba_scene_import(scene, path.as_ptr(), 0, &mut asset), ext),
+                _ => ok(ba_scene_import_asset(scene, path.as_ptr(), &mut asset), ext),
+            }
+            ok(
+                ba_scene_asset_pose(scene, asset, 0, c"".as_ptr(), 10.0, 0.0, 0.0),
+                "place",
+            );
+        });
+        // A mesh of a `.blend` keeps its shading: this one is smooth all over.
+        if ext == "blend" {
+            let object = engine.find(Kind::Object, "Left").unwrap();
+            let mesh = engine.ptr(object, "data").unwrap().unwrap();
+            let geometry = engine.mesh_geometry(mesh).unwrap();
+            assert_eq!(geometry.sharp_face, [false; 6]);
+            assert_eq!(geometry.sharp_edge, [false; 12]);
+        }
+        let mut opened = NativeEngine::from_bytes(engine.exact_save()).unwrap();
+        for engine in [&mut engine, &mut opened] {
+            let objects: Vec<String> = (engine.items(Kind::Object).into_iter())
+                .map(|object| {
+                    engine
+                        .get_json(object, "name")
+                        .unwrap()
+                        .as_str()
+                        .unwrap()
+                        .to_owned()
+                })
+                .filter(|name| name.starts_with("Asset.") || name == "Left" || name == "Right")
+                .collect();
+            on_scene(engine, &mut EngineOverlay::default(), |scene| {
+                let extent = |id: u32| {
+                    let mut bounds = BaBounds::default();
+                    ok(
+                        unsafe { ba_object_bounds(scene, id, 1, &mut bounds) },
+                        "bounds",
+                    );
+                    (bounds.min[0], bounds.max[0])
+                };
+                let part = |name: &std::ffi::CStr| {
+                    let mut part = 0u32;
+                    ok(
+                        unsafe { ba_scene_part(scene, asset, name.as_ptr(), &mut part) },
+                        ext,
+                    );
+                    extent(part)
+                };
+                let near = |(a, b): (f32, f32), (c, d): (f32, f32)| {
+                    assert!(
+                        (a - c).abs() < 1e-3 && (b - d).abs() < 1e-3,
+                        "{ext}: {a} {b}, not {c} {d}"
+                    );
+                };
+                // Half the width of the cube turned by half a radian.
+                let half = 0.5f32.cos() + 0.5f32.sin();
+                if apart {
+                    near(part(c"Left"), (7.0, 9.0));
+                    near(part(c"Right"), (13.0 - half, 13.0 + half));
+                }
+                let all = (objects.iter().map(|name| extent(find_id(scene, name))))
+                    .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
+                    .unwrap();
+                near(all, (7.0, 13.0 + half));
+            });
+        }
+    }
+}
+
+/// A GLB with one triangle whose colour, normal, roughness and metal come from images.
+fn textured_glb(path: &std::path::Path, colour: &[u8], data: &[u8]) {
+    let mut bin: Vec<u8> = Vec::new();
+    let floats = |values: &[f32]| {
+        values
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>()
+    };
+    let mut views = Vec::new();
+    for part in [
+        floats(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
+        floats(&[0.0, 0.0, 1.0, 0.0, 0.0, 1.0]),
+        colour.to_vec(),
+        data.to_vec(),
+    ] {
+        views.push(
+            serde_json::json!({"buffer": 0, "byteOffset": bin.len(), "byteLength": part.len()}),
+        );
+        bin.extend(part);
+        bin.resize(bin.len().next_multiple_of(4), 0);
+    }
+    let json = serde_json::json!({
+        "asset": {"version": "2.0"}, "scene": 0,
+        "scenes": [{"nodes": [0]}],
+        "nodes": [{"mesh": 0, "name": "Sign"}],
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0, "TEXCOORD_0": 1}, "material": 0}]}],
+        "materials": [{
+            "pbrMetallicRoughness": {
+                "baseColorTexture": {"index": 0},
+                "metallicRoughnessTexture": {"index": 1},
+            },
+            "normalTexture": {"index": 1},
+        }],
+        "textures": [{"source": 0}, {"source": 1}],
+        "images": [
+            {"bufferView": 2, "mimeType": "image/png"},
+            {"bufferView": 3, "mimeType": "image/png"},
+        ],
+        "accessors": [
+            {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3",
+             "min": [0.0, 0.0, 0.0], "max": [1.0, 1.0, 0.0]},
+            {"bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC2"},
+        ],
+        "bufferViews": views,
+        "buffers": [{"byteLength": bin.len()}],
+    });
+    let mut json = json.to_string().into_bytes();
+    json.resize(json.len().next_multiple_of(4), b' ');
+    let mut file = b"glTF".to_vec();
+    let total = 12 + 8 + json.len() + 8 + bin.len();
+    for word in [2, total as u32, json.len() as u32] {
+        file.extend(word.to_le_bytes());
+    }
+    file.extend(b"JSON");
+    file.extend(json);
+    file.extend((bin.len() as u32).to_le_bytes());
+    file.extend(b"BIN\0");
+    file.extend(bin);
+    std::fs::write(path, file).unwrap();
+}
+
+/// Imported materials bring their images, and a `.blend` its materials as they are.
+#[test]
+fn imported_materials_keep_their_images() {
+    let dir = tempfile::tempdir().unwrap();
+    let png = |rgb: [u8; 3]| {
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::RgbImage::from_pixel(4, 4, image::Rgb(rgb))
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .unwrap();
+        bytes.into_inner()
+    };
+    let (colour, data) = (png([200, 40, 20]), png([128, 128, 255]));
+    textured_glb(&dir.path().join("sign.glb"), &colour, &data);
+
+    let import = |file: &str, kind: u32| {
+        let path = CString::new(dir.path().join(file).to_str().unwrap()).unwrap();
+        let mut engine = NativeEngine::new().unwrap();
+        on_scene(&mut engine, &mut EngineOverlay::default(), |scene| {
+            let mut asset = 0u32;
+            ok(
+                unsafe { ba_scene_import(scene, path.as_ptr(), kind, &mut asset) },
+                file,
+            );
+        });
+        engine
+    };
+    // The nodes of a material, and its images with what they are read as.
+    let look = |engine: &NativeEngine| {
+        let object = engine.find(Kind::Object, "Asset.0.Mesh.0").unwrap();
+        let material = engine.material_slots(object).unwrap()[0].unwrap();
+        let tree = engine.node_tree(material).unwrap().unwrap();
+        let mut nodes: Vec<String> = (engine.nodes(tree).unwrap().into_iter())
+            .map(|node| engine.value(node).unwrap().string("idname").to_owned())
+            .collect();
+        nodes.sort();
+        let mut images: Vec<_> = (engine.items(Kind::Image).into_iter())
+            .map(|image| {
+                let space = engine.get_json(image, "colorspace_settings.name").unwrap();
+                let bytes = engine.image_packed_bytes(image).unwrap().unwrap();
+                (space.as_str().unwrap().to_owned(), bytes)
+            })
+            .collect();
+        images.sort();
+        (nodes, images)
+    };
+    let glb = import("sign.glb", 1);
+    let (nodes, images) = look(&glb);
+    let count = |name: &str| nodes.iter().filter(|node| *node == name).count();
+    assert_eq!(
+        (count("ShaderNodeTexImage"), count("ShaderNodeNormalMap")),
+        (4, 1),
+        "{nodes:?}"
+    );
+    // One image for all that read the same file the same way.
+    assert_eq!(
+        images,
+        [("Non-Color".to_owned(), data), ("sRGB".to_owned(), colour)]
+    );
+
+    std::fs::write(dir.path().join("sign.blend"), glb.exact_save()).unwrap();
+    assert_eq!(look(&import("sign.blend", 0)), (nodes, images));
 }

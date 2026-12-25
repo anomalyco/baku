@@ -324,7 +324,20 @@ static int32_t op_root(void *ctx, uint64_t scene, const uint8_t *req, size_t n, 
     return w.status;
 }
 
-static const BaExtOpDesc OPS[] = {{"baku.test_actor.root", "Package root", 0, 0, 0, 0, op_root}};
+/* How often it ran, in a reply of 5000 bytes. */
+static int32_t op_count(void *ctx, uint64_t scene, const uint8_t *req, size_t n, BaExtBuffer *out) {
+    static uint32_t runs;
+    static const uint8_t rest[4996];
+    BaWriter w = ba_writer(out);
+    (void)ctx; (void)scene; (void)req; (void)n;
+    ba_w_u32(&w, ++runs);
+    ba_w_bytes(&w, rest, sizeof rest);
+    return w.status;
+}
+
+static const BaExtOpDesc OPS[] = {
+    {"baku.test_actor.root", "Package root", 0, 0, 0, 0, op_root},
+    {"baku.test_actor.count", "Runs so far", 0, 0, 0, 0, op_count}};
 static const BaExtStateSlotDesc SLOTS[] = {
     {"baku.test_actor.v1", STATE_MAGIC, 1, sizeof(State), 0, default_state, validate, NULL}};
 static const BaExtEvaluatorDesc EVALS[] = {
@@ -345,7 +358,7 @@ static const BaExtDescriptor DESC = {
     .version = "1.0.0",
     .name = "Test actor",
     .summary = "Leaning sphere with strands",
-    .ops = OPS, .op_count = 1,
+    .ops = OPS, .op_count = 2,
     .state_slots = SLOTS, .state_slot_count = 1,
     .evaluators = EVALS, .evaluator_count = 1,
     .actors = ACTORS, .actor_count = 1,

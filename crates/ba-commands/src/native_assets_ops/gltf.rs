@@ -1335,6 +1335,16 @@ fn decode(
     if model.meshes.is_empty() && model.cameras.is_empty() && model.lights.is_empty() {
         return Err("the glTF scene has no mesh, camera or light".into());
     }
+    // COLOR_0 multiplies the base colour. A material that is also on a mesh without colours
+    // is left alone: it would turn black there.
+    for (index, material) in model.materials.iter_mut().enumerate() {
+        let mut wearers = (model.meshes.iter()).filter(|mesh| mesh.slots.contains(&Some(index)));
+        let first = |mesh: &Mesh| mesh.colors.first().map(|(name, _)| name.clone());
+        material.vertex_color = wearers.next().and_then(first);
+        if wearers.any(|mesh| first(mesh) != material.vertex_color) {
+            material.vertex_color = None;
+        }
+    }
     model.sanitize()?;
     Ok(model)
 }

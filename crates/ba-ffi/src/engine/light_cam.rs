@@ -5,8 +5,8 @@ use super::{
     object_kind_code, read_id_name, shim_err,
 };
 use crate::Result;
-use crate::film::{BaCamera, BaCameraEx, BaLight, aim};
-use ba_core::dom::{Handle, Kind, NativeEngine};
+use crate::film::{BA_LINK_LIGHT, BA_LINK_SHADOW, BaCamera, BaCameraEx, BaLight, aim};
+use ba_core::dom::{Handle, Kind, LightLink, NativeEngine};
 use glam::{EulerRot, Mat4, Quat, Vec2, Vec3};
 use serde_json::{Value as JsonValue, json};
 use std::collections::HashSet;
@@ -437,6 +437,34 @@ pub(crate) fn light_set_visibility(ctx: &mut EngineCtx<'_>, id: u32, mask: u32) 
             .set_bool(obj, path, mask & (1 << bit) != 0)
             .map_err(shim_err)?;
     }
+    ctx.mark_edited();
+    Ok(())
+}
+
+pub(crate) fn light_link(
+    ctx: &mut EngineCtx<'_>,
+    id: u32,
+    links: u32,
+    objects: &[u32],
+    exclude: bool,
+) -> Result {
+    let (light, _) = light_data_and_object(ctx, id)?;
+    let objects: Vec<_> = (objects.iter())
+        .map(|&object| ctx.resolve_object(object))
+        .collect::<Result<_>>()?;
+    ctx.engine
+        .transaction(|engine| {
+            for (flag, link) in [
+                (BA_LINK_LIGHT, LightLink::Receivers),
+                (BA_LINK_SHADOW, LightLink::Blockers),
+            ] {
+                if links & flag != 0 {
+                    engine.link_light(light, link, &objects, exclude)?;
+                }
+            }
+            Ok(())
+        })
+        .map_err(shim_err)?;
     ctx.mark_edited();
     Ok(())
 }

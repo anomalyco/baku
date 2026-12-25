@@ -173,6 +173,7 @@ pub unsafe extern "C" fn ba_ext_root(
 }
 
 /// Invoke any registered `ba-ext` v2 typed operation (`op_name`) with packed binary `req_ptr`.
+/// The operation runs once, also when its reply has to be asked for again with more room.
 ///
 /// # Safety
 /// `op_name` must be a readable UTF-8 C string. `req_ptr` must be valid for `req_len` bytes when
@@ -194,24 +195,33 @@ pub unsafe extern "C" fn ba_ext_call(
         } else {
             unsafe { slice(req_ptr, req_len) }?
         };
-        let reg = native_ext_registry();
-        // Do not borrow the active engine (or SCENES table) across call_op:
-        // native extensions may call back into ba_* on the same scene/thread.
-        let resp = reg.call_op(&op, scene, req).map_err(engine)?;
-        if scene != 0 {
-            if engine::is_engine_scene(scene) {
-                let _ = engine::with_engine(scene, |ctx| {
-                    ctx.mark_edited();
-                    Ok(())
-                });
-            } else {
-                let _ = with(&SCENES, scene, |d| {
-                    d.edited = true;
-                    Ok(())
-                });
+        pointer(out_len)?;
+        let run = || {
+            // Do not borrow the active engine (or SCENES table) across call_op:
+            // native extensions may call back into ba_* on the same scene/thread.
+            let resp = native_ext_registry()
+                .call_op(&op, scene, req)
+                .map_err(engine)?;
+            if scene != 0 {
+                if engine::is_engine_scene(scene) {
+                    let _ = engine::with_engine(scene, |ctx| {
+                        ctx.mark_edited();
+                        Ok(())
+                    });
+                } else {
+                    let _ = with(&SCENES, scene, |d| {
+                        d.edited = true;
+                        Ok(())
+                    });
+                }
             }
-        }
-        copy_out_bytes(&resp, out_ptr, out_cap, out_len)
+            Ok(resp)
+        };
+        reply::once(
+            reply::call("ba_ext_call", scene, &[op.as_bytes(), req]),
+            run,
+            |resp: &Vec<u8>| copy_out_bytes(resp, out_ptr, out_cap, out_len),
+        )
     })
 }
 

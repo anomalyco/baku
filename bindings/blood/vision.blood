@@ -57,6 +57,8 @@ pub struct Views {
     pub columns: u32 = 0
 }
 pub fn Scene.views(s: Scene, preset: str, film: Film, path: str, options: Views) needs { Baku } fails { BaError } {
+    let before = begin_settings(s, film.settings)?
+    defer end_settings(s, before)?
     let cfg: [BaFilm; 1] = [BaFilm { width: film.width, height: film.height, samples: film.samples, columns: options.columns }]
     let ids = selected(s,options.targets)?
     provide { std.mem.Arena } {
@@ -136,6 +138,10 @@ pub fn visual_diff(before: str, after: str, sheet: str) -> Diff needs { Baku } f
     result
 }
 pub fn visual_diff_scenes(before: Scene, frame_a: u32, after: Scene, frame_b: u32, film: Film, path: str) -> Diff needs { Baku } fails { BaError } {
+    let settings_a = begin_settings(before, film.settings)?
+    defer end_settings(before, settings_a)?
+    let settings_b = begin_settings(after, film.settings)?
+    defer end_settings(after, settings_b)?
     let cfg: [BaFilm; 1] = [BaFilm { width: film.width, height: film.height, samples: film.samples, columns: 0, shutter: film.shutter }]
     let result = Diff {}
     provide { std.mem.Arena } {

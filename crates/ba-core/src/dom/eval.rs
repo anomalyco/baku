@@ -181,6 +181,19 @@ impl NativeEngine {
         &self,
         object: super::Handle,
     ) -> Result<Option<ba_blend::mesh::Mesh>> {
+        Ok(self.polygon_mesh_of(object)?.ok())
+    }
+
+    /// [`Self::evaluated_polygon_mesh`], or the reason why its modifiers leave none.
+    pub fn require_polygon_mesh(&self, object: super::Handle) -> Result<ba_blend::mesh::Mesh> {
+        self.polygon_mesh_of(object)?
+            .map_err(|error| ShimError::invalid(format!("{error:#}")))
+    }
+
+    fn polygon_mesh_of(
+        &self,
+        object: super::Handle,
+    ) -> Result<anyhow::Result<ba_blend::mesh::Mesh>> {
         let value = self.value(object)?;
         if value.ty() != "Object" || value.int("type") != 1 {
             return Err(ShimError::invalid("expected a mesh object"));

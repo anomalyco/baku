@@ -134,6 +134,7 @@ pub fn Scene.curves_shape(s: Scene, shape: u32, subdivisions: u32) needs { Baku 
     pub lift: f32 = 0.12
     pub friction: f32 = 0.45
 }
+/// Solves the mesh as cloth from frame 0. `pins` has one weight per vertex.
 pub fn Obj.cloth(o: Obj, c: Cloth, pins: [f32], colliders: [u32]) -> Obj needs { Baku } fails { BaError } {
     let cfg: [Cloth; 1] = [c.clone()]
     expect_ok(Baku.cloth(o.scene.handle,o.id,cfg,pins,colliders))?
@@ -163,17 +164,22 @@ pub fn Obj.cloth(o: Obj, c: Cloth, pins: [f32], colliders: [u32]) -> Obj needs {
 pub fn Obj.body(o: Obj, shape: u32, half: [f32; 3], mass: f32) -> Body {
     Body { scene: o.scene.handle, id: o.id, shape, half, mass }
 }
+/// Solves the bodies from frame 0. Dynamic ones get one location and rotation key per frame.
 pub fn Scene.rigid(s: Scene, c: Rigid, bodies: [Body]) needs { Baku } fails { BaError } {
     let cfg: [Rigid; 1] = [c]
     expect_ok(Baku.rigid(s.handle,cfg,bodies))?
 }
 pub fn Obj.bake_film(o: Obj, f: Film, frame: u32, kind: str, margin: u32, filter: str, path: str) needs { Baku } fails { BaError } {
+    let before = begin_settings(o.scene, f.settings)?
+    defer end_settings(o.scene, before)?
     let cfg: [BaFilm; 1] = [BaFilm { width: f.width, height: f.height, samples: f.samples, columns: 0 }]
     provide { std.mem.Arena } {
         expect_ok(Baku.bake(o.scene.handle,cfg,cstr(f.device)?,frame,o.id,cstr(kind)?,margin,cstr(filter)?,cstr(path)?))?
     }
 }
 pub fn Scene.render_aovs(s: Scene, f: Film, frame: u32, passes: str, path: str) needs { Baku } fails { BaError } {
+    let before = begin_settings(s, f.settings)?
+    defer end_settings(s, before)?
     let cfg: [BaFilm; 1] = [BaFilm { width: f.width, height: f.height, samples: f.samples, columns: 0, shutter: f.shutter }]
     provide { std.mem.Arena } {
         expect_ok(Baku.render_aovs(s.handle,cfg,cstr(f.device)?,frame,cstr(passes)?,cstr(path)?))?
@@ -290,6 +296,8 @@ pub struct ExrOptions {
     pub transparent_film: bool = false
 }
 pub fn Scene.render_exr(s: Scene, f: Film, frame: u32, opts: ExrOptions, path: str) needs { Baku } fails { BaError } {
+    let before = begin_settings(s, f.settings)?
+    defer end_settings(s, before)?
     let cfg: [BaFilm; 1] = [BaFilm { width: f.width, height: f.height, samples: f.samples, columns: 0u32, shutter: f.shutter }]
     provide { std.mem.Arena } {
         expect_ok(Baku.render_exr(
@@ -568,6 +576,76 @@ pub fn Obj.mesh_counts(o: Obj) -> MeshCounts needs { Baku } fails { BaError } {
     let tris = 0u64
     expect_ok(Baku.object_poly_count(o.scene.handle, o.id, mut verts, mut faces, mut tris))?
     MeshCounts { verts, faces, tris }
+}
+
+@derive(Copy) @repr(C)
+pub struct MeshInfo {
+    pub struct_size: u32 = 120
+    pub reserved: u32 = 0
+    pub points: u64 = 0
+    pub corners: u64 = 0
+    pub faces: u64 = 0
+    pub triangles: u64 = 0
+    pub sharp_edges: u64 = 0
+    pub uvs: u64 = 0
+    /// Column-major, from the mesh's space to the world.
+    pub matrix_world: [f32; 16] = [0.0,0.0,0.0,0.0, 0.0,0.0,0.0,0.0, 0.0,0.0,0.0,0.0, 0.0,0.0,0.0,0.0]
+}
+/// A mesh in its own space. Face `f` has the corners `face_offsets[f]` to
+/// `face_offsets[f + 1]`; a corner names its point and has its UV. A triangle is three
+/// corners.
+pub struct MeshData {
+    pub info: MeshInfo
+    pub positions: Vec<f32>
+    pub uvs: Vec<f32>
+    pub face_offsets: Vec<u32>
+    pub corner_points: Vec<u32>
+    /// Material slot of each face, see `material_slots`.
+    pub face_materials: Vec<u32>
+    /// 1 for a face without smooth shading.
+    pub face_flat: Vec<u8>
+    pub triangles: Vec<u32>
+    pub triangle_faces: Vec<u32>
+    /// Two points each.
+    pub sharp_edges: Vec<u32>
+}
+/// Read the mesh of an object as it is stored.
+pub fn Obj.read_mesh(o: Obj) -> MeshData needs { Baku } fails { BaError } { mesh_data(o, 0u32)? }
+/// Read the mesh as shape keys, armature and modifiers leave it at the current frame.
+/// Simulations are not included.
+pub fn Obj.read_evaluated_mesh(o: Obj) -> MeshData needs { Baku } fails { BaError } { mesh_data(o, 1u32)? }
+priv fn mesh_data(o: Obj, evaluated: u32) -> MeshData needs { Baku } fails { BaError } {
+    let info: [MeshInfo; 1] = [MeshInfo {}]
+    let p: Option<[f32]> = .None
+    let t: Option<[f32]> = .None
+    let fo: Option<[u32]> = .None
+    let cp: Option<[u32]> = .None
+    let fm: Option<[u32]> = .None
+    let ff: Option<[u8]> = .None
+    let tr: Option<[u32]> = .None
+    let tf: Option<[u32]> = .None
+    let se: Option<[u32]> = .None
+    expect_ok(Baku.mesh_read(o.scene.handle, o.id, evaluated, mut info, mut p, mut t, mut fo, mut cp, mut fm, mut ff, mut tr, mut tf, mut se))?
+    let positions: Vec<f32> = Vec.filled(info[0].points * 3u64, 0.0f32)
+    let uvs: Vec<f32> = Vec.filled(info[0].uvs * 2u64, 0.0f32)
+    let face_offsets: Vec<u32> = Vec.filled(info[0].faces + 1u64, 0u32)
+    let corner_points: Vec<u32> = Vec.filled(info[0].corners, 0u32)
+    let face_materials: Vec<u32> = Vec.filled(info[0].faces, 0u32)
+    let face_flat: Vec<u8> = Vec.filled(info[0].faces, 0u8)
+    let triangles: Vec<u32> = Vec.filled(info[0].triangles * 3u64, 0u32)
+    let triangle_faces: Vec<u32> = Vec.filled(info[0].triangles, 0u32)
+    let sharp_edges: Vec<u32> = Vec.filled(info[0].sharp_edges * 2u64, 0u32)
+    p = .Some { value: std.Vec.view_of_mut(mut positions) }
+    t = .Some { value: std.Vec.view_of_mut(mut uvs) }
+    fo = .Some { value: std.Vec.view_of_mut(mut face_offsets) }
+    cp = .Some { value: std.Vec.view_of_mut(mut corner_points) }
+    fm = .Some { value: std.Vec.view_of_mut(mut face_materials) }
+    ff = .Some { value: std.Vec.view_of_mut(mut face_flat) }
+    tr = .Some { value: std.Vec.view_of_mut(mut triangles) }
+    tf = .Some { value: std.Vec.view_of_mut(mut triangle_faces) }
+    se = .Some { value: std.Vec.view_of_mut(mut sharp_edges) }
+    expect_ok(Baku.mesh_read(o.scene.handle, o.id, evaluated, mut info, mut p, mut t, mut fo, mut cp, mut fm, mut ff, mut tr, mut tf, mut se))?
+    MeshData { info: info[0], positions, uvs, face_offsets, corner_points, face_materials, face_flat, triangles, triangle_faces, sharp_edges }
 }
 
 /// Remove an object from this scene.

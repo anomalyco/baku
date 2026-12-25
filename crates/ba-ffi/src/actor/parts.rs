@@ -10,26 +10,178 @@ use serde_json::json;
 
 const SUBDIVISION: &str = "Subdivision";
 
-/// The object and data of a part, if both are still what the binding left.
-pub(super) fn find(engine: &NativeEngine, part: &Part) -> Option<(Handle, Handle)> {
-    let object = engine.find(Kind::Object, &part.object).ok()?;
-    let data = engine.ptr(object, "data").ok().flatten()?;
-    let wanted = match part.kind {
-        PartKind::Mesh => Kind::Mesh,
-        PartKind::Curves => Kind::Curves,
+/// Says on an object which part it is. It stays when the object is renamed and goes along
+/// with every copy.
+const PART_KEY: &str = "ba_actor_part";
+
+fn mark(part: &Part) -> Vec<u8> {
+    let kind = match part.kind {
+        PartKind::Mesh => "mesh:",
+        PartKind::Curves => "curves:",
     };
-    (engine.kind(data).ok()? == wanted).then_some((object, data))
+    [kind.as_bytes(), part.name.as_bytes()].concat()
 }
 
-pub(super) fn remove(engine: &mut NativeEngine, part: &Part) -> DomResult<()> {
-    let Some((object, data)) = find(engine, part) else {
-        return Ok(());
-    };
+/// A name without the number that sets a copy apart.
+fn stem(name: &str) -> &str {
+    match name.rsplit_once('.') {
+        Some((stem, number)) if number.len() > 2 && number.bytes().all(|b| b.is_ascii_digit()) => stem,
+        _ => name,
+    }
+}
+
+/// The address of the object of every part of an actor.
+///
+/// A part belongs to the actor that is its parent, and its mark says which part it is. The
+/// name in the binding is no proof: a copied or appended actor still has the names of the
+/// first one. It decides between several of the same mark, and finds the parts in files from
+/// before there were marks. A part that got another parent is still its actor's; of several
+/// actors with its name that is the first in the document, as a copy comes later.
+pub(super) fn resolve(blend: &ba_blend::Blend<'_>, actor: u64, binding: &Binding) -> Vec<Option<u64>> {
+    let mut best: Vec<Option<(u32, u64)>> = vec![None; binding.parts.len()];
+    if binding.parts.is_empty() {
+        return Vec::new();
+    }
+    let marks: Vec<_> = binding.parts.iter().map(mark).collect();
+    for object in blend.ids("OB") {
+        let (name, parent) = (object.id_name(), object.ptr("parent"));
+        let child = parent == actor;
+        if !child && !binding.parts.iter().any(|part| part.object == name) {
+            continue;
+        }
+        let kind = match object.follow("data").map(|data| data.ty()) {
+            Some("Mesh") => PartKind::Mesh,
+            Some("Curves") => PartKind::Curves,
+            _ => continue,
+        };
+        if !child && !stray(blend, actor, parent, name) {
+            continue;
+        }
+        let marked = id_bytes(object, PART_KEY);
+        let rank = |i: usize| {
+            let part = &binding.parts[i];
+            let named = part.object == name;
+            match &marked {
+                _ if part.kind != kind => None,
+                Some(marked) if *marked != marks[i] => None,
+                _ if !child => named.then_some(4),
+                Some(_) => Some(u32::from(!named)),
+                None if named => Some(2),
+                None => (stem(&part.object) == stem(name)).then_some(3),
+            }
+        };
+        let found = (0..best.len())
+            .filter_map(|i| Some((rank(i)?, i)))
+            .filter(|&(rank, i)| best[i].is_none_or(|(held, _)| rank < held))
+            .min();
+        if let Some((rank, i)) = found {
+            best[i] = Some((rank, object.old()));
+        }
+    }
+    best.into_iter().map(|held| Some(held?.1)).collect()
+}
+
+/// Whether an object with another parent than its actor still is that actor's.
+fn stray(blend: &ba_blend::Blend<'_>, actor: u64, parent: u64, name: &str) -> bool {
+    if blend.get(parent).is_some_and(|parent| frame_data::binding(parent).is_some()) {
+        return false;
+    }
+    let first = blend.ids("OB").find(|object| {
+        frame_data::binding(*object)
+            .and_then(|bytes| Binding::decode(bytes).ok())
+            .is_some_and(|binding| binding.parts.iter().any(|part| part.object == name))
+    });
+    first.is_some_and(|first| first.old() == actor)
+}
+
+/// The object and data of every part of an actor that is there.
+pub(super) fn find(engine: &NativeEngine, actor: Handle, binding: &Binding) -> Vec<Option<(Handle, Handle)>> {
+    let objects = resolve(engine.document(), actor.old(), binding);
+    if objects.iter().all(Option::is_none) {
+        return vec![None; objects.len()];
+    }
+    let handles = engine.items(Kind::Object);
+    objects
+        .into_iter()
+        .map(|old| {
+            let object = *handles.iter().find(|handle| Some(handle.old()) == old)?;
+            Some((object, engine.ptr(object, "data").ok()??))
+        })
+        .collect()
+}
+
+pub(super) fn remove(engine: &mut NativeEngine, (object, data): (Handle, Handle)) -> DomResult<()> {
+    let worn = engine.material_slots(data)?.into_iter().flatten().collect();
     engine.remove_object_unlinking(object)?;
-    if engine.value(data)?.int("id.us") == 0 {
+    remove_unused(engine, data)?;
+    drop_looks(engine, worn)
+}
+
+fn set_mark(engine: &mut NativeEngine, object: Handle, part: &Part) -> DomResult<()> {
+    let mark = mark(part);
+    if id_bytes(engine.value(object)?, PART_KEY).as_ref() == Some(&mark) {
+        return Ok(());
+    }
+    engine.idprop_set_bytes(object, PART_KEY, &mark)
+}
+
+/// The object is no longer a part.
+pub(super) fn release(engine: &mut NativeEngine, object: Handle) -> DomResult<()> {
+    if engine.idprop_keys(object)?.iter().any(|key| key == PART_KEY) {
+        engine.idprop_remove(object, PART_KEY)?;
+    }
+    Ok(())
+}
+
+/// Data that another object uses as well, such as that of a linked copy, stays theirs.
+fn own_data(engine: &mut NativeEngine, object: Handle, data: Handle) -> DomResult<Handle> {
+    if engine.get_json(data, "users")?.as_i64() <= Some(1) {
+        return Ok(data);
+    }
+    let copy = engine.copy_id(data)?;
+    engine.set_ptr(object, "data", Some(copy))?;
+    Ok(copy)
+}
+
+/// The part's own plain material, if it still has one that nothing else uses.
+fn own_material(engine: &NativeEngine, object: Handle, data: Handle) -> DomResult<Option<Handle>> {
+    if engine.get_json(data, "users")?.as_i64() > Some(1) {
+        return Ok(None);
+    }
+    let name = engine.value(object)?.id_name().to_owned();
+    for material in engine.material_slots(data)?.into_iter().flatten() {
+        let own = engine.value(material)?.id_name() == name
+            || engine.idprop_keys(material)?.iter().any(|key| key == PART_KEY);
+        if own && engine.get_json(material, "users")?.as_i64() <= Some(1) {
+            return Ok(Some(material));
+        }
+    }
+    Ok(None)
+}
+
+fn remove_unused(engine: &mut NativeEngine, data: Handle) -> DomResult<()> {
+    if engine.get_json(data, "users")? == 0 {
         engine.remove(data)?;
     }
     Ok(())
+}
+
+/// Give a part's object new data in place of the old. The object stays, and with it all
+/// that belongs to it or points at it: collections, parents, constraints, light links.
+fn replace_data(engine: &mut NativeEngine, object: Handle, old: Handle, new: Handle) -> DomResult<()> {
+    let name = engine.get_json(old, "name")?;
+    engine.set_ptr(object, "data", Some(new))?;
+    remove_unused(engine, old)?;
+    engine.set_json(new, "name", name)
+}
+
+/// Pass on whether the evaluator hides a part, but only when that changes: in between it is
+/// up to the scene.
+fn hide(engine: &mut NativeEngine, object: Handle, held: Option<&Part>, hidden: bool) -> DomResult<()> {
+    if held.and_then(|part| part.hidden) == Some(hidden) {
+        return Ok(());
+    }
+    engine.set_json(object, "hide_render", json!(hidden))
 }
 
 fn float_bytes(values: &[f32]) -> Vec<u8> {
@@ -45,10 +197,73 @@ fn linear(byte: u8) -> f32 {
     }
 }
 
+/// Says on a material or image that the setup of an actor made it.
+const MADE_KEY: &str = "ba_actor_made";
+
+/// The materials and images of the document.
+pub(super) fn looks(engine: &NativeEngine) -> HashSet<Handle> {
+    let materials = engine.items(Kind::Material);
+    materials.into_iter().chain(engine.items(Kind::Image)).collect()
+}
+
+/// Remember what a setup made, everything that was not there before.
+pub(super) fn claim(engine: &mut NativeEngine, before: &HashSet<Handle>) -> DomResult<()> {
+    for made in looks(engine).difference(before) {
+        engine.idprop_set_bytes(*made, MADE_KEY, &[1])?;
+    }
+    Ok(())
+}
+
+fn made(engine: &NativeEngine, look: Handle) -> DomResult<bool> {
+    let keys = engine.idprop_keys(look)?;
+    Ok(keys.iter().any(|key| key == MADE_KEY || key == PART_KEY))
+}
+
+/// Remove the materials a part no longer wears, with their images, as far as actors made
+/// them and nothing else uses them.
+fn drop_looks(engine: &mut NativeEngine, worn: Vec<Handle>) -> DomResult<()> {
+    for material in worn {
+        // Several parts may have worn it.
+        if engine.kind(material).is_err()
+            || engine.get_json(material, "users")? != 0
+            || !made(engine, material)?
+        {
+            continue;
+        }
+        let mut images = Vec::new();
+        if let Some(tree) = engine.node_tree(material)? {
+            for node in engine.nodes(tree)? {
+                if let Some(id) = engine.ptr(node, "id")?
+                    && engine.kind(id)? == Kind::Image
+                    && !images.contains(&id)
+                {
+                    images.push(id);
+                }
+            }
+        }
+        engine.remove(material)?;
+        for image in images {
+            if engine.get_json(image, "users")? == 0 && made(engine, image)? {
+                engine.remove(image)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether the parts name a material that the document has not got.
+pub(super) fn lacks_materials(engine: &NativeEngine, output: &EvalOutput) -> bool {
+    let meshes = output.meshes.iter().flat_map(|mesh| &mesh.materials);
+    let names = meshes.chain(output.curves.iter().map(|curves| &curves.material));
+    let wanted: HashSet<&String> = names.filter(|name| !name.is_empty()).collect();
+    (wanted.into_iter()).any(|name| engine.find(Kind::Material, name).is_err())
+}
+
 /// A named material, or the part's own plain one when it names none.
 fn material(
     engine: &mut NativeEngine,
     object: &str,
+    own: Option<Handle>,
     name: &str,
     color: [u8; 4],
     roughness: f32,
@@ -61,9 +276,13 @@ fn material(
             ))
         });
     }
-    let handle = match engine.find(Kind::Material, object) {
-        Ok(handle) => handle,
-        Err(_) => engine.create(Kind::Material, object)?,
+    let handle = match own {
+        Some(handle) => handle,
+        None => {
+            let handle = engine.create(Kind::Material, object)?;
+            engine.idprop_set_bytes(handle, PART_KEY, object.as_bytes())?;
+            handle
+        }
     };
     let mut graph = MaterialGraph::principled([linear(color[0]), linear(color[1]), linear(color[2])]);
     if let Some(node) = graph.nodes.get_mut(&1) {
@@ -198,6 +417,14 @@ fn mesh_geometry(mesh: &EvalMesh) -> DomResult<MeshGeometry> {
     })
 }
 
+/// The name of a part's object, or the one it is to get.
+fn label(engine: &NativeEngine, object: Option<Handle>, prefix: &str, part: &str) -> DomResult<String> {
+    match object {
+        Some(object) => Ok(engine.value(object)?.id_name().to_owned()),
+        None => Ok(format!("{prefix}.{part}")),
+    }
+}
+
 /// Create the part's object under the actor, reusing a free name.
 fn attach(engine: &mut NativeEngine, entity: Handle, name: &str, data: Handle) -> DomResult<Handle> {
     let object = engine.create_object(name, Some(data))?;
@@ -229,6 +456,7 @@ fn bind_mesh_materials(
     engine: &mut NativeEngine,
     data: Handle,
     object: &str,
+    own: Option<Handle>,
     mesh: &EvalMesh,
 ) -> DomResult<()> {
     let unnamed = [String::new()];
@@ -241,7 +469,7 @@ fn bind_mesh_materials(
         .iter()
         .map(|name| {
             let (roughness, metallic) = (mesh.roughness, mesh.metallic);
-            material(engine, object, name, mesh.color_rgba, roughness, metallic)
+            material(engine, object, own, name, mesh.color_rgba, roughness, metallic)
         })
         .collect::<DomResult<Vec<_>>>()?;
     bind_materials(engine, data, &materials)
@@ -251,12 +479,11 @@ fn apply_mesh(
     engine: &mut NativeEngine,
     entity: Handle,
     prefix: &str,
-    previous: Option<&Part>,
+    held: Option<(&Part, (Handle, Handle))>,
     mesh: &EvalMesh,
-) -> DomResult<Part> {
+) -> DomResult<(Part, Handle)> {
     let points = u32::try_from(mesh.positions.len())
         .map_err(|_| fail(format!("mesh '{}' is too large", mesh.name)))?;
-    let held = previous.and_then(|part| Some((part, find(engine, part)?)));
     let resident = held.filter(|(part, _)| {
         part.topology != 0 && part.topology == mesh.topology_hash && part.points == points
     });
@@ -266,7 +493,16 @@ fn apply_mesh(
             mesh.name
         )));
     }
-    let name = previous.map_or_else(|| format!("{prefix}.{}", mesh.name), |p| p.object.clone());
+    let own = match held {
+        Some((_, (object, data))) => own_material(engine, object, data)?,
+        None => None,
+    };
+    let held = match held {
+        Some((part, (object, data))) => Some((part, (object, own_data(engine, object, data)?))),
+        None => None,
+    };
+    let resident = resident.and(held);
+    let name = label(engine, held.map(|(_, (object, _))| object), prefix, &mesh.name)?;
     let slots = mesh.materials.join("\0");
     let settings = extras(
         &[
@@ -290,7 +526,7 @@ fn apply_mesh(
                 None => engine.create(Kind::Mesh, &name)?,
             };
             // Faces may only name slots that exist.
-            bind_mesh_materials(engine, data, &name, mesh)?;
+            bind_mesh_materials(engine, data, &name, own, mesh)?;
             engine.mesh_replace_dropping_attrs(data, &mesh_geometry(mesh)?)?;
             let topology = mesh.topology.as_ref().expect("checked above");
             for (layer, uv) in &topology.uv_layers {
@@ -316,35 +552,44 @@ fn apply_mesh(
             write_mesh_attribute(engine, data, attribute)?;
         }
         if resident.is_some() {
-            bind_mesh_materials(engine, data, &object_name, mesh)?;
+            bind_mesh_materials(engine, data, &object_name, own, mesh)?;
         }
-        engine.set_json(object, "hide_render", json!(mesh.hidden))?;
+        hide(engine, object, held.map(|(part, _)| part), mesh.hidden)?;
         subdivide(engine, object, mesh.subdiv_viewport, mesh.subdiv_render)?;
     }
-    Ok(Part {
+    let part = Part {
         name: mesh.name.clone(),
         object: object_name,
         kind: PartKind::Mesh,
         points,
         topology: mesh.topology_hash,
         extras: settings,
-    })
+        hidden: Some(mesh.hidden),
+    };
+    Ok((part, object))
 }
 
 fn apply_curves(
     engine: &mut NativeEngine,
     entity: Handle,
     prefix: &str,
-    previous: Option<&Part>,
+    held: Option<(&Part, (Handle, Handle))>,
     curves: &EvalCurves,
-) -> DomResult<Part> {
+) -> DomResult<(Part, Handle)> {
     let points = u32::try_from(curves.positions.len())
         .map_err(|_| fail(format!("curves '{}' are too large", curves.name)))?;
-    let held = previous.and_then(|part| Some((part, find(engine, part)?)));
     let resident = held.filter(|(part, _)| {
         part.topology != 0 && part.topology == curves.topology_hash && part.points == points
     });
-    let name = previous.map_or_else(|| format!("{prefix}.{}", curves.name), |p| p.object.clone());
+    let own = match held {
+        Some((_, (object, data))) => own_material(engine, object, data)?,
+        None => None,
+    };
+    let resident = match resident {
+        Some((part, (object, data))) => Some((part, (object, own_data(engine, object, data)?))),
+        None => None,
+    };
+    let name = label(engine, held.map(|(_, (object, _))| object), prefix, &curves.name)?;
     let settings = extras(
         &[
             curves.material.as_bytes(),
@@ -367,9 +612,6 @@ fn apply_curves(
         };
         // A changed layout starts from a clean data-block: old attributes have
         // the wrong length.
-        if let Some((part, _)) = held {
-            remove(engine, part)?;
-        }
         let geometry = StrandGeometry::new(
             &curves.positions,
             radii,
@@ -379,7 +621,14 @@ fn apply_curves(
         .map_err(failure)?;
         let data = engine.create(Kind::Curves, &name)?;
         engine::curve_ops::write_geometry(engine, data, &geometry).map_err(failure)?;
-        (attach(engine, entity, &name, data)?, data)
+        let object = match held {
+            Some((_, (object, old))) => {
+                replace_data(engine, object, old, data)?;
+                object
+            }
+            None => attach(engine, entity, &name, data)?,
+        };
+        (object, data)
     };
     let object_name = engine.value(object)?.id_name().to_owned();
     if resident.is_none_or(|(part, _)| part.extras != settings) {
@@ -404,22 +653,25 @@ fn apply_curves(
         let bound = material(
             engine,
             &object_name,
+            own,
             &curves.material,
             curves.color_rgba,
             curves.roughness,
             0.,
         )?;
         bind_materials(engine, data, &[bound])?;
-        engine.set_json(object, "hide_render", json!(curves.hidden))?;
+        hide(engine, object, held.map(|(part, _)| part), curves.hidden)?;
     }
-    Ok(Part {
+    let part = Part {
         name: curves.name.clone(),
         object: object_name,
         kind: PartKind::Curves,
         points,
         topology: curves.topology_hash,
         extras: settings,
-    })
+        hidden: Some(curves.hidden),
+    };
+    Ok((part, object))
 }
 
 pub(super) fn apply(
@@ -429,22 +681,236 @@ pub(super) fn apply(
     binding: &mut Binding,
     output: &EvalOutput,
 ) -> DomResult<()> {
+    let objects = find(engine, entity, binding);
+    let mut worn = Vec::new();
+    for &(_, data) in objects.iter().flatten() {
+        worn.extend(engine.material_slots(data)?.into_iter().flatten());
+    }
     let old = std::mem::take(&mut binding.parts);
-    let previous = |name: &str, kind: PartKind| old.iter().find(|p| p.name == name && p.kind == kind);
+    let mut held: Vec<_> = (old.iter().zip(objects))
+        .filter_map(|(part, object)| Some((part, object?)))
+        .collect();
+    let mut take = |name: &str, kind: PartKind| {
+        let at = held.iter().position(|(p, _)| p.name == name && p.kind == kind)?;
+        Some(held.remove(at))
+    };
     let mut parts = Vec::with_capacity(output.meshes.len() + output.curves.len());
     for mesh in &output.meshes {
-        let held = previous(&mesh.name, PartKind::Mesh);
-        parts.push(apply_mesh(engine, entity, prefix, held, mesh)?);
+        let held = take(&mesh.name, PartKind::Mesh);
+        let (part, object) = apply_mesh(engine, entity, prefix, held, mesh)?;
+        set_mark(engine, object, &part)?;
+        parts.push(part);
     }
     for curves in &output.curves {
-        let held = previous(&curves.name, PartKind::Curves);
-        parts.push(apply_curves(engine, entity, prefix, held, curves)?);
+        let held = take(&curves.name, PartKind::Curves);
+        let (part, object) = apply_curves(engine, entity, prefix, held, curves)?;
+        set_mark(engine, object, &part)?;
+        parts.push(part);
     }
-    for part in &old {
-        if !parts.iter().any(|p| p.object == part.object && p.kind == part.kind) {
-            remove(engine, part)?;
-        }
+    for (_, object) in held {
+        remove(engine, object)?;
     }
     binding.parts = parts;
-    Ok(())
+    drop_looks(engine, worn)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ba_ext::eval_v3::{EvalCurvesTopology, EvalMeshTopology};
+
+    /// A fan of `n` triangles and `n` strands of two points.
+    fn output(n: u32, hidden: bool, roughness: f32) -> EvalOutput {
+        let corner = |i: u32| [i as f32, 1.0, 0.0];
+        EvalOutput {
+            meshes: vec![EvalMesh {
+                name: "Skin".into(),
+                topology_hash: u64::from(n),
+                flat: false,
+                hidden,
+                collider: false,
+                color_rgba: [255; 4],
+                roughness,
+                metallic: 0.0,
+                subdiv_viewport: 0,
+                subdiv_render: 0,
+                materials: Vec::new(),
+                positions: std::iter::once([0.0; 3]).chain((0..=n).map(corner)).collect(),
+                normals: None,
+                topology: Some(EvalMeshTopology {
+                    face_sizes: vec![3; n as usize],
+                    corner_verts: (0..n).flat_map(|i| [0, i + 2, i + 1]).collect(),
+                    face_slots: vec![0; n as usize],
+                    uv_layers: Vec::new(),
+                    kept: None,
+                }),
+                attributes: Vec::new(),
+                sim: None,
+            }],
+            curves: vec![EvalCurves {
+                name: "Fibre".into(),
+                topology_hash: u64::from(n),
+                hidden,
+                color_rgba: [255; 4],
+                roughness,
+                material: String::new(),
+                positions: (0..2 * n).map(corner).collect(),
+                radii: Some(vec![0.01; 2 * n as usize]),
+                topology: Some(EvalCurvesTopology {
+                    offsets: (0..=n).map(|i| 2 * i).collect(),
+                    surface_uv: None,
+                }),
+                attributes: Vec::new(),
+                sim: None,
+            }],
+            ..EvalOutput::default()
+        }
+    }
+
+    /// A part that gets another layout is still the same object: what belongs to it and
+    /// what points at it stays, and so does what the scene decided about it.
+    #[test]
+    fn a_part_keeps_its_object_when_its_layout_changes() -> DomResult<()> {
+        let mut engine = NativeEngine::new()?;
+        let entity = engine.create_object("Actor", None)?;
+        let mut binding = Binding::default();
+        apply(&mut engine, entity, "Actor", &mut binding, &output(3, false, 0.5))?;
+
+        let lamp = engine.create(Kind::Light, "Lamp")?;
+        let lamp = engine.create_object("Lamp", Some(lamp))?;
+        let set = engine.create(Kind::Collection, "Set")?;
+        engine.set_ptr(lamp, "receiver_collection", Some(set))?;
+        let parts = ["Actor.Skin", "Actor.Fibre"];
+        let mut bound = Vec::new();
+        for name in parts {
+            let object = engine.find(Kind::Object, name)?;
+            engine.link_object(set, object)?;
+            let child = engine.create_object(&format!("{name}.Child"), None)?;
+            engine.set_ptr(child, "parent", Some(object))?;
+            let follow = engine.create_constraint(child, "COPY_LOCATION", "Follow")?;
+            engine.set_ptr(follow, "target", Some(object))?;
+            let own = engine.create_constraint(object, "COPY_ROTATION", "Turn")?;
+            engine.set_ptr(own, "target", Some(lamp))?;
+            engine.set_vec(object, "location", &[1.0, 2.0, 3.0])?;
+            engine.set_bool(object, "visible_camera", false)?;
+            engine.set_bool(object, "hide_render", true)?;
+            engine.idprop_set(object, "note", json!("mine"))?;
+            bound.push((name, object, child, follow, own));
+        }
+        let blocks = |engine: &NativeEngine| {
+            ["OB", "ME", "CV", "MA"].map(|code| engine.document().ids(code).count())
+        };
+        let before = blocks(&engine);
+
+        // Another layout, then other settings as well.
+        for (n, roughness) in [(5, 0.5), (4, 0.2)] {
+            apply(&mut engine, entity, "Actor", &mut binding, &output(n, false, roughness))?;
+            assert_eq!(blocks(&engine), before);
+            for &(name, object, child, follow, own) in &bound {
+                assert_eq!(engine.find(Kind::Object, name)?, object);
+                let data = engine.ptr(object, "data")?.unwrap();
+                assert_eq!(engine.get_json(data, "name")?, json!(name));
+                assert_eq!(engine.ptr(object, "parent")?, Some(entity));
+                assert_eq!(engine.ptr(child, "parent")?, Some(object));
+                assert_eq!(engine.ptr(follow, "target")?, Some(object));
+                assert_eq!(engine.ptr(own, "target")?, Some(lamp));
+                assert_eq!(engine.get_json(object, "location")?, json!([1.0, 2.0, 3.0]));
+                assert_eq!(engine.get_json(object, "visible_camera")?, json!(false));
+                assert_eq!(engine.get_json(object, "hide_render")?, json!(true));
+                assert_eq!(engine.idprop_get(object, "note")?, json!("mine"));
+                assert!(engine.collection_items(set, "objects")?.contains(&object));
+            }
+            let fibre = engine.ptr(bound[1].1, "data")?.unwrap();
+            assert_eq!(engine.curves_point_count(fibre)?, 2 * n as usize);
+        }
+        assert_eq!(engine.ptr(lamp, "receiver_collection")?, Some(set));
+
+        // When the evaluator itself changes its mind, that counts.
+        for hidden in [true, false] {
+            apply(&mut engine, entity, "Actor", &mut binding, &output(4, hidden, 0.2))?;
+            for &(_, object, ..) in &bound {
+                assert_eq!(engine.get_json(object, "hide_render")?, json!(hidden));
+            }
+        }
+        Ok(())
+    }
+
+    /// Data somebody else uses too is left to them.
+    #[test]
+    fn shared_strands_outlive_a_new_layout() -> DomResult<()> {
+        let mut engine = NativeEngine::new()?;
+        let entity = engine.create_object("Actor", None)?;
+        let mut binding = Binding::default();
+        apply(&mut engine, entity, "Actor", &mut binding, &output(3, false, 0.5))?;
+        let object = engine.find(Kind::Object, "Actor.Fibre")?;
+        let data = engine.ptr(object, "data")?.unwrap();
+        let twin = engine.create_object("Twin", Some(data))?;
+        apply(&mut engine, entity, "Actor", &mut binding, &output(5, false, 0.5))?;
+        assert_eq!(engine.ptr(twin, "data")?, Some(data));
+        assert_eq!(engine.curves_point_count(data)?, 6);
+        assert_ne!(engine.ptr(object, "data")?, Some(data));
+        Ok(())
+    }
+
+    /// A look that no part wears any more goes, with its images. What the author made, what
+    /// something else uses and what is still worn stays.
+    #[test]
+    fn actors_drop_the_looks_they_made() -> DomResult<()> {
+        let mut engine = NativeEngine::new()?;
+        let entity = engine.create_object("Actor", None)?;
+        let look = |engine: &mut NativeEngine, name: &str, images: &[&str]| -> DomResult<()> {
+            let material = engine.create(Kind::Material, name)?;
+            let tree = engine.node_tree(material)?.unwrap();
+            for image in images {
+                let image = match engine.find(Kind::Image, image) {
+                    Ok(image) => image,
+                    Err(_) => engine.create(Kind::Image, image)?,
+                };
+                let node = engine.create_node(tree, "ShaderNodeTexImage", "Image")?;
+                engine.set_ptr(node, "id", Some(image))?;
+            }
+            Ok(())
+        };
+        look(&mut engine, "Mine", &["Scan"])?;
+        let before = looks(&engine);
+        for (name, images) in [("Day", ["Pores", "Sun"]), ("Night", ["Pores", "Moon"]), ("Lent", ["Pores", "Rain"])] {
+            look(&mut engine, name, &images)?;
+        }
+        claim(&mut engine, &before)?;
+        let lent = engine.find(Kind::Material, "Lent")?;
+        let prop = engine.create(Kind::Mesh, "Prop")?;
+        engine.append_material(prop, lent)?;
+
+        let names = |engine: &NativeEngine, kind| -> DomResult<Vec<String>> {
+            let items = engine.items(kind).into_iter();
+            let mut names: Vec<_> = items
+                .map(|item| Ok(engine.value(item)?.id_name().to_owned()))
+                .collect::<DomResult<_>>()?;
+            names.sort();
+            Ok(names)
+        };
+        let mut binding = Binding::default();
+        // Every look in turn, and at last the part's own plain one.
+        for (worn, materials, images) in [
+            ("Mine", &["Actor.Fibre", "Day", "Lent", "Mine", "Night"][..], &["Moon", "Pores", "Rain", "Scan", "Sun"][..]),
+            ("Day", &["Actor.Fibre", "Day", "Lent", "Mine", "Night"], &["Moon", "Pores", "Rain", "Scan", "Sun"]),
+            ("Lent", &["Actor.Fibre", "Lent", "Mine", "Night"], &["Moon", "Pores", "Rain", "Scan"]),
+            ("Night", &["Actor.Fibre", "Lent", "Mine", "Night"], &["Moon", "Pores", "Rain", "Scan"]),
+            ("", &["Actor.Fibre", "Actor.Skin", "Lent", "Mine"], &["Pores", "Rain", "Scan"]),
+            ("Mine", &["Actor.Fibre", "Lent", "Mine"], &["Pores", "Rain", "Scan"]),
+        ] {
+            let mut output = output(3, false, 0.5);
+            output.meshes[0].materials = match worn {
+                "" => Vec::new(),
+                worn => vec![worn.to_owned()],
+            };
+            apply(&mut engine, entity, "Actor", &mut binding, &output)?;
+            assert_eq!(names(&engine, Kind::Material)?, materials, "wearing '{worn}'");
+            assert_eq!(names(&engine, Kind::Image)?, images, "wearing '{worn}'");
+        }
+        let empty = EvalOutput::default();
+        apply(&mut engine, entity, "Actor", &mut binding, &empty)?;
+        assert_eq!(names(&engine, Kind::Material)?, ["Lent", "Mine"]);
+        Ok(())
+    }
 }

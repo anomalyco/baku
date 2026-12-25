@@ -1239,6 +1239,74 @@ fn image_node(
     Ok([node, color, alpha])
 }
 
+/// Multiply a colour attribute of the mesh into a colour input, on top of what is there.
+fn wire_vertex_color(
+    engine: &mut NativeEngine,
+    tree: Handle,
+    node: Handle,
+    input: Handle,
+    color: [f32; 4],
+    name: &str,
+) -> DomResult<()> {
+    let attribute = engine.create_node_at(tree, "ShaderNodeAttribute", "Color Attribute", [-600., 480.])?;
+    let painted = engine.create_output_socket(attribute, "NodeSocketColor", "Color", "Color")?;
+    engine.set_str(attribute, "attribute_name", name)?;
+    let link = (engine.links(tree)?.into_iter())
+        .find(|&link| engine.value(link).is_ok_and(|v| v.ptr("tosock") == input.old()));
+    if link.is_none() && color[..3] == [1.; 3] {
+        engine.create_link(tree, attribute, painted, node, input)?;
+        return Ok(());
+    }
+    let mix = engine.create_node_at(tree, "ShaderNodeMix", "Color Multiply", [-120., 420.])?;
+    // Readers go by the position of a socket, so all of them have to be there.
+    let mut inputs = Vec::new();
+    for (kind, id) in [
+        ("Float", "Factor_Float"),
+        ("Vector", "Factor_Vector"),
+        ("Float", "A_Float"),
+        ("Float", "B_Float"),
+        ("Vector", "A_Vector"),
+        ("Vector", "B_Vector"),
+        ("Color", "A_Color"),
+        ("Color", "B_Color"),
+    ] {
+        let label = id.split('_').next().unwrap_or(id);
+        inputs.push(engine.create_input_socket(mix, &format!("NodeSocket{kind}"), id, label)?);
+    }
+    let (factor, a, b) = (inputs[0], inputs[6], inputs[7]);
+    for kind in ["Float", "Vector"] {
+        let id = format!("Result_{kind}");
+        engine.create_output_socket(mix, &format!("NodeSocket{kind}"), &id, "Result")?;
+    }
+    let result = engine.create_output_socket(mix, "NodeSocketColor", "Result_Color", "Result")?;
+    engine.create_node_storage(
+        mix,
+        "NodeShaderMix",
+        &[
+            StorageField::Int("data_type", 2),  // SOCK_RGBA
+            StorageField::Int("blend_type", 2), // MA_RAMP_MULT
+            StorageField::Int("clamp_factor", 1),
+        ],
+    )?;
+    engine.set_socket_float(factor, 1.)?;
+    engine.set_socket_color(a, color)?;
+    if let Some(link) = link {
+        let value = engine.value(link)?;
+        let (from, socket) = (value.ptr("fromnode"), value.ptr("fromsock"));
+        let from = (engine.nodes(tree)?.into_iter())
+            .find(|node| node.old() == from)
+            .ok_or_else(|| ShimError::missing("the node of a link"))?;
+        let socket = (engine.outputs(from)?.into_iter())
+            .find(|output| output.old() == socket)
+            .ok_or_else(|| ShimError::missing("the socket of a link"))?;
+        engine.remove_link(tree, link)?;
+        engine.create_link(tree, from, socket, mix, a)?;
+    }
+    engine.create_link(tree, attribute, painted, mix, b)?;
+    engine.create_link(tree, mix, result, node, input)?;
+    Ok(())
+}
+
 /// Wire the material's images into its Principled BSDF the way Blender's glTF
 /// importer lays them out: base colour, metallic-roughness through Separate
 /// Color, the normal map through Normal Map, and emission.
@@ -1758,6 +1826,10 @@ fn create_material(
         non_color_clones,
         warnings,
     )?;
+    if let Some(name) = &material.vertex_color {
+        let input = engine.find_socket(node, "Base Color")?;
+        wire_vertex_color(engine, tree, node, input, color, name)?;
+    }
     Ok(handle)
 }
 

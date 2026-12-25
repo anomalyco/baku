@@ -835,6 +835,37 @@ impl Args {
     }
 }
 
+/// Solved points of one object of an engine scene in its own space, by frame.
+/// The last frame stays.
+#[derive(Clone)]
+pub(super) struct Baked {
+    pub object: Handle,
+    pub frames: Arc<Vec<Vec<[f32; 3]>>>,
+}
+
+/// Everything that takes the place of a mesh of an engine scene in a frame.
+#[derive(Clone, Default)]
+pub(super) struct Dressing {
+    pub garments: Vec<Arc<Mutex<Source>>>,
+    pub cloths: Vec<Baked>,
+}
+
+impl Dressing {
+    pub fn is_empty(&self) -> bool {
+        self.garments.is_empty() && self.cloths.is_empty()
+    }
+}
+
+/// Whether an object of an engine scene is one of the garments.
+pub(super) fn wears(sources: &[Arc<Mutex<Source>>], object: Handle) -> Result<bool> {
+    for source in sources {
+        if (locked(source)?.pieces.iter()).any(|p| p.target == Target::Engine(object)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Fails when a mesh already belongs to another solve.
 fn free(sources: &[Arc<Mutex<Source>>], target: Target, cage: &Cage) -> Result<()> {
     for source in sources {
@@ -1024,7 +1055,7 @@ fn carries(kind: &str) -> bool {
 }
 
 /// Switches off the modifiers before the place of the cloth, or those after it.
-fn mute(eng: &mut NativeEngine, object: Handle, before: bool) -> Result<()> {
+pub(super) fn mute(eng: &mut NativeEngine, object: Handle, before: bool) -> Result<()> {
     let shim = engine::shim_err;
     let stack = eng.modifiers(object).map_err(shim)?;
     let kinds = stack.iter().map(|&m| eng.modifier_kind(m).map(carries));
@@ -1041,49 +1072,58 @@ fn mute(eng: &mut NativeEngine, object: Handle, before: bool) -> Result<()> {
     Ok(())
 }
 
-/// Puts all garments in place in the document. For use under a checkpoint only:
-/// it replaces the pose, shape keys and driving modifiers of the garments.
-pub(super) fn dress(
-    eng: &mut NativeEngine,
-    sources: &[Arc<Mutex<Source>>],
-    frame: u32,
-) -> Result<()> {
-    let shim = engine::shim_err;
-    for source in sources {
+/// Puts all garments and cloths in place in the document. For use under a checkpoint
+/// only: it replaces the pose, shape keys and driving modifiers of the meshes.
+pub(super) fn dress(eng: &mut NativeEngine, dressing: &Dressing, frame: u32) -> Result<()> {
+    for source in &dressing.garments {
         locked(source)?.each(frame, |piece, points| {
             let Target::Engine(object) = piece.target else {
                 return Err(engine("a garment belongs to another kind of scene"));
             };
-            // The author may have deleted the object since.
-            if eng.kind(object).ok() != Some(ba_core::dom::Kind::Object) {
-                return Ok(());
-            }
-            let data = eng.ptr(object, "data").map_err(shim)?;
-            let mut mesh = data.ok_or_else(|| invalid("a garment lost its mesh"))?;
-            if eng.value(mesh).map_err(shim)?.int("id.us") > 1 {
-                mesh = eng.copy_id(mesh).map_err(shim)?;
-                eng.set_ptr(object, "data", Some(mesh)).map_err(shim)?;
-            }
-            let value = eng.value(mesh).map_err(shim)?;
-            let count = value.int("verts_num").max(value.int("totvert"));
-            if count != points.len() as i64 {
-                return Err(invalid(&format!(
-                    "garment '{}' has other vertices now: declare the garments again",
-                    engine::read_id_name(eng, object)
-                )));
-            }
-            eng.mesh_detach_shape_keys(mesh).map_err(shim)?;
-            eng.foreach_set_floats(mesh, "vertices", "co", points.as_flattened())
-                .map_err(shim)?;
-            if piece.smooth {
-                for name in ["custom_normal", "sharp_face", "sharp_edge"] {
-                    remove_attribute(eng, mesh, name)?;
-                }
-            }
-            mute(eng, object, true)
+            let stale: &[_] = match piece.smooth {
+                true => &["custom_normal", "sharp_face", "sharp_edge"],
+                false => &[],
+            };
+            put(eng, object, &points, stale)
         })?;
     }
+    for cloth in &dressing.cloths {
+        let last = cloth.frames.len().saturating_sub(1);
+        if let Some(points) = cloth.frames.get((frame as usize).min(last)) {
+            put(eng, cloth.object, points, &["custom_normal"])?;
+        }
+    }
     Ok(())
+}
+
+/// Gives a mesh solved points and removes the attributes that no longer fit them.
+fn put(eng: &mut NativeEngine, object: Handle, points: &[[f32; 3]], stale: &[&str]) -> Result<()> {
+    let shim = engine::shim_err;
+    // The author may have deleted the object since.
+    if eng.kind(object).ok() != Some(ba_core::dom::Kind::Object) {
+        return Ok(());
+    }
+    let data = eng.ptr(object, "data").map_err(shim)?;
+    let mut mesh = data.ok_or_else(|| invalid("a garment lost its mesh"))?;
+    if eng.value(mesh).map_err(shim)?.int("id.us") > 1 {
+        mesh = eng.copy_id(mesh).map_err(shim)?;
+        eng.set_ptr(object, "data", Some(mesh)).map_err(shim)?;
+    }
+    let value = eng.value(mesh).map_err(shim)?;
+    let count = value.int("verts_num").max(value.int("totvert"));
+    if count != points.len() as i64 {
+        return Err(invalid(&format!(
+            "'{}' has other vertices now than its solved cloth: declare it again",
+            engine::read_id_name(eng, object)
+        )));
+    }
+    eng.mesh_detach_shape_keys(mesh).map_err(shim)?;
+    eng.foreach_set_floats(mesh, "vertices", "co", points.as_flattened())
+        .map_err(shim)?;
+    for name in stale {
+        remove_attribute(eng, mesh, name)?;
+    }
+    mute(eng, object, true)
 }
 
 fn remove_attribute(eng: &mut NativeEngine, mesh: Handle, name: &str) -> Result<()> {
@@ -1105,7 +1145,7 @@ pub(super) fn affine(a: ba_scene_graph::Affine) -> Mat4 {
 type Evaluated = (ba_scene_graph::Id, Mat4, Vec<[f32; 3]>);
 
 /// Evaluated points of an object in its own space.
-fn evaluated(
+pub(super) fn evaluated(
     eng: &NativeEngine,
     snapshot: &ba_scene_graph::Snapshot,
     name: &str,
@@ -1125,6 +1165,16 @@ fn evaluated(
     Ok(Some((entity.geometry, affine(entity.transform), points)))
 }
 
+/// Triangles of an evaluated mesh.
+pub(super) fn mesh_triangles(
+    snapshot: &ba_scene_graph::Snapshot,
+    mesh: ba_scene_graph::Id,
+) -> impl Iterator<Item = [u32; 3]> + '_ {
+    let corner = |c: [u8; 4]| u32::from_le_bytes(c);
+    let indices = snapshot.mesh_view(mesh).map(|view| view.indices);
+    (indices.into_iter().flatten()).map(move |t| [0, 4, 8].map(|k| corner(t[k..k + 4].try_into().unwrap())))
+}
+
 fn sample_engine(
     ctx: &mut engine::EngineCtx<'_>,
     args: &Args,
@@ -1133,7 +1183,7 @@ fn sample_engine(
     objects: &[Handle],
 ) -> Result<()> {
     // Garments of an earlier solve can be bodies of this one.
-    let worn = ctx.overlay.garments();
+    let worn = ctx.overlay.dressing();
     let eng = &mut *ctx.engine;
     for &object in &objects[..cloths.len()] {
         mute(eng, object, false)?;
@@ -1152,13 +1202,9 @@ fn sample_engine(
                     out.name
                 )));
             };
-            out.push(frame, matrix, points, || {
-                let view = snapshot.mesh_view(mesh);
-                let indices = view.filter(|_| i >= count).map(|v| v.indices);
-                let corner = |c: [u8; 4]| u32::from_le_bytes(c);
-                (indices.into_iter().flatten())
-                    .map(|t| [0, 4, 8].map(|k| corner(t[k..k + 4].try_into().unwrap())))
-                    .collect()
+            out.push(frame, matrix, points, || match i >= count {
+                true => mesh_triangles(&snapshot, mesh).collect(),
+                false => vec![],
             })?;
         }
     }
@@ -1173,7 +1219,11 @@ fn declare_in_engine(ctx: &mut engine::EngineCtx<'_>, args: &Args) -> Result<u32
         let geometry = ctx.engine.mesh_geometry(mesh).map_err(engine::shim_err)?;
         let geometry = engine::mesh_ops::dom_to_writer_geo(&geometry);
         let cage = Cage::new(ctx.object_name_str(object), &geometry)?;
-        free(&ctx.overlay.garments(), Target::Engine(object), &cage)?;
+        let dressing = ctx.overlay.dressing();
+        free(&dressing.garments, Target::Engine(object), &cage)?;
+        if dressing.cloths.iter().any(|c| c.object == object) {
+            return Err(cage.problem("already has cloth or strands"));
+        }
         cages.push(cage);
         objects.push(object);
     }
@@ -1211,11 +1261,11 @@ fn declare_in_engine(ctx: &mut engine::EngineCtx<'_>, args: &Args) -> Result<u32
 /// Evaluated garment meshes when the shutter opens, halfway and when it closes.
 pub(super) type Exposed = Vec<(ba_scene_graph::Id, [Vec<[f32; 3]>; 3])>;
 
-/// Samples the garments of a dressed scene over the shutter. The caller
+/// Samples the garments and cloths of a dressed scene over the shutter. The caller
 /// restores the document, which is left at another frame.
 pub(super) fn expose(
     eng: &mut NativeEngine,
-    sources: &[Arc<Mutex<Source>>],
+    dressing: &Dressing,
     frame: u32,
     snapshot: &ba_scene_graph::Snapshot,
 ) -> Result<Exposed> {
@@ -1226,16 +1276,18 @@ pub(super) fn expose(
     if !(open <= 0. && close >= 0.) || !(close - open).is_finite() {
         return Err(engine("invalid shutter for garment motion blur"));
     }
-    let mut names = vec![];
-    for source in sources {
+    let mut objects: Vec<_> = dressing.cloths.iter().map(|c| c.object).collect();
+    for source in &dressing.garments {
         for piece in &locked(source)?.pieces {
-            if let Target::Engine(object) = piece.target
-                && eng.kind(object).is_ok()
-            {
-                names.push(engine::read_id_name(eng, object));
+            if let Target::Engine(object) = piece.target {
+                objects.push(object);
             }
         }
     }
+    objects.retain(|&object| eng.kind(object).is_ok());
+    let names: Vec<_> = (objects.iter())
+        .map(|&object| engine::read_id_name(eng, object))
+        .collect();
     let times = [open, open + (close - open) * 0.5, close].map(|t| (frame as f32 + t).max(0.));
     let mut poses: BTreeMap<u32, Vec<Option<Evaluated>>> = BTreeMap::new();
     let mut wanted: Vec<u32> = times
@@ -1252,7 +1304,7 @@ pub(super) fn expose(
             snapshot
         } else {
             eng.frame_set(at as i32).map_err(engine::shim_err)?;
-            dress(eng, sources, at)?;
+            dress(eng, dressing, at)?;
             eng.flush_deferred_eval().map_err(engine::shim_err)?;
             eng.flush_deferred().map_err(engine::shim_err)?;
             other = eng.snapshot();

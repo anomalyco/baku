@@ -162,7 +162,7 @@ fn blender_53_modifier_edge_case_parity() {
             failures.push(format!("{name}: missing object in .blend"));
             continue;
         };
-        let Some(mesh) = evaluate_polygon_mesh(&blend, &dir, obj.old) else {
+        let Ok(mesh) = evaluate_polygon_mesh(&blend, &dir, obj.old) else {
             failures.push(format!("{name}: evaluate_polygon_mesh returned None"));
             continue;
         };

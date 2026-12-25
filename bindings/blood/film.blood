@@ -772,6 +772,31 @@ pub fn LightHandle.hide_from_camera(l: LightHandle) -> LightHandle needs { Baku 
 pub fn LightHandle.show_in_camera(l: LightHandle) -> LightHandle needs { Baku } fails { BaError } {
     l.ray_visibility(RAY_ALL)?
 }
+priv fn link(l: LightHandle, links: u32, objects: [Obj], exclude: u32) -> LightHandle needs { Baku } fails { BaError } {
+    let ids: Vec<u32> = []
+    for o in objects {
+        same(l.scene, o.scene)?
+        ids.push(o.id)
+    }
+    expect_ok(Baku.light_link(l.scene.handle, l.id, links, ids, exclude))?
+    l
+}
+/// Light these objects and nothing else. Children of an object are not included.
+pub fn LightHandle.only(l: LightHandle, objects: [Obj]) -> LightHandle needs { Baku } fails { BaError } {
+    link(l, 1u32, objects, 0u32)?
+}
+/// Light everything but these objects. An empty list lights everything again.
+pub fn LightHandle.except(l: LightHandle, objects: [Obj]) -> LightHandle needs { Baku } fails { BaError } {
+    link(l, 1u32, objects, 1u32)?
+}
+/// Only these objects cast a shadow in this light.
+pub fn LightHandle.shadow_only(l: LightHandle, objects: [Obj]) -> LightHandle needs { Baku } fails { BaError } {
+    link(l, 2u32, objects, 0u32)?
+}
+/// These objects cast no shadow in this light, not even on themselves. With an empty list everything does again.
+pub fn LightHandle.shadow_except(l: LightHandle, objects: [Obj]) -> LightHandle needs { Baku } fails { BaError } {
+    link(l, 2u32, objects, 1u32)?
+}
 pub fn LightHandle.interp(l: LightHandle, mode: Interp) -> LightHandle needs { Baku } fails { BaError } {
     expect_ok(Baku.anim_set_interpolation(l.scene.handle, l.id, 5u32, interp_code(mode)))?
     l
@@ -861,6 +886,71 @@ pub fn Scene.sequence(s: Scene, path: str, material: Option<Mat>) needs { Baku }
 
 @derive(Copy) @repr(C)
 pub struct BaFilm { pub width: u32, pub height: u32, pub samples: u32, pub columns: u32, pub shutter: f32 = 0.0 }
+/// How far light travels and how it is sampled. A negative number and an empty
+/// text keep what the scene has. Bounces go from 0 to 1024; `max_bounces` limits
+/// their sum, transparent ones apart. Hair counts as glossy. Clamps limit the
+/// brightest single sample, 0 lifts them. `adaptive_threshold` is the noise at
+/// which a pixel is done, 0 is automatic. `denoise_prefilter` is "none", "fast"
+/// or "accurate".
+pub struct RenderSettings {
+    pub max_bounces: i32 = -1
+    pub diffuse_bounces: i32 = -1
+    pub glossy_bounces: i32 = -1
+    pub transmission_bounces: i32 = -1
+    pub transparent_max_bounces: i32 = -1
+    pub clamp_direct: f32 = -1.0
+    pub clamp_indirect: f32 = -1.0
+    pub adaptive_threshold: f32 = -1.0
+    pub denoise_prefilter: str = ""
+}
+priv fn set_count(kept: u32, wanted: i32) -> u32 { if wanted < 0 { kept } else { wanted.to_u32() } }
+priv fn set_number(kept: f32, wanted: f32) -> f32 { if wanted < 0.0 { kept } else { wanted } }
+priv fn prefilter_code(kept: u32, name: str) -> u32 fails { BaError } {
+    match name {
+        "" => kept,
+        "none" => 1u32,
+        "fast" => 2u32,
+        "accurate" => 3u32,
+        _ => fail BaError { status: BA_INVALID_ARGUMENT }
+    }
+}
+/// Change the scene's settings for good: they apply to every render from then on,
+/// `ba run --render` included, to exports and to the scene Baku saves.
+pub fn Scene.render_settings(s: Scene, r: RenderSettings) needs { Baku } fails { BaError } {
+    let _ = begin_settings(s, r)?
+}
+// The settings before, or none if there is nothing to change.
+priv fn begin_settings(s: Scene, r: RenderSettings) -> Option<BaRenderSettings> needs { Baku } fails { BaError } {
+    if r.max_bounces < 0 && r.diffuse_bounces < 0 && r.glossy_bounces < 0 && r.transmission_bounces < 0
+        && r.transparent_max_bounces < 0 && r.clamp_direct < 0.0 && r.clamp_indirect < 0.0
+        && r.adaptive_threshold < 0.0 && r.denoise_prefilter.is_empty() { return Option.None }
+    let found: [BaRenderSettings; 1] = [BaRenderSettings {}]
+    expect_ok(Baku.get_render_settings(s.handle, mut found))?
+    let old = found[0]
+    let new: [BaRenderSettings; 1] = [BaRenderSettings {
+        max_bounces: set_count(old.max_bounces, r.max_bounces),
+        diffuse_bounces: set_count(old.diffuse_bounces, r.diffuse_bounces),
+        glossy_bounces: set_count(old.glossy_bounces, r.glossy_bounces),
+        transmission_bounces: set_count(old.transmission_bounces, r.transmission_bounces),
+        transparent_max_bounces: set_count(old.transparent_max_bounces, r.transparent_max_bounces),
+        clamp_direct: set_number(old.clamp_direct, r.clamp_direct),
+        clamp_indirect: set_number(old.clamp_indirect, r.clamp_indirect),
+        adaptive_threshold: set_number(old.adaptive_threshold, r.adaptive_threshold),
+        denoise_prefilter: prefilter_code(old.denoise_prefilter, r.denoise_prefilter)?
+    }]
+    expect_ok(Baku.set_render_settings(s.handle, new))?
+    Option.Some { value: old }
+}
+priv fn end_settings(s: Scene, before: Option<BaRenderSettings>) needs { Baku } fails { BaError } {
+    match before {
+        .Some { value } => {
+            let old: [BaRenderSettings; 1] = [value]
+            expect_ok(Baku.set_render_settings(s.handle, old))?
+        }
+        .None => {}
+    }
+}
+/// `settings` applies to this render only.
 pub struct Film {
     pub width: u32 = 960
     pub height: u32 = 540
@@ -868,10 +958,13 @@ pub struct Film {
     pub device: str = "CPU"
     pub shutter: f32 = 0.0
     pub denoise: bool = false
+    pub settings: RenderSettings = RenderSettings {}
 }
 pub struct ContactSheet { pub frames: Vec<u32>, pub columns: u32 = 3 }
 
 priv fn capture(s: Scene, f: Film, path: str, frames: [u32], columns: u32) needs { Baku } fails { BaError } {
+    let before = begin_settings(s, f.settings)?
+    defer end_settings(s, before)?
     let cfg: [BaFilm; 1] = [BaFilm { width: f.width, height: f.height, samples: f.samples, columns, shutter: f.shutter }]
     let denoise = if f.denoise { 1u32 } else { 0u32 }
     provide { std.mem.Arena } {
@@ -1041,6 +1134,8 @@ priv fn pack_audio_tracks(tracks: [AudioTrack]) -> Vec<BaAudioTrack> needs { std
 /// Render an arbitrary frame range (or sparse frame list) into `out_dir` using
 /// one persistent warm Cycles worker (zero worker respawn between frames).
 pub fn Scene.render_sequence(s: Scene, f: Film, out_dir: str, opts: SequenceOptions) needs { Baku } fails { BaError } {
+    let before = begin_settings(s, f.settings)?
+    defer end_settings(s, before)?
     let cfg: [BaFilm; 1] = [BaFilm { width: f.width, height: f.height, samples: f.samples, columns: 0u32, shutter: f.shutter }]
     let seq: [BaSequenceOptions; 1] = [BaSequenceOptions {
         start_frame: opts.start_frame,
@@ -1115,6 +1210,8 @@ pub fn encode_sequence(
 
 /// Render a warm Cycles sequence AND encode the MP4/ProRes movie via `ba-edit` in one call.
 pub fn Scene.render_video(s: Scene, f: Film, out_path: str, opts: RenderVideoOptions) needs { Baku } fails { BaError } {
+    let before = begin_settings(s, f.settings)?
+    defer end_settings(s, before)?
     let cfg: [BaFilm; 1] = [BaFilm { width: f.width, height: f.height, samples: f.samples, columns: 0u32, shutter: f.shutter }]
     let seq: [BaSequenceOptions; 1] = [BaSequenceOptions {
         start_frame: opts.start_frame,
@@ -1151,6 +1248,8 @@ pub fn Scene.render_video(s: Scene, f: Film, out_path: str, opts: RenderVideoOpt
 /// Render named beat stills into `<out_dir>/beats/<NN>_<label>.png` using the warm worker
 /// AND generate a labeled `<out_dir>/contact_sheet.png` (`grid` or `hero_top`) in one call.
 pub fn Scene.beats(s: Scene, f: Film, out_dir: str, marks: [BeatMark], opts: BeatsOptions) needs { Baku } fails { BaError } {
+    let before = begin_settings(s, f.settings)?
+    defer end_settings(s, before)?
     let cfg: [BaFilm; 1] = [BaFilm { width: f.width, height: f.height, samples: f.samples, columns: 0u32, shutter: f.shutter }]
     provide { std.mem.Arena } {
         let raw_marks: Vec<BaBeatMark> = []

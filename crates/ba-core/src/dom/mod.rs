@@ -9,7 +9,9 @@ pub use actions::BoundAction;
 mod authoring;
 mod animation;
 mod bulk;
-pub use bulk::{MeshAttributeDomain, MeshAttributeType, MeshAttributeValues, MeshLoopTriangle};
+pub use bulk::{
+    MeshAttributeDomain, MeshAttributeType, MeshAttributeValues, MeshLoopTriangle, face_triangles,
+};
 mod custom;
 pub mod drivers;
 mod edit;
@@ -32,11 +34,13 @@ pub mod gpu_gate;
 mod ids;
 mod inspect;
 mod library;
+mod light_linking;
 pub mod media;
 pub mod mesh;
 mod nested;
 mod paths;
 mod pose;
+pub use light_linking::LightLink;
 pub use pose::{EvaluatedBone, EvaluatedPose};
 mod properties;
 pub mod render;

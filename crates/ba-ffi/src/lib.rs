@@ -23,6 +23,7 @@ mod objects;
 mod optics;
 mod passes;
 mod physical;
+mod reply;
 mod scene;
 mod shader;
 pub mod sim_persist;
@@ -48,6 +49,7 @@ pub use film::*;
 pub use garment::*;
 pub use fluid::*;
 pub use game_ops::{
+    BaMeshInfo, ba_mesh_read,
     ba_image_pack, ba_image_save_ex, ba_mesh_attr_add, ba_mesh_attr_names,
     ba_mesh_attr_read_colors, ba_mesh_attr_remove, ba_mesh_attr_set_colors, ba_mesh_uv_add,
     ba_mesh_uv_layers, ba_mesh_uv_lightmap_pack, ba_mesh_uv_remove, ba_mesh_uv_set_active,
@@ -56,7 +58,7 @@ pub use game_ops::{
     ba_scene_purge_orphans, ba_scene_save_blend_ex,
 };
 pub use host::*;
-pub use host::{HostBakeFn, HostExportFn, with_host_pipeline_ops};
+pub use host::{HostBakeFn, HostExportFn, HostImport, HostImportFn, with_host_pipeline_ops};
 pub use liquid::*;
 pub use model::*;
 pub use objects::*;
@@ -130,8 +132,7 @@ pub(crate) fn boundary(f: impl FnOnce() -> Result) -> BaStatus {
             Ok(()) => (BaStatus::Ok, String::new()),
             Err(pair) => pair,
         };
-        let text = CString::new(message.replace('\0', "\\0")).unwrap_or_default();
-        let _ = ERROR.try_with(|e| e.replace(text));
+        set_thread_error(&message);
         status
     }));
     match result {

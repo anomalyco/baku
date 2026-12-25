@@ -37,7 +37,16 @@ struct Sets {
     membership: HashMap<u64, u64>,
 }
 
-fn linking(objects: &[Value<'_>], field: &str) -> Option<Sets> {
+/// Why the light links of a file would not reach the renderer.
+pub(crate) fn check_links(file: &Blend<'_>) -> Result<(), &'static str> {
+    let objects: Vec<_> = file.ids("OB").collect();
+    for field in ["receiver_collection", "blocker_collection"] {
+        linking(&objects, field)?;
+    }
+    Ok(())
+}
+
+fn linking(objects: &[Value<'_>], field: &str) -> Result<Sets, &'static str> {
     let mut collections = BTreeMap::new();
     let mut emitters = Vec::new();
     for o in objects {
@@ -48,7 +57,7 @@ fn linking(objects: &[Value<'_>], field: &str) -> Option<Sets> {
         }
     }
     if collections.len() > 64 {
-        return None;
+        return Err("more than 64 lights with links of their own");
     }
     let mut links = BTreeMap::<u64, (u64, u64)>::new();
     for (i, root) in collections.values() {
@@ -61,13 +70,14 @@ fn linking(objects: &[Value<'_>], field: &str) -> Option<Sets> {
                     continue;
                 }
                 if c.ty() != "Collection" {
-                    return None;
+                    return Err("a light is linked to something other than a collection");
                 }
                 stack.push((c, inherited, true));
                 let start = stack.len();
                 for child in c.list("children") {
                     let state = inherited.unwrap_or(child.int("light_linking.link_state"));
-                    stack.push((child.follow("collection")?, Some(state), false));
+                    let child = child.follow("collection").ok_or("a collection has an empty child")?;
+                    stack.push((child, Some(state), false));
                 }
                 stack[start..].reverse();
                 continue;
@@ -95,7 +105,7 @@ fn linking(objects: &[Value<'_>], field: &str) -> Option<Sets> {
         let next = ids.len() + 1;
         let id = *ids.entry(key).or_insert(next);
         if id >= 64 {
-            return None;
+            return Err("more than 63 groups of objects that differ in the lights linked to them");
         }
         sets.receiver.insert(old, id as u8);
     }
@@ -114,7 +124,7 @@ fn linking(objects: &[Value<'_>], field: &str) -> Option<Sets> {
             (if include == 0 { u64::MAX } else { include }) & !exclude,
         );
     }
-    Some(sets)
+    Ok(sets)
 }
 
 pub(in crate::blend_bridge) struct LightCycles {
