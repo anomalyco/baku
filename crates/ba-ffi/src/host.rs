@@ -978,6 +978,7 @@ pub struct BaHostApi {
         usize,
         *mut usize,
     ) -> BaStatus,
+    pub scene_set_render_engine: unsafe extern "C" fn(u64, *const c_char) -> BaStatus,
 }
 
 pub static BA_HOST_API: BaHostApi = BaHostApi {
@@ -1281,6 +1282,7 @@ pub static BA_HOST_API: BaHostApi = BaHostApi {
     host_arg_count: ba_host_arg_count,
     host_arg_get: ba_host_arg_get,
     host_arg_at: ba_host_arg_at,
+    scene_set_render_engine: ba_scene_set_render_engine,
 };
 
 #[unsafe(no_mangle)]
@@ -2517,10 +2519,10 @@ mod tests {
         let api = unsafe { &*ba_host_api() };
         assert_eq!(api.abi_version, BA_HOST_ABI_VERSION);
         assert_eq!(api.struct_size as usize, size_of::<BaHostApi>());
-        // 8-byte header (abi_version + struct_size) + 298 function pointers.
+        // 8-byte header (abi_version + struct_size) + 299 function pointers.
         assert_eq!(
             size_of::<BaHostApi>(),
-            8 + 298 * size_of::<usize>(),
+            8 + 299 * size_of::<usize>(),
             "BaHostApi field count drifted from baku.h"
         );
 

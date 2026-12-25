@@ -1984,7 +1984,7 @@ fn save_document_blend(doc: &mut Document, path: &str, compress: bool) -> Result
     {
         bytes = crate::engine::curve_ops::restore_curves(&bytes, doc, &snapshot)?;
     }
-    std::fs::write(path, bytes).map_err(io)
+    crate::apply_document_render_engine(bytes, doc.render_engine.as_deref(), compress, path)
 }
 
 /// # Safety
@@ -2012,6 +2012,13 @@ pub unsafe extern "C" fn ba_scene_save_blend_ex(
                         ctx.overlay,
                         frame,
                     )?;
+                }
+                if ctx.overlay.has_snow() || ctx.overlay.has_liquids() {
+                    let _ = crate::sim_persist::engine_persist_sim_sources(
+                        ctx.engine,
+                        ctx.overlay,
+                    )
+                    .map_err(engine_err)?;
                 }
                 dom(ctx.engine.flush_deferred_eval())?;
                 dom(ctx.engine.flush_deferred())?;

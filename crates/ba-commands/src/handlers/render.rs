@@ -6976,8 +6976,18 @@ pub fn preflight_farm_sequence_with_mode(
     cloud_only: bool,
 ) -> Result<Value, CommandError> {
     let checkpoint = ctx.engine.checkpoint();
+    let prev_overlay = ctx
+        .state
+        .blood_scene
+        .as_ref()
+        .map(|bs| bs.overlay.save_materialized_state());
     let result = preflight_farm_sequence_inner(ctx, params, require_gpu, cloud_only);
     let _ = ctx.engine.restore(&checkpoint);
+    if let Some(state) = prev_overlay
+        && let Some(bs) = ctx.state.blood_scene.as_mut()
+    {
+        bs.overlay.restore_materialized_state(state);
+    }
     result
 }
 
@@ -7108,6 +7118,8 @@ fn preflight_farm_sequence_inner(
     if samples != 0 {
         check_range("samples", samples, 1, SAMPLES_MAX)?;
     }
+    let _engine_override = apply_sequence_engine_override(ctx.engine, params)?;
+    persist_live_sim_sources(ctx)?;
     let (guard, selected_device) = if !ctx.engine.gpu_enabled() && crate::render_executor::enabled()
     {
         (None, Some(preflight_renderer_device(ctx, params)?))
@@ -7662,14 +7674,65 @@ pub fn render_frame_binary(
     })
 }
 
+fn apply_sequence_engine_override(
+    eng: &mut NativeEngine,
+    params: &Value,
+) -> Result<Option<&'static str>, CommandError> {
+    let Some(raw) = get_str(params, "engine")? else {
+        return Ok(None);
+    };
+    let canonical = ba_spec::deprecated::canonical_value("render.sequence", "engine", raw);
+    let Some(&matched) = ALLOWED_ENGINES.iter().find(|&&e| e == canonical) else {
+        return Err(invalid(
+            format!("Unsupported render engine '{raw}'"),
+            format!("Use one of: {}.", ALLOWED_ENGINES.join(", ")),
+        ));
+    };
+    if rna_str(eng, "scene.render.engine").as_deref() != Some(matched) {
+        eng.rna_set_str("scene.render.engine", matched)
+            .map_err(|e| {
+                CommandError::new(
+                    ErrorCode::BlenderError,
+                    format!("Could not set render engine to {matched}: {e}"),
+                )
+            })?;
+    }
+    Ok(Some(matched))
+}
+
+#[cfg(feature = "farm")]
+fn persist_live_sim_sources(ctx: &mut CommandContext<'_>) -> Result<(), CommandError> {
+    if let Some(bs) = ctx.state.blood_scene.as_mut()
+        && (bs.overlay.has_snow() || bs.overlay.has_liquids())
+    {
+        ba_ffi::engine_persist_sim_sources(ctx.engine, &mut bs.overlay).map_err(|err| {
+            CommandError::new(
+                ErrorCode::InternalError,
+                format!("Could not persist Blood simulation sources: {err}"),
+            )
+        })?;
+    }
+    Ok(())
+}
+
 fn render_sequence(
     ctx: &mut CommandContext<'_>,
     params: &Value,
     console: &mut render_console::Console,
 ) -> Result<Value, CommandError> {
     let checkpoint = ctx.engine.checkpoint();
+    let prev_overlay = ctx
+        .state
+        .blood_scene
+        .as_ref()
+        .map(|bs| bs.overlay.save_materialized_state());
     let result = render_sequence_inner(ctx, params, console, true).map(|(v, _)| v);
     let _ = ctx.engine.restore(&checkpoint);
+    if let Some(state) = prev_overlay
+        && let Some(bs) = ctx.state.blood_scene.as_mut()
+    {
+        bs.overlay.restore_materialized_state(state);
+    }
     result
 }
 
@@ -7792,7 +7855,10 @@ fn render_sequence_inner(
     if samples != 0 {
         check_range("samples", samples, 1, SAMPLES_MAX)?;
     }
-    // Sequences render with the scene's own engine and Simplify (samples and size may be overridden).
+    // Sequences default to the scene's own engine and Simplify; engine, samples and size may be overridden.
+    let _engine_override = apply_sequence_engine_override(ctx.engine, params)?;
+    #[cfg(feature = "farm")]
+    persist_live_sim_sources(ctx)?;
     ensure_cycles_default_device(ctx, None)?;
     // Held until the call ends: every chunk, and every worker's slice, renders on the
     // requested device (the result's device says which).

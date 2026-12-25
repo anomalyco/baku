@@ -70,7 +70,9 @@ impl DeprecatedParam {
 /// enum variants on the MCP wire.
 pub fn canonical_value<'a>(command: &str, key: &str, raw: &'a str) -> &'a str {
     match (command, key, raw) {
-        ("render.frame", "engine", "BLENDER_EEVEE_NEXT" | "EEVEE") => "BLENDER_EEVEE",
+        ("render.frame" | "render.sequence", "engine", "BLENDER_EEVEE_NEXT" | "EEVEE") => {
+            "BLENDER_EEVEE"
+        }
         _ => raw,
     }
 }

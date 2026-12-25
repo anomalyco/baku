@@ -1483,6 +1483,8 @@ BaStatus ba_host_arg_get(const char *key, uint8_t *out_buf, size_t cap,
 BaStatus ba_host_arg_at(uint32_t index, uint8_t *out_key, size_t key_cap,
                         size_t *out_key_len, uint8_t *out_val, size_t val_cap,
                         size_t *out_val_len);
+/* Set the active scene's render engine (CYCLES, BLENDER_EEVEE, BLENDER_WORKBENCH). */
+BaStatus ba_scene_set_render_engine(BaScene scene, const char *engine_name);
 
 /* In-process warm-session host vtable for hot-loaded Blood scripts (ba run *.blood). */
 #define BA_HOST_ABI_VERSION 3u
@@ -2032,6 +2034,7 @@ typedef struct BaHostApi {
   BaStatus (*host_arg_at)(uint32_t index, uint8_t *out_key, size_t key_cap,
       size_t *out_key_len, uint8_t *out_val, size_t val_cap,
       size_t *out_val_len);
+  BaStatus (*scene_set_render_engine)(BaScene scene, const char *engine_name);
 } BaHostApi;
 
 /* Generic Native Extension API (ba-ext v2) & Armature Pose / Full-Body IK */

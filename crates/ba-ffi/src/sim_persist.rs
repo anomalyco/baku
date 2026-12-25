@@ -1,0 +1,959 @@
+//! Packed, versioned, little-endian binary persistence (`BASIMSRC` v1) for
+//! disk-backed `ba-ffi` snow (`.bsnow`) and coupled liquid (`BFLUID01`) sources,
+//! plus `NativeEngine` per-frame binding used by both `ba-farm` workers and
+//! local playback of reopened `.blend` files.
+
+use crate::engine::overlay::EngineOverlay;
+use crate::engine::shader_ops;
+use crate::liquid::{self, CachedJetSurface};
+use crate::snow;
+use anyhow::{Context, Result, bail, ensure};
+use ba_core::dom::{
+    Handle, Kind, MeshAttributeDomain, MeshAttributeType, MeshAttributeValues, NativeEngine,
+};
+use ba_fluid_gpu::mesher::FluidMesh;
+use ba_fluid_gpu::vdb_writer;
+use ba_snow_gpu::{AirKind, AirborneSnow, SnowFrame, crystal};
+use std::path::Path;
+
+pub const SIM_SOURCES_PROP: &str = "baku_sim_sources";
+pub const SIM_SOURCES_MAGIC: &[u8; 8] = b"BASIMSRC";
+pub const SIM_SOURCES_VERSION: u32 = 1;
+const SNOW_FLAG_SHOW_POWDER_MESH: u32 = 1;
+
+pub use crate::liquid::BFLUID01_MAGIC;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PersistedSnowSource {
+    pub index: u32,
+    pub cache_dir: String,
+    pub fps: f32,
+    pub last_frame: u32,
+    pub show_powder_mesh: bool,
+    pub mist_density: f32,
+    pub mist_cell: f32,
+    pub snow_material: String,
+    pub flake_material: String,
+    pub powder_material: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PersistedLiquidSource {
+    pub index: u32,
+    pub cache_dir: String,
+    pub fps: f32,
+    pub body_material: String,
+    pub spray_material: String,
+    pub pool_material: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PersistedSimSources {
+    pub snow: Vec<PersistedSnowSource>,
+    pub liquids: Vec<PersistedLiquidSource>,
+}
+
+impl PersistedSimSources {
+    pub fn is_empty(&self) -> bool {
+        self.snow.is_empty() && self.liquids.is_empty()
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        out.extend_from_slice(SIM_SOURCES_MAGIC);
+        out.extend_from_slice(&SIM_SOURCES_VERSION.to_le_bytes());
+        put_len(&mut out, self.snow.len(), "snow count")?;
+        for s in &self.snow {
+            ensure!(s.fps.is_finite() && s.fps >= 0.0, "invalid snow fps");
+            ensure!(
+                s.mist_density.is_finite()
+                    && s.mist_density >= 0.0
+                    && s.mist_cell.is_finite()
+                    && s.mist_cell >= 0.0,
+                "invalid snow mist parameters"
+            );
+            out.extend_from_slice(&s.index.to_le_bytes());
+            put_str(&mut out, &s.cache_dir)?;
+            out.extend_from_slice(&s.fps.to_le_bytes());
+            out.extend_from_slice(&s.last_frame.to_le_bytes());
+            let flags = if s.show_powder_mesh {
+                SNOW_FLAG_SHOW_POWDER_MESH
+            } else {
+                0
+            };
+            out.extend_from_slice(&flags.to_le_bytes());
+            out.extend_from_slice(&s.mist_density.to_le_bytes());
+            out.extend_from_slice(&s.mist_cell.to_le_bytes());
+            put_str(&mut out, &s.snow_material)?;
+            put_str(&mut out, &s.flake_material)?;
+            put_str(&mut out, &s.powder_material)?;
+        }
+        put_len(&mut out, self.liquids.len(), "liquid count")?;
+        for l in &self.liquids {
+            ensure!(l.fps.is_finite() && l.fps >= 0.0, "invalid liquid fps");
+            out.extend_from_slice(&l.index.to_le_bytes());
+            put_str(&mut out, &l.cache_dir)?;
+            out.extend_from_slice(&l.fps.to_le_bytes());
+            put_str(&mut out, &l.body_material)?;
+            put_str(&mut out, &l.spray_material)?;
+            put_str(&mut out, &l.pool_material)?;
+        }
+        Ok(out)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        let mut r = Reader { bytes, pos: 0 };
+        ensure!(r.take(8)? == SIM_SOURCES_MAGIC, "bad BASIMSRC magic");
+        let version = r.u32()?;
+        ensure!(
+            version == SIM_SOURCES_VERSION,
+            "unsupported BASIMSRC version {version}"
+        );
+        let snow_count = r.count(40, "snow source")?;
+        let mut snow = Vec::with_capacity(snow_count);
+        for _ in 0..snow_count {
+            let index = r.u32()?;
+            let cache_dir = r.str()?;
+            let fps = r.f32()?;
+            ensure!(fps.is_finite() && fps >= 0.0, "invalid BASIMSRC snow fps");
+            let last_frame = r.u32()?;
+            let flags = r.u32()?;
+            ensure!(
+                flags & !SNOW_FLAG_SHOW_POWDER_MESH == 0,
+                "unknown BASIMSRC snow flags {flags}"
+            );
+            let mist_density = r.f32()?;
+            let mist_cell = r.f32()?;
+            ensure!(
+                mist_density.is_finite()
+                    && mist_density >= 0.0
+                    && mist_cell.is_finite()
+                    && mist_cell >= 0.0,
+                "invalid BASIMSRC snow mist parameters"
+            );
+            let snow_material = r.str()?;
+            let flake_material = r.str()?;
+            let powder_material = r.str()?;
+            snow.push(PersistedSnowSource {
+                index,
+                cache_dir,
+                fps,
+                last_frame,
+                show_powder_mesh: flags & SNOW_FLAG_SHOW_POWDER_MESH != 0,
+                mist_density,
+                mist_cell,
+                snow_material,
+                flake_material,
+                powder_material,
+            });
+        }
+        let liq_count = r.count(24, "liquid source")?;
+        let mut liquids = Vec::with_capacity(liq_count);
+        for _ in 0..liq_count {
+            let index = r.u32()?;
+            let cache_dir = r.str()?;
+            let fps = r.f32()?;
+            ensure!(fps.is_finite() && fps >= 0.0, "invalid BASIMSRC liquid fps");
+            let body_material = r.str()?;
+            let spray_material = r.str()?;
+            let pool_material = r.str()?;
+            liquids.push(PersistedLiquidSource {
+                index,
+                cache_dir,
+                fps,
+                body_material,
+                spray_material,
+                pool_material,
+            });
+        }
+        ensure!(r.pos == r.bytes.len(), "trailing bytes in BASIMSRC");
+        Ok(Self { snow, liquids })
+    }
+}
+
+pub fn read_persisted_sim_sources(engine: &NativeEngine) -> Result<Option<PersistedSimSources>> {
+    let scene = engine.active_scene().map_err(anyhow::Error::msg)?;
+    let keys = engine.idprop_keys(scene).unwrap_or_default();
+    if !keys.iter().any(|k| k == SIM_SOURCES_PROP) {
+        return Ok(None);
+    }
+    let bytes = engine
+        .idprop_get_bytes(scene, SIM_SOURCES_PROP)
+        .map_err(anyhow::Error::msg)?;
+    let decoded = PersistedSimSources::decode(&bytes)?;
+    Ok((!decoded.is_empty()).then_some(decoded))
+}
+
+pub fn write_persisted_sim_sources(
+    engine: &mut NativeEngine,
+    sources: &PersistedSimSources,
+) -> Result<bool> {
+    let scene = engine.active_scene().map_err(anyhow::Error::msg)?;
+    let has_existing = engine
+        .idprop_keys(scene)
+        .unwrap_or_default()
+        .iter()
+        .any(|k| k == SIM_SOURCES_PROP);
+    if sources.is_empty() {
+        if has_existing {
+            engine
+                .idprop_remove(scene, SIM_SOURCES_PROP)
+                .map_err(anyhow::Error::msg)?;
+            return Ok(true);
+        }
+        return Ok(false);
+    }
+    let encoded = sources.encode()?;
+    if has_existing
+        && engine
+            .idprop_get_bytes(scene, SIM_SOURCES_PROP)
+            .is_ok_and(|cur| cur == encoded)
+    {
+        return Ok(false);
+    }
+    engine
+        .idprop_set_bytes(scene, SIM_SOURCES_PROP, &encoded)
+        .map_err(anyhow::Error::msg)?;
+    Ok(true)
+}
+
+fn ensure_overlay_material(
+    engine: &mut NativeEngine,
+    overlay: &mut EngineOverlay,
+    doc_index: u32,
+    fallback_prefix: &str,
+) -> Result<(String, bool)> {
+    if let Some(name) = overlay.overlay_to_engine_mat.get(&doc_index).cloned() {
+        let handle = engine
+            .find(Kind::Material, &name)
+            .map_err(|_| anyhow::anyhow!("missing engine material '{name}'"))?;
+        let _ = engine.set_bool(handle, "use_fake_user", true);
+        return Ok((name, false));
+    }
+    let index = doc_index as usize;
+    let doc = overlay
+        .doc
+        .as_ref()
+        .context("overlay has no document")?
+        .clone();
+    let engine_name = overlay
+        .materialized_materials
+        .get(&(index as u64, 0))
+        .cloned()
+        .unwrap_or_else(|| {
+            doc.scene
+                .materials
+                .get(index)
+                .map(|m| m.name.clone())
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| format!("{fallback_prefix}.{index}"))
+        });
+    let already_recorded = overlay
+        .materialized_materials
+        .contains_key(&(index as u64, 0));
+    let mut changed = false;
+    let handle = match engine.find(Kind::Material, &engine_name) {
+        Ok(h) => {
+            if !already_recorded && let Some(graph) = doc.textures.graphs.get(&index) {
+                let meta = doc.textures.optics_meta.get(&index);
+                if shader_ops::install_material_graph(engine, h, graph, meta).is_ok() {
+                    changed = true;
+                }
+            }
+            h
+        }
+        Err(_) => {
+            let h = engine
+                .create(Kind::Material, &engine_name)
+                .map_err(anyhow::Error::msg)?;
+            if let Some(graph) = doc.textures.graphs.get(&index) {
+                let meta = doc.textures.optics_meta.get(&index);
+                shader_ops::install_material_graph(engine, h, graph, meta)
+                    .map_err(|(_, msg)| anyhow::anyhow!("install material '{engine_name}': {msg}"))?;
+            }
+            changed = true;
+            h
+        }
+    };
+    let _ = engine.set_bool(handle, "use_fake_user", true);
+    overlay
+        .materialized_materials
+        .insert((index as u64, 0), engine_name.clone());
+    overlay
+        .materialized_mat_indices
+        .insert(engine_name.clone(), index);
+    Ok((engine_name, changed))
+}
+
+/// Flush pending background `.bsnow` writers, install referenced snow/liquid
+/// materials into `engine` (with `use_fake_user`), and persist disk-backed
+/// snow & `BFLUID01` source metadata into the active scene's binary
+/// `baku_sim_sources` ID property.
+pub fn engine_persist_sim_sources(
+    engine: &mut NativeEngine,
+    overlay: &mut EngineOverlay,
+) -> std::result::Result<bool, String> {
+    persist_sim_sources_inner(engine, overlay).map_err(|e| format!("{e:#}"))
+}
+
+fn persist_sim_sources_inner(
+    engine: &mut NativeEngine,
+    overlay: &mut EngineOverlay,
+) -> Result<bool> {
+    let Some(doc) = overlay.doc.clone() else {
+        return Ok(false);
+    };
+    if doc.film.snow.is_empty() && doc.film.liquids.is_empty() {
+        return write_persisted_sim_sources(engine, &PersistedSimSources::default());
+    }
+    if !doc.film.snow.is_empty() && !doc.film.liquids.is_empty() {
+        crate::coupling::sync_coupled_cache_keys(&doc)?;
+    }
+
+    let mut changed = false;
+    let mut out = PersistedSimSources::default();
+
+    for (i, sn_arc) in doc.film.snow.iter().enumerate() {
+        let (dir, look, fps, last_frame) = {
+            let mut sn = sn_arc
+                .lock()
+                .map_err(|_| anyhow::anyhow!("snow source poisoned"))?;
+            sn.flush_writer()?;
+            let Some(dir) = sn.cache_key_dir() else {
+                continue;
+            };
+            (dir, sn.look(), sn.fps(), sn.last_frame())
+        };
+        let (snow_material, c1) =
+            ensure_overlay_material(engine, overlay, look.snow_material, "Snow")?;
+        let (flake_material, c2) =
+            ensure_overlay_material(engine, overlay, look.flake_material, "Snow.Flake")?;
+        let (powder_material, c3) =
+            ensure_overlay_material(engine, overlay, look.powder_material, "Snow.Powder")?;
+        changed |= c1 || c2 || c3;
+        out.snow.push(PersistedSnowSource {
+            index: u32::try_from(i).context("snow source index overflow")?,
+            cache_dir: dir.to_string_lossy().into_owned(),
+            fps,
+            last_frame,
+            show_powder_mesh: look.show_powder_mesh,
+            mist_density: look.mist_density,
+            mist_cell: look.mist_cell,
+            snow_material,
+            flake_material,
+            powder_material,
+        });
+    }
+
+    for (i, liq_arc) in doc.film.liquids.iter().enumerate() {
+        let (dir, fps, layers) = {
+            let liq = liq_arc
+                .lock()
+                .map_err(|_| anyhow::anyhow!("fluid source poisoned"))?;
+            let Some((dir, fps)) = liq.bfluid01_cache_info() else {
+                continue;
+            };
+            (dir, fps, liq.layers())
+        };
+        let (body_material, c1) =
+            ensure_overlay_material(engine, overlay, layers.body, "Liquid.Body")?;
+        let (spray_material, c2) =
+            ensure_overlay_material(engine, overlay, layers.spray, "Liquid.Spray")?;
+        let (pool_material, c3) =
+            ensure_overlay_material(engine, overlay, layers.pool, "Liquid.Pool")?;
+        changed |= c1 || c2 || c3;
+        out.liquids.push(PersistedLiquidSource {
+            index: u32::try_from(i).context("liquid source index overflow")?,
+            cache_dir: dir.to_string_lossy().into_owned(),
+            fps,
+            body_material,
+            spray_material,
+            pool_material,
+        });
+    }
+
+    changed |= write_persisted_sim_sources(engine, &out)?;
+    Ok(changed)
+}
+
+/// Encode a `BFLUID01` frame buffer (shared with `ba-ffi` coupled liquid caches).
+pub fn encode_bfluid01_bytes(
+    frame: u32,
+    liquid_mesh: FluidMesh,
+    spray: Option<FluidMesh>,
+    wetting: Option<(FluidMesh, Vec<f32>)>,
+) -> Result<Vec<u8>> {
+    liquid::encode_bfluid01(
+        frame,
+        &CachedJetSurface {
+            liquid: liquid_mesh,
+            spray,
+            wetting,
+        },
+    )
+}
+
+/// Return the canonical `BFLUID01` frame filename inside a hashed cache directory.
+pub fn bfluid01_frame_name(frame: u32) -> String {
+    format!("fluid_{frame:06}.bfluid")
+}
+
+pub struct SnowBindSpec<'a> {
+    pub index: u32,
+    pub target_object: &'a str,
+    pub fps: f32,
+    pub show_powder_mesh: bool,
+    pub mist_density: f32,
+    pub mist_cell: f32,
+    pub snow_material: &'a str,
+    pub flake_material: &'a str,
+    pub powder_material: &'a str,
+}
+
+pub struct Liquid01BindSpec<'a> {
+    pub index: u32,
+    pub body_material: &'a str,
+    pub spray_material: &'a str,
+    pub pool_material: &'a str,
+}
+
+fn active_camera_eye_and_lens(engine: &NativeEngine) -> ([f32; 3], f32) {
+    let Ok(scene) = engine.active_scene() else {
+        return ([0.0; 3], 50.0);
+    };
+    let Ok(Some(cam_obj)) = engine.ptr(scene, "camera") else {
+        return ([0.0; 3], 50.0);
+    };
+    let eye = engine
+        .value(cam_obj)
+        .ok()
+        .map(|v| [v.float("loc[0]"), v.float("loc[1]"), v.float("loc[2]")])
+        .filter(|p| p.iter().all(|x| x.is_finite()))
+        .unwrap_or([0.0; 3]);
+    let lens = engine
+        .ptr(cam_obj, "data")
+        .ok()
+        .flatten()
+        .and_then(|data| engine.value(data).ok())
+        .map(|v| v.float("lens"))
+        .filter(|l| l.is_finite() && *l > 0.0)
+        .unwrap_or(50.0);
+    (eye, lens)
+}
+
+fn assign_material_if_present(
+    engine: &mut NativeEngine,
+    object: Handle,
+    material_name: &str,
+) -> Result<()> {
+    if material_name.is_empty() {
+        return Ok(());
+    }
+    let Ok(material) = engine.find(Kind::Material, material_name) else {
+        return Ok(());
+    };
+    match engine
+        .material_slots(object)
+        .map_err(anyhow::Error::msg)?
+        .first()
+    {
+        None => engine
+            .append_material(object, material)
+            .map_err(anyhow::Error::msg)?,
+        Some(Some(current)) if *current == material => {}
+        Some(_) => engine
+            .set_material_slot(object, 0, Some(material))
+            .map_err(anyhow::Error::msg)?,
+    }
+    Ok(())
+}
+
+fn clear_existing_mesh(engine: &mut NativeEngine, name: &str) -> Result<()> {
+    if engine.find(Kind::Object, name).is_ok() {
+        engine
+            .mesh_upload(name, &[], &[], &[], true)
+            .map_err(anyhow::Error::msg)?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upload_tri_mesh(
+    engine: &mut NativeEngine,
+    name: &str,
+    positions: &[[f32; 3]],
+    normals: &[[f32; 3]],
+    velocities: &[[f32; 3]],
+    indices: &[u32],
+    reset_transform: bool,
+    material_name: &str,
+) -> Result<Handle> {
+    ensure!(
+        indices.len().is_multiple_of(3),
+        "mesh '{name}' index count is not a multiple of 3"
+    );
+    let corners: Vec<i32> = indices
+        .iter()
+        .map(|&i| i32::try_from(i))
+        .collect::<std::result::Result<_, _>>()
+        .with_context(|| format!("mesh '{name}' index exceeds Blender limits"))?;
+    let sizes = vec![3i32; indices.len() / 3];
+    engine
+        .mesh_upload(name, positions.as_flattened(), &corners, &sizes, true)
+        .map_err(anyhow::Error::msg)?;
+    let object = engine
+        .find(Kind::Object, name)
+        .map_err(anyhow::Error::msg)?;
+    if reset_transform {
+        engine
+            .set_json(object, "location", serde_json::json!([0.0, 0.0, 0.0]))
+            .map_err(anyhow::Error::msg)?;
+        engine
+            .set_json(object, "rotation_euler", serde_json::json!([0.0, 0.0, 0.0]))
+            .map_err(anyhow::Error::msg)?;
+        engine
+            .set_json(object, "scale", serde_json::json!([1.0, 1.0, 1.0]))
+            .map_err(anyhow::Error::msg)?;
+    }
+    let vcount = positions.len();
+    if vcount > 0 {
+        if normals.len() == vcount {
+            engine
+                .mesh_attribute_set(
+                    object,
+                    "custom_normal",
+                    MeshAttributeDomain::Point,
+                    MeshAttributeType::FloatVector,
+                    MeshAttributeValues::Floats(normals.as_flattened()),
+                )
+                .map_err(anyhow::Error::msg)?;
+        }
+        if velocities.len() == vcount {
+            engine
+                .mesh_attribute_set(
+                    object,
+                    "velocity",
+                    MeshAttributeDomain::Point,
+                    MeshAttributeType::FloatVector,
+                    MeshAttributeValues::Floats(velocities.as_flattened()),
+                )
+                .map_err(anyhow::Error::msg)?;
+        }
+    }
+    assign_material_if_present(engine, object, material_name)?;
+    Ok(object)
+}
+
+/// Bind one decoded `SnowFrame` (surface mesh + `snow_state`, `snow_stain`,
+/// `snow_glaze`, `custom_normal`, `velocity`, plus airborne `Flakes`, `Powder`,
+/// and optional `Mist` VDB) into `engine`.
+pub fn apply_snow_frame_to_engine(
+    engine: &mut NativeEngine,
+    spec: &SnowBindSpec<'_>,
+    frame: &SnowFrame,
+    scratch_dir: Option<&Path>,
+) -> Result<()> {
+    let is_overlay = spec.target_object.is_empty();
+    let surface_name = if is_overlay {
+        format!("Snow.{}.Surface", spec.index)
+    } else {
+        spec.target_object.to_owned()
+    };
+    let mesh = &frame.mesh;
+    let vcount = mesh.positions.len();
+    ensure!(
+        mesh.normals.len() == vcount && mesh.surface.len() == vcount,
+        "snow mesh '{surface_name}' arrays are inconsistent"
+    );
+    if mesh.indices.is_empty() && is_overlay {
+        clear_existing_mesh(engine, &surface_name)?;
+    } else {
+        let object = upload_tri_mesh(
+            engine,
+            &surface_name,
+            &mesh.positions,
+            &mesh.normals,
+            &mesh.velocities,
+            &mesh.indices,
+            is_overlay,
+            spec.snow_material,
+        )?;
+        if vcount > 0 {
+            engine
+                .mesh_attribute_set(
+                    object,
+                    "snow_state",
+                    MeshAttributeDomain::Point,
+                    MeshAttributeType::FloatColor,
+                    MeshAttributeValues::Floats(mesh.surface.as_flattened()),
+                )
+                .map_err(anyhow::Error::msg)?;
+            if mesh.stain.len() == vcount {
+                engine
+                    .mesh_attribute_set(
+                        object,
+                        "snow_stain",
+                        MeshAttributeDomain::Point,
+                        MeshAttributeType::FloatColor,
+                        MeshAttributeValues::Floats(mesh.stain.as_flattened()),
+                    )
+                    .map_err(anyhow::Error::msg)?;
+            }
+            if mesh.glaze.len() == vcount {
+                let glaze_rgba: Vec<[f32; 4]> =
+                    mesh.glaze.iter().map(|&g| [g, g, g, g]).collect();
+                engine
+                    .mesh_attribute_set(
+                        object,
+                        "snow_glaze",
+                        MeshAttributeDomain::Point,
+                        MeshAttributeType::FloatColor,
+                        MeshAttributeValues::Floats(glaze_rgba.as_flattened()),
+                    )
+                    .map_err(anyhow::Error::msg)?;
+            }
+        }
+    }
+
+    if !is_overlay {
+        return Ok(());
+    }
+
+    let (eye, lens) = active_camera_eye_and_lens(engine);
+    let pixel_angle = 36.0 / (lens.max(1.0) * 1280.0);
+    let (powder, flakes): (Vec<AirborneSnow>, Vec<AirborneSnow>) = frame
+        .air
+        .iter()
+        .copied()
+        .partition(|a| a.kind == AirKind::Powder as u32);
+
+    let emit_air = |engine: &mut NativeEngine,
+                    label: &str,
+                    air: &[AirborneSnow],
+                    material: &str|
+     -> Result<()> {
+        let name = format!("Snow.{}.{label}", spec.index);
+        if air.is_empty() {
+            return clear_existing_mesh(engine, &name);
+        }
+        let air_mesh = crystal::mesh(air, Some(eye), pixel_angle)?;
+        if air_mesh.indices.is_empty() {
+            return clear_existing_mesh(engine, &name);
+        }
+        ensure!(
+            air_mesh.positions.len() == air_mesh.shade.len(),
+            "flake shade length mismatch"
+        );
+        let obj = upload_tri_mesh(
+            engine,
+            &name,
+            &air_mesh.positions,
+            &air_mesh.normals,
+            &air_mesh.velocities,
+            &air_mesh.indices,
+            true,
+            material,
+        )?;
+        engine
+            .mesh_attribute_set(
+                obj,
+                "flake_shade",
+                MeshAttributeDomain::Point,
+                MeshAttributeType::FloatColor,
+                MeshAttributeValues::Floats(air_mesh.shade.as_flattened()),
+            )
+            .map_err(anyhow::Error::msg)?;
+        Ok(())
+    };
+
+    emit_air(engine, "Flakes", &flakes, spec.flake_material)?;
+    if spec.show_powder_mesh {
+        emit_air(engine, "Powder", &powder, spec.powder_material)?;
+    } else {
+        clear_existing_mesh(engine, &format!("Snow.{}.Powder", spec.index))?;
+    }
+
+    if spec.mist_density > 0.0
+        && let Some(dir) = scratch_dir
+        && let Some(grid) = crystal::density_grid(&frame.air, spec.mist_cell)?
+    {
+        let mist = snow::mist_frame(&grid);
+        if !mist.is_empty() {
+            let vdb = vdb_writer::write_vdb_bytes(&mist, false)
+                .map_err(|e| anyhow::anyhow!(e))?;
+            let path = dir.join(format!("snow_{}_mist.vdb", spec.index));
+            std::fs::write(&path, &vdb)?;
+            let name = format!("Snow.{}.Mist", spec.index);
+            let vol = match engine.find(Kind::Volume, &name) {
+                Ok(v) => v,
+                Err(_) => {
+                    let v = engine
+                        .create(Kind::Volume, &name)
+                        .map_err(anyhow::Error::msg)?;
+                    if engine.find(Kind::Object, &name).is_err() {
+                        engine
+                            .create_object(&name, Some(v))
+                            .map_err(anyhow::Error::msg)?;
+                    }
+                    v
+                }
+            };
+            engine
+                .set_bool(vol, "is_sequence", false)
+                .map_err(anyhow::Error::msg)?;
+            engine
+                .set_volume_filepath(vol, &path.to_string_lossy())
+                .map_err(anyhow::Error::msg)?;
+        }
+    }
+    let _ = spec.fps;
+    Ok(())
+}
+
+/// Decode and bind one `BFLUID01` coupled liquid frame (`Fluid.{index}.Liquid`,
+/// `Spray`, `Wetting.0`) into `engine`.
+pub fn apply_bfluid01_to_engine(
+    engine: &mut NativeEngine,
+    spec: &Liquid01BindSpec<'_>,
+    bytes: &[u8],
+    expected_frame: u32,
+) -> Result<()> {
+    let surface = liquid::decode_bfluid01(bytes, expected_frame)?;
+    let liq_name = format!("Fluid.{}.Liquid", spec.index);
+    if surface.liquid.indices.is_empty() {
+        clear_existing_mesh(engine, &liq_name)?;
+    } else {
+        upload_tri_mesh(
+            engine,
+            &liq_name,
+            &surface.liquid.positions,
+            &surface.liquid.normals,
+            &surface.liquid.velocities,
+            &surface.liquid.indices,
+            true,
+            spec.body_material,
+        )?;
+    }
+
+    let spray_name = format!("Fluid.{}.Spray", spec.index);
+    match &surface.spray {
+        Some(spray) if !spray.indices.is_empty() => {
+            upload_tri_mesh(
+                engine,
+                &spray_name,
+                &spray.positions,
+                &spray.normals,
+                &spray.velocities,
+                &spray.indices,
+                true,
+                spec.spray_material,
+            )?;
+        }
+        _ => clear_existing_mesh(engine, &spray_name)?,
+    }
+
+    let wet_name = format!("Fluid.{}.Wetting.0", spec.index);
+    match &surface.wetting {
+        Some((wet, mask)) if !wet.indices.is_empty() => {
+            let obj = upload_tri_mesh(
+                engine,
+                &wet_name,
+                &wet.positions,
+                &wet.normals,
+                &wet.velocities,
+                &wet.indices,
+                true,
+                spec.pool_material,
+            )?;
+            if mask.len() == wet.positions.len() {
+                engine
+                    .mesh_attribute_set(
+                        obj,
+                        "wet_mask",
+                        MeshAttributeDomain::Point,
+                        MeshAttributeType::Float,
+                        MeshAttributeValues::Floats(mask),
+                    )
+                    .map_err(anyhow::Error::msg)?;
+                engine
+                    .set_json(obj, "visible_shadow", serde_json::json!(false))
+                    .map_err(anyhow::Error::msg)?;
+            }
+        }
+        _ => clear_existing_mesh(engine, &wet_name)?,
+    }
+    Ok(())
+}
+
+fn put_len(out: &mut Vec<u8>, len: usize, label: &str) -> Result<()> {
+    let n = u32::try_from(len).with_context(|| format!("BASIMSRC {label} overflow"))?;
+    out.extend_from_slice(&n.to_le_bytes());
+    Ok(())
+}
+
+fn put_str(out: &mut Vec<u8>, s: &str) -> Result<()> {
+    put_len(out, s.len(), "string length")?;
+    out.extend_from_slice(s.as_bytes());
+    Ok(())
+}
+
+struct Reader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+        let end = self.pos.checked_add(n).context("BASIMSRC offset overflow")?;
+        let slice = self
+            .bytes
+            .get(self.pos..end)
+            .context("truncated BASIMSRC")?;
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn u32(&mut self) -> Result<u32> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    }
+
+    fn f32(&mut self) -> Result<f32> {
+        Ok(f32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    }
+
+    fn count(&mut self, min_elem_bytes: usize, label: &str) -> Result<usize> {
+        let n = usize::try_from(self.u32()?).with_context(|| format!("BASIMSRC {label} overflow"))?;
+        let need = n
+            .checked_mul(min_elem_bytes)
+            .with_context(|| format!("BASIMSRC {label} overflow"))?;
+        if need > self.bytes.len() - self.pos {
+            bail!("truncated BASIMSRC {label} table");
+        }
+        Ok(n)
+    }
+
+    fn str(&mut self) -> Result<String> {
+        let len = self.count(1, "string")?;
+        let raw = self.take(len)?;
+        std::str::from_utf8(raw)
+            .map(str::to_owned)
+            .map_err(|_| anyhow::anyhow!("invalid UTF-8 in BASIMSRC"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        BaStatus, Document, ba_scene_free, ba_scene_new, ba_scene_save_blend,
+        ba_scene_set_render_engine,
+    };
+    use std::ffi::CString;
+
+    #[test]
+    fn basimsrc_roundtrip_and_blend_persistence() {
+        let mut engine = NativeEngine::new().unwrap();
+        assert!(read_persisted_sim_sources(&engine).unwrap().is_none());
+
+        let sources = PersistedSimSources {
+            snow: vec![PersistedSnowSource {
+                index: 0,
+                cache_dir: "/tmp/snow/0123456789abcdef".into(),
+                fps: 24.0,
+                last_frame: 48,
+                show_powder_mesh: true,
+                mist_density: 0.25,
+                mist_cell: 0.1,
+                snow_material: "Snow.Look".into(),
+                flake_material: "Snow.Flake".into(),
+                powder_material: "Snow.Flake".into(),
+            }],
+            liquids: vec![PersistedLiquidSource {
+                index: 0,
+                cache_dir: "/tmp/snow/liquid/0123456789abcdef".into(),
+                fps: 24.0,
+                body_material: "Liquid.0.Body".into(),
+                spray_material: "Liquid.0.Spray".into(),
+                pool_material: "Liquid.0.Pool".into(),
+            }],
+        };
+        assert!(write_persisted_sim_sources(&mut engine, &sources).unwrap());
+        assert!(!write_persisted_sim_sources(&mut engine, &sources).unwrap());
+
+        let saved = engine.exact_save().to_vec();
+        let mut reopened = NativeEngine::from_bytes(&saved).unwrap();
+        assert_eq!(
+            read_persisted_sim_sources(&reopened).unwrap().as_ref(),
+            Some(&sources)
+        );
+
+        assert!(write_persisted_sim_sources(&mut reopened, &PersistedSimSources::default()).unwrap());
+        assert!(read_persisted_sim_sources(&reopened).unwrap().is_none());
+    }
+
+    #[test]
+    fn builtin_snow_material_graph_installs_into_native_engine() {
+        let mut doc = Document::default();
+        let graph = crate::snow::snow_material_graph(&mut doc).unwrap();
+        let meta = crate::optics::OpticsMatMeta {
+            ramp_stops: crate::snow::snow_recipe::TINT_POS
+                .iter()
+                .copied()
+                .zip(crate::snow::snow_recipe::TINT_COLORS)
+                .collect(),
+            ..Default::default()
+        };
+        let mut engine = NativeEngine::new().unwrap();
+        let mat = engine.create(Kind::Material, "Snow.Look").unwrap();
+        shader_ops::install_material_graph(&mut engine, mat, &graph, Some(&meta))
+            .expect("Snow.Look graph must install cleanly into NativeEngine");
+    }
+
+    #[test]
+    fn scene_new_defaults_to_cycles_and_render_engine_overrides() {
+        let dir = tempfile::tempdir().unwrap();
+        let p1 = dir.path().join("default.blend");
+        let p2 = dir.path().join("eevee.blend");
+        let c1 = CString::new(p1.to_str().unwrap()).unwrap();
+        let c2 = CString::new(p2.to_str().unwrap()).unwrap();
+        let eevee = CString::new("BLENDER_EEVEE").unwrap();
+        let cycles = CString::new("CYCLES").unwrap();
+        let bogus = CString::new("NOT_AN_ENGINE").unwrap();
+
+        let mut s = 0u64;
+        unsafe {
+            assert_eq!(ba_scene_new(&mut s), BaStatus::Ok);
+            assert_eq!(ba_scene_save_blend(s, c1.as_ptr()), BaStatus::Ok);
+            assert_eq!(
+                ba_scene_set_render_engine(s, bogus.as_ptr()),
+                BaStatus::InvalidArgument
+            );
+            assert_eq!(ba_scene_set_render_engine(s, eevee.as_ptr()), BaStatus::Ok);
+            assert_eq!(ba_scene_save_blend(s, c2.as_ptr()), BaStatus::Ok);
+            assert_eq!(ba_scene_free(s), BaStatus::Ok);
+        }
+
+        let e1 = NativeEngine::from_bytes(&std::fs::read(&p1).unwrap()).unwrap();
+        assert_eq!(e1.rna_get_json("scene.render.engine").unwrap(), "\"CYCLES\"");
+        let e2 = NativeEngine::from_bytes(&std::fs::read(&p2).unwrap()).unwrap();
+        assert_eq!(
+            e2.rna_get_json("scene.render.engine").unwrap(),
+            "\"BLENDER_EEVEE\""
+        );
+
+        // Engine-backed scene handle via BaHostApi slot 298.
+        let mut eng = NativeEngine::new().unwrap();
+        let mut overlay = EngineOverlay::default();
+        let api = crate::host::ba_host_api();
+        crate::with_engine_scene_overlay(&mut eng, &mut overlay, |handle| unsafe {
+            assert_eq!(
+                ((*api).scene_set_render_engine)(handle, cycles.as_ptr()),
+                BaStatus::Ok
+            );
+        });
+        assert_eq!(
+            eng.rna_get_json("scene.render.engine").unwrap(),
+            "\"CYCLES\""
+        );
+    }
+}

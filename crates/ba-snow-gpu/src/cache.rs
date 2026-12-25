@@ -16,9 +16,10 @@ const V2_HEADER_SIZE: usize = 32 + HEADER_SIZE;
 const VERSION: u32 = 1;
 const VERSION_V2: u32 = 2;
 const V2_FLAG_DEDUP: u32 = 1;
-const V2_CODEC_RAW: u8 = 0;
-const V2_CODEC_ZSTD: u8 = 1;
-const V2_CHUNK_DIR: &str = "chunks";
+pub const V2_CODEC_RAW: u8 = 0;
+pub const V2_CODEC_ZSTD: u8 = 1;
+pub const CHUNK_DIR: &str = "chunks";
+const V2_CHUNK_DIR: &str = CHUNK_DIR;
 const V2_GENERIC_CHUNK: usize = 64 * 1024;
 const VERT_CHUNK: usize = 16384;
 const INDEX_CHUNK: usize = 256;
@@ -1527,7 +1528,7 @@ fn decode_air(bytes: &[u8], layout: &Layout, air_count: usize) -> SnowResult<Vec
         .collect::<SnowResult<Vec<AirborneSnow>>>()
 }
 
-fn frame_name(frame: u32) -> String {
+pub fn frame_name(frame: u32) -> String {
     format!("snow_{frame:06}.bsnow")
 }
 
@@ -1784,7 +1785,17 @@ fn encode_v2_dedup(dir: &Path, frame: &SnowFrame) -> SnowResult<Vec<u8>> {
     Ok(out)
 }
 
-fn decode_v2(bytes: &[u8], dir: Option<&Path>) -> SnowResult<SnowFrame> {
+/// Return the `.bchk` filename for a 32-byte `BSNOW002` content-addressed chunk hash.
+pub fn chunk_file_name(hash: &[u8; 32]) -> String {
+    format!("{}.bchk", hex_encode_32(hash))
+}
+
+/// Return `true` when `byte` is a valid leading codec tag of a `.bchk` chunk blob.
+pub fn is_valid_chunk_codec(byte: u8) -> bool {
+    matches!(byte, V2_CODEC_RAW | V2_CODEC_ZSTD)
+}
+
+fn parse_v2_header(bytes: &[u8]) -> SnowResult<(u32, usize, usize, &[u8])> {
     if bytes.len() < V2_HEADER_SIZE {
         return Err(corrupt("truncated BSNOW002 header"));
     }
@@ -1809,55 +1820,121 @@ fn decode_v2(bytes: &[u8], dir: Option<&Path>) -> SnowResult<SnowFrame> {
     if layout.total_len != raw_len || raw_len < HEADER_SIZE {
         return Err(corrupt("BSNOW002 raw length mismatch"));
     }
+    Ok((flags, chunk_count, raw_len, v1_header))
+}
 
-    if flags & V2_FLAG_DEDUP != 0 {
+fn parse_v2_dedup_table(
+    bytes: &[u8],
+    chunk_count: usize,
+    raw_len: usize,
+) -> SnowResult<Vec<([u8; 32], usize)>> {
+    let table_len = chunk_count
+        .checked_mul(36)
+        .ok_or_else(|| corrupt("BSNOW002 chunk table overflow"))?;
+    if V2_HEADER_SIZE.checked_add(table_len) != Some(bytes.len()) {
+        return Err(corrupt("BSNOW002 chunk table length mismatch"));
+    }
+    let mut records = Vec::with_capacity(chunk_count);
+    let mut total = HEADER_SIZE;
+    let mut off = V2_HEADER_SIZE;
+    for _ in 0..chunk_count {
+        let hash: [u8; 32] = bytes[off..off + 32]
+            .try_into()
+            .map_err(|_| corrupt("truncated BSNOW002 chunk hash"))?;
+        let len = usize::try_from(read_u32(bytes, off + 32)?)
+            .map_err(|_| corrupt("BSNOW002 chunk length overflow"))?;
+        total = total
+            .checked_add(len)
+            .ok_or_else(|| corrupt("BSNOW002 payload overflow"))?;
+        records.push((hash, len));
+        off += 36;
+    }
+    if total != raw_len {
+        return Err(corrupt("BSNOW002 chunk lengths do not sum to raw_len"));
+    }
+    Ok(records)
+}
+
+/// Return the external `chunks/*.bchk` hashes referenced by a `.bsnow` frame.
+/// Returns an empty list for `BSNOW001` and self-contained (inline) `BSNOW002` frames.
+pub fn referenced_chunks(bytes: &[u8]) -> SnowResult<Vec<[u8; 32]>> {
+    if bytes.get(..8) == Some(MAGIC_V2.as_slice()) {
+        let (flags, chunk_count, raw_len, _) = parse_v2_header(bytes)?;
+        if flags & V2_FLAG_DEDUP == 0 {
+            return Ok(Vec::new());
+        }
+        let records = parse_v2_dedup_table(bytes, chunk_count, raw_len)?;
+        Ok(records.into_iter().map(|(hash, _)| hash).collect())
+    } else if bytes.get(..8) == Some(MAGIC.as_slice()) {
+        Ok(Vec::new())
+    } else {
+        Err(corrupt("bad .bsnow magic"))
+    }
+}
+
+/// Decode a `BSNOW001` or `BSNOW002` frame using a caller-supplied chunk lookup
+/// (for example, slices inside a verified memory-mapped farm bundle).
+pub fn decode_with_chunks<'a>(
+    bytes: &[u8],
+    mut lookup: impl FnMut(&[u8; 32]) -> SnowResult<&'a [u8]>,
+) -> SnowResult<SnowFrame> {
+    if bytes.get(..8) == Some(MAGIC_V2.as_slice()) {
+        decode_v2_with(bytes, |hash, out| {
+            let blob = lookup(hash)?;
+            let (&codec, stored) = blob
+                .split_first()
+                .ok_or_else(|| corrupt("empty BSNOW002 chunk blob"))?;
+            zstd_decompress_into(codec, stored, out)
+        })
+    } else {
+        decode_v1(bytes)
+    }
+}
+
+fn decode_v2(bytes: &[u8], dir: Option<&Path>) -> SnowResult<SnowFrame> {
+    if dir.is_none() {
+        let (flags, _, _, _) = parse_v2_header(bytes)?;
+        if flags & V2_FLAG_DEDUP != 0 {
+            return Err(corrupt(
+                "deduplicated BSNOW002 frame requires a cache directory",
+            ));
+        }
+    }
+    decode_v2_with(bytes, |hash, out| {
         let Some(dir) = dir else {
             return Err(corrupt(
                 "deduplicated BSNOW002 frame requires a cache directory",
             ));
         };
-        let table_len = chunk_count
-            .checked_mul(36)
-            .ok_or_else(|| corrupt("BSNOW002 chunk table overflow"))?;
-        if V2_HEADER_SIZE.checked_add(table_len) != Some(bytes.len()) {
-            return Err(corrupt("BSNOW002 chunk table length mismatch"));
+        let path = dir.join(V2_CHUNK_DIR).join(chunk_file_name(hash));
+        let meta = fs::symlink_metadata(&path)?;
+        if !meta.is_file() {
+            return Err(corrupt(format!(
+                "BSNOW002 chunk is not a regular file: {}",
+                path.display()
+            )));
         }
-        let mut records = Vec::with_capacity(chunk_count);
-        let mut total = HEADER_SIZE;
-        let mut off = V2_HEADER_SIZE;
-        for _ in 0..chunk_count {
-            let hash: [u8; 32] = bytes[off..off + 32]
-                .try_into()
-                .map_err(|_| corrupt("truncated BSNOW002 chunk hash"))?;
-            let len = usize::try_from(read_u32(bytes, off + 32)?)
-                .map_err(|_| corrupt("BSNOW002 chunk length overflow"))?;
-            total = total
-                .checked_add(len)
-                .ok_or_else(|| corrupt("BSNOW002 payload overflow"))?;
-            records.push((hash, len));
-            off += 36;
-        }
-        if total != raw_len {
-            return Err(corrupt("BSNOW002 chunk lengths do not sum to raw_len"));
-        }
-        let chunks_dir = dir.join(V2_CHUNK_DIR);
+        let blob = fs::read(&path)?;
+        let (&codec, stored) = blob
+            .split_first()
+            .ok_or_else(|| corrupt("empty BSNOW002 chunk blob"))?;
+        zstd_decompress_into(codec, stored, out)
+    })
+}
+
+fn decode_v2_with(
+    bytes: &[u8],
+    mut read_chunk: impl FnMut(&[u8; 32], &mut [u8]) -> SnowResult<()>,
+) -> SnowResult<SnowFrame> {
+    let (flags, chunk_count, raw_len, v1_header) = parse_v2_header(bytes)?;
+
+    if flags & V2_FLAG_DEDUP != 0 {
+        let records = parse_v2_dedup_table(bytes, chunk_count, raw_len)?;
         let mut v1 = vec![0u8; raw_len];
         v1[..HEADER_SIZE].copy_from_slice(v1_header);
         let mut cursor = HEADER_SIZE;
         for (hash, len) in records {
-            let path = chunks_dir.join(format!("{}.bchk", hex_encode_32(&hash)));
-            let meta = fs::symlink_metadata(&path)?;
-            if !meta.is_file() {
-                return Err(corrupt(format!(
-                    "BSNOW002 chunk is not a regular file: {}",
-                    path.display()
-                )));
-            }
-            let blob = fs::read(&path)?;
-            let (&codec, stored) = blob
-                .split_first()
-                .ok_or_else(|| corrupt("empty BSNOW002 chunk blob"))?;
-            zstd_decompress_into(codec, stored, &mut v1[cursor..cursor + len])?;
+            read_chunk(&hash, &mut v1[cursor..cursor + len])?;
             cursor += len;
         }
         decode_v1(&v1)

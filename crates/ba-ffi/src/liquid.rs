@@ -516,13 +516,13 @@ pub(super) struct Source {
     input: Input,
 }
 
-struct CachedJetSurface {
-    liquid: FluidMesh,
-    spray: Option<FluidMesh>,
-    wetting: Option<(FluidMesh, Vec<f32>)>,
+pub(crate) struct CachedJetSurface {
+    pub(crate) liquid: FluidMesh,
+    pub(crate) spray: Option<FluidMesh>,
+    pub(crate) wetting: Option<(FluidMesh, Vec<f32>)>,
 }
 
-const BFLUID01_MAGIC: [u8; 8] = *b"BFLUID01";
+pub const BFLUID01_MAGIC: [u8; 8] = *b"BFLUID01";
 const BFLUID01_VERSION: u32 = 1;
 const BFLUID01_FLAG_QUANTIZED: u32 = 1;
 const BFLUID01_FLAG_ZSTD: u32 = 2;
@@ -788,7 +788,7 @@ fn decode_fluid_mesh(r: &mut ByteReader<'_>) -> anyhow::Result<FluidMesh> {
     })
 }
 
-fn encode_bfluid01(frame: u32, surface: &CachedJetSurface) -> anyhow::Result<Vec<u8>> {
+pub(crate) fn encode_bfluid01(frame: u32, surface: &CachedJetSurface) -> anyhow::Result<Vec<u8>> {
     let mut raw = Vec::new();
     let presence = u8::from(surface.spray.is_some()) | (u8::from(surface.wetting.is_some()) << 1);
     raw.push(presence);
@@ -828,7 +828,7 @@ fn encode_bfluid01(frame: u32, surface: &CachedJetSurface) -> anyhow::Result<Vec
     Ok(out)
 }
 
-fn decode_bfluid01(bytes: &[u8], expected_frame: u32) -> anyhow::Result<CachedJetSurface> {
+pub(crate) fn decode_bfluid01(bytes: &[u8], expected_frame: u32) -> anyhow::Result<CachedJetSurface> {
     anyhow::ensure!(bytes.len() >= BFLUID01_HEADER_LEN, "truncated BFLUID01 header");
     anyhow::ensure!(&bytes[..8] == BFLUID01_MAGIC.as_slice(), "bad BFLUID01 magic");
     let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
@@ -1283,6 +1283,23 @@ impl Source {
 
     pub(crate) fn layers(&self) -> Layers {
         self.layers
+    }
+
+    pub(crate) fn bfluid01_cache_info(&self) -> Option<(PathBuf, f32)> {
+        match &self.input {
+            Input::Jet {
+                sim,
+                sim_config_hash,
+                coupled_hash,
+                cache_dir: Some(dir),
+                ..
+            } => {
+                let hash = coupled_hash.unwrap_or(*sim_config_hash);
+                let fps = sim.domain().map_or(24.0, |d| d.fps);
+                Some((dir.join(hex::encode(&hash[..8])), fps))
+            }
+            _ => None,
+        }
     }
 
     pub(crate) fn coupling_info(&self) -> Option<LiquidCouplingInfo> {

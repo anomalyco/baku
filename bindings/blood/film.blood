@@ -89,6 +89,12 @@ pub fn Scene.open_native(path: str) -> Scene needs { Baku } fails { BaError } {
 pub fn Scene.close(s: Scene) needs { Baku } fails { BaError } {
     scene_free(s.handle)?
 }
+/// Set the scene's render engine ("CYCLES", "BLENDER_EEVEE", or "BLENDER_WORKBENCH").
+pub fn Scene.render_engine(s: Scene, engine: str) needs { Baku } fails { BaError } {
+    provide { std.mem.Arena } {
+        expect_ok(Baku.scene_set_render_engine(s.handle, cstr(engine)?))?
+    }
+}
 
 priv fn cstr(s: str) -> std.ffi.CStr needs { std.mem.Arena } fails { BaError } {
     try { std.ffi.CStr.from_str(s)? } catch {

@@ -324,6 +324,10 @@ pub(crate) fn save_blend(ctx: &mut EngineCtx<'_>, path: &str) -> Result {
         let frame = ctx.engine.frame().max(0) as u32;
         super::overlay::materialize_overlay_to_engine(ctx.engine, ctx.overlay, frame)?;
     }
+    if ctx.overlay.has_snow() || ctx.overlay.has_liquids() {
+        crate::sim_persist::engine_persist_sim_sources(ctx.engine, ctx.overlay)
+            .map_err(crate::engine)?;
+    }
     dom(ctx.engine.file_save_exact(path))?;
     Ok(())
 }

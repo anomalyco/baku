@@ -11,6 +11,8 @@ mod support;
 mod config_isolation;
 #[path = "export_format.rs"]
 mod export_format;
+#[path = "farm_snow_and_engine.rs"]
+mod farm_snow_and_engine;
 #[path = "gltf_publish_rollback.rs"]
 mod gltf_publish_rollback;
 #[path = "recipe_producer.rs"]

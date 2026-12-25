@@ -690,6 +690,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "samples": {"type": "integer", "minimum": 1, "maximum": 16777216, "description": "Render-samples override."},
                     "fps": {"type": "integer", "minimum": 1, "maximum": 32767, "description": "Frame rate used when encoding the MP4. Defaults to the scene's frame rate (fps / fps_base)."},
                     "audio": {"type": "string", "minLength": 1, "description": "Audio file (WAV, FLAC, MP3, AAC, ...) muxed into the video as AAC, padded with silence or cut at the last frame: exactly as long as the video, to the sample, both from time 0; no limiter or loudness normalisation. Needs encode_mp4."},
+                    "engine": {"type": "string", "enum": ["BLENDER_EEVEE", "BLENDER_WORKBENCH", "CYCLES"], "description": "Render engine override (for example CYCLES for farm renders), restored after the call."},
                     "device": device_schema(),
                     "bloom": bloom_schema(),
                     "worker": {"type":"string","description":"Render every frame on this worker only: hostname, label, unique ID prefix (8+ hex), home or local. No frame reuse or fallback."},

@@ -1154,6 +1154,17 @@ mod tests {
     }
 
     #[test]
+    fn render_sequence_accepts_engine_override() {
+        let spec = ba_spec::SpecRegistry::find_command("render.sequence").unwrap();
+        let p = coerce_params(&spec, &tokens(&["--out_dir", "test", "--engine", "CYCLES"]))
+            .unwrap();
+        assert_eq!(p["engine"], "CYCLES");
+        let eevee = coerce_params(&spec, &tokens(&["--out_dir", "test", "--engine", "EEVEE"]))
+            .unwrap();
+        assert_eq!(eevee["engine"], "BLENDER_EEVEE");
+    }
+
+    #[test]
     fn farm_calibration_is_a_sequence_only_cli_alias() {
         let spec = ba_spec::SpecRegistry::find_command("render.sequence").unwrap();
         for mode in ["default", "strict", "off"] {

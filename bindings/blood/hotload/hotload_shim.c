@@ -1078,3 +1078,6 @@ BA_HIDDEN BaStatus ba_host_arg_at(uint32_t index, uint8_t *out_key, size_t key_c
                                   size_t *out_val_len) {
   BA_REQ_API(); return BA_TLS_HOST->host_arg_at(index, out_key, key_cap, out_key_len, out_val, val_cap, out_val_len);
 }
+BA_HIDDEN BaStatus ba_scene_set_render_engine(BaScene scene, const char *engine_name) {
+  BA_REQ_API(); return BA_TLS_HOST->scene_set_render_engine(scene, engine_name);
+}

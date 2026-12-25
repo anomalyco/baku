@@ -24,6 +24,8 @@ mod passes;
 mod physical;
 mod scene;
 mod shader;
+pub mod sim_persist;
+pub use sim_persist::engine_persist_sim_sources;
 mod smoke;
 pub mod snow_export;
 mod coupling;
@@ -254,10 +256,39 @@ struct Document {
     scene: Scene,
     textures: scene::Textures,
     source: Option<Vec<u8>>,
+    render_engine: Option<String>,
     ext_states: std::collections::BTreeMap<(String, String), Vec<u8>>,
     bone_poses: BonePoseMap,
     edited: bool,
     live_borrowed: bool,
+}
+
+pub(crate) fn canonical_render_engine(raw: &str) -> Result<&'static str> {
+    match raw {
+        "CYCLES" => Ok("CYCLES"),
+        "BLENDER_EEVEE" | "BLENDER_EEVEE_NEXT" | "EEVEE" => Ok("BLENDER_EEVEE"),
+        "BLENDER_WORKBENCH" | "WORKBENCH" => Ok("BLENDER_WORKBENCH"),
+        _ => Err(invalid(&format!(
+            "unsupported render engine '{raw}'; expected CYCLES, BLENDER_EEVEE or BLENDER_WORKBENCH"
+        ))),
+    }
+}
+
+pub(crate) fn apply_document_render_engine(
+    bytes: Vec<u8>,
+    render_engine: Option<&str>,
+    compress: bool,
+    path: &str,
+) -> Result {
+    let Some(eng_name) = render_engine else {
+        return fs::write(path, bytes).map_err(io);
+    };
+    let mut eng = ba_core::dom::NativeEngine::from_bytes(&bytes).map_err(engine::shim_err)?;
+    eng.rna_set_str("scene.render.engine", eng_name)
+        .map_err(engine::shim_err)?;
+    eng.file_save(std::path::Path::new(path), false, compress)
+        .map(drop)
+        .map_err(engine::shim_err)
 }
 static SCENES: Table<Document> = table();
 // Writer corner offsets are signed 32-bit, and FFI slices must fit isize.
@@ -270,9 +301,44 @@ const MAX_TRIANGLES: usize = MAX_VERTICES / 3;
 pub unsafe extern "C" fn ba_scene_new(out: *mut u64) -> BaStatus {
     boundary(|| {
         let out = pointer(out)?;
-        let id = insert(&SCENES, Document::default())?;
+        let id = insert(
+            &SCENES,
+            Document {
+                render_engine: Some("CYCLES".to_owned()),
+                ..Document::default()
+            },
+        )?;
         unsafe { out.write(id) };
         Ok(())
+    })
+}
+
+/// Set the active scene's render engine (`CYCLES`, `BLENDER_EEVEE`, or `BLENDER_WORKBENCH`).
+///
+/// # Safety
+/// `engine_name` must be a readable NUL-terminated UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_scene_set_render_engine(
+    scene: u64,
+    engine_name: *const c_char,
+) -> BaStatus {
+    boundary(|| {
+        let raw = unsafe { text(engine_name)? };
+        let canonical = canonical_render_engine(&raw)?;
+        if engine::is_engine_scene(scene) {
+            return engine::with_engine(scene, |ctx| {
+                ctx.engine
+                    .rna_set_str("scene.render.engine", canonical)
+                    .map_err(engine::shim_err)?;
+                ctx.mark_edited();
+                Ok(())
+            });
+        }
+        with(&SCENES, scene, |doc| {
+            doc.render_engine = Some(canonical.to_owned());
+            doc.edited = true;
+            Ok(())
+        })
     })
 }
 
@@ -297,6 +363,7 @@ pub unsafe extern "C" fn ba_scene_open_blend(path: *const c_char, out: *mut u64)
                 scene,
                 textures,
                 source: Some(bytes),
+                render_engine: None,
                 ext_states: Default::default(),
                 bone_poses: Default::default(),
                 edited: false,
@@ -353,7 +420,7 @@ pub unsafe extern "C" fn ba_scene_save_blend(scene: u64, path: *const c_char) ->
             {
                 bytes = engine::curve_ops::restore_curves(&bytes, doc, &snapshot)?;
             }
-            fs::write(path, bytes).map_err(io)
+            apply_document_render_engine(bytes, doc.render_engine.as_deref(), false, &path)
         })
     })
 }

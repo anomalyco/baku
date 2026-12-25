@@ -10,7 +10,14 @@ use ba_core::dom::{
     Checkpoint, Handle, Kind, MeshAttributeDomain, MeshAttributeType, MeshAttributeValues,
     NativeEngine,
 };
+use ba_ffi::sim_persist::{
+    self, BFLUID01_MAGIC, Liquid01BindSpec, SnowBindSpec, bfluid01_frame_name,
+};
 use ba_fluid_gpu::sequence::{Layer, MANIFEST, Sequence, Surface, droplet_axes};
+use ba_protocol::farm::sim_bundle::{
+    self, FluidLayer, FluidSample, FluidTrack, Liquid01Sample, Liquid01Track, SimIndex, SnowChunk,
+    SnowSample, SnowTrack,
+};
 use memmap2::Mmap;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -50,6 +57,185 @@ struct Index {
 pub struct Bundle {
     pub bytes: Mmap,
     index: Index,
+    snow_chunks: Vec<SnowChunk>,
+    snow_tracks: Vec<SnowTrack>,
+    liquid01_tracks: Vec<Liquid01Track>,
+}
+
+struct SnowSource {
+    index: u32,
+    target_object: String,
+    raw: String,
+    fps: f32,
+    show_powder_mesh: bool,
+    mist_density: f32,
+    mist_cell: f32,
+    snow_material: String,
+    flake_material: String,
+    powder_material: String,
+}
+
+struct Liquid01Source {
+    index: u32,
+    raw: String,
+    fps: f32,
+    body_material: String,
+    spray_material: String,
+    pool_material: String,
+}
+
+fn to_sim_layer(layer: Layer) -> FluidLayer {
+    match layer {
+        Layer::Liquid => FluidLayer::Liquid,
+        Layer::Spray => FluidLayer::Spray,
+        Layer::Wetting => FluidLayer::Wetting,
+        Layer::ThinFilm => FluidLayer::ThinFilm,
+        Layer::ShallowWater => FluidLayer::ShallowWater,
+        Layer::Vdb => FluidLayer::Vdb,
+    }
+}
+
+fn from_sim_layer(layer: FluidLayer) -> Layer {
+    match layer {
+        FluidLayer::Liquid => Layer::Liquid,
+        FluidLayer::Spray => Layer::Spray,
+        FluidLayer::Wetting => Layer::Wetting,
+        FluidLayer::ThinFilm => Layer::ThinFilm,
+        FluidLayer::ShallowWater => Layer::ShallowWater,
+        FluidLayer::Vdb => Layer::Vdb,
+    }
+}
+
+fn resolve_sim_path(raw: &str, base: &Path) -> Result<PathBuf> {
+    let stripped = raw.strip_prefix("//").unwrap_or(raw);
+    let path = crate::render_inputs::resolve_export_path(
+        base.join(stripped).to_str().context(MISSING_DATA)?,
+        base,
+    )
+    .context(MISSING_DATA)?;
+    ensure!(path.is_absolute(), MISSING_DATA);
+    Ok(path)
+}
+
+fn discover_sim_sources(
+    engine: &NativeEngine,
+) -> Result<(Vec<SnowSource>, Vec<Liquid01Source>), String> {
+    let mut snow = Vec::new();
+    let mut liquids = Vec::new();
+    if let Some(persisted) =
+        sim_persist::read_persisted_sim_sources(engine).map_err(|e| format!("{e:#}"))?
+    {
+        for s in persisted.snow {
+            snow.push(SnowSource {
+                index: s.index,
+                target_object: String::new(),
+                raw: s.cache_dir,
+                fps: s.fps,
+                show_powder_mesh: s.show_powder_mesh,
+                mist_density: s.mist_density,
+                mist_cell: s.mist_cell,
+                snow_material: s.snow_material,
+                flake_material: s.flake_material,
+                powder_material: s.powder_material,
+            });
+        }
+        for l in persisted.liquids {
+            liquids.push(Liquid01Source {
+                index: l.index,
+                raw: l.cache_dir,
+                fps: l.fps,
+                body_material: l.body_material,
+                spray_material: l.spray_material,
+                pool_material: l.pool_material,
+            });
+        }
+    }
+    let scene = engine.active_scene().map_err(|e| e.to_string())?;
+    let mut objects = engine
+        .collection_items(scene, "objects")
+        .map_err(|e| e.to_string())?;
+    objects.reverse();
+    let mut visited = BTreeSet::new();
+    while let Some(handle) = objects.pop() {
+        let Ok(ob) = engine.value(handle) else {
+            continue;
+        };
+        let name = ob.id_name().to_owned();
+        if !visited.insert(name.clone()) {
+            continue;
+        }
+        if ob.int("transflag") & (1 << 8) != 0
+            && let Ok(Some(group)) = engine.ptr(handle, "instance_collection")
+            && let Ok(mut members) = engine.collection_items(group, "all_objects")
+        {
+            members.reverse();
+            objects.extend(members);
+        }
+        if ObjectType::from_raw(ob.int("type") as i16).as_str() != "MESH" {
+            continue;
+        }
+        let Some(raw) = prop(engine, handle, "baku_snow_path")
+            .or_else(|| prop(engine, handle, "baku_snow_dir"))
+        else {
+            continue;
+        };
+        let data_linked = ob.follow("data").is_some_and(|d| d.ptr("id.lib") != 0);
+        if ob.ptr("id.lib") != 0 || data_linked {
+            return Err("linked snow proxy".into());
+        }
+        let idx = u32::try_from(snow.len()).map_err(|_| "snow proxy count overflow")?;
+        snow.push(SnowSource {
+            index: idx,
+            target_object: name,
+            raw,
+            fps: 24.0,
+            show_powder_mesh: false,
+            mist_density: 0.0,
+            mist_cell: 0.0,
+            snow_material: String::new(),
+            flake_material: String::new(),
+            powder_material: String::new(),
+        });
+    }
+    Ok((snow, liquids))
+}
+
+/// Inspect a `.bsnow` file header and return its referenced `chunks/*.bchk`
+/// hashes without reading full `BSNOW001` or inline `BSNOW002` payloads into RAM.
+fn inspect_bsnow_chunks(path: &Path) -> Result<Vec<[u8; 32]>> {
+    let meta = fs::metadata(path)?;
+    ensure!(meta.is_file() && meta.len() >= 16, MISSING_DATA);
+    let mut file = policy::open_verified_file(path, meta.len()).map_err(anyhow::Error::new)?;
+    let mut head = [0u8; 16];
+    file.read_exact(&mut head)?;
+    if head[..8] == ba_snow_gpu::cache::MAGIC {
+        return Ok(Vec::new());
+    }
+    if head[..8] == ba_snow_gpu::cache::MAGIC_V2 {
+        let flags = u32::from_le_bytes(head[12..16].try_into().unwrap());
+        if flags & 1 == 0 {
+            return Ok(Vec::new());
+        }
+        let mut rest = Vec::with_capacity(usize::try_from(meta.len()).context(TOO_LARGE)?);
+        rest.extend_from_slice(&head);
+        file.take(meta.len() - 16).read_to_end(&mut rest)?;
+        return ba_snow_gpu::cache::referenced_chunks(&rest).map_err(anyhow::Error::new);
+    }
+    anyhow::bail!(MISSING_DATA);
+}
+
+fn snow_frame_path(resolved: &Path, frame: i32) -> Result<(PathBuf, PathBuf)> {
+    let direct = resolved.extension().is_some_and(|e| e == "bsnow");
+    if direct {
+        let dir = resolved.parent().context(MISSING_DATA)?.to_owned();
+        Ok((dir, numbered(resolved, frame)?))
+    } else {
+        let f = u32::try_from(frame)?;
+        Ok((
+            resolved.to_owned(),
+            resolved.join(ba_snow_gpu::cache::frame_name(f)),
+        ))
+    }
 }
 
 struct Source {
@@ -426,10 +612,29 @@ impl Writer {
             let file = policy::open_verified_file(&path, expected).map_err(anyhow::Error::new)?;
             ensure!(file.metadata()?.len() == expected, "fluid sample changed");
             let mut input = file.take(expected);
+            let ext = path.extension().and_then(|s| s.to_str());
+            if ext == Some("bchk") {
+                let mut codec = [0u8; 1];
+                input.read_exact(&mut codec)?;
+                ensure!(
+                    ba_snow_gpu::cache::is_valid_chunk_codec(codec[0]),
+                    MISSING_DATA
+                );
+                out.write_all(&codec)?;
+                let copied = std::io::copy(&mut input, out)?;
+                ensure!(copied + 1 == expected, "snow chunk changed");
+                continue;
+            }
             let mut header = [0; 8];
             input.read_exact(&mut header)?;
-            let supported = match path.extension().and_then(|s| s.to_str()) {
-                Some("bfluid") => header.starts_with(&ba_fluid_gpu::export::BFLUID_MAGIC),
+            let supported = match ext {
+                Some("bfluid") => {
+                    header.starts_with(&ba_fluid_gpu::export::BFLUID_MAGIC)
+                        || header == BFLUID01_MAGIC
+                }
+                Some("bsnow") => {
+                    header == ba_snow_gpu::cache::MAGIC || header == ba_snow_gpu::cache::MAGIC_V2
+                }
                 Some("ba_mseq") => matches!(
                     &header[..4],
                     b"WT01" | b"TF01" | b"SW01" | b"TC01" | b"SC01"
@@ -548,31 +753,238 @@ impl Bundle {
     /// limits) without saving `.sealed.blend` or copying asset bytes.
     pub fn preflight(engine: &NativeEngine, frames: &[i32]) -> Result<Vec<String>, ExportError> {
         let inputs = sources(engine, true).map_err(|_| ExportError::reason(LOCAL_ONLY))?;
+        let (snow_inputs, liq01_inputs) =
+            discover_sim_sources(engine).map_err(|_| ExportError::reason(LOCAL_ONLY))?;
         let volumes: Vec<_> = inputs
             .iter()
             .filter(|s| s.layer == Layer::Vdb)
             .map(|s| s.name.as_str())
             .collect();
         let plan = super::linked::Plan::capture(engine, &volumes)?;
-        if !inputs.is_empty() {
+        if !inputs.is_empty() || !snow_inputs.is_empty() || !liq01_inputs.is_empty() {
             let file = PathBuf::from(engine.file_path());
             let base = file.parent().unwrap_or(Path::new(""));
-            Self::preflight_tracks(base, inputs, frames, plan.external_bytes())
-                .map_err(map_pack_error)?;
+            Self::preflight_tracks(
+                base,
+                inputs,
+                snow_inputs,
+                liq01_inputs,
+                frames,
+                plan.external_bytes(),
+            )
+            .map_err(map_pack_error)?;
         }
         Ok(plan.warnings().to_vec())
+    }
+
+    fn plan_sim_tracks(
+        writer: &mut Writer,
+        base: &Path,
+        snow_inputs: Vec<SnowSource>,
+        liq01_inputs: Vec<Liquid01Source>,
+        frames: &[i32],
+    ) -> Result<(Vec<SnowChunk>, Vec<SnowTrack>, Vec<Liquid01Track>)> {
+        struct PendingSnowFrame {
+            frame: i32,
+            number: u32,
+            path: PathBuf,
+            hashes: BTreeSet<[u8; 32]>,
+        }
+        let mut chunk_paths: BTreeMap<[u8; 32], PathBuf> = BTreeMap::new();
+        let mut shared_hashes: BTreeSet<[u8; 32]> = BTreeSet::new();
+        let mut pending_snow: Vec<(SnowSource, Vec<PendingSnowFrame>)> =
+            Vec::with_capacity(snow_inputs.len());
+
+        for src in snow_inputs {
+            let resolved = resolve_sim_path(&src.raw, base)?;
+            let dir_to_check = if resolved.extension().is_some_and(|e| e == "bsnow") {
+                resolved.parent().context(MISSING_DATA)?
+            } else {
+                &resolved
+            };
+            writer.check(dir_to_check, false)?;
+            let mut items = Vec::with_capacity(frames.len());
+            let mut common: Option<BTreeSet<[u8; 32]>> = None;
+            for &frame in frames {
+                let number = u32::try_from(frame)?;
+                let (dir, file_path) = snow_frame_path(&resolved, frame)?;
+                let canonical = writer.check(&file_path, true)?;
+                let refs = inspect_bsnow_chunks(&canonical)?;
+                let mut hashes = BTreeSet::new();
+                if !refs.is_empty() {
+                    let chunks_dir = dir.join(ba_snow_gpu::cache::CHUNK_DIR);
+                    for hash in refs {
+                        if hashes.insert(hash) && !chunk_paths.contains_key(&hash) {
+                            let cpath =
+                                chunks_dir.join(ba_snow_gpu::cache::chunk_file_name(&hash));
+                            chunk_paths.insert(hash, cpath);
+                        }
+                    }
+                }
+                common = Some(match common {
+                    None => hashes.clone(),
+                    Some(mut acc) => {
+                        acc.retain(|h| hashes.contains(h));
+                        acc
+                    }
+                });
+                items.push(PendingSnowFrame {
+                    frame,
+                    number,
+                    path: file_path,
+                    hashes,
+                });
+            }
+            if items.len() >= 2
+                && let Some(c) = common
+            {
+                shared_hashes.extend(c);
+            }
+            pending_snow.push((src, items));
+        }
+
+        // Lay out all-frame shared .bchk chunks contiguously first (sorted by
+        // hash), then remaining .bchk chunks (sorted by hash), so each unique
+        // chunk is written once and slices::View::add_packed stays zero-copy.
+        let mut chunk_spans: BTreeMap<[u8; 32], Span> = BTreeMap::new();
+        for (&hash, path) in &chunk_paths {
+            if shared_hashes.contains(&hash) {
+                chunk_spans.insert(hash, writer.add(path.clone())?);
+            }
+        }
+        for (&hash, path) in &chunk_paths {
+            if !shared_hashes.contains(&hash) {
+                chunk_spans.insert(hash, writer.add(path.clone())?);
+            }
+        }
+        let mut snow_chunks = Vec::with_capacity(chunk_spans.len());
+        let mut hash_to_idx: BTreeMap<[u8; 32], u32> = BTreeMap::new();
+        for (hash, span) in chunk_spans {
+            let idx = u32::try_from(snow_chunks.len()).context(TOO_LARGE)?;
+            hash_to_idx.insert(hash, idx);
+            snow_chunks.push(SnowChunk { hash, span });
+        }
+
+        let mut snow_tracks = Vec::with_capacity(pending_snow.len());
+        for (src, items) in pending_snow {
+            let mut map = BTreeMap::new();
+            for item in items {
+                let data = Some(writer.add(item.path)?);
+                let chunk_refs = item
+                    .hashes
+                    .into_iter()
+                    .map(|h| hash_to_idx[&h])
+                    .collect();
+                map.insert(
+                    item.frame,
+                    SnowSample {
+                        number: item.number,
+                        data,
+                        chunk_refs,
+                    },
+                );
+            }
+            snow_tracks.push(SnowTrack {
+                index: src.index,
+                target_object: src.target_object,
+                fps: src.fps,
+                show_powder_mesh: src.show_powder_mesh,
+                mist_density: src.mist_density,
+                mist_cell: src.mist_cell,
+                snow_material: src.snow_material,
+                flake_material: src.flake_material,
+                powder_material: src.powder_material,
+                frames: map,
+            });
+        }
+
+        let mut liquid01_tracks = Vec::with_capacity(liq01_inputs.len());
+        for src in liq01_inputs {
+            let dir = resolve_sim_path(&src.raw, base)?;
+            writer.check(&dir, false)?;
+            let mut map = BTreeMap::new();
+            for &frame in frames {
+                let number = u32::try_from(frame)?;
+                let path = dir.join(bfluid01_frame_name(number));
+                let data = Some(writer.add(path)?);
+                map.insert(frame, Liquid01Sample { number, data });
+            }
+            liquid01_tracks.push(Liquid01Track {
+                index: src.index,
+                fps: src.fps,
+                body_material: src.body_material,
+                spray_material: src.spray_material,
+                pool_material: src.pool_material,
+                frames: map,
+            });
+        }
+        Ok((snow_chunks, snow_tracks, liquid01_tracks))
+    }
+
+    fn encode_trailer(
+        blend_len: usize,
+        tracks: Vec<Track>,
+        snow_chunks: Vec<SnowChunk>,
+        snow_tracks: Vec<SnowTrack>,
+        liquid01_tracks: Vec<Liquid01Track>,
+    ) -> Result<Vec<u8>> {
+        if snow_tracks.is_empty() && liquid01_tracks.is_empty() {
+            let mut metadata = serde_json::to_vec(&Index {
+                blend: blend_len,
+                tracks,
+            })?;
+            ensure!(metadata.len() <= MAX_INDEX, TOO_LARGE);
+            metadata.extend_from_slice(&(metadata.len() as u32).to_le_bytes());
+            metadata.extend_from_slice(MAGIC);
+            return Ok(metadata);
+        }
+        let fluid_tracks = tracks
+            .into_iter()
+            .map(|t| FluidTrack {
+                name: t.name,
+                layer: to_sim_layer(t.layer),
+                index: t.index,
+                frames: t
+                    .frames
+                    .into_iter()
+                    .map(|(f, s)| {
+                        (
+                            f,
+                            FluidSample {
+                                number: s.number,
+                                data: s.data,
+                                scalars: s.scalars,
+                            },
+                        )
+                    })
+                    .collect(),
+            })
+            .collect();
+        SimIndex {
+            blend: blend_len,
+            fluid_tracks,
+            snow_chunks,
+            snow_tracks,
+            liquid01_tracks,
+        }
+        .encode_trailer()
+        .map_err(anyhow::Error::msg)
     }
 
     fn preflight_tracks(
         base: &Path,
         inputs: Vec<Source>,
+        snow_inputs: Vec<SnowSource>,
+        liq01_inputs: Vec<Liquid01Source>,
         frames: &[i32],
         linked_bytes: u64,
     ) -> Result<()> {
-        ensure!(
-            inputs.len().saturating_mul(frames.len()) <= MAX_INDEX / 64,
-            TOO_LARGE
-        );
+        if snow_inputs.is_empty() && liq01_inputs.is_empty() {
+            ensure!(
+                inputs.len().saturating_mul(frames.len()) <= MAX_INDEX / 64,
+                TOO_LARGE
+            );
+        }
         let initial_pos = usize::try_from(linked_bytes).context(TOO_LARGE)?;
         let mut writer = Writer {
             file: None,
@@ -589,12 +1001,14 @@ impl Bundle {
                 peak.include(track.layer, track.index.as_ref(), &track.frames[frame])?;
             }
         }
-        let metadata = serde_json::to_vec(&Index { blend: 0, tracks })?;
-        ensure!(
-            metadata.len() <= MAX_INDEX
-                && (writer.pos + metadata.len() + 12) as u64 <= MAX_EXPORT_BYTES,
-            TOO_LARGE
-        );
+        let (snow_chunks, snow_tracks, liquid01_tracks) =
+            Self::plan_sim_tracks(&mut writer, base, snow_inputs, liq01_inputs, frames)?;
+        let trailer =
+            Self::encode_trailer(0, tracks, snow_chunks, snow_tracks, liquid01_tracks)?;
+        let total = (writer.pos as u64)
+            .checked_add(trailer.len() as u64)
+            .context(TOO_LARGE)?;
+        ensure!(total <= MAX_EXPORT_BYTES, TOO_LARGE);
         Ok(())
     }
 
@@ -627,7 +1041,10 @@ impl Bundle {
         warnings: &mut Vec<String>,
     ) -> Result<Option<Self>, ExportError> {
         let inputs = sources(engine, farm).map_err(|_| ExportError::reason(LOCAL_ONLY))?;
-        if !farm && inputs.is_empty() {
+        let (snow_inputs, liq01_inputs) =
+            discover_sim_sources(engine).map_err(|_| ExportError::reason(LOCAL_ONLY))?;
+        let no_tracks = inputs.is_empty() && snow_inputs.is_empty() && liq01_inputs.is_empty();
+        if !farm && no_tracks {
             return Ok(None);
         }
         let volumes: Vec<_> = inputs
@@ -645,7 +1062,7 @@ impl Bundle {
         let blend = farm
             .then(|| super::exact(engine, scratch).map_err(ExportError::reason))
             .transpose()?;
-        if inputs.is_empty() {
+        if no_tracks {
             let bytes = plan
                 .ok_or_else(|| ExportError::reason(LOCAL_ONLY))?
                 .seal(
@@ -663,6 +1080,8 @@ impl Bundle {
             scratch,
             base,
             inputs,
+            snow_inputs,
+            liq01_inputs,
             frames,
         )
         .map_err(map_pack_error)?;
@@ -680,12 +1099,16 @@ impl Bundle {
         scratch: &Path,
         base: &Path,
         inputs: Vec<Source>,
+        snow_inputs: Vec<SnowSource>,
+        liq01_inputs: Vec<Liquid01Source>,
         frames: &[i32],
     ) -> Result<Self> {
-        ensure!(
-            inputs.len().saturating_mul(frames.len()) <= MAX_INDEX / 64,
-            TOO_LARGE
-        );
+        if snow_inputs.is_empty() && liq01_inputs.is_empty() {
+            ensure!(
+                inputs.len().saturating_mul(frames.len()) <= MAX_INDEX / 64,
+                TOO_LARGE
+            );
+        }
         let file = tempfile::tempfile_in(scratch)?;
         let mut writer = Writer {
             file: Some(file),
@@ -704,21 +1127,23 @@ impl Bundle {
                 }
             }
         }
-        let metadata = serde_json::to_vec(&Index {
-            blend: blend.len(),
+        let (snow_chunks, snow_tracks, liquid01_tracks) =
+            Self::plan_sim_tracks(&mut writer, base, snow_inputs, liq01_inputs, frames)?;
+        let trailer = Self::encode_trailer(
+            blend.len(),
             tracks,
-        })?;
-        ensure!(
-            metadata.len() <= MAX_INDEX
-                && (writer.pos + metadata.len() + 12) as u64 <= MAX_EXPORT_BYTES,
-            TOO_LARGE
-        );
+            snow_chunks,
+            snow_tracks,
+            liquid01_tracks,
+        )?;
+        let total = (writer.pos as u64)
+            .checked_add(trailer.len() as u64)
+            .context(TOO_LARGE)?;
+        ensure!(total <= MAX_EXPORT_BYTES, TOO_LARGE);
         writer.file.as_mut().unwrap().write_all(blend)?;
         writer.copy()?;
         let out = writer.file.as_mut().unwrap();
-        out.write_all(&metadata)?;
-        out.write_all(&(metadata.len() as u32).to_le_bytes())?;
-        out.write_all(MAGIC)?;
+        out.write_all(&trailer)?;
         // SAFETY: anonymous staging file, no writes after mapping.
         Self::parse(unsafe { Mmap::map(&*out)? })
     }
@@ -727,6 +1152,58 @@ impl Bundle {
     pub fn parse(bytes: Mmap) -> Result<Self> {
         let linked = ba_protocol::farm::linked::Index::parse(&bytes).map_err(anyhow::Error::msg)?;
         let scene = &bytes[..linked.map_or(bytes.len(), |i| i.scene_len)];
+        if scene.ends_with(sim_bundle::MAGIC) {
+            let (sim, _payload_end) = SimIndex::parse_from_scene(scene)
+                .map_err(anyhow::Error::msg)?
+                .context("missing BASIM001 footer")?;
+            let tracks = sim
+                .fluid_tracks
+                .into_iter()
+                .map(|t| {
+                    let layer = from_sim_layer(t.layer);
+                    ensure!(
+                        match layer {
+                            Layer::Vdb => t.index.is_none(),
+                            Layer::Liquid => true,
+                            Layer::Spray
+                            | Layer::Wetting
+                            | Layer::ThinFilm
+                            | Layer::ShallowWater => t.index.is_some(),
+                        },
+                        "invalid fluid layer"
+                    );
+                    Ok(Track {
+                        name: t.name,
+                        layer,
+                        index: t.index,
+                        frames: t
+                            .frames
+                            .into_iter()
+                            .map(|(f, s)| {
+                                (
+                                    f,
+                                    Sample {
+                                        number: s.number,
+                                        data: s.data,
+                                        scalars: s.scalars,
+                                    },
+                                )
+                            })
+                            .collect(),
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            return Ok(Self {
+                bytes,
+                index: Index {
+                    blend: sim.blend,
+                    tracks,
+                },
+                snow_chunks: sim.snow_chunks,
+                snow_tracks: sim.snow_tracks,
+                liquid01_tracks: sim.liquid01_tracks,
+            });
+        }
         let index = if scene.ends_with(MAGIC) {
             let end = scene.len().checked_sub(12).context("short fluid footer")?;
             let len = u32::from_le_bytes(scene[end..end + 4].try_into()?) as usize;
@@ -765,7 +1242,13 @@ impl Bundle {
                 tracks: vec![],
             }
         };
-        Ok(Self { bytes, index })
+        Ok(Self {
+            bytes,
+            index,
+            snow_chunks: Vec::new(),
+            snow_tracks: Vec::new(),
+            liquid01_tracks: Vec::new(),
+        })
     }
 
     pub fn blend(&self) -> &[u8] {
@@ -773,6 +1256,8 @@ impl Bundle {
     }
     pub fn external(&self) -> bool {
         !self.index.tracks.is_empty()
+            || !self.snow_tracks.is_empty()
+            || !self.liquid01_tracks.is_empty()
     }
 
     pub fn eligible(&self, engine: &NativeEngine) -> Result<(), &'static str> {
@@ -889,6 +1374,77 @@ impl Bundle {
                 guard.apply(engine, &track.name, track.layer, proxy)?;
                 guard.temp_dirs.push(tmp);
             }
+            for track in &self.snow_tracks {
+                let sample = track
+                    .frames
+                    .get(&frame)
+                    .context("frame absent from snow bundle")?;
+                let Some(span) = &sample.data else { continue };
+                let decoded = ba_snow_gpu::cache::decode_with_chunks(
+                    &self.bytes[span.clone()],
+                    |hash| {
+                        let idx = self
+                            .snow_chunks
+                            .binary_search_by_key(hash, |c| c.hash)
+                            .map_err(|_| {
+                                ba_snow_gpu::SnowError::Corrupt(
+                                    "missing BSNOW002 chunk in farm bundle".into(),
+                                )
+                            })?;
+                        Ok(&self.bytes[self.snow_chunks[idx].span.clone()])
+                    },
+                )?;
+                ensure!(
+                    decoded.frame == sample.number,
+                    "wrong snow frame in bundle: expected {}, got {}",
+                    sample.number,
+                    decoded.frame
+                );
+                let mist_tmp = if track.mist_density > 0.0 {
+                    Some(tempfile::tempdir_in(scratch)?)
+                } else {
+                    None
+                };
+                let spec = SnowBindSpec {
+                    index: track.index,
+                    target_object: &track.target_object,
+                    fps: track.fps,
+                    show_powder_mesh: track.show_powder_mesh,
+                    mist_density: track.mist_density,
+                    mist_cell: track.mist_cell,
+                    snow_material: &track.snow_material,
+                    flake_material: &track.flake_material,
+                    powder_material: &track.powder_material,
+                };
+                sim_persist::apply_snow_frame_to_engine(
+                    engine,
+                    &spec,
+                    &decoded,
+                    mist_tmp.as_ref().map(|d| d.path()),
+                )?;
+                if let Some(tmp) = mist_tmp {
+                    guard.temp_dirs.push(tmp);
+                }
+            }
+            for track in &self.liquid01_tracks {
+                let sample = track
+                    .frames
+                    .get(&frame)
+                    .context("frame absent from liquid01 bundle")?;
+                let Some(span) = &sample.data else { continue };
+                let spec = Liquid01BindSpec {
+                    index: track.index,
+                    body_material: &track.body_material,
+                    spray_material: &track.spray_material,
+                    pool_material: &track.pool_material,
+                };
+                sim_persist::apply_bfluid01_to_engine(
+                    engine,
+                    &spec,
+                    &self.bytes[span.clone()],
+                    sample.number,
+                )?;
+            }
             Ok(())
         })();
         if let Err(err) = apply_all {
@@ -971,6 +1527,8 @@ impl Proxy {
 /// sample directly, without export roots, staging or an aggregate byte cap.
 pub struct Local {
     tracks: Vec<(Source, Location, Option<Sequence>)>,
+    snow: Vec<(SnowSource, PathBuf)>,
+    liquid01: Vec<(Liquid01Source, PathBuf)>,
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -991,7 +1549,9 @@ pub fn streamed_frames() -> usize {
 impl Local {
     pub fn discover(engine: &NativeEngine) -> Result<Option<Self>> {
         let inputs = sources(engine, false).map_err(anyhow::Error::msg)?;
-        if inputs.is_empty() {
+        let (snow_inputs, liq01_inputs) =
+            discover_sim_sources(engine).map_err(anyhow::Error::msg)?;
+        if inputs.is_empty() && snow_inputs.is_empty() && liq01_inputs.is_empty() {
             return Ok(None);
         }
         let file = PathBuf::from(engine.file_path());
@@ -1005,7 +1565,23 @@ impl Local {
                 .with_context(|| format!("fluid proxy {}: {}", source.name, loc.path.display()))?;
             tracks.push((source, loc, seq));
         }
-        Ok(Some(Self { tracks }))
+        let mut snow = Vec::with_capacity(snow_inputs.len());
+        for src in snow_inputs {
+            let path = resolve_sim_path(&src.raw, base)
+                .with_context(|| format!("resolve snow cache {}", src.raw))?;
+            snow.push((src, path));
+        }
+        let mut liquid01 = Vec::with_capacity(liq01_inputs.len());
+        for src in liq01_inputs {
+            let path = resolve_sim_path(&src.raw, base)
+                .with_context(|| format!("resolve liquid01 cache {}", src.raw))?;
+            liquid01.push((src, path));
+        }
+        Ok(Some(Self {
+            tracks,
+            snow,
+            liquid01,
+        }))
     }
 
     /// Pure-binary SHA-256 digest of every track's sealed on-disk manifest.
@@ -1013,7 +1589,7 @@ impl Local {
     /// or unindexed `.bfluid`), keeping unmanifested simulations uncached.
     pub(crate) fn manifest_digest(&self) -> Option<[u8; 32]> {
         use sha2::{Digest, Sha256};
-        if self.tracks.is_empty() {
+        if self.tracks.is_empty() || !self.snow.is_empty() || !self.liquid01.is_empty() {
             return None;
         }
         let mut h = Sha256::new();
@@ -1052,7 +1628,10 @@ impl Local {
         mut draw: impl FnMut(&mut NativeEngine) -> Result<T, ba_protocol::CommandError>,
     ) -> Result<T, ba_protocol::CommandError> {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
-        if let Some(value) = self.try_render(engine, frame, &mut draw)? {
+        if self.snow.is_empty()
+            && self.liquid01.is_empty()
+            && let Some(value) = self.try_render(engine, frame, &mut draw)?
+        {
             return Ok(value);
         }
         let bound = self.bind(engine, frame).map_err(playback_error)?;
@@ -1100,6 +1679,76 @@ impl Local {
                     )?
                 };
                 guard.apply(engine, &source.name, source.layer, proxy)?;
+            }
+            for (src, resolved) in &self.snow {
+                let number = u32::try_from(frame)?;
+                let (dir, path) = snow_frame_path(resolved, frame)?;
+                let decoded = if resolved.extension().is_some_and(|e| e == "bsnow") {
+                    let bytes = fs::read(&path)
+                        .with_context(|| format!("read snow frame {}", path.display()))?;
+                    let refs = ba_snow_gpu::cache::referenced_chunks(&bytes)?;
+                    let mut blobs = BTreeMap::new();
+                    let chunks_dir = dir.join(ba_snow_gpu::cache::CHUNK_DIR);
+                    for h in refs {
+                        blobs.entry(h).or_insert_with(|| {
+                            fs::read(chunks_dir.join(ba_snow_gpu::cache::chunk_file_name(&h)))
+                        });
+                    }
+                    let mut loaded = BTreeMap::new();
+                    for (h, res) in blobs {
+                        loaded.insert(h, res?);
+                    }
+                    ba_snow_gpu::cache::decode_with_chunks(&bytes, |h| {
+                        loaded.get(h).map(Vec::as_slice).ok_or_else(|| {
+                            ba_snow_gpu::SnowError::Corrupt("missing BSNOW002 chunk".into())
+                        })
+                    })?
+                } else {
+                    ba_snow_gpu::cache::read_frame(&dir, number)?
+                };
+                ensure!(
+                    decoded.frame == number,
+                    "wrong snow frame: expected {number}, got {}",
+                    decoded.frame
+                );
+                let mist_tmp = if src.mist_density > 0.0 {
+                    Some(tempfile::tempdir()?)
+                } else {
+                    None
+                };
+                let spec = SnowBindSpec {
+                    index: src.index,
+                    target_object: &src.target_object,
+                    fps: src.fps,
+                    show_powder_mesh: src.show_powder_mesh,
+                    mist_density: src.mist_density,
+                    mist_cell: src.mist_cell,
+                    snow_material: &src.snow_material,
+                    flake_material: &src.flake_material,
+                    powder_material: &src.powder_material,
+                };
+                sim_persist::apply_snow_frame_to_engine(
+                    engine,
+                    &spec,
+                    &decoded,
+                    mist_tmp.as_ref().map(|d| d.path()),
+                )?;
+                if let Some(tmp) = mist_tmp {
+                    guard.temp_dirs.push(tmp);
+                }
+            }
+            for (src, dir) in &self.liquid01 {
+                let number = u32::try_from(frame)?;
+                let path = dir.join(bfluid01_frame_name(number));
+                let bytes = fs::read(&path)
+                    .with_context(|| format!("read BFLUID01 frame {}", path.display()))?;
+                let spec = Liquid01BindSpec {
+                    index: src.index,
+                    body_material: &src.body_material,
+                    spray_material: &src.spray_material,
+                    pool_material: &src.pool_material,
+                };
+                sim_persist::apply_bfluid01_to_engine(engine, &spec, &bytes, number)?;
             }
             Ok(())
         })();
@@ -1565,7 +2214,7 @@ fn oversized_vdb_is_refused_before_payload_copy() {
         timing: None,
         frames: None,
     };
-    let result = Bundle::pack(b"BLENDER", &root, &root, vec![source], &[1]);
+    let result = Bundle::pack(b"BLENDER", &root, &root, vec![source], vec![], vec![], &[1]);
     assert_eq!(result.err().unwrap().to_string(), STAGING);
 }
 
@@ -1626,6 +2275,8 @@ fn bind_restores_checkpoint_when_later_track_fails() {
                 frames: None,
             },
         ],
+        vec![],
+        vec![],
         &[1],
     )
     .unwrap();
@@ -1669,6 +2320,8 @@ fn bind_restores_checkpoint_when_later_track_fails() {
                 None,
             ),
         ],
+        snow: vec![],
+        liquid01: vec![],
     };
     assert!(local.bind(&mut engine, 1).is_err());
     assert_eq!(engine.exact_save(), before.as_slice());

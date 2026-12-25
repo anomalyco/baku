@@ -1447,6 +1447,8 @@ pub(super) fn preflight_sequence(
         };
         let hint = if reason == "cpu_only_device" {
             "Set scene.cycles.device = 'GPU' or pass --device GPU before renting cloud GPU workers."
+        } else if reason == "not_cycles" {
+            "Set scene.render.engine = 'CYCLES' or pass --engine CYCLES before renting cloud workers."
         } else {
             "Fix the scene or render parameters before renting cloud workers."
         };

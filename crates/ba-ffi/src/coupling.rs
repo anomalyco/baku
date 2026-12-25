@@ -147,6 +147,57 @@ pub unsafe extern "C" fn ba_scene_couple_snow_liquid(
 ///
 /// Zero-overhead fast path: returns immediately when either source list is
 /// empty, coupling is explicitly disabled, or no bounding boxes overlap.
+/// Assign deterministic coupled cache keys (and default coupled liquid
+/// `cache_dir` under `<snow_cache_dir>/liquid`) without stepping the GPU solver.
+pub(crate) fn sync_coupled_cache_keys(doc: &Document) -> anyhow::Result<()> {
+    if doc.film.liquids.is_empty() || doc.film.snow.is_empty() {
+        return Ok(());
+    }
+    let base_cfg = doc.film.snow_liquid_coupling.unwrap_or_default();
+    if !base_cfg.enabled {
+        return Ok(());
+    }
+    for sn_arc in &doc.film.snow {
+        let mut sn = sn_arc
+            .lock()
+            .map_err(|_| anyhow::anyhow!("snow source poisoned"))?;
+        let (s_min, s_max) = sn.domain_bounds();
+        let s_hash = sn.config_hash();
+        let mut matched = None;
+        for (li, liq_arc) in doc.film.liquids.iter().enumerate() {
+            let liq = liq_arc
+                .lock()
+                .map_err(|_| anyhow::anyhow!("fluid source poisoned"))?;
+            if let Some(info) = liq.coupling_info()
+                && overlap_bounds(info.min, info.max, s_min, s_max).is_some()
+            {
+                matched = Some((li, info.config_hash, info.auto_stain_color, info.auto_temp_c));
+                break;
+            }
+        }
+        let Some((liq_idx, l_hash, auto_stain, auto_temp_c)) = matched else {
+            continue;
+        };
+        let mut liq = doc.film.liquids[liq_idx]
+            .lock()
+            .map_err(|_| anyhow::anyhow!("fluid source poisoned"))?;
+        let resolved_stain = base_cfg.resolved_stain_color(auto_stain);
+        let resolved_temp_c = base_cfg.resolved_liquid_temp_c(auto_temp_c);
+        let cfg = SnowLiquidCoupling {
+            stain_color: resolved_stain,
+            liquid_temp_c: resolved_temp_c,
+            ..base_cfg
+        };
+        let coupled_hash = hash_coupling(l_hash, s_hash, &cfg, resolved_stain, resolved_temp_c);
+        if let Some(dir) = sn.cache_dir() {
+            liq.set_cache_dir_if_unset(dir.join("liquid"));
+        }
+        liq.set_coupled_hash(coupled_hash);
+        sn.set_coupled_hash(coupled_hash);
+    }
+    Ok(())
+}
+
 pub(crate) fn prepare_coupled_frame(doc: &Document, frame: u32) -> anyhow::Result<()> {
     if doc.film.liquids.is_empty() || doc.film.snow.is_empty() {
         return Ok(());

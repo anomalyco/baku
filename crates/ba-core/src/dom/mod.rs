@@ -1146,6 +1146,26 @@ impl Drop for CacheGuard {
 }
 
 fn strip_fluid_trailer(bytes: &[u8]) -> &[u8] {
+    if bytes.len() >= 12 && bytes.ends_with(b"BASIM001") {
+        let end = bytes.len() - 12;
+        let Ok(len_bytes) = bytes[end..end + 4].try_into() else {
+            return bytes;
+        };
+        let len = u32::from_le_bytes(len_bytes) as usize;
+        if len < 12 || len > end {
+            return bytes;
+        }
+        let body = &bytes[end - len..end];
+        let version = u32::from_le_bytes(body[0..4].try_into().unwrap());
+        let Ok(blend) = usize::try_from(u64::from_le_bytes(body[4..12].try_into().unwrap()))
+        else {
+            return bytes;
+        };
+        if version == 1 && blend <= end - len {
+            return &bytes[..blend];
+        }
+        return bytes;
+    }
     if !bytes.ends_with(b"BAFLUID1") || bytes.len() < 12 {
         return bytes;
     }

@@ -88,7 +88,7 @@ impl Renderer {
                             .is_some_and(|c| c == camera.map_or("Camera", |m| m.name.as_str()))
                 }
                 "file_format" => !sequence && (v == "OPEN_EXR" || v == "PNG"),
-                "engine" => !sequence && v == "CYCLES",
+                "engine" => v == "CYCLES",
                 "preset" => !sequence && v == "scene",
                 "background" | "bloom" | "strict_warnings" => v == false,
                 "film_transparent" => !sequence && v == false,

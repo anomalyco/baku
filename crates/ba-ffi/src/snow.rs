@@ -425,7 +425,7 @@ const _: () = {
     assert!(size_of::<BaSnowStats>() == 44);
 };
 
-fn mist_frame(mist: &Mist) -> GasVolumeFrame {
+pub(crate) fn mist_frame(mist: &Mist) -> GasVolumeFrame {
     let [nx, ny, nz] = mist.dims;
     let mut active_bricks = Vec::new();
     if mist.cell > 0.0 && nx > 0 && ny > 0 && nz > 0 {
@@ -1467,9 +1467,21 @@ fn built_flake_graph() -> Result<MaterialGraph> {
 }
 
 fn builtin_snow_material(d: &mut Document) -> Result<u32> {
-    install_material(d, snow_recipe::SNOW_MATERIAL, |d| {
+    let id = install_material(d, snow_recipe::SNOW_MATERIAL, |d| {
         built_snow_graph(d, snow_recipe::GRAIN, snow_recipe::SPARKLE)
-    })
+    })?;
+    d.textures
+        .optics_meta
+        .entry(id as usize)
+        .or_insert_with(|| crate::optics::OpticsMatMeta {
+            ramp_stops: snow_recipe::TINT_POS
+                .iter()
+                .copied()
+                .zip(snow_recipe::TINT_COLORS)
+                .collect(),
+            ..Default::default()
+        });
+    Ok(id)
 }
 
 fn builtin_flake_material(d: &mut Document) -> Result<u32> {
@@ -1477,13 +1489,13 @@ fn builtin_flake_material(d: &mut Document) -> Result<u32> {
 }
 
 #[derive(Clone, Copy)]
-struct ResolvedLook {
-    snow_material: u32,
-    flake_material: u32,
-    powder_material: u32,
-    show_powder_mesh: bool,
-    mist_density: f32,
-    mist_cell: f32,
+pub(crate) struct ResolvedLook {
+    pub(crate) snow_material: u32,
+    pub(crate) flake_material: u32,
+    pub(crate) powder_material: u32,
+    pub(crate) show_powder_mesh: bool,
+    pub(crate) mist_density: f32,
+    pub(crate) mist_cell: f32,
 }
 
 impl ResolvedLook {
@@ -1838,11 +1850,26 @@ impl Source {
         Ok(())
     }
 
-    fn cache_key_dir(&self) -> Option<PathBuf> {
+    pub(crate) fn cache_key_dir(&self) -> Option<PathBuf> {
         let dir = self.cache_dir.as_ref()?;
         let key = self.coupled_hash.unwrap_or(self.config_hash);
         let hex = hex::encode(&key[..8]);
         Some(dir.join(hex))
+    }
+
+    pub(crate) fn flush_writer(&mut self) -> anyhow::Result<()> {
+        if let Some(writer) = self.writer.take() {
+            writer.finish().map_err(|e| anyhow::anyhow!(e))?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn look(&self) -> ResolvedLook {
+        self.look
+    }
+
+    pub(crate) fn fps(&self) -> f32 {
+        self.fps
     }
 
     fn read_cached(&self, frame: u32) -> anyhow::Result<Option<SnowFrame>> {

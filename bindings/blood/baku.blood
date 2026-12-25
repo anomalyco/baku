@@ -722,6 +722,7 @@ pub extern service Baku {
     fn host_arg_count(mut out_count: u32) -> i32 = "ba_host_arg_count";
     fn host_arg_get(key: std.ffi.CStr, mut out_buf: [u8], mut out_len: u64, mut out_found: u32) -> i32 = "ba_host_arg_get";
     fn host_arg_at(index: u32, mut out_key: [u8], mut out_key_len: u64, mut out_val: [u8], mut out_val_len: u64) -> i32 = "ba_host_arg_at";
+    fn scene_set_render_engine(scene: u64, engine_name: std.ffi.CStr) -> i32 = "ba_scene_set_render_engine";
 }
 
 

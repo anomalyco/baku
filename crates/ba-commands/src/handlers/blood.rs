@@ -578,6 +578,7 @@ pub fn handle_with_runtime(
 
     if !had_state && !user_populated {
         strip_factory_cube(ctx.engine);
+        let _ = ctx.engine.rna_set_str("scene.render.engine", "CYCLES");
     }
 
     let start_doc_gen = ctx.engine.doc_generation();
@@ -833,6 +834,21 @@ pub fn handle_with_runtime(
             }
         }
     }
+    if let Some(bs) = ctx.state.blood_scene.as_mut()
+        && (bs.overlay.has_snow() || bs.overlay.has_liquids())
+    {
+        match ba_ffi::engine_persist_sim_sources(ctx.engine, &mut bs.overlay) {
+            Ok(changed) => materialized |= changed,
+            Err(err) => {
+                let restore_err = rollback(ctx);
+                return Err(CommandError::new(
+                    ErrorCode::InternalError,
+                    format!("failed to persist Blood simulation sources: {err}"),
+                )
+                .with_details(rollback_details(restore_err)));
+            }
+        }
+    }
     let edited = materialized
         || ffi_edited
         || ctx.engine.doc_generation() != start_doc_gen
@@ -1071,6 +1087,18 @@ pub fn handle_with_runtime(
         )?;
         worker_render_ms += worker_ms_acc;
         post_render_ms = t_render.elapsed().as_secs_f64() * 1000.0;
+        if let Some(bs) = ctx.state.blood_scene.as_mut()
+            && (bs.overlay.has_snow() || bs.overlay.has_liquids())
+        {
+            let _ = ba_ffi::engine_persist_sim_sources(ctx.engine, &mut bs.overlay).map_err(
+                |err| {
+                    CommandError::new(
+                        ErrorCode::InternalError,
+                        format!("failed to flush Blood simulation caches after render: {err}"),
+                    )
+                },
+            )?;
+        }
     }
     let render_ms = in_script_render_wall_ms + post_render_ms;
     let qa = if include_qa {
