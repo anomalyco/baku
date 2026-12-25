@@ -13,6 +13,10 @@
 ## Code Is the Spec
 - Do not create or commit spec files, internal research notes, audit ledgers, or benchmark writeups into the repository. The code and tests are the spec.
 
+## Product Direction, Blender Compatibility & Bloodshot Interop
+- **Standalone Blender-compatible engine & editor:** Baku remains a standalone, agent-driven, Blender-compatible 3D engine and editor. Keep full `.blend` compatibility, Blender/Cycles 5.3+ rendering and simulation parity, and Blender/Baku API/interface compatibility up to date as Blender evolves.
+- **Maximum seamless Bloodshot interop:** Provide first-class, low-overhead interop for using Baku inside Bloodshot (pure-binary `BKU1` RPC including `ProgramRun`, shared `pkg/baku_client`, warm persistent workers, and zero-copy cross-process `wgpu` GPU leases) without compromising Baku's standalone Blender-compatible architecture.
+
 ## Parity & Correctness
 - **Blender >= 5.0 parity only:** target strict Blender / Cycles 5.3 parity. Do not add legacy pre-5.0 shims.
 - **No arbitrary caps or workarounds:** never invent artificial size, dimension, resolution, count, or budget ceilings that do not exist in stock Blender/Cycles. Keep only real safety checks (integer overflow, slice/file bounds, pointer cycle detection, path confinement).
