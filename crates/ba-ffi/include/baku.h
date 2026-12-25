@@ -179,6 +179,10 @@ typedef struct {
   uint32_t budget_mb, relax_pins, fabric;
   float kg_m2, stretch, shear, bend, drag, lift, friction;
 } BaCloth;
+/* Pins are one weight per vertex. In a live scene the mesh stays as it is in the
+ * document, and the solved points take its place in every frame that is read or
+ * rendered while the scene is open, as with garments; they are not saved with it.
+ * Pins and colliders are sampled in every frame. Another solve replaces the last. */
 BaStatus ba_scene_cloth(BaScene, uint32_t mesh, const BaCloth *, const float *pins,
                          size_t count, const uint32_t *colliders, size_t collider_count);
 /* Volumetric XPBD: use cloth time/solver settings, pins and collider IDs.

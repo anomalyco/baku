@@ -5282,3 +5282,198 @@ fn direct_engine_rigid_bodies_see_parents_and_hidden_objects() {
         .fold(f32::MAX, |low, p| low.min(p.z));
     assert!((low - 1.4).abs() < 0.01, "the crate is not on the lifted table: {low}");
 }
+
+fn cloth_config(frames: u32) -> BaCloth {
+    BaCloth {
+        frames,
+        fps: 24.0,
+        gravity: [0.0, 0.0, -9.81],
+        wind: [0.0; 3],
+        damping: 0.1,
+        substeps: 10,
+        iterations: 1,
+        thickness: 0.01,
+        self_distance: 0.0,
+        pin_compliance: 0.0,
+        speed_limit: 20.0,
+        budget_mb: 512,
+        relax_pins: 0,
+        fabric: 0,
+        kg_m2: 0.0,
+        stretch: 0.0,
+        shear: 0.0,
+        bend: 0.0,
+        drag: 0.0,
+        lift: 0.0,
+        friction: 0.0,
+    }
+}
+
+const JELLY: BaSoftBody = BaSoftBody {
+    resolution: 4,
+    material: 4,
+    density: 0.0,
+    young: 0.0,
+    poisson: 0.0,
+    damping: 0.0,
+    friction: 0.0,
+};
+
+/// A sheet in the air, turned and moved from the origin, with its first edge
+/// as pins, and a block that rises below it.
+fn cloth_and_block(scene: u64) -> ([u32; 2], Vec<f32>) {
+    let n = 12u32;
+    let points: Vec<[f32; 3]> = (0..=n)
+        .flat_map(|y| (0..=n).map(move |x| [x, y].map(|v| v as f32 / n as f32 - 0.5)))
+        .map(|[x, y]| [x, y, 0.0])
+        .collect();
+    let faces: Vec<[u32; 3]> = (0..n)
+        .flat_map(|y| (0..n).map(move |x| y * (n + 1) + x))
+        .flat_map(|i| [[i, i + 1, i + n + 2], [i, i + n + 2, i + n + 1]])
+        .collect();
+    let mut ids = [0; 2];
+    unsafe {
+        ok(
+            ba_scene_add_mesh(
+                scene,
+                c"Sheet".as_ptr(),
+                points.as_ptr().cast(),
+                points.len(),
+                faces.as_ptr().cast(),
+                faces.len(),
+                &mut ids[0],
+            ),
+            "sheet",
+        );
+        ok(
+            ba_scene_primitive(scene, c"Block".as_ptr(), 0, 0.4, 0.4, 0.4, 0, &mut ids[1]),
+            "block",
+        );
+    }
+    for (channel, id, frame, [x, y, z]) in [
+        (0, ids[0], 0, [0.3, 0.0, 1.0]),
+        (1, ids[0], 0, [0.0, 0.0, 0.5]),
+        (3, ids[1], 0, [0.3, 0.0, 0.2]),
+        (3, ids[1], 12, [0.3, 0.0, 0.7]),
+    ] {
+        ok(ba_scene_pose(scene, id, channel, frame, x, y, z), "pose");
+    }
+    let pins = (0..points.len()).map(|i| (i <= n as usize) as u32 as f32);
+    (ids, pins.collect())
+}
+
+fn standalone_points(scene: u64, id: u32, frame: u32) -> BaBounds {
+    ok(ba_scene_frame(scene, frame), "scene frame");
+    object_bounds(scene, id, true)
+}
+
+fn point_bounds(points: &[glam::Vec3]) -> BaBounds {
+    BaBounds {
+        min: points.iter().fold(glam::Vec3::MAX, |a, &b| a.min(b)).into(),
+        max: points.iter().fold(glam::Vec3::MIN, |a, &b| a.max(b)).into(),
+    }
+}
+
+#[test]
+fn direct_engine_cloth_and_soft_body_move_as_in_a_standalone_scene() {
+    let solve = |scene: u64, soft: bool| {
+        let ([sheet, block], pins) = cloth_and_block(scene);
+        let config = cloth_config(16);
+        // A soft body needs a volume: the block falls onto the sheet's place.
+        let status = unsafe {
+            if soft {
+                ba_scene_soft_body(
+                    scene,
+                    block,
+                    &config,
+                    &JELLY,
+                    [0.0; 8].as_ptr(),
+                    8,
+                    &sheet,
+                    1,
+                )
+            } else {
+                ba_scene_cloth(scene, sheet, &config, pins.as_ptr(), pins.len(), &block, 1)
+            }
+        };
+        ok(status, "solve");
+        [sheet, block][soft as usize]
+    };
+    for (soft, name) in [(false, "Sheet"), (true, "Block")] {
+        let mut standalone = 0u64;
+        ok(unsafe { ba_scene_new(&mut standalone) }, "scene_new");
+        let id = solve(standalone, soft);
+        let mut engine = NativeEngine::new().unwrap();
+        let mut overlay = EngineOverlay::default();
+        on_scene(&mut engine, &mut overlay, |scene| {
+            solve(scene, soft);
+        });
+        let start = world_points(&export_scene_snapshot(&mut engine, &mut overlay, 0), name);
+        for frame in [0, 5, 12, 15, 40] {
+            let want = standalone_points(standalone, id, frame);
+            let points = world_points(&export_scene_snapshot(&mut engine, &mut overlay, frame), name);
+            let got = point_bounds(&points);
+            for (a, b) in got.min.iter().chain(&got.max).zip(want.min.iter().chain(&want.max)) {
+                assert!((a - b).abs() < 2e-3, "{name} at {frame}: {got:?} is not {want:?}");
+            }
+            if frame == 15 {
+                let moved = points.iter().zip(&start).map(|(a, b)| a.distance(*b));
+                assert!(moved.fold(0.0, f32::max) > 0.1, "{name} did not move");
+            }
+        }
+        unsafe { ba_scene_free(standalone) };
+    }
+}
+
+#[test]
+fn direct_engine_cloth_leaves_the_document_alone() {
+    let (mut engine, mut overlay) = garment_test_engine();
+    let cape = engine.find(Kind::Object, "Cape").unwrap();
+    let skinned = world_points(&export_scene_snapshot(&mut engine, &mut overlay, 8), "Cape");
+    engine.frame_set(0).unwrap();
+    let before = engine.exact_save().to_vec();
+    let drape = |engine: &mut NativeEngine, overlay: &mut EngineOverlay, group: &std::ffi::CStr| {
+        on_scene(engine, overlay, |scene| {
+            let ids = ["Cape", "Torso"].map(|name| find_id(scene, name));
+            let config = cloth_config(10);
+            let status = unsafe {
+                ba_scene_cloth_vgroup(scene, ids[0], &config, group.as_ptr(), &ids[1], 1)
+            };
+            (status, ba_ffi::last_error_string())
+        })
+    };
+    let (status, message) = drape(&mut engine, &mut overlay, c"Nothing");
+    assert_eq!(status, BaStatus::InvalidArgument);
+    assert!(message.contains("'Cape' has no vertex group 'Nothing'"), "{message}");
+    assert_eq!(drape(&mut engine, &mut overlay, c"Pin").0, BaStatus::Ok);
+    assert_eq!(engine.exact_save(), before, "solving left edits behind");
+
+    // The pins follow the rig, the rest hangs and swings.
+    let cloth = world_points(&export_scene_snapshot(&mut engine, &mut overlay, 8), "Cape");
+    for i in 72..81 {
+        assert!(cloth[i].distance(skinned[i]) < 1e-3, "pin {i} left the rig");
+    }
+    assert!(cloth[4].distance(skinned[4]) > 0.05, "the free edge is still skinned");
+    engine.frame_set(0).unwrap();
+    assert_eq!(engine.exact_save(), before, "rendering changed the document");
+
+    // Modifiers after the rig see the solved cloth, and another solve replaces it.
+    let solid = engine.create_modifier(cape, "SOLIDIFY", "Thickness").unwrap();
+    engine
+        .set_json(solid, "thickness", serde_json::json!(0.02))
+        .unwrap();
+    assert_eq!(drape(&mut engine, &mut overlay, c"Pin").0, BaStatus::Ok);
+    let thick = world_points(&export_scene_snapshot(&mut engine, &mut overlay, 8), "Cape");
+    assert_eq!(thick.len(), 2 * cloth.len());
+    for (i, p) in cloth.iter().enumerate() {
+        let near = thick.iter().map(|q| q.distance(*p)).fold(f32::MAX, f32::min);
+        assert!(near < 0.022, "vertex {i} is {near} from the thick cloth");
+    }
+
+    // One mesh cannot be a cloth and a garment.
+    on_scene(&mut engine, &mut overlay, |scene| {
+        let status = TestWardrobe::cape(scene, 4).declare(scene).0;
+        assert_eq!(status, BaStatus::InvalidArgument);
+        assert!(ba_ffi::last_error_string().contains("already has cloth"));
+    });
+}

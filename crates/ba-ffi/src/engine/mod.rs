@@ -1117,9 +1117,9 @@ impl EngineCtx<'_> {
             .map(|target| i32::try_from(target).map_err(|_| invalid("frame outside scene range")))
             .transpose()?;
         let need_switch = target.is_some_and(|target| target != self.engine.frame());
-        // Garments are put in place for this snapshot only: the document keeps
+        // Garments and cloths are put in place for this snapshot only: the document keeps
         // the mesh and the modifiers as they were authored.
-        let garments = self.overlay.garments();
+        let garments = self.overlay.dressing();
         let transient = need_switch || !garments.is_empty();
         let checkpoint = transient.then(|| self.engine.checkpoint());
         let prev_mat = transient

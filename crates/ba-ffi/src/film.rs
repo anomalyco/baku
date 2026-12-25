@@ -124,6 +124,8 @@ pub(super) struct Timeline {
     pub snow: Vec<Arc<Mutex<snow::Source>>>,
     pub snow_liquid_coupling: Option<ba_snow_gpu::SnowLiquidCoupling>,
     pub garments: Vec<Arc<Mutex<garment::Source>>>,
+    /// Solved cloth and soft bodies of an engine scene.
+    pub cloths: Vec<garment::Baked>,
 }
 
 pub(super) struct Sample<'a> {

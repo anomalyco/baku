@@ -93,8 +93,19 @@ impl EngineOverlay {
             .unwrap_or_default()
     }
 
+    /// Whether garments, cloth or soft bodies take the place of meshes.
     pub fn has_garments(&self) -> bool {
-        self.garment_source_count() > 0
+        !self.dressing().is_empty()
+    }
+
+    pub(crate) fn dressing(&self) -> crate::garment::Dressing {
+        self.doc
+            .as_ref()
+            .map(|doc| crate::garment::Dressing {
+                garments: doc.film.garments.clone(),
+                cloths: doc.film.cloths.clone(),
+            })
+            .unwrap_or_default()
     }
 
     pub fn has_materialized_objects(&self) -> bool {
@@ -1240,14 +1251,14 @@ pub fn engine_materialize_overlay(
     materialize_overlay_to_engine(engine, overlay, frame).map_err(|(_, message)| message)
 }
 
-/// Puts the garments of `overlay` in place at `frame`. The caller restores the document from
+/// Puts the garments and cloths of `overlay` in place at `frame`. The caller restores the document from
 /// a checkpoint. Returns whether there are any.
 pub fn engine_dress_garments(
     engine: &mut NativeEngine,
     overlay: &EngineOverlay,
     frame: u32,
 ) -> std::result::Result<bool, String> {
-    let garments = overlay.garments();
-    crate::garment::dress(engine, &garments, frame).map_err(|(_, message)| message)?;
-    Ok(!garments.is_empty())
+    let dressing = overlay.dressing();
+    crate::garment::dress(engine, &dressing, frame).map_err(|(_, message)| message)?;
+    Ok(!dressing.is_empty())
 }

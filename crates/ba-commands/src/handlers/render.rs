@@ -4142,7 +4142,7 @@ fn overlay_active(ctx: &CommandContext<'_>) -> bool {
     })
 }
 
-/// Puts the fluids and garments of a Blood script in place for `frame`. The caller restores
+/// Puts the fluids, garments and cloths of a Blood script in place for `frame`. The caller restores
 /// the document.
 fn stage_overlay(ctx: &mut CommandContext<'_>, frame: i32) -> Result<(), CommandError> {
     if !overlay_active(ctx) {
@@ -4780,7 +4780,7 @@ fn handle_contact_sheet_scene(
     let params = chosen.as_ref().unwrap_or(params);
     let shot_plan = plan_shot_tiles(ctx.engine, params, scene_start, scene_end)?;
     if (ctx.state.blood_scene.as_ref()).is_some_and(|bs| bs.overlay.has_garments()) {
-        // Tiles are kept by the document, which does not show what its garments do.
+        // Tiles are kept by the document, which does not show what its garments and cloths do.
         ctx.state.shot_tiles = Default::default();
     }
     let frames = match &shot_plan {
@@ -7758,7 +7758,7 @@ fn render_sequence(
     if (ctx.state.blood_scene.as_ref()).is_some_and(|bs| bs.overlay.has_garments()) {
         return Err(CommandError::new(
             ErrorCode::InvalidState,
-            "render.sequence cannot see the garments of the session's Blood script",
+            "render.sequence cannot see the garments and cloths of the session's Blood script",
         )
         .with_hint("Render with ba run --frames, or s.render_sequence in the script."));
     }

@@ -134,6 +134,7 @@ pub fn Scene.curves_shape(s: Scene, shape: u32, subdivisions: u32) needs { Baku 
     pub lift: f32 = 0.12
     pub friction: f32 = 0.45
 }
+/// Solves the mesh as cloth from frame 0. `pins` has one weight per vertex.
 pub fn Obj.cloth(o: Obj, c: Cloth, pins: [f32], colliders: [u32]) -> Obj needs { Baku } fails { BaError } {
     let cfg: [Cloth; 1] = [c.clone()]
     expect_ok(Baku.cloth(o.scene.handle,o.id,cfg,pins,colliders))?
