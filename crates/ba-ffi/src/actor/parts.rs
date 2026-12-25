@@ -26,10 +26,32 @@ pub(super) fn remove(engine: &mut NativeEngine, part: &Part) -> DomResult<()> {
         return Ok(());
     };
     engine.remove_object_unlinking(object)?;
-    if engine.value(data)?.int("id.us") == 0 {
+    remove_unused(engine, data)
+}
+
+fn remove_unused(engine: &mut NativeEngine, data: Handle) -> DomResult<()> {
+    if engine.get_json(data, "users")? == 0 {
         engine.remove(data)?;
     }
     Ok(())
+}
+
+/// Give a part's object new data in place of the old. The object stays, and with it all
+/// that belongs to it or points at it: collections, parents, constraints, light links.
+fn replace_data(engine: &mut NativeEngine, object: Handle, old: Handle, new: Handle) -> DomResult<()> {
+    let name = engine.get_json(old, "name")?;
+    engine.set_ptr(object, "data", Some(new))?;
+    remove_unused(engine, old)?;
+    engine.set_json(new, "name", name)
+}
+
+/// Pass on whether the evaluator hides a part, but only when that changes: in between it is
+/// up to the scene.
+fn hide(engine: &mut NativeEngine, object: Handle, held: Option<&Part>, hidden: bool) -> DomResult<()> {
+    if held.and_then(|part| part.hidden) == Some(hidden) {
+        return Ok(());
+    }
+    engine.set_json(object, "hide_render", json!(hidden))
 }
 
 fn float_bytes(values: &[f32]) -> Vec<u8> {
@@ -318,7 +340,7 @@ fn apply_mesh(
         if resident.is_some() {
             bind_mesh_materials(engine, data, &object_name, mesh)?;
         }
-        engine.set_json(object, "hide_render", json!(mesh.hidden))?;
+        hide(engine, object, held.map(|(part, _)| part), mesh.hidden)?;
         subdivide(engine, object, mesh.subdiv_viewport, mesh.subdiv_render)?;
     }
     Ok(Part {
@@ -328,6 +350,7 @@ fn apply_mesh(
         points,
         topology: mesh.topology_hash,
         extras: settings,
+        hidden: Some(mesh.hidden),
     })
 }
 
@@ -367,9 +390,6 @@ fn apply_curves(
         };
         // A changed layout starts from a clean data-block: old attributes have
         // the wrong length.
-        if let Some((part, _)) = held {
-            remove(engine, part)?;
-        }
         let geometry = StrandGeometry::new(
             &curves.positions,
             radii,
@@ -379,7 +399,14 @@ fn apply_curves(
         .map_err(failure)?;
         let data = engine.create(Kind::Curves, &name)?;
         engine::curve_ops::write_geometry(engine, data, &geometry).map_err(failure)?;
-        (attach(engine, entity, &name, data)?, data)
+        let object = match held {
+            Some((_, (object, old))) => {
+                replace_data(engine, object, old, data)?;
+                object
+            }
+            None => attach(engine, entity, &name, data)?,
+        };
+        (object, data)
     };
     let object_name = engine.value(object)?.id_name().to_owned();
     if resident.is_none_or(|(part, _)| part.extras != settings) {
@@ -410,7 +437,7 @@ fn apply_curves(
             0.,
         )?;
         bind_materials(engine, data, &[bound])?;
-        engine.set_json(object, "hide_render", json!(curves.hidden))?;
+        hide(engine, object, held.map(|(part, _)| part), curves.hidden)?;
     }
     Ok(Part {
         name: curves.name.clone(),
@@ -419,6 +446,7 @@ fn apply_curves(
         points,
         topology: curves.topology_hash,
         extras: settings,
+        hidden: Some(curves.hidden),
     })
 }
 
@@ -447,4 +475,143 @@ pub(super) fn apply(
     }
     binding.parts = parts;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ba_ext::eval_v3::{EvalCurvesTopology, EvalMeshTopology};
+
+    /// A fan of `n` triangles and `n` strands of two points.
+    fn output(n: u32, hidden: bool, roughness: f32) -> EvalOutput {
+        let corner = |i: u32| [i as f32, 1.0, 0.0];
+        EvalOutput {
+            meshes: vec![EvalMesh {
+                name: "Skin".into(),
+                topology_hash: u64::from(n),
+                flat: false,
+                hidden,
+                collider: false,
+                color_rgba: [255; 4],
+                roughness,
+                metallic: 0.0,
+                subdiv_viewport: 0,
+                subdiv_render: 0,
+                materials: Vec::new(),
+                positions: std::iter::once([0.0; 3]).chain((0..=n).map(corner)).collect(),
+                normals: None,
+                topology: Some(EvalMeshTopology {
+                    face_sizes: vec![3; n as usize],
+                    corner_verts: (0..n).flat_map(|i| [0, i + 2, i + 1]).collect(),
+                    face_slots: vec![0; n as usize],
+                    uv_layers: Vec::new(),
+                    kept: None,
+                }),
+                attributes: Vec::new(),
+                sim: None,
+            }],
+            curves: vec![EvalCurves {
+                name: "Fibre".into(),
+                topology_hash: u64::from(n),
+                hidden,
+                color_rgba: [255; 4],
+                roughness,
+                material: String::new(),
+                positions: (0..2 * n).map(corner).collect(),
+                radii: Some(vec![0.01; 2 * n as usize]),
+                topology: Some(EvalCurvesTopology {
+                    offsets: (0..=n).map(|i| 2 * i).collect(),
+                    surface_uv: None,
+                }),
+                attributes: Vec::new(),
+                sim: None,
+            }],
+            ..EvalOutput::default()
+        }
+    }
+
+    /// A part that gets another layout is still the same object: what belongs to it and
+    /// what points at it stays, and so does what the scene decided about it.
+    #[test]
+    fn a_part_keeps_its_object_when_its_layout_changes() -> DomResult<()> {
+        let mut engine = NativeEngine::new()?;
+        let entity = engine.create_object("Actor", None)?;
+        let mut binding = Binding::default();
+        apply(&mut engine, entity, "Actor", &mut binding, &output(3, false, 0.5))?;
+
+        let lamp = engine.create(Kind::Light, "Lamp")?;
+        let lamp = engine.create_object("Lamp", Some(lamp))?;
+        let set = engine.create(Kind::Collection, "Set")?;
+        engine.set_ptr(lamp, "receiver_collection", Some(set))?;
+        let parts = ["Actor.Skin", "Actor.Fibre"];
+        let mut bound = Vec::new();
+        for name in parts {
+            let object = engine.find(Kind::Object, name)?;
+            engine.link_object(set, object)?;
+            let child = engine.create_object(&format!("{name}.Child"), None)?;
+            engine.set_ptr(child, "parent", Some(object))?;
+            let follow = engine.create_constraint(child, "COPY_LOCATION", "Follow")?;
+            engine.set_ptr(follow, "target", Some(object))?;
+            let own = engine.create_constraint(object, "COPY_ROTATION", "Turn")?;
+            engine.set_ptr(own, "target", Some(lamp))?;
+            engine.set_vec(object, "location", &[1.0, 2.0, 3.0])?;
+            engine.set_bool(object, "visible_camera", false)?;
+            engine.set_bool(object, "hide_render", true)?;
+            engine.idprop_set(object, "note", json!("mine"))?;
+            bound.push((name, object, child, follow, own));
+        }
+        let blocks = |engine: &NativeEngine| {
+            ["OB", "ME", "CV", "MA"].map(|code| engine.document().ids(code).count())
+        };
+        let before = blocks(&engine);
+
+        // Another layout, then other settings as well.
+        for (n, roughness) in [(5, 0.5), (4, 0.2)] {
+            apply(&mut engine, entity, "Actor", &mut binding, &output(n, false, roughness))?;
+            assert_eq!(blocks(&engine), before);
+            for &(name, object, child, follow, own) in &bound {
+                assert_eq!(engine.find(Kind::Object, name)?, object);
+                let data = engine.ptr(object, "data")?.unwrap();
+                assert_eq!(engine.get_json(data, "name")?, json!(name));
+                assert_eq!(engine.ptr(object, "parent")?, Some(entity));
+                assert_eq!(engine.ptr(child, "parent")?, Some(object));
+                assert_eq!(engine.ptr(follow, "target")?, Some(object));
+                assert_eq!(engine.ptr(own, "target")?, Some(lamp));
+                assert_eq!(engine.get_json(object, "location")?, json!([1.0, 2.0, 3.0]));
+                assert_eq!(engine.get_json(object, "visible_camera")?, json!(false));
+                assert_eq!(engine.get_json(object, "hide_render")?, json!(true));
+                assert_eq!(engine.idprop_get(object, "note")?, json!("mine"));
+                assert!(engine.collection_items(set, "objects")?.contains(&object));
+            }
+            let fibre = engine.ptr(bound[1].1, "data")?.unwrap();
+            assert_eq!(engine.curves_point_count(fibre)?, 2 * n as usize);
+        }
+        assert_eq!(engine.ptr(lamp, "receiver_collection")?, Some(set));
+
+        // When the evaluator itself changes its mind, that counts.
+        for hidden in [true, false] {
+            apply(&mut engine, entity, "Actor", &mut binding, &output(4, hidden, 0.2))?;
+            for &(_, object, ..) in &bound {
+                assert_eq!(engine.get_json(object, "hide_render")?, json!(hidden));
+            }
+        }
+        Ok(())
+    }
+
+    /// Data somebody else uses too is left to them.
+    #[test]
+    fn shared_strands_outlive_a_new_layout() -> DomResult<()> {
+        let mut engine = NativeEngine::new()?;
+        let entity = engine.create_object("Actor", None)?;
+        let mut binding = Binding::default();
+        apply(&mut engine, entity, "Actor", &mut binding, &output(3, false, 0.5))?;
+        let object = engine.find(Kind::Object, "Actor.Fibre")?;
+        let data = engine.ptr(object, "data")?.unwrap();
+        let twin = engine.create_object("Twin", Some(data))?;
+        apply(&mut engine, entity, "Actor", &mut binding, &output(5, false, 0.5))?;
+        assert_eq!(engine.ptr(twin, "data")?, Some(data));
+        assert_eq!(engine.curves_point_count(data)?, 6);
+        assert_ne!(engine.ptr(object, "data")?, Some(data));
+        Ok(())
+    }
 }

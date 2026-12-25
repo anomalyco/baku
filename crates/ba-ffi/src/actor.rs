@@ -47,6 +47,8 @@ pub(crate) struct Part {
     pub topology: u64,
     /// Digest of materials, attributes and settings, to skip equal writes.
     pub extras: u64,
+    /// Whether the evaluator last hid the part; None in a binding that does not say.
+    pub hidden: Option<bool>,
 }
 
 /// The document side of a bound actor.
@@ -105,6 +107,9 @@ impl Binding {
             out.extend(bake.first.to_le_bytes());
             out.extend(bake.last.to_le_bytes());
         }
+        // Last, where readers that do not know it stop.
+        u32s(&mut out, self.parts.len());
+        out.extend(self.parts.iter().map(|p| p.hidden.map_or(2, u8::from)));
         out
     }
 
@@ -157,6 +162,7 @@ impl Binding {
                 points: r.u32()?,
                 topology: r.u64()?,
                 extras: r.u64()?,
+                hidden: None,
             });
         }
         if version >= 2 && r.u32()? != 0 {
@@ -167,6 +173,12 @@ impl Binding {
                 first: r.u32()? as i32,
                 last: r.u32()? as i32,
             });
+        }
+        if !r.0.is_empty() {
+            let n = r.u32()? as usize;
+            for (part, &hidden) in out.parts.iter_mut().zip(r.take(n)?) {
+                part.hidden = (hidden < 2).then_some(hidden == 1);
+            }
         }
         Ok(out)
     }
@@ -804,6 +816,7 @@ mod tests {
                 points: 9,
                 topology: 3,
                 extras: 4,
+                hidden: Some(true),
             }],
             bake: Some(bake::Bake {
                 path: "/tmp/a.bsc".into(),
@@ -816,5 +829,9 @@ mod tests {
         let bytes = binding.encode();
         assert_eq!(Binding::decode(&bytes).unwrap(), binding);
         assert!(Binding::decode(&bytes[..bytes.len() - 1]).is_err());
+        // Bindings from before parts told whether they are hidden end five bytes earlier.
+        let mut old = binding;
+        old.parts[0].hidden = None;
+        assert_eq!(Binding::decode(&bytes[..bytes.len() - 5]).unwrap(), old);
     }
 }
