@@ -49,6 +49,7 @@ pub use film::*;
 pub use garment::*;
 pub use fluid::*;
 pub use game_ops::{
+    BaMeshInfo, ba_mesh_read,
     ba_image_pack, ba_image_save_ex, ba_mesh_attr_add, ba_mesh_attr_names,
     ba_mesh_attr_read_colors, ba_mesh_attr_remove, ba_mesh_attr_set_colors, ba_mesh_uv_add,
     ba_mesh_uv_layers, ba_mesh_uv_lightmap_pack, ba_mesh_uv_remove, ba_mesh_uv_set_active,

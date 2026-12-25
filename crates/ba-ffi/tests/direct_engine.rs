@@ -2791,7 +2791,7 @@ fn host_api_v3_layout_and_size() {
     assert_eq!(api.struct_size as usize, std::mem::size_of::<BaHostApi>());
     assert_eq!(
         std::mem::size_of::<BaHostApi>(),
-        8 + 305 * std::mem::size_of::<usize>()
+        8 + 306 * std::mem::size_of::<usize>()
     );
 }
 
@@ -5715,5 +5715,221 @@ fn pictures_follow_the_bounce_limits() {
     on_scene(&mut opened, &mut EngineOverlay::default(), |scene| {
         let more = shot(scene, "opened.png");
         assert!(more > 150, "opened {more}");
+    });
+}
+
+struct MeshRead {
+    sizes: BaMeshInfo,
+    positions: Vec<f32>,
+    uvs: Vec<f32>,
+    face_offsets: Vec<u32>,
+    corner_points: Vec<u32>,
+    face_materials: Vec<u32>,
+    face_flat: Vec<u8>,
+    triangles: Vec<u32>,
+    triangle_faces: Vec<u32>,
+    sharp_edges: Vec<u32>,
+}
+
+/// Ask for the sizes, then for everything.
+fn read_mesh(scene: u64, id: u32, evaluated: u32) -> MeshRead {
+    use std::ptr::null_mut;
+    let mut sizes = BaMeshInfo {
+        struct_size: size_of::<BaMeshInfo>() as u32,
+        ..Default::default()
+    };
+    ok(
+        unsafe {
+            ba_mesh_read(
+                scene,
+                id,
+                evaluated,
+                &mut sizes,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+            )
+        },
+        "sizes",
+    );
+    let n = |count: u64| count as usize;
+    let mut read = MeshRead {
+        sizes,
+        positions: vec![0.0; 3 * n(sizes.points)],
+        uvs: vec![0.0; 2 * n(sizes.uvs)],
+        face_offsets: vec![0; n(sizes.faces) + 1],
+        corner_points: vec![0; n(sizes.corners)],
+        face_materials: vec![0; n(sizes.faces)],
+        face_flat: vec![0; n(sizes.faces)],
+        triangles: vec![0; 3 * n(sizes.triangles)],
+        triangle_faces: vec![0; n(sizes.triangles)],
+        sharp_edges: vec![0; 2 * n(sizes.sharp_edges)],
+    };
+    ok(
+        unsafe {
+            ba_mesh_read(
+                scene,
+                id,
+                evaluated,
+                &mut read.sizes,
+                read.positions.as_mut_ptr(),
+                read.uvs.as_mut_ptr(),
+                read.face_offsets.as_mut_ptr(),
+                read.corner_points.as_mut_ptr(),
+                read.face_materials.as_mut_ptr(),
+                read.face_flat.as_mut_ptr(),
+                read.triangles.as_mut_ptr(),
+                read.triangle_faces.as_mut_ptr(),
+                read.sharp_edges.as_mut_ptr(),
+            )
+        },
+        "mesh",
+    );
+    assert_eq!(read.sizes, sizes);
+    read
+}
+
+/// A house front: a square and a gable of five corners with an inward point, in two
+/// materials, with UVs, a flat face and a sharp edge.
+#[test]
+fn a_mesh_is_read_as_it_is_and_as_its_modifiers_leave_it() {
+    let mut engine = NativeEngine::new().unwrap();
+    let mut overlay = EngineOverlay::default();
+    let positions = vec![
+        [0.0, 0.0, 0.0],
+        [2.0, 0.0, 0.0],
+        [2.0, 2.0, 0.0],
+        [0.0, 2.0, 0.0],
+        [2.0, 4.0, 0.0],
+        [1.0, 2.5, 0.0],
+        [0.0, 4.0, 0.0],
+    ];
+    let corner_verts = vec![0, 1, 2, 3, 3, 2, 4, 5, 6];
+    let uvs: Vec<[f32; 2]> = (0..9)
+        .map(|i| [i as f32 * 0.1, 1.0 - i as f32 * 0.1])
+        .collect();
+    let mut geometry = MeshGeometry {
+        positions: positions.clone(),
+        edges: vec![
+            [0, 1],
+            [1, 2],
+            [2, 3],
+            [3, 0],
+            [2, 4],
+            [4, 5],
+            [5, 6],
+            [6, 3],
+        ],
+        face_offsets: vec![0, 4, 9],
+        corner_verts: corner_verts.clone(),
+        uvs: uvs.clone(),
+        material_indices: vec![0, 1],
+        sharp_face: vec![true, false],
+        sharp_edge: vec![false, false, true, false, false, false, false, false],
+    };
+    // The second material has to be there before a face can use it.
+    let materials = std::mem::take(&mut geometry.material_indices);
+    let front = create_mesh_object(&mut engine, "Front", &geometry);
+    for name in ["Wall", "Gable"] {
+        let material = engine.create(Kind::Material, name).unwrap();
+        engine.append_material(front, material).unwrap();
+    }
+    geometry.material_indices = materials;
+    engine.mesh_replace(front, &geometry).unwrap();
+    engine.set_vec(front, "location", &[5.0, 0.0, 0.0]).unwrap();
+    let mut sheet = sheet_geometry(1);
+    sheet.uvs.clear();
+    create_mesh_object(&mut engine, "Bare", &sheet);
+    engine.flush_deferred().unwrap();
+    on_scene(&mut engine, &mut overlay, |scene| {
+        let id = find_id(scene, "Front");
+        let read = read_mesh(scene, id, 0);
+        // In its own space, wherever the object stands.
+        assert_eq!(read.positions, positions.as_flattened());
+        assert_eq!(read.uvs, uvs.as_flattened());
+        assert_eq!(read.face_offsets, [0, 4, 9]);
+        assert_eq!(
+            read.corner_points,
+            corner_verts.iter().map(|&v| v as u32).collect::<Vec<_>>()
+        );
+        assert_eq!(read.face_materials, [0, 1]);
+        assert_eq!(read.face_flat, [1, 0]);
+        assert_eq!(read.sharp_edges, [2, 3]);
+        assert_eq!(read.triangle_faces, [0, 0, 1, 1, 1]);
+        // The triangles cover the faces, facing the same way, the inward point included.
+        let area: Vec<f32> = (read.triangles.as_chunks::<3>().0.iter())
+            .map(|t| {
+                let [a, b, c] =
+                    [t[0], t[1], t[2]].map(|c| positions[corner_verts[c as usize] as usize]);
+                ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])) / 2.0
+            })
+            .collect();
+        assert!(area.iter().all(|a| *a > 0.0), "{area:?}");
+        assert!((area[0] + area[1] - 4.0).abs() < 1e-6);
+        assert!(
+            (area[2..].iter().sum::<f32>() - 2.5).abs() < 1e-6,
+            "{area:?}"
+        );
+
+        let bare = read_mesh(scene, find_id(scene, "Bare"), 0);
+        assert_eq!((bare.sizes.uvs, bare.sizes.sharp_edges), (0, 0));
+
+        assert_eq!(read_mesh(scene, id, 1).positions, read.positions);
+        assert_eq!(read.sizes.matrix_world[12..], [5.0, 0.0, 0.0, 1.0]);
+
+        // Too little room, an unknown layout and what is no mesh are refused.
+        let mut sizes = BaMeshInfo {
+            points: 3,
+            ..read.sizes
+        };
+        let mut some = vec![0.0f32; 9];
+        use std::ptr::null_mut;
+        let mut ask = |sizes: &mut BaMeshInfo, id| unsafe {
+            ba_mesh_read(
+                scene,
+                id,
+                0,
+                sizes,
+                some.as_mut_ptr(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+            )
+        };
+        assert_eq!(ask(&mut sizes, id), BaStatus::BufferTooSmall);
+        assert_eq!(sizes, read.sizes);
+        sizes.struct_size = 8;
+        assert_eq!(ask(&mut sizes, id), BaStatus::InvalidArgument);
+        assert_eq!(
+            ask(&mut read_mesh(scene, id, 0).sizes, 9999),
+            BaStatus::InvalidArgument
+        );
+    });
+    let modifier = engine.create_modifier(front, "SUBSURF", "Smooth").unwrap();
+    engine
+        .set_json(modifier, "levels", serde_json::json!(1))
+        .unwrap();
+    engine
+        .set_json(modifier, "render_levels", serde_json::json!(1))
+        .unwrap();
+    on_scene(&mut engine, &mut overlay, |scene| {
+        let id = find_id(scene, "Front");
+        assert_eq!(read_mesh(scene, id, 0).sizes.points, 7);
+        let smooth = read_mesh(scene, id, 1);
+        // One quad per corner; a point per point, edge and face.
+        assert_eq!((smooth.sizes.faces, smooth.sizes.points), (9, 7 + 8 + 2));
+        assert_eq!(smooth.face_materials, [0, 0, 0, 0, 1, 1, 1, 1, 1]);
+        assert_eq!(smooth.sizes.uvs, smooth.sizes.corners);
     });
 }

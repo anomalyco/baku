@@ -937,6 +937,21 @@ fn triangulate_face_loops(positions: &[f32], verts: &[i32], start_loop: usize) -
     tris
 }
 
+/// The faces of a mesh in triangles: three corners each, and the face they are from.
+pub fn face_triangles(mesh: &ba_blend::mesh::Mesh) -> Vec<([usize; 3], usize)> {
+    let positions = mesh.positions.as_flattened();
+    let mut out = Vec::with_capacity(mesh.corner_verts.len());
+    for face in 0..mesh.face_count() {
+        let Some(verts) = mesh.face_verts(face) else {
+            continue;
+        };
+        let start = mesh.face_offsets[face] as usize;
+        let triangles = triangulate_face_loops(positions, verts, start);
+        out.extend(triangles.into_iter().map(|corners| (corners, face)));
+    }
+    out
+}
+
 fn compute_loop_triangles(
     mesh: Value<'_>,
     attrs: &[AttrInfo],

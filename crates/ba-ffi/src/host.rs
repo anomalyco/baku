@@ -1015,6 +1015,21 @@ pub struct BaHostApi {
     pub scene_set_render_settings:
         unsafe extern "C" fn(u64, *const crate::BaRenderSettings) -> BaStatus,
     pub light_link: unsafe extern "C" fn(u64, u32, u32, *const u32, usize, u32) -> BaStatus,
+    pub mesh_read: unsafe extern "C" fn(
+        u64,
+        u32,
+        u32,
+        *mut crate::BaMeshInfo,
+        *mut f32,
+        *mut f32,
+        *mut u32,
+        *mut u32,
+        *mut u32,
+        *mut u8,
+        *mut u32,
+        *mut u32,
+        *mut u32,
+    ) -> BaStatus,
 }
 
 pub static BA_HOST_API: BaHostApi = BaHostApi {
@@ -1325,6 +1340,7 @@ pub static BA_HOST_API: BaHostApi = BaHostApi {
     scene_get_render_settings: crate::ba_scene_get_render_settings,
     scene_set_render_settings: crate::ba_scene_set_render_settings,
     light_link: ba_light_link,
+    mesh_read: crate::ba_mesh_read,
 };
 
 #[unsafe(no_mangle)]
@@ -2562,10 +2578,10 @@ mod tests {
         let api = unsafe { &*ba_host_api() };
         assert_eq!(api.abi_version, BA_HOST_ABI_VERSION);
         assert_eq!(api.struct_size as usize, size_of::<BaHostApi>());
-        // 8-byte header (abi_version + struct_size) + 305 function pointers.
+        // 8-byte header (abi_version + struct_size) + 306 function pointers.
         assert_eq!(
             size_of::<BaHostApi>(),
-            8 + 305 * size_of::<usize>(),
+            8 + 306 * size_of::<usize>(),
             "BaHostApi field count drifted from baku.h"
         );
 

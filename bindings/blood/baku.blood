@@ -473,6 +473,7 @@ pub extern service Baku {
     fn morph(scene: u64, id: u32, name: std.ffi.CStr, @ptr data: [f32], count: std.ffi.CSize, mut key: u32) -> i32 = "ba_mesh_add_shape_key";
     fn set_shape(scene: u64, id: u32, key: u32, weight: f32) -> i32 = "ba_mesh_set_shape_key";
     fn key_shape(scene: u64, id: u32, key: u32, frame: u32, weight: f32) -> i32 = "ba_mesh_key_shape_key";
+    fn mesh_read(scene: u64, id: u32, evaluated: u32, @ptr mut info: [MeshInfo], @ptr mut positions: Option<[f32]>, @ptr mut uvs: Option<[f32]>, @ptr mut face_offsets: Option<[u32]>, @ptr mut corner_points: Option<[u32]>, @ptr mut face_materials: Option<[u32]>, @ptr mut face_flat: Option<[u8]>, @ptr mut triangles: Option<[u32]>, @ptr mut triangle_faces: Option<[u32]>, @ptr mut sharp_edges: Option<[u32]>) -> i32 = "ba_mesh_read";
     fn visibility(scene: u64, id: u32, mask: u32, holdout: u32, catcher: u32) -> i32 = "ba_object_set_visibility";
     fn curves(scene: u64, name: std.ffi.CStr, mat: u32, @ptr xyz: [f32], radii: [f32], @ptr offsets: [u32], count: std.ffi.CSize, mut id: u32) -> i32 = "ba_scene_curves";
     fn curves_uv(scene: u64, name: std.ffi.CStr, mat: u32, @ptr xyz: [f32], radii: [f32], @ptr offsets: [u32], count: std.ffi.CSize, @ptr uv: [f32], mut id: u32) -> i32 = "ba_scene_curves_uv";

@@ -3562,13 +3562,13 @@ pub fn studio_bytes(
 
 /// Evaluate a single mesh object's active modifier stack and return its
 /// evaluated polygon mesh (preserving quads/ngons and attributes before BSG1
-/// triangulation). Returns `None` when the object is not a mesh or its stack
-/// cannot produce a polygon mesh.
+/// triangulation). Says why when the object is not a mesh or its stack cannot
+/// produce a polygon mesh.
 pub fn evaluate_polygon_mesh(
     blend: &Blend<'_>,
     dir: &Path,
     object_old: u64,
-) -> Option<ba_blend::mesh::Mesh> {
+) -> Result<ba_blend::mesh::Mesh> {
     let source = source_scene(blend);
     let frame = source
         .and_then(|sc| sc.field("r"))
@@ -3584,11 +3584,11 @@ pub fn evaluate_polygon_mesh(
     for o in &objects {
         worlds.insert(o.old, matrix(world_transform(o)));
     }
-    let owner = objects.iter().find(|o| o.old == object_old)?;
+    let owner = (objects.iter().find(|o| o.old == object_old)).context("missing object")?;
     if owner.ty != ObjectType::Mesh || owner.data == 0 {
-        return None;
+        anyhow::bail!("the object has no mesh");
     }
-    let mut mesh = blend.mesh(owner.data).ok()?;
+    let mut mesh = blend.mesh(object_mesh_data_old(blend, owner))?;
     let skin = skins.get(&owner.old).cloned();
     if skin.is_none()
         && blend.get(mesh.old).is_some_and(|v| v.ptr("key") != 0)
@@ -3603,7 +3603,7 @@ pub fn evaluate_polygon_mesh(
         .iter()
         .any(|m| m.show_render && m.kind != "COLLISION" && m.kind != "PARTICLE_SYSTEM");
     if !has_active {
-        return Some(mesh);
+        return Ok(mesh);
     }
     let slots: Vec<Id> = vec![[0u8; 16]; owner.material_slots.len().max(1)];
     let nodes = eval::NodesContext::new(&objects, &skins, &worlds, &poses).with_base_dir(dir);
@@ -3620,9 +3620,8 @@ pub fn evaluate_polygon_mesh(
         &nodes,
         Some(&mut eval_cage),
         &mut warnings,
-    )
-    .ok()?;
-    eval_cage
+    )?;
+    eval_cage.context("the modifiers leave no polygon mesh")
 }
 
 pub fn studio_settings(path: &Path) -> Result<serde_json::Value> {

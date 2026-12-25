@@ -1481,6 +1481,29 @@ BaStatus ba_mesh_attr_set_colors(BaScene scene, uint32_t id, const char *name, u
  * required float count, returning BA_BUFFER_TOO_SMALL when cap_floats is too small. */
 BaStatus ba_mesh_attr_read_colors(BaScene scene, uint32_t id, const char *name, float *out_rgba,
                                   size_t cap_floats, size_t *out_floats);
+typedef struct {
+  uint32_t struct_size; /* sizeof(BaMeshInfo) */
+  uint32_t reserved;    /* 0 */
+  /* Room on the way in, number on the way out. uvs is the number of corners, or 0
+   * without a UV map. */
+  uint64_t points, corners, faces, triangles, sharp_edges, uvs;
+  float matrix_world[16]; /* column-major, from the mesh's space to the world */
+} BaMeshInfo;
+/* Read a mesh of an engine-backed scene in its own space: as it is stored, or with
+ * evaluated = 1 as its shape keys, armature and modifiers leave it at the current frame,
+ * simulations apart. NULL skips an array. Ask with all of them NULL for the numbers, then
+ * for the arrays; BA_BUFFER_TOO_SMALL also reports the numbers.
+ *   positions      3 per point          uvs            2 per corner, active UV map
+ *   face_offsets   faces + 1: face f has the corners face_offsets[f] to [f + 1]
+ *   corner_points  1 per corner         face_materials material slot per face
+ *   face_flat      1 for a face without smooth shading
+ *   triangles      3 corners each       triangle_faces the face each one is from
+ *   sharp_edges    2 points each */
+BaStatus ba_mesh_read(BaScene scene, uint32_t id, uint32_t evaluated, BaMeshInfo *info,
+                      float *positions, float *uvs,
+                      uint32_t *face_offsets, uint32_t *corner_points,
+                      uint32_t *face_materials, uint8_t *face_flat, uint32_t *triangles,
+                      uint32_t *triangle_faces, uint32_t *sharp_edges);
 /* Set material slot to mat_id on the object; UINT32_MAX clears the slot. */
 BaStatus ba_object_set_material_slot(BaScene scene, uint32_t id, uint32_t slot, uint32_t mat_id);
 /* Clear every material slot on the object. */
@@ -2170,6 +2193,11 @@ typedef struct BaHostApi {
   BaStatus (*scene_set_render_settings)(BaScene scene, const BaRenderSettings *settings);
   BaStatus (*light_link)(BaScene scene, uint32_t id, uint32_t links, const uint32_t *objects,
                          size_t count, uint32_t exclude);
+  BaStatus (*mesh_read)(BaScene scene, uint32_t id, uint32_t evaluated, BaMeshInfo *info,
+                        float *positions, float *uvs,
+                        uint32_t *face_offsets, uint32_t *corner_points,
+                        uint32_t *face_materials, uint8_t *face_flat, uint32_t *triangles,
+                        uint32_t *triangle_faces, uint32_t *sharp_edges);
 } BaHostApi;
 
 /* Generic Native Extension API (ba-ext v2) & Armature Pose / Full-Body IK */
