@@ -31,7 +31,12 @@ pub(super) fn local(
             .map_err(error)?
             .is_none()
     {
-        return Ok(None);
+        return crate::render_export::fluids::Local::discover_sim_only(engine).map_err(|e| {
+            CommandError::new(
+                ErrorCode::InvalidState,
+                format!("Baku simulation playback: {e:#}"),
+            )
+        });
     }
     crate::render_export::fluids::Local::discover(engine).map_err(error)
 }

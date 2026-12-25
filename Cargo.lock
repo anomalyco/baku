@@ -380,6 +380,7 @@ dependencies = [
  "ba-protocol",
  "ba-remote-edit",
  "ba-scene-graph",
+ "ba-snow-gpu",
  "ba-spec",
  "ba-supervisor",
  "ba-test-support",

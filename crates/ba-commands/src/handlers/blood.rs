@@ -38,6 +38,22 @@ pub struct BloodSceneState {
     pub overlay: ba_ffi::EngineOverlay,
 }
 
+/// Flush pending background `.bsnow` writers and persist disk-backed `.bsnow`
+/// and `BFLUID01` overlay sources into the active scene's binary
+/// `baku_sim_sources` (`BASIMSRC`) ID property.
+pub fn persist_sim_sources(
+    engine: &mut NativeEngine,
+    state: &mut crate::SessionState,
+) -> Result<bool, String> {
+    let Some(bs) = state.blood_scene.as_mut() else {
+        return Ok(false);
+    };
+    if !bs.overlay.has_snow() && !bs.overlay.has_liquids() {
+        return Ok(false);
+    }
+    ba_ffi::engine_persist_sim_sources(engine, &mut bs.overlay)
+}
+
 pub struct BloodRenderer {
     store: SceneStore,
     live: Option<LiveRenderer>,

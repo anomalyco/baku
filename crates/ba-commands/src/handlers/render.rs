@@ -4308,17 +4308,19 @@ fn handle_frame_inner(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
         out.parent().unwrap_or(Path::new(".")),
         ".baku-render",
     ));
+    let color_depth = rna_str(ctx.engine, "scene.render.image_settings.color_depth")
+        .unwrap_or_else(|| "8".into());
     #[cfg(feature = "farm")]
     let local_fluid = super::source::local(ctx.engine, params)?;
     #[cfg(feature = "farm")]
     let fluid = local_fluid
         .as_ref()
-        .filter(|_| format != "PNG" || engine.is_some_and(|e| e != "CYCLES"))
+        .filter(|_| {
+            format != "PNG" || color_depth == "16" || engine.is_some_and(|e| e != "CYCLES")
+        })
         .map(|f| f.bind(ctx.engine, frame))
         .transpose()
         .map_err(super::source::error)?;
-    let color_depth = rna_str(ctx.engine, "scene.render.image_settings.color_depth")
-        .unwrap_or_else(|| "8".into());
     let want_cam_sidecar = format == "PNG"
         && !out.starts_with(&ctx.state.scratch_dir)
         && !ba_core::cam_sidecar::is_internal_staging_file(&out);
@@ -7702,16 +7704,12 @@ fn apply_sequence_engine_override(
 
 #[cfg(feature = "farm")]
 fn persist_live_sim_sources(ctx: &mut CommandContext<'_>) -> Result<(), CommandError> {
-    if let Some(bs) = ctx.state.blood_scene.as_mut()
-        && (bs.overlay.has_snow() || bs.overlay.has_liquids())
-    {
-        ba_ffi::engine_persist_sim_sources(ctx.engine, &mut bs.overlay).map_err(|err| {
-            CommandError::new(
-                ErrorCode::InternalError,
-                format!("Could not persist Blood simulation sources: {err}"),
-            )
-        })?;
-    }
+    super::blood::persist_sim_sources(ctx.engine, ctx.state).map_err(|err| {
+        CommandError::new(
+            ErrorCode::InternalError,
+            format!("Could not persist Blood simulation sources: {err}"),
+        )
+    })?;
     Ok(())
 }
 

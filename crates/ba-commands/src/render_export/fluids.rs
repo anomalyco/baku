@@ -1565,6 +1565,29 @@ impl Local {
                 .with_context(|| format!("fluid proxy {}: {}", source.name, loc.path.display()))?;
             tracks.push((source, loc, seq));
         }
+        Self::with_sim_inputs(tracks, snow_inputs, liq01_inputs, base).map(Some)
+    }
+
+    /// Discover only persisted `BASIMSRC` (`.bsnow` / `BFLUID01`) and
+    /// `baku_snow_*` proxy sources, without scanning legacy `baku_fluid_*`
+    /// edit-project tracks.
+    pub fn discover_sim_only(engine: &NativeEngine) -> Result<Option<Self>> {
+        let (snow_inputs, liq01_inputs) =
+            discover_sim_sources(engine).map_err(anyhow::Error::msg)?;
+        if snow_inputs.is_empty() && liq01_inputs.is_empty() {
+            return Ok(None);
+        }
+        let file = PathBuf::from(engine.file_path());
+        let base = file.parent().unwrap_or(Path::new(""));
+        Self::with_sim_inputs(Vec::new(), snow_inputs, liq01_inputs, base).map(Some)
+    }
+
+    fn with_sim_inputs(
+        tracks: Vec<(Source, Location, Option<Sequence>)>,
+        snow_inputs: Vec<SnowSource>,
+        liq01_inputs: Vec<Liquid01Source>,
+        base: &Path,
+    ) -> Result<Self> {
         let mut snow = Vec::with_capacity(snow_inputs.len());
         for src in snow_inputs {
             let path = resolve_sim_path(&src.raw, base)
@@ -1577,11 +1600,11 @@ impl Local {
                 .with_context(|| format!("resolve liquid01 cache {}", src.raw))?;
             liquid01.push((src, path));
         }
-        Ok(Some(Self {
+        Ok(Self {
             tracks,
             snow,
             liquid01,
-        }))
+        })
     }
 
     /// Pure-binary SHA-256 digest of every track's sealed on-disk manifest.

@@ -48,6 +48,7 @@ ba-commands = { path = "../ba-commands", features = ["test-hooks"] }
 ba-cloth-gpu = { path = "../ba-cloth-gpu" }
 ba-edit = { path = "../ba-edit" }
 ba-fluid-gpu = { path = "../ba-fluid-gpu", features = ["test-hooks"] }
+ba-snow-gpu = { path = "../ba-snow-gpu" }
 ba-test-support = { path = "../ba-test-support" }
 ba-mcp = { path = "../ba-mcp" }
 ba-imaging = { path = "../ba-imaging" }

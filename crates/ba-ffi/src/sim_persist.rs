@@ -296,6 +296,16 @@ pub fn engine_persist_sim_sources(
     persist_sim_sources_inner(engine, overlay).map_err(|e| format!("{e:#}"))
 }
 
+fn persisted_cache_dir(dir: &Path) -> String {
+    if dir.is_absolute() {
+        return dir.to_string_lossy().into_owned();
+    }
+    match std::env::current_dir() {
+        Ok(cwd) => cwd.join(dir).to_string_lossy().into_owned(),
+        Err(_) => dir.to_string_lossy().into_owned(),
+    }
+}
+
 fn persist_sim_sources_inner(
     engine: &mut NativeEngine,
     overlay: &mut EngineOverlay,
@@ -333,7 +343,7 @@ fn persist_sim_sources_inner(
         changed |= c1 || c2 || c3;
         out.snow.push(PersistedSnowSource {
             index: u32::try_from(i).context("snow source index overflow")?,
-            cache_dir: dir.to_string_lossy().into_owned(),
+            cache_dir: persisted_cache_dir(&dir),
             fps,
             last_frame,
             show_powder_mesh: look.show_powder_mesh,
@@ -364,7 +374,7 @@ fn persist_sim_sources_inner(
         changed |= c1 || c2 || c3;
         out.liquids.push(PersistedLiquidSource {
             index: u32::try_from(i).context("liquid source index overflow")?,
-            cache_dir: dir.to_string_lossy().into_owned(),
+            cache_dir: persisted_cache_dir(&dir),
             fps,
             body_material,
             spray_material,

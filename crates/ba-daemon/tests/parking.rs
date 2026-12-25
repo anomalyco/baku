@@ -1235,3 +1235,172 @@ fn upgrade_only_parks_clean_idle_matching_generation() {
         1.25
     );
 }
+
+fn make_snow_quad_frame(frame: u32, x_min: f32, x_max: f32, z: f32) -> ba_snow_gpu::SnowFrame {
+    ba_snow_gpu::SnowFrame {
+        frame,
+        mesh: ba_snow_gpu::SnowMesh {
+            positions: vec![
+                [x_min, -4.0, z],
+                [x_max, -4.0, z],
+                [x_max, 4.0, z],
+                [x_min, 4.0, z],
+            ],
+            normals: vec![[0.0, 0.0, 1.0]; 4],
+            indices: vec![0, 1, 2, 0, 2, 3],
+            surface: vec![[0.2, 0.0, 0.05, 1.0]; 4],
+            velocities: vec![[0.0, 0.0, 0.0]; 4],
+            stain: vec![[0.0, 0.0, 0.0, 0.0]; 4],
+            glaze: vec![0.0; 4],
+        },
+        air: Vec::new(),
+    }
+}
+
+fn mean_luma(path: &Path) -> f64 {
+    let img = image::open(path)
+        .unwrap_or_else(|e| panic!("open {}: {e}", path.display()))
+        .to_rgba8();
+    let sum: f64 = img
+        .pixels()
+        .map(|p| 0.2126 * f64::from(p[0]) + 0.7152 * f64::from(p[1]) + 0.0722 * f64::from(p[2]))
+        .sum();
+    sum / f64::from(img.width() * img.height())
+}
+
+#[test]
+fn idle_park_and_resume_preserves_bsnow_for_render() {
+    use ba_core::dom::{Kind, NativeEngine, ResetSpec};
+    use ba_ffi::sim_persist::{
+        PersistedSimSources, PersistedSnowSource, write_persisted_sim_sources,
+    };
+
+    let tmp = Tmp::new("bsnow-park");
+    let root = tmp.0.canonicalize().unwrap();
+    let cache_dir = root.join("snow_cache");
+    std::fs::create_dir_all(&cache_dir).unwrap();
+
+    // Frame 0 covers the whole camera view; frame 1 covers only the left half.
+    ba_snow_gpu::cache::write_frame(&cache_dir, &make_snow_quad_frame(0, -4.0, 4.0, 0.0)).unwrap();
+    ba_snow_gpu::cache::write_frame(&cache_dir, &make_snow_quad_frame(1, -4.0, -0.2, 0.0)).unwrap();
+    let f0_raw = std::fs::read(cache_dir.join(ba_snow_gpu::cache::frame_name(0))).unwrap();
+    assert_eq!(&f0_raw[..8], &ba_snow_gpu::cache::MAGIC_V2);
+
+    let bytes = ResetSpec {
+        width: 64,
+        height: 64,
+        samples: 4,
+        fps: 24,
+        factory: true,
+    }
+    .encode()
+    .unwrap();
+    let mut eng = NativeEngine::from_bytes(&bytes).unwrap();
+    eng.rna_set_str("scene.render.engine", "CYCLES").unwrap();
+    if let Ok(cube) = eng.find(Kind::Object, "Cube") {
+        eng.remove(cube).unwrap();
+    }
+    let cam = eng.find(Kind::Object, "Camera").unwrap();
+    eng.set_vec(cam, "location", &[0.0, 0.0, 5.0]).unwrap();
+    eng.set_vec(cam, "rotation_euler", &[0.0, 0.0, 0.0]).unwrap();
+    let light = eng.find(Kind::Object, "Light").unwrap();
+    eng.set_vec(light, "location", &[0.0, 0.0, 4.0]).unwrap();
+    if let Ok(Some(light_data)) = eng.ptr(light, "data") {
+        eng.set_json(light_data, "energy", json!(3000.0)).unwrap();
+    }
+    let snow_mat = eng.create(Kind::Material, "Snow.Look").unwrap();
+    let _ = eng.set_bool(snow_mat, "use_fake_user", true);
+    eng.flush_deferred().unwrap();
+
+    let bare_blend = root.join("bare.blend");
+    eng.file_save_exact(&bare_blend).unwrap();
+
+    write_persisted_sim_sources(
+        &mut eng,
+        &PersistedSimSources {
+            snow: vec![PersistedSnowSource {
+                index: 0,
+                cache_dir: cache_dir.to_string_lossy().into_owned(),
+                fps: 24.0,
+                last_frame: 1,
+                show_powder_mesh: false,
+                mist_density: 0.0,
+                mist_cell: 0.1,
+                snow_material: "Snow.Look".into(),
+                flake_material: String::new(),
+                powder_material: String::new(),
+            }],
+            liquids: vec![],
+        },
+    )
+    .unwrap();
+    assert!(eng.find(Kind::Object, "Snow.0.Surface").is_err());
+    let snow_blend = root.join("snow.blend");
+    eng.file_save_exact(&snow_blend).unwrap();
+    drop(eng);
+
+    let manager = manager_with(&root, false, 1, IDLE, 4 * GIB);
+    let _cleanup = Cleanup(manager.clone());
+    let name = NAMES[0];
+
+    let client = open(&manager, name);
+    let pid_before = client.ping().unwrap()["pid"].as_u64().unwrap();
+    call(&client, "session.open", json!({"path": snow_blend}));
+    // Save via session.save before parking to verify BASIMSRC survives both
+    // session.save and the subsequent idle-park checkpoint.
+    let saved_blend = root.join("snow_saved.blend");
+    call(&client, "session.save", json!({"path": saved_blend}));
+
+    wait_until_parked(&manager, name);
+
+    let resumed = open(&manager, name);
+    let pid_after = resumed.ping().unwrap()["pid"].as_u64().unwrap();
+    assert_ne!(pid_after, pid_before, "session must resume in a fresh daemon");
+
+    let f0_png = root.join("f0.png");
+    let f1_png = root.join("f1.png");
+    let bare_png = root.join("bare.png");
+    for (frame, out) in [(0, &f0_png), (1, &f1_png)] {
+        call(
+            &resumed,
+            "render.frame",
+            json!({
+                "frame": frame,
+                "engine": "CYCLES",
+                "samples": 4,
+                "width": 64,
+                "height": 64,
+                "attach": "none",
+                "path": out.display().to_string(),
+            }),
+        );
+        assert!(out.is_file(), "missing rendered frame {}", out.display());
+    }
+
+    call(&resumed, "session.open", json!({"path": bare_blend}));
+    call(
+        &resumed,
+        "render.frame",
+        json!({
+            "frame": 0,
+            "engine": "CYCLES",
+            "samples": 4,
+            "width": 64,
+            "height": 64,
+            "attach": "none",
+            "path": bare_png.display().to_string(),
+        }),
+    );
+
+    let luma_bare = mean_luma(&bare_png);
+    let luma_f0 = mean_luma(&f0_png);
+    let luma_f1 = mean_luma(&f1_png);
+    assert!(
+        luma_f0 > luma_bare + 20.0,
+        "resumed frame 0 rendered bare ground: f0={luma_f0:.2}, bare={luma_bare:.2}"
+    );
+    assert!(
+        luma_f1 > luma_bare + 5.0 && luma_f0 > luma_f1 + 5.0,
+        "resumed frame 1 must bind distinct half-covered snow: f0={luma_f0:.2}, f1={luma_f1:.2}, bare={luma_bare:.2}"
+    );
+}

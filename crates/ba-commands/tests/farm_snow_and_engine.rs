@@ -482,3 +482,292 @@ fn eevee_scene_accepted_by_farm_preflight_with_engine_cycles_override() {
     .unwrap_err();
     assert!(bad.message.contains("Unsupported render engine"), "{}", bad.message);
 }
+
+fn attach_disk_backed_snow_overlay(
+    engine: &mut NativeEngine,
+    cache_root: &Path,
+) -> ba_ffi::EngineOverlay {
+    use ba_ffi::{
+        BA_SNOW_SOLID_PLANE, BaSnowConfig, BaSnowCover, BaSnowLook, BaSnowMaterial, BaSnowSolid,
+        BaStatus, EngineOverlay, ba_scene_export_bsg1, ba_scene_find_object, ba_scene_frame,
+        ba_scene_snow, ba_snow_material, with_engine_scene_overlay,
+    };
+    use std::ffi::CString;
+
+    let verts: [f32; 12] = [
+        -1.0, -1.0, 0.0, 1.0, -1.0, 0.0, 1.0, 1.0, 0.0, -1.0, 1.0, 0.0,
+    ];
+    engine
+        .mesh_upload("Ground", &verts, &[0, 1, 2, 0, 2, 3], &[3, 3], true)
+        .unwrap();
+    engine.flush_deferred().unwrap();
+
+    let mut overlay = EngineOverlay::default();
+    let cache_c = CString::new(cache_root.to_str().unwrap()).unwrap();
+    let ground_c = CString::new("Ground").unwrap();
+    let tmp_bsg = tempfile::tempdir().unwrap();
+    let desc_c = CString::new(tmp_bsg.path().join("f0.bsg1").to_str().unwrap()).unwrap();
+    let arena_c = CString::new(tmp_bsg.path().join("f0.arena").to_str().unwrap()).unwrap();
+
+    let ((), _) = with_engine_scene_overlay(engine, &mut overlay, |scene| {
+        let mut ground_id = 0u32;
+        assert_eq!(
+            unsafe { ba_scene_find_object(scene, ground_c.as_ptr(), &mut ground_id) },
+            BaStatus::Ok,
+            "{}",
+            ba_ffi::last_error_string()
+        );
+        let cfg = BaSnowConfig {
+            cell: 0.08,
+            fps: 24.0,
+            min: [-0.4, -0.4, -0.1],
+            max: [0.4, 0.4, 0.4],
+            gravity: [0.0, 0.0, -9.81],
+            substeps: 1,
+            courant: 0.45,
+            rest_speed: 0.03,
+            rest_frames: 5,
+            measure_contact: 0,
+            last_frame: 1,
+        };
+        let mut packed = BaSnowMaterial::default();
+        assert_eq!(
+            unsafe { ba_snow_material(c"packed".as_ptr(), &mut packed) },
+            BaStatus::Ok,
+            "{}",
+            ba_ffi::last_error_string()
+        );
+        let mats = [packed];
+        let solids = [BaSnowSolid {
+            kind: BA_SNOW_SOLID_PLANE,
+            p0: [0.0, 0.0, 0.0],
+            p1: [0.0, 0.0, 1.0],
+            friction: 0.6,
+            adhesion: 300.0,
+            ..Default::default()
+        }];
+        let cover = BaSnowCover {
+            depth_m: 0.08,
+            min: [-0.3, -0.3],
+            max: [0.3, 0.3],
+            first_receiver: 0,
+            receiver_count: 1,
+            ..Default::default()
+        };
+        let receivers = [ground_id];
+        let look = BaSnowLook::default();
+        let mut out = 0u32;
+        assert_eq!(
+            unsafe {
+                ba_scene_snow(
+                    scene,
+                    &cfg,
+                    mats.as_ptr(),
+                    mats.len(),
+                    solids.as_ptr(),
+                    solids.len(),
+                    &cover,
+                    1,
+                    receivers.as_ptr(),
+                    receivers.len(),
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    &look,
+                    cache_c.as_ptr(),
+                    &mut out,
+                )
+            },
+            BaStatus::Ok,
+            "{}",
+            ba_ffi::last_error_string()
+        );
+        assert_eq!(out, 0);
+        // Sample frame 0 so the background .bsnow writer is engaged before save/park.
+        assert_eq!(ba_scene_frame(scene, 0), BaStatus::Ok);
+        assert_eq!(
+            unsafe {
+                ba_scene_export_bsg1(scene, desc_c.as_ptr(), arena_c.as_ptr(), 16, 16, 1)
+            },
+            BaStatus::Ok,
+            "{}",
+            ba_ffi::last_error_string()
+        );
+    });
+    assert!(overlay.has_snow());
+    overlay
+}
+
+fn assert_reopened_binds_animated_bsnow002(reopened: &mut NativeEngine, expected_root: &Path) {
+    use ba_commands::render_export::fluids::Local;
+    use ba_ffi::sim_persist::read_persisted_sim_sources;
+
+    let persisted = read_persisted_sim_sources(reopened)
+        .unwrap()
+        .expect("reopened .blend must carry BASIMSRC (baku_sim_sources)");
+    assert_eq!(persisted.snow.len(), 1);
+    let src = &persisted.snow[0];
+    let key_dir = Path::new(&src.cache_dir);
+    assert!(key_dir.is_absolute(), "cache_dir must be absolute: {key_dir:?}");
+    assert!(
+        key_dir.starts_with(expected_root),
+        "cache_dir {key_dir:?} should live under {expected_root:?}"
+    );
+    // Background writer for frame 0 must have been flushed before the .blend was written.
+    let flushed_f0 = fs::read(key_dir.join(cache::frame_name(0)))
+        .expect("frame 0 .bsnow must be flushed to disk on save/park");
+    assert_eq!(&flushed_f0[..8], &cache::MAGIC_V2);
+
+    // Referenced snow materials must survive save (including unused-datablock stripping).
+    assert!(
+        reopened.find(Kind::Material, &src.snow_material).is_ok(),
+        "missing snow material '{}'",
+        src.snow_material
+    );
+    assert!(
+        reopened.find(Kind::Material, &src.flake_material).is_ok(),
+        "missing flake material '{}'",
+        src.flake_material
+    );
+
+    // Replace cache frames 0 and 1 with deterministic chunked BSNOW002 geometry
+    // and verify exact animated vertex binding on the reopened engine.
+    let f0 = make_hillside_frame(0, true);
+    let f1 = make_hillside_frame(1, true);
+    cache::write_frame(key_dir, &f0).unwrap();
+    cache::write_frame(key_dir, &f1).unwrap();
+    assert!(key_dir.join(cache::CHUNK_DIR).is_dir());
+
+    let baseline = reopened.exact_save().to_vec();
+    let local = Local::discover_sim_only(reopened)
+        .unwrap()
+        .expect("Local::discover_sim_only must find persisted BASIMSRC");
+    let mut heights = Vec::new();
+    for frame in [0i32, 1i32] {
+        let decoded = cache::read_frame(key_dir, frame as u32).unwrap();
+        let bound = local.bind(reopened, frame).unwrap();
+        let obj = reopened
+            .find(Kind::Object, "Snow.0.Surface")
+            .expect("Snow.0.Surface must be bound");
+        let mesh = reopened.ptr(obj, "data").unwrap().unwrap();
+        let geo = reopened.mesh_geometry(mesh).unwrap();
+        assert_eq!(
+            geo.positions.len(),
+            decoded.mesh.positions.len(),
+            "frame {frame} vertex count mismatch"
+        );
+        assert!(
+            geo.positions == decoded.mesh.positions,
+            "frame {frame} snow positions must match decoded BSNOW002 exactly"
+        );
+        heights.push(max_z(reopened, "Snow.0.Surface"));
+        let slots = reopened.material_slots(obj).unwrap();
+        assert_eq!(slots.len(), 1);
+        assert!(slots[0].is_some(), "frame {frame} snow material must be assigned");
+        bound.finish(reopened).unwrap();
+    }
+    assert!((heights[0] - 1.0).abs() < 1e-3, "frame 0 height: {heights:?}");
+    assert!((heights[1] - 1.25).abs() < 1e-3, "frame 1 height: {heights:?}");
+    assert_eq!(reopened.exact_save(), baseline.as_slice());
+}
+
+#[test]
+fn session_save_persists_bsnow002_and_reopen_binds_animated_frames() {
+    use ba_commands::HandlerRegistry;
+    use ba_commands::handlers::blood::BloodSceneState;
+    use ba_ffi::sim_persist::read_persisted_sim_sources;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let cache_root = root.join("snow_cache");
+    fs::create_dir_all(&cache_root).unwrap();
+
+    let mut engine = factory_engine("CYCLES");
+    let overlay = attach_disk_backed_snow_overlay(&mut engine, &cache_root);
+    assert!(
+        read_persisted_sim_sources(&engine).unwrap().is_none(),
+        "precondition: BASIMSRC is not yet embedded before session.save"
+    );
+
+    let mut state = SessionState::new("save-bsnow");
+    state.blood_scene = Some(BloodSceneState { overlay });
+    let mut cfg = ba_protocol::BaConfig::default();
+    let specs = ba_spec::SpecRegistry::load_all();
+    let handlers = HandlerRegistry::new();
+
+    let saved_path = root.join("shot.blend");
+    handlers
+        .dispatch(
+            "session.save",
+            &json!({"path": saved_path.to_str().unwrap()}),
+            &mut engine,
+            &mut state,
+            &mut cfg,
+            &specs,
+        )
+        .expect("session.save must succeed");
+
+    let copy_path = root.join("sub").join("copy.blend");
+    handlers
+        .dispatch(
+            "session.save",
+            &json!({"path": copy_path.to_str().unwrap(), "copy": true}),
+            &mut engine,
+            &mut state,
+            &mut cfg,
+            &specs,
+        )
+        .expect("session.save copy must succeed");
+
+    let mut reopened = NativeEngine::init_default(false).unwrap();
+    reopened.file_open(&saved_path).unwrap();
+    assert_reopened_binds_animated_bsnow002(&mut reopened, &cache_root);
+
+    let mut reopened_copy = NativeEngine::init_default(false).unwrap();
+    reopened_copy.file_open(&copy_path).unwrap();
+    assert!(
+        read_persisted_sim_sources(&reopened_copy)
+            .unwrap()
+            .is_some(),
+        "session.save copy must also carry BASIMSRC"
+    );
+}
+
+#[test]
+fn checkpoint_save_and_restore_persists_bsnow002_on_unsaved_session() {
+    use ba_commands::handlers::blood::BloodSceneState;
+    use ba_ffi::sim_persist::read_persisted_sim_sources;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let cache_root = root.join("snow_cache");
+    let park_dir = root.join("park");
+    fs::create_dir_all(&cache_root).unwrap();
+    fs::create_dir_all(&park_dir).unwrap();
+
+    let mut engine = factory_engine("CYCLES");
+    assert!(engine.file_path().is_empty());
+    let overlay = attach_disk_backed_snow_overlay(&mut engine, &cache_root);
+    assert!(
+        read_persisted_sim_sources(&engine).unwrap().is_none(),
+        "precondition: BASIMSRC is not yet embedded before checkpoint::save"
+    );
+
+    let mut state = SessionState::new("park-bsnow");
+    state.blood_scene = Some(BloodSceneState { overlay });
+    let meta = ba_commands::checkpoint::save(&park_dir, &mut engine, &mut state)
+        .expect("checkpoint::save must flush and embed BASIMSRC");
+    // Drop the parked session so its scratch-dir flock is released before waking.
+    drop(state);
+    drop(engine);
+
+    let mut restored = NativeEngine::init_default(false).unwrap();
+    let mut restored_state = SessionState::new("park-bsnow");
+    ba_commands::checkpoint::restore(&park_dir, &meta, &mut restored, &mut restored_state)
+        .expect("checkpoint::restore must verify digest and load BASIMSRC");
+    assert!(restored_state.blood_scene.is_none());
+    assert!(restored.file_path().is_empty());
+    assert_reopened_binds_animated_bsnow002(&mut restored, &cache_root);
+}

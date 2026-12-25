@@ -37,6 +37,16 @@ pub(super) fn handle_save(
             format!("file already exists: {}", dest.display()),
         ));
     }
+    // Flush pending background .bsnow writers and embed disk-backed .bsnow and
+    // BFLUID01 source metadata (BASIMSRC) plus fake-user materials before
+    // encoding the .blend stream (including copy and relative_remap saves).
+    crate::handlers::blood::persist_sim_sources(ctx.engine, ctx.state).map_err(|err| {
+        CommandError::new(
+            ba_protocol::ErrorCode::InternalError,
+            format!("failed to persist simulation sources before save: {err}"),
+        )
+    })?;
+
     // Blender's pre-save hooks (wm_file_write): synthesize override diff operations
     // and autopack external files when D.use_autopack (G_FILE_AUTOPACK) is enabled.
     let _ = ctx.engine.synthesize_override_operations().map_err(shim)?;

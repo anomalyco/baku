@@ -53,7 +53,11 @@ struct Identity {
 /// verify. Everything that can refuse the park is checked before a file is written, and a park
 /// that fails later takes back what it wrote: no manifest is returned and `dir` is left as it
 /// was, for the caller to pin the session and report the reason.
-pub fn save(dir: &Path, engine: &NativeEngine, state: &mut SessionState) -> Result<Value, String> {
+pub fn save(
+    dir: &Path,
+    engine: &mut NativeEngine,
+    state: &mut SessionState,
+) -> Result<Value, String> {
     let mut staged = Staged {
         tmp: dir.join(format!(".{SCENE_FILE}.{}.tmp", std::process::id())),
         scene: None,
@@ -107,7 +111,7 @@ impl Staged {
 fn save_into(
     staged: &mut Staged,
     dir: &Path,
-    engine: &NativeEngine,
+    engine: &mut NativeEngine,
     state: &mut SessionState,
 ) -> Result<Value, String> {
     if !dir.is_dir() {
@@ -129,11 +133,6 @@ fn save_into(
     if let Some(why) = super::snapshot::undigestible(engine.document()) {
         return Err(format!("checkpoint: {why}"));
     }
-    let identity = read_identity(engine)?;
-    // The semantic digest complements the supervisor's file checksums. It is of the stream
-    // the scene file is written from.
-    let digest = digest_of(engine.document().as_bytes(), &identity.cameras)
-        .map_err(|e| format!("checkpoint: could not digest the scene: {e}"))?;
     // The scratch dir this process owns dies at exit: a snapshot whose blob is not in the
     // checkpoint would be lost, so a park must not commit that checkpoint.
     let missing: Vec<&str> = state
@@ -149,6 +148,16 @@ fn save_into(
     if !missing.is_empty() {
         return Err(missing_blobs(&missing));
     }
+    // Flush pending background .bsnow writers and embed disk-backed .bsnow and
+    // BFLUID01 source metadata (BASIMSRC) plus fake-user materials before
+    // reading identity, digesting, and writing scene.blend.
+    crate::handlers::blood::persist_sim_sources(engine, state)
+        .map_err(|e| format!("checkpoint: could not persist simulation sources: {e}"))?;
+    let identity = read_identity(engine)?;
+    // The semantic digest complements the supervisor's file checksums. It is of the stream
+    // the scene file is written from.
+    let digest = digest_of(engine.document().as_bytes(), &identity.cameras)
+        .map_err(|e| format!("checkpoint: could not digest the scene: {e}"))?;
 
     let started = Instant::now();
     let tmp = staged.tmp.as_path();
@@ -699,7 +708,7 @@ mod tests {
         h.engine.frame_set(7).unwrap();
         h.state.dirty = true;
         std::fs::create_dir_all(park).unwrap();
-        save(park, &h.engine, &mut h.state).expect("park")
+        save(park, &mut h.engine, &mut h.state).expect("park")
     }
 
     #[test]
@@ -794,7 +803,7 @@ mod tests {
         h.engine.frame_set(3).unwrap();
         let park = h.dir.path().join("epoch");
         std::fs::create_dir_all(&park).unwrap();
-        let meta = save(&park, &h.engine, &mut h.state).expect("park");
+        let meta = save(&park, &mut h.engine, &mut h.state).expect("park");
         assert_eq!(meta["file"], "");
         assert_eq!(meta["dirty"], false);
         assert_eq!(meta["snapshots"]["snapshots"], json!([]));
@@ -814,14 +823,14 @@ mod tests {
     fn a_park_commits_nothing_it_cannot_keep() {
         let mut h = Harness::factory();
         let missing = h.dir.path().join("no-such-epoch");
-        let error = save(&missing, &h.engine, &mut h.state).unwrap_err();
+        let error = save(&missing, &mut h.engine, &mut h.state).unwrap_err();
         assert!(error.contains("does not exist"), "{error}");
 
         let park = h.dir.path().join("epoch");
         std::fs::create_dir_all(&park).unwrap();
         h.ok("snapshot.save", json!({"name": "gone"}));
         std::fs::remove_file(&h.state.snapshots["gone"].path).unwrap();
-        let error = save(&park, &h.engine, &mut h.state).unwrap_err();
+        let error = save(&park, &mut h.engine, &mut h.state).unwrap_err();
         assert!(
             error.contains("snapshot blob(s) are missing (gone)"),
             "{error}"
@@ -834,8 +843,8 @@ mod tests {
         assert!(left.is_empty(), "no scene and no staging file: {left:?}");
 
         h.ok("snapshot.save", json!({"name": "gone"}));
-        save(&park, &h.engine, &mut h.state).expect("park");
-        let error = save(&park, &h.engine, &mut h.state).unwrap_err();
+        save(&park, &mut h.engine, &mut h.state).expect("park");
+        let error = save(&park, &mut h.engine, &mut h.state).unwrap_err();
         assert!(error.contains("never overwrites"), "{error}");
     }
 
@@ -854,7 +863,7 @@ mod tests {
         h.ok("snapshot.save", json!({"name": "kept"}));
         h.ok("snapshot.save", json!({"name": "gone"}));
         std::fs::remove_file(&h.state.snapshots["gone"].path).unwrap();
-        let error = save(&park, &h.engine, &mut h.state).unwrap_err();
+        let error = save(&park, &mut h.engine, &mut h.state).unwrap_err();
         assert!(
             error.contains("snapshot blob(s) are missing (gone)"),
             "{error}"
@@ -867,12 +876,12 @@ mod tests {
             &mut h.engine,
             NativeEngine::from_bytes(&super::super::snapshot::old_format_blend(8, true)).unwrap(),
         );
-        let error = save(&park, &h.engine, &mut h.state).unwrap_err();
+        let error = save(&park, &mut h.engine, &mut h.state).unwrap_err();
         assert!(error.contains("64-bit big-endian"), "{error}");
         assert!(entries(&park).is_empty(), "{:?}", entries(&park));
 
         h.engine = scene;
-        save(&park, &h.engine, &mut h.state).expect("park");
+        save(&park, &mut h.engine, &mut h.state).expect("park");
         assert!(park.join("scene.blend").is_file());
     }
 

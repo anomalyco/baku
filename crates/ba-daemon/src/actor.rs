@@ -974,7 +974,7 @@ pub(crate) fn run(
                     }
                     let _ = actor.engine.flush_deferred_eval();
                     let mut meta =
-                        ba_commands::checkpoint::save(dir, &actor.engine, &mut actor.state)?;
+                        ba_commands::checkpoint::save(dir, &mut actor.engine, &mut actor.state)?;
                     // Only this clean checkpoint may cross builds, and
                     // only to the exact requested target. Ordinary parked
                     // scenes remain pinned to their writer.
