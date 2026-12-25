@@ -36,8 +36,8 @@ const STEPS: usize = 4;
 const SPREAD: f64 = 30.;
 /// Steps on every other level. They are left the waves that the level above it
 /// cannot see.
-const EASES: usize = 2;
-const WAVES: f64 = 6.;
+const EASES: usize = 3;
+const WAVES: f64 = 16.;
 const NONE: u32 = u32::MAX;
 
 /// Smallest turn between two frames.

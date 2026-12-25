@@ -278,7 +278,7 @@ impl Core {
 const RATE: f32 = 960.;
 /// Share of the pull that a substep takes over from the last one. All of it would
 /// make the cloth ring: what is wrong in it has to fade.
-const KEEP: f32 = 0.7;
+const KEEP: f32 = 0.5;
 
 /// Substeps for a frame of `seconds` in which nothing moves further than `way`:
 /// more than usual only where things would pass more than an edge in one step.
