@@ -5,7 +5,7 @@
 use std::process::Command;
 
 fn ba(args: &[&str]) -> String {
-    let out = Command::new(env!("CARGO_BIN_EXE_ba"))
+    let out = Command::new(ba_bin())
         .args(args)
         .env_remove("BAKU_SESSION")
         .output()
@@ -55,4 +55,13 @@ fn help_names_no_timeout_variable_but_the_script_budget() {
             );
         }
     }
+}
+
+#[allow(dead_code)]
+fn ba_bin() -> std::path::PathBuf {
+    std::env::var_os("BAKU_TEST_BA_BIN")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("BAKU_BIN").filter(|v| !v.is_empty()))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_BIN_EXE_ba")))
 }

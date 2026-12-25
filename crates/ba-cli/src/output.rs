@@ -33,7 +33,7 @@ pub fn print_text(text: &str) {
     }
 }
 
-fn print_stderr_value(value: &Value, pretty: bool) {
+pub(crate) fn print_stderr_value(value: &Value, pretty: bool) {
     let stderr = std::io::stderr();
     let mut lock = stderr.lock();
     write_value(&mut lock, value, pretty);

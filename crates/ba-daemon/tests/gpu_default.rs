@@ -46,7 +46,7 @@ fn manager(root: &Path) -> SessionManager {
     // Fake only the session GPU probe. Letting Cycles enumerate the real compute
     // backends here can open a GPU or append an unrelated fallback reason on CPU-only hosts.
     manager.set_daemon_launcher(
-        DaemonLauncher::new(env!("CARGO_BIN_EXE_ba-daemon")).env("BAKU_CYCLES_DEVICE", "CPU"),
+        DaemonLauncher::new(daemon_bin()).env("BAKU_CYCLES_DEVICE", "CPU"),
     );
     manager
 }
@@ -165,4 +165,13 @@ fn gpu_is_on_by_default_when_a_device_exists_and_says_why_not() {
     init_refused(&m, "config-off");
     m.stop("config-off").unwrap();
     drop(tmp);
+}
+
+#[allow(dead_code)]
+fn daemon_bin() -> std::path::PathBuf {
+    std::env::var_os("BAKU_TEST_DAEMON_BIN")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("BAKU_DAEMON_BIN").filter(|v| !v.is_empty()))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_BIN_EXE_ba-daemon")))
 }

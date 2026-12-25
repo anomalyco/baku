@@ -1,0 +1,2207 @@
+namespace ba_daemon
+
+// Pure-Blood single-owner FIFO JobQueue (matching `crates/ba-daemon/src/jobs.rs`).
+//
+// Thread-safe across all connection threads and the main-thread actor via a
+// single mutex in `GSLOT_JOBS_HANDLE`. Compact queue metadata lives in
+// `meta_box`, full job records live in `records_kv` (keyed by `job_id`), and
+// per-job progress event backlogs (up to `JQ_MAX_EVENTS_PER_JOB = 2048`) live
+// in `events_kv` so status/list/submit stay fast even with large result blobs.
+//
+// Zero JSON: all wire blobs are packed little-endian binary or opaque bytes
+// produced/consumed by `crates/ba-daemon/src/engine_ops.rs`.
+
+pub const JOB_QUEUED: u8 = 0
+pub const JOB_RUNNING: u8 = 1
+pub const JOB_SUCCEEDED: u8 = 2
+pub const JOB_FAILED: u8 = 3
+pub const JOB_CANCELLED: u8 = 4
+
+const JQ_MAX_EVENTS_PER_JOB: u64 = 2048
+const JQ_MIN_RETAINED: u64 = 8
+const JQ_BJHB_VERSION: u32 = 1
+
+// IEEE-754 binary64 bit patterns for monotonic unsigned clamping of [0.0, max].
+const JQ_F64_ZERO_BITS: u64 = 0
+const JQ_F64_ONE_BITS: u64 = 4607182418800017408
+const JQ_F64_099_BITS: u64 = 4607092346807469998
+const JQ_F64_INF_BITS: u64 = 9218868437227405312
+
+// `job_cb` opcodes (matching `crates/ba-daemon/src/engine_ops.rs`).
+const JQ_CB_LIST: u32 = 1
+const JQ_CB_STATUS: u32 = 2
+const JQ_CB_WAIT: u32 = 3
+const JQ_CB_CANCEL: u32 = 4
+const JQ_CB_NOOP: u32 = 999999
+
+// Subscriber channel message tags.
+const JQ_SUB_TAG_EVENT: u32 = 1
+const JQ_SUB_TAG_DONE: u32 = 2
+
+pub struct JobToRun {
+    pub id: str,
+    pub cmd: str,
+    pub kind: u8,
+    pub params_blob: Vec<u8>,
+    pub req_id: str,
+    pub cancel_h: u64,
+}
+
+pub struct JobSubmitResult {
+    pub ok: bool,
+    pub job_id: str,
+    pub record_bin: Vec<u8>,
+    pub err_code: str,
+    pub err_msg: str,
+}
+
+pub struct JobCancelResult {
+    pub ok: bool,
+    pub was_running: bool,
+    pub record_bin: Vec<u8>,
+    pub err_code: str,
+    pub err_msg: str,
+}
+
+pub struct JobWaitSub {
+    pub sub_id: u64,
+    pub chan: u64,
+    pub initial_events: Vec<Vec<u8>>,
+    pub terminal: bool,
+    pub record_bin: Vec<u8>,
+    pub found: bool,
+}
+
+@derive(Copy)
+struct JqHandles {
+    mtx: u64,
+    cond: u64,
+    meta_box: u64,
+    records_kv: u64,
+    events_kv: u64,
+}
+
+struct JqOrderEntry {
+    id: str,
+    state: u8,
+    seq: u64,
+    cmd: str,
+}
+
+struct JqMeta {
+    cap: u64,
+    incarnation: str,
+    next_id: u64,
+    next_seq: u64,
+    next_sub_id: u64,
+    running_id: str,
+    order: Vec<JqOrderEntry>,
+    pending: Vec<str>,
+}
+
+@derive(Copy)
+struct JqSub {
+    sub_id: u64,
+    chan: u64,
+}
+
+struct JqRecord {
+    id: str,
+    seq: u64,
+    name: str,
+    cmd: str,
+    kind: u8,
+    state: u8,
+    req_id: str,
+    session_id: str,
+    progress_bits: u64,
+    frames_done: i32,
+    total_frames: i32,
+    last_frame: i32,
+    stage: str,
+    cancel_requested: bool,
+    created_ms: u64,
+    started_ms: u64,
+    finished_ms: u64,
+    cancel_h: u64,
+    next_ev_seq: u64,
+    raw_params: Vec<u8>,
+    raw_result: Vec<u8>,
+    raw_error: Vec<u8>,
+    subs: Vec<JqSub>,
+}
+
+struct JqEvent {
+    seq: u64,
+    frame: i32,
+    frames_done: i32,
+    total_frames: i32,
+    progress_bits: u64,
+    stage: str,
+    raw_blob: Vec<u8>,
+}
+
+struct JqCancelInner {
+    ok: bool,
+    was_queued: bool,
+    was_running: bool,
+    state: u8,
+    record_bin: Vec<u8>,
+    err_code: str,
+    err_msg: str,
+    err_hint: str,
+}
+
+priv fn jq_is_terminal(state: u8) -> bool {
+    state == JOB_SUCCEEDED || state == JOB_FAILED || state == JOB_CANCELLED
+}
+
+priv fn jq_is_terminal_stage(stage: str) -> bool {
+    stage == "succeeded" || stage == "failed" || stage == "cancelled"
+}
+
+priv fn jq_state_str(state: u8) -> str {
+    if state == JOB_QUEUED {
+        return "queued"
+    }
+    if state == JOB_RUNNING {
+        return "running"
+    }
+    if state == JOB_SUCCEEDED {
+        return "succeeded"
+    }
+    if state == JOB_FAILED {
+        return "failed"
+    }
+    if state == JOB_CANCELLED {
+        return "cancelled"
+    }
+    "failed"
+}
+
+priv fn jq_clamp_f64_bits(bits: u64, max_bits: u64) -> u64 {
+    if (bits >> 63u64) != 0u64 {
+        return JQ_F64_ZERO_BITS
+    }
+    if bits > JQ_F64_INF_BITS {
+        return JQ_F64_ZERO_BITS
+    }
+    if bits > max_bits {
+        return max_bits
+    }
+    bits
+}
+
+priv fn jq_now_ms() -> u64 needs { Os } {
+    Os.realtime_ns() / 1000000u64
+}
+
+priv fn jq_ascii_lower(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            std.text.push_byte(mut out, b + 32u8)
+        } else {
+            std.text.push_byte(mut out, b)
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+/// Match `ba_commands::handlers::jobs::normalize_state`.
+priv fn jq_normalize_state(raw: str) -> str {
+    let low = jq_ascii_lower(raw.trim())
+    if low == "done" || low == "complete" || low == "completed" || low == "ok" || low == "success" || low == "succeeded" {
+        return "succeeded"
+    }
+    if low == "error" || low == "errored" || low == "failed" || low == "failure" {
+        return "failed"
+    }
+    low
+}
+
+priv fn jq_is_ascii_alnum(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+/// Match `ba_supervisor::tasks::valid_job_id`.
+priv fn jq_valid_job_id(job_id: str) -> bool {
+    let n = job_id.len()
+    if n <= 4u64 {
+        return false
+    }
+    if job_id.byte(0u64) != 106u8 || job_id.byte(1u64) != 111u8 || job_id.byte(2u64) != 98u8 || job_id.byte(3u64) != 45u8 {
+        return false
+    }
+    let rest_len = n - 4u64
+    if rest_len == 0u64 || rest_len > 64u64 {
+        return false
+    }
+    let parts: u64 = 1u64
+    let part_len: u64 = 0u64
+    let i: u64 = 4u64
+    while i < n {
+        let b = job_id.byte(i)
+        if b == 45u8 {
+            if part_len == 0u64 || part_len > 32u64 {
+                return false
+            }
+            parts = parts + 1u64
+            if parts > 2u64 {
+                return false
+            }
+            part_len = 0u64
+        } else if jq_is_ascii_alnum(b) {
+            part_len = part_len + 1u64
+        } else {
+            return false
+        }
+        i = i + 1u64
+    }
+    part_len > 0u64 && part_len <= 32u64
+}
+
+priv fn jq_not_found_hint(job_id: str) -> str {
+    if jq_valid_job_id(job_id) {
+        "Call job.list to see this session's jobs; ids are unique to the daemon that issued them."
+    } else {
+        "A job id looks like job-3f9a1c2d5b7e-000003; job.list shows this session's ids."
+    }
+}
+
+priv fn jq_format_id(incarnation: str, num: u64) -> str {
+    let digits = ""
+    std.text.push_u64(mut digits, num)
+    let out = "job-${incarnation}-"
+    let dlen = digits.len()
+    let pad: u64 = if dlen < 6u64 { 6u64 - dlen } else { 0u64 }
+    let i: u64 = 0u64
+    while i < pad {
+        std.text.push_byte(mut out, 48u8)
+        i = i + 1u64
+    }
+    out.push(digits)
+    out
+}
+
+priv fn jq_parse_legacy_job_num(id: str) -> Option<u64> {
+    let n = id.len()
+    if n <= 4u64 {
+        return .None
+    }
+    if id.byte(0u64) != 106u8 || id.byte(1u64) != 111u8 || id.byte(2u64) != 98u8 || id.byte(3u64) != 45u8 {
+        return .None
+    }
+    let rest = std.text.with_capacity(n - 4u64)
+    let i: u64 = 4u64
+    while i < n {
+        let b = id.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        std.text.push_byte(mut rest, b)
+        i = i + 1u64
+    }
+    try {
+        let v = std.text.parse_u64(rest)?
+        Option.Some(v)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => Option.None,
+    }
+}
+
+priv fn jq_parse_u64(raw: str) -> Option<u64> {
+    let t = raw.trim()
+    if t.is_empty() {
+        return .None
+    }
+    try {
+        let v = std.text.parse_u64(t)?
+        Option.Some(v)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => Option.None,
+    }
+}
+
+priv fn jq_current_session_id() -> str needs { Os } {
+    if Os.global_get(GSLOT_CTX_BOX) != 0u64 {
+        let ctx = ctx_load()
+        let meta = ctx_get_meta(ctx)
+        if !meta.session_id.is_empty() {
+            return meta.session_id
+        }
+    }
+    if Os.global_get(GSLOT_OPTS_BOX) != 0u64 {
+        let opts = ctx_opts_load()
+        if !opts.session_id.is_empty() {
+            return opts.session_id
+        }
+    }
+    "default"
+}
+
+priv fn jq_encode_err_bsl(code: str, msg: str, hint: str) -> Vec<u8> {
+    let items = Vec.new<str>()
+    items.push(code.clone())
+    items.push(msg.clone())
+    items.push(hint.clone())
+    codec_encode_bsl_strs(items)
+}
+
+/// Extract opaque `raw_err_blob` from `ba_eng_exec_job` outcome=1 payload
+/// (`BSL1 [code, message, fix_hint] + lp(raw_err_blob)`), preserving full
+/// `ErrorBody` details when present; otherwise retain `payload` verbatim.
+priv fn jq_extract_failed_error(payload: [u8]) -> Vec<u8> {
+    let r = BinReader.new(payload)
+    let .Some(count) = r.read_u32() else {
+        return slice_to_vec(payload)
+    }
+    if count == 3u32 {
+        let i: u32 = 0u32
+        while i < 3u32 {
+            let .Some(_) = r.read_lp() else {
+                return slice_to_vec(payload)
+            }
+            i = i + 1u32
+        }
+        if r.remaining() >= 4u64 {
+            if r.read_lp() is .Some(raw_err) {
+                if !raw_err.is_empty() && r.is_eof() {
+                    return raw_err
+                }
+            }
+        }
+    }
+    slice_to_vec(payload)
+}
+
+// --- Handle & storage codecs ---
+
+priv fn jq_load_handles() -> Option<JqHandles> needs { Os } {
+    let root = Os.global_get(GSLOT_JOBS_HANDLE)
+    if root == 0u64 {
+        return .None
+    }
+    let raw = os_box_get(root)
+    if raw.len() < 40u64 {
+        return .None
+    }
+    let r = BinReader.new(raw)
+    let .Some(mtx) = r.read_u64() else { return .None }
+    let .Some(cond) = r.read_u64() else { return .None }
+    let .Some(meta_box) = r.read_u64() else { return .None }
+    let .Some(records_kv) = r.read_u64() else { return .None }
+    let .Some(events_kv) = r.read_u64() else { return .None }
+    .Some(JqHandles {
+        mtx: mtx,
+        cond: cond,
+        meta_box: meta_box,
+        records_kv: records_kv,
+        events_kv: events_kv,
+    })
+}
+
+priv fn jq_encode_meta(m: JqMeta) -> Vec<u8> {
+    let w = BinWriter.with_capacity(256u64)
+    w.write_u64(m.cap)
+    w.write_lp_str(m.incarnation)
+    w.write_u64(m.next_id)
+    w.write_u64(m.next_seq)
+    w.write_u64(m.next_sub_id)
+    w.write_lp_str(m.running_id)
+    w.write_u32(m.order.len().to_u32())
+    let i: u64 = 0u64
+    while i < m.order.len() {
+        let e = m.order[i]
+        w.write_lp_str(e.id)
+        w.write_u8(e.state)
+        w.write_u64(e.seq)
+        w.write_lp_str(e.cmd)
+        i = i + 1u64
+    }
+    w.write_u32(m.pending.len().to_u32())
+    let j: u64 = 0u64
+    while j < m.pending.len() {
+        w.write_lp_str(m.pending[j])
+        j = j + 1u64
+    }
+    BinWriter.into_vec(move w)
+}
+
+priv fn jq_load_meta(h: JqHandles) -> JqMeta needs { Os } {
+    let raw = os_box_get(h.meta_box)
+    let r = BinReader.new(raw)
+    let out = JqMeta {
+        cap: JQ_MIN_RETAINED,
+        incarnation: "0000000000000000",
+        next_id: 0u64,
+        next_seq: 0u64,
+        next_sub_id: 0u64,
+        running_id: "",
+        order: Vec.new<JqOrderEntry>(),
+        pending: Vec.new<str>(),
+    }
+    if r.read_u64() is .Some(v) { out.cap = v }
+    if r.read_lp_str() is .Some(v) { out.incarnation = v }
+    if r.read_u64() is .Some(v) { out.next_id = v }
+    if r.read_u64() is .Some(v) { out.next_seq = v }
+    if r.read_u64() is .Some(v) { out.next_sub_id = v }
+    if r.read_lp_str() is .Some(v) { out.running_id = v }
+    if r.read_u32() is .Some(oc) {
+        let i: u64 = 0u64
+        let n = oc.to_u64()
+        while i < n {
+            let .Some(id) = r.read_lp_str() else { break }
+            let .Some(st) = r.read_u8() else { break }
+            let .Some(sq) = r.read_u64() else { break }
+            let .Some(cmd) = r.read_lp_str() else { break }
+            out.order.push(JqOrderEntry { id: move id, state: st, seq: sq, cmd: move cmd })
+            i = i + 1u64
+        }
+    }
+    if r.read_u32() is .Some(pc) {
+        let j: u64 = 0u64
+        let n = pc.to_u64()
+        while j < n {
+            let .Some(id) = r.read_lp_str() else { break }
+            out.pending.push(move id)
+            j = j + 1u64
+        }
+    }
+    out
+}
+
+priv fn jq_save_meta(h: JqHandles, m: JqMeta) needs { Os } {
+    let packed = jq_encode_meta(m)
+    let _ = Os.box_set(h.meta_box, packed)
+}
+
+priv fn jq_encode_record(rec: JqRecord) -> Vec<u8> {
+    let cap = 256u64 + rec.raw_params.len() + rec.raw_result.len() + rec.raw_error.len() + rec.subs.len() * 16u64
+    let w = BinWriter.with_capacity(cap)
+    w.write_lp_str(rec.id)
+    w.write_u64(rec.seq)
+    w.write_lp_str(rec.name)
+    w.write_lp_str(rec.cmd)
+    w.write_u8(rec.kind)
+    w.write_u8(rec.state)
+    w.write_lp_str(rec.req_id)
+    w.write_lp_str(rec.session_id)
+    w.write_u64(rec.progress_bits)
+    w.write_i32(rec.frames_done)
+    w.write_i32(rec.total_frames)
+    w.write_i32(rec.last_frame)
+    w.write_lp_str(rec.stage)
+    w.write_bool(rec.cancel_requested)
+    w.write_u64(rec.created_ms)
+    w.write_u64(rec.started_ms)
+    w.write_u64(rec.finished_ms)
+    w.write_u64(rec.cancel_h)
+    w.write_u64(rec.next_ev_seq)
+    w.write_lp(rec.raw_params)
+    w.write_lp(rec.raw_result)
+    w.write_lp(rec.raw_error)
+    w.write_u32(rec.subs.len().to_u32())
+    let i: u64 = 0u64
+    while i < rec.subs.len() {
+        let s = rec.subs[i]
+        w.write_u64(s.sub_id)
+        w.write_u64(s.chan)
+        i = i + 1u64
+    }
+    BinWriter.into_vec(move w)
+}
+
+priv fn jq_load_record(h: JqHandles, job_id: str) -> Option<JqRecord> needs { Os } {
+    let .Some(raw) = os_kv_get_str(h.records_kv, job_id) else {
+        return .None
+    }
+    let r = BinReader.new(raw)
+    let .Some(id) = r.read_lp_str() else { return .None }
+    let .Some(seq) = r.read_u64() else { return .None }
+    let .Some(name) = r.read_lp_str() else { return .None }
+    let .Some(cmd) = r.read_lp_str() else { return .None }
+    let .Some(kind) = r.read_u8() else { return .None }
+    let .Some(state) = r.read_u8() else { return .None }
+    let .Some(req_id) = r.read_lp_str() else { return .None }
+    let .Some(session_id) = r.read_lp_str() else { return .None }
+    let .Some(progress_bits) = r.read_u64() else { return .None }
+    let .Some(frames_done) = r.read_i32() else { return .None }
+    let .Some(total_frames) = r.read_i32() else { return .None }
+    let .Some(last_frame) = r.read_i32() else { return .None }
+    let .Some(stage) = r.read_lp_str() else { return .None }
+    let .Some(cancel_requested) = r.read_bool() else { return .None }
+    let .Some(created_ms) = r.read_u64() else { return .None }
+    let .Some(started_ms) = r.read_u64() else { return .None }
+    let .Some(finished_ms) = r.read_u64() else { return .None }
+    let .Some(cancel_h) = r.read_u64() else { return .None }
+    let .Some(next_ev_seq) = r.read_u64() else { return .None }
+    let .Some(raw_params) = r.read_lp() else { return .None }
+    let .Some(raw_result) = r.read_lp() else { return .None }
+    let .Some(raw_error) = r.read_lp() else { return .None }
+    let .Some(sc) = r.read_u32() else { return .None }
+    let subs = Vec.new<JqSub>()
+    let i: u64 = 0u64
+    let n = sc.to_u64()
+    while i < n {
+        let .Some(sub_id) = r.read_u64() else { break }
+        let .Some(chan) = r.read_u64() else { break }
+        subs.push(JqSub { sub_id: sub_id, chan: chan })
+        i = i + 1u64
+    }
+    .Some(JqRecord {
+        id: move id,
+        seq: seq,
+        name: move name,
+        cmd: move cmd,
+        kind: kind,
+        state: state,
+        req_id: move req_id,
+        session_id: move session_id,
+        progress_bits: progress_bits,
+        frames_done: frames_done,
+        total_frames: total_frames,
+        last_frame: last_frame,
+        stage: move stage,
+        cancel_requested: cancel_requested,
+        created_ms: created_ms,
+        started_ms: started_ms,
+        finished_ms: finished_ms,
+        cancel_h: cancel_h,
+        next_ev_seq: next_ev_seq,
+        raw_params: move raw_params,
+        raw_result: move raw_result,
+        raw_error: move raw_error,
+        subs: move subs,
+    })
+}
+
+priv fn jq_save_record(h: JqHandles, rec: JqRecord) needs { Os } {
+    let packed = jq_encode_record(rec)
+    let _ = os_kv_put_str(h.records_kv, rec.id, packed)
+}
+
+priv fn jq_load_events(h: JqHandles, job_id: str) -> Vec<JqEvent> needs { Os } {
+    let out = Vec.new<JqEvent>()
+    let .Some(raw) = os_kv_get_str(h.events_kv, job_id) else {
+        return out
+    }
+    let r = BinReader.new(raw)
+    let .Some(cnt) = r.read_u32() else {
+        return out
+    }
+    let i: u64 = 0u64
+    let n = cnt.to_u64()
+    while i < n {
+        let .Some(seq) = r.read_u64() else { break }
+        let .Some(frame) = r.read_i32() else { break }
+        let .Some(frames_done) = r.read_i32() else { break }
+        let .Some(total_frames) = r.read_i32() else { break }
+        let .Some(progress_bits) = r.read_u64() else { break }
+        let .Some(stage) = r.read_lp_str() else { break }
+        let .Some(raw_blob) = r.read_lp() else { break }
+        out.push(JqEvent {
+            seq: seq,
+            frame: frame,
+            frames_done: frames_done,
+            total_frames: total_frames,
+            progress_bits: progress_bits,
+            stage: move stage,
+            raw_blob: move raw_blob,
+        })
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn jq_save_events(h: JqHandles, job_id: str, events: Vec<JqEvent>) needs { Os } {
+    let start: u64 = if events.len() > JQ_MAX_EVENTS_PER_JOB {
+        events.len() - JQ_MAX_EVENTS_PER_JOB
+    } else {
+        0u64
+    }
+    let kept = events.len() - start
+    let w = BinWriter.with_capacity(64u64 + kept * 48u64)
+    w.write_u32(kept.to_u32())
+    let i: u64 = start
+    while i < events.len() {
+        let ev = events[i]
+        w.write_u64(ev.seq)
+        w.write_i32(ev.frame)
+        w.write_i32(ev.frames_done)
+        w.write_i32(ev.total_frames)
+        w.write_u64(ev.progress_bits)
+        w.write_lp_str(ev.stage)
+        w.write_lp(ev.raw_blob)
+        i = i + 1u64
+    }
+    let packed = BinWriter.into_vec(move w)
+    let _ = os_kv_put_str(h.events_kv, job_id, packed)
+}
+
+/// Encode a single event as the exact `CTRL_JOB_WAIT_EVENT` payload:
+/// `lp(raw_event_blob)` when non-empty, else
+/// `lp([]) + lp(job_id) + frame:i32 + frames_done:i32 + total_frames:i32 + progress:f64 + lp(stage)`.
+priv fn jq_encode_event_bin(job_id: str, ev: JqEvent) -> Vec<u8> {
+    if !ev.raw_blob.is_empty() {
+        let w = BinWriter.with_capacity(4u64 + ev.raw_blob.len())
+        w.write_lp(ev.raw_blob)
+        return BinWriter.into_vec(move w)
+    }
+    let w = BinWriter.with_capacity(40u64 + job_id.len() + ev.stage.len())
+    let empty = Vec.new<u8>()
+    w.write_lp(empty)
+    w.write_lp_str(job_id)
+    w.write_i32(ev.frame)
+    w.write_i32(ev.frames_done)
+    w.write_i32(ev.total_frames)
+    w.write_u64(ev.progress_bits)
+    w.write_lp_str(ev.stage)
+    BinWriter.into_vec(move w)
+}
+
+/// Ask stateless `eng_proto(PROTO_LEGACY_ENCODE_CTRL, CTRL_JOB_WAIT_EVENT)` to
+/// materialize an opaque `ProgressEvent` blob for durable `BJHB` v1 checkpoints.
+priv fn jq_materialize_raw_event(
+    job_id: str,
+    frame: i32,
+    frames_done: i32,
+    total_frames: i32,
+    progress_bits: u64,
+    stage: str,
+) -> Vec<u8> needs { ba_bridge.Bridge } {
+    let w = BinWriter.with_capacity(44u64 + job_id.len() + stage.len())
+    w.write_u32(ba_bridge.CTRL_JOB_WAIT_EVENT)
+    let empty = Vec.new<u8>()
+    w.write_lp(empty)
+    w.write_lp_str(job_id)
+    w.write_i32(frame)
+    w.write_i32(frames_done)
+    w.write_i32(total_frames)
+    w.write_u64(progress_bits)
+    w.write_lp_str(stage)
+    let req = BinWriter.into_vec(move w)
+    if ba_bridge.Bridge.eng_proto(ba_bridge.PROTO_LEGACY_ENCODE_CTRL, req) == 0 {
+        ba_bridge.take_out_bytes()
+    } else {
+        Vec.new<u8>()
+    }
+}
+
+/// Exact `JobViewBin` matching `crates/ba-daemon/src/engine_ops.rs::decode_job_view_bin`.
+priv fn jq_write_view(mut w: BinWriter, rec: JqRecord, has_qpos: bool, qpos: u64, fallback_session: str, include_blobs: bool) {
+    let sid = if rec.session_id.is_empty() { fallback_session } else { rec.session_id }
+    w.write_lp_str(rec.id)
+    w.write_lp_str(rec.name)
+    w.write_lp_str(rec.cmd)
+    w.write_u8(rec.kind)
+    w.write_u8(rec.state)
+    w.write_bool(has_qpos)
+    w.write_u64(if has_qpos { qpos } else { 0u64 })
+    w.write_u64(rec.progress_bits)
+    w.write_i32(rec.frames_done)
+    w.write_i32(rec.total_frames)
+    w.write_i32(rec.last_frame)
+    w.write_lp_str(rec.stage)
+    w.write_bool(rec.cancel_requested)
+    w.write_lp_str(sid)
+    w.write_u64(rec.created_ms)
+    w.write_u64(rec.started_ms)
+    w.write_u64(rec.finished_ms)
+    if include_blobs {
+        w.write_lp(rec.raw_params)
+        w.write_lp(rec.raw_result)
+        w.write_lp(rec.raw_error)
+    } else {
+        let empty = Vec.new<u8>()
+        w.write_lp(empty)
+        w.write_lp(empty)
+        w.write_lp(empty)
+    }
+}
+
+priv fn jq_encode_view(rec: JqRecord, has_qpos: bool, qpos: u64, fallback_session: str) -> Vec<u8> {
+    let cap = 160u64 + rec.raw_params.len() + rec.raw_result.len() + rec.raw_error.len()
+    let w = BinWriter.with_capacity(cap)
+    jq_write_view(mut w, rec, has_qpos, qpos, fallback_session, true)
+    BinWriter.into_vec(move w)
+}
+
+priv fn jq_queue_pos(m: JqMeta, state: u8, seq: u64) -> Option<u64> {
+    if state != JOB_QUEUED {
+        return .None
+    }
+    let ahead: u64 = 0u64
+    let i: u64 = 0u64
+    while i < m.order.len() {
+        let e = m.order[i]
+        if e.state == JOB_QUEUED && e.seq < seq {
+            ahead = ahead + 1u64
+        }
+        i = i + 1u64
+    }
+    .Some(ahead)
+}
+
+priv fn jq_set_order_state(mut m: JqMeta, job_id: str, new_state: u8) {
+    let i: u64 = 0u64
+    while i < m.order.len() {
+        if m.order[i].id == job_id {
+            m.order[i].state = new_state
+            return
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn jq_remove_pending(mut m: JqMeta, job_id: str) {
+    let next = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < m.pending.len() {
+        let id = m.pending[i]
+        if id != job_id {
+            next.push(id.clone())
+        }
+        i = i + 1u64
+    }
+    m.pending = move next
+}
+
+priv fn jq_pop_pending_front(mut m: JqMeta) -> Option<str> {
+    if m.pending.is_empty() {
+        return .None
+    }
+    let first = m.pending[0u64].clone()
+    let next = Vec.new<str>()
+    let i: u64 = 1u64
+    while i < m.pending.len() {
+        next.push(m.pending[i].clone())
+        i = i + 1u64
+    }
+    m.pending = move next
+    .Some(move first)
+}
+
+priv fn jq_append_and_fanout_locked(
+    h: JqHandles,
+    mut rec: JqRecord,
+    frame: i32,
+    frames_done: i32,
+    total_frames: i32,
+    progress_bits: u64,
+    stage: str,
+    move raw_blob: Vec<u8>,
+) needs { Os } {
+    rec.next_ev_seq = rec.next_ev_seq + 1u64
+    let ev_seq = rec.next_ev_seq
+    let ev = JqEvent {
+        seq: ev_seq,
+        frame: frame,
+        frames_done: frames_done,
+        total_frames: total_frames,
+        progress_bits: progress_bits,
+        stage: stage.clone(),
+        raw_blob: move raw_blob,
+    }
+    let ev_bin = jq_encode_event_bin(rec.id, ev)
+    let events = jq_load_events(h, rec.id)
+    events.push(move ev)
+    jq_save_events(h, rec.id, events)
+
+    if !rec.subs.is_empty() {
+        let kept = Vec.new<JqSub>()
+        let i: u64 = 0u64
+        while i < rec.subs.len() {
+            let s = rec.subs[i]
+            let rc = Os.chan_send(s.chan, JQ_SUB_TAG_EVENT, ev_seq, 0u64, ev_bin)
+            if rc == 0 {
+                kept.push(s)
+            } else {
+                Os.chan_close(s.chan)
+                Os.chan_release(s.chan)
+            }
+            i = i + 1u64
+        }
+        rec.subs = move kept
+    }
+}
+
+priv fn jq_close_subs_done(mut rec: JqRecord, outcome_aux: u64, record_bin: [u8]) needs { Os } {
+    let i: u64 = 0u64
+    while i < rec.subs.len() {
+        let s = rec.subs[i]
+        let _ = Os.chan_send(s.chan, JQ_SUB_TAG_DONE, 0u64, outcome_aux, record_bin)
+        Os.chan_close(s.chan)
+        Os.chan_release(s.chan)
+        i = i + 1u64
+    }
+    rec.subs = Vec.new<JqSub>()
+}
+
+/// Evict oldest terminal jobs while `order.len() > cap` (never evicting queued/running).
+priv fn jq_trim_locked(h: JqHandles, mut m: JqMeta) needs { Os } {
+    if m.order.len() <= m.cap {
+        return
+    }
+    let need_drop = m.order.len() - m.cap
+    let dropped: u64 = 0u64
+    let kept = Vec.new<JqOrderEntry>()
+    let i: u64 = 0u64
+    while i < m.order.len() {
+        let e = m.order[i]
+        if dropped < need_drop && jq_is_terminal(e.state) {
+            if jq_load_record(h, e.id) is .Some(rec) {
+                if rec.cancel_h != 0u64 {
+                    Os.atomic32_release(rec.cancel_h)
+                }
+                let si: u64 = 0u64
+                while si < rec.subs.len() {
+                    let s = rec.subs[si]
+                    Os.chan_close(s.chan)
+                    Os.chan_release(s.chan)
+                    si = si + 1u64
+                }
+            }
+            let _ = os_kv_del_str(h.records_kv, e.id)
+            let _ = os_kv_del_str(h.events_kv, e.id)
+            dropped = dropped + 1u64
+        } else {
+            kept.push(JqOrderEntry {
+                id: e.id.clone(),
+                state: e.state,
+                seq: e.seq,
+                cmd: e.cmd.clone(),
+            })
+        }
+        i = i + 1u64
+    }
+    m.order = move kept
+}
+
+priv fn jq_notify_tasks_ended(ctx: DaemonCtx, job_id: str, state_str: str) needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
+    if ctx.tasks_enabled == 0u64 {
+        return
+    }
+    if Os.atomic_load(ctx.tasks_enabled) == 0u64 {
+        return
+    }
+    let meta = ctx_get_meta(ctx)
+    let items = Vec.new<str>()
+    items.push(meta.runtime_root)
+    items.push(meta.session_id)
+    items.push(job_id.clone())
+    items.push(state_str.clone())
+    let payload = codec_encode_bsl_strs(items)
+    if ba_bridge.Bridge.eng_runtime(ba_bridge.RT_TASKS_JOB_ENDED, payload) != 0 {
+        let err = ba_bridge.take_err_str()
+        if !err.is_empty() {
+            os_log("tasks job_ended(${job_id}, ${state_str}): ${err}")
+        }
+    }
+}
+
+priv fn jq_notify_tasks_ended_global(job_id: str, state_str: str) needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
+    if Os.global_get(GSLOT_CTX_BOX) == 0u64 {
+        return
+    }
+    let ctx = ctx_load()
+    jq_notify_tasks_ended(ctx, job_id, state_str)
+}
+
+priv fn jq_counts_from_meta(m: JqMeta) -> (u64, u64, u64) {
+    let queued: u64 = 0u64
+    let running: u64 = 0u64
+    let i: u64 = 0u64
+    while i < m.order.len() {
+        let st = m.order[i].state
+        if st == JOB_QUEUED {
+            queued = queued + 1u64
+        } else if st == JOB_RUNNING {
+            running = running + 1u64
+        }
+        i = i + 1u64
+    }
+    (queued, running, m.order.len())
+}
+
+priv fn jq_list_filtered(
+    has_states: bool,
+    states: Vec<str>,
+    has_cmd: bool,
+    filter_cmd: str,
+    has_limit: bool,
+    limit: u64,
+) -> Vec<u8> needs { Os } {
+    let .Some(h) = jq_load_handles() else {
+        let w = BinWriter.with_capacity(36u64)
+        w.write_u64(0u64)
+        w.write_u64(0u64)
+        w.write_u64(0u64)
+        w.write_u64(0u64)
+        w.write_u32(0u32)
+        return BinWriter.into_vec(move w)
+    }
+    let norm_states = Vec.new<str>()
+    if has_states {
+        let si: u64 = 0u64
+        while si < states.len() {
+            norm_states.push(jq_normalize_state(states[si]))
+            si = si + 1u64
+        }
+    }
+    let fallback_sid = jq_current_session_id()
+
+    Os.mutex_lock(h.mtx)
+    let m = jq_load_meta(h)
+    let (queued, running, total) = jq_counts_from_meta(m)
+    let matched: u64 = 0u64
+    let count: u64 = 0u64
+    let body = BinWriter.with_capacity(256u64)
+
+    // Reverse submission order (newest first), matching `jobs.rs::list`.
+    let idx: u64 = m.order.len()
+    while idx > 0u64 {
+        idx = idx - 1u64
+        let e = m.order[idx]
+        if has_states {
+            let st_str = jq_state_str(e.state)
+            let ok_state = false
+            let si: u64 = 0u64
+            while si < norm_states.len() {
+                if norm_states[si] == st_str {
+                    ok_state = true
+                    break
+                }
+                si = si + 1u64
+            }
+            if !ok_state {
+                continue
+            }
+        }
+        if has_cmd && e.cmd != filter_cmd {
+            continue
+        }
+        let .Some(rec) = jq_load_record(h, e.id) else {
+            continue
+        }
+        matched = matched + 1u64
+        if has_limit && count >= limit {
+            continue
+        }
+        let qp = jq_queue_pos(m, rec.state, rec.seq)
+        match qp {
+            .Some(pos) => jq_write_view(mut body, rec, true, pos, fallback_sid, false),
+            .None => jq_write_view(mut body, rec, false, 0u64, fallback_sid, false),
+        }
+        count = count + 1u64
+    }
+    Os.mutex_unlock(h.mtx)
+
+    let body_bytes = BinWriter.into_vec(move body)
+    let out = BinWriter.with_capacity(36u64 + body_bytes.len())
+    out.write_u64(matched)
+    out.write_u64(total)
+    out.write_u64(queued)
+    out.write_u64(running)
+    out.write_u32(count.to_u32())
+    out.write_bytes(body_bytes)
+    BinWriter.into_vec(move out)
+}
+
+priv fn jq_cancel_inner(job_id: str, reason: str) -> JqCancelInner needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
+    let .Some(h) = jq_load_handles() else {
+        return JqCancelInner {
+            ok: false,
+            was_queued: false,
+            was_running: false,
+            state: JOB_FAILED,
+            record_bin: Vec.new<u8>(),
+            err_code: "NOT_FOUND",
+            err_msg: "Unknown job '${job_id}'",
+            err_hint: jq_not_found_hint(job_id),
+        }
+    }
+    let fallback_sid = jq_current_session_id()
+    Os.mutex_lock(h.mtx)
+    let .Some(rec) = jq_load_record(h, job_id) else {
+        Os.mutex_unlock(h.mtx)
+        return JqCancelInner {
+            ok: false,
+            was_queued: false,
+            was_running: false,
+            state: JOB_FAILED,
+            record_bin: Vec.new<u8>(),
+            err_code: "NOT_FOUND",
+            err_msg: "Unknown job '${job_id}'",
+            err_hint: jq_not_found_hint(job_id),
+        }
+    }
+    let m = jq_load_meta(h)
+    let was_queued = false
+    let was_running = false
+
+    if rec.state == JOB_QUEUED {
+        let msg = if reason.is_empty() { "Cancelled before it started running" } else { reason }
+        rec.state = JOB_CANCELLED
+        rec.cancel_requested = true
+        rec.stage = "cancelled"
+        rec.finished_ms = jq_now_ms()
+        rec.raw_error = jq_encode_err_bsl(
+            "JOB_CANCELLED",
+            msg,
+            "Submit it again if the work is still needed.",
+        )
+        if rec.cancel_h != 0u64 {
+            Os.atomic32_store(rec.cancel_h, 1u32)
+            Os.atomic32_release(rec.cancel_h)
+            rec.cancel_h = 0u64
+        }
+        jq_set_order_state(mut m, job_id, JOB_CANCELLED)
+        jq_remove_pending(mut m, job_id)
+        let raw_ev = jq_materialize_raw_event(
+            rec.id,
+            rec.last_frame,
+            rec.frames_done,
+            rec.total_frames,
+            rec.progress_bits,
+            "cancelled",
+        )
+        jq_append_and_fanout_locked(
+            h,
+            mut rec,
+            rec.last_frame,
+            rec.frames_done,
+            rec.total_frames,
+            rec.progress_bits,
+            "cancelled",
+            move raw_ev,
+        )
+        let view = jq_encode_view(rec, false, 0u64, fallback_sid)
+        jq_close_subs_done(mut rec, 2u64, view)
+        jq_save_record(h, rec)
+        jq_trim_locked(h, mut m)
+        jq_save_meta(h, m)
+        Os.cond_broadcast(h.cond)
+        Os.mutex_unlock(h.mtx)
+        jq_notify_tasks_ended_global(job_id, "cancelled")
+        return JqCancelInner {
+            ok: true,
+            was_queued: true,
+            was_running: false,
+            state: JOB_CANCELLED,
+            record_bin: move view,
+            err_code: "",
+            err_msg: "",
+            err_hint: "",
+        }
+    }
+
+    if rec.state == JOB_RUNNING {
+        rec.cancel_requested = true
+        rec.stage = "cancelling"
+        if rec.cancel_h != 0u64 {
+            Os.atomic32_store(rec.cancel_h, 1u32)
+        }
+        was_running = true
+        jq_save_record(h, rec)
+    } else {
+        // Already terminal: idempotent (matches `jobs.rs::cancel`).
+        if rec.cancel_h != 0u64 {
+            Os.atomic32_store(rec.cancel_h, 1u32)
+        }
+    }
+
+    let final_state = rec.state
+    let view = jq_encode_view(rec, false, 0u64, fallback_sid)
+    Os.cond_broadcast(h.cond)
+    Os.mutex_unlock(h.mtx)
+
+    if was_running {
+        ba_bridge.Bridge.eng_cancel_render(0u32)
+    }
+    JqCancelInner {
+        ok: true,
+        was_queued: was_queued,
+        was_running: was_running,
+        state: final_state,
+        record_bin: move view,
+        err_code: "",
+        err_msg: "",
+        err_hint: "",
+    }
+}
+
+priv fn jq_wait_blocking(job_id: str, timeout_ms: u64) -> (bool, bool, Vec<u8>) needs { Os } {
+    // Returns (found, timed_out, record_bin).
+    let .Some(h) = jq_load_handles() else {
+        return (false, false, Vec.new<u8>())
+    }
+    let fallback_sid = jq_current_session_id()
+    let start_ns = Os.monotonic_ns()
+    let max_u64: u64 = 18446744073709551615u64
+    let timeout_ns: u64 = if timeout_ms > max_u64 / 1000000u64 {
+        max_u64
+    } else {
+        timeout_ms * 1000000u64
+    }
+    let deadline_ns: u64 = if max_u64 - start_ns < timeout_ns {
+        max_u64
+    } else {
+        start_ns + timeout_ns
+    }
+
+    Os.mutex_lock(h.mtx)
+    loop {
+        let .Some(rec) = jq_load_record(h, job_id) else {
+            Os.mutex_unlock(h.mtx)
+            return (false, false, Vec.new<u8>())
+        }
+        if jq_is_terminal(rec.state) {
+            let view = jq_encode_view(rec, false, 0u64, fallback_sid)
+            Os.mutex_unlock(h.mtx)
+            return (true, false, move view)
+        }
+        let now_ns = Os.monotonic_ns()
+        if now_ns >= deadline_ns {
+            let m = jq_load_meta(h)
+            let qp = jq_queue_pos(m, rec.state, rec.seq)
+            let view = match qp {
+                .Some(pos) => jq_encode_view(rec, true, pos, fallback_sid),
+                .None => jq_encode_view(rec, false, 0u64, fallback_sid),
+            }
+            Os.mutex_unlock(h.mtx)
+            return (true, true, move view)
+        }
+        let rem_ns = deadline_ns - now_ns
+        let rem_ms = (rem_ns + 999999u64) / 1000000u64
+        let wait_ms = if rem_ms > 60000u64 { 60000u64 } else { rem_ms }
+        let _ = Os.cond_timedwait_ms(h.cond, h.mtx, wait_ms)
+    }
+}
+
+// --- Public API (frozen in `/tmp/ba-daemon-modules-api.md` section 3) ---
+
+pub fn jobs_init(max_retained: u64) needs { Os } {
+    if Os.global_get(GSLOT_JOBS_HANDLE) != 0u64 {
+        jobs_free()
+    }
+    let cap = if max_retained < JQ_MIN_RETAINED { JQ_MIN_RETAINED } else { max_retained }
+    let mtx = Os.mutex_new()
+    let cond = Os.cond_new()
+    let meta_box = Os.box_new()
+    let records_kv = Os.kv_new()
+    let events_kv = Os.kv_new()
+
+    let inc = u64_to_hex(Os.random_u64() ^ Os.realtime_ns())
+    let meta = JqMeta {
+        cap: cap,
+        incarnation: move inc,
+        next_id: 0u64,
+        next_seq: 0u64,
+        next_sub_id: 0u64,
+        running_id: "",
+        order: Vec.new<JqOrderEntry>(),
+        pending: Vec.new<str>(),
+    }
+    let h = JqHandles {
+        mtx: mtx,
+        cond: cond,
+        meta_box: meta_box,
+        records_kv: records_kv,
+        events_kv: events_kv,
+    }
+    jq_save_meta(h, meta)
+
+    let w = BinWriter.with_capacity(40u64)
+    w.write_u64(mtx)
+    w.write_u64(cond)
+    w.write_u64(meta_box)
+    w.write_u64(records_kv)
+    w.write_u64(events_kv)
+    let root = Os.box_new()
+    let _ = Os.box_set(root, BinWriter.into_vec(move w))
+    Os.global_set(GSLOT_JOBS_HANDLE, root)
+}
+
+pub fn jobs_free() needs { Os } {
+    let root = Os.global_get(GSLOT_JOBS_HANDLE)
+    if root == 0u64 {
+        return
+    }
+    let opt_h = jq_load_handles()
+    Os.global_set(GSLOT_JOBS_HANDLE, 0u64)
+    if opt_h is .Some(h) {
+        Os.mutex_lock(h.mtx)
+        let m = jq_load_meta(h)
+        let i: u64 = 0u64
+        while i < m.order.len() {
+            let id = m.order[i].id
+            if jq_load_record(h, id) is .Some(rec) {
+                if rec.cancel_h != 0u64 {
+                    Os.atomic32_release(rec.cancel_h)
+                }
+                let si: u64 = 0u64
+                while si < rec.subs.len() {
+                    let s = rec.subs[si]
+                    Os.chan_close(s.chan)
+                    Os.chan_release(s.chan)
+                    si = si + 1u64
+                }
+            }
+            i = i + 1u64
+        }
+        Os.kv_free(h.events_kv)
+        Os.kv_free(h.records_kv)
+        Os.box_release(h.meta_box)
+        Os.mutex_unlock(h.mtx)
+        Os.cond_free(h.cond)
+        Os.mutex_free(h.mtx)
+    }
+    Os.box_release(root)
+}
+
+pub fn jobs_counts() -> (u64, u64, u64) needs { Os } {
+    let .Some(h) = jq_load_handles() else {
+        return (0u64, 0u64, 0u64)
+    }
+    Os.mutex_lock(h.mtx)
+    let m = jq_load_meta(h)
+    let res = jq_counts_from_meta(m)
+    Os.mutex_unlock(h.mtx)
+    res
+}
+
+pub fn jobs_is_idle() -> bool needs { Os } {
+    let (q, r, _) = jobs_counts()
+    q == 0u64 && r == 0u64
+}
+
+pub fn jobs_active_count() -> u64 needs { Os } {
+    let (q, r, _) = jobs_counts()
+    q + r
+}
+
+pub fn jobs_queued_count() -> u64 needs { Os } {
+    let (q, _, _) = jobs_counts()
+    q
+}
+
+pub fn jobs_running_count() -> u64 needs { Os } {
+    let (_, r, _) = jobs_counts()
+    r
+}
+
+pub fn jobs_has_queued() -> bool needs { Os } {
+    jobs_queued_count() > 0u64
+}
+
+pub fn jobs_running_summary() -> Option<(str, str)> needs { Os } {
+    let .Some(h) = jq_load_handles() else {
+        return .None
+    }
+    Os.mutex_lock(h.mtx)
+    let m = jq_load_meta(h)
+    let i: u64 = 0u64
+    while i < m.order.len() {
+        let e = m.order[i]
+        if e.state == JOB_RUNNING {
+            let id = e.id.clone()
+            let cmd = e.cmd.clone()
+            Os.mutex_unlock(h.mtx)
+            return .Some((move id, move cmd))
+        }
+        i = i + 1u64
+    }
+    Os.mutex_unlock(h.mtx)
+    .None
+}
+
+pub fn jobs_submit(cmd: str, kind: u8, params_blob: [u8], req_id: str, requested_id: str) -> JobSubmitResult needs { Os } {
+    let .Some(h) = jq_load_handles() else {
+        return JobSubmitResult {
+            ok: false,
+            job_id: "",
+            record_bin: Vec.new<u8>(),
+            err_code: "INTERNAL_ERROR",
+            err_msg: "Job queue is not initialized",
+        }
+    }
+    let sid = jq_current_session_id()
+    let now = jq_now_ms()
+    let eff_kind: u8 = if cmd == "daemon.selftest" { 1u8 } else { kind }
+
+    Os.mutex_lock(h.mtx)
+    let m = jq_load_meta(h)
+    let id = ""
+    if !requested_id.is_empty() {
+        if os_kv_get_str(h.records_kv, requested_id).is_some() {
+            Os.mutex_unlock(h.mtx)
+            return JobSubmitResult {
+                ok: false,
+                job_id: "",
+                record_bin: Vec.new<u8>(),
+                err_code: "INVALID_STATE",
+                err_msg: "Job '${requested_id}' already exists",
+            }
+        }
+        id = requested_id.clone()
+    } else {
+        m.next_id = m.next_id + 1u64
+        id = jq_format_id(m.incarnation, m.next_id)
+    }
+    m.next_seq = m.next_seq + 1u64
+    let seq = m.next_seq
+    let cancel_h = Os.atomic32_new(0u32)
+
+    let rec = JqRecord {
+        id: id.clone(),
+        seq: seq,
+        name: cmd.clone(),
+        cmd: cmd.clone(),
+        kind: eff_kind,
+        state: JOB_QUEUED,
+        req_id: req_id.clone(),
+        session_id: sid.clone(),
+        progress_bits: JQ_F64_ZERO_BITS,
+        frames_done: 0i32,
+        total_frames: 0i32,
+        last_frame: 0i32,
+        stage: "queued",
+        cancel_requested: false,
+        created_ms: now,
+        started_ms: 0u64,
+        finished_ms: 0u64,
+        cancel_h: cancel_h,
+        next_ev_seq: 0u64,
+        raw_params: slice_to_vec(params_blob),
+        raw_result: Vec.new<u8>(),
+        raw_error: Vec.new<u8>(),
+        subs: Vec.new<JqSub>(),
+    }
+
+    m.order.push(JqOrderEntry {
+        id: id.clone(),
+        state: JOB_QUEUED,
+        seq: seq,
+        cmd: cmd.clone(),
+    })
+    m.pending.push(id.clone())
+
+    let empty_raw = Vec.new<u8>()
+    jq_append_and_fanout_locked(h, mut rec, 0i32, 0i32, 0i32, JQ_F64_ZERO_BITS, "queued", move empty_raw)
+    let qp = jq_queue_pos(m, JOB_QUEUED, seq)
+    let view = match qp {
+        .Some(pos) => jq_encode_view(rec, true, pos, sid),
+        .None => jq_encode_view(rec, false, 0u64, sid),
+    }
+    jq_save_record(h, rec)
+    jq_trim_locked(h, mut m)
+    jq_save_meta(h, m)
+    Os.cond_broadcast(h.cond)
+    Os.mutex_unlock(h.mtx)
+
+    JobSubmitResult {
+        ok: true,
+        job_id: move id,
+        record_bin: move view,
+        err_code: "",
+        err_msg: "",
+    }
+}
+
+pub fn jobs_take_next() -> Option<JobToRun> needs { Os } {
+    let .Some(h) = jq_load_handles() else {
+        return .None
+    }
+    Os.mutex_lock(h.mtx)
+    let m = jq_load_meta(h)
+    loop {
+        let .Some(job_id) = jq_pop_pending_front(mut m) else {
+            jq_save_meta(h, m)
+            Os.mutex_unlock(h.mtx)
+            return .None
+        }
+        let .Some(rec) = jq_load_record(h, job_id) else {
+            continue
+        }
+        if rec.state != JOB_QUEUED {
+            continue
+        }
+        rec.state = JOB_RUNNING
+        rec.started_ms = jq_now_ms()
+        rec.stage = "running"
+        if rec.cancel_h == 0u64 {
+            rec.cancel_h = Os.atomic32_new(0u32)
+        }
+        // Retain 1 ref for the caller (actor).
+        Os.atomic32_retain(rec.cancel_h)
+        let caller_cancel_h = rec.cancel_h
+
+        jq_set_order_state(mut m, job_id, JOB_RUNNING)
+        m.running_id = job_id.clone()
+
+        let empty_raw = Vec.new<u8>()
+        jq_append_and_fanout_locked(
+            h,
+            mut rec,
+            0i32,
+            0i32,
+            rec.total_frames,
+            JQ_F64_ZERO_BITS,
+            "running",
+            move empty_raw,
+        )
+        let out = JobToRun {
+            id: rec.id.clone(),
+            cmd: rec.cmd.clone(),
+            kind: rec.kind,
+            params_blob: slice_to_vec(rec.raw_params),
+            req_id: rec.req_id.clone(),
+            cancel_h: caller_cancel_h,
+        }
+        jq_save_record(h, rec)
+        jq_save_meta(h, m)
+        Os.cond_broadcast(h.cond)
+        Os.mutex_unlock(h.mtx)
+        return .Some(move out)
+    }
+}
+
+pub fn jobs_finish(ctx: DaemonCtx, job_id: str, outcome: u8, payload: [u8]) needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
+    let .Some(h) = jq_load_handles() else {
+        return
+    }
+    let fallback_sid = jq_current_session_id()
+    Os.mutex_lock(h.mtx)
+    let .Some(rec) = jq_load_record(h, job_id) else {
+        Os.mutex_unlock(h.mtx)
+        return
+    }
+    if jq_is_terminal(rec.state) {
+        Os.mutex_unlock(h.mtx)
+        return
+    }
+    let m = jq_load_meta(h)
+    rec.finished_ms = jq_now_ms()
+    let stage = "failed"
+    let eff_outcome: u8 = outcome
+    if outcome == 0u8 {
+        rec.state = JOB_SUCCEEDED
+        rec.stage = "succeeded"
+        rec.progress_bits = JQ_F64_ONE_BITS
+        rec.raw_result = slice_to_vec(payload)
+        stage = "succeeded"
+    } else if outcome == 2u8 {
+        rec.state = JOB_CANCELLED
+        rec.stage = "cancelled"
+        rec.cancel_requested = true
+        rec.progress_bits = jq_clamp_f64_bits(rec.progress_bits, JQ_F64_099_BITS)
+        let reason = try { std.text.from_utf8_slice(payload)? } catch { std.Malformed { .. } => "" }
+        let msg = if reason.is_empty() { "Job cancelled" } else { reason }
+        rec.raw_error = jq_encode_err_bsl(
+            "JOB_CANCELLED",
+            msg,
+            "Submit the job again if the work is still needed.",
+        )
+        stage = "cancelled"
+    } else {
+        eff_outcome = 1u8
+        rec.state = JOB_FAILED
+        rec.stage = "failed"
+        rec.progress_bits = jq_clamp_f64_bits(rec.progress_bits, JQ_F64_099_BITS)
+        rec.raw_error = jq_extract_failed_error(payload)
+        stage = "failed"
+    }
+
+    if rec.cancel_h != 0u64 {
+        Os.atomic32_release(rec.cancel_h)
+        rec.cancel_h = 0u64
+    }
+    jq_set_order_state(mut m, job_id, rec.state)
+    jq_remove_pending(mut m, job_id)
+    if m.running_id == job_id {
+        m.running_id = ""
+    }
+
+    let raw_ev = jq_materialize_raw_event(
+        rec.id,
+        rec.last_frame,
+        rec.frames_done,
+        rec.total_frames,
+        rec.progress_bits,
+        stage,
+    )
+    jq_append_and_fanout_locked(
+        h,
+        mut rec,
+        rec.last_frame,
+        rec.frames_done,
+        rec.total_frames,
+        rec.progress_bits,
+        stage,
+        move raw_ev,
+    )
+    let view = jq_encode_view(rec, false, 0u64, fallback_sid)
+    jq_close_subs_done(mut rec, eff_outcome.to_u64(), view)
+    jq_save_record(h, rec)
+    jq_trim_locked(h, mut m)
+    jq_save_meta(h, m)
+    Os.cond_broadcast(h.cond)
+    Os.mutex_unlock(h.mtx)
+
+    jq_notify_tasks_ended(ctx, job_id, stage)
+}
+
+pub fn jobs_cancel(job_id: str, reason: str) -> JobCancelResult needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
+    let r = jq_cancel_inner(job_id, reason)
+    JobCancelResult {
+        ok: r.ok,
+        was_running: r.was_running,
+        record_bin: move r.record_bin,
+        err_code: move r.err_code,
+        err_msg: move r.err_msg,
+    }
+}
+
+pub fn jobs_cancel_all_queued(ctx: DaemonCtx, reason: str) needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
+    let .Some(h) = jq_load_handles() else {
+        return
+    }
+    let fallback_sid = jq_current_session_id()
+    let msg = if reason.is_empty() { "Cancelled before it started running" } else { reason }
+    let ended_ids = Vec.new<str>()
+
+    Os.mutex_lock(h.mtx)
+    let m = jq_load_meta(h)
+    let i: u64 = 0u64
+    while i < m.order.len() {
+        if m.order[i].state == JOB_QUEUED {
+            let id = m.order[i].id.clone()
+            if jq_load_record(h, id) is .Some(rec) {
+                if rec.state == JOB_QUEUED {
+                    rec.state = JOB_CANCELLED
+                    rec.cancel_requested = true
+                    rec.stage = "cancelled"
+                    rec.finished_ms = jq_now_ms()
+                    rec.raw_error = jq_encode_err_bsl(
+                        "JOB_CANCELLED",
+                        msg,
+                        "Submit it again if the work is still needed.",
+                    )
+                    if rec.cancel_h != 0u64 {
+                        Os.atomic32_store(rec.cancel_h, 1u32)
+                        Os.atomic32_release(rec.cancel_h)
+                        rec.cancel_h = 0u64
+                    }
+                    let raw_ev = jq_materialize_raw_event(
+                        rec.id,
+                        rec.last_frame,
+                        rec.frames_done,
+                        rec.total_frames,
+                        rec.progress_bits,
+                        "cancelled",
+                    )
+                    jq_append_and_fanout_locked(
+                        h,
+                        mut rec,
+                        rec.last_frame,
+                        rec.frames_done,
+                        rec.total_frames,
+                        rec.progress_bits,
+                        "cancelled",
+                        move raw_ev,
+                    )
+                    let view = jq_encode_view(rec, false, 0u64, fallback_sid)
+                    jq_close_subs_done(mut rec, 2u64, view)
+                    jq_save_record(h, rec)
+                    m.order[i].state = JOB_CANCELLED
+                    ended_ids.push(move id)
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    m.pending = Vec.new<str>()
+    if !ended_ids.is_empty() {
+        jq_trim_locked(h, mut m)
+        jq_save_meta(h, m)
+        Os.cond_broadcast(h.cond)
+    }
+    Os.mutex_unlock(h.mtx)
+
+    let j: u64 = 0u64
+    while j < ended_ids.len() {
+        jq_notify_tasks_ended(ctx, ended_ids[j], "cancelled")
+        j = j + 1u64
+    }
+}
+
+pub fn jobs_status_bin(job_id: str) -> Option<Vec<u8>> needs { Os } {
+    let .Some(h) = jq_load_handles() else {
+        return .None
+    }
+    let fallback_sid = jq_current_session_id()
+    Os.mutex_lock(h.mtx)
+    let .Some(rec) = jq_load_record(h, job_id) else {
+        Os.mutex_unlock(h.mtx)
+        return .None
+    }
+    let view = if rec.state == JOB_QUEUED {
+        let m = jq_load_meta(h)
+        match jq_queue_pos(m, rec.state, rec.seq) {
+            .Some(pos) => jq_encode_view(rec, true, pos, fallback_sid),
+            .None => jq_encode_view(rec, false, 0u64, fallback_sid),
+        }
+    } else {
+        jq_encode_view(rec, false, 0u64, fallback_sid)
+    }
+    Os.mutex_unlock(h.mtx)
+    .Some(move view)
+}
+
+/// Filter `filter_bsl` is `BSL1 KV` (from `PROTO_LEGACY_ADMIT`'s `extra_bsl_kv`):
+/// repeatable `"state"`, `"filter_cmd"` (or `"cmd"`), and `"limit"`.
+/// Returns exact `JobListBin` for `CTRL_JOB_LIST`.
+pub fn jobs_list_bin(filter_bsl: [u8]) -> Vec<u8> needs { Os } {
+    let items = ba_bridge.decode_bsl(filter_bsl)
+    let states = Vec.new<str>()
+    let has_states = false
+    let has_cmd = false
+    let filter_cmd = ""
+    let has_limit = false
+    let limit: u64 = 0u64
+
+    let i: u64 = 0u64
+    while i + 1u64 < items.len() {
+        let k = items[i]
+        let v = items[i + 1u64]
+        if k == "state" {
+            states.push(v.clone())
+            has_states = true
+        } else if k == "filter_cmd" || k == "cmd" {
+            filter_cmd = v.clone()
+            has_cmd = true
+        } else if k == "limit" {
+            if jq_parse_u64(v) is .Some(n) {
+                limit = n
+                has_limit = true
+            }
+        }
+        i = i + 2u64
+    }
+    jq_list_filtered(has_states, states, has_cmd, filter_cmd, has_limit, limit)
+}
+
+pub fn jobs_subscribe(job_id: str, since_seq: u64) -> JobWaitSub needs { Os } {
+    let .Some(h) = jq_load_handles() else {
+        return JobWaitSub {
+            sub_id: 0u64,
+            chan: 0u64,
+            initial_events: Vec.new<Vec<u8>>(),
+            terminal: false,
+            record_bin: Vec.new<u8>(),
+            found: false,
+        }
+    }
+    let fallback_sid = jq_current_session_id()
+    Os.mutex_lock(h.mtx)
+    let .Some(rec) = jq_load_record(h, job_id) else {
+        Os.mutex_unlock(h.mtx)
+        return JobWaitSub {
+            sub_id: 0u64,
+            chan: 0u64,
+            initial_events: Vec.new<Vec<u8>>(),
+            terminal: false,
+            record_bin: Vec.new<u8>(),
+            found: false,
+        }
+    }
+    let events = jq_load_events(h, job_id)
+    let initial = Vec.new<Vec<u8>>()
+    let i: u64 = 0u64
+    while i < events.len() {
+        let ev = events[i]
+        if ev.seq > since_seq {
+            initial.push(jq_encode_event_bin(rec.id, ev))
+        }
+        i = i + 1u64
+    }
+    if jq_is_terminal(rec.state) {
+        let view = jq_encode_view(rec, false, 0u64, fallback_sid)
+        Os.mutex_unlock(h.mtx)
+        return JobWaitSub {
+            sub_id: 0u64,
+            chan: 0u64,
+            initial_events: move initial,
+            terminal: true,
+            record_bin: move view,
+            found: true,
+        }
+    }
+
+    let m = jq_load_meta(h)
+    let view = match jq_queue_pos(m, rec.state, rec.seq) {
+        .Some(pos) => jq_encode_view(rec, true, pos, fallback_sid),
+        .None => jq_encode_view(rec, false, 0u64, fallback_sid),
+    }
+    m.next_sub_id = m.next_sub_id + 1u64
+    let sub_id = m.next_sub_id
+    let chan = Os.chan_new()
+    // Caller owns 1 ref, job owns 1 ref.
+    Os.chan_retain(chan)
+    rec.subs.push(JqSub { sub_id: sub_id, chan: chan })
+    jq_save_record(h, rec)
+    jq_save_meta(h, m)
+    Os.mutex_unlock(h.mtx)
+
+    JobWaitSub {
+        sub_id: sub_id,
+        chan: chan,
+        initial_events: move initial,
+        terminal: false,
+        record_bin: move view,
+        found: true,
+    }
+}
+
+pub fn jobs_unsubscribe(job_id: str, sub_id: u64) needs { Os } {
+    if sub_id == 0u64 {
+        return
+    }
+    let .Some(h) = jq_load_handles() else {
+        return
+    }
+    Os.mutex_lock(h.mtx)
+    let .Some(rec) = jq_load_record(h, job_id) else {
+        Os.mutex_unlock(h.mtx)
+        return
+    }
+    let kept = Vec.new<JqSub>()
+    let removed = false
+    let i: u64 = 0u64
+    while i < rec.subs.len() {
+        let s = rec.subs[i]
+        if s.sub_id == sub_id {
+            Os.chan_close(s.chan)
+            Os.chan_release(s.chan)
+            removed = true
+        } else {
+            kept.push(s)
+        }
+        i = i + 1u64
+    }
+    if removed {
+        rec.subs = move kept
+        jq_save_record(h, rec)
+    }
+    Os.mutex_unlock(h.mtx)
+}
+
+/// Serialize terminal job history as packed LE `BJHB` v1 (matching `engine_ops.rs`).
+/// Returns `.None` if any job is queued or running.
+pub fn jobs_checkpoint_bin() -> Option<Vec<u8>> needs { Os } {
+    let .Some(h) = jq_load_handles() else {
+        return .None
+    }
+    Os.mutex_lock(h.mtx)
+    let m = jq_load_meta(h)
+    let i: u64 = 0u64
+    while i < m.order.len() {
+        if !jq_is_terminal(m.order[i].state) {
+            Os.mutex_unlock(h.mtx)
+            return .None
+        }
+        i = i + 1u64
+    }
+
+    let body = BinWriter.with_capacity(256u64)
+    let count: u32 = 0u32
+    let j: u64 = 0u64
+    while j < m.order.len() {
+        let id = m.order[j].id
+        if jq_load_record(h, id) is .Some(rec) {
+            if !jq_is_terminal(rec.state) {
+                Os.mutex_unlock(h.mtx)
+                return .None
+            }
+            body.write_lp_str(rec.id)
+            body.write_lp_str(rec.cmd)
+            body.write_u8(rec.state)
+            body.write_u8(rec.kind)
+            body.write_u64(rec.created_ms)
+            body.write_u64(rec.started_ms)
+            body.write_u64(rec.finished_ms)
+            body.write_u64(rec.progress_bits)
+            body.write_lp_str(rec.stage)
+            // `message` slot carries `name` (matches `engine_ops.rs::encode_bjhb`).
+            body.write_lp_str(rec.name)
+            body.write_lp(rec.raw_result)
+            body.write_lp(rec.raw_error)
+            body.write_lp(rec.raw_params)
+
+            let events = jq_load_events(h, rec.id)
+            let ev_count: u32 = 0u32
+            let ei: u64 = 0u64
+            while ei < events.len() {
+                if !events[ei].raw_blob.is_empty() {
+                    ev_count = ev_count + 1u32
+                }
+                ei = ei + 1u64
+            }
+            body.write_u32(ev_count)
+            let ek: u64 = 0u64
+            while ek < events.len() {
+                if !events[ek].raw_blob.is_empty() {
+                    body.write_lp(events[ek].raw_blob)
+                }
+                ek = ek + 1u64
+            }
+            count = count + 1u32
+        }
+        j = j + 1u64
+    }
+    let next_seq = m.next_seq
+    Os.mutex_unlock(h.mtx)
+
+    let body_bytes = BinWriter.into_vec(move body)
+    let out = BinWriter.with_capacity(20u64 + body_bytes.len())
+    // Magic "BJHB"
+    out.write_u8(66u8)
+    out.write_u8(74u8)
+    out.write_u8(72u8)
+    out.write_u8(66u8)
+    out.write_u32(JQ_BJHB_VERSION)
+    out.write_u64(next_seq)
+    out.write_u32(count)
+    out.write_bytes(body_bytes)
+    .Some(BinWriter.into_vec(move out))
+}
+
+/// Restore packed LE `BJHB` v1 terminal job history into an empty queue (all-or-nothing).
+pub fn jobs_restore_history(data: [u8]) -> bool needs { Os } {
+    if data.is_empty() {
+        return true
+    }
+    let .Some(h) = jq_load_handles() else {
+        return false
+    }
+    let r = BinReader.new(data)
+    let .Some(b0) = r.read_u8() else { return false }
+    let .Some(b1) = r.read_u8() else { return false }
+    let .Some(b2) = r.read_u8() else { return false }
+    let .Some(b3) = r.read_u8() else { return false }
+    if b0 != 66u8 || b1 != 74u8 || b2 != 72u8 || b3 != 66u8 {
+        return false
+    }
+    let .Some(ver) = r.read_u32() else { return false }
+    if ver != JQ_BJHB_VERSION {
+        return false
+    }
+    let .Some(saved_next_seq) = r.read_u64() else { return false }
+    let .Some(count32) = r.read_u32() else { return false }
+    let count = count32.to_u64()
+
+    let recs = Vec.new<JqRecord>()
+    let ev_lists = Vec.new<Vec<JqEvent>>()
+    let max_id: u64 = 0u64
+    let max_seq: u64 = saved_next_seq
+
+    let i: u64 = 0u64
+    while i < count {
+        let .Some(id) = r.read_lp_str() else { return false }
+        let .Some(cmd) = r.read_lp_str() else { return false }
+        let .Some(state) = r.read_u8() else { return false }
+        let .Some(kind) = r.read_u8() else { return false }
+        let .Some(created_ms) = r.read_u64() else { return false }
+        let .Some(started_ms) = r.read_u64() else { return false }
+        let .Some(finished_ms) = r.read_u64() else { return false }
+        let .Some(progress_bits) = r.read_u64() else { return false }
+        let .Some(stage) = r.read_lp_str() else { return false }
+        let .Some(msg_name) = r.read_lp_str() else { return false }
+        let .Some(raw_result) = r.read_lp() else { return false }
+        let .Some(raw_error) = r.read_lp() else { return false }
+        let .Some(raw_params) = r.read_lp() else { return false }
+        let .Some(ev_count32) = r.read_u32() else { return false }
+
+        if id.trim().is_empty() || cmd.trim().is_empty() || !jq_is_terminal(state) {
+            return false
+        }
+        // Reject duplicate job IDs (matches `jobs.rs::restore`).
+        let di: u64 = 0u64
+        while di < recs.len() {
+            if recs[di].id == id {
+                return false
+            }
+            di = di + 1u64
+        }
+
+        let evs = Vec.new<JqEvent>()
+        let ev_n = ev_count32.to_u64()
+        let ei: u64 = 0u64
+        let ev_seq: u64 = 0u64
+        while ei < ev_n {
+            let .Some(ev_blob) = r.read_lp() else { return false }
+            if !ev_blob.is_empty() {
+                ev_seq = ev_seq + 1u64
+                evs.push(JqEvent {
+                    seq: ev_seq,
+                    frame: 0i32,
+                    frames_done: 0i32,
+                    total_frames: 0i32,
+                    progress_bits: JQ_F64_ZERO_BITS,
+                    stage: "",
+                    raw_blob: move ev_blob,
+                })
+            }
+            ei = ei + 1u64
+        }
+
+        if jq_parse_legacy_job_num(id) is .Some(num) {
+            if num > max_id {
+                max_id = num
+            }
+        }
+        let seq = i + 1u64
+        if seq > max_seq {
+            max_seq = seq
+        }
+        let name = if msg_name.is_empty() { cmd.clone() } else { msg_name }
+        let clamped_prog = jq_clamp_f64_bits(progress_bits, JQ_F64_ONE_BITS)
+        recs.push(JqRecord {
+            id: move id,
+            seq: seq,
+            name: move name,
+            cmd: move cmd,
+            kind: kind,
+            state: state,
+            req_id: "",
+            // Filled lazily from `DaemonCtx` at view-encode time if restored before `ctx_install`.
+            session_id: "",
+            progress_bits: clamped_prog,
+            frames_done: 0i32,
+            total_frames: 0i32,
+            last_frame: 0i32,
+            stage: move stage,
+            cancel_requested: state == JOB_CANCELLED,
+            created_ms: created_ms,
+            started_ms: started_ms,
+            finished_ms: finished_ms,
+            cancel_h: 0u64,
+            next_ev_seq: ev_seq,
+            raw_params: move raw_params,
+            raw_result: move raw_result,
+            raw_error: move raw_error,
+            subs: Vec.new<JqSub>(),
+        })
+        ev_lists.push(move evs)
+        i = i + 1u64
+    }
+
+    Os.mutex_lock(h.mtx)
+    let m = jq_load_meta(h)
+    if !m.order.is_empty() || !m.pending.is_empty() {
+        Os.mutex_unlock(h.mtx)
+        return false
+    }
+    let k: u64 = 0u64
+    while k < recs.len() {
+        let rec = recs[k]
+        m.order.push(JqOrderEntry {
+            id: rec.id.clone(),
+            state: rec.state,
+            seq: rec.seq,
+            cmd: rec.cmd.clone(),
+        })
+        jq_save_record(h, rec)
+        jq_save_events(h, rec.id, ev_lists[k])
+        k = k + 1u64
+    }
+    if max_id > m.next_id {
+        m.next_id = max_id
+    }
+    if max_seq > m.next_seq {
+        m.next_seq = max_seq
+    }
+    jq_trim_locked(h, mut m)
+    jq_save_meta(h, m)
+    Os.cond_broadcast(h.cond)
+    Os.mutex_unlock(h.mtx)
+    true
+}
+
+/// Called from `@c_fn("ba_daemon_progress_cb")` during `ba_eng_exec_job`.
+pub fn jobs_on_progress_cb(ctx_id: u64) needs { Os } {
+    let _ = ctx_id
+    let .Some(h) = jq_load_handles() else {
+        return
+    }
+    let raw = os_cb_in_bytes()
+    if raw.is_empty() {
+        return
+    }
+    let r = BinReader.new(raw)
+    let .Some(_seq) = r.read_u64() else { return }
+    let .Some(_ts_ms) = r.read_u64() else { return }
+    let .Some(prog_bits) = r.read_u64() else { return }
+    let .Some(has_prog) = r.read_u8() else { return }
+    let .Some(stage) = r.read_lp_str() else { return }
+    let .Some(_message) = r.read_lp_str() else { return }
+    let .Some(raw_ev) = r.read_lp() else { return }
+    let has_frames = r.remaining() >= 12u64
+    let frame: i32 = 0i32
+    let frames_done: i32 = 0i32
+    let total_frames: i32 = 0i32
+    if has_frames {
+        if r.read_i32() is .Some(v) { frame = v }
+        if r.read_i32() is .Some(v) { frames_done = v }
+        if r.read_i32() is .Some(v) { total_frames = v }
+    }
+
+    Os.mutex_lock(h.mtx)
+    let m = jq_load_meta(h)
+    let target_id = m.running_id.clone()
+    if target_id.is_empty() {
+        let i: u64 = 0u64
+        while i < m.order.len() {
+            if m.order[i].state == JOB_RUNNING {
+                target_id = m.order[i].id.clone()
+                break
+            }
+            i = i + 1u64
+        }
+    }
+    if target_id.is_empty() {
+        Os.mutex_unlock(h.mtx)
+        return
+    }
+    let .Some(rec) = jq_load_record(h, target_id) else {
+        Os.mutex_unlock(h.mtx)
+        return
+    }
+    // Never reopen a terminal job with a racing non-terminal frame event.
+    if jq_is_terminal(rec.state) && !jq_is_terminal_stage(stage) {
+        Os.mutex_unlock(h.mtx)
+        return
+    }
+    if has_prog != 0u8 {
+        rec.progress_bits = jq_clamp_f64_bits(prog_bits, JQ_F64_ONE_BITS)
+    }
+    if has_frames {
+        rec.frames_done = frames_done
+        if total_frames > 0i32 {
+            rec.total_frames = total_frames
+        }
+        rec.last_frame = frame
+    }
+    rec.stage = stage.clone()
+    let ev_frame = rec.last_frame
+    let ev_done = rec.frames_done
+    let ev_total = rec.total_frames
+    let ev_prog = rec.progress_bits
+    jq_append_and_fanout_locked(h, mut rec, ev_frame, ev_done, ev_total, ev_prog, stage, move raw_ev)
+    jq_save_record(h, rec)
+    Os.cond_broadcast(h.cond)
+    Os.mutex_unlock(h.mtx)
+}
+
+/// Called from `@c_fn("ba_daemon_job_cb")` for in-engine `JobBackend` calls.
+pub fn jobs_on_backend_cb(ctx_id: u64, op: u32) -> i32 needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
+    let _ = ctx_id
+    if op == JQ_CB_NOOP {
+        return 0
+    }
+    let input = os_cb_in_bytes()
+    if op == JQ_CB_LIST {
+        let r = BinReader.new(input)
+        let .Some(has_states) = r.read_bool() else {
+            let _ = Os.cb_set_out(jq_encode_err_bsl("INTERNAL_ERROR", "malformed job.list request", ""))
+            return -1
+        }
+        let .Some(states_raw) = r.read_lp() else {
+            let _ = Os.cb_set_out(jq_encode_err_bsl("INTERNAL_ERROR", "malformed job.list states", ""))
+            return -1
+        }
+        let .Some(has_cmd) = r.read_bool() else {
+            let _ = Os.cb_set_out(jq_encode_err_bsl("INTERNAL_ERROR", "malformed job.list cmd flag", ""))
+            return -1
+        }
+        let .Some(cmd) = r.read_lp_str() else {
+            let _ = Os.cb_set_out(jq_encode_err_bsl("INTERNAL_ERROR", "malformed job.list cmd", ""))
+            return -1
+        }
+        let .Some(has_limit) = r.read_bool() else {
+            let _ = Os.cb_set_out(jq_encode_err_bsl("INTERNAL_ERROR", "malformed job.list limit flag", ""))
+            return -1
+        }
+        let .Some(limit) = r.read_u64() else {
+            let _ = Os.cb_set_out(jq_encode_err_bsl("INTERNAL_ERROR", "malformed job.list limit", ""))
+            return -1
+        }
+        let states = if has_states { ba_bridge.decode_bsl(states_raw) } else { Vec.new<str>() }
+        let out = jq_list_filtered(has_states, states, has_cmd, cmd, has_limit, limit)
+        let _ = Os.cb_set_out(out)
+        return 0
+    }
+    if op == JQ_CB_STATUS {
+        let job_id = try { std.text.from_utf8(input)? } catch { std.Malformed { .. } => "" }
+        match jobs_status_bin(job_id) {
+            .Some(view) => {
+                let _ = Os.cb_set_out(view)
+                return 0
+            },
+            .None => {
+                let err = jq_encode_err_bsl("NOT_FOUND", "Unknown job '${job_id}'", jq_not_found_hint(job_id))
+                let _ = Os.cb_set_out(err)
+                return 1
+            },
+        }
+    }
+    if op == JQ_CB_WAIT {
+        let r = BinReader.new(input)
+        let .Some(timeout_ms) = r.read_u64() else {
+            let _ = Os.cb_set_out(jq_encode_err_bsl("INTERNAL_ERROR", "malformed job.wait timeout", ""))
+            return -1
+        }
+        let .Some(job_id) = r.read_lp_str() else {
+            let _ = Os.cb_set_out(jq_encode_err_bsl("INTERNAL_ERROR", "malformed job.wait job_id", ""))
+            return -1
+        }
+        let (found, timed_out, view) = jq_wait_blocking(job_id, timeout_ms)
+        if !found {
+            let err = jq_encode_err_bsl("NOT_FOUND", "Unknown job '${job_id}'", jq_not_found_hint(job_id))
+            let _ = Os.cb_set_out(err)
+            return 1
+        }
+        let w = BinWriter.with_capacity(1u64 + view.len())
+        w.write_bool(timed_out)
+        w.write_bytes(view)
+        let _ = Os.cb_set_out(BinWriter.into_vec(move w))
+        return 0
+    }
+    if op == JQ_CB_CANCEL {
+        let job_id = try { std.text.from_utf8(input)? } catch { std.Malformed { .. } => "" }
+        let res = jq_cancel_inner(job_id, "")
+        if !res.ok {
+            let err = jq_encode_err_bsl(res.err_code, res.err_msg, res.err_hint)
+            let _ = Os.cb_set_out(err)
+            return 1
+        }
+        let cancelled = res.was_queued || res.was_running
+        let st_str = jq_state_str(res.state)
+        let w = BinWriter.with_capacity(8u64 + st_str.len())
+        w.write_bool(cancelled)
+        w.write_lp_str(st_str)
+        let _ = Os.cb_set_out(BinWriter.into_vec(move w))
+        return 0
+    }
+    let _ = Os.cb_set_out(jq_encode_err_bsl("INTERNAL_ERROR", "unknown job_cb opcode", ""))
+    -1
+}
+
+/// Reserved helper thread entrypoint (`THREAD_JOB_HELPER`).
+pub fn jobs_helper_thread(arg: u64) needs { Os } {
+    let _ = arg
+}

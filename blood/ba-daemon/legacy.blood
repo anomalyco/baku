@@ -1,0 +1,1340 @@
+namespace ba_daemon
+
+// Pure-Blood legacy v6 local-socket framing and connection loop.
+//
+// Matches crates/ba-daemon/src/server.rs::connection_loop (lines 852..1745).
+// Zero JSON in Blood: all legacy envelope decoding, admission, validation,
+// control-plane encoding, error encoding, and wake_reply patching go through
+// stateless `ba_bridge.Bridge.eng_proto` (PROTO_LEGACY_*).
+//
+// Wire framing: 4-byte big-endian u32 length prefix (1..=32 MiB) + opaque payload.
+
+priv struct LegacyAdmit {
+    plane: u8,
+    is_async: bool,
+    is_probe: bool,
+    scene_replace: bool,
+    work_kind: u8,
+    job_kind: u8,
+    has_wait: bool,
+    wait_ms: u64,
+    has_job_id: bool,
+    job_id: str,
+    cmd: str,
+    norm_params: Vec<u8>,
+    warnings_bsl: Vec<u8>,
+    extra_bsl: Vec<u8>,
+    extra_kv: Vec<str>,
+}
+
+/// Send a legacy `PARSE_ERROR` frame (no request id) via `PROTO_LEGACY_ENCODE_ERR`.
+pub fn legacy_send_parse_error(fd: i32, msg: str) needs { Os, ba_bridge.Bridge } {
+    let resp = legacy_encode_err(false, "", "PARSE_ERROR", msg, "", "", false, 0u64)
+    if !resp.is_empty() {
+        let _ = proto_write_legacy_frame(fd, resp)
+    }
+}
+
+priv fn legacy_encode_err(
+    has_id: bool,
+    id: str,
+    code: str,
+    msg: str,
+    hint: str,
+    reason: str,
+    retryable: bool,
+    elapsed_bits: u64,
+) -> Vec<u8> needs { ba_bridge.Bridge } {
+    let items = Vec.new<str>()
+    items.push(if has_id { "1" } else { "0" })
+    items.push(id.clone())
+    items.push(code.clone())
+    items.push(msg.clone())
+    items.push(hint.clone())
+    items.push(reason.clone())
+    items.push(if retryable { "1" } else { "0" })
+    items.push("${elapsed_bits}")
+    let bsl = codec_encode_bsl_strs(items)
+    if ba_bridge.Bridge.eng_proto(ba_bridge.PROTO_LEGACY_ENCODE_ERR, bsl) != 0 {
+        return Vec.new<u8>()
+    }
+    ba_bridge.take_out_bytes()
+}
+
+priv fn legacy_encode_ctrl(ctrl_kind: u32, fields: [u8]) -> Vec<u8> needs { ba_bridge.Bridge } {
+    let w = BinWriter.with_capacity(4u64 + fields.len())
+    w.write_u32(ctrl_kind)
+    w.write_bytes(fields)
+    let buf = BinWriter.into_vec(move w)
+    if ba_bridge.Bridge.eng_proto(ba_bridge.PROTO_LEGACY_ENCODE_CTRL, buf) != 0 {
+        return Vec.new<u8>()
+    }
+    ba_bridge.take_out_bytes()
+}
+
+priv fn legacy_write_opt_id(mut w: BinWriter, has_id: bool, id: str) {
+    w.write_bool(has_id)
+    if has_id {
+        w.write_lp_str(id)
+    } else {
+        w.write_u32(0u32)
+    }
+}
+
+priv fn legacy_write_keepalive(fd: i32) -> bool needs { Os, ba_bridge.Bridge } {
+    let empty = Vec.new<u8>()
+    let ka = legacy_encode_ctrl(ba_bridge.CTRL_KEEPALIVE, empty)
+    if ka.is_empty() {
+        return false
+    }
+    proto_write_legacy_frame(fd, ka)
+}
+
+priv fn legacy_encode_stopping(has_id: bool, id: str, elapsed_bits: u64) -> Vec<u8> needs { ba_bridge.Bridge } {
+    let w = BinWriter.with_capacity(24u64 + id.len())
+    legacy_write_opt_id(mut w, has_id, id)
+    w.write_u64(elapsed_bits)
+    legacy_encode_ctrl(ba_bridge.CTRL_STOPPING_ERR, BinWriter.into_vec(move w))
+}
+
+priv fn legacy_encode_parking(
+    has_id: bool,
+    id: str,
+    elapsed_bits: u64,
+    session_id: str,
+) -> Vec<u8> needs { ba_bridge.Bridge } {
+    let w = BinWriter.with_capacity(32u64 + id.len() + session_id.len())
+    legacy_write_opt_id(mut w, has_id, id)
+    w.write_u64(elapsed_bits)
+    w.write_lp_str(session_id)
+    legacy_encode_ctrl(ba_bridge.CTRL_PARKING_ERR, BinWriter.into_vec(move w))
+}
+
+priv fn legacy_encode_auth_err(has_id: bool, id: str, elapsed_bits: u64) -> Vec<u8> needs { ba_bridge.Bridge } {
+    let w = BinWriter.with_capacity(24u64 + id.len())
+    legacy_write_opt_id(mut w, has_id, id)
+    w.write_u64(elapsed_bits)
+    legacy_encode_ctrl(ba_bridge.CTRL_AUTH_ERR, BinWriter.into_vec(move w))
+}
+
+priv fn legacy_encode_protocol_err(has_id: bool, id: str, client_proto: u32) -> Vec<u8> needs { ba_bridge.Bridge } {
+    let w = BinWriter.with_capacity(16u64 + id.len())
+    legacy_write_opt_id(mut w, has_id, id)
+    w.write_u32(client_proto)
+    legacy_encode_ctrl(ba_bridge.CTRL_PROTOCOL_ERR, BinWriter.into_vec(move w))
+}
+
+priv fn legacy_encode_scene_replace_busy(
+    has_id: bool,
+    id: str,
+    elapsed_bits: u64,
+    session_id: str,
+    cmd: str,
+) -> Vec<u8> needs { ba_bridge.Bridge } {
+    let w = BinWriter.with_capacity(48u64 + id.len() + session_id.len() + cmd.len())
+    legacy_write_opt_id(mut w, has_id, id)
+    w.write_u64(elapsed_bits)
+    w.write_u8(1u8) // replacing_scene = true
+    w.write_lp_str(session_id)
+    w.write_lp_str(cmd)
+    legacy_encode_ctrl(ba_bridge.CTRL_SESSION_BUSY, BinWriter.into_vec(move w))
+}
+
+priv fn legacy_job_state_str(state: u8) -> str {
+    if state == JOB_QUEUED {
+        "queued"
+    } else if state == JOB_RUNNING {
+        "running"
+    } else if state == JOB_SUCCEEDED {
+        "succeeded"
+    } else if state == JOB_FAILED {
+        "failed"
+    } else if state == JOB_CANCELLED {
+        "cancelled"
+    } else {
+        "queued"
+    }
+}
+
+priv fn legacy_job_view_state(record_bin: [u8]) -> Option<u8> {
+    let r = BinReader.new(record_bin)
+    let .Some(_id) = r.read_lp() else { return .None }
+    let .Some(_name) = r.read_lp() else { return .None }
+    let .Some(_cmd) = r.read_lp() else { return .None }
+    let .Some(_kind) = r.read_u8() else { return .None }
+    r.read_u8()
+}
+
+priv fn legacy_job_view_stage(record_bin: [u8]) -> str {
+    let r = BinReader.new(record_bin)
+    let .Some(_id) = r.read_lp() else { return "" }
+    let .Some(_name) = r.read_lp() else { return "" }
+    let .Some(_cmd) = r.read_lp() else { return "" }
+    let .Some(_kind) = r.read_u8() else { return "" }
+    let .Some(_state) = r.read_u8() else { return "" }
+    let .Some(_has_qp) = r.read_u8() else { return "" }
+    let .Some(_qp) = r.read_u64() else { return "" }
+    let .Some(_prog) = r.read_u64() else { return "" }
+    let .Some(_fd) = r.read_i32() else { return "" }
+    let .Some(_tf) = r.read_i32() else { return "" }
+    let .Some(_lf) = r.read_i32() else { return "" }
+    match r.read_lp_str() {
+        .Some(s) => s,
+        .None => "",
+    }
+}
+
+priv fn legacy_job_is_terminal(state: u8) -> bool {
+    state == JOB_SUCCEEDED || state == JOB_FAILED || state == JOB_CANCELLED
+}
+
+/// Write `running_view` into `w`:
+///   0 -> idle
+///   1 + lp(cmd) + ms:u64 -> sync request (from ctx_get_running)
+///   2 + lp(cmd) + lp(job_id) + lp(stage) -> running background job
+priv fn legacy_write_running_view(mut w: BinWriter, ctx: DaemonCtx) needs { Os } {
+    if ctx_get_running(ctx) is .Some((cmd, _req_id, started_ns)) {
+        let now = Os.monotonic_ns()
+        let ms = if now <= started_ns { 0u64 } else { (now - started_ns) / 1000000u64 }
+        w.write_u8(1u8)
+        w.write_lp_str(cmd)
+        w.write_u64(ms)
+        return
+    }
+    if jobs_running_summary() is .Some((job_id, cmd)) {
+        let stage = match jobs_status_bin(job_id) {
+            .Some(rec) => legacy_job_view_stage(rec),
+            .None => "",
+        }
+        w.write_u8(2u8)
+        w.write_lp_str(cmd)
+        w.write_lp_str(job_id)
+        w.write_lp_str(stage)
+        return
+    }
+    w.write_u8(0u8)
+}
+
+/// Check if any job is queued or running (called under `ctx.job_gate_mtx`).
+/// Returns encoded `CTRL_SESSION_BUSY` response bytes if busy, else `.None`.
+priv fn legacy_check_session_busy(
+    has_id: bool,
+    id: str,
+    elapsed_bits: u64,
+    session_id: str,
+    cmd: str,
+) -> Option<Vec<u8>> needs { Os, ba_bridge.Bridge } {
+    let filter_items = Vec.new<str>()
+    filter_items.push("state")
+    filter_items.push("queued")
+    filter_items.push("state")
+    filter_items.push("running")
+    filter_items.push("limit")
+    filter_items.push("1")
+    let filter_bsl = codec_encode_bsl_strs(filter_items)
+    let list_bin = jobs_list_bin(filter_bsl)
+    let r = BinReader.new(list_bin)
+    let .Some(_matched) = r.read_u64() else { return .None }
+    let .Some(_total) = r.read_u64() else { return .None }
+    let .Some(queued) = r.read_u64() else { return .None }
+    let .Some(running) = r.read_u64() else { return .None }
+    if queued == 0u64 && running == 0u64 {
+        return .None
+    }
+    let first_id = ""
+    let first_state = if running > 0u64 { "running" } else { "queued" }
+    if r.read_u32() is .Some(cnt) {
+        if cnt > 0u32 {
+            if r.read_lp_str() is .Some(jid) {
+                first_id = jid
+                let _ = r.read_lp()
+                let _ = r.read_lp()
+                let _ = r.read_u8()
+                if r.read_u8() is .Some(st) {
+                    first_state = legacy_job_state_str(st)
+                }
+            }
+        }
+    }
+    if first_id.is_empty() {
+        if jobs_running_summary() is .Some((jid, _jcmd)) {
+            first_id = jid
+            first_state = "running"
+        }
+    }
+    let w = BinWriter.with_capacity(80u64 + id.len() + session_id.len() + cmd.len() + first_id.len())
+    legacy_write_opt_id(mut w, has_id, id)
+    w.write_u64(elapsed_bits)
+    w.write_u8(0u8) // replacing_scene = false
+    w.write_lp_str(session_id)
+    w.write_lp_str(cmd)
+    w.write_u64(queued)
+    w.write_u64(running)
+    w.write_lp_str(first_id)
+    w.write_lp_str(first_state)
+    let resp = legacy_encode_ctrl(ba_bridge.CTRL_SESSION_BUSY, BinWriter.into_vec(move w))
+    .Some(move resp)
+}
+
+/// Patch `_recovered` / `_recovery` for `gpu_downgrade` matching `Shared::wake_reply`.
+/// When `is_ping_probe` is true, peeks without clearing; otherwise clears atomically.
+priv fn legacy_wake_reply(
+    ctx: DaemonCtx,
+    session_id: str,
+    move resp: Vec<u8>,
+    is_ping_probe: bool,
+) -> Vec<u8> needs { Os, ba_bridge.Bridge } {
+    if resp.is_empty() {
+        return resp
+    }
+    let warn = if is_ping_probe {
+        ctx_has_gpu_downgrade(ctx)
+    } else {
+        ctx_take_gpu_downgrade(ctx)
+    }
+    if !warn {
+        return resp
+    }
+    // flags: bit 0 = gpu_downgrade (1), bit 2 = has session_id (4)
+    let w = BinWriter.with_capacity(8u64 + session_id.len() + resp.len())
+    w.write_u32(5u32)
+    w.write_lp_str(session_id)
+    w.write_bytes(resp)
+    let buf = BinWriter.into_vec(move w)
+    if ba_bridge.Bridge.eng_proto(ba_bridge.PROTO_LEGACY_PATCH_WAKE, buf) != 0 {
+        return resp
+    }
+    let patched = ba_bridge.take_out_bytes()
+    if patched.is_empty() { resp } else { patched }
+}
+
+priv fn legacy_parse_admit(raw: [u8]) -> Option<LegacyAdmit> {
+    let r = BinReader.new(raw)
+    let .Some(plane) = r.read_u8() else { return .None }
+    let .Some(is_async) = r.read_bool() else { return .None }
+    let .Some(is_probe) = r.read_bool() else { return .None }
+    let .Some(scene_replace) = r.read_bool() else { return .None }
+    let .Some(work_kind) = r.read_u8() else { return .None }
+    let .Some(job_kind) = r.read_u8() else { return .None }
+    let .Some(has_wait) = r.read_bool() else { return .None }
+    let .Some(wait_ms) = r.read_u64() else { return .None }
+    let .Some(has_job_id) = r.read_bool() else { return .None }
+    let .Some(job_id) = r.read_lp_str() else { return .None }
+    let .Some(cmd) = r.read_lp_str() else { return .None }
+    let .Some(norm_params) = r.read_lp() else { return .None }
+    let .Some(warnings_bsl) = r.read_lp() else { return .None }
+    let .Some(extra_bsl) = r.read_lp() else { return .None }
+    let extra_kv = ba_bridge.decode_bsl(extra_bsl)
+    .Some(LegacyAdmit {
+        plane: plane,
+        is_async: is_async,
+        is_probe: is_probe,
+        scene_replace: scene_replace,
+        work_kind: work_kind,
+        job_kind: job_kind,
+        has_wait: has_wait,
+        wait_ms: wait_ms,
+        has_job_id: has_job_id,
+        job_id: move job_id,
+        cmd: move cmd,
+        norm_params: move norm_params,
+        warnings_bsl: move warnings_bsl,
+        extra_bsl: move extra_bsl,
+        extra_kv: move extra_kv,
+    })
+}
+
+priv fn legacy_validate_job(
+    has_id: bool,
+    id: str,
+    cmd: str,
+    params_blob: [u8],
+    elapsed_bits: u64,
+) -> Option<Vec<u8>> needs { ba_bridge.Bridge } {
+    let items = Vec.new<str>()
+    items.push(cmd.clone())
+    let cmd_bsl = codec_encode_bsl_strs(items)
+    let w = BinWriter.with_capacity(cmd_bsl.len() + params_blob.len())
+    w.write_bytes(cmd_bsl)
+    w.write_bytes(params_blob)
+    let rc = ba_bridge.Bridge.eng_proto(ba_bridge.PROTO_LEGACY_VALIDATE_JOB, BinWriter.into_vec(move w))
+    if rc == 0 {
+        return .None
+    }
+    if rc == 1 {
+        let parts = ba_bridge.decode_bsl(ba_bridge.take_out_bytes())
+        let code = if parts.len() > 0u64 { parts[0].clone() } else { "VALIDATION_ERROR" }
+        let msg = if parts.len() > 1u64 { parts[1].clone() } else { "invalid parameters" }
+        let hint = if parts.len() > 2u64 { parts[2].clone() } else { "" }
+        let resp = legacy_encode_err(has_id, id, code, msg, hint, "", false, elapsed_bits)
+        return .Some(move resp)
+    }
+    let err = ba_bridge.take_err_str()
+    let resp = legacy_encode_err(has_id, id, "VALIDATION_ERROR", err, "", "", false, elapsed_bits)
+    .Some(move resp)
+}
+
+/// Serve a persistent legacy v6 connection; `first_pre` is the already-read
+/// 4-byte big-endian length prefix of the first frame.
+pub fn legacy_serve_conn(
+    ctx: DaemonCtx,
+    fd: i32,
+    first_pre: [u8],
+    meta: DaemonMeta,
+) needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
+    let first = true
+    while !ctx_is_shutdown(ctx) {
+        let len_buf = if first {
+            first = false
+            slice_to_vec(first_pre)
+        } else {
+            match proto_read_exact(ctx, fd, 4u64) {
+                .Ok { data } => move data,
+                .Eof => break,
+                .Truncated { got } => {
+                    legacy_send_parse_error(
+                        fd,
+                        "Invalid request: truncated frame length prefix: got ${got} of 4 bytes",
+                    )
+                    break
+                },
+                .Err => break,
+            }
+        }
+
+        let declared = proto_read_u32_be(len_buf, 0u64).to_u64()
+        if declared == 0u64 {
+            legacy_send_parse_error(fd, "Invalid request: invalid frame length 0")
+            break
+        }
+        if declared > LEGACY_MAX_FRAME_BYTES {
+            legacy_send_parse_error(
+                fd,
+                "Invalid request: invalid frame length ${declared}: exceeds the ${LEGACY_MAX_FRAME_BYTES} byte limit",
+            )
+            break
+        }
+
+        let raw_req = match proto_read_exact(ctx, fd, declared) {
+            .Ok { data } => move data,
+            .Eof | .Truncated { .. } => {
+                legacy_send_parse_error(
+                    fd,
+                    "Invalid request: truncated payload: expected ${declared} bytes",
+                )
+                break
+            },
+            .Err => break,
+        }
+
+        let started_ns = Os.monotonic_ns()
+
+        // Decode envelope via PROTO_LEGACY_DECODE.
+        let drc = ba_bridge.Bridge.eng_proto(ba_bridge.PROTO_LEGACY_DECODE, raw_req)
+        if drc != 0 {
+            if drc == 1 {
+                let err_resp = ba_bridge.take_out_bytes()
+                let _ = proto_write_legacy_frame(fd, err_resp)
+            } else {
+                let err = ba_bridge.take_err_str()
+                legacy_send_parse_error(fd, "Invalid request: ${err}")
+            }
+            break
+        }
+        let dec = ba_bridge.take_out_bytes()
+        let dr = BinReader.new(dec)
+        let .Some(proto_ver) = dr.read_u32() else { break }
+        let .Some(has_id) = dr.read_bool() else { break }
+        let .Some(req_id) = dr.read_lp_str() else { break }
+        let .Some(has_tok) = dr.read_bool() else { break }
+        let .Some(req_tok) = dr.read_lp_str() else { break }
+        let .Some(req_cmd) = dr.read_lp_str() else { break }
+        let .Some(_raw_params) = dr.read_lp() else { break }
+
+        // Protocol version gate (session.ping and session.shutdown answer any version).
+        if proto_ver != PROTOCOL_VERSION
+            && req_cmd != "session.ping"
+            && req_cmd != "session.shutdown"
+        {
+            let resp = legacy_encode_protocol_err(has_id, req_id, proto_ver)
+            if !proto_write_legacy_frame(fd, resp) {
+                break
+            }
+            continue
+        }
+
+        // Constant-time token auth (respects explicit --token "").
+        if meta.has_token && (!has_tok || !os_ct_eq_str(req_tok, meta.token)) {
+            let eb = proto_elapsed_ms_bits(started_ns, Os.monotonic_ns())
+            let resp = legacy_encode_auth_err(has_id, req_id, eb)
+            if !proto_write_legacy_frame(fd, resp) {
+                break
+            }
+            continue
+        }
+
+        // Admit & classify via PROTO_LEGACY_ADMIT.
+        let arc = ba_bridge.Bridge.eng_proto(ba_bridge.PROTO_LEGACY_ADMIT, raw_req)
+        if arc != 0 {
+            if arc == 1 {
+                let err_resp = ba_bridge.take_out_bytes()
+                if !proto_write_legacy_frame(fd, err_resp) {
+                    break
+                }
+                continue
+            }
+            let eb = proto_elapsed_ms_bits(started_ns, Os.monotonic_ns())
+            let err = ba_bridge.take_err_str()
+            let resp = legacy_encode_err(has_id, req_id, "INTERNAL_ERROR", err, "", "", false, eb)
+            if !proto_write_legacy_frame(fd, resp) {
+                break
+            }
+            continue
+        }
+        let .Some(adm) = legacy_parse_admit(ba_bridge.take_out_bytes()) else {
+            break
+        }
+
+        // Special routes matching server.rs::connection_loop lines 953..1005.
+        let route = match proto_bsl_kv_get(adm.extra_kv, "route") {
+            .Some(v) => v,
+            .None => "",
+        }
+        if route == "session_rpc" {
+            legacy_handle_session_rpc(ctx, fd, adm, raw_req, meta)
+            break
+        }
+        if route == "park_clean" {
+            if !legacy_handle_park_clean(ctx, fd, has_id, req_id, adm, meta, started_ns) {
+                break
+            }
+            continue
+        }
+        if route == "observe" {
+            observe_serve_legacy(ctx, fd, raw_req, meta.runtime_root)
+            break
+        }
+
+        // Admission gate for parking: probes stay answerable without counting in_flight.
+        let effective_probe = legacy_is_effective_probe(ctx, adm)
+        let entered = false
+        if !effective_probe {
+            if !ctx_in_flight_enter(ctx) {
+                let eb = proto_elapsed_ms_bits(started_ns, Os.monotonic_ns())
+                let resp = if ctx_is_stopping(ctx) {
+                    legacy_encode_stopping(has_id, req_id, eb)
+                } else {
+                    legacy_encode_parking(has_id, req_id, eb, meta.session_id)
+                }
+                if !proto_write_legacy_frame(fd, resp) {
+                    break
+                }
+                continue
+            }
+            entered = true
+        }
+
+        let keep_open = legacy_handle_admitted(
+            ctx,
+            fd,
+            has_id,
+            req_id,
+            adm,
+            raw_req,
+            meta,
+            started_ns,
+        )
+        if entered {
+            proto_in_flight_leave_wake(ctx)
+        }
+        if !keep_open {
+            break
+        }
+    }
+}
+
+priv fn legacy_is_effective_probe(ctx: DaemonCtx, adm: LegacyAdmit) -> bool needs { Os } {
+    if adm.is_async {
+        return false
+    }
+    if adm.cmd == "session.status" {
+        return !ctx_get_status(ctx).is_empty()
+    }
+    if adm.cmd == "config.get" {
+        return !ctx_get_config(ctx).is_empty()
+    }
+    adm.is_probe
+}
+
+priv fn legacy_handle_session_rpc(
+    ctx: DaemonCtx,
+    fd: i32,
+    adm: LegacyAdmit,
+    raw_req: [u8],
+    meta: DaemonMeta,
+) needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
+    if adm.cmd == "ext.list" || adm.cmd == "session.ext_list" {
+        let ext = match proto_bsl_kv_get(adm.extra_kv, "extensions") {
+            .Some(v) => v,
+            .None => "",
+        }
+        let w = BinWriter.with_capacity(8u64 + ext.len())
+        w.write_u32(2u32) // sub 2 = legacy 4-byte-BE-framed ExtList
+        w.write_lp_str(ext)
+        if ba_bridge.Bridge.eng_proto(ba_bridge.PROTO_BKU1_SESSION_RPC, BinWriter.into_vec(move w)) == 0 {
+            let framed = ba_bridge.take_out_bytes()
+            let _ = proto_write_all(fd, framed)
+            return
+        }
+    }
+    // Delegate other legacy watch/session_rpc queries to observe_serve_legacy.
+    observe_serve_legacy(ctx, fd, raw_req, meta.runtime_root)
+}
+
+priv fn legacy_handle_park_clean(
+    ctx: DaemonCtx,
+    fd: i32,
+    has_id: bool,
+    req_id: str,
+    adm: LegacyAdmit,
+    meta: DaemonMeta,
+    started_ns: u64,
+) -> bool needs { Os, ba_bridge.Bridge } {
+    let epoch = ctx_work_sequence(ctx)
+    let target = match proto_bsl_kv_get(adm.extra_kv, "target") { .Some(v) => v, .None => "" }
+    let req_build = match proto_bsl_kv_get(adm.extra_kv, "build") { .Some(v) => v, .None => "" }
+    let req_pid = match proto_bsl_kv_get(adm.extra_kv, "pid") { .Some(v) => v, .None => "" }
+    let req_sess = match proto_bsl_kv_get(adm.extra_kv, "session") { .Some(v) => v, .None => "" }
+
+    let my_build = if ba_bridge.rt_call_empty(ba_bridge.RT_BUILD_ID) == 0 {
+        ba_bridge.take_out_str()
+    } else {
+        ""
+    }
+    let my_pid = "${Os.getpid()}"
+
+    let eligible = meta.has_token
+        && !target.is_empty()
+        && target != "unknown"
+        && !my_build.is_empty()
+        && req_build == my_build
+        && req_pid == my_pid
+        && req_sess == meta.session_id
+        && !ctx_is_stopping(ctx)
+        && !ctx_is_parking(ctx)
+        && Os.atomic_load(ctx.in_flight) == 0u64
+        && jobs_is_idle()
+
+    let parked = false
+    if eligible {
+        let reply_chan = Os.chan_new()
+        if reply_chan != 0u64 {
+            Os.chan_retain(reply_chan)
+            let tb = str_to_bytes(target)
+            let src = Os.chan_send(ctx.actor_chan, MSG_PARK_CLEAN, reply_chan, epoch, tb)
+            if src != 0 {
+                Os.chan_release(reply_chan)
+            } else {
+                loop {
+                    match os_chan_recv_timeout(reply_chan, KEEPALIVE_INTERVAL_MS.to_i64()) {
+                        .Msg { id, data, .. } => {
+                            if data.len() >= 1u64 {
+                                parked = data[0] != 0u8
+                            } else {
+                                parked = id != 0u64
+                            }
+                            break
+                        },
+                        .Empty => {
+                            if !legacy_write_keepalive(fd) {
+                                parked = false
+                                break
+                            }
+                        },
+                        .Closed | .Err => {
+                            parked = false
+                            break
+                        },
+                    }
+                }
+            }
+            Os.chan_close(reply_chan)
+            Os.chan_release(reply_chan)
+        }
+    }
+
+    let eb = proto_elapsed_ms_bits(started_ns, Os.monotonic_ns())
+    let w = BinWriter.with_capacity(24u64 + req_id.len())
+    legacy_write_opt_id(mut w, has_id, req_id)
+    w.write_u64(eb)
+    w.write_bool(parked)
+    let resp = legacy_encode_ctrl(ba_bridge.CTRL_UPGRADE, BinWriter.into_vec(move w))
+    proto_write_legacy_frame(fd, resp)
+}
+
+priv fn legacy_handle_admitted(
+    ctx: DaemonCtx,
+    fd: i32,
+    has_id: bool,
+    req_id: str,
+    adm: LegacyAdmit,
+    raw_req: [u8],
+    meta: DaemonMeta,
+    started_ns: u64,
+) -> bool needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
+    if adm.cmd.starts_with("job.") || adm.cmd == "config.get" {
+        let _ = ctx_claim(ctx, adm.cmd)
+    }
+
+    if adm.cmd == "job.wait" {
+        return legacy_handle_job_wait(ctx, fd, has_id, req_id, adm, started_ns)
+    }
+
+    if adm.cmd.starts_with("job.") {
+        let resp = legacy_handle_job_control(has_id, req_id, adm, started_ns)
+        return proto_write_legacy_frame(fd, resp)
+    }
+
+    // Control plane (answered directly without actor hop and WITHOUT ctx_mark_work).
+    if !adm.is_async {
+        if legacy_try_control_plane(ctx, has_id, req_id, adm, meta, started_ns) is .Some(resp) {
+            let patched = legacy_wake_reply(ctx, meta.session_id, move resp, adm.cmd == "session.ping")
+            return proto_write_legacy_frame(fd, patched)
+        }
+    }
+
+    if ctx_is_stopping(ctx) {
+        let eb = proto_elapsed_ms_bits(started_ns, Os.monotonic_ns())
+        let resp = legacy_encode_stopping(has_id, req_id, eb)
+        return proto_write_legacy_frame(fd, resp)
+    }
+
+    if adm.is_async {
+        let resp = legacy_submit_job(ctx, has_id, req_id, adm, meta, started_ns)
+        let patched = legacy_wake_reply(ctx, meta.session_id, move resp, false)
+        return proto_write_legacy_frame(fd, patched)
+    }
+
+    legacy_dispatch_sync(ctx, fd, has_id, req_id, adm, raw_req, meta, started_ns)
+}
+
+priv fn legacy_try_control_plane(
+    ctx: DaemonCtx,
+    has_id: bool,
+    req_id: str,
+    adm: LegacyAdmit,
+    meta: DaemonMeta,
+    started_ns: u64,
+) -> Option<Vec<u8>> needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
+    if adm.cmd == "session.status" {
+        let status_blob = ctx_get_status(ctx)
+        if status_blob.is_empty() {
+            return .None
+        }
+        let now = Os.monotonic_ns()
+        let eb = proto_elapsed_ms_bits(started_ns, now)
+        let uptime_ms = if now <= ctx.started_ns { 0u64 } else { (now - ctx.started_ns) / 1000000u64 }
+        let w = BinWriter.with_capacity(64u64 + req_id.len() + status_blob.len())
+        legacy_write_opt_id(mut w, has_id, req_id)
+        w.write_u64(eb)
+        w.write_u64(uptime_ms)
+        w.write_bool(ctx_is_gpu(ctx))
+        w.write_lp(status_blob)
+        legacy_write_running_view(mut w, ctx)
+        return .Some(legacy_encode_ctrl(ba_bridge.CTRL_SESSION_STATUS, BinWriter.into_vec(move w)))
+    }
+
+    if adm.plane != 0u8 {
+        return .None
+    }
+
+    if adm.cmd == "session.ping" {
+        // session.ping with init_gpu=true has is_probe=false and runs on the actor.
+        if !adm.is_probe {
+            return .None
+        }
+        let now = Os.monotonic_ns()
+        let eb = proto_elapsed_ms_bits(started_ns, now)
+        if legacy_validate_job(has_id, req_id, adm.cmd, adm.norm_params, eb) is .Some(err_resp) {
+            return .Some(move err_resp)
+        }
+        let uptime_ms = if now <= ctx.started_ns { 0u64 } else { (now - ctx.started_ns) / 1000000u64 }
+        let unclaimed = false
+        let lease_rem_ms: u64 = 0u64
+        if ctx_unclaimed_remaining_ns(ctx) is .Some(rem_ns) {
+            unclaimed = true
+            lease_rem_ms = rem_ns / 1000000u64
+        }
+        let w = BinWriter.with_capacity(128u64 + req_id.len() + meta.session_id.len() + meta.blender_version.len())
+        legacy_write_opt_id(mut w, has_id, req_id)
+        w.write_u64(eb)
+        w.write_lp_str(meta.session_id)
+        w.write_lp_str(meta.blender_version)
+        w.write_u64(uptime_ms)
+        w.write_bool(ctx_is_gpu(ctx))
+        w.write_bool(ctx_is_stopping(ctx))
+        w.write_bool(ctx_is_parking(ctx))
+        w.write_bool(unclaimed)
+        w.write_u64(lease_rem_ms)
+        legacy_write_running_view(mut w, ctx)
+        return .Some(legacy_encode_ctrl(ba_bridge.CTRL_PING, BinWriter.into_vec(move w)))
+    }
+
+    if adm.cmd == "session.shutdown" {
+        let eb = proto_elapsed_ms_bits(started_ns, Os.monotonic_ns())
+        if legacy_validate_job(has_id, req_id, adm.cmd, adm.norm_params, eb) is .Some(err_resp) {
+            return .Some(move err_resp)
+        }
+        Os.mutex_lock(ctx.upgrade_mtx)
+        let committed = Os.atomic_load(ctx.upgrade_committed) != 0u64
+        if committed {
+            Os.mutex_unlock(ctx.upgrade_mtx)
+            return .Some(legacy_encode_parking(has_id, req_id, eb, meta.session_id))
+        }
+        Os.atomic_store(ctx.stop_requested, 1u64)
+        Os.mutex_unlock(ctx.upgrade_mtx)
+
+        if jobs_running_summary() is .Some((jid, _jcmd)) {
+            let _ = jobs_cancel(jid, "session shutdown")
+        }
+        ba_bridge.Bridge.eng_cancel_render(1u32)
+        ctx_wake_actor(ctx)
+
+        let w = BinWriter.with_capacity(32u64 + req_id.len() + meta.session_id.len())
+        legacy_write_opt_id(mut w, has_id, req_id)
+        w.write_u64(eb)
+        w.write_lp_str(meta.session_id)
+        return .Some(legacy_encode_ctrl(ba_bridge.CTRL_SHUTDOWN, BinWriter.into_vec(move w)))
+    }
+
+    if adm.cmd == "config.get" {
+        let cfg_blob = ctx_get_config(ctx)
+        if cfg_blob.is_empty() {
+            return .None
+        }
+        let eb = proto_elapsed_ms_bits(started_ns, Os.monotonic_ns())
+        if legacy_validate_job(has_id, req_id, adm.cmd, adm.norm_params, eb) is .Some(err_resp) {
+            return .Some(move err_resp)
+        }
+        let w = BinWriter.with_capacity(32u64 + req_id.len() + cfg_blob.len())
+        legacy_write_opt_id(mut w, has_id, req_id)
+        w.write_u64(eb)
+        w.write_lp(cfg_blob)
+        return .Some(legacy_encode_ctrl(ba_bridge.CTRL_CONFIG_GET, BinWriter.into_vec(move w)))
+    }
+
+    .None
+}
+
+priv fn legacy_handle_job_control(
+    has_id: bool,
+    req_id: str,
+    adm: LegacyAdmit,
+    started_ns: u64,
+) -> Vec<u8> needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
+    let eb = proto_elapsed_ms_bits(started_ns, Os.monotonic_ns())
+    if legacy_validate_job(has_id, req_id, adm.cmd, adm.norm_params, eb) is .Some(err_resp) {
+        return err_resp
+    }
+
+    if adm.cmd == "job.list" {
+        let list_bin = jobs_list_bin(adm.extra_bsl)
+        let w = BinWriter.with_capacity(24u64 + req_id.len() + list_bin.len())
+        legacy_write_opt_id(mut w, has_id, req_id)
+        w.write_u64(proto_elapsed_ms_bits(started_ns, Os.monotonic_ns()))
+        w.write_bytes(list_bin)
+        return legacy_encode_ctrl(ba_bridge.CTRL_JOB_LIST, BinWriter.into_vec(move w))
+    }
+
+    if adm.cmd == "job.status" {
+        if !adm.has_job_id || adm.job_id.is_empty() {
+            return legacy_encode_err(
+                has_id, req_id, "VALIDATION_ERROR", "Missing required parameter 'job_id'", "", "", false, eb,
+            )
+        }
+        match jobs_status_bin(adm.job_id) {
+            .Some(rec) => {
+                let w = BinWriter.with_capacity(24u64 + req_id.len() + rec.len())
+                legacy_write_opt_id(mut w, has_id, req_id)
+                w.write_u64(proto_elapsed_ms_bits(started_ns, Os.monotonic_ns()))
+                w.write_bytes(rec)
+                return legacy_encode_ctrl(ba_bridge.CTRL_JOB_STATUS, BinWriter.into_vec(move w))
+            },
+            .None => {
+                return legacy_encode_err(
+                    has_id, req_id, "NOT_FOUND", "Job '${adm.job_id}' not found",
+                    "Call job.list to see known jobs.", "", false, eb,
+                )
+            },
+        }
+    }
+
+    if adm.cmd == "job.cancel" {
+        if !adm.has_job_id || adm.job_id.is_empty() {
+            return legacy_encode_err(
+                has_id, req_id, "VALIDATION_ERROR", "Missing required parameter 'job_id'", "", "", false, eb,
+            )
+        }
+        let prior_active = match jobs_status_bin(adm.job_id) {
+            .Some(rec) => match legacy_job_view_state(rec) {
+                .Some(st) => !legacy_job_is_terminal(st),
+                .None => false,
+            },
+            .None => false,
+        }
+        let res = jobs_cancel(adm.job_id, "cancelled by client")
+        if !res.ok {
+            let code = if res.err_code.is_empty() { "NOT_FOUND" } else { res.err_code }
+            let msg = if res.err_msg.is_empty() { "Job '${adm.job_id}' not found" } else { res.err_msg }
+            return legacy_encode_err(has_id, req_id, code, msg, "", "", false, eb)
+        }
+        let cancelled = res.was_running || prior_active
+        let state_str = match legacy_job_view_state(res.record_bin) {
+            .Some(st) => legacy_job_state_str(st),
+            .None => if res.was_running { "running" } else { "cancelled" },
+        }
+        let w = BinWriter.with_capacity(48u64 + req_id.len() + adm.job_id.len() + state_str.len())
+        legacy_write_opt_id(mut w, has_id, req_id)
+        w.write_u64(proto_elapsed_ms_bits(started_ns, Os.monotonic_ns()))
+        w.write_lp_str(adm.job_id)
+        w.write_bool(cancelled)
+        w.write_lp_str(state_str)
+        return legacy_encode_ctrl(ba_bridge.CTRL_JOB_CANCEL, BinWriter.into_vec(move w))
+    }
+
+    legacy_encode_err(
+        has_id,
+        req_id,
+        "UNKNOWN_COMMAND",
+        "Unknown job command '${adm.cmd}'",
+        "Available job commands: job.list, job.status, job.wait, job.cancel.",
+        "",
+        false,
+        eb,
+    )
+}
+
+priv fn legacy_write_job_event(fd: i32, event_bin: [u8]) -> bool needs { Os, ba_bridge.Bridge } {
+    if event_bin.is_empty() {
+        return true
+    }
+    // event_bin is already the exact CTRL_JOB_WAIT_EVENT fields (from jobs.blood).
+    let frame = legacy_encode_ctrl(ba_bridge.CTRL_JOB_WAIT_EVENT, event_bin)
+    if frame.is_empty() {
+        return true
+    }
+    proto_write_legacy_frame(fd, frame)
+}
+
+priv fn legacy_handle_job_wait(
+    ctx: DaemonCtx,
+    fd: i32,
+    has_id: bool,
+    req_id: str,
+    adm: LegacyAdmit,
+    started_ns: u64,
+) -> bool needs { Os, ba_bridge.Bridge } {
+    let eb0 = proto_elapsed_ms_bits(started_ns, Os.monotonic_ns())
+    if legacy_validate_job(has_id, req_id, adm.cmd, adm.norm_params, eb0) is .Some(err_resp) {
+        return proto_write_legacy_frame(fd, err_resp)
+    }
+    if !adm.has_job_id || adm.job_id.is_empty() {
+        let resp = legacy_encode_err(
+            has_id, req_id, "VALIDATION_ERROR", "Missing required parameter 'job_id'", "", "", false, eb0,
+        )
+        return proto_write_legacy_frame(fd, resp)
+    }
+
+    let stream_progress = match proto_bsl_kv_get(adm.extra_kv, "stream") {
+        .Some(v) => v == "1" || v == "true",
+        .None => false,
+    }
+
+    let sub = jobs_subscribe(adm.job_id, 0u64)
+    if !sub.found {
+        let resp = legacy_encode_err(
+            has_id, req_id, "NOT_FOUND", "Job '${adm.job_id}' not found",
+            "Call job.list to see known jobs.", "", false, eb0,
+        )
+        return proto_write_legacy_frame(fd, resp)
+    }
+
+    let has_deadline = adm.has_wait
+    let max_u64: u64 = 18446744073709551615u64
+    let deadline_ns = if has_deadline {
+        let dur_ns = if adm.wait_ms > max_u64 / 1000000u64 { max_u64 } else { adm.wait_ms * 1000000u64 }
+        if max_u64 - started_ns < dur_ns { max_u64 } else { started_ns + dur_ns }
+    } else {
+        0u64
+    }
+
+    let owns_chan = !sub.terminal && sub.chan != 0u64
+    if stream_progress {
+        let i: u64 = 0u64
+        while i < sub.initial_events.len() {
+            if !legacy_write_job_event(fd, sub.initial_events[i]) {
+                if owns_chan {
+                    jobs_unsubscribe(adm.job_id, sub.sub_id)
+                    Os.chan_release(sub.chan)
+                }
+                return false
+            }
+            i = i + 1u64
+        }
+    }
+
+    let timed_out = false
+    let client_ok = true
+    let saw_term = sub.terminal
+    let term_rec = Vec.new<u8>()
+    let spoke_ns = Os.monotonic_ns()
+
+    if owns_chan {
+        while !ctx_is_shutdown(ctx) {
+            let now = Os.monotonic_ns()
+            if has_deadline && now >= deadline_ns {
+                timed_out = true
+                break
+            }
+            let slice_ms: u64 = if has_deadline {
+                let rem_ms = (deadline_ns - now + 999999u64) / 1000000u64
+                if rem_ms < 100u64 { rem_ms } else { 100u64 }
+            } else {
+                100u64
+            }
+
+            match os_chan_recv_timeout(sub.chan, slice_ms.to_i64()) {
+                .Msg { tag, data, .. } => {
+                    if tag == 1u32 {
+                        if stream_progress && !data.is_empty() {
+                            if !legacy_write_job_event(fd, data) {
+                                client_ok = false
+                                break
+                            }
+                            spoke_ns = Os.monotonic_ns()
+                        }
+                    } else if tag == 2u32 {
+                        saw_term = true
+                        term_rec = move data
+                        break
+                    }
+                },
+                .Empty => {
+                    if Os.peer_closed(fd) != 0 {
+                        client_ok = false
+                        break
+                    }
+                    let t = Os.monotonic_ns()
+                    let elapsed = if t <= spoke_ns { 0u64 } else { t - spoke_ns }
+                    if elapsed >= KEEPALIVE_INTERVAL_NS {
+                        if !legacy_write_keepalive(fd) {
+                            client_ok = false
+                            break
+                        }
+                        spoke_ns = Os.monotonic_ns()
+                    }
+                },
+                .Closed | .Err => {
+                    saw_term = true
+                    break
+                },
+            }
+        }
+
+        // Drain any remaining queued progress/terminal events before writing the final frame.
+        if client_ok && !saw_term {
+            loop {
+                match os_chan_try_recv(sub.chan) {
+                    .Msg { tag, data, .. } => {
+                        if tag == 1u32 {
+                            if stream_progress && !data.is_empty() && !legacy_write_job_event(fd, data) {
+                                client_ok = false
+                                break
+                            }
+                        } else if tag == 2u32 {
+                            saw_term = true
+                            timed_out = false
+                            term_rec = move data
+                            break
+                        }
+                    },
+                    _ => break,
+                }
+            }
+        }
+
+        if !saw_term {
+            jobs_unsubscribe(adm.job_id, sub.sub_id)
+        }
+        Os.chan_release(sub.chan)
+    }
+
+    if !client_ok {
+        return false
+    }
+
+    let final_rec = if !term_rec.is_empty() {
+        move term_rec
+    } else {
+        match jobs_status_bin(adm.job_id) {
+            .Some(rec) => move rec,
+            .None => sub.record_bin,
+        }
+    }
+    let eb = proto_elapsed_ms_bits(started_ns, Os.monotonic_ns())
+    let w = BinWriter.with_capacity(28u64 + req_id.len() + final_rec.len())
+    legacy_write_opt_id(mut w, has_id, req_id)
+    w.write_u64(eb)
+    w.write_bool(timed_out)
+    w.write_bytes(final_rec)
+    let resp = legacy_encode_ctrl(ba_bridge.CTRL_JOB_WAIT_DONE, BinWriter.into_vec(move w))
+    proto_write_legacy_frame(fd, resp)
+}
+
+priv fn legacy_submit_job(
+    ctx: DaemonCtx,
+    has_id: bool,
+    req_id: str,
+    adm: LegacyAdmit,
+    meta: DaemonMeta,
+    started_ns: u64,
+) -> Vec<u8> needs { Os, ba_bridge.Bridge } {
+    let eb0 = proto_elapsed_ms_bits(started_ns, Os.monotonic_ns())
+    if legacy_validate_job(has_id, req_id, adm.cmd, adm.norm_params, eb0) is .Some(err_resp) {
+        return err_resp
+    }
+
+    let scene_replace = adm.scene_replace || ctx_replaces_scene(adm.cmd)
+    let requested_id = if adm.has_job_id { adm.job_id.clone() } else { "" }
+
+    Os.mutex_lock(ctx.job_gate_mtx)
+    if ctx_is_stopping(ctx) {
+        Os.mutex_unlock(ctx.job_gate_mtx)
+        return legacy_encode_stopping(has_id, req_id, eb0)
+    }
+    if ctx_is_parking(ctx) {
+        Os.mutex_unlock(ctx.job_gate_mtx)
+        return legacy_encode_parking(has_id, req_id, eb0, meta.session_id)
+    }
+    if scene_replace {
+        if legacy_check_session_busy(has_id, req_id, eb0, meta.session_id, adm.cmd) is .Some(busy) {
+            Os.mutex_unlock(ctx.job_gate_mtx)
+            return busy
+        }
+    }
+    if ctx_scene_replace_pending(ctx) {
+        Os.mutex_unlock(ctx.job_gate_mtx)
+        return legacy_encode_scene_replace_busy(has_id, req_id, eb0, meta.session_id, adm.cmd)
+    }
+
+    let _ = ctx_claim(ctx, adm.cmd)
+    let res = jobs_submit(adm.cmd, adm.job_kind, adm.norm_params, req_id, requested_id)
+    Os.mutex_unlock(ctx.job_gate_mtx)
+
+    let eb = proto_elapsed_ms_bits(started_ns, Os.monotonic_ns())
+    if !res.ok {
+        let code = if res.err_code.is_empty() { "INTERNAL_ERROR" } else { res.err_code }
+        let msg = if res.err_msg.is_empty() { "failed to submit job" } else { res.err_msg }
+        return legacy_encode_err(has_id, req_id, code, msg, "", "", false, eb)
+    }
+
+    ctx_wake_actor(ctx)
+
+    let state_str = match legacy_job_view_state(res.record_bin) {
+        .Some(st) => legacy_job_state_str(st),
+        .None => "queued",
+    }
+    let w = BinWriter.with_capacity(64u64 + req_id.len() + res.job_id.len() + adm.cmd.len() + meta.session_id.len())
+    legacy_write_opt_id(mut w, has_id, req_id)
+    w.write_u64(eb)
+    w.write_lp_str(res.job_id)
+    w.write_lp_str(adm.cmd)
+    w.write_lp_str(state_str)
+    w.write_lp_str(meta.session_id)
+    legacy_encode_ctrl(ba_bridge.CTRL_JOB_SUBMITTED, BinWriter.into_vec(move w))
+}
+
+priv fn legacy_dispatch_sync(
+    ctx: DaemonCtx,
+    fd: i32,
+    has_id: bool,
+    req_id: str,
+    adm: LegacyAdmit,
+    raw_req: [u8],
+    meta: DaemonMeta,
+    started_ns: u64,
+) -> bool needs { Os, ba_bridge.Bridge } {
+    let scene_replace = adm.scene_replace || ctx_replaces_scene(adm.cmd)
+
+    // Check if this is a direct-interceptable `program.run` so Blood's hotload.blood owns dlopen.
+    let is_blood_prog = false
+    let plugin_path = ""
+    if adm.cmd == "program.run" {
+        if ba_bridge.Bridge.eng_proto(ba_bridge.PROTO_LEGACY_EXTRACT_PROG, raw_req) == 0 {
+            let pr = BinReader.new(ba_bridge.take_out_bytes())
+            if pr.read_lp_str() is .Some(pp) {
+                if !pp.is_empty() {
+                    plugin_path = pp
+                    is_blood_prog = true
+                }
+            }
+        }
+    }
+
+    let reply_chan = Os.chan_new()
+    let cancel_h = Os.atomic32_new(0u32)
+    if reply_chan == 0u64 || cancel_h == 0u64 {
+        if reply_chan != 0u64 { Os.chan_release(reply_chan) }
+        if cancel_h != 0u64 { Os.atomic32_release(cancel_h) }
+        let eb = proto_elapsed_ms_bits(started_ns, Os.monotonic_ns())
+        let resp = legacy_encode_stopping(has_id, req_id, eb)
+        let _ = proto_write_legacy_frame(fd, resp)
+        return false
+    }
+
+    let msg_tag = MSG_DISPATCH
+    let msg_bytes = if is_blood_prog {
+        msg_tag = MSG_RUN_BLOOD
+        let w = BinWriter.with_capacity(8u64 + plugin_path.len() + raw_req.len())
+        w.write_lp_str(plugin_path)
+        w.write_lp(raw_req)
+        BinWriter.into_vec(move w)
+    } else {
+        let pf_flags: u8 = match proto_bsl_kv_get(adm.extra_kv, "pf_flags") {
+            .Some(v) => match proto_parse_u64_dec(v) {
+                .Some(n) => (n & 0xffu64).to_u8(),
+                .None => 0u8,
+            },
+            .None => 0u8,
+        }
+        let rw = BinWriter.with_capacity(16u64 + raw_req.len() + adm.warnings_bsl.len())
+        rw.write_u8(adm.work_kind)
+        rw.write_i32(0i32) // frame_i32 (used only for SetFrame)
+        rw.write_u8(pf_flags)
+        rw.write_lp(raw_req)
+        rw.write_lp(adm.warnings_bsl)
+        let req_bin = BinWriter.into_vec(move rw)
+
+        let mw = BinWriter.with_capacity(16u64 + adm.cmd.len() + req_id.len() + req_bin.len())
+        mw.write_bool(scene_replace)
+        mw.write_lp_str(adm.cmd)
+        mw.write_lp_str(req_id)
+        mw.write_lp(req_bin)
+        BinWriter.into_vec(move mw)
+    }
+
+    Os.mutex_lock(ctx.job_gate_mtx)
+    let eb0 = proto_elapsed_ms_bits(started_ns, Os.monotonic_ns())
+    if ctx_is_stopping(ctx) {
+        Os.mutex_unlock(ctx.job_gate_mtx)
+        Os.chan_release(reply_chan)
+        Os.atomic32_release(cancel_h)
+        return proto_write_legacy_frame(fd, legacy_encode_stopping(has_id, req_id, eb0))
+    }
+    if ctx_is_parking(ctx) {
+        Os.mutex_unlock(ctx.job_gate_mtx)
+        Os.chan_release(reply_chan)
+        Os.atomic32_release(cancel_h)
+        return proto_write_legacy_frame(fd, legacy_encode_parking(has_id, req_id, eb0, meta.session_id))
+    }
+    if scene_replace {
+        if legacy_check_session_busy(has_id, req_id, eb0, meta.session_id, adm.cmd) is .Some(busy) {
+            Os.mutex_unlock(ctx.job_gate_mtx)
+            Os.chan_release(reply_chan)
+            Os.atomic32_release(cancel_h)
+            return proto_write_legacy_frame(fd, busy)
+        }
+    }
+
+    let _ = ctx_claim(ctx, adm.cmd)
+    if scene_replace {
+        ctx_begin_scene_replace(ctx)
+    }
+    // Retain one ref each for the actor thread (actor always releases both).
+    Os.chan_retain(reply_chan)
+    Os.atomic32_retain(cancel_h)
+    let send_rc = Os.chan_send(ctx.actor_chan, msg_tag, reply_chan, cancel_h, msg_bytes)
+    if send_rc != 0 && scene_replace {
+        ctx_end_scene_replace(ctx)
+    }
+    Os.mutex_unlock(ctx.job_gate_mtx)
+
+    if send_rc != 0 {
+        Os.chan_release(reply_chan)
+        Os.atomic32_release(cancel_h)
+        Os.chan_release(reply_chan)
+        Os.atomic32_release(cancel_h)
+        let resp = legacy_encode_stopping(has_id, req_id, eb0)
+        let _ = proto_write_legacy_frame(fd, resp)
+        return false
+    }
+
+    // Wait on reply_chan while monitoring peer disconnect and emitting keepalives.
+    // Even after disconnect, keep waiting until the actor replies/closes so the
+    // caller's in_flight guard stays held until execution finishes (server.rs:1206).
+    let spoke_ns = Os.monotonic_ns()
+    let gone = false
+    let keep_open = false
+    loop {
+        match os_chan_recv_timeout(reply_chan, 100i64) {
+            .Msg { tag, data, .. } => {
+                if !gone {
+                    if tag == 0u32 && !data.is_empty() {
+                        let patched = legacy_wake_reply(ctx, meta.session_id, move data, false)
+                        keep_open = proto_write_legacy_frame(fd, patched)
+                    } else {
+                        let eb = proto_elapsed_ms_bits(started_ns, Os.monotonic_ns())
+                        let msg = try {
+                            std.text.from_utf8(data)?
+                        } catch {
+                            std.Malformed { .. } => "",
+                        }
+                        let resp = if msg.is_empty() {
+                            legacy_encode_stopping(has_id, req_id, eb)
+                        } else {
+                            legacy_encode_err(has_id, req_id, "INTERNAL_ERROR", msg, "", "", false, eb)
+                        }
+                        keep_open = proto_write_legacy_frame(fd, resp)
+                    }
+                }
+                break
+            },
+            .Empty => {
+                if gone {
+                    if ctx_is_shutdown(ctx) {
+                        break
+                    }
+                    continue
+                }
+                if Os.peer_closed(fd) != 0 {
+                    ctx_client_gone(ctx, cancel_h)
+                    gone = true
+                } else {
+                    let now = Os.monotonic_ns()
+                    let elapsed = if now <= spoke_ns { 0u64 } else { now - spoke_ns }
+                    if elapsed >= KEEPALIVE_INTERVAL_NS {
+                        if !legacy_write_keepalive(fd) {
+                            ctx_client_gone(ctx, cancel_h)
+                            gone = true
+                        }
+                        spoke_ns = Os.monotonic_ns()
+                    }
+                }
+            },
+            .Closed | .Err => {
+                if !gone {
+                    let eb = proto_elapsed_ms_bits(started_ns, Os.monotonic_ns())
+                    let resp = legacy_encode_stopping(has_id, req_id, eb)
+                    let _ = proto_write_legacy_frame(fd, resp)
+                }
+                keep_open = false
+                break
+            },
+        }
+    }
+
+    Os.chan_close(reply_chan)
+    Os.chan_release(reply_chan)
+    Os.atomic32_release(cancel_h)
+    keep_open
+}

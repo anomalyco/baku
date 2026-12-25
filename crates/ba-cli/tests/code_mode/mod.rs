@@ -7,7 +7,7 @@ use std::{
 pub struct Session(pub tempfile::TempDir);
 impl Session {
     pub fn command(&self) -> Command {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_ba"));
+        let mut c = Command::new(ba_bin());
         c.env("BAKU_RUNTIME_DIR", self.0.path())
             .env("BAKU_STATE_DIR", self.0.path())
             .env("BAKU_CONFIG", self.0.path().join("config.json"))
@@ -44,4 +44,13 @@ impl Drop for Session {
 pub fn success(output: Output) -> String {
     assert!(output.status.success(), "{output:?}");
     String::from_utf8(output.stdout).unwrap()
+}
+
+#[allow(dead_code)]
+fn ba_bin() -> std::path::PathBuf {
+    std::env::var_os("BAKU_TEST_BA_BIN")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("BAKU_BIN").filter(|v| !v.is_empty()))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_BIN_EXE_ba")))
 }

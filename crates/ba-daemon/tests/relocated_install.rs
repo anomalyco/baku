@@ -18,6 +18,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+mod common;
+
+fn daemon_bin() -> PathBuf {
+    common::daemon_bin()
+}
+
 /// Copy `from` to `to` as plain directories and hard-linked files, following symlinks. A link
 /// back to a directory it is in (a loop, not part of the tree) is left out.
 fn link_tree(from: &Path, to: &Path) {
@@ -59,11 +65,10 @@ fn a_prefix_copied_anywhere_runs_without_environment() {
     let _ = std::fs::remove_dir_all(&root);
     let prefix = root.join("prefix");
     std::fs::create_dir_all(prefix.join("bin")).unwrap();
-    std::fs::copy(
-        env!("CARGO_BIN_EXE_ba-daemon"),
-        prefix.join("bin").join(daemon_exe_name()),
-    )
-    .unwrap();
+    let src_daemon = daemon_bin();
+    let dst_daemon = prefix.join("bin").join(daemon_exe_name());
+    std::fs::copy(&src_daemon, &dst_daemon).unwrap();
+    common::copy_sibling_blood_runtime(&src_daemon, &dst_daemon);
     let cycles = ba_daemon::cycles_runtime_dir().expect("Cycles runtime for relocation test");
     link_tree(&cycles, &prefix.join("lib").join("cycles"));
     let prefix = std::fs::canonicalize(&prefix).unwrap();

@@ -1,0 +1,966 @@
+namespace ba_daemon
+
+// Single-owner shared state table (`DaemonCtx`) and state-machine operations
+// matching `crates/ba-daemon/src/server.rs::Shared`.
+
+// --- Global atomic slot indices (Os.global_set / Os.global_get) ---
+pub const GSLOT_CTX_BOX: u32 = 0
+pub const GSLOT_JOBS_HANDLE: u32 = 1
+pub const GSLOT_RENDERER_HANDLE: u32 = 2
+pub const GSLOT_OBSERVE_HANDLE: u32 = 3
+pub const GSLOT_BKU2_HANDLE: u32 = 4
+pub const GSLOT_OPTS_BOX: u32 = 5
+
+// --- Thread kinds (for ba_daemon_thread_entry(kind, arg)) ---
+pub const THREAD_ACCEPT: u32 = 1
+pub const THREAD_CONN: u32 = 2
+pub const THREAD_WATCHER: u32 = 3
+pub const THREAD_DIAG: u32 = 4
+pub const THREAD_BKU2_WRITER: u32 = 5
+pub const THREAD_BKU2_SUB: u32 = 6
+pub const THREAD_BKU2_ACTION: u32 = 7
+pub const THREAD_JOB_HELPER: u32 = 8
+pub const THREAD_NOOP: u32 = 999999
+
+// --- ActorMsg channel tags (sent on ctx.actor_chan) ---
+pub const MSG_WAKE: u32 = 1
+pub const MSG_DISPATCH: u32 = 2
+pub const MSG_BIN_RPC: u32 = 3
+pub const MSG_BKU2: u32 = 4
+pub const MSG_PARK_CLEAN: u32 = 5
+pub const MSG_RUN_BLOOD: u32 = 6
+pub const MSG_STOP: u32 = 7
+
+// --- Sentinel for unset fd stored in a u64 atomic ---
+pub const NO_FD_U64: u64 = 18446744073709551615
+
+/// Immutable-ish daemon metadata stored packed in `DaemonCtx.meta_box`.
+pub struct DaemonMeta {
+    pub session_id: str,
+    pub socket_path: str,
+    pub runtime_root: str,
+    pub blender_version: str,
+    pub token: str,
+    pub has_token: bool,
+    pub gpu: bool,
+    pub has_idle: bool,
+    pub idle_secs: u64,
+    pub park_on_idle: bool,
+    pub max_jobs: u64,
+    pub farm_enabled: bool,
+    pub tasks_enabled: bool,
+}
+
+pub fn DaemonMeta.empty() -> DaemonMeta {
+    DaemonMeta {
+        session_id: "default",
+        socket_path: "",
+        runtime_root: "",
+        blender_version: "",
+        token: "",
+        has_token: false,
+        gpu: false,
+        has_idle: false,
+        idle_secs: 0u64,
+        park_on_idle: false,
+        max_jobs: 256u64,
+        farm_enabled: false,
+        tasks_enabled: false,
+    }
+}
+
+/// Shared handle table. Every field is a `u64` OS handle or `u64` scalar so
+/// `DaemonCtx` is `Copy` and `ctx_load()` from `GSLOT_CTX_BOX` is cheap.
+///
+/// Plain scalars: `started_ns`, `lease_ns`.
+/// All other fields are `os_rt` handles (chan, atomic, mutex, cond, kv, box).
+@derive(Copy)
+pub struct DaemonCtx {
+    pub actor_chan: u64,
+    pub shutdown: u64,
+    pub stop_requested: u64,
+    pub connections: u64,
+    pub in_flight: u64,
+    pub ui_subscribers: u64,
+    pub subscriptions: u64,
+    pub work_seq: u64,
+    pub next_conn: u64,
+    pub scene_pending: u64,
+    pub last_actor_role: u64,
+    pub gpu_downgrade: u64,
+    pub awaiting_creator: u64,
+    pub producer_gen: u64,
+    pub last_work_ns: u64,
+    pub started_ns: u64,
+    pub peak_rss: u64,
+    pub active_threads: u64,
+    pub park_mtx: u64,
+    pub park_closed: u64,
+    pub upgrade_mtx: u64,
+    pub upgrade_committed: u64,
+    pub job_gate_mtx: u64,
+    pub scene_mtx: u64,
+    pub scene_cond: u64,
+    pub scene_rev: u64,
+    pub streams_kv: u64,
+    pub streams_mtx: u64,
+    pub running_mtx: u64,
+    pub running_box: u64,
+    pub running_cancel_atomic: u64,
+    pub config_box: u64,
+    pub status_box: u64,
+    pub unclaimed_mtx: u64,
+    pub unclaimed_deadline_ns: u64,
+    pub has_unclaimed: u64,
+    pub lease_ns: u64,
+    pub meta_box: u64,
+    pub farm_enabled: u64,
+    pub tasks_enabled: u64,
+    pub has_idle: u64,
+    pub idle_secs: u64,
+    pub gpu: u64,
+    pub threads_mtx: u64,
+    pub threads_cond: u64,
+    pub life_lock_fd_atomic: u64,
+    pub life_lock_ok: u64,
+    pub listen_fd_atomic: u64,
+    pub watcher_stop: u64,
+    pub diag_stop: u64,
+    pub accept_handle_atomic: u64,
+}
+
+priv fn bool_u64(v: bool) -> u64 {
+    if v { 1u64 } else { 0u64 }
+}
+
+priv fn sat_add_u64(a: u64, b: u64) -> u64 {
+    let max_v: u64 = 18446744073709551615u64
+    if max_v - a < b { max_v } else { a + b }
+}
+
+priv fn encode_meta(meta: DaemonMeta) -> Vec<u8> {
+    let w = BinWriter.with_capacity(256u64)
+    w.write_lp_str(meta.session_id)
+    w.write_lp_str(meta.socket_path)
+    w.write_lp_str(meta.runtime_root)
+    w.write_lp_str(meta.blender_version)
+    w.write_lp_str(meta.token)
+    w.write_bool(meta.has_token)
+    w.write_bool(meta.gpu)
+    w.write_bool(meta.has_idle)
+    w.write_u64(meta.idle_secs)
+    w.write_bool(meta.park_on_idle)
+    w.write_u64(meta.max_jobs)
+    w.write_bool(meta.farm_enabled)
+    w.write_bool(meta.tasks_enabled)
+    BinWriter.into_vec(move w)
+}
+
+priv fn decode_meta(raw: [u8]) -> DaemonMeta {
+    let r = BinReader.new(raw)
+    let out = DaemonMeta.empty()
+    if r.read_lp_str() is .Some(v) { out.session_id = v }
+    if r.read_lp_str() is .Some(v) { out.socket_path = v }
+    if r.read_lp_str() is .Some(v) { out.runtime_root = v }
+    if r.read_lp_str() is .Some(v) { out.blender_version = v }
+    if r.read_lp_str() is .Some(v) { out.token = v }
+    if r.read_bool() is .Some(v) { out.has_token = v }
+    if r.read_bool() is .Some(v) { out.gpu = v }
+    if r.read_bool() is .Some(v) { out.has_idle = v }
+    if r.read_u64() is .Some(v) { out.idle_secs = v }
+    if r.read_bool() is .Some(v) { out.park_on_idle = v }
+    if r.read_u64() is .Some(v) { out.max_jobs = v }
+    if r.read_bool() is .Some(v) { out.farm_enabled = v }
+    if r.read_bool() is .Some(v) { out.tasks_enabled = v }
+    out
+}
+
+/// Create a fresh `DaemonCtx`.
+/// `parked_gpu`: 0 = None, 1 = Some(false), 2 = Some(true).
+/// `unclaimed_lease_ns`: 0 = no lease.
+pub fn ctx_new(meta: DaemonMeta, parked_gpu: u8, unclaimed_lease_ns: u64) -> DaemonCtx needs { Os } {
+    let now = Os.monotonic_ns()
+    let has_lease = unclaimed_lease_ns > 0u64
+    let deadline = if has_lease { sat_add_u64(now, unclaimed_lease_ns) } else { 0u64 }
+    let downgrade = parked_gpu == 2u8 && !meta.gpu
+
+    let meta_box = Os.box_new()
+    let meta_bytes = encode_meta(meta)
+    let _ = Os.box_set(meta_box, meta_bytes)
+
+    DaemonCtx {
+        actor_chan: Os.chan_new(),
+        shutdown: Os.atomic_new(0u64),
+        stop_requested: Os.atomic_new(0u64),
+        connections: Os.atomic_new(0u64),
+        in_flight: Os.atomic_new(0u64),
+        ui_subscribers: Os.atomic_new(0u64),
+        subscriptions: Os.atomic_new(0u64),
+        work_seq: Os.atomic_new(0u64),
+        next_conn: Os.atomic_new(0u64),
+        scene_pending: Os.atomic_new(0u64),
+        last_actor_role: Os.atomic_new(1u64),
+        gpu_downgrade: Os.atomic_new(bool_u64(downgrade)),
+        awaiting_creator: Os.atomic_new(bool_u64(has_lease)),
+        producer_gen: Os.atomic_new(0u64),
+        last_work_ns: Os.atomic_new(now),
+        started_ns: now,
+        peak_rss: Os.atomic_new(Os.rss_bytes()),
+        active_threads: Os.atomic_new(0u64),
+        park_mtx: Os.mutex_new(),
+        park_closed: Os.atomic_new(0u64),
+        upgrade_mtx: Os.mutex_new(),
+        upgrade_committed: Os.atomic_new(0u64),
+        job_gate_mtx: Os.mutex_new(),
+        scene_mtx: Os.mutex_new(),
+        scene_cond: Os.cond_new(),
+        scene_rev: Os.atomic_new(0u64),
+        streams_kv: Os.kv_new(),
+        streams_mtx: Os.mutex_new(),
+        running_mtx: Os.mutex_new(),
+        running_box: Os.box_new(),
+        running_cancel_atomic: Os.atomic_new(0u64),
+        config_box: Os.box_new(),
+        status_box: Os.box_new(),
+        unclaimed_mtx: Os.mutex_new(),
+        unclaimed_deadline_ns: Os.atomic_new(deadline),
+        has_unclaimed: Os.atomic_new(bool_u64(has_lease)),
+        lease_ns: unclaimed_lease_ns,
+        meta_box: meta_box,
+        farm_enabled: Os.atomic_new(bool_u64(meta.farm_enabled)),
+        tasks_enabled: Os.atomic_new(bool_u64(meta.tasks_enabled)),
+        has_idle: Os.atomic_new(bool_u64(meta.has_idle)),
+        idle_secs: Os.atomic_new(meta.idle_secs),
+        gpu: Os.atomic_new(bool_u64(meta.gpu)),
+        threads_mtx: Os.mutex_new(),
+        threads_cond: Os.cond_new(),
+        life_lock_fd_atomic: Os.atomic_new(NO_FD_U64),
+        life_lock_ok: Os.atomic_new(0u64),
+        listen_fd_atomic: Os.atomic_new(NO_FD_U64),
+        watcher_stop: Os.atomic_new(0u64),
+        diag_stop: Os.atomic_new(0u64),
+        accept_handle_atomic: Os.atomic_new(0u64),
+    }
+}
+
+priv fn ctx_encode(ctx: DaemonCtx) -> Vec<u8> {
+    let w = BinWriter.with_capacity(51u64 * 8u64)
+    w.write_u64(ctx.actor_chan)
+    w.write_u64(ctx.shutdown)
+    w.write_u64(ctx.stop_requested)
+    w.write_u64(ctx.connections)
+    w.write_u64(ctx.in_flight)
+    w.write_u64(ctx.ui_subscribers)
+    w.write_u64(ctx.subscriptions)
+    w.write_u64(ctx.work_seq)
+    w.write_u64(ctx.next_conn)
+    w.write_u64(ctx.scene_pending)
+    w.write_u64(ctx.last_actor_role)
+    w.write_u64(ctx.gpu_downgrade)
+    w.write_u64(ctx.awaiting_creator)
+    w.write_u64(ctx.producer_gen)
+    w.write_u64(ctx.last_work_ns)
+    w.write_u64(ctx.started_ns)
+    w.write_u64(ctx.peak_rss)
+    w.write_u64(ctx.active_threads)
+    w.write_u64(ctx.park_mtx)
+    w.write_u64(ctx.park_closed)
+    w.write_u64(ctx.upgrade_mtx)
+    w.write_u64(ctx.upgrade_committed)
+    w.write_u64(ctx.job_gate_mtx)
+    w.write_u64(ctx.scene_mtx)
+    w.write_u64(ctx.scene_cond)
+    w.write_u64(ctx.scene_rev)
+    w.write_u64(ctx.streams_kv)
+    w.write_u64(ctx.streams_mtx)
+    w.write_u64(ctx.running_mtx)
+    w.write_u64(ctx.running_box)
+    w.write_u64(ctx.running_cancel_atomic)
+    w.write_u64(ctx.config_box)
+    w.write_u64(ctx.status_box)
+    w.write_u64(ctx.unclaimed_mtx)
+    w.write_u64(ctx.unclaimed_deadline_ns)
+    w.write_u64(ctx.has_unclaimed)
+    w.write_u64(ctx.lease_ns)
+    w.write_u64(ctx.meta_box)
+    w.write_u64(ctx.farm_enabled)
+    w.write_u64(ctx.tasks_enabled)
+    w.write_u64(ctx.has_idle)
+    w.write_u64(ctx.idle_secs)
+    w.write_u64(ctx.gpu)
+    w.write_u64(ctx.threads_mtx)
+    w.write_u64(ctx.threads_cond)
+    w.write_u64(ctx.life_lock_fd_atomic)
+    w.write_u64(ctx.life_lock_ok)
+    w.write_u64(ctx.listen_fd_atomic)
+    w.write_u64(ctx.watcher_stop)
+    w.write_u64(ctx.diag_stop)
+    w.write_u64(ctx.accept_handle_atomic)
+    BinWriter.into_vec(move w)
+}
+
+priv fn rd_u64(mut r: BinReader) -> u64 {
+    match r.read_u64() {
+        .Some(v) => v,
+        .None => 0u64,
+    }
+}
+
+/// Publish `ctx` into `GSLOT_CTX_BOX` (call ONCE before spawning worker threads).
+pub fn ctx_install(ctx: DaemonCtx) needs { Os } {
+    let packed = ctx_encode(ctx)
+    let existing = Os.global_get(GSLOT_CTX_BOX)
+    if existing != 0u64 {
+        let _ = Os.box_set(existing, packed)
+    } else {
+        let b = Os.box_new()
+        let _ = Os.box_set(b, packed)
+        Os.global_set(GSLOT_CTX_BOX, b)
+    }
+}
+
+/// Load `DaemonCtx` from `GSLOT_CTX_BOX`.
+pub fn ctx_load() -> DaemonCtx needs { Os } {
+    let b = Os.global_get(GSLOT_CTX_BOX)
+    let raw = os_box_get(b)
+    let r = BinReader.new(raw)
+    DaemonCtx {
+        actor_chan: rd_u64(mut r),
+        shutdown: rd_u64(mut r),
+        stop_requested: rd_u64(mut r),
+        connections: rd_u64(mut r),
+        in_flight: rd_u64(mut r),
+        ui_subscribers: rd_u64(mut r),
+        subscriptions: rd_u64(mut r),
+        work_seq: rd_u64(mut r),
+        next_conn: rd_u64(mut r),
+        scene_pending: rd_u64(mut r),
+        last_actor_role: rd_u64(mut r),
+        gpu_downgrade: rd_u64(mut r),
+        awaiting_creator: rd_u64(mut r),
+        producer_gen: rd_u64(mut r),
+        last_work_ns: rd_u64(mut r),
+        started_ns: rd_u64(mut r),
+        peak_rss: rd_u64(mut r),
+        active_threads: rd_u64(mut r),
+        park_mtx: rd_u64(mut r),
+        park_closed: rd_u64(mut r),
+        upgrade_mtx: rd_u64(mut r),
+        upgrade_committed: rd_u64(mut r),
+        job_gate_mtx: rd_u64(mut r),
+        scene_mtx: rd_u64(mut r),
+        scene_cond: rd_u64(mut r),
+        scene_rev: rd_u64(mut r),
+        streams_kv: rd_u64(mut r),
+        streams_mtx: rd_u64(mut r),
+        running_mtx: rd_u64(mut r),
+        running_box: rd_u64(mut r),
+        running_cancel_atomic: rd_u64(mut r),
+        config_box: rd_u64(mut r),
+        status_box: rd_u64(mut r),
+        unclaimed_mtx: rd_u64(mut r),
+        unclaimed_deadline_ns: rd_u64(mut r),
+        has_unclaimed: rd_u64(mut r),
+        lease_ns: rd_u64(mut r),
+        meta_box: rd_u64(mut r),
+        farm_enabled: rd_u64(mut r),
+        tasks_enabled: rd_u64(mut r),
+        has_idle: rd_u64(mut r),
+        idle_secs: rd_u64(mut r),
+        gpu: rd_u64(mut r),
+        threads_mtx: rd_u64(mut r),
+        threads_cond: rd_u64(mut r),
+        life_lock_fd_atomic: rd_u64(mut r),
+        life_lock_ok: rd_u64(mut r),
+        listen_fd_atomic: rd_u64(mut r),
+        watcher_stop: rd_u64(mut r),
+        diag_stop: rd_u64(mut r),
+        accept_handle_atomic: rd_u64(mut r),
+    }
+}
+
+/// Release all OS handles owned by `ctx` (call only after all worker threads have exited).
+pub fn ctx_free(ctx: DaemonCtx) needs { Os } {
+    let old_cancel = Os.atomic_swap(ctx.running_cancel_atomic, 0u64)
+    if old_cancel != 0u64 {
+        Os.atomic32_release(old_cancel)
+    }
+    Os.chan_close(ctx.actor_chan)
+    Os.chan_release(ctx.actor_chan)
+    Os.atomic_free(ctx.shutdown)
+    Os.atomic_free(ctx.stop_requested)
+    Os.atomic_free(ctx.connections)
+    Os.atomic_free(ctx.in_flight)
+    Os.atomic_free(ctx.ui_subscribers)
+    Os.atomic_free(ctx.subscriptions)
+    Os.atomic_free(ctx.work_seq)
+    Os.atomic_free(ctx.next_conn)
+    Os.atomic_free(ctx.scene_pending)
+    Os.atomic_free(ctx.last_actor_role)
+    Os.atomic_free(ctx.gpu_downgrade)
+    Os.atomic_free(ctx.awaiting_creator)
+    Os.atomic_free(ctx.producer_gen)
+    Os.atomic_free(ctx.last_work_ns)
+    Os.atomic_free(ctx.peak_rss)
+    Os.atomic_free(ctx.active_threads)
+    Os.mutex_free(ctx.park_mtx)
+    Os.atomic_free(ctx.park_closed)
+    Os.mutex_free(ctx.upgrade_mtx)
+    Os.atomic_free(ctx.upgrade_committed)
+    Os.mutex_free(ctx.job_gate_mtx)
+    Os.cond_free(ctx.scene_cond)
+    Os.mutex_free(ctx.scene_mtx)
+    Os.atomic_free(ctx.scene_rev)
+    Os.kv_free(ctx.streams_kv)
+    Os.mutex_free(ctx.streams_mtx)
+    Os.mutex_free(ctx.running_mtx)
+    Os.box_release(ctx.running_box)
+    Os.atomic_free(ctx.running_cancel_atomic)
+    Os.box_release(ctx.config_box)
+    Os.box_release(ctx.status_box)
+    Os.mutex_free(ctx.unclaimed_mtx)
+    Os.atomic_free(ctx.unclaimed_deadline_ns)
+    Os.atomic_free(ctx.has_unclaimed)
+    Os.box_release(ctx.meta_box)
+    Os.atomic_free(ctx.farm_enabled)
+    Os.atomic_free(ctx.tasks_enabled)
+    Os.atomic_free(ctx.has_idle)
+    Os.atomic_free(ctx.idle_secs)
+    Os.atomic_free(ctx.gpu)
+    Os.cond_free(ctx.threads_cond)
+    Os.mutex_free(ctx.threads_mtx)
+    Os.atomic_free(ctx.life_lock_fd_atomic)
+    Os.atomic_free(ctx.life_lock_ok)
+    Os.atomic_free(ctx.listen_fd_atomic)
+    Os.atomic_free(ctx.watcher_stop)
+    Os.atomic_free(ctx.diag_stop)
+    Os.atomic_free(ctx.accept_handle_atomic)
+}
+
+/// Clear and release `GSLOT_CTX_BOX` if installed.
+pub fn ctx_uninstall() needs { Os } {
+    let b = Os.global_get(GSLOT_CTX_BOX)
+    if b != 0u64 {
+        Os.global_set(GSLOT_CTX_BOX, 0u64)
+        Os.box_release(b)
+    }
+}
+
+pub fn ctx_set_meta(ctx: DaemonCtx, meta: DaemonMeta) needs { Os } {
+    let raw = encode_meta(meta)
+    let _ = Os.box_set(ctx.meta_box, raw)
+}
+
+pub fn ctx_get_meta(ctx: DaemonCtx) -> DaemonMeta needs { Os } {
+    let raw = os_box_get(ctx.meta_box)
+    decode_meta(raw)
+}
+
+pub fn ctx_opts_save(opts: DaemonOptions) needs { Os } {
+    let w = BinWriter.with_capacity(256u64)
+    w.write_lp_str(opts.socket_path)
+    w.write_bool(opts.has_socket)
+    w.write_lp_str(opts.session_id)
+    w.write_lp_str(opts.token)
+    w.write_bool(opts.has_token)
+    w.write_bool(opts.gpu_set)
+    w.write_bool(opts.gpu)
+    w.write_lp_str(opts.gpu_reason)
+    w.write_bool(opts.in_process_gpu)
+    w.write_bool(opts.has_idle_shutdown)
+    w.write_u64(opts.idle_shutdown_secs)
+    w.write_lp_str(opts.config_path)
+    w.write_bool(opts.has_config)
+    w.write_bool(opts.park_on_idle)
+    w.write_u64(opts.max_jobs)
+    w.write_lp_str(opts.log_level)
+    w.write_bool(opts.has_log_level)
+    w.write_lp_str(opts.runtime_root)
+    w.write_bool(opts.has_runtime_root)
+    w.write_bool(opts.no_default_extensions)
+    w.write_u32(opts.disable_extensions.len().to_u32())
+    let i: u64 = 0
+    while i < opts.disable_extensions.len() {
+        w.write_lp_str(opts.disable_extensions[i])
+        i = i + 1u64
+    }
+    let packed = BinWriter.into_vec(move w)
+    let existing = Os.global_get(GSLOT_OPTS_BOX)
+    if existing != 0u64 {
+        let _ = Os.box_set(existing, packed)
+    } else {
+        let b = Os.box_new()
+        let _ = Os.box_set(b, packed)
+        Os.global_set(GSLOT_OPTS_BOX, b)
+    }
+}
+
+pub fn ctx_opts_load() -> DaemonOptions needs { Os } {
+    let b = Os.global_get(GSLOT_OPTS_BOX)
+    let raw = os_box_get(b)
+    let r = BinReader.new(raw)
+    let opts = DaemonOptions.defaults()
+    if r.read_lp_str() is .Some(v) { opts.socket_path = v }
+    if r.read_bool() is .Some(v) { opts.has_socket = v }
+    if r.read_lp_str() is .Some(v) { opts.session_id = v }
+    if r.read_lp_str() is .Some(v) { opts.token = v }
+    if r.read_bool() is .Some(v) { opts.has_token = v }
+    if r.read_bool() is .Some(v) { opts.gpu_set = v }
+    if r.read_bool() is .Some(v) { opts.gpu = v }
+    if r.read_lp_str() is .Some(v) { opts.gpu_reason = v }
+    if r.read_bool() is .Some(v) { opts.in_process_gpu = v }
+    if r.read_bool() is .Some(v) { opts.has_idle_shutdown = v }
+    if r.read_u64() is .Some(v) { opts.idle_shutdown_secs = v }
+    if r.read_lp_str() is .Some(v) { opts.config_path = v }
+    if r.read_bool() is .Some(v) { opts.has_config = v }
+    if r.read_bool() is .Some(v) { opts.park_on_idle = v }
+    if r.read_u64() is .Some(v) { opts.max_jobs = v }
+    if r.read_lp_str() is .Some(v) { opts.log_level = v }
+    if r.read_bool() is .Some(v) { opts.has_log_level = v }
+    if r.read_lp_str() is .Some(v) { opts.runtime_root = v }
+    if r.read_bool() is .Some(v) { opts.has_runtime_root = v }
+    if r.read_bool() is .Some(v) { opts.no_default_extensions = v }
+    if r.read_u32() is .Some(cnt) {
+        let i: u64 = 0
+        let n = cnt.to_u64()
+        while i < n {
+            let .Some(ext) = r.read_lp_str() else {
+                break
+            }
+            opts.disable_extensions.push(move ext)
+            i = i + 1u64
+        }
+    }
+    opts
+}
+
+// --- Stopping / parking / admission gate (matches server.rs::Shared & InFlight) ---
+
+pub fn ctx_is_stopping(ctx: DaemonCtx) -> bool needs { Os } {
+    Os.atomic_load(ctx.stop_requested) != 0u64
+}
+
+pub fn ctx_is_shutdown(ctx: DaemonCtx) -> bool needs { Os } {
+    Os.atomic_load(ctx.shutdown) != 0u64
+}
+
+pub fn ctx_is_parking(ctx: DaemonCtx) -> bool needs { Os } {
+    Os.mutex_lock(ctx.park_mtx)
+    let closed = Os.atomic_load(ctx.park_closed) != 0u64
+    Os.mutex_unlock(ctx.park_mtx)
+    closed
+}
+
+pub fn ctx_work_sequence(ctx: DaemonCtx) -> u64 needs { Os } {
+    Os.atomic_load(ctx.work_seq)
+}
+
+/// Register one in-flight request under `park_mtx`. Returns `false` if admission is closed.
+pub fn ctx_in_flight_enter(ctx: DaemonCtx) -> bool needs { Os } {
+    Os.mutex_lock(ctx.park_mtx)
+    if Os.atomic_load(ctx.park_closed) != 0u64 {
+        Os.mutex_unlock(ctx.park_mtx)
+        return false
+    }
+    let _ = Os.atomic_add(ctx.in_flight, 1u64)
+    let _ = Os.atomic_add(ctx.work_seq, 1u64)
+    Os.mutex_unlock(ctx.park_mtx)
+    true
+}
+
+pub fn ctx_in_flight_leave(ctx: DaemonCtx) needs { Os } {
+    loop {
+        let cur = Os.atomic_load(ctx.in_flight)
+        if cur == 0u64 {
+            return
+        }
+        if Os.atomic_cas(ctx.in_flight, cur, cur - 1u64) == 1 {
+            return
+        }
+    }
+}
+
+/// Close admission for a park. Caller must also verify `JobQueue` is idle (and call
+/// `ctx_abort_park` if not; no new job can be admitted while `park_closed == 1`).
+pub fn ctx_begin_park(ctx: DaemonCtx) -> bool needs { Os } {
+    Os.mutex_lock(ctx.park_mtx)
+    let busy = Os.atomic_load(ctx.park_closed) != 0u64
+        || Os.atomic_load(ctx.in_flight) != 0u64
+        || Os.atomic_load(ctx.ui_subscribers) != 0u64
+        || Os.atomic_load(ctx.stop_requested) != 0u64
+    if busy {
+        Os.mutex_unlock(ctx.park_mtx)
+        return false
+    }
+    Os.atomic_store(ctx.park_closed, 1u64)
+    Os.mutex_unlock(ctx.park_mtx)
+    true
+}
+
+pub fn ctx_abort_park(ctx: DaemonCtx) needs { Os } {
+    Os.mutex_lock(ctx.park_mtx)
+    Os.atomic_store(ctx.park_closed, 0u64)
+    Os.mutex_unlock(ctx.park_mtx)
+}
+
+/// Close admission and publish `stop_requested = 1` atomically under `park_mtx`.
+pub fn ctx_begin_idle_exit(ctx: DaemonCtx) -> bool needs { Os } {
+    Os.mutex_lock(ctx.park_mtx)
+    let busy = Os.atomic_load(ctx.park_closed) != 0u64
+        || Os.atomic_load(ctx.in_flight) != 0u64
+        || Os.atomic_load(ctx.ui_subscribers) != 0u64
+    if busy {
+        Os.mutex_unlock(ctx.park_mtx)
+        return false
+    }
+    Os.atomic_store(ctx.stop_requested, 1u64)
+    Os.atomic_store(ctx.park_closed, 1u64)
+    Os.mutex_unlock(ctx.park_mtx)
+    true
+}
+
+/// Upgrade an already-closed park gate to a stopping idle exit under `park_mtx`.
+pub fn ctx_commit_idle_exit(ctx: DaemonCtx) needs { Os } {
+    Os.mutex_lock(ctx.park_mtx)
+    Os.atomic_store(ctx.stop_requested, 1u64)
+    Os.atomic_store(ctx.park_closed, 1u64)
+    Os.mutex_unlock(ctx.park_mtx)
+}
+
+// --- Scene-replacing command tracking ---
+
+pub fn ctx_replaces_scene(cmd: str) -> bool {
+    cmd == "session.open" || cmd == "session.reset"
+}
+
+pub fn ctx_scene_replace_pending(ctx: DaemonCtx) -> bool needs { Os } {
+    Os.atomic_load(ctx.scene_pending) > 0u64
+}
+
+pub fn ctx_begin_scene_replace(ctx: DaemonCtx) needs { Os } {
+    let _ = Os.atomic_add(ctx.scene_pending, 1u64)
+}
+
+pub fn ctx_end_scene_replace(ctx: DaemonCtx) needs { Os } {
+    loop {
+        let cur = Os.atomic_load(ctx.scene_pending)
+        if cur == 0u64 {
+            return
+        }
+        if Os.atomic_cas(ctx.scene_pending, cur, cur - 1u64) == 1 {
+            return
+        }
+    }
+}
+
+// --- Unclaimed eager-start lease ---
+
+/// Claim an eager-started session. Matches `server.rs::Shared::claim`: the first
+/// scene-replacing command from the provisional creator does not claim the lease.
+pub fn ctx_claim(ctx: DaemonCtx, reason: str) -> bool needs { Os } {
+    if Os.atomic_swap(ctx.awaiting_creator, 0u64) != 0u64 && ctx_replaces_scene(reason) {
+        return false
+    }
+    Os.mutex_lock(ctx.unclaimed_mtx)
+    let was = Os.atomic_load(ctx.has_unclaimed) != 0u64
+    if was {
+        Os.atomic_store(ctx.has_unclaimed, 0u64)
+        Os.atomic_store(ctx.unclaimed_deadline_ns, 0u64)
+    }
+    Os.mutex_unlock(ctx.unclaimed_mtx)
+    was
+}
+
+pub fn ctx_is_unclaimed(ctx: DaemonCtx) -> bool needs { Os } {
+    Os.mutex_lock(ctx.unclaimed_mtx)
+    let v = Os.atomic_load(ctx.has_unclaimed) != 0u64
+    Os.mutex_unlock(ctx.unclaimed_mtx)
+    v
+}
+
+pub fn ctx_unclaimed_remaining_ns(ctx: DaemonCtx) -> Option<u64> needs { Os } {
+    Os.mutex_lock(ctx.unclaimed_mtx)
+    let has = Os.atomic_load(ctx.has_unclaimed) != 0u64
+    let deadline = Os.atomic_load(ctx.unclaimed_deadline_ns)
+    Os.mutex_unlock(ctx.unclaimed_mtx)
+    if !has {
+        return .None
+    }
+    let now = Os.monotonic_ns()
+    if now >= deadline {
+        .Some(0u64)
+    } else {
+        .Some(deadline - now)
+    }
+}
+
+pub fn ctx_unclaimed_expired(ctx: DaemonCtx) -> bool needs { Os } {
+    match ctx_unclaimed_remaining_ns(ctx) {
+        .Some(rem) => rem == 0u64,
+        .None => false,
+    }
+}
+
+// --- GPU downgrade & idle clock & runtime flags ---
+
+pub fn ctx_has_gpu_downgrade(ctx: DaemonCtx) -> bool needs { Os } {
+    Os.atomic_load(ctx.gpu_downgrade) != 0u64
+}
+
+pub fn ctx_take_gpu_downgrade(ctx: DaemonCtx) -> bool needs { Os } {
+    Os.atomic_swap(ctx.gpu_downgrade, 0u64) != 0u64
+}
+
+pub fn ctx_is_gpu(ctx: DaemonCtx) -> bool needs { Os } {
+    Os.atomic_load(ctx.gpu) != 0u64
+}
+
+pub fn ctx_update_runtime_flags(
+    ctx: DaemonCtx,
+    has_idle: bool,
+    idle_secs: u64,
+    farm_enabled: bool,
+    tasks_enabled: bool,
+) needs { Os } {
+    Os.atomic_store(ctx.has_idle, bool_u64(has_idle))
+    Os.atomic_store(ctx.idle_secs, idle_secs)
+    Os.atomic_store(ctx.farm_enabled, bool_u64(farm_enabled))
+    Os.atomic_store(ctx.tasks_enabled, bool_u64(tasks_enabled))
+}
+
+pub fn ctx_mark_work(ctx: DaemonCtx) needs { Os } {
+    Os.atomic_store(ctx.last_work_ns, Os.monotonic_ns())
+}
+
+pub fn ctx_idle_elapsed_ns(ctx: DaemonCtx) -> u64 needs { Os } {
+    let last = Os.atomic_load(ctx.last_work_ns)
+    let now = Os.monotonic_ns()
+    if now <= last { 0u64 } else { now - last }
+}
+
+pub fn ctx_update_peak_rss(ctx: DaemonCtx) -> u64 needs { Os } {
+    let cur = Os.rss_bytes()
+    loop {
+        let prev = Os.atomic_load(ctx.peak_rss)
+        if cur <= prev {
+            return prev
+        }
+        if Os.atomic_cas(ctx.peak_rss, prev, cur) == 1 {
+            return cur
+        }
+    }
+}
+
+// --- Scene revision & condvar ---
+
+pub fn ctx_scene_changed(ctx: DaemonCtx) -> u64 needs { Os } {
+    Os.mutex_lock(ctx.scene_mtx)
+    let next = Os.atomic_load(ctx.scene_rev) + 1u64
+    Os.atomic_store(ctx.scene_rev, next)
+    Os.cond_broadcast(ctx.scene_cond)
+    Os.mutex_unlock(ctx.scene_mtx)
+    next
+}
+
+pub fn ctx_scene_rev(ctx: DaemonCtx) -> u64 needs { Os } {
+    Os.atomic_load(ctx.scene_rev)
+}
+
+pub fn ctx_wait_scene_change(ctx: DaemonCtx, seen: u64, timeout_ms: u64) -> u64 needs { Os } {
+    Os.mutex_lock(ctx.scene_mtx)
+    let cur = Os.atomic_load(ctx.scene_rev)
+    if cur == seen && timeout_ms > 0u64 {
+        let _ = Os.cond_timedwait_ms(ctx.scene_cond, ctx.scene_mtx, timeout_ms)
+        cur = Os.atomic_load(ctx.scene_rev)
+    }
+    Os.mutex_unlock(ctx.scene_mtx)
+    cur
+}
+
+// --- Active stream registry (for clean shutdown wakeup) ---
+
+pub fn ctx_register_stream(ctx: DaemonCtx, conn_id: u64, fd: i32) needs { Os } {
+    let k = codec_u64_le(conn_id)
+    let v = codec_i32_le(fd)
+    Os.mutex_lock(ctx.streams_mtx)
+    let _ = Os.kv_put(ctx.streams_kv, k, v)
+    Os.mutex_unlock(ctx.streams_mtx)
+}
+
+pub fn ctx_unregister_stream(ctx: DaemonCtx, conn_id: u64) needs { Os } {
+    let k = codec_u64_le(conn_id)
+    Os.mutex_lock(ctx.streams_mtx)
+    let _ = Os.kv_del(ctx.streams_kv, k)
+    Os.mutex_unlock(ctx.streams_mtx)
+}
+
+pub fn ctx_shutdown_all_streams(ctx: DaemonCtx) needs { Os } {
+    Os.mutex_lock(ctx.streams_mtx)
+    let keys = os_kv_keys(ctx.streams_kv)
+    let i: u64 = 0
+    while i < keys.len() {
+        if os_kv_get(ctx.streams_kv, keys[i]) is .Some(vb) {
+            if vb.len() >= 4u64 {
+                let fd = std.bytes.load_i32_le(vb, 0u64)
+                if fd >= 0 {
+                    let _ = Os.shutdown_fd(fd, OS_SHUT_RDWR)
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    Os.mutex_unlock(ctx.streams_mtx)
+}
+
+// --- Currently running synchronous request & client disconnect cancel ---
+
+pub fn ctx_set_running(ctx: DaemonCtx, cmd: str, req_id: str, cancel_h: u64) needs { Os } {
+    let now = Os.monotonic_ns()
+    let w = BinWriter.with_capacity(64u64)
+    w.write_lp_str(cmd)
+    w.write_lp_str(req_id)
+    w.write_u64(now)
+    let packed = BinWriter.into_vec(move w)
+    if cancel_h != 0u64 {
+        Os.atomic32_retain(cancel_h)
+    }
+    Os.mutex_lock(ctx.running_mtx)
+    let _ = Os.box_set(ctx.running_box, packed)
+    let prev = Os.atomic_swap(ctx.running_cancel_atomic, cancel_h)
+    Os.mutex_unlock(ctx.running_mtx)
+    if prev != 0u64 {
+        Os.atomic32_release(prev)
+    }
+}
+
+pub fn ctx_clear_running(ctx: DaemonCtx) needs { Os } {
+    let empty = Vec.new<u8>()
+    Os.mutex_lock(ctx.running_mtx)
+    let _ = Os.box_set(ctx.running_box, empty)
+    let prev = Os.atomic_swap(ctx.running_cancel_atomic, 0u64)
+    Os.mutex_unlock(ctx.running_mtx)
+    if prev != 0u64 {
+        Os.atomic32_release(prev)
+    }
+}
+
+pub fn ctx_get_running(ctx: DaemonCtx) -> Option<(str, str, u64)> needs { Os } {
+    Os.mutex_lock(ctx.running_mtx)
+    let raw = os_box_get(ctx.running_box)
+    Os.mutex_unlock(ctx.running_mtx)
+    if raw.is_empty() {
+        return .None
+    }
+    let r = BinReader.new(raw)
+    let .Some(cmd) = r.read_lp_str() else { return .None }
+    let .Some(req_id) = r.read_lp_str() else { return .None }
+    let .Some(started_ns) = r.read_u64() else { return .None }
+    .Some((move cmd, move req_id, started_ns))
+}
+
+/// Mark a disconnected client's `atomic32` cancel handle and cancel any active
+/// render if that exact request is currently executing on the actor.
+pub fn ctx_client_gone(ctx: DaemonCtx, cancel_h: u64) needs { Os, ba_bridge.Bridge } {
+    if cancel_h == 0u64 {
+        return
+    }
+    Os.atomic32_store(cancel_h, 1u32)
+    Os.mutex_lock(ctx.running_mtx)
+    let is_running = Os.atomic_load(ctx.running_cancel_atomic) == cancel_h
+    if is_running {
+        ba_bridge.Bridge.eng_cancel_render(0u32)
+    }
+    Os.mutex_unlock(ctx.running_mtx)
+}
+
+// --- Actor wake ---
+
+pub fn ctx_wake_actor(ctx: DaemonCtx) needs { Os } {
+    let _ = os_chan_send_empty(ctx.actor_chan, MSG_WAKE, 0u64, 0u64)
+}
+
+// --- Detached worker thread drain tracking ---
+
+pub fn ctx_thread_enter(ctx: DaemonCtx) needs { Os } {
+    Os.mutex_lock(ctx.threads_mtx)
+    let _ = Os.atomic_add(ctx.active_threads, 1u64)
+    Os.mutex_unlock(ctx.threads_mtx)
+}
+
+pub fn ctx_thread_leave(ctx: DaemonCtx) needs { Os } {
+    Os.mutex_lock(ctx.threads_mtx)
+    let cur = Os.atomic_load(ctx.active_threads)
+    if cur > 0u64 {
+        let next = cur - 1u64
+        Os.atomic_store(ctx.active_threads, next)
+        if next == 0u64 {
+            Os.cond_broadcast(ctx.threads_cond)
+        }
+    }
+    Os.mutex_unlock(ctx.threads_mtx)
+}
+
+pub fn ctx_wait_threads(ctx: DaemonCtx, timeout_ms: u64) -> bool needs { Os } {
+    let start_ns = Os.monotonic_ns()
+    let max_v: u64 = 18446744073709551615u64
+    let dur_ns = if timeout_ms > max_v / 1000000u64 { max_v } else { timeout_ms * 1000000u64 }
+    let deadline_ns = sat_add_u64(start_ns, dur_ns)
+
+    Os.mutex_lock(ctx.threads_mtx)
+    while Os.atomic_load(ctx.active_threads) > 0u64 {
+        let now = Os.monotonic_ns()
+        if now >= deadline_ns {
+            Os.mutex_unlock(ctx.threads_mtx)
+            return false
+        }
+        let rem_ns = deadline_ns - now
+        let rem_ms = (rem_ns + 999999u64) / 1000000u64
+        let rc = Os.cond_timedwait_ms(ctx.threads_cond, ctx.threads_mtx, rem_ms)
+        if rc == 1 && Os.atomic_load(ctx.active_threads) > 0u64 {
+            Os.mutex_unlock(ctx.threads_mtx)
+            return false
+        }
+    }
+    Os.mutex_unlock(ctx.threads_mtx)
+    true
+}
+
+// --- Published config & status snapshots ---
+
+pub fn ctx_publish_config(ctx: DaemonCtx, blob: [u8]) needs { Os } {
+    let _ = Os.box_set(ctx.config_box, blob)
+}
+
+pub fn ctx_get_config(ctx: DaemonCtx) -> Vec<u8> needs { Os } {
+    os_box_get(ctx.config_box)
+}
+
+pub fn ctx_publish_status(ctx: DaemonCtx, blob: [u8]) needs { Os } {
+    let _ = Os.box_set(ctx.status_box, blob)
+}
+
+pub fn ctx_get_status(ctx: DaemonCtx) -> Vec<u8> needs { Os } {
+    os_box_get(ctx.status_box)
+}
+
+// --- Convenience fd getters/setters for life_lock_fd and listen_fd ---
+
+pub fn ctx_set_life_lock_fd(ctx: DaemonCtx, fd: i32) needs { Os } {
+    let v = if fd < 0 { NO_FD_U64 } else { fd.to_u64() }
+    Os.atomic_store(ctx.life_lock_fd_atomic, v)
+}
+
+pub fn ctx_get_life_lock_fd(ctx: DaemonCtx) -> i32 needs { Os } {
+    let v = Os.atomic_load(ctx.life_lock_fd_atomic)
+    if v == NO_FD_U64 { -1i32 } else { v.to_i32() }
+}
+
+pub fn ctx_set_listen_fd(ctx: DaemonCtx, fd: i32) needs { Os } {
+    let v = if fd < 0 { NO_FD_U64 } else { fd.to_u64() }
+    Os.atomic_store(ctx.listen_fd_atomic, v)
+}
+
+pub fn ctx_get_listen_fd(ctx: DaemonCtx) -> i32 needs { Os } {
+    let v = Os.atomic_load(ctx.listen_fd_atomic)
+    if v == NO_FD_U64 { -1i32 } else { v.to_i32() }
+}

@@ -270,7 +270,7 @@ fn shutdown_all_alias_respects_named_session_guard() {
     assert!(!s.send(&["session.shutdown", "--all"], "").status.success());
     let all = |args: &[&str]| {
         parse(success(
-            std::process::Command::new(env!("CARGO_BIN_EXE_ba"))
+            std::process::Command::new(ba_bin())
                 .env("BAKU_RUNTIME_DIR", s.0.path())
                 .env("BAKU_STATE_DIR", s.0.path())
                 .env("BAKU_CONFIG", s.0.path().join("config.json"))
@@ -405,7 +405,7 @@ fn review_stop_all_refuses_socket() {
         vec!["session", "stop", "--all"],
         vec!["session.shutdown", "--all"],
     ] {
-        let reply = std::process::Command::new(env!("CARGO_BIN_EXE_ba"))
+        let reply = std::process::Command::new(ba_bin())
             .env("BAKU_RUNTIME_DIR", s.0.path())
             .env("BAKU_STATE_DIR", s.0.path())
             .args(["--socket", "unused"])
@@ -669,4 +669,13 @@ fn geometry_nodes_instance_bounds() {
         json!({"targets":["Cube"],"stats_overlay":true}),
     );
     assert_eq!(result["labels"], json!(["Cube 12 tri 2x2x2"]));
+}
+
+#[allow(dead_code)]
+fn ba_bin() -> std::path::PathBuf {
+    std::env::var_os("BAKU_TEST_BA_BIN")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("BAKU_BIN").filter(|v| !v.is_empty()))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_BIN_EXE_ba")))
 }

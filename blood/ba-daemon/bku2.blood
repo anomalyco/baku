@@ -1,0 +1,2086 @@
+namespace ba_daemon
+
+// Pure-Blood BKU2 multiplexed session server + 4-lane priority writer +
+// SCM_RIGHTS (RegionFd / PoolSlot) + live subscription push + coalescing
+// action worker.
+//
+// Matches crates/ba-daemon/src/server/bku2_session.rs (lines 3220..4830) and
+// crates/ba-ui-rpc/src/bku2.rs.
+//
+// ALL engine-touching BKU2 / ExtV2 / GetBlob ops are forwarded through
+// `ctx.actor_chan` (`MSG_BKU2`) to the main-thread Blood actor. This file
+// NEVER calls `Bridge.eng_exec_bku2` directly.
+
+// Writer channel command tags.
+priv const BKU2_WCMD_FRAME: u32 = 1
+priv const BKU2_WCMD_CANCEL: u32 = 2
+priv const BKU2_WCMD_ENVELOPE: u32 = 3
+priv const BKU2_WCMD_STOP: u32 = 4
+
+// Bits packed into `aux` of BKU2_WCMD_FRAME:
+//   [0..8)   frame_kind: u8
+//   [8..16)  prio: u8
+//   [16]     has_scm_fd
+//   [17]     close_fd_after
+//   [18]     has_req_id
+//   [32..64) scm_fd: i32 (as u32)
+priv const BKU2_AUX_HAS_FD: u64 = 65536
+priv const BKU2_AUX_CLOSE_FD: u64 = 131072
+priv const BKU2_AUX_HAS_REQ_ID: u64 = 262144
+
+priv const BKU2_POOL_ID: u32 = 1
+priv const BKU2_POOL_SLOTS: u64 = 3
+
+// --- Global ExtState subscriber registry (GSLOT_BKU2_HANDLE) ---
+
+@derive(Copy)
+priv struct Bku2Global {
+    mtx: u64,
+    kv: u64,
+    next_uid: u64,
+}
+
+priv fn bku2_global_load() -> Option<Bku2Global> needs { Os } {
+    let bh = Os.global_get(GSLOT_BKU2_HANDLE)
+    if bh == 0u64 {
+        return .None
+    }
+    let raw = os_box_get(bh)
+    let r = BinReader.new(raw)
+    let .Some(mtx) = r.read_u64() else { return .None }
+    let .Some(kv) = r.read_u64() else { return .None }
+    let .Some(next_uid) = r.read_u64() else { return .None }
+    .Some(Bku2Global { mtx: mtx, kv: kv, next_uid: next_uid })
+}
+
+pub fn bku2_init() needs { Os } {
+    if Os.global_get(GSLOT_BKU2_HANDLE) != 0u64 {
+        return
+    }
+    let mtx = Os.mutex_new()
+    let kv = Os.kv_new()
+    let next_uid = Os.atomic_new(1u64)
+    let w = BinWriter.with_capacity(24u64)
+    w.write_u64(mtx)
+    w.write_u64(kv)
+    w.write_u64(next_uid)
+    let bh = Os.box_new()
+    let _ = Os.box_set(bh, BinWriter.into_vec(move w))
+    Os.global_set(GSLOT_BKU2_HANDLE, bh)
+}
+
+pub fn bku2_free() needs { Os } {
+    let bh = Os.global_get(GSLOT_BKU2_HANDLE)
+    if bh == 0u64 {
+        return
+    }
+    Os.global_set(GSLOT_BKU2_HANDLE, 0u64)
+    let raw = os_box_get(bh)
+    let r = BinReader.new(raw)
+    if r.read_u64() is .Some(mtx) {
+        if r.read_u64() is .Some(kv) {
+            if r.read_u64() is .Some(next_uid) {
+                Os.kv_free(kv)
+                Os.mutex_free(mtx)
+                Os.atomic_free(next_uid)
+            }
+        }
+    }
+    Os.box_release(bh)
+}
+
+/// Broadcast a `Bku2Envelope` (`frame_kind:u8 + prio:u8 + lp(frame_payload)`)
+/// to every BKU2 session currently subscribed to `Topic::ExtState`.
+pub fn bku2_broadcast_ext_state(payload: [u8]) needs { Os } {
+    if payload.is_empty() {
+        return
+    }
+    let .Some(g) = bku2_global_load() else { return }
+    Os.mutex_lock(g.mtx)
+    let keys = os_kv_keys(g.kv)
+    let i: u64 = 0u64
+    while i < keys.len() {
+        if os_kv_get(g.kv, keys[i]) is .Some(vb) {
+            if vb.len() >= 8u64 {
+                let wchan = std.bytes.load_u64_le(vb, 0u64)
+                if wchan != 0u64 {
+                    let _ = Os.chan_send(wchan, BKU2_WCMD_ENVELOPE, 0u64, 0u64, payload)
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    Os.mutex_unlock(g.mtx)
+}
+
+priv fn bku2_alloc_uid() -> u64 needs { Os } {
+    match bku2_global_load() {
+        .Some(g) => Os.atomic_add(g.next_uid, 1u64),
+        .None => Os.random_u64(),
+    }
+}
+
+priv fn bku2_register_ext_sub(uid: u64, writer_chan: u64) needs { Os } {
+    let .Some(g) = bku2_global_load() else { return }
+    let k = codec_u64_le(uid)
+    let v = codec_u64_le(writer_chan)
+    Os.mutex_lock(g.mtx)
+    let _ = Os.kv_put(g.kv, k, v)
+    Os.mutex_unlock(g.mtx)
+}
+
+priv fn bku2_unregister_ext_sub(uid: u64) needs { Os } {
+    let .Some(g) = bku2_global_load() else { return }
+    let k = codec_u64_le(uid)
+    Os.mutex_lock(g.mtx)
+    let _ = Os.kv_del(g.kv, k)
+    Os.mutex_unlock(g.mtx)
+}
+
+// --- Per-connection shared session handle table ---
+
+@derive(Copy)
+priv struct Bku2Sess {
+    fd: i32,
+    uid: u64,
+    peer_caps: u32,
+    inline_limit: u32,
+    closed: u64,
+    writer_chan: u64,
+    action_chan: u64,
+    auth_refs_kv: u64,
+    cancelled_kv: u64,
+    subs_mtx: u64,
+    subs_kv: u64,
+    idem_kv: u64,
+    acked_seq: u64,
+    eph_seq: u64,
+    next_stream_id: u64,
+    pool_mtx: u64,
+    pool_box: u64,
+    root_box: u64,
+}
+
+priv fn bku2_sess_new(fd: i32, peer_caps: u32, peer_inline_limit: u32, runtime_root: str) -> Bku2Sess needs { Os } {
+    let capped = if peer_inline_limit < BKU2_DEFAULT_INLINE_LIMIT {
+        peer_inline_limit
+    } else {
+        BKU2_DEFAULT_INLINE_LIMIT
+    }
+    let root_box = Os.box_new()
+    let _ = Os.box_set(root_box, str_to_bytes(runtime_root))
+
+    let pool_box = Os.box_new()
+    let pw = BinWriter.with_capacity(BKU2_POOL_SLOTS * 17u64)
+    let i: u64 = 0u64
+    while i < BKU2_POOL_SLOTS {
+        pw.write_u8(0u8)    // in_use
+        pw.write_u32(0u32)  // generation
+        pw.write_i32(-1i32) // shm fd
+        pw.write_u64(0u64)  // capacity
+        i = i + 1u64
+    }
+    let _ = Os.box_set(pool_box, BinWriter.into_vec(move pw))
+
+    Bku2Sess {
+        fd: fd,
+        uid: bku2_alloc_uid(),
+        peer_caps: peer_caps,
+        inline_limit: capped,
+        closed: Os.atomic_new(0u64),
+        writer_chan: Os.chan_new(),
+        action_chan: Os.chan_new(),
+        auth_refs_kv: Os.kv_new(),
+        cancelled_kv: Os.kv_new(),
+        subs_mtx: Os.mutex_new(),
+        subs_kv: Os.kv_new(),
+        idem_kv: Os.kv_new(),
+        acked_seq: Os.atomic_new(0u64),
+        eph_seq: Os.atomic_new(1u64),
+        next_stream_id: Os.atomic_new(1u64),
+        pool_mtx: Os.mutex_new(),
+        pool_box: pool_box,
+        root_box: root_box,
+    }
+}
+
+priv fn bku2_sess_pack(s: Bku2Sess) -> u64 needs { Os } {
+    let w = BinWriter.with_capacity(144u64)
+    w.write_i32(s.fd)
+    w.write_u64(s.uid)
+    w.write_u32(s.peer_caps)
+    w.write_u32(s.inline_limit)
+    w.write_u64(s.closed)
+    w.write_u64(s.writer_chan)
+    w.write_u64(s.action_chan)
+    w.write_u64(s.auth_refs_kv)
+    w.write_u64(s.cancelled_kv)
+    w.write_u64(s.subs_mtx)
+    w.write_u64(s.subs_kv)
+    w.write_u64(s.idem_kv)
+    w.write_u64(s.acked_seq)
+    w.write_u64(s.eph_seq)
+    w.write_u64(s.next_stream_id)
+    w.write_u64(s.pool_mtx)
+    w.write_u64(s.pool_box)
+    w.write_u64(s.root_box)
+    let bh = Os.box_new()
+    let _ = Os.box_set(bh, BinWriter.into_vec(move w))
+    bh
+}
+
+priv fn bku2_sess_unpack(bh: u64) -> Option<Bku2Sess> needs { Os } {
+    let raw = os_box_get(bh)
+    let r = BinReader.new(raw)
+    let .Some(fd) = r.read_i32() else { return .None }
+    let .Some(uid) = r.read_u64() else { return .None }
+    let .Some(peer_caps) = r.read_u32() else { return .None }
+    let .Some(inline_limit) = r.read_u32() else { return .None }
+    let .Some(closed) = r.read_u64() else { return .None }
+    let .Some(writer_chan) = r.read_u64() else { return .None }
+    let .Some(action_chan) = r.read_u64() else { return .None }
+    let .Some(auth_refs_kv) = r.read_u64() else { return .None }
+    let .Some(cancelled_kv) = r.read_u64() else { return .None }
+    let .Some(subs_mtx) = r.read_u64() else { return .None }
+    let .Some(subs_kv) = r.read_u64() else { return .None }
+    let .Some(idem_kv) = r.read_u64() else { return .None }
+    let .Some(acked_seq) = r.read_u64() else { return .None }
+    let .Some(eph_seq) = r.read_u64() else { return .None }
+    let .Some(next_stream_id) = r.read_u64() else { return .None }
+    let .Some(pool_mtx) = r.read_u64() else { return .None }
+    let .Some(pool_box) = r.read_u64() else { return .None }
+    let .Some(root_box) = r.read_u64() else { return .None }
+    .Some(Bku2Sess {
+        fd: fd,
+        uid: uid,
+        peer_caps: peer_caps,
+        inline_limit: inline_limit,
+        closed: closed,
+        writer_chan: writer_chan,
+        action_chan: action_chan,
+        auth_refs_kv: auth_refs_kv,
+        cancelled_kv: cancelled_kv,
+        subs_mtx: subs_mtx,
+        subs_kv: subs_kv,
+        idem_kv: idem_kv,
+        acked_seq: acked_seq,
+        eph_seq: eph_seq,
+        next_stream_id: next_stream_id,
+        pool_mtx: pool_mtx,
+        pool_box: pool_box,
+        root_box: root_box,
+    })
+}
+
+priv fn bku2_sess_free(s: Bku2Sess) needs { Os } {
+    // Close any allocated PoolSlot shm fds.
+    let raw = os_box_get(s.pool_box)
+    let r = BinReader.new(raw)
+    let i: u64 = 0u64
+    while i < BKU2_POOL_SLOTS {
+        let _ = r.read_u8()
+        let _ = r.read_u32()
+        if r.read_i32() is .Some(sfd) {
+            if sfd >= 0 {
+                Os.close_fd(sfd)
+            }
+        }
+        let _ = r.read_u64()
+        i = i + 1u64
+    }
+    // Drain any leftover writer_chan frames with close_fd_after set.
+    loop {
+        match os_chan_try_recv(s.writer_chan) {
+            .Msg { tag, aux, .. } => {
+                if tag == BKU2_WCMD_FRAME && (aux & BKU2_AUX_HAS_FD) != 0u64 && (aux & BKU2_AUX_CLOSE_FD) != 0u64 {
+                    let sfd = ((aux >> 32u64) & 0xffffffffu64).to_i32()
+                    if sfd >= 0 {
+                        Os.close_fd(sfd)
+                    }
+                }
+            },
+            _ => break,
+        }
+    }
+    Os.chan_close(s.writer_chan)
+    Os.chan_release(s.writer_chan)
+    Os.chan_close(s.action_chan)
+    Os.chan_release(s.action_chan)
+    Os.kv_free(s.auth_refs_kv)
+    Os.kv_free(s.cancelled_kv)
+    Os.kv_free(s.subs_kv)
+    Os.mutex_free(s.subs_mtx)
+    Os.kv_free(s.idem_kv)
+    Os.atomic_free(s.closed)
+    Os.atomic_free(s.acked_seq)
+    Os.atomic_free(s.eph_seq)
+    Os.atomic_free(s.next_stream_id)
+    Os.mutex_free(s.pool_mtx)
+    Os.box_release(s.pool_box)
+    Os.box_release(s.root_box)
+}
+
+priv fn bku2_sess_is_closed(s: Bku2Sess) -> bool needs { Os } {
+    Os.atomic_load(s.closed) != 0u64
+}
+
+priv fn bku2_sess_runtime_root(s: Bku2Sess) -> str needs { Os } {
+    let raw = os_box_get(s.root_box)
+    try { std.text.from_utf8(raw)? } catch { std.Malformed { .. } => "" }
+}
+
+priv fn bku2_enqueue_frame(
+    s: Bku2Sess,
+    frame_kind: u8,
+    prio: u8,
+    has_req_id: bool,
+    req_id: u64,
+    scm_fd: i32,
+    close_fd_after: bool,
+    payload: [u8],
+) -> bool needs { Os } {
+    if bku2_sess_is_closed(s) {
+        if scm_fd >= 0 && close_fd_after {
+            Os.close_fd(scm_fd)
+        }
+        return false
+    }
+    let aux = frame_kind.to_u64() | (prio.to_u64() << 8u64)
+    if has_req_id {
+        aux = aux | BKU2_AUX_HAS_REQ_ID
+    }
+    if scm_fd >= 0 {
+        aux = aux | BKU2_AUX_HAS_FD | (scm_fd.to_u32().to_u64() << 32u64)
+        if close_fd_after {
+            aux = aux | BKU2_AUX_CLOSE_FD
+        }
+    }
+    let rc = Os.chan_send(s.writer_chan, BKU2_WCMD_FRAME, req_id, aux, payload)
+    if rc != 0 {
+        if scm_fd >= 0 && close_fd_after {
+            Os.close_fd(scm_fd)
+        }
+        return false
+    }
+    true
+}
+
+priv fn bku2_authorize_state_payload(s: Bku2Sess, payload: [u8]) needs { Os } {
+    let hashes = bku2_extract_state_hashes(payload)
+    let one: Vec<u8> = [1u8]
+    let i: u64 = 0u64
+    while i < hashes.len() {
+        if hashes[i].len() == 32u64 {
+            let _ = Os.kv_put(s.auth_refs_kv, hashes[i], one)
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn bku2_enqueue_envelope_patched(
+    s: Bku2Sess,
+    env: [u8],
+    patch_state: bool,
+    base_rev: u64,
+) -> bool needs { Os } {
+    let r = BinReader.new(env)
+    let .Some(fk) = r.read_u8() else { return false }
+    let .Some(prio) = r.read_u8() else { return false }
+    let .Some(payload) = r.read_lp() else { return false }
+    if fk == BKU2_FK_STATE {
+        bku2_authorize_state_payload(s, payload)
+        if patch_state {
+            let acked = Os.atomic_load(s.acked_seq)
+            let patched = bku2_patch_state_header(payload, base_rev, acked)
+            return bku2_enqueue_frame(s, fk, prio, false, 0u64, -1i32, false, patched)
+        }
+    }
+    bku2_enqueue_frame(s, fk, prio, false, 0u64, -1i32, false, payload)
+}
+
+priv fn bku2_update_acked_seq(s: Bku2Sess, seq: u64) needs { Os } {
+    loop {
+        let cur = Os.atomic_load(s.acked_seq)
+        if seq <= cur {
+            return
+        }
+        if Os.atomic_cas(s.acked_seq, cur, seq) == 1 {
+            return
+        }
+    }
+}
+
+// --- Actor RPC helper (MSG_BKU2) ---
+
+priv fn bku2_call_actor(
+    ctx: DaemonCtx,
+    kind: u32,
+    payload: [u8],
+) -> Option<(u32, Vec<u8>)> needs { Os } {
+    let reply_chan = Os.chan_new()
+    if reply_chan == 0u64 {
+        return .None
+    }
+    Os.chan_retain(reply_chan)
+    let src = Os.chan_send(ctx.actor_chan, MSG_BKU2, reply_chan, kind.to_u64(), payload)
+    if src != 0 {
+        Os.chan_release(reply_chan)
+        Os.chan_release(reply_chan)
+        return .None
+    }
+    let out: Option<(u32, Vec<u8>)> = .None
+    loop {
+        match os_chan_recv_timeout(reply_chan, 200i64) {
+            .Msg { tag, data, .. } => {
+                out = .Some((tag, move data))
+                break
+            },
+            .Empty => {
+                if ctx_is_shutdown(ctx) {
+                    break
+                }
+            },
+            .Closed | .Err => break,
+        }
+    }
+    Os.chan_close(reply_chan)
+    Os.chan_release(reply_chan)
+    out
+}
+
+priv fn bku2_call_actor_req(
+    ctx: DaemonCtx,
+    s: Bku2Sess,
+    sub: u8,
+    sub_args: [u8],
+) -> Option<(bool, u64, Vec<u8>)> needs { Os } {
+    let cur_rev = ctx_scene_rev(ctx)
+    let role = (Os.atomic_load(ctx.last_actor_role) & 0xffu64).to_u8()
+    let w = BinWriter.with_capacity(14u64 + sub_args.len())
+    w.write_u8(sub)
+    w.write_u64(cur_rev)
+    w.write_u32(s.inline_limit)
+    w.write_u8(role)
+    w.write_bytes(sub_args)
+    let .Some((tag, data)) = bku2_call_actor(ctx, ba_bridge.BKU2_KIND_ACTOR_REQ, BinWriter.into_vec(move w)) else {
+        return .None
+    }
+    if tag != 0u32 {
+        return .None
+    }
+    let r = BinReader.new(data)
+    let .Some(ok) = r.read_bool() else { return .None }
+    let .Some(new_rev) = r.read_u64() else { return .None }
+    let .Some(_notify) = r.read_u8() else { return .None }
+    let rest = r.read_rest()
+    .Some((ok, new_rev, move rest))
+}
+
+// --- Inbound ChunkAssembler ---
+
+priv struct Bku2InStream {
+    stream_id: u32,
+    frame_kind: u8,
+    buf: std.bytes.Bytes,
+}
+
+priv struct Bku2Assembler {
+    streams: Vec<Bku2InStream>,
+}
+
+priv fn bku2_asm_new() -> Bku2Assembler {
+    Bku2Assembler { streams: Vec.new<Bku2InStream>() }
+}
+
+priv enum Bku2AsmOut {
+    NeedMore
+    Frame { frame_kind: u8, payload: Vec<u8> }
+    Err
+}
+
+priv fn bku2_asm_push(mut asm: Bku2Assembler, hdr: Bku2ChunkHeader, chunk: [u8]) -> Bku2AsmOut {
+    let is_first = (hdr.chunk_flags & BKU2_FLAG_FIRST) != 0u8
+    let is_last = (hdr.chunk_flags & BKU2_FLAG_LAST) != 0u8
+
+    if is_first && is_last {
+        if chunk.len() > BKU2_MAX_FRAME_BYTES {
+            return .Err
+        }
+        return .Frame { frame_kind: hdr.frame_kind, payload: slice_to_vec(chunk) }
+    }
+
+    // Locate existing in-flight stream.
+    let found_idx: u64 = asm.streams.len()
+    let i: u64 = 0u64
+    while i < asm.streams.len() {
+        if asm.streams[i].stream_id == hdr.stream_id {
+            found_idx = i
+            break
+        }
+        i = i + 1u64
+    }
+
+    if is_first {
+        if found_idx < asm.streams.len() {
+            return .Err
+        }
+        if asm.streams.len() >= BKU2_MAX_INFLIGHT_STREAMS {
+            return .Err
+        }
+        if chunk.len() > BKU2_MAX_FRAME_BYTES {
+            return .Err
+        }
+        let b = std.bytes.Bytes.with_capacity(chunk.len())
+        b.push_bytes(chunk)
+        asm.streams.push(Bku2InStream {
+            stream_id: hdr.stream_id,
+            frame_kind: hdr.frame_kind,
+            buf: move b,
+        })
+        return .NeedMore
+    }
+
+    if found_idx >= asm.streams.len() {
+        return .Err
+    }
+    if asm.streams[found_idx].frame_kind != hdr.frame_kind {
+        return .Err
+    }
+    if asm.streams[found_idx].buf.len() + chunk.len() > BKU2_MAX_FRAME_BYTES {
+        return .Err
+    }
+    asm.streams[found_idx].buf.push_bytes(chunk)
+    if !is_last {
+        return .NeedMore
+    }
+    let .Ok(finished) = try asm.streams.remove(found_idx) else { return .Err }
+    .Frame {
+        frame_kind: finished.frame_kind,
+        payload: std.bytes.Bytes.into_vec(move finished.buf),
+    }
+}
+
+priv fn bku2_read_next_frame(
+    ctx: DaemonCtx,
+    fd: i32,
+    mut asm: Bku2Assembler,
+) -> Option<(u8, Vec<u8>)> needs { Os } {
+    loop {
+        if ctx_is_shutdown(ctx) || ctx_is_stopping(ctx) {
+            return .None
+        }
+        let hdr_raw = match proto_read_exact(ctx, fd, BKU2_CHUNK_HEADER_LEN) {
+            .Ok { data } => move data,
+            _ => return .None,
+        }
+        let .Some(hdr) = bku2_decode_chunk_header(hdr_raw) else {
+            return .None
+        }
+        let chunk = if hdr.chunk_len == 0u32 {
+            Vec.new<u8>()
+        } else {
+            match proto_read_exact(ctx, fd, hdr.chunk_len.to_u64()) {
+                .Ok { data } => move data,
+                _ => return .None,
+            }
+        }
+        match bku2_asm_push(mut asm, hdr, chunk) {
+            .NeedMore => {},
+            .Frame { frame_kind, payload } => return .Some((frame_kind, move payload)),
+            .Err => return .None,
+        }
+    }
+}
+
+priv fn bku2_decode_frame(frame_kind: u8, payload: [u8]) -> Option<Vec<u8>> needs { ba_bridge.Bridge } {
+    let w = BinWriter.with_capacity(1u64 + payload.len())
+    w.write_u8(frame_kind)
+    w.write_bytes(payload)
+    if ba_bridge.Bridge.eng_proto(ba_bridge.PROTO_BKU2_DECODE_FRAME, BinWriter.into_vec(move w)) != 0 {
+        return .None
+    }
+    .Some(ba_bridge.take_out_bytes())
+}
+
+// --- Connection entry (called from server.blood after "BKU2" preface) ---
+
+pub fn bku2_serve_conn(
+    ctx: DaemonCtx,
+    fd: i32,
+    meta: DaemonMeta,
+) needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
+    let asm = bku2_asm_new()
+    let .Some((fk0, p0)) = bku2_read_next_frame(ctx, fd, mut asm) else { return }
+    if fk0 != BKU2_FK_HELLO {
+        return
+    }
+    let .Some(dec0) = bku2_decode_frame(fk0, p0) else { return }
+    let hr = BinReader.new(dec0)
+    let .Some(_k) = hr.read_u8() else { return }
+    let .Some(valid) = hr.read_bool() else { return }
+    let .Some(_proto) = hr.read_u32() else { return }
+    let .Some(client_caps) = hr.read_u32() else { return }
+    let .Some(client_inline) = hr.read_u32() else { return }
+    let .Some(_client_credit) = hr.read_u64() else { return }
+    let .Some(auth_cap) = hr.read_lp() else { return }
+    if !valid {
+        return
+    }
+
+    // Constant-time session token verification on <session>.sock (incl. --token "").
+    if meta.has_token {
+        let expected = str_to_bytes(meta.token)
+        if Os.ct_eq(auth_cap, expected) != 1 {
+            return
+        }
+    }
+
+    let negotiated_caps = client_caps & BKU2_ALL_LOCAL_CAPS
+    let s = bku2_sess_new(fd, negotiated_caps, client_inline, meta.runtime_root)
+
+    // Queue server Hello immediately as the very first frame on Control lane.
+    let hello_payload = bku2_encode_hello_payload(
+        negotiated_caps,
+        BKU2_DEFAULT_INLINE_LIMIT,
+        BKU2_DEFAULT_CREDIT_BYTES,
+    )
+    if !bku2_enqueue_frame(s, BKU2_FK_HELLO, BKU2_PRIO_CONTROL, false, 0u64, -1i32, false, hello_payload) {
+        bku2_sess_free(s)
+        return
+    }
+
+    // UiSubscriberGuard: keep session resident while a BKU2 UI session is active (P-BD-19).
+    let _ = Os.atomic_add(ctx.ui_subscribers, 1u64)
+    proto_mark_work(ctx)
+
+    let sess_box = bku2_sess_pack(s)
+
+    // Spawn 3 joinable child threads (writer, sub, action), retaining sess_box for each.
+    Os.box_retain(sess_box)
+    let th_writer = Os.thread_spawn(THREAD_BKU2_WRITER, sess_box, 0i32)
+    if th_writer == 0u64 {
+        Os.box_release(sess_box)
+    }
+
+    Os.box_retain(sess_box)
+    let th_sub = Os.thread_spawn(THREAD_BKU2_SUB, sess_box, 0i32)
+    if th_sub == 0u64 {
+        Os.box_release(sess_box)
+    }
+
+    Os.box_retain(sess_box)
+    let th_action = Os.thread_spawn(THREAD_BKU2_ACTION, sess_box, 0i32)
+    if th_action == 0u64 {
+        Os.box_release(sess_box)
+    }
+
+    if th_writer != 0u64 && th_sub != 0u64 && th_action != 0u64 {
+        while !ctx_is_stopping(ctx) && !ctx_is_shutdown(ctx) && !bku2_sess_is_closed(s) {
+            let .Some((fk, payload)) = bku2_read_next_frame(ctx, fd, mut asm) else {
+                break
+            }
+            if fk == BKU2_FK_HELLO {
+                // Duplicate Hello is a protocol violation.
+                break
+            }
+            if fk == BKU2_FK_STATE || fk == BKU2_FK_BLOB_DATA || fk == BKU2_FK_REPLY {
+                // Server-to-client frames are rejected from clients.
+                break
+            }
+            let .Some(dec) = bku2_decode_frame(fk, payload) else {
+                break
+            }
+            if fk == BKU2_FK_CONTROL {
+                proto_mark_work(ctx)
+                bku2_handle_control(ctx, s, dec)
+            } else if fk == BKU2_FK_GET_BLOBS {
+                proto_mark_work(ctx)
+                bku2_handle_get_blobs(ctx, s, dec)
+            } else if fk == BKU2_FK_ACTION {
+                proto_mark_work(ctx)
+                if Os.chan_send(s.action_chan, 1u32, 0u64, 0u64, dec) != 0 {
+                    break
+                }
+            } else if fk == BKU2_FK_EPHEMERAL {
+                if !bku2_handle_client_ephemeral(ctx, dec) {
+                    break
+                }
+            } else {
+                break
+            }
+        }
+    }
+
+    // Cleanly stop and join all 3 child threads BEFORE closing fd / freeing session.
+    bku2_unregister_ext_sub(s.uid)
+    Os.atomic_store(s.closed, 1u64)
+    Os.chan_close(s.action_chan)
+    let _ = os_chan_send_empty(s.writer_chan, BKU2_WCMD_STOP, 0u64, 0u64)
+    Os.mutex_lock(ctx.scene_mtx)
+    Os.cond_broadcast(ctx.scene_cond)
+    Os.mutex_unlock(ctx.scene_mtx)
+
+    if th_action != 0u64 {
+        let _ = Os.thread_join(th_action)
+    }
+    if th_sub != 0u64 {
+        let _ = Os.thread_join(th_sub)
+    }
+    // Ensure writer wakes after action/sub have exited.
+    let _ = os_chan_send_empty(s.writer_chan, BKU2_WCMD_STOP, 0u64, 0u64)
+    if th_writer != 0u64 {
+        let _ = Os.thread_join(th_writer)
+    }
+
+    Os.box_release(sess_box)
+    bku2_sess_free(s)
+
+    // UiSubscriberGuard drop: reset idle timer and wake actor when last UI leaves.
+    proto_mark_work(ctx)
+    let prev = Os.atomic_sub(ctx.ui_subscribers, 1u64)
+    if prev == 1u64 {
+        ctx_wake_actor(ctx)
+    }
+}
+
+// --- Control / GetBlobs / Ephemeral handlers ---
+
+priv fn bku2_handle_control(ctx: DaemonCtx, s: Bku2Sess, dec: [u8]) needs { Os } {
+    let r = BinReader.new(dec)
+    let .Some(_fk) = r.read_u8() else { return }
+    let .Some(op) = r.read_u8() else { return }
+
+    if op == 0u8 {
+        // Subscribe: topic:u8 + max_hz:u16 + base_rev:u64 + lp(subject)
+        let .Some(topic) = r.read_u8() else { return }
+        let .Some(max_hz) = r.read_u16() else { return }
+        let .Some(base_rev) = r.read_u64() else { return }
+        let .Some(subject) = r.read_lp_str() else { return }
+        let k: Vec<u8> = [topic]
+        let vw = BinWriter.with_capacity(24u64 + subject.len())
+        vw.write_u16(max_hz)
+        vw.write_u64(base_rev)
+        vw.write_u64(0u64) // last_push_ns (0 = never)
+        vw.write_lp_str(subject)
+        Os.mutex_lock(s.subs_mtx)
+        let _ = Os.kv_put(s.subs_kv, k, BinWriter.into_vec(move vw))
+        Os.mutex_unlock(s.subs_mtx)
+        if topic == BKU2_TOPIC_EXT_STATE {
+            bku2_register_ext_sub(s.uid, s.writer_chan)
+        }
+        // Push immediate initial snapshot.
+        let _ = bku2_push_topic_snapshot(ctx, s, topic, subject, base_rev, 0u64)
+    } else if op == 1u8 {
+        // Unsubscribe: topic:u8 + lp(subject)
+        let .Some(topic) = r.read_u8() else { return }
+        let k: Vec<u8> = [topic]
+        Os.mutex_lock(s.subs_mtx)
+        let _ = Os.kv_del(s.subs_kv, k)
+        Os.mutex_unlock(s.subs_mtx)
+        if topic == BKU2_TOPIC_EXT_STATE {
+            bku2_unregister_ext_sub(s.uid)
+        }
+    } else if op == 2u8 {
+        // Cancel: req_id:u64
+        let .Some(req_id) = r.read_u64() else { return }
+        let k = codec_u64_le(req_id)
+        let one: Vec<u8> = [1u8]
+        let _ = Os.kv_put(s.cancelled_kv, k, one)
+        let _ = os_chan_send_empty(s.writer_chan, BKU2_WCMD_CANCEL, req_id, 0u64)
+    } else if op == 3u8 {
+        // Release: pool:u32 + slot:u16 + gen:u32
+        let .Some(pool) = r.read_u32() else { return }
+        let .Some(slot) = r.read_u16() else { return }
+        let .Some(gen) = r.read_u32() else { return }
+        bku2_pool_release(s, pool, slot, gen)
+    }
+    // op == 4 (Credit): no-op, matching bku2_session.rs.
+}
+
+priv fn bku2_is_cancelled(s: Bku2Sess, req_id: u64) -> bool needs { Os } {
+    let k = codec_u64_le(req_id)
+    Os.kv_get(s.cancelled_kv, k) == 0
+}
+
+priv fn bku2_handle_get_blobs(ctx: DaemonCtx, s: Bku2Sess, dec: [u8]) needs { Os } {
+    let r = BinReader.new(dec)
+    let .Some(_fk) = r.read_u8() else { return }
+    let .Some(req_id) = r.read_u64() else { return }
+    let .Some(prio_raw) = r.read_u8() else { return }
+    let .Some(cnt) = r.read_u32() else { return }
+    let delivery_prio = if prio_raw == 0u8 { BKU2_PRIO_BULK } else { prio_raw }
+
+    let i: u64 = 0u64
+    let n = cnt.to_u64()
+    while i < n {
+        let .Some(hash) = r.read_bytes(32u64) else { break }
+        let .Some(offset) = r.read_u64() else { break }
+        let .Some(want_len) = r.read_u64() else { break }
+        i = i + 1u64
+
+        if bku2_is_cancelled(s, req_id) {
+            break
+        }
+        if Os.kv_get(s.auth_refs_kv, hash) != 0 {
+            let miss = bku2_encode_blob_missing_payload(req_id, hash, offset, 0u64)
+            let _ = bku2_enqueue_frame(s, BKU2_FK_BLOB_DATA, BKU2_PRIO_INTERACTIVE, true, req_id, -1i32, false, miss)
+            continue
+        }
+
+        let .Some((tag, blob)) = bku2_call_actor(ctx, ba_bridge.BKU2_KIND_GET_BLOB, hash) else {
+            let miss = bku2_encode_blob_missing_payload(req_id, hash, offset, 0u64)
+            let _ = bku2_enqueue_frame(s, BKU2_FK_BLOB_DATA, BKU2_PRIO_INTERACTIVE, true, req_id, -1i32, false, miss)
+            continue
+        }
+        if tag != 0u32 {
+            let miss = bku2_encode_blob_missing_payload(req_id, hash, offset, 0u64)
+            let _ = bku2_enqueue_frame(s, BKU2_FK_BLOB_DATA, BKU2_PRIO_INTERACTIVE, true, req_id, -1i32, false, miss)
+            continue
+        }
+
+        let total_len = blob.len()
+        if offset > total_len {
+            let miss = bku2_encode_blob_missing_payload(req_id, hash, offset, total_len)
+            let _ = bku2_enqueue_frame(s, BKU2_FK_BLOB_DATA, BKU2_PRIO_INTERACTIVE, true, req_id, -1i32, false, miss)
+            continue
+        }
+        let rem = total_len - offset
+        let slice_len = if want_len == 0u64 { rem } else if want_len < rem { want_len } else { rem }
+
+        // Deliver via SCM_RIGHTS RegionFd when negotiated and above inline_limit.
+        if (s.peer_caps & BKU2_CAP_REGION_FD) != 0u32
+            && slice_len > s.inline_limit.to_u64()
+            && total_len > 0u64
+        {
+            let shm_fd = Os.shm_create_sealed(blob)
+            if shm_fd >= 0 {
+                let rfd_payload = bku2_encode_blob_region_fd_payload(
+                    req_id, hash, offset, total_len, total_len, offset, slice_len,
+                )
+                let _ = bku2_enqueue_frame(
+                    s, BKU2_FK_BLOB_DATA, BKU2_PRIO_INTERACTIVE, true, req_id, shm_fd, true, rfd_payload,
+                )
+                continue
+            }
+        }
+
+        let end = offset + slice_len
+        let inl = bku2_encode_blob_inline_payload(req_id, hash, offset, total_len, blob[offset..end])
+        let _ = bku2_enqueue_frame(s, BKU2_FK_BLOB_DATA, delivery_prio, true, req_id, -1i32, false, inl)
+    }
+}
+
+priv fn bku2_handle_client_ephemeral(ctx: DaemonCtx, dec: [u8]) -> bool needs { Os, ba_bridge.Bridge } {
+    let r = BinReader.new(dec)
+    let .Some(_fk) = r.read_u8() else { return false }
+    let .Some(_topic) = r.read_u8() else { return false }
+    let .Some(_key) = r.read_u32() else { return false }
+    let .Some(_seq) = r.read_u64() else { return false }
+    let .Some(_acked) = r.read_u64() else { return false }
+    let .Some(_trace) = r.read_u64() else { return false }
+    let .Some(kind) = r.read_u8() else { return false }
+    if kind != BKU2_EPH_EXT_STATE && kind != BKU2_EPH_EXT_OVERLAY {
+        // Server only accepts ExtState / ExtOverlay ephemeral frames from clients.
+        return false
+    }
+    proto_mark_work(ctx)
+    let .Some(meta_bytes) = r.read_lp() else { return true }
+    let .Some(ptag) = r.read_u8() else { return true }
+    if ptag != 0u8 {
+        return true
+    }
+    let .Some(data) = r.read_lp() else { return true }
+    let mr = BinReader.new(meta_bytes)
+    let .Some(a) = mr.read_lp_str() else { return true }
+    let .Some(b) = mr.read_lp_str() else { return true }
+    if !mr.is_eof() {
+        return true
+    }
+    let w = BinWriter.with_capacity(24u64 + a.len() + b.len() + data.len())
+    if kind == BKU2_EPH_EXT_STATE {
+        w.write_u8(2u8) // StateSet
+        w.write_lp_str(a)
+        w.write_lp_str(b)
+        w.write_lp(data)
+        w.write_u8(1u8) // ephemeral = true
+    } else {
+        w.write_u8(5u8) // OverlayV2
+        w.write_lp_str(a)
+        w.write_lp_str(b)
+        w.write_u32(0u32) // frame = 0.0f32
+        w.write_lp(data)
+    }
+    let _ = bku2_call_actor(ctx, ba_bridge.BKU2_KIND_EXT_V2, BinWriter.into_vec(move w))
+    true
+}
+
+// --- PoolSlot 3-slot SHM ring (for CyclesProgressive zero-copy) ---
+
+priv fn bku2_pool_release(s: Bku2Sess, pool: u32, slot: u16, gen: u32) needs { Os } {
+    if pool != BKU2_POOL_ID || slot.to_u64() >= BKU2_POOL_SLOTS {
+        return
+    }
+    Os.mutex_lock(s.pool_mtx)
+    let raw = os_box_get(s.pool_box)
+    let r = BinReader.new(raw)
+    let w = BinWriter.with_capacity(BKU2_POOL_SLOTS * 17u64)
+    let i: u64 = 0u64
+    let target = slot.to_u64()
+    while i < BKU2_POOL_SLOTS {
+        let in_use = match r.read_u8() { .Some(v) => v, .None => 0u8 }
+        let g = match r.read_u32() { .Some(v) => v, .None => 0u32 }
+        let sfd = match r.read_i32() { .Some(v) => v, .None => -1i32 }
+        let cap = match r.read_u64() { .Some(v) => v, .None => 0u64 }
+        let next_use = if i == target && g == gen { 0u8 } else { in_use }
+        w.write_u8(next_use)
+        w.write_u32(g)
+        w.write_i32(sfd)
+        w.write_u64(cap)
+        i = i + 1u64
+    }
+    let _ = Os.box_set(s.pool_box, BinWriter.into_vec(move w))
+    Os.mutex_unlock(s.pool_mtx)
+}
+
+/// Try to acquire a free PoolSlot, allocate/grow SHM if needed, and write `data`.
+/// Returns `(slot, gen, fd_to_attach_or_neg1)`.
+priv fn bku2_pool_try_write(s: Bku2Sess, data: [u8]) -> Option<(u16, u32, i32)> needs { Os } {
+    if data.is_empty() {
+        return .None
+    }
+    Os.mutex_lock(s.pool_mtx)
+    let raw = os_box_get(s.pool_box)
+    let r = BinReader.new(raw)
+    let uses = Vec.new<u8>()
+    let gens = Vec.new<u32>()
+    let fds = Vec.new<i32>()
+    let caps = Vec.new<u64>()
+    let i: u64 = 0u64
+    while i < BKU2_POOL_SLOTS {
+        uses.push(match r.read_u8() { .Some(v) => v, .None => 0u8 })
+        gens.push(match r.read_u32() { .Some(v) => v, .None => 0u32 })
+        fds.push(match r.read_i32() { .Some(v) => v, .None => -1i32 })
+        caps.push(match r.read_u64() { .Some(v) => v, .None => 0u64 })
+        i = i + 1u64
+    }
+
+    let picked: u64 = BKU2_POOL_SLOTS
+    let j: u64 = 0u64
+    while j < BKU2_POOL_SLOTS {
+        if uses[j] == 0u8 {
+            picked = j
+            break
+        }
+        j = j + 1u64
+    }
+    if picked >= BKU2_POOL_SLOTS {
+        Os.mutex_unlock(s.pool_mtx)
+        return .None
+    }
+
+    let need_alloc = fds[picked] < 0 || caps[picked] < data.len()
+    let attach_fd = -1i32
+    if need_alloc {
+        let alloc_sz: u64 = 65536u64
+        while alloc_sz < data.len() {
+            if alloc_sz > 9223372036854775807u64 {
+                alloc_sz = data.len()
+                break
+            }
+            alloc_sz = alloc_sz * 2u64
+        }
+        let nfd = Os.shm_create(alloc_sz)
+        if nfd < 0 {
+            Os.mutex_unlock(s.pool_mtx)
+            return .None
+        }
+        if fds[picked] >= 0 {
+            Os.close_fd(fds[picked])
+        }
+        fds[picked] = nfd
+        caps[picked] = alloc_sz
+        attach_fd = nfd
+    }
+    if Os.shm_write(fds[picked], 0u64, data) != 0 {
+        Os.mutex_unlock(s.pool_mtx)
+        return .None
+    }
+    let next_gen = gens[picked] + 1u32
+    uses[picked] = 1u8
+    gens[picked] = next_gen
+
+    let w = BinWriter.with_capacity(BKU2_POOL_SLOTS * 17u64)
+    let k: u64 = 0u64
+    while k < BKU2_POOL_SLOTS {
+        w.write_u8(uses[k])
+        w.write_u32(gens[k])
+        w.write_i32(fds[k])
+        w.write_u64(caps[k])
+        k = k + 1u64
+    }
+    let _ = Os.box_set(s.pool_box, BinWriter.into_vec(move w))
+    Os.mutex_unlock(s.pool_mtx)
+    .Some((picked.to_u16(), next_gen, attach_fd))
+}
+
+// --- 4-lane priority writer thread (THREAD_BKU2_WRITER) ---
+
+priv struct Bku2OutItem {
+    frame_kind: u8,
+    prio: u8,
+    lane: u8,
+    stream_id: u32,
+    has_req_id: bool,
+    req_id: u64,
+    scm_fd: i32,
+    close_fd_after: bool,
+    started: bool,
+    off: u64,
+    payload: Vec<u8>,
+}
+
+priv struct Bku2Sched {
+    l0: Vec<Bku2OutItem>,
+    l1: Vec<Bku2OutItem>,
+    l2: Vec<Bku2OutItem>,
+    l3: Vec<Bku2OutItem>,
+}
+
+priv fn bku2_sched_push(mut sc: Bku2Sched, move item: Bku2OutItem) {
+    if item.lane == BKU2_LANE_CONTROL {
+        sc.l0.push(move item)
+    } else if item.lane == BKU2_LANE_INTERACTIVE {
+        sc.l1.push(move item)
+    } else if item.lane == BKU2_LANE_OUTPUT {
+        sc.l2.push(move item)
+    } else {
+        sc.l3.push(move item)
+    }
+}
+
+priv fn bku2_cancel_lane(mut lane: Vec<Bku2OutItem>, req_id: u64) needs { Os } {
+    let i: u64 = 0u64
+    while i < lane.len() {
+        if !lane[i].started && lane[i].has_req_id && lane[i].req_id == req_id {
+            let .Ok(removed) = try lane.remove(i) else { break }
+            if removed.scm_fd >= 0 && removed.close_fd_after {
+                Os.close_fd(removed.scm_fd)
+            }
+        } else {
+            i = i + 1u64
+        }
+    }
+}
+
+priv fn bku2_close_lane_fds(mut lane: Vec<Bku2OutItem>) needs { Os } {
+    while !lane.is_empty() {
+        let .Ok(it) = try lane.remove(lane.len() - 1u64) else { break }
+        if it.scm_fd >= 0 && it.close_fd_after {
+            Os.close_fd(it.scm_fd)
+        }
+    }
+}
+
+priv fn bku2_sched_ingest(
+    s: Bku2Sess,
+    mut sc: Bku2Sched,
+    tag: u32,
+    id: u64,
+    aux: u64,
+    move data: Vec<u8>,
+) needs { Os } {
+    if tag == BKU2_WCMD_FRAME {
+        let fk = (aux & 0xffu64).to_u8()
+        let prio = ((aux >> 8u64) & 0xffu64).to_u8()
+        let has_fd = (aux & BKU2_AUX_HAS_FD) != 0u64
+        let close_fd = (aux & BKU2_AUX_CLOSE_FD) != 0u64
+        let has_req = (aux & BKU2_AUX_HAS_REQ_ID) != 0u64
+        let scm_fd = if has_fd { ((aux >> 32u64) & 0xffffffffu64).to_i32() } else { -1i32 }
+        let sid = (Os.atomic_add(s.next_stream_id, 1u64) & 0xffffffffu64).to_u32()
+        let lane = bku2_lane_for_prio(prio)
+        bku2_sched_push(mut sc, Bku2OutItem {
+            frame_kind: fk,
+            prio: prio,
+            lane: lane,
+            stream_id: sid,
+            has_req_id: has_req,
+            req_id: id,
+            scm_fd: scm_fd,
+            close_fd_after: close_fd,
+            started: false,
+            off: 0u64,
+            payload: move data,
+        })
+    } else if tag == BKU2_WCMD_ENVELOPE {
+        let r = BinReader.new(data)
+        let .Some(fk) = r.read_u8() else { return }
+        let .Some(prio) = r.read_u8() else { return }
+        let .Some(payload) = r.read_lp() else { return }
+        if fk == BKU2_FK_STATE {
+            bku2_authorize_state_payload(s, payload)
+        }
+        let sid = (Os.atomic_add(s.next_stream_id, 1u64) & 0xffffffffu64).to_u32()
+        let lane = bku2_lane_for_prio(prio)
+        bku2_sched_push(mut sc, Bku2OutItem {
+            frame_kind: fk,
+            prio: prio,
+            lane: lane,
+            stream_id: sid,
+            has_req_id: false,
+            req_id: 0u64,
+            scm_fd: -1i32,
+            close_fd_after: false,
+            started: false,
+            off: 0u64,
+            payload: move payload,
+        })
+    } else if tag == BKU2_WCMD_CANCEL {
+        bku2_cancel_lane(mut sc.l0, id)
+        bku2_cancel_lane(mut sc.l1, id)
+        bku2_cancel_lane(mut sc.l2, id)
+        bku2_cancel_lane(mut sc.l3, id)
+    }
+}
+
+priv fn bku2_send_with_fd(sock_fd: i32, combined: [u8], scm_fd: i32) -> bool needs { Os } {
+    let start_ns = Os.monotonic_ns()
+    let timeout_ns: u64 = 30000000000u64
+    let sent: u64 = 0u64
+    loop {
+        let n = Os.send_fd(sock_fd, combined, scm_fd)
+        if n > 0i64 {
+            sent = n.to_u64()
+            break
+        }
+        if n == -2i64 {
+            let now = Os.monotonic_ns()
+            if now > start_ns && now - start_ns >= timeout_ns {
+                return false
+            }
+            let fds: Vec<i32> = [sock_fd]
+            let evs: Vec<i16> = [OS_POLLOUT]
+            let revs: Vec<i16> = [0i16]
+            let prc = Os.poll_many(fds, evs, mut revs, 1u32, 100i32)
+            if prc < 0 {
+                return false
+            }
+            continue
+        }
+        return false
+    }
+    if sent < combined.len() {
+        return proto_write_all(sock_fd, combined[sent..combined.len()])
+    }
+    true
+}
+
+priv fn bku2_write_one_from_lane(sock_fd: i32, mut lane: Vec<Bku2OutItem>) -> bool needs { Os } {
+    let max_chunk = if lane[0].lane == BKU2_LANE_BULK {
+        BKU2_BULK_MAX_CHUNK_LEN
+    } else {
+        BKU2_MAX_NON_BULK_CHUNK_LEN
+    }
+    let total = lane[0].payload.len()
+    let off = lane[0].off
+    let rem = total - off
+    let take = if rem < max_chunk { rem } else { max_chunk }
+    let is_first = !lane[0].started
+    let is_last = off + take >= total
+    let attach_fd = if is_first { lane[0].scm_fd } else { -1i32 }
+    let close_after = lane[0].close_fd_after
+
+    let flags: u8 = 0u8
+    if is_first { flags = flags | BKU2_FLAG_FIRST }
+    if is_last { flags = flags | BKU2_FLAG_LAST }
+    if attach_fd >= 0 { flags = flags | BKU2_FLAG_HAS_SCM_FD }
+
+    let hdr = Bku2ChunkHeader {
+        frame_kind: lane[0].frame_kind,
+        prio: lane[0].prio,
+        chunk_flags: flags,
+        lane: lane[0].lane,
+        stream_id: lane[0].stream_id,
+        chunk_len: take.to_u32(),
+    }
+    let hdr_bytes = bku2_encode_chunk_header(hdr)
+    let ok = if attach_fd >= 0 {
+        let cb = std.bytes.Bytes.with_capacity(BKU2_CHUNK_HEADER_LEN + take)
+        cb.push_bytes(hdr_bytes)
+        if take > 0u64 {
+            cb.push_bytes(lane[0].payload[off..off + take])
+        }
+        let combined = std.bytes.Bytes.into_vec(move cb)
+        let res = bku2_send_with_fd(sock_fd, combined, attach_fd)
+        if close_after {
+            Os.close_fd(attach_fd)
+        }
+        lane[0].scm_fd = -1i32
+        res
+    } else {
+        if !proto_write_all(sock_fd, hdr_bytes) {
+            false
+        } else if take > 0u64 {
+            proto_write_all(sock_fd, lane[0].payload[off..off + take])
+        } else {
+            true
+        }
+    }
+
+    lane[0].started = true
+    lane[0].off = off + take
+    if is_last {
+        let _ = try lane.remove(0u64)
+    }
+    ok
+}
+
+pub fn bku2_writer_thread(arg: u64) needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
+    let ctx = ctx_load()
+    let .Some(s) = bku2_sess_unpack(arg) else {
+        Os.box_release(arg)
+        return
+    }
+    Os.box_release(arg)
+
+    let sc = Bku2Sched {
+        l0: Vec.new<Bku2OutItem>(),
+        l1: Vec.new<Bku2OutItem>(),
+        l2: Vec.new<Bku2OutItem>(),
+        l3: Vec.new<Bku2OutItem>(),
+    }
+
+    while !ctx_is_shutdown(ctx) {
+        // Drain all ready commands so higher-priority frames preempt Bulk immediately.
+        loop {
+            match os_chan_try_recv(s.writer_chan) {
+                .Msg { tag, id, aux, data } => {
+                    if tag != BKU2_WCMD_STOP {
+                        bku2_sched_ingest(s, mut sc, tag, id, aux, move data)
+                    }
+                },
+                _ => break,
+            }
+        }
+
+        let wrote_ok = true
+        let had_work = true
+        if !sc.l0.is_empty() {
+            wrote_ok = bku2_write_one_from_lane(s.fd, mut sc.l0)
+        } else if !sc.l1.is_empty() {
+            wrote_ok = bku2_write_one_from_lane(s.fd, mut sc.l1)
+        } else if !sc.l2.is_empty() {
+            wrote_ok = bku2_write_one_from_lane(s.fd, mut sc.l2)
+        } else if !sc.l3.is_empty() {
+            wrote_ok = bku2_write_one_from_lane(s.fd, mut sc.l3)
+        } else {
+            had_work = false
+        }
+
+        if !wrote_ok {
+            Os.atomic_store(s.closed, 1u64)
+            break
+        }
+        if had_work {
+            continue
+        }
+        if bku2_sess_is_closed(s) || ctx_is_shutdown(ctx) {
+            break
+        }
+        match os_chan_recv_timeout(s.writer_chan, 100i64) {
+            .Msg { tag, id, aux, data } => {
+                if tag != BKU2_WCMD_STOP {
+                    bku2_sched_ingest(s, mut sc, tag, id, aux, move data)
+                }
+            },
+            .Empty => {},
+            .Closed | .Err => break,
+        }
+    }
+
+    bku2_close_lane_fds(mut sc.l0)
+    bku2_close_lane_fds(mut sc.l1)
+    bku2_close_lane_fds(mut sc.l2)
+    bku2_close_lane_fds(mut sc.l3)
+    Os.atomic_store(s.closed, 1u64)
+}
+
+// --- Subscription push thread (THREAD_BKU2_SUB) ---
+
+priv fn bku2_mark_sub_rev(s: Bku2Sess, topic: u8, rev: u64) needs { Os } {
+    let k: Vec<u8> = [topic]
+    Os.mutex_lock(s.subs_mtx)
+    if os_kv_get(s.subs_kv, k) is .Some(vb) {
+        let r = BinReader.new(vb)
+        if r.read_u16() is .Some(max_hz) {
+            if r.read_u64() is .Some(last_rev) {
+                let _ = r.read_u64()
+                if r.read_lp_str() is .Some(subj) {
+                    if rev > last_rev {
+                        let w = BinWriter.with_capacity(24u64 + subj.len())
+                        w.write_u16(max_hz)
+                        w.write_u64(rev)
+                        w.write_u64(Os.monotonic_ns())
+                        w.write_lp_str(subj)
+                        let _ = Os.kv_put(s.subs_kv, k, BinWriter.into_vec(move w))
+                    }
+                }
+            }
+        }
+    }
+    Os.mutex_unlock(s.subs_mtx)
+}
+
+priv fn bku2_has_sub(s: Bku2Sess, topic: u8) -> bool needs { Os } {
+    let k: Vec<u8> = [topic]
+    Os.mutex_lock(s.subs_mtx)
+    let ok = Os.kv_get(s.subs_kv, k) == 0
+    Os.mutex_unlock(s.subs_mtx)
+    ok
+}
+
+priv fn bku2_push_topic_snapshot(
+    ctx: DaemonCtx,
+    s: Bku2Sess,
+    topic: u8,
+    _subject: str,
+    base_rev: u64,
+    trace_id: u64,
+) -> bool needs { Os } {
+    let role = (Os.atomic_load(ctx.last_actor_role) & 0xffu64).to_u8()
+    if topic == BKU2_TOPIC_SCENE || topic == BKU2_TOPIC_ANIM_TIMELINE {
+        let sub = if topic == BKU2_TOPIC_SCENE { 0u8 } else { 1u8 }
+        let aw = BinWriter.with_capacity(16u64)
+        aw.write_u64(trace_id)
+        aw.write_u64(0u64) // req_id
+        let .Some((ok, _rev, rest)) = bku2_call_actor_req(ctx, s, sub, BinWriter.into_vec(move aw)) else {
+            return false
+        }
+        if !ok {
+            return false
+        }
+        return bku2_enqueue_envelope_patched(s, rest, true, base_rev)
+    }
+    if topic == BKU2_TOPIC_STUDIO_PANEL {
+        let aw = BinWriter.with_capacity(8u64)
+        aw.write_u8(1u8) // has_character_tab
+        aw.write_u32(0u32) // empty selection BSL1
+        let .Some((ok, rev, rest)) = bku2_call_actor_req(ctx, s, 7u8, BinWriter.into_vec(move aw)) else {
+            return false
+        }
+        if !ok {
+            return false
+        }
+        let sf = bku2_encode_state_empty_refs(topic, rev, base_rev, Os.atomic_load(s.acked_seq), trace_id, role, rest)
+        return bku2_enqueue_frame(s, BKU2_FK_STATE, BKU2_PRIO_INTERACTIVE, false, 0u64, -1i32, false, sf)
+    }
+    if topic == BKU2_TOPIC_STUDIO_OVERLAY {
+        let aw = BinWriter.with_capacity(4u64)
+        aw.write_u32(0u32) // empty selection BSL1
+        let .Some((ok, rev, rest)) = bku2_call_actor_req(ctx, s, 6u8, BinWriter.into_vec(move aw)) else {
+            return false
+        }
+        if !ok {
+            return false
+        }
+        let sf = bku2_encode_state_empty_refs(topic, rev, base_rev, Os.atomic_load(s.acked_seq), trace_id, role, rest)
+        return bku2_enqueue_frame(s, BKU2_FK_STATE, BKU2_PRIO_INTERACTIVE, false, 0u64, -1i32, false, sf)
+    }
+    true
+}
+
+pub fn bku2_sub_thread(arg: u64) needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
+    let ctx = ctx_load()
+    let .Some(s) = bku2_sess_unpack(arg) else {
+        Os.box_release(arg)
+        return
+    }
+    Os.box_release(arg)
+
+    let observed_rev = ctx_scene_rev(ctx)
+    while !bku2_sess_is_closed(s) && !ctx_is_stopping(ctx) && !ctx_is_shutdown(ctx) {
+        let current_rev = ctx_wait_scene_change(ctx, observed_rev, 100u64)
+        if bku2_sess_is_closed(s) || ctx_is_stopping(ctx) || ctx_is_shutdown(ctx) {
+            break
+        }
+        if current_rev == observed_rev {
+            continue
+        }
+        observed_rev = current_rev
+
+        let due_topics = Vec.new<u8>()
+        let due_subjs = Vec.new<str>()
+        let due_bases = Vec.new<u64>()
+
+        let now = Os.monotonic_ns()
+        Os.mutex_lock(s.subs_mtx)
+        let keys = os_kv_keys(s.subs_kv)
+        let i: u64 = 0u64
+        while i < keys.len() {
+            if keys[i].len() == 1u64 {
+                let topic = keys[i][0]
+                if os_kv_get(s.subs_kv, keys[i]) is .Some(vb) {
+                    let r = BinReader.new(vb)
+                    if r.read_u16() is .Some(max_hz) {
+                        if r.read_u64() is .Some(last_rev) {
+                            if r.read_u64() is .Some(last_push_ns) {
+                                if r.read_lp_str() is .Some(subj) {
+                                    let ready = last_rev < current_rev
+                                    if ready && max_hz > 0u16 && last_push_ns > 0u64 {
+                                        let min_dt_ns = 1000000000u64 / max_hz.to_u64()
+                                        if now > last_push_ns && now - last_push_ns < min_dt_ns {
+                                            ready = false
+                                        }
+                                    }
+                                    if ready {
+                                        let uw = BinWriter.with_capacity(24u64 + subj.len())
+                                        uw.write_u16(max_hz)
+                                        uw.write_u64(current_rev)
+                                        uw.write_u64(now)
+                                        uw.write_lp_str(subj)
+                                        let _ = Os.kv_put(s.subs_kv, keys[i], BinWriter.into_vec(move uw))
+                                        due_topics.push(topic)
+                                        due_subjs.push(move subj)
+                                        due_bases.push(last_rev)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            i = i + 1u64
+        }
+        Os.mutex_unlock(s.subs_mtx)
+
+        let j: u64 = 0u64
+        while j < due_topics.len() {
+            let _ = bku2_push_topic_snapshot(ctx, s, due_topics[j], due_subjs[j], due_bases[j], 0u64)
+            j = j + 1u64
+        }
+    }
+}
+
+// --- Coalescing action worker thread (THREAD_BKU2_ACTION) ---
+
+priv struct Bku2Action {
+    seq: u64,
+    trace_id: u64,
+    coalesce_key: u32,
+    has_idem: bool,
+    idem: Vec<u8>,
+    packed_call: Vec<u8>,
+}
+
+priv struct Bku2Reply {
+    skip: bool,
+    rev: u64,
+    status: u8,
+    code: str,
+    msg: str,
+    has_val: bool,
+    val: Vec<u8>,
+}
+
+priv fn bku2_rep_ok(rev: u64) -> Bku2Reply {
+    Bku2Reply { skip: false, rev: rev, status: BKU2_REPLY_OK, code: "", msg: "", has_val: false, val: Vec.new<u8>() }
+}
+
+priv fn bku2_rep_ok_val(rev: u64, move val: Vec<u8>) -> Bku2Reply {
+    Bku2Reply { skip: false, rev: rev, status: BKU2_REPLY_OK, code: "", msg: "", has_val: true, val: move val }
+}
+
+priv fn bku2_rep_err(rev: u64, code: str, msg: str) -> Bku2Reply {
+    Bku2Reply { skip: false, rev: rev, status: BKU2_REPLY_ERR, code: code.clone(), msg: msg.clone(), has_val: false, val: Vec.new<u8>() }
+}
+
+priv fn bku2_rep_from_actor_err(rev: u64, rest: [u8], fallback_code: str) -> Bku2Reply {
+    let r = BinReader.new(rest)
+    let code = match r.read_lp_str() { .Some(v) => v, .None => fallback_code.clone() }
+    let msg = match r.read_lp_str() { .Some(v) => v, .None => "actor error" }
+    bku2_rep_err(rev, code, msg)
+}
+
+priv fn bku2_parse_action(dec: [u8]) -> Option<Bku2Action> {
+    let r = BinReader.new(dec)
+    let .Some(_fk) = r.read_u8() else { return .None }
+    let .Some(seq) = r.read_u64() else { return .None }
+    let .Some(trace_id) = r.read_u64() else { return .None }
+    let .Some(_topic) = r.read_u8() else { return .None }
+    let .Some(coalesce_key) = r.read_u32() else { return .None }
+    let .Some(has_idem) = r.read_bool() else { return .None }
+    let .Some(idem) = r.read_bytes(16u64) else { return .None }
+    let .Some(_op) = r.read_u16() else { return .None }
+    let .Some(packed_call) = r.read_lp() else { return .None }
+    .Some(Bku2Action {
+        seq: seq,
+        trace_id: trace_id,
+        coalesce_key: coalesce_key,
+        has_idem: has_idem,
+        idem: move idem,
+        packed_call: move packed_call,
+    })
+}
+
+priv fn bku2_action_is_coalescible(a: Bku2Action) -> bool {
+    if a.coalesce_key == 0u32 {
+        return false
+    }
+    if !a.packed_call.is_empty() && a.packed_call[0] == 6u8 {
+        // DragHandle: only coalesce intermediate move (phase == 1).
+        let r = BinReader.new(a.packed_call)
+        let _ = r.read_u8()
+        let _ = r.read_lp() // ext_id
+        let _ = r.read_lp() // handle_id
+        return match r.read_u8() {
+            .Some(phase) => phase == 1u8,
+            .None => false,
+        }
+    }
+    true
+}
+
+priv fn bku2_action_requires_control(tag: u8) -> bool {
+    // Matches ActionOp::requires_control in crates/ba-ui-rpc/src/bku2.rs:
+    // 1=SetFrame, 5=ExtInvoke, 6=DragHandle, 7=ClipSelect, 9=AnimKeysEdit, 15=ExtStateSet, 16=ExtOpCall
+    tag == 1u8 || tag == 5u8 || tag == 6u8 || tag == 7u8 || tag == 9u8 || tag == 15u8 || tag == 16u8
+}
+
+priv fn bku2_send_reply(s: Bku2Sess, seq: u64, trace_id: u64, rep: Bku2Reply) -> bool needs { Os } {
+    let payload = bku2_encode_reply_payload(
+        seq, trace_id, rep.rev, rep.status, rep.code, rep.msg, rep.has_val, rep.val,
+    )
+    bku2_enqueue_frame(s, BKU2_FK_REPLY, BKU2_PRIO_INTERACTIVE, false, 0u64, -1i32, false, payload)
+}
+
+priv fn bku2_save_idem(s: Bku2Sess, a: Bku2Action, rep: Bku2Reply) needs { Os } {
+    if !a.has_idem || a.idem.len() != 16u64 {
+        return
+    }
+    let w = BinWriter.with_capacity(32u64 + rep.code.len() + rep.msg.len() + rep.val.len())
+    w.write_u64(rep.rev)
+    w.write_u8(rep.status)
+    w.write_lp_str(rep.code)
+    w.write_lp_str(rep.msg)
+    w.write_bool(rep.has_val)
+    w.write_lp(rep.val)
+    let _ = Os.kv_put(s.idem_kv, a.idem, BinWriter.into_vec(move w))
+}
+
+priv fn bku2_lookup_idem(s: Bku2Sess, idem: [u8]) -> Option<Bku2Reply> needs { Os } {
+    let .Some(raw) = os_kv_get(s.idem_kv, idem) else { return .None }
+    let r = BinReader.new(raw)
+    let .Some(rev) = r.read_u64() else { return .None }
+    let .Some(status) = r.read_u8() else { return .None }
+    let .Some(code) = r.read_lp_str() else { return .None }
+    let .Some(msg) = r.read_lp_str() else { return .None }
+    let .Some(has_val) = r.read_bool() else { return .None }
+    let .Some(val) = r.read_lp() else { return .None }
+    .Some(Bku2Reply {
+        skip: false,
+        rev: rev,
+        status: status,
+        code: move code,
+        msg: move msg,
+        has_val: has_val,
+        val: move val,
+    })
+}
+
+pub fn bku2_action_thread(arg: u64) needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
+    let ctx = ctx_load()
+    let .Some(s) = bku2_sess_unpack(arg) else {
+        Os.box_release(arg)
+        return
+    }
+    Os.box_release(arg)
+    let runtime_root = bku2_sess_runtime_root(s)
+
+    let backlog = Vec.new<Bku2Action>()
+    loop {
+        let current = if !backlog.is_empty() {
+            let .Ok(head) = try backlog.remove(0u64) else { break }
+            move head
+        } else {
+            let got: Option<Bku2Action> = .None
+            loop {
+                match os_chan_recv_timeout(s.action_chan, 100i64) {
+                    .Msg { data, .. } => {
+                        if bku2_parse_action(data) is .Some(a) {
+                            got = .Some(move a)
+                            break
+                        }
+                    },
+                    .Empty => {
+                        if bku2_sess_is_closed(s) || ctx_is_shutdown(ctx) {
+                            break
+                        }
+                    },
+                    .Closed | .Err => break,
+                }
+            }
+            let .Some(a) = move got else { break }
+            move a
+        }
+
+        // Drain queued actions for coalescing.
+        loop {
+            match os_chan_try_recv(s.action_chan) {
+                .Msg { data, .. } => {
+                    if bku2_parse_action(data) is .Some(a) {
+                        backlog.push(move a)
+                    }
+                },
+                _ => break,
+            }
+        }
+
+        if bku2_action_is_coalescible(current) {
+            let rev = ctx_scene_rev(ctx)
+            let idx: u64 = 0u64
+            while idx < backlog.len() {
+                if backlog[idx].coalesce_key == current.coalesce_key
+                    && bku2_action_is_coalescible(backlog[idx])
+                {
+                    let sup_seq = current.seq
+                    let sup_trace = current.trace_id
+                    let .Ok(next_act) = try backlog.remove(idx) else { break }
+                    current = move next_act
+                    let empty = Vec.new<u8>()
+                    let sup_p = bku2_encode_reply_payload(
+                        sup_seq, sup_trace, rev, BKU2_REPLY_SUPERSEDED, "", "", false, empty,
+                    )
+                    let _ = bku2_enqueue_frame(s, BKU2_FK_REPLY, BKU2_PRIO_INTERACTIVE, false, 0u64, -1i32, false, sup_p)
+                } else {
+                    idx = idx + 1u64
+                }
+            }
+        }
+
+        let seq = current.seq
+        let trace_id = current.trace_id
+        let rep = bku2_exec_action(ctx, s, current, runtime_root)
+        if rep.skip {
+            continue
+        }
+        bku2_update_acked_seq(s, seq)
+        if !bku2_send_reply(s, seq, trace_id, rep) {
+            break
+        }
+    }
+}
+
+priv fn bku2_exec_ext_v2(ctx: DaemonCtx, payload: [u8]) -> Bku2Reply needs { Os } {
+    let cur_rev = ctx_scene_rev(ctx)
+    let .Some((tag, data)) = bku2_call_actor(ctx, ba_bridge.BKU2_KIND_EXT_V2, payload) else {
+        return bku2_rep_err(cur_rev, "DAEMON_STOPPING", "daemon actor closed")
+    }
+    if tag == 0u32 {
+        let r = BinReader.new(data)
+        let .Some(rev) = r.read_u64() else {
+            return bku2_rep_err(cur_rev, "EXT_ERROR", "malformed ext_v2 reply")
+        }
+        let .Some(val) = r.read_lp() else {
+            return bku2_rep_err(cur_rev, "EXT_ERROR", "malformed ext_v2 value")
+        }
+        return bku2_rep_ok_val(rev, move val)
+    }
+    let parts = ba_bridge.decode_bsl(data)
+    let code = if parts.len() > 0u64 { parts[0].clone() } else { "EXT_ERROR" }
+    let msg = if parts.len() > 1u64 { parts[1].clone() } else { "extension error" }
+    bku2_rep_err(cur_rev, code, msg)
+}
+
+priv fn bku2_emit_cycles_ephemeral(
+    s: Bku2Sess,
+    acked_seq: u64,
+    trace_id: u64,
+    width: u32,
+    height: u32,
+    spp: u16,
+    rgba: [u8],
+    qoi: [u8],
+) needs { Os } {
+    let eph_seq = Os.atomic_add(s.eph_seq, 1u64)
+    if (s.peer_caps & BKU2_CAP_POOL_SLOT) != 0u32 && !rgba.is_empty() {
+        if bku2_pool_try_write(s, rgba) is .Some((slot, gen, attach_fd)) {
+            let mw = BinWriter.with_capacity(13u64)
+            mw.write_u16(spp)
+            mw.write_u16(spp)
+            mw.write_u32(width)
+            mw.write_u32(height)
+            mw.write_u8(BKU2_RASTER_FMT_RAW_RGBA8)
+            let meta = BinWriter.into_vec(move mw)
+            let ep = bku2_encode_ephemeral_pool_slot_payload(
+                BKU2_TOPIC_CYCLES_LIVE, 1u32, eph_seq, acked_seq, trace_id,
+                BKU2_EPH_CYCLES_PROGRESSIVE, meta,
+                BKU2_POOL_ID, slot, gen, rgba.len().to_u32(),
+            )
+            // close_fd_after = false because PoolSlot owns and reuses the SHM fd.
+            let _ = bku2_enqueue_frame(s, BKU2_FK_EPHEMERAL, BKU2_PRIO_OUTPUT, false, 0u64, attach_fd, false, ep)
+            return
+        }
+    }
+    let mw = BinWriter.with_capacity(13u64)
+    mw.write_u16(spp)
+    mw.write_u16(spp)
+    mw.write_u32(width)
+    mw.write_u32(height)
+    mw.write_u8(BKU2_RASTER_FMT_QOI)
+    let meta = BinWriter.into_vec(move mw)
+    let ep = bku2_encode_ephemeral_inline_payload(
+        BKU2_TOPIC_CYCLES_LIVE, 1u32, eph_seq, acked_seq, trace_id,
+        BKU2_EPH_CYCLES_PROGRESSIVE, meta, qoi,
+    )
+    let _ = bku2_enqueue_frame(s, BKU2_FK_EPHEMERAL, BKU2_PRIO_OUTPUT, false, 0u64, -1i32, false, ep)
+}
+
+priv fn bku2_exec_action(
+    ctx: DaemonCtx,
+    s: Bku2Sess,
+    a: Bku2Action,
+    runtime_root: str,
+) -> Bku2Reply needs { Os, ba_bridge.Bridge } {
+    let cur_rev = ctx_scene_rev(ctx)
+
+    // Cancel check.
+    let ck = codec_u64_le(a.seq)
+    if Os.kv_del(s.cancelled_kv, ck) == 0 {
+        return Bku2Reply {
+            skip: false, rev: cur_rev, status: BKU2_REPLY_CANCELLED,
+            code: "", msg: "", has_val: false, val: Vec.new<u8>(),
+        }
+    }
+
+    // Idempotency lookup.
+    if a.has_idem {
+        if bku2_lookup_idem(s, a.idem) is .Some(cached) {
+            return cached
+        }
+    }
+
+    let r = BinReader.new(a.packed_call)
+    let .Some(tag) = r.read_u8() else {
+        return bku2_rep_err(cur_rev, "INVALID_ARGS", "empty action call")
+    }
+
+    let entered = false
+    if bku2_action_requires_control(tag) {
+        if !ctx_in_flight_enter(ctx) {
+            return bku2_rep_err(cur_rev, "SESSION_STOPPING", "Session is stopping or parking")
+        }
+        entered = true
+        let _ = ctx_claim(ctx, "bku2.action")
+    }
+
+    let rep = bku2_exec_action_inner(ctx, s, a, tag, mut r, runtime_root)
+    if entered {
+        proto_in_flight_leave_wake(ctx)
+    }
+    if !rep.skip {
+        bku2_save_idem(s, a, rep)
+    }
+    rep
+}
+
+priv fn bku2_exec_action_inner(
+    ctx: DaemonCtx,
+    s: Bku2Sess,
+    a: Bku2Action,
+    tag: u8,
+    mut r: BinReader,
+    runtime_root: str,
+) -> Bku2Reply needs { Os, ba_bridge.Bridge } {
+    let cur_rev = ctx_scene_rev(ctx)
+
+    if tag == 1u8 {
+        // SetFrame: frame: i32
+        let .Some(frame) = r.read_i32() else { return bku2_rep_err(cur_rev, "INVALID_ARGS", "bad frame") }
+        let aw = BinWriter.with_capacity(4u64)
+        aw.write_i32(frame)
+        let .Some((ok, rev, rest)) = bku2_call_actor_req(ctx, s, 2u8, BinWriter.into_vec(move aw)) else {
+            return bku2_rep_err(cur_rev, "SESSION_STOPPING", "actor stopped")
+        }
+        if !ok { return bku2_rep_from_actor_err(cur_rev, rest, "SET_FRAME_ERROR") }
+        let rr = BinReader.new(rest)
+        let out_rev = match rr.read_u64() { .Some(v) => v, .None => rev }
+        return bku2_rep_ok(out_rev)
+    }
+
+    if tag == 2u8 {
+        // ExtList
+        let w = BinWriter.with_capacity(8u64)
+        w.write_u32(4u32) // sub 4 = ExtList bytes
+        w.write_u32(0u32)
+        if ba_bridge.Bridge.eng_proto(ba_bridge.PROTO_BKU2_ENCODE_FRAME, BinWriter.into_vec(move w)) != 0 {
+            return bku2_rep_err(cur_rev, "EXT_ERROR", ba_bridge.take_err_str())
+        }
+        return bku2_rep_ok_val(cur_rev, ba_bridge.take_out_bytes())
+    }
+
+    if tag == 3u8 {
+        // ExtPanel: lp(ext_id) + lp(selection_bsl)
+        let .Some(_ext_id) = r.read_lp_str() else { return bku2_rep_err(cur_rev, "INVALID_ARGS", "bad ext_id") }
+        let .Some(sel_bsl) = r.read_lp() else { return bku2_rep_err(cur_rev, "INVALID_ARGS", "bad selection") }
+        let aw = BinWriter.with_capacity(1u64 + sel_bsl.len())
+        aw.write_u8(1u8)
+        aw.write_bytes(sel_bsl)
+        let .Some((ok, rev, rest)) = bku2_call_actor_req(ctx, s, 7u8, BinWriter.into_vec(move aw)) else {
+            return bku2_rep_err(cur_rev, "SESSION_STOPPING", "actor stopped")
+        }
+        if !ok { return bku2_rep_from_actor_err(cur_rev, rest, "EXT_PANEL_ERROR") }
+        return bku2_rep_ok_val(rev, move rest)
+    }
+
+    if tag == 4u8 {
+        // ExtOverlay: lp(ext_id) + lp(selection_bsl)
+        let .Some(_ext_id) = r.read_lp_str() else { return bku2_rep_err(cur_rev, "INVALID_ARGS", "bad ext_id") }
+        let .Some(sel_bsl) = r.read_lp() else { return bku2_rep_err(cur_rev, "INVALID_ARGS", "bad selection") }
+        let .Some((ok, rev, rest)) = bku2_call_actor_req(ctx, s, 6u8, sel_bsl) else {
+            return bku2_rep_err(cur_rev, "SESSION_STOPPING", "actor stopped")
+        }
+        if !ok { return bku2_rep_from_actor_err(cur_rev, rest, "EXT_OVERLAY_ERROR") }
+        return bku2_rep_ok_val(rev, move rest)
+    }
+
+    if tag == 5u8 {
+        // ExtInvoke (v1 removed in favor of ExtV2 OpCall)
+        return bku2_rep_err(cur_rev, "EXT_INVOKE_ERROR", "v1 extension invoke is removed; use ExtOpCall (BEV2)")
+    }
+
+    if tag == 6u8 {
+        // DragHandle: lp(ext_id) + lp(handle_id) + phase:u8 + mode:u8 + pos[3]:u32 + rot[4]:u32
+        let .Some(_ext_id) = r.read_lp_str() else { return bku2_rep_err(cur_rev, "INVALID_ARGS", "bad ext_id") }
+        let .Some(handle_id) = r.read_lp_str() else { return bku2_rep_err(cur_rev, "INVALID_ARGS", "bad handle_id") }
+        let .Some(phase) = r.read_u8() else { return bku2_rep_err(cur_rev, "INVALID_ARGS", "bad phase") }
+        let .Some(mode) = r.read_u8() else { return bku2_rep_err(cur_rev, "INVALID_ARGS", "bad mode") }
+        let .Some(xform) = r.read_bytes(28u64) else { return bku2_rep_err(cur_rev, "INVALID_ARGS", "bad xform") }
+        let aw = BinWriter.with_capacity(52u64 + handle_id.len())
+        aw.write_lp_str(handle_id)
+        aw.write_u8(phase)
+        aw.write_u8(mode)
+        aw.write_bytes(xform)
+        aw.write_u64(a.trace_id)
+        aw.write_u64(a.seq)
+        let .Some((ok, rev, rest)) = bku2_call_actor_req(ctx, s, 3u8, BinWriter.into_vec(move aw)) else {
+            return bku2_rep_err(cur_rev, "SESSION_STOPPING", "actor stopped")
+        }
+        if !ok { return bku2_rep_from_actor_err(cur_rev, rest, "IK_ERROR") }
+        let rr = BinReader.new(rest)
+        if rr.read_lp() is .Some(eph_env) {
+            if !eph_env.is_empty() {
+                let _ = bku2_enqueue_envelope_patched(s, eph_env, false, 0u64)
+            }
+        }
+        if phase == 2u8 {
+            // Immediate ack on mouse-up, then commit drag end in FIFO order.
+            let imm = bku2_rep_ok(rev)
+            bku2_save_idem(s, a, imm)
+            bku2_update_acked_seq(s, a.seq)
+            let _ = bku2_send_reply(s, a.seq, a.trace_id, imm)
+            let cw = BinWriter.with_capacity(16u64)
+            cw.write_u64(a.trace_id)
+            cw.write_u64(a.seq)
+            if bku2_call_actor_req(ctx, s, 4u8, BinWriter.into_vec(move cw)) is .Some((cok, crev, crest)) {
+                if cok && !crest.is_empty() {
+                    bku2_mark_sub_rev(s, BKU2_TOPIC_ANIM_TIMELINE, crev)
+                    let base = if crev > 0u64 { crev - 1u64 } else { 0u64 }
+                    let _ = bku2_enqueue_envelope_patched(s, crest, true, base)
+                }
+            }
+            return Bku2Reply {
+                skip: true, rev: 0u64, status: BKU2_REPLY_OK,
+                code: "", msg: "", has_val: false, val: Vec.new<u8>(),
+            }
+        }
+        return bku2_rep_ok(rev)
+    }
+
+    if tag == 7u8 {
+        // ClipSelect: lp(ext_id) + lp(actor) + lp(clip)
+        let .Some(_ext_id) = r.read_lp_str() else { return bku2_rep_err(cur_rev, "INVALID_ARGS", "bad ext_id") }
+        let .Some(actor_name) = r.read_lp_str() else { return bku2_rep_err(cur_rev, "INVALID_ARGS", "bad actor") }
+        let .Some(clip_name) = r.read_lp_str() else { return bku2_rep_err(cur_rev, "INVALID_ARGS", "bad clip") }
+        let aw = BinWriter.with_capacity(24u64 + actor_name.len() + clip_name.len())
+        aw.write_lp_str(actor_name)
+        aw.write_lp_str(clip_name)
+        aw.write_u64(a.trace_id)
+        aw.write_u64(a.seq)
+        let .Some((ok, rev, rest)) = bku2_call_actor_req(ctx, s, 5u8, BinWriter.into_vec(move aw)) else {
+            return bku2_rep_err(cur_rev, "SESSION_STOPPING", "actor stopped")
+        }
+        if !ok { return bku2_rep_from_actor_err(cur_rev, rest, "CLIP_SELECT_ERROR") }
+        if !rest.is_empty() {
+            bku2_mark_sub_rev(s, BKU2_TOPIC_ANIM_TIMELINE, rev)
+            let base = if rev > 0u64 { rev - 1u64 } else { 0u64 }
+            let _ = bku2_enqueue_envelope_patched(s, rest, true, base)
+        }
+        return bku2_rep_ok(rev)
+    }
+
+    if tag == 8u8 {
+        // AnimKeysList: sample timeline and return StateFrame.body (authorizing refs).
+        let aw = BinWriter.with_capacity(16u64)
+        aw.write_u64(a.trace_id)
+        aw.write_u64(a.seq)
+        let .Some((ok, rev, rest)) = bku2_call_actor_req(ctx, s, 1u8, BinWriter.into_vec(move aw)) else {
+            return bku2_rep_err(cur_rev, "SESSION_STOPPING", "actor stopped")
+        }
+        if !ok { return bku2_rep_from_actor_err(cur_rev, rest, "TIMELINE_ERROR") }
+        let er = BinReader.new(rest)
+        let _ = er.read_u8()
+        let _ = er.read_u8()
+        let .Some(sf_payload) = er.read_lp() else {
+            return bku2_rep_err(rev, "ENCODE_ERROR", "malformed timeline envelope")
+        }
+        bku2_authorize_state_payload(s, sf_payload)
+        let .Some(body) = bku2_extract_state_body(sf_payload) else {
+            return bku2_rep_err(rev, "ENCODE_ERROR", "malformed timeline state body")
+        }
+        return bku2_rep_ok_val(rev, move body)
+    }
+
+    if tag == 9u8 {
+        // AnimKeysEdit: lp(operation) + lp(raw_params)
+        let .Some(op_name) = r.read_lp_str() else { return bku2_rep_err(cur_rev, "INVALID_ARGS", "bad op") }
+        let .Some(raw_params) = r.read_lp() else { return bku2_rep_err(cur_rev, "INVALID_ARGS", "bad params") }
+        let aw = BinWriter.with_capacity(24u64 + op_name.len() + raw_params.len())
+        aw.write_lp_str(op_name)
+        aw.write_lp(raw_params)
+        aw.write_u64(a.trace_id)
+        aw.write_u64(a.seq)
+        let .Some((ok, rev, rest)) = bku2_call_actor_req(ctx, s, 8u8, BinWriter.into_vec(move aw)) else {
+            return bku2_rep_err(cur_rev, "SESSION_STOPPING", "actor stopped")
+        }
+        if !ok { return bku2_rep_from_actor_err(cur_rev, rest, "ANIM_EDIT_ERROR") }
+        let rr = BinReader.new(rest)
+        let .Some(binval) = rr.read_lp() else {
+            return bku2_rep_err(rev, "ENCODE_ERROR", "malformed anim edit reply")
+        }
+        if rr.read_lp() is .Some(tl_env) {
+            if !tl_env.is_empty() {
+                bku2_mark_sub_rev(s, BKU2_TOPIC_ANIM_TIMELINE, rev)
+                if bku2_has_sub(s, BKU2_TOPIC_ANIM_TIMELINE) {
+                    let base = if rev > 0u64 { rev - 1u64 } else { 0u64 }
+                    let _ = bku2_enqueue_envelope_patched(s, tl_env, true, base)
+                }
+            }
+        }
+        return bku2_rep_ok_val(rev, move binval)
+    }
+
+    if tag == 10u8 {
+        // SceneLint: include_static:u8 + top:u32 + rig:u8
+        let .Some(args) = r.read_bytes(6u64) else { return bku2_rep_err(cur_rev, "INVALID_ARGS", "bad lint args") }
+        let .Some((ok, rev, rest)) = bku2_call_actor_req(ctx, s, 9u8, args) else {
+            return bku2_rep_err(cur_rev, "SESSION_STOPPING", "actor stopped")
+        }
+        if !ok { return bku2_rep_from_actor_err(cur_rev, rest, "LINT_ERROR") }
+        return bku2_rep_ok_val(rev, move rest)
+    }
+
+    if tag == 11u8 {
+        // CyclesPreview: width:u32 + height:u32 + max_spp:u16 + has_cam:u8 + lp(cam)
+        let .Some(width) = r.read_u32() else { return bku2_rep_err(cur_rev, "INVALID_ARGS", "bad width") }
+        let .Some(height) = r.read_u32() else { return bku2_rep_err(cur_rev, "INVALID_ARGS", "bad height") }
+        let .Some(max_spp) = r.read_u16() else { return bku2_rep_err(cur_rev, "INVALID_ARGS", "bad spp") }
+        let .Some(has_cam) = r.read_u8() else { return bku2_rep_err(cur_rev, "INVALID_ARGS", "bad cam flag") }
+        let .Some(cam) = r.read_lp() else { return bku2_rep_err(cur_rev, "INVALID_ARGS", "bad cam") }
+        let aw = BinWriter.with_capacity(32u64 + cam.len())
+        aw.write_u32(width)
+        aw.write_u32(height)
+        aw.write_u16(max_spp)
+        aw.write_u8(has_cam)
+        aw.write_lp(cam)
+        aw.write_u64(a.trace_id)
+        aw.write_u64(a.seq)
+        let .Some((ok, rev, rest)) = bku2_call_actor_req(ctx, s, 10u8, BinWriter.into_vec(move aw)) else {
+            return bku2_rep_err(cur_rev, "SESSION_STOPPING", "actor stopped")
+        }
+        if !ok { return bku2_rep_from_actor_err(cur_rev, rest, "PREVIEW_ERROR") }
+        let rr = BinReader.new(rest)
+        let .Some(out_w) = rr.read_u32() else { return bku2_rep_err(rev, "PREVIEW_ERROR", "bad preview width") }
+        let .Some(out_h) = rr.read_u32() else { return bku2_rep_err(rev, "PREVIEW_ERROR", "bad preview height") }
+        let .Some(rgba) = rr.read_lp() else { return bku2_rep_err(rev, "PREVIEW_ERROR", "bad preview rgba") }
+        let .Some(qoi) = proto_qoi_encode_rgba8(out_w, out_h, rgba) else {
+            return bku2_rep_err(cur_rev, "QOI_ENCODE_ERROR", "invalid RGBA8 dimensions")
+        }
+        bku2_emit_cycles_ephemeral(s, a.seq, a.trace_id, out_w, out_h, max_spp, rgba, qoi)
+        let vb = std.bytes.Bytes.with_capacity(1u64 + qoi.len())
+        vb.push_byte(BKU2_ENCODING_QOI)
+        vb.push_bytes(qoi)
+        return bku2_rep_ok_val(rev, std.bytes.Bytes.into_vec(move vb))
+    }
+
+    if tag == 12u8 {
+        // PerfDump
+        let trig = ba_bridge.u32_le_bytes(1u32)
+        let _ = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_PERF_RING_FLUSH, trig)
+        return bku2_rep_ok_val(cur_rev, Vec.new<u8>())
+    }
+
+    if tag == 13u8 {
+        // SessionList
+        let w = BinWriter.with_capacity(12u64 + runtime_root.len())
+        w.write_u32(5u32) // sub 5 = SessionList bytes
+        w.write_u32(0u32)
+        w.write_lp_str(runtime_root)
+        if ba_bridge.Bridge.eng_proto(ba_bridge.PROTO_BKU2_ENCODE_FRAME, BinWriter.into_vec(move w)) != 0 {
+            return bku2_rep_err(cur_rev, "LIST_ERROR", ba_bridge.take_err_str())
+        }
+        return bku2_rep_ok_val(cur_rev, ba_bridge.take_out_bytes())
+    }
+
+    if tag == 14u8 {
+        // ExtStateGet -> sub 1
+        let rest = r.read_rest()
+        let w = BinWriter.with_capacity(1u64 + rest.len())
+        w.write_u8(1u8)
+        w.write_bytes(rest)
+        return bku2_exec_ext_v2(ctx, BinWriter.into_vec(move w))
+    }
+
+    if tag == 15u8 {
+        // ExtStateSet -> sub 2 (append ephemeral = 0)
+        let rest = r.read_rest()
+        let w = BinWriter.with_capacity(2u64 + rest.len())
+        w.write_u8(2u8)
+        w.write_bytes(rest)
+        w.write_u8(0u8)
+        return bku2_exec_ext_v2(ctx, BinWriter.into_vec(move w))
+    }
+
+    if tag == 16u8 {
+        // ExtOpCall -> sub 3
+        let rest = r.read_rest()
+        let w = BinWriter.with_capacity(1u64 + rest.len())
+        w.write_u8(3u8)
+        w.write_bytes(rest)
+        return bku2_exec_ext_v2(ctx, BinWriter.into_vec(move w))
+    }
+
+    if tag == 17u8 {
+        // ExtPanelV2 -> sub 4
+        let rest = r.read_rest()
+        let w = BinWriter.with_capacity(1u64 + rest.len())
+        w.write_u8(4u8)
+        w.write_bytes(rest)
+        return bku2_exec_ext_v2(ctx, BinWriter.into_vec(move w))
+    }
+
+    if tag == 18u8 {
+        // ExtOverlayV2 -> sub 5
+        let rest = r.read_rest()
+        let w = BinWriter.with_capacity(1u64 + rest.len())
+        w.write_u8(5u8)
+        w.write_bytes(rest)
+        return bku2_exec_ext_v2(ctx, BinWriter.into_vec(move w))
+    }
+
+    if tag == 19u8 {
+        // ExtV2List -> sub 0
+        let p: Vec<u8> = [0u8]
+        return bku2_exec_ext_v2(ctx, p)
+    }
+
+    bku2_rep_err(cur_rev, "INVALID_ARGS", "unknown BKU2 action tag")
+}

@@ -84,7 +84,7 @@ fn layered_bakes_seek_and_render_without_external_callbacks() {
     let root = common::root("fluid");
     let mut manager = SessionManager::new(Some(root.join("rt")), Default::default());
     manager.set_daemon_launcher(
-        DaemonLauncher::new(env!("CARGO_BIN_EXE_ba-daemon"))
+        DaemonLauncher::new(daemon_bin())
             .env("BAKU_CONFIG", root.join("config.json").as_os_str())
             .env("BAKU_GPU", "0"),
     );
@@ -255,7 +255,7 @@ fn physical_liquid_and_secondary_playback() {
     let root = common::root("fluid-optics");
     let mut manager = SessionManager::new(Some(root.join("rt")), Default::default());
     manager.set_daemon_launcher(
-        DaemonLauncher::new(env!("CARGO_BIN_EXE_ba-daemon"))
+        DaemonLauncher::new(daemon_bin())
             .env("BAKU_CONFIG", root.join("config.json").as_os_str())
             .env("BAKU_GPU", "0"),
     );
@@ -378,4 +378,13 @@ return [live,imported];
         invalid.to_string().contains("COARSE_LIQUID_VOXEL"),
         "{invalid}"
     );
+}
+
+#[allow(dead_code)]
+fn daemon_bin() -> std::path::PathBuf {
+    std::env::var_os("BAKU_TEST_DAEMON_BIN")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("BAKU_DAEMON_BIN").filter(|v| !v.is_empty()))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_BIN_EXE_ba-daemon")))
 }

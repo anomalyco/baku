@@ -167,7 +167,7 @@ fn shrinking_volume_stack_across_persistent_frames_does_not_crash_gpu_worker() {
     )
     .expect("write config");
 
-    let mut daemon = std::process::Command::new(env!("CARGO_BIN_EXE_ba-daemon"))
+    let mut daemon = std::process::Command::new(daemon_bin())
         .args(["--gpu", "--session", "vol-stack-shrink", "--socket"])
         .arg(&socket)
         .env("BAKU_RUNTIME_DIR", &root)
@@ -222,4 +222,13 @@ fn shrinking_volume_stack_across_persistent_frames_does_not_crash_gpu_worker() {
     assert_eq!(sequence["frames_rendered"], FRAMES, "{sequence}");
     assert_eq!(frames.len() as u64, FRAMES, "{frames:?}");
     assert_eq!(non_empty as u64, FRAMES, "{frames:?}");
+}
+
+#[allow(dead_code)]
+fn daemon_bin() -> std::path::PathBuf {
+    std::env::var_os("BAKU_TEST_DAEMON_BIN")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("BAKU_DAEMON_BIN").filter(|v| !v.is_empty()))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_BIN_EXE_ba-daemon")))
 }

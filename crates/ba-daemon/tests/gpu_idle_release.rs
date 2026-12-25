@@ -60,7 +60,7 @@ fn manager(root: &Path, slot_prefix: &Path) -> SessionManager {
     };
     let mut manager = SessionManager::new(Some(root.join("rt")), base);
     manager.set_daemon_launcher(
-        ba_supervisor::DaemonLauncher::new(env!("CARGO_BIN_EXE_ba-daemon"))
+        ba_supervisor::DaemonLauncher::new(daemon_bin())
             .env("BAKU_CONFIG", config_file.as_os_str())
             .env("BAKU_GPU_SLOT_PREFIX", slot_prefix.as_os_str()),
     );
@@ -191,4 +191,13 @@ seen;",
 
     stop.store(true, Ordering::SeqCst);
     waiting.join().unwrap();
+}
+
+#[allow(dead_code)]
+fn daemon_bin() -> std::path::PathBuf {
+    std::env::var_os("BAKU_TEST_DAEMON_BIN")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("BAKU_DAEMON_BIN").filter(|v| !v.is_empty()))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_BIN_EXE_ba-daemon")))
 }

@@ -13,34 +13,65 @@ use std::{
     time::Instant,
 };
 
-struct Opts {
-    script: String,
-    blood: bool,
-    inputs: Vec<PathBuf>,
-    root: Option<PathBuf>,
-    script_args: Vec<(String, String)>,
-    render: Option<PathBuf>,
-    preview: bool,
-    views: Option<String>,
-    rulers: bool,
-    at_frame: Option<u32>,
-    targets: Vec<String>,
-    steps: u32,
-    columns: u32,
-    size: Option<(u32, u32)>,
-    spp: Option<u32>,
-    device: String,
-    denoise: bool,
-    out_glb: Option<PathBuf>,
-    save_blend: Option<PathBuf>,
-    frames: Option<u32>,
-    frame_size: Option<(u32, u32)>,
-    frame_spp: Option<u32>,
-    out_dir: Option<PathBuf>,
-    qa: bool,
+pub(crate) struct Opts {
+    pub(crate) script: String,
+    pub(crate) blood: bool,
+    pub(crate) inputs: Vec<PathBuf>,
+    pub(crate) root: Option<PathBuf>,
+    pub(crate) script_args: Vec<(String, String)>,
+    pub(crate) render: Option<PathBuf>,
+    pub(crate) preview: bool,
+    pub(crate) views: Option<String>,
+    pub(crate) rulers: bool,
+    pub(crate) at_frame: Option<u32>,
+    pub(crate) targets: Vec<String>,
+    pub(crate) steps: u32,
+    pub(crate) columns: u32,
+    pub(crate) size: Option<(u32, u32)>,
+    pub(crate) spp: Option<u32>,
+    pub(crate) device: String,
+    pub(crate) denoise: bool,
+    pub(crate) out_glb: Option<PathBuf>,
+    pub(crate) save_blend: Option<PathBuf>,
+    pub(crate) frames: Option<u32>,
+    pub(crate) frame_size: Option<(u32, u32)>,
+    pub(crate) frame_spp: Option<u32>,
+    pub(crate) out_dir: Option<PathBuf>,
+    pub(crate) qa: bool,
 }
 
-fn parse_size(s: &str) -> Result<(u32, u32)> {
+impl Default for Opts {
+    fn default() -> Self {
+        Self {
+            script: String::new(),
+            blood: false,
+            inputs: Vec::new(),
+            root: None,
+            script_args: Vec::new(),
+            render: None,
+            preview: false,
+            views: None,
+            rulers: false,
+            at_frame: None,
+            targets: Vec::new(),
+            steps: 12,
+            columns: 0,
+            size: None,
+            spp: None,
+            device: "CPU".into(),
+            denoise: true,
+            out_glb: None,
+            save_blend: None,
+            frames: None,
+            frame_size: None,
+            frame_spp: None,
+            out_dir: None,
+            qa: true,
+        }
+    }
+}
+
+pub(crate) fn parse_size(s: &str) -> Result<(u32, u32)> {
     let (w, h) = s
         .split_once('x')
         .or_else(|| s.split_once('X'))
@@ -51,14 +82,15 @@ fn parse_size(s: &str) -> Result<(u32, u32)> {
     Ok((w, h))
 }
 
-fn parse_frame_arg(s: &str) -> Result<u32> {
+pub(crate) fn parse_frame_arg(s: &str) -> Result<u32> {
     let digits = s.strip_prefix('f').or_else(|| s.strip_prefix('F')).unwrap_or(s);
     digits
         .parse::<u32>()
         .context("error[BA404]: --at/--frame expects a non-negative frame integer (e.g. 6 or f6)")
 }
 
-use blood_compile::{parse_script_kv, parse_trailing_script_args};
+pub(crate) use blood_compile::parse_script_kv;
+use blood_compile::parse_trailing_script_args;
 
 fn parse_opts(args: &[String]) -> Result<Opts> {
     let mut opts = Opts {
@@ -288,6 +320,34 @@ fn exec_blood(globals: &Globals, opts: Opts) -> std::result::Result<Value, CliEr
         text
     };
 
+    let needs_gpu = source_needs_gpu(&opts.device, &source_for_gpu_hint);
+    exec_blood_inner(globals, &cwd, opts, req_params, None, needs_gpu, t_all)
+}
+
+pub(crate) fn exec_compiled_blood(
+    globals: &Globals,
+    cwd: &Path,
+    opts: Opts,
+    compiled: blood_compile::CompiledBlood,
+    source_needs_gpu: bool,
+    t_all: Instant,
+) -> std::result::Result<Value, CliError> {
+    let mut req_params = Map::new();
+    req_params.insert("plugin".into(), json!(compiled.plugin_path));
+    let needs_gpu = opts.device != "CPU" || source_needs_gpu;
+    exec_blood_inner(globals, cwd, opts, req_params, Some(&compiled), needs_gpu, t_all)
+}
+
+fn exec_blood_inner(
+    globals: &Globals,
+    cwd: &Path,
+    opts: Opts,
+    mut req_params: Map<String, Value>,
+    precompiled: Option<&blood_compile::CompiledBlood>,
+    needs_gpu: bool,
+    t_all: Instant,
+) -> std::result::Result<Value, CliError> {
+    let cwd = cwd.to_path_buf();
     let work_cwd = opts
         .root
         .as_deref()
@@ -398,8 +458,7 @@ fn exec_blood(globals: &Globals, opts: Opts) -> std::result::Result<Value, CliEr
     } else {
         let slot_already_held =
             std::env::var_os("BA_GPU_SLOT_HELD").is_some_and(|s| !s.is_empty());
-        let gpu_guard = if source_needs_gpu(&opts.device, &source_for_gpu_hint) && !slot_already_held
-        {
+        let gpu_guard = if needs_gpu && !slot_already_held {
             crate::gpu_cmd::acquire(globals, "ba-run-blood")?
         } else {
             None
@@ -422,16 +481,27 @@ fn exec_blood(globals: &Globals, opts: Opts) -> std::result::Result<Value, CliEr
         daemon_res["artifacts"]["blend"] = json!({ "path": blend, "bytes": bytes });
     }
     let export_ms = round2(t_export.elapsed().as_secs_f64() * 1000.0);
-    let cache_hit = daemon_res["cache_hit"].as_bool().unwrap_or(false);
-    let artifact_hash = daemon_res
-        .get("artifact_hash")
-        .cloned()
-        .unwrap_or_else(|| json!(""));
-    let plugin = daemon_res
-        .get("plugin")
-        .cloned()
-        .unwrap_or_else(|| json!(""));
-    let compile_ms = daemon_res["compile_ms"].as_f64().unwrap_or(0.0);
+    let (cache_hit, artifact_hash, plugin, compile_ms) = if let Some(c) = precompiled {
+        (
+            c.cache_hit,
+            json!(c.artifact_hash),
+            json!(c.plugin_path),
+            c.compile_ms,
+        )
+    } else {
+        (
+            daemon_res["cache_hit"].as_bool().unwrap_or(false),
+            daemon_res
+                .get("artifact_hash")
+                .cloned()
+                .unwrap_or_else(|| json!("")),
+            daemon_res
+                .get("plugin")
+                .cloned()
+                .unwrap_or_else(|| json!("")),
+            daemon_res["compile_ms"].as_f64().unwrap_or(0.0),
+        )
+    };
     let dlopen_exec_ms = daemon_res["dlopen_exec_ms"].as_f64().unwrap_or(0.0);
     let sync_ms = daemon_res["sync_ms"].as_f64().unwrap_or(0.0);
     let flush_ms = daemon_res["flush_ms"].as_f64().unwrap_or(sync_ms);
@@ -527,6 +597,32 @@ pub(crate) fn exec_program_run_command(globals: &Globals, params: &Value) -> i32
         let raw_path = map["path"].as_str().unwrap();
         req_params.insert("path".into(), json!(abs_path(&cwd, Path::new(raw_path))));
     }
+    exec_program_run_inner(globals, &cwd, map, req_params, None)
+}
+
+pub(crate) fn exec_program_run_with_plugin(
+    globals: &Globals,
+    cwd: &Path,
+    map: &Map<String, Value>,
+    plugin: Value,
+    has_plugin: bool,
+    compile_ms: f64,
+    cache_hit: bool,
+) -> i32 {
+    let mut req_params = Map::new();
+    req_params.insert("plugin".into(), plugin);
+    let override_meta = (!has_plugin).then_some((compile_ms, cache_hit));
+    exec_program_run_inner(globals, cwd, map, req_params, override_meta)
+}
+
+fn exec_program_run_inner(
+    globals: &Globals,
+    cwd: &Path,
+    map: &Map<String, Value>,
+    mut req_params: Map<String, Value>,
+    override_meta: Option<(f64, bool)>,
+) -> i32 {
+    let cwd = cwd.to_path_buf();
 
     let work_cwd = map
         .get("cwd")
@@ -554,6 +650,9 @@ pub(crate) fn exec_program_run_command(globals: &Globals, params: &Value) -> i32
         if !abs_inputs.is_empty() {
             req_params.insert("inputs".into(), json!(abs_inputs));
         }
+    }
+    if let Some(args) = map.get("args") {
+        req_params.insert("args".into(), args.clone());
     }
     if let Some(post_render) = map.get("post_render") {
         req_params.insert("post_render".into(), post_render.clone());
@@ -613,7 +712,11 @@ pub(crate) fn exec_program_run_command(globals: &Globals, params: &Value) -> i32
     };
 
     match daemon_exchange(&scoped_globals, "program.run", Value::Object(req_params)) {
-        Ok(res) => {
+        Ok(mut res) => {
+            if let Some((compile_ms, cache_hit)) = override_meta {
+                res["compile_ms"] = json!(compile_ms);
+                res["cache_hit"] = json!(cache_hit);
+            }
             output::print_json(&res, globals.pretty);
             0
         }

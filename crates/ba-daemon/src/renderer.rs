@@ -600,6 +600,480 @@ impl RenderExecutor for Local {
     }
 }
 
+/// Render-worker callback opcodes matching `ba_eng_install_hooks`.
+const RENDER_CB_CALL: u32 = 1;
+const RENDER_CB_TICK: u32 = 2;
+const RENDER_CB_SHUTDOWN: u32 = 3;
+
+/// Sub-modes for `RENDER_CB_CALL` (`op = 1`).
+const RENDER_MODE_ENSURE_SEND: u8 = 0;
+const RENDER_MODE_SEND_ONLY: u8 = 1;
+const RENDER_MODE_RECV_ONE: u8 = 2;
+const RENDER_MODE_KILL_REAP: u8 = 3;
+const RENDER_MODE_IS_ALIVE: u8 = 4;
+
+fn encode_be_frame<T: Serialize>(value: &T) -> Result<Vec<u8>, CommandError> {
+    let mut buf = Vec::new();
+    write_frame(&mut buf, value).map_err(failure)?;
+    Ok(buf)
+}
+
+fn push_lp_u32(out: &mut Vec<u8>, bytes: &[u8]) {
+    let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(&bytes[..len as usize]);
+}
+
+/// Stateless-process `RenderExecutor` that delegates `--render-worker` child
+/// spawn, socketpair IPC, polling, idle-release, and reaping to the Blood-owned
+/// `render_cb` installed via `ba_eng_install_hooks`.
+///
+/// Blood never parses any frame payload: all `Request` and `Message` frames are
+/// opaque 4-byte-big-endian-length-prefixed byte blobs.
+pub(crate) struct CallbackExecutor {
+    cb: crate::engine_ops::HookCb,
+    ctx: u64,
+    runtime: std::path::PathBuf,
+    owner: Owner,
+    cycles: String,
+    working: bool,
+    alive_pid: Option<u32>,
+    identity: Option<Value>,
+    timeout: Duration,
+    clock: Clock,
+}
+
+impl CallbackExecutor {
+    pub(crate) fn new(
+        opts: &crate::ServerOptions,
+        cb: crate::engine_ops::HookCb,
+        ctx: u64,
+    ) -> Self {
+        Self {
+            cb,
+            ctx,
+            runtime: opts.runtime_root.clone(),
+            owner: Owner {
+                session: opts.session_id.clone(),
+                lock: ba_supervisor::life_lock_path(&opts.runtime_root, &opts.session_id),
+                idle: opts.idle_shutdown,
+            },
+            cycles: String::new(),
+            working: false,
+            alive_pid: None,
+            identity: None,
+            timeout: ba_protocol::silence_limit(),
+            clock: Clock::wall(),
+        }
+    }
+
+    fn invoke(&self, op: u32, payload: &[u8]) -> (i32, Vec<u8>) {
+        crate::engine_ops::invoke_hook(self.cb, self.ctx, op, payload)
+    }
+
+    fn kill_reap(&mut self) {
+        let _ = self.invoke(RENDER_CB_CALL, &[RENDER_MODE_KILL_REAP]);
+        self.alive_pid = None;
+        self.working = false;
+    }
+
+    fn retire(&mut self) {
+        let _ = self.invoke(RENDER_CB_SHUTDOWN, &[]);
+        self.alive_pid = None;
+        self.working = false;
+        gpu::renderer_state(
+            json!({"enabled":true,"backend":"lazy","cycles_device":self.cycles}),
+            None,
+        );
+    }
+
+    fn broken(&mut self, why: &str) -> CommandError {
+        self.retire();
+        failure(why)
+    }
+
+    fn is_alive(&mut self) -> bool {
+        let (rc, out) = self.invoke(RENDER_CB_CALL, &[RENDER_MODE_IS_ALIVE]);
+        if rc == 1 {
+            if out.len() >= 4 {
+                self.alive_pid = Some(u32::from_le_bytes(out[0..4].try_into().unwrap()));
+            }
+            true
+        } else {
+            self.alive_pid = None;
+            false
+        }
+    }
+
+    fn ensure_send(
+        &mut self,
+        start_frame: &[u8],
+        req_frame: &[u8],
+    ) -> Result<(bool, u32), CommandError> {
+        let cfg_path = config::config_path();
+        let cfg_s = cfg_path.to_string_lossy();
+        let rt_s = self.runtime.to_string_lossy();
+        let mut buf = Vec::with_capacity(
+            1 + 16 + cfg_s.len() + rt_s.len() + start_frame.len() + req_frame.len(),
+        );
+        buf.push(RENDER_MODE_ENSURE_SEND);
+        push_lp_u32(&mut buf, cfg_s.as_bytes());
+        push_lp_u32(&mut buf, rt_s.as_bytes());
+        push_lp_u32(&mut buf, start_frame);
+        push_lp_u32(&mut buf, req_frame);
+        let (rc, out) = self.invoke(RENDER_CB_CALL, &buf);
+        if rc != 0 {
+            let msg = String::from_utf8_lossy(&out);
+            return Err(failure(if msg.is_empty() {
+                format!("render_cb ensure_send failed (rc={rc})")
+            } else {
+                msg.into_owned()
+            }));
+        }
+        let spawned = out.first().copied().unwrap_or(0) != 0;
+        let pid = if out.len() >= 5 {
+            u32::from_le_bytes(out[1..5].try_into().unwrap())
+        } else {
+            0
+        };
+        self.alive_pid = (pid != 0).then_some(pid);
+        Ok((spawned, pid))
+    }
+
+    fn send_only(&mut self, req_frame: &[u8]) -> Result<u32, CommandError> {
+        let mut buf = Vec::with_capacity(1 + 4 + req_frame.len());
+        buf.push(RENDER_MODE_SEND_ONLY);
+        push_lp_u32(&mut buf, req_frame);
+        let (rc, out) = self.invoke(RENDER_CB_CALL, &buf);
+        if rc == 2 {
+            self.alive_pid = None;
+            return Err(failure("lane not reserved"));
+        }
+        if rc != 0 {
+            let msg = String::from_utf8_lossy(&out);
+            return Err(failure(if msg.is_empty() {
+                format!("render_cb send_only failed (rc={rc})")
+            } else {
+                msg.into_owned()
+            }));
+        }
+        let pid = if out.len() >= 5 {
+            u32::from_le_bytes(out[1..5].try_into().unwrap())
+        } else {
+            self.alive_pid.unwrap_or(0)
+        };
+        self.alive_pid = (pid != 0).then_some(pid);
+        Ok(pid)
+    }
+
+    fn recv_one(&mut self, poll_ms: u32) -> Result<Option<(u32, Message)>, CommandError> {
+        let mut buf = [0u8; 5];
+        buf[0] = RENDER_MODE_RECV_ONE;
+        buf[1..5].copy_from_slice(&poll_ms.to_le_bytes());
+        let (rc, out) = self.invoke(RENDER_CB_CALL, &buf);
+        match rc {
+            0 => {
+                if out.len() < 4 {
+                    return Err(failure("truncated render_cb recv_one reply"));
+                }
+                let pid = u32::from_le_bytes(out[0..4].try_into().unwrap());
+                if pid != 0 {
+                    self.alive_pid = Some(pid);
+                }
+                let msg: Message = serde_json::from_slice(&out[4..]).map_err(failure)?;
+                Ok(Some((pid, msg)))
+            }
+            1 => Ok(None),
+            2 => {
+                self.alive_pid = None;
+                Err(failure("process exited before replying"))
+            }
+            _ => {
+                let msg = String::from_utf8_lossy(&out);
+                Err(failure(if msg.is_empty() {
+                    format!("render_cb recv_one failed (rc={rc})")
+                } else {
+                    msg.into_owned()
+                }))
+            }
+        }
+    }
+
+    fn receive(&mut self, mut watch: Option<&mut Watch>) -> Result<Message, CommandError> {
+        let mut admission = gpu::RendererWait::default();
+        let mut activity = Instant::now();
+        loop {
+            if jobs::is_cancelled() {
+                self.kill_reap();
+                return Err(CommandError::new(
+                    ErrorCode::JobCancelled,
+                    "GPU render cancelled",
+                ));
+            }
+            if let Some(watch) = watch.as_deref()
+                && watch.expired(self.clock.now())
+            {
+                let pid = self.alive_pid.unwrap_or(0);
+                let error = watch.stalled(self.clock.now(), pid, None);
+                crate::actor::log(&error.message);
+                self.kill_reap();
+                return Err(error);
+            }
+            let Some((pid, msg)) = self.recv_one(CANCEL_POLL_MS as u32)? else {
+                if activity.elapsed() < self.timeout {
+                    continue;
+                }
+                self.kill_reap();
+                let mut error =
+                    CommandError::new(ErrorCode::Timeout, "GPU renderer stopped responding");
+                if let Some(frame) = watch.as_deref().and_then(Watch::frame) {
+                    error.message.push_str(&format!(" on frame {frame}"));
+                    error = error.with_details(json!({"frame":frame}));
+                }
+                return Err(error);
+            };
+            activity = Instant::now();
+            match msg {
+                Message::Heartbeat => self.clock.beat(),
+                Message::Status(status) => {
+                    gpu::renderer_state(status, (pid != 0).then_some(pid));
+                }
+                Message::FramePlan(frames) => {
+                    if let Some(watch) = watch.as_deref_mut() {
+                        watch.plan(frames);
+                    }
+                }
+                Message::Progress(e, queue) => {
+                    if let Some(watch) = watch.as_deref_mut() {
+                        watch.progress(
+                            self.clock.now(),
+                            &e,
+                            queue.is_some() || e.stage == gpu::KERNEL_COMPILE,
+                        );
+                    }
+                    admission.progress(&e.stage, queue);
+                    if let Some(scope) = jobs::current_scope() {
+                        if e.stage == "render" || e.stage == render::CACHE_HIT_STAGE {
+                            scope.record_frame_stage(
+                                e.frame,
+                                e.frames_done,
+                                e.total_frames,
+                                e.progress,
+                                &e.stage,
+                            );
+                        } else {
+                            scope.record_progress(
+                                e.frames_done,
+                                e.total_frames,
+                                e.progress,
+                                &e.stage,
+                            );
+                        }
+                    }
+                }
+                other => return Ok(other),
+            }
+        }
+    }
+
+    fn send(
+        &mut self,
+        request: Request,
+        mut watch: Option<&mut Watch>,
+    ) -> Result<Message, CommandError> {
+        if let Some(watch) = watch.as_deref_mut() {
+            watch.begin(self.clock.now());
+        }
+        let frame = encode_be_frame(&request)?;
+        let res = self.send_only(&frame).and_then(|_| self.receive(watch));
+        match res {
+            Ok(Message::Failed(e)) => {
+                if render::metal_watchdog::is_metal_watchdog_body(&e) {
+                    self.kill_reap();
+                    self.retire();
+                }
+                Err(remote(e))
+            }
+            Ok(msg) => Ok(msg),
+            Err(e) => {
+                self.retire();
+                Err(e)
+            }
+        }
+    }
+
+    fn status(&self, state: Value) {
+        gpu::renderer_state(state, self.alive_pid);
+    }
+}
+
+impl Drop for CallbackExecutor {
+    fn drop(&mut self) {
+        let _ = self.invoke(RENDER_CB_SHUTDOWN, &[]);
+    }
+}
+
+impl RenderExecutor for CallbackExecutor {
+    fn reset(&mut self) {
+        if self.alive_pid.is_some() || self.is_alive() {
+            self.retire();
+        }
+    }
+
+    fn reserve(&mut self, config: &BaConfig) -> Result<bool, CommandError> {
+        self.cycles = config.cycles_device.clone();
+        if !self.working {
+            self.tick();
+        }
+        let start_frame = encode_be_frame(&Request::Start(
+            self.owner.clone(),
+            config.cycles_device.clone(),
+            memory::rss().unwrap_or(0),
+        ))?;
+        let reserve_frame = encode_be_frame(&Request::Reserve)?;
+        let (spawned, _pid) = self.ensure_send(&start_frame, &reserve_frame)?;
+        if !spawned {
+            match self.receive(None) {
+                Ok(Message::Ready(status)) => {
+                    self.working = true;
+                    self.status(status);
+                    return Ok(true);
+                }
+                Ok(Message::Failed(err)) => return Err(remote(err)),
+                Ok(_) => return Err(self.broken("unexpected reservation reply")),
+                Err(e) if matches!(e.code, ErrorCode::JobCancelled | ErrorCode::Timeout) => {
+                    self.retire();
+                    return Err(e);
+                }
+                Err(_) => {
+                    // Idle eviction raced the handshake; spawn a fresh worker once.
+                    self.retire();
+                    let _ = self.ensure_send(&start_frame, &[])?;
+                }
+            }
+        }
+        match self.receive(None)? {
+            Message::Ready(status) => {
+                self.working = true;
+                self.status(status);
+                Ok(false)
+            }
+            Message::Failed(err) => {
+                if err.code == ErrorCode::InvalidState {
+                    gpu::renderer_state(
+                        json!({"enabled":false,"backend":"NONE","cycles_device":"CPU","reason":err.message}),
+                        None,
+                    );
+                }
+                self.retire();
+                Err(remote(err))
+            }
+            _ => Err(self.broken("unexpected renderer greeting")),
+        }
+    }
+
+    fn configure(&mut self, device: &str) -> Result<(), CommandError> {
+        if !self.working {
+            self.tick();
+        }
+        if !self.is_alive() {
+            if !matches!(device, "AUTO" | "CPU") {
+                return Err(CommandError::new(
+                    ErrorCode::InvalidState,
+                    format!("No running renderer to verify Cycles backend '{device}'"),
+                )
+                .with_hint("Warm it with session.ping init_gpu:true first, or use apply_engine:false without persist to store only a session preference."));
+            }
+            self.cycles = device.to_owned();
+            gpu::renderer_state(
+                json!({"enabled":true,"backend":"lazy","cycles_device":device}),
+                None,
+            );
+            return Ok(());
+        }
+        self.working = true;
+        match self.send(Request::Device(device.into()), None)? {
+            Message::Ready(status) => {
+                self.status(status);
+                self.cycles = device.into();
+                Ok(())
+            }
+            _ => Err(self.broken("unexpected device reply")),
+        }
+    }
+
+    fn execute(&mut self, task: Task) -> Result<Outcome, CommandError> {
+        let mut watch = matches!(
+            task.op,
+            Operation::Frame | Operation::Preview | Operation::Sequence | Operation::Sheet
+        )
+        .then(|| {
+            Watch::new(
+                Duration::from_secs(task.config.render_stall_secs),
+                task.frames,
+            )
+        });
+        #[cfg(feature = "farm")]
+        let publishing = task.config.farm && matches!(task.op, Operation::Sequence);
+        let request = Request::execute(task);
+        let result = self.send(request, watch.as_mut());
+        #[cfg(feature = "farm")]
+        if publishing && result.is_err() && self.alive_pid.is_none() {
+            ba_supervisor::farm::publication::recover(&ba_protocol::platform::runtime_dir())
+                .map_err(|e| failure(format!("recovering farm publication: {e}")))?;
+        }
+        match result? {
+            Message::Done(value, status) => {
+                self.identity = Some(status["identity"].clone());
+                self.status(status);
+                Ok(Outcome::Rendered(value))
+            }
+            Message::Rejected(e, status) => {
+                self.status(status);
+                Ok(Outcome::Rejected(remote(e)))
+            }
+            Message::NeedBase => Ok(Outcome::NeedBase),
+            _ => Err(self.broken("unexpected render reply")),
+        }
+    }
+
+    fn identity(&self) -> Option<Value> {
+        self.identity.clone()
+    }
+
+    fn tick(&mut self) {
+        let mut payload = Vec::new();
+        if std::mem::take(&mut self.working) {
+            match encode_be_frame(&Request::Idle) {
+                Ok(frame) => push_lp_u32(&mut payload, &frame),
+                Err(_) => return self.retire(),
+            }
+        } else {
+            push_lp_u32(&mut payload, &[]);
+        }
+        let (rc, _) = self.invoke(RENDER_CB_TICK, &payload);
+        if rc != 1 {
+            if self.alive_pid.is_some() {
+                self.alive_pid = None;
+                gpu::renderer_state(
+                    json!({"enabled":true,"backend":"lazy","cycles_device":self.cycles}),
+                    None,
+                );
+            }
+            return;
+        }
+        loop {
+            match self.recv_one(0) {
+                Ok(None) => break,
+                Ok(Some((pid, Message::Status(state)))) => {
+                    gpu::renderer_state(state, (pid != 0).then_some(pid));
+                }
+                _ => return self.retire(),
+            }
+        }
+    }
+}
+
 struct Replica {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     external: Option<Box<stream::Transfer>>,

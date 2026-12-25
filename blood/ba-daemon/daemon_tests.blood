@@ -1,0 +1,550 @@
+namespace ba_daemon
+
+// Unit tests for `args.blood`, `diag.blood`, `observe.blood`, `lifecycle.blood`
+// (`lifecycle_unclaimed_lease_ns`), and `jobs.blood` (no live NativeEngine required).
+
+priv fn bsl_find_first(items: Vec<str>, key: str) -> Option<str> {
+    let i: u64 = 0
+    while i + 1 < items.len() {
+        if items[i] == key {
+            return .Some(items[i + 1].clone())
+        }
+        i = i + 2
+    }
+    .None
+}
+
+priv fn bsl_find_all(items: Vec<str>, key: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    while i + 1 < items.len() {
+        if items[i] == key {
+            out.push(items[i + 1].clone())
+        }
+        i = i + 2
+    }
+    out
+}
+
+priv fn test_setenv(key: str, val: str) needs { Os } {
+    let kb = str_to_bytes(key)
+    let vb = str_to_bytes(val)
+    assert Os.setenv(kb, vb) == 0
+}
+
+test "parse_bool matches truthy and falsy values" {
+    assert parse_bool("1")
+    assert parse_bool("true")
+    assert parse_bool("TRUE")
+    assert parse_bool("  Yes ")
+    assert parse_bool("On\n")
+    assert !parse_bool("")
+    assert !parse_bool("0")
+    assert !parse_bool("false")
+    assert !parse_bool("no")
+    assert !parse_bool("off")
+    assert !parse_bool("auto")
+    assert !parse_bool("2")
+}
+
+test "is_farm_flag recognizes all farm entry flags" {
+    assert is_farm_flag("--farm-home")
+    assert is_farm_flag("--farm-worker")
+    assert is_farm_flag("--farm-admin")
+    assert is_farm_flag("--render-child")
+    assert is_farm_flag("--farm-verify")
+    assert !is_farm_flag("--render-worker")
+    assert !is_farm_flag("--gpu")
+    assert !is_farm_flag("")
+}
+
+test "parse_args defaults with empty args and env" {
+    let args = Vec.new<str>()
+    let res = parse_args(args, EnvInput.empty())
+    let .Ok { opts, warnings } = move res else {
+        assert false
+        return
+    }
+    assert warnings.is_empty()
+    assert !opts.has_socket
+    assert opts.session_id == "default"
+    assert !opts.has_token
+    assert opts.token == ""
+    assert !opts.gpu_set
+    assert !opts.gpu
+    assert !opts.in_process_gpu
+    assert !opts.has_idle_shutdown
+    assert !opts.has_config
+    assert !opts.park_on_idle
+    assert opts.max_jobs == 256
+    assert !opts.has_log_level
+    assert !opts.has_runtime_root
+    assert !opts.no_default_extensions
+    assert opts.disable_extensions.is_empty()
+}
+
+test "parse_args applies env vars and BA_INIT_GPU deprecation" {
+    let env = EnvInput {
+        baku_token: .Some("secret-tok"),
+        baku_gpu_set: false,
+        ba_init_gpu: .Some(" yes "),
+        baku_idle_shutdown_secs: .Some(" 120 "),
+        baku_config: .Some("/etc/baku/config.toml"),
+        baku_runtime_dir: .Some("/tmp/baku-rt"),
+    }
+    let res = parse_args(Vec.new<str>(), env)
+    let .Ok { opts, warnings } = move res else {
+        assert false
+        return
+    }
+    assert warnings.len() == 1
+    assert warnings[0] == "[ba-daemon] warning: BA_INIT_GPU is deprecated; use BAKU_GPU instead"
+    assert opts.has_token && opts.token == "secret-tok"
+    assert opts.gpu_set && opts.gpu && opts.gpu_reason == "env BA_INIT_GPU=yes"
+    assert opts.has_idle_shutdown && opts.idle_shutdown_secs == 120
+    assert opts.has_config && opts.config_path == "/etc/baku/config.toml"
+    assert opts.has_runtime_root && opts.runtime_root == "/tmp/baku-rt"
+}
+
+test "parse_args ignores empty BAKU_TOKEN, invalid idle env, and BA_INIT_GPU when BAKU_GPU is set" {
+    let env = EnvInput {
+        baku_token: .Some(""),
+        baku_gpu_set: true,
+        ba_init_gpu: .Some("1"),
+        baku_idle_shutdown_secs: .Some("not-a-number"),
+        baku_config: .Some("   "),
+        baku_runtime_dir: .Some("  "),
+    }
+    let res = parse_args(Vec.new<str>(), env)
+    let .Ok { opts, warnings } = move res else {
+        assert false
+        return
+    }
+    assert warnings.is_empty()
+    assert !opts.has_token
+    assert !opts.gpu_set
+    assert !opts.has_idle_shutdown
+    assert !opts.has_config
+    assert !opts.has_runtime_root
+}
+
+test "parse_args parses all CLI flags and clamps max-jobs to 8" {
+    let args: Vec<str> = [
+        "--no-default-extensions",
+        "--disable-extension", "ext.alpha",
+        "--disable-extension", "ext_beta-2",
+        "--socket", "/tmp/test.sock",
+        "--session", "shot01",
+        "--token", "cli-tok",
+        "--init-gpu",
+        "--idle-shutdown", "45",
+        "--config", "/tmp/cfg.toml",
+        "--park-on-idle",
+        "--max-jobs", "3",
+        "--log-level", "debug",
+        "--runtime-dir", "/tmp/rt",
+    ]
+    let res = parse_args(args, EnvInput.empty())
+    let .Ok { opts, warnings } = move res else {
+        assert false
+        return
+    }
+    assert warnings.is_empty()
+    assert opts.no_default_extensions
+    assert opts.disable_extensions.len() == 2
+    assert opts.disable_extensions[0] == "ext.alpha"
+    assert opts.disable_extensions[1] == "ext_beta-2"
+    assert opts.has_socket && opts.socket_path == "/tmp/test.sock"
+    assert opts.session_id == "shot01"
+    assert opts.has_token && opts.token == "cli-tok"
+    assert opts.gpu_set && opts.gpu && opts.gpu_reason == "--gpu"
+    assert opts.has_idle_shutdown && opts.idle_shutdown_secs == 45
+    assert opts.has_config && opts.config_path == "/tmp/cfg.toml"
+    assert opts.park_on_idle
+    assert opts.max_jobs == 8
+    assert opts.has_log_level && opts.log_level == "debug"
+    assert opts.has_runtime_root && opts.runtime_root == "/tmp/rt"
+}
+
+test "parse_args handles idle aliases, --no-idle, --in-process-gpu, and --help" {
+    let r1 = parse_args(["--idle-shutdown-secs", "90"], EnvInput.empty())
+    let .Ok { opts: o1, .. } = move r1 else { assert false; return }
+    assert o1.has_idle_shutdown && o1.idle_shutdown_secs == 90
+
+    let r2 = parse_args(["--idle-timeout", "30", "--no-idle", "--in-process-gpu"], EnvInput.empty())
+    let .Ok { opts: o2, .. } = move r2 else { assert false; return }
+    assert o2.has_idle_shutdown && o2.idle_shutdown_secs == 0
+    assert o2.in_process_gpu && o2.gpu_set && o2.gpu && o2.gpu_reason == "--in-process-gpu"
+
+    let r3 = parse_args(["--session", "s", "--help"], EnvInput.empty())
+    assert r3 is .Help
+
+    let r4 = parse_args(["-h"], EnvInput.empty())
+    assert r4 is .Help
+}
+
+test "parse_args rejects unknown flags, missing values, bad numbers, and conflicts" {
+    let r_unk = parse_args(["--bogus"], EnvInput.empty())
+    let .Err { message: m_unk, show_usage: u_unk } = move r_unk else { assert false; return }
+    assert m_unk == "ba-daemon: unknown argument '--bogus'"
+    assert u_unk
+
+    let r_miss = parse_args(["--socket"], EnvInput.empty())
+    let .Err { message: m_miss, show_usage: u_miss } = move r_miss else { assert false; return }
+    assert m_miss == "ba-daemon: unknown argument '--socket'"
+    assert u_miss
+
+    let r_idle = parse_args(["--idle-shutdown", "abc"], EnvInput.empty())
+    let .Err { message: m_idle, show_usage: u_idle } = move r_idle else { assert false; return }
+    assert m_idle == "ba-daemon: invalid --idle-shutdown value 'abc' (expected seconds)"
+    assert !u_idle
+
+    let r_jobs = parse_args(["--max-jobs", "-1"], EnvInput.empty())
+    let .Err { message: m_jobs, show_usage: u_jobs } = move r_jobs else { assert false; return }
+    assert m_jobs == "ba-daemon: invalid --max-jobs value '-1'"
+    assert !u_jobs
+
+    let r_conf = parse_args(["--no-gpu", "--in-process-gpu"], EnvInput.empty())
+    let .Err { message: m_conf, show_usage: u_conf } = move r_conf else { assert false; return }
+    assert m_conf == "ba-daemon: --in-process-gpu conflicts with --no-gpu"
+    assert !u_conf
+
+    let r_ext = parse_args(["--disable-extension", "BadId"], EnvInput.empty())
+    let .Err { message: m_ext, show_usage: u_ext } = move r_ext else { assert false; return }
+    assert m_ext.contains("must start with a lowercase ASCII letter")
+    assert !u_ext
+}
+
+test "opts_to_bsl encodes defaults without unset optionals and includes all set fields" {
+    let def = DaemonOptions.defaults()
+    def.socket_path = "/tmp/d.sock"
+    def.runtime_root = "/tmp/rt"
+    let def_items = ba_bridge.decode_bsl(opts_to_bsl(def))
+    assert (bsl_find_first(def_items, "socket") ?? "") == "/tmp/d.sock"
+    assert (bsl_find_first(def_items, "session") ?? "") == "default"
+    assert (bsl_find_first(def_items, "runtime_root") ?? "") == "/tmp/rt"
+    assert (bsl_find_first(def_items, "max_jobs") ?? "") == "256"
+    assert (bsl_find_first(def_items, "in_process_gpu") ?? "") == "0"
+    assert (bsl_find_first(def_items, "park_on_idle") ?? "") == "0"
+    assert (bsl_find_first(def_items, "no_default_extensions") ?? "") == "0"
+    assert bsl_find_first(def_items, "token").is_none()
+    assert bsl_find_first(def_items, "has_token").is_none()
+    assert bsl_find_first(def_items, "gpu").is_none()
+    assert bsl_find_first(def_items, "gpu_reason").is_none()
+    assert bsl_find_first(def_items, "idle_shutdown_secs").is_none()
+    assert bsl_find_first(def_items, "config").is_none()
+    assert bsl_find_first(def_items, "log_level").is_none()
+    assert bsl_find_all(def_items, "disable_extension").is_empty()
+
+    let args: Vec<str> = [
+        "--socket", "/tmp/s.sock",
+        "--session", "s1",
+        "--token", "t1",
+        "--no-gpu",
+        "--idle-shutdown", "0",
+        "--config", "/tmp/c.toml",
+        "--park-on-idle",
+        "--max-jobs", "64",
+        "--log-level", "warn",
+        "--runtime-dir", "/tmp/r1",
+        "--no-default-extensions",
+        "--disable-extension", "ext.one",
+        "--disable-extension", "ext.two",
+    ]
+    let .Ok { opts, .. } = parse_args(args, EnvInput.empty()) else { assert false; return }
+    let items = ba_bridge.decode_bsl(opts_to_bsl(opts))
+    assert (bsl_find_first(items, "socket") ?? "") == "/tmp/s.sock"
+    assert (bsl_find_first(items, "session") ?? "") == "s1"
+    assert (bsl_find_first(items, "token") ?? "") == "t1"
+    assert (bsl_find_first(items, "has_token") ?? "") == "1"
+    assert (bsl_find_first(items, "gpu") ?? "") == "0"
+    assert (bsl_find_first(items, "gpu_reason") ?? "") == "--no-gpu"
+    assert (bsl_find_first(items, "idle_shutdown_secs") ?? "") == "0"
+    assert (bsl_find_first(items, "config") ?? "") == "/tmp/c.toml"
+    assert (bsl_find_first(items, "park_on_idle") ?? "") == "1"
+    assert (bsl_find_first(items, "max_jobs") ?? "") == "64"
+    assert (bsl_find_first(items, "log_level") ?? "") == "warn"
+    assert (bsl_find_first(items, "runtime_root") ?? "") == "/tmp/r1"
+    assert (bsl_find_first(items, "no_default_extensions") ?? "") == "1"
+    let disabled = bsl_find_all(items, "disable_extension")
+    assert disabled.len() == 2
+    assert disabled[0] == "ext.one"
+    assert disabled[1] == "ext.two"
+}
+
+test "parse_args and opts_to_bsl distinguish explicit empty --token from BAKU_TOKEN empty and unset" {
+    let .Ok { opts: o_unset, .. } = parse_args(Vec.new<str>(), EnvInput.empty()) else { assert false; return }
+    assert !o_unset.has_token
+    let i_unset = ba_bridge.decode_bsl(opts_to_bsl(o_unset))
+    assert bsl_find_first(i_unset, "token").is_none()
+    assert bsl_find_first(i_unset, "has_token").is_none()
+
+    let env_empty = EnvInput { baku_token: .Some(""), ..EnvInput.empty() }
+    let .Ok { opts: o_env_empty, .. } = parse_args(Vec.new<str>(), env_empty) else { assert false; return }
+    assert !o_env_empty.has_token
+    let i_env_empty = ba_bridge.decode_bsl(opts_to_bsl(o_env_empty))
+    assert bsl_find_first(i_env_empty, "token").is_none()
+    assert bsl_find_first(i_env_empty, "has_token").is_none()
+
+    let .Ok { opts: o_cli_empty, .. } = parse_args(["--token", ""], EnvInput.empty()) else { assert false; return }
+    assert o_cli_empty.has_token
+    assert o_cli_empty.token == ""
+    let i_cli_empty = ba_bridge.decode_bsl(opts_to_bsl(o_cli_empty))
+    assert bsl_find_first(i_cli_empty, "token").is_some()
+    assert (bsl_find_first(i_cli_empty, "token") ?? "missing") == ""
+    assert (bsl_find_first(i_cli_empty, "has_token") ?? "") == "1"
+
+    let env_set = EnvInput { baku_token: .Some("secret"), ..EnvInput.empty() }
+    let .Ok { opts: o_override, .. } = parse_args(["--token", ""], env_set) else { assert false; return }
+    assert o_override.has_token
+    assert o_override.token == ""
+    let i_override = ba_bridge.decode_bsl(opts_to_bsl(o_override))
+    assert (bsl_find_first(i_override, "token") ?? "missing") == ""
+    assert (bsl_find_first(i_override, "has_token") ?? "") == "1"
+}
+
+test "usage_text includes version and options" {
+    let text = usage_text("0.7.5")
+    assert text.starts_with("ba-daemon 0.7.5\n\nUsage: ba-daemon [OPTIONS]\n")
+    assert text.contains("--no-default-extensions")
+    assert text.contains("--in-process-gpu")
+    assert text.contains("Farm broker: ba-daemon (--farm-home | --farm-worker) --resume [OPTIONS]")
+}
+
+test "diag_encode_payload matches RT_WRITE_DIAG packed LE layout" {
+    let buf = diag_encode_payload("/tmp/rt", "shot-9", 4242u32, 1024u64, 8192u64, true)
+    let r = BinReader.new(buf)
+    assert r.read_u32() is .Some(2u32)
+    let .Some(root) = r.read_lp_str() else { assert false; return }
+    let .Some(sess) = r.read_lp_str() else { assert false; return }
+    assert root == "/tmp/rt"
+    assert sess == "shot-9"
+    assert r.read_u32() is .Some(4242u32)
+    assert r.read_u64() is .Some(1024u64)
+    assert r.read_u64() is .Some(8192u64)
+    assert r.read_u8() is .Some(1u8)
+    assert r.is_eof()
+    assert r.ok
+
+    let buf_false = diag_encode_payload("/r", "s", 1u32, 0u64, 0u64, false)
+    assert buf_false[buf_false.len() - 1u64] == 0u8
+}
+
+test "observe encoding and integer parsing helpers" {
+    let pack = obs_encode_pack_args(-10i32, 240i32, true)
+    let read_bin = obs_encode_read(OBS_READ_PACK, pack)
+    let r = BinReader.new(read_bin)
+    assert r.read_u8() is .Some(OBS_READ_PACK)
+    let .Some(args) = r.read_lp() else { assert false; return }
+    assert r.is_eof()
+    let ar = BinReader.new(args)
+    assert ar.read_i32() is .Some(-10i32)
+    assert ar.read_i32() is .Some(240i32)
+    assert ar.read_i32() is .Some(1i32)
+    assert ar.is_eof()
+
+    assert obs_parse_u64("0") is .Some(0u64)
+    assert obs_parse_u64(" 250 ") is .Some(250u64)
+    assert obs_parse_u64("") is .None
+    assert obs_parse_u64("-1") is .None
+    assert obs_parse_i32("0") is .Some(0i32)
+    assert obs_parse_i32("-42") is .Some(-42i32)
+    assert obs_parse_i32("-2147483648") is .Some(-2147483648i32)
+    assert obs_parse_i32("2147483647") is .Some(2147483647i32)
+    assert obs_parse_i32("2147483648") is .None
+    assert obs_parse_i32("-2147483649") is .None
+    assert obs_parse_i32("-") is .None
+}
+
+test "observe mailbox init, FIFO push/pop, retain, limit, and free drain" {
+    provide { Os } {
+        let ctx = ctx_new(DaemonMeta.empty(), 0u8, 0u64)
+        observe_free()
+        assert observe_is_empty()
+        assert observe_pop() is .None
+
+        let empty = Vec.new<u8>()
+        let r_scene = obs_encode_read(OBS_READ_SCENE, empty)
+        let r_pack = obs_encode_read(OBS_READ_PACK, obs_encode_pack_args(1i32, 12i32, false))
+
+        // Uninitialized mailbox rejects pushes.
+        let ch0 = Os.chan_new()
+        let c0 = Os.atomic32_new(0u32)
+        assert !observe_push(ctx, r_scene, ch0, c0)
+        Os.chan_release(ch0)
+        Os.atomic32_release(c0)
+
+        observe_init()
+        assert observe_is_empty()
+
+        let ch1 = Os.chan_new()
+        let c1 = Os.atomic32_new(0u32)
+        let ch2 = Os.chan_new()
+        let c2 = Os.atomic32_new(0u32)
+        assert observe_push(ctx, r_scene, ch1, c1)
+        assert observe_push(ctx, r_pack, ch2, c2)
+        assert !observe_is_empty()
+
+        // Release caller's own refs on #1 to confirm mailbox retained them.
+        Os.chan_release(ch1)
+        Os.atomic32_release(c1)
+
+        // Actor channel received MSG_WAKE for each push.
+        let .Msg { tag: w1, .. } = os_chan_try_recv(ctx.actor_chan) else { assert false; return }
+        let .Msg { tag: w2, .. } = os_chan_try_recv(ctx.actor_chan) else { assert false; return }
+        assert w1 == MSG_WAKE
+        assert w2 == MSG_WAKE
+
+        let .Some(p1) = observe_pop() else { assert false; return }
+        assert p1.reply_chan == ch1
+        assert p1.cancel_h == c1
+        assert bytes_eq(p1.read_bin, r_scene)
+        assert Os.atomic32_load(p1.cancel_h) == 0u32
+        Os.chan_release(p1.reply_chan)
+        Os.atomic32_release(p1.cancel_h)
+
+        let .Some(p2) = observe_pop() else { assert false; return }
+        assert p2.reply_chan == ch2
+        assert p2.cancel_h == c2
+        assert bytes_eq(p2.read_bin, r_pack)
+        Os.chan_release(p2.reply_chan)
+        Os.atomic32_release(p2.cancel_h)
+        Os.chan_release(ch2)
+        Os.atomic32_release(c2)
+
+        assert observe_is_empty()
+        assert observe_pop() is .None
+
+        // Fill to OBS_MAX_OBSERVERS and verify the next push is rejected.
+        let held_ch = Vec.new<u64>()
+        let held_c = Vec.new<u64>()
+        let i: u64 = 0u64
+        while i < OBS_MAX_OBSERVERS {
+            let hc = Os.chan_new()
+            let ha = Os.atomic32_new(0u32)
+            assert observe_push(ctx, r_scene, hc, ha)
+            held_ch.push(hc)
+            held_c.push(ha)
+            i = i + 1u64
+        }
+        let extra_ch = Os.chan_new()
+        let extra_c = Os.atomic32_new(0u32)
+        assert !observe_push(ctx, r_scene, extra_ch, extra_c)
+        Os.chan_release(extra_ch)
+        Os.atomic32_release(extra_c)
+
+        // observe_free drains queued items and closes their reply channels.
+        observe_free()
+        assert observe_is_empty()
+        let j: u64 = 0u64
+        while j < held_ch.len() {
+            assert Os.chan_is_closed(held_ch[j]) == 1
+            Os.chan_release(held_ch[j])
+            Os.atomic32_release(held_c[j])
+            j = j + 1u64
+        }
+
+        ctx_free(ctx)
+    }
+}
+
+test "lifecycle_unclaimed_lease_ns parses BAKU_UNCLAIMED" {
+    provide { std.sys.Host, Os } {
+        let sec: u64 = 1000000000u64
+        test_setenv("BAKU_UNCLAIMED", "")
+        assert lifecycle_unclaimed_lease_ns() == 0u64
+
+        test_setenv("BAKU_UNCLAIMED", "0")
+        assert lifecycle_unclaimed_lease_ns() == 0u64
+
+        test_setenv("BAKU_UNCLAIMED", "false")
+        assert lifecycle_unclaimed_lease_ns() == 0u64
+
+        test_setenv("BAKU_UNCLAIMED", "1")
+        assert lifecycle_unclaimed_lease_ns() == 90u64 * sec
+
+        test_setenv("BAKU_UNCLAIMED", " YES ")
+        assert lifecycle_unclaimed_lease_ns() == 90u64 * sec
+
+        test_setenv("BAKU_UNCLAIMED", "45")
+        assert lifecycle_unclaimed_lease_ns() == 45u64 * sec
+
+        // Clamped to MAX_UNCLAIMED_SECS (24h = 86400s).
+        test_setenv("BAKU_UNCLAIMED", "999999")
+        assert lifecycle_unclaimed_lease_ns() == 86400u64 * sec
+
+        test_setenv("BAKU_UNCLAIMED", "not-a-lease")
+        assert lifecycle_unclaimed_lease_ns() == 0u64
+
+        test_setenv("BAKU_UNCLAIMED", "")
+    }
+}
+
+test "jobs submit, take_next, finish, cancel, checkpoint, and restore" {
+    provide { std.sys.Host, ba_bridge.Bridge, Os } {
+        let ctx = ctx_new(DaemonMeta.empty(), 0u8, 0u64)
+        jobs_init(16u64)
+        assert jobs_is_idle()
+        assert jobs_active_count() == 0u64
+        assert !jobs_has_queued()
+
+        let params = str_to_bytes("p1")
+        let s1 = jobs_submit("render.sequence", 0u8, params, "req-1", "")
+        assert s1.ok
+        assert !s1.job_id.is_empty()
+
+        let s2 = jobs_submit("scene.bake", 0u8, Vec.new<u8>(), "req-2", "")
+        assert s2.ok
+        assert !s2.job_id.is_empty()
+        assert s2.job_id != s1.job_id
+
+        assert !jobs_is_idle()
+        assert jobs_has_queued()
+        assert jobs_queued_count() == 2u64
+        assert jobs_running_count() == 0u64
+        assert jobs_active_count() == 2u64
+        // Cannot checkpoint while jobs are queued or running.
+        assert jobs_checkpoint_bin() is .None
+
+        // Cancel the second (still-queued) job without touching any running engine.
+        let c2 = jobs_cancel(s2.job_id, "user cancelled")
+        assert c2.ok
+        assert !c2.was_running
+        assert jobs_queued_count() == 1u64
+
+        // Take and finish the first job (tasks_enabled == 0 so Bridge is not called).
+        let .Some(run1) = jobs_take_next() else { assert false; return }
+        assert run1.id == s1.job_id
+        assert run1.cmd == "render.sequence"
+        assert jobs_running_count() == 1u64
+        assert jobs_queued_count() == 0u64
+        assert jobs_checkpoint_bin() is .None
+        if run1.cancel_h != 0u64 {
+            Os.atomic32_release(run1.cancel_h)
+        }
+
+        jobs_finish(ctx, s1.job_id, 0u8, Vec.new<u8>())
+        assert jobs_is_idle()
+        assert jobs_active_count() == 0u64
+        assert jobs_status_bin(s1.job_id).is_some()
+        assert jobs_status_bin(s2.job_id).is_some()
+
+        let .Some(ckpt) = jobs_checkpoint_bin() else { assert false; return }
+        assert ckpt.len() >= 8u64
+        assert ckpt[0] == 66u8 // 'B'
+        assert ckpt[1] == 74u8 // 'J'
+        assert ckpt[2] == 72u8 // 'H'
+        assert ckpt[3] == 66u8 // 'B'
+
+        jobs_free()
+        jobs_init(16u64)
+        assert jobs_status_bin(s1.job_id).is_none()
+        assert jobs_restore_history(ckpt)
+        assert jobs_is_idle()
+        assert jobs_status_bin(s1.job_id).is_some()
+        assert jobs_status_bin(s2.job_id).is_some()
+
+        jobs_free()
+        ctx_free(ctx)
+    }
+}

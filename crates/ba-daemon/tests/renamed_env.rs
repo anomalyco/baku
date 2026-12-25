@@ -4,7 +4,7 @@
 use std::process::Command;
 
 fn daemon_stderr(env: &[(&str, &str)]) -> String {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_ba-daemon"));
+    let mut command = Command::new(daemon_bin());
     command.arg("--no-such-flag").env_remove("BAKU_GPU");
     // Only the variables a case sets, whatever the test's own environment has.
     for (name, _) in std::env::vars_os() {
@@ -41,4 +41,13 @@ fn without_old_variables_nothing_is_said() {
     let stderr = daemon_stderr(&[]);
     assert!(!stderr.contains("ignored"), "{stderr}");
     assert!(stderr.contains("unknown argument"), "{stderr}");
+}
+
+#[allow(dead_code)]
+fn daemon_bin() -> std::path::PathBuf {
+    std::env::var_os("BAKU_TEST_DAEMON_BIN")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("BAKU_DAEMON_BIN").filter(|v| !v.is_empty()))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_BIN_EXE_ba-daemon")))
 }

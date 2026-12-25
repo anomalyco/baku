@@ -1,0 +1,717 @@
+namespace ba_daemon
+
+// Low-priority FIFO observer mailbox and BKU1 / legacy watch-stream handlers
+// matching `crates/ba-daemon/src/observe.rs`.
+//
+// Zero JSON, zero `std.Unsafe`. All wire-frame encoding and legacy request
+// admission go through stateless `ba_bridge.Bridge.eng_proto` calls.
+
+/// Maximum concurrent observer subscriptions and queued mailbox reads
+/// (matches `crates/ba-daemon/src/observe.rs`).
+pub const OBS_MAX_OBSERVERS: u64 = 8
+
+/// Reply channel tags sent by the Blood actor on `ObserveReq.reply_chan`.
+/// `OBS_REPLY_OK` carries the verbatim `sample_bin` from `Bridge.eng_observe`.
+/// Any non-zero tag (`OBS_REPLY_ERR`) carries a UTF-8 error message.
+pub const OBS_REPLY_OK: u32 = 0
+pub const OBS_REPLY_ERR: u32 = 1
+
+/// `eng_observe` `read_bin` kind tags (matching `crates/ba-daemon/src/engine_ops.rs`).
+pub const OBS_READ_SCENE: u8 = 0
+pub const OBS_READ_PACK: u8 = 1
+pub const OBS_READ_LINT: u8 = 2
+pub const OBS_READ_PREVIEW: u8 = 3
+pub const OBS_READ_LIST: u8 = 4
+
+/// `PROTO_BKU1_DECODE_CALL` `observe_kind` tags.
+priv const OBS_BKU1_SNAPSHOT: u8 = 0
+priv const OBS_BKU1_PACK: u8 = 1
+priv const OBS_BKU1_LINT: u8 = 2
+priv const OBS_BKU1_PREVIEW: u8 = 3
+priv const OBS_BKU1_WATCH: u8 = 4
+priv const OBS_BKU1_LIST: u8 = 5
+
+/// Socket write deadline matching `crates/ba-daemon/src/server.rs` (30s).
+priv const OBS_WRITE_TIMEOUT_MS: i32 = 30000
+priv const OBS_RECV_POLL_MS: i64 = 100
+priv const OBS_WAIT_SLICE_MS: u64 = 200
+priv const OBS_HEARTBEAT_NS: u64 = 1000000000
+priv const OBS_NS_PER_MS: u64 = 1000000
+
+/// One pending observer read popped by the main-thread Blood actor.
+/// Ownership of one retain on `reply_chan` and one retain on `cancel_h`
+/// transfers to the caller of `observe_pop()`.
+pub struct ObserveReq {
+    pub reply_chan: u64,
+    pub cancel_h: u64,
+    pub read_bin: Vec<u8>,
+}
+
+/// Initialize the global observer mailbox channel in `GSLOT_OBSERVE_HANDLE`.
+pub fn observe_init() needs { Os } {
+    if Os.global_get(GSLOT_OBSERVE_HANDLE) != 0u64 {
+        observe_free()
+    }
+    let ch = Os.chan_new()
+    Os.global_set(GSLOT_OBSERVE_HANDLE, ch)
+}
+
+/// Close, drain (releasing retained handles), and free the global observer mailbox.
+pub fn observe_free() needs { Os } {
+    let ch = Os.global_get(GSLOT_OBSERVE_HANDLE)
+    if ch == 0u64 {
+        return
+    }
+    Os.global_set(GSLOT_OBSERVE_HANDLE, 0u64)
+    Os.chan_close(ch)
+    loop {
+        match os_chan_try_recv(ch) {
+            .Msg { id, aux, .. } => {
+                if id != 0u64 {
+                    Os.chan_close(id)
+                    Os.chan_release(id)
+                }
+                if aux != 0u64 {
+                    Os.atomic32_release(aux)
+                }
+            },
+            _ => break,
+        }
+    }
+    Os.chan_release(ch)
+}
+
+/// Whether the observer mailbox has no queued reads (or is uninitialized).
+pub fn observe_is_empty() -> bool needs { Os } {
+    let ch = Os.global_get(GSLOT_OBSERVE_HANDLE)
+    if ch == 0u64 {
+        return true
+    }
+    Os.chan_len(ch) == 0u64
+}
+
+/// Pop the oldest queued observer read (called by the Blood actor on the main thread).
+pub fn observe_pop() -> Option<ObserveReq> needs { Os } {
+    let ch = Os.global_get(GSLOT_OBSERVE_HANDLE)
+    if ch == 0u64 {
+        return .None
+    }
+    match os_chan_try_recv(ch) {
+        .Msg { id, aux, data, .. } => {
+            .Some(ObserveReq {
+                reply_chan: id,
+                cancel_h: aux,
+                read_bin: move data,
+            })
+        },
+        _ => .None,
+    }
+}
+
+/// Enqueue an observer read on the low-priority FIFO mailbox.
+/// Retains `reply_chan` and `cancel_h` for the actor and wakes the actor.
+/// Returns `false` if uninitialized, closed, or at `OBS_MAX_OBSERVERS`.
+pub fn observe_push(ctx: DaemonCtx, read_bin: [u8], reply_chan: u64, cancel_h: u64) -> bool needs { Os } {
+    let ch = Os.global_get(GSLOT_OBSERVE_HANDLE)
+    if ch == 0u64 {
+        return false
+    }
+    if Os.chan_len(ch) >= OBS_MAX_OBSERVERS {
+        return false
+    }
+    if reply_chan != 0u64 {
+        Os.chan_retain(reply_chan)
+    }
+    if cancel_h != 0u64 {
+        Os.atomic32_retain(cancel_h)
+    }
+    if Os.chan_send(ch, 0u32, reply_chan, cancel_h, read_bin) != 0 {
+        if reply_chan != 0u64 {
+            Os.chan_release(reply_chan)
+        }
+        if cancel_h != 0u64 {
+            Os.atomic32_release(cancel_h)
+        }
+        return false
+    }
+    ctx_wake_actor(ctx)
+    true
+}
+
+/// Encode `read_bin = kind: u8 + lp(args_blob)` for `Bridge.eng_observe`.
+fn obs_encode_read(kind: u8, args: [u8]) -> Vec<u8> {
+    let w = BinWriter.with_capacity(5u64 + args.len())
+    w.write_u8(kind)
+    w.write_lp(args)
+    BinWriter.into_vec(move w)
+}
+
+/// Encode `Pack` args (`frame_start: i32 LE + frame_end: i32 LE + include_skin: i32 LE`).
+fn obs_encode_pack_args(frame_start: i32, frame_end: i32, include_skin: bool) -> Vec<u8> {
+    let w = BinWriter.with_capacity(12u64)
+    w.write_i32(frame_start)
+    w.write_i32(frame_end)
+    w.write_i32(if include_skin { 1i32 } else { 0i32 })
+    BinWriter.into_vec(move w)
+}
+
+fn obs_parse_u64(raw: str) -> Option<u64> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    try {
+        let v = std.text.parse_u64(trimmed)?
+        Option.Some(v)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => Option.None,
+    }
+}
+
+fn obs_parse_i32(raw: str) -> Option<i32> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    if trimmed.byte(0u64) == 45u8 {
+        if trimmed.len() == 1u64 {
+            return .None
+        }
+        let rest = std.text.with_capacity(trimmed.len() - 1u64)
+        let i: u64 = 1u64
+        while i < trimmed.len() {
+            let b = trimmed.byte(i)
+            if b < 48u8 || b > 57u8 {
+                return .None
+            }
+            std.text.push_byte(mut rest, b)
+            i = i + 1u64
+        }
+        let .Some(mag) = obs_parse_u64(rest) else {
+            return .None
+        }
+        if mag == 2147483648u64 {
+            return .Some(-2147483648i32)
+        }
+        if mag > 2147483647u64 {
+            return .None
+        }
+        return .Some(0i32 - mag.to_i32())
+    }
+    let .Some(mag) = obs_parse_u64(trimmed) else {
+        return .None
+    }
+    if mag > 2147483647u64 {
+        return .None
+    }
+    .Some(mag.to_i32())
+}
+
+priv fn obs_kv_find(items: Vec<str>, key: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i + 1u64 < items.len() {
+        if items[i] == key {
+            return .Some(items[i + 1u64].clone())
+        }
+        i = i + 2u64
+    }
+    .None
+}
+
+priv fn obs_sat_add_u64(a: u64, b: u64) -> u64 {
+    let max_v: u64 = 18446744073709551615u64
+    if max_v - a < b { max_v } else { a + b }
+}
+
+priv fn obs_ms_to_ns_sat(ms: u64) -> u64 {
+    let max_v: u64 = 18446744073709551615u64
+    if ms > max_v / OBS_NS_PER_MS {
+        max_v
+    } else {
+        ms * OBS_NS_PER_MS
+    }
+}
+
+priv fn obs_bytes_to_err(data: Vec<u8>, fallback: str) -> str {
+    if data.is_empty() {
+        return fallback.clone()
+    }
+    try { std.text.from_utf8(data)? } catch { std.Malformed { .. } => fallback.clone() }
+}
+
+/// Frame writer matching `crates/ba-daemon/src/observe.rs::Reply`.
+/// Once any part of a frame may have reached the peer (`partial == true`),
+/// `obs_fail` refuses to emit a subsequent error frame so the stream ends
+/// cleanly with EOF instead of corrupting framing.
+priv struct ObsReply {
+    fd: i32,
+    is_binary: bool,
+    bin_id: u32,
+    partial: bool,
+}
+
+priv fn obs_send_bytes(mut s: ObsReply, data: [u8]) -> bool needs { Os } {
+    if data.is_empty() {
+        return true
+    }
+    s.partial = true
+    let written = Os.write_all(s.fd, data, OBS_WRITE_TIMEOUT_MS)
+    if written < 0i64 || written.to_u64() != data.len() {
+        return false
+    }
+    s.partial = false
+    true
+}
+
+priv fn obs_send_idle(mut s: ObsReply) -> bool needs { Os, ba_bridge.Bridge } {
+    let rc = if s.is_binary {
+        let payload = ba_bridge.u32_le_bytes(s.bin_id)
+        ba_bridge.Bridge.eng_proto(ba_bridge.PROTO_BKU1_ENCODE_HB, payload)
+    } else {
+        let w = BinWriter.with_capacity(5u64)
+        w.write_u32(ba_bridge.CTRL_WATCH_FRAME)
+        w.write_u8(0u8)
+        ba_bridge.Bridge.eng_proto(ba_bridge.PROTO_LEGACY_ENCODE_CTRL, BinWriter.into_vec(move w))
+    }
+    if rc != 0 {
+        return false
+    }
+    let frame = ba_bridge.take_out_bytes()
+    obs_send_bytes(mut s, frame)
+}
+
+priv fn obs_send_sample(mut s: ObsReply, sample_bin: [u8]) -> Option<str> needs { Os, ba_bridge.Bridge } {
+    let rc = if s.is_binary {
+        let w = BinWriter.with_capacity(4u64 + sample_bin.len())
+        w.write_u32(s.bin_id)
+        w.write_bytes(sample_bin)
+        ba_bridge.Bridge.eng_proto(ba_bridge.PROTO_BKU1_ENCODE_SAMPLE, BinWriter.into_vec(move w))
+    } else {
+        let w = BinWriter.with_capacity(9u64 + sample_bin.len())
+        w.write_u32(ba_bridge.CTRL_WATCH_FRAME)
+        w.write_u8(2u8)
+        w.write_lp(sample_bin)
+        ba_bridge.Bridge.eng_proto(ba_bridge.PROTO_LEGACY_ENCODE_CTRL, BinWriter.into_vec(move w))
+    }
+    if rc != 0 {
+        let err = ba_bridge.take_err_str()
+        return .Some(if err.is_empty() { "failed to encode observer sample" } else { err })
+    }
+    let frame = ba_bridge.take_out_bytes()
+    if frame.is_empty() {
+        return .None
+    }
+    if !obs_send_bytes(mut s, frame) {
+        return .Some("write failed")
+    }
+    .None
+}
+
+priv fn obs_send_list(mut s: ObsReply, runtime_root: str) -> Option<str> needs { Os, ba_bridge.Bridge } {
+    let rc = if s.is_binary {
+        let w = BinWriter.with_capacity(12u64 + runtime_root.len())
+        w.write_u32(0u32)
+        w.write_u32(s.bin_id)
+        w.write_lp_str(runtime_root)
+        ba_bridge.Bridge.eng_proto(ba_bridge.PROTO_BKU1_SESSION_RPC, BinWriter.into_vec(move w))
+    } else {
+        let w = BinWriter.with_capacity(9u64 + runtime_root.len())
+        w.write_u32(ba_bridge.CTRL_WATCH_FRAME)
+        w.write_u8(3u8)
+        w.write_lp_str(runtime_root)
+        ba_bridge.Bridge.eng_proto(ba_bridge.PROTO_LEGACY_ENCODE_CTRL, BinWriter.into_vec(move w))
+    }
+    if rc != 0 {
+        let err = ba_bridge.take_err_str()
+        return .Some(if err.is_empty() { "failed to list sessions" } else { err })
+    }
+    let frame = ba_bridge.take_out_bytes()
+    if !obs_send_bytes(mut s, frame) {
+        return .Some("write failed")
+    }
+    .None
+}
+
+priv fn obs_fail(mut s: ObsReply, message: str) needs { Os, ba_bridge.Bridge } {
+    if s.partial {
+        return
+    }
+    let rc = if s.is_binary {
+        let code = if message == "PERMISSION_DENIED" || message == "AUTH_ERROR" {
+            message.clone()
+        } else {
+            "SESSION_ERROR"
+        }
+        let items: Vec<str> = [code, message.clone(), ""]
+        let bsl = ba_bridge.encode_bsl(items)
+        let w = BinWriter.with_capacity(4u64 + bsl.len())
+        w.write_u32(s.bin_id)
+        w.write_bytes(bsl)
+        ba_bridge.Bridge.eng_proto(ba_bridge.PROTO_BKU1_ENCODE_ERR, BinWriter.into_vec(move w))
+    } else {
+        let w = BinWriter.with_capacity(9u64 + message.len())
+        w.write_u32(ba_bridge.CTRL_WATCH_FRAME)
+        w.write_u8(1u8)
+        w.write_lp_str(message)
+        ba_bridge.Bridge.eng_proto(ba_bridge.PROTO_LEGACY_ENCODE_CTRL, BinWriter.into_vec(move w))
+    }
+    if rc == 0 {
+        let frame = ba_bridge.take_out_bytes()
+        let _ = obs_send_bytes(mut s, frame)
+    }
+}
+
+priv enum ObsWait {
+    Sample { data: Vec<u8>, heartbeat_ns: u64 },
+    Done,
+    Err { message: str },
+}
+
+priv fn obs_wait_reply(
+    mut s: ObsReply,
+    ctx: DaemonCtx,
+    reply_chan: u64,
+    cancel_h: u64,
+    init_heartbeat_ns: u64,
+) -> ObsWait needs { Os, ba_bridge.Bridge } {
+    let heartbeat_ns = init_heartbeat_ns
+    loop {
+        match os_chan_recv_timeout(reply_chan, OBS_RECV_POLL_MS) {
+            .Msg { tag, data, .. } => {
+                if tag != OBS_REPLY_OK {
+                    return .Err { message: obs_bytes_to_err(data, "observer error") }
+                }
+                return .Sample { data: move data, heartbeat_ns: heartbeat_ns }
+            },
+            .Closed | .Err => {
+                return .Done
+            },
+            .Empty => {
+                if ctx_is_stopping(ctx) || ctx_is_shutdown(ctx) || Os.peer_closed(s.fd) != 0 {
+                    Os.atomic32_store(cancel_h, 1u32)
+                    Os.chan_close(reply_chan)
+                    return .Done
+                }
+                let now = Os.monotonic_ns()
+                if now >= heartbeat_ns && now - heartbeat_ns >= OBS_HEARTBEAT_NS {
+                    // Long scripts and cold GPU admission do not imply a dead actor.
+                    if !obs_send_idle(mut s) {
+                        Os.atomic32_store(cancel_h, 1u32)
+                        Os.chan_close(reply_chan)
+                        return .Err { message: "write failed" }
+                    }
+                    heartbeat_ns = Os.monotonic_ns()
+                }
+            },
+        }
+    }
+}
+
+priv fn obs_loop_inner(
+    mut s: ObsReply,
+    ctx: DaemonCtx,
+    read_bin: [u8],
+    interval_ms: u64,
+) -> Option<str> needs { Os, ba_bridge.Bridge } {
+    let heartbeat_ns = Os.monotonic_ns()
+    let seen: u64 = 0u64
+    let has_scene = false
+    let last_scene_hdr = Vec.new<u8>()
+    let interval_ns = obs_ms_to_ns_sat(interval_ms)
+
+    loop {
+        if ctx_is_stopping(ctx) || ctx_is_shutdown(ctx) || ctx_is_parking(ctx) || Os.peer_closed(s.fd) != 0 {
+            return .None
+        }
+
+        let reply_chan = Os.chan_new()
+        let cancel_h = Os.atomic32_new(0u32)
+        if reply_chan == 0u64 || cancel_h == 0u64 {
+            if reply_chan != 0u64 {
+                Os.chan_release(reply_chan)
+            }
+            if cancel_h != 0u64 {
+                Os.atomic32_release(cancel_h)
+            }
+            return .Some("out of memory")
+        }
+
+        if !observe_push(ctx, read_bin, reply_chan, cancel_h) {
+            Os.chan_release(reply_chan)
+            Os.atomic32_release(cancel_h)
+            if ctx_is_stopping(ctx) || ctx_is_shutdown(ctx) {
+                return .None
+            }
+            return .Some("too many observers")
+        }
+
+        let waited = obs_wait_reply(mut s, ctx, reply_chan, cancel_h, heartbeat_ns)
+        Os.chan_release(reply_chan)
+        Os.atomic32_release(cancel_h)
+
+        let sample_bin = match move waited {
+            .Sample { data, heartbeat_ns: hb } => {
+                heartbeat_ns = hb
+                move data
+            },
+            .Done => return .None,
+            .Err { message } => return .Some(message),
+        }
+
+        let r = BinReader.new(sample_bin)
+        let .Some(kind) = r.read_u8() else {
+            return .Some("malformed observer sample")
+        }
+        let .Some(revision) = r.read_u64() else {
+            return .Some("malformed observer sample")
+        }
+        let .Some(hdr_bytes) = r.read_lp() else {
+            return .Some("malformed observer sample")
+        }
+
+        if kind != OBS_READ_SCENE {
+            return obs_send_sample(mut s, sample_bin)
+        }
+
+        // `eng_observe` (kind=0) currently runs a fresh `Cursor::default()` per call;
+        // suppress duplicate unchanged snapshots when the revision and header match.
+        let changed = !has_scene || revision != seen || !bytes_eq(hdr_bytes, last_scene_hdr)
+        seen = revision
+        if changed && !hdr_bytes.is_empty() {
+            if obs_send_sample(mut s, sample_bin) is .Some(err) {
+                return .Some(err)
+            }
+            heartbeat_ns = Os.monotonic_ns()
+            last_scene_hdr = move hdr_bytes
+            has_scene = true
+        }
+
+        if interval_ms == 0u64 {
+            return .None
+        }
+
+        let deadline_ns = obs_sat_add_u64(Os.monotonic_ns(), interval_ns)
+        loop {
+            let now = Os.monotonic_ns()
+            if now >= deadline_ns {
+                break
+            }
+            let rem_ns = deadline_ns - now
+            let rem_ms = obs_sat_add_u64(rem_ns, OBS_NS_PER_MS - 1u64) / OBS_NS_PER_MS
+            let wait_ms = if rem_ms > OBS_WAIT_SLICE_MS { OBS_WAIT_SLICE_MS } else { rem_ms }
+            let cur = ctx_wait_scene_change(ctx, seen, wait_ms)
+            if cur != seen {
+                break
+            }
+            if ctx_is_stopping(ctx) || ctx_is_shutdown(ctx) || Os.peer_closed(s.fd) != 0 {
+                return .None
+            }
+            let after = Os.monotonic_ns()
+            if after >= heartbeat_ns && after - heartbeat_ns >= OBS_HEARTBEAT_NS {
+                if !obs_send_idle(mut s) {
+                    return .Some("write failed")
+                }
+                heartbeat_ns = Os.monotonic_ns()
+            }
+        }
+    }
+}
+
+/// Acquire `ctx.subscriptions` (and `ctx.ui_subscribers` when `interval_ms > 0`,
+/// matching `observe.rs:204-209` and `server.rs::UiSubscriberGuard`), run the
+/// observer loop, and always release both counters on exit.
+priv fn obs_run(
+    mut s: ObsReply,
+    ctx: DaemonCtx,
+    read_bin: [u8],
+    interval_ms: u64,
+) -> Option<str> needs { Os, ba_bridge.Bridge } {
+    let prev = Os.atomic_add(ctx.subscriptions, 1u64)
+    if prev >= OBS_MAX_OBSERVERS {
+        let _ = Os.atomic_sub(ctx.subscriptions, 1u64)
+        return .Some("too many observers")
+    }
+
+    let is_ui_sub = interval_ms > 0u64
+    if is_ui_sub {
+        let _ = Os.atomic_add(ctx.ui_subscribers, 1u64)
+        ctx_mark_work(ctx)
+        let _ = ba_bridge.rt_call_empty(ba_bridge.RT_MARK_WORK)
+    }
+
+    let err = obs_loop_inner(mut s, ctx, read_bin, interval_ms)
+
+    if is_ui_sub {
+        ctx_mark_work(ctx)
+        let _ = ba_bridge.rt_call_empty(ba_bridge.RT_MARK_WORK)
+        if Os.atomic_sub(ctx.ui_subscribers, 1u64) == 1u64 {
+            ctx_wake_actor(ctx)
+        }
+    }
+    let _ = Os.atomic_sub(ctx.subscriptions, 1u64)
+    err
+}
+
+/// Serve one BKU1 observer call (`List`, `Watch`, `Snapshot`, `Preview`, `PlaybackPack`, `Lint`).
+/// Matches `crates/ba-daemon/src/observe.rs::binary_read` plus `Reply::fail` on error.
+pub fn observe_serve_bku1(
+    ctx: DaemonCtx,
+    fd: i32,
+    id: u32,
+    observe_kind: u8,
+    observe_args: [u8],
+    runtime_root: str,
+) needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
+    let reply = ObsReply { fd: fd, is_binary: true, bin_id: id, partial: false }
+    let empty = Vec.new<u8>()
+
+    if observe_kind == OBS_BKU1_LIST {
+        if obs_send_list(mut reply, runtime_root) is .Some(err) {
+            obs_fail(mut reply, err)
+        }
+        return
+    }
+
+    let interval_ms: u64 = 0u64
+    let read_bin = if observe_kind == OBS_BKU1_SNAPSHOT {
+        obs_encode_read(OBS_READ_SCENE, empty)
+    } else if observe_kind == OBS_BKU1_WATCH {
+        if observe_args.len() < 8u64 {
+            obs_fail(mut reply, "invalid input parameter")
+            return
+        }
+        interval_ms = ba_bridge.read_u64_le(observe_args, 0u64)
+        obs_encode_read(OBS_READ_SCENE, empty)
+    } else if observe_kind == OBS_BKU1_PACK {
+        obs_encode_read(OBS_READ_PACK, observe_args)
+    } else if observe_kind == OBS_BKU1_LINT {
+        obs_encode_read(OBS_READ_LINT, observe_args)
+    } else if observe_kind == OBS_BKU1_PREVIEW {
+        obs_encode_read(OBS_READ_PREVIEW, observe_args)
+    } else {
+        obs_fail(mut reply, "invalid input parameter")
+        return
+    }
+
+    if obs_run(mut reply, ctx, read_bin, interval_ms) is .Some(err) {
+        obs_fail(mut reply, err)
+    }
+}
+
+/// Serve one legacy observer request (`raw_req` without 4-byte BE length prefix).
+/// Matches `crates/ba-daemon/src/observe.rs::serve` plus `Reply::fail` on error.
+pub fn observe_serve_legacy(
+    ctx: DaemonCtx,
+    fd: i32,
+    raw_req: [u8],
+    runtime_root: str,
+) needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
+    let reply = ObsReply { fd: fd, is_binary: false, bin_id: 0u32, partial: false }
+
+    if ba_bridge.Bridge.eng_proto(ba_bridge.PROTO_LEGACY_ADMIT, raw_req) != 0 {
+        obs_fail(mut reply, "invalid input parameter")
+        return
+    }
+    let admitted = ba_bridge.take_out_bytes()
+    let r = BinReader.new(admitted)
+    let _ = r.read_u8()     // plane
+    let _ = r.read_u8()     // is_async
+    let _ = r.read_u8()     // is_probe
+    let _ = r.read_u8()     // scene_replace
+    let _ = r.read_u8()     // work_kind
+    let _ = r.read_u8()     // job_kind
+    let _ = r.read_u8()     // has_wait
+    let _ = r.read_u64()    // wait_ms
+    let _ = r.read_u8()     // has_job_id
+    let _ = r.read_lp_str() // job_id
+    let _ = r.read_lp_str() // cmd
+    let .Some(params_blob) = r.read_lp() else {
+        obs_fail(mut reply, "invalid input parameter")
+        return
+    }
+    let _ = r.read_lp()     // warnings_bsl
+    let .Some(extra_raw) = r.read_lp() else {
+        obs_fail(mut reply, "invalid input parameter")
+        return
+    }
+    if !r.ok {
+        obs_fail(mut reply, "invalid input parameter")
+        return
+    }
+
+    let extra = ba_bridge.decode_bsl(extra_raw)
+    let .Some(obs_kind) = obs_kv_find(extra, "obs_kind") else {
+        obs_fail(mut reply, "invalid input parameter")
+        return
+    }
+
+    if obs_kind == "4" {
+        if obs_send_list(mut reply, runtime_root) is .Some(err) {
+            obs_fail(mut reply, err)
+        }
+        return
+    }
+
+    let meta = ctx_get_meta(ctx)
+    let .Some(req_session) = obs_kv_find(extra, "session") else {
+        obs_fail(mut reply, "invalid input parameter")
+        return
+    }
+    let session_omitted = match obs_kv_find(extra, "session_omitted") {
+        .Some(v) => v == "1",
+        .None => false,
+    }
+    if !(req_session.is_empty() && session_omitted) && req_session != meta.session_id {
+        obs_fail(mut reply, "invalid input parameter")
+        return
+    }
+
+    let interval_ms: u64 = 0u64
+    let empty = Vec.new<u8>()
+    let read_bin = if obs_kind == "0" {
+        if obs_kv_find(extra, "interval_ms") is .Some(raw_ms) {
+            let .Some(ms) = obs_parse_u64(raw_ms) else {
+                obs_fail(mut reply, "invalid input parameter")
+                return
+            }
+            interval_ms = ms
+        }
+        obs_encode_read(OBS_READ_SCENE, empty)
+    } else if obs_kind == "3" {
+        obs_encode_read(OBS_READ_PREVIEW, params_blob)
+    } else if obs_kind == "1" {
+        let fs: i32 = 0i32
+        let fe: i32 = 0i32
+        let skin = true
+        if obs_kv_find(extra, "frame_start") is .Some(raw_fs) {
+            if !raw_fs.is_empty() {
+                let .Some(v) = obs_parse_i32(raw_fs) else {
+                    obs_fail(mut reply, "invalid input parameter")
+                    return
+                }
+                fs = v
+            }
+        }
+        if obs_kv_find(extra, "frame_end") is .Some(raw_fe) {
+            if !raw_fe.is_empty() {
+                let .Some(v) = obs_parse_i32(raw_fe) else {
+                    obs_fail(mut reply, "invalid input parameter")
+                    return
+                }
+                fe = v
+            }
+        }
+        if obs_kv_find(extra, "include_skin") is .Some(raw_skin) {
+            skin = raw_skin != "0" && raw_skin != "false"
+        }
+        let pack_args = obs_encode_pack_args(fs, fe, skin)
+        obs_encode_read(OBS_READ_PACK, pack_args)
+    } else {
+        obs_fail(mut reply, "invalid input parameter")
+        return
+    }
+
+    if obs_run(mut reply, ctx, read_bin, interval_ms) is .Some(err) {
+        obs_fail(mut reply, err)
+    }
+}

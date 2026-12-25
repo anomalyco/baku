@@ -47,7 +47,7 @@ impl Runtime {
     }
 
     fn command(&self) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_ba"));
+        let mut command = Command::new(ba_bin());
         for key in [
             "BAKU_SESSION",
             "BAKU_SOCKET",
@@ -860,4 +860,13 @@ fn broken_config_never_starts_a_default_worker_or_poisons_the_key() {
         .ok();
     mcp.call("session_shutdown", args, None).ok();
     runtime.assert_clean();
+}
+
+#[allow(dead_code)]
+fn ba_bin() -> std::path::PathBuf {
+    std::env::var_os("BAKU_TEST_BA_BIN")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("BAKU_BIN").filter(|v| !v.is_empty()))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_BIN_EXE_ba")))
 }

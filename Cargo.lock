@@ -638,6 +638,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ba-host-bridge"
+version = "0.7.5"
+dependencies = [
+ "ba-cli",
+ "ba-daemon",
+ "ba-ext",
+ "ba-ffi",
+ "ba-supervisor",
+ "blake3",
+]
+
+[[package]]
 name = "ba-imaging"
 version = "0.7.5"
 dependencies = [

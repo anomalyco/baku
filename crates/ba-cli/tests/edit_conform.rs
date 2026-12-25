@@ -5,7 +5,7 @@ use std::{fs, process::Command};
 
 #[test]
 fn help_exposes_the_recipe_without_a_session() {
-    let out = Command::new(env!("CARGO_BIN_EXE_ba"))
+    let out = Command::new(ba_bin())
         .args(["edit", "help", "conform"])
         .output()
         .unwrap();
@@ -52,7 +52,7 @@ fn ordered_png_hold_and_trim_fade_pad_match_both_clocks() -> Result<(), Box<dyn 
         }))?,
     )?;
     let run = |args: &[&str]| -> Value {
-        let out = Command::new(env!("CARGO_BIN_EXE_ba"))
+        let out = Command::new(ba_bin())
             .current_dir(root)
             .args(["edit"])
             .args(args)
@@ -135,4 +135,13 @@ fn ordered_png_hold_and_trim_fade_pad_match_both_clocks() -> Result<(), Box<dyn 
             .is_some_and(|p| std::path::Path::new(p).is_file())
     );
     Ok(())
+}
+
+#[allow(dead_code)]
+fn ba_bin() -> std::path::PathBuf {
+    std::env::var_os("BAKU_TEST_BA_BIN")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("BAKU_BIN").filter(|v| !v.is_empty()))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_BIN_EXE_ba")))
 }

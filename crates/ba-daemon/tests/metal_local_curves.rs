@@ -157,7 +157,7 @@ fn hair_with_random_walk_subsurface_renders_every_frame_on_metal() {
     )
     .expect("write config");
 
-    let mut daemon = std::process::Command::new(env!("CARGO_BIN_EXE_ba-daemon"))
+    let mut daemon = std::process::Command::new(daemon_bin())
         .args(["--gpu", "--session", "metal-curves", "--socket"])
         .arg(&socket)
         .env("BAKU_RUNTIME_DIR", &root)
@@ -208,4 +208,13 @@ fn hair_with_random_walk_subsurface_renders_every_frame_on_metal() {
     assert_eq!(sequence["device"], "METAL", "{sequence}");
     assert_eq!(sequence["frames_rendered"], FRAMES, "{sequence}");
     assert_eq!(frames.len() as u64, FRAMES, "{frames:?}");
+}
+
+#[allow(dead_code)]
+fn daemon_bin() -> std::path::PathBuf {
+    std::env::var_os("BAKU_TEST_DAEMON_BIN")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("BAKU_DAEMON_BIN").filter(|v| !v.is_empty()))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_BIN_EXE_ba-daemon")))
 }

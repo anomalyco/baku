@@ -19,7 +19,7 @@ const BAKU_H: &str = include_str!("../../ba-ffi/include/baku.h");
 const HOTLOAD_SHIM_C: &str = include_str!("../../../bindings/blood/hotload/hotload_shim.c");
 const HOTLOAD_BLOOD: &str = include_str!("../../../bindings/blood/hotload/hotload.blood");
 
-const SDK_BLOOD_FILES: &[(&str, &str)] = &[
+pub const SDK_BLOOD_FILES: &[(&str, &str)] = &[
     ("baku.blood", include_str!("../../../bindings/blood/baku.blood")),
     ("ba_ext.blood", include_str!("../../../bindings/blood/ba_ext.blood")),
     ("actor.blood", include_str!("../../../bindings/blood/actor.blood")),

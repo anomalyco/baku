@@ -1,0 +1,168 @@
+namespace ba_cli
+
+// Entry point for the pure-Blood `ba` CLI.
+// Mirrors `crates/ba-cli/src/main.rs`.
+
+fn exit_u8(code: i32) -> u8 {
+    if code < 0 {
+        1u8
+    } else if code > 255 {
+        (code & 255).to_u8()
+    } else {
+        code.to_u8()
+    }
+}
+
+fn print_text(text: str) needs { std.sys.Stdio } {
+    if !text.is_empty() {
+        std.sys.Stdio.write_out(std.bytes.of_str(text)) ?? ()
+    }
+}
+
+fn print_version() -> i32 needs { ba_bridge.Bridge, std.sys.Stdio } {
+    let _ = rt_version()
+    let v = ba_bridge.take_out_str()
+    print_text(v)
+    if !v.ends_with("\n") {
+        print_text("\n")
+    }
+    EXIT_OK
+}
+
+fn print_cli_error(
+    code: str,
+    message: str,
+    hint: str,
+    exit_code: i32,
+    pretty: bool,
+) -> i32 needs { ba_bridge.Bridge } {
+    cli_print_error(code, message, hint, exit_code, pretty)
+}
+
+fn is_run_invocation(inv: Invocation) -> bool {
+    match inv {
+        .Run { .. } => true
+        _ => false
+    }
+}
+
+fn is_service_invocation(inv: Invocation) -> bool needs { ba_bridge.Bridge } {
+    match inv {
+        .Daemon(_) | .Mcp(_) | .Observe(_) | .Worker(_) => true
+        .Run { cmd, args } => {
+            if cmd == "farm" {
+                true
+            } else if cmd == "status" && args.is_empty() {
+                false
+            } else {
+                cli_is_tasks_word(std.bytes.of_str(cmd)) == 1
+            }
+        }
+        _ => false
+    }
+}
+
+fn call_registry(verb: u32, g_bsl: [u8], args: Vec<str>) -> i32 needs { ba_bridge.Bridge } {
+    cli_registry(verb, g_bsl, ba_bridge.encode_bsl(args))
+}
+
+pub fn main() -> u8 {
+    provide { ba_bridge.Bridge, baku_client.SceneSocket, std.os.Libc, std.sys.Host } {
+        cli_capture_cloud_keys()
+
+        // In Blood 0.0.20, `std.os.args()` already omits `argv[0]`.
+        let argv = std.os.args()
+
+        if argv.len() == 2 && argv[0] == "__cycles_serve" {
+            let sub_args = Vec.new<str>()
+            sub_args.push(argv[1].clone())
+            return exit_u8(exec_subcmd(default_globals(), "cycles_serve", sub_args))
+        }
+
+        // A bare version probe needs only the compiled-in release string.
+        if argv.len() == 1 && (argv[0] == "-V" || argv[0] == "--version" || argv[0] == "version") {
+            return exit_u8(print_version())
+        }
+
+        let parsed = match parse_args(argv) {
+            .Ok(p) => p
+            .Err(err) => {
+                let rc = print_cli_error(err.code, err.message, err.hint, err.exit_code, false)
+                return exit_u8(if rc != 0 { rc } else { err.exit_code })
+            }
+        }
+
+        let g = parsed.globals
+        let g_bsl = globals_to_bsl(g)
+        let init_rc = cli_init(g_bsl)
+        if init_rc != 0 {
+            let msg = ba_bridge.take_err_str()
+            if !msg.is_empty() {
+                std.sys.Stdio.eprintln(msg)
+            }
+            return exit_u8(init_rc)
+        }
+
+        // An operation key belongs to one creation command, never to a local view or admin call.
+        if !g.request_key.is_empty() && !is_run_invocation(parsed.invocation) {
+            let rc = print_cli_error(
+                "VALIDATION_ERROR",
+                "--request-key applies to session.open and session.reset",
+                "Pass it with the command it identifies, e.g. ba --request-key open-1 --session shot04 session.reset.",
+                EXIT_USAGE,
+                g.pretty,
+            )
+            return exit_u8(if rc != 0 { rc } else { EXIT_USAGE })
+        }
+
+        // Daemon administration, farm and task aliases bypass run_command.
+        // Strict mode must not start a service through any of those shortcuts.
+        if g.native_strict && is_service_invocation(parsed.invocation) {
+            let rc = print_cli_error(
+                "FallbackRequired",
+                "FallbackRequired: service command requires ba-daemon",
+                "",
+                EXIT_FAILURE,
+                g.pretty,
+            )
+            return exit_u8(if rc != 0 { rc } else { EXIT_FAILURE })
+        }
+
+        let code: i32 = match parsed.invocation {
+            .Help => call_registry(ba_bridge.REG_HELP, g_bsl, Vec.new<str>())
+            .SubHelp(text) => {
+                print_text(text)
+                EXIT_OK
+            }
+            .Version => print_version()
+            .Guide(args) => exec_guide(g, args)
+            .Describe(args) => call_registry(ba_bridge.REG_DESCRIBE, g_bsl, args)
+            .Commands(args) => call_registry(ba_bridge.REG_COMMANDS, g_bsl, args)
+            .Search(args) => call_registry(ba_bridge.REG_SEARCH, g_bsl, args)
+            .Daemon(args) => exec_subcmd(g, "daemon", args)
+            .SessionList(args) => exec_subcmd(g, "session_list", args)
+            .Observe(args) => exec_subcmd(g, "observe", args)
+            .Extension(args) => exec_subcmd(g, "extension", args)
+            .ClothPresets => call_registry(ba_bridge.REG_CLOTH_PRESETS, g_bsl, Vec.new<str>())
+            .SoftbodyPresets => call_registry(ba_bridge.REG_SOFTBODY_PRESETS, g_bsl, Vec.new<str>())
+            .Fluid(args) => exec_subcmd(g, "fluid", args)
+            .Worker(args) => exec_subcmd(g, "worker", args)
+            .Mcp(args) => exec_subcmd(g, "mcp", args)
+            .Update(args) => exec_subcmd(g, "update", args)
+            .Changelog(args) => exec_subcmd(g, "changelog", args)
+            .RunScript(args) => exec_run(g, args)
+            .Run { cmd, args } => {
+                if cmd == "program.run" {
+                    exec_program_run(g, args)
+                } else if cmd == "edit" {
+                    exec_edit(g, args)
+                } else if cmd == "__bku1_ping" {
+                    bku1_probe(g)
+                } else {
+                    exec_command(g, cmd, args)
+                }
+            }
+        }
+        exit_u8(code)
+    }
+}

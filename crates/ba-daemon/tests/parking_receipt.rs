@@ -72,7 +72,7 @@ fn a_keyed_editor_needs_no_gpu_permit() {
     let options = SessionClientOptions {
         session_id: SESSION.to_string(),
         runtime_dir: Some(root.clone()),
-        daemon_bin: Some(PathBuf::from(env!("CARGO_BIN_EXE_ba-daemon"))),
+        daemon_bin: Some(daemon_bin()),
         respect_env: false,
         ..SessionClientOptions::default()
     };
@@ -134,4 +134,13 @@ fn a_keyed_editor_needs_no_gpu_permit() {
         created
     );
     assert!(!pinned.requested());
+}
+
+#[allow(dead_code)]
+fn daemon_bin() -> std::path::PathBuf {
+    std::env::var_os("BAKU_TEST_DAEMON_BIN")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("BAKU_DAEMON_BIN").filter(|v| !v.is_empty()))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_BIN_EXE_ba-daemon")))
 }

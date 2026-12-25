@@ -11,9 +11,16 @@ use ba_supervisor::farm::{self, upgrade};
 use std::{
     fs,
     os::unix::fs::{PermissionsExt, symlink},
+    path::PathBuf,
     process::{Child, Command},
     time::{Duration, Instant},
 };
+
+mod common;
+
+fn daemon_bin() -> PathBuf {
+    common::daemon_bin()
+}
 
 struct Process(Child);
 impl Drop for Process {
@@ -35,9 +42,11 @@ fn idle_brokers_exec_current_once_and_keep_their_role() -> Result<()> {
         let bin = root.join("versions").join(version).join("bin");
         fs::create_dir_all(&bin)?;
         fs::set_permissions(&bin, fs::Permissions::from_mode(0o700))?;
+        let src_daemon = daemon_bin();
         let exe = bin.join("ba-daemon");
-        fs::copy(env!("CARGO_BIN_EXE_ba-daemon"), &exe)?;
-        fs::set_permissions(exe, fs::Permissions::from_mode(0o700))?;
+        fs::copy(&src_daemon, &exe)?;
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o700))?;
+        common::copy_sibling_blood_runtime(&src_daemon, &exe);
     }
     let current = root.join("current");
     let activate = |version: &str| -> Result<()> {
@@ -128,7 +137,7 @@ fn permanent_policy_error_stops_service_and_reaches_interactive_caller() -> Resu
     fs::write(&cfg, r#"{"farm":true}"#)?;
     fs::write(config.join("farm-policy.json"), b"invalid")?;
     let invoke = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_ba-daemon"))
+        Command::new(daemon_bin())
             .env("XDG_CONFIG_HOME", root)
             .env("BAKU_CONFIG", &cfg)
             .env("BAKU_RUNTIME_DIR", root.join("rt"))
@@ -160,7 +169,7 @@ fn admin_id_does_not_skip_ticket_prompt_for_pending_home() -> Result<()> {
     let id = worker.id().to_string();
     drop(worker);
     let query = || {
-        Command::new(env!("CARGO_BIN_EXE_ba-daemon"))
+        Command::new(daemon_bin())
             .env("XDG_CONFIG_HOME", root)
             .env("BAKU_RUNTIME_DIR", root.join("rt"))
             .args(["--farm-admin", "id"])

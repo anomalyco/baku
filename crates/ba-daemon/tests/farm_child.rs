@@ -94,7 +94,8 @@ fn namespaces_denied() -> bool {
 }
 
 fn cpu_child(dir: &Path, scene: &[u8], task: &Value) -> Option<Vec<u8>> {
-    let daemon = Path::new(env!("CARGO_BIN_EXE_ba-daemon"));
+    let daemon_path = daemon_bin();
+    let daemon = daemon_path.as_path();
     let library = ba_daemon::cycles_runtime_dir().unwrap();
     let lib = library.as_path();
     let input = dir.join("scene.blend");
@@ -190,7 +191,7 @@ fn desktop_process_even_with_a_valid_probe_is_refused_before_blender_init() {
     let (reader, mut writer) = std::io::pipe().unwrap();
     ba_protocol::write_frame(&mut writer, &reference_task()).unwrap();
     drop(writer);
-    let result = std::process::Command::new(env!("CARGO_BIN_EXE_ba-daemon"))
+    let result = std::process::Command::new(daemon_bin())
         .arg("--render-child")
         .current_dir(temp.path())
         .stdin(reader)
@@ -520,7 +521,8 @@ async fn contained_metal_reference() {
     fs::write(&input, b"baku/reference/1").unwrap();
     let output = work.join("out");
     let library = ba_daemon::cycles_runtime_dir().unwrap();
-    let daemon = Path::new(env!("CARGO_BIN_EXE_ba-daemon"));
+    let daemon_path = daemon_bin();
+    let daemon = daemon_path.as_path();
     let recipe = Recipe {
         device: Device::Metal,
         product: Product::Sequence,
@@ -649,7 +651,8 @@ async fn linux_warm_contained_child_20_frames_zero_leak_and_pixel_exact() {
     fs::write(&input, &scene).unwrap();
     let output = warm_dir.join("out");
     let library = ba_daemon::cycles_runtime_dir().unwrap();
-    let daemon = Path::new(env!("CARGO_BIN_EXE_ba-daemon"));
+    let daemon_path = daemon_bin();
+    let daemon = daemon_path.as_path();
     let warm = sandbox::linux::Isolation::default()
         .warm_command(daemon, &library, &input, &output, Device::Cpu, false)
         .unwrap();
@@ -1124,4 +1127,13 @@ fn sealed_fluid_take_seeks_out_of_order_and_restores_proxies(engine: &mut Native
             json!("Proxy")
         );
     }
+}
+
+#[allow(dead_code)]
+fn daemon_bin() -> std::path::PathBuf {
+    std::env::var_os("BAKU_TEST_DAEMON_BIN")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("BAKU_DAEMON_BIN").filter(|v| !v.is_empty()))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_BIN_EXE_ba-daemon")))
 }

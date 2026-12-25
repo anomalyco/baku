@@ -1,0 +1,402 @@
+namespace ba_daemon
+
+// Direct trampoline-free `program.run` (`ba run`) plugin loader and cache.
+//
+// Owned strictly by the single main-thread Blood actor. Mirrors
+// `crates/ba-commands/src/handlers/blood.rs`:
+//   1. Confines plugins to canonical `<runtime_root>/blood-cache/<64-hex>.<dll>`.
+//   2. Opens with `RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE` and caches handles by
+//      `(canonical_path, dev, ino)` with no arbitrary cap (Blood 0.0.20 cdylibs
+//      register a pthread TSD destructor without `pthread_key_delete`).
+//   3. Prefers `ba_blood_entry_direct` and verifies `ba_blood_direct_abi_tag()`
+//      against `ba_bridge.rt_direct_abi_tag()` before ever invoking it; on
+//      missing/mismatched tag (or expected == 0), rejects with
+//      `BA_HOTLOAD_OTHER_BUILD` (100) without calling `ba_blood_entry_direct`.
+//   4. Falls back to legacy `ba_blood_entry` when no direct entry is exported.
+//   5. Delegates execution to `ba_bridge.Bridge.eng_run_blood` for atomic
+//      `engine.checkpoint()` + `overlay.checkpoint()` + `catch_unwind` rollback.
+
+pub const BA_HOTLOAD_OTHER_BUILD: i32 = 100
+
+pub struct CachedPlugin {
+    pub path: str,
+    pub dev: u64,
+    pub ino: u64,
+    pub handle: u64,
+}
+
+/// Single-threaded actor-owned `dlopen` handle cache keyed by `(path, dev, ino)`.
+pub struct PluginCache {
+    pub entries: Vec<CachedPlugin>,
+    pub dll_ext: str,
+}
+
+pub fn PluginCache.new() -> PluginCache {
+    PluginCache {
+        entries: Vec.new<CachedPlugin>(),
+        dll_ext: "",
+    }
+}
+
+pub enum HotloadOutcome {
+    /// Raw TLS `out` bytes from `Bridge.eng_run_blood` (same layout as `eng_exec_cmd`).
+    Ran { out_bytes: Vec<u8> },
+    /// Structured error when the plugin could not be validated, opened, or run.
+    Err { code: str, message: str, status: i32, reason: str },
+}
+
+priv fn hotload_has_nul(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s.byte(i) == 0u8 {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn hotload_is_lower_hex(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
+}
+
+priv fn hotload_trim_trailing_slash(s: str) -> str {
+    let n = s.len()
+    while n > 1u64 && s.byte(n - 1u64) == 47u8 {
+        n = n - 1u64
+    }
+    if n == s.len() {
+        return s.clone()
+    }
+    let bytes = std.bytes.of_str(s)
+    try { std.text.from_utf8_slice(bytes[0u64..n])? } catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn hotload_join_cache_dir(root: str) -> str {
+    let base = hotload_trim_trailing_slash(root)
+    if base == "/" {
+        "/blood-cache"
+    } else {
+        "${base}/blood-cache"
+    }
+}
+
+priv fn hotload_split_parent_name(path: str) -> Option<(str, str)> {
+    let n = path.len()
+    if n == 0u64 {
+        return .None
+    }
+    let found = false
+    let slash: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if path.byte(i) == 47u8 {
+            found = true
+            slash = i
+        }
+        i = i + 1u64
+    }
+    if !found || slash + 1u64 >= n {
+        return .None
+    }
+    let bytes = std.bytes.of_str(path)
+    let parent_end = if slash == 0u64 { 1u64 } else { slash }
+    let parent = try {
+        std.text.from_utf8_slice(bytes[0u64..parent_end])?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    let name = try {
+        std.text.from_utf8_slice(bytes[slash + 1u64..n])?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    .Some((move parent, move name))
+}
+
+priv fn hotload_is_valid_blake3_name(name: str, dll_ext: str) -> bool {
+    if dll_ext.is_empty() {
+        return false
+    }
+    let expected_len = 64u64 + 1u64 + dll_ext.len()
+    if name.len() != expected_len {
+        return false
+    }
+    if name.byte(64u64) != 46u8 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < 64u64 {
+        if !hotload_is_lower_hex(name.byte(i)) {
+            return false
+        }
+        i = i + 1u64
+    }
+    let j: u64 = 0u64
+    while j < dll_ext.len() {
+        if name.byte(65u64 + j) != dll_ext.byte(j) {
+            return false
+        }
+        j = j + 1u64
+    }
+    true
+}
+
+priv fn hotload_dll_ext(mut cache: PluginCache) -> str needs { ba_bridge.Bridge } {
+    if !cache.dll_ext.is_empty() {
+        return cache.dll_ext.clone()
+    }
+    let ext = "so"
+    if ba_bridge.rt_call_empty(ba_bridge.RT_OS_ARCH) == 0 {
+        let raw = ba_bridge.take_out_bytes()
+        let items = ba_bridge.decode_bsl(raw)
+        if items.len() >= 3u64 && !items[2u64].is_empty() {
+            ext = items[2u64].clone()
+        }
+    }
+    cache.dll_ext = ext.clone()
+    ext
+}
+
+priv fn hotload_resolve_root(runtime_root: str) -> str needs { ba_bridge.Bridge } {
+    if !runtime_root.is_empty() {
+        return runtime_root.clone()
+    }
+    let empty = Vec.new<u8>()
+    if ba_bridge.Bridge.eng_runtime(ba_bridge.RT_RESOLVE_RUNTIME_ROOT, empty) == 0 {
+        ba_bridge.take_out_str()
+    } else {
+        ""
+    }
+}
+
+priv fn hotload_canonicalize(path: str) -> Option<str> needs { ba_bridge.Bridge } {
+    let pb = std.bytes.of_str(path)
+    if ba_bridge.Bridge.eng_runtime(ba_bridge.RT_CANONICALIZE, pb) != 0 {
+        return .None
+    }
+    let out = ba_bridge.take_out_str()
+    if out.is_empty() {
+        return .None
+    }
+    .Some(move out)
+}
+
+priv fn hotload_cache_lookup(cache: PluginCache, path: str, dev: u64, ino: u64) -> u64 {
+    let i: u64 = 0u64
+    while i < cache.entries.len() {
+        let e = cache.entries[i]
+        if e.dev == dev && e.ino == ino && e.path == path {
+            return e.handle
+        }
+        i = i + 1u64
+    }
+    0u64
+}
+
+priv fn hotload_dlsym(handle: u64, name: str) -> u64 needs { Os } {
+    let nb = std.bytes.of_str(name)
+    Os.dlsym(handle, nb)
+}
+
+priv fn hotload_pack_plugin_bin(
+    is_direct: bool,
+    entry_fn: u64,
+    thread_enter_fn: u64,
+    thread_leave_fn: u64,
+    cdylib_trap_fn: u64,
+    last_trap_code_fn: u64,
+    last_trap_msg_fn: u64,
+    plugin_path: str,
+    raw_legacy_req: [u8],
+    cancel_ptr: u64,
+) -> Vec<u8> {
+    let w = BinWriter.with_capacity(64u64 + plugin_path.len() + raw_legacy_req.len())
+    w.write_bool(is_direct)
+    w.write_u64(entry_fn)
+    w.write_u64(thread_enter_fn)
+    w.write_u64(thread_leave_fn)
+    w.write_u64(cdylib_trap_fn)
+    w.write_u64(last_trap_code_fn)
+    w.write_u64(last_trap_msg_fn)
+    w.write_lp_str(plugin_path)
+    w.write_lp(raw_legacy_req)
+    w.write_u64(cancel_ptr)
+    BinWriter.into_vec(move w)
+}
+
+priv fn hotload_reject_other_build(detail: str) -> HotloadOutcome {
+    .Err {
+        code: "SCRIPT_ERROR",
+        message: "Blood script failed with BA_HOTLOAD_OTHER_BUILD (100): ${detail}",
+        status: BA_HOTLOAD_OTHER_BUILD,
+        reason: "BA_HOTLOAD_OTHER_BUILD",
+    }
+}
+
+/// Validate, `dlopen` (cached with `RTLD_NODELETE`), ABI-check, and invoke a
+/// compiled Blood plugin on the main-thread actor, forwarding `cancel_ptr`.
+pub fn hotload_run_plugin_with_cancel(
+    mut cache: PluginCache,
+    eng: u64,
+    runtime_root: str,
+    plugin_path: str,
+    raw_legacy_req: [u8],
+    cancel_ptr: u64,
+) -> HotloadOutcome needs { Os, ba_bridge.Bridge } {
+    if hotload_has_nul(plugin_path) {
+        return .Err {
+            code: "VALIDATION_ERROR",
+            message: "plugin path contains NUL byte",
+            status: 1i32,
+            reason: "",
+        }
+    }
+
+    let root = hotload_resolve_root(runtime_root)
+    let cache_dir = hotload_join_cache_dir(root)
+    let .Some(canon_cache_raw) = hotload_canonicalize(cache_dir) else {
+        let err = ba_bridge.take_err_str()
+        return .Err {
+            code: "VALIDATION_ERROR",
+            message: "program.run: trusted cache directory '${cache_dir}' does not exist: ${err}",
+            status: 1i32,
+            reason: "",
+        }
+    }
+    let canon_cache = hotload_trim_trailing_slash(canon_cache_raw)
+
+    let .Some(canon_plugin) = hotload_canonicalize(plugin_path) else {
+        let err = ba_bridge.take_err_str()
+        return .Err {
+            code: "NOT_FOUND",
+            message: "program.run: compiled plugin '${plugin_path}' not found: ${err}",
+            status: 4i32,
+            reason: "",
+        }
+    }
+
+    let dll_ext = hotload_dll_ext(mut cache)
+    let confined = match hotload_split_parent_name(canon_plugin) {
+        .Some((parent, name)) => {
+            parent == canon_cache
+                && hotload_is_valid_blake3_name(name, dll_ext)
+                && os_file_exists_str(canon_plugin)
+        },
+        .None => false,
+    }
+    if !confined {
+        return .Err {
+            code: "VALIDATION_ERROR",
+            message: "PERMISSION_DENIED: program.run refuses plugin '${canon_plugin}' outside trusted '${canon_cache}'",
+            status: 1i32,
+            reason: "",
+        }
+    }
+
+    let stat_opt = os_stat_pair(canon_plugin)
+    let handle: u64 = 0u64
+    let has_stat = false
+    let dev: u64 = 0u64
+    let ino: u64 = 0u64
+    if stat_opt is .Some((d, i)) {
+        has_stat = true
+        dev = d
+        ino = i
+        handle = hotload_cache_lookup(cache, canon_plugin, dev, ino)
+    }
+
+    if handle == 0u64 {
+        let pb = std.bytes.of_str(canon_plugin)
+        handle = Os.dlopen_nodelete(pb)
+        if handle == 0u64 {
+            let err = os_dlerror_str()
+            let detail = if err.is_empty() { "unknown dlopen failure" } else { err }
+            return .Err {
+                code: "INTERNAL_ERROR",
+                message: "dlopen failed for '${canon_plugin}': ${detail}",
+                status: 5i32,
+                reason: "",
+            }
+        }
+        if has_stat {
+            cache.entries.push(CachedPlugin {
+                path: canon_plugin.clone(),
+                dev: dev,
+                ino: ino,
+                handle: handle,
+            })
+        }
+    }
+
+    let direct_fn = hotload_dlsym(handle, "ba_blood_entry_direct")
+    let is_direct = false
+    let entry_fn: u64 = 0u64
+    if direct_fn != 0u64 {
+        let expected = ba_bridge.rt_direct_abi_tag()
+        if expected == 0u64 {
+            return hotload_reject_other_build("direct Blood plugin requires a shared libba_ffi host")
+        }
+        let tag_fn = hotload_dlsym(handle, "ba_blood_direct_abi_tag")
+        if tag_fn == 0u64 || Os.call_u64_fn0(tag_fn) != expected {
+            return hotload_reject_other_build("direct Blood plugin was compiled for a different Baku build/ABI")
+        }
+        is_direct = true
+        entry_fn = direct_fn
+    } else {
+        let legacy_fn = hotload_dlsym(handle, "ba_blood_entry")
+        if legacy_fn == 0u64 {
+            return .Err {
+                code: "VALIDATION_ERROR",
+                message: "compiled Blood library '${canon_plugin}' does not export 'ba_blood_entry_direct' or 'ba_blood_entry'",
+                status: 1i32,
+                reason: "",
+            }
+        }
+        is_direct = false
+        entry_fn = legacy_fn
+    }
+
+    let thread_enter_fn = hotload_dlsym(handle, "blood_thread_enter")
+    let thread_leave_fn = hotload_dlsym(handle, "blood_thread_leave")
+    let cdylib_trap_fn = hotload_dlsym(handle, "blood_cdylib_last_trap")
+    let last_trap_code_fn = hotload_dlsym(handle, "blood_last_trap_code")
+    let last_trap_msg_fn = hotload_dlsym(handle, "blood_last_trap_msg")
+
+    let plugin_bin = hotload_pack_plugin_bin(
+        is_direct,
+        entry_fn,
+        thread_enter_fn,
+        thread_leave_fn,
+        cdylib_trap_fn,
+        last_trap_code_fn,
+        last_trap_msg_fn,
+        canon_plugin,
+        raw_legacy_req,
+        cancel_ptr,
+    )
+    let rc = ba_bridge.Bridge.eng_run_blood(eng, plugin_bin)
+    if rc != 0 {
+        let err = ba_bridge.take_err_str()
+        let detail = if err.is_empty() { "ba_eng_run_blood failed" } else { err }
+        return .Err {
+            code: "INTERNAL_ERROR",
+            message: detail,
+            status: rc,
+            reason: "",
+        }
+    }
+    .Ran { out_bytes: ba_bridge.take_out_bytes() }
+}
+
+/// Validate, `dlopen` (cached with `RTLD_NODELETE`), ABI-check, and invoke a
+/// compiled Blood plugin on the main-thread actor.
+pub fn hotload_run_plugin(
+    mut cache: PluginCache,
+    eng: u64,
+    runtime_root: str,
+    plugin_path: str,
+    raw_legacy_req: [u8],
+) -> HotloadOutcome needs { Os, ba_bridge.Bridge } {
+    hotload_run_plugin_with_cancel(mut cache, eng, runtime_root, plugin_path, raw_legacy_req, 0u64)
+}

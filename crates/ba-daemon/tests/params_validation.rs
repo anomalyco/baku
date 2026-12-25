@@ -171,11 +171,7 @@ fn job_and_config_params_are_validated_on_the_socket() {
     let socket = root.join("ba.sock");
     let config_path = root.join("config.json");
 
-    let client_socket = socket.clone();
-    let client_config = config_path.clone();
-    let clients = thread::spawn(move || client_scenario(&client_socket, &client_config));
-
-    let served = ba_daemon::serve_session_with(ServerOptions {
+    let opts = ServerOptions {
         socket_path: socket.clone(),
 
         runtime_root: socket.parent().unwrap().to_path_buf(),
@@ -183,10 +179,25 @@ fn job_and_config_params_are_validated_on_the_socket() {
         token: None,
         gpu: false,
         idle_shutdown: Some(Duration::from_secs(1)),
-        config_path: Some(config_path),
+        config_path: Some(config_path.clone()),
         max_jobs_retained: 16,
         log_level: Some("error".to_string()),
-    });
+    };
+    if let Some(bin) = common::external_daemon_bin() {
+        let client_socket = socket.clone();
+        let client_config = config_path.clone();
+        common::run_external_daemon(&bin, &opts, move |_| {
+            client_scenario(&client_socket, &client_config);
+        });
+        let _ = fs::remove_dir_all(&root);
+        return;
+    }
+
+    let client_socket = socket.clone();
+    let client_config = config_path;
+    let clients = thread::spawn(move || client_scenario(&client_socket, &client_config));
+
+    let served = ba_daemon::serve_session_with(opts);
 
     let client_result = clients.join();
     assert!(

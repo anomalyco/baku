@@ -1,0 +1,219 @@
+namespace ba_cli
+
+// Thin typed wrappers over the 21-function `ba_bridge.Bridge` C ABI
+// (`ba_cli_dispatch` and `ba_eng_runtime`). All payloads are packed
+// little-endian binary (`lp` = u32 LE length + raw bytes, `BSL1` = count + lp[]).
+
+priv fn push_lp_bytes(mut b: std.bytes.Bytes, data: [u8]) {
+    b.push_u32_le(data.len().to_u32())
+    b.push_bytes(data)
+}
+
+priv fn push_lp_str(mut b: std.bytes.Bytes, s: str) {
+    b.push_u32_le(s.len().to_u32())
+    b.push_str(s)
+}
+
+// --- CLI dispatch helpers (`ba_cli_dispatch`) ---
+
+pub fn cli_capture_cloud_keys() needs { ba_bridge.Bridge } {
+    let empty = Vec.new<u8>()
+    let _ = ba_bridge.Bridge.cli_dispatch(ba_bridge.CLI_CAPTURE_CLOUD_KEYS, empty, empty)
+}
+
+pub fn cli_init(globals_bsl: [u8]) -> i32 needs { ba_bridge.Bridge } {
+    let empty = Vec.new<u8>()
+    ba_bridge.Bridge.cli_dispatch(ba_bridge.CLI_INIT, globals_bsl, empty)
+}
+
+pub fn cli_registry(verb: u32, globals_bsl: [u8], inner_args_bsl: [u8]) -> i32
+    needs { ba_bridge.Bridge }
+{
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(verb)
+    b.push_bytes(inner_args_bsl)
+    let payload = std.bytes.Bytes.into_vec(move b)
+    ba_bridge.Bridge.cli_dispatch(ba_bridge.CLI_REGISTRY, globals_bsl, payload)
+}
+
+pub fn cli_edit_exec(globals_bsl: [u8], args_bsl: [u8]) -> i32 needs { ba_bridge.Bridge } {
+    ba_bridge.Bridge.cli_dispatch(ba_bridge.CLI_EDIT_EXEC, globals_bsl, args_bsl)
+}
+
+pub fn cli_subcmd(verb: str, globals_bsl: [u8], inner_args_bsl: [u8]) -> i32
+    needs { ba_bridge.Bridge }
+{
+    let b = std.bytes.Bytes.new()
+    push_lp_str(mut b, verb)
+    b.push_bytes(inner_args_bsl)
+    let payload = std.bytes.Bytes.into_vec(move b)
+    ba_bridge.Bridge.cli_dispatch(ba_bridge.CLI_SUBCMD, globals_bsl, payload)
+}
+
+pub fn cli_run_command(cmd: str, globals_bsl: [u8], inner_args_bsl: [u8]) -> i32
+    needs { ba_bridge.Bridge }
+{
+    let b = std.bytes.Bytes.new()
+    push_lp_str(mut b, cmd)
+    b.push_bytes(inner_args_bsl)
+    let payload = std.bytes.Bytes.into_vec(move b)
+    ba_bridge.Bridge.cli_dispatch(ba_bridge.CLI_RUN_COMMAND, globals_bsl, payload)
+}
+
+pub fn cli_program_run_rpc(globals_bsl: [u8], req_bsl: [u8]) -> i32 needs { ba_bridge.Bridge } {
+    ba_bridge.Bridge.cli_dispatch(ba_bridge.CLI_PROGRAM_RUN_RPC, globals_bsl, req_bsl)
+}
+
+pub fn cli_ensure_daemon(globals_bsl: [u8]) -> i32 needs { ba_bridge.Bridge } {
+    let empty = Vec.new<u8>()
+    ba_bridge.Bridge.cli_dispatch(ba_bridge.CLI_ENSURE_DAEMON, globals_bsl, empty)
+}
+
+pub fn cli_print_error(
+    code: str,
+    message: str,
+    hint: str,
+    exit_code: i32,
+    pretty: bool,
+) -> i32 needs { ba_bridge.Bridge } {
+    let exit_str = ""
+    std.text.push_i64(mut exit_str, exit_code.to_i64())
+    let pretty_str = if pretty { "1" } else { "0" }
+    let items = Vec.with_capacity<str>(5)
+    items.push(code.clone())
+    items.push(message.clone())
+    items.push(hint.clone())
+    items.push(move exit_str)
+    items.push(pretty_str)
+    let empty = Vec.new<u8>()
+    ba_bridge.Bridge.cli_dispatch(ba_bridge.CLI_PRINT_ERROR, empty, ba_bridge.encode_bsl(items))
+}
+
+pub fn cli_is_diff_cmd(cmd_bytes: [u8]) -> i32 needs { ba_bridge.Bridge } {
+    let empty = Vec.new<u8>()
+    ba_bridge.Bridge.cli_dispatch(ba_bridge.CLI_IS_DIFF_CMD, empty, cmd_bytes)
+}
+
+pub fn cli_is_tasks_word(cmd_bytes: [u8]) -> i32 needs { ba_bridge.Bridge } {
+    let empty = Vec.new<u8>()
+    ba_bridge.Bridge.cli_dispatch(ba_bridge.CLI_IS_TASKS_WORD, empty, cmd_bytes)
+}
+
+pub fn cli_cloud_selected(args_bsl: [u8]) -> i32 needs { ba_bridge.Bridge } {
+    let empty = Vec.new<u8>()
+    ba_bridge.Bridge.cli_dispatch(ba_bridge.CLI_CLOUD_SELECTED, empty, args_bsl)
+}
+
+pub fn cli_probe_direct_host(globals_bsl: [u8]) -> i32 needs { ba_bridge.Bridge } {
+    let empty = Vec.new<u8>()
+    ba_bridge.Bridge.cli_dispatch(ba_bridge.CLI_PROBE_DIRECT_HOST, globals_bsl, empty)
+}
+
+pub fn cli_compile_legacy_blood(
+    runtime_root: str,
+    source: str,
+    display_name: str,
+    modules_bsl: [u8],
+) -> i32 needs { ba_bridge.Bridge } {
+    let b = std.bytes.Bytes.new()
+    push_lp_str(mut b, runtime_root)
+    push_lp_str(mut b, source)
+    push_lp_str(mut b, display_name)
+    push_lp_bytes(mut b, modules_bsl)
+    let payload = std.bytes.Bytes.into_vec(move b)
+    let empty = Vec.new<u8>()
+    ba_bridge.Bridge.cli_dispatch(ba_bridge.CLI_COMPILE_LEGACY_BLOOD, empty, payload)
+}
+
+pub fn cli_coerce_program_run(globals_bsl: [u8], args_bsl: [u8]) -> i32 needs { ba_bridge.Bridge } {
+    ba_bridge.Bridge.cli_dispatch(ba_bridge.CLI_COERCE_PROGRAM_RUN, globals_bsl, args_bsl)
+}
+
+// --- Runtime helpers (`ba_eng_runtime`) ---
+
+pub fn rt_version() -> i32 needs { ba_bridge.Bridge } {
+    ba_bridge.rt_call_empty(ba_bridge.RT_VERSION)
+}
+
+pub fn rt_current_exe() -> i32 needs { ba_bridge.Bridge } {
+    ba_bridge.rt_call_empty(ba_bridge.RT_CURRENT_EXE)
+}
+
+pub fn rt_current_dir() -> i32 needs { ba_bridge.Bridge } {
+    ba_bridge.rt_call_empty(ba_bridge.RT_CURRENT_DIR)
+}
+
+pub fn rt_canonicalize(path: [u8]) -> i32 needs { ba_bridge.Bridge } {
+    ba_bridge.Bridge.eng_runtime(ba_bridge.RT_CANONICALIZE, path)
+}
+
+pub fn rt_blake3_hex(data: [u8]) -> i32 needs { ba_bridge.Bridge } {
+    ba_bridge.Bridge.eng_runtime(ba_bridge.RT_BLAKE3_HEX, data)
+}
+
+pub fn rt_file_stamp(path: [u8]) -> i32 needs { ba_bridge.Bridge } {
+    ba_bridge.Bridge.eng_runtime(ba_bridge.RT_FILE_STAMP, path)
+}
+
+pub fn rt_is_executable(path: [u8]) -> i32 needs { ba_bridge.Bridge } {
+    ba_bridge.Bridge.eng_runtime(ba_bridge.RT_IS_EXECUTABLE, path)
+}
+
+pub fn rt_resolve_runtime_root(path: [u8]) -> i32 needs { ba_bridge.Bridge } {
+    ba_bridge.Bridge.eng_runtime(ba_bridge.RT_RESOLVE_RUNTIME_ROOT, path)
+}
+
+pub fn rt_sdk_files_pack() -> i32 needs { ba_bridge.Bridge } {
+    ba_bridge.rt_call_empty(ba_bridge.RT_SDK_FILES_PACK)
+}
+
+pub fn rt_discover_blood_exts() -> i32 needs { ba_bridge.Bridge } {
+    ba_bridge.rt_call_empty(ba_bridge.RT_DISCOVER_BLOOD_EXTS)
+}
+
+pub fn rt_os_arch() -> i32 needs { ba_bridge.Bridge } {
+    ba_bridge.rt_call_empty(ba_bridge.RT_OS_ARCH)
+}
+
+pub fn rt_direct_abi_tag() -> u64 needs { ba_bridge.Bridge } {
+    ba_bridge.rt_direct_abi_tag()
+}
+
+pub fn rt_monotonic_ns() -> u64 needs { ba_bridge.Bridge } {
+    ba_bridge.rt_monotonic_ns()
+}
+
+pub fn rt_run_process(argv_bsl: [u8], cwd: [u8], env_bsl: [u8]) -> i32
+    needs { ba_bridge.Bridge }
+{
+    let b = std.bytes.Bytes.new()
+    push_lp_bytes(mut b, argv_bsl)
+    push_lp_bytes(mut b, cwd)
+    push_lp_bytes(mut b, env_bsl)
+    let payload = std.bytes.Bytes.into_vec(move b)
+    ba_bridge.Bridge.eng_runtime(ba_bridge.RT_RUN_PROCESS, payload)
+}
+
+pub fn rt_file_lock_acquire(path: [u8]) -> i64 needs { ba_bridge.Bridge } {
+    if ba_bridge.Bridge.eng_runtime(ba_bridge.RT_FILE_LOCK_ACQUIRE, path) != 0 {
+        return -1i64
+    }
+    let out = ba_bridge.take_out_bytes()
+    if out.len() < 8 {
+        return -1i64
+    }
+    let raw = ba_bridge.read_u64_le(out, 0)
+    if raw > 9223372036854775807u64 {
+        -1i64
+    } else {
+        raw.to_i64()
+    }
+}
+
+pub fn rt_file_lock_release(handle: i64) needs { ba_bridge.Bridge } {
+    if handle < 1i64 {
+        return
+    }
+    let payload = ba_bridge.u64_le_bytes(handle.to_u64())
+    let _ = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_FILE_LOCK_RELEASE, payload)
+}

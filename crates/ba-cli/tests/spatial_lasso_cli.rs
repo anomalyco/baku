@@ -144,7 +144,7 @@ fn build_fake_worker(dir: &Path) -> PathBuf {
 }
 
 fn ba_cmd(runtime_dir: &Path, worker: &Path, session: &str) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ba"));
+    let mut cmd = Command::new(ba_bin());
     cmd.env_remove("BA_NATIVE")
         .env_remove("BA_DAEMON")
         .env_remove("BA_LEGACY_BLENDER")
@@ -434,4 +434,13 @@ Surface Hit BBox: min ["), "{live_prompt}");
         serde_json::from_str(blocks[0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(parsed_payload["hit"], true);
     assert_eq!(parsed_payload["panel"], "front");
+}
+
+#[allow(dead_code)]
+fn ba_bin() -> std::path::PathBuf {
+    std::env::var_os("BAKU_TEST_BA_BIN")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("BAKU_BIN").filter(|v| !v.is_empty()))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_BIN_EXE_ba")))
 }

@@ -1,0 +1,1415 @@
+namespace ba_cli
+
+// Direct (zero-BaHostApi, zero-hotload_shim.c) Blood 0.0.20 script compiler and
+// BLAKE3 artifact cache.
+//
+// Compiles `.blood` scripts (`pub fn run(s: baku.Scene) ...`) into C-ABI shared
+// libraries (`<runtime>/blood-cache/<blake3>.<ext>`) linked straight against
+// `libba_ffi.{so,dylib}` and exporting `ba_blood_entry_direct(scene: u64) -> i32`.
+// Warm cache hits verify the `.verified-blood` stamp and return with zero
+// subprocess spawns.
+
+pub const EXPECTED_BLOOD_VERSION: str = "0.0.20"
+pub const BLOOD_CACHE_SUBDIR: str = "blood-cache"
+pub const DIRECT_WS_SUBDIR: str = "ws-direct"
+pub const DIRECT_LOCK_NAME: str = "compiler-direct.lock"
+pub const DIRECT_SDK_DOMAIN: str = "baku-blood-direct-sdk/v1"
+pub const DIRECT_ARTIFACT_DOMAIN: str = "baku-blood-direct-artifact/v1"
+
+pub struct CompiledBlood {
+    pub plugin_path: str,
+    pub artifact_hash: str,
+    pub compile_ms_str: str,
+    pub cache_hit: bool,
+}
+
+pub struct CompileFailure {
+    pub message: str,
+    pub fix_hint: str,
+    pub is_toolchain: bool,
+}
+
+pub struct LocalModule {
+    pub rel: str,
+    pub content: str,
+}
+
+pub struct ExtPkg {
+    pub name: str,
+    pub dir: str,
+}
+
+pub struct SdkFile {
+    pub name: str,
+    pub content: str,
+}
+
+pub struct PreparedSource {
+    pub ns: str,
+    pub source: str,
+}
+
+pub fn direct_baku_package_manifest() -> str {
+    let s = "Package {\n"
+    s.push("    name: \"baku\"\n")
+    s.push("    version: \"0.1.0\"\n")
+    s.push("    ffi: .Some { value: Ffi {\n")
+    s.push("        symbols: [\n")
+    s.push("            \"ba_host_arg_*\",\n")
+    s.push("            \"ba_scene_*\", \"ba_edit_*\", \"ba_mesh_*\", \"ba_shader_*\", \"ba_object_*\",\n")
+    s.push("            \"ba_light_*\", \"ba_anim_*\", \"ba_material_*\", \"ba_collection_*\",\n")
+    s.push("            \"ba_image_*\", \"ba_texture_*\", \"ba_camera_*\", \"ba_spatial_*\", \"ba_visual_diff*\",\n")
+    s.push("            \"ba_ext_*\", \"ba_actor_*\", \"ba_curves_*\", \"ba_armature_set_bone_pose\",\n")
+    s.push("            \"ba_last_error\", \"ba_bytes_free\", \"ba_farm_*\",\n")
+    s.push("            \"ba_geonodes_eval\", \"ba_anim_eval_frame\", \"ba_fluid_create\", \"ba_snow_*\",\n")
+    s.push("            \"ba_fluid_step_ns\", \"ba_fluid_read_mask\", \"ba_fluid_free\",\n")
+    s.push("            \"ba_render_bsg1\", \"ba_render_bsg1_with_options\"\n")
+    s.push("        ]\n")
+    s.push("        linux: Link {\n")
+    s.push("            libs: [\"ba_ffi\"]\n")
+    s.push("        }\n")
+    s.push("        macos: Link {\n")
+    s.push("            libs: [\"ba_ffi\"]\n")
+    s.push("            ld_flags: [\n")
+    s.push("                \"-Wl,-rpath,@executable_path/../lib\"\n")
+    s.push("                \"-Wl,-rpath,@loader_path/../lib\"\n")
+    s.push("            ]\n")
+    s.push("        }\n")
+    s.push("    } }\n")
+    s.push("}\n")
+    s
+}
+
+pub fn direct_workspace_manifest(ext_pkgs: Vec<ExtPkg>) -> str {
+    let members = Vec.new<str>()
+    members.push("\"baku\"")
+    members.push("\"ba_script\"")
+    for pkg in ext_pkgs {
+        members.push("\"${pkg.name}\"")
+    }
+    let joined = std.text.join(members, ", ")
+    "Workspace { members: [${joined}] }\n"
+}
+
+pub fn direct_script_package_manifest(ext_pkgs: Vec<ExtPkg>) -> str {
+    let deps = Vec.new<str>()
+    deps.push("Dep { name: \"baku\", allow_ffi: true }")
+    for pkg in ext_pkgs {
+        deps.push("Dep { name: \"${pkg.name}\", allow_ffi: true }")
+    }
+    let joined = std.text.join(deps, ", ")
+    let s = "Package {\n"
+    s.push("    name: \"ba_script\"\n")
+    s.push("    deps: [${joined}]\n")
+    s.push("    ffi: .Some { value: Ffi {\n")
+    s.push("        symbols: [\"ba_blood_entry_direct\", \"ba_blood_direct_abi_tag\"]\n")
+    s.push("    } }\n")
+    s.push("}\n")
+    s
+}
+
+pub fn generate_direct_entry(ns: str, abi_tag: u64) -> str {
+    let tag_s = ""
+    std.text.push_u64(mut tag_s, abi_tag)
+    let s = "namespace ${ns}\n\n"
+    s.push("@export(\"ba_blood_direct_abi_tag\")\n")
+    s.push("pub fn ba_blood_direct_abi_tag() -> u64 {\n")
+    s.push("    ${tag_s}u64\n")
+    s.push("}\n\n")
+    s.push("@export(\"ba_blood_entry_direct\")\n")
+    s.push("pub fn ba_blood_entry_direct(scene: u64) -> i32 {\n")
+    s.push("    provide { baku.Baku, baku.BakuExt, std.sys.Host } {\n")
+    s.push("        try {\n")
+    s.push("            run(baku.Scene { handle: scene })?\n")
+    s.push("            baku.BA_OK\n")
+    s.push("        } catch {\n")
+    s.push("            baku.BaError { status } => status\n")
+    s.push("        }\n")
+    s.push("    }\n")
+    s.push("}\n")
+    s
+}
+
+pub fn decode_os_arch_bsl(raw: [u8]) -> str {
+    let items = ba_bridge.decode_bsl(raw)
+    if items.len() >= 2 && !items[0].is_empty() && !items[1].is_empty() {
+        "${items[0]}-${items[1]}"
+    } else {
+        "linux-unknown"
+    }
+}
+
+pub fn dll_ext_for_os_arch(os_arch: str) -> str {
+    if os_arch.contains("macos") || os_arch.contains("darwin") {
+        "dylib"
+    } else {
+        "so"
+    }
+}
+
+pub fn format_ms_from_ns(elapsed_ns: u64) -> str {
+    // Round to 0.01 ms (10_000 ns = 0.01 ms).
+    let hundredths = (elapsed_ns + 5000) / 10000
+    let whole = hundredths / 100
+    let frac = hundredths % 100
+    let out = ""
+    std.text.push_u64(mut out, whole)
+    out.push(".")
+    if frac < 10 {
+        out.push("0")
+    }
+    std.text.push_u64(mut out, frac)
+    out
+}
+
+fn is_ascii_ws(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13 || b == 11 || b == 12
+}
+
+fn trim_start_ascii(s: str) -> str {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n && is_ascii_ws(s.byte(i)) {
+        i = i + 1
+    }
+    s[i..n].clone()
+}
+
+fn first_ns_token(rest: str) -> str {
+    let t = trim_start_ascii(rest)
+    let n = t.len()
+    let i: u64 = 0
+    while i < n {
+        let b = t.byte(i)
+        if is_ascii_ws(b) || b == 59 {
+            break
+        }
+        i = i + 1
+    }
+    t[0..i].clone()
+}
+
+fn is_use_pkg_line(trimmed: str, pkg: str) -> bool {
+    let prefix = "use ${pkg}"
+    if trimmed == prefix { return true }
+    if trimmed == "${prefix};" { return true }
+    if trimmed.starts_with("${prefix} ") { return true }
+    if trimmed.starts_with("${prefix};//") { return true }
+    if trimmed.starts_with("${prefix} //") { return true }
+    false
+}
+
+fn is_mod_local_line(trimmed: str, local_mod_names: Vec<str>) -> bool {
+    for m in local_mod_names {
+        let prefix = "mod ${m}"
+        if trimmed == prefix { return true }
+        if trimmed == "${prefix};" { return true }
+        if trimmed.starts_with("${prefix};//") { return true }
+        if trimmed.starts_with("${prefix} //") { return true }
+    }
+    false
+}
+
+fn is_use_any_ext(trimmed: str, ext_pkgs: Vec<str>) -> bool {
+    for p in ext_pkgs {
+        if is_use_pkg_line(trimmed, p) {
+            return true
+        }
+    }
+    false
+}
+
+/// Transform ergonomic Blood scripts (`use baku` and/or omitted `namespace`) into a
+/// valid package file while preserving exact 1-based line numbers for diagnostics.
+pub fn prepare_user_source(source: str) -> PreparedSource {
+    let empty = Vec.new<str>()
+    prepare_user_source_with_exts(source, empty)
+}
+
+pub fn prepare_user_source_with_exts(source: str, ext_pkgs: Vec<str>) -> PreparedSource {
+    let lines = source.split("\n")
+    let existing_ns = ""
+    let has_existing = false
+
+    for raw in lines {
+        let trimmed = trim_start_ascii(raw)
+        if trimmed.is_empty() || trimmed.starts_with("//") {
+            continue
+        }
+        if trimmed.starts_with("namespace ") {
+            let rest = trimmed[10..trimmed.len()].clone()
+            let tok = first_ns_token(rest)
+            if !tok.is_empty() {
+                existing_ns = tok
+                has_existing = true
+                break
+            }
+        }
+    }
+
+    let target_ns = if has_existing { existing_ns } else { "ba_script" }
+    let injected_ns = has_existing
+    let out_lines = Vec.with_capacity<str>(lines.len())
+
+    for raw in lines {
+        let cr = raw.len() > 0 && raw.byte(raw.len() - 1) == 13
+        let line = if cr { raw[0..raw.len() - 1].clone() } else { raw.clone() }
+        let trimmed = line.trim()
+        let is_use_known = is_use_pkg_line(trimmed, "baku") || is_use_any_ext(trimmed, ext_pkgs)
+        let rewritten = if is_use_known {
+            if !injected_ns {
+                injected_ns = true
+                "namespace ${target_ns} // ${trimmed}"
+            } else {
+                "// ${trimmed}"
+            }
+        } else if !injected_ns && !trimmed.is_empty() && !trimmed.starts_with("//") {
+            injected_ns = true
+            "namespace ${target_ns}; ${line}"
+        } else {
+            line
+        }
+        if cr {
+            out_lines.push("${rewritten}\r")
+        } else {
+            out_lines.push(move rewritten)
+        }
+    }
+
+    if !injected_ns {
+        out_lines.push("namespace ${target_ns}")
+    }
+
+    PreparedSource {
+        ns: target_ns,
+        source: std.text.join(out_lines, "\n"),
+    }
+}
+
+pub fn prepare_module_source(
+    source: str,
+    default_ns: str,
+    ext_pkgs: Vec<str>,
+    local_mod_names: Vec<str>,
+) -> str {
+    let lines = source.split("\n")
+    let has_ns = false
+    for raw in lines {
+        let t = trim_start_ascii(raw)
+        if t.is_empty() || t.starts_with("//") {
+            continue
+        }
+        if t.starts_with("namespace ") {
+            has_ns = true
+            break
+        }
+    }
+
+    let injected = has_ns
+    let out = Vec.with_capacity<str>(lines.len())
+    for raw in lines {
+        let cr = raw.len() > 0 && raw.byte(raw.len() - 1) == 13
+        let line = if cr { raw[0..raw.len() - 1].clone() } else { raw.clone() }
+        let trimmed = line.trim()
+        let is_stripped = is_use_pkg_line(trimmed, "baku")
+            || is_use_any_ext(trimmed, ext_pkgs)
+            || is_mod_local_line(trimmed, local_mod_names)
+        let rewritten = if is_stripped {
+            if !injected {
+                injected = true
+                "namespace ${default_ns} // ${trimmed}"
+            } else {
+                "// ${trimmed}"
+            }
+        } else if !injected && !trimmed.is_empty() && !trimmed.starts_with("//") {
+            injected = true
+            "namespace ${default_ns}; ${line}"
+        } else {
+            line
+        }
+        if cr {
+            out.push("${rewritten}\r")
+        } else {
+            out.push(move rewritten)
+        }
+    }
+    if !injected {
+        out.push("namespace ${default_ns}")
+    }
+    std.text.join(out, "\n")
+}
+
+pub fn clean_diagnostics(raw: str, ws_dir: str, display_name: str) -> str {
+    let full_user = std.path.join(ws_dir, "ba_script/user_script.blood")
+    let s1 = raw.replace(full_user, display_name)
+    let s2 = s1.replace("ba_script/user_script.blood", display_name)
+    let s3 = s2.replace("namespace ba_script; ", "")
+    s3.trim()
+}
+
+pub fn has_pub_fn_run(source: str) -> bool {
+    let lines = source.lines()
+    for line in lines {
+        let t = trim_start_ascii(line)
+        if !t.starts_with("//") && (t.starts_with("pub fn run(") || t.starts_with("pub fn run (")) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn file_stem_of(rel: str) -> str {
+    let n = rel.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if rel.byte(i) == 47 {
+            start = i + 1
+        }
+        i = i + 1
+    }
+    let leaf = rel[start..n].clone()
+    if leaf.ends_with(".blood") && leaf.len() > 6 {
+        leaf[0..leaf.len() - 6].clone()
+    } else {
+        leaf
+    }
+}
+
+/// Build the exact preimage passed to BLAKE3 for the `.sdk-direct-hash` cache key.
+/// Changing any of these fields invalidates the cached base SDK digest.
+pub fn build_sdk_cache_key_input(
+    domain: str,
+    os_arch: str,
+    lib_path: str,
+    lib_stamp: str,
+    abi_tag: u64,
+    baku_manifest: str,
+    base_ws_manifest: str,
+    base_script_manifest: str,
+) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str(domain)
+    b.push_byte(0)
+    b.push_str(os_arch)
+    b.push_byte(0)
+    b.push_str(lib_path)
+    b.push_byte(0)
+    b.push_str(lib_stamp)
+    b.push_byte(0)
+    b.push_u64_le(abi_tag)
+    b.push_byte(0)
+    b.push_str(baku_manifest)
+    b.push_byte(0)
+    b.push_str(base_ws_manifest)
+    b.push_byte(0)
+    b.push_str(base_script_manifest)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Build the exact preimage passed to BLAKE3 for a direct Blood artifact.
+/// CLI script arguments (`-- key=val`, `--arg key=val`, `-- --flag`) are
+/// deliberately absent so parameterized runs reuse the same compiled library.
+pub fn build_direct_artifact_hash_input(
+    os_arch: str,
+    combined_sdk_hex: str,
+    blood_stamp: str,
+    lib_stamp: str,
+    abi_tag: u64,
+    prepared_source: str,
+    entry_source: str,
+    prepared_modules: Vec<LocalModule>,
+) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str(DIRECT_ARTIFACT_DOMAIN)
+    b.push_byte(0)
+    b.push_str(os_arch)
+    b.push_byte(0)
+    b.push_str(combined_sdk_hex)
+    b.push_byte(0)
+    b.push_str(blood_stamp)
+    b.push_byte(0)
+    b.push_str(lib_stamp)
+    b.push_byte(0)
+    b.push_u64_le(abi_tag)
+    b.push_byte(0)
+    b.push_str(prepared_source)
+    b.push_byte(0)
+    b.push_str(entry_source)
+    for m in prepared_modules {
+        b.push_byte(0)
+        b.push_str("mod:")
+        b.push_str(m.rel)
+        b.push_byte(0)
+        b.push_str(m.content)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn is_file_path(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+        st.kind is .File
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn is_dir_path(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+        st.kind is .Dir
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+fn bc_path_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        let s = std.sys.Fs.read_text(path)?
+        Option.Some(move s)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => Option.None
+    }
+}
+
+fn write_text_checked(path: str, content: str) needs { std.sys.Fs } fails { CompileFailure } {
+    try {
+        std.sys.Fs.write(path, std.bytes.of_str(content))?
+    } catch {
+        std.sys.IoError { .. } => {
+            fail CompileFailure {
+                message: "failed to write '${path}'",
+                fix_hint: "",
+                is_toolchain: false,
+            }
+        }
+    }
+}
+
+fn write_stamp_atomic(target_path: str, content: str) needs { ba_bridge.Bridge, std.sys.Fs } {
+    let seed = std.sys.Fs.temp_seed("stamp")
+    let tmp_path = "${target_path}.tmp."
+    std.text.push_i64(mut tmp_path, seed.0.to_i64())
+    tmp_path.push(".")
+    std.text.push_u64(mut tmp_path, rt_monotonic_ns())
+    let ok: bool = try {
+        std.sys.Fs.write(tmp_path, std.bytes.of_str(content))?
+        std.sys.Fs.rename(tmp_path, target_path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !ok {
+        let _: bool = try { std.sys.Fs.remove(tmp_path)?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+fn write_stamp_atomic_locked(cache_dir: str, target_path: str, content: str)
+    needs { ba_bridge.Bridge, std.sys.Fs }
+{
+    let lock_path = std.path.join(cache_dir, DIRECT_LOCK_NAME)
+    let lock_handle = rt_file_lock_acquire(std.bytes.of_str(lock_path))
+    if lock_handle < 0 {
+        return
+    }
+    write_stamp_atomic(target_path, content)
+    rt_file_lock_release(lock_handle)
+}
+
+fn mkdir_all_checked(path: str) needs { std.sys.Fs } fails { CompileFailure } {
+    try {
+        std.sys.Fs.make_dir_all(path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            fail CompileFailure {
+                message: "failed to create directory '${path}'",
+                fix_hint: "",
+                is_toolchain: false,
+            }
+        }
+    }
+}
+
+fn canonicalize_or(path: str) -> str needs { ba_bridge.Bridge } {
+    if rt_canonicalize(std.bytes.of_str(path)) == 0 {
+        let c = ba_bridge.take_out_str()
+        if !c.is_empty() {
+            return c
+        }
+    }
+    path.clone()
+}
+
+fn is_exec_file(path: str) -> bool needs { ba_bridge.Bridge } {
+    rt_is_executable(std.bytes.of_str(path)) > 0
+}
+
+fn file_stamp_of(path: str) -> str needs { ba_bridge.Bridge, std.sys.Fs } {
+    if rt_file_stamp(std.bytes.of_str(path)) == 0 {
+        let s = ba_bridge.take_out_str()
+        if !s.is_empty() {
+            return s
+        }
+    }
+    try {
+        let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+        let out = ""
+        std.text.push_u64(mut out, st.len)
+        out.push("|")
+        std.text.push_i64(mut out, st.modified.ns)
+        out
+    } catch {
+        std.sys.IoError { .. } => "0|0"
+    }
+}
+
+fn blake3_hex_of(data: [u8]) -> str needs { ba_bridge.Bridge } fails { CompileFailure } {
+    if rt_blake3_hex(data) != 0 {
+        let err = ba_bridge.take_err_str()
+        fail CompileFailure {
+            message: "blake3_hex failed: ${err}",
+            fix_hint: "",
+            is_toolchain: false,
+        }
+    }
+    ba_bridge.take_out_str()
+}
+
+fn parent_dir_opt(path: str) -> Option<str> {
+    try {
+        let p = std.path.parent(path)?
+        if p.is_empty() { Option.None } else { Option.Some(move p) }
+    } catch {
+        std.NotFound { .. } => Option.None
+    }
+}
+
+fn env_nonempty(name: str) -> Option<str> needs { std.sys.Env } {
+    let v = std.sys.Env.var(name)
+    match v {
+        .Some(s) => {
+            if s.is_empty() { Option.None } else { Option.Some(move s) }
+        }
+        .None => Option.None
+    }
+}
+
+fn blood_version_fix_hint() -> str needs { ba_bridge.Bridge, std.sys.Env } {
+    let default_dir = "~/.local/share/blood-${EXPECTED_BLOOD_VERSION}"
+    if env_nonempty("HOME") is .Some(home) {
+        let local_dir = std.path.join(home, ".local/share/blood-${EXPECTED_BLOOD_VERSION}")
+        let local_bin = std.path.join(local_dir, "blood")
+        if is_exec_file(local_bin) {
+            return "Expected blood ${EXPECTED_BLOOD_VERSION}. Found a matching binary at '${local_bin}': set BLOOD='${local_bin}' (or BA_BLOOD_BIN='${local_bin}'), or prepend '${local_dir}' to PATH."
+        }
+    }
+    "Expected blood ${EXPECTED_BLOOD_VERSION}. Set BLOOD=/path/to/blood (or BA_BLOOD_BIN=/path/to/blood), or prepend ${default_dir} to PATH."
+}
+
+pub fn discover_blood() -> str needs { ba_bridge.Bridge, std.sys.Env } fails { CompileFailure } {
+    let env_keys = Vec.new<str>()
+    env_keys.push("BAKU_BLOOD")
+    env_keys.push("BLOOD")
+    env_keys.push("BA_BLOOD_BIN")
+    for key in env_keys {
+        if env_nonempty(key) is .Some(explicit) {
+            if is_exec_file(explicit) {
+                return canonicalize_or(explicit)
+            }
+            fail CompileFailure {
+                message: "${key} points to '${explicit}', which is not an executable Blood ${EXPECTED_BLOOD_VERSION} binary",
+                fix_hint: blood_version_fix_hint(),
+                is_toolchain: true,
+            }
+        }
+    }
+
+    if rt_current_exe() == 0 {
+        let cur = canonicalize_or(ba_bridge.take_out_str())
+        if parent_dir_opt(cur) is .Some(dir) {
+            let cand = std.path.join(dir, "blood")
+            if is_exec_file(cand) {
+                return canonicalize_or(cand)
+            }
+        }
+    }
+
+    if env_nonempty("HOME") is .Some(home) {
+        let pinned = std.path.join(home, ".local/share/blood-${EXPECTED_BLOOD_VERSION}/blood")
+        if is_exec_file(pinned) {
+            return canonicalize_or(pinned)
+        }
+    }
+
+    if env_nonempty("PATH") is .Some(path_var) {
+        let dirs = path_var.split(":")
+        for dir in dirs {
+            if dir.is_empty() {
+                continue
+            }
+            let cand = std.path.join(dir, "blood")
+            if is_exec_file(cand) {
+                return canonicalize_or(cand)
+            }
+        }
+    }
+
+    if env_nonempty("HOME") is .Some(home) {
+        let cand = std.path.join(home, ".local/bin/blood")
+        if is_exec_file(cand) {
+            return canonicalize_or(cand)
+        }
+    }
+
+    fail CompileFailure {
+        message: "Blood ${EXPECTED_BLOOD_VERSION} compiler not found (searched $$BAKU_BLOOD, $$BLOOD, $$BA_BLOOD_BIN, $$PATH, and ~/.local/bin/blood)",
+        fix_hint: blood_version_fix_hint(),
+        is_toolchain: true,
+    }
+}
+
+pub fn discover_libba_ffi(dll_ext: str) -> (str, str)
+    needs { ba_bridge.Bridge, std.sys.Fs, std.sys.Env }
+    fails { CompileFailure }
+{
+    let lib_name = "libba_ffi.${dll_ext}"
+    if env_nonempty("BAKU_LIB_DIR") is .Some(explicit) {
+        let cand = std.path.join(explicit, lib_name)
+        if is_file_path(cand) {
+            let dir_c = canonicalize_or(explicit)
+            let lib_c = canonicalize_or(cand)
+            return (dir_c, lib_c)
+        }
+        fail CompileFailure {
+            message: "BAKU_LIB_DIR points to '${explicit}', which does not contain '${lib_name}'",
+            fix_hint: "Set BAKU_LIB_DIR to the directory containing ${lib_name}.",
+            is_toolchain: true,
+        }
+    }
+
+    let cands = Vec.new<str>()
+    if rt_current_exe() == 0 {
+        let cur = canonicalize_or(ba_bridge.take_out_str())
+        if parent_dir_opt(cur) is .Some(exe_dir) {
+            if parent_dir_opt(exe_dir) is .Some(prefix) {
+                cands.push(std.path.join(prefix, "lib"))
+            }
+            cands.push(std.path.join(exe_dir, "lib"))
+            cands.push(exe_dir)
+        }
+    }
+
+    for dir in cands {
+        let cand = std.path.join(dir, lib_name)
+        if is_file_path(cand) {
+            let dir_c = canonicalize_or(dir)
+            let lib_c = canonicalize_or(cand)
+            return (dir_c, lib_c)
+        }
+    }
+
+    fail CompileFailure {
+        message: "cannot locate '${lib_name}' for direct Blood linking (searched $$BAKU_LIB_DIR, <exe>/../lib, <exe>/lib, and <exe>)",
+        fix_hint: "Set BAKU_LIB_DIR to the directory containing ${lib_name}.",
+        is_toolchain: true,
+    }
+}
+
+fn verify_blood_version(blood_bin: str) needs { ba_bridge.Bridge, std.sys.Env } fails { CompileFailure } {
+    let argv = Vec.new<str>()
+    argv.push(blood_bin.clone())
+    argv.push("--version")
+    let argv_bsl = ba_bridge.encode_bsl(argv)
+    let empty_env = ba_bridge.encode_bsl(Vec.new<str>())
+    let rc = rt_run_process(argv_bsl, std.bytes.of_str(""), empty_env)
+    let out_str = ba_bridge.take_out_str()
+    let err_str = ba_bridge.take_err_str()
+    if rc < 0 {
+        fail CompileFailure {
+            message: "failed to execute '${blood_bin} --version': ${err_str}",
+            fix_hint: blood_version_fix_hint(),
+            is_toolchain: true,
+        }
+    }
+    if rc != 0 {
+        let rc_s = ""
+        std.text.push_i64(mut rc_s, rc.to_i64())
+        fail CompileFailure {
+            message: "'${blood_bin} --version' exited with status ${rc_s}",
+            fix_hint: blood_version_fix_hint(),
+            is_toolchain: true,
+        }
+    }
+    let expected_prefix = "blood ${EXPECTED_BLOOD_VERSION}"
+    let trimmed_out = trim_start_ascii(out_str)
+    if !trimmed_out.starts_with(expected_prefix) {
+        let got = out_str.trim()
+        let got_disp = if got.is_empty() { err_str.trim() } else { got }
+        fail CompileFailure {
+            message: "incompatible Blood compiler at '${blood_bin}': expected blood ${EXPECTED_BLOOD_VERSION}, got '${got_disp}'",
+            fix_hint: blood_version_fix_hint(),
+            is_toolchain: true,
+        }
+    }
+}
+
+fn load_sdk_files() -> Vec<SdkFile> needs { ba_bridge.Bridge } fails { CompileFailure } {
+    if rt_sdk_files_pack() != 0 {
+        let err = ba_bridge.take_err_str()
+        fail CompileFailure {
+            message: "failed to load embedded Blood SDK files from libba_ffi: ${err}",
+            fix_hint: "",
+            is_toolchain: false,
+        }
+    }
+    let raw = ba_bridge.take_out_bytes()
+    let items = ba_bridge.decode_bsl(raw)
+    let out = Vec.new<SdkFile>()
+    let i: u64 = 0
+    while i + 1 < items.len() {
+        let name = items[i].clone()
+        let content = items[i + 1].clone()
+        i = i + 2
+        // Direct mode never stages hotload.blood, hotload_shim.c, or baku.h.
+        if name == "hotload.blood" || name == "hotload_shim.c" || name == "baku.h" {
+            continue
+        }
+        if !name.ends_with(".blood") || name == "package.blood" || name == "workspace.blood" {
+            continue
+        }
+        out.push(SdkFile { name: move name, content: move content })
+    }
+    out
+}
+
+fn load_ext_packages() -> Vec<ExtPkg> needs { ba_bridge.Bridge } {
+    let out = Vec.new<ExtPkg>()
+    if rt_discover_blood_exts() != 0 {
+        return out
+    }
+    let raw = ba_bridge.take_out_bytes()
+    let items = ba_bridge.decode_bsl(raw)
+    let i: u64 = 0
+    while i + 1 < items.len() {
+        let name = items[i].clone()
+        let dir = items[i + 1].clone()
+        i = i + 2
+        if !name.is_empty() && !dir.is_empty() {
+            out.push(ExtPkg { name: move name, dir: move dir })
+        }
+    }
+    out.sort_by { (a: ExtPkg, b: ExtPkg) -> std.Ordering => a.name.cmp(b.name) }
+    // Deduplicate by package name.
+    let dedup = Vec.new<ExtPkg>()
+    for pkg in move out {
+        if dedup.len() > 0 && dedup[dedup.len() - 1].name == pkg.name {
+            continue
+        }
+        dedup.push(move pkg)
+    }
+    dedup
+}
+
+fn sorted_dir_names(dir: str) -> Vec<str> needs { std.sys.Fs } fails { CompileFailure } {
+    let entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => {
+            fail CompileFailure {
+                message: "failed to read directory '${dir}'",
+                fix_hint: "",
+                is_toolchain: false,
+            }
+        }
+    }
+    let names = Vec.with_capacity<str>(entries.len())
+    for e in entries {
+        if e.name.starts_with(".") {
+            continue
+        }
+        names.push(e.name.clone())
+    }
+    names.sort()
+    names
+}
+
+pub fn join_pkg_rel(rel_prefix: str, name: str) -> str {
+    if rel_prefix.is_empty() {
+        name.clone()
+    } else {
+        "${rel_prefix}/${name}"
+    }
+}
+
+pub fn push_pkg_file_hash_entry(mut buf: std.bytes.Bytes, rel_path: str, bytes: [u8]) {
+    buf.push_str(rel_path)
+    buf.push_byte(0)
+    buf.push_u64_le(bytes.len())
+    buf.push_bytes(bytes)
+    buf.push_byte(0)
+}
+
+pub fn hash_blood_pkg_dir(src: str, rel_prefix: str, mut buf: std.bytes.Bytes) needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(src)? } catch { std.sys.IoError { .. } => { return } }
+    let names = Vec.with_capacity<str>(entries.len())
+    for e in entries {
+        if !e.name.starts_with(".") {
+            names.push(e.name.clone())
+        }
+    }
+    names.sort()
+    for name in names {
+        let path = std.path.join(src, name)
+        let rel = join_pkg_rel(rel_prefix, name)
+        if is_dir_path(path) {
+            hash_blood_pkg_dir(path, rel, mut buf)
+        } else if is_file_path(path) {
+            let ok = try {
+                let bytes = std.sys.Fs.read(path)?
+                push_pkg_file_hash_entry(mut buf, rel, bytes)
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            let _ = ok
+        }
+    }
+}
+
+fn copy_blood_pkg_files(src: str, dst: str) needs { std.sys.Fs } fails { CompileFailure } {
+    mkdir_all_checked(dst)?
+    let names = sorted_dir_names(src)?
+    for name in names {
+        let sp = std.path.join(src, name)
+        let dp = std.path.join(dst, name)
+        if is_dir_path(sp) {
+            copy_blood_pkg_files(sp, dp)?
+        } else if is_file_path(sp) {
+            try {
+                let bytes = std.sys.Fs.read(sp)?
+                std.sys.Fs.write(dp, bytes)?
+            } catch {
+                std.sys.IoError { .. } => {
+                    fail CompileFailure {
+                        message: "failed to copy extension file '${sp}' to '${dp}'",
+                        fix_hint: "",
+                        is_toolchain: false,
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn ensure_direct_workspace_staged(
+    ws_dir: str,
+    combined_sdk_hex: str,
+    sdk_files: Vec<SdkFile>,
+    ext_pkgs: Vec<ExtPkg>,
+    baku_manifest: str,
+    ws_manifest: str,
+    script_manifest: str,
+) needs { std.sys.Fs } fails { CompileFailure } {
+    let stamp_file = std.path.join(ws_dir, ".sdk-hash")
+    let baku_pkg = std.path.join(ws_dir, "baku/package.blood")
+    let script_pkg = std.path.join(ws_dir, "ba_script/package.blood")
+    if read_text_opt(stamp_file) is .Some(cur) {
+        if cur == combined_sdk_hex && is_file_path(baku_pkg) && is_file_path(script_pkg) {
+            return
+        }
+    }
+
+    let baku_dir = std.path.join(ws_dir, "baku")
+    let script_dir = std.path.join(ws_dir, "ba_script")
+    mkdir_all_checked(baku_dir)?
+    mkdir_all_checked(script_dir)?
+
+    for pkg in ext_pkgs {
+        let dst = std.path.join(ws_dir, pkg.name)
+        if bc_path_exists(dst) {
+            let _: bool = try { std.sys.Fs.remove_tree(dst)?; true } catch { std.sys.IoError { .. } => false }
+        }
+        copy_blood_pkg_files(pkg.dir, dst)?
+    }
+
+    write_text_checked(std.path.join(ws_dir, "workspace.blood"), ws_manifest)?
+    write_text_checked(baku_pkg, baku_manifest)?
+    for f in sdk_files {
+        write_text_checked(std.path.join(baku_dir, f.name), f.content)?
+    }
+    write_text_checked(script_pkg, script_manifest)?
+    write_text_checked(stamp_file, combined_sdk_hex)?
+}
+
+fn clean_script_dir(script_dir: str) needs { std.sys.Fs } fails { CompileFailure } {
+    if !is_dir_path(script_dir) {
+        return
+    }
+    let entries = try {
+        std.sys.Fs.list(script_dir)?
+    } catch {
+        std.sys.IoError { .. } => {
+            fail CompileFailure {
+                message: "failed to list '${script_dir}'",
+                fix_hint: "",
+                is_toolchain: false,
+            }
+        }
+    }
+    for e in entries {
+        if e.name == "package.blood" {
+            continue
+        }
+        let p = std.path.join(script_dir, e.name)
+        if is_dir_path(p) {
+            let _: bool = try { std.sys.Fs.remove_tree(p)?; true } catch { std.sys.IoError { .. } => false }
+        } else {
+            let _: bool = try { std.sys.Fs.remove(p)?; true } catch { std.sys.IoError { .. } => false }
+        }
+    }
+}
+
+fn walk_blood_files(dir: str, rel_prefix: str, mut out: Vec<(str, str)>)
+    needs { std.sys.Fs }
+    fails { CompileFailure }
+{
+    let names = sorted_dir_names(dir)?
+    for name in names {
+        let path = std.path.join(dir, name)
+        let rel = if rel_prefix.is_empty() { name.clone() } else { "${rel_prefix}/${name}" }
+        if is_dir_path(path) {
+            walk_blood_files(path, rel, mut out)?
+        } else if is_file_path(path)
+            && name.ends_with(".blood")
+            && name != "package.blood"
+            && name != "workspace.blood"
+        {
+            out.push((move rel, move path))
+        }
+    }
+}
+
+/// Collect sibling/nested `.blood` module files belonging to `entry_path`'s
+/// local directory. When `entry_dir` contains `package.blood` or `is_dir_entry`
+/// is true, every `.blood` file is included; otherwise siblings declaring their
+/// own `pub fn run(` are skipped so folders of standalone scripts never collide.
+pub fn collect_local_modules(entry_path: str, is_dir_entry: bool) -> Vec<LocalModule>
+    needs { ba_bridge.Bridge, std.sys.Fs }
+    fails { CompileFailure }
+{
+    let canonical_entry = canonicalize_or(entry_path)
+    let .Some(dir) = parent_dir_opt(canonical_entry) else {
+        return Vec.new<LocalModule>()
+    }
+    let is_package = is_dir_entry || is_file_path(std.path.join(dir, "package.blood"))
+    let files = Vec.new<(str, str)>()
+    walk_blood_files(dir, "", mut files)?
+    let modules = Vec.new<LocalModule>()
+    for pair in files {
+        let rel = pair.0.clone()
+        let path = pair.1.clone()
+        let canon = canonicalize_or(path)
+        if canon == canonical_entry {
+            continue
+        }
+        let text = try {
+            std.sys.Fs.read_text(path)?
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => {
+                fail CompileFailure {
+                    message: "reading local Blood module '${path}' failed",
+                    fix_hint: "",
+                    is_toolchain: false,
+                }
+            }
+        }
+        if !is_package && has_pub_fn_run(text) {
+            continue
+        }
+        modules.push(LocalModule { rel: move rel, content: move text })
+    }
+    modules.sort_by { (a: LocalModule, b: LocalModule) -> std.Ordering => a.rel.cmp(b.rel) }
+    modules
+}
+
+fn compile_under_lock(
+    t0: u64,
+    cache_dir: str,
+    artifact_path: str,
+    artifact_hash: str,
+    dll_ext: str,
+    blood_bin: str,
+    lib_dir: str,
+    combined_sdk_hex: str,
+    sdk_files: Vec<SdkFile>,
+    ext_pkgs: Vec<ExtPkg>,
+    baku_manifest: str,
+    ws_manifest: str,
+    script_manifest: str,
+    prepared_source: str,
+    entry_source: str,
+    prepared_modules: Vec<LocalModule>,
+    display_name: str,
+) -> CompiledBlood
+    needs { ba_bridge.Bridge, std.sys.Fs, std.sys.Env }
+    fails { CompileFailure }
+{
+    // Re-check after acquiring the lock in case a concurrent invocation just built it.
+    if is_file_path(artifact_path) {
+        let elapsed = rt_monotonic_ns() - t0
+        return CompiledBlood {
+            plugin_path: artifact_path.clone(),
+            artifact_hash: artifact_hash.clone(),
+            compile_ms_str: format_ms_from_ns(elapsed),
+            cache_hit: true,
+        }
+    }
+
+    let ws_dir = std.path.join(cache_dir, DIRECT_WS_SUBDIR)
+    ensure_direct_workspace_staged(
+        ws_dir,
+        combined_sdk_hex,
+        sdk_files,
+        ext_pkgs,
+        baku_manifest,
+        ws_manifest,
+        script_manifest,
+    )?
+
+    let script_dir = std.path.join(ws_dir, "ba_script")
+    clean_script_dir(script_dir)?
+    write_text_checked(std.path.join(script_dir, "user_script.blood"), prepared_source)?
+    write_text_checked(std.path.join(script_dir, "__ba_entry.blood"), entry_source)?
+    for m in prepared_modules {
+        let safe_rel = if m.rel == "user_script.blood" || m.rel == "__ba_entry.blood" {
+            "__mod_${m.rel}"
+        } else {
+            m.rel.clone()
+        }
+        let dst = std.path.join(script_dir, safe_rel)
+        if parent_dir_opt(dst) is .Some(parent) {
+            mkdir_all_checked(parent)?
+        }
+        write_text_checked(dst, m.content)?
+    }
+
+    let seed = std.sys.Fs.temp_seed("blood-direct")
+    let tmp_name = ".tmp-blood-direct-"
+    std.text.push_i64(mut tmp_name, seed.0.to_i64())
+    tmp_name.push("-")
+    std.text.push_u64(mut tmp_name, seed.1)
+    tmp_name.push("-")
+    std.text.push_u64(mut tmp_name, rt_monotonic_ns())
+    let tmp_dir = std.path.join(cache_dir, tmp_name)
+    mkdir_all_checked(tmp_dir)?
+    let tmp_so = std.path.join(tmp_dir, "plugin.${dll_ext}")
+    let tmp_hdr = std.path.join(tmp_dir, "plugin.h")
+
+    let argv = Vec.new<str>()
+    argv.push(blood_bin.clone())
+    argv.push("--no-color")
+    argv.push("build")
+    argv.push("ba_script")
+    argv.push("--dev")
+    argv.push("--emit")
+    argv.push("cdylib")
+    argv.push("--emit-header")
+    argv.push(tmp_hdr)
+    argv.push("-o")
+    argv.push(tmp_so.clone())
+
+    let lib_path_val = match env_nonempty("LIBRARY_PATH") {
+        .Some(existing) => "${lib_dir}:${existing}",
+        .None => lib_dir.clone(),
+    }
+    let env_kv = Vec.new<str>()
+    ba_bridge.push_kv(mut env_kv, "LIBRARY_PATH", lib_path_val)
+
+    let rc = rt_run_process(
+        ba_bridge.encode_bsl(argv),
+        std.bytes.of_str(ws_dir),
+        ba_bridge.encode_bsl(env_kv),
+    )
+    let out_str = ba_bridge.take_out_str()
+    let err_str = ba_bridge.take_err_str()
+
+    if rc != 0 || !is_file_path(tmp_so) {
+        let _: bool = try { std.sys.Fs.remove_tree(tmp_dir)?; true } catch { std.sys.IoError { .. } => false }
+        let combined = ""
+        let ot = out_str.trim()
+        let et = err_str.trim()
+        if !ot.is_empty() {
+            combined.push(ot)
+        }
+        if !et.is_empty() {
+            if !combined.is_empty() {
+                combined.push("\n")
+            }
+            combined.push(et)
+        }
+        if combined.is_empty() {
+            combined.push("blood build exited with status ")
+            std.text.push_i64(mut combined, rc.to_i64())
+        }
+        let cleaned = clean_diagnostics(combined, ws_dir, display_name)
+        fail CompileFailure {
+            message: cleaned,
+            fix_hint: "",
+            is_toolchain: false,
+        }
+    }
+
+    // Atomically publish `<blake3>.<ext>` inside `<runtime>/blood-cache/`.
+    let renamed = try {
+        std.sys.Fs.rename(tmp_so, artifact_path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let _: bool = try { std.sys.Fs.remove_tree(tmp_dir)?; true } catch { std.sys.IoError { .. } => false }
+    if !renamed {
+        fail CompileFailure {
+            message: "failed to publish compiled plugin to '${artifact_path}'",
+            fix_hint: "",
+            is_toolchain: false,
+        }
+    }
+
+    let elapsed = rt_monotonic_ns() - t0
+    CompiledBlood {
+        plugin_path: artifact_path.clone(),
+        artifact_hash: artifact_hash.clone(),
+        compile_ms_str: format_ms_from_ns(elapsed),
+        cache_hit: false,
+    }
+}
+
+pub fn compile_or_cached_direct(
+    runtime_root: str,
+    source: str,
+    display_name: str,
+    modules: Vec<LocalModule>,
+) -> CompiledBlood
+    needs { ba_bridge.Bridge, std.sys.Fs, std.sys.Env }
+    fails { CompileFailure }
+{
+    let t0 = rt_monotonic_ns()
+    let blood_bin = discover_blood()?
+    let blood_stamp = file_stamp_of(blood_bin)
+
+    let cache_dir = std.path.join(runtime_root, BLOOD_CACHE_SUBDIR)
+    mkdir_all_checked(cache_dir)?
+
+    // Fail fast on a mismatched Blood binary; cache the verified stamp so warm
+    // cache hits spawn zero subprocesses.
+    let ver_stamp_path = std.path.join(cache_dir, ".verified-blood")
+    let expected_stamp = "${blood_bin}|${blood_stamp}|${EXPECTED_BLOOD_VERSION}"
+    let stamp_ok = match read_text_opt(ver_stamp_path) {
+        .Some(cur) => cur == expected_stamp,
+        .None => false,
+    }
+    if !stamp_ok {
+        verify_blood_version(blood_bin)?
+        write_stamp_atomic_locked(cache_dir, ver_stamp_path, expected_stamp)
+    }
+
+    let os_arch = if rt_os_arch() == 0 {
+        decode_os_arch_bsl(ba_bridge.take_out_bytes())
+    } else {
+        "linux-unknown"
+    }
+    let dll_ext = dll_ext_for_os_arch(os_arch)
+    let lib_info = discover_libba_ffi(dll_ext)?
+    let lib_dir = lib_info.0
+    let lib_path = lib_info.1
+    let lib_stamp = file_stamp_of(lib_path)
+    let abi_tag = rt_direct_abi_tag()
+
+    let ext_pkgs = load_ext_packages()
+    let baku_manifest = direct_baku_package_manifest()
+    let empty_exts = Vec.new<ExtPkg>()
+    let base_ws_manifest = direct_workspace_manifest(empty_exts)
+    let base_script_manifest = direct_script_package_manifest(empty_exts)
+    let ws_manifest = if ext_pkgs.is_empty() {
+        base_ws_manifest.clone()
+    } else {
+        direct_workspace_manifest(ext_pkgs)
+    }
+    let script_manifest = if ext_pkgs.is_empty() {
+        base_script_manifest.clone()
+    } else {
+        direct_script_package_manifest(ext_pkgs)
+    }
+
+    // Cache the embedded SDK BLAKE3 digest keyed by domain, os_arch, libba_ffi
+    // path/stamp, abi_tag, and base manifests so warm artifact cache hits avoid
+    // copying and decoding all SDK .blood files over FFI while never going stale.
+    let sdk_key_input = build_sdk_cache_key_input(
+        DIRECT_SDK_DOMAIN,
+        os_arch,
+        lib_path,
+        lib_stamp,
+        abi_tag,
+        baku_manifest,
+        base_ws_manifest,
+        base_script_manifest,
+    )
+    let sdk_key_hex = blake3_hex_of(sdk_key_input)?
+    let sdk_hash_path = std.path.join(cache_dir, ".sdk-direct-hash")
+    let sdk_hash_prefix = "${sdk_key_hex}\n"
+    let cached_base_sdk = try {
+        let raw = std.sys.Fs.read_text(sdk_hash_path)?
+        if raw.starts_with(sdk_hash_prefix) && raw.len() == sdk_hash_prefix.len() + 64 {
+            raw[sdk_hash_prefix.len()..raw.len()].clone()
+        } else {
+            ""
+        }
+    } catch {
+        std.sys.IoError { .. } => ""
+        std.Malformed { .. } => ""
+    }
+    let loaded_sdk = Vec.new<SdkFile>()
+    let has_loaded_sdk = false
+    let base_sdk_hex = if !cached_base_sdk.is_empty() {
+        cached_base_sdk
+    } else {
+        loaded_sdk = load_sdk_files()?
+        has_loaded_sdk = true
+        let base_buf = std.bytes.Bytes.new()
+        base_buf.push_str(DIRECT_SDK_DOMAIN)
+        base_buf.push_byte(0)
+        base_buf.push_str(os_arch)
+        base_buf.push_byte(0)
+        base_buf.push_u64_le(abi_tag)
+        base_buf.push_byte(0)
+        base_buf.push_str(baku_manifest)
+        base_buf.push_byte(0)
+        base_buf.push_str(base_ws_manifest)
+        base_buf.push_byte(0)
+        base_buf.push_str(base_script_manifest)
+        base_buf.push_byte(0)
+        for f in loaded_sdk {
+            base_buf.push_str(f.name)
+            base_buf.push_byte(0)
+            base_buf.push_str(f.content)
+            base_buf.push_byte(0)
+        }
+        let hex = blake3_hex_of(base_buf.view_of())?
+        let stamp_body = "${sdk_hash_prefix}${hex}"
+        write_stamp_atomic_locked(cache_dir, sdk_hash_path, stamp_body)
+        hex
+    }
+
+    let combined_sdk_hex = if ext_pkgs.is_empty() {
+        base_sdk_hex
+    } else {
+        let sdk_buf = std.bytes.Bytes.new()
+        sdk_buf.push_str(base_sdk_hex)
+        sdk_buf.push_byte(0)
+        sdk_buf.push_str(ws_manifest)
+        sdk_buf.push_str(script_manifest)
+        for pkg in ext_pkgs {
+            sdk_buf.push_byte(0)
+            sdk_buf.push_str("ext:")
+            sdk_buf.push_str(pkg.name)
+            sdk_buf.push_byte(0)
+            hash_blood_pkg_dir(pkg.dir, "", mut sdk_buf)
+        }
+        blake3_hex_of(sdk_buf.view_of())?
+    }
+
+    let ext_pkg_names = Vec.with_capacity<str>(ext_pkgs.len())
+    for pkg in ext_pkgs {
+        ext_pkg_names.push(pkg.name.clone())
+    }
+    let local_mod_names = Vec.with_capacity<str>(modules.len())
+    for m in modules {
+        local_mod_names.push(file_stem_of(m.rel))
+    }
+
+    let prep = prepare_user_source_with_exts(source, ext_pkg_names)
+    let ns = prep.ns
+    let prepared_source = if local_mod_names.is_empty() {
+        prep.source
+    } else {
+        prepare_module_source(prep.source, ns, ext_pkg_names, local_mod_names)
+    }
+    let prepared_modules = Vec.with_capacity<LocalModule>(modules.len())
+    for m in modules {
+        let pm = prepare_module_source(m.content, ns, ext_pkg_names, local_mod_names)
+        prepared_modules.push(LocalModule { rel: m.rel.clone(), content: move pm })
+    }
+    let entry_source = generate_direct_entry(ns, abi_tag)
+
+    let hash_input = build_direct_artifact_hash_input(
+        os_arch,
+        combined_sdk_hex,
+        blood_stamp,
+        lib_stamp,
+        abi_tag,
+        prepared_source,
+        entry_source,
+        prepared_modules,
+    )
+    let artifact_hash = blake3_hex_of(hash_input)?
+    let artifact_path = std.path.join(cache_dir, "${artifact_hash}.${dll_ext}")
+
+    if is_file_path(artifact_path) {
+        let elapsed = rt_monotonic_ns() - t0
+        return CompiledBlood {
+            plugin_path: artifact_path,
+            artifact_hash: artifact_hash,
+            compile_ms_str: format_ms_from_ns(elapsed),
+            cache_hit: true,
+        }
+    }
+
+    let lock_path = std.path.join(cache_dir, DIRECT_LOCK_NAME)
+    let lock_handle = rt_file_lock_acquire(std.bytes.of_str(lock_path))
+    if lock_handle < 0 {
+        let err = ba_bridge.take_err_str()
+        fail CompileFailure {
+            message: "failed to acquire compiler lock '${lock_path}': ${err}",
+            fix_hint: "",
+            is_toolchain: false,
+        }
+    }
+
+    let res: Result<CompiledBlood, CompileFailure> = try {
+        let sdk_files = if has_loaded_sdk { loaded_sdk } else { load_sdk_files()? }
+        let compiled = compile_under_lock(
+            t0,
+            cache_dir,
+            artifact_path,
+            artifact_hash,
+            dll_ext,
+            blood_bin,
+            lib_dir,
+            combined_sdk_hex,
+            sdk_files,
+            ext_pkgs,
+            baku_manifest,
+            ws_manifest,
+            script_manifest,
+            prepared_source,
+            entry_source,
+            prepared_modules,
+            display_name,
+        )?
+        Result.Ok(move compiled)
+    } catch {
+        CompileFailure { message, fix_hint, is_toolchain } => {
+            Result.Err(CompileFailure { message, fix_hint, is_toolchain })
+        }
+    }
+    rt_file_lock_release(lock_handle)
+    match res {
+        .Ok(c) => c,
+        .Err(e) => fail e,
+    }
+}

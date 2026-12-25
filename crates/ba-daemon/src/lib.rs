@@ -60,6 +60,7 @@
 //! cross-thread surface.
 
 mod actor;
+pub mod engine_ops;
 #[cfg(feature = "farm")]
 pub mod farm;
 mod jobs;
@@ -124,7 +125,7 @@ impl Default for ServerOptions {
 
 /// A runtime-folder operation that failed - the folder isn't writable, as in a sandbox - with the
 /// way out.
-fn runtime_dir_error(op: &str, path: &Path, error: impl std::fmt::Display) -> String {
+pub(crate) fn runtime_dir_error(op: &str, path: &Path, error: impl std::fmt::Display) -> String {
     format!(
         "cannot {op} {}: {error}. {}",
         path.display(),
@@ -743,11 +744,17 @@ pub fn serve_with_gpu_mode(
     })
 }
 
-fn daemon_diag_path(runtime_root: &Path, session_id: &str) -> PathBuf {
+pub(crate) fn daemon_diag_path(runtime_root: &Path, session_id: &str) -> PathBuf {
     ba_supervisor::logs_dir(runtime_root).join(format!("{session_id}.diag.json"))
 }
 
-fn write_daemon_diag(path: &Path, pid: u32, last_rss: u64, peak_rss: u64, clean_exit: bool) {
+pub(crate) fn write_daemon_diag(
+    path: &Path,
+    pid: u32,
+    last_rss: u64,
+    peak_rss: u64,
+    clean_exit: bool,
+) {
     if let Some(parent) = path.parent()
         && std::fs::create_dir_all(parent).is_err()
     {

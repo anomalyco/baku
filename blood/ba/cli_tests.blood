@@ -1,0 +1,437 @@
+namespace ba_cli
+
+fn ct_parse(argv: Vec<str>) -> Result<Parsed, ParseError> {
+    parse_args_with_env(argv, false, false, "/home/tester", "/work/proj")
+}
+
+fn ct_kv_find(items: Vec<str>, key: str) -> Option<str> {
+    let i: u64 = 0
+    while i + 1 < items.len() {
+        if items[i] == key {
+            return .Some(items[i + 1].clone())
+        }
+        i = i + 2
+    }
+    .None
+}
+
+fn ct_kv_all(items: Vec<str>, key: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    while i + 1 < items.len() {
+        if items[i] == key {
+            out.push(items[i + 1].clone())
+        }
+        i = i + 2
+    }
+    out
+}
+
+test "parse_args: empty argv, --help, -h, --version, -V, version" {
+    let .Ok(p0) = ct_parse([]) else { assert false; return }
+    assert p0.invocation is .Help
+
+    let .Ok(p1) = ct_parse(["--help"]) else { assert false; return }
+    assert p1.invocation is .Help
+
+    let .Ok(p2) = ct_parse(["-h"]) else { assert false; return }
+    assert p2.invocation is .Help
+
+    let .Ok(p3) = ct_parse(["--version"]) else { assert false; return }
+    assert p3.invocation is .Version
+
+    let .Ok(p4) = ct_parse(["-V"]) else { assert false; return }
+    assert p4.invocation is .Version
+
+    let .Ok(p5) = ct_parse(["version"]) else { assert false; return }
+    assert p5.invocation is .Version
+}
+
+test "parse_args: global flags with space and = forms, interspersed" {
+    let .Ok(p) = ct_parse([
+        "--session", "hero",
+        "--runtime-dir=~/rt",
+        "--socket", "/tmp/x.sock",
+        "--token=secret",
+        "--pretty",
+        "--no-start",
+        "--request-key", "open-1",
+        "--idle-shutdown=120",
+        "--no-default-extensions",
+        "--disable-extension", "foo.bar",
+        "--disable-extension=baz_1",
+        "--disable-extension", "foo.bar",
+        "session.ping",
+        "--daemon",
+    ]) else { assert false; return }
+
+    assert p.globals.has_session
+    assert p.globals.session == "hero"
+    assert p.globals.runtime_dir == "/home/tester/rt"
+    assert p.globals.socket == "/tmp/x.sock"
+    assert p.globals.token == "secret"
+    assert p.globals.pretty
+    assert p.globals.no_start
+    assert p.globals.daemon
+    assert !p.globals.native
+    assert !p.globals.native_strict
+    assert p.globals.request_key == "open-1"
+    assert p.globals.no_default_exts
+    assert p.globals.disable_exts.len() == 2
+    assert p.globals.disable_exts[0] == "foo.bar"
+    assert p.globals.disable_exts[1] == "baz_1"
+    assert extra_kv_get(p.globals, "idle_shutdown_secs") == .Some("120")
+
+    match p.invocation {
+        .Run { cmd, args } => {
+            assert cmd == "session.ping"
+            assert args.is_empty()
+        }
+        _ => assert false
+    }
+}
+
+test "parse_args: --flag=val boolean parsing and -p alias and --legacy-blender" {
+    let .Ok(p) = ct_parse([
+        "-p",
+        "--no-start=yes",
+        "--no-default-extensions=false",
+        "--legacy-blender",
+        "session.info",
+    ]) else { assert false; return }
+    assert p.globals.pretty
+    assert p.globals.no_start
+    assert !p.globals.no_default_exts
+    assert p.globals.daemon
+
+    let .Ok(p2) = ct_parse(["--pretty=off", "--daemon=0", "session.info"]) else {
+        assert false
+        return
+    }
+    assert !p2.globals.pretty
+    assert !p2.globals.daemon
+
+    let .Err(e) = ct_parse(["--pretty=maybe", "session.info"]) else {
+        assert false
+        return
+    }
+    assert e.code == "PARSE_ERROR"
+    assert e.exit_code == 2
+}
+
+test "parse_args: --native, --native-strict, and --daemon conflict (flags and env)" {
+    let .Ok(pn) = ct_parse(["--native", "session.info"]) else { assert false; return }
+    assert pn.globals.native
+    assert !pn.globals.native_strict
+
+    let .Ok(ps) = ct_parse(["--native-strict", "session.info"]) else { assert false; return }
+    assert ps.globals.native
+    assert ps.globals.native_strict
+
+    assert ct_parse(["--daemon", "--native", "session.info"]).is_err()
+    assert ct_parse(["--native-strict", "--daemon", "session.info"]).is_err()
+    assert parse_args_with_env(["session.info"], true, true, "", "").is_err()
+    assert parse_args_with_env(["--daemon", "session.info"], true, false, "", "").is_err()
+}
+
+test "parse_args: conflicts, empty values, invalid request-key, invalid extension id" {
+    assert ct_parse(["--session", "a", "daemon", "stop", "--session", "b"]).is_err()
+    assert ct_parse(["--session", "a", "daemon", "stop", "--session", "a"]).is_ok()
+    assert ct_parse(["--session=", "session.ping"]).is_err()
+    assert ct_parse(["--session"]).is_err()
+    assert ct_parse(["--token", "a", "--token", "b", "session.ping"]).is_err()
+    assert ct_parse(["--token", "", "--token", "b", "session.ping"]).is_err()
+    assert ct_parse(["--idle-shutdown", "-5", "session.ping"]).is_err()
+    assert ct_parse(["--idle-shutdown", "abc", "session.ping"]).is_err()
+    assert ct_parse(["--disable-extension", "BadId", "session.ping"]).is_err()
+    assert ct_parse(["--disable-extension", "a", "session.ping"]).is_err()
+    assert ct_parse(["--disable-extension", "foo..bar", "session.ping"]).is_err()
+    assert ct_parse(["--unknown", "session.ping"]).is_err()
+    assert ct_parse(["--socket", "/tmp/a.sock", "session.shutdown", "--all"]).is_err()
+
+    let .Err(rk) = ct_parse(["--request-key", "has space", "session.reset"]) else {
+        assert false
+        return
+    }
+    assert rk.code == "VALIDATION_ERROR"
+    assert rk.exit_code == 2
+}
+
+test "parse_args: run with -- key=val preserves tokens after -- verbatim" {
+    let .Ok(p) = ct_parse([
+        "--session", "s1",
+        "run", "shot.blood",
+        "--", "key=val", "--session", "not-a-global", "--help",
+    ]) else { assert false; return }
+    assert p.globals.session == "s1"
+    match p.invocation {
+        .RunScript(args) => {
+            assert args.len() == 6
+            assert args[0] == "shot.blood"
+            assert args[1] == "--"
+            assert args[2] == "key=val"
+            assert args[3] == "--session"
+            assert args[4] == "not-a-global"
+            assert args[5] == "--help"
+        }
+        _ => assert false
+    }
+}
+
+test "parse_args: subcommands edit, guide, help, describe, search, commands, daemon, ext, fluid, update, changelog" {
+    let .Ok(pe) = ct_parse(["edit", "status", "--session", "s"]) else { assert false; return }
+    assert pe.globals.session == "s"
+    match pe.invocation {
+        .Run { cmd, args } => {
+            assert cmd == "edit"
+            assert args.len() == 1 && args[0] == "status"
+        }
+        _ => assert false
+    }
+
+    let .Ok(pg0) = ct_parse(["guide"]) else { assert false; return }
+    match pg0.invocation {
+        .Guide(args) => assert args.is_empty()
+        _ => assert false
+    }
+
+    let .Ok(pg1) = ct_parse(["guide", "physics"]) else { assert false; return }
+    match pg1.invocation {
+        .Guide(args) => assert args.len() == 1 && args[0] == "physics"
+        _ => assert false
+    }
+
+    let .Ok(ph) = ct_parse(["help", "render.frame"]) else { assert false; return }
+    match ph.invocation {
+        .Guide(args) => assert args.len() == 1 && args[0] == "render.frame"
+        _ => assert false
+    }
+
+    let .Ok(pd) = ct_parse(["describe", "scene.inspect", "--full"]) else { assert false; return }
+    match pd.invocation {
+        .Describe(args) => assert args.len() == 2 && args[0] == "scene.inspect" && args[1] == "--full"
+        _ => assert false
+    }
+
+    let .Ok(ps) = ct_parse(["search", "camera"]) else { assert false; return }
+    match ps.invocation {
+        .Search(args) => assert args.len() == 1 && args[0] == "camera"
+        _ => assert false
+    }
+
+    let .Ok(pc) = ct_parse(["commands", "--full"]) else { assert false; return }
+    match pc.invocation {
+        .Commands(args) => assert args.len() == 1 && args[0] == "--full"
+        _ => assert false
+    }
+
+    let .Ok(pdm) = ct_parse(["daemon", "start", "--session", "hero"]) else { assert false; return }
+    assert pdm.globals.session == "hero"
+    match pdm.invocation {
+        .Daemon(args) => assert args.len() == 1 && args[0] == "start"
+        _ => assert false
+    }
+
+    let .Ok(px) = ct_parse(["ext", "list"]) else { assert false; return }
+    assert px.invocation is .Extension(_)
+
+    let .Ok(pf) = ct_parse(["fluid", "presets"]) else { assert false; return }
+    assert pf.invocation is .Fluid(_)
+
+    let .Ok(pu) = ct_parse(["update", "--check"]) else { assert false; return }
+    assert pu.invocation is .Update(_)
+
+    let .Ok(pcl) = ct_parse(["changelog", "--json", "--session", "s2"]) else { assert false; return }
+    assert pcl.globals.session == "s2"
+    match pcl.invocation {
+        .Changelog(args) => assert args.len() == 1 && args[0] == "--json"
+        _ => assert false
+    }
+}
+
+test "parse_args: session aliases, cloth, softbody, rigid, mesh, job, worker, mcp, SubHelp" {
+    let .Ok(sl) = ct_parse(["session.list"]) else { assert false; return }
+    assert sl.invocation is .SessionList(_)
+
+    let .Ok(slp) = ct_parse(["session.list", "--peer", "box"]) else { assert false; return }
+    match slp.invocation {
+        .Observe(args) => assert args.len() == 3 && args[0] == "list" && args[1] == "--peer"
+        _ => assert false
+    }
+
+    let .Ok(sw) = ct_parse(["session", "watch", "hero"]) else { assert false; return }
+    assert sw.invocation is .Observe(_)
+
+    let .Ok(ss) = ct_parse(["session", "stop", "hero"]) else { assert false; return }
+    assert ss.invocation is .Daemon(_)
+
+    let .Ok(ssa) = ct_parse(["session.shutdown", "--all"]) else { assert false; return }
+    match ssa.invocation {
+        .Daemon(args) => assert args.len() == 2 && args[0] == "stop" && args[1] == "--all"
+        _ => assert false
+    }
+
+    let .Ok(cp) = ct_parse(["cloth", "presets"]) else { assert false; return }
+    assert cp.invocation is .ClothPresets
+    let .Ok(sp) = ct_parse(["softbody.presets"]) else { assert false; return }
+    assert sp.invocation is .SoftbodyPresets
+
+    let .Ok(cs) = ct_parse(["cloth", "solve"]) else { assert false; return }
+    match cs.invocation {
+        .Run { cmd, args } => {
+            assert cmd == "bake.physics"
+            assert args.len() == 4 && args[1] == "CLOTH" && args[3] == "GPU"
+        }
+        _ => assert false
+    }
+
+    let .Ok(sbs) = ct_parse(["softbody", "solve", "--solver=GPU"]) else { assert false; return }
+    match sbs.invocation {
+        .Run { cmd, args } => {
+            assert cmd == "bake.physics"
+            assert args.len() == 3 && args[0] == "--solver=GPU" && args[2] == "SOFT_BODY"
+        }
+        _ => assert false
+    }
+
+    let .Ok(rg) = ct_parse(["rigid", "solve", "--frame_end", "10"]) else { assert false; return }
+    match rg.invocation {
+        .Run { cmd, args } => {
+            assert cmd == "rigid.solve"
+            assert args.len() == 2 && args[0] == "--frame_end"
+        }
+        _ => assert false
+    }
+
+    let .Ok(ms) = ct_parse(["mesh", "inspect", "--object", "Cube"]) else { assert false; return }
+    match ms.invocation {
+        .Run { cmd, args } => {
+            assert cmd == "mesh.inspect"
+            assert args.len() == 2
+        }
+        _ => assert false
+    }
+
+    let .Ok(jb) = ct_parse(["job", "list"]) else { assert false; return }
+    assert !jb.warning.is_empty()
+    match jb.invocation {
+        .Run { cmd, args } => assert cmd == "job.list" && args.is_empty()
+        _ => assert false
+    }
+
+    let .Ok(wk) = ct_parse(["worker", "join", "--token", "--ephemeral"]) else { assert false; return }
+    assert wk.globals.token.is_empty()
+    match wk.invocation {
+        .Worker(args) => assert args.len() == 3 && args[0] == "join" && args[1] == "--token" && args[2] == "--ephemeral"
+        _ => assert false
+    }
+
+    let .Ok(mc) = ct_parse(["mcp", "--no-output-schema", "--edit", "sub", "--extensions=~/exts"]) else {
+        assert false
+        return
+    }
+    match mc.invocation {
+        .Mcp(args) => {
+            assert args.len() == 5
+            assert args[0] == "--no-output-schema"
+            assert args[1] == "--edit" && args[2] == "/work/proj/sub"
+            assert args[3] == "--extensions" && args[4] == "/home/tester/exts"
+        }
+        _ => assert false
+    }
+    assert ct_parse(["mcp", "--edit", "--bad"]).is_err()
+    assert ct_parse(["mcp", "--edit", "a", "--edit", "b"]).is_err()
+
+    let .Ok(dh) = ct_parse(["daemon", "--help"]) else { assert false; return }
+    match dh.invocation {
+        .SubHelp(text) => assert text.starts_with("Usage: ba daemon ")
+        _ => assert false
+    }
+
+    // `ba job list --help` falls through to registry describe, not SubHelp.
+    let .Ok(jlh) = ct_parse(["job", "list", "--help"]) else { assert false; return }
+    match jlh.invocation {
+        .Run { cmd, args } => assert cmd == "job.list" && args.len() == 1 && args[0] == "--help"
+        _ => assert false
+    }
+}
+
+test "parse_args: payload-bearing --file/--params/--json values are not scanned as globals" {
+    let .Ok(p) = ct_parse(["scene.inspect", "--file", "--session", "--json", "--pretty"]) else {
+        assert false
+        return
+    }
+    assert !p.globals.has_session
+    assert !p.globals.pretty
+    match p.invocation {
+        .Run { cmd, args } => {
+            assert cmd == "scene.inspect"
+            assert args.len() == 4
+            assert args[0] == "--file" && args[1] == "--session"
+            assert args[2] == "--json" && args[3] == "--pretty"
+        }
+        _ => assert false
+    }
+}
+
+test "globals_to_bsl: roundtrip of all fields, repeatable disable_ext, and extra_kv" {
+    let g = default_globals()
+    g.session = "shot04"
+    g.has_session = true
+    g.runtime_dir = "/tmp/rt"
+    g.socket = "/tmp/rt/shot04.sock"
+    g.token = "tok-123"
+    g.native = true
+    g.native_strict = true
+    g.daemon = false
+    g.no_start = true
+    g.pretty = true
+    g.quiet = false
+    g.request_key = "rk-9"
+    g.timeout_secs = "45"
+    g.gpu = "true"
+    g.no_default_exts = true
+    g.disable_exts.push("ext.one")
+    g.disable_exts.push("ext.two")
+    extra_kv_set(mut g, "idle_shutdown_secs", "300")
+
+    let encoded = globals_to_bsl(g)
+    let items = ba_bridge.decode_bsl(encoded)
+    assert items.len() % 2 == 0
+    assert ct_kv_find(items, "session") == .Some("shot04")
+    assert ct_kv_find(items, "runtime_dir") == .Some("/tmp/rt")
+    assert ct_kv_find(items, "socket") == .Some("/tmp/rt/shot04.sock")
+    assert ct_kv_find(items, "token") == .Some("tok-123")
+    assert ct_kv_find(items, "native") == .Some("1")
+    assert ct_kv_find(items, "native_strict") == .Some("1")
+    assert ct_kv_find(items, "daemon") == .Some("0")
+    assert ct_kv_find(items, "no_start") == .Some("1")
+    assert ct_kv_find(items, "pretty") == .Some("1")
+    assert ct_kv_find(items, "quiet") == .Some("0")
+    assert ct_kv_find(items, "request_key") == .Some("rk-9")
+    assert ct_kv_find(items, "timeout_secs") == .Some("45")
+    assert ct_kv_find(items, "gpu") == .Some("true")
+    assert ct_kv_find(items, "no_default_exts") == .Some("1")
+    assert ct_kv_find(items, "idle_shutdown_secs") == .Some("300")
+
+    let disabled = ct_kv_all(items, "disable_ext")
+    assert disabled.len() == 2
+    assert disabled[0] == "ext.one"
+    assert disabled[1] == "ext.two"
+
+    // Default globals omit unset optional keys.
+    let d_items = ba_bridge.decode_bsl(globals_to_bsl(default_globals()))
+    assert ct_kv_find(d_items, "session").is_none()
+    assert ct_kv_find(d_items, "runtime_dir").is_none()
+    assert ct_kv_find(d_items, "socket").is_none()
+    assert ct_kv_find(d_items, "token").is_none()
+    assert ct_kv_find(d_items, "request_key").is_none()
+    assert ct_kv_find(d_items, "native") == .Some("0")
+    assert ct_kv_find(d_items, "no_default_exts") == .Some("0")
+
+    // Explicit empty --token "" is preserved via has_token.
+    let .Ok(pe) = ct_parse(["--token", "", "session.ping"]) else { assert false; return }
+    let e_items = ba_bridge.decode_bsl(globals_to_bsl(pe.globals))
+    assert ct_kv_find(e_items, "token") == .Some("")
+    assert ct_kv_find(e_items, "has_token") == .Some("1")
+}

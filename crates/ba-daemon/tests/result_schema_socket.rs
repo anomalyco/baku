@@ -212,7 +212,7 @@ fn jobs_scenario(client: &mut Client) {
     client.checked("job.list", json!({"state": "failed", "cmd": "script.run"}));
 }
 
-fn client_scenario(socket: &Path) {
+fn client_scenario(socket: &Path, expected_pid: u32) {
     let mut client = Client::connect_retry(socket);
     client.ok("session.ping", json!({}));
     jobs_scenario(&mut client);
@@ -220,7 +220,7 @@ fn client_scenario(socket: &Path) {
     let bye = client.checked("session.shutdown", json!({}));
     assert_eq!(bye["bye"], true, "{bye}");
     assert_eq!(bye["session_id"], SESSION, "{bye}");
-    assert_eq!(bye["pid"], std::process::id(), "{bye}");
+    assert_eq!(bye["pid"], expected_pid, "{bye}");
     // The ba CLI and the MCP server add whether the daemon exited.
     let mut waited = bye.clone();
     waited["exited"] = json!(true);
@@ -231,11 +231,7 @@ fn client_scenario(socket: &Path) {
 fn daemon_only_results_match_their_result_schema() {
     let root = temp_root();
     let socket = root.join("ba.sock");
-    let client_socket = socket.clone();
-    let clients = thread::spawn(move || client_scenario(&client_socket));
-
-    // Blender init (init_gpu = false) happens on this thread, exactly once.
-    let served = ba_daemon::serve_session_with(ServerOptions {
+    let opts = ServerOptions {
         socket_path: socket.clone(),
 
         runtime_root: socket.parent().unwrap().to_path_buf(),
@@ -246,7 +242,22 @@ fn daemon_only_results_match_their_result_schema() {
         config_path: Some(root.join("config.json")),
         max_jobs_retained: 64,
         log_level: Some("error".to_string()),
-    });
+    };
+    if let Some(bin) = common::external_daemon_bin() {
+        let client_socket = socket.clone();
+        common::run_external_daemon(&bin, &opts, move |pid| {
+            client_scenario(&client_socket, pid);
+        });
+        let _ = fs::remove_dir_all(&root);
+        return;
+    }
+
+    let client_socket = socket.clone();
+    let expected_pid = std::process::id();
+    let clients = thread::spawn(move || client_scenario(&client_socket, expected_pid));
+
+    // Blender init (init_gpu = false) happens on this thread, exactly once.
+    let served = ba_daemon::serve_session_with(opts);
 
     let client_result = clients.join();
     assert!(

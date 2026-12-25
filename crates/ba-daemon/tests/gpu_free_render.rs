@@ -96,7 +96,7 @@ fn cycles_device(stream: &mut ba_protocol::transport::Stream) -> String {
     value["result"].as_str().unwrap_or_default().to_string()
 }
 
-fn client_scenario(socket: &Path, root: &Path) {
+fn client_scenario(socket: &Path, root: &Path, #[allow(unused_variables)] daemon_pid: u32) {
     let mut stream = connect(socket);
     camera_free_views(&mut stream, root);
     ok(
@@ -296,8 +296,8 @@ fn client_scenario(socket: &Path, root: &Path) {
     // Process GPU device observation exists only on Linux and macOS.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        let devices = ba_test_support::gpu_devices_open(std::process::id())
-            .expect("observe this process's GPU devices");
+        let devices = ba_test_support::gpu_devices_open(daemon_pid)
+            .expect("observe daemon process's GPU devices");
         assert!(
             devices.is_empty(),
             "GPU-free daemon opened GPU devices: {devices:?}"
@@ -311,11 +311,7 @@ fn gpu_free_daemon_never_touches_the_gpu() {
     let socket = root.join("ba.sock");
     let config_path = root.join("config.json");
 
-    let client_socket = socket.clone();
-    let client_root = root.clone();
-    let clients = thread::spawn(move || client_scenario(&client_socket, &client_root));
-
-    let served = ba_daemon::serve_session_with(ServerOptions {
+    let opts = ServerOptions {
         socket_path: socket.clone(),
 
         runtime_root: socket.parent().unwrap().to_path_buf(),
@@ -326,7 +322,23 @@ fn gpu_free_daemon_never_touches_the_gpu() {
         config_path: Some(config_path),
         max_jobs_retained: 16,
         log_level: Some("error".to_string()),
-    });
+    };
+    if let Some(bin) = common::external_daemon_bin() {
+        let client_socket = socket.clone();
+        let client_root = root.clone();
+        common::run_external_daemon(&bin, &opts, move |pid| {
+            client_scenario(&client_socket, &client_root, pid);
+        });
+        let _ = fs::remove_dir_all(&root);
+        return;
+    }
+
+    let client_socket = socket.clone();
+    let client_root = root.clone();
+    let daemon_pid = std::process::id();
+    let clients = thread::spawn(move || client_scenario(&client_socket, &client_root, daemon_pid));
+
+    let served = ba_daemon::serve_session_with(opts);
 
     let client_result = clients.join();
     assert!(

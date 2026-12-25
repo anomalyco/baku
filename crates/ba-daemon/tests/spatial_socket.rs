@@ -115,10 +115,7 @@ fn client_scenario(socket: &Path) {
 fn spatial_queries_answer_on_the_socket() {
     let root = temp_root();
     let socket = root.join("ba.sock");
-    let client_socket = socket.clone();
-    let clients = thread::spawn(move || client_scenario(&client_socket));
-
-    let served = ba_daemon::serve_session_with(ServerOptions {
+    let opts = ServerOptions {
         socket_path: socket.clone(),
 
         runtime_root: socket.parent().unwrap().to_path_buf(),
@@ -129,7 +126,18 @@ fn spatial_queries_answer_on_the_socket() {
         config_path: Some(root.join("config.json")),
         max_jobs_retained: 16,
         log_level: Some("error".to_string()),
-    });
+    };
+    if let Some(bin) = common::external_daemon_bin() {
+        let client_socket = socket.clone();
+        common::run_external_daemon(&bin, &opts, move |_| client_scenario(&client_socket));
+        let _ = fs::remove_dir_all(&root);
+        return;
+    }
+
+    let client_socket = socket.clone();
+    let clients = thread::spawn(move || client_scenario(&client_socket));
+
+    let served = ba_daemon::serve_session_with(opts);
 
     let client_result = clients.join();
     assert!(

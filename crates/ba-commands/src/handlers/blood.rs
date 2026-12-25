@@ -4,7 +4,8 @@
 //! 1. Only shared libraries inside the canonical `<runtime>/blood-cache/<64-hex>.<dll>` directory
 //!    are accepted.
 //! 2. `ctx.engine.checkpoint()` and `overlay.checkpoint()` are captured before execution.
-//! 3. `ba_blood_entry(&BA_HOST_API, engine_scene_handle)` runs inside `catch_unwind` with a RAII
+//! 3. `ba_blood_entry_direct(engine_scene_handle)` (or legacy
+//!    `ba_blood_entry(&BA_HOST_API, engine_scene_handle)`) runs inside `catch_unwind` with a RAII
 //!    `dlclose` guard and Blood's `blood_thread_enter` / `blood_thread_leave` TLS lifecycle hooks.
 //! 4. Any non-`BA_OK` status, Blood runtime trap (`blood_cdylib_last_trap() != 0`), or panic
 //!    atomically restores both the engine overlay and `ctx.engine` and surfaces `ba_last_error()`.
@@ -27,11 +28,89 @@ use std::{
     fs,
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 pub const BLOOD_CACHE_SUBDIR: &str = "blood-cache";
+pub const BA_HOTLOAD_OTHER_BUILD: i32 = 100;
+
+static DIRECT_HOST_SUPPORTED: AtomicBool = AtomicBool::new(false);
+static DIRECT_HOST_ABI_TAG: AtomicU64 = AtomicU64::new(0);
+
+/// Configure whether this process is hosted by a shared `libba_ffi` library
+/// capable of loading `ba_blood_entry_direct` plugins, along with its ABI tag.
+pub fn set_direct_host_info(supported: bool, abi_tag: u64) {
+    DIRECT_HOST_ABI_TAG.store(abi_tag, Ordering::Release);
+    DIRECT_HOST_SUPPORTED.store(supported, Ordering::Release);
+}
+
+/// Return `(supported, abi_tag)` for direct `libba_ffi`-linked Blood plugins.
+pub fn direct_host_info() -> (bool, u64) {
+    let supported = DIRECT_HOST_SUPPORTED.load(Ordering::Acquire);
+    let abi_tag = DIRECT_HOST_ABI_TAG.load(Ordering::Acquire);
+    (supported, abi_tag)
+}
+
+/// Already-`dlopen`'d Blood plugin function pointers supplied by the Blood-owned
+/// daemon actor (`ba_eng_run_blood`). The actor owns `dlopen`, `RTLD_NODELETE`
+/// caching, and ABI tag verification; Rust executes the entry inside the
+/// checkpointed engine/overlay transaction with `catch_unwind` and rollback.
+#[derive(Clone, Copy, Debug)]
+pub struct PreloadedBloodPlugin {
+    pub is_direct: bool,
+    pub entry_fn: u64,
+    pub thread_enter_fn: u64,
+    pub thread_leave_fn: u64,
+    pub cdylib_trap_fn: u64,
+    pub last_trap_code_fn: u64,
+    pub last_trap_msg_fn: u64,
+}
+
+thread_local! {
+    static PRELOADED_PLUGIN: std::cell::RefCell<Option<(PathBuf, PreloadedBloodPlugin)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Install a one-shot preloaded plugin for the next `program.run` matching `plugin_path`
+/// on the current thread. Consumed on first use so nested `program.run` calls are unaffected.
+///
+/// # Safety
+/// Every non-zero function pointer in `plugin` must remain valid and mapped for the
+/// duration of `f` and match the expected Blood cdylib C ABI.
+pub unsafe fn with_preloaded_plugin<T>(
+    plugin_path: PathBuf,
+    plugin: PreloadedBloodPlugin,
+    f: impl FnOnce() -> T,
+) -> T {
+    struct Restore(Option<(PathBuf, PreloadedBloodPlugin)>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PRELOADED_PLUGIN.with(|slot| *slot.borrow_mut() = self.0.take());
+        }
+    }
+    let _restore = Restore(PRELOADED_PLUGIN.with(|slot| slot.borrow_mut().replace((plugin_path, plugin))));
+    f()
+}
+
+fn take_preloaded_plugin(plugin_path: &Path) -> Option<PreloadedBloodPlugin> {
+    PRELOADED_PLUGIN.with(|slot| {
+        let mut borrow = slot.borrow_mut();
+        let matches = borrow.as_ref().is_some_and(|(expected, _)| {
+            expected.as_os_str().is_empty()
+                || expected == plugin_path
+                || fs::canonicalize(expected).ok().as_deref() == Some(plugin_path)
+        });
+        if matches {
+            borrow.take().map(|(_, p)| p)
+        } else {
+            None
+        }
+    })
+}
 
 pub struct BloodSceneState {
     pub overlay: ba_ffi::EngineOverlay,
@@ -468,8 +547,8 @@ fn status_name(code: i32) -> &'static str {
         4 => "BA_IO",
         5 => "BA_ENGINE",
         6 => "BA_PANIC",
-        // From hotload_shim.c: the program was compiled by a `ba` of another build.
-        100 => "BA_HOTLOAD_OTHER_BUILD",
+        // From hotload_shim.c / direct ABI guard: compiled by a `ba` of another build.
+        BA_HOTLOAD_OTHER_BUILD => "BA_HOTLOAD_OTHER_BUILD",
         _ => "BA_ERROR",
     }
 }
@@ -485,53 +564,69 @@ struct InvokeOutcome {
 
 #[cfg(unix)]
 fn dlopen_and_invoke(plugin: &Path, scene_handle: u64) -> Result<InvokeOutcome, CommandError> {
+    use std::collections::HashMap;
     use std::os::unix::ffi::OsStrExt;
-    let c_path = CString::new(plugin.as_os_str().as_bytes()).map_err(|_| {
-        CommandError::new(ErrorCode::ValidationError, "plugin path contains NUL byte")
-    })?;
+    use std::os::unix::fs::MetadataExt;
+    use std::sync::{Mutex, OnceLock};
 
-    struct DlGuard(*mut c_void);
-    impl Drop for DlGuard {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                // SAFETY: `self.0` is a live handle returned by `dlopen`.
-                unsafe {
-                    libc::dlclose(self.0);
-                }
-            }
+    // Blood 0.0.20 cdylibs register a pthread TSD destructor (`__blood_arena_thread_dtor`)
+    // via `pthread_key_create` without calling `pthread_key_delete`. Unmapping the image on
+    // `dlclose` leaves a dangling destructor pointer that segfaults when a non-main actor
+    // pthread exits (`__nptl_deallocate_tsd`). Keep images mapped with `RTLD_NODELETE` and
+    // reuse handles keyed by `(path, dev, ino)` so repeated invocations of the same
+    // content-addressed plugin do not allocate extra `pthread_key_t` slots.
+    type PluginKey = (PathBuf, u64, u64);
+    static LOADED_PLUGINS: OnceLock<Mutex<HashMap<PluginKey, usize>>> = OnceLock::new();
+
+    let cache_key = std::fs::metadata(plugin)
+        .ok()
+        .map(|m| (plugin.to_path_buf(), m.dev(), m.ino()));
+    let cached = cache_key.as_ref().and_then(|key| {
+        LOADED_PLUGINS
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .copied()
+    });
+
+    let handle = if let Some(addr) = cached {
+        addr as *mut c_void
+    } else {
+        let c_path = CString::new(plugin.as_os_str().as_bytes()).map_err(|_| {
+            CommandError::new(ErrorCode::ValidationError, "plugin path contains NUL byte")
+        })?;
+        // Clear stale loader error state on this thread.
+        // SAFETY: `dlerror` takes no parameters and returns thread-local state.
+        unsafe {
+            let _ = libc::dlerror();
         }
-    }
-
-    // Clear stale loader error state on this thread.
-    // SAFETY: `dlerror` takes no parameters and returns thread-local state.
-    unsafe {
-        let _ = libc::dlerror();
-    }
-    // SAFETY: `c_path` is a verified canonical shared library path inside `<runtime>/blood-cache`.
-    // `RTLD_NODELETE` keeps the content-addressed image mapped after `dlclose` because Blood
-    // 0.0.20 cdylibs register a `pthread_key_create` destructor without `pthread_key_delete`;
-    // unmapping the text segment crashes `__nptl_deallocate_tsd` when a worker thread exits.
-    let handle = unsafe {
-        libc::dlopen(
-            c_path.as_ptr(),
-            libc::RTLD_NOW | libc::RTLD_LOCAL | libc::RTLD_NODELETE,
-        )
+        let flags = libc::RTLD_NOW | libc::RTLD_LOCAL | libc::RTLD_NODELETE;
+        // SAFETY: `c_path` is a verified canonical shared library path inside `<runtime>/blood-cache`.
+        let opened = unsafe { libc::dlopen(c_path.as_ptr(), flags) };
+        if opened.is_null() {
+            let err = unsafe {
+                let p = libc::dlerror();
+                if p.is_null() {
+                    "unknown dlopen failure".to_owned()
+                } else {
+                    CStr::from_ptr(p).to_string_lossy().into_owned()
+                }
+            };
+            return Err(CommandError::new(
+                ErrorCode::InternalError,
+                format!("dlopen failed for '{}': {err}", plugin.display()),
+            ));
+        }
+        if let Some(key) = cache_key {
+            LOADED_PLUGINS
+                .get_or_init(|| Mutex::new(HashMap::new()))
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key, opened as usize);
+        }
+        opened
     };
-    if handle.is_null() {
-        let err = unsafe {
-            let p = libc::dlerror();
-            if p.is_null() {
-                "unknown dlopen failure".to_owned()
-            } else {
-                CStr::from_ptr(p).to_string_lossy().into_owned()
-            }
-        };
-        return Err(CommandError::new(
-            ErrorCode::InternalError,
-            format!("dlopen failed for '{}': {err}", plugin.display()),
-        ));
-    }
-    let _guard = DlGuard(handle);
 
     unsafe fn sym<T: Copy>(handle: *mut c_void, name: &CStr) -> Option<T> {
         debug_assert_eq!(size_of::<T>(), size_of::<*mut c_void>());
@@ -545,31 +640,133 @@ fn dlopen_and_invoke(plugin: &Path, scene_handle: u64) -> Result<InvokeOutcome, 
         }
     }
 
+    type BaBloodEntryDirectFn = unsafe extern "C" fn(u64) -> i32;
     type ThreadEnterFn = unsafe extern "C" fn() -> i32;
     type ThreadLeaveFn = unsafe extern "C" fn();
     type TrapIntFn = unsafe extern "C" fn() -> i32;
     type TrapMsgFn = unsafe extern "C" fn() -> *const c_char;
 
-    let entry: BaBloodEntryFn = unsafe { sym(handle, c"ba_blood_entry") }.ok_or_else(|| {
-        CommandError::new(
+    enum BloodEntry {
+        Direct(BaBloodEntryDirectFn),
+        Legacy(BaBloodEntryFn),
+    }
+
+    // Prefer the direct entry point (linked straight against libba_ffi, no BaHostApi vtable);
+    // fall back to the legacy BaHostApi trampoline entry for older cached/Rust-built plugins.
+    let entry = if let Some(direct) =
+        // SAFETY: `handle` is a live dlopen handle and the symbol name is a valid C string.
+        unsafe { sym::<BaBloodEntryDirectFn>(handle, c"ba_blood_entry_direct") }
+    {
+        let (supported, expected_tag) = direct_host_info();
+        if !supported || expected_tag == 0 {
+            return Ok(InvokeOutcome {
+                status: BA_HOTLOAD_OTHER_BUILD,
+                trapped: 0,
+                trap_code: 0,
+                trap_msg: String::new(),
+                ffi_error: "direct Blood plugin requires a shared libba_ffi host".to_owned(),
+                panicked: false,
+            });
+        }
+        type DirectAbiTagFn = unsafe extern "C" fn() -> u64;
+        // SAFETY: `handle` is a live dlopen handle and the symbol name is a valid C string.
+        let tag_fn = unsafe { sym::<DirectAbiTagFn>(handle, c"ba_blood_direct_abi_tag") };
+        // SAFETY: `ba_blood_direct_abi_tag` is a pure zero-arg C ABI getter returning a u64 constant.
+        let tag_matches = tag_fn.is_some_and(|f| unsafe { f() } == expected_tag);
+        if !tag_matches {
+            return Ok(InvokeOutcome {
+                status: BA_HOTLOAD_OTHER_BUILD,
+                trapped: 0,
+                trap_code: 0,
+                trap_msg: String::new(),
+                ffi_error: "direct Blood plugin was compiled for a different Baku build/ABI"
+                    .to_owned(),
+                panicked: false,
+            });
+        }
+        BloodEntry::Direct(direct)
+    } else if let Some(legacy) =
+        // SAFETY: `handle` is a live dlopen handle and the symbol name is a valid C string.
+        unsafe { sym::<BaBloodEntryFn>(handle, c"ba_blood_entry") }
+    {
+        BloodEntry::Legacy(legacy)
+    } else {
+        return Err(CommandError::new(
             ErrorCode::ValidationError,
             format!(
-                "compiled Blood library '{}' does not export 'ba_blood_entry'",
+                "compiled Blood library '{}' does not export 'ba_blood_entry_direct' or 'ba_blood_entry'",
                 plugin.display()
             ),
-        )
-    })?;
+        ));
+    };
     let thread_enter: Option<ThreadEnterFn> = unsafe { sym(handle, c"blood_thread_enter") };
     let thread_leave: Option<ThreadLeaveFn> = unsafe { sym(handle, c"blood_thread_leave") };
     let cdylib_trap: Option<TrapIntFn> = unsafe { sym(handle, c"blood_cdylib_last_trap") };
     let last_trap_code: Option<TrapIntFn> = unsafe { sym(handle, c"blood_last_trap_code") };
     let last_trap_msg: Option<TrapMsgFn> = unsafe { sym(handle, c"blood_last_trap_msg") };
 
+    let (is_direct, entry_fn) = match entry {
+        BloodEntry::Direct(f) => (true, f as usize as u64),
+        BloodEntry::Legacy(f) => (false, f as usize as u64),
+    };
+    let loaded = PreloadedBloodPlugin {
+        is_direct,
+        entry_fn,
+        thread_enter_fn: thread_enter.map_or(0, |f| f as usize as u64),
+        thread_leave_fn: thread_leave.map_or(0, |f| f as usize as u64),
+        cdylib_trap_fn: cdylib_trap.map_or(0, |f| f as usize as u64),
+        last_trap_code_fn: last_trap_code.map_or(0, |f| f as usize as u64),
+        last_trap_msg_fn: last_trap_msg.map_or(0, |f| f as usize as u64),
+    };
+    // SAFETY: symbols were just resolved from a live `RTLD_NODELETE` dlopen handle.
+    unsafe { invoke_preloaded(loaded, scene_handle) }
+}
+
+/// Invoke an already-loaded Blood plugin's C ABI entry point inside `catch_unwind`
+/// with Blood's TLS enter/leave lifecycle hooks.
+///
+/// # Safety
+/// Every non-zero function pointer in `plugin` must be a live, valid C ABI function
+/// matching the Blood cdylib contract, and `scene_handle` must be an active borrowed
+/// engine scene handle.
+unsafe fn invoke_preloaded(
+    plugin: PreloadedBloodPlugin,
+    scene_handle: u64,
+) -> Result<InvokeOutcome, CommandError> {
+    if plugin.entry_fn == 0 {
+        return Err(CommandError::new(
+            ErrorCode::ValidationError,
+            "preloaded Blood plugin entry_fn is null",
+        ));
+    }
+    type BaBloodEntryDirectFn = unsafe extern "C" fn(u64) -> i32;
+    type ThreadEnterFn = unsafe extern "C" fn() -> i32;
+    type ThreadLeaveFn = unsafe extern "C" fn();
+    type TrapIntFn = unsafe extern "C" fn() -> i32;
+    type TrapMsgFn = unsafe extern "C" fn() -> *const c_char;
+
+    unsafe fn cast_fn<T: Copy>(addr: u64) -> Option<T> {
+        debug_assert_eq!(size_of::<T>(), size_of::<usize>());
+        if addr == 0 {
+            None
+        } else {
+            let raw = addr as usize;
+            // SAFETY: caller guarantees `addr` is a valid function pointer of type `T`.
+            Some(unsafe { std::mem::transmute_copy::<usize, T>(&raw) })
+        }
+    }
+
+    let thread_enter: Option<ThreadEnterFn> = unsafe { cast_fn(plugin.thread_enter_fn) };
+    let thread_leave: Option<ThreadLeaveFn> = unsafe { cast_fn(plugin.thread_leave_fn) };
+    let cdylib_trap: Option<TrapIntFn> = unsafe { cast_fn(plugin.cdylib_trap_fn) };
+    let last_trap_code: Option<TrapIntFn> = unsafe { cast_fn(plugin.last_trap_code_fn) };
+    let last_trap_msg: Option<TrapMsgFn> = unsafe { cast_fn(plugin.last_trap_msg_fn) };
+
     struct BloodThreadGuard(Option<ThreadLeaveFn>);
     impl Drop for BloodThreadGuard {
         fn drop(&mut self) {
             if let Some(leave) = self.0.take() {
-                // SAFETY: paired with `blood_thread_enter` before `dlclose` unmaps the image.
+                // SAFETY: paired with `blood_thread_enter` while the image remains mapped.
                 unsafe { leave() };
             }
         }
@@ -585,9 +782,18 @@ fn dlopen_and_invoke(plugin: &Path, scene_handle: u64) -> Result<InvokeOutcome, 
     let _tls_guard = BloodThreadGuard(thread_leave);
 
     let call = catch_unwind(AssertUnwindSafe(|| {
-        // SAFETY: `BA_HOST_API` is static and `@repr(C)`-matched to `BaHostApi`; `scene_handle`
-        // is a valid borrowed engine scene handle while the host context is active.
-        let status = unsafe { entry(&BA_HOST_API, scene_handle) };
+        // SAFETY: `scene_handle` is a valid borrowed engine scene handle while the host context
+        // is active. Direct plugins resolve `ba_*` symbols against the already-loaded
+        // `libba_ffi`; legacy plugins receive the static `@repr(C)`-matched `BA_HOST_API`.
+        let status = if plugin.is_direct {
+            let entry_direct: BaBloodEntryDirectFn =
+                unsafe { cast_fn(plugin.entry_fn) }.expect("checked non-zero");
+            unsafe { entry_direct(scene_handle) }
+        } else {
+            let entry_legacy: BaBloodEntryFn =
+                unsafe { cast_fn(plugin.entry_fn) }.expect("checked non-zero");
+            unsafe { entry_legacy(&BA_HOST_API, scene_handle) }
+        };
         let trapped = cdylib_trap.map_or(0, |f| unsafe { f() });
         let trap_code = if trapped != 0 {
             last_trap_code.map_or(trapped, |f| unsafe { f() })
@@ -1059,7 +1265,13 @@ fn run_inner(
                                     }
                                 }
                                 ba_ffi::with_host_args(script_args, || {
-                                    dlopen_and_invoke(&plugin_path, scene_handle)
+                                    if let Some(preloaded) = take_preloaded_plugin(&plugin_path) {
+                                        // SAFETY: caller of `with_preloaded_plugin` guarantees the
+                                        // function pointers remain mapped and match the C ABI.
+                                        unsafe { invoke_preloaded(preloaded, scene_handle) }
+                                    } else {
+                                        dlopen_and_invoke(&plugin_path, scene_handle)
+                                    }
                                 })
                             })
                         },

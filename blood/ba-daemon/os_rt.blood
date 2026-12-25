@@ -1,0 +1,354 @@
+namespace ba_daemon
+
+// Portable C11 OS, threading, sync, socket, SHM, file, and process primitives (os_rt.c).
+
+pub const OS_POLLIN: i16 = 1
+pub const OS_POLLOUT: i16 = 4
+pub const OS_POLLERR: i16 = 8
+
+pub const OS_SHUT_RD: i32 = 0
+pub const OS_SHUT_WR: i32 = 1
+pub const OS_SHUT_RDWR: i32 = 2
+
+pub const OS_SIGTERM: i32 = 15
+pub const OS_SIGKILL: i32 = 9
+
+pub extern service Os {
+    // TLS return buffer & errno
+    fn tls_len() -> u64 = "ba_os_tls_len";
+    fn tls_copy(mut dst: [u8]) -> u64 = "ba_os_tls_copy";
+    fn tls_tag() -> u32 = "ba_os_tls_tag";
+    fn tls_id() -> u64 = "ba_os_tls_id";
+    fn tls_aux() -> u64 = "ba_os_tls_aux";
+    fn last_errno() -> i32 = "ba_os_last_errno";
+
+    // Global atomic slots (0..64)
+    fn global_set(slot: u32, val: u64) = "ba_os_global_set";
+    fn global_get(slot: u32) -> u64 = "ba_os_global_get";
+
+    // Real OS threads (pthread), clocks, pid, RSS, random
+    fn set_thread_entry(fn_addr: u64) = "ba_os_set_thread_entry";
+    fn thread_spawn(kind: u32, arg: u64, detached: i32) -> u64 = "ba_os_thread_spawn";
+    fn thread_join(handle: u64) -> i32 = "ba_os_thread_join";
+    fn sleep_ms(ms: u64) = "ba_os_sleep_ms";
+    fn monotonic_ns() -> u64 = "ba_os_monotonic_ns";
+    fn realtime_ns() -> u64 = "ba_os_realtime_ns";
+    fn getpid() -> u32 = "ba_os_getpid";
+    fn rss_bytes() -> u64 = "ba_os_rss_bytes";
+    fn random_u64() -> u64 = "ba_os_random_u64";
+
+    // 64-bit atomics
+    fn atomic_new(init: u64) -> u64 = "ba_os_atomic_new";
+    fn atomic_load(h: u64) -> u64 = "ba_os_atomic_load";
+    fn atomic_store(h: u64, val: u64) = "ba_os_atomic_store";
+    fn atomic_add(h: u64, delta: u64) -> u64 = "ba_os_atomic_add";
+    fn atomic_sub(h: u64, delta: u64) -> u64 = "ba_os_atomic_sub";
+    fn atomic_cas(h: u64, expected: u64, desired: u64) -> i32 = "ba_os_atomic_cas";
+    fn atomic_swap(h: u64, desired: u64) -> u64 = "ba_os_atomic_swap";
+    fn atomic_free(h: u64) = "ba_os_atomic_free";
+
+    // Refcounted 32-bit atomics (use atomic32_ptr(h) as cancel_ptr for Rust ba_eng_exec_*)
+    fn atomic32_new(init: u32) -> u64 = "ba_os_atomic32_new";
+    fn atomic32_ptr(h: u64) -> u64 = "ba_os_atomic32_ptr";
+    fn atomic32_load(h: u64) -> u32 = "ba_os_atomic32_load";
+    fn atomic32_store(h: u64, val: u32) = "ba_os_atomic32_store";
+    fn atomic32_retain(h: u64) = "ba_os_atomic32_retain";
+    fn atomic32_release(h: u64) = "ba_os_atomic32_release";
+
+    // Mutex & monotonic condvar
+    fn mutex_new() -> u64 = "ba_os_mutex_new";
+    fn mutex_lock(h: u64) = "ba_os_mutex_lock";
+    fn mutex_trylock(h: u64) -> i32 = "ba_os_mutex_trylock";
+    fn mutex_unlock(h: u64) = "ba_os_mutex_unlock";
+    fn mutex_free(h: u64) = "ba_os_mutex_free";
+    fn cond_new() -> u64 = "ba_os_cond_new";
+    fn cond_wait(c: u64, m: u64) = "ba_os_cond_wait";
+    fn cond_timedwait_ms(c: u64, m: u64, ms: u64) -> i32 = "ba_os_cond_timedwait_ms";
+    fn cond_signal(c: u64) = "ba_os_cond_signal";
+    fn cond_broadcast(c: u64) = "ba_os_cond_broadcast";
+    fn cond_free(c: u64) = "ba_os_cond_free";
+
+    // Refcounted MPMC FIFO channel
+    fn chan_new() -> u64 = "ba_os_chan_new";
+    fn chan_retain(h: u64) = "ba_os_chan_retain";
+    fn chan_release(h: u64) = "ba_os_chan_release";
+    fn chan_close(h: u64) = "ba_os_chan_close";
+    fn chan_is_closed(h: u64) -> i32 = "ba_os_chan_is_closed";
+    fn chan_len(h: u64) -> u64 = "ba_os_chan_len";
+    fn chan_send(h: u64, tag: u32, id: u64, aux: u64, data: [u8]) -> i32 = "ba_os_chan_send";
+    fn chan_try_recv(h: u64) -> i32 = "ba_os_chan_try_recv";
+    fn chan_recv_timeout_ms(h: u64, ms: i64) -> i32 = "ba_os_chan_recv_timeout_ms";
+
+    // Refcounted mutex-protected byte box
+    fn box_new() -> u64 = "ba_os_box_new";
+    fn box_retain(h: u64) = "ba_os_box_retain";
+    fn box_release(h: u64) = "ba_os_box_release";
+    fn box_set(h: u64, data: [u8]) -> i32 = "ba_os_box_set";
+    fn box_get(h: u64) -> i64 = "ba_os_box_get";
+    fn box_len(h: u64) -> u64 = "ba_os_box_len";
+
+    // Mutex-protected byte->byte KV map
+    fn kv_new() -> u64 = "ba_os_kv_new";
+    fn kv_free(h: u64) = "ba_os_kv_free";
+    fn kv_put(h: u64, k: [u8], v: [u8]) -> i32 = "ba_os_kv_put";
+    fn kv_get(h: u64, k: [u8]) -> i32 = "ba_os_kv_get";
+    fn kv_del(h: u64, k: [u8]) -> i32 = "ba_os_kv_del";
+    fn kv_len(h: u64) -> u64 = "ba_os_kv_len";
+    fn kv_keys(h: u64) -> i32 = "ba_os_kv_keys";
+    fn kv_clear(h: u64) = "ba_os_kv_clear";
+
+    // Re-entrant callback trampolines
+    fn set_progress_cb(fn_addr: u64) = "ba_os_set_progress_cb";
+    fn progress_tramp_addr() -> u64 = "ba_os_progress_tramp_addr";
+    fn set_job_cb(fn_addr: u64) = "ba_os_set_job_cb";
+    fn job_tramp_addr() -> u64 = "ba_os_job_tramp_addr";
+    fn set_render_cb(fn_addr: u64) = "ba_os_set_render_cb";
+    fn render_tramp_addr() -> u64 = "ba_os_render_tramp_addr";
+    fn cb_in_len() -> u64 = "ba_os_cb_in_len";
+    fn cb_in_copy(mut dst: [u8]) -> u64 = "ba_os_cb_in_copy";
+    fn cb_set_out(data: [u8]) -> i32 = "ba_os_cb_set_out";
+
+    // AF_UNIX sockets, poll, SCM_RIGHTS, SHM
+    fn listen_unix(path: [u8], backlog: i32) -> i32 = "ba_os_listen_unix";
+    fn accept_unix(listen_fd: i32) -> i32 = "ba_os_accept_unix";
+    fn connect_unix(path: [u8]) -> i32 = "ba_os_connect_unix";
+    fn socketpair(mut out2: [i32]) -> i32 = "ba_os_socketpair";
+    fn close_fd(fd: i32) = "ba_os_close";
+    fn shutdown_fd(fd: i32, how: i32) -> i32 = "ba_os_shutdown_fd";
+    fn set_blocking(fd: i32, blocking: i32) -> i32 = "ba_os_set_blocking";
+    fn set_cloexec(fd: i32, on: i32) -> i32 = "ba_os_set_cloexec";
+    fn read_exact(fd: i32, mut buf: [u8], n: u64, timeout_ms: i32) -> i64 = "ba_os_read_exact";
+    fn write_all(fd: i32, buf: [u8], timeout_ms: i32) -> i64 = "ba_os_write_all";
+    fn recv_nb(fd: i32, mut buf: [u8]) -> i64 = "ba_os_recv_nb";
+    fn send_nb(fd: i32, buf: [u8], off: u64) -> i64 = "ba_os_send_nb";
+    fn peer_closed(fd: i32) -> i32 = "ba_os_peer_closed";
+    fn poll_read(fd: i32, timeout_ms: i32) -> i32 = "ba_os_poll_read";
+    fn poll_many(fds: [i32], events: [i16], mut revents: [i16], nfds: u32, timeout_ms: i32) -> i32 = "ba_os_poll_many";
+    fn send_fd(sock_fd: i32, data: [u8], send_fd: i32) -> i64 = "ba_os_send_fd";
+    fn recv_fd(sock_fd: i32, mut buf: [u8], mut out_fd: [i32]) -> i64 = "ba_os_recv_fd";
+    fn shm_create(size: u64) -> i32 = "ba_os_shm_create";
+    fn shm_create_sealed(data: [u8]) -> i32 = "ba_os_shm_create_sealed";
+    fn shm_write(fd: i32, off: u64, data: [u8]) -> i32 = "ba_os_shm_write";
+    fn shm_read(fd: i32, off: u64, mut buf: [u8]) -> i32 = "ba_os_shm_read";
+    fn shm_size(fd: i32) -> i64 = "ba_os_shm_size";
+
+    // Files, flock, stat, signals, env, ct_eq, dlopen, child spawn
+    fn flock_open(path: [u8], nonblock: i32) -> i32 = "ba_os_flock_open";
+    fn flock_write(fd: i32, data: [u8]) -> i32 = "ba_os_flock_write";
+    fn flock_probe(path: [u8]) -> i32 = "ba_os_flock_probe";
+    fn flock_unlock_close(fd: i32) = "ba_os_flock_unlock_close";
+    fn stat_id(path: [u8], mut out16: [u8]) -> i32 = "ba_os_stat_id";
+    fn fstat_id(fd: i32, mut out16: [u8]) -> i32 = "ba_os_fstat_id";
+    fn unlink_path(path: [u8]) -> i32 = "ba_os_unlink";
+    fn mkdir_p_0700(path: [u8]) -> i32 = "ba_os_mkdir_p_0700";
+    fn mkdir_parent_0700(path: [u8]) -> i32 = "ba_os_mkdir_parent_0700";
+    fn write_atomic(path: [u8], data: [u8]) -> i32 = "ba_os_write_atomic";
+    fn read_file(path: [u8]) -> i32 = "ba_os_read_file";
+    fn file_exists(path: [u8]) -> i32 = "ba_os_file_exists";
+    fn install_signals() -> i32 = "ba_os_install_signals";
+    fn signal_received() -> i32 = "ba_os_signal_received";
+    fn close_inherited_fds() = "ba_os_close_inherited_fds";
+    fn flush_stdout() = "ba_os_flush_stdout";
+    fn setenv(k: [u8], v: [u8]) -> i32 = "ba_os_setenv";
+    fn ct_eq(a: [u8], b: [u8]) -> i32 = "ba_os_ct_eq";
+    fn dlopen_nodelete(path: [u8]) -> u64 = "ba_os_dlopen_nodelete";
+    fn dlsym(handle: u64, name: [u8]) -> u64 = "ba_os_dlsym";
+    fn dlerror() -> i32 = "ba_os_dlerror";
+    fn call_u64_fn0(fn_addr: u64) -> u64 = "ba_os_call_u64_fn0";
+    fn spawn_with_fd(exe: [u8], argv_bsl: [u8], env_bsl: [u8], pass_fd: i32, target_fd: i32, stderr_path: [u8]) -> i64 = "ba_os_spawn_with_fd";
+    fn waitpid_nb(pid: i64, mut out_status: [i32]) -> i32 = "ba_os_waitpid_nb";
+    fn kill_pid(pid: i64, sig: i32) -> i32 = "ba_os_kill";
+}
+
+pub enum ChanRecv {
+    Msg { tag: u32, id: u64, aux: u64, data: Vec<u8> },
+    Empty,
+    Closed,
+    Err,
+}
+
+pub fn os_tls_bytes() -> Vec<u8> needs { Os } {
+    let n = Os.tls_len()
+    if n == 0u64 {
+        return Vec.new<u8>()
+    }
+    let buf = Vec.filled(n, 0u8)
+    let _ = Os.tls_copy(mut buf)
+    buf
+}
+
+pub fn os_tls_str() -> str needs { Os } {
+    let bytes = os_tls_bytes()
+    try { std.text.from_utf8(bytes)? } catch { std.Malformed { .. } => "" }
+}
+
+pub fn os_cb_in_bytes() -> Vec<u8> needs { Os } {
+    let n = Os.cb_in_len()
+    if n == 0u64 {
+        return Vec.new<u8>()
+    }
+    let buf = Vec.filled(n, 0u8)
+    let _ = Os.cb_in_copy(mut buf)
+    buf
+}
+
+pub fn os_chan_try_recv(h: u64) -> ChanRecv needs { Os } {
+    let rc = Os.chan_try_recv(h)
+    if rc == 0 {
+        let tag = Os.tls_tag()
+        let id = Os.tls_id()
+        let aux = Os.tls_aux()
+        let data = os_tls_bytes()
+        return .Msg { tag: tag, id: id, aux: aux, data: move data }
+    }
+    if rc == 1 {
+        return .Empty
+    }
+    if rc == 2 {
+        return .Closed
+    }
+    .Err
+}
+
+pub fn os_chan_recv_timeout(h: u64, ms: i64) -> ChanRecv needs { Os } {
+    let rc = Os.chan_recv_timeout_ms(h, ms)
+    if rc == 0 {
+        let tag = Os.tls_tag()
+        let id = Os.tls_id()
+        let aux = Os.tls_aux()
+        let data = os_tls_bytes()
+        return .Msg { tag: tag, id: id, aux: aux, data: move data }
+    }
+    if rc == 1 {
+        return .Empty
+    }
+    if rc == 2 {
+        return .Closed
+    }
+    .Err
+}
+
+pub fn os_chan_send_empty(h: u64, tag: u32, id: u64, aux: u64) -> i32 needs { Os } {
+    let empty = Vec.new<u8>()
+    Os.chan_send(h, tag, id, aux, empty)
+}
+
+pub fn os_box_get(h: u64) -> Vec<u8> needs { Os } {
+    let n = Os.box_get(h)
+    if n <= 0 {
+        return Vec.new<u8>()
+    }
+    os_tls_bytes()
+}
+
+pub fn os_kv_get(h: u64, k: [u8]) -> Option<Vec<u8>> needs { Os } {
+    if Os.kv_get(h, k) != 0 {
+        return .None
+    }
+    let v = os_tls_bytes()
+    .Some(move v)
+}
+
+pub fn os_kv_get_str(h: u64, k: str) -> Option<Vec<u8>> needs { Os } {
+    let kb = std.bytes.of_str(k)
+    os_kv_get(h, kb)
+}
+
+pub fn os_kv_put_str(h: u64, k: str, v: [u8]) -> i32 needs { Os } {
+    let kb = std.bytes.of_str(k)
+    Os.kv_put(h, kb, v)
+}
+
+pub fn os_kv_del_str(h: u64, k: str) -> i32 needs { Os } {
+    let kb = std.bytes.of_str(k)
+    Os.kv_del(h, kb)
+}
+
+pub fn os_kv_keys(h: u64) -> Vec<Vec<u8>> needs { Os } {
+    if Os.kv_keys(h) != 0 {
+        return Vec.new<Vec<u8>>()
+    }
+    let raw = os_tls_bytes()
+    codec_decode_bsl_bytes(raw)
+}
+
+pub fn os_stat_pair(path: str) -> Option<(u64, u64)> needs { Os } {
+    let pb = std.bytes.of_str(path)
+    let out = Vec.filled(16u64, 0u8)
+    if Os.stat_id(pb, mut out) != 0 {
+        return .None
+    }
+    let dev = std.bytes.load_u64_le(out, 0u64)
+    let ino = std.bytes.load_u64_le(out, 8u64)
+    .Some((dev, ino))
+}
+
+pub fn os_fstat_pair(fd: i32) -> Option<(u64, u64)> needs { Os } {
+    let out = Vec.filled(16u64, 0u8)
+    if Os.fstat_id(fd, mut out) != 0 {
+        return .None
+    }
+    let dev = std.bytes.load_u64_le(out, 0u64)
+    let ino = std.bytes.load_u64_le(out, 8u64)
+    .Some((dev, ino))
+}
+
+pub fn os_read_file_bytes(path: str) -> Option<Vec<u8>> needs { Os } {
+    let pb = std.bytes.of_str(path)
+    if Os.read_file(pb) != 0 {
+        return .None
+    }
+    let data = os_tls_bytes()
+    .Some(move data)
+}
+
+pub fn os_write_atomic_str(path: str, data: [u8]) -> bool needs { Os } {
+    let pb = std.bytes.of_str(path)
+    Os.write_atomic(pb, data) == 0
+}
+
+pub fn os_unlink_str(path: str) -> bool needs { Os } {
+    let pb = std.bytes.of_str(path)
+    Os.unlink_path(pb) == 0
+}
+
+pub fn os_file_exists_str(path: str) -> bool needs { Os } {
+    let pb = std.bytes.of_str(path)
+    Os.file_exists(pb) != 0
+}
+
+pub fn os_dlerror_str() -> str needs { Os } {
+    if Os.dlerror() == 0 {
+        os_tls_str()
+    } else {
+        ""
+    }
+}
+
+pub fn os_socketpair() -> Option<(i32, i32)> needs { Os } {
+    let out = Vec.filled(2u64, -1i32)
+    if Os.socketpair(mut out) != 0 {
+        return .None
+    }
+    .Some((out[0], out[1]))
+}
+
+pub fn os_ct_eq_str(a: str, b: str) -> bool needs { Os } {
+    let ab = std.bytes.of_str(a)
+    let bb = std.bytes.of_str(b)
+    Os.ct_eq(ab, bb) == 1
+}
+
+pub fn os_write_stdout(text: str) -> bool needs { std.sys.Stdio } {
+    let bytes = std.bytes.of_str(text)
+    try {
+        std.sys.Stdio.write_out(bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+pub fn os_log(msg: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("[ba-daemon] ${msg}")
+}

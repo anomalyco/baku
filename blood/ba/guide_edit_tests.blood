@@ -1,0 +1,439 @@
+namespace ba_cli
+
+priv fn ge_assert_err(res: Result<ParsedEdit, str>, expected: str) {
+    match res {
+        .Ok(_) => assert false
+        .Err(msg) => assert msg == expected
+    }
+}
+
+priv fn ge_assert_guide_err(res: Result<GuideRoute, str>, expected: str) {
+    match res {
+        .Ok(_) => assert false
+        .Err(msg) => assert msg == expected
+    }
+}
+
+test "guide topic normalization and aliases" {
+    let blood_aliases: Vec<str> = ["overview", "blood", "baku", "sdk", "program", "BLOOD", "Sdk"]
+    for a in blood_aliases {
+        assert guide_normalize_topic(a) == .Some(GuideSection.Blood)
+    }
+    let run_aliases: Vec<str> = ["run", "cli", "RUN", "Cli"]
+    for a in run_aliases {
+        assert guide_normalize_topic(a) == .Some(GuideSection.Run)
+    }
+    let edit_aliases: Vec<str> = ["edit", "video", "audio", "mix", "conform", "EDIT"]
+    for a in edit_aliases {
+        assert guide_normalize_topic(a) == .Some(GuideSection.Edit)
+    }
+    let shape_aliases: Vec<str> = ["shape", "model", "modeling", "lod", "uv", "UV"]
+    for a in shape_aliases {
+        assert guide_normalize_topic(a) == .Some(GuideSection.Shape)
+    }
+    let mat_aliases: Vec<str> = ["materials", "mat", "lookdev", "studio"]
+    for a in mat_aliases {
+        assert guide_normalize_topic(a) == .Some(GuideSection.Materials)
+    }
+    let shader_aliases: Vec<str> = ["shaders", "shader", "graph", "nodes"]
+    for a in shader_aliases {
+        assert guide_normalize_topic(a) == .Some(GuideSection.Shaders)
+    }
+    let bake_aliases: Vec<str> = ["bake", "baking", "lightmap", "lightmaps"]
+    for a in bake_aliases {
+        assert guide_normalize_topic(a) == .Some(GuideSection.Bake)
+    }
+    let asset_aliases: Vec<str> = ["assets", "asset", "export", "import", "gltf", "pipeline"]
+    for a in asset_aliases {
+        assert guide_normalize_topic(a) == .Some(GuideSection.Assets)
+    }
+    assert guide_normalize_topic("snow") == .Some(GuideSection.Snow)
+    assert guide_normalize_topic("SNOW") == .Some(GuideSection.Snow)
+    let fluid_aliases: Vec<str> = ["fluid", "liquid", "smoke", "rain"]
+    for a in fluid_aliases {
+        assert guide_normalize_topic(a) == .Some(GuideSection.Fluid)
+    }
+    let rig_aliases: Vec<str> = ["rig", "rigging", "armature", "skin", "ik", "pose"]
+    for a in rig_aliases {
+        assert guide_normalize_topic(a) == .Some(GuideSection.Rig)
+    }
+    let scene_aliases: Vec<str> = ["scene", "anim", "doc", "groups"]
+    for a in scene_aliases {
+        assert guide_normalize_topic(a) == .Some(GuideSection.Scene)
+    }
+    let qa_aliases: Vec<str> = ["qa", "errors", "diagnostics"]
+    for a in qa_aliases {
+        assert guide_normalize_topic(a) == .Some(GuideSection.Qa)
+    }
+    assert guide_normalize_topic("all") == .Some(GuideSection.All)
+    assert guide_normalize_topic("render.frame") == .None
+    assert guide_normalize_topic("The loop") == .None
+    assert guide_normalize_topic("unknown-topic") == .None
+}
+
+test "guide embedded text parity invariants" {
+    assert GUIDE_STUDIO.contains("scene.blood")
+    assert GUIDE_STUDIO.contains("use baku;")
+    assert !GUIDE_STUDIO.contains("ba.session.reset()")
+
+    let lines = GUIDE_MANIFEST.lines()
+    assert lines.len() > 2
+    assert lines[1].trim().starts_with("run ")
+    for line in lines {
+        assert !line.trim().starts_with("blood ")
+    }
+
+    let edit_doc = guide_section_text(GuideSection.Edit)
+    assert edit_doc.starts_with("edit\n")
+    assert edit_doc.contains("ba edit conform")
+    assert edit_doc.contains("ba edit sheet")
+    assert edit_doc.contains("ba edit stem set")
+    assert edit_doc.contains("ba edit master")
+    assert edit_doc.contains("ba edit inspect")
+    assert !edit_doc.contains("--args")
+    assert !edit_doc.contains("--ops")
+    assert !edit_doc.contains("ffmpeg")
+    assert !edit_doc.contains("ffprobe")
+
+    let all_doc = guide_section_text(GuideSection.All)
+    let sections: Vec<GuideSection> = [
+        .Blood, .Run, .Edit, .Shape, .Materials, .Shaders,
+        .Bake, .Assets, .Snow, .Fluid, .Rig, .Scene, .Qa,
+    ]
+    for sec in sections {
+        assert all_doc.contains(guide_section_text(sec))
+    }
+
+    let forbidden: Vec<str> = [
+        "ba.shape", "bpy.ops", "script.run", "ba script",
+        "scene.js", "D.objects", "await ba.", "JavaScript", "javascript",
+    ]
+    for needle in forbidden {
+        assert !GUIDE_MANIFEST.contains(needle)
+        assert !GUIDE_STUDIO.contains(needle)
+        assert !all_doc.contains(needle)
+    }
+}
+
+test "guide arg parsing and routing" {
+    let empty: Vec<str> = []
+    assert parse_guide_args(empty) == .Ok(GuideRoute.Full)
+
+    assert parse_guide_args(["--list"]) == .Ok(GuideRoute.List)
+    assert parse_guide_args(["-l"]) == .Ok(GuideRoute.List)
+    assert parse_guide_args(["shape", "--list"]) == .Ok(GuideRoute.List)
+
+    assert parse_guide_args(["uv"]) == .Ok(GuideRoute.Section(GuideSection.Shape))
+    assert parse_guide_args(["shape", "--help"]) == .Ok(GuideRoute.Section(GuideSection.Shape))
+    assert parse_guide_args(["edit", "-h"]) == .Ok(GuideRoute.Section(GuideSection.Edit))
+    assert parse_guide_args(["--search", "render"]) == .Ok(GuideRoute.Search)
+    assert parse_guide_args(["--errors"]) == .Ok(GuideRoute.Errors { as_json: false })
+    assert parse_guide_args(["--errors", "--json"]) == .Ok(GuideRoute.Errors { as_json: true })
+
+    assert parse_guide_args(["The", "loop"]) == .Ok(GuideRoute.Registry {
+        name: "The loop",
+        as_json: false,
+        full: false,
+    })
+    assert parse_guide_args(["render.frame", "--full"]) == .Ok(GuideRoute.Registry {
+        name: "render.frame",
+        as_json: false,
+        full: true,
+    })
+    assert parse_guide_args(["edit", "--json"]) == .Ok(GuideRoute.Registry {
+        name: "edit",
+        as_json: true,
+        full: false,
+    })
+
+    ge_assert_guide_err(parse_guide_args(["--bogus"]), "unknown flag '--bogus' for describe")
+    ge_assert_guide_err(parse_guide_args(["--errors", "render.frame"]), "--errors takes no command name")
+    ge_assert_guide_err(parse_guide_args(["--full"]), "Expected a topic or command before --full or --json")
+    ge_assert_guide_err(parse_guide_args(["--help"]), "Expected a topic or command before --full or --json")
+}
+
+test "edit help routing and zero-json usage invariants" {
+    let empty: Vec<str> = []
+    assert parse_edit(empty) == .Ok(ParsedEdit.Help)
+    assert parse_edit(["--help"]) == .Ok(ParsedEdit.Help)
+    assert parse_edit(["-h"]) == .Ok(ParsedEdit.Help)
+    assert parse_edit(["help"]) == .Ok(ParsedEdit.Help)
+    assert parse_edit(["conform", "--help"]) == .Ok(ParsedEdit.Help)
+    assert parse_edit(["help", "export"]) == .Ok(ParsedEdit.ExportHelp)
+    assert parse_edit(["export", "--help"]) == .Ok(ParsedEdit.ExportHelp)
+    assert parse_edit(["export", "--project", "reel", "-h"]) == .Ok(ParsedEdit.ExportHelp)
+    assert parse_edit(["help", "mix"]) == .Ok(ParsedEdit.MixHelp)
+    assert parse_edit(["help", "conform"]) == .Ok(ParsedEdit.HelpOp { op: "conform" })
+
+    assert !EDIT_USAGE.contains("--args")
+    assert !EDIT_USAGE.contains("--ops")
+    assert !EDIT_USAGE.contains("{")
+    assert !EDIT_EXPORT_HELP.contains("--args")
+}
+
+test "edit conform and sheet parsing" {
+    let conform_tokens: Vec<str> = [
+        "conform", "--project", "reel", "--images", "frames/*.png", "--hold", "12",
+        "--fps", "24", "--size", "1280x720", "--audio", "track.wav",
+        "--fade-out-ms", "25", "--lufs", "-16", "--true-peak", "-1.5",
+        "--out", "shot.mp4", "--rev", "2", "--gpu", "auto",
+    ]
+    match parse_edit(conform_tokens) {
+        .Ok(.Request(r)) => {
+            assert r.action == "build"
+            assert r.is_conform
+            assert r.project == .Some("reel")
+            assert r.rev == .Some(2u64)
+            assert r.rate == .Some(EditPair { a: 24, b: 1 })
+            assert r.canvas == .Some(EditPair { a: 1280, b: 720 })
+            assert r.images == .Some("frames/*.png")
+            assert r.hold_frames == .Some(12u64)
+            assert r.audio == .Some("track.wav")
+            assert r.fade_out_ms == .Some(25u64)
+            assert r.loudness_lufs == .Some(-16.0)
+            assert r.true_peak_dbtp == .Some(-1.5)
+            assert r.copy_out == .Some("shot.mp4")
+            assert r.gpu == .None
+        }
+        _ => assert false
+    }
+
+    ge_assert_err(parse_edit(["conform", "--hold", "4"]), "--hold requires --images")
+    ge_assert_err(parse_edit(["conform", "--fade-out-ms", "10"]), "--fade-out-ms requires --audio")
+
+    // Standalone image-glob sheet
+    match parse_edit(["sheet", "--project", "reel", "--images", "frames/*.png", "--cols", "3", "--rows", "2", "--labels", "--out", "grid.png"]) {
+        .Ok(.ImageSheet(s)) => {
+            assert s.project == .Some("reel")
+            assert s.images == "frames/*.png"
+            assert s.cols == 3u64
+            assert s.rows == .Some(2u64)
+            assert s.labels
+            assert s.out == "grid.png"
+        }
+        _ => assert false
+    }
+
+    // Project sheet (no --images)
+    match parse_edit(["sheet", "--project", "reel", "--out", "contact.png", "--rev", "5"]) {
+        .Ok(.Request(r)) => {
+            assert r.action == "sheet"
+            assert r.copy_out == .Some("contact.png")
+            assert r.rev == .Some(5u64)
+        }
+        _ => assert false
+    }
+}
+
+test "edit typed mutation subcommands" {
+    let stem_set: Vec<str> = [
+        "stem", "set", "--project", "reel", "--id", "bed", "--role", "music",
+        "--source", "music.wav", "--at", "-120", "--gain-db", "-3",
+        "--fade-in-ms", "10", "--fade-out-ms", "12",
+        "--duck-by", "vo", "--duck-db", "-18", "--rev", "4", "--op-id", "k1",
+    ]
+    match parse_edit(stem_set) {
+        .Ok(.TypedOp(a)) => {
+            assert a.project == .Some("reel")
+            assert a.rev == .Some(4u64)
+            assert a.op_id == .Some("k1")
+            assert a.op == EditOp.StemSet {
+                id: "bed",
+                source: "music.wav",
+                role: .Some("music"),
+                at: .Some(-120i64),
+                gain_db: .Some(-3.0),
+                fade_in_ms: .Some(10u64),
+                fade_out_ms: .Some(12u64),
+                duck_by: .Some("vo"),
+                duck_db: .Some(-18.0),
+            }
+        }
+        _ => assert false
+    }
+    ge_assert_err(parse_edit(["stem", "set", "--source", "a.wav"]), "stem set requires --id")
+    ge_assert_err(parse_edit(["stem", "set", "--id", "a"]), "stem set requires --source")
+    ge_assert_err(parse_edit(["stem", "set", "--id", "a", "--source", "a.wav", "--duck-db", "-6"]), "--duck-db requires --duck-by")
+
+    match parse_edit(["stem", "remove", "--id", "bed"]) {
+        .Ok(.TypedOp(a)) => assert a.op == EditOp.StemRemove { id: "bed" }
+        _ => assert false
+    }
+    ge_assert_err(parse_edit(["stem", "remove"]), "stem remove requires --id")
+
+    match parse_edit(["master", "--lufs", "-16", "--true-peak", "-1.5"]) {
+        .Ok(.TypedOp(a)) => assert a.op == EditOp.MasteringSet {
+            loudness_lufs: .Some(-16.0),
+            true_peak_dbtp: .Some(-1.5),
+        }
+        _ => assert false
+    }
+    match parse_edit(["mastering.set", "--lufs", "-14"]) {
+        .Ok(.TypedOp(a)) => assert a.op == EditOp.MasteringSet {
+            loudness_lufs: .Some(-14.0),
+            true_peak_dbtp: .None,
+        }
+        _ => assert false
+    }
+    ge_assert_err(parse_edit(["master"]), "master requires --lufs and/or --true-peak")
+    ge_assert_err(parse_edit(["master", "--lufs", "NaN"]), "--lufs must be finite")
+    ge_assert_err(parse_edit(["master", "--true-peak", "-inf"]), "--true-peak must be finite")
+    ge_assert_err(parse_edit(["master", "--lufs", "abc"]), "--lufs needs a number")
+
+    match parse_edit(["overlay", "set", "--id", "card", "--path", "card.png", "--start", "240", "--end", "312", "--fade-in", "6", "--fade-out", "6", "--z", "-2"]) {
+        .Ok(.TypedOp(a)) => assert a.op == EditOp.OverlaySet {
+            id: "card",
+            path: "card.png",
+            start: 240u64,
+            end: 312u64,
+            fade_in: .Some(6u64),
+            fade_out: .Some(6u64),
+            z: .Some(-2i64),
+        }
+        _ => assert false
+    }
+    ge_assert_err(parse_edit(["overlay", "set", "--id", "c", "--path", "c.png", "--start", "1"]), "overlay set requires --end")
+
+    match parse_edit(["overlay", "remove", "--id", "card"]) {
+        .Ok(.TypedOp(a)) => assert a.op == EditOp.OverlayRemove { id: "card" }
+        _ => assert false
+    }
+    ge_assert_err(parse_edit(["overlay", "remove"]), "overlay remove requires --id")
+
+    match parse_edit(["take", "pick", "--shot", "impact", "--take", "hot"]) {
+        .Ok(.TypedOp(a)) => assert a.op == EditOp.TakePick { shot: "impact", take: "hot" }
+        _ => assert false
+    }
+    ge_assert_err(parse_edit(["take", "pick", "--shot", "impact"]), "take pick requires --take")
+}
+
+test "edit inspect build verify export and other actions" {
+    match parse_edit(["inspect", "--audio", "film.mp4"]) {
+        .Ok(.Request(r)) => {
+            assert r.action == "get"
+            assert r.audio == .Some("film.mp4")
+            assert !r.mix
+            assert !r.meter
+        }
+        _ => assert false
+    }
+    match parse_edit(["inspect", "--mix", "--meter", "--range", "10:20"]) {
+        .Ok(.Request(r)) => {
+            assert r.action == "get"
+            assert r.mix
+            assert r.meter
+            assert r.range == .Some(EditPair { a: 10, b: 20 })
+        }
+        _ => assert false
+    }
+
+    match parse_edit(["build", "--project", "reel", "--rev", "7", "--out", "shot.mp4", "--gpu"]) {
+        .Ok(.Request(r)) => {
+            assert r.action == "build"
+            assert !r.is_conform
+            assert r.rev == .Some(7u64)
+            assert r.copy_out == .Some("shot.mp4")
+            assert r.gpu == .Some(true)
+        }
+        _ => assert false
+    }
+    match parse_edit(["build", "--gpu", "false"]) {
+        .Ok(.Request(r)) => assert r.gpu == .Some(false)
+        _ => assert false
+    }
+    ge_assert_err(parse_edit(["build", "--gpu", "maybe"]), "--gpu requires auto, true or false")
+    ge_assert_err(parse_edit(["verify", "--gpu"]), "--gpu requires build, conform or export")
+
+    // --stems is a bool switch ONLY on verify
+    match parse_edit(["verify", "--stems", "--rev", "3"]) {
+        .Ok(.Request(r)) => {
+            assert r.action == "verify"
+            assert r.verify_stems
+            assert r.rev == .Some(3u64)
+        }
+        _ => assert false
+    }
+    ge_assert_err(parse_edit(["verify", "--stems=false"]), "--stems takes no value")
+
+    // On export, --stems takes a comma-separated list
+    match parse_edit(["export", "--project", "reel", "--out", "check", "--audio-only", "--stems", "a, b"]) {
+        .Ok(.Request(r)) => {
+            assert r.action == "export"
+            assert r.out == .Some("check")
+            assert r.audio_only
+            let expected: Vec<str> = ["a", "b"]
+            assert r.export_stems == .Some(expected)
+        }
+        _ => assert false
+    }
+    match parse_edit(["export", "--out", "pkg", "--format", "take"]) {
+        .Ok(.Request(r)) => {
+            assert r.action == "export"
+            assert r.out == .Some("pkg")
+            assert !r.audio_only
+        }
+        _ => assert false
+    }
+    ge_assert_err(parse_edit(["export", "--audio-only=true"]), "--audio-only takes no value")
+    ge_assert_err(parse_edit(["export", "--audio-only", "--format", "take"]), "choose --audio-only or --format take")
+    ge_assert_err(parse_edit(["export", "--format", "mp4"]), "export supports --format take")
+    ge_assert_err(parse_edit(["export", "--stem", "a", "--stems", "a,b"]), "choose --stem or --stems")
+
+    // sync, resolve, snapshot, init, apply (including legacy compat pass-through)
+    match parse_edit(["--sync", "--pick-latest"]) {
+        .Ok(.Request(r)) => {
+            assert r.action == "sync"
+            assert r.pick_latest
+        }
+        _ => assert false
+    }
+    match parse_edit(["resolve", "s01", "--source", "shots/s01.blend"]) {
+        .Ok(.Request(r)) => {
+            assert r.action == "resolve"
+            assert r.shot == .Some("s01")
+            assert r.source == .Some("shots/s01.blend")
+        }
+        _ => assert false
+    }
+    match parse_edit(["snapshot", "save", "v1"]) {
+        .Ok(.Request(r)) => {
+            assert r.action == "snapshot.save"
+            assert r.name == .Some("v1")
+        }
+        _ => assert false
+    }
+    match parse_edit(["apply", "--rev", "42", "--rate", "24/1", "--ops", "@ops.txt"]) {
+        .Ok(.Request(r)) => {
+            assert r.action == "apply"
+            assert r.rev == .Some(42u64)
+            assert r.rate == .Some(EditPair { a: 24, b: 1 })
+            assert r.legacy_ops == .Some("@ops.txt")
+        }
+        _ => assert false
+    }
+}
+
+test "edit rejects duplicates unknown actions and ambiguous rates" {
+    ge_assert_err(parse_edit(["get", "--rev", "1", "--rev", "2"]), "--rev given more than once")
+    ge_assert_err(parse_edit(["resolve", "s01", "--shot", "s02"]), "--shot given more than once")
+    ge_assert_err(parse_edit(["bogus"]), "unknown edit action 'bogus'")
+    ge_assert_err(parse_edit(["stem"]), "stem needs set or remove")
+    ge_assert_err(parse_edit(["stem", "--id", "x"]), "stem needs set or remove")
+    ge_assert_err(parse_edit(["overlay"]), "overlay needs set or remove")
+    ge_assert_err(parse_edit(["take"]), "take needs pick")
+    ge_assert_err(parse_edit(["snapshot"]), "snapshot needs save, restore or diff")
+    ge_assert_err(parse_edit(["stem", "wipe"]), "unknown edit action 'stem.wipe'")
+    ge_assert_err(parse_edit(["build", "extra"]), "unexpected argument 'extra'")
+    ge_assert_err(parse_edit(["build", "--nope", "1"]), "unknown flag '--nope'")
+    ge_assert_err(parse_edit(["build", "--rev"]), "--rev needs a value")
+    ge_assert_err(parse_edit(["build", "--rev", "--out", "a.mp4"]), "--rev needs a value")
+
+    // Rate / fps validation
+    assert parse_edit_rate_or_fps("24", "fps") == .Ok(EditPair { a: 24, b: 1 })
+    assert parse_edit_rate_or_fps("30000/1001", "fps") == .Ok(EditPair { a: 30000, b: 1001 })
+    ge_assert_err(parse_edit(["init", "--fps", "24", "--rate", "24/1"]), "choose --fps or --rate, not both")
+    ge_assert_err(parse_edit(["conform", "--fps", "0"]), "--fps must be positive")
+    ge_assert_err(parse_edit(["init", "--rate", "24"]), "--rate: NUM/NUM")
+    ge_assert_err(parse_edit(["init", "--rate", "24/x"]), "--rate needs a number")
+    ge_assert_err(parse_edit(["init", "--size", "1920"]), "--size: NUMxNUM")
+}

@@ -1,0 +1,299 @@
+namespace ba_daemon
+
+// Fast, zero-JSON, packed little-endian binary writer and bounds-checked reader.
+
+pub struct BinWriter {
+    pub buf: std.bytes.Bytes,
+}
+
+pub fn BinWriter.new() -> BinWriter {
+    BinWriter { buf: std.bytes.Bytes.new() }
+}
+
+pub fn BinWriter.with_capacity(cap: u64) -> BinWriter {
+    BinWriter { buf: std.bytes.Bytes.with_capacity(cap) }
+}
+
+pub fn BinWriter.len(w: BinWriter) -> u64 {
+    w.buf.len()
+}
+
+pub fn BinWriter.is_empty(w: BinWriter) -> bool {
+    w.buf.is_empty()
+}
+
+pub fn BinWriter.clear(mut w: BinWriter) {
+    w.buf.clear()
+}
+
+pub fn BinWriter.write_u8(mut w: BinWriter, v: u8) {
+    w.buf.push_byte(v)
+}
+
+pub fn BinWriter.write_bool(mut w: BinWriter, v: bool) {
+    w.buf.push_byte(if v { 1u8 } else { 0u8 })
+}
+
+pub fn BinWriter.write_u16(mut w: BinWriter, v: u16) {
+    w.buf.push_u16_le(v)
+}
+
+pub fn BinWriter.write_u32(mut w: BinWriter, v: u32) {
+    w.buf.push_u32_le(v)
+}
+
+pub fn BinWriter.write_i32(mut w: BinWriter, v: i32) {
+    w.buf.push_u32_le(v.to_u32())
+}
+
+pub fn BinWriter.write_u64(mut w: BinWriter, v: u64) {
+    w.buf.push_u64_le(v)
+}
+
+pub fn BinWriter.write_i64(mut w: BinWriter, v: i64) {
+    w.buf.push_u64_le(v.to_u64())
+}
+
+pub fn BinWriter.write_bytes(mut w: BinWriter, data: [u8]) {
+    w.buf.push_bytes(data)
+}
+
+pub fn BinWriter.write_lp(mut w: BinWriter, data: [u8]) {
+    w.buf.push_u32_le(data.len().to_u32())
+    w.buf.push_bytes(data)
+}
+
+pub fn BinWriter.write_lp_str(mut w: BinWriter, s: str) {
+    w.buf.push_u32_le(s.len().to_u32())
+    w.buf.push_str(s)
+}
+
+pub fn BinWriter.into_vec(move w: BinWriter) -> Vec<u8> {
+    std.bytes.Bytes.into_vec(move w.buf)
+}
+
+pub fn BinWriter.view_of(w: BinWriter) -> [u8] {
+    w.buf.view_of()
+}
+
+pub struct BinReader {
+    pub data: [u8],
+    pub pos: u64,
+    pub ok: bool,
+}
+
+pub fn BinReader.new(data: [u8]) -> BinReader {
+    BinReader { data: data, pos: 0u64, ok: true }
+}
+
+pub fn BinReader.remaining(r: BinReader) -> u64 {
+    if r.pos >= r.data.len() { 0u64 } else { r.data.len() - r.pos }
+}
+
+pub fn BinReader.is_eof(r: BinReader) -> bool {
+    r.pos >= r.data.len()
+}
+
+pub fn BinReader.read_u8(mut r: BinReader) -> Option<u8> {
+    if !r.ok || r.data.len() - r.pos < 1u64 {
+        r.ok = false
+        return .None
+    }
+    let v = r.data[r.pos]
+    r.pos = r.pos + 1u64
+    .Some(v)
+}
+
+pub fn BinReader.read_bool(mut r: BinReader) -> Option<bool> {
+    match r.read_u8() {
+        .Some(v) => .Some(v != 0u8),
+        .None => .None,
+    }
+}
+
+pub fn BinReader.read_u16(mut r: BinReader) -> Option<u16> {
+    if !r.ok || r.data.len() - r.pos < 2u64 {
+        r.ok = false
+        return .None
+    }
+    let v = std.bytes.load_u16_le(r.data, r.pos)
+    r.pos = r.pos + 2u64
+    .Some(v)
+}
+
+pub fn BinReader.read_u32(mut r: BinReader) -> Option<u32> {
+    if !r.ok || r.data.len() - r.pos < 4u64 {
+        r.ok = false
+        return .None
+    }
+    let v = std.bytes.load_u32_le(r.data, r.pos)
+    r.pos = r.pos + 4u64
+    .Some(v)
+}
+
+pub fn BinReader.read_i32(mut r: BinReader) -> Option<i32> {
+    if !r.ok || r.data.len() - r.pos < 4u64 {
+        r.ok = false
+        return .None
+    }
+    let v = std.bytes.load_i32_le(r.data, r.pos)
+    r.pos = r.pos + 4u64
+    .Some(v)
+}
+
+pub fn BinReader.read_u64(mut r: BinReader) -> Option<u64> {
+    if !r.ok || r.data.len() - r.pos < 8u64 {
+        r.ok = false
+        return .None
+    }
+    let v = std.bytes.load_u64_le(r.data, r.pos)
+    r.pos = r.pos + 8u64
+    .Some(v)
+}
+
+pub fn BinReader.read_i64(mut r: BinReader) -> Option<i64> {
+    if !r.ok || r.data.len() - r.pos < 8u64 {
+        r.ok = false
+        return .None
+    }
+    let v = std.bytes.load_i64_le(r.data, r.pos)
+    r.pos = r.pos + 8u64
+    .Some(v)
+}
+
+pub fn BinReader.read_bytes(mut r: BinReader, n: u64) -> Option<Vec<u8>> {
+    if !r.ok || r.data.len() - r.pos < n {
+        r.ok = false
+        return .None
+    }
+    let out = slice_to_vec(r.data[r.pos..r.pos + n])
+    r.pos = r.pos + n
+    .Some(move out)
+}
+
+pub fn BinReader.read_rest(mut r: BinReader) -> Vec<u8> {
+    if !r.ok || r.pos >= r.data.len() {
+        return Vec.new<u8>()
+    }
+    let end = r.data.len()
+    let out = slice_to_vec(r.data[r.pos..end])
+    r.pos = end
+    out
+}
+
+pub fn BinReader.read_lp(mut r: BinReader) -> Option<Vec<u8>> {
+    let .Some(n32) = r.read_u32() else {
+        return .None
+    }
+    let n = n32.to_u64()
+    if r.data.len() - r.pos < n {
+        r.ok = false
+        return .None
+    }
+    let out = slice_to_vec(r.data[r.pos..r.pos + n])
+    r.pos = r.pos + n
+    .Some(move out)
+}
+
+pub fn BinReader.read_lp_str(mut r: BinReader) -> Option<str> {
+    let .Some(n32) = r.read_u32() else {
+        return .None
+    }
+    let n = n32.to_u64()
+    if r.data.len() - r.pos < n {
+        r.ok = false
+        return .None
+    }
+    let start = r.pos
+    r.pos = r.pos + n
+    let s = try {
+        std.text.from_utf8_slice(r.data[start..start + n])?
+    } catch {
+        std.Malformed { .. } => {
+            r.ok = false
+            return .None
+        },
+    }
+    .Some(move s)
+}
+
+pub fn slice_to_vec(data: [u8]) -> Vec<u8> {
+    if data.is_empty() {
+        return Vec.new<u8>()
+    }
+    let b = std.bytes.Bytes.with_capacity(data.len())
+    b.push_bytes(data)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+pub fn str_to_bytes(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+pub fn u64_to_hex(v: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out = std.text.with_capacity(16u64)
+    let i: u64 = 0
+    while i < 16u64 {
+        let shift = (15u64 - i) * 4u64
+        let nib = (v >> shift) & 15u64
+        std.text.push_byte(mut out, digits.byte(nib))
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn codec_u64_le(v: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(8u64)
+    b.push_u64_le(v)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn codec_i32_le(v: i32) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(4u64)
+    b.push_u32_le(v.to_u32())
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn codec_decode_bsl_bytes(data: [u8]) -> Vec<Vec<u8>> {
+    let out = Vec.new<Vec<u8>>()
+    let r = BinReader.new(data)
+    let .Some(count) = r.read_u32() else {
+        return out
+    }
+    let i: u64 = 0
+    let n = count.to_u64()
+    while i < n {
+        let .Some(item) = r.read_lp() else {
+            break
+        }
+        out.push(move item)
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn codec_encode_bsl_strs(items: Vec<str>) -> Vec<u8> {
+    let w = BinWriter.new()
+    w.write_u32(items.len().to_u32())
+    let i: u64 = 0
+    while i < items.len() {
+        w.write_lp_str(items[i])
+        i = i + 1u64
+    }
+    BinWriter.into_vec(move w)
+}

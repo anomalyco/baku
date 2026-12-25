@@ -1,0 +1,21 @@
+Package {
+    name: "ba_bridge"
+    version: "0.1.0"
+    ffi: .Some { value: Ffi {
+        symbols: ["ba_eng_*", "ba_farm_run", "ba_cli_dispatch"]
+        macos: Link {
+            libs: ["ba_ffi"]
+            ld_flags: [
+                "-Wl,-rpath,@executable_path/../lib"
+                "-Wl,-rpath,@loader_path/../lib"
+            ]
+        }
+        linux: Link {
+            libs: ["ba_ffi"]
+            ld_flags: [
+                "-Wl,-rpath,$$ORIGIN"
+                "-Wl,-rpath,$$ORIGIN/lib"
+            ]
+        }
+    } }
+}

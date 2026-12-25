@@ -96,7 +96,7 @@ fn manager_with(
         ..Default::default()
     };
     let mut manager = SessionManager::new(Some(root.join("rt")), base);
-    let launcher = DaemonLauncher::new(env!("CARGO_BIN_EXE_ba-daemon"))
+    let launcher = DaemonLauncher::new(common::daemon_bin())
         .env("BAKU_CONFIG", config_file.as_os_str())
         .env("BAKU_GPU_SLOT_PREFIX", prefix.as_os_str())
         .env("BAKU_GPU_SLOTS", "2")
@@ -1043,7 +1043,7 @@ fn a_request_during_checkpoint_joins_the_handoff_and_edits_once() {
             session_id: id.into(),
             runtime_dir: Some(root),
             respect_env: true,
-            daemon_bin: Some(PathBuf::from(env!("CARGO_BIN_EXE_ba-daemon"))),
+            daemon_bin: Some(common::daemon_bin()),
             ..Default::default()
         });
         let code = "const o=D.objects.get('ParkedCube'); o.location.x += 1; return o.location.x;";

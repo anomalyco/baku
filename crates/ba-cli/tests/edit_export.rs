@@ -5,7 +5,7 @@ use std::{fs, process::Command};
 fn export_project_file_with_dissolve() {
     let dir = tempfile::tempdir().unwrap();
     let run = |args: &[&str]| {
-        let r = Command::new(env!("CARGO_BIN_EXE_ba"))
+        let r = Command::new(ba_bin())
             .current_dir(dir.path())
             .arg("edit")
             .args(args)
@@ -73,7 +73,7 @@ fn verified_adapter_lowers_handles_ties_repeats_and_stems() {
                {"id":"b","shot":"a","at":[1,3],"source_in":0,"ramp":[[0,0],[2,0]]}],
       "stems":[{"id":"voice","source":"voice.wav","at":12,"samples":1000}]});
     let run = |args: &[&str]| {
-        let r = Command::new(env!("CARGO_BIN_EXE_ba"))
+        let r = Command::new(ba_bin())
             .current_dir(dir.path())
             .env("BAKU_RUNTIME_DIR", dir.path().join("runtime"))
             .env("BAKU_GPU", "0")
@@ -166,7 +166,7 @@ fn audio_only_export_matches_take_and_is_inspectable_without_a_project_file() ->
                  {"id":"bed","source":"in.wav","role":"music","duck":{"key":"voice","duck_db":-9},
                   "fx":[{"kind":"highpass","hz":80},{"kind":"denoise"}]}]});
     let run = |args: &[&str]| -> anyhow::Result<Value> {
-        let r = Command::new(env!("CARGO_BIN_EXE_ba"))
+        let r = Command::new(ba_bin())
             .current_dir(root)
             .arg("edit")
             .args(args)
@@ -237,4 +237,13 @@ fn audio_only_export_matches_take_and_is_inspectable_without_a_project_file() ->
     );
     assert!(!root.join("bad").exists());
     Ok(())
+}
+
+#[allow(dead_code)]
+fn ba_bin() -> std::path::PathBuf {
+    std::env::var_os("BAKU_TEST_BA_BIN")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("BAKU_BIN").filter(|v| !v.is_empty()))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_BIN_EXE_ba")))
 }

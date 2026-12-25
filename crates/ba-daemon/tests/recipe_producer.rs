@@ -41,7 +41,7 @@ impl Daemon {
         let socket = root.join("d.sock");
         let log = root.join("daemon.log");
         let file = std::fs::File::create(&log).unwrap();
-        let mut command = Command::new(env!("CARGO_BIN_EXE_ba-daemon"));
+        let mut command = Command::new(daemon_bin());
         command
             .env("BAKU_RUNTIME_DIR", root.join("rt"))
             .env("BAKU_TOKEN", "t")
@@ -283,4 +283,13 @@ sc.collection.objects.link(D.objects.new('Key', D.lights.new('Key', 'SUN')));"})
     daemon.call("session.shutdown", json!({}));
     drop(daemon);
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[allow(dead_code)]
+fn daemon_bin() -> std::path::PathBuf {
+    std::env::var_os("BAKU_TEST_DAEMON_BIN")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("BAKU_DAEMON_BIN").filter(|v| !v.is_empty()))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_BIN_EXE_ba-daemon")))
 }

@@ -49,7 +49,7 @@ struct CachedRegistryEntry {
     registry: Arc<ba_ext::Registry>,
 }
 
-pub(super) fn resolve_extensions_project(extensions: Option<&str>) -> Option<std::path::PathBuf> {
+pub(crate) fn resolve_extensions_project(extensions: Option<&str>) -> Option<std::path::PathBuf> {
     extensions
         .filter(|v| !v.is_empty())
         .map(std::path::PathBuf::from)
@@ -66,7 +66,7 @@ pub(super) fn resolve_extensions_project(extensions: Option<&str>) -> Option<std
 ///
 /// Stats `baku.extensions.lock` in `~1 us` and only re-hashes / reloads `ba_ext::Registry::new`
 /// when `(mtime_ns, len)` (or policy file metadata) actually changed.
-pub(super) fn cached_registry(
+pub(crate) fn cached_registry(
     project: Option<std::path::PathBuf>,
 ) -> io::Result<Arc<ba_ext::Registry>> {
     use std::collections::HashMap;
@@ -163,7 +163,7 @@ pub(super) fn cached_registry(
     Ok(registry)
 }
 
-pub(super) const BKU2_ANIM_EDIT_OPS: [&str; 5] = ANIM_EDIT_OPS;
+pub(crate) const BKU2_ANIM_EDIT_OPS: [&str; 5] = ANIM_EDIT_OPS;
 
 #[derive(Clone, Copy)]
 enum ReplyKind {

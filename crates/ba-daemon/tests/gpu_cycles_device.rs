@@ -335,7 +335,7 @@ fn a_gpu_session_resolves_reports_and_admits_its_cycles_device() {
     )
     .expect("write config");
 
-    let mut daemon = std::process::Command::new(env!("CARGO_BIN_EXE_ba-daemon"))
+    let mut daemon = std::process::Command::new(daemon_bin())
         .args(["--gpu", "--session", "device-check", "--socket"])
         .arg(&socket)
         .env("BAKU_RUNTIME_DIR", &root)
@@ -365,4 +365,13 @@ fn a_gpu_session_resolves_reports_and_admits_its_cycles_device() {
     if let Err(panic) = result {
         std::panic::resume_unwind(panic);
     }
+}
+
+#[allow(dead_code)]
+fn daemon_bin() -> std::path::PathBuf {
+    std::env::var_os("BAKU_TEST_DAEMON_BIN")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("BAKU_DAEMON_BIN").filter(|v| !v.is_empty()))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_BIN_EXE_ba-daemon")))
 }

@@ -315,11 +315,7 @@ fn scene_requests_follow_queued_jobs_and_control_does_not_wait() {
     let socket = root.join("ba-job-order.sock");
     let config_path = root.join("config.json");
 
-    let client_socket = socket.clone();
-    let clients = thread::spawn(move || client_scenario(&client_socket));
-
-    // Blender init (init_gpu = false) happens on this thread, exactly once.
-    let served = ba_daemon::serve_session_with(ServerOptions {
+    let opts = ServerOptions {
         socket_path: socket.clone(),
 
         runtime_root: socket.parent().unwrap().to_path_buf(),
@@ -330,7 +326,20 @@ fn scene_requests_follow_queued_jobs_and_control_does_not_wait() {
         config_path: Some(config_path),
         max_jobs_retained: 64,
         log_level: Some("error".to_string()),
-    });
+    };
+    if let Some(bin) = common::external_daemon_bin() {
+        let client_socket = socket.clone();
+        common::run_external_daemon(&bin, &opts, move |_| client_scenario(&client_socket));
+        assert!(!socket.exists(), "socket file must not survive shutdown");
+        let _ = fs::remove_dir_all(&root);
+        return;
+    }
+
+    let client_socket = socket.clone();
+    let clients = thread::spawn(move || client_scenario(&client_socket));
+
+    // Blender init (init_gpu = false) happens on this thread, exactly once.
+    let served = ba_daemon::serve_session_with(opts);
 
     let client_result = clients.join();
     assert!(

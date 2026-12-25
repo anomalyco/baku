@@ -24,7 +24,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
-const BIN: &str = env!("CARGO_BIN_EXE_ba-daemon");
+fn daemon_bin() -> std::path::PathBuf {
+    std::env::var_os("BAKU_TEST_DAEMON_BIN")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("BAKU_DAEMON_BIN").filter(|v| !v.is_empty()))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_BIN_EXE_ba-daemon")))
+}
 
 struct SessionGuard {
     manager: SessionManager,
@@ -160,7 +166,7 @@ fn setup_humanoid_studio_scene(session_name: &str) -> Result<(SessionGuard, Path
     let rt = root.join("rt");
     let mut manager = SessionManager::new(Some(rt.clone()), Default::default());
     manager.set_init_gpu(false);
-    manager.set_daemon_launcher(DaemonLauncher::new(BIN).env("BA_OFFLINE", "1"));
+    manager.set_daemon_launcher(DaemonLauncher::new(daemon_bin()).env("BA_OFFLINE", "1"));
     let client = manager.ensure_running(session_name)?;
     client.call_simple("session.reset")?;
 
@@ -782,7 +788,7 @@ fn bku2_broker_watch_and_control_sockets_enforce_read_write_split() -> Result<()
     )?;
 
     let mut broker = BrokerGuard(
-        Command::new(BIN)
+        Command::new(daemon_bin())
             .args(["--farm-home", "--resume"])
             .env("BAKU_CONFIG", config_dir.join("config.json"))
             .env("XDG_CONFIG_HOME", root)

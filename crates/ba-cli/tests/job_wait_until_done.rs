@@ -25,7 +25,7 @@ impl Runtime {
     }
 
     fn command(&self, session: &str, args: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_ba"));
+        let mut command = Command::new(ba_bin());
         command
             .args(["--session", session])
             .args(args)
@@ -56,7 +56,7 @@ impl Runtime {
 
 impl Drop for Runtime {
     fn drop(&mut self) {
-        let _ = Command::new(env!("CARGO_BIN_EXE_ba"))
+        let _ = Command::new(ba_bin())
             .args(["daemon", "stop", "--all", "--kill"])
             .env("BAKU_RUNTIME_DIR", &self.0)
             .output();
@@ -269,4 +269,13 @@ fn pooled_sessions_survive_reconnect_and_route_jobs_by_handle() {
     mcp.call(9, "session_shutdown", json!({"session":b}), meta.clone());
     let (list, _) = mcp.call(10, "session_list", json!({}), meta);
     assert_eq!(list["sessions"], json!([]));
+}
+
+#[allow(dead_code)]
+fn ba_bin() -> std::path::PathBuf {
+    std::env::var_os("BAKU_TEST_BA_BIN")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("BAKU_BIN").filter(|v| !v.is_empty()))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_BIN_EXE_ba")))
 }

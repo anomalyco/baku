@@ -1,0 +1,1046 @@
+namespace ba_daemon
+
+// Shared wire-protocol constants, preface detection, BKU1 & BKU2 packed LE
+// framing helpers, legacy v6 BE framing helpers, and interruptible socket I/O.
+//
+// Zero JSON, zero std.Unsafe. All BKU1/BKU2 multi-byte integers are packed
+// little-endian; legacy v6 frame length prefixes are 4-byte big-endian.
+
+// --- Shared protocol constants (matches crates/ba-protocol) ---
+pub const PROTOCOL_VERSION: u32 = 6
+pub const KEEPALIVE_INTERVAL_MS: u64 = 200
+pub const KEEPALIVE_INTERVAL_NS: u64 = 200000000
+pub const LEGACY_MAX_FRAME_BYTES: u64 = 33554432
+pub const SERVER_WRITE_TIMEOUT_MS: i32 = 30000
+pub const SERVER_POLL_SLICE_MS: i32 = 200
+priv const PROTO_RECV_CHUNK_MAX: u64 = 65536
+
+// --- BKU1 constants (matches crates/ba-ui-rpc/src/binary.rs) ---
+pub const BKU1_PREFACE_LEN: u64 = 4
+pub const BKU1_ENVELOPE_LEN: u64 = 12
+// Matches ba_protocol::watch::HEADER (4 << 20 = 4 MiB).
+pub const BKU1_MAX_REQUEST_BODY: u64 = 4194304
+
+// Request envelope flags (FLAG_TOKEN and FLAG_PEER are mutually exclusive).
+pub const BKU1_FLAG_NONE: u8 = 0
+pub const BKU1_FLAG_TOKEN: u8 = 1
+pub const BKU1_FLAG_PEER: u8 = 2
+
+// Reply opcodes used directly by the daemon host.
+pub const BKU1_OP_ERROR: u8 = 0x80
+pub const BKU1_OP_HEARTBEAT: u8 = 0x81
+pub const OP_HOST_CAPS_REPLY: u8 = 0x9b
+
+// Request opcodes from crates/ba-ui-rpc/src/binary/types.rs + 0x1b HostCaps.
+pub const OP_SESSION_LIST: u8 = 0x01
+pub const OP_SESSION_WATCH: u8 = 0x02
+pub const OP_SCENE_SNAPSHOT: u8 = 0x03
+pub const OP_SCENE_PREVIEW: u8 = 0x04
+pub const OP_SCENE_SET_FRAME: u8 = 0x05
+pub const OP_SCENE_PLAYBACK_PACK: u8 = 0x06
+pub const OP_EXT_LIST: u8 = 0x07
+pub const OP_EXT_PANEL: u8 = 0x08
+pub const OP_EXT_INVOKE: u8 = 0x09
+pub const OP_SCENE_LINT: u8 = 0x0a
+pub const OP_EXT_OVERLAY: u8 = 0x0c
+pub const OP_ANIM_KEYS_LIST: u8 = 0x0d
+pub const OP_ANIM_KEYS_EDIT: u8 = 0x0e
+pub const OP_SESSION_INFO: u8 = 0x0f
+pub const OP_RENDER_FRAME: u8 = 0x10
+pub const OP_RENDER_SEQUENCE: u8 = 0x1a
+pub const OP_HOST_CAPS: u8 = 0x1b
+pub const OP_EDIT_PEERS: u8 = 0x20
+pub const OP_EDIT_LIST_PROJECTS: u8 = 0x21
+pub const OP_EDIT_SNAPSHOT: u8 = 0x22
+pub const OP_EDIT_FRAME: u8 = 0x23
+pub const OP_EDIT_APPLY: u8 = 0x24
+pub const OP_EDIT_BUILD: u8 = 0x25
+pub const OP_EDIT_BUILD_STATUS: u8 = 0x26
+pub const OP_EDIT_PEER_NAMES: u8 = 0x27
+pub const OP_FARM_WATCH: u8 = 0x30
+
+// Exact error strings produced by binary.rs, binary/value.rs, and std::io::Error.
+pub const BKU1_ERR_INVALID_FRAME: str = "invalid baku.bin-rpc/1 frame"
+pub const BKU1_ERR_AUTH: str = "AUTH_ERROR"
+pub const BKU1_ERR_PERMISSION_DENIED: str = "PERMISSION_DENIED"
+pub const BKU1_ERR_SESSION_CODE: str = "SESSION_ERROR"
+pub const BKU1_ERR_SESSION_DEFAULT: str = "session error"
+pub const BKU1_ERR_INVALID_INPUT: str = "invalid input parameter"
+pub const BKU1_ERR_UNEXPECTED_EOF: str = "failed to fill whole buffer"
+
+// --- BKU2 constants (matches crates/ba-ui-rpc/src/bku2.rs) ---
+pub const BKU2_PROTO_VERSION: u32 = 2
+pub const BKU2_SCHEMA_HASH_STR: str = "BKU2_BSG1_BMOT1_V2_SCHEMA_000001"
+pub const BKU2_DEFAULT_INLINE_LIMIT: u32 = 32768
+pub const BKU2_DEFAULT_CREDIT_BYTES: u64 = 16777216
+pub const BKU2_CHUNK_HEADER_LEN: u64 = 12
+pub const BKU2_BULK_MAX_CHUNK_LEN: u64 = 65536
+pub const BKU2_MAX_NON_BULK_CHUNK_LEN: u64 = 16777216
+// ba_protocol::watch::HEADER (4 MiB) + TOTAL (128 MiB) = 132 MiB.
+pub const BKU2_MAX_FRAME_BYTES: u64 = 138412032
+pub const BKU2_MAX_INFLIGHT_STREAMS: u64 = 64
+
+pub const BKU2_CAP_REGION_FD: u32 = 0x01
+pub const BKU2_CAP_POOL_SLOT: u32 = 0x02
+pub const BKU2_CAP_BMOT_CHUNKS: u32 = 0x04
+pub const BKU2_CAP_BSG1_SLABS: u32 = 0x08
+pub const BKU2_ALL_REMOTE_CAPS: u32 = 0x0c
+pub const BKU2_ALL_LOCAL_CAPS: u32 = 0x0f
+
+pub const BKU2_PRIO_CONTROL: u8 = 100
+pub const BKU2_PRIO_INTERACTIVE: u8 = 80
+pub const BKU2_PRIO_OUTPUT: u8 = 40
+pub const BKU2_PRIO_BULK: u8 = 10
+
+pub const BKU2_LANE_CONTROL: u8 = 0
+pub const BKU2_LANE_INTERACTIVE: u8 = 1
+pub const BKU2_LANE_OUTPUT: u8 = 2
+pub const BKU2_LANE_BULK: u8 = 3
+
+pub const BKU2_FLAG_FIRST: u8 = 0x01
+pub const BKU2_FLAG_LAST: u8 = 0x02
+pub const BKU2_FLAG_HAS_SCM_FD: u8 = 0x04
+pub const BKU2_KNOWN_FLAGS: u8 = 0x07
+
+pub const BKU2_FK_HELLO: u8 = 1
+pub const BKU2_FK_CONTROL: u8 = 2
+pub const BKU2_FK_STATE: u8 = 3
+pub const BKU2_FK_GET_BLOBS: u8 = 4
+pub const BKU2_FK_BLOB_DATA: u8 = 5
+pub const BKU2_FK_EPHEMERAL: u8 = 6
+pub const BKU2_FK_ACTION: u8 = 7
+pub const BKU2_FK_REPLY: u8 = 8
+
+pub const BKU2_TOPIC_SCENE: u8 = 1
+pub const BKU2_TOPIC_STUDIO_PANEL: u8 = 2
+pub const BKU2_TOPIC_STUDIO_OVERLAY: u8 = 3
+pub const BKU2_TOPIC_ANIM_TIMELINE: u8 = 4
+pub const BKU2_TOPIC_CYCLES_LIVE: u8 = 5
+pub const BKU2_TOPIC_EXT_STATE: u8 = 9
+
+pub const BKU2_EPH_LIVE_BONE_POSE: u8 = 1
+pub const BKU2_EPH_CYCLES_PROGRESSIVE: u8 = 2
+pub const BKU2_EPH_EXT_STATE: u8 = 5
+pub const BKU2_EPH_EXT_OVERLAY: u8 = 6
+
+pub const BKU2_REPLY_OK: u8 = 0
+pub const BKU2_REPLY_ERR: u8 = 1
+pub const BKU2_REPLY_CANCELLED: u8 = 2
+pub const BKU2_REPLY_SUPERSEDED: u8 = 3
+
+pub const BKU2_ENCODING_RAW: u8 = 0
+pub const BKU2_ENCODING_QOI: u8 = 1
+pub const BKU2_RASTER_FMT_RAW_RGBA8: u8 = 0
+pub const BKU2_RASTER_FMT_QOI: u8 = 1
+
+// --- Preface & BKU1 types ---
+
+@derive(Copy, std.Eq)
+pub enum PrefaceKind {
+    Bku1
+    Bku2
+    NeedBakuVersion
+    Legacy
+    Invalid
+}
+
+@derive(Copy, std.Eq)
+pub enum Bku1Error {
+    ShortEnvelope
+    NonZeroReserved
+    InvalidFlags
+    BodyTooLarge
+    TruncatedPrefix
+    InvalidUtf8
+    InvalidSession
+}
+
+@derive(Copy, std.Eq)
+pub struct Bku1Header {
+    pub op: u8 = 0
+    pub flags: u8 = 0
+    pub id: u32 = 0
+    pub body_bytes: u32 = 0
+}
+
+@derive(std.Eq)
+pub struct Bku1RoutePrefix {
+    pub token: Option<str> = .None
+    pub has_peer: bool = false
+    pub peer: Option<str> = .None
+    pub payload_offset: u64 = 0
+}
+
+@derive(Copy, std.Eq)
+pub enum OpKind {
+    HostCaps
+    Stream
+    Unknown
+}
+
+@derive(std.Eq)
+pub enum Bku1Precheck {
+    Reject { frame: Vec<u8> }
+    HostCaps { prefix: Bku1RoutePrefix }
+    NeedValidate { prefix: Bku1RoutePrefix }
+}
+
+/// Classify the first 4 bytes read from a client socket, matching
+/// ba_ui_rpc::binary::detect.
+pub fn classify_preface4(first: [u8]) -> PrefaceKind {
+    if first.len() != 4u64 {
+        return .Invalid
+    }
+    // "BKU1" = 0x42 0x4b 0x55 0x31
+    if first[0] == 0x42u8 && first[1] == 0x4bu8 && first[2] == 0x55u8 && first[3] == 0x31u8 {
+        return .Bku1
+    }
+    // "BKU2" = 0x42 0x4b 0x55 0x32
+    if first[0] == 0x42u8 && first[1] == 0x4bu8 && first[2] == 0x55u8 && first[3] == 0x32u8 {
+        return .Bku2
+    }
+    // "BAKU" = 0x42 0x41 0x4b 0x55 (requires 1 trailing version byte)
+    if first[0] == 0x42u8 && first[1] == 0x41u8 && first[2] == 0x4bu8 && first[3] == 0x55u8 {
+        return .NeedBakuVersion
+    }
+    .Legacy
+}
+
+/// Classify the version byte following the 4-byte "BAKU" alias.
+pub fn classify_baku_version(version: u8) -> PrefaceKind {
+    if version == 1u8 {
+        .Bku1
+    } else {
+        .Invalid
+    }
+}
+
+/// Classify a complete 4-byte (or 5-byte for "BAKU" + version) preface slice.
+pub fn classify_preface(bytes: [u8]) -> PrefaceKind {
+    if bytes.len() < 4u64 {
+        return .Invalid
+    }
+    let kind = classify_preface4(bytes[0..4])
+    if kind == .NeedBakuVersion {
+        if bytes.len() < 5u64 {
+            return .NeedBakuVersion
+        }
+        return classify_baku_version(bytes[4])
+    }
+    kind
+}
+
+/// Decode and validate a 12-byte BKU1 request envelope:
+///   op:u8  flags:u8  reserved:u16=0  id:u32 LE  body_bytes:u32 LE
+pub fn decode_bku1_header(buf: [u8]) -> Bku1Header fails { Bku1Error } {
+    if buf.len() < BKU1_ENVELOPE_LEN {
+        fail Bku1Error.ShortEnvelope
+    }
+    if buf[2] != 0u8 || buf[3] != 0u8 {
+        fail Bku1Error.NonZeroReserved
+    }
+    let flags = buf[1]
+    if flags > BKU1_FLAG_PEER {
+        fail Bku1Error.InvalidFlags
+    }
+    let id = std.bytes.load_u32_le(buf, 4u64)
+    let body_bytes = std.bytes.load_u32_le(buf, 8u64)
+    if body_bytes.to_u64() > BKU1_MAX_REQUEST_BODY {
+        fail Bku1Error.BodyTooLarge
+    }
+    Bku1Header {
+        op: buf[0],
+        flags: flags,
+        id: id,
+        body_bytes: body_bytes,
+    }
+}
+
+priv fn proto_read_bku1_str(body: [u8], off: u64) -> (str, u64) fails { Bku1Error } {
+    if off > body.len() || body.len() - off < 4u64 {
+        fail Bku1Error.TruncatedPrefix
+    }
+    let n = std.bytes.load_u32_le(body, off).to_u64()
+    let start = off + 4u64
+    if n > body.len() - start {
+        fail Bku1Error.TruncatedPrefix
+    }
+    let end = start + n
+    let s = try {
+        std.text.from_utf8_slice(body[start..end])?
+    } catch {
+        std.Malformed { .. } => fail Bku1Error.InvalidUtf8,
+    }
+    (s, end)
+}
+
+/// Parse and strip the optional transport-scoped route prefix from a BKU1
+/// request body, matching Request::read in crates/ba-ui-rpc/src/binary.rs.
+pub fn parse_bku1_prefix(flags: u8, body: [u8]) -> Bku1RoutePrefix fails { Bku1Error } {
+    if flags == BKU1_FLAG_NONE {
+        return Bku1RoutePrefix {
+            token: .None,
+            has_peer: false,
+            peer: .None,
+            payload_offset: 0u64,
+        }
+    }
+    if flags == BKU1_FLAG_TOKEN {
+        let (tok, next) = proto_read_bku1_str(body, 0u64)?
+        return Bku1RoutePrefix {
+            token: .Some(tok),
+            has_peer: false,
+            peer: .None,
+            payload_offset: next,
+        }
+    }
+    if flags == BKU1_FLAG_PEER {
+        let (peer, next) = proto_read_bku1_str(body, 0u64)?
+        return Bku1RoutePrefix {
+            token: .None,
+            has_peer: true,
+            peer: .Some(peer),
+            payload_offset: next,
+        }
+    }
+    fail Bku1Error.InvalidFlags
+}
+
+/// Pure constant-time byte-slice comparison (for pure unit tests).
+pub fn ct_eq_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let diff: u8 = 0u8
+    let i: u64 = 0u64
+    while i < a.len() {
+        diff = diff | (a[i] ^ b[i])
+        i = i + 1u64
+    }
+    diff == 0u8
+}
+
+/// Pure constant-time UTF-8 string comparison (for pure unit tests).
+pub fn ct_eq(a: str, b: str) -> bool {
+    let n = a.len()
+    if n != b.len() {
+        return false
+    }
+    let diff: u8 = 0u8
+    let i: u64 = 0u64
+    while i < n {
+        diff = diff | (a.byte(i) ^ b.byte(i))
+        i = i + 1u64
+    }
+    diff == 0u8
+}
+
+/// Pure BKU1 authorization check (matches server.rs::binary_session).
+pub fn check_bku1_auth(expected_has_token: bool, expected_token: str, prefix: Bku1RoutePrefix) -> bool {
+    if prefix.has_peer {
+        return false
+    }
+    if !expected_has_token {
+        return true
+    }
+    match prefix.token {
+        .Some(tok) => ct_eq(tok, expected_token),
+        .None => false,
+    }
+}
+
+/// Runtime BKU1 authorization check backed by C11 volatile `Os.ct_eq`.
+/// Rejects broker-only `FLAG_PEER`, and when `expected_has_token` is true
+/// requires `FLAG_TOKEN` to be present and equal even for explicit `--token ""`.
+pub fn check_bku1_auth_os(
+    expected_has_token: bool,
+    expected_token: str,
+    prefix: Bku1RoutePrefix,
+) -> bool needs { Os } {
+    if prefix.has_peer {
+        return false
+    }
+    if !expected_has_token {
+        return true
+    }
+    match prefix.token {
+        .Some(tok) => os_ct_eq_str(tok, expected_token),
+        .None => false,
+    }
+}
+
+/// Classify a baku.bin-rpc/1 request opcode.
+pub fn classify_opcode(op: u8) -> OpKind {
+    match op {
+        0x1b => .HostCaps,
+        0x01 | 0x02 | 0x03 | 0x04 | 0x05 | 0x06 | 0x07 | 0x08 | 0x09 | 0x0a => .Stream,
+        0x0c | 0x0d | 0x0e | 0x0f | 0x10 | 0x1a => .Stream,
+        0x20 | 0x21 | 0x22 | 0x23 | 0x24 | 0x25 | 0x26 | 0x27 | 0x30 => .Stream,
+        _ => .Unknown,
+    }
+}
+
+/// Pure-Blood pre-auth BKU1 body check (route prefix, opcode, and 0x1b
+/// empty-payload rule). Rejections always emit id = 0 and
+/// "invalid baku.bin-rpc/1 frame" BEFORE auth runs.
+pub fn precheck_bku1_body(hdr: Bku1Header, body: [u8]) -> Bku1Precheck {
+    let .Ok(prefix) = try parse_bku1_prefix(hdr.flags, body) else {
+        return .Reject { frame: encode_bku1_error(0u32, BKU1_ERR_INVALID_FRAME) }
+    }
+    let payload_len = body.len() - prefix.payload_offset
+    match classify_opcode(hdr.op) {
+        .HostCaps => {
+            if payload_len != 0u64 {
+                return .Reject { frame: encode_bku1_error(0u32, BKU1_ERR_INVALID_FRAME) }
+            }
+            .HostCaps { prefix: prefix }
+        },
+        .Stream => .NeedValidate { prefix: prefix },
+        .Unknown => .Reject { frame: encode_bku1_error(0u32, BKU1_ERR_INVALID_FRAME) },
+    }
+}
+
+/// True for every Call opcode whose stripped payload begins with `session: str`.
+pub fn op_has_session(op: u8) -> bool {
+    match op {
+        0x02 | 0x03 | 0x04 | 0x05 | 0x06 | 0x07 | 0x08 | 0x09 | 0x0a => true,
+        0x0c | 0x0d | 0x0e | 0x0f | 0x10 | 0x1a => true,
+        _ => false,
+    }
+}
+
+/// Read and validate the leading `session: str` field of a stripped BKU1 payload.
+pub fn peek_bku1_session(payload: [u8]) -> str fails { Bku1Error } {
+    let (session, _) = proto_read_bku1_str(payload, 0u64)?
+    if session.is_empty() || session.contains("\0") {
+        fail Bku1Error.InvalidSession
+    }
+    session
+}
+
+/// Map a Reply::fail message string to its BKU1 error code.
+pub fn bku1_error_code(msg: str) -> str {
+    if msg == BKU1_ERR_AUTH {
+        return BKU1_ERR_AUTH
+    }
+    if msg == BKU1_ERR_PERMISSION_DENIED {
+        return BKU1_ERR_PERMISSION_DENIED
+    }
+    BKU1_ERR_SESSION_CODE
+}
+
+/// Encode a BKU1 0x80 Error reply frame (12-byte envelope + 3 lp strings).
+pub fn encode_bku1_error_full(id: u32, code: str, message: str, fix_hint: str) -> Vec<u8> {
+    let body_len = 12u64 + code.len() + message.len() + fix_hint.len()
+    let b = std.bytes.Bytes.with_capacity(BKU1_ENVELOPE_LEN + body_len)
+    b.push_byte(BKU1_OP_ERROR)
+    b.push_byte(0u8)
+    b.push_u16_le(0u16)
+    b.push_u32_le(id)
+    b.push_u32_le(body_len.to_u32())
+    b.push_u32_le(code.len().to_u32())
+    b.push_str(code)
+    b.push_u32_le(message.len().to_u32())
+    b.push_str(message)
+    b.push_u32_le(fix_hint.len().to_u32())
+    b.push_str(fix_hint)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Encode a BKU1 0x80 Error reply frame byte-for-byte identical to Reply::fail.
+pub fn encode_bku1_error(id: u32, msg: str) -> Vec<u8> {
+    let code = bku1_error_code(msg)
+    encode_bku1_error_full(id, code, msg, "")
+}
+
+/// Encode a BKU1 0x81 Heartbeat reply frame (12-byte envelope, empty body).
+pub fn encode_bku1_heartbeat(id: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(BKU1_ENVELOPE_LEN)
+    b.push_byte(BKU1_OP_HEARTBEAT)
+    b.push_byte(0u8)
+    b.push_u16_le(0u16)
+    b.push_u32_le(id)
+    b.push_u32_le(0u32)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Encode a BKU1 0x9b HostCaps reply frame (12-byte envelope + 20-byte ABI info).
+pub fn encode_host_caps_reply(id: u32, info: [u8]) -> Vec<u8> {
+    let body_len = info.len()
+    let b = std.bytes.Bytes.with_capacity(BKU1_ENVELOPE_LEN + body_len)
+    b.push_byte(OP_HOST_CAPS_REPLY)
+    b.push_byte(0u8)
+    b.push_u16_le(0u16)
+    b.push_u32_le(id)
+    b.push_u32_le(body_len.to_u32())
+    b.push_bytes(info)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+// --- BKU2 packed LE wire helpers ---
+
+@derive(Copy, std.Eq)
+pub struct Bku2ChunkHeader {
+    pub frame_kind: u8 = 0
+    pub prio: u8 = 0
+    pub chunk_flags: u8 = 0
+    pub lane: u8 = 0
+    pub stream_id: u32 = 0
+    pub chunk_len: u32 = 0
+}
+
+pub fn bku2_lane_for_prio(prio: u8) -> u8 {
+    if prio >= BKU2_PRIO_CONTROL {
+        BKU2_LANE_CONTROL
+    } else if prio >= BKU2_PRIO_INTERACTIVE {
+        BKU2_LANE_INTERACTIVE
+    } else if prio >= BKU2_PRIO_OUTPUT {
+        BKU2_LANE_OUTPUT
+    } else {
+        BKU2_LANE_BULK
+    }
+}
+
+pub fn bku2_decode_chunk_header(buf: [u8]) -> Option<Bku2ChunkHeader> {
+    if buf.len() < BKU2_CHUNK_HEADER_LEN {
+        return .None
+    }
+    let fk = buf[0]
+    if fk < BKU2_FK_HELLO || fk > BKU2_FK_REPLY {
+        return .None
+    }
+    let prio = buf[1]
+    let flags = buf[2]
+    if (flags & (0xffu8 ^ BKU2_KNOWN_FLAGS)) != 0u8 {
+        return .None
+    }
+    let lane = buf[3]
+    if lane > BKU2_LANE_BULK {
+        return .None
+    }
+    let stream_id = std.bytes.load_u32_le(buf, 4u64)
+    let chunk_len = std.bytes.load_u32_le(buf, 8u64)
+    let clen = chunk_len.to_u64()
+    if lane == BKU2_LANE_BULK {
+        if clen > BKU2_BULK_MAX_CHUNK_LEN {
+            return .None
+        }
+    } else {
+        if clen > BKU2_MAX_NON_BULK_CHUNK_LEN {
+            return .None
+        }
+    }
+    .Some(Bku2ChunkHeader {
+        frame_kind: fk,
+        prio: prio,
+        chunk_flags: flags,
+        lane: lane,
+        stream_id: stream_id,
+        chunk_len: chunk_len,
+    })
+}
+
+pub fn bku2_encode_chunk_header(h: Bku2ChunkHeader) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(BKU2_CHUNK_HEADER_LEN)
+    b.push_byte(h.frame_kind)
+    b.push_byte(h.prio)
+    b.push_byte(h.chunk_flags)
+    b.push_byte(h.lane)
+    b.push_u32_le(h.stream_id)
+    b.push_u32_le(h.chunk_len)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Encode BKU2 `Hello` frame payload (without 12-byte chunk header).
+/// Encoded directly in Blood so local AF_UNIX sockets negotiate `ALL_LOCAL_CAPS`
+/// (including `CAP_REGION_FD` and `CAP_POOL_SLOT`).
+pub fn bku2_encode_hello_payload(caps: u32, inline_limit: u32, credit_bytes: u64) -> Vec<u8> {
+    let w = BinWriter.with_capacity(60u64)
+    w.write_u32(BKU2_PROTO_VERSION)
+    let sh = str_to_bytes(BKU2_SCHEMA_HASH_STR)
+    w.write_bytes(sh)
+    w.write_u32(caps)
+    w.write_u32(inline_limit)
+    w.write_u64(credit_bytes)
+    w.write_u32(0u32) // empty auth_cap
+    BinWriter.into_vec(move w)
+}
+
+pub fn bku2_encode_blob_inline_payload(
+    req_id: u64,
+    hash: [u8],
+    offset: u64,
+    total_len: u64,
+    data: [u8],
+) -> Vec<u8> {
+    let w = BinWriter.with_capacity(62u64 + data.len())
+    w.write_u64(req_id)
+    w.write_bytes(hash)
+    w.write_u64(offset)
+    w.write_u64(total_len)
+    w.write_u8(BKU2_ENCODING_RAW)
+    w.write_u8(0u8) // BlobPayload::Inline
+    w.write_lp(data)
+    BinWriter.into_vec(move w)
+}
+
+pub fn bku2_encode_blob_region_fd_payload(
+    req_id: u64,
+    hash: [u8],
+    offset: u64,
+    total_len: u64,
+    map_len: u64,
+    slice_offset: u64,
+    slice_len: u64,
+) -> Vec<u8> {
+    let w = BinWriter.with_capacity(82u64)
+    w.write_u64(req_id)
+    w.write_bytes(hash)
+    w.write_u64(offset)
+    w.write_u64(total_len)
+    w.write_u8(BKU2_ENCODING_RAW)
+    w.write_u8(1u8) // BlobPayload::RegionFd
+    w.write_u64(map_len)
+    w.write_u64(slice_offset)
+    w.write_u64(slice_len)
+    BinWriter.into_vec(move w)
+}
+
+pub fn bku2_encode_blob_missing_payload(
+    req_id: u64,
+    hash: [u8],
+    offset: u64,
+    total_len: u64,
+) -> Vec<u8> {
+    let w = BinWriter.with_capacity(58u64)
+    w.write_u64(req_id)
+    w.write_bytes(hash)
+    w.write_u64(offset)
+    w.write_u64(total_len)
+    w.write_u8(BKU2_ENCODING_RAW)
+    w.write_u8(2u8) // BlobPayload::Missing
+    BinWriter.into_vec(move w)
+}
+
+pub fn bku2_encode_reply_payload(
+    seq: u64,
+    trace_id: u64,
+    rev: u64,
+    status: u8,
+    code: str,
+    msg: str,
+    has_val: bool,
+    val: [u8],
+) -> Vec<u8> {
+    let w = BinWriter.with_capacity(48u64 + code.len() + msg.len() + val.len())
+    w.write_u64(seq)
+    w.write_u64(trace_id)
+    w.write_u64(rev)
+    w.write_u8(status)
+    if status == BKU2_REPLY_ERR {
+        w.write_u8(1u8)
+        w.write_lp_str(code)
+        w.write_lp_str(msg)
+    } else {
+        w.write_u8(0u8)
+    }
+    if has_val {
+        w.write_u8(1u8)
+        w.write_lp(val)
+    } else {
+        w.write_u8(0u8)
+    }
+    BinWriter.into_vec(move w)
+}
+
+pub fn bku2_encode_state_empty_refs(
+    topic: u8,
+    rev: u64,
+    base_rev: u64,
+    acked_seq: u64,
+    trace_id: u64,
+    actor_role: u8,
+    body: [u8],
+) -> Vec<u8> {
+    let w = BinWriter.with_capacity(48u64 + body.len())
+    w.write_u8(topic)
+    w.write_u64(rev)
+    w.write_u64(base_rev)
+    w.write_u64(acked_seq)
+    w.write_u64(trace_id)
+    w.write_u8(actor_role)
+    w.write_u8(0u8) // superseded
+    w.write_lp(body)
+    w.write_u32(0u32) // refs count
+    w.write_u32(0u32) // inline count
+    BinWriter.into_vec(move w)
+}
+
+pub fn bku2_encode_ephemeral_inline_payload(
+    topic: u8,
+    key: u32,
+    seq: u64,
+    acked_seq: u64,
+    trace_id: u64,
+    kind: u8,
+    meta: [u8],
+    data: [u8],
+) -> Vec<u8> {
+    let w = BinWriter.with_capacity(40u64 + meta.len() + data.len())
+    w.write_u8(topic)
+    w.write_u32(key)
+    w.write_u64(seq)
+    w.write_u64(acked_seq)
+    w.write_u64(trace_id)
+    w.write_u8(kind)
+    w.write_lp(meta)
+    w.write_u8(0u8) // Inline
+    w.write_lp(data)
+    BinWriter.into_vec(move w)
+}
+
+pub fn bku2_encode_ephemeral_pool_slot_payload(
+    topic: u8,
+    key: u32,
+    seq: u64,
+    acked_seq: u64,
+    trace_id: u64,
+    kind: u8,
+    meta: [u8],
+    pool: u32,
+    slot: u16,
+    generation: u32,
+    byte_len: u32,
+) -> Vec<u8> {
+    let w = BinWriter.with_capacity(56u64 + meta.len())
+    w.write_u8(topic)
+    w.write_u32(key)
+    w.write_u64(seq)
+    w.write_u64(acked_seq)
+    w.write_u64(trace_id)
+    w.write_u8(kind)
+    w.write_lp(meta)
+    w.write_u8(1u8) // PoolSlot
+    w.write_u32(pool)
+    w.write_u16(slot)
+    w.write_u32(generation)
+    w.write_u32(byte_len)
+    BinWriter.into_vec(move w)
+}
+
+/// Extract all 32-byte CAS hashes from a `StateFrame` payload's `refs` and `inline`
+/// arrays so the session can authorize them for subsequent `GetBlobs` requests.
+pub fn bku2_extract_state_hashes(payload: [u8]) -> Vec<Vec<u8>> {
+    let out = Vec.new<Vec<u8>>()
+    let r = BinReader.new(payload)
+    // topic:u8 + rev:u64 + base_rev:u64 + acked_seq:u64 + trace_id:u64 + actor_role:u8 + superseded:u8 = 35 bytes
+    if r.remaining() < 35u64 {
+        return out
+    }
+    r.pos = 35u64
+    let .Some(body_len) = r.read_u32() else { return out }
+    let bl = body_len.to_u64()
+    if r.remaining() < bl {
+        return out
+    }
+    r.pos = r.pos + bl
+    let .Some(ref_cnt) = r.read_u32() else { return out }
+    let i: u64 = 0u64
+    let rn = ref_cnt.to_u64()
+    while i < rn {
+        let .Some(h) = r.read_bytes(32u64) else { return out }
+        // kind:u8 + len:u64 + prio:u8 = 10 bytes
+        if r.remaining() < 10u64 {
+            return out
+        }
+        r.pos = r.pos + 10u64
+        out.push(move h)
+        i = i + 1u64
+    }
+    let .Some(inl_cnt) = r.read_u32() else { return out }
+    let j: u64 = 0u64
+    let inl_n = inl_cnt.to_u64()
+    while j < inl_n {
+        let .Some(h) = r.read_bytes(32u64) else { return out }
+        let .Some(_kind) = r.read_u8() else { return out }
+        let .Some(dlen) = r.read_u32() else { return out }
+        let dl = dlen.to_u64()
+        if r.remaining() < dl {
+            return out
+        }
+        r.pos = r.pos + dl
+        out.push(move h)
+        j = j + 1u64
+    }
+    out
+}
+
+/// Extract the `body` slice from a `StateFrame` payload (used by `AnimKeysList`).
+pub fn bku2_extract_state_body(payload: [u8]) -> Option<Vec<u8>> {
+    let r = BinReader.new(payload)
+    if r.remaining() < 35u64 {
+        return .None
+    }
+    r.pos = 35u64
+    r.read_lp()
+}
+
+/// Patch `base_rev` (offset 9) and `acked_seq` (offset 17) in a `StateFrame` payload copy.
+pub fn bku2_patch_state_header(payload: [u8], base_rev: u64, acked_seq: u64) -> Vec<u8> {
+    let out = slice_to_vec(payload)
+    if out.len() < 25u64 {
+        return out
+    }
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let shift = i * 8u64
+        out[9u64 + i] = ((base_rev >> shift) & 0xffu64).to_u8()
+        out[17u64 + i] = ((acked_seq >> shift) & 0xffu64).to_u8()
+        i = i + 1u64
+    }
+    out
+}
+
+/// Minimal, exact, lossless QOI (`qoif`) encoder for RGBA8 buffers (zero PNG on BKU2).
+/// Uses QOI_OP_RUN, QOI_OP_INDEX, and QOI_OP_RGBA (100% spec-compliant).
+pub fn proto_qoi_encode_rgba8(width: u32, height: u32, rgba: [u8]) -> Option<Vec<u8>> {
+    if width == 0u32 || height == 0u32 {
+        return .None
+    }
+    let px_count = width.to_u64() * height.to_u64()
+    if px_count > rgba.len() / 4u64 || px_count * 4u64 != rgba.len() {
+        return .None
+    }
+    let b = std.bytes.Bytes.with_capacity(22u64 + rgba.len())
+    // Header: "qoif" + width BE + height BE + channels=4 + colorspace=0 (sRGB linear alpha)
+    b.push_byte(0x71u8)
+    b.push_byte(0x6fu8)
+    b.push_byte(0x69u8)
+    b.push_byte(0x66u8)
+    b.push_byte(((width >> 24u32) & 0xffu32).to_u8())
+    b.push_byte(((width >> 16u32) & 0xffu32).to_u8())
+    b.push_byte(((width >> 8u32) & 0xffu32).to_u8())
+    b.push_byte((width & 0xffu32).to_u8())
+    b.push_byte(((height >> 24u32) & 0xffu32).to_u8())
+    b.push_byte(((height >> 16u32) & 0xffu32).to_u8())
+    b.push_byte(((height >> 8u32) & 0xffu32).to_u8())
+    b.push_byte((height & 0xffu32).to_u8())
+    b.push_byte(4u8)
+    b.push_byte(0u8)
+
+    let idx_r = Vec.filled(64u64, 0u8)
+    let idx_g = Vec.filled(64u64, 0u8)
+    let idx_b = Vec.filled(64u64, 0u8)
+    let idx_a = Vec.filled(64u64, 0u8)
+
+    let pr: u8 = 0u8
+    let pg: u8 = 0u8
+    let pb: u8 = 0u8
+    let pa: u8 = 255u8
+    let run: u8 = 0u8
+
+    let p: u64 = 0u64
+    let last_px = px_count - 1u64
+    while p < px_count {
+        let off = p * 4u64
+        let cr = rgba[off]
+        let cg = rgba[off + 1u64]
+        let cb = rgba[off + 2u64]
+        let ca = rgba[off + 3u64]
+
+        if cr == pr && cg == pg && cb == pb && ca == pa {
+            run = run + 1u8
+            if run == 62u8 || p == last_px {
+                b.push_byte(0xc0u8 | (run - 1u8))
+                run = 0u8
+            }
+        } else {
+            if run > 0u8 {
+                b.push_byte(0xc0u8 | (run - 1u8))
+                run = 0u8
+            }
+            let h = ((cr.to_u64() * 3u64) + (cg.to_u64() * 5u64) + (cb.to_u64() * 7u64) + (ca.to_u64() * 11u64)) & 63u64
+            if idx_r[h] == cr && idx_g[h] == cg && idx_b[h] == cb && idx_a[h] == ca {
+                b.push_byte(h.to_u8())
+            } else {
+                idx_r[h] = cr
+                idx_g[h] = cg
+                idx_b[h] = cb
+                idx_a[h] = ca
+                b.push_byte(0xffu8) // QOI_OP_RGBA
+                b.push_byte(cr)
+                b.push_byte(cg)
+                b.push_byte(cb)
+                b.push_byte(ca)
+            }
+            pr = cr
+            pg = cg
+            pb = cb
+            pa = ca
+        }
+        p = p + 1u64
+    }
+    // 8-byte QOI stream end marker.
+    let k: u64 = 0u64
+    while k < 7u64 {
+        b.push_byte(0u8)
+        k = k + 1u64
+    }
+    b.push_byte(1u8)
+    .Some(std.bytes.Bytes.into_vec(move b))
+}
+
+// --- Legacy BE framing & misc helpers ---
+
+pub fn proto_read_u32_be(buf: [u8], off: u64) -> u32 {
+    let b0 = buf[off].to_u32()
+    let b1 = buf[off + 1u64].to_u32()
+    let b2 = buf[off + 2u64].to_u32()
+    let b3 = buf[off + 3u64].to_u32()
+    (b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3
+}
+
+pub fn proto_encode_u32_be(v: u32) -> Vec<u8> {
+    let out = Vec.filled(4u64, 0u8)
+    out[0] = ((v >> 24u32) & 0xffu32).to_u8()
+    out[1] = ((v >> 16u32) & 0xffu32).to_u8()
+    out[2] = ((v >> 8u32) & 0xffu32).to_u8()
+    out[3] = (v & 0xffu32).to_u8()
+    out
+}
+
+pub fn proto_elapsed_ms_bits(started_ns: u64, now_ns: u64) -> u64 {
+    let dt = if now_ns <= started_ns { 0u64 } else { now_ns - started_ns }
+    let ms = dt.to_f64() / 1000000.0f64
+    std.f64.to_bits(ms)
+}
+
+pub fn proto_bsl_kv_get(kv: Vec<str>, key: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i + 1u64 < kv.len() {
+        if kv[i] == key {
+            return .Some(kv[i + 1u64].clone())
+        }
+        i = i + 2u64
+    }
+    .None
+}
+
+pub fn proto_parse_u64_dec(s: str) -> Option<u64> {
+    if s.is_empty() {
+        return .None
+    }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    let max_v: u64 = 18446744073709551615u64
+    while i < s.len() {
+        let ch = s.byte(i)
+        if ch < 48u8 || ch > 57u8 {
+            return .None
+        }
+        let d = (ch - 48u8).to_u64()
+        if acc > (max_v - d) / 10u64 {
+            return .None
+        }
+        acc = acc * 10u64 + d
+        i = i + 1u64
+    }
+    .Some(acc)
+}
+
+// --- Interruptible socket I/O ---
+
+pub enum ProtoRead {
+    Ok { data: Vec<u8> }
+    Eof
+    Truncated { got: u64 }
+    Err
+}
+
+/// Read exactly `n` bytes from a non-blocking `fd`, polling in `SERVER_POLL_SLICE_MS`
+/// slices so a slowloris client waits peacefully on its own OS thread without
+/// losing partial bytes, while exiting promptly on `ctx_is_shutdown` or
+/// `ctx_shutdown_all_streams`.
+pub fn proto_read_exact(ctx: DaemonCtx, fd: i32, n: u64) -> ProtoRead needs { Os } {
+    if n == 0u64 {
+        return .Ok { data: Vec.new<u8>() }
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let scratch_cap = if n < PROTO_RECV_CHUNK_MAX { n } else { PROTO_RECV_CHUNK_MAX }
+    let scratch = Vec.filled(scratch_cap, 0u8)
+    while out.len() < n {
+        if ctx_is_shutdown(ctx) {
+            return .Err
+        }
+        let rem = n - out.len()
+        let want = if rem < scratch_cap { rem } else { scratch_cap }
+        let r = if want == scratch_cap {
+            Os.recv_nb(fd, mut scratch)
+        } else {
+            let small = Vec.filled(want, 0u8)
+            let rn = Os.recv_nb(fd, mut small)
+            if rn > 0i64 {
+                let got = rn.to_u64()
+                let take = if got <= want { got } else { want }
+                out.push_bytes(small[0..take])
+                continue
+            }
+            rn
+        }
+        if r > 0i64 {
+            let got = r.to_u64()
+            let take = if got <= want { got } else { want }
+            out.push_bytes(scratch[0..take])
+            continue
+        }
+        if r == 0i64 {
+            if out.len() == 0u64 {
+                return .Eof
+            }
+            return .Truncated { got: out.len() }
+        }
+        if r == -2i64 {
+            let prc = Os.poll_read(fd, SERVER_POLL_SLICE_MS)
+            if prc < 0 {
+                return .Err
+            }
+            continue
+        }
+        return .Err
+    }
+    .Ok { data: std.bytes.Bytes.into_vec(move out) }
+}
+
+pub fn proto_write_all(fd: i32, data: [u8]) -> bool needs { Os } {
+    if data.is_empty() {
+        return true
+    }
+    let n = Os.write_all(fd, data, SERVER_WRITE_TIMEOUT_MS)
+    n >= 0i64 && n.to_u64() == data.len()
+}
+
+pub fn proto_write_legacy_frame(fd: i32, payload: [u8]) -> bool needs { Os } {
+    if payload.is_empty() || payload.len() > LEGACY_MAX_FRAME_BYTES {
+        return false
+    }
+    let hdr = proto_encode_u32_be(payload.len().to_u32())
+    if !proto_write_all(fd, hdr) {
+        return false
+    }
+    proto_write_all(fd, payload)
+}
+
+/// Decrement `ctx.in_flight` and wake the actor when it drops to zero
+/// (matching `InFlight::drop` in crates/ba-daemon/src/server.rs).
+pub fn proto_in_flight_leave_wake(ctx: DaemonCtx) needs { Os } {
+    ctx_in_flight_leave(ctx)
+    if Os.atomic_load(ctx.in_flight) == 0u64 {
+        ctx_wake_actor(ctx)
+    }
+}
+
+/// Mark work on both Blood's `DaemonCtx` and Rust's `session::mark_work` counter.
+pub fn proto_mark_work(ctx: DaemonCtx) needs { Os, ba_bridge.Bridge } {
+    ctx_mark_work(ctx)
+    let _ = ba_bridge.rt_call_empty(ba_bridge.RT_MARK_WORK)
+}

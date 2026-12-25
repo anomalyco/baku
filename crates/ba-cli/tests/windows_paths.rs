@@ -9,7 +9,7 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 fn ba(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_ba"))
+    Command::new(ba_bin())
         .args(args)
         .env_remove("BAKU_SOCKET")
         .env_remove("BAKU_TOKEN")
@@ -92,4 +92,13 @@ fn a_runtime_dir_with_spaces_builds_an_absolute_socket_path() {
         "{socket:?}"
     );
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[allow(dead_code)]
+fn ba_bin() -> std::path::PathBuf {
+    std::env::var_os("BAKU_TEST_BA_BIN")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("BAKU_BIN").filter(|v| !v.is_empty()))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_BIN_EXE_ba")))
 }

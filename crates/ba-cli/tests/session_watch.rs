@@ -28,7 +28,7 @@ fn local_list_survives_stale_watch_socket_but_remote_list_fails() {
     drop(ba_protocol::transport::bind(&path).unwrap());
     assert!(path.exists());
     let list = |args: &[&str]| {
-        std::process::Command::new(env!("CARGO_BIN_EXE_ba"))
+        std::process::Command::new(ba_bin())
             .arg("--runtime-dir")
             .arg(dir.path())
             .args(["session", "list", "--json", "--pretty"])
@@ -42,4 +42,13 @@ fn local_list_survives_stale_watch_socket_but_remote_list_fails() {
     let view: serde_json::Value = serde_json::from_slice(&local.stdout).unwrap();
     assert_eq!(view["sessions"], serde_json::json!([]));
     assert!(!list(&["--peer", "worker"]).status.success());
+}
+
+#[allow(dead_code)]
+fn ba_bin() -> std::path::PathBuf {
+    std::env::var_os("BAKU_TEST_BA_BIN")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("BAKU_BIN").filter(|v| !v.is_empty()))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_BIN_EXE_ba")))
 }

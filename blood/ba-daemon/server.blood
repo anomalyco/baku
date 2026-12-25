@@ -1,0 +1,167 @@
+namespace ba_daemon
+
+// Multi-threaded per-connection AF_UNIX server for the pure-Blood ba-daemon.
+//
+// Matches crates/ba-daemon/src/server.rs (accept_loop + connection_loop preface
+// routing). Each accepted connection runs on its own detached OS thread so a
+// slowloris client never blocks any other client, and accept NEVER touches
+// ctx_mark_work (P-BH-6).
+
+/// Accept loop thread entry (`THREAD_ACCEPT`).
+/// `arg` is `listen_fd` encoded as `u64`.
+/// Exits cleanly when `ctx_is_shutdown(ctx)` or when the watcher rebinds and
+/// replaces `ctx.listen_fd_atomic`.
+pub fn server_accept_thread(arg: u64) needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
+    let ctx = ctx_load()
+    let listen_fd = arg.to_i32()
+    if listen_fd < 0 {
+        return
+    }
+
+    while !ctx_is_shutdown(ctx) && ctx_get_listen_fd(ctx) == listen_fd {
+        let prc = Os.poll_read(listen_fd, 100i32)
+        if ctx_is_shutdown(ctx) || ctx_get_listen_fd(ctx) != listen_fd {
+            break
+        }
+        if prc < 0 {
+            Os.sleep_ms(5u64)
+            continue
+        }
+        if prc == 0 {
+            continue
+        }
+
+        loop {
+            if ctx_is_shutdown(ctx) || ctx_get_listen_fd(ctx) != listen_fd {
+                break
+            }
+            let client_fd = Os.accept_unix(listen_fd)
+            if client_fd == -2i32 {
+                break
+            }
+            if client_fd < 0 {
+                if ctx_is_shutdown(ctx) || ctx_get_listen_fd(ctx) != listen_fd {
+                    break
+                }
+                Os.sleep_ms(5u64)
+                break
+            }
+            if ctx_is_shutdown(ctx) {
+                Os.close_fd(client_fd)
+                break
+            }
+
+            // NEVER call ctx_mark_work on accept (P-BH-6).
+            // Increment connections & active_threads BEFORE spawning the
+            // detached THREAD_CONN so teardown drain has zero race gap.
+            let conn_id = Os.atomic_add(ctx.next_conn, 1u64)
+            let _ = Os.atomic_add(ctx.connections, 1u64)
+            ctx_thread_enter(ctx)
+
+            let box_h = Os.box_new()
+            if box_h == 0u64 {
+                Os.close_fd(client_fd)
+                let _ = Os.atomic_sub(ctx.connections, 1u64)
+                ctx_thread_leave(ctx)
+                continue
+            }
+            let w = BinWriter.with_capacity(12u64)
+            w.write_i32(client_fd)
+            w.write_u64(conn_id)
+            let packed = BinWriter.into_vec(move w)
+            if Os.box_set(box_h, packed) != 0 {
+                Os.box_release(box_h)
+                Os.close_fd(client_fd)
+                let _ = Os.atomic_sub(ctx.connections, 1u64)
+                ctx_thread_leave(ctx)
+                continue
+            }
+
+            ctx_register_stream(ctx, conn_id, client_fd)
+            let spawned = Os.thread_spawn(THREAD_CONN, box_h, 1i32)
+            if spawned == 0u64 {
+                ctx_unregister_stream(ctx, conn_id)
+                Os.close_fd(client_fd)
+                Os.box_release(box_h)
+                let _ = Os.atomic_sub(ctx.connections, 1u64)
+                ctx_thread_leave(ctx)
+            }
+        }
+    }
+}
+
+/// Per-connection thread entry (`THREAD_CONN`).
+/// `arg` is a `box` handle storing `(fd: i32 LE, conn_id: u64 LE)`.
+/// Releases `arg`, routes by 4-byte preface (BKU1 / BKU2 / BAKU+ver / legacy v6),
+/// and always unregisters/closes `fd` and decrements `connections` & `active_threads`.
+pub fn server_conn_thread(arg: u64) needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
+    let ctx = ctx_load()
+    let raw = os_box_get(arg)
+    Os.box_release(arg)
+
+    let r = BinReader.new(raw)
+    let .Some(fd) = r.read_i32() else {
+        let _ = Os.atomic_sub(ctx.connections, 1u64)
+        ctx_thread_leave(ctx)
+        return
+    }
+    let .Some(conn_id) = r.read_u64() else {
+        if fd >= 0 {
+            Os.close_fd(fd)
+        }
+        let _ = Os.atomic_sub(ctx.connections, 1u64)
+        ctx_thread_leave(ctx)
+        return
+    }
+
+    if !ctx_is_shutdown(ctx) && fd >= 0 {
+        server_dispatch_conn(ctx, fd)
+    }
+
+    ctx_unregister_stream(ctx, conn_id)
+    if fd >= 0 {
+        Os.close_fd(fd)
+    }
+    let _ = Os.atomic_sub(ctx.connections, 1u64)
+    ctx_thread_leave(ctx)
+}
+
+priv fn server_dispatch_conn(ctx: DaemonCtx, fd: i32) needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
+    let meta = ctx_get_meta(ctx)
+    let pre = match proto_read_exact(ctx, fd, BKU1_PREFACE_LEN) {
+        .Ok { data } => move data,
+        .Eof => return,
+        .Truncated { got } => {
+            legacy_send_parse_error(
+                fd,
+                "Invalid request: truncated frame length prefix: got ${got} of 4 bytes",
+            )
+            return
+        },
+        .Err => return,
+    }
+
+    match classify_preface4(pre) {
+        .Bku1 => bku1_serve_conn(ctx, fd, meta),
+        .Bku2 => bku2_serve_conn(ctx, fd, meta),
+        .NeedBakuVersion => {
+            let ver_buf = match proto_read_exact(ctx, fd, 1u64) {
+                .Ok { data } => move data,
+                .Eof | .Truncated { .. } => {
+                    legacy_send_parse_error(fd, "Invalid request: failed to fill whole buffer")
+                    return
+                },
+                .Err => return,
+            }
+            if classify_baku_version(ver_buf[0]) == .Bku1 {
+                bku1_serve_conn(ctx, fd, meta)
+            } else {
+                // binary::detect rejects "BAKU" + version != 1 as InvalidData,
+                // which server.rs answers with a legacy PARSE_ERROR frame.
+                legacy_send_parse_error(fd, "Invalid request: invalid baku.bin-rpc/1 frame")
+            }
+        },
+        .Legacy => legacy_serve_conn(ctx, fd, pre, meta),
+        .Invalid => {},
+    }
+}

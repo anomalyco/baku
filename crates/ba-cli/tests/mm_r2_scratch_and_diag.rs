@@ -22,8 +22,23 @@ fn dead_pid() -> u32 {
     pid
 }
 
+fn ba_bin() -> PathBuf {
+    std::env::var_os("BAKU_TEST_BA_BIN")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("BAKU_BIN").filter(|v| !v.is_empty()))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_ba")))
+}
+
 fn find_daemon_beside_ba() -> Option<PathBuf> {
-    let ba = PathBuf::from(env!("CARGO_BIN_EXE_ba"));
+    if let Some(bin) = std::env::var_os("BAKU_TEST_DAEMON_BIN")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("BAKU_DAEMON_BIN").filter(|v| !v.is_empty()))
+        .map(PathBuf::from)
+    {
+        return bin.is_file().then_some(bin);
+    }
+    let ba = ba_bin();
     let name = format!("ba-daemon{}", std::env::consts::EXE_SUFFIX);
     let dir = ba.parent()?;
     [dir.join(&name), dir.parent()?.join(&name)]
@@ -168,7 +183,7 @@ fn cli_startup_prunes_stale_scratch_dirs() {
     let own = scratch.join(format!("ghost-{}", std::process::id()));
     fs::create_dir_all(&own).unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_ba"))
+    let output = Command::new(ba_bin())
         .arg("--help")
         .env_remove("BA_NATIVE")
         .env_remove("BAKU_SOCKET")
@@ -340,7 +355,7 @@ last line before kill
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_ba"))
+    let output = Command::new(ba_bin())
         .args([
             "--socket",
             socket.to_str().unwrap(),

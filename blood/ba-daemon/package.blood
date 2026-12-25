@@ -1,0 +1,30 @@
+Package {
+    name: "ba_daemon"
+    version: "0.7.5"
+    entry: "ba_daemon.main"
+    deps: [
+        Dep { name: "ba_bridge", allow_ffi: true }
+        Dep { name: "baku_client", allow_ffi: true, caps: [.Net, .Fs, .Clock, .Env] }
+    ]
+    ffi: .Some { value: Ffi {
+        symbols: ["ba_eng_*", "ba_farm_run", "ba_cli_dispatch", "baku_poll_fds", "baku_scm_*", "ba_os_*", "ba_daemon_*"]
+        common: Link {
+            c_sources: ["os_rt.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-Werror", "-Wpedantic"]
+        }
+        macos: Link {
+            libs: ["ba_ffi"]
+            ld_flags: [
+                "-Wl,-rpath,@executable_path/../lib"
+                "-Wl,-rpath,@loader_path/../lib"
+            ]
+        }
+        linux: Link {
+            libs: ["ba_ffi", "pthread", "dl"]
+            ld_flags: [
+                "-Wl,-rpath,$$ORIGIN"
+                "-Wl,-rpath,$$ORIGIN/lib"
+            ]
+        }
+    } }
+}

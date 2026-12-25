@@ -1,0 +1,1332 @@
+namespace ba_daemon
+
+// Single-owner main-thread actor (RS-15).
+//
+// Runs strictly on the main OS thread, owning `eng: u64` (`EngineBox`) and
+// `PluginCache`. Mirrors `crates/ba-daemon/src/actor.rs`:
+//   - Drains queued background jobs in submission order, and drains them BEFORE
+//     each synchronous `MSG_DISPATCH` (unless `scene_replace == 1`),
+//     `MSG_RUN_BLOOD`, and `MSG_BIN_RPC`.
+//   - Serves `MSG_BKU2` (`ACTOR_REQ`, `EXT_V2`, `GET_BLOB`) and broadcasts
+//     non-empty `ExtState` pushes via `bku2_broadcast_ext_state`.
+//   - Pops at most ONE observer read per loop iteration without marking work.
+//   - Enforces unclaimed-lease exit, idle shutdown, `--park-on-idle` / GPU
+//     checkpoint parking, and clean `MSG_PARK_CLEAN` upgrade handoff.
+//   - On exit, sets `stop_requested = 1`, drains and refuses every queued
+//     actor/observer message, cancels all queued jobs, clears engine-ready,
+//     and flushes the perf ring.
+
+pub struct ActorResult {
+    pub ok: bool,
+    pub handoff_lock: u64,
+    pub error: str,
+}
+
+priv struct PendingUpgrade {
+    pub epoch: u64,
+    pub target: str,
+    pub reply_chan: u64,
+}
+
+priv struct ActorState {
+    pub dirty: bool,
+    pub has_snapshots: bool,
+    pub shutdown_requested: bool,
+    pub has_upgrade: bool,
+    pub upgrade_epoch: u64,
+    pub upgrade_target: str,
+    pub upgrade_reply_chan: u64,
+    pub plugins: PluginCache,
+}
+
+priv const ACTOR_WORK_COMMAND: u8 = 0
+priv const ACTOR_WORK_PANEL: u8 = 1
+priv const ACTOR_WORK_INVOKE: u8 = 2
+priv const ACTOR_WORK_SET_FRAME: u8 = 3
+
+priv const ACTOR_BKU1_SET_FRAME: u8 = 5
+priv const ACTOR_BKU1_EXT_INVOKE: u8 = 9
+priv const ACTOR_BKU1_ANIM_KEYS_EDIT: u8 = 14
+priv const ACTOR_BKU1_SESSION_INFO: u8 = 15
+priv const ACTOR_BKU1_RENDER_FRAME: u8 = 16
+priv const ACTOR_BKU1_RENDER_SEQ: u8 = 26
+
+priv const ACTOR_NS_PER_SEC: u64 = 1000000000
+priv const ACTOR_U64_MAX: u64 = 18446744073709551615
+
+priv fn actor_release_chan(ch: u64) needs { Os } {
+    if ch != 0u64 {
+        Os.chan_release(ch)
+    }
+}
+
+priv fn actor_close_release_chan(ch: u64) needs { Os } {
+    if ch != 0u64 {
+        Os.chan_close(ch)
+        Os.chan_release(ch)
+    }
+}
+
+priv fn actor_release_cancel(cancel_h: u64) needs { Os } {
+    if cancel_h != 0u64 {
+        Os.atomic32_release(cancel_h)
+    }
+}
+
+priv fn actor_cancel_ptr(cancel_h: u64) -> u64 needs { Os } {
+    if cancel_h == 0u64 { 0u64 } else { Os.atomic32_ptr(cancel_h) }
+}
+
+priv fn actor_is_cancelled(cancel_h: u64) -> bool needs { Os } {
+    cancel_h != 0u64 && Os.atomic32_load(cancel_h) != 0u32
+}
+
+priv fn actor_is_stopping(ctx: DaemonCtx, st: ActorState) -> bool needs { Os } {
+    st.shutdown_requested
+        || Os.signal_received() != 0
+        || ctx_is_stopping(ctx)
+        || ctx_is_shutdown(ctx)
+}
+
+priv fn actor_rt_mark_work() needs { ba_bridge.Bridge } {
+    let _ = ba_bridge.rt_call_empty(ba_bridge.RT_MARK_WORK)
+}
+
+priv fn actor_mark_work(ctx: DaemonCtx) needs { Os, ba_bridge.Bridge } {
+    ctx_mark_work(ctx)
+    actor_rt_mark_work()
+}
+
+priv fn actor_set_engine_ready(ready: bool) needs { ba_bridge.Bridge } {
+    let b = Vec.filled(1u64, if ready { 1u8 } else { 0u8 })
+    let _ = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_SET_ENGINE_READY, b)
+}
+
+priv fn actor_flag(flags: u32, bit: u32) -> bool {
+    (flags & bit) != 0u32
+}
+
+priv fn actor_apply_base_flags(ctx: DaemonCtx, mut st: ActorState, flags: u32, set_agent_role: bool) needs { Os } {
+    st.dirty = actor_flag(flags, ba_bridge.FLAG_DIRTY)
+    st.has_snapshots = actor_flag(flags, ba_bridge.FLAG_HAS_SNAPSHOTS)
+    if actor_flag(flags, ba_bridge.FLAG_SHUTDOWN_REQ) {
+        st.shutdown_requested = true
+    }
+    if actor_flag(flags, ba_bridge.FLAG_SCENE_CHANGED) {
+        if set_agent_role {
+            Os.atomic_store(ctx.last_actor_role, 1u64)
+        }
+        let _ = ctx_scene_changed(ctx)
+    }
+}
+
+priv fn actor_root_session_bsl(root: str, session: str) -> Vec<u8> {
+    let items = Vec.new<str>()
+    items.push(root.clone())
+    items.push(session.clone())
+    codec_encode_bsl_strs(items)
+}
+
+priv fn actor_transition_free(eng: u64, h: u64) needs { ba_bridge.Bridge } {
+    if h != 0u64 {
+        let b = codec_u64_le(h)
+        let _ = ba_bridge.Bridge.eng_checkpoint(eng, ba_bridge.CKPT_TRANSITION_FREE, b)
+    }
+}
+
+priv fn actor_encode_stopping_legacy(has_id: bool, req_id: str) -> Option<Vec<u8>> needs { ba_bridge.Bridge } {
+    let w = BinWriter.with_capacity(24u64 + req_id.len())
+    w.write_u32(ba_bridge.CTRL_STOPPING_ERR)
+    w.write_bool(has_id)
+    w.write_lp_str(if has_id { req_id } else { "" })
+    w.write_u64(0u64) // elapsed_ms = 0.0 (IEEE-754)
+    let payload = BinWriter.into_vec(move w)
+    if ba_bridge.Bridge.eng_proto(ba_bridge.PROTO_LEGACY_ENCODE_CTRL, payload) != 0 {
+        return .None
+    }
+    .Some(ba_bridge.take_out_bytes())
+}
+
+priv fn actor_encode_legacy_err(
+    has_id: bool,
+    req_id: str,
+    code: str,
+    message: str,
+    hint: str,
+    reason: str,
+) -> Option<Vec<u8>> needs { ba_bridge.Bridge } {
+    let items = Vec.new<str>()
+    items.push(if has_id { "1" } else { "0" })
+    items.push(if has_id { req_id.clone() } else { "" })
+    items.push(code.clone())
+    items.push(message.clone())
+    items.push(hint.clone())
+    items.push(reason.clone())
+    items.push("0")
+    items.push("0")
+    let payload = codec_encode_bsl_strs(items)
+    if ba_bridge.Bridge.eng_proto(ba_bridge.PROTO_LEGACY_ENCODE_ERR, payload) != 0 {
+        return .None
+    }
+    .Some(ba_bridge.take_out_bytes())
+}
+
+priv fn actor_encode_bku1_err(req_id: u32, code: str, message: str, hint: str) -> Option<Vec<u8>> needs { ba_bridge.Bridge } {
+    let items = Vec.new<str>()
+    items.push(code.clone())
+    items.push(message.clone())
+    items.push(hint.clone())
+    let bsl = codec_encode_bsl_strs(items)
+    let w = BinWriter.with_capacity(4u64 + bsl.len())
+    w.write_u32(req_id)
+    w.write_bytes(bsl)
+    let payload = BinWriter.into_vec(move w)
+    if ba_bridge.Bridge.eng_proto(ba_bridge.PROTO_BKU1_ENCODE_ERR, payload) != 0 {
+        return .None
+    }
+    .Some(ba_bridge.take_out_bytes())
+}
+
+priv fn actor_extract_legacy_id(raw_req: [u8]) -> (bool, str) needs { ba_bridge.Bridge } {
+    if raw_req.is_empty() {
+        return (false, "")
+    }
+    if ba_bridge.Bridge.eng_proto(ba_bridge.PROTO_LEGACY_DECODE, raw_req) != 0 {
+        return (false, "")
+    }
+    let out = ba_bridge.take_out_bytes()
+    let r = BinReader.new(out)
+    let .Some(_proto) = r.read_u32() else { return (false, "") }
+    let .Some(has_id) = r.read_bool() else { return (false, "") }
+    let .Some(id) = r.read_lp_str() else { return (false, "") }
+    (has_id, move id)
+}
+
+priv fn actor_send_legacy_stopping(reply_chan: u64, has_id: bool, req_id: str) needs { Os, ba_bridge.Bridge } {
+    if reply_chan == 0u64 {
+        return
+    }
+    match actor_encode_stopping_legacy(has_id, req_id) {
+        .Some(wire) => {
+            let _ = Os.chan_send(reply_chan, 0u32, 0u64, 0u64, wire)
+        },
+        .None => {
+            let msg = std.bytes.of_str("Daemon shut down before the request could run")
+            let _ = Os.chan_send(reply_chan, 1u32, 0u64, 0u64, msg)
+        },
+    }
+}
+
+priv fn actor_send_bku1_stopping(reply_chan: u64, req_id: u32) needs { Os, ba_bridge.Bridge } {
+    if reply_chan == 0u64 {
+        return
+    }
+    let msg = "Daemon shut down before the request could run"
+    match actor_encode_bku1_err(req_id, "SESSION_STOPPING", msg, "") {
+        .Some(wire) => {
+            let _ = Os.chan_send(reply_chan, 0u32, 0u64, 0u64, wire)
+        },
+        .None => {
+            let b = std.bytes.of_str(msg)
+            let _ = Os.chan_send(reply_chan, 1u32, 0u64, 0u64, b)
+        },
+    }
+}
+
+priv fn actor_send_err_str(reply_chan: u64, msg: str) needs { Os } {
+    if reply_chan == 0u64 {
+        return
+    }
+    let b = std.bytes.of_str(msg)
+    let _ = Os.chan_send(reply_chan, 1u32, 0u64, 0u64, b)
+}
+
+priv fn actor_reply_upgrade(reply_chan: u64, committed: bool) needs { Os } {
+    if reply_chan == 0u64 {
+        return
+    }
+    let flag_u64 = if committed { 1u64 } else { 0u64 }
+    let data = Vec.filled(1u64, if committed { 1u8 } else { 0u8 })
+    let _ = Os.chan_send(reply_chan, 0u32, flag_u64, flag_u64, data)
+    Os.chan_close(reply_chan)
+    Os.chan_release(reply_chan)
+}
+
+priv fn actor_take_upgrade(mut st: ActorState) -> Option<PendingUpgrade> {
+    if !st.has_upgrade {
+        return .None
+    }
+    let up = PendingUpgrade {
+        epoch: st.upgrade_epoch,
+        target: st.upgrade_target.clone(),
+        reply_chan: st.upgrade_reply_chan,
+    }
+    st.has_upgrade = false
+    st.upgrade_epoch = 0u64
+    st.upgrade_target = ""
+    st.upgrade_reply_chan = 0u64
+    .Some(move up)
+}
+
+priv fn actor_decline_upgrade(up_opt: Option<PendingUpgrade>) needs { Os } {
+    if up_opt is .Some(up) {
+        actor_close_release_chan(up.reply_chan)
+    }
+}
+
+priv fn actor_eng_tick(ctx: DaemonCtx, eng: u64, mut st: ActorState) needs { Os, ba_bridge.Bridge } {
+    if ba_bridge.Bridge.eng_tick(eng) != 0 {
+        return
+    }
+    let out = ba_bridge.take_out_bytes()
+    let r = BinReader.new(out)
+    let .Some(flags) = r.read_u32() else { return }
+    let .Some(has_idle) = r.read_bool() else { return }
+    let .Some(idle_secs) = r.read_u64() else { return }
+    let .Some(farm_enabled) = r.read_bool() else { return }
+    let .Some(tasks_enabled) = r.read_bool() else { return }
+    let .Some(producer_gen) = r.read_u64() else { return }
+    let .Some(config_blob) = r.read_lp() else { return }
+    let .Some(status_blob) = r.read_lp() else { return }
+
+    Os.atomic_store(ctx.producer_gen, producer_gen)
+    ctx_update_runtime_flags(ctx, has_idle, idle_secs, farm_enabled, tasks_enabled)
+    actor_apply_base_flags(ctx, mut st, flags, false)
+    if actor_flag(flags, ba_bridge.FLAG_CONFIG_CHANGED) && !config_blob.is_empty() {
+        ctx_publish_config(ctx, config_blob)
+    }
+    if actor_flag(flags, ba_bridge.FLAG_HAS_STATUS) && !status_blob.is_empty() {
+        ctx_publish_status(ctx, status_blob)
+    }
+}
+
+/// Apply the shared `eng_exec_cmd` / `eng_run_blood` TLS `out` frame and send
+/// `resp_wire_bytes` on `reply_chan`.
+priv fn actor_finish_cmd_out(
+    ctx: DaemonCtx,
+    mut st: ActorState,
+    out: [u8],
+    set_agent_role: bool,
+    reply_chan: u64,
+) needs { Os } {
+    let r = BinReader.new(out)
+    let .Some(flags) = r.read_u32() else {
+        actor_send_err_str(reply_chan, "malformed engine command reply")
+        return
+    }
+    let .Some(has_idle) = r.read_bool() else {
+        actor_send_err_str(reply_chan, "malformed engine command reply")
+        return
+    }
+    let .Some(idle_secs) = r.read_u64() else {
+        actor_send_err_str(reply_chan, "malformed engine command reply")
+        return
+    }
+    let .Some(farm_enabled) = r.read_bool() else {
+        actor_send_err_str(reply_chan, "malformed engine command reply")
+        return
+    }
+    let .Some(tasks_enabled) = r.read_bool() else {
+        actor_send_err_str(reply_chan, "malformed engine command reply")
+        return
+    }
+    let .Some(producer_gen) = r.read_u64() else {
+        actor_send_err_str(reply_chan, "malformed engine command reply")
+        return
+    }
+    let .Some(resp_wire) = r.read_lp() else {
+        actor_send_err_str(reply_chan, "malformed engine command reply")
+        return
+    }
+    let .Some(status_blob) = r.read_lp() else {
+        actor_send_err_str(reply_chan, "malformed engine command reply")
+        return
+    }
+    let .Some(config_blob) = r.read_lp() else {
+        actor_send_err_str(reply_chan, "malformed engine command reply")
+        return
+    }
+
+    Os.atomic_store(ctx.producer_gen, producer_gen)
+    ctx_update_runtime_flags(ctx, has_idle, idle_secs, farm_enabled, tasks_enabled)
+    actor_apply_base_flags(ctx, mut st, flags, set_agent_role)
+    if actor_flag(flags, ba_bridge.FLAG_CONFIG_CHANGED) && !config_blob.is_empty() {
+        ctx_publish_config(ctx, config_blob)
+    }
+    if (actor_flag(flags, ba_bridge.FLAG_HAS_STATUS) || !status_blob.is_empty()) && !status_blob.is_empty() {
+        ctx_publish_status(ctx, status_blob)
+    }
+    if reply_chan != 0u64 {
+        let _ = Os.chan_send(reply_chan, 0u32, 0u64, 0u64, resp_wire)
+    }
+}
+
+priv fn actor_make_job_fail_blob(code: str, message: str) -> Vec<u8> {
+    let items = Vec.new<str>()
+    items.push(code.clone())
+    items.push(message.clone())
+    items.push("")
+    let bsl = codec_encode_bsl_strs(items)
+    let w = BinWriter.with_capacity(bsl.len() + 4u64)
+    w.write_bytes(bsl)
+    let empty = Vec.new<u8>()
+    w.write_lp(empty)
+    BinWriter.into_vec(move w)
+}
+
+/// Run queued jobs back to back until the queue is empty or shutdown is requested.
+/// Note: matching `crates/ba-daemon/src/actor.rs::run_job`, background jobs are
+/// tracked by `jobs.blood` (`jobs_running_summary` / `jobs_cancel`), NOT by
+/// `ctx_set_running` (which represents a synchronous request in `running_view`).
+priv fn actor_drain_jobs(
+    ctx: DaemonCtx,
+    eng: u64,
+    mut st: ActorState,
+) needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
+    while !actor_is_stopping(ctx, st) {
+        let .Some(job) = jobs_take_next() else {
+            break
+        }
+        actor_mark_work(ctx)
+        os_log("job ${job.id} started: ${job.cmd}")
+
+        let w = BinWriter.with_capacity(32u64 + job.id.len() + job.cmd.len() + job.params_blob.len() + job.req_id.len())
+        w.write_u8(job.kind)
+        w.write_lp_str(job.id)
+        w.write_lp_str(job.cmd)
+        w.write_lp(job.params_blob)
+        w.write_lp_str(job.req_id)
+        let job_bin = BinWriter.into_vec(move w)
+
+        let cptr = actor_cancel_ptr(job.cancel_h)
+        let rc = ba_bridge.Bridge.eng_exec_job(eng, job_bin, cptr, Os.progress_tramp_addr(), 0u64)
+        if rc == 0 {
+            let out = ba_bridge.take_out_bytes()
+            let r = BinReader.new(out)
+            let parsed = false
+            let outcome: u8 = 1u8
+            let flags: u32 = 0u32
+            let producer_gen: u64 = 0u64
+            let payload = Vec.new<u8>()
+            let status_blob = Vec.new<u8>()
+            let config_blob = Vec.new<u8>()
+            if r.read_u8() is .Some(o) {
+                if r.read_u32() is .Some(f) {
+                    if r.read_u64() is .Some(pg) {
+                        if r.read_lp() is .Some(pl) {
+                            if r.read_lp() is .Some(sb) {
+                                if r.read_lp() is .Some(cb) {
+                                    outcome = o
+                                    flags = f
+                                    producer_gen = pg
+                                    payload = move pl
+                                    status_blob = move sb
+                                    config_blob = move cb
+                                    parsed = true
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if parsed {
+                Os.atomic_store(ctx.producer_gen, producer_gen)
+                actor_apply_base_flags(ctx, mut st, flags, false)
+                if actor_flag(flags, ba_bridge.FLAG_CONFIG_CHANGED) && !config_blob.is_empty() {
+                    ctx_publish_config(ctx, config_blob)
+                }
+                if !status_blob.is_empty() {
+                    ctx_publish_status(ctx, status_blob)
+                }
+                jobs_finish(ctx, job.id, outcome, payload)
+            } else {
+                let fail = actor_make_job_fail_blob("INTERNAL_ERROR", "malformed engine job reply")
+                jobs_finish(ctx, job.id, 1u8, fail)
+            }
+        } else {
+            let err = ba_bridge.take_err_str()
+            let detail = if err.is_empty() { "ba_eng_exec_job failed" } else { err }
+            let fail = actor_make_job_fail_blob("INTERNAL_ERROR", detail)
+            jobs_finish(ctx, job.id, 1u8, fail)
+        }
+
+        actor_release_cancel(job.cancel_h)
+        actor_mark_work(ctx)
+    }
+}
+
+/// Append `caller_scene_rev` for `Invoke`/`SetFrame` if the sender omitted it,
+/// so `engine_ops.rs` stamps `scene_revision = caller_scene_rev + 1`.
+priv fn actor_prepare_req_bin(ctx: DaemonCtx, req_bin: [u8], work_kind: u8) -> Vec<u8> needs { Os } {
+    if work_kind != ACTOR_WORK_INVOKE && work_kind != ACTOR_WORK_SET_FRAME {
+        return slice_to_vec(req_bin)
+    }
+    let r = BinReader.new(req_bin)
+    let .Some(_wk) = r.read_u8() else { return slice_to_vec(req_bin) }
+    let .Some(_fr) = r.read_i32() else { return slice_to_vec(req_bin) }
+    let .Some(_fl) = r.read_u8() else { return slice_to_vec(req_bin) }
+    let .Some(_raw) = r.read_lp() else { return slice_to_vec(req_bin) }
+    let .Some(_warn) = r.read_lp() else { return slice_to_vec(req_bin) }
+    if r.remaining() >= 8u64 {
+        return slice_to_vec(req_bin)
+    }
+    let w = BinWriter.with_capacity(req_bin.len() + 8u64)
+    w.write_bytes(req_bin)
+    w.write_u64(ctx_scene_rev(ctx))
+    BinWriter.into_vec(move w)
+}
+
+priv fn actor_handle_dispatch(
+    ctx: DaemonCtx,
+    eng: u64,
+    mut st: ActorState,
+    reply_chan: u64,
+    cancel_h: u64,
+    data: [u8],
+) needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
+    let r = BinReader.new(data)
+    let .Some(scene_replace_u8) = r.read_u8() else {
+        actor_send_err_str(reply_chan, "malformed MSG_DISPATCH")
+        actor_release_chan(reply_chan)
+        actor_release_cancel(cancel_h)
+        return
+    }
+    let .Some(cmd) = r.read_lp_str() else {
+        actor_send_err_str(reply_chan, "malformed MSG_DISPATCH")
+        actor_release_chan(reply_chan)
+        actor_release_cancel(cancel_h)
+        return
+    }
+    let .Some(req_id) = r.read_lp_str() else {
+        actor_send_err_str(reply_chan, "malformed MSG_DISPATCH")
+        actor_release_chan(reply_chan)
+        actor_release_cancel(cancel_h)
+        return
+    }
+    let .Some(req_bin) = r.read_lp() else {
+        actor_send_err_str(reply_chan, "malformed MSG_DISPATCH")
+        actor_release_chan(reply_chan)
+        actor_release_cancel(cancel_h)
+        return
+    }
+
+    let scene_replace = scene_replace_u8 != 0u8
+    let work_kind = if req_bin.is_empty() { ACTOR_WORK_COMMAND } else { req_bin[0u64] }
+    let is_panel = work_kind == ACTOR_WORK_PANEL
+
+    if !is_panel {
+        actor_mark_work(ctx)
+    }
+
+    if scene_replace {
+        ctx_end_scene_replace(ctx)
+    } else {
+        actor_drain_jobs(ctx, eng, mut st)
+    }
+
+    if actor_is_stopping(ctx, st) {
+        actor_send_legacy_stopping(reply_chan, !req_id.is_empty(), req_id)
+        actor_release_chan(reply_chan)
+        actor_release_cancel(cancel_h)
+        return
+    }
+
+    if actor_is_cancelled(cancel_h) {
+        actor_close_release_chan(reply_chan)
+        actor_release_cancel(cancel_h)
+        return
+    }
+
+    let exec_bin = actor_prepare_req_bin(ctx, req_bin, work_kind)
+    let cptr = actor_cancel_ptr(cancel_h)
+    ctx_set_running(ctx, cmd, req_id, cancel_h)
+    let rc = ba_bridge.Bridge.eng_exec_cmd(eng, exec_bin, cptr)
+    ctx_clear_running(ctx)
+
+    if rc == 0 {
+        let out = ba_bridge.take_out_bytes()
+        actor_finish_cmd_out(ctx, mut st, out, work_kind == ACTOR_WORK_COMMAND, reply_chan)
+    } else {
+        let err = ba_bridge.take_err_str()
+        let detail = if err.is_empty() { "ba_eng_exec_cmd failed" } else { err }
+        actor_send_err_str(reply_chan, detail)
+    }
+
+    if !is_panel {
+        actor_mark_work(ctx)
+    }
+    actor_release_chan(reply_chan)
+    actor_release_cancel(cancel_h)
+}
+
+priv fn actor_handle_run_blood(
+    ctx: DaemonCtx,
+    eng: u64,
+    opts: DaemonOptions,
+    mut st: ActorState,
+    reply_chan: u64,
+    cancel_h: u64,
+    data: [u8],
+) needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
+    let r = BinReader.new(data)
+    let .Some(plugin_path) = r.read_lp_str() else {
+        actor_send_err_str(reply_chan, "malformed MSG_RUN_BLOOD")
+        actor_release_chan(reply_chan)
+        actor_release_cancel(cancel_h)
+        return
+    }
+    let .Some(raw_legacy_req) = r.read_lp() else {
+        actor_send_err_str(reply_chan, "malformed MSG_RUN_BLOOD")
+        actor_release_chan(reply_chan)
+        actor_release_cancel(cancel_h)
+        return
+    }
+
+    actor_mark_work(ctx)
+    actor_drain_jobs(ctx, eng, mut st)
+
+    let (has_id, req_id) = actor_extract_legacy_id(raw_legacy_req)
+
+    if actor_is_stopping(ctx, st) {
+        actor_send_legacy_stopping(reply_chan, has_id, req_id)
+        actor_release_chan(reply_chan)
+        actor_release_cancel(cancel_h)
+        return
+    }
+
+    if actor_is_cancelled(cancel_h) {
+        actor_close_release_chan(reply_chan)
+        actor_release_cancel(cancel_h)
+        return
+    }
+
+    let cptr = actor_cancel_ptr(cancel_h)
+    ctx_set_running(ctx, "program.run", req_id, cancel_h)
+    let outcome = hotload_run_plugin_with_cancel(
+        mut st.plugins,
+        eng,
+        opts.runtime_root,
+        plugin_path,
+        raw_legacy_req,
+        cptr,
+    )
+    ctx_clear_running(ctx)
+
+    match outcome {
+        .Ran { out_bytes } => {
+            actor_finish_cmd_out(ctx, mut st, out_bytes, true, reply_chan)
+        },
+        .Err { code, message, status, reason } => {
+            let _ = status
+            match actor_encode_legacy_err(has_id, req_id, code, message, "", reason) {
+                .Some(wire) => {
+                    if reply_chan != 0u64 {
+                        let _ = Os.chan_send(reply_chan, 0u32, 0u64, 0u64, wire)
+                    }
+                },
+                .None => {
+                    actor_send_err_str(reply_chan, message)
+                },
+            }
+        },
+    }
+
+    actor_mark_work(ctx)
+    actor_release_chan(reply_chan)
+    actor_release_cancel(cancel_h)
+}
+
+priv fn actor_bku1_is_work(op: u8) -> bool {
+    op == ACTOR_BKU1_RENDER_FRAME
+        || op == ACTOR_BKU1_RENDER_SEQ
+        || op == ACTOR_BKU1_SET_FRAME
+        || op == ACTOR_BKU1_EXT_INVOKE
+        || op == ACTOR_BKU1_ANIM_KEYS_EDIT
+}
+
+priv fn actor_bku1_op_name(op: u8) -> str {
+    if op == ACTOR_BKU1_RENDER_FRAME { return "render.frame" }
+    if op == ACTOR_BKU1_RENDER_SEQ { return "render.sequence" }
+    if op == ACTOR_BKU1_SESSION_INFO { return "session.info" }
+    if op == ACTOR_BKU1_SET_FRAME { return "scene.set_frame" }
+    if op == ACTOR_BKU1_ANIM_KEYS_EDIT { return "anim.keys.edit" }
+    if op == ACTOR_BKU1_EXT_INVOKE { return "ext.invoke" }
+    "bku1.rpc"
+}
+
+priv fn actor_handle_bin_rpc(
+    ctx: DaemonCtx,
+    eng: u64,
+    mut st: ActorState,
+    reply_chan: u64,
+    cancel_h: u64,
+    data: [u8],
+) needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
+    let r = BinReader.new(data)
+    let .Some(op) = r.read_u8() else {
+        actor_send_err_str(reply_chan, "malformed MSG_BIN_RPC")
+        actor_release_chan(reply_chan)
+        actor_release_cancel(cancel_h)
+        return
+    }
+    let .Some(req_id) = r.read_u32() else {
+        actor_send_err_str(reply_chan, "malformed MSG_BIN_RPC")
+        actor_release_chan(reply_chan)
+        actor_release_cancel(cancel_h)
+        return
+    }
+    let body = r.read_rest()
+    let is_work = actor_bku1_is_work(op)
+
+    if is_work {
+        actor_mark_work(ctx)
+    }
+    actor_drain_jobs(ctx, eng, mut st)
+
+    if actor_is_stopping(ctx, st) {
+        actor_send_bku1_stopping(reply_chan, req_id)
+        actor_release_chan(reply_chan)
+        actor_release_cancel(cancel_h)
+        return
+    }
+
+    if actor_is_cancelled(cancel_h) {
+        actor_close_release_chan(reply_chan)
+        actor_release_cancel(cancel_h)
+        return
+    }
+
+    let cptr = actor_cancel_ptr(cancel_h)
+    ctx_set_running(ctx, actor_bku1_op_name(op), "", cancel_h)
+    let rc = ba_bridge.Bridge.eng_exec_bku1(eng, op, req_id, body, cptr)
+    ctx_clear_running(ctx)
+
+    if rc == 0 {
+        let out = ba_bridge.take_out_bytes()
+        let or = BinReader.new(out)
+        let ok_parse = false
+        let flags: u32 = 0u32
+        let producer_gen: u64 = 0u64
+        let wire = Vec.new<u8>()
+        let status_blob = Vec.new<u8>()
+        if or.read_u32() is .Some(f) {
+            if or.read_u64() is .Some(pg) {
+                if or.read_lp() is .Some(wf) {
+                    if or.read_lp() is .Some(sb) {
+                        flags = f
+                        producer_gen = pg
+                        wire = move wf
+                        status_blob = move sb
+                        ok_parse = true
+                    }
+                }
+            }
+        }
+        if ok_parse {
+            Os.atomic_store(ctx.producer_gen, producer_gen)
+            actor_apply_base_flags(ctx, mut st, flags, false)
+            if !status_blob.is_empty() {
+                ctx_publish_status(ctx, status_blob)
+            }
+            if reply_chan != 0u64 {
+                let _ = Os.chan_send(reply_chan, 0u32, 0u64, 0u64, wire)
+            }
+        } else {
+            actor_send_err_str(reply_chan, "malformed engine BKU1 reply")
+        }
+    } else {
+        let err = ba_bridge.take_err_str()
+        let detail = if err.is_empty() { "ba_eng_exec_bku1 failed" } else { err }
+        match actor_encode_bku1_err(req_id, "INTERNAL_ERROR", detail, "") {
+            .Some(wire) => {
+                if reply_chan != 0u64 {
+                    let _ = Os.chan_send(reply_chan, 0u32, 0u64, 0u64, wire)
+                }
+            },
+            .None => {
+                actor_send_err_str(reply_chan, detail)
+            },
+        }
+    }
+
+    if is_work {
+        actor_mark_work(ctx)
+    }
+    actor_release_chan(reply_chan)
+    actor_release_cancel(cancel_h)
+}
+
+priv fn actor_handle_bku2(
+    ctx: DaemonCtx,
+    eng: u64,
+    mut st: ActorState,
+    reply_chan: u64,
+    kind_u64: u64,
+    payload: [u8],
+) needs { Os, ba_bridge.Bridge } {
+    if actor_is_stopping(ctx, st) {
+        actor_send_err_str(reply_chan, "Daemon shut down before the request could run")
+        actor_release_chan(reply_chan)
+        return
+    }
+
+    let kind = kind_u64.to_u32()
+    let is_ext_v2 = kind == ba_bridge.BKU2_KIND_EXT_V2
+    if is_ext_v2 {
+        actor_mark_work(ctx)
+    }
+
+    let rc = ba_bridge.Bridge.eng_exec_bku2(eng, kind, payload)
+    if kind == ba_bridge.BKU2_KIND_ACTOR_REQ {
+        if rc == 0 {
+            let out = ba_bridge.take_out_bytes()
+            let r = BinReader.new(out)
+            let ok_parse = false
+            let flags: u32 = 0u32
+            let producer_gen: u64 = 0u64
+            let reply_bytes = Vec.new<u8>()
+            let status_blob = Vec.new<u8>()
+            if r.read_u32() is .Some(f) {
+                if r.read_u64() is .Some(pg) {
+                    if r.read_lp() is .Some(rb) {
+                        if r.read_lp() is .Some(sb) {
+                            flags = f
+                            producer_gen = pg
+                            reply_bytes = move rb
+                            status_blob = move sb
+                            ok_parse = true
+                        }
+                    }
+                }
+            }
+            if ok_parse {
+                Os.atomic_store(ctx.producer_gen, producer_gen)
+                actor_apply_base_flags(ctx, mut st, flags, false)
+                if !status_blob.is_empty() {
+                    ctx_publish_status(ctx, status_blob)
+                }
+                if reply_chan != 0u64 {
+                    let _ = Os.chan_send(reply_chan, 0u32, 0u64, 0u64, reply_bytes)
+                }
+            } else {
+                actor_send_err_str(reply_chan, "malformed engine BKU2 actor reply")
+            }
+        } else {
+            let err = ba_bridge.take_err_bytes()
+            if reply_chan != 0u64 {
+                let _ = Os.chan_send(reply_chan, 1u32, 0u64, 0u64, err)
+            }
+        }
+    } else if is_ext_v2 {
+        if rc == 0 {
+            let out = ba_bridge.take_out_bytes()
+            let r = BinReader.new(out)
+            let ok_parse = false
+            let flags: u32 = 0u32
+            let ok_u8: u8 = 0u8
+            let reply_or_err = Vec.new<u8>()
+            let push_bytes = Vec.new<u8>()
+            if r.read_u32() is .Some(f) {
+                if r.read_u8() is .Some(okb) {
+                    if r.read_lp() is .Some(re) {
+                        if r.read_lp() is .Some(pb) {
+                            flags = f
+                            ok_u8 = okb
+                            reply_or_err = move re
+                            push_bytes = move pb
+                            ok_parse = true
+                        }
+                    }
+                }
+            }
+            if ok_parse {
+                actor_apply_base_flags(ctx, mut st, flags, false)
+                if !push_bytes.is_empty() {
+                    bku2_broadcast_ext_state(push_bytes)
+                }
+                if reply_chan != 0u64 {
+                    let tag = if ok_u8 != 0u8 { 0u32 } else { 1u32 }
+                    let _ = Os.chan_send(reply_chan, tag, 0u64, ok_u8.to_u64(), reply_or_err)
+                }
+            } else {
+                actor_send_err_str(reply_chan, "malformed engine BKU2 ext_v2 reply")
+            }
+        } else {
+            let err = ba_bridge.take_err_bytes()
+            if reply_chan != 0u64 {
+                let _ = Os.chan_send(reply_chan, 1u32, 0u64, 0u64, err)
+            }
+        }
+    } else {
+        // BKU2_KIND_GET_BLOB (3) or future raw kinds: rc == 0 -> raw bytes, rc != 0 -> not found / err.
+        if rc == 0 {
+            let out = ba_bridge.take_out_bytes()
+            if reply_chan != 0u64 {
+                let _ = Os.chan_send(reply_chan, 0u32, 0u64, 0u64, out)
+            }
+        } else {
+            let err = ba_bridge.take_err_bytes()
+            if reply_chan != 0u64 {
+                let _ = Os.chan_send(reply_chan, 1u32, 0u64, 0u64, err)
+            }
+        }
+    }
+
+    if is_ext_v2 {
+        actor_mark_work(ctx)
+    }
+    actor_release_chan(reply_chan)
+}
+
+priv fn actor_handle_msg(
+    ctx: DaemonCtx,
+    eng: u64,
+    opts: DaemonOptions,
+    mut st: ActorState,
+    tag: u32,
+    id: u64,
+    aux: u64,
+    data: [u8],
+) needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
+    if tag == MSG_WAKE {
+        return
+    }
+    if tag == MSG_STOP {
+        st.shutdown_requested = true
+        Os.atomic_store(ctx.stop_requested, 1u64)
+        return
+    }
+    if tag == MSG_DISPATCH {
+        actor_handle_dispatch(ctx, eng, mut st, id, aux, data)
+        return
+    }
+    if tag == MSG_RUN_BLOOD {
+        actor_handle_run_blood(ctx, eng, opts, mut st, id, aux, data)
+        return
+    }
+    if tag == MSG_BIN_RPC {
+        actor_handle_bin_rpc(ctx, eng, mut st, id, aux, data)
+        return
+    }
+    if tag == MSG_BKU2 {
+        actor_handle_bku2(ctx, eng, mut st, id, aux, data)
+        return
+    }
+    if tag == MSG_PARK_CLEAN {
+        let target = try {
+            std.text.from_utf8_slice(data)?
+        } catch {
+            std.Malformed { .. } => {
+                actor_close_release_chan(id)
+                return
+            },
+        }
+        if st.has_upgrade {
+            actor_close_release_chan(st.upgrade_reply_chan)
+        }
+        st.has_upgrade = true
+        st.upgrade_epoch = aux
+        st.upgrade_target = move target
+        st.upgrade_reply_chan = id
+    }
+}
+
+priv fn actor_refuse_queued_msg(tag: u32, id: u64, aux: u64, data: [u8]) needs { Os, ba_bridge.Bridge } {
+    if tag == MSG_DISPATCH {
+        let r = BinReader.new(data)
+        let req_id = ""
+        if r.read_u8() is .Some(_sr) {
+            if r.read_lp_str() is .Some(_cmd) {
+                if r.read_lp_str() is .Some(rid) {
+                    req_id = move rid
+                }
+            }
+        }
+        actor_send_legacy_stopping(id, !req_id.is_empty(), req_id)
+        actor_release_chan(id)
+        actor_release_cancel(aux)
+        return
+    }
+    if tag == MSG_RUN_BLOOD {
+        let r = BinReader.new(data)
+        let has_id = false
+        let req_id = ""
+        if r.read_lp_str() is .Some(_pp) {
+            if r.read_lp() is .Some(raw_req) {
+                let (hi, rid) = actor_extract_legacy_id(raw_req)
+                has_id = hi
+                req_id = move rid
+            }
+        }
+        actor_send_legacy_stopping(id, has_id, req_id)
+        actor_release_chan(id)
+        actor_release_cancel(aux)
+        return
+    }
+    if tag == MSG_BIN_RPC {
+        let r = BinReader.new(data)
+        let req_id: u32 = 0u32
+        if r.read_u8() is .Some(_op) {
+            if r.read_u32() is .Some(rid) {
+                req_id = rid
+            }
+        }
+        actor_send_bku1_stopping(id, req_id)
+        actor_release_chan(id)
+        actor_release_cancel(aux)
+        return
+    }
+    if tag == MSG_BKU2 {
+        actor_send_err_str(id, "Daemon shut down before the request could run")
+        actor_release_chan(id)
+        return
+    }
+    if tag == MSG_PARK_CLEAN {
+        actor_close_release_chan(id)
+    }
+}
+
+priv fn actor_serve_one_observer(ctx: DaemonCtx, eng: u64) needs { Os, ba_bridge.Bridge } {
+    let .Some(req) = observe_pop() else {
+        return
+    }
+    if !actor_is_cancelled(req.cancel_h) {
+        let rev = ctx_scene_rev(ctx)
+        let cptr = actor_cancel_ptr(req.cancel_h)
+        let rc = ba_bridge.Bridge.eng_observe(eng, req.read_bin, rev, cptr)
+        if req.reply_chan != 0u64 {
+            if rc == 0 {
+                let sample = ba_bridge.take_out_bytes()
+                let _ = Os.chan_send(req.reply_chan, 0u32, 0u64, 0u64, sample)
+            } else {
+                let err = ba_bridge.take_err_bytes()
+                let _ = Os.chan_send(req.reply_chan, 1u32, 0u64, 0u64, err)
+            }
+        }
+        actor_release_chan(req.reply_chan)
+    } else {
+        actor_close_release_chan(req.reply_chan)
+    }
+    actor_release_cancel(req.cancel_h)
+}
+
+priv fn actor_is_idle(ctx: DaemonCtx) -> bool needs { Os } {
+    Os.atomic_load(ctx.in_flight) == 0u64
+        && Os.atomic_load(ctx.ui_subscribers) == 0u64
+        && jobs_is_idle()
+}
+
+priv fn actor_idle_limit_secs(ctx: DaemonCtx, opts: DaemonOptions) -> u64 needs { Os } {
+    if opts.has_idle_shutdown {
+        return opts.idle_shutdown_secs
+    }
+    if Os.atomic_load(ctx.has_idle) != 0u64 {
+        return Os.atomic_load(ctx.idle_secs)
+    }
+    0u64
+}
+
+priv fn actor_should_idle_shutdown(ctx: DaemonCtx, opts: DaemonOptions) -> bool needs { Os } {
+    let secs = actor_idle_limit_secs(ctx, opts)
+    if secs == 0u64 || !actor_is_idle(ctx) {
+        return false
+    }
+    let limit_ns = if secs > ACTOR_U64_MAX / ACTOR_NS_PER_SEC {
+        ACTOR_U64_MAX
+    } else {
+        secs * ACTOR_NS_PER_SEC
+    }
+    ctx_idle_elapsed_ns(ctx) >= limit_ns
+}
+
+priv fn actor_unclaimed_expired(ctx: DaemonCtx) -> bool needs { Os } {
+    ctx.lease_ns > 0u64
+        && ctx_unclaimed_expired(ctx)
+        && actor_is_idle(ctx)
+        && ctx_idle_elapsed_ns(ctx) >= ctx.lease_ns
+}
+
+/// Close admission, verify `jobs_is_idle()` while no new request can enter, and
+/// only then publish `stop_requested = 1` (matching `server.rs::begin_idle_exit`).
+priv fn actor_try_begin_idle_exit(ctx: DaemonCtx) -> bool needs { Os } {
+    if !ctx_begin_park(ctx) {
+        return false
+    }
+    if !jobs_is_idle() {
+        ctx_abort_park(ctx)
+        return false
+    }
+    ctx_commit_idle_exit(ctx)
+    true
+}
+
+/// Run the single-owner actor loop on the main OS thread until shutdown, signal,
+/// unclaimed lease expiry, idle timeout, park, clean upgrade, or channel close.
+pub fn actor_run(
+    ctx: DaemonCtx,
+    eng: u64,
+    opts: DaemonOptions,
+    init_dirty: bool,
+    config_path: str,
+) -> ActorResult needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
+    actor_set_engine_ready(true)
+
+    let st = ActorState {
+        dirty: init_dirty,
+        has_snapshots: false,
+        shutdown_requested: false,
+        has_upgrade: false,
+        upgrade_epoch: 0u64,
+        upgrade_target: "",
+        upgrade_reply_chan: 0u64,
+        plugins: PluginCache.new(),
+    }
+
+    let gpu_on = ctx_is_gpu(ctx)
+    let init_idle = actor_idle_limit_secs(ctx, opts)
+    let gpu_s = if gpu_on { "true" } else { "false" }
+    let idle_s = ""
+    std.text.push_u64(mut idle_s, init_idle)
+    os_log("session '${opts.session_id}' ready (gpu=${gpu_s}, idle_shutdown=${idle_s}s, config=${config_path})")
+
+    let handoff: u64 = 0u64
+    let reason = "shutdown"
+    let close_err = ""
+
+    loop {
+        let wait_ms: i64 = if observe_is_empty() { 200i64 } else { 0i64 }
+        let ticked = false
+        match os_chan_recv_timeout(ctx.actor_chan, wait_ms) {
+            .Msg { tag, id, aux, data } => {
+                actor_handle_msg(ctx, eng, opts, mut st, tag, id, aux, data)
+            },
+            .Empty => {
+                actor_eng_tick(ctx, eng, mut st)
+                renderer_tick()
+                ticked = true
+            },
+            .Closed => {
+                reason = "all clients closed"
+                break
+            },
+            .Err => {
+                reason = "actor channel error"
+                break
+            },
+        }
+
+        loop {
+            match os_chan_try_recv(ctx.actor_chan) {
+                .Msg { tag, id, aux, data } => {
+                    actor_handle_msg(ctx, eng, opts, mut st, tag, id, aux, data)
+                },
+                .Empty | .Closed | .Err => break,
+            }
+        }
+
+        if Os.signal_received() != 0 {
+            reason = "signal"
+            break
+        }
+        if st.shutdown_requested || ctx_is_stopping(ctx) {
+            reason = "session.shutdown"
+            break
+        }
+        if ctx_is_shutdown(ctx) {
+            reason = "server shutdown"
+            break
+        }
+
+        actor_drain_jobs(ctx, eng, mut st)
+        if Os.signal_received() != 0 {
+            reason = "signal"
+            break
+        }
+        if st.shutdown_requested || ctx_is_stopping(ctx) {
+            reason = "session.shutdown"
+            break
+        }
+        if ctx_is_shutdown(ctx) {
+            reason = "server shutdown"
+            break
+        }
+
+        if !ticked {
+            actor_eng_tick(ctx, eng, mut st)
+            renderer_tick()
+        }
+
+        actor_serve_one_observer(ctx, eng)
+
+        if actor_unclaimed_expired(ctx) {
+            reason = "unclaimed: its start lease ended before its first operation"
+            break
+        }
+
+        // Dropping an upgrade reply without sending means "declined".
+        // Never turn a failed upgrade into the idle shutdown path.
+        let upgrade = actor_take_upgrade(mut st)
+        let has_upgrade = upgrade.is_some()
+        if has_upgrade || actor_should_idle_shutdown(ctx, opts) {
+            if !has_upgrade && (!(opts.park_on_idle || ctx_is_gpu(ctx)) || ctx_is_unclaimed(ctx)) {
+                if actor_try_begin_idle_exit(ctx) {
+                    reason = "idle timeout"
+                    break
+                }
+                continue
+            }
+
+            let epoch = ctx_work_sequence(ctx)
+            let up_target = ""
+            if upgrade is .Some(up) {
+                epoch = up.epoch
+                up_target = up.target.clone()
+            }
+
+            if has_upgrade && (!actor_is_idle(ctx) || st.dirty || ctx_is_unclaimed(ctx)) {
+                actor_decline_upgrade(upgrade)
+                continue
+            }
+
+            let rs_bsl = actor_root_session_bsl(opts.runtime_root, opts.session_id)
+            let lock_rc = ba_bridge.Bridge.eng_checkpoint(eng, ba_bridge.CKPT_TRANSITION_LOCK, rs_bsl)
+            if lock_rc != 0 {
+                let err = ba_bridge.take_err_str()
+                os_log("parking refused: ${err}")
+                actor_decline_upgrade(upgrade)
+                if !has_upgrade && actor_try_begin_idle_exit(ctx) {
+                    reason = "idle timeout"
+                    break
+                }
+                continue
+            }
+            let lock_bytes = ba_bridge.take_out_bytes()
+            if lock_bytes.len() < 8u64 {
+                os_log("parking refused: invalid transition lock handle")
+                actor_decline_upgrade(upgrade)
+                if !has_upgrade && actor_try_begin_idle_exit(ctx) {
+                    reason = "idle timeout"
+                    break
+                }
+                continue
+            }
+            let transition_h = ba_bridge.read_u64_le(lock_bytes, 0u64)
+
+            if !ctx_begin_park(ctx) {
+                actor_transition_free(eng, transition_h)
+                actor_decline_upgrade(upgrade)
+                continue
+            }
+
+            if !jobs_is_idle()
+                || ctx_work_sequence(ctx) != epoch
+                || actor_is_stopping(ctx, st)
+                || (has_upgrade && (st.dirty || !actor_is_idle(ctx)))
+            {
+                ctx_abort_park(ctx)
+                actor_transition_free(eng, transition_h)
+                actor_decline_upgrade(upgrade)
+                continue
+            }
+
+            let .Some(job_history_bin) = jobs_checkpoint_bin() else {
+                ctx_abort_park(ctx)
+                actor_transition_free(eng, transition_h)
+                actor_decline_upgrade(upgrade)
+                continue
+            }
+
+            let cw = BinWriter.with_capacity(
+                32u64 + opts.runtime_root.len() + opts.session_id.len() + up_target.len() + job_history_bin.len(),
+            )
+            cw.write_lp_str(opts.runtime_root)
+            cw.write_lp_str(opts.session_id)
+            cw.write_bool(has_upgrade)
+            cw.write_lp_str(up_target)
+            cw.write_bool(ctx_is_gpu(ctx))
+            cw.write_lp(job_history_bin)
+            let save_args = BinWriter.into_vec(move cw)
+
+            let save_rc = ba_bridge.Bridge.eng_checkpoint(eng, ba_bridge.CKPT_SAVE_COMMIT, save_args)
+            if save_rc == 0 {
+                // A shutdown acknowledged during checkpointing ends this document
+                // instead of leaving a parked copy.
+                Os.mutex_lock(ctx.upgrade_mtx)
+                handoff = transition_h
+                if ctx_is_stopping(ctx) {
+                    let close_rc = ba_bridge.Bridge.eng_checkpoint(eng, ba_bridge.CKPT_CLOSE, rs_bsl)
+                    if close_rc != 0 {
+                        close_err = ba_bridge.take_err_str()
+                        if close_err.is_empty() {
+                            close_err = "failed to close checkpoint during shutdown"
+                        }
+                    }
+                    if upgrade is .Some(up) {
+                        actor_reply_upgrade(up.reply_chan, false)
+                    }
+                    Os.mutex_unlock(ctx.upgrade_mtx)
+                    reason = "closed during parking"
+                    break
+                }
+                if upgrade is .Some(up) {
+                    Os.atomic_store(ctx.upgrade_committed, 1u64)
+                    actor_reply_upgrade(up.reply_chan, true)
+                    Os.mutex_unlock(ctx.upgrade_mtx)
+                    reason = "clean upgrade"
+                    break
+                }
+                Os.mutex_unlock(ctx.upgrade_mtx)
+                reason = "parked on idle timeout"
+                break
+            } else {
+                let err = ba_bridge.take_err_str()
+                os_log("parking refused: ${err}")
+                actor_transition_free(eng, transition_h)
+                if has_upgrade {
+                    ctx_abort_park(ctx)
+                    actor_decline_upgrade(upgrade)
+                    continue
+                }
+                // Match `actor.rs:1020-1021`: keep admission closed (`park_closed = 1`)
+                // and publish `stop_requested = 1` on a refused idle park.
+                ctx_commit_idle_exit(ctx)
+                reason = "idle timeout"
+                break
+            }
+        }
+    }
+
+    // Shutdown drain: refuse everything still queued and release all handles.
+    Os.atomic_store(ctx.stop_requested, 1u64)
+    actor_decline_upgrade(actor_take_upgrade(mut st))
+
+    loop {
+        match os_chan_try_recv(ctx.actor_chan) {
+            .Msg { tag, id, aux, data } => {
+                actor_refuse_queued_msg(tag, id, aux, data)
+            },
+            .Empty | .Closed | .Err => break,
+        }
+    }
+
+    loop {
+        let .Some(req) = observe_pop() else {
+            break
+        }
+        actor_send_err_str(req.reply_chan, "Daemon shut down before the read could run")
+        actor_release_chan(req.reply_chan)
+        actor_release_cancel(req.cancel_h)
+    }
+
+    jobs_cancel_all_queued(ctx, "Daemon shut down before the job could run")
+
+    // Stop honouring cross-thread cancel before the engine is dropped by lifecycle.
+    actor_set_engine_ready(false)
+    diag_perf_flush_shutdown()
+    os_log("shutting down (${reason}) - dropping Blender to release VRAM")
+
+    if !close_err.is_empty() {
+        return ActorResult { ok: false, handoff_lock: handoff, error: move close_err }
+    }
+    ActorResult { ok: true, handoff_lock: handoff, error: "" }
+}

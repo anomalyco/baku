@@ -55,7 +55,7 @@ fn manager(root: &Path) -> SessionManager {
     };
     let mut manager = SessionManager::new(Some(root.join("rt")), base);
     manager.set_daemon_launcher(
-        ba_supervisor::DaemonLauncher::new(env!("CARGO_BIN_EXE_ba-daemon"))
+        ba_supervisor::DaemonLauncher::new(daemon_bin())
             .env("BAKU_CONFIG", config_file.as_os_str()),
     );
     manager.set_init_gpu(false);
@@ -295,4 +295,13 @@ fn blenders_temp_dir_is_in_the_sessions_scratch_and_a_killed_ones_goes_with_the_
         "the next start removes the killed daemon's scratch dir"
     );
     assert!(manager.stop(&session).unwrap());
+}
+
+#[allow(dead_code)]
+fn daemon_bin() -> std::path::PathBuf {
+    std::env::var_os("BAKU_TEST_DAEMON_BIN")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("BAKU_DAEMON_BIN").filter(|v| !v.is_empty()))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_BIN_EXE_ba-daemon")))
 }

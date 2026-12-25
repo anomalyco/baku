@@ -5,7 +5,7 @@ use std::process::{Command, Output};
 
 fn invoke(args: &[&str]) -> Output {
     let dir = tempfile::tempdir().unwrap();
-    Command::new(env!("CARGO_BIN_EXE_ba"))
+    Command::new(ba_bin())
         .current_dir(dir.path())
         .arg("changelog")
         .args(args)
@@ -91,4 +91,13 @@ fn exact_release_and_explicit_preflight() {
     assert!(error(&["--since", "0.07.0"]).contains("Invalid version"));
     assert!(error(&["--check"]).contains("needs a version"));
     assert!(error(&["--list", "--all"]).contains("Choose one"));
+}
+
+#[allow(dead_code)]
+fn ba_bin() -> std::path::PathBuf {
+    std::env::var_os("BAKU_TEST_BA_BIN")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("BAKU_BIN").filter(|v| !v.is_empty()))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_BIN_EXE_ba")))
 }

@@ -1,0 +1,690 @@
+namespace ba_daemon
+
+// Pure-Blood `--render-worker` child process lifecycle owner
+// (matching `crates/ba-daemon/src/renderer.rs::CallbackExecutor` and `Lane`).
+//
+// Owns the `AF_UNIX` `SOCK_STREAM` socketpair (child end dup'd onto fd 0 / stdin),
+// child spawn, 4-byte big-endian opaque frame I/O, polling, idle release, and
+// zero-zombie reaping. Blood NEVER inspects or parses frame payloads.
+
+// `render_cb` opcodes (matching `crates/ba-daemon/src/renderer.rs`).
+const REND_CB_CALL: u32 = 1
+const REND_CB_TICK: u32 = 2
+const REND_CB_SHUTDOWN: u32 = 3
+const REND_CB_NOOP: u32 = 999999
+
+// Sub-modes for `REND_CB_CALL` (`op = 1`).
+const REND_MODE_ENSURE_SEND: u8 = 0
+const REND_MODE_SEND_ONLY: u8 = 1
+const REND_MODE_RECV_ONE: u8 = 2
+const REND_MODE_KILL_REAP: u8 = 3
+const REND_MODE_IS_ALIVE: u8 = 4
+
+const REND_REAP_GRACE_NS: u64 = 4000000000
+const REND_TERM_GRACE_NS: u64 = 200000000
+const REND_KILL_WAIT_NS: u64 = 5000000000
+const REND_REAP_POLL_MS: u64 = 5
+const REND_IO_TIMEOUT_MS: i32 = 60000
+const REND_IDLE_WRITE_TIMEOUT_MS: i32 = 5000
+const REND_I32_MAX_U32: u32 = 2147483647
+
+@derive(Copy)
+struct RendHandles {
+    mtx: u64,
+    state_box: u64,
+}
+
+struct RendState {
+    pid: i64,
+    parent_fd: i32,
+    is_idle: bool,
+    last_used_ns: u64,
+    idle_timeout_ns: u64,
+    spawn_seq: u64,
+    session_id: str,
+    runtime_root: str,
+    config_path: str,
+}
+
+priv fn rend_load_handles() -> Option<RendHandles> needs { Os } {
+    let root = Os.global_get(GSLOT_RENDERER_HANDLE)
+    if root == 0u64 {
+        return .None
+    }
+    let raw = os_box_get(root)
+    if raw.len() < 16u64 {
+        return .None
+    }
+    let r = BinReader.new(raw)
+    let .Some(mtx) = r.read_u64() else { return .None }
+    let .Some(state_box) = r.read_u64() else { return .None }
+    .Some(RendHandles { mtx: mtx, state_box: state_box })
+}
+
+priv fn rend_encode_state(st: RendState) -> Vec<u8> {
+    let w = BinWriter.with_capacity(128u64 + st.session_id.len() + st.runtime_root.len() + st.config_path.len())
+    w.write_i64(st.pid)
+    w.write_i32(st.parent_fd)
+    w.write_bool(st.is_idle)
+    w.write_u64(st.last_used_ns)
+    w.write_u64(st.idle_timeout_ns)
+    w.write_u64(st.spawn_seq)
+    w.write_lp_str(st.session_id)
+    w.write_lp_str(st.runtime_root)
+    w.write_lp_str(st.config_path)
+    BinWriter.into_vec(move w)
+}
+
+priv fn rend_load_state(h: RendHandles) -> RendState needs { Os } {
+    let raw = os_box_get(h.state_box)
+    let r = BinReader.new(raw)
+    let st = RendState {
+        pid: 0i64,
+        parent_fd: -1i32,
+        is_idle: false,
+        last_used_ns: 0u64,
+        idle_timeout_ns: 0u64,
+        spawn_seq: 0u64,
+        session_id: "default",
+        runtime_root: "",
+        config_path: "",
+    }
+    if r.read_i64() is .Some(v) { st.pid = v }
+    if r.read_i32() is .Some(v) { st.parent_fd = v }
+    if r.read_bool() is .Some(v) { st.is_idle = v }
+    if r.read_u64() is .Some(v) { st.last_used_ns = v }
+    if r.read_u64() is .Some(v) { st.idle_timeout_ns = v }
+    if r.read_u64() is .Some(v) { st.spawn_seq = v }
+    if r.read_lp_str() is .Some(v) { st.session_id = v }
+    if r.read_lp_str() is .Some(v) { st.runtime_root = v }
+    if r.read_lp_str() is .Some(v) { st.config_path = v }
+    st
+}
+
+priv fn rend_save_state(h: RendHandles, st: RendState) needs { Os } {
+    let packed = rend_encode_state(st)
+    let _ = Os.box_set(h.state_box, packed)
+}
+
+priv fn rend_set_err(msg: str) needs { Os } {
+    let b = str_to_bytes(msg)
+    let _ = Os.cb_set_out(b)
+}
+
+priv fn rend_pid_u32(pid: i64) -> u32 {
+    if pid <= 0i64 { 0u32 } else { pid.to_u64().to_u32() }
+}
+
+priv fn rend_write_spawn_reply(spawned: bool, pid: i64) needs { Os } {
+    let w = BinWriter.with_capacity(5u64)
+    w.write_bool(spawned)
+    w.write_u32(rend_pid_u32(pid))
+    let _ = Os.cb_set_out(BinWriter.into_vec(move w))
+}
+
+priv fn rend_write_pid_reply(pid: i64) needs { Os } {
+    let w = BinWriter.with_capacity(4u64)
+    w.write_u32(rend_pid_u32(pid))
+    let _ = Os.cb_set_out(BinWriter.into_vec(move w))
+}
+
+priv fn rend_read_u32_be(hdr: [u8]) -> u32 {
+    let b0 = hdr[0u64].to_u32()
+    let b1 = hdr[1u64].to_u32()
+    let b2 = hdr[2u64].to_u32()
+    let b3 = hdr[3u64].to_u32()
+    (b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3
+}
+
+/// Non-blocking check: returns true if `pid` is still running.
+priv fn rend_pid_running(pid: i64) -> bool needs { Os } {
+    if pid <= 0i64 {
+        return false
+    }
+    let status = Vec.filled(2u64, 0i32)
+    Os.waitpid_nb(pid, mut status) == 0
+}
+
+/// Poll `waitpid_nb` until `pid` exits (or errors) or `grace_ns` elapses.
+/// Returns true if reaped (no longer running).
+priv fn rend_wait_reap(pid: i64, grace_ns: u64) -> bool needs { Os } {
+    if pid <= 0i64 {
+        return true
+    }
+    let start = Os.monotonic_ns()
+    let status = Vec.filled(2u64, 0i32)
+    loop {
+        let rc = Os.waitpid_nb(pid, mut status)
+        if rc != 0 {
+            return true
+        }
+        let now = Os.monotonic_ns()
+        if now >= start && (now - start) >= grace_ns {
+            return false
+        }
+        Os.sleep_ms(REND_REAP_POLL_MS)
+    }
+}
+
+/// Immediately `SIGKILL`, reap, and close `fd`.
+priv fn rend_kill_and_reap(pid: i64, fd: i32) needs { Os } {
+    if fd >= 0i32 {
+        let _ = Os.shutdown_fd(fd, OS_SHUT_RDWR)
+    }
+    if pid > 0i64 {
+        if rend_pid_running(pid) {
+            let _ = Os.kill_pid(pid, OS_SIGKILL)
+            let _ = rend_wait_reap(pid, REND_KILL_WAIT_NS)
+        }
+    }
+    if fd >= 0i32 {
+        Os.close_fd(fd)
+    }
+}
+
+/// Graceful shutdown matching `Lane::drop`: shutdown socket, wait up to
+/// `REAP_GRACE` (4s) polling every 5ms, then `SIGTERM`, then `SIGKILL`, reap, close.
+priv fn rend_graceful_stop(pid: i64, fd: i32) needs { Os } {
+    if fd >= 0i32 {
+        let _ = Os.shutdown_fd(fd, OS_SHUT_RDWR)
+    }
+    if pid > 0i64 {
+        if !rend_wait_reap(pid, REND_REAP_GRACE_NS) {
+            let _ = Os.kill_pid(pid, OS_SIGTERM)
+            if !rend_wait_reap(pid, REND_TERM_GRACE_NS) {
+                let _ = Os.kill_pid(pid, OS_SIGKILL)
+                let _ = rend_wait_reap(pid, REND_KILL_WAIT_NS)
+            }
+        }
+    }
+    if fd >= 0i32 {
+        Os.close_fd(fd)
+    }
+}
+
+/// Detach `(pid, parent_fd)` from `st` and reset to empty.
+priv fn rend_take_child(mut st: RendState) -> (i64, i32) {
+    let pid = st.pid
+    let fd = st.parent_fd
+    st.pid = 0i64
+    st.parent_fd = -1i32
+    st.is_idle = false
+    (pid, fd)
+}
+
+/// Check whether the tracked child is still alive; if it exited, close its fd and clear state.
+/// Returns true if a live child remains.
+priv fn rend_reap_if_dead(mut st: RendState) -> bool needs { Os } {
+    if st.pid <= 0i64 {
+        if st.parent_fd >= 0i32 {
+            Os.close_fd(st.parent_fd)
+            st.parent_fd = -1i32
+        }
+        st.is_idle = false
+        return false
+    }
+    if rend_pid_running(st.pid) && st.parent_fd >= 0i32 {
+        return true
+    }
+    let (_, fd) = rend_take_child(mut st)
+    if fd >= 0i32 {
+        Os.close_fd(fd)
+    }
+    false
+}
+
+priv fn rend_stderr_log_path(runtime_root: str, session_id: str, seq: u64) -> str {
+    if runtime_root.is_empty() {
+        return ""
+    }
+    let seq_s = ""
+    std.text.push_u64(mut seq_s, seq)
+    let sid = if session_id.is_empty() { "default" } else { session_id }
+    "${runtime_root}/logs/${sid}.renderer-${seq_s}.log"
+}
+
+priv fn rend_spawn_child(mut st: RendState, cfg_path: str, rt_root: str) -> Option<str> needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
+    if ba_bridge.rt_call_empty(ba_bridge.RT_CURRENT_EXE) != 0 {
+        let err = ba_bridge.take_err_str()
+        return .Some(if err.is_empty() { "failed to resolve current executable" } else { err })
+    }
+    let exe = ba_bridge.take_out_str()
+    if exe.is_empty() {
+        return .Some("current executable path is empty")
+    }
+    let .Some((parent_fd, child_fd)) = os_socketpair() else {
+        let e = Os.last_errno()
+        return .Some("socketpair failed (errno=${e})")
+    }
+
+    let argv = Vec.new<str>()
+    argv.push(exe.clone())
+    argv.push("--render-worker")
+    let argv_bsl = codec_encode_bsl_strs(argv)
+
+    let eff_cfg = if !cfg_path.is_empty() { cfg_path } else { st.config_path }
+    let eff_rt = if !rt_root.is_empty() { rt_root } else { st.runtime_root }
+
+    let env_kv = Vec.new<str>()
+    if !eff_cfg.is_empty() {
+        ba_bridge.push_kv(mut env_kv, "BAKU_CONFIG", eff_cfg)
+    }
+    if !eff_rt.is_empty() {
+        ba_bridge.push_kv(mut env_kv, "BAKU_RUNTIME_DIR", eff_rt)
+    }
+    // Clear any inherited session token in the worker environment.
+    // (Do not set BAKU_REQUIRE_CHECKPOINT="" because callers test presence with var_os().is_some().)
+    ba_bridge.push_kv(mut env_kv, "BAKU_TOKEN", "")
+    let env_bsl = codec_encode_bsl_strs(env_kv)
+
+    st.spawn_seq = st.spawn_seq + 1u64
+    let log_path = rend_stderr_log_path(eff_rt, st.session_id, st.spawn_seq)
+    let exe_b = str_to_bytes(exe)
+    let log_b = str_to_bytes(log_path)
+
+    // `renderer::serve()` inherits the duplex socketpair on fd 0 (stdin).
+    let pid = Os.spawn_with_fd(exe_b, argv_bsl, env_bsl, child_fd, 0i32, log_b)
+    let saved_errno = Os.last_errno()
+    Os.close_fd(child_fd)
+
+    if pid <= 0i64 {
+        Os.close_fd(parent_fd)
+        return .Some("failed to spawn --render-worker (errno=${saved_errno})")
+    }
+    if !log_path.is_empty() {
+        os_log("renderer ${pid}: stderr in ${log_path}")
+    }
+    st.pid = pid
+    st.parent_fd = parent_fd
+    st.is_idle = false
+    st.last_used_ns = Os.monotonic_ns()
+    .None
+}
+
+priv fn rend_write_frame(fd: i32, frame: [u8], timeout_ms: i32) -> bool needs { Os } {
+    if frame.is_empty() {
+        return true
+    }
+    let n = Os.write_all(fd, frame, timeout_ms)
+    n == frame.len().to_i64()
+}
+
+priv fn rend_handle_call(h: RendHandles, input: [u8]) -> i32 needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
+    let r = BinReader.new(input)
+    let .Some(mode) = r.read_u8() else {
+        rend_set_err("empty render_cb call payload")
+        return -1
+    }
+
+    if mode == REND_MODE_ENSURE_SEND {
+        let .Some(cfg_path) = r.read_lp_str() else {
+            rend_set_err("malformed ensure_send config_path")
+            return -1
+        }
+        let .Some(rt_root) = r.read_lp_str() else {
+            rend_set_err("malformed ensure_send runtime_root")
+            return -1
+        }
+        let .Some(start_frame) = r.read_lp() else {
+            rend_set_err("malformed ensure_send start_frame")
+            return -1
+        }
+        let .Some(req_frame) = r.read_lp() else {
+            rend_set_err("malformed ensure_send req_frame")
+            return -1
+        }
+
+        Os.mutex_lock(h.mtx)
+        let st = rend_load_state(h)
+        let alive = rend_reap_if_dead(mut st)
+        if !alive {
+            if rend_spawn_child(mut st, cfg_path, rt_root) is .Some(err) {
+                rend_save_state(h, st)
+                Os.mutex_unlock(h.mtx)
+                rend_set_err(err)
+                return -1
+            }
+            if !rend_write_frame(st.parent_fd, start_frame, REND_IO_TIMEOUT_MS) {
+                let e = Os.last_errno()
+                let (dpid, dfd) = rend_take_child(mut st)
+                rend_save_state(h, st)
+                Os.mutex_unlock(h.mtx)
+                rend_kill_and_reap(dpid, dfd)
+                rend_set_err("failed to write start frame to render worker (errno=${e})")
+                return -1
+            }
+            let pid = st.pid
+            st.is_idle = false
+            st.last_used_ns = Os.monotonic_ns()
+            rend_save_state(h, st)
+            Os.mutex_unlock(h.mtx)
+            rend_write_spawn_reply(true, pid)
+            return 0
+        }
+
+        if !rend_write_frame(st.parent_fd, req_frame, REND_IO_TIMEOUT_MS) {
+            let e = Os.last_errno()
+            let (dpid, dfd) = rend_take_child(mut st)
+            rend_save_state(h, st)
+            Os.mutex_unlock(h.mtx)
+            rend_kill_and_reap(dpid, dfd)
+            rend_set_err("failed to write request frame to render worker (errno=${e})")
+            return -1
+        }
+        let pid = st.pid
+        st.is_idle = false
+        st.last_used_ns = Os.monotonic_ns()
+        rend_save_state(h, st)
+        Os.mutex_unlock(h.mtx)
+        rend_write_spawn_reply(false, pid)
+        return 0
+    }
+
+    if mode == REND_MODE_SEND_ONLY {
+        let .Some(req_frame) = r.read_lp() else {
+            rend_set_err("malformed send_only req_frame")
+            return -1
+        }
+        Os.mutex_lock(h.mtx)
+        let st = rend_load_state(h)
+        if !rend_reap_if_dead(mut st) {
+            rend_save_state(h, st)
+            Os.mutex_unlock(h.mtx)
+            return 2
+        }
+        if !rend_write_frame(st.parent_fd, req_frame, REND_IO_TIMEOUT_MS) {
+            let e = Os.last_errno()
+            let (dpid, dfd) = rend_take_child(mut st)
+            rend_save_state(h, st)
+            Os.mutex_unlock(h.mtx)
+            rend_kill_and_reap(dpid, dfd)
+            rend_set_err("failed to write frame to render worker (errno=${e})")
+            return -1
+        }
+        let pid = st.pid
+        st.is_idle = false
+        st.last_used_ns = Os.monotonic_ns()
+        rend_save_state(h, st)
+        Os.mutex_unlock(h.mtx)
+        rend_write_spawn_reply(false, pid)
+        return 0
+    }
+
+    if mode == REND_MODE_RECV_ONE {
+        let .Some(poll_u32) = r.read_u32() else {
+            rend_set_err("malformed recv_one poll_ms")
+            return -1
+        }
+        let poll_ms: i32 = if poll_u32 > REND_I32_MAX_U32 {
+            REND_I32_MAX_U32.to_i32()
+        } else {
+            poll_u32.to_i32()
+        }
+
+        Os.mutex_lock(h.mtx)
+        let st = rend_load_state(h)
+        if st.pid <= 0i64 || st.parent_fd < 0i32 {
+            let _ = rend_reap_if_dead(mut st)
+            rend_save_state(h, st)
+            Os.mutex_unlock(h.mtx)
+            return 2
+        }
+        let fd = st.parent_fd
+        let pid = st.pid
+        let prc = Os.poll_read(fd, poll_ms)
+        if prc == 0 {
+            // No data yet; also notice if the child already exited without closing.
+            if !rend_reap_if_dead(mut st) {
+                rend_save_state(h, st)
+                Os.mutex_unlock(h.mtx)
+                return 2
+            }
+            Os.mutex_unlock(h.mtx)
+            return 1
+        }
+        if prc < 0 {
+            let e = Os.last_errno()
+            Os.mutex_unlock(h.mtx)
+            rend_set_err("poll on render worker failed (errno=${e})")
+            return -1
+        }
+
+        let hdr = Vec.filled(4u64, 0u8)
+        let hrc = Os.read_exact(fd, mut hdr, 4u64, REND_IO_TIMEOUT_MS)
+        if hrc == 0i64 || hrc == -2i64 {
+            let (dpid, dfd) = rend_take_child(mut st)
+            rend_save_state(h, st)
+            Os.mutex_unlock(h.mtx)
+            rend_graceful_stop(dpid, dfd)
+            return 2
+        }
+        if hrc != 4i64 {
+            let e = Os.last_errno()
+            let (dpid, dfd) = rend_take_child(mut st)
+            rend_save_state(h, st)
+            Os.mutex_unlock(h.mtx)
+            rend_kill_and_reap(dpid, dfd)
+            rend_set_err("failed to read render worker frame header (errno=${e})")
+            return -1
+        }
+
+        let frame_len = rend_read_u32_be(hdr).to_u64()
+        let payload = if frame_len == 0u64 {
+            Vec.new<u8>()
+        } else {
+            let buf = Vec.filled(frame_len, 0u8)
+            let brc = Os.read_exact(fd, mut buf, frame_len, REND_IO_TIMEOUT_MS)
+            if brc == 0i64 || brc == -2i64 {
+                let (dpid, dfd) = rend_take_child(mut st)
+                rend_save_state(h, st)
+                Os.mutex_unlock(h.mtx)
+                rend_graceful_stop(dpid, dfd)
+                return 2
+            }
+            if brc != frame_len.to_i64() {
+                let e = Os.last_errno()
+                let (dpid, dfd) = rend_take_child(mut st)
+                rend_save_state(h, st)
+                Os.mutex_unlock(h.mtx)
+                rend_kill_and_reap(dpid, dfd)
+                rend_set_err("failed to read render worker frame body (errno=${e})")
+                return -1
+            }
+            buf
+        }
+
+        st.last_used_ns = Os.monotonic_ns()
+        rend_save_state(h, st)
+        Os.mutex_unlock(h.mtx)
+
+        let out = BinWriter.with_capacity(4u64 + payload.len())
+        out.write_u32(rend_pid_u32(pid))
+        out.write_bytes(payload)
+        let _ = Os.cb_set_out(BinWriter.into_vec(move out))
+        return 0
+    }
+
+    if mode == REND_MODE_KILL_REAP {
+        Os.mutex_lock(h.mtx)
+        let st = rend_load_state(h)
+        let (dpid, dfd) = rend_take_child(mut st)
+        rend_save_state(h, st)
+        Os.mutex_unlock(h.mtx)
+        rend_kill_and_reap(dpid, dfd)
+        return 0
+    }
+
+    if mode == REND_MODE_IS_ALIVE {
+        Os.mutex_lock(h.mtx)
+        let st = rend_load_state(h)
+        let alive = rend_reap_if_dead(mut st)
+        let pid = st.pid
+        rend_save_state(h, st)
+        Os.mutex_unlock(h.mtx)
+        if alive {
+            rend_write_pid_reply(pid)
+            return 1
+        }
+        return 0
+    }
+
+    rend_set_err("unknown render_cb call mode")
+    -1
+}
+
+priv fn rend_tick_inner(h: RendHandles, idle_frame: [u8]) -> i32 needs { Os } {
+    Os.mutex_lock(h.mtx)
+    let st = rend_load_state(h)
+    if !rend_reap_if_dead(mut st) {
+        rend_save_state(h, st)
+        Os.mutex_unlock(h.mtx)
+        return 0
+    }
+    let now = Os.monotonic_ns()
+    if !idle_frame.is_empty() {
+        if !rend_write_frame(st.parent_fd, idle_frame, REND_IDLE_WRITE_TIMEOUT_MS) {
+            let (dpid, dfd) = rend_take_child(mut st)
+            rend_save_state(h, st)
+            Os.mutex_unlock(h.mtx)
+            rend_graceful_stop(dpid, dfd)
+            return 0
+        }
+        st.is_idle = true
+        st.last_used_ns = now
+    }
+    if !rend_reap_if_dead(mut st) {
+        rend_save_state(h, st)
+        Os.mutex_unlock(h.mtx)
+        return 0
+    }
+    if st.is_idle && st.idle_timeout_ns > 0u64 && now >= st.last_used_ns && (now - st.last_used_ns) >= st.idle_timeout_ns {
+        let (dpid, dfd) = rend_take_child(mut st)
+        rend_save_state(h, st)
+        Os.mutex_unlock(h.mtx)
+        rend_graceful_stop(dpid, dfd)
+        return 0
+    }
+    rend_save_state(h, st)
+    Os.mutex_unlock(h.mtx)
+    1
+}
+
+// --- Public API (frozen in `/tmp/ba-daemon-modules-api.md` section 3) ---
+
+pub fn renderer_init(opts: DaemonOptions) needs { Os } {
+    if Os.global_get(GSLOT_RENDERER_HANDLE) != 0u64 {
+        renderer_free()
+    }
+    let mtx = Os.mutex_new()
+    let state_box = Os.box_new()
+    let max_u64: u64 = 18446744073709551615u64
+    let idle_ns: u64 = if opts.has_idle_shutdown && opts.idle_shutdown_secs > 0u64 {
+        if opts.idle_shutdown_secs > max_u64 / 1000000000u64 {
+            max_u64
+        } else {
+            opts.idle_shutdown_secs * 1000000000u64
+        }
+    } else {
+        0u64
+    }
+    let st = RendState {
+        pid: 0i64,
+        parent_fd: -1i32,
+        is_idle: false,
+        last_used_ns: 0u64,
+        idle_timeout_ns: idle_ns,
+        spawn_seq: 0u64,
+        session_id: opts.session_id.clone(),
+        runtime_root: opts.runtime_root.clone(),
+        config_path: if opts.has_config { opts.config_path.clone() } else { "" },
+    }
+    let h = RendHandles { mtx: mtx, state_box: state_box }
+    rend_save_state(h, st)
+
+    let w = BinWriter.with_capacity(16u64)
+    w.write_u64(mtx)
+    w.write_u64(state_box)
+    let root = Os.box_new()
+    let _ = Os.box_set(root, BinWriter.into_vec(move w))
+    Os.global_set(GSLOT_RENDERER_HANDLE, root)
+}
+
+pub fn renderer_on_cb(ctx_id: u64, op: u32) -> i32 needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
+    let _ = ctx_id
+    if op == REND_CB_NOOP {
+        return 0
+    }
+    let .Some(h) = rend_load_handles() else {
+        if op == REND_CB_TICK || op == REND_CB_SHUTDOWN {
+            return 0
+        }
+        rend_set_err("renderer is not initialized")
+        return -1
+    }
+    if op == REND_CB_CALL {
+        let input = os_cb_in_bytes()
+        return rend_handle_call(h, input)
+    }
+    if op == REND_CB_TICK {
+        let input = os_cb_in_bytes()
+        let idle_frame = if input.is_empty() {
+            Vec.new<u8>()
+        } else {
+            let r = BinReader.new(input)
+            match r.read_lp() {
+                .Some(f) => f,
+                .None => Vec.new<u8>(),
+            }
+        }
+        return rend_tick_inner(h, idle_frame)
+    }
+    if op == REND_CB_SHUTDOWN {
+        renderer_shutdown()
+        return 0
+    }
+    rend_set_err("unknown render_cb opcode")
+    -1
+}
+
+pub fn renderer_tick() needs { Os, std.sys.Stdio } {
+    let .Some(h) = rend_load_handles() else {
+        return
+    }
+    let empty = Vec.new<u8>()
+    let _ = rend_tick_inner(h, empty)
+}
+
+pub fn renderer_shutdown() needs { Os, std.sys.Stdio } {
+    let .Some(h) = rend_load_handles() else {
+        return
+    }
+    Os.mutex_lock(h.mtx)
+    let st = rend_load_state(h)
+    let (dpid, dfd) = rend_take_child(mut st)
+    rend_save_state(h, st)
+    Os.mutex_unlock(h.mtx)
+    if dpid > 0i64 || dfd >= 0i32 {
+        rend_graceful_stop(dpid, dfd)
+    }
+}
+
+pub fn renderer_free() needs { Os } {
+    let root = Os.global_get(GSLOT_RENDERER_HANDLE)
+    if root == 0u64 {
+        return
+    }
+    let opt_h = rend_load_handles()
+    Os.global_set(GSLOT_RENDERER_HANDLE, 0u64)
+    if opt_h is .Some(h) {
+        Os.mutex_lock(h.mtx)
+        let st = rend_load_state(h)
+        let (dpid, dfd) = rend_take_child(mut st)
+        Os.box_release(h.state_box)
+        Os.mutex_unlock(h.mtx)
+        if dpid > 0i64 || dfd >= 0i32 {
+            rend_graceful_stop(dpid, dfd)
+        }
+        Os.mutex_free(h.mtx)
+    }
+    Os.box_release(root)
+}

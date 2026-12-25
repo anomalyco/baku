@@ -1,0 +1,336 @@
+namespace ba_daemon
+
+// Unit tests for codec.blood, os_rt.c / os_rt.blood, and state.blood.
+
+priv fn test_tmp_path(tag: str) -> str needs { Os } {
+    let pid = Os.getpid()
+    let rnd = u64_to_hex(Os.random_u64())
+    "/tmp/ba-os-rt-${tag}-${pid}-${rnd}"
+}
+
+test "codec roundtrip primitives, lp, lp_str, and bounds" {
+    let w = BinWriter.new()
+    w.write_u8(0xabu8)
+    w.write_bool(true)
+    w.write_bool(false)
+    w.write_u16(0x1234u16)
+    w.write_u32(0xdeadbeefu32)
+    w.write_i32(-42i32)
+    w.write_u64(0x0102030405060708u64)
+    w.write_i64(-9000000000i64)
+    let raw_in = str_to_bytes("hello-bin")
+    w.write_lp(raw_in)
+    w.write_lp_str("baku-daemon")
+    let encoded = BinWriter.into_vec(move w)
+
+    let r = BinReader.new(encoded)
+    assert r.read_u8() is .Some(0xabu8)
+    assert r.read_bool() is .Some(true)
+    assert r.read_bool() is .Some(false)
+    assert r.read_u16() is .Some(0x1234u16)
+    assert r.read_u32() is .Some(0xdeadbeefu32)
+    assert r.read_i32() is .Some(-42i32)
+    assert r.read_u64() is .Some(0x0102030405060708u64)
+    assert r.read_i64() is .Some(-9000000000i64)
+    let .Some(got_lp) = r.read_lp() else {
+        assert false
+        return
+    }
+    assert bytes_eq(got_lp, raw_in)
+    let .Some(got_str) = r.read_lp_str() else {
+        assert false
+        return
+    }
+    assert got_str == "baku-daemon"
+    assert r.is_eof()
+    assert r.remaining() == 0u64
+    assert r.ok
+    // Past-EOF read returns None and flips ok to false.
+    assert r.read_u8() is .None
+    assert !r.ok
+    assert u64_to_hex(0x00000000deadbeefu64) == "00000000deadbeef"
+}
+
+test "os_rt box, kv dynamic resize, and ct_eq" {
+    provide { Os } {
+        let bx = Os.box_new()
+        assert bx != 0u64
+        assert Os.box_len(bx) == 0u64
+        let payload = str_to_bytes("box-payload")
+        assert Os.box_set(bx, payload) == 0
+        assert Os.box_len(bx) == payload.len()
+        let got = os_box_get(bx)
+        assert bytes_eq(got, payload)
+        Os.box_retain(bx)
+        Os.box_release(bx)
+        Os.box_release(bx)
+
+        let kv = Os.kv_new()
+        assert kv != 0u64
+        let i: u64 = 0
+        while i < 200u64 {
+            let k = "key-${i}"
+            let v = str_to_bytes("val-${i}")
+            assert os_kv_put_str(kv, k, v) == 0
+            i = i + 1u64
+        }
+        assert Os.kv_len(kv) == 200u64
+        let .Some(v123) = os_kv_get_str(kv, "key-123") else {
+            assert false
+            return
+        }
+        assert bytes_eq(v123, str_to_bytes("val-123"))
+        assert os_kv_del_str(kv, "key-123") == 0
+        assert os_kv_del_str(kv, "key-123") == 1
+        assert os_kv_get_str(kv, "key-123") is .None
+        assert Os.kv_len(kv) == 199u64
+        let keys = os_kv_keys(kv)
+        assert keys.len() == 199u64
+        Os.kv_clear(kv)
+        assert Os.kv_len(kv) == 0u64
+        Os.kv_free(kv)
+
+        assert os_ct_eq_str("secret-token", "secret-token")
+        assert !os_ct_eq_str("secret-token", "secret-tokex")
+        assert !os_ct_eq_str("secret-token", "secret")
+        assert os_ct_eq_str("", "")
+    }
+}
+
+test "os_rt chan FIFO, timeout, and close" {
+    provide { Os } {
+        let ch = Os.chan_new()
+        assert ch != 0u64
+        assert os_chan_try_recv(ch) is .Empty
+        let p1 = str_to_bytes("first")
+        let p2 = str_to_bytes("second")
+        assert Os.chan_send(ch, 7u32, 11u64, 22u64, p1) == 0
+        assert Os.chan_send(ch, 8u32, 33u64, 44u64, p2) == 0
+        assert Os.chan_len(ch) == 2u64
+
+        let .Msg { tag: t1, id: i1, aux: a1, data: d1 } = os_chan_recv_timeout(ch, 100i64) else {
+            assert false
+            return
+        }
+        assert t1 == 7u32 && i1 == 11u64 && a1 == 22u64 && bytes_eq(d1, p1)
+
+        Os.chan_close(ch)
+        assert Os.chan_is_closed(ch) == 1
+        assert Os.chan_send(ch, 9u32, 0u64, 0u64, p1) == 1
+
+        // Buffered item is still delivered after close.
+        let .Msg { tag: t2, id: i2, aux: a2, data: d2 } = os_chan_try_recv(ch) else {
+            assert false
+            return
+        }
+        assert t2 == 8u32 && i2 == 33u64 && a2 == 44u64 && bytes_eq(d2, p2)
+        assert os_chan_try_recv(ch) is .Closed
+        assert os_chan_recv_timeout(ch, 10i64) is .Closed
+        Os.chan_release(ch)
+    }
+}
+
+test "os_rt write_all respects deadline on full blocking socketpair" {
+    provide { Os } {
+        let .Some((a, b)) = os_socketpair() else {
+            assert false
+            return
+        }
+        // Keep fd blocking to verify MSG_DONTWAIT + poll deadline works on blocking fds.
+        assert Os.set_blocking(a, 1) == 0
+        let chunk = Vec.filled(65536u64, 0x5au8)
+        let loops: u64 = 0
+        while loops < 1024u64 {
+            let w = Os.send_nb(a, chunk, 0u64)
+            if w == -2i64 {
+                break
+            }
+            assert w > 0i64
+            loops = loops + 1u64
+        }
+        let t0 = Os.monotonic_ns()
+        let rc = Os.write_all(a, chunk, 80i32)
+        let elapsed_ms = (Os.monotonic_ns() - t0) / 1000000u64
+        assert rc == -1i64
+        assert elapsed_ms >= 50u64 && elapsed_ms < 2000u64
+
+        assert Os.peer_closed(b) == 0
+        Os.close_fd(a)
+        // Drain b? Instead test peer_closed on a fresh empty pair.
+        Os.close_fd(b)
+
+        let .Some((c, d)) = os_socketpair() else {
+            assert false
+            return
+        }
+        assert Os.peer_closed(c) == 0
+        Os.close_fd(d)
+        assert Os.peer_closed(c) == 1
+        Os.close_fd(c)
+    }
+}
+
+test "os_rt SCM_RIGHTS fd passing and shm read/write" {
+    provide { Os } {
+        let .Some((a, b)) = os_socketpair() else {
+            assert false
+            return
+        }
+        let shm = Os.shm_create(4096u64)
+        assert shm >= 0
+        assert Os.shm_size(shm) == 4096i64
+        let msg = str_to_bytes("shared-memory-ok")
+        assert Os.shm_write(shm, 128u64, msg) == 0
+
+        let hdr = str_to_bytes("F")
+        assert Os.send_fd(a, hdr, shm) == 1i64
+        Os.close_fd(shm)
+
+        let rbuf = Vec.filled(8u64, 0u8)
+        let out_fd = Vec.filled(1u64, -1i32)
+        let rn = Os.recv_fd(b, mut rbuf, mut out_fd)
+        assert rn == 1i64
+        assert rbuf[0] == hdr[0]
+        let rshm = out_fd[0]
+        assert rshm >= 0
+        let got = Vec.filled(msg.len(), 0u8)
+        assert Os.shm_read(rshm, 128u64, mut got) == 0
+        assert bytes_eq(got, msg)
+
+        Os.close_fd(rshm)
+        Os.close_fd(a)
+        Os.close_fd(b)
+    }
+}
+
+test "os_rt flock, stat_id, write_atomic, and listen_unix dir refusal" {
+    provide { Os } {
+        let base = test_tmp_path("fs")
+        let lock_path = "${base}/s.lock"
+        let lpb = str_to_bytes(lock_path)
+
+        assert Os.flock_probe(lpb) == 0
+        let fd = Os.flock_open(lpb, 1)
+        assert fd >= 0
+        let rec = str_to_bytes("pid=12345")
+        assert Os.flock_write(fd, rec) == 0
+
+        // Second nonblocking open must report EWOULDBLOCK (-2).
+        assert Os.flock_open(lpb, 1) == -2
+        // Probe reports held (1) and returns file contents in TLS.
+        assert Os.flock_probe(lpb) == 1
+        assert bytes_eq(os_tls_bytes(), rec)
+
+        // stat_id and fstat_id match.
+        let .Some((sd, si)) = os_stat_pair(lock_path) else {
+            assert false
+            return
+        }
+        let .Some((fd_d, fd_i)) = os_fstat_pair(fd) else {
+            assert false
+            return
+        }
+        assert sd == fd_d && si == fd_i
+
+        assert os_unlink_str(lock_path)
+        Os.flock_unlock_close(fd)
+        assert Os.flock_probe(lpb) == 0
+
+        // write_atomic + read_file
+        let data_path = "${base}/state.bin"
+        let payload = str_to_bytes("atomic-bytes-v1")
+        assert os_write_atomic_str(data_path, payload)
+        assert os_file_exists_str(data_path)
+        let .Some(read_back) = os_read_file_bytes(data_path) else {
+            assert false
+            return
+        }
+        assert bytes_eq(read_back, payload)
+        assert os_unlink_str(data_path)
+        assert !os_file_exists_str(data_path)
+
+        // P-BH-2: listen_unix on an existing directory MUST fail and keep the directory.
+        let dir_path = "${base}/existing_dir"
+        let dpb = str_to_bytes(dir_path)
+        assert Os.mkdir_p_0700(dpb) == 0
+        assert Os.listen_unix(dpb, 16) == -1
+        assert os_file_exists_str(dir_path)
+    }
+}
+
+test "state begin_park, in_flight, claim, scene_rev, and running" {
+    provide { Os } {
+        let meta = DaemonMeta.empty()
+        meta.session_id = "test-sess"
+        meta.gpu = false
+        let ctx = ctx_new(meta, 2u8, 5000000000u64)
+
+        // GPU downgrade: parked_gpu=Some(true) and gpu=false -> true once.
+        assert ctx_has_gpu_downgrade(ctx)
+        assert ctx_take_gpu_downgrade(ctx)
+        assert !ctx_take_gpu_downgrade(ctx)
+
+        // Unclaimed lease: first scene-replacing op from creator does NOT claim.
+        assert ctx_is_unclaimed(ctx)
+        assert !ctx_claim(ctx, "session.open")
+        assert ctx_is_unclaimed(ctx)
+        assert ctx_claim(ctx, "object.create")
+        assert !ctx_is_unclaimed(ctx)
+        assert !ctx_claim(ctx, "object.create")
+
+        // In-flight vs begin_park exclusivity.
+        assert ctx_in_flight_enter(ctx)
+        assert ctx_work_sequence(ctx) == 1u64
+        assert !ctx_begin_park(ctx)
+        assert !ctx_begin_idle_exit(ctx)
+        ctx_in_flight_leave(ctx)
+
+        assert ctx_begin_park(ctx)
+        assert ctx_is_parking(ctx)
+        assert !ctx_in_flight_enter(ctx)
+        assert ctx_work_sequence(ctx) == 1u64
+        ctx_abort_park(ctx)
+        assert !ctx_is_parking(ctx)
+        assert ctx_in_flight_enter(ctx)
+        assert ctx_work_sequence(ctx) == 2u64
+        ctx_in_flight_leave(ctx)
+
+        // UI subscriber blocks begin_park.
+        let _ = Os.atomic_add(ctx.ui_subscribers, 1u64)
+        assert !ctx_begin_park(ctx)
+        let _ = Os.atomic_sub(ctx.ui_subscribers, 1u64)
+
+        // Scene revision.
+        assert ctx_scene_rev(ctx) == 0u64
+        assert ctx_scene_changed(ctx) == 1u64
+        assert ctx_wait_scene_change(ctx, 0u64, 50u64) == 1u64
+
+        // Running request & refcounted atomic32.
+        let cancel_h = Os.atomic32_new(0u32)
+        assert Os.atomic32_ptr(cancel_h) != 0u64
+        ctx_set_running(ctx, "render.frame", "req-1", cancel_h)
+        let .Some((rcmd, rrid, rts)) = ctx_get_running(ctx) else {
+            assert false
+            return
+        }
+        assert rcmd == "render.frame" && rrid == "req-1" && rts > 0u64
+        ctx_clear_running(ctx)
+        assert ctx_get_running(ctx) is .None
+        Os.atomic32_release(cancel_h)
+
+        // Install / load roundtrip.
+        ctx_install(ctx)
+        let loaded = ctx_load()
+        assert loaded.actor_chan == ctx.actor_chan
+        assert loaded.started_ns == ctx.started_ns
+        assert ctx_get_meta(loaded).session_id == "test-sess"
+        ctx_uninstall()
+
+        // begin_idle_exit sets stop_requested and closes admission.
+        assert ctx_begin_idle_exit(ctx)
+        assert ctx_is_stopping(ctx)
+        assert !ctx_in_flight_enter(ctx)
+
+        ctx_free(ctx)
+    }
+}

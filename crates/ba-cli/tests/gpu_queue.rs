@@ -13,7 +13,7 @@ fn solver_and_external_command_share_the_render_queue() {
     std::fs::create_dir_all(&root).unwrap();
     let prefix = root.join("slot");
     let command = |session: &str| {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ba"));
+        let mut cmd = Command::new(ba_bin());
         cmd.args(["--session", session])
             .env("BAKU_CONFIG", root.join("config.json"))
             .env("BAKU_GPU_SLOT_PREFIX", &prefix)
@@ -84,7 +84,7 @@ fn in_process_solves_queue_before_touching_the_gpu() {
     std::fs::create_dir_all(&root).unwrap();
     let prefix = root.join("slot");
     let command = |session: &str| {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ba"));
+        let mut cmd = Command::new(ba_bin());
         cmd.args(["--session", session])
             .env("BAKU_CONFIG", root.join("config.json"))
             .env("BAKU_RUNTIME_DIR", root.join("runtime"))
@@ -166,4 +166,13 @@ fn in_process_solves_queue_before_touching_the_gpu() {
             .all(|slot| !slot.taken)
     );
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[allow(dead_code)]
+fn ba_bin() -> std::path::PathBuf {
+    std::env::var_os("BAKU_TEST_BA_BIN")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("BAKU_BIN").filter(|v| !v.is_empty()))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_BIN_EXE_ba")))
 }

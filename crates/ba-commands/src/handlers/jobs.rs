@@ -110,6 +110,11 @@ pub fn install_backend(backend: Arc<dyn JobBackend>) {
     *BACKEND.write().unwrap_or_else(|e| e.into_inner()) = Some(backend);
 }
 
+/// Remove any installed process-wide job backend.
+pub fn clear_backend() {
+    *BACKEND.write().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
 /// The currently installed backend, if any.
 pub fn backend() -> Option<Arc<dyn JobBackend>> {
     BACKEND
@@ -427,6 +432,47 @@ pub fn current_job_id() -> Option<String> {
 thread_local! {
     /// Set while a synchronous request runs: true once its client disconnected.
     static REQUEST_GONE: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+    /// Optional caller-owned C11 `_Atomic uint32_t` pointer (guarded by `RwLock` so
+    /// a `cancel_check()` closure that outlives the scope sees `0` instead of a
+    /// dangling pointer). Zero background polling threads.
+    static EXTERNAL_CANCEL: RefCell<Option<Arc<RwLock<usize>>>> = const { RefCell::new(None) };
+}
+
+fn read_external_cancel(slot: &RwLock<usize>) -> bool {
+    let addr = *slot.read().unwrap_or_else(|e| e.into_inner());
+    if addr == 0 {
+        return false;
+    }
+    // SAFETY: `with_external_cancel_ptr` clears `addr` to `0` under the write lock
+    // before returning, so while we hold the read lock `addr` points to a live,
+    // properly aligned `AtomicU32` (C11 `_Atomic uint32_t`).
+    unsafe { (*(addr as *const AtomicU32)).load(Ordering::Acquire) != 0 }
+}
+
+/// Run `f` while mirroring cancellation from a caller-owned C11 `_Atomic uint32_t`
+/// (`ptr == 0` is a no-op).
+///
+/// # Safety
+/// When `ptr != 0`, it must be a valid, 4-byte-aligned pointer to a C11
+/// `_Atomic uint32_t` that remains alive for the entire duration of `f`.
+pub unsafe fn with_external_cancel_ptr<T>(ptr: usize, f: impl FnOnce() -> T) -> T {
+    if ptr == 0 {
+        return f();
+    }
+    struct Restore {
+        active: Arc<RwLock<usize>>,
+        prev: Option<Arc<RwLock<usize>>>,
+    }
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            *self.active.write().unwrap_or_else(|e| e.into_inner()) = 0;
+            EXTERNAL_CANCEL.with(|g| *g.borrow_mut() = self.prev.take());
+        }
+    }
+    let active = Arc::new(RwLock::new(ptr));
+    let prev = EXTERNAL_CANCEL.with(|g| g.borrow_mut().replace(Arc::clone(&active)));
+    let _restore = Restore { active, prev };
+    f()
 }
 
 /// Set when the daemon shuts down: whatever runs from then on is cancelled.
@@ -451,6 +497,10 @@ pub fn request_gone() -> bool {
         g.borrow()
             .as_ref()
             .is_some_and(|f| f.load(Ordering::SeqCst))
+    }) || EXTERNAL_CANCEL.with(|g| {
+        g.borrow()
+            .as_ref()
+            .is_some_and(|slot| read_external_cancel(slot))
     })
 }
 
@@ -480,18 +530,22 @@ pub fn is_cancelled() -> bool {
 
 /// True when the command running on this thread can be cancelled: a job, or a daemon request.
 pub fn cancellable() -> bool {
-    current_scope().is_some() || REQUEST_GONE.with(|g| g.borrow().is_some())
+    current_scope().is_some()
+        || REQUEST_GONE.with(|g| g.borrow().is_some())
+        || EXTERNAL_CANCEL.with(|g| g.borrow().is_some())
 }
 
 /// [`is_cancelled`] of the command running on this thread, for a thread watching it.
 pub fn cancel_check() -> impl Fn() -> bool + Send + 'static {
     let job = current_scope().map(|s| Arc::clone(&s.cancel));
     let gone = REQUEST_GONE.with(|g| g.borrow().clone());
-    let in_server = job.is_some() || gone.is_some();
+    let ext = EXTERNAL_CANCEL.with(|g| g.borrow().clone());
+    let in_server = job.is_some() || gone.is_some() || ext.is_some();
     move || {
         (in_server && stopping())
             || job.as_ref().is_some_and(|f| f.load(Ordering::Relaxed))
             || gone.as_ref().is_some_and(|f| f.load(Ordering::SeqCst))
+            || ext.as_ref().is_some_and(|slot| read_external_cancel(slot))
     }
 }
 

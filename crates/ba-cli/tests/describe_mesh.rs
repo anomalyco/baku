@@ -16,7 +16,7 @@ fn run_params(name: &str, tokens: &[&str]) -> Result<Value, ba_cli::error::CliEr
 #[test]
 fn describe_and_search_discover_mesh_ops() {
     for name in MESH_OPS {
-        let out = std::process::Command::new(env!("CARGO_BIN_EXE_ba"))
+        let out = std::process::Command::new(ba_bin())
             .args(["describe", name, "--json"])
             .output()
             .unwrap();
@@ -24,7 +24,7 @@ fn describe_and_search_discover_mesh_ops() {
         let value: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(value["name"], name);
         assert_eq!(value["mcp_name"], "ba_exec");
-        let full = std::process::Command::new(env!("CARGO_BIN_EXE_ba"))
+        let full = std::process::Command::new(ba_bin())
             .args(["describe", name, "--full", "--json"])
             .output()
             .unwrap();
@@ -35,7 +35,7 @@ fn describe_and_search_discover_mesh_ops() {
             json!(["object", "vertices", "triangles"])
         );
     }
-    let remesh = std::process::Command::new(env!("CARGO_BIN_EXE_ba"))
+    let remesh = std::process::Command::new(ba_bin())
         .args(["describe", "mesh.remesh", "--full", "--json"])
         .output()
         .unwrap();
@@ -54,7 +54,7 @@ fn describe_and_search_discover_mesh_ops() {
         ("boolean", "mesh.boolean"),
         ("decimate", "mesh.decimate"),
     ] {
-        let out = std::process::Command::new(env!("CARGO_BIN_EXE_ba"))
+        let out = std::process::Command::new(ba_bin())
             .args(["describe", "--search", query])
             .output()
             .unwrap();
@@ -88,7 +88,7 @@ fn ba_mesh_verbs_route_to_registry_commands() {
     }
     for name in MESH_OPS {
         let verb = name.strip_prefix("mesh.").unwrap();
-        let out = std::process::Command::new(env!("CARGO_BIN_EXE_ba"))
+        let out = std::process::Command::new(ba_bin())
             .args(["mesh", verb, "--help"])
             .output()
             .unwrap();
@@ -96,7 +96,7 @@ fn ba_mesh_verbs_route_to_registry_commands() {
         let text = String::from_utf8(out.stdout).unwrap();
         assert!(text.contains(name), "{name} help: {text}");
     }
-    let guide = std::process::Command::new(env!("CARGO_BIN_EXE_ba"))
+    let guide = std::process::Command::new(ba_bin())
         .args(["guide"])
         .output()
         .unwrap();
@@ -201,4 +201,13 @@ fn mesh_op_flags_validate_and_coerce() {
         hint.contains("--ratio") && hint.contains("--target_tris"),
         "{hint}"
     );
+}
+
+#[allow(dead_code)]
+fn ba_bin() -> std::path::PathBuf {
+    std::env::var_os("BAKU_TEST_BA_BIN")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("BAKU_BIN").filter(|v| !v.is_empty()))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_BIN_EXE_ba")))
 }

@@ -28,25 +28,40 @@ fn executable(name: &str) -> PathBuf {
         // A separately supplied, production `ba` would ignore the HTTP override.
         // Refuse it *before* handing it even a dummy credential. Search the binary
         // once, in bounded space; this string exists only in the gated transport.
-        let mut ba =
-            File::open(dir.join(format!("ba{}", env::consts::EXE_SUFFIX))).expect("missing ba");
         let marker = b"BAKU_FARM_MOCK_HTTP";
-        let mut buf = vec![0; 1 << 20];
-        let mut carry = 0;
-        loop {
-            let n = ba.read(&mut buf[carry..]).expect("read ba");
-            assert!(n > 0, "build ba-cli with --features test-hooks");
-            let end = carry + n;
-            if buf[..end]
-                .split(|b| *b == b'B')
-                .skip(1)
-                .any(|rest| rest.starts_with(&marker[1..]))
-            {
-                break;
+        let contains_marker = |path: &Path| -> bool {
+            let Ok(mut file) = File::open(path) else {
+                return false;
+            };
+            let mut buf = vec![0; 1 << 20];
+            let mut carry = 0;
+            loop {
+                let n = file.read(&mut buf[carry..]).expect("read binary");
+                if n == 0 {
+                    return false;
+                }
+                let end = carry + n;
+                if buf[..end]
+                    .split(|b| *b == b'B')
+                    .skip(1)
+                    .any(|rest| rest.starts_with(&marker[1..]))
+                {
+                    return true;
+                }
+                carry = end.min(marker.len() - 1);
+                buf.copy_within(end - carry..end, 0);
             }
-            carry = end.min(marker.len() - 1);
-            buf.copy_within(end - carry..end, 0);
-        }
+        };
+        let ba_path = dir.join(format!("ba{}", env::consts::EXE_SUFFIX));
+        assert!(ba_path.is_file(), "missing ba");
+        // For dynamic Blood builds, the Rust farm transport lives in ../lib/libba_ffi.{so,dylib}.
+        let has_hook = contains_marker(&ba_path)
+            || dir.parent().is_some_and(|prefix| {
+                ["libba_ffi.so", "libba_ffi.dylib"]
+                    .iter()
+                    .any(|name| contains_marker(&prefix.join("lib").join(name)))
+            });
+        assert!(has_hook, "build ba-cli with --features test-hooks");
         dir
     });
     dir.join(format!("{name}{}", env::consts::EXE_SUFFIX))

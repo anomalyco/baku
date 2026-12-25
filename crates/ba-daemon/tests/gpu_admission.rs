@@ -82,7 +82,7 @@ fn manager_full(root: &Path, config: Value, gpu: bool, idle_shutdown_secs: u64) 
     let mut manager = SessionManager::new(Some(root.join("rt")), base);
     // The test's own slots: environment overrides (such as a machine-wide GPU test budget)
     // would win over the config file.
-    let launcher = ba_supervisor::DaemonLauncher::new(env!("CARGO_BIN_EXE_ba-daemon"))
+    let launcher = ba_supervisor::DaemonLauncher::new(daemon_bin())
         .env("BAKU_CONFIG", config_file.as_os_str())
         .env(
             "BAKU_GPU_SLOTS",
@@ -1026,4 +1026,13 @@ fn a_job_admitted_after_a_wait_reports_it_runs() {
     call(&a, "job.cancel", json!({"job_id": id}));
     let done = call(&a, "job.wait", json!({"job_id": id, "timeout_ms": 60000}));
     assert_eq!(done["state"], "cancelled", "{done}");
+}
+
+#[allow(dead_code)]
+fn daemon_bin() -> std::path::PathBuf {
+    std::env::var_os("BAKU_TEST_DAEMON_BIN")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("BAKU_DAEMON_BIN").filter(|v| !v.is_empty()))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_BIN_EXE_ba-daemon")))
 }

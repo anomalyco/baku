@@ -44,7 +44,7 @@ use std::time::{Duration, Instant};
 
 pub(crate) mod bku2_ext;
 pub(crate) mod bku2_session;
-mod session_rpc;
+pub(crate) mod session_rpc;
 
 pub(crate) enum Work {
     Command(Admitted),
@@ -422,7 +422,7 @@ impl Shared {
 }
 
 /// The answer to a request on another wire version than this daemon's.
-fn protocol_error(client: u32) -> CommandError {
+pub(crate) fn protocol_error(client: u32) -> CommandError {
     let theirs = match client {
         0 => "none (a client from before protocol versions, ba 0.4.0 or older)".to_string(),
         version => version.to_string(),
@@ -472,7 +472,7 @@ fn ms(started: Instant) -> f64 {
 const SCENE_REPLACING: [&str; 2] = ["session.open", "session.reset"];
 
 /// Whether `cmd` discards the scene it would run on.
-fn replaces_scene(cmd: &str) -> bool {
+pub(crate) fn replaces_scene(cmd: &str) -> bool {
     SCENE_REPLACING.contains(&cmd)
 }
 
@@ -566,7 +566,7 @@ fn normalized(params: &Value) -> Value {
 
 /// The request's params with unambiguous strings read as their schema types
 /// (`ba_spec::coerce_params`), as dispatch does for scene commands.
-fn request_params(req: &Request) -> Value {
+pub(crate) fn request_params(req: &Request) -> Value {
     let mut params = normalized(&req.params);
     if let Some(spec) = specs().get(&req.cmd) {
         ba_spec::coerce_params(&mut params, &spec.params_schema);
@@ -575,7 +575,7 @@ fn request_params(req: &Request) -> Value {
 }
 
 /// Add the deprecated-parameter warnings of the request to a successful result.
-fn with_deprecations(mut resp: Response, warnings: &[String]) -> Response {
+pub(crate) fn with_deprecations(mut resp: Response, warnings: &[String]) -> Response {
     if let Some(result) = resp.result.as_mut() {
         ba_spec::deprecated::attach_warnings(result, warnings);
     }
@@ -1396,14 +1396,14 @@ fn admission<'a>(
     InFlight::new(shared)
 }
 
-fn specs() -> &'static SpecRegistry {
+pub(crate) fn specs() -> &'static SpecRegistry {
     static SPECS: OnceLock<SpecRegistry> = OnceLock::new();
     SPECS.get_or_init(SpecRegistry::load_all)
 }
 
 /// The command validation of every request that goes to the actor, done as it arrives: a request
 /// that can't run is answered at once, not after the jobs and commands queued before it.
-fn admit(req: &Request) -> Result<Admitted, CommandError> {
+pub(crate) fn admit(req: &Request) -> Result<Admitted, CommandError> {
     static HANDLERS: OnceLock<HandlerRegistry> = OnceLock::new();
     HANDLERS
         .get_or_init(HandlerRegistry::new)
@@ -1412,7 +1412,7 @@ fn admit(req: &Request) -> Result<Admitted, CommandError> {
 
 /// Validate control-plane params against the command's spec. These commands never
 /// reach `HandlerRegistry::dispatch`, so they are checked here the same way.
-fn validate_job_params(cmd: &str, params: &Value) -> Result<(), CommandError> {
+pub(crate) fn validate_job_params(cmd: &str, params: &Value) -> Result<(), CommandError> {
     let Some(spec) = specs().get(cmd) else {
         return Ok(());
     };

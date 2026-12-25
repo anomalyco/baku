@@ -181,10 +181,7 @@ fn config_writes_touch_only_the_named_keys() {
     // SAFETY: set before the daemon or any other thread starts; this test is alone in its binary.
     unsafe { std::env::set_var("BAKU_GPU_SLOT_PREFIX", "/tmp/env-prefix") };
 
-    let client_socket = socket.clone();
-    let client_config = config_path.clone();
-    let clients = thread::spawn(move || scenario(&client_socket, &client_config));
-    let served = ba_daemon::serve_session_with(ServerOptions {
+    let opts = ServerOptions {
         socket_path: socket.clone(),
 
         runtime_root: socket.parent().unwrap().to_path_buf(),
@@ -192,10 +189,24 @@ fn config_writes_touch_only_the_named_keys() {
         token: Some(TOKEN.to_string()),
         gpu: false,
         idle_shutdown: Some(Duration::from_secs(30)),
-        config_path: Some(config_path),
+        config_path: Some(config_path.clone()),
         max_jobs_retained: 16,
         log_level: Some("error".to_string()),
-    });
+    };
+    if let Some(bin) = common::external_daemon_bin() {
+        let client_socket = socket.clone();
+        let client_config = config_path.clone();
+        common::run_external_daemon(&bin, &opts, move |_| {
+            scenario(&client_socket, &client_config);
+        });
+        let _ = fs::remove_dir_all(&root);
+        return;
+    }
+
+    let client_socket = socket.clone();
+    let client_config = config_path;
+    let clients = thread::spawn(move || scenario(&client_socket, &client_config));
+    let served = ba_daemon::serve_session_with(opts);
     let client_result = clients.join();
     assert!(
         served.is_ok(),

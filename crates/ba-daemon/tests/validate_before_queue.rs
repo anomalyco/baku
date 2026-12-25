@@ -217,11 +217,7 @@ fn invalid_requests_are_refused_without_waiting_for_the_queue() {
     let socket = root.join("ba-validate.sock");
     let config_path = root.join("config.json");
 
-    let client_socket = socket.clone();
-    let clients = thread::spawn(move || client_scenario(&client_socket));
-
-    // Blender init (init_gpu = false) happens on this thread, exactly once.
-    let served = ba_daemon::serve_session_with(ServerOptions {
+    let opts = ServerOptions {
         socket_path: socket.clone(),
         runtime_root: root.clone(),
         session_id: SESSION.to_string(),
@@ -231,7 +227,19 @@ fn invalid_requests_are_refused_without_waiting_for_the_queue() {
         config_path: Some(config_path),
         max_jobs_retained: 64,
         log_level: Some("error".to_string()),
-    });
+    };
+    if let Some(bin) = common::external_daemon_bin() {
+        let client_socket = socket.clone();
+        common::run_external_daemon(&bin, &opts, move |_| client_scenario(&client_socket));
+        let _ = fs::remove_dir_all(&root);
+        return;
+    }
+
+    let client_socket = socket.clone();
+    let clients = thread::spawn(move || client_scenario(&client_socket));
+
+    // Blender init (init_gpu = false) happens on this thread, exactly once.
+    let served = ba_daemon::serve_session_with(opts);
 
     let client_result = clients.join();
     assert!(

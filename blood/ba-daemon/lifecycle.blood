@@ -1,0 +1,664 @@
+namespace ba_daemon
+
+// Pure-Blood daemon startup, LifeLock ownership, session file watcher, and strict teardown.
+
+priv const LC_WATCH_TICK_MS: u64 = 100
+priv const LC_LISTEN_BACKLOG: i32 = 128
+priv const LC_DRAIN_TIMEOUT_MS: u64 = 3000
+priv const LC_UNCLAIMED_DEFAULT_SECS: u64 = 90
+priv const LC_UNCLAIMED_MAX_SECS: u64 = 86400
+priv const LC_NS_PER_SEC: u64 = 1000000000
+
+priv struct EngNewInfo {
+    gpu: bool,
+    has_idle: bool,
+    idle_secs: u64,
+    has_restore: bool,
+    parked_gpu: u8,
+    farm_enabled: bool,
+    tasks_enabled: bool,
+    dirty: bool,
+    producer_gen: u64,
+    blender_version: str,
+    config_path: str,
+    config_blob: Vec<u8>,
+    status_blob: Vec<u8>,
+}
+
+priv struct CkptRestoreInfo {
+    job_history: Vec<u8>,
+    status_blob: Vec<u8>,
+    dirty: bool,
+    producer_gen: u64,
+}
+
+priv fn lc_ascii_lower(s: str) -> Option<str> {
+    let out = std.text.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            std.text.push_byte(mut out, b + 32u8)
+        } else if b < 128u8 {
+            std.text.push_byte(mut out, b)
+        } else {
+            return .None
+        }
+        i = i + 1u64
+    }
+    .Some(move out)
+}
+
+priv fn lc_parse_u64(raw: str) -> Option<u64> {
+    if raw.is_empty() {
+        return .None
+    }
+    try {
+        let v = std.text.parse_u64(raw)?
+        Option.Some(v)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => Option.None,
+    }
+}
+
+/// Parse `BAKU_UNCLAIMED` matching `crates/ba-daemon/src/lib.rs::unclaimed_lease_from_env`.
+/// Returns `(lease_ns, invalid)`.
+priv fn lc_parse_unclaimed_lease(raw: str) -> (u64, bool) {
+    let trimmed = raw.trim()
+    let .Some(low) = lc_ascii_lower(trimmed) else {
+        return (0u64, true)
+    }
+    if low == "" || low == "0" || low == "false" || low == "no" || low == "off" {
+        return (0u64, false)
+    }
+    if low == "1" || low == "true" || low == "yes" || low == "on" {
+        return (LC_UNCLAIMED_DEFAULT_SECS * LC_NS_PER_SEC, false)
+    }
+    match lc_parse_u64(low) {
+        .Some(secs) => {
+            if secs > 0u64 {
+                let clamped = if secs > LC_UNCLAIMED_MAX_SECS { LC_UNCLAIMED_MAX_SECS } else { secs }
+                (clamped * LC_NS_PER_SEC, false)
+            } else {
+                (0u64, true)
+            }
+        },
+        .None => (0u64, true),
+    }
+}
+
+/// Eager-start lease from `BAKU_UNCLAIMED` in nanoseconds (0 = none).
+pub fn lifecycle_unclaimed_lease_ns() -> u64 needs { std.sys.Env } {
+    let .Some(raw) = std.sys.Env.var("BAKU_UNCLAIMED") else {
+        return 0u64
+    }
+    let (ns, _) = lc_parse_unclaimed_lease(raw)
+    ns
+}
+
+priv fn lc_root_session_bsl(root: str, session: str) -> Vec<u8> {
+    let items = Vec.new<str>()
+    items.push(root.clone())
+    items.push(session.clone())
+    ba_bridge.encode_bsl(items)
+}
+
+priv fn lc_resolve_life_lock_path(root: str, session: str) -> Option<str> needs { ba_bridge.Bridge } {
+    let bsl = lc_root_session_bsl(root, session)
+    if ba_bridge.Bridge.eng_runtime(ba_bridge.RT_LIFE_LOCK_PATH, bsl) != 0 {
+        return .None
+    }
+    let p = ba_bridge.take_out_str()
+    if p.is_empty() {
+        return .None
+    }
+    .Some(move p)
+}
+
+priv fn lc_fd_still_at_path(fd: i32, path: str) -> bool needs { Os } {
+    if fd < 0 {
+        return false
+    }
+    let .Some((fd_dev, fd_ino)) = os_fstat_pair(fd) else {
+        return false
+    }
+    let .Some((p_dev, p_ino)) = os_stat_pair(path) else {
+        return false
+    }
+    fd_dev == p_dev && fd_ino == p_ino
+}
+
+/// True while the file at `lock_path` is still the inode locked by this daemon.
+pub fn lifecycle_life_lock_still_held(ctx: DaemonCtx, lock_path: str) -> bool needs { Os } {
+    let fd = ctx_get_life_lock_fd(ctx)
+    lc_fd_still_at_path(fd, lock_path)
+}
+
+/// Unlink `lock_path` while still holding the exclusive flock (only if it is still ours),
+/// then unlock and close `fd`.
+priv fn lc_release_life_lock(fd: i32, lock_path: str) needs { Os } {
+    if fd < 0 {
+        return
+    }
+    if lc_fd_still_at_path(fd, lock_path) {
+        let _ = os_unlink_str(lock_path)
+    }
+    Os.flock_unlock_close(fd)
+}
+
+priv fn lc_set_engine_ready(ready: bool) needs { ba_bridge.Bridge } {
+    let b = Vec.filled(1u64, if ready { 1u8 } else { 0u8 })
+    let _ = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_SET_ENGINE_READY, b)
+}
+
+priv fn lc_err_or(fallback: str) -> str needs { ba_bridge.Bridge } {
+    let err = ba_bridge.take_err_str()
+    if err.is_empty() { fallback.clone() } else { err }
+}
+
+priv fn lc_decode_eng_new(data: [u8]) -> Option<EngNewInfo> {
+    let r = BinReader.new(data)
+    let .Some(gpu) = r.read_bool() else { return .None }
+    let .Some(has_idle) = r.read_bool() else { return .None }
+    let .Some(idle_secs) = r.read_u64() else { return .None }
+    let .Some(has_restore) = r.read_bool() else { return .None }
+    let .Some(parked_gpu) = r.read_u8() else { return .None }
+    let .Some(farm_enabled) = r.read_bool() else { return .None }
+    let .Some(tasks_enabled) = r.read_bool() else { return .None }
+    let .Some(dirty) = r.read_bool() else { return .None }
+    let .Some(producer_gen) = r.read_u64() else { return .None }
+    let .Some(blender_version) = r.read_lp_str() else { return .None }
+    let .Some(config_path) = r.read_lp_str() else { return .None }
+    let .Some(config_blob) = r.read_lp() else { return .None }
+    let .Some(status_blob) = r.read_lp() else { return .None }
+    let .Some(_runtime_fs) = r.read_lp_str() else { return .None }
+    .Some(EngNewInfo {
+        gpu: gpu,
+        has_idle: has_idle,
+        idle_secs: idle_secs,
+        has_restore: has_restore,
+        parked_gpu: parked_gpu,
+        farm_enabled: farm_enabled,
+        tasks_enabled: tasks_enabled,
+        dirty: dirty,
+        producer_gen: producer_gen,
+        blender_version: move blender_version,
+        config_path: move config_path,
+        config_blob: move config_blob,
+        status_blob: move status_blob,
+    })
+}
+
+priv fn lc_decode_ckpt_restore(data: [u8]) -> Option<CkptRestoreInfo> {
+    let r = BinReader.new(data)
+    let .Some(job_history) = r.read_lp() else { return .None }
+    let .Some(status_blob) = r.read_lp() else { return .None }
+    let .Some(dirty) = r.read_bool() else { return .None }
+    let .Some(producer_gen) = r.read_u64() else { return .None }
+    .Some(CkptRestoreInfo {
+        job_history: move job_history,
+        status_blob: move status_blob,
+        dirty: dirty,
+        producer_gen: producer_gen,
+    })
+}
+
+priv fn lc_same_stat(a: Option<(u64, u64)>, b: Option<(u64, u64)>) -> bool {
+    let .Some((ad, ai)) = a else { return false }
+    let .Some((bd, bi)) = b else { return false }
+    ad == bd && ai == bi
+}
+
+priv fn lc_request_actor_stop(ctx: DaemonCtx) needs { Os } {
+    Os.atomic_store(ctx.stop_requested, 1u64)
+    Os.atomic_store(ctx.shutdown, 1u64)
+    let _ = os_chan_send_empty(ctx.actor_chan, MSG_STOP, 0u64, 0u64)
+    ctx_wake_actor(ctx)
+}
+
+/// Tear down subsystems after a startup failure (before threads/ctx are started).
+/// Never calls `CKPT_RESUMED` or `CKPT_CLOSE`, and never unlinks `socket_path`
+/// (the caller unlinks it only if it actually bound it).
+priv fn lc_abort_startup(
+    eng: u64,
+    root: str,
+    session: str,
+    pid: u32,
+    initial_rss: u64,
+    lock_fd: i32,
+    lock_path: str,
+) needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
+    renderer_shutdown()
+    ba_bridge.Bridge.eng_install_hooks(0u64, 0u64, 0u64)
+    if eng != 0u64 {
+        ba_bridge.Bridge.eng_free(eng)
+    }
+    lc_set_engine_ready(false)
+    let rss = Os.rss_bytes()
+    let peak = if rss > initial_rss { rss } else { initial_rss }
+    diag_write(root, session, pid, rss, peak, false)
+    bku2_free()
+    observe_free()
+    renderer_free()
+    jobs_free()
+    lc_release_life_lock(lock_fd, lock_path)
+    diag_perf_flush_shutdown()
+}
+
+/// Watch signals, the session `LifeLock`, and the bound socket's `(dev, ino)`.
+pub fn lifecycle_watcher_thread() needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
+    let ctx = ctx_load()
+    let meta = ctx_get_meta(ctx)
+    let socket_path = meta.socket_path
+    let socket_bytes = std.bytes.of_str(socket_path)
+    let lock_path = match lc_resolve_life_lock_path(meta.runtime_root, meta.session_id) {
+        .Some(p) => p,
+        .None => "",
+    }
+    let bound_id = os_stat_pair(socket_path)
+
+    loop {
+        Os.sleep_ms(LC_WATCH_TICK_MS)
+
+        if Os.atomic_load(ctx.watcher_stop) != 0u64 || ctx_is_shutdown(ctx) {
+            break
+        }
+
+        if Os.signal_received() != 0i32 {
+            lc_request_actor_stop(ctx)
+            break
+        }
+
+        if !lock_path.is_empty() && !lifecycle_life_lock_still_held(ctx, lock_path) {
+            if Os.atomic_swap(ctx.life_lock_ok, 0u64) != 0u64 {
+                std.sys.Stdio.eprintln(
+                    "ba-daemon: the session lock file ${lock_path} was removed or replaced; exiting without touching the session's files"
+                )
+            }
+            lc_request_actor_stop(ctx)
+            break
+        }
+
+        if Os.atomic_load(ctx.life_lock_ok) == 0u64 || ctx_is_stopping(ctx) {
+            continue
+        }
+
+        let cur_id = os_stat_pair(socket_path)
+        if lc_same_stat(bound_id, cur_id) {
+            continue
+        }
+
+        if Os.atomic_load(ctx.watcher_stop) != 0u64 || ctx_is_shutdown(ctx) || ctx_is_stopping(ctx) {
+            break
+        }
+
+        let new_fd = Os.listen_unix(socket_bytes, LC_LISTEN_BACKLOG)
+        if new_fd < 0 {
+            let err_no = Os.last_errno()
+            std.sys.Stdio.eprintln("ba-daemon: cannot bind the socket again: errno ${err_no}")
+            continue
+        }
+
+        let old_fd = ctx_get_listen_fd(ctx)
+        ctx_set_listen_fd(ctx, new_fd)
+        bound_id = os_stat_pair(socket_path)
+        std.sys.Stdio.eprintln(
+            "ba-daemon: the socket file ${socket_path} was removed or replaced; bound it again"
+        )
+
+        let new_h = Os.thread_spawn(THREAD_ACCEPT, new_fd.to_u64(), 0i32)
+        if new_h == 0u64 {
+            std.sys.Stdio.eprintln("ba-daemon: failed to spawn accept thread for rebound socket")
+        }
+        let prev_h = Os.atomic_swap(ctx.accept_handle_atomic, new_h)
+        if old_fd >= 0 && old_fd != new_fd {
+            let _ = Os.shutdown_fd(old_fd, OS_SHUT_RDWR)
+            Os.close_fd(old_fd)
+        }
+        if prev_h != 0u64 {
+            let _ = Os.thread_join(prev_h)
+        }
+    }
+}
+
+/// Run the full `ba-daemon` lifecycle on the main OS thread.
+pub fn lifecycle_serve(opts: DaemonOptions) -> i32 needs { Os, ba_bridge.Bridge, std.sys.Env, std.sys.Stdio } {
+    let root = opts.runtime_root.clone()
+    let session = opts.session_id.clone()
+    let socket_path = opts.socket_path.clone()
+    let root_bytes = std.bytes.of_str(root)
+    let socket_bytes = std.bytes.of_str(socket_path)
+    let rs_bsl = lc_root_session_bsl(root, session)
+
+    // Validate session id and socket path before touching locks or starting the engine.
+    // (The supervisor writes the session record; RT_SESSION_REGISTER only validates.)
+    let reg_items = Vec.new<str>()
+    reg_items.push(root.clone())
+    reg_items.push(session.clone())
+    reg_items.push(socket_path.clone())
+    let reg_bsl = ba_bridge.encode_bsl(reg_items)
+    if ba_bridge.Bridge.eng_runtime(ba_bridge.RT_SESSION_REGISTER, reg_bsl) != 0 {
+        let err = lc_err_or("invalid session id or socket path")
+        std.sys.Stdio.eprintln("daemon error: ${err}")
+        return 1
+    }
+
+    let _ = Os.install_signals()
+    let _ = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_PERF_RING_CONFIG, rs_bsl)
+
+    // 1. Acquire the session LifeLock first; it is released last.
+    ba_bridge.rt_boot_stage(ba_bridge.BOOT_LOCK)
+    let .Some(lock_path) = lc_resolve_life_lock_path(root, session) else {
+        let err = lc_err_or("failed to resolve session lock path")
+        std.sys.Stdio.eprintln("daemon error: ${err}")
+        return 1
+    }
+    let lock_bytes = std.bytes.of_str(lock_path)
+    if Os.flock_probe(lock_bytes) == 1 {
+        std.sys.Stdio.eprintln(
+            "ba-daemon: session '${session}' is held by another process; waiting for it to exit"
+        )
+    }
+    let lock_fd = Os.flock_open(lock_bytes, 0i32)
+    if lock_fd < 0 {
+        let err_no = Os.last_errno()
+        std.sys.Stdio.eprintln("daemon error: cannot lock ${lock_path} (errno ${err_no})")
+        return 1
+    }
+
+    let pid = Os.getpid()
+    let pid_bytes = ba_bridge.u32_le_bytes(pid)
+    if ba_bridge.Bridge.eng_runtime(ba_bridge.RT_LIFE_LOCK_RECORD, pid_bytes) != 0 {
+        let err = lc_err_or("failed to build session lock record")
+        std.sys.Stdio.eprintln("daemon error: ${err}")
+        lc_release_life_lock(lock_fd, lock_path)
+        return 1
+    }
+    let lock_rec = ba_bridge.take_out_bytes()
+    if Os.flock_write(lock_fd, lock_rec) != 0 {
+        let err_no = Os.last_errno()
+        std.sys.Stdio.eprintln("daemon error: cannot write ${lock_path} (errno ${err_no})")
+        lc_release_life_lock(lock_fd, lock_path)
+        return 1
+    }
+
+    // 2. Prune stale scratch dirs, write initial diagnostics, warn on network fs.
+    let _ = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_PRUNE_STALE_SCRATCH, root_bytes)
+    let initial_rss = Os.rss_bytes()
+    diag_write(root, session, pid, initial_rss, initial_rss, false)
+
+    if ba_bridge.Bridge.eng_runtime(ba_bridge.RT_RUNTIME_FS_NETWORK, root_bytes) == 0 {
+        let fs_name = ba_bridge.take_out_str()
+        if !fs_name.is_empty() {
+            std.sys.Stdio.eprintln(
+                "ba-daemon: warning: the runtime folder ${root} is on ${fs_name}, a network filesystem; session liveness is a flock there, which needs a local filesystem (set BAKU_RUNTIME_DIR to a local folder)"
+            )
+        }
+    }
+
+    // 3. Initialize Blood-owned subsystems and install hooks BEFORE eng_new.
+    jobs_init(opts.max_jobs)
+    renderer_init(opts)
+    observe_init()
+    bku2_init()
+    ba_bridge.Bridge.eng_install_hooks(Os.job_tramp_addr(), Os.render_tramp_addr(), 0u64)
+
+    // 4. Initialize the opaque EngineBox on the main OS thread.
+    ba_bridge.rt_boot_stage(ba_bridge.BOOT_BLENDER)
+    let opts_bsl = opts_to_bsl(opts)
+    let eng = ba_bridge.Bridge.eng_new(opts_bsl)
+    if eng == 0u64 {
+        let err = lc_err_or("engine initialization failed")
+        std.sys.Stdio.eprintln("daemon error: ${err}")
+        lc_abort_startup(0u64, root, session, pid, initial_rss, lock_fd, lock_path)
+        return 1
+    }
+    let eng_out = ba_bridge.take_out_bytes()
+    let .Some(info) = lc_decode_eng_new(eng_out) else {
+        std.sys.Stdio.eprintln("daemon error: malformed ba_eng_new output")
+        lc_abort_startup(eng, root, session, pid, initial_rss, lock_fd, lock_path)
+        return 1
+    }
+
+    let init_dirty = info.dirty
+    let producer_gen = info.producer_gen
+    let status_blob = info.status_blob
+    let config_blob = info.config_blob
+    let config_path = info.config_path
+    let has_restore = info.has_restore
+
+    // 5. Restore pending parked checkpoint before binding the socket.
+    // On any failure, leave the parked checkpoint intact (no CKPT_RESUMED / CKPT_CLOSE).
+    if has_restore {
+        let empty = Vec.new<u8>()
+        if ba_bridge.Bridge.eng_checkpoint(eng, ba_bridge.CKPT_RESTORE, empty) != 0 {
+            let err = lc_err_or("SESSION_RESTORE_FAILED: checkpoint restore failed")
+            std.sys.Stdio.eprintln("daemon error: ${err}")
+            lc_abort_startup(eng, root, session, pid, initial_rss, lock_fd, lock_path)
+            return 1
+        }
+        let restore_out = ba_bridge.take_out_bytes()
+        let .Some(restored) = lc_decode_ckpt_restore(restore_out) else {
+            std.sys.Stdio.eprintln("daemon error: SESSION_RESTORE_FAILED: malformed checkpoint payload")
+            lc_abort_startup(eng, root, session, pid, initial_rss, lock_fd, lock_path)
+            return 1
+        }
+        if !jobs_restore_history(restored.job_history) {
+            std.sys.Stdio.eprintln("daemon error: SESSION_RESTORE_FAILED: invalid job history")
+            lc_abort_startup(eng, root, session, pid, initial_rss, lock_fd, lock_path)
+            return 1
+        }
+        status_blob = restored.status_blob
+        init_dirty = restored.dirty
+        producer_gen = restored.producer_gen
+    }
+
+    // 6. Bind the Unix socket. On failure (P-BH-2), do NOT unlink socket_path
+    // (it may be an existing directory) and do NOT call CKPT_RESUMED or CKPT_CLOSE.
+    ba_bridge.rt_boot_stage(ba_bridge.BOOT_SOCKET)
+    let listen_fd = Os.listen_unix(socket_bytes, LC_LISTEN_BACKLOG)
+    if listen_fd < 0 {
+        let err_no = Os.last_errno()
+        std.sys.Stdio.eprintln("daemon error: cannot bind socket ${socket_path} (errno ${err_no})")
+        lc_abort_startup(eng, root, session, pid, initial_rss, lock_fd, lock_path)
+        return 1
+    }
+
+    if has_restore {
+        if ba_bridge.Bridge.eng_checkpoint(eng, ba_bridge.CKPT_RESUMED, rs_bsl) != 0 {
+            let err = lc_err_or("failed to mark checkpoint resumed")
+            std.sys.Stdio.eprintln("daemon error: ${err}")
+            Os.close_fd(listen_fd)
+            let _ = os_unlink_str(socket_path)
+            lc_abort_startup(eng, root, session, pid, initial_rss, lock_fd, lock_path)
+            return 1
+        }
+    }
+
+    // 7. Parse optional eager-start unclaimed lease.
+    let unclaimed_lease_ns: u64 = match std.sys.Env.var("BAKU_UNCLAIMED") {
+        .Some(raw) => {
+            let (ns, invalid) = lc_parse_unclaimed_lease(raw)
+            if invalid {
+                let trimmed = raw.trim()
+                std.sys.Stdio.eprintln(
+                    "ba-daemon: warning: ignoring BAKU_UNCLAIMED=${trimmed}; use 1 or a number of seconds"
+                )
+            }
+            ns
+        },
+        .None => 0u64,
+    }
+    if unclaimed_lease_ns > 0u64 {
+        let secs = unclaimed_lease_ns / LC_NS_PER_SEC
+        std.sys.Stdio.eprintln(
+            "[ba-daemon] unclaimed start: it exits after ${secs} s unless its first operation claims it"
+        )
+    }
+
+    // 8. Install shared DaemonCtx and initial snapshots before spawning threads.
+    let meta = DaemonMeta {
+        session_id: session.clone(),
+        socket_path: socket_path.clone(),
+        runtime_root: root.clone(),
+        blender_version: info.blender_version,
+        token: opts.token.clone(),
+        has_token: opts.has_token,
+        gpu: info.gpu,
+        has_idle: info.has_idle,
+        idle_secs: info.idle_secs,
+        park_on_idle: opts.park_on_idle,
+        max_jobs: opts.max_jobs,
+        farm_enabled: info.farm_enabled,
+        tasks_enabled: info.tasks_enabled,
+    }
+    let ctx = ctx_new(meta, info.parked_gpu, unclaimed_lease_ns)
+    Os.atomic_store(ctx.producer_gen, producer_gen)
+    ctx_set_life_lock_fd(ctx, lock_fd)
+    Os.atomic_store(ctx.life_lock_ok, 1u64)
+    ctx_set_listen_fd(ctx, listen_fd)
+    let cur_rss = Os.rss_bytes()
+    let start_peak = if cur_rss > initial_rss { cur_rss } else { initial_rss }
+    Os.atomic_store(ctx.peak_rss, start_peak)
+    ctx_install(ctx)
+    ctx_opts_save(opts)
+    ctx_publish_config(ctx, config_blob)
+    ctx_publish_status(ctx, status_blob)
+    let _ = ba_bridge.rt_call_empty(ba_bridge.RT_MARK_WORK)
+
+    // 9. Signal readiness and start background threads.
+    ba_bridge.rt_boot_stage(ba_bridge.BOOT_READY)
+    let _ = os_write_stdout("READY ${socket_path}\n")
+    Os.flush_stdout()
+
+    let accept_h = Os.thread_spawn(THREAD_ACCEPT, listen_fd.to_u64(), 0i32)
+    Os.atomic_store(ctx.accept_handle_atomic, accept_h)
+    let watcher_h = Os.thread_spawn(THREAD_WATCHER, 0u64, 0i32)
+    let diag_h = Os.thread_spawn(THREAD_DIAG, 0u64, 0i32)
+
+    // 10. Run the single-owner actor loop on the MAIN OS THREAD.
+    let result = if accept_h == 0u64 {
+        ActorResult {
+            ok: false,
+            handoff_lock: 0u64,
+            error: "failed to spawn accept thread",
+        }
+    } else {
+        actor_run(ctx, eng, opts, init_dirty, config_path)
+    }
+
+    // --- Strict teardown order (matches crates/ba-daemon/src/lib.rs:1015-1064) ---
+
+    // (1) Stop & join THREAD_DIAG; write final diagnostics (unless lock ownership was lost).
+    Os.atomic_store(ctx.diag_stop, 1u64)
+    if diag_h != 0u64 {
+        let _ = Os.thread_join(diag_h)
+    }
+    let owns_at_diag = Os.atomic_load(ctx.life_lock_ok) != 0u64 && lc_fd_still_at_path(lock_fd, lock_path)
+    if owns_at_diag {
+        let final_rss = Os.rss_bytes()
+        let prev_peak = Os.atomic_load(ctx.peak_rss)
+        let final_peak = if final_rss > prev_peak { final_rss } else { prev_peak }
+        diag_write(root, session, pid, final_rss, final_peak, result.ok)
+    }
+
+    // (2) Stop renderer, uninstall hooks, and free EngineBox on the main thread.
+    renderer_shutdown()
+    ba_bridge.Bridge.eng_install_hooks(0u64, 0u64, 0u64)
+    ba_bridge.Bridge.eng_free(eng)
+
+    // (3) Stop & join THREAD_WATCHER FIRST so nothing rebinds the socket after unlink.
+    Os.atomic_store(ctx.watcher_stop, 1u64)
+    if watcher_h != 0u64 {
+        let _ = Os.thread_join(watcher_h)
+    }
+
+    // (4) Mark shutdown, wake accept, shut down streams, close listen_fd, join accept, drain clients.
+    Os.atomic_store(ctx.shutdown, 1u64)
+    let owns_session = Os.atomic_load(ctx.life_lock_ok) != 0u64 && lc_fd_still_at_path(lock_fd, lock_path)
+    if owns_session {
+        let wake_fd = Os.connect_unix(socket_bytes)
+        if wake_fd >= 0 {
+            Os.close_fd(wake_fd)
+        }
+    }
+    ctx_shutdown_all_streams(ctx)
+    let cur_listen = ctx_get_listen_fd(ctx)
+    ctx_set_listen_fd(ctx, -1i32)
+    if cur_listen >= 0 {
+        let _ = Os.shutdown_fd(cur_listen, OS_SHUT_RDWR)
+        Os.close_fd(cur_listen)
+    }
+    let last_accept_h = Os.atomic_swap(ctx.accept_handle_atomic, 0u64)
+    if last_accept_h != 0u64 {
+        let _ = Os.thread_join(last_accept_h)
+    }
+    let all_drained = ctx_wait_threads(ctx, LC_DRAIN_TIMEOUT_MS)
+
+    // (5) Clear engine-ready flag.
+    lc_set_engine_ready(false)
+
+    // (6)-(8) Only touch session-owned files while we still hold the lock at lock_path.
+    let teardown_err = ""
+    if owns_session {
+        // (6) Remove the socket file.
+        let _ = os_unlink_str(socket_path)
+
+        // (7) Close parked checkpoint on clean non-parking exit, and rotate farm if enabled.
+        if !ctx_is_parking(ctx) && result.ok {
+            if ba_bridge.Bridge.eng_checkpoint(0u64, ba_bridge.CKPT_CLOSE, rs_bsl) != 0 {
+                teardown_err = lc_err_or("failed to close session checkpoint")
+            } else if Os.atomic_load(ctx.farm_enabled) != 0u64 {
+                if ba_bridge.Bridge.eng_checkpoint(0u64, ba_bridge.CKPT_FARM_ROTATE, rs_bsl) != 0 {
+                    teardown_err = lc_err_or("failed to rotate farm session")
+                }
+            }
+        }
+
+        // (8) Remove our own session record.
+        let _ = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_SESSION_REMOVE_OWN, rs_bsl)
+    }
+
+    // (9) Release LifeLock (unlink while still holding flock if still at path, then unlock/close).
+    ctx_set_life_lock_fd(ctx, -1i32)
+    lc_release_life_lock(lock_fd, lock_path)
+
+    // (10) Flush perf ring on shutdown.
+    diag_perf_flush_shutdown()
+
+    // (11) Drop park handoff lock LAST, after socket, record, and LifeLock are gone.
+    if result.handoff_lock != 0u64 {
+        let hb = ba_bridge.u64_le_bytes(result.handoff_lock)
+        let _ = ba_bridge.Bridge.eng_checkpoint(0u64, ba_bridge.CKPT_TRANSITION_FREE, hb)
+    }
+
+    // (12) Free shared state only if every detached thread has exited (no UAF on exit).
+    if all_drained {
+        bku2_free()
+        observe_free()
+        renderer_free()
+        jobs_free()
+        let opts_box = Os.global_get(GSLOT_OPTS_BOX)
+        if opts_box != 0u64 {
+            Os.global_set(GSLOT_OPTS_BOX, 0u64)
+            Os.box_release(opts_box)
+        }
+        ctx_uninstall()
+        ctx_free(ctx)
+    }
+
+    if !owns_session {
+        return 3
+    }
+    if !result.ok {
+        if !result.error.is_empty() {
+            std.sys.Stdio.eprintln("daemon error: ${result.error}")
+        }
+        return 1
+    }
+    if !teardown_err.is_empty() {
+        std.sys.Stdio.eprintln("daemon error: ${teardown_err}")
+        return 1
+    }
+    0
+}

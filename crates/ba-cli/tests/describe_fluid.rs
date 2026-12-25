@@ -1,7 +1,7 @@
 #[test]
 fn describe_fluid_solve_aliases() {
     for name in ["fluid.solve", "ba.fluid.solve"] {
-        let out = std::process::Command::new(env!("CARGO_BIN_EXE_ba"))
+        let out = std::process::Command::new(ba_bin())
             .args(["describe", name, "--json"])
             .output()
             .unwrap();
@@ -37,7 +37,7 @@ fn describe_fluid_solve_aliases() {
 #[test]
 fn discover_fluid_solve() {
     for query in ["fluid", "shallow_water", "rain", "precipitation"] {
-        let out = std::process::Command::new(env!("CARGO_BIN_EXE_ba"))
+        let out = std::process::Command::new(ba_bin())
             .args(["describe", "--search", query])
             .output()
             .unwrap();
@@ -48,4 +48,13 @@ fn discover_fluid_solve() {
                 .contains("fluid.solve")
         );
     }
+}
+
+#[allow(dead_code)]
+fn ba_bin() -> std::path::PathBuf {
+    std::env::var_os("BAKU_TEST_BA_BIN")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("BAKU_BIN").filter(|v| !v.is_empty()))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_BIN_EXE_ba")))
 }

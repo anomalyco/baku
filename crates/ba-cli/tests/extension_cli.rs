@@ -34,8 +34,12 @@ impl Drop for TempDir {
     }
 }
 
-fn ba_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_ba")
+fn ba_bin() -> std::path::PathBuf {
+    std::env::var_os("BAKU_TEST_BA_BIN")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("BAKU_BIN").filter(|v| !v.is_empty()))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_BIN_EXE_ba")))
 }
 
 fn run_ba(args: &[&str]) -> (i32, Value) {

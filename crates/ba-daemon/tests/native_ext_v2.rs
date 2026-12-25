@@ -16,7 +16,13 @@ use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const BIN: &str = env!("CARGO_BIN_EXE_ba-daemon");
+fn daemon_bin() -> std::path::PathBuf {
+    std::env::var_os("BAKU_TEST_DAEMON_BIN")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("BAKU_DAEMON_BIN").filter(|v| !v.is_empty()))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_BIN_EXE_ba-daemon")))
+}
 
 struct ChildGuard(Child);
 impl Drop for ChildGuard {
@@ -145,7 +151,7 @@ fn daemon_bku2_ext_v2_and_rpc_coediting() {
     let sock = root.join("daemon.sock");
     let blend_path = root.join("persisted.blend");
 
-    let child = Command::new(BIN)
+    let child = Command::new(daemon_bin())
         .args(["--socket", sock.to_str().unwrap(), "--no-gpu", "--idle-shutdown", "0"])
         .env("BA_EXTENSIONS_DIR", ext_dir.parent().unwrap())
         .env("BAKU_RUNTIME_DIR", &root)
@@ -358,7 +364,7 @@ fn a_state_write_reaches_a_bound_actor_in_a_session() {
     engine.save(&blend_path).unwrap();
 
     let sock = root.join("daemon.sock");
-    let child = Command::new(BIN)
+    let child = Command::new(daemon_bin())
         .args(["--socket", sock.to_str().unwrap(), "--no-gpu", "--idle-shutdown", "0"])
         .env("BA_EXTENSIONS_DIR", ext_dir.parent().unwrap())
         .env("BAKU_RUNTIME_DIR", &root)
@@ -425,7 +431,7 @@ fn a_program_keys_an_actor_and_each_frame_shows_its_own_keys() {
     assert!(built.success());
 
     let sock = root.join("daemon.sock");
-    let child = Command::new(BIN)
+    let child = Command::new(daemon_bin())
         .args(["--socket", sock.to_str().unwrap(), "--no-gpu", "--idle-shutdown", "0"])
         .env("BA_EXTENSIONS_DIR", ext_dir.parent().unwrap())
         .env("BAKU_RUNTIME_DIR", &root)

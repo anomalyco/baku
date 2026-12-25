@@ -33,7 +33,7 @@ impl Scratch {
 impl Drop for Scratch {
     fn drop(&mut self) {
         if let Some(runtime) = &self.runtime {
-            let _ = Command::new(env!("CARGO_BIN_EXE_ba"))
+            let _ = Command::new(ba_bin())
                 .args(["daemon", "stop", "--all", "--kill"])
                 .env("BAKU_RUNTIME_DIR", runtime)
                 .output();
@@ -48,7 +48,7 @@ impl Drop for Scratch {
 
 /// `ba --session w-sbx session.ping` with `runtime` as BAKU_RUNTIME_DIR: its JSON reply or error.
 fn ping(runtime: &Path, config: &Path) -> Value {
-    let output = Command::new(env!("CARGO_BIN_EXE_ba"))
+    let output = Command::new(ba_bin())
         .args(["--daemon", "--session", "w-sbx", "session.ping"])
         .env("BAKU_RUNTIME_DIR", runtime)
         .env("BAKU_GPU", "0")
@@ -132,7 +132,7 @@ fn failed_boot(stage: &str, log: &str) -> Value {
     )
     .unwrap();
     std::fs::set_permissions(&daemon, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_ba"))
+    let output = Command::new(ba_bin())
         .args(["--session", "w-sbx", "daemon", "start"])
         .env_clear()
         .env("HOME", &s.dir)
@@ -187,4 +187,13 @@ fn unavailable_metal_device_suggests_cpu_instead_of_moving_the_socket() {
     );
     assert!(!hint.contains("BAKU_RUNTIME_DIR"), "{error}");
     assert_eq!(error["details"]["cause"], "gpu_unavailable");
+}
+
+#[allow(dead_code)]
+fn ba_bin() -> std::path::PathBuf {
+    std::env::var_os("BAKU_TEST_BA_BIN")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("BAKU_BIN").filter(|v| !v.is_empty()))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_BIN_EXE_ba")))
 }

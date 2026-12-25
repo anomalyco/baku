@@ -41,7 +41,7 @@ fn start(runtime: &Path, file_root: &Path, override_root: Option<&str>, disabled
         .unwrap();
     let mut manager = SessionManager::try_new(Some(runtime.to_owned()), config).unwrap();
     manager.set_init_gpu(false);
-    let launcher = DaemonLauncher::new(env!("CARGO_BIN_EXE_ba-daemon"))
+    let launcher = DaemonLauncher::new(daemon_bin())
         .env("BAKU_CONFIG", file)
         .env("OPTIX_CACHE_PATH", runtime.join("launcher-optix"))
         .env("CUDA_CACHE_PATH", runtime.join("launcher-cuda"))
@@ -223,7 +223,7 @@ fn an_unusable_scratch_cache_does_not_block_editing() {
                     mkdir -p "$d"; : > "$d/shader-cache"; exec "$@""#,
                 )
                 .arg("cache-test")
-                .arg(env!("CARGO_BIN_EXE_ba-daemon")),
+                .arg(daemon_bin()),
         );
         let author = Author(manager);
         author.0.start("shot").unwrap();
@@ -240,4 +240,13 @@ fn an_unusable_scratch_cache_does_not_block_editing() {
         }
         assert!(Path::new(fallback["root"].as_str().unwrap()).starts_with(runtime.join("scratch")));
     }
+}
+
+#[allow(dead_code)]
+fn daemon_bin() -> std::path::PathBuf {
+    std::env::var_os("BAKU_TEST_DAEMON_BIN")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("BAKU_DAEMON_BIN").filter(|v| !v.is_empty()))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_BIN_EXE_ba-daemon")))
 }

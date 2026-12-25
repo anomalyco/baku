@@ -1,0 +1,295 @@
+namespace ba_cli
+
+/// Bake token normalization mode for registry commands.
+@derive(Copy, Eq)
+pub enum BakeNorm {
+    None,
+    KebabOnly,
+    Cycles,
+}
+
+/// Static dispatch classification before dynamic `Bridge` predicates
+/// (`cli_cloud_selected`, `cli_is_diff_cmd`, `cli_is_tasks_word`).
+@derive(Eq)
+pub enum CommandRoute {
+    Subcmd { verb: str },
+    Edit,
+    RenderSequence,
+    StatusEmpty,
+    Registry { cmd: str, bake: BakeNorm },
+}
+
+/// Canonicalize command aliases handled on the `run_command` path.
+pub fn canonical_command(cmd: str) -> str {
+    if cmd == "lint" {
+        "scene.lint"
+    } else {
+        cmd.clone()
+    }
+}
+
+/// Select the bake flag normalization mode for a canonical command name.
+pub fn bake_norm_mode(cmd: str) -> BakeNorm {
+    if cmd == "bake" || cmd == "bake.cycles" {
+        BakeNorm.Cycles
+    } else if cmd == "bake.snow" {
+        BakeNorm.KebabOnly
+    } else {
+        BakeNorm.None
+    }
+}
+
+/// Classify a command statically before consulting dynamic `Bridge` predicates.
+pub fn classify_command(cmd: str, args_empty: bool) -> CommandRoute {
+    if cmd == "farm"
+        || cmd == "diag"
+        || cmd == "gpu"
+        || cmd == "image"
+        || cmd == "texture"
+        || cmd == "worker"
+        || cmd == "mcp"
+        || cmd == "update"
+        || cmd == "changelog"
+        || cmd == "daemon"
+        || cmd == "observe"
+        || cmd == "fluid"
+        || cmd == "extension"
+    {
+        return CommandRoute.Subcmd { verb: cmd.clone() }
+    }
+    if cmd == "ext" {
+        return CommandRoute.Subcmd { verb: "extension" }
+    }
+    if cmd == "edit" {
+        return CommandRoute.Edit
+    }
+    if cmd == "render.sequence" {
+        return CommandRoute.RenderSequence
+    }
+    if cmd == "status" && args_empty {
+        return CommandRoute.StatusEmpty
+    }
+    let canonical = canonical_command(cmd)
+    let bake = bake_norm_mode(canonical)
+    CommandRoute.Registry { cmd: move canonical, bake }
+}
+
+/// True when any token requests command help (`--help` or `-h`).
+pub fn has_help_flag(args: Vec<str>) -> bool {
+    let i: u64 = 0
+    while i < args.len() {
+        let tok = args[i]
+        if tok == "--help" || tok == "-h" {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+/// Return a new `Vec<str>` containing `head` followed by all items in `tail`.
+pub fn prepend_arg(head: str, tail: Vec<str>) -> Vec<str> {
+    let out = Vec.with_capacity<str>(tail.len() + 1)
+    out.push(head.clone())
+    let i: u64 = 0
+    while i < tail.len() {
+        out.push(tail[i].clone())
+        i = i + 1
+    }
+    out
+}
+
+/// Dispatch a standalone CLI subcommand through `libba_ffi`.
+pub fn exec_subcmd(g: Globals, verb: str, args: Vec<str>) -> i32 needs { ba_bridge.Bridge, std.sys.Stdio } {
+    cli_subcmd(
+        verb,
+        globals_to_bsl(g),
+        ba_bridge.encode_bsl(args),
+    )
+}
+
+/// Dispatch an `Invocation::Run` command (plus direct subcommand verbs) with
+/// exact routing parity with `crates/ba-cli/src/main.rs`.
+pub fn exec_command(g: Globals, cmd: str, args: Vec<str>) -> i32 needs { ba_bridge.Bridge, std.sys.Stdio, std.sys.Env } {
+    let route = classify_command(cmd, args.is_empty())
+    match route {
+        .Subcmd { verb } => {
+            return exec_subcmd(g, verb, args)
+        }
+        .Edit => {
+            return cli_edit_exec(
+                globals_to_bsl(g),
+                ba_bridge.encode_bsl(args),
+            )
+        }
+        .RenderSequence => {
+            if !g.native_strict
+                && cli_cloud_selected(ba_bridge.encode_bsl(args)) != 0
+            {
+                return exec_subcmd(g, "farm_sequence", args)
+            }
+        }
+        .StatusEmpty => {
+            let empty = Vec.new<str>()
+            return cli_run_command(
+                "status",
+                globals_to_bsl(g),
+                ba_bridge.encode_bsl(empty),
+            )
+        }
+        .Registry { .. } => {}
+    }
+
+    let cmd_bytes = std.bytes.of_str(cmd)
+    if cli_is_diff_cmd(cmd_bytes) != 0 {
+        let prefixed = prepend_arg(cmd, args)
+        return exec_subcmd(g, "diff", prefixed)
+    }
+    if cli_is_tasks_word(cmd_bytes) != 0 {
+        let prefixed = prepend_arg(cmd, args)
+        return exec_subcmd(g, "tasks", prefixed)
+    }
+
+    let canonical = canonical_command(cmd)
+    let g_bsl = globals_to_bsl(g)
+    if has_help_flag(args) {
+        if canonical == "scene.lint" {
+            let empty = Vec.new<str>()
+            return cli_registry(
+                ba_bridge.REG_LINT_HELP,
+                g_bsl,
+                ba_bridge.encode_bsl(empty),
+            )
+        }
+        if canonical == "bake" {
+            let empty = Vec.new<str>()
+            return cli_registry(
+                ba_bridge.REG_BAKE_HELP,
+                g_bsl,
+                ba_bridge.encode_bsl(empty),
+            )
+        }
+        let one = Vec.with_capacity<str>(1)
+        one.push(canonical.clone())
+        return cli_registry(
+            ba_bridge.REG_DESCRIBE,
+            g_bsl,
+            ba_bridge.encode_bsl(one),
+        )
+    }
+
+    let mode = bake_norm_mode(canonical)
+    match mode {
+        .Cycles => {
+            let normalized = normalize_bake_tokens(args, true)
+            cli_run_command(
+                canonical,
+                g_bsl,
+                ba_bridge.encode_bsl(normalized),
+            )
+        }
+        .KebabOnly => {
+            let normalized = normalize_bake_tokens(args, false)
+            cli_run_command(
+                canonical,
+                g_bsl,
+                ba_bridge.encode_bsl(normalized),
+            )
+        }
+        .None => {
+            cli_run_command(
+                canonical,
+                g_bsl,
+                ba_bridge.encode_bsl(args),
+            )
+        }
+    }
+}
+
+/// Normalize flag spellings for `ba bake`, `ba bake.cycles` and `ba bake.snow`
+/// before forwarding tokens via packed BSL1 to `Bridge.cli_run_command`.
+///
+/// Kebab-case flags become canonical snake_case parameter names. When
+/// `cycles_aliases` is true, `--no-pass-direct`, `--no-pass-indirect` and
+/// `--no-pass-color` (without inline `=`) become `--pass_*=false`,
+/// `--selected-to-active` becomes `--use_selected_to_active`, and `--sources`
+/// or `--high` becomes `--source_objects`. Flag values (including raw
+/// comma-separated `source_objects`, `material_slots` and `pass_filter`
+/// values) and everything from `--` onward are passed through unchanged;
+/// `crates/ba-cli/src/host_bridge.rs::run_command` performs final coercion via
+/// `args::normalize_bake_tokens`.
+pub fn normalize_bake_tokens(tokens: Vec<str>, cycles_aliases: bool) -> Vec<str> {
+    let normalized = Vec.with_capacity<str>(tokens.len())
+    let index: u64 = 0
+    while index < tokens.len() {
+        let token = tokens[index]
+        if token == "--" {
+            while index < tokens.len() {
+                normalized.push(tokens[index].clone())
+                index = index + 1
+            }
+            break
+        }
+        if !token.starts_with("--") {
+            normalized.push(token.clone())
+            index = index + 1
+            continue
+        }
+
+        let rest = token[2..token.len()].clone()
+        let eq_pos = find_eq(rest)
+        let raw_name = ""
+        let has_inline = false
+        let inline_val = ""
+        if eq_pos is .Some(pos) {
+            raw_name = rest[0..pos].clone()
+            inline_val = rest[pos + 1..rest.len()].clone()
+            has_inline = true
+        } else {
+            raw_name = rest
+        }
+
+        let name = raw_name.replace("-", "_")
+        if cycles_aliases {
+            if !has_inline && name == "no_pass_direct" {
+                normalized.push("--pass_direct=false")
+                index = index + 1
+                continue
+            }
+            if !has_inline && name == "no_pass_indirect" {
+                normalized.push("--pass_indirect=false")
+                index = index + 1
+                continue
+            }
+            if !has_inline && name == "no_pass_color" {
+                normalized.push("--pass_color=false")
+                index = index + 1
+                continue
+            }
+            if name == "selected_to_active" {
+                name = "use_selected_to_active"
+            } else if name == "sources" || name == "high" {
+                name = "source_objects"
+            }
+        }
+
+        if has_inline {
+            normalized.push("--$name=$inline_val")
+        } else {
+            normalized.push("--$name")
+        }
+        index = index + 1
+    }
+    normalized
+}
+
+priv fn find_eq(s: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == 61 {
+            return .Some(i)
+        }
+        i = i + 1
+    }
+    .None
+}

@@ -75,7 +75,7 @@ fn a_cancelled_eevee_render_stops_at_its_next_sample() {
     };
     let mut manager = SessionManager::new(Some(tmp.0.join("rt")), base);
     manager.set_daemon_launcher(
-        ba_supervisor::DaemonLauncher::new(env!("CARGO_BIN_EXE_ba-daemon"))
+        ba_supervisor::DaemonLauncher::new(daemon_bin())
             .env("BAKU_CONFIG", config.as_os_str()),
     );
     manager.set_init_gpu(true);
@@ -133,4 +133,13 @@ fn a_cancelled_eevee_render_stops_at_its_next_sample() {
         whole < full * 3 / 4,
         "the cancelled job ran {whole:?}, the full frame takes {full:?}"
     );
+}
+
+#[allow(dead_code)]
+fn daemon_bin() -> std::path::PathBuf {
+    std::env::var_os("BAKU_TEST_DAEMON_BIN")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("BAKU_DAEMON_BIN").filter(|v| !v.is_empty()))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_BIN_EXE_ba-daemon")))
 }

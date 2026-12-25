@@ -9,7 +9,13 @@ use std::fs;
 use std::io::{BufReader, Write};
 use std::path::{Path, PathBuf};
 
-const BIN: &str = env!("CARGO_BIN_EXE_ba-daemon");
+fn daemon_bin() -> std::path::PathBuf {
+    std::env::var_os("BAKU_TEST_DAEMON_BIN")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("BAKU_DAEMON_BIN").filter(|v| !v.is_empty()))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_BIN_EXE_ba-daemon")))
+}
 
 struct Guard {
     manager: SessionManager,
@@ -46,7 +52,7 @@ fn live_bku1_session_info_and_render_opcodes() {
     let name = "bku1shot";
     let mut manager = SessionManager::new(Some(rt.clone()), Default::default());
     manager.set_init_gpu(false);
-    let mut launcher = DaemonLauncher::new(BIN)
+    let mut launcher = DaemonLauncher::new(daemon_bin())
         .env("BA_OFFLINE", "1")
         .env("BAKU_GPU", "0")
         .env("BAKU_FRAME_STORE", store.to_string_lossy().as_ref());

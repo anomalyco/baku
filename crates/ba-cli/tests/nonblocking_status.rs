@@ -150,8 +150,23 @@ fn build_slow_worker(dir: &Path) -> PathBuf {
     bin
 }
 
+fn ba_bin() -> PathBuf {
+    std::env::var_os("BAKU_TEST_BA_BIN")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("BAKU_BIN").filter(|v| !v.is_empty()))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_ba")))
+}
+
 fn find_daemon_beside_ba() -> Option<PathBuf> {
-    let ba = PathBuf::from(env!("CARGO_BIN_EXE_ba"));
+    if let Some(bin) = std::env::var_os("BAKU_TEST_DAEMON_BIN")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("BAKU_DAEMON_BIN").filter(|v| !v.is_empty()))
+        .map(PathBuf::from)
+    {
+        return bin.is_file().then_some(bin);
+    }
+    let ba = ba_bin();
     let name = format!("ba-daemon{}", std::env::consts::EXE_SUFFIX);
     let dir = ba.parent()?;
     let candidate = dir.join(&name);
@@ -197,7 +212,7 @@ fn status_returns_under_200ms_during_active_foreground_render() {
         let marker = root.path().join("render-started.flag");
 
         let mk_cmd = || {
-            let mut cmd = Command::new(env!("CARGO_BIN_EXE_ba"));
+            let mut cmd = Command::new(ba_bin());
             cmd.env_remove("BA_NATIVE")
                 .env_remove("BA_DAEMON")
                 .env_remove("BAKU_SOCKET")
@@ -365,7 +380,7 @@ fn short_job_upload_eta_preflight_guards_before_paid_cloud_post() {
     });
 
     let mk_ba = || {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ba"));
+        let mut cmd = Command::new(ba_bin());
         cmd.env_remove("BA_NATIVE")
             .env_remove("BAKU_SOCKET")
             .env("BAKU_RUNTIME_DIR", &rt)

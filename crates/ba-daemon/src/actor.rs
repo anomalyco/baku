@@ -76,7 +76,7 @@ impl TryFrom<String> for CloudPermit {
 
 #[cfg(feature = "farm")]
 impl CloudPermit {
-    fn for_request(req: &Request, work: &Work) -> Option<Self> {
+    pub(crate) fn for_request(req: &Request, work: &Work) -> Option<Self> {
         let Work::Command(admitted) = work else {
             return None;
         };
@@ -130,6 +130,10 @@ struct Actor {
 }
 
 static LOG_QUIET: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn set_log_quiet(quiet: bool) {
+    LOG_QUIET.store(quiet, Ordering::Relaxed);
+}
 
 pub(crate) fn log(label: &str) {
     if !LOG_QUIET.load(Ordering::Relaxed) {

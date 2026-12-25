@@ -1,0 +1,75 @@
+namespace ba_daemon
+
+// Lightweight RSS diagnostics heartbeat and shutdown perf-ring flush
+// matching `crates/ba-daemon/src/lib.rs` (lines 748-776 and 982-1010).
+//
+// Zero JSON in Blood: `diag_write` sends the packed LE `RT_WRITE_DIAG` payload
+// to `ba_bridge.Bridge.eng_runtime`.
+
+/// Encode the exact `RT_WRITE_DIAG` payload:
+/// `BSL1 [runtime_root, session_id] + pid: u32 LE + last_rss: u64 LE + peak_rss: u64 LE + clean_exit: u8`.
+fn diag_encode_payload(
+    runtime_root: str,
+    session_id: str,
+    pid: u32,
+    last_rss: u64,
+    peak_rss: u64,
+    clean_exit: bool,
+) -> Vec<u8> {
+    let w = BinWriter.with_capacity(33u64 + runtime_root.len() + session_id.len())
+    w.write_u32(2u32)
+    w.write_lp_str(runtime_root)
+    w.write_lp_str(session_id)
+    w.write_u32(pid)
+    w.write_u64(last_rss)
+    w.write_u64(peak_rss)
+    w.write_bool(clean_exit)
+    BinWriter.into_vec(move w)
+}
+
+/// Write the daemon diagnostics record via `RT_WRITE_DIAG`.
+pub fn diag_write(
+    runtime_root: str,
+    session_id: str,
+    pid: u32,
+    last_rss: u64,
+    peak_rss: u64,
+    clean_exit: bool,
+) needs { ba_bridge.Bridge } {
+    let payload = diag_encode_payload(runtime_root, session_id, pid, last_rss, peak_rss, clean_exit)
+    let _ = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_WRITE_DIAG, payload)
+}
+
+/// Background RSS heartbeat thread (`THREAD_DIAG`).
+/// Polls `ctx.diag_stop` every 100 ms; every 10th tick (1 s), samples RSS,
+/// updates `ctx.peak_rss`, and writes a non-clean-exit diagnostics record.
+pub fn diag_heartbeat_thread() needs { Os, ba_bridge.Bridge } {
+    let ctx = ctx_load()
+    let meta = ctx_get_meta(ctx)
+    let pid = Os.getpid()
+    let ticks: u32 = 0u32
+    let last = Os.rss_bytes()
+    while Os.atomic_load(ctx.diag_stop) == 0u64 {
+        Os.sleep_ms(100u64)
+        ticks = ticks + 1u32
+        if ticks < 10u32 {
+            continue
+        }
+        ticks = 0u32
+        let cur = Os.rss_bytes()
+        if cur > 0u64 {
+            last = cur
+        }
+        let peak_now = ctx_update_peak_rss(ctx)
+        if last > peak_now {
+            peak_now = last
+        }
+        diag_write(meta.runtime_root, meta.session_id, pid, last, peak_now, false)
+    }
+}
+
+/// Flush the daemon perf ring with trigger `0` (Shutdown).
+pub fn diag_perf_flush_shutdown() needs { ba_bridge.Bridge } {
+    let payload = ba_bridge.u32_le_bytes(0u32)
+    let _ = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_PERF_RING_FLUSH, payload)
+}

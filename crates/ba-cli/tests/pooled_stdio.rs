@@ -55,7 +55,7 @@ impl Runtime {
 
     /// A `ba mcp` command, cut off from the caller's HOME, runtime, config and GPU.
     fn command(&self, autostart: bool) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_ba"));
+        let mut command = Command::new(ba_bin());
         let wrapper = self.dir.join("worker");
         if wrapper.is_file() {
             command
@@ -90,7 +90,7 @@ impl Runtime {
 
 impl Drop for Runtime {
     fn drop(&mut self) {
-        let _ = Command::new(env!("CARGO_BIN_EXE_ba"))
+        let _ = Command::new(ba_bin())
             .args(["daemon", "stop", "--all", "--kill"])
             .env("BAKU_RUNTIME_DIR", self.dir.join("runtime"))
             .output();
@@ -968,4 +968,13 @@ fn a_burst_of_ten_producers_can_reset_and_edit_in_order() {
             response(&results, i + 10)
         );
     }
+}
+
+#[allow(dead_code)]
+fn ba_bin() -> std::path::PathBuf {
+    std::env::var_os("BAKU_TEST_BA_BIN")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("BAKU_BIN").filter(|v| !v.is_empty()))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_BIN_EXE_ba")))
 }

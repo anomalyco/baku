@@ -9,7 +9,7 @@ use std::path::Path;
 use std::process::Command;
 
 fn solve(dir: &Path, scene: &str, args: &[&str]) -> Value {
-    let out = Command::new(env!("CARGO_BIN_EXE_ba"))
+    let out = Command::new(ba_bin())
         .args([
             "fluid",
             "solve",
@@ -37,7 +37,7 @@ fn solve(dir: &Path, scene: &str, args: &[&str]) -> Value {
 
 #[test]
 fn help_and_layer_errors_are_available_before_gpu_startup() {
-    let ba = || Command::new(env!("CARGO_BIN_EXE_ba"));
+    let ba = || Command::new(ba_bin());
     let help = ba().args(["fluid", "--help"]).output().unwrap();
     let text = String::from_utf8(help.stdout).unwrap();
     for word in [
@@ -83,7 +83,7 @@ fn help_and_layer_errors_are_available_before_gpu_startup() {
 
 #[test]
 fn rain_presets_and_argument_errors_need_no_gpu() {
-    let ba = || Command::new(env!("CARGO_BIN_EXE_ba"));
+    let ba = || Command::new(ba_bin());
     let out = ba().args(["fluid", "presets"]).output().unwrap();
     assert!(out.status.success(), "{out:?}");
     let presets: Value = serde_json::from_slice(&out.stdout).unwrap();
@@ -134,7 +134,7 @@ fn rain_presets_and_argument_errors_need_no_gpu() {
 #[ignore = "real GPU precipitation field"]
 fn rain_cache_uses_absolute_frames_and_resolved_overrides() {
     let dir = tempfile::tempdir().unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_ba"))
+    let out = Command::new(ba_bin())
         .args([
             "fluid",
             "solve",
@@ -301,4 +301,13 @@ fn named_recipe_overrides_are_frozen_for_import() {
     expected.optics.roughness = 0.031;
     assert_eq!(seq.optics, Some(expected.optics));
     assert!(!seq.layers.contains_key(&Layer::Spray));
+}
+
+#[allow(dead_code)]
+fn ba_bin() -> std::path::PathBuf {
+    std::env::var_os("BAKU_TEST_BA_BIN")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("BAKU_BIN").filter(|v| !v.is_empty()))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_BIN_EXE_ba")))
 }

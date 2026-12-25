@@ -1,0 +1,377 @@
+namespace ba_cli
+
+fn bytes_eq(a: Vec<u8>, b: Vec<u8>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+fn bytes_contains_str(hay: Vec<u8>, needle: str) -> bool {
+    let nb = std.bytes.of_str(needle)
+    if nb.len() == 0 {
+        return true
+    }
+    if hay.len() < nb.len() {
+        return false
+    }
+    let limit = hay.len() - nb.len()
+    let i: u64 = 0
+    while i <= limit {
+        let ok = true
+        let j: u64 = 0
+        while j < nb.len() {
+            if hay[i + j] != nb[j] {
+                ok = false
+                break
+            }
+            j = j + 1
+        }
+        if ok {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+test "prepare_user_source keeps exact line numbers across use baku, bare, and custom namespace" {
+    let s1 = "use baku\npub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {\n    s.lint()?\n}\n"
+    let p1 = prepare_user_source(s1)
+    assert p1.ns == "ba_script"
+    assert p1.source.lines().len() == s1.lines().len()
+    assert p1.source.contains("namespace ba_script // use baku")
+
+    let s2 = "// header comment\npub fn run(s: baku.Scene) {\n}\n"
+    let p2 = prepare_user_source(s2)
+    assert p2.ns == "ba_script"
+    assert p2.source.lines().len() == s2.lines().len()
+    assert p2.source.contains("namespace ba_script; pub fn run(s: baku.Scene) {")
+
+    let s3 = "namespace custom_shot\nuse baku\npub fn run(s: baku.Scene) {\n}\n"
+    let p3 = prepare_user_source(s3)
+    assert p3.ns == "custom_shot"
+    assert p3.source.lines().len() == s3.lines().len()
+    assert p3.source.contains("// use baku")
+}
+
+test "prepare_user_source_with_exts and prepare_module_source strip ext uses and local mods" {
+    let exts = Vec.new<str>()
+    exts.push("my_ext")
+    let src = "use baku\nuse my_ext;\nmod helpers\npub fn run(s: baku.Scene) {}\n"
+    let p = prepare_user_source_with_exts(src, exts)
+    assert p.ns == "ba_script"
+    let mods = Vec.new<str>()
+    mods.push("helpers")
+    let out = prepare_module_source(p.source, p.ns, exts, mods)
+    assert out.lines().len() == src.lines().len()
+    assert out.contains("// use my_ext;")
+    assert out.contains("// mod helpers")
+}
+
+test "generate_direct_entry and manifests have zero hotload or BaHostApi and export abi_tag" {
+    let tag_max: u64 = 18446744073709551615u64
+    let entry = generate_direct_entry("custom_shot", tag_max)
+    assert entry.contains("namespace custom_shot")
+    assert entry.contains("@export(\"ba_blood_direct_abi_tag\")")
+    assert entry.contains("pub fn ba_blood_direct_abi_tag() -> u64")
+    assert entry.contains("18446744073709551615u64")
+    assert entry.contains("@export(\"ba_blood_entry_direct\")")
+    assert entry.contains("pub fn ba_blood_entry_direct(scene: u64) -> i32")
+    assert entry.contains("provide { baku.Baku, baku.BakuExt, std.sys.Host }")
+    assert !entry.contains("hotload")
+    assert !entry.contains("Hotload")
+    assert !entry.contains("BaHostApi")
+    assert !entry.contains("api: u64")
+
+    let tag_dead: u64 = 0xdeadbeefcafebabeu64
+    let entry2 = generate_direct_entry("ba_script", tag_dead)
+    assert entry2.contains("16045690984503098046u64")
+
+    let baku_pkg = direct_baku_package_manifest()
+    assert baku_pkg.contains("libs: [\"ba_ffi\"]")
+    assert !baku_pkg.contains("c_sources")
+    assert !baku_pkg.contains("hotload")
+    assert !baku_pkg.contains("include_dirs")
+    assert !baku_pkg.contains("ba_hotload_")
+
+    let script_pkg = direct_script_package_manifest(Vec.new<ExtPkg>())
+    assert script_pkg.contains("\"ba_blood_entry_direct\"")
+    assert script_pkg.contains("\"ba_blood_direct_abi_tag\"")
+    assert !script_pkg.contains("\"ba_blood_entry\"")
+}
+
+test "parse_run_opts parses --arg, --set, -- key=val, -- --flag, and render flags" {
+    let args = Vec.new<str>()
+    args.push("scene.blood")
+    args.push("--render")
+    args.push("hero.png")
+    args.push("--size")
+    args.push("640x480")
+    args.push("--samples")
+    args.push("16")
+    args.push("--device")
+    args.push("optix")
+    args.push("--at")
+    args.push("f12")
+    args.push("--no-denoise")
+    args.push("--arg")
+    args.push("seed=42")
+    args.push("--set")
+    args.push("mode=draft")
+    args.push("--")
+    args.push("color=red")
+    args.push("--flag")
+    args.push("--count")
+    args.push("7")
+    args.push("--name=hero")
+
+    let opts = parse_run_opts(args)?
+    assert !opts.help
+    assert opts.script == "scene.blood"
+    assert opts.device == "OPTIX"
+    assert !opts.denoise
+    assert opts.at_frame is .Some(12)
+    assert opts.spp is .Some(16)
+    let .Some(sz) = opts.size else { assert false; return }
+    assert sz.0 == 640 && sz.1 == 480
+
+    assert opts.script_args.len() == 6
+    assert opts.script_args[0].key == "seed" && opts.script_args[0].val == "42"
+    assert opts.script_args[1].key == "mode" && opts.script_args[1].val == "draft"
+    assert opts.script_args[2].key == "color" && opts.script_args[2].val == "red"
+    assert opts.script_args[3].key == "flag" && opts.script_args[3].val == "true"
+    assert opts.script_args[4].key == "count" && opts.script_args[4].val == "7"
+    assert opts.script_args[5].key == "name" && opts.script_args[5].val == "hero"
+}
+
+test "direct artifact hash input uses distinct domain tag and excludes CLI script args" {
+    let a1 = Vec.new<str>()
+    a1.push("scene.blood")
+    a1.push("--arg")
+    a1.push("seed=1")
+    a1.push("--")
+    a1.push("color=crimson")
+    a1.push("--turbo")
+    let o1 = parse_run_opts(a1)?
+
+    let a2 = Vec.new<str>()
+    a2.push("scene.blood")
+    a2.push("--arg")
+    a2.push("seed=999")
+    a2.push("--")
+    a2.push("color=azure")
+    let o2 = parse_run_opts(a2)?
+
+    assert o1.script_args.len() == 3
+    assert o2.script_args.len() == 2
+
+    let src = "use baku\npub fn run(s: baku.Scene) { let _ = s }\n"
+    let p = prepare_user_source(src)
+    let abi_tag: u64 = 0xdeadbeefcafebabeu64
+    let entry = generate_direct_entry(p.ns, abi_tag)
+    let mods = Vec.new<LocalModule>()
+
+    let h1 = build_direct_artifact_hash_input(
+        "linux-x86_64",
+        "sdkhex",
+        "100|200",
+        "300|400",
+        abi_tag,
+        p.source,
+        entry,
+        mods,
+    )
+    let h2 = build_direct_artifact_hash_input(
+        "linux-x86_64",
+        "sdkhex",
+        "100|200",
+        "300|400",
+        abi_tag,
+        p.source,
+        entry,
+        mods,
+    )
+    assert bytes_eq(h1, h2)
+    assert bytes_contains_str(h1, "baku-blood-direct-artifact/v1")
+    assert !bytes_contains_str(h1, "baku-blood-artifact/v1")
+    assert !bytes_contains_str(h1, "crimson")
+    assert !bytes_contains_str(h1, "azure")
+    assert !bytes_contains_str(h1, "turbo")
+    assert !bytes_contains_str(h1, "seed=1")
+
+    // Changing libba_ffi stamp, abi_tag, or a local module MUST change the hash input.
+    let h3 = build_direct_artifact_hash_input(
+        "linux-x86_64",
+        "sdkhex",
+        "100|200",
+        "300|401",
+        abi_tag,
+        p.source,
+        entry,
+        mods,
+    )
+    assert !bytes_eq(h1, h3)
+
+    let h_abi = build_direct_artifact_hash_input(
+        "linux-x86_64",
+        "sdkhex",
+        "100|200",
+        "300|400",
+        abi_tag + 1,
+        p.source,
+        entry,
+        mods,
+    )
+    assert !bytes_eq(h1, h_abi)
+
+    let mods2 = Vec.new<LocalModule>()
+    mods2.push(LocalModule { rel: "helper.blood", content: "namespace ba_script\n" })
+    let h4 = build_direct_artifact_hash_input(
+        "linux-x86_64",
+        "sdkhex",
+        "100|200",
+        "300|400",
+        abi_tag,
+        p.source,
+        entry,
+        mods2,
+    )
+    assert !bytes_eq(h1, h4)
+}
+
+test "clean_diagnostics and format_ms_from_ns" {
+    let raw = "  /tmp/rt/blood-cache/ws-direct/ba_script/user_script.blood:3:5: namespace ba_script; boom  "
+    let cleaned = clean_diagnostics(raw, "/tmp/rt/blood-cache/ws-direct", "shot.blood")
+    assert cleaned == "shot.blood:3:5: boom"
+    assert format_ms_from_ns(0) == "0.00"
+    assert format_ms_from_ns(120000) == "0.12"
+    assert format_ms_from_ns(123456789) == "123.46"
+    assert dll_ext_for_os_arch("macos-aarch64") == "dylib"
+    assert dll_ext_for_os_arch("linux-x86_64") == "so"
+
+    let os_items = Vec.new<str>()
+    os_items.push("macos")
+    os_items.push("aarch64")
+    os_items.push("dylib")
+    os_items.push("")
+    assert decode_os_arch_bsl(ba_bridge.encode_bsl(os_items)) == "macos-aarch64"
+    assert decode_os_arch_bsl(Vec.new<u8>()) == "linux-unknown"
+}
+
+test "sdk_cache_key changes when domain, os_arch, lib, abi_tag, or manifests change" {
+    let empty = Vec.new<ExtPkg>()
+    let baku_m = direct_baku_package_manifest()
+    let ws_m = direct_workspace_manifest(empty)
+    let sc_m = direct_script_package_manifest(empty)
+    let tag: u64 = 18446744073709551615u64
+
+    let base = build_sdk_cache_key_input(DIRECT_SDK_DOMAIN, "linux-x86_64", "/opt/libba_ffi.so", "10|20", tag, baku_m, ws_m, sc_m)
+    let d_dom = build_sdk_cache_key_input("baku-blood-direct-sdk/v2", "linux-x86_64", "/opt/libba_ffi.so", "10|20", tag, baku_m, ws_m, sc_m)
+    let d_os = build_sdk_cache_key_input(DIRECT_SDK_DOMAIN, "macos-aarch64", "/opt/libba_ffi.so", "10|20", tag, baku_m, ws_m, sc_m)
+    let d_path = build_sdk_cache_key_input(DIRECT_SDK_DOMAIN, "linux-x86_64", "/alt/libba_ffi.so", "10|20", tag, baku_m, ws_m, sc_m)
+    let d_stamp = build_sdk_cache_key_input(DIRECT_SDK_DOMAIN, "linux-x86_64", "/opt/libba_ffi.so", "10|21", tag, baku_m, ws_m, sc_m)
+    let d_abi = build_sdk_cache_key_input(DIRECT_SDK_DOMAIN, "linux-x86_64", "/opt/libba_ffi.so", "10|20", tag - 1, baku_m, ws_m, sc_m)
+    let d_baku = build_sdk_cache_key_input(DIRECT_SDK_DOMAIN, "linux-x86_64", "/opt/libba_ffi.so", "10|20", tag, "${baku_m}//x", ws_m, sc_m)
+    let d_ws = build_sdk_cache_key_input(DIRECT_SDK_DOMAIN, "linux-x86_64", "/opt/libba_ffi.so", "10|20", tag, baku_m, "${ws_m}//x", sc_m)
+    let d_sc = build_sdk_cache_key_input(DIRECT_SDK_DOMAIN, "linux-x86_64", "/opt/libba_ffi.so", "10|20", tag, baku_m, ws_m, "${sc_m}//x")
+
+    assert !bytes_eq(base, d_dom)
+    assert !bytes_eq(base, d_os)
+    assert !bytes_eq(base, d_path)
+    assert !bytes_eq(base, d_stamp)
+    assert !bytes_eq(base, d_abi)
+    assert !bytes_eq(base, d_baku)
+    assert !bytes_eq(base, d_ws)
+    assert !bytes_eq(base, d_sc)
+}
+
+test "hash_blood_pkg_dir hashes full relative paths so sub/a.blood differs from other/a.blood" {
+    let b1 = std.bytes.Bytes.new()
+    let b2 = std.bytes.Bytes.new()
+    let content = std.bytes.of_str("namespace ext\n")
+    push_pkg_file_hash_entry(mut b1, join_pkg_rel("sub", "a.blood"), content)
+    push_pkg_file_hash_entry(mut b2, join_pkg_rel("other", "a.blood"), content)
+    let v1 = std.bytes.Bytes.into_vec(move b1)
+    let v2 = std.bytes.Bytes.into_vec(move b2)
+    assert !bytes_eq(v1, v2)
+    assert bytes_contains_str(v1, "sub/a.blood")
+    assert bytes_contains_str(v2, "other/a.blood")
+
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("ba-pkg-hash-")?
+        let td_path = td.path()
+        let root1 = std.path.join(td_path, "p1")
+        let root2 = std.path.join(td_path, "p2")
+        let setup_ok: bool = try {
+            std.sys.Fs.make_dir_all(std.path.join(root1, "sub"))?
+            std.sys.Fs.make_dir_all(std.path.join(root2, "other"))?
+            std.sys.Fs.write(std.path.join(root1, "sub/a.blood"), std.bytes.of_str("namespace ext\n"))?
+            std.sys.Fs.write(std.path.join(root2, "other/a.blood"), std.bytes.of_str("namespace ext\n"))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        let h1 = std.bytes.Bytes.new()
+        let h2 = std.bytes.Bytes.new()
+        hash_blood_pkg_dir(root1, "", mut h1)
+        hash_blood_pkg_dir(root2, "", mut h2)
+        let hv1 = std.bytes.Bytes.into_vec(move h1)
+        let hv2 = std.bytes.Bytes.into_vec(move h2)
+        std.r#test.TempDir.close(move td)?
+        assert setup_ok
+        assert !bytes_eq(hv1, hv2)
+        assert bytes_contains_str(hv1, "sub/a.blood")
+        assert bytes_contains_str(hv2, "other/a.blood")
+    }
+}
+
+test "parse_run_opts handles --denoise and --include-qa/--include_qa boolean forms" {
+    let a1 = Vec.new<str>()
+    a1.push("scene.blood")
+    a1.push("--denoise")
+    a1.push("false")
+    a1.push("--include_qa")
+    a1.push("false")
+    let o1 = parse_run_opts(a1)?
+    assert !o1.denoise
+    assert !o1.qa
+
+    let a2 = Vec.new<str>()
+    a2.push("scene.blood")
+    a2.push("--denoise=false")
+    a2.push("--include-qa=false")
+    let o2 = parse_run_opts(a2)?
+    assert !o2.denoise
+    assert !o2.qa
+
+    let a3 = Vec.new<str>()
+    a3.push("scene.blood")
+    a3.push("--no-denoise")
+    a3.push("--denoise")
+    a3.push("true")
+    a3.push("--no-qa")
+    a3.push("--include-qa")
+    a3.push("true")
+    let o3 = parse_run_opts(a3)?
+    assert o3.denoise
+    assert o3.qa
+
+    let a4 = Vec.new<str>()
+    a4.push("--denoise")
+    a4.push("scene.blood")
+    a4.push("--no-denoise")
+    a4.push("--denoise=true")
+    a4.push("--include_qa=true")
+    let o4 = parse_run_opts(a4)?
+    assert o4.script == "scene.blood"
+    assert o4.denoise
+    assert o4.qa
+}

@@ -4,7 +4,62 @@
 #![cfg(unix)]
 
 use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+
+fn ba_bin() -> PathBuf {
+    std::env::var_os("BAKU_TEST_BA_BIN")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("BAKU_BIN").filter(|v| !v.is_empty()))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_ba")))
+}
+
+fn copy_sibling_blood_runtime(src_bin: &Path, dst_bin: &Path) {
+    let Ok(src_real) = std::fs::canonicalize(src_bin) else {
+        return;
+    };
+    let (Some(src_prefix), Some(dst_dir)) =
+        (src_real.parent().and_then(Path::parent), dst_bin.parent())
+    else {
+        return;
+    };
+    let src_lib_dir = src_prefix.join("lib");
+    let mut copied_any = false;
+    for name in ["libba_ffi.so", "libba_ffi.dylib"] {
+        let src_lib = src_lib_dir.join(name);
+        if !src_lib.is_file() {
+            continue;
+        }
+        copied_any = true;
+        if let Some(dst_prefix) = dst_dir.parent() {
+            let dst_lib_dir = dst_prefix.join("lib");
+            std::fs::create_dir_all(&dst_lib_dir).unwrap();
+            let dst_lib = dst_lib_dir.join(name);
+            if !dst_lib.exists() {
+                std::fs::hard_link(&src_lib, &dst_lib)
+                    .or_else(|_| std::fs::copy(&src_lib, &dst_lib).map(|_| ()))
+                    .unwrap();
+            }
+        }
+        let beside_lib = dst_dir.join("lib");
+        if !beside_lib.exists() && beside_lib.symlink_metadata().is_err() {
+            let _ = std::os::unix::fs::symlink("../lib", &beside_lib);
+        }
+    }
+    if copied_any {
+        let src_bindings = src_prefix.join("bindings/blood");
+        if src_bindings.is_dir()
+            && let Some(dst_prefix) = dst_dir.parent()
+        {
+            let dst_bindings = dst_prefix.join("bindings/blood");
+            if !dst_bindings.exists() && dst_bindings.symlink_metadata().is_err() {
+                std::fs::create_dir_all(dst_prefix.join("bindings")).unwrap();
+                let _ = std::os::unix::fs::symlink(&src_bindings, &dst_bindings);
+            }
+        }
+    }
+}
 
 #[test]
 fn ba_through_a_symlink_starts_the_daemon_beside_the_binary() {
@@ -13,7 +68,10 @@ fn ba_through_a_symlink_starts_the_daemon_beside_the_binary() {
     let (install, links) = (root.join("install/bin"), root.join("links"));
     std::fs::create_dir_all(&install).unwrap();
     std::fs::create_dir_all(&links).unwrap();
-    std::fs::copy(env!("CARGO_BIN_EXE_ba"), install.join("ba")).unwrap();
+    let src_ba = ba_bin();
+    let dst_ba = install.join("ba");
+    std::fs::copy(&src_ba, &dst_ba).unwrap();
+    copy_sibling_blood_runtime(&src_ba, &dst_ba);
     // A daemon that only says it was started, beside the binary; none beside the link or on PATH.
     let daemon = install.join("ba-daemon");
     std::fs::write(

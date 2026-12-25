@@ -581,7 +581,7 @@ fn rig_lint_flags_are_opt_in_and_typed() {
         rejected(run("scene.lint", &[&format!("--{key}"), value]), Some(key));
     }
     let config = tempfile::tempdir().unwrap();
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_ba"))
+    let out = std::process::Command::new(ba_bin())
         .env("BAKU_CONFIG", config.path().join("config.json"))
         .args(["describe", "scene.lint", "--json"])
         .output()
@@ -630,4 +630,13 @@ fn mesh_evaluate_flags_are_typed() {
         ),
         Some("--solver"),
     );
+}
+
+#[allow(dead_code)]
+fn ba_bin() -> std::path::PathBuf {
+    std::env::var_os("BAKU_TEST_BA_BIN")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("BAKU_BIN").filter(|v| !v.is_empty()))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_BIN_EXE_ba")))
 }

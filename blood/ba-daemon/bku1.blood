@@ -1,0 +1,302 @@
+namespace ba_daemon
+
+// Pure-Blood baku.bin-rpc/1 (BKU1) connection handler.
+//
+// Matches crates/ba-daemon/src/server.rs::{binary_session, serve_bin_rpc}:
+//   1. 12-byte envelope + body read (EOF -> 0x80 id=0 "failed to fill whole buffer")
+//   2. Pre-auth validation (header, FLAG_TOKEN/FLAG_PEER prefix, opcode, 0x1b empty
+//      body, and PROTO_BKU1_VALIDATE) -> byte-for-byte 0x80 id=0 BEFORE auth (P-BH-13)
+//   3. Constant-time token auth via Os.ct_eq (incl. explicit --token "") and
+//      rejection of FLAG_PEER -> 0x80 id=req.id "AUTH_ERROR" (P-BH-11)
+//   4. 0x1b HostCaps answered directly on the connection thread via RT_DIRECT_ABI_INFO
+//      with zero actor hop and zero ctx_mark_work (P-BH-6, P-BH-8)
+//   5. Session-id check -> 0x80 id=req.id "invalid input parameter"
+//   6. Observe -> observe_serve_bku1; BinRpc/SessionRpc -> MSG_BIN_RPC on actor_chan
+//      with streaming 0x81 heartbeats every KEEPALIVE_INTERVAL (200 ms) and
+//      disconnect cancellation via ctx_client_gone (P-BH-5).
+
+pub fn bku1_serve_conn(
+    ctx: DaemonCtx,
+    fd: i32,
+    meta: DaemonMeta,
+) needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
+    let hdr_raw = match proto_read_exact(ctx, fd, BKU1_ENVELOPE_LEN) {
+        .Ok { data } => move data,
+        .Eof | .Truncated { .. } => {
+            let _ = proto_write_all(fd, encode_bku1_error(0u32, BKU1_ERR_UNEXPECTED_EOF))
+            return
+        },
+        .Err => return,
+    }
+
+    let .Ok(hdr) = try decode_bku1_header(hdr_raw) else {
+        let _ = proto_write_all(fd, encode_bku1_error(0u32, BKU1_ERR_INVALID_FRAME))
+        return
+    }
+
+    let body = if hdr.body_bytes == 0u32 {
+        Vec.new<u8>()
+    } else {
+        match proto_read_exact(ctx, fd, hdr.body_bytes.to_u64()) {
+            .Ok { data } => move data,
+            .Eof | .Truncated { .. } => {
+                let _ = proto_write_all(fd, encode_bku1_error(0u32, BKU1_ERR_UNEXPECTED_EOF))
+                return
+            },
+            .Err => return,
+        }
+    }
+
+    // Step 2a: pure-Blood pre-auth prefix/opcode/0x1b-empty check (id = 0).
+    let is_host_caps = false
+    let prefix = match precheck_bku1_body(hdr, body) {
+        .Reject { frame } => {
+            let _ = proto_write_all(fd, frame)
+            return
+        },
+        .HostCaps { prefix } => {
+            is_host_caps = true
+            move prefix
+        },
+        .NeedValidate { prefix } => move prefix,
+    }
+
+    let payload = slice_to_vec(body[prefix.payload_offset..body.len()])
+
+    // Step 2b: full body validation via PROTO_BKU1_VALIDATE BEFORE auth (P-BH-13).
+    let packed_call = bku1_pack_op_id_body(hdr.op, hdr.id, payload)
+    if !is_host_caps {
+        let vrc = ba_bridge.Bridge.eng_proto(ba_bridge.PROTO_BKU1_VALIDATE, packed_call)
+        if vrc != 0 {
+            let err_frame = ba_bridge.take_out_bytes()
+            if vrc == 1 && !err_frame.is_empty() {
+                let _ = proto_write_all(fd, err_frame)
+            } else {
+                let _ = proto_write_all(fd, encode_bku1_error(0u32, BKU1_ERR_INVALID_FRAME))
+            }
+            return
+        }
+    }
+
+    // Step 3: constant-time auth via Os.ct_eq (rejects FLAG_PEER; respects --token "").
+    if !check_bku1_auth_os(meta.has_token, meta.token, prefix) {
+        let _ = proto_write_all(fd, encode_bku1_error(hdr.id, BKU1_ERR_AUTH))
+        return
+    }
+
+    // Step 4: 0x1b HostCaps -> 0x9b directly on connection thread (no actor, no mark_work).
+    if is_host_caps {
+        bku1_reply_host_caps(fd, hdr.id)
+        return
+    }
+
+    // Step 5: decode call route and check session id.
+    let drc = ba_bridge.Bridge.eng_proto(ba_bridge.PROTO_BKU1_DECODE_CALL, packed_call)
+    if drc != 0 {
+        let err_frame = ba_bridge.take_out_bytes()
+        if drc == 1 && !err_frame.is_empty() {
+            let _ = proto_write_all(fd, err_frame)
+        } else {
+            let _ = proto_write_all(fd, encode_bku1_error(0u32, BKU1_ERR_INVALID_FRAME))
+        }
+        return
+    }
+    let dec = ba_bridge.take_out_bytes()
+    let r = BinReader.new(dec)
+    let .Some(route) = r.read_u8() else {
+        let _ = proto_write_all(fd, encode_bku1_error(hdr.id, BKU1_ERR_SESSION_DEFAULT))
+        return
+    }
+    let .Some(is_render) = r.read_bool() else {
+        let _ = proto_write_all(fd, encode_bku1_error(hdr.id, BKU1_ERR_SESSION_DEFAULT))
+        return
+    }
+    let .Some(has_session) = r.read_bool() else {
+        let _ = proto_write_all(fd, encode_bku1_error(hdr.id, BKU1_ERR_SESSION_DEFAULT))
+        return
+    }
+    let .Some(req_session) = r.read_lp_str() else {
+        let _ = proto_write_all(fd, encode_bku1_error(hdr.id, BKU1_ERR_SESSION_DEFAULT))
+        return
+    }
+    let .Some(observe_kind) = r.read_u8() else {
+        let _ = proto_write_all(fd, encode_bku1_error(hdr.id, BKU1_ERR_SESSION_DEFAULT))
+        return
+    }
+    let .Some(observe_args) = r.read_lp() else {
+        let _ = proto_write_all(fd, encode_bku1_error(hdr.id, BKU1_ERR_SESSION_DEFAULT))
+        return
+    }
+
+    if has_session && !meta.session_id.is_empty() && req_session != meta.session_id {
+        let _ = proto_write_all(fd, encode_bku1_error(hdr.id, BKU1_ERR_INVALID_INPUT))
+        return
+    }
+
+    // Step 6: route (0=BinRpc, 1=SessionRpc, 2=Observe, 3=HostCaps).
+    if route == 3u8 {
+        bku1_reply_host_caps(fd, hdr.id)
+        return
+    }
+    if route == 2u8 {
+        observe_serve_bku1(ctx, fd, hdr.id, observe_kind, observe_args, meta.runtime_root)
+        return
+    }
+    bku1_serve_actor_rpc(ctx, fd, hdr.id, is_render, packed_call)
+}
+
+priv fn bku1_pack_op_id_body(op: u8, id: u32, body: [u8]) -> Vec<u8> {
+    let w = BinWriter.with_capacity(5u64 + body.len())
+    w.write_u8(op)
+    w.write_u32(id)
+    w.write_bytes(body)
+    BinWriter.into_vec(move w)
+}
+
+priv fn bku1_reply_host_caps(fd: i32, id: u32) needs { Os, ba_bridge.Bridge } {
+    let rc = ba_bridge.rt_call_empty(ba_bridge.RT_DIRECT_ABI_INFO)
+    if rc != 0 {
+        let err = ba_bridge.take_err_str()
+        let msg = if err.is_empty() { BKU1_ERR_SESSION_DEFAULT } else { err }
+        let _ = proto_write_all(fd, encode_bku1_error(id, msg))
+        return
+    }
+    let info = ba_bridge.take_out_bytes()
+    let _ = proto_write_all(fd, encode_host_caps_reply(id, info))
+}
+
+priv fn bku1_make_heartbeat(id: u32) -> Vec<u8> needs { ba_bridge.Bridge } {
+    let arg = ba_bridge.u32_le_bytes(id)
+    if ba_bridge.Bridge.eng_proto(ba_bridge.PROTO_BKU1_ENCODE_HB, arg) == 0 {
+        let out = ba_bridge.take_out_bytes()
+        if !out.is_empty() {
+            return out
+        }
+    }
+    encode_bku1_heartbeat(id)
+}
+
+priv fn bku1_serve_actor_rpc(
+    ctx: DaemonCtx,
+    fd: i32,
+    id: u32,
+    is_render: bool,
+    packed_call: [u8],
+) needs { Os, ba_bridge.Bridge } {
+    let entered = false
+    if is_render {
+        if !ctx_in_flight_enter(ctx) {
+            let frame = encode_bku1_error_full(
+                id,
+                "SESSION_STOPPING",
+                "Session is stopping or parking",
+                "",
+            )
+            let _ = proto_write_all(fd, frame)
+            return
+        }
+        entered = true
+    }
+
+    let reply_chan = Os.chan_new()
+    let cancel_h = Os.atomic32_new(0u32)
+    if reply_chan == 0u64 || cancel_h == 0u64 {
+        if reply_chan != 0u64 {
+            Os.chan_release(reply_chan)
+        }
+        if cancel_h != 0u64 {
+            Os.atomic32_release(cancel_h)
+        }
+        if entered {
+            proto_in_flight_leave_wake(ctx)
+        }
+        let _ = proto_write_all(fd, encode_bku1_error(id, BKU1_ERR_SESSION_DEFAULT))
+        return
+    }
+
+    Os.mutex_lock(ctx.job_gate_mtx)
+    if ctx_is_stopping(ctx) || ctx_is_parking(ctx) {
+        Os.mutex_unlock(ctx.job_gate_mtx)
+        Os.chan_release(reply_chan)
+        Os.atomic32_release(cancel_h)
+        if entered {
+            proto_in_flight_leave_wake(ctx)
+        }
+        let frame = encode_bku1_error_full(
+            id,
+            "SESSION_STOPPING",
+            "Session is stopping or parking",
+            "",
+        )
+        let _ = proto_write_all(fd, frame)
+        return
+    }
+    if is_render {
+        let _ = ctx_claim(ctx, "render.binary")
+    }
+    // Retain one ref each for the actor thread.
+    Os.chan_retain(reply_chan)
+    Os.atomic32_retain(cancel_h)
+    let send_rc = Os.chan_send(ctx.actor_chan, MSG_BIN_RPC, reply_chan, cancel_h, packed_call)
+    Os.mutex_unlock(ctx.job_gate_mtx)
+
+    if send_rc != 0 {
+        // Release actor's retained refs and our own.
+        Os.chan_release(reply_chan)
+        Os.atomic32_release(cancel_h)
+        Os.chan_release(reply_chan)
+        Os.atomic32_release(cancel_h)
+        if entered {
+            proto_in_flight_leave_wake(ctx)
+        }
+        let _ = proto_write_all(fd, encode_bku1_error(id, "broken pipe"))
+        return
+    }
+
+    let last_ns = Os.monotonic_ns()
+    loop {
+        match os_chan_recv_timeout(reply_chan, 100i64) {
+            .Msg { tag, data, .. } => {
+                if tag == 0u32 && !data.is_empty() {
+                    let _ = proto_write_all(fd, data)
+                } else {
+                    let msg = try {
+                        std.text.from_utf8(data)?
+                    } catch {
+                        std.Malformed { .. } => BKU1_ERR_SESSION_DEFAULT,
+                    }
+                    let text = if msg.is_empty() { "Session is stopping or parking" } else { msg }
+                    let _ = proto_write_all(fd, encode_bku1_error(id, text))
+                }
+                break
+            },
+            .Empty => {
+                if Os.peer_closed(fd) != 0 {
+                    ctx_client_gone(ctx, cancel_h)
+                    break
+                }
+                let now = Os.monotonic_ns()
+                let elapsed = if now <= last_ns { 0u64 } else { now - last_ns }
+                if elapsed >= KEEPALIVE_INTERVAL_NS {
+                    let hb = bku1_make_heartbeat(id)
+                    if !proto_write_all(fd, hb) {
+                        ctx_client_gone(ctx, cancel_h)
+                        break
+                    }
+                    last_ns = Os.monotonic_ns()
+                }
+            },
+            .Closed | .Err => {
+                let _ = proto_write_all(fd, encode_bku1_error(id, "broken pipe"))
+                break
+            },
+        }
+    }
+
+    Os.chan_close(reply_chan)
+    Os.chan_release(reply_chan)
+    Os.atomic32_release(cancel_h)
+    if entered {
+        proto_in_flight_leave_wake(ctx)
+    }
+}

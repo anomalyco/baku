@@ -15,7 +15,22 @@ fn cli_name() -> &'static str {
     if cfg!(windows) { "ba.exe" } else { "ba" }
 }
 
+fn daemon_bin() -> PathBuf {
+    std::env::var_os("BAKU_TEST_DAEMON_BIN")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("BAKU_DAEMON_BIN").filter(|v| !v.is_empty()))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_ba-daemon")))
+}
+
 fn find_ba_cli(daemon_bin: &std::path::Path) -> Option<PathBuf> {
+    if let Some(bin) = std::env::var_os("BAKU_TEST_BA_BIN")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("BAKU_BIN").filter(|v| !v.is_empty()))
+        .map(PathBuf::from)
+    {
+        return bin.is_file().then_some(bin);
+    }
     if let Some(dir) = daemon_bin.parent() {
         let sibling = dir.join(cli_name());
         if sibling.is_file() {
@@ -49,7 +64,7 @@ struct DaemonGuard {
 
 impl DaemonGuard {
     fn start(tag: &str) -> Self {
-        let daemon_bin = PathBuf::from(env!("CARGO_BIN_EXE_ba-daemon"));
+        let daemon_bin = daemon_bin();
         let root = temp_root(tag);
         let rt_dir = root.join("baku");
         std::fs::create_dir_all(&rt_dir).expect("mkdir runtime dir");
@@ -165,7 +180,7 @@ impl Drop for DaemonGuard {
 
 #[test]
 fn fresh_connections_and_cli_process_ping_are_answered() {
-    let daemon_bin = PathBuf::from(env!("CARGO_BIN_EXE_ba-daemon"));
+    let daemon_bin = daemon_bin();
     let mut daemon = DaemonGuard::start("fresh");
     let rt_dir = daemon.runtime_dir();
     let sock_path = daemon.socket().to_path_buf();
@@ -323,7 +338,7 @@ fn ba_json(ba_bin: &Path, daemon: &DaemonGuard, args: &[&str]) -> (i32, Value) {
 
 #[test]
 fn cli_and_mcp_submit_background_jobs() {
-    let daemon_bin = PathBuf::from(env!("CARGO_BIN_EXE_ba-daemon"));
+    let daemon_bin = daemon_bin();
     let Some(ba_bin) = find_ba_cli(&daemon_bin) else {
         eprintln!("skipping: the ba binary is not built next to ba-daemon");
         return;
@@ -491,7 +506,7 @@ fn mcp_call(ba_bin: &Path, daemon: &DaemonGuard, tool: &str, arguments: &Value) 
 
 #[test]
 fn invalid_driver_repair_runs_from_cli_and_mcp() {
-    let daemon_bin = PathBuf::from(env!("CARGO_BIN_EXE_ba-daemon"));
+    let daemon_bin = daemon_bin();
     let Some(ba_bin) = find_ba_cli(&daemon_bin) else {
         eprintln!("skipping: the ba binary is not built next to ba-daemon");
         return;
@@ -606,7 +621,7 @@ fn exited(daemon: &DaemonGuard) -> bool {
 
 #[test]
 fn session_shutdown_returns_after_the_daemon_exited() {
-    let daemon_bin = PathBuf::from(env!("CARGO_BIN_EXE_ba-daemon"));
+    let daemon_bin = daemon_bin();
     let Some(ba_bin) = find_ba_cli(&daemon_bin) else {
         eprintln!("skipping: the ba binary is not built next to ba-daemon");
         return;
@@ -651,7 +666,7 @@ fn session_shutdown_returns_after_the_daemon_exited() {
 fn status_answers_under_200ms_while_foreground_command_occupies_actor() {
     let daemon = DaemonGuard::start("fgstatus");
     daemon.write_session_record();
-    let daemon_bin = PathBuf::from(env!("CARGO_BIN_EXE_ba-daemon"));
+    let daemon_bin = daemon_bin();
     let ba_bin = find_ba_cli(&daemon_bin);
     if let Some(ref bin) = ba_bin {
         // Warm dyld & cycles-worker-probe.json once before starting the foreground command.

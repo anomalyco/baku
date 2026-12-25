@@ -1,0 +1,870 @@
+namespace ba_cli
+
+// Pure-Blood typed, zero-JSON parser and validator for `ba edit`, with exact
+// parity with `crates/ba-cli/src/edit.rs`.
+//
+// `ba edit` (empty), `--help` / `-h` / `help`, `help export`, and
+// `export ... --help|-h` print the exact embedded help text directly in Blood.
+// All other valid invocations are validated here in pure Blood and then
+// executed via `cli_edit_exec` against `ba-edit` in `libba_ffi`.
+
+pub const EDIT_EXPORT_HELP: str = "ba edit export --project DIR --out DIR [--rev N] [--format take]\nba edit export --project reel --out check --audio-only [--stem ID | --stems ID,ID] [--rev N]\nAudio-only writes audio.json and aligned 48 kHz stereo PCM24 WAVs, no pictures.\nIncludes stem FX, fades, automation, pan and ducking (even from unselected keys), before mastering.\nInspect an exported stem with: ba edit inspect --project check --audio stem-0.wav\n\nDefault full take:\nWrite a new baku.take/1 directory with take.json and sources.json.\nIncludes full selected takes, graded ZIP HALF plates, joins, holds and source events.\nRender scene handles to the shared store first.\nStereo 48 kHz PCM24 stems include fades, automation and ducking before mastering.\nEach stem starts at record sample zero."
+
+pub const EDIT_USAGE: str = "Usage: ba edit <command> [flags]\n\nNative video assembly, labeled contact sheets, multi-stem audio mixing,\nBS.1770-4 mastering, and media/audio inspection (no external tools needed).\n\nCommands:\n  conform         Assemble image sequence + optional audio into a verified MP4\n    --project DIR --images \"frames/*.png\" [--hold N] [--fps 24] [--size 1280x720]\n    [--audio track.wav] [--fade-out-ms 25] [--lufs -16] [--true-peak -1.5]\n    [--out shot.mp4] [--rev N] [--gpu auto|true|false]\n  sheet           Build a review contact sheet (from project or image glob)\n    --project DIR [--images \"frames/*.png\"] [--cols 3] [--rows 3] [--labels]\n    [--out contact.png] [--rev N]\n  stem set        Add or update a 48 kHz audio stem (with fades and ducking)\n    --project DIR --id ID --role dialogue|music|sfx|ambience --source FILE\n    [--at SAMPLES] [--gain-db DB] [--fade-in-ms MS] [--fade-out-ms MS]\n    [--duck-by KEY_ID --duck-db DB] [--rev N] [--op-id KEY]\n  stem remove     Remove an audio stem\n    --project DIR --id ID [--rev N] [--op-id KEY]\n  master          Set BS.1770-4 integrated loudness and true-peak ceiling\n    --project DIR [--lufs -16] [--true-peak -1.5] [--rev N] [--op-id KEY]\n  overlay set     Add or update a picture overlay (title/end card, watermark)\n    --project DIR --id ID --path FILE --start FRAME --end FRAME\n    [--fade-in N] [--fade-out N] [--z N] [--rev N] [--op-id KEY]\n  overlay remove  Remove a picture overlay\n    --project DIR --id ID [--rev N] [--op-id KEY]\n  take pick       Select the active take for a shot\n    --project DIR --shot SHOT --take TAKE [--rev N] [--op-id KEY]\n  inspect         Inspect project, audio/video file levels, mix, or stem meters\n    --project DIR [--audio FILE] [--mix] [--meter] [--shot ID] [--range A:B]\n  init            Create a project: --project DIR [--fps 24 | --rate 24/1] [--size 1920x1080]\n  build           Rebuild verified master MP4 (reuses unchanged GOPs): --project DIR [--rev N] [--out FILE]\n  verify          Verify published master, audio and beats: --project DIR [--stems] [--rev N]\n  sync            Import rendered takes: --project DIR [--pick-latest]\n  resolve         Resolve a shot source: resolve SHOT [--source REL_BLEND]\n  export          Export open take or audio-only stems (see: ba edit help export)\n  summary | get | undo | redo | deltas | index | snapshot save|restore|diff\n\nExamples:\n  ba edit conform --project reel --images \"frames/*.png\" --fps 24 --size 1280x720 --audio mix.wav --fade-out-ms 25 --lufs -16 --out shot.mp4\n  ba edit sheet --project reel --images \"frames/*.png\" --cols 3 --rows 3 --labels --out contact.png\n  ba edit stem set --project reel --id vo --role dialogue --source voice.wav --at 24000\n  ba edit stem set --project reel --id bed --role music --source music.wav --at 0 --gain-db -3 --fade-in-ms 10 --fade-out-ms 12 --duck-by vo --duck-db -18\n  ba edit master --project reel --lufs -16 --true-peak -1.5\n  ba edit overlay set --project reel --id card --path card.png --start 240 --end 312 --fade-in 6 --fade-out 6 --z 10\n  ba edit take pick --project reel --shot impact --take hot\n  ba edit build --project reel --out shot.mp4\n  ba edit verify --project reel --stems\n  ba edit inspect --project reel --audio shot.mp4\n  ba edit inspect --project reel --mix --meter"
+
+/// Rational frame rate `num / den` (or `NUM<sep>NUM` pair).
+@derive(Copy, Eq)
+pub struct EditPair {
+    pub a: u64
+    pub b: u64
+}
+
+/// Standalone image-glob contact sheet (`ba edit sheet --images ...`).
+@derive(Eq)
+pub struct EditImageSheet {
+    pub project: Option<str>
+    pub images: str
+    pub cols: u64
+    pub rows: Option<u64>
+    pub labels: bool
+    pub out: str
+}
+
+/// Typed, zero-JSON mutation operation lowered to an atomic `apply`.
+@derive(Eq)
+pub enum EditOp {
+    StemSet {
+        id: str,
+        source: str,
+        role: Option<str>,
+        at: Option<i64>,
+        gain_db: Option<f64>,
+        fade_in_ms: Option<u64>,
+        fade_out_ms: Option<u64>,
+        duck_by: Option<str>,
+        duck_db: Option<f64>,
+    },
+    StemRemove {
+        id: str,
+    },
+    MasteringSet {
+        loudness_lufs: Option<f64>,
+        true_peak_dbtp: Option<f64>,
+    },
+    OverlaySet {
+        id: str,
+        path: str,
+        start: u64,
+        end: u64,
+        fade_in: Option<u64>,
+        fade_out: Option<u64>,
+        z: Option<i64>,
+    },
+    OverlayRemove {
+        id: str,
+    },
+    TakePick {
+        shot: str,
+        take: str,
+    },
+}
+
+/// Typed atomic `apply` wrapper for `stem`, `master`, `overlay`, and `take`.
+@derive(Eq)
+pub struct EditTypedApply {
+    pub project: Option<str>
+    pub rev: Option<u64>
+    pub op_id: Option<str>
+    pub op: EditOp
+}
+
+/// Validated `ba edit` request for non-mutation and general actions.
+@derive(Eq)
+pub struct EditRequest {
+    pub action: str
+    pub is_conform: bool
+    pub project: Option<str>
+    pub rev: Option<u64>
+    pub id: Option<str>
+    pub gpu: Option<bool>
+    pub out: Option<str>
+    pub copy_out: Option<str>
+    pub rate: Option<EditPair>
+    pub canvas: Option<EditPair>
+    pub range: Option<EditPair>
+    pub limit: Option<u64>
+    pub after: Option<u64>
+    pub step: Option<u64>
+    pub cursor: Option<str>
+    pub shot: Option<str>
+    pub sequence: Option<str>
+    pub scene: Option<str>
+    pub media: Option<str>
+    pub name: Option<str>
+    pub other: Option<str>
+    pub source: Option<str>
+    // conform fields
+    pub images: Option<str>
+    pub hold_frames: Option<u64>
+    pub audio: Option<str>
+    pub fade_out_ms: Option<u64>
+    pub loudness_lufs: Option<f64>
+    pub true_peak_dbtp: Option<f64>
+    // inspect/get switches
+    pub mix: bool
+    pub meter: bool
+    // verify switch
+    pub verify_stems: bool
+    // sync switch
+    pub pick_latest: bool
+    // export fields
+    pub audio_only: bool
+    pub export_stems: Option<Vec<str>>
+    // Opaque legacy compatibility flags forwarded untouched to libba_ffi
+    // (no JSON parsing or emission is performed in Blood).
+    pub legacy_ops: Option<str>
+    pub legacy_timeline: Option<str>
+    pub legacy_args: Option<str>
+}
+
+/// Top-level result of parsing `ba edit` tokens.
+@derive(Eq)
+pub enum ParsedEdit {
+    Help,
+    ExportHelp,
+    MixHelp,
+    HelpOp { op: str },
+    ImageSheet(EditImageSheet),
+    TypedOp(EditTypedApply),
+    Request(EditRequest),
+}
+
+priv struct EditParseError {
+    message: str
+}
+
+priv fn edit_bad<T>(message: str) -> T fails { EditParseError } {
+    fail EditParseError { message: message.clone() }
+}
+
+priv fn edit_ascii_lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c >= 65u8 && c <= 90u8 {
+            b.push_byte(c + 32u8)
+        } else {
+            b.push_byte(c)
+        }
+        i = i + 1
+    }
+    try { b.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn edit_has_help(tokens: Vec<str>) -> bool {
+    let i: u64 = 0
+    while i < tokens.len() {
+        let t = tokens[i]
+        if t == "-h" || t == "--help" {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+priv fn edit_split_once_byte(s: str, sep: u8) -> Option<(str, str)> {
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == sep {
+            let left: str = s[0..i].clone()
+            let right: str = s[i + 1..s.len()].clone()
+            return .Some((move left, move right))
+        }
+        i = i + 1
+    }
+    .None
+}
+
+priv fn edit_all_ascii_digits(s: str, start: u64) -> bool {
+    if start >= s.len() {
+        return false
+    }
+    let i = start
+    while i < s.len() {
+        let c = s.byte(i)
+        if c < 48u8 || c > 57u8 {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+/// Parse an unsigned 64-bit integer matching Rust `u64::from_str`.
+priv fn edit_parse_u64(value: str, flag: str) -> u64 fails { EditParseError } {
+    if value.is_empty() {
+        return edit_bad("--${flag} needs a number")?
+    }
+    let raw = if value.byte(0) == 43u8 {
+        value[1..value.len()].clone()
+    } else {
+        value.clone()
+    }
+    if !edit_all_ascii_digits(raw, 0) {
+        return edit_bad("--${flag} needs a number")?
+    }
+    try {
+        std.num.parse_u64(raw)?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => edit_bad("--${flag} needs a number")?
+    }
+}
+
+/// Parse a signed 64-bit integer matching Rust `i64::from_str`.
+priv fn edit_parse_i64(value: str, flag: str) -> i64 fails { EditParseError } {
+    if value.is_empty() {
+        return edit_bad("--${flag} needs an integer")?
+    }
+    let first = value.byte(0)
+    let raw = if first == 43u8 {
+        let rest: str = value[1..value.len()].clone()
+        if !edit_all_ascii_digits(rest, 0) {
+            return edit_bad("--${flag} needs an integer")?
+        }
+        rest
+    } else if first == 45u8 {
+        if !edit_all_ascii_digits(value, 1) {
+            return edit_bad("--${flag} needs an integer")?
+        }
+        value.clone()
+    } else {
+        if !edit_all_ascii_digits(value, 0) {
+            return edit_bad("--${flag} needs an integer")?
+        }
+        value.clone()
+    }
+    try {
+        std.num.parse_i64(raw)?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => edit_bad("--${flag} needs an integer")?
+    }
+}
+
+/// Parse a finite 64-bit float matching Rust `f64::from_str` + `is_finite()`.
+priv fn edit_parse_f64(value: str, flag: str) -> f64 fails { EditParseError } {
+    if value.is_empty() {
+        return edit_bad("--${flag} needs a number")?
+    }
+    let low = edit_ascii_lower(value)
+    if low == "nan" || low == "+nan" || low == "-nan"
+        || low == "inf" || low == "+inf" || low == "-inf"
+        || low == "infinity" || low == "+infinity" || low == "-infinity"
+    {
+        return edit_bad("--${flag} must be finite")?
+    }
+    let raw = if value.byte(0) == 43u8 {
+        if value.len() < 2 {
+            return edit_bad("--${flag} needs a number")?
+        }
+        let next = value.byte(1)
+        if next == 43u8 || next == 45u8 {
+            return edit_bad("--${flag} needs a number")?
+        }
+        value[1..value.len()].clone()
+    } else {
+        value.clone()
+    }
+    let v = try {
+        std.num.parse_f64(raw)?
+    } catch {
+        std.Malformed { .. } => edit_bad("--${flag} needs a number")?
+    }
+    if !std.f64.is_finite(v) {
+        return edit_bad("--${flag} must be finite")?
+    }
+    v
+}
+
+priv fn edit_parse_pair(value: str, sep: u8, sep_str: str, flag: str) -> EditPair fails { EditParseError } {
+    let .Some((a, b)) = edit_split_once_byte(value, sep) else {
+        return edit_bad("--${flag}: NUM${sep_str}NUM")?
+    }
+    let na = edit_parse_u64(a, flag)?
+    let nb = edit_parse_u64(b, flag)?
+    EditPair { a: na, b: nb }
+}
+
+/// Parse `--fps` as either `NUM/NUM` or a positive integer `NUM` (`NUM/1`).
+pub fn parse_edit_rate_or_fps(value: str, flag: str) -> Result<EditPair, str> {
+    try {
+        .Ok(edit_parse_rate_or_fps_inner(value, flag)?)
+    } catch {
+        EditParseError { message } => .Err(message)
+    }
+}
+
+priv fn edit_parse_rate_or_fps_inner(value: str, flag: str) -> EditPair fails { EditParseError } {
+    if value.contains("/") {
+        edit_parse_pair(value, 47u8, "/", flag)?
+    } else {
+        let fps = edit_parse_u64(value, flag)?
+        if fps == 0 {
+            return edit_bad("--${flag} must be positive")?
+        }
+        EditPair { a: fps, b: 1 }
+    }
+}
+
+priv fn edit_opt_u64(mut flags: Map<str, str>, name: str) -> Option<u64> fails { EditParseError } {
+    match flags.shift_remove(name) {
+        .Some(v) => .Some(edit_parse_u64(v, name)?)
+        .None => .None
+    }
+}
+
+priv fn edit_opt_i64(mut flags: Map<str, str>, name: str) -> Option<i64> fails { EditParseError } {
+    match flags.shift_remove(name) {
+        .Some(v) => .Some(edit_parse_i64(v, name)?)
+        .None => .None
+    }
+}
+
+priv fn edit_opt_f64(mut flags: Map<str, str>, name: str) -> Option<f64> fails { EditParseError } {
+    match flags.shift_remove(name) {
+        .Some(v) => .Some(edit_parse_f64(v, name)?)
+        .None => .None
+    }
+}
+
+priv fn edit_reject_unknown(flags: Map<str, str>) fails { EditParseError } {
+    if flags.len() > 0 {
+        let keys = flags.keys_view()
+        let name = keys[0]
+        fail EditParseError { message: "unknown flag '--${name}'" }
+    }
+}
+
+/// Exact mirror of `ba_edit::ACTIONS` in `crates/ba-edit/src/request.rs`.
+pub fn is_edit_action(a: str) -> bool {
+    a == "resolve"
+        || a == "sync"
+        || a == "help"
+        || a == "init"
+        || a == "summary"
+        || a == "project.open"
+        || a == "project.summary"
+        || a == "edit.get"
+        || a == "media.index"
+        || a == "get"
+        || a == "apply"
+        || a == "undo"
+        || a == "redo"
+        || a == "snapshot.save"
+        || a == "snapshot.restore"
+        || a == "snapshot.diff"
+        || a == "deltas"
+        || a == "build"
+        || a == "verify"
+        || a == "sheet"
+        || a == "index"
+}
+
+priv fn edit_is_typed_op(a: str) -> bool {
+    a == "stem.set"
+        || a == "stem.remove"
+        || a == "master"
+        || a == "mastering.set"
+        || a == "overlay.set"
+        || a == "overlay.remove"
+        || a == "take.pick"
+}
+
+priv fn edit_parse_typed_op(
+    op_name: str,
+    project: Option<str>,
+    mut flags: Map<str, str>,
+) -> ParsedEdit fails { EditParseError } {
+    let rev = edit_opt_u64(mut flags, "rev")?
+    let op_id = flags.shift_remove("op-id")
+    let op: EditOp = if op_name == "stem.set" {
+        let .Some(id) = flags.shift_remove("id") else {
+            return edit_bad("stem set requires --id")?
+        }
+        let .Some(source) = flags.shift_remove("source") else {
+            return edit_bad("stem set requires --source")?
+        }
+        let role = flags.shift_remove("role")
+        let at = edit_opt_i64(mut flags, "at")?
+        let gain_db = edit_opt_f64(mut flags, "gain-db")?
+        let fade_in_ms = edit_opt_u64(mut flags, "fade-in-ms")?
+        let fade_out_ms = edit_opt_u64(mut flags, "fade-out-ms")?
+        let duck_by_raw = flags.shift_remove("duck-by")
+        let duck_db_raw = flags.shift_remove("duck-db")
+        let duck_by: Option<str> = .None
+        let duck_db: Option<f64> = .None
+        if duck_by_raw.is_some() || duck_db_raw.is_some() {
+            let .Some(key) = duck_by_raw else {
+                return edit_bad("--duck-db requires --duck-by")?
+            }
+            duck_by = .Some(key)
+            if duck_db_raw is .Some(db_str) {
+                duck_db = .Some(edit_parse_f64(db_str, "duck-db")?)
+            }
+        }
+        .StemSet {
+            id,
+            source,
+            role,
+            at,
+            gain_db,
+            fade_in_ms,
+            fade_out_ms,
+            duck_by,
+            duck_db,
+        }
+    } else if op_name == "stem.remove" {
+        let .Some(id) = flags.shift_remove("id") else {
+            return edit_bad("stem remove requires --id")?
+        }
+        .StemRemove { id }
+    } else if op_name == "master" || op_name == "mastering.set" {
+        let loudness_lufs = edit_opt_f64(mut flags, "lufs")?
+        let true_peak_dbtp = edit_opt_f64(mut flags, "true-peak")?
+        if loudness_lufs.is_none() && true_peak_dbtp.is_none() {
+            return edit_bad("master requires --lufs and/or --true-peak")?
+        }
+        .MasteringSet { loudness_lufs, true_peak_dbtp }
+    } else if op_name == "overlay.set" {
+        let .Some(id) = flags.shift_remove("id") else {
+            return edit_bad("overlay set requires --id")?
+        }
+        let .Some(path) = flags.shift_remove("path") else {
+            return edit_bad("overlay set requires --path")?
+        }
+        let .Some(start_raw) = flags.shift_remove("start") else {
+            return edit_bad("overlay set requires --start")?
+        }
+        let start = edit_parse_u64(start_raw, "start")?
+        let .Some(end_raw) = flags.shift_remove("end") else {
+            return edit_bad("overlay set requires --end")?
+        }
+        let end = edit_parse_u64(end_raw, "end")?
+        let fade_in = edit_opt_u64(mut flags, "fade-in")?
+        let fade_out = edit_opt_u64(mut flags, "fade-out")?
+        let z = edit_opt_i64(mut flags, "z")?
+        .OverlaySet { id, path, start, end, fade_in, fade_out, z }
+    } else if op_name == "overlay.remove" {
+        let .Some(id) = flags.shift_remove("id") else {
+            return edit_bad("overlay remove requires --id")?
+        }
+        .OverlayRemove { id }
+    } else {
+        let .Some(shot) = flags.shift_remove("shot") else {
+            return edit_bad("take pick requires --shot")?
+        }
+        let .Some(take) = flags.shift_remove("take") else {
+            return edit_bad("take pick requires --take")?
+        }
+        .TakePick { shot, take }
+    }
+    edit_reject_unknown(flags)?
+    .TypedOp(EditTypedApply {
+        project: project.clone(),
+        rev,
+        op_id,
+        op: move op,
+    })
+}
+
+priv fn edit_parse_inner(tokens: Vec<str>) -> ParsedEdit fails { EditParseError } {
+    if tokens.len() == 2 && tokens[0] == "help" && tokens[1] == "mix" {
+        return .MixHelp
+    }
+    if (tokens.len() == 2 && tokens[0] == "help" && tokens[1] == "export")
+        || (!tokens.is_empty() && tokens[0] == "export" && edit_has_help(tokens))
+    {
+        return .ExportHelp
+    }
+    if edit_has_help(tokens) {
+        return .Help
+    }
+    if tokens.len() == 2 && tokens[0] == "help" {
+        return .HelpOp { op: tokens[1].clone() }
+    }
+
+    let first = if tokens.is_empty() { "" } else { tokens[0].clone() }
+    let i: u64 = 1
+    let raw_action = edit_ascii_lower(first)
+    if raw_action == "snapshot" || raw_action == "stem" || raw_action == "overlay" || raw_action == "take" {
+        let has_sub = tokens.len() > 1 && !tokens[1].starts_with("-")
+        if !has_sub {
+            if raw_action == "snapshot" {
+                return edit_bad("snapshot needs save, restore or diff")?
+            } else if raw_action == "stem" {
+                return edit_bad("stem needs set or remove")?
+            } else if raw_action == "overlay" {
+                return edit_bad("overlay needs set or remove")?
+            } else {
+                return edit_bad("take needs pick")?
+            }
+        }
+        let sub = edit_ascii_lower(tokens[1])
+        raw_action = "${raw_action}.${sub}"
+        i = i + 1
+    }
+
+    let is_conform = raw_action == "conform"
+    let has_typed_op = edit_is_typed_op(raw_action)
+    let action: str = if raw_action == "sync" || raw_action == "--sync" {
+        "sync"
+    } else if raw_action == "resolve" {
+        "resolve"
+    } else if raw_action == "" || raw_action == "help" || raw_action == "-h" || raw_action == "--help" {
+        return .Help
+    } else if raw_action == "show" || raw_action == "inspect" {
+        "get"
+    } else if raw_action == "conform" {
+        "build"
+    } else if raw_action == "export" {
+        "export"
+    } else if has_typed_op {
+        "apply"
+    } else if is_edit_action(raw_action) {
+        raw_action.clone()
+    } else {
+        return edit_bad("unknown edit action '${raw_action}'")?
+    }
+
+    let flags = Map.new<str, str>()
+    if action == "resolve" && i < tokens.len() && !tokens[i].starts_with("-") {
+        flags.insert("shot", tokens[i].clone())
+        i = i + 1
+    }
+    if action.starts_with("snapshot.") && i < tokens.len() && !tokens[i].starts_with("-") {
+        flags.insert("name", tokens[i].clone())
+        i = i + 1
+    }
+
+    while i < tokens.len() {
+        let token = tokens[i]
+        if !token.starts_with("--") {
+            return edit_bad("unexpected argument '${token}'")?
+        }
+        let flag: str = token[2..token.len()].clone()
+        let (name, inline) = match edit_split_once_byte(flag, 61u8) {
+            .Some(pair) => pair
+            .None => (flag.clone(), "")
+        }
+        if action == "verify" && name == "stems" && flag != name {
+            return edit_bad("--stems takes no value")?
+        }
+        let next_is_flag_or_end = (i + 1 >= tokens.len()) || tokens[i + 1].starts_with("--")
+        let is_bool_switch = flag == "pick-latest"
+            || (action == "verify" && flag == "stems")
+            || (action == "sheet" && flag == "labels")
+            || (action == "get" && (flag == "mix" || flag == "meter"))
+            || (flag == "gpu" && next_is_flag_or_end)
+
+        let value_opt: Option<str> = if is_bool_switch {
+            .Some("true")
+        } else if action == "export" && name == "audio-only" {
+            if flag != name {
+                return edit_bad("--audio-only takes no value")?
+            }
+            .Some("true")
+        } else if inline.is_empty() {
+            i = i + 1
+            if i < tokens.len() {
+                .Some(tokens[i].clone())
+            } else {
+                .None
+            }
+        } else {
+            .Some(inline.clone())
+        }
+
+        let .Some(value) = value_opt else {
+            return edit_bad("--${name} needs a value")?
+        }
+        if value.is_empty() || (value != "-" && value.starts_with("--")) {
+            return edit_bad("--${name} needs a value")?
+        }
+        if flags.contains(name) {
+            return edit_bad("--${name} given more than once")?
+        }
+        flags.insert(move name, move value)
+        i = i + 1
+    }
+
+    let project = flags.shift_remove("project")
+
+    // Standalone image-glob contact sheet: `ba edit sheet --images "frames/*.png" ...`
+    if action == "sheet" {
+        if flags.shift_remove("images") is .Some(images) {
+            let cols = match edit_opt_u64(mut flags, "cols")? {
+                .Some(c) => c
+                .None => 0u64
+            }
+            let rows = edit_opt_u64(mut flags, "rows")?
+            let labels = match flags.shift_remove("labels") {
+                .Some(v) => v != "false"
+                .None => false
+            }
+            let out = match flags.shift_remove("out") {
+                .Some(p) => p
+                .None => "contact.png"
+            }
+            edit_reject_unknown(flags)?
+            return .ImageSheet(EditImageSheet {
+                project,
+                images,
+                cols,
+                rows,
+                labels,
+                out,
+            })
+        }
+    }
+
+    // Typed non-JSON mutation subcommands -> atomic `apply` with 1 op.
+    if has_typed_op {
+        return edit_parse_typed_op(raw_action, project, mut flags)?
+    }
+
+    let destination: Option<str> = if action == "export" {
+        if flags.contains("audio-only") && flags.contains("format") {
+            return edit_bad("choose --audio-only or --format take")?
+        }
+        if flags.shift_remove("format") is .Some(fmt) {
+            if fmt != "take" {
+                return edit_bad("export supports --format take")?
+            }
+        }
+        flags.shift_remove("out")
+    } else {
+        .None
+    }
+
+    let copy_out: Option<str> = if action == "build" || action == "sheet" {
+        flags.shift_remove("out")
+    } else {
+        .None
+    }
+
+    let rate_raw = flags.shift_remove("rate")
+    let fps_raw = flags.shift_remove("fps")
+    let rate: Option<EditPair> = match (rate_raw, fps_raw) {
+        (.Some(_), .Some(_)) => return edit_bad("choose --fps or --rate, not both")?
+        (.Some(r), .None) => .Some(edit_parse_pair(r, 47u8, "/", "rate")?)
+        (.None, .Some(f)) => .Some(edit_parse_rate_or_fps_inner(f, "fps")?)
+        (.None, .None) => .None
+    }
+
+    let legacy_ops = flags.shift_remove("ops")
+    let legacy_timeline = flags.shift_remove("timeline")
+    let canvas: Option<EditPair> = match flags.shift_remove("size") {
+        .Some(v) => .Some(edit_parse_pair(v, 120u8, "x", "size")?)
+        .None => .None
+    }
+    let range: Option<EditPair> = match flags.shift_remove("range") {
+        .Some(v) => .Some(edit_parse_pair(v, 58u8, ":", "range")?)
+        .None => .None
+    }
+    let limit = edit_opt_u64(mut flags, "limit")?
+    let after = edit_opt_u64(mut flags, "after")?
+    let cursor = flags.shift_remove("cursor")
+    let shot = flags.shift_remove("shot")
+    let sequence = flags.shift_remove("sequence")
+    let scene = flags.shift_remove("scene")
+    let media = flags.shift_remove("media")
+    let name = flags.shift_remove("name")
+    let other = flags.shift_remove("other")
+    let step = edit_opt_u64(mut flags, "step")?
+
+    let images: Option<str> = .None
+    let hold_frames: Option<u64> = .None
+    let audio: Option<str> = .None
+    let fade_out_ms: Option<u64> = .None
+    let loudness_lufs: Option<f64> = .None
+    let true_peak_dbtp: Option<f64> = .None
+
+    if is_conform {
+        images = flags.shift_remove("images")
+        hold_frames = edit_opt_u64(mut flags, "hold")?
+        if images.is_none() && hold_frames.is_some() {
+            return edit_bad("--hold requires --images")?
+        }
+        audio = flags.shift_remove("audio")
+        fade_out_ms = edit_opt_u64(mut flags, "fade-out-ms")?
+        if audio.is_none() && fade_out_ms.is_some() {
+            return edit_bad("--fade-out-ms requires --audio")?
+        }
+        loudness_lufs = edit_opt_f64(mut flags, "lufs")?
+        true_peak_dbtp = edit_opt_f64(mut flags, "true-peak")?
+    }
+
+    let mix = false
+    let meter = false
+    if action == "get" {
+        audio = flags.shift_remove("audio")
+        mix = flags.shift_remove("mix").is_some()
+        meter = flags.shift_remove("meter").is_some()
+    }
+
+    let verify_stems = if action == "verify" {
+        flags.shift_remove("stems").is_some()
+    } else {
+        false
+    }
+
+    let source: Option<str> = if action == "resolve" {
+        flags.shift_remove("source")
+    } else {
+        .None
+    }
+
+    let pick_latest = if action == "sync" {
+        flags.shift_remove("pick-latest").is_some()
+    } else {
+        false
+    }
+
+    let audio_only = false
+    let export_stems: Option<Vec<str>> = .None
+    if action == "export" {
+        audio_only = flags.shift_remove("audio-only").is_some()
+        let stem_one = flags.shift_remove("stem")
+        let stem_many = flags.shift_remove("stems")
+        export_stems = match (stem_one, stem_many) {
+            (.Some(_), .Some(_)) => return edit_bad("choose --stem or --stems")?
+            (.Some(id), .None) => {
+                let list = Vec.new<str>()
+                list.push(move id)
+                .Some(move list)
+            }
+            (.None, .Some(raw_list)) => {
+                let parts = raw_list.split(",")
+                let list = Vec.with_capacity<str>(parts.len())
+                let p: u64 = 0
+                while p < parts.len() {
+                    list.push(parts[p].trim())
+                    p = p + 1
+                }
+                .Some(move list)
+            }
+            (.None, .None) => .None
+        }
+    }
+
+    // Legacy `--args` remains silently accepted for compatibility with existing callers
+    // and is validated/merged by `libba_ffi` without adding JSON parsing in Blood.
+    let legacy_args = flags.shift_remove("args")
+
+    let gpu: Option<bool> = match flags.shift_remove("gpu") {
+        .None => .None
+        .Some(s) => {
+            if action != "build" && action != "export" {
+                return edit_bad("--gpu requires build, conform or export")?
+            }
+            if edit_ascii_lower(s) == "auto" {
+                .None
+            } else if s == "true" {
+                .Some(true)
+            } else if s == "false" {
+                .Some(false)
+            } else {
+                return edit_bad("--gpu requires auto, true or false")?
+            }
+        }
+    }
+
+    let rev = edit_opt_u64(mut flags, "rev")?
+    let id = flags.shift_remove("id")
+    edit_reject_unknown(flags)?
+
+    .Request(EditRequest {
+        action,
+        is_conform,
+        project,
+        rev,
+        id,
+        gpu,
+        out: destination,
+        copy_out,
+        rate,
+        canvas,
+        range,
+        limit,
+        after,
+        step,
+        cursor,
+        shot,
+        sequence,
+        scene,
+        media,
+        name,
+        other,
+        source,
+        images,
+        hold_frames,
+        audio,
+        fade_out_ms,
+        loudness_lufs,
+        true_peak_dbtp,
+        mix,
+        meter,
+        verify_stems,
+        pick_latest,
+        audio_only,
+        export_stems,
+        legacy_ops,
+        legacy_timeline,
+        legacy_args,
+    })
+}
+
+/// Parse and validate `ba edit` CLI tokens in pure Blood.
+pub fn parse_edit(tokens: Vec<str>) -> Result<ParsedEdit, str> {
+    try {
+        .Ok(edit_parse_inner(tokens)?)
+    } catch {
+        EditParseError { message } => .Err(message)
+    }
+}
+
+priv fn edit_write_text(text: str) needs { std.sys.Stdio } {
+    if !text.is_empty() {
+        std.sys.Stdio.write_out(std.bytes.of_str(text)) ?? ()
+    }
+}
+
+priv fn edit_print_error(message: str, pretty: bool) -> i32 needs { ba_bridge.Bridge } {
+    cli_print_error("PARSE_ERROR", message, EDIT_USAGE, EXIT_USAGE, pretty)
+}
+
+/// Execute `ba edit [args...]` and return the process exit status.
+pub fn exec_edit(g: Globals, args: Vec<str>) -> i32 needs { ba_bridge.Bridge, std.sys.Stdio } {
+    match parse_edit(args) {
+        .Ok(.Help) => {
+            edit_write_text(EDIT_USAGE)
+            EXIT_OK
+        }
+        .Ok(.ExportHelp) => {
+            edit_write_text(EDIT_EXPORT_HELP)
+            EXIT_OK
+        }
+        .Ok(.MixHelp)
+        | .Ok(.HelpOp { .. })
+        | .Ok(.ImageSheet(_))
+        | .Ok(.TypedOp(_))
+        | .Ok(.Request(_)) => {
+            cli_edit_exec(
+                globals_to_bsl(g),
+                ba_bridge.encode_bsl(args),
+            )
+        }
+        .Err(msg) => edit_print_error(msg, g.pretty)
+    }
+}

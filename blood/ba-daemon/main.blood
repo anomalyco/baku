@@ -1,0 +1,214 @@
+namespace ba_daemon
+
+// Entry point and C ABI callback roots for the pure-Blood single-owner `ba-daemon`.
+
+pub extern service DaemonSyms {
+    @c_symbol("ba_daemon_thread_entry")
+    fn thread_entry_sym() -> std.ffi.CFn<fn(u32, u64)>;
+    @c_symbol("ba_daemon_progress_cb")
+    fn progress_cb_sym() -> std.ffi.CFn<fn(u64)>;
+    @c_symbol("ba_daemon_job_cb")
+    fn job_cb_sym() -> std.ffi.CFn<fn(u64, u32) -> i32>;
+    @c_symbol("ba_daemon_render_cb")
+    fn render_cb_sym() -> std.ffi.CFn<fn(u64, u32) -> i32>;
+}
+
+@c_fn("ba_daemon_thread_entry")
+pub fn ba_daemon_thread_entry(kind: u32, arg: u64) {
+    if kind == THREAD_NOOP {
+        return
+    }
+    provide { std.sys.Host, ba_bridge.Bridge, Os } {
+        if kind == THREAD_ACCEPT {
+            server_accept_thread(arg)
+        } else if kind == THREAD_CONN {
+            server_conn_thread(arg)
+        } else if kind == THREAD_WATCHER {
+            lifecycle_watcher_thread()
+        } else if kind == THREAD_DIAG {
+            diag_heartbeat_thread()
+        } else if kind == THREAD_BKU2_WRITER {
+            bku2_writer_thread(arg)
+        } else if kind == THREAD_BKU2_SUB {
+            bku2_sub_thread(arg)
+        } else if kind == THREAD_BKU2_ACTION {
+            bku2_action_thread(arg)
+        } else if kind == THREAD_JOB_HELPER {
+            jobs_helper_thread(arg)
+        }
+    }
+}
+
+@c_fn("ba_daemon_progress_cb")
+pub fn ba_daemon_progress_cb(ctx: u64) {
+    provide { std.sys.Host, ba_bridge.Bridge, Os } {
+        jobs_on_progress_cb(ctx)
+    }
+}
+
+@c_fn("ba_daemon_job_cb")
+pub fn ba_daemon_job_cb(ctx: u64, op: u32) -> i32 {
+    if op == THREAD_NOOP {
+        return 0i32
+    }
+    provide { std.sys.Host, ba_bridge.Bridge, Os } {
+        jobs_on_backend_cb(ctx, op)
+    }
+}
+
+@c_fn("ba_daemon_render_cb")
+pub fn ba_daemon_render_cb(ctx: u64, op: u32) -> i32 {
+    if op == THREAD_NOOP {
+        return 0i32
+    }
+    provide { std.sys.Host, ba_bridge.Bridge, Os } {
+        renderer_on_cb(ctx, op)
+    }
+}
+
+priv fn main_daemon_version() -> str needs { ba_bridge.Bridge } {
+    if ba_bridge.rt_call_empty(ba_bridge.RT_DAEMON_VERSION) == 0 {
+        let v = ba_bridge.take_out_str()
+        if !v.is_empty() {
+            return v
+        }
+    }
+    "unknown"
+}
+
+priv fn main_print_usage() needs { ba_bridge.Bridge, Os, std.sys.Stdio } {
+    let ver = main_daemon_version()
+    let _ = os_write_stdout(usage_text(ver))
+    Os.flush_stdout()
+}
+
+priv fn main_to_exit_code(rc: i32) -> u8 {
+    if rc == 0 {
+        0u8
+    } else if rc > 0 && rc <= 255 {
+        rc.to_u8()
+    } else {
+        1u8
+    }
+}
+
+priv fn main_run() -> i32 needs { ba_bridge.Bridge, Os, std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() > 0u64 {
+        let first = args[0]
+        if first == "--help" || first == "-h" {
+            main_print_usage()
+            return 0
+        }
+        if is_farm_flag(first) {
+            let argv_bsl = ba_bridge.encode_bsl(args)
+            let rc = ba_bridge.Bridge.farm_run(argv_bsl)
+            if rc != 0 {
+                let err = ba_bridge.take_err_str()
+                if !err.is_empty() {
+                    std.sys.Stdio.eprintln("ba-daemon: ${err}")
+                }
+            }
+            return rc
+        }
+    }
+
+    let _ = ba_bridge.rt_call_empty(ba_bridge.RT_SEED_CYCLES_ENV)
+    if args.len() > 0u64 && args[0] == "--render-worker" {
+        let rc = ba_bridge.Bridge.eng_render_worker()
+        if rc != 0 {
+            let err = ba_bridge.take_err_str()
+            if !err.is_empty() {
+                std.sys.Stdio.eprintln("render worker: ${err}")
+            }
+        }
+        return rc
+    }
+
+    Os.close_inherited_fds()
+    ba_bridge.rt_boot_stage(ba_bridge.BOOT_SETUP)
+
+    if ba_bridge.rt_call_empty(ba_bridge.RT_RENAMED_ENV_NOTICE) == 0 {
+        let notice = ba_bridge.take_out_str()
+        if !notice.is_empty() {
+            std.sys.Stdio.eprintln(notice)
+        }
+    }
+
+    let env = read_env()
+    let parsed = parse_args(args, env)
+    let opts = match move parsed {
+        .Help => {
+            main_print_usage()
+            return 0
+        },
+        .Err { message, show_usage } => {
+            std.sys.Stdio.eprintln(message)
+            if show_usage {
+                main_print_usage()
+            }
+            return 2
+        },
+        .Ok { opts, warnings } => {
+            let i: u64 = 0
+            while i < warnings.len() {
+                std.sys.Stdio.eprintln(warnings[i])
+                i = i + 1u64
+            }
+            opts
+        },
+    }
+
+    let root_override = if opts.has_runtime_root {
+        std.bytes.of_str(opts.runtime_root)
+    } else {
+        Vec.new<u8>()
+    }
+    if ba_bridge.Bridge.eng_runtime(ba_bridge.RT_RESOLVE_RUNTIME_ROOT, root_override) != 0 {
+        let err = ba_bridge.take_err_str()
+        if err.is_empty() {
+            std.sys.Stdio.eprintln("daemon error: failed to resolve runtime root")
+        } else {
+            std.sys.Stdio.eprintln("daemon error: ${err}")
+        }
+        return 1
+    }
+    opts.runtime_root = ba_bridge.take_out_str()
+    opts.has_runtime_root = true
+
+    if !opts.has_socket {
+        let pair = Vec.new<str>()
+        pair.push(opts.runtime_root.clone())
+        pair.push(opts.session_id.clone())
+        let pair_bsl = ba_bridge.encode_bsl(pair)
+        if ba_bridge.Bridge.eng_runtime(ba_bridge.RT_SOCKET_PATH_FOR, pair_bsl) != 0 {
+            let err = ba_bridge.take_err_str()
+            if err.is_empty() {
+                std.sys.Stdio.eprintln("daemon error: failed to resolve socket path")
+            } else {
+                std.sys.Stdio.eprintln("daemon error: ${err}")
+            }
+            return 1
+        }
+        opts.socket_path = ba_bridge.take_out_str()
+        opts.has_socket = true
+    }
+
+    lifecycle_serve(opts)
+}
+
+pub fn main() -> u8 {
+    if false {
+        ba_daemon_thread_entry(THREAD_NOOP, 0u64)
+        ba_daemon_progress_cb(0u64)
+        let _ = ba_daemon_job_cb(0u64, THREAD_NOOP)
+        let _ = ba_daemon_render_cb(0u64, THREAD_NOOP)
+    }
+    provide { std.sys.Host, ba_bridge.Bridge, Os, DaemonSyms } {
+        Os.set_thread_entry(std.ffi.CFn.raw(DaemonSyms.thread_entry_sym()))
+        Os.set_progress_cb(std.ffi.CFn.raw(DaemonSyms.progress_cb_sym()))
+        Os.set_job_cb(std.ffi.CFn.raw(DaemonSyms.job_cb_sym()))
+        Os.set_render_cb(std.ffi.CFn.raw(DaemonSyms.render_cb_sym()))
+        main_to_exit_code(main_run())
+    }
+}

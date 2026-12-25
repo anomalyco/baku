@@ -48,7 +48,7 @@ fn manager(root: &Path, prefix: &Path) -> SessionManager {
     };
     let mut manager = SessionManager::new(Some(root.join("rt")), base);
     manager.set_daemon_launcher(
-        DaemonLauncher::new(env!("CARGO_BIN_EXE_ba-daemon"))
+        DaemonLauncher::new(daemon_bin())
             .env("BAKU_CONFIG", config.as_os_str())
             .env("BAKU_GPU_SLOTS", SLOTS.to_string())
             .env("BAKU_GPU_MIN_FREE_MIB", "0")
@@ -224,4 +224,13 @@ fn ten_authors_finish_inside_two_gpu_sequences() {
         .iter()
         .copied()
         .all(common::process_gone)));
+}
+
+#[allow(dead_code)]
+fn daemon_bin() -> std::path::PathBuf {
+    std::env::var_os("BAKU_TEST_DAEMON_BIN")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("BAKU_DAEMON_BIN").filter(|v| !v.is_empty()))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_BIN_EXE_ba-daemon")))
 }

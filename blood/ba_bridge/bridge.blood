@@ -1,0 +1,361 @@
+namespace ba_bridge
+
+// Ultra-thin, STATELESS, zero-JSON C ABI bridge between pure-Blood `ba` / `ba-daemon`
+// and the single shared Rust engine library `libba_ffi.{so,dylib}` (crates/ba-host-bridge).
+//
+// EXACTLY 21 `extern "C"` entrypoints:
+//   - 4 thread-local output/error buffer readers
+//   - 10 opaque `EngineBox` (`NativeEngine` + `SessionState`) calls owned strictly by
+//     the single main-thread Blood actor (ZERO Rust daemon actor/server/jobs/lock/parking state)
+//   - 5 stateless thread-safe helpers (hooks, cancel, wire codec, runtime metadata, render-worker)
+//   - 1 isolated farm entrypoint (`ba_farm_run`) sharing ZERO mutable state with the actor
+//   - 1 stateless CLI dispatch entrypoint (`ba_cli_dispatch`) for `blood/ba`
+//
+// All payloads are packed, versioned, little-endian binary (BSL1 or tagged LE frames).
+// ZERO JSON in `blood/` or `crates/ba-host-bridge/`.
+
+pub extern service Bridge {
+    // 1..4: Thread-local output / error buffers
+    fn out_len() -> u64 = "ba_eng_out_len";
+    fn out_copy(mut dst: [u8]) -> u64 = "ba_eng_out_copy";
+    fn err_len() -> u64 = "ba_eng_err_len";
+    fn err_copy(mut dst: [u8]) -> u64 = "ba_eng_err_copy";
+
+    // 5..14: Opaque EngineBox (main-thread-owned by Blood actor ONLY)
+    fn eng_new(opts_bsl: [u8]) -> u64 = "ba_eng_new";
+    fn eng_free(eng: u64) = "ba_eng_free";
+    fn eng_exec_cmd(eng: u64, req_bin: [u8], cancel_ptr: u64) -> i32 = "ba_eng_exec_cmd";
+    fn eng_exec_job(eng: u64, job_bin: [u8], cancel_ptr: u64, progress_cb: u64, progress_ctx: u64) -> i32 = "ba_eng_exec_job";
+    fn eng_exec_bku1(eng: u64, op: u8, id: u32, body: [u8], cancel_ptr: u64) -> i32 = "ba_eng_exec_bku1";
+    fn eng_exec_bku2(eng: u64, kind: u32, payload: [u8]) -> i32 = "ba_eng_exec_bku2";
+    fn eng_observe(eng: u64, read_bin: [u8], revision: u64, cancel_ptr: u64) -> i32 = "ba_eng_observe";
+    fn eng_run_blood(eng: u64, plugin_bin: [u8]) -> i32 = "ba_eng_run_blood";
+    fn eng_tick(eng: u64) -> i32 = "ba_eng_tick";
+    fn eng_checkpoint(eng: u64, op: u32, args_bin: [u8]) -> i32 = "ba_eng_checkpoint";
+
+    // 15..19: Stateless thread-safe helpers
+    fn eng_install_hooks(job_cb: u64, render_cb: u64, ctx: u64) = "ba_eng_install_hooks";
+    fn eng_cancel_render(stop_all: u32) = "ba_eng_cancel_render";
+    fn eng_proto(op: u32, payload: [u8]) -> i32 = "ba_eng_proto";
+    fn eng_runtime(op: u32, payload: [u8]) -> i32 = "ba_eng_runtime";
+    fn eng_render_worker() -> i32 = "ba_eng_render_worker";
+
+    // 20: Single isolated farm entrypoint (iroh QUIC / relay / CAS / RunPod broker)
+    fn farm_run(argv_bsl: [u8]) -> i32 = "ba_farm_run";
+
+    // 21: Stateless CLI helpers for pure-Blood `ba`
+    fn cli_dispatch(op: u32, globals_bsl: [u8], args_bsl: [u8]) -> i32 = "ba_cli_dispatch";
+}
+
+// --- Result flags returned by eng_exec_cmd / eng_exec_job / eng_exec_bku1 / eng_exec_bku2 / eng_run_blood ---
+pub const FLAG_OK: u32 = 1
+pub const FLAG_DIRTY: u32 = 2
+pub const FLAG_SHUTDOWN_REQ: u32 = 4
+pub const FLAG_SCENE_CHANGED: u32 = 8
+pub const FLAG_CONFIG_CHANGED: u32 = 16
+pub const FLAG_HAS_STATUS: u32 = 32
+pub const FLAG_HAS_SNAPSHOTS: u32 = 64
+
+// --- eng_checkpoint opcodes ---
+pub const CKPT_RESTORE: u32 = 1         // restore parked checkpoint into `eng`; out = packed job_history blob
+pub const CKPT_SAVE_COMMIT: u32 = 2     // args = (root, session, upgrade_to, has_upgrade, gpu, job_history_bin)
+pub const CKPT_RESUMED: u32 = 3         // args = BSL1 [root, session] (eng may be 0)
+pub const CKPT_CLOSE: u32 = 4           // args = BSL1 [root, session] (eng may be 0)
+pub const CKPT_FARM_ROTATE: u32 = 5     // args = BSL1 [root, session] (eng may be 0)
+pub const CKPT_TRANSITION_PATH: u32 = 6 // args = BSL1 [root, session]; out = lock file path for Blood to flock (or acquire/release below)
+pub const CKPT_TRANSITION_LOCK: u32 = 7 // args = BSL1 [root, session]; out = u64 LE handle (ba_supervisor::parking::transition)
+pub const CKPT_TRANSITION_FREE: u32 = 8 // args = u64 LE handle; drops FileLock
+
+// --- eng_exec_bku2 kinds ---
+pub const BKU2_KIND_ACTOR_REQ: u32 = 1  // packed BKU2 actor request -> packed reply + optional blobs
+pub const BKU2_KIND_EXT_V2: u32 = 2     // packed ExtV2Rpc -> packed ExtV2RpcReply + optional ExtState push
+pub const BKU2_KIND_GET_BLOB: u32 = 3   // 32-byte blake3 hash -> raw blob bytes (or rc=1 not found)
+
+// --- eng_proto opcodes (stateless, thread-safe) ---
+pub const PROTO_BKU1_VALIDATE: u32 = 1        // in: op:u8, id:u32, body -> rc=0 ok, rc=1 err (out = exact 0x80 wire frame with id=0 or err)
+pub const PROTO_BKU1_DECODE_CALL: u32 = 2     // in: op:u8, id:u32, body -> out: packed call summary (kind, session, has_session, is_render, is_observe, is_session_rpc, frame_i32, ...)
+pub const PROTO_BKU1_ENCODE_ERR: u32 = 3      // in: id:u32, BSL1 [code, message, fix_hint] -> out: full BKU1 0x80 frame
+pub const PROTO_BKU1_ENCODE_HB: u32 = 4       // in: id:u32 -> out: full BKU1 0x81 heartbeat frame
+pub const PROTO_BKU1_ENCODE_SAMPLE: u32 = 5   // in: id:u32, sample_bin -> out: full BKU1 wire frame(s)
+pub const PROTO_LEGACY_DECODE: u32 = 6        // in: raw legacy frame bytes -> out: packed decoded request envelope (or rc=1 with out = error Response wire frame)
+pub const PROTO_LEGACY_ADMIT: u32 = 7         // in: raw legacy frame bytes -> out: packed admission info (plane, is_async, job_opts, scene_replace, is_probe, work_kind, warnings_bsl, ...) or rc=1 with out = error Response wire frame
+pub const PROTO_LEGACY_ENCODE_ERR: u32 = 8    // in: BSL1 [has_id, id, code, message, fix_hint, reason, retryable, elapsed_ms_bits] -> out: legacy Response wire bytes
+pub const PROTO_LEGACY_ENCODE_CTRL: u32 = 9   // in: ctrl_kind:u32 + packed binary fields -> out: legacy Response wire bytes (ping, shutdown, config.get, session.status, session.upgrade, keepalive, job.submit, job.list, job.status, job.cancel, job.wait_event, job.wait_done, wake_reply)
+pub const PROTO_LEGACY_VALIDATE_JOB: u32 = 10 // in: BSL1 [cmd] + raw params blob -> rc=0 ok, rc=1 err (out = code/msg/hint BSL1)
+pub const PROTO_LEGACY_PATCH_WAKE: u32 = 11   // in: flags:u32 (gpu_downgrade=1, claimed=2) + raw Response wire bytes -> out: patched Response wire bytes
+pub const PROTO_LEGACY_EXTRACT_PROG: u32 = 12 // in: raw legacy frame bytes -> out: packed program.run fields (plugin_path, args_bsl, opts_bsl) if direct-interceptable, else rc=1
+pub const PROTO_BKU2_DECODE_FRAME: u32 = 13   // in: raw BKU2 payload -> out: packed BKU2 control/action/sub/blob header (for Blood mux routing)
+pub const PROTO_BKU2_ENCODE_FRAME: u32 = 14   // in: sub_op:u32 + packed fields -> out: raw BKU2 wire frame
+pub const PROTO_BKU1_SESSION_RPC: u32 = 15    // in: sub_op:u32 + payload -> stateless ext registry/session_rpc helper
+
+// --- PROTO_LEGACY_ENCODE_CTRL sub-kinds ---
+pub const CTRL_KEEPALIVE: u32 = 1
+pub const CTRL_PING: u32 = 2
+pub const CTRL_SHUTDOWN: u32 = 3
+pub const CTRL_CONFIG_GET: u32 = 4
+pub const CTRL_SESSION_STATUS: u32 = 5
+pub const CTRL_JOB_SUBMITTED: u32 = 6
+pub const CTRL_JOB_LIST: u32 = 7
+pub const CTRL_JOB_STATUS: u32 = 8
+pub const CTRL_JOB_CANCEL: u32 = 9
+pub const CTRL_JOB_WAIT_EVENT: u32 = 10
+pub const CTRL_JOB_WAIT_DONE: u32 = 11
+pub const CTRL_UPGRADE: u32 = 12
+pub const CTRL_SESSION_BUSY: u32 = 13
+pub const CTRL_PARKING_ERR: u32 = 14
+pub const CTRL_PROTOCOL_ERR: u32 = 15
+pub const CTRL_STOPPING_ERR: u32 = 16
+pub const CTRL_AUTH_ERR: u32 = 17
+pub const CTRL_WATCH_FRAME: u32 = 18
+
+// --- eng_runtime opcodes (stateless, thread-safe) ---
+pub const RT_VERSION: u32 = 1
+pub const RT_DAEMON_VERSION: u32 = 2
+pub const RT_BUILD_ID: u32 = 3
+pub const RT_DIRECT_ABI_TAG: u32 = 4          // out: u64 LE (8 bytes)
+pub const RT_DIRECT_ABI_INFO: u32 = 5         // out: 20-byte HostCaps body (flags:u32, abi_version:u32, struct_size:u32, abi_tag:u64) matching PR #554
+pub const RT_RESOLVE_RUNTIME_ROOT: u32 = 6    // in: override path (empty = default) -> out: path
+pub const RT_SOCKET_PATH_FOR: u32 = 7         // in: BSL1 [root, session] -> out: path
+pub const RT_LIFE_LOCK_PATH: u32 = 8          // in: BSL1 [root, session] -> out: path
+pub const RT_PRUNE_STALE_SCRATCH: u32 = 9     // in: root path
+pub const RT_SEED_CYCLES_ENV: u32 = 10        // in: empty (call single-threaded at startup)
+pub const RT_RENAMED_ENV_NOTICE: u32 = 11     // in: empty -> out: notice string (empty if none)
+pub const RT_BOOT_STAGE: u32 = 12             // in: stage:u32 LE (0=Setup, 1=Lock, 2=Blender, 3=Devices, 4=Socket, 5=Ready)
+pub const RT_RUNTIME_FS_NETWORK: u32 = 13     // in: root path -> out: fs name (empty if local)
+pub const RT_SESSION_REMOVE_OWN: u32 = 14     // in: BSL1 [root, session]
+pub const RT_TASKS_JOB_ENDED: u32 = 15        // in: BSL1 [root, session, job_id, state]
+pub const RT_WRITE_DIAG: u32 = 16             // in: BSL1 [root, session] + pid:u32 + last_rss:u64 + peak_rss:u64 + clean_exit:u8
+pub const RT_PERF_RING_CONFIG: u32 = 17       // in: BSL1 [root, session]
+pub const RT_PERF_RING_FLUSH: u32 = 18        // in: trigger:u32 LE (0=Shutdown)
+pub const RT_BLAKE3_HEX: u32 = 19             // in: bytes -> out: 64-char hex
+pub const RT_SDK_FILES_PACK: u32 = 20         // in: empty -> out: BSL1
+pub const RT_DISCOVER_BLOOD_EXTS: u32 = 21    // in: empty -> out: BSL1
+pub const RT_CURRENT_EXE: u32 = 22            // in: empty -> out: path
+pub const RT_CURRENT_DIR: u32 = 23            // in: empty -> out: path
+pub const RT_CANONICALIZE: u32 = 24           // in: path -> out: canonical path
+pub const RT_FILE_STAMP: u32 = 25             // in: path -> out: stamp string
+pub const RT_IS_EXECUTABLE: u32 = 26          // in: path -> rc=1 yes, 0 no
+pub const RT_OS_ARCH: u32 = 27                // in: empty -> out: BSL1 [OS, ARCH, DLL_EXTENSION, EXE_SUFFIX] (matches PR #554)
+pub const RT_MONOTONIC_NS: u32 = 28           // in: empty -> out: u64 LE
+pub const RT_RUN_PROCESS: u32 = 29            // in: lp(argv_bsl)+lp(cwd)+lp(env_bsl) -> rc = exit code, TLS out = stdout, TLS err = stderr (matches PR #554)
+pub const RT_FILE_LOCK_ACQUIRE: u32 = 30      // in: path -> out: i64 LE handle (for blood/ba CLI)
+pub const RT_FILE_LOCK_RELEASE: u32 = 31      // in: i64 LE handle
+pub const RT_SESSION_REGISTER: u32 = 32       // in: BSL1 [root, session, socket, pid_str, gpu_str] (if needed)
+pub const RT_SET_ENGINE_READY: u32 = 33       // in: u8 (0 or 1)
+pub const RT_CURRENT_RSS: u32 = 34            // in: empty -> out: u64 LE
+pub const RT_VALIDATE_SESSION_ID: u32 = 35    // in: session -> rc=0 ok, -1 err
+pub const RT_LIFE_LOCK_RECORD: u32 = 36       // in: pid:u32 -> out: exact lock file content bytes (matches ba_supervisor::liveness::unix)
+pub const RT_MARK_WORK: u32 = 37              // in: empty (updates ba_commands::handlers::session::mark_work for session.info parity)
+pub const RT_WORK_IDLE_MS: u32 = 38           // in: empty -> out: u64 LE
+
+// --- Boot stage constants ---
+pub const BOOT_SETUP: u32 = 0
+pub const BOOT_LOCK: u32 = 1
+pub const BOOT_BLENDER: u32 = 2
+pub const BOOT_DEVICES: u32 = 3
+pub const BOOT_SOCKET: u32 = 4
+pub const BOOT_READY: u32 = 5
+
+// --- cli_dispatch opcodes (for pure-Blood `ba`) ---
+pub const CLI_CAPTURE_CLOUD_KEYS: u32 = 1
+pub const CLI_INIT: u32 = 2
+pub const CLI_REGISTRY: u32 = 3
+pub const CLI_EDIT_EXEC: u32 = 4
+pub const CLI_SUBCMD: u32 = 5
+pub const CLI_RUN_COMMAND: u32 = 6
+pub const CLI_PROGRAM_RUN_RPC: u32 = 7
+pub const CLI_ENSURE_DAEMON: u32 = 8
+pub const CLI_PRINT_ERROR: u32 = 9
+pub const CLI_IS_DIFF_CMD: u32 = 10
+pub const CLI_IS_TASKS_WORD: u32 = 11
+pub const CLI_CLOUD_SELECTED: u32 = 12
+pub const CLI_PROBE_DIRECT_HOST: u32 = 13
+pub const CLI_COMPILE_LEGACY_BLOOD: u32 = 14
+pub const CLI_COERCE_PROGRAM_RUN: u32 = 15
+
+// --- Registry verb constants for CLI_REGISTRY ---
+pub const REG_HELP: u32 = 0
+pub const REG_COMMANDS: u32 = 1
+pub const REG_DESCRIBE: u32 = 2
+pub const REG_SEARCH: u32 = 3
+pub const REG_GUIDE: u32 = 4
+pub const REG_LINT_HELP: u32 = 5
+pub const REG_BAKE_HELP: u32 = 6
+pub const REG_CLOTH_PRESETS: u32 = 7
+pub const REG_SOFTBODY_PRESETS: u32 = 8
+
+// --- Fast TLS buffer readers ---
+pub fn take_out_bytes() -> Vec<u8> needs { Bridge } {
+    let n = Bridge.out_len()
+    if n == 0 {
+        return Vec.new<u8>()
+    }
+    let buf = Vec.filled(n, 0u8)
+    let _ = Bridge.out_copy(mut buf)
+    buf
+}
+
+pub fn take_out_str() -> str needs { Bridge } {
+    let bytes = take_out_bytes()
+    try { std.text.from_utf8(bytes)? } catch { std.Malformed { .. } => "" }
+}
+
+pub fn take_err_bytes() -> Vec<u8> needs { Bridge } {
+    let n = Bridge.err_len()
+    if n == 0 {
+        return Vec.new<u8>()
+    }
+    let buf = Vec.filled(n, 0u8)
+    let _ = Bridge.err_copy(mut buf)
+    buf
+}
+
+pub fn take_err_str() -> str needs { Bridge } {
+    let bytes = take_err_bytes()
+    try { std.text.from_utf8(bytes)? } catch { std.Malformed { .. } => "" }
+}
+
+// --- Packed LE binary helpers (BSL1 + primitives) ---
+pub fn encode_bsl(items: Vec<str>) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(items.len().to_u32())
+    let i: u64 = 0
+    while i < items.len() {
+        let s = items[i]
+        b.push_u32_le(s.len().to_u32())
+        b.push_str(s)
+        i = i + 1
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn encode_bsl_bytes(items: Vec<Vec<u8>>) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(items.len().to_u32())
+    let i: u64 = 0
+    while i < items.len() {
+        let s = items[i]
+        b.push_u32_le(s.len().to_u32())
+        b.push_bytes(s)
+        i = i + 1
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn decode_bsl(data: [u8]) -> Vec<str> {
+    let out = Vec.new<str>()
+    if data.len() < 4 {
+        return out
+    }
+    let count = read_u32_le(data, 0).to_u64()
+    let pos: u64 = 4
+    let i: u64 = 0
+    while i < count {
+        if pos + 4 > data.len() {
+            break
+        }
+        let n = read_u32_le(data, pos).to_u64()
+        pos = pos + 4
+        if pos + n > data.len() {
+            break
+        }
+        let s = try { std.text.from_utf8_slice(data[pos..pos + n])? } catch { std.Malformed { .. } => "" }
+        out.push(move s)
+        pos = pos + n
+        i = i + 1
+    }
+    out
+}
+
+pub fn decode_bsl_bytes(data: [u8]) -> Vec<Vec<u8>> {
+    let out = Vec.new<Vec<u8>>()
+    if data.len() < 4 {
+        return out
+    }
+    let count = read_u32_le(data, 0).to_u64()
+    let pos: u64 = 4
+    let i: u64 = 0
+    while i < count {
+        if pos + 4 > data.len() {
+            break
+        }
+        let n = read_u32_le(data, pos).to_u64()
+        pos = pos + 4
+        if pos + n > data.len() {
+            break
+        }
+        let item = Vec.filled(n, 0u8)
+        let k: u64 = 0
+        while k < n {
+            item[k] = data[pos + k]
+            k = k + 1
+        }
+        out.push(move item)
+        pos = pos + n
+        i = i + 1
+    }
+    out
+}
+
+pub fn read_u16_le(data: [u8], off: u64) -> u16 {
+    let b0 = data[off].to_u16()
+    let b1 = data[off + 1].to_u16()
+    b0 | (b1 << 8)
+}
+
+pub fn read_u32_le(data: [u8], off: u64) -> u32 {
+    let b0 = data[off].to_u32()
+    let b1 = data[off + 1].to_u32()
+    let b2 = data[off + 2].to_u32()
+    let b3 = data[off + 3].to_u32()
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+pub fn read_u64_le(data: [u8], off: u64) -> u64 {
+    let lo = read_u32_le(data, off).to_u64()
+    let hi = read_u32_le(data, off + 4).to_u64()
+    lo | (hi << 32)
+}
+
+pub fn u32_le_bytes(v: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(v)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn u64_le_bytes(v: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(v)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn push_kv(mut list: Vec<str>, key: str, val: str) {
+    list.push(key.clone())
+    list.push(val.clone())
+}
+
+pub fn rt_call_empty(op: u32) -> i32 needs { Bridge } {
+    let empty = Vec.new<u8>()
+    Bridge.eng_runtime(op, empty)
+}
+
+pub fn rt_direct_abi_tag() -> u64 needs { Bridge } {
+    if rt_call_empty(RT_DIRECT_ABI_TAG) != 0 {
+        return 0u64
+    }
+    let b = take_out_bytes()
+    if b.len() < 8 { 0u64 } else { read_u64_le(b, 0) }
+}
+
+pub fn rt_monotonic_ns() -> u64 needs { Bridge } {
+    if rt_call_empty(RT_MONOTONIC_NS) != 0 {
+        return 0u64
+    }
+    let b = take_out_bytes()
+    if b.len() < 8 { 0u64 } else { read_u64_le(b, 0) }
+}
+
+pub fn rt_boot_stage(stage: u32) needs { Bridge } {
+    let b = u32_le_bytes(stage)
+    let _ = Bridge.eng_runtime(RT_BOOT_STAGE, b)
+}

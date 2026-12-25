@@ -3,7 +3,7 @@
 #[test]
 fn describe_rigid_commands_and_search() {
     for name in ["rigid.solve", "rigid.presets"] {
-        let out = std::process::Command::new(env!("CARGO_BIN_EXE_ba"))
+        let out = std::process::Command::new(ba_bin())
             .args(["describe", name, "--json"])
             .output()
             .unwrap();
@@ -12,7 +12,7 @@ fn describe_rigid_commands_and_search() {
         assert_eq!(value["name"], name);
         assert_eq!(value["mcp_name"], "ba_exec");
     }
-    let solve = std::process::Command::new(env!("CARGO_BIN_EXE_ba"))
+    let solve = std::process::Command::new(ba_bin())
         .args(["describe", "rigid.solve", "--full", "--json"])
         .output()
         .unwrap();
@@ -31,7 +31,7 @@ fn describe_rigid_commands_and_search() {
         "string"
     );
     for query in ["rigid", "rigid presets"] {
-        let out = std::process::Command::new(env!("CARGO_BIN_EXE_ba"))
+        let out = std::process::Command::new(ba_bin())
             .args(["describe", "--search", query])
             .output()
             .unwrap();
@@ -51,7 +51,7 @@ fn ba_rigid_help_and_group_routing() {
         &["rigid", "solve", "--help"][..],
         &["rigid", "presets", "--help"][..],
     ] {
-        let out = std::process::Command::new(env!("CARGO_BIN_EXE_ba"))
+        let out = std::process::Command::new(ba_bin())
             .args(args)
             .output()
             .unwrap();
@@ -60,7 +60,7 @@ fn ba_rigid_help_and_group_routing() {
         assert!(text.starts_with("Usage: ba rigid"), "{text}");
         assert!(text.contains("presets") && text.contains("solve"), "{text}");
     }
-    let bare = std::process::Command::new(env!("CARGO_BIN_EXE_ba"))
+    let bare = std::process::Command::new(ba_bin())
         .args(["rigid"])
         .output()
         .unwrap();
@@ -70,17 +70,26 @@ fn ba_rigid_help_and_group_routing() {
             .unwrap()
             .starts_with("Usage: ba rigid")
     );
-    let help = std::process::Command::new(env!("CARGO_BIN_EXE_ba"))
+    let help = std::process::Command::new(ba_bin())
         .args(["--help"])
         .output()
         .unwrap();
     assert!(help.status.success(), "{help:?}");
     assert!(String::from_utf8(help.stdout).unwrap().contains("ba rigid"));
-    let describe = std::process::Command::new(env!("CARGO_BIN_EXE_ba"))
+    let describe = std::process::Command::new(ba_bin())
         .args(["describe", "rigid", "--json"])
         .output()
         .unwrap();
     assert!(describe.status.success(), "{describe:?}");
     let value: serde_json::Value = serde_json::from_slice(&describe.stdout).unwrap();
     assert!(value["usage"].as_str().unwrap().contains("Usage: ba rigid"));
+}
+
+#[allow(dead_code)]
+fn ba_bin() -> std::path::PathBuf {
+    std::env::var_os("BAKU_TEST_BA_BIN")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("BAKU_BIN").filter(|v| !v.is_empty()))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_BIN_EXE_ba")))
 }
