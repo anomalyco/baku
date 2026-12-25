@@ -223,8 +223,10 @@ fn ease(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) la
         let stress = stress_in[i].xyz;
         let left = -sums[i].strain - own * stress - row_sum;
         let b0 = blocks[first];
-        if b0.node == i { own += block(b0); }
-        stress_out[i] = vec4f(stress + ease_params.pace * solve3(own, left), 0.);
+        let has_diag = b0.node == i;
+        if has_diag { own += block(b0); }
+        let pace = select(ease_params.pace, 1., has_diag && last == first + 1u);
+        stress_out[i] = vec4f(stress + pace * solve3(own, left), 0.);
     }
 }
 
@@ -251,7 +253,7 @@ fn solve_all(@builtin(local_invocation_index) lane: u32) {
     for (var i = lane; i < count; i += 256u) {
         let g = gives[i];
         let s = sums[i];
-        let first = starts[i];
+        var first = starts[i];
         let last = starts[i + 1u];
         let line = s.line + rate * vec3f(g[0], g[1], g[2]);
         let mixed = s.mixed + rate * vec3f(g[3], g[4], g[5]);
@@ -261,11 +263,17 @@ fn solve_all(@builtin(local_invocation_index) lane: u32) {
         if first != last {
             var own = full(line, mixed);
             let b0 = blocks[first];
-            if b0.node == i { own += block(b0); }
+            let has_diag = b0.node == i;
+            if has_diag { own += block(b0); }
             let inv = inv3_sym(own);
             inv_l = inv[0];
             inv_m = inv[1];
-            if STEPS > 0u {
+            if has_diag && last == first + 1u {
+                // Uncoupled node (eigenvalue 1): solve its 3x3 block directly
+                // instead of applying Chebyshev paces that overshoot at 1.
+                st = full(inv_l, inv_m) * (-s.strain);
+                first = last;
+            } else if STEPS > 0u {
                 st = pace0 * (full(inv_l, inv_m) * (-s.strain));
             }
         }
