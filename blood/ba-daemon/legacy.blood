@@ -587,6 +587,17 @@ priv fn legacy_handle_session_rpc(
             return
         }
     }
+    if adm.cmd == "ext.panel" || adm.cmd == "ext.invoke" || adm.cmd == "ext.overlay" {
+        let w = BinWriter.with_capacity(12u64 + meta.session_id.len() + raw_req.len())
+        w.write_u32(3u32)
+        w.write_lp_str(meta.session_id)
+        w.write_lp(raw_req)
+        if ba_bridge.Bridge.eng_proto(ba_bridge.PROTO_BKU1_SESSION_RPC, BinWriter.into_vec(move w)) == 0 {
+            let framed = ba_bridge.take_out_bytes()
+            let _ = proto_write_all(fd, framed)
+            return
+        }
+    }
     // Delegate other legacy watch/session_rpc queries to observe_serve_legacy.
     observe_serve_legacy(ctx, fd, raw_req, meta.runtime_root)
 }
@@ -1128,7 +1139,11 @@ priv fn legacy_submit_job(
     }
 
     let _ = ctx_claim(ctx, adm.cmd)
-    let res = jobs_submit(adm.cmd, adm.job_kind, adm.norm_params, req_id, requested_id)
+    let job_name = match proto_bsl_kv_get(adm.extra_kv, "job_name") {
+        .Some(v) => v,
+        .None => "",
+    }
+    let res = jobs_submit_named(adm.cmd, adm.job_kind, adm.norm_params, req_id, requested_id, job_name)
     Os.mutex_unlock(ctx.job_gate_mtx)
 
     let eb = proto_elapsed_ms_bits(started_ns, Os.monotonic_ns())

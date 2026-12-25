@@ -204,9 +204,14 @@ fn client_scenario(socket: &Path, config_path: &Path) {
             .unwrap_or("")
             .starts_with("5.3")
     );
+    let expected_gpu_reason = if common::external_daemon_bin().is_some() {
+        "--no-gpu"
+    } else {
+        "started without --gpu"
+    };
     assert_eq!(
         ping["gpu"],
-        json!({"enabled": false, "worker_pid": null, "backend": "NONE", "cycles_device": "CPU", "reason": "started without --gpu"}),
+        json!({"enabled": false, "worker_pid": null, "backend": "NONE", "cycles_device": "CPU", "reason": expected_gpu_reason}),
         "a GPU-free session says so and stays uninitialised"
     );
 

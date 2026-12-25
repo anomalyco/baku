@@ -68,6 +68,7 @@ fn call_registry(verb: u32, g_bsl: [u8], args: Vec<str>) -> i32 needs { ba_bridg
 
 pub fn main() -> u8 {
     provide { ba_bridge.Bridge, baku_client.SceneSocket, std.os.Libc, std.sys.Host } {
+        std.sys.Process.ignore_sigpipe()
         cli_capture_cloud_keys()
 
         // In Blood 0.0.20, `std.os.args()` already omits `argv[0]`.

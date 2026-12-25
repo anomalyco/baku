@@ -4699,6 +4699,31 @@ pub fn eng_proto(op: u32, payload: &[u8]) -> Result<OpReply, String> {
                     write_frame_with_limit(&mut out, &val, HEADER).map_err(|e| e.to_string())?;
                     Ok(OpReply::ok(out))
                 }
+                // 3 = Legacy session_rpc v1 ext.{panel,invoke,overlay} error -> 4-byte BE framed
+                3 => {
+                    let session_id = r.lp_str()?;
+                    let raw = r.lp()?;
+                    let msg = match serde_json::from_slice::<Request>(raw)
+                        .map_err(|e| e.to_string())
+                        .and_then(|req| {
+                            Query::parse(req, Some(session_id))
+                                .map(|(_, q)| q)
+                                .map_err(|e| e.to_string())
+                        }) {
+                        Ok(q) if q.session() != Some(session_id) => {
+                            std::io::Error::from(std::io::ErrorKind::InvalidInput).to_string()
+                        }
+                        Ok(_) => {
+                            "v1 JavaScript extensions have been removed; use ba-ext v2 native Blood extensions"
+                                .to_owned()
+                        }
+                        Err(e) => e,
+                    };
+                    let mut out = Vec::new();
+                    write_frame_with_limit(&mut out, &json!({"error": msg}), HEADER)
+                        .map_err(|e| e.to_string())?;
+                    Ok(OpReply::ok(out))
+                }
                 other => Err(format!("unknown PROTO_BKU1_SESSION_RPC sub {other}")),
             }
         }

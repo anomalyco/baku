@@ -1320,6 +1320,10 @@ pub fn jobs_running_summary() -> Option<(str, str)> needs { Os } {
 }
 
 pub fn jobs_submit(cmd: str, kind: u8, params_blob: [u8], req_id: str, requested_id: str) -> JobSubmitResult needs { Os } {
+    jobs_submit_named(cmd, kind, params_blob, req_id, requested_id, "")
+}
+
+pub fn jobs_submit_named(cmd: str, kind: u8, params_blob: [u8], req_id: str, requested_id: str, job_name: str) -> JobSubmitResult needs { Os } {
     let .Some(h) = jq_load_handles() else {
         return JobSubmitResult {
             ok: false,
@@ -1356,10 +1360,11 @@ pub fn jobs_submit(cmd: str, kind: u8, params_blob: [u8], req_id: str, requested
     let seq = m.next_seq
     let cancel_h = Os.atomic32_new(0u32)
 
+    let display_name = if job_name.is_empty() { cmd.clone() } else { job_name.clone() }
     let rec = JqRecord {
         id: id.clone(),
         seq: seq,
-        name: cmd.clone(),
+        name: display_name,
         cmd: cmd.clone(),
         kind: eff_kind,
         state: JOB_QUEUED,

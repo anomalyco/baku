@@ -3967,3 +3967,7 @@ int32_t ba_os_kill(int64_t pid, int32_t sig) {
     }
     return 0;
 }
+
+void ba_os_exit_now(int32_t code) {
+    _exit((int)code);
+}

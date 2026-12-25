@@ -275,7 +275,9 @@ pub fn lifecycle_watcher_thread() needs { Os, ba_bridge.Bridge, std.sys.Stdio } 
                     "ba-daemon: the session lock file ${lock_path} was removed or replaced; exiting without touching the session's files"
                 )
             }
-            lc_request_actor_stop(ctx)
+            // Match crates/ba-daemon/src/lib.rs:247: exit immediately without running
+            // destructors (OwnedDir drop would delete snapshots needed for recovery).
+            Os.exit_now(3i32)
             break
         }
 
@@ -404,7 +406,6 @@ pub fn lifecycle_serve(opts: DaemonOptions) -> i32 needs { Os, ba_bridge.Bridge,
     ba_bridge.Bridge.eng_install_hooks(Os.job_tramp_addr(), Os.render_tramp_addr(), 0u64)
 
     // 4. Initialize the opaque EngineBox on the main OS thread.
-    ba_bridge.rt_boot_stage(ba_bridge.BOOT_BLENDER)
     let opts_bsl = opts_to_bsl(opts)
     let eng = ba_bridge.Bridge.eng_new(opts_bsl)
     if eng == 0u64 {
