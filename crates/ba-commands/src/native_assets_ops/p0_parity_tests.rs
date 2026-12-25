@@ -1110,3 +1110,298 @@ fn an_imported_object_with_keys_can_be_placed() {
         assert_eq!([place[3], place[7], place[11]], [20.0, y, 0.0], "frame {frame}");
     }
 }
+
+/// A bone animation bends the mesh the same way after a trip through a glTF file.
+#[test]
+fn gltf_bone_animation_bends_the_mesh_as_before() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bend.glb");
+    let mut source = NativeEngine::new().unwrap();
+    let data = source.create(Kind::Armature, "BendRig").unwrap();
+    let rig = source.create_object("BendRig", Some(data)).unwrap();
+    // One bone along each kind of direction: up, sideways, level.
+    let joints = [[0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.6, 0.3, 1.5], [1.4, -0.2, 1.5]];
+    let mut parent = None;
+    for (i, ends) in joints.windows(2).enumerate() {
+        let bone = source.create_bone(data, &format!("Bone{i}"), ends[0], ends[1], parent);
+        parent = Some(bone.unwrap());
+    }
+    source.ensure_object_pose(rig).unwrap();
+    let mesh = source.create(Kind::Mesh, "Bend").unwrap();
+    let bend = source.create_object("Bend", Some(mesh)).unwrap();
+    let positions: Vec<[f32; 3]> = (joints.iter())
+        .flat_map(|&[x, y, z]| [[x, y - 0.1, z], [x, y + 0.1, z]])
+        .collect();
+    source
+        .mesh_replace(
+            mesh,
+            &ba_core::dom::mesh::MeshGeometry {
+                edges: vec![],
+                face_offsets: (0..=3).map(|f| f * 4).collect(),
+                corner_verts: (0..3).flat_map(|f| [0, 1, 3, 2].map(|v| 2 * f + v)).collect(),
+                uvs: vec![],
+                material_indices: vec![],
+                sharp_face: vec![],
+                sharp_edge: vec![],
+                positions,
+            },
+        )
+        .unwrap();
+    for (bone, vertices) in [("Bone0", &[0, 1, 2, 3][..]), ("Bone1", &[4, 5]), ("Bone2", &[6, 7])] {
+        source
+            .vertex_group_assign(bend, bone, vertices, &vec![1.0; vertices.len()], 0)
+            .unwrap();
+    }
+    let skin = source.create_modifier(bend, "ARMATURE", "Armature").unwrap();
+    source.set_ptr(skin, "object", Some(rig)).unwrap();
+    let turn = |angle: f32, axis: glam::Vec3| {
+        let q = glam::Quat::from_axis_angle(axis.normalize(), angle);
+        vec![q.w, q.x, q.y, q.z]
+    };
+    let still = turn(0.0, glam::Vec3::X);
+    let channels: Vec<_> = [
+        turn(0.4, glam::Vec3::Z),
+        turn(1.2, glam::vec3(1.0, 0.3, 0.2)),
+        turn(-0.8, glam::vec3(0.2, 0.1, 1.0)),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, q)| {
+        let path = format!(r#"pose.bones["Bone{i}"].rotation_quaternion"#);
+        (path, vec![(1.0, still.clone()), (9.0, q)])
+    })
+    .collect();
+    source.keyframes_insert_batch(rig, &channels).unwrap();
+    let scene = source.active_scene().unwrap();
+    source.set_json(scene, "frame_start", json!(1)).unwrap();
+    source.set_json(scene, "frame_end", json!(9)).unwrap();
+    run(&mut source, "asset.export", json!({"path": text(&path)})).unwrap();
+
+    let mut target = factory();
+    run(&mut target, "asset.import", json!({"path": text(&path)})).unwrap();
+    let points = |engine: &mut NativeEngine, frame: i32| -> Vec<glam::Vec3> {
+        engine.frame_set(frame).unwrap();
+        let mesh = engine.evaluated_mesh_named("Bend").unwrap();
+        let to = model::matrix(&mesh.transform);
+        mesh.positions.iter().map(|&p| to.transform_point3(p.into())).collect()
+    };
+    let rest = points(&mut source, 1);
+    for frame in [1, 5, 9] {
+        let (want, got) = (points(&mut source, frame), points(&mut target, frame));
+        for (i, p) in want.iter().enumerate() {
+            let near = got.iter().map(|q| q.distance(*p)).fold(f32::MAX, f32::min);
+            assert!(near < 2e-3, "frame {frame}: vertex {i} is {near} off");
+        }
+        if frame == 9 {
+            assert!(want.iter().zip(&rest).any(|(a, b)| a.distance(*b) > 0.5));
+        }
+    }
+}
+
+/// Turns the axes of every joint of a GLB, which changes nothing of what is seen.
+fn twist_joints(glb: &[u8]) -> Vec<u8> {
+    let container = gltf::container(glb).unwrap();
+    let (mut json, mut bin) = (container.json.clone(), container.bin.clone().unwrap());
+    let nodes = json["nodes"].as_array().unwrap().clone();
+    let numbers = |value: &Value| -> Vec<f32> {
+        value.as_array().unwrap().iter().map(|v| v.as_f64().unwrap() as f32).collect()
+    };
+    let local = |node: &Value| {
+        if node["matrix"].is_array() {
+            return glam::Mat4::from_cols_slice(&numbers(&node["matrix"]));
+        }
+        let or = |key: &str, default: &[f32]| match node[key].is_array() {
+            true => numbers(&node[key]),
+            false => default.to_vec(),
+        };
+        glam::Mat4::from_scale_rotation_translation(
+            glam::Vec3::from_slice(&or("scale", &[1.0; 3])),
+            glam::Quat::from_slice(&or("rotation", &[0.0, 0.0, 0.0, 1.0])),
+            glam::Vec3::from_slice(&or("translation", &[0.0; 3])),
+        )
+    };
+    let joints: Vec<usize> = (json["skins"][0]["joints"].as_array().unwrap().iter())
+        .map(|joint| joint.as_u64().unwrap() as usize)
+        .collect();
+    let twist = |node: usize| match joints.iter().position(|&joint| joint == node) {
+        Some(at) => glam::Mat4::from_euler(glam::EulerRot::XYZ, 0.7 + at as f32, -0.4, 1.1),
+        None => glam::Mat4::IDENTITY,
+    };
+    let parent = |node: usize| {
+        nodes.iter().position(|other| {
+            other["children"].as_array().is_some_and(|c| c.contains(&json!(node)))
+        })
+    };
+    let turned: Vec<Value> = (0..nodes.len())
+        .map(|i| {
+            let mut node = nodes[i].clone();
+            let above = parent(i).map_or(glam::Mat4::IDENTITY, twist);
+            let matrix = above.inverse() * local(&node) * twist(i);
+            for key in ["translation", "rotation", "scale"] {
+                node.as_object_mut().unwrap().remove(key);
+            }
+            node["matrix"] = json!(matrix.to_cols_array());
+            node
+        })
+        .collect();
+    json["nodes"] = json!(turned);
+    let accessor = json["skins"][0]["inverseBindMatrices"].as_u64().unwrap() as usize;
+    let view = json["accessors"][accessor]["bufferView"].as_u64().unwrap() as usize;
+    let start = json["bufferViews"][view]["byteOffset"].as_u64().unwrap_or(0) as usize;
+    for (i, &joint) in joints.iter().enumerate() {
+        let bytes = &mut bin[start + 64 * i..start + 64 * (i + 1)];
+        let old: Vec<f32> = bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
+        let new = twist(joint).inverse() * glam::Mat4::from_cols_slice(&old);
+        let new: Vec<u8> = new.to_cols_array().iter().flat_map(|v| v.to_le_bytes()).collect();
+        bytes.copy_from_slice(&new);
+    }
+    gltf::pack(&json, &bin).unwrap()
+}
+
+/// Poses and clips move an imported rig in the live scene as they do in a standalone one.
+#[test]
+fn imported_rigs_are_posed_and_play_clips() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut source = rigged_post();
+    let [glb, blend, twisted] = ["post.glb", "post.blend", "twisted.glb"].map(|f| dir.path().join(f));
+    run(&mut source, "asset.export", json!({"path": text(&glb)})).unwrap();
+    std::fs::write(&blend, source.exact_save()).unwrap();
+    std::fs::write(&twisted, twist_joints(&std::fs::read(&glb).unwrap())).unwrap();
+    let clip = |name: &str, looping: bool, walk: f32| {
+        let turn = |i: usize, joint: usize| {
+            let axis = glam::vec3(1.0, 0.3, -0.5 * joint as f32).normalize();
+            glam::Quat::from_axis_angle(axis, 0.2 * i as f32 + 0.1).to_array()
+        };
+        let path = dir.path().join(name);
+        ba_anim::bmot::BmotClip {
+            fps: 24.0,
+            rig_kind: ba_anim::bmot::RigKind::Canonical,
+            looping,
+            joint_names: vec!["Lower".into(), "Upper".into()],
+            parent_indices: vec![-1, 0],
+            rest_offsets: vec![[0.0; 3], [0.0, 0.0, 1.0]],
+            blendshape_names: vec![],
+            root_pos: (0..5).map(|i| [walk * i as f32 + 3.0, 0.0, 0.0]).collect(),
+            joint_rot: (0..5).flat_map(|i| [turn(i, 0), turn(i, 1)]).collect(),
+            foot_contacts: None,
+            key_author: None,
+            blendshapes: vec![],
+        }
+        .write_to_file(&path)
+        .unwrap();
+        std::ffi::CString::new(text(&path)).unwrap()
+    };
+    let (once, round) = (clip("once.bmot", false, 0.0), clip("round.bmot", true, 0.5));
+    type Act<'a> = Box<dyn Fn(u64) + 'a>;
+    let pose = |scene, channel, name: &std::ffi::CStr, v: [f32; 3]| {
+        let status = unsafe {
+            ba_ffi::ba_scene_asset_pose(scene, 0, channel, name.as_ptr(), v[0], v[1], v[2])
+        };
+        done(status, "pose");
+    };
+    let play = |scene, clip: &std::ffi::CString, start| {
+        done(unsafe { ba_ffi::ba_scene_motion(scene, 0, clip.as_ptr(), start) }, "motion");
+    };
+    let acts: [(&str, u32, Act<'_>); 6] = [
+        ("posed", 0, Box::new(|s| pose(s, 3, c"Upper", [0.9, 0.3, -0.4]))),
+        ("posed and placed", 0, Box::new(|s| {
+            pose(s, 0, c"", [2.0, -1.0, 0.5]);
+            pose(s, 3, c"Lower", [0.0, 0.5, 0.2]);
+            pose(s, 1, c"", [0.0, 0.3, 1.0]);
+        })),
+        ("a clip", 2, Box::new(|s| play(s, &once, 2))),
+        ("a clip that repeats and walks", 2, Box::new(|s| play(s, &round, 2))),
+        ("walking from another place", 0, Box::new(|s| {
+            pose(s, 0, c"", [1.0, 2.0, 0.0]);
+            play(s, &round, 0);
+            pose(s, 1, c"", [0.0, 0.0, 1.2]);
+            pose(s, 2, c"", [2.0, 2.0, 2.0]);
+        })),
+        ("a pose stays through a clip, the last clip counts", 0, Box::new(|s| {
+            play(s, &round, 0);
+            pose(s, 3, c"Upper", [0.0, 0.8, 0.0]);
+            play(s, &once, 0);
+        })),
+    ];
+    for (path, kind) in [(&blend, 2), (&glb, 3), (&twisted, 3)] {
+        let file = std::ffi::CString::new(text(path)).unwrap();
+        let import = |scene| {
+            let mut asset = u32::MAX;
+            done(unsafe { ba_ffi::ba_scene_import(scene, file.as_ptr(), kind, &mut asset) }, "import");
+        };
+        for (what, start, act) in &acts {
+            let what = format!("{}: {what}", path.file_name().unwrap().display());
+            let mut standalone = 0;
+            done(unsafe { ba_ffi::ba_scene_new(&mut standalone) }, "new");
+            import(standalone);
+            act(standalone);
+            let mut engine = NativeEngine::new().unwrap();
+            in_live_scene(&mut engine, |scene| {
+                import(scene);
+                act(scene);
+            });
+            let mut opened = NativeEngine::from_bytes(engine.exact_save()).unwrap();
+            for frame in (*start..start + 9).chain([start + 31]) {
+                let mut want = ba_ffi::BaBounds::default();
+                let mut part = 0;
+                unsafe {
+                    done(ba_ffi::ba_scene_frame(standalone, frame), "frame");
+                    done(ba_ffi::ba_scene_part(standalone, 0, c"Post".as_ptr(), &mut part), "part");
+                    done(ba_ffi::ba_object_bounds(standalone, part, 1, &mut want), "bounds");
+                }
+                for engine in [&mut engine, &mut opened] {
+                    engine.frame_set(frame as i32).unwrap();
+                    let mesh = engine.evaluated_mesh_named("Post").unwrap();
+                    let to = model::matrix(&mesh.transform);
+                    let points = mesh.positions.iter().map(|&p| to.transform_point3(p.into()));
+                    let (min, max) = points.fold((glam::Vec3::MAX, glam::Vec3::MIN), |(a, b), p| (a.min(p), b.max(p)));
+                    let far = min.distance(want.min.into()).max(max.distance(want.max.into()));
+                    assert!(far < 2e-3, "{what}, frame {frame}: {min} {max}, not {want:?}");
+                }
+            }
+            unsafe { ba_ffi::ba_scene_free(standalone) };
+        }
+        let mut engine = NativeEngine::new().unwrap();
+        in_live_scene(&mut engine, |scene| {
+            import(scene);
+            let nobody = unsafe {
+                ba_ffi::ba_scene_asset_pose(scene, 0, 3, c"Tail".as_ptr(), 0.1, 0.0, 0.0)
+            };
+            assert_eq!(nobody, ba_ffi::BaStatus::InvalidArgument);
+            assert!(ba_ffi::last_error_string().contains("unknown joint 'Tail'"));
+        });
+    }
+}
+
+/// A script keys single bones of an armature, or of the one that moves a mesh.
+#[test]
+fn scripts_key_the_bones_of_a_rig() {
+    let mut engine = rigged_post();
+    in_live_scene(&mut engine, |scene| {
+        let half = std::f32::consts::FRAC_1_SQRT_2;
+        type Key = (&'static std::ffi::CStr, u32, [f32; 4], Option<[f32; 3]>);
+        let keys: [Key; 3] = [
+            (c"PostRig", 0, [0.0, 0.0, 0.0, 1.0], Some([0.0; 3])),
+            (c"Post", 10, [half, 0.0, 0.0, half], Some([0.0, 0.5, 0.0])),
+            (c"Post", 20, [0.0, 0.0, 0.0, 1.0], None),
+        ];
+        for (name, frame, turn, offset) in keys {
+            let mut id = 0;
+            unsafe {
+                done(ba_ffi::ba_scene_find_object(scene, name.as_ptr(), &mut id), "find");
+                let offset = offset.as_ref().map_or(std::ptr::null(), |o: &[f32; 3]| o.as_ptr());
+                let bone = c"Upper".as_ptr();
+                done(ba_ffi::ba_armature_set_bone_pose(scene, id, bone, frame, turn.as_ptr(), offset), "key");
+            }
+        }
+    });
+    let tip = |engine: &mut NativeEngine, frame| {
+        engine.frame_set(frame).unwrap();
+        engine.evaluated_mesh_named("Post").unwrap().positions[9]
+    };
+    assert_eq!(tip(&mut engine, 0), [0.2, 0.0, 2.0]);
+    // The bone stands on z = 1 and points up: a quarter about its x lays it down along -y,
+    // half a unit further up.
+    let [x, y, z] = tip(&mut engine, 10);
+    assert!((x - 0.2).abs() < 1e-4 && (y.abs() - 1.0).abs() < 1e-4 && (z - 1.5).abs() < 1e-4, "{x} {y} {z}");
+}

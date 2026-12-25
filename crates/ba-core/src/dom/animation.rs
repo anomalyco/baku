@@ -707,14 +707,44 @@ fn upsert_curve(
     Ok(())
 }
 
+const FMODIFIER_TYPE_CYCLES: i64 = 4;
+
+/// Repeat a curve after its last key, or no longer.
+fn set_repeating(e: &mut Edit<'_>, namespace_owner: u64, curve: u64, repeat: bool) -> Result<()> {
+    let key = Key::data(namespace_owner, curve);
+    let cycles: Vec<(u64, u64)> = (e.value(key)?.list("modifiers"))
+        .filter(|modifier| modifier.int("type") == FMODIFIER_TYPE_CYCLES)
+        .map(|modifier| (modifier.old(), modifier.ptr("data")))
+        .collect();
+    for (modifier, data) in cycles {
+        e.unlink(key, "modifiers", Key::data(namespace_owner, modifier))?;
+        e.delete(Key::data(namespace_owner, modifier))?;
+        if data != 0 {
+            e.delete(Key::data(namespace_owner, data))?;
+        }
+    }
+    if repeat {
+        let data = e.add(namespace_owner, "FMod_Cycles", 1)?;
+        e.int(data, "after_mode", 1)?; // FCM_EXTRAPOLATE_CYCLIC
+        let modifier = e.add(namespace_owner, "FModifier", 1)?;
+        e.int(modifier, "type", FMODIFIER_TYPE_CYCLES)?;
+        e.floats(modifier, "influence", &[1.])?;
+        e.ptr(modifier, "data", data.old)?;
+        e.push(key, "modifiers", modifier)?;
+    }
+    Ok(())
+}
+
 /// Add linear keys to the curve of one component, or start it with them.
 /// `keys` are (frame, value) in rising frame order, one per frame.
+/// With `replace`, those are all keys it has then.
 fn upsert_curve_keys(
     e: &mut Edit<'_>,
     container: &mut Container,
     path: &str,
     array_index: i32,
     keys: &[(f32, f32)],
+    replace: bool,
 ) -> Result<()> {
     // BEZT_IPO_LIN: a sampled motion is not eased between its samples.
     let linear = |&(frame, value): &(f32, f32)| KeyData {
@@ -729,7 +759,7 @@ fn upsert_curve_keys(
         let mut curve = container.curves[index].clone();
         curve
             .keys
-            .retain(|old| !keys.iter().any(|(frame, _)| *frame == old.frame));
+            .retain(|old| !replace && !keys.iter().any(|(frame, _)| *frame == old.frame));
         curve.keys.extend(keys.iter().map(linear));
         curve.keys.sort_by(|a, b| a.frame.total_cmp(&b.frame));
         update_fcurve(e, container.namespace_owner, &mut curve)?;
@@ -1746,7 +1776,7 @@ impl NativeEngine {
         self.edit(move |e| {
             let mut container = prepared_container(e, &owner)?;
             for (array_index, keys) in components.iter().enumerate() {
-                upsert_curve_keys(e, &mut container, &action_path, array_index as i32, keys)?;
+                upsert_curve_keys(e, &mut container, &action_path, array_index as i32, keys, false)?;
             }
             finalize_container(e, &container)?;
             Ok(())
@@ -1760,6 +1790,43 @@ impl NativeEngine {
         &mut self,
         h: Handle,
         channels: &[(String, Vec<(f64, Vec<f32>)>)],
+    ) -> Result<()> {
+        self.write_keyframes(h, channels, false)
+    }
+
+    /// Like [`Self::keyframes_insert_batch`] for the properties of an ID, but the given keys
+    /// take the place of all that a property had. They repeat after the last one, or no longer.
+    #[allow(clippy::type_complexity)]
+    pub fn keyframes_replace(
+        &mut self,
+        h: Handle,
+        channels: &[(String, Vec<(f64, Vec<f32>)>)],
+        repeat: bool,
+    ) -> Result<()> {
+        self.transaction(|engine| {
+            engine.write_keyframes(h, channels, true)?;
+            let Some((action, slot)) = engine.bound_action(h)? else {
+                return Ok(());
+            };
+            let owner = action.owner();
+            let action = ba_blend::rig::action(engine.value(action)?)
+                .ok_or_else(|| ShimError::invalid("invalid action data"))?;
+            let curves: Vec<u64> = (action.slot_fcurves(slot))
+                .filter(|curve| channels.iter().any(|(path, _)| *path == curve.rna_path))
+                .map(|curve| curve.old)
+                .collect();
+            engine.edit(move |e| {
+                (curves.into_iter()).try_for_each(|curve| set_repeating(e, owner, curve, repeat))
+            })
+        })
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn write_keyframes(
+        &mut self,
+        h: Handle,
+        channels: &[(String, Vec<(f64, Vec<f32>)>)],
+        replace: bool,
     ) -> Result<()> {
         type PreparedChannel = (String, Vec<Vec<(f32, f32)>>);
         if channels.is_empty() {
@@ -1875,7 +1942,8 @@ impl NativeEngine {
             } else {
                 for (action_path, components) in &prepared {
                     for (array_index, keys) in components.iter().enumerate() {
-                        upsert_curve_keys(e, &mut container, action_path, array_index as i32, keys)?;
+                        let index = array_index as i32;
+                        upsert_curve_keys(e, &mut container, action_path, index, keys, replace)?;
                     }
                 }
             }

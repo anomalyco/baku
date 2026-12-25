@@ -17,13 +17,13 @@ use std::sync::Arc;
 
 const ASSET_COUNT_KEY: &str = "ba_asset_count";
 
-fn engine_err(e: impl std::fmt::Display) -> Failure {
+pub(super) fn engine_err(e: impl std::fmt::Display) -> Failure {
     (BaStatus::Engine, format!("{e:#}"))
 }
 fn io_err(e: std::io::Error) -> Failure {
     (BaStatus::Io, e.to_string())
 }
-fn dom<T>(r: ba_core::dom::Result<T>) -> Result<T> {
+pub(super) fn dom<T>(r: ba_core::dom::Result<T>) -> Result<T> {
     r.map_err(super::shim_err)
 }
 fn anyhow_err(e: anyhow::Error) -> Failure {
@@ -1102,14 +1102,14 @@ fn store_placements(
     dom(ctx.engine.idprop_set(scene, key, json!(flat)))
 }
 
-fn push_len_str(out: &mut Vec<u8>, s: &str) -> Result {
+pub(super) fn push_len_str(out: &mut Vec<u8>, s: &str) -> Result {
     let len = u32::try_from(s.len()).map_err(|_| invalid("asset metadata string too long"))?;
     out.extend_from_slice(&len.to_le_bytes());
     out.extend_from_slice(s.as_bytes());
     Ok(())
 }
 
-fn take_u32(bytes: &[u8], pos: &mut usize) -> Result<u32> {
+pub(super) fn take_u32(bytes: &[u8], pos: &mut usize) -> Result<u32> {
     let end = pos
         .checked_add(4)
         .ok_or_else(|| invalid("corrupt asset metadata"))?;
@@ -1122,7 +1122,7 @@ fn take_u32(bytes: &[u8], pos: &mut usize) -> Result<u32> {
     Ok(u32::from_le_bytes(chunk))
 }
 
-fn take_len_str(bytes: &[u8], pos: &mut usize) -> Result<String> {
+pub(super) fn take_len_str(bytes: &[u8], pos: &mut usize) -> Result<String> {
     let len = take_u32(bytes, pos)? as usize;
     let end = pos
         .checked_add(len)
@@ -1298,6 +1298,9 @@ fn store_imported_asset_meta(
     store_strings(ctx, scene, &placed_key(asset_id), &placed)?;
     store_placements(ctx, scene, &base_key(asset_id), &bases)?;
     store_placements(ctx, scene, &pose_key(asset_id), &[UNPLACED])?;
+    for (rig, joints) in imported.joints {
+        super::rigs::store_joints(ctx.engine, rig, joints)?;
+    }
     let entries = (imported.parts.into_iter())
         .map(|(name, object)| (name, ctx.intern_object(object)))
         .collect();
@@ -1353,6 +1356,7 @@ fn append_blend_objects(ctx: &mut EngineCtx<'_>, path: &Path) -> Result<crate::H
     Ok(crate::HostImport {
         parts: names.into_iter().zip(handles).collect(),
         others,
+        joints: Vec::new(),
     })
 }
 
@@ -1376,9 +1380,7 @@ fn import_objects(ctx: &mut EngineCtx<'_>, path: &str, kind: Option<u32>) -> Res
         };
         let mut rigged = false;
         for &(_, object) in &imported.parts {
-            for modifier in dom(ctx.engine.modifiers(object))? {
-                rigged |= dom(ctx.engine.modifier_kind(modifier))? == "ARMATURE";
-            }
+            rigged |= super::rigs::rig_of(ctx.engine, object)?.is_some();
         }
         if kind.is_some_and(|kind| kind >= 2) && !rigged {
             return Err(invalid("no bound skin"));
@@ -1502,8 +1504,8 @@ fn legacy_import_asset(ctx: &mut EngineCtx<'_>, path: &Path, kind: Option<u32>) 
         parts.push((names.get(i).unwrap_or(&mesh_name).clone(), object));
     }
 
-    let others = Vec::new();
-    store_imported_asset_meta(ctx, asset_id, crate::HostImport { parts, others })?;
+    let (others, joints) = (Vec::new(), Vec::new());
+    store_imported_asset_meta(ctx, asset_id, crate::HostImport { parts, others, joints })?;
     ctx.mark_edited();
     Ok(asset_id)
 }
@@ -1566,23 +1568,100 @@ fn apply_asset_placement(ctx: &mut EngineCtx<'_>, asset_id: u32) -> Result {
     let placement = mat4_from_trs(loc, rot, scale);
     let bases = read_placements(ctx, scene, &base_key(asset_id));
     let placed = read_strings(ctx, scene, &placed_key(asset_id))?;
+    if ctx.engine.find(Kind::Object, &mover_name(asset_id)).is_ok() {
+        let holder = holder(ctx, asset_id)?;
+        return place(ctx, holder, placement);
+    }
     for (name, [base_loc, base_rot, base_scale]) in placed.iter().zip(bases) {
         let Ok(object) = ctx.engine.find(Kind::Object, name) else {
             continue;
         };
         if moves_by_keys(ctx, object)? {
             // Its keys would undo a placement of its own.
-            let holder = format!("Asset.{asset_id}");
-            let holder = match ctx.engine.find(Kind::Object, &holder) {
-                Ok(holder) => holder,
-                Err(_) => dom(ctx.engine.create_object(&holder, None))?,
-            };
+            let holder = holder(ctx, asset_id)?;
             place(ctx, holder, placement)?;
             dom(ctx.engine.set_ptr(object, "parent", Some(holder)))?;
         } else {
             place(ctx, object, placement * mat4_from_trs(base_loc, base_rot, base_scale))?;
         }
     }
+    Ok(())
+}
+
+fn mover_name(asset_id: u32) -> String {
+    format!("Asset.{asset_id}.Motion")
+}
+
+/// The empty that carries an asset where its objects cannot be placed themselves.
+fn holder(ctx: &mut EngineCtx<'_>, asset_id: u32) -> Result<Handle> {
+    let name = format!("Asset.{asset_id}");
+    match ctx.engine.find(Kind::Object, &name) {
+        Ok(holder) => Ok(holder),
+        Err(_) => dom(ctx.engine.create_object(&name, None)),
+    }
+}
+
+/// The empty that moves an asset as a whole, within the one that places it.
+fn mover(ctx: &mut EngineCtx<'_>, asset_id: u32) -> Result<Handle> {
+    let name = mover_name(asset_id);
+    if let Ok(mover) = ctx.engine.find(Kind::Object, &name) {
+        return Ok(mover);
+    }
+    let holder = holder(ctx, asset_id)?;
+    let mover = dom(ctx.engine.create_object(&name, None))?;
+    dom(ctx.engine.set_ptr(mover, "parent", Some(holder)))?;
+    let scene = dom(ctx.engine.active_scene())?;
+    let bases = read_placements(ctx, scene, &base_key(asset_id));
+    let placed = read_strings(ctx, scene, &placed_key(asset_id))?;
+    for (name, [loc, rot, scale]) in placed.iter().zip(bases) {
+        if let Ok(object) = ctx.engine.find(Kind::Object, name) {
+            if !moves_by_keys(ctx, object)? {
+                place(ctx, object, mat4_from_trs(loc, rot, scale))?;
+            }
+            dom(ctx.engine.set_ptr(object, "parent", Some(mover)))?;
+        }
+    }
+    apply_asset_placement(ctx, asset_id)?;
+    Ok(mover)
+}
+
+/// The mesh objects of an asset.
+fn asset_parts(ctx: &EngineCtx<'_>, asset_id: u32) -> Result<Vec<Handle>> {
+    if let Some(entries) = ctx.map.assets.get(asset_id as usize).filter(|e| !e.is_empty()) {
+        return entries.iter().map(|&(_, id)| ctx.resolve_object(id)).collect();
+    }
+    let scene = dom(ctx.engine.active_scene())?;
+    let names = read_string_pairs(ctx, scene, &names_key(asset_id))?;
+    if names.is_empty() {
+        return Err(invalid("unknown asset"));
+    }
+    let found = names.iter().filter_map(|(_, name)| ctx.engine.find(Kind::Object, name).ok());
+    Ok(found.collect())
+}
+
+fn held_key(asset_id: u32) -> String {
+    format!("ba_asset_{asset_id}_joints")
+}
+
+/// Play a motion clip on an asset from frame `start` on. Before it the first frame of the
+/// clip stands.
+pub(crate) fn asset_motion(
+    ctx: &mut EngineCtx<'_>,
+    asset_id: u32,
+    clip: &ba_anim::bmot::BmotClip,
+    start: u32,
+) -> Result {
+    let scene = dom(ctx.engine.active_scene())?;
+    let parts = asset_parts(ctx, asset_id)?;
+    let held = super::rigs::read_held(ctx, scene, &held_key(asset_id))?;
+    let path = super::rigs::play(ctx, &parts, &held, clip, start)?;
+    let moved = ctx.engine.find(Kind::Object, &mover_name(asset_id)).is_ok();
+    if path.is_some() || moved {
+        let path = path.unwrap_or_else(|| vec![(f64::from(start), vec![0.0; 3])]);
+        let mover = mover(ctx, asset_id)?;
+        dom(ctx.engine.keyframes_replace(mover, &[("location".to_owned(), path)], clip.looping))?;
+    }
+    ctx.mark_edited();
     Ok(())
 }
 
@@ -1597,15 +1676,9 @@ fn place(ctx: &mut EngineCtx<'_>, object: Handle, matrix: Mat4) -> Result {
 
 /// Whether an action moves the object itself, not only its bones.
 fn moves_by_keys(ctx: &EngineCtx<'_>, object: Handle) -> Result<bool> {
-    let Some((action, slot)) = dom(ctx.engine.bound_action(object))? else {
-        return Ok(false);
-    };
-    let action = ba_blend::rig::action(dom(ctx.engine.value(action))?)
-        .ok_or_else(|| invalid("invalid action data"))?;
-    let moves = |path: &str| {
+    super::rigs::animates(ctx.engine, object, &|path| {
         path == "location" || path == "scale" || path.starts_with("rotation_")
-    };
-    Ok(action.slot_fcurves(slot).any(|curve| moves(&curve.rna_path)))
+    })
 }
 
 pub(crate) fn asset_pose(
@@ -1635,9 +1708,12 @@ pub(crate) fn asset_pose(
             apply_asset_placement(ctx, asset_id)?;
         }
         3 => {
-            return Err(invalid(&format!(
-                "joint '{name}' of an imported rig cannot be posed in a live scene yet"
-            )));
+            let scene = dom(ctx.engine.active_scene())?;
+            let parts = asset_parts(ctx, asset_id)?;
+            let mut held = super::rigs::read_held(ctx, scene, &held_key(asset_id))?;
+            let turn = Quat::from_euler(EulerRot::ZYX, z, y, x);
+            super::rigs::pose_joint(ctx, &parts, &mut held, name, turn)?;
+            super::rigs::store_held(ctx, scene, &held_key(asset_id), &held)?;
         }
         _ => return Err(invalid("invalid pose channel or scale")),
     }
@@ -1776,10 +1852,6 @@ pub(crate) fn ext_state_set(
     Ok(())
 }
 
-fn escape_path_name(name: &str) -> String {
-    name.replace('\\', "\\\\").replace('"', "\\\"")
-}
-
 pub(crate) fn armature_set_bone_pose(
     ctx: &mut EngineCtx<'_>,
     obj_id: u32,
@@ -1806,32 +1878,7 @@ pub(crate) fn armature_set_bone_pose(
         Quat::IDENTITY
     };
     let obj = ctx.resolve_object(obj_id)?;
-    let is_armature = ctx
-        .engine
-        .value(obj)
-        .ok()
-        .and_then(|v| v.follow("data").map(|d| d.ty() == "bArmature"))
-        .unwrap_or(false);
-    if !is_armature {
-        return Err(invalid("expected an armature object"));
-    }
-    let _ = dom(ctx.engine.ensure_object_pose(obj))?;
-    let base = format!("pose.bones[\"{}\"]", escape_path_name(bone_name));
-    let rot_path = format!("{base}.rotation_quaternion");
-    dom(ctx
-        .engine
-        .set_json(obj, &format!("{base}.rotation_mode"), json!("QUATERNION")))?;
-    dom(ctx.engine.set_json(obj, &rot_path, json!(q.to_array())))?;
-    dom(ctx
-        .engine
-        .keyframe_insert(obj, &rot_path, -1, Some(f64::from(frame))))?;
-    if let Some(loc) = loc_xyz {
-        let loc_path = format!("{base}.location");
-        dom(ctx.engine.set_json(obj, &loc_path, json!(loc)))?;
-        dom(ctx
-            .engine
-            .keyframe_insert(obj, &loc_path, -1, Some(f64::from(frame))))?;
-    }
+    super::rigs::key_bone(ctx, obj, bone_name, frame, q, loc_xyz)?;
     ctx.mark_edited();
     Ok(())
 }

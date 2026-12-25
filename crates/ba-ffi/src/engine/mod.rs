@@ -23,6 +23,7 @@ pub(crate) mod object_ops;
 pub(crate) mod overlay;
 pub(crate) mod scene_ops;
 pub(crate) mod shader_ops;
+mod rigs;
 pub(crate) mod spatial_render;
 pub use doc_fallback::*;
 #[cfg(feature = "test-hooks")]

@@ -1559,12 +1559,18 @@ pub type HostBakeFn =
 pub type HostExportFn =
     dyn FnMut(&mut ba_core::dom::NativeEngine, &serde_json::Value) -> anyhow::Result<serde_json::Value>;
 
+/// The joint's name, the bone that stands for it, and the rotation from the joint's axes to
+/// those of the bone.
+pub type HostJoint = (String, String, [f32; 4]);
+
 /// What an import added to the document.
 pub struct HostImport {
     /// The mesh objects with the names they have in the file.
     pub parts: Vec<(String, ba_core::dom::Handle)>,
     /// The other objects, such as armatures.
     pub others: Vec<ba_core::dom::Handle>,
+    /// The joints of armatures where those had axes of their own in the file.
+    pub joints: Vec<(ba_core::dom::Handle, Vec<HostJoint>)>,
 }
 
 /// Adds the objects of a file to the document, or nothing if it cannot read such files.

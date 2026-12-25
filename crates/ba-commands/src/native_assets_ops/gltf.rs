@@ -1597,6 +1597,7 @@ fn read_skin(
             head: start.to_array(),
             tail: tail.to_array(),
             parent,
+            axes: Some(world(joint).to_scale_rotation_translation().1.normalize().to_array()),
         });
     }
     let bound = nodes

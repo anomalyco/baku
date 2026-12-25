@@ -537,6 +537,8 @@ pub struct Joint {
     pub tail: [f32; 3],
     /// Index of the parent joint in the skin.
     pub parent: Option<usize>,
+    /// The joint's own axes at rest, where they are not those of the bone.
+    pub axes: Option<[f32; 4]>,
 }
 
 /// The joints a skinned mesh's weights name by index.

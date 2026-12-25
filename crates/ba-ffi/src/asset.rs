@@ -514,6 +514,14 @@ pub unsafe extern "C" fn ba_scene_motion(
     path: *const c_char,
     start: u32,
 ) -> BaStatus {
+    if engine::is_engine_scene(scene) {
+        return boundary(|| {
+            let clip = BmotClip::read_from_file(unsafe { path_text(path)? }).map_err(engine)?;
+            engine::with_engine(scene, |ctx| {
+                engine::spatial_render::asset_motion(ctx, id, &clip, start)
+            })
+        });
+    }
     film::edit(scene, |d| {
         let a = asset(d, id)?;
         let clip = BmotClip::read_from_file(unsafe { path_text(path)? }).map_err(engine)?;

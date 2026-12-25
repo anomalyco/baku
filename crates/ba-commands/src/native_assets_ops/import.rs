@@ -8,7 +8,9 @@ use super::{
 };
 use ba_core::dom::{Kind, NativeEngine};
 use ba_protocol::{CommandError, ErrorCode};
+use glam::{Mat4, Quat};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
 
@@ -110,10 +112,27 @@ pub fn objects(
         handles.push(ctx.engine.find(Kind::Object, name)?);
     }
     let others = handles.split_off(model.meshes.len());
+    let mut joints = Vec::new();
+    for ((skin, names), &rig) in model.skins.iter().zip(&built.bones).zip(&others) {
+        let armature = ctx.engine.ptr(rig, "data")?;
+        let mut rest = HashMap::new();
+        for bone in ctx.engine.bones(armature.ok_or_else(|| failed("an armature has no data"))?)? {
+            let value = ctx.engine.value(bone)?;
+            let matrix = Mat4::from_cols_array(&value.floats::<16>("arm_mat"));
+            rest.insert(value.string("name").to_owned(), Quat::from_mat4(&matrix).normalize());
+        }
+        let own = (skin.joints.iter().zip(names)).filter_map(|(joint, bone)| {
+            let to_bone = rest.get(bone)?.inverse() * Quat::from_array(joint.axes?);
+            Some((joint.name.clone(), bone.clone(), to_bone.normalize().to_array()))
+        });
+        joints.push((rig, own.collect()));
+    }
+    joints.retain(|(_, joints): &(_, Vec<_>)| !joints.is_empty());
     let names = model.meshes.into_iter().map(|mesh| mesh.name);
     Ok(Some(ba_ffi::HostImport {
         parts: names.zip(handles).collect(),
         others,
+        joints,
     }))
 }
 

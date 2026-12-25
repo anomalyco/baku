@@ -44,10 +44,12 @@ pub fn Humanoid.rot(h: Humanoid, x: f32, y: f32, z: f32) -> Humanoid needs { Bak
     h.asset.rot(x,y,z)?
     h
 }
+/// Turns a joint about its own axes, x first, and holds it there. Joints have the names of the file.
 pub fn Humanoid.pose(h: Humanoid, joint: str, x: f32, y: f32, z: f32) -> Humanoid needs { Baku } fails { BaError } {
     asset_pose(h.asset,3,joint,x,y,z)?
     h
 }
+/// Plays a `.bmot` clip from frame `start` on, as keys on the rig. Joints that were posed stay.
 pub fn Humanoid.motion(h: Humanoid, path: str, start: u32) -> Humanoid needs { Baku } fails { BaError } {
     provide { std.mem.Arena } { expect_ok(Baku.motion(h.asset.scene.handle,h.asset.id,cstr(path)?,start))? }
     h

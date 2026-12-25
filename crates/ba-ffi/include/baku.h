@@ -97,6 +97,10 @@ BaStatus ba_scene_part(BaScene, uint32_t asset, const char *name, uint32_t *mesh
 /* 0 location, 1 rotation, 2 scale, 3 local bone rotation (name required). */
 BaStatus ba_scene_asset_pose(BaScene, uint32_t asset, uint32_t channel,
                              const char *name, float x, float y, float z);
+/* In a live scene the clip becomes keys of the rig, one per frame from start on, and
+ * takes the place of what moved these joints before; until start its first frame stands.
+ * A clip that repeats does so for good. If it walks, an empty Asset.<n>.Motion carries the
+ * asset. Joints that were posed keep their pose. */
 BaStatus ba_scene_motion(BaScene, uint32_t asset, const char *bmot, uint32_t start);
 /* One (u,v) per face corner in index order. */
 BaStatus ba_scene_uv(BaScene scene, uint32_t mesh_id, const float *uv, size_t corners);

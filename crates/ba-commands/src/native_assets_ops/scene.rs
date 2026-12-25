@@ -619,6 +619,7 @@ pub fn collect(
                                 head: arm_mat.transform_point3(Vec3::from_array(*head)).to_array(),
                                 tail: arm_mat.transform_point3(Vec3::from_array(*tail)).to_array(),
                                 parent: p_idx,
+                                axes: None,
                             }
                         })
                         .collect();
@@ -958,6 +959,8 @@ pub struct BuildOptions {
 #[derive(Default)]
 pub struct Built {
     pub objects: Vec<String>,
+    /// The bones of every skin, one for each of its joints.
+    pub bones: Vec<Vec<String>>,
     pub datablocks: BTreeMap<String, Vec<String>>,
     pub warnings: Vec<String>,
 }
@@ -1890,6 +1893,7 @@ pub fn build(
         for skin in &model.skins {
             let (object, bones) = create_armature(engine, skin)?;
             armatures.push(name_of(engine, object)?);
+            built.bones.push(bones.clone());
             rigs.push((object, bones));
         }
         for source in &model.meshes {

@@ -824,6 +824,7 @@ fn read_skin(
             head: start.as_vec3().to_array(),
             tail: tail.as_vec3().to_array(),
             parent: parents[slot],
+            axes: None,
         });
     }
     let mut weights = vec![Vec::new(); vertices];
