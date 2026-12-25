@@ -127,10 +127,60 @@ fn polySupportPoint(s: State, inf: Info, dir: vec3f) -> vec3f {
     return sum / f32(n);
 }
 
+fn polyInside(s: State, inf: Info, p: vec3f, tol: f32) -> bool {
+    if (inf.geo.x == 1u) {
+        return all(abs(inverseRotate(s.q, p - s.p.xyz)) <= inf.dim.xyz + vec3f(tol));
+    }
+    let l = inverseRotate(s.q, p - s.p.xyz);
+    for (var i = 0u; i < inf.geo.z; i = i + 1u) {
+        let t = triangles[inf.geo.y + i];
+        let n = cross(t.b.xyz - t.a.xyz, t.c.xyz - t.a.xyz);
+        if (dot(n, l - t.a.xyz) > tol * sqrt(dot(n, n))) { return false; }
+    }
+    return true;
+}
+
+// The unique vertices of one body within another, summed by how far they are beyond the
+// plane `limit` along `dir`, with the sum of those weights.
+fn polyPressing(s: State, inf: Info, other: State, io: Info, dir: vec3f, limit: f32, slop: f32) -> vec4f {
+    var pts: array<vec3f, 24>;
+    var n = 0u;
+    var sum = vec4f(0.0);
+    let isBox = inf.geo.x == 1u;
+    let cnt = select(inf.geo.z * 3u, 8u, isBox);
+    for (var i = 0u; i < cnt; i = i + 1u) {
+        var w = vec3f(0.0);
+        if (isBox) {
+            w = polyToWorld(s, polyBoxCornerLocal(inf, i));
+        } else {
+            w = polyToWorld(s, polyTriVert(triangles[inf.geo.y + i / 3u], i % 3u));
+        }
+        let weight = dot(w, dir) - limit + slop;
+        if (weight <= 0.0 || n >= 24u || !polyInside(other, io, w, slop)) { continue; }
+        var dup = false;
+        for (var j = 0u; j < n; j = j + 1u) {
+            let dd = pts[j] - w;
+            if (dot(dd, dd) < 1e-8) { dup = true; break; }
+        }
+        if (dup) { continue; }
+        pts[n] = w;
+        n = n + 1u;
+        sum = sum + weight * vec4f(w, 1.0);
+    }
+    return sum;
+}
+
+// Where two bodies press on each other: the middle of the vertices of either that are
+// within the other, deeper ones counting more, so that it does not jump when a body tips.
+// The middle of a whole face would pull it to the centre of a floor.
 fn polyFacePoint(a: State, ia: Info, b: State, ib: Info, n: vec3f) -> vec3f {
-    let pa = polySupportPoint(a, ia, -n);
-    let pb = polySupportPoint(b, ib, n);
-    return 0.5 * (pa + pb);
+    let slop = 5e-3 * min(ia.dim.w, ib.dim.w);
+    let top = dot(polySupportWorld(b, ib, n), n);
+    let bottom = dot(polySupportWorld(a, ia, -n), n);
+    let sum = polyPressing(a, ia, b, ib, -n, -top, slop) + polyPressing(b, ib, a, ia, n, bottom, slop);
+    if (sum.w > 0.0) { return sum.xyz / sum.w; }
+    // Edges that cross without a vertex in the other body.
+    return 0.5 * (polySupportPoint(a, ia, -n) + polySupportPoint(b, ib, n));
 }
 
 struct PolyEdge {
@@ -372,6 +422,7 @@ struct PolySat {
     point: vec3f,
     hit: u32,
     sep: u32,
+    face: u32,
 }
 
 fn polySatAxis(a: State, ia: Info, b: State, ib: Info, axisRaw: vec3f,
@@ -402,13 +453,14 @@ fn polySatAxis(a: State, ia: Info, b: State, ib: Info, axisRaw: vec3f,
         let sp = polyClosestSegments(ea.a, ea.b, eb.a, eb.b);
         point = 0.5 * (sp.p + sp.q);
     } else {
-        point = polyFacePoint(a, ia, b, ib, n);
+        // Found once the axis is, see polyConvexConvex.
+        return PolySat(depth, n, point, 1u, 0u, 1u);
     }
-    return PolySat(depth, n, point, 1u, 0u);
+    return PolySat(depth, n, point, 1u, 0u, 0u);
 }
 
 fn polyConvexConvex(a: State, ia: Info, b: State, ib: Info) -> Contact {
-    var st = PolySat(1e30, vec3f(0.0, 0.0, 0.0), vec3f(0.0, 0.0, 0.0), 0u, 0u);
+    var st = PolySat(1e30, vec3f(0.0, 0.0, 0.0), vec3f(0.0, 0.0, 0.0), 0u, 0u, 0u);
     let zedge = PolyEdge(vec3f(0.0, 0.0, 0.0), vec3f(0.0, 0.0, 0.0));
     // Face normals of A.
     if (ia.geo.x == 1u) {
@@ -459,6 +511,7 @@ fn polyConvexConvex(a: State, ia: Info, b: State, ib: Info) -> Contact {
         }
     }
     if (st.sep != 0u || st.hit == 0u) { return miss(); }
+    if (st.face != 0u) { st.point = polyFacePoint(a, ia, b, ib, st.normal); }
     return Contact(st.normal, st.depth, st.point);
 }
 
@@ -503,11 +556,11 @@ fn polySatAxisTri(a: State, ia: Info, tri: Triangle, axisRaw: vec3f,
         let cb = polyClosestPointTriangle(ca,tri.a.xyz,tri.b.xyz,tri.c.xyz);
         point = 0.5 * (ca + cb);
     }
-    return PolySat(depth, n, point, 1u, 0u);
+    return PolySat(depth, n, point, 1u, 0u, 0u);
 }
 
 fn polyConvexTri(a: State, ia: Info, tri: Triangle) -> Contact {
-    var st = PolySat(1e30, vec3f(0.0, 0.0, 0.0), vec3f(0.0, 0.0, 0.0), 0u, 0u);
+    var st = PolySat(1e30, vec3f(0.0, 0.0, 0.0), vec3f(0.0, 0.0, 0.0), 0u, 0u, 0u);
     let zedge = PolyEdge(vec3f(0.0, 0.0, 0.0), vec3f(0.0, 0.0, 0.0));
     // Faces of A.
     if (ia.geo.x == 1u) {
@@ -612,7 +665,7 @@ fn polySphereMesh(a: State, ia: Info, b: State, ib: Info) -> Contact {
 }
 
 fn polyCapsuleTriInterior(s0: vec3f, s1: vec3f, r: f32, tri: Triangle) -> Contact {
-    var st = PolySat(1e30, vec3f(0.0, 0.0, 0.0), vec3f(0.0, 0.0, 0.0), 0u, 0u);
+    var st = PolySat(1e30, vec3f(0.0, 0.0, 0.0), vec3f(0.0, 0.0, 0.0), 0u, 0u, 0u);
     let axes = array<vec3f, 4>(
         cross(tri.b.xyz - tri.a.xyz, tri.c.xyz - tri.a.xyz),
         cross(tri.b.xyz - tri.a.xyz, s1 - s0),
@@ -636,7 +689,7 @@ fn polyCapsuleTriInterior(s0: vec3f, s1: vec3f, r: f32, tri: Triangle) -> Contac
         if (dot(s1, n) < dot(s0, n)) { e = s1; }
         let ca = e - n * r;
         let cb = polyTriSupportPoint(tri, n);
-        st = PolySat(depth, n, 0.5 * (ca + cb), 1u, 0u);
+        st = PolySat(depth, n, 0.5 * (ca + cb), 1u, 0u, 0u);
     }
     if (st.hit == 0u) { return miss(); }
     return Contact(st.normal, st.depth, st.point);
@@ -789,11 +842,11 @@ fn polyHullCapsuleAxis(hull: State, hi: Info, s0: vec3f, s1: vec3f, r: f32,
         let cb = e + n * r;
         point = 0.5 * (ca + cb);
     }
-    return PolySat(depth, n, point, 1u, 0u);
+    return PolySat(depth, n, point, 1u, 0u, 0u);
 }
 
 fn polyHullCapsuleSat(hull: State, hi: Info, s0: vec3f, s1: vec3f, r: f32) -> Contact {
-    var st = PolySat(1e30, vec3f(0.0, 0.0, 0.0), vec3f(0.0, 0.0, 0.0), 0u, 0u);
+    var st = PolySat(1e30, vec3f(0.0, 0.0, 0.0), vec3f(0.0, 0.0, 0.0), 0u, 0u, 0u);
     let zedge = PolyEdge(vec3f(0.0, 0.0, 0.0), vec3f(0.0, 0.0, 0.0));
     let cnt = hi.geo.z;
     for (var i = 0u; i < cnt; i = i + 1u) {
