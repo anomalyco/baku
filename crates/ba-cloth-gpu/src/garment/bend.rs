@@ -35,15 +35,19 @@ const FAST: f64 = 0.001;
 const CALM: f64 = 25.;
 /// Length of cloth over which `Material::crease_angle` is measured, m.
 const CREASE_SPAN: f32 = 0.01;
+/// Weighted Gershgorin (Collatz–Wielandt) sweeps on `|M^{-1} K|` used to tighten
+/// the rigorous spectral-radius upper bound in `Net::pace`.
+const PACE_SWEEPS: usize = 4;
+/// Width of one coalesced warp tile in `gather`, `follow`, and `push`.
+const TILE: usize = 32;
+const WG_FOLD: u32 = 128;
+const WG_TORQUE: u32 = 256;
 
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-struct Fold {
-    ids: [u32; 4],
-    /// Squared heights of its triangles over the edge, at rest.
-    heights: [f32; 2],
-    pad: [u32; 2],
-}
+const FLAG_FIRST: u32 = 1;
+const FLAG_LAST: u32 = 2;
+const FLAG_SECOND: u32 = 4;
+const FLAG_SPOKE_OVERFLOW: u32 = 8;
+const FLAG_HAS_SLIP: u32 = 16;
 
 /// How a fold turns into a crease.
 #[repr(C)]
@@ -60,7 +64,7 @@ struct Slip {
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Node {
-    /// Range of `Net::spokes`, without its end.
+    /// Range of `Net::spokes` (on CPU) or overflow `spokes` (on GPU), without its end.
     spokes: [u32; 2],
     vertex: u32,
     /// Growth of the moment with its square, and damping time, s.
@@ -106,7 +110,7 @@ struct Pass {
     step: f32,
     /// Largest stable rate, 1/s².
     room: f32,
-    /// Bit 0: first pass. Bit 1: last. Bit 2: second.
+    /// `FLAG_*` bits.
     flags: u32,
     /// Share of the whole way that counts in the end.
     part: f32,
@@ -116,6 +120,10 @@ struct Pass {
     folds: u32,
     nodes: u32,
     ends: u32,
+    nodes_hi: u32,
+    n8_pad: u32,
+    n4_pad: u32,
+    nc: u32,
     pad: [u32; 3],
 }
 
@@ -177,9 +185,121 @@ fn passes(speeds: &[Speed], dt: f64) -> usize {
     count
 }
 
+/// Returns `fan` ordered as a single closed, consistently signed cycle if it has
+/// 4..=8 triangles where every consecutive pair shares its spoke vertex and signed
+/// spoke fold (`out[k].ids[0] == out[k-1].ids[1]` and `out[k].folds[0] == out[k-1].folds[1]`).
+fn closed_fan(fan: &[Share]) -> Option<[Share; 8]> {
+    let d = fan.len();
+    if !(4..=8).contains(&d) {
+        return None;
+    }
+    let mut out = [Share::zeroed(); 8];
+    let mut used = [false; 8];
+    out[0] = fan[0];
+    used[0] = true;
+    for k in 1..d {
+        let prev = out[k - 1];
+        let next = (0..d).find(|&j| {
+            !used[j] && fan[j].ids[0] == prev.ids[1] && fan[j].folds[0] == prev.folds[1]
+        })?;
+        used[next] = true;
+        out[k] = fan[next];
+    }
+    let last = out[d - 1];
+    if last.ids[1] == out[0].ids[0] && last.folds[1] == out[0].folds[0] {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+struct PackedFans {
+    vperm: Vec<u32>,
+    fan8_vf: Vec<[u32; 2]>,
+    fan8_g: Vec<u32>,
+    fan8_deg: Vec<u32>,
+    fan4_vf: Vec<[u32; 2]>,
+    fan4_g: Vec<u32>,
+    starts: Vec<u32>,
+    shares: Vec<Share>,
+    n8_pad: usize,
+    n4_pad: usize,
+    nc: usize,
+}
+
+fn pack_fans(n: usize, raw_starts: &[u32], all_shares: &[Share]) -> PackedFans {
+    let mut g8: Vec<(u32, usize, [Share; 8])> = Vec::new();
+    let mut g4: Vec<(u32, [Share; 8])> = Vec::new();
+    let mut gc: Vec<u32> = Vec::new();
+    for v in 0..n {
+        let fan = &all_shares[raw_starts[v] as usize..raw_starts[v + 1] as usize];
+        match closed_fan(fan) {
+            Some(ring) if fan.len() == 4 => g4.push((v as u32, ring)),
+            Some(ring) => g8.push((v as u32, fan.len(), ring)),
+            None => gc.push(v as u32),
+        }
+    }
+    let n8_pad = g8.len().next_multiple_of(TILE);
+    let n4_pad = g4.len().next_multiple_of(TILE);
+    let nc = gc.len();
+    let mut vperm = vec![BORDER; n8_pad + n4_pad + nc];
+    let mut fan8_vf = vec![[BORDER; 2]; 8 * n8_pad];
+    let mut fan8_g = vec![BORDER; 8 * n8_pad];
+    let mut fan8_deg = vec![0u32; n8_pad];
+    for (idx, (v, d, ring)) in g8.into_iter().enumerate() {
+        vperm[idx] = v;
+        fan8_deg[idx] = d as u32;
+        for (k, s) in ring[..d].iter().enumerate() {
+            fan8_vf[k * n8_pad + idx] = [s.ids[0], s.folds[0]];
+            fan8_g[k * n8_pad + idx] = s.folds[2];
+        }
+    }
+    let mut fan4_vf = vec![[BORDER; 2]; 4 * n4_pad];
+    let mut fan4_g = vec![BORDER; 4 * n4_pad];
+    for (idx, (v, ring)) in g4.into_iter().enumerate() {
+        vperm[n8_pad + idx] = v;
+        for (k, s) in ring[..4].iter().enumerate() {
+            fan4_vf[k * n4_pad + idx] = [s.ids[0], s.folds[0]];
+            fan4_g[k * n4_pad + idx] = s.folds[2];
+        }
+    }
+    let mut starts = Vec::with_capacity(nc + 1);
+    starts.push(0);
+    let mut shares = Vec::new();
+    for (idx, v) in gc.into_iter().enumerate() {
+        vperm[n8_pad + n4_pad + idx] = v;
+        let fan = &all_shares[raw_starts[v as usize] as usize..raw_starts[v as usize + 1] as usize];
+        shares.extend_from_slice(fan);
+        starts.push(shares.len() as u32);
+    }
+    PackedFans {
+        vperm,
+        fan8_vf,
+        fan8_g,
+        fan8_deg,
+        fan4_vf,
+        fan4_g,
+        starts,
+        shares,
+        n8_pad,
+        n4_pad,
+        nc,
+    }
+}
+
+struct PackedNodes {
+    nodes: Vec<Node>,
+    ends: Vec<[End; 2]>,
+    ell_lo: Vec<Spoke>,
+    ell_hi: Vec<Spoke>,
+    extra: Vec<Spoke>,
+    nodes_hi: usize,
+}
+
 /// The cloth as the kernels read it.
 struct Net {
-    folds: Vec<Fold>,
+    fold_ids: Vec<[u32; 4]>,
+    fold_heights: Vec<[f32; 2]>,
     slips: Vec<Slip>,
     ends: Vec<[End; 2]>,
     nodes: Vec<Node>,
@@ -188,13 +308,12 @@ struct Net {
     weights: Vec<(u32, Vec3)>,
     /// First of them per node, and the end.
     first_weight: Vec<usize>,
-    /// First share of every vertex, and the end.
-    starts: Vec<u32>,
-    shares: Vec<Share>,
+    fans: PackedFans,
     speeds: Vec<Speed>,
+    has_slip: bool,
 }
 
-/// Edge of a triangle that does not fold.
+/// Edge of a triangle that does not fold (also marks empty ELLPACK/padding slots).
 const BORDER: u32 = u32::MAX;
 const NEGATIVE: u32 = 1 << 31;
 
@@ -203,8 +322,10 @@ impl Net {
         let n = cloth.positions.len();
         // Fold over the edge from each corner of a triangle to the next.
         let mut edges = vec![BORDER; 3 * cloth.triangles.len()];
-        let mut folds = Vec::with_capacity(cloth.hinges.len());
+        let mut fold_ids = Vec::with_capacity(cloth.hinges.len());
+        let mut fold_heights = Vec::with_capacity(cloth.hinges.len());
         let mut slips = Vec::with_capacity(cloth.hinges.len());
+        let mut has_slip = false;
         // Turn of a fold by the height of each of its corners, and its area.
         let mut slopes = Vec::with_capacity(cloth.hinges.len());
         let mut areas = Vec::with_capacity(cloth.hinges.len());
@@ -242,12 +363,8 @@ impl Net {
             let iq = if q > 0. { 1. / q } else { 0. };
             slopes.push([(1. - f) * ip + (1. - g) * iq, f * ip + g * iq, -ip, -iq]);
             areas.push(long * (p + q) / 6.);
-            let heights = [p * p, q * q];
-            folds.push(Fold {
-                ids: h.ids,
-                heights,
-                pad: [0; 2],
-            });
+            fold_ids.push(h.ids);
+            fold_heights.push([p * p, q * q]);
             let fabric = |pick: &dyn Fn(&super::Material) -> f32| {
                 let kind = |t: u32| cloth.triangle_material[t as usize] as usize;
                 let of = |t: u32| pick(&cloth.materials[kind(t)]);
@@ -256,10 +373,14 @@ impl Net {
             let limit = fabric(&|m| m.crease_angle) * h.width / CREASE_SPAN;
             let slips_at_all = !h.pressed && h.rigidity > 0. && limit < f32::INFINITY;
             slips.push(if slips_at_all {
+                let rate = fabric(&|m| m.crease_rate);
+                if rate > 0. {
+                    has_slip = true;
+                }
                 Slip {
                     most: limit * h.rigidity,
                     give: 1. / h.rigidity,
-                    rate: fabric(&|m| m.crease_rate),
+                    rate,
                 }
             } else {
                 Slip::zeroed()
@@ -267,39 +388,43 @@ impl Net {
         }
 
         // The triangles at every vertex, as triangle × 3 + corner.
-        let mut starts = vec![0u32; n + 1];
+        let mut raw_starts = vec![0u32; n + 1];
         for &i in cloth.triangles.iter().flatten() {
-            starts[i as usize + 1] += 1;
+            raw_starts[i as usize + 1] += 1;
         }
         for i in 0..n {
-            starts[i + 1] += starts[i];
+            raw_starts[i + 1] += raw_starts[i];
         }
-        let mut next = starts.clone();
+        let mut next = raw_starts.clone();
         let mut around = vec![0u32; edges.len()];
         for (&i, id) in cloth.triangles.iter().flatten().zip(0u32..) {
             around[next[i as usize] as usize] = id;
             next[i as usize] += 1;
         }
-        let shares = around.iter().map(|&side| {
-            let (t, k) = (side as usize / 3, side as usize % 3);
-            Share {
-                ids: [1, 2].map(|j| cloth.triangles[t][(k + j) % 3]),
-                folds: [0, 2, 1].map(|j| edges[3 * t + (k + j) % 3]),
-            }
-        });
-        let shares = shares.collect();
+        let all_shares: Vec<Share> = around
+            .iter()
+            .map(|&side| {
+                let (t, k) = (side as usize / 3, side as usize % 3);
+                Share {
+                    ids: [1, 2].map(|j| cloth.triangles[t][(k + j) % 3]),
+                    folds: [0, 2, 1].map(|j| edges[3 * t + (k + j) % 3]),
+                }
+            })
+            .collect();
+        let fans = pack_fans(n, &raw_starts, &all_shares);
 
         let mut net = Self {
-            folds,
+            fold_ids,
+            fold_heights,
             slips,
             ends: vec![<[End; 2]>::zeroed(); cloth.hinges.len()],
             nodes: Vec::with_capacity(n),
             spokes: Vec::with_capacity(cloth.spokes.len()),
             weights: Vec::with_capacity(8 * n),
             first_weight: Vec::with_capacity(n + 1),
-            starts,
-            shares,
+            fans,
             speeds: vec![],
+            has_slip,
         };
         let mut rest = &cloth.nodes[..];
         for v in 0..n {
@@ -367,7 +492,79 @@ impl Net {
         net
     }
 
-    /// Bounds the fastest motions by the row sums of stiffness / mass, flat.
+    /// Reorders nodes so `deg > 4` precedes `deg <= 4` (heavier tiles launch first)
+    /// and packs spokes into coalesced 4+4 ELLPACK arrays plus a CSR overflow tail
+    /// for `deg > 8`.
+    fn pack_nodes(&self) -> PackedNodes {
+        let m = self.nodes.len();
+        let mut order = Vec::with_capacity(m);
+        for (i, node) in self.nodes.iter().enumerate() {
+            if node.spokes[1] - node.spokes[0] > 4 {
+                order.push(i);
+            }
+        }
+        let nodes_hi = order.len();
+        for (i, node) in self.nodes.iter().enumerate() {
+            if node.spokes[1] - node.spokes[0] <= 4 {
+                order.push(i);
+            }
+        }
+        let mut remap = vec![0u32; m];
+        for (new_id, &old_id) in order.iter().enumerate() {
+            remap[old_id] = new_id as u32;
+        }
+        let empty = Spoke {
+            moment: [0.; 3],
+            fold: BORDER,
+        };
+        let mut ell_lo = vec![empty; 4 * m];
+        let mut ell_hi = vec![empty; 4 * nodes_hi];
+        let mut extra = Vec::new();
+        let mut nodes = Vec::with_capacity(m);
+        for (new_id, &old_id) in order.iter().enumerate() {
+            let mut node = self.nodes[old_id];
+            let own = &self.spokes[node.spokes[0] as usize..node.spokes[1] as usize];
+            for (slot, &s) in own.iter().take(4).enumerate() {
+                ell_lo[slot * m + new_id] = s;
+            }
+            if own.len() > 4 {
+                for (slot, &s) in own[4..].iter().take(4).enumerate() {
+                    ell_hi[slot * nodes_hi + new_id] = s;
+                }
+            }
+            let first = extra.len() as u32;
+            if own.len() > 8 {
+                extra.extend_from_slice(&own[8..]);
+            }
+            node.spokes = [first, extra.len() as u32];
+            nodes.push(node);
+        }
+        let ends = self
+            .ends
+            .iter()
+            .map(|pair| {
+                pair.map(|e| End {
+                    moment: e.moment,
+                    node: remap.get(e.node as usize).copied().unwrap_or(0),
+                })
+            })
+            .collect();
+        PackedNodes {
+            nodes,
+            ends,
+            ell_lo,
+            ell_hi,
+            extra,
+            nodes_hi,
+        }
+    }
+
+    /// Bounds the fastest motions by weighted Gershgorin (Collatz–Wielandt) row
+    /// sums of `D^{-1} (M^{-1} K) D` on the flat rest mesh. For any strictly
+    /// positive `d`, `max_i (|M^{-1} K| d)_i / d_i >= rho(|M^{-1} K|) >= rho(M^{-1} K)`.
+    /// Starting from `d_i = sqrt(w_i)` (symmetric `M^{-1/2} K M^{-1/2}`) and
+    /// running a few positive sweeps eliminates the boundary/degree-alternation
+    /// overestimate of raw row sums while keeping a rigorous upper bound.
     fn pace(&mut self, cloth: &Assembly) {
         let n = cloth.positions.len();
         let mut starts = vec![0usize; n + 1];
@@ -389,8 +586,15 @@ impl Net {
         }
         let mut slot = vec![u32::MAX; n];
         let mut row: Vec<(u32, f32)> = vec![];
-        let mut rates = vec![0f32; n];
-        for i in (0..n).filter(|&i| cloth.pins[i] < 1.) {
+        let mut abs_starts = Vec::with_capacity(n + 1);
+        abs_starts.push(0usize);
+        let mut abs_entries: Vec<(u32, f32)> = Vec::with_capacity(16 * n);
+        for i in 0..n {
+            let wi = cloth.inverse_mass[i];
+            if cloth.pins[i] >= 1. || !(wi > 0.) {
+                abs_starts.push(abs_entries.len());
+                continue;
+            }
             row.clear();
             for &(node, mine) in &moved[starts[i]..starts[i + 1]] {
                 let node = node as usize;
@@ -405,10 +609,57 @@ impl Net {
                     row[*s as usize].1 += mine.dot(weight);
                 }
             }
-            for (k, _) in &row {
-                slot[*k as usize] = u32::MAX;
+            for &(k, val) in &row {
+                slot[k as usize] = u32::MAX;
+                if cloth.pins[k as usize] < 1. && cloth.inverse_mass[k as usize] > 0. && val != 0. {
+                    abs_entries.push((k, val.abs() * wi));
+                }
             }
-            rates[i] = row.iter().map(|r| r.1.abs()).sum::<f32>() * cloth.inverse_mass[i];
+            abs_starts.push(abs_entries.len());
+        }
+        let mut d: Vec<f64> = (0..n)
+            .map(|i| {
+                let wi = cloth.inverse_mass[i];
+                if cloth.pins[i] < 1. && wi > 0. {
+                    f64::from(wi).sqrt()
+                } else {
+                    0.
+                }
+            })
+            .collect();
+        let mut nd = vec![0f64; n];
+        let mut rates = vec![0f32; n];
+        for _ in 0..PACE_SWEEPS {
+            let mut top = 0f64;
+            for i in 0..n {
+                if d[i] == 0. {
+                    nd[i] = 0.;
+                    continue;
+                }
+                let mut s = 0f64;
+                for &(k, a) in &abs_entries[abs_starts[i]..abs_starts[i + 1]] {
+                    s += f64::from(a) * d[k as usize];
+                }
+                nd[i] = s;
+                rates[i] = if s > 0. {
+                    ((s / d[i]) as f32).next_up()
+                } else {
+                    0.
+                };
+                if s > top {
+                    top = s;
+                }
+            }
+            if !(top > 0. && top.is_finite()) {
+                break;
+            }
+            let inv = 1. / top;
+            for i in 0..n {
+                if d[i] > 0. {
+                    // Keep `d` strictly positive for disconnected/soft components.
+                    d[i] = (nd[i] * inv).max(1e-30);
+                }
+            }
         }
         for (id, (node, speed)) in self.nodes.iter_mut().zip(&mut self.speeds).enumerate() {
             let own = self.weights[self.first_weight[id]..self.first_weight[id + 1]].iter();
@@ -418,8 +669,81 @@ impl Net {
         }
     }
 }
+
 /// Last angle of a fold that has not been measured yet.
 const UNKNOWN: f32 = 1e9;
+
+struct Layouts {
+    measure: wgpu::BindGroupLayout,
+    gather: wgpu::BindGroupLayout,
+    reangle: wgpu::BindGroupLayout,
+    follow: wgpu::BindGroupLayout,
+    torque: wgpu::BindGroupLayout,
+    push: wgpu::BindGroupLayout,
+}
+
+struct Binds {
+    measure: wgpu::BindGroup,
+    gather: wgpu::BindGroup,
+    reangle: [wgpu::BindGroup; 2],
+    follow: wgpu::BindGroup,
+    torque: wgpu::BindGroup,
+    push: [wgpu::BindGroup; 2],
+}
+
+struct Buffers {
+    fold_ids: Buffer,
+    fold_heights: Buffer,
+    slips: Buffer,
+    ends: Buffer,
+    nodes: Buffer,
+    ell_lo: Buffer,
+    ell_hi: Buffer,
+    spokes: Buffer,
+    vperm: Buffer,
+    fan8_vf: Buffer,
+    fan8_g: Buffer,
+    fan8_deg: Buffer,
+    fan4_vf: Buffer,
+    fan4_g: Buffer,
+    starts: Buffer,
+    shares: Buffer,
+    stress: Buffer,
+    turns: Buffer,
+    base_angle: Buffer,
+    first: Buffer,
+    moments: Buffer,
+    flight: Buffer,
+    fold_val: Buffer,
+    moves: [Buffer; 2],
+}
+
+fn bind_with_pass(
+    ctx: &ba_fluid_gpu::gpu_context::GpuContext,
+    label: &str,
+    layout: &wgpu::BindGroupLayout,
+    uniform: &Buffer,
+    rest: &[&Buffer],
+) -> wgpu::BindGroup {
+    let mut entries = Vec::with_capacity(1 + rest.len());
+    entries.push(wgpu::BindGroupEntry {
+        binding: 0,
+        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+            buffer: uniform,
+            offset: 0,
+            size: wgpu::BufferSize::new(size_of::<Pass>() as u64),
+        }),
+    });
+    entries.extend((1..).zip(rest).map(|(binding, b)| wgpu::BindGroupEntry {
+        binding,
+        resource: b.as_entire_binding(),
+    }));
+    ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some(label),
+        layout,
+        entries: &entries,
+    })
+}
 
 pub(crate) struct Bending {
     measure: wgpu::ComputePipeline,
@@ -428,11 +752,8 @@ pub(crate) struct Bending {
     follow: wgpu::ComputePipeline,
     torque: wgpu::ComputePipeline,
     push: wgpu::ComputePipeline,
-    layout: wgpu::BindGroupLayout,
-    /// Bindings from 1 on, without the moves at the end.
-    buffers: Vec<Buffer>,
-    /// Ways of the vertices after this pass and the one before, in turns.
-    moves: [Buffer; 2],
+    layouts: Layouts,
+    bufs: Buffers,
     /// Rest angle and last angle per fold.
     states: Buffer,
     /// The two triangles of every fold.
@@ -445,57 +766,93 @@ pub(crate) struct Bending {
     dt: f32,
     count: usize,
     stride: usize,
-    /// For even and odd passes.
-    binds: Option<[wgpu::BindGroup; 2]>,
+    static_flags: u32,
+    binds: Option<Binds>,
     folds: usize,
     nodes: usize,
+    nodes_hi: usize,
     ends: usize,
+    n8_pad: usize,
+    n4_pad: usize,
+    nc: usize,
+    push_groups: u32,
 }
 
 impl Bending {
     pub fn new(core: &Core, cloth: &Assembly) -> Result<Self> {
         let ctx = &core.ctx;
         let net = Net::new(cloth);
+        let packed = net.pack_nodes();
         let stiff = net.speeds.iter().any(|s| s.elastic > 0.);
         let states: Vec<[f32; 2]> = cloth.hinges.iter().map(|h| [h.angle, UNKNOWN]).collect();
-        let mut access = vec![Access::Read; 17];
-        access[0] = Access::Uniform;
-        access[1..=7].fill(Access::Write);
-        access[16] = Access::Write;
-        let layout = gpu::layout(ctx, "cloth bending", &access, true);
+        let mut static_flags = 0u32;
+        if !packed.extra.is_empty() {
+            static_flags |= FLAG_SPOKE_OVERFLOW;
+        }
+        if net.has_slip {
+            static_flags |= FLAG_HAS_SLIP;
+        }
+
+        use Access::{Read as R, Uniform as U, Write as W};
+        let layouts = Layouts {
+            measure: gpu::layout(ctx, "bend measure", &[U, R, R, R, R, R, W, W, W], false),
+            gather: gpu::layout(ctx, "bend gather", &[U, R, R, R, R, R, W, W, W, W], false),
+            reangle: gpu::layout(ctx, "bend reangle", &[U, R, R, R, R, W], false),
+            follow: gpu::layout(ctx, "bend follow", &[U, R, R, R, R, R, R, W], false),
+            torque: gpu::layout(ctx, "bend torque", &[U, R, R, W], false),
+            push: gpu::layout(
+                ctx,
+                "bend push",
+                &[U, R, R, R, R, R, R, R, R, R, R, R, W],
+                true,
+            ),
+        };
         let module = gpu::shader(ctx, "cloth bending", include_str!("bend.wgsl"));
-        let kernel = |entry| gpu::kernel(ctx, &module, entry, &core.layout, Some(&layout));
+        let kernel = |entry, layout| gpu::kernel(ctx, &module, entry, &core.layout, Some(layout));
+
         let states = gpu::upload(ctx, "cloth fold angles", &states)?;
-        let (folds, nodes, ends) = (net.folds.len(), net.nodes.len(), net.ends.len());
+        let (folds, nodes, ends) = (net.fold_ids.len(), packed.nodes.len(), packed.ends.len());
+        let (n8_pad, n4_pad, nc) = (net.fans.n8_pad, net.fans.n4_pad, net.fans.nc);
+        let push_groups = (n8_pad / TILE + n4_pad / TILE + nc.div_ceil(TILE)) as u32;
         let blank = |label, len| gpu::storage::<V>(ctx, label, len, Usage::empty());
-        Ok(Self {
-            measure: kernel("measure"),
-            gather: kernel("gather"),
-            reangle: kernel("reangle"),
-            follow: kernel("follow"),
-            torque: kernel("torque"),
-            push: kernel("push"),
-            buffers: vec![
-                states.clone(),
-                blank("cloth bending stress", nodes)?,
-                blank("cloth fold turns", folds)?,
-                blank("cloth first moments", nodes)?,
-                blank("cloth moments", nodes)?,
-                blank("cloth free flight", core.vertices)?,
-                gpu::storage::<f32>(ctx, "cloth fold scalar", folds, Usage::empty())?,
-                gpu::upload(ctx, "cloth folds", &net.folds)?,
-                gpu::upload(ctx, "cloth creases", &net.slips)?,
-                gpu::upload(ctx, "cloth ends of folds", &net.ends)?,
-                gpu::upload(ctx, "cloth nodes", &net.nodes)?,
-                gpu::upload(ctx, "cloth spokes", &net.spokes)?,
-                gpu::upload(ctx, "cloth first shares", &net.starts)?,
-                gpu::upload(ctx, "cloth shares", &net.shares)?,
-            ],
+        let bufs = Buffers {
+            fold_ids: gpu::upload(ctx, "cloth fold ids", &net.fold_ids)?,
+            fold_heights: gpu::upload(ctx, "cloth fold heights", &net.fold_heights)?,
+            slips: gpu::upload(ctx, "cloth creases", &net.slips)?,
+            ends: gpu::upload(ctx, "cloth ends of folds", &packed.ends)?,
+            nodes: gpu::upload(ctx, "cloth nodes", &packed.nodes)?,
+            ell_lo: gpu::upload(ctx, "cloth ell spokes lo", &packed.ell_lo)?,
+            ell_hi: gpu::upload(ctx, "cloth ell spokes hi", &packed.ell_hi)?,
+            spokes: gpu::upload(ctx, "cloth overflow spokes", &packed.extra)?,
+            vperm: gpu::upload(ctx, "cloth bend vperm", &net.fans.vperm)?,
+            fan8_vf: gpu::upload(ctx, "cloth bend fan8 vf", &net.fans.fan8_vf)?,
+            fan8_g: gpu::upload(ctx, "cloth bend fan8 g", &net.fans.fan8_g)?,
+            fan8_deg: gpu::upload(ctx, "cloth bend fan8 deg", &net.fans.fan8_deg)?,
+            fan4_vf: gpu::upload(ctx, "cloth bend fan4 vf", &net.fans.fan4_vf)?,
+            fan4_g: gpu::upload(ctx, "cloth bend fan4 g", &net.fans.fan4_g)?,
+            starts: gpu::upload(ctx, "cloth first shares", &net.fans.starts)?,
+            shares: gpu::upload(ctx, "cloth overflow shares", &net.fans.shares)?,
+            stress: blank("cloth bending stress", nodes)?,
+            turns: blank("cloth fold turns", folds)?,
+            base_angle: gpu::storage::<f32>(ctx, "cloth fold base angle", folds, Usage::empty())?,
+            first: blank("cloth first moments", nodes)?,
+            moments: blank("cloth moments", nodes)?,
+            flight: blank("cloth free flight", core.vertices)?,
+            fold_val: gpu::storage::<f32>(ctx, "cloth fold scalar", folds, Usage::empty())?,
             moves: [
                 blank("cloth bending moves", core.vertices)?,
                 blank("cloth bending moves", core.vertices)?,
             ],
-            layout,
+        };
+        Ok(Self {
+            measure: kernel("measure", &layouts.measure),
+            gather: kernel("gather", &layouts.gather),
+            reangle: kernel("reangle", &layouts.reangle),
+            follow: kernel("follow", &layouts.follow),
+            torque: kernel("torque", &layouts.torque),
+            push: kernel("push", &layouts.push),
+            layouts,
+            bufs,
             states,
             triangles: cloth.hinges.iter().map(|h| h.triangles).collect(),
             usual: largest(&net.speeds, |s| s.elastic),
@@ -505,10 +862,16 @@ impl Bending {
             count: 0,
             stride: size_of::<Pass>()
                 .next_multiple_of(ctx.device.limits().min_uniform_buffer_offset_alignment as usize),
+            static_flags,
             binds: None,
             folds: if stiff { folds } else { 0 },
             nodes,
+            nodes_hi: packed.nodes_hi,
             ends: if stiff { ends } else { 0 },
+            n8_pad,
+            n4_pad,
+            nc,
+            push_groups,
         })
     }
 
@@ -521,18 +884,30 @@ impl Bending {
         for (k, (slot, [carry, scale])) in
             bytes.chunks_exact_mut(self.stride).zip(passes).enumerate()
         {
+            let mut flags = self.static_flags;
+            if k == 0 {
+                flags |= FLAG_FIRST;
+            }
+            if k + 1 == self.count {
+                flags |= FLAG_LAST;
+            }
+            if k == 1 {
+                flags |= FLAG_SECOND;
+            }
             let pass = Pass {
                 carry: carry as f32,
                 step: (scale * step * step) as f32,
                 room: (reach / (step * step)) as f32,
-                flags: u32::from(k == 0)
-                    | u32::from(k + 1 == self.count) << 1
-                    | u32::from(k == 1) << 2,
+                flags,
                 part: part as f32,
                 usual: (self.usual / CALM) as f32,
                 folds: self.folds as u32,
                 nodes: self.nodes as u32,
                 ends: self.ends as u32,
+                nodes_hi: self.nodes_hi as u32,
+                n8_pad: self.n8_pad as u32,
+                n4_pad: self.n4_pad as u32,
+                nc: self.nc as u32,
                 pad: [0; 3],
             };
             slot[..size_of::<Pass>()].copy_from_slice(bytemuck::bytes_of(&pass));
@@ -544,27 +919,90 @@ impl Bending {
             mapped_at_creation: false,
         });
         ctx.queue.write_buffer(&uniform, 0, &bytes);
-        let [one, two] = &self.moves;
-        self.binds = Some([[one, two], [two, one]].map(|moves| {
-            let mut entries = vec![wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                    buffer: &uniform,
-                    offset: 0,
-                    size: wgpu::BufferSize::new(size_of::<Pass>() as u64),
-                }),
-            }];
-            let buffers = self.buffers.iter().chain(moves);
-            entries.extend((1..).zip(buffers).map(|(binding, b)| wgpu::BindGroupEntry {
-                binding,
-                resource: b.as_entire_binding(),
-            }));
-            ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("cloth bending"),
-                layout: &self.layout,
-                entries: &entries,
-            })
-        }));
+        let b = &self.bufs;
+        let l = &self.layouts;
+        let [one, two] = &b.moves;
+        self.binds = Some(Binds {
+            measure: bind_with_pass(
+                ctx,
+                "bend measure",
+                &l.measure,
+                &uniform,
+                &[
+                    &b.fold_ids,
+                    &b.fold_heights,
+                    &b.slips,
+                    &b.ends,
+                    &b.stress,
+                    &self.states,
+                    &b.turns,
+                    &b.base_angle,
+                ],
+            ),
+            gather: bind_with_pass(
+                ctx,
+                "bend gather",
+                &l.gather,
+                &uniform,
+                &[
+                    &b.nodes, &b.ell_lo, &b.ell_hi, &b.spokes, &b.turns, &b.flight, &b.stress,
+                    &b.first, &b.moments,
+                ],
+            ),
+            reangle: [one, two].map(|here| {
+                bind_with_pass(
+                    ctx,
+                    "bend reangle",
+                    &l.reangle,
+                    &uniform,
+                    &[&b.fold_ids, &b.base_angle, &b.flight, here, &b.fold_val],
+                )
+            }),
+            follow: bind_with_pass(
+                ctx,
+                "bend follow",
+                &l.follow,
+                &uniform,
+                &[
+                    &b.nodes,
+                    &b.ell_lo,
+                    &b.ell_hi,
+                    &b.spokes,
+                    &b.first,
+                    &b.fold_val,
+                    &b.moments,
+                ],
+            ),
+            torque: bind_with_pass(
+                ctx,
+                "bend torque",
+                &l.torque,
+                &uniform,
+                &[&b.ends, &b.moments, &b.fold_val],
+            ),
+            push: [[one, two], [two, one]].map(|[here, other]| {
+                bind_with_pass(
+                    ctx,
+                    "bend push",
+                    &l.push,
+                    &uniform,
+                    &[
+                        &b.flight,
+                        &b.fold_val,
+                        &b.vperm,
+                        &b.fan8_vf,
+                        &b.fan8_g,
+                        &b.fan8_deg,
+                        &b.fan4_vf,
+                        &b.fan4_g,
+                        &b.starts,
+                        &b.shares,
+                        here,
+                        other,
+                    ],
+                )
+            }),
+        });
         self.dt = dt;
     }
 }
@@ -580,22 +1018,28 @@ impl Stage for Bending {
     fn encode(&self, core: &Core, pass: &mut ComputePass<'_>, _: Tick) {
         let Some(binds) = &self.binds else { return };
         for k in 0..self.count {
-            // The first pass writes into the second buffer.
-            pass.set_bind_group(1, &binds[k % 2], &[(k * self.stride) as u32]);
+            let side = k % 2;
             if k == 0 {
                 pass.set_pipeline(&self.measure);
-                core.dispatch(pass, self.folds, 64);
+                pass.set_bind_group(1, &binds.measure, &[]);
+                core.dispatch(pass, self.folds, WG_FOLD);
                 pass.set_pipeline(&self.gather);
+                pass.set_bind_group(1, &binds.gather, &[]);
+                core.dispatch(pass, self.nodes, TILE as u32);
             } else {
                 pass.set_pipeline(&self.reangle);
-                core.dispatch(pass, self.folds, 64);
+                pass.set_bind_group(1, &binds.reangle[side], &[]);
+                core.dispatch(pass, self.folds, WG_FOLD);
                 pass.set_pipeline(&self.follow);
+                pass.set_bind_group(1, &binds.follow, &[]);
+                core.dispatch(pass, self.nodes, TILE as u32);
             }
-            core.dispatch(pass, self.nodes, 64);
             pass.set_pipeline(&self.torque);
-            core.dispatch(pass, self.ends, 64);
+            pass.set_bind_group(1, &binds.torque, &[]);
+            core.dispatch(pass, self.ends, WG_TORQUE);
             pass.set_pipeline(&self.push);
-            core.dispatch(pass, core.vertices, 64);
+            pass.set_bind_group(1, &binds.push[side], &[(k * self.stride) as u32]);
+            pass.dispatch_workgroups(self.push_groups, 1, 1);
         }
     }
 
@@ -608,7 +1052,7 @@ impl Stage for Bending {
     }
 
     fn state(&self) -> Vec<&Buffer> {
-        vec![&self.states, &self.buffers[1]]
+        vec![&self.states, &self.bufs.stress]
     }
 
     /// Folds are known by their two triangles. Those across the new seams start at rest.
