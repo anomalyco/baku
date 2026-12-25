@@ -1446,9 +1446,9 @@ fn p_bh_08_direct_plugin_negotiation_and_abi_guard() {
     );
     let run_json = parse_stdout_json("P-BH-8", &out);
     let plugin_path = PathBuf::from(
-        run_json["plugin"]
+        run_json["blood"]["plugin"]
             .as_str()
-            .unwrap_or_else(|| panic!("P-BH-8: missing plugin in {run_json}")),
+            .unwrap_or_else(|| panic!("P-BH-8: missing blood.plugin in {run_json}")),
     );
     assert!(
         has_exported_symbol(&plugin_path, "ba_blood_entry"),
@@ -2310,9 +2310,9 @@ fn p_bh_12_sdk_direct_hash_invalidation_and_relpath() {
             String::from_utf8_lossy(&out.stderr)
         );
         let j = parse_stdout_json("P-BH-12", &out);
-        j["artifact_hash"]
+        j["blood"]["artifact_hash"]
             .as_str()
-            .unwrap_or_else(|| panic!("P-BH-12 ({tag}): missing artifact_hash in {j}"))
+            .unwrap_or_else(|| panic!("P-BH-12 ({tag}): missing blood.artifact_hash in {j}"))
             .to_string()
     };
 
@@ -2659,7 +2659,7 @@ fn p_bh_14_zero_json_bake_args_and_slot_298() {
     );
     assert_eq!(
         ba_ffi::BA_HOST_API.scene_set_render_engine as usize,
-        ba_ffi::ba_scene_set_render_engine as usize,
+        ba_ffi::ba_scene_set_render_engine as *const () as usize,
         "P-BH-14: BA_HOST_API.scene_set_render_engine slot mismatch"
     );
 

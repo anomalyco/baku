@@ -182,6 +182,7 @@ name = "ba-blend"
 version = "0.7.5"
 dependencies = [
  "flate2",
+ "rayon",
  "ruzstd 0.9.1",
  "serde_json",
  "thiserror 2.0.21",
@@ -262,6 +263,7 @@ dependencies = [
  "ba-remesh-gpu",
  "ba-rigid-gpu",
  "ba-scene-graph",
+ "ba-snow-gpu",
  "ba-spec",
  "ba-supervisor",
  "base64 0.22.1",
@@ -301,11 +303,13 @@ dependencies = [
  "ba-scene-graph",
  "ba-ui-rpc",
  "blake3",
+ "exr",
  "getrandom 0.4.4",
  "glam",
  "image",
  "manifold-rust",
  "memmap2",
+ "rayon",
  "rustix",
  "serde",
  "serde_json",
@@ -421,6 +425,7 @@ dependencies = [
  "anyhow",
  "ba-protocol",
  "blake3",
+ "exr",
  "fs2",
  "futures-lite",
  "getrandom 0.4.4",
@@ -467,8 +472,10 @@ dependencies = [
  "ba-rigid-gpu",
  "ba-scene-graph",
  "ba-shape",
+ "ba-snow-gpu",
  "ba-ui-rpc",
  "blake3",
+ "bytemuck",
  "exr",
  "glam",
  "gltf",
@@ -477,6 +484,8 @@ dependencies = [
  "libc",
  "manifold-rust",
  "png",
+ "rayon",
+ "ruzstd 0.9.1",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -650,6 +659,7 @@ dependencies = [
  "im",
  "libc",
  "memmap2",
+ "rayon",
  "tempfile",
  "thiserror 2.0.21",
  "windows-sys 0.61.2",
@@ -666,6 +676,20 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "ba-snow-gpu"
+version = "0.7.5"
+dependencies = [
+ "ba-fluid-gpu",
+ "blake3",
+ "bytemuck",
+ "glam",
+ "rayon",
+ "ruzstd 0.9.1",
+ "thiserror 2.0.21",
+ "wgpu",
 ]
 
 [[package]]
@@ -883,6 +907,7 @@ dependencies = [
  "cfg-if",
  "constant_time_eq 0.6.2",
  "cpufeatures 0.3.2",
+ "rayon-core",
 ]
 
 [[package]]

@@ -335,45 +335,69 @@ struct InvokeOutcome {
 
 #[cfg(unix)]
 fn dlopen_and_invoke(plugin: &Path, scene_handle: u64) -> Result<InvokeOutcome, CommandError> {
+    use std::collections::HashMap;
     use std::os::unix::ffi::OsStrExt;
-    let c_path = CString::new(plugin.as_os_str().as_bytes()).map_err(|_| {
-        CommandError::new(ErrorCode::ValidationError, "plugin path contains NUL byte")
-    })?;
+    use std::os::unix::fs::MetadataExt;
+    use std::sync::{Mutex, OnceLock};
 
-    struct DlGuard(*mut c_void);
-    impl Drop for DlGuard {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                // SAFETY: `self.0` is a live handle returned by `dlopen`.
-                unsafe {
-                    libc::dlclose(self.0);
-                }
-            }
+    // Blood 0.0.20 cdylibs register a pthread TSD destructor (`__blood_arena_thread_dtor`)
+    // via `pthread_key_create` without calling `pthread_key_delete`. Unmapping the image on
+    // `dlclose` leaves a dangling destructor pointer that segfaults when a non-main actor
+    // pthread exits (`__nptl_deallocate_tsd`). Keep images mapped with `RTLD_NODELETE` and
+    // reuse handles keyed by `(path, dev, ino)` so repeated invocations of the same
+    // content-addressed plugin do not allocate extra `pthread_key_t` slots.
+    type PluginKey = (PathBuf, u64, u64);
+    static LOADED_PLUGINS: OnceLock<Mutex<HashMap<PluginKey, usize>>> = OnceLock::new();
+
+    let cache_key = std::fs::metadata(plugin)
+        .ok()
+        .map(|m| (plugin.to_path_buf(), m.dev(), m.ino()));
+    let cached = cache_key.as_ref().and_then(|key| {
+        LOADED_PLUGINS
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .copied()
+    });
+
+    let handle = if let Some(addr) = cached {
+        addr as *mut c_void
+    } else {
+        let c_path = CString::new(plugin.as_os_str().as_bytes()).map_err(|_| {
+            CommandError::new(ErrorCode::ValidationError, "plugin path contains NUL byte")
+        })?;
+        // Clear stale loader error state on this thread.
+        // SAFETY: `dlerror` takes no parameters and returns thread-local state.
+        unsafe {
+            let _ = libc::dlerror();
         }
-    }
-
-    // Clear stale loader error state on this thread.
-    // SAFETY: `dlerror` takes no parameters and returns thread-local state.
-    unsafe {
-        let _ = libc::dlerror();
-    }
-    // SAFETY: `c_path` is a verified canonical shared library path inside `<runtime>/blood-cache`.
-    let handle = unsafe { libc::dlopen(c_path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
-    if handle.is_null() {
-        let err = unsafe {
-            let p = libc::dlerror();
-            if p.is_null() {
-                "unknown dlopen failure".to_owned()
-            } else {
-                CStr::from_ptr(p).to_string_lossy().into_owned()
-            }
-        };
-        return Err(CommandError::new(
-            ErrorCode::InternalError,
-            format!("dlopen failed for '{}': {err}", plugin.display()),
-        ));
-    }
-    let _guard = DlGuard(handle);
+        let flags = libc::RTLD_NOW | libc::RTLD_LOCAL | libc::RTLD_NODELETE;
+        // SAFETY: `c_path` is a verified canonical shared library path inside `<runtime>/blood-cache`.
+        let opened = unsafe { libc::dlopen(c_path.as_ptr(), flags) };
+        if opened.is_null() {
+            let err = unsafe {
+                let p = libc::dlerror();
+                if p.is_null() {
+                    "unknown dlopen failure".to_owned()
+                } else {
+                    CStr::from_ptr(p).to_string_lossy().into_owned()
+                }
+            };
+            return Err(CommandError::new(
+                ErrorCode::InternalError,
+                format!("dlopen failed for '{}': {err}", plugin.display()),
+            ));
+        }
+        if let Some(key) = cache_key {
+            LOADED_PLUGINS
+                .get_or_init(|| Mutex::new(HashMap::new()))
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key, opened as usize);
+        }
+        opened
+    };
 
     unsafe fn sym<T: Copy>(handle: *mut c_void, name: &CStr) -> Option<T> {
         debug_assert_eq!(size_of::<T>(), size_of::<*mut c_void>());
