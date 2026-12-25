@@ -7,7 +7,9 @@
 #   baku-<version>-darwin-arm64.tar.xz   bin/ba (anomaly.baku.cli), bin/ba-daemon
 #                                        (anomaly.baku.daemon, entitlements.plist), the
 #                                        standalone Cycles worker lib/cycles/ba-cycles-worker
-#                                        (anomaly.baku.cycles, entitlements.plist) and
+#                                        (anomaly.baku.cycles, entitlements.plist), optional
+#                                        side-by-side Blood worker lib/cycles/ba-blood-cycles-worker
+#                                        (anomaly.baku.blood-cycles, entitlements.plist), and
 #                                        every Mach-O library under lib/; notarized, not stapled (bare
 #                                        Mach-O files cannot hold a ticket; Gatekeeper finds the
 #                                        ticket online, and curl downloads carry no quarantine)
@@ -26,6 +28,7 @@ out=$2
 release=$(cd "$(dirname "$0")" && pwd)
 archive=$(archive darwin-arm64)
 WORKER=lib/cycles/ba-cycles-worker
+BLOOD_WORKER=lib/cycles/ba-blood-cycles-worker
 prefix=${archive%.tar.xz}
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -49,9 +52,9 @@ while IFS= read -r file; do
   case "$file" in bin/"$CLI" | bin/"$CLI-daemon" | lib/*) ;; *) die "Unexpected code in $archive: $file" ;; esac
   [ "$(lipo -archs "$root/$file")" = arm64 ] || die "$file is not a thin arm64 Mach-O."
   if [ "${file#lib/}" = "$file" ]; then continue; fi
-  # The one executable under lib/ is the Cycles worker, by exact path.
+  # The executables under lib/ are the Cycles worker and optional Blood Cycles worker, by exact path.
   case "$(file -b "$root/$file")" in
-    *executable*) [ "$file" = "$WORKER" ] || die "Unexpected executable in lib/: $file" ;;
+    *executable*) [ "$file" = "$WORKER" ] || [ "$file" = "$BLOOD_WORKER" ] || die "Unexpected executable in lib/: $file" ;;
   esac
 done < "$work/macho"
 grep -qxF "$WORKER" "$work/macho" || die "$archive lacks $WORKER."
@@ -60,11 +63,14 @@ echo "Signing $(wc -l < "$work/macho" | tr -d ' ') Mach-O files."
 # Libraries first, then the executables that load them.
 while IFS= read -r file; do
   case "$file" in
-    lib/*) [ "$file" = "$WORKER" ] || sign "$root/$file" > /dev/null ;;
+    lib/*) [ "$file" = "$WORKER" ] || [ "$file" = "$BLOOD_WORKER" ] || sign "$root/$file" > /dev/null ;;
   esac
 done < "$work/macho"
 # The worker compiles OSL shaders with LLVM, as ba-daemon does.
 sign --identifier "$ID.cycles" --entitlements "$release/entitlements.plist" "$root/$WORKER"
+if grep -qxF "$BLOOD_WORKER" "$work/macho"; then
+  sign --identifier "$ID.blood-cycles" --entitlements "$release/entitlements.plist" "$root/$BLOOD_WORKER"
+fi
 sign --identifier "$ID.daemon" --entitlements "$release/entitlements.plist" "$root/bin/$CLI-daemon"
 sign --identifier "$ID.cli" "$root/bin/$CLI"
 while IFS= read -r file; do
@@ -94,7 +100,7 @@ while IFS= read -r -d '' file; do
       name=${file#./lib/cycles/}
       kind=$(file -b "$path")
       case "$name" in
-        ba-cycles-worker)
+        ba-cycles-worker | ba-blood-cycles-worker)
           [[ "$kind" == "Mach-O 64-bit executable arm64"* ]] || die "Unexpected code in $sdk_archive: $file" ;;
         lib/*.dylib)
           [[ "${name#lib/}" != */* && "$kind" == "Mach-O 64-bit dynamically linked shared library arm64"* ]] ||
@@ -130,13 +136,22 @@ if grep -qxF "$WORKER" "$work/macho"; then
 elif [ -e "$sdk/lib/cycles" ]; then
   die "$archive lacks the Cycles worker that $sdk_archive ships."
 fi
-# Libraries first, then the worker that loads them, as in the CLI archive.
+# Side-by-side Blood worker parity between CLI and SDK archives.
+if grep -qxF "$BLOOD_WORKER" "$work/macho"; then
+  grep -qxF "$BLOOD_WORKER" "$work/sdk-macho" || die "$sdk_archive lacks the Blood Cycles worker that $archive ships."
+elif grep -qxF "$BLOOD_WORKER" "$work/sdk-macho"; then
+  die "$archive lacks the Blood Cycles worker that $sdk_archive ships."
+fi
+# Libraries first, then the worker(s) that load them, as in the CLI archive.
 if [ -e "$sdk/lib/cycles" ]; then
   grep -qxF "$WORKER" "$work/sdk-macho" || die "$sdk_archive has lib/cycles without ba-cycles-worker."
   while IFS= read -r file; do
-    [ "$file" = "$WORKER" ] || sign "$sdk/$file" > /dev/null
+    [ "$file" = "$WORKER" ] || [ "$file" = "$BLOOD_WORKER" ] || sign "$sdk/$file" > /dev/null
   done < "$work/sdk-macho"
   sign --identifier "$ID.cycles" --entitlements "$release/entitlements.plist" "$sdk/$WORKER"
+  if grep -qxF "$BLOOD_WORKER" "$work/sdk-macho"; then
+    sign --identifier "$ID.blood-cycles" --entitlements "$release/entitlements.plist" "$sdk/$BLOOD_WORKER"
+  fi
   while IFS= read -r file; do
     codesign --verify --strict "$sdk/$file" || die "$file does not verify."
   done < "$work/sdk-macho"
