@@ -234,7 +234,7 @@ pub(crate) fn daemon_exchange(
     let mut conn = match Client::connect(&resolved.socket_path) {
         Ok(c) => c,
         Err(_) if can_start => {
-            let paths = crate::session::Paths::resolve(globals.runtime_dir.as_deref());
+            let paths = crate::session::Paths::from_globals(globals);
             let mut fresh = crate::session::ensure_session_slow(&paths, &globals.session_name())?;
             if let Some(tok) = &globals.token {
                 fresh.token = Some(tok.clone());
@@ -258,7 +258,16 @@ pub(crate) fn daemon_exchange(
     if resp.ok {
         Ok(resp.result.unwrap_or(Value::Null))
     } else if let Some(err) = resp.error {
-        let mut ce = CliError::new(err.code.as_str(), err.message);
+        let code = if err
+            .details
+            .as_ref()
+            .is_some_and(|d| d["blood_code"] == "BLOOD_COMPILE_ERROR")
+        {
+            "BLOOD_COMPILE_ERROR"
+        } else {
+            err.code.as_str()
+        };
+        let mut ce = CliError::new(code, err.message);
         if let Some(hint) = err.fix_hint {
             ce = ce.with_hint(hint);
         }

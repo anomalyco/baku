@@ -103,6 +103,11 @@ pub fn complete_error_body(body: &mut Map<String, Value>) {
         .is_some_and(|v| v["ext_code"] == "EXT_DISABLED")
     {
         body.insert("code".into(), json!("EXT_DISABLED"));
+    } else if body
+        .get("details")
+        .is_some_and(|v| v["blood_code"] == "BLOOD_COMPILE_ERROR")
+    {
+        body.insert("code".into(), json!("BLOOD_COMPILE_ERROR"));
     }
     if !body.contains_key("retryable") {
         let code = body.get("code").and_then(Value::as_str).unwrap_or("");

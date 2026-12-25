@@ -2,6 +2,7 @@
 //! Every handler reads and edits the session's scene through `ba_core::dom::NativeEngine`.
 
 pub mod blend_digest;
+pub mod blood_compile;
 pub mod compact;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod external;

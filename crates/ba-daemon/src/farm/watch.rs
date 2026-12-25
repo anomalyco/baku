@@ -73,7 +73,7 @@ impl Routed {
                     | Call::RenderFrame { .. }
                     | Call::RenderSequence { .. },
             ) => StreamClass::Output,
-            Self::Binary(_, Call::SessionInfo { .. }) => StreamClass::Control,
+            Self::Binary(_, Call::SessionInfo { .. } | Call::ProgramRun { .. }) => StreamClass::Control,
             Self::Legacy(Query::PlaybackPack { .. })
             | Self::Binary(_, binary::Call::PlaybackPack { .. }) => StreamClass::Bulk,
             Self::Binary(

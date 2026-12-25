@@ -13,15 +13,14 @@ use crate::native_assets_ops::{NativeContext as AssetContext, files::DirectFiles
 use crate::native_physics_bake_ops::{
     DirectHost, GpuHooks, Host as BakeHost, NativeContext as BakeContext, cycles_bake,
 };
-use crate::{CommandContext, HandlerRegistry, SessionState};
+use crate::CommandContext;
 use ba_core::{
     SceneStore,
     cycles_live::{LiveConfig, LiveRenderer},
     dom::NativeEngine,
 };
 use ba_ffi::{BA_HOST_API, BaBloodEntryFn, BaStatus};
-use ba_protocol::{BaConfig, CommandError, ErrorCode, GpuMode};
-use ba_spec::SpecRegistry;
+use ba_protocol::{CommandError, ErrorCode, GpuMode};
 use serde_json::{Map, Value, json};
 use std::{
     ffi::{CStr, CString, c_char, c_void},
@@ -241,6 +240,164 @@ fn verify_trusted_plugin(
     Ok(canonical_plugin)
 }
 
+pub const BLOOD_COMPILE_ERROR_CODE: &str = "BLOOD_COMPILE_ERROR";
+
+/// Source selector for `program.run`.
+#[derive(Debug, Clone, Copy)]
+pub enum ProgramSource<'a> {
+    /// Path to a `.blood` file or a directory containing `main.blood`.
+    Path(&'a str),
+    /// Inline Blood source text.
+    Code(&'a str),
+    /// Pre-compiled shared library strictly inside `<runtime>/blood-cache/<64-hex>.<dll>`.
+    Plugin(&'a str),
+}
+
+/// Typed zero-JSON request for `BKU1` `0x1b` `ProgramRun`.
+#[derive(Debug, Clone)]
+pub struct BinaryProgramRunReq {
+    /// `0 = path`, `1 = code`, `2 = plugin`.
+    pub mode: u8,
+    pub program: String,
+    pub cwd: String,
+    pub inputs: Vec<String>,
+    pub args: Vec<(String, String)>,
+    pub denoise: bool,
+    pub include_qa: bool,
+}
+
+/// Typed zero-JSON reply for `BKU1` `0x9b` `ProgramRun`.
+#[derive(Debug, Clone)]
+pub struct BinaryProgramRunReply {
+    pub cache_hit: bool,
+    pub compile_ms: f64,
+    pub dlopen_exec_ms: f64,
+    pub sync_ms: f64,
+    pub flush_ms: f64,
+    pub worker_render_ms: f64,
+    pub worker_pid: u32,
+    pub artifact_hash: String,
+}
+
+struct ResolvedPlugin {
+    plugin_path: PathBuf,
+    artifact_hash: String,
+    compile_ms: f64,
+    cache_hit: bool,
+}
+
+fn map_compile_error(err: anyhow::Error) -> CommandError {
+    let details = json!({ "blood_code": BLOOD_COMPILE_ERROR_CODE });
+    if let Some(te) = err.downcast_ref::<crate::blood_compile::BloodToolchainError>() {
+        return CommandError::new(ErrorCode::ScriptError, te.message.clone())
+            .with_hint(te.fix_hint.clone())
+            .with_details(details);
+    }
+    if let Some(ce) = err.downcast_ref::<crate::blood_compile::BloodCompileError>() {
+        return CommandError::new(ErrorCode::ScriptError, ce.diagnostics.clone())
+            .with_details(details);
+    }
+    CommandError::new(ErrorCode::ScriptError, format!("{err:#}")).with_details(details)
+}
+
+fn resolve_program_plugin(
+    source: ProgramSource<'_>,
+    cwd: Option<&Path>,
+    explicit_runtime: Option<&Path>,
+) -> Result<ResolvedPlugin, CommandError> {
+    match source {
+        ProgramSource::Plugin(raw) => {
+            let plugin_path = verify_trusted_plugin(raw, explicit_runtime)?;
+            let artifact_hash = plugin_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default()
+                .to_owned();
+            Ok(ResolvedPlugin {
+                plugin_path,
+                artifact_hash,
+                compile_ms: 0.0,
+                cache_hit: false,
+            })
+        }
+        ProgramSource::Path(raw) => {
+            let candidate = Path::new(raw);
+            let resolved_path = if candidate.is_absolute() {
+                candidate.to_path_buf()
+            } else if let Some(base) = cwd {
+                base.join(candidate)
+            } else {
+                candidate.to_path_buf()
+            };
+            let is_dir = resolved_path.is_dir();
+            let entry = if is_dir {
+                resolved_path.join("main.blood")
+            } else {
+                resolved_path
+            };
+            let text = fs::read_to_string(&entry).map_err(|e| {
+                CommandError::new(
+                    ErrorCode::NotFound,
+                    format!("cannot read Blood script '{}': {e}", entry.display()),
+                )
+            })?;
+            let modules = crate::blood_compile::collect_local_modules(&entry, is_dir)
+                .map_err(|e| CommandError::new(ErrorCode::ValidationError, format!("{e:#}")))?;
+            let display_name = if is_dir {
+                entry.display().to_string()
+            } else {
+                raw.to_owned()
+            };
+            let runtime_root = ba_supervisor::resolve_runtime_root(explicit_runtime);
+            let compiled = crate::blood_compile::compile_or_cached_with_modules_in(
+                &runtime_root,
+                &text,
+                &display_name,
+                &modules,
+                cwd,
+            )
+            .map_err(map_compile_error)?;
+            let plugin_str = compiled.plugin_path.to_str().ok_or_else(|| {
+                CommandError::new(
+                    ErrorCode::InternalError,
+                    "compiled Blood plugin path is not valid UTF-8",
+                )
+            })?;
+            let plugin_path = verify_trusted_plugin(plugin_str, explicit_runtime)?;
+            Ok(ResolvedPlugin {
+                plugin_path,
+                artifact_hash: compiled.artifact_hash,
+                compile_ms: compiled.compile_ms,
+                cache_hit: compiled.cache_hit,
+            })
+        }
+        ProgramSource::Code(code) => {
+            let runtime_root = ba_supervisor::resolve_runtime_root(explicit_runtime);
+            let compiled = crate::blood_compile::compile_or_cached_with_modules_in(
+                &runtime_root,
+                code,
+                "<inline>",
+                &[],
+                cwd,
+            )
+            .map_err(map_compile_error)?;
+            let plugin_str = compiled.plugin_path.to_str().ok_or_else(|| {
+                CommandError::new(
+                    ErrorCode::InternalError,
+                    "compiled Blood plugin path is not valid UTF-8",
+                )
+            })?;
+            let plugin_path = verify_trusted_plugin(plugin_str, explicit_runtime)?;
+            Ok(ResolvedPlugin {
+                plugin_path,
+                artifact_hash: compiled.artifact_hash,
+                compile_ms: compiled.compile_ms,
+                cache_hit: compiled.cache_hit,
+            })
+        }
+    }
+}
+
 pub fn validate(params: &Value) -> Result<Value, CommandError> {
     let obj = params.as_object().ok_or_else(|| {
         CommandError::new(
@@ -248,10 +405,10 @@ pub fn validate(params: &Value) -> Result<Value, CommandError> {
             "program.run parameters must be a JSON object",
         )
     })?;
-    let plugin = obj
+    let has_plugin = obj
         .get("plugin")
         .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty());
+        .is_some_and(|s| !s.trim().is_empty());
     let has_code = obj
         .get("code")
         .and_then(Value::as_str)
@@ -259,32 +416,31 @@ pub fn validate(params: &Value) -> Result<Value, CommandError> {
     let has_path = obj
         .get("path")
         .and_then(Value::as_str)
-        .is_some_and(|s| !s.is_empty());
-    if plugin.is_none() {
-        if has_code || has_path {
-            return Err(CommandError::new(
-                ErrorCode::ValidationError,
-                "program.run does not compile Blood source on the daemon: CLI/MCP compiles 'code' or 'path' into a trusted <runtime>/blood-cache/<blake3>.<dll> plugin and passes 'plugin'.",
-            )
-            .with_hint(
-                "Run `ba run --blood` or call the MCP program.run tool with code/path; raw daemon RPC must pass a pre-compiled plugin inside blood-cache.",
-            ));
-        }
-        return Err(CommandError::new(
-            ErrorCode::ValidationError,
-            "program.run requires non-empty string 'plugin'",
-        ));
-    }
-    if has_code || has_path {
+        .is_some_and(|s| !s.trim().is_empty());
+    if has_plugin && (has_code || has_path) {
         return Err(CommandError::new(
             ErrorCode::ValidationError,
             "program.run accepts either 'plugin' or 'code'/'path', not both",
+        ));
+    }
+    if has_code && has_path {
+        return Err(CommandError::new(
+            ErrorCode::ValidationError,
+            "program.run accepts either 'code' or 'path', not both",
+        ));
+    }
+    if !has_plugin && !has_code && !has_path {
+        return Err(CommandError::new(
+            ErrorCode::ValidationError,
+            "program.run requires one of 'code', 'path', or 'plugin'",
         ));
     }
     for key in obj.keys() {
         if !matches!(
             key.as_str(),
             "plugin"
+                | "code"
+                | "path"
                 | "cwd"
                 | "inputs"
                 | "args"
@@ -352,7 +508,15 @@ fn dlopen_and_invoke(plugin: &Path, scene_handle: u64) -> Result<InvokeOutcome, 
         let _ = libc::dlerror();
     }
     // SAFETY: `c_path` is a verified canonical shared library path inside `<runtime>/blood-cache`.
-    let handle = unsafe { libc::dlopen(c_path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+    // `RTLD_NODELETE` keeps the content-addressed image mapped after `dlclose` because Blood
+    // 0.0.20 cdylibs register a `pthread_key_create` destructor without `pthread_key_delete`;
+    // unmapping the text segment crashes `__nptl_deallocate_tsd` when a worker thread exits.
+    let handle = unsafe {
+        libc::dlopen(
+            c_path.as_ptr(),
+            libc::RTLD_NOW | libc::RTLD_LOCAL | libc::RTLD_NODELETE,
+        )
+    };
     if handle.is_null() {
         let err = unsafe {
             let p = libc::dlerror();
@@ -529,6 +693,68 @@ fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
     }
 }
 
+struct ProgramRunInput<'a> {
+    source: ProgramSource<'a>,
+    cwd: Option<PathBuf>,
+    inputs: &'a [String],
+    args: Vec<(String, String)>,
+    denoise: bool,
+    include_qa: bool,
+    post_render: Option<&'a Map<String, Value>>,
+}
+
+struct ProgramRunOutput {
+    resolved: ResolvedPlugin,
+    dlopen_exec_ms: f64,
+    sync_ms: f64,
+    render_ms: f64,
+    worker_render_ms: f64,
+    worker_pid: Option<u32>,
+    artifacts: Map<String, Value>,
+    previews: Vec<String>,
+    qa: Value,
+}
+
+/// Execute `BKU1` `0x1b` `ProgramRun` on the actor thread without JSON on the wire.
+pub fn program_run_binary(
+    ctx: &mut CommandContext<'_>,
+    req: &BinaryProgramRunReq,
+    explicit_runtime: Option<&Path>,
+) -> Result<BinaryProgramRunReply, CommandError> {
+    let source = match req.mode {
+        0 => ProgramSource::Path(&req.program),
+        1 => ProgramSource::Code(&req.program),
+        2 => ProgramSource::Plugin(&req.program),
+        other => {
+            return Err(CommandError::new(
+                ErrorCode::ValidationError,
+                format!("program.run: invalid mode {other} (expected 0=path, 1=code, 2=plugin)"),
+            ));
+        }
+    };
+    let cwd = (!req.cwd.is_empty()).then(|| PathBuf::from(&req.cwd));
+    let input = ProgramRunInput {
+        source,
+        cwd,
+        inputs: &req.inputs,
+        args: req.args.clone(),
+        denoise: req.denoise,
+        include_qa: req.include_qa,
+        post_render: None,
+    };
+    let out = run_inner(ctx, input, explicit_runtime)?;
+    Ok(BinaryProgramRunReply {
+        cache_hit: out.resolved.cache_hit,
+        compile_ms: out.resolved.compile_ms,
+        dlopen_exec_ms: out.dlopen_exec_ms,
+        sync_ms: out.sync_ms,
+        flush_ms: out.sync_ms,
+        worker_render_ms: out.worker_render_ms,
+        worker_pid: out.worker_pid.unwrap_or(0),
+        artifact_hash: out.resolved.artifact_hash,
+    })
+}
+
 pub fn handle(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
     handle_with_runtime(ctx, params, None)
 }
@@ -538,6 +764,118 @@ pub fn handle_with_runtime(
     params: &Value,
     explicit_runtime: Option<&Path>,
 ) -> Result<Value, CommandError> {
+    let source = if let Some(plugin) = params
+        .get("plugin")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        ProgramSource::Plugin(plugin)
+    } else if let Some(code) = params
+        .get("code")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        ProgramSource::Code(code)
+    } else if let Some(path) = params
+        .get("path")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        ProgramSource::Path(path)
+    } else {
+        return Err(CommandError::new(
+            ErrorCode::ValidationError,
+            "program.run requires one of 'code', 'path', or 'plugin'",
+        ));
+    };
+    let cwd = params
+        .get("cwd")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let inputs: Vec<String> = params
+        .get("inputs")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut script_args: Vec<(String, String)> = Vec::new();
+    if let Some(raw_args) = params.get("args") {
+        if let Some(arr) = raw_args.as_array() {
+            for item in arr {
+                if let Some(pair) = item.as_array()
+                    && pair.len() == 2
+                    && let (Some(k), Some(v)) = (pair[0].as_str(), pair[1].as_str())
+                {
+                    script_args.push((k.to_owned(), v.to_owned()));
+                } else if let Some(s) = item.as_str()
+                    && let Some((k, v)) = s.split_once('=')
+                {
+                    script_args.push((k.to_owned(), v.to_owned()));
+                }
+            }
+        } else if let Some(map) = raw_args.as_object() {
+            for (k, v) in map {
+                let val = match v {
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                };
+                script_args.push((k.clone(), val));
+            }
+        }
+    }
+    let denoise = params
+        .get("denoise")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let include_qa = params
+        .get("include_qa")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let post_render = params.get("post_render").and_then(Value::as_object);
+
+    let out = run_inner(
+        ctx,
+        ProgramRunInput {
+            source,
+            cwd,
+            inputs: &inputs,
+            args: script_args,
+            denoise,
+            include_qa,
+            post_render,
+        },
+        explicit_runtime,
+    )?;
+
+    Ok(json!({
+        "ok": true,
+        "backend": "direct-engine",
+        "cache_hit": out.resolved.cache_hit,
+        "artifact_hash": out.resolved.artifact_hash,
+        "plugin": out.resolved.plugin_path,
+        "compile_ms": out.resolved.compile_ms,
+        "dlopen_exec_ms": out.dlopen_exec_ms,
+        "sync_ms": out.sync_ms,
+        "flush_ms": out.sync_ms,
+        "render_ms": out.render_ms,
+        "worker_render_ms": out.worker_render_ms,
+        "worker_pid": out.worker_pid,
+        "artifacts": out.artifacts,
+        "previews": out.previews,
+        "qa": out.qa,
+    }))
+}
+
+fn run_inner(
+    ctx: &mut CommandContext<'_>,
+    input: ProgramRunInput<'_>,
+    explicit_runtime: Option<&Path>,
+) -> Result<ProgramRunOutput, CommandError> {
     // Reset ba-daemon's idle shutdown clock on every program.run turn.
     struct WorkClockGuard;
     impl Drop for WorkClockGuard {
@@ -548,27 +886,24 @@ pub fn handle_with_runtime(
     super::session::work_started();
     let _clock_guard = WorkClockGuard;
 
+    let ProgramRunInput {
+        source,
+        cwd,
+        inputs,
+        args: script_args,
+        denoise,
+        include_qa,
+        post_render,
+    } = input;
+
     // Auto-discover installed native v2 extensions so ba run *.blood scripts can call them immediately.
     if ba_ffi::ext::native_ext_registry().list().is_empty() {
-        let _ = super::ext_v2::ensure_discovered(&[], ctx.state.extensions_project.as_deref());
+        let project = ctx.state.extensions_project.as_deref().or(cwd.as_deref());
+        let _ = super::ext_v2::ensure_discovered(&[], project);
     }
 
-    let plugin_raw = params["plugin"].as_str().unwrap_or_default();
-    let plugin_path = verify_trusted_plugin(plugin_raw, explicit_runtime)?;
-    let cwd = params
-        .get("cwd")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
-    let denoise = params
-        .get("denoise")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
-
-    let include_qa = params
-        .get("include_qa")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
+    let resolved = resolve_program_plugin(source, cwd.as_deref(), explicit_runtime)?;
+    let plugin_path = resolved.plugin_path.clone();
 
     let was_dirty = ctx.state.dirty;
     let user_populated =
@@ -691,68 +1026,36 @@ pub fn handle_with_runtime(
                         || {
                             ba_ffi::with_engine_scene_overlay(eng, overlay, |scene_handle| {
                                 // Optional `--in` asset imports execute inside the checkpointed transaction.
-                                if let Some(inputs) = params.get("inputs").and_then(Value::as_array)
-                                {
-                                    for item in inputs {
-                                        let Some(inp) = item.as_str() else {
-                                            continue;
-                                        };
-                                        let lower = inp.to_ascii_lowercase();
-                                        let kind = if lower.ends_with(".glb")
-                                            || lower.ends_with(".gltf")
-                                        {
-                                            1u32
-                                        } else {
-                                            0u32
-                                        };
-                                        let Ok(c_inp) = CString::new(inp) else {
-                                            return Err(CommandError::new(
-                                                ErrorCode::ValidationError,
-                                                "input path contains NUL",
-                                            ));
-                                        };
-                                        let mut asset_id = 0u32;
-                                        let st = unsafe {
-                                            ba_ffi::ba_scene_import(
-                                                scene_handle,
-                                                c_inp.as_ptr(),
-                                                kind,
-                                                &mut asset_id,
-                                            )
-                                        };
-                                        if st != BaStatus::Ok {
-                                            let msg = ba_ffi::last_error_string();
-                                            return Err(CommandError::new(
-                                                ErrorCode::ValidationError,
-                                                format!("failed to import '{inp}': {msg}"),
-                                            ));
-                                        }
-                                    }
-                                }
-                                let mut script_args: Vec<(String, String)> = Vec::new();
-                                if let Some(raw_args) = params.get("args") {
-                                    if let Some(arr) = raw_args.as_array() {
-                                        for item in arr {
-                                            if let Some(pair) = item.as_array()
-                                                && pair.len() == 2
-                                                && let (Some(k), Some(v)) =
-                                                    (pair[0].as_str(), pair[1].as_str())
-                                            {
-                                                script_args.push((k.to_owned(), v.to_owned()));
-                                            } else if let Some(s) = item.as_str()
-                                                && let Some((k, v)) = s.split_once('=')
-                                            {
-                                                script_args.push((k.to_owned(), v.to_owned()));
-                                            }
-                                        }
-                                    } else if let Some(map) = raw_args.as_object() {
-                                        for (k, v) in map {
-                                            let val = match v {
-                                                Value::String(s) => s.clone(),
-                                                other => other.to_string(),
-                                            };
-                                            script_args.push((k.clone(), val));
-                                        }
+                                for inp in inputs {
+                                    let lower = inp.to_ascii_lowercase();
+                                    let kind = if lower.ends_with(".glb")
+                                        || lower.ends_with(".gltf")
+                                    {
+                                        1u32
+                                    } else {
+                                        0u32
+                                    };
+                                    let Ok(c_inp) = CString::new(inp.as_str()) else {
+                                        return Err(CommandError::new(
+                                            ErrorCode::ValidationError,
+                                            "input path contains NUL",
+                                        ));
+                                    };
+                                    let mut asset_id = 0u32;
+                                    let st = unsafe {
+                                        ba_ffi::ba_scene_import(
+                                            scene_handle,
+                                            c_inp.as_ptr(),
+                                            kind,
+                                            &mut asset_id,
+                                        )
+                                    };
+                                    if st != BaStatus::Ok {
+                                        let msg = ba_ffi::last_error_string();
+                                        return Err(CommandError::new(
+                                            ErrorCode::ValidationError,
+                                            format!("failed to import '{inp}': {msg}"),
+                                        ));
                                     }
                                 }
                                 ba_ffi::with_host_args(script_args, || {
@@ -830,8 +1133,7 @@ pub fn handle_with_runtime(
 
     // Script succeeded: materialize the fluid/smoke overlay at the target frame before flushing
     // the single incremental evaluation pass preserving EvalCache.
-    let post_frame = params
-        .get("post_render")
+    let post_frame = post_render
         .and_then(|p| p.get("views").or_else(|| p.get("still")))
         .and_then(|v| v.get("frame"))
         .and_then(Value::as_u64)
@@ -898,7 +1200,7 @@ pub fn handle_with_runtime(
     let mut artifacts = Map::new();
     let mut worker_render_ms = in_script_worker_render_ms;
     let mut post_render_ms = 0.0f64;
-    if let Some(post) = params.get("post_render").and_then(Value::as_object) {
+    if let Some(post) = post_render {
         let t_render = Instant::now();
         let req_device = post.get("device").and_then(Value::as_str).unwrap_or("CPU");
         let resolved_device = ba_ffi::normalize_render_device(req_device)
@@ -1134,68 +1436,139 @@ pub fn handle_with_runtime(
     let previews = collect_previews(&artifacts);
     let round2 = |v: f64| (v * 100.0).round() / 100.0;
 
-    Ok(json!({
-        "ok": true,
-        "backend": "direct-engine",
-        "dlopen_exec_ms": round2(dlopen_exec_ms),
-        "sync_ms": round2(sync_ms),
-        "flush_ms": round2(sync_ms),
-        "render_ms": round2(render_ms),
-        "worker_render_ms": round2(worker_render_ms),
-        "worker_pid": worker_pid,
-        "artifacts": artifacts,
-        "previews": previews,
-        "qa": qa,
-    }))
+    Ok(ProgramRunOutput {
+        resolved,
+        dlopen_exec_ms: round2(dlopen_exec_ms),
+        sync_ms: round2(sync_ms),
+        render_ms: round2(render_ms),
+        worker_render_ms: round2(worker_render_ms),
+        worker_pid,
+        artifacts,
+        previews,
+        qa,
+    })
 }
 
-/// Run a compiled Blood plugin once in an ephemeral in-process session (used when `ba run`
-/// is invoked without `--session`, leaving zero background daemons behind).
-pub fn execute_ephemeral(
-    explicit_runtime: Option<&Path>,
-    params: &Value,
-    out_glb: Option<&Path>,
-    save_blend: Option<&Path>,
-) -> Result<Value, CommandError> {
-    let mut engine = NativeEngine::new()
-        .map_err(|e| CommandError::new(ErrorCode::InternalError, e.to_string()))?;
-    let mut state = SessionState::new(format!("blood-ephemeral-{}", std::process::id()));
-    let mut config = BaConfig::default();
-    let specs = SpecRegistry::load_all();
-    let reg = HandlerRegistry::new();
-    let mut ctx = CommandContext {
-        engine: &mut engine,
-        state: &mut state,
-        config: &mut config,
-        registry: &specs,
-        registered_commands: &[],
-    };
-    let mut res = handle_with_runtime(&mut ctx, params, explicit_runtime)?;
-    let t_export = Instant::now();
-    if let Some(glb) = out_glb {
-        reg.dispatch(
-            "export.glb",
-            &json!({ "path": glb }),
-            &mut engine,
-            &mut state,
-            &mut config,
-            &specs,
-        )?;
-        let bytes = fs::metadata(glb).map(|m| m.len()).unwrap_or(0);
-        res["artifacts"]["glb"] = json!({ "path": glb, "bytes": bytes });
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{HandlerRegistry, SessionState};
+    use ba_protocol::BaConfig;
+    use ba_spec::SpecRegistry;
+
+    fn run_with(runtime: &Path, params: &Value) -> Result<Value, CommandError> {
+        let mut engine = NativeEngine::new().expect("engine");
+        let mut state = SessionState::new("blood-unit");
+        let mut config = BaConfig::default();
+        let specs = SpecRegistry::load_all();
+        let names = HandlerRegistry::new().names();
+        let mut ctx = CommandContext {
+            engine: &mut engine,
+            state: &mut state,
+            config: &mut config,
+            registry: &specs,
+            registered_commands: &names,
+        };
+        handle_with_runtime(&mut ctx, params, Some(runtime))
     }
-    if let Some(blend) = save_blend {
-        reg.dispatch(
-            "session.save",
-            &json!({ "path": blend }),
-            &mut engine,
-            &mut state,
-            &mut config,
-            &specs,
-        )?;
-        let bytes = fs::metadata(blend).map(|m| m.len()).unwrap_or(0);
-        res["artifacts"]["blend"] = json!({ "path": blend, "bytes": bytes });
+
+    #[test]
+    fn validate_accepts_exactly_one_of_path_code_or_plugin() {
+        assert!(validate(&json!({ "code": "use baku\npub fn run(s: baku.Scene) {}" })).is_ok());
+        assert!(validate(&json!({ "path": "/tmp/scene.blood" })).is_ok());
+        assert!(validate(&json!({ "plugin": "/tmp/a.so" })).is_ok());
+
+        for bad in [
+            json!({}),
+            json!({ "code": "" }),
+            json!({ "path": "   " }),
+            json!({ "plugin": "   " }),
+            json!({ "code": "x", "path": "/tmp/a.blood" }),
+            json!({ "plugin": "/tmp/a.so", "code": "x" }),
+            json!({ "plugin": "/tmp/a.so", "path": "/tmp/a.blood" }),
+            json!({ "code": "x", "bogus": 1 }),
+        ] {
+            let err = validate(&bad).unwrap_err();
+            assert_eq!(err.code, ErrorCode::ValidationError, "{bad}");
+        }
     }
-    res["export_ms"] = json!(((t_export.elapsed().as_secs_f64() * 1000.0) * 100.0).round() / 100.0);
-    Ok(res)
+
+    #[test]
+    fn external_plugin_outside_blood_cache_is_permission_denied() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = tmp.path().join("rt");
+        let cache = rt.join(BLOOD_CACHE_SUBDIR);
+        fs::create_dir_all(&cache).unwrap();
+        let outside = tmp
+            .path()
+            .join(format!("{}.{}", "a".repeat(64), std::env::consts::DLL_EXTENSION));
+        fs::write(&outside, b"not-a-dll").unwrap();
+        let err = run_with(&rt, &json!({ "plugin": outside })).unwrap_err();
+        assert_eq!(err.code, ErrorCode::ValidationError);
+        assert!(err.message.contains("PERMISSION_DENIED"), "{}", err.message);
+    }
+
+    #[test]
+    fn program_run_compiles_code_path_and_dir_with_cache_hit() {
+        if crate::blood_compile::discover_blood().is_err() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = tmp.path().join("rt");
+        let src = "use baku\npub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {\n    let _ = s.box(\"UnitBox\", 1.0, 1.0, 1.0)?\n}\n";
+
+        // 1. Inline code: miss then hit.
+        let r1 = run_with(&rt, &json!({ "code": src, "include_qa": false })).unwrap();
+        assert_eq!(r1["ok"], true);
+        assert_eq!(r1["cache_hit"], false);
+        let h1 = r1["artifact_hash"].as_str().unwrap().to_owned();
+        assert_eq!(h1.len(), 64);
+        assert!(Path::new(r1["plugin"].as_str().unwrap()).is_file());
+
+        let r2 = run_with(&rt, &json!({ "code": src, "include_qa": false })).unwrap();
+        assert_eq!(r2["cache_hit"], true);
+        assert_eq!(r2["artifact_hash"].as_str(), Some(h1.as_str()));
+
+        // 2. File path (shares exact same cache key as identical code with no sibling modules).
+        let file_dir = tmp.path().join("single");
+        fs::create_dir_all(&file_dir).unwrap();
+        let script = file_dir.join("scene.blood");
+        fs::write(&script, src).unwrap();
+        let r3 = run_with(&rt, &json!({ "path": script, "include_qa": false })).unwrap();
+        assert_eq!(r3["ok"], true);
+        assert_eq!(r3["cache_hit"], true);
+        assert_eq!(r3["artifact_hash"].as_str(), Some(h1.as_str()));
+
+        // 3. Directory containing main.blood + sibling module.
+        let pkg = tmp.path().join("pkg");
+        fs::create_dir_all(&pkg).unwrap();
+        fs::write(
+            pkg.join("helper.blood"),
+            "pub fn box_size() -> f32 { 2.0 }\n",
+        )
+        .unwrap();
+        fs::write(
+            pkg.join("main.blood"),
+            "use baku\npub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {\n    let sz = box_size()\n    let _ = s.box(\"PkgBox\", sz, sz, sz)?\n}\n",
+        )
+        .unwrap();
+        let r4 = run_with(&rt, &json!({ "path": pkg, "include_qa": false })).unwrap();
+        assert_eq!(r4["ok"], true);
+        assert_eq!(r4["cache_hit"], false);
+        let r5 = run_with(&rt, &json!({ "path": pkg, "include_qa": false })).unwrap();
+        assert_eq!(r5["cache_hit"], true);
+        assert_eq!(r5["artifact_hash"], r4["artifact_hash"]);
+
+        // 4. Compile error preserves BLOOD_COMPILE_ERROR in details.
+        let err = run_with(
+            &rt,
+            &json!({ "code": "use baku\npub fn run(s: baku.Scene) { this_does_not_compile(" }),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::ScriptError);
+        assert_eq!(
+            err.details.as_ref().and_then(|d| d.get("blood_code")),
+            Some(&json!(BLOOD_COMPILE_ERROR_CODE))
+        );
+    }
 }

@@ -191,63 +191,101 @@ fn abs_path(cwd: &Path, p: &Path) -> PathBuf {
 
 use client::daemon_exchange;
 
+const EPHEMERAL_IDLE_SHUTDOWN_SECS: u64 = 60;
+
+static EPHEMERAL_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// RAII guard that owns an ephemeral `ba-daemon` session created for a plain
+/// `ba run` / `ba program.run` invocation (no `--session` / `--socket` / `--daemon`).
+///
+/// On drop (both success and error paths), cleanly stops the daemon via
+/// `session.shutdown` (with SIGTERM/SIGKILL fallback if wedged) and removes its
+/// socket, record, and lock files so zero daemons or stale sockets leak.
+struct EphemeralDaemonGuard {
+    paths: session::Paths,
+    session_name: String,
+}
+
+impl EphemeralDaemonGuard {
+    fn prepare(globals: &Globals) -> (Globals, Self) {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.subsec_nanos());
+        let seq = EPHEMERAL_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let session_name = format!("run-{}-{nanos:x}-{seq}", std::process::id());
+        let mut scoped = globals.clone();
+        scoped.session = Some(session_name.clone());
+        scoped.idle_shutdown_secs = Some(
+            globals
+                .idle_shutdown_secs
+                .unwrap_or(EPHEMERAL_IDLE_SHUTDOWN_SECS),
+        );
+        scoped.no_start = false;
+        let paths = session::Paths::from_globals(&scoped);
+        (scoped, Self { paths, session_name })
+    }
+}
+
+impl Drop for EphemeralDaemonGuard {
+    fn drop(&mut self) {
+        let mgr = self.paths.manager();
+        let _ = mgr.stop_with(&self.session_name, true);
+        let _ = session::tombstone(&self.paths, &self.session_name);
+        if let Ok(p) = mgr.life_lock_path(&self.session_name) {
+            let _ = fs::remove_file(p);
+        }
+        if let Ok(p) = mgr.lock_path(&self.session_name) {
+            let _ = fs::remove_file(p);
+        }
+        let sock = ba_supervisor::socket_path_for(&self.paths.runtime_root(), &self.session_name);
+        let _ = fs::remove_file(sock);
+    }
+}
+
+fn source_needs_gpu(device: &str, source: &str) -> bool {
+    device != "CPU"
+        || source.contains(".blood_jet(")
+        || source.contains(".jet(")
+        || source.contains(".blood_rain(")
+        || source.contains(".rain(")
+        || source.contains(".vdb_smoke(")
+        || source.contains(".cloth(")
+        || source.contains(".soft_body(")
+        || source.contains(".hair(")
+        || source.contains(".rigid(")
+}
+
 fn exec_blood(globals: &Globals, opts: Opts) -> std::result::Result<Value, CliError> {
     let t_all = Instant::now();
     let cwd = std::env::current_dir().map_err(|e| CliError::internal(e.to_string()))?;
 
-    let (source, display_name, modules) = if opts.script.is_empty() {
-        (
-            "use baku\npub fn run(s: baku.Scene) {\n    let _ = s\n}\n".to_owned(),
-            "<empty>".to_owned(),
-            Vec::new(),
-        )
+    let mut req_params = Map::new();
+    let source_for_gpu_hint = if opts.script.is_empty() {
+        let code = "use baku\npub fn run(s: baku.Scene) {\n    let _ = s\n}\n".to_owned();
+        req_params.insert("code".into(), json!(code));
+        code
     } else if opts.script == "-" {
         let mut buf = String::new();
         std::io::stdin()
             .read_to_string(&mut buf)
             .map_err(|e| CliError::validation(format!("cannot read stdin: {e}")))?;
-        (buf, "<stdin>".to_owned(), Vec::new())
+        req_params.insert("code".into(), json!(buf));
+        buf
     } else {
-        let raw_path = PathBuf::from(&opts.script);
-        let is_dir = raw_path.is_dir();
-        let entry = if is_dir {
+        let raw_path = abs_path(&cwd, Path::new(&opts.script));
+        let entry = if raw_path.is_dir() {
             raw_path.join("main.blood")
         } else {
-            raw_path
+            raw_path.clone()
         };
         let text = fs::read_to_string(&entry).map_err(|e| {
-            CliError::not_found(format!("cannot read Blood script '{}': {e}", entry.display()))
+            CliError::not_found(format!(
+                "cannot read Blood script '{}': {e}",
+                entry.display()
+            ))
         })?;
-        let mods = blood_compile::collect_local_modules(&entry, is_dir)
-            .map_err(|e| CliError::validation(format!("{e:#}")))?;
-        let disp = if is_dir {
-            entry.display().to_string()
-        } else {
-            opts.script.clone()
-        };
-        (text, disp, mods)
-    };
-
-    let runtime_root = session::runtime_root(globals);
-    let compiled = match blood_compile::compile_or_cached_with_modules(
-        &runtime_root,
-        &source,
-        &display_name,
-        &modules,
-    ) {
-        Ok(c) => c,
-        Err(err) => {
-            if let Some(te) = err.downcast_ref::<blood_compile::BloodToolchainError>() {
-                return Err(
-                    CliError::new("BLOOD_COMPILE_ERROR", te.message.clone())
-                        .with_hint(te.fix_hint.clone()),
-                );
-            }
-            if let Some(ce) = err.downcast_ref::<blood_compile::BloodCompileError>() {
-                return Err(CliError::new("BLOOD_COMPILE_ERROR", ce.diagnostics.clone()));
-            }
-            return Err(CliError::new("BLOOD_COMPILE_ERROR", format!("{err:#}")));
-        }
+        req_params.insert("path".into(), json!(raw_path));
+        text
     };
 
     let work_cwd = opts
@@ -322,8 +360,6 @@ fn exec_blood(globals: &Globals, opts: Opts) -> std::result::Result<Value, CliEr
         }
     }
 
-    let mut req_params = Map::new();
-    req_params.insert("plugin".into(), json!(compiled.plugin_path));
     req_params.insert("cwd".into(), json!(work_cwd));
     req_params.insert("denoise".into(), json!(opts.denoise));
     req_params.insert("include_qa".into(), json!(opts.qa));
@@ -343,172 +379,113 @@ fn exec_blood(globals: &Globals, opts: Opts) -> std::result::Result<Value, CliEr
     }
     let req_value = Value::Object(req_params);
 
-    let use_daemon = globals.has_explicit_session() || globals.socket.is_some() || globals.daemon;
+    let use_existing_daemon =
+        globals.has_explicit_session() || globals.socket.is_some() || globals.daemon;
     let round2 = |v: f64| (v * 100.0).round() / 100.0;
 
-    if use_daemon {
-        let session_name = globals.session_name();
+    // Always execute Blood plugins inside `ba-daemon` (never in-process inside `bin/ba`,
+    // which intentionally lacks `disable-library-validation` on notarized macOS builds).
+    let (scoped_globals, _ephemeral_guard, _gpu_guard) = if use_existing_daemon {
         if globals.socket.is_none() {
+            let session_name = globals.session_name();
             native::handoff_core_session_to_daemon(
                 globals,
                 &session_name,
                 "Blood hot-load requires warm ba-daemon",
             )?;
         }
-        let mut daemon_res = daemon_exchange(globals, "program.run", req_value)?;
-        let t_export = Instant::now();
-        if let Some(ref glb) = abs_glb {
-            daemon_exchange(globals, "export.glb", json!({ "path": glb }))?;
-            let bytes = fs::metadata(glb).map(|m| m.len()).unwrap_or(0);
-            daemon_res["artifacts"]["glb"] = json!({ "path": glb, "bytes": bytes });
-        }
-        if let Some(ref blend) = abs_blend {
-            daemon_exchange(globals, "session.save", json!({ "path": blend }))?;
-            let bytes = fs::metadata(blend).map(|m| m.len()).unwrap_or(0);
-            daemon_res["artifacts"]["blend"] = json!({ "path": blend, "bytes": bytes });
-        }
-        let export_ms = round2(t_export.elapsed().as_secs_f64() * 1000.0);
-        let dlopen_exec_ms = daemon_res["dlopen_exec_ms"].as_f64().unwrap_or(0.0);
-        let sync_ms = daemon_res["sync_ms"].as_f64().unwrap_or(0.0);
-        let flush_ms = daemon_res["flush_ms"].as_f64().unwrap_or(sync_ms);
-        let render_ms = daemon_res["render_ms"].as_f64().unwrap_or(0.0);
-        let mut env = json!({
-            "ok": true,
-            "schema": "baku.run/1",
-            "engine": "ba-daemon",
-            "backend": daemon_res.get("backend").cloned().unwrap_or(json!("direct-engine")),
-            "language": "blood",
-            "session": session_name,
-            "libbaku_loaded": false,
-            "flush_ms": flush_ms,
-            "blood": {
-                "cache_hit": compiled.cache_hit,
-                "artifact_hash": compiled.artifact_hash,
-                "plugin": compiled.plugin_path,
-                "compile_ms": compiled.compile_ms,
-                "dlopen_exec_ms": dlopen_exec_ms,
-                "sync_ms": sync_ms,
-                "worker_pid": daemon_res["worker_pid"],
-            },
-            "elapsed_ms": {
-                "compile": compiled.compile_ms,
-                "script": dlopen_exec_ms,
-                "sync": sync_ms,
-                "render": render_ms,
-                "export": export_ms,
-                "total": round2(t_all.elapsed().as_secs_f64() * 1000.0),
-            },
-            "artifacts": daemon_res["artifacts"],
-        });
-        if let Some(worker_render_ms) = daemon_res
-            .get("worker_render_ms")
-            .filter(|value| !value.is_null())
-            .cloned()
-        {
-            env["worker_render_ms"] = worker_render_ms;
-        }
-        if opts.qa && !daemon_res["qa"].is_null() {
-            env["qa"] = daemon_res["qa"].take();
-        }
-        if let Some(previews) = daemon_res
-            .get("previews")
-            .and_then(Value::as_array)
-            .filter(|previews| !previews.is_empty())
-            .cloned()
-        {
-            env["previews"] = Value::Array(previews);
-        }
-        Ok(env)
+        (globals.clone(), None, None)
     } else {
         let slot_already_held =
             std::env::var_os("BA_GPU_SLOT_HELD").is_some_and(|s| !s.is_empty());
-        let needs_gpu = opts.device != "CPU"
-            || source.contains(".blood_jet(")
-            || source.contains(".jet(")
-            || source.contains(".blood_rain(")
-            || source.contains(".rain(")
-            || source.contains(".vdb_smoke(")
-            || source.contains(".cloth(")
-            || source.contains(".soft_body(")
-            || source.contains(".hair(")
-            || source.contains(".rigid(");
-        let _gpu_guard = if needs_gpu && !slot_already_held {
+        let gpu_guard = if source_needs_gpu(&opts.device, &source_for_gpu_hint) && !slot_already_held
+        {
             crate::gpu_cmd::acquire(globals, "ba-run-blood")?
         } else {
             None
         };
-        let mut res = ba_commands::handlers::blood::execute_ephemeral(
-            globals.runtime_dir.as_deref(),
-            &req_value,
-            abs_glb.as_deref(),
-            abs_blend.as_deref(),
-        )
-        .map_err(|e| {
-            let mut ce = CliError::new(e.code.as_str(), e.message);
-            if let Some(h) = e.fix_hint {
-                ce = ce.with_hint(h);
-            }
-            if let Some(d) = e.details {
-                ce = ce.with_details(d);
-            }
-            ce
-        })?;
-        let dlopen_exec_ms = res["dlopen_exec_ms"].as_f64().unwrap_or(0.0);
-        let sync_ms = res["sync_ms"].as_f64().unwrap_or(0.0);
-        let flush_ms = res["flush_ms"].as_f64().unwrap_or(sync_ms);
-        let render_ms = res["render_ms"].as_f64().unwrap_or(0.0);
-        let export_ms = res["export_ms"].as_f64().unwrap_or(0.0);
-        let mut env = json!({
-            "ok": true,
-            "schema": "baku.run/1",
-            "engine": "ba-core",
-            "backend": res.get("backend").cloned().unwrap_or(json!("direct-engine")),
-            "language": "blood",
-            "libbaku_loaded": false,
-            "flush_ms": flush_ms,
-            "blood": {
-                "cache_hit": compiled.cache_hit,
-                "artifact_hash": compiled.artifact_hash,
-                "plugin": compiled.plugin_path,
-                "compile_ms": compiled.compile_ms,
-                "dlopen_exec_ms": dlopen_exec_ms,
-                "sync_ms": sync_ms,
-                "worker_pid": res["worker_pid"],
-            },
-            "elapsed_ms": {
-                "compile": compiled.compile_ms,
-                "script": dlopen_exec_ms,
-                "sync": sync_ms,
-                "render": render_ms,
-                "export": export_ms,
-                "total": round2(t_all.elapsed().as_secs_f64() * 1000.0),
-            },
-            "artifacts": res["artifacts"],
-        });
-        if let Some(worker_render_ms) = res
-            .get("worker_render_ms")
-            .filter(|value| !value.is_null())
-            .cloned()
-        {
-            env["worker_render_ms"] = worker_render_ms;
-        }
-        if opts.qa && !res["qa"].is_null() {
-            env["qa"] = res["qa"].take();
-        }
-        if let Some(previews) = res
-            .get("previews")
-            .and_then(Value::as_array)
-            .filter(|previews| !previews.is_empty())
-            .cloned()
-        {
-            env["previews"] = Value::Array(previews);
-        }
-        Ok(env)
+        let (scoped, guard) = EphemeralDaemonGuard::prepare(globals);
+        (scoped, Some(guard), gpu_guard)
+    };
+
+    let session_name = scoped_globals.session_name();
+    let mut daemon_res = daemon_exchange(&scoped_globals, "program.run", req_value)?;
+    let t_export = Instant::now();
+    if let Some(ref glb) = abs_glb {
+        daemon_exchange(&scoped_globals, "export.glb", json!({ "path": glb }))?;
+        let bytes = fs::metadata(glb).map(|m| m.len()).unwrap_or(0);
+        daemon_res["artifacts"]["glb"] = json!({ "path": glb, "bytes": bytes });
     }
+    if let Some(ref blend) = abs_blend {
+        daemon_exchange(&scoped_globals, "session.save", json!({ "path": blend }))?;
+        let bytes = fs::metadata(blend).map(|m| m.len()).unwrap_or(0);
+        daemon_res["artifacts"]["blend"] = json!({ "path": blend, "bytes": bytes });
+    }
+    let export_ms = round2(t_export.elapsed().as_secs_f64() * 1000.0);
+    let cache_hit = daemon_res["cache_hit"].as_bool().unwrap_or(false);
+    let artifact_hash = daemon_res
+        .get("artifact_hash")
+        .cloned()
+        .unwrap_or_else(|| json!(""));
+    let plugin = daemon_res
+        .get("plugin")
+        .cloned()
+        .unwrap_or_else(|| json!(""));
+    let compile_ms = daemon_res["compile_ms"].as_f64().unwrap_or(0.0);
+    let dlopen_exec_ms = daemon_res["dlopen_exec_ms"].as_f64().unwrap_or(0.0);
+    let sync_ms = daemon_res["sync_ms"].as_f64().unwrap_or(0.0);
+    let flush_ms = daemon_res["flush_ms"].as_f64().unwrap_or(sync_ms);
+    let render_ms = daemon_res["render_ms"].as_f64().unwrap_or(0.0);
+    let mut env = json!({
+        "ok": true,
+        "schema": "baku.run/1",
+        "engine": "ba-daemon",
+        "backend": daemon_res.get("backend").cloned().unwrap_or(json!("direct-engine")),
+        "language": "blood",
+        "session": session_name,
+        "libbaku_loaded": false,
+        "flush_ms": flush_ms,
+        "blood": {
+            "cache_hit": cache_hit,
+            "artifact_hash": artifact_hash,
+            "plugin": plugin,
+            "compile_ms": compile_ms,
+            "dlopen_exec_ms": dlopen_exec_ms,
+            "sync_ms": sync_ms,
+            "worker_pid": daemon_res["worker_pid"],
+        },
+        "elapsed_ms": {
+            "compile": compile_ms,
+            "script": dlopen_exec_ms,
+            "sync": sync_ms,
+            "render": render_ms,
+            "export": export_ms,
+            "total": round2(t_all.elapsed().as_secs_f64() * 1000.0),
+        },
+        "artifacts": daemon_res["artifacts"],
+    });
+    if let Some(worker_render_ms) = daemon_res
+        .get("worker_render_ms")
+        .filter(|value| !value.is_null())
+        .cloned()
+    {
+        env["worker_render_ms"] = worker_render_ms;
+    }
+    if opts.qa && !daemon_res["qa"].is_null() {
+        env["qa"] = daemon_res["qa"].take();
+    }
+    if let Some(previews) = daemon_res
+        .get("previews")
+        .and_then(Value::as_array)
+        .filter(|previews| !previews.is_empty())
+        .cloned()
+    {
+        env["previews"] = Value::Array(previews);
+    }
+    Ok(env)
 }
 
 pub(crate) fn exec_program_run_command(globals: &Globals, params: &Value) -> i32 {
-    let t_all = Instant::now();
     let cwd = match std::env::current_dir() {
         Ok(d) => d,
         Err(e) => {
@@ -542,46 +519,14 @@ pub(crate) fn exec_program_run_command(globals: &Globals, params: &Value) -> i32
     }
 
     let mut req_params = Map::new();
-    let (compile_ms, cache_hit) = if has_plugin {
+    if has_plugin {
         req_params.insert("plugin".into(), map["plugin"].clone());
-        (0.0, false)
+    } else if has_code {
+        req_params.insert("code".into(), map["code"].clone());
     } else {
-        let (source, display_name) = if let Some(code) = map.get("code").and_then(Value::as_str) {
-            (code.to_owned(), "<inline>".to_owned())
-        } else {
-            let raw_path = map["path"].as_str().unwrap();
-            let p = PathBuf::from(raw_path);
-            match fs::read_to_string(&p) {
-                Ok(text) => (text, raw_path.to_owned()),
-                Err(e) => {
-                    let err = CliError::not_found(format!(
-                        "cannot read Blood program '{}': {e}",
-                        p.display()
-                    ));
-                    output::print_error(&err, globals.pretty);
-                    return err.exit;
-                }
-            }
-        };
-        let runtime_root = session::runtime_root(globals);
-        let compiled = match blood_compile::compile_or_cached(&runtime_root, &source, &display_name) {
-            Ok(c) => c,
-            Err(err) => {
-                let ce = if let Some(te) = err.downcast_ref::<blood_compile::BloodToolchainError>() {
-                    CliError::new("BLOOD_COMPILE_ERROR", te.message.clone())
-                        .with_hint(te.fix_hint.clone())
-                } else if let Some(b) = err.downcast_ref::<blood_compile::BloodCompileError>() {
-                    CliError::new("BLOOD_COMPILE_ERROR", b.diagnostics.clone())
-                } else {
-                    CliError::new("BLOOD_COMPILE_ERROR", format!("{err:#}"))
-                };
-                output::print_error(&ce, globals.pretty);
-                return ce.exit;
-            }
-        };
-        req_params.insert("plugin".into(), json!(compiled.plugin_path));
-        (compiled.compile_ms, compiled.cache_hit)
-    };
+        let raw_path = map["path"].as_str().unwrap();
+        req_params.insert("path".into(), json!(abs_path(&cwd, Path::new(raw_path))));
+    }
 
     let work_cwd = map
         .get("cwd")
@@ -596,6 +541,9 @@ pub(crate) fn exec_program_run_command(globals: &Globals, params: &Value) -> i32
     }
     if let Some(include_qa) = map.get("include_qa") {
         req_params.insert("include_qa".into(), include_qa.clone());
+    }
+    if let Some(args) = map.get("args") {
+        req_params.insert("args".into(), args.clone());
     }
     if let Some(inputs) = map.get("inputs").and_then(Value::as_array) {
         let abs_inputs: Vec<String> = inputs
@@ -655,13 +603,17 @@ pub(crate) fn exec_program_run_command(globals: &Globals, params: &Value) -> i32
         req_params.insert("post_render".into(), Value::Object(post_render));
     }
 
-    match daemon_exchange(globals, "program.run", Value::Object(req_params)) {
-        Ok(mut res) => {
-            if !has_plugin {
-                res["compile_ms"] = json!(compile_ms);
-                res["cache_hit"] = json!(cache_hit);
-            }
-            let _ = t_all;
+    let use_existing_daemon =
+        globals.has_explicit_session() || globals.socket.is_some() || globals.daemon;
+    let (scoped_globals, _ephemeral_guard) = if use_existing_daemon {
+        (globals.clone(), None)
+    } else {
+        let (scoped, guard) = EphemeralDaemonGuard::prepare(globals);
+        (scoped, Some(guard))
+    };
+
+    match daemon_exchange(&scoped_globals, "program.run", Value::Object(req_params)) {
+        Ok(res) => {
             output::print_json(&res, globals.pretty);
             0
         }

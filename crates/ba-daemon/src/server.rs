@@ -83,7 +83,7 @@ pub(crate) enum ActorMsg {
         op: bku2_ext::ExtV2Rpc,
         reply: Sender<Result<bku2_ext::ExtV2RpcReply, (String, String)>>,
     },
-    /// Zero-JSON `BKU1` session-info / render RPC (`0x0f`, `0x10`, `0x1a`).
+    /// Zero-JSON `BKU1` session-info / render / program.run RPC (`0x0f`, `0x10`, `0x1a`, `0x1b`).
     BinRpc {
         call: Box<ba_ui_rpc::binary::Call>,
         reply: Sender<Result<ba_ui_rpc::binary::Response, CommandError>>,
@@ -694,8 +694,13 @@ fn serve_bin_rpc(
     call: ba_ui_rpc::binary::Call,
 ) -> io::Result<()> {
     use ba_ui_rpc::binary::{Call, Response as BinResp};
-    let is_render = matches!(call, Call::RenderFrame { .. } | Call::RenderSequence { .. });
-    let _guard = is_render
+    let claim_name = match &call {
+        Call::RenderFrame { .. } | Call::RenderSequence { .. } => Some("render.binary"),
+        Call::ProgramRun { .. } => Some("program.run"),
+        _ => None,
+    };
+    let _guard = claim_name
+        .is_some()
         .then(|| InFlight::new(shared))
         .transpose()
         .map_err(io::Error::other)?;
@@ -714,8 +719,8 @@ fn serve_bin_rpc(
                 },
             );
         }
-        if is_render {
-            shared.claim("render.binary");
+        if let Some(name) = claim_name {
+            shared.claim(name);
         }
         tx.send(ActorMsg::BinRpc {
             call: Box::new(call),
@@ -730,11 +735,18 @@ fn serve_bin_rpc(
             Ok(Ok(resp)) => return send_bin_response(out, id, &resp),
             Ok(Err(err)) => {
                 let body = err.to_body();
+                let code = body
+                    .details
+                    .as_ref()
+                    .and_then(|d| d.get("blood_code"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_else(|| body.code.as_str())
+                    .to_owned();
                 return send_bin_response(
                     out,
                     id,
                     &BinResp::Error {
-                        code: body.code.as_str().to_owned(),
+                        code,
                         message: body.message,
                         fix_hint: body.fix_hint.unwrap_or_default(),
                     },
@@ -829,7 +841,8 @@ fn binary_session(
             },
             call @ (Call::SessionInfo { .. }
             | Call::RenderFrame { .. }
-            | Call::RenderSequence { .. }) => {
+            | Call::RenderSequence { .. }
+            | Call::ProgramRun { .. }) => {
                 return serve_bin_rpc(&mut out, req.id, shared, tx, call);
             }
             other => {

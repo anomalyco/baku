@@ -21,7 +21,7 @@ pub mod output;
 #[cfg(feature = "test-hooks")]
 pub mod update;
 #[cfg(feature = "test-hooks")]
-pub mod blood_compile;
+pub use ba_commands::blood_compile;
 #[cfg(feature = "test-hooks")]
 #[allow(dead_code)]
 pub mod edit;

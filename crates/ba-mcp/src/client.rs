@@ -400,6 +400,12 @@ fn error_body_to_client(error: ErrorBody) -> ClientError {
         .is_some_and(|v| v["ext_code"] == "EXT_DISABLED")
     {
         "EXT_DISABLED"
+    } else if error
+        .details
+        .as_ref()
+        .is_some_and(|v| v["blood_code"] == "BLOOD_COMPILE_ERROR")
+    {
+        "BLOOD_COMPILE_ERROR"
     } else {
         error_code_name(error.code)
     };

@@ -446,10 +446,13 @@ fn handle_msg(actor: &mut Actor, shared: &Shared, msg: ActorMsg) {
         ActorMsg::Wake => {}
         ActorMsg::BinRpc { call, reply, gone } => {
             use ba_ui_rpc::binary::{Call, RenderedFrame, Response as BinResp};
-            let is_render = matches!(*call, Call::RenderFrame { .. } | Call::RenderSequence { .. });
-            if is_render {
+            let is_program_run = matches!(*call, Call::ProgramRun { .. });
+            let is_work = is_program_run
+                || matches!(*call, Call::RenderFrame { .. } | Call::RenderSequence { .. });
+            if is_work {
                 handlers::session::work_started();
             }
+            let before_gen = actor.state.producer_generation();
             let _ = actor.engine.flush_deferred_eval();
             let res = if gone.load(Ordering::SeqCst) {
                 Err(CommandError::new(
@@ -598,14 +601,68 @@ fn handle_msg(actor: &mut Actor, shared: &Shared, msg: ActorMsg) {
                                 .collect(),
                         })
                     }
+                    Call::ProgramRun {
+                        mode,
+                        program,
+                        cwd,
+                        inputs,
+                        args,
+                        denoise,
+                        include_qa,
+                        ..
+                    } => {
+                        let names = actor.handlers.names();
+                        let runtime_root = actor.opts.runtime_root.clone();
+                        let mut ctx = CommandContext {
+                            engine: &mut actor.engine,
+                            state: &mut actor.state,
+                            config: &mut actor.config,
+                            registry: &actor.specs,
+                            registered_commands: &names,
+                        };
+                        let req = handlers::blood::BinaryProgramRunReq {
+                            mode,
+                            program,
+                            cwd,
+                            inputs,
+                            args: args.into_iter().map(|a| (a.key, a.value)).collect(),
+                            denoise,
+                            include_qa,
+                        };
+                        let out = handlers::blood::program_run_binary(
+                            &mut ctx,
+                            &req,
+                            Some(&runtime_root),
+                        );
+                        if out.is_ok() {
+                            ctx.state.command_count += 1;
+                        }
+                        out.map(|r| BinResp::ProgramRun {
+                            cache_hit: r.cache_hit,
+                            compile_ms: r.compile_ms,
+                            dlopen_exec_ms: r.dlopen_exec_ms,
+                            sync_ms: r.sync_ms,
+                            flush_ms: r.flush_ms,
+                            worker_render_ms: r.worker_render_ms,
+                            worker_pid: r.worker_pid,
+                            artifact_hash: r.artifact_hash,
+                        })
+                    }
                     _ => Err(CommandError::new(
                         ErrorCode::ValidationError,
                         "Unsupported binary RPC opcode",
                     )),
                 })
             };
+            if is_program_run {
+                if actor.state.producer_generation() != before_gen {
+                    shared.last_actor_role.store(1, Ordering::Release);
+                    scene_changed(shared);
+                }
+                actor.publish_status(shared);
+            }
             let _ = reply.send(res);
-            if is_render {
+            if is_work {
                 handlers::session::work_finished();
             }
         }

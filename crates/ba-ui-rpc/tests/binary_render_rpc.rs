@@ -191,3 +191,198 @@ fn render_rpc_rejects_invalid_enum_tags_and_trailing_bytes() {
     wire.push(0);
     assert!(Request::read(&mut &wire[4..], 4 << 20).is_err());
 }
+
+#[test]
+fn program_run_roundtrip_and_rejects_malformed_payloads() {
+    use ba_ui_rpc::binary::ProgramArg;
+
+    let id = 0x1b9b_0001;
+    for (mode, program) in [
+        (0u8, "/work/shot/scene.blood"),
+        (1u8, "use baku\npub fn run(s: baku.Scene) { let _ = s }\n"),
+        (2u8, "/tmp/rt/blood-cache/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.so"),
+    ] {
+        let call = Call::ProgramRun {
+            session: "shotA".into(),
+            mode,
+            program: program.into(),
+            cwd: "/work/shot".into(),
+            inputs: vec!["/work/a.blend".into(), "/work/b.glb".into()],
+            args: vec![
+                ProgramArg {
+                    key: "frame".into(),
+                    value: "12".into(),
+                },
+                ProgramArg {
+                    key: "empty_val".into(),
+                    value: String::new(),
+                },
+            ],
+            denoise: true,
+            include_qa: false,
+        };
+        assert_eq!(call.op(), 0x1b);
+        assert!(call.requires_control());
+        assert_eq!(call.session(), Some("shotA"));
+        assert!(call.accepts(0x9b));
+        assert!(call.accepts(0x80));
+        assert!(call.accepts(0x81));
+        assert!(!call.accepts(0x9a));
+
+        let wire = call.request(id, Some("tok"), None).unwrap();
+        assert_eq!(&wire[..4], &MAGIC);
+        assert_eq!(wire[4], 0x1b);
+        // Must never collide with binary::bridge's 0x11..=0x19 | 0x1c..=0x1e range.
+        assert!(bridge::decode(&wire[4..]).unwrap().is_none());
+
+        let mut cur = &wire[4..];
+        let decoded = Request::read(&mut cur, 4 << 20).unwrap();
+        assert!(cur.is_empty());
+        assert_eq!(decoded.id, id);
+        assert_eq!(decoded.token.as_deref(), Some("tok"));
+        assert_eq!(decoded.call, call);
+
+        // Truncated payload must be rejected.
+        assert!(Request::read(&mut &wire[4..wire.len() - 1], 4 << 20).is_err());
+
+        // Trailing byte must be rejected.
+        let mut trailing = wire.clone();
+        let len = u32::from_le_bytes(trailing[12..16].try_into().unwrap()) + 1;
+        trailing[12..16].copy_from_slice(&len.to_le_bytes());
+        trailing.push(0);
+        assert!(Request::read(&mut &trailing[4..], 4 << 20).is_err());
+    }
+
+    // Response round-trip (0x9b).
+    let resp = Response::ProgramRun {
+        cache_hit: true,
+        compile_ms: 0.15,
+        dlopen_exec_ms: 3.42,
+        sync_ms: 0.25,
+        flush_ms: 0.25,
+        worker_render_ms: 18.75,
+        worker_pid: 4242,
+        artifact_hash: "c".repeat(64),
+    };
+    assert_eq!(resp.op(), 0x9b);
+    let rep_wire = resp.prefix(id, 0).unwrap();
+    assert_eq!(rep_wire[0], 0x9b);
+    let mut rcur = &rep_wire[..];
+    let frame = Frame::read(&mut rcur, id).unwrap();
+    assert!(rcur.is_empty());
+    assert_eq!(frame.response, resp);
+
+    // Non-finite float in response must be rejected.
+    let nan_resp = Response::ProgramRun {
+        cache_hit: false,
+        compile_ms: f64::NAN,
+        dlopen_exec_ms: 0.0,
+        sync_ms: 0.0,
+        flush_ms: 0.0,
+        worker_render_ms: 0.0,
+        worker_pid: 0,
+        artifact_hash: String::new(),
+    };
+    assert!(nan_resp.prefix(id, 0).is_err());
+
+    // Invalid mode, empty program, NUL bytes, empty arg key, and invalid bool byte on wire.
+    let bad_calls = [
+        Call::ProgramRun {
+            session: "s".into(),
+            mode: 3,
+            program: "x.blood".into(),
+            cwd: String::new(),
+            inputs: vec![],
+            args: vec![],
+            denoise: false,
+            include_qa: false,
+        },
+        Call::ProgramRun {
+            session: "s".into(),
+            mode: 0,
+            program: "   ".into(),
+            cwd: String::new(),
+            inputs: vec![],
+            args: vec![],
+            denoise: false,
+            include_qa: false,
+        },
+        Call::ProgramRun {
+            session: "s".into(),
+            mode: 1,
+            program: String::new(),
+            cwd: String::new(),
+            inputs: vec![],
+            args: vec![],
+            denoise: false,
+            include_qa: false,
+        },
+        Call::ProgramRun {
+            session: "s".into(),
+            mode: 0,
+            program: "a\0b.blood".into(),
+            cwd: String::new(),
+            inputs: vec![],
+            args: vec![],
+            denoise: false,
+            include_qa: false,
+        },
+        Call::ProgramRun {
+            session: "s".into(),
+            mode: 1,
+            program: "x".into(),
+            cwd: "/tmp/\0bad".into(),
+            inputs: vec![],
+            args: vec![],
+            denoise: false,
+            include_qa: false,
+        },
+        Call::ProgramRun {
+            session: "s".into(),
+            mode: 1,
+            program: "x".into(),
+            cwd: String::new(),
+            inputs: vec![String::new()],
+            args: vec![],
+            denoise: false,
+            include_qa: false,
+        },
+        Call::ProgramRun {
+            session: "s".into(),
+            mode: 1,
+            program: "x".into(),
+            cwd: String::new(),
+            inputs: vec![],
+            args: vec![ProgramArg {
+                key: String::new(),
+                value: "1".into(),
+            }],
+            denoise: false,
+            include_qa: false,
+        },
+    ];
+    for bad in bad_calls {
+        assert!(bad.request(1, None, None).is_err(), "{bad:?}");
+    }
+
+    // Flip the final bool byte (`include_qa`) to 2 on the wire and confirm rejection.
+    let valid = Call::ProgramRun {
+        session: "s".into(),
+        mode: 1,
+        program: "x".into(),
+        cwd: String::new(),
+        inputs: vec![],
+        args: vec![],
+        denoise: false,
+        include_qa: false,
+    };
+    let mut bad_bool = valid.request(1, None, None).unwrap();
+    *bad_bool.last_mut().unwrap() = 2;
+    assert!(Request::read(&mut &bad_bool[4..], 4 << 20).is_err());
+
+    // Flip `mode` byte on the wire (after 4 magic + 12 env + 4 len + 1 "s" = offset 21) to 9.
+    let mut bad_mode = valid.request(1, None, None).unwrap();
+    assert_eq!(bad_mode[21], 1);
+    bad_mode[21] = 9;
+    assert!(Request::read(&mut &bad_mode[4..], 4 << 20).is_err());
+}

@@ -175,8 +175,10 @@ fn p_scr_3_program_run_validate_rejects_invalid_and_legacy_params() {
         json!({}),
         json!({ "plugin": "" }),
         json!({ "plugin": "   " }),
-        json!({ "code": "use baku\npub fn run(s: baku.Scene) {}" }),
-        json!({ "path": "/tmp/scene.blood" }),
+        json!({ "code": "" }),
+        json!({ "path": "" }),
+        json!({ "path": "   " }),
+        json!({ "code": "x", "path": "/tmp/x.blood" }),
         json!({ "plugin": "/tmp/a.so", "code": "x" }),
         json!({ "plugin": "/tmp/a.so", "path": "/tmp/x.blood" }),
         json!({ "plugin": "/tmp/a.so", "unknown_key": 1 }),
@@ -200,6 +202,12 @@ fn p_scr_3_program_run_validate_rejects_invalid_and_legacy_params() {
         "include_qa": true,
     });
     assert_eq!(blood::validate(&ok_params).unwrap(), ok_params);
+    for ok_src in [
+        json!({ "code": "use baku\npub fn run(s: baku.Scene) {}" }),
+        json!({ "path": "/tmp/scene.blood" }),
+    ] {
+        assert_eq!(blood::validate(&ok_src).unwrap(), ok_src);
+    }
 
     // Removed `script.run` command must fail admission cleanly as UnknownCommand.
     let reg = HandlerRegistry::new();

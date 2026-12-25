@@ -372,9 +372,14 @@ fn generate_entry_trampoline(namespace: &str) -> String {
     )
 }
 
-fn discover_blood_ext_packages() -> Vec<ba_ext::native_v2::BloodPackageSpec> {
-    let cwd = std::env::current_dir().ok();
-    let (manifests, _errors) = ba_ext::native_v2::discover_manifests(&[], cwd.as_deref());
+fn discover_blood_ext_packages(project_cwd: Option<&Path>) -> Vec<ba_ext::native_v2::BloodPackageSpec> {
+    let fallback_cwd = if project_cwd.is_none() {
+        std::env::current_dir().ok()
+    } else {
+        None
+    };
+    let cwd = project_cwd.or(fallback_cwd.as_deref());
+    let (manifests, _errors) = ba_ext::native_v2::discover_manifests(&[], cwd);
     let mut pkgs: Vec<_> = manifests
         .into_iter()
         .filter_map(|m| m.blood_package)
@@ -821,8 +826,25 @@ pub fn compile_or_cached_with_modules(
     display_name: &str,
     modules: &[(String, String)],
 ) -> Result<CompiledBlood> {
+    compile_or_cached_with_modules_in(runtime_root, source, display_name, modules, None)
+}
+
+pub fn compile_or_cached_with_modules_in(
+    runtime_root: &Path,
+    source: &str,
+    display_name: &str,
+    modules: &[(String, String)],
+    project_cwd: Option<&Path>,
+) -> Result<CompiledBlood> {
     let blood_bin = discover_blood()?;
-    compile_or_cached_with_bin_and_modules(runtime_root, &blood_bin, source, display_name, modules)
+    compile_or_cached_with_bin_and_modules(
+        runtime_root,
+        &blood_bin,
+        source,
+        display_name,
+        modules,
+        project_cwd,
+    )
 }
 
 #[cfg(test)]
@@ -832,7 +854,7 @@ fn compile_or_cached_with_bin(
     source: &str,
     display_name: &str,
 ) -> Result<CompiledBlood> {
-    compile_or_cached_with_bin_and_modules(runtime_root, blood_bin, source, display_name, &[])
+    compile_or_cached_with_bin_and_modules(runtime_root, blood_bin, source, display_name, &[], None)
 }
 
 fn compile_or_cached_with_bin_and_modules(
@@ -841,11 +863,12 @@ fn compile_or_cached_with_bin_and_modules(
     source: &str,
     display_name: &str,
     modules: &[(String, String)],
+    project_cwd: Option<&Path>,
 ) -> Result<CompiledBlood> {
     let t0 = Instant::now();
     let (bin_size, bin_mtime) = binary_stamp(blood_bin);
 
-    let cache_dir = runtime_root.join(ba_commands::handlers::blood::BLOOD_CACHE_SUBDIR);
+    let cache_dir = runtime_root.join(crate::handlers::blood::BLOOD_CACHE_SUBDIR);
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {
@@ -867,7 +890,7 @@ fn compile_or_cached_with_bin_and_modules(
     }
 
     let base_sdk_hex = sdk_hash_hex();
-    let ext_pkgs = discover_blood_ext_packages()
+    let ext_pkgs = discover_blood_ext_packages(project_cwd)
         .iter()
         .map(|pkg| read_blood_package(&pkg.package_name, &pkg.package_dir))
         .collect::<Result<Vec<_>>>()?;
@@ -1081,7 +1104,7 @@ mod tests {
             !workspace_dir(
                 &runtime
                     .path()
-                    .join(ba_commands::handlers::blood::BLOOD_CACHE_SUBDIR),
+                    .join(crate::handlers::blood::BLOOD_CACHE_SUBDIR),
                 sdk_hash_hex()
             )
             .exists(),
@@ -1109,7 +1132,7 @@ mod tests {
         }
         let cache = cache
             .path()
-            .join(ba_commands::handlers::blood::BLOOD_CACHE_SUBDIR);
+            .join(crate::handlers::blood::BLOOD_CACHE_SUBDIR);
         // A second home for something `objects.blood` declares, where builds up to now
         // staged and where another build stages now.
         let declared = "namespace baku\npub struct MeshCounts { pub verts: u64 }\n";

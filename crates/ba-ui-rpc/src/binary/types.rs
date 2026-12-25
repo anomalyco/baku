@@ -61,6 +61,16 @@ variants!(Call {
         passes: Vec<String>,
         output_dir: Option<String>,
         use_cache: bool,
+    },
+    0x1b => ProgramRun {
+        session: String,
+        mode: u8,
+        program: String,
+        cwd: String,
+        inputs: Vec<String>,
+        args: Vec<ProgramArg>,
+        denoise: bool,
+        include_qa: bool,
     }
 });
 impl Call {
@@ -90,7 +100,8 @@ impl Call {
             | Self::AnimKeysEdit { session, .. }
             | Self::SessionInfo { session, .. }
             | Self::RenderFrame { session, .. }
-            | Self::RenderSequence { session, .. } => Some(session),
+            | Self::RenderSequence { session, .. }
+            | Self::ProgramRun { session, .. } => Some(session),
         }
     }
     pub fn requires_control(&self) -> bool {
@@ -103,6 +114,7 @@ impl Call {
                 | Self::EditBuild { .. }
                 | Self::RenderFrame { .. }
                 | Self::RenderSequence { .. }
+                | Self::ProgramRun { .. }
         )
     }
     pub(super) fn valid(&self) -> bool {
@@ -223,6 +235,27 @@ impl Call {
                     && ok_opt(output_dir)
                     && passes.iter().all(|p| !p.is_empty() && !p.contains('\0'))
             }
+            Self::ProgramRun {
+                mode,
+                program,
+                cwd,
+                inputs,
+                args,
+                ..
+            } => {
+                let ok_program = if *mode == 1 {
+                    !program.is_empty() && !program.contains('\0')
+                } else {
+                    !program.trim().is_empty() && !program.contains('\0')
+                };
+                *mode <= 2
+                    && ok_program
+                    && !cwd.contains('\0')
+                    && inputs.iter().all(|s| !s.is_empty() && !s.contains('\0'))
+                    && args.iter().all(|a| {
+                        !a.key.is_empty() && !a.key.contains('\0') && !a.value.contains('\0')
+                    })
+            }
             Self::Lint { top, .. } => (0..=1000).contains(top),
             _ => true,
         }
@@ -324,6 +357,7 @@ record!(AnimTrack {
 });
 record!(Finding { severity: u8, code: u32, message: u32, triangle: i32, objects: Vec<u32> });
 record!(RenderedFrame { frame: i32, path: String, cached: bool });
+record!(ProgramArg { key: String, value: String });
 variants!(Control {
     0 => Slider { id: String, label: String, op: String, param: String, value: f32, min: f32, max: f32, step: f32, unit: Option<String> },
     1 => Toggle { id: String, label: String, op: String, param: String, value: bool },
@@ -405,6 +439,16 @@ variants!(Response {
         cached_count: u32,
         rendered_count: u32,
         frames: Vec<RenderedFrame>,
+    },
+    0x9b => ProgramRun {
+        cache_hit: bool,
+        compile_ms: f64,
+        dlopen_exec_ms: f64,
+        sync_ms: f64,
+        flush_ms: f64,
+        worker_render_ms: f64,
+        worker_pid: u32,
+        artifact_hash: String,
     }
 });
 

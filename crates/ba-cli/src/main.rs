@@ -7,7 +7,7 @@
 //!   * job passthrough aliases
 //!   * mcp stdio handoff
 
-mod blood_compile;
+use ba_commands::blood_compile;
 mod changelog;
 mod client;
 #[cfg(feature = "farm")]
