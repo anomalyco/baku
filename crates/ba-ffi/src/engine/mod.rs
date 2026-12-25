@@ -25,6 +25,16 @@ pub(crate) mod scene_ops;
 pub(crate) mod shader_ops;
 pub(crate) mod spatial_render;
 pub use doc_fallback::*;
+#[cfg(feature = "test-hooks")]
+thread_local! {
+    static SNAPSHOT_FOR_RENDER_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+#[cfg(feature = "test-hooks")]
+pub fn snapshot_for_render_calls() -> u64 {
+    SNAPSHOT_FOR_RENDER_CALLS.with(std::cell::Cell::get)
+}
+#[cfg(feature = "test-hooks")]
+pub use overlay::overlay_materialize_calls;
 pub use overlay::{
     EngineOverlay, EngineOverlayCheckpoint, EngineOverlayState, engine_materialize_overlay,
     engine_qa_summary, engine_qa_summary_with_overlay,
@@ -1081,6 +1091,8 @@ impl EngineCtx<'_> {
         &mut self,
         frame: Option<u32>,
     ) -> Result<Arc<ba_scene_graph::Snapshot>> {
+        #[cfg(feature = "test-hooks")]
+        SNAPSHOT_FOR_RENDER_CALLS.with(|c| c.set(c.get() + 1));
         let render_frame = frame.unwrap_or_else(|| self.engine.frame().max(0) as u32);
         let target = frame
             .map(|target| i32::try_from(target).map_err(|_| invalid("frame outside scene range")))

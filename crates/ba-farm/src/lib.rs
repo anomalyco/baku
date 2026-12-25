@@ -23,6 +23,8 @@ pub mod png;
 pub mod sandbox;
 pub mod scheduler;
 mod slices;
+#[cfg(feature = "test-hooks")]
+pub use slices::{ProjectedSimBundle, test_project_sim_bundle};
 pub mod store;
 mod swarm;
 mod transfer;

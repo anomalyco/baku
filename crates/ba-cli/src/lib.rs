@@ -20,3 +20,10 @@ mod session;
 pub mod output;
 #[cfg(feature = "test-hooks")]
 pub mod update;
+#[cfg(feature = "test-hooks")]
+pub mod blood_compile;
+#[cfg(feature = "test-hooks")]
+#[allow(dead_code)]
+pub mod edit;
+#[cfg(feature = "test-hooks")]
+pub mod shape_guide;

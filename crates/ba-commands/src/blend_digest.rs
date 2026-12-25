@@ -1572,14 +1572,14 @@ fn isolated_cameras(
 /// per-camera isolated digests so editing `Cam_A` preserves `Cam_B`'s cached
 /// plates in the same `.blend`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct SequenceCameraDigests {
+pub struct SequenceCameraDigests {
     pub global: [u8; 32],
     pub cameras: BTreeMap<String, [u8; 32]>,
 }
 
 impl SequenceCameraDigests {
     /// Combined SHA-256 identity for rendering through `camera`.
-    pub(crate) fn for_camera(&self, camera: &str) -> [u8; 32] {
+    pub fn for_camera(&self, camera: &str) -> [u8; 32] {
         let mut h = Sha256::new();
         h.update(b"baku.take.camera.v1\0");
         h.update(self.global);
@@ -1628,7 +1628,7 @@ fn all_camera_names(scene: &Parsed<'_>) -> Vec<String> {
 }
 
 /// Compute persistent SHA-256 global + per-isolated-camera sequence digests.
-pub(crate) fn sequence_camera_digests(bytes: &[u8]) -> Result<SequenceCameraDigests, String> {
+pub fn sequence_camera_digests(bytes: &[u8]) -> Result<SequenceCameraDigests, String> {
     let save = ExactSave::from(bytes);
     let scene = parse_scene(&save)?;
     if let Some(why) = uncacheable(&scene.blocks, &scene.dna) {

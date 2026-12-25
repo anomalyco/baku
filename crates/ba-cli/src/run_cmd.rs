@@ -58,40 +58,7 @@ fn parse_frame_arg(s: &str) -> Result<u32> {
         .context("error[BA404]: --at/--frame expects a non-negative frame integer (e.g. 6 or f6)")
 }
 
-fn parse_script_kv(raw: &str) -> Result<(String, String)> {
-    let (k, v) = raw
-        .split_once('=')
-        .with_context(|| format!("error[BA404]: expected key=value argument, got '{raw}'"))?;
-    let key = k.trim();
-    ensure!(!key.is_empty(), "error[BA404]: argument key cannot be empty");
-    Ok((key.to_owned(), v.to_owned()))
-}
-
-fn parse_trailing_script_args(tokens: &[String], out: &mut Vec<(String, String)>) -> Result<()> {
-    let mut i = 0;
-    while i < tokens.len() {
-        let tok = tokens[i].as_str();
-        if let Some(rest) = tok.strip_prefix("--") {
-            if let Some((k, v)) = rest.split_once('=') {
-                ensure!(!k.is_empty(), "error[BA404]: argument key cannot be empty");
-                out.push((k.to_owned(), v.to_owned()));
-            } else {
-                ensure!(!rest.is_empty(), "error[BA404]: empty '--' script argument");
-                let next_is_val = tokens.get(i + 1).is_some_and(|n| !n.starts_with("--"));
-                if next_is_val {
-                    i += 1;
-                    out.push((rest.to_owned(), tokens[i].clone()));
-                } else {
-                    out.push((rest.to_owned(), "true".to_owned()));
-                }
-            }
-        } else {
-            out.push(parse_script_kv(tok)?);
-        }
-        i += 1;
-    }
-    Ok(())
-}
+use blood_compile::{parse_script_kv, parse_trailing_script_args};
 
 fn parse_opts(args: &[String]) -> Result<Opts> {
     let mut opts = Opts {

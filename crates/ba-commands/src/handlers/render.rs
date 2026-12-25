@@ -1274,6 +1274,35 @@ impl Drop for DeviceOverride {
     }
 }
 
+/// Test-only probe exercising `DeviceOverride::apply` and `restore` in-process.
+/// Returns `(gpu_enabled_during, cycles_device_during, gpu_enabled_after)`.
+#[cfg(feature = "test-hooks")]
+pub fn test_device_override_probe(
+    ctx: &mut CommandContext<'_>,
+    device: &str,
+    engine: Option<&str>,
+) -> Result<(bool, Option<String>, bool), CommandError> {
+    let guard = DeviceOverride::apply(ctx, &json!({ "device": device }), engine, "test")?;
+    let during_gpu = ctx.engine.gpu_enabled();
+    let during_dev = rna_str(ctx.engine, "scene.cycles.device");
+    if let Some(g) = guard {
+        g.restore(ctx.engine);
+    }
+    Ok((during_gpu, during_dev, ctx.engine.gpu_enabled()))
+}
+
+/// Test-only wrapper around `preflight_requested_device`.
+#[cfg(feature = "test-hooks")]
+pub fn test_preflight_requested_device(device: &str) -> Result<String, CommandError> {
+    preflight_requested_device(&json!({ "device": device }))
+}
+
+/// Test-only wrapper around `bin_device_str`.
+#[cfg(feature = "test-hooks")]
+pub fn test_bin_device_str(tag: u8) -> Result<&'static str, CommandError> {
+    bin_device_str(tag)
+}
+
 fn activate_cycles_gpu_device(eng: &mut NativeEngine) -> Result<String, CommandError> {
     let mut last = None;
     for candidate in ba_protocol::CYCLES_AUTO_ORDER

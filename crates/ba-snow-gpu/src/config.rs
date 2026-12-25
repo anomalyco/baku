@@ -477,7 +477,7 @@ impl SnowConfig {
     }
 
     /// Fastest surface point of any collider during the step that ends at `frame`, m/s.
-    pub(crate) fn collider_speed(&self, frame: u32) -> f32 {
+    pub fn collider_speed(&self, frame: u32) -> f32 {
         let span = Vec3::from(self.max).distance(self.min.into());
         let frame_dt = 1.0 / self.fps;
         // Sample across the interval so oscillating colliders that reverse at a

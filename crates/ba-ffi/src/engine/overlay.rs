@@ -343,11 +343,23 @@ fn sample_overlay_liquids(
     Ok((scene.into_owned(), normals, rain))
 }
 
+#[cfg(feature = "test-hooks")]
+thread_local! {
+    static OVERLAY_MATERIALIZE_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(feature = "test-hooks")]
+pub fn overlay_materialize_calls() -> u64 {
+    OVERLAY_MATERIALIZE_CALLS.with(std::cell::Cell::get)
+}
+
 pub(crate) fn materialize_overlay_to_engine(
     engine: &mut NativeEngine,
     overlay: &mut EngineOverlay,
     frame: u32,
 ) -> Result<bool> {
+    #[cfg(feature = "test-hooks")]
+    OVERLAY_MATERIALIZE_CALLS.with(|c| c.set(c.get() + 1));
     if !overlay.has_liquids() {
         if !overlay.materialized_objects.is_empty() {
             let stale = std::mem::take(&mut overlay.materialized_objects);

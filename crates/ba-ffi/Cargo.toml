@@ -64,6 +64,7 @@ image.workspace = true
 [features]
 default = ["standalone-pbt"]
 standalone-pbt = []
+test-hooks = []
 
 [[test]]
 name = "pbt_ffi_aovs_wake"

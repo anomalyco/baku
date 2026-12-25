@@ -735,6 +735,63 @@ impl View {
     }
 }
 
+/// Test-only projection result for a `BASIM001` or `BAFLUID1` scene bundle.
+#[cfg(feature = "test-hooks")]
+#[derive(Debug, Clone)]
+pub struct ProjectedSimBundle {
+    pub shared: (u32, u32, u32),
+    pub sample_bytes: u64,
+    pub chunk_blake3: Vec<[u8; 32]>,
+    pub wire: Vec<u8>,
+}
+
+/// Test-only entry point driving `slices::Index::parse` and `Index::project`.
+#[cfg(feature = "test-hooks")]
+pub fn test_project_sim_bundle(data: Vec<u8>, frames: &[i32]) -> Result<ProjectedSimBundle> {
+    use crate::{Device, Product, Recipe};
+    let recipe = Recipe {
+        device: Device::Cpu,
+        product: Product::Sequence,
+        width: 32,
+        height: 32,
+        samples: 1,
+        percentage: 100,
+    };
+    let index = Index::parse(&data)?.context("scene bundle has no sim trailer")?;
+    let manifest = Manifest::from_bytes(&data, recipe)?;
+    let descriptor = manifest.encode()?;
+    let source = Bundle {
+        scene: Arc::new(data),
+        manifest,
+        digest: crate::sha256(&descriptor),
+        descriptor,
+        view: None,
+    };
+    let units: Vec<Unit> = frames
+        .iter()
+        .enumerate()
+        .map(|(i, &frame)| Unit {
+            frame,
+            ordinal: i as u32,
+            recipe_index: 0,
+        })
+        .collect();
+    let projected = index.project(&source, &units)?;
+    let view = projected.view.as_ref().context("missing projected view")?;
+    let mut wire = Vec::new();
+    let mut chunk_blake3 = Vec::with_capacity(projected.manifest.chunks.len());
+    for (i, ch) in projected.manifest.chunks.iter().enumerate() {
+        chunk_blake3.push(ch.blake3);
+        wire.extend_from_slice(view.leaf(source.scene.as_ref().as_ref(), i)?);
+    }
+    Ok(ProjectedSimBundle {
+        shared: view.shared,
+        sample_bytes: view.sample_bytes,
+        chunk_blake3,
+        wire,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

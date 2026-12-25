@@ -37,6 +37,9 @@ ba-ui-rpc = { path = "../crates/ba-ui-rpc" }
 ba-remote-edit = { path = "../crates/ba-remote-edit" }
 ba-edit = { path = "../crates/ba-edit" }
 ba-fluid-gpu = { path = "../crates/ba-fluid-gpu", features = ["test-hooks"] }
+ba-snow-gpu = { path = "../crates/ba-snow-gpu" }
+exr = { version = "1.74.3", default-features = false }
+bytemuck = { version = "1", features = ["derive"] }
 ba-hair-gpu = { path = "../crates/ba-hair-gpu" }
 ba-rigid-gpu = { path = "../crates/ba-rigid-gpu" }
 ba-eval-gpu = { path = "../crates/ba-eval-gpu" }
@@ -49,7 +52,7 @@ ba-core = { path = "../crates/ba-core", default-features = false }
 ba-blend = { path = "../crates/ba-blend" }
 ba-scene-graph = { path = "../crates/ba-scene-graph" }
 ba-anim = { path = "../crates/ba-anim" }
-ba-ffi = { path = "../crates/ba-ffi", default-features = false }
+ba-ffi = { path = "../crates/ba-ffi", default-features = false, features = ["test-hooks"] }
 ba-geonodes-gpu = { path = "../crates/ba-geonodes-gpu" }
 ba-shape = { path = "../crates/ba-shape" }
 anyhow = "1"
@@ -58,7 +61,7 @@ hound = "3.5"
 crc32fast = "1"
 ba-ext = { path = "../crates/ba-ext", features = ["test-hooks"] }
 http = "1"
-ba-commands = { path = "../crates/ba-commands", features = ["farm"] }
+ba-commands = { path = "../crates/ba-commands", features = ["farm", "test-hooks"] }
 blake3 = "1"
 ba-daemon = { path = "../crates/ba-daemon", features = ["test-hooks"] }
 ba-mcp = { path = "../crates/ba-mcp" }

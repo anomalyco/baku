@@ -1691,6 +1691,48 @@ impl CoupledSnowCache {
     }
 }
 
+/// Test-only probe driving the real `CoupledSnowCache` bounded RAM LRU.
+#[cfg(feature = "test-hooks")]
+pub mod snow_test_hooks {
+    use super::*;
+
+    pub fn frame_heap_bytes(frame: &SnowFrame) -> usize {
+        snow_frame_heap_bytes(frame)
+    }
+
+    pub struct CoupledSnowCacheProbe(CoupledSnowCache);
+
+    impl CoupledSnowCacheProbe {
+        pub fn with_limits(budget_bytes: usize, max_frames: Option<usize>) -> Self {
+            Self(CoupledSnowCache::with_limits(budget_bytes, max_frames))
+        }
+
+        pub fn insert(&mut self, frame: u32, solved: SnowFrame) {
+            self.0.insert(frame, solved);
+        }
+
+        pub fn get(&mut self, frame: u32) -> Option<&SnowFrame> {
+            self.0.get(frame)
+        }
+
+        pub fn contains(&self, frame: u32) -> bool {
+            self.0.contains(frame)
+        }
+
+        pub fn len(&self) -> usize {
+            self.0.entries.len()
+        }
+
+        pub fn is_empty(&self) -> bool {
+            self.0.entries.is_empty()
+        }
+
+        pub fn total_bytes(&self) -> usize {
+            self.0.total_bytes
+        }
+    }
+}
+
 pub(super) struct Source {
     scene_config: SnowSceneConfig,
     config_hash: [u8; 32],

@@ -3,7 +3,7 @@
 
 use crate::error::CliError;
 use crate::output as out;
-use ba_cli::args::Globals;
+use crate::args::Globals;
 use ba_protocol::platform::expand_home;
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
@@ -571,6 +571,58 @@ fn parse_edit(tokens: &[String]) -> Result<ParsedEdit, CliError> {
         copy_out,
         auto_apply_meta: false,
     })
+}
+
+#[cfg(feature = "test-hooks")]
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub enum ParsedEditSummary {
+    Help,
+    Request {
+        project: PathBuf,
+        input: Value,
+        copy_out: Option<PathBuf>,
+    },
+    ImageSheet {
+        project: PathBuf,
+        images: String,
+        cols: usize,
+        rows: Option<usize>,
+        labels: bool,
+        out: PathBuf,
+    },
+}
+
+#[cfg(feature = "test-hooks")]
+#[allow(dead_code)]
+pub fn parse_edit_for_test(tokens: &[String]) -> Result<ParsedEditSummary, CliError> {
+    Ok(match parse_edit(tokens)? {
+        ParsedEdit::Help => ParsedEditSummary::Help,
+        ParsedEdit::Request {
+            project,
+            input,
+            copy_out,
+            ..
+        } => ParsedEditSummary::Request {
+            project,
+            input,
+            copy_out,
+        },
+        ParsedEdit::ImageSheet(s) => ParsedEditSummary::ImageSheet {
+            project: s.project,
+            images: s.images,
+            cols: s.cols,
+            rows: s.rows,
+            labels: s.labels,
+            out: s.out,
+        },
+    })
+}
+
+#[cfg(feature = "test-hooks")]
+#[allow(dead_code)]
+pub fn usage_text() -> (&'static str, &'static str) {
+    (USAGE, EXPORT_HELP)
 }
 
 #[cfg(test)]

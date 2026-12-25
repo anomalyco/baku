@@ -67,6 +67,51 @@ pub struct ContactLoad {
     pub angular_impulse: [f32; 3],
 }
 
+/// Partition of `0..steps` into sort batches preserving even parity when `sorts <= steps`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SortBatchPlan {
+    pub sorts: u32,
+    pub every: u32,
+    pub batches: Vec<(u32, u32)>,
+    /// True when `batches.len()` is odd (only reachable for `sorts > steps`),
+    /// requiring a trailing layout pass and `layout_side ^= 1` to keep the live
+    /// grid on the settled side.
+    pub trailing_layout_flip: bool,
+}
+
+/// Compute the exact sort-batch partition used by [`SnowSolver::step_frame`].
+pub fn sort_batch_plan(steps: u32, raw_every: u32) -> SortBatchPlan {
+    let raw_every = raw_every.max(1);
+    // Both parities return to their start only after an even number of sorts.
+    let sorts = steps.div_ceil(raw_every).next_multiple_of(2);
+    let every = if sorts == 0 {
+        1
+    } else {
+        steps.div_ceil(sorts).max(1)
+    };
+    let mut batches = Vec::with_capacity(sorts as usize);
+    let mut done = 0u32;
+    let mut step = 0u32;
+    while step < steps {
+        done += 1;
+        // Spread substeps evenly across the even `sorts` count so we do not
+        // finish one batch early on an odd parity (every batch stays <= `every`).
+        let end = if sorts <= steps {
+            ((u64::from(done) * u64::from(steps)) / u64::from(sorts)) as u32
+        } else {
+            (step + every).min(steps)
+        };
+        batches.push((step, end));
+        step = end;
+    }
+    SortBatchPlan {
+        sorts,
+        every,
+        trailing_layout_flip: done % 2 == 1,
+        batches,
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SnowStats {
     pub frame: u32,
@@ -1157,10 +1202,9 @@ impl SnowSolver {
         let fastest = (self.max_speed * 1.25 + 0.3 + g / self.config.fps)
             .max(self.config.collider_speed(self.frame) * 1.25);
         let per_step = fastest * dt / self.config.cell;
-        let every = ((0.85 / per_step) as u32).max(1);
-        // Both parities return to their start only after an even number of sorts.
-        let sorts = steps.div_ceil(every).next_multiple_of(2);
-        let every = steps.div_ceil(sorts).max(1);
+        let raw_every = ((0.85 / per_step) as u32).max(1);
+        let plan = sort_batch_plan(steps, raw_every);
+        let every = plan.every;
         let drift = (per_step * every as f32 * 1.1).clamp(0.2, 0.98);
 
         let now = self.uniform(self.frame, drift);
@@ -1194,25 +1238,16 @@ impl SnowSolver {
             self.encode_liquid_to_snow_particles(&mut encoder, liq, cfg);
         }
         let mut done = 0;
-        let mut step = 0;
-        while step < steps {
+        for &(step, end) in &plan.batches {
             self.encode_layout(&mut encoder, step);
             done += 1;
-            // Spread substeps evenly across the even `sorts` count so we do not
-            // finish one batch early on an odd parity (every batch stays <= `every`).
-            let end = if sorts <= steps {
-                ((u64::from(done) * u64::from(steps)) / u64::from(sorts)) as u32
-            } else {
-                (step + every).min(steps)
-            };
             if let Some((liq, _)) = coupled {
                 self.encode_steps_coupled(&mut encoder, step, end, liq);
             } else {
                 self.encode_steps(&mut encoder, step, end);
             }
-            step = end;
         }
-        if done % 2 == 1 {
+        if plan.trailing_layout_flip {
             // Only reachable when `sorts > steps` (odd `steps` with `every == 1`).
             // Return active particles to the starting `particle_side` so sleeping
             // particles in `counters[1]..counters[0]` stay aligned for `full_sort`.

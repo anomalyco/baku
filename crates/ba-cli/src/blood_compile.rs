@@ -5,7 +5,7 @@
 //! `ba_blood_entry(const BaHostApi *api, BaScene scene)`. Unchanged scripts hit the
 //! BLAKE3 cache in < 0.2 ms with zero subprocess spawns.
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use std::{
     fs::{self, File},
     io::Write,
@@ -697,6 +697,98 @@ pub fn compile_or_cached(
     compile_or_cached_with_modules(runtime_root, source, display_name, &[])
 }
 
+/// Parse a single `key=value` script argument (used by `ba run --arg` and `--`).
+pub fn parse_script_kv(raw: &str) -> Result<(String, String)> {
+    let (k, v) = raw
+        .split_once('=')
+        .with_context(|| format!("error[BA404]: expected key=value argument, got '{raw}'"))?;
+    let key = k.trim();
+    ensure!(!key.is_empty(), "error[BA404]: argument key cannot be empty");
+    Ok((key.to_owned(), v.to_owned()))
+}
+
+/// Parse trailing `ba run ... -- ...` script arguments (`key=val`, `--k=v`, `--k v`, `--flag`).
+pub fn parse_trailing_script_args(tokens: &[String], out: &mut Vec<(String, String)>) -> Result<()> {
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = tokens[i].as_str();
+        if let Some(rest) = tok.strip_prefix("--") {
+            if let Some((k, v)) = rest.split_once('=') {
+                ensure!(!k.is_empty(), "error[BA404]: argument key cannot be empty");
+                out.push((k.to_owned(), v.to_owned()));
+            } else {
+                ensure!(!rest.is_empty(), "error[BA404]: empty '--' script argument");
+                let next_is_val = tokens.get(i + 1).is_some_and(|n| !n.starts_with("--"));
+                if next_is_val {
+                    i += 1;
+                    out.push((rest.to_owned(), tokens[i].clone()));
+                } else {
+                    out.push((rest.to_owned(), "true".to_owned()));
+                }
+            }
+        } else {
+            out.push(parse_script_kv(tok)?);
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+/// Prepare user + sibling module sources and compute the BLAKE3 artifact cache key.
+/// Script CLI arguments are intentionally absent from this key so `ba run -- k=v`
+/// never triggers a recompile.
+pub fn prepare_and_hash_artifact(
+    combined_sdk_hex: &str,
+    bin_size: u64,
+    bin_mtime: u128,
+    source: &str,
+    ext_pkg_names: &[String],
+    modules: &[(String, String)],
+) -> (String, String, Vec<(String, String)>, String) {
+    let local_mod_names: Vec<String> = modules
+        .iter()
+        .filter_map(|(rel, _)| {
+            Path::new(rel)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(str::to_owned)
+        })
+        .collect();
+    let (ns, raw_prepared) = prepare_user_source_with_exts(source, ext_pkg_names);
+    let prepared_source = if local_mod_names.is_empty() {
+        raw_prepared
+    } else {
+        prepare_module_source(&raw_prepared, &ns, ext_pkg_names, &local_mod_names)
+    };
+    let prepared_modules: Vec<(String, String)> = modules
+        .iter()
+        .map(|(rel, content)| {
+            (
+                rel.clone(),
+                prepare_module_source(content, &ns, ext_pkg_names, &local_mod_names),
+            )
+        })
+        .collect();
+    let entry_source = generate_entry_trampoline(&ns);
+
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"baku-blood-artifact/v1\0");
+    hasher.update(combined_sdk_hex.as_bytes());
+    hasher.update(&bin_size.to_le_bytes());
+    hasher.update(&bin_mtime.to_le_bytes());
+    hasher.update(prepared_source.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(entry_source.as_bytes());
+    for (rel, content) in &prepared_modules {
+        hasher.update(b"\0mod:");
+        hasher.update(rel.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(content.as_bytes());
+    }
+    let artifact_hash = hasher.finalize().to_hex().to_string();
+    (prepared_source, entry_source, prepared_modules, artifact_hash)
+}
+
 pub fn compile_or_cached_with_modules(
     runtime_root: &Path,
     source: &str,
@@ -761,47 +853,15 @@ fn compile_or_cached_with_bin_and_modules(
     }
     let combined_sdk_hex = sdk_hasher.finalize().to_hex().to_string();
 
-    let local_mod_names: Vec<String> = modules
-        .iter()
-        .filter_map(|(rel, _)| {
-            Path::new(rel)
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .map(str::to_owned)
-        })
-        .collect();
-    let (ns, raw_prepared) = prepare_user_source_with_exts(source, &ext_pkg_names);
-    let prepared_source = if local_mod_names.is_empty() {
-        raw_prepared
-    } else {
-        prepare_module_source(&raw_prepared, &ns, &ext_pkg_names, &local_mod_names)
-    };
-    let prepared_modules: Vec<(String, String)> = modules
-        .iter()
-        .map(|(rel, content)| {
-            (
-                rel.clone(),
-                prepare_module_source(content, &ns, &ext_pkg_names, &local_mod_names),
-            )
-        })
-        .collect();
-    let entry_source = generate_entry_trampoline(&ns);
-
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"baku-blood-artifact/v1\0");
-    hasher.update(combined_sdk_hex.as_bytes());
-    hasher.update(&bin_size.to_le_bytes());
-    hasher.update(&bin_mtime.to_le_bytes());
-    hasher.update(prepared_source.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(entry_source.as_bytes());
-    for (rel, content) in &prepared_modules {
-        hasher.update(b"\0mod:");
-        hasher.update(rel.as_bytes());
-        hasher.update(b"\0");
-        hasher.update(content.as_bytes());
-    }
-    let artifact_hash = hasher.finalize().to_hex().to_string();
+    let (prepared_source, entry_source, prepared_modules, artifact_hash) =
+        prepare_and_hash_artifact(
+            &combined_sdk_hex,
+            bin_size,
+            bin_mtime,
+            source,
+            &ext_pkg_names,
+            modules,
+        );
 
     let ext = std::env::consts::DLL_EXTENSION;
     let artifact_path = cache_dir.join(format!("{artifact_hash}.{ext}"));

@@ -1205,6 +1205,151 @@ fn lookup_jet_surface(
     Ok(None)
 }
 
+/// Test-only probes driving the real `BFLUID01` codec and bounded liquid RAM LRU caches.
+#[cfg(feature = "test-hooks")]
+pub mod test_hooks {
+    use super::*;
+    use std::path::Path;
+
+    #[derive(Clone)]
+    pub struct BfluidSurface(pub(super) Arc<CachedJetSurface>);
+
+    impl BfluidSurface {
+        pub fn new(
+            liquid: FluidMesh,
+            spray: Option<FluidMesh>,
+            wetting: Option<(FluidMesh, Vec<f32>)>,
+        ) -> Self {
+            Self(Arc::new(CachedJetSurface {
+                liquid,
+                spray,
+                wetting,
+            }))
+        }
+
+        pub fn liquid(&self) -> &FluidMesh {
+            &self.0.liquid
+        }
+
+        pub fn spray(&self) -> Option<&FluidMesh> {
+            self.0.spray.as_ref()
+        }
+
+        pub fn wetting(&self) -> Option<&(FluidMesh, Vec<f32>)> {
+            self.0.wetting.as_ref()
+        }
+
+        pub fn heap_bytes(&self) -> usize {
+            self.0.heap_bytes()
+        }
+    }
+
+    pub fn encode_bfluid01(frame: u32, surface: &BfluidSurface) -> anyhow::Result<Vec<u8>> {
+        super::encode_bfluid01(frame, &surface.0)
+    }
+
+    pub fn decode_bfluid01(bytes: &[u8], expected_frame: u32) -> anyhow::Result<BfluidSurface> {
+        super::decode_bfluid01(bytes, expected_frame).map(|s| BfluidSurface(Arc::new(s)))
+    }
+
+    pub fn write_bfluid_frame(
+        cache_dir: &Path,
+        hash: [u8; 32],
+        frame: u32,
+        surface: &BfluidSurface,
+    ) -> anyhow::Result<PathBuf> {
+        super::write_bfluid_frame(cache_dir, hash, frame, &surface.0)
+    }
+
+    pub fn read_bfluid_frame(
+        cache_dir: &Path,
+        hash: [u8; 32],
+        frame: u32,
+    ) -> anyhow::Result<Option<BfluidSurface>> {
+        super::read_bfluid_frame(cache_dir, hash, frame).map(|opt| opt.map(BfluidSurface))
+    }
+
+    pub struct LocalLiquidCacheProbe(LocalLiquidCache);
+
+    impl LocalLiquidCacheProbe {
+        pub fn with_limits(budget_bytes: usize, max_frames: Option<usize>) -> Self {
+            Self(LocalLiquidCache::with_limits(budget_bytes, max_frames))
+        }
+
+        pub fn insert(&mut self, frame: u32, surface: &BfluidSurface) {
+            self.0.insert(frame, Arc::clone(&surface.0));
+        }
+
+        pub fn get(&mut self, frame: u32) -> Option<BfluidSurface> {
+            self.0.get(&frame).map(BfluidSurface)
+        }
+
+        pub fn contains(&self, frame: u32) -> bool {
+            self.0.contains_key(&frame)
+        }
+
+        pub fn len(&self) -> usize {
+            self.0.entries.len()
+        }
+
+        pub fn is_empty(&self) -> bool {
+            self.0.entries.is_empty()
+        }
+
+        pub fn total_bytes(&self) -> usize {
+            self.0.total_bytes
+        }
+
+        pub fn cache_surface(
+            &mut self,
+            cache_dir: Option<&Path>,
+            hash: [u8; 32],
+            frame: u32,
+            surface: &BfluidSurface,
+        ) -> anyhow::Result<()> {
+            cache_jet_surface(&mut self.0, cache_dir, hash, frame, Arc::clone(&surface.0))
+        }
+
+        pub fn lookup_surface(
+            &mut self,
+            cache_dir: Option<&Path>,
+            hash: [u8; 32],
+            frame: u32,
+        ) -> anyhow::Result<Option<BfluidSurface>> {
+            lookup_jet_surface(&mut self.0, cache_dir, hash, frame)
+                .map(|opt| opt.map(BfluidSurface))
+        }
+    }
+
+    pub struct SharedLiquidCacheProbe(SharedLiquidCache);
+
+    impl SharedLiquidCacheProbe {
+        pub fn with_budget(budget_bytes: usize) -> Self {
+            Self(SharedLiquidCache::with_budget(budget_bytes))
+        }
+
+        pub fn insert(&mut self, config_hash: [u8; 32], frame: u32, surface: &BfluidSurface) {
+            self.0.insert(config_hash, frame, Arc::clone(&surface.0));
+        }
+
+        pub fn get(&mut self, config_hash: [u8; 32], frame: u32) -> Option<BfluidSurface> {
+            self.0.get(config_hash, frame).map(BfluidSurface)
+        }
+
+        pub fn len(&self) -> usize {
+            self.0.lru.len()
+        }
+
+        pub fn is_empty(&self) -> bool {
+            self.0.lru.is_empty()
+        }
+
+        pub fn total_bytes(&self) -> usize {
+            self.0.total_bytes
+        }
+    }
+}
+
 fn shared_liquid_cache() -> &'static Mutex<SharedLiquidCache> {
     static CACHE: OnceLock<Mutex<SharedLiquidCache>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(SharedLiquidCache::default()))
