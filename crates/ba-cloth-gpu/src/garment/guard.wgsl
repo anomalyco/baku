@@ -292,12 +292,14 @@ fn add_total(at: u32, value: f32) {
 fn total(at: u32) -> f32 {
     let lo = atomicLoad(&zones[at]);
     let hi = atomicLoad(&zones[at + 1u]);
+    // Explicit fma avoids non-deterministic rounding of NoContraction-decorated
+    // multiply-add sequences in carry on NVIDIA Blackwell Vulkan drivers.
     if (hi & 0x80000000u) != 0u {
         let nlo = ~lo + 1u;
         let nhi = ~hi + u32(nlo == 0u);
-        return -(f32(nhi) * ZONE_WORD + f32(nlo)) / ZONE_FIXED;
+        return -fma(f32(nhi), ZONE_WORD, f32(nlo)) / ZONE_FIXED;
     }
-    return (f32(hi) * ZONE_WORD + f32(lo)) / ZONE_FIXED;
+    return fma(f32(hi), ZONE_WORD, f32(lo)) / ZONE_FIXED;
 }
 
 fn add_total3(at: u32, value: vec3f) {
@@ -343,9 +345,9 @@ fn carry(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) groups: v
     if zone == i && abs(mass - tune.heaviest / moved[i].w) < 1e-6 { return; }
     let way = total3(at + 2u) / mass;
     let center = total3(at + 8u) / mass;
-    let spin = total3(at + 14u) - mass * cross(center, way);
-    let square = max(total3(at + 20u) - mass * center * center, vec3f(0.));
-    let mixed = total3(at + 26u) - mass * center * center.yzx; // xy, yz, zx
+    let spin = fma(vec3f(-mass), cross(center, way), total3(at + 14u));
+    let square = max(fma(vec3f(-mass) * center, center, total3(at + 20u)), vec3f(0.));
+    let mixed = fma(vec3f(-mass) * center, center.yzx, total3(at + 26u)); // xy, yz, zx
     let whole = square.x + square.y + square.z;
     var turn = vec3f(0.);
     if atomicLoad(&zones[at + STIFF]) == 0u && whole > 1e-15 {
@@ -355,9 +357,9 @@ fn carry(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) groups: v
         let sp = spin / whole;
         // A little more inertia than it has, so that a zone in one line has some.
         let lean = 1e-4;
-        let a = vec3f(1. - sq.x + lean, -mx.x, -mx.z);
-        let b = vec3f(-mx.x, 1. - sq.y + lean, -mx.y);
-        let c = vec3f(-mx.z, -mx.y, 1. - sq.z + lean);
+        let a = vec3f((1. + lean) - sq.x, -mx.x, -mx.z);
+        let b = vec3f(-mx.x, (1. + lean) - sq.y, -mx.y);
+        let c = vec3f(-mx.z, -mx.y, (1. + lean) - sq.z);
         let bc = cross(b, c);
         let det = dot(a, bc);
         if det > 1e-8 {
@@ -375,7 +377,7 @@ fn carry(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) groups: v
         let axis = turn / angle;
         let kxr = cross(axis, r);
         let half_s = sin(0.5 * angle);
-        rot = sin(angle) * kxr + (2. * half_s * half_s) * cross(axis, kxr);
+        rot = fma(vec3f(sin(angle)), kxr, (2. * half_s * half_s) * cross(axis, kxr));
     }
     let whole_way = round((way + rot) / step) * step;
     moved[i] = vec4f(whole_way - lifted[i].xyz, moved[i].w);
