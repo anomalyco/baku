@@ -513,8 +513,10 @@ pub(crate) fn state_changed(scene: u64, entity: &str, slot_id: &str, state: &[u8
 /// Report the host call that made a setup callback give up, not only its status.
 fn run_setup(eval_id: &str, scene: u64, entity: &str, state: &[u8]) -> Result {
     clear_last_error();
-    native_ext_registry()
-        .actor_setup(eval_id, scene, entity, state)
+    let before = engine::with_engine(scene, |ctx| Ok(parts::looks(ctx.engine)))?;
+    let outcome = native_ext_registry().actor_setup(eval_id, scene, entity, state);
+    engine::with_engine(scene, |ctx| parts::claim(ctx.engine, &before).map_err(shim_err))?;
+    outcome
         .map(|_| ())
         .map_err(|error| {
             let cause = last_error_string();

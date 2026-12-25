@@ -111,8 +111,10 @@ pub(super) fn find(engine: &NativeEngine, actor: Handle, binding: &Binding) -> V
 }
 
 pub(super) fn remove(engine: &mut NativeEngine, (object, data): (Handle, Handle)) -> DomResult<()> {
+    let worn = engine.material_slots(data)?.into_iter().flatten().collect();
     engine.remove_object_unlinking(object)?;
-    remove_unused(engine, data)
+    remove_unused(engine, data)?;
+    drop_looks(engine, worn)
 }
 
 fn set_mark(engine: &mut NativeEngine, object: Handle, part: &Part) -> DomResult<()> {
@@ -193,6 +195,60 @@ fn linear(byte: u8) -> f32 {
     } else {
         ((c + 0.055) / 1.055).powf(2.4)
     }
+}
+
+/// Says on a material or image that the setup of an actor made it.
+const MADE_KEY: &str = "ba_actor_made";
+
+/// The materials and images of the document.
+pub(super) fn looks(engine: &NativeEngine) -> HashSet<Handle> {
+    let materials = engine.items(Kind::Material);
+    materials.into_iter().chain(engine.items(Kind::Image)).collect()
+}
+
+/// Remember what a setup made, everything that was not there before.
+pub(super) fn claim(engine: &mut NativeEngine, before: &HashSet<Handle>) -> DomResult<()> {
+    for made in looks(engine).difference(before) {
+        engine.idprop_set_bytes(*made, MADE_KEY, &[1])?;
+    }
+    Ok(())
+}
+
+fn made(engine: &NativeEngine, look: Handle) -> DomResult<bool> {
+    let keys = engine.idprop_keys(look)?;
+    Ok(keys.iter().any(|key| key == MADE_KEY || key == PART_KEY))
+}
+
+/// Remove the materials a part no longer wears, with their images, as far as actors made
+/// them and nothing else uses them.
+fn drop_looks(engine: &mut NativeEngine, worn: Vec<Handle>) -> DomResult<()> {
+    for material in worn {
+        // Several parts may have worn it.
+        if engine.kind(material).is_err()
+            || engine.get_json(material, "users")? != 0
+            || !made(engine, material)?
+        {
+            continue;
+        }
+        let mut images = Vec::new();
+        if let Some(tree) = engine.node_tree(material)? {
+            for node in engine.nodes(tree)? {
+                if let Some(id) = engine.ptr(node, "id")?
+                    && engine.kind(id)? == Kind::Image
+                    && !images.contains(&id)
+                {
+                    images.push(id);
+                }
+            }
+        }
+        engine.remove(material)?;
+        for image in images {
+            if engine.get_json(image, "users")? == 0 && made(engine, image)? {
+                engine.remove(image)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Whether the parts name a material that the document has not got.
@@ -626,6 +682,10 @@ pub(super) fn apply(
     output: &EvalOutput,
 ) -> DomResult<()> {
     let objects = find(engine, entity, binding);
+    let mut worn = Vec::new();
+    for &(_, data) in objects.iter().flatten() {
+        worn.extend(engine.material_slots(data)?.into_iter().flatten());
+    }
     let old = std::mem::take(&mut binding.parts);
     let mut held: Vec<_> = (old.iter().zip(objects))
         .filter_map(|(part, object)| Some((part, object?)))
@@ -651,7 +711,7 @@ pub(super) fn apply(
         remove(engine, object)?;
     }
     binding.parts = parts;
-    Ok(())
+    drop_looks(engine, worn)
 }
 
 #[cfg(test)]
@@ -789,6 +849,68 @@ mod tests {
         assert_eq!(engine.ptr(twin, "data")?, Some(data));
         assert_eq!(engine.curves_point_count(data)?, 6);
         assert_ne!(engine.ptr(object, "data")?, Some(data));
+        Ok(())
+    }
+
+    /// A look that no part wears any more goes, with its images. What the author made, what
+    /// something else uses and what is still worn stays.
+    #[test]
+    fn actors_drop_the_looks_they_made() -> DomResult<()> {
+        let mut engine = NativeEngine::new()?;
+        let entity = engine.create_object("Actor", None)?;
+        let look = |engine: &mut NativeEngine, name: &str, images: &[&str]| -> DomResult<()> {
+            let material = engine.create(Kind::Material, name)?;
+            let tree = engine.node_tree(material)?.unwrap();
+            for image in images {
+                let image = match engine.find(Kind::Image, image) {
+                    Ok(image) => image,
+                    Err(_) => engine.create(Kind::Image, image)?,
+                };
+                let node = engine.create_node(tree, "ShaderNodeTexImage", "Image")?;
+                engine.set_ptr(node, "id", Some(image))?;
+            }
+            Ok(())
+        };
+        look(&mut engine, "Mine", &["Scan"])?;
+        let before = looks(&engine);
+        for (name, images) in [("Day", ["Pores", "Sun"]), ("Night", ["Pores", "Moon"]), ("Lent", ["Pores", "Rain"])] {
+            look(&mut engine, name, &images)?;
+        }
+        claim(&mut engine, &before)?;
+        let lent = engine.find(Kind::Material, "Lent")?;
+        let prop = engine.create(Kind::Mesh, "Prop")?;
+        engine.append_material(prop, lent)?;
+
+        let names = |engine: &NativeEngine, kind| -> DomResult<Vec<String>> {
+            let items = engine.items(kind).into_iter();
+            let mut names: Vec<_> = items
+                .map(|item| Ok(engine.value(item)?.id_name().to_owned()))
+                .collect::<DomResult<_>>()?;
+            names.sort();
+            Ok(names)
+        };
+        let mut binding = Binding::default();
+        // Every look in turn, and at last the part's own plain one.
+        for (worn, materials, images) in [
+            ("Mine", &["Actor.Fibre", "Day", "Lent", "Mine", "Night"][..], &["Moon", "Pores", "Rain", "Scan", "Sun"][..]),
+            ("Day", &["Actor.Fibre", "Day", "Lent", "Mine", "Night"], &["Moon", "Pores", "Rain", "Scan", "Sun"]),
+            ("Lent", &["Actor.Fibre", "Lent", "Mine", "Night"], &["Moon", "Pores", "Rain", "Scan"]),
+            ("Night", &["Actor.Fibre", "Lent", "Mine", "Night"], &["Moon", "Pores", "Rain", "Scan"]),
+            ("", &["Actor.Fibre", "Actor.Skin", "Lent", "Mine"], &["Pores", "Rain", "Scan"]),
+            ("Mine", &["Actor.Fibre", "Lent", "Mine"], &["Pores", "Rain", "Scan"]),
+        ] {
+            let mut output = output(3, false, 0.5);
+            output.meshes[0].materials = match worn {
+                "" => Vec::new(),
+                worn => vec![worn.to_owned()],
+            };
+            apply(&mut engine, entity, "Actor", &mut binding, &output)?;
+            assert_eq!(names(&engine, Kind::Material)?, materials, "wearing '{worn}'");
+            assert_eq!(names(&engine, Kind::Image)?, images, "wearing '{worn}'");
+        }
+        let empty = EvalOutput::default();
+        apply(&mut engine, entity, "Actor", &mut binding, &empty)?;
+        assert_eq!(names(&engine, Kind::Material)?, ["Lent", "Mine"]);
         Ok(())
     }
 }
