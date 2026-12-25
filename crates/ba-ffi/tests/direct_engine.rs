@@ -2791,7 +2791,7 @@ fn host_api_v3_layout_and_size() {
     assert_eq!(api.struct_size as usize, std::mem::size_of::<BaHostApi>());
     assert_eq!(
         std::mem::size_of::<BaHostApi>(),
-        8 + 306 * std::mem::size_of::<usize>()
+        8 + 307 * std::mem::size_of::<usize>()
     );
 }
 

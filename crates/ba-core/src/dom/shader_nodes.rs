@@ -1,6 +1,7 @@
 //! Shader node storage and the evaluated frame's id of a material.
-use super::edit::Key;
-use super::{Handle, NativeEngine, Result, ShimError};
+use super::edit::{Edit, Key};
+use super::{Handle, Kind, NativeEngine, Result, ShimError};
+use crate::blend_bridge::ViewCurves;
 use ba_blend::Endian;
 use ba_scene_graph::Id;
 
@@ -8,6 +9,133 @@ use ba_scene_graph::Id;
 pub enum StorageField<'a> {
     Int(&'a str, i64),
     Floats(&'a str, &'a [f32]),
+}
+
+fn add_curve_mapping(
+    e: &mut Edit<'_>,
+    owner: u64,
+    count: usize,
+    [low, high]: [f32; 2],
+) -> Result<Key> {
+    let cm_struct = e.add(owner, "CurveMapping", 1)?;
+    e.int(cm_struct, "flag", 1 | 16)?; // CUMA_DO_CLIP | CUMA_EXTEND_EXTRAPOLATE
+    e.floats(cm_struct, "curr.xmin", &[low])?;
+    e.floats(cm_struct, "curr.xmax", &[high])?;
+    e.floats(cm_struct, "curr.ymin", &[low])?;
+    e.floats(cm_struct, "curr.ymax", &[high])?;
+    e.floats(cm_struct, "clipr.xmin", &[low])?;
+    e.floats(cm_struct, "clipr.xmax", &[high])?;
+    e.floats(cm_struct, "clipr.ymin", &[low])?;
+    e.floats(cm_struct, "clipr.ymax", &[high])?;
+    e.floats(cm_struct, "black", &[0.0, 0.0, 0.0])?;
+    e.floats(cm_struct, "white", &[1.0, 1.0, 1.0])?;
+    e.floats(cm_struct, "bwmul", &[1.0, 1.0, 1.0])?;
+    for i in 0..count {
+        let pts = e.add(owner, "CurveMapPoint", 2)?;
+        let p0 = Key::data(owner, pts.old);
+        let pt_size = e
+            .file
+            .dna()
+            .find("CurveMapPoint")
+            .and_then(|s| e.file.dna().structure(s)).map(|st| st.size)
+            .unwrap_or(12);
+        // Write 2 linear default points (low, low) and (high, high)
+        let raw = e.bytes_mut(p0)?;
+        if raw.len() >= pt_size * 2 {
+            raw[0..4].copy_from_slice(&low.to_le_bytes());
+            raw[4..8].copy_from_slice(&low.to_le_bytes());
+            raw[pt_size..pt_size + 4].copy_from_slice(&high.to_le_bytes());
+            raw[pt_size + 4..pt_size + 8].copy_from_slice(&high.to_le_bytes());
+        }
+        let cm_dna = e.file.dna().find("CurveMap");
+        let mapping_dna = e.file.dna().find("CurveMapping");
+        if let (Some(cm_s), Some(m_s)) = (cm_dna, mapping_dna)
+            && let (Some(cm_f), Some(tp_f), Some(crv_f)) = (
+                e.file.dna().field(m_s, "cm"),
+                e.file.dna().field(cm_s, "totpoint"),
+                e.file.dna().field(cm_s, "curve"),
+            )
+        {
+            let stride = cm_f.size / cm_f.count.max(1);
+            let base = cm_f.offset + i * stride;
+            let buf = e.bytes_mut(cm_struct)?;
+            if base + stride <= buf.len() {
+                buf[base + tp_f.offset..base + tp_f.offset + 2]
+                    .copy_from_slice(&2i16.to_le_bytes());
+                buf[base + crv_f.offset..base + crv_f.offset + 8]
+                    .copy_from_slice(&pts.old.to_le_bytes());
+            }
+        }
+    }
+    Ok(cm_struct)
+}
+
+fn write_curve_points(
+    e: &mut Edit<'_>,
+    owner: u64,
+    cm_key: Key,
+    curves: &[Vec<(f32, f32, i16)>],
+) -> Result<()> {
+    let pt_size = e
+        .file
+        .dna()
+        .find("CurveMapPoint")
+        .and_then(|s| e.file.dna().structure(s)).map(|st| st.size)
+        .unwrap_or(12);
+    let cm_dna = e.file.dna().find("CurveMap");
+    let mapping_dna = e.file.dna().find("CurveMapping");
+    let (Some(cm_s), Some(m_s)) = (cm_dna, mapping_dna) else {
+        return Ok(());
+    };
+    let (Some(cm_f), Some(tp_f), Some(crv_f)) = (
+        e.file.dna().field(m_s, "cm"),
+        e.file.dna().field(cm_s, "totpoint"),
+        e.file.dna().field(cm_s, "curve"),
+    ) else {
+        return Ok(());
+    };
+    let stride = cm_f.size / cm_f.count.max(1);
+    for (i, pts) in curves.iter().enumerate().take(4) {
+        let base = cm_f.offset + i * stride;
+        let old_pts_ptr = {
+            let buf = e.bytes(cm_key)?;
+            if base + crv_f.offset + 8 <= buf.len() {
+                u64::from_le_bytes(
+                    buf[base + crv_f.offset..base + crv_f.offset + 8]
+                        .try_into()
+                        .unwrap(),
+                )
+            } else {
+                0
+            }
+        };
+        if old_pts_ptr != 0 {
+            let _ = e.delete(Key::data(owner, old_pts_ptr));
+        }
+        let new_ptr = if pts.is_empty() {
+            0
+        } else {
+            let blk = e.add(owner, "CurveMapPoint", pts.len())?;
+            let raw = e.bytes_mut(blk)?;
+            for (idx, &(x, y, pflag)) in pts.iter().enumerate() {
+                let off = idx * pt_size;
+                if off + 10 <= raw.len() {
+                    raw[off..off + 4].copy_from_slice(&x.to_le_bytes());
+                    raw[off + 4..off + 8].copy_from_slice(&y.to_le_bytes());
+                    raw[off + 8..off + 10].copy_from_slice(&pflag.to_le_bytes());
+                }
+            }
+            blk.old
+        };
+        let buf = e.bytes_mut(cm_key)?;
+        if base + stride <= buf.len() {
+            buf[base + tp_f.offset..base + tp_f.offset + 2]
+                .copy_from_slice(&(pts.len() as i16).to_le_bytes());
+            buf[base + crv_f.offset..base + crv_f.offset + 8]
+                .copy_from_slice(&new_ptr.to_le_bytes());
+        }
+    }
+    Ok(())
 }
 
 impl NativeEngine {
@@ -292,58 +420,58 @@ impl NativeEngine {
         let node_key = node.key;
         self.writable(node)?;
         self.edit(move |e| {
-            let cm_struct = e.add(owner, "CurveMapping", 1)?;
-            e.int(cm_struct, "flag", 1 | 16)?; // CUMA_DO_CLIP | CUMA_EXTEND_EXTRAPOLATE
-            e.floats(cm_struct, "curr.xmin", &[min_v])?;
-            e.floats(cm_struct, "curr.xmax", &[max_v])?;
-            e.floats(cm_struct, "curr.ymin", &[min_v])?;
-            e.floats(cm_struct, "curr.ymax", &[max_v])?;
-            e.floats(cm_struct, "clipr.xmin", &[min_v])?;
-            e.floats(cm_struct, "clipr.xmax", &[max_v])?;
-            e.floats(cm_struct, "clipr.ymin", &[min_v])?;
-            e.floats(cm_struct, "clipr.ymax", &[max_v])?;
-            e.floats(cm_struct, "black", &[0.0, 0.0, 0.0])?;
-            e.floats(cm_struct, "white", &[1.0, 1.0, 1.0])?;
-            e.floats(cm_struct, "bwmul", &[1.0, 1.0, 1.0])?;
-            for i in 0..cm_count {
-                let pts = e.add(owner, "CurveMapPoint", 2)?;
-                let p0 = Key::data(owner, pts.old);
-                let pt_size = e
-                    .file
-                    .dna()
-                    .find("CurveMapPoint")
-                    .and_then(|s| e.file.dna().structure(s)).map(|st| st.size)
-                    .unwrap_or(12);
-                // Write 2 linear default points (min_v, min_v) and (max_v, max_v)
-                let raw = e.bytes_mut(p0)?;
-                if raw.len() >= pt_size * 2 {
-                    raw[0..4].copy_from_slice(&min_v.to_le_bytes());
-                    raw[4..8].copy_from_slice(&min_v.to_le_bytes());
-                    raw[pt_size..pt_size + 4].copy_from_slice(&max_v.to_le_bytes());
-                    raw[pt_size + 4..pt_size + 8].copy_from_slice(&max_v.to_le_bytes());
-                }
-                let cm_dna = e.file.dna().find("CurveMap");
-                let mapping_dna = e.file.dna().find("CurveMapping");
-                if let (Some(cm_s), Some(m_s)) = (cm_dna, mapping_dna)
-                    && let (Some(cm_f), Some(tp_f), Some(crv_f)) = (
-                        e.file.dna().field(m_s, "cm"),
-                        e.file.dna().field(cm_s, "totpoint"),
-                        e.file.dna().field(cm_s, "curve"),
-                    )
-                {
-                    let stride = cm_f.size / cm_f.count.max(1);
-                    let base = cm_f.offset + i * stride;
-                    let buf = e.bytes_mut(cm_struct)?;
-                    if base + stride <= buf.len() {
-                        buf[base + tp_f.offset..base + tp_f.offset + 2]
-                            .copy_from_slice(&2i16.to_le_bytes());
-                        buf[base + crv_f.offset..base + crv_f.offset + 8]
-                            .copy_from_slice(&pts.old.to_le_bytes());
-                    }
-                }
-            }
+            let cm_struct = add_curve_mapping(e, owner, cm_count, [min_v, max_v])?;
             e.ptr(node_key, "storage", cm_struct.old)?;
             Ok(())
+        })
+    }
+
+    /// Turn the curves of a scene's colour management on with these, or off. Off keeps the
+    /// curves in the file, as Blender does.
+    pub fn set_view_curves(&mut self, scene: Handle, curves: Option<&ViewCurves>) -> Result<()> {
+        if self.kind(scene)? != Kind::Scene {
+            return Err(ShimError::invalid("expected a scene"));
+        }
+        const USE_CURVES: i64 = 1;
+        let flag = self.value(scene)?.int("view_settings.flag");
+        let Some(curves) = curves else {
+            if flag & USE_CURVES == 0 {
+                return Ok(());
+            }
+            self.writable(scene)?;
+            return self.edit(move |e| e.int(scene.key, "view_settings.flag", flag & !USE_CURVES));
+        };
+        curves.bake().map_err(ShimError::value)?;
+        let old = self.value(scene)?.ptr("view_settings.curve_mapping");
+        let owner = scene.key.owner;
+        let points: Vec<_> = (0..4).map(|i| curves.stored(i)).collect();
+        let (black, white) = (curves.black_level, curves.white_level);
+        let scale: [f32; 3] = std::array::from_fn(|i| 1. / (white[i] - black[i]).max(1e-5));
+        let tone = if curves.film_like { 2 } else { 0 };
+        // CUMA_DO_CLIP and CUMA_EXTEND_EXTRAPOLATE.
+        let map_flag = i64::from(curves.clipped()) | if curves.extrapolate { 16 } else { 0 };
+        self.writable(scene)?;
+        self.edit(move |e| {
+            let map = if old == 0 {
+                let map = add_curve_mapping(e, owner, 4, [0., 1.])?;
+                e.ptr(scene.key, "view_settings.curve_mapping", map.old)?;
+                map
+            } else {
+                Key::data(owner, old)
+            };
+            write_curve_points(e, owner, map, &points)?;
+            e.int(map, "flag", map_flag)?;
+            e.int(map, "tone", tone)?;
+            for rect in ["curr", "clipr"] {
+                for (side, v) in [("xmin", 0.), ("xmax", 1.), ("ymin", 0.), ("ymax", 1.)] {
+                    e.floats(map, &format!("{rect}.{side}"), &[v])?;
+                }
+            }
+            e.floats(map, "black", &black)?;
+            e.floats(map, "white", &white)?;
+            // Blender applies this factor as it finds it.
+            e.floats(map, "bwmul", &scale)?;
+            e.int(scene.key, "view_settings.flag", flag | USE_CURVES)
         })
     }
 
@@ -431,66 +559,7 @@ impl NativeEngine {
                 next_flag |= 16;
             }
             e.int(cm_key, "flag", next_flag)?;
-            let pt_size = e
-                .file
-                .dna()
-                .find("CurveMapPoint")
-                .and_then(|s| e.file.dna().structure(s)).map(|st| st.size)
-                .unwrap_or(12);
-            let cm_dna = e.file.dna().find("CurveMap");
-            let mapping_dna = e.file.dna().find("CurveMapping");
-            let (Some(cm_s), Some(m_s)) = (cm_dna, mapping_dna) else {
-                return Ok(());
-            };
-            let (Some(cm_f), Some(tp_f), Some(crv_f)) = (
-                e.file.dna().field(m_s, "cm"),
-                e.file.dna().field(cm_s, "totpoint"),
-                e.file.dna().field(cm_s, "curve"),
-            ) else {
-                return Ok(());
-            };
-            let stride = cm_f.size / cm_f.count.max(1);
-            for (i, pts) in curves_owned.iter().enumerate().take(4) {
-                let base = cm_f.offset + i * stride;
-                let old_pts_ptr = {
-                    let buf = e.bytes(cm_key)?;
-                    if base + crv_f.offset + 8 <= buf.len() {
-                        u64::from_le_bytes(
-                            buf[base + crv_f.offset..base + crv_f.offset + 8]
-                                .try_into()
-                                .unwrap(),
-                        )
-                    } else {
-                        0
-                    }
-                };
-                if old_pts_ptr != 0 {
-                    let _ = e.delete(Key::data(owner, old_pts_ptr));
-                }
-                let new_ptr = if pts.is_empty() {
-                    0
-                } else {
-                    let blk = e.add(owner, "CurveMapPoint", pts.len())?;
-                    let raw = e.bytes_mut(blk)?;
-                    for (idx, &(x, y, pflag)) in pts.iter().enumerate() {
-                        let off = idx * pt_size;
-                        if off + 10 <= raw.len() {
-                            raw[off..off + 4].copy_from_slice(&x.to_le_bytes());
-                            raw[off + 4..off + 8].copy_from_slice(&y.to_le_bytes());
-                            raw[off + 8..off + 10].copy_from_slice(&pflag.to_le_bytes());
-                        }
-                    }
-                    blk.old
-                };
-                let buf = e.bytes_mut(cm_key)?;
-                if base + stride <= buf.len() {
-                    buf[base + tp_f.offset..base + tp_f.offset + 2]
-                        .copy_from_slice(&(pts.len() as i16).to_le_bytes());
-                    buf[base + crv_f.offset..base + crv_f.offset + 8]
-                        .copy_from_slice(&new_ptr.to_le_bytes());
-                }
-            }
-            Ok(())
+            write_curve_points(e, owner, cm_key, &curves_owned)
         })
     }
 

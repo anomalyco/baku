@@ -119,6 +119,7 @@ pub(super) struct Timeline {
     pub(super) modifiers: HashMap<u32, Vec<model::ModifierEntry>>,
     pub(super) force_fields: Vec<dynamics::BaForceField>,
     pub(super) color_config: Option<passes::ColorSettings>,
+    pub(super) view_curves: Option<ba_core::blend_bridge::ViewCurves>,
     pub(super) glare: Option<passes::BaGlareConfig>,
     pub smoke: Vec<Arc<Mutex<smoke::Smoke>>>,
     pub assets: Vec<asset::Asset>,
@@ -788,6 +789,10 @@ impl Document {
                     };
                     graph.color.exposure = cc.exposure;
                     graph.color.gamma = cc.gamma;
+                }
+                if let Some(curves) = &self.film.view_curves {
+                    let baked = curves.bake().map_err(anyhow::Error::msg)?;
+                    ba_core::blend_bridge::set_view_curves(graph, baked);
                 }
 
                 for (&id, &angle) in &self.film.smooth {

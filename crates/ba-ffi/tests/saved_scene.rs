@@ -445,3 +445,306 @@ fn light_links_refuse_what_they_cannot_do() {
         }
     });
 }
+
+/// Points of all four curves with their handles, and the rest of the settings.
+struct Curves {
+    settings: BaViewCurves,
+    points: Vec<BaCurvePoint>,
+}
+
+impl Curves {
+    fn new(tone: u32, extend: u32, levels: [[f32; 3]; 2], curves: [&[(f32, f32, u32)]; 4]) -> Self {
+        let settings = BaViewCurves {
+            struct_size: size_of::<BaViewCurves>() as u32,
+            tone,
+            extend,
+            counts: curves.map(|c| c.len() as u32),
+            black_level: levels[0],
+            white_level: levels[1],
+        };
+        let points = curves.concat();
+        let points = points.into_iter().map(|(x, y, handle)| BaCurvePoint { x, y, handle });
+        Self { settings, points: points.collect() }
+    }
+
+    /// Straight up to 0.5, then bending towards white, which it reaches at 8.
+    fn roll_off() -> Self {
+        let bent = |x: f32| {
+            let t = (x - 0.5) / 0.5;
+            0.5 + 0.5 * t * (1.0 + t / 225.0) / (1.0 + t)
+        };
+        let mut points = vec![(0.0, 0.0, BA_CURVE_VECTOR), (0.5, 0.5, BA_CURVE_VECTOR)];
+        points.extend([0.6, 0.75, 1.0, 1.5, 2.5, 4.0, 8.0].map(|x| (x, bent(x), BA_CURVE_AUTO)));
+        let levels = [[0.0; 3], [1.0; 3]];
+        Self::new(BA_TONE_FILMLIKE, BA_CURVE_HORIZONTAL, levels, [&[], &[], &[], &points])
+    }
+
+    /// Every channel another way, with levels, and handles of all kinds.
+    fn graded() -> Self {
+        let (auto, clamped, vector) = (BA_CURVE_AUTO, BA_CURVE_AUTO_CLAMPED, BA_CURVE_VECTOR);
+        let red = [(0.0, 0.05, auto), (0.3, 0.45, clamped), (0.6, 0.5, clamped), (1.0, 0.9, auto)];
+        let green = [(0.0, 0.0, vector), (0.4, 0.3, vector), (1.0, 1.0, vector)];
+        let combined = [(-0.2, 0.0, auto), (0.5, 0.6, auto), (1.2, 1.1, auto)];
+        let levels = [[0.02, 0.0, 0.01], [0.9, 1.2, 1.0]];
+        Self::new(BA_TONE_STANDARD, BA_CURVE_EXTRAPOLATED, levels, [&red, &green, &[], &combined])
+    }
+
+    fn set(&self, scene: u64) -> BaStatus {
+        unsafe { ba_scene_set_view_curves(scene, &self.settings, self.points.as_ptr(), self.points.len()) }
+    }
+
+    /// Sets the same in Blender, through its own names.
+    fn python(&self) -> String {
+        let mut points = self.points.iter();
+        let mut out = format!(
+            "import bpy\ns = bpy.context.scene\nv = s.view_settings\nv.view_transform = 'Standard'\nv.use_curve_mapping = True\nm = v.curve_mapping\n\
+             m.use_clip = False\nm.tone = '{}'\nm.extend = '{}'\nm.black_level = {:?}\nm.white_level = {:?}\n",
+            ["STANDARD", "FILMLIKE"][self.settings.tone as usize],
+            ["EXTRAPOLATED", "HORIZONTAL"][self.settings.extend as usize],
+            self.settings.black_level,
+            self.settings.white_level,
+        );
+        for (i, &count) in self.settings.counts.iter().enumerate() {
+            let curve: Vec<_> = points.by_ref().take(count as usize).collect();
+            for (k, p) in curve.iter().enumerate() {
+                let handle = ["AUTO", "AUTO_CLAMPED", "VECTOR"][p.handle as usize];
+                // Two points are there already.
+                let at = if k < 2 { format!("points[{k}]") } else { format!("points.new({}, {})", p.x, p.y) };
+                out += &format!("p = m.curves[{i}].{at}; p.location = ({}, {}); p.handle_type = '{handle}'\n", p.x, p.y);
+            }
+        }
+        out + "m.update()\n"
+    }
+}
+
+/// Eight glowing squares side by side, dark to far above white, two of them coloured.
+const GLOWS: [[f32; 3]; 8] = [
+    [0.02; 3],
+    [0.18; 3],
+    [0.45; 3],
+    [0.8; 3],
+    [1.6; 3],
+    [6.0; 3],
+    [2.4, 1.1, 0.5],
+    [0.1, 0.6, 1.9],
+];
+
+unsafe fn glowing(scene: u64) {
+    for (i, rgb) in GLOWS.into_iter().enumerate() {
+        let name = CString::new(format!("Glow{i}")).unwrap();
+        let mut look = DIM;
+        (look.emission, look.strength) = (rgb, 1.0);
+        let (mut id, mut mesh) = (0u32, 0u32);
+        // The picture is 1.8 m wide: four of its 32 pixels to a square.
+        let (x, w) = (-0.9 + 0.225 * i as f32, 0.225);
+        let xyz = [x, -1.0, 0.0, x + w, -1.0, 0.0, x + w, 1.0, 0.0, x, 1.0, 0.0];
+        unsafe {
+            ok(ba_scene_material(scene, name.as_ptr(), &look, &mut id), "glow");
+            ok(
+                ba_scene_add_mesh(scene, name.as_ptr(), xyz.as_ptr(), 4, [0u32, 1, 2, 0, 2, 3].as_ptr(), 2, &mut mesh),
+                "square",
+            );
+        }
+        ok(ba_scene_assign(scene, mesh, id), "assign");
+    }
+    unsafe { camera(scene) };
+    // Nothing but the glow: any other light brings noise.
+    ok(ba_scene_sky(scene, 0.0, 0.0, 0.0), "sky");
+    let view = BaColorConfig {
+        view_transform: c"Standard".as_ptr(),
+        look: std::ptr::null(),
+        exposure: 0.0,
+        gamma: 1.0,
+    };
+    ok(unsafe { ba_scene_set_color_config(scene, &view) }, "view");
+}
+
+/// The curves as the renderer gets them from a scene, none if it has none.
+fn curves_for_render(engine: &NativeEngine) -> Option<Vec<u8>> {
+    let snapshot = engine.snapshot();
+    let assets = ba_core::scene::rebuild(&snapshot).unwrap().assets.0;
+    let mut found = (assets.into_values()).filter(|a| a.starts_with(b"BAVIEW01")).map(|a| a.to_vec());
+    let curves = found.next();
+    assert_eq!(found.next(), None, "curves twice");
+    curves
+}
+
+#[test]
+fn view_curves_are_part_of_the_scene_and_of_its_file() {
+    for curves in [Curves::roll_off(), Curves::graded()] {
+        let mut engine = NativeEngine::new().unwrap();
+        ba_ffi::with_engine_scene(&mut engine, |scene| unsafe { glowing(scene) });
+        assert_eq!(curves_for_render(&engine), None);
+        let plain = engine.exact_save().to_vec();
+        // Off is what a scene is already: not a byte changes.
+        ba_ffi::with_engine_scene(&mut engine, |scene| {
+            ok(unsafe { ba_scene_set_view_curves(scene, std::ptr::null(), std::ptr::null(), 0) }, "off");
+        });
+        assert_eq!(engine.exact_save(), plain);
+
+        ba_ffi::with_engine_scene(&mut engine, |scene| ok(curves.set(scene), "curves"));
+        let set = curves_for_render(&engine).expect("the renderer gets no curves");
+        let reopened = NativeEngine::from_bytes(engine.exact_save()).unwrap();
+        assert!(curves_for_render(&reopened).as_ref() == Some(&set), "the file has other curves");
+
+        // Setting them again replaces them, and nothing piles up.
+        let size = engine.exact_save().len();
+        ba_ffi::with_engine_scene(&mut engine, |scene| ok(curves.set(scene), "again"));
+        assert_eq!(engine.exact_save().len(), size);
+        assert!(curves_for_render(&engine).as_ref() == Some(&set));
+
+        // The view set anew without curves keeps them; turned off, they are gone.
+        ba_ffi::with_engine_scene(&mut engine, |scene| unsafe {
+            let view = BaColorConfig {
+                view_transform: c"AgX".as_ptr(),
+                look: std::ptr::null(),
+                exposure: 0.5,
+                gamma: 1.0,
+            };
+            ok(ba_scene_set_color_config(scene, &view), "view");
+        });
+        assert!(curves_for_render(&engine).as_ref() == Some(&set));
+        ba_ffi::with_engine_scene(&mut engine, |scene| {
+            ok(unsafe { ba_scene_set_view_curves(scene, std::ptr::null(), std::ptr::null(), 0) }, "off");
+        });
+        assert_eq!(curves_for_render(&engine), None);
+
+        // A standalone scene renders and saves the same.
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| CString::new(dir.path().join(name).to_str().unwrap()).unwrap();
+        let mut scene = 0u64;
+        unsafe {
+            ok(ba_scene_new(&mut scene), "new");
+            glowing(scene);
+            ok(curves.set(scene), "standalone curves");
+            ok(ba_scene_save_blend(scene, path("s.blend").as_ptr()), "save");
+            ok(ba_scene_export_bsg1(scene, path("s.bsg").as_ptr(), path("s.bin").as_ptr(), 32, 32, 1), "export");
+            ba_scene_free(scene);
+        }
+        let saved = NativeEngine::open(dir.path().join("s.blend")).unwrap();
+        assert!(curves_for_render(&saved).as_ref() == Some(&set), "the standalone file has other curves");
+        assert_eq!(saved.scene_color_settings().view, "Standard");
+        let arena = std::fs::read(dir.path().join("s.bin")).unwrap();
+        assert!(arena.windows(set.len()).any(|w| w == set), "the export has other curves");
+    }
+}
+
+#[test]
+fn bad_view_curves_are_refused_with_the_reason() {
+    let line = |points: &[(f32, f32, u32)]| {
+        Curves::new(0, 0, [[0.0; 3], [1.0; 3]], [&[], points, &[], &[]])
+    };
+    let changed = |change: &dyn Fn(&mut Curves)| {
+        let mut curves = line(&[(0.0, 0.0, 0), (1.0, 1.0, 0)]);
+        change(&mut curves);
+        curves
+    };
+    let cases = [
+        (line(&[(0.5, 0.5, 0)]), "the green curve needs two points or more"),
+        (line(&[(0.0, 0.0, 0), (0.7, 0.5, 0), (0.4, 1.0, 0)]), "point 2 of the green curve, at x 0.4, does not lie right of the one before"),
+        (line(&[(0.0, 0.0, 0), (0.0, 1.0, 0)]), "point 1 of the green curve"),
+        (line(&[(0.0, f32::NAN, 0), (1.0, 1.0, 0)]), "point 0 of the green curve is not a finite number"),
+        (line(&[(0.0, 0.0, 3), (1.0, 1.0, 0)]), "unknown handle of the curve point at x 0"),
+        (line(&[(0.0, 0.0, 0), (1.0, 1e20, 0)]), "too steep or too large"),
+        (changed(&|c| c.settings.tone = 2), "unknown tone"),
+        (changed(&|c| c.settings.extend = 7), "unknown extend"),
+        (changed(&|c| c.settings.counts[3] = 5), "add up to 7, but 2 points are given"),
+        (changed(&|c| c.settings.white_level[2] = 0.0), "the white level of blue, 0, is not above its black level, 0"),
+        (changed(&|c| c.settings.struct_size = 8), "struct_size"),
+    ];
+    let mut engine = NativeEngine::new().unwrap();
+    let before = engine.exact_save().to_vec();
+    let mut standalone = 0u64;
+    ok(unsafe { ba_scene_new(&mut standalone) }, "new");
+    let refuse = |scene: u64| {
+        for (curves, reason) in &cases {
+            assert_eq!(curves.set(scene), BaStatus::InvalidArgument, "{reason}");
+            let message = ba_ffi::last_error_string();
+            assert!(message.contains(reason), "{message:?} does not say {reason:?}");
+        }
+    };
+    ba_ffi::with_engine_scene(&mut engine, refuse);
+    assert_eq!(engine.exact_save(), before, "a refused curve changed the scene");
+    refuse(standalone);
+    unsafe { ba_scene_free(standalone) };
+}
+
+/// Blender reads the saved curves as those a script set, a file made by Blender gives the
+/// renderer the same ones, and the pictures are alike.
+#[test]
+fn view_curves_are_those_of_blender() {
+    let Some(blender) = stock_blender() else {
+        return;
+    };
+    for curves in [Curves::roll_off(), Curves::graded()] {
+        let dir = tempfile::tempdir().unwrap();
+        // The same curves, made by Blender itself.
+        let own = dir.path().join("own.blend");
+        let script = curves.python() + &format!("bpy.ops.wm.save_as_mainfile(filepath={:?})", own.to_str().unwrap());
+        let run = Command::new(&blender)
+            .env_remove("LD_LIBRARY_PATH")
+            .env_remove("BLENDER_SYSTEM_RESOURCES")
+            .args(["-b", "--factory-startup", "--python-exit-code", "1", "--python-expr", &script])
+            .output()
+            .unwrap();
+        assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+        let theirs = curves_for_render(&NativeEngine::open(&own).unwrap()).unwrap();
+        let mut engine = NativeEngine::new().unwrap();
+        ba_ffi::with_engine_scene(&mut engine, |scene| unsafe {
+            glowing(scene);
+            ok(curves.set(scene), "curves");
+        });
+        assert!(curves_for_render(&engine).unwrap() == theirs, "a file with the same curves renders otherwise");
+
+        let mut check = String::from(
+            "m = s.view_settings.curve_mapping\nassert s.view_settings.use_curve_mapping\n\
+             near = lambda a, b: all(abs(x - y) < 1e-6 for x, y in zip(a, b))\n",
+        );
+        check += &format!(
+            "assert (m.tone, m.extend) == ('{}', '{}'), (m.tone, m.extend)\n\
+             assert near(m.black_level, {:?}) and near(m.white_level, {:?})\n",
+            ["STANDARD", "FILMLIKE"][curves.settings.tone as usize],
+            ["EXTRAPOLATED", "HORIZONTAL"][curves.settings.extend as usize],
+            curves.settings.black_level,
+            curves.settings.white_level,
+        );
+        let mut points = curves.points.iter();
+        for (i, &count) in curves.settings.counts.iter().enumerate().filter(|c| *c.1 > 0) {
+            let want: Vec<_> = (points.by_ref().take(count as usize))
+                .map(|p| format!("(({}, {}), '{}')", p.x, p.y, ["AUTO", "AUTO_CLAMPED", "VECTOR"][p.handle as usize]))
+                .collect();
+            check += &format!(
+                "got = [(p.location[:], p.handle_type) for p in m.curves[{i}].points]\nwant = [{}]\n\
+                 assert len(got) == len(want) and all(near(a[0], b[0]) and a[1] == b[1] for a, b in zip(got, want)), got\n",
+                want.join(", ")
+            );
+        }
+        let blender_shows = in_blender(
+            blender.clone(),
+            |scene| unsafe {
+                glowing(scene);
+                ok(curves.set(scene), "curves");
+            },
+            &check,
+        );
+        // As elsewhere: without a worker there is nothing to render with.
+        if std::env::var_os("BA_CYCLES_WORKER").is_none() {
+            continue;
+        }
+        let png = CString::new(dir.path().join("baku.png").to_str().unwrap()).unwrap();
+        let film = BaFilm { width: 32, height: 32, samples: 4, columns: 0, shutter: 0.0 };
+        ba_ffi::with_engine_scene(&mut engine, |scene| {
+            ok(unsafe { ba_scene_render(scene, &film, c"CPU".as_ptr(), &1, 1, png.as_ptr()) }, "render");
+        });
+        let baku_shows = image::open(png.to_str().unwrap()).unwrap().to_rgb8();
+        for i in 0..GLOWS.len() as u32 {
+            let at = |picture: &image::RgbImage| {
+                let (width, height) = picture.dimensions();
+                picture[((i * 4 + 2) * width / 32, height / 2)]
+            };
+            let (a, b) = (at(&baku_shows), at(&blender_shows));
+            let apart = (0..3).map(|c| a[c].abs_diff(b[c])).max().unwrap();
+            assert!(apart <= 1, "square {i}: {a:?} here, {b:?} in Blender");
+        }
+    }
+}

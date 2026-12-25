@@ -536,6 +536,8 @@ CAMERAS, LIGHTING & WORLD
   Ray bits: RAY_CAMERA 1, RAY_DIFFUSE 2, RAY_GLOSSY 4, RAY_TRANSMISSION 8, RAY_VOLUME 16,
     RAY_SHADOW 32, RAY_ALL 63.
   s.color_config(baku.ColorConfig { view_transform: "AgX", look: "", exposure: 0.0, gamma: 1.0 })
+      // curves: .Some(baku.CurveMapping { tone: "FILMLIKE", combined: [baku.CurvePoint { x: 0.0, y: 0.0 }, ...] })
+      // Blender's "Use Curves": on scene-linear colour, before exposure and view
 
 GPU PHYSICS (native in ba run / program.run):
   rigid:  let bodies: [baku.Body; 2] = [floor.body(0,[2.0,2.0,0.05],0.0), ball.body(1,[0.2,0.0,0.0],0.5)]

@@ -423,6 +423,9 @@ pub unsafe extern "C" fn ba_scene_save_blend(scene: u64, path: *const c_char) ->
             {
                 bytes = engine::curve_ops::restore_curves(&bytes, doc, &snapshot)?;
             }
+            if let Some(curves) = &doc.film.view_curves {
+                bytes = passes::restore_view(&bytes, doc.film.color_config.as_ref(), curves)?;
+            }
             apply_document_render_engine(bytes, doc.render_engine.as_deref(), false, &path)
         })
     })

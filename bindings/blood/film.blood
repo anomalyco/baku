@@ -858,6 +858,65 @@ pub struct ColorConfig {
     pub look: str = ""
     pub exposure: f32 = 0.0
     pub gamma: f32 = 1.0
+    /// Blender's "Use Curves". `.None` leaves the scene as it is; `Scene.no_view_curves` turns them off.
+    pub curves: Option<CurveMapping> = .None
+}
+/// A point of a curve. The handle is "AUTO", which bends smoothly, "AUTO_CLAMPED",
+/// which does so without overshooting, or "VECTOR", which is straight.
+pub struct CurvePoint {
+    pub x: f32
+    pub y: f32
+    pub handle_type: str = "AUTO"
+}
+/// The curves of the colour management, named as in Blender. They act on scene-linear
+/// colour, before exposure and view transform, so highlights lie above 1. Points go
+/// from left to right, two or more to a curve; a curve without points changes nothing.
+/// `tone` "STANDARD" sends each channel through its own curve and then through
+/// `combined`, which may change the hue; "FILMLIKE" uses `combined` alone and keeps it.
+/// Past its ends a curve goes on straight ("EXTRAPOLATED") or level ("HORIZONTAL").
+/// The curves see `black_level` as 0 and `white_level` as 1.
+pub struct CurveMapping {
+    pub tone: str = "STANDARD"
+    pub extend: str = "EXTRAPOLATED"
+    pub combined: Vec<CurvePoint> = []
+    pub red: Vec<CurvePoint> = []
+    pub green: Vec<CurvePoint> = []
+    pub blue: Vec<CurvePoint> = []
+    pub black_level: [f32; 3] = [0.0, 0.0, 0.0]
+    pub white_level: [f32; 3] = [1.0, 1.0, 1.0]
+}
+// No code for anything: the call then says which words there are.
+priv const UNKNOWN_WORD: u32 = 4294967295
+priv fn curve_points(mut out: Vec<BaCurvePoint>, points: [CurvePoint]) -> u32 {
+    for p in points {
+        let handle: u32 = match p.handle_type {
+            "AUTO" => 0u32,
+            "AUTO_CLAMPED" => 1u32,
+            "VECTOR" => 2u32,
+            _ => UNKNOWN_WORD
+        }
+        out.push(BaCurvePoint { x: p.x, y: p.y, handle })
+    }
+    points.len.to_u32()
+}
+priv fn set_view_curves(s: Scene, m: CurveMapping) needs { Baku } fails { BaError } {
+    let points: Vec<BaCurvePoint> = []
+    let red = curve_points(mut points, m.red)
+    let green = curve_points(mut points, m.green)
+    let blue = curve_points(mut points, m.blue)
+    let combined = curve_points(mut points, m.combined)
+    let raw: [BaViewCurves; 1] = [BaViewCurves {
+        tone: match m.tone { "STANDARD" => 0u32, "FILMLIKE" => 1u32, _ => UNKNOWN_WORD },
+        extend: match m.extend { "EXTRAPOLATED" => 0u32, "HORIZONTAL" => 1u32, _ => UNKNOWN_WORD },
+        counts: [red, green, blue, combined],
+        black_level: m.black_level,
+        white_level: m.white_level
+    }]
+    expect_ok(Baku.set_view_curves(s.handle, .Some(raw), points))?
+}
+/// Turn the curves of the colour management off again.
+pub fn Scene.no_view_curves(s: Scene) needs { Baku } fails { BaError } {
+    expect_ok(Baku.set_view_curves(s.handle, .None, []))?
 }
 pub fn Scene.color_config(s: Scene, cfg: ColorConfig) needs { Baku } fails { BaError } {
     provide { std.mem.Arena } {
@@ -865,6 +924,10 @@ pub fn Scene.color_config(s: Scene, cfg: ColorConfig) needs { Baku } fails { BaE
         let lk = if cfg.look.is_empty() { 0u64 } else { cstr(cfg.look)?.as_ptr() }
         let raw: [BaColorConfig; 1] = [BaColorConfig { view_transform: vt, look: lk, exposure: cfg.exposure, gamma: cfg.gamma }]
         expect_ok(Baku.set_color_config(s.handle, raw))?
+    }
+    match cfg.curves {
+        .Some(curves) => set_view_curves(s, curves)?,
+        .None => {}
     }
 }
 pub fn Scene.glare(s: Scene, cfg: GlareConfig) needs { Baku } fails { BaError } {

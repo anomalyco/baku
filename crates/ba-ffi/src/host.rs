@@ -1030,6 +1030,12 @@ pub struct BaHostApi {
         *mut u32,
         *mut u32,
     ) -> BaStatus,
+    pub scene_set_view_curves: unsafe extern "C" fn(
+        u64,
+        *const crate::BaViewCurves,
+        *const crate::BaCurvePoint,
+        usize,
+    ) -> BaStatus,
 }
 
 pub static BA_HOST_API: BaHostApi = BaHostApi {
@@ -1341,6 +1347,7 @@ pub static BA_HOST_API: BaHostApi = BaHostApi {
     scene_set_render_settings: crate::ba_scene_set_render_settings,
     light_link: ba_light_link,
     mesh_read: crate::ba_mesh_read,
+    scene_set_view_curves: crate::ba_scene_set_view_curves,
 };
 
 #[unsafe(no_mangle)]
@@ -2616,10 +2623,10 @@ mod tests {
         let api = unsafe { &*ba_host_api() };
         assert_eq!(api.abi_version, BA_HOST_ABI_VERSION);
         assert_eq!(api.struct_size as usize, size_of::<BaHostApi>());
-        // 8-byte header (abi_version + struct_size) + 306 function pointers.
+        // 8-byte header (abi_version + struct_size) + 307 function pointers.
         assert_eq!(
             size_of::<BaHostApi>(),
-            8 + 306 * size_of::<usize>(),
+            8 + 307 * size_of::<usize>(),
             "BaHostApi field count drifted from baku.h"
         );
 

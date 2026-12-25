@@ -297,32 +297,31 @@ pub(crate) fn color_config(ctx: &mut EngineCtx<'_>, cfg: &BaColorConfig) -> Resu
     if !cfg.exposure.is_finite() || !cfg.gamma.is_finite() || cfg.gamma <= 0.0 {
         return Err(invalid("exposure must be finite and gamma must be > 0"));
     }
-    // The file keeps the same settings, so other programs show the picture alike.
-    let scene = ctx.engine.active_scene().map_err(super::shim_err)?;
-    ctx.engine
-        .set_str(scene, "view_settings.view_transform", &view)
-        .and_then(|()| {
-            ctx.engine
-                .set_str(scene, "view_settings.look", if look.is_empty() { "None" } else { &look })
-        })
-        .and_then(|()| {
-            ctx.engine
-                .set_f64(scene, "view_settings.exposure", f64::from(cfg.exposure.clamp(-32.0, 32.0)))
-        })
-        .and_then(|()| {
-            ctx.engine
-                .set_f64(scene, "view_settings.gamma", f64::from(cfg.gamma.min(5.0)))
-        })
-        .map_err(super::shim_err)?;
-    let doc = ctx.overlay.ensure_doc();
-    doc.film.color_config = Some(crate::passes::ColorSettings {
+    let settings = crate::passes::ColorSettings {
         view_transform: view,
         look,
         exposure: cfg.exposure,
         gamma: cfg.gamma,
-    });
+    };
+    // The file keeps the same settings, so other programs show the picture alike.
+    let scene = ctx.engine.active_scene().map_err(super::shim_err)?;
+    write_view(ctx.engine, scene, &settings).map_err(super::shim_err)?;
+    ctx.overlay.ensure_doc().film.color_config = Some(settings);
     ctx.mark_edited();
     Ok(())
+}
+
+pub(crate) fn write_view(
+    engine: &mut NativeEngine,
+    scene: Handle,
+    view: &crate::passes::ColorSettings,
+) -> ba_core::dom::Result<()> {
+    let look = if view.look.is_empty() { "None" } else { &view.look };
+    engine.set_str(scene, "view_settings.view_transform", &view.view_transform)?;
+    engine.set_str(scene, "view_settings.look", look)?;
+    let exposure = f64::from(view.exposure.clamp(-32.0, 32.0));
+    engine.set_f64(scene, "view_settings.exposure", exposure)?;
+    engine.set_f64(scene, "view_settings.gamma", f64::from(view.gamma.min(5.0)))
 }
 
 const PREFILTERS: [&str; 3] = ["NONE", "FAST", "ACCURATE"];

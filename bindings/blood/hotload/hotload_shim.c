@@ -1122,3 +1122,7 @@ BA_HIDDEN BaStatus ba_mesh_read(BaScene scene, uint32_t id, uint32_t evaluated, 
                                          corner_points, face_materials, face_flat, triangles,
                                          triangle_faces, sharp_edges);
 }
+BA_HIDDEN BaStatus ba_scene_set_view_curves(BaScene scene, const BaViewCurves *curves,
+                                            const BaCurvePoint *points, size_t count) {
+  BA_REQ_API(); return BA_TLS_HOST->scene_set_view_curves(scene, curves, points, count);
+}

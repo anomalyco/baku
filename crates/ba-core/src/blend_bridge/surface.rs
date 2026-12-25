@@ -27,7 +27,7 @@ mod volume_grid;
 #[path = "world_settings.rs"]
 pub(super) mod world_settings;
 #[path = "world_view.rs"]
-mod world_view;
+pub(super) mod world_view;
 
 use super::{
     closures, coordinates, groups, operations,

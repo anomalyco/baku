@@ -1190,6 +1190,30 @@ BaStatus ba_scene_smoke_ex(BaScene scene, const BaSmokeEx *cfg, const BaGasEmitt
                            size_t emitter_count, const uint32_t *colliders, size_t collider_count,
                            uint32_t *out_id);
 BaStatus ba_scene_set_color_config(BaScene scene, const BaColorConfig *cfg);
+/* The curves of the colour management, as Blender's use_curve_mapping: they act on
+ * scene-linear colour, before exposure and view transform. Part of the scene like the view:
+ * every render and export uses them, and a saved file keeps them. Off unless set. */
+typedef struct {
+  float x, y;
+  uint32_t handle; /* BA_CURVE_AUTO bends smoothly, _AUTO_CLAMPED without overshoot, _VECTOR is straight */
+} BaCurvePoint;
+typedef struct {
+  uint32_t struct_size; /* sizeof(BaViewCurves) */
+  /* BA_TONE_STANDARD: each channel through its own curve and then the combined one, which
+   * may change the hue. BA_TONE_FILMLIKE: the combined curve alone, keeping the hue. */
+  uint32_t tone;
+  uint32_t extend;    /* past the ends: BA_CURVE_EXTRAPOLATED goes on straight, _HORIZONTAL level */
+  uint32_t counts[4]; /* points of the red, green, blue and combined curve; 0 changes nothing */
+  /* What the curves see as 0 and 1. White lies above black. */
+  float black_level[3], white_level[3];
+} BaViewCurves;
+enum { BA_TONE_STANDARD = 0, BA_TONE_FILMLIKE = 1 };
+enum { BA_CURVE_EXTRAPOLATED = 0, BA_CURVE_HORIZONTAL = 1 };
+enum { BA_CURVE_AUTO = 0, BA_CURVE_AUTO_CLAMPED = 1, BA_CURVE_VECTOR = 2 };
+/* points holds all four curves one after the other, each from left to right; they may lie
+ * outside 0 to 1. Null curves turn them off again. */
+BaStatus ba_scene_set_view_curves(BaScene scene, const BaViewCurves *curves,
+                                  const BaCurvePoint *points, size_t count);
 /* How far light travels and how it is sampled. Part of the scene: every render
  * and export uses it, and Baku saves it. Set struct_size, read, change, write back. */
 typedef struct {
@@ -2203,6 +2227,8 @@ typedef struct BaHostApi {
                         uint32_t *face_offsets, uint32_t *corner_points,
                         uint32_t *face_materials, uint8_t *face_flat, uint32_t *triangles,
                         uint32_t *triangle_faces, uint32_t *sharp_edges);
+  BaStatus (*scene_set_view_curves)(BaScene scene, const BaViewCurves *curves,
+                                    const BaCurvePoint *points, size_t count);
 } BaHostApi;
 
 /* Generic Native Extension API (ba-ext v2) & Armature Pose / Full-Body IK */

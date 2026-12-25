@@ -48,6 +48,7 @@ use std::{
 };
 
 pub use surface::world_settings::{SceneColorSettings, extract_color_settings};
+pub use surface::world_view::{CurveHandle, ViewCurvePoint, ViewCurves, set_view_curves};
 
 /// Evaluated polygon topology preserved alongside BSG1 triangles so wireframe
 /// and workbench preview rasters ink authored polygon boundaries (quads and

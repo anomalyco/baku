@@ -296,6 +296,14 @@ test "in-place mesh update, bmesh ops, modifier stack, typed matgraph, keyframed
 
         // OCIO, glare, force fields, and asset I/O roundtrip (.obj + .usda)
         s.color_config(ColorConfig { view_transform: "AgX", look: "AgX - Punchy", exposure: 0.25, gamma: 1.0 })?
+        let roll: Vec<CurvePoint> = [
+            CurvePoint { x: 0.0, y: 0.0, handle_type: "VECTOR" },
+            CurvePoint { x: 0.5, y: 0.5, handle_type: "VECTOR" },
+            CurvePoint { x: 1.0, y: 0.75 },
+            CurvePoint { x: 8.0, y: 1.0 }
+        ]
+        s.color_config(ColorConfig { view_transform: "Standard", curves: .Some(CurveMapping { tone: "FILMLIKE", extend: "HORIZONTAL", combined: roll }) })?
+        s.no_view_curves()?
         s.glare(GlareConfig { enabled: 1u32, threshold: 0.8, intensity: 0.35, size: 6u32 })?
         s.force_field(ForceField { kind: BA_FORCE_WIND, strength: 2.0, direction: [1.0, 0.0, 0.0] })?
         s.export_asset(0u32, ".blood/sdk_roundtrip.obj")?
