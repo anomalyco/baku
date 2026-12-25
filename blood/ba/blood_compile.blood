@@ -1141,34 +1141,73 @@ pub fn compile_or_cached_direct(
     let lib_path = lib_info.1
     let lib_stamp = file_stamp_of(lib_path)
 
-    let sdk_files = load_sdk_files()?
     let ext_pkgs = load_ext_packages()
     let baku_manifest = direct_baku_package_manifest()
     let ws_manifest = direct_workspace_manifest(ext_pkgs)
     let script_manifest = direct_script_package_manifest(ext_pkgs)
 
-    let sdk_buf = std.bytes.Bytes.new()
-    sdk_buf.push_str(DIRECT_SDK_DOMAIN)
-    sdk_buf.push_byte(0)
-    sdk_buf.push_str(os_arch)
-    sdk_buf.push_byte(0)
-    sdk_buf.push_str(ws_manifest)
-    sdk_buf.push_str(baku_manifest)
-    sdk_buf.push_str(script_manifest)
-    for f in sdk_files {
-        sdk_buf.push_str(f.name)
-        sdk_buf.push_byte(0)
-        sdk_buf.push_str(f.content)
-        sdk_buf.push_byte(0)
+    // Cache the embedded SDK BLAKE3 digest keyed by (lib_path, lib_stamp) so warm
+    // artifact cache hits avoid copying and decoding all SDK .blood files over FFI.
+    let sdk_hash_path = std.path.join(cache_dir, ".sdk-direct-hash")
+    let sdk_hash_prefix = "${lib_path}|${lib_stamp}\n"
+    let cached_base_sdk = try {
+        let raw = std.sys.Fs.read_text(sdk_hash_path)?
+        if raw.starts_with(sdk_hash_prefix) && raw.len() == sdk_hash_prefix.len() + 64 {
+            raw[sdk_hash_prefix.len()..raw.len()].clone()
+        } else {
+            ""
+        }
+    } catch {
+        std.sys.IoError { .. } => ""
+        std.Malformed { .. } => ""
     }
-    for pkg in ext_pkgs {
-        sdk_buf.push_byte(0)
-        sdk_buf.push_str("ext:")
-        sdk_buf.push_str(pkg.name)
-        sdk_buf.push_byte(0)
-        hash_blood_pkg_dir(pkg.dir, mut sdk_buf)
+    let loaded_sdk = Vec.new<SdkFile>()
+    let has_loaded_sdk = false
+    let base_sdk_hex = if !cached_base_sdk.is_empty() {
+        cached_base_sdk
+    } else {
+        loaded_sdk = load_sdk_files()?
+        has_loaded_sdk = true
+        let base_buf = std.bytes.Bytes.new()
+        base_buf.push_str(DIRECT_SDK_DOMAIN)
+        base_buf.push_byte(0)
+        base_buf.push_str(os_arch)
+        base_buf.push_byte(0)
+        base_buf.push_str(baku_manifest)
+        for f in loaded_sdk {
+            base_buf.push_str(f.name)
+            base_buf.push_byte(0)
+            base_buf.push_str(f.content)
+            base_buf.push_byte(0)
+        }
+        let hex = blake3_hex_of(base_buf.view_of())?
+        let stamp_body = "${sdk_hash_prefix}${hex}"
+        let _: bool = try {
+            std.sys.Fs.write(sdk_hash_path, std.bytes.of_str(stamp_body))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        hex
     }
-    let combined_sdk_hex = blake3_hex_of(sdk_buf.view_of())?
+
+    let combined_sdk_hex = if ext_pkgs.is_empty() {
+        base_sdk_hex
+    } else {
+        let sdk_buf = std.bytes.Bytes.new()
+        sdk_buf.push_str(base_sdk_hex)
+        sdk_buf.push_byte(0)
+        sdk_buf.push_str(ws_manifest)
+        sdk_buf.push_str(script_manifest)
+        for pkg in ext_pkgs {
+            sdk_buf.push_byte(0)
+            sdk_buf.push_str("ext:")
+            sdk_buf.push_str(pkg.name)
+            sdk_buf.push_byte(0)
+            hash_blood_pkg_dir(pkg.dir, mut sdk_buf)
+        }
+        blake3_hex_of(sdk_buf.view_of())?
+    }
 
     let ext_pkg_names = Vec.with_capacity<str>(ext_pkgs.len())
     for pkg in ext_pkgs {
@@ -1227,6 +1266,7 @@ pub fn compile_or_cached_direct(
     }
 
     let res: Result<CompiledBlood, CompileFailure> = try {
+        let sdk_files = if has_loaded_sdk { loaded_sdk } else { load_sdk_files()? }
         let compiled = compile_under_lock(
             t0,
             cache_dir,

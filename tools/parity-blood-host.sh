@@ -186,10 +186,11 @@ dyn_deps() {
 has_exported_sym() {
     local file="$1"
     local sym="$2"
+    # Avoid grep -q in a pipeline under set -o pipefail (SIGPIPE on nm -> exit 141).
     if [ "$OS" = "Darwin" ]; then
-        nm -gU "$file" 2>/dev/null | grep -Eq "(^|[[:space:]])_?${sym}$"
+        nm -gU "$file" 2>/dev/null | grep -E "(^|[[:space:]])_?${sym}$" >/dev/null
     else
-        nm -D --defined-only "$file" 2>/dev/null | grep -Eq "(^|[[:space:]])${sym}(@@.*)?$"
+        nm -D --defined-only "$file" 2>/dev/null | grep -E "(^|[[:space:]])${sym}(@@.*)?$" >/dev/null
     fi
 }
 
@@ -197,9 +198,9 @@ has_any_sym() {
     local file="$1"
     local sym="$2"
     if [ "$OS" = "Darwin" ]; then
-        { nm -g "$file" 2>/dev/null; nm "$file" 2>/dev/null; } | grep -Eq "(^|[[:space:]])_?${sym}$"
+        { nm -g "$file" 2>/dev/null; nm "$file" 2>/dev/null; } | grep -E "(^|[[:space:]])_?${sym}$" >/dev/null
     else
-        { nm -D "$file" 2>/dev/null; nm "$file" 2>/dev/null; } | grep -Eq "(^|[[:space:]])${sym}(@.*)?$"
+        { nm -D "$file" 2>/dev/null; nm "$file" 2>/dev/null; } | grep -E "(^|[[:space:]])${sym}(@.*)?$" >/dev/null
     fi
 }
 
@@ -240,8 +241,9 @@ normalize_daemon_out() {
         -e "s|${rt}|<RT>|g" \
         -e 's/"pid"[[:space:]]*:[[:space:]]*[0-9]+/"pid":0/g' \
         -e 's/"worker_pid"[[:space:]]*:[[:space:]]*[0-9]+/"worker_pid":0/g' \
-        -e 's/"uptime(_secs|_ms|_s)?"[[:space:]]*:[[:space:]]*[0-9.]+/"uptime":0/g' \
-        -e 's/"idle(_secs|_ms|_s)?"[[:space:]]*:[[:space:]]*[0-9.]+/"idle":0/g' \
+        -e 's/"producer_generation"[[:space:]]*:[[:space:]]*[0-9]+/"producer_generation":0/g' \
+        -e 's/"uptime(_seconds|_secs|_ms|_s)?"[[:space:]]*:[[:space:]]*[0-9.]+/"uptime":0/g' \
+        -e 's/"idle(_seconds|_secs|_ms|_s)?"[[:space:]]*:[[:space:]]*[0-9.]+/"idle":0/g' \
         -e 's/"started_at"[[:space:]]*:[[:space:]]*"[^"]*"/"started_at":"<TS>"/g' \
         -e 's/"started_at"[[:space:]]*:[[:space:]]*[0-9.]+/"started_at":0/g' \
         -e 's/"last_activity[^"]*"[[:space:]]*:[[:space:]]*[0-9.]+/"last_activity":0/g' \
@@ -795,7 +797,17 @@ if [ "$B_READY" -eq 1 ] && [ "$R_READY" -eq 1 ]; then
             WARM_LIST="${WARM_LIST} ${wms}ms"
         fi
     done
+    R_COLD_MS=$(extract_raw_field "$WORK/run-out/single.r.out" "compile_ms")
+    R_WARM_LIST=""
+    for n in 1 2 3 4 5; do
+        run_r run "$WORK/sc/single/main.blood" >"$WORK/run-out/rwarm_${n}.out" 2>"$WORK/run-out/rwarm_${n}.err" || true
+        rwms=$(extract_raw_field "$WORK/run-out/rwarm_${n}.out" "compile_ms")
+        if [ -n "$rwms" ]; then
+            R_WARM_LIST="${R_WARM_LIST} ${rwms}ms"
+        fi
+    done
     info "Blood ba run compile_ms: cold=${COLD_MS:-?}ms, warm(5)=[${WARM_LIST# }]"
+    info "Rust  ba run compile_ms: cold=${R_COLD_MS:-?}ms, warm(5)=[${R_WARM_LIST# }]"
     if [ "$warm_hits" -eq 5 ] && [ -s "$WARM_FILE" ]; then
         MED_MS=$(sort -n "$WARM_FILE" | sed -n '3p')
         if awk -v m="$MED_MS" -v lim="$WARM_COMPILE_MAX_MS" 'BEGIN { exit !(m < lim) }'; then
@@ -1245,6 +1257,25 @@ if [ -x "$PROBE_BIN" ] && [ "$B_READY" -eq 1 ] && [ "$R_READY" -eq 1 ]; then
         fail "BKU1 0x0f wrong token did not return AUTH_ERROR" "$(tr '\n' ' ' < "$WORK/probe-out/si_bad.b")"
     fi
 
+    # Internal Blood ba __bku1_ping (direct AF_UNIX BKU1 0x0f/0x8f via baku_client)
+    rc_bp=0
+    run_b __bku1_ping >"$WORK/probe-out/bku1_ping.out" 2>"$WORK/probe-out/bku1_ping.err" || rc_bp=$?
+    if [ "$rc_bp" -eq 0 ] && grep -F "bku1 ok session=$SESS" "$WORK/probe-out/bku1_ping.out" >/dev/null; then
+        pass "Blood ba __bku1_ping: $(tr -d '\n' < "$WORK/probe-out/bku1_ping.out")"
+    else
+        fail "Blood ba __bku1_ping failed" "exit=$rc_bp out=$(tr '\n' ' ' < "$WORK/probe-out/bku1_ping.out") err=$(tr '\n' ' ' < "$WORK/probe-out/bku1_ping.err")"
+    fi
+
+    # Add a camera to both scenes so 0x10/0x90 and 0x1a/0x9a exercise live Cycles rendering when available.
+    mkdir -p "$WORK/sc/cam"
+    cat > "$WORK/sc/cam/main.blood" <<'EOF'
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    let _ = s.add_camera("ParityCam", baku.camera(50.0).at(0.0, -6.0, 2.0))?
+}
+EOF
+    run_b run "$WORK/sc/cam/main.blood" >/dev/null 2>&1 || true
+    run_r run "$WORK/sc/cam/main.blood" >/dev/null 2>&1 || true
+
     # 0x10 -> 0x90 RenderFrame (parity of OK receipt or REMOTE_ERR code)
     PROBE_MODE=render_frame PROBE_SOCKET="$B_SOCK" PROBE_SESSION="$SESS" PROBE_TOKEN="$TOK" PROBE_OUT="$WORK/probe-out/rf_b.png" "$PROBE_BIN" >"$WORK/probe-out/rf.b" 2>&1 || true
     PROBE_MODE=render_frame PROBE_SOCKET="$R_SOCK" PROBE_SESSION="$SESS" PROBE_TOKEN="$TOK" PROBE_OUT="$WORK/probe-out/rf_r.png" "$PROBE_BIN" >"$WORK/probe-out/rf.r" 2>&1 || true
@@ -1301,14 +1332,18 @@ if [ "$B_READY" -eq 1 ] && [ "$R_READY" -eq 1 ]; then
         fi
     done
 
+    # Share RT_B so Rust ba's compiled legacy plugin sits inside Blood ba-daemon's trusted blood-cache/.
     rc=0
-    BAKU_RUNTIME_DIR="$WORK/rt-xr" "$RUST_BA" --runtime-dir "$WORK/rt-xr" --socket "$B_SOCK" --session "$SESS" --token "$TOK" --no-start \
+    BAKU_RUNTIME_DIR="$RT_B" "$RUST_BA" --runtime-dir "$RT_B" --socket "$B_SOCK" --session "$SESS" --token "$TOK" --no-start \
         run "$WORK/sc/cross/main.blood" >"$WORK/xr-out/r2b_run.out" 2>"$WORK/xr-out/r2b_run.err" || rc=$?
+    CROSS_PLUGIN=$(extract_str_field "$WORK/xr-out/r2b_run.out" "plugin")
     run_b scene.inspect >"$WORK/xr-out/r2b_insp.out" 2>/dev/null || true
-    if [ "$rc" -eq 0 ] && grep -Fq "CrossRustToBlood" "$WORK/xr-out/r2b_insp.out"; then
-        pass "cross: Rust ba -> Blood ba-daemon (ba run legacy shim fallback)"
+    if [ "$rc" -eq 0 ] && grep -Fq "CrossRustToBlood" "$WORK/xr-out/r2b_insp.out" \
+        && [ -n "$CROSS_PLUGIN" ] && has_exported_sym "$CROSS_PLUGIN" "ba_blood_entry" \
+        && ! has_exported_sym "$CROSS_PLUGIN" "ba_blood_entry_direct"; then
+        pass "cross: Rust ba -> Blood ba-daemon (ba run legacy ba_blood_entry shim fallback)"
     else
-        fail "cross: Rust ba -> Blood ba-daemon (ba run legacy shim fallback)" "exit=$rc err=$(head -n 3 "$WORK/xr-out/r2b_run.err" | tr '\n' ' ')"
+        fail "cross: Rust ba -> Blood ba-daemon (ba run legacy shim fallback)" "exit=$rc plugin=$CROSS_PLUGIN err=$(head -n 3 "$WORK/xr-out/r2b_run.err" | tr '\n' ' ')"
     fi
 
     # Blood ba -> Rust ba-daemon
