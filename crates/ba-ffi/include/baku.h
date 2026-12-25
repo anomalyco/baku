@@ -1177,6 +1177,23 @@ BaStatus ba_scene_smoke_ex(BaScene scene, const BaSmokeEx *cfg, const BaGasEmitt
                            size_t emitter_count, const uint32_t *colliders, size_t collider_count,
                            uint32_t *out_id);
 BaStatus ba_scene_set_color_config(BaScene scene, const BaColorConfig *cfg);
+/* How far light travels and how it is sampled. Part of the scene: every render
+ * and export uses it, and Baku saves it. Set struct_size, read, change, write back. */
+typedef struct {
+  uint32_t struct_size; /* sizeof(BaRenderSettings) */
+  /* 0..1024. max_bounces limits the sum of the others, transparent apart. Hair
+   * counts as glossy. */
+  uint32_t max_bounces, diffuse_bounces, glossy_bounces, transmission_bounces;
+  uint32_t transparent_max_bounces;
+  float clamp_direct, clamp_indirect; /* brightest single sample, 0 = no limit */
+  float adaptive_threshold;           /* noise at which a pixel is done, 0..1, 0 = automatic */
+  uint32_t denoise_prefilter;         /* BA_PREFILTER_*, used when denoising */
+} BaRenderSettings;
+enum { BA_PREFILTER_NONE = 1, BA_PREFILTER_FAST = 2, BA_PREFILTER_ACCURATE = 3 };
+/* Need an engine-backed scene (`ba run` or ba_scene_open_native). A successful
+ * set keeps ba_last_error, so settings can be put back after a failed render. */
+BaStatus ba_scene_get_render_settings(BaScene scene, BaRenderSettings *settings);
+BaStatus ba_scene_set_render_settings(BaScene scene, const BaRenderSettings *settings);
 BaStatus ba_scene_set_glare(BaScene scene, const BaGlareConfig *cfg);
 BaStatus ba_image_apply_glare(const char *in_path, const BaGlareConfig *cfg, const char *out_path);
 BaStatus ba_scene_render_exr(BaScene scene, const BaFilm *film, const char *device, uint32_t frame,
@@ -2141,6 +2158,8 @@ typedef struct BaHostApi {
                              const char *names, const char *cache_dir, uint32_t *out);
   BaStatus (*scene_garment_stats)(BaScene scene, uint32_t index, BaGarmentStats *stats);
   BaStatus (*garment_material)(const char *name, BaGarmentMaterial *out);
+  BaStatus (*scene_get_render_settings)(BaScene scene, BaRenderSettings *settings);
+  BaStatus (*scene_set_render_settings)(BaScene scene, const BaRenderSettings *settings);
 } BaHostApi;
 
 /* Generic Native Extension API (ba-ext v2) & Armature Pose / Full-Body IK */

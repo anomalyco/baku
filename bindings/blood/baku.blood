@@ -384,6 +384,20 @@ pub struct BaColorConfig {
 }
 
 @derive(Copy) @repr(C)
+pub struct BaRenderSettings {
+    pub struct_size: u32 = 40
+    pub max_bounces: u32 = 0
+    pub diffuse_bounces: u32 = 0
+    pub glossy_bounces: u32 = 0
+    pub transmission_bounces: u32 = 0
+    pub transparent_max_bounces: u32 = 0
+    pub clamp_direct: f32 = 0.0
+    pub clamp_indirect: f32 = 0.0
+    pub adaptive_threshold: f32 = 0.0
+    pub denoise_prefilter: u32 = 0
+}
+
+@derive(Copy) @repr(C)
 pub struct GlareConfig {
     pub enabled: u32 = 1u32
     pub threshold: f32 = 0.8
@@ -574,6 +588,8 @@ pub extern service Baku {
     fn hair_ex(scene: u64, id: u32, @ptr cfg: [Hair], @ptr spheres: [f32], sphere_count: std.ffi.CSize, collider_meshes: [u32]) -> i32 = "ba_scene_hair_ex";
     fn smoke_ex(scene: u64, @ptr cfg: [SmokeEx], emitters: [GasEmitter], colliders: [u32], mut out_id: u32) -> i32 = "ba_scene_smoke_ex";
     fn set_color_config(scene: u64, @ptr cfg: [BaColorConfig]) -> i32 = "ba_scene_set_color_config";
+    fn get_render_settings(scene: u64, @ptr mut settings: [BaRenderSettings]) -> i32 = "ba_scene_get_render_settings";
+    fn set_render_settings(scene: u64, @ptr settings: [BaRenderSettings]) -> i32 = "ba_scene_set_render_settings";
     fn set_glare(scene: u64, @ptr cfg: [GlareConfig]) -> i32 = "ba_scene_set_glare";
     fn image_apply_glare(in_path: std.ffi.CStr, @ptr cfg: [GlareConfig], out_path: std.ffi.CStr) -> i32 = "ba_image_apply_glare";
     fn render_exr(scene: u64, @ptr film: [BaFilm], device: std.ffi.CStr, frame: u32, passes: std.ffi.CStr, denoise: u32, transparent_film: u32, path: std.ffi.CStr) -> i32 = "ba_scene_render_exr";

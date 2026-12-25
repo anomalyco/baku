@@ -131,8 +131,7 @@ pub(crate) fn boundary(f: impl FnOnce() -> Result) -> BaStatus {
             Ok(()) => (BaStatus::Ok, String::new()),
             Err(pair) => pair,
         };
-        let text = CString::new(message.replace('\0', "\\0")).unwrap_or_default();
-        let _ = ERROR.try_with(|e| e.replace(text));
+        set_thread_error(&message);
         status
     }));
     match result {

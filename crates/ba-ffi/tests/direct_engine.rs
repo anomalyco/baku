@@ -2791,7 +2791,7 @@ fn host_api_v3_layout_and_size() {
     assert_eq!(api.struct_size as usize, std::mem::size_of::<BaHostApi>());
     assert_eq!(
         std::mem::size_of::<BaHostApi>(),
-        8 + 302 * std::mem::size_of::<usize>()
+        8 + 304 * std::mem::size_of::<usize>()
     );
 }
 
@@ -5475,5 +5475,245 @@ fn direct_engine_cloth_leaves_the_document_alone() {
         let status = TestWardrobe::cape(scene, 4).declare(scene).0;
         assert_eq!(status, BaStatus::InvalidArgument);
         assert!(ba_ffi::last_error_string().contains("already has cloth"));
+    });
+}
+
+/// Settings read as the scene has them, leave it alone when written back, and reach the
+/// saved scene and its export.
+#[test]
+fn render_settings_reach_the_scene_and_its_export() {
+    let mut engine = NativeEngine::new().unwrap();
+    let mut overlay = EngineOverlay::default();
+    create_mesh_object(&mut engine, "Sheet", &sheet_geometry(2));
+    engine.flush_deferred().unwrap();
+    let untouched = engine.exact_save().to_vec();
+    let mut found = BaRenderSettings {
+        struct_size: size_of::<BaRenderSettings>() as u32,
+        ..Default::default()
+    };
+    let ((), edited) = with_engine_scene_overlay(&mut engine, &mut overlay, |scene| unsafe {
+        ok(ba_scene_get_render_settings(scene, &mut found), "read");
+        ok(ba_scene_set_render_settings(scene, &found), "write back");
+    });
+    let standard = BaRenderSettings {
+        max_bounces: 12,
+        diffuse_bounces: 4,
+        glossy_bounces: 4,
+        transmission_bounces: 12,
+        transparent_max_bounces: 8,
+        clamp_direct: 0.0,
+        clamp_indirect: 10.0,
+        adaptive_threshold: 0.01,
+        denoise_prefilter: BA_PREFILTER_ACCURATE,
+        ..found
+    };
+    assert_eq!(found, standard);
+    assert!(!edited);
+    assert_eq!(engine.exact_save(), untouched);
+    // The profile lines of an export and its prefilter code.
+    let exported = |engine: &mut NativeEngine, overlay: &mut EngineOverlay| {
+        let snapshot = export_scene_snapshot(engine, overlay, 1);
+        let find = |tag: &[u8]| {
+            let hit = |slab: &&[u8]| slab.windows(tag.len()).any(|part| part == tag);
+            snapshot
+                .slabs()
+                .map(|slab| slab.bytes())
+                .find(hit)
+                .unwrap()
+                .to_vec()
+        };
+        let text = String::from_utf8(find(b"\ncycles-v1 ")[4..].to_vec()).unwrap();
+        let lines: Vec<_> = text.lines().map(str::to_owned).collect();
+        (lines, u32::from(find(b"BACYC001")[49]))
+    };
+    let (before, prefilter) = exported(&mut engine, &mut overlay);
+    assert_eq!(prefilter, BA_PREFILTER_ACCURATE);
+
+    let wanted = BaRenderSettings {
+        max_bounces: 64,
+        diffuse_bounces: 5,
+        glossy_bounces: 48,
+        transmission_bounces: 33,
+        transparent_max_bounces: 128,
+        clamp_direct: 3.5,
+        clamp_indirect: 0.0,
+        adaptive_threshold: 0.25,
+        denoise_prefilter: BA_PREFILTER_NONE,
+        ..found
+    };
+    on_scene(&mut engine, &mut overlay, |scene| unsafe {
+        ok(ba_scene_set_render_settings(scene, &wanted), "write");
+        for bad in [
+            BaRenderSettings {
+                glossy_bounces: 1025,
+                max_bounces: 7,
+                ..wanted
+            },
+            BaRenderSettings {
+                clamp_direct: f32::NAN,
+                max_bounces: 7,
+                ..wanted
+            },
+            BaRenderSettings {
+                clamp_indirect: -1.0,
+                max_bounces: 7,
+                ..wanted
+            },
+            BaRenderSettings {
+                adaptive_threshold: 1.5,
+                max_bounces: 7,
+                ..wanted
+            },
+            BaRenderSettings {
+                denoise_prefilter: 0,
+                max_bounces: 7,
+                ..wanted
+            },
+            BaRenderSettings {
+                struct_size: 36,
+                max_bounces: 7,
+                ..wanted
+            },
+        ] {
+            assert_eq!(
+                ba_scene_set_render_settings(scene, &bad),
+                BaStatus::InvalidArgument,
+                "{bad:?}"
+            );
+        }
+        // Putting settings back after a failure keeps its reason.
+        let reason = host::last_error_string();
+        assert!(reason.contains("size"), "{reason}");
+        ok_keeping(ba_scene_set_render_settings(scene, &wanted), &reason);
+        let mut read = found;
+        ok(ba_scene_get_render_settings(scene, &mut read), "read again");
+        assert_eq!(read, wanted);
+    });
+    let (after, prefilter) = exported(&mut engine, &mut overlay);
+    assert_eq!(prefilter, BA_PREFILTER_NONE);
+    assert_eq!(before.len(), after.len());
+    let changed: Vec<_> = (before.iter().zip(&after).filter(|(a, b)| a != b))
+        .map(|(_, line)| line.as_str())
+        .collect();
+    assert_eq!(
+        changed,
+        [
+            "cycles-v1 64 5 48 33 128 0 3.5 0 1 1 1 0 1 0 0 1 0 1 10",
+            "cycles-v2 1 0.25 0 1"
+        ]
+    );
+}
+
+fn ok_keeping(status: BaStatus, reason: &str) {
+    assert_eq!(status, BaStatus::Ok);
+    assert_eq!(host::last_error_string(), reason);
+}
+
+/// Light that has to pass twelve clear sheets needs more than the eight a scene allows,
+/// in this scene and in the file it is saved to.
+#[test]
+fn pictures_follow_the_bounce_limits() {
+    if std::env::var_os("BA_CYCLES_WORKER").is_none() {
+        eprintln!("skipped: BA_CYCLES_WORKER is not set");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let shot = |scene: u64, name: &str| {
+        let path = dir.path().join(name);
+        let png = CString::new(path.to_str().unwrap()).unwrap();
+        let film = BaFilm {
+            width: 32,
+            height: 32,
+            samples: 4,
+            columns: 0,
+            shutter: 0.0,
+        };
+        ok(
+            unsafe {
+                ba_scene_render_ex(
+                    scene,
+                    &film,
+                    c"CPU".as_ptr(),
+                    [1u32].as_ptr(),
+                    1,
+                    0,
+                    png.as_ptr(),
+                )
+            },
+            "render",
+        );
+        image::open(path).unwrap().to_rgb8()[(16, 16)][1]
+    };
+    let mut engine = NativeEngine::new().unwrap();
+    let mut overlay = EngineOverlay::default();
+    on_scene(&mut engine, &mut overlay, |scene| unsafe {
+        let mut mats = [0u32; 2];
+        for (mat, kind, socket) in [
+            (0, c"emission", c"emission"),
+            (1, c"transparent_bsdf", c"BSDF"),
+        ] {
+            let base: BaMaterial = std::mem::zeroed();
+            ok(
+                ba_scene_material(scene, kind.as_ptr(), &base, &mut mats[mat]),
+                "material",
+            );
+            let mut node = 0u32;
+            ok(
+                ba_shader_node_add(scene, mats[mat], kind.as_ptr(), &mut node),
+                "node",
+            );
+            ok(
+                ba_shader_output(scene, mats[mat], c"surface".as_ptr(), node, socket.as_ptr()),
+                "output",
+            );
+        }
+        for i in 0..=12 {
+            let z = i as f32 * 0.05;
+            let xyz = [-1.0f32, -1.0, z, 1.0, -1.0, z, 1.0, 1.0, z, -1.0, 1.0, z];
+            let name = CString::new(format!("Sheet{i}")).unwrap();
+            let mut id = 0u32;
+            ok(
+                ba_scene_add_mesh(
+                    scene,
+                    name.as_ptr(),
+                    xyz.as_ptr(),
+                    4,
+                    [0u32, 1, 2, 0, 2, 3].as_ptr(),
+                    2,
+                    &mut id,
+                ),
+                "sheet",
+            );
+            ok(
+                ba_scene_assign(scene, id, mats[usize::from(i > 0)]),
+                "assign",
+            );
+        }
+        let mut view: BaCamera = std::mem::zeroed();
+        (view.eye, view.lens_mm) = ([0.0, -0.001, 2.5], 50.0);
+        let mut camera = 0u32;
+        ok(
+            ba_camera_add(scene, c"View".as_ptr(), &view, &mut camera),
+            "camera",
+        );
+        ok(ba_camera_set_active(scene, camera), "active camera");
+        let standard = shot(scene, "standard.png");
+        let mut settings = BaRenderSettings {
+            struct_size: size_of::<BaRenderSettings>() as u32,
+            ..Default::default()
+        };
+        ok(ba_scene_get_render_settings(scene, &mut settings), "read");
+        settings.transparent_max_bounces = 16;
+        ok(ba_scene_set_render_settings(scene, &settings), "write");
+        let more = shot(scene, "more.png");
+        assert!(
+            standard < 5 && more > 150,
+            "standard {standard}, more {more}"
+        );
+    });
+    let mut opened = NativeEngine::from_bytes(engine.exact_save()).unwrap();
+    on_scene(&mut opened, &mut EngineOverlay::default(), |scene| {
+        let more = shot(scene, "opened.png");
+        assert!(more > 150, "opened {more}");
     });
 }

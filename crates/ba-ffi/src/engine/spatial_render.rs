@@ -1,7 +1,7 @@
 //! Spatial queries, direct render snapshot preparation, asset I/O, extension state
 //! and armature pose helpers shared by the direct-engine C ABI.
 use super::EngineCtx;
-use crate::passes::{BaColorConfig, BaGlareConfig, apply_glare_rgba8};
+use crate::passes::{BaColorConfig, BaGlareConfig, BaRenderSettings, apply_glare_rgba8};
 use crate::spatial::{BaClearance, BaOverlap, BaSegment};
 use crate::{BaStatus, Failure, Result, invalid};
 use ba_core::dom::eval::{EvaluatedMesh, evaluated_mesh, evaluated_meshes};
@@ -322,6 +322,89 @@ pub(crate) fn color_config(ctx: &mut EngineCtx<'_>, cfg: &BaColorConfig) -> Resu
         gamma: cfg.gamma,
     });
     ctx.mark_edited();
+    Ok(())
+}
+
+const PREFILTERS: [&str; 3] = ["NONE", "FAST", "ACCURATE"];
+
+pub(crate) fn render_settings(ctx: &mut EngineCtx<'_>) -> Result<BaRenderSettings> {
+    let scene = ctx.engine.active_scene().map_err(super::shim_err)?;
+    let read = |name: &str| {
+        ctx.engine
+            .get_json(scene, &format!("cycles.{name}"))
+            .map_err(super::shim_err)
+    };
+    let count = |name| {
+        let value = read(name)?;
+        let count = value.as_u64().and_then(|n| u32::try_from(n).ok());
+        count.ok_or_else(|| invalid(&format!("cycles.{name} is {value}")))
+    };
+    let number = |name| {
+        let value = read(name)?;
+        let number = value.as_f64().map(|n| n as f32).filter(|n| n.is_finite());
+        number.ok_or_else(|| invalid(&format!("cycles.{name} is {value}")))
+    };
+    let prefilter = read("denoising_prefilter")?;
+    let prefilter = PREFILTERS.iter().position(|name| prefilter == *name);
+    Ok(BaRenderSettings {
+        struct_size: size_of::<BaRenderSettings>() as u32,
+        max_bounces: count("max_bounces")?,
+        diffuse_bounces: count("diffuse_bounces")?,
+        glossy_bounces: count("glossy_bounces")?,
+        transmission_bounces: count("transmission_bounces")?,
+        transparent_max_bounces: count("transparent_max_bounces")?,
+        clamp_direct: number("sample_clamp_direct")?,
+        clamp_indirect: number("sample_clamp_indirect")?,
+        adaptive_threshold: number("adaptive_threshold")?,
+        denoise_prefilter: prefilter.ok_or_else(|| invalid("unknown denoising prefilter"))? as u32
+            + 1,
+    })
+}
+
+/// Write what differs, so that settings read and written back leave the scene as it is.
+pub(crate) fn set_render_settings(ctx: &mut EngineCtx<'_>, new: &BaRenderSettings) -> Result {
+    let old = render_settings(ctx)?;
+    let mut changes: Vec<(&str, serde_json::Value)> = Vec::new();
+    for (name, old, new) in [
+        ("max_bounces", old.max_bounces, new.max_bounces),
+        ("diffuse_bounces", old.diffuse_bounces, new.diffuse_bounces),
+        ("glossy_bounces", old.glossy_bounces, new.glossy_bounces),
+        ("transmission_bounces", old.transmission_bounces, new.transmission_bounces),
+        ("transparent_max_bounces", old.transparent_max_bounces, new.transparent_max_bounces),
+    ] {
+        if new != old {
+            if new > 1024 {
+                return Err(invalid(&format!("{name} is {new}, expected 0..1024")));
+            }
+            changes.push((name, new.into()));
+        }
+    }
+    for (name, old, new, most) in [
+        ("sample_clamp_direct", old.clamp_direct, new.clamp_direct, f32::MAX),
+        ("sample_clamp_indirect", old.clamp_indirect, new.clamp_indirect, f32::MAX),
+        ("adaptive_threshold", old.adaptive_threshold, new.adaptive_threshold, 1.),
+    ] {
+        if new != old {
+            if !(0. ..=most).contains(&new) {
+                return Err(invalid(&format!("{name} is out of range: {new}")));
+            }
+            changes.push((name, new.into()));
+        }
+    }
+    if new.denoise_prefilter != old.denoise_prefilter {
+        let name = (new.denoise_prefilter as usize)
+            .checked_sub(1)
+            .and_then(|i| PREFILTERS.get(i))
+            .ok_or_else(|| invalid("expected a BA_PREFILTER_* value"))?;
+        changes.push(("denoising_prefilter", (*name).into()));
+    }
+    let scene = ctx.engine.active_scene().map_err(super::shim_err)?;
+    for (name, value) in changes {
+        ctx.engine
+            .set_json(scene, &format!("cycles.{name}"), value)
+            .map_err(super::shim_err)?;
+        ctx.mark_edited();
+    }
     Ok(())
 }
 

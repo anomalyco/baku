@@ -1103,3 +1103,9 @@ BA_HIDDEN BaStatus ba_scene_garment_stats(BaScene scene, uint32_t index, BaGarme
 BA_HIDDEN BaStatus ba_garment_material(const char *name, BaGarmentMaterial *out) {
   BA_REQ_API(); return BA_TLS_HOST->garment_material(name, out);
 }
+BA_HIDDEN BaStatus ba_scene_get_render_settings(BaScene scene, BaRenderSettings *settings) {
+  BA_REQ_API(); return BA_TLS_HOST->scene_get_render_settings(scene, settings);
+}
+BA_HIDDEN BaStatus ba_scene_set_render_settings(BaScene scene, const BaRenderSettings *settings) {
+  BA_REQ_API(); return BA_TLS_HOST->scene_set_render_settings(scene, settings);
+}

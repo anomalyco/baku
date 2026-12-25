@@ -108,6 +108,8 @@ SNOW (baku.Snow — native GPU MPM snow):
 FILM, BEATS, SEQUENCE & RENDER_VIDEO (baku.Film):
   let film = baku.Film { width: 960, height: 540, samples: 32, device: "GPU", shutter: 0.0, denoise: true }
   s.render(film, "hero.png", 0)?
+  Film.settings: baku.RenderSettings { glossy_bounces: 48, max_bounces: 64, ... } // this render only
+  s.render_settings(baku.RenderSettings { ... })?   // part of the scene: --render and exports too
   s.contact_sheet(film, "sheet.png", baku.ContactSheet { frames: [0, 6, 12], columns: 3 })?
   s.views("four_angles", film, "scale.png", baku.Views { rulers: true, targets: [pedestal] })?
   s.beats(film, "out_beats/", [baku.BeatMark { label: "impact", frame: 6 }], baku.BeatsOptions { layout: baku.BA_SHEET_HERO_TOP, denoise: true })?
@@ -549,6 +551,8 @@ GPU PHYSICS (native in ba run / program.run):
 RENDERING & OUTPUT
   let film = baku.Film { width: 960, height: 540, samples: 32, device: "GPU", shutter: 0.0, denoise: true }
   s.render(film, "hero.png", frame)?
+  s.render_settings(baku.RenderSettings { glossy_bounces: 48, max_bounces: 64 })?  // bounces, clamps,
+      // adaptive threshold, denoise prefilter; part of the scene. Film.settings: one render only
   s.contact_sheet(film, "sheet.png", baku.ContactSheet { frames: [0, 6, 12], columns: 3 })?
   s.views("four_angles", film, "scale.png", baku.Views { rulers: true, targets: [pedestal] })?
   s.render_sequence(film, "frames/", baku.SequenceOptions { start_frame: 1, end_frame: 48 })?

@@ -15,6 +15,81 @@ pub struct BaColorConfig {
     pub gamma: f32,
 }
 
+/// See `BaRenderSettings` in baku.h.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct BaRenderSettings {
+    pub struct_size: u32,
+    pub max_bounces: u32,
+    pub diffuse_bounces: u32,
+    pub glossy_bounces: u32,
+    pub transmission_bounces: u32,
+    pub transparent_max_bounces: u32,
+    pub clamp_direct: f32,
+    pub clamp_indirect: f32,
+    pub adaptive_threshold: f32,
+    pub denoise_prefilter: u32,
+}
+
+pub const BA_PREFILTER_NONE: u32 = 1;
+pub const BA_PREFILTER_FAST: u32 = 2;
+pub const BA_PREFILTER_ACCURATE: u32 = 3;
+
+/// Refuse another layout before touching more than its first field.
+fn render_settings_of(
+    scene: u64,
+    settings: *const BaRenderSettings,
+) -> Result<std::ptr::NonNull<BaRenderSettings>> {
+    if !engine::is_engine_scene(scene) {
+        return Err(invalid(
+            "render settings need an engine-backed scene: use `ba run` or ba_scene_open_native",
+        ));
+    }
+    let settings = pointer(settings.cast_mut())?;
+    // SAFETY: every version of the struct starts with its size.
+    let size = unsafe { (&raw const (*settings.as_ptr()).struct_size).read() };
+    if size as usize != size_of::<BaRenderSettings>() {
+        return Err(invalid("BaRenderSettings has an unknown size"));
+    }
+    Ok(settings)
+}
+
+/// # Safety
+/// settings points to a writable `BaRenderSettings` whose struct_size is set.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_scene_get_render_settings(
+    scene: u64,
+    settings: *mut BaRenderSettings,
+) -> BaStatus {
+    boundary(|| {
+        let settings = render_settings_of(scene, settings)?;
+        let value = engine::with_engine(scene, engine::spatial_render::render_settings)?;
+        unsafe { settings.write(value) };
+        Ok(())
+    })
+}
+
+/// # Safety
+/// settings points to a readable `BaRenderSettings` whose struct_size is set.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_scene_set_render_settings(
+    scene: u64,
+    settings: *const BaRenderSettings,
+) -> BaStatus {
+    // Settings are put back after a failed render, whose reason must survive that.
+    let reason = crate::host::last_error_string();
+    let status = boundary(|| {
+        let settings = unsafe { render_settings_of(scene, settings)?.read() };
+        engine::with_engine(scene, |ctx| {
+            engine::spatial_render::set_render_settings(ctx, &settings)
+        })
+    });
+    if status == BaStatus::Ok && !reason.is_empty() {
+        crate::set_thread_error(&reason);
+    }
+    status
+}
+
 #[derive(Clone)]
 pub(super) struct ColorSettings {
     pub view_transform: String,
