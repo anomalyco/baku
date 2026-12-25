@@ -6330,3 +6330,74 @@ fn standalone_rigid_bodies_keep_their_tilt() {
     assert!((low - 0.1).abs() < 5e-3, "the crate lies at {low}");
     unsafe { ba_scene_free(scene) };
 }
+
+/// ShaderNodeValue and ShaderNodeRGB hold their values on their output sockets;
+/// setting "value" / "color" writes those outputs and survives lowering.
+#[test]
+fn shader_value_and_rgb_nodes_accept_value_and_color() {
+    let mut engine = NativeEngine::new().unwrap();
+    let mut overlay = EngineOverlay::default();
+    on_scene(&mut engine, &mut overlay, |scene| {
+        let mut mat = 0u32;
+        let mat_spec = BaMaterial {
+            rgb: [0.5, 0.5, 0.5],
+            metallic: 0.0,
+            roughness: 0.5,
+            emission: [0.0; 3],
+            strength: 0.0,
+            transmission: 0.0,
+            bump: 0.0,
+            noise_scale: 0.0,
+        };
+        ok(
+            unsafe { ba_scene_material(scene, c"ValMat".as_ptr(), &mat_spec, &mut mat) },
+            "material",
+        );
+        let mut val_node = 0u32;
+        let mut rgb_node = 0u32;
+        ok(
+            unsafe { ba_shader_node_add(scene, mat, c"value".as_ptr(), &mut val_node) },
+            "ShaderNodeValue",
+        );
+        ok(
+            unsafe { ba_shader_node_add(scene, mat, c"color".as_ptr(), &mut rgb_node) },
+            "ShaderNodeRGB",
+        );
+        ok(
+            unsafe { ba_shader_set_float(scene, mat, val_node, c"value".as_ptr(), 3.25) },
+            "ShaderNodeValue set float",
+        );
+        ok(
+            unsafe { ba_shader_set_int(scene, mat, val_node, c"Value".as_ptr(), 7) },
+            "ShaderNodeValue set int",
+        );
+        ok(
+            unsafe { ba_shader_set_float(scene, mat, val_node, c"value".as_ptr(), 2.5) },
+            "ShaderNodeValue set float final",
+        );
+        let rgb = [0.2f32, 0.4, 0.8];
+        ok(
+            unsafe { ba_shader_set_vec(scene, mat, rgb_node, c"color".as_ptr(), rgb.as_ptr()) },
+            "ShaderNodeRGB set color",
+        );
+    });
+    let mat_h = engine.find(Kind::Material, "ValMat").unwrap();
+    let tree = engine.node_tree(mat_h).unwrap().unwrap();
+    let val_h = engine.find_node(tree, "Value").unwrap();
+    let rgb_h = engine.find_node(tree, "RGB").unwrap();
+    let val_out = engine.outputs(val_h).unwrap()[0];
+    let rgb_out = engine.outputs(rgb_h).unwrap()[0];
+    let val_v = engine
+        .get_json(val_out, "default_value")
+        .unwrap()
+        .as_f64()
+        .unwrap() as f32;
+    assert!((val_v - 2.5).abs() < 1e-5, "ShaderNodeValue output was {val_v}");
+    let rgb_v = json_vec4(engine.get_json(rgb_out, "default_value").unwrap());
+    assert!(
+        (rgb_v[0] - 0.2).abs() < 1e-5
+            && (rgb_v[1] - 0.4).abs() < 1e-5
+            && (rgb_v[2] - 0.8).abs() < 1e-5,
+        "ShaderNodeRGB output was {rgb_v:?}"
+    );
+}

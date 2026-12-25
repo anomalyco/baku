@@ -4062,6 +4062,28 @@ fn format_missing_socket(
     format!("{label} has no {kind} {key:?}; valid {kind}s: [{valid}]")
 }
 
+fn resolve_writable_socket(
+    engine: &NativeEngine,
+    node: Handle,
+    idname: &str,
+    key: &str,
+) -> Result<Option<(Handle, bool)>> {
+    if let Some(socket) = resolve_io_socket(engine, node, key, true)? {
+        return Ok(Some((socket, true)));
+    }
+    let output_key = match (idname, norm_name(key).as_str()) {
+        ("ShaderNodeValue", "value") => Some("Value"),
+        ("ShaderNodeRGB", "color") => Some("Color"),
+        _ => None,
+    };
+    if let Some(name) = output_key
+        && let Some(socket) = resolve_io_socket(engine, node, name, false)?
+    {
+        return Ok(Some((socket, false)));
+    }
+    Ok(None)
+}
+
 fn format_missing_input_or_prop(
     engine: &NativeEngine,
     node: Handle,
@@ -5251,8 +5273,10 @@ fn set_graph_node_param(
             .set_color_ramp_full(node, interp, &mode, &hue, &stops)
             .map_err(shim_err);
     }
-    if let Some(socket) = resolve_io_socket(engine, node, key, true)? {
-        unlink_incoming(engine, tree, socket)?;
+    if let Some((socket, is_input)) = resolve_writable_socket(engine, node, idname, key)? {
+        if is_input {
+            unlink_incoming(engine, tree, socket)?;
+        }
         return match value {
             GraphValue::Bool(flag) => {
                 if socket_is_bool(engine, socket)? {
@@ -6060,8 +6084,10 @@ pub(crate) fn shader_set_float(
     }
     let (tree, node) = shader_node_handles(ctx, mat_id, node_id)?;
     let idname = node_idname(ctx.engine, node)?;
-    if let Some(socket) = resolve_io_socket(ctx.engine, node, key, true)? {
-        unlink_incoming(ctx.engine, tree, socket)?;
+    if let Some((socket, is_input)) = resolve_writable_socket(ctx.engine, node, &idname, key)? {
+        if is_input {
+            unlink_incoming(ctx.engine, tree, socket)?;
+        }
         if socket_is_int(ctx.engine, socket)? {
             ctx.engine
                 .set_socket_int(socket, value as i32)
@@ -6098,8 +6124,10 @@ pub(crate) fn shader_set_int(
 ) -> Result {
     let (tree, node) = shader_node_handles(ctx, mat_id, node_id)?;
     let idname = node_idname(ctx.engine, node)?;
-    if let Some(socket) = resolve_io_socket(ctx.engine, node, key, true)? {
-        unlink_incoming(ctx.engine, tree, socket)?;
+    if let Some((socket, is_input)) = resolve_writable_socket(ctx.engine, node, &idname, key)? {
+        if is_input {
+            unlink_incoming(ctx.engine, tree, socket)?;
+        }
         if socket_is_bool(ctx.engine, socket)? {
             ctx.engine
                 .set_socket_bool(socket, value != 0)
@@ -6216,8 +6244,10 @@ pub(crate) fn shader_set_vec(
     }
     let (tree, node) = shader_node_handles(ctx, mat_id, node_id)?;
     let idname = node_idname(ctx.engine, node)?;
-    if let Some(socket) = resolve_io_socket(ctx.engine, node, key, true)? {
-        unlink_incoming(ctx.engine, tree, socket)?;
+    if let Some((socket, is_input)) = resolve_writable_socket(ctx.engine, node, &idname, key)? {
+        if is_input {
+            unlink_incoming(ctx.engine, tree, socket)?;
+        }
         if socket_is_color(ctx.engine, socket)? {
             ctx.engine
                 .set_socket_color(socket, [value[0], value[1], value[2], 1.0])

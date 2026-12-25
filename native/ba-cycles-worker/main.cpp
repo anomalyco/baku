@@ -497,6 +497,14 @@ ba-cycles-worker --dump-node-registry | --version [--features] | --features | --
 #endif
   SessionParams params;
   params.device = select_device(options.contains("--device") ? options.at("--device") : "CPU");
+  if (params.device.type == DEVICE_METAL) {
+    // Persistent and animated Metal renders change KernelData light/emission constants between
+    // frames. PSO_SPECIALIZED_* bakes kernel_data_ into MTLFunctionConstantValues, forcing
+    // MTLCompilerService to re-specialize PSOs on every animated plate (and can crash on complex
+    // shaders). Match Blender's preview path (blender/device.cpp) with KERNEL_OPTIMIZATION_LEVEL_OFF
+    // (PSO_GENERIC); CYCLES_METAL_SPECIALIZATION_LEVEL still overrides inside Cycles if set.
+    params.device.kernel_optimization_level = KERNEL_OPTIMIZATION_LEVEL_OFF;
+  }
   params.denoise_device = params.device;
   params.background = params.headless = true;
   params.use_auto_tile = false;
