@@ -368,6 +368,7 @@ pub fn opts_to_bsl(opts: DaemonOptions) -> Vec<u8> {
     ba_bridge.push_kv(mut kv, "session", opts.session_id)
     if opts.has_token {
         ba_bridge.push_kv(mut kv, "token", opts.token)
+        ba_bridge.push_kv(mut kv, "has_token", "1")
     }
     if opts.gpu_set {
         ba_bridge.push_kv(mut kv, "gpu", bool_str(opts.gpu))

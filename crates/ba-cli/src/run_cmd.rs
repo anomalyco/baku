@@ -617,10 +617,8 @@ pub(crate) fn exec_program_run_command(globals: &Globals, params: &Value) -> i32
         return err.exit;
     }
 
-    let mut req_params = Map::new();
-    let (compile_ms, cache_hit) = if has_plugin {
-        req_params.insert("plugin".into(), map["plugin"].clone());
-        (0.0, false)
+    let (plugin_val, compile_ms, cache_hit) = if has_plugin {
+        (map["plugin"].clone(), 0.0, false)
     } else {
         let (source, display_name) = if let Some(code) = map.get("code").and_then(Value::as_str) {
             (code.to_owned(), "<inline>".to_owned())
@@ -655,9 +653,36 @@ pub(crate) fn exec_program_run_command(globals: &Globals, params: &Value) -> i32
                 return ce.exit;
             }
         };
-        req_params.insert("plugin".into(), json!(compiled.plugin_path));
-        (compiled.compile_ms, compiled.cache_hit)
+        (
+            json!(compiled.plugin_path),
+            compiled.compile_ms,
+            compiled.cache_hit,
+        )
     };
+    let _ = t_all;
+    exec_program_run_with_plugin(
+        globals,
+        &cwd,
+        map,
+        plugin_val,
+        has_plugin,
+        compile_ms,
+        cache_hit,
+    )
+}
+
+pub(crate) fn exec_program_run_with_plugin(
+    globals: &Globals,
+    cwd: &Path,
+    map: &Map<String, Value>,
+    plugin: Value,
+    has_plugin: bool,
+    compile_ms: f64,
+    cache_hit: bool,
+) -> i32 {
+    let cwd = cwd.to_path_buf();
+    let mut req_params = Map::new();
+    req_params.insert("plugin".into(), plugin);
 
     let work_cwd = map
         .get("cwd")
@@ -682,6 +707,9 @@ pub(crate) fn exec_program_run_command(globals: &Globals, params: &Value) -> i32
         if !abs_inputs.is_empty() {
             req_params.insert("inputs".into(), json!(abs_inputs));
         }
+    }
+    if let Some(args) = map.get("args") {
+        req_params.insert("args".into(), args.clone());
     }
     if let Some(post_render) = map.get("post_render") {
         req_params.insert("post_render".into(), post_render.clone());
@@ -737,7 +765,6 @@ pub(crate) fn exec_program_run_command(globals: &Globals, params: &Value) -> i32
                 res["compile_ms"] = json!(compile_ms);
                 res["cache_hit"] = json!(cache_hit);
             }
-            let _ = t_all;
             output::print_json(&res, globals.pretty);
             0
         }

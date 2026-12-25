@@ -29,11 +29,32 @@ use std::{
     fs,
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 pub const BLOOD_CACHE_SUBDIR: &str = "blood-cache";
+pub const BA_HOTLOAD_OTHER_BUILD: i32 = 100;
+
+static DIRECT_HOST_SUPPORTED: AtomicBool = AtomicBool::new(false);
+static DIRECT_HOST_ABI_TAG: AtomicU64 = AtomicU64::new(0);
+
+/// Configure whether this process is hosted by a shared `libba_ffi` library
+/// capable of loading `ba_blood_entry_direct` plugins, along with its ABI tag.
+pub fn set_direct_host_info(supported: bool, abi_tag: u64) {
+    DIRECT_HOST_ABI_TAG.store(abi_tag, Ordering::Release);
+    DIRECT_HOST_SUPPORTED.store(supported, Ordering::Release);
+}
+
+/// Return `(supported, abi_tag)` for direct `libba_ffi`-linked Blood plugins.
+pub fn direct_host_info() -> (bool, u64) {
+    let supported = DIRECT_HOST_SUPPORTED.load(Ordering::Acquire);
+    let abi_tag = DIRECT_HOST_ABI_TAG.load(Ordering::Acquire);
+    (supported, abi_tag)
+}
 
 pub struct BloodSceneState {
     pub overlay: ba_ffi::EngineOverlay,
@@ -297,8 +318,8 @@ fn status_name(code: i32) -> &'static str {
         4 => "BA_IO",
         5 => "BA_ENGINE",
         6 => "BA_PANIC",
-        // From hotload_shim.c: the program was compiled by a `ba` of another build.
-        100 => "BA_HOTLOAD_OTHER_BUILD",
+        // From hotload_shim.c / direct ABI guard: compiled by a `ba` of another build.
+        BA_HOTLOAD_OTHER_BUILD => "BA_HOTLOAD_OTHER_BUILD",
         _ => "BA_ERROR",
     }
 }
@@ -383,6 +404,33 @@ fn dlopen_and_invoke(plugin: &Path, scene_handle: u64) -> Result<InvokeOutcome, 
         // SAFETY: `handle` is a live dlopen handle and the symbol name is a valid C string.
         unsafe { sym::<BaBloodEntryDirectFn>(handle, c"ba_blood_entry_direct") }
     {
+        let (supported, expected_tag) = direct_host_info();
+        if !supported || expected_tag == 0 {
+            return Ok(InvokeOutcome {
+                status: BA_HOTLOAD_OTHER_BUILD,
+                trapped: 0,
+                trap_code: 0,
+                trap_msg: String::new(),
+                ffi_error: "direct Blood plugin requires a shared libba_ffi host".to_owned(),
+                panicked: false,
+            });
+        }
+        type DirectAbiTagFn = unsafe extern "C" fn() -> u64;
+        // SAFETY: `handle` is a live dlopen handle and the symbol name is a valid C string.
+        let tag_fn = unsafe { sym::<DirectAbiTagFn>(handle, c"ba_blood_direct_abi_tag") };
+        // SAFETY: `ba_blood_direct_abi_tag` is a pure zero-arg C ABI getter returning a u64 constant.
+        let tag_matches = tag_fn.is_some_and(|f| unsafe { f() } == expected_tag);
+        if !tag_matches {
+            return Ok(InvokeOutcome {
+                status: BA_HOTLOAD_OTHER_BUILD,
+                trapped: 0,
+                trap_code: 0,
+                trap_msg: String::new(),
+                ffi_error: "direct Blood plugin was compiled for a different Baku build/ABI"
+                    .to_owned(),
+                panicked: false,
+            });
+        }
         BloodEntry::Direct(direct)
     } else if let Some(legacy) =
         // SAFETY: `handle` is a live dlopen handle and the symbol name is a valid C string.

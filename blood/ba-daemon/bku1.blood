@@ -1,7 +1,7 @@
 namespace ba_daemon
 
 // Pure-Blood baku.bin-rpc/1 (BKU1) framing, preface classification, auth,
-// opcode routing, and 0x80 error encoding.
+// opcode routing, 0x9b HostCaps encoding, and 0x80 error encoding.
 //
 // Wire layout matches crates/ba-ui-rpc/src/binary.rs, binary/types.rs,
 // binary/value.rs, and crates/ba-daemon/src/observe.rs byte for byte.
@@ -21,8 +21,10 @@ pub const BKU1_FLAG_PEER: u8 = 2
 // Reply opcodes used directly by the daemon host.
 pub const BKU1_OP_ERROR: u8 = 0x80
 pub const BKU1_OP_HEARTBEAT: u8 = 0x81
+pub const OP_HOST_CAPS_REPLY: u8 = 0x9b
 
-// Request opcodes from crates/ba-ui-rpc/src/binary/types.rs (Call).
+// Request opcodes from crates/ba-ui-rpc/src/binary/types.rs (Call), plus
+// daemon-host 0x1b HostCaps.
 // Note: 0x0b is unassigned; 0x11..=0x19 and 0x1c..=0x1e are reserved by binary::bridge.
 pub const OP_SESSION_LIST: u8 = 0x01
 pub const OP_SESSION_WATCH: u8 = 0x02
@@ -40,6 +42,7 @@ pub const OP_ANIM_KEYS_EDIT: u8 = 0x0e
 pub const OP_SESSION_INFO: u8 = 0x0f
 pub const OP_RENDER_FRAME: u8 = 0x10
 pub const OP_RENDER_SEQUENCE: u8 = 0x1a
+pub const OP_HOST_CAPS: u8 = 0x1b
 pub const OP_EDIT_PEERS: u8 = 0x20
 pub const OP_EDIT_LIST_PROJECTS: u8 = 0x21
 pub const OP_EDIT_SNAPSHOT: u8 = 0x22
@@ -97,9 +100,16 @@ pub struct Bku1RoutePrefix {
 
 @derive(Copy, std.Eq)
 pub enum OpKind {
-    Dispatch
+    HostCaps
     Stream
     Unknown
+}
+
+@derive(std.Eq)
+pub enum Bku1Precheck {
+    Reject { frame: Vec<u8> }
+    HostCaps { prefix: Bku1RoutePrefix }
+    NeedValidate { prefix: Bku1RoutePrefix }
 }
 
 /// Classify the first 4 bytes read from a client socket, matching
@@ -260,11 +270,13 @@ pub fn ct_eq(a: str, b: str) -> bool {
 
 /// Direct-daemon BKU1 authorization check matching server.rs:binary_session.
 /// Direct daemon sockets never accept a broker-only FLAG_PEER route.
-pub fn check_bku1_auth(expected_token: str, prefix: Bku1RoutePrefix) -> bool {
+/// When `expected_has_token` is true, FLAG_TOKEN must be present and match
+/// `expected_token` in constant time, even when `expected_token == ""`.
+pub fn check_bku1_auth(expected_has_token: bool, expected_token: str, prefix: Bku1RoutePrefix) -> bool {
     if prefix.has_peer {
         return false
     }
-    if expected_token.is_empty() {
+    if !expected_has_token {
         return true
     }
     match prefix.token {
@@ -273,20 +285,40 @@ pub fn check_bku1_auth(expected_token: str, prefix: Bku1RoutePrefix) -> bool {
     }
 }
 
-/// Classify a baku.bin-rpc/1 request opcode into synchronous dispatch,
-/// background fd-owned stream/render handoff, or unknown.
+/// Classify a baku.bin-rpc/1 request opcode.
 ///
-/// 0x02 (SessionWatch) and 0x30 (FarmWatch) are streaming subscriptions.
-/// 0x10 (RenderFrame) and 0x1a (RenderSequence) are also handed off via
-/// daemon_bku1_stream_fd so long renders (and their 0x81 heartbeats) never
-/// block the main poll() loop.
+/// 0x1b (HostCaps) is answered directly by the daemon host with 0x9b (zero
+/// actor hop, zero activity touch). Every other valid BKU1 opcode is handed
+/// off via daemon_bku1_stream_fd so the accept loop never blocks and 0x81
+/// heartbeats stream unbuffered.
 pub fn classify_opcode(op: u8) -> OpKind {
     match op {
-        0x02 | 0x10 | 0x1a | 0x30 => .Stream
-        0x01 | 0x03 | 0x04 | 0x05 | 0x06 | 0x07 | 0x08 | 0x09 | 0x0a => .Dispatch
-        0x0c | 0x0d | 0x0e | 0x0f => .Dispatch
-        0x20 | 0x21 | 0x22 | 0x23 | 0x24 | 0x25 | 0x26 | 0x27 => .Dispatch
+        0x1b => .HostCaps
+        0x01 | 0x02 | 0x03 | 0x04 | 0x05 | 0x06 | 0x07 | 0x08 | 0x09 | 0x0a => .Stream
+        0x0c | 0x0d | 0x0e | 0x0f | 0x10 | 0x1a => .Stream
+        0x20 | 0x21 | 0x22 | 0x23 | 0x24 | 0x25 | 0x26 | 0x27 | 0x30 => .Stream
         _ => .Unknown
+    }
+}
+
+/// Pure-Blood pre-auth BKU1 body check (route prefix, opcode, and 0x1b
+/// empty-payload rule). Rejections always emit id = 0 and
+/// "invalid baku.bin-rpc/1 frame", matching Request::read in binary.rs and
+/// server.rs:binary_session before auth runs.
+pub fn precheck_bku1_body(hdr: Bku1Header, body: [u8]) -> Bku1Precheck {
+    let .Ok(prefix) = try parse_bku1_prefix(hdr.flags, body) else {
+        return .Reject { frame: encode_bku1_error(0, BKU1_ERR_INVALID_FRAME) }
+    }
+    let payload_len = body.len - prefix.payload_offset
+    match classify_opcode(hdr.op) {
+        .HostCaps => {
+            if payload_len != 0 {
+                return .Reject { frame: encode_bku1_error(0, BKU1_ERR_INVALID_FRAME) }
+            }
+            .HostCaps { prefix }
+        }
+        .Stream => .NeedValidate { prefix }
+        .Unknown => .Reject { frame: encode_bku1_error(0, BKU1_ERR_INVALID_FRAME) }
     }
 }
 
@@ -346,4 +378,19 @@ pub fn encode_bku1_error_full(id: u32, code: str, message: str, fix_hint: str) -
 pub fn encode_bku1_error(id: u32, msg: str) -> Vec<u8> {
     let code = bku1_error_code(msg)
     encode_bku1_error_full(id, code, msg, "")
+}
+
+/// Encode a BKU1 0x9b HostCaps reply frame: 12-byte envelope followed by the
+/// packed LE payload from Bridge.direct_abi_info() (20 bytes: flags:u32,
+/// abi_version:u32, struct_size:u32, abi_tag:u64).
+pub fn encode_host_caps_reply(id: u32, info: [u8]) -> Vec<u8> {
+    let body_len = info.len
+    let b = std.bytes.Bytes.with_capacity(BKU1_ENVELOPE_LEN + body_len)
+    b.push_byte(OP_HOST_CAPS_REPLY)
+    b.push_byte(0)
+    b.push_u16_le(0)
+    b.push_u32_le(id)
+    b.push_u32_le(body_len.to_u32())
+    b.push_bytes(info)
+    std.bytes.Bytes.into_vec(move b)
 }

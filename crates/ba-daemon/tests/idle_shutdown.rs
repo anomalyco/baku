@@ -80,6 +80,14 @@ impl Drop for Cleanup {
     }
 }
 
+fn daemon_bin() -> PathBuf {
+    std::env::var_os("BAKU_TEST_DAEMON_BIN")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("BAKU_DAEMON_BIN").filter(|v| !v.is_empty()))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_ba-daemon")))
+}
+
 fn manager(root: &Path, idle_shutdown_secs: u64, gpu: bool) -> SessionManager {
     let config_file = root.join("config.json");
     std::fs::write(
@@ -94,7 +102,7 @@ fn manager(root: &Path, idle_shutdown_secs: u64, gpu: bool) -> SessionManager {
     };
     let mut manager = SessionManager::new(Some(root.join("rt")), base);
     manager.set_daemon_launcher(
-        ba_supervisor::DaemonLauncher::new(env!("CARGO_BIN_EXE_ba-daemon"))
+        ba_supervisor::DaemonLauncher::new(daemon_bin())
             .env("BAKU_CONFIG", config_file.as_os_str()),
     );
     manager.set_init_gpu(gpu);
@@ -469,7 +477,7 @@ fn an_mcp_client_reconnects_after_the_idle_shutdown() {
     let mut client = SessionClient::new(SessionClientOptions {
         session_id: session.clone(),
         runtime_dir: Some(manager.runtime_root.clone()),
-        daemon_bin: Some(PathBuf::from(env!("CARGO_BIN_EXE_ba-daemon"))),
+        daemon_bin: Some(daemon_bin()),
         respect_env: false,
         ..SessionClientOptions::default()
     });

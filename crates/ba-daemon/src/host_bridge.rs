@@ -55,7 +55,13 @@ pub fn boot_stage(stage: u32) {
     }
 }
 
-/// Return the legacy `BLENDER_AGENT_*` rename warning if any such env var is set.
+/// Configure direct `libba_ffi`-linked Blood plugin support for this process.
+/// Called ONLY from `crates/ba-host-bridge`, never from statically-linked binaries.
+pub fn set_direct_host_info(supported: bool, abi_tag: u64) {
+    ba_commands::handlers::blood::set_direct_host_info(supported, abi_tag);
+}
+
+/// Return the legacy renamed environment variable warning if any such env var is set.
 pub fn renamed_env_notice_current() -> Option<String> {
     let names = std::env::vars_os().filter_map(|(name, _)| name.into_string().ok());
     crate::renamed_env_notice(names)
@@ -215,14 +221,37 @@ struct ActorReady {
     had_restore: bool,
 }
 
-type ActorOutcome = Result<Option<ba_supervisor::FileLock>, String>;
+type ActorOutcome = (
+    Result<Option<ba_supervisor::FileLock>, String>,
+    Option<ba_supervisor::Permit>,
+);
+
+/// RAII guard for a pre-spawned connection count slot on `Shared::connections`.
+/// Increment happens before `thread::Builder::spawn`; if `spawn` fails, dropping
+/// the closure immediately decrements before returning `Err`.
+#[cfg(unix)]
+struct ConnGuard(Arc<Shared>);
+
+#[cfg(unix)]
+impl ConnGuard {
+    fn enter(shared: &Arc<Shared>) -> Self {
+        shared.connections.fetch_add(1, Ordering::SeqCst);
+        Self(Arc::clone(shared))
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.0.connections.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 struct LifeState {
     life: Option<Arc<ba_supervisor::LifeLock>>,
     watch_stop: Option<Sender<()>>,
     watch_handle: Option<JoinHandle<()>>,
     resumed_marked: bool,
-    unregistered: bool,
 }
 
 struct DaemonHost {
@@ -230,6 +259,9 @@ struct DaemonHost {
     shared: Arc<Shared>,
     tx: Sender<ActorMsg>,
     had_restore: bool,
+    registered: AtomicBool,
+    actor_finished: Arc<AtomicBool>,
+    teardown_done: Mutex<bool>,
     diag_path: PathBuf,
     diag_pid: AtomicU64,
     peak_rss: Arc<AtomicU64>,
@@ -291,8 +323,9 @@ pub fn daemon_new(opts_kv: &[(String, String)]) -> Result<u64, String> {
         match k.as_str() {
             "socket" if !v.is_empty() => socket = Some(PathBuf::from(v)),
             "session" if !v.is_empty() => opts.session_id = v.clone(),
-            "token" => {
-                opts.token = if v.is_empty() { None } else { Some(v.clone()) };
+            "token" => opts.token = Some(v.clone()),
+            "has_token" if parse_bool(v) && opts.token.is_none() => {
+                opts.token = Some(String::new());
             }
             "gpu" if !v.trim().is_empty() => gpu_opt = Some(parse_bool(v)),
             "gpu_reason" if !v.trim().is_empty() => gpu_reason_opt = Some(v.clone()),
@@ -434,6 +467,8 @@ pub fn daemon_new(opts_kv: &[(String, String)]) -> Result<u64, String> {
 
     let local_gpu = in_process_gpu && opts.gpu;
     let opts_arc = Arc::new(opts.clone());
+    let actor_finished = Arc::new(AtomicBool::new(false));
+    let actor_finished_thread = Arc::clone(&actor_finished);
     let (ready_tx, ready_rx) = mpsc::channel::<Result<ActorReady, String>>();
 
     let actor_handle = thread::Builder::new()
@@ -558,6 +593,9 @@ pub fn daemon_new(opts_kv: &[(String, String)]) -> Result<u64, String> {
                         parked_gpu,
                         unclaimed_lease,
                     ));
+                    shared
+                        .producer_generation
+                        .store(state.producer_generation(), Ordering::Release);
                     ba_commands::handlers::jobs::install_backend(Arc::new(DaemonBackend::new(
                         queue,
                     )));
@@ -569,8 +607,9 @@ pub fn daemon_new(opts_kv: &[(String, String)]) -> Result<u64, String> {
                 let (permit, engine, started, state, shared, tx, rx, had_restore) = match init {
                     Ok(v) => v,
                     Err(err) => {
+                        actor_finished_thread.store(true, Ordering::SeqCst);
                         let _ = ready_tx.send(Err(err.clone()));
-                        return Err(err);
+                        return (Err(err), None);
                     }
                 };
 
@@ -582,9 +621,10 @@ pub fn daemon_new(opts_kv: &[(String, String)]) -> Result<u64, String> {
                     }))
                     .is_err()
                 {
+                    actor_finished_thread.store(true, Ordering::SeqCst);
                     drop(permit);
                     ba_commands::render_executor::install(None);
-                    return Ok(None);
+                    return (Ok(None), None);
                 }
 
                 let result = actor::run(
@@ -596,11 +636,12 @@ pub fn daemon_new(opts_kv: &[(String, String)]) -> Result<u64, String> {
                     rx,
                     park_on_idle,
                 );
-                drop(permit);
-                ba_commands::render_executor::install(None);
+                actor_finished_thread.store(true, Ordering::SeqCst);
+                // Signal the Blood accept loop to exit without setting stop_requested
+                // or disturbing shared.parking(); teardown() drops permit and
+                // uninstalls render_executor after write_daemon_diag, matching lib.rs.
                 shared.shutdown.store(true, Ordering::SeqCst);
-                ba_commands::handlers::jobs::set_engine_ready(false);
-                result
+                (result, permit)
             })
         })
         .map_err(|e| format!("failed to spawn ba-daemon actor thread: {e}"))?;
@@ -658,6 +699,9 @@ pub fn daemon_new(opts_kv: &[(String, String)]) -> Result<u64, String> {
         shared: ready.shared,
         tx: ready.tx,
         had_restore: ready.had_restore,
+        registered: AtomicBool::new(false),
+        actor_finished,
+        teardown_done: Mutex::new(false),
         diag_path,
         diag_pid: AtomicU64::new(u64::from(diag_pid)),
         peak_rss,
@@ -669,7 +713,6 @@ pub fn daemon_new(opts_kv: &[(String, String)]) -> Result<u64, String> {
             watch_stop: None,
             watch_handle: None,
             resumed_marked: false,
-            unregistered: false,
         }),
         shader_cache: persistent_cache.then_some((shader_cache, cache_size)),
     });
@@ -713,66 +756,152 @@ pub fn daemon_register_session(handle: u64, pid: u32) -> Result<(), String> {
         state.watch_stop = Some(stop_tx);
         state.watch_handle = Some(watch_handle);
     }
-    state.unregistered = false;
+    host.registered.store(true, Ordering::SeqCst);
     Ok(())
 }
 
-fn unregister_host(host: &DaemonHost, clean_exit: bool) -> Result<(), String> {
-    let (watch_stop, watch_handle, life) = {
-        let mut state = host.life_state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.unregistered {
+impl DaemonHost {
+    /// Ordered, idempotent teardown matching `crates/ba-daemon/src/lib.rs`.
+    /// Both `daemon_unregister_session` and `daemon_free` call this so
+    /// `actor_handle.join()` always completes before touching the socket,
+    /// parking state, session record, or `LifeLock`.
+    fn teardown(&self) -> Result<(), String> {
+        let mut done = self.teardown_done.lock().unwrap_or_else(|e| e.into_inner());
+        if *done {
             return Ok(());
         }
-        state.unregistered = true;
-        (
-            state.watch_stop.take(),
-            state.watch_handle.take(),
-            state.life.take(),
-        )
-    };
-    drop(watch_stop);
-    if let Some(handle) = watch_handle {
-        let _ = handle.join();
-    }
-    let _ = std::fs::remove_file(&host.opts.socket_path);
-    let mut err: Option<String> = None;
-    if !host.shared.parking() && clean_exit {
-        if let Err(e) =
-            ba_supervisor::parking::close(&host.opts.runtime_root, &host.opts.session_id)
-        {
-            err = Some(e);
-        }
-        #[cfg(feature = "farm")]
-        if host
-            .shared
-            .config
+        *done = true;
+
+        let registered = self.registered.load(Ordering::SeqCst);
+
+        // 1. Join the actor thread first (requesting shutdown only if still running).
+        let actor_handle = self
+            .actor_handle
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .is_some_and(|cfg| cfg.farm)
-            && let Err(e) =
-                ba_supervisor::farm::rotate(&host.opts.runtime_root, &host.opts.session_id)
-            && err.is_none()
+            .take();
+        let (clean_exit, handoff, permit) = match actor_handle {
+            Some(handle) => {
+                if !handle.is_finished() {
+                    request_shutdown_inner(self);
+                }
+                match handle.join() {
+                    Ok((Ok(handoff), permit)) => (true, handoff, permit),
+                    Ok((Err(_), permit)) => (false, None, permit),
+                    Err(_) => (false, None, None),
+                }
+            }
+            None => (false, None, None),
+        };
+
+        // 2. Stop and join diag heartbeat, then write final diag record.
+        self.diag_stop.store(true, Ordering::Relaxed);
+        let diag_handle = self
+            .diag_handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(handle) = diag_handle
+            && handle.join().is_err()
         {
-            err = Some(e.to_string());
+            eprintln!("[baku] diagnostics heartbeat thread panicked");
         }
-    }
-    ba_supervisor::session::remove_own_record(&host.opts.runtime_root, &host.opts.session_id);
-    if let Some(life) = life
-        && let Ok(life) = Arc::try_unwrap(life)
-    {
-        life.release();
-    }
-    match err {
-        Some(e) => Err(e),
-        None => Ok(()),
+        if registered {
+            let final_rss = ba_supervisor::residency::memory::rss().unwrap_or(0);
+            let final_peak = self.peak_rss.load(Ordering::Relaxed).max(final_rss);
+            let pid = self.diag_pid.load(Ordering::Relaxed) as u32;
+            write_daemon_diag(&self.diag_path, pid, final_rss, final_peak, clean_exit);
+        }
+
+        // 3. Release GPU residency permit and uninstall render executor.
+        drop(permit);
+        ba_commands::render_executor::install(None);
+
+        // 4. Stop the life-lock watcher BEFORE removing the socket file.
+        let (watch_stop, watch_handle, life) = {
+            let mut state = self.life_state.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                state.watch_stop.take(),
+                state.watch_handle.take(),
+                state.life.take(),
+            )
+        };
+        drop(watch_stop);
+        if let Some(handle) = watch_handle {
+            let _ = handle.join();
+        }
+
+        // 5. Close active streams and mark engine not ready.
+        self.shared.shutdown.store(true, Ordering::SeqCst);
+        server::shutdown_streams(&self.shared);
+        ba_commands::handlers::jobs::set_engine_ready(false);
+
+        // 6. Remove socket file only if we actually registered/bound it.
+        if registered {
+            let _ = std::fs::remove_file(&self.opts.socket_path);
+        }
+
+        // 7. Close parking checkpoint (and rotate farm) only on a registered,
+        //    non-parking, clean exit. Failed bind or idle park preserves it.
+        let mut err: Option<String> = None;
+        if registered && !self.shared.parking() && clean_exit {
+            if let Err(e) =
+                ba_supervisor::parking::close(&self.opts.runtime_root, &self.opts.session_id)
+            {
+                err = Some(e);
+            }
+            #[cfg(feature = "farm")]
+            if self
+                .shared
+                .config
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .is_some_and(|cfg| cfg.farm)
+                && let Err(e) =
+                    ba_supervisor::farm::rotate(&self.opts.runtime_root, &self.opts.session_id)
+                && err.is_none()
+            {
+                err = Some(e.to_string());
+            }
+        }
+
+        // 8. Remove session record only if registered.
+        if registered {
+            ba_supervisor::session::remove_own_record(
+                &self.opts.runtime_root,
+                &self.opts.session_id,
+            );
+        }
+
+        // 9. Release the session's life lock.
+        if let Some(life) = life
+            && let Ok(life) = Arc::try_unwrap(life)
+        {
+            life.release();
+        }
+
+        // 10. Flush perf ring, then finally drop the park handoff guard.
+        let _ = ba_core::perf_ring::global().flush(ba_core::perf_ring::FlushTrigger::Shutdown);
+        drop(handoff);
+
+        if let Some((cache, size)) = &self.shader_cache
+            && let Err(error) = trim_shader_cache(cache, *size)
+        {
+            eprintln!("shader cache {}: {error}", cache.root.display());
+        }
+
+        match err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 }
 
-/// Remove the session socket/record and release the life lock (idempotent).
+/// Run the full ordered session teardown (idempotent; joins the actor first).
 pub fn daemon_unregister_session(handle: u64) -> Result<(), String> {
     let host = get_host(handle)?;
-    unregister_host(&host, true)
+    host.teardown()
 }
 
 pub fn daemon_shutdown_flag(handle: u64) -> bool {
@@ -790,10 +919,25 @@ pub fn daemon_request_shutdown(handle: u64) {
 }
 
 fn request_shutdown_inner(host: &DaemonHost) {
-    host.shared.stop_requested.store(true, Ordering::SeqCst);
+    if host.actor_finished.load(Ordering::SeqCst) {
+        host.shared.shutdown.store(true, Ordering::SeqCst);
+        return;
+    }
+    let committed = host
+        .shared
+        .upgrade_committed
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let preserve_park = *committed || host.shared.parking();
+    if !preserve_park {
+        host.shared.stop_requested.store(true, Ordering::SeqCst);
+    }
+    drop(committed);
     host.shared.shutdown.store(true, Ordering::SeqCst);
-    host.shared.queue.cancel_running();
-    ba_commands::handlers::jobs::stop_all();
+    if !preserve_park {
+        host.shared.queue.cancel_running();
+        ba_commands::handlers::jobs::stop_all();
+    }
     let _ = host.tx.send(ActorMsg::Wake);
 }
 
@@ -852,11 +996,32 @@ pub fn daemon_producer_gen(handle: u64) -> u64 {
     let Ok(host) = get_host(handle) else {
         return 0;
     };
-    *host
-        .shared
-        .scene_revision
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+    host.shared.producer_generation.load(Ordering::Acquire)
+}
+
+pub fn daemon_conn_enter(handle: u64) {
+    if let Ok(host) = get_host(handle) {
+        host.shared.connections.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+pub fn daemon_conn_leave(handle: u64) {
+    if let Ok(host) = get_host(handle) {
+        let _ = host
+            .shared
+            .connections
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                Some(n.saturating_sub(1))
+            });
+    }
+}
+
+pub fn daemon_life_lock_ok(handle: u64) -> bool {
+    let Ok(host) = get_host(handle) else {
+        return false;
+    };
+    let state = host.life_state.lock().unwrap_or_else(|e| e.into_inner());
+    state.life.as_ref().is_some_and(|life| life.still_at_path())
 }
 
 fn decode_bku1_request(op: u8, id: u32, body: &[u8]) -> Result<ba_ui_rpc::binary::Request, String> {
@@ -866,7 +1031,12 @@ fn decode_bku1_request(op: u8, id: u32, body: &[u8]) -> Result<ba_ui_rpc::binary
     header[8..12].copy_from_slice(&len.to_le_bytes());
     let mut input = header.as_slice().chain(body);
     ba_ui_rpc::binary::Request::read(&mut input, ba_protocol::watch::HEADER)
-        .map_err(|e| format!("invalid BKU1 request (op=0x{op:02x}): {e}"))
+        .map_err(|e| e.to_string())
+}
+
+/// Validate a `BKU1` request envelope/body without dispatching it.
+pub fn daemon_bku1_validate(op: u8, id: u32, body: &[u8]) -> Result<(), String> {
+    decode_bku1_request(op, id, body).map(|_| ())
 }
 
 /// Dispatch an already-authenticated unary `BKU1` request and return the raw
@@ -912,12 +1082,13 @@ pub fn daemon_bku1_stream_fd(
         let shared = Arc::clone(&host.shared);
         let tx = host.tx.clone();
         let opts = Arc::clone(&host.opts);
+        let conn_guard = ConnGuard::enter(&shared);
         thread::Builder::new()
             .name("ba-bku1-stream".into())
             .spawn(move || {
+                let _conn_guard = conn_guard;
                 // SAFETY: caller transferred ownership of valid open socket `fd` on Ok(()).
                 let stream = unsafe { transport::Stream::from_raw_fd(fd) };
-                shared.connections.fetch_add(1, Ordering::SeqCst);
                 let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
                 let tracked = stream.try_clone().ok().map(Arc::new);
                 let conn_id = tracked.as_ref().map(|s| {
@@ -937,7 +1108,6 @@ pub fn daemon_bku1_stream_fd(
                         .unwrap_or_else(|e| e.into_inner())
                         .remove(&cid);
                 }
-                shared.connections.fetch_sub(1, Ordering::SeqCst);
             })
             .map(|_| ())
             .map_err(|e| format!("failed to spawn BKU1 stream thread: {e}"))
@@ -962,15 +1132,15 @@ pub fn daemon_serve_bku2_fd(handle: u64, fd: i32) -> Result<(), String> {
         let shared = Arc::clone(&host.shared);
         let tx = host.tx.clone();
         let opts = Arc::clone(&host.opts);
+        let conn_guard = ConnGuard::enter(&shared);
         thread::Builder::new()
             .name("ba-bku2-conn".into())
             .spawn(move || {
+                let _conn_guard = conn_guard;
                 // SAFETY: caller transferred ownership of valid open socket `fd` on Ok(()).
                 let writer = unsafe { transport::Stream::from_raw_fd(fd) };
-                shared.connections.fetch_add(1, Ordering::SeqCst);
                 let _ = writer.set_write_timeout(Some(Duration::from_secs(30)));
                 let Ok(reader) = writer.try_clone().map(Arc::new) else {
-                    shared.connections.fetch_sub(1, Ordering::SeqCst);
                     return;
                 };
                 let conn_id = shared.next_conn.fetch_add(1, Ordering::SeqCst);
@@ -985,7 +1155,6 @@ pub fn daemon_serve_bku2_fd(handle: u64, fd: i32) -> Result<(), String> {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .remove(&conn_id);
-                shared.connections.fetch_sub(1, Ordering::SeqCst);
             })
             .map(|_| ())
             .map_err(|e| format!("failed to spawn BKU2 connection thread: {e}"))
@@ -1011,12 +1180,14 @@ pub fn daemon_serve_legacy_fd(handle: u64, fd: i32, preface: &[u8]) -> Result<()
         let tx = host.tx.clone();
         let opts = Arc::clone(&host.opts);
         let preface = preface.to_vec();
+        let conn_guard = ConnGuard::enter(&shared);
         thread::Builder::new()
             .name("ba-legacy-conn".into())
             .spawn(move || {
+                let _conn_guard = conn_guard;
                 // SAFETY: caller transferred ownership of valid open socket `fd` on Ok(()).
                 let stream = unsafe { transport::Stream::from_raw_fd(fd) };
-                server::connection_loop_with_preface(stream, shared, tx, opts, Some(preface));
+                server::connection_loop_with_preface(stream, shared, tx, opts, Some(preface), true);
             })
             .map(|_| ())
             .map_err(|e| format!("failed to spawn legacy connection thread: {e}"))
@@ -1148,41 +1319,7 @@ pub fn daemon_free(handle: u64) {
     else {
         return;
     };
-    request_shutdown_inner(&host);
-    server::shutdown_streams(&host.shared);
-
-    host.diag_stop.store(true, Ordering::Relaxed);
-    let diag_handle = host
-        .diag_handle
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take();
-    if let Some(h) = diag_handle {
-        let _ = h.join();
-    }
-
-    let actor_handle = host
-        .actor_handle
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take();
-    let actor_outcome = actor_handle.map(|h| h.join());
-    let clean_exit = matches!(&actor_outcome, Some(Ok(Ok(_))) | None);
-
-    let final_rss = ba_supervisor::residency::memory::rss().unwrap_or(0);
-    let final_peak = host.peak_rss.load(Ordering::Relaxed).max(final_rss);
-    let pid = host.diag_pid.load(Ordering::Relaxed) as u32;
-    write_daemon_diag(&host.diag_path, pid, final_rss, final_peak, clean_exit);
-
-    if let Err(e) = unregister_host(&host, clean_exit) {
+    if let Err(e) = host.teardown() {
         eprintln!("ba-daemon: cleanup error: {e}");
     }
-    if let Some((cache, size)) = &host.shader_cache
-        && let Err(error) = trim_shader_cache(cache, *size)
-    {
-        eprintln!("shader cache {}: {error}", cache.root.display());
-    }
-    let _ = ba_core::perf_ring::global().flush(ba_core::perf_ring::FlushTrigger::Shutdown);
-    // Drop any park handoff lock only after socket, record, and life lock are gone.
-    drop(actor_outcome);
 }

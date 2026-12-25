@@ -219,6 +219,7 @@ test "opts_to_bsl encodes defaults without unset optionals and includes all set 
     assert (bsl_find_first(def_items, "park_on_idle") ?? "") == "0"
     assert (bsl_find_first(def_items, "no_default_extensions") ?? "") == "0"
     assert bsl_find_first(def_items, "token").is_none()
+    assert bsl_find_first(def_items, "has_token").is_none()
     assert bsl_find_first(def_items, "gpu").is_none()
     assert bsl_find_first(def_items, "gpu_reason").is_none()
     assert bsl_find_first(def_items, "idle_shutdown_secs").is_none()
@@ -246,6 +247,7 @@ test "opts_to_bsl encodes defaults without unset optionals and includes all set 
     assert (bsl_find_first(items, "socket") ?? "") == "/tmp/s.sock"
     assert (bsl_find_first(items, "session") ?? "") == "s1"
     assert (bsl_find_first(items, "token") ?? "") == "t1"
+    assert (bsl_find_first(items, "has_token") ?? "") == "1"
     assert (bsl_find_first(items, "gpu") ?? "") == "0"
     assert (bsl_find_first(items, "gpu_reason") ?? "") == "--no-gpu"
     assert (bsl_find_first(items, "idle_shutdown_secs") ?? "") == "0"
@@ -259,6 +261,37 @@ test "opts_to_bsl encodes defaults without unset optionals and includes all set 
     assert disabled.len() == 2
     assert disabled[0] == "ext.one"
     assert disabled[1] == "ext.two"
+}
+
+test "parse_args and opts_to_bsl distinguish explicit empty --token from BAKU_TOKEN empty and unset" {
+    let .Ok { opts: o_unset, .. } = parse_args(Vec.new<str>(), EnvInput.empty()) else { assert false; return }
+    assert !o_unset.has_token
+    let i_unset = ba_bridge.decode_bsl(opts_to_bsl(o_unset))
+    assert bsl_find_first(i_unset, "token").is_none()
+    assert bsl_find_first(i_unset, "has_token").is_none()
+
+    let env_empty = EnvInput { baku_token: .Some(""), ..EnvInput.empty() }
+    let .Ok { opts: o_env_empty, .. } = parse_args(Vec.new<str>(), env_empty) else { assert false; return }
+    assert !o_env_empty.has_token
+    let i_env_empty = ba_bridge.decode_bsl(opts_to_bsl(o_env_empty))
+    assert bsl_find_first(i_env_empty, "token").is_none()
+    assert bsl_find_first(i_env_empty, "has_token").is_none()
+
+    let .Ok { opts: o_cli_empty, .. } = parse_args(["--token", ""], EnvInput.empty()) else { assert false; return }
+    assert o_cli_empty.has_token
+    assert o_cli_empty.token == ""
+    let i_cli_empty = ba_bridge.decode_bsl(opts_to_bsl(o_cli_empty))
+    assert bsl_find_first(i_cli_empty, "token").is_some()
+    assert (bsl_find_first(i_cli_empty, "token") ?? "missing") == ""
+    assert (bsl_find_first(i_cli_empty, "has_token") ?? "") == "1"
+
+    let env_set = EnvInput { baku_token: .Some("secret"), ..EnvInput.empty() }
+    let .Ok { opts: o_override, .. } = parse_args(["--token", ""], env_set) else { assert false; return }
+    assert o_override.has_token
+    assert o_override.token == ""
+    let i_override = ba_bridge.decode_bsl(opts_to_bsl(o_override))
+    assert (bsl_find_first(i_override, "token") ?? "missing") == ""
+    assert (bsl_find_first(i_override, "has_token") ?? "") == "1"
 }
 
 test "usage_text includes version and options" {

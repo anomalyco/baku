@@ -181,6 +181,9 @@ impl Actor {
 
     fn publish_status(&mut self, shared: &Shared) {
         let generation = self.state.producer_generation();
+        shared
+            .producer_generation
+            .store(generation, Ordering::Release);
         let cached = self
             .cached_entities
             .and_then(|(g, count)| (g == generation).then_some(count));
@@ -604,6 +607,9 @@ fn handle_msg(actor: &mut Actor, shared: &Shared, msg: ActorMsg) {
                     )),
                 })
             };
+            shared
+                .producer_generation
+                .store(actor.state.producer_generation(), Ordering::Release);
             let _ = reply.send(res);
             if is_render {
                 handlers::session::work_finished();
@@ -616,6 +622,9 @@ fn handle_msg(actor: &mut Actor, shared: &Shared, msg: ActorMsg) {
                 &mut actor.state,
                 op,
             );
+            shared
+                .producer_generation
+                .store(actor.state.producer_generation(), Ordering::Release);
             let _ = reply.send(res);
             handlers::session::work_finished();
         }

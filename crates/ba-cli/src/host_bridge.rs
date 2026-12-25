@@ -17,8 +17,16 @@ use crate::{
 use crate::{cloud, worker};
 use ba_protocol::Request;
 use serde_json::{Map, Value, json};
+use std::collections::HashMap;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
+
+static COERCED_PROGRAM_RUNS: LazyLock<Mutex<HashMap<u64, Value>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static NEXT_COERCED_ID: AtomicU64 = AtomicU64::new(1);
 
 pub const REG_HELP: u32 = 0;
 pub const REG_COMMANDS: u32 = 1;
@@ -62,7 +70,10 @@ pub fn parse_globals(kv: &[(String, String)]) -> Result<Globals, String> {
         match k.as_str() {
             "session" if !v.is_empty() => g.session = Some(v.clone()),
             "socket" if !v.is_empty() => g.socket = Some(PathBuf::from(v)),
-            "token" if !v.is_empty() => g.token = Some(v.clone()),
+            "token" => g.token = Some(v.clone()),
+            "has_token" if parse_bool(v) && g.token.is_none() => {
+                g.token = Some(String::new());
+            }
             "runtime_dir" if !v.is_empty() => g.runtime_dir = Some(PathBuf::from(v)),
             "request_key" if !v.is_empty() => g.request_key = Some(v.clone()),
             "idle_shutdown_secs" | "idle_shutdown" if !v.trim().is_empty() => {
@@ -275,6 +286,7 @@ pub fn cli_program_run_rpc(globals: &Globals, req_kv: &[(String, String)]) -> i3
     let mut has_denoise = false;
     let mut has_include_qa = false;
     let mut elapsed_before_ns: Option<u64> = None;
+    let mut coerced_handle: Option<u64> = None;
 
     let fail_parse = |msg: String| -> i32 {
         let err = CliError::validation(msg);
@@ -384,12 +396,22 @@ pub fn cli_program_run_rpc(globals: &Globals, req_kv: &[(String, String)]) -> i3
             "needs_gpu" => needs_gpu = parse_bool(v),
             "has_plugin" => explicit_plugin = Some(parse_bool(v)),
             "_elapsed_before_ns" => elapsed_before_ns = v.trim().parse::<u64>().ok(),
+            "coerced_handle" if !v.trim().is_empty() => {
+                coerced_handle = v.trim().parse::<u64>().ok();
+            }
             "display_name" => opts.script = v.clone(),
             // Accepted metadata keys not forwarded as unknown `program.run` params.
             "start_ns" | "direct" | "engine" | "camera" | "reset" | "keep_cube" | "timeout_ms" => {}
             _ => {}
         }
     }
+
+    let coerced_value = coerced_handle.and_then(|h| {
+        COERCED_PROGRAM_RUNS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&h)
+    });
 
     if let Some(msg) = compile_error {
         let mut err = CliError::new("BLOOD_COMPILE_ERROR", msg);
@@ -398,6 +420,46 @@ pub fn cli_program_run_rpc(globals: &Globals, req_kv: &[(String, String)]) -> i3
         }
         out::print_error(&err, globals.pretty);
         return err.exit;
+    }
+
+    if let Some(h) = coerced_handle {
+        let Some(Value::Object(map)) = coerced_value else {
+            return fail_parse(format!("unknown or already-consumed coerced_handle {h}"));
+        };
+        let proc_cwd = match std::env::current_dir() {
+            Ok(d) => d,
+            Err(e) => {
+                let err = CliError::internal(e.to_string());
+                out::print_error(&err, globals.pretty);
+                return err.exit;
+            }
+        };
+        let cwd = match cwd_override {
+            Some(p) if p.is_absolute() => p,
+            Some(p) => proc_cwd.join(p),
+            None => proc_cwd,
+        };
+        let map_has_plugin = map
+            .get("plugin")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty());
+        let has_plugin = explicit_plugin.unwrap_or(map_has_plugin);
+        let plugin_val = if !plugin.is_empty() {
+            json!(plugin)
+        } else if let Some(p) = map.get("plugin").filter(|v| v.as_str().is_some_and(|s| !s.is_empty())) {
+            p.clone()
+        } else {
+            return fail_parse("program.run requires non-empty 'plugin'".into());
+        };
+        return run_cmd::exec_program_run_with_plugin(
+            globals,
+            &cwd,
+            &map,
+            plugin_val,
+            has_plugin,
+            compile_ms,
+            cache_hit,
+        );
     }
 
     if plugin.is_empty() {
@@ -594,6 +656,230 @@ pub fn cli_cloud_selected(args: &[String]) -> bool {
         let _ = args;
         false
     }
+}
+
+/// Result of probing a daemon for direct `libba_ffi` Blood plugin support (`BKU1` op `0x1b`).
+pub enum DirectHostProbe {
+    /// Daemon supports direct plugins with the returned 64-bit ABI tag (return `1`).
+    Direct(u64),
+    /// Daemon does not support direct plugins; fall back to legacy hotload (return `0`).
+    Legacy,
+    /// Daemon is not running / unreachable (return `2`).
+    Unavailable,
+    /// Daemon rejected authentication with `AUTH_ERROR` or `PERMISSION_DENIED` (return `-1`).
+    AuthError(String),
+}
+
+/// Probe the target daemon via `BKU1` op `0x1b` without printing errors.
+pub fn cli_probe_direct_host(globals: &Globals) -> DirectHostProbe {
+    let start = if globals.no_start {
+        session::Start::Disabled
+    } else {
+        session::Start::Auto
+    };
+    let Ok(resolved) = session::resolve_for_call(globals, start) else {
+        return DirectHostProbe::Unavailable;
+    };
+    let Ok(mut stream) = ba_protocol::transport::connect(&resolved.socket_path) else {
+        return DirectHostProbe::Unavailable;
+    };
+    let timeout = Some(Duration::from_secs(5));
+    let _ = stream.set_read_timeout(timeout);
+    let _ = stream.set_write_timeout(timeout);
+
+    let (flags, body_len) = match &resolved.token {
+        Some(tok) => match u32::try_from(tok.len()).ok().and_then(|n| n.checked_add(4)) {
+            Some(total) => (1u8, total),
+            None => return DirectHostProbe::Unavailable,
+        },
+        None => (0u8, 0u32),
+    };
+    let mut frame = Vec::with_capacity(16 + body_len as usize);
+    frame.extend_from_slice(b"BKU1");
+    frame.extend_from_slice(&[0x1b, flags, 0, 0]);
+    frame.extend_from_slice(&1u32.to_le_bytes());
+    frame.extend_from_slice(&body_len.to_le_bytes());
+    if let Some(tok) = &resolved.token {
+        frame.extend_from_slice(&(tok.len() as u32).to_le_bytes());
+        frame.extend_from_slice(tok.as_bytes());
+    }
+    if stream.write_all(&frame).is_err() || stream.flush().is_err() {
+        return DirectHostProbe::Unavailable;
+    }
+
+    loop {
+        let mut hdr = [0u8; 12];
+        if stream.read_exact(&mut hdr).is_err() {
+            return DirectHostProbe::Unavailable;
+        }
+        let op = hdr[0];
+        let len = u32::from_le_bytes(hdr[8..12].try_into().unwrap()) as usize;
+        if len > ba_protocol::watch::HEADER {
+            return DirectHostProbe::Legacy;
+        }
+        let mut body = vec![0u8; len];
+        if len > 0 && stream.read_exact(&mut body).is_err() {
+            return DirectHostProbe::Unavailable;
+        }
+        if op == 0x81 {
+            continue;
+        }
+        if op == 0x9b && body.len() == 20 {
+            let resp_flags = u32::from_le_bytes(body[0..4].try_into().unwrap());
+            let abi_tag = u64::from_le_bytes(body[12..20].try_into().unwrap());
+            return if (resp_flags & 1) != 0 {
+                DirectHostProbe::Direct(abi_tag)
+            } else {
+                DirectHostProbe::Legacy
+            };
+        }
+        if op == 0x80 && body.len() >= 4 {
+            let code_len = u32::from_le_bytes(body[0..4].try_into().unwrap()) as usize;
+            if let Some(end) = 4usize.checked_add(code_len)
+                && end <= body.len()
+                && let Ok(code) = std::str::from_utf8(&body[4..end])
+                && matches!(code, "AUTH_ERROR" | "PERMISSION_DENIED")
+            {
+                return DirectHostProbe::AuthError(code.to_owned());
+            }
+        }
+        return DirectHostProbe::Legacy;
+    }
+}
+
+/// Outcome of compiling a Blood script via the legacy `BaHostApi` hotload compiler.
+pub enum LegacyCompileOutcome {
+    Ok {
+        plugin_path: String,
+        artifact_hash: String,
+        compile_ms: String,
+        cache_hit: bool,
+    },
+    CompileError(String),
+    ToolchainError {
+        message: String,
+        fix_hint: String,
+    },
+    OtherError(String),
+}
+
+pub fn cli_compile_legacy_blood(
+    runtime_root: &Path,
+    source: &str,
+    display_name: &str,
+    modules: &[(String, String)],
+) -> LegacyCompileOutcome {
+    match blood_compile::compile_or_cached_with_modules(
+        runtime_root,
+        source,
+        display_name,
+        modules,
+    ) {
+        Ok(c) => LegacyCompileOutcome::Ok {
+            plugin_path: c.plugin_path.to_string_lossy().into_owned(),
+            artifact_hash: c.artifact_hash,
+            compile_ms: format!("{:.2}", c.compile_ms),
+            cache_hit: c.cache_hit,
+        },
+        Err(err) => {
+            if let Some(ce) = err.downcast_ref::<blood_compile::BloodCompileError>() {
+                LegacyCompileOutcome::CompileError(ce.diagnostics.clone())
+            } else if let Some(te) = err.downcast_ref::<blood_compile::BloodToolchainError>() {
+                LegacyCompileOutcome::ToolchainError {
+                    message: te.message.clone(),
+                    fix_hint: te.fix_hint.clone(),
+                }
+            } else {
+                LegacyCompileOutcome::OtherError(format!("{err:#}"))
+            }
+        }
+    }
+}
+
+/// Outcome of coercing `ba program.run` tokens through `ba-spec` + `params::coerce_params`.
+pub enum CoerceProgramRunOutcome {
+    /// Coerced and stored under `handle`; returns BSL1 k/v items (return `0`).
+    Ok(Vec<String>),
+    /// `--help` / `-h` was printed (return `-100`).
+    HelpPrinted,
+    /// Error was already printed to stderr with this exit code (`> 0`).
+    ErrorPrinted(i32),
+}
+
+pub fn cli_coerce_program_run(globals: &Globals, tokens: &[String]) -> CoerceProgramRunOutcome {
+    if tokens.iter().any(|t| t == "--help" || t == "-h") {
+        let _ = registry_cmds::describe(globals, &["program.run".to_string()]);
+        return CoerceProgramRunOutcome::HelpPrinted;
+    }
+    let Some(spec) = ba_spec::SpecRegistry::find_command("program.run") else {
+        let err = registry_cmds::unknown_command("program.run");
+        out::print_error(&err, globals.pretty);
+        return CoerceProgramRunOutcome::ErrorPrinted(err.exit.max(1));
+    };
+    let mut coerced = match params::coerce_params(&spec, tokens) {
+        Ok(v) => v,
+        Err(err) => {
+            out::print_error(&err, globals.pretty);
+            return CoerceProgramRunOutcome::ErrorPrinted(err.exit.max(1));
+        }
+    };
+    ba_spec::coerce_params(&mut coerced, &spec.params_schema);
+
+    let Some(map) = coerced.as_object() else {
+        let err = CliError::validation("program.run parameters must be a JSON object");
+        out::print_error(&err, globals.pretty);
+        return CoerceProgramRunOutcome::ErrorPrinted(err.exit.max(1));
+    };
+    let plugin = map.get("plugin").and_then(Value::as_str).unwrap_or("");
+    let code = map.get("code").and_then(Value::as_str).unwrap_or("");
+    let path = map.get("path").and_then(Value::as_str).unwrap_or("");
+    let has_plugin = !plugin.is_empty();
+    let has_code = !code.is_empty();
+    let has_path = !path.is_empty();
+    if has_plugin && (has_code || has_path) {
+        let err = CliError::validation("program.run accepts either plugin or code/path, not both");
+        out::print_error(&err, globals.pretty);
+        return CoerceProgramRunOutcome::ErrorPrinted(err.exit.max(1));
+    }
+    if has_code && has_path {
+        let err = CliError::validation("program.run accepts either code or path, not both");
+        out::print_error(&err, globals.pretty);
+        return CoerceProgramRunOutcome::ErrorPrinted(err.exit.max(1));
+    }
+    if !has_plugin && !has_code && !has_path {
+        let err = CliError::validation("program.run requires one of code, path or plugin");
+        out::print_error(&err, globals.pretty);
+        return CoerceProgramRunOutcome::ErrorPrinted(err.exit.max(1));
+    }
+    let root = map.get("root").and_then(Value::as_str).unwrap_or("");
+    let cwd = map.get("cwd").and_then(Value::as_str).unwrap_or("");
+
+    let handle = NEXT_COERCED_ID.fetch_add(1, Ordering::Relaxed);
+    let items = vec![
+        "handle".to_owned(),
+        handle.to_string(),
+        "has_code".to_owned(),
+        if has_code { "1" } else { "0" }.to_owned(),
+        "code".to_owned(),
+        code.to_owned(),
+        "has_path".to_owned(),
+        if has_path { "1" } else { "0" }.to_owned(),
+        "path".to_owned(),
+        path.to_owned(),
+        "has_plugin".to_owned(),
+        if has_plugin { "1" } else { "0" }.to_owned(),
+        "plugin".to_owned(),
+        plugin.to_owned(),
+        "root".to_owned(),
+        root.to_owned(),
+        "cwd".to_owned(),
+        cwd.to_owned(),
+    ];
+    COERCED_PROGRAM_RUNS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(handle, coerced);
+    CoerceProgramRunOutcome::Ok(items)
 }
 
 pub fn run_argv() -> i32 {

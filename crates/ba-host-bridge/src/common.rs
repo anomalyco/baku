@@ -552,3 +552,50 @@ pub unsafe extern "C" fn ba_bridge_os_arch() -> i32 {
         }
     })
 }
+
+/// Compute the cached non-zero 64-bit ABI tag for direct `libba_ffi`-linked Blood plugins.
+pub fn direct_abi_tag() -> u64 {
+    static TAG: OnceLock<u64> = OnceLock::new();
+    *TAG.get_or_init(|| {
+        let mut h = blake3::Hasher::new();
+        h.update(b"baku-direct-abi/v1\0");
+        h.update(&ba_ffi::BA_HOST_API.abi_version.to_le_bytes());
+        h.update(&ba_ffi::BA_HOST_API.struct_size.to_le_bytes());
+        h.update(env!("BA_BUILD_VERSION").as_bytes());
+        h.update(b"\0");
+        h.update(env!("BA_BUILD_COMMIT").as_bytes());
+        h.update(b"\0");
+        h.update(include_bytes!("../../ba-ffi/include/baku.h"));
+        let digest = h.finalize();
+        let raw = u64::from_le_bytes(digest.as_bytes()[0..8].try_into().unwrap());
+        if raw == 0 { 1 } else { raw }
+    })
+}
+
+/// Return the 64-bit ABI tag for direct `libba_ffi`-linked Blood plugins.
+///
+/// # Safety
+/// Safe to call from any thread via the C ABI.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_bridge_direct_abi_tag() -> u64 {
+    guard_u64(direct_abi_tag)
+}
+
+/// Write 20 packed LE bytes (`flags=1: u32, abi_version: u32, struct_size: u32, abi_tag: u64`)
+/// to TLS out.
+///
+/// # Safety
+/// Safe to call from any thread via the C ABI.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_bridge_direct_abi_info() -> i32 {
+    guard_i32(|| {
+        clear_tls();
+        let mut buf = [0u8; 20];
+        buf[0..4].copy_from_slice(&1u32.to_le_bytes());
+        buf[4..8].copy_from_slice(&ba_ffi::BA_HOST_API.abi_version.to_le_bytes());
+        buf[8..12].copy_from_slice(&ba_ffi::BA_HOST_API.struct_size.to_le_bytes());
+        buf[12..20].copy_from_slice(&direct_abi_tag().to_le_bytes());
+        set_out(buf);
+        0
+    })
+}

@@ -208,16 +208,17 @@ pub fn exec_command(g: Globals, cmd: str, args: Vec<str>) -> i32 needs { ba_brid
 }
 
 /// Normalize flag spellings for `ba bake`, `ba bake.cycles` and `ba bake.snow`
-/// before typed coercion, matching `crates/ba-cli/src/args.rs::normalize_bake_tokens`.
+/// before forwarding tokens via packed BSL1 to `Bridge.cli_run_command`.
 ///
 /// Kebab-case flags become canonical snake_case parameter names. When
 /// `cycles_aliases` is true, `--no-pass-direct`, `--no-pass-indirect` and
 /// `--no-pass-color` (without inline `=`) become `--pass_*=false`,
 /// `--selected-to-active` becomes `--use_selected_to_active`, and `--sources`
-/// or `--high` becomes `--source_objects`. Comma-separated values for
-/// `--source_objects`, `--material_slots` and `--pass_filter` are formatted as
-/// bracketed arrays expected by the existing `params::coerce_params` parser
-/// unless they already start with `[` after leading whitespace.
+/// or `--high` becomes `--source_objects`. Flag values (including raw
+/// comma-separated `source_objects`, `material_slots` and `pass_filter`
+/// values) and everything from `--` onward are passed through unchanged;
+/// `crates/ba-cli/src/host_bridge.rs::run_command` performs final coercion via
+/// `args::normalize_bake_tokens`.
 pub fn normalize_bake_tokens(tokens: Vec<str>, cycles_aliases: bool) -> Vec<str> {
     let normalized = Vec.with_capacity<str>(tokens.len())
     let index: u64 = 0
@@ -273,28 +274,6 @@ pub fn normalize_bake_tokens(tokens: Vec<str>, cycles_aliases: bool) -> Vec<str>
             }
         }
 
-        if name == "source_objects" || name == "material_slots" || name == "pass_filter" {
-            let has_raw = false
-            let raw = ""
-            if has_inline {
-                has_raw = true
-                raw = inline_val.clone()
-            } else if index + 1 < tokens.len() && !tokens[index + 1].starts_with("--") {
-                has_raw = true
-                raw = tokens[index + 1].clone()
-            }
-            if has_raw && !raw.trim().starts_with("[") {
-                let encoded = csv_array_value(name, raw)
-                normalized.push("--$name=$encoded")
-                if has_inline {
-                    index = index + 1
-                } else {
-                    index = index + 2
-                }
-                continue
-            }
-        }
-
         if has_inline {
             normalized.push("--$name=$inline_val")
         } else {
@@ -314,122 +293,4 @@ priv fn find_eq(s: str) -> Option<u64> {
         i = i + 1
     }
     .None
-}
-
-priv fn parse_rust_i64(s: str) -> Option<i64> {
-    if s.is_empty() {
-        return .None
-    }
-    let body = s.clone()
-    if s.byte(0) == 43 {
-        if s.len() < 2 {
-            return .None
-        }
-        let b1 = s.byte(1)
-        if b1 < 48 || b1 > 57 {
-            return .None
-        }
-        body = s[1..s.len()].clone()
-    }
-    try {
-        let n = std.num.parse_i64(body)?
-        Option.Some(n)
-    } catch {
-        std.Malformed { .. } | std.Overflow { .. } => Option.None
-    }
-}
-
-priv fn csv_array_value(name: str, raw: str) -> str {
-    let split = raw.split(",")
-    let parts = Vec.new<str>()
-    let i: u64 = 0
-    while i < split.len() {
-        let trimmed = split[i].trim()
-        if !trimmed.is_empty() {
-            parts.push(move trimmed)
-        }
-        i = i + 1
-    }
-
-    if name == "material_slots" {
-        let nums = Vec.with_capacity<i64>(parts.len())
-        let all_int = true
-        let j: u64 = 0
-        while j < parts.len() {
-            let parsed = parse_rust_i64(parts[j])
-            if parsed is .Some(n) {
-                nums.push(n)
-            } else {
-                all_int = false
-                break
-            }
-            j = j + 1
-        }
-        if all_int {
-            let b = std.bytes.Bytes.new()
-            b.push_byte(91)
-            let k: u64 = 0
-            while k < nums.len() {
-                if k > 0 {
-                    b.push_byte(44)
-                }
-                b.push_i64(nums[k])
-                k = k + 1
-            }
-            b.push_byte(93)
-            return try { b.to_str()? } catch { std.Malformed { .. } => "[]" }
-        }
-    }
-
-    let b = std.bytes.Bytes.new()
-    b.push_byte(91)
-    let k: u64 = 0
-    while k < parts.len() {
-        if k > 0 {
-            b.push_byte(44)
-        }
-        push_quoted_str(mut b, parts[k])
-        k = k + 1
-    }
-    b.push_byte(93)
-    try { b.to_str()? } catch { std.Malformed { .. } => "[]" }
-}
-
-priv fn hex_digit(nibble: u8) -> u8 {
-    if nibble < 10 {
-        48 + nibble
-    } else {
-        87 + nibble
-    }
-}
-
-priv fn push_quoted_str(mut b: std.bytes.Bytes, s: str) {
-    b.push_byte(34)
-    let i: u64 = 0
-    while i < s.len() {
-        let ch = s.byte(i)
-        if ch == 34 {
-            b.push_str("\\\"")
-        } else if ch == 92 {
-            b.push_str("\\\\")
-        } else if ch == 8 {
-            b.push_str("\\b")
-        } else if ch == 12 {
-            b.push_str("\\f")
-        } else if ch == 10 {
-            b.push_str("\\n")
-        } else if ch == 13 {
-            b.push_str("\\r")
-        } else if ch == 9 {
-            b.push_str("\\t")
-        } else if ch < 32 {
-            b.push_str("\\u00")
-            b.push_byte(hex_digit(ch >> 4))
-            b.push_byte(hex_digit(ch & 15))
-        } else {
-            b.push_byte(ch)
-        }
-        i = i + 1
-    }
-    b.push_byte(34)
 }

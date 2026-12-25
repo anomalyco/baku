@@ -27,7 +27,7 @@ RUST_DAEMON="${RUST_DAEMON:-$ROOT/target/release/ba-daemon}"
 BLOOD_BA="${BLOOD_BA:-$ROOT/dist/blood-host/bin/ba}"
 BLOOD_DAEMON="${BLOOD_DAEMON:-$ROOT/dist/blood-host/bin/ba-daemon}"
 BLOOD_LIB="${BLOOD_LIB:-$ROOT/dist/blood-host/lib/libba_ffi.$LIB_EXT}"
-BASE_COMMIT="${BASE_COMMIT:-23c08bed}"
+BASE_COMMIT="${BASE_COMMIT:-13eff2ad}"
 WARM_COMPILE_MAX_MS="${WARM_COMPILE_MAX_MS:-0.5}"
 KEEP_TMP="${KEEP_TMP:-0}"
 
@@ -414,6 +414,7 @@ done
 
 for sym in \
     ba_scene_new \
+    ba_scene_set_render_engine \
     ba_host_arg_count \
     ba_bridge_version \
     ba_bridge_daemon_new \
@@ -1357,6 +1358,26 @@ if [ "$B_READY" -eq 1 ] && [ "$R_READY" -eq 1 ]; then
             fail "cross: Blood ba -> Rust ba-daemon ($c)" "exit=$rc"
         fi
     done
+
+    # Share RT_R so Blood ba's compiled legacy fallback plugin sits inside Rust ba-daemon's trusted blood-cache/.
+    mkdir -p "$WORK/sc/cross-b2r"
+    cat > "$WORK/sc/cross-b2r/main.blood" <<'EOF'
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    let _ = s.box("CrossBloodToRust", 0.5, 0.5, 0.5)?
+}
+EOF
+    rc=0
+    BAKU_RUNTIME_DIR="$RT_R" "$BLOOD_BA" --runtime-dir "$RT_R" --socket "$R_SOCK" --session "$SESS" --token "$TOK" --no-start \
+        run "$WORK/sc/cross-b2r/main.blood" >"$WORK/xr-out/b2r_run.out" 2>"$WORK/xr-out/b2r_run.err" || rc=$?
+    CROSS_B2R_PLUGIN=$(extract_str_field "$WORK/xr-out/b2r_run.out" "plugin")
+    run_r scene.inspect >"$WORK/xr-out/b2r_insp.out" 2>/dev/null || true
+    if [ "$rc" -eq 0 ] && grep -Fq "CrossBloodToRust" "$WORK/xr-out/b2r_insp.out" \
+        && [ -n "$CROSS_B2R_PLUGIN" ] && has_exported_sym "$CROSS_B2R_PLUGIN" "ba_blood_entry" \
+        && ! has_exported_sym "$CROSS_B2R_PLUGIN" "ba_blood_entry_direct"; then
+        pass "cross: Blood ba -> Rust ba-daemon (ba run legacy ba_blood_entry fallback)"
+    else
+        fail "cross: Blood ba -> Rust ba-daemon (ba run legacy fallback)" "exit=$rc plugin=$CROSS_B2R_PLUGIN err=$(head -n 3 "$WORK/xr-out/b2r_run.err" | tr '\n' ' ')"
+    fi
 else
     fail "skipping section 8 because a daemon failed to start"
 fi

@@ -56,7 +56,7 @@ pub unsafe extern "C" fn ba_bridge_daemon_boot_stage(stage: u32) {
     guard_unit(|| dh::boot_stage(stage))
 }
 
-/// Write any legacy `BLENDER_AGENT_*` rename warning to TLS out (empty if none).
+/// Write any legacy renamed environment variable warning to TLS out (empty if none).
 /// Returns `0` on success.
 ///
 /// # Safety
@@ -95,6 +95,7 @@ pub unsafe extern "C" fn ba_bridge_daemon_new(opts_ptr: *const u8, opts_len: usi
                 return 0;
             }
         };
+        dh::set_direct_host_info(true, crate::common::direct_abi_tag());
         match dh::daemon_new(&kv) {
             Ok(handle) => handle,
             Err(e) => {
@@ -220,6 +221,64 @@ pub unsafe extern "C" fn ba_bridge_daemon_unclaimed_expired(handle: u64) -> i32 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ba_bridge_daemon_producer_gen(handle: u64) -> u64 {
     guard_u64(|| dh::daemon_producer_gen(handle))
+}
+
+/// Increment the daemon's active connection count without touching idle activity.
+///
+/// # Safety
+/// Safe to call from any thread via the C ABI.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_bridge_daemon_conn_enter(handle: u64) {
+    guard_unit(|| dh::daemon_conn_enter(handle))
+}
+
+/// Decrement the daemon's active connection count without touching idle activity.
+///
+/// # Safety
+/// Safe to call from any thread via the C ABI.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_bridge_daemon_conn_leave(handle: u64) {
+    guard_unit(|| dh::daemon_conn_leave(handle))
+}
+
+/// Return `1` if the daemon's session life lock is still held at its path, `0` otherwise.
+///
+/// # Safety
+/// Safe to call from any thread via the C ABI.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_bridge_daemon_life_lock_ok(handle: u64) -> i32 {
+    guard_i32(|| i32::from(dh::daemon_life_lock_ok(handle)))
+}
+
+/// Validate a `BKU1` request envelope/body without dispatching it.
+/// Returns `0` on success, or `1` with the verbatim decode error in TLS err.
+///
+/// # Safety
+/// When `body_len > 0`, `body_ptr` must be non-null and readable for `body_len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_bridge_daemon_bku1_validate(
+    op: u8,
+    id: u32,
+    body_ptr: *const u8,
+    body_len: usize,
+) -> i32 {
+    guard_i32(|| {
+        clear_tls();
+        let body = match unsafe { bytes_arg(body_ptr, body_len) } {
+            Ok(b) => b,
+            Err(e) => {
+                set_err(e);
+                return 1;
+            }
+        };
+        match dh::daemon_bku1_validate(op, id, body) {
+            Ok(()) => 0,
+            Err(e) => {
+                set_err(e);
+                1
+            }
+        }
+    })
 }
 
 /// Dispatch an already-authenticated unary `BKU1` request and write the raw

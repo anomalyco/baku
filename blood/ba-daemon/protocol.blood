@@ -1,179 +1,429 @@
 namespace ba_daemon
 
-// Connection preface detection and BKU1/BKU2/legacy client dispatch for the
-// pure-Blood ba-daemon host.
+// Non-blocking connection preface detection and BKU1/BKU2/legacy dispatch
+// state machine for the pure-Blood ba-daemon host.
 //
-// Ownership contract: handle_client ALWAYS owns `fd` and either closes it via
-// Dsock.close_fd(fd) or transfers ownership to one of:
+// Ownership contract: PendingConn owns `fd` while `fd >= 0`. Every terminal
+// transition either closes `fd` via Dsock.close_fd(fd) or transfers ownership
+// to one of:
 //   - ba_bridge.Bridge.daemon_bku1_stream_fd
 //   - ba_bridge.Bridge.daemon_serve_bku2_fd
 //   - ba_bridge.Bridge.daemon_serve_legacy_fd
 // Those bridge functions take ownership of `fd` ONLY when they return 0.
 
-pub const CLIENT_IO_TIMEOUT_MS: i32 = 30000
+pub const DSOCK_POLLIN: i16 = 1
+pub const DSOCK_POLLOUT: i16 = 4
+pub const DSOCK_POLLERR: i16 = 8
 
-fn send_bku1_error_and_close(fd: i32, id: u32, msg: str) -> i32 needs { Dsock } {
-    let frame = encode_bku1_error(id, msg)
-    let _ = Dsock.write_all(fd, frame, CLIENT_IO_TIMEOUT_MS)
-    Dsock.close_fd(fd)
-    0
+// 30s per-connection idle/progress deadline (30_000_000_000 ns).
+pub const PENDING_TIMEOUT_NS: u64 = 30000000000
+const RECV_CHUNK_MAX: u64 = 65536
+
+@derive(Copy, std.Eq)
+pub enum PendingState {
+    Preface4
+    BakuVer
+    Bku1Header
+    Bku1Body
+    WriteOut
+    Done
 }
 
-fn handoff_bku2(handle: u64, fd: i32) -> i32 needs { ba_bridge.Bridge, Dsock } {
+pub struct PendingConn {
+    pub fd: i32 = -1
+    pub state: PendingState = .Preface4
+    pub buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub hdr: Bku1Header = Bku1Header {}
+    pub out_buf: Vec<u8> = []
+    pub out_off: u64 = 0
+    pub last_progress_ns: u64 = 0
+}
+
+@derive(Copy, std.Eq)
+enum ReadOutcome {
+    Complete
+    WouldBlock
+    Eof
+    Error
+}
+
+enum Bku1Decision {
+    Reply { frame: Vec<u8> }
+    Stream { payload_offset: u64 }
+}
+
+pub fn pending_new(fd: i32, now_ns: u64) -> PendingConn {
+    PendingConn {
+        fd,
+        state: .Preface4,
+        buf: std.bytes.Bytes.with_capacity(BKU1_ENVELOPE_LEN),
+        hdr: Bku1Header {},
+        out_buf: Vec.new<u8>(),
+        out_off: 0,
+        last_progress_ns: now_ns,
+    }
+}
+
+pub fn pending_fd(c: PendingConn) -> i32 {
+    c.fd
+}
+
+pub fn pending_events(c: PendingConn) -> i16 {
+    match c.state {
+        .WriteOut => DSOCK_POLLOUT
+        .Done => 0
+        _ => DSOCK_POLLIN
+    }
+}
+
+pub fn pending_expired(c: PendingConn, now_ns: u64) -> bool {
+    if now_ns <= c.last_progress_ns {
+        return false
+    }
+    now_ns - c.last_progress_ns >= PENDING_TIMEOUT_NS
+}
+
+pub fn pending_abort(mut c: PendingConn) needs { Dsock } {
+    if c.fd >= 0 {
+        Dsock.close_fd(c.fd)
+        c.fd = -1
+    }
+    c.state = .Done
+    c.buf.clear()
+    c.out_buf.clear()
+    c.out_off = 0
+}
+
+fn handoff_bku2(handle: u64, fd: i32) needs { ba_bridge.Bridge, Dsock } {
     if Dsock.set_blocking(fd, 1) != 0 {
         Dsock.close_fd(fd)
-        return -1
+        return
     }
-    let rc = ba_bridge.Bridge.daemon_serve_bku2_fd(handle, fd)
-    if rc != 0 {
+    if ba_bridge.Bridge.daemon_serve_bku2_fd(handle, fd) != 0 {
         Dsock.close_fd(fd)
-        return -1
     }
-    0
 }
 
-fn handoff_legacy(handle: u64, fd: i32, preface: [u8]) -> i32 needs { ba_bridge.Bridge, Dsock } {
+fn handoff_legacy(handle: u64, fd: i32, preface: [u8]) needs { ba_bridge.Bridge, Dsock } {
     if Dsock.set_blocking(fd, 1) != 0 {
         Dsock.close_fd(fd)
-        return -1
+        return
     }
-    let rc = ba_bridge.Bridge.daemon_serve_legacy_fd(handle, fd, preface)
-    if rc != 0 {
+    if ba_bridge.Bridge.daemon_serve_legacy_fd(handle, fd, preface) != 0 {
         Dsock.close_fd(fd)
-        return -1
     }
-    0
 }
 
-fn handle_bku1(handle: u64, fd: i32, token: str, session_id: str) -> i32 needs { ba_bridge.Bridge, Dsock } {
-    let env_buf = Vec.filled(BKU1_ENVELOPE_LEN, 0u8)
-    let n = Dsock.read_exact(fd, mut env_buf, BKU1_ENVELOPE_LEN, CLIENT_IO_TIMEOUT_MS)
-    if n != BKU1_ENVELOPE_LEN.to_i64() {
-        if n == 0 || n == -2 {
-            // Matches server.rs:binary_session where out.binary starts at Some(0).
-            let _ = send_bku1_error_and_close(fd, 0, BKU1_ERR_UNEXPECTED_EOF)
-            return -1
-        }
-        Dsock.close_fd(fd)
-        return -1
-    }
-
-    let .Ok(hdr) = try decode_bku1_header(env_buf) else {
-        return send_bku1_error_and_close(fd, 0, BKU1_ERR_INVALID_FRAME)
-    }
-
-    let body_len = hdr.body_bytes.to_u64()
-    let body = if body_len > 0 { Vec.filled(body_len, 0u8) } else { Vec.new<u8>() }
-    if body_len > 0 {
-        let bn = Dsock.read_exact(fd, mut body, body_len, CLIENT_IO_TIMEOUT_MS)
-        if bn != body_len.to_i64() {
-            if bn == 0 || bn == -2 {
-                let _ = send_bku1_error_and_close(fd, 0, BKU1_ERR_UNEXPECTED_EOF)
-                return -1
-            }
-            Dsock.close_fd(fd)
-            return -1
+/// Read into `c.buf` until `c.buf.len() == target` or recv_nb stops.
+/// Never requests more than `target - c.buf.len()` bytes so we never
+/// over-read past a BKU2 or legacy preface before handing `fd` to Rust.
+fn read_to_target(mut c: PendingConn, target: u64, now_ns: u64) -> ReadOutcome needs { Dsock } {
+    while c.buf.len() < target {
+        let rem = target - c.buf.len()
+        let want = if rem < RECV_CHUNK_MAX { rem } else { RECV_CHUNK_MAX }
+        let scratch = Vec.filled(want, 0u8)
+        let n = Dsock.recv_nb(c.fd, mut scratch)
+        if n > 0 {
+            let got = n.to_u64()
+            let take = if got <= want { got } else { want }
+            let sv = scratch.view_of()
+            c.buf.push_bytes(sv[0 .. take])
+            c.last_progress_ns = now_ns
+        } else if n == -2 {
+            return .WouldBlock
+        } else if n == 0 {
+            return .Eof
+        } else {
+            return .Error
         }
     }
+    .Complete
+}
 
-    let .Ok(prefix) = try parse_bku1_prefix(hdr.flags, body) else {
-        return send_bku1_error_and_close(fd, 0, BKU1_ERR_INVALID_FRAME)
+fn flush_out(mut c: PendingConn, now_ns: u64) -> bool needs { Dsock } {
+    while c.out_off < c.out_buf.len() {
+        let n = Dsock.send_nb(c.fd, c.out_buf, c.out_off)
+        if n > 0 {
+            c.out_off = c.out_off + n.to_u64()
+            c.last_progress_ns = now_ns
+        } else if n == -2 {
+            return true
+        } else {
+            pending_abort(mut c)
+            return false
+        }
+    }
+    pending_abort(mut c)
+    false
+}
+
+fn queue_out(mut c: PendingConn, move frame: Vec<u8>, now_ns: u64) -> bool needs { Dsock } {
+    c.buf.clear()
+    c.out_buf = move frame
+    c.out_off = 0
+    c.state = .WriteOut
+    c.last_progress_ns = now_ns
+    flush_out(mut c, now_ns)
+}
+
+/// Validate, authorize, and decide how to answer a complete BKU1 request.
+/// Check order matches crates/ba-daemon/src/server.rs:binary_session and
+/// crates/ba-ui-rpc/src/binary.rs::Request::read byte for byte:
+///   1. Envelope (already checked in Bku1Header) -> id = 0
+///   2. Route prefix (FLAG_TOKEN / FLAG_PEER)    -> id = 0
+///   3. Opcode & full body decode (BEFORE auth)  -> id = 0
+///   4. Auth check (incl. explicit empty token)  -> id = hdr.id, "AUTH_ERROR"
+///   5. Session-id mismatch                      -> id = hdr.id, "invalid input parameter"
+///   6. Dispatch (0x1b -> 0x9b; all others -> daemon_bku1_stream_fd)
+fn decide_bku1(
+    hdr: Bku1Header,
+    body: [u8],
+    has_token: bool,
+    token: str,
+    session_id: str,
+) -> Bku1Decision needs { ba_bridge.Bridge } {
+    let pre = precheck_bku1_body(hdr, body)
+    let is_host_caps = false
+    let prefix = match move pre {
+        .Reject { frame } => return .Reply { frame: move frame }
+        .HostCaps { prefix } => {
+            is_host_caps = true
+            move prefix
+        }
+        .NeedValidate { prefix } => move prefix
     }
 
-    if !check_bku1_auth(token, prefix) {
-        return send_bku1_error_and_close(fd, hdr.id, BKU1_ERR_AUTH)
+    let payload = body[prefix.payload_offset .. body.len]
+    if !is_host_caps {
+        let vrc = ba_bridge.Bridge.daemon_bku1_validate(hdr.op, hdr.id, payload)
+        if vrc != 0 {
+            let err = ba_bridge.take_err_str()
+            let msg = if err.is_empty() { BKU1_ERR_INVALID_FRAME } else { err }
+            return .Reply { frame: encode_bku1_error(0, msg) }
+        }
     }
 
-    let kind = classify_opcode(hdr.op)
-    if kind == .Unknown {
-        return send_bku1_error_and_close(fd, hdr.id, BKU1_ERR_INVALID_FRAME)
+    if !check_bku1_auth(has_token, token, prefix) {
+        return .Reply { frame: encode_bku1_error(hdr.id, BKU1_ERR_AUTH) }
     }
 
-    let body_view = body.view_of()
-    let payload = body_view[prefix.payload_offset .. body_view.len]
-
-    if !session_id.is_empty() && op_has_session(hdr.op) {
+    if !is_host_caps && !session_id.is_empty() && op_has_session(hdr.op) {
         let .Ok(req_session) = try peek_bku1_session(payload) else {
-            return send_bku1_error_and_close(fd, hdr.id, BKU1_ERR_INVALID_FRAME)
+            return .Reply { frame: encode_bku1_error(0, BKU1_ERR_INVALID_FRAME) }
         }
         if req_session != session_id {
-            return send_bku1_error_and_close(fd, hdr.id, BKU1_ERR_INVALID_INPUT)
+            return .Reply { frame: encode_bku1_error(hdr.id, BKU1_ERR_INVALID_INPUT) }
         }
     }
 
-    if kind == .Stream {
-        if Dsock.set_blocking(fd, 1) != 0 {
-            Dsock.close_fd(fd)
-            return -1
-        }
-        let rc = ba_bridge.Bridge.daemon_bku1_stream_fd(handle, fd, hdr.op, hdr.id, payload)
+    if is_host_caps {
+        let rc = ba_bridge.Bridge.direct_abi_info()
         if rc != 0 {
             let err = ba_bridge.take_err_str()
             let msg = if err.is_empty() { BKU1_ERR_SESSION_DEFAULT } else { err }
-            let _ = send_bku1_error_and_close(fd, hdr.id, msg)
-            return -1
+            return .Reply { frame: encode_bku1_error(hdr.id, msg) }
         }
-        return 0
+        let info = ba_bridge.take_out_bytes()
+        return .Reply { frame: encode_host_caps_reply(hdr.id, info) }
     }
 
-    let rc = ba_bridge.Bridge.daemon_bku1_dispatch(handle, hdr.op, hdr.id, payload)
-    if rc != 0 {
-        let err = ba_bridge.take_err_str()
-        let msg = if err.is_empty() { BKU1_ERR_SESSION_DEFAULT } else { err }
-        return send_bku1_error_and_close(fd, hdr.id, msg)
-    }
-
-    let reply = ba_bridge.take_out_bytes()
-    if reply.len() > 0 {
-        let wn = Dsock.write_all(fd, reply, CLIENT_IO_TIMEOUT_MS)
-        Dsock.close_fd(fd)
-        if wn != reply.len().to_i64() {
-            return -1
-        }
-        return 0
-    }
-    Dsock.close_fd(fd)
-    0
+    .Stream { payload_offset: prefix.payload_offset }
 }
 
-/// Detect the client connection preface and serve or hand off `fd`.
-/// Always takes ownership of `fd`.
-pub fn handle_client(handle: u64, fd: i32, token: str, session_id: str) -> i32 needs { ba_bridge.Bridge, Dsock } {
-    let first = Vec.filled(BKU1_PREFACE_LEN, 0u8)
-    let n = Dsock.read_exact(fd, mut first, BKU1_PREFACE_LEN, CLIENT_IO_TIMEOUT_MS)
-    if n == 0 {
-        Dsock.close_fd(fd)
-        return 0
+fn call_stream_fd(handle: u64, fd: i32, hdr: Bku1Header, body: [u8], off: u64) -> i32 needs { ba_bridge.Bridge } {
+    ba_bridge.Bridge.daemon_bku1_stream_fd(handle, fd, hdr.op, hdr.id, body[off .. body.len])
+}
+
+fn finish_bku1(
+    mut c: PendingConn,
+    handle: u64,
+    has_token: bool,
+    token: str,
+    session_id: str,
+    now_ns: u64,
+) -> bool needs { ba_bridge.Bridge, Dsock } {
+    let hdr = c.hdr
+    let decision = decide_bku1(hdr, c.buf.view_of(), has_token, token, session_id)
+    match move decision {
+        .Reply { frame } => queue_out(mut c, move frame, now_ns)
+        .Stream { payload_offset } => {
+            let fd = c.fd
+            if Dsock.set_blocking(fd, 1) != 0 {
+                pending_abort(mut c)
+                return false
+            }
+            let rc = call_stream_fd(handle, fd, hdr, c.buf.view_of(), payload_offset)
+            if rc == 0 {
+                // Ownership of fd transferred to the spawned Rust worker thread.
+                c.fd = -1
+                c.state = .Done
+                c.buf.clear()
+                return false
+            }
+            let err = ba_bridge.take_err_str()
+            let msg = if err.is_empty() { BKU1_ERR_SESSION_DEFAULT } else { err }
+            let _ = Dsock.set_blocking(fd, 0)
+            queue_out(mut c, encode_bku1_error(hdr.id, msg), now_ns)
+        }
     }
-    if n != BKU1_PREFACE_LEN.to_i64() {
-        Dsock.close_fd(fd)
-        return -1
+}
+
+fn on_would_block(mut c: PendingConn, err_only: bool) -> bool needs { Dsock } {
+    if err_only {
+        pending_abort(mut c)
+        return false
+    }
+    true
+}
+
+/// Advance a pending client connection by one poll wakeup.
+/// Returns `true` while the connection remains pending (keep polling it),
+/// or `false` once it has been closed or handed off to Rust.
+pub fn pending_step(
+    mut c: PendingConn,
+    handle: u64,
+    has_token: bool,
+    token: str,
+    session_id: str,
+    revent: i16,
+    now_ns: u64,
+) -> bool needs { ba_bridge.Bridge, Dsock } {
+    if c.fd < 0 || c.state == .Done {
+        return false
     }
 
-    match classify_preface4(first) {
-        .Bku1 => handle_bku1(handle, fd, token, session_id)
-        .Bku2 => handoff_bku2(handle, fd)
-        .NeedBakuVersion => {
-            let ver = Vec.filled(1, 0u8)
-            let vn = Dsock.read_exact(fd, mut ver, 1, CLIENT_IO_TIMEOUT_MS)
-            if vn != 1 {
-                Dsock.close_fd(fd)
-                return -1
-            }
-            if classify_baku_version(ver[0]) == .Bku1 {
-                return handle_bku1(handle, fd, token, session_id)
-            }
-            // binary::detect rejects "BAKU" + version != 1 as InvalidData,
-            // which server.rs answers with a legacy PARSE_ERROR frame.
-            // Forward all 5 bytes to the legacy handler so it emits that
-            // rejection without constructing JSON in Blood.
-            let preface5: Vec<u8> = [first[0], first[1], first[2], first[3], ver[0]]
-            handoff_legacy(handle, fd, preface5)
+    let has_in = (revent & DSOCK_POLLIN) != 0
+    let has_out = (revent & DSOCK_POLLOUT) != 0
+    let has_err = (revent & DSOCK_POLLERR) != 0
+
+    if c.state == .WriteOut {
+        if !has_out && has_err {
+            pending_abort(mut c)
+            return false
         }
-        .Legacy => handoff_legacy(handle, fd, first)
-        .Invalid => {
-            Dsock.close_fd(fd)
-            -1
+        if !has_out {
+            return true
+        }
+        return flush_out(mut c, now_ns)
+    }
+
+    if !has_in && !has_err {
+        return true
+    }
+    let err_only = !has_in && !has_out && has_err
+
+    loop {
+        match c.state {
+            .Preface4 => {
+                match read_to_target(mut c, BKU1_PREFACE_LEN, now_ns) {
+                    .WouldBlock => return on_would_block(mut c, err_only)
+                    .Eof | .Error => {
+                        pending_abort(mut c)
+                        return false
+                    }
+                    .Complete => {}
+                }
+                let kind = classify_preface4(c.buf.view_of())
+                match kind {
+                    .Bku1 => {
+                        c.buf.clear()
+                        c.state = .Bku1Header
+                    }
+                    .Bku2 => {
+                        let fd = c.fd
+                        c.fd = -1
+                        c.state = .Done
+                        c.buf.clear()
+                        handoff_bku2(handle, fd)
+                        return false
+                    }
+                    .NeedBakuVersion => {
+                        c.buf.clear()
+                        c.state = .BakuVer
+                    }
+                    .Legacy => {
+                        let p4 = copy_first4(c.buf.view_of())
+                        let fd = c.fd
+                        c.fd = -1
+                        c.state = .Done
+                        c.buf.clear()
+                        handoff_legacy(handle, fd, p4)
+                        return false
+                    }
+                    .Invalid => {
+                        pending_abort(mut c)
+                        return false
+                    }
+                }
+            }
+            .BakuVer => {
+                match read_to_target(mut c, 1, now_ns) {
+                    .WouldBlock => return on_would_block(mut c, err_only)
+                    .Eof | .Error => {
+                        pending_abort(mut c)
+                        return false
+                    }
+                    .Complete => {}
+                }
+                let ver = c.buf.view_of()[0]
+                if classify_baku_version(ver) == .Bku1 {
+                    c.buf.clear()
+                    c.state = .Bku1Header
+                } else {
+                    // binary::detect rejects "BAKU" + version != 1 as InvalidData,
+                    // which server.rs answers with a legacy PARSE_ERROR frame.
+                    // Forward all 5 bytes so Rust emits that rejection with zero
+                    // JSON constructed in Blood.
+                    let preface5: Vec<u8> = [0x42, 0x41, 0x4b, 0x55, ver]
+                    let fd = c.fd
+                    c.fd = -1
+                    c.state = .Done
+                    c.buf.clear()
+                    handoff_legacy(handle, fd, preface5)
+                    return false
+                }
+            }
+            .Bku1Header => {
+                match read_to_target(mut c, BKU1_ENVELOPE_LEN, now_ns) {
+                    .WouldBlock => return on_would_block(mut c, err_only)
+                    .Eof => return queue_out(mut c, encode_bku1_error(0, BKU1_ERR_UNEXPECTED_EOF), now_ns)
+                    .Error => {
+                        pending_abort(mut c)
+                        return false
+                    }
+                    .Complete => {}
+                }
+                let decoded = try decode_bku1_header(c.buf.view_of())
+                let .Ok(hdr) = decoded else {
+                    return queue_out(mut c, encode_bku1_error(0, BKU1_ERR_INVALID_FRAME), now_ns)
+                }
+                c.hdr = hdr
+                c.buf.clear()
+                if hdr.body_bytes == 0 {
+                    return finish_bku1(mut c, handle, has_token, token, session_id, now_ns)
+                }
+                c.state = .Bku1Body
+            }
+            .Bku1Body => {
+                let target = c.hdr.body_bytes.to_u64()
+                match read_to_target(mut c, target, now_ns) {
+                    .WouldBlock => return on_would_block(mut c, err_only)
+                    .Eof => return queue_out(mut c, encode_bku1_error(0, BKU1_ERR_UNEXPECTED_EOF), now_ns)
+                    .Error => {
+                        pending_abort(mut c)
+                        return false
+                    }
+                    .Complete => {
+                        return finish_bku1(mut c, handle, has_token, token, session_id, now_ns)
+                    }
+                }
+            }
+            .WriteOut => return flush_out(mut c, now_ns)
+            .Done => return false
         }
     }
+}
+
+fn copy_first4(v: [u8]) -> Vec<u8> {
+    [v[0], v[1], v[2], v[3]]
 }

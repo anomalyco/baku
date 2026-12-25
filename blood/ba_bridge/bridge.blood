@@ -37,6 +37,8 @@ pub extern service Bridge {
     fn run_process(argv_bsl: [u8], cwd: [u8], env_bsl: [u8]) -> i32 = "ba_bridge_run_process";
     fn monotonic_ns() -> u64 = "ba_bridge_monotonic_ns";
     fn os_arch() -> i32 = "ba_bridge_os_arch";
+    fn direct_abi_tag() -> u64 = "ba_bridge_direct_abi_tag";
+    fn direct_abi_info() -> i32 = "ba_bridge_direct_abi_info";
 
     // Daemon engine & session host (for pure-Blood ba-daemon)
     fn daemon_farm_entry(argv_bsl: [u8]) -> i32 = "ba_bridge_daemon_farm_entry";
@@ -55,6 +57,10 @@ pub extern service Bridge {
     fn daemon_touch_activity(handle: u64) = "ba_bridge_daemon_touch_activity";
     fn daemon_unclaimed_expired(handle: u64) -> i32 = "ba_bridge_daemon_unclaimed_expired";
     fn daemon_producer_gen(handle: u64) -> u64 = "ba_bridge_daemon_producer_gen";
+    fn daemon_conn_enter(handle: u64) = "ba_bridge_daemon_conn_enter";
+    fn daemon_conn_leave(handle: u64) = "ba_bridge_daemon_conn_leave";
+    fn daemon_life_lock_ok(handle: u64) -> i32 = "ba_bridge_daemon_life_lock_ok";
+    fn daemon_bku1_validate(op: u8, id: u32, body: [u8]) -> i32 = "ba_bridge_daemon_bku1_validate";
     fn daemon_bku1_dispatch(handle: u64, op: u8, id: u32, body: [u8]) -> i32 = "ba_bridge_daemon_bku1_dispatch";
     fn daemon_bku1_stream_fd(handle: u64, fd: i32, op: u8, id: u32, body: [u8]) -> i32 = "ba_bridge_daemon_bku1_stream_fd";
     fn daemon_serve_bku2_fd(handle: u64, fd: i32) -> i32 = "ba_bridge_daemon_serve_bku2_fd";
@@ -75,6 +81,9 @@ pub extern service Bridge {
     fn cli_is_diff_cmd(cmd: [u8]) -> i32 = "ba_bridge_cli_is_diff_cmd";
     fn cli_is_tasks_word(cmd: [u8]) -> i32 = "ba_bridge_cli_is_tasks_word";
     fn cli_cloud_selected(args_bsl: [u8]) -> i32 = "ba_bridge_cli_cloud_selected";
+    fn cli_probe_direct_host(globals_bsl: [u8]) -> i32 = "ba_bridge_cli_probe_direct_host";
+    fn cli_compile_legacy_blood(runtime_root: [u8], source: [u8], display_name: [u8], modules_bsl: [u8]) -> i32 = "ba_bridge_cli_compile_legacy_blood";
+    fn cli_coerce_program_run(globals_bsl: [u8], args_bsl: [u8]) -> i32 = "ba_bridge_cli_coerce_program_run";
 }
 
 // Registry verb constants for Bridge.cli_registry

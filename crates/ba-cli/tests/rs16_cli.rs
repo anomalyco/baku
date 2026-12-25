@@ -58,8 +58,16 @@ impl Drop for TempDir {
     }
 }
 
+fn ba_bin() -> PathBuf {
+    std::env::var_os("BAKU_TEST_BA_BIN")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("BAKU_BIN").filter(|v| !v.is_empty()))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_ba")))
+}
+
 fn isolated_cli(runtime: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_ba"));
+    let mut command = Command::new(ba_bin());
     command.env_clear().env("BAKU_RUNTIME_DIR", runtime);
     #[cfg(unix)]
     command.env("PATH", "/usr/bin:/bin");
@@ -550,7 +558,7 @@ fn local_validation_never_starts_a_daemon() {
     let env_bin = runtime.path().join("does-not-exist").display().to_string();
 
     let run = |args: &[&str]| {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_ba"));
+        let mut command = Command::new(ba_bin());
         command
             .args(args)
             .env_clear()
@@ -1316,7 +1324,7 @@ fn stub_runner_owned_by(runtime: &Path, owner: u32) -> impl Fn(&[&str]) -> Outpu
     let stub = compile_recovery_stub(runtime);
     let runtime = runtime.to_path_buf();
     move |args: &[&str]| {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_ba"));
+        let mut command = Command::new(ba_bin());
         command
             .args(args)
             .env_clear()
@@ -1674,7 +1682,7 @@ fn a_silent_daemon_is_reported_and_a_mutating_command_not_retried() {
     let listener = transport::bind(&socket).expect("bind");
     // A daemon that takes a request and then says nothing, not even a keepalive.
     let silent = std::thread::spawn(move || listener.incoming().take(1).collect::<Vec<_>>());
-    let mut command = Command::new(env!("CARGO_BIN_EXE_ba"));
+    let mut command = Command::new(ba_bin());
     command
         .args(["--socket", socket.to_str().unwrap(), "snapshot.save"])
         .env_clear()

@@ -1,14 +1,18 @@
 namespace ba_daemon
 
-/// Portable AF_UNIX server socket, exact-I/O, and signal helpers backed by `dsock.c`.
+/// Portable AF_UNIX server socket, nonblocking I/O, and signal helpers backed by `dsock.c`.
 pub extern service Dsock {
     fn read_exact(fd: i32, mut buf: [u8], n: u64, timeout_ms: i32) -> i64 = "ba_dsock_read_exact";
     fn write_all(fd: i32, buf: [u8], timeout_ms: i32) -> i64 = "ba_dsock_write_all";
+    fn recv_nb(fd: i32, mut buf: [u8]) -> i64 = "ba_dsock_recv_nb";
+    fn send_nb(fd: i32, buf: [u8], off: u64) -> i64 = "ba_dsock_send_nb";
     fn close_fd(fd: i32) = "ba_dsock_close";
     fn set_blocking(fd: i32, blocking: i32) -> i32 = "ba_dsock_set_blocking";
     fn listen_unix(path: [u8], backlog: i32) -> i32 = "ba_dsock_listen_unix";
     fn accept_unix(listen_fd: i32) -> i32 = "ba_dsock_accept_unix";
     fn poll_read(fd: i32, timeout_ms: i32) -> i32 = "ba_dsock_poll_read";
+    fn poll_many(fds: [i32], events: [i16], mut revents: [i16], nfds: u32, timeout_ms: i32) -> i32 = "ba_dsock_poll_many";
+    fn stat_id(path: [u8], mut out16: [u8]) -> i32 = "ba_dsock_stat_id";
     fn install_signals() -> i32 = "ba_dsock_install_signals";
     fn signal_received() -> i32 = "ba_dsock_signal_received";
     fn close_inherited_fds() = "ba_dsock_close_inherited_fds";
@@ -20,8 +24,8 @@ pub extern service Dsock {
 }
 
 const LISTEN_BACKLOG: i32 = 128
-const POLL_TICK_MS: i32 = 250
-const MAX_IDLE_SECS_NO_OVERFLOW: u64 = 18446744073709551
+const POLL_TICK_MS: i32 = 100
+const WATCH_INTERVAL_NS: u64 = 100000000
 
 pub fn write_stdout(text: str) -> bool needs { std.sys.Stdio } {
     let bytes = std.bytes.of_str(text)
@@ -37,8 +41,24 @@ fn should_stop(handle: u64) -> bool needs { ba_bridge.Bridge, Dsock } {
     Dsock.signal_received() != 0 || ba_bridge.Bridge.daemon_shutdown_flag(handle) != 0
 }
 
+fn bytes16_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() < 16 || b.len() < 16 {
+        return false
+    }
+    let i: u64 = 0
+    while i < 16 {
+        if a[i] != b[i] {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
 /// Start the resident engine host, bind `opts.socket_path`, print `READY <socket>`,
-/// run the `poll()` accept loop until signal/shutdown/idle/unclaimed expiry, and tear down.
+/// run the nonblocking multi-fd `poll_many()` loop until signal or `daemon_shutdown_flag`,
+/// and tear down cleanly. Idle shutdown, parking, and unclaimed-lease expiry are owned
+/// exclusively by `actor::run` in Rust.
 pub fn run_server(opts: DaemonOptions) -> i32 needs { ba_bridge.Bridge, Dsock, std.sys.Stdio } {
     if Dsock.install_signals() != 0 {
         let eno = Dsock.last_errno()
@@ -64,9 +84,15 @@ pub fn run_server(opts: DaemonOptions) -> i32 needs { ba_bridge.Bridge, Dsock, s
     if listen_fd < 0 {
         let eno = Dsock.last_errno()
         std.sys.Stdio.eprintln("daemon error: cannot bind ${opts.socket_path} (errno ${eno})")
+        // Do not unlink or unregister: daemon_free sees registered == false and
+        // preserves any restored checkpoint.
+        ba_bridge.Bridge.daemon_request_shutdown(handle)
         ba_bridge.Bridge.daemon_free(handle)
         return 1
     }
+
+    let bound_id = Vec.filled(16, 0u8)
+    let has_bound_id = Dsock.stat_id(sock_bytes, mut bound_id) == 0
 
     let pid = Dsock.getpid()
     if ba_bridge.Bridge.daemon_register_session(handle, pid) != 0 {
@@ -76,8 +102,8 @@ pub fn run_server(opts: DaemonOptions) -> i32 needs { ba_bridge.Bridge, Dsock, s
         } else {
             std.sys.Stdio.eprintln("daemon error: ${err}")
         }
+        ba_bridge.Bridge.daemon_request_shutdown(handle)
         Dsock.close_fd(listen_fd)
-        let _ = Dsock.unlink_path(sock_bytes)
         ba_bridge.Bridge.daemon_free(handle)
         return 1
     }
@@ -86,24 +112,83 @@ pub fn run_server(opts: DaemonOptions) -> i32 needs { ba_bridge.Bridge, Dsock, s
     let _ = write_stdout("READY ${opts.socket_path}\n")
     Dsock.flush_stdout()
 
+    let pending = Vec.new<PendingConn>()
+    let fds = Vec.new<i32>()
+    let events = Vec.new<i16>()
+    let revents = Vec.new<i16>()
+    let cur_id = Vec.filled(16, 0u8)
     let producer_gen = ba_bridge.Bridge.daemon_producer_gen(handle)
+    let last_watch_ns = ba_bridge.Bridge.monotonic_ns()
+    let poll_failed = false
+
     while true {
         if should_stop(handle) {
             break
         }
 
-        let ready = Dsock.poll_read(listen_fd, POLL_TICK_MS)
+        fds.clear()
+        events.clear()
+        revents.clear()
+        fds.push(listen_fd)
+        events.push(DSOCK_POLLIN)
+        revents.push(0i16)
+
+        let pi: u64 = 0
+        while pi < pending.len() {
+            fds.push(pending_fd(pending[pi]))
+            events.push(pending_events(pending[pi]))
+            revents.push(0i16)
+            pi = pi + 1
+        }
+
+        let ready = Dsock.poll_many(fds, events, mut revents, fds.len().to_u32(), POLL_TICK_MS)
         if should_stop(handle) {
             break
         }
         if ready < 0 {
             let eno = Dsock.last_errno()
             std.sys.Stdio.eprintln("ba-daemon: poll failed (errno ${eno})")
+            poll_failed = true
             break
         }
 
-        if ready > 0 {
-            while true {
+        let now_ns = ba_bridge.Bridge.monotonic_ns()
+        let next_pending = Vec.with_capacity<PendingConn>(pending.len())
+        let idx: u64 = 0
+        for c in move pending {
+            let conn = move c
+            let rev = if ready > 0 && idx + 1 < revents.len() { revents[idx + 1] } else { 0i16 }
+            idx = idx + 1
+            if should_stop(handle) {
+                pending_abort(mut conn)
+                ba_bridge.Bridge.daemon_conn_leave(handle)
+            } else if rev != 0 {
+                let keep = pending_step(mut conn, handle, opts.has_token, opts.token, opts.session_id, rev, now_ns)
+                if keep {
+                    if pending_expired(conn, now_ns) {
+                        pending_abort(mut conn)
+                        ba_bridge.Bridge.daemon_conn_leave(handle)
+                    } else {
+                        next_pending.push(move conn)
+                    }
+                } else {
+                    ba_bridge.Bridge.daemon_conn_leave(handle)
+                }
+            } else if pending_expired(conn, now_ns) {
+                pending_abort(mut conn)
+                ba_bridge.Bridge.daemon_conn_leave(handle)
+            } else {
+                next_pending.push(move conn)
+            }
+        }
+        pending = move next_pending
+
+        if should_stop(handle) {
+            break
+        }
+
+        if ready > 0 && revents[0] != 0 {
+            while !should_stop(handle) {
                 let client_fd = Dsock.accept_unix(listen_fd)
                 if client_fd == -2 {
                     break
@@ -113,11 +198,11 @@ pub fn run_server(opts: DaemonOptions) -> i32 needs { ba_bridge.Bridge, Dsock, s
                     std.sys.Stdio.eprintln("ba-daemon: accept failed (errno ${eno})")
                     break
                 }
-                ba_bridge.Bridge.daemon_touch_activity(handle)
-                let _ = handle_client(handle, client_fd, opts.token, opts.session_id)
-                if should_stop(handle) {
-                    break
-                }
+                // Keep shared.connections accurate with zero gap; never touch idle
+                // activity on accept (probes and unauthenticated connects stay idle).
+                ba_bridge.Bridge.daemon_conn_enter(handle)
+                let acc_ns = ba_bridge.Bridge.monotonic_ns()
+                pending.push(pending_new(client_fd, acc_ns))
             }
             if should_stop(handle) {
                 break
@@ -129,26 +214,43 @@ pub fn run_server(opts: DaemonOptions) -> i32 needs { ba_bridge.Bridge, Dsock, s
             producer_gen = next_gen
         }
 
-        let active_jobs = ba_bridge.Bridge.daemon_active_jobs(handle)
-        let active_conns = ba_bridge.Bridge.daemon_active_conns(handle)
-        if active_jobs == 0 && active_conns == 0 {
-            if ba_bridge.Bridge.daemon_unclaimed_expired(handle) != 0 {
-                break
-            }
-            let idle_secs = ba_bridge.Bridge.daemon_idle_secs(handle)
-            if idle_secs > 0 && idle_secs <= MAX_IDLE_SECS_NO_OVERFLOW {
-                let last_ms_ago = ba_bridge.Bridge.daemon_last_activity_ms_ago(handle)
-                if last_ms_ago >= idle_secs * 1000 {
-                    break
+        // Re-bind if the socket file was removed or replaced while we still hold LifeLock.
+        if !should_stop(handle) && ba_bridge.Bridge.daemon_life_lock_ok(handle) != 0 {
+            let tick_ns = ba_bridge.Bridge.monotonic_ns()
+            if ready == 0 || (tick_ns >= last_watch_ns && tick_ns - last_watch_ns >= WATCH_INTERVAL_NS) {
+                last_watch_ns = tick_ns
+                let st_rc = Dsock.stat_id(sock_bytes, mut cur_id)
+                if st_rc != 0 || !has_bound_id || !bytes16_eq(cur_id, bound_id) {
+                    let new_fd = Dsock.listen_unix(sock_bytes, LISTEN_BACKLOG)
+                    if new_fd >= 0 {
+                        Dsock.close_fd(listen_fd)
+                        listen_fd = new_fd
+                        has_bound_id = Dsock.stat_id(sock_bytes, mut bound_id) == 0
+                        std.sys.Stdio.eprintln("ba-daemon: the socket file ${opts.socket_path} was removed or replaced; bound it again")
+                    } else {
+                        let eno = Dsock.last_errno()
+                        std.sys.Stdio.eprintln("ba-daemon: cannot bind the socket again (errno=${eno})")
+                    }
                 }
             }
         }
     }
 
-    ba_bridge.Bridge.daemon_request_shutdown(handle)
+    // Request shutdown only on signal (or unexpected poll failure while actor is
+    // still running). When daemon_shutdown_flag is already set, actor::run exited
+    // cleanly and may have parked a checkpoint; calling daemon_request_shutdown
+    // would set stop_requested and defeat parking.
+    if Dsock.signal_received() != 0 || (poll_failed && ba_bridge.Bridge.daemon_shutdown_flag(handle) == 0) {
+        ba_bridge.Bridge.daemon_request_shutdown(handle)
+    }
+    for c in move pending {
+        let conn = move c
+        pending_abort(mut conn)
+        ba_bridge.Bridge.daemon_conn_leave(handle)
+    }
     Dsock.close_fd(listen_fd)
-    let _ = Dsock.unlink_path(sock_bytes)
-    let _ = ba_bridge.Bridge.daemon_unregister_session(handle)
+    // daemon_free joins actor_handle, writes diag, stops watcher, unlinks socket_path,
+    // gates parking::close(), removes the session record, and releases LifeLock last.
     ba_bridge.Bridge.daemon_free(handle)
-    0
+    if poll_failed { 1 } else { 0 }
 }

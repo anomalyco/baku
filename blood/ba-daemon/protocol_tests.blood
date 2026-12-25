@@ -15,6 +15,24 @@ fn push_wire_str(mut b: std.bytes.Bytes, s: str) {
     b.push_str(s)
 }
 
+fn assert_invalid_frame_id0(frame: [u8]) {
+    assert frame.len >= 12
+    assert frame[0] == BKU1_OP_ERROR && frame[1] == 0 && frame[2] == 0 && frame[3] == 0
+    assert std.bytes.load_u32_le(frame, 4) == 0
+    let body_len = std.bytes.load_u32_le(frame, 8).to_u64()
+    assert frame.len == 12 + body_len
+    let .Ok(decoded) = try baku_client.decode_bku1_error_body(frame[12 .. frame.len]) else {
+        assert false
+        return
+    }
+    assert decoded == baku_client.PlateError.Remote {
+        code: .Other,
+        raw_code: "SESSION_ERROR",
+        message: "invalid baku.bin-rpc/1 frame",
+        fix_hint: "",
+    }
+}
+
 test "preface classification matches ba_ui_rpc::binary::detect" {
     let bku1: Vec<u8> = [0x42, 0x4b, 0x55, 0x31]
     let bku2: Vec<u8> = [0x42, 0x4b, 0x55, 0x32]
@@ -144,7 +162,7 @@ test "BKU1 token and peer prefix stripping, truncation, UTF-8, and mutual exclus
     assert (try parse_bku1_prefix(BKU1_FLAG_PEER, bad_utf8)) == .Err(Bku1Error.InvalidUtf8)
 }
 
-test "constant-time token equality and BKU1 auth rules" {
+test "constant-time token equality and BKU1 auth rules including explicit empty token" {
     assert ct_eq("", "")
     assert ct_eq("abc123", "abc123")
     assert !ct_eq("abc123", "abc124")
@@ -162,20 +180,32 @@ test "constant-time token equality and BKU1 auth rules" {
     assert !ct_eq_bytes(a, d)
 
     let no_prefix = Bku1RoutePrefix { token: .None, has_peer: false, peer: .None, payload_offset: 0 }
+    let empty_tok = Bku1RoutePrefix { token: .Some(""), has_peer: false, peer: .None, payload_offset: 4 }
+    let x_tok = Bku1RoutePrefix { token: .Some("x"), has_peer: false, peer: .None, payload_offset: 5 }
     let good_tok = Bku1RoutePrefix { token: .Some("s3cr3t"), has_peer: false, peer: .None, payload_offset: 10 }
     let bad_tok = Bku1RoutePrefix { token: .Some("s3cr3x"), has_peer: false, peer: .None, payload_offset: 10 }
     let peer_pfx = Bku1RoutePrefix { token: .None, has_peer: true, peer: .Some("node"), payload_offset: 8 }
 
-    // Empty expected token allows unauthenticated and token-bearing requests, but still rejects peer.
-    assert check_bku1_auth("", no_prefix)
-    assert check_bku1_auth("", good_tok)
-    assert !check_bku1_auth("", peer_pfx)
+    // No configured token (expected_has_token = false): allows bare and token, rejects peer.
+    assert check_bku1_auth(false, "", no_prefix)
+    assert check_bku1_auth(false, "", empty_tok)
+    assert check_bku1_auth(false, "", good_tok)
+    assert !check_bku1_auth(false, "", peer_pfx)
 
-    // Non-empty expected token requires exact match and rejects missing/wrong/peer.
-    assert check_bku1_auth("s3cr3t", good_tok)
-    assert !check_bku1_auth("s3cr3t", bad_tok)
-    assert !check_bku1_auth("s3cr3t", no_prefix)
-    assert !check_bku1_auth("s3cr3t", peer_pfx)
+    // Explicit empty --token "" (expected_has_token = true, expected_token = ""):
+    // rejects missing FLAG_TOKEN and "x", accepts FLAG_TOKEN + "".
+    assert !check_bku1_auth(true, "", no_prefix)
+    assert !check_bku1_auth(true, "", x_tok)
+    assert !check_bku1_auth(true, "", good_tok)
+    assert !check_bku1_auth(true, "", peer_pfx)
+    assert check_bku1_auth(true, "", empty_tok)
+
+    // Non-empty expected token requires exact match and rejects missing/empty/wrong/peer.
+    assert check_bku1_auth(true, "s3cr3t", good_tok)
+    assert !check_bku1_auth(true, "s3cr3t", bad_tok)
+    assert !check_bku1_auth(true, "s3cr3t", empty_tok)
+    assert !check_bku1_auth(true, "s3cr3t", no_prefix)
+    assert !check_bku1_auth(true, "s3cr3t", peer_pfx)
 }
 
 test "encode_bku1_error matches observe.rs Reply::fail and binary/value.rs byte for byte" {
@@ -236,30 +266,88 @@ test "encode_bku1_error matches observe.rs Reply::fail and binary/value.rs byte 
     }
 }
 
-test "opcode classification and session-prefix peeking cover all baku.bin-rpc/1 opcodes" {
-    // Dispatch opcodes.
-    let dispatch_ops: Vec<u8> = [
-        0x01,
-        0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a,
-        0x0c, 0x0d, 0x0e, 0x0f,
+test "malformed BKU1 header, prefix, unknown opcode, and non-empty HostCaps reject with id 0" {
+    // Bad header error frame uses id = 0 and exact binary.rs string.
+    let bad_hdr = make_envelope(OP_SESSION_LIST, 0, 1, 0xdeadbeef, 0)
+    assert (try decode_bku1_header(bad_hdr)).is_err()
+    assert_invalid_frame_id0(encode_bku1_error(0, BKU1_ERR_INVALID_FRAME))
+
+    // Bad prefix (truncated and invalid UTF-8) rejects with id = 0 even when hdr.id != 0.
+    let trunc: Vec<u8> = [0x09, 0x00, 0x00, 0x00, 0x61]
+    let h_tok = Bku1Header { op: OP_SESSION_LIST, flags: BKU1_FLAG_TOKEN, id: 77, body_bytes: 5 }
+    let .Reject { frame: f_trunc } = precheck_bku1_body(h_tok, trunc) else { assert false; return }
+    assert_invalid_frame_id0(f_trunc)
+
+    let bad_utf8: Vec<u8> = [0x01, 0x00, 0x00, 0x00, 0xff]
+    let .Reject { frame: f_utf8 } = precheck_bku1_body(h_tok, bad_utf8) else { assert false; return }
+    assert_invalid_frame_id0(f_utf8)
+
+    // Unknown opcode rejects with id = 0 (not hdr.id) BEFORE auth.
+    let empty: Vec<u8> = []
+    let h_unk = Bku1Header { op: 0x0b, flags: 0, id: 1234, body_bytes: 0 }
+    let .Reject { frame: f_unk } = precheck_bku1_body(h_unk, empty) else { assert false; return }
+    assert_invalid_frame_id0(f_unk)
+
+    // 0x1b HostCaps with trailing payload rejects with id = 0 BEFORE auth.
+    let extra: Vec<u8> = [0x00]
+    let h_caps_bad = Bku1Header { op: OP_HOST_CAPS, flags: 0, id: 55, body_bytes: 1 }
+    let .Reject { frame: f_caps } = precheck_bku1_body(h_caps_bad, extra) else { assert false; return }
+    assert_invalid_frame_id0(f_caps)
+
+    // 0x1b HostCaps with FLAG_TOKEN and empty stripped payload passes precheck.
+    let tb = std.bytes.Bytes.new()
+    push_wire_str(mut tb, "tok")
+    let tv = std.bytes.Bytes.into_vec(move tb)
+    let h_caps_ok = Bku1Header { op: OP_HOST_CAPS, flags: BKU1_FLAG_TOKEN, id: 55, body_bytes: tv.len().to_u32() }
+    let .HostCaps { prefix: cp } = precheck_bku1_body(h_caps_ok, tv) else { assert false; return }
+    assert cp.token == .Some("tok") && cp.payload_offset == 7
+}
+
+test "0x1b HostCaps classification and 0x9b encode_host_caps_reply layout" {
+    assert OP_HOST_CAPS == 0x1b
+    assert OP_HOST_CAPS_REPLY == 0x9b
+    assert classify_opcode(OP_HOST_CAPS) == .HostCaps
+    assert !op_has_session(OP_HOST_CAPS)
+
+    // 20 packed LE bytes: flags:u32, abi_version:u32, struct_size:u32, abi_tag:u64.
+    let ib = std.bytes.Bytes.with_capacity(20)
+    ib.push_u32_le(1)
+    ib.push_u32_le(2)
+    ib.push_u32_le(256)
+    ib.push_u64_le(0x0102030405060708u64)
+    let info = std.bytes.Bytes.into_vec(move ib)
+    assert info.len() == 20
+
+    let reply = encode_host_caps_reply(0x11223344, info)
+    assert reply.len() == 32
+    assert reply[0] == 0x9b && reply[1] == 0 && reply[2] == 0 && reply[3] == 0
+    assert std.bytes.load_u32_le(reply, 4) == 0x11223344
+    assert std.bytes.load_u32_le(reply, 8) == 20
+    assert std.bytes.load_u32_le(reply, 12) == 1
+    assert std.bytes.load_u32_le(reply, 16) == 2
+    assert std.bytes.load_u32_le(reply, 20) == 256
+    assert std.bytes.load_u64_le(reply, 24) == 0x0102030405060708u64
+}
+
+test "opcode classification routes all valid BKU1 ops to Stream except 0x1b HostCaps" {
+    let stream_ops: Vec<u8> = [
+        0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a,
+        0x0c, 0x0d, 0x0e, 0x0f, 0x10, 0x1a,
         0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27,
+        0x30,
     ]
-    for op in dispatch_ops {
-        assert classify_opcode(op) == .Dispatch
+    for op in stream_ops {
+        assert classify_opcode(op) == .Stream
     }
 
-    // Stream / long-running render opcodes handed off via daemon_bku1_stream_fd.
-    assert classify_opcode(0x02) == .Stream
-    assert classify_opcode(0x10) == .Stream
-    assert classify_opcode(0x1a) == .Stream
-    assert classify_opcode(0x30) == .Stream
+    assert classify_opcode(0x1b) == .HostCaps
 
-    // Unassigned / reserved / reply opcodes must be Unknown (including 0x0b!).
+    // Unassigned / reserved / reply opcodes must be Unknown (including 0x0b).
     let unknown_ops: Vec<u8> = [
         0x00, 0x0b,
         0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19,
-        0x1b, 0x1c, 0x1d, 0x1e, 0x1f,
-        0x28, 0x2f, 0x31, 0x7f, 0x80, 0x8f, 0x90, 0x9a, 0xb0, 0xff,
+        0x1c, 0x1d, 0x1e, 0x1f,
+        0x28, 0x2f, 0x31, 0x7f, 0x80, 0x8f, 0x90, 0x9a, 0x9b, 0xb0, 0xff,
     ]
     for op in unknown_ops {
         assert classify_opcode(op) == .Unknown
@@ -268,6 +356,7 @@ test "opcode classification and session-prefix peeking cover all baku.bin-rpc/1 
     // Session-scoped opcodes match Call::session().
     assert !op_has_session(0x01)
     assert !op_has_session(0x0b)
+    assert !op_has_session(0x1b)
     assert !op_has_session(0x20)
     assert !op_has_session(0x27)
     assert !op_has_session(0x30)
@@ -291,7 +380,7 @@ test "opcode classification and session-prefix peeking cover all baku.bin-rpc/1 
     assert hdr.op == OP_SESSION_INFO && hdr.flags == BKU1_FLAG_TOKEN && hdr.id == 11
     let body = wv[16 .. wv.len]
     let .Ok(pfx) = try parse_bku1_prefix(hdr.flags, body) else { assert false; return }
-    assert check_bku1_auth("tok", pfx)
+    assert check_bku1_auth(true, "tok", pfx)
     let payload = body[pfx.payload_offset .. body.len]
     assert (try peek_bku1_session(payload)) == .Ok("shotA")
 
@@ -300,4 +389,23 @@ test "opcode classification and session-prefix peeking cover all baku.bin-rpc/1 
     let nul_s: Vec<u8> = [3, 0, 0, 0, 0x61, 0x00, 0x62]
     assert (try peek_bku1_session(empty_s)) == .Err(Bku1Error.InvalidSession)
     assert (try peek_bku1_session(nul_s)) == .Err(Bku1Error.InvalidSession)
+}
+
+test "PendingConn initial state, poll events, and 30s deadline without overflow" {
+    let c = pending_new(9, 1000)
+    assert pending_fd(c) == 9
+    assert pending_events(c) == DSOCK_POLLIN
+    assert !pending_expired(c, 500)
+    assert !pending_expired(c, 1000)
+    assert !pending_expired(c, 1000 + PENDING_TIMEOUT_NS - 1)
+    assert pending_expired(c, 1000 + PENDING_TIMEOUT_NS)
+
+    c.state = .WriteOut
+    assert pending_events(c) == DSOCK_POLLOUT
+    c.state = .Done
+    assert pending_events(c) == 0
+
+    // Near u64::MAX must not trap on overflow.
+    let hi = pending_new(10, 0xfffffffffffffff0u64)
+    assert !pending_expired(hi, 0xffffffffffffffffu64)
 }

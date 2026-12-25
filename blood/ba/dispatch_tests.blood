@@ -9,7 +9,7 @@ priv fn assert_vec_eq(actual: Vec<str>, expected: Vec<str>) {
     }
 }
 
-test "normalize_bake_tokens rewrites cycles aliases and csv arrays" {
+test "normalize_bake_tokens rewrites cycles aliases and keeps raw values" {
     let tokens: Vec<str> = [
         "--object",
         "Hero",
@@ -41,15 +41,18 @@ test "normalize_bake_tokens rewrites cycles aliases and csv arrays" {
     let expected: Vec<str> = [
         "--object",
         "Hero",
-        "--pass_filter=[\"DIRECT\",\"INDIRECT\"]",
+        "--pass_filter",
+        "DIRECT,INDIRECT",
         "--pass_direct=false",
         "--pass_indirect=false",
         "--pass_color=false",
         "--use_selected_to_active",
         "--use_selected_to_active=false",
-        "--source_objects=[\"High\",\"HighDetail\"]",
-        "--source_objects=[\"Alt\"]",
-        "--material_slots=[0,1]",
+        "--source_objects",
+        "High,HighDetail",
+        "--source_objects=Alt",
+        "--material_slots",
+        "0,1",
         "--margin_type",
         "ADJACENT_FACES",
         "--normal_space",
@@ -67,7 +70,7 @@ test "normalize_bake_tokens rewrites cycles aliases and csv arrays" {
     assert_vec_eq(got, expected)
 }
 
-test "normalize_bake_tokens preserves bracketed arrays and inline equals" {
+test "normalize_bake_tokens preserves bracketed values and inline equals" {
     let bracketed: Vec<str> = ["--sources", "[\"A\",\"B\"]", "--pass-filter= [\"COLOR\"]"]
     let expected_bracketed: Vec<str> = [
         "--source_objects",
@@ -82,6 +85,7 @@ test "normalize_bake_tokens preserves bracketed arrays and inline equals" {
         "--no-pass-direct=true",
         "--no-pass-indirect=false",
         "--no-pass-color=1",
+        "--pass_direct=false",
     ]
     let expected_inline: Vec<str> = [
         "--uv_map=UV-Main=1",
@@ -89,16 +93,19 @@ test "normalize_bake_tokens preserves bracketed arrays and inline equals" {
         "--no_pass_direct=true",
         "--no_pass_indirect=false",
         "--no_pass_color=1",
+        "--pass_direct=false",
     ]
     assert_vec_eq(normalize_bake_tokens(inline_eq, true), expected_inline)
 }
 
-test "normalize_bake_tokens csv edge cases and escaping" {
+test "normalize_bake_tokens passes raw csv values unchanged" {
     let tokens: Vec<str> = [
         "--material-slots",
         " 0 , +2 , -1 , ",
         "--material-slots=0,bad",
         "--material-slots=",
+        "--pass-filter=DIRECT,COLOR",
+        "--sources=a,b",
         "--sources",
         "A\"B, C\\D",
         "--sources",
@@ -107,10 +114,14 @@ test "normalize_bake_tokens csv edge cases and escaping" {
         "--high",
     ]
     let expected: Vec<str> = [
-        "--material_slots=[0,2,-1]",
-        "--material_slots=[\"0\",\"bad\"]",
-        "--material_slots=[]",
-        "--source_objects=[\"A\\\"B\",\"C\\\\D\"]",
+        "--material_slots",
+        " 0 , +2 , -1 , ",
+        "--material_slots=0,bad",
+        "--material_slots=",
+        "--pass_filter=DIRECT,COLOR",
+        "--source_objects=a,b",
+        "--source_objects",
+        "A\"B, C\\D",
         "--source_objects",
         "--format",
         "exr32",

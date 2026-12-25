@@ -42,24 +42,6 @@ pub struct RunOpts {
     pub qa: bool,
 }
 
-pub struct ProgramRunOpts {
-    pub help: bool,
-    pub plugin: Option<str>,
-    pub code: Option<str>,
-    pub path: Option<str>,
-    pub cwd: Option<str>,
-    pub root: Option<str>,
-    pub denoise: Option<bool>,
-    pub include_qa: Option<bool>,
-    pub inputs: Vec<str>,
-    pub script_args: Vec<ScriptArg>,
-    pub render: Option<str>,
-    pub views: Option<str>,
-    pub device: str,
-    pub spp: Option<u32>,
-    pub size: Option<(u32, u32)>,
-}
-
 pub struct ArgParseError {
     pub message: str,
 }
@@ -325,7 +307,15 @@ pub fn parse_run_opts(args: Vec<str>) -> RunOpts fails { ArgParseError } {
             let v = next_arg(args, mut i, "--device")?
             opts.device = validate_device(v)?
         } else if a == "--denoise" {
-            opts.denoise = true
+            if i + 1 < args.len() && (args[i + 1] == "true" || args[i + 1] == "false") {
+                i = i + 1
+                opts.denoise = args[i] == "true"
+            } else {
+                opts.denoise = true
+            }
+        } else if a.starts_with("--denoise=") {
+            let v = a[10..a.len()].clone()
+            opts.denoise = parse_bool_val(v, "--denoise")?
         } else if a == "--no-denoise" {
             opts.denoise = false
         } else if a == "--out" {
@@ -348,7 +338,19 @@ pub fn parse_run_opts(args: Vec<str>) -> RunOpts fails { ArgParseError } {
             opts.out_dir = Option.Some(move v)
         } else if a == "--no-qa" {
             opts.qa = false
-        } else if a == "--qa" || a == "--strict" || a == "--json" {
+        } else if a == "--include_qa" || a == "--include-qa" {
+            if i + 1 < args.len() && (args[i + 1] == "true" || args[i + 1] == "false") {
+                i = i + 1
+                opts.qa = args[i] == "true"
+            } else {
+                opts.qa = true
+            }
+        } else if a.starts_with("--include_qa=") || a.starts_with("--include-qa=") {
+            let v = a[13..a.len()].clone()
+            opts.qa = parse_bool_val(v, "--include-qa")?
+        } else if a == "--qa" {
+            opts.qa = true
+        } else if a == "--strict" || a == "--json" {
             // Accepted compatibility flags (matching crates/ba-cli/src/run_cmd.rs).
         } else if a != "-" && a.starts_with("-") {
             fail ArgParseError {
@@ -367,94 +369,6 @@ pub fn parse_run_opts(args: Vec<str>) -> RunOpts fails { ArgParseError } {
         fail ArgParseError {
             message: "error[BA404]: missing script path (or `-` for stdin / `--in file.blend`)\n  fix:  ba run scene.blood --render hero.png",
         }
-    }
-    opts
-}
-
-fn apply_program_run_kv(mut opts: ProgramRunOpts, key: str, val: str) fails { ArgParseError } {
-    if key == "plugin" {
-        opts.plugin = Option.Some(val.clone())
-    } else if key == "code" {
-        opts.code = Option.Some(val.clone())
-    } else if key == "path" {
-        opts.path = Option.Some(val.clone())
-    } else if key == "cwd" {
-        opts.cwd = Option.Some(val.clone())
-    } else if key == "root" {
-        opts.root = Option.Some(val.clone())
-    } else if key == "denoise" {
-        opts.denoise = Option.Some(parse_bool_val(val, "--denoise")?)
-    } else if key == "include_qa" || key == "include-qa" || key == "qa" {
-        opts.include_qa = Option.Some(parse_bool_val(val, "--include-qa")?)
-    } else if key == "in" || key == "input" || key == "open" {
-        opts.inputs.push(val.clone())
-    } else if key == "arg" || key == "set" {
-        let kv = parse_script_kv(val)?
-        opts.script_args.push(move kv)
-    } else if key == "render" || key == "still" || key == "sheet" {
-        opts.render = Option.Some(val.clone())
-    } else if key == "views" {
-        opts.views = Option.Some(val.clone())
-    } else if key == "device" {
-        opts.device = validate_device(val)?
-    } else if key == "spp" || key == "samples" {
-        opts.spp = Option.Some(parse_u32_strict(val, "error[BA404]: --spp expects an integer")?)
-    } else if key == "size" {
-        opts.size = Option.Some(parse_size(val)?)
-    } else {
-        fail ArgParseError { message: "Unknown parameter '${key}' for program.run" }
-    }
-}
-
-pub fn parse_program_run_opts(args: Vec<str>) -> ProgramRunOpts fails { ArgParseError } {
-    let opts = ProgramRunOpts {
-        help: false,
-        plugin: Option.None,
-        code: Option.None,
-        path: Option.None,
-        cwd: Option.None,
-        root: Option.None,
-        denoise: Option.None,
-        include_qa: Option.None,
-        inputs: Vec.new<str>(),
-        script_args: Vec.new<ScriptArg>(),
-        render: Option.None,
-        views: Option.None,
-        device: "CPU",
-        spp: Option.None,
-        size: Option.None,
-    }
-    let i: u64 = 0
-    while i < args.len() {
-        let a = args[i]
-        if a == "-h" || a == "--help" {
-            opts.help = true
-            return opts
-        } else if a == "--" {
-            parse_trailing_script_args(args, i + 1, mut opts.script_args)?
-            break
-        } else if a == "--denoise" {
-            opts.denoise = Option.Some(true)
-        } else if a == "--no-denoise" {
-            opts.denoise = Option.Some(false)
-        } else if a == "--include-qa" || a == "--qa" {
-            opts.include_qa = Option.Some(true)
-        } else if a == "--no-qa" {
-            opts.include_qa = Option.Some(false)
-        } else if a.starts_with("--") {
-            let rest = a[2..a.len()].clone()
-            if split_once_byte(rest, 61) is .Some(kv) {
-                apply_program_run_kv(mut opts, kv.0, kv.1)?
-            } else {
-                let v = next_arg(args, mut i, a)?
-                apply_program_run_kv(mut opts, rest, v)?
-            }
-        } else if split_once_byte(a, 61) is .Some(kv) {
-            apply_program_run_kv(mut opts, kv.0, kv.1)?
-        } else {
-            fail ArgParseError { message: "unexpected argument '${a}' for program.run" }
-        }
-        i = i + 1
     }
     opts
 }
@@ -526,10 +440,130 @@ fn read_stdin_all() -> Result<str, str> needs { std.sys.Stdio } {
     }
 }
 
-fn opt_nonempty(o: Option<str>) -> bool {
-    match o {
+struct HostCompiled {
+    compiled: CompiledBlood,
+    is_direct: bool,
+}
+
+fn compile_legacy_for_host(
+    runtime_root: str,
+    source: str,
+    display_name: str,
+    modules: Vec<LocalModule>,
+    pretty: bool,
+) -> Result<HostCompiled, i32> needs { ba_bridge.Bridge } {
+    let mod_kv = Vec.with_capacity<str>(modules.len() * 2)
+    for m in modules {
+        ba_bridge.push_kv(mut mod_kv, m.rel, m.content)
+    }
+    let rc = ba_bridge.Bridge.cli_compile_legacy_blood(
+        std.bytes.of_str(runtime_root),
+        std.bytes.of_str(source),
+        std.bytes.of_str(display_name),
+        ba_bridge.encode_bsl(mod_kv),
+    )
+    if rc == 0 {
+        let items = ba_bridge.decode_bsl(ba_bridge.take_out_bytes())
+        if items.len() < 4 {
+            return Result.Err(print_cli_err(
+                "INTERNAL_ERROR",
+                "cli_compile_legacy_blood returned malformed output",
+                "",
+                RUN_EXIT_FAILURE,
+                pretty,
+            ))
+        }
+        let hit = items[3] == "1" || items[3] == "true"
+        let c = CompiledBlood {
+            plugin_path: items[0].clone(),
+            artifact_hash: items[1].clone(),
+            compile_ms_str: items[2].clone(),
+            cache_hit: hit,
+        }
+        return Result.Ok(HostCompiled { compiled: move c, is_direct: false })
+    }
+    if rc == 1 {
+        let err = ba_bridge.take_err_str()
+        return Result.Err(print_cli_err("BLOOD_COMPILE_ERROR", err, "", RUN_EXIT_FAILURE, pretty))
+    }
+    if rc == 2 {
+        let items = ba_bridge.decode_bsl(ba_bridge.take_out_bytes())
+        let msg = if items.len() >= 1 && !items[0].is_empty() {
+            items[0].clone()
+        } else {
+            ba_bridge.take_err_str()
+        }
+        let hint = if items.len() >= 2 { items[1].clone() } else { "" }
+        return Result.Err(print_cli_err("BLOOD_COMPILE_ERROR", msg, hint, RUN_EXIT_FAILURE, pretty))
+    }
+    let err = ba_bridge.take_err_str()
+    Result.Err(print_cli_err("INTERNAL_ERROR", err, "", RUN_EXIT_FAILURE, pretty))
+}
+
+/// Probe the target host's direct-plugin capability, then compile either a
+/// direct (shared libba_ffi) plugin or a legacy BaHostApi plugin (for a
+/// statically-linked Rust ba-daemon). `compile_ms` is measured strictly inside
+/// the compile call, excluding the probe round-trip.
+fn run_uses_daemon(g: Globals) -> bool needs { std.sys.Env } {
+    if g.has_session || !g.socket.is_empty() || g.daemon {
+        return true
+    }
+    match std.sys.Env.var("BAKU_SESSION") {
         .Some(s) => !s.is_empty(),
         .None => false,
+    }
+}
+
+fn compile_for_host(
+    globals_bsl: [u8],
+    use_daemon: bool,
+    runtime_root: str,
+    source: str,
+    display_name: str,
+    modules: Vec<LocalModule>,
+    pretty: bool,
+) -> Result<HostCompiled, i32> needs { ba_bridge.Bridge, std.sys.Fs, std.sys.Env } {
+    // Ephemeral in-process `ba run` executes inside this Blood `ba` process
+    // (already linked against shared libba_ffi) and must not auto-start a daemon.
+    let probe: i32 = if use_daemon {
+        ba_bridge.Bridge.cli_probe_direct_host(globals_bsl)
+    } else {
+        1
+    }
+    if probe < 0 {
+        let err = ba_bridge.take_err_str()
+        if err == "AUTH_ERROR" || err == "PERMISSION_DENIED" {
+            return Result.Err(print_cli_err(err, "authentication failed: ${err}", "", RUN_EXIT_USAGE, pretty))
+        }
+        if err.starts_with("AUTH_ERROR:") {
+            return Result.Err(print_cli_err("AUTH_ERROR", err, "", RUN_EXIT_USAGE, pretty))
+        }
+        let msg = if err.is_empty() { "failed to probe daemon host" } else { err }
+        return Result.Err(print_cli_err("INTERNAL_ERROR", msg, "", RUN_EXIT_FAILURE, pretty))
+    }
+    if probe == 0 {
+        return compile_legacy_for_host(runtime_root, source, display_name, modules, pretty)
+    }
+    // probe == 1 (shared libba_ffi host; any ABI tag mismatch is reported by the
+    // daemon's BA_HOTLOAD_OTHER_BUILD guard) or probe == 2 (daemon unreachable;
+    // compile direct so syntax errors surface cleanly before RPC reports it).
+    let comp_res: Result<CompiledBlood, CompileFailure> = try {
+        let c = compile_or_cached_direct(runtime_root, source, display_name, modules)?
+        Result.Ok(move c)
+    } catch {
+        CompileFailure { message, fix_hint, is_toolchain } => {
+            Result.Err(CompileFailure { message, fix_hint, is_toolchain })
+        }
+    }
+    match comp_res {
+        .Ok(c) => Result.Ok(HostCompiled { compiled: move c, is_direct: true }),
+        .Err(err) => Result.Err(print_cli_err(
+            "BLOOD_COMPILE_ERROR",
+            err.message,
+            err.fix_hint,
+            RUN_EXIT_FAILURE,
+            pretty,
+        )),
     }
 }
 
@@ -619,21 +653,13 @@ pub fn exec_run(g: Globals, args: Vec<str>) -> i32
     }
 
     let runtime_root = resolve_runtime_root_for(g)
-    let comp_res: Result<CompiledBlood, CompileFailure> = try {
-        let c = compile_or_cached_direct(runtime_root, source, display_name, modules)?
-        Result.Ok(move c)
-    } catch {
-        CompileFailure { message, fix_hint, is_toolchain } => {
-            Result.Err(CompileFailure { message, fix_hint, is_toolchain })
-        }
+    let use_daemon = run_uses_daemon(g)
+    let host_comp = compile_for_host(globals_bsl, use_daemon, runtime_root, source, display_name, modules, g.pretty)
+    let .Ok(hc) = host_comp else {
+        return match host_comp { .Err(code) => code, .Ok(_) => RUN_EXIT_FAILURE }
     }
-    let .Ok(compiled) = comp_res else {
-        let err = match comp_res {
-            .Err(e) => e,
-            .Ok(_) => CompileFailure { message: "compile failed", fix_hint: "", is_toolchain: false },
-        }
-        return print_cli_err("BLOOD_COMPILE_ERROR", err.message, err.fix_hint, RUN_EXIT_FAILURE, g.pretty)
-    }
+    let compiled = hc.compiled
+    let is_direct = hc.is_direct
 
     let work_cwd = match opts.root {
         .Some(r) => abs_path(cwd, r),
@@ -642,7 +668,7 @@ pub fn exec_run(g: Globals, args: Vec<str>) -> i32
 
     let req = Vec.new<str>()
     ba_bridge.push_kv(mut req, "mode", "run")
-    ba_bridge.push_kv(mut req, "direct", "1")
+    ba_bridge.push_kv(mut req, "direct", bool_flag(is_direct))
     ba_bridge.push_kv(mut req, "plugin", compiled.plugin_path)
     ba_bridge.push_kv(mut req, "artifact_hash", compiled.artifact_hash)
     ba_bridge.push_kv(mut req, "compile_ms", compiled.compile_ms_str)
@@ -743,54 +769,60 @@ pub fn exec_program_run(g: Globals, args: Vec<str>) -> i32
     let t_all = ba_bridge.Bridge.monotonic_ns()
     let globals_bsl = globals_to_bsl(g)
 
-    let parsed: Result<ProgramRunOpts, ArgParseError> = try {
-        let o = parse_program_run_opts(args)?
-        Result.Ok(move o)
-    } catch {
-        ArgParseError { message } => Result.Err(ArgParseError { message })
+    let rc = ba_bridge.Bridge.cli_coerce_program_run(globals_bsl, ba_bridge.encode_bsl(args))
+    if rc == -100 {
+        return 0
     }
-    let .Ok(opts) = parsed else {
-        let msg = match parsed {
-            .Err(e) => e.message,
-            .Ok(_) => "invalid arguments",
-        }
-        return print_cli_err("VALIDATION_ERROR", msg, "", RUN_EXIT_USAGE, g.pretty)
+    if rc > 0 {
+        return rc
     }
-
-    if opts.help {
-        let da = Vec.new<str>()
-        da.push("program.run")
-        return ba_bridge.Bridge.cli_registry(ba_bridge.REG_DESCRIBE, globals_bsl, ba_bridge.encode_bsl(da))
-    }
-
-    let cwd_res = current_dir_checked()
-    let .Ok(cwd) = cwd_res else {
-        let msg = match cwd_res { .Err(e) => e, .Ok(_) => "cannot determine current directory" }
+    if rc < 0 {
+        let err = ba_bridge.take_err_str()
+        let msg = if err.is_empty() { "failed to parse program.run parameters" } else { err }
         return print_cli_err("INTERNAL_ERROR", msg, "", RUN_EXIT_FAILURE, g.pretty)
     }
 
-    let has_plugin = opt_nonempty(opts.plugin)
-    let has_code = opt_nonempty(opts.code)
-    let has_path = opt_nonempty(opts.path)
-    if has_plugin && (has_code || has_path) {
-        return print_cli_err(
-            "VALIDATION_ERROR",
-            "program.run accepts either plugin or code/path, not both",
-            "",
-            RUN_EXIT_USAGE,
-            g.pretty,
-        )
+    let items = ba_bridge.decode_bsl(ba_bridge.take_out_bytes())
+    let handle = ""
+    let has_code = ""
+    let code = ""
+    let has_path = ""
+    let path = ""
+    let has_plugin = ""
+    let plugin = ""
+    let i: u64 = 0
+    while i + 1 < items.len() {
+        let k = items[i]
+        let v = items[i + 1]
+        if k == "handle" {
+            handle = v.clone()
+        } else if k == "has_code" {
+            has_code = v.clone()
+        } else if k == "code" {
+            code = v.clone()
+        } else if k == "has_path" {
+            has_path = v.clone()
+        } else if k == "path" {
+            path = v.clone()
+        } else if k == "has_plugin" {
+            has_plugin = v.clone()
+        } else if k == "plugin" {
+            plugin = v.clone()
+        }
+        i = i + 2
     }
-    if has_code && has_path {
-        return print_cli_err(
-            "VALIDATION_ERROR",
-            "program.run accepts either code or path, not both",
-            "",
-            RUN_EXIT_USAGE,
-            g.pretty,
-        )
+
+    if has_plugin == "1" {
+        let req = Vec.new<str>()
+        ba_bridge.push_kv(mut req, "mode", "program.run")
+        ba_bridge.push_kv(mut req, "coerced_handle", handle)
+        ba_bridge.push_kv(mut req, "has_plugin", "1")
+        ba_bridge.push_kv(mut req, "plugin", plugin)
+        ba_bridge.push_kv(mut req, "start_ns", u64_to_str(t_all))
+        return ba_bridge.Bridge.cli_program_run_rpc(globals_bsl, ba_bridge.encode_bsl(req))
     }
-    if !has_plugin && !has_code && !has_path {
+
+    if has_code != "1" && has_path != "1" {
         return print_cli_err(
             "VALIDATION_ERROR",
             "program.run requires one of code, path or plugin",
@@ -800,131 +832,58 @@ pub fn exec_program_run(g: Globals, args: Vec<str>) -> i32
         )
     }
 
-    let plugin_path = ""
-    let artifact_hash = ""
-    let compile_ms_str = "0.00"
-    let cache_hit = false
+    let source = ""
     let display_name = ""
-
-    if has_plugin {
-        plugin_path = match opts.plugin { .Some(p) => p.clone(), .None => "" }
-        display_name = plugin_path.clone()
+    let modules = Vec.new<LocalModule>()
+    if has_code == "1" {
+        source = code
+        display_name = "<inline>"
     } else {
-        let source = ""
-        let modules = Vec.new<LocalModule>()
-        if has_code {
-            source = match opts.code { .Some(c) => c.clone(), .None => "" }
-            display_name = "<inline>"
-        } else {
-            let raw_path = match opts.path { .Some(p) => p.clone(), .None => "" }
-            let is_dir = is_dir_path(raw_path)
-            let entry = if is_dir { std.path.join(raw_path, "main.blood") } else { raw_path.clone() }
-            let text_res: Result<str, str> = try {
-                let t = std.sys.Fs.read_text(entry)?
-                Result.Ok(move t)
-            } catch {
-                std.sys.IoError { .. } => Result.Err("cannot read Blood program '${entry}'"),
-                std.Malformed { .. } => Result.Err("cannot read Blood program '${entry}': invalid UTF-8"),
-            }
-            match text_res {
-                .Ok(t) => { source = t }
-                .Err(msg) => {
-                    return print_cli_err("NOT_FOUND", msg, "", RUN_EXIT_NOT_FOUND, g.pretty)
-                }
-            }
-            let mods_res: Result<Vec<LocalModule>, str> = try {
-                let m = collect_local_modules(entry, is_dir)?
-                Result.Ok(move m)
-            } catch {
-                CompileFailure { message, .. } => Result.Err(message)
-            }
-            match mods_res {
-                .Ok(m) => { modules = m }
-                .Err(msg) => {
-                    return print_cli_err("VALIDATION_ERROR", msg, "", RUN_EXIT_USAGE, g.pretty)
-                }
-            }
-            display_name = if is_dir { entry } else { raw_path }
-        }
-
-        let runtime_root = resolve_runtime_root_for(g)
-        let comp_res: Result<CompiledBlood, CompileFailure> = try {
-            let c = compile_or_cached_direct(runtime_root, source, display_name, modules)?
-            Result.Ok(move c)
+        let is_dir = is_dir_path(path)
+        let entry = if is_dir { std.path.join(path, "main.blood") } else { path.clone() }
+        let text_res: Result<str, str> = try {
+            let t = std.sys.Fs.read_text(entry)?
+            Result.Ok(move t)
         } catch {
-            CompileFailure { message, fix_hint, is_toolchain } => {
-                Result.Err(CompileFailure { message, fix_hint, is_toolchain })
+            std.sys.IoError { .. } => Result.Err("cannot read Blood program '${entry}'"),
+            std.Malformed { .. } => Result.Err("cannot read Blood program '${entry}': invalid UTF-8"),
+        }
+        match text_res {
+            .Ok(t) => { source = t }
+            .Err(msg) => {
+                return print_cli_err("NOT_FOUND", msg, "", RUN_EXIT_NOT_FOUND, g.pretty)
             }
         }
-        let .Ok(compiled) = comp_res else {
-            let err = match comp_res {
-                .Err(e) => e,
-                .Ok(_) => CompileFailure { message: "compile failed", fix_hint: "", is_toolchain: false },
-            }
-            return print_cli_err("BLOOD_COMPILE_ERROR", err.message, err.fix_hint, RUN_EXIT_FAILURE, g.pretty)
+        let mods_res: Result<Vec<LocalModule>, str> = try {
+            let m = collect_local_modules(entry, is_dir)?
+            Result.Ok(move m)
+        } catch {
+            CompileFailure { message, .. } => Result.Err(message)
         }
-        plugin_path = compiled.plugin_path.clone()
-        artifact_hash = compiled.artifact_hash.clone()
-        compile_ms_str = compiled.compile_ms_str.clone()
-        cache_hit = compiled.cache_hit
+        match mods_res {
+            .Ok(m) => { modules = m }
+            .Err(msg) => {
+                return print_cli_err("VALIDATION_ERROR", msg, "", RUN_EXIT_USAGE, g.pretty)
+            }
+        }
+        display_name = if is_dir { entry } else { path }
     }
 
-    let work_cwd = if opt_nonempty(opts.cwd) {
-        match opts.cwd { .Some(c) => abs_path(cwd, c), .None => cwd.clone() }
-    } else if opt_nonempty(opts.root) {
-        match opts.root { .Some(r) => abs_path(cwd, r), .None => cwd.clone() }
-    } else {
-        cwd.clone()
+    let runtime_root = resolve_runtime_root_for(g)
+    let host_comp = compile_for_host(globals_bsl, true, runtime_root, source, display_name, modules, g.pretty)
+    let .Ok(hc) = host_comp else {
+        return match host_comp { .Err(exit_code) => exit_code, .Ok(_) => RUN_EXIT_FAILURE }
     }
 
     let req = Vec.new<str>()
     ba_bridge.push_kv(mut req, "mode", "program.run")
-    ba_bridge.push_kv(mut req, "direct", "1")
-    ba_bridge.push_kv(mut req, "has_plugin", bool_flag(has_plugin))
-    ba_bridge.push_kv(mut req, "plugin", plugin_path)
-    ba_bridge.push_kv(mut req, "artifact_hash", artifact_hash)
-    ba_bridge.push_kv(mut req, "compile_ms", compile_ms_str)
-    ba_bridge.push_kv(mut req, "cache_hit", bool_flag(cache_hit))
-    ba_bridge.push_kv(mut req, "display_name", display_name)
+    ba_bridge.push_kv(mut req, "coerced_handle", handle)
+    ba_bridge.push_kv(mut req, "has_plugin", "0")
+    ba_bridge.push_kv(mut req, "plugin", hc.compiled.plugin_path)
+    ba_bridge.push_kv(mut req, "artifact_hash", hc.compiled.artifact_hash)
+    ba_bridge.push_kv(mut req, "compile_ms", hc.compiled.compile_ms_str)
+    ba_bridge.push_kv(mut req, "cache_hit", bool_flag(hc.compiled.cache_hit))
+    ba_bridge.push_kv(mut req, "direct", bool_flag(hc.is_direct))
     ba_bridge.push_kv(mut req, "start_ns", u64_to_str(t_all))
-    ba_bridge.push_kv(mut req, "cwd", work_cwd)
-    if opts.root is .Some(r) {
-        ba_bridge.push_kv(mut req, "root", abs_path(cwd, r))
-    }
-    if opts.denoise is .Some(d) {
-        ba_bridge.push_kv(mut req, "denoise", bool_flag(d))
-    }
-    if opts.include_qa is .Some(q) {
-        ba_bridge.push_kv(mut req, "include_qa", bool_flag(q))
-    }
-    for inp in opts.inputs {
-        ba_bridge.push_kv(mut req, "input", abs_path(cwd, inp))
-    }
-    for sa in opts.script_args {
-        ba_bridge.push_kv(mut req, "arg_k", sa.key)
-        ba_bridge.push_kv(mut req, "arg_v", sa.val)
-    }
-
-    let spp: u32 = match opts.spp { .Some(v) => v, .None => 32 }
-    let wh: (u32, u32) = match opts.size { .Some(v) => v, .None => (960, 960) }
-    if opts.views is .Some(preset) {
-        let out_sheet = match opts.render {
-            .Some(p) => abs_path(cwd, p),
-            .None => std.path.join(cwd, "contact_sheet.png"),
-        }
-        ba_bridge.push_kv(mut req, "device", opts.device)
-        ba_bridge.push_kv(mut req, "views", preset)
-        ba_bridge.push_kv(mut req, "render", out_sheet)
-        ba_bridge.push_kv(mut req, "width", u32_to_str(wh.0))
-        ba_bridge.push_kv(mut req, "height", u32_to_str(wh.1))
-        ba_bridge.push_kv(mut req, "samples", u32_to_str(spp))
-    } else if opts.render is .Some(still_p) {
-        ba_bridge.push_kv(mut req, "device", opts.device)
-        ba_bridge.push_kv(mut req, "render", abs_path(cwd, still_p))
-        ba_bridge.push_kv(mut req, "width", u32_to_str(wh.0))
-        ba_bridge.push_kv(mut req, "height", u32_to_str(wh.1))
-        ba_bridge.push_kv(mut req, "samples", u32_to_str(spp))
-    }
-
     ba_bridge.Bridge.cli_program_run_rpc(globals_bsl, ba_bridge.encode_bsl(req))
 }

@@ -682,11 +682,108 @@ fn client_scenario(socket: &Path, config_path: &Path) {
     );
 }
 
+struct ChildGuard(std::process::Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if matches!(self.0.try_wait(), Ok(None)) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
+
+fn run_external_daemon(bin: &Path, root: &Path, socket: &Path, config_path: &Path) {
+    use std::process::{Command, Stdio};
+
+    let out_path = root.join("daemon.out");
+    let err_path = root.join("daemon.err");
+    let out_file = fs::File::create(&out_path).expect("create daemon stdout log");
+    let err_file = fs::File::create(&err_path).expect("create daemon stderr log");
+
+    let child = Command::new(bin)
+        .arg("--socket")
+        .arg(socket)
+        .args(["--session", "rs15-test", "--token", TOKEN, "--no-gpu"])
+        .args(["--idle-shutdown", "2"])
+        .arg("--config")
+        .arg(config_path)
+        .args(["--max-jobs", "64", "--log-level", "error"])
+        .env("BAKU_RUNTIME_DIR", root)
+        .env_remove("BAKU_GPU")
+        .env_remove("BA_INIT_GPU")
+        .env_remove("BAKU_TOKEN")
+        .env_remove("BAKU_CONFIG")
+        .env_remove("BAKU_IDLE_SHUTDOWN_SECS")
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(out_file))
+        .stderr(Stdio::from(err_file))
+        .spawn()
+        .unwrap_or_else(|e| panic!("spawn {}: {e}", bin.display()));
+    let mut guard = ChildGuard(child);
+
+    let ready_line = format!("READY {}", socket.display());
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Some(status) = guard.0.try_wait().expect("poll daemon") {
+            let stderr = fs::read_to_string(&err_path).unwrap_or_default();
+            panic!(
+                "daemon {} exited before READY with {status}: {stderr}",
+                bin.display()
+            );
+        }
+        let stdout = fs::read_to_string(&out_path).unwrap_or_default();
+        if socket.exists() && stdout.contains(&ready_line) {
+            break;
+        }
+        if Instant::now() >= deadline {
+            let stderr = fs::read_to_string(&err_path).unwrap_or_default();
+            panic!(
+                "daemon {} never printed {ready_line:?}; stdout={stdout:?} stderr={stderr:?}",
+                bin.display()
+            );
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    let client_socket = socket.to_path_buf();
+    let client_config = config_path.to_path_buf();
+    let client_result =
+        thread::spawn(move || client_scenario(&client_socket, &client_config)).join();
+    client_result.expect("client scenario failed");
+
+    let exit_deadline = Instant::now() + Duration::from_secs(15);
+    let status = loop {
+        if let Some(status) = guard.0.try_wait().expect("wait daemon") {
+            break status;
+        }
+        assert!(
+            Instant::now() < exit_deadline,
+            "daemon {} did not exit cleanly after idle shutdown",
+            bin.display()
+        );
+        thread::sleep(Duration::from_millis(25));
+    };
+    assert!(
+        status.success(),
+        "daemon {} exited with {status}: {}",
+        bin.display(),
+        fs::read_to_string(&err_path).unwrap_or_default()
+    );
+}
+
 #[test]
 fn rs15_daemon_end_to_end_without_gpu() {
     let root = temp_root();
     let socket = root.join("ba-rs15.sock");
     let config_path = root.join("config.json");
+
+    if let Some(bin) = std::env::var_os("BAKU_TEST_DAEMON_BIN").filter(|v| !v.is_empty()) {
+        run_external_daemon(Path::new(&bin), &root, &socket, &config_path);
+        assert!(!socket.exists(), "socket file must not survive shutdown");
+        let _ = fs::remove_dir_all(&root);
+        return;
+    }
 
     let client_socket = socket.clone();
     let client_config = config_path.clone();

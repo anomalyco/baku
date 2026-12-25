@@ -102,14 +102,20 @@ pub fn direct_script_package_manifest(ext_pkgs: Vec<ExtPkg>) -> str {
     s.push("    name: \"ba_script\"\n")
     s.push("    deps: [${joined}]\n")
     s.push("    ffi: .Some { value: Ffi {\n")
-    s.push("        symbols: [\"ba_blood_entry_direct\"]\n")
+    s.push("        symbols: [\"ba_blood_entry_direct\", \"ba_blood_direct_abi_tag\"]\n")
     s.push("    } }\n")
     s.push("}\n")
     s
 }
 
-pub fn generate_direct_entry(ns: str) -> str {
+pub fn generate_direct_entry(ns: str, abi_tag: u64) -> str {
+    let tag_s = ""
+    std.text.push_u64(mut tag_s, abi_tag)
     let s = "namespace ${ns}\n\n"
+    s.push("@export(\"ba_blood_direct_abi_tag\")\n")
+    s.push("pub fn ba_blood_direct_abi_tag() -> u64 {\n")
+    s.push("    ${tag_s}u64\n")
+    s.push("}\n\n")
     s.push("@export(\"ba_blood_entry_direct\")\n")
     s.push("pub fn ba_blood_entry_direct(scene: u64) -> i32 {\n")
     s.push("    provide { baku.Baku, baku.BakuExt, std.sys.Host } {\n")
@@ -122,6 +128,15 @@ pub fn generate_direct_entry(ns: str) -> str {
     s.push("    }\n")
     s.push("}\n")
     s
+}
+
+pub fn decode_os_arch_bsl(raw: [u8]) -> str {
+    let items = ba_bridge.decode_bsl(raw)
+    if items.len() >= 2 && !items[0].is_empty() && !items[1].is_empty() {
+        "${items[0]}-${items[1]}"
+    } else {
+        "linux-unknown"
+    }
 }
 
 pub fn dll_ext_for_os_arch(os_arch: str) -> str {
@@ -361,6 +376,37 @@ pub fn file_stem_of(rel: str) -> str {
     }
 }
 
+/// Build the exact preimage passed to BLAKE3 for the `.sdk-direct-hash` cache key.
+/// Changing any of these fields invalidates the cached base SDK digest.
+pub fn build_sdk_cache_key_input(
+    domain: str,
+    os_arch: str,
+    lib_path: str,
+    lib_stamp: str,
+    abi_tag: u64,
+    baku_manifest: str,
+    base_ws_manifest: str,
+    base_script_manifest: str,
+) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str(domain)
+    b.push_byte(0)
+    b.push_str(os_arch)
+    b.push_byte(0)
+    b.push_str(lib_path)
+    b.push_byte(0)
+    b.push_str(lib_stamp)
+    b.push_byte(0)
+    b.push_u64_le(abi_tag)
+    b.push_byte(0)
+    b.push_str(baku_manifest)
+    b.push_byte(0)
+    b.push_str(base_ws_manifest)
+    b.push_byte(0)
+    b.push_str(base_script_manifest)
+    std.bytes.Bytes.into_vec(move b)
+}
+
 /// Build the exact preimage passed to BLAKE3 for a direct Blood artifact.
 /// CLI script arguments (`-- key=val`, `--arg key=val`, `-- --flag`) are
 /// deliberately absent so parameterized runs reuse the same compiled library.
@@ -369,6 +415,7 @@ pub fn build_direct_artifact_hash_input(
     combined_sdk_hex: str,
     blood_stamp: str,
     lib_stamp: str,
+    abi_tag: u64,
     prepared_source: str,
     entry_source: str,
     prepared_modules: Vec<LocalModule>,
@@ -383,6 +430,8 @@ pub fn build_direct_artifact_hash_input(
     b.push_str(blood_stamp)
     b.push_byte(0)
     b.push_str(lib_stamp)
+    b.push_byte(0)
+    b.push_u64_le(abi_tag)
     b.push_byte(0)
     b.push_str(prepared_source)
     b.push_byte(0)
@@ -440,6 +489,36 @@ fn write_text_checked(path: str, content: str) needs { std.sys.Fs } fails { Comp
             }
         }
     }
+}
+
+fn write_stamp_atomic(target_path: str, content: str) needs { ba_bridge.Bridge, std.sys.Fs } {
+    let seed = std.sys.Fs.temp_seed("stamp")
+    let tmp_path = "${target_path}.tmp."
+    std.text.push_i64(mut tmp_path, seed.0.to_i64())
+    tmp_path.push(".")
+    std.text.push_u64(mut tmp_path, ba_bridge.Bridge.monotonic_ns())
+    let ok: bool = try {
+        std.sys.Fs.write(tmp_path, std.bytes.of_str(content))?
+        std.sys.Fs.rename(tmp_path, target_path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !ok {
+        let _: bool = try { std.sys.Fs.remove(tmp_path)?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+fn write_stamp_atomic_locked(cache_dir: str, target_path: str, content: str)
+    needs { ba_bridge.Bridge, std.sys.Fs }
+{
+    let lock_path = std.path.join(cache_dir, DIRECT_LOCK_NAME)
+    let lock_handle = ba_bridge.Bridge.file_lock_acquire(std.bytes.of_str(lock_path))
+    if lock_handle < 0 {
+        return
+    }
+    write_stamp_atomic(target_path, content)
+    ba_bridge.Bridge.file_lock_release(lock_handle)
 }
 
 fn mkdir_all_checked(path: str) needs { std.sys.Fs } fails { CompileFailure } {
@@ -759,7 +838,23 @@ fn sorted_dir_names(dir: str) -> Vec<str> needs { std.sys.Fs } fails { CompileFa
     names
 }
 
-fn hash_blood_pkg_dir(src: str, mut buf: std.bytes.Bytes) needs { std.sys.Fs } {
+pub fn join_pkg_rel(rel_prefix: str, name: str) -> str {
+    if rel_prefix.is_empty() {
+        name.clone()
+    } else {
+        "${rel_prefix}/${name}"
+    }
+}
+
+pub fn push_pkg_file_hash_entry(mut buf: std.bytes.Bytes, rel_path: str, bytes: [u8]) {
+    buf.push_str(rel_path)
+    buf.push_byte(0)
+    buf.push_u64_le(bytes.len())
+    buf.push_bytes(bytes)
+    buf.push_byte(0)
+}
+
+pub fn hash_blood_pkg_dir(src: str, rel_prefix: str, mut buf: std.bytes.Bytes) needs { std.sys.Fs } {
     let entries = try { std.sys.Fs.list(src)? } catch { std.sys.IoError { .. } => { return } }
     let names = Vec.with_capacity<str>(entries.len())
     for e in entries {
@@ -770,15 +865,13 @@ fn hash_blood_pkg_dir(src: str, mut buf: std.bytes.Bytes) needs { std.sys.Fs } {
     names.sort()
     for name in names {
         let path = std.path.join(src, name)
+        let rel = join_pkg_rel(rel_prefix, name)
         if is_dir_path(path) {
-            hash_blood_pkg_dir(path, mut buf)
+            hash_blood_pkg_dir(path, rel, mut buf)
         } else if is_file_path(path) {
             let ok = try {
                 let bytes = std.sys.Fs.read(path)?
-                buf.push_str(name)
-                buf.push_byte(0)
-                buf.push_bytes(bytes)
-                buf.push_byte(0)
+                push_pkg_file_hash_entry(mut buf, rel, bytes)
                 true
             } catch {
                 std.sys.IoError { .. } => false
@@ -1122,16 +1215,11 @@ pub fn compile_or_cached_direct(
     }
     if !stamp_ok {
         verify_blood_version(blood_bin)?
-        let _: bool = try {
-            std.sys.Fs.write(ver_stamp_path, std.bytes.of_str(expected_stamp))?
-            true
-        } catch {
-            std.sys.IoError { .. } => false
-        }
+        write_stamp_atomic_locked(cache_dir, ver_stamp_path, expected_stamp)
     }
 
     let os_arch = if ba_bridge.Bridge.os_arch() == 0 {
-        ba_bridge.take_out_str()
+        decode_os_arch_bsl(ba_bridge.take_out_bytes())
     } else {
         "linux-unknown"
     }
@@ -1140,16 +1228,40 @@ pub fn compile_or_cached_direct(
     let lib_dir = lib_info.0
     let lib_path = lib_info.1
     let lib_stamp = file_stamp_of(lib_path)
+    let abi_tag = ba_bridge.Bridge.direct_abi_tag()
 
     let ext_pkgs = load_ext_packages()
     let baku_manifest = direct_baku_package_manifest()
-    let ws_manifest = direct_workspace_manifest(ext_pkgs)
-    let script_manifest = direct_script_package_manifest(ext_pkgs)
+    let empty_exts = Vec.new<ExtPkg>()
+    let base_ws_manifest = direct_workspace_manifest(empty_exts)
+    let base_script_manifest = direct_script_package_manifest(empty_exts)
+    let ws_manifest = if ext_pkgs.is_empty() {
+        base_ws_manifest.clone()
+    } else {
+        direct_workspace_manifest(ext_pkgs)
+    }
+    let script_manifest = if ext_pkgs.is_empty() {
+        base_script_manifest.clone()
+    } else {
+        direct_script_package_manifest(ext_pkgs)
+    }
 
-    // Cache the embedded SDK BLAKE3 digest keyed by (lib_path, lib_stamp) so warm
-    // artifact cache hits avoid copying and decoding all SDK .blood files over FFI.
+    // Cache the embedded SDK BLAKE3 digest keyed by domain, os_arch, libba_ffi
+    // path/stamp, abi_tag, and base manifests so warm artifact cache hits avoid
+    // copying and decoding all SDK .blood files over FFI while never going stale.
+    let sdk_key_input = build_sdk_cache_key_input(
+        DIRECT_SDK_DOMAIN,
+        os_arch,
+        lib_path,
+        lib_stamp,
+        abi_tag,
+        baku_manifest,
+        base_ws_manifest,
+        base_script_manifest,
+    )
+    let sdk_key_hex = blake3_hex_of(sdk_key_input)?
     let sdk_hash_path = std.path.join(cache_dir, ".sdk-direct-hash")
-    let sdk_hash_prefix = "${lib_path}|${lib_stamp}\n"
+    let sdk_hash_prefix = "${sdk_key_hex}\n"
     let cached_base_sdk = try {
         let raw = std.sys.Fs.read_text(sdk_hash_path)?
         if raw.starts_with(sdk_hash_prefix) && raw.len() == sdk_hash_prefix.len() + 64 {
@@ -1173,7 +1285,14 @@ pub fn compile_or_cached_direct(
         base_buf.push_byte(0)
         base_buf.push_str(os_arch)
         base_buf.push_byte(0)
+        base_buf.push_u64_le(abi_tag)
+        base_buf.push_byte(0)
         base_buf.push_str(baku_manifest)
+        base_buf.push_byte(0)
+        base_buf.push_str(base_ws_manifest)
+        base_buf.push_byte(0)
+        base_buf.push_str(base_script_manifest)
+        base_buf.push_byte(0)
         for f in loaded_sdk {
             base_buf.push_str(f.name)
             base_buf.push_byte(0)
@@ -1182,12 +1301,7 @@ pub fn compile_or_cached_direct(
         }
         let hex = blake3_hex_of(base_buf.view_of())?
         let stamp_body = "${sdk_hash_prefix}${hex}"
-        let _: bool = try {
-            std.sys.Fs.write(sdk_hash_path, std.bytes.of_str(stamp_body))?
-            true
-        } catch {
-            std.sys.IoError { .. } => false
-        }
+        write_stamp_atomic_locked(cache_dir, sdk_hash_path, stamp_body)
         hex
     }
 
@@ -1204,7 +1318,7 @@ pub fn compile_or_cached_direct(
             sdk_buf.push_str("ext:")
             sdk_buf.push_str(pkg.name)
             sdk_buf.push_byte(0)
-            hash_blood_pkg_dir(pkg.dir, mut sdk_buf)
+            hash_blood_pkg_dir(pkg.dir, "", mut sdk_buf)
         }
         blake3_hex_of(sdk_buf.view_of())?
     }
@@ -1230,13 +1344,14 @@ pub fn compile_or_cached_direct(
         let pm = prepare_module_source(m.content, ns, ext_pkg_names, local_mod_names)
         prepared_modules.push(LocalModule { rel: m.rel.clone(), content: move pm })
     }
-    let entry_source = generate_direct_entry(ns)
+    let entry_source = generate_direct_entry(ns, abi_tag)
 
     let hash_input = build_direct_artifact_hash_input(
         os_arch,
         combined_sdk_hex,
         blood_stamp,
         lib_stamp,
+        abi_tag,
         prepared_source,
         entry_source,
         prepared_modules,

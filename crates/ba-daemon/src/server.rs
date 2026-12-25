@@ -95,6 +95,7 @@ pub(crate) enum ActorMsg {
 /// State shared between the accept loop, connection threads and the actor.
 pub(crate) struct Shared {
     pub scene_revision: Mutex<u64>,
+    pub producer_generation: AtomicU64,
     pub changed: std::sync::Condvar,
     pub bku2_blobs: Arc<bku2_session::BlobCas>,
     pub last_actor_role: AtomicU8,
@@ -173,6 +174,7 @@ impl Shared {
             shutdown: AtomicBool::new(false),
             connections: AtomicUsize::new(0),
             scene_revision: Default::default(),
+            producer_generation: AtomicU64::new(0),
             changed: Default::default(),
             bku2_blobs: Default::default(),
             last_actor_role: AtomicU8::new(1),
@@ -876,7 +878,7 @@ fn connection_loop(
     tx: Sender<ActorMsg>,
     opts: Arc<ServerOptions>,
 ) {
-    connection_loop_with_preface(writer, shared, tx, opts, None);
+    connection_loop_with_preface(writer, shared, tx, opts, None, false);
 }
 
 pub(crate) fn connection_loop_with_preface(
@@ -885,14 +887,19 @@ pub(crate) fn connection_loop_with_preface(
     tx: Sender<ActorMsg>,
     opts: Arc<ServerOptions>,
     mut initial_preface: Option<Vec<u8>>,
+    already_counted: bool,
 ) {
-    shared.connections.fetch_add(1, Ordering::SeqCst);
+    if !already_counted {
+        shared.connections.fetch_add(1, Ordering::SeqCst);
+    }
     let _ = writer.set_write_timeout(Some(Duration::from_secs(30)));
 
     let reader = match writer.try_clone() {
         Ok(reader) => Arc::new(reader),
         Err(_) => {
-            shared.connections.fetch_sub(1, Ordering::SeqCst);
+            if !already_counted {
+                shared.connections.fetch_sub(1, Ordering::SeqCst);
+            }
             return;
         }
     };
@@ -1279,7 +1286,9 @@ pub(crate) fn connection_loop_with_preface(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&conn_id);
-    shared.connections.fetch_sub(1, Ordering::SeqCst);
+    if !already_counted {
+        shared.connections.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// One admitted request (see [`Shared::in_flight`] and [`Shared::begin_park`]): the guard

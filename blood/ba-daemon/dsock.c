@@ -9,6 +9,9 @@
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE
+#endif
 #endif
 
 #include <dirent.h>
@@ -28,6 +31,11 @@
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
+
+#define DSOCK_POLLIN_BIT  ((int16_t)1)
+#define DSOCK_POLLOUT_BIT ((int16_t)4)
+#define DSOCK_POLLERR_BIT ((int16_t)8)
+#define DSOCK_STACK_PFDS  64
 
 static volatile sig_atomic_t g_stop_sig = 0;
 static _Thread_local int g_last_errno = 0;
@@ -84,6 +92,74 @@ static void dsock_set_nosigpipe(int fd) {
 #else
     (void)fd;
 #endif
+}
+
+static size_t dsock_clamp_io(size_t want) {
+#ifdef SSIZE_MAX
+    if (want > (size_t)SSIZE_MAX) {
+        return (size_t)SSIZE_MAX;
+    }
+#endif
+    return want;
+}
+
+/* Nonblocking single read: uses recv(..., MSG_DONTWAIT) on sockets, and
+ * temporarily toggles O_NONBLOCK for non-socket fds (pipes/files). */
+static ssize_t dsock_read_nb_fd(int fd, uint8_t *buf, size_t want) {
+    ssize_t r = recv(fd, buf, want, MSG_DONTWAIT);
+    if (r < 0 && errno == ENOTSOCK) {
+        int flags = fcntl(fd, F_GETFL);
+        int toggled = 0;
+        if (flags >= 0 && (flags & O_NONBLOCK) == 0) {
+            if (fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0) {
+                toggled = 1;
+            }
+        }
+        r = read(fd, buf, want);
+        int saved = errno;
+        if (toggled) {
+            (void)fcntl(fd, F_SETFL, flags);
+        }
+        errno = saved;
+    }
+    return r;
+}
+
+/* Nonblocking single write: uses send(..., MSG_DONTWAIT | MSG_NOSIGNAL) on
+ * sockets, and temporarily toggles O_NONBLOCK for non-socket fds. */
+static ssize_t dsock_write_nb_fd(int fd, const uint8_t *buf, size_t want) {
+    int send_flags = MSG_DONTWAIT;
+#ifdef MSG_NOSIGNAL
+    send_flags |= MSG_NOSIGNAL;
+#endif
+    ssize_t w = send(fd, buf, want, send_flags);
+    if (w < 0 && errno == ENOTSOCK) {
+        int flags = fcntl(fd, F_GETFL);
+        int toggled = 0;
+        if (flags >= 0 && (flags & O_NONBLOCK) == 0) {
+            if (fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0) {
+                toggled = 1;
+            }
+        }
+        w = write(fd, buf, want);
+        int saved = errno;
+        if (toggled) {
+            (void)fcntl(fd, F_SETFL, flags);
+        }
+        errno = saved;
+    }
+    return w;
+}
+
+static void dsock_put_u64_le(uint8_t *dst, uint64_t v) {
+    dst[0] = (uint8_t)(v & 0xffU);
+    dst[1] = (uint8_t)((v >> 8) & 0xffU);
+    dst[2] = (uint8_t)((v >> 16) & 0xffU);
+    dst[3] = (uint8_t)((v >> 24) & 0xffU);
+    dst[4] = (uint8_t)((v >> 32) & 0xffU);
+    dst[5] = (uint8_t)((v >> 40) & 0xffU);
+    dst[6] = (uint8_t)((v >> 48) & 0xffU);
+    dst[7] = (uint8_t)((v >> 56) & 0xffU);
 }
 
 static char *dsock_dup_cpath(const uint8_t *path, size_t path_len) {
@@ -153,6 +229,62 @@ int32_t ba_dsock_set_blocking(int32_t fd, int32_t blocking) {
     return 0;
 }
 
+int64_t ba_dsock_recv_nb(int32_t fd, uint8_t *buf, size_t buf_cap) {
+    if (fd < 0) {
+        g_last_errno = EBADF;
+        return -1;
+    }
+    if (buf_cap == 0) {
+        return 0;
+    }
+    if (!buf) {
+        g_last_errno = EINVAL;
+        return -1;
+    }
+    size_t want = dsock_clamp_io(buf_cap);
+    ssize_t r = dsock_read_nb_fd((int)fd, buf, want);
+    if (r > 0) {
+        return (int64_t)r;
+    }
+    if (r == 0) {
+        return 0;
+    }
+    if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+        return -2;
+    }
+    g_last_errno = errno;
+    return -1;
+}
+
+int64_t ba_dsock_send_nb(int32_t fd, const uint8_t *buf, size_t buf_len, uint64_t off) {
+    if (fd < 0) {
+        g_last_errno = EBADF;
+        return -1;
+    }
+    if (off >= (uint64_t)buf_len) {
+        return 0;
+    }
+    if (!buf) {
+        g_last_errno = EINVAL;
+        return -1;
+    }
+    dsock_set_nosigpipe((int)fd);
+    size_t want = dsock_clamp_io(buf_len - (size_t)off);
+    ssize_t w = dsock_write_nb_fd((int)fd, buf + (size_t)off, want);
+    if (w > 0) {
+        return (int64_t)w;
+    }
+    if (w == 0) {
+        g_last_errno = EPIPE;
+        return -1;
+    }
+    if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+        return -2;
+    }
+    g_last_errno = errno;
+    return -1;
+}
+
 int64_t ba_dsock_read_exact(int32_t fd, uint8_t *buf, size_t buf_cap, uint64_t n, int32_t timeout_ms) {
     if (fd < 0) {
         g_last_errno = EBADF;
@@ -205,13 +337,8 @@ int64_t ba_dsock_read_exact(int32_t fd, uint8_t *buf, size_t buf_cap, uint64_t n
             return -1;
         }
 
-        size_t want = (size_t)(n - got);
-#ifdef SSIZE_MAX
-        if (want > (size_t)SSIZE_MAX) {
-            want = (size_t)SSIZE_MAX;
-        }
-#endif
-        ssize_t r = read((int)fd, buf + got, want);
+        size_t want = dsock_clamp_io((size_t)(n - got));
+        ssize_t r = dsock_read_nb_fd((int)fd, buf + got, want);
         if (r > 0) {
             got += (uint64_t)r;
         } else if (r == 0) {
@@ -258,11 +385,6 @@ int64_t ba_dsock_write_all(int32_t fd, const uint8_t *buf, size_t buf_len, int32
         deadline_ms = dsock_now_ms() + (uint64_t)timeout_ms;
     }
 
-    int send_flags = 0;
-#ifdef MSG_NOSIGNAL
-    send_flags |= MSG_NOSIGNAL;
-#endif
-
     size_t sent = 0;
     while (sent < buf_len) {
         int wait_ms = dsock_remaining_ms(timeout_ms, deadline_ms);
@@ -297,16 +419,8 @@ int64_t ba_dsock_write_all(int32_t fd, const uint8_t *buf, size_t buf_len, int32
             return -1;
         }
 
-        size_t want = buf_len - sent;
-#ifdef SSIZE_MAX
-        if (want > (size_t)SSIZE_MAX) {
-            want = (size_t)SSIZE_MAX;
-        }
-#endif
-        ssize_t w = send((int)fd, buf + sent, want, send_flags);
-        if (w < 0 && errno == ENOTSOCK) {
-            w = write((int)fd, buf + sent, want);
-        }
+        size_t want = dsock_clamp_io(buf_len - sent);
+        ssize_t w = dsock_write_nb_fd((int)fd, buf + sent, want);
         if (w > 0) {
             sent += (size_t)w;
         } else if (w == 0) {
@@ -386,6 +500,29 @@ int32_t ba_dsock_unlink_path(const uint8_t *path, size_t path_len) {
     }
     g_last_errno = saved;
     return -1;
+}
+
+/* Match crates/ba-daemon/src/lib.rs::file_identity (std::fs::metadata -> stat). */
+int32_t ba_dsock_stat_id(const uint8_t *path, size_t path_len, uint8_t *out16, size_t out16_len) {
+    if (!out16 || out16_len < 16) {
+        g_last_errno = EINVAL;
+        return -1;
+    }
+    char *copy = dsock_dup_cpath(path, path_len);
+    if (!copy) {
+        return -1;
+    }
+    struct stat st;
+    int rc = stat(copy, &st);
+    int saved = errno;
+    free(copy);
+    if (rc != 0) {
+        g_last_errno = saved;
+        return -1;
+    }
+    dsock_put_u64_le(out16, (uint64_t)st.st_dev);
+    dsock_put_u64_le(out16 + 8, (uint64_t)st.st_ino);
+    return 0;
 }
 
 int32_t ba_dsock_listen_unix(const uint8_t *path, size_t path_len, int32_t backlog) {
@@ -475,7 +612,7 @@ int32_t ba_dsock_accept_unix(int32_t listen_fd) {
         return -1;
     }
     dsock_set_nosigpipe(cfd);
-    if (ba_dsock_set_blocking((int32_t)cfd, 1) < 0) {
+    if (ba_dsock_set_blocking((int32_t)cfd, 0) < 0) {
         int saved = g_last_errno;
         (void)close(cfd);
         g_last_errno = saved;
@@ -513,6 +650,87 @@ int32_t ba_dsock_poll_read(int32_t fd, int32_t timeout_ms) {
         return 1;
     }
     return 0;
+}
+
+int32_t ba_dsock_poll_many(
+    const int32_t *fds,
+    size_t fds_len,
+    const int16_t *events,
+    size_t events_len,
+    int16_t *revents,
+    size_t revents_len,
+    uint32_t nfds,
+    int32_t timeout_ms
+) {
+    size_t count = (size_t)nfds;
+    if (count > fds_len || count > events_len || count > revents_len) {
+        g_last_errno = EINVAL;
+        return -1;
+    }
+    if (count > 0 && (!fds || !events || !revents)) {
+        g_last_errno = EINVAL;
+        return -1;
+    }
+
+    struct pollfd stack_pfds[DSOCK_STACK_PFDS];
+    struct pollfd *pfds = stack_pfds;
+    if (count > DSOCK_STACK_PFDS) {
+        if (count > SIZE_MAX / sizeof(struct pollfd)) {
+            g_last_errno = ENOMEM;
+            return -1;
+        }
+        pfds = (struct pollfd *)malloc(count * sizeof(struct pollfd));
+        if (!pfds) {
+            g_last_errno = ENOMEM;
+            return -1;
+        }
+    }
+
+    for (size_t i = 0; i < count; i++) {
+        short ev = 0;
+        if ((events[i] & DSOCK_POLLIN_BIT) != 0) {
+            ev = (short)(ev | POLLIN);
+        }
+        if ((events[i] & DSOCK_POLLOUT_BIT) != 0) {
+            ev = (short)(ev | POLLOUT);
+        }
+        pfds[i].fd = (int)fds[i];
+        pfds[i].events = ev;
+        pfds[i].revents = 0;
+        revents[i] = 0;
+    }
+
+    int rc = poll(count > 0 ? pfds : NULL, (nfds_t)count, (int)timeout_ms);
+    if (rc < 0) {
+        int saved = errno;
+        if (pfds != stack_pfds) {
+            free(pfds);
+        }
+        if (saved == EINTR && timeout_ms != 0) {
+            return 0;
+        }
+        g_last_errno = saved;
+        return -1;
+    }
+
+    for (size_t i = 0; i < count; i++) {
+        int16_t out = 0;
+        if ((pfds[i].revents & POLLIN) != 0) {
+            out = (int16_t)(out | DSOCK_POLLIN_BIT);
+        }
+        if ((pfds[i].revents & POLLOUT) != 0) {
+            out = (int16_t)(out | DSOCK_POLLOUT_BIT);
+        }
+        if ((pfds[i].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+            out = (int16_t)(out | DSOCK_POLLERR_BIT);
+        }
+        revents[i] = out;
+    }
+
+    if (pfds != stack_pfds) {
+        free(pfds);
+    }
+    return (int32_t)rc;
 }
 
 int32_t ba_dsock_install_signals(void) {
