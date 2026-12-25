@@ -71,7 +71,7 @@ pub(super) fn ensure_overlay_mesh(ctx: &mut engine::EngineCtx<'_>, id: u32) -> R
         )));
     }
     let geometry = engine::mesh_ops::dom_to_writer_geo(&dom_geo);
-    let matrix = ctx.world_matrix(obj);
+    let matrix = ctx.evaluated_world_matrix(obj)?;
     let transform = scene::transform_from_mat4(matrix).map_err(engine)?;
     if let Some(&mapped) = ctx.overlay.obj_map.get(&obj) {
         let doc = ctx.overlay.ensure_doc();

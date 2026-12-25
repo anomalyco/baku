@@ -6224,3 +6224,58 @@ fn imported_materials_keep_their_images() {
     std::fs::write(dir.path().join("sign.blend"), glb.exact_save()).unwrap();
     assert_eq!(look(&import("sign.blend", 0)), (nodes, images));
 }
+
+/// Bounds of an object that moves are those of the current frame, as in a standalone scene.
+/// What stands on it or looks at it goes by them.
+#[test]
+fn direct_engine_bounds_follow_keys_parents_and_constraints() {
+    // Boxes of one unit: one that moves, its child, one that looks up where the first is.
+    let build = |scene: u64| -> [u32; 3] {
+        let mut ids = [0; 3];
+        for (id, name) in ids.iter_mut().zip([c"Cart", c"Load", c"Copy"]) {
+            ok(
+                unsafe { ba_scene_primitive(scene, name.as_ptr(), 0, 1.0, 1.0, 1.0, 0, id) },
+                "box",
+            );
+        }
+        let [cart, load, copy] = ids;
+        ok(ba_scene_pose(scene, load, 0, 0, 0.0, 0.0, 1.0), "pose");
+        ok(ba_scene_parent(scene, load, cart), "parent");
+        for (frame, x) in [(0, 0.0), (10, 5.0)] {
+            ok(ba_scene_pose(scene, cart, 3, frame, x, 0.0, x), "key");
+        }
+        ok(ba_object_add_constraint(scene, copy, 1, load, 1.0, 0, 2), "constraint");
+        ids
+    };
+    let places = |scene: u64, ids: [u32; 3]| {
+        for (frame, x) in [(0, 0.0), (10, 5.0), (4, 2.0)] {
+            ok(ba_scene_frame(scene, frame), "frame");
+            for (id, up) in ids.into_iter().zip([0.0, 1.0, 1.0]) {
+                let z = x + up;
+                let bounds = object_bounds(scene, id, true);
+                assert_bounds(bounds, [x - 0.5, -0.5, z - 0.5], [x + 0.5, 0.5, z + 0.5]);
+            }
+        }
+    };
+    let mut standalone = 0;
+    ok(unsafe { ba_scene_new(&mut standalone) }, "scene_new");
+    let ids = build(standalone);
+    places(standalone, ids);
+    unsafe { ba_scene_free(standalone) };
+
+    let mut engine = NativeEngine::new().unwrap();
+    on_scene(&mut engine, &mut EngineOverlay::default(), |scene| {
+        let ids = build(scene);
+        places(scene, ids);
+        // Where it was put is another question.
+        assert_bounds(object_bounds(scene, ids[0], false), [-0.5; 3], [0.5; 3]);
+        let mut cup = 0;
+        ok(
+            unsafe { ba_scene_primitive(scene, c"Cup".as_ptr(), 0, 1.0, 1.0, 1.0, 0, &mut cup) },
+            "box",
+        );
+        ok(ba_scene_frame(scene, 10), "frame");
+        ok(ba_object_place_on(scene, cup, ids[0], 0.0), "place on");
+        assert_bounds(object_bounds(scene, cup, true), [-0.5, -0.5, 5.5], [0.5, 0.5, 6.5]);
+    });
+}

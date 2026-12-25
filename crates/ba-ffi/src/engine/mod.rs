@@ -1046,12 +1046,32 @@ impl EngineCtx<'_> {
         result
     }
 
-    pub fn world_bounds(&self, obj: Handle, evaluated: bool) -> Result<BaBounds> {
+    /// Where an object is at the scene's frame, with its keys, drivers and constraints and
+    /// those of its parents. [`Self::world_matrix`] is where it was put.
+    pub fn evaluated_world_matrix(&mut self, obj: Handle) -> Result<Mat4> {
+        let time = self.engine.frame() as f32 + self.engine.subframe();
+        if let Some(world) = self.world_matrix_at_frame(obj, time) {
+            return Ok(world);
+        }
+        let snapshot = self.engine_snapshot_without_overlay(None)?;
+        let name = self.object_name_str(obj);
+        let entity = self.engine.object_entity_id(&name).and_then(|id| snapshot.entity(id));
+        // An object that no scene shows has no evaluated place.
+        Ok(entity.map_or_else(
+            || self.world_matrix(obj),
+            |entity| crate::garment::affine(entity.transform),
+        ))
+    }
+
+    pub fn world_bounds(&mut self, obj: Handle, evaluated: bool) -> Result<BaBounds> {
         let corners = self
             .engine
             .object_bound_box(obj, evaluated)
             .map_err(shim_err)?;
-        let matrix = self.world_matrix(obj);
+        let matrix = match evaluated {
+            true => self.evaluated_world_matrix(obj)?,
+            false => self.world_matrix(obj),
+        };
         let mut lo = [f32::INFINITY; 3];
         let mut hi = [f32::NEG_INFINITY; 3];
         for corner in corners {
