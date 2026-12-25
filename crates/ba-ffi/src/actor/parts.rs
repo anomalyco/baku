@@ -195,6 +195,14 @@ fn linear(byte: u8) -> f32 {
     }
 }
 
+/// Whether the parts name a material that the document has not got.
+pub(super) fn lacks_materials(engine: &NativeEngine, output: &EvalOutput) -> bool {
+    let meshes = output.meshes.iter().flat_map(|mesh| &mesh.materials);
+    let names = meshes.chain(output.curves.iter().map(|curves| &curves.material));
+    let wanted: HashSet<&String> = names.filter(|name| !name.is_empty()).collect();
+    (wanted.into_iter()).any(|name| engine.find(Kind::Material, name).is_err())
+}
+
 /// A named material, or the part's own plain one when it names none.
 fn material(
     engine: &mut NativeEngine,

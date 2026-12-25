@@ -198,7 +198,8 @@ struct ActiveEngine {
     engine: *mut NativeEngine,
     overlay: *mut EngineOverlay,
     edited: *mut bool,
-    map: EngineHandleMap,
+    /// Taken while a call works on the engine.
+    map: Option<EngineHandleMap>,
 }
 
 thread_local! {
@@ -242,7 +243,7 @@ fn with_engine_scene_inner<T>(
             engine: engine as *mut NativeEngine,
             overlay: overlay as *mut EngineOverlay,
             edited: &mut edited as *mut bool,
-            map: EngineHandleMap::default(),
+            map: Some(EngineHandleMap::default()),
         });
         depth
     });
@@ -301,52 +302,64 @@ pub(crate) fn free_owned_engine(scene: u64) -> Result {
     remove(&OWNED_ENGINES, scene)
 }
 
+/// The map of an active scene, given back when the call that works on it ends.
+struct Lent {
+    scene: u64,
+    map: EngineHandleMap,
+}
+
+impl Drop for Lent {
+    fn drop(&mut self) {
+        let map = std::mem::take(&mut self.map);
+        let _ = ACTIVE_ENGINE.try_with(|stack| {
+            if let Ok(mut stack) = stack.try_borrow_mut()
+                && let Some(entry) = stack.iter_mut().rev().find(|e| e.scene == self.scene)
+            {
+                entry.map = Some(map);
+            }
+        });
+    }
+}
+
+fn lend(scene: u64) -> Result<(Lent, *mut NativeEngine, *mut EngineOverlay, *mut bool)> {
+    ACTIVE_ENGINE
+        .try_with(|stack| {
+            let mut stack = (stack.try_borrow_mut())
+                .map_err(|_| engine("active engine is already borrowed"))?;
+            let entry = stack
+                .iter_mut()
+                .rev()
+                .find(|entry| entry.scene == scene)
+                .ok_or_else(|| {
+                    (
+                        BaStatus::InvalidHandle,
+                        "unknown or freed engine scene".to_owned(),
+                    )
+                })?;
+            let map = (entry.map.take())
+                .ok_or_else(|| engine("active engine is already borrowed"))?;
+            Ok((Lent { scene, map }, entry.engine, entry.overlay, entry.edited))
+        })
+        .unwrap_or_else(|_| Err(engine("active engine thread state is unavailable")))
+}
+
 pub(crate) fn with_engine<V>(
     scene: u64,
     f: impl FnOnce(&mut EngineCtx<'_>) -> Result<V>,
 ) -> Result<V> {
     if is_borrowed_engine_scene(scene) {
-        ACTIVE_ENGINE
-            .try_with(|stack| {
-                let mut stack = match stack.try_borrow_mut() {
-                    Ok(stack) => stack,
-                    Err(_) => {
-                        return Err((
-                            BaStatus::Engine,
-                            "active engine is already borrowed".to_owned(),
-                        ));
-                    }
-                };
-                let entry = stack
-                    .iter_mut()
-                    .rev()
-                    .find(|entry| entry.scene == scene)
-                    .ok_or_else(|| {
-                        (
-                            BaStatus::InvalidHandle,
-                            "unknown or freed engine scene".to_owned(),
-                        )
-                    })?;
-                let engine_ptr = entry.engine;
-                let overlay_ptr = entry.overlay;
-                let edited_ptr = entry.edited;
-                // SAFETY: the PopGuard on this thread keeps the entry and its borrowed
-                // pointers alive while the ACTIVE_ENGINE borrow blocks re-entry.
-                let mut ctx = EngineCtx {
-                    engine: unsafe { &mut *engine_ptr },
-                    map: &mut entry.map,
-                    overlay: unsafe { &mut *overlay_ptr },
-                    edited: unsafe { &mut *edited_ptr },
-                    borrowed: true,
-                };
-                f(&mut ctx)
-            })
-            .unwrap_or_else(|_| {
-                Err((
-                    BaStatus::Engine,
-                    "active engine thread state is unavailable".to_owned(),
-                ))
-            })
+        let (mut lent, engine_ptr, overlay_ptr, edited_ptr) = lend(scene)?;
+        // SAFETY: the PopGuard on this thread keeps the entry and its borrowed pointers
+        // alive, and the entry stays without its map, which blocks re-entry on this scene.
+        // Only a scene opened on the engine that `f` gets can be used until `f` returns.
+        let mut ctx = EngineCtx {
+            engine: unsafe { &mut *engine_ptr },
+            map: &mut lent.map,
+            overlay: unsafe { &mut *overlay_ptr },
+            edited: unsafe { &mut *edited_ptr },
+            borrowed: true,
+        };
+        f(&mut ctx)
     } else {
         let item = OWNED_ENGINES
             .lock()

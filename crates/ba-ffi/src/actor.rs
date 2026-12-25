@@ -392,6 +392,14 @@ fn refresh_object(engine: &mut NativeEngine, object: Handle) -> DomResult<()> {
     let held = resident(&binding, |part| objects[part].is_some());
     let output = evaluate(&binding.eval_id, &request, &held).map_err(named)?;
     let output = bake::displace(&binding, output, time).map_err(named)?;
+    if parts::lacks_materials(engine, &output) {
+        // An actor brought over from another file without its parts has none of them.
+        let eval_id = &binding.eval_id;
+        let (outcome, _) = engine::with_engine_scene(engine, |scene| {
+            run_setup(eval_id, scene, &entity, &request.state)
+        });
+        outcome.map_err(failure).map_err(named)?;
+    }
     parts::apply(engine, object, &entity, &mut binding, &output).map_err(named)?;
     binding.applied = applied;
     write_binding(engine, object, &binding)

@@ -893,3 +893,21 @@ fn copied_renamed_and_appended_actors_keep_to_their_own_parts() {
         }
     });
 }
+
+/// An actor whose materials are gone, as when it was brought over without its parts, gets
+/// them back from its setup at the next look at it, whoever asks.
+#[test]
+fn an_actor_without_its_materials_gets_them_again() {
+    extensions();
+    let mut engine = NativeEngine::new().unwrap();
+    engine.create_object("Other", None).unwrap();
+    append(&mut engine, false);
+    assert_eq!(engine.items(Kind::Material).len(), 0);
+    // This looks at the actor from within a call on the scene.
+    on(&mut engine, |s| ok(unsafe { ba_actor_update(s, std::ptr::null()) }));
+    wear(&mut engine, "brought over", &[("Leaner", 12)], 0);
+    let body = engine.find(Kind::Object, "Leaner.Body").unwrap();
+    let slots = engine.material_slots(body).unwrap();
+    let names = slots.into_iter().map(|slot| engine.value(slot.unwrap()).unwrap().id_name().to_owned());
+    assert_eq!(names.collect::<Vec<_>>(), ["TestActor.Top", "TestActor.Base"]);
+}
