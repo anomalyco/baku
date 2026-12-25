@@ -827,3 +827,64 @@ fn p0_audit16_ply_obj_mtl_multiframe_ascii_stl_and_usda_round_trip() {
     assert_eq!(imp_usd["datablocks"]["cameras"], json!(["Camera"]));
     assert_eq!(imp_usd["datablocks"]["lights"], json!(["Light"]));
 }
+/// COLOR_0 multiplies the base colour, as glTF says and Blender does, unless the material is
+/// also on a mesh without colours.
+#[test]
+fn gltf_vertex_colours_are_seen() {
+    let floats = |values: &[f32]| -> Vec<u8> { values.iter().flat_map(|v| v.to_le_bytes()).collect() };
+    let mut bin = floats(&[0., 0., 0., 1., 0., 0., 0., 1., 0.]);
+    bin.extend(floats(&[1., 0., 0., 0.2, 0.4, 0.6, 1., 1., 1.]));
+    let primitive = |colours: bool, material: usize| match colours {
+        true => json!({"attributes": {"POSITION": 0, "COLOR_0": 1}, "material": material}),
+        false => json!({"attributes": {"POSITION": 0}, "material": material}),
+    };
+    let document = json!({
+        "asset": {"version": "2.0"}, "scene": 0,
+        "scenes": [{"nodes": [0, 1, 2]}],
+        "nodes": [{"mesh": 0}, {"mesh": 1}, {"mesh": 2}],
+        "meshes": [
+            {"primitives": [primitive(true, 0)]},
+            {"primitives": [primitive(true, 1), primitive(true, 2)]},
+            {"primitives": [primitive(false, 2)]},
+        ],
+        "materials": [
+            {"name": "White"},
+            {"name": "Tinted", "pbrMetallicRoughness": {"baseColorFactor": [0.5, 0.25, 1.0, 1.0]}},
+            {"name": "Shared"},
+        ],
+        "accessors": [
+            {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0]},
+            {"bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC3"},
+        ],
+        "bufferViews": [
+            {"buffer": 0, "byteOffset": 0, "byteLength": 36},
+            {"buffer": 0, "byteOffset": 36, "byteLength": 36},
+        ],
+        "buffers": [{"byteLength": bin.len()}],
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("painted.glb");
+    std::fs::write(&path, gltf::pack(&document, &bin).unwrap()).unwrap();
+    let mut engine = factory();
+    run(&mut engine, "asset.import", json!({"path": text(&path)})).unwrap();
+    let nodes = |name: &str| {
+        let material = engine.find(Kind::Material, name).unwrap();
+        let tree = engine.node_tree(material).unwrap().unwrap();
+        let nodes = engine.nodes(tree).unwrap().into_iter();
+        let kinds = nodes.map(|node| engine.value(node).unwrap().string("idname").to_owned());
+        kinds.filter(|kind| kind.ends_with("Attribute") || kind.ends_with("Mix")).collect::<Vec<_>>()
+    };
+    assert_eq!(nodes("White"), ["ShaderNodeAttribute"]);
+    assert_eq!(nodes("Tinted"), ["ShaderNodeAttribute", "ShaderNodeMix"]);
+    assert!(nodes("Shared").is_empty());
+
+    // What is rendered: the tint times the colours, not one of the two.
+    let file = engine.document();
+    let tinted = file.materials().find(|material| material.name == "Tinted").unwrap();
+    let mut scene = ba_scene_graph::Scene::default();
+    let graph = ba_core::blend_bridge::material_graph(file, &tinted, &mut scene, dir.path()).unwrap();
+    let mix = graph.nodes.values().find(|node| node.ty == "mix_color").unwrap();
+    assert_eq!(format!("{:?}", mix.params["blend_type"]), r#"Enum("multiply")"#);
+    assert_eq!(format!("{:?}", mix.params["a"]), "F3([0.5, 0.25, 1.0])");
+    assert!(!mix.params.contains_key("b"), "the colours are not linked: {mix:?}");
+}
