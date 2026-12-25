@@ -478,6 +478,159 @@ pub unsafe extern "C" fn ba_image_apply_glare(
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WarmAov {
+    Beauty,
+    Alpha,
+    Transmittance,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum WarmPassPlan {
+    /// Diagnostic clay/AO pass (unnamed RGBA channels in EXR, display RGBA8 in PNG).
+    Diagnostic,
+    /// Named AOV subset derived directly from the persistent worker's scene-linear Combined pass.
+    Named(Vec<WarmAov>),
+}
+
+fn parse_warm_passes(
+    pass: &str,
+    transparent_film: bool,
+    bake: bool,
+    diagnostic: Option<&str>,
+) -> Option<WarmPassPlan> {
+    if bake || transparent_film {
+        return None;
+    }
+    if diagnostic.is_some() {
+        return Some(WarmPassPlan::Diagnostic);
+    }
+    let mut out = Vec::new();
+    for token in pass.split(',') {
+        let aov = match token {
+            "beauty" => WarmAov::Beauty,
+            "alpha" => WarmAov::Alpha,
+            "transmittance" => WarmAov::Transmittance,
+            _ => return None,
+        };
+        if !out.contains(&aov) {
+            out.push(aov);
+        }
+    }
+    (!out.is_empty()).then_some(WarmPassPlan::Named(out))
+}
+
+fn clamp_unit(v: f32) -> f32 {
+    if !v.is_finite() {
+        0.0
+    } else {
+        v.clamp(0.0, 1.0)
+    }
+}
+
+fn write_warm_exr(
+    path: &Path,
+    width: u32,
+    height: u32,
+    linear: &[[f32; 4]],
+    plan: &WarmPassPlan,
+) -> Result {
+    use exr::prelude::{
+        AnyChannel, AnyChannels, AttributeValue, Encoding, FlatSamples, Image, Layer,
+        LayerAttributes, SmallVec, Text, WritableImage,
+    };
+
+    if width == 0 || height == 0 {
+        return Err(invalid("EXR image dimensions must be non-zero"));
+    }
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| invalid("EXR image dimensions overflow"))?;
+    if linear.len() != expected {
+        return Err(engine(format!(
+            "linear framebuffer length {} does not match {}x{}",
+            linear.len(),
+            width,
+            height
+        )));
+    }
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).map_err(io)?;
+    }
+
+    let mut channels: SmallVec<[AnyChannel<FlatSamples>; 4]> = SmallVec::new();
+    let push_f32 = |channels: &mut SmallVec<[AnyChannel<FlatSamples>; 4]>,
+                    name: &str,
+                    samples: Vec<f32>| {
+        channels.push(AnyChannel::new(name, FlatSamples::F32(samples)));
+    };
+
+    match plan {
+        WarmPassPlan::Diagnostic => {
+            let mut r = Vec::with_capacity(expected);
+            let mut g = Vec::with_capacity(expected);
+            let mut b = Vec::with_capacity(expected);
+            let mut a = Vec::with_capacity(expected);
+            for p in linear {
+                r.push(p[0]);
+                g.push(p[1]);
+                b.push(p[2]);
+                a.push(p[3]);
+            }
+            push_f32(&mut channels, "R", r);
+            push_f32(&mut channels, "G", g);
+            push_f32(&mut channels, "B", b);
+            push_f32(&mut channels, "A", a);
+        }
+        WarmPassPlan::Named(aovs) => {
+            for &aov in aovs {
+                match aov {
+                    WarmAov::Beauty => {
+                        let mut r = Vec::with_capacity(expected);
+                        let mut g = Vec::with_capacity(expected);
+                        let mut b = Vec::with_capacity(expected);
+                        let mut a = Vec::with_capacity(expected);
+                        for p in linear {
+                            r.push(p[0]);
+                            g.push(p[1]);
+                            b.push(p[2]);
+                            a.push(clamp_unit(p[3]));
+                        }
+                        push_f32(&mut channels, "beauty.R", r);
+                        push_f32(&mut channels, "beauty.G", g);
+                        push_f32(&mut channels, "beauty.B", b);
+                        push_f32(&mut channels, "beauty.A", a);
+                    }
+                    WarmAov::Alpha => {
+                        let a: Vec<f32> = linear.iter().map(|p| clamp_unit(p[3])).collect();
+                        push_f32(&mut channels, "alpha", a);
+                    }
+                    WarmAov::Transmittance => {
+                        let t: Vec<f32> =
+                            linear.iter().map(|p| 1.0 - clamp_unit(p[3])).collect();
+                        push_f32(&mut channels, "transmittance", t);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut attrs = LayerAttributes::default();
+    attrs.other.insert(
+        Text::from(ba_imaging::COLOR_INTEROP_ID_ATTR),
+        AttributeValue::Text(Text::from(ba_imaging::LIN_REC709_SCENE)),
+    );
+    // ZIP16 lossless scanlines in increasing line order, matching
+    // `ba-cycles-worker`'s OIIO OpenEXR output, `ffmpeg -layer`, and `ba-edit`.
+    let layer = Layer::new(
+        (width as usize, height as usize),
+        attrs,
+        Encoding::SMALL_LOSSLESS,
+        AnyChannels::sort(channels),
+    );
+    Image::from_layer(layer).write().to_file(path).map_err(engine)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn job(
     scene: u64,
@@ -502,6 +655,94 @@ fn job(
         || png && bake.is_none() && diagnostic.is_none()
     {
         return Err(invalid("expected single frame; named AOVs require EXR"));
+    }
+    if let Some(plan) = parse_warm_passes(&pass, transparent_film, bake.is_some(), diagnostic) {
+        let shutter = cfg.interval()?.unwrap_or([0.; 2]);
+        let (snapshot, mut standalone_warm) = if engine::is_engine_scene(scene) {
+            let snap = engine::with_engine(scene, |ctx| {
+                let snapshot = engine::spatial_render::snapshot_at_frame(ctx, frame)?;
+                if diagnostic.is_none() && snapshot.render_settings().shutter == shutter {
+                    // Reuse the evaluated Snapshot directly without rebuilding the
+                    // scene graph or copying geometry arenas; LiveRenderer overrides
+                    // width, height, samples and denoise per request.
+                    return Ok(snapshot);
+                }
+                let mut graph = ba_core::scene::rebuild(&snapshot).map_err(engine)?;
+                graph.frame =
+                    i32::try_from(frame).map_err(|_| invalid("frame outside scene range"))?;
+                graph.render.width = cfg.width;
+                graph.render.height = cfg.height;
+                graph.render.samples = cfg.samples;
+                graph.render.shutter = shutter;
+                if let Some(diag) = diagnostic {
+                    override_materials(&mut graph, diag).map_err(engine)?;
+                }
+                Ok(std::sync::Arc::new(graph.build().map_err(engine)?))
+            })?;
+            (snap, None)
+        } else {
+            with(&SCENES, scene, |d| {
+                let snap = d.export_snapshot_configured(
+                    frame,
+                    [cfg.width, cfg.height, cfg.samples],
+                    Some(shutter),
+                    |graph| {
+                        if let Some(diag) = diagnostic {
+                            override_materials(graph, diag)?;
+                        }
+                        Ok(())
+                    },
+                )?;
+                // EXR requires scene-linear RGBA32F from `LIVE_FULL_HOOK`; never
+                // downgrade HDR EXR through the 8-bit display-referred `LIVE_HOOK`.
+                let use_hook = if png {
+                    worker::has_live_hook()
+                } else {
+                    worker::has_live_full_hook()
+                };
+                let warm = if use_hook {
+                    None
+                } else {
+                    Some(d.warm.0.take().unwrap_or_else(worker::WarmCycles::new))
+                };
+                Ok((std::sync::Arc::new(snap), warm))
+            })?
+        };
+        let rendered = if let Some(warm) = standalone_warm.as_mut() {
+            let res = warm.render(snapshot, cfg.width, cfg.height, cfg.samples, &device, denoise);
+            // Return the persistent worker to the Document so subsequent frames reuse it.
+            let _ = with(&SCENES, scene, |d| {
+                d.warm.0 = standalone_warm.take();
+                Ok(())
+            });
+            res?
+        } else {
+            worker::render_snapshot_full_arc(
+                snapshot,
+                cfg.width,
+                cfg.height,
+                cfg.samples,
+                &device,
+                denoise,
+            )?
+        };
+        let out_path = Path::new(&path);
+        if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent).map_err(io)?;
+        }
+        if png {
+            let img = image::RgbaImage::from_raw(rendered.width, rendered.height, rendered.rgba8)
+                .ok_or_else(|| engine("malformed RGBA8 framebuffer from live Cycles worker"))?;
+            img.save_with_format(out_path, image::ImageFormat::Png)
+                .map_err(engine)?;
+        } else {
+            write_warm_exr(out_path, rendered.width, rendered.height, &rendered.linear, &plan)?;
+        }
+        return Ok(());
+    }
+    let out_path = Path::new(&path);
+    if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).map_err(io)?;
     }
     let mut command = Command::new(worker::resolve(None)?);
     if denoise {
@@ -734,9 +975,10 @@ pub unsafe extern "C" fn ba_scene_render_exr(
             return Err(invalid("denoise and transparent_film must be 0 or 1"));
         }
         let pass = text(passes)?;
-        if !matches!(pass.as_str(), "ao" | "clay")
-            && !pass.split(',').all(|p| {
-                matches!(
+        if !matches!(pass.as_str(), "ao" | "clay") {
+            let mut seen = std::collections::HashSet::new();
+            for p in pass.split(',') {
+                if !matches!(
                     p,
                     "beauty"
                         | "alpha"
@@ -748,10 +990,13 @@ pub unsafe extern "C" fn ba_scene_render_exr(
                         | "glossy_direct"
                         | "transmittance"
                         | "holdout"
-                )
-            })
-        {
-            return Err(invalid("unknown AOV or mixed diagnostic"));
+                ) {
+                    return Err(invalid("unknown AOV or mixed diagnostic"));
+                }
+                if !seen.insert(p) {
+                    return Err(invalid(&format!("duplicate AOV pass: {p}")));
+                }
+            }
         }
         job(
             scene,
@@ -920,4 +1165,290 @@ pub unsafe extern "C" fn ba_scene_bake_selected(
         baked.write(&[path]).map_err(engine)?;
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod warm_exr_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn read_exr_f32_channels(path: &Path) -> BTreeMap<String, Vec<f32>> {
+        use exr::prelude::*;
+        let image = read_first_flat_layer_from_file(path).expect("read written EXR");
+        let mut out = BTreeMap::new();
+        for ch in image.layer_data.channel_data.list {
+            let vals: Vec<f32> = ch.sample_data.values_as_f32().collect();
+            out.insert(ch.name.to_string(), vals);
+        }
+        out
+    }
+
+    #[test]
+    fn parse_warm_passes_classifies_combined_diagnostic_and_cold_paths() {
+        assert_eq!(
+            parse_warm_passes("beauty", false, false, None),
+            Some(WarmPassPlan::Named(vec![WarmAov::Beauty]))
+        );
+        assert_eq!(
+            parse_warm_passes("beauty,alpha,transmittance", false, false, None),
+            Some(WarmPassPlan::Named(vec![
+                WarmAov::Beauty,
+                WarmAov::Alpha,
+                WarmAov::Transmittance,
+            ]))
+        );
+        assert_eq!(
+            parse_warm_passes("clay", false, false, Some("clay")),
+            Some(WarmPassPlan::Diagnostic)
+        );
+        assert_eq!(
+            parse_warm_passes("ao", false, false, Some("ao")),
+            Some(WarmPassPlan::Diagnostic)
+        );
+        // Transparent film, extra AOVs, and bakes stay on the one-shot worker path.
+        assert_eq!(parse_warm_passes("beauty", true, false, None), None);
+        assert_eq!(parse_warm_passes("beauty,depth", false, false, None), None);
+        assert_eq!(parse_warm_passes("beauty,normal", false, false, None), None);
+        assert_eq!(parse_warm_passes("beauty,holdout", false, false, None), None);
+        assert_eq!(parse_warm_passes("COMBINED", false, true, None), None);
+    }
+
+    #[test]
+    fn write_warm_exr_matches_worker_channels_hdr_and_alpha_clamping() {
+        let dir = tempfile::tempdir().unwrap();
+        let exr_path = dir.path().join("nested").join("beauty_alpha_t.exr");
+        let linear = vec![
+            [3.5, 0.25, 12.0, 1.4],     // HDR > 1.0 + alpha > 1.0 clamped to 1.0
+            [0.0, 0.5, 0.25, 0.25],     // partial coverage -> transmittance 0.75
+            [0.1, 0.2, 0.3, -0.5],      // negative alpha clamped to 0.0 -> transmittance 1.0
+            [1.0, 2.0, 3.0, f32::NAN],  // non-finite alpha clamped to 0.0
+        ];
+        let plan = WarmPassPlan::Named(vec![
+            WarmAov::Beauty,
+            WarmAov::Alpha,
+            WarmAov::Transmittance,
+        ]);
+        write_warm_exr(&exr_path, 2, 2, &linear, &plan).expect("write warm EXR");
+        let meta = exr::meta::MetaData::read_from_file(&exr_path, false).expect("read EXR meta");
+        assert_eq!(meta.headers.len(), 1);
+        assert_eq!(meta.headers[0].compression, exr::compression::Compression::ZIP16);
+        assert!(matches!(
+            meta.headers[0].blocks,
+            exr::meta::BlockDescription::ScanLines
+        ));
+        assert_eq!(
+            meta.headers[0].line_order,
+            exr::meta::attribute::LineOrder::Increasing
+        );
+        assert_eq!(
+            meta.headers[0]
+                .own_attributes
+                .other
+                .get(&exr::meta::attribute::Text::from(ba_imaging::COLOR_INTEROP_ID_ATTR)),
+            Some(&exr::meta::attribute::AttributeValue::Text(
+                exr::meta::attribute::Text::from(ba_imaging::LIN_REC709_SCENE),
+            ))
+        );
+        let ch = read_exr_f32_channels(&exr_path);
+        let keys: Vec<&str> = ch.keys().map(String::as_str).collect();
+        assert_eq!(
+            keys,
+            vec![
+                "alpha",
+                "beauty.A",
+                "beauty.B",
+                "beauty.G",
+                "beauty.R",
+                "transmittance"
+            ]
+        );
+        assert_eq!(ch["beauty.R"], vec![3.5, 0.0, 0.1, 1.0]);
+        assert_eq!(ch["beauty.G"], vec![0.25, 0.5, 0.2, 2.0]);
+        assert_eq!(ch["beauty.B"], vec![12.0, 0.25, 0.3, 3.0]);
+        assert_eq!(ch["beauty.A"], vec![1.0, 0.25, 0.0, 0.0]);
+        assert_eq!(ch["alpha"], vec![1.0, 0.25, 0.0, 0.0]);
+        assert_eq!(ch["transmittance"], vec![0.0, 0.75, 1.0, 1.0]);
+
+        let diag_path = dir.path().join("diag.exr");
+        write_warm_exr(&diag_path, 2, 2, &linear, &WarmPassPlan::Diagnostic).expect("write diag");
+        let dch = read_exr_f32_channels(&diag_path);
+        let dkeys: Vec<&str> = dch.keys().map(String::as_str).collect();
+        assert_eq!(dkeys, vec!["A", "B", "G", "R"]);
+        assert_eq!(dch["R"], vec![3.5, 0.0, 0.1, 1.0]);
+    }
+
+    #[test]
+    fn ba_scene_render_exr_uses_live_full_hook_for_beauty_alpha_transmittance_and_diagnostics() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = ba_core::dom::NativeEngine::new().expect("engine");
+        let mut calls: Vec<(u32, u32, u32, String, bool)> = Vec::new();
+        let mut hook = |_snap: std::sync::Arc<ba_scene_graph::Snapshot>,
+                        w: u32,
+                        h: u32,
+                        spp: u32,
+                        dev: &str,
+                        denoise: bool|
+         -> anyhow::Result<worker::RenderedFrame> {
+            let idx = calls.len() as f32;
+            calls.push((w, h, spp, dev.to_owned(), denoise));
+            let n = (w as usize) * (h as usize);
+            let linear = vec![[1.5 + idx, 0.5, 0.25, 0.75]; n];
+            let rgba8 = vec![128u8; n * 4];
+            Ok(worker::RenderedFrame {
+                width: w,
+                height: h,
+                rgba8,
+                linear,
+                elapsed_ms: 1.25,
+            })
+        };
+
+        let film = BaFilm {
+            width: 8,
+            height: 6,
+            samples: 4,
+            columns: 0,
+            shutter: 0.0,
+        };
+        let cam = BaCamera {
+            eye: [0.0, -4.0, 1.5],
+            target: [0.0, 0.0, 0.0],
+            lens_mm: 35.0,
+            focus_m: 0.0,
+            fstop: 0.0,
+            shutter: 0.0,
+            shutter_open: 0.0,
+            shutter_close: 0.0,
+            continuous: 0,
+        };
+
+        let exr0 = dir.path().join("f0.exr");
+        let exr1 = dir.path().join("f1.exr");
+        let exr2 = dir.path().join("f2.exr");
+        let clay_png = dir.path().join("clay.png");
+        let dup_exr = dir.path().join("dup.exr");
+
+        let c_exr0 = std::ffi::CString::new(exr0.to_str().unwrap()).unwrap();
+        let c_exr1 = std::ffi::CString::new(exr1.to_str().unwrap()).unwrap();
+        let c_exr2 = std::ffi::CString::new(exr2.to_str().unwrap()).unwrap();
+        let c_clay = std::ffi::CString::new(clay_png.to_str().unwrap()).unwrap();
+        let c_dup = std::ffi::CString::new(dup_exr.to_str().unwrap()).unwrap();
+
+        worker::with_live_render_full(Some(&mut hook), || {
+            let _ = crate::with_engine_scene(&mut engine, |scene| {
+                assert_eq!(
+                    unsafe { ba_scene_shot(scene, 0, c"Hero".as_ptr(), &cam) },
+                    BaStatus::Ok
+                );
+                assert_eq!(
+                    unsafe {
+                        ba_scene_render_exr(
+                            scene,
+                            &film,
+                            c"CPU".as_ptr(),
+                            0,
+                            c"beauty".as_ptr(),
+                            0,
+                            0,
+                            c_exr0.as_ptr(),
+                        )
+                    },
+                    BaStatus::Ok
+                );
+                assert_eq!(
+                    unsafe {
+                        ba_scene_render_exr(
+                            scene,
+                            &film,
+                            c"CPU".as_ptr(),
+                            1,
+                            c"beauty,alpha,transmittance".as_ptr(),
+                            1,
+                            0,
+                            c_exr1.as_ptr(),
+                        )
+                    },
+                    BaStatus::Ok
+                );
+                assert_eq!(
+                    unsafe {
+                        ba_scene_render_exr(
+                            scene,
+                            &film,
+                            c"CPU".as_ptr(),
+                            2,
+                            c"beauty".as_ptr(),
+                            0,
+                            0,
+                            c_exr2.as_ptr(),
+                        )
+                    },
+                    BaStatus::Ok
+                );
+                assert_eq!(
+                    unsafe {
+                        ba_scene_render_exr(
+                            scene,
+                            &film,
+                            c"CPU".as_ptr(),
+                            0,
+                            c"clay".as_ptr(),
+                            0,
+                            0,
+                            c_clay.as_ptr(),
+                        )
+                    },
+                    BaStatus::Ok
+                );
+                // Duplicate AOV pass names must be rejected cleanly.
+                assert_eq!(
+                    unsafe {
+                        ba_scene_render_exr(
+                            scene,
+                            &film,
+                            c"CPU".as_ptr(),
+                            0,
+                            c"beauty,beauty".as_ptr(),
+                            0,
+                            0,
+                            c_dup.as_ptr(),
+                        )
+                    },
+                    BaStatus::InvalidArgument
+                );
+            });
+        });
+
+        assert_eq!(calls.len(), 4, "all 4 warm renders must use LIVE_FULL_HOOK");
+        assert_eq!(calls[0], (8, 6, 4, "CPU".to_owned(), false));
+        assert_eq!(calls[1], (8, 6, 4, "CPU".to_owned(), true));
+        assert_eq!(calls[2], (8, 6, 4, "CPU".to_owned(), false));
+        assert_eq!(calls[3], (8, 6, 4, "CPU".to_owned(), false));
+
+        let ch0 = read_exr_f32_channels(&exr0);
+        assert_eq!(
+            ch0.keys().map(String::as_str).collect::<Vec<_>>(),
+            vec!["beauty.A", "beauty.B", "beauty.G", "beauty.R"]
+        );
+        assert!((ch0["beauty.R"][0] - 1.5).abs() < 1e-6);
+
+        let ch1 = read_exr_f32_channels(&exr1);
+        assert_eq!(
+            ch1.keys().map(String::as_str).collect::<Vec<_>>(),
+            vec![
+                "alpha",
+                "beauty.A",
+                "beauty.B",
+                "beauty.G",
+                "beauty.R",
+                "transmittance"
+            ]
+        );
+        assert!((ch1["beauty.R"][0] - 2.5).abs() < 1e-6);
+        assert!((ch1["alpha"][0] - 0.75).abs() < 1e-6);
+        assert!((ch1["transmittance"][0] - 0.25).abs() < 1e-6);
+
+        assert!(clay_png.exists(), "clay diagnostic PNG written via warm worker");
+        assert!(!dup_exr.exists(), "duplicate AOV rejected before output");
+    }
 }

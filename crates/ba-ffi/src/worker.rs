@@ -298,6 +298,10 @@ pub(crate) fn has_live_hook() -> bool {
     LIVE_FULL_HOOK.with(|s| s.get().is_some()) || LIVE_HOOK.with(|s| s.get().is_some())
 }
 
+pub(crate) fn has_live_full_hook() -> bool {
+    LIVE_FULL_HOOK.with(|s| s.get().is_some())
+}
+
 pub(crate) fn register_edit_lib_dirs() {
     static ONCE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     ONCE.get_or_init(|| {
@@ -331,6 +335,11 @@ impl WarmCycles {
             store: ba_core::SceneStore::new(snap),
             live: None,
         }
+    }
+
+    #[cfg(feature = "test-hooks")]
+    pub(crate) fn worker_pid(&self) -> Option<u32> {
+        self.live.as_ref().and_then(ba_core::cycles_live::LiveRenderer::worker_pid)
     }
 
     pub(crate) fn render(
@@ -563,36 +572,28 @@ pub(super) fn render_snapshot_full(
     device: &str,
     denoise: bool,
 ) -> Result<RenderedFrame> {
+    render_snapshot_full_arc(std::sync::Arc::new(snapshot), width, height, samples, device, denoise)
+}
+
+pub(super) fn render_snapshot_full_arc(
+    snapshot: std::sync::Arc<ba_scene_graph::Snapshot>,
+    width: u32,
+    height: u32,
+    samples: u32,
+    device: &str,
+    denoise: bool,
+) -> Result<RenderedFrame> {
     let device = normalize_device(device)?;
     if let Some((erased, call)) = LIVE_FULL_HOOK.with(|slot| slot.get()) {
         // SAFETY: `erased` and `call` were installed together on this thread by `with_live_render_full`.
-        return unsafe {
-            call(
-                erased,
-                std::sync::Arc::new(snapshot),
-                width,
-                height,
-                samples,
-                &device,
-                denoise,
-            )
-        }
-        .map_err(crate::engine);
+        return unsafe { call(erased, snapshot, width, height, samples, &device, denoise) }
+            .map_err(crate::engine);
     }
     if let Some((erased, call)) = LIVE_HOOK.with(|slot| slot.get()) {
         let t0 = std::time::Instant::now();
         // SAFETY: `erased` and `call` were installed together on this thread by `with_live_render`.
-        let img = unsafe {
-            call(
-                erased,
-                std::sync::Arc::new(snapshot),
-                width,
-                height,
-                samples,
-                &device,
-            )
-        }
-        .map_err(crate::engine)?;
+        let img =
+            unsafe { call(erased, snapshot, width, height, samples, &device) }.map_err(crate::engine)?;
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let (w, h) = img.dimensions();
         let rgba8 = img.into_raw();
@@ -618,14 +619,7 @@ pub(super) fn render_snapshot_full(
         });
     }
     let mut warm = WarmCycles::new();
-    warm.render(
-        std::sync::Arc::new(snapshot),
-        width,
-        height,
-        samples,
-        &device,
-        denoise,
-    )
+    warm.render(snapshot, width, height, samples, &device, denoise)
 }
 
 pub(super) fn render_snapshot_opts(

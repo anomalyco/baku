@@ -2071,6 +2071,7 @@ pub unsafe extern "C" fn ba_scene_render_ex(
         let mut tiles = Vec::new();
         let mut snapshots = Vec::with_capacity(frames.len());
         let mut glare_cfg = None;
+        let mut standalone_warm = None;
         with(&SCENES, scene, |d| {
             glare_cfg = d.film.glare;
             for &frame in frames {
@@ -2089,33 +2090,59 @@ pub unsafe extern "C" fn ba_scene_render_ex(
                 }
                 snapshots.push((snapshot, label));
             }
+            if !worker::has_live_hook() {
+                standalone_warm = Some(d.warm.0.take().unwrap_or_else(worker::WarmCycles::new));
+            }
             Ok(())
         })?;
-        for (i, (snapshot, label)) in snapshots.into_iter().enumerate() {
-            let mut img = worker::render_snapshot_opts(
-                snapshot,
-                cfg.width,
-                cfg.height,
-                cfg.samples,
-                &device,
-                denoise,
-            )?;
-            if let Some(gc) = glare_cfg {
-                passes::apply_glare_rgba8(&mut img, gc);
-            }
-            if cfg.columns == 0 {
-                img.save_with_format(&path, image::ImageFormat::Png)
+        let render_res = (|| -> Result {
+            for (i, (snapshot, label)) in snapshots.into_iter().enumerate() {
+                let mut img = if let Some(warm) = standalone_warm.as_mut() {
+                    let frame = warm.render(
+                        std::sync::Arc::new(snapshot),
+                        cfg.width,
+                        cfg.height,
+                        cfg.samples,
+                        &device,
+                        denoise,
+                    )?;
+                    image::RgbaImage::from_raw(frame.width, frame.height, frame.rgba8).ok_or_else(
+                        || engine("malformed RGBA8 framebuffer from warm Cycles worker"),
+                    )?
+                } else {
+                    worker::render_snapshot_opts(
+                        snapshot,
+                        cfg.width,
+                        cfg.height,
+                        cfg.samples,
+                        &device,
+                        denoise,
+                    )?
+                };
+                if let Some(gc) = glare_cfg {
+                    passes::apply_glare_rgba8(&mut img, gc);
+                }
+                if cfg.columns == 0 {
+                    img.save_with_format(&path, image::ImageFormat::Png)
+                        .map_err(engine)?;
+                    return Ok(());
+                }
+                let tile = dir.path().join(format!("{i}.png"));
+                img.save_with_format(&tile, image::ImageFormat::Png)
                     .map_err(engine)?;
-                return Ok(());
+                tiles.push(ContactSheetTile::with_label(tile, label));
             }
-            let tile = dir.path().join(format!("{i}.png"));
-            img.save_with_format(&tile, image::ImageFormat::Png)
+            compose_contact_sheet(&tiles, cfg.columns as usize, 4, 0, Path::new(&path))
                 .map_err(engine)?;
-            tiles.push(ContactSheetTile::with_label(tile, label));
+            Ok(())
+        })();
+        if let Some(warm) = standalone_warm.take() {
+            let _ = with(&SCENES, scene, |d| {
+                d.warm.0 = Some(warm);
+                Ok(())
+            });
         }
-        compose_contact_sheet(&tiles, cfg.columns as usize, 4, 0, Path::new(&path))
-            .map_err(engine)?;
-        Ok(())
+        render_res
     })
 }
 

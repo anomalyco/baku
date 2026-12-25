@@ -253,6 +253,15 @@ unsafe fn path_text(p: *const c_char) -> Result<String> {
 
 type BonePoseMap = std::collections::BTreeMap<(u32, String, u32), ([f32; 4], Option<[f32; 3]>)>;
 
+#[derive(Default)]
+struct WarmSlot(Option<worker::WarmCycles>);
+
+impl Clone for WarmSlot {
+    fn clone(&self) -> Self {
+        Self(None)
+    }
+}
+
 #[derive(Clone, Default)]
 struct Document {
     film: film::Timeline,
@@ -264,6 +273,9 @@ struct Document {
     bone_poses: BonePoseMap,
     edited: bool,
     live_borrowed: bool,
+    /// Persistent warm Cycles worker for standalone SCENES callers without a
+    /// host live-render hook. Shut down deterministically on `ba_scene_free`.
+    warm: WarmSlot,
 }
 
 pub(crate) fn canonical_render_engine(raw: &str) -> Result<&'static str> {
@@ -371,6 +383,7 @@ pub unsafe extern "C" fn ba_scene_open_blend(path: *const c_char, out: *mut u64)
                 bone_poses: Default::default(),
                 edited: false,
                 live_borrowed: false,
+                warm: WarmSlot::default(),
             },
         )?;
         unsafe { out.write(id) };
@@ -456,6 +469,17 @@ pub unsafe extern "C" fn ba_scene_free(scene: u64) -> BaStatus {
         })?;
         remove(&SCENES, scene)
     })
+}
+
+/// Return the PID of a standalone `SCENES` handle's persistent warm Cycles
+/// worker, if one is currently running.
+#[cfg(feature = "test-hooks")]
+pub fn scene_warm_worker_pid(scene: u64) -> Option<u32> {
+    with(&SCENES, scene, |doc| {
+        Ok(doc.warm.0.as_ref().and_then(worker::WarmCycles::worker_pid))
+    })
+    .ok()
+    .flatten()
 }
 
 /// # Safety
