@@ -4,7 +4,7 @@
 # timestamp, notarizes both together and writes the signed archives into <out dir> (Darkline's and
 # Hex's sign-macos.sh, for a prefix of executables and libraries instead of an app):
 #
-#   baku-<version>-darwin-arm64.tar.xz   bin/ba (anomaly.baku.cli), bin/ba-daemon
+#   baku-<version>-darwin-arm64.tar.xz   bin/ba (anomaly.baku.cli, entitlements.plist), bin/ba-daemon
 #                                        (anomaly.baku.daemon, entitlements.plist), the
 #                                        standalone Cycles worker lib/cycles/ba-cycles-worker
 #                                        (anomaly.baku.cycles, entitlements.plist) and
@@ -66,7 +66,7 @@ done < "$work/macho"
 # The worker compiles OSL shaders with LLVM, as ba-daemon does.
 sign --identifier "$ID.cycles" --entitlements "$release/entitlements.plist" "$root/$WORKER"
 sign --identifier "$ID.daemon" --entitlements "$release/entitlements.plist" "$root/bin/$CLI-daemon"
-sign --identifier "$ID.cli" "$root/bin/$CLI"
+sign --identifier "$ID.cli" --entitlements "$release/entitlements.plist" "$root/bin/$CLI"
 while IFS= read -r file; do
   codesign --verify --strict "$root/$file" || die "$file does not verify."
 done < "$work/macho"
