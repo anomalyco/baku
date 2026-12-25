@@ -1198,7 +1198,7 @@ pub fn actor_run(
 
         actor_serve_one_observer(ctx, eng)
 
-        if actor_unclaimed_expired(ctx) {
+        if actor_unclaimed_expired(ctx) && ctx_begin_unclaimed_exit(ctx) {
             reason = "unclaimed: its start lease ended before its first operation"
             break
         }

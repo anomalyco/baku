@@ -18,6 +18,11 @@ pub fn server_accept_thread(arg: u64) needs { Os, ba_bridge.Bridge, std.sys.Stdi
         return
     }
 
+    // Hold off accepting until startup finishes (including CKPT_RESUMED).
+    while Os.global_get(GSLOT_STARTUP_READY) == 0u64 && !ctx_is_shutdown(ctx) && ctx_get_listen_fd(ctx) == listen_fd {
+        Os.sleep_ms(5u64)
+    }
+
     while !ctx_is_shutdown(ctx) && ctx_get_listen_fd(ctx) == listen_fd {
         let prc = Os.poll_read(listen_fd, 100i32)
         if ctx_is_shutdown(ctx) || ctx_get_listen_fd(ctx) != listen_fd {

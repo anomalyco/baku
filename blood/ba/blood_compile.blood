@@ -39,6 +39,16 @@ pub struct ExtPkg {
     pub dir: str,
 }
 
+pub struct ExtPkgFile {
+    pub rel_path: str,
+    pub bytes: Vec<u8>,
+}
+
+pub struct ExtPkgSnapshot {
+    pub name: str,
+    pub files: Vec<ExtPkgFile>,
+}
+
 pub struct SdkFile {
     pub name: str,
     pub content: str,
@@ -787,9 +797,9 @@ fn load_sdk_files() -> Vec<SdkFile> needs { ba_bridge.Bridge } fails { CompileFa
     out
 }
 
-fn load_ext_packages() -> Vec<ExtPkg> needs { ba_bridge.Bridge } {
+fn load_ext_packages(project_cwd: str) -> Vec<ExtPkg> needs { ba_bridge.Bridge } {
     let out = Vec.new<ExtPkg>()
-    if rt_discover_blood_exts() != 0 {
+    if rt_discover_blood_exts_in(project_cwd) != 0 {
         return out
     }
     let raw = ba_bridge.take_out_bytes()
@@ -881,36 +891,50 @@ pub fn hash_blood_pkg_dir(src: str, rel_prefix: str, mut buf: std.bytes.Bytes) n
     }
 }
 
-fn copy_blood_pkg_files(src: str, dst: str) needs { std.sys.Fs } fails { CompileFailure } {
-    mkdir_all_checked(dst)?
-    let names = sorted_dir_names(src)?
+fn walk_ext_pkg_files(dir: str, rel_prefix: str, pkg_name: str, mut out: Vec<ExtPkgFile>)
+    needs { std.sys.Fs }
+    fails { CompileFailure }
+{
+    let names = sorted_dir_names(dir)?
     for name in names {
-        let sp = std.path.join(src, name)
-        let dp = std.path.join(dst, name)
-        if is_dir_path(sp) {
-            copy_blood_pkg_files(sp, dp)?
-        } else if is_file_path(sp) {
-            try {
-                let bytes = std.sys.Fs.read(sp)?
-                std.sys.Fs.write(dp, bytes)?
+        let path = std.path.join(dir, name)
+        let rel = join_pkg_rel(rel_prefix, name)
+        if is_dir_path(path) {
+            walk_ext_pkg_files(path, rel, pkg_name, mut out)?
+        } else if is_file_path(path) {
+            let bytes = try {
+                std.sys.Fs.read(path)?
             } catch {
                 std.sys.IoError { .. } => {
                     fail CompileFailure {
-                        message: "failed to copy extension file '${sp}' to '${dp}'",
+                        message: "failed to read Blood package '${pkg_name}' file '${path}'",
                         fix_hint: "",
                         is_toolchain: false,
                     }
                 }
             }
+            out.push(ExtPkgFile { rel_path: move rel, bytes: move bytes })
         }
     }
+}
+
+/// Read an extension Blood package once into memory so what is staged is
+/// guaranteed to match what was hashed.
+fn read_ext_pkg_snapshot(pkg: ExtPkg) -> ExtPkgSnapshot
+    needs { std.sys.Fs }
+    fails { CompileFailure }
+{
+    let files = Vec.new<ExtPkgFile>()
+    walk_ext_pkg_files(pkg.dir, "", pkg.name, mut files)?
+    files.sort_by { (a: ExtPkgFile, b: ExtPkgFile) -> std.Ordering => a.rel_path.cmp(b.rel_path) }
+    ExtPkgSnapshot { name: pkg.name.clone(), files: move files }
 }
 
 fn ensure_direct_workspace_staged(
     ws_dir: str,
     combined_sdk_hex: str,
     sdk_files: Vec<SdkFile>,
-    ext_pkgs: Vec<ExtPkg>,
+    ext_snaps: Vec<ExtPkgSnapshot>,
     baku_manifest: str,
     ws_manifest: str,
     script_manifest: str,
@@ -924,11 +948,58 @@ fn ensure_direct_workspace_staged(
         }
     }
 
-    // Wipe any previously staged SDK/extension tree when combined_sdk_hex changes
-    // so stale .blood files from another build sharing this runtime dir cannot linger
-    // (mirrors #564 while keeping ws-direct as the canonical directory).
-    if bc_path_exists(ws_dir) {
-        let _: bool = try { std.sys.Fs.remove_tree(ws_dir)?; true } catch { std.sys.IoError { .. } => false }
+    // Remove the stamp first so a staging cut short can never pass for finished.
+    try {
+        std.sys.Fs.remove(stamp_file)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if !(kind is .NotFound) {
+                fail CompileFailure {
+                    message: "failed to remove stale workspace stamp '${stamp_file}'",
+                    fix_hint: "",
+                    is_toolchain: false,
+                }
+            }
+        }
+    }
+
+    // Wipe every previously staged entry except the compiler's own `.blood` store
+    // so stale files cannot linger while keeping incremental compiler state.
+    let existing = try {
+        std.sys.Fs.list(ws_dir)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound {
+                Vec.new<std.sys.DirEntry>()
+            } else {
+                fail CompileFailure {
+                    message: "failed to list workspace directory '${ws_dir}'",
+                    fix_hint: "",
+                    is_toolchain: false,
+                }
+            }
+        }
+    }
+    for e in existing {
+        if e.name == ".blood" {
+            continue
+        }
+        let p = std.path.join(ws_dir, e.name)
+        try {
+            if e.kind is .Dir {
+                std.sys.Fs.remove_tree(p)?
+            } else {
+                std.sys.Fs.remove(p)?
+            }
+        } catch {
+            std.sys.IoError { .. } => {
+                fail CompileFailure {
+                    message: "failed to remove stale workspace entry '${p}'",
+                    fix_hint: "",
+                    is_toolchain: false,
+                }
+            }
+        }
     }
 
     let baku_dir = std.path.join(ws_dir, "baku")
@@ -936,12 +1007,26 @@ fn ensure_direct_workspace_staged(
     mkdir_all_checked(baku_dir)?
     mkdir_all_checked(script_dir)?
 
-    for pkg in ext_pkgs {
-        let dst = std.path.join(ws_dir, pkg.name)
-        if bc_path_exists(dst) {
-            let _: bool = try { std.sys.Fs.remove_tree(dst)?; true } catch { std.sys.IoError { .. } => false }
+    for snap in ext_snaps {
+        let pkg_dir = std.path.join(ws_dir, snap.name)
+        mkdir_all_checked(pkg_dir)?
+        for f in snap.files {
+            let dst = std.path.join(pkg_dir, f.rel_path)
+            if parent_dir_opt(dst) is .Some(parent) {
+                mkdir_all_checked(parent)?
+            }
+            try {
+                std.sys.Fs.write(dst, f.bytes.clone())?
+            } catch {
+                std.sys.IoError { .. } => {
+                    fail CompileFailure {
+                        message: "failed to stage extension file '${dst}'",
+                        fix_hint: "",
+                        is_toolchain: false,
+                    }
+                }
+            }
         }
-        copy_blood_pkg_files(pkg.dir, dst)?
     }
 
     write_text_checked(std.path.join(ws_dir, "workspace.blood"), ws_manifest)?
@@ -950,7 +1035,27 @@ fn ensure_direct_workspace_staged(
         write_text_checked(std.path.join(baku_dir, f.name), f.content)?
     }
     write_text_checked(script_pkg, script_manifest)?
-    write_text_checked(stamp_file, combined_sdk_hex)?
+
+    let seed = std.sys.Fs.temp_seed("sdk-hash")
+    let tmp_stamp = "${stamp_file}.tmp."
+    std.text.push_i64(mut tmp_stamp, seed.0.to_i64())
+    tmp_stamp.push(".")
+    std.text.push_u64(mut tmp_stamp, seed.1)
+    let stamped: bool = try {
+        std.sys.Fs.write(tmp_stamp, std.bytes.of_str(combined_sdk_hex))?
+        std.sys.Fs.rename(tmp_stamp, stamp_file)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !stamped {
+        let _: bool = try { std.sys.Fs.remove(tmp_stamp)?; true } catch { std.sys.IoError { .. } => false }
+        fail CompileFailure {
+            message: "failed to write workspace stamp '${stamp_file}'",
+            fix_hint: "",
+            is_toolchain: false,
+        }
+    }
 }
 
 fn clean_script_dir(script_dir: str) needs { std.sys.Fs } fails { CompileFailure } {
@@ -1054,7 +1159,7 @@ fn compile_under_lock(
     lib_dir: str,
     combined_sdk_hex: str,
     sdk_files: Vec<SdkFile>,
-    ext_pkgs: Vec<ExtPkg>,
+    ext_snaps: Vec<ExtPkgSnapshot>,
     baku_manifest: str,
     ws_manifest: str,
     script_manifest: str,
@@ -1082,7 +1187,7 @@ fn compile_under_lock(
         ws_dir,
         combined_sdk_hex,
         sdk_files,
-        ext_pkgs,
+        ext_snaps,
         baku_manifest,
         ws_manifest,
         script_manifest,
@@ -1201,6 +1306,7 @@ pub fn compile_or_cached_direct(
     source: str,
     display_name: str,
     modules: Vec<LocalModule>,
+    project_cwd: str,
 ) -> CompiledBlood
     needs { ba_bridge.Bridge, std.sys.Fs, std.sys.Env }
     fails { CompileFailure }
@@ -1237,7 +1343,7 @@ pub fn compile_or_cached_direct(
     let lib_stamp = file_stamp_of(lib_path)
     let abi_tag = rt_direct_abi_tag()
 
-    let ext_pkgs = load_ext_packages()
+    let ext_pkgs = load_ext_packages(project_cwd)
     let baku_manifest = direct_baku_package_manifest()
     let empty_exts = Vec.new<ExtPkg>()
     let base_ws_manifest = direct_workspace_manifest(empty_exts)
@@ -1312,7 +1418,12 @@ pub fn compile_or_cached_direct(
         hex
     }
 
-    let combined_sdk_hex = if ext_pkgs.is_empty() {
+    let ext_snaps = Vec.with_capacity<ExtPkgSnapshot>(ext_pkgs.len())
+    for pkg in ext_pkgs {
+        ext_snaps.push(read_ext_pkg_snapshot(pkg)?)
+    }
+
+    let combined_sdk_hex = if ext_snaps.is_empty() {
         base_sdk_hex
     } else {
         let sdk_buf = std.bytes.Bytes.new()
@@ -1320,12 +1431,14 @@ pub fn compile_or_cached_direct(
         sdk_buf.push_byte(0)
         sdk_buf.push_str(ws_manifest)
         sdk_buf.push_str(script_manifest)
-        for pkg in ext_pkgs {
+        for snap in ext_snaps {
             sdk_buf.push_byte(0)
             sdk_buf.push_str("ext:")
-            sdk_buf.push_str(pkg.name)
+            sdk_buf.push_str(snap.name)
             sdk_buf.push_byte(0)
-            hash_blood_pkg_dir(pkg.dir, "", mut sdk_buf)
+            for f in snap.files {
+                push_pkg_file_hash_entry(mut sdk_buf, f.rel_path, f.bytes)
+            }
         }
         blake3_hex_of(sdk_buf.view_of())?
     }
@@ -1399,7 +1512,7 @@ pub fn compile_or_cached_direct(
             lib_dir,
             combined_sdk_hex,
             sdk_files,
-            ext_pkgs,
+            ext_snaps,
             baku_manifest,
             ws_manifest,
             script_manifest,

@@ -261,9 +261,18 @@ impl EphemeralDaemonGuard {
 impl Drop for EphemeralDaemonGuard {
     fn drop(&mut self) {
         let mgr = self.paths.manager();
-        let _ = mgr.stop_with(&self.session_name, true);
+        let life_lock = mgr.life_lock_path(&self.session_name).ok();
+        let exited = match mgr.stop_with(&self.session_name, true) {
+            Ok(outcome) if !outcome.was_running || outcome.stopped => true,
+            _ => life_lock
+                .as_deref()
+                .is_some_and(|p| !ba_supervisor::probe(p).is_alive()),
+        };
+        if !exited {
+            return;
+        }
         let _ = session::tombstone(&self.paths, &self.session_name);
-        if let Ok(p) = mgr.life_lock_path(&self.session_name) {
+        if let Some(p) = life_lock {
             let _ = fs::remove_file(p);
         }
         if let Ok(p) = mgr.lock_path(&self.session_name) {
@@ -321,7 +330,7 @@ fn exec_blood(globals: &Globals, opts: Opts) -> std::result::Result<Value, CliEr
     };
 
     let needs_gpu = source_needs_gpu(&opts.device, &source_for_gpu_hint);
-    exec_blood_inner(globals, &cwd, opts, req_params, None, None, needs_gpu, t_all)
+    exec_blood_inner(globals, &cwd, opts, req_params, None, None, None, needs_gpu, t_all)
 }
 
 /// Source to retry on an ephemeral `ba-daemon` when a pre-compiled direct plugin
@@ -333,22 +342,57 @@ pub(crate) enum FallbackSource {
 }
 
 fn is_hotload_other_build(err: &CliError) -> bool {
-    err.code == "BA_HOTLOAD_OTHER_BUILD"
-        || err.message.contains("BA_HOTLOAD_OTHER_BUILD")
-        || err.details.as_ref().is_some_and(|d| {
-            d.get("status").and_then(Value::as_i64) == Some(100)
-                || d.get("status_name").and_then(Value::as_str) == Some("BA_HOTLOAD_OTHER_BUILD")
-        })
+    err.details.as_ref().is_some_and(|d| {
+        d.get("status").and_then(Value::as_i64) == Some(100)
+            && d.get("entry_invoked").and_then(Value::as_bool) == Some(false)
+    })
+}
+
+fn is_untrusted_plugin_root(err: &CliError) -> bool {
+    err.code == "VALIDATION_ERROR"
+        && (err
+            .message
+            .contains("PERMISSION_DENIED: program.run refuses plugin")
+            || err.message.contains("trusted cache directory"))
+}
+
+fn apply_fallback_source(params: &mut Map<String, Value>, cwd: &Path, fb: &FallbackSource) {
+    params.remove("plugin");
+    match fb {
+        FallbackSource::Path(p) => {
+            params.insert("path".into(), json!(abs_path(cwd, p)));
+        }
+        FallbackSource::Code(c) => {
+            params.insert("code".into(), json!(c));
+        }
+    }
 }
 
 fn exchange_program_run_with_fallback(
     scoped_globals: &Globals,
     cwd: &Path,
-    req_params: Map<String, Value>,
+    mut req_params: Map<String, Value>,
     allow_fallback: bool,
     fallback: Option<&FallbackSource>,
+    expected_abi_tag: Option<u64>,
 ) -> std::result::Result<(Value, bool), CliError> {
-    let retry_params = if allow_fallback && fallback.is_some() {
+    if allow_fallback && let Some(fb) = fallback {
+        use crate::host_bridge::{DirectHostProbe, cli_probe_direct_host};
+        let needs_source_fallback = match cli_probe_direct_host(scoped_globals) {
+            DirectHostProbe::Legacy => true,
+            DirectHostProbe::Direct(tag) => {
+                expected_abi_tag.is_some_and(|exp| exp != 0 && tag != exp)
+            }
+            DirectHostProbe::Unavailable | DirectHostProbe::AuthError(_) => false,
+        };
+        if needs_source_fallback {
+            apply_fallback_source(&mut req_params, cwd, fb);
+            let res = daemon_exchange(scoped_globals, "program.run", Value::Object(req_params))?;
+            return Ok((res, true));
+        }
+    }
+    let allow_socket_fallback = scoped_globals.socket.is_some() && fallback.is_some();
+    let retry_params = if (allow_fallback || allow_socket_fallback) && fallback.is_some() {
         Some(req_params.clone())
     } else {
         None
@@ -356,18 +400,10 @@ fn exchange_program_run_with_fallback(
     match daemon_exchange(scoped_globals, "program.run", Value::Object(req_params)) {
         Ok(res) => Ok((res, false)),
         Err(err) => {
-            if let (Some(mut retry), Some(fb)) = (retry_params, fallback)
-                && is_hotload_other_build(&err)
-            {
-                retry.remove("plugin");
-                match fb {
-                    FallbackSource::Path(p) => {
-                        retry.insert("path".into(), json!(abs_path(cwd, p)));
-                    }
-                    FallbackSource::Code(c) => {
-                        retry.insert("code".into(), json!(c));
-                    }
-                }
+            let should_retry = (allow_fallback && is_hotload_other_build(&err))
+                || (allow_socket_fallback && is_untrusted_plugin_root(&err));
+            if should_retry && let (Some(mut retry), Some(fb)) = (retry_params, fallback) {
+                apply_fallback_source(&mut retry, cwd, fb);
                 let res = daemon_exchange(scoped_globals, "program.run", Value::Object(retry))?;
                 Ok((res, true))
             } else {
@@ -377,12 +413,14 @@ fn exchange_program_run_with_fallback(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn exec_compiled_blood(
     globals: &Globals,
     cwd: &Path,
     opts: Opts,
     compiled: blood_compile::CompiledBlood,
     fallback: Option<&FallbackSource>,
+    expected_abi_tag: Option<u64>,
     source_needs_gpu: bool,
     t_all: Instant,
 ) -> std::result::Result<Value, CliError> {
@@ -396,6 +434,7 @@ pub(crate) fn exec_compiled_blood(
         req_params,
         Some(&compiled),
         fallback,
+        expected_abi_tag,
         needs_gpu,
         t_all,
     )
@@ -409,6 +448,7 @@ fn exec_blood_inner(
     mut req_params: Map<String, Value>,
     precompiled: Option<&blood_compile::CompiledBlood>,
     fallback: Option<&FallbackSource>,
+    expected_abi_tag: Option<u64>,
     needs_gpu: bool,
     t_all: Instant,
 ) -> std::result::Result<Value, CliError> {
@@ -538,6 +578,7 @@ fn exec_blood_inner(
         req_params,
         !use_existing_daemon,
         fallback,
+        expected_abi_tag,
     )?;
     let t_export = Instant::now();
     if let Some(ref glb) = abs_glb {
@@ -668,7 +709,7 @@ pub(crate) fn exec_program_run_command(globals: &Globals, params: &Value) -> i32
         let raw_path = map["path"].as_str().unwrap();
         req_params.insert("path".into(), json!(abs_path(&cwd, Path::new(raw_path))));
     }
-    exec_program_run_inner(globals, &cwd, map, req_params, None, None)
+    exec_program_run_inner(globals, &cwd, map, req_params, None, None, None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -681,6 +722,7 @@ pub(crate) fn exec_program_run_with_plugin(
     compile_ms: f64,
     cache_hit: bool,
     fallback: Option<&FallbackSource>,
+    expected_abi_tag: Option<u64>,
 ) -> i32 {
     let mut req_params = Map::new();
     req_params.insert("plugin".into(), plugin);
@@ -713,6 +755,7 @@ pub(crate) fn exec_program_run_with_plugin(
         req_params,
         override_meta,
         effective_fallback,
+        if has_plugin { None } else { expected_abi_tag },
     )
 }
 
@@ -723,6 +766,7 @@ fn exec_program_run_inner(
     mut req_params: Map<String, Value>,
     override_meta: Option<(f64, bool)>,
     fallback: Option<&FallbackSource>,
+    expected_abi_tag: Option<u64>,
 ) -> i32 {
     let cwd = cwd.to_path_buf();
 
@@ -819,6 +863,7 @@ fn exec_program_run_inner(
         req_params,
         !use_existing_daemon,
         fallback,
+        expected_abi_tag,
     ) {
         Ok((mut res, used_fallback)) => {
             if !used_fallback && let Some((compile_ms, cache_hit)) = override_meta {

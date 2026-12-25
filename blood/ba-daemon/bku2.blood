@@ -515,6 +515,7 @@ priv fn bku2_call_actor_req(
 priv struct Bku2InStream {
     stream_id: u32,
     frame_kind: u8,
+    lane: u8,
     buf: std.bytes.Bytes,
 }
 
@@ -534,6 +535,10 @@ priv enum Bku2AsmOut {
 }
 
 priv fn bku2_asm_push(mut asm: Bku2Assembler, hdr: Bku2ChunkHeader, chunk: [u8]) -> Bku2AsmOut {
+    // Inbound chunks are read without SCM_RIGHTS ancillary data, so HAS_SCM_FD is invalid.
+    if (hdr.chunk_flags & BKU2_FLAG_HAS_SCM_FD) != 0u8 {
+        return .Err
+    }
     let is_first = (hdr.chunk_flags & BKU2_FLAG_FIRST) != 0u8
     let is_last = (hdr.chunk_flags & BKU2_FLAG_LAST) != 0u8
 
@@ -573,6 +578,7 @@ priv fn bku2_asm_push(mut asm: Bku2Assembler, hdr: Bku2ChunkHeader, chunk: [u8])
         asm.streams.push(Bku2InStream {
             stream_id: hdr.stream_id,
             frame_kind: hdr.frame_kind,
+            lane: hdr.lane,
             buf: move b,
         })
         asm.buffered_bytes = asm.buffered_bytes + chunk.len()
@@ -582,7 +588,7 @@ priv fn bku2_asm_push(mut asm: Bku2Assembler, hdr: Bku2ChunkHeader, chunk: [u8])
     if found_idx >= asm.streams.len() {
         return .Err
     }
-    if asm.streams[found_idx].frame_kind != hdr.frame_kind {
+    if asm.streams[found_idx].frame_kind != hdr.frame_kind || asm.streams[found_idx].lane != hdr.lane {
         return .Err
     }
     if chunk.len() > BKU2_MAX_FRAME_BYTES
@@ -619,6 +625,9 @@ priv fn bku2_read_next_frame(
             _ => return .None,
         }
         let .Some(hdr) = bku2_decode_chunk_header(hdr_raw) else {
+            return .None
+        }
+        if (hdr.chunk_flags & BKU2_FLAG_HAS_SCM_FD) != 0u8 {
             return .None
         }
         let chunk = if hdr.chunk_len == 0u32 {
@@ -1085,7 +1094,17 @@ priv fn bku2_pool_try_write(s: Bku2Sess, data: [u8]) -> Option<(u16, u32, i32)> 
         w.write_u64(caps[k])
         k = k + 1u64
     }
-    let _ = Os.box_set(s.pool_box, BinWriter.into_vec(move w))
+    if Os.box_set(s.pool_box, BinWriter.into_vec(move w)) != 0 {
+        if need_alloc {
+            if wfds[picked] >= 0 { Os.close_fd(wfds[picked]) }
+            if rfds[picked] >= 0 { Os.close_fd(rfds[picked]) }
+        }
+        if attach_fd >= 0 {
+            Os.close_fd(attach_fd)
+        }
+        Os.mutex_unlock(s.pool_mtx)
+        return .None
+    }
     if need_alloc {
         if old_wfd >= 0 { Os.close_fd(old_wfd) }
         if old_rfd >= 0 { Os.close_fd(old_rfd) }
@@ -1349,6 +1368,7 @@ pub fn bku2_writer_thread(arg: u64) needs { Os, ba_bridge.Bridge, std.sys.Stdio 
 
         if !wrote_ok {
             Os.atomic_store(s.closed, 1u64)
+            let _ = Os.shutdown_fd(s.fd, OS_SHUT_RD)
             break
         }
         if had_work {
@@ -1413,7 +1433,7 @@ priv fn bku2_push_topic_snapshot(
     ctx: DaemonCtx,
     s: Bku2Sess,
     topic: u8,
-    _subject: str,
+    subject: str,
     base_rev: u64,
     trace_id: u64,
 ) -> bool needs { Os } {
@@ -1432,9 +1452,12 @@ priv fn bku2_push_topic_snapshot(
         return bku2_enqueue_envelope_patched(s, rest, true, base_rev)
     }
     if topic == BKU2_TOPIC_STUDIO_PANEL {
-        let aw = BinWriter.with_capacity(8u64)
+        let aw = BinWriter.with_capacity(12u64 + subject.len())
         aw.write_u8(1u8) // has_character_tab
         aw.write_u32(0u32) // empty selection BSL1
+        if !subject.is_empty() {
+            aw.write_lp_str(subject)
+        }
         let .Some((ok, rev, rest)) = bku2_call_actor_req(ctx, s, 7u8, BinWriter.into_vec(move aw)) else {
             return false
         }
@@ -1615,8 +1638,8 @@ priv fn bku2_action_is_coalescible(a: Bku2Action) -> bool {
 
 priv fn bku2_action_requires_control(tag: u8) -> bool {
     // Matches ActionOp::requires_control in crates/ba-ui-rpc/src/bku2.rs:
-    // 1=SetFrame, 5=ExtInvoke, 6=DragHandle, 7=ClipSelect, 9=AnimKeysEdit, 15=ExtStateSet, 16=ExtOpCall
-    tag == 1u8 || tag == 5u8 || tag == 6u8 || tag == 7u8 || tag == 9u8 || tag == 15u8 || tag == 16u8
+    // 1=SetFrame, 5=ExtInvoke, 6=DragHandle, 7=ClipSelect, 9=AnimKeysEdit, 15=ExtStateSet, 16=ExtOpCall, 254=ExtInvoke(clip_select)
+    tag == 1u8 || tag == 5u8 || tag == 6u8 || tag == 7u8 || tag == 9u8 || tag == 15u8 || tag == 16u8 || tag == 254u8
 }
 
 priv fn bku2_send_reply(s: Bku2Sess, seq: u64, trace_id: u64, rep: Bku2Reply) -> bool needs { Os } {
@@ -1819,12 +1842,14 @@ priv fn bku2_emit_cycles_ephemeral(
             mw.write_u8(BKU2_RASTER_FMT_RAW_RGBA8)
             let meta = BinWriter.into_vec(move mw)
             let ep = bku2_encode_ephemeral_pool_slot_payload(
-                BKU2_TOPIC_CYCLES_LIVE, 1u32, eph_seq, acked_seq, trace_id,
+                BKU2_TOPIC_CYCLES_LIVE, 0u32, eph_seq, acked_seq, trace_id,
                 BKU2_EPH_CYCLES_PROGRESSIVE, meta,
                 BKU2_POOL_ID, slot, gen, rgba.len().to_u32(),
             )
             // attach_fd (when >= 0) is a freshly dup'd O_RDONLY fd; writer closes it after send.
-            let _ = bku2_enqueue_frame(s, BKU2_FK_EPHEMERAL, BKU2_PRIO_OUTPUT, false, 0u64, attach_fd, attach_fd >= 0, ep)
+            if !bku2_enqueue_frame(s, BKU2_FK_EPHEMERAL, BKU2_PRIO_OUTPUT, false, 0u64, attach_fd, attach_fd >= 0, ep) {
+                bku2_pool_release(s, BKU2_POOL_ID, slot, gen)
+            }
             return
         }
     }
@@ -1836,7 +1861,7 @@ priv fn bku2_emit_cycles_ephemeral(
     mw.write_u8(BKU2_RASTER_FMT_QOI)
     let meta = BinWriter.into_vec(move mw)
     let ep = bku2_encode_ephemeral_inline_payload(
-        BKU2_TOPIC_CYCLES_LIVE, 1u32, eph_seq, acked_seq, trace_id,
+        BKU2_TOPIC_CYCLES_LIVE, 0u32, eph_seq, acked_seq, trace_id,
         BKU2_EPH_CYCLES_PROGRESSIVE, meta, qoi,
     )
     let _ = bku2_enqueue_frame(s, BKU2_FK_EPHEMERAL, BKU2_PRIO_OUTPUT, false, 0u64, -1i32, false, ep)
@@ -1934,11 +1959,12 @@ priv fn bku2_exec_action_inner(
 
     if tag == 3u8 {
         // ExtPanel: lp(ext_id) + lp(selection_bsl)
-        let .Some(_ext_id) = r.read_lp_str() else { return bku2_rep_err(cur_rev, "INVALID_ARGS", "bad ext_id") }
+        let .Some(ext_id) = r.read_lp_str() else { return bku2_rep_err(cur_rev, "INVALID_ARGS", "bad ext_id") }
         let .Some(sel_bsl) = r.read_lp() else { return bku2_rep_err(cur_rev, "INVALID_ARGS", "bad selection") }
-        let aw = BinWriter.with_capacity(1u64 + sel_bsl.len())
+        let aw = BinWriter.with_capacity(5u64 + sel_bsl.len() + ext_id.len())
         aw.write_u8(1u8)
         aw.write_bytes(sel_bsl)
+        aw.write_lp_str(ext_id)
         let .Some((ok, rev, rest)) = bku2_call_actor_req(ctx, s, 7u8, BinWriter.into_vec(move aw)) else {
             return bku2_rep_err(cur_rev, "SESSION_STOPPING", "actor stopped")
         }
@@ -2010,11 +2036,18 @@ priv fn bku2_exec_action_inner(
         return bku2_rep_ok(rev)
     }
 
-    if tag == 7u8 {
-        // ClipSelect: lp(ext_id) + lp(actor) + lp(clip)
+    if tag == 7u8 || tag == 254u8 {
+        // ClipSelect (7): lp(ext_id) + lp(actor) + lp(clip)
+        // ExtInvoke clip_select (254): lp(ext_id) + lp(actor) + lp(clip) + lp(reply_val)
         let .Some(_ext_id) = r.read_lp_str() else { return bku2_rep_err(cur_rev, "INVALID_ARGS", "bad ext_id") }
         let .Some(actor_name) = r.read_lp_str() else { return bku2_rep_err(cur_rev, "INVALID_ARGS", "bad actor") }
         let .Some(clip_name) = r.read_lp_str() else { return bku2_rep_err(cur_rev, "INVALID_ARGS", "bad clip") }
+        let reply_val = if tag == 254u8 {
+            let .Some(rv) = r.read_lp() else { return bku2_rep_err(cur_rev, "INVALID_ARGS", "bad reply_val") }
+            move rv
+        } else {
+            Vec.new<u8>()
+        }
         let aw = BinWriter.with_capacity(24u64 + actor_name.len() + clip_name.len())
         aw.write_lp_str(actor_name)
         aw.write_lp_str(clip_name)
@@ -2028,6 +2061,9 @@ priv fn bku2_exec_action_inner(
             bku2_mark_sub_rev(s, BKU2_TOPIC_ANIM_TIMELINE, rev)
             let base = if rev > 0u64 { rev - 1u64 } else { 0u64 }
             let _ = bku2_enqueue_envelope_patched(s, rest, true, base)
+        }
+        if tag == 254u8 {
+            return bku2_rep_ok_val(rev, move reply_val)
         }
         return bku2_rep_ok(rev)
     }

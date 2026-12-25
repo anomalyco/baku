@@ -560,6 +560,7 @@ struct InvokeOutcome {
     trap_msg: String,
     ffi_error: String,
     panicked: bool,
+    entry_invoked: bool,
 }
 
 #[cfg(unix)]
@@ -666,6 +667,7 @@ fn dlopen_and_invoke(plugin: &Path, scene_handle: u64) -> Result<InvokeOutcome, 
                 trap_msg: String::new(),
                 ffi_error: "direct Blood plugin requires a shared libba_ffi host".to_owned(),
                 panicked: false,
+                entry_invoked: false,
             });
         }
         type DirectAbiTagFn = unsafe extern "C" fn() -> u64;
@@ -682,6 +684,7 @@ fn dlopen_and_invoke(plugin: &Path, scene_handle: u64) -> Result<InvokeOutcome, 
                 ffi_error: "direct Blood plugin was compiled for a different Baku build/ABI"
                     .to_owned(),
                 panicked: false,
+                entry_invoked: false,
             });
         }
         BloodEntry::Direct(direct)
@@ -826,6 +829,7 @@ unsafe fn invoke_preloaded(
             trap_msg,
             ffi_error,
             panicked: false,
+            entry_invoked: true,
         }),
         Err(_) => Ok(InvokeOutcome {
             status: BaStatus::Panic as i32,
@@ -834,6 +838,7 @@ unsafe fn invoke_preloaded(
             trap_msg: String::new(),
             ffi_error: "panic caught across ba_blood_entry FFI boundary".to_owned(),
             panicked: true,
+            entry_invoked: true,
         }),
     }
 }
@@ -1109,6 +1114,12 @@ fn run_inner(
     }
 
     let resolved = resolve_program_plugin(source, cwd.as_deref(), explicit_runtime)?;
+    if crate::handlers::jobs::is_cancelled() || crate::handlers::jobs::request_gone() {
+        return Err(CommandError::new(
+            ErrorCode::JobCancelled,
+            "program.run cancelled before execution",
+        ));
+    }
     let plugin_path = resolved.plugin_path.clone();
 
     let was_dirty = ctx.state.dirty;
@@ -1337,10 +1348,20 @@ fn run_inner(
         let mut details = rollback_details(restore_err);
         details["status"] = json!(outcome.status);
         details["status_name"] = json!(status_name(outcome.status));
+        details["entry_invoked"] = json!(outcome.entry_invoked);
         details["trapped"] = json!(outcome.trapped != 0);
         details["trap_code"] = json!(outcome.trap_code);
         details["ba_last_error"] = json!(outcome.ffi_error);
         return Err(CommandError::new(ErrorCode::ScriptError, msg).with_details(details));
+    }
+
+    if crate::handlers::jobs::is_cancelled() || crate::handlers::jobs::request_gone() {
+        let restore_err = rollback(ctx);
+        return Err(CommandError::new(
+            ErrorCode::JobCancelled,
+            "program.run cancelled before commit",
+        )
+        .with_details(rollback_details(restore_err)));
     }
 
     // Script succeeded: materialize the fluid/smoke overlay at the target frame before flushing
@@ -1397,6 +1418,14 @@ fn run_inner(
         return Err(CommandError::new(
             ErrorCode::InternalError,
             format!("failed to flush deferred Blood edits into NativeEngine: {flush_err}"),
+        )
+        .with_details(rollback_details(restore_err)));
+    }
+    if crate::handlers::jobs::is_cancelled() || crate::handlers::jobs::request_gone() {
+        let restore_err = rollback(ctx);
+        return Err(CommandError::new(
+            ErrorCode::JobCancelled,
+            "program.run cancelled before commit",
         )
         .with_details(rollback_details(restore_err)));
     }

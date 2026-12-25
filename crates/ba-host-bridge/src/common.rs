@@ -329,7 +329,17 @@ pub(crate) fn runtime_dispatch(op: u32, payload: &[u8]) -> i32 {
             }
         }
         RT_DISCOVER_BLOOD_EXTS => {
-            let cwd = std::env::current_dir().ok();
+            let cwd = if payload.is_empty() {
+                std::env::current_dir().ok()
+            } else {
+                match as_utf8(payload) {
+                    Ok(s) => Some(Path::new(s).to_path_buf()),
+                    Err(e) => {
+                        set_err(e);
+                        return 1;
+                    }
+                }
+            };
             let (manifests, _errors) = ba_ext::native_v2::discover_manifests(&[], cwd.as_deref());
             let mut pkgs: Vec<_> = manifests
                 .into_iter()

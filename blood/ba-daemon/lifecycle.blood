@@ -370,8 +370,25 @@ pub fn lifecycle_serve(opts: DaemonOptions) -> i32 needs { Os, ba_bridge.Bridge,
             "ba-daemon: session '${session}' is held by another process; waiting for it to exit"
         )
     }
-    let lock_fd = Os.flock_open(lock_bytes, 0i32)
-    if lock_fd < 0 {
+    let lock_fd: i32 = -1i32
+    loop {
+        if Os.signal_received() != 0i32 {
+            return 0
+        }
+        lock_fd = Os.flock_open(lock_bytes, 1i32)
+        if lock_fd >= 0 {
+            break
+        }
+        if lock_fd == -2i32 {
+            if Os.signal_received() != 0i32 {
+                return 0
+            }
+            Os.sleep_ms(25u64)
+            continue
+        }
+        if Os.signal_received() != 0i32 {
+            return 0
+        }
         let err_no = Os.last_errno()
         std.sys.Stdio.eprintln("daemon error: cannot lock ${lock_path} (errno ${err_no})")
         return 1
@@ -466,6 +483,13 @@ pub fn lifecycle_serve(opts: DaemonOptions) -> i32 needs { Os, ba_bridge.Bridge,
     // 6. Bind the Unix socket. On failure (P-BH-2), do NOT unlink socket_path
     // (it may be an existing directory) and do NOT call CKPT_RESUMED or CKPT_CLOSE.
     ba_bridge.rt_boot_stage(ba_bridge.BOOT_SOCKET)
+    if !lc_fd_still_at_path(lock_fd, lock_path) {
+        std.sys.Stdio.eprintln(
+            "ba-daemon: the session lock file ${lock_path} was removed or replaced; exiting without touching the session's files"
+        )
+        Os.exit_now(3i32)
+        return 3
+    }
     let listen_fd = Os.listen_unix(socket_bytes, LC_LISTEN_BACKLOG)
     if listen_fd < 0 {
         let err_no = Os.last_errno()
@@ -537,6 +561,15 @@ pub fn lifecycle_serve(opts: DaemonOptions) -> i32 needs { Os, ba_bridge.Bridge,
     } else if watcher_h == 0u64 {
         startup_err = "failed to spawn watcher thread"
     } else if has_restore {
+        if Os.atomic_load(ctx.life_lock_ok) == 0u64 || !lc_fd_still_at_path(lock_fd, lock_path) {
+            if Os.atomic_swap(ctx.life_lock_ok, 0u64) != 0u64 {
+                std.sys.Stdio.eprintln(
+                    "ba-daemon: the session lock file ${lock_path} was removed or replaced; exiting without touching the session's files"
+                )
+            }
+            Os.exit_now(3i32)
+            return 3
+        }
         if ba_bridge.Bridge.eng_checkpoint(eng, ba_bridge.CKPT_RESUMED, rs_bsl) != 0 {
             startup_err = lc_err_or("failed to mark checkpoint resumed")
         }
@@ -558,6 +591,7 @@ pub fn lifecycle_serve(opts: DaemonOptions) -> i32 needs { Os, ba_bridge.Bridge,
         }
     } else {
         diag_h = Os.thread_spawn(THREAD_DIAG, 0u64, 0i32)
+        Os.global_set(GSLOT_STARTUP_READY, 1u64)
         ba_bridge.rt_boot_stage(ba_bridge.BOOT_READY)
         let _ = os_write_stdout("READY ${socket_path}\n")
         Os.flush_stdout()
@@ -601,7 +635,6 @@ pub fn lifecycle_serve(opts: DaemonOptions) -> i32 needs { Os, ba_bridge.Bridge,
     // (4) Mark shutdown, shut down streams & listen_fd, join accept FIRST, then close listen_fd, drain clients.
     // Listener is nonblocking and polled every 100 ms; never self-connect here.
     Os.atomic_store(ctx.shutdown, 1u64)
-    let owns_session = Os.atomic_load(ctx.life_lock_ok) != 0u64 && lc_fd_still_at_path(lock_fd, lock_path)
     ctx_shutdown_all_streams(ctx)
     let cur_listen = ctx_get_listen_fd(ctx)
     ctx_set_listen_fd(ctx, -1i32)
@@ -616,11 +649,25 @@ pub fn lifecycle_serve(opts: DaemonOptions) -> i32 needs { Os, ba_bridge.Bridge,
         Os.close_fd(cur_listen)
     }
     let all_drained = ctx_wait_threads(ctx, LC_DRAIN_TIMEOUT_MS)
+    if !all_drained {
+        ctx_shutdown_all_streams_rw(ctx)
+    }
 
     // (5) Clear engine-ready flag.
     lc_set_engine_ready(false)
 
-    // (6)-(8) Only touch session-owned files while we still hold the lock at lock_path.
+    // (6)-(8) Revalidate LifeLock ownership after joining accept & draining clients,
+    // immediately before touching any session-owned files.
+    let owns_session = Os.atomic_load(ctx.life_lock_ok) != 0u64 && lifecycle_life_lock_still_held(ctx, lock_path)
+    if !owns_session {
+        if Os.atomic_swap(ctx.life_lock_ok, 0u64) != 0u64 {
+            std.sys.Stdio.eprintln(
+                "ba-daemon: the session lock file ${lock_path} was removed or replaced; exiting without touching the session's files"
+            )
+        }
+        Os.exit_now(3i32)
+        return 3
+    }
     let teardown_err = ""
     if owns_session {
         // (6) Remove the socket file.

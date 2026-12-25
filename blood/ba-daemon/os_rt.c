@@ -2354,6 +2354,10 @@ static int os_flock_retry(int fd, int op) {
         if (errno != EINTR) {
             return -1;
         }
+        if ((op & LOCK_UN) == 0 && ba_os_signal_received() != 0) {
+            errno = EINTR;
+            return -1;
+        }
     }
 }
 
@@ -2379,6 +2383,11 @@ int32_t ba_os_flock_open(const uint8_t *path, size_t path_len, int32_t nonblock)
         int fd = open(copy, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
         if (fd < 0) {
             if (errno == EINTR) {
+                if (ba_os_signal_received() != 0) {
+                    g_last_errno = EINTR;
+                    free(copy);
+                    return -1;
+                }
                 continue;
             }
             g_last_errno = errno;

@@ -41,11 +41,7 @@ fn executable(name: &str) -> PathBuf {
                     return false;
                 }
                 let end = carry + n;
-                if buf[..end]
-                    .split(|b| *b == needle[0])
-                    .skip(1)
-                    .any(|rest| rest.starts_with(&needle[1..]))
-                {
+                if buf[..end].windows(needle.len()).any(|w| w == needle) {
                     return true;
                 }
                 carry = end.min(needle.len() - 1);

@@ -443,6 +443,7 @@ fn compile_legacy_for_host(
     source: str,
     display_name: str,
     modules: Vec<LocalModule>,
+    project_cwd: str,
     pretty: bool,
 ) -> Result<HostCompiled, i32> needs { ba_bridge.Bridge } {
     let mod_kv = Vec.with_capacity<str>(modules.len() * 2)
@@ -454,6 +455,7 @@ fn compile_legacy_for_host(
         source,
         display_name,
         ba_bridge.encode_bsl(mod_kv),
+        project_cwd,
     )
     if rc == 0 {
         let items = ba_bridge.decode_bsl(ba_bridge.take_out_bytes())
@@ -490,7 +492,7 @@ fn compile_legacy_for_host(
         return Result.Err(print_cli_err("BLOOD_COMPILE_ERROR", msg, hint, RUN_EXIT_FAILURE, pretty))
     }
     let err = ba_bridge.take_err_str()
-    Result.Err(print_cli_err("INTERNAL_ERROR", err, "", RUN_EXIT_FAILURE, pretty))
+    Result.Err(print_cli_err("BLOOD_COMPILE_ERROR", err, "", RUN_EXIT_FAILURE, pretty))
 }
 
 /// Probe the target host's direct-plugin capability, then compile either a
@@ -514,6 +516,7 @@ fn compile_for_host(
     source: str,
     display_name: str,
     modules: Vec<LocalModule>,
+    project_cwd: str,
     pretty: bool,
 ) -> Result<HostCompiled, i32> needs { ba_bridge.Bridge, std.sys.Fs, std.sys.Env } {
     // Plain `ba run` / `ba program.run` executes on an ephemeral `ba-daemon`
@@ -535,13 +538,13 @@ fn compile_for_host(
         return Result.Err(print_cli_err("INTERNAL_ERROR", msg, "", RUN_EXIT_FAILURE, pretty))
     }
     if probe == 0 {
-        return compile_legacy_for_host(runtime_root, source, display_name, modules, pretty)
+        return compile_legacy_for_host(runtime_root, source, display_name, modules, project_cwd, pretty)
     }
     // probe == 1 (shared libba_ffi host; any ABI tag mismatch is reported by the
     // daemon's BA_HOTLOAD_OTHER_BUILD guard) or probe == 2 (daemon unreachable;
     // compile direct so syntax errors surface cleanly before RPC reports it).
     let comp_res: Result<CompiledBlood, CompileFailure> = try {
-        let c = compile_or_cached_direct(runtime_root, source, display_name, modules)?
+        let c = compile_or_cached_direct(runtime_root, source, display_name, modules, project_cwd)?
         Result.Ok(move c)
     } catch {
         CompileFailure { message, fix_hint, is_toolchain } => {
@@ -645,23 +648,26 @@ pub fn exec_run(g: Globals, args: Vec<str>) -> i32
         display_name = if is_dir { entry } else { opts.script.clone() }
     }
 
+    let work_cwd = match opts.root {
+        .Some(r) => abs_path(cwd, r),
+        .None => cwd.clone(),
+    }
+
     let runtime_root = resolve_runtime_root_for(g)
     let use_daemon = run_uses_daemon(g)
-    let host_comp = compile_for_host(globals_bsl, use_daemon, runtime_root, source, display_name, modules, g.pretty)
+    let host_comp = compile_for_host(globals_bsl, use_daemon, runtime_root, source, display_name, modules, work_cwd, g.pretty)
     let .Ok(hc) = host_comp else {
         return match host_comp { .Err(code) => code, .Ok(_) => RUN_EXIT_FAILURE }
     }
     let compiled = hc.compiled
     let is_direct = hc.is_direct
 
-    let work_cwd = match opts.root {
-        .Some(r) => abs_path(cwd, r),
-        .None => cwd.clone(),
-    }
-
     let req = Vec.new<str>()
     ba_bridge.push_kv(mut req, "mode", "run")
     ba_bridge.push_kv(mut req, "direct", bool_flag(is_direct))
+    if is_direct {
+        ba_bridge.push_kv(mut req, "abi_tag", u64_to_str(ba_bridge.rt_direct_abi_tag()))
+    }
     ba_bridge.push_kv(mut req, "plugin", compiled.plugin_path)
     ba_bridge.push_kv(mut req, "artifact_hash", compiled.artifact_hash)
     ba_bridge.push_kv(mut req, "compile_ms", compiled.compile_ms_str)
@@ -669,7 +675,7 @@ pub fn exec_run(g: Globals, args: Vec<str>) -> i32
     ba_bridge.push_kv(mut req, "display_name", display_name)
     ba_bridge.push_kv(mut req, "start_ns", u64_to_str(t_all))
     ba_bridge.push_kv(mut req, "cwd", work_cwd)
-    if !use_daemon {
+    if !use_daemon || !g.socket.is_empty() {
         if opts.script.is_empty() || opts.script == "-" {
             ba_bridge.push_kv(mut req, "fallback_code", source)
         } else {
@@ -790,6 +796,8 @@ pub fn exec_program_run(g: Globals, args: Vec<str>) -> i32
     let path = ""
     let has_plugin = ""
     let plugin = ""
+    let root_arg = ""
+    let cwd_arg = ""
     let i: u64 = 0
     while i + 1 < items.len() {
         let k = items[i]
@@ -808,6 +816,10 @@ pub fn exec_program_run(g: Globals, args: Vec<str>) -> i32
             has_plugin = v.clone()
         } else if k == "plugin" {
             plugin = v.clone()
+        } else if k == "root" {
+            root_arg = v.clone()
+        } else if k == "cwd" {
+            cwd_arg = v.clone()
         }
         i = i + 2
     }
@@ -869,9 +881,26 @@ pub fn exec_program_run(g: Globals, args: Vec<str>) -> i32
         display_name = if is_dir { entry } else { path.clone() }
     }
 
+    let base_cwd = match current_dir_checked() {
+        .Ok(d) => d,
+        .Err(_) => "",
+    }
+    let raw_cwd = if !cwd_arg.is_empty() {
+        cwd_arg
+    } else if !root_arg.is_empty() {
+        root_arg
+    } else {
+        ""
+    }
+    let work_cwd = if !raw_cwd.is_empty() {
+        if !base_cwd.is_empty() { abs_path(base_cwd, raw_cwd) } else { raw_cwd }
+    } else {
+        base_cwd.clone()
+    }
+
     let runtime_root = resolve_runtime_root_for(g)
     let use_daemon = run_uses_daemon(g)
-    let host_comp = compile_for_host(globals_bsl, use_daemon, runtime_root, source, display_name, modules, g.pretty)
+    let host_comp = compile_for_host(globals_bsl, use_daemon, runtime_root, source, display_name, modules, work_cwd, g.pretty)
     let .Ok(hc) = host_comp else {
         return match host_comp { .Err(exit_code) => exit_code, .Ok(_) => RUN_EXIT_FAILURE }
     }
@@ -885,15 +914,15 @@ pub fn exec_program_run(g: Globals, args: Vec<str>) -> i32
     ba_bridge.push_kv(mut req, "compile_ms", hc.compiled.compile_ms_str)
     ba_bridge.push_kv(mut req, "cache_hit", bool_flag(hc.compiled.cache_hit))
     ba_bridge.push_kv(mut req, "direct", bool_flag(hc.is_direct))
+    if hc.is_direct {
+        ba_bridge.push_kv(mut req, "abi_tag", u64_to_str(ba_bridge.rt_direct_abi_tag()))
+    }
     ba_bridge.push_kv(mut req, "start_ns", u64_to_str(t_all))
-    if !use_daemon {
+    if !use_daemon || !g.socket.is_empty() {
         if has_code == "1" {
             ba_bridge.push_kv(mut req, "fallback_code", source)
         } else {
-            let fb_path = match current_dir_checked() {
-                .Ok(cwd) => abs_path(cwd, path),
-                .Err(_) => path,
-            }
+            let fb_path = if !base_cwd.is_empty() { abs_path(base_cwd, path) } else { path }
             ba_bridge.push_kv(mut req, "fallback_path", fb_path)
         }
     }

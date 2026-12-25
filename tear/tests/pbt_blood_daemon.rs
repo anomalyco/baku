@@ -4997,3 +4997,376 @@ fn p_bd_26_bku1_program_run_and_host_caps_coexist() {
         "P-BD-26f: HostCaps body changed"
     );
 }
+
+/// P-BD-27: Round-2 cross-compatibility, restore, and live-observer invariants:
+/// (a) plain Blood `ba run` -> static Rust ephemeral `ba-daemon` without
+///     `LD_LIBRARY_PATH`/`DYLD_LIBRARY_PATH` succeeds with `engine == "ba-daemon"`,
+///     `session` starting with `"run-"`, and zero leaked `run-*` sessions/sockets/locks
+///     (KR-1/AR-4);
+/// (b) explicit `--socket` with a separate client `BAKU_RUNTIME_DIR` succeeds and
+///     creates the object in the daemon's scene (AR-6);
+/// (c) `BJHB` idle park/resume preserves the restored `session.status` entity count
+///     (AR-19) and continues `daemon.selftest` job ID numbering at `>= 3` after two
+///     pre-park jobs (AR-20);
+/// (d) `BKU1` `0x1b` `ProgramRun` invalidates a live `BKU1` `Watch` observer so a
+///     subsequent frame delivers the newly created object (AR-2).
+#[test]
+fn p_bd_27_r2_cross_compat_playback_and_restore_invariants() {
+    use ba_ui_rpc::binary::{Call, Frame as BinFrame, Response as BinResponse};
+
+    let Some(bins) = Bins::require_blood("P-BD-27", true, true) else {
+        return;
+    };
+    let tmp = short_tempdir();
+    let cfg = tmp.path().join("cfg");
+    fs::create_dir_all(&cfg).unwrap();
+    let tok = "tok-bd27";
+    let path_env = bins.path_env();
+    let blood_bin_s = bins.blood_bin.as_ref().unwrap().to_str().unwrap();
+    let compiler_env = [
+        ("PATH", path_env.as_str()),
+        ("BLOOD", blood_bin_s),
+        ("BA_BLOOD_BIN", blood_bin_s),
+    ];
+
+    let send_program_run =
+        |id_tag: &str, sock: &Path, req_id: u32, session: &str, cwd: &Path, code: &str| {
+            let call = Call::ProgramRun {
+                session: session.to_string(),
+                mode: 1,
+                program: code.to_string(),
+                cwd: cwd.to_string_lossy().into_owned(),
+                inputs: vec![],
+                args: vec![],
+                denoise: false,
+                include_qa: false,
+            };
+            let wire = call
+                .request(req_id, Some(tok), None)
+                .unwrap_or_else(|e| panic!("{id_tag}: encode ProgramRun: {e}"));
+            assert_eq!(wire[4], OP_PROGRAM_RUN, "{id_tag}: expected 0x1b opcode");
+            let raw = bku1_roundtrip_skip_hb(sock, &wire, Duration::from_secs(60))
+                .unwrap_or_else(|e| panic!("{id_tag}: BKU1 ProgramRun roundtrip: {e}"));
+            let mut frame_bytes = Vec::with_capacity(12 + raw.body.len());
+            frame_bytes.push(raw.op);
+            frame_bytes.push(0);
+            frame_bytes.extend_from_slice(&0u16.to_le_bytes());
+            frame_bytes.extend_from_slice(&raw.id.to_le_bytes());
+            frame_bytes.extend_from_slice(&(raw.body.len() as u32).to_le_bytes());
+            frame_bytes.extend_from_slice(&raw.body);
+            let mut cursor = io::Cursor::new(frame_bytes);
+            let decoded = BinFrame::read(&mut cursor, req_id)
+                .unwrap_or_else(|e| panic!("{id_tag}: decode ProgramRun reply: {e}"));
+            assert_eq!(
+                raw.op, OP_PROGRAM_RUN_REPLY,
+                "{id_tag}: expected 0x9b, got {:?}",
+                decoded.response
+            );
+        };
+
+    // (a) Plain Blood `ba run` -> static Rust ephemeral `ba-daemon` (KR-1/AR-4).
+    let rt_a = tmp.path().join("rt-a");
+    fs::create_dir_all(&rt_a).unwrap();
+    let script_a = write_box_script(&tmp.path().join("sc-a"), "Bd27EphemeralBox");
+    let out_a = Command::new(&bins.blood_ba)
+        .arg("run")
+        .arg(&script_a)
+        .env("PATH", &path_env)
+        .env("BLOOD", blood_bin_s)
+        .env("BA_BLOOD_BIN", blood_bin_s)
+        .env("BAKU_RUNTIME_DIR", &rt_a)
+        .env("BAKU_DAEMON_BIN", &bins.rust_daemon)
+        .env("XDG_CONFIG_HOME", &cfg)
+        .env("BAKU_GPU", "0")
+        .env_remove("LD_LIBRARY_PATH")
+        .env_remove("DYLD_LIBRARY_PATH")
+        .env_remove("BAKU_TOKEN")
+        .env_remove("BAKU_SESSION")
+        .env_remove("BAKU_CONFIG")
+        .env_remove("BA_EXTENSIONS_DIR")
+        .env_remove("BAKU_EXTENSIONS")
+        .env_remove("BAKU_SESSION_EXTENSIONS")
+        .stdin(Stdio::null())
+        .output()
+        .expect("P-BD-27a: spawn Blood ba run");
+    assert!(
+        out_a.status.success(),
+        "P-BD-27a: plain Blood ba run -> Rust ephemeral ba-daemon failed ({}): stdout={:?} stderr={:?}",
+        out_a.status,
+        String::from_utf8_lossy(&out_a.stdout),
+        String::from_utf8_lossy(&out_a.stderr)
+    );
+    let json_a = parse_stdout_json("P-BD-27a", &out_a);
+    assert_eq!(json_a["ok"], true, "P-BD-27a: expected ok=true in {json_a}");
+    assert_eq!(
+        json_a["engine"], "ba-daemon",
+        "P-BD-27a: expected engine=ba-daemon in {json_a}"
+    );
+    let sess_a = json_a["session"]
+        .as_str()
+        .unwrap_or_else(|| panic!("P-BD-27a: missing session in {json_a}"));
+    assert!(
+        sess_a.starts_with("run-"),
+        "P-BD-27a: expected ephemeral session starting with 'run-', got {sess_a:?}"
+    );
+    let mut leaked = Vec::new();
+    for sub in ["sessions", "sockets", "locks"] {
+        let dir = rt_a.join(sub);
+        if let Ok(rd) = fs::read_dir(&dir) {
+            for entry in rd.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with("run-") {
+                    leaked.push(entry.path());
+                }
+            }
+        }
+    }
+    let ephem_sock = ba_supervisor::socket_path_for(&rt_a, sess_a);
+    if ephem_sock.exists() {
+        leaked.push(ephem_sock);
+    }
+    assert!(
+        leaked.is_empty(),
+        "P-BD-27a: leaked ephemeral run-* artifacts: {leaked:?}"
+    );
+
+    // (b) Explicit `--socket` with a separate client `BAKU_RUNTIME_DIR` (AR-6).
+    let rt_b_daemon = tmp.path().join("rt-bd");
+    let rt_b_client = tmp.path().join("rt-bc");
+    fs::create_dir_all(&rt_b_client).unwrap();
+    let sock_b = rt_b_daemon.join("d.sock");
+    let _db = DaemonProc::start(
+        "P-BD-27b",
+        &bins.blood_daemon,
+        &rt_b_daemon,
+        &cfg,
+        &sock_b,
+        "bd27b",
+        &["--token", tok, "--idle-shutdown", "0"],
+        &compiler_env,
+        "db27",
+    );
+    let script_b = write_box_script(&tmp.path().join("sc-b"), "Bd27SplitRtBox");
+    let out_b = Command::new(&bins.blood_ba)
+        .arg("--socket")
+        .arg(&sock_b)
+        .arg("--token")
+        .arg(tok)
+        .arg("run")
+        .arg(&script_b)
+        .env("PATH", &path_env)
+        .env("BLOOD", blood_bin_s)
+        .env("BA_BLOOD_BIN", blood_bin_s)
+        .env("BAKU_RUNTIME_DIR", &rt_b_client)
+        .env("XDG_CONFIG_HOME", &cfg)
+        .env("BAKU_GPU", "0")
+        .env_remove("BAKU_TOKEN")
+        .env_remove("BAKU_SESSION")
+        .env_remove("BAKU_CONFIG")
+        .env_remove("BA_EXTENSIONS_DIR")
+        .env_remove("BAKU_EXTENSIONS")
+        .env_remove("BAKU_SESSION_EXTENSIONS")
+        .stdin(Stdio::null())
+        .output()
+        .expect("P-BD-27b: spawn Blood ba --socket run");
+    assert!(
+        out_b.status.success(),
+        "P-BD-27b: Blood ba --socket with separate BAKU_RUNTIME_DIR failed ({}): stdout={:?} stderr={:?}",
+        out_b.status,
+        String::from_utf8_lossy(&out_b.stdout),
+        String::from_utf8_lossy(&out_b.stderr)
+    );
+    let insp_b = rpc_ok("P-BD-27b", &sock_b, Some(tok), "scene.inspect", json!({}));
+    assert!(
+        insp_b.to_string().contains("Bd27SplitRtBox"),
+        "P-BD-27b: Bd27SplitRtBox missing in daemon scene: {insp_b}"
+    );
+
+    // (c) BJHB restore job ID numbering (AR-20) & restored session.status entity count (AR-19).
+    let rt_c = tmp.path().join("rt-c");
+    let work_c = tmp.path().join("work-c");
+    fs::create_dir_all(&work_c).unwrap();
+    let sock_c = rt_c.join("d.sock");
+    let sess_c = "bd27c";
+    let mut dc1 = DaemonProc::start(
+        "P-BD-27c1",
+        &bins.blood_daemon,
+        &rt_c,
+        &cfg,
+        &sock_c,
+        sess_c,
+        &["--token", tok, "--park-on-idle", "--idle-shutdown", "2"],
+        &compiler_env,
+        "dc27_1",
+    );
+    let st_init = rpc_ok("P-BD-27c1", &sock_c, Some(tok), "session.status", json!({}));
+    let init_entities = st_init["entities"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("P-BD-27c1: missing entities in {st_init}"));
+
+    let code_c = "use baku\npub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {\n    let _ = s.box(\"Bd27ParkedBox\", 1.0, 1.0, 1.0)?\n}\n";
+    send_program_run("P-BD-27c1", &sock_c, 10, sess_c, &work_c, code_c);
+
+    let st_dirty = rpc_ok("P-BD-27c1", &sock_c, Some(tok), "session.status", json!({}));
+    let dirty_entities = st_dirty["entities"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("P-BD-27c1: missing entities in {st_dirty}"));
+    assert_ne!(
+        dirty_entities, init_entities,
+        "P-BD-27c1: expected entity count to change from factory default ({init_entities})"
+    );
+
+    let submit_and_wait = |id_tag: &str, name: &str| -> String {
+        let res = rpc_ok(
+            id_tag,
+            &sock_c,
+            Some(tok),
+            "daemon.selftest",
+            json!({"steps": 2, "step_ms": 10, "background": true, "job_name": name}),
+        );
+        let jid = res["job_id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{id_tag}: missing job_id in {res}"))
+            .to_string();
+        let _ = rpc_ok(
+            id_tag,
+            &sock_c,
+            Some(tok),
+            "job.wait",
+            json!({"job_id": jid, "timeout_ms": 10_000}),
+        );
+        jid
+    };
+    let job_suffix = |id_tag: &str, jid: &str| -> u64 {
+        jid.rsplit('-')
+            .next()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or_else(|| panic!("{id_tag}: cannot parse numeric suffix from job_id {jid:?}"))
+    };
+
+    let jid1 = submit_and_wait("P-BD-27c1", "bd27-j1");
+    let jid2 = submit_and_wait("P-BD-27c1", "bd27-j2");
+    assert_eq!(
+        job_suffix("P-BD-27c1", &jid1),
+        1,
+        "P-BD-27c1: expected first job suffix 1, got {jid1:?}"
+    );
+    assert_eq!(
+        job_suffix("P-BD-27c1", &jid2),
+        2,
+        "P-BD-27c1: expected second job suffix 2, got {jid2:?}"
+    );
+
+    let exit1 = dc1.wait_exit("P-BD-27c1", Duration::from_secs(15));
+    assert_eq!(
+        exit1.code(),
+        Some(0),
+        "P-BD-27c1: expected clean idle exit 0, got {exit1}; stderr={}",
+        dc1.stderr_log()
+    );
+    assert!(
+        ba_supervisor::parking::is_parked(&rt_c, sess_c).expect("P-BD-27c: is_parked"),
+        "P-BD-27c: expected parked checkpoint"
+    );
+
+    let _dc2 = DaemonProc::start(
+        "P-BD-27c2",
+        &bins.blood_daemon,
+        &rt_c,
+        &cfg,
+        &sock_c,
+        sess_c,
+        &["--token", tok, "--park-on-idle", "--idle-shutdown", "30"],
+        &[],
+        "dc27_2",
+    );
+    let st_restored = rpc_ok("P-BD-27c2", &sock_c, Some(tok), "session.status", json!({}));
+    let restored_entities = st_restored["entities"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("P-BD-27c2: missing entities in {st_restored}"));
+    assert_eq!(
+        restored_entities, dirty_entities,
+        "P-BD-27c2: session.status entity count stale after restore (got {restored_entities}, expected {dirty_entities}, initial {init_entities})"
+    );
+    let jid3 = submit_and_wait("P-BD-27c2", "bd27-j3");
+    let n3 = job_suffix("P-BD-27c2", &jid3);
+    assert!(
+        n3 >= 3,
+        "P-BD-27c2: expected 3rd job ID suffix >= 3 after BJHB restore, got {jid3:?} (prev: {jid1:?}, {jid2:?})"
+    );
+
+    // (d) BKU1 0x1b ProgramRun invalidates live BKU1 Watch observer (AR-2).
+    let rt_d = tmp.path().join("rt-d");
+    let work_d = tmp.path().join("work-d");
+    fs::create_dir_all(&work_d).unwrap();
+    let sock_d = rt_d.join("d.sock");
+    let sess_d = "bd27d";
+    let _dd = DaemonProc::start(
+        "P-BD-27d",
+        &bins.blood_daemon,
+        &rt_d,
+        &cfg,
+        &sock_d,
+        sess_d,
+        &["--token", tok, "--idle-shutdown", "0"],
+        &compiler_env,
+        "dd27",
+    );
+
+    let watch_id = 77u32;
+    let watch_wire = Call::Watch {
+        session: sess_d.to_string(),
+        interval_ms: 50,
+    }
+    .request(watch_id, Some(tok), None)
+    .expect("P-BD-27d: encode Watch");
+    let mut ws = UnixStream::connect(&sock_d).expect("P-BD-27d: connect Watch");
+    ws.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    ws.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
+    ws.write_all(&watch_wire).expect("P-BD-27d: write Watch");
+    ws.flush().unwrap();
+    let mut wr = io::BufReader::new(ws);
+
+    let next_scene = |r: &mut io::BufReader<UnixStream>| -> ba_ui_rpc::binary::Delta {
+        loop {
+            let f = BinFrame::read(r, watch_id).expect("P-BD-27d: read Watch frame");
+            match f.response {
+                BinResponse::Heartbeat {} => continue,
+                BinResponse::Scene { delta } => return delta,
+                other => panic!("P-BD-27d: unexpected Watch frame: {other:?}"),
+            }
+        }
+    };
+
+    let d0 = next_scene(&mut wr);
+    let mut prev_rev = d0.revision;
+
+    let code_d = "use baku\npub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {\n    let _ = s.box(\"Bd27ObservedBox\", 1.0, 1.0, 1.0)?\n}\n";
+    send_program_run("P-BD-27d", &sock_d, 78, sess_d, &work_d, code_d);
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut saw_observed_box = false;
+    while Instant::now() < deadline {
+        let dn = next_scene(&mut wr);
+        assert!(
+            dn.revision > prev_rev,
+            "P-BD-27d: non-monotonic Watch revision ({} <= {prev_rev})",
+            dn.revision
+        );
+        prev_rev = dn.revision;
+        let in_objects = dn.objects.iter().any(|o| {
+            dn.strings.get(o.name as usize).map(String::as_str) == Some("Bd27ObservedBox")
+        });
+        let in_entities = dn.entities.iter().any(|e| {
+            dn.strings.get(e.name as usize).map(String::as_str) == Some("Bd27ObservedBox")
+        });
+        if in_objects || in_entities {
+            saw_observed_box = true;
+            break;
+        }
+    }
+    assert!(
+        saw_observed_box,
+        "P-BD-27d: live BKU1 Watch observer did not receive 'Bd27ObservedBox' after BKU1 0x1b ProgramRun"
+    );
+}

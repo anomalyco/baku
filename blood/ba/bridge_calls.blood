@@ -114,12 +114,14 @@ pub fn cli_compile_legacy_blood(
     source: str,
     display_name: str,
     modules_bsl: [u8],
+    project_cwd: str,
 ) -> i32 needs { ba_bridge.Bridge } {
     let b = std.bytes.Bytes.new()
     push_lp_str(mut b, runtime_root)
     push_lp_str(mut b, source)
     push_lp_str(mut b, display_name)
     push_lp_bytes(mut b, modules_bsl)
+    push_lp_str(mut b, project_cwd)
     let payload = std.bytes.Bytes.into_vec(move b)
     let empty = Vec.new<u8>()
     ba_bridge.Bridge.cli_dispatch(ba_bridge.CLI_COMPILE_LEGACY_BLOOD, empty, payload)
@@ -169,6 +171,10 @@ pub fn rt_sdk_files_pack() -> i32 needs { ba_bridge.Bridge } {
 
 pub fn rt_discover_blood_exts() -> i32 needs { ba_bridge.Bridge } {
     ba_bridge.rt_call_empty(ba_bridge.RT_DISCOVER_BLOOD_EXTS)
+}
+
+pub fn rt_discover_blood_exts_in(project_cwd: str) -> i32 needs { ba_bridge.Bridge } {
+    ba_bridge.Bridge.eng_runtime(ba_bridge.RT_DISCOVER_BLOOD_EXTS, std.bytes.of_str(project_cwd))
 }
 
 pub fn rt_os_arch() -> i32 needs { ba_bridge.Bridge } {

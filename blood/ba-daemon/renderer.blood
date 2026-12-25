@@ -44,6 +44,7 @@ struct RendState {
     session_id: str,
     runtime_root: str,
     config_path: str,
+    unreaped_pids: Vec<i64>,
 }
 
 priv fn rend_load_handles() -> Option<RendHandles> needs { Os } {
@@ -62,7 +63,9 @@ priv fn rend_load_handles() -> Option<RendHandles> needs { Os } {
 }
 
 priv fn rend_encode_state(st: RendState) -> Vec<u8> {
-    let w = BinWriter.with_capacity(128u64 + st.session_id.len() + st.runtime_root.len() + st.config_path.len())
+    let w = BinWriter.with_capacity(
+        132u64 + st.session_id.len() + st.runtime_root.len() + st.config_path.len() + st.unreaped_pids.len() * 8u64
+    )
     w.write_i64(st.pid)
     w.write_i32(st.parent_fd)
     w.write_bool(st.is_idle)
@@ -72,6 +75,12 @@ priv fn rend_encode_state(st: RendState) -> Vec<u8> {
     w.write_lp_str(st.session_id)
     w.write_lp_str(st.runtime_root)
     w.write_lp_str(st.config_path)
+    w.write_u32(st.unreaped_pids.len().to_u32())
+    let i: u64 = 0u64
+    while i < st.unreaped_pids.len() {
+        w.write_i64(st.unreaped_pids[i])
+        i = i + 1u64
+    }
     BinWriter.into_vec(move w)
 }
 
@@ -88,6 +97,7 @@ priv fn rend_load_state(h: RendHandles) -> RendState needs { Os } {
         session_id: "default",
         runtime_root: "",
         config_path: "",
+        unreaped_pids: Vec.new<i64>(),
     }
     if r.read_i64() is .Some(v) { st.pid = v }
     if r.read_i32() is .Some(v) { st.parent_fd = v }
@@ -98,6 +108,20 @@ priv fn rend_load_state(h: RendHandles) -> RendState needs { Os } {
     if r.read_lp_str() is .Some(v) { st.session_id = v }
     if r.read_lp_str() is .Some(v) { st.runtime_root = v }
     if r.read_lp_str() is .Some(v) { st.config_path = v }
+    if r.read_u32() is .Some(cnt) {
+        let n = cnt.to_u64()
+        let i: u64 = 0u64
+        while i < n {
+            if r.read_i64() is .Some(p) {
+                if p > 0i64 {
+                    st.unreaped_pids.push(p)
+                }
+            } else {
+                break
+            }
+            i = i + 1u64
+        }
+    }
     st
 }
 
@@ -166,39 +190,97 @@ priv fn rend_wait_reap(pid: i64, grace_ns: u64) -> bool needs { Os } {
     }
 }
 
-/// Immediately `SIGKILL`, reap, and close `fd`.
-priv fn rend_kill_and_reap(pid: i64, fd: i32) needs { Os } {
+/// Poll any previously `SIGKILL`'d PIDs that outlived the 5s reap window,
+/// removing each once reaped (`> 0`) or no longer a child (`-1`).
+priv fn rend_poll_unreaped(mut st: RendState) needs { Os } {
+    if st.unreaped_pids.is_empty() {
+        return
+    }
+    let kept = Vec.new<i64>()
+    let status = Vec.filled(2u64, 0i32)
+    let i: u64 = 0u64
+    while i < st.unreaped_pids.len() {
+        let p = st.unreaped_pids[i]
+        if p > 0i64 && Os.waitpid_nb(p, mut status) == 0 {
+            kept.push(p)
+        }
+        i = i + 1u64
+    }
+    st.unreaped_pids = move kept
+}
+
+priv fn rend_record_unreaped(h: RendHandles, pid: i64) needs { Os } {
+    if pid <= 0i64 {
+        return
+    }
+    Os.mutex_lock(h.mtx)
+    let st = rend_load_state(h)
+    let exists = false
+    let i: u64 = 0u64
+    while i < st.unreaped_pids.len() {
+        if st.unreaped_pids[i] == pid {
+            exists = true
+            break
+        }
+        i = i + 1u64
+    }
+    if !exists {
+        st.unreaped_pids.push(pid)
+        rend_save_state(h, st)
+    }
+    Os.mutex_unlock(h.mtx)
+}
+
+/// Immediately `SIGKILL`, reap, and close `fd`. Returns true if reaped.
+priv fn rend_kill_and_reap(pid: i64, fd: i32) -> bool needs { Os } {
     if fd >= 0i32 {
         let _ = Os.shutdown_fd(fd, OS_SHUT_RDWR)
     }
+    let reaped = true
     if pid > 0i64 {
         if rend_pid_running(pid) {
             let _ = Os.kill_pid(pid, OS_SIGKILL)
-            let _ = rend_wait_reap(pid, REND_KILL_WAIT_NS)
+            reaped = rend_wait_reap(pid, REND_KILL_WAIT_NS)
         }
     }
     if fd >= 0i32 {
         Os.close_fd(fd)
     }
+    reaped
 }
 
 /// Graceful shutdown matching `Lane::drop`: shutdown socket, wait up to
 /// `REAP_GRACE` (4s) polling every 5ms, then `SIGTERM`, then `SIGKILL`, reap, close.
-priv fn rend_graceful_stop(pid: i64, fd: i32) needs { Os } {
+/// Returns true if reaped.
+priv fn rend_graceful_stop(pid: i64, fd: i32) -> bool needs { Os } {
     if fd >= 0i32 {
         let _ = Os.shutdown_fd(fd, OS_SHUT_RDWR)
     }
+    let reaped = true
     if pid > 0i64 {
         if !rend_wait_reap(pid, REND_REAP_GRACE_NS) {
             let _ = Os.kill_pid(pid, OS_SIGTERM)
             if !rend_wait_reap(pid, REND_TERM_GRACE_NS) {
                 let _ = Os.kill_pid(pid, OS_SIGKILL)
-                let _ = rend_wait_reap(pid, REND_KILL_WAIT_NS)
+                reaped = rend_wait_reap(pid, REND_KILL_WAIT_NS)
             }
         }
     }
     if fd >= 0i32 {
         Os.close_fd(fd)
+    }
+    reaped
+}
+
+priv fn rend_kill_and_reap_tracked(h: RendHandles, pid: i64, fd: i32) needs { Os } {
+    if !rend_kill_and_reap(pid, fd) {
+        rend_record_unreaped(h, pid)
+    }
+}
+
+priv fn rend_graceful_stop_tracked(h: RendHandles, pid: i64, fd: i32) needs { Os } {
+    if !rend_graceful_stop(pid, fd) {
+        rend_record_unreaped(h, pid)
     }
 }
 
@@ -355,7 +437,7 @@ priv fn rend_handle_call(h: RendHandles, input: [u8]) -> i32 needs { Os, ba_brid
                 let (dpid, dfd) = rend_take_child(mut st)
                 rend_save_state(h, st)
                 Os.mutex_unlock(h.mtx)
-                rend_kill_and_reap(dpid, dfd)
+                rend_kill_and_reap_tracked(h, dpid, dfd)
                 rend_set_err("failed to write start frame to render worker (errno=${e})")
                 return -1
             }
@@ -372,7 +454,7 @@ priv fn rend_handle_call(h: RendHandles, input: [u8]) -> i32 needs { Os, ba_brid
             let (dpid, dfd) = rend_take_child(mut st)
             rend_save_state(h, st)
             Os.mutex_unlock(h.mtx)
-            rend_kill_and_reap(dpid, dfd)
+            rend_kill_and_reap_tracked(h, dpid, dfd)
             // Previously-live worker exited/broke while idle; ask caller to retry once.
             return 2i32
         }
@@ -402,7 +484,7 @@ priv fn rend_handle_call(h: RendHandles, input: [u8]) -> i32 needs { Os, ba_brid
             let (dpid, dfd) = rend_take_child(mut st)
             rend_save_state(h, st)
             Os.mutex_unlock(h.mtx)
-            rend_kill_and_reap(dpid, dfd)
+            rend_kill_and_reap_tracked(h, dpid, dfd)
             rend_set_err("failed to write frame to render worker (errno=${e})")
             return -1
         }
@@ -460,7 +542,7 @@ priv fn rend_handle_call(h: RendHandles, input: [u8]) -> i32 needs { Os, ba_brid
             let (dpid, dfd) = rend_take_child(mut st)
             rend_save_state(h, st)
             Os.mutex_unlock(h.mtx)
-            rend_graceful_stop(dpid, dfd)
+            rend_graceful_stop_tracked(h, dpid, dfd)
             return 2
         }
         if hrc != 4i64 {
@@ -468,7 +550,7 @@ priv fn rend_handle_call(h: RendHandles, input: [u8]) -> i32 needs { Os, ba_brid
             let (dpid, dfd) = rend_take_child(mut st)
             rend_save_state(h, st)
             Os.mutex_unlock(h.mtx)
-            rend_kill_and_reap(dpid, dfd)
+            rend_kill_and_reap_tracked(h, dpid, dfd)
             rend_set_err("failed to read render worker frame header (errno=${e})")
             return -1
         }
@@ -483,7 +565,7 @@ priv fn rend_handle_call(h: RendHandles, input: [u8]) -> i32 needs { Os, ba_brid
                 let (dpid, dfd) = rend_take_child(mut st)
                 rend_save_state(h, st)
                 Os.mutex_unlock(h.mtx)
-                rend_graceful_stop(dpid, dfd)
+                rend_graceful_stop_tracked(h, dpid, dfd)
                 return 2
             }
             if brc != frame_len.to_i64() {
@@ -491,7 +573,7 @@ priv fn rend_handle_call(h: RendHandles, input: [u8]) -> i32 needs { Os, ba_brid
                 let (dpid, dfd) = rend_take_child(mut st)
                 rend_save_state(h, st)
                 Os.mutex_unlock(h.mtx)
-                rend_kill_and_reap(dpid, dfd)
+                rend_kill_and_reap_tracked(h, dpid, dfd)
                 rend_set_err("failed to read render worker frame body (errno=${e})")
                 return -1
             }
@@ -515,7 +597,7 @@ priv fn rend_handle_call(h: RendHandles, input: [u8]) -> i32 needs { Os, ba_brid
         let (dpid, dfd) = rend_take_child(mut st)
         rend_save_state(h, st)
         Os.mutex_unlock(h.mtx)
-        rend_kill_and_reap(dpid, dfd)
+        rend_kill_and_reap_tracked(h, dpid, dfd)
         return 0
     }
 
@@ -540,6 +622,7 @@ priv fn rend_handle_call(h: RendHandles, input: [u8]) -> i32 needs { Os, ba_brid
 priv fn rend_tick_inner(h: RendHandles, idle_frame: [u8]) -> i32 needs { Os } {
     Os.mutex_lock(h.mtx)
     let st = rend_load_state(h)
+    rend_poll_unreaped(mut st)
     if !rend_reap_if_dead(mut st) {
         rend_save_state(h, st)
         Os.mutex_unlock(h.mtx)
@@ -551,7 +634,7 @@ priv fn rend_tick_inner(h: RendHandles, idle_frame: [u8]) -> i32 needs { Os } {
             let (dpid, dfd) = rend_take_child(mut st)
             rend_save_state(h, st)
             Os.mutex_unlock(h.mtx)
-            rend_graceful_stop(dpid, dfd)
+            rend_graceful_stop_tracked(h, dpid, dfd)
             return 0
         }
         st.is_idle = true
@@ -566,7 +649,7 @@ priv fn rend_tick_inner(h: RendHandles, idle_frame: [u8]) -> i32 needs { Os } {
         let (dpid, dfd) = rend_take_child(mut st)
         rend_save_state(h, st)
         Os.mutex_unlock(h.mtx)
-        rend_graceful_stop(dpid, dfd)
+        rend_graceful_stop_tracked(h, dpid, dfd)
         return 0
     }
     rend_save_state(h, st)
@@ -602,6 +685,7 @@ pub fn renderer_init(opts: DaemonOptions) needs { Os } {
         session_id: opts.session_id.clone(),
         runtime_root: opts.runtime_root.clone(),
         config_path: if opts.has_config { opts.config_path.clone() } else { "" },
+        unreaped_pids: Vec.new<i64>(),
     }
     let h = RendHandles { mtx: mtx, state_box: state_box }
     rend_save_state(h, st)
@@ -665,11 +749,12 @@ pub fn renderer_shutdown() needs { Os, std.sys.Stdio } {
     }
     Os.mutex_lock(h.mtx)
     let st = rend_load_state(h)
+    rend_poll_unreaped(mut st)
     let (dpid, dfd) = rend_take_child(mut st)
     rend_save_state(h, st)
     Os.mutex_unlock(h.mtx)
     if dpid > 0i64 || dfd >= 0i32 {
-        rend_graceful_stop(dpid, dfd)
+        rend_graceful_stop_tracked(h, dpid, dfd)
     }
 }
 
@@ -683,11 +768,12 @@ pub fn renderer_free() needs { Os } {
     if opt_h is .Some(h) {
         Os.mutex_lock(h.mtx)
         let st = rend_load_state(h)
+        rend_poll_unreaped(mut st)
         let (dpid, dfd) = rend_take_child(mut st)
         Os.box_release(h.state_box)
         Os.mutex_unlock(h.mtx)
         if dpid > 0i64 || dfd >= 0i32 {
-            rend_graceful_stop(dpid, dfd)
+            let _ = rend_graceful_stop(dpid, dfd)
         }
         Os.mutex_free(h.mtx)
     }

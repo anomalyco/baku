@@ -292,6 +292,7 @@ priv fn jq_format_id(incarnation: str, num: u64) -> str {
     out
 }
 
+/// Parse the trailing numeric suffix of `job-<incarnation>-<digits>` or legacy `job-<digits>`.
 priv fn jq_parse_legacy_job_num(id: str) -> Option<u64> {
     let n = id.len()
     if n <= 4u64 {
@@ -300,8 +301,23 @@ priv fn jq_parse_legacy_job_num(id: str) -> Option<u64> {
     if id.byte(0u64) != 106u8 || id.byte(1u64) != 111u8 || id.byte(2u64) != 98u8 || id.byte(3u64) != 45u8 {
         return .None
     }
-    let rest = std.text.with_capacity(n - 4u64)
-    let i: u64 = 4u64
+    let last_dash: u64 = 3u64
+    let j: u64 = 4u64
+    while j < n {
+        if id.byte(j) == 45u8 {
+            last_dash = j
+        }
+        j = j + 1u64
+    }
+    if last_dash == 4u64 {
+        return .None
+    }
+    let start = last_dash + 1u64
+    if start >= n {
+        return .None
+    }
+    let rest = std.text.with_capacity(n - start)
+    let i: u64 = start
     while i < n {
         let b = id.byte(i)
         if b < 48u8 || b > 57u8 {
@@ -1124,12 +1140,14 @@ priv fn jq_cancel_inner(job_id: str, reason: str) -> JqCancelInner needs { Os, b
 
     let final_state = rec.state
     let view = jq_encode_view(rec, false, 0u64, fallback_sid)
-    Os.cond_broadcast(h.cond)
-    Os.mutex_unlock(h.mtx)
-
+    // Invoke under `h.mtx` so a delayed cancel cannot hit the next job after
+    // `jobs_finish` + `jobs_take_next`. `eng_cancel_render(0)` only signals the
+    // installed `RENDER_CANCEL` token and never acquires `h.mtx` or calls `job_cb`.
     if was_running {
         ba_bridge.Bridge.eng_cancel_render(0u32)
     }
+    Os.cond_broadcast(h.cond)
+    Os.mutex_unlock(h.mtx)
     JqCancelInner {
         ok: true,
         was_queued: was_queued,
@@ -1918,7 +1936,7 @@ pub fn jobs_checkpoint_bin() -> Option<Vec<u8>> needs { Os, ba_bridge.Bridge } {
         }
         j = j + 1u64
     }
-    let next_seq = m.next_seq
+    let next_seq = if m.next_id > m.next_seq { m.next_id } else { m.next_seq }
     Os.mutex_unlock(h.mtx)
 
     let body_bytes = BinWriter.into_vec(move body)
@@ -2092,6 +2110,9 @@ pub fn jobs_restore_history(data: [u8]) -> bool needs { Os } {
         jq_save_record(h, rec)
         jq_save_events(h, rec.id, ev_lists[k])
         k = k + 1u64
+    }
+    if saved_next_seq > max_id {
+        max_id = saved_next_seq
     }
     if max_id > m.next_id {
         m.next_id = max_id

@@ -167,7 +167,7 @@ fn obs_encode_pack_args(frame_start: i32, frame_end: i32, include_skin: bool) ->
 
 /// Encode `Pack` args in the 12-byte presence-tagged layout:
 /// `has_start: u8 + start: i32 LE + has_end: u8 + end: i32 LE + has_skin: u8 + skin: u8`.
-priv fn obs_encode_pack_args_opt(
+fn obs_encode_pack_args_opt(
     has_start: bool,
     frame_start: i32,
     has_end: bool,
@@ -456,6 +456,7 @@ priv fn obs_loop_inner(
     ctx: DaemonCtx,
     read_bin: [u8],
     interval_ms: u64,
+    mut cursor_submitted: bool,
 ) -> Option<str> needs { Os, ba_bridge.Bridge } {
     let heartbeat_ns = Os.monotonic_ns()
     let seen: u64 = 0u64
@@ -486,6 +487,7 @@ priv fn obs_loop_inner(
             }
             return .Some("too many observers")
         }
+        cursor_submitted = true
 
         let waited = obs_wait_reply(mut s, ctx, reply_chan, cancel_h, heartbeat_ns)
         Os.chan_release(reply_chan)
@@ -587,9 +589,10 @@ priv fn obs_run(
         slice_to_vec(read_bin)
     }
 
-    let err = obs_loop_inner(mut s, ctx, eff_read, interval_ms)
+    let cursor_submitted = false
+    let err = obs_loop_inner(mut s, ctx, eff_read, interval_ms, mut cursor_submitted)
 
-    if cursor_id != 0u64 {
+    if cursor_id != 0u64 && cursor_submitted {
         obs_push_release_cursor(ctx, cursor_id)
     }
 

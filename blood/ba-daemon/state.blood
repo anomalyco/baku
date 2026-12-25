@@ -10,6 +10,7 @@ pub const GSLOT_RENDERER_HANDLE: u32 = 2
 pub const GSLOT_OBSERVE_HANDLE: u32 = 3
 pub const GSLOT_BKU2_HANDLE: u32 = 4
 pub const GSLOT_OPTS_BOX: u32 = 5
+pub const GSLOT_STARTUP_READY: u32 = 6
 
 // --- Thread kinds (for ba_daemon_thread_entry(kind, arg)) ---
 pub const THREAD_ACCEPT: u32 = 1
@@ -308,6 +309,7 @@ priv fn rd_u64(mut r: BinReader) -> u64 {
 
 /// Publish `ctx` into `GSLOT_CTX_BOX` (call ONCE before spawning worker threads).
 pub fn ctx_install(ctx: DaemonCtx) needs { Os } {
+    Os.global_set(GSLOT_STARTUP_READY, 0u64)
     let packed = ctx_encode(ctx)
     let existing = Os.global_get(GSLOT_CTX_BOX)
     if existing != 0u64 {
@@ -439,6 +441,7 @@ pub fn ctx_free(ctx: DaemonCtx) needs { Os } {
 
 /// Clear and release `GSLOT_CTX_BOX` if installed.
 pub fn ctx_uninstall() needs { Os } {
+    Os.global_set(GSLOT_STARTUP_READY, 0u64)
     let b = Os.global_get(GSLOT_CTX_BOX)
     if b != 0u64 {
         Os.global_set(GSLOT_CTX_BOX, 0u64)
@@ -613,6 +616,26 @@ pub fn ctx_begin_idle_exit(ctx: DaemonCtx) -> bool needs { Os } {
         || Os.atomic_load(ctx.ui_subscribers) != 0u64
         || !jobs_is_idle()
     if busy {
+        Os.mutex_unlock(ctx.park_mtx)
+        return false
+    }
+    Os.atomic_store(ctx.stop_requested, 1u64)
+    Os.atomic_store(ctx.park_closed, 1u64)
+    Os.mutex_unlock(ctx.park_mtx)
+    true
+}
+
+/// Atomically close admission and publish `stop_requested = 1` under `park_mtx`
+/// when the eager-start unclaimed lease has expired and the daemon is idle.
+/// Lock order: `park_mtx` -> `jobs.mtx` / `unclaimed_mtx` (acyclic).
+pub fn ctx_begin_unclaimed_exit(ctx: DaemonCtx) -> bool needs { Os } {
+    Os.mutex_lock(ctx.park_mtx)
+    let ready = Os.atomic_load(ctx.park_closed) == 0u64
+        && Os.atomic_load(ctx.in_flight) == 0u64
+        && Os.atomic_load(ctx.ui_subscribers) == 0u64
+        && jobs_is_idle()
+        && ctx_unclaimed_expired(ctx)
+    if !ready {
         Os.mutex_unlock(ctx.park_mtx)
         return false
     }
@@ -797,7 +820,7 @@ pub fn ctx_unregister_stream(ctx: DaemonCtx, conn_id: u64) needs { Os } {
     Os.mutex_unlock(ctx.streams_mtx)
 }
 
-pub fn ctx_shutdown_all_streams(ctx: DaemonCtx) needs { Os } {
+priv fn ctx_shutdown_all_streams_how(ctx: DaemonCtx, how: i32) needs { Os } {
     Os.mutex_lock(ctx.streams_mtx)
     let keys = os_kv_keys(ctx.streams_kv)
     let i: u64 = 0
@@ -806,13 +829,24 @@ pub fn ctx_shutdown_all_streams(ctx: DaemonCtx) needs { Os } {
             if vb.len() >= 4u64 {
                 let fd = std.bytes.load_i32_le(vb, 0u64)
                 if fd >= 0 {
-                    let _ = Os.shutdown_fd(fd, OS_SHUT_RDWR)
+                    let _ = Os.shutdown_fd(fd, how)
                 }
             }
         }
         i = i + 1u64
     }
     Os.mutex_unlock(ctx.streams_mtx)
+}
+
+/// Shut down the read half of every active client stream so readers unblock
+/// without truncating in-flight replies (matches `server.rs::shutdown_streams`).
+pub fn ctx_shutdown_all_streams(ctx: DaemonCtx) needs { Os } {
+    ctx_shutdown_all_streams_how(ctx, OS_SHUT_RD)
+}
+
+/// Force-shut both halves of every remaining active client stream after drain timeout.
+pub fn ctx_shutdown_all_streams_rw(ctx: DaemonCtx) needs { Os } {
+    ctx_shutdown_all_streams_how(ctx, OS_SHUT_RDWR)
 }
 
 // --- Currently running synchronous request & client disconnect cancel ---

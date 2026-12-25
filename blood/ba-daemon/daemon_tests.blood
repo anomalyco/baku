@@ -343,6 +343,40 @@ test "observe encoding and integer parsing helpers" {
     assert ar.read_i32() is .Some(1i32)
     assert ar.is_eof()
 
+    // Presence-tagged 12-byte Pack args: absent bounds, present bounds, explicit false include_skin.
+    let opt_absent = obs_encode_pack_args_opt(false, 0i32, false, 0i32, false, false)
+    assert opt_absent.len() == 12u64
+    let ra = BinReader.new(opt_absent)
+    assert ra.read_u8() is .Some(0u8)
+    assert ra.read_i32() is .Some(0i32)
+    assert ra.read_u8() is .Some(0u8)
+    assert ra.read_i32() is .Some(0i32)
+    assert ra.read_u8() is .Some(0u8)
+    assert ra.read_u8() is .Some(0u8)
+    assert ra.is_eof()
+
+    let opt_present = obs_encode_pack_args_opt(true, -10i32, true, 240i32, true, true)
+    assert opt_present.len() == 12u64
+    let rp = BinReader.new(opt_present)
+    assert rp.read_u8() is .Some(1u8)
+    assert rp.read_i32() is .Some(-10i32)
+    assert rp.read_u8() is .Some(1u8)
+    assert rp.read_i32() is .Some(240i32)
+    assert rp.read_u8() is .Some(1u8)
+    assert rp.read_u8() is .Some(1u8)
+    assert rp.is_eof()
+
+    let opt_no_skin = obs_encode_pack_args_opt(true, 1i32, false, 0i32, true, false)
+    assert opt_no_skin.len() == 12u64
+    let rn = BinReader.new(opt_no_skin)
+    assert rn.read_u8() is .Some(1u8)
+    assert rn.read_i32() is .Some(1i32)
+    assert rn.read_u8() is .Some(0u8)
+    assert rn.read_i32() is .Some(0i32)
+    assert rn.read_u8() is .Some(1u8)
+    assert rn.read_u8() is .Some(0u8)
+    assert rn.is_eof()
+
     assert obs_parse_u64("0") is .Some(0u64)
     assert obs_parse_u64(" 250 ") is .Some(250u64)
     assert obs_parse_u64("") is .None

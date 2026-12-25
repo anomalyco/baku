@@ -243,22 +243,36 @@ pub(crate) fn dispatch(op: u32, globals_raw: &[u8], args_raw: &[u8]) -> i32 {
                 let (root, rest) = read_lp(args_raw)?;
                 let (src, rest) = read_lp(rest)?;
                 let (name, rest) = read_lp(rest)?;
-                let (mods, _) = read_lp(rest)?;
+                let (mods, rest) = read_lp(rest)?;
+                let project_cwd = if rest.is_empty() {
+                    None
+                } else {
+                    let (cwd_bytes, _) = read_lp(rest)?;
+                    let s = as_utf8(cwd_bytes)?;
+                    (!s.is_empty()).then_some(s)
+                };
                 Ok((
                     as_utf8(root)?,
                     as_utf8(src)?,
                     as_utf8(name)?,
                     decode_bsl_kv(mods)?,
+                    project_cwd,
                 ))
             })();
-            let (root, source, display_name, modules) = match parsed {
+            let (root, source, display_name, modules, project_cwd) = match parsed {
                 Ok(v) => v,
                 Err(e) => {
                     set_err(e);
                     return 3;
                 }
             };
-            match ch::cli_compile_legacy_blood(Path::new(root), source, display_name, &modules) {
+            match ch::cli_compile_legacy_blood(
+                Path::new(root),
+                source,
+                display_name,
+                &modules,
+                project_cwd.map(Path::new),
+            ) {
                 ch::LegacyCompileOutcome::Ok {
                     plugin_path,
                     artifact_hash,

@@ -544,14 +544,14 @@ fn job_state_str(state: u8) -> &'static str {
     }
 }
 
-fn job_state_u8(s: &str) -> u8 {
+fn job_state_u8(id: &str, s: &str) -> Result<u8, String> {
     match cmd_jobs::normalize_state(s).as_str() {
-        "queued" => 0,
-        "running" => 1,
-        "succeeded" => 2,
-        "failed" => 3,
-        "cancelled" | "canceled" => 4,
-        _ => 3,
+        "queued" => Ok(0),
+        "running" => Ok(1),
+        "succeeded" => Ok(2),
+        "failed" => Ok(3),
+        "cancelled" | "canceled" => Ok(4),
+        _ => Err(format!("job history: job '{id}' has unknown state '{s}'")),
     }
 }
 
@@ -562,8 +562,12 @@ fn job_kind_str(kind: u8) -> &'static str {
     }
 }
 
-fn job_kind_u8(s: &str) -> u8 {
-    if s == "selftest" { 1 } else { 0 }
+fn job_kind_u8(id: &str, s: &str) -> Result<u8, String> {
+    match s {
+        "command" => Ok(0),
+        "selftest" => Ok(1),
+        other => Err(format!("job history: job '{id}' has unknown kind '{other}'")),
+    }
 }
 
 fn decode_job_view_bin(r: &mut Reader<'_>) -> Result<JobViewBin, String> {
@@ -739,14 +743,29 @@ fn job_wait_value(rec: JobViewBin, timed_out: bool) -> Value {
 /// Encode `ba-jobs/1` `job_history` JSON into packed LE `BJHB` v2.
 fn encode_bjhb(meta: &Value) -> Result<Vec<u8>, String> {
     let history = meta.get("job_history").unwrap_or(meta);
+    match history.get("format").and_then(Value::as_str) {
+        Some(HISTORY_FORMAT) => {}
+        Some(other) => {
+            return Err(format!(
+                "job history: unsupported format '{other}' (this build writes '{HISTORY_FORMAT}')"
+            ));
+        }
+        None => {
+            return Err(format!(
+                "job history: expected a '{HISTORY_FORMAT}' checkpoint or 'job_history'"
+            ));
+        }
+    }
     let jobs = history
         .get("jobs")
         .and_then(Value::as_array)
         .ok_or_else(|| "job history: missing 'jobs' array".to_string())?;
+    let next_id = history.get("next_id").and_then(Value::as_u64).unwrap_or(0);
     let next_seq = history
         .get("next_seq")
         .and_then(Value::as_u64)
-        .unwrap_or(jobs.len() as u64);
+        .unwrap_or(jobs.len() as u64)
+        .max(next_id);
     let mut out = Vec::new();
     out.extend_from_slice(BJHB_MAGIC);
     out.extend_from_slice(&BJHB_VERSION.to_le_bytes());
@@ -755,8 +774,14 @@ fn encode_bjhb(meta: &Value) -> Result<Vec<u8>, String> {
     for row in jobs {
         let id = row["id"].as_str().unwrap_or_default();
         let cmd = row["cmd"].as_str().unwrap_or_default();
-        let state = job_state_u8(row["state"].as_str().unwrap_or("failed"));
-        let kind = job_kind_u8(row["kind"].as_str().unwrap_or("command"));
+        let state_str = row["state"]
+            .as_str()
+            .ok_or_else(|| format!("job history: job '{id}' is missing 'state'"))?;
+        let state = job_state_u8(id, state_str)?;
+        let kind_str = row["kind"]
+            .as_str()
+            .ok_or_else(|| format!("job history: job '{id}' is missing 'kind'"))?;
+        let kind = job_kind_u8(id, kind_str)?;
         let created_ms = (row["created_at"].as_f64().unwrap_or(0.0) * 1000.0).round() as u64;
         let started_ms = row["started_at"]
             .as_f64()
@@ -2198,6 +2223,9 @@ pub unsafe fn eng_exec_bku1(
                             include_qa,
                             ..
                         } => {
+                            let b_doc = eng.engine.doc_generation();
+                            let b_rev = eng.engine.snapshot().revision();
+                            let b_touch = eng.state.script_touch_epoch;
                             let names = eng.handlers.names();
                             let runtime_root = eng.opts.runtime_root.clone();
                             let mut ctx = CommandContext {
@@ -2223,6 +2251,12 @@ pub unsafe fn eng_exec_bku1(
                             );
                             if out.is_ok() {
                                 ctx.state.command_count += 1;
+                            }
+                            if eng.engine.doc_generation() != b_doc
+                                || eng.engine.snapshot().revision() != b_rev
+                                || eng.state.script_touch_epoch != b_touch
+                            {
+                                eng.playback.invalidate();
                             }
                             out.map(|r| BinResp::ProgramRun {
                                 cache_hit: r.cache_hit,
@@ -3392,7 +3426,8 @@ pub unsafe fn eng_checkpoint(handle: u64, op: u32, args_bin: &[u8]) -> Result<Ve
             eng.with_rt(|eng| {
                 let Some((dir, mut meta)) = eng.pending_restore.take() else {
                     let status = eng.capture_status_blob()?;
-                    let empty_bjhb = encode_bjhb(&json!({"next_seq": 0, "jobs": []}))?;
+                    let empty_bjhb =
+                        encode_bjhb(&json!({"format": HISTORY_FORMAT, "next_seq": 0, "jobs": []}))?;
                     let mut out = Vec::new();
                     push_lp(&mut out, &empty_bjhb);
                     push_lp(&mut out, &status);
@@ -3420,6 +3455,7 @@ pub unsafe fn eng_checkpoint(handle: u64, op: u32, args_bin: &[u8]) -> Result<Ve
                 ba_commands::checkpoint::restore(&dir, &meta, &mut eng.engine, &mut eng.state)
                     .and_then(|()| eng.state.inputs.rebase(&eng.engine).map_err(|e| e.message))
                     .map_err(retained)?;
+                eng.cached_entities = None;
                 let bjhb = encode_bjhb(&meta["job_history"]).map_err(retained)?;
                 let status = eng.capture_status_blob()?;
                 let mut out = Vec::new();
@@ -4525,6 +4561,7 @@ pub fn eng_proto(op: u32, payload: &[u8]) -> Result<OpReply, String> {
                         "status_name".into(),
                         Value::String("BA_HOTLOAD_OTHER_BUILD".into()),
                     );
+                    d.insert("entry_invoked".into(), Value::Bool(false));
                     d.insert("trapped".into(), Value::Bool(false));
                     d.insert("trap_code".into(), json!(0));
                     d.insert("rolled_back".into(), Value::Bool(true));
@@ -5022,11 +5059,13 @@ pub fn eng_proto(op: u32, payload: &[u8]) -> Result<OpReply, String> {
                                 let removed = receipt
                                     .as_object_mut()
                                     .and_then(|o| o.remove("scene_revision"));
-                                let rev = if scene_rev != 0 {
-                                    Value::from(scene_rev)
-                                } else {
-                                    removed.unwrap_or(Value::Null)
-                                };
+                                let rev = removed.unwrap_or_else(|| {
+                                    if scene_rev != 0 {
+                                        Value::from(scene_rev)
+                                    } else {
+                                        Value::Null
+                                    }
+                                });
                                 json!({
                                     "anim_edit": true,
                                     "result": receipt,
@@ -5087,10 +5126,20 @@ fn pack_bku2_action_call(op: u16, args: &[u8]) -> Result<Vec<u8>, String> {
                     Some(binary::BinVal::Str(a)) => a.as_str(),
                     _ => "",
                 };
-                out.push(7);
+                let out_val = binary::BinVal::Map(std::collections::BTreeMap::from([
+                    ("ok".into(), binary::BinVal::Bool(true)),
+                    (
+                        "active_clip".into(),
+                        binary::BinVal::Str(clip_name.clone()),
+                    ),
+                ]));
+                let reply_val_bytes =
+                    binary::encode_binval(&out_val).map_err(|e| e.to_string())?;
+                out.push(254u8);
                 push_str(&mut out, &ext_id);
                 push_str(&mut out, actor_name);
                 push_str(&mut out, clip_name);
+                push_lp(&mut out, &reply_val_bytes);
             } else {
                 out.push(5);
                 push_str(&mut out, &ext_id);

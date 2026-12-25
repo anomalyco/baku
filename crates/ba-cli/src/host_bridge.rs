@@ -289,6 +289,7 @@ pub fn cli_program_run_rpc(globals: &Globals, req_kv: &[(String, String)]) -> i3
     let mut coerced_handle: Option<u64> = None;
     let mut fallback_path: Option<PathBuf> = None;
     let mut fallback_code: Option<String> = None;
+    let mut expected_abi_tag: Option<u64> = None;
 
     let fail_parse = |msg: String| -> i32 {
         let err = CliError::validation(msg);
@@ -403,6 +404,9 @@ pub fn cli_program_run_rpc(globals: &Globals, req_kv: &[(String, String)]) -> i3
             }
             "fallback_path" if !v.is_empty() => fallback_path = Some(PathBuf::from(v)),
             "fallback_code" if !v.is_empty() => fallback_code = Some(v.clone()),
+            "abi_tag" if !v.trim().is_empty() => {
+                expected_abi_tag = v.trim().parse::<u64>().ok();
+            }
             "display_name" => opts.script = v.clone(),
             // Accepted metadata keys not forwarded as unknown `program.run` params.
             "start_ns" | "direct" | "engine" | "camera" | "reset" | "keep_cube" | "timeout_ms" => {}
@@ -468,6 +472,7 @@ pub fn cli_program_run_rpc(globals: &Globals, req_kv: &[(String, String)]) -> i3
             compile_ms,
             cache_hit,
             fallback.as_ref(),
+            expected_abi_tag,
         );
     }
 
@@ -584,6 +589,7 @@ pub fn cli_program_run_rpc(globals: &Globals, req_kv: &[(String, String)]) -> i3
             compile_ms,
             cache_hit,
             fallback.as_ref(),
+            expected_abi_tag,
         );
     }
 
@@ -602,6 +608,7 @@ pub fn cli_program_run_rpc(globals: &Globals, req_kv: &[(String, String)]) -> i3
         opts,
         compiled,
         fallback.as_ref(),
+        expected_abi_tag,
         needs_gpu,
         t_start,
     ) {
@@ -780,12 +787,14 @@ pub fn cli_compile_legacy_blood(
     source: &str,
     display_name: &str,
     modules: &[(String, String)],
+    project_cwd: Option<&Path>,
 ) -> LegacyCompileOutcome {
-    match blood_compile::compile_or_cached_with_modules(
+    match blood_compile::compile_or_cached_with_modules_in(
         runtime_root,
         source,
         display_name,
         modules,
+        project_cwd,
     ) {
         Ok(c) => LegacyCompileOutcome::Ok {
             plugin_path: c.plugin_path.to_string_lossy().into_owned(),
@@ -802,7 +811,7 @@ pub fn cli_compile_legacy_blood(
                     fix_hint: te.fix_hint.clone(),
                 }
             } else {
-                LegacyCompileOutcome::OtherError(format!("{err:#}"))
+                LegacyCompileOutcome::CompileError(format!("{err:#}"))
             }
         }
     }
