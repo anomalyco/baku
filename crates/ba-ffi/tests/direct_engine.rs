@@ -6279,3 +6279,54 @@ fn direct_engine_bounds_follow_keys_parents_and_constraints() {
         assert_bounds(object_bounds(scene, cup, true), [-0.5, -0.5, 5.5], [0.5, 0.5, 6.5]);
     });
 }
+
+/// On a standalone scene, a body tilted about all axes starts as it was put and comes to
+/// rest on the floor.
+#[test]
+fn standalone_rigid_bodies_keep_their_tilt() {
+    let mut scene = 0;
+    ok(unsafe { ba_scene_new(&mut scene) }, "scene_new");
+    let mut ids = [0; 2];
+    for (id, (name, [x, y, z])) in ids
+        .iter_mut()
+        .zip([(c"Floor", [6.0, 6.0, 0.2]), (c"Crate", [1.0, 0.6, 0.4])])
+    {
+        ok(
+            unsafe { ba_scene_primitive(scene, name.as_ptr(), 0, x, y, z, 0, id) },
+            "box",
+        );
+    }
+    let falling = ids[1];
+    ok(ba_scene_pose(scene, falling, 0, 0, 0.0, 0.0, 2.5), "pose");
+    ok(ba_scene_pose(scene, falling, 1, 0, 0.7, -0.4, 1.1), "pose");
+    let put = object_bounds(scene, falling, true);
+    let body = |id, half, mass| BaBody {
+        scene,
+        id,
+        shape: 0,
+        half,
+        mass,
+        velocity: [0.0; 3],
+        angular_velocity: [0.0; 3],
+        friction: 0.5,
+        restitution: 0.0,
+        linear_damping: 0.0,
+        angular_damping: 0.0,
+    };
+    let bodies = [body(ids[0], [3.0, 3.0, 0.1], 0.0), body(falling, [0.5, 0.3, 0.2], 1.0)];
+    let config = BaRigid {
+        frames: 121,
+        fps: 24.0,
+        gravity: [0.0, 0.0, -9.81],
+        substeps: 6,
+        iterations: 4,
+        budget_bytes: 1 << 30,
+    };
+    ok(unsafe { ba_scene_rigid(scene, &config, bodies.as_ptr(), 2) }, "rigid");
+    let start = object_bounds(scene, falling, true);
+    assert_bounds(start, put.min, put.max);
+    ok(ba_scene_frame(scene, 120), "frame");
+    let low = object_bounds(scene, falling, true).min[2];
+    assert!((low - 0.1).abs() < 5e-3, "the crate lies at {low}");
+    unsafe { ba_scene_free(scene) };
+}

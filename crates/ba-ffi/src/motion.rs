@@ -2,7 +2,7 @@
 //! time stream is in seconds; Cycles expects the exposure itself in frames.
 use super::*;
 use ba_scene_graph::{H, Motion, Resources};
-use glam::{EulerRot, Quat, Vec3};
+use glam::Vec3;
 use std::borrow::Cow;
 
 pub(super) fn interval(duration: f32, open: f32, close: f32) -> Result<[f32; 2]> {
@@ -27,14 +27,10 @@ pub(super) fn interpolate(a: &Transform, b: &Transform, t: f32) -> Transform {
         return a.clone();
     }
     let mix = |x: [f32; 3], y: [f32; 3]| Vec3::from(x).lerp(y.into(), t).to_array();
-    let rot = |[x, y, z]: [f32; 3]| Quat::from_euler(EulerRot::XYZ, x, y, z);
     Transform {
         location: mix(a.location, b.location),
         scale: mix(a.scale, b.scale),
-        rotation: rot(a.rotation)
-            .slerp(rot(b.rotation), t)
-            .to_euler(EulerRot::XYZ)
-            .into(),
+        rotation: scene::angles(scene::turn(a.rotation).slerp(scene::turn(b.rotation), t)),
     }
 }
 
@@ -329,5 +325,22 @@ mod tests {
             );
             assert_eq!(ba_scene_free(s), BaStatus::Ok);
         }
+    }
+
+    /// Between two poses that are the same or turn about one axis of the world, an object
+    /// stays on the way from one to the other.
+    #[test]
+    fn a_tilted_object_turns_the_short_way_between_two_frames() {
+        let pose = |turn: glam::Quat| Transform {
+            location: [0.0; 3],
+            rotation: scene::angles(turn),
+            scale: [1.0; 3],
+        };
+        let tilt = scene::turn([0.7, -0.4, 1.1]);
+        let step = glam::Quat::from_rotation_z(0.5);
+        let between = interpolate(&pose(tilt), &pose(step * tilt), 0.5);
+        let wanted = glam::Quat::from_rotation_z(0.25) * tilt;
+        let off = scene::turn(between.rotation).angle_between(wanted);
+        assert!(off < 1e-3, "{off} off");
     }
 }

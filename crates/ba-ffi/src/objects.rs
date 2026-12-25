@@ -97,7 +97,7 @@ impl Objects {
             let t = &mut scene.meshes[id as usize].transform;
             let pose = frames[(frame as usize).min(frames.len() - 1)];
             t.location = pose.position.into();
-            t.rotation = pose.rotation.to_euler(glam::EulerRot::XYZ).into();
+            t.rotation = scene::angles(pose.rotation);
         }
         Ok(())
     }

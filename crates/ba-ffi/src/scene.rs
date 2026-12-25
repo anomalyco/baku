@@ -1048,6 +1048,17 @@ fn mat4_from_blend(matrix: [[f32; 4]; 4]) -> Mat4 {
     ])
 }
 
+/// The rotation of XYZ angles: about x first, then y, then z, as in Blender.
+pub(crate) fn turn([x, y, z]: [f32; 3]) -> Quat {
+    Quat::from_euler(EulerRot::ZYX, z, y, x)
+}
+
+/// The XYZ angles of a rotation.
+pub(crate) fn angles(turn: Quat) -> [f32; 3] {
+    let (z, y, x) = turn.to_euler(EulerRot::ZYX);
+    [x, y, z]
+}
+
 pub(crate) fn mat4_from_transform(transform: &Transform) -> Result<Mat4> {
     ensure!(
         transform
@@ -1058,12 +1069,7 @@ pub(crate) fn mat4_from_transform(transform: &Transform) -> Result<Mat4> {
             .all(|value| value.is_finite()),
         "non-finite transform"
     );
-    let rotation = Quat::from_euler(
-        EulerRot::ZYX,
-        transform.rotation[2],
-        transform.rotation[1],
-        transform.rotation[0],
-    );
+    let rotation = turn(transform.rotation);
     Ok(Mat4::from_scale_rotation_translation(
         Vec3::from_array(transform.scale),
         rotation,
@@ -1081,10 +1087,9 @@ pub(crate) fn transform_from_mat4(matrix: Mat4) -> Result<Transform> {
         scale.is_finite() && rotation.is_finite() && translation.is_finite(),
         "non-finite transform"
     );
-    let (z, y, x) = rotation.to_euler(EulerRot::ZYX);
     let transform = Transform {
         location: translation.to_array(),
-        rotation: [x, y, z],
+        rotation: angles(rotation),
         scale: scale.to_array(),
     };
     let actual = mat4_from_transform(&transform)?;

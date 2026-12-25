@@ -4,7 +4,7 @@ use ba_cloth_gpu::{self as cloth, softbody};
 use ba_core::dom::Handle;
 use ba_hair_gpu as hair;
 use ba_rigid_gpu as rigid;
-use glam::{EulerRot, Quat, Vec3};
+use glam::Vec3;
 
 pub const BA_FORCE_WIND: u32 = 0;
 pub const BA_FORCE_GRAVITY: u32 = 1;
@@ -700,10 +700,9 @@ pub struct BaBody {
     pub angular_damping: f32,
 }
 fn pose(t: &Transform) -> rigid::Pose {
-    let [x, y, z] = t.rotation;
     rigid::Pose {
         position: t.location.into(),
-        rotation: Quat::from_euler(EulerRot::XYZ, x, y, z),
+        rotation: scene::turn(t.rotation),
     }
 }
 
