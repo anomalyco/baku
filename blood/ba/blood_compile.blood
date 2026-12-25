@@ -61,7 +61,7 @@ pub fn direct_baku_package_manifest() -> str {
     s.push("            \"ba_image_*\", \"ba_texture_*\", \"ba_camera_*\", \"ba_spatial_*\", \"ba_visual_diff*\",\n")
     s.push("            \"ba_ext_*\", \"ba_actor_*\", \"ba_curves_*\", \"ba_armature_set_bone_pose\",\n")
     s.push("            \"ba_last_error\", \"ba_bytes_free\", \"ba_farm_*\",\n")
-    s.push("            \"ba_geonodes_eval\", \"ba_anim_eval_frame\", \"ba_fluid_create\", \"ba_snow_*\",\n")
+    s.push("            \"ba_geonodes_eval\", \"ba_anim_eval_frame\", \"ba_fluid_create\", \"ba_snow_*\", \"ba_garment_*\",\n")
     s.push("            \"ba_fluid_step_ns\", \"ba_fluid_read_mask\", \"ba_fluid_free\",\n")
     s.push("            \"ba_render_bsg1\", \"ba_render_bsg1_with_options\"\n")
     s.push("        ]\n")
@@ -922,6 +922,13 @@ fn ensure_direct_workspace_staged(
         if cur == combined_sdk_hex && is_file_path(baku_pkg) && is_file_path(script_pkg) {
             return
         }
+    }
+
+    // Wipe any previously staged SDK/extension tree when combined_sdk_hex changes
+    // so stale .blood files from another build sharing this runtime dir cannot linger
+    // (mirrors #564 while keeping ws-direct as the canonical directory).
+    if bc_path_exists(ws_dir) {
+        let _: bool = try { std.sys.Fs.remove_tree(ws_dir)?; true } catch { std.sys.IoError { .. } => false }
     }
 
     let baku_dir = std.path.join(ws_dir, "baku")

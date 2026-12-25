@@ -287,6 +287,8 @@ pub fn cli_program_run_rpc(globals: &Globals, req_kv: &[(String, String)]) -> i3
     let mut has_include_qa = false;
     let mut elapsed_before_ns: Option<u64> = None;
     let mut coerced_handle: Option<u64> = None;
+    let mut fallback_path: Option<PathBuf> = None;
+    let mut fallback_code: Option<String> = None;
 
     let fail_parse = |msg: String| -> i32 {
         let err = CliError::validation(msg);
@@ -399,12 +401,18 @@ pub fn cli_program_run_rpc(globals: &Globals, req_kv: &[(String, String)]) -> i3
             "coerced_handle" if !v.trim().is_empty() => {
                 coerced_handle = v.trim().parse::<u64>().ok();
             }
+            "fallback_path" if !v.is_empty() => fallback_path = Some(PathBuf::from(v)),
+            "fallback_code" if !v.is_empty() => fallback_code = Some(v.clone()),
             "display_name" => opts.script = v.clone(),
             // Accepted metadata keys not forwarded as unknown `program.run` params.
             "start_ns" | "direct" | "engine" | "camera" | "reset" | "keep_cube" | "timeout_ms" => {}
             _ => {}
         }
     }
+
+    let fallback = fallback_path
+        .map(run_cmd::FallbackSource::Path)
+        .or_else(|| fallback_code.map(run_cmd::FallbackSource::Code));
 
     let coerced_value = coerced_handle.and_then(|h| {
         COERCED_PROGRAM_RUNS
@@ -459,6 +467,7 @@ pub fn cli_program_run_rpc(globals: &Globals, req_kv: &[(String, String)]) -> i3
             has_plugin,
             compile_ms,
             cache_hit,
+            fallback.as_ref(),
         );
     }
 
@@ -562,25 +571,20 @@ pub fn cli_program_run_rpc(globals: &Globals, req_kv: &[(String, String)]) -> i3
             }
             req_params.insert("post_render".into(), Value::Object(post_render));
         }
-        return match client::daemon_exchange(globals, "program.run", Value::Object(req_params)) {
-            Ok(mut res) => {
-                let include_compile_meta = match explicit_plugin {
-                    Some(has) => !has,
-                    None => !artifact_hash.is_empty() || compile_ms > 0.0 || cache_hit,
-                };
-                if include_compile_meta
-                {
-                    res["compile_ms"] = json!(compile_ms);
-                    res["cache_hit"] = json!(cache_hit);
-                }
-                output::print_json(&res, globals.pretty);
-                0
-            }
-            Err(e) => {
-                output::print_error(&e, globals.pretty);
-                e.exit
-            }
+        let has_plugin = match explicit_plugin {
+            Some(has) => has,
+            None => artifact_hash.is_empty() && compile_ms <= 0.0 && !cache_hit,
         };
+        return run_cmd::exec_program_run_with_plugin(
+            globals,
+            &cwd,
+            &req_params,
+            json!(plugin),
+            has_plugin,
+            compile_ms,
+            cache_hit,
+            fallback.as_ref(),
+        );
     }
 
     let compiled = blood_compile::CompiledBlood {
@@ -592,7 +596,15 @@ pub fn cli_program_run_rpc(globals: &Globals, req_kv: &[(String, String)]) -> i3
     let t_start = elapsed_before_ns
         .and_then(|ns| t_all.checked_sub(std::time::Duration::from_nanos(ns)))
         .unwrap_or(t_all);
-    match run_cmd::exec_compiled_blood(globals, &cwd, opts, compiled, needs_gpu, t_start) {
+    match run_cmd::exec_compiled_blood(
+        globals,
+        &cwd,
+        opts,
+        compiled,
+        fallback.as_ref(),
+        needs_gpu,
+        t_start,
+    ) {
         Ok(val) => {
             output::print_json(&val, globals.pretty);
             0
@@ -658,7 +670,7 @@ pub fn cli_cloud_selected(args: &[String]) -> bool {
     }
 }
 
-/// Result of probing a daemon for direct `libba_ffi` Blood plugin support (`BKU1` op `0x1b`).
+/// Result of probing a daemon for direct `libba_ffi` Blood plugin support (`BKU1` op `0x1f`).
 pub enum DirectHostProbe {
     /// Daemon supports direct plugins with the returned 64-bit ABI tag (return `1`).
     Direct(u64),
@@ -670,7 +682,7 @@ pub enum DirectHostProbe {
     AuthError(String),
 }
 
-/// Probe the target daemon via `BKU1` op `0x1b` without printing errors.
+/// Probe the target daemon via `BKU1` op `0x1f` without printing errors.
 pub fn cli_probe_direct_host(globals: &Globals) -> DirectHostProbe {
     let start = if globals.no_start {
         session::Start::Disabled
@@ -696,7 +708,7 @@ pub fn cli_probe_direct_host(globals: &Globals) -> DirectHostProbe {
     };
     let mut frame = Vec::with_capacity(16 + body_len as usize);
     frame.extend_from_slice(b"BKU1");
-    frame.extend_from_slice(&[0x1b, flags, 0, 0]);
+    frame.extend_from_slice(&[0x1f, flags, 0, 0]);
     frame.extend_from_slice(&1u32.to_le_bytes());
     frame.extend_from_slice(&body_len.to_le_bytes());
     if let Some(tok) = &resolved.token {
@@ -724,7 +736,7 @@ pub fn cli_probe_direct_host(globals: &Globals) -> DirectHostProbe {
         if op == 0x81 {
             continue;
         }
-        if op == 0x9b && body.len() == 20 {
+        if op == 0x9f && body.len() == 20 {
             let resp_flags = u32::from_le_bytes(body[0..4].try_into().unwrap());
             let abi_tag = u64::from_le_bytes(body[12..20].try_into().unwrap());
             return if (resp_flags & 1) != 0 {

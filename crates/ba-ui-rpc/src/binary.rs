@@ -44,6 +44,7 @@
 //!                      inputs:[str] args:[(key:str value:str)]
 //!                      denoise:bool include_qa:bool
 //!                      (0x11..=0x19 and 0x1c..=0x1e are reserved by binary::bridge.)
+//! 1f HostCaps          reserved (0x1f/0x9f) for direct libba_ffi capability probe on shared-library ba-daemon.
 //! 20..27 EditPeers, EditListProjects, EditSnapshot, EditFrame, EditApply,
 //! EditBuild, EditBuildStatus, EditPeerNames; a0..a7 replies. See REMOTE-EDIT.md.
 //! 30 FarmWatch empty; replies b0, 80 on error. A Blood client on a

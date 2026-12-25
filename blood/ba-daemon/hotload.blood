@@ -281,7 +281,7 @@ pub fn hotload_run_plugin_with_cancel(
         .Some((parent, name)) => {
             parent == canon_cache
                 && hotload_is_valid_blake3_name(name, dll_ext)
-                && os_file_exists_str(canon_plugin)
+                && os_is_regular_file_str(canon_plugin)
         },
         .None => false,
     }

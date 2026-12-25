@@ -321,7 +321,60 @@ fn exec_blood(globals: &Globals, opts: Opts) -> std::result::Result<Value, CliEr
     };
 
     let needs_gpu = source_needs_gpu(&opts.device, &source_for_gpu_hint);
-    exec_blood_inner(globals, &cwd, opts, req_params, None, needs_gpu, t_all)
+    exec_blood_inner(globals, &cwd, opts, req_params, None, None, needs_gpu, t_all)
+}
+
+/// Source to retry on an ephemeral `ba-daemon` when a pre-compiled direct plugin
+/// is rejected with `BA_HOTLOAD_OTHER_BUILD` (for example, `BAKU_DAEMON_BIN`
+/// points to a static Rust `ba-daemon`).
+pub(crate) enum FallbackSource {
+    Path(PathBuf),
+    Code(String),
+}
+
+fn is_hotload_other_build(err: &CliError) -> bool {
+    err.code == "BA_HOTLOAD_OTHER_BUILD"
+        || err.message.contains("BA_HOTLOAD_OTHER_BUILD")
+        || err.details.as_ref().is_some_and(|d| {
+            d.get("status").and_then(Value::as_i64) == Some(100)
+                || d.get("status_name").and_then(Value::as_str) == Some("BA_HOTLOAD_OTHER_BUILD")
+        })
+}
+
+fn exchange_program_run_with_fallback(
+    scoped_globals: &Globals,
+    cwd: &Path,
+    req_params: Map<String, Value>,
+    allow_fallback: bool,
+    fallback: Option<&FallbackSource>,
+) -> std::result::Result<(Value, bool), CliError> {
+    let retry_params = if allow_fallback && fallback.is_some() {
+        Some(req_params.clone())
+    } else {
+        None
+    };
+    match daemon_exchange(scoped_globals, "program.run", Value::Object(req_params)) {
+        Ok(res) => Ok((res, false)),
+        Err(err) => {
+            if let (Some(mut retry), Some(fb)) = (retry_params, fallback)
+                && is_hotload_other_build(&err)
+            {
+                retry.remove("plugin");
+                match fb {
+                    FallbackSource::Path(p) => {
+                        retry.insert("path".into(), json!(abs_path(cwd, p)));
+                    }
+                    FallbackSource::Code(c) => {
+                        retry.insert("code".into(), json!(c));
+                    }
+                }
+                let res = daemon_exchange(scoped_globals, "program.run", Value::Object(retry))?;
+                Ok((res, true))
+            } else {
+                Err(err)
+            }
+        }
+    }
 }
 
 pub(crate) fn exec_compiled_blood(
@@ -329,21 +382,33 @@ pub(crate) fn exec_compiled_blood(
     cwd: &Path,
     opts: Opts,
     compiled: blood_compile::CompiledBlood,
+    fallback: Option<&FallbackSource>,
     source_needs_gpu: bool,
     t_all: Instant,
 ) -> std::result::Result<Value, CliError> {
     let mut req_params = Map::new();
     req_params.insert("plugin".into(), json!(compiled.plugin_path));
     let needs_gpu = opts.device != "CPU" || source_needs_gpu;
-    exec_blood_inner(globals, cwd, opts, req_params, Some(&compiled), needs_gpu, t_all)
+    exec_blood_inner(
+        globals,
+        cwd,
+        opts,
+        req_params,
+        Some(&compiled),
+        fallback,
+        needs_gpu,
+        t_all,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn exec_blood_inner(
     globals: &Globals,
     cwd: &Path,
     opts: Opts,
     mut req_params: Map<String, Value>,
     precompiled: Option<&blood_compile::CompiledBlood>,
+    fallback: Option<&FallbackSource>,
     needs_gpu: bool,
     t_all: Instant,
 ) -> std::result::Result<Value, CliError> {
@@ -437,7 +502,6 @@ fn exec_blood_inner(
     if !post_render.is_empty() {
         req_params.insert("post_render".into(), Value::Object(post_render));
     }
-    let req_value = Value::Object(req_params);
 
     let use_existing_daemon =
         globals.has_explicit_session() || globals.socket.is_some() || globals.daemon;
@@ -468,7 +532,13 @@ fn exec_blood_inner(
     };
 
     let session_name = scoped_globals.session_name();
-    let mut daemon_res = daemon_exchange(&scoped_globals, "program.run", req_value)?;
+    let (mut daemon_res, used_fallback) = exchange_program_run_with_fallback(
+        &scoped_globals,
+        &cwd,
+        req_params,
+        !use_existing_daemon,
+        fallback,
+    )?;
     let t_export = Instant::now();
     if let Some(ref glb) = abs_glb {
         daemon_exchange(&scoped_globals, "export.glb", json!({ "path": glb }))?;
@@ -481,7 +551,8 @@ fn exec_blood_inner(
         daemon_res["artifacts"]["blend"] = json!({ "path": blend, "bytes": bytes });
     }
     let export_ms = round2(t_export.elapsed().as_secs_f64() * 1000.0);
-    let (cache_hit, artifact_hash, plugin, compile_ms) = if let Some(c) = precompiled {
+    let (cache_hit, artifact_hash, plugin, compile_ms) =
+        if let Some(c) = precompiled.filter(|_| !used_fallback) {
         (
             c.cache_hit,
             json!(c.artifact_hash),
@@ -597,9 +668,10 @@ pub(crate) fn exec_program_run_command(globals: &Globals, params: &Value) -> i32
         let raw_path = map["path"].as_str().unwrap();
         req_params.insert("path".into(), json!(abs_path(&cwd, Path::new(raw_path))));
     }
-    exec_program_run_inner(globals, &cwd, map, req_params, None)
+    exec_program_run_inner(globals, &cwd, map, req_params, None, None)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn exec_program_run_with_plugin(
     globals: &Globals,
     cwd: &Path,
@@ -608,11 +680,40 @@ pub(crate) fn exec_program_run_with_plugin(
     has_plugin: bool,
     compile_ms: f64,
     cache_hit: bool,
+    fallback: Option<&FallbackSource>,
 ) -> i32 {
     let mut req_params = Map::new();
     req_params.insert("plugin".into(), plugin);
     let override_meta = (!has_plugin).then_some((compile_ms, cache_hit));
-    exec_program_run_inner(globals, cwd, map, req_params, override_meta)
+    let map_fallback = if !has_plugin && fallback.is_none() {
+        if let Some(p) = map
+            .get("path")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            Some(FallbackSource::Path(PathBuf::from(p)))
+        } else {
+            map.get("code")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(|c| FallbackSource::Code(c.to_owned()))
+        }
+    } else {
+        None
+    };
+    let effective_fallback = if has_plugin {
+        None
+    } else {
+        fallback.or(map_fallback.as_ref())
+    };
+    exec_program_run_inner(
+        globals,
+        cwd,
+        map,
+        req_params,
+        override_meta,
+        effective_fallback,
+    )
 }
 
 fn exec_program_run_inner(
@@ -621,6 +722,7 @@ fn exec_program_run_inner(
     map: &Map<String, Value>,
     mut req_params: Map<String, Value>,
     override_meta: Option<(f64, bool)>,
+    fallback: Option<&FallbackSource>,
 ) -> i32 {
     let cwd = cwd.to_path_buf();
 
@@ -711,9 +813,15 @@ fn exec_program_run_inner(
         (scoped, Some(guard))
     };
 
-    match daemon_exchange(&scoped_globals, "program.run", Value::Object(req_params)) {
-        Ok(mut res) => {
-            if let Some((compile_ms, cache_hit)) = override_meta {
+    match exchange_program_run_with_fallback(
+        &scoped_globals,
+        &cwd,
+        req_params,
+        !use_existing_daemon,
+        fallback,
+    ) {
+        Ok((mut res, used_fallback)) => {
+            if !used_fallback && let Some((compile_ms, cache_hit)) = override_meta {
                 res["compile_ms"] = json!(compile_ms);
                 res["cache_hit"] = json!(cache_hit);
             }

@@ -2114,6 +2114,24 @@ int32_t ba_os_file_exists(const uint8_t *path, size_t path_len) {
     return 0;
 }
 
+int32_t ba_os_is_regular_file(const uint8_t *path, size_t path_len) {
+    char *copy = os_dup_cstr(path, path_len, 0);
+    if (!copy) {
+        return 0;
+    }
+    struct stat st;
+    int rc = stat(copy, &st);
+    int saved = errno;
+    free(copy);
+    if (rc == 0) {
+        return S_ISREG(st.st_mode) ? 1 : 0;
+    }
+    if (saved != ENOENT) {
+        g_last_errno = saved;
+    }
+    return 0;
+}
+
 static int os_read_fd_all_tls(int fd) {
     size_t cap = 4096;
     struct stat st;

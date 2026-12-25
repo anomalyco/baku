@@ -516,8 +516,8 @@ fn compile_for_host(
     modules: Vec<LocalModule>,
     pretty: bool,
 ) -> Result<HostCompiled, i32> needs { ba_bridge.Bridge, std.sys.Fs, std.sys.Env } {
-    // Ephemeral in-process `ba run` executes inside this Blood `ba` process
-    // (already linked against shared libba_ffi) and must not auto-start a daemon.
+    // Plain `ba run` / `ba program.run` executes on an ephemeral `ba-daemon`
+    // (never dlopening in bin/ba) and must not probe or start the default session.
     let probe: i32 = if use_daemon {
         cli_probe_direct_host(globals_bsl)
     } else {
@@ -669,6 +669,13 @@ pub fn exec_run(g: Globals, args: Vec<str>) -> i32
     ba_bridge.push_kv(mut req, "display_name", display_name)
     ba_bridge.push_kv(mut req, "start_ns", u64_to_str(t_all))
     ba_bridge.push_kv(mut req, "cwd", work_cwd)
+    if !use_daemon {
+        if opts.script.is_empty() || opts.script == "-" {
+            ba_bridge.push_kv(mut req, "fallback_code", source)
+        } else {
+            ba_bridge.push_kv(mut req, "fallback_path", abs_path(cwd, opts.script))
+        }
+    }
     if opts.root is .Some(r) {
         ba_bridge.push_kv(mut req, "root", abs_path(cwd, r))
     }
@@ -859,11 +866,12 @@ pub fn exec_program_run(g: Globals, args: Vec<str>) -> i32
                 return print_cli_err("VALIDATION_ERROR", msg, "", RUN_EXIT_USAGE, g.pretty)
             }
         }
-        display_name = if is_dir { entry } else { path }
+        display_name = if is_dir { entry } else { path.clone() }
     }
 
     let runtime_root = resolve_runtime_root_for(g)
-    let host_comp = compile_for_host(globals_bsl, true, runtime_root, source, display_name, modules, g.pretty)
+    let use_daemon = run_uses_daemon(g)
+    let host_comp = compile_for_host(globals_bsl, use_daemon, runtime_root, source, display_name, modules, g.pretty)
     let .Ok(hc) = host_comp else {
         return match host_comp { .Err(exit_code) => exit_code, .Ok(_) => RUN_EXIT_FAILURE }
     }
@@ -878,5 +886,16 @@ pub fn exec_program_run(g: Globals, args: Vec<str>) -> i32
     ba_bridge.push_kv(mut req, "cache_hit", bool_flag(hc.compiled.cache_hit))
     ba_bridge.push_kv(mut req, "direct", bool_flag(hc.is_direct))
     ba_bridge.push_kv(mut req, "start_ns", u64_to_str(t_all))
+    if !use_daemon {
+        if has_code == "1" {
+            ba_bridge.push_kv(mut req, "fallback_code", source)
+        } else {
+            let fb_path = match current_dir_checked() {
+                .Ok(cwd) => abs_path(cwd, path),
+                .Err(_) => path,
+            }
+            ba_bridge.push_kv(mut req, "fallback_path", fb_path)
+        }
+    }
     cli_program_run_rpc(globals_bsl, ba_bridge.encode_bsl(req))
 }

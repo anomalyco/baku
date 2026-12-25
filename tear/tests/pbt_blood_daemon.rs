@@ -2,7 +2,7 @@
 //!
 //! Covers idle parking, failed-bind checkpoint preservation, `LifeLock` release ordering,
 //! non-blocking write deadlines, concurrent/slowloris clients and `BKU1` `0x81` heartbeat
-//! streaming, probe-neutral idle shutdown, socket rebinding, `0x1b`/`0x9b` `HostCaps`
+//! streaming, probe-neutral idle shutdown, socket rebinding, `0x1f`/`0x9f` `HostCaps`
 //! negotiation and direct-plugin ABI guards, `program.run` parameter parity, true
 //! `producer_generation`, explicit empty `--token ""`, `.sdk-direct-hash` invalidation and
 //! relative-path hashing, malformed `BKU1` `id == 0` parity, zero-JSON `bake` flags, and
@@ -34,11 +34,13 @@ const LIB_EXT: &str = if cfg!(target_os = "macos") {
 
 const BKU1_FLAG_TOKEN: u8 = 1;
 const OP_SESSION_INFO: u8 = 0x0f;
-const OP_HOST_CAPS: u8 = 0x1b;
+const OP_PROGRAM_RUN: u8 = 0x1b;
+const OP_HOST_CAPS: u8 = 0x1f;
 const OP_ERROR: u8 = 0x80;
 const OP_HEARTBEAT: u8 = 0x81;
 const OP_SESSION_INFO_REPLY: u8 = 0x8f;
-const OP_HOST_CAPS_REPLY: u8 = 0x9b;
+const OP_PROGRAM_RUN_REPLY: u8 = 0x9b;
+const OP_HOST_CAPS_REPLY: u8 = 0x9f;
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1219,7 +1221,7 @@ fn p_bh_05_concurrent_clients_and_bku1_streaming() {
     let _ = slow2.join();
 }
 
-/// P-BH-6 (P1-2): Unauthenticated connect+close, `session.ping`, and `BKU1` `0x1b` `HostCaps`
+/// P-BH-6 (P1-2): Unauthenticated connect+close, `session.ping`, and `BKU1` `0x1f` `HostCaps`
 /// probes every 400 ms do not reset `--idle-shutdown 2`.
 #[test]
 fn p_bh_06_probes_do_not_reset_idle_shutdown() {
@@ -1259,7 +1261,7 @@ fn p_bh_06_probes_do_not_reset_idle_shutdown() {
         }
         // 2. session.ping.
         let _ = rpc_call(&sock, Some(tok), "session.ping", json!({}));
-        // 3. BKU1 0x1b HostCaps.
+        // 3. BKU1 0x1f HostCaps.
         let _ = bku1_roundtrip(&sock, &caps_wire, Duration::from_millis(500));
         probes += 1;
         thread::sleep(Duration::from_millis(400));
@@ -1358,7 +1360,7 @@ fn p_bh_07_removed_or_replaced_socket_rebound() {
     wait_rebind("replaced-with-regular-file");
 }
 
-/// P-BH-8 (P0-4): `BKU1` `0x1b`/`0x9b` `HostCaps` negotiation, Blood `ba run` legacy fallback
+/// P-BH-8 (P0-4): `BKU1` `0x1f`/`0x9f` `HostCaps` negotiation, Blood `ba run` legacy fallback
 /// against static Rust `ba-daemon`, and `BA_HOTLOAD_OTHER_BUILD` (100) rejection of direct
 /// plugins with a wrong or missing `ba_blood_direct_abi_tag`.
 #[test]
@@ -1398,13 +1400,13 @@ fn p_bh_08_direct_plugin_negotiation_and_abi_guard() {
         "dr",
     );
 
-    // (a) 0x1b HostCaps on Blood vs static Rust ba-daemon.
+    // (a) 0x1f HostCaps on Blood vs static Rust ba-daemon.
     let caps_req = encode_bku1_req(OP_HOST_CAPS, 99, Some(tok), &[]);
     let caps_b =
-        bku1_roundtrip(&sock_b, &caps_req, Duration::from_secs(5)).expect("P-BH-8: Blood 0x1b");
-    assert_eq!(caps_b.op, OP_HOST_CAPS_REPLY, "P-BH-8: expected 0x9b");
-    assert_eq!(caps_b.id, 99, "P-BH-8: 0x9b id mismatch");
-    assert_eq!(caps_b.body.len(), 20, "P-BH-8: 0x9b body must be 20 bytes");
+        bku1_roundtrip(&sock_b, &caps_req, Duration::from_secs(5)).expect("P-BH-8: Blood 0x1f");
+    assert_eq!(caps_b.op, OP_HOST_CAPS_REPLY, "P-BH-8: expected 0x9f");
+    assert_eq!(caps_b.id, 99, "P-BH-8: 0x9f id mismatch");
+    assert_eq!(caps_b.body.len(), 20, "P-BH-8: 0x9f body must be 20 bytes");
     let flags = u32::from_le_bytes(caps_b.body[0..4].try_into().unwrap());
     let abi_version = u32::from_le_bytes(caps_b.body[4..8].try_into().unwrap());
     let struct_size = u32::from_le_bytes(caps_b.body[8..12].try_into().unwrap());
@@ -1423,8 +1425,8 @@ fn p_bh_08_direct_plugin_negotiation_and_abi_guard() {
     assert_ne!(abi_tag, 0, "P-BH-8: HostCaps abi_tag must be non-zero");
 
     let caps_r =
-        bku1_roundtrip(&sock_r, &caps_req, Duration::from_secs(5)).expect("P-BH-8: Rust 0x1b");
-    assert_eq!(caps_r.op, OP_ERROR, "P-BH-8: Rust daemon must reject 0x1b");
+        bku1_roundtrip(&sock_r, &caps_req, Duration::from_secs(5)).expect("P-BH-8: Rust 0x1f");
+    assert_eq!(caps_r.op, OP_ERROR, "P-BH-8: Rust daemon must reject 0x1f");
     let (code_r, _, _) = decode_bku1_error(&caps_r.body);
     assert_eq!(code_r, "SESSION_ERROR", "P-BH-8: expected SESSION_ERROR");
 
@@ -1541,6 +1543,13 @@ fn p_bh_09_program_run_param_parity() {
     let session = "bh09";
     let tok = "tok-bh09";
 
+    let path_env = bins.path_env();
+    let blood_bin_s = bins.blood_bin.as_ref().unwrap().to_str().unwrap();
+    let daemon_env = [
+        ("PATH", path_env.as_str()),
+        ("BLOOD", blood_bin_s),
+        ("BA_BLOOD_BIN", blood_bin_s),
+    ];
     let _db = DaemonProc::start(
         "P-BH-9",
         &bins.blood_daemon,
@@ -1549,7 +1558,7 @@ fn p_bh_09_program_run_param_parity() {
         &sock_b,
         session,
         &["--token", tok, "--idle-shutdown", "0"],
-        &[],
+        &daemon_env,
         "db",
     );
     let _dr = DaemonProc::start(
@@ -1560,7 +1569,7 @@ fn p_bh_09_program_run_param_parity() {
         &sock_r,
         session,
         &["--token", tok, "--idle-shutdown", "0"],
-        &[],
+        &daemon_env,
         "dr",
     );
 
@@ -2919,7 +2928,7 @@ fn p_bd_16_real_multithreaded_concurrency() {
             ("ping", i, t0.elapsed())
         }));
     }
-    // 8 BKU1 0x1b HostCaps clients.
+    // 8 BKU1 0x1f HostCaps clients.
     for i in 0..8u32 {
         let s = sock.clone();
         fast_handles.push(thread::spawn(move || {
@@ -4816,5 +4825,175 @@ int main(void) {
     assert!(
         saw_removed_cube,
         "P-BD-25b: Watch did not report removed 'Cube' after deleting it"
+    );
+}
+
+/// P-BD-26: `BKU1` `0x1b`/`0x9b` `ProgramRun` and `0x1f`/`0x9f` `HostCaps` coexist on
+/// Blood `ba-daemon` without collision: `0x1b` mode `1` (inline `code`) returns `0x9b`
+/// with `artifact_hash` and `cache_hit` (`false` then `true`), claims a `BAKU_UNCLAIMED=2`
+/// session, and returns `0x80` `BLOOD_COMPILE_ERROR` on invalid Blood code, while `0x1f`
+/// `HostCaps` returns `0x9f` (20 bytes, `flags & 1 == 1`).
+#[test]
+fn p_bd_26_bku1_program_run_and_host_caps_coexist() {
+    use ba_ui_rpc::binary::{Call, Frame as BinFrame, Response as BinResponse};
+
+    let Some(bins) = Bins::require_blood("P-BD-26", true, false) else {
+        return;
+    };
+    let tmp = short_tempdir();
+    let rt = tmp.path().join("rt");
+    let cfg = tmp.path().join("cfg");
+    let work = tmp.path().join("work");
+    fs::create_dir_all(&work).unwrap();
+    let sock = rt.join("d.sock");
+    let session = "bd26";
+    let tok = "tok-bd26";
+
+    let path_env = bins.path_env();
+    let blood_bin_s = bins.blood_bin.as_ref().unwrap().to_str().unwrap();
+    let mut d = DaemonProc::start(
+        "P-BD-26",
+        &bins.blood_daemon,
+        &rt,
+        &cfg,
+        &sock,
+        session,
+        &["--token", tok, "--idle-shutdown", "0"],
+        &[
+            ("BAKU_UNCLAIMED", "2"),
+            ("PATH", path_env.as_str()),
+            ("BLOOD", blood_bin_s),
+            ("BA_BLOOD_BIN", blood_bin_s),
+        ],
+        "d",
+    );
+
+    // (a) 0x1f HostCaps -> 0x9f (20 bytes, flags & 1 == 1) before ProgramRun.
+    let caps_req = encode_bku1_req(OP_HOST_CAPS, 1, Some(tok), &[]);
+    let caps_before =
+        bku1_roundtrip(&sock, &caps_req, Duration::from_secs(5)).expect("P-BD-26a: 0x1f HostCaps");
+    assert_eq!(
+        caps_before.op, OP_HOST_CAPS_REPLY,
+        "P-BD-26a: expected 0x9f"
+    );
+    assert_eq!(caps_before.id, 1, "P-BD-26a: id mismatch");
+    assert_eq!(
+        caps_before.body.len(),
+        20,
+        "P-BD-26a: expected 20-byte body"
+    );
+    let flags_before = u32::from_le_bytes(caps_before.body[0..4].try_into().unwrap());
+    let abi_tag_before = u64::from_le_bytes(caps_before.body[12..20].try_into().unwrap());
+    assert_eq!(flags_before & 1, 1, "P-BD-26a: flags bit 0 must be set");
+    assert_ne!(abi_tag_before, 0, "P-BD-26a: abi_tag must be non-zero");
+
+    // Helper: send a typed Call, skip 0x81 heartbeats, return (raw_op, decoded BinResponse).
+    let send_typed = |id: u32, call: &Call| -> (u8, BinResponse) {
+        let wire = call.request(id, Some(tok), None).expect("encode BKU1 call");
+        assert_eq!(wire[4], OP_PROGRAM_RUN, "P-BD-26: expected 0x1b opcode");
+        let raw = bku1_roundtrip_skip_hb(&sock, &wire, Duration::from_secs(60))
+            .expect("P-BD-26: BKU1 ProgramRun roundtrip");
+        let mut frame_bytes = Vec::with_capacity(12 + raw.body.len());
+        frame_bytes.push(raw.op);
+        frame_bytes.push(0);
+        frame_bytes.extend_from_slice(&0u16.to_le_bytes());
+        frame_bytes.extend_from_slice(&raw.id.to_le_bytes());
+        frame_bytes.extend_from_slice(&(raw.body.len() as u32).to_le_bytes());
+        frame_bytes.extend_from_slice(&raw.body);
+        let mut cursor = io::Cursor::new(frame_bytes);
+        let decoded = BinFrame::read(&mut cursor, id).expect("P-BD-26: decode BKU1 reply frame");
+        (raw.op, decoded.response)
+    };
+
+    // (b) 0x1b ProgramRun mode=1 (inline code): first run -> 0x9b, cache_hit=false.
+    let code = "use baku\npub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {\n    let _ = s.box(\"Bd26Box\", 1.0, 1.0, 1.0)?\n}\n";
+    let run_call = Call::ProgramRun {
+        session: session.to_string(),
+        mode: 1,
+        program: code.to_string(),
+        cwd: work.to_string_lossy().into_owned(),
+        inputs: vec![],
+        args: vec![],
+        denoise: false,
+        include_qa: false,
+    };
+    let (op1, resp1) = send_typed(2, &run_call);
+    assert_eq!(
+        op1, OP_PROGRAM_RUN_REPLY,
+        "P-BD-26b: expected 0x9b, got {resp1:?}"
+    );
+    let hash1 = match resp1 {
+        BinResponse::ProgramRun {
+            cache_hit,
+            artifact_hash,
+            ..
+        } => {
+            assert!(!cache_hit, "P-BD-26b: first run must be cache miss");
+            assert_eq!(
+                artifact_hash.len(),
+                64,
+                "P-BD-26b: expected 64-hex artifact_hash, got {artifact_hash:?}"
+            );
+            artifact_hash
+        }
+        other => panic!("P-BD-26b: expected ProgramRun reply, got {other:?}"),
+    };
+
+    // (c) Verify 0x1b ProgramRun claimed the BAKU_UNCLAIMED=2 session lease.
+    thread::sleep(Duration::from_millis(3500));
+    assert!(
+        d.try_wait().is_none(),
+        "P-BD-26c: daemon exited after BKU1 0x1b ProgramRun (lease not claimed); stderr={}",
+        d.stderr_log()
+    );
+
+    // (d) Second identical 0x1b ProgramRun -> 0x9b, cache_hit=true, same artifact_hash.
+    let (op2, resp2) = send_typed(3, &run_call);
+    assert_eq!(
+        op2, OP_PROGRAM_RUN_REPLY,
+        "P-BD-26d: expected 0x9b, got {resp2:?}"
+    );
+    match resp2 {
+        BinResponse::ProgramRun {
+            cache_hit,
+            artifact_hash,
+            ..
+        } => {
+            assert!(cache_hit, "P-BD-26d: second run must be cache hit");
+            assert_eq!(artifact_hash, hash1, "P-BD-26d: artifact_hash mismatch");
+        }
+        other => panic!("P-BD-26d: expected ProgramRun reply, got {other:?}"),
+    }
+
+    // (e) Invalid Blood code -> 0x80 BLOOD_COMPILE_ERROR.
+    let bad_call = Call::ProgramRun {
+        session: session.to_string(),
+        mode: 1,
+        program: "use baku\npub fn run(s: baku.Scene) { broken(((".to_string(),
+        cwd: String::new(),
+        inputs: vec![],
+        args: vec![],
+        denoise: false,
+        include_qa: false,
+    };
+    let (op_bad, resp_bad) = send_typed(4, &bad_call);
+    assert_eq!(op_bad, OP_ERROR, "P-BD-26e: expected 0x80 error");
+    match resp_bad {
+        BinResponse::Error { code, message, .. } => {
+            assert_eq!(code, "BLOOD_COMPILE_ERROR", "P-BD-26e: message={message}");
+            assert!(!message.is_empty(), "P-BD-26e: empty compile error message");
+        }
+        other => panic!("P-BD-26e: expected Error reply, got {other:?}"),
+    }
+
+    // (f) 0x1f HostCaps still returns identical 0x9f after 0x1b traffic (zero collision).
+    let caps_req2 = encode_bku1_req(OP_HOST_CAPS, 5, Some(tok), &[]);
+    let caps_after =
+        bku1_roundtrip(&sock, &caps_req2, Duration::from_secs(5)).expect("P-BD-26f: 0x1f HostCaps");
+    assert_eq!(caps_after.op, OP_HOST_CAPS_REPLY, "P-BD-26f: expected 0x9f");
+    assert_eq!(caps_after.id, 5, "P-BD-26f: id mismatch");
+    assert_eq!(
+        caps_after.body, caps_before.body,
+        "P-BD-26f: HostCaps body changed"
     );
 }

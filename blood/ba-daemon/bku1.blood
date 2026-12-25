@@ -4,14 +4,14 @@ namespace ba_daemon
 //
 // Matches crates/ba-daemon/src/server.rs::{binary_session, serve_bin_rpc}:
 //   1. 12-byte envelope + body read (EOF -> 0x80 id=0 "failed to fill whole buffer")
-//   2. Pre-auth validation (header, FLAG_TOKEN/FLAG_PEER prefix, opcode, 0x1b empty
+//   2. Pre-auth validation (header, FLAG_TOKEN/FLAG_PEER prefix, opcode, 0x1f empty
 //      body, and PROTO_BKU1_VALIDATE) -> byte-for-byte 0x80 id=0 BEFORE auth (P-BH-13)
 //   3. Constant-time token auth via Os.ct_eq (incl. explicit --token "") and
 //      rejection of FLAG_PEER -> 0x80 id=req.id "AUTH_ERROR" (P-BH-11)
-//   4. 0x1b HostCaps answered directly on the connection thread via RT_DIRECT_ABI_INFO
+//   4. 0x1f HostCaps (-> 0x9f) answered directly on the connection thread via RT_DIRECT_ABI_INFO
 //      with zero actor hop and zero ctx_mark_work (P-BH-6, P-BH-8)
 //   5. Session-id check -> 0x80 id=req.id "invalid input parameter"
-//   6. Observe -> observe_serve_bku1; BinRpc/SessionRpc -> MSG_BIN_RPC on actor_chan
+//   6. Observe -> observe_serve_bku1; BinRpc/SessionRpc (incl. 0x1b/0x9b ProgramRun) -> MSG_BIN_RPC on actor_chan
 //      with streaming 0x81 heartbeats every KEEPALIVE_INTERVAL (200 ms) and
 //      disconnect cancellation via ctx_client_gone (P-BH-5).
 
@@ -47,7 +47,7 @@ pub fn bku1_serve_conn(
         }
     }
 
-    // Step 2a: pure-Blood pre-auth prefix/opcode/0x1b-empty check (id = 0).
+    // Step 2a: pure-Blood pre-auth prefix/opcode/0x1f-empty check (id = 0).
     let is_host_caps = false
     let prefix = match precheck_bku1_body(hdr, body) {
         .Reject { frame } => {
@@ -84,7 +84,7 @@ pub fn bku1_serve_conn(
         return
     }
 
-    // Step 4: 0x1b HostCaps -> 0x9b directly on connection thread (no actor, no mark_work).
+    // Step 4: 0x1f HostCaps -> 0x9f directly on connection thread (no actor, no mark_work).
     if is_host_caps {
         bku1_reply_host_caps(fd, hdr.id)
         return
@@ -150,7 +150,7 @@ pub fn bku1_serve_conn(
         observe_serve_bku1(ctx, fd, hdr.id, observe_kind, observe_args, meta.runtime_root)
         return
     }
-    bku1_serve_actor_rpc(ctx, fd, hdr.id, is_render, requires_control, claims_session, packed_call)
+    bku1_serve_actor_rpc(ctx, fd, hdr.op, hdr.id, is_render, requires_control, claims_session, packed_call)
 }
 
 priv fn bku1_pack_op_id_body(op: u8, id: u32, body: [u8]) -> Vec<u8> {
@@ -187,14 +187,16 @@ priv fn bku1_make_heartbeat(id: u32) -> Vec<u8> needs { ba_bridge.Bridge } {
 priv fn bku1_serve_actor_rpc(
     ctx: DaemonCtx,
     fd: i32,
+    op: u8,
     id: u32,
     is_render: bool,
     requires_control: u8,
     claims_session: u8,
     packed_call: [u8],
 ) needs { Os, ba_bridge.Bridge } {
+    let is_program_run = op == OP_PROGRAM_RUN
     let entered = false
-    if is_render || requires_control != 0u8 {
+    if is_render || is_program_run || requires_control != 0u8 {
         if !ctx_in_flight_enter(ctx) {
             let frame = encode_bku1_error_full(
                 id,
@@ -241,8 +243,14 @@ priv fn bku1_serve_actor_rpc(
         let _ = proto_write_all(fd, frame)
         return
     }
-    if is_render || claims_session != 0u8 {
-        let reason = if is_render { "render.binary" } else { "bku1.rpc" }
+    if is_render || is_program_run || claims_session != 0u8 {
+        let reason = if is_program_run {
+            "program.run"
+        } else if is_render {
+            "render.binary"
+        } else {
+            "bku1.rpc"
+        }
         let _ = ctx_claim(ctx, reason)
     }
     // Retain one ref each for the actor thread.

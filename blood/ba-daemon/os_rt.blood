@@ -147,6 +147,7 @@ pub extern service Os {
     fn write_atomic(path: [u8], data: [u8]) -> i32 = "ba_os_write_atomic";
     fn read_file(path: [u8]) -> i32 = "ba_os_read_file";
     fn file_exists(path: [u8]) -> i32 = "ba_os_file_exists";
+    fn is_regular_file(path: [u8]) -> i32 = "ba_os_is_regular_file";
     fn install_signals() -> i32 = "ba_os_install_signals";
     fn signal_received() -> i32 = "ba_os_signal_received";
     fn close_inherited_fds() = "ba_os_close_inherited_fds";
@@ -319,6 +320,11 @@ pub fn os_unlink_str(path: str) -> bool needs { Os } {
 pub fn os_file_exists_str(path: str) -> bool needs { Os } {
     let pb = std.bytes.of_str(path)
     Os.file_exists(pb) != 0
+}
+
+pub fn os_is_regular_file_str(path: str) -> bool needs { Os } {
+    let pb = std.bytes.of_str(path)
+    Os.is_regular_file(pb) != 0
 }
 
 pub fn os_dlerror_str() -> str needs { Os } {

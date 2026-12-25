@@ -55,6 +55,7 @@ priv const ACTOR_BKU1_ANIM_KEYS_EDIT: u8 = 14
 priv const ACTOR_BKU1_SESSION_INFO: u8 = 15
 priv const ACTOR_BKU1_RENDER_FRAME: u8 = 16
 priv const ACTOR_BKU1_RENDER_SEQ: u8 = 26
+priv const ACTOR_BKU1_PROGRAM_RUN: u8 = 27
 
 priv const ACTOR_NS_PER_SEC: u64 = 1000000000
 priv const ACTOR_U64_MAX: u64 = 18446744073709551615
@@ -662,6 +663,7 @@ priv fn actor_handle_run_blood(
 priv fn actor_bku1_is_work(op: u8) -> bool {
     op == ACTOR_BKU1_RENDER_FRAME
         || op == ACTOR_BKU1_RENDER_SEQ
+        || op == ACTOR_BKU1_PROGRAM_RUN
         || op == ACTOR_BKU1_SET_FRAME
         || op == ACTOR_BKU1_EXT_INVOKE
         || op == ACTOR_BKU1_ANIM_KEYS_EDIT
@@ -670,6 +672,7 @@ priv fn actor_bku1_is_work(op: u8) -> bool {
 priv fn actor_bku1_op_name(op: u8) -> str {
     if op == ACTOR_BKU1_RENDER_FRAME { return "render.frame" }
     if op == ACTOR_BKU1_RENDER_SEQ { return "render.sequence" }
+    if op == ACTOR_BKU1_PROGRAM_RUN { return "program.run" }
     if op == ACTOR_BKU1_SESSION_INFO { return "session.info" }
     if op == ACTOR_BKU1_SET_FRAME { return "scene.set_frame" }
     if op == ACTOR_BKU1_ANIM_KEYS_EDIT { return "anim.keys.edit" }

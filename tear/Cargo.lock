@@ -234,8 +234,10 @@ version = "0.7.5"
 dependencies = [
  "ba-eval-gpu",
  "ba-fluid-gpu",
+ "blake3",
  "bytemuck",
  "glam",
+ "naga",
  "serde",
  "wgpu",
 ]

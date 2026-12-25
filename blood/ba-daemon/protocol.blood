@@ -29,9 +29,10 @@ pub const BKU1_FLAG_PEER: u8 = 2
 // Reply opcodes used directly by the daemon host.
 pub const BKU1_OP_ERROR: u8 = 0x80
 pub const BKU1_OP_HEARTBEAT: u8 = 0x81
-pub const OP_HOST_CAPS_REPLY: u8 = 0x9b
+pub const OP_PROGRAM_RUN_REPLY: u8 = 0x9b
+pub const OP_HOST_CAPS_REPLY: u8 = 0x9f
 
-// Request opcodes from crates/ba-ui-rpc/src/binary/types.rs + 0x1b HostCaps.
+// Request opcodes from crates/ba-ui-rpc/src/binary/types.rs + 0x1f HostCaps.
 pub const OP_SESSION_LIST: u8 = 0x01
 pub const OP_SESSION_WATCH: u8 = 0x02
 pub const OP_SCENE_SNAPSHOT: u8 = 0x03
@@ -48,7 +49,8 @@ pub const OP_ANIM_KEYS_EDIT: u8 = 0x0e
 pub const OP_SESSION_INFO: u8 = 0x0f
 pub const OP_RENDER_FRAME: u8 = 0x10
 pub const OP_RENDER_SEQUENCE: u8 = 0x1a
-pub const OP_HOST_CAPS: u8 = 0x1b
+pub const OP_PROGRAM_RUN: u8 = 0x1b
+pub const OP_HOST_CAPS: u8 = 0x1f
 pub const OP_EDIT_PEERS: u8 = 0x20
 pub const OP_EDIT_LIST_PROJECTS: u8 = 0x21
 pub const OP_EDIT_SNAPSHOT: u8 = 0x22
@@ -372,15 +374,15 @@ pub fn check_bku1_auth_os(
 /// Classify a baku.bin-rpc/1 request opcode.
 pub fn classify_opcode(op: u8) -> OpKind {
     match op {
-        0x1b => .HostCaps,
+        0x1f => .HostCaps,
         0x01 | 0x02 | 0x03 | 0x04 | 0x05 | 0x06 | 0x07 | 0x08 | 0x09 | 0x0a => .Stream,
-        0x0c | 0x0d | 0x0e | 0x0f | 0x10 | 0x1a => .Stream,
+        0x0c | 0x0d | 0x0e | 0x0f | 0x10 | 0x1a | 0x1b => .Stream,
         0x20 | 0x21 | 0x22 | 0x23 | 0x24 | 0x25 | 0x26 | 0x27 | 0x30 => .Stream,
         _ => .Unknown,
     }
 }
 
-/// Pure-Blood pre-auth BKU1 body check (route prefix, opcode, and 0x1b
+/// Pure-Blood pre-auth BKU1 body check (route prefix, opcode, and 0x1f
 /// empty-payload rule). Rejections always emit id = 0 and
 /// "invalid baku.bin-rpc/1 frame" BEFORE auth runs.
 pub fn precheck_bku1_body(hdr: Bku1Header, body: [u8]) -> Bku1Precheck {
@@ -404,7 +406,7 @@ pub fn precheck_bku1_body(hdr: Bku1Header, body: [u8]) -> Bku1Precheck {
 pub fn op_has_session(op: u8) -> bool {
     match op {
         0x02 | 0x03 | 0x04 | 0x05 | 0x06 | 0x07 | 0x08 | 0x09 | 0x0a => true,
-        0x0c | 0x0d | 0x0e | 0x0f | 0x10 | 0x1a => true,
+        0x0c | 0x0d | 0x0e | 0x0f | 0x10 | 0x1a | 0x1b => true,
         _ => false,
     }
 }
@@ -464,7 +466,7 @@ pub fn encode_bku1_heartbeat(id: u32) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move b)
 }
 
-/// Encode a BKU1 0x9b HostCaps reply frame (12-byte envelope + 20-byte ABI info).
+/// Encode a BKU1 0x9f HostCaps reply frame (12-byte envelope + 20-byte ABI info).
 pub fn encode_host_caps_reply(id: u32, info: [u8]) -> Vec<u8> {
     let body_len = info.len()
     let b = std.bytes.Bytes.with_capacity(BKU1_ENVELOPE_LEN + body_len)

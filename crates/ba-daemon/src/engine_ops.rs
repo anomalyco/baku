@@ -2030,10 +2030,15 @@ pub unsafe fn eng_exec_bku1(
         let wire = match req.call {
             call @ (Call::SessionInfo { .. }
             | Call::RenderFrame { .. }
-            | Call::RenderSequence { .. }) => {
-                let is_render =
-                    matches!(call, Call::RenderFrame { .. } | Call::RenderSequence { .. });
-                if is_render {
+            | Call::RenderSequence { .. }
+            | Call::ProgramRun { .. }) => {
+                let is_work = matches!(
+                    call,
+                    Call::RenderFrame { .. }
+                        | Call::RenderSequence { .. }
+                        | Call::ProgramRun { .. }
+                );
+                if is_work {
                     handlers::session::work_started();
                 }
                 let res = if cancel_ptr_is_set(cancel_ptr) {
@@ -2183,10 +2188,57 @@ pub unsafe fn eng_exec_bku1(
                                     .collect(),
                             })
                         }
+                        Call::ProgramRun {
+                            mode,
+                            program,
+                            cwd,
+                            inputs,
+                            args,
+                            denoise,
+                            include_qa,
+                            ..
+                        } => {
+                            let names = eng.handlers.names();
+                            let runtime_root = eng.opts.runtime_root.clone();
+                            let mut ctx = CommandContext {
+                                engine: &mut eng.engine,
+                                state: &mut eng.state,
+                                config: &mut eng.config,
+                                registry: &eng.specs,
+                                registered_commands: &names,
+                            };
+                            let req = handlers::blood::BinaryProgramRunReq {
+                                mode,
+                                program,
+                                cwd,
+                                inputs,
+                                args: args.into_iter().map(|a| (a.key, a.value)).collect(),
+                                denoise,
+                                include_qa,
+                            };
+                            let out = handlers::blood::program_run_binary(
+                                &mut ctx,
+                                &req,
+                                Some(&runtime_root),
+                            );
+                            if out.is_ok() {
+                                ctx.state.command_count += 1;
+                            }
+                            out.map(|r| BinResp::ProgramRun {
+                                cache_hit: r.cache_hit,
+                                compile_ms: r.compile_ms,
+                                dlopen_exec_ms: r.dlopen_exec_ms,
+                                sync_ms: r.sync_ms,
+                                flush_ms: r.flush_ms,
+                                worker_render_ms: r.worker_render_ms,
+                                worker_pid: r.worker_pid,
+                                artifact_hash: r.artifact_hash,
+                            })
+                        }
                         _ => unreachable!(),
                     })
                 };
-                if is_render {
+                if is_work {
                     handlers::session::work_finished();
                 }
                 match res {
@@ -2196,9 +2248,15 @@ pub unsafe fn eng_exec_bku1(
                     }
                     Err(err) => {
                         let body = err.to_body();
+                        let code = body
+                            .details
+                            .as_ref()
+                            .and_then(|d| d.get("blood_code"))
+                            .and_then(Value::as_str)
+                            .unwrap_or_else(|| body.code.as_str());
                         bku1_error_frame(
                             id,
-                            body.code.as_str(),
+                            code,
                             &body.message,
                             body.fix_hint.as_deref().unwrap_or(""),
                         )?
@@ -3914,7 +3972,7 @@ pub fn eng_proto(op: u32, payload: &[u8]) -> Result<OpReply, String> {
             let b_op = r.u8()?;
             let id = r.u32()?;
             let body = r.rest();
-            if b_op == 0x1b {
+            if b_op == 0x1f {
                 let mut out = Vec::new();
                 out.push(3u8); // HostCaps
                 out.push(0u8); // is_render
@@ -3935,18 +3993,21 @@ pub fn eng_proto(op: u32, payload: &[u8]) -> Result<OpReply, String> {
             };
             let sess = req.call.session().map(str::to_owned);
             let requires_control = u8::from(req.call.requires_control());
-            // Matches server.rs:717 (renders) and server/session_rpc.rs:350-352
+            // Matches server.rs (renders + program.run) and server/session_rpc.rs:350-352
             // (!kind.read(): SetFrame uses ReplyKind::Raw so it skips claim;
             // ExtInvoke is rejected before dispatch since v1 JS extensions were removed).
             let claims_session = u8::from(matches!(
                 req.call,
                 Call::RenderFrame { .. }
                     | Call::RenderSequence { .. }
+                    | Call::ProgramRun { .. }
                     | Call::AnimKeysEdit { .. }
             ));
             let (route, is_render, obs_kind, obs_args): (u8, u8, u8, Vec<u8>) = match req.call {
                 Call::SessionInfo { .. } => (0, 0, 5, Vec::new()),
-                Call::RenderFrame { .. } | Call::RenderSequence { .. } => (0, 1, 5, Vec::new()),
+                Call::RenderFrame { .. }
+                | Call::RenderSequence { .. }
+                | Call::ProgramRun { .. } => (0, 1, 5, Vec::new()),
                 Call::SetFrame { .. }
                 | Call::ExtList { .. }
                 | Call::ExtPanel { .. }
@@ -4558,11 +4619,14 @@ pub fn eng_proto(op: u32, payload: &[u8]) -> Result<OpReply, String> {
             if req.cmd != "program.run" {
                 return Ok(OpReply::code(1, Vec::new()));
             }
+            if req.params.get("code").is_some() || req.params.get("path").is_some() {
+                return Ok(OpReply::code(1, Vec::new()));
+            }
             let Some(plugin) = req
                 .params
                 .get("plugin")
                 .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
+                .filter(|s| !s.trim().is_empty())
             else {
                 return Ok(OpReply::code(1, Vec::new()));
             };

@@ -1,7 +1,7 @@
 namespace ba_daemon
 
 // Unit tests for protocol.blood: preface classification, BKU1 framing/auth/
-// pre-auth id=0 rejection/HostCaps 0x1b->0x9b, BKU2 framing/Hello/BlobData/
+// pre-auth id=0 rejection/HostCaps 0x1f->0x9f/ProgramRun 0x1b->0x9b, BKU2 framing/Hello/BlobData/
 // StateFrame hash extraction, QOI encoding, and legacy BE framing.
 
 priv fn pt_make_envelope(op: u8, flags: u8, reserved: u16, id: u32, body_bytes: u32) -> Vec<u8> {
@@ -250,11 +250,16 @@ test "malformed BKU1 header, prefix, unknown opcode, and non-empty HostCaps reje
     assert cp.token == .Some("tok") && cp.payload_offset == 7
 }
 
-test "0x1b HostCaps classification and 0x9b encode_host_caps_reply layout" {
-    assert OP_HOST_CAPS == 0x1b
-    assert OP_HOST_CAPS_REPLY == 0x9b
+test "0x1f HostCaps and 0x1b ProgramRun classification and 0x9f encode_host_caps_reply layout" {
+    assert OP_HOST_CAPS == 0x1f
+    assert OP_HOST_CAPS_REPLY == 0x9f
     assert classify_opcode(OP_HOST_CAPS) == .HostCaps
     assert !op_has_session(OP_HOST_CAPS)
+
+    assert OP_PROGRAM_RUN == 0x1b
+    assert OP_PROGRAM_RUN_REPLY == 0x9b
+    assert classify_opcode(OP_PROGRAM_RUN) == .Stream
+    assert op_has_session(OP_PROGRAM_RUN)
 
     let ib = std.bytes.Bytes.with_capacity(20u64)
     ib.push_u32_le(1)
@@ -265,7 +270,7 @@ test "0x1b HostCaps classification and 0x9b encode_host_caps_reply layout" {
 
     let reply = encode_host_caps_reply(0x11223344, info)
     assert reply.len() == 32u64
-    assert reply[0] == 0x9b && reply[1] == 0 && reply[2] == 0 && reply[3] == 0
+    assert reply[0] == 0x9f && reply[1] == 0 && reply[2] == 0 && reply[3] == 0
     assert std.bytes.load_u32_le(reply, 4u64) == 0x11223344
     assert std.bytes.load_u32_le(reply, 8u64) == 20
     assert std.bytes.load_u64_le(reply, 24u64) == 0x0102030405060708u64
