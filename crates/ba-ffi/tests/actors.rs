@@ -717,3 +717,179 @@ fn an_operation_runs_once_however_small_the_first_buffer() {
         assert_eq!(call(scene, b"a", 5000).2, first + 6);
     });
 }
+
+fn set_strands(engine: &mut NativeEngine, name: &str, strands: u32) {
+    let (name, state) = (c(name), state(strands));
+    on(engine, |s| {
+        let slot = c"baku.test_actor.v1".as_ptr();
+        ok(unsafe { ba_ext_state_set(s, name.as_ptr(), slot, state.as_ptr(), state.len()) });
+        ok(unsafe { ba_actor_update(s, std::ptr::null()) });
+    });
+}
+
+/// Copies an object the way an outliner does: with its children or without, and with data
+/// of its own or that of the first.
+fn copy(engine: &mut NativeEngine, name: &str, children: bool, linked: bool) {
+    let source = engine.find(Kind::Object, name).unwrap();
+    let scene = engine.active_scene().unwrap();
+    let master = engine.ptr(scene, "master_collection").unwrap().unwrap();
+    let actor = engine.copy_id(source).unwrap();
+    engine.link_object(master, actor).unwrap();
+    for part in engine.items(Kind::Object) {
+        if !children || engine.ptr(part, "parent").unwrap() != Some(source) {
+            continue;
+        }
+        let twin = engine.copy_id(part).unwrap();
+        engine.link_object(master, twin).unwrap();
+        engine.set_ptr(twin, "parent", Some(actor)).unwrap();
+        if !linked {
+            let data = engine.ptr(part, "data").unwrap().unwrap();
+            let data = engine.copy_id(data).unwrap();
+            engine.set_ptr(twin, "data", Some(data)).unwrap();
+        }
+    }
+}
+
+fn delete(engine: &mut NativeEngine, name: &str) {
+    let object = engine.find(Kind::Object, name).unwrap();
+    for part in engine.items(Kind::Object) {
+        if engine.ptr(part, "parent").unwrap() == Some(object) {
+            engine.remove_object_unlinking(part).unwrap();
+        }
+    }
+    engine.remove_object_unlinking(object).unwrap();
+}
+
+fn append(engine: &mut NativeEngine, with_parts: bool) {
+    let mut other = NativeEngine::new().unwrap();
+    bind(&mut other, "Leaner", 12);
+    let bytes = other.exact_save();
+    let source = ba_blend::Blend::parse(bytes).unwrap();
+    let roots: Vec<u64> = source
+        .ids("OB")
+        .filter(|object| with_parts || object.id_name() == "Leaner")
+        .map(|object| object.old())
+        .collect();
+    let scene = engine.active_scene().unwrap();
+    let master = engine.ptr(scene, "master_collection").unwrap().unwrap();
+    let mode = ba_blend::linker::Mode::Append;
+    for object in engine.load_ids(&source, "other.blend", &roots, mode).unwrap() {
+        engine.link_object(master, object).unwrap();
+    }
+}
+
+fn unmark(engine: &mut NativeEngine) {
+    for object in engine.items(Kind::Object) {
+        if engine.idprop_keys(object).unwrap().iter().any(|key| key == "ba_actor_part") {
+            engine.idprop_remove(object, "ba_actor_part").unwrap();
+        }
+    }
+}
+
+/// Every actor has one body and its own number of strands under itself, and `others` parts
+/// more are in the scene.
+fn wear(engine: &mut NativeEngine, what: &str, actors: &[(&str, u32)], others: usize) {
+    let mut held = Vec::new();
+    on(engine, |s| {
+        for &(name, _) in actors {
+            let actor = c(name);
+            for part in [c"Body", c"Strands"] {
+                let (mut id, mut text, mut len) = (0, [0u8; 256], 0);
+                ok(unsafe { ba_actor_part(s, actor.as_ptr(), part.as_ptr(), &mut id) });
+                ok(unsafe { ba_object_name(s, id, text.as_mut_ptr(), text.len(), &mut len) });
+                held.push(String::from_utf8(text[..len].to_vec()).unwrap());
+            }
+        }
+    });
+    let mut seen = std::collections::HashSet::new();
+    for object in &held {
+        assert!(seen.insert(object), "{what}: two actors have '{object}'");
+    }
+    for (&(name, strands), parts) in actors.iter().zip(held.chunks(2)) {
+        let count = strand_points(engine, &parts[1]).len() as u32 / 15;
+        assert_eq!(count, strands, "{what}: strands of '{name}'");
+    }
+    let parts = (engine.items(Kind::Object).into_iter())
+        .filter(|&object| engine.ptr(object, "data").unwrap().is_some())
+        .count();
+    assert_eq!(parts, seen.len() + others, "{what}: parts in the scene");
+}
+
+/// A part belongs to its actor, whatever the two are called and wherever they came from.
+#[test]
+fn copied_renamed_and_appended_actors_keep_to_their_own_parts() {
+    type Edit = fn(&mut NativeEngine);
+    type Case = (&'static str, Edit, &'static str, &'static [(&'static str, u32)], usize);
+    let cases: [Case; 14] = [
+        ("copied with parts", |e| copy(e, "Leaner", true, false), "Leaner.001",
+            &[("Leaner", 40), ("Leaner.001", 25), ("Next", 30)], 0),
+        ("copied without parts", |e| copy(e, "Leaner", false, false), "Leaner.001",
+            &[("Leaner", 40), ("Leaner.001", 25), ("Next", 30)], 0),
+        ("linked copy", |e| copy(e, "Leaner", true, true), "Leaner.001",
+            &[("Leaner", 40), ("Leaner.001", 25), ("Next", 30)], 0),
+        ("linked copy, the first one changed", |e| copy(e, "Leaner", true, true), "Leaner",
+            &[("Leaner", 25), ("Leaner.001", 40), ("Next", 30)], 0),
+        ("copied, from before there were marks", |e| { unmark(e); copy(e, "Leaner", true, false) },
+            "Leaner.001", &[("Leaner", 40), ("Leaner.001", 25), ("Next", 30)], 0),
+        ("renamed", |e| {
+            let object = e.find(Kind::Object, "Leaner").unwrap();
+            e.set_json(object, "name", "Eva".into()).unwrap();
+        }, "Eva", &[("Eva", 25), ("Next", 30)], 0),
+        ("its parts renamed", |e| {
+            for name in ["Leaner.Body", "Leaner.Strands"] {
+                let object = e.find(Kind::Object, name).unwrap();
+                e.set_json(object, "name", format!("My {name}").into()).unwrap();
+            }
+        }, "Leaner", &[("Leaner", 25), ("Next", 30)], 0),
+        ("copied, the first one deleted", |e| { copy(e, "Leaner", true, false); delete(e, "Leaner") },
+            "Leaner.001", &[("Leaner.001", 25), ("Next", 30)], 0),
+        ("copied, the copy deleted", |e| { copy(e, "Leaner", true, false); delete(e, "Leaner.001") },
+            "Leaner", &[("Leaner", 25), ("Next", 30)], 0),
+        ("copied without parts, the first one deleted",
+            |e| { copy(e, "Leaner", false, false); delete(e, "Leaner") },
+            "Leaner.001", &[("Leaner.001", 25), ("Next", 30)], 0),
+        ("appended, the name was taken", |e| append(e, true), "Leaner.001",
+            &[("Leaner", 40), ("Leaner.001", 25), ("Next", 30)], 0),
+        ("appended without parts", |e| append(e, false), "Leaner.001",
+            &[("Leaner", 40), ("Leaner.001", 25), ("Next", 30)], 0),
+        ("a part on another parent", |e| {
+            let hook = e.create_object("Hook", None).unwrap();
+            let strands = e.find(Kind::Object, "Leaner.Strands").unwrap();
+            e.set_ptr(strands, "parent", Some(hook)).unwrap();
+            copy(e, "Leaner", false, false);
+        }, "Leaner", &[("Leaner", 25), ("Leaner.001", 40), ("Next", 30)], 0),
+        ("one part copied for something else", |e| {
+            let body = e.find(Kind::Object, "Leaner.Body").unwrap();
+            let twin = e.copy_id(body).unwrap();
+            assert_eq!(e.ptr(twin, "parent").unwrap(), e.ptr(body, "parent").unwrap());
+        }, "Leaner", &[("Leaner", 25), ("Next", 30)], 1),
+    ];
+    let mut base = NativeEngine::new().unwrap();
+    bind(&mut base, "Leaner", 40);
+    bind(&mut base, "Next", 30);
+    wear(&mut base, "at first", &[("Leaner", 40), ("Next", 30)], 0);
+    let base = base.exact_save();
+    let check = |(what, edit, changed, actors, others): Case| {
+        let mut engine = NativeEngine::from_bytes(base).unwrap();
+        edit(&mut engine);
+        let mut engine = NativeEngine::from_bytes(engine.exact_save()).unwrap();
+        on(&mut engine, |s| ok(unsafe { ba_actor_update(s, std::ptr::null()) }));
+        let before = engine.checkpoint();
+        let saved = engine.exact_save().to_vec();
+        set_strands(&mut engine, changed, 25);
+        wear(&mut engine, what, actors, others);
+        engine.frame_set(3).unwrap();
+        let mut opened = NativeEngine::from_bytes(engine.exact_save()).unwrap();
+        opened.frame_set(5).unwrap();
+        wear(&mut opened, &format!("{what}, saved"), actors, others);
+        engine.restore(&before).unwrap();
+        assert_eq!(engine.exact_save(), saved, "{what}, undone");
+        set_strands(&mut engine, changed, 25);
+        wear(&mut engine, &format!("{what}, undone and done"), actors, others);
+    };
+    std::thread::scope(|scope| {
+        for case in cases {
+            scope.spawn(move || check(case));
+        }
+    });
+}
