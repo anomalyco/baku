@@ -43,24 +43,36 @@ const FIXED: f32 = 1099511627776.; // 1e-12
 // Sums over touches are whole numbers of 64 bits, so neither the order nor the
 // number of the touches changes them.
 fn gather(i: u32, k: u32, value: f32) {
-    let v = round(value * FIXED);
-    let high = floor(v / WORD);
-    let low = u32(v - high * WORD);
-    let before = atomicAdd(&sums[i][k], low);
-    let more = bitcast<u32>(i32(high)) + u32(before + low < before);
+    // Split the magnitude before negating in two's complement: adding 2^32 to a
+    // small negative f32 would drop its bottom 8 bits and round [-128, -1] to
+    // 2^32 (out of range for u32).
+    let mag = round(abs(value) * FIXED);
+    if !(mag > 0.) { return; }
+    let hi_f = floor(mag / WORD);
+    var lo = u32(mag - hi_f * WORD);
+    var hi = u32(hi_f);
+    if value < 0. {
+        lo = ~lo + 1u;
+        hi = ~hi + u32(lo == 0u);
+    }
+    let before = atomicAdd(&sums[i][k], lo);
+    let more = hi + u32(before + lo < before);
     if more != 0u { atomicAdd(&sums[i][k + 12u], more); }
 }
 fn touched(i: u32, k: u32) -> bool {
     return (atomicLoad(&sums[i][k]) | atomicLoad(&sums[i][k + 12u])) != 0u;
 }
 fn gathered(i: u32, k: u32) -> f32 {
-    let low = atomicLoad(&sums[i][k]);
-    let high = bitcast<i32>(atomicLoad(&sums[i][k + 12u]));
+    let lo = atomicLoad(&sums[i][k]);
+    let hi = atomicLoad(&sums[i][k + 12u]);
     atomicStore(&sums[i][k], 0u);
     atomicStore(&sums[i][k + 12u], 0u);
-    // A small negative sum is nearly a whole word below zero.
-    if high == -1 && low != 0u { return -f32(0u - low) / FIXED; }
-    return (f32(high) * WORD + f32(low)) / FIXED;
+    if (hi & 0x80000000u) != 0u {
+        let nlo = ~lo + 1u;
+        let nhi = ~hi + u32(nlo == 0u);
+        return -(f32(nhi) * WORD + f32(nlo)) / FIXED;
+    }
+    return (f32(hi) * WORD + f32(lo)) / FIXED;
 }
 
 struct Triangle { ids: vec4u, across: vec4u } // w = shell; triangle beyond each edge
