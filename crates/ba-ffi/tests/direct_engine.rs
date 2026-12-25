@@ -5636,7 +5636,7 @@ fn pictures_follow_the_bounce_limits() {
                     c"CPU".as_ptr(),
                     [1u32].as_ptr(),
                     1,
-                    0,
+                    1,
                     png.as_ptr(),
                 )
             },
