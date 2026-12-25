@@ -613,6 +613,24 @@ pub(crate) fn add_constraint(
             serde_json::json!(f64::from(influence)),
         )
         .map_err(shim_err)?;
+    if kind_name == "CHILD_OF" {
+        // From here on the object goes with its target. Blender notes where that stands when
+        // it first evaluates the constraint; there is no later moment for that here.
+        let name = ctx.object_name_str(target);
+        let snapshot = ctx.engine_snapshot_without_overlay(None)?;
+        let entity = ctx.engine.object_entity_id(&name).and_then(|id| snapshot.entity(id));
+        let world = entity.map_or_else(
+            || ctx.world_matrix(target),
+            |entity| crate::garment::affine(entity.transform),
+        );
+        let inverse = world.inverse();
+        if !inverse.is_finite() {
+            return Err(invalid(&format!("'{name}' is flat and cannot carry an object")));
+        }
+        ctx.engine
+            .child_of_set_inverse(constraint, inverse.to_cols_array())
+            .map_err(shim_err)?;
+    }
     ctx.mark_edited();
     Ok(())
 }

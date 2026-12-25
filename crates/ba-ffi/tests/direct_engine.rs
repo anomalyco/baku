@@ -5061,3 +5061,54 @@ fn direct_engine_garment_pins_follow_shape_keys_of_a_mirrored_mesh() {
     let stats = garment_stats(&mut engine, &mut overlay);
     assert!(stats.warp[1] < 0.1 && stats.warp[0] > -0.2, "{stats:?}");
 }
+
+/// `ChildOf` leaves an object where it is and carries it along from then on.
+#[test]
+fn direct_engine_child_of_follows_its_target() {
+    let build = |scene: u64| {
+        let mut ids = [0; 2];
+        for (id, name) in ids.iter_mut().zip([c"Hand", c"Cup"]) {
+            ok(
+                unsafe { ba_scene_primitive(scene, name.as_ptr(), 0, 1.0, 1.0, 1.0, 0, id) },
+                "box",
+            );
+        }
+        let [hand, cup] = ids;
+        for (id, channel, frame, [x, y, z]) in [
+            (cup, 0, 0, [3.0, 0.0, 1.0]),
+            (hand, 3, 0, [1.0, 0.0, 0.0]),
+            (hand, 3, 10, [1.0, 5.0, 0.0]),
+            (hand, 4, 0, [0.0, 0.0, 0.0]),
+            (hand, 4, 10, [0.0, 0.0, std::f32::consts::FRAC_PI_2]),
+        ] {
+            ok(ba_scene_pose(scene, id, channel, frame, x, y, z), "pose");
+        }
+        ok(ba_scene_frame(scene, 0), "frame");
+        ok(ba_object_add_constraint(scene, cup, 2, hand, 1.0, 0, 2), "constraint");
+        cup
+    };
+    // Two to the side of the hand at first, and still when the hand has turned.
+    let places = [(0, [3.0, 0.0, 1.0]), (10, [1.0, 7.0, 1.0])];
+
+    let mut standalone = 0;
+    ok(unsafe { ba_scene_new(&mut standalone) }, "scene_new");
+    let cup = build(standalone);
+    for (frame, place) in places {
+        ok(ba_scene_frame(standalone, frame), "frame");
+        let half = [0.5; 3];
+        let [min, max] = [-1.0, 1.0].map(|side| std::array::from_fn(|i| place[i] + side * half[i]));
+        assert_bounds(object_bounds(standalone, cup, true), min, max);
+    }
+    unsafe { ba_scene_free(standalone) };
+
+    let mut engine = NativeEngine::new().unwrap();
+    on_scene(&mut engine, &mut EngineOverlay::default(), build);
+    let mut opened = NativeEngine::from_bytes(engine.exact_save()).unwrap();
+    for engine in [&mut engine, &mut opened] {
+        for (frame, place) in places {
+            let snapshot = export_scene_snapshot(engine, &mut EngineOverlay::default(), frame);
+            let t = snapshot_entity_named(&snapshot, "Cup").unwrap().transform;
+            assert_vec3([t[3], t[7], t[11]], place);
+        }
+    }
+}

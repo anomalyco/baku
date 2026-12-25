@@ -89,6 +89,8 @@ pub(super) struct ConstraintSpec {
     pub influence: f32,
     pub track_axis: u32,
     pub up_axis: u32,
+    /// What undoes the place of the target when the object was put on it.
+    pub inverse: Mat4,
 }
 
 #[derive(Clone, Default)]
@@ -512,7 +514,7 @@ impl Timeline {
                             cur_pos.lerp(t_pos, inf),
                         ),
                         BA_CONSTRAINT_CHILD_OF => {
-                            let combined = t_mat * cur_mat;
+                            let combined = t_mat * c.inverse * cur_mat;
                             let (cs, cr, cp) = combined.to_scale_rotation_translation();
                             Mat4::from_scale_rotation_translation(
                                 cur_scale.lerp(cs, inf),
@@ -1165,6 +1167,16 @@ pub extern "C" fn ba_object_add_constraint(
         {
             return Err(invalid("invalid constraint parameters"));
         }
+        let mut inverse = Mat4::IDENTITY;
+        if kind == BA_CONSTRAINT_CHILD_OF {
+            let now = d.film.geometry(&d.scene, d.film.frame)?;
+            let target = &now.meshes[target_id as usize];
+            inverse = scene::mat4_from_transform(&target.transform).map_err(engine)?.inverse();
+            if !inverse.is_finite() {
+                let name = &target.name;
+                return Err(invalid(&format!("'{name}' is flat and cannot carry an object")));
+            }
+        }
         d.film
             .constraints
             .entry(id)
@@ -1175,6 +1187,7 @@ pub extern "C" fn ba_object_add_constraint(
                 influence,
                 track_axis,
                 up_axis,
+                inverse,
             });
         Ok(())
     })

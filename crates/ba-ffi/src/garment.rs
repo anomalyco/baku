@@ -1096,7 +1096,7 @@ fn remove_attribute(eng: &mut NativeEngine, mesh: Handle, name: &str) -> Result<
     Ok(())
 }
 
-fn affine(a: ba_scene_graph::Affine) -> Mat4 {
+pub(super) fn affine(a: ba_scene_graph::Affine) -> Mat4 {
     Mat4::from_cols_array(&[
         a[0], a[4], a[8], 0., a[1], a[5], a[9], 0., a[2], a[6], a[10], 0., a[3], a[7], a[11], 1.,
     ])

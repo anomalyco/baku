@@ -1511,6 +1511,24 @@ impl NativeEngine {
         self.handle(key)
     }
 
+    /// Fix where the owner of a Child Of constraint stands to its target: `inverse` is the
+    /// inverse of the target's matrix, columns first. The constraint no longer asks for it.
+    pub fn child_of_set_inverse(&mut self, constraint: Handle, inverse: [f32; 16]) -> Result<()> {
+        const CHILDOF_SET_INVERSE: i64 = 1 << 9;
+        let value = self.value(constraint)?;
+        let data = value
+            .follow("data")
+            .filter(|data| value.ty() == "bConstraint" && data.ty() == "bChildOfConstraint")
+            .ok_or_else(|| ShimError::invalid("expected a Child Of constraint"))?;
+        let flag = data.int("flag") & !CHILDOF_SET_INVERSE;
+        let key = Key::data(constraint.key.owner, data.old());
+        self.writable(constraint)?;
+        self.edit(move |e| {
+            e.floats(key, "invmat", &inverse)?;
+            e.int(key, "flag", flag)
+        })
+    }
+
     /// Unlink and delete a constraint and its typed data block.
     pub fn remove_constraint(&mut self, owner_handle: Handle, constraint: Handle) -> Result<()> {
         let owner_ty = self.value(owner_handle)?.ty();

@@ -959,6 +959,7 @@ enum {
 enum {
   BA_CONSTRAINT_TRACK_TO = 0,
   BA_CONSTRAINT_COPY_TRANSFORMS = 1,
+  /* The object stays where it is and goes with the target from the current frame on. */
   BA_CONSTRAINT_CHILD_OF = 2
 };
 
