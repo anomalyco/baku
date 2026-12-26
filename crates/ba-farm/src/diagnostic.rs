@@ -1,125 +1,26 @@
-//! Sanitized, structured diagnostics for a failed local render child.
+//! Structured diagnostics for a failed local render child.
 //!
-//! The local launcher owns the raw child status and stderr tail. Only this
-//! closed vocabulary may cross the worker/home trust boundary, so a remote
-//! worker can never inject arbitrary text, secrets or host paths into broker
-//! status, receipts or CLI errors.
+//! Preserves the child's termination status and full, unredacted, untruncated
+//! multi-line stderr (including paths, error messages and stack traces).
 
 use crate::wire::Reason;
 use std::fmt::Write as _;
 
-/// Maximum retained stderr lines in one diagnostic.
-pub const MAX_STDERR_LINES: usize = 4;
-/// Maximum retained tokens in one stderr line.
-pub const MAX_STDERR_TOKENS_PER_LINE: usize = 16;
-/// Maximum raw bytes inspected from the end of a stderr tail.
-const MAX_STDERR_INPUT_BYTES: usize = 4 * 1024;
-
-// One-based, append-only wire dictionary. Unknown words cannot carry
-// arbitrary worker text, even if a peer fabricates a diagnostic packet.
-const WORDS: &[&str] = &[
-    "CUDA",
-    "OptiX",
-    "HIP",
-    "oneAPI",
-    "Metal",
-    "Cycles",
-    "Blender",
-    "GPU",
-    "error",
-    "warning",
-    "fatal",
-    "failed",
-    "failure",
-    "out",
-    "of",
-    "memory",
-    "out of memory",
-    "device",
-    "lost",
-    "driver",
-    "kernel",
-    "shader",
-    "texture",
-    "timeout",
-    "aborted",
-    "assertion",
-    "exception",
-    "traceback",
-    "invalid",
-    "denied",
-    "permission",
-    "access",
-    "unable",
-    "cannot",
-    "not",
-    "found",
-    "missing",
-    "file",
-    "scene",
-    "render",
-    "frame",
-    "sample",
-    "compile",
-    "load",
-    "open",
-    "save",
-    "read",
-    "write",
-    "crash",
-    "signal",
-    "terminated",
-    "exited",
-    "segmentation fault",
-    "illegal",
-    "launch",
-    "no",
-    "available",
-    "unsupported",
-    "initialization",
-    "backend",
-    "[path]",
-    "[redacted]",
-];
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RenderStderrToken(u8);
-impl RenderStderrToken {
-    pub fn code(self) -> u8 {
-        self.0
-    }
-    pub fn from_code(code: u8) -> Option<Self> {
-        (code != 0 && usize::from(code) <= WORDS.len()).then_some(Self(code))
-    }
-    fn label(self) -> &'static str {
-        WORDS[usize::from(self.0) - 1]
-    }
-    fn parse(word: &str) -> Self {
-        if word.contains(['/', '\\']) {
-            return Self(61);
-        }
-        WORDS
-            .iter()
-            .position(|entry| entry.eq_ignore_ascii_case(word))
-            .map_or(Self(62), |i| Self((i + 1) as u8))
-    }
-}
-
-/// Structured termination status plus bounded, strictly redacted stderr tail.
+/// Structured termination status plus full, unredacted stderr output.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct RenderChildDiagnostic {
     exit_code: Option<u32>,
     signal: Option<u8>,
-    stderr_lines: Vec<Vec<RenderStderrToken>>,
+    stderr: String,
 }
 
 impl RenderChildDiagnostic {
-    /// Build a sanitized diagnostic from a local child status and raw tail.
+    /// Build a diagnostic from a local child status and raw stderr bytes.
     ///
-    /// Only the last few lines and a closed token vocabulary are retained.
-    /// Paths, network locations, credentials and unknown words never survive
-    /// as text; invalid and control bytes are discarded. A valid signal takes
-    /// precedence over an exit code, and negative/oversized statuses collapse
-    /// to an abnormal termination.
+    /// Preserves the complete UTF-8 stderr text verbatim (including newlines,
+    /// tabs, indentation, paths, URLs and stack traces). Only non-whitespace
+    /// control characters (such as NUL or terminal escape bytes) are stripped.
+    /// A valid signal takes precedence over an exit code.
     pub fn new(exit_code: Option<i32>, signal: Option<i32>, stderr_tail: impl AsRef<[u8]>) -> Self {
         let signal = signal
             .and_then(|value| u8::try_from(value).ok())
@@ -129,35 +30,36 @@ impl RenderChildDiagnostic {
         } else {
             exit_code.map(|code| code as u32)
         };
-        let stderr_lines = sanitize_stderr_tail(stderr_tail.as_ref());
+        let stderr = normalize_stderr(stderr_tail.as_ref());
         Self {
             exit_code,
             signal,
-            stderr_lines,
+            stderr,
         }
     }
 
-    /// True when no termination detail or stderr token was captured.
+    /// True when no termination detail or stderr text was captured.
     pub fn is_empty(&self) -> bool {
-        self.exit_code.is_none() && self.signal.is_none() && self.stderr_lines.is_empty()
+        self.exit_code.is_none() && self.signal.is_none() && self.stderr.is_empty()
     }
 
-    /// Bounded process exit code, when the child exited normally.
+    /// Process exit code, when the child exited normally.
     pub fn exit_code(&self) -> Option<u32> {
         self.exit_code
     }
 
-    /// Bounded terminating signal number, when available.
+    /// Terminating signal number, when available.
     pub fn signal(&self) -> Option<u8> {
         self.signal
     }
 
-    /// Bounded sanitized stderr lines.
-    pub fn stderr_lines(&self) -> &[Vec<RenderStderrToken>] {
-        &self.stderr_lines
+    /// Full captured stderr text.
+    pub fn stderr(&self) -> &str {
+        &self.stderr
     }
 
-    /// Safe deterministic one-line summary for ineligibility.detail and logs.
+    /// Full diagnostic summary (including multi-line stderr and stack traces)
+    /// for `ineligibility.detail` and logs.
     pub fn detail(&self) -> String {
         let mut out = String::new();
         match (self.exit_code, self.signal) {
@@ -178,40 +80,34 @@ impl RenderChildDiagnostic {
             }
             (None, None) => out.push_str("render child status unavailable"),
         }
-        if !self.stderr_lines.is_empty() {
-            out.push_str("; stderr tail: ");
-            for (line_index, line) in self.stderr_lines.iter().enumerate() {
-                if line_index > 0 {
-                    out.push_str(" | ");
-                }
-                for (token_index, token) in line.iter().enumerate() {
-                    if token_index > 0 {
-                        out.push(' ');
-                    }
-                    out.push_str(token.label());
-                }
+        if !self.stderr.is_empty() {
+            if self.stderr.contains('\n') {
+                out.push_str("; stderr tail:\n");
+            } else {
+                out.push_str("; stderr tail: ");
             }
+            out.push_str(&self.stderr);
         }
         out
     }
 
     pub(crate) fn is_valid(&self) -> bool {
-        valid_parts(self.exit_code, self.signal, &self.stderr_lines)
+        valid_parts(self.exit_code, self.signal)
     }
 
-    pub(crate) fn parts(&self) -> (Option<u32>, Option<u8>, &[Vec<RenderStderrToken>]) {
-        (self.exit_code, self.signal, &self.stderr_lines)
+    pub(crate) fn parts(&self) -> (Option<u32>, Option<u8>, &str) {
+        (self.exit_code, self.signal, &self.stderr)
     }
 
     pub(crate) fn from_wire(
         exit_code: Option<u32>,
         signal: Option<u8>,
-        stderr_lines: Vec<Vec<RenderStderrToken>>,
+        stderr: String,
     ) -> Option<Self> {
-        valid_parts(exit_code, signal, &stderr_lines).then_some(Self {
+        valid_parts(exit_code, signal).then_some(Self {
             exit_code,
             signal,
-            stderr_lines,
+            stderr,
         })
     }
 }
@@ -222,11 +118,7 @@ impl std::fmt::Display for RenderChildDiagnostic {
     }
 }
 
-fn valid_parts(
-    exit_code: Option<u32>,
-    signal: Option<u8>,
-    stderr_lines: &[Vec<RenderStderrToken>],
-) -> bool {
+fn valid_parts(exit_code: Option<u32>, signal: Option<u8>) -> bool {
     if exit_code.is_some() && signal.is_some() {
         return false;
     }
@@ -235,12 +127,7 @@ fn valid_parts(
     {
         return false;
     }
-    if stderr_lines.len() > MAX_STDERR_LINES {
-        return false;
-    }
-    stderr_lines
-        .iter()
-        .all(|line| !line.is_empty() && line.len() <= MAX_STDERR_TOKENS_PER_LINE)
+    true
 }
 
 fn exit_label(code: u32) -> &'static str {
@@ -275,36 +162,16 @@ fn signal_name(_signal: u8) -> Option<&'static str> {
     None
 }
 
-fn sanitize_stderr_tail(raw: &[u8]) -> Vec<Vec<RenderStderrToken>> {
-    let bytes = &raw[raw.len().saturating_sub(MAX_STDERR_INPUT_BYTES)..];
-    let text = String::from_utf8_lossy(bytes);
-    let mut lines = text
-        .lines()
-        .rev()
-        .filter(|l| !l.trim().is_empty())
-        .take(MAX_STDERR_LINES)
-        .map(|line| {
-            let mut tokens = Vec::new();
-            for word in line
-                .split_whitespace()
-                .flat_map(|s| s.split('_'))
-                .filter(|s| !s.is_empty())
-            {
-                let token =
-                    RenderStderrToken::parse(word.trim_matches(|c: char| ":,;()[]".contains(c)));
-                if token.0 != 62 || tokens.last() != Some(&token) {
-                    tokens.push(token);
-                }
-                if tokens.len() == MAX_STDERR_TOKENS_PER_LINE {
-                    break;
-                }
-            }
-            tokens
-        })
-        .filter(|v| !v.is_empty())
-        .collect::<Vec<_>>();
-    lines.reverse();
-    lines
+fn normalize_stderr(raw: &[u8]) -> String {
+    let text = String::from_utf8_lossy(raw);
+    let cleaned: String = text
+        .chars()
+        .filter(|&c| c == '\n' || c == '\t' || !c.is_control())
+        .collect();
+    cleaned
+        .trim_start_matches('\n')
+        .trim_end_matches(['\n', ' ', '\t'])
+        .to_owned()
 }
 
 #[cfg(test)]
@@ -312,71 +179,51 @@ mod tests {
     use super::*;
 
     #[test]
-    fn diagnostic_keeps_signal_and_sanitizes_tail() {
-        let raw = b"CUDA error: out of memory at /asset/hidden/film/private.blend opaque-value\nunrecognized-content\nOPTIX_ERROR_LAUNCH_FAILED\nunknownword opaque-shh";
-        let diagnostic = RenderChildDiagnostic::new(None, Some(11), raw);
+    fn diagnostic_preserves_full_multiline_stderr_paths_and_backtrace() {
+        let raw = concat!(
+            "ba-daemon: Cycles failed to render the requested frame\n",
+            "\n",
+            "Caused by:\n",
+            "    0: farm render failed: CUDA error: out of memory at /in/scene.blend (OPTIX_ERROR_LAUNCH_FAILED)\n",
+            "    1: Permission denied (os error 13) opening /jobs/tmp/ba-cycles-worker-42/arena.bin\n",
+            "\n",
+            "Stack backtrace:\n",
+            "   0: ba_daemon::farm::child::serve\n",
+            "             at crates/ba-daemon/src/farm/child.rs:585:10\n",
+            "   1: std::rt::lang_start_internal\n",
+        );
+        let diagnostic = RenderChildDiagnostic::new(None, Some(11), raw.as_bytes());
         assert_eq!(diagnostic.signal(), Some(11));
         assert_eq!(diagnostic.exit_code(), None);
         assert!(!diagnostic.is_empty());
+        assert_eq!(diagnostic.stderr(), raw.trim_end_matches('\n'));
         let detail = diagnostic.detail();
         assert!(detail.contains("signal 11"), "{detail}");
-        assert!(detail.contains("CUDA error out of memory"), "{detail}");
-        assert!(detail.contains("OptiX error launch failed"), "{detail}");
-        for forbidden in [
-            "hidden",
-            "private.blend",
-            "opaque-value",
-            "unrecognized-content",
-            "unknownword",
-            "shh",
-            "/asset/",
-        ] {
-            assert!(!detail.contains(forbidden), "leaked {forbidden}: {detail}");
-        }
-        // The closed vocabulary keeps scratch details out of the wire body.
-        let encoded: Vec<u8> = diagnostic
-            .stderr_lines()
-            .iter()
-            .flatten()
-            .map(|token| token.code())
-            .collect();
-        assert!(
-            encoded
-                .iter()
-                .all(|&code| RenderStderrToken::from_code(code).is_some())
-        );
+        assert!(detail.contains(raw.trim_end_matches('\n')), "{detail}");
+        assert!(!detail.contains("[redacted]"), "{detail}");
+        assert!(!detail.contains("[path]"), "{detail}");
     }
 
     #[test]
-    fn diagnostic_is_bounded_by_lines_tokens_and_input() {
-        let mut raw = Vec::new();
-        for index in 0..20 {
-            raw.extend_from_slice(
-                format!("line {index} cuda error {}\n", "x".repeat(200)).as_bytes(),
-            );
+    fn diagnostic_does_not_truncate_large_stderr() {
+        let mut raw = String::new();
+        for index in 0..200 {
+            raw.push_str(&format!("line {index}: cuda error {}\n", "x".repeat(200)));
         }
-        let diagnostic = RenderChildDiagnostic::new(Some(1), None, raw);
-        assert_eq!(diagnostic.exit_code(), Some(1));
-        assert_eq!(diagnostic.stderr_lines().len(), MAX_STDERR_LINES);
-        assert!(
-            diagnostic
-                .stderr_lines()
-                .iter()
-                .all(|line| !line.is_empty() && line.len() <= MAX_STDERR_TOKENS_PER_LINE)
-        );
-        assert!(
-            diagnostic.detail().len() <= 1024,
-            "{}",
-            diagnostic.detail().len()
-        );
+        let diagnostic = RenderChildDiagnostic::new(Some(89), None, raw.as_bytes());
+        assert_eq!(diagnostic.exit_code(), Some(89));
+        assert_eq!(diagnostic.stderr(), raw.trim_end_matches('\n'));
+        assert!(diagnostic.detail().contains("line 0: cuda error"));
+        assert!(diagnostic.detail().contains("line 199: cuda error"));
 
         let long = "a".repeat(100_000);
         let another = RenderChildDiagnostic::new(None, Some(128), long.as_bytes());
         assert_eq!(another.signal(), None);
         assert!(!another.is_empty());
+        assert_eq!(another.stderr().len(), 100_000);
         assert_eq!(
             another.detail(),
-            "render child status unavailable; stderr tail: [redacted]"
+            format!("render child status unavailable; stderr tail: {long}")
         );
     }
 
@@ -402,26 +249,12 @@ mod tests {
             "render child killed by signal 11 (SIGSEGV)"
         );
 
-        assert!(RenderChildDiagnostic::from_wire(None, Some(11), vec![]).is_some());
-        assert!(RenderChildDiagnostic::from_wire(Some(1), Some(11), vec![]).is_none());
-        assert!(RenderChildDiagnostic::from_wire(None, Some(0), vec![]).is_none());
-        assert!(RenderChildDiagnostic::from_wire(None, Some(128), vec![]).is_none());
-        assert!(RenderChildDiagnostic::from_wire(Some(1), None, vec![vec![]]).is_none());
+        assert!(RenderChildDiagnostic::from_wire(None, Some(11), String::new()).is_some());
+        assert!(RenderChildDiagnostic::from_wire(Some(1), Some(11), String::new()).is_none());
+        assert!(RenderChildDiagnostic::from_wire(None, Some(0), String::new()).is_none());
+        assert!(RenderChildDiagnostic::from_wire(None, Some(128), String::new()).is_none());
         assert!(
-            RenderChildDiagnostic::from_wire(
-                Some(1),
-                None,
-                vec![vec![RenderStderrToken(9); MAX_STDERR_TOKENS_PER_LINE + 1]]
-            )
-            .is_none()
-        );
-        assert!(
-            RenderChildDiagnostic::from_wire(
-                Some(1),
-                None,
-                vec![vec![RenderStderrToken(9)]; MAX_STDERR_LINES + 1]
-            )
-            .is_none()
+            RenderChildDiagnostic::from_wire(Some(89), None, "full\n\ttrace".into()).is_some()
         );
     }
 }

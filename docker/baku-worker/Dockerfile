@@ -67,9 +67,8 @@ VERIFY
 
 FROM debian:trixie-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        bubblewrap ca-certificates fonts-dejavu-core libatomic1 libdrm2 libegl1 \
+        ca-certificates fonts-dejavu-core libatomic1 libdrm2 libegl1 \
         libfontconfig1 libglvnd0 libgomp1 libstdc++6 libvulkan1 libxext6 zlib1g \
-    && chmod 0755 /usr/bin/bwrap \
     && rm -rf /var/lib/apt/lists/*
 # Split /opt/baku into parallel layers so cloud hosts pull concurrently and cache the Cycles worker/kernels across Rust/Blood-only updates.
 COPY --from=verify /opt/baku/lib/cycles /opt/baku/lib/cycles
@@ -111,7 +110,6 @@ USER 10001:10001
 WORKDIR /home/baku
 RUN <<'CHECK'
 set -eu
-test -x /usr/bin/bwrap
 test -s /opt/baku/lib/libba_ffi.so
 test -s /opt/baku/bindings/blood/baku.blood
 test -x /opt/baku/lib/cycles/ba-cycles-worker

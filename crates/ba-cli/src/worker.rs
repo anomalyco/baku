@@ -509,74 +509,15 @@ struct Admin {
     root: Option<PathBuf>,
 }
 
-/// Continuously drain the pipe, retaining only bounded, redacted lines: the
-/// final line plus up to the last two `render child exited`/`killed` root-cause
-/// lines so later shutdown lines never swallow the failure status. Never keep
-/// a sliding byte tail: it could start halfway through a bearer credential.
-fn worker_diagnostic(stderr: impl Read) -> String {
-    const LIMIT: usize = 512;
-    const MAX_CHILD_LINES: usize = 2;
-    let mut last = String::new();
-    let mut child_failures: std::collections::VecDeque<String> =
-        std::collections::VecDeque::with_capacity(MAX_CHILD_LINES);
-    let mut line = Vec::with_capacity(LIMIT);
-    let mut overflow = false;
-    for byte in std::io::BufReader::new(stderr)
-        .bytes()
-        .map_while(Result::ok)
-        .chain(std::iter::once(b'\n'))
-    {
-        if byte != b'\n' {
-            if line.len() < LIMIT {
-                line.push(byte);
-            } else {
-                overflow = true;
-            }
-            continue;
-        }
-        if !overflow && let Ok(text) = std::str::from_utf8(&line) {
-            let text = text.trim();
-            if !text.is_empty() && !text.chars().any(char::is_control) {
-                let lower = text.to_ascii_lowercase();
-                let sensitive = [
-                    "bkt1_",
-                    "token",
-                    "bearer",
-                    "authorization",
-                    "password",
-                    "api_key",
-                    "secret",
-                ]
-                .iter()
-                .filter_map(|marker| lower.find(marker))
-                .min();
-                let redacted = match sensitive {
-                    Some(at) => format!("{}[redacted]", &text[..at]),
-                    None => text.to_owned(),
-                };
-                if (redacted.contains("render child exited")
-                    || redacted.contains("render child killed"))
-                    && child_failures.back() != Some(&redacted)
-                {
-                    if child_failures.len() == MAX_CHILD_LINES {
-                        child_failures.pop_front();
-                    }
-                    child_failures.push_back(redacted.clone());
-                }
-                last = redacted;
-            }
-        }
-        line.clear();
-        overflow = false;
-    }
-    let mut out: Vec<String> = child_failures
-        .into_iter()
-        .filter(|entry| entry != &last)
-        .collect();
-    if !last.is_empty() {
-        out.push(last);
-    }
-    out.join(" | ")
+/// Continuously drain the worker's stderr pipe and return the full, unredacted,
+/// untruncated multi-line output (including paths, errors and stack traces).
+fn worker_diagnostic(mut stderr: impl Read) -> String {
+    let mut buf = Vec::new();
+    let _ = stderr.read_to_end(&mut buf);
+    let text = String::from_utf8_lossy(&buf);
+    text.trim_start_matches('\n')
+        .trim_end_matches(['\n', '\r', ' ', '\t'])
+        .to_owned()
 }
 
 impl Admin {
@@ -623,6 +564,9 @@ impl Admin {
             if key.starts_with("BAKU_") && key.ends_with("_API_KEY") {
                 command.env_remove(name);
             }
+        }
+        if std::env::var_os("RUST_BACKTRACE").is_none() {
+            command.env("RUST_BACKTRACE", "1");
         }
         if let Some(root) = &self.root {
             command.env("BAKU_RUNTIME_DIR", root);
@@ -675,6 +619,10 @@ impl Admin {
                 cmd.env(name, value);
             }
         }
+        cmd.env(
+            "RUST_BACKTRACE",
+            std::env::var_os("RUST_BACKTRACE").unwrap_or_else(|| "1".into()),
+        );
         if let Some(root) = &self.root {
             cmd.env("BAKU_RUNTIME_DIR", root);
         }
@@ -1025,13 +973,14 @@ mod tests {
                 )
             })
             .collect();
-        assert_eq!(
-            env,
-            [(
-                "BAKU_RUNTIME_DIR".to_string(),
-                Some("/rt/worker".to_string())
-            )]
-        );
+        let mut expected = vec![(
+            "BAKU_RUNTIME_DIR".to_string(),
+            Some("/rt/worker".to_string()),
+        )];
+        if std::env::var_os("RUST_BACKTRACE").is_none() {
+            expected.push(("RUST_BACKTRACE".to_string(), Some("1".to_string())));
+        }
+        assert_eq!(env, expected);
         let inherited = Admin {
             program: PathBuf::from("ba-daemon"),
             root: None,
@@ -1040,7 +989,7 @@ mod tests {
             inherited
                 .command(&["id"])
                 .get_envs()
-                .all(|(_, value)| value.is_none())
+                .all(|(name, value)| value.is_none() || name == "RUST_BACKTRACE")
         );
     }
 
@@ -1102,48 +1051,34 @@ mod tests {
     }
 
     #[test]
-    fn bounded_worker_errors_never_return_a_ticket_or_token() {
+    fn worker_diagnostic_preserves_full_multiline_stderr_and_backtrace() {
+        let long_line = "x".repeat(10_000);
         let log = format!(
-            "noise\nGPU probe failed: bkt1_0123456789abcdef\n{}\n",
-            "bkt1_ab".repeat(10_000)
+            concat!(
+                "ba-daemon: render child exited with status 89 (cycles_render_failed); stderr tail:\n",
+                "    0: CUDA error at /in/scene.blend: unexpected token in shader\n",
+                "Stack backtrace:\n",
+                "   0: ba_daemon::farm::child::serve\n",
+                "             at crates/ba-daemon/src/farm/child.rs:585:10\n",
+                "{}\n",
+                "ba-daemon: shutting down worker\n",
+            ),
+            long_line
         );
-        assert_eq!(
-            worker_diagnostic(log.as_bytes()),
-            "GPU probe failed: [redacted]"
-        );
-        for marker in ["BAKU_JOIN_TOKEN=", "token: ", "Bearer ", "bkt1_"] {
-            let log = format!("home unreachable: {marker}private");
-            let msg = worker_diagnostic(log.as_bytes());
-            assert!(msg.contains("home unreachable") && !msg.contains("private"));
-        }
-        let with_child_exit = concat!(
-            "noise\n",
-            "ba-daemon: render child exited with status 89 (cycles_render_failed); stderr tail: CUDA error bkt1_secret\n",
-            "ba-daemon: shutting down worker\n",
-            "ba-daemon: GPU probe failed\n",
-        );
-        let msg = worker_diagnostic(with_child_exit.as_bytes());
-        assert_eq!(
-            msg,
-            "ba-daemon: render child exited with status 89 (cycles_render_failed); stderr tail: CUDA error [redacted] | ba-daemon: GPU probe failed"
-        );
-        // If the render child exit line is already the final line, do not duplicate it.
-        let only_exit = "ba-daemon: render child exited with status 89 (cycles_render_failed)\n";
-        assert_eq!(
-            worker_diagnostic(only_exit.as_bytes()),
-            "ba-daemon: render child exited with status 89 (cycles_render_failed)"
-        );
+        let msg = worker_diagnostic(log.as_bytes());
+        assert_eq!(msg, log.trim_end_matches('\n'));
+        assert!(!msg.contains("[redacted]"));
     }
 
     #[cfg(unix)]
     #[test]
-    fn disposable_failure_drains_stderr_and_surfaces_only_a_redacted_line() {
+    fn disposable_failure_drains_and_surfaces_full_stderr() {
         let (dir, program) = fake_daemon(
             "failed",
-            r#"IFS= read -r ticket
+            r#"IFS= read -r _ticket
 i=0
-while [ "$i" -lt 4096 ]; do echo "noise: $ticket" >&2; i=$((i + 1)); done
-echo "GPU probe failed: $ticket" >&2
+while [ "$i" -lt 4096 ]; do echo "line-$i: /in/scene.blend detail" >&2; i=$((i + 1)); done
+echo "GPU probe failed: CUDA_ERROR_OUT_OF_MEMORY" >&2
 exit 1"#,
         );
         let error = Admin {
@@ -1152,8 +1087,13 @@ exit 1"#,
         }
         .foreground("bkt1_deadbeef".into())
         .unwrap_err();
-        assert!(error.message.contains("GPU probe failed"));
-        assert!(!error.message.contains("bkt1_") && !error.message.contains("deadbeef"));
+        assert!(error.message.contains("line-0: /in/scene.blend detail"));
+        assert!(error.message.contains("line-4095: /in/scene.blend detail"));
+        assert!(
+            error
+                .message
+                .contains("GPU probe failed: CUDA_ERROR_OUT_OF_MEMORY")
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

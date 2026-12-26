@@ -218,6 +218,14 @@ impl Index {
                 .take(crate::wire::MAX_UNITS)
                 .count();
         }
+        for track in &sim.actor_tracks {
+            tails += track
+                .frames
+                .values()
+                .filter(|s| s.is_some())
+                .take(crate::wire::MAX_UNITS)
+                .count();
+        }
         ensure!(
             tails <= crate::manifest::MAX_TAILS,
             "sim projection exceeds descriptor capacity"
@@ -258,6 +266,14 @@ impl Index {
             for (&frame, sample) in &track.frames {
                 let size = peaks.entry(frame).or_default();
                 if let Some(span) = &sample.data {
+                    *size = size.saturating_add(span.len() as u64);
+                }
+            }
+        }
+        for track in &sim.actor_tracks {
+            for (&frame, span) in &track.frames {
+                let size = peaks.entry(frame).or_default();
+                if let Some(span) = span {
                     *size = size.saturating_add(span.len() as u64);
                 }
             }
@@ -322,6 +338,15 @@ impl Index {
                     .get(&unit.frame)
                     .context("missing liquid01 frame")?;
                 base_tails += usize::from(s.data.is_some());
+            }
+        }
+        for track in &sim.actor_tracks {
+            for unit in units {
+                let s = track
+                    .frames
+                    .get(&unit.frame)
+                    .context("missing actor frame")?;
+                base_tails += usize::from(s.is_some());
             }
         }
 
@@ -531,6 +556,22 @@ impl Index {
             });
         }
 
+        let mut actor_tracks = Vec::with_capacity(sim.actor_tracks.len());
+        for original in &sim.actor_tracks {
+            let mut frames = BTreeMap::new();
+            for unit in units {
+                let span = original
+                    .frames
+                    .get(&unit.frame)
+                    .context("missing actor frame")?;
+                frames.insert(unit.frame, span.as_ref().map(|s| remap(s, &mut view)));
+            }
+            actor_tracks.push(sim_bundle::ActorTrack {
+                entity: original.entity.clone(),
+                frames,
+            });
+        }
+
         view.sample_bytes = (view.len - shared_bytes) as u64;
         let footer = sim_bundle::SimIndex {
             blend: sim.blend,
@@ -538,6 +579,7 @@ impl Index {
             snow_chunks,
             snow_tracks,
             liquid01_tracks,
+            actor_tracks,
         }
         .encode_trailer()
         .map_err(anyhow::Error::msg)?;
@@ -1033,6 +1075,7 @@ mod tests {
                 pool_material: "Liquid.0.Pool".into(),
                 frames: liq_frames,
             }],
+            actor_tracks: vec![],
         };
         data.extend(sim.encode_trailer().map_err(anyhow::Error::msg)?);
         let recipe = Recipe {
@@ -1149,6 +1192,7 @@ mod tests {
                 frames,
             }],
             liquid01_tracks: vec![],
+            actor_tracks: vec![],
         };
         data.extend(sim.encode_trailer().map_err(anyhow::Error::msg)?);
         let recipe = Recipe {
@@ -1183,6 +1227,74 @@ mod tests {
             .validate_extents(payload_end, true)
             .map_err(anyhow::Error::msg)?;
         assert_eq!(parsed.snow_chunks.len(), count);
+        Ok(())
+    }
+
+    #[test]
+    fn projects_actor_tracks_for_leased_frames_only() -> Result<()> {
+        let mut data = b"BLENDER-ACTOR".to_vec();
+        let blend = data.len();
+        let f2 = b"eval-frame-2".to_vec();
+        let f3 = b"eval-frame-3".to_vec();
+        let s2 = data.len()..data.len() + f2.len();
+        data.extend_from_slice(&f2);
+        let s3 = data.len()..data.len() + f3.len();
+        data.extend_from_slice(&f3);
+        let mut frames = BTreeMap::new();
+        frames.insert(1, None);
+        frames.insert(2, Some(s2.clone()));
+        frames.insert(3, Some(s3));
+        frames.insert(4, Some(s2));
+        let sim = sim_bundle::SimIndex {
+            blend,
+            fluid_tracks: vec![],
+            snow_chunks: vec![],
+            snow_tracks: vec![],
+            liquid01_tracks: vec![],
+            actor_tracks: vec![sim_bundle::ActorTrack {
+                entity: "Hero".into(),
+                frames,
+            }],
+        };
+        data.extend(sim.encode_trailer().map_err(anyhow::Error::msg)?);
+        let recipe = Recipe {
+            device: Device::Cpu,
+            product: Product::Sequence,
+            width: 64,
+            height: 64,
+            samples: 1,
+            percentage: 100,
+        };
+        let index = Index::parse(&data)?.unwrap();
+        let manifest = Manifest::from_bytes(&data, recipe)?;
+        let descriptor = manifest.encode()?;
+        let source = Bundle {
+            scene: Arc::new(data),
+            manifest,
+            digest: crate::sha256(&descriptor),
+            descriptor,
+            view: None,
+        };
+        let projected = index.project(&source, &[unit(1), unit(2), unit(4)])?;
+        let view = projected.view.as_ref().unwrap();
+        let mut wire = Vec::new();
+        for i in 0..projected.manifest.chunks.len() {
+            wire.extend(view.leaf(source.scene.as_ref().as_ref(), i)?);
+        }
+        Manifest::decode(&projected.descriptor)?.verify(&wire)?;
+        let (parsed, payload_end) = sim_bundle::SimIndex::parse_from_scene(&wire)
+            .map_err(anyhow::Error::msg)?
+            .unwrap();
+        parsed
+            .validate_extents(payload_end, true)
+            .map_err(anyhow::Error::msg)?;
+        let track = &parsed.actor_tracks[0];
+        assert_eq!(track.entity, "Hero");
+        assert_eq!(track.frames.keys().copied().collect::<Vec<_>>(), vec![1, 2, 4]);
+        assert_eq!(track.frames[&1], None);
+        assert_eq!(track.frames[&2], track.frames[&4]);
+        assert_eq!(&wire[track.frames[&2].clone().unwrap()], b"eval-frame-2");
+        assert!(!wire.windows(f3.len()).any(|w| w == f3.as_slice()));
         Ok(())
     }
 }
