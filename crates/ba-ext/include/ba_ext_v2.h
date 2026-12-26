@@ -255,7 +255,11 @@ typedef struct BaExtChannelValue {
 #define BA_OVERLAY_PHASE_CANCEL     3u
 
 /* Host-owned growable byte buffer passed into extension callbacks.
- * Extensions call `buf->reserve(buf, needed)` then write into `buf->ptr` and set `buf->len`. */
+ * Extensions call `buf->reserve(buf, needed)` then write into `buf->ptr` and set `buf->len`.
+ * On a non-zero return status, a callback may write a plain UTF-8 diagnostic message
+ * (no control characters other than \t, \r, \n; an optional single trailing NUL is stripped)
+ * into `buf` for the host to surface in the call error. Leave `buf->len == 0` when none is
+ * available; empty or non-text buffers fall back to the status code. */
 typedef struct BaExtBuffer {
     uint8_t *ptr;
     size_t len;
