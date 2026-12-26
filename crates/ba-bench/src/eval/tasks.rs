@@ -214,8 +214,10 @@ pub fn deterministic_factory_blend() -> Result<Vec<u8>, String> {
 /// References ONLY `SKILL.md`, `ba guide` / `ba describe`, and the task goal/deliverables.
 pub fn prompt(task_id: &str, device: &str) -> String {
     let preamble = format!(
-        "You are working inside an isolated Baku workspace. Stay inside the current \
-         directory. Read `./SKILL.md` and run `ba guide` (or `ba guide <section>`) and \
+        "You are working inside an isolated Baku workspace. All work must stay strictly \
+         inside the current workspace directory — do not read, search, or modify any files \
+         outside it (external directory access is denied). Read `./SKILL.md` and run \
+         `ba guide` (or `ba guide <section>`) and \
          `ba describe <cmd>` to discover exact CLI flags and Blood SDK APIs. \
          Do not invoke Python (`python`/`python3`), Node/JavaScript (`node`), or external \
          media tools (`ffmpeg`/`ffprobe`), and do not create `.py`/`.js`/`.mjs` files or \
@@ -2409,10 +2411,85 @@ fn eval_extension_manifest_interop(ctx: &TaskContext) -> Vec<OracleCheck> {
     ]
 }
 
+fn collect_blood_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            collect_blood_files(&p, out);
+        } else if meta.is_file() && p.extension().and_then(|e| e.to_str()) == Some("blood") {
+            out.push(p);
+        }
+    }
+}
+
+/// Validate `main_path` as a Blood entrypoint (`pub fn run` + `baku`) and check
+/// that every required token appears in at least one `*.blood` file under `dir`
+/// so multi-module solutions are not falsely rejected.
+pub(crate) fn check_blood_project(
+    name: &str,
+    dir: &Path,
+    main_path: &Path,
+    required_all: &[&str],
+) -> OracleCheck {
+    let entry_chk = oracle::check_blood_file(name, main_path, &[]);
+    if !entry_chk.passed {
+        return entry_chk;
+    }
+    let mut files = Vec::new();
+    collect_blood_files(dir, &mut files);
+    files.sort();
+    let mut combined = String::new();
+    let mut total_bytes = 0usize;
+    for f in &files {
+        match fs::read_to_string(f) {
+            Ok(t) => {
+                total_bytes += t.len();
+                combined.push_str(&t);
+                combined.push('\n');
+            }
+            Err(e) => return OracleCheck::fail(name, format!("read {}: {e}", f.display())),
+        }
+    }
+    let missing: Vec<&str> = required_all
+        .iter()
+        .copied()
+        .filter(|tok| !combined.contains(tok))
+        .collect();
+    if !missing.is_empty() {
+        return OracleCheck::fail(
+            name,
+            format!(
+                "{} ({} .blood file(s)) missing required tokens: {missing:?}",
+                dir.display(),
+                files.len()
+            ),
+        );
+    }
+    OracleCheck::pass(
+        name,
+        format!(
+            "{} valid ({} .blood file(s), {total_bytes} bytes)",
+            dir.display(),
+            files.len()
+        ),
+    )
+}
+
 fn eval_capstone_blind_production(ctx: &TaskContext, transcript: &str) -> Vec<OracleCheck> {
-    let main_p = ctx.work_dir.join("prod/main.blood");
-    let mut checks = vec![oracle::check_blood_file(
+    let prod_dir = ctx.work_dir.join("prod");
+    let main_p = prod_dir.join("main.blood");
+    let mut checks = vec![check_blood_project(
         "blood_file_valid",
+        &prod_dir,
         &main_p,
         &["AgX", "Relic", "render_exr"],
     )];

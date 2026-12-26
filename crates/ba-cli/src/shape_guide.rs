@@ -27,6 +27,10 @@ WORKFLOW (cached compile, atomic rollback on error, multi-file modules & zero-re
   ba run relight.blood --session s01 --render after.png --spp 64 --device GPU
   ba program.run --path scene.blood --render hero.png --device GPU
   CLI args in Blood: baku.arg(k), arg_str(k,d), arg_u32(k,d), arg_i32(k,d), arg_f32(k,d), arg_bool(k,d).
+  For Blood language and stdlib syntax, load the `blood` skill (or run `blood guide`).
+  Sibling `.blood` files in a folder share one module scope — call sibling functions directly (do not write `use sibling;`).
+  Stop named sessions with `ba --session NAME session.shutdown` (never `session.close`).
+  For `ba edit conform`, paths are relative to `--project` (pass `--project .` for cwd-relative paths).
   (Override compiler path via BLOOD=... or BA_BLOOD_BIN=...; expects blood 0.0.23.)
 
 ENTRYPOINT & RETURN-TYPE RULE:
@@ -67,7 +71,7 @@ SCENE (baku.Scene):
   QA:          s.lint(), s.clearance(a, b), baku.clearance_exact(a, b), s.overlaps([a, b])
 
 OBJ (baku.Obj):
-  Primitives:  s.box(name,x,y,z), s.rounded_box(name,x,y,z,r,segs), s.plane(name,x,y), s.sphere(name,r,u,v),
+  Primitives:  s.box(name,x,y,z), s.rounded_box(name,x,y,z,r,segs), s.plane(name,x,y), s.sphere(name,r,n),
                s.cylinder(name,r,h,segs), s.cone(name,r,h,segs), s.tube(name,outer,inner,h,segs),
                s.mesh(name,xyz,indices), s.lathe(name,rz,segs,closed), s.sweep(name,xy,xyz)
   Transform:   o.at(x,y,z), o.rot(rx,ry,rz), o.scale(sx,sy,sz), o.move_by(dx,dy,dz), o.rotate_by(rx,ry,rz),
@@ -85,6 +89,7 @@ SHADER GRAPH (baku.MatGraph & baku.ShaderNode — 134 Cycles nodes):
   let noise = g.node("noise_texture")?.float("scale", 12.0)?.float("detail", 6.0)?
   let ramp = g.node("color_ramp")?.ramp([0.0, 1.0], [0.1,0.1,0.1,1.0, 0.8,0.8,0.8,1.0])?.input("fac", noise, "fac")?
   let _ = g.bsdf().input("roughness", ramp, "color")?
+  // m.graph() and g.bsdf() are infallible; g.node, g.noise(scale, detail, roughness), .float, .vec, .input need ?.
   // Outputs: g.output("surface", node, "BSDF") / "volume" / "displacement"
   // In-place Principled tweaks: m.set_base_color(r,g,b), m.set_metallic(v), m.set_roughness(v), m.set_emission(...)
 
@@ -109,6 +114,7 @@ SNOW (baku.Snow — native GPU MPM snow):
 FILM, BEATS, SEQUENCE & RENDER_VIDEO (baku.Film):
   let film = baku.Film { width: 960, height: 540, samples: 32, device: "GPU", shutter: 0.0, denoise: true }
   s.render(film, "hero.png", 0)?
+  s.render_exr(film, 0, baku.ExrOptions { denoise: true }, "out.exr")?
   // Fast preview: engine: "WORKBENCH" | "WIREFRAME" (default "CYCLES") on s.render, s.render_exr
   // (scene-linear beauty.{R,G,B,A}), s.contact_sheet, s.render_sequence, s.views; pass device: "AUTO"
   // (or "GPU") for auto GPU wgpu with parallel CPU fallback, flip to "CYCLES" for final production.
@@ -559,6 +565,7 @@ GPU PHYSICS (native in ba run / program.run):
 RENDERING & OUTPUT
   let film = baku.Film { width: 960, height: 540, samples: 32, device: "GPU", shutter: 0.0, denoise: true }
   s.render(film, "hero.png", frame)?
+  s.render_exr(film, frame, baku.ExrOptions { denoise: true }, "out.exr")?
   // Fast preview: baku.Film { engine: "WORKBENCH", device: "AUTO", ... } or "WIREFRAME" (default
   // "CYCLES"; or device: "GPU") on s.render, s.render_exr (scene-linear beauty.{R,G,B,A}),
   // s.contact_sheet, s.render_sequence, s.views — flip to "CYCLES" for final. BKU1 0x10 RenderFrame /
@@ -660,12 +667,15 @@ const RUN: &str = r##"run — single-command Blood 0.0.23 workflow
 Usage: ba run <program.blood | dir/ | -> [options] [-- key=val ...]
   Compiles Blood 0.0.23 source into a cached plugin, executes `pub fn run(s: baku.Scene)`
   atomically (with rollback on error), appends inline QA, and optionally renders/exports.
-  Pass `--session NAME` to reuse a warm `ba-daemon` + warm Cycles worker.
+  Pass `--session NAME` to reuse a warm `ba-daemon` + warm Cycles worker; stop it with
+  `ba --session NAME session.shutdown` (never `session.close`).
+  For Blood language and stdlib syntax, load the `blood` skill (or run `blood guide`).
 
   Multi-file local modules:
     Pass `ba run shot/main.blood` or `ba run ./shot/` to compile sibling `.blood` files
-    (e.g. `lib.blood`, `robot.blood`, `scene.blood`) together automatically. All local
-    `.blood` files are hashed so editing any module recompiles cleanly.
+    (e.g. `lib.blood`, `robot.blood`, `scene.blood`) together automatically into one
+    shared module scope — call sibling functions directly (do not write `use sibling;`).
+    All local `.blood` files are hashed so editing any module recompiles cleanly.
 
   Typed CLI arguments (zero recompile on parameter tweaks):
     Pass `-- beat=2 spp=96 out=b2`, `-- --beat 2`, or repeatable `--arg key=val`.

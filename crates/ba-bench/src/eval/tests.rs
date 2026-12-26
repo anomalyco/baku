@@ -681,3 +681,160 @@ fn scorecard_v2_roundtrip_judge_brief_compare_and_stage_html() {
     assert!(cmp_md.contains("REGRESSED"));
     assert!(cmp_md.contains("FIXED"));
 }
+
+#[test]
+fn first_try_compile_ignores_discovery_and_catches_36_compile_errors() {
+    for non_run in [
+        "ba guide run",
+        "ba describe run",
+        "ba describe program.run",
+        "ba describe program.run --full",
+        "ba search program.run",
+        "ba run --help",
+        "ba run -h",
+        "ba program.run --help",
+        "ba --session s01 describe program.run",
+        "echo 'ba run scene.blood'",
+        "cat <<'EOF' > notes.txt\nba run scene.blood\nEOF",
+    ] {
+        assert!(
+            !opencode::is_ba_run_invocation(non_run),
+            "must not classify {non_run:?} as a ba run invocation"
+        );
+    }
+    for real_run in [
+        "ba run scene.blood --render out.png",
+        "ba run ./prod/ -- beat=1",
+        "ba --session s01 run scene.blood",
+        "ba --session=s01 program.run --path scene.blood",
+        "/home/kmdr/.local/bin/ba program.run --path scene.blood",
+        "BAKU_GPU=0 timeout 60 ba run scene.blood",
+        "ba guide run && ba run scene.blood",
+    ] {
+        assert!(
+            opencode::is_ba_run_invocation(real_run),
+            "must classify {real_run:?} as a ba run invocation"
+        );
+    }
+
+    // Reproduce Astra's transcript: discovery calls (including `ba describe
+    // program.run --full` whose output mentions `baku.run/1`) succeed before
+    // 36 consecutive compile-error `ba run` attempts and 1 final passing run.
+    let mut events = vec![
+        ToolEvent {
+            turn: 1,
+            tool: "shell".into(),
+            status: "completed".into(),
+            command: "ba guide run".into(),
+            exit_code: Some(0),
+            output: "run — single-command Blood 0.0.23 workflow".into(),
+            ..Default::default()
+        },
+        ToolEvent {
+            turn: 2,
+            tool: "shell".into(),
+            status: "completed".into(),
+            command: "ba describe run && ba describe program.run --full".into(),
+            exit_code: Some(0),
+            output: "program.run returns schema baku.run/1".into(),
+            ..Default::default()
+        },
+        ToolEvent {
+            turn: 3,
+            tool: "execute".into(),
+            status: "completed".into(),
+            command: r#"await tools.shell({ command: "ba describe program.run" })"#.into(),
+            exit_code: Some(0),
+            output: "baku.run/1".into(),
+            ..Default::default()
+        },
+        ToolEvent {
+            turn: 4,
+            tool: "shell".into(),
+            status: "completed".into(),
+            command: "ba run --help".into(),
+            exit_code: Some(0),
+            output: "Usage: ba run ...".into(),
+            ..Default::default()
+        },
+    ];
+    for i in 0..36u32 {
+        events.push(ToolEvent {
+            turn: 5 + i,
+            tool: "shell".into(),
+            status: "completed".into(),
+            command: "ba run ./prod/ --device CPU".into(),
+            exit_code: Some(1),
+            output: r#"{"ok":false,"error":{"code":"BLOOD_COMPILE_ERROR","message":"type mismatch"}}"#.into(),
+            ..Default::default()
+        });
+    }
+    events.push(ToolEvent {
+        turn: 41,
+        tool: "shell".into(),
+        status: "completed".into(),
+        command: "ba run ./prod/ --device CPU".into(),
+        exit_code: Some(0),
+        output: r#"{"ok":true,"schema":"baku.run/1"}"#.into(),
+        ..Default::default()
+    });
+
+    let (eff, _) = opencode::analyze_tool_events(&events);
+    assert_eq!(eff.first_try_compile, Some(false));
+    assert_eq!(eff.compile_errors, 36);
+    assert_eq!(eff.ba_runs, 37);
+}
+
+#[test]
+fn capstone_blood_project_scans_all_sibling_blood_files() {
+    let dir = std::env::temp_dir().join(format!("ba-eval-cap-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let prod = dir.join("prod");
+    fs::create_dir_all(&prod).unwrap();
+    let main_p = prod.join("main.blood");
+    fs::write(
+        &main_p,
+        "use baku;\npub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {\n  build_scene(s)?\n  s.render_exr(film, 0, baku.ExrOptions { denoise: true }, \"exr/f0.exr\")?\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        prod.join("scene.blood"),
+        "use baku;\nfn build_scene(s: baku.Scene) { let _ = \"AgX\"; let _ = \"Relic\"; }\n",
+    )
+    .unwrap();
+
+    let ok_chk = tasks::check_blood_project(
+        "blood_file_valid",
+        &prod,
+        &main_p,
+        &["AgX", "Relic", "render_exr"],
+    );
+    assert!(ok_chk.passed, "{}", ok_chk.detail);
+
+    let miss_chk = tasks::check_blood_project(
+        "blood_file_valid",
+        &prod,
+        &main_p,
+        &["AgX", "Relic", "render_exr", "MissingToken"],
+    );
+    assert!(!miss_chk.passed);
+    assert!(miss_chk.detail.contains("MissingToken"), "{}", miss_chk.detail);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn isolated_opencode_config_denies_external_directory() {
+    let dir = std::env::temp_dir().join(format!("ba-eval-occfg-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let cfg_path = runner::write_isolated_opencode_config(&dir).unwrap();
+    assert_eq!(cfg_path, dir.join("opencode/opencode.json"));
+    let raw = fs::read_to_string(&cfg_path).unwrap();
+    let parsed = opencode::parse_json(&raw).unwrap();
+    let perms = parsed.get("permissions").unwrap().as_array().unwrap();
+    assert_eq!(perms.len(), 1);
+    assert_eq!(perms[0].get("action").unwrap().as_str(), Some("external_directory"));
+    assert_eq!(perms[0].get("resource").unwrap().as_str(), Some("*"));
+    assert_eq!(perms[0].get("effect").unwrap().as_str(), Some("deny"));
+    let _ = fs::remove_dir_all(&dir);
+}

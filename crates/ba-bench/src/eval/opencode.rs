@@ -860,6 +860,205 @@ fn is_discovery_cmd(cmd: &str) -> bool {
         || cmd.contains("ba help")
 }
 
+/// Return `true` if a single shell command segment invokes `ba run ...` or
+/// `ba program.run ...` (excluding `--help` / `-h` and discovery commands such
+/// as `ba describe run`, `ba guide run`, and `ba describe program.run`).
+fn segment_is_ba_run(seg: &str) -> bool {
+    let mut iter = seg.split_whitespace().peekable();
+    let mut found_ba = false;
+    while let Some(tok) = iter.next() {
+        let clean = tok.trim_matches(|c| c == '\'' || c == '"');
+        if clean.is_empty() {
+            continue;
+        }
+        if matches!(
+            clean,
+            "if" | "then"
+                | "elif"
+                | "else"
+                | "fi"
+                | "do"
+                | "done"
+                | "while"
+                | "until"
+                | "for"
+                | "!"
+                | "{"
+                | "}"
+                | "env"
+                | "sudo"
+                | "time"
+                | "command"
+                | "exec"
+                | "nohup"
+                | "nice"
+                | "xargs"
+        ) {
+            continue;
+        }
+        if clean == "timeout" {
+            let _ = iter.next();
+            continue;
+        }
+        if clean.starts_with('-') {
+            continue;
+        }
+        if let Some(eq) = clean.find('=') {
+            let lhs = &clean[..eq];
+            if !lhs.is_empty() && lhs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                continue;
+            }
+        }
+        let base = clean.rsplit(['/', '\\']).next().unwrap_or(clean);
+        found_ba = base == "ba" || base.eq_ignore_ascii_case("ba.exe");
+        break;
+    }
+    if !found_ba {
+        return false;
+    }
+
+    // Advance past global `ba` flags to the subcommand.
+    let mut subcmd: Option<&str> = None;
+    while let Some(tok) = iter.next() {
+        let clean = tok.trim_matches(|c| c == '\'' || c == '"');
+        if clean.is_empty() {
+            continue;
+        }
+        if matches!(clean, "--help" | "-h" | "--version" | "-V") {
+            return false;
+        }
+        if matches!(
+            clean,
+            "--session"
+                | "-s"
+                | "--runtime-dir"
+                | "--timeout"
+                | "--timeout-ms"
+                | "--format"
+                | "--extensions"
+                | "--disable-extension"
+                | "--log-level"
+                | "--config"
+                | "--root"
+        ) {
+            let _ = iter.next();
+            continue;
+        }
+        if clean.starts_with('-') {
+            continue;
+        }
+        subcmd = Some(clean);
+        break;
+    }
+
+    if !matches!(subcmd, Some("run" | "program.run")) {
+        return false;
+    }
+
+    // Require at least one argument and ignore `--help` / `-h` before `--`.
+    let mut has_arg = false;
+    for tok in iter {
+        let clean = tok.trim_matches(|c| c == '\'' || c == '"');
+        if clean.is_empty() {
+            continue;
+        }
+        if clean == "--" {
+            break;
+        }
+        if matches!(clean, "--help" | "-h") {
+            return false;
+        }
+        has_arg = true;
+    }
+    has_arg
+}
+
+/// Return `true` if `cmd` contains a real `ba run` or `ba program.run` shell
+/// invocation (skipping comments, heredoc bodies, `--help`, and discovery
+/// commands like `ba guide run` / `ba describe run` / `ba describe program.run`).
+pub fn is_ba_run_invocation(cmd: &str) -> bool {
+    let mut in_heredoc_delim: Option<String> = None;
+    for raw_line in cmd.lines() {
+        let trimmed_line = raw_line.trim();
+        if let Some(delim) = &in_heredoc_delim {
+            if trimmed_line == delim {
+                in_heredoc_delim = None;
+            }
+            continue;
+        }
+        if trimmed_line.is_empty() || trimmed_line.starts_with('#') {
+            continue;
+        }
+        if let Some(idx) = trimmed_line.find("<<") {
+            let after = trimmed_line[idx + 2..].trim_start_matches('-').trim_start();
+            let delim: String = if let Some(rest) = after.strip_prefix('\'') {
+                rest.chars().take_while(|&c| c != '\'').collect()
+            } else if let Some(rest) = after.strip_prefix('"') {
+                rest.chars().take_while(|&c| c != '"').collect()
+            } else {
+                after
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect()
+            };
+            if !delim.is_empty() {
+                in_heredoc_delim = Some(delim);
+            }
+        }
+        for seg in split_shell_segments(trimmed_line) {
+            if segment_is_ba_run(seg) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Extract quoted `command: "..."` string literals from a Code Mode `execute`
+/// snippet and check whether any invokes `ba run` / `ba program.run`.
+fn is_ba_run_in_execute(code: &str) -> bool {
+    if is_ba_run_invocation(code) {
+        return true;
+    }
+    let bytes = code.as_bytes();
+    let needle = b"command:";
+    let mut i = 0usize;
+    while i + needle.len() <= bytes.len() {
+        if &bytes[i..i + needle.len()] == needle {
+            let mut j = i + needle.len();
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if let Some(&q) = bytes.get(j)
+                && matches!(q, b'"' | b'\'' | b'`')
+            {
+                j += 1;
+                let mut lit = String::new();
+                while j < bytes.len() && bytes[j] != q {
+                    if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                        match bytes[j + 1] {
+                            b'n' => lit.push('\n'),
+                            b't' => lit.push('\t'),
+                            other => lit.push(other as char),
+                        }
+                        j += 2;
+                    } else {
+                        lit.push(bytes[j] as char);
+                        j += 1;
+                    }
+                }
+                if is_ba_run_invocation(&lit) {
+                    return true;
+                }
+                i = j + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 fn extract_final_render_target(cmd: &str) -> Option<String> {
     if cmd.contains("--preview") || cmd.contains("--views") {
         return None;
@@ -986,9 +1185,11 @@ pub fn analyze_tool_events(events: &[ToolEvent]) -> (EfficiencyMetrics, Vec<Fric
             });
         }
 
-        let is_ba_run = cmd.contains("ba run ")
-            || cmd.contains("program.run")
-            || ev.output.contains("baku.run/1");
+        let is_ba_run = if is_exec {
+            is_ba_run_in_execute(cmd)
+        } else {
+            is_ba_run_invocation(cmd)
+        };
         let is_ba_cmd = is_ba_run || cmd.contains("ba ") || cmd.starts_with("ba");
         let parsed_err = extract_ba_error(&ev.output);
         let is_compile_err = parsed_err
@@ -1160,7 +1361,7 @@ pub fn analyze_plain_transcript(text: &str) -> (EfficiencyMetrics, Vec<FrictionE
             if line.contains("BLOOD_COMPILE_ERROR") || line.contains("blood compile error") {
                 eff.compile_errors += 1;
             }
-            if line.contains("ba run ") || line.contains("baku.run/1") {
+            if is_ba_run_invocation(line) {
                 eff.ba_runs += 1;
             }
         }

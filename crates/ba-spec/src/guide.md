@@ -24,7 +24,7 @@ Model
 Sessions
   Names are shared within a runtime root. Use a unique name like film7-shot04.
   Editing needs no GPU slot. Idle scenes park or exit (default 10 minutes).
-  Save first: temporary checkpoints expire. Close only your own sessions.
+  Save first: temporary checkpoints expire. Close only your own sessions with session.shutdown (there is no close subcommand).
 
 The loop
   1. Reuse first: ba extension list --query "<task>", asset libraries, Blender Cloth
@@ -128,12 +128,14 @@ Blender 5.3 itself
 
 Blood API
   Entry: use baku; pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } { ... }
-  let is mutable, dot paths address handles, ? propagates baku.BaError and edits are atomic with rollback.
+  For Blood language and stdlib syntax, load the blood skill or run blood guide.
+  ba run <dir> compiles sibling .blood files into one shared module scope (call sibling functions directly, no use sibling;).
+  ? propagates baku.BaError and edits are atomic with rollback.
   Units are metres, Z up, XYZ Euler radians, scene-linear RGB (baku.srgb converts swatches).
   Scene: s.scene_info(), s.object(name), s.find_object(name), s.objects(pattern), s.scene_objects(),
     s.materials(), s.find_material(name), s.find_image(name), s.lights(), s.cameras(), s.camera(name),
     s.collections(), s.collection(name); s.object_remove(o), s.purge_orphans(), s.lint().
-  Objects & meshes: s.box(name,x,y,z), s.plane(name,x,y), s.sphere(name,r,u,v),
+  Objects & meshes: s.box(name,x,y,z), s.plane(name,x,y), s.sphere(name,r,n),
     s.cylinder(name,r,h,segs), s.cone(name,r,h,segs), s.tube(name,outer,inner,h,segs),
     s.rounded_box(name,x,y,z,radius,segs), s.mesh(name,xyz,indices), s.lathe(name,rz,segs,closed),
     s.sweep(name,xy,xyz). Transforms: o.at(x,y,z), o.rot(rx,ry,rz), o.scale(sx,sy,sz),
@@ -158,6 +160,7 @@ Blood API
     s.image_udim("Tiles",[baku.Tile { number: 1001, image: a }], baku.ColorSpace {})?,
     s.find_image(name), s.image_save(img, path), s.image_pack(img), img.save_png(path).
     Graph: let g = s.graph("Mat")?; g.bsdf().vec("base_color", rgb)?.float("roughness", 0.4)?;
+    m.graph() and g.bsdf() are infallible; g.node, g.noise(scale,detail,roughness), .float, .vec, .input need ?.
     g.output("surface", node, "BSDF")?; g.make_grime(...)?; g.make_worn_metal(...)?.
   Baking: baku.BakeOptions with baku.BakeType (.Combined, .Diffuse, .Glossy, .Transmission, .Ao, .Shadow, .Emit, .Environment, .Normal, .Roughness, .Uv, .Position),
     baku.BakePassFilter (.Direct, .Indirect, .Color, .Diffuse, .Glossy, .Transmission, .Emit),
@@ -183,7 +186,8 @@ Blood API
     o.key_shape_key_named(name, frame, value)?, light.key_energy/key_color/key_temperature/interp,
     s.camera_key_loc/target/lens/dof/interp, s.shot(baku.Shot { frame, name, camera })?,
     s.beat(baku.Beat { frame, name })?; save with s.save_blend_current(path)?,
-    s.save_blend(path, frame)?, s.save_blend_ex(path, baku.SaveBlendOptions { relative_remap: true, autopack: true })?.
+    s.save_blend(path, frame)?, s.save_blend_ex(path, baku.SaveBlendOptions { relative_remap: true, autopack: true })?;
+    HDR EXR: s.render_exr(film, frame, baku.ExrOptions { denoise: true }, "out.exr")?.
   Errors: a script error is three lines: file:line:col, message, hint. Prefer ba describe <command> --full.
 
 Errors, jobs, config
@@ -259,7 +263,7 @@ edit
   ba edit inspect --project reel --mix --meter
   ba edit export --project reel --out check --audio-only --stems vo,bed
   ba edit export --project reel --out take_pkg --format take
-  Paths are project-relative (defaults 1920x1080, 24 fps); audio positions are 48 kHz sample frames (48/ms); roles: dialogue, music, sfx, ambience.
+  Paths are project-relative (use --project . for cwd-relative paths; defaults 1920x1080, 24 fps); audio positions are 48 kHz sample frames (48/ms); roles: dialogue, music, sfx, ambience.
   build publishes verified faststart MP4 (H.264/HEVC + 48 kHz AAC) and reuses unchanged GOPs and audio.
   Never delete an existing ba edit project between retakes; keep history and caches. Pass --rev N to replace a conform or pin a revision.
   render.sequence or render.frame into shots/SHOT/frames/TAKE/ seals a take; ba edit sync imports complete takes.

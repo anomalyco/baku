@@ -6380,6 +6380,15 @@ fn shader_value_and_rgb_nodes_accept_value_and_color() {
             unsafe { ba_shader_set_vec(scene, mat, rgb_node, c"color".as_ptr(), rgb.as_ptr()) },
             "ShaderNodeRGB set color",
         );
+        let mut rgb_alias_node = 0u32;
+        ok(
+            unsafe { ba_shader_node_add(scene, mat, c"rgb".as_ptr(), &mut rgb_alias_node) },
+            "ShaderNodeRGB via rgb alias",
+        );
+        ok(
+            unsafe { ba_shader_set_vec(scene, mat, rgb_alias_node, c"color".as_ptr(), rgb.as_ptr()) },
+            "ShaderNodeRGB rgb alias set color",
+        );
     });
     let mat_h = engine.find(Kind::Material, "ValMat").unwrap();
     let tree = engine.node_tree(mat_h).unwrap().unwrap();

@@ -5,7 +5,7 @@ description: Native agent-first 3D engine. Use `ba run` (Blood 0.0.23) for model
 
 # Baku
 
-Author 3D scenes in Blood 0.0.23 with `use baku;` — Z-up, meters, XYZ Euler radians, scene-linear RGB (`baku.srgb` for swatches). Run with `ba run`: cached compile, atomic rollback on error, inline QA, OIDN on, zero env vars required.
+Author 3D scenes in Blood 0.0.23 with `use baku;` — Z-up, meters, XYZ Euler radians, scene-linear RGB (`baku.srgb` for swatches). Run with `ba run`: cached compile, atomic rollback on error, inline QA, OIDN on, zero env vars required. For Blood language and stdlib syntax, load the `blood` skill (or run `blood guide`).
 
 ## Discovery (tiered)
 
@@ -56,16 +56,17 @@ ba edit sheet --project reel --images "frames/*.png" --cols 3 --rows 3 --labels 
 
 - **4-step loop:** Build/edit in Blood -> render fast preview or `--views` contact sheet -> inspect image + `qa` -> refine in-place on `--session NAME`.
 - **Fast preview (`workbench` / `wireframe`):** Run `ba run scene.blood --preset workbench --render out.png` (or `--preset wireframe`, composable with `--preview` and `--frames N --out-dir DIR`); uses GPU `wgpu` automatically with parallel CPU fallback (`--device CPU` forces CPU). In Blood, set `baku.Film { engine: "WORKBENCH", device: "AUTO", ... }` or `"WIREFRAME"` (default `"CYCLES"`; or `device: "GPU"`) on `s.render`, `s.render_exr` (scene-linear `beauty.{R,G,B,A}`), `s.contact_sheet`, `s.render_sequence`, and `s.views` — flip one word to `"CYCLES"` for final production. `BKU1` `0x10 RenderFrame` / `0x1a RenderSequence` accept engine tags `2 = BLENDER_WORKBENCH`, `3 = WIREFRAME` (PNG & scene-linear `OPEN_EXR` `beauty.{R,G,B,A}`, isolated `ba-frames` cache keys).
-- **Multi-file modules:** Pass `ba run shot/main.blood` or `ba run ./shot/`; sibling `.blood` modules are compiled and cache-hashed automatically (no wrapper build scripts).
+- **Multi-file modules:** Pass `ba run shot/main.blood` or `ba run ./shot/`; sibling `.blood` files in the folder compile into one shared module scope and are cache-hashed automatically (call sibling functions directly; do not write `use sibling;`).
 - **Typed CLI args (zero recompile):** Pass `-- beat=2 spp=96 out=b2`, `-- --beat 2`, or `--arg k=v`. Read with `baku.arg`, `arg_str`, `arg_u32`, `arg_i32`, `arg_f32`, `arg_bool`.
 - **Chaining & return type:** Builders return handles; bind unused results with `let _ = ...` and end `run` with `s.lint()?`.
-- **Warm live edits:** Pass `--session NAME` to keep the scene and Cycles worker warm; update objects/materials/lights/cameras in place without rebuilding unrelated parts.
+- **Warm live edits:** Pass `--session NAME` to keep the scene and Cycles worker warm; update objects/materials/lights/cameras in place without rebuilding unrelated parts. Stop named sessions with `ba --session NAME session.shutdown` (not `session.close`).
 - **Sim memory & caching:** Pass a `cache_dir` on multi-frame snow/coupled shots to stream compact `BSNOW002` (deduped + zstd) and `BFLUID01` frames to disk with flat RAM (`BAKU_SIM_RAM_BUDGET_MB`, default 512 MiB). Without `cache_dir`, zero bytes are written to disk and RAM stays bounded.
-- **Video, sheets & audio — use `ba edit` only:** Assemble PNG/EXR sequences to MP4 (`conform`/`build`), compose labeled contact sheets (`sheet`), mix stems with ducking (`stem set`/`remove`), master loudness (`master --lufs -16 --true-peak -1.5`), and inspect/verify (`inspect --audio/--mix/--meter`, `verify --stems`). Never call external video/audio CLI tools.
+- **Video, sheets & audio — use `ba edit` only:** Assemble PNG/EXR sequences to MP4 (`conform`/`build`), compose labeled contact sheets (`sheet`), mix stems with ducking (`stem set`/`remove`), master loudness (`master --lufs -16 --true-peak -1.5`), and inspect/verify (`inspect --audio/--mix/--meter`, `verify --stems`). Paths are relative to `--project` (pass `--project .` for cwd-relative paths). Never call external video/audio CLI tools.
 - **Real 3D contact sheets:** Render asset/shot sheets directly in Baku (`--views`, `render.contact_sheet`, `s.beats`, `ba edit sheet`); use `--rulers` for orthographic meter scales.
 - **Bounces, clamps & noise:** `s.render_settings(baku.RenderSettings { max_bounces: 64, glossy_bounces: 48 })?` changes the scene, so `ba run --render`, `render.frame`, `render.sequence`, and exports use it and Baku saves it. `Film.settings` takes the same struct for one render. What you leave out stays as it is. Light, dense hair needs many `glossy_bounces`.
 - **Colour curves:** `s.color_config(baku.ColorConfig { view_transform: "Standard", curves: .Some(baku.CurveMapping { tone: "FILMLIKE", combined: [...] }) })?` sets Blender's "Use Curves", with its names. The curves act on scene-linear colour before exposure and view, e.g. to roll off highlights above 1; `"FILMLIKE"` keeps the hue. They are part of the scene and saved with it.
 - **Clean camera lights:** Call `.hide_from_camera()` on area/rim lights that cross the frame; check `s.lint()` and `qa` after edits.
+- **Key SDK signatures:** `s.sphere(name, r, n)` (3 args); `s.render_exr(film, frame, baku.ExrOptions { denoise: true }, "out.exr")?`; on `MatGraph`, `m.graph()` and `g.bsdf()` are infallible while `g.node`, `g.noise(scale, detail, roughness)`, `.float`, `.vec`, and `.input` fail with `BaError` (use `?`).
 - **Exact SDK signatures:** Read `references/*.md` (geometry, materials, shader, lighting, fluid, dynamics, characters, diagnosis) or `bindings/blood/*.blood`.
 
 ## Capabilities

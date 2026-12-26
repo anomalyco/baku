@@ -4071,17 +4071,24 @@ fn resolve_writable_socket(
     if let Some(socket) = resolve_io_socket(engine, node, key, true)? {
         return Ok(Some((socket, true)));
     }
-    let output_key = match (idname, norm_name(key).as_str()) {
-        ("ShaderNodeValue", "value") => Some("Value"),
-        ("ShaderNodeRGB", "color") => Some("Color"),
-        _ => None,
-    };
+    let key_norm = norm_name(key);
+    let output_key = writable_output_sockets(idname)
+        .iter()
+        .find_map(|(k, sock)| (*k == key_norm.as_str()).then_some(*sock));
     if let Some(name) = output_key
         && let Some(socket) = resolve_io_socket(engine, node, name, false)?
     {
         return Ok(Some((socket, false)));
     }
     Ok(None)
+}
+
+fn writable_output_sockets(idname: &str) -> &'static [(&'static str, &'static str)] {
+    match idname {
+        "ShaderNodeValue" => &[("value", "Value")],
+        "ShaderNodeRGB" => &[("color", "Color")],
+        _ => &[],
+    }
 }
 
 fn format_missing_input_or_prop(
@@ -4091,7 +4098,25 @@ fn format_missing_input_or_prop(
     key: &str,
 ) -> String {
     let label = format_node_label(engine, node, node_id);
-    let valid = list_socket_names(engine, node, true).join(", ");
+    let inputs = list_socket_names(engine, node, true);
+    let idname = node_idname(engine, node).unwrap_or_default();
+    let writable_outputs: Vec<&str> = writable_output_sockets(&idname)
+        .iter()
+        .map(|(k, _)| *k)
+        .collect();
+    if !writable_outputs.is_empty() {
+        let outs = writable_outputs.join(", ");
+        if inputs.is_empty() {
+            return format!(
+                "{label} has no input or property {key:?}; valid writable outputs: [{outs}]"
+            );
+        }
+        let valid = inputs.join(", ");
+        return format!(
+            "{label} has no input or property {key:?}; valid inputs: [{valid}]; valid writable outputs: [{outs}]"
+        );
+    }
+    let valid = inputs.join(", ");
     format!("{label} has no input or property {key:?}; valid inputs: [{valid}]")
 }
 
@@ -4495,7 +4520,7 @@ fn blender_idname(kind: &str) -> Result<String> {
         "blackbody" => "ShaderNodeBlackbody",
         "wavelength" => "ShaderNodeWavelength",
         "rgb_to_bw" => "ShaderNodeRGBToBW",
-        "color" => "ShaderNodeRGB",
+        "color" | "rgb" => "ShaderNodeRGB",
         "value" => "ShaderNodeValue",
         "vector_rotate" => "ShaderNodeVectorRotate",
         "vector_transform" => "ShaderNodeVectorTransform",
@@ -6987,4 +7012,74 @@ pub(crate) fn image_from_rgba32f(
     let id = ctx.intern_image(image);
     ctx.mark_edited();
     Ok(id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::overlay::EngineOverlay;
+    use crate::host::last_error_string;
+    use crate::{
+        BaPbr, BaStatus, ba_scene_pbr, ba_shader_node_add, ba_shader_set_float, ba_shader_set_vec,
+    };
+
+    #[test]
+    fn shader_rgb_alias_and_writable_output_error_hints() {
+        let mut eng = NativeEngine::new().unwrap();
+        let mut overlay = EngineOverlay::default();
+        let (val_err, rgb_err) =
+            crate::with_engine_scene_overlay(&mut eng, &mut overlay, |s| unsafe {
+                let mut mat = 0u32;
+                let pbr = BaPbr {
+                    base_color: [0.5, 0.5, 0.5],
+                    roughness: 0.5,
+                    ior: 1.5,
+                    specular: 0.5,
+                    ..Default::default()
+                };
+                assert_eq!(
+                    ba_scene_pbr(s, c"RgbAliasMat".as_ptr(), &pbr, &mut mat),
+                    BaStatus::Ok
+                );
+
+                let mut val_node = 0u32;
+                let mut rgb_node = 0u32;
+                assert_eq!(
+                    ba_shader_node_add(s, mat, c"value".as_ptr(), &mut val_node),
+                    BaStatus::Ok
+                );
+                assert_eq!(
+                    ba_shader_node_add(s, mat, c"rgb".as_ptr(), &mut rgb_node),
+                    BaStatus::Ok
+                );
+
+                let col = [0.1f32, 0.3, 0.7];
+                assert_eq!(
+                    ba_shader_set_vec(s, mat, rgb_node, c"color".as_ptr(), col.as_ptr()),
+                    BaStatus::Ok
+                );
+
+                assert_eq!(
+                    ba_shader_set_float(s, mat, val_node, c"default_value".as_ptr(), 1.0),
+                    BaStatus::InvalidArgument
+                );
+                let val_err = last_error_string();
+
+                assert_eq!(
+                    ba_shader_set_vec(s, mat, rgb_node, c"rgb".as_ptr(), col.as_ptr()),
+                    BaStatus::InvalidArgument
+                );
+                let rgb_err = last_error_string();
+                (val_err, rgb_err)
+            })
+            .0;
+
+        assert!(val_err.contains("ShaderNodeValue"), "{val_err}");
+        assert!(val_err.contains("valid writable outputs: [value]"), "{val_err}");
+        assert!(!val_err.contains("valid inputs: []"), "{val_err}");
+
+        assert!(rgb_err.contains("ShaderNodeRGB"), "{rgb_err}");
+        assert!(rgb_err.contains("valid writable outputs: [color]"), "{rgb_err}");
+        assert!(!rgb_err.contains("valid inputs: []"), "{rgb_err}");
+    }
 }

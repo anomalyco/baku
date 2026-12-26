@@ -244,6 +244,22 @@ fn wait_with_timeout(
     }
 }
 
+/// Minimal OpenCode v2 config written into each trial's isolated
+/// `XDG_CONFIG_HOME/opencode/opencode.json` so blind agents cannot read,
+/// search, or edit paths outside their trial `work/` directory (and host
+/// plugins/skills cannot leak in).
+pub const ISOLATED_OPENCODE_CONFIG: &str = "{\n  \"$schema\": \"https://opencode.ai/config.json\",\n  \"permissions\": [\n    { \"action\": \"external_directory\", \"resource\": \"*\", \"effect\": \"deny\" }\n  ]\n}\n";
+
+/// Write the hermetic `opencode/opencode.json` inside `xdg_config_home`.
+pub fn write_isolated_opencode_config(xdg_config_home: &Path) -> Result<PathBuf, String> {
+    let dir = xdg_config_home.join("opencode");
+    fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
+    let path = dir.join("opencode.json");
+    fs::write(&path, ISOLATED_OPENCODE_CONFIG)
+        .map_err(|e| format!("write {}: {e}", path.display()))?;
+    Ok(path)
+}
+
 /// Run a headless `opencode run --format json --archived --standalone --auto` trial.
 #[allow(clippy::too_many_arguments)]
 pub fn run_opencode(
@@ -295,6 +311,17 @@ pub fn run_opencode(
         .stdin(Stdio::null())
         .stdout(Stdio::from(out_file))
         .stderr(Stdio::from(err_file));
+    let xdg_config_home = ctx.tmp_dir.join("xdg-config");
+    if let Err(e) = write_isolated_opencode_config(&xdg_config_home) {
+        return AgentRunOutcome {
+            exit_code: None,
+            timed_out: false,
+            transcript: format!("failed to write isolated opencode config: {e}\n"),
+            telemetry: None,
+            opencode_jsonl_path: None,
+            pgid: None,
+        };
+    }
     apply_isolated_env(
         &mut cmd,
         ctx,
@@ -304,6 +331,9 @@ pub fn run_opencode(
         prompt_file,
         Some(opencode_bin),
     );
+    cmd.env("XDG_CONFIG_HOME", &xdg_config_home);
+    cmd.env_remove("OPENCODE_CONFIG");
+    cmd.env_remove("OPENCODE_CONFIG_DIR");
     configure_process_group(&mut cmd);
 
     let mut child = match cmd.spawn() {
