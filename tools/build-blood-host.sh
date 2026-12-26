@@ -108,8 +108,8 @@ ln -sfn "$repo_root/bindings/blood" "$out_dir/bindings/blood"
 
 if [[ "$skip_blood" -eq 0 ]]; then
   if [[ -z "$blood_bin" ]]; then
-    if [[ -x "$HOME/.local/share/blood-0.0.20/blood" ]]; then
-      blood_bin="$HOME/.local/share/blood-0.0.20/blood"
+    if [[ -x "$HOME/.local/share/blood-0.0.23/blood" ]]; then
+      blood_bin="$HOME/.local/share/blood-0.0.23/blood"
     elif command -v blood >/dev/null 2>&1; then
       blood_bin="$(command -v blood)"
     elif [[ -x "$HOME/.local/bin/blood" ]]; then
@@ -136,9 +136,9 @@ if [[ "$skip_blood" -eq 0 ]]; then
   )
 
   if [[ "$os" == "linux" ]]; then
-    # Blood's package.blood sets -Wl,-rpath,$$ORIGIN and -Wl,-rpath,$$ORIGIN/lib.
-    # Always provide bin/lib -> ../lib and, when patchelf is available, also set
-    # $ORIGIN/../lib:$ORIGIN/lib:$ORIGIN directly on the binaries.
+    # Blood 0.0.23 rejects $ORIGIN in package.blood ld_flags. Provide bin/lib -> ../lib
+    # and set $ORIGIN/../lib:$ORIGIN/lib:$ORIGIN directly on the binaries with patchelf
+    # (required by tools/release-build.sh; otherwise callers need LD_LIBRARY_PATH).
     if [[ -d "$out_dir/bin/lib" && ! -L "$out_dir/bin/lib" ]]; then
       rm -rf "$out_dir/bin/lib"
     fi

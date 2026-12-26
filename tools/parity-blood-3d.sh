@@ -20,7 +20,7 @@
 #   BLOOD_HOST_DIR          Blood host prefix (default: <repo>/dist/blood-host)
 #   BLOOD_BA                Blood ba binary (default: $BLOOD_HOST_DIR/bin/ba)
 #   BLOOD_DAEMON            Blood ba-daemon binary (default: $BLOOD_HOST_DIR/bin/ba-daemon)
-#   BLOOD                   Blood 0.0.20 compiler (default: $BA_BLOOD_BIN, else ~/.local/share/blood-0.0.20/blood)
+#   BLOOD                   Blood 0.0.23 compiler (default: $BA_BLOOD_BIN, else ~/.local/share/blood-0.0.23/blood)
 #   BAKU_INSTALL_DIR        Installed Baku prefix (default: ~/.local/share/baku/current)
 #   BA_CYCLES_WORKER        Cycles 5.3 worker path (default: $BAKU_INSTALL_DIR/lib/cycles/ba-cycles-worker)
 #   OCIO                    OCIO config path (default: $BAKU_INSTALL_DIR/lib/cycles/colormanagement/config.ocio)
@@ -38,7 +38,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 BAKU_INSTALL_DIR="${BAKU_INSTALL_DIR:-$HOME/.local/share/baku/current}"
-BLOOD="${BLOOD:-${BA_BLOOD_BIN:-$HOME/.local/share/blood-0.0.20/blood}}"
+BLOOD="${BLOOD:-${BA_BLOOD_BIN:-$HOME/.local/share/blood-0.0.23/blood}}"
 BA_CYCLES_WORKER="${BA_CYCLES_WORKER:-$BAKU_INSTALL_DIR/lib/cycles/ba-cycles-worker}"
 OCIO="${OCIO:-$BAKU_INSTALL_DIR/lib/cycles/colormanagement/config.ocio}"
 HOST_OS="$(uname -s)"

@@ -1,6 +1,6 @@
 namespace ba_cli
 
-// Direct (zero-BaHostApi, zero-hotload_shim.c) Blood 0.0.20 script compiler and
+// Direct (zero-BaHostApi, zero-hotload_shim.c) Blood 0.0.23 script compiler and
 // BLAKE3 artifact cache.
 //
 // Compiles `.blood` scripts (`pub fn run(s: baku.Scene) ...`) into C-ABI shared
@@ -9,7 +9,7 @@ namespace ba_cli
 // Warm cache hits verify the `.verified-blood` stamp and return with zero
 // subprocess spawns.
 
-pub const EXPECTED_BLOOD_VERSION: str = "0.0.20"
+pub const EXPECTED_BLOOD_VERSION: str = "0.0.23"
 pub const BLOOD_CACHE_SUBDIR: str = "blood-cache"
 pub const DIRECT_WS_SUBDIR: str = "ws-direct"
 pub const DIRECT_LOCK_NAME: str = "compiler-direct.lock"

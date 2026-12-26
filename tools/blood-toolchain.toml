@@ -1,6 +1,6 @@
 # Pinned Blood compiler for pure-Blood ba and ba-daemon.
 # Keep `version` in sync with EXPECTED_BLOOD_VERSION in
 # crates/ba-commands/src/blood_compile.rs and blood/ba/blood_compile.blood.
-version = "0.0.20"
-linux_x86_64_sha256 = "84c56ebaf9043debfb346ecb1e1463bfe58f95ad533884f2b26b890d7d7d91c7"
-macos_arm64_sha256 = "37dc883a2d77a5331526331da3afc10ed796ebaae739c5d676e05614f3cd4d92"
+version = "0.0.23"
+linux_x86_64_sha256 = "22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a"
+macos_arm64_sha256 = "f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355"

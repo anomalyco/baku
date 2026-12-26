@@ -36,16 +36,16 @@ detect_blood_bin() {
         printf '%s\n' "$BLOOD_BIN"
         return 0
     fi
-    if [ "$OS" = "Linux" ] && [ -x "/home/kmdr/.local/share/blood-0.0.20/blood" ]; then
-        printf '%s\n' "/home/kmdr/.local/share/blood-0.0.20/blood"
+    if [ "$OS" = "Linux" ] && [ -x "/home/kmdr/.local/share/blood-0.0.23/blood" ]; then
+        printf '%s\n' "/home/kmdr/.local/share/blood-0.0.23/blood"
         return 0
     fi
-    if [ "$OS" = "Darwin" ] && [ -x "/Users/kmdr/.local/share/blood-0.0.20/blood" ]; then
-        printf '%s\n' "/Users/kmdr/.local/share/blood-0.0.20/blood"
+    if [ "$OS" = "Darwin" ] && [ -x "/Users/kmdr/.local/share/blood-0.0.23/blood" ]; then
+        printf '%s\n' "/Users/kmdr/.local/share/blood-0.0.23/blood"
         return 0
     fi
-    if [ -n "${HOME:-}" ] && [ -x "$HOME/.local/share/blood-0.0.20/blood" ]; then
-        printf '%s\n' "$HOME/.local/share/blood-0.0.20/blood"
+    if [ -n "${HOME:-}" ] && [ -x "$HOME/.local/share/blood-0.0.23/blood" ]; then
+        printf '%s\n' "$HOME/.local/share/blood-0.0.23/blood"
         return 0
     fi
     command -v blood 2>/dev/null || true
