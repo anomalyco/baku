@@ -5383,6 +5383,43 @@ pub fn write_diag(
 /// Exact lock-file record bytes expected by `ba_supervisor::liveness::unix::probe`.
 pub fn life_lock_record(pid: u32) -> Vec<u8> {
     let started_at = now_secs();
+    #[cfg(windows)]
+    let record = {
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+        let mut creation = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let mut exit = creation;
+        let mut kernel = creation;
+        let mut user = creation;
+        // SAFETY: the current-process pseudo-handle is always valid and all four FILETIMEs are writable.
+        let ok = unsafe {
+            GetProcessTimes(
+                GetCurrentProcess(),
+                &mut creation,
+                &mut exit,
+                &mut kernel,
+                &mut user,
+            )
+        };
+        if ok != 0 {
+            let created_at =
+                (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime);
+            json!({
+                "pid": pid,
+                "started_at": started_at,
+                "process_created_at": created_at,
+            })
+        } else {
+            json!({
+                "pid": pid,
+                "started_at": started_at,
+            })
+        }
+    };
+    #[cfg(not(windows))]
     let record = json!({
         "pid": pid,
         "started_at": started_at,

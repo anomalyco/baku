@@ -60,9 +60,18 @@ priv fn hotload_is_lower_hex(b: u8) -> bool {
     (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
 }
 
+priv fn hotload_is_sep(b: u8) -> bool {
+    b == 47u8 || (std.os.windows() && b == 92u8)
+}
+
 priv fn hotload_trim_trailing_slash(s: str) -> str {
     let n = s.len()
-    while n > 1u64 && s.byte(n - 1u64) == 47u8 {
+    let min_len = if std.os.windows() && n >= 3u64 && s.byte(1u64) == 58u8 && hotload_is_sep(s.byte(2u64)) {
+        3u64
+    } else {
+        1u64
+    }
+    while n > min_len && hotload_is_sep(s.byte(n - 1u64)) {
         n = n - 1u64
     }
     if n == s.len() {
@@ -74,11 +83,7 @@ priv fn hotload_trim_trailing_slash(s: str) -> str {
 
 priv fn hotload_join_cache_dir(root: str) -> str {
     let base = hotload_trim_trailing_slash(root)
-    if base == "/" {
-        "/blood-cache"
-    } else {
-        "${base}/blood-cache"
-    }
+    std.path.join(base, "blood-cache")
 }
 
 priv fn hotload_split_parent_name(path: str) -> Option<(str, str)> {
@@ -90,7 +95,7 @@ priv fn hotload_split_parent_name(path: str) -> Option<(str, str)> {
     let slash: u64 = 0u64
     let i: u64 = 0u64
     while i < n {
-        if path.byte(i) == 47u8 {
+        if hotload_is_sep(path.byte(i)) {
             found = true
             slash = i
         }
@@ -100,7 +105,13 @@ priv fn hotload_split_parent_name(path: str) -> Option<(str, str)> {
         return .None
     }
     let bytes = std.bytes.of_str(path)
-    let parent_end = if slash == 0u64 { 1u64 } else { slash }
+    let parent_end = if slash == 0u64 {
+        1u64
+    } else if std.os.windows() && slash == 2u64 && path.byte(1u64) == 58u8 {
+        3u64
+    } else {
+        slash
+    }
     let parent = try {
         std.text.from_utf8_slice(bytes[0u64..parent_end])?
     } catch {

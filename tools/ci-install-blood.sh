@@ -45,6 +45,7 @@ toolchain_file="$here/blood-toolchain.toml"
 version=""
 linux_x86_64_sha256=""
 macos_arm64_sha256=""
+windows_x86_64_sha256=""
 
 re_blank='^[[:space:]]*(#.*)?$'
 re_kv='^[[:space:]]*([a-z0-9_]+)[[:space:]]*=[[:space:]]*"([^"]*)"[[:space:]]*(#.*)?$'
@@ -71,6 +72,10 @@ while IFS= read -r line || [[ -n "$line" ]]; do
       [[ -z "$macos_arm64_sha256" ]] || die "duplicate key 'macos_arm64_sha256' in $toolchain_file"
       macos_arm64_sha256="$val"
       ;;
+    windows_x86_64_sha256)
+      [[ -z "$windows_x86_64_sha256" ]] || die "duplicate key 'windows_x86_64_sha256' in $toolchain_file"
+      windows_x86_64_sha256="$val"
+      ;;
     *)
       die "unexpected key '$key' in $toolchain_file"
       ;;
@@ -82,6 +87,7 @@ re_sha256='^[0-9a-f]{64}$'
 [[ "$version" =~ $re_semver ]] || die "invalid or missing version in $toolchain_file: '$version'"
 [[ "$linux_x86_64_sha256" =~ $re_sha256 ]] || die "invalid or missing linux_x86_64_sha256 in $toolchain_file"
 [[ "$macos_arm64_sha256" =~ $re_sha256 ]] || die "invalid or missing macos_arm64_sha256 in $toolchain_file"
+[[ "$windows_x86_64_sha256" =~ $re_sha256 ]] || die "invalid or missing windows_x86_64_sha256 in $toolchain_file"
 
 case "$(uname -s):$(uname -m)" in
   Linux:x86_64)

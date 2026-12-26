@@ -175,14 +175,14 @@ priv fn rend_wait_reap(pid: i64, grace_ns: u64) -> bool needs { Os } {
     if pid <= 0i64 {
         return true
     }
-    let start = Os.monotonic_ns()
+    let start = std.perf.now_ns()
     let status = Vec.filled(2u64, 0i32)
     loop {
         let rc = Os.waitpid_nb(pid, mut status)
         if rc != 0 {
             return true
         }
-        let now = Os.monotonic_ns()
+        let now = std.perf.now_ns()
         if now >= start && (now - start) >= grace_ns {
             return false
         }
@@ -325,7 +325,7 @@ priv fn rend_stderr_log_path(runtime_root: str, session_id: str, seq: u64) -> st
     let slot_s = ""
     std.text.push_u64(mut slot_s, slot)
     let sid = if session_id.is_empty() { "default" } else { session_id }
-    "${runtime_root}/logs/${sid}.renderer-${slot_s}.log"
+    std.path.join(std.path.join(runtime_root, "logs"), "${sid}.renderer-${slot_s}.log")
 }
 
 priv fn rend_spawn_child(mut st: RendState, cfg_path: str, rt_root: str) -> Option<str> needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
@@ -385,7 +385,7 @@ priv fn rend_spawn_child(mut st: RendState, cfg_path: str, rt_root: str) -> Opti
     st.pid = pid
     st.parent_fd = parent_fd
     st.is_idle = false
-    st.last_used_ns = Os.monotonic_ns()
+    st.last_used_ns = std.perf.now_ns()
     .None
 }
 
@@ -443,7 +443,7 @@ priv fn rend_handle_call(h: RendHandles, input: [u8]) -> i32 needs { Os, ba_brid
             }
             let pid = st.pid
             st.is_idle = false
-            st.last_used_ns = Os.monotonic_ns()
+            st.last_used_ns = std.perf.now_ns()
             rend_save_state(h, st)
             Os.mutex_unlock(h.mtx)
             rend_write_spawn_reply(true, pid)
@@ -460,7 +460,7 @@ priv fn rend_handle_call(h: RendHandles, input: [u8]) -> i32 needs { Os, ba_brid
         }
         let pid = st.pid
         st.is_idle = false
-        st.last_used_ns = Os.monotonic_ns()
+        st.last_used_ns = std.perf.now_ns()
         rend_save_state(h, st)
         Os.mutex_unlock(h.mtx)
         rend_write_spawn_reply(false, pid)
@@ -490,7 +490,7 @@ priv fn rend_handle_call(h: RendHandles, input: [u8]) -> i32 needs { Os, ba_brid
         }
         let pid = st.pid
         st.is_idle = false
-        st.last_used_ns = Os.monotonic_ns()
+        st.last_used_ns = std.perf.now_ns()
         rend_save_state(h, st)
         Os.mutex_unlock(h.mtx)
         rend_write_spawn_reply(false, pid)
@@ -580,7 +580,7 @@ priv fn rend_handle_call(h: RendHandles, input: [u8]) -> i32 needs { Os, ba_brid
             buf
         }
 
-        st.last_used_ns = Os.monotonic_ns()
+        st.last_used_ns = std.perf.now_ns()
         rend_save_state(h, st)
         Os.mutex_unlock(h.mtx)
 
@@ -628,7 +628,7 @@ priv fn rend_tick_inner(h: RendHandles, idle_frame: [u8]) -> i32 needs { Os } {
         Os.mutex_unlock(h.mtx)
         return 0
     }
-    let now = Os.monotonic_ns()
+    let now = std.perf.now_ns()
     if !idle_frame.is_empty() {
         if !rend_write_frame(st.parent_fd, idle_frame, REND_IDLE_WRITE_TIMEOUT_MS) {
             let (dpid, dfd) = rend_take_child(mut st)

@@ -11,5 +11,6 @@ Package {
             ]
         }
         linux: Link { libs: ["ba_ffi"] }
+        windows: Link { libs: ["ba_ffi.dll"] }
     } }
 }

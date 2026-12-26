@@ -436,7 +436,7 @@ priv fn obs_wait_reply(
                     Os.chan_close(reply_chan)
                     return .Done
                 }
-                let now = Os.monotonic_ns()
+                let now = std.perf.now_ns()
                 if now >= heartbeat_ns && now - heartbeat_ns >= OBS_HEARTBEAT_NS {
                     // Long scripts and cold GPU admission do not imply a dead actor.
                     if !obs_send_idle(mut s) {
@@ -444,7 +444,7 @@ priv fn obs_wait_reply(
                         Os.chan_close(reply_chan)
                         return .Err { message: "write failed" }
                     }
-                    heartbeat_ns = Os.monotonic_ns()
+                    heartbeat_ns = std.perf.now_ns()
                 }
             },
         }
@@ -458,7 +458,7 @@ priv fn obs_loop_inner(
     interval_ms: u64,
     mut cursor_submitted: bool,
 ) -> Option<str> needs { Os, ba_bridge.Bridge } {
-    let heartbeat_ns = Os.monotonic_ns()
+    let heartbeat_ns = std.perf.now_ns()
     let seen: u64 = 0u64
     let interval_ns = obs_ms_to_ns_sat(interval_ms)
 
@@ -524,16 +524,16 @@ priv fn obs_loop_inner(
             if obs_send_sample(mut s, sample_bin) is .Some(err) {
                 return .Some(err)
             }
-            heartbeat_ns = Os.monotonic_ns()
+            heartbeat_ns = std.perf.now_ns()
         }
 
         if interval_ms == 0u64 {
             return .None
         }
 
-        let deadline_ns = obs_sat_add_u64(Os.monotonic_ns(), interval_ns)
+        let deadline_ns = obs_sat_add_u64(std.perf.now_ns(), interval_ns)
         loop {
-            let now = Os.monotonic_ns()
+            let now = std.perf.now_ns()
             if now >= deadline_ns {
                 break
             }
@@ -547,12 +547,12 @@ priv fn obs_loop_inner(
             if ctx_is_stopping(ctx) || ctx_is_shutdown(ctx) || Os.peer_closed(s.fd) != 0 {
                 return .None
             }
-            let after = Os.monotonic_ns()
+            let after = std.perf.now_ns()
             if after >= heartbeat_ns && after - heartbeat_ns >= OBS_HEARTBEAT_NS {
                 if !obs_send_idle(mut s) {
                     return .Some("write failed")
                 }
-                heartbeat_ns = Os.monotonic_ns()
+                heartbeat_ns = std.perf.now_ns()
             }
         }
     }

@@ -994,6 +994,7 @@ int main(void) {
         .arg("-pthread")
         .arg(&c_src)
         .arg(root.join("blood/ba-daemon/os_rt.c"))
+        .arg(root.join("blood/ba-daemon/os_posix.c"))
         .arg("-o")
         .arg(&prog);
     if cfg!(target_os = "linux") {
@@ -4682,6 +4683,7 @@ int main(void) {
         .arg("-pthread")
         .arg(&c_src)
         .arg(root.join("blood/ba-daemon/os_rt.c"))
+        .arg(root.join("blood/ba-daemon/os_posix.c"))
         .arg("-o")
         .arg(&prog);
     if cfg!(target_os = "linux") {

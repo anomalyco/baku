@@ -26,10 +26,8 @@ priv fn bsl_find_all(items: Vec<str>, key: str) -> Vec<str> {
     out
 }
 
-priv fn test_setenv(key: str, val: str) needs { Os } {
-    let kb = str_to_bytes(key)
-    let vb = str_to_bytes(val)
-    assert Os.setenv(kb, vb) == 0
+priv fn test_setenv(key: str, val: str) needs { std.sys.Env.TestControl } {
+    std.sys.Env.Test.set(key, val)
 }
 
 test "parse_bool matches truthy and falsy values" {
@@ -483,7 +481,7 @@ test "observe mailbox init, FIFO push/pop, retain, limit, and free drain" {
 }
 
 test "lifecycle_unclaimed_lease_ns parses BAKU_UNCLAIMED" {
-    provide { std.sys.Host, Os } {
+    provide { std.sys.Env.Test } {
         let sec: u64 = 1000000000u64
         test_setenv("BAKU_UNCLAIMED", "")
         assert lifecycle_unclaimed_lease_ns() == 0u64

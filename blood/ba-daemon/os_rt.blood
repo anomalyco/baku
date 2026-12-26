@@ -31,10 +31,8 @@ pub extern service Os {
     fn thread_spawn(kind: u32, arg: u64, detached: i32) -> u64 = "ba_os_thread_spawn";
     fn thread_join(handle: u64) -> i32 = "ba_os_thread_join";
     fn sleep_ms(ms: u64) = "ba_os_sleep_ms";
-    fn monotonic_ns() -> u64 = "ba_os_monotonic_ns";
     fn realtime_ns() -> u64 = "ba_os_realtime_ns";
     fn getpid() -> u32 = "ba_os_getpid";
-    fn rss_bytes() -> u64 = "ba_os_rss_bytes";
     fn random_u64() -> u64 = "ba_os_random_u64";
 
     // 64-bit atomics
@@ -58,13 +56,10 @@ pub extern service Os {
     // Mutex & monotonic condvar
     fn mutex_new() -> u64 = "ba_os_mutex_new";
     fn mutex_lock(h: u64) = "ba_os_mutex_lock";
-    fn mutex_trylock(h: u64) -> i32 = "ba_os_mutex_trylock";
     fn mutex_unlock(h: u64) = "ba_os_mutex_unlock";
     fn mutex_free(h: u64) = "ba_os_mutex_free";
     fn cond_new() -> u64 = "ba_os_cond_new";
-    fn cond_wait(c: u64, m: u64) = "ba_os_cond_wait";
     fn cond_timedwait_ms(c: u64, m: u64, ms: u64) -> i32 = "ba_os_cond_timedwait_ms";
-    fn cond_signal(c: u64) = "ba_os_cond_signal";
     fn cond_broadcast(c: u64) = "ba_os_cond_broadcast";
     fn cond_free(c: u64) = "ba_os_cond_free";
 
@@ -111,12 +106,10 @@ pub extern service Os {
     // AF_UNIX sockets, poll, SCM_RIGHTS, SHM
     fn listen_unix(path: [u8], backlog: i32) -> i32 = "ba_os_listen_unix";
     fn accept_unix(listen_fd: i32) -> i32 = "ba_os_accept_unix";
-    fn connect_unix(path: [u8]) -> i32 = "ba_os_connect_unix";
     fn socketpair(mut out2: [i32]) -> i32 = "ba_os_socketpair";
     fn close_fd(fd: i32) = "ba_os_close";
     fn shutdown_fd(fd: i32, how: i32) -> i32 = "ba_os_shutdown_fd";
     fn set_blocking(fd: i32, blocking: i32) -> i32 = "ba_os_set_blocking";
-    fn set_cloexec(fd: i32, on: i32) -> i32 = "ba_os_set_cloexec";
     fn dup_cloexec(fd: i32) -> i32 = "ba_os_dup_cloexec";
     fn read_exact(fd: i32, mut buf: [u8], n: u64, timeout_ms: i32) -> i64 = "ba_os_read_exact";
     fn write_all(fd: i32, buf: [u8], timeout_ms: i32) -> i64 = "ba_os_write_all";
@@ -142,24 +135,16 @@ pub extern service Os {
     fn stat_id(path: [u8], mut out16: [u8]) -> i32 = "ba_os_stat_id";
     fn fstat_id(fd: i32, mut out16: [u8]) -> i32 = "ba_os_fstat_id";
     fn unlink_path(path: [u8]) -> i32 = "ba_os_unlink";
-    fn mkdir_p_0700(path: [u8]) -> i32 = "ba_os_mkdir_p_0700";
-    fn mkdir_parent_0700(path: [u8]) -> i32 = "ba_os_mkdir_parent_0700";
-    fn write_atomic(path: [u8], data: [u8]) -> i32 = "ba_os_write_atomic";
-    fn read_file(path: [u8]) -> i32 = "ba_os_read_file";
-    fn file_exists(path: [u8]) -> i32 = "ba_os_file_exists";
     fn is_regular_file(path: [u8]) -> i32 = "ba_os_is_regular_file";
     fn install_signals() -> i32 = "ba_os_install_signals";
     fn signal_received() -> i32 = "ba_os_signal_received";
     fn close_inherited_fds() = "ba_os_close_inherited_fds";
     fn flush_stdout() = "ba_os_flush_stdout";
-    fn setenv(k: [u8], v: [u8]) -> i32 = "ba_os_setenv";
-    fn ct_eq(a: [u8], b: [u8]) -> i32 = "ba_os_ct_eq";
     fn dlopen_nodelete(path: [u8]) -> u64 = "ba_os_dlopen_nodelete";
     fn dlsym(handle: u64, name: [u8]) -> u64 = "ba_os_dlsym";
     fn dlerror() -> i32 = "ba_os_dlerror";
     fn call_u64_fn0(fn_addr: u64) -> u64 = "ba_os_call_u64_fn0";
     fn spawn_worker(exe: [u8], argv_bsl: [u8], env_bsl: [u8], unset_bsl: [u8], pass_fd: i32, target_fd: i32, stderr_path: [u8], stdout_null: i32) -> i64 = "ba_os_spawn_worker";
-    fn spawn_with_fd(exe: [u8], argv_bsl: [u8], env_bsl: [u8], pass_fd: i32, target_fd: i32, stderr_path: [u8]) -> i64 = "ba_os_spawn_with_fd";
     fn waitpid_nb(pid: i64, mut out_status: [i32]) -> i32 = "ba_os_waitpid_nb";
     fn kill_pid(pid: i64, sig: i32) -> i32 = "ba_os_kill";
     fn exit_now(code: i32) = "ba_os_exit_now";
@@ -298,28 +283,13 @@ pub fn os_fstat_pair(fd: i32) -> Option<(u64, u64)> needs { Os } {
     .Some((dev, ino))
 }
 
-pub fn os_read_file_bytes(path: str) -> Option<Vec<u8>> needs { Os } {
-    let pb = std.bytes.of_str(path)
-    if Os.read_file(pb) != 0 {
-        return .None
-    }
-    let data = os_tls_bytes()
-    .Some(move data)
-}
-
-pub fn os_write_atomic_str(path: str, data: [u8]) -> bool needs { Os } {
-    let pb = std.bytes.of_str(path)
-    Os.write_atomic(pb, data) == 0
+pub fn os_rss_bytes() -> u64 {
+    std.perf.rss_bytes() ?? 0u64
 }
 
 pub fn os_unlink_str(path: str) -> bool needs { Os } {
     let pb = std.bytes.of_str(path)
     Os.unlink_path(pb) == 0
-}
-
-pub fn os_file_exists_str(path: str) -> bool needs { Os } {
-    let pb = std.bytes.of_str(path)
-    Os.file_exists(pb) != 0
 }
 
 pub fn os_is_regular_file_str(path: str) -> bool needs { Os } {
@@ -343,10 +313,8 @@ pub fn os_socketpair() -> Option<(i32, i32)> needs { Os } {
     .Some((out[0], out[1]))
 }
 
-pub fn os_ct_eq_str(a: str, b: str) -> bool needs { Os } {
-    let ab = std.bytes.of_str(a)
-    let bb = std.bytes.of_str(b)
-    Os.ct_eq(ab, bb) == 1
+pub fn os_ct_eq_str(a: str, b: str) -> bool {
+    std.crypto.ct_eq(std.bytes.of_str(a), std.bytes.of_str(b))
 }
 
 pub fn os_write_stdout(text: str) -> bool needs { std.sys.Stdio } {

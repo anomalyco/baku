@@ -7,7 +7,7 @@ Package {
         Dep { name: "baku_client", allow_ffi: true, caps: [.Net, .Fs, .Clock, .Env] }
     ]
     ffi: .Some { value: Ffi {
-        symbols: ["ba_eng_*", "ba_farm_run", "ba_cli_dispatch", "baku_poll_fds", "baku_scm_*", "connect"]
+        symbols: ["ba_eng_*", "ba_farm_run", "ba_cli_dispatch", "baku_poll_fds", "baku_scm_*"]
         macos: Link {
             libs: ["ba_ffi"]
             ld_flags: [
@@ -16,5 +16,6 @@ Package {
             ]
         }
         linux: Link { libs: ["ba_ffi", "pthread", "dl"] }
+        windows: Link { libs: ["ba_ffi.dll", "ws2_32", "advapi32", "bcrypt"] }
     } }
 }

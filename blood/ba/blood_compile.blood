@@ -85,6 +85,9 @@ pub fn direct_baku_package_manifest() -> str {
     s.push("                \"-Wl,-rpath,@loader_path/../lib\"\n")
     s.push("            ]\n")
     s.push("        }\n")
+    s.push("        windows: Link {\n")
+    s.push("            libs: [\"ba_ffi.dll\"]\n")
+    s.push("        }\n")
     s.push("    } }\n")
     s.push("}\n")
     s
@@ -609,19 +612,31 @@ fn env_nonempty(name: str) -> Option<str> needs { std.sys.Env } {
     }
 }
 
+fn home_dir_env() -> Option<str> needs { std.sys.Env } {
+    if env_nonempty("HOME") is .Some(h) {
+        return .Some(move h)
+    }
+    if std.os.windows() {
+        return env_nonempty("USERPROFILE")
+    }
+    .None
+}
+
 fn blood_version_fix_hint() -> str needs { ba_bridge.Bridge, std.sys.Env } {
+    let exe_name = "blood${std.os.EXE_SUFFIX}"
     let default_dir = "~/.local/share/blood-${EXPECTED_BLOOD_VERSION}"
-    if env_nonempty("HOME") is .Some(home) {
+    if home_dir_env() is .Some(home) {
         let local_dir = std.path.join(home, ".local/share/blood-${EXPECTED_BLOOD_VERSION}")
-        let local_bin = std.path.join(local_dir, "blood")
+        let local_bin = std.path.join(local_dir, exe_name)
         if is_exec_file(local_bin) {
             return "Expected blood ${EXPECTED_BLOOD_VERSION}. Found a matching binary at '${local_bin}': set BLOOD='${local_bin}' (or BA_BLOOD_BIN='${local_bin}'), or prepend '${local_dir}' to PATH."
         }
     }
-    "Expected blood ${EXPECTED_BLOOD_VERSION}. Set BLOOD=/path/to/blood (or BA_BLOOD_BIN=/path/to/blood), or prepend ${default_dir} to PATH."
+    "Expected blood ${EXPECTED_BLOOD_VERSION}. Set BLOOD=/path/to/${exe_name} (or BA_BLOOD_BIN=/path/to/${exe_name}), or prepend ${default_dir} to PATH."
 }
 
 pub fn discover_blood() -> str needs { ba_bridge.Bridge, std.sys.Env } fails { CompileFailure } {
+    let exe_name = "blood${std.os.EXE_SUFFIX}"
     let env_keys = Vec.new<str>()
     env_keys.push("BAKU_BLOOD")
     env_keys.push("BLOOD")
@@ -642,35 +657,45 @@ pub fn discover_blood() -> str needs { ba_bridge.Bridge, std.sys.Env } fails { C
     if rt_current_exe() == 0 {
         let cur = canonicalize_or(ba_bridge.take_out_str())
         if parent_dir_opt(cur) is .Some(dir) {
-            let cand = std.path.join(dir, "blood")
+            let cand = std.path.join(dir, exe_name)
             if is_exec_file(cand) {
                 return canonicalize_or(cand)
             }
         }
     }
 
-    if env_nonempty("HOME") is .Some(home) {
-        let pinned = std.path.join(home, ".local/share/blood-${EXPECTED_BLOOD_VERSION}/blood")
+    if std.os.windows() {
+        if env_nonempty("LOCALAPPDATA") is .Some(local) {
+            let cand = std.path.join(local, "Programs/Blood/bin/${exe_name}")
+            if is_exec_file(cand) {
+                return canonicalize_or(cand)
+            }
+        }
+    }
+
+    if home_dir_env() is .Some(home) {
+        let pinned = std.path.join(home, ".local/share/blood-${EXPECTED_BLOOD_VERSION}/${exe_name}")
         if is_exec_file(pinned) {
             return canonicalize_or(pinned)
         }
     }
 
     if env_nonempty("PATH") is .Some(path_var) {
-        let dirs = path_var.split(":")
+        let sep = if std.os.windows() { ";" } else { ":" }
+        let dirs = path_var.split(sep)
         for dir in dirs {
             if dir.is_empty() {
                 continue
             }
-            let cand = std.path.join(dir, "blood")
+            let cand = std.path.join(dir, exe_name)
             if is_exec_file(cand) {
                 return canonicalize_or(cand)
             }
         }
     }
 
-    if env_nonempty("HOME") is .Some(home) {
-        let cand = std.path.join(home, ".local/bin/blood")
+    if home_dir_env() is .Some(home) {
+        let cand = std.path.join(home, ".local/bin/${exe_name}")
         if is_exec_file(cand) {
             return canonicalize_or(cand)
         }
@@ -687,7 +712,7 @@ pub fn discover_libba_ffi(dll_ext: str) -> (str, str)
     needs { ba_bridge.Bridge, std.sys.Fs, std.sys.Env }
     fails { CompileFailure }
 {
-    let lib_name = "libba_ffi.${dll_ext}"
+    let lib_name = if std.os.windows() { "ba_ffi.dll.lib" } else { "libba_ffi.${dll_ext}" }
     if env_nonempty("BAKU_LIB_DIR") is .Some(explicit) {
         let cand = std.path.join(explicit, lib_name)
         if is_file_path(cand) {
@@ -1235,12 +1260,20 @@ fn compile_under_lock(
     argv.push("-o")
     argv.push(tmp_so.clone())
 
+    let path_sep = if std.os.windows() { ";" } else { ":" }
     let lib_path_val = match env_nonempty("LIBRARY_PATH") {
-        .Some(existing) => "${lib_dir}:${existing}",
+        .Some(existing) => "${lib_dir}${path_sep}${existing}",
         .None => lib_dir.clone(),
     }
     let env_kv = Vec.new<str>()
     ba_bridge.push_kv(mut env_kv, "LIBRARY_PATH", lib_path_val)
+    if std.os.windows() {
+        let msvc_lib_val = match env_nonempty("LIB") {
+            .Some(existing) => "${lib_dir};${existing}",
+            .None => lib_dir.clone(),
+        }
+        ba_bridge.push_kv(mut env_kv, "LIB", msvc_lib_val)
+    }
 
     let rc = rt_run_process(
         ba_bridge.encode_bsl(argv),

@@ -48,7 +48,7 @@ pub fn diag_heartbeat_thread() needs { Os, ba_bridge.Bridge } {
     let meta = ctx_get_meta(ctx)
     let pid = Os.getpid()
     let ticks: u32 = 0u32
-    let last = Os.rss_bytes()
+    let last = os_rss_bytes()
     while Os.atomic_load(ctx.diag_stop) == 0u64 {
         Os.sleep_ms(100u64)
         ticks = ticks + 1u32
@@ -56,7 +56,7 @@ pub fn diag_heartbeat_thread() needs { Os, ba_bridge.Bridge } {
             continue
         }
         ticks = 0u32
-        let cur = Os.rss_bytes()
+        let cur = os_rss_bytes()
         if cur > 0u64 {
             last = cur
         }

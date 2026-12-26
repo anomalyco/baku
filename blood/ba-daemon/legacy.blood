@@ -194,7 +194,7 @@ priv fn legacy_job_is_terminal(state: u8) -> bool {
 ///   2 + lp(cmd) + lp(job_id) + lp(stage) -> running background job
 priv fn legacy_write_running_view(mut w: BinWriter, ctx: DaemonCtx) needs { Os } {
     if ctx_get_running(ctx) is .Some((cmd, _req_id, started_ns)) {
-        let now = Os.monotonic_ns()
+        let now = std.perf.now_ns()
         let ms = if now <= started_ns { 0u64 } else { (now - started_ns) / 1000000u64 }
         w.write_u8(1u8)
         w.write_lp_str(cmd)
@@ -430,7 +430,7 @@ pub fn legacy_serve_conn(
             .Err => break,
         }
 
-        let started_ns = Os.monotonic_ns()
+        let started_ns = std.perf.now_ns()
 
         // Decode envelope via PROTO_LEGACY_DECODE.
         let drc = ba_bridge.Bridge.eng_proto(ba_bridge.PROTO_LEGACY_DECODE, raw_req)
@@ -468,7 +468,7 @@ pub fn legacy_serve_conn(
 
         // Constant-time token auth (respects explicit --token "").
         if meta.has_token && (!has_tok || !os_ct_eq_str(req_tok, meta.token)) {
-            let eb = proto_elapsed_ms_bits(started_ns, Os.monotonic_ns())
+            let eb = proto_elapsed_ms_bits(started_ns, std.perf.now_ns())
             let resp = legacy_encode_auth_err(has_id, req_id, eb)
             if !proto_write_legacy_frame(fd, resp) {
                 break
@@ -486,7 +486,7 @@ pub fn legacy_serve_conn(
                 }
                 continue
             }
-            let eb = proto_elapsed_ms_bits(started_ns, Os.monotonic_ns())
+            let eb = proto_elapsed_ms_bits(started_ns, std.perf.now_ns())
             let err = ba_bridge.take_err_str()
             let resp = legacy_encode_err(has_id, req_id, "INTERNAL_ERROR", err, "", "", false, eb)
             if !proto_write_legacy_frame(fd, resp) {
@@ -523,7 +523,7 @@ pub fn legacy_serve_conn(
         let entered = false
         if !effective_probe {
             if !ctx_in_flight_enter(ctx) {
-                let eb = proto_elapsed_ms_bits(started_ns, Os.monotonic_ns())
+                let eb = proto_elapsed_ms_bits(started_ns, std.perf.now_ns())
                 let resp = if ctx_is_stopping(ctx) {
                     legacy_encode_stopping(has_id, req_id, eb)
                 } else {
@@ -744,7 +744,7 @@ priv fn legacy_dispatch_session_rpc(
         return
     }
 
-    let spoke_ns = Os.monotonic_ns()
+    let spoke_ns = std.perf.now_ns()
     let gone = false
     loop {
         match os_chan_recv_timeout(reply_chan, 100i64) {
@@ -787,14 +787,14 @@ priv fn legacy_dispatch_session_rpc(
                     ctx_client_gone(ctx, cancel_h)
                     gone = true
                 } else {
-                    let now = Os.monotonic_ns()
+                    let now = std.perf.now_ns()
                     let elapsed = if now <= spoke_ns { 0u64 } else { now - spoke_ns }
                     if elapsed >= KEEPALIVE_INTERVAL_NS {
                         if !legacy_write_watch_idle(fd) {
                             ctx_client_gone(ctx, cancel_h)
                             gone = true
                         }
-                        spoke_ns = Os.monotonic_ns()
+                        spoke_ns = std.perf.now_ns()
                     }
                 }
             },
@@ -887,7 +887,7 @@ priv fn legacy_handle_park_clean(
         }
     }
 
-    let eb = proto_elapsed_ms_bits(started_ns, Os.monotonic_ns())
+    let eb = proto_elapsed_ms_bits(started_ns, std.perf.now_ns())
     let w = BinWriter.with_capacity(24u64 + req_id.len())
     legacy_write_opt_id(mut w, has_id, req_id)
     w.write_u64(eb)
@@ -928,7 +928,7 @@ priv fn legacy_handle_admitted(
     }
 
     if ctx_is_stopping(ctx) {
-        let eb = proto_elapsed_ms_bits(started_ns, Os.monotonic_ns())
+        let eb = proto_elapsed_ms_bits(started_ns, std.perf.now_ns())
         let resp = legacy_encode_stopping(has_id, req_id, eb)
         return proto_write_legacy_frame(fd, resp)
     }
@@ -955,7 +955,7 @@ priv fn legacy_try_control_plane(
         if status_blob.is_empty() {
             return .None
         }
-        let now = Os.monotonic_ns()
+        let now = std.perf.now_ns()
         let eb = proto_elapsed_ms_bits(started_ns, now)
         let uptime_ms = if now <= ctx.started_ns { 0u64 } else { (now - ctx.started_ns) / 1000000u64 }
         let w = BinWriter.with_capacity(64u64 + req_id.len() + status_blob.len())
@@ -977,7 +977,7 @@ priv fn legacy_try_control_plane(
         if !adm.is_probe {
             return .None
         }
-        let now = Os.monotonic_ns()
+        let now = std.perf.now_ns()
         let eb = proto_elapsed_ms_bits(started_ns, now)
         if legacy_validate_job(has_id, req_id, adm.cmd, adm.norm_params, eb) is .Some(err_resp) {
             return .Some(move err_resp)
@@ -1005,7 +1005,7 @@ priv fn legacy_try_control_plane(
     }
 
     if adm.cmd == "session.shutdown" {
-        let eb = proto_elapsed_ms_bits(started_ns, Os.monotonic_ns())
+        let eb = proto_elapsed_ms_bits(started_ns, std.perf.now_ns())
         if legacy_validate_job(has_id, req_id, adm.cmd, adm.norm_params, eb) is .Some(err_resp) {
             return .Some(move err_resp)
         }
@@ -1036,7 +1036,7 @@ priv fn legacy_try_control_plane(
         if cfg_blob.is_empty() {
             return .None
         }
-        let eb = proto_elapsed_ms_bits(started_ns, Os.monotonic_ns())
+        let eb = proto_elapsed_ms_bits(started_ns, std.perf.now_ns())
         if legacy_validate_job(has_id, req_id, adm.cmd, adm.norm_params, eb) is .Some(err_resp) {
             return .Some(move err_resp)
         }
@@ -1056,7 +1056,7 @@ priv fn legacy_handle_job_control(
     adm: LegacyAdmit,
     started_ns: u64,
 ) -> Vec<u8> needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
-    let eb = proto_elapsed_ms_bits(started_ns, Os.monotonic_ns())
+    let eb = proto_elapsed_ms_bits(started_ns, std.perf.now_ns())
     if legacy_validate_job(has_id, req_id, adm.cmd, adm.norm_params, eb) is .Some(err_resp) {
         return err_resp
     }
@@ -1065,7 +1065,7 @@ priv fn legacy_handle_job_control(
         let list_bin = jobs_list_bin(adm.extra_bsl)
         let w = BinWriter.with_capacity(24u64 + req_id.len() + list_bin.len())
         legacy_write_opt_id(mut w, has_id, req_id)
-        w.write_u64(proto_elapsed_ms_bits(started_ns, Os.monotonic_ns()))
+        w.write_u64(proto_elapsed_ms_bits(started_ns, std.perf.now_ns()))
         w.write_bytes(list_bin)
         return legacy_encode_ctrl(ba_bridge.CTRL_JOB_LIST, BinWriter.into_vec(move w))
     }
@@ -1080,7 +1080,7 @@ priv fn legacy_handle_job_control(
             .Some(rec) => {
                 let w = BinWriter.with_capacity(24u64 + req_id.len() + rec.len())
                 legacy_write_opt_id(mut w, has_id, req_id)
-                w.write_u64(proto_elapsed_ms_bits(started_ns, Os.monotonic_ns()))
+                w.write_u64(proto_elapsed_ms_bits(started_ns, std.perf.now_ns()))
                 w.write_bytes(rec)
                 return legacy_encode_ctrl(ba_bridge.CTRL_JOB_STATUS, BinWriter.into_vec(move w))
             },
@@ -1112,7 +1112,7 @@ priv fn legacy_handle_job_control(
         }
         let w = BinWriter.with_capacity(48u64 + req_id.len() + adm.job_id.len() + state_str.len())
         legacy_write_opt_id(mut w, has_id, req_id)
-        w.write_u64(proto_elapsed_ms_bits(started_ns, Os.monotonic_ns()))
+        w.write_u64(proto_elapsed_ms_bits(started_ns, std.perf.now_ns()))
         w.write_lp_str(adm.job_id)
         w.write_bool(cancelled)
         w.write_lp_str(state_str)
@@ -1151,7 +1151,7 @@ priv fn legacy_handle_job_wait(
     adm: LegacyAdmit,
     started_ns: u64,
 ) -> bool needs { Os, ba_bridge.Bridge } {
-    let eb0 = proto_elapsed_ms_bits(started_ns, Os.monotonic_ns())
+    let eb0 = proto_elapsed_ms_bits(started_ns, std.perf.now_ns())
     if legacy_validate_job(has_id, req_id, adm.cmd, adm.norm_params, eb0) is .Some(err_resp) {
         return proto_write_legacy_frame(fd, err_resp)
     }
@@ -1204,11 +1204,11 @@ priv fn legacy_handle_job_wait(
     let client_ok = true
     let saw_term = sub.terminal
     let term_rec = Vec.new<u8>()
-    let spoke_ns = Os.monotonic_ns()
+    let spoke_ns = std.perf.now_ns()
 
     if owns_chan {
         while !ctx_is_shutdown(ctx) {
-            let now = Os.monotonic_ns()
+            let now = std.perf.now_ns()
             if has_deadline && now >= deadline_ns {
                 timed_out = true
                 break
@@ -1228,7 +1228,7 @@ priv fn legacy_handle_job_wait(
                                 client_ok = false
                                 break
                             }
-                            spoke_ns = Os.monotonic_ns()
+                            spoke_ns = std.perf.now_ns()
                         }
                     } else if tag == 2u32 {
                         saw_term = true
@@ -1247,14 +1247,14 @@ priv fn legacy_handle_job_wait(
                 client_ok = false
                 break
             }
-            let t = Os.monotonic_ns()
+            let t = std.perf.now_ns()
             let elapsed = if t <= spoke_ns { 0u64 } else { t - spoke_ns }
             if elapsed >= KEEPALIVE_INTERVAL_NS {
                 if !legacy_write_keepalive(fd) {
                     client_ok = false
                     break
                 }
-                spoke_ns = Os.monotonic_ns()
+                spoke_ns = std.perf.now_ns()
             }
         }
 
@@ -1298,7 +1298,7 @@ priv fn legacy_handle_job_wait(
             .None => sub.record_bin,
         }
     }
-    let eb = proto_elapsed_ms_bits(started_ns, Os.monotonic_ns())
+    let eb = proto_elapsed_ms_bits(started_ns, std.perf.now_ns())
     let w = BinWriter.with_capacity(28u64 + req_id.len() + final_rec.len())
     legacy_write_opt_id(mut w, has_id, req_id)
     w.write_u64(eb)
@@ -1316,7 +1316,7 @@ priv fn legacy_submit_job(
     meta: DaemonMeta,
     started_ns: u64,
 ) -> Vec<u8> needs { Os, ba_bridge.Bridge } {
-    let eb0 = proto_elapsed_ms_bits(started_ns, Os.monotonic_ns())
+    let eb0 = proto_elapsed_ms_bits(started_ns, std.perf.now_ns())
 
     let scene_replace = adm.scene_replace || ctx_replaces_scene(adm.cmd)
     let requested_id = if adm.has_job_id { adm.job_id.clone() } else { "" }
@@ -1369,7 +1369,7 @@ priv fn legacy_submit_job(
     )
     Os.mutex_unlock(ctx.job_gate_mtx)
 
-    let eb = proto_elapsed_ms_bits(started_ns, Os.monotonic_ns())
+    let eb = proto_elapsed_ms_bits(started_ns, std.perf.now_ns())
     if !res.ok {
         let code = if res.err_code.is_empty() { "INTERNAL_ERROR" } else { res.err_code }
         let msg = if res.err_msg.is_empty() { "failed to submit job" } else { res.err_msg }
@@ -1424,7 +1424,7 @@ priv fn legacy_dispatch_sync(
     if reply_chan == 0u64 || cancel_h == 0u64 {
         if reply_chan != 0u64 { Os.chan_release(reply_chan) }
         if cancel_h != 0u64 { Os.atomic32_release(cancel_h) }
-        let eb = proto_elapsed_ms_bits(started_ns, Os.monotonic_ns())
+        let eb = proto_elapsed_ms_bits(started_ns, std.perf.now_ns())
         let resp = legacy_encode_stopping(has_id, req_id, eb)
         let _ = proto_write_legacy_frame(fd, resp)
         return false
@@ -1462,7 +1462,7 @@ priv fn legacy_dispatch_sync(
     }
 
     Os.mutex_lock(ctx.job_gate_mtx)
-    let eb0 = proto_elapsed_ms_bits(started_ns, Os.monotonic_ns())
+    let eb0 = proto_elapsed_ms_bits(started_ns, std.perf.now_ns())
     if ctx_is_stopping(ctx) {
         Os.mutex_unlock(ctx.job_gate_mtx)
         Os.chan_release(reply_chan)
@@ -1510,7 +1510,7 @@ priv fn legacy_dispatch_sync(
     // Wait on reply_chan while monitoring peer disconnect and emitting keepalives.
     // Even after disconnect, keep waiting until the actor replies/closes so the
     // caller's in_flight guard stays held until execution finishes (server.rs:1206).
-    let spoke_ns = Os.monotonic_ns()
+    let spoke_ns = std.perf.now_ns()
     let gone = false
     let keep_open = false
     loop {
@@ -1521,7 +1521,7 @@ priv fn legacy_dispatch_sync(
                         let patched = legacy_wake_reply(ctx, meta.session_id, move data, false)
                         keep_open = proto_write_legacy_frame(fd, patched)
                     } else {
-                        let eb = proto_elapsed_ms_bits(started_ns, Os.monotonic_ns())
+                        let eb = proto_elapsed_ms_bits(started_ns, std.perf.now_ns())
                         let msg = try {
                             std.text.from_utf8(data)?
                         } catch {
@@ -1548,20 +1548,20 @@ priv fn legacy_dispatch_sync(
                     ctx_client_gone(ctx, cancel_h)
                     gone = true
                 } else {
-                    let now = Os.monotonic_ns()
+                    let now = std.perf.now_ns()
                     let elapsed = if now <= spoke_ns { 0u64 } else { now - spoke_ns }
                     if elapsed >= KEEPALIVE_INTERVAL_NS {
                         if !legacy_write_keepalive(fd) {
                             ctx_client_gone(ctx, cancel_h)
                             gone = true
                         }
-                        spoke_ns = Os.monotonic_ns()
+                        spoke_ns = std.perf.now_ns()
                     }
                 }
             },
             .Closed | .Err => {
                 if !gone {
-                    let eb = proto_elapsed_ms_bits(started_ns, Os.monotonic_ns())
+                    let eb = proto_elapsed_ms_bits(started_ns, std.perf.now_ns())
                     let resp = legacy_encode_stopping(has_id, req_id, eb)
                     let _ = proto_write_legacy_frame(fd, resp)
                 }

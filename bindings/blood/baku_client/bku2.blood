@@ -19,7 +19,8 @@ pub struct PollFd {
 pub const POLLIN: i16 = 1
 
 pub extern service SceneSocket {
-    fn dial(fd: i32, address: UnixAddress, length: u32) -> i32 = "connect"
+    fn dial(fd: i32, address: UnixAddress, length: u32) -> i32 = "baku_scm_dial"
+    fn connect_unix(address: UnixAddress, length: u32) -> i32 = "baku_scm_connect_unix"
     fn poll_fds(mut fds: [PollFd], nfds: u32, timeout_ms: i32) -> i32 = "baku_poll_fds"
     fn recv_scm(fd: i32, mut buf: [u8], mut out_fds: [i32], mut out_fd_count: i32) -> i64 = "baku_scm_recv"
     fn send_scm(fd: i32, buf: [u8], pass_fd: i32) -> i64 = "baku_scm_send"
@@ -48,7 +49,13 @@ pub fn session_of(address: str) -> str {
 }
 
 pub fn runtime_dir() -> str needs { std.sys.Env } {
-    std.os.env("BAKU_RUNTIME_DIR") ?? "${std.os.env("HOME") ?? "."}/.baku"
+    if std.sys.Env.var_non_empty("BAKU_RUNTIME_DIR") is .Some(dir) { return dir }
+    if std.sys.Env.var_non_empty("BAKU_STATE_DIR") is .Some(state) {
+        return std.path.join(state, "runtime")
+    }
+    let fallback = if std.os.windows() { std.sys.Env.var_non_empty("USERPROFILE") ?? "." } else { "." }
+    let home = std.sys.Env.var_non_empty("HOME") ?? fallback
+    std.path.join(home, ".baku")
 }
 
 fn json_str_field(doc: std.json.Value, key: str) -> str {
@@ -308,11 +315,11 @@ pub fn decode_frame(mut rpc: Rpc) fails { WireError } {
     rpc.offset = rpc.total - r.raw
 }
 
-pub fn Rpc.close(mut r: Rpc) needs { std.sys.Net } {
+pub fn Rpc.close(mut r: Rpc) needs { SceneSocket } {
     if r.raw >= 0 {
-        let socket = std.os.from_raw(r.raw)
+        let fd = r.raw
         r.raw = -1
-        std.sys.Net.close(move socket) ?? ()
+        let _ = SceneSocket.close_fd(fd)
     }
 }
 
@@ -340,15 +347,20 @@ pub fn Rpc.request(mut r: Rpc, root: str, target: str, registration: Registratio
     }
     let token = if broker { "" } else { registration.token.clone() }
     r.expected = encode_query(mut request, q, target, token) ?? return false
-    let raw = std.os.Libc.socket(1, 1, 0) ?? return false
-    let fd = std.os.from_raw(raw)
-    if (try std.sys.Net.set_nonblocking(fd, true)).is_err() ||
-        SceneSocket.dial(raw, address, (path.len + 3).to_u32()) != 0 ||
-        (try std.sys.Net.send(fd, request.view_of())).is_err() {
-        std.sys.Net.close(move fd) ?? ()
-        return false
+    let raw = SceneSocket.connect_unix(address, (path.len + 3).to_u32())
+    if raw < 0 { return false }
+    let req_view = request.view_of()
+    let sent_off: u64 = 0
+    while sent_off < req_view.len {
+        let n = SceneSocket.send_scm(raw, req_view[sent_off .. req_view.len], -1)
+        if n > 0 {
+            sent_off += n.to_u64()
+        } else {
+            let _ = SceneSocket.close_fd(raw)
+            return false
+        }
     }
-    r.raw = std.os.into_raw(move fd)
+    r.raw = raw
     r.last = std.sys.Clock.now()
     true
 }
@@ -373,10 +385,13 @@ pub fn Rpc.advance(mut r: Rpc) {
     r.op = 0; r.offset = 0; r.size = 0
 }
 
-pub fn Rpc.poll(mut r: Rpc) -> i32 needs { std.sys.Net, std.sys.Clock } {
+pub fn Rpc.poll(mut r: Rpc) -> i32 needs { SceneSocket, std.sys.Clock } {
     if r.raw < 0 { return -1 }
     let start = std.sys.Clock.now()
     let deadline = start + 1800000
+    let scratch = Vec.filled(65536u64, 0u8)
+    let fd_batch = [-1i32; 16]
+    let fd_count: i32 = 0
     for _i in 0..2048u64 {
         let status = r.inspect()
         if status == 1 && r.op == OP_IDLE {
@@ -384,24 +399,23 @@ pub fn Rpc.poll(mut r: Rpc) -> i32 needs { std.sys.Net, std.sys.Clock } {
             continue
         }
         if status != 0 { return status }
-        let fd = std.os.from_raw(r.raw)
-        let received = try std.sys.Net.recv_upto(fd, mut r.rx, 262144)
-        r.raw = std.os.into_raw(move fd)
-        match received {
-            .Ok(n) => {
-                if n == 0 { return -1 }
-                r.last = std.sys.Clock.now()
-                if r.last >= deadline { return 0 }
+        let n = SceneSocket.recv_scm(r.raw, mut scratch, mut fd_batch, mut fd_count)
+        if fd_count > 0 {
+            for k in 0..fd_count.to_u64() {
+                if fd_batch[k] >= 0 { let _ = SceneSocket.close_fd(fd_batch[k]) }
             }
-            .Err(err) => {
-                if ((err.kind is .WouldBlock) || (err.kind is .Other { code } && (code == std.os.EAGAIN || code == std.os.EINTR))) {
-                    let now = std.sys.Clock.now()
-                    if now - r.last > 90000000000 { return -1 }
-                    if r.last >= start && r.rx.len() > 0 && now < deadline { continue }
-                    return 0
-                }
-                return -1
-            }
+        }
+        if n > 0 {
+            r.rx.push_bytes(scratch.view_of()[0 .. n.to_u64()])
+            r.last = std.sys.Clock.now()
+            if r.last >= deadline { return 0 }
+        } else if n == -2 {
+            let now = std.sys.Clock.now()
+            if now - r.last > 90000000000 { return -1 }
+            if r.last >= start && r.rx.len() > 0 && now < deadline { continue }
+            return 0
+        } else {
+            return -1
         }
     }
     0
@@ -1797,9 +1811,9 @@ pub fn Bku2Conn.close(mut c: Bku2Conn) needs { SceneSocket, std.sys.Net } {
     for pm in c.pools { if pm.fd >= 0 { let _ = SceneSocket.close_fd(pm.fd) } }
     c.pools.clear()
     if c.raw >= 0 {
-        let sock = std.os.from_raw(c.raw)
+        let fd = c.raw
         c.raw = -1
-        std.sys.Net.close(move sock) ?? ()
+        let _ = SceneSocket.close_fd(fd)
     }
     c.rx.clear()
     c.tx.clear()
@@ -1826,10 +1840,11 @@ pub fn Bku2Conn.attach_fd(mut c: Bku2Conn, fd: i32, auth_cap: [u8], broker_cap: 
     c.tx.push_str("BKU2")
     let auth_vec = Vec.with_capacity<u8>(auth_cap.len)
     auth_vec.push_bytes(auth_cap)
+    let hello_caps = if std.os.windows() { CAP_BMOT_CHUNKS | CAP_BSG1_SLABS } else { BKU2_ALL_CAPS }
     let hello = encode_bku2_hello(Bku2Hello {
         proto: BKU2_PROTO,
         schema_hash: bku2_schema_bytes(),
-        caps: BKU2_ALL_CAPS,
+        caps: hello_caps,
         inline_limit: BKU2_INLINE_LIMIT,
         credit_bytes: BKU2_INITIAL_CREDIT,
         auth_cap: auth_vec,
@@ -1849,16 +1864,10 @@ pub fn Bku2Conn.dial(mut c: Bku2Conn, path: str, auth_token: str, is_broker: boo
         if cap.len() != 32 { return false }
         broker_cap = cap
     }
-    let raw = std.os.Libc.socket(1, 1, 0) ?? return false
-    let fd = std.os.from_raw(raw)
-    if (try std.sys.Net.set_nonblocking(fd, true)).is_err() ||
-        SceneSocket.dial(raw, address, (path.len + 3).to_u32()) != 0 {
-        std.sys.Net.close(move fd) ?? ()
-        return false
-    }
-    let owned_raw = std.os.into_raw(move fd)
+    let raw = SceneSocket.connect_unix(address, (path.len + 3).to_u32())
+    if raw < 0 { return false }
     let token_bytes = std.bytes.of_str(auth_token)
-    c.attach_fd(owned_raw, token_bytes.view_of(), broker_cap.view_of(), now_ns)
+    c.attach_fd(raw, token_bytes.view_of(), broker_cap.view_of(), now_ns)
     c.flush_tx()
 }
 

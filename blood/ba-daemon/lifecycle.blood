@@ -236,7 +236,7 @@ priv fn lc_abort_startup(
     }
     ba_bridge.Bridge.eng_install_hooks(0u64, 0u64, 0u64)
     lc_set_engine_ready(false)
-    let rss = Os.rss_bytes()
+    let rss = os_rss_bytes()
     let peak = if rss > initial_rss { rss } else { initial_rss }
     diag_write(root, session, pid, rss, peak, false)
     bku2_free()
@@ -412,7 +412,7 @@ pub fn lifecycle_serve(opts: DaemonOptions) -> i32 needs { Os, ba_bridge.Bridge,
 
     // 2. Prune stale scratch dirs, write initial diagnostics, warn on network fs.
     let _ = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_PRUNE_STALE_SCRATCH, root_bytes)
-    let initial_rss = Os.rss_bytes()
+    let initial_rss = os_rss_bytes()
     diag_write(root, session, pid, initial_rss, initial_rss, false)
 
     if ba_bridge.Bridge.eng_runtime(ba_bridge.RT_RUNTIME_FS_NETWORK, root_bytes) == 0 {
@@ -540,7 +540,7 @@ pub fn lifecycle_serve(opts: DaemonOptions) -> i32 needs { Os, ba_bridge.Bridge,
     ctx_set_life_lock_fd(ctx, lock_fd)
     Os.atomic_store(ctx.life_lock_ok, 1u64)
     ctx_set_listen_fd(ctx, listen_fd)
-    let cur_rss = Os.rss_bytes()
+    let cur_rss = os_rss_bytes()
     let start_peak = if cur_rss > initial_rss { cur_rss } else { initial_rss }
     Os.atomic_store(ctx.peak_rss, start_peak)
     ctx_install(ctx)
@@ -616,7 +616,7 @@ pub fn lifecycle_serve(opts: DaemonOptions) -> i32 needs { Os, ba_bridge.Bridge,
         Os.exit_now(3i32)
         return 3
     }
-    let final_rss = Os.rss_bytes()
+    let final_rss = os_rss_bytes()
     let prev_peak = Os.atomic_load(ctx.peak_rss)
     let final_peak = if final_rss > prev_peak { final_rss } else { prev_peak }
     diag_write(root, session, pid, final_rss, final_peak, result.ok)

@@ -89,6 +89,8 @@ param(
 
     [switch] $Pack,
 
+    [switch] $BloodHost,
+
     [switch] $VerifyGates
 )
 
@@ -681,29 +683,6 @@ try {
             Stop-Build 'vendored ufbx license missing: crates/ufbx-write/vendor/LICENSE'
         }
 
-        Push-Location -Path $root
-        try {
-            # Stamps both binaries without touching Cargo.toml, as the shell script does.
-            $env:BAKU_VERSION = $Version
-            & cargo build --release --locked -p ba-cli -p ba-daemon
-            if ($LASTEXITCODE -ne 0) { Stop-Build "cargo build failed (exit $LASTEXITCODE)" }
-        } finally {
-            Pop-Location
-        }
-
-        $targetRoot = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else {
-            [IO.Path]::Combine($root, 'target')
-        }
-        if (-not [IO.Path]::IsPathRooted($targetRoot)) {
-            $targetRoot = [IO.Path]::Combine($root, $targetRoot)
-        }
-        $target = [IO.Path]::Combine($targetRoot, 'release')
-        foreach ($exe in @('ba.exe', 'ba-daemon.exe')) {
-            if (-not (Test-Path -LiteralPath ([IO.Path]::Combine($target, $exe)) -PathType Leaf)) {
-                Stop-Build "cargo built no $exe in $target"
-            }
-        }
-
         $stageParent = if ($StageOnly) { [IO.Path]::Combine($Out, 'stage') } else {
             [IO.Path]::Combine([IO.Path]::GetTempPath(), "baku-release-$([guid]::NewGuid().ToString('N'))")
         }
@@ -716,9 +695,70 @@ try {
             New-Item -ItemType Directory -Force -Path ([IO.Path]::Combine($package, $dir)) | Out-Null
         }
 
-        foreach ($exe in @('ba.exe', 'ba-daemon.exe')) {
-            $program = [IO.Path]::Combine($target, $exe)
-            Copy-Item -LiteralPath $program -Destination ([IO.Path]::Combine($package, 'bin')) -Force
+        $bloodBin = if ($env:BLOOD) { $env:BLOOD } else { $env:BA_BLOOD_BIN }
+        $useBloodHost = $BloodHost -or (-not [string]::IsNullOrWhiteSpace($bloodBin))
+        $env:BAKU_VERSION = $Version
+        if ($useBloodHost) {
+            $bloodTmp = [IO.Path]::Combine([IO.Path]::GetTempPath(), "baku-blood-host-$([guid]::NewGuid().ToString('N'))")
+            try {
+                if ([string]::IsNullOrWhiteSpace($bloodBin)) {
+                    $bloodInstall = [IO.Path]::Combine($bloodTmp, 'toolchain')
+                    $bloodBin = (& ([IO.Path]::Combine($PSScriptRoot, 'ci-install-blood.ps1')) $bloodInstall | Out-String).Trim()
+                    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($bloodBin)) {
+                        Stop-Build "ci-install-blood.ps1 failed (exit $LASTEXITCODE)"
+                    }
+                }
+                $hostOut = [IO.Path]::Combine($bloodTmp, 'host')
+                $savedLocked = $env:CARGO_LOCKED
+                try {
+                    $env:CARGO_LOCKED = 'true'
+                    & ([IO.Path]::Combine($PSScriptRoot, 'build-blood-host.ps1')) -Out $hostOut -Blood $bloodBin
+                    if ($LASTEXITCODE -ne 0) {
+                        Stop-Build "build-blood-host.ps1 failed (exit $LASTEXITCODE)"
+                    }
+                } finally {
+                    $env:CARGO_LOCKED = $savedLocked
+                }
+                foreach ($file in @('ba.exe', 'ba-daemon.exe', 'ba_ffi.dll')) {
+                    $src = [IO.Path]::Combine($hostOut, 'bin', $file)
+                    if (-not (Test-Path -LiteralPath $src -PathType Leaf)) {
+                        Stop-Build "build-blood-host.ps1 produced no bin\$file"
+                    }
+                    Copy-Item -LiteralPath $src -Destination ([IO.Path]::Combine($package, 'bin')) -Force
+                }
+                $srcImpLib = [IO.Path]::Combine($hostOut, 'lib', 'ba_ffi.dll.lib')
+                if (Test-Path -LiteralPath $srcImpLib -PathType Leaf) {
+                    Copy-Item -LiteralPath $srcImpLib -Destination ([IO.Path]::Combine($package, 'lib')) -Force
+                }
+            } finally {
+                if (Test-Path -LiteralPath $bloodTmp) {
+                    Remove-Item -LiteralPath $bloodTmp -Recurse -Force -ErrorAction SilentlyContinue
+                }
+            }
+        } else {
+            Push-Location -Path $root
+            try {
+                # Stamps both binaries without touching Cargo.toml, as the shell script does.
+                & cargo build --release --locked -p ba-cli -p ba-daemon
+                if ($LASTEXITCODE -ne 0) { Stop-Build "cargo build failed (exit $LASTEXITCODE)" }
+            } finally {
+                Pop-Location
+            }
+
+            $targetRoot = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else {
+                [IO.Path]::Combine($root, 'target')
+            }
+            if (-not [IO.Path]::IsPathRooted($targetRoot)) {
+                $targetRoot = [IO.Path]::Combine($root, $targetRoot)
+            }
+            $target = [IO.Path]::Combine($targetRoot, 'release')
+            foreach ($exe in @('ba.exe', 'ba-daemon.exe')) {
+                $program = [IO.Path]::Combine($target, $exe)
+                if (-not (Test-Path -LiteralPath $program -PathType Leaf)) {
+                    Stop-Build "cargo built no $exe in $target"
+                }
+                Copy-Item -LiteralPath $program -Destination ([IO.Path]::Combine($package, 'bin')) -Force
+            }
         }
         # FFmpeg 8 and MSVC CRT runtime DLLs beside the executables.
         Get-ChildItem -LiteralPath $nativeBin -File -Filter '*.dll' | ForEach-Object {

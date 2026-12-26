@@ -4,9 +4,12 @@ Package {
     test_caps: [.Net, .Fs, .Clock, .Env, .Stdio, .Process]
     deps: []
     ffi: .Some { value: Ffi {
-        symbols: ["baku_poll_fds", "baku_scm_*", "connect"]
+        symbols: ["baku_poll_fds", "baku_scm_*"]
         common: Link {
             c_sources: ["bku2_scm.c"]
+        }
+        windows: Link {
+            libs: ["ws2_32", "advapi32", "bcrypt"]
         }
     } }
 }

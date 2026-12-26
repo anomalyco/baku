@@ -180,7 +180,7 @@ priv fn decode_meta(raw: [u8]) -> DaemonMeta {
 /// `parked_gpu`: 0 = None, 1 = Some(false), 2 = Some(true).
 /// `unclaimed_lease_ns`: 0 = no lease.
 pub fn ctx_new(meta: DaemonMeta, parked_gpu: u8, unclaimed_lease_ns: u64) -> DaemonCtx needs { Os } {
-    let now = Os.monotonic_ns()
+    let now = std.perf.now_ns()
     let has_lease = unclaimed_lease_ns > 0u64
     let deadline = if has_lease { sat_add_u64(now, unclaimed_lease_ns) } else { 0u64 }
     let downgrade = parked_gpu == 2u8 && !meta.gpu
@@ -206,7 +206,7 @@ pub fn ctx_new(meta: DaemonMeta, parked_gpu: u8, unclaimed_lease_ns: u64) -> Dae
         producer_gen: Os.atomic_new(0u64),
         last_work_ns: Os.atomic_new(now),
         started_ns: now,
-        peak_rss: Os.atomic_new(Os.rss_bytes()),
+        peak_rss: Os.atomic_new(os_rss_bytes()),
         active_threads: Os.atomic_new(0u64),
         park_mtx: Os.mutex_new(),
         park_closed: Os.atomic_new(0u64),
@@ -712,7 +712,7 @@ pub fn ctx_unclaimed_remaining_ns(ctx: DaemonCtx) -> Option<u64> needs { Os } {
     if !has {
         return .None
     }
-    let now = Os.monotonic_ns()
+    let now = std.perf.now_ns()
     if now >= deadline {
         .Some(0u64)
     } else {
@@ -755,17 +755,17 @@ pub fn ctx_update_runtime_flags(
 }
 
 pub fn ctx_mark_work(ctx: DaemonCtx) needs { Os } {
-    Os.atomic_store(ctx.last_work_ns, Os.monotonic_ns())
+    Os.atomic_store(ctx.last_work_ns, std.perf.now_ns())
 }
 
 pub fn ctx_idle_elapsed_ns(ctx: DaemonCtx) -> u64 needs { Os } {
     let last = Os.atomic_load(ctx.last_work_ns)
-    let now = Os.monotonic_ns()
+    let now = std.perf.now_ns()
     if now <= last { 0u64 } else { now - last }
 }
 
 pub fn ctx_update_peak_rss(ctx: DaemonCtx) -> u64 needs { Os } {
-    let cur = Os.rss_bytes()
+    let cur = os_rss_bytes()
     loop {
         let prev = Os.atomic_load(ctx.peak_rss)
         if cur <= prev {
@@ -852,7 +852,7 @@ pub fn ctx_shutdown_all_streams_rw(ctx: DaemonCtx) needs { Os } {
 // --- Currently running synchronous request & client disconnect cancel ---
 
 pub fn ctx_set_running(ctx: DaemonCtx, cmd: str, req_id: str, cancel_h: u64) needs { Os } {
-    let now = Os.monotonic_ns()
+    let now = std.perf.now_ns()
     let w = BinWriter.with_capacity(64u64)
     w.write_lp_str(cmd)
     w.write_lp_str(req_id)
@@ -938,14 +938,14 @@ pub fn ctx_thread_leave(ctx: DaemonCtx) needs { Os } {
 }
 
 pub fn ctx_wait_threads(ctx: DaemonCtx, timeout_ms: u64) -> bool needs { Os } {
-    let start_ns = Os.monotonic_ns()
+    let start_ns = std.perf.now_ns()
     let max_v: u64 = 18446744073709551615u64
     let dur_ns = if timeout_ms > max_v / 1000000u64 { max_v } else { timeout_ms * 1000000u64 }
     let deadline_ns = sat_add_u64(start_ns, dur_ns)
 
     Os.mutex_lock(ctx.threads_mtx)
     while Os.atomic_load(ctx.active_threads) > 0u64 {
-        let now = Os.monotonic_ns()
+        let now = std.perf.now_ns()
         if now >= deadline_ns {
             Os.mutex_unlock(ctx.threads_mtx)
             return false

@@ -1166,7 +1166,7 @@ priv fn jq_wait_blocking(job_id: str, timeout_ms: u64) -> (bool, bool, Vec<u8>) 
         return (false, false, Vec.new<u8>())
     }
     let fallback_sid = jq_current_session_id()
-    let start_ns = Os.monotonic_ns()
+    let start_ns = std.perf.now_ns()
     let max_u64: u64 = 18446744073709551615u64
     let timeout_ns: u64 = if timeout_ms > max_u64 / 1000000u64 {
         max_u64
@@ -1190,7 +1190,7 @@ priv fn jq_wait_blocking(job_id: str, timeout_ms: u64) -> (bool, bool, Vec<u8>) 
             Os.mutex_unlock(h.mtx)
             return (true, false, move view)
         }
-        let now_ns = Os.monotonic_ns()
+        let now_ns = std.perf.now_ns()
         if now_ns >= deadline_ns {
             let m = jq_load_meta(h)
             let qp = jq_queue_pos(m, rec.state, rec.seq)

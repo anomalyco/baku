@@ -33,8 +33,13 @@ fn parent_dir(path: str) -> Option<str> {
 }
 
 fn has_libba_ffi(dir: str) -> bool needs { std.sys.Fs } {
-    path_exists(std.path.join(dir, "libba_ffi.so")) ||
-        path_exists(std.path.join(dir, "libba_ffi.dylib"))
+    if std.os.windows() {
+        path_exists(std.path.join(dir, "ba_ffi.dll.lib")) ||
+            path_exists(std.path.join(dir, "ba_ffi.dll"))
+    } else {
+        path_exists(std.path.join(dir, "libba_ffi.so")) ||
+            path_exists(std.path.join(dir, "libba_ffi.dylib"))
+    }
 }
 
 fn has_blood_sdk(dir: str) -> bool needs { std.sys.Fs } {
@@ -72,7 +77,7 @@ pub fn find_sibling_daemon() -> Option<str> needs { ba_bridge.Bridge, std.sys.En
     let .Some(dir) = exe_dir() else {
         return .None
     }
-    let cand = std.path.join(dir, "ba-daemon")
+    let cand = std.path.join(dir, "ba-daemon${std.os.EXE_SUFFIX}")
     if is_exec(cand) {
         return .Some(cand)
     }
@@ -143,12 +148,29 @@ pub fn find_blood_sdk_dir() -> Option<str>
             }
         }
     }
-    if std.sys.Env.var("HOME") is .Some(home) {
-        if !home.is_empty() {
-            let cand = std.path.join(home, ".local/share/baku/current/bindings/blood")
-            if has_blood_sdk(cand) {
-                return .Some(canonical_or_self(cand))
+    if std.os.windows() {
+        if std.sys.Env.var("LOCALAPPDATA") is .Some(local) {
+            if !local.is_empty() {
+                let c1 = std.path.join(local, "baku/current/bindings/blood")
+                if has_blood_sdk(c1) {
+                    return .Some(canonical_or_self(c1))
+                }
+                let c2 = std.path.join(local, "Programs/baku/bindings/blood")
+                if has_blood_sdk(c2) {
+                    return .Some(canonical_or_self(c2))
+                }
             }
+        }
+    }
+    let home_opt = std.sys.Env.var_non_empty("HOME")
+    let home_eff: Option<str> = match home_opt {
+        .Some(h) => .Some(h),
+        .None => if std.os.windows() { std.sys.Env.var_non_empty("USERPROFILE") } else { .None },
+    }
+    if home_eff is .Some(home) {
+        let cand = std.path.join(home, ".local/share/baku/current/bindings/blood")
+        if has_blood_sdk(cand) {
+            return .Some(canonical_or_self(cand))
         }
     }
     .None

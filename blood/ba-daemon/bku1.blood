@@ -6,7 +6,7 @@ namespace ba_daemon
 //   1. 12-byte envelope + body read (EOF -> 0x80 id=0 "failed to fill whole buffer")
 //   2. Pre-auth validation (header, FLAG_TOKEN/FLAG_PEER prefix, opcode, 0x1f empty
 //      body, and PROTO_BKU1_VALIDATE) -> byte-for-byte 0x80 id=0 BEFORE auth (P-BH-13)
-//   3. Constant-time token auth via Os.ct_eq (incl. explicit --token "") and
+//   3. Constant-time token auth via std.crypto.ct_eq (incl. explicit --token "") and
 //      rejection of FLAG_PEER -> 0x80 id=req.id "AUTH_ERROR" (P-BH-11)
 //   4. 0x1f HostCaps (-> 0x9f) answered directly on the connection thread via RT_DIRECT_ABI_INFO
 //      with zero actor hop and zero ctx_mark_work (P-BH-6, P-BH-8)
@@ -78,7 +78,7 @@ pub fn bku1_serve_conn(
         }
     }
 
-    // Step 3: constant-time auth via Os.ct_eq (rejects FLAG_PEER; respects --token "").
+    // Step 3: constant-time auth via std.crypto.ct_eq (rejects FLAG_PEER; respects --token "").
     if !check_bku1_auth_os(meta.has_token, meta.token, prefix) {
         let _ = proto_write_all(fd, encode_bku1_error(hdr.id, BKU1_ERR_AUTH))
         return
@@ -272,7 +272,7 @@ priv fn bku1_serve_actor_rpc(
         return
     }
 
-    let last_ns = Os.monotonic_ns()
+    let last_ns = std.perf.now_ns()
     loop {
         match os_chan_recv_timeout(reply_chan, 100i64) {
             .Msg { tag, data, .. } => {
@@ -294,7 +294,7 @@ priv fn bku1_serve_actor_rpc(
                     ctx_client_gone(ctx, cancel_h)
                     break
                 }
-                let now = Os.monotonic_ns()
+                let now = std.perf.now_ns()
                 let elapsed = if now <= last_ns { 0u64 } else { now - last_ns }
                 if elapsed >= KEEPALIVE_INTERVAL_NS {
                     let hb = bku1_make_heartbeat(id)
@@ -302,7 +302,7 @@ priv fn bku1_serve_actor_rpc(
                         ctx_client_gone(ctx, cancel_h)
                         break
                     }
-                    last_ns = Os.monotonic_ns()
+                    last_ns = std.perf.now_ns()
                 }
             },
             .Closed | .Err => {

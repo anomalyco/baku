@@ -13,12 +13,20 @@ Package {
             c_flags: ["-std=c11", "-Wall", "-Wextra", "-Werror", "-Wpedantic"]
         }
         macos: Link {
+            c_sources: ["os_posix.c"]
             libs: ["ba_ffi"]
             ld_flags: [
                 "-Wl,-rpath,@executable_path/../lib"
                 "-Wl,-rpath,@loader_path/../lib"
             ]
         }
-        linux: Link { libs: ["ba_ffi", "pthread", "dl"] }
+        linux: Link {
+            c_sources: ["os_posix.c"]
+            libs: ["ba_ffi", "pthread", "dl"]
+        }
+        windows: Link {
+            c_sources: ["os_win32.c"]
+            libs: ["ba_ffi.dll", "ws2_32", "bcrypt", "advapi32"]
+        }
     } }
 }

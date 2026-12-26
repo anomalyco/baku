@@ -24,7 +24,7 @@ use ba_ffi::{BA_HOST_API, BaBloodEntryFn, BaStatus};
 use ba_protocol::{CommandError, ErrorCode, GpuMode};
 use serde_json::{Map, Value, json};
 use std::{
-    ffi::{CStr, CString, c_char, c_void},
+    ffi::{CStr, CString, c_char},
     fs,
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
@@ -564,24 +564,126 @@ struct InvokeOutcome {
 }
 
 #[cfg(unix)]
+fn plugin_file_id(plugin: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(plugin).ok().map(|m| (m.dev(), m.ino()))
+}
+
+#[cfg(windows)]
+fn plugin_file_id(plugin: &Path) -> Option<(u64, u64)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    let file = std::fs::File::open(plugin).ok()?;
+    // SAFETY: POD struct zero-initialized before `GetFileInformationByHandle` fills it.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: `file` stays open for the duration of the call.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut info) } == 0 {
+        return None;
+    }
+    let idx = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    Some((u64::from(info.dwVolumeSerialNumber), idx))
+}
+
+#[cfg(unix)]
+fn open_plugin_pinned(plugin: &Path) -> Result<usize, CommandError> {
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = CString::new(plugin.as_os_str().as_bytes()).map_err(|_| {
+        CommandError::new(ErrorCode::ValidationError, "plugin path contains NUL byte")
+    })?;
+    // Clear stale loader error state on this thread.
+    // SAFETY: `dlerror` takes no parameters and returns thread-local state.
+    unsafe {
+        let _ = libc::dlerror();
+    }
+    let flags = libc::RTLD_NOW | libc::RTLD_LOCAL | libc::RTLD_NODELETE;
+    // SAFETY: `c_path` is a verified canonical shared library path inside `<runtime>/blood-cache`.
+    let opened = unsafe { libc::dlopen(c_path.as_ptr(), flags) };
+    if opened.is_null() {
+        let err = unsafe {
+            let p = libc::dlerror();
+            if p.is_null() {
+                "unknown dlopen failure".to_owned()
+            } else {
+                CStr::from_ptr(p).to_string_lossy().into_owned()
+            }
+        };
+        return Err(CommandError::new(
+            ErrorCode::InternalError,
+            format!("dlopen failed for '{}': {err}", plugin.display()),
+        ));
+    }
+    Ok(opened as usize)
+}
+
+#[cfg(windows)]
+fn open_plugin_pinned(plugin: &Path) -> Result<usize, CommandError> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::HMODULE;
+    use windows_sys::Win32::System::LibraryLoader::{
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_PIN, GetModuleHandleExW,
+        LoadLibraryW,
+    };
+    let mut wide: Vec<u16> = plugin.as_os_str().encode_wide().collect();
+    if wide.contains(&0) {
+        return Err(CommandError::new(
+            ErrorCode::ValidationError,
+            "plugin path contains NUL byte",
+        ));
+    }
+    wide.push(0);
+    // SAFETY: `wide` is a NUL-terminated verified canonical `.dll` path inside `<runtime>/blood-cache`.
+    let opened = unsafe { LoadLibraryW(wide.as_ptr()) };
+    if opened.is_null() {
+        let err = std::io::Error::last_os_error();
+        return Err(CommandError::new(
+            ErrorCode::InternalError,
+            format!("LoadLibraryW failed for '{}': {err}", plugin.display()),
+        ));
+    }
+    // Pin the module for the process lifetime (Windows counterpart of `RTLD_NODELETE`).
+    let mut pinned: HMODULE = std::ptr::null_mut();
+    // SAFETY: `opened` is a live module base address in this process.
+    unsafe {
+        let _ = GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+            opened.cast::<u16>(),
+            &mut pinned,
+        );
+    }
+    Ok(opened as usize)
+}
+
+#[cfg(unix)]
+unsafe fn lookup_plugin_sym(handle: usize, name: &CStr) -> usize {
+    // SAFETY: `handle` is a live pinned `dlopen` handle; `name` is NUL-terminated.
+    (unsafe { libc::dlsym(handle as *mut std::ffi::c_void, name.as_ptr()) }) as usize
+}
+
+#[cfg(windows)]
+unsafe fn lookup_plugin_sym(handle: usize, name: &CStr) -> usize {
+    use windows_sys::Win32::Foundation::HMODULE;
+    use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
+    // SAFETY: `handle` is a live pinned `HMODULE`; `name` is NUL-terminated ASCII.
+    let proc = unsafe { GetProcAddress(handle as HMODULE, name.as_ptr().cast::<u8>()) };
+    proc.map_or(0, |f| f as usize)
+}
+
+#[cfg(any(unix, windows))]
 fn dlopen_and_invoke(plugin: &Path, scene_handle: u64) -> Result<InvokeOutcome, CommandError> {
     use std::collections::HashMap;
-    use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::MetadataExt;
     use std::sync::{Mutex, OnceLock};
 
-    // Blood 0.0.20 cdylibs register a pthread TSD destructor (`__blood_arena_thread_dtor`)
-    // via `pthread_key_create` without calling `pthread_key_delete`. Unmapping the image on
-    // `dlclose` leaves a dangling destructor pointer that segfaults when a non-main actor
-    // pthread exits (`__nptl_deallocate_tsd`). Keep images mapped with `RTLD_NODELETE` and
-    // reuse handles keyed by `(path, dev, ino)` so repeated invocations of the same
-    // content-addressed plugin do not allocate extra `pthread_key_t` slots.
+    // Blood cdylibs register thread-local destructors (e.g. `__blood_arena_thread_dtor`)
+    // without unregistering them on unload. Keep images pinned for the process lifetime
+    // (`RTLD_NODELETE` on Unix, `GET_MODULE_HANDLE_EX_FLAG_PIN` on Windows) and reuse
+    // handles keyed by `(path, dev/volume, ino/file_index)`.
     type PluginKey = (PathBuf, u64, u64);
     static LOADED_PLUGINS: OnceLock<Mutex<HashMap<PluginKey, usize>>> = OnceLock::new();
 
-    let cache_key = std::fs::metadata(plugin)
-        .ok()
-        .map(|m| (plugin.to_path_buf(), m.dev(), m.ino()));
+    let cache_key = plugin_file_id(plugin).map(|(a, b)| (plugin.to_path_buf(), a, b));
     let cached = cache_key.as_ref().and_then(|key| {
         LOADED_PLUGINS
             .get_or_init(|| Mutex::new(HashMap::new()))
@@ -592,52 +694,28 @@ fn dlopen_and_invoke(plugin: &Path, scene_handle: u64) -> Result<InvokeOutcome, 
     });
 
     let handle = if let Some(addr) = cached {
-        addr as *mut c_void
+        addr
     } else {
-        let c_path = CString::new(plugin.as_os_str().as_bytes()).map_err(|_| {
-            CommandError::new(ErrorCode::ValidationError, "plugin path contains NUL byte")
-        })?;
-        // Clear stale loader error state on this thread.
-        // SAFETY: `dlerror` takes no parameters and returns thread-local state.
-        unsafe {
-            let _ = libc::dlerror();
-        }
-        let flags = libc::RTLD_NOW | libc::RTLD_LOCAL | libc::RTLD_NODELETE;
-        // SAFETY: `c_path` is a verified canonical shared library path inside `<runtime>/blood-cache`.
-        let opened = unsafe { libc::dlopen(c_path.as_ptr(), flags) };
-        if opened.is_null() {
-            let err = unsafe {
-                let p = libc::dlerror();
-                if p.is_null() {
-                    "unknown dlopen failure".to_owned()
-                } else {
-                    CStr::from_ptr(p).to_string_lossy().into_owned()
-                }
-            };
-            return Err(CommandError::new(
-                ErrorCode::InternalError,
-                format!("dlopen failed for '{}': {err}", plugin.display()),
-            ));
-        }
+        let opened = open_plugin_pinned(plugin)?;
         if let Some(key) = cache_key {
             LOADED_PLUGINS
                 .get_or_init(|| Mutex::new(HashMap::new()))
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(key, opened as usize);
+                .insert(key, opened);
         }
         opened
     };
 
-    unsafe fn sym<T: Copy>(handle: *mut c_void, name: &CStr) -> Option<T> {
-        debug_assert_eq!(size_of::<T>(), size_of::<*mut c_void>());
-        // SAFETY: `handle` is live; `name` is a static NUL-terminated C string.
-        let raw = unsafe { libc::dlsym(handle, name.as_ptr()) };
-        if raw.is_null() {
+    unsafe fn sym<T: Copy>(handle: usize, name: &CStr) -> Option<T> {
+        debug_assert_eq!(size_of::<T>(), size_of::<usize>());
+        // SAFETY: `handle` is live and pinned; `name` is a static NUL-terminated C string.
+        let raw = unsafe { lookup_plugin_sym(handle, name) };
+        if raw == 0 {
             None
         } else {
-            // SAFETY: function pointer size matches `*mut c_void` on Unix platforms.
-            Some(unsafe { std::mem::transmute_copy::<*mut c_void, T>(&raw) })
+            // SAFETY: function pointer size matches `usize` on supported 64-bit platforms.
+            Some(unsafe { std::mem::transmute_copy::<usize, T>(&raw) })
         }
     }
 
@@ -843,11 +921,11 @@ unsafe fn invoke_preloaded(
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn dlopen_and_invoke(_plugin: &Path, _scene_handle: u64) -> Result<InvokeOutcome, CommandError> {
     Err(CommandError::new(
         ErrorCode::InvalidState,
-        "program.run hot-loading is currently supported on Unix (Linux and macOS)",
+        "program.run hot-loading is currently supported on Linux, macOS, and Windows",
     ))
 }
 

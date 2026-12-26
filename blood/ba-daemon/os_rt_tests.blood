@@ -148,9 +148,9 @@ test "os_rt write_all respects deadline on full blocking socketpair" {
             assert w > 0i64
             loops = loops + 1u64
         }
-        let t0 = Os.monotonic_ns()
+        let t0 = std.perf.now_ns()
         let rc = Os.write_all(a, chunk, 80i32)
-        let elapsed_ms = (Os.monotonic_ns() - t0) / 1000000u64
+        let elapsed_ms = (std.perf.now_ns() - t0) / 1000000u64
         assert rc == -1i64
         assert elapsed_ms >= 50u64 && elapsed_ms < 2000u64
 
@@ -238,7 +238,7 @@ test "os_rt shm_create_pair and dup_cloexec" {
 }
 
 test "os_rt flock, stat_id, write_atomic, and listen_unix dir refusal" {
-    provide { Os } {
+    provide { std.sys.SystemFs, Os } {
         let base = test_tmp_path("fs")
         let lock_path = "${base}/s.lock"
         let lpb = str_to_bytes(lock_path)
@@ -270,25 +270,25 @@ test "os_rt flock, stat_id, write_atomic, and listen_unix dir refusal" {
         Os.flock_unlock_close(fd)
         assert Os.flock_probe(lpb) == 0
 
-        // write_atomic + read_file
-        let data_path = "${base}/state.bin"
+        // write_atomic + read_file (native Blood std.sys.Fs)
+        let data_path = std.path.join(base, "state.bin")
         let payload = str_to_bytes("atomic-bytes-v1")
-        assert os_write_atomic_str(data_path, payload)
-        assert os_file_exists_str(data_path)
-        let .Some(read_back) = os_read_file_bytes(data_path) else {
+        assert (try std.sys.Fs.write_atomic(data_path, payload)).is_ok()
+        assert std.sys.Fs.exists(data_path) ?? false
+        let .Ok(read_back) = try std.sys.Fs.read(data_path) else {
             assert false
             return
         }
         assert bytes_eq(read_back, payload)
         assert os_unlink_str(data_path)
-        assert !os_file_exists_str(data_path)
+        assert !(std.sys.Fs.exists(data_path) ?? true)
 
         // P-BH-2: listen_unix on an existing directory MUST fail and keep the directory.
-        let dir_path = "${base}/existing_dir"
+        let dir_path = std.path.join(base, "existing_dir")
         let dpb = str_to_bytes(dir_path)
-        assert Os.mkdir_p_0700(dpb) == 0
+        assert (try std.sys.Fs.make_dir_all(dir_path)).is_ok()
         assert Os.listen_unix(dpb, 16) == -1
-        assert os_file_exists_str(dir_path)
+        assert std.sys.Fs.exists(dir_path) ?? false
     }
 }
 

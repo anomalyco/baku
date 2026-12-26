@@ -351,7 +351,7 @@ pub fn check_bku1_auth(expected_has_token: bool, expected_token: str, prefix: Bk
     }
 }
 
-/// Runtime BKU1 authorization check backed by C11 volatile `Os.ct_eq`.
+/// Runtime BKU1 authorization check backed by `std.crypto.ct_eq`.
 /// Rejects broker-only `FLAG_PEER`, and when `expected_has_token` is true
 /// requires `FLAG_TOKEN` to be present and equal even for explicit `--token ""`.
 pub fn check_bku1_auth_os(

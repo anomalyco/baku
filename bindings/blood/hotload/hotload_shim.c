@@ -5,7 +5,11 @@
 
 #if defined(_WIN32)
 #define BA_HIDDEN
+#if defined(_MSC_VER)
 #define BA_TLS __declspec(thread)
+#else
+#define BA_TLS _Thread_local
+#endif
 #else
 #define BA_HIDDEN __attribute__((visibility("hidden")))
 #define BA_TLS __thread

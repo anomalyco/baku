@@ -677,7 +677,7 @@ pub fn parse_args(argv: Vec<str>) -> Result<Parsed, ParseError>
     needs { std.sys.Env, std.sys.Stdio } {
     let env_native = env_enabled("BA_NATIVE")
     let env_daemon = env_enabled("BA_DAEMON") || env_enabled("BA_LEGACY_BLENDER")
-    let home = std.sys.Env.var("HOME") ?? ""
+    let home = std.sys.Env.var_non_empty("HOME") ?? (if std.os.windows() { std.sys.Env.var_non_empty("USERPROFILE") ?? "" } else { "" })
     let cwd = std.sys.Env.var("PWD") ?? ""
     let res = parse_args_with_env(argv, env_native, env_daemon, home, cwd)
     match res {

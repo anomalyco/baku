@@ -684,12 +684,13 @@ pub fn bku2_serve_conn(
     // Constant-time session token verification on <session>.sock (incl. --token "").
     if meta.has_token {
         let expected = str_to_bytes(meta.token)
-        if Os.ct_eq(auth_cap, expected) != 1 {
+        if !std.crypto.ct_eq(auth_cap, expected) {
             return
         }
     }
 
-    let negotiated_caps = client_caps & BKU2_ALL_LOCAL_CAPS
+    let server_caps = if std.os.windows() { BKU2_ALL_REMOTE_CAPS } else { BKU2_ALL_LOCAL_CAPS }
+    let negotiated_caps = client_caps & server_caps
     let s = bku2_sess_new(fd, negotiated_caps, client_inline, meta.runtime_root)
 
     // Queue server Hello immediately as the very first frame on Control lane.
@@ -1233,7 +1234,7 @@ priv fn bku2_sched_ingest(
 }
 
 priv fn bku2_send_with_fd(sock_fd: i32, combined: [u8], scm_fd: i32) -> bool needs { Os } {
-    let start_ns = Os.monotonic_ns()
+    let start_ns = std.perf.now_ns()
     let timeout_ns: u64 = 30000000000u64
     let sent: u64 = 0u64
     loop {
@@ -1243,7 +1244,7 @@ priv fn bku2_send_with_fd(sock_fd: i32, combined: [u8], scm_fd: i32) -> bool nee
             break
         }
         if n == -2i64 {
-            let now = Os.monotonic_ns()
+            let now = std.perf.now_ns()
             if now > start_ns && now - start_ns >= timeout_ns {
                 return false
             }
@@ -1410,7 +1411,7 @@ priv fn bku2_mark_sub_rev(s: Bku2Sess, topic: u8, rev: u64) needs { Os } {
                         let w = BinWriter.with_capacity(24u64 + subj.len())
                         w.write_u16(max_hz)
                         w.write_u64(rev)
-                        w.write_u64(Os.monotonic_ns())
+                        w.write_u64(std.perf.now_ns())
                         w.write_lp_str(subj)
                         let _ = Os.kv_put(s.subs_kv, k, BinWriter.into_vec(move w))
                     }
@@ -1505,7 +1506,7 @@ pub fn bku2_sub_thread(arg: u64) needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
         let due_subjs = Vec.new<str>()
         let due_bases = Vec.new<u64>()
 
-        let now = Os.monotonic_ns()
+        let now = std.perf.now_ns()
         Os.mutex_lock(s.subs_mtx)
         let keys = os_kv_keys(s.subs_kv)
         let i: u64 = 0u64
