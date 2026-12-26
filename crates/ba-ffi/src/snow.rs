@@ -3670,7 +3670,7 @@ mod tests {
         assert!(cache::has_frame(dir.path(), 0));
         assert!(cache::has_frame(dir.path(), 17));
         for f in [0u32, 17, 42] {
-            let expected = cache::decode(&cache::encode(&synthetic_snow_frame(f, 3_000)).unwrap()).unwrap();
+            let expected = cache::decode(&cache::encode_v2(&synthetic_snow_frame(f, 3_000)).unwrap()).unwrap();
             let reloaded = cache::read_frame(dir.path(), f).unwrap();
             assert_eq!(reloaded, expected);
         }

@@ -9,7 +9,7 @@ use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::thread::{self, JoinHandle};
 
-pub const MAGIC: [u8; 8] = *b"BSNOW001";
+const MAGIC: [u8; 8] = *b"BSNOW001";
 pub const MAGIC_V2: [u8; 8] = *b"BSNOW002";
 pub const HEADER_SIZE: usize = 128;
 const V2_HEADER_SIZE: usize = 32 + HEADER_SIZE;
@@ -373,7 +373,8 @@ fn parse_header_meta(bytes: &[u8]) -> SnowResult<(Header, Layout)> {
     Ok((header, layout))
 }
 
-pub fn header(bytes: &[u8]) -> SnowResult<Header> {
+#[cfg(test)]
+fn header(bytes: &[u8]) -> SnowResult<Header> {
     parse_header(bytes).map(|(header, _)| header)
 }
 
@@ -776,7 +777,7 @@ fn encode_air(air_out: &mut [u8], air: &[AirborneSnow]) -> SnowResult<()> {
     Ok(())
 }
 
-pub fn encode(frame: &SnowFrame) -> SnowResult<Vec<u8>> {
+fn encode(frame: &SnowFrame) -> SnowResult<Vec<u8>> {
     let mesh = &frame.mesh;
     let has_stain = !mesh.stain.is_empty();
     let has_glaze = !mesh.glaze.is_empty();
@@ -1062,10 +1063,10 @@ fn check_padding(bytes: &[u8], layout: &Layout) -> SnowResult<()> {
 }
 
 pub fn decode(bytes: &[u8]) -> SnowResult<SnowFrame> {
-    if bytes.get(..8) == Some(MAGIC_V2.as_slice()) {
-        return decode_v2(bytes, None);
+    if bytes.get(..8) != Some(MAGIC_V2.as_slice()) {
+        return Err(corrupt("bad .bsnow magic (expected BSNOW002)"));
     }
-    decode_v1(bytes)
+    decode_v2(bytes, None)
 }
 
 fn decode_v1(bytes: &[u8]) -> SnowResult<SnowFrame> {
@@ -1855,40 +1856,36 @@ fn parse_v2_dedup_table(
     Ok(records)
 }
 
-/// Return the external `chunks/*.bchk` hashes referenced by a `.bsnow` frame.
-/// Returns an empty list for `BSNOW001` and self-contained (inline) `BSNOW002` frames.
+/// Return the external `chunks/*.bchk` hashes referenced by a `BSNOW002` frame.
+/// Returns an empty list for self-contained (inline) `BSNOW002` frames.
 pub fn referenced_chunks(bytes: &[u8]) -> SnowResult<Vec<[u8; 32]>> {
-    if bytes.get(..8) == Some(MAGIC_V2.as_slice()) {
-        let (flags, chunk_count, raw_len, _) = parse_v2_header(bytes)?;
-        if flags & V2_FLAG_DEDUP == 0 {
-            return Ok(Vec::new());
-        }
-        let records = parse_v2_dedup_table(bytes, chunk_count, raw_len)?;
-        Ok(records.into_iter().map(|(hash, _)| hash).collect())
-    } else if bytes.get(..8) == Some(MAGIC.as_slice()) {
-        Ok(Vec::new())
-    } else {
-        Err(corrupt("bad .bsnow magic"))
+    if bytes.get(..8) != Some(MAGIC_V2.as_slice()) {
+        return Err(corrupt("bad .bsnow magic (expected BSNOW002)"));
     }
+    let (flags, chunk_count, raw_len, _) = parse_v2_header(bytes)?;
+    if flags & V2_FLAG_DEDUP == 0 {
+        return Ok(Vec::new());
+    }
+    let records = parse_v2_dedup_table(bytes, chunk_count, raw_len)?;
+    Ok(records.into_iter().map(|(hash, _)| hash).collect())
 }
 
-/// Decode a `BSNOW001` or `BSNOW002` frame using a caller-supplied chunk lookup
+/// Decode a `BSNOW002` frame using a caller-supplied chunk lookup
 /// (for example, slices inside a verified memory-mapped farm bundle).
 pub fn decode_with_chunks<'a>(
     bytes: &[u8],
     mut lookup: impl FnMut(&[u8; 32]) -> SnowResult<&'a [u8]>,
 ) -> SnowResult<SnowFrame> {
-    if bytes.get(..8) == Some(MAGIC_V2.as_slice()) {
-        decode_v2_with(bytes, |hash, out| {
-            let blob = lookup(hash)?;
-            let (&codec, stored) = blob
-                .split_first()
-                .ok_or_else(|| corrupt("empty BSNOW002 chunk blob"))?;
-            zstd_decompress_into(codec, stored, out)
-        })
-    } else {
-        decode_v1(bytes)
+    if bytes.get(..8) != Some(MAGIC_V2.as_slice()) {
+        return Err(corrupt("bad .bsnow magic (expected BSNOW002)"));
     }
+    decode_v2_with(bytes, |hash, out| {
+        let blob = lookup(hash)?;
+        let (&codec, stored) = blob
+            .split_first()
+            .ok_or_else(|| corrupt("empty BSNOW002 chunk blob"))?;
+        zstd_decompress_into(codec, stored, out)
+    })
 }
 
 fn decode_v2(bytes: &[u8], dir: Option<&Path>) -> SnowResult<SnowFrame> {
@@ -1979,7 +1976,7 @@ fn decode_v2_with(
     }
 }
 
-/// Fast O(1) presence check for a cached `BSNOW001` or `BSNOW002` frame without
+/// Fast O(1) presence check for a cached `BSNOW002` frame without
 /// reading or decompressing the frame payload.
 pub fn has_frame(dir: &Path, frame: u32) -> bool {
     use std::io::Read;
@@ -1987,7 +1984,7 @@ pub fn has_frame(dir: &Path, frame: u32) -> bool {
     let Ok(meta) = fs::symlink_metadata(&path) else {
         return false;
     };
-    if !meta.is_file() || meta.len() < HEADER_SIZE as u64 {
+    if !meta.is_file() || meta.len() < V2_HEADER_SIZE as u64 {
         return false;
     }
     let Ok(mut file) = File::open(&path) else {
@@ -1997,7 +1994,7 @@ pub fn has_frame(dir: &Path, frame: u32) -> bool {
     if file.read_exact(&mut magic).is_err() {
         return false;
     }
-    magic == MAGIC || (magic == MAGIC_V2 && meta.len() >= V2_HEADER_SIZE as u64)
+    magic == MAGIC_V2
 }
 
 pub fn write_frame(dir: &Path, frame: &SnowFrame) -> SnowResult<PathBuf> {
@@ -2031,11 +2028,10 @@ pub fn read_frame(dir: &Path, frame: u32) -> SnowResult<SnowFrame> {
         )));
     }
     let bytes = fs::read(&path)?;
-    if bytes.get(..8) == Some(MAGIC_V2.as_slice()) {
-        decode_v2(&bytes, Some(dir))
-    } else {
-        decode_v1(&bytes)
+    if bytes.get(..8) != Some(MAGIC_V2.as_slice()) {
+        return Err(corrupt("bad .bsnow magic (expected BSNOW002)"));
     }
+    decode_v2(&bytes, Some(dir))
 }
 
 #[derive(Clone)]
@@ -2300,7 +2296,7 @@ mod tests {
         assert_eq!(h.flags & FLAG_INDEX_PACKED, FLAG_INDEX_PACKED);
         let digest = blake3::hash(&bytes[HEADER_SIZE..]);
         assert_eq!(&digest.as_bytes()[..16], &h.checksum);
-        let decoded = decode(&bytes).unwrap();
+        let decoded = decode_v1(&bytes).unwrap();
         assert_eq!(decoded.frame, original.frame);
         assert_eq!(decoded.mesh.indices, original.mesh.indices);
         assert_eq!(decoded.air.len(), original.air.len());
@@ -2388,7 +2384,7 @@ mod tests {
         assert_eq!(h.chunk_count, 0);
         assert_eq!(h.positions, HEADER_SIZE as u64);
         assert_eq!(h.air, HEADER_SIZE as u64);
-        let decoded = decode(&bytes).unwrap();
+        let decoded = decode_v1(&bytes).unwrap();
         assert_eq!(decoded.frame, 7);
         assert!(decoded.mesh.positions.is_empty());
         assert!(decoded.mesh.normals.is_empty());
@@ -2414,7 +2410,7 @@ mod tests {
         };
         let bytes = encode(&air_only).unwrap();
         assert_eq!(bytes.len(), HEADER_SIZE + AIR_RECORD);
-        let decoded = decode(&bytes).unwrap();
+        let decoded = decode_v1(&bytes).unwrap();
         assert_eq!(decoded.air.len(), 1);
         assert_eq!(decoded.air[0].id, 9);
         assert_eq!(decoded.air[0].position, [1.0, 2.0, 3.0]);
@@ -2439,12 +2435,12 @@ mod tests {
     fn truncation_at_every_97th_byte() {
         let frame = small_frame(3);
         let bytes = encode(&frame).unwrap();
-        assert!(decode(&bytes).is_ok());
+        assert!(decode_v1(&bytes).is_ok());
         for cut in (0..bytes.len()).step_by(97) {
-            assert!(decode(&bytes[..cut]).is_err(), "accepted cut {cut}");
+            assert!(decode_v1(&bytes[..cut]).is_err(), "accepted cut {cut}");
         }
         for cut in [HEADER_SIZE - 1, HEADER_SIZE, bytes.len() - 1] {
-            assert!(decode(&bytes[..cut]).is_err(), "accepted cut {cut}");
+            assert!(decode_v1(&bytes[..cut]).is_err(), "accepted cut {cut}");
         }
     }
 
@@ -2495,13 +2491,13 @@ mod tests {
         };
         frame.mesh.normals[1] = norm([0.0, 0.0, -1.0]);
         let bytes = encode(&frame).unwrap();
-        assert!(decode(&bytes).is_ok());
+        assert!(decode_v1(&bytes).is_ok());
         for index in 0..bytes.len() {
             for bit in 0..8 {
                 let mut flipped = bytes.clone();
                 flipped[index] ^= 1 << bit;
                 assert!(
-                    decode(&flipped).is_err(),
+                    decode_v1(&flipped).is_err(),
                     "accepted flip at byte {index} bit {bit}"
                 );
             }
@@ -2611,7 +2607,7 @@ mod tests {
         let encode_time = start.elapsed();
         let speed = bytes.len() as f64 / encode_time.as_secs_f64() / 1e9;
         let start = Instant::now();
-        let decoded = decode(&bytes).unwrap();
+        let decoded = decode_v1(&bytes).unwrap();
         let decode_time = start.elapsed();
         println!(
             "bsnow 1.5M vertices / 3M triangles: {} bytes, encode {:?} ({:.2} GB/s), decode {:?} ({:.2} GB/s)",
@@ -2708,7 +2704,7 @@ mod tests {
             v2_inline.len(),
             raw_array_bytes_per_frame
         );
-        let dec_v1 = decode(&v1_bytes).unwrap();
+        let dec_v1 = decode_v1(&v1_bytes).unwrap();
         let dec_v2 = decode(&v2_inline).unwrap();
         assert_eq!(dec_v1, dec_v2);
 
@@ -2740,19 +2736,22 @@ mod tests {
             "expected >=5x savings vs BSNOW001, got {ratio_vs_v1:.2}x (disk={total_disk}, v1={total_v1})"
         );
 
-        // Verify exact backward-seek fidelity against BSNOW001 decode.
+        // Verify exact backward-seek fidelity against inner BSNOW001 decode.
         for f in [11u32, 0, 5] {
-            let expected = decode(&encode(&make_frame(f)).unwrap()).unwrap();
+            let expected = decode_v1(&encode(&make_frame(f)).unwrap()).unwrap();
             let got = read_frame(dir.path(), f).unwrap();
             assert_eq!(got, expected, "frame {f} mismatch");
         }
 
-        // Backward compatibility: legacy BSNOW001 file on disk still reads cleanly.
+        // Standalone BSNOW001 payloads and files on disk are rejected.
+        let legacy_bytes = encode(&make_frame(7)).unwrap();
+        assert_eq!(&legacy_bytes[..8], &MAGIC);
+        assert!(decode(&legacy_bytes).is_err());
+        assert!(decode_with_chunks(&legacy_bytes, |_| unreachable!()).is_err());
+        assert!(referenced_chunks(&legacy_bytes).is_err());
         let legacy_dir = tempfile::tempdir().unwrap();
-        fs::write(legacy_dir.path().join(frame_name(7)), encode(&make_frame(7)).unwrap()).unwrap();
-        assert!(has_frame(legacy_dir.path(), 7));
-        let legacy = read_frame(legacy_dir.path(), 7).unwrap();
-        assert_eq!(legacy.frame, 7);
-        assert_eq!(legacy.mesh.positions.len(), vertex_count);
+        fs::write(legacy_dir.path().join(frame_name(7)), &legacy_bytes).unwrap();
+        assert!(!has_frame(legacy_dir.path(), 7));
+        assert!(read_frame(legacy_dir.path(), 7).is_err());
     }
 }

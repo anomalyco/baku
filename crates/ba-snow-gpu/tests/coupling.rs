@@ -290,7 +290,7 @@ fn liquid_jet_wakes_carves_wets_and_stains_sleeping_snow() {
     );
 
     // Verify .bsnow cache roundtrip preserves stain losslessly.
-    let encoded = cache::encode(&frame).expect("encode bsnow with stain");
+    let encoded = cache::encode_v2(&frame).expect("encode bsnow with stain");
     let decoded = cache::decode(&encoded).expect("decode bsnow with stain");
     assert_eq!(decoded.mesh.stain.len(), frame.mesh.stain.len());
     let max_err = frame
@@ -720,7 +720,7 @@ fn temperature_spectrum_physics() {
         let frame = snow.frame().expect("frame");
         let max_mesh_glaze = frame.mesh.glaze.iter().copied().fold(0.0f32, f32::max);
         if max_mesh_glaze > 0.01 {
-            let enc = cache::encode(&frame).expect("encode glaze");
+            let enc = cache::encode_v2(&frame).expect("encode glaze");
             let dec = cache::decode(&enc).expect("decode glaze");
             assert_eq!(dec.mesh.glaze.len(), frame.mesh.glaze.len());
             let err = frame

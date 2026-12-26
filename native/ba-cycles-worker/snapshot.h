@@ -278,7 +278,6 @@ static Entities entities(Store &store, Hash h)
       require(visibility < 64 && r.u32() <= 1, "unsupported entity flags");
       Instance instance{r.matrix(), visibility, r.hash()};
       if (auto attrs = r.hash(); attrs != Hash{}) {
-        require(store.extended_registry, "unsupported instance attribute");
         auto records = store.get(attrs, 5, 1, 80);
         while (!records.bytes.empty()) {
           auto label = store.get(records.hash(), 14);
@@ -522,7 +521,6 @@ static void geometry(ccl::Scene &scene, Store &store, Hash hash, Reader r, Shutt
   m.flags = optional_with_hash(1, t, flags_hash);
   if (const auto attr_table_hash = r.hash(); attr_table_hash != Hash{}) {
     auto table = store.get(attr_table_hash, 5, 1, 80);
-    require(store.extended_registry, "unsupported mesh attributes");
     Hash previous{};
     while (!table.bytes.empty()) {
       const auto name = table.hash();

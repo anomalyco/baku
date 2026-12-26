@@ -191,10 +191,15 @@ fn bsnow002_dedup_and_bsnow001_pack_transfer_and_bind_distinct_frames() {
     }
     assert!(v2_dir.join(cache::CHUNK_DIR).is_dir());
 
-    // Write 3 legacy BSNOW001 frames for a second proxy object.
+    // Write 3 self-contained inline BSNOW002 frames for a second proxy object.
     for f in 1u32..=3 {
-        let bytes = cache::encode(&make_small_snow_frame(f)).unwrap();
-        assert_eq!(&bytes[..8], &cache::MAGIC);
+        let bytes = cache::encode_v2(&make_small_snow_frame(f)).unwrap();
+        assert_eq!(&bytes[..8], &cache::MAGIC_V2);
+        // Standalone BSNOW001 (the inner 128-byte header) must be rejected.
+        let inner = &bytes[32..32 + cache::HEADER_SIZE];
+        assert_eq!(&inner[..8], b"BSNOW001");
+        assert!(cache::decode(inner).is_err());
+        assert!(cache::referenced_chunks(inner).is_err());
         fs::write(v1_dir.join(cache::frame_name(f)), bytes).unwrap();
     }
 
@@ -224,7 +229,7 @@ fn bsnow002_dedup_and_bsnow001_pack_transfer_and_bind_distinct_frames() {
     )
     .unwrap();
 
-    // Tag the factory Cube as a legacy BSNOW001 proxy object.
+    // Tag the factory Cube as an inline BSNOW002 proxy object.
     let cube = eng.find(Kind::Object, "Cube").unwrap();
     eng.idprop_set(
         cube,
@@ -315,7 +320,7 @@ fn bsnow002_dedup_and_bsnow001_pack_transfer_and_bind_distinct_frames() {
     );
     assert!(
         (v1_heights[1] - v1_heights[0]) > 0.4 && (v1_heights[2] - v1_heights[1]) > 0.4,
-        "expected distinct animated BSNOW001 heights, got {v1_heights:?}"
+        "expected distinct animated inline BSNOW002 heights, got {v1_heights:?}"
     );
     assert!(
         (flake_heights[1] - flake_heights[0]).abs() > 0.05,

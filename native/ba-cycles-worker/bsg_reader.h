@@ -69,8 +69,6 @@ struct Store {
   std::map<Hash, Entry> entries;
   std::vector<Hash> visited;
   Hash root;
-  bool compact_registry = false;
-  bool extended_registry = false;
   struct ResidentSlab {
     uint16_t kind = 0, format = 0;
     uint32_t stride = 0;

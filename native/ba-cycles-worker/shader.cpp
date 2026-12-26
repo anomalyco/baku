@@ -125,7 +125,7 @@ void parameter(Store &store, const Strings &strings, const Assets &assets,
     node.set(s, triple(value));
   else if (tag == 7 && type == S::ENUM) {
     auto label = strings.at(value.u32());
-    if (store.compact_registry && name == "alpha_type") {
+    if (name == "alpha_type") {
       require(label == "auto" || label == "straight" || label == "premul", "invalid alpha mode");
       if (label != "auto")
         label = label == "straight" ? "unassociated" : "associated";
@@ -144,7 +144,7 @@ void parameter(Store &store, const Strings &strings, const Assets &assets,
     require(!mapped.empty() && config && config->getColorSpace(mapped.c_str()),
             "unsupported texture space");
     node.set(s, ustring(mapped.c_str()));
-  } else if (tag == 8 && type == S::STRING && name == "attribute" && store.extended_registry) {
+  } else if (tag == 8 && type == S::STRING && name == "attribute") {
     const auto &label = strings.at(value.u32());
     node.set(s, label.empty() ? ustring() : ustring(("ba:" + label).c_str()));
   } else if (tag == 10 && type == S::STRING && (name == "filename" || name == "ies")) {
@@ -154,19 +154,16 @@ void parameter(Store &store, const Strings &strings, const Assets &assets,
     const auto &text = name == "ies" ? asset->ies : asset->path;
     node.set(s, ustring(text.c_str()));
   } else if (tag == 11 && type == S::COLOR_ARRAY && name == "ramp") {
-    auto data = store.stream(value.hash(), store.compact_registry ? 8 : 7, 257);
+    auto data = store.stream(value.hash(), 8, 257);
     ccl::array<packed_float3> lut(257);
     ccl::array<float> alpha(257);
     for (int i = 0; i <= 256; ++i) {
       lut[i] = triple(data);
-      if (store.compact_registry)
-        alpha[i] = data.f32();
+      alpha[i] = data.f32();
     }
-    if (store.compact_registry) {
-      auto *socket = node.type->find_input(ustring("ramp_alpha"));
-      require(socket && socket->type == S::FLOAT_ARRAY, "missing ramp alpha socket");
-      node.set(*socket, alpha);
-    }
+    auto *socket = node.type->find_input(ustring("ramp_alpha"));
+    require(socket && socket->type == S::FLOAT_ARRAY, "missing ramp alpha socket");
+    node.set(*socket, alpha);
     node.set(s, lut);
   } else if (tag == 11 && type == S::FLOAT_ARRAY && name == "ramp_alpha") {
     auto data = store.stream(value.hash(), 5, 257);
@@ -181,10 +178,10 @@ void parameter(Store &store, const Strings &strings, const Assets &assets,
   value.end();
 }
 
-std::string input_name(bool compact, const NodeType &type, std::string name)
+std::string input_name(const NodeType &type, std::string name)
 {
   // Some nodes really call a socket by the compact name, like hair's coat.
-  if (compact && !type.find_input(ustring(name.c_str()))) {
+  if (!type.find_input(ustring(name.c_str()))) {
     if (name == "coat" || name == "transmission")
       return name + "_weight";
     if (name == "color_ramp")
@@ -227,16 +224,8 @@ Material shader(Scene &scene, Store &store, Hash graph, const Assets &assets, bo
 {
   auto r = store.get(graph, 6);
   const auto fingerprint = r.hash();
-  if (store.extended_registry)
-    require(hex(fingerprint) == "e06be1790d9436be92fc26302fe35a0bbdd3a102aab35e9ff4afcad1c31523e7" ||
-                hex(fingerprint) == "48b687296218cec2c29d3feadd7148124a2d439c710e73d31186fdc1f872add9" ||
-                hex(fingerprint) == "29455b3502884d207ee8a7609a5d27de6e958842b93cef3b6ce1824f56573524",
-            "extended compact shader registry mismatch");
-  else if (store.compact_registry)
-    require(hex(fingerprint) == "d51791ef8508e3a4a45f4014baea6a4d97f95c0067e5331d6b3ac9853d3ad5b8",
-            "compact shader registry mismatch");
-  else
-    require(fingerprint == registry_hash(), "shader registry mismatch");
+  require(hex(fingerprint) == "29455b3502884d207ee8a7609a5d27de6e958842b93cef3b6ce1824f56573524",
+          "shader registry mismatch");
   auto strings = read_strings(store.get(r.hash(), 14));
   const auto count = r.u32(), links = r.u32();
   require(count && links && r.hash() == Hash{},
@@ -272,13 +261,13 @@ Material shader(Scene &scene, Store &store, Hash graph, const Assets &assets, bo
       const auto sid = r.u32();
       require(!j || sid > last, "unordered shader parameters");
       last = sid;
-      auto socket = input_name(store.compact_registry, *type, strings.at(sid));
+      auto socket = input_name(*type, strings.at(sid));
       const auto tag = r.u16();
       require(!r.u16(), "unsupported socket flags");
       Reader value{r.take(r.u32())};
       // The material owns this setting in Cycles. Carry it as an optional
       // enum on one displacement node in the compact graph.
-      if (store.extended_registry && displacement && socket == "displacement_method") {
+      if (displacement && socket == "displacement_method") {
         require(!has_method && tag == 7, "invalid displacement method");
         const auto &mode = strings.at(value.u32());
         value.end();
@@ -287,7 +276,7 @@ Material shader(Scene &scene, Store &store, Hash graph, const Assets &assets, bo
         has_method = true;
         continue;
       }
-      if (store.extended_registry && texture_coordinate &&
+      if (texture_coordinate &&
           (socket == "ob_tfm_x" || socket == "ob_tfm_y" || socket == "ob_tfm_z" ||
            socket == "ob_tfm_t")) {
         require(tag == 6, "invalid texture coordinate transform");
@@ -315,8 +304,6 @@ Material shader(Scene &scene, Store &store, Hash graph, const Assets &assets, bo
                          ob_tfm_x.y, ob_tfm_y.y, ob_tfm_z.y, ob_tfm_t.y,
                          ob_tfm_x.z, ob_tfm_y.z, ob_tfm_z.z, ob_tfm_t.z));
     }
-    if (!store.compact_registry && name == "rgb_ramp")
-      require(v.assigned.contains("ramp") && v.assigned.contains("ramp_alpha"), "incomplete ramp");
     if (name == "image_texture" || name == "environment_texture") {
       require(v.assigned.contains("filename") && v.assigned.contains("colorspace"),
               "missing texture");
@@ -360,12 +347,11 @@ Material shader(Scene &scene, Store &store, Hash graph, const Assets &assets, bo
                                                        image->get_tiles());
       }
       if (!asset->closure.empty() || !asset->curve.empty() || !asset->osl.empty()) {
-        require(name == "environment_texture" && store.extended_registry, "invalid closure marker");
+        require(name == "environment_texture", "invalid closure marker");
         closures.emplace_back(v.node, asset);
       }
       if (!asset->sky.empty()) {
-        require(name == "environment_texture" && store.extended_registry,
-                "unsupported procedural sky");
+        require(name == "environment_texture", "unsupported procedural sky");
         // Replace before resolving links; the only shared sockets are
         // Vector and Color. The unlinked file node is pruned by Cycles.
         v.node = sky_node(*g, asset->sky);
@@ -381,7 +367,7 @@ Material shader(Scene &scene, Store &store, Hash graph, const Assets &assets, bo
     previous = {dst, input};
     auto &a = nodes.at(src), &b = nodes.at(dst);
     const auto &name = strings.at(input);
-    const auto socket = input_name(store.compact_registry, *b.node->type, name);
+    const auto socket = input_name(*b.node->type, name);
     require((dst || name == "surface" || name == "volume" || (!world && name == "displacement")) &&
                 b.assigned.insert(name).second,
             "unsupported output or duplicate input");

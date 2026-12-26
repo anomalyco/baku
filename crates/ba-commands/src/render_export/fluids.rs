@@ -201,16 +201,13 @@ fn discover_sim_sources(
 }
 
 /// Inspect a `.bsnow` file header and return its referenced `chunks/*.bchk`
-/// hashes without reading full `BSNOW001` or inline `BSNOW002` payloads into RAM.
+/// hashes without reading full inline `BSNOW002` payloads into RAM.
 fn inspect_bsnow_chunks(path: &Path) -> Result<Vec<[u8; 32]>> {
     let meta = fs::metadata(path)?;
     ensure!(meta.is_file() && meta.len() >= 16, MISSING_DATA);
     let mut file = policy::open_verified_file(path, meta.len()).map_err(anyhow::Error::new)?;
     let mut head = [0u8; 16];
     file.read_exact(&mut head)?;
-    if head[..8] == ba_snow_gpu::cache::MAGIC {
-        return Ok(Vec::new());
-    }
     if head[..8] == ba_snow_gpu::cache::MAGIC_V2 {
         let flags = u32::from_le_bytes(head[12..16].try_into().unwrap());
         if flags & 1 == 0 {
@@ -632,9 +629,7 @@ impl Writer {
                     header.starts_with(&ba_fluid_gpu::export::BFLUID_MAGIC)
                         || header == BFLUID01_MAGIC
                 }
-                Some("bsnow") => {
-                    header == ba_snow_gpu::cache::MAGIC || header == ba_snow_gpu::cache::MAGIC_V2
-                }
+                Some("bsnow") => header == ba_snow_gpu::cache::MAGIC_V2,
                 Some("ba_mseq") => matches!(
                     &header[..4],
                     b"WT01" | b"TF01" | b"SW01" | b"TC01" | b"SC01"

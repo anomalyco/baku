@@ -131,16 +131,9 @@ void Store::init(Bytes descriptor, Bytes arena,
           "invalid descriptor length");
   root = r.hash();
   const auto schema = r.hash();
-  const auto registry = registry_hash();
-  // The compact v1 producer fingerprints its layout + reduced socket vocabulary.
-  // Require the corresponding graph fingerprint as well; never infer a dialect
-  // from a socket that failed to resolve.
-  extended_registry = hex(schema) == "df595a9c6e2e5a916b3ff2734a22f5f85b5579f82b474afbbfa0a93d94b587c8" ||
-      hex(schema) == "13505b81a9dacc0fb6c5aa8ba2f2480b111f99ff02afe3b054bc61d61ee837a8" ||
-      hex(schema) == "6e9887d3e7bf01514940c55d1ed7b753f9bb5712c0ae7d9b94b9d3810f93141d";
-  compact_registry = extended_registry ||
-      hex(schema) == "ad6a2330d40d50ae7cc03d1aed12ea804522791d3bf0f8983d04660e2a270e1f";
-  require(compact_registry || schema == hash_parts("BSG1/3B/1", {registry}),
+  // Matches ba_scene_graph::wire::SCHEMA; shader.cpp checks the matching
+  // ba_scene_graph::shader::REGISTRY digest.
+  require(hex(schema) == "6e9887d3e7bf01514940c55d1ed7b753f9bb5712c0ae7d9b94b9d3810f93141d",
           "BSG1 schema mismatch");
   require(r.hash() == hash_parts("BSG1/table", {descriptor.first(96), descriptor.subspan(128)}),
           "BSG1 table digest mismatch");

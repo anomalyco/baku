@@ -1,9 +1,9 @@
 //! Layered fluid sequences, shared by the standalone CLI and Blender.
 //!
-//! `sequence.json` is a sealed index, published last. Liquid frames keep the
-//! original `.bfluid` v1 layout. V3 indexes a separate point-only `.bfluid`
-//! spray stream (one 48-byte record per live droplet); V1 embedded records
-//! are still seekable. Volumes are OpenVDB.
+//! `sequence.json` is a sealed v9 index, published last. Liquid frames keep
+//! the `.bfluid` layout; spray is indexed as a separate point-only `.bfluid`
+//! stream (one 48-byte record per live droplet), or embedded inside the liquid
+//! payload in `no_mesh` mode. Volumes are OpenVDB.
 //! The regular grids use implicit topology rather than repeating every triangle,
 //! UV position and normal. `.ba_mseq` = `TF01`, `WT01` or `SW01`, frame, width and height
 //! (u32 LE), then four zlib-compressed, row-major f32 LE planes in one stream:
@@ -28,12 +28,7 @@ use tempfile::NamedTempFile;
 use zlib_rs::{Inflate, InflateFlush, Status};
 
 pub const MANIFEST: &str = "sequence.json";
-// V4 derives cut-cell contour topology from the same TF01 / WT01
-// samples. Older manifests have counts for the previous tessellator.
-// V5 adds a checked adjacent liquid scalar sidecar and mixing/foam settings.
-// V7 stores filtered optical support separately from physical radii.
-// V8 halves the sparse scattering pitch and carries per-phase SSS.
-// V9 distinguishes cell momenta (SC02) from legacy face discharges (SC01).
+// V9 distinguishes cell momenta (SC02) from staggered face discharges (SC01).
 const VERSION: u32 = 9;
 const DROP_FIELDS: [&str; 3] = ["film_radius", "fog_radius", "wall_limit"];
 const SCALAR_MAGIC: [u8; 4] = *b"BSAT";
@@ -825,11 +820,11 @@ impl Sequence {
     }
 
     pub fn fine_foam(&self) -> bool {
-        self.version >= 8
+        true
     }
 
     pub fn filtered_drops(&self) -> bool {
-        self.version >= 7 && self.foam.is_some()
+        self.foam.is_some()
     }
 
     fn drop_track(&self, layer: Layer) -> bool {
@@ -837,11 +832,10 @@ impl Sequence {
             && (layer == Layer::Spray || (layer == Layer::Liquid && self.output.no_mesh))
     }
     pub fn legacy_foam(&self) -> bool {
-        self.version < 5
+        false
     }
     fn scalar_track(&self) -> bool {
-        self.version == 5
-            || (self.version >= 6 && !self.output.no_mesh && (self.mixed || self.foam.is_some()))
+        !self.output.no_mesh && (self.mixed || self.foam.is_some())
     }
     /// Strided sequences hold the last authored sample between keys.
     pub fn sample_time(&self, frame: u32) -> f32 {
@@ -874,7 +868,7 @@ impl Sequence {
         }
         if !matches!(layer, Layer::Vdb | Layer::Spray) {
             attrs.extend(["flow_a", "flow_b", "flow_mix", "ripple"]);
-            if (layer != Layer::Liquid || self.legacy_foam()) && !attrs.contains(&"foam") {
+            if layer != Layer::Liquid && !attrs.contains(&"foam") {
                 attrs.push("foam");
             }
         }
@@ -1149,7 +1143,7 @@ impl Sequence {
         let tag = if second {
             if layer == Layer::ThinFilm {
                 *b"TC01"
-            } else if self.version >= 9 && !self.shallow_water.as_ref().unwrap().staggered() {
+            } else if !self.shallow_water.as_ref().unwrap().staggered() {
                 *b"SC02"
             } else {
                 *b"SC01"
@@ -1188,11 +1182,8 @@ impl Sequence {
             Layer::ThinFilm => self.thin_film.as_ref().unwrap().surface(cells, 1e-6, 1.0),
             Layer::ShallowWater => {
                 let water = self.shallow_water.as_ref().unwrap();
-                let legacy = self.version < 9 && tag == u32::from_le_bytes(*b"SW01");
                 let staggered = tag == u32::from_le_bytes(*b"SC01");
-                let mut surface = if !legacy
-                    && water.capillary.is_none()
-                    && cells.iter().any(|s| s[0] <= 1e-7)
+                let mut surface = if water.capillary.is_none() && cells.iter().any(|s| s[0] <= 1e-7)
                 {
                     // A dry, non-capillary shore needs cut-cell contouring and
                     // the film's smooth thickness/wetness channels. Build that
@@ -1226,8 +1217,6 @@ impl Sequence {
                         .scalars
                         .retain(|(name, _)| !matches!(*name, "capillary" | "bed"));
                     surface
-                } else if legacy {
-                    water.regular_grid(cells)
                 } else {
                     water.decode_surface(cells, staggered)
                 };
@@ -1252,8 +1241,14 @@ impl Sequence {
     }
 
     fn validate(&self) -> FluidResult<()> {
-        if !matches!(self.version, 1 | 3 | 4 | 5 | 6 | 7 | 8 | VERSION) || self.layers.is_empty() {
-            return Err(invalid("unknown or empty fluid sequence"));
+        if self.version != VERSION {
+            return Err(invalid(format!(
+                "unsupported fluid sequence version {} (expected {VERSION})",
+                self.version
+            )));
+        }
+        if self.layers.is_empty() {
+            return Err(invalid("empty fluid sequence"));
         }
         if let Some(cfg) = &self.foam {
             cfg.validate()?;
@@ -1396,19 +1391,14 @@ impl Sequence {
         Ok(())
     }
 
-    /// v1 stored spray at the end of the liquid payload. A v8 ballistic
-    /// take predating the explicit flag can only have a header and drops
-    /// in no-mesh mode. Load still authenticates and decodes the payload.
+    /// In `no_mesh` mode without a separate spray track, droplets are stored
+    /// inside the liquid `.bfluid` payload. Load still authenticates and decodes
+    /// the payload.
     pub fn embedded_spray(&self) -> bool {
-        let Some(track) = self.layers.get(&Layer::Liquid) else {
-            return false;
-        };
-        let embedded = self.version < 6
-            || self.foam.is_some()
-            || self.embedded_ballistic
-            || track.iter().any(|s| s.bytes > export::BFLUID_HEADER_LEN);
-        !self.layers.contains_key(&Layer::Spray)
-            && (self.version == 1 || (self.output.no_mesh && embedded))
+        self.layers.contains_key(&Layer::Liquid)
+            && !self.layers.contains_key(&Layer::Spray)
+            && self.output.no_mesh
+            && (self.foam.is_some() || self.embedded_ballistic)
     }
 
     /// Seek without stepping the solver. An explicitly empty sample is a real
@@ -1520,8 +1510,7 @@ impl Sequence {
             let mut header = self.header(layer, sample.frame)?;
             // The authenticated sample, not today's solver default, determines
             // V9 capillary transport. Keep all other header checks exact.
-            if self.version >= 9
-                && matches!(&header[0].to_le_bytes(), b"SC01" | b"SC02")
+            if matches!(&header[0].to_le_bytes(), b"SC01" | b"SC02")
                 && let Some(tag @ (b"SC01" | b"SC02")) = bytes.first_chunk::<4>()
             {
                 header[0] = u32::from_le_bytes(*tag);
@@ -1529,9 +1518,6 @@ impl Sequence {
             let cells = decode_grid(header, &bytes)?;
             self.surface_from_grid(layer, header, &cells)?
         };
-        // A legacy grid is still fully authenticated and checked above.
-        // Counts on those samples describe whole quads, not the new isoline.
-        let old_grid = self.version < 4 && matches!(layer, Layer::ThinFilm | Layer::Wetting);
         let upgraded_spray = layer == Layer::Spray
             && surface.mesh.vertex_count().is_multiple_of(Surface::DROPLET_VERTICES)
             && {
@@ -1540,7 +1526,6 @@ impl Sequence {
                     || (sample.vertices == drops * 6 && sample.triangles == drops * 8)
             };
         if !embedded
-            && !old_grid
             && !upgraded_spray
             && (surface.mesh.vertex_count(), surface.mesh.triangle_count())
                 != (sample.vertices, sample.triangles)
@@ -1792,46 +1777,6 @@ pub fn write_test_take(dir: &Path) -> FluidResult<()> {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn legacy_sw01_dry_cells_load_with_the_original_topology() {
-        let layer = Layer::ShallowWater;
-        let mut seq = Sequence::new(
-            &fixture(),
-            1,
-            1,
-            Output {
-                layers: Some(vec![layer]),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        let mut cells = [[0.; 4]; 64];
-        cells[27][0] = 0.01;
-        let current = seq.grid_surface(layer, 1, &cells).unwrap();
-        assert_ne!(current.mesh.vertex_count(), 64);
-        seq.version = 8;
-        let header = seq.header(layer, 1).unwrap();
-        assert_eq!(header[0].to_le_bytes(), *b"SW01");
-        let dir = tempfile::tempdir().unwrap();
-        let surface = seq.grid_surface(layer, 1, &cells).unwrap();
-        seq.record(
-            dir.path(),
-            layer,
-            1,
-            Some(&surface),
-            &encode_grid(header, &cells).unwrap(),
-        )
-        .unwrap();
-        seq.seal(dir.path()).unwrap();
-        let saved = Sequence::open(dir.path())
-            .unwrap()
-            .load(dir.path(), layer, 1)
-            .unwrap();
-        assert_eq!(saved.mesh.vertex_count(), 64);
-        assert_eq!(saved.mesh.triangle_count(), 98);
-        assert_eq!(saved.mesh.positions[27][2], 0.01);
-    }
-
-    #[test]
     fn explicit_pool_depth_uses_cell_momenta_before_and_after_bed_transfer() {
         use crate::capillary::{CapillaryConfig, Pool};
         let cfg = ShallowWaterConfig {
@@ -1940,45 +1885,6 @@ mod tests {
         assert_eq!(loaded.mesh.velocities, expected.mesh.velocities);
     }
 
-    #[test]
-    fn legacy_sc01_decodes_face_discharge_not_centered_momentum() {
-        let mut s = fixture();
-        s.attach_shallow_water(ShallowWaterConfig {
-            resolution: [8, 8],
-            capillary: Some(Default::default()),
-            ..Default::default()
-        })
-        .unwrap();
-        let layer = Layer::ShallowWater;
-        let mut seq = Sequence::new(
-            &s,
-            1,
-            1,
-            Output {
-                layers: Some(vec![layer]),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        let mut cells = vec![[0.; 4]; 128];
-        for (i, col) in cells[..64].iter_mut().enumerate() {
-            *col = [0.002, if i % 2 == 0 { 0.002 } else { -0.002 }, 0., 0.];
-        }
-        let modern = seq.header(layer, 1).unwrap();
-        assert_eq!(modern[0].to_le_bytes(), *b"SC02");
-        let current = seq.grid_surface(layer, 1, &cells).unwrap();
-        seq.version = 8;
-        let legacy = seq.header(layer, 1).unwrap();
-        assert_eq!(legacy[0].to_le_bytes(), *b"SC01");
-        let bytes = encode_grid(legacy, &cells).unwrap();
-        assert!(decode_grid(modern, &bytes).is_err());
-        let saved = seq
-            .grid_surface(layer, 1, &decode_grid(legacy, &bytes).unwrap())
-            .unwrap();
-        assert!(current.mesh.velocities.iter().any(|v| v[0].abs() > 0.9));
-        assert!(saved.mesh.velocities.iter().all(|v| v[0].abs() <= 0.50001));
-    }
-
     use super::*;
     use crate::DomainConfig;
     use std::collections::HashMap;
@@ -2035,7 +1941,7 @@ mod tests {
     }
 
     #[test]
-    fn v3_whole_quad_counts_do_not_block_smooth_cache_playback() {
+    fn rejects_unsupported_versions_and_enforces_grid_topology() {
         let session = fixture();
         let mut seq = Sequence::new(
             &session,
@@ -2047,27 +1953,38 @@ mod tests {
             },
         )
         .unwrap();
-        seq.version = 3;
         let dir = tempfile::tempdir().unwrap();
         let mut cells = [[0.; 4]; 64];
         cells[27] = [0.0006, 0., 0., 1.];
+        let surface = seq.grid_surface(Layer::ThinFilm, 1, &cells).unwrap();
         let bytes = encode_grid(seq.header(Layer::ThinFilm, 1).unwrap(), &cells).unwrap();
-        seq.record(dir.path(), Layer::ThinFilm, 1, None, &bytes)
+        seq.record(dir.path(), Layer::ThinFilm, 1, Some(&surface), &bytes)
             .unwrap();
-        // A single interior sample generated a 2×2 block: nine front/back
-        // pairs, eight top, eight bottom and sixteen side triangles.
-        let sample = &mut seq.layers.get_mut(&Layer::ThinFilm).unwrap()[0];
-        sample.vertices = 18;
-        sample.triangles = 32;
+        for bad in [0, 1, 2, 3, 4, 5, 6, 7, 8, VERSION + 1] {
+            seq.version = bad;
+            assert!(seq.seal(dir.path()).is_err(), "seal accepted version {bad}");
+            let index = Index {
+                sequence: &seq,
+                blake3: digest(&encode(&seq).unwrap()),
+            };
+            publish(dir.path(), MANIFEST, &encode(&index).unwrap()).unwrap();
+            let err = Sequence::open(dir.path()).unwrap_err().to_string();
+            assert!(
+                err.contains("unsupported fluid sequence version"),
+                "unexpected error for version {bad}: {err}"
+            );
+        }
+        seq.version = VERSION;
         seq.seal(dir.path()).unwrap();
         let loaded = Sequence::open(dir.path())
             .unwrap()
             .load(dir.path(), Layer::ThinFilm, 1)
             .unwrap();
-        assert_ne!(loaded.mesh.triangle_count(), 32);
         assert_eq!(loaded.mesh.open_boundary_stats(), (0, 0));
-        // New manifests must still enforce topology as well as the payload digest.
-        seq.version = VERSION;
+        // Manifests must enforce topology counts as well as the payload digest.
+        let sample = &mut seq.layers.get_mut(&Layer::ThinFilm).unwrap()[0];
+        sample.vertices = 18;
+        sample.triangles = 32;
         seq.seal(dir.path()).unwrap();
         assert!(
             Sequence::open(dir.path())
