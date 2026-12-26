@@ -436,16 +436,27 @@ fn session(mut s: Stream, root: &Path, home: &Home, rt: &Handle) -> Result<()> {
         }
     });
     let mut result = drive(&mut run, &mut s, &rx, rt, publication, total);
-    if direct && result.is_err() {
-        let detail = run
-            .refusal()
-            .unwrap_or_else(|| serde_json::json!({"reason":"worker_unavailable"}));
+    if result.is_err()
+        && let Some(detail) = refusal_reply(direct, skip_home, run.refusal())
+    {
         result = write(&mut s, &Reply::Refused(detail));
     }
     drop(run);
     transport::interrupt(&input, Shutdown::Both);
     let _ = pump.join();
     result
+}
+
+fn refusal_reply(
+    direct: bool,
+    skip_home: bool,
+    refusal: Option<serde_json::Value>,
+) -> Option<serde_json::Value> {
+    // Only remote-only runs (pinned worker or --cloud-only / skip_home) have no
+    // local lane; a hybrid run's stored refusal may only explain why an earlier
+    // remote worker was skipped while Home kept rendering.
+    (direct || skip_home)
+        .then(|| refusal.unwrap_or_else(|| serde_json::json!({"reason":"worker_unavailable"})))
 }
 
 fn configure_delivery(s: &Stream) -> std::io::Result<()> {
@@ -556,6 +567,14 @@ fn failed(error: impl std::fmt::Display) -> CommandError {
         )
         .with_hint("Check ba status and retry the render.")
     }
+}
+
+fn refused(detail: serde_json::Value) -> CommandError {
+    let error = match detail.get("reason").and_then(serde_json::Value::as_str) {
+        Some(reason) if !reason.is_empty() => failed(format!("worker refused: {reason}")),
+        _ => failed("worker refused"),
+    };
+    error.with_details(detail)
 }
 
 fn publication_failed(error: impl std::fmt::Display) -> CommandError {
@@ -685,7 +704,7 @@ impl FarmClient for Client {
         write(&mut socket, &open).map_err(failed)?;
         match broker_wait(|| read::<Reply>(&mut socket)).map_err(failed)? {
             Reply::Upload => (),
-            Reply::Refused(detail) => return Err(failed("worker refused").with_details(detail)),
+            Reply::Refused(detail) => return Err(refused(detail)),
             Reply::Local => return Ok(Outcome::Local("no_compatible_worker")),
             Reply::DiskFull {
                 required,
@@ -732,7 +751,7 @@ impl FarmClient for Client {
                         return Ok(Outcome::Local("worker_unavailable"));
                     }
                     Reply::Refused(detail) => {
-                        return Err(failed("worker refused").with_details(detail));
+                        return Err(refused(detail));
                     }
                     Reply::Render { attempt, unit } if !direct => {
                         let start = Instant::now();
@@ -1002,4 +1021,49 @@ fn publication_control_frame_is_distinct_from_pixels() {
         serde_json::from_slice::<ClientMessage>(&bytes).unwrap(),
         ClientMessage::Published { published: true }
     ));
+}
+
+#[test]
+fn skip_home_and_direct_failures_emit_refused_reply_with_reason() {
+    let explicit = serde_json::json!({"reason": "calibration_failed"});
+    assert_eq!(
+        refusal_reply(false, true, Some(explicit.clone())),
+        Some(explicit.clone())
+    );
+    assert_eq!(
+        refusal_reply(false, true, None),
+        Some(serde_json::json!({"reason": "worker_unavailable"}))
+    );
+    assert_eq!(
+        refusal_reply(true, false, None),
+        Some(serde_json::json!({"reason": "worker_unavailable"}))
+    );
+    // Hybrid runs retain local fallback semantics and do not turn an earlier
+    // lane-skip note into a terminal Reply::Refused.
+    assert_eq!(
+        refusal_reply(
+            false,
+            false,
+            Some(serde_json::json!({"reason": "transfer_slower_than_local"}))
+        ),
+        None
+    );
+
+    let (mut broker, mut actor) = transport::pair().unwrap();
+    let detail = refusal_reply(false, true, None).unwrap();
+    write(&mut broker, &Reply::Refused(detail)).unwrap();
+    drop(broker);
+    let Reply::Refused(received) = read::<Reply>(&mut actor).unwrap() else {
+        panic!("expected Reply::Refused instead of EOF or another reply");
+    };
+    let err = refused(received);
+    assert!(
+        err.message.contains("worker_unavailable"),
+        "{}",
+        err.message
+    );
+    assert_eq!(
+        err.details,
+        Some(serde_json::json!({"reason": "worker_unavailable"}))
+    );
 }
