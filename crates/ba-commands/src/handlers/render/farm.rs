@@ -1286,7 +1286,22 @@ pub(crate) fn run_sheet(
         .warnings
         .extend(crate::render_export::metal_texture_warnings(ctx.engine));
     prepare_export(ctx)?;
-    let scene = match seal(ctx.engine, &ctx.state.scratch_dir) {
+    let sealed = if ba_core::dom::frame_data::has_bindings(ctx.engine.document()) {
+        Bundle::capture_reporting(
+            ctx.engine,
+            &ctx.state.scratch_dir,
+            frames,
+            true,
+            &mut report.warnings,
+        )
+        .and_then(|opt| {
+            opt.map(|b| b.bytes)
+                .ok_or_else(|| crate::render_export::ExportError::reason("scene_unavailable"))
+        })
+    } else {
+        seal(ctx.engine, &ctx.state.scratch_dir)
+    };
+    let scene = match sealed {
         Ok(bytes) => bytes,
         Err(err) => {
             render_plan::local_only(&session, err.reason);

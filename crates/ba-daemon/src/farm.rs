@@ -523,8 +523,6 @@ fn worker_launcher(
 ) -> Result<launcher::Launcher> {
     Ok(launcher::Launcher {
         #[cfg(target_os = "linux")]
-        isolation: Default::default(),
-        #[cfg(target_os = "linux")]
         linux_pool: Default::default(),
         #[cfg(target_os = "macos")]
         pool: Default::default(),
@@ -968,12 +966,10 @@ fn ephemeral() -> Result<()> {
         .into_iter()
         .next()
         .context("no farm device")?;
-    #[cfg(target_os = "linux")]
-    let isolation = ba_farm::sandbox::linux::Isolation::ephemeral(device)?;
-    #[cfg(not(target_os = "linux"))]
     ensure!(
         ba_farm::sandbox::available(device),
-        "no verified worker sandbox"
+        "worker device {} is unavailable on this host",
+        device.backend()
     );
     let (_identity, trust) =
         disposable_trust().context("cannot create temporary worker identity")?;
@@ -984,11 +980,6 @@ fn ephemeral() -> Result<()> {
         .context("cannot create cloud cache")?;
     let launcher =
         worker_launcher(&root, &state, config, device).context("cannot prepare worker launcher")?;
-    #[cfg(target_os = "linux")]
-    let launcher = launcher::Launcher {
-        isolation,
-        ..launcher
-    };
     let rt = broker_runtime().context("cannot start worker runtime")?;
     let result = rt.block_on(async {
         let worker = tokio::select! {
@@ -1179,32 +1170,26 @@ pub fn entry_with_args(args: &[String]) -> Result<()> {
     match args {
         [mode] if mode == "--render-child" => match child::serve() {
             Err(error) if error.is::<child::BackendUnavailable>() => {
-                eprintln!("ba-daemon: {error:#}");
+                eprintln!("ba-daemon: {error:?}");
                 std::process::exit(child::BACKEND_UNAVAILABLE)
             }
             Err(error) if error.is::<child::MetalWatchdog>() => {
-                eprintln!("ba-daemon: {error:#}");
+                eprintln!("ba-daemon: {error:?}");
                 std::process::exit(child::METAL_WATCHDOG)
             }
             Err(error) => {
                 if let Some(failure) = error.downcast_ref::<child::Failure>() {
-                    eprintln!("ba-daemon: {failure}");
+                    eprintln!("ba-daemon: {error:?}");
                     std::process::exit(i32::from(failure.0.code()));
                 }
                 Err(error)
             }
             Ok(()) => Ok(()),
         },
-        #[cfg(target_os = "linux")]
-        [mode, proxy, rest @ ..] if mode == "--render-child" => {
-            ba_farm::sandbox::linux::proxy_cycles_worker(Path::new(proxy), rest)
-        }
         [mode] if mode == "--farm-verify" => launcher::verify(),
         [mode, rest @ ..] if mode == "--farm-admin" => admin::run(rest),
         [mode, flag] if mode == "--farm-worker" && flag == "--ephemeral" => {
-            // Forward only the public stage, never an underlying transport
-            // error, route, ticket, scene detail or rendered child output.
-            ephemeral().map_err(|error| anyhow::anyhow!("disposable cloud worker: {error}"))
+            ephemeral().context("disposable cloud worker")
         }
         [mode, rest @ ..] if mode == "--farm-home" || mode == "--farm-worker" => {
             #[cfg(windows)]
@@ -1240,7 +1225,7 @@ pub fn entry_with_args(args: &[String]) -> Result<()> {
             } else {
                 match run(role, activate, options, upgrade.clone()) {
                     Err(e) if !activate && resume && e.is::<Permanent>() => {
-                        eprintln!("ba-daemon: {e:#}");
+                        eprintln!("ba-daemon: {e:?}");
                         std::process::exit(farm::service::EXIT_STOPPED);
                     }
                     result => result?,

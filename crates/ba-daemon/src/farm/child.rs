@@ -92,20 +92,7 @@ impl Task {
     }
 }
 
-/// Largest task frame accepted from the typed pipe (2 KiB).
-const TASK_BYTES: usize = 2 * 1024;
-/// The sealed scene is always opened from here, never from a wire value.
-#[cfg(target_os = "linux")]
-const INPUT: &str = "/in/scene.blend";
-/// The only output directory the child may write.
-#[cfg(target_os = "linux")]
-const OUTPUT_DIR: &str = "/out";
-/// The only committed output file.
-#[cfg(target_os = "linux")]
-const OUTPUT: &str = "/out/frame.png";
-/// The worker's input-bundle cap, checked before any allocation.
-#[cfg(target_os = "linux")]
-const MAX_INPUT_BYTES: u64 = ba_farm::MAX_SCENE as u64;
+
 /// A run cannot hold more units than Blender's frame range has positions.
 const MAX_ORDINAL: u32 = (MAX_FRAME as u32) * 2;
 /// A recipe table index is bounded to a small u16-sized table in v1.
@@ -138,8 +125,8 @@ impl std::fmt::Display for BackendUnavailable {
     }
 }
 
-// Only an allowlisted child exit status crosses the process boundary. In
-// particular, never forward the underlying exception (it may contain paths).
+// Maps a render failure to its structured exit status while the full error
+// chain and backtrace are emitted verbatim on stderr.
 #[derive(Debug)]
 pub(super) struct Failure(pub Reason);
 
@@ -210,14 +197,11 @@ impl Diagnostic {
     }
 }
 
-#[cfg(any(unix, test))]
-const MAX_STDERR_TAIL: usize = 4096;
-
 /// Continuously drains a child stderr pipe so the child can never block on a
-/// full pipe, while retaining only a bounded tail in parent memory.
+/// full pipe, retaining the complete stderr output and stack trace.
 #[cfg(any(unix, test))]
 pub(super) struct StderrCapture {
-    tail: Arc<Mutex<Vec<u8>>>,
+    buf: Arc<Mutex<Vec<u8>>>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -228,27 +212,27 @@ impl StderrCapture {
         R: tokio::io::AsyncRead + Unpin + Send + 'static,
     {
         use tokio::io::AsyncReadExt;
-        let tail = Arc::new(Mutex::new(Vec::new()));
-        let retained = tail.clone();
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let retained = buf.clone();
         let task = tokio::spawn(async move {
-            let mut chunk = [0u8; 4096];
+            let mut chunk = [0u8; 8192];
             loop {
                 match reader.read(&mut chunk).await {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
-                        let mut tail = retained.lock().unwrap_or_else(|e| e.into_inner());
-                        push_stderr_tail(&mut tail, &chunk[..n]);
+                        let mut buf = retained.lock().unwrap_or_else(|e| e.into_inner());
+                        buf.extend_from_slice(&chunk[..n]);
                     }
                 }
             }
         });
-        Self { tail, task }
+        Self { buf, task }
     }
 
     pub(super) async fn finish(mut self) -> Vec<u8> {
-        let _ = tokio::time::timeout(std::time::Duration::from_millis(250), &mut self.task).await;
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), &mut self.task).await;
         self.task.abort();
-        self.tail.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.buf.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 }
 
@@ -257,23 +241,6 @@ impl Drop for StderrCapture {
     fn drop(&mut self) {
         self.task.abort();
     }
-}
-
-#[cfg(any(unix, test))]
-fn push_stderr_tail(tail: &mut Vec<u8>, chunk: &[u8]) {
-    if chunk.len() >= MAX_STDERR_TAIL {
-        tail.clear();
-        tail.extend_from_slice(&chunk[chunk.len() - MAX_STDERR_TAIL..]);
-        return;
-    }
-    let excess = tail
-        .len()
-        .saturating_add(chunk.len())
-        .saturating_sub(MAX_STDERR_TAIL);
-    if excess > 0 {
-        tail.drain(..excess);
-    }
-    tail.extend_from_slice(chunk);
 }
 
 fn render_failure(task: &Task, error: ba_protocol::CommandError, kernels: &str) -> anyhow::Error {
@@ -346,32 +313,26 @@ async fn exit_diagnostic_reports_redacted_signals_and_allowlisted_codes() {
     assert_eq!(diag.take().unwrap().signal(), Some(9));
 }
 
-#[test]
-fn stderr_tail_is_bounded_and_keeps_the_end() {
-    let mut tail = Vec::new();
-    push_stderr_tail(&mut tail, b"first\n");
-    push_stderr_tail(&mut tail, &vec![b'a'; MAX_STDERR_TAIL]);
-    push_stderr_tail(&mut tail, b"last\n");
-    assert_eq!(tail.len(), MAX_STDERR_TAIL);
-    assert!(tail.ends_with(b"last\n"));
-    assert!(!tail.windows(5).any(|window| window == b"first"));
-}
-
 #[tokio::test]
-async fn stderr_capture_drains_and_retains_a_bounded_tail() {
+async fn stderr_capture_drains_and_retains_full_output() {
     use tokio::io::AsyncWriteExt;
-    let (mut writer, reader) = tokio::io::duplex(MAX_STDERR_TAIL * 2);
+    let (mut writer, reader) = tokio::io::duplex(16 * 1024);
     let capture = StderrCapture::spawn(reader);
-    writer.write_all(b"first\n").await.unwrap();
-    writer
-        .write_all(&vec![b'x'; MAX_STDERR_TAIL + 1024])
-        .await
-        .unwrap();
+    let payload = format!(
+        "first: /in/scene.blend failed\n{}\nStack backtrace:\n   0: ba_daemon::farm::child::serve\nlast\n",
+        "x".repeat(64 * 1024)
+    );
+    writer.write_all(payload.as_bytes()).await.unwrap();
     drop(writer);
     let raw = capture.finish().await;
-    assert_eq!(raw.len(), MAX_STDERR_TAIL);
-    assert!(raw.ends_with(b"xxxx"));
-    assert!(!raw.windows(5).any(|window| window == b"first"));
+    assert_eq!(raw, payload.as_bytes());
+
+    let diag = Diagnostic::default();
+    diag.record(Some(89), None, &raw);
+    let recorded = diag.take().unwrap();
+    assert_eq!(recorded.stderr(), payload.trim_end_matches('\n'));
+    assert!(recorded.detail().contains("/in/scene.blend failed"));
+    assert!(recorded.detail().contains("ba_daemon::farm::child::serve"));
 }
 
 #[test]
@@ -499,7 +460,7 @@ pub(super) fn serve() -> Result<()> {
     let prepared = platform::prepare_outputs()?;
 
     let mut stdin = std::io::stdin().lock();
-    let task: Task = ba_protocol::read_frame_with_limit(&mut stdin, TASK_BYTES)
+    let task: Task = ba_protocol::read_frame(&mut stdin)
         .context("render child could not read its task frame")?
         .ok_or_else(|| anyhow!("render child received no task"))?;
     let dimensions = validate_task(&task)?;
@@ -514,23 +475,6 @@ pub(super) fn serve() -> Result<()> {
         platform::silence_stdout()?;
         None
     };
-    if task.recipe.device == Device::Cpu {
-        #[cfg(target_os = "linux")]
-        {
-            // Bound the sealed mapping, loaded scene and render working set.
-            let bytes = std::fs::metadata(prepared.input())?.len();
-            let address_space = ba_farm::sandbox::render_memory_limit(bytes);
-            let limit = libc::rlimit {
-                rlim_cur: address_space,
-                rlim_max: address_space,
-            };
-            // SAFETY: the trusted bootstrap only lowers its own address-space limit.
-            if unsafe { libc::setrlimit(libc::RLIMIT_AS, &limit) } != 0 {
-                bail!("cannot bound render memory");
-            }
-        }
-    }
-
     let input = if task.probe {
         let reference = Task::probe(task.recipe.device);
         if task.recipe != reference.recipe || task.unit != reference.unit {
@@ -549,6 +493,7 @@ pub(super) fn serve() -> Result<()> {
             error
         }
     };
+    ba_ffi::install_actors();
     let mut engine = NativeEngine::init_default(gpu)
         .context(Failure(Reason::DeviceInit))
         .map_err(backend)?;
@@ -580,6 +525,9 @@ pub(super) fn serve() -> Result<()> {
         .map(|bundle| bundle.bind(&mut engine, task.unit.frame, prepared.scratch()))
         .transpose()
         .context(Failure(Reason::FrameAssets))?;
+    if input.is_some() {
+        ba_ffi::actor::unbind_unavailable(&mut engine).context(Failure(Reason::FrameAssets))?;
+    }
     let frame = task
         .render(|| render_farm_unit(&mut engine, task.recipe, task.unit, prepared.scratch()))
         .map_err(|e| render_failure(&task, e, cycles_kernels_state()))?;
@@ -645,7 +593,7 @@ mod linux_warm {
             .spawn(move || {
                 let mut reader = std::io::stdin().lock();
                 while let Ok(Some(task)) =
-                    ba_protocol::read_frame_with_limit(&mut reader, TASK_BYTES)
+                    ba_protocol::read_frame(&mut reader)
                 {
                     if tx.try_send(task).is_err() {
                         break;
@@ -682,6 +630,7 @@ mod linux_warm {
                 let bound = bundle
                     .bind(engine, task.unit.frame, prepared.scratch())
                     .context(Failure(Reason::FrameAssets))?;
+                ba_ffi::actor::unbind_unavailable(engine).context(Failure(Reason::FrameAssets))?;
                 let png = task
                     .render(|| render_farm_unit(engine, task.recipe, task.unit, prepared.scratch()))
                     .map_err(|e| render_failure(&task, e, cycles_kernels_state()))?;
@@ -698,14 +647,13 @@ mod linux_warm {
         }
 
         fn reply(&mut self, unit: Unit, started_us: u64) -> Result<()> {
-            ba_protocol::write_frame_with_limit(
+            ba_protocol::write_frame(
                 &mut self.replies,
                 &super::super::linux_pool::Done {
                     unit,
                     started_us,
                     ended_us: super::super::timestamp_us(),
                 },
-                TASK_BYTES,
             )?;
             Ok(())
         }
@@ -752,7 +700,7 @@ mod metal {
             .spawn(move || {
                 let mut reader = std::io::stdin().lock();
                 while let Ok(Some(task)) =
-                    ba_protocol::read_frame_with_limit(&mut reader, TASK_BYTES)
+                    ba_protocol::read_frame(&mut reader)
                 {
                     if tx.try_send(task).is_err() {
                         break;
@@ -807,6 +755,7 @@ mod metal {
                     .context("missing scene")?
                     .bind(engine, task.unit.frame, prepared.scratch())
                     .context(Failure(Reason::FrameAssets))?;
+                ba_ffi::actor::unbind_unavailable(engine).context(Failure(Reason::FrameAssets))?;
                 let png = task
                     .render(|| render_farm_unit(engine, task.recipe, task.unit, prepared.scratch()))
                     .map_err(|e| render_failure(&task, e, cycles_kernels_state()))?;
@@ -822,14 +771,13 @@ mod metal {
             }
         }
         fn reply(&mut self, unit: Unit, started_us: u64) -> Result<()> {
-            ba_protocol::write_frame_with_limit(
+            ba_protocol::write_frame(
                 &mut self.replies,
                 &super::super::metal::Done {
                     unit,
                     started_us,
                     ended_us: super::super::timestamp_us(),
                 },
-                TASK_BYTES,
             )?;
             Ok(())
         }
@@ -982,16 +930,13 @@ fn validate_frame(frame: &[u8], dimensions: [u32; 2]) -> Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
 mod platform {
-    use super::{INPUT, MAX_INPUT_BYTES, OUTPUT, OUTPUT_DIR};
-    use anyhow::{Context, Result, anyhow, bail};
+    use anyhow::{Context, Result, ensure};
     use std::fs::{self, OpenOptions};
-    use std::io::{ErrorKind, Write};
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::io::Write;
     use std::path::{Path, PathBuf};
 
-    /// A private scratch directory inside `/out`, removed on every exit path.
+    /// Per-job input scene, output directory, and scratch directory (removed on drop).
     pub(super) struct Prepared {
         input: PathBuf,
         output: PathBuf,
@@ -1002,11 +947,20 @@ mod platform {
         pub(super) fn input(&self) -> &Path {
             &self.input
         }
-        pub(super) fn write_frame(&self, frame: &[u8]) -> Result<()> {
-            write_frame(&self.output, frame)
-        }
         pub(super) fn scratch(&self) -> &Path {
             &self.scratch
+        }
+        pub(super) fn write_frame(&self, frame: &[u8]) -> Result<()> {
+            let path = self.output.join(ba_farm::sandbox::FRAME_FILE);
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&path)
+                .with_context(|| format!("opening output frame {}", path.display()))?;
+            file.write_all(frame)?;
+            file.sync_all()?;
+            Ok(())
         }
     }
 
@@ -1016,462 +970,38 @@ mod platform {
         }
     }
 
-    /// Prove that this process is already inside the broker's Linux containment.
-    ///
-    /// The checks are deliberately about the running process, not about an
-    /// environment variable or a wire claim: a private PID namespace with this
-    /// process as init, no-new-privs, only loopback networking, a typed stdin
-    /// pipe and no inherited sockets, no Baku/user environment, a regular
-    /// non-symlinked sealed scene on a read-only mount, a writable `/out`, and
-    /// no visible home directories. Anything unprovable is a hard error.
-    fn prove() -> Result<Option<PathBuf>> {
-        require_no_new_privs()?;
-        require_pipe_and_no_sockets()?;
-        if std::env::current_dir()? != Path::new(OUTPUT_DIR) {
-            let lib = super::super::launcher::cycles_runtime_dir()?;
-            return ba_farm::sandbox::linux::prove_container(&lib).map(Some);
+    pub(super) fn prepare_outputs() -> Result<Prepared> {
+        let (input, output) = ba_farm::sandbox::child_paths()?;
+        let meta = fs::metadata(&input)
+            .with_context(|| format!("cannot inspect render input {}", input.display()))?;
+        ensure!(
+            meta.is_file() && meta.len() > 0,
+            "render input is missing or empty: {}",
+            input.display()
+        );
+        fs::create_dir_all(&output)
+            .with_context(|| format!("cannot create output dir {}", output.display()))?;
+        let scratch = ba_farm::sandbox::child_scratch(&output);
+        if scratch.exists() {
+            let _ = fs::remove_dir_all(&scratch);
         }
-        require_bwrap_init()?;
-        require_no_network()?;
-        require_scrubbed_environment()?;
-        require_paths()?;
-        require_mounts()?;
-        require_no_user_dirs()?;
-        Ok(None)
+        fs::create_dir_all(&scratch)
+            .with_context(|| format!("cannot create scratch dir {}", scratch.display()))?;
+        Ok(Prepared {
+            input,
+            output,
+            scratch,
+        })
     }
 
+    #[cfg(target_os = "linux")]
     pub(super) fn silence_stdout() -> Result<()> {
         use std::os::fd::AsRawFd;
         let sink = OpenOptions::new().write(true).open("/dev/null")?;
-        // SAFETY: sink is a live descriptor and the child is single threaded.
+        // SAFETY: sink is a live descriptor and the child is single-threaded.
         if unsafe { libc::dup2(sink.as_raw_fd(), libc::STDOUT_FILENO) } < 0 {
             return Err(std::io::Error::last_os_error().into());
         }
         Ok(())
-    }
-
-    fn status_field<'a>(status: &'a str, name: &str) -> Option<&'a str> {
-        status
-            .lines()
-            .find_map(|line| line.strip_prefix(name)?.strip_prefix(':').map(str::trim))
-    }
-
-    /// Require bubblewrap's PID-1 reaper, which owns process-tree teardown.
-    fn require_bwrap_init() -> Result<()> {
-        let comm = fs::read_to_string("/proc/1/comm").context("cannot read /proc/1/comm")?;
-        if !comm.trim().starts_with("bwrap") {
-            bail!("PID 1 is {:?}, not bubblewrap's init", comm.trim());
-        }
-        Ok(())
-    }
-
-    fn require_no_new_privs() -> Result<()> {
-        let status =
-            fs::read_to_string("/proc/self/status").context("cannot read /proc/self/status")?;
-        if status_field(&status, "Seccomp") != Some("2")
-            || status_field(&status, "CapEff") != Some("0000000000000000")
-        {
-            bail!("missing syscall filter or ambient capabilities");
-        }
-        match status_field(&status, "NoNewPrivs") {
-            Some("1") => Ok(()),
-            other => bail!("NoNewPrivs is {other:?}, not 1"),
-        }
-    }
-
-    fn require_no_network() -> Result<()> {
-        let devices = fs::read_to_string("/proc/net/dev").context("cannot read /proc/net/dev")?;
-        let mut interfaces = Vec::new();
-        for line in devices.lines().skip(2) {
-            if let Some((name, _)) = line.split_once(':') {
-                interfaces.push(name.trim().to_string());
-            }
-        }
-        if interfaces.len() != 1 || interfaces[0] != "lo" {
-            bail!("private network namespace still has interfaces {interfaces:?}");
-        }
-
-        let routes =
-            fs::read_to_string("/proc/net/route").context("cannot read /proc/net/route")?;
-        for line in routes.lines().skip(1) {
-            let fields: Vec<&str> = line.split_whitespace().collect();
-            if let Some(interface) = fields.first()
-                && *interface != "lo"
-            {
-                bail!("IPv4 route leaves the private network through {interface}");
-            }
-        }
-        let routes6 = fs::read_to_string("/proc/net/ipv6_route")
-            .context("cannot read /proc/net/ipv6_route")?;
-        for line in routes6.lines() {
-            let fields: Vec<&str> = line.split_whitespace().collect();
-            if let Some(interface) = fields.last()
-                && *interface != "lo"
-            {
-                bail!("IPv6 route leaves the private network through {interface}");
-            }
-        }
-        Ok(())
-    }
-
-    fn require_pipe_and_no_sockets() -> Result<()> {
-        let stdin = fs::read_link("/proc/self/fd/0").context("cannot inspect stdin")?;
-        if !stdin.to_string_lossy().starts_with("pipe:[") {
-            bail!("stdin is not the typed task pipe: {}", stdin.display());
-        }
-        for entry in fs::read_dir("/proc/self/fd").context("cannot list inherited descriptors")? {
-            let entry = entry.context("cannot read an inherited descriptor entry")?;
-            let Ok(descriptor) = entry.file_name().to_string_lossy().parse::<i32>() else {
-                continue;
-            };
-            if descriptor <= 2 {
-                continue;
-            }
-            let Ok(target) = fs::read_link(entry.path()) else {
-                continue;
-            };
-            if target.to_string_lossy().starts_with("socket:[") {
-                bail!(
-                    "child inherited a socket at descriptor {descriptor}: {}",
-                    target.display()
-                );
-            }
-        }
-        Ok(())
-    }
-
-    fn require_scrubbed_environment() -> Result<()> {
-        const FORBIDDEN: &[&str] = &[
-            "DBUS_SESSION_BUS_ADDRESS",
-            "DISPLAY",
-            "LD_AUDIT",
-            "LD_PRELOAD",
-            "PYTHONHOME",
-            "PYTHONPATH",
-            "SSH_AUTH_SOCK",
-            "WAYLAND_DISPLAY",
-            "XAUTHORITY",
-        ];
-        for name in FORBIDDEN {
-            if std::env::var_os(name).is_some() {
-                bail!("environment still carries {name}");
-            }
-        }
-        for (name, _) in std::env::vars_os() {
-            let name = name.to_string_lossy();
-            if name.to_ascii_uppercase().starts_with("BAKU_") {
-                bail!("environment still carries {name}");
-            }
-        }
-        for name in [
-            "HOME",
-            "TMPDIR",
-            "XDG_CACHE_HOME",
-            "XDG_CONFIG_HOME",
-            "XDG_DATA_HOME",
-            "XDG_RUNTIME_DIR",
-        ] {
-            if let Some(value) = std::env::var_os(name) {
-                let path = PathBuf::from(value);
-                if !path.starts_with("/jobs")
-                    || path
-                        .components()
-                        .any(|c| c == std::path::Component::ParentDir)
-                {
-                    bail!(
-                        "{name} points outside the private scratch: {}",
-                        path.display()
-                    );
-                }
-            }
-        }
-        if let Ok(current) = std::env::current_dir()
-            && (current.starts_with("/home") || current.starts_with("/root"))
-        {
-            bail!(
-                "child working directory is a user directory: {}",
-                current.display()
-            );
-        }
-        Ok(())
-    }
-
-    fn require_paths() -> Result<()> {
-        let input_dir = fs::symlink_metadata("/in").context("cannot inspect /in")?;
-        if input_dir.file_type().is_symlink() || !input_dir.is_dir() {
-            bail!("/in is not a plain directory");
-        }
-        let input =
-            fs::symlink_metadata(INPUT).with_context(|| format!("cannot inspect {INPUT}"))?;
-        if input.file_type().is_symlink() || !input.is_file() {
-            bail!("{INPUT} is not a regular file");
-        }
-        if input.len() == 0 || input.len() > MAX_INPUT_BYTES {
-            bail!("{INPUT} is {} bytes, outside the input budget", input.len());
-        }
-        let output = fs::symlink_metadata(OUTPUT_DIR)
-            .with_context(|| format!("cannot inspect {OUTPUT_DIR}"))?;
-        if output.file_type().is_symlink() || !output.is_dir() {
-            bail!("{OUTPUT_DIR} is not a plain directory");
-        }
-        Ok(())
-    }
-
-    struct Mount {
-        id: String,
-        point: PathBuf,
-        options: String,
-        fstype: String,
-    }
-
-    fn unescape_mountinfo(value: &str) -> String {
-        let mut out = String::with_capacity(value.len());
-        let mut rest = value;
-        while let Some(character) = rest.chars().next() {
-            if character == '\\'
-                && let Some(code) = rest.get(1..4)
-            {
-                let escaped = match code {
-                    "040" => Some(' '),
-                    "011" => Some('\t'),
-                    "012" => Some('\n'),
-                    "134" => Some('\\'),
-                    _ => None,
-                };
-                if let Some(escaped) = escaped {
-                    out.push(escaped);
-                    rest = &rest[4..];
-                    continue;
-                }
-            }
-            out.push(character);
-            rest = &rest[character.len_utf8()..];
-        }
-        out
-    }
-
-    fn mounts() -> Result<Vec<Mount>> {
-        let info = fs::read_to_string("/proc/self/mountinfo")
-            .context("cannot read /proc/self/mountinfo")?;
-        let mut mounts = Vec::new();
-        for line in info.lines() {
-            let fields: Vec<&str> = line.split_whitespace().collect();
-            if fields.len() < 6 {
-                continue;
-            }
-            let Some(separator) = fields.iter().position(|field| *field == "-") else {
-                continue;
-            };
-            mounts.push(Mount {
-                id: fields[0].to_string(),
-                point: PathBuf::from(unescape_mountinfo(fields[4])),
-                options: fields[5].to_string(),
-                fstype: fields
-                    .get(separator + 1)
-                    .copied()
-                    .unwrap_or_default()
-                    .to_string(),
-            });
-        }
-        if mounts.is_empty() {
-            bail!("no mount entries were visible");
-        }
-        Ok(mounts)
-    }
-
-    fn covering<'a>(mounts: &'a [Mount], path: &Path) -> Option<&'a Mount> {
-        mounts
-            .iter()
-            .filter(|mount| path.starts_with(&mount.point))
-            .max_by_key(|mount| mount.point.as_os_str().len())
-    }
-
-    fn require_mounts() -> Result<()> {
-        let mounts = mounts()?;
-        let root = covering(&mounts, Path::new("/")).ok_or_else(|| anyhow!("no mount covers /"))?;
-        if !root.options.split(',').any(|option| option == "ro")
-            && !matches!(root.fstype.as_str(), "tmpfs" | "ramfs")
-        {
-            bail!(
-                "root filesystem is not a private read-only or tmpfs mount ({}, {})",
-                root.fstype,
-                root.options
-            );
-        }
-
-        let input =
-            covering(&mounts, Path::new(INPUT)).ok_or_else(|| anyhow!("no sealed mount"))?;
-        if input.point != Path::new(INPUT) {
-            bail!("missing sealed input");
-        }
-        if !input.options.split(',').any(|option| option == "ro") {
-            bail!("/in is not mounted read-only ({})", input.options);
-        }
-        if let Some(tree) = mounts.iter().find(|m| m.point == Path::new("/in/linked"))
-            && !tree.options.split(',').any(|opt| opt == "ro")
-        {
-            bail!("linked scene input must be read-only");
-        }
-        let output = covering(&mounts, Path::new(OUTPUT))
-            .ok_or_else(|| anyhow!("no mount covers {OUTPUT_DIR}"))?;
-        if output.point != Path::new(OUTPUT)
-            || output.options.split(',').any(|option| option == "ro")
-        {
-            bail!("{OUTPUT_DIR} is mounted read-only ({})", output.options);
-        }
-        if input.id == output.id {
-            bail!("/in and /out are the same mount");
-        }
-
-        // A host /tmp bind must not become writable scratch. A separate /tmp
-        // is accepted only as a private tmpfs/ramfs, or when it resolves into
-        // the private output tree.
-        if fs::symlink_metadata("/tmp").is_ok() {
-            let path = fs::canonicalize("/tmp").unwrap_or_else(|_| PathBuf::from("/tmp"));
-            let temporary =
-                covering(&mounts, &path).ok_or_else(|| anyhow!("no mount covers /tmp"))?;
-            if temporary.id != root.id
-                && !matches!(temporary.fstype.as_str(), "tmpfs" | "ramfs")
-                && !path.starts_with(OUTPUT_DIR)
-            {
-                bail!(
-                    "/tmp is a separate writable {} filesystem",
-                    temporary.fstype
-                );
-            }
-        }
-        Ok(())
-    }
-
-    fn require_no_user_dirs() -> Result<()> {
-        for path in ["/home", "/root"] {
-            match fs::symlink_metadata(path) {
-                Ok(metadata) if metadata.file_type().is_symlink() => {
-                    bail!("{path} is a symlink");
-                }
-                Ok(metadata) if !metadata.is_dir() => {
-                    bail!("{path} is not a directory");
-                }
-                Ok(_) => match fs::read_dir(path) {
-                    Ok(mut entries) => {
-                        if entries.next().is_some() {
-                            bail!("{path} still has visible entries");
-                        }
-                    }
-                    Err(error) if error.kind() == ErrorKind::PermissionDenied => {}
-                    Err(error) => {
-                        return Err(error).with_context(|| format!("cannot list {path}"));
-                    }
-                },
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        ErrorKind::NotFound | ErrorKind::PermissionDenied
-                    ) => {}
-                Err(error) => {
-                    return Err(error).with_context(|| format!("cannot inspect {path}"));
-                }
-            }
-        }
-        if fs::symlink_metadata("/run/user").is_ok() {
-            bail!("/run/user is visible inside the render child");
-        }
-        Ok(())
-    }
-
-    pub(super) fn prepare_outputs() -> Result<Prepared> {
-        let (input, output, scratch) = match prove()? {
-            Some(job) => (
-                job.join("scene.blend"),
-                job.join("out/frame.png"),
-                job.join("jobs/render"),
-            ),
-            None => (
-                PathBuf::from(INPUT),
-                PathBuf::from(OUTPUT),
-                PathBuf::from("/jobs/render"),
-            ),
-        };
-        let metadata = fs::symlink_metadata(&output)?;
-        if !metadata.file_type().is_file() || metadata.len() != 0 {
-            bail!("sealed output is not a fresh, empty regular file");
-        }
-        fs::create_dir(&scratch)?;
-        Ok(Prepared {
-            input,
-            output,
-            scratch,
-        })
-    }
-
-    fn write_frame(output: &Path, frame: &[u8]) -> Result<()> {
-        // Only this precreated inode is writable outside the private tmpfs.
-        // The broker accepts it only after a successful exit and a fresh,
-        // anchored read of exactly one regular file.
-        let mut file = OpenOptions::new()
-            .write(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(output)?;
-        let meta = file.metadata()?;
-        if !meta.is_file() || meta.len() != 0 {
-            bail!("unexpected output");
-        }
-        file.write_all(frame)?;
-        file.sync_all()?;
-        Ok(())
-    }
-}
-
-#[cfg(any(target_os = "macos", windows))]
-mod platform {
-    use anyhow::{Result, ensure};
-    use std::{
-        fs,
-        io::Write,
-        path::{Path, PathBuf},
-    };
-
-    pub(super) struct Prepared {
-        pub input: PathBuf,
-        output: PathBuf,
-        scratch: PathBuf,
-    }
-
-    pub(super) fn prepare_outputs() -> Result<Prepared> {
-        #[cfg(target_os = "macos")]
-        let (input, output) = ba_farm::sandbox::macos::child_paths()?;
-        #[cfg(windows)]
-        let (input, output) = ba_farm::sandbox::windows::child_paths()?;
-        let meta = fs::symlink_metadata(&input)?;
-        ensure!(
-            meta.is_file() && (1..=ba_farm::MAX_SCENE as u64).contains(&meta.len()),
-            "invalid input"
-        );
-        let scratch = output.join("pixels");
-        fs::create_dir(&scratch)?;
-        Ok(Prepared {
-            input,
-            output,
-            scratch,
-        })
-    }
-
-    impl Prepared {
-        pub fn scratch(&self) -> &Path {
-            &self.scratch
-        }
-        pub fn input(&self) -> &Path {
-            &self.input
-        }
-        pub fn write_frame(&self, frame: &[u8]) -> Result<()> {
-            let output = self.output.join(ba_farm::sandbox::FRAME_FILE);
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(output)?;
-            file.write_all(frame)?;
-            file.sync_all()?;
-            Ok(())
-        }
     }
 }

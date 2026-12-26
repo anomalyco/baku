@@ -545,6 +545,209 @@ pub fn install_actors() {
     frame_data::install(&ActorHost);
 }
 
+/// Packed LE envelope prefix used by [`capture_frame_eval`] when an actor also
+/// carries a `ba_actor_bake` secondary-motion displacement on top of its raw
+/// `eval_v3` bytes.
+const CAPTURED_BAKE_MAGIC: &[u8; 8] = b"BAAF0001";
+
+/// Names of all scene objects carrying a `ba_actor` binding, in document order.
+pub fn bound_entities(engine: &NativeEngine) -> Vec<String> {
+    engine
+        .items(Kind::Object)
+        .into_iter()
+        .filter_map(|object| {
+            let value = engine.value(object).ok()?;
+            frame_data::binding(value)?;
+            Some(value.id_name().to_owned())
+        })
+        .collect()
+}
+
+/// Whether the native extension evaluator `eval_id` is currently loaded (or
+/// discoverable from the process's configured extension search paths).
+pub fn is_evaluator_available(eval_id: &str) -> bool {
+    describe(eval_id).is_ok()
+}
+
+/// Evaluate one bound actor at `frame` into a self-contained packed binary
+/// payload (`eval_v3`, or `BAAF0001` wrapping `eval_v3` plus baked secondary
+/// motion positions) so a remote farm worker without the extension installed
+/// can apply the exact pose via [`apply_captured_eval`].
+///
+/// Returns `Ok(None)` when the document already stores this exact evaluated
+/// pose with all part objects intact.
+pub fn capture_frame_eval(
+    engine: &NativeEngine,
+    entity: &str,
+    frame: i32,
+) -> DomResult<Option<Vec<u8>>> {
+    let object = engine.find(Kind::Object, entity)?;
+    let Some(binding) = read_binding(engine, object)? else {
+        return Ok(None);
+    };
+    let named = |error: ShimError| fail(format!("actor '{entity}': {}", error.message));
+    let actor = describe(&binding.eval_id).map_err(named)?;
+    let time = frame as f32;
+    let req = {
+        let blend = engine.document();
+        let value = engine.value(object)?;
+        request(blend, value, &binding, &actor, time).map_err(named)?
+    };
+    let bake_key = binding.bake.as_ref().map_or(0, |b| b.key);
+    let applied = digest(&[&req.key.to_le_bytes(), &bake_key.to_le_bytes()]).max(1);
+    let objects = parts::resolve(engine.document(), object.old(), &binding);
+    let intact = objects.iter().all(Option::is_some);
+    if intact && binding.applied == applied {
+        return Ok(None);
+    }
+    let held = resident(&binding, |part| objects[part].is_some());
+    let inputs = encode_inputs(req.frame, req.fps, &req.inputs, &held);
+    let raw = native_ext_registry()
+        .eval(&binding.eval_id, &req.state, req.frame, &inputs)
+        .map_err(ext_error)
+        .map_err(named)?;
+    if binding.bake.is_none() {
+        return Ok(Some(raw));
+    }
+    let decoded = Arc::new(decode_eval(&raw).map_err(ext_error).map_err(named)?);
+    let displaced = bake::displace(&binding, decoded, time).map_err(named)?;
+    let mut out = Vec::with_capacity(16 + raw.len());
+    out.extend_from_slice(CAPTURED_BAKE_MAGIC);
+    let raw_len = u32::try_from(raw.len()).map_err(|_| fail("actor eval payload exceeds u32"))?;
+    out.extend_from_slice(&raw_len.to_le_bytes());
+    out.extend_from_slice(&raw);
+    let count = displaced.meshes.len() + displaced.curves.len();
+    out.extend_from_slice(&(count as u32).to_le_bytes());
+    let write_points = |out: &mut Vec<u8>, kind: u8, name: &str, pts: &[[f32; 3]]| {
+        out.push(kind);
+        out.extend_from_slice(&(name.len() as u32).to_le_bytes());
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(&(pts.len() as u32).to_le_bytes());
+        for p in pts {
+            out.extend_from_slice(&p[0].to_le_bytes());
+            out.extend_from_slice(&p[1].to_le_bytes());
+            out.extend_from_slice(&p[2].to_le_bytes());
+        }
+    };
+    for m in &displaced.meshes {
+        write_points(&mut out, 0, &m.name, &m.positions);
+    }
+    for c in &displaced.curves {
+        write_points(&mut out, 1, &c.name, &c.positions);
+    }
+    Ok(Some(out))
+}
+
+fn decode_captured_eval(bytes: &[u8]) -> DomResult<EvalOutput> {
+    let Some(mut rest) = bytes.strip_prefix(CAPTURED_BAKE_MAGIC) else {
+        return decode_eval(bytes).map_err(ext_error);
+    };
+    fn take<'a>(rest: &mut &'a [u8], n: usize) -> DomResult<&'a [u8]> {
+        let (head, tail) = rest
+            .split_at_checked(n)
+            .ok_or_else(|| fail("truncated BAAF0001 actor payload"))?;
+        *rest = tail;
+        Ok(head)
+    }
+    let raw_len = u32::from_le_bytes(take(&mut rest, 4)?.try_into().unwrap()) as usize;
+    let raw = take(&mut rest, raw_len)?;
+    let mut output = decode_eval(raw).map_err(ext_error)?;
+    let count = u32::from_le_bytes(take(&mut rest, 4)?.try_into().unwrap()) as usize;
+    for _ in 0..count {
+        let kind = take(&mut rest, 1)?[0];
+        let name_len = u32::from_le_bytes(take(&mut rest, 4)?.try_into().unwrap()) as usize;
+        let name = std::str::from_utf8(take(&mut rest, name_len)?)
+            .map_err(|_| fail("invalid UTF-8 part name in BAAF0001"))?;
+        let n_pts = u32::from_le_bytes(take(&mut rest, 4)?.try_into().unwrap()) as usize;
+        let pt_bytes = take(
+            &mut rest,
+            n_pts
+                .checked_mul(12)
+                .ok_or_else(|| fail("BAAF0001 point count overflow"))?,
+        )?;
+        let mut pts = Vec::with_capacity(n_pts);
+        for chunk in pt_bytes.chunks_exact(12) {
+            pts.push([
+                f32::from_le_bytes(chunk[0..4].try_into().unwrap()),
+                f32::from_le_bytes(chunk[4..8].try_into().unwrap()),
+                f32::from_le_bytes(chunk[8..12].try_into().unwrap()),
+            ]);
+        }
+        match kind {
+            0 => {
+                if let Some(m) = output.meshes.iter_mut().find(|m| m.name == name) {
+                    m.positions = pts;
+                }
+            }
+            1 => {
+                if let Some(c) = output.curves.iter_mut().find(|c| c.name == name) {
+                    c.positions = pts;
+                }
+            }
+            other => return Err(fail(format!("unknown BAAF0001 part kind {other}"))),
+        }
+    }
+    if !rest.is_empty() {
+        return Err(fail("trailing bytes in BAAF0001 actor payload"));
+    }
+    Ok(output)
+}
+
+/// Apply a pre-evaluated actor frame payload (from [`capture_frame_eval`]) to
+/// `engine` without requiring the native extension to be installed, and remove
+/// the `ba_actor` binding on that object so rendering uses the applied geometry
+/// directly. `payload == None` keeps the already-stored pose and removes the
+/// binding.
+pub fn apply_captured_eval(
+    engine: &mut NativeEngine,
+    entity: &str,
+    payload: Option<&[u8]>,
+) -> DomResult<()> {
+    let object = engine.find(Kind::Object, entity)?;
+    let Some(mut binding) = read_binding(engine, object)? else {
+        return Ok(());
+    };
+    let decoded = payload.map(decode_captured_eval).transpose()?;
+    engine.defer_edit_no_flush(|engine| {
+        if let Some(output) = &decoded {
+            parts::apply(engine, object, entity, &mut binding, output)?;
+        }
+        engine.idprop_remove(object, BINDING_KEY)?;
+        Ok(())
+    })
+}
+
+/// Remove `ba_actor` bindings from any object whose evaluator extension is not
+/// installed in this process, keeping its already-evaluated stored mesh/curve
+/// part objects intact. Used by disposable farm render children when rendering
+/// a sealed `.blend` without pre-captured actor tracks or a local extension.
+pub fn unbind_unavailable(engine: &mut NativeEngine) -> DomResult<usize> {
+    let mut missing = Vec::new();
+    for object in engine.items(Kind::Object) {
+        let Some(binding) = read_binding(engine, object)? else {
+            continue;
+        };
+        if !is_evaluator_available(&binding.eval_id) {
+            let entity = engine.value(object)?.id_name().to_owned();
+            missing.push((object, entity, binding.eval_id));
+        }
+    }
+    if missing.is_empty() {
+        return Ok(0);
+    }
+    let count = missing.len();
+    engine.defer_edit_no_flush(|engine| {
+        for (object, entity, eval_id) in &missing {
+            eprintln!(
+                "ba-daemon: actor '{entity}' evaluator '{eval_id}' is not installed; rendering stored scene geometry"
+            );
+            engine.idprop_remove(*object, BINDING_KEY)?;
+        }
+        Ok(())
+    })?;
+    Ok(count)
+}
+
 fn engine_only(scene: u64) -> Result {
     if engine::is_engine_scene(scene) {
         return Ok(());
@@ -960,5 +1163,29 @@ mod tests {
             assert_eq!(round(cache, Need::Exposure, &[open, 199, 2]), 1);
         }
         assert_eq!(cache.outputs.len(), 5, "two shutters, both actors, one state before");
+    }
+
+    #[test]
+    fn unbind_unavailable_and_apply_captured_none_clear_missing_binding() {
+        install_actors();
+        let mut engine = NativeEngine::init_default(false).unwrap();
+        let obj = engine.create(Kind::Object, "Hero").unwrap();
+        let binding = Binding {
+            eval_id: "nonexistent.test.eval".into(),
+            slot_id: "nonexistent.test.slot".into(),
+            ..Binding::default()
+        };
+        write_binding(&mut engine, obj, &binding).unwrap();
+        assert_eq!(bound_entities(&engine), vec!["Hero".to_string()]);
+        assert!(engine.refresh_frame_data().is_err());
+
+        assert_eq!(unbind_unavailable(&mut engine).unwrap(), 1);
+        assert!(bound_entities(&engine).is_empty());
+        assert!(engine.refresh_frame_data().is_ok());
+
+        write_binding(&mut engine, obj, &binding).unwrap();
+        apply_captured_eval(&mut engine, "Hero", None).unwrap();
+        assert!(bound_entities(&engine).is_empty());
+        assert!(decode_captured_eval(b"BAAF0001\xff").is_err());
     }
 }

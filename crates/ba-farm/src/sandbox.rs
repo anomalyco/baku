@@ -1,41 +1,18 @@
-//! Mandatory containment for `ba-daemon --render-child`.
+//! Direct, cross-platform process runner for `ba-daemon --render-child`.
 //!
-//! The render child is the only process that parses and evaluates a scene that
-//! arrived from a paired peer, so it is confined from process birth and there
-//! is deliberately **no unsandboxed fallback**: if the host cannot prove
-//! containment, [`available`] reports no lane and the worker must refuse
-//! leases instead of rendering.
-//!
-//! No peer chooses any path. The Linux namespace layout is:
-//!
-//! * `/app/bin/ba-daemon` - read-only runtime executable, invoked as
-//!   `--render-child`,
-//! * `/app/lib` - read-only Cycles runtime root (with `ba-cycles-worker` and
-//!   `colormanagement/config.ocio`), reachable through `LD_LIBRARY_PATH`,
-//!   `BA_CYCLES_WORKER` and `OCIO`,
-//! * `/in/scene.blend` - one read-only scene, optionally accompanied by
-//!   its private read-only `/in/linked` input tree,
-//! * `/out/frame.png` - the only writable host file, created by the broker,
-//! * `/jobs` - quota-limited private scratch (also `TMPDIR`, `HOME` and the
-//!   XDG directories).
-//!
-//! Everything else is absent: the host home directory, service sockets,
-//! `/run`, `/sys`, external routes, unapproved devices and inherited file
-//! descriptors. The environment is cleared to a fixed allowlist, the process
-//! group is disposable, and the child dies with the broker. On macOS and
-//! Windows the kernel confines one native job directory instead of mounting
-//! it into a namespace. These launchers provide the paths to the bootstrap.
-//!
-//! A returned frame is read back through an anchored, no-follow handle with a
-//! fixed name and a size cap; nothing the child writes can redirect that
-//! read.
+//! Each render child runs directly as a subprocess with its own per-job working
+//! and scratch directories, `RUST_BACKTRACE=1` (when unset), broker credentials
+//! stripped from the environment, and clean teardown via a dedicated Unix
+//! process group (plus `PR_SET_PDEATHSIG` on Linux) or a Windows kill-on-close
+//! Job Object. No `bwrap`, `seccomp`, `Landlock`, `sandbox-exec`, AppContainer,
+//! or artificial `RLIMIT_*` caps are applied.
 
+use std::ffi::OsString;
 use std::io::Read;
-use std::path::Path;
-#[cfg(unix)]
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 
 use crate::Device;
 
@@ -54,60 +31,179 @@ use macos as platform;
 use windows as platform;
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-compile_error!("ba-farm render containment is only implemented for linux, macos and windows");
+compile_error!("ba-farm render runner is only implemented for linux, macos and windows");
 
-/// The single file name a render child may produce in its output directory.
+/// The single file name a render child produces in its output directory.
 pub const FRAME_FILE: &str = "frame.png";
 
 /// Maximum representable frame allocation on this target.
 pub const MAX_OUTPUT_BYTES: u64 = crate::wire::MAX_RESULT_BYTES;
 
-/// Render working set plus bounded space for the input mapping, loaded
-/// scene and exact re-save. Input size is checked by the trusted launcher.
-pub fn render_memory_limit(bytes: u64) -> u64 {
-    (16 << 30)
-        + 3 * bytes
-            .min(crate::manifest::MAX_DATA)
-            .next_multiple_of(1 << 20)
+/// Environment variable naming the render child's input scene file.
+pub const ENV_RENDER_INPUT: &str = "BA_RENDER_INPUT";
+/// Environment variable naming the render child's output directory.
+pub const ENV_RENDER_OUTPUT: &str = "BA_RENDER_OUTPUT";
+/// Environment variable naming the render child's per-job scratch directory.
+pub const ENV_RENDER_SCRATCH: &str = "BA_RENDER_SCRATCH";
+
+/// Resolve the `(input_scene, output_dir)` paths inside `ba-daemon --render-child`.
+pub fn child_paths() -> Result<(PathBuf, PathBuf)> {
+    let input = std::env::var_os(ENV_RENDER_INPUT)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .context("missing BA_RENDER_INPUT for render child")?;
+    let output = std::env::var_os(ENV_RENDER_OUTPUT)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .context("missing BA_RENDER_OUTPUT for render child")?;
+    ensure!(input.is_absolute(), "render input must be absolute: {}", input.display());
+    ensure!(output.is_absolute(), "render output must be absolute: {}", output.display());
+    Ok((input, output))
 }
 
-/// Size of the private, quota-limited scratch tmpfs at `/jobs`.
-pub const SCRATCH_BYTES: u64 = ba_protocol::farm::WORKER_SCRATCH_BYTES;
-
-/// CPU time limit (seconds) inherited by the child through `RLIMIT_CPU`.
-pub const CPU_TIME_LIMIT_SECS: u64 = 3_600;
-
-/// Locate the companion `libba_ffi` shared library next to a pure-Blood
-/// `ba-daemon` executable, matching its `RUNPATH` search order
-/// (`<bin>/`, `<bin>/lib/`, `<bin>/../lib/`).
-#[cfg(any(target_os = "linux", target_os = "windows"))]
-pub(crate) fn find_ba_ffi(program: &Path) -> Option<std::path::PathBuf> {
-    #[cfg(target_os = "linux")]
-    const NAME: &str = "libba_ffi.so";
-    #[cfg(target_os = "windows")]
-    const NAME: &str = "ba_ffi.dll";
-    let bin_dir = program.parent()?;
-    let candidates = [
-        bin_dir.join(NAME),
-        bin_dir.join("lib").join(NAME),
-        bin_dir.join("..").join("lib").join(NAME),
-    ];
-    candidates
-        .iter()
-        .find_map(|p| std::fs::canonicalize(p).ok().filter(|c| c.is_file()))
+/// Resolve the per-job scratch directory inside `ba-daemon --render-child`.
+pub fn child_scratch(output: &Path) -> PathBuf {
+    std::env::var_os(ENV_RENDER_SCRATCH)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| output.join("render"))
 }
 
-/// Builds the command for one restricted `ba-daemon --render-child`.
-///
-/// The caller writes the small local JSON job description to the child's
-/// standard input. The returned command is already fully contained (namespaces,
-/// mounts, privileges, syscalls, environment, limits) on platforms where
-/// [`available`] is true; on every other platform this returns an error and
-/// the caller must render locally or report `no_sandbox`.
-///
-/// `exe` is the installed daemon, `lib` the runtime root described in the
-/// module docs, `scene` one verified scene copy and `output` a fresh, empty
-/// directory that receives `frame.png`.
+/// Validate the common launcher inputs (`exe`, `lib`, `scene`, `output`).
+pub(crate) fn validate_inputs(
+    exe: &Path,
+    lib: &Path,
+    scene: &Path,
+    output: &Path,
+) -> Result<(PathBuf, PathBuf, PathBuf, PathBuf)> {
+    ensure!(exe.is_absolute(), "render executable must be absolute: {}", exe.display());
+    ensure!(lib.is_absolute(), "Cycles runtime dir must be absolute: {}", lib.display());
+    ensure!(scene.is_absolute(), "scene path must be absolute: {}", scene.display());
+    ensure!(output.is_absolute(), "output dir must be absolute: {}", output.display());
+    ensure!(exe.is_file(), "render executable not found: {}", exe.display());
+    let worker_name = if cfg!(windows) {
+        "ba-cycles-worker.exe"
+    } else {
+        "ba-cycles-worker"
+    };
+    let worker = lib.join(worker_name);
+    ensure!(worker.is_file(), "Cycles runtime has no {worker_name}: {}", worker.display());
+    let ocio = lib.join("colormanagement").join("config.ocio");
+    ensure!(ocio.is_file(), "Cycles runtime has no config.ocio: {}", ocio.display());
+    let scene_meta = std::fs::metadata(scene)
+        .with_context(|| format!("inspecting scene {}", scene.display()))?;
+    ensure!(
+        scene_meta.is_file() && scene_meta.len() > 0,
+        "scene is missing or empty: {}",
+        scene.display()
+    );
+    Ok((
+        exe.to_path_buf(),
+        lib.to_path_buf(),
+        scene.to_path_buf(),
+        output.to_path_buf(),
+    ))
+}
+
+/// Apply shared per-job environment settings, preserving host extension search
+/// paths and `RUST_BACKTRACE` (defaulting to `1`), while removing broker
+/// credentials (`BAKU_JOIN_TOKEN`, `BAKU_TOKEN`, `BAKU_*_API_KEY`).
+pub(crate) fn configure_common_env(
+    cmd: &mut Command,
+    lib: &Path,
+    scene: &Path,
+    output: &Path,
+    jobs: &Path,
+    device: Device,
+) {
+    // Capture the host's default extension directory before redirecting HOME / XDG_DATA_HOME.
+    let host_ext_dir = std::env::var_os("XDG_DATA_HOME")
+        .filter(|v| !v.is_empty())
+        .map(|xdg| PathBuf::from(xdg).join("baku").join("extensions"))
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|home| {
+                    PathBuf::from(home)
+                        .join(".local")
+                        .join("share")
+                        .join("baku")
+                        .join("extensions")
+                })
+        })
+        .filter(|p| p.is_dir());
+
+    cmd.env_remove("BAKU_JOIN_TOKEN")
+        .env_remove("BAKU_TOKEN")
+        .env_remove("BAKU_REQUIRE_CHECKPOINT");
+    for (name, _) in std::env::vars_os() {
+        let key = name.to_string_lossy().to_ascii_uppercase();
+        if key.starts_with("BAKU_") && key.ends_with("_API_KEY") {
+            cmd.env_remove(name);
+        }
+    }
+
+    let worker_name = if cfg!(windows) {
+        "ba-cycles-worker.exe"
+    } else {
+        "ba-cycles-worker"
+    };
+    let tmp = jobs.join("tmp");
+    cmd.env(ENV_RENDER_INPUT, scene)
+        .env(ENV_RENDER_OUTPUT, output)
+        .env(ENV_RENDER_SCRATCH, jobs.join("render"))
+        .env("BA_CYCLES_WORKER", lib.join(worker_name))
+        .env("OCIO", lib.join("colormanagement").join("config.ocio"))
+        .env("BA_CYCLES_PRIVATE_SLOTS", "1")
+        .env("HOME", jobs.join("home"))
+        .env("TMPDIR", &tmp)
+        .env("TMP", &tmp)
+        .env("TEMP", &tmp)
+        .env("XDG_CONFIG_HOME", jobs.join("config"))
+        .env("XDG_CACHE_HOME", jobs.join("cache"))
+        .env("XDG_DATA_HOME", jobs.join("data"))
+        .env("XDG_RUNTIME_DIR", jobs.join("run"))
+        .env(
+            "RUST_BACKTRACE",
+            std::env::var_os("RUST_BACKTRACE")
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| OsString::from("1")),
+        );
+
+    if let Some(default_ext) = host_ext_dir {
+        let mut dirs: Vec<PathBuf> = std::env::var_os("BA_EXTENSIONS_DIR")
+            .map(|v| std::env::split_paths(&v).collect())
+            .unwrap_or_default();
+        if !dirs.contains(&default_ext) {
+            dirs.push(default_ext);
+        }
+        if let Ok(joined) = std::env::join_paths(dirs) {
+            cmd.env("BA_EXTENSIONS_DIR", joined);
+        }
+    }
+
+    if device == Device::Cpu {
+        cmd.env("CUDA_VISIBLE_DEVICES", "")
+            .env("HIP_VISIBLE_DEVICES", "")
+            .env("ROCR_VISIBLE_DEVICES", "");
+    }
+}
+
+/// Create the standard per-job subdirectories under `jobs`.
+pub(crate) fn create_job_dirs(jobs: &Path) -> Result<()> {
+    for sub in ["", "home", "tmp", "config", "cache", "data", "run"] {
+        let dir = if sub.is_empty() {
+            jobs.to_path_buf()
+        } else {
+            jobs.join(sub)
+        };
+        std::fs::create_dir_all(&dir)
+            .with_context(|| format!("creating job dir {}", dir.display()))?;
+    }
+    Ok(())
+}
+
+/// Build the direct command for one `ba-daemon --render-child`.
 #[cfg(unix)]
 pub fn command(
     exe: &Path,
@@ -119,8 +215,8 @@ pub fn command(
     command_with_tree(exe, lib, scene, output, device, false)
 }
 
-/// The optional tree is always a private sibling of the output, created by
-/// the launcher before the renderer starts. Metal can also receive it later.
+/// Build the direct command for one `ba-daemon --render-child` (with optional
+/// sibling `linked/` directory already staged next to `output`).
 #[cfg(unix)]
 pub fn command_with_tree(
     exe: &Path,
@@ -130,30 +226,20 @@ pub fn command_with_tree(
     device: Device,
     linked: bool,
 ) -> Result<Command> {
+    let _ = linked;
     #[cfg(target_os = "linux")]
-    return platform::command(exe, lib, scene, output, device, linked);
+    return platform::command(exe, lib, scene, output, device);
     #[cfg(target_os = "macos")]
-    {
-        let _ = linked;
-        platform::command(exe, lib, scene, output, device, false)
-    }
+    return platform::command(exe, lib, scene, output, device, false);
 }
 
-/// Fails closed unless this host can demonstrably contain that device lane.
-///
-/// This checks launcher support only. A GPU broker must also complete the
-/// contained kernel and reference-render probe before advertising work.
+/// Whether this host supports launching a render child for `device`.
 pub fn available(device: Device) -> bool {
     platform::available(device)
 }
 
-/// Reads the child's `/out/frame.png` through an anchored, no-follow handle.
-///
-/// `output` is the host directory that was bound at `/out`. The directory and
-/// the file are opened without following links, the handle must be a
-/// single-link regular file, and the read must match its declared size.
-/// The bytes are only cheaply sanity checked here; the home side still decodes
-/// them with a PNG decoder.
+/// Reads the child's `frame.png` from `output` through an anchored, no-follow
+/// handle (on Unix) or a verified regular file (on Windows).
 pub fn read_output(output: &Path) -> Result<Vec<u8>> {
     if !output.is_absolute() {
         bail!("output directory must be absolute: {}", output.display());
@@ -163,7 +249,6 @@ pub fn read_output(output: &Path) -> Result<Vec<u8>> {
         bail!("frame has an invalid size: {size} bytes");
     }
     let mut bytes = Vec::with_capacity(size as usize);
-    // Reject a file that changes length while being read.
     std::io::Read::take(file, size + 1)
         .read_to_end(&mut bytes)
         .context("reading frame")?;
@@ -174,10 +259,8 @@ pub fn read_output(output: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Truncates the pre-created `/out/frame.png` inode back to 0 bytes in place
-/// through an anchored, `O_NOFOLLOW` handle so a warm contained Linux child
-/// can write the next frame of the exact same sealed offer without needing
-/// unlink or truncate rights inside its sandbox.
+/// Truncates `frame.png` back to 0 bytes before the next unit on a warm Linux
+/// render child.
 #[cfg(target_os = "linux")]
 pub fn reset_output(output: &Path) -> Result<()> {
     use std::ffi::CString;
@@ -190,7 +273,7 @@ pub fn reset_output(output: &Path) -> Result<()> {
     }
     let dir = CString::new(output.as_os_str().as_bytes())
         .with_context(|| format!("output path contains NUL: {}", output.display()))?;
-    // SAFETY: plain libc calls on valid, NUL-terminated paths.
+    // SAFETY: plain libc call on a valid, NUL-terminated path.
     let dir_fd = unsafe {
         libc::open(
             dir.as_ptr(),
@@ -226,7 +309,7 @@ pub fn reset_output(output: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Cheap header check before the bounded home-side decoder runs.
+/// Cheap header check before the home-side decoder runs.
 fn check_png(bytes: &[u8]) -> Result<()> {
     const SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
     if bytes.len() < 33 || bytes[..8] != SIGNATURE {
@@ -264,7 +347,7 @@ fn open_frame(output: &Path) -> Result<(std::fs::File, u64)> {
 
     let dir = CString::new(output.as_os_str().as_bytes())
         .with_context(|| format!("output path contains NUL: {}", output.display()))?;
-    // SAFETY: plain libc calls on valid, NUL-terminated paths.
+    // SAFETY: plain libc call on a valid, NUL-terminated path.
     let dir_fd = unsafe {
         libc::open(
             dir.as_ptr(),

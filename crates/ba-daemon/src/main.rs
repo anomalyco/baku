@@ -70,7 +70,7 @@ fn main() {
             let _ = ba_core::perf_ring::global().flush(ba_core::perf_ring::FlushTrigger::Shutdown);
         }
         if let Err(error) = res {
-            eprintln!("ba-daemon: {error:#}");
+            eprintln!("ba-daemon: {error:?}");
             std::process::exit(1);
         }
         return;

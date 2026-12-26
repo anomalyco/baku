@@ -76,7 +76,6 @@ struct Lane {
     _permit_flag: Option<PermitFlag>,
     scene: Arc<tempfile::TempPath>,
     recipe: Recipe,
-    direct: bool,
     frames: u32,
     stderr: Option<child::StderrCapture>,
 }
@@ -92,7 +91,6 @@ impl Drop for Running {
 struct SpawnCtx {
     diagnostic: child::Diagnostic,
     exe: PathBuf,
-    isolation: sandbox::linux::Isolation,
     config: BaConfig,
     state: PathBuf,
     demand: fs::File,
@@ -131,17 +129,13 @@ impl Lane {
 
         let dir = super::scratch::create(&ctx.state)?;
         let output_dir = dir.path().join("out");
-        let direct = ctx.isolation.direct();
-        let input_path = if direct {
-            let dst = dir.path().join("scene.blend");
-            tokio::fs::hard_link(&*scene, &dst).await?;
-            dst
-        } else {
-            scene.to_path_buf()
-        };
+        let input_path = dir.path().join("scene.blend");
+        if tokio::fs::hard_link(&*scene, &input_path).await.is_err() {
+            tokio::fs::copy(&*scene, &input_path).await?;
+        }
         let lib = super::launcher::cycles_runtime_dir()?;
         let linked = super::linked::stage(&input_path, dir.path()).await?;
-        let warm = ctx.isolation.warm_command(
+        let cmd = sandbox::command_with_tree(
             &ctx.exe,
             &lib,
             &input_path,
@@ -149,7 +143,7 @@ impl Lane {
             recipe.device,
             linked,
         )?;
-        if direct && recipe.device == Device::Optix {
+        if recipe.device == Device::Optix {
             super::shader::restore(
                 &ctx.state,
                 &dir.path().join("jobs/cache/optix"),
@@ -158,7 +152,7 @@ impl Lane {
                 env!("BA_FARM_COMMIT").as_bytes(),
             );
         }
-        let mut command = Command::from(warm.command);
+        let mut command = Command::from(cmd);
         command
             .kill_on_drop(true)
             .stdin(Stdio::piped())
@@ -166,12 +160,10 @@ impl Lane {
             .stderr(Stdio::piped());
         let (mut child, parent) = spawn(command).await?;
         let mut stderr = child.stderr.take().map(child::StderrCapture::spawn);
-        // Close parent's write end of --info-fd immediately after spawn.
-        drop(warm.info_write);
 
         let stdout = child.stdout.take().context("reply pipe")?;
         let output = BufReader::new(stdout);
-        let pid = match resolve_pid(&mut child, warm.info_read).await {
+        let pid = match child.id().context("child exited before admission") {
             Ok(pid) => pid,
             Err(err) => {
                 super::launcher::signal_process_group(&child, libc::SIGKILL);
@@ -181,7 +173,7 @@ impl Lane {
                 {
                     return Err(ctx
                         .diagnostic
-                        .exited(status, stderr.take(), !direct, false)
+                        .exited(status, stderr.take(), false, false)
                         .await);
                 }
                 return Err(err);
@@ -200,16 +192,14 @@ impl Lane {
             _permit_flag: permit_flag,
             scene,
             recipe,
-            direct,
             frames: 0,
             stderr,
         }))
     }
 
-    fn matches(&mut self, scene: &Arc<tempfile::TempPath>, recipe: Recipe, direct: bool) -> bool {
+    fn matches(&mut self, scene: &Arc<tempfile::TempPath>, recipe: Recipe) -> bool {
         Arc::ptr_eq(&self.scene, scene)
             && self.recipe == recipe
-            && self.direct == direct
             && self.child.try_wait().ok().flatten().is_none()
     }
 
@@ -284,7 +274,7 @@ impl Lane {
                     let status = self.child.wait().await?;
                     return Err(ctx
                         .diagnostic
-                        .exited(status, self.stderr.take(), !self.direct, false)
+                        .exited(status, self.stderr.take(), false, false)
                         .await);
                 }
                 Err(error) => return Err(error),
@@ -323,53 +313,6 @@ impl Drop for Lane {
     }
 }
 
-/// Read bubblewrap's dedicated `--info-fd 901` JSON pipe and resolve the inner
-/// renderer PID for `gpu_slot` accounting, keeping stdout completely clean as
-/// the child's reply pipe from byte 0.
-async fn resolve_pid(child: &mut Child, info_read: Option<std::io::PipeReader>) -> Result<u32> {
-    let Some(reader) = info_read else {
-        return child.id().context("child exited before admission");
-    };
-    let header = tokio::time::timeout(
-        Duration::from_secs(5),
-        tokio::task::spawn_blocking(move || {
-            use std::io::Read;
-            let mut buf = Vec::new();
-            reader.take(4096).read_to_end(&mut buf)?;
-            Ok::<_, std::io::Error>(buf)
-        }),
-    )
-    .await???;
-
-    #[derive(Deserialize)]
-    struct Info {
-        #[serde(rename = "child-pid")]
-        pid: u32,
-    }
-    let info: Info = serde_json::from_slice(&header)?;
-    ensure!(info.pid > 1, "invalid child PID");
-    let children = format!("/proc/{0}/task/{0}/children", info.pid);
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            ensure!(
-                child.try_wait()?.is_none(),
-                "renderer stopped before admission"
-            );
-            let pids = fs::read_to_string(&children)?;
-            let mut pids = pids.split_ascii_whitespace();
-            if let Some(pid) = pids.next() {
-                let pid = pid.parse::<u32>()?;
-                ensure!(pids.next().is_none() && pid > 1, "ambiguous render process");
-                if fs::read_to_string(format!("/proc/{pid}/comm"))?.trim() == "ba-daemon" {
-                    return Ok(pid);
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
-    })
-    .await?
-}
-
 impl Pool {
     pub fn holds_permit(&self) -> bool {
         self.permit_held.load(Ordering::Acquire)
@@ -403,7 +346,6 @@ impl Pool {
         let ctx = SpawnCtx {
             diagnostic: launcher.diagnostic.clone(),
             exe: launcher.exe.clone(),
-            isolation: launcher.isolation,
             config: launcher.config.clone(),
             state: launcher.state.clone(),
             demand,
@@ -415,13 +357,12 @@ impl Pool {
 
         tokio::spawn(async move {
             let _reaping = reaping;
-            let direct = ctx.isolation.direct();
             // Take the lane out of `pool_lane` for the duration of the frame so
             // it can never remain stale/desynchronized on cancel or panic.
             let existing = { pool_lane.lock().await.take() };
             let mut lane = match existing {
                 Some(mut prev) => {
-                    if prev.matches(&scene, task.recipe, direct) {
+                    if prev.matches(&scene, task.recipe) {
                         prev
                     } else {
                         prev.stop().await;
@@ -435,7 +376,10 @@ impl Pool {
                             Err(err) if super::launcher::disk_full(&err) => {
                                 return Err(Reason::CacheFull);
                             }
-                            Err(_) => return Err(Reason::Failed),
+                            Err(err) => {
+                                eprintln!("ba-daemon: warm render lane start failed: {err:?}");
+                                return Err(Reason::Failed);
+                            }
                         }
                     }
                 }
@@ -449,7 +393,10 @@ impl Pool {
                         Err(err) if super::launcher::disk_full(&err) => {
                             return Err(Reason::CacheFull);
                         }
-                        Err(_) => return Err(Reason::Failed),
+                        Err(err) => {
+                            eprintln!("ba-daemon: warm render lane start failed: {err:?}");
+                            return Err(Reason::Failed);
+                        }
                     }
                 }
             };

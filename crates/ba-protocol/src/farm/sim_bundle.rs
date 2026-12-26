@@ -14,6 +14,7 @@ use std::ops::Range;
 
 pub const MAGIC: &[u8; 8] = b"BASIM001";
 pub const VERSION: u32 = 1;
+pub const VERSION_WITH_ACTORS: u32 = 2;
 pub const FOOTER_LEN: usize = 12;
 pub const SNOW_FLAG_SHOW_POWDER_MESH: u32 = 1;
 
@@ -105,6 +106,14 @@ pub struct Liquid01Track {
     pub frames: BTreeMap<i32, Liquid01Sample>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActorTrack {
+    pub entity: String,
+    /// Per-frame evaluated actor payload (`eval_v3` or `BAAF0001`). `None`
+    /// means the saved `.blend` already holds this frame's exact pose.
+    pub frames: BTreeMap<i32, Option<Span>>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct SimIndex {
     pub blend: usize,
@@ -113,6 +122,7 @@ pub struct SimIndex {
     pub snow_chunks: Vec<SnowChunk>,
     pub snow_tracks: Vec<SnowTrack>,
     pub liquid01_tracks: Vec<Liquid01Track>,
+    pub actor_tracks: Vec<ActorTrack>,
 }
 
 impl SimIndex {
@@ -120,12 +130,18 @@ impl SimIndex {
         self.fluid_tracks.is_empty()
             && self.snow_tracks.is_empty()
             && self.liquid01_tracks.is_empty()
+            && self.actor_tracks.is_empty()
     }
 
     /// Encode the canonical `BASIM001` index body (without trailing length + magic).
     pub fn encode(&self) -> Result<Vec<u8>, String> {
         let mut out = Vec::new();
-        put_u32(&mut out, VERSION);
+        let version = if self.actor_tracks.is_empty() {
+            VERSION
+        } else {
+            VERSION_WITH_ACTORS
+        };
+        put_u32(&mut out, version);
         put_u64(&mut out, to_u64(self.blend, "blend length")?);
 
         put_len(&mut out, self.fluid_tracks.len(), "fluid track count")?;
@@ -217,6 +233,18 @@ impl SimIndex {
             }
         }
 
+        if !self.actor_tracks.is_empty() {
+            put_len(&mut out, self.actor_tracks.len(), "actor track count")?;
+            for track in &self.actor_tracks {
+                put_str(&mut out, &track.entity)?;
+                put_len(&mut out, track.frames.len(), "actor frame count")?;
+                for (&frame, span) in &track.frames {
+                    out.extend_from_slice(&frame.to_le_bytes());
+                    put_opt_span(&mut out, span.as_ref())?;
+                }
+            }
+        }
+
         Ok(out)
     }
 
@@ -260,7 +288,7 @@ impl SimIndex {
     pub fn decode(bytes: &[u8]) -> Result<Self, String> {
         let mut r = Reader { bytes, pos: 0 };
         let version = r.u32()?;
-        if version != VERSION {
+        if version != VERSION && version != VERSION_WITH_ACTORS {
             return Err(format!("unsupported BASIM001 version {version}"));
         }
         let blend = to_usize(r.u64()?, "blend length")?;
@@ -423,6 +451,30 @@ impl SimIndex {
             });
         }
 
+        let actor_tracks = if version == VERSION_WITH_ACTORS {
+            let actor_count = r.count(8, "actor track")?;
+            let mut tracks = Vec::with_capacity(actor_count);
+            for _ in 0..actor_count {
+                let entity = r.str()?;
+                let frame_count = r.count(5, "actor frame")?;
+                let mut frames = BTreeMap::new();
+                let mut prev_frame: Option<i32> = None;
+                for _ in 0..frame_count {
+                    let frame = r.i32()?;
+                    if prev_frame.is_some_and(|p| p >= frame) {
+                        return Err("BASIM001 actor frames not strictly ascending".into());
+                    }
+                    prev_frame = Some(frame);
+                    let span = r.opt_span()?;
+                    frames.insert(frame, span);
+                }
+                tracks.push(ActorTrack { entity, frames });
+            }
+            tracks
+        } else {
+            Vec::new()
+        };
+
         if r.pos != r.bytes.len() {
             return Err("trailing bytes in BASIM001 index".into());
         }
@@ -432,6 +484,7 @@ impl SimIndex {
             snow_chunks,
             snow_tracks,
             liquid01_tracks,
+            actor_tracks,
         })
     }
 
@@ -481,6 +534,11 @@ impl SimIndex {
                 if let Some(s) = &sample.data {
                     check(s)?;
                 }
+            }
+        }
+        for track in &self.actor_tracks {
+            for span in track.frames.values().flatten() {
+                check(span)?;
             }
         }
         if exact_partition {
@@ -692,6 +750,7 @@ mod tests {
                 pool_material: "Liquid.0.Pool".into(),
                 frames: liq_frames,
             }],
+            actor_tracks: vec![],
         };
         let mut scene = vec![0u8; 40];
         scene.extend(idx.encode_trailer().unwrap());
@@ -713,5 +772,30 @@ mod tests {
         bad.extend_from_slice(&0u64.to_le_bytes());
         bad.extend_from_slice(&u32::MAX.to_le_bytes());
         assert!(SimIndex::decode(&bad).is_err());
+    }
+
+    #[test]
+    fn actor_tracks_roundtrip_as_v2_and_validate_extents() {
+        let mut frames = BTreeMap::new();
+        frames.insert(1, None);
+        frames.insert(2, Some(10..24));
+        frames.insert(3, Some(10..24)); // deduplicated pose
+        let idx = SimIndex {
+            blend: 10,
+            fluid_tracks: vec![],
+            snow_chunks: vec![],
+            snow_tracks: vec![],
+            liquid01_tracks: vec![],
+            actor_tracks: vec![ActorTrack {
+                entity: "Hero".into(),
+                frames,
+            }],
+        };
+        let mut scene = vec![0u8; 24];
+        scene.extend(idx.encode_trailer().unwrap());
+        let (parsed, payload_end) = SimIndex::parse_from_scene(&scene).unwrap().unwrap();
+        assert_eq!(payload_end, 24);
+        assert_eq!(parsed, idx);
+        parsed.validate_extents(payload_end, true).unwrap();
     }
 }

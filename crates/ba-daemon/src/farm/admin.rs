@@ -144,6 +144,9 @@ pub(super) fn scrub(cmd: &mut Command) {
             cmd.env_remove(name);
         }
     }
+    if std::env::var_os("RUST_BACKTRACE").is_none() {
+        cmd.env("RUST_BACKTRACE", "1");
+    }
 }
 
 fn launch(root: &Path, role: Role) -> Result<Stream> {
@@ -218,7 +221,7 @@ fn launch(root: &Path, role: Role) -> Result<Stream> {
     {
         diagnostic.rewind()?;
         let mut bytes = Vec::new();
-        diagnostic.take(2048).read_to_end(&mut bytes)?;
+        diagnostic.read_to_end(&mut bytes)?;
         bail!(
             "cannot start broker: {}",
             String::from_utf8_lossy(&bytes).trim()

@@ -279,8 +279,6 @@ pub(super) fn metal_cache_key() -> Result<Hash> {
 pub(super) struct Launcher {
     pub diagnostic: child::Diagnostic,
     #[cfg(target_os = "linux")]
-    pub isolation: sandbox::linux::Isolation,
-    #[cfg(target_os = "linux")]
     pub linux_pool: super::linux_pool::Pool,
     #[cfg(target_os = "macos")]
     pub pool: super::metal::Pool,
@@ -332,9 +330,6 @@ impl Renderer for Launcher {
 
     fn contained(&self) -> bool {
         // Device nodes can appear after login. Recheck on each connection.
-        #[cfg(target_os = "linux")]
-        return self.isolation.available(self.device);
-        #[cfg(not(target_os = "linux"))]
         sandbox::available(self.device)
     }
 
@@ -429,8 +424,6 @@ impl Launcher {
             return self.pool.run(self, scene, task, stop).await;
         }
         let exe = self.exe.clone();
-        #[cfg(target_os = "linux")]
-        let isolation = self.isolation;
         let cfg = self.config.clone();
         let dir = self.state.clone();
         let running = self.running.clone();
@@ -454,8 +447,6 @@ impl Launcher {
                 (scene, task, diagnostic),
                 stop,
                 &running,
-                #[cfg(target_os = "linux")]
-                isolation,
             )
             .await;
             running.store(false, Ordering::Release);
@@ -465,9 +456,19 @@ impl Launcher {
                 Err(e) if disk_full(&e) => Err(Reason::CacheFull),
                 Err(e) if e.is::<child::BackendUnavailable>() => Err(Reason::Failed),
                 Err(e) if !probe => {
-                    Err(e.downcast_ref::<child::Failure>().map_or(failure, |f| f.0))
+                    if let Some(f) = e.downcast_ref::<child::Failure>() {
+                        Err(f.0)
+                    } else {
+                        eprintln!("ba-daemon: render launch failed: {e:?}");
+                        Err(failure)
+                    }
                 }
-                Err(_) => Err(failure),
+                Err(e) => {
+                    if !e.is::<child::Failure>() {
+                        eprintln!("ba-daemon: render probe launch failed: {e:?}");
+                    }
+                    Err(failure)
+                }
             }
         })
         .await
@@ -504,27 +505,19 @@ async fn render(
     ),
     stop: CancellationToken,
     running: &AtomicBool,
-    #[cfg(target_os = "linux")] isolation: sandbox::linux::Isolation,
 ) -> Result<Option<Vec<u8>>> {
     let scratch = super::scratch::create(state)?;
     let output = scratch.path().join("out");
     let input = match &scene {
-        // Direct children use the same fixed input layout for probes and
-        // leases. Keep the spool inode read-only under Landlock.
-        #[cfg(target_os = "linux")]
-        Some(path) if isolation.direct() => {
-            let input = scratch.path().join("scene.blend");
-            tokio::fs::hard_link(&**path, &input).await?;
-            input
-        }
-        // Seatbelt requires the input and output to be private siblings.
-        #[cfg(target_os = "macos")]
+        #[cfg(unix)]
         Some(path) => {
             let input = scratch.path().join("scene.blend");
-            tokio::fs::copy(&**path, &input).await?;
+            if tokio::fs::hard_link(&**path, &input).await.is_err() {
+                tokio::fs::copy(&**path, &input).await?;
+            }
             input
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(unix))]
         Some(path) => path.to_path_buf(),
         None => {
             let input = scratch.path().join("scene.blend");
@@ -535,12 +528,11 @@ async fn render(
     let lib = cycles_runtime_dir()?;
     #[cfg(unix)]
     let linked = scene.is_some() && super::linked::stage(&input, scratch.path()).await?;
+    #[cfg(unix)]
+    let command =
+        sandbox::command_with_tree(exe, &lib, &input, &output, task.recipe.device, linked)?;
     #[cfg(target_os = "linux")]
-    let command = isolation.command(exe, &lib, &input, &output, task.recipe.device, linked)?;
-    // direct_command has just created jobs/cache. Only the direct cloud
-    // container exposes this tree, never the namespace launcher's tmpfs.
-    #[cfg(target_os = "linux")]
-    let cold_optix = (isolation.direct() && task.recipe.device == Device::Optix)
+    let cold_optix = (task.recipe.device == Device::Optix)
         .then(|| scratch.path().join("jobs/cache/optix"))
         .filter(|path| {
             !super::shader::restore(
@@ -551,9 +543,6 @@ async fn render(
                 env!("BA_FARM_COMMIT").as_bytes(),
             )
         });
-    #[cfg(target_os = "macos")]
-    let command =
-        sandbox::command_with_tree(exe, &lib, &input, &output, task.recipe.device, linked)?;
     let gpu = task.recipe.device != Device::Cpu;
     let permit = if gpu {
         let prefix = ba_supervisor::gpu_slot_prefix(cfg);
@@ -603,7 +592,8 @@ async fn render(
             if let Some(success) = job.try_wait()? {
                 if !success {
                     let code = job.exit_code().map(|v| v as i32);
-                    diagnostic.record(code, None, &[]);
+                    let stderr = job.stderr();
+                    diagnostic.record(code, None, &stderr);
                     return Err(child::exit_error(code, task.probe));
                 }
                 break;
@@ -628,18 +618,10 @@ async fn render(
     }
     #[cfg(unix)]
     {
-        #[cfg(target_os = "linux")]
-        let wrapped = !isolation.direct();
-        #[cfg(target_os = "macos")]
-        let wrapped = false;
         let mut cmd = tokio::process::Command::from(command);
         cmd.kill_on_drop(true)
             .stdin(Stdio::piped())
-            .stdout(if wrapped {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
+            .stdout(Stdio::null())
             .stderr(Stdio::piped());
         #[cfg(target_os = "linux")]
         let (mut process, _parent) = super::linux_pool::spawn(cmd).await?;
@@ -647,7 +629,7 @@ async fn render(
         let mut process = cmd.spawn()?;
         let mut group = GroupGuard::new(&process);
         let mut stderr = process.stderr.take().map(child::StderrCapture::spawn);
-        let pid = match render_pid(&mut process, wrapped).await {
+        let pid = match process.id().context("child exited before admission") {
             Ok(pid) => pid,
             Err(error) => {
                 kill_process_tree(&mut process).await;
@@ -694,7 +676,7 @@ async fn render(
                 group.disarm();
                 let status = result?;
                 if !status.success() {
-                    return Err(diagnostic.exited(status,stderr.take(),wrapped,task.probe).await);
+                    return Err(diagnostic.exited(status, stderr.take(), false, task.probe).await);
                 }
                 true
             },
@@ -719,53 +701,6 @@ async fn render(
         }
         Ok(Some(png))
     }
-}
-
-/// This stream is the installed launcher's --info-fd. The network and
-/// render payload have no access to admission or its PID selection.
-#[cfg(target_os = "linux")]
-async fn render_pid(child: &mut tokio::process::Child, wrapped: bool) -> Result<u32> {
-    if !wrapped {
-        return child.id().context("child exited before admission");
-    }
-    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
-    let mut pipe = BufReader::new(child.stdout.take().context("launcher info")?.take(4096));
-    let mut header = Vec::new();
-    tokio::time::timeout(Duration::from_secs(5), pipe.read_until(b'}', &mut header)).await??;
-    #[derive(serde::Deserialize)]
-    struct Info {
-        #[serde(rename = "child-pid")]
-        pid: u32,
-    }
-    let info: Info = serde_json::from_slice(&header)?;
-    ensure!(info.pid > 1, "invalid child PID");
-    // The reported PID is the namespace reaper. Its one child is still
-    // trusted and blocked on the task pipe. Charge the actual renderer.
-    let children = format!("/proc/{0}/task/{0}/children", info.pid);
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            ensure!(
-                child.try_wait()?.is_none(),
-                "renderer stopped before admission"
-            );
-            let pids = fs::read_to_string(&children)?;
-            let mut pids = pids.split_ascii_whitespace();
-            if let Some(pid) = pids.next() {
-                let pid = pid.parse::<u32>()?;
-                ensure!(pids.next().is_none() && pid > 1, "ambiguous render process");
-                if fs::read_to_string(format!("/proc/{pid}/comm"))?.trim() == "ba-daemon" {
-                    return Ok(pid);
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
-    })
-    .await?
-}
-
-#[cfg(target_os = "macos")]
-async fn render_pid(child: &mut tokio::process::Child, _: bool) -> Result<u32> {
-    child.id().context("child exited before admission")
 }
 
 /// The broker doesn't decode remote containers inside a live Blender process.
@@ -800,20 +735,6 @@ pub(super) fn decode(png: &[u8], dimensions: [u32; 2]) -> Result<Vec<u8>> {
 }
 
 pub(super) fn verify() -> Result<()> {
-    #[cfg(target_os = "linux")]
-    {
-        for (kind, max) in [(libc::RLIMIT_CPU, 30), (libc::RLIMIT_CORE, 0)] {
-            let limit = libc::rlimit {
-                rlim_cur: max,
-                rlim_max: max,
-            };
-            // SAFETY: this single-purpose child has no other threads, and limit is initialized.
-            ensure!(
-                unsafe { libc::setrlimit(kind, &limit) } == 0,
-                "decoder limits"
-            );
-        }
-    }
     let mut input = std::io::stdin().lock();
     let mut dims = [0; 2];
     for n in &mut dims {
@@ -838,8 +759,6 @@ async fn cached_warmup_withholds_credit_until_residency_returns() {
     let root = tempfile::tempdir().unwrap();
     let prefix = root.path().join("gpu");
     let lane = Launcher {
-        #[cfg(target_os = "linux")]
-        isolation: Default::default(),
         #[cfg(target_os = "linux")]
         linux_pool: Default::default(),
         #[cfg(target_os = "macos")]

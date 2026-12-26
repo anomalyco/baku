@@ -17,8 +17,7 @@
 //! that triggers one is reset, never downgraded. Epoch zero exists only on the
 //! initial `Pair`/`Resume` request; the reply assigns a fresh nonzero epoch,
 //! which a [`Reader`] adopts from `Paired`/`Welcome` at sequence one.
-use crate::diagnostic::{MAX_STDERR_LINES, MAX_STDERR_TOKENS_PER_LINE};
-pub use crate::diagnostic::{RenderChildDiagnostic, RenderStderrToken};
+pub use crate::diagnostic::RenderChildDiagnostic;
 use crate::{Device, Hash, Id, Unit};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -113,7 +112,7 @@ pub const VERSION: u8 = 1;
 pub const FRAME_HEADER_LEN: usize = 2 + 8 + 8;
 
 /// Largest accepted control payload, length prefix included.
-pub const MAX_CONTROL_FRAME: usize = 65_536;
+pub const MAX_CONTROL_FRAME: usize = ba_protocol::MAX_FRAME_BYTES;
 
 /// Largest accepted bulk header, length prefix excluded.
 pub const MAX_BULK_HEADER: usize = 512;
@@ -1192,16 +1191,10 @@ fn check_hints(hints: &[u8]) -> Result<()> {
 }
 
 fn encode_diagnostic(e: &mut Enc, diagnostic: &RenderChildDiagnostic) {
-    let (exit_code, signal, stderr_lines) = diagnostic.parts();
+    let (exit_code, signal, stderr) = diagnostic.parts();
     e.option_u32(exit_code);
     e.option_u32(signal.map(u32::from));
-    e.u32v(u32::try_from(stderr_lines.len()).expect("bounded diagnostic lines"));
-    for line in stderr_lines {
-        e.u32v(u32::try_from(line.len()).expect("bounded diagnostic tokens"));
-        for token in line {
-            e.byte(token.code());
-        }
-    }
+    e.bytes(stderr.as_bytes());
 }
 
 fn decode_diagnostic(d: &mut Dec<'_>) -> Result<RenderChildDiagnostic> {
@@ -1210,23 +1203,9 @@ fn decode_diagnostic(d: &mut Dec<'_>) -> Result<RenderChildDiagnostic> {
         Some(value) => Some(u8::try_from(value).context("render diagnostic signal exceeds u8")?),
         None => None,
     };
-    let line_count = d.len(MAX_STDERR_LINES)?;
-    let mut stderr_lines = Vec::with_capacity(line_count);
-    for _ in 0..line_count {
-        let token_count = d.len(MAX_STDERR_TOKENS_PER_LINE)?;
-        if token_count == 0 {
-            bail!("render diagnostic with an empty stderr line");
-        }
-        let mut line = Vec::with_capacity(token_count);
-        for _ in 0..token_count {
-            let code = d.byte()?;
-            let token = RenderStderrToken::from_code(code)
-                .with_context(|| format!("unknown render diagnostic token {code}"))?;
-            line.push(token);
-        }
-        stderr_lines.push(line);
-    }
-    RenderChildDiagnostic::from_wire(exit_code, signal, stderr_lines)
+    let raw = d.bytes(d.remaining())?;
+    let stderr = String::from_utf8(raw).context("render diagnostic stderr is not valid UTF-8")?;
+    RenderChildDiagnostic::from_wire(exit_code, signal, stderr)
         .context("invalid render child diagnostic")
 }
 
@@ -2471,35 +2450,35 @@ mod tests {
     }
 
     #[test]
-    fn failed_diagnostic_suffix_is_optional_bounded_and_closed() {
-        let diagnostic = RenderChildDiagnostic::new(
-            Some(1),
-            None,
-            b"CUDA error: out of memory at /asset/hidden/private.blend opaque-value",
+    fn failed_diagnostic_suffix_is_optional_and_preserves_full_stderr() {
+        let raw = concat!(
+            "CUDA error: out of memory at /in/scene.blend (OPTIX_ERROR_LAUNCH_FAILED)\n",
+            "Stack backtrace:\n",
+            "   0: ba_daemon::farm::child::serve\n",
+            "             at crates/ba-daemon/src/farm/child.rs:585:10",
         );
+        let diagnostic = RenderChildDiagnostic::new(Some(89), None, raw.as_bytes());
         let full = Message::FailedDiagnostic {
             attempt: id(44),
-            reason: Reason::Kernels,
+            reason: Reason::CyclesRender,
             diagnostic: diagnostic.clone(),
         };
         let body = encode_body(&full).expect("encode diagnostic");
-        assert_eq!(decode_body(23, &body).expect("decode diagnostic"), full);
-        // No raw stderr, secret or host path survives in the wire bytes.
-        for forbidden in [
-            &b"CUDA"[..],
-            &b"hidden"[..],
-            &b"private.blend"[..],
-            &b"opaque-value"[..],
-            &b"/asset"[..],
-            &b"stderr"[..],
-        ] {
-            assert!(
-                !body
-                    .windows(forbidden.len())
-                    .any(|window| window == forbidden),
-                "wire body leaked {forbidden:?}"
-            );
+        let decoded = decode_body(23, &body).expect("decode diagnostic");
+        assert_eq!(decoded, full);
+        if let Message::FailedDiagnostic { diagnostic, .. } = decoded {
+            assert_eq!(diagnostic.stderr(), raw);
         }
+
+        // Large multi-line stack traces (> 64 KiB) round-trip without truncation.
+        let large_stderr = "frame trace line\n".repeat(8_000);
+        let large = Message::FailedDiagnostic {
+            attempt: id(44),
+            reason: Reason::RenderCrash,
+            diagnostic: RenderChildDiagnostic::new(None, Some(11), large_stderr.as_bytes()),
+        };
+        let large_body = encode_body(&large).expect("encode large diagnostic");
+        assert_eq!(decode_body(23, &large_body).expect("decode large"), large);
 
         // A legacy body without the optional suffix still decodes unchanged.
         let legacy = encode_body(&Message::Failed {
@@ -2517,7 +2496,7 @@ mod tests {
         assert_eq!(legacy.len(), 16 + 1);
 
         // Malformed suffix invariants are rejected: both statuses, invalid
-        // signal, empty line, too many lines/tokens and unknown tokens.
+        // signal, truncated stderr length and invalid UTF-8.
         let mut both = Enc::new();
         both.raw(&[0; 16]);
         both.u32v(u32::from(Reason::RenderCrash.code()));
@@ -2534,38 +2513,21 @@ mod tests {
         bad_signal.u32v(0);
         assert!(decode_body(23, &bad_signal.buf).is_err());
 
-        let mut too_many_lines = Enc::new();
-        too_many_lines.raw(&[0; 16]);
-        too_many_lines.u32v(u32::from(Reason::RenderCrash.code()));
-        too_many_lines.option_u32(None);
-        too_many_lines.option_u32(None);
-        too_many_lines.u32v((MAX_STDERR_LINES + 1) as u32);
-        assert!(decode_body(23, &too_many_lines.buf).is_err());
+        let mut truncated = Enc::new();
+        truncated.raw(&[0; 16]);
+        truncated.u32v(u32::from(Reason::RenderCrash.code()));
+        truncated.option_u32(None);
+        truncated.option_u32(None);
+        truncated.u32v(100);
+        assert!(decode_body(23, &truncated.buf).is_err());
 
-        let mut unknown_token = Enc::new();
-        unknown_token.raw(&[0; 16]);
-        unknown_token.u32v(u32::from(Reason::RenderCrash.code()));
-        unknown_token.option_u32(None);
-        unknown_token.option_u32(Some(11));
-        unknown_token.u32v(1);
-        unknown_token.u32v(1);
-        unknown_token.byte(0);
-        assert!(decode_body(23, &unknown_token.buf).is_err());
-
-        // The whole diagnostic body remains bounded well inside one control frame.
-        let max_lines =
-            vec![
-                vec![RenderStderrToken::from_code(9).unwrap(); MAX_STDERR_TOKENS_PER_LINE];
-                MAX_STDERR_LINES
-            ];
-        let max = RenderChildDiagnostic::from_wire(None, Some(11), max_lines).unwrap();
-        let body = encode_body(&Message::FailedDiagnostic {
-            attempt: id(44),
-            reason: Reason::RenderCrash,
-            diagnostic: max,
-        })
-        .unwrap();
-        assert!(body.len() < 256);
+        let mut bad_utf8 = Enc::new();
+        bad_utf8.raw(&[0; 16]);
+        bad_utf8.u32v(u32::from(Reason::RenderCrash.code()));
+        bad_utf8.option_u32(None);
+        bad_utf8.option_u32(Some(11));
+        bad_utf8.bytes(&[0xff, 0xfe]);
+        assert!(decode_body(23, &bad_utf8.buf).is_err());
     }
 
     #[test]

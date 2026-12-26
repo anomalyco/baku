@@ -15,8 +15,8 @@ use ba_ffi::sim_persist::{
 };
 use ba_fluid_gpu::sequence::{Layer, MANIFEST, Sequence, Surface, droplet_axes};
 use ba_protocol::farm::sim_bundle::{
-    self, FluidLayer, FluidSample, FluidTrack, Liquid01Sample, Liquid01Track, SimIndex, SnowChunk,
-    SnowSample, SnowTrack,
+    self, ActorTrack, FluidLayer, FluidSample, FluidTrack, Liquid01Sample, Liquid01Track, SimIndex,
+    SnowChunk, SnowSample, SnowTrack,
 };
 use memmap2::Mmap;
 use serde::{Deserialize, Serialize};
@@ -60,6 +60,7 @@ pub struct Bundle {
     snow_chunks: Vec<SnowChunk>,
     snow_tracks: Vec<SnowTrack>,
     liquid01_tracks: Vec<Liquid01Track>,
+    actor_tracks: Vec<ActorTrack>,
 }
 
 struct SnowSource {
@@ -922,8 +923,9 @@ impl Bundle {
         snow_chunks: Vec<SnowChunk>,
         snow_tracks: Vec<SnowTrack>,
         liquid01_tracks: Vec<Liquid01Track>,
+        actor_tracks: Vec<ActorTrack>,
     ) -> Result<Vec<u8>> {
-        if snow_tracks.is_empty() && liquid01_tracks.is_empty() {
+        if snow_tracks.is_empty() && liquid01_tracks.is_empty() && actor_tracks.is_empty() {
             let mut metadata = serde_json::to_vec(&Index {
                 blend: blend_len,
                 tracks,
@@ -961,6 +963,7 @@ impl Bundle {
             snow_chunks,
             snow_tracks,
             liquid01_tracks,
+            actor_tracks,
         }
         .encode_trailer()
         .map_err(anyhow::Error::msg)
@@ -999,7 +1002,7 @@ impl Bundle {
         let (snow_chunks, snow_tracks, liquid01_tracks) =
             Self::plan_sim_tracks(&mut writer, base, snow_inputs, liq01_inputs, frames)?;
         let trailer =
-            Self::encode_trailer(0, tracks, snow_chunks, snow_tracks, liquid01_tracks)?;
+            Self::encode_trailer(0, tracks, snow_chunks, snow_tracks, liquid01_tracks, Vec::new())?;
         let total = (writer.pos as u64)
             .checked_add(trailer.len() as u64)
             .context(TOO_LARGE)?;
@@ -1038,7 +1041,38 @@ impl Bundle {
         let inputs = sources(engine, farm).map_err(|_| ExportError::reason(LOCAL_ONLY))?;
         let (snow_inputs, liq01_inputs) =
             discover_sim_sources(engine).map_err(|_| ExportError::reason(LOCAL_ONLY))?;
-        let no_tracks = inputs.is_empty() && snow_inputs.is_empty() && liq01_inputs.is_empty();
+        let actor_entities = if farm {
+            ba_ffi::actor::bound_entities(engine)
+        } else {
+            Vec::new()
+        };
+        let mut captured_actors: Vec<(String, BTreeMap<i32, Option<Vec<u8>>>)> = Vec::new();
+        for entity in actor_entities {
+            let mut per_frame = BTreeMap::new();
+            let mut ok = true;
+            for &frame in frames {
+                match ba_ffi::actor::capture_frame_eval(engine, &entity, frame) {
+                    Ok(payload) => {
+                        per_frame.insert(frame, payload);
+                    }
+                    Err(err) => {
+                        warnings.push(format!(
+                            "actor '{entity}' frame {frame} could not be pre-evaluated ({}); workers will use local extension or stored geometry",
+                            err.message
+                        ));
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                captured_actors.push((entity, per_frame));
+            }
+        }
+        let no_tracks = inputs.is_empty()
+            && snow_inputs.is_empty()
+            && liq01_inputs.is_empty()
+            && captured_actors.is_empty();
         if !farm && no_tracks {
             return Ok(None);
         }
@@ -1077,6 +1111,7 @@ impl Bundle {
             inputs,
             snow_inputs,
             liq01_inputs,
+            captured_actors,
             frames,
         )
         .map_err(map_pack_error)?;
@@ -1089,6 +1124,7 @@ impl Bundle {
         Ok(Some(bundle))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn pack(
         blend: &[u8],
         scratch: &Path,
@@ -1096,6 +1132,7 @@ impl Bundle {
         inputs: Vec<Source>,
         snow_inputs: Vec<SnowSource>,
         liq01_inputs: Vec<Liquid01Source>,
+        captured_actors: Vec<(String, BTreeMap<i32, Option<Vec<u8>>>)>,
         frames: &[i32],
     ) -> Result<Self> {
         if snow_inputs.is_empty() && liq01_inputs.is_empty() {
@@ -1124,12 +1161,42 @@ impl Bundle {
         }
         let (snow_chunks, snow_tracks, liquid01_tracks) =
             Self::plan_sim_tracks(&mut writer, base, snow_inputs, liq01_inputs, frames)?;
+        let mut seen_blobs: BTreeMap<[u8; 32], Span> = BTreeMap::new();
+        let mut actor_blobs: Vec<Vec<u8>> = Vec::new();
+        let mut actor_tracks = Vec::with_capacity(captured_actors.len());
+        for (entity, per_frame) in captured_actors {
+            let mut mapped = BTreeMap::new();
+            for (frame, payload) in per_frame {
+                let span = match payload {
+                    Some(bytes) if !bytes.is_empty() => {
+                        let hash = *blake3::hash(&bytes).as_bytes();
+                        if let Some(existing) = seen_blobs.get(&hash) {
+                            Some(existing.clone())
+                        } else {
+                            let end = writer.pos.checked_add(bytes.len()).context(TOO_LARGE)?;
+                            let span = writer.pos..end;
+                            writer.pos = end;
+                            seen_blobs.insert(hash, span.clone());
+                            actor_blobs.push(bytes);
+                            Some(span)
+                        }
+                    }
+                    _ => None,
+                };
+                mapped.insert(frame, span);
+            }
+            actor_tracks.push(ActorTrack {
+                entity,
+                frames: mapped,
+            });
+        }
         let trailer = Self::encode_trailer(
             blend.len(),
             tracks,
             snow_chunks,
             snow_tracks,
             liquid01_tracks,
+            actor_tracks,
         )?;
         let total = (writer.pos as u64)
             .checked_add(trailer.len() as u64)
@@ -1138,6 +1205,9 @@ impl Bundle {
         writer.file.as_mut().unwrap().write_all(blend)?;
         writer.copy()?;
         let out = writer.file.as_mut().unwrap();
+        for blob in &actor_blobs {
+            out.write_all(blob)?;
+        }
         out.write_all(&trailer)?;
         // SAFETY: anonymous staging file, no writes after mapping.
         Self::parse(unsafe { Mmap::map(&*out)? })
@@ -1197,6 +1267,7 @@ impl Bundle {
                 snow_chunks: sim.snow_chunks,
                 snow_tracks: sim.snow_tracks,
                 liquid01_tracks: sim.liquid01_tracks,
+                actor_tracks: sim.actor_tracks,
             });
         }
         let index = if scene.ends_with(MAGIC) {
@@ -1243,6 +1314,7 @@ impl Bundle {
             snow_chunks: Vec::new(),
             snow_tracks: Vec::new(),
             liquid01_tracks: Vec::new(),
+            actor_tracks: Vec::new(),
         })
     }
 
@@ -1253,6 +1325,7 @@ impl Bundle {
         !self.index.tracks.is_empty()
             || !self.snow_tracks.is_empty()
             || !self.liquid01_tracks.is_empty()
+            || !self.actor_tracks.is_empty()
     }
 
     pub fn eligible(&self, engine: &NativeEngine) -> Result<(), &'static str> {
@@ -1439,6 +1512,15 @@ impl Bundle {
                     &self.bytes[span.clone()],
                     sample.number,
                 )?;
+            }
+            for track in &self.actor_tracks {
+                let span = track
+                    .frames
+                    .get(&frame)
+                    .context("frame absent from actor bundle")?;
+                let payload = span.as_ref().map(|s| &self.bytes[s.clone()]);
+                ba_ffi::actor::apply_captured_eval(engine, &track.entity, payload)
+                    .map_err(anyhow::Error::msg)?;
             }
             Ok(())
         })();

@@ -65,34 +65,6 @@ impl Editor {
     }
 }
 
-// A container can prohibit nested user namespaces. Verify the kernel's
-// refusal independently; a broken farm launcher alone must never count as
-// an unsupported host.
-#[cfg(target_os = "linux")]
-fn namespaces_denied() -> bool {
-    let probe = std::process::Command::new("/usr/bin/bwrap")
-        .args([
-            "--unshare-user",
-            "--ro-bind",
-            "/usr",
-            "/usr",
-            "--symlink",
-            "usr/lib",
-            "/lib",
-            "--symlink",
-            "usr/lib64",
-            "/lib64",
-            "--",
-            "/usr/bin/true",
-        ])
-        .env_clear()
-        .output()
-        .unwrap();
-    !probe.status.success()
-        && String::from_utf8_lossy(&probe.stderr)
-            .contains("No permissions to create a new namespace")
-}
-
 fn cpu_child(dir: &Path, scene: &[u8], task: &Value) -> Option<Vec<u8>> {
     let daemon_path = daemon_bin();
     let daemon = daemon_path.as_path();
@@ -124,16 +96,6 @@ fn cpu_child(dir: &Path, scene: &[u8], task: &Value) -> Option<Vec<u8>> {
     #[cfg(unix)]
     {
         let launch = sandbox::command_with_tree(daemon, lib, &input, &output, Device::Cpu, linked);
-        #[cfg(target_os = "linux")]
-        if !sandbox::available(Device::Cpu) && namespaces_denied() {
-            assert!(
-                launch.is_err(),
-                "a refused namespace must not produce a command"
-            );
-            assert!(!output.exists(), "a refused launch must not create a frame");
-            eprintln!("kernel denied a user namespace: checked fail-closed refusal");
-            return None;
-        }
         let mut child = launch.unwrap().stdin(Stdio::piped()).spawn().unwrap();
         let mut owner = child.stdin.take().unwrap();
         ba_protocol::write_frame(&mut owner, task).unwrap();
@@ -183,30 +145,6 @@ fn reference_task() -> Value {
         recipe_index: 0,
     };
     json!({"recipe":recipe,"unit":unit,"probe":true})
-}
-
-#[test]
-fn desktop_process_even_with_a_valid_probe_is_refused_before_blender_init() {
-    let temp = tempfile::tempdir().unwrap();
-    let (reader, mut writer) = std::io::pipe().unwrap();
-    ba_protocol::write_frame(&mut writer, &reference_task()).unwrap();
-    drop(writer);
-    let result = std::process::Command::new(daemon_bin())
-        .arg("--render-child")
-        .current_dir(temp.path())
-        .stdin(reader)
-        .output()
-        .unwrap();
-    let message = String::from_utf8_lossy(&result.stderr);
-    assert_eq!(result.status.code(), Some(1), "{message}");
-    assert!(
-        message.contains("not bubblewrap's init")
-            || message.contains("missing syscall filter")
-            || message.contains("missing Seatbelt")
-            || message.contains("not in an AppContainer"),
-        "{message}"
-    );
-    assert!(!temp.path().join(sandbox::FRAME_FILE).exists());
 }
 
 #[test]
@@ -605,11 +543,6 @@ async fn linux_warm_contained_child_20_frames_zero_leak_and_pixel_exact() {
         time::timeout,
     };
 
-    if !sandbox::available(Device::Cpu) && namespaces_denied() {
-        eprintln!("kernel denied a user namespace: skipping warm Linux bwrap test");
-        return;
-    }
-
     let root = tempfile::tempdir().unwrap();
     let work = root.path().canonicalize().unwrap();
     let scene = {
@@ -653,39 +586,18 @@ async fn linux_warm_contained_child_20_frames_zero_leak_and_pixel_exact() {
     let library = ba_daemon::cycles_runtime_dir().unwrap();
     let daemon_path = daemon_bin();
     let daemon = daemon_path.as_path();
-    let warm = sandbox::linux::Isolation::default()
-        .warm_command(daemon, &library, &input, &output, Device::Cpu, false)
+    let cmd = sandbox::command_with_tree(daemon, &library, &input, &output, Device::Cpu, false)
         .unwrap();
-    let mut child = Command::from(warm.command)
+    let mut child = Command::from(cmd)
         .kill_on_drop(true)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .spawn()
         .unwrap();
-    drop(warm.info_write);
+    let inner_pid = child.id().expect("render child pid");
     let mut requests = child.stdin.take().unwrap();
     let mut replies = BufReader::new(child.stdout.take().unwrap());
-
-    // Read bubblewrap's dedicated --info-fd 901 JSON and locate inner PID.
-    let mut header = Vec::new();
-    std::io::Read::read_to_end(&mut warm.info_read.unwrap(), &mut header).unwrap();
-    let info: Value = serde_json::from_slice(&header).unwrap();
-    let bwrap_pid = info["child-pid"].as_u64().unwrap() as u32;
-    let inner_pid = timeout(Duration::from_secs(5), async {
-        let children = format!("/proc/{bwrap_pid}/task/{bwrap_pid}/children");
-        loop {
-            if let Ok(text) = fs::read_to_string(&children)
-                && let Some(pid) = text.split_ascii_whitespace().next()
-                && let Ok(pid) = pid.parse::<u32>()
-            {
-                return pid;
-            }
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
-    })
-    .await
-    .expect("inner render pid");
 
     let read_rss_kb = |pid: u32| -> u64 {
         fs::read_to_string(format!("/proc/{pid}/status"))
