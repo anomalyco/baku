@@ -5483,6 +5483,8 @@ pub fn farm_run(args: &[String]) -> Result<(), String> {
             "farm",
         );
         let res = crate::farm::entry_with_args(args).map_err(|e| format!("{e:#}"));
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+        let _ = std::io::Write::flush(&mut std::io::stderr());
         let _ = ba_core::perf_ring::global().flush(ba_core::perf_ring::FlushTrigger::Shutdown);
         res
     }

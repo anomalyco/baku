@@ -80,10 +80,16 @@ impl Process {
                         .map(str::to_owned)
                 })
                 .filter(|s| s.len() < 64 && s.bytes().all(|b| b.is_ascii_uppercase() || b == b'_'));
-            bail!(
-                "ba failed ({status}, {})",
-                code.as_deref().unwrap_or("command error")
-            )
+            let msg = serde_json::from_str::<serde_json::Value>(&data)
+                .ok()
+                .and_then(|v| v.pointer("/error/message")?.as_str().map(str::to_owned))
+                .filter(|s| !s.contains("bkt1_") && !s.contains("bakuwrk"))
+                .map(|s| s.chars().take(240).collect::<String>().replace(['\r', '\n'], " "));
+            match (code.as_deref(), msg.as_deref()) {
+                (Some(c), Some(m)) => bail!("ba failed ({status}, {c}: {m})"),
+                (Some(c), None) => bail!("ba failed ({status}, {c})"),
+                (None, _) => bail!("ba failed ({status}, command error)"),
+            }
         }
         self.out.rewind()?;
         let mut result = String::new();
@@ -99,6 +105,30 @@ impl Drop for Process {
 }
 pub fn capture(cmd: &mut Command, deadline: Instant) -> Result<String> {
     Process::spawn(cmd, deadline)?.wait()
+}
+
+/// Like [`capture`], but includes a bounded, ticket-redacted snippet of stderr
+/// or stdout when a non-ticket CLI command (`ba run`, `ba image`, `ba edit`)
+/// exits non-zero.
+pub fn capture_diag(cmd: &mut Command, deadline: Instant) -> Result<String> {
+    let mut proc = Process::spawn(cmd, deadline)?;
+    while !proc.finished()? {
+        thread::sleep(Duration::from_millis(5));
+    }
+    let status = proc.child.wait()?;
+    proc.out.rewind()?;
+    let mut stdout = String::new();
+    (&mut proc.out).take(64 << 20).read_to_string(&mut stdout)?;
+    if !status.success() {
+        proc.err.rewind()?;
+        let mut stderr = String::new();
+        (&mut proc.err).take(16384).read_to_string(&mut stderr)?;
+        bail!(
+            "ba failed ({status}): {}",
+            crate::scenarios::verify::redact_output(&stdout, &stderr)
+        );
+    }
+    Ok(stdout)
 }
 
 fn locked(path: &Path) -> Result<bool> {
@@ -135,7 +165,7 @@ fn broker(rt: &Path) -> Result<Option<u32>> {
                 .args(["-ww", "-p", &pid.to_string(), "-o", "command="])
                 .output()?;
             let text = String::from_utf8(desc.stdout)?;
-            if text.contains("ba-daemon --farm-home") {
+            if text.contains("ba-daemon") && text.contains("--farm-home") {
                 ensure!(owner.replace(pid).is_none(), "ambiguous Home lock owner");
             }
         }
@@ -176,34 +206,213 @@ pub fn stop_broker(rt: &Path, signal: &str) -> Result<()> {
     bail!("Home lock was not released")
 }
 
-pub fn shutdown(h: &Harness) -> Result<()> {
-    // The supervisor handles graceful shutdown, followed by TERM/KILL
-    // against the exact session life lock. Its budget is independent of
-    // the interrupted render and the normal signal-trapped command loop.
-    let lock = h.rt.join("sessions/chaos.lock");
+pub fn session_locked(rt: &Path, session: &str) -> Result<bool> {
+    locked(&rt.join(format!("sessions/{session}.lock")))
+}
+
+pub fn session_pid(rt: &Path, session: &str) -> Result<Option<u32>> {
+    let lock = rt.join(format!("sessions/{session}.lock"));
+    if !locked(&lock)? {
+        return Ok(None);
+    }
+    let out = Command::new("lsof")
+        .args(["-nP", "-t"])
+        .arg(&lock)
+        .output()?;
+    for pid in String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|s| s.trim().parse::<u32>().ok())
+        .filter(|&p| p > 1)
+    {
+        let desc = Command::new("ps")
+            .args(["-ww", "-p", &pid.to_string(), "-o", "command="])
+            .output()?;
+        if String::from_utf8_lossy(&desc.stdout).contains("ba-daemon") {
+            return Ok(Some(pid));
+        }
+    }
+    Ok(None)
+}
+
+/// Return live `ba-cycles-worker` / `ba-blood-cycles-worker` PIDs whose parent
+/// is `parent_pid`.
+pub fn child_cycles_workers(parent_pid: u32) -> Result<Vec<u32>> {
+    let out = Command::new("ps")
+        .args(["-axww", "-o", "pid=,ppid=,command="])
+        .output()?;
+    ensure!(out.status.success(), "process audit unavailable");
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut pids = Vec::new();
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(pid_s), Some(ppid_s)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        let (Ok(pid), Ok(ppid)) = (pid_s.parse::<u32>(), ppid_s.parse::<u32>()) else {
+            continue;
+        };
+        if ppid == parent_pid
+            && pid > 1
+            && (line.contains("ba-cycles-worker") || line.contains("ba-blood-cycles-worker"))
+        {
+            pids.push(pid);
+        }
+    }
+    Ok(pids)
+}
+
+/// Return live `ba-cycles-worker` / `ba-blood-cycles-worker` PIDs belonging to
+/// the given private `BAKU_RUNTIME_DIR`.
+pub fn runtime_cycles_workers(rt: &Path) -> Result<Vec<u32>> {
+    let out = Command::new("ps")
+        .args(["-axww", "-o", "pid=,command="])
+        .output()?;
+    ensure!(out.status.success(), "process audit unavailable");
+    let rt_canon = rt.canonicalize().unwrap_or_else(|_| rt.to_path_buf());
+    let marker = rt_canon.to_string_lossy();
+    let needle = format!("BAKU_RUNTIME_DIR={marker}");
+    let mut pids = Vec::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        if !(line.contains("ba-cycles-worker") || line.contains("ba-blood-cycles-worker")) {
+            continue;
+        }
+        let Some(pid) = line
+            .split_whitespace()
+            .next()
+            .and_then(|s| s.parse::<u32>().ok())
+            .filter(|&p| p > 1)
+        else {
+            continue;
+        };
+        let mut matches = line.contains(marker.as_ref());
+        #[cfg(target_os = "linux")]
+        if !matches && let Ok(env_bytes) = fs::read(format!("/proc/{pid}/environ")) {
+            matches = env_bytes
+                .split(|&b| b == 0)
+                .any(|kv| kv == needle.as_bytes());
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = &needle;
+        if matches {
+            pids.push(pid);
+        }
+    }
+    Ok(pids)
+}
+
+/// Send `SIGKILL` to the given verified PIDs and wait briefly for them to exit.
+pub fn kill_pids(pids: &[u32]) -> Result<usize> {
+    let mut killed = 0usize;
+    for &pid in pids {
+        ensure!(pid > 1, "refusing to signal pid {pid}");
+        #[cfg(unix)]
+        {
+            let raw = i32::try_from(pid).context("pid out of range")?;
+            // SAFETY: caller supplies PIDs verified from this run's own daemon tree.
+            let rc = unsafe { libc::kill(raw, libc::SIGKILL) };
+            if rc == 0 {
+                killed += 1;
+            } else {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() != Some(libc::ESRCH) {
+                    return Err(err).with_context(|| format!("SIGKILL pid {pid}"));
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = pid;
+            bail!("kill_pids requires Unix");
+        }
+    }
+    let until = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < until {
+        let mut any_alive = false;
+        for &pid in pids {
+            if pid_alive_non_zombie(pid) {
+                any_alive = true;
+                break;
+            }
+        }
+        if !any_alive {
+            return Ok(killed);
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    bail!("killed worker process did not exit within 5s: {pids:?}")
+}
+
+fn pid_alive_non_zombie(pid: u32) -> bool {
+    let Ok(out) = Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+    else {
+        return false;
+    };
+    let s = String::from_utf8_lossy(&out.stdout);
+    let trimmed = s.trim();
+    !trimmed.is_empty() && !trimmed.starts_with('Z') && !trimmed.starts_with('X')
+}
+
+pub fn stop_session(h: &Harness, session: &str) -> Result<()> {
+    let lock = h.rt.join(format!("sessions/{session}.lock"));
     if locked(&lock)? {
         let mut cmd = isolated(h, &h.cfg.home.ba_bin);
         let mut child = cmd
-            .args(["daemon", "stop", "--session", "chaos", "--kill"])
+            .args(["daemon", "stop", "--session", session, "--kill"])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()?;
         let end = Instant::now() + Duration::from_secs(45);
         loop {
             if let Some(status) = child.try_wait()? {
-                ensure!(status.success(), "session supervisor failed: {status}");
+                ensure!(
+                    status.success(),
+                    "session {session} supervisor failed: {status}"
+                );
                 break;
             }
             if Instant::now() >= end {
                 let _ = child.kill();
                 let _ = child.wait();
-                bail!("session supervisor timeout")
+                bail!("session {session} supervisor timeout")
             }
             thread::sleep(Duration::from_millis(50));
         }
     }
-    ensure!(!locked(&lock)?, "session still running");
+    ensure!(!locked(&lock)?, "session {session} still running");
+    Ok(())
+}
+
+pub fn shutdown(h: &Harness) -> Result<()> {
+    // The supervisor handles graceful shutdown, followed by TERM/KILL
+    // against the exact session life lock. Its budget is independent of
+    // the interrupted render and the normal signal-trapped command loop.
+    stop_session(h, "chaos")?;
+    let sessions_dir = h.rt.join("sessions");
+    if let Ok(entries) = fs::read_dir(&sessions_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().is_some_and(|e| e == "lock")
+                && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+                && stem != "chaos"
+            {
+                stop_session(h, stem)?;
+            }
+        }
+    }
     ensure!(h.renderer_pids()?.is_empty(), "orphan renderer");
+    let end = Instant::now() + Duration::from_secs(3);
+    loop {
+        let orphans = runtime_cycles_workers(&h.rt)?;
+        if orphans.is_empty() {
+            break;
+        }
+        if Instant::now() >= end {
+            bail!("orphan ba-cycles-worker processes: {orphans:?}");
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
     Ok(())
 }
 impl Harness {

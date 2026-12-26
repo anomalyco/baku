@@ -1,5 +1,12 @@
-# Use a dedicated capped project. Replace the SSH alias, image digest,
-# project and scene path; credentials are read from the named environment.
+# Mixed LAN + Cloud profile. Use a dedicated capped project. Replace the SSH
+# alias, digest-pinned worker image, project and scene path; credentials are
+# read from the named environment.
+# Leaving `scenarios` empty runs all applicable checks:
+#   F1..F11 (LAN faults, cloud pod loss/reuse, watch storm, cancel, repair, crash, endurance, cleanup)
+#   G1..G6  (swarm P2P, cloud-only crosscheck, high-RTT BDP/TTL, status storm, ETA guard, placement)
+#   H1      (warm_exr_chaos: pure-Blood ba run + warm s.render_exr + image stats/diff + edit conform)
+#   H2      (preview_bku1_chaos: BKU1 engine 0/2/3 PNG+EXR + --preset + Film.engine under chaos)
+#   H3      (physics_farm_chaos: ba-links + SoftSolver + ba-cloth-gpu across LAN + cloud with SIGKILL)
 [run]
 profile = "nightmare"
 output_dir = "ba-chaos-out"
@@ -61,5 +68,15 @@ width = 1920
 height = 1080
 samples = 256
 frames = 96
+chunk_size = 2
+calibration = "default"
+
+[[workloads]]
+name = "physics-mixed"
+scene = "physics"
+width = 640
+height = 360
+samples = 32
+frames = 36
 chunk_size = 2
 calibration = "default"

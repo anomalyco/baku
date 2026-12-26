@@ -4,6 +4,7 @@ pub mod config;
 mod lan;
 mod process;
 mod scenarios;
+pub mod workloads;
 
 use anyhow::{Context, Result, ensure};
 use config::{Config, Profile, Workload};
@@ -126,6 +127,29 @@ impl Harness {
                 .context("missing Home identity")?
                 .to_owned();
             h.ready()?;
+        } else if !h.cfg.providers.is_empty() {
+            // Cloud-only topology: bootstrap the Home broker via a short-lived
+            // invite (immediately revoked) so BKU1 FarmWatch and status work
+            // before any cloud pod connects.
+            let daemon = lan::resolve_local_daemon(&h.cfg.home.ba_bin);
+            let out = isolated(&h, daemon.to_str().context("daemon path")?)
+                .args(["--farm-admin", "invite", "chaos", "60"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .output()
+                .context("bootstrapping cloud-only Home broker")?;
+            ensure!(out.status.success(), "failed to bootstrap Home broker");
+            if let Ok(v) = serde_json::from_slice::<Value>(&out.stdout)
+                && let Some(id) = v["id"].as_str()
+            {
+                let _ = h.ba(&["worker", "revoke", id]);
+            }
+            if let Ok(bytes) = fs::read(base.join("baku/workers.json"))
+                && let Ok(trust) = serde_json::from_slice::<Value>(&bytes)
+                && let Some(id) = trust["self_id"].as_str()
+            {
+                h.home_id = id.to_owned();
+            }
         }
         for w in h.cfg.watchers.iter().filter(|w| w.kind == "baku_ui") {
             let lane = h
@@ -156,6 +180,9 @@ impl Harness {
         self.check()
     }
     fn ready(&self) -> Result<()> {
+        if self.workers.is_empty() {
+            return Ok(());
+        }
         loop {
             if let Ok(s) = self.status()
                 && let Some(ws) = s["workers"].as_array()
@@ -185,16 +212,37 @@ impl Harness {
         capture(self.command().args(args), self.deadline)
             .with_context(|| args.first().unwrap_or(&"ba").to_string())
     }
+    fn run_blood(&self, script: &Path) -> Result<String> {
+        self.check()?;
+        let mut cmd = self.command();
+        if let Some(parent) = script.parent() {
+            cmd.current_dir(parent);
+        }
+        cmd.args(["run", script.to_str().context("script path")?, "--no-qa"]);
+        process::capture_diag(&mut cmd, self.deadline)
+            .with_context(|| format!("ba run {}", script.display()))
+    }
     fn open(&self, w: &Workload) -> Result<()> {
+        let scripts = self.private.path().join("tmp/workloads");
+        fs::create_dir_all(&scripts)?;
         if w.scene == "synthetic" {
             self.ba(&["session.reset"])?;
-            self.ba(&[
-                "script.run",
-                "--code",
-                SYNTHETIC,
-                "--params",
-                &json!({"end":w.frames}).to_string(),
-            ])?;
+            let script = scripts.join(format!("synthetic_{}.blood", w.frames));
+            fs::write(&script, workloads::synthetic_blood(w.frames))?;
+            self.run_blood(&script)?;
+        } else if w.scene == "physics" {
+            self.ba(&["session.reset"])?;
+            let blend = scripts.join(format!("physics_{}.blend", w.frames));
+            let script = scripts.join(format!("physics_{}.blood", w.frames));
+            fs::write(
+                &script,
+                workloads::physics_blood(w.frames, false, false, Some(&blend), None),
+            )?;
+            self.run_blood(&script)?;
+            self.ba(&["session.open", "--path", blend.to_str().context("blend path")?])?;
+        } else if w.scene.ends_with(".blood") {
+            self.ba(&["session.reset"])?;
+            self.run_blood(Path::new(&w.scene))?;
         } else {
             self.ba(&["session.open", "--path", &w.scene])?;
         }
@@ -306,25 +354,7 @@ impl Drop for Harness {
     }
 }
 
-const SYNTHETIC: &str = r#"
-const s=C.scene;
-s.render.engine='CYCLES';
-s.cycles.use_denoising=false;
-s.render.dither_intensity=0;
-const cam=D.objects.new('Camera',D.cameras.new('Camera'));
-s.collection.objects.link(cam); cam.location=[4,-4,3];
-cam.rotation_euler=Vector([0,0,0]).sub(cam.location).to_track_quat('-Z','Y').to_euler();
-s.camera=cam;
-await bpy.ops.mesh.primitive_cube_add({size:1.4});
-const box=C.object;
-for(const [frame,x] of [[1,-0.8],[params.end,0.8]]) {
-  box.location.x=x;
-  box.keyframe_insert('location',{frame});
-}
-const light=D.objects.new('Light',D.lights.new('Light','POINT'));
-s.collection.objects.link(light);light.data.energy=800;light.location=[3,-2,4];
-s.frame_set(1);
-return true;"#;
+
 
 #[derive(Default, serde::Serialize)]
 struct Report {
@@ -392,12 +422,10 @@ fn suite(h: &mut Harness, r: &mut Report) -> Result<()> {
         }
     }
     let mut crashed = false;
-    for p in h
-        .cfg
-        .providers
-        .iter()
-        .filter(|p| selected("F9") || selected("F6") || (selected("F4") && p.count >= 3))
-    {
+    let mut physics_ran = false;
+    for p in h.cfg.providers.iter().filter(|p| {
+        selected("F9") || selected("F6") || selected("H3") || (selected("F4") && p.count >= 3)
+    }) {
         let mut cloud = scenarios::cloud::Cloud::setup(h, p)?;
         if p.count >= 3 && selected("F4") {
             r.record(
@@ -411,6 +439,18 @@ fn suite(h: &mut Harness, r: &mut Report) -> Result<()> {
                 &format!("F6-{}", p.name),
                 scenarios::cloud::reuse(h, w, p, &mut cloud),
             );
+        }
+        if selected("H3") {
+            h.ready()?;
+            let args = cloud.render_flags();
+            let flags: Vec<_> = args.iter().map(String::as_str).collect();
+            r.record(
+                &format!("H3-physics_farm_chaos-{}", p.name),
+                scenarios::physics::run(h, w, &p.name, &flags),
+            );
+            physics_ran = true;
+            // Restore the primary workload for subsequent scenarios.
+            h.open(w)?;
         }
         if selected("F9") && !crashed {
             h.ready()?;
@@ -477,6 +517,22 @@ fn suite(h: &mut Harness, r: &mut Report) -> Result<()> {
         r.record(
             "G6-runpod_region_and_volume_wiring",
             scenarios::swarm_cloud::runpod_region_and_volume_wiring(h),
+        );
+    }
+    if selected("H1") {
+        h.check()?;
+        r.record("H1-warm_exr_chaos", scenarios::warm_exr::run(h));
+    }
+    if selected("H2") {
+        h.check()?;
+        r.record("H2-preview_bku1_chaos", scenarios::preview_bku1::run(h));
+    }
+    if selected("H3") && !physics_ran {
+        h.check()?;
+        h.ready()?;
+        r.record(
+            "H3-physics_farm_chaos",
+            scenarios::physics::run(h, w, "local", &[]),
         );
     }
     if !selected("F8") {

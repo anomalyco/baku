@@ -1,8 +1,12 @@
 pub mod cloud;
 pub mod jobs;
 pub mod lan;
+pub mod physics;
+pub mod preview_bku1;
 pub mod swarm_cloud;
 pub mod udp_proxy;
+pub mod verify;
+pub mod warm_exr;
 pub mod watch;
 
 use crate::{Harness, Profile, Workload, process};
@@ -94,7 +98,7 @@ pub fn endurance(h: &Harness, w: &Workload) -> Result<Value> {
     )
 }
 
-fn psnr(a: &Path, b: &Path, frames: u32) -> Result<f64> {
+pub(super) fn psnr(a: &Path, b: &Path, frames: u32) -> Result<f64> {
     let (mut sum, mut n) = (0.0, 0u64);
     for i in 1..=frames {
         let path = format!("frame_{i:04}.png");

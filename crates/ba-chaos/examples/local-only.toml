@@ -1,4 +1,8 @@
 # Run with ba-chaos --local-only --profile quick, or pass this file to --config.
+# Leaving `scenarios` empty runs all applicable checks:
+#   F5, F7, F8, F9, F10, F11 (core farm, watch storm, cancel, repair, crash, endurance)
+#   G1..G6 (swarm P2P, cloud-only crosscheck, high-RTT BDP/TTL, status storm, ETA guard, placement)
+#   H1 (warm_exr_chaos), H2 (preview_bku1_chaos), H3 (physics_farm_chaos)
 [run]
 profile = "quick"
 output_dir = "ba-chaos-out"
@@ -33,6 +37,16 @@ scene = "synthetic"
 width = 192
 height = 128
 samples = 2
+frames = 12
+chunk_size = 2
+calibration = "off"
+
+[[workloads]]
+name = "physics-local"
+scene = "physics"
+width = 192
+height = 128
+samples = 4
 frames = 12
 chunk_size = 2
 calibration = "off"

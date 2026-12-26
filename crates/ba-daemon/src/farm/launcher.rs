@@ -823,9 +823,13 @@ pub(super) fn verify() -> Result<()> {
     }
     let mut bytes = Vec::new();
     input.read_to_end(&mut bytes)?;
-    std::io::stdout()
-        .lock()
-        .write_all(&ba_farm::png::canonical(&bytes, dims)?)?;
+    let canonical = ba_farm::png::canonical(&bytes, dims)?;
+    let mut out = std::io::stdout().lock();
+    out.write_all(&canonical)?;
+    // Pure-Blood `ba-daemon` exits without running Rust's `std::rt` stdout
+    // cleanup, so flush the `LineWriter` explicitly or binary PNG/EXR output
+    // is truncated at the last `0x0a` byte.
+    out.flush()?;
     Ok(())
 }
 

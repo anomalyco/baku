@@ -44,6 +44,7 @@ impl std::str::FromStr for Profile {
 pub struct Config {
     pub run: Run,
     pub home: Home,
+    #[serde(default)]
     pub workers: Vec<Worker>,
     pub watchers: Vec<Watcher>,
     #[serde(default)]
@@ -162,7 +163,7 @@ impl Config {
                 "F4" => self.providers.iter().any(|p| p.count >= 3),
                 "F6" => !self.providers.is_empty(),
                 "F5" | "F7" | "F8" | "F9" | "F10" | "F11" | "G1" | "G2" | "G3" | "G4" | "G5"
-                | "G6" => true,
+                | "G6" | "H1" | "H2" | "H3" => true,
                 _ => false,
             };
             ensure!(eligible, "unknown or inapplicable scenario {scenario}");
@@ -198,8 +199,8 @@ impl Config {
             );
         }
         ensure!(
-            !self.workers.is_empty(),
-            "a paired worker is required; use a local CPU worker for loopback"
+            !self.workers.is_empty() || !self.providers.is_empty(),
+            "configure at least one paired worker or cloud provider; use a local CPU worker for loopback"
         );
         ensure!(!self.workloads.is_empty(), "missing workload");
         let mut names = HashSet::new();
@@ -314,7 +315,9 @@ impl Config {
         );
         for w in &self.workloads {
             ensure!(
-                w.scene == "synthetic" || w.scene.ends_with(".blend"),
+                matches!(w.scene.as_str(), "synthetic" | "physics")
+                    || w.scene.ends_with(".blend")
+                    || w.scene.ends_with(".blood"),
                 "invalid scene"
             );
             ensure!(
@@ -378,6 +381,9 @@ pub fn canonical_scenario(raw: &str) -> Option<&'static str> {
         "G4" | "nonblocking_status_storm" => Some("G4"),
         "G5" | "short_job_upload_eta_guard" => Some("G5"),
         "G6" | "runpod_region_and_volume_wiring" => Some("G6"),
+        "H1" | "warm_exr_chaos" => Some("H1"),
+        "H2" | "preview_bku1_chaos" => Some("H2"),
+        "H3" | "physics_farm_chaos" => Some("H3"),
         _ => None,
     }
 }
@@ -464,5 +470,37 @@ mod tests {
         hybrid.providers[0].cloud_region = Some("EU".into());
         hybrid.providers[0].cloud_volume = Some("vol_eu_01:../escape".into());
         assert!(hybrid.validate().is_err());
+    }
+
+    #[test]
+    fn h_scenarios_cloud_only_and_blood_workloads_validate() {
+        let mut cfg = Config::local_only();
+        cfg.run.scenarios = vec![
+            "H1".into(),
+            "warm_exr_chaos".into(),
+            "H2".into(),
+            "preview_bku1_chaos".into(),
+            "H3".into(),
+            "physics_farm_chaos".into(),
+        ];
+        cfg.validate().unwrap();
+        assert_eq!(canonical_scenario("warm_exr_chaos"), Some("H1"));
+        assert_eq!(canonical_scenario("preview_bku1_chaos"), Some("H2"));
+        assert_eq!(canonical_scenario("physics_farm_chaos"), Some("H3"));
+        assert_eq!(canonical_scenario("H99"), None);
+
+        cfg.workloads[0].scene = "physics".into();
+        cfg.validate().unwrap();
+        cfg.workloads[0].scene = "/assets/shot.blood".into();
+        cfg.validate().unwrap();
+        cfg.workloads[0].scene = "/assets/legacy.js".into();
+        assert!(cfg.validate().is_err());
+
+        let mut cloud_only = Config::parse(include_str!("../examples/cloud-only.toml")).unwrap();
+        assert!(cloud_only.workers.is_empty());
+        assert!(!cloud_only.providers.is_empty());
+        assert!(cloud_only.providers[0].cloud_only);
+        cloud_only.providers.clear();
+        assert!(cloud_only.validate().is_err());
     }
 }

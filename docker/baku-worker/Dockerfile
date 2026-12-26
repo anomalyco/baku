@@ -71,12 +71,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         libfontconfig1 libglvnd0 libgomp1 libstdc++6 libvulkan1 libxext6 zlib1g \
     && chmod 0755 /usr/bin/bwrap \
     && rm -rf /var/lib/apt/lists/*
-# Split /opt/baku into parallel layers so cloud hosts pull concurrently and cache the Cycles worker/kernels across Rust-only updates.
+# Split /opt/baku into parallel layers so cloud hosts pull concurrently and cache the Cycles worker/kernels across Rust/Blood-only updates.
 COPY --from=verify /opt/baku/lib/cycles /opt/baku/lib/cycles
 COPY --from=verify /opt/baku/lib/edit /opt/baku/lib/edit
 COPY --from=verify /opt/baku/lib/license /opt/baku/lib/license
+COPY --from=verify /opt/baku/lib/libba_ffi.so /opt/baku/lib/libba_ffi.so
 COPY --from=verify /opt/baku/LICENSE /opt/baku/LICENSE
 COPY --from=verify /opt/baku/skills /opt/baku/skills
+COPY --from=verify /opt/baku/bindings /opt/baku/bindings
 COPY --from=verify /opt/baku/bin /opt/baku/bin
 COPY --chmod=0555 docker/baku-worker/entrypoint.sh /usr/local/bin/baku-worker
 
@@ -110,9 +112,21 @@ WORKDIR /home/baku
 RUN <<'CHECK'
 set -eu
 test -x /usr/bin/bwrap
+test -s /opt/baku/lib/libba_ffi.so
+test -s /opt/baku/bindings/blood/baku.blood
 test -x /opt/baku/lib/cycles/ba-cycles-worker
 if [ -e /opt/baku/lib/cycles/ba-blood-cycles-worker ]; then
     test -x /opt/baku/lib/cycles/ba-blood-cycles-worker
+fi
+missing=$(env -u LD_LIBRARY_PATH ldd \
+    /opt/baku/bin/ba \
+    /opt/baku/bin/ba-daemon \
+    /opt/baku/lib/libba_ffi.so \
+    /opt/baku/lib/cycles/ba-cycles-worker \
+    | awk '/not found/ { print $1 }' | sort -u | tr '\n' ' ')
+if [ -n "$missing" ]; then
+    echo "Missing shared libraries in worker image: $missing" >&2
+    exit 1
 fi
 case "$(printf '%s' "$BAKU_CYCLES_WORKER" | tr '[:upper:]' '[:lower:]')" in
     blood|blood-cycles)

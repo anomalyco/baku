@@ -476,6 +476,11 @@ impl EphemeralCloudWorker {
             "LD_LIBRARY_PATH",
             "DYLD_LIBRARY_PATH",
             "DYLD_FALLBACK_LIBRARY_PATH",
+            "BA_CYCLES_WORKER",
+            "BAKU_CYCLES_WORKER",
+            "BA_BLOOD_CYCLES",
+            "BAKU_EDIT_LIB_DIR",
+            "BAKU_BLOOD_SDK",
         ] {
             if let Some(val) = std::env::var_os(key) {
                 cmd.env(key, val);
@@ -720,65 +725,6 @@ fn write_noise_png(path: &Path, dim: u32, seed: u64) -> Result<u64> {
     Ok(fs::metadata(path)?.len())
 }
 
-const TEXTURED_SCENE_SCRIPT: &str = r#"
-const s = C.scene;
-s.render.engine = 'CYCLES';
-s.cycles.use_denoising = false;
-s.render.dither_intensity = 0;
-s.frame_start = 1;
-s.frame_end = params.frames;
-
-const cam = D.objects.new('Cam', D.cameras.new('Cam'));
-s.collection.objects.link(cam);
-cam.location = [5.5, -5.5, 4.0];
-cam.rotation_euler = Vector([0, 0, 0]).sub(cam.location).to_track_quat('-Z', 'Y').to_euler();
-s.camera = cam;
-
-for (const [frame, cx] of [[1, 4.8], [params.frames, 6.2]]) {
-  cam.location.x = cx;
-  cam.rotation_euler = Vector([0, 0, 0]).sub(cam.location).to_track_quat('-Z', 'Y').to_euler();
-  cam.keyframe_insert('location', { frame });
-  cam.keyframe_insert('rotation_euler', { frame });
-}
-
-const key = D.objects.new('KeyLight', D.lights.new('KeyLight', 'POINT'));
-s.collection.objects.link(key);
-key.data.energy = 1100;
-key.location = [4, -3, 5];
-
-const fill = D.objects.new('FillLight', D.lights.new('FillLight', 'POINT'));
-s.collection.objects.link(fill);
-fill.data.energy = 450;
-fill.location = [-4, -2, 3];
-
-for (let i = 0; i < params.textures.length; i++) {
-  const angle = (i / Math.max(1, params.textures.length)) * Math.PI * 2.0;
-  const radius = 1.6;
-  await bpy.ops.mesh.primitive_cube_add({
-    size: 0.95,
-    location: [Math.cos(angle) * radius, Math.sin(angle) * radius, 0.2 * (i % 3)],
-  });
-  const obj = C.object;
-  const mat = D.materials.new('TexMat_' + i);
-  mat.use_nodes = true;
-  const nodes = mat.node_tree.nodes;
-  const bsdf = nodes.get('Principled BSDF');
-  const tex = nodes.new('ShaderNodeTexImage');
-  const loaded = D.images.load(params.textures[i]);
-  loaded.pack();
-  tex.image = loaded;
-  mat.node_tree.links.new(tex.outputs['Color'], bsdf.inputs['Base Color']);
-  bsdf.inputs['Roughness'].default_value = 0.35;
-  obj.data.materials.append(mat);
-  for (const [frame, dz] of [[1, -0.35], [params.frames, 0.35]]) {
-    obj.location.z = 0.2 * (i % 3) + dz;
-    obj.keyframe_insert('location', { frame });
-  }
-}
-s.frame_set(1);
-return true;
-"#;
-
 fn build_textured_blend(
     env: &IsolatedHome,
     session: &str,
@@ -794,26 +740,12 @@ fn build_textured_blend(
         write_noise_png(&file, tex_dim, 0xA5A5_0001_u64 + idx as u64 * 7919)?;
         names.push(file.to_string_lossy().into_owned());
     }
-    env.ba_ok(session, &["session.reset"], &[])?;
-    let params = json!({
-        "frames": frames,
-        "textures": names,
-    })
-    .to_string();
-    env.ba_ok(
-        session,
-        &[
-            "script.run",
-            "--code",
-            TEXTURED_SCENE_SCRIPT,
-            "--params",
-            &params,
-        ],
-        &[],
-    )?;
     let blend = work_dir.join("heavy_scene.blend");
-    let blend_str = blend.to_string_lossy().into_owned();
-    env.ba_ok(session, &["session.save", "--path", &blend_str], &[])?;
+    let script = work_dir.join("heavy_scene.blood");
+    fs::write(&script, crate::workloads::textured_blood(frames, &names, &blend))?;
+    let script_str = script.to_string_lossy().into_owned();
+    env.ba_ok(session, &["session.reset"], &[])?;
+    env.ba_ok(session, &["run", &script_str, "--no-qa"], &[])?;
     let size = fs::metadata(&blend)?.len();
     Ok((blend, size))
 }

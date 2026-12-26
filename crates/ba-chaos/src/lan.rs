@@ -864,6 +864,11 @@ rm -rf {root}"#,
             "LD_LIBRARY_PATH",
             "DYLD_LIBRARY_PATH",
             "DYLD_FALLBACK_LIBRARY_PATH",
+            "BA_CYCLES_WORKER",
+            "BAKU_CYCLES_WORKER",
+            "BA_BLOOD_CYCLES",
+            "BAKU_EDIT_LIB_DIR",
+            "BAKU_BLOOD_SDK",
         ] {
             if let Some(value) = std::env::var_os(key) {
                 cmd.env(key, value);
@@ -1059,7 +1064,7 @@ fi
     ) -> Result<Vec<(u32, String)>> {
         // Filter on the worker before transport. Never read the command lines
         // of unrelated processes into the controller or truncate the tree.
-        let script = r#"ps -axww -o pid=,ppid=,args= | awk '/[b]a-daemon --render-child|[b]wrap .*--render-child/ {print $1,$2,"renderer"}'"#;
+        let script = r#"ps -axww -o pid=,ppid=,args= | awk '/[b]a-daemon --render-child|[b]wrap .*--render-child|[b]a-cycles-worker|[b]a-blood-cycles-worker/ {print $1,$2,"renderer"}'"#;
         let cap = run_capture(self.shell(script), None, deadline, respect_stop)?;
         if !cap.status.success() {
             bail!(
