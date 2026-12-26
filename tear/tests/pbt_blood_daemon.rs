@@ -5372,3 +5372,232 @@ fn p_bd_27_r2_cross_compat_playback_and_restore_invariants() {
         "P-BD-27d: live BKU1 Watch observer did not receive 'Bd27ObservedBox' after BKU1 0x1b ProgramRun"
     );
 }
+
+/// P-BD-28: On both pure-Blood and Rust `ba-daemon`, opening a `.blend` with
+/// 1-keyframe camera `location`/`rotation_euler` fcurves and calling
+/// `anim.keys.list` as a standard CLI/MCP command (no `params.session`) returns
+/// a valid `Response`-enveloped `baku.anim-timeline/1` reply, keeps the socket
+/// open for subsequent commands, rejects unknown params with `VALIDATION_ERROR`,
+/// preserves the unwrapped legacy `session_rpc` watch route when `params.session`
+/// is provided, and leaves the daemon alive and responsive with the same PID.
+#[test]
+fn p_bd_28_anim_keys_list_command_and_watch_parity() {
+    let Some(bins) = Bins::require_blood("P-BD-28", true, true) else {
+        return;
+    };
+    let tmp = short_tempdir();
+    let cfg = tmp.path().join("cfg");
+    let gen_rt = tmp.path().join("rt-gen");
+    fs::create_dir_all(&cfg).unwrap();
+    fs::create_dir_all(&gen_rt).unwrap();
+
+    let path_env = bins.path_env();
+    let blood_bin_s = bins.blood_bin.as_ref().unwrap().to_str().unwrap();
+
+    // Generate a .blend with a 1-keyframe camera shot (matching discovery-and-self-fix).
+    let script = tmp.path().join("make_cam.blood");
+    let blend = tmp.path().join("one_key_cam.blend");
+    fs::write(
+        &script,
+        "use baku\n\npub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {\n    let _ = s.box(\"Hero\", 0.9, 0.9, 0.9)?\n    s.shot(baku.Shot {\n        frame: 0u32,\n        name: \"MainCam\",\n        camera: baku.camera(42.0).at(0.0, -4.6, 1.65).look_at(0.0, 0.0, 0.85),\n    })?\n}\n",
+    )
+    .expect("P-BD-28: write make_cam.blood");
+
+    let gen_out = Command::new(&bins.blood_ba)
+        .arg("run")
+        .arg(&script)
+        .arg("--save")
+        .arg(&blend)
+        .arg("--no-qa")
+        .env("PATH", &path_env)
+        .env("BLOOD", blood_bin_s)
+        .env("BA_BLOOD_BIN", blood_bin_s)
+        .env("BAKU_RUNTIME_DIR", &gen_rt)
+        .env("BAKU_DAEMON_BIN", &bins.blood_daemon)
+        .env("XDG_CONFIG_HOME", &cfg)
+        .env("BAKU_GPU", "0")
+        .env_remove("BAKU_TOKEN")
+        .env_remove("BAKU_SESSION")
+        .env_remove("BAKU_CONFIG")
+        .env_remove("BA_EXTENSIONS_DIR")
+        .env_remove("BAKU_EXTENSIONS")
+        .env_remove("BAKU_SESSION_EXTENSIONS")
+        .stdin(Stdio::null())
+        .output()
+        .expect("P-BD-28: generate one_key_cam.blend");
+    assert!(
+        gen_out.status.success() && blend.is_file(),
+        "P-BD-28: fixture generation failed ({}): stdout={:?} stderr={:?}",
+        gen_out.status,
+        String::from_utf8_lossy(&gen_out.stdout),
+        String::from_utf8_lossy(&gen_out.stderr),
+    );
+    let blend_s = blend.to_str().expect("P-BD-28: utf8 blend path");
+
+    let assert_timeline = |tag: &str, v: &Value| {
+        assert_eq!(
+            v["schema"], "baku.anim-timeline/1",
+            "P-BD-28 ({tag}): unexpected schema in {v}"
+        );
+        let tracks = v["tracks"]
+            .as_array()
+            .unwrap_or_else(|| panic!("P-BD-28 ({tag}): missing tracks array in {v}"));
+        let cam = tracks
+            .iter()
+            .find(|t| t["actor"] == "Camera")
+            .unwrap_or_else(|| panic!("P-BD-28 ({tag}): missing Camera track in {v}"));
+        assert_eq!(cam["length"], 1, "P-BD-28 ({tag}): expected length=1 in {cam}");
+        let keys = cam["keys"]
+            .as_array()
+            .unwrap_or_else(|| panic!("P-BD-28 ({tag}): missing keys in {cam}"));
+        assert_eq!(keys.len(), 1, "P-BD-28 ({tag}): expected 1 keyframe in {cam}");
+        assert_eq!(keys[0]["frame"], 0, "P-BD-28 ({tag}): expected frame=0 in {cam}");
+        let spark = cam["sparkline"]
+            .as_array()
+            .unwrap_or_else(|| panic!("P-BD-28 ({tag}): missing sparkline in {cam}"));
+        assert!(!spark.is_empty(), "P-BD-28 ({tag}): empty sparkline in {cam}");
+    };
+
+    for (label, ba_bin, daemon_bin) in [
+        ("blood", &bins.blood_ba, &bins.blood_daemon),
+        ("rust", &bins.rust_ba, &bins.rust_daemon),
+    ] {
+        let rt = tmp.path().join(format!("rt-{label}"));
+        let sock = rt.join("d.sock");
+        let session = format!("bd28-{label}");
+        let tok = "tok-bd28";
+        let mut d = DaemonProc::start(
+            "P-BD-28",
+            daemon_bin,
+            &rt,
+            &cfg,
+            &sock,
+            &session,
+            &["--token", tok, "--idle-shutdown", "0"],
+            &[],
+            label,
+        );
+        let ping_before = rpc_ok("P-BD-28", &sock, Some(tok), "session.ping", json!({}));
+        let pid_before = ping_before["pid"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("P-BD-28 ({label}): missing pid in {ping_before}"));
+
+        // (a) Open the 1-keyframe camera .blend via `ba`.
+        let open_out = run_ba(
+            &bins,
+            ba_bin,
+            &rt,
+            &cfg,
+            &sock,
+            &session,
+            Some(tok),
+            &["session.open", "--path", blend_s],
+            &[],
+        );
+        assert!(
+            open_out.status.success(),
+            "P-BD-28 ({label}): session.open failed ({}): stdout={:?} stderr={:?}",
+            open_out.status,
+            String::from_utf8_lossy(&open_out.stdout),
+            String::from_utf8_lossy(&open_out.stderr),
+        );
+
+        // (b) Run `ba anim.keys.list` (the exact failing CLI invocation).
+        let list_out = run_ba(
+            &bins,
+            ba_bin,
+            &rt,
+            &cfg,
+            &sock,
+            &session,
+            Some(tok),
+            &["anim.keys.list"],
+            &[],
+        );
+        assert!(
+            list_out.status.success(),
+            "P-BD-28 ({label}): ba anim.keys.list failed ({}): stdout={:?} stderr={:?}",
+            list_out.status,
+            String::from_utf8_lossy(&list_out.stdout),
+            String::from_utf8_lossy(&list_out.stderr),
+        );
+        let cli_json = parse_stdout_json(&format!("P-BD-28 ({label})"), &list_out);
+        assert_timeline(&format!("{label}/cli"), &cli_json);
+
+        // (c) Standard Response-enveloped RPC keeps the socket open for a second request.
+        let mut stream = UnixStream::connect(&sock).expect("P-BD-28: connect persistent");
+        stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        stream.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
+        let req1 = Request {
+            id: Some("bd28-1".to_string()),
+            cmd: "anim.keys.list".to_string(),
+            params: json!({}),
+            token: Some(tok.to_string()),
+            protocol: PROTOCOL_VERSION,
+            extensions: None,
+        };
+        write_frame(&mut stream, &req1).expect("P-BD-28: write anim.keys.list");
+        let resp1 = Response::read(&mut stream, &mut |_| {})
+            .expect("P-BD-28: read anim.keys.list Response")
+            .unwrap_or_else(|| panic!("P-BD-28 ({label}): EOF on anim.keys.list"));
+        assert!(resp1.ok, "P-BD-28 ({label}): anim.keys.list error: {:?}", resp1.error);
+        assert_eq!(resp1.id.as_deref(), Some("bd28-1"));
+        assert_timeline(&format!("{label}/rpc"), resp1.result.as_ref().unwrap());
+
+        let req2 = Request {
+            id: Some("bd28-2".to_string()),
+            cmd: "session.ping".to_string(),
+            params: json!({}),
+            token: Some(tok.to_string()),
+            protocol: PROTOCOL_VERSION,
+            extensions: None,
+        };
+        write_frame(&mut stream, &req2).expect("P-BD-28: write follow-up ping");
+        let resp2 = Response::read(&mut stream, &mut |_| {})
+            .expect("P-BD-28: read follow-up ping")
+            .unwrap_or_else(|| panic!("P-BD-28 ({label}): socket closed after anim.keys.list"));
+        assert!(resp2.ok, "P-BD-28 ({label}): follow-up ping error: {:?}", resp2.error);
+        assert_eq!(resp2.result.as_ref().unwrap()["pong"], true);
+        drop(stream);
+
+        // (d) Unknown params return a proper VALIDATION_ERROR Response, not EOF.
+        let bad = rpc_call(&sock, Some(tok), "anim.keys.list", json!({"bogus": 1}))
+            .unwrap_or_else(|e| panic!("P-BD-28 ({label}): invalid-param transport error: {e}"));
+        assert!(!bad.ok, "P-BD-28 ({label}): expected validation error, got {bad:?}");
+        assert_eq!(
+            bad.error.as_ref().map(|e| e.code),
+            Some(ba_protocol::ErrorCode::ValidationError),
+            "P-BD-28 ({label}): unexpected error: {:?}",
+            bad.error
+        );
+
+        // (e) Legacy watch session_rpc (with params.session) stays unwrapped.
+        let watch_val = legacy_watch_rpc(
+            &sock,
+            Some(tok),
+            "anim.keys.list",
+            json!({"session": session}),
+            Duration::from_secs(10),
+        )
+        .unwrap_or_else(|e| panic!("P-BD-28 ({label}): legacy watch anim.keys.list: {e}"));
+        assert!(
+            watch_val.get("ok").is_none() && watch_val.get("error").is_none(),
+            "P-BD-28 ({label}): expected unwrapped watch reply, got {watch_val}"
+        );
+        assert_timeline(&format!("{label}/watch"), &watch_val);
+
+        // (f) Daemon is still alive with the exact same PID and responsive.
+        assert!(
+            d.try_wait().is_none(),
+            "P-BD-28 ({label}): daemon exited unexpectedly; stderr={}",
+            d.stderr_log()
+        );
+        let ping_after = rpc_ok("P-BD-28", &sock, Some(tok), "session.ping", json!({}));
+        assert_eq!(
+            ping_after["pid"].as_u64(),
+            Some(pid_before),
+            "P-BD-28 ({label}): daemon PID changed"
+        );
+        assert_eq!(ping_after["pong"], true);
+    }
+}

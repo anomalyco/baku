@@ -4189,7 +4189,7 @@ pub fn eng_proto(op: u32, payload: &[u8]) -> Result<OpReply, String> {
             let req_id = req.id.clone();
 
             // Special legacy routing checks matching `server::connection_loop`.
-            if ba_protocol::watch::session_call(&req.cmd) {
+            if server::is_legacy_session_rpc(&req) {
                 let mut extra = Vec::new();
                 extra.push("route".to_owned());
                 extra.push("session_rpc".to_owned());
@@ -4227,8 +4227,7 @@ pub fn eng_proto(op: u32, payload: &[u8]) -> Result<OpReply, String> {
                     &to_json_bytes(&req.params)?, &[], &extra,
                 )));
             }
-            if handlers::watch::scene_write(&req.cmd) == Some(ba_spec::schema::SceneWrite::Never)
-            {
+            if server::is_legacy_observe(&req.cmd) {
                 let mut extra = vec!["route".to_owned(), "observe".to_owned()];
                 let params_bytes = to_json_bytes(&req.params)?;
                 let had_session = req.params.get("session").is_some();
