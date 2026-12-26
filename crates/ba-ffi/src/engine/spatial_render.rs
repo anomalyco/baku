@@ -489,16 +489,15 @@ pub(crate) fn prepare_render_frames(
 // View snapshots + render-to-PNG
 // ---------------------------------------------------------------------------
 
-struct GridSpec {
-    center: Vec3,
-    back: Vec3,
-    span: f32,
+pub(crate) struct GridSpec {
+    pub(crate) center: Vec3,
+    pub(crate) back: Vec3,
+    pub(crate) span: f32,
 }
 
-struct PreparedViews {
-    frames: Vec<(Arc<Snapshot>, String)>,
-    grids: Vec<Option<GridSpec>>,
-    views: u32,
+pub(crate) struct PreparedViews {
+    pub(crate) frames: Vec<(Arc<Snapshot>, String)>,
+    pub(crate) grids: Vec<Option<GridSpec>>,
 }
 
 fn collect_view_points(
@@ -561,7 +560,7 @@ fn configure_view_snapshot(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn prepare_views_impl(
+pub(crate) fn prepare_views_impl(
     ctx: &mut EngineCtx<'_>,
     preset: &str,
     width: u32,
@@ -705,11 +704,7 @@ fn prepare_views_impl(
                 None
             });
         }
-        Ok(PreparedViews {
-            frames,
-            grids,
-            views,
-        })
+        Ok(PreparedViews { frames, grids })
     })();
     let restored = dom(ctx.engine.restore(&checkpoint));
     ctx.overlay.restore_materialized_state(prev_mat);
@@ -723,23 +718,6 @@ fn prepare_views_impl(
             Err(err)
         }
     }
-}
-
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
-pub(crate) fn prepare_views_frames(
-    ctx: &mut EngineCtx<'_>,
-    preset: &str,
-    width: u32,
-    height: u32,
-    samples: u32,
-    frame: u32,
-    targets: &[u32],
-    steps: u32,
-) -> Result<(Vec<(Arc<Snapshot>, String)>, u32)> {
-    let prepared = prepare_views_impl(
-        ctx, preset, width, height, samples, frame, targets, steps, false,
-    )?;
-    Ok((prepared.frames, prepared.views))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1073,7 +1051,7 @@ pub(crate) fn render_still_direct(
     Ok(started.elapsed().as_secs_f64() * 1000.0)
 }
 
-fn render_ruler_views(
+pub(crate) fn render_ruler_views(
     prepared: PreparedViews,
     width: u32,
     height: u32,
@@ -1172,6 +1150,12 @@ pub(crate) fn render_views_direct(
         })
     });
     let prepared = prepared.map_err(|(_, msg)| msg)?;
+    let columns = if columns == 0 {
+        u32::try_from(ba_imaging::auto_cols(prepared.frames.len()))
+            .map_err(|_| "view count overflow".to_owned())?
+    } else {
+        columns
+    };
     if rulers {
         return render_ruler_views(prepared, width, height, samples, columns, device, out_png);
     }
@@ -2019,4 +2003,134 @@ pub(crate) fn armature_set_bone_pose(
     super::rigs::key_bone(ctx, obj, bone_name, frame, q, loc_xyz)?;
     ctx.mark_edited();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_views_direct_resolves_zero_columns_for_presets_on_cpu() {
+        let mut engine = NativeEngine::new().expect("default engine");
+        let mut overlay = crate::engine::overlay::EngineOverlay::default();
+        let (created, _) =
+            crate::engine::with_engine_scene_overlay(&mut engine, &mut overlay, |scene| {
+                crate::engine::with_engine(scene, |ctx| {
+                    crate::engine::mesh_ops::rounded_box(ctx, "Box", 1.0, 1.0, 1.0, 0.05, 2)
+                })
+            });
+        created.expect("create box");
+        let tmp = tempfile::tempdir().expect("tempdir");
+
+        for (preset, rulers, steps, expected_tiles) in [
+            ("ortho3", true, 12, 3usize),
+            ("ortho3", false, 12, 3usize),
+            ("four_angles", true, 12, 4usize),
+            ("four_angles", false, 12, 4usize),
+            ("orbit", false, 4, 8usize),
+        ] {
+            let out_png = tmp.path().join(format!("{preset}_{rulers}.png"));
+            let mut rendered = 0usize;
+            let mut devices: Vec<String> = Vec::new();
+            let mut hook = |_snap: Arc<Snapshot>,
+                            w: u32,
+                            h: u32,
+                            _spp: u32,
+                            dev: &str,
+                            _denoise: bool|
+             -> anyhow::Result<crate::RenderedFrame> {
+                rendered += 1;
+                devices.push(dev.to_owned());
+                Ok(crate::RenderedFrame {
+                    width: w,
+                    height: h,
+                    rgba8: vec![128u8; (w * h * 4) as usize],
+                    linear: vec![[0.5; 4]; (w * h) as usize],
+                    elapsed_ms: 0.5,
+                })
+            };
+            let res = crate::with_host_context_full(
+                Some(tmp.path().to_path_buf()),
+                Some(&mut hook),
+                || {
+                    render_views_direct(
+                        &mut engine,
+                        &mut overlay,
+                        preset,
+                        64,
+                        64,
+                        1,
+                        0,
+                        "CPU",
+                        0,
+                        rulers,
+                        steps,
+                        &[],
+                        &out_png,
+                    )
+                },
+            );
+            assert!(
+                res.is_ok(),
+                "preset={preset} rulers={rulers} failed: {:?}",
+                res.err()
+            );
+            assert_eq!(rendered, expected_tiles, "preset={preset} rulers={rulers}");
+            assert!(devices.iter().all(|d| d == "CPU"));
+            assert!(out_png.is_file());
+        }
+
+        // Also verify `ba_scene_views` supports `ortho3` + `rulers = 1` + `columns = 0`.
+        let out_ffi = tmp.path().join("ffi_ortho3_rulers.png");
+        let out_c = std::ffi::CString::new(out_ffi.to_str().unwrap()).unwrap();
+        let mut rendered = 0usize;
+        let mut hook = |_snap: Arc<Snapshot>,
+                        w: u32,
+                        h: u32,
+                        _spp: u32,
+                        _dev: &str,
+                        _denoise: bool|
+         -> anyhow::Result<crate::RenderedFrame> {
+            rendered += 1;
+            Ok(crate::RenderedFrame {
+                width: w,
+                height: h,
+                rgba8: vec![128u8; (w * h * 4) as usize],
+                linear: vec![[0.5; 4]; (w * h) as usize],
+                elapsed_ms: 0.5,
+            })
+        };
+        let status =
+            crate::with_host_context_full(Some(tmp.path().to_path_buf()), Some(&mut hook), || {
+                let (st, _) = crate::engine::with_engine_scene_overlay(
+                    &mut engine,
+                    &mut overlay,
+                    |scene| unsafe {
+                        let film = crate::BaFilm {
+                            width: 64,
+                            height: 64,
+                            samples: 1,
+                            columns: 0,
+                            shutter: 0.0,
+                        };
+                        crate::ba_scene_views(
+                            scene,
+                            &film,
+                            c"CPU".as_ptr(),
+                            0,
+                            c"ortho3".as_ptr(),
+                            std::ptr::null(),
+                            0,
+                            1,
+                            12,
+                            out_c.as_ptr(),
+                        )
+                    },
+                );
+                st
+            });
+        assert_eq!(status, crate::BaStatus::Ok);
+        assert_eq!(rendered, 3);
+        assert!(out_ffi.is_file());
+    }
 }

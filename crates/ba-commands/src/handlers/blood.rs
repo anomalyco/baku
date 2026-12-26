@@ -1669,6 +1669,8 @@ fn run_inner(
                     let tiles = match preset {
                         "four_angles" => 4,
                         "six_angles" => 6,
+                        "ortho3" => 3,
+                        "orbit" => steps.max(8),
                         "turntable" => steps,
                         _ => 4,
                     };
