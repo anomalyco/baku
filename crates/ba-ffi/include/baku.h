@@ -1738,7 +1738,62 @@ typedef struct BaHairGroom {
   uint32_t settle_steps;
   float settle_tol;
   uint32_t double_sided;
+  /* Appended in v2 (v1 struct_size = offsetof(BaHairGroom, young_modulus) stays accepted). */
+  float young_modulus;           /* Pa; 0 = derive from bend_compliance (0.002 -> 3e9 Pa) */
+  float poisson;                 /* [0, 0.5); GJ = EI / (1 + poisson), default 0.35 */
+  uint32_t gravity_compensation; /* 1 = exact inverse-gravity rest shape from styled pose */
+  uint32_t self_contact;         /* 1 = solid segment-segment capsule-capsule contact */
+  float contact_radius;          /* m; 0 = strand radius, >0 = max(radius, contact_radius) */
 } BaHairGroom;
+
+#define BA_HAIR_RAW_FORCE_CPU (1u << 0)
+
+/* Scene-free raw buffer input for ba_hair_settle_raw / ba_hair_step_raw /
+ * ba_fur_children_raw. Callable from native v2 extensions inside eval()
+ * with zero BaScene handle required. */
+typedef struct BaHairRawInput {
+  uint32_t struct_size;
+  uint32_t flags;
+  const uint32_t *offsets;            /* strand_count + 1 */
+  size_t strand_count;
+  const float *rest_positions;        /* 3 * point_count */
+  const float *initial_positions;     /* optional; 3 * point_count (warm-start) */
+  const float *initial_velocities;    /* optional; 3 * point_count (step_raw) */
+  const float *radii;                 /* optional; point_count (NULL = 35e-6 m) */
+  size_t point_count;
+  const uint32_t *clump_ids;          /* optional; strand_count */
+  const uint32_t *part_ids;           /* optional; strand_count */
+  const float *stiffness_scale;       /* optional; strand_count */
+  const float *prev_rigid;            /* optional; 7 floats [ox,oy,oz,qx,qy,qz,qw] */
+  const float *curr_rigid;            /* optional; 7 floats [ox,oy,oz,qx,qy,qz,qw] */
+  const float *skin_verts;            /* optional; 3 * skin_vert_count */
+  const float *skin_prev_verts;       /* optional; 3 * skin_vert_count */
+  size_t skin_vert_count;
+  const uint32_t *skin_tris;          /* optional; 3 * skin_tri_count */
+  size_t skin_tri_count;
+  const float *spheres;               /* optional; 4 * sphere_count */
+  size_t sphere_count;
+  const float *capsules;              /* optional; 7 * capsule_count */
+  size_t capsule_count;
+  const float *collider_verts;        /* optional; 3 * collider_vert_count */
+  const float *collider_prev_verts;   /* optional; 3 * collider_vert_count */
+  size_t collider_vert_count;
+  const uint32_t *collider_tris;      /* optional; 3 * collider_tri_count */
+  size_t collider_tri_count;
+  const uint32_t *collider_tri_flags; /* optional; collider_tri_count (bit 0 = double-sided) */
+} BaHairRawInput;
+
+/* Host-allocated output of ba_fur_children_raw; release with ba_fur_children_raw_free. */
+typedef struct BaFurChildrenRaw {
+  uint32_t *offsets;   /* strand_count + 1 */
+  float *points;       /* 3 * point_count */
+  float *radii;        /* point_count */
+  float *surface_uv;   /* 2 * strand_count */
+  uint32_t *layer_ids; /* strand_count */
+  float *random;       /* strand_count */
+  size_t strand_count;
+  size_t point_count;
+} BaFurChildrenRaw;
 
 typedef struct BaHairSettleStats {
   uint32_t steps;
@@ -1784,6 +1839,28 @@ BaStatus ba_scene_fur_children(BaScene scene, uint32_t guides_id, uint32_t skin_
                                const BaFurLayer *layers, size_t layer_count,
                                const float *density_weights, size_t density_count,
                                const uint32_t *part_ids, size_t part_count, uint32_t *out_id);
+BaStatus ba_scene_hair_groom_ex(BaScene scene, uint32_t id, const BaHairGroom *cfg,
+                                uint32_t skin_mesh_id, const float *spheres, size_t sphere_count,
+                                const float *capsules, size_t capsule_count,
+                                const uint32_t *collider_meshes, size_t mesh_count,
+                                const float *initial_positions, size_t initial_point_count);
+BaStatus ba_scene_hair_settle_ex(BaScene scene, uint32_t id, const BaHairGroom *cfg,
+                                 uint32_t skin_mesh_id, const float *spheres, size_t sphere_count,
+                                 const float *capsules, size_t capsule_count,
+                                 const uint32_t *collider_meshes, size_t mesh_count,
+                                 const float *initial_positions, size_t initial_point_count,
+                                 BaHairSettleStats *out_stats);
+BaStatus ba_hair_settle_raw(const BaHairGroom *cfg, const BaHairRawInput *input,
+                            float *out_positions, BaHairSettleStats *out_stats);
+BaStatus ba_hair_step_raw(const BaHairGroom *cfg, const BaHairRawInput *input,
+                          float *out_positions, float *out_velocities,
+                          BaHairSettleStats *out_stats);
+BaStatus ba_fur_children_raw(const BaHairRawInput *input, const float *skin_uvs,
+                             const BaFurLayer *layers, size_t layer_count,
+                             const float *density_weights, size_t density_count,
+                             const uint32_t *part_ids, size_t part_count,
+                             BaFurChildrenRaw *out);
+BaStatus ba_fur_children_raw_free(BaFurChildrenRaw *out);
 /* In-process warm-session host vtable for hot-loaded Blood scripts (ba run *.blood). */
 #define BA_HOST_ABI_VERSION 3u
 
@@ -2468,6 +2545,28 @@ typedef struct BaHostApi {
                                  const BaFurLayer *layers, size_t layer_count,
                                  const float *density_weights, size_t density_count,
                                  const uint32_t *part_ids, size_t part_count, uint32_t *out_id);
+  BaStatus (*scene_hair_groom_ex)(BaScene scene, uint32_t id, const BaHairGroom *cfg,
+                                  uint32_t skin_mesh_id, const float *spheres, size_t sphere_count,
+                                  const float *capsules, size_t capsule_count,
+                                  const uint32_t *collider_meshes, size_t mesh_count,
+                                  const float *initial_positions, size_t initial_point_count);
+  BaStatus (*scene_hair_settle_ex)(BaScene scene, uint32_t id, const BaHairGroom *cfg,
+                                   uint32_t skin_mesh_id, const float *spheres, size_t sphere_count,
+                                   const float *capsules, size_t capsule_count,
+                                   const uint32_t *collider_meshes, size_t mesh_count,
+                                   const float *initial_positions, size_t initial_point_count,
+                                   BaHairSettleStats *out_stats);
+  BaStatus (*hair_settle_raw)(const BaHairGroom *cfg, const BaHairRawInput *input,
+                              float *out_positions, BaHairSettleStats *out_stats);
+  BaStatus (*hair_step_raw)(const BaHairGroom *cfg, const BaHairRawInput *input,
+                            float *out_positions, float *out_velocities,
+                            BaHairSettleStats *out_stats);
+  BaStatus (*fur_children_raw)(const BaHairRawInput *input, const float *skin_uvs,
+                               const BaFurLayer *layers, size_t layer_count,
+                               const float *density_weights, size_t density_count,
+                               const uint32_t *part_ids, size_t part_count,
+                               BaFurChildrenRaw *out);
+  BaStatus (*fur_children_raw_free)(BaFurChildrenRaw *out);
 } BaHostApi;
 
 /* Generic Native Extension API (ba-ext v2) & Armature Pose / Full-Body IK */

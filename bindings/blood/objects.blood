@@ -327,6 +327,11 @@ pub const FUR_HAIR: u32 = 3u32
     pub settle_steps: u32 = 0
     pub settle_tol: f32 = 0.0001
     pub double_sided: u32 = 0
+    pub young_modulus: f32 = 0.0
+    pub poisson: f32 = 0.35
+    pub gravity_compensation: u32 = 0
+    pub self_contact: u32 = 0
+    pub contact_radius: f32 = 0.0
 }
 
 @repr(C) pub struct HairSettleStats {
@@ -370,6 +375,21 @@ pub fn Obj.hair_settle(o: Obj, c: HairGroom, skin_mesh: u32, spheres: [f32], cap
     let cfg: [HairGroom; 1] = [c.clone()]
     let stats: [HairSettleStats; 1] = [HairSettleStats {}]
     expect_ok(Baku.hair_settle(o.scene.handle, o.id, cfg, skin_mesh, spheres, std.ffi.CSize.from_u64(spheres.len / 4u64), capsules, std.ffi.CSize.from_u64(capsules.len / 7u64), collider_meshes, mut stats))?
+    stats[0].clone()
+}
+
+pub fn Obj.hair_groom_ex(o: Obj, c: HairGroom, skin_mesh: u32, spheres: [f32], capsules: [f32], collider_meshes: [u32], initial_positions: [f32]) -> Obj needs { Baku } fails { BaError } {
+    if spheres.len % 4u64 != 0u64 || capsules.len % 7u64 != 0u64 || initial_positions.len % 3u64 != 0u64 { fail BaError { status: BA_INVALID_ARGUMENT } }
+    let cfg: [HairGroom; 1] = [c.clone()]
+    expect_ok(Baku.hair_groom_ex(o.scene.handle, o.id, cfg, skin_mesh, spheres, std.ffi.CSize.from_u64(spheres.len / 4u64), capsules, std.ffi.CSize.from_u64(capsules.len / 7u64), collider_meshes, initial_positions, std.ffi.CSize.from_u64(initial_positions.len / 3u64)))?
+    o
+}
+
+pub fn Obj.hair_settle_ex(o: Obj, c: HairGroom, skin_mesh: u32, spheres: [f32], capsules: [f32], collider_meshes: [u32], initial_positions: [f32]) -> HairSettleStats needs { Baku } fails { BaError } {
+    if spheres.len % 4u64 != 0u64 || capsules.len % 7u64 != 0u64 || initial_positions.len % 3u64 != 0u64 { fail BaError { status: BA_INVALID_ARGUMENT } }
+    let cfg: [HairGroom; 1] = [c.clone()]
+    let stats: [HairSettleStats; 1] = [HairSettleStats {}]
+    expect_ok(Baku.hair_settle_ex(o.scene.handle, o.id, cfg, skin_mesh, spheres, std.ffi.CSize.from_u64(spheres.len / 4u64), capsules, std.ffi.CSize.from_u64(capsules.len / 7u64), collider_meshes, initial_positions, std.ffi.CSize.from_u64(initial_positions.len / 3u64), mut stats))?
     stats[0].clone()
 }
 

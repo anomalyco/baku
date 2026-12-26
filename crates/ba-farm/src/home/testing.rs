@@ -97,6 +97,7 @@ impl Driver {
             cloud,
             None,
             None,
+            crate::ext::ExtCaps::default(),
         )?;
         if accepted {
             self.home.credit(lane.id, lane.owner, None)?;
@@ -171,6 +172,7 @@ impl Driver {
             cloud,
             None,
             None,
+            crate::ext::ExtCaps::default(),
         )
     }
 

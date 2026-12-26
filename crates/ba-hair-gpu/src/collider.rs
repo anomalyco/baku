@@ -336,7 +336,10 @@ impl Colliders {
 }
 
 /// Area-weighted smooth vertex normals for reliable inside/outside sign tests on edges/vertices.
+/// Accumulates across coincident (quantized 1e-6 m) vertices so UV-seam / split-normal
+/// duplicates receive the true symmetric outward pseudo-normal.
 pub fn compute_vertex_normals(positions: &[[f32; 3]], triangles: &[[u32; 3]]) -> Vec<[f32; 3]> {
+    use std::collections::HashMap;
     let mut acc = vec![Vec3::ZERO; positions.len()];
     for &[i0, i1, i2] in triangles {
         let a = Vec3::from(positions[i0 as usize]);
@@ -347,8 +350,20 @@ pub fn compute_vertex_normals(positions: &[[f32; 3]], triangles: &[[u32; 3]]) ->
         acc[i1 as usize] += n;
         acc[i2 as usize] += n;
     }
-    acc.into_iter()
-        .map(|n| n.normalize_or_zero().to_array())
+    let key = |p: [f32; 3]| {
+        [
+            (p[0] * 1e6).round() as i64,
+            (p[1] * 1e6).round() as i64,
+            (p[2] * 1e6).round() as i64,
+        ]
+    };
+    let mut welded: HashMap<[i64; 3], Vec3> = HashMap::with_capacity(positions.len());
+    for (&p, &n) in positions.iter().zip(&acc) {
+        *welded.entry(key(p)).or_insert(Vec3::ZERO) += n;
+    }
+    positions
+        .iter()
+        .map(|&p| welded[&key(p)].normalize_or_zero().to_array())
         .collect()
 }
 
@@ -651,8 +666,17 @@ pub fn query_contact(
                     let (qm, bw, bu, bv) = closest_point_triangle(pm, am, bm, cm);
                     if pm.distance_squared(qm) <= (clearance + 1e-4) * (clearance + 1e-4) {
                         let side = if double_sided && d0 < 0.0 { -1.0 } else { 1.0 };
-                        let n = fn_cur * side;
-                        let gap = (p - a).dot(n) - clearance;
+                        let interior = bw > 1e-4 && bu > 1e-4 && bv > 1e-4;
+                        let n = if double_sided || interior {
+                            fn_cur * side
+                        } else {
+                            let vn = Vec3::from(mesh.normals[i0 as usize]) * bw
+                                + Vec3::from(mesh.normals[i1 as usize]) * bu
+                                + Vec3::from(mesh.normals[i2 as usize]) * bv;
+                            safe_unit(vn, fn_cur)
+                        };
+                        let q_cur = a * bw + b * bu + c * bv;
+                        let gap = (p - q_cur).dot(n) - clearance;
                         let vel = ((pa1 - pa0) * bw + (pb1 - pb0) * bu + (pc1 - pc0) * bv)
                             * inv_frame_dt;
                         if swept_hit.is_none_or(|h| gap < h.gap) {
@@ -744,6 +768,411 @@ pub fn query_contact(
     best
 }
 
+
+/// Closest points between two 3D line segments `(p0, p1)` and `(q0, q1)` (Ericson §5.1.9).
+/// Returns `(s, t, cp, cq)` with `s, t in [0, 1]`, `cp = p0 + s*(p1-p0)`, `cq = q0 + t*(q1-q0)`.
+#[inline]
+pub fn closest_points_segments(p0: Vec3, p1: Vec3, q0: Vec3, q1: Vec3) -> (f32, f32, Vec3, Vec3) {
+    let d1 = p1 - p0;
+    let d2 = q1 - q0;
+    let r = p0 - q0;
+    let a = d1.dot(d1);
+    let e = d2.dot(d2);
+    let f = d2.dot(r);
+    let eps = 1e-18;
+
+    let (mut s, mut t);
+    if a <= eps && e <= eps {
+        return (0.0, 0.0, p0, q0);
+    }
+    if a <= eps {
+        s = 0.0;
+        t = (f / e).clamp(0.0, 1.0);
+    } else {
+        let c = d1.dot(r);
+        if e <= eps {
+            t = 0.0;
+            s = (-c / a).clamp(0.0, 1.0);
+        } else {
+            let b = d1.dot(d2);
+            let denom = a * e - b * b;
+            if denom > 1e-18 * a * e {
+                s = ((b * f - c * e) / denom).clamp(0.0, 1.0);
+            } else {
+                s = 0.0;
+            }
+            t = (b * s + f) / e;
+            if t < 0.0 {
+                t = 0.0;
+                s = (-c / a).clamp(0.0, 1.0);
+            } else if t > 1.0 {
+                t = 1.0;
+                s = ((b - c) / a).clamp(0.0, 1.0);
+            }
+        }
+    }
+    (s, t, p0 + d1 * s, q0 + d2 * t)
+}
+
+/// Contact hit returned by [`query_segment_contact`] for a rod edge `(a, b)`.
+/// `gap < 0` means penetration of `-gap` at parameter `s in [0, 1]` along `(a, b)`.
+#[derive(Clone, Copy, Debug)]
+pub struct SegmentContactHit {
+    pub gap: f32,
+    pub s: f32,
+    pub normal: Vec3,
+    pub velocity: Vec3,
+}
+
+impl Default for SegmentContactHit {
+    fn default() -> Self {
+        Self {
+            gap: 1e6,
+            s: 0.5,
+            normal: Vec3::ZERO,
+            velocity: Vec3::ZERO,
+        }
+    }
+}
+
+/// Möller-Trumbore segment `(a, b)` vs triangle `(v0, v1, v2)` intersection.
+/// Returns `Some(s)` with `s in [0, 1]` when the segment pierces the triangle.
+#[inline]
+fn segment_intersects_triangle(a: Vec3, b: Vec3, v0: Vec3, v1: Vec3, v2: Vec3) -> Option<f32> {
+    let dir = b - a;
+    let e1 = v1 - v0;
+    let e2 = v2 - v0;
+    let pvec = dir.cross(e2);
+    let det = e1.dot(pvec);
+    if det.abs() < 1e-16 {
+        return None;
+    }
+    let inv_det = 1.0 / det;
+    let tvec = a - v0;
+    let u = tvec.dot(pvec) * inv_det;
+    if !(-1e-5..=1.0 + 1e-5).contains(&u) {
+        return None;
+    }
+    let qvec = tvec.cross(e1);
+    let v = dir.dot(qvec) * inv_det;
+    if v < -1e-5 || u + v > 1.0 + 1e-5 {
+        return None;
+    }
+    let s = e2.dot(qvec) * inv_det;
+    if (0.0..=1.0).contains(&s) {
+        Some(s)
+    } else {
+        None
+    }
+}
+
+/// Query the deepest (most negative `gap`) continuous segment-vs-collider contact
+/// for a rod edge moving from `(prev_a, prev_b)` (at `t0`) to `(a, b)` (at `t1`),
+/// with endpoint clearances `clear_a = r_a + margin` and `clear_b = r_b + margin`.
+///
+/// Tests spheres, capsules, and BVH triangle faces & edges (including sharp-edge
+/// cutting where both endpoints lie outside the mesh while the segment interior
+/// slices across a mesh edge, plus swept edge-edge crossings).
+#[allow(clippy::too_many_arguments)]
+pub fn query_segment_contact(
+    colliders: &Colliders,
+    prev_a: Vec3,
+    prev_b: Vec3,
+    a: Vec3,
+    b: Vec3,
+    clear_a: f32,
+    clear_b: f32,
+    t0: f32,
+    t1: f32,
+    inv_frame_dt: f32,
+) -> SegmentContactHit {
+    let mut best = SegmentContactHit::default();
+    let ab = b - a;
+    let ab_len2 = ab.length_squared().max(1e-20);
+
+    for sp in &colliders.spheres {
+        let c0 = Vec3::from(sp.prev_center);
+        let c1 = Vec3::from(sp.center);
+        let c = c0.lerp(c1, t1);
+        let s = ((c - a).dot(ab) / ab_len2).clamp(0.0, 1.0);
+        let cp = a + ab * s;
+        let clear = clear_a + (clear_b - clear_a) * s;
+        let d = cp - c;
+        let gap = d.length() - (sp.radius + clear);
+        if gap < best.gap {
+            best = SegmentContactHit {
+                gap,
+                s,
+                normal: safe_unit(d, Vec3::Z),
+                velocity: (c1 - c0) * inv_frame_dt,
+            };
+        }
+    }
+
+    for cap in &colliders.capsules {
+        let ca0 = Vec3::from(cap.prev_a);
+        let cb0 = Vec3::from(cap.prev_b);
+        let ca1 = Vec3::from(cap.a);
+        let cb1 = Vec3::from(cap.b);
+        let ca = ca0.lerp(ca1, t1);
+        let cb = cb0.lerp(cb1, t1);
+        let (s, t, cp, cq) = closest_points_segments(a, b, ca, cb);
+        let clear = clear_a + (clear_b - clear_a) * s;
+        let d = cp - cq;
+        let gap = d.length() - (cap.radius + clear);
+        if gap < best.gap {
+            let va = (ca1 - ca0) * inv_frame_dt;
+            let vb = (cb1 - cb0) * inv_frame_dt;
+            best = SegmentContactHit {
+                gap,
+                s,
+                normal: safe_unit(d, Vec3::Z),
+                velocity: va.lerp(vb, t),
+            };
+        }
+    }
+
+    if let Some(mesh) = &colliders.mesh
+        && !mesh.nodes.is_empty()
+    {
+        let max_clear = clear_a.max(clear_b);
+        let search = max_clear.max(mesh.max_penetration_depth);
+        let pad = max_clear + 1e-4;
+        let q_lo = a.min(b).min(prev_a).min(prev_b) - Vec3::splat(pad);
+        let q_hi = a.max(b).max(prev_a).max(prev_b) + Vec3::splat(pad);
+
+        // Track closest proximity edge-edge hit (dist < clear), swept edge-edge crossing,
+        // and deepest interior sharp-edge cut when the segment pierces a triangle.
+        let mut pierced = false;
+        let mut pierce_min = 1.0f32;
+        let mut pierce_max = 0.0f32;
+        let mut best_prox: Option<SegmentContactHit> = None;
+        let mut best_swept: Option<SegmentContactHit> = None;
+        let mut best_cut_dist2 = search * search;
+        let mut best_cut: Option<SegmentContactHit> = None;
+        let mut best_face_s = 0.5f32;
+        let mut best_face_n = Vec3::Z;
+        let mut best_face_v = Vec3::ZERO;
+
+        let mut idx = 0u32;
+        while idx != BVH_NONE {
+            let node = &mesh.nodes[idx as usize];
+            if node.lo[0] > q_hi.x
+                || node.lo[1] > q_hi.y
+                || node.lo[2] > q_hi.z
+                || node.hi[0] < q_lo.x
+                || node.hi[1] < q_lo.y
+                || node.hi[2] < q_lo.z
+            {
+                idx = node.escape;
+                continue;
+            }
+            if node.tri == BVH_NONE {
+                idx += 1;
+                continue;
+            }
+            let ti = node.tri as usize;
+            idx = node.escape;
+
+            let [i0, i1, i2] = mesh.triangles[ti];
+            let double_sided = (mesh.tri_flags[ti] & TRI_DOUBLE_SIDED) != 0;
+
+            let pa0 = Vec3::from(mesh.prev_positions[i0 as usize]);
+            let pb0 = Vec3::from(mesh.prev_positions[i1 as usize]);
+            let pc0 = Vec3::from(mesh.prev_positions[i2 as usize]);
+            let pa1 = Vec3::from(mesh.positions[i0 as usize]);
+            let pb1 = Vec3::from(mesh.positions[i1 as usize]);
+            let pc1 = Vec3::from(mesh.positions[i2 as usize]);
+
+            let v0 = pa0.lerp(pa1, t1);
+            let v1 = pb0.lerp(pb1, t1);
+            let v2 = pc0.lerp(pc1, t1);
+            let raw_n = (v1 - v0).cross(v2 - v0);
+            if raw_n.length_squared() < 1e-24 {
+                continue;
+            }
+            let fn_cur = raw_n.normalize();
+
+            let v0_p = pa0.lerp(pa1, t0);
+            let v1_p = pb0.lerp(pb1, t0);
+            let v2_p = pc0.lerp(pc1, t0);
+
+            if let Some(sh) = segment_intersects_triangle(a, b, v0, v1, v2) {
+                pierced = true;
+                pierce_min = pierce_min.min(sh);
+                pierce_max = pierce_max.max(sh);
+                best_face_s = sh;
+                best_face_n = fn_cur;
+                best_face_v = ((pa1 - pa0) + (pb1 - pb0) + (pc1 - pc0)) * (inv_frame_dt / 3.0);
+            }
+
+            let n0 = Vec3::from(mesh.normals[i0 as usize]);
+            let n1 = Vec3::from(mesh.normals[i1 as usize]);
+            let n2 = Vec3::from(mesh.normals[i2 as usize]);
+
+            let edges = [
+                (v0, v1, v0_p, v1_p, pa0, pa1, pb0, pb1, n0, n1),
+                (v1, v2, v1_p, v2_p, pb0, pb1, pc0, pc1, n1, n2),
+                (v2, v0, v2_p, v0_p, pc0, pc1, pa0, pa1, n2, n0),
+            ];
+            for (e0, e1, e0_p, e1_p, ea0, ea1, eb0, eb1, ne0, ne1) in edges {
+                let (s, t, cp, cq) = closest_points_segments(a, b, e0, e1);
+                let diff = cp - cq;
+                let dist2 = diff.length_squared();
+                if dist2 >= search * search {
+                    continue;
+                }
+                let dist = dist2.sqrt();
+                let clear = clear_a + (clear_b - clear_a) * s;
+                let en = safe_unit(ne0.lerp(ne1, t), fn_cur);
+                let vel = ((ea1 - ea0) * (1.0 - t) + (eb1 - eb0) * t) * inv_frame_dt;
+
+                let prev_cp = prev_a.lerp(prev_b, s);
+                let prev_cq = e0_p.lerp(e1_p, t);
+                let prev_diff = prev_cp - prev_cq;
+
+                // 1. Direct capsule-vs-edge proximity (within clearance).
+                if dist < clear {
+                    let (signed, n) = if double_sided {
+                        let ref_dir = safe_unit(prev_diff, en);
+                        let same = diff.dot(ref_dir) >= 0.0;
+                        let nrm = if dist > 1e-7 {
+                            if same { diff / dist } else { -diff / dist }
+                        } else {
+                            ref_dir
+                        };
+                        (if same { dist } else { -dist }, nrm)
+                    } else {
+                        let inside = diff.dot(en) < 0.0 && diff.dot(fn_cur) < 0.0;
+                        let nrm = if dist > 1e-7 {
+                            if inside { -diff / dist } else { diff / dist }
+                        } else {
+                            en
+                        };
+                        (if inside { -dist } else { dist }, nrm)
+                    };
+                    let gap = signed - clear;
+                    if best_prox.is_none_or(|h| gap < h.gap) {
+                        best_prox = Some(SegmentContactHit {
+                            gap,
+                            s,
+                            normal: n,
+                            velocity: vel,
+                        });
+                    }
+                }
+
+                // 2. Swept edge-edge crossing (segment interior sweeps past a sharp mesh edge).
+                if s > 1e-3 && s < 1.0 - 1e-3 {
+                    let d_prev_en = prev_diff.dot(en);
+                    let d_curr_en = diff.dot(en);
+                    let crossed = if double_sided {
+                        (d_prev_en > 1e-6 && d_curr_en < 0.0)
+                            || (d_prev_en < -1e-6 && d_curr_en > 0.0)
+                    } else {
+                        d_prev_en >= -1e-5 && d_curr_en < 0.0 && diff.dot(fn_cur) < 0.0
+                    };
+                    if crossed {
+                        let denom = d_prev_en - d_curr_en;
+                        if denom.abs() > 1e-12 {
+                            let frac = (d_prev_en / denom).clamp(0.0, 1.0);
+                            let mid_diff = prev_diff.lerp(diff, frac);
+                            if mid_diff.length_squared() <= (clear + 1e-4) * (clear + 1e-4) {
+                                let side = if double_sided && d_prev_en < 0.0 {
+                                    -1.0
+                                } else {
+                                    1.0
+                                };
+                                let n = if dist > 1e-7 && (-diff).dot(en * side) > 0.0 {
+                                    -diff / dist
+                                } else {
+                                    en * side
+                                };
+                                let gap = -dist - clear;
+                                if best_swept.is_none_or(|h| gap < h.gap) {
+                                    best_swept = Some(SegmentContactHit {
+                                        gap,
+                                        s,
+                                        normal: n,
+                                        velocity: vel,
+                                    });
+                                }
+                            }
+                        }
+                    }
+
+                    // 3. Candidate sharp-edge cut (accepted below only when the segment
+                    // actually pierces a triangle of the mesh, preventing false positives
+                    // for segments lying completely outside a convex face).
+                    if dist2 < best_cut_dist2
+                        && dist <= mesh.max_penetration_depth
+                        && (double_sided || (diff.dot(en) < 0.0 && diff.dot(fn_cur) < 0.0))
+                    {
+                        let n = if dist > 1e-7 { -diff / dist } else { en };
+                        best_cut_dist2 = dist2;
+                        best_cut = Some(SegmentContactHit {
+                            gap: -dist - clear,
+                            s,
+                            normal: n,
+                            velocity: vel,
+                        });
+                    }
+                }
+            }
+        }
+
+        if let Some(h) = best_prox
+            && h.gap < best.gap
+        {
+            best = h;
+        }
+        if let Some(h) = best_swept
+            && h.gap < best.gap
+        {
+            best = h;
+        }
+        if pierced {
+            if let Some(h) = best_cut
+                && h.s >= pierce_min - 0.05
+                && h.s <= pierce_max + 0.05
+            {
+                if h.gap < best.gap {
+                    best = h;
+                }
+            } else if pierce_max > pierce_min + 1e-5 {
+                // Segment enters and exits the mesh without a nearer edge inside
+                // [pierce_min, pierce_max]; query the midpoint signed distance.
+                let sm = 0.5 * (pierce_min + pierce_max);
+                let pm = a.lerp(b, sm);
+                let prev_pm = prev_a.lerp(prev_b, sm);
+                let clear = clear_a + (clear_b - clear_a) * sm;
+                let mh = query_contact(colliders, prev_pm, pm, clear, t0, t1, inv_frame_dt);
+                if mh.gap < best.gap {
+                    best = SegmentContactHit {
+                        gap: mh.gap,
+                        s: sm,
+                        normal: mh.normal,
+                        velocity: mh.velocity,
+                    };
+                }
+            } else if best.gap >= 0.0 {
+                // Single-triangle pierce (e.g. one endpoint inside or grazing).
+                let clear = clear_a + (clear_b - clear_a) * best_face_s;
+                let gap = -clear;
+                if gap < best.gap {
+                    best = SegmentContactHit {
+                        gap,
+                        s: best_face_s,
+                        normal: best_face_n,
+                        velocity: best_face_v,
+                    };
+                }
+            }
+        }
+    }
+
+    best
+}
 /// Apply static + kinetic Coulomb friction in position space against a moving surface.
 #[inline]
 #[allow(clippy::too_many_arguments)]
