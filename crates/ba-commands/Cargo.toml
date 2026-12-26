@@ -46,7 +46,6 @@ anyhow.workspace = true
 ba-ext = { path = "../ba-ext" }
 ba-protocol = { path = "../ba-protocol" }
 ba-spec = { path = "../ba-spec" }
-ba-bl-ops = { path = "../ba-bl-ops" }
 ba-imaging = { path = "../ba-imaging" }
 ba-supervisor = { path = "../ba-supervisor" }
 blake3 = "1"

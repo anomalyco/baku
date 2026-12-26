@@ -60,10 +60,7 @@ pub fn write(
 
 fn header(out: &mut String, width: i32, height: i32) {
     out.push_str("%!PS-Adobe-3.0 EPSF-3.0\n");
-    out.push_str(&format!(
-        "%%Creator: Blender {}\n",
-        ba_bl_ops::BLENDER_VERSION
-    ));
+    out.push_str(&format!("%%Creator: Blender {}\n", super::BLENDER_VERSION));
     out.push_str("%%Pages: 1\n");
     out.push_str("%%Orientation: Portrait\n");
     out.push_str(&format!("%%BoundingBox: 0 0 {width} {height}\n"));

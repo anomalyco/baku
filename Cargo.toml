@@ -4,7 +4,6 @@ members = [
     "crates/ba-anim",
     "crates/ba-blend",
     "crates/ba-farm",
-    "crates/ba-bl-ops",
     "crates/ba-ffi",
     "crates/ba-host-bridge",
     "crates/ba-fluid-gpu",
@@ -43,7 +42,6 @@ exclude = ["third_party"]
 
 # The daemon pulls in the transport. Its standalone tests run in the farm suite.
 default-members = [
-    "crates/ba-bl-ops",
     "crates/ba-fluid-gpu",
     "crates/ba-snow-gpu",
     "crates/ba-hair-gpu",

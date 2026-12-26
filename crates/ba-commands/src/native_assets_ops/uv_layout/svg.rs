@@ -37,7 +37,7 @@ fn header(out: &mut String, width: i32, height: i32, blend_filepath: &str) -> Re
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let desc = format!("{name}, (Blender {})", ba_bl_ops::BLENDER_VERSION);
+    let desc = format!("{name}, (Blender {})", super::BLENDER_VERSION);
     out.push_str(&format!("<desc>{}</desc>\n", escape_xml(&desc)));
     Ok(())
 }

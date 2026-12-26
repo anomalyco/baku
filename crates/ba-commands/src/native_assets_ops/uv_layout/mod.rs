@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 
 pub(super) type Result<T> = std::result::Result<T, String>;
 
+const BLENDER_VERSION: &str = "5.3.0";
 const MAX_TILE_PIXELS: u64 = 64 * 1024 * 1024;
 const MAX_EXPORT_PIXELS: u64 = 256 * 1024 * 1024;
 const MAX_LAYOUT_TILES: usize = 1024;

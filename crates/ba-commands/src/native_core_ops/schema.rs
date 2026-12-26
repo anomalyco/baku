@@ -6,7 +6,6 @@
 
 use super::support::i64_param;
 use super::{NativeCommandContext, NativeRegistry};
-use ba_bl_ops::{ContextRequirement, OpSpec};
 use ba_core::dom::NativeEngine;
 use ba_core::schema_oracle;
 use ba_protocol::CommandError;
@@ -41,8 +40,239 @@ fn handle_describe(
 ) -> Result<Value, CommandError> {
     let engine = &*ctx.engine;
     schema_oracle::describe_with_poll(params, |id| {
-        ba_bl_ops::find_spec(id).and_then(|spec| live_poll_error(engine, spec))
+        operator_context_requirement(id)
+            .and_then(|requirement| live_poll_error(engine, id, requirement))
     })
+}
+
+/// The context a native operator's poll() needs, read by `schema.describe` to report why an
+/// operator cannot run in the current session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ContextRequirement {
+    /// Nothing beyond a scene: the operators that poll true everywhere.
+    Always,
+    /// An active object (context.object / context.active_object).
+    ActiveObject,
+    /// An editable active object in object or pose mode.
+    EditableObject,
+    /// The active object in object mode (context.mode == 'OBJECT').
+    ObjectMode,
+    /// An active mesh object.
+    ActiveMesh,
+    /// The active object in edit mode on a mesh (context.mode == 'EDIT_MESH').
+    EditMesh,
+    /// An active mesh object with a UV layer (uv.export_layout's poll).
+    ActiveUvMesh,
+    /// The active object with a rigid body (context.object.rigid_body).
+    ActiveRigidBody,
+    /// An editable grease pencil object with an active layer.
+    ActiveGreasePencil,
+    /// An armature object, in any mode.
+    ActiveArmature,
+    /// An armature in edit or pose mode.
+    EditOrPoseArmature,
+    /// An armature in pose mode with a pose (pose-mode operators).
+    PoseArmature,
+    /// Pose mode and an active pose selection set (the *_NeedSelSetMixin poll).
+    PoseSelectionSet,
+    /// An active constraint in context (context.constraint).
+    ActiveConstraint,
+    /// An animated ID in context (context.animated_id).
+    AnimatedId,
+    /// An active NLA strip in context (context.nla_strip).
+    ActiveNlaStrip,
+    /// An asset in context (context.asset, an Asset Browser selection).
+    ActiveAsset,
+    /// An Asset Browser area in context (context.space_data, browse mode ASSETS).
+    AssetBrowser,
+    /// A world whose node tree can render a volume (world.convert_volume_to_mesh).
+    ActiveWorld,
+    /// An active light (cycles.use_shading_nodes' poll).
+    ActiveLight,
+    /// An editable (non-linked) scene.
+    EditableScene,
+    /// A non-empty object selection.
+    Selection,
+    /// The scene's sequence editor.
+    Sequencer,
+    /// The sequence editor and its active strip.
+    SequencerStrip,
+    /// A Freestyle line set in the view layer's Freestyle settings.
+    FreestyleLineSet,
+    /// An Action in context (context.id, asset.assign_action's poll).
+    ActionInContext,
+    /// Pose mode and an Action asset in context (PoseAssetUser.poll).
+    PoseAsset,
+    /// The pose Action the clipboard/previous-action state names.
+    PreviousPoseAction,
+}
+
+impl ContextRequirement {
+    /// The context override a caller must pass for a requirement the live session cannot supply,
+    /// as schema.describe's poll_error names it.
+    fn override_needs(self) -> Option<&'static str> {
+        match self {
+            Self::AssetBrowser => Some("asset browser (space_data, area)"),
+            Self::ActiveAsset | Self::PoseAsset => Some("an asset (context.asset)"),
+            Self::ActionInContext => Some("an Action (context.id)"),
+            Self::AnimatedId => Some("an animated ID (context.animated_id)"),
+            Self::ActiveNlaStrip => Some("an NLA strip (context.nla_strip)"),
+            _ => None,
+        }
+    }
+
+    /// What the requirement asks for, as a poll_error names it.
+    fn needs(self) -> &'static str {
+        match self {
+            Self::Always => "no context beyond a scene",
+            Self::ActiveObject => "an active object",
+            Self::EditableObject => "an editable active object in object or pose mode",
+            Self::ObjectMode => "object mode (context.mode == 'OBJECT')",
+            Self::ActiveMesh => "an active mesh object",
+            Self::EditMesh => "the mesh edit mode (context.mode == 'EDIT_MESH')",
+            Self::ActiveUvMesh => "an active mesh object with a UV layer",
+            Self::ActiveRigidBody => "an active object with a rigid body",
+            Self::ActiveGreasePencil => "an editable grease pencil object with an active layer",
+            Self::ActiveArmature => "an armature object",
+            Self::EditOrPoseArmature => "an armature in edit or pose mode",
+            Self::PoseArmature => "an armature in pose mode",
+            Self::PoseSelectionSet => "pose mode and an active selection set",
+            Self::ActiveConstraint => "an active constraint (context.constraint)",
+            Self::AnimatedId => "an animated ID (context.animated_id)",
+            Self::ActiveNlaStrip => "an active NLA strip (context.nla_strip)",
+            Self::ActiveAsset => "an asset in context (context.asset)",
+            Self::AssetBrowser => "an Asset Browser in context (context.space_data)",
+            Self::ActiveWorld => "a world whose output node has a volume",
+            Self::ActiveLight => "an active light",
+            Self::EditableScene => "an editable scene",
+            Self::Selection => "a non-empty object selection",
+            Self::Sequencer => "the sequence editor",
+            Self::SequencerStrip => "the sequence editor and an active strip",
+            Self::FreestyleLineSet => "a Freestyle line set",
+            Self::ActionInContext => "an Action in context (context.id)",
+            Self::PoseAsset => "pose mode and an Action asset in context (context.asset)",
+            Self::PreviousPoseAction => "an Action asset the previous-action state names",
+        }
+    }
+}
+
+/// Blender 5.3.0 native operator poll() context requirements, in registration order.
+const OPERATOR_CONTEXT_REQUIREMENTS: &[(&str, ContextRequirement)] = {
+    use ContextRequirement::*;
+    &[
+        ("mesh.primitive_torus_add", EditableScene),
+        ("mesh.select_next_item", EditMesh),
+        ("mesh.select_prev_item", EditMesh),
+        ("object.align", ObjectMode),
+        ("object.anim_transforms_to_deltas", EditableScene),
+        ("object.assign_property_defaults", EditableObject),
+        ("object.hide_render_clear_all", Always),
+        ("object.instance_offset_from_cursor", Always),
+        ("object.instance_offset_from_object", ActiveObject),
+        ("object.instance_offset_to_cursor", Always),
+        ("object.isolate_type_render", ActiveObject),
+        ("object.join_uvs", ActiveMesh),
+        ("object.make_dupli_face", Always),
+        ("object.randomize_transform", ObjectMode),
+        ("object.select_camera", Always),
+        ("object.select_hierarchy", ActiveObject),
+        ("object.select_pattern", Always),
+        ("object.shape_key_transfer", ActiveMesh),
+        ("object.subdivision_set", Always),
+        ("object.transforms_to_deltas", EditableScene),
+        ("render.swap_dimensions", Always),
+        ("wm.blend_strings_utf8_validate", Always),
+        ("world.convert_volume_to_mesh", ActiveWorld),
+        ("uv.follow_active_quads", EditMesh),
+        ("uv.lightmap_pack", EditMesh),
+        ("uv.align_rotation", EditMesh),
+        ("uv.randomize_uv_transform", EditMesh),
+        ("paint.vertex_color_dirt", ActiveMesh),
+        ("image.import_as_mesh_planes", Always),
+        ("image.convert_to_mesh_plane", Selection),
+        ("object.geometry_nodes_move_to_nodes", EditMesh),
+        ("node.new_geometry_nodes_modifier", ActiveObject),
+        ("node.new_geometry_node_group_assign", ActiveObject),
+        ("object.quick_smoke", ObjectMode),
+        ("object.quick_liquid", Always),
+        ("object.quick_explode", ObjectMode),
+        ("object.quick_fur", ObjectMode),
+        ("rigidbody.object_settings_copy", ActiveRigidBody),
+        ("rigidbody.bake_to_keyframes", ActiveRigidBody),
+        ("rigidbody.connect", ActiveRigidBody),
+        ("constraint.add_target", ActiveConstraint),
+        ("constraint.remove_target", ActiveConstraint),
+        ("constraint.normalize_target_weights", ActiveConstraint),
+        ("constraint.disable_keep_transform", ActiveConstraint),
+        ("grease_pencil.relative_layer_mask_add", ActiveGreasePencil),
+        ("nla.bake", Always),
+        ("anim.clear_useless_actions", Always),
+        ("anim.slot_new_for_id", AnimatedId),
+        ("anim.slot_unassign_from_id", AnimatedId),
+        ("anim.slot_unassign_from_constraint", ActiveConstraint),
+        ("anim.slot_unassign_from_nla_strip", ActiveNlaStrip),
+        ("anim.version_bone_hide_property", Selection),
+        ("armature.copy_bone_color_to_selected", EditOrPoseArmature),
+        ("armature.collection_show_all", ActiveArmature),
+        ("armature.collection_unsolo_all", ActiveArmature),
+        ("armature.collection_remove_unused", ActiveArmature),
+        ("pose.selection_set_add", PoseArmature),
+        ("pose.selection_set_add_and_assign", PoseArmature),
+        ("pose.selection_set_assign", PoseArmature),
+        ("pose.selection_set_copy", PoseSelectionSet),
+        ("pose.selection_set_delete_all", PoseArmature),
+        ("pose.selection_set_deselect", PoseSelectionSet),
+        ("pose.selection_set_move", PoseArmature),
+        ("pose.selection_set_paste", PoseArmature),
+        ("pose.selection_set_remove", PoseSelectionSet),
+        ("pose.selection_set_remove_bones", PoseArmature),
+        ("pose.selection_set_select", PoseSelectionSet),
+        ("pose.selection_set_unassign", PoseSelectionSet),
+        ("object.copy_global_transform", ActiveObject),
+        ("object.copy_relative_transform", ActiveObject),
+        ("object.paste_transform", ActiveObject),
+        ("object.fix_to_camera", ActiveObject),
+        ("object.delete_fix_to_camera_keys", ActiveObject),
+        ("sequencer.fades_add", Sequencer),
+        ("sequencer.fades_clear", Sequencer),
+        ("sequencer.crossfade_sounds", SequencerStrip),
+        ("sequencer.split_multicam", SequencerStrip),
+        ("sequencer.deinterlace_selected_movies", Sequencer),
+        ("scene.freestyle_fill_range_by_selection", FreestyleLineSet),
+        ("scene.freestyle_add_edge_marks_to_keying_set", ActiveMesh),
+        ("scene.freestyle_add_face_marks_to_keying_set", ActiveMesh),
+        ("asset.tag_add", ActiveAsset),
+        ("asset.tag_remove", ActiveAsset),
+        ("clip.constraint_to_fcurve", Always),
+        ("wm.properties_add", Always),
+        ("wm.properties_remove", Always),
+        ("wm.properties_edit", Always),
+        ("wm.properties_edit_value", Always),
+        ("wm.batch_rename", Always),
+        ("uv.export_layout", ActiveUvMesh),
+        ("asset.assign_action", ActionInContext),
+        ("poselib.copy_as_asset", PoseArmature),
+        ("poselib.paste_asset", AssetBrowser),
+        ("poselib.pose_asset_select_bones", PoseAsset),
+        ("poselib.restore_previous_action", PreviousPoseAction),
+        ("import_curve.svg", Always),
+        ("import_anim.bvh", Always),
+        ("export_anim.bvh", ActiveArmature),
+        ("export_scene.fbx", Always),
+        ("import_scene.fbx", Always),
+        ("export_scene.gltf", Always),
+        ("import_scene.gltf", Always),
+        ("cycles.denoise_animation", Always),
+        ("cycles.merge_images", Always),
+        ("cycles.use_shading_nodes", ActiveLight),
+    ]
+};
+
+fn operator_context_requirement(id: &str) -> Option<ContextRequirement> {
+    OPERATOR_CONTEXT_REQUIREMENTS
+        .iter()
+        .find(|(op_id, _)| *op_id == id)
+        .map(|(_, requirement)| *requirement)
 }
 
 /// bConstraint.flag bit of the constraint context.constraint names.
@@ -272,14 +502,16 @@ fn evaluate(requirement: ContextRequirement, live: &LiveContext) -> PollState {
         | Need::AssetBrowser
         | Need::ActionInContext
         | Need::PoseAsset
-        | Need::PreviousPoseAction
-        | Need::GuiOnly => PollState::Unknown,
+        | Need::PreviousPoseAction => PollState::Unknown,
     }
 }
 
 /// Why the operator's poll() would fail in this session now, or None when it passes.
-fn live_poll_error(engine: &NativeEngine, spec: &OpSpec) -> Option<String> {
-    let requirement = spec.context_requirement;
+fn live_poll_error(
+    engine: &NativeEngine,
+    id: &str,
+    requirement: ContextRequirement,
+) -> Option<String> {
     if requirement == ContextRequirement::Always {
         return None;
     }
@@ -287,8 +519,7 @@ fn live_poll_error(engine: &NativeEngine, spec: &OpSpec) -> Option<String> {
     match evaluate(requirement, &live) {
         PollState::Met => None,
         PollState::Missing => Some(format!(
-            "Operator '{}' poll() needs {}; {}",
-            spec.id,
+            "Operator '{id}' poll() needs {}; {}",
             requirement.needs(),
             live.summary()
         )),
@@ -297,14 +528,11 @@ fn live_poll_error(engine: &NativeEngine, spec: &OpSpec) -> Option<String> {
         // could not read is named as unverified.
         PollState::Unknown => Some(match requirement.override_needs() {
             Some(override_needs) => format!(
-                "Operator '{}' poll() needs {}; a headless session has no such context, so pass it as a context override: {}",
-                spec.id,
+                "Operator '{id}' poll() needs {}; a headless session has no such context, so pass it as a context override: {override_needs}",
                 requirement.needs(),
-                override_needs
             ),
             None => format!(
-                "Operator '{}' poll() needs {}; this session could not verify it, so the poll may fail ({})",
-                spec.id,
+                "Operator '{id}' poll() needs {}; this session could not verify it, so the poll may fail ({})",
                 requirement.needs(),
                 live.summary()
             ),
@@ -333,10 +561,11 @@ mod tests {
             .collect()
     }
 
-    fn native_operator(requirement: ContextRequirement) -> &'static OpSpec {
-        ba_bl_ops::all_specs()
+    fn native_operator(requirement: ContextRequirement) -> &'static str {
+        OPERATOR_CONTEXT_REQUIREMENTS
             .iter()
-            .find(|spec| spec.context_requirement == requirement)
+            .find(|(_, req)| *req == requirement)
+            .map(|(id, _)| *id)
             .unwrap_or_else(|| panic!("no operator needs {requirement:?}"))
     }
 
@@ -478,15 +707,12 @@ mod tests {
         let needs_override = native_operator(ContextRequirement::ActiveAsset);
 
         let mut empty = Harness::empty();
-        let plain = empty.ok(
-            "schema.describe",
-            json!({"id": always.id, "kind": "operator"}),
-        );
+        let plain = empty.ok("schema.describe", json!({"id": always, "kind": "operator"}));
         assert_eq!(plain["poll_error"], Value::Null);
         assert!(plain["dispatch"].is_string());
         let missing = empty.ok(
             "schema.describe",
-            json!({"id": needs_object.id, "kind": "operator"}),
+            json!({"id": needs_object, "kind": "operator"}),
         );
         let reason = missing["poll_error"].as_str().expect("a poll error");
         assert!(reason.contains("needs an active object"), "{reason}");
@@ -496,7 +722,7 @@ mod tests {
         );
         let screen = empty.ok(
             "schema.describe",
-            json!({"id": needs_override.id, "kind": "operator"}),
+            json!({"id": needs_override, "kind": "operator"}),
         );
         assert!(
             screen["poll_error"]
@@ -511,14 +737,14 @@ mod tests {
         h.engine.select(&[cube], Some(cube)).unwrap();
         let met = h.ok(
             "schema.describe",
-            json!({"id": needs_object.id, "kind": "operator"}),
+            json!({"id": needs_object, "kind": "operator"}),
         );
         assert_eq!(met["poll_error"], Value::Null, "{met:#}");
         // Read on every call: the same describe answers for the scene as it is now.
         h.engine.select(&[], None).unwrap();
         let again = h.ok(
             "schema.describe",
-            json!({"id": needs_object.id, "kind": "operator"}),
+            json!({"id": needs_object, "kind": "operator"}),
         );
         assert!(again["poll_error"].is_string());
     }

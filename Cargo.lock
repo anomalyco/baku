@@ -197,10 +197,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ba-bl-ops"
-version = "0.7.5"
-
-[[package]]
 name = "ba-blend"
 version = "0.7.5"
 dependencies = [
@@ -293,7 +289,6 @@ dependencies = [
  "anyhow",
  "ba-anim",
  "ba-bake-gpu",
- "ba-bl-ops",
  "ba-blend",
  "ba-cloth-gpu",
  "ba-commands",
