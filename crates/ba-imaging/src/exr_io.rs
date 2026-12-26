@@ -10,7 +10,10 @@ use exr::prelude::{
     Image, ImageAttributes, IntegerBounds, Layer, LayerAttributes, MetaData, ReadChannels,
     ReadLayers, SampleType, SmallVec, Text, Vec2, WritableImage, f16,
 };
-use std::io::Cursor;
+use std::collections::BTreeSet;
+use std::fs::File;
+use std::io::{BufRead, BufReader, Cursor, Seek, SeekFrom};
+use std::path::Path;
 
 /// OpenEXR file magic bytes (`0x76, 0x2f, 0x31, 0x01`).
 pub const EXR_MAGIC: [u8; 4] = [0x76, 0x2f, 0x31, 0x01];
@@ -726,6 +729,516 @@ pub fn verify_exr(
     })
 }
 
+/// Preferred layer/prefix names tried when decoding an OpenEXR without an
+/// explicit layer and without unnamed flat `R`/`G`/`B` channels.
+pub const DEFAULT_EXR_LAYERS: &[&str] = &["beauty", "Combined", "ViewLayer.Combined"];
+
+/// True when `bytes` begins with the 4-byte OpenEXR magic header.
+pub fn is_exr_bytes(bytes: &[u8]) -> bool {
+    bytes.starts_with(&EXR_MAGIC)
+}
+
+/// Decoded row-major top-down scene-linear RGBA float32 OpenEXR layer.
+///
+/// HDR values are preserved verbatim without clamping. Opaque RGB and scalar
+/// layers set alpha to `1.0` and `has_alpha` to `false`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DecodedExrRgba {
+    pub width: u32,
+    pub height: u32,
+    pub has_alpha: bool,
+    /// Matched layer name or dotted channel prefix (`None` for unnamed flat `R`/`G`/`B`).
+    pub layer: Option<String>,
+    pub pixels: Vec<[f32; 4]>,
+}
+
+impl DecodedExrRgba {
+    /// Convert into a linear float `DynamicImage` (`ImageRgba32F` when the
+    /// decoded layer carries alpha, `ImageRgb32F` otherwise).
+    pub fn into_dynamic_image(self) -> Result<image::DynamicImage, String> {
+        if self.has_alpha {
+            let mut raw = Vec::with_capacity(self.pixels.len() * 4);
+            for p in self.pixels {
+                raw.extend_from_slice(&p);
+            }
+            image::Rgba32FImage::from_raw(self.width, self.height, raw)
+                .map(image::DynamicImage::ImageRgba32F)
+                .ok_or_else(|| "EXR RGBA32F buffer size mismatch".to_owned())
+        } else {
+            let mut raw = Vec::with_capacity(self.pixels.len() * 3);
+            for p in self.pixels {
+                raw.extend_from_slice(&[p[0], p[1], p[2]]);
+            }
+            image::Rgb32FImage::from_raw(self.width, self.height, raw)
+                .map(image::DynamicImage::ImageRgb32F)
+                .ok_or_else(|| "EXR RGB32F buffer size mismatch".to_owned())
+        }
+    }
+
+    /// Transfer linear RGB to clipped sRGB8, ignoring alpha.
+    pub fn to_srgb8_rgb(&self) -> image::RgbImage {
+        let mut raw = Vec::with_capacity(self.pixels.len() * 3);
+        for p in &self.pixels {
+            raw.push(linear_to_srgb_u8(p[0]));
+            raw.push(linear_to_srgb_u8(p[1]));
+            raw.push(linear_to_srgb_u8(p[2]));
+        }
+        image::RgbImage::from_raw(self.width, self.height, raw)
+            .expect("DecodedExrRgba pixel count matches width * height")
+    }
+
+    /// Transfer linear RGB to clipped sRGB8 and clamp alpha to `0..=255`.
+    pub fn to_srgb8_rgba(&self) -> image::RgbaImage {
+        let mut raw = Vec::with_capacity(self.pixels.len() * 4);
+        for p in &self.pixels {
+            raw.push(linear_to_srgb_u8(p[0]));
+            raw.push(linear_to_srgb_u8(p[1]));
+            raw.push(linear_to_srgb_u8(p[2]));
+            raw.push(if p[3].is_finite() {
+                (p[3].clamp(0.0, 1.0) * 255.0).round() as u8
+            } else {
+                0
+            });
+        }
+        image::RgbaImage::from_raw(self.width, self.height, raw)
+            .expect("DecodedExrRgba pixel count matches width * height")
+    }
+
+    /// Tone-map scene-linear RGB through Baku's default AgX display transform
+    /// into display-referred sRGB8.
+    pub fn to_agx_rgb8(&self) -> Result<image::RgbImage, String> {
+        let view = crate::view::DisplayView::new("AgX", "", 0.0, 1.0)
+            .map_err(|e| format!("AgX display view: {e}"))?;
+        let mut out = vec![0u8; self.pixels.len() * 3];
+        for (dst, src) in out.as_chunks_mut::<3>().0.iter_mut().zip(&self.pixels) {
+            let mapped = view.apply([src[0], src[1], src[2]]);
+            for c in 0..3 {
+                dst[c] = (mapped[c].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            }
+        }
+        image::RgbImage::from_raw(self.width, self.height, out)
+            .ok_or_else(|| "EXR display buffer size mismatch".to_owned())
+    }
+}
+
+struct ExrPartInfo {
+    deep: bool,
+    name: Option<String>,
+    channels: Vec<String>,
+}
+
+#[derive(Clone, Copy)]
+enum ExrChannelPick {
+    Rgb {
+        r: usize,
+        g: usize,
+        b: usize,
+        a: Option<usize>,
+    },
+    Scalar {
+        c: usize,
+    },
+}
+
+struct ExrLayerSelection {
+    part: usize,
+    layer: Option<String>,
+    pick: ExrChannelPick,
+}
+
+fn non_empty_layer_name(name: Option<&Text>) -> Option<String> {
+    name.filter(|n| !n.as_slice().is_empty())
+        .map(ToString::to_string)
+}
+
+fn find_channel_idx(channels: &[String], prefix: Option<&str>, leaf: &str) -> Option<usize> {
+    match prefix {
+        None => channels.iter().position(|c| c == leaf),
+        Some(p) => channels.iter().position(|c| {
+            c.len() == p.len() + 1 + leaf.len()
+                && c.starts_with(p)
+                && c.as_bytes()[p.len()] == b'.'
+                && c.ends_with(leaf)
+        }),
+    }
+}
+
+fn find_triplet(
+    channels: &[String],
+    prefix: Option<&str>,
+    names: [&str; 3],
+    alpha: Option<&str>,
+) -> Option<ExrChannelPick> {
+    let r = find_channel_idx(channels, prefix, names[0])?;
+    let g = find_channel_idx(channels, prefix, names[1])?;
+    let b = find_channel_idx(channels, prefix, names[2])?;
+    let a = alpha.and_then(|al| find_channel_idx(channels, prefix, al));
+    Some(ExrChannelPick::Rgb { r, g, b, a })
+}
+
+fn find_scalar(channels: &[String], prefix: Option<&str>) -> Option<ExrChannelPick> {
+    for leaf in ["Y", "Z", "V"] {
+        if let Some(c) = find_channel_idx(channels, prefix, leaf) {
+            return Some(ExrChannelPick::Scalar { c });
+        }
+    }
+    None
+}
+
+fn describe_exr_parts(parts: &[ExrPartInfo]) -> String {
+    let mut layers = BTreeSet::new();
+    let mut channels = Vec::new();
+    for part in parts {
+        if let Some(name) = &part.name {
+            if part.deep {
+                layers.insert(format!("{name} (deep)"));
+            } else {
+                layers.insert(name.clone());
+            }
+        }
+        for ch in &part.channels {
+            if let Some(name) = &part.name {
+                if ch.starts_with(name.as_str()) && ch.as_bytes().get(name.len()) == Some(&b'.') {
+                    channels.push(ch.clone());
+                } else {
+                    channels.push(format!("{name}:{ch}"));
+                }
+                if let Some((prefix, _)) = ch.rsplit_once('.') {
+                    layers.insert(prefix.to_owned());
+                }
+            } else {
+                channels.push(ch.clone());
+                if let Some((prefix, _)) = ch.rsplit_once('.') {
+                    layers.insert(prefix.to_owned());
+                } else if matches!(ch.as_str(), "R" | "G" | "B" | "A") {
+                    layers.insert("<default>".to_owned());
+                } else {
+                    layers.insert(ch.clone());
+                }
+            }
+        }
+    }
+    let layer_list: Vec<_> = layers.into_iter().collect();
+    format!(
+        "available layers: [{}]; channels: [{}]",
+        layer_list.join(", "),
+        channels.join(", ")
+    )
+}
+
+fn select_exr_layer(
+    parts: &[ExrPartInfo],
+    requested: Option<&str>,
+) -> Result<ExrLayerSelection, String> {
+    if let Some(req) = requested {
+        if req.is_empty() {
+            return Err(format!(
+                "EXR layer name must not be empty; {}",
+                describe_exr_parts(parts)
+            ));
+        }
+        // 1. Named multi-part layer with RGB(A) channels.
+        for (i, part) in parts.iter().enumerate() {
+            if !part.deep
+                && part.name.as_deref() == Some(req)
+                && let Some(pick) = find_triplet(&part.channels, None, ["R", "G", "B"], Some("A"))
+                    .or_else(|| {
+                        find_triplet(&part.channels, Some(req), ["R", "G", "B"], Some("A"))
+                    })
+            {
+                return Ok(ExrLayerSelection {
+                    part: i,
+                    layer: Some(req.to_owned()),
+                    pick,
+                });
+            }
+        }
+        // 2. Dotted `<req>.{R,G,B[,A]}` channels in any non-deep part.
+        for (i, part) in parts.iter().enumerate() {
+            if !part.deep
+                && let Some(pick) =
+                    find_triplet(&part.channels, Some(req), ["R", "G", "B"], Some("A"))
+            {
+                return Ok(ExrLayerSelection {
+                    part: i,
+                    layer: Some(req.to_owned()),
+                    pick,
+                });
+            }
+        }
+        // 3. Named multi-part vector (`X,Y,Z`) or scalar (`Y`/`Z`/`V`/single) utility layer.
+        for (i, part) in parts.iter().enumerate() {
+            if !part.deep
+                && part.name.as_deref() == Some(req)
+                && let Some(pick) = find_triplet(&part.channels, None, ["X", "Y", "Z"], None)
+                    .or_else(|| find_triplet(&part.channels, Some(req), ["X", "Y", "Z"], None))
+                    .or_else(|| find_scalar(&part.channels, None))
+                    .or_else(|| find_scalar(&part.channels, Some(req)))
+                    .or_else(|| {
+                        (part.channels.len() == 1).then_some(ExrChannelPick::Scalar { c: 0 })
+                    })
+            {
+                return Ok(ExrLayerSelection {
+                    part: i,
+                    layer: Some(req.to_owned()),
+                    pick,
+                });
+            }
+        }
+        // 4. Dotted vector/scalar or exact standalone channel (e.g. `depth`, `alpha`).
+        for (i, part) in parts.iter().enumerate() {
+            if !part.deep
+                && let Some(pick) = find_triplet(&part.channels, Some(req), ["X", "Y", "Z"], None)
+                    .or_else(|| find_scalar(&part.channels, Some(req)))
+                    .or_else(|| {
+                        find_channel_idx(&part.channels, None, req)
+                            .map(|c| ExrChannelPick::Scalar { c })
+                    })
+            {
+                return Ok(ExrLayerSelection {
+                    part: i,
+                    layer: Some(req.to_owned()),
+                    pick,
+                });
+            }
+        }
+        return Err(format!(
+            "EXR layer '{req}' not found; {}",
+            describe_exr_parts(parts)
+        ));
+    }
+
+    // Default selection:
+    // 1. Unnamed flat `R,G,B[,A]`.
+    for (i, part) in parts.iter().enumerate() {
+        if !part.deep
+            && part.name.is_none()
+            && let Some(pick) = find_triplet(&part.channels, None, ["R", "G", "B"], Some("A"))
+        {
+            return Ok(ExrLayerSelection {
+                part: i,
+                layer: None,
+                pick,
+            });
+        }
+    }
+    // 2. Preferred beauty / Blender Combined layers (named part or dotted channel prefix).
+    for &pref in DEFAULT_EXR_LAYERS {
+        for (i, part) in parts.iter().enumerate() {
+            if !part.deep
+                && part.name.as_deref() == Some(pref)
+                && let Some(pick) = find_triplet(&part.channels, None, ["R", "G", "B"], Some("A"))
+                    .or_else(|| {
+                        find_triplet(&part.channels, Some(pref), ["R", "G", "B"], Some("A"))
+                    })
+            {
+                return Ok(ExrLayerSelection {
+                    part: i,
+                    layer: Some(pref.to_owned()),
+                    pick,
+                });
+            }
+        }
+        for (i, part) in parts.iter().enumerate() {
+            if !part.deep
+                && let Some(pick) =
+                    find_triplet(&part.channels, Some(pref), ["R", "G", "B"], Some("A"))
+            {
+                return Ok(ExrLayerSelection {
+                    part: i,
+                    layer: Some(pref.to_owned()),
+                    pick,
+                });
+            }
+        }
+    }
+    // 3. Any named non-deep part carrying flat `R,G,B[,A]`.
+    for (i, part) in parts.iter().enumerate() {
+        if !part.deep
+            && let Some(pick) = find_triplet(&part.channels, None, ["R", "G", "B"], Some("A"))
+        {
+            return Ok(ExrLayerSelection {
+                part: i,
+                layer: part.name.clone(),
+                pick,
+            });
+        }
+    }
+
+    Err(format!(
+        "EXR contains no supported RGB(A) layer (tried R/G/B, {}); {}",
+        DEFAULT_EXR_LAYERS.join(", "),
+        describe_exr_parts(parts)
+    ))
+}
+
+fn meta_parts(meta: &MetaData) -> Vec<ExrPartInfo> {
+    meta.headers
+        .iter()
+        .map(|hdr| ExrPartInfo {
+            deep: hdr.deep,
+            name: non_empty_layer_name(hdr.own_attributes.layer_name.as_ref()),
+            channels: hdr
+                .channels
+                .list
+                .iter()
+                .map(|c| c.name.to_string())
+                .collect(),
+        })
+        .collect()
+}
+
+fn checked_exr_size(size: Vec2<usize>) -> Result<[u32; 2], String> {
+    let w = u32::try_from(size.x()).map_err(|_| "EXR width overflow".to_owned())?;
+    let h = u32::try_from(size.y()).map_err(|_| "EXR height overflow".to_owned())?;
+    if w == 0 || h == 0 {
+        return Err("EXR dimensions must be non-zero".to_owned());
+    }
+    (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| "EXR pixel count overflow".to_owned())?;
+    Ok([w, h])
+}
+
+#[inline]
+fn sample_f32(samples: &FlatSamples, idx: usize) -> f32 {
+    match samples {
+        FlatSamples::F16(v) => v[idx].to_f32(),
+        FlatSamples::F32(v) => v[idx],
+        FlatSamples::U32(v) => v[idx] as f32,
+    }
+}
+
+/// Read the `[width, height]` of the selected OpenEXR layer from its header
+/// without decoding pixel data.
+pub fn exr_dimensions_from_reader<R: BufRead + Seek>(
+    reader: R,
+    layer: Option<&str>,
+) -> Result<[u32; 2], String> {
+    let meta =
+        MetaData::read_from_buffered(reader, false).map_err(|e| format!("invalid EXR header: {e}"))?;
+    if meta.headers.is_empty() {
+        return Err("EXR contains no headers".to_owned());
+    }
+    let parts = meta_parts(&meta);
+    let sel = select_exr_layer(&parts, layer)?;
+    checked_exr_size(meta.headers[sel.part].layer_size)
+}
+
+/// Read the `[width, height]` of the selected OpenEXR layer from in-memory bytes
+/// without decoding pixel data.
+pub fn exr_dimensions_from_bytes(bytes: &[u8], layer: Option<&str>) -> Result<[u32; 2], String> {
+    exr_dimensions_from_reader(Cursor::new(bytes), layer)
+}
+
+/// Decode an OpenEXR layer into row-major top-down scene-linear RGBA float32.
+///
+/// When `layer` is `Some(name)`, matches a named part or dotted `<name>.{R,G,B[,A]}`
+/// channel group (plus `X,Y,Z` or scalar `Y`/`Z`/`V`/exact-name utility passes),
+/// returning an error listing all available layers and channels on mismatch.
+/// When `layer` is `None`, prefers unnamed flat `R,G,B[,A]`, then falls back to
+/// `beauty`, `Combined`, and `ViewLayer.Combined`, then any named `R,G,B[,A]` part.
+pub fn read_exr_rgba_from_reader<R: BufRead + Seek>(
+    mut reader: R,
+    layer: Option<&str>,
+) -> Result<DecodedExrRgba, String> {
+    // Validate header and resolve the requested layer before decompressing chunks.
+    let _ = exr_dimensions_from_reader(&mut reader, layer)?;
+    reader
+        .seek(SeekFrom::Start(0))
+        .map_err(|e| format!("EXR seek failed: {e}"))?;
+
+    let image = exr::prelude::read()
+        .no_deep_data()
+        .largest_resolution_level()
+        .all_channels()
+        .all_layers()
+        .all_attributes()
+        .from_buffered(reader)
+        .map_err(|e| format!("EXR decode failed: {e}"))?;
+
+    let decoded_parts: Vec<ExrPartInfo> = image
+        .layer_data
+        .iter()
+        .map(|l| ExrPartInfo {
+            deep: false,
+            name: non_empty_layer_name(l.attributes.layer_name.as_ref()),
+            channels: l
+                .channel_data
+                .list
+                .iter()
+                .map(|c| c.name.to_string())
+                .collect(),
+        })
+        .collect();
+    let sel = select_exr_layer(&decoded_parts, layer)?;
+    let chosen = &image.layer_data[sel.part];
+    let [width, height] = checked_exr_size(chosen.size)?;
+    let count = (width as usize) * (height as usize);
+    let chans = &chosen.channel_data.list;
+    let check_len = |idx: usize| -> Result<&FlatSamples, String> {
+        let ch = &chans[idx];
+        if ch.sample_data.len() != count {
+            return Err(format!(
+                "EXR channel '{}' has {} samples for {width}x{height}",
+                ch.name,
+                ch.sample_data.len()
+            ));
+        }
+        Ok(&ch.sample_data)
+    };
+
+    let mut pixels = Vec::with_capacity(count);
+    let has_alpha = match sel.pick {
+        ExrChannelPick::Rgb { r, g, b, a } => {
+            let rs = check_len(r)?;
+            let gs = check_len(g)?;
+            let bs = check_len(b)?;
+            let a_s = a.map(check_len).transpose()?;
+            for i in 0..count {
+                let av = a_s.map_or(1.0, |s| sample_f32(s, i));
+                pixels.push([sample_f32(rs, i), sample_f32(gs, i), sample_f32(bs, i), av]);
+            }
+            a_s.is_some()
+        }
+        ExrChannelPick::Scalar { c } => {
+            let cs = check_len(c)?;
+            for i in 0..count {
+                let v = sample_f32(cs, i);
+                pixels.push([v, v, v, 1.0]);
+            }
+            false
+        }
+    };
+
+    Ok(DecodedExrRgba {
+        width,
+        height,
+        has_alpha,
+        layer: sel.layer,
+        pixels,
+    })
+}
+
+/// Decode an OpenEXR layer from in-memory bytes.
+pub fn read_exr_rgba_from_bytes(
+    bytes: &[u8],
+    layer: Option<&str>,
+) -> Result<DecodedExrRgba, String> {
+    read_exr_rgba_from_reader(Cursor::new(bytes), layer)
+}
+
+/// Decode an OpenEXR layer from a file on disk.
+pub fn read_exr_rgba_from_file(
+    path: &Path,
+    layer: Option<&str>,
+) -> Result<DecodedExrRgba, String> {
+    let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    read_exr_rgba_from_reader(BufReader::new(file), layer)
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1013,5 +1526,172 @@ mod tests {
         assert!(verify_exr(&bad, Some([16, 12]), |_| {}).is_err());
         // Non-EXR rejected.
         assert!(verify_exr(b"\x89PNG\r\n\x1a\n1234", Some([16, 12]), |_| {}).is_err());
+    }
+
+    fn encode_single_part_channels(
+        w: usize,
+        h: usize,
+        channels: &[(&str, Vec<f32>)],
+    ) -> Vec<u8> {
+        let mut list: SmallVec<[AnyChannel<FlatSamples>; 4]> = SmallVec::new();
+        for (name, vals) in channels {
+            list.push(AnyChannel::new(*name, FlatSamples::F32(vals.clone())));
+        }
+        let mut attrs = LayerAttributes::default();
+        tag_scene_linear_layer(&mut attrs);
+        let encoding = Encoding {
+            compression: Compression::ZIP16,
+            ..Encoding::FAST_LOSSLESS
+        };
+        let layer = Layer::new((w, h), attrs, encoding, AnyChannels::sort(list));
+        let image = Image::from_layer(layer);
+        let mut buf = Cursor::new(Vec::new());
+        image.write().to_buffered(&mut buf).unwrap();
+        buf.into_inner()
+    }
+
+    #[test]
+    fn read_exr_rgba_handles_flat_beauty_combined_and_explicit_layers() {
+        // 1. Flat RGBA EXR preserves HDR linear values and alpha.
+        let flat_px = vec![[3.5, -0.25, 0.5, 0.25], [0.0, 1.0, 12.0, 1.0]];
+        let flat_bytes = encode_exr_single(
+            &flat_px,
+            ExrOptions {
+                depth: ExrDepth::Float,
+                channels: ExrChannels::Rgba,
+                codec: ExrCodec::Zip,
+                window: ExrWindow::full(2, 1),
+            },
+        )
+        .unwrap();
+        assert_eq!(exr_dimensions_from_bytes(&flat_bytes, None).unwrap(), [2, 1]);
+        let flat = read_exr_rgba_from_bytes(&flat_bytes, None).unwrap();
+        assert_eq!((flat.width, flat.height, flat.has_alpha), (2, 1, true));
+        assert_eq!(flat.layer, None);
+        assert_eq!(flat.pixels, flat_px);
+
+        // 2. Opaque flat RGB sets alpha = 1.0 and has_alpha = false.
+        let rgb_bytes = encode_exr_single(
+            &flat_px,
+            ExrOptions {
+                depth: ExrDepth::Float,
+                channels: ExrChannels::Rgb,
+                codec: ExrCodec::Zip,
+                window: ExrWindow::full(2, 1),
+            },
+        )
+        .unwrap();
+        let rgb = read_exr_rgba_from_bytes(&rgb_bytes, None).unwrap();
+        assert!(!rgb.has_alpha);
+        assert_eq!(rgb.pixels[0], [3.5, -0.25, 0.5, 1.0]);
+        assert!(matches!(
+            rgb.into_dynamic_image().unwrap(),
+            image::DynamicImage::ImageRgb32F(_)
+        ));
+
+        // 3. Single-part ZIP16 `beauty.{R,G,B,A}` (matching `write_warm_exr`) + `normal.{R,G,B}` + `depth`.
+        let multi_aov = encode_single_part_channels(
+            2,
+            1,
+            &[
+                ("beauty.R", vec![6.0, 0.2]),
+                ("beauty.G", vec![0.5, 4.0]),
+                ("beauty.B", vec![0.1, 0.25]),
+                ("beauty.A", vec![0.75, 1.0]),
+                ("normal.R", vec![0.0, 1.0]),
+                ("normal.G", vec![0.0, 0.0]),
+                ("normal.B", vec![1.0, 0.0]),
+                ("depth", vec![5.5, 9.25]),
+            ],
+        );
+        assert_eq!(exr_dimensions_from_bytes(&multi_aov, None).unwrap(), [2, 1]);
+        let beauty = read_exr_rgba_from_bytes(&multi_aov, None).unwrap();
+        assert_eq!(beauty.layer.as_deref(), Some("beauty"));
+        assert!(beauty.has_alpha);
+        assert_eq!(beauty.pixels, vec![[6.0, 0.5, 0.1, 0.75], [0.2, 4.0, 0.25, 1.0]]);
+
+        let normal = read_exr_rgba_from_bytes(&multi_aov, Some("normal")).unwrap();
+        assert_eq!(normal.layer.as_deref(), Some("normal"));
+        assert!(!normal.has_alpha);
+        assert_eq!(normal.pixels, vec![[0.0, 0.0, 1.0, 1.0], [1.0, 0.0, 0.0, 1.0]]);
+
+        let depth = read_exr_rgba_from_bytes(&multi_aov, Some("depth")).unwrap();
+        assert!(!depth.has_alpha);
+        assert_eq!(depth.pixels, vec![[5.5, 5.5, 5.5, 1.0], [9.25, 9.25, 9.25, 1.0]]);
+
+        let err = read_exr_rgba_from_bytes(&multi_aov, Some("bogus")).unwrap_err();
+        assert!(err.contains("bogus"), "err={err}");
+        assert!(err.contains("beauty"), "err={err}");
+        assert!(err.contains("normal"), "err={err}");
+        assert!(err.contains("depth"), "err={err}");
+        assert!(err.contains("beauty.R"), "err={err}");
+
+        // 4. Flat R,G,B wins over beauty.{R,G,B} when both exist and no layer is specified.
+        let both = encode_single_part_channels(
+            1,
+            1,
+            &[
+                ("R", vec![1.0]),
+                ("G", vec![2.0]),
+                ("B", vec![3.0]),
+                ("beauty.R", vec![9.0]),
+                ("beauty.G", vec![8.0]),
+                ("beauty.B", vec![7.0]),
+            ],
+        );
+        assert_eq!(read_exr_rgba_from_bytes(&both, None).unwrap().pixels, vec![[1.0, 2.0, 3.0, 1.0]]);
+        assert_eq!(
+            read_exr_rgba_from_bytes(&both, Some("beauty")).unwrap().pixels,
+            vec![[9.0, 8.0, 7.0, 1.0]]
+        );
+
+        // 5. Blender single-part `Combined.*` and `ViewLayer.Combined.*` fallbacks.
+        for prefix in ["Combined", "ViewLayer.Combined"] {
+            let bytes = encode_single_part_channels(
+                1,
+                1,
+                &[
+                    (&format!("{prefix}.R"), vec![2.0]),
+                    (&format!("{prefix}.G"), vec![0.5]),
+                    (&format!("{prefix}.B"), vec![0.25]),
+                ],
+            );
+            let dec = read_exr_rgba_from_bytes(&bytes, None).unwrap();
+            assert_eq!(dec.layer.as_deref(), Some(prefix));
+            assert_eq!(dec.pixels, vec![[2.0, 0.5, 0.25, 1.0]]);
+        }
+
+        // 6. Multi-part EXR prefers `ViewLayer.Combined` even when `ViewLayer.Normal` comes first.
+        let passes = vec![
+            ExrPass {
+                name: "ViewLayer.Normal",
+                channels: vec![("R", vec![0.0]), ("G", vec![0.0]), ("B", vec![1.0])],
+            },
+            ExrPass {
+                name: "ViewLayer.Combined",
+                channels: vec![
+                    ("R", vec![2.5]),
+                    ("G", vec![1.5]),
+                    ("B", vec![0.5]),
+                    ("A", vec![0.8]),
+                ],
+            },
+            ExrPass {
+                name: "ViewLayer.Depth",
+                channels: vec![("Z", vec![4.0])],
+            },
+        ];
+        let mp = encode_exr_multilayer(&passes, ExrDepth::Float, ExrCodec::Zip, ExrWindow::full(1, 1))
+            .unwrap();
+        let dec_mp = read_exr_rgba_from_bytes(&mp, None).unwrap();
+        assert_eq!(dec_mp.layer.as_deref(), Some("ViewLayer.Combined"));
+        assert_eq!(dec_mp.pixels, vec![[2.5, 1.5, 0.5, 0.8]]);
+        let dec_n = read_exr_rgba_from_bytes(&mp, Some("ViewLayer.Normal")).unwrap();
+        assert_eq!(dec_n.pixels, vec![[0.0, 0.0, 1.0, 1.0]]);
+
+        // 7. Depth-only EXR without --layer fails with available layers/channels listed.
+        let depth_only = encode_single_part_channels(1, 1, &[("depth", vec![3.0])]);
+        let err = read_exr_rgba_from_bytes(&depth_only, None).unwrap_err();
+        assert!(err.contains("depth"), "err={err}");
     }
 }

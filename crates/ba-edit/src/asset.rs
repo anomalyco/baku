@@ -193,7 +193,14 @@ impl Evidence {
                 evidence.peak_levels = evidence::peaks(&pcm)?;
             }
             MediaKind::Texture | MediaKind::Image | MediaKind::Title => {
-                let picture = image::load_from_memory(&fs::read(source)?)?.to_rgb8();
+                let bytes = fs::read(source)?;
+                let picture = if ba_imaging::is_exr_bytes(&bytes) {
+                    ba_imaging::read_exr_rgba_from_bytes(&bytes, None)
+                        .and_then(|d| d.to_agx_rgb8())
+                        .map_err(anyhow::Error::msg)?
+                } else {
+                    image::load_from_memory(&bytes)?.to_rgb8()
+                };
                 evidence.thumbnail_pages = evidence::atlas(dir, 1, 1, |_| Ok(picture.clone()))?;
             }
             MediaKind::Video => evidence.video(dir, source)?,

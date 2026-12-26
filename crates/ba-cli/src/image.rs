@@ -5,10 +5,10 @@ use serde_json::Value;
 use std::{path::PathBuf, thread};
 
 const HELP: &str = "\
-ba image stats PATH|GLOB... [--box BOX] [--luma-above N] [--luma-below N] [--mask 'r>80,g<25,b<40']
-ba image diff (A B | --sequence 'frame_*.png') [--box BOX] [--threshold N]
+ba image stats PATH|GLOB... [--box BOX] [--layer NAME] [--luma-above N] [--luma-below N] [--mask 'r>80,g<25,b<40']
+ba image diff (A B | --sequence 'frame_*.png') [--box BOX] [--layer NAME] [--threshold N]
 BOX: x0,y0,x1,y1 inclusive, clamped pixels from top left; decimals or norm: use 0..1.
-JSON lines: RGB8 (EXR linear → clipped sRGB8), alpha ignored; rounded Rec.709 luma, nearest-rank percentiles.
+JSON lines: RGB8 (EXR linear → clipped sRGB8; default R/G/B, beauty, Combined), alpha ignored; Rec.709 luma, nearest-rank percentiles.
 0..255: strict luma bounds; changed if any RGB delta > N (default 0); identical is exact, infinite PSNR is null.
 ";
 
@@ -62,11 +62,17 @@ fn measure_command(command: &str, p: &Value) -> Result<Value, String> {
             .parse()?,
         _ => return Err("Invalid box".into()),
     };
+    let layer = match &p["layer"] {
+        Value::Null => None,
+        Value::String(s) if !s.is_empty() => Some(s.clone()),
+        _ => return Err("layer expects a non-empty string".into()),
+    };
     let options = StatsOptions {
         crop,
         luma_above: p["luma_above"].as_f64(),
         luma_below: p["luma_below"].as_f64(),
         mask: p["mask"].as_str().map(str::parse).transpose()?,
+        layer,
     };
     let threshold = p["threshold"]
         .as_u64()
@@ -116,7 +122,9 @@ fn measure_command(command: &str, p: &Value) -> Result<Value, String> {
     }
     let mut rows = Vec::new();
     if diff {
-        diff_rows(&files, crop, threshold, |row| rows.push(row))?;
+        diff_rows(&files, crop, threshold, options.layer.as_deref(), |row| {
+            rows.push(row)
+        })?;
     } else {
         stats_rows(&files, &options, |row| rows.push(row))?;
     }
@@ -159,6 +167,7 @@ fn execute(args: &[String], emit: impl FnMut(Value)) -> Result<(), String> {
             .ok_or_else(|| format!("expected a value for {flag}"))?;
         match (action, flag) {
             (_, "--box") => options.crop = value.parse()?,
+            (_, "--layer") => options.layer = Some(value.to_owned()),
             ("stats", "--luma-above" | "--luma-below") => {
                 let n = value
                     .parse::<f64>()
@@ -201,7 +210,7 @@ fn execute(args: &[String], emit: impl FnMut(Value)) -> Result<(), String> {
     if files.len() < 2 {
         return Err("--sequence needs at least two frames".into());
     }
-    diff_rows(&files, options.crop, threshold, emit)
+    diff_rows(&files, options.crop, threshold, options.layer.as_deref(), emit)
 }
 
 fn stats_rows(
@@ -222,6 +231,7 @@ fn diff_rows(
     files: &[PathBuf],
     crop: Crop,
     threshold: u8,
+    layer: Option<&str>,
     mut emit: impl FnMut(Value),
 ) -> Result<(), String> {
     // One ordered rendezvous per lane. A failed comparison drops
@@ -237,7 +247,7 @@ fn diff_rows(
             let paths = &files[i..];
             scope.spawn(move || {
                 for path in paths.iter().step_by(workers) {
-                    if tx.send(DiffFrame::load(path)).is_err() {
+                    if tx.send(DiffFrame::load_layer(path, layer)).is_err() {
                         break;
                     }
                 }
@@ -465,5 +475,70 @@ mod tests {
         ] {
             assert!(measure_command(command, &params).is_err(), "{params}");
         }
+    }
+
+    #[test]
+    fn exr_beauty_default_and_layer_flag_for_stats_and_diff() {
+        use ba_imaging::{ExrCodec, ExrDepth, ExrPass, ExrWindow, encode_exr_multilayer};
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, beauty_r: f32, normal_b: f32| -> String {
+            let passes = vec![
+                ExrPass {
+                    name: "normal",
+                    channels: vec![
+                        ("R", vec![0.0, 0.0]),
+                        ("G", vec![0.0, 0.0]),
+                        ("B", vec![normal_b, normal_b]),
+                    ],
+                },
+                ExrPass {
+                    name: "beauty",
+                    channels: vec![
+                        ("R", vec![beauty_r, 0.0]),
+                        ("G", vec![0.5, 0.0]),
+                        ("B", vec![0.0, 0.0]),
+                        ("A", vec![1.0, 1.0]),
+                    ],
+                },
+                ExrPass {
+                    name: "depth",
+                    channels: vec![("Z", vec![2.0, 4.0])],
+                },
+            ];
+            let bytes = encode_exr_multilayer(
+                &passes,
+                ExrDepth::Float,
+                ExrCodec::Zip,
+                ExrWindow::full(2, 1),
+            )
+            .unwrap();
+            let p = dir.path().join(name);
+            fs::write(&p, bytes).unwrap();
+            p.to_str().unwrap().to_owned()
+        };
+        let a = write("f1.exr", 2.0, 1.0);
+        let b = write("f2.exr", 0.0, 1.0);
+
+        let st = invoke(&["stats", &a]).unwrap();
+        assert_eq!(st[0]["r"]["max"], 255);
+        assert_eq!(st[0]["g"]["max"], 188);
+
+        let norm = invoke(&["stats", &a, "--layer", "normal"]).unwrap();
+        assert_eq!(norm[0]["r"]["max"], 0);
+        assert_eq!(norm[0]["b"]["min"], 255);
+
+        let d_beauty = invoke(&["diff", &a, &b]).unwrap();
+        assert_eq!(d_beauty[0]["identical"], false);
+        assert_eq!(d_beauty[0]["changed_pixels"], 1);
+
+        let d_norm = invoke(&["diff", &a, &b, "--layer=normal"]).unwrap();
+        assert_eq!(d_norm[0]["identical"], true);
+
+        let cmd_norm =
+            measure_command("image.stats", &json!({"path": a, "layer": "normal"})).unwrap();
+        assert_eq!(cmd_norm, norm[0]);
+
+        let err = invoke(&["stats", &a, "--layer", "bogus"]).unwrap_err();
+        assert!(err.contains("beauty") && err.contains("normal") && err.contains("depth"), "{err}");
     }
 }

@@ -406,9 +406,15 @@ pub fn decode_tga(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
 /// Width and height of an image file, read from its header (the format from its content, so
 /// any file name works).
 pub fn image_dimensions(path: &Path) -> Result<(u32, u32), String> {
-    image::ImageReader::open(path)
+    let reader = image::ImageReader::open(path)
         .and_then(|reader| reader.with_guessed_format())
-        .map_err(|e| format!("failed to read image {}: {e}", path.display()))?
+        .map_err(|e| format!("failed to read image {}: {e}", path.display()))?;
+    if reader.format() == Some(image::ImageFormat::OpenExr) {
+        let [w, h] = crate::exr_io::exr_dimensions_from_reader(reader.into_inner(), None)
+            .map_err(|e| format!("failed to read image {}: {e}", path.display()))?;
+        return Ok((w, h));
+    }
+    reader
         .into_dimensions()
         .map_err(|e| format!("failed to read image {}: {e}", path.display()))
 }

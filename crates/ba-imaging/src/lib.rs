@@ -46,10 +46,11 @@ pub use stats::{
     compute_image_stats_from_rgb8, tile_luma,
 };
 pub use exr_io::{
-    COLOR_INTEROP_ID_ATTR, EXR_MAGIC, ExrChannels, ExrCodec, ExrDepth, ExrOptions, ExrPass,
-    ExrWindow, LIN_REC709_SCENE, VerifiedExr, encode_exr_beauty, encode_exr_multilayer,
-    encode_exr_single,
-    rec709_chromaticities, verify_exr,
+    COLOR_INTEROP_ID_ATTR, DEFAULT_EXR_LAYERS, DecodedExrRgba, EXR_MAGIC, ExrChannels, ExrCodec,
+    ExrDepth, ExrOptions, ExrPass, ExrWindow, LIN_REC709_SCENE, VerifiedExr, encode_exr_beauty,
+    encode_exr_multilayer, encode_exr_single, exr_dimensions_from_bytes,
+    exr_dimensions_from_reader, is_exr_bytes, read_exr_rgba_from_bytes, read_exr_rgba_from_file,
+    read_exr_rgba_from_reader, rec709_chromaticities, verify_exr,
 };
 pub use thumbnail::{
     PngChannels, decode_rgba8, decode_tga, encode_png_from_linear16, encode_png_rgb8,

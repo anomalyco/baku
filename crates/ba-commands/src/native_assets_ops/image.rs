@@ -577,6 +577,11 @@ fn measure(ctx: &mut NativeContext<'_>, p: &Value, diff: bool) -> Result<Value, 
             .map_err(fail)?,
         _ => return Err(fail("Invalid box".into())),
     };
+    let layer = match &p["layer"] {
+        Value::Null => None,
+        Value::String(s) if !s.is_empty() => Some(s.clone()),
+        _ => return Err(fail("layer expects a non-empty string".into())),
+    };
     let options = StatsOptions {
         crop,
         luma_above: p["luma_above"].as_f64(),
@@ -586,6 +591,7 @@ fn measure(ctx: &mut NativeContext<'_>, p: &Value, diff: bool) -> Result<Value, 
             .map(str::parse)
             .transpose()
             .map_err(fail)?,
+        layer,
     };
     let threshold = p["threshold"].as_f64().unwrap_or_default() as u8;
     let batch = p.get("sequence").is_some() || p.get("paths").is_some();
@@ -632,7 +638,8 @@ fn measure(ctx: &mut NativeContext<'_>, p: &Value, diff: bool) -> Result<Value, 
     for (i, path) in paths.iter().enumerate() {
         let data = files.read(path).map_err(|e| fail(e.message))?;
         let mut row = if diff {
-            let frame = DiffFrame::from_bytes(path, &data).map_err(fail)?;
+            let frame = DiffFrame::from_bytes_layer(path, &data, options.layer.as_deref())
+                .map_err(fail)?;
             let Some(last) = previous.replace(frame) else {
                 continue;
             };

@@ -1,75 +1,58 @@
 //! Inputs for display-referred image measurements.
 
-use exr::prelude::{ReadChannels, ReadLayers, read};
-use image::{DynamicImage, ImageFormat, ImageReader, Rgb, RgbImage};
+use image::{DynamicImage, ImageFormat, ImageReader, RgbImage};
 use std::{path::Path, str::FromStr};
 
 /// Read stored RGB (ignore alpha); transfer linear EXR RGB to clipped sRGB8.
 pub fn load_rgb8(path: &Path) -> Result<RgbImage, String> {
-    decode(path).map(DynamicImage::into_rgb8)
+    load_rgb8_layer(path, None)
 }
 
-pub(super) fn decode(path: &Path) -> Result<DynamicImage, String> {
+/// Read stored RGB (ignore alpha) from an optional OpenEXR layer; transfer
+/// linear EXR RGB to clipped sRGB8.
+pub fn load_rgb8_layer(path: &Path, layer: Option<&str>) -> Result<RgbImage, String> {
+    decode(path, layer).map(DynamicImage::into_rgb8)
+}
+
+pub(super) fn decode(path: &Path, layer: Option<&str>) -> Result<DynamicImage, String> {
     let error = |e: std::io::Error| format!("{}: {e}", path.display());
     let reader = ImageReader::open(path)
         .and_then(|r| r.with_guessed_format())
         .map_err(error)?;
-    decode_reader(path, reader)
+    decode_reader(path, reader, layer)
 }
 
-pub(super) fn decode_bytes(path: &Path, bytes: &[u8]) -> Result<DynamicImage, String> {
+pub(super) fn decode_bytes(
+    path: &Path,
+    bytes: &[u8],
+    layer: Option<&str>,
+) -> Result<DynamicImage, String> {
     let reader = ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|e| e.to_string())?;
-    decode_reader(path, reader)
+    decode_reader(path, reader, layer)
 }
 
 fn decode_reader<R: std::io::BufRead + std::io::Seek>(
     path: &Path,
     reader: ImageReader<R>,
+    layer: Option<&str>,
 ) -> Result<DynamicImage, String> {
     if reader.format() != Some(ImageFormat::OpenExr) {
+        if let Some(name) = layer {
+            return Err(format!(
+                "{}: --layer '{name}' is only supported for OpenEXR images",
+                path.display()
+            ));
+        }
         return reader
             .decode()
             .map_err(|e| format!("{}: {e}", path.display()));
     }
 
-    fn srgb(linear: f32) -> u8 {
-        let v = linear.clamp(0., 1.);
-        let encoded = if v <= 0.0031308 {
-            12.92 * v
-        } else {
-            1.055 * v.powf(1.0 / 2.4) - 0.055
-        };
-        (encoded * 255.).round() as u8
-    }
-
-    let image = read()
-        .no_deep_data()
-        .largest_resolution_level()
-        .rgba_channels(
-            |size, _| {
-                // Bound the output allocation like ImageReader, even for an invalid header.
-                let n = size.width().checked_mul(size.height())?;
-                (n <= 512 * 1024 * 1024 / 3)
-                    .then(|| RgbImage::new(size.width() as u32, size.height() as u32))
-            },
-            |out, pos, (r, g, b, _): (f32, f32, f32, f32)| {
-                if let Some(img) = out {
-                    img.put_pixel(pos.x() as u32, pos.y() as u32, Rgb([r, g, b].map(srgb)));
-                }
-            },
-        )
-        .first_valid_layer()
-        .all_attributes()
-        .from_buffered(reader.into_inner())
+    let decoded = crate::exr_io::read_exr_rgba_from_reader(reader.into_inner(), layer)
         .map_err(|e| format!("{}: {e}", path.display()))?;
-    image
-        .layer_data
-        .channel_data
-        .pixels
-        .map(DynamicImage::ImageRgb8)
-        .ok_or_else(|| format!("{}: EXR too large", path.display()))
+    Ok(DynamicImage::ImageRgb8(decoded.to_srgb8_rgb()))
 }
 
 /// Top-left origin, inclusive endpoints. Integers are pixels; `norm:` or

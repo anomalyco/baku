@@ -611,6 +611,19 @@ enum Cell<'a> {
 // Check a still's header against the cut before allocating its raster.
 fn decode_still(data: &[u8], size: [u32; 2]) -> Result<image::DynamicImage> {
     let mut reader = image::ImageReader::new(std::io::Cursor::new(data)).with_guessed_format()?;
+    if reader.format() == Some(image::ImageFormat::OpenExr) {
+        let [w, h] = ba_imaging::exr_dimensions_from_bytes(data, None)
+            .map_err(anyhow::Error::msg)?;
+        ensure!(
+            w <= size[0] && h <= size[1],
+            "EXR raster {w}x{h} exceeds limit {}x{}",
+            size[0],
+            size[1]
+        );
+        let decoded = ba_imaging::read_exr_rgba_from_bytes(data, None)
+            .map_err(anyhow::Error::msg)?;
+        return decoded.into_dynamic_image().map_err(anyhow::Error::msg);
+    }
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(size[0]);
     limits.max_image_height = Some(size[1]);
@@ -705,11 +718,18 @@ impl Cell<'_> {
 pub(crate) fn raster_size(data: &[u8]) -> Result<[u32; 2]> {
     let reader = image::ImageReader::new(std::io::Cursor::new(data)).with_guessed_format()?;
     use image::ImageFormat::{Jpeg, OpenExr, Png, WebP};
+    let format = reader.format();
     ensure!(
-        matches!(reader.format(), Some(Png | Jpeg | WebP | OpenExr)),
+        matches!(format, Some(Png | Jpeg | WebP | OpenExr)),
         "expected PNG, JPEG, WebP or EXR"
     );
-    let (w, h) = reader.into_dimensions()?;
+    let (w, h) = if format == Some(OpenExr) {
+        let [w, h] = ba_imaging::exr_dimensions_from_bytes(data, None)
+            .map_err(anyhow::Error::msg)?;
+        (w, h)
+    } else {
+        reader.into_dimensions()?
+    };
     ensure!(
         (1..=16384).contains(&w)
             && (1..=16384).contains(&h)
@@ -849,6 +869,70 @@ mod tests {
         let pixels = decode_raster(bytes.get_ref(), [3, 1])?;
         assert_eq!(pixels, [[4., 0., 0., 0.5], [2., 0., 0., 0.25], [0.; 4]]);
         assert!(decode_raster(bytes.get_ref(), [16384, 16384]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn beauty_and_multilayer_exr_match_flat_exr_raster_decoding() -> Result<()> {
+        use exr::prelude::{
+            AnyChannel, AnyChannels, Compression, Encoding, FlatSamples, Image, Layer,
+            LayerAttributes, SmallVec, WritableImage,
+        };
+        let encode = |channels: &[(&str, Vec<f32>)]| -> Vec<u8> {
+            let mut list: SmallVec<[AnyChannel<FlatSamples>; 4]> = SmallVec::new();
+            for (name, vals) in channels {
+                list.push(AnyChannel::new(*name, FlatSamples::F32(vals.clone())));
+            }
+            let encoding = Encoding {
+                compression: Compression::ZIP16,
+                ..Encoding::FAST_LOSSLESS
+            };
+            let layer = Layer::new(
+                (2, 1),
+                LayerAttributes::default(),
+                encoding,
+                AnyChannels::sort(list),
+            );
+            let mut buf = std::io::Cursor::new(Vec::new());
+            Image::from_layer(layer).write().to_buffered(&mut buf).unwrap();
+            buf.into_inner()
+        };
+
+        let flat = encode(&[
+            ("R", vec![4., 0.]),
+            ("G", vec![0., 2.]),
+            ("B", vec![0., 0.]),
+            ("A", vec![0.5, 0.]),
+        ]);
+        let beauty = encode(&[
+            ("beauty.R", vec![4., 0.]),
+            ("beauty.G", vec![0., 2.]),
+            ("beauty.B", vec![0., 0.]),
+            ("beauty.A", vec![0.5, 0.]),
+            ("normal.R", vec![0., 1.]),
+            ("normal.G", vec![0., 0.]),
+            ("normal.B", vec![1., 0.]),
+            ("depth", vec![3., 5.]),
+        ]);
+        assert_eq!(raster_size(&beauty)?, [2, 1]);
+        assert_eq!(decode_raster(&beauty, [3, 1])?, decode_raster(&flat, [3, 1])?);
+        assert!(decode_still(&beauty, [1, 1]).is_err());
+
+        // Depth-only EXR returns a clear error listing available channels.
+        let depth_only = encode(&[("depth", vec![3., 5.])]);
+        let err = raster_size(&depth_only).unwrap_err().to_string();
+        assert!(err.contains("depth"), "err={err}");
+
+        // Sequence loader AgX parity between flat and beauty EXR.
+        let dir = tempfile::tempdir()?;
+        let flat_path = dir.path().join("flat.exr");
+        let beauty_path = dir.path().join("beauty.exr");
+        std::fs::write(&flat_path, &flat)?;
+        std::fs::write(&beauty_path, &beauty)?;
+        let flat_rgb = crate::codec::sequence::load_frame_rgb8(&flat_path)?;
+        let beauty_rgb = crate::codec::sequence::load_frame_rgb8(&beauty_path)?;
+        assert_eq!(beauty_rgb, flat_rgb);
+        assert!(beauty_rgb.get_pixel(0, 0)[0] > 100);
         Ok(())
     }
 }

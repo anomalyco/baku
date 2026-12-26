@@ -378,7 +378,15 @@ fn luma(p: &image::Rgba<u8>) -> f64 {
         / (255. * 255.)
 }
 fn load(path: String) -> Result<RgbaImage> {
-    Ok(image::open(path).map_err(engine)?.into_rgba8())
+    let reader = image::ImageReader::open(&path)
+        .and_then(|r| r.with_guessed_format())
+        .map_err(engine)?;
+    if reader.format() == Some(image::ImageFormat::OpenExr) {
+        let decoded = ba_imaging::read_exr_rgba_from_reader(reader.into_inner(), None)
+            .map_err(|e| engine(format!("{path}: {e}")))?;
+        return Ok(decoded.to_srgb8_rgba());
+    }
+    Ok(reader.decode().map_err(engine)?.into_rgba8())
 }
 /// # Safety
 /// path is a UTF-8 C string; out points to one BaImageStats.

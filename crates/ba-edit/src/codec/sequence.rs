@@ -133,33 +133,22 @@ pub fn mix_audio_tracks(tracks: &[AudioTrack], total_samples: usize) -> Result<V
 /// Load one rendered frame (PNG, EXR, JPEG, ...) as display-referred sRGB RGB8.
 /// Linear EXR frames pass through Baku's AgX display transform so highlights roll off cleanly.
 pub fn load_frame_rgb8(path: &Path) -> Result<RgbImage> {
-    let is_exr = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("exr"));
+    let reader = image::ImageReader::open(path)
+        .and_then(|r| r.with_guessed_format())
+        .with_context(|| format!("open frame {}", path.display()))?;
+    let is_exr = reader.format() == Some(image::ImageFormat::OpenExr)
+        || path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("exr"));
     if is_exr {
-        let dyn_img = image::open(path)
+        let decoded = ba_imaging::read_exr_rgba_from_reader(reader.into_inner(), None)
+            .map_err(anyhow::Error::msg)
             .with_context(|| format!("open EXR frame {}", path.display()))?;
-        let rgb32 = dyn_img.into_rgb32f();
-        let (w, h) = rgb32.dimensions();
-        ensure!(w > 0 && h > 0, "empty EXR frame {}", path.display());
-        let view = ba_imaging::view::DisplayView::new("AgX", "", 0.0, 1.0)
-            .map_err(|e| anyhow::anyhow!("AgX display view: {e}"))?;
-        let mut out = vec![0u8; (w as usize) * (h as usize) * 3];
-        for (dst, src) in out
-            .as_chunks_mut::<3>()
-            .0
-            .iter_mut()
-            .zip(rgb32.as_raw().as_chunks::<3>().0.iter())
-        {
-            let mapped = view.apply([src[0], src[1], src[2]]);
-            for c in 0..3 {
-                dst[c] = (mapped[c].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-            }
-        }
-        return RgbImage::from_raw(w, h, out).context("EXR display buffer size mismatch");
+        return decoded.to_agx_rgb8().map_err(anyhow::Error::msg);
     }
-    let img = image::open(path)
+    let img = reader
+        .decode()
         .with_context(|| format!("open frame {}", path.display()))?
         .to_rgb8();
     ensure!(

@@ -47,7 +47,8 @@ pub fn specs() -> Vec<CommandSpec> {
 fn measurement(diff: bool) -> CommandSpec {
     let path = json!({"type":"string","minLength":1,"description":"Image file path."});
     let mut props = json!({
-        "box":{"description":"Inclusive top-left x0,y0,x1,y1 pixels; use norm:0,0,1,1 for normalized coordinates.","anyOf":[{"type":"string"},{"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4}]}
+        "box":{"description":"Inclusive top-left x0,y0,x1,y1 pixels; use norm:0,0,1,1 for normalized coordinates.","anyOf":[{"type":"string"},{"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4}]},
+        "layer":{"type":"string","minLength":1,"description":"OpenEXR layer name or channel prefix (e.g. beauty, normal). Defaults to flat R/G/B, then beauty, Combined, ViewLayer.Combined."}
     });
     let (name, summary, example, choices) = if diff {
         props["a"] = path.clone();

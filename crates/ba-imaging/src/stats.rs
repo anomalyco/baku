@@ -38,10 +38,24 @@ fn round4(value: f64) -> f32 {
 /// Compute luminance statistics for an image file (PNG/JPEG supported by the
 /// workspace's image features).
 pub fn compute_image_stats(path: &Path) -> Result<ImageStats, String> {
-    let img = image::ImageReader::open(path)
+    let reader = image::ImageReader::open(path)
         .map_err(|e| format!("failed to open image {}: {e}", path.display()))?
         .with_guessed_format()
-        .map_err(|e| format!("failed to open image {}: {e}", path.display()))?
+        .map_err(|e| format!("failed to open image {}: {e}", path.display()))?;
+    if reader.format() == Some(image::ImageFormat::OpenExr) {
+        let decoded = crate::exr_io::read_exr_rgba_from_reader(reader.into_inner(), None)
+            .map_err(|e| format!("failed to open image {}: {e}", path.display()))?;
+        if decoded.has_alpha {
+            let rgba = decoded.to_srgb8_rgba();
+            return Ok(compute_image_stats_from_rgba8(
+                rgba.width(),
+                rgba.height(),
+                rgba.as_raw(),
+            ));
+        }
+        return Ok(compute_image_stats_from_rgb8(&decoded.to_srgb8_rgb()));
+    }
+    let img = reader
         .decode()
         .map_err(|e| format!("failed to open image {}: {e}", path.display()))?;
     // Decide before converting: to_rgb8() would composite the alpha away (transparent
@@ -257,7 +271,7 @@ pub fn compute_image_stats_from_rgba8(width: u32, height: u32, rgba: &[u8]) -> I
 }
 
 mod input;
-pub use input::{Crop, Mask, load_rgb8};
+pub use input::{Crop, Mask, load_rgb8, load_rgb8_layer};
 
 /// Display-referred RGB8 statistics. Unlike render blank detection these
 /// measure stored color, ignoring alpha. Luma is Rec.709 rounded to a byte.
@@ -267,6 +281,8 @@ pub struct StatsOptions {
     pub luma_above: Option<f64>,
     pub luma_below: Option<f64>,
     pub mask: Option<Mask>,
+    /// Optional OpenEXR layer name or dotted channel prefix (e.g. `beauty`, `normal`).
+    pub layer: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Serialize)]
@@ -446,11 +462,19 @@ pub fn stats_file_serial(path: &Path, options: &StatsOptions) -> Result<Stats, S
 }
 
 fn measure_file(path: &Path, options: &StatsOptions, parallel: bool) -> Result<Stats, String> {
-    measure_image(input::decode(path)?, options, parallel)
+    measure_image(
+        input::decode(path, options.layer.as_deref())?,
+        options,
+        parallel,
+    )
 }
 
 pub fn stats_bytes(path: &Path, bytes: &[u8], options: &StatsOptions) -> Result<Stats, String> {
-    measure_image(input::decode_bytes(path, bytes)?, options, true)
+    measure_image(
+        input::decode_bytes(path, bytes, options.layer.as_deref())?,
+        options,
+        true,
+    )
 }
 
 fn measure_image(
@@ -580,11 +604,23 @@ pub struct DiffFrame(image::DynamicImage);
 
 impl DiffFrame {
     pub fn load(path: &Path) -> Result<Self, String> {
-        Ok(Self::decoded(input::decode(path)?))
+        Self::load_layer(path, None)
+    }
+
+    pub fn load_layer(path: &Path, layer: Option<&str>) -> Result<Self, String> {
+        Ok(Self::decoded(input::decode(path, layer)?))
     }
 
     pub fn from_bytes(path: &Path, bytes: &[u8]) -> Result<Self, String> {
-        Ok(Self::decoded(input::decode_bytes(path, bytes)?))
+        Self::from_bytes_layer(path, bytes, None)
+    }
+
+    pub fn from_bytes_layer(
+        path: &Path,
+        bytes: &[u8],
+        layer: Option<&str>,
+    ) -> Result<Self, String> {
+        Ok(Self::decoded(input::decode_bytes(path, bytes, layer)?))
     }
 
     fn decoded(image: image::DynamicImage) -> Self {
@@ -788,6 +824,7 @@ mod review_tests {
                 luma_above: Some(200.),
                 luma_below: Some(0.5),
                 mask: Some("r>80,g<25,b<40".parse().unwrap()),
+                layer: None,
             },
         )
         .unwrap();
@@ -891,6 +928,82 @@ mod review_tests {
         assert_eq!(img.as_raw(), &[0, 188, 255, 10, 0, 255]);
         assert_eq!(stats(&img, &StatsOptions::default()).unwrap().g.mean, 94.);
         assert!(diff(&img, &img, Crop::default(), 0).unwrap().identical);
+    }
+
+    #[test]
+    fn exr_beauty_and_named_layer_stats_and_diff() {
+        use exr::prelude::{
+            AnyChannel, AnyChannels, Compression, Encoding, FlatSamples, Image, Layer,
+            LayerAttributes, SmallVec, WritableImage,
+        };
+        let write_multi = |path: &Path, beauty_r: f32, normal_b: f32| {
+            let mut list: SmallVec<[AnyChannel<FlatSamples>; 4]> = SmallVec::new();
+            for (name, vals) in [
+                ("beauty.R", vec![beauty_r, 0.0]),
+                ("beauty.G", vec![0.5, 0.0]),
+                ("beauty.B", vec![0.0, 0.0]),
+                ("beauty.A", vec![1.0, 1.0]),
+                ("normal.R", vec![0.0, 0.0]),
+                ("normal.G", vec![0.0, 0.0]),
+                ("normal.B", vec![normal_b, normal_b]),
+                ("depth", vec![3.0, 4.0]),
+            ] {
+                list.push(AnyChannel::new(name, FlatSamples::F32(vals)));
+            }
+            let encoding = Encoding {
+                compression: Compression::ZIP16,
+                ..Encoding::FAST_LOSSLESS
+            };
+            let layer = Layer::new((2, 1), LayerAttributes::default(), encoding, AnyChannels::sort(list));
+            Image::from_layer(layer).write().to_file(path).unwrap();
+        };
+
+        let pid = std::process::id();
+        let a = std::env::temp_dir().join(format!("ba-imaging-beauty-a-{pid}.exr"));
+        let b = std::env::temp_dir().join(format!("ba-imaging-beauty-b-{pid}.exr"));
+        write_multi(&a, 1.5, 1.0);
+        write_multi(&b, 0.0, 1.0);
+
+        let st = stats_file(&a, &StatsOptions::default()).unwrap();
+        assert_eq!(st.r.max, 255);
+        assert_eq!(st.g.max, 188);
+        assert_eq!(st.b.max, 0);
+
+        let summary = compute_image_stats(&a).unwrap();
+        assert!(!summary.is_blank);
+        assert!(summary.mean_luma > 0.1);
+
+        let normal_st = stats_file(
+            &a,
+            &StatsOptions {
+                layer: Some("normal".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!((normal_st.r.max, normal_st.g.max, normal_st.b.min), (0, 0, 255));
+
+        let err = stats_file(
+            &a,
+            &StatsOptions {
+                layer: Some("bogus".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("beauty") && err.contains("normal") && err.contains("depth"), "{err}");
+
+        let fa = DiffFrame::load(&a).unwrap();
+        let fb = DiffFrame::load(&b).unwrap();
+        let d = fa.compare(&fb, Crop::default(), 0).unwrap();
+        assert!(!d.identical && d.changed_pixels == 1);
+
+        let na = DiffFrame::load_layer(&a, Some("normal")).unwrap();
+        let nb = DiffFrame::load_layer(&b, Some("normal")).unwrap();
+        assert!(na.compare(&nb, Crop::default(), 0).unwrap().identical);
+
+        let _ = std::fs::remove_file(&a);
+        let _ = std::fs::remove_file(&b);
     }
 }
 

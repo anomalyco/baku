@@ -904,6 +904,7 @@ fn p_img_stats() {
                 luma_above: Some(t as f64),
                 luma_below: Some(t as f64),
                 mask: Some(format!("r>{r},g<{g},b<{b}").parse().unwrap()),
+                layer: None,
             },
         )
         .unwrap();

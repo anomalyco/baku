@@ -296,7 +296,22 @@ pub fn compose_contact_sheet_with(
     let mut frames: Vec<RgbImage> = Vec::with_capacity(tiles.len());
     let mut alphas = Vec::with_capacity(tiles.len());
     for tile in tiles {
-        let img = image::open(&tile.path)
+        let reader = image::ImageReader::open(&tile.path)
+            .and_then(|r| r.with_guessed_format())
+            .map_err(|e| format!("failed to open tile {}: {e}", tile.path.display()))?;
+        if reader.format() == Some(image::ImageFormat::OpenExr) {
+            let decoded = crate::exr_io::read_exr_rgba_from_reader(reader.into_inner(), None)
+                .map_err(|e| format!("failed to open tile {}: {e}", tile.path.display()))?;
+            let rgb = decoded
+                .to_agx_rgb8()
+                .map_err(|e| format!("failed to open tile {}: {e}", tile.path.display()))?;
+            count_work(1, usize::from(options.alpha));
+            alphas.push(options.alpha.then(|| alpha_plane(&decoded.to_srgb8_rgba())));
+            frames.push(rgb);
+            continue;
+        }
+        let img = reader
+            .decode()
             .map_err(|e| format!("failed to open tile {}: {e}", tile.path.display()))?;
         if img.width() == 0 || img.height() == 0 {
             return Err(format!("tile {} has an empty size", tile.path.display()));
