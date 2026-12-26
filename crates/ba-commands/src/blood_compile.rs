@@ -71,10 +71,89 @@ const SCRIPT_PACKAGE_MANIFEST: &str = "Package {\n\
 }\n";
 
 pub const EXPECTED_BLOOD_VERSION: &str = "0.0.23";
+pub const BLOOD_COMPILE_CACHE_SUBDIR: &str = "blood-compile-cache";
+
+/// Create (if needed) and return a mode-`0700` compiler cache directory under
+/// `<runtime_root>/blood-compile-cache` when the caller did not explicitly set
+/// `BLOOD_CACHE_DIR`. Prevents `blood` from printing `ignoring cache directory
+/// ".../.cache/blood" (writable by group or others)` on every compile.
+pub fn ensure_private_blood_cache_dir(runtime_root: &Path) -> Option<PathBuf> {
+    if std::env::var_os("BLOOD_CACHE_DIR").is_some_and(|v| !v.is_empty()) {
+        return None;
+    }
+    let dir = runtime_root.join(BLOOD_COMPILE_CACHE_SUBDIR);
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(&dir).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+    }
+    Some(dir)
+}
+
+/// Produce a concise, actionable `fix_hint` for a Blood 0.0.23 compile diagnostic.
+pub fn compile_error_fix_hint(diagnostics: &str) -> String {
+    let lower = diagnostics.to_ascii_lowercase();
+    if lower.contains("let mut")
+        || (lower.contains("unexpected") && lower.contains("mut"))
+        || (lower.contains("expected pattern") && lower.contains("mut"))
+    {
+        return "Blood has no `let mut`; `let` bindings are mutable by default (write `let x = ...`, and use `mut` only on `mut` parameters and call-site arguments). See `ba guide blood` or the `blood` skill.".to_string();
+    }
+    if lower.contains("cannot find module")
+        || lower.contains("unknown module")
+        || lower.contains("unresolved import")
+        || lower.contains("no module named")
+        || lower.contains("unknown package")
+    {
+        return "Sibling `.blood` files in the same directory share the package namespace automatically (no `mod foo;` or `use ./foo`); keep `use baku;` at the top and call sibling functions directly. See `ba guide blood` or the `blood` skill.".to_string();
+    }
+    if lower.contains("arity")
+        || lower.contains("too many arguments")
+        || lower.contains("too few arguments")
+        || (lower.contains("expected ") && lower.contains(" argument"))
+        || (lower.contains("takes ") && lower.contains(" argument"))
+    {
+        return "Argument count mismatch: check the exact function/method signature in `bindings/blood/*.blood`, `ba guide blood`, or the `blood` skill.".to_string();
+    }
+    if lower.contains("unbound")
+        || lower.contains("unknown name")
+        || lower.contains("unknown identifier")
+        || lower.contains("cannot find")
+        || lower.contains("not found in")
+        || lower.contains("no method")
+        || lower.contains("no field")
+        || lower.contains("undefined")
+    {
+        return "Unbound name, method, or field: verify spelling, the `baku.` prefix, and exact signatures in `bindings/blood/*.blood`, `ba guide blood`, or the `blood` skill.".to_string();
+    }
+    if lower.contains("unhandled")
+        || lower.contains("missing effect")
+        || lower.contains("needs {")
+        || lower.contains("fails {")
+    {
+        return "Missing effect or error propagation: declare `pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError }` and append `?` to fallible calls. See `ba guide blood` or the `blood` skill.".to_string();
+    }
+    if lower.contains("type mismatch")
+        || lower.contains("mismatched types")
+        || (lower.contains("expected ") && lower.contains("found "))
+    {
+        return "Type mismatch: Blood requires explicit numeric suffixes (`0u32`, `1.0`) and conversions (`.to_f32()`, `.to_u32()`) with no implicit int/float coercion. See `ba guide blood` or the `blood` skill.".to_string();
+    }
+    "Fix the Blood compile error at the reported line and column; run `ba guide blood` or consult the `blood` skill for Blood 0.0.23 syntax and SDK signatures.".to_string()
+}
 
 #[derive(Debug)]
 pub struct BloodCompileError {
     pub diagnostics: String,
+    pub fix_hint: String,
 }
 
 impl std::fmt::Display for BloodCompileError {
@@ -964,13 +1043,17 @@ fn compile_or_cached_with_bin_and_modules(
     let tmp_so = tmp_build_dir.path().join(format!("plugin.{ext}"));
     let tmp_hdr = tmp_build_dir.path().join("plugin.h");
 
-    let output = Command::new(blood_bin)
-        .current_dir(&ws_dir)
+    let mut cmd = Command::new(blood_bin);
+    cmd.current_dir(&ws_dir)
         .args(["--no-color", "build", "ba_script", "--dev", "--emit", "cdylib"])
         .arg("--emit-header")
         .arg(&tmp_hdr)
         .arg("-o")
-        .arg(&tmp_so)
+        .arg(&tmp_so);
+    if let Some(compile_cache) = ensure_private_blood_cache_dir(runtime_root) {
+        cmd.env("BLOOD_CACHE_DIR", compile_cache);
+    }
+    let output = cmd
         .output()
         .with_context(|| format!("spawning '{}'", blood_bin.display()))?;
 
@@ -991,8 +1074,10 @@ fn compile_or_cached_with_bin_and_modules(
             combined = format!("blood build exited with {}", output.status);
         }
         let cleaned = clean_diagnostics(&combined, &ws_dir, display_name);
+        let fix_hint = compile_error_fix_hint(&cleaned);
         return Err(BloodCompileError {
             diagnostics: cleaned,
+            fix_hint,
         }
         .into());
     }
@@ -1023,6 +1108,32 @@ fn compile_or_cached_with_bin_and_modules(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compile_error_fix_hints_are_actionable_and_nonempty() {
+        assert!(compile_error_fix_hint("syntax error: let mut x = 1").contains("no `let mut`"));
+        assert!(compile_error_fix_hint("unknown module foo").contains("Sibling"));
+        assert!(compile_error_fix_hint("expected 3 arguments, found 2").contains("Argument count"));
+        assert!(compile_error_fix_hint("rejected unbound_name: foo is not bound").contains("Unbound"));
+        assert!(compile_error_fix_hint("unhandled effect baku.Baku").contains("needs {"));
+        assert!(compile_error_fix_hint("type mismatch: expected f32, found i32").contains("Type mismatch"));
+        let fallback = compile_error_fix_hint("some obscure error");
+        assert!(fallback.contains("ba guide blood") && fallback.contains("blood"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_blood_cache_dir_is_mode_0700() {
+        use std::os::unix::fs::PermissionsExt;
+        if std::env::var_os("BLOOD_CACHE_DIR").is_some_and(|v| !v.is_empty()) {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = ensure_private_blood_cache_dir(tmp.path()).expect("cache dir");
+        assert_eq!(dir, tmp.path().join(BLOOD_COMPILE_CACHE_SUBDIR));
+        let mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "expected 0700, got {mode:o}");
+    }
 
     #[test]
     fn delta_script_with_new_direct_scene_apis_keeps_line_numbers() {

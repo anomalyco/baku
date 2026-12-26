@@ -280,6 +280,9 @@ pub struct Project {
     pub(crate) gpu: bool,
     pub(crate) root: PathBuf,
     pub(crate) root_handle: Arc<File>,
+    /// Optional secondary root (e.g. the caller's cwd during `ba edit conform`)
+    /// consulted only when a relative media path is absent from `root`.
+    pub(crate) media_root: Option<(PathBuf, Arc<File>)>,
     pub(crate) read_limit: u64,
     pub(crate) state: PathBuf,
     pub(crate) store: ba_frames::Store,
@@ -308,6 +311,7 @@ impl Project {
             .unwrap_or_else(|| ba_frames::Store::new(state.join("source")));
         let project = Self {
             root_handle: Arc::new(scoped::open_root(&root)?),
+            media_root: None,
             read_limit: u64::MAX,
             root,
             state,
@@ -340,6 +344,20 @@ impl Project {
     pub fn with_store(mut self, store: ba_frames::Store) -> Self {
         self.store = store;
         self
+    }
+
+    /// Attach an optional secondary directory (such as the caller's cwd during
+    /// `ba edit conform`) for resolving relative media paths when they do not
+    /// exist inside the project directory. Traversal outside this directory is
+    /// rejected with the same strict rules as the project root.
+    pub fn with_media_root(mut self, dir: impl AsRef<Path>) -> Result<Self> {
+        let canon = dir.as_ref().canonicalize()?;
+        ensure!(canon.is_dir(), "expected media root directory");
+        if canon != self.root {
+            let handle = Arc::new(scoped::open_root(&canon)?);
+            self.media_root = Some((canon, handle));
+        }
+        Ok(self)
     }
     pub fn directory(&self) -> &Path {
         &self.root
@@ -399,13 +417,42 @@ impl Project {
                     .all(|c| matches!(c, Component::Normal(_))),
             "expected project-relative media path"
         );
-        let file = self
-            .root
-            .join(hint)
-            .canonicalize()
-            .with_context(|| format!("missing media {hint}"))?;
-        ensure!(file.starts_with(&self.root), "media outside project");
-        Ok(file)
+        let primary = self.root.join(hint);
+        match primary.canonicalize() {
+            Ok(file) => {
+                ensure!(file.starts_with(&self.root), "media outside project");
+                Ok(file)
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if let Some((mr, _)) = &self.media_root {
+                    let fallback = mr.join(hint);
+                    match fallback.canonicalize() {
+                        Ok(file) => {
+                            ensure!(
+                                file.starts_with(mr),
+                                "media outside working directory: {}",
+                                fallback.display()
+                            );
+                            Ok(file)
+                        }
+                        Err(fb_err) => Err(fb_err).with_context(|| {
+                            format!(
+                                "missing media {hint} (searched '{}' and '{}')",
+                                primary.display(),
+                                fallback.display()
+                            )
+                        }),
+                    }
+                } else {
+                    Err(err).with_context(|| {
+                        format!("missing media {hint} (searched '{}')", primary.display())
+                    })
+                }
+            }
+            Err(err) => Err(err).with_context(|| {
+                format!("missing media {hint} (searched '{}')", primary.display())
+            }),
+        }
     }
 
     fn document(&self) -> PathBuf {

@@ -71,8 +71,12 @@ pub enum Start {
     Auto,
     /// `--no-start`: only a session that is already live.
     Disabled,
-    /// `job.*` and `session.shutdown` never start a session; a missing one is NOT_FOUND.
+    /// `job.*`, `session.list`, and `session.shutdown` never start a session; a missing one is NOT_FOUND.
     AttachOnly(AttachReason),
+    /// Read-only session inspection (`session.info` / `session.status`): never spawns a
+    /// brand-new or cleanly stopped session, but may still recover a previously started
+    /// session whose daemon crashed (leaving a record on disk) or dropped a request.
+    AttachOrRecover(AttachReason),
 }
 
 /// Why a command may not start a session.
@@ -80,6 +84,7 @@ pub enum Start {
 pub enum AttachReason {
     Jobs,
     Shutdown,
+    Info,
 }
 
 /// Whether `command` acts on a session's jobs (they never start one).
@@ -88,13 +93,23 @@ fn is_job(command: &str) -> bool {
 }
 
 impl Start {
-    /// `--session` selection: job.* and shutdown are attach-only, `--no-start` never spawns,
+    /// `--session` selection: job.*, session.list and shutdown are attach-only;
+    /// session.info / session.status never create a new session (recovering only an
+    /// existing crashed session unless `--no-start` is set); `--no-start` never spawns;
     /// and every other command keeps the CLI's first-use start.
     pub fn for_command(command: &str, no_start: bool) -> Self {
         if command == "session.shutdown" {
             Self::AttachOnly(AttachReason::Shutdown)
         } else if is_job(command) {
             Self::AttachOnly(AttachReason::Jobs)
+        } else if command == "session.list" {
+            Self::AttachOnly(AttachReason::Info)
+        } else if matches!(command, "session.info" | "session.status") {
+            if no_start {
+                Self::AttachOnly(AttachReason::Info)
+            } else {
+                Self::AttachOrRecover(AttachReason::Info)
+            }
         } else if no_start {
             Self::Disabled
         } else {
@@ -106,9 +121,13 @@ impl Start {
         matches!(self, Self::Auto)
     }
 
+    pub fn can_recover(self) -> bool {
+        matches!(self, Self::Auto | Self::AttachOrRecover(_))
+    }
+
     pub fn attach_reason(self) -> Option<AttachReason> {
         match self {
-            Self::AttachOnly(reason) => Some(reason),
+            Self::AttachOnly(reason) | Self::AttachOrRecover(reason) => Some(reason),
             _ => None,
         }
     }
@@ -383,6 +402,13 @@ pub fn ensure_session(paths: &Paths, name: &str, start: Start) -> Result<Session
         ))
         .with_details(json!({"session": name}))),
         Start::AttachOnly(reason) => Err(attach_error(name, reason)),
+        Start::AttachOrRecover(reason) => {
+            if mgr.read_record(name).is_some() {
+                ensure_session_slow(paths, name)
+            } else {
+                Err(attach_error(name, reason))
+            }
+        }
     }
 }
 
@@ -641,6 +667,13 @@ pub fn attach_error(name: &str, reason: AttachReason) -> CliError {
         ))
         .with_hint("Run ba session.list; a job's result lives with the session that ran it.")
         .with_details(json!({"session": name})),
+        AttachReason::Info => CliError::not_found(format!(
+            "session '{name}' is not running"
+        ))
+        .with_hint(format!(
+            "Read-only session queries never start a daemon. Run 'ba session.list' for active sessions, or start '{name}' with 'ba --session {name} daemon start'."
+        ))
+        .with_details(json!({"session": name, "running": false})),
     };
     error.with_retryable(false)
 }
@@ -809,5 +842,22 @@ mod tests {
             Start::for_command("session.shutdown", true).attach_reason(),
             Some(AttachReason::Shutdown)
         );
+        assert_eq!(
+            Start::for_command("session.list", false),
+            Start::AttachOnly(AttachReason::Info)
+        );
+        assert!(!Start::for_command("session.list", false).can_start());
+        assert!(!Start::for_command("session.list", false).can_recover());
+        assert_eq!(
+            Start::for_command("session.info", false),
+            Start::AttachOrRecover(AttachReason::Info)
+        );
+        assert!(!Start::for_command("session.info", false).can_start());
+        assert!(Start::for_command("session.info", false).can_recover());
+        assert_eq!(
+            Start::for_command("session.info", true),
+            Start::AttachOnly(AttachReason::Info)
+        );
+        assert!(!Start::for_command("session.info", true).can_recover());
     }
 }

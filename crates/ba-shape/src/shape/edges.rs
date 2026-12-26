@@ -126,12 +126,17 @@ pub fn apply(g: &Geometry, mask: &str, width: f32, segs: usize) -> Result<Geomet
     let mut out = Geometry::default();
     let mut ids = vec![0; corners.len()];
     let mut centers = vec![DVec3::ZERO; points.len()];
+    let mut base_and_dir = Vec::with_capacity(planes.len());
     for (i, fan) in planes {
         let v = vertex(i);
-        centers[v] = points[v] - offset(all[v]) * w;
-        let p = centers[v] + offset(fan) * w;
+        let all_off = offset(all[v]);
+        let fan_off = offset(fan);
+        let dir = fan_off - all_off;
+        centers[v] = points[v] - all_off * w;
+        let p = points[v] + dir * w;
         ids[i] = out.positions.len() as u32;
         out.positions.push(p.as_vec3().to_array());
+        base_and_dir.push((points[v], dir));
     }
     let id = |i: usize| ids[parent[i]];
     for (i, _) in g.indices.iter().enumerate() {
@@ -144,7 +149,13 @@ pub fn apply(g: &Geometry, mask: &str, width: f32, segs: usize) -> Result<Geomet
             .any(|&(i, j)| id(i) != id(next(j)) || id(next(i)) != id(j)),
         "no separable edge fan; select a continuous rim or round the profile before extrusion"
     );
-    retessellate(&mut out, &normals)?;
+    let initial_indices = out.indices.clone();
+    if let Err(err) = retessellate(&mut out, &normals) {
+        let safe = max_safe_bevel_width(&base_and_dir, &initial_indices, &normals, w);
+        return Err(anyhow::anyhow!(
+            "{err} (requested width {width}, max safe width {safe})"
+        ));
+    }
     let mut arcs = BTreeMap::new();
     let mut gaps: BTreeMap<usize, Vec<(u32, u32)>> = BTreeMap::new();
     for (i, j) in selected {
@@ -276,4 +287,141 @@ pub(super) fn retessellate(g: &mut Geometry, normals: &[DVec3]) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Format a positive width strictly below `limit` (4 significant digits,
+/// truncated down) so callers can paste the reported value directly.
+pub(super) fn format_strictly_below(limit: f64) -> String {
+    if !(limit.is_finite() && limit > 0.0) {
+        return "0".to_string();
+    }
+    let exp = limit.log10().floor() as i32;
+    let scale = 10_f64.powi(3 - exp);
+    let mut floored = (limit * scale).floor() / scale;
+    if floored >= limit || (floored as f32) >= (limit as f32) {
+        floored = ((limit * scale).floor() - 1.0).max(0.0) / scale;
+    }
+    let decimals = (3 - exp).clamp(0, 8) as usize;
+    let formatted = format!("{floored:.decimals$}");
+    if formatted.contains('.') {
+        let trimmed = formatted.trim_end_matches('0').trim_end_matches('.');
+        if trimmed.is_empty() {
+            "0".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    } else {
+        formatted
+    }
+}
+/// Compute the largest bevel width in `[0, requested)` (formatted strictly
+/// rounded down so re-running with the printed value succeeds) for which
+/// `retessellate` keeps every inset face positively oriented.
+fn max_safe_bevel_width(
+    base_and_dir: &[(DVec3, DVec3)],
+    indices: &[[u32; 3]],
+    normals: &[DVec3],
+    requested: f64,
+) -> String {
+    if !(requested.is_finite() && requested > 0.0) {
+        return "0".to_string();
+    }
+    let probe = |w: f64| -> bool {
+        let mut cand = Geometry {
+            positions: base_and_dir
+                .iter()
+                .map(|&(p, d)| (p + d * w).as_vec3().to_array())
+                .collect(),
+            indices: indices.to_vec(),
+        };
+        retessellate(&mut cand, normals).is_ok()
+    };
+    let mut lo = 0.0_f64;
+    let mut hi = requested;
+    for _ in 0..24 {
+        let mid = 0.5 * (lo + hi);
+        if probe(mid) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    if lo <= 0.0 {
+        return "0".to_string();
+    }
+    // Truncate (never round up) to 4 significant decimal digits, and verify
+    // the exact parsed f32 passes `retessellate` so callers can paste it directly.
+    let exp = lo.log10().floor() as i32;
+    let scale = 10_f64.powi(3 - exp);
+    let mut floored = (lo * scale).floor() / scale;
+    while floored > 0.0 && !probe(f64::from(floored as f32)) {
+        floored = ((floored * scale) - 1.0).max(0.0) / scale;
+    }
+    let decimals = (3 - exp).clamp(0, 8) as usize;
+    let formatted = format!("{floored:.decimals$}");
+    if formatted.contains('.') {
+        let trimmed = formatted.trim_end_matches('0').trim_end_matches('.');
+        if trimmed.is_empty() {
+            "0".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    } else {
+        formatted
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unit_box(sx: f32, sy: f32, sz: f32) -> Geometry {
+        let (hx, hy, hz) = (sx * 0.5, sy * 0.5, sz * 0.5);
+        Geometry {
+            positions: vec![
+                [-hx, -hy, -hz],
+                [hx, -hy, -hz],
+                [hx, hy, -hz],
+                [-hx, hy, -hz],
+                [-hx, -hy, hz],
+                [hx, -hy, hz],
+                [hx, hy, hz],
+                [-hx, hy, hz],
+            ],
+            indices: vec![
+                [0, 2, 1],
+                [0, 3, 2],
+                [4, 5, 6],
+                [4, 6, 7],
+                [0, 1, 5],
+                [0, 5, 4],
+                [1, 2, 6],
+                [1, 6, 5],
+                [2, 3, 7],
+                [2, 7, 6],
+                [3, 0, 4],
+                [3, 4, 7],
+            ],
+        }
+    }
+
+    #[test]
+    fn bevel_overflow_reports_requested_and_usable_max_safe_width() {
+        // 2.0 x 2.0 x 0.2 slab: max bevel width before top/bottom cross is 0.1.
+        let slab = unit_box(2.0, 2.0, 0.2);
+        let err = apply(&slab, "all", 0.25, 2).unwrap_err().to_string();
+        assert!(
+            err.contains("reduce width to avoid crossing a neighboring edge"),
+            "{err}"
+        );
+        assert!(err.contains("requested width 0.25"), "{err}");
+        let marker = "max safe width ";
+        let idx = err.find(marker).expect("missing max safe width");
+        let rest = &err[idx + marker.len()..];
+        let num_str = rest.trim_end_matches(')');
+        let safe: f32 = num_str.parse().expect("parseable max safe width");
+        assert!(safe > 0.09 && safe < 0.1, "unexpected safe width {safe} in {err}");
+        // Pasting the reported max safe width must succeed with zero clamping.
+        assert!(apply(&slab, "all", safe, 2).is_ok(), "safe width {safe} failed");
+    }
 }

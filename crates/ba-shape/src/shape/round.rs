@@ -2,7 +2,7 @@
 //! meet at the same vertices. One division produces a straight chamfer.
 use super::bounds;
 use crate::Geometry;
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use glam::Vec3;
 
 fn face(g: &mut Geometry, mut t: [u32; 3], normal: Vec3) {
@@ -35,11 +35,15 @@ pub fn is_box(g: &Geometry) -> bool {
 
 pub fn rounded(g: &Geometry, r: f32, n: usize) -> Result<Geometry> {
     let (lo, hi) = bounds(g);
-    let inner = (hi - lo) * 0.5 - Vec3::splat(r);
-    ensure!(
-        inner.min_element() > 0.,
-        "use a width smaller than half the shortest side"
-    );
+    let half = (hi - lo) * 0.5;
+    let limit = half.min_element();
+    let inner = half - Vec3::splat(r);
+    if inner.min_element() <= 0. {
+        let safe = super::edges::format_strictly_below(f64::from(limit));
+        anyhow::bail!(
+            "use a width smaller than half the shortest side (requested width {r}, max safe width {safe})"
+        );
+    }
     let mid = (hi + lo) * 0.5;
     let mut out = Geometry::default();
     let stride = (n + 1) * (n + 2) / 2;

@@ -42,6 +42,7 @@ pub struct RunOpts {
     pub frame_spp: Option<u32>,
     pub out_dir: Option<str>,
     pub qa: bool,
+    pub reset: bool,
 }
 
 pub struct ArgParseError {
@@ -271,6 +272,7 @@ pub fn parse_run_opts(args: Vec<str>) -> RunOpts fails { ArgParseError } {
         frame_spp: Option.None,
         out_dir: Option.None,
         qa: true,
+        reset: false,
     }
 
     let i: u64 = 0
@@ -372,6 +374,8 @@ pub fn parse_run_opts(args: Vec<str>) -> RunOpts fails { ArgParseError } {
             opts.out_dir = Option.Some(move v)
         } else if a == "--no-qa" {
             opts.qa = false
+        } else if a == "--reset" {
+            opts.reset = true
         } else if a == "--include_qa" || a == "--include-qa" {
             if i + 1 < args.len() && (args[i + 1] == "true" || args[i + 1] == "false") {
                 i = i + 1
@@ -513,7 +517,8 @@ fn compile_legacy_for_host(
     }
     if rc == 1 {
         let err = ba_bridge.take_err_str()
-        return Result.Err(print_cli_err("BLOOD_COMPILE_ERROR", err, "", RUN_EXIT_FAILURE, pretty))
+        let hint = blood_compile_fix_hint(err)
+        return Result.Err(print_cli_err("BLOOD_COMPILE_ERROR", err, hint, RUN_EXIT_FAILURE, pretty))
     }
     if rc == 2 {
         let items = ba_bridge.decode_bsl(ba_bridge.take_out_bytes())
@@ -522,11 +527,13 @@ fn compile_legacy_for_host(
         } else {
             ba_bridge.take_err_str()
         }
-        let hint = if items.len() >= 2 { items[1].clone() } else { "" }
+        let raw_hint = if items.len() >= 2 { items[1].clone() } else { "" }
+        let hint = if raw_hint.is_empty() { blood_compile_fix_hint(msg) } else { raw_hint }
         return Result.Err(print_cli_err("BLOOD_COMPILE_ERROR", msg, hint, RUN_EXIT_FAILURE, pretty))
     }
     let err = ba_bridge.take_err_str()
-    Result.Err(print_cli_err("BLOOD_COMPILE_ERROR", err, "", RUN_EXIT_FAILURE, pretty))
+    let hint = blood_compile_fix_hint(err)
+    Result.Err(print_cli_err("BLOOD_COMPILE_ERROR", err, hint, RUN_EXIT_FAILURE, pretty))
 }
 
 /// Probe the target host's direct-plugin capability, then compile either a
@@ -587,13 +594,20 @@ fn compile_for_host(
     }
     match comp_res {
         .Ok(c) => Result.Ok(HostCompiled { compiled: move c, is_direct: true }),
-        .Err(err) => Result.Err(print_cli_err(
-            "BLOOD_COMPILE_ERROR",
-            err.message,
-            err.fix_hint,
-            RUN_EXIT_FAILURE,
-            pretty,
-        )),
+        .Err(err) => {
+            let hint = if err.fix_hint.is_empty() {
+                blood_compile_fix_hint(err.message)
+            } else {
+                err.fix_hint
+            }
+            Result.Err(print_cli_err(
+                "BLOOD_COMPILE_ERROR",
+                err.message,
+                hint,
+                RUN_EXIT_FAILURE,
+                pretty,
+            ))
+        }
     }
 }
 
@@ -721,6 +735,9 @@ pub fn exec_run(g: Globals, args: Vec<str>) -> i32
     }
     ba_bridge.push_kv(mut req, "denoise", bool_flag(opts.denoise))
     ba_bridge.push_kv(mut req, "include_qa", bool_flag(opts.qa))
+    if opts.reset {
+        ba_bridge.push_kv(mut req, "reset", "1")
+    }
     ba_bridge.push_kv(mut req, "preview", bool_flag(opts.preview))
     let has_fast_preset = match opts.preset {
         .Some(p) => p == "workbench" || p == "wireframe",

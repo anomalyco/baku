@@ -374,9 +374,14 @@ fn map_compile_error(err: anyhow::Error) -> CommandError {
     }
     if let Some(ce) = err.downcast_ref::<crate::blood_compile::BloodCompileError>() {
         return CommandError::new(ErrorCode::ScriptError, ce.diagnostics.clone())
+            .with_hint(ce.fix_hint.clone())
             .with_details(details);
     }
-    CommandError::new(ErrorCode::ScriptError, format!("{err:#}")).with_details(details)
+    let msg = format!("{err:#}");
+    let hint = crate::blood_compile::compile_error_fix_hint(&msg);
+    CommandError::new(ErrorCode::ScriptError, msg)
+        .with_hint(hint)
+        .with_details(details)
 }
 
 fn resolve_program_plugin(
@@ -1430,7 +1435,17 @@ fn run_inner(
         details["trapped"] = json!(outcome.trapped != 0);
         details["trap_code"] = json!(outcome.trap_code);
         details["ba_last_error"] = json!(outcome.ffi_error);
-        return Err(CommandError::new(ErrorCode::ScriptError, msg).with_details(details));
+        let mut err = CommandError::new(ErrorCode::ScriptError, msg).with_details(details);
+        if outcome.ffi_error.contains("duplicate material name") {
+            err = err.with_hint(
+                "Warm --session runs preserve the existing scene (materials, objects, and lights). To rebuild from scratch while keeping the warm daemon, pass --reset to `ba run` (or run `ba --session <name> session.reset` first). To reuse or edit the existing scene, guard creation with `s.find_object(...)` or update the material via `s.find_material(name)?.update(...)`.",
+            );
+        } else if outcome.ffi_error.contains("invalid material name") {
+            err = err.with_hint(
+                "Pass a non-empty material name without NUL bytes to `s.material(...)` or `s.graph(...)`.",
+            );
+        }
+        return Err(err);
     }
 
     if crate::handlers::jobs::is_cancelled() || crate::handlers::jobs::request_gone() {

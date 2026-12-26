@@ -287,10 +287,13 @@ pub(super) fn vertical(g: &Geometry, width: f32, segs: usize) -> Result<Geometry
             } else {
                 1.
             };
-            ensure!(
-                w * use_in < a.distance(b) && w * use_out < c.distance(b),
-                "use a width smaller than half the neighboring edge length"
-            );
+            let limit = (a.distance(b) / use_in).min(c.distance(b) / use_out);
+            if w >= limit {
+                let safe = super::edges::format_strictly_below(limit);
+                anyhow::bail!(
+                    "use a width smaller than half the neighboring edge length (requested width {width}, max safe width {safe})"
+                );
+            }
             changed = true;
             let start = b - w * u;
             let radius = w / (angle / 2.).tan();

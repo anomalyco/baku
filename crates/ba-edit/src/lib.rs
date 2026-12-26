@@ -56,7 +56,7 @@ pub use model::*;
 pub use picture::{Renderer, Segment};
 pub use project::{Delta, Op, PROJECT_SCHEMA, Project, Revision, SnapshotDiff, Summary};
 pub use reel::PinnedFrame;
-pub use request::{ACTIONS, request};
+pub use request::{ACTIONS, request, request_with_media_root};
 pub const MIX_HELP: &str = include_str!("mix-help.txt");
 pub use ingest::decode_audio_48k_stereo;
 pub use sound::{AudioSource, SoundProof};

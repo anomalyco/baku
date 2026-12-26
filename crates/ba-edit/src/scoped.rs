@@ -48,8 +48,23 @@ impl Project {
         limit: u64,
         read: impl FnOnce(&mut Take<&File>) -> Result<T>,
     ) -> Result<T> {
-        self.verify_root()?;
-        let mut parts = path.strip_prefix(&self.root)?.components().peekable();
+        let (anchor_root, anchor, rel) = if let Ok(rel) = path.strip_prefix(&self.root) {
+            self.verify_root()?;
+            (&self.root, &self.root_handle, rel)
+        } else if let Some((mr, mr_handle)) = &self.media_root
+            && let Ok(rel) = path.strip_prefix(mr)
+        {
+            ensure!(
+                mr.canonicalize()? == *mr,
+                "media root directory moved"
+            );
+            platform::verify(mr_handle, mr)?;
+            (mr, mr_handle, rel)
+        } else {
+            self.verify_root()?;
+            (&self.root, &self.root_handle, path.strip_prefix(&self.root)?)
+        };
+        let mut parts = rel.components().peekable();
         let mut parent: Option<File> = None;
         let file = loop {
             let Some(Component::Normal(name)) = parts.next() else {
@@ -57,7 +72,7 @@ impl Project {
             };
             let directory = parts.peek().is_some();
             let file = platform::open_at(
-                parent.as_ref().unwrap_or(&self.root_handle),
+                parent.as_ref().unwrap_or(anchor),
                 name,
                 directory,
             )?;
@@ -74,7 +89,7 @@ impl Project {
         );
         let verify = || -> Result<()> {
             ensure!(
-                path.canonicalize()?.starts_with(&self.root),
+                path.canonicalize()?.starts_with(anchor_root),
                 "file outside project"
             );
             platform::verify(&file, path)
@@ -89,7 +104,15 @@ impl Project {
             "project file changed during read"
         );
         verify()?;
-        self.verify_root()?;
+        if anchor_root == &self.root {
+            self.verify_root()?;
+        } else {
+            ensure!(
+                anchor_root.canonicalize()? == *anchor_root,
+                "media root directory moved"
+            );
+            platform::verify(anchor, anchor_root)?;
+        }
         Ok(result)
     }
 }

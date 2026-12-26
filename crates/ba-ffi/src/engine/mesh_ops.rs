@@ -312,11 +312,10 @@ pub(crate) fn rounded_box(
         return Err(invalid("invalid bevel"));
     }
     let base = dom_to_triangles(&writer_geo_to_dom(&primitive_geometry(0, x, y, z, 0)?))?;
-    let baked = geometry_from_triangles(engine_result(model::bevel(
-        &base,
-        radius,
-        segments as usize,
-    ))?)?;
+    let baked = geometry_from_triangles(engine_result(
+        model::bevel(&base, radius, segments as usize)
+            .map_err(|e| anyhow::anyhow!("bevel on object '{name}': {e:#}")),
+    )?)?;
     create_mesh(ctx, name, &baked, true)
 }
 
@@ -1264,11 +1263,17 @@ pub(crate) fn modify(ctx: &mut EngineCtx<'_>, id: u32, op: &str, x: f32, y: f32,
     if !(x.is_finite() && y.is_finite()) {
         return Err(invalid("nonfinite modifier"));
     }
-    let (_, mesh_h) = ctx.resolve_mesh_object(id)?;
+    let (obj_h, mesh_h) = ctx.resolve_mesh_object(id)?;
     let old = dom(ctx.engine.mesh_geometry(mesh_h))?;
     let base = dom_to_triangles(&old)?;
     let result = match op {
-        "bevel" => engine_result(model::bevel(&base, x, n as usize))?,
+        "bevel" => {
+            let obj_name = crate::read_id_name(ctx.engine, obj_h);
+            engine_result(
+                model::bevel(&base, x, n as usize)
+                    .map_err(|e| anyhow::anyhow!("bevel on object '{obj_name}': {e:#}")),
+            )?
+        }
         "subsurf" => engine_result(model::subsurf(&base, n))?,
         "displace" => engine_result(model::displace(base, x, y, n))?,
         "x" | "y" | "z" | "X" | "Y" | "Z" => engine_result(model::mirror(&base, op, x))?,

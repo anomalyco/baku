@@ -40,6 +40,7 @@ pub(crate) struct Opts {
     pub(crate) frame_spp: Option<u32>,
     pub(crate) out_dir: Option<PathBuf>,
     pub(crate) qa: bool,
+    pub(crate) reset: bool,
 }
 
 impl Default for Opts {
@@ -71,6 +72,7 @@ impl Default for Opts {
             frame_spp: None,
             out_dir: None,
             qa: true,
+            reset: false,
         }
     }
 }
@@ -161,6 +163,7 @@ fn parse_opts(args: &[String]) -> Result<Opts> {
         frame_spp: None,
         out_dir: None,
         qa: true,
+        reset: false,
     };
     let mut i = 0;
     while i < args.len() {
@@ -238,6 +241,7 @@ fn parse_opts(args: &[String]) -> Result<Opts> {
             }
             "--out-dir" => opts.out_dir = Some(PathBuf::from(next(&mut i, "--out-dir")?)),
             "--no-qa" => opts.qa = false,
+            "--reset" => opts.reset = true,
             "--qa" | "--strict" | "--json" => {}
             other if other != "-" && other.starts_with('-') => {
                 bail!(
@@ -623,6 +627,9 @@ fn exec_blood_inner(
     };
 
     let session_name = scoped_globals.session_name();
+    if opts.reset && use_existing_daemon {
+        daemon_exchange(&scoped_globals, "session.reset", json!({}))?;
+    }
     let (mut daemon_res, used_fallback) = exchange_program_run_with_fallback(
         &scoped_globals,
         &cwd,

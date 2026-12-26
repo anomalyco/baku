@@ -58,7 +58,8 @@ impl Project {
         let slots = b.abs_diff(a) as usize;
         let mut blobs = Vec::new();
         let mut pin = |hint: &str| -> Result<()> {
-            let data = self.read_scoped(hint, 128 << 20)?;
+            let file = self.media(hint)?;
+            let data = self.read_local(&file, 128 << 20)?;
             crate::picture::raster_size(&data)?;
             blobs.push(self.ingest_bytes(&data)?);
             Ok(())

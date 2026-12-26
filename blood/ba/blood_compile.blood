@@ -11,6 +11,74 @@ namespace ba_cli
 
 pub const EXPECTED_BLOOD_VERSION: str = "0.0.23"
 pub const BLOOD_CACHE_SUBDIR: str = "blood-cache"
+pub const BLOOD_COMPILE_CACHE_SUBDIR: str = "blood-compile-cache"
+
+priv fn bc_ascii_lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c >= 65u8 && c <= 90u8 {
+            b.push_byte(c + 32u8)
+        } else {
+            b.push_byte(c)
+        }
+        i = i + 1
+    }
+    try { b.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+/// Produce a concise, actionable `fix_hint` for a Blood 0.0.23 compile diagnostic.
+pub fn blood_compile_fix_hint(diagnostics: str) -> str {
+    let lower = bc_ascii_lower(diagnostics)
+    if lower.contains("let mut")
+        || (lower.contains("unexpected") && lower.contains("mut"))
+        || (lower.contains("expected pattern") && lower.contains("mut"))
+    {
+        return "Blood has no `let mut`; `let` bindings are mutable by default (write `let x = ...`, and use `mut` only on `mut` parameters and call-site arguments). See `ba guide blood` or the `blood` skill."
+    }
+    if lower.contains("cannot find module")
+        || lower.contains("unknown module")
+        || lower.contains("unresolved import")
+        || lower.contains("no module named")
+        || lower.contains("unknown package")
+    {
+        return "Sibling `.blood` files in the same directory share the package namespace automatically (no `mod foo;` or `use ./foo`); keep `use baku;` at the top and call sibling functions directly. See `ba guide blood` or the `blood` skill."
+    }
+    if lower.contains("arity")
+        || lower.contains("too many arguments")
+        || lower.contains("too few arguments")
+        || (lower.contains("expected ") && lower.contains(" argument"))
+        || (lower.contains("takes ") && lower.contains(" argument"))
+    {
+        return "Argument count mismatch: check the exact function/method signature in `bindings/blood/*.blood`, `ba guide blood`, or the `blood` skill."
+    }
+    if lower.contains("unbound")
+        || lower.contains("unknown name")
+        || lower.contains("unknown identifier")
+        || lower.contains("cannot find")
+        || lower.contains("not found in")
+        || lower.contains("no method")
+        || lower.contains("no field")
+        || lower.contains("undefined")
+    {
+        return "Unbound name, method, or field: verify spelling, the `baku.` prefix, and exact signatures in `bindings/blood/*.blood`, `ba guide blood`, or the `blood` skill."
+    }
+    if lower.contains("unhandled")
+        || lower.contains("missing effect")
+        || lower.contains("needs {")
+        || lower.contains("fails {")
+    {
+        return "Missing effect or error propagation: declare `pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError }` and append `?` to fallible calls. See `ba guide blood` or the `blood` skill."
+    }
+    if lower.contains("type mismatch")
+        || lower.contains("mismatched types")
+        || (lower.contains("expected ") && lower.contains("found "))
+    {
+        return "Type mismatch: Blood requires explicit numeric suffixes (`0u32`, `1.0`) and conversions (`.to_f32()`, `.to_u32()`) with no implicit int/float coercion. See `ba guide blood` or the `blood` skill."
+    }
+    "Fix the Blood compile error at the reported line and column; run `ba guide blood` or consult the `blood` skill for Blood 0.0.23 syntax and SDK signatures."
+}
 pub const DIRECT_WS_SUBDIR: str = "ws-direct"
 pub const DIRECT_LOCK_NAME: str = "compiler-direct.lock"
 pub const DIRECT_SDK_DOMAIN: str = "baku-blood-direct-sdk/v1"
@@ -1176,6 +1244,7 @@ pub fn collect_local_modules(entry_path: str, is_dir_entry: bool) -> Vec<LocalMo
 
 fn compile_under_lock(
     t0: u64,
+    runtime_root: str,
     cache_dir: str,
     artifact_path: str,
     artifact_hash: str,
@@ -1267,6 +1336,11 @@ fn compile_under_lock(
     }
     let env_kv = Vec.new<str>()
     ba_bridge.push_kv(mut env_kv, "LIBRARY_PATH", lib_path_val)
+    if env_nonempty("BLOOD_CACHE_DIR") is .None {
+        let compile_cache_dir = std.path.join(runtime_root, BLOOD_COMPILE_CACHE_SUBDIR)
+        mkdir_all_checked(compile_cache_dir)?
+        ba_bridge.push_kv(mut env_kv, "BLOOD_CACHE_DIR", compile_cache_dir)
+    }
     if std.os.windows() {
         let msvc_lib_val = match env_nonempty("LIB") {
             .Some(existing) => "${lib_dir};${existing}",
@@ -1302,9 +1376,10 @@ fn compile_under_lock(
             std.text.push_i64(mut combined, rc.to_i64())
         }
         let cleaned = clean_diagnostics(combined, ws_dir, display_name)
+        let hint = blood_compile_fix_hint(cleaned)
         fail CompileFailure {
             message: cleaned,
-            fix_hint: "",
+            fix_hint: hint,
             is_toolchain: false,
         }
     }
@@ -1537,6 +1612,7 @@ pub fn compile_or_cached_direct(
         let sdk_files = if has_loaded_sdk { loaded_sdk } else { load_sdk_files()? }
         let compiled = compile_under_lock(
             t0,
+            runtime_root,
             cache_dir,
             artifact_path,
             artifact_hash,

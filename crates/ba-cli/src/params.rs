@@ -51,7 +51,14 @@ pub fn coerce_params_with_stdin(
 ) -> Result<Value, CliError> {
     let params_is_parameter = declares_property(&spec.params_schema, "params");
     let mut root = Value::Object(Map::new());
-    let mut flags: Vec<(Vec<String>, Value, String)> = Vec::new();
+    struct PendingFlag<'a> {
+        path: Vec<String>,
+        slot: Slot<'a>,
+        raw: Option<String>,
+        key: String,
+        is_array: bool,
+    }
+    let mut flags: Vec<PendingFlag<'_>> = Vec::new();
     let mut positionals: Vec<String> = Vec::new();
     let mut i = 0;
 
@@ -137,31 +144,23 @@ pub fn coerce_params_with_stdin(
 
         let is_bool =
             matches!(&slot, Slot::Known(schema) if flag_types(schema).first() == Some(&"boolean"));
-        let flag = |raw: &str| {
-            if spec.name == "scene.lint" && key == "suppress" && !raw.trim_start().starts_with('[')
-            {
-                return Ok(json!(raw.split(',').map(str::trim).collect::<Vec<_>>()));
-            }
-            coerce_value(
-                ba_spec::deprecated::canonical_value(&spec.name, &key, raw),
-                &slot,
-                &key,
-            )
-        };
-        let (value, extra) = match inline {
-            Some(raw) => (flag(&raw)?, 0),
+        let is_array = matches!(&slot, Slot::Known(schema) if flag_types(schema) == ["array"]);
+        let raw_opt: Option<String> = match inline {
+            Some(raw) => Some(raw),
             None if is_bool => match tokens.get(i + 1) {
                 // A boolean/object union accepts both --bloom and --bloom '{"size":7}'.
                 Some(next)
                     if next.trim_start().starts_with('{')
                         && matches!(&slot, Slot::Known(schema) if flag_types(schema).contains(&"object")) =>
                 {
-                    (flag(next)?, 1)
+                    i += 1;
+                    Some(next.clone())
                 }
                 Some(next) if !next.starts_with("--") && parse_bool(next).is_some() => {
-                    (Value::Bool(parse_bool(next).unwrap()), 1)
+                    i += 1;
+                    Some(next.clone())
                 }
-                _ => (Value::Bool(true), 0),
+                _ => None,
             },
             None => {
                 let next = tokens
@@ -173,16 +172,49 @@ pub fn coerce_params_with_stdin(
                             spec.name
                         ))
                     })?;
-                (flag(next)?, 1)
+                i += 1;
+                Some(next.clone())
             }
         };
-        flags.push((path, value, key));
-        i += 1 + extra;
+        flags.push(PendingFlag { path, slot, raw: raw_opt, key, is_array });
+        i += 1;
+    }
+
+    // Count occurrences of each array flag path so repeated flags (--objects A --objects B)
+    // preserve each argument without splitting embedded commas in string names/paths.
+    let mut path_counts: std::collections::BTreeMap<Vec<String>, usize> =
+        std::collections::BTreeMap::new();
+    for item in &flags {
+        if item.is_array {
+            *path_counts.entry(item.path.clone()).or_insert(0) += 1;
+        }
     }
 
     // Typed flags override the --json/--params base per key, wherever they stood.
-    for (path, value, key) in flags {
-        set_path(&mut root, &path, value, &key)?;
+    // Subsequent occurrences of the same array flag append to the first flag's array.
+    let mut seen_arrays: std::collections::BTreeSet<Vec<String>> =
+        std::collections::BTreeSet::new();
+    for PendingFlag { path, slot, raw: raw_opt, key, is_array } in flags {
+        let repeated = is_array && path_counts.get(&path).copied().unwrap_or(0) > 1;
+        let value = match raw_opt {
+            None => Value::Bool(true),
+            Some(raw) => {
+                if spec.name == "scene.lint"
+                    && key == "suppress"
+                    && !raw.trim_start().starts_with('[')
+                {
+                    json!(raw.split(',').map(str::trim).collect::<Vec<_>>())
+                } else {
+                    let canon = ba_spec::deprecated::canonical_value(&spec.name, &key, &raw);
+                    coerce_value_with_repeat(canon, &slot, &key, repeated)?
+                }
+            }
+        };
+        if is_array && !seen_arrays.insert(path.clone()) {
+            append_array_path(&mut root, &path, value, &key)?;
+        } else {
+            set_path(&mut root, &path, value, &key)?;
+        }
     }
     assign_positionals(spec, &mut root, positionals)?;
     // Deprecated names are validated as their canonical keys but sent unchanged, so the
@@ -731,11 +763,20 @@ fn assign_positionals(
 }
 
 fn coerce_value(raw: &str, slot: &Slot<'_>, key: &str) -> Result<Value, CliError> {
+    coerce_value_with_repeat(raw, slot, key, false)
+}
+
+fn coerce_value_with_repeat(
+    raw: &str,
+    slot: &Slot<'_>,
+    key: &str,
+    repeated_array: bool,
+) -> Result<Value, CliError> {
     let schema = match slot {
         Slot::Known(schema) => *schema,
         Slot::Open => return Ok(parse_open(raw)),
     };
-    let value = coerce_known(raw, schema, key)?;
+    let value = coerce_known(raw, schema, key, repeated_array)?;
     if let Some(allowed) = schema.get("enum").and_then(|value| value.as_array())
         && !allowed.contains(&value)
     {
@@ -751,8 +792,75 @@ fn coerce_value(raw: &str, slot: &Slot<'_>, key: &str) -> Result<Value, CliError
     Ok(value)
 }
 
+/// Scalar item type of an array schema (`string`, `integer`, `number`, `boolean`), if unambiguous.
+fn scalar_array_item_type(schema: &Value) -> Option<&str> {
+    let items = schema.get("items")?.as_object()?;
+    let ty = items.get("type")?.as_str()?;
+    matches!(ty, "string" | "integer" | "number" | "boolean").then_some(ty)
+}
+
+/// Coerce a non-bracketed CLI value for a scalar-item array flag:
+/// - Single value: `--objects Crate` -> `["Crate"]`
+/// - Comma-separated list (when not repeated): `--objects Hero,Floor` -> `["Hero", "Floor"]`
+/// - JSON-quoted single string: `--objects '"A,B"'` -> `["A,B"]` (no comma split)
+/// - Repeated flag: `--objects "A,B" --objects C` -> each occurrence is one item (no comma split)
+/// - Empty value or empty comma segment (e.g. `Hero,`, `Hero,,Floor`) -> rejected with clear hint.
+fn coerce_scalar_array(
+    raw: &str,
+    item_type: &str,
+    key: &str,
+    repeated: bool,
+) -> Result<Value, CliError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CliError::validation(format!(
+            "params.{key}: expected a non-empty {item_type} array value, got '{raw}'"
+        ))
+        .with_hint(array_example(Some(item_type), key)));
+    }
+    if item_type == "string" && trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2
+        && let Ok(Value::String(unquoted)) = serde_json::from_str::<Value>(trimmed)
+    {
+        return Ok(Value::Array(vec![Value::String(unquoted)]));
+    }
+    if repeated || !raw.contains(',') {
+        let item = coerce_as(raw, item_type).ok_or_else(|| {
+            CliError::validation(format!(
+                "params.{key}: expected array of {item_type}, got '{raw}'"
+            ))
+            .with_hint(format!("{} {QUOTING_HINT}", array_example(Some(item_type), key)))
+        })?;
+        return Ok(Value::Array(vec![item]));
+    }
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        let piece = part.trim();
+        if piece.is_empty() {
+            return Err(CliError::validation(format!(
+                "params.{key}: empty item in comma-separated list '{raw}'"
+            ))
+            .with_hint(format!(
+                "Remove trailing/duplicate commas in --{key}, or repeat --{key} VALUE for each item (use --{key} '[\"a,b\"]' if a value contains a comma)."
+            )));
+        }
+        let item = coerce_as(piece, item_type).ok_or_else(|| {
+            CliError::validation(format!(
+                "params.{key}: invalid {item_type} item '{piece}' in '{raw}'"
+            ))
+            .with_hint(format!("{} {QUOTING_HINT}", array_example(Some(item_type), key)))
+        })?;
+        out.push(item);
+    }
+    Ok(Value::Array(out))
+}
+
 /// Read `raw` as the schema's type; a union tries its types in declared order.
-fn coerce_known(raw: &str, schema: &Value, key: &str) -> Result<Value, CliError> {
+fn coerce_known(
+    raw: &str,
+    schema: &Value,
+    key: &str,
+    repeated_array: bool,
+) -> Result<Value, CliError> {
     if raw.trim() == "null" && allows_null(schema) {
         return Ok(Value::Null);
     }
@@ -763,8 +871,23 @@ fn coerce_known(raw: &str, schema: &Value, key: &str) -> Result<Value, CliError>
     if let Some(value) = types.iter().find_map(|name| coerce_as(raw, name)) {
         return Ok(value);
     }
+    if types == ["array"]
+        && !raw.trim_start().starts_with('[')
+        && let Some(item_type) = scalar_array_item_type(schema)
+    {
+        return coerce_scalar_array(raw, item_type, key, repeated_array);
+    }
     let expected = types.join(" or ");
-    let hints: Vec<String> = types.iter().map(|name| type_example(name, key)).collect();
+    let hints: Vec<String> = types
+        .iter()
+        .map(|name| {
+            if *name == "array" {
+                array_example(scalar_array_item_type(schema), key)
+            } else {
+                type_example(name, key)
+            }
+        })
+        .collect();
     let mut hint = hints.join(" Or: ");
     // A JSON array/object flag that does not parse is most often mangled by shell quoting.
     if types.iter().any(|name| matches!(*name, "array" | "object")) {
@@ -774,6 +897,60 @@ fn coerce_known(raw: &str, schema: &Value, key: &str) -> Result<Value, CliError>
         CliError::validation(format!("params.{key}: expected {expected}, got '{raw}'"))
             .with_hint(hint),
     )
+}
+
+fn array_example(item_type: Option<&str>, key: &str) -> String {
+    match item_type {
+        Some("string") => format!(
+            "--{key} takes a single value (--{key} A), comma-separated list (--{key} A,B), repeated flag (--{key} A --{key} B), or JSON array (--{key} '[\"A\", \"B\"]')."
+        ),
+        Some("integer") => format!(
+            "--{key} takes an integer, comma-separated list (--{key} 1,2), repeated flag (--{key} 1 --{key} 2), or JSON array (--{key} '[1, 2]')."
+        ),
+        Some("number") => format!(
+            "--{key} takes a number, comma-separated list (--{key} 0,0,0), repeated flag, or JSON array (--{key} '[0, 0, 0]')."
+        ),
+        Some("boolean") => format!(
+            "--{key} takes a boolean, comma-separated list (--{key} true,false), repeated flag, or JSON array (--{key} '[true, false]')."
+        ),
+        _ => type_example("array", key),
+    }
+}
+
+fn append_array_path(
+    root: &mut Value,
+    path: &[String],
+    value: Value,
+    key: &str,
+) -> Result<(), CliError> {
+    let mut cur = root;
+    for segment in path {
+        if let Ok(index) = segment.parse::<usize>() {
+            cur = cur
+                .as_array_mut()
+                .and_then(|a| a.get_mut(index))
+                .ok_or_else(|| {
+                    CliError::validation(format!("--{key}: expected an array before index {segment}"))
+                })?;
+        } else {
+            cur = cur
+                .as_object_mut()
+                .and_then(|m| m.get_mut(segment))
+                .ok_or_else(|| {
+                    CliError::validation(format!("--{key}: expected an object before '{segment}'"))
+                })?;
+        }
+    }
+    match (cur, value) {
+        (Value::Array(existing), Value::Array(mut extra)) => {
+            existing.append(&mut extra);
+            Ok(())
+        }
+        (slot, other) => {
+            *slot = other;
+            Ok(())
+        }
+    }
 }
 
 fn coerce_as(raw: &str, name: &str) -> Option<Value> {
@@ -1055,6 +1232,65 @@ mod tests {
         assert!(err.message.contains("unknown"));
         // Scalar type errors are not quoting problems.
         assert!(!err.fix_hint.unwrap_or_default().contains("@params.json"));
+    }
+
+    #[test]
+    fn array_flags_accept_single_csv_repeated_quoted_and_json() {
+        let mut spec = demo_spec();
+        spec.params_schema["properties"]["objects"] =
+            json!({"type": "array", "items": {"type": "string"}});
+        spec.params_schema["properties"]["frames"] =
+            json!({"type": "array", "items": {"type": "integer"}});
+
+        // Single value
+        let p = coerce_params(&spec, &tokens(&["--objects", "Crate"])).unwrap();
+        assert_eq!(p["objects"], json!(["Crate"]));
+
+        // Comma-separated list
+        let p = coerce_params(&spec, &tokens(&["--objects", "Hero,Floor,Pedestal"])).unwrap();
+        assert_eq!(p["objects"], json!(["Hero", "Floor", "Pedestal"]));
+
+        // Repeatable flag (also preserves embedded commas without splitting)
+        let p = coerce_params(
+            &spec,
+            &tokens(&["--objects", "Hero", "--objects", "Floor,Main"]),
+        )
+        .unwrap();
+        assert_eq!(p["objects"], json!(["Hero", "Floor,Main"]));
+
+        // JSON-quoted single string preserves embedded comma
+        let p = coerce_params(&spec, &tokens(&["--objects", "\"A,B\""])).unwrap();
+        assert_eq!(p["objects"], json!(["A,B"]));
+
+        // Repeated flag still overrides --json base on first occurrence
+        let p = coerce_params(
+            &spec,
+            &tokens(&[
+                "--json",
+                r#"{"objects":["Old"]}"#,
+                "--objects",
+                "New1",
+                "--objects",
+                "New2",
+            ]),
+        )
+        .unwrap();
+        assert_eq!(p["objects"], json!(["New1", "New2"]));
+
+        // Numeric CSV
+        let p = coerce_params(&spec, &tokens(&["--frames", "1,10,20"])).unwrap();
+        assert_eq!(p["frames"], json!([1, 10, 20]));
+
+        // Malformed empty item and empty string fail with clear fix_hint
+        let err = coerce_params(&spec, &tokens(&["--objects", "Hero,"])).unwrap_err();
+        assert!(err.message.contains("empty item"), "{err:?}");
+        assert!(err.fix_hint.as_deref().is_some_and(|h| !h.is_empty()));
+
+        let err = coerce_params(&spec, &tokens(&["--objects", ""])).unwrap_err();
+        assert!(err.fix_hint.as_deref().is_some_and(|h| !h.is_empty()));
+
+        let err = coerce_params(&spec, &tokens(&["--frames", "1,abc"])).unwrap_err();
+        assert!(err.message.contains("invalid integer item"), "{err:?}");
     }
 
     #[test]

@@ -433,3 +433,19 @@ test "parse_run_opts handles --preset workbench|wireframe, device_explicit, and 
     assert err_msg.contains("BA404")
     assert err_msg.contains("--preset")
 }
+
+test "parse_run_opts accepts --reset and blood_compile_fix_hint is actionable" {
+    let args = Vec.new<str>()
+    args.push("scene.blood")
+    args.push("--reset")
+    let opts = parse_run_opts(args)?
+    assert opts.reset
+    assert opts.script == "scene.blood"
+    assert blood_compile_fix_hint("syntax error: let mut x = 1").contains("let mut")
+    assert blood_compile_fix_hint("unknown module helper").contains("Sibling")
+    assert blood_compile_fix_hint("expected 3 arguments, found 2").contains("Argument count")
+    assert blood_compile_fix_hint("rejected unbound_name: foo is not bound").contains("Unbound")
+    assert blood_compile_fix_hint("unhandled effect baku.Baku").contains("needs {")
+    assert blood_compile_fix_hint("type mismatch: expected f32, found i32").contains("Type mismatch")
+    assert blood_compile_fix_hint("other error").contains("ba guide blood")
+}

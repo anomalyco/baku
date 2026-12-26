@@ -413,8 +413,9 @@ pub fn cli_program_run_rpc(globals: &Globals, req_kv: &[(String, String)]) -> i3
                 expected_abi_tag = v.trim().parse::<u64>().ok();
             }
             "display_name" => opts.script = v.clone(),
+            "reset" => opts.reset = v == "1" || v.eq_ignore_ascii_case("true"),
             // Accepted metadata keys not forwarded as unknown `program.run` params.
-            "start_ns" | "direct" | "engine" | "camera" | "reset" | "keep_cube" | "timeout_ms" => {}
+            "start_ns" | "direct" | "engine" | "camera" | "keep_cube" | "timeout_ms" => {}
             _ => {}
         }
     }
@@ -431,10 +432,10 @@ pub fn cli_program_run_rpc(globals: &Globals, req_kv: &[(String, String)]) -> i3
     });
 
     if let Some(msg) = compile_error {
-        let mut err = CliError::new("BLOOD_COMPILE_ERROR", msg);
-        if let Some(hint) = compile_hint {
-            err = err.with_hint(hint);
-        }
+        let hint = compile_hint
+            .filter(|h| !h.trim().is_empty())
+            .unwrap_or_else(|| blood_compile::compile_error_fix_hint(&msg));
+        let err = CliError::new("BLOOD_COMPILE_ERROR", msg).with_hint(hint);
         out::print_error(&err, globals.pretty);
         return err.exit;
     }
@@ -1287,8 +1288,9 @@ fn daemon_command(
         return error.exit;
     }
 
-    // Named sessions the CLI may start get one recovery through the supervisor.
-    let can_start = globals.socket.is_none() && start.can_start();
+    // Named sessions the CLI may start (or recover, once already resolved) get one recovery
+    // through the supervisor.
+    let can_start = globals.socket.is_none() && start.can_recover();
     let mut recovered = false;
     let mut connection = match client::Client::connect(&resolved.socket_path) {
         Ok(connection) => connection,

@@ -5107,8 +5107,15 @@ fn add_bump_chain(
 }
 
 fn create_material_handle(engine: &mut NativeEngine, name: &str) -> Result<Handle> {
+    if name.is_empty() || name.contains('\0') {
+        return Err(invalid(&format!(
+            "invalid material name '{name}': name must be non-empty and contain no NUL bytes"
+        )));
+    }
     if material_name_exists(engine, name) {
-        return Err(invalid("invalid or duplicate material name"));
+        return Err(invalid(&format!(
+            "duplicate material name '{name}': a material named '{name}' already exists in this scene"
+        )));
     }
     engine.create(Kind::Material, name).map_err(shim_err)
 }

@@ -197,6 +197,18 @@ fn operation(op: &str) -> Result<Value> {
 }
 
 pub fn request(project: &Path, input: Value) -> Result<Value> {
+    request_with_media_root(project, None, input)
+}
+
+/// Run an edit request with an optional secondary media root (such as the
+/// invoking shell's working directory for `ba edit conform`). Project-relative
+/// paths always win; `media_root` is only consulted for `build` with `conform`
+/// when a relative media path is absent from `project`.
+pub fn request_with_media_root(
+    project: &Path,
+    media_root: Option<&Path>,
+    input: Value,
+) -> Result<Value> {
     let Request {
         gpu,
         action,
@@ -224,7 +236,13 @@ pub fn request(project: &Path, input: Value) -> Result<Value> {
         }
         return Ok(help());
     }
-    let p = Project::open(project)?.with_gpu(gpu.unwrap_or(true));
+    let mut p = Project::open(project)?.with_gpu(gpu.unwrap_or(true));
+    if let Some(mr) = media_root
+        && action == "build"
+        && args.get("conform").is_some()
+    {
+        p = p.with_media_root(mr)?;
+    }
     match action.as_str() {
         "summary" | "project.open" | "project.summary" => {
             let Inspect { scene, media } = from_value(args)?;

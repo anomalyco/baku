@@ -378,9 +378,13 @@ pub unsafe extern "C" fn ba_scene_rounded_box(
     }
     film::edit(scene, |d| {
         let out = pointer(out)?;
+        let name = unsafe { text(name)? };
         let base = unpack(&film::primitive(0, x, y, z, 0)?);
-        let geometry = pack(model::bevel(&base, radius, segments as usize).map_err(engine)?)?;
-        let id = film::insert_mesh(d, unsafe { text(name)? }, geometry, true)?;
+        let geometry = pack(
+            model::bevel(&base, radius, segments as usize)
+                .map_err(|e| engine(anyhow::anyhow!("bevel on object '{name}': {e:#}")))?,
+        )?;
+        let id = film::insert_mesh(d, name, geometry, true)?;
         unsafe { out.write(id) };
         Ok(())
     })
@@ -1260,9 +1264,12 @@ pub unsafe extern "C" fn ba_scene_modify(
         if !(x.is_finite() && y.is_finite()) {
             return Err(invalid("nonfinite modifier"));
         }
-        let base = unpack(&film::mesh(d, id)?.geometry);
+        let mesh_entry = film::mesh(d, id)?;
+        let obj_name = mesh_entry.name.clone();
+        let base = unpack(&mesh_entry.geometry);
         let result = match op.as_str() {
-            "bevel" => model::bevel(&base, x, n as usize),
+            "bevel" => model::bevel(&base, x, n as usize)
+                .map_err(|e| anyhow::anyhow!("bevel on object '{obj_name}': {e:#}")),
             "subsurf" => model::subsurf(&base, n),
             "displace" => model::displace(base, x, y, n),
             "x" | "y" | "z" | "X" | "Y" | "Z" => model::mirror(&base, &op, x),

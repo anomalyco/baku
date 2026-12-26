@@ -69,8 +69,25 @@ impl PngImages {
                 }
             }
         };
+        if paths.is_empty() {
+            if let Self::Path(raw) = self {
+                let primary = project.directory().join(raw);
+                if let Some((mr, _)) = &project.media_root {
+                    anyhow::bail!(
+                        "no matching image files for '{raw}' (searched '{}' and '{}')",
+                        primary.display(),
+                        mr.join(raw).display()
+                    );
+                }
+                anyhow::bail!(
+                    "no matching image files for '{raw}' (searched '{}')",
+                    primary.display()
+                );
+            }
+            anyhow::bail!("expected 1..=1000000 image files");
+        }
         ensure!(
-            (1..=1_000_000).contains(&paths.len()),
+            paths.len() <= 1_000_000,
             "expected 1..=1000000 image files"
         );
         for path in &paths {
@@ -96,11 +113,20 @@ fn supported(path: &Path) -> bool {
 }
 
 fn scan(project: &Project, dir: &str, pattern: &str, range: Option<Range>) -> Result<Vec<String>> {
-    let root = if dir.is_empty() {
-        project.directory().to_owned()
-    } else {
-        project.media(dir)?
-    };
+    if dir.is_empty() {
+        let found = scan_dir(project.directory(), dir, pattern, range)?;
+        if found.is_empty()
+            && let Some((mr, _)) = &project.media_root
+        {
+            return scan_dir(mr, dir, pattern, range);
+        }
+        return Ok(found);
+    }
+    let root = project.media(dir)?;
+    scan_dir(&root, dir, pattern, range)
+}
+
+fn scan_dir(root: &Path, dir: &str, pattern: &str, range: Option<Range>) -> Result<Vec<String>> {
     let mut all = Vec::new();
     for entry in fs::read_dir(root)? {
         let entry = entry?;
@@ -324,6 +350,73 @@ mod tests {
     use super::*;
     use image::{Rgb, RgbImage};
     use serde_json::{from_value, json};
+
+    #[test]
+    fn conform_resolves_cwd_relative_media_and_rejects_traversal() -> Result<()> {
+        let cwd = tempfile::tempdir()?;
+        let proj_dir = cwd.path().join("reel");
+        fs::create_dir(&proj_dir)?;
+        fs::create_dir(cwd.path().join("frames"))?;
+        RgbImage::from_pixel(16, 16, Rgb([10, 20, 30]))
+            .save(cwd.path().join("frames/f0.png"))?;
+        RgbImage::from_pixel(16, 16, Rgb([40, 50, 60]))
+            .save(cwd.path().join("frames/f1.png"))?;
+        let mut wav = hound::WavWriter::create(
+            cwd.path().join("mix.wav"),
+            hound::WavSpec {
+                channels: 1,
+                sample_rate: 48000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )?;
+        for _ in 0..4000 {
+            wav.write_sample(0i16)?;
+        }
+        wav.finalize()?;
+
+        // Without media_root, project-only lookup fails and names the searched path.
+        let strict = Project::open(&proj_dir)?;
+        let err = PngImages::Path("frames/*.png".into())
+            .paths(&strict, None)
+            .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("reel/frames"), "expected searched path in: {msg}");
+
+        // With media_root = cwd, both --images and --audio resolve cleanly and seal into reel/.
+        let p = Project::open(&proj_dir)?.with_media_root(cwd.path())?;
+        let conform: Conform = from_value(json!({
+            "canvas": [16, 16],
+            "clips": [{"images": "frames/*.png"}],
+            "audio": {"path": "mix.wav"}
+        }))?;
+        let cut = conform.timeline(&p)?;
+        p.conform(cut, None)?;
+
+        // Project-relative wins over cwd-relative when both exist.
+        fs::create_dir(proj_dir.join("frames"))?;
+        RgbImage::from_pixel(16, 16, Rgb([99, 99, 99]))
+            .save(proj_dir.join("frames/only_proj.png"))?;
+        assert_eq!(
+            PngImages::Path("frames/*.png".into()).paths(&p, None)?,
+            ["frames/only_proj.png"]
+        );
+
+        // Missing media prints both searched paths.
+        let missing = p.media("nope.wav").unwrap_err();
+        let m = format!("{missing:#}");
+        assert!(
+            m.contains(&proj_dir.join("nope.wav").display().to_string())
+                && m.contains(&cwd.path().join("nope.wav").display().to_string()),
+            "expected both searched paths in: {m}"
+        );
+
+        // Path traversal and absolute paths remain strictly rejected.
+        assert!(p.media("../secret.wav").is_err());
+        assert!(p.media("/etc/passwd").is_err());
+        assert!(PngImages::Path("../*.png".into()).paths(&p, None).is_err());
+        Ok(())
+    }
 
     #[test]
     fn directory_glob_and_strict_numbered_range() -> Result<()> {

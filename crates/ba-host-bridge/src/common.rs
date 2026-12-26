@@ -580,7 +580,18 @@ fn run_process(payload: &[u8]) -> i32 {
     if !cwd.is_empty() {
         cmd.current_dir(cwd);
     }
+    let user_set_blood_cache =
+        std::env::var_os("BLOOD_CACHE_DIR").is_some_and(|v| !v.is_empty());
     for (k, v) in env_kv {
+        if k == "BLOOD_CACHE_DIR" && !v.is_empty() && !user_set_blood_cache {
+            let dir = std::path::Path::new(&v);
+            let _ = std::fs::create_dir_all(dir);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+            }
+        }
         cmd.env(k, v);
     }
     match cmd.output() {

@@ -1256,15 +1256,26 @@ pub unsafe extern "C" fn ba_scene_material(
         let name = unsafe { text(name)? };
         let m = unsafe { pointer(mat.cast_mut())?.read() };
         let out = pointer(out)?;
-        if d.scene.materials.iter().any(|s| s.name == name)
-            || !nonnegative(m.rgb)
+        if name.is_empty() || name.contains('\0') {
+            return Err(invalid(&format!(
+                "invalid material name '{name}': name must be non-empty and contain no NUL bytes"
+            )));
+        }
+        if d.scene.materials.iter().any(|s| s.name == name) {
+            return Err(invalid(&format!(
+                "duplicate material name '{name}': a material named '{name}' already exists in this scene"
+            )));
+        }
+        if !nonnegative(m.rgb)
             || !nonnegative(m.emission)
             || !nonnegative([m.strength, m.noise_scale])
             || ![m.metallic, m.roughness, m.transmission, m.bump]
                 .into_iter()
                 .all(|v| (0.0..=1.0).contains(&v))
         {
-            return Err(invalid("invalid or duplicate material"));
+            return Err(invalid(&format!(
+                "invalid material parameters for '{name}': rgb/emission/strength/noise_scale must be finite and >= 0, and metallic/roughness/transmission/bump must be in 0..=1"
+            )));
         }
         let id = i32::try_from(d.scene.materials.len()).map_err(|_| invalid("material count"))?;
         let [r, g, b] = m.rgb;

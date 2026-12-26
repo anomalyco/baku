@@ -23,7 +23,7 @@ Render scene handles to the shared store first.
 Stereo 48 kHz PCM24 stems include fades, automation and ducking before mastering.
 Each stem starts at record sample zero."#;
 
-const USAGE: &str = r#"Usage: ba edit <command> [flags]
+pub(crate) const USAGE: &str = r#"Usage: ba edit <command> [flags]
 
 Native video assembly, labeled contact sheets, multi-stem audio mixing,
 BS.1770-4 mastering, and media/audio inspection (no external tools needed).
@@ -73,6 +73,93 @@ Examples:
   ba edit verify --project reel --stems
   ba edit inspect --project reel --audio shot.mp4
   ba edit inspect --project reel --mix --meter"#;
+
+/// Focused help text for `ba describe edit.<sub>`.
+pub(crate) fn subcommand_help(sub: &str) -> Option<&'static str> {
+    Some(match sub {
+        "conform" => concat!(
+            "Usage: ba edit conform --project DIR --images \"frames/*.png\" [flags]\n\n",
+            "Assemble an image sequence (PNG/EXR/JPG/WebP) and optional audio into a verified\n",
+            "faststart MP4. Relative --images and --audio paths are resolved against --project\n",
+            "first, then the current working directory (without allowing '..' traversal).\n\n",
+            "Flags:\n",
+            "  --project DIR        Project directory (created if missing; default '.')\n",
+            "  --images GLOB|DIR    Image glob or directory (e.g. \"frames/*.png\")\n",
+            "  --hold N             Extra frames to hold the final image\n",
+            "  --fps N | --rate N/D Frame rate (default 24/1)\n",
+            "  --size WxH           Canvas resolution (default 1920x1080)\n",
+            "  --audio FILE         Optional audio track (e.g. mix.wav)\n",
+            "  --fade-out-ms MS     Audio fade-out duration in milliseconds (requires --audio)\n",
+            "  --lufs DB            BS.1770-4 integrated loudness target (e.g. -16)\n",
+            "  --true-peak DBTP     True-peak ceiling in dBTP (e.g. -1.5)\n",
+            "  --out FILE           Copy the built master MP4 to FILE\n",
+            "  --rev N              Expected revision when replacing an existing conform\n",
+            "  --gpu auto|true|false Enable or disable GPU encoding/compositing\n\n",
+            "Example:\n",
+            "  ba edit conform --project reel --images \"frames/*.png\" --fps 24 --size 1280x720 --audio mix.wav --fade-out-ms 25 --lufs -16 --out shot.mp4\n",
+        ),
+        "sheet" => concat!(
+            "Usage: ba edit sheet --project DIR [--images \"frames/*.png\"] [--cols 3] [--rows 3] [--labels] [--out contact.png] [--rev N]\n\n",
+            "Build a review contact sheet from an edit project or an image glob.\n",
+        ),
+        "stem" | "stem.set" => concat!(
+            "Usage: ba edit stem set --project DIR --id ID --role dialogue|music|sfx|ambience --source FILE [flags]\n\n",
+            "Add or update a 48 kHz audio stem (with fades and ducking).\n",
+            "Flags: [--at SAMPLES] [--gain-db DB] [--fade-in-ms MS] [--fade-out-ms MS] [--duck-by KEY_ID --duck-db DB] [--rev N] [--op-id KEY]\n",
+            "Remove with: ba edit stem remove --project DIR --id ID [--rev N] [--op-id KEY]\n",
+        ),
+        "stem.remove" => concat!(
+            "Usage: ba edit stem remove --project DIR --id ID [--rev N] [--op-id KEY]\n\n",
+            "Remove an audio stem from the project timeline.\n",
+        ),
+        "master" => concat!(
+            "Usage: ba edit master --project DIR [--lufs -16] [--true-peak -1.5] [--rev N] [--op-id KEY]\n\n",
+            "Set BS.1770-4 integrated loudness target and true-peak ceiling.\n",
+        ),
+        "overlay" | "overlay.set" => concat!(
+            "Usage: ba edit overlay set --project DIR --id ID --path FILE --start FRAME --end FRAME [--fade-in N] [--fade-out N] [--z N] [--rev N] [--op-id KEY]\n\n",
+            "Add or update a picture overlay (title/end card, watermark).\n",
+            "Remove with: ba edit overlay remove --project DIR --id ID [--rev N] [--op-id KEY]\n",
+        ),
+        "overlay.remove" => concat!(
+            "Usage: ba edit overlay remove --project DIR --id ID [--rev N] [--op-id KEY]\n\n",
+            "Remove a picture overlay from the project timeline.\n",
+        ),
+        "take" | "take.pick" => concat!(
+            "Usage: ba edit take pick --project DIR --shot SHOT --take TAKE [--rev N] [--op-id KEY]\n\n",
+            "Select the active take for a shot.\n",
+        ),
+        "inspect" => concat!(
+            "Usage: ba edit inspect --project DIR [--audio FILE] [--mix] [--meter] [--shot ID] [--range A:B]\n\n",
+            "Inspect project state, audio/video file levels, mix, or per-stem meters.\n",
+        ),
+        "init" => concat!(
+            "Usage: ba edit init --project DIR [--fps 24 | --rate 24/1] [--size 1920x1080]\n\n",
+            "Create a new edit project directory.\n",
+        ),
+        "build" => concat!(
+            "Usage: ba edit build --project DIR [--rev N] [--out FILE] [--gpu auto|true|false]\n\n",
+            "Rebuild the verified faststart master MP4, reusing unchanged GOPs and audio.\n",
+        ),
+        "verify" => concat!(
+            "Usage: ba edit verify --project DIR [--stems] [--rev N]\n\n",
+            "Verify the published master MP4, audio levels, and beats.\n",
+        ),
+        "sync" => concat!(
+            "Usage: ba edit sync --project DIR [--pick-latest]\n\n",
+            "Import completed rendered takes into the edit project.\n",
+        ),
+        "resolve" => concat!(
+            "Usage: ba edit resolve SHOT [--project DIR] [--source REL_BLEND]\n\n",
+            "Resolve a shot's source .blend path.\n",
+        ),
+        "export" => EXPORT_HELP,
+        "mix" => ba_edit::MIX_HELP,
+        "summary" | "get" | "undo" | "redo" | "deltas" | "index" | "snapshot"
+        | "snapshot.save" | "snapshot.restore" | "snapshot.diff" => USAGE,
+        _ => return None,
+    })
+}
 
 struct ImageSheetSpec {
     project: PathBuf,
@@ -876,6 +963,9 @@ pub(crate) fn run(globals: &Globals, tokens: &[String]) -> i32 {
             }
             let mut val = if input["action"] == "export" {
                 export(project, input)?
+            } else if input["action"] == "build" && input["args"].get("conform").is_some() {
+                let cwd = std::env::current_dir().ok();
+                ba_edit::request_with_media_root(&project, cwd.as_deref(), input).map_err(failure)?
             } else {
                 ba_edit::request(&project, input).map_err(failure)?
             };

@@ -350,9 +350,25 @@ fn lookup(globals: &Globals, args: &[String], allow_topics: bool) -> i32 {
         }
         return 0;
     }
+    if let Some((text, alias_of)) = cli_describe_extra(&name) {
+        if as_json {
+            let mut body = json!({"name": name, "usage": text});
+            if let Some(target) = alias_of {
+                body["alias_of"] = json!(target);
+            }
+            output::print_json(&body, globals.pretty);
+        } else {
+            output::print_text(&text);
+        }
+        return 0;
+    }
 
+    let lookup_name = match name.as_str() {
+        "lint" => "scene.lint",
+        other => other,
+    };
     let registry = SpecRegistry::load_all();
-    let Some(spec) = registry.describable(&name) else {
+    let Some(spec) = registry.describable(lookup_name) else {
         let result = if allow_topics {
             topic(&name)
         } else {
@@ -462,6 +478,119 @@ pub fn search(globals: &Globals, args: &[String]) -> i32 {
     } else {
         0
     }
+}
+
+/// Help text for CLI-only frontends (`run`, `edit`, `edit.*`) and native
+/// extension RPC commands (`ext.v2.*`) that are not in `SpecRegistry`.
+fn cli_describe_extra(name: &str) -> Option<(String, Option<&'static str>)> {
+    if name == "run" {
+        let mut text = crate::shape_guide::lookup("run")?;
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str("\nRPC equivalent: program.run (run `ba describe program.run --full`).\n");
+        return Some((text, Some("program.run")));
+    }
+    if name == "edit" {
+        return Some((format!("{}\n", crate::edit::USAGE), None));
+    }
+    if let Some(sub) = name.strip_prefix("edit.") {
+        let text = crate::edit::subcommand_help(sub)?;
+        let owned = if text.ends_with('\n') {
+            text.to_string()
+        } else {
+            format!("{text}\n")
+        };
+        return Some((owned, None));
+    }
+    ext_v2_help(name).map(|text| (text.to_string(), None))
+}
+
+fn ext_v2_help(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "ext.v2" => concat!(
+            "ext.v2 — native v2 (BEV2) extension RPC commands\n\n",
+            "Commands:\n",
+            "  ext.v2.discover   Discover and load native v2 extensions from configured/extra dirs\n",
+            "  ext.v2.load       Load a single native v2 extension shared library by path\n",
+            "  ext.v2.list       List loaded native v2 extensions\n",
+            "  ext.v2.call       Invoke a native v2 extension op atomically with binary payload\n",
+            "  ext.v2.state_get  Read a binary state slot from an entity or scene\n",
+            "  ext.v2.state_set  Write a binary state slot on an entity or scene\n",
+            "  ext.v2.panel      Build a BPN2 UI panel payload for a panel_id\n",
+            "  ext.v2.overlay    Build a BOV1 viewport overlay payload for an overlay_id\n",
+            "  ext.v2.eval       Run a BEV2 evaluator hook with slot_bytes and inputs\n\n",
+            "CLI frontend: ba ext <native-list|call|state-get|state-set|...> (see `ba ext --help`).\n",
+        ),
+        "ext.v2.discover" => concat!(
+            "ext.v2.discover — discover and load native v2 extensions\n\n",
+            "Params:\n",
+            "  dirs (string[], optional)  Extra directories to scan for extension.toml manifests\n",
+            "Returns: { extensions, count }\n",
+        ),
+        "ext.v2.load" => concat!(
+            "ext.v2.load — load a native v2 extension library\n\n",
+            "Params:\n",
+            "  path (string, required)  Path to the extension shared library or directory\n",
+            "Returns: extension info object\n",
+        ),
+        "ext.v2.list" => concat!(
+            "ext.v2.list — list loaded native v2 extensions (auto-discovers if empty)\n\n",
+            "Params: none\n",
+            "Returns: { extensions, count }\n",
+            "CLI: ba ext native-list\n",
+        ),
+        "ext.v2.call" => concat!(
+            "ext.v2.call — invoke a native v2 extension operation atomically (rolls back on error)\n\n",
+            "Params:\n",
+            "  op    (string, required)  Registered extension operation name\n",
+            "  bytes (bytes, optional)   Binary request payload (base64 string, hex, or byte array)\n",
+            "Returns: { ok, op, byte_len, blake3, bytes_b64 }\n",
+            "CLI: ba ext call <op> [--hex <HEX> | --b64 <B64> | --file <PATH>]\n",
+        ),
+        "ext.v2.state_get" => concat!(
+            "ext.v2.state_get — read a binary extension state slot\n\n",
+            "Params:\n",
+            "  slot_id (string, required)  State slot identifier\n",
+            "  entity  (string, optional)  Target entity name (default \"\" for scene-level slot)\n",
+            "Returns: { found, entity, slot_id, byte_len, blake3?, bytes_b64? }\n",
+            "CLI: ba ext state-get [entity] <slot_id>\n",
+        ),
+        "ext.v2.state_set" => concat!(
+            "ext.v2.state_set — write a binary extension state slot\n\n",
+            "Params:\n",
+            "  slot_id (string, required)  State slot identifier\n",
+            "  entity  (string, optional)  Target entity name (default \"\" for scene-level slot)\n",
+            "  bytes   (bytes, optional)   Binary slot payload\n",
+            "Returns: { ok, entity, slot_id, byte_len, blake3 }\n",
+            "CLI: ba ext state-set [entity] <slot_id> [--hex <HEX> | --b64 <B64> | --file <PATH>]\n",
+        ),
+        "ext.v2.panel" => concat!(
+            "ext.v2.panel — build a BPN2 panel payload from an extension\n\n",
+            "Params:\n",
+            "  panel_id (string, required)  Panel identifier\n",
+            "  entity   (string, optional)  Target entity name (default \"\")\n",
+            "Returns: { panel_id, byte_len, blake3, bytes_b64 }\n",
+        ),
+        "ext.v2.overlay" => concat!(
+            "ext.v2.overlay — build a BOV1 viewport overlay payload from an extension\n\n",
+            "Params:\n",
+            "  overlay_id (string, required)  Overlay identifier\n",
+            "  entity     (string, optional)  Target entity name (default \"\")\n",
+            "  frame      (number, optional)  Evaluation frame (default: current scene frame)\n",
+            "Returns: { overlay_id, byte_len, blake3, bytes_b64 }\n",
+        ),
+        "ext.v2.eval" => concat!(
+            "ext.v2.eval — run a BEV2 evaluator hook\n\n",
+            "Params:\n",
+            "  eval_id    (string, required)  Evaluator identifier\n",
+            "  frame      (number, optional)  Evaluation frame (default: current scene frame)\n",
+            "  slot_bytes (bytes, optional)   Binary state slot payload\n",
+            "  inputs     (bytes, optional)   Binary evaluator inputs payload\n",
+            "Returns: { eval_id, byte_len, blake3, bytes_b64 }\n",
+        ),
+        _ => return None,
+    })
 }
 
 /// `ba describe --errors`: every error code with its meaning, typical fix and retryability.
