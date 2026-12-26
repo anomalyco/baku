@@ -914,6 +914,20 @@ fn quantize_unit(value: f32) -> f64 {
     f64::from(value.clamp(0.0, 1.0))
 }
 
+fn normalized_png_height(baked: &BakedSnowMaps, idx: usize) -> f64 {
+    if baked.covered_count == 0 || !baked.filled.get(idx).copied().unwrap_or(false) {
+        return 0.0;
+    }
+    let lo = f64::from(baked.height_min);
+    let hi = f64::from(baked.height_max);
+    let span = hi - lo;
+    if span > 0.0 && span.is_finite() {
+        ((f64::from(baked.height_m[idx]) - lo) / span).clamp(0.0, 1.0)
+    } else {
+        1.0
+    }
+}
+
 fn encode_map_png(
     baked: &BakedSnowMaps,
     map: &str,
@@ -932,38 +946,38 @@ fn encode_map_png(
                 }),
         );
         {
-            let mut push = |value: f32| match depth {
+            let mut push = |value: f64| match depth {
                 png::BitDepth::Sixteen => {
-                    let sample = (quantize_unit(value) * 65535.0).round() as u16;
+                    let sample = (value.clamp(0.0, 1.0) * 65535.0).round() as u16;
                     bytes.extend_from_slice(&sample.to_be_bytes());
                 }
                 _ => {
-                    bytes.push((quantize_unit(value) * 255.0).round() as u8);
+                    bytes.push((value.clamp(0.0, 1.0) * 255.0).round() as u8);
                 }
             };
-            for (idx, &height) in baked.height_m.iter().enumerate() {
+            for idx in 0..texels {
                 match map {
-                    "height" => push(height),
+                    "height" => push(normalized_png_height(baked, idx)),
                     "normal" => {
                         let normal = baked.normal[idx];
-                        push(normal[0]);
-                        push(normal[1]);
-                        push(normal[2]);
+                        push(quantize_unit(normal[0]));
+                        push(quantize_unit(normal[1]));
+                        push(quantize_unit(normal[2]));
                         push(1.0);
                     }
                     "delta" => {
                         for value in baked.delta[idx] {
-                            push(value);
+                            push(quantize_unit(value));
                         }
                     }
                     "stain" => {
                         for value in baked.stain[idx] {
-                            push(value);
+                            push(quantize_unit(value));
                         }
                     }
                     "soak" => {
                         for value in baked.soak[idx] {
-                            push(value);
+                            push(quantize_unit(value));
                         }
                     }
                     other => return Err(anyhow::anyhow!("unknown snow bake map '{other}'")),
@@ -1276,4 +1290,216 @@ pub unsafe extern "C" fn ba_scene_snow_bake_maps(
             })
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn push_quad(mesh: &mut SnowMesh, x0: f32, x1: f32, y0: f32, y1: f32, z: f32) {
+        let base = mesh.positions.len() as u32;
+        for p in [[x0, y0, z], [x1, y0, z], [x1, y1, z], [x0, y1, z]] {
+            mesh.positions.push(p);
+            mesh.normals.push([0.0, 0.0, 1.0]);
+            mesh.surface.push([0.0; 4]);
+        }
+        mesh.indices
+            .extend([base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+
+    fn decode_png16_gray(path: &std::path::Path) -> (u32, u32, Vec<u16>) {
+        let bytes = std::fs::read(path).expect("read png");
+        let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+        let mut reader = decoder.read_info().expect("png info");
+        let mut buf = vec![0u8; reader.output_buffer_size().expect("buf size")];
+        let info = reader.next_frame(&mut buf).expect("png frame");
+        assert_eq!(info.color_type, png::ColorType::Grayscale);
+        assert_eq!(info.bit_depth, png::BitDepth::Sixteen);
+        let raw = &buf[..info.buffer_size()];
+        let samples: Vec<u16> = raw
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        (info.width, info.height, samples)
+    }
+
+    #[test]
+    fn png16_height_normalizes_negative_and_multi_meter_ranges() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+
+        // Case 1: entire snow cover below z = 0 m, with uncovered background outside margin.
+        let mut neg = SnowMesh::default();
+        push_quad(&mut neg, -1.0, -0.5, -1.0, 1.0, -0.156);
+        push_quad(&mut neg, -0.5, 0.0, -1.0, 1.0, -0.063);
+        let out_neg = tmp.path().join("neg");
+        let res = bake_snow_maps_from_meshes(
+            None,
+            &neg,
+            None,
+            Some(([-1.0, -1.0, -1.0], [1.0, 1.0, 1.0])),
+            &json!({
+                "output_dir": out_neg,
+                "maps": ["height"],
+                "format": "png16",
+                "width": 8,
+                "height": 4,
+                "margin_px": 1,
+            }),
+        )
+        .expect("bake negative snow");
+        let h_min = res["height_min"].as_f64().unwrap();
+        let h_max = res["height_max"].as_f64().unwrap();
+        assert!((h_min - (-0.156)).abs() < 1e-4, "height_min={h_min}");
+        assert!((h_max - (-0.063)).abs() < 1e-4, "height_max={h_max}");
+        let (w, h, px) = decode_png16_gray(&out_neg.join("height.png"));
+        assert_eq!((w, h), (8, 4));
+        // Cols 0..2 cover [-1.0, -0.5] at height_min -> 0.
+        assert_eq!(px[0], 0);
+        assert_eq!(px[1], 0);
+        // Cols 2..4 cover [-0.5, 0.0] at height_max -> 65535.
+        assert_eq!(px[2], 65535);
+        assert_eq!(px[3], 65535);
+        // Col 4 is within margin_px=1 of col 3 -> dilated 65535.
+        assert_eq!(px[4], 65535);
+        // Cols 5..8 are uncovered background outside margin -> 0 (not 65535!).
+        assert_eq!(px[5], 0);
+        assert_eq!(px[7], 0);
+
+        // Case 2: snow spanning below 0 m to above 1 m (-0.5 m .. 1.5 m, mid 0.5 m).
+        let mut span = SnowMesh::default();
+        push_quad(&mut span, -1.0, -0.34, -1.0, 1.0, -0.5);
+        push_quad(&mut span, -0.34, 0.34, -1.0, 1.0, 0.5);
+        push_quad(&mut span, 0.34, 1.0, -1.0, 1.0, 1.5);
+        let out_span = tmp.path().join("span");
+        let res = bake_snow_maps_from_meshes(
+            None,
+            &span,
+            None,
+            Some(([-1.0, -1.0, -1.0], [1.0, 1.0, 2.0])),
+            &json!({
+                "output_dir": out_span,
+                "maps": ["height"],
+                "format": "png16",
+                "width": 6,
+                "height": 2,
+                "margin_px": 0,
+            }),
+        )
+        .expect("bake spanning snow");
+        let h_min = res["height_min"].as_f64().unwrap();
+        let h_max = res["height_max"].as_f64().unwrap();
+        assert!((h_min - (-0.5)).abs() < 1e-4);
+        assert!((h_max - 1.5).abs() < 1e-4);
+        let (_, _, px) = decode_png16_gray(&out_span.join("height.png"));
+        let reconstruct = |sample: u16| h_min + (f64::from(sample) / 65535.0) * (h_max - h_min);
+        assert!((reconstruct(px[0]) - (-0.5)).abs() < 1e-3);
+        assert!((reconstruct(px[3]) - 0.5).abs() < 1e-3);
+        assert!((reconstruct(px[5]) - 1.5).abs() < 1e-3);
+
+        // Case 3: flat snow below 0 m still writes non-zero covered texels and zero background.
+        let mut flat = SnowMesh::default();
+        push_quad(&mut flat, -1.0, 0.0, -1.0, 1.0, -0.5);
+        let out_flat = tmp.path().join("flat");
+        bake_snow_maps_from_meshes(
+            None,
+            &flat,
+            None,
+            Some(([-1.0, -1.0, -1.0], [1.0, 1.0, 1.0])),
+            &json!({
+                "output_dir": out_flat,
+                "maps": ["height"],
+                "format": "png16",
+                "width": 4,
+                "height": 2,
+                "margin_px": 0,
+            }),
+        )
+        .expect("bake flat negative snow");
+        let (_, _, px) = decode_png16_gray(&out_flat.join("height.png"));
+        assert_eq!(px[0], 65535);
+        assert_eq!(px[1], 65535);
+        assert_eq!(px[2], 0);
+        assert_eq!(px[3], 0);
+
+        // Case 4: png8 uses the same [height_min, height_max] normalization.
+        let out_neg8 = tmp.path().join("neg8");
+        bake_snow_maps_from_meshes(
+            None,
+            &neg,
+            None,
+            Some(([-1.0, -1.0, -1.0], [1.0, 1.0, 1.0])),
+            &json!({
+                "output_dir": out_neg8,
+                "maps": ["height"],
+                "format": "png8",
+                "width": 8,
+                "height": 4,
+                "margin_px": 0,
+            }),
+        )
+        .expect("bake negative snow png8");
+        let bytes = std::fs::read(out_neg8.join("height.png")).expect("read png8");
+        let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+        let mut reader = decoder.read_info().expect("png8 info");
+        let mut buf = vec![0u8; reader.output_buffer_size().expect("buf size")];
+        let info = reader.next_frame(&mut buf).expect("png8 frame");
+        assert_eq!(info.color_type, png::ColorType::Grayscale);
+        assert_eq!(info.bit_depth, png::BitDepth::Eight);
+        let px8 = &buf[..info.buffer_size()];
+        assert_eq!(px8[0], 0);
+        assert_eq!(px8[2], 255);
+        assert_eq!(px8[5], 0);
+
+        // Case 5: high-elevation snow (2500.00..2500.05 m) preserves f64 precision in png16,
+        // while exr32 keeps raw signed world metres.
+        let mut high = SnowMesh::default();
+        push_quad(&mut high, -1.0, 0.0, -1.0, 1.0, 2500.0);
+        push_quad(&mut high, 0.0, 1.0, -1.0, 1.0, 2500.05);
+        let out_high = tmp.path().join("high");
+        let res_high = bake_snow_maps_from_meshes(
+            None,
+            &high,
+            None,
+            Some(([-1.0, -1.0, 2499.0], [1.0, 1.0, 2501.0])),
+            &json!({
+                "output_dir": out_high,
+                "maps": ["height"],
+                "format": "png16",
+                "width": 4,
+                "height": 2,
+                "margin_px": 0,
+            }),
+        )
+        .expect("bake high-elevation snow");
+        assert!((res_high["height_min"].as_f64().unwrap() - 2500.0).abs() < 1e-3);
+        assert!((res_high["height_max"].as_f64().unwrap() - 2500.05).abs() < 1e-3);
+        let (_, _, px_high) = decode_png16_gray(&out_high.join("height.png"));
+        assert_eq!(px_high[0], 0);
+        assert_eq!(px_high[3], 65535);
+
+        let out_exr = tmp.path().join("neg_exr");
+        bake_snow_maps_from_meshes(
+            None,
+            &neg,
+            None,
+            Some(([-1.0, -1.0, -1.0], [1.0, 1.0, 1.0])),
+            &json!({
+                "output_dir": out_exr,
+                "maps": ["height"],
+                "format": "exr32",
+                "width": 8,
+                "height": 4,
+                "margin_px": 0,
+            }),
+        )
+        .expect("bake negative snow exr32");
+        let exr_img = exr::prelude::read_first_flat_layer_from_file(out_exr.join("height.exr"))
+            .expect("decode exr32");
+        let ch = &exr_img.layer_data.channel_data.list[0];
+        let exr::image::FlatSamples::F32(ref samples) = ch.sample_data else {
+            panic!("expected f32 EXR samples");
+        };
+        assert!((samples[0] - (-0.156)).abs() < 1e-4);
+        assert!((samples[2] - (-0.063)).abs() < 1e-4);
+    }
 }

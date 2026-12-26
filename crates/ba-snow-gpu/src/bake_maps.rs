@@ -49,6 +49,8 @@ pub struct BakedSnowMaps {
     pub width: u32,
     pub height: u32,
     pub covered: Vec<bool>,
+    /// Texels populated either by direct snow coverage or by margin dilation.
+    pub filled: Vec<bool>,
     pub covered_count: u64,
     pub height_m: Vec<f32>,
     pub height_min: f32,
@@ -576,7 +578,6 @@ fn finalize_metrics(out: &mut BakedSnowMaps) {
 fn dilate_margin(out: &mut BakedSnowMaps, margin_px: u32) {
     let width = out.width as usize;
     let height = out.height as usize;
-    let mut filled = out.covered.clone();
     let mut frontier: Vec<usize> = out
         .covered
         .iter()
@@ -607,10 +608,10 @@ fn dilate_margin(out: &mut BakedSnowMaps, margin_px: u32) {
                         continue;
                     }
                     let dst = nr as usize * width + nc as usize;
-                    if filled[dst] {
+                    if out.filled[dst] {
                         continue;
                     }
-                    filled[dst] = true;
+                    out.filled[dst] = true;
                     out.height_m[dst] = height_val;
                     out.normal[dst] = normal_val;
                     out.delta[dst][0] = delta_val[0];
@@ -697,6 +698,7 @@ pub fn bake_maps(
         width: params.width,
         height: params.height,
         covered: vec![false; texels],
+        filled: vec![false; texels],
         covered_count: 0,
         height_m: vec![0.0; texels],
         height_min: 0.0,
@@ -836,6 +838,7 @@ pub fn bake_maps(
         }
     }
     finalize_metrics(&mut out);
+    out.filled.copy_from_slice(&out.covered);
     if params.margin_px > 0 && out.covered_count > 0 {
         dilate_margin(&mut out, params.margin_px);
     }

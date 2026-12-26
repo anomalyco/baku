@@ -454,7 +454,7 @@ fn snow_bake_spec() -> CommandSpec {
         name: "bake.snow".into(),
         category: "bake".into(),
         summary: "Bakes porous-snow height, normal, delta, stain and soak maps from the session's solved snow overlay or cached snow frames.".into(),
-        description: "With snow_index and no cache_dir, the session's Blood snow overlay is sampled at frame, optionally relative to initial_frame, and baked through the target object's UV layout when target is named. With cache_dir, frames saved under that directory are read instead. Width/height default from resolution (512), format defaults to exr32, normal_space to tangent and margin_px to 4. region_min and region_max bound a world-space projection when no target object is named.".into(),
+        description: "With snow_index and no cache_dir, the session's Blood snow overlay is sampled at frame, optionally relative to initial_frame, and baked through the target object's UV layout when target is named. With cache_dir, frames saved under that directory are read instead. Width/height default from resolution (512), format defaults to exr32, normal_space to tangent and margin_px to 4. region_min and region_max bound a world-space projection when no target object is named. Height maps write world metres in exr32, and normalize covered/margin texels linearly over [height_min, height_max] into 0..1 for png16/png8 (decode with height_min + v * (height_max - height_min); flat covered snow encodes as 1 and uncovered background outside margin_px as 0).".into(),
         side_effects: "Writes one image file per requested map under output_dir/{map}.{ext}; does not modify the scene document.".into(),
         cost_hint: "CPU rasterization grows with map resolution, map count and the number of snow particles; cached solves are not re-run.".into(),
         params_schema: json!({
@@ -471,7 +471,7 @@ fn snow_bake_spec() -> CommandSpec {
                     "default": snow_maps,
                     "description": "Maps to bake; omitted bakes all five."
                 },
-                "format": {"type": "string", "enum": formats, "default": "exr32", "description": "Output encoding: exr32, png16 or png8."},
+                "format": {"type": "string", "enum": formats, "default": "exr32", "description": "Output encoding: exr32 (world metres for height), png16 or png8 (height normalized linearly over [height_min, height_max])."},
                 "resolution": {"type": "integer", "minimum": 1, "default": 512, "description": "Square map size in pixels when width/height are omitted."},
                 "width": {"type": "integer", "minimum": 1, "description": "Map width in pixels; defaults to resolution."},
                 "height": {"type": "integer", "minimum": 1, "description": "Map height in pixels; defaults to resolution."},
