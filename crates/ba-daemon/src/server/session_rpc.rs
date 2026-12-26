@@ -1,7 +1,7 @@
 //! Session-only RPC. Clients supply JSON inputs, never script source or execution flags.
 use super::*;
 use crate::observe::Reply;
-use ba_protocol::watch::Query;
+use ba_ui_rpc::binary::Call;
 
 const ANIM_EDIT_OPS: [&str; 5] = [
     "anim.keys.set",
@@ -177,38 +177,24 @@ impl ReplyKind {
     }
 }
 
-pub(super) fn serve(
+pub(super) fn serve_binary(
     out: &mut Reply<'_>,
     shared: &Shared,
     tx: &Sender<ActorMsg>,
-    req: Request,
+    call: Call,
 ) -> io::Result<()> {
-    let extensions = req.extensions.clone();
-    let (_, q) = Query::parse(req, Some(&shared.session_id))?;
-    serve_query(out, shared, tx, q, extensions)
-}
+    let project = resolve_extensions_project(None);
 
-pub(super) fn serve_query(
-    out: &mut Reply<'_>,
-    shared: &Shared,
-    tx: &Sender<ActorMsg>,
-    q: Query,
-    extensions: Option<String>,
-) -> io::Result<()> {
-    // The direct authenticated socket can use the normal explicit binding.
-    // A broker only forwards a typed Query, so it always uses the daemon's binding.
-    let project = resolve_extensions_project(extensions.as_deref());
-
-    if q.session() != Some(&shared.session_id) {
+    if call.session() != Some(&shared.session_id) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    let _guard = q
+    let _guard = call
         .requires_control()
         .then(|| InFlight::new(shared))
         .transpose()
         .map_err(io::Error::other)?;
-    match q {
-        Query::SetFrame { frame, .. } => {
+    match call {
+        Call::SetFrame { frame, .. } => {
             return dispatch(
                 out,
                 shared,
@@ -218,12 +204,12 @@ pub(super) fn serve_query(
                 ReplyKind::Raw,
             );
         }
-        Query::AnimKeysList { .. } => {
+        Call::AnimKeysList { .. } => {
             let req = Request::new("anim.keys.list", json!({}));
             let admitted = admit(&req).map_err(io::Error::other)?;
             return dispatch(out, shared, tx, req, Work::Panel(admitted), ReplyKind::Raw);
         }
-        Query::AnimKeysEdit {
+        Call::AnimKeysEdit {
             operation, input, ..
         } => {
             if !ANIM_EDIT_OPS.contains(&operation.as_str()) {
@@ -232,7 +218,7 @@ pub(super) fn serve_query(
                     "unknown anim.keys.edit operation",
                 ));
             }
-            let req = Request::new(&operation, input);
+            let req = Request::new(&operation, input.into_input());
             let admitted = admit(&req).map_err(io::Error::other)?;
             return dispatch(
                 out,
@@ -252,8 +238,8 @@ pub(super) fn serve_query(
         Overlay,
         Invoke,
     }
-    let (id, operation, mut input, ext_kind) = match q {
-        Query::ExtList { .. } => {
+    let (id, operation, mut input, ext_kind) = match call {
+        Call::ExtList { .. } => {
             let mut items = vec![];
             for m in registry.manifests().map_err(io::Error::other)? {
                 let mut item = json!({"id":m.id,"version":m.version,"summary":m.summary,"operations":m.operations.keys().collect::<Vec<_>>()});
@@ -264,7 +250,7 @@ pub(super) fn serve_query(
             }
             return out.message(&json!({"extensions":items}));
         }
-        Query::ExtPanel { id, selection, .. } => {
+        Call::ExtPanel { id, selection, .. } => {
             let spec = registry
                 .panel(&id)
                 .map_err(io::Error::other)?
@@ -272,11 +258,11 @@ pub(super) fn serve_query(
             (
                 id,
                 spec.state_op,
-                json!({"selection":selection.unwrap_or_default()}),
+                json!({"selection":selection}),
                 ExtKind::Panel,
             )
         }
-        Query::ExtOverlay { id, selection, .. } => {
+        Call::ExtOverlay { id, selection, .. } => {
             let spec = registry
                 .panel(&id)
                 .map_err(io::Error::other)?
@@ -287,12 +273,12 @@ pub(super) fn serve_query(
                 .ok_or_else(|| io::Error::other("panel declares no overlay_op"))?;
             (id, op, json!({"selection":selection}), ExtKind::Overlay)
         }
-        Query::ExtInvoke {
+        Call::ExtInvoke {
             id,
             operation,
             input,
             ..
-        } => (id, operation, input, ExtKind::Invoke),
+        } => (id, operation, input.into_input(), ExtKind::Invoke),
         _ => return Err(io::ErrorKind::InvalidInput.into()),
     };
     let read = ext_kind != ExtKind::Invoke;
@@ -366,13 +352,10 @@ fn dispatch(
                 if let Some(error) = response.error {
                     return out.message(&json!({"error":error}));
                 }
-                let mut receipt = response
+                let receipt = response
                     .result
                     .ok_or_else(|| io::Error::other("missing operation result"))?;
                 if frame {
-                    if out.binary.is_none() {
-                        receipt.as_object_mut().unwrap().remove("scene_revision");
-                    }
                     return out.message(&receipt);
                 }
                 let (result, revision) = match kind {

@@ -4188,20 +4188,7 @@ pub fn eng_proto(op: u32, payload: &[u8]) -> Result<OpReply, String> {
             };
             let req_id = req.id.clone();
 
-            // Special legacy routing checks matching `server::connection_loop`.
-            if server::is_legacy_session_rpc(&req) {
-                let mut extra = Vec::new();
-                extra.push("route".to_owned());
-                extra.push("session_rpc".to_owned());
-                if let Some(ext) = &req.extensions {
-                    extra.push("extensions".to_owned());
-                    extra.push(ext.clone());
-                }
-                return Ok(OpReply::ok(pack_admit(
-                    0, 0, 0, 0, 0, 0, None, None, &req.cmd,
-                    &to_json_bytes(&req.params)?, &[], &extra,
-                )));
-            }
+            // Special routing checks matching `server::connection_loop`.
             if req.cmd == "session.park_clean" {
                 let target = req.params["target"].as_str().unwrap_or_default().to_owned();
                 let build_s = req.params["build"].as_str().unwrap_or_default().to_owned();
@@ -4227,7 +4214,7 @@ pub fn eng_proto(op: u32, payload: &[u8]) -> Result<OpReply, String> {
                     &to_json_bytes(&req.params)?, &[], &extra,
                 )));
             }
-            if server::is_legacy_observe(&req.cmd) {
+            if ba_protocol::watch::method(&req.cmd) {
                 let mut extra = vec!["route".to_owned(), "observe".to_owned()];
                 let params_bytes = to_json_bytes(&req.params)?;
                 let had_session = req.params.get("session").is_some();
@@ -4281,7 +4268,6 @@ pub fn eng_proto(op: u32, payload: &[u8]) -> Result<OpReply, String> {
                                 extra.extend(["include_skin".into(), if k { "1" } else { "0" }.into()]);
                             }
                         }
-                        _ => {}
                     }
                 }
                 return Ok(OpReply::ok(pack_admit(
@@ -4909,180 +4895,6 @@ pub fn eng_proto(op: u32, payload: &[u8]) -> Result<OpReply, String> {
                     let ext = r.lp_str()?;
                     let val = ext_list_json((!ext.is_empty()).then_some(ext))?;
                     Ok(OpReply::ok(bku1_header_frame(id, &val)?))
-                }
-                // 2 = Legacy session_rpc ExtList(lp(extensions)) -> 4-byte BE framed
-                2 => {
-                    let ext = r.lp_str()?;
-                    let val = ext_list_json((!ext.is_empty()).then_some(ext))?;
-                    let mut out = Vec::new();
-                    write_frame_with_limit(&mut out, &val, HEADER).map_err(|e| e.to_string())?;
-                    Ok(OpReply::ok(out))
-                }
-                // 3 = Legacy session_rpc v1 ext.{panel,invoke,overlay} error -> 4-byte BE framed
-                3 => {
-                    let session_id = r.lp_str()?;
-                    let raw = r.lp()?;
-                    let msg = match serde_json::from_slice::<Request>(raw)
-                        .map_err(|e| e.to_string())
-                        .and_then(|req| {
-                            Query::parse(req, Some(session_id))
-                                .map(|(_, q)| q)
-                                .map_err(|e| e.to_string())
-                        }) {
-                        Ok(q) if q.session() != Some(session_id) => {
-                            std::io::Error::from(std::io::ErrorKind::InvalidInput).to_string()
-                        }
-                        Ok(_) => {
-                            "v1 JavaScript extensions have been removed; use ba-ext v2 native Blood extensions"
-                                .to_owned()
-                        }
-                        Err(e) => e,
-                    };
-                    let mut out = Vec::new();
-                    write_frame_with_limit(&mut out, &json!({"error": msg}), HEADER)
-                        .map_err(|e| e.to_string())?;
-                    Ok(OpReply::ok(out))
-                }
-                // 4 = Legacy session_rpc parse/admit(lp(session_id), lp(raw_req))
-                //     for scene.set_frame, anim.keys.list, anim.keys.edit
-                4 => {
-                    let session_id = r.lp_str()?;
-                    let raw = r.lp()?;
-                    struct ParsedRpc {
-                        requires_control: u8,
-                        claims_session: u8,
-                        reply_kind: u8,
-                        work_kind: u8,
-                        frame_i32: i32,
-                        cmd: String,
-                        synth_bytes: Vec<u8>,
-                    }
-                    let parsed = (|| -> Result<ParsedRpc, String> {
-                        let req: Request =
-                            serde_json::from_slice(raw).map_err(|e| e.to_string())?;
-                        let (_, q) =
-                            Query::parse(req, Some(session_id)).map_err(|e| e.to_string())?;
-                        if q.session() != Some(session_id) {
-                            return Err(
-                                std::io::Error::from(std::io::ErrorKind::InvalidInput).to_string()
-                            );
-                        }
-                        let requires_control = u8::from(q.requires_control());
-                        match q {
-                            Query::SetFrame { frame, .. } => {
-                                let synth =
-                                    Request::new("scene.set_frame", json!({"frame": frame}));
-                                Ok(ParsedRpc {
-                                    requires_control,
-                                    claims_session: 0, // ReplyKind::Raw skips claim
-                                    reply_kind: 0,     // Raw
-                                    work_kind: 3,      // Work::SetFrame
-                                    frame_i32: frame,
-                                    cmd: "scene.set_frame".to_owned(),
-                                    synth_bytes: to_json_bytes(&synth)?,
-                                })
-                            }
-                            Query::AnimKeysList { .. } => {
-                                let synth = Request::new("anim.keys.list", json!({}));
-                                server::admit(&synth).map_err(|e| e.to_string())?;
-                                Ok(ParsedRpc {
-                                    requires_control,
-                                    claims_session: 0, // ReplyKind::Raw skips claim
-                                    reply_kind: 0,     // Raw
-                                    work_kind: 1,      // Work::Panel
-                                    frame_i32: 0,
-                                    cmd: "anim.keys.list".to_owned(),
-                                    synth_bytes: to_json_bytes(&synth)?,
-                                })
-                            }
-                            Query::AnimKeysEdit {
-                                operation, input, ..
-                            } => {
-                                if !session_rpc::BKU2_ANIM_EDIT_OPS.contains(&operation.as_str()) {
-                                    return Err("unknown anim.keys.edit operation".to_owned());
-                                }
-                                let synth = Request::new(&operation, input);
-                                server::admit(&synth).map_err(|e| e.to_string())?;
-                                Ok(ParsedRpc {
-                                    requires_control,
-                                    claims_session: 1, // ReplyKind::AnimEdit claims session
-                                    reply_kind: 1,     // AnimEdit
-                                    work_kind: 2,      // Work::Invoke
-                                    frame_i32: 0,
-                                    cmd: operation,
-                                    synth_bytes: to_json_bytes(&synth)?,
-                                })
-                            }
-                            _ => Err("unsupported session_rpc query".to_owned()),
-                        }
-                    })();
-                    match parsed {
-                        Ok(p) => {
-                            let mut out =
-                                Vec::with_capacity(8 + 8 + p.cmd.len() + p.synth_bytes.len());
-                            out.push(p.requires_control);
-                            out.push(p.claims_session);
-                            out.push(p.reply_kind);
-                            out.push(p.work_kind);
-                            out.extend_from_slice(&p.frame_i32.to_le_bytes());
-                            push_str(&mut out, &p.cmd);
-                            push_lp(&mut out, &p.synth_bytes);
-                            Ok(OpReply::ok(out))
-                        }
-                        Err(msg) => {
-                            let mut out = Vec::new();
-                            write_frame_with_limit(&mut out, &json!({"error": msg}), HEADER)
-                                .map_err(|e| e.to_string())?;
-                            Ok(OpReply::code(1, out))
-                        }
-                    }
-                }
-                // 5 = Legacy session_rpc format reply(reply_kind: u8, scene_rev: u64 LE, lp(resp_wire_bytes))
-                5 => {
-                    let reply_kind = r.u8()?;
-                    let scene_rev = r.u64()?;
-                    let raw_resp = r.lp()?;
-                    let response: Response =
-                        serde_json::from_slice(raw_resp).map_err(|e| e.to_string())?;
-                    let body = if let Some(error) = response.error {
-                        json!({"error": error})
-                    } else if let Some(mut receipt) = response.result {
-                        match reply_kind {
-                            0 => {
-                                if let Some(obj) = receipt.as_object_mut() {
-                                    obj.remove("scene_revision");
-                                }
-                                receipt
-                            }
-                            1 => {
-                                let removed = receipt
-                                    .as_object_mut()
-                                    .and_then(|o| o.remove("scene_revision"));
-                                let rev = removed.unwrap_or_else(|| {
-                                    if scene_rev != 0 {
-                                        Value::from(scene_rev)
-                                    } else {
-                                        Value::Null
-                                    }
-                                });
-                                json!({
-                                    "anim_edit": true,
-                                    "result": receipt,
-                                    "scene_revision": rev,
-                                })
-                            }
-                            other => {
-                                return Err(format!(
-                                    "unknown PROTO_BKU1_SESSION_RPC reply_kind {other}"
-                                ));
-                            }
-                        }
-                    } else {
-                        json!({"error": "missing operation result"})
-                    };
-                    let mut out = Vec::new();
-                    write_frame_with_limit(&mut out, &body, HEADER).map_err(|e| e.to_string())?;
-                    Ok(OpReply::ok(out))
                 }
                 other => Err(format!("unknown PROTO_BKU1_SESSION_RPC sub {other}")),
             }

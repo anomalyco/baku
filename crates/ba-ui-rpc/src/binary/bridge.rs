@@ -1,7 +1,7 @@
 //! BKU1 adapter for local watch clients requiring the full actor metadata
 //! (including fields that have no native scene equivalent). Reserved id 0,
-//! flags 0. 11–19 and 1c–1e hex use the corresponding native operation plus
-//! 0x10, except preview carries samples:u8, and panel selection is optional.
+//! flags 0. 11–14 and 16 hex use the corresponding native read-only operation
+//! plus 0x10, except preview carries samples:u8.
 //! 8b is one binary V map followed by the descriptor-ordered raw buffers.
 //! No session credentials, peer forwarding or arbitrary methods.
 use super::*;
@@ -29,10 +29,6 @@ pub fn request(q: &Query) -> Result<Vec<u8>> {
             e.put(samples)?;
             0x14
         }
-        Query::SetFrame { frame, .. } => {
-            e.put(frame)?;
-            0x15
-        }
         Query::PlaybackPack {
             frame_start,
             frame_end,
@@ -43,36 +39,6 @@ pub fn request(q: &Query) -> Result<Vec<u8>> {
             e.put(frame_end)?;
             e.put(include_skin)?;
             0x16
-        }
-        Query::ExtList { .. } => 0x17,
-        Query::ExtPanel { id, selection, .. } => {
-            e.put(id)?;
-            e.put(selection)?;
-            0x18
-        }
-        Query::ExtInvoke {
-            id,
-            operation,
-            input,
-            ..
-        } => {
-            e.put(id)?;
-            e.put(operation)?;
-            e.put(&BinVal::convert(input, 1)?)?;
-            0x19
-        }
-        Query::ExtOverlay { id, selection, .. } => {
-            e.put(id)?;
-            e.put(selection)?;
-            0x1c
-        }
-        Query::AnimKeysList { .. } => 0x1d,
-        Query::AnimKeysEdit {
-            operation, input, ..
-        } => {
-            e.put(operation)?;
-            e.put(&BinVal::convert(input, 1)?)?;
-            0x1e
         }
     };
     let mut bytes = MAGIC.to_vec();
@@ -89,7 +55,7 @@ pub fn request(q: &Query) -> Result<Vec<u8>> {
 
 /// After the BKU1 preface; leave native requests to Request::read.
 pub fn decode(mut input: &[u8]) -> Result<Option<Query>> {
-    if !matches!(input.first(), Some(0x11..=0x19 | 0x1c..=0x1e)) {
+    if !matches!(input.first(), Some(0x11..=0x14 | 0x16)) {
         return Ok(None);
     }
     let h = Envelope::read(&mut input, HEADER)?;
@@ -115,38 +81,11 @@ pub fn decode(mut input: &[u8]) -> Result<Option<Query>> {
             session: d.get()?,
             samples: d.get()?,
         },
-        0x15 => Query::SetFrame {
-            session: d.get()?,
-            frame: d.get()?,
-        },
         0x16 => Query::PlaybackPack {
             session: d.get()?,
             frame_start: d.get()?,
             frame_end: d.get()?,
             include_skin: d.get()?,
-        },
-        0x17 => Query::ExtList { session: d.get()? },
-        0x18 => Query::ExtPanel {
-            session: d.get()?,
-            id: d.get()?,
-            selection: d.get()?,
-        },
-        0x19 => Query::ExtInvoke {
-            session: d.get()?,
-            id: d.get()?,
-            operation: d.get()?,
-            input: d.get::<BinVal>()?.into_input(),
-        },
-        0x1c => Query::ExtOverlay {
-            session: d.get()?,
-            id: d.get()?,
-            selection: d.get()?,
-        },
-        0x1d => Query::AnimKeysList { session: d.get()? },
-        0x1e => Query::AnimKeysEdit {
-            session: d.get()?,
-            operation: d.get()?,
-            input: d.get::<BinVal>()?.into_input(),
         },
         _ => return Err(invalid()),
     };

@@ -1546,6 +1546,10 @@ fn enrich_no_reply(
             parts.push(format!("daemon pid {pid} exited with code {code}"));
         } else if diag["clean_exit"].as_bool() == Some(true) {
             parts.push(format!("daemon pid {pid} exited cleanly"));
+        } else if u32::try_from(pid).is_ok_and(ba_supervisor::liveness::pid_is_alive) {
+            parts.push(format!(
+                "daemon pid {pid} is still alive; closed connection before replying"
+            ));
         } else {
             parts.push(format!("daemon pid {pid} exited before replying"));
         }
@@ -1903,4 +1907,57 @@ fn canonical_project(path: &std::path::Path) -> Result<std::path::PathBuf, CliEr
         .with_hint("Pass the project directory or project.json."));
     }
     Ok(canonical)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enrich_no_reply_distinguishes_live_and_dead_pid() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let globals = Globals {
+            runtime_dir: Some(tmp.path().to_path_buf()),
+            ..Globals::default()
+        };
+        let make_session = |pid: u32| session::Session {
+            session_id: "s1".to_string(),
+            socket_path: tmp.path().join("s1.sock"),
+            token: None,
+            pid: Some(pid),
+            recovery: None,
+        };
+
+        let live_pid = std::process::id();
+        let live_err = enrich_no_reply(
+            CliError::connection("daemon closed the socket before responding"),
+            &globals,
+            &make_session(live_pid),
+            Value::Null,
+        );
+        assert!(
+            live_err
+                .message
+                .contains(&format!("daemon pid {live_pid} is still alive; closed connection before replying")),
+            "unexpected live message: {}",
+            live_err.message
+        );
+        assert!(
+            !live_err.message.contains("exited before replying"),
+            "live pid must not claim it exited: {}",
+            live_err.message
+        );
+
+        let dead_err = enrich_no_reply(
+            CliError::connection("daemon closed the socket before responding"),
+            &globals,
+            &make_session(0),
+            Value::Null,
+        );
+        assert!(
+            dead_err.message.contains("daemon pid 0 exited before replying"),
+            "unexpected dead message: {}",
+            dead_err.message
+        );
+    }
 }

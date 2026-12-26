@@ -26,39 +26,6 @@ pub enum Query {
         #[serde(default)]
         once: bool,
     },
-    #[serde(rename = "ext.list")]
-    ExtList { session: String },
-    #[serde(rename = "ext.panel")]
-    ExtPanel {
-        session: String,
-        id: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        selection: Option<Vec<String>>,
-    },
-    #[serde(rename = "ext.invoke")]
-    ExtInvoke {
-        session: String,
-        id: String,
-        operation: String,
-        input: Value,
-    },
-    #[serde(rename = "ext.overlay")]
-    ExtOverlay {
-        session: String,
-        id: String,
-        #[serde(default)]
-        selection: Vec<String>,
-    },
-    #[serde(rename = "anim.keys.list")]
-    AnimKeysList { session: String },
-    #[serde(rename = "anim.keys.edit")]
-    AnimKeysEdit {
-        session: String,
-        operation: String,
-        input: Value,
-    },
-    #[serde(rename = "scene.set_frame")]
-    SetFrame { session: String, frame: i32 },
     #[serde(rename = "scene.playback_pack")]
     PlaybackPack {
         session: String,
@@ -81,24 +48,10 @@ impl Query {
     pub fn session(&self) -> Option<&str> {
         match self {
             Self::List {} => None,
-            Self::SetFrame { session, .. }
-            | Self::ExtList { session }
-            | Self::ExtPanel { session, .. }
-            | Self::ExtInvoke { session, .. }
-            | Self::ExtOverlay { session, .. }
-            | Self::AnimKeysList { session }
-            | Self::AnimKeysEdit { session, .. }
-            | Self::PlaybackPack { session, .. }
+            Self::PlaybackPack { session, .. }
             | Self::Watch { session, .. }
             | Self::Preview { session, .. } => Some(session),
         }
-    }
-
-    pub fn requires_control(&self) -> bool {
-        matches!(
-            self,
-            Self::ExtInvoke { .. } | Self::SetFrame { .. } | Self::AnimKeysEdit { .. }
-        )
     }
 
     pub fn continuous(&self) -> bool {
@@ -118,23 +71,7 @@ impl Query {
                 include_skin: *include_skin,
             }
             .valid(),
-            Self::SetFrame { frame, .. } => (-1_048_574..=1_048_574).contains(frame),
-            Self::List {} | Self::ExtList { .. } => true,
-            Self::ExtPanel { id, selection, .. } => {
-                !id.is_empty()
-                    && selection.as_ref().is_none_or(|items| {
-                        items.iter().all(|n| !n.is_empty() && !n.contains('\0'))
-                    })
-            }
-            Self::ExtInvoke { id, operation, .. } => !id.is_empty() && !operation.is_empty(),
-            Self::ExtOverlay { id, selection, .. } => {
-                !id.is_empty()
-                    && selection
-                        .iter()
-                        .all(|n| !n.is_empty() && !n.contains('\0'))
-            }
-            Self::AnimKeysList { .. } => true,
-            Self::AnimKeysEdit { operation, .. } => !operation.is_empty(),
+            Self::List {} => true,
             Self::Watch { interval_ms, .. } => matches!(*interval_ms, 0 | 8..=60_000),
             Self::Preview { samples, .. } => (1..=16).contains(samples),
         }
@@ -227,29 +164,15 @@ fn samples() -> u8 {
     4
 }
 
-pub fn session_call(cmd: &str) -> bool {
+pub fn method(cmd: &str) -> bool {
     matches!(
         cmd,
-        "ext.list"
-            | "ext.panel"
-            | "ext.invoke"
-            | "ext.overlay"
-            | "anim.keys.list"
-            | "anim.keys.edit"
-            | "scene.set_frame"
+        "session.list"
+            | "session.watch"
+            | "scene.snapshot"
+            | "scene.preview"
+            | "scene.playback_pack"
     )
-}
-
-pub fn method(cmd: &str) -> bool {
-    session_call(cmd)
-        || matches!(
-            cmd,
-            "session.list"
-                | "session.watch"
-                | "scene.snapshot"
-                | "scene.preview"
-                | "scene.playback_pack"
-        )
 }
 
 impl Query {
@@ -309,6 +232,11 @@ mod tests {
             r#"{"cmd":"script.run","params":{}}"#,
             r#"{"cmd":"ext.invoke","params":{"session":"shot","id":"example.unit","operation":"go","input":{},"atomic":false}}"#,
             r#"{"cmd":"ext.panel","params":{"session":"shot","id":"example.unit","state_op":"go"}}"#,
+            r#"{"cmd":"ext.list","params":{"session":"shot"}}"#,
+            r#"{"cmd":"ext.overlay","params":{"session":"shot","id":"example.unit"}}"#,
+            r#"{"cmd":"anim.keys.list","params":{"session":"shot"}}"#,
+            r#"{"cmd":"anim.keys.edit","params":{"session":"shot","operation":"anim.keys.set","input":{}}}"#,
+            r#"{"cmd":"scene.set_frame","params":{"session":"shot","frame":1}}"#,
             r#"{"cmd":"scene.set_frame","params":{"session":"shot","frame":1,"code":"go"}}"#,
             r#"{"cmd":"session.list","params":{"path":"/"}}"#,
             r#"{"cmd":"scene.preview","params":{"session":"a","samples":4,"out":"x"}}"#,

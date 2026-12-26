@@ -3924,39 +3924,6 @@ fn bku1_call_frame(
     }
 }
 
-fn legacy_watch_rpc(
-    sock: &Path,
-    token: Option<&str>,
-    cmd: &str,
-    params: Value,
-    timeout: Duration,
-) -> io::Result<Value> {
-    let mut stream = UnixStream::connect(sock)?;
-    stream.set_read_timeout(Some(timeout))?;
-    stream.set_write_timeout(Some(timeout))?;
-    let req = Request {
-        id: Some("wrpc-1".to_string()),
-        cmd: cmd.to_string(),
-        params,
-        token: token.map(str::to_string),
-        protocol: PROTOCOL_VERSION,
-        extensions: None,
-    };
-    write_frame(&mut stream, &req)?;
-    loop {
-        let msg: Value = read_frame(&mut stream)?.ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "EOF reading session_rpc reply",
-            )
-        })?;
-        if msg.get("idle") == Some(&json!(true)) {
-            continue;
-        }
-        return Ok(msg);
-    }
-}
-
 /// P-BD-21: `BKU1` `AnimKeysEdit` claims `BAKU_UNCLAIMED` lease (A-4), `BKU1` `SetFrame`
 /// returns monotonic 0-based `scene_revision` rather than randomized `producer_generation`
 /// (A-19), and `BKU1` `PlaybackPack` 12-byte optional bounds decode cleanly (A-17).
@@ -4476,11 +4443,12 @@ fn p_bd_23_bku2_invalid_args_anim_op_and_perf_dump() {
     );
 }
 
-/// P-BD-24: Legacy `scene.set_frame` and `anim.keys.list` `session_rpc` succeed (A-16),
+/// P-BD-24: `BKU1` `SetFrame` and `AnimKeysList` succeed while removed unwrapped
+/// framed `session_rpc` calls are rejected with standard `Response` envelopes,
 /// `SIGTERM` cancels a running `daemon.selftest` job promptly and exits cleanly (A-8), and
 /// `--socket` inside a `0755` user-owned directory leaves that directory `0755` (K-14).
 #[test]
-fn p_bd_24_legacy_session_rpc_sigterm_cancel_and_sock_dir_mode() {
+fn p_bd_24_bku1_session_calls_sigterm_cancel_and_sock_dir_mode() {
     use std::os::unix::fs::PermissionsExt;
 
     let Some(bins) = Bins::require_blood("P-BD-24", false, false) else {
@@ -4519,32 +4487,73 @@ fn p_bd_24_legacy_session_rpc_sigterm_cancel_and_sock_dir_mode() {
         "P-BD-24a: expected sock_dir mode 0755 preserved, got {mode:04o}"
     );
 
-    // (b) Legacy scene.set_frame and anim.keys.list session_rpc succeed (A-16).
-    let sf = legacy_watch_rpc(
+    // (b) BKU1 SetFrame and AnimKeysList succeed, and removed unwrapped framed
+    //     session_rpc calls return standard Response-enveloped errors.
+    {
+        use ba_ui_rpc::binary::{Call, Response as BinResponse};
+        let sf = bku1_call_frame(
+            &sock,
+            241,
+            Some(tok),
+            &Call::SetFrame {
+                session: session.to_string(),
+                frame: 7,
+            },
+            Duration::from_secs(10),
+        )
+        .expect("P-BD-24b: BKU1 SetFrame");
+        match sf.response {
+            BinResponse::SetFrame { frame, .. } => {
+                assert_eq!(frame, 7, "P-BD-24b: unexpected SetFrame frame");
+            }
+            other => panic!("P-BD-24b: expected BKU1 SetFrame reply, got {other:?}"),
+        }
+
+        let kl = bku1_call_frame(
+            &sock,
+            242,
+            Some(tok),
+            &Call::AnimKeysList {
+                session: session.to_string(),
+            },
+            Duration::from_secs(10),
+        )
+        .expect("P-BD-24b: BKU1 AnimKeysList");
+        assert!(
+            matches!(kl.response, BinResponse::AnimKeysList { .. }),
+            "P-BD-24b: expected BKU1 AnimKeysList reply, got {:?}",
+            kl.response
+        );
+    }
+
+    let bad_sf = rpc_call(
         &sock,
         Some(tok),
         "scene.set_frame",
         json!({"session": session, "frame": 7}),
-        Duration::from_secs(10),
     )
-    .expect("P-BD-24b: legacy scene.set_frame");
-    assert!(
-        sf.get("error").is_none(),
-        "P-BD-24b: scene.set_frame returned error: {sf}"
+    .expect("P-BD-24b: framed scene.set_frame transport");
+    assert!(!bad_sf.ok, "P-BD-24b: expected scene.set_frame rejected: {bad_sf:?}");
+    assert_eq!(
+        bad_sf.error.as_ref().map(|e| e.code),
+        Some(ba_protocol::ErrorCode::UnknownCommand),
+        "P-BD-24b: unexpected scene.set_frame error: {:?}",
+        bad_sf.error
     );
-    assert_eq!(sf["frame"], 7, "P-BD-24b: unexpected set_frame reply: {sf}");
 
-    let kl = legacy_watch_rpc(
+    let bad_kl = rpc_call(
         &sock,
         Some(tok),
         "anim.keys.list",
         json!({"session": session}),
-        Duration::from_secs(10),
     )
-    .expect("P-BD-24b: legacy anim.keys.list");
-    assert!(
-        kl.get("error").is_none(),
-        "P-BD-24b: anim.keys.list returned error: {kl}"
+    .expect("P-BD-24b: framed anim.keys.list with session transport");
+    assert!(!bad_kl.ok, "P-BD-24b: expected anim.keys.list(session) rejected: {bad_kl:?}");
+    assert_eq!(
+        bad_kl.error.as_ref().map(|e| e.code),
+        Some(ba_protocol::ErrorCode::ValidationError),
+        "P-BD-24b: unexpected anim.keys.list(session) error: {:?}",
+        bad_kl.error
     );
 
     // (c) SIGTERM cancels a long-running daemon.selftest job promptly and exits cleanly (A-8).
@@ -5375,11 +5384,12 @@ fn p_bd_27_r2_cross_compat_playback_and_restore_invariants() {
 
 /// P-BD-28: On both pure-Blood and Rust `ba-daemon`, opening a `.blend` with
 /// 1-keyframe camera `location`/`rotation_euler` fcurves and calling
-/// `anim.keys.list` as a standard CLI/MCP command (no `params.session`) returns
-/// a valid `Response`-enveloped `baku.anim-timeline/1` reply, keeps the socket
-/// open for subsequent commands, rejects unknown params with `VALIDATION_ERROR`,
-/// preserves the unwrapped legacy `session_rpc` watch route when `params.session`
-/// is provided, and leaves the daemon alive and responsive with the same PID.
+/// `anim.keys.list` as a standard CLI/MCP command returns a valid
+/// `Response`-enveloped `baku.anim-timeline/1` reply, keeps the socket open for
+/// subsequent commands, rejects unknown params (including removed `params.session`)
+/// with `VALIDATION_ERROR`, rejects removed framed `scene.set_frame` with
+/// `UNKNOWN_COMMAND`, serves `BKU1` `Call::AnimKeysList` with the same `Camera`
+/// track, and leaves the daemon alive and responsive with the same PID.
 #[test]
 fn p_bd_28_anim_keys_list_command_and_watch_parity() {
     let Some(bins) = Bins::require_blood("P-BD-28", true, true) else {
@@ -5571,20 +5581,68 @@ fn p_bd_28_anim_keys_list_command_and_watch_parity() {
             bad.error
         );
 
-        // (e) Legacy watch session_rpc (with params.session) stays unwrapped.
-        let watch_val = legacy_watch_rpc(
+        // (e) Removed unwrapped session_rpc params/commands are rejected with
+        //     standard Response envelopes; BKU1 Call::AnimKeysList is the sole
+        //     typed session-scoped timeline RPC.
+        let bad_sess = rpc_call(&sock, Some(tok), "anim.keys.list", json!({"session": session}))
+            .unwrap_or_else(|e| panic!("P-BD-28 ({label}): session-param transport error: {e}"));
+        assert!(
+            !bad_sess.ok,
+            "P-BD-28 ({label}): expected validation error for params.session, got {bad_sess:?}"
+        );
+        assert_eq!(
+            bad_sess.error.as_ref().map(|e| e.code),
+            Some(ba_protocol::ErrorCode::ValidationError),
+            "P-BD-28 ({label}): unexpected error for params.session: {:?}",
+            bad_sess.error
+        );
+
+        let bad_sf = rpc_call(
             &sock,
             Some(tok),
-            "anim.keys.list",
-            json!({"session": session}),
-            Duration::from_secs(10),
+            "scene.set_frame",
+            json!({"session": session, "frame": 1}),
         )
-        .unwrap_or_else(|e| panic!("P-BD-28 ({label}): legacy watch anim.keys.list: {e}"));
+        .unwrap_or_else(|e| panic!("P-BD-28 ({label}): scene.set_frame transport error: {e}"));
         assert!(
-            watch_val.get("ok").is_none() && watch_val.get("error").is_none(),
-            "P-BD-28 ({label}): expected unwrapped watch reply, got {watch_val}"
+            !bad_sf.ok,
+            "P-BD-28 ({label}): expected unknown command for scene.set_frame, got {bad_sf:?}"
         );
-        assert_timeline(&format!("{label}/watch"), &watch_val);
+        assert_eq!(
+            bad_sf.error.as_ref().map(|e| e.code),
+            Some(ba_protocol::ErrorCode::UnknownCommand),
+            "P-BD-28 ({label}): unexpected error for scene.set_frame: {:?}",
+            bad_sf.error
+        );
+
+        {
+            use ba_ui_rpc::binary::{Call, Response as BinResponse};
+            let bku1 = bku1_call_frame(
+                &sock,
+                281,
+                Some(tok),
+                &Call::AnimKeysList {
+                    session: session.clone(),
+                },
+                Duration::from_secs(10),
+            )
+            .unwrap_or_else(|e| panic!("P-BD-28 ({label}): BKU1 AnimKeysList: {e}"));
+            match bku1.response {
+                BinResponse::AnimKeysList { tracks, .. } => {
+                    let cam = tracks
+                        .iter()
+                        .find(|t| t.actor == "Camera")
+                        .unwrap_or_else(|| {
+                            panic!("P-BD-28 ({label}/bku1): missing Camera track in {tracks:?}")
+                        });
+                    assert_eq!(cam.length, 1, "P-BD-28 ({label}/bku1): expected length=1");
+                    assert_eq!(cam.keys.len(), 1, "P-BD-28 ({label}/bku1): expected 1 key");
+                    assert_eq!(cam.keys[0].frame, 0, "P-BD-28 ({label}/bku1): expected frame=0");
+                    assert!(!cam.sparkline.is_empty(), "P-BD-28 ({label}/bku1): empty sparkline");
+                }
+                other => panic!("P-BD-28 ({label}/bku1): expected AnimKeysList, got {other:?}"),
+            }
+        }
 
         // (f) Daemon is still alive with the exact same PID and responsive.
         assert!(

@@ -67,22 +67,6 @@ fn bridge_preserves_authority_and_lengths() {
                 session: session(),
                 samples: 1 + b[1] % 16,
             },
-            Query::SetFrame {
-                session: session(),
-                frame: b[2].into(),
-            },
-            Query::ExtList { session: session() },
-            Query::ExtPanel {
-                session: session(),
-                id: "ex".into(),
-                selection: Some(vec![session()]),
-            },
-            Query::ExtInvoke {
-                session: session(),
-                id: "ex".into(),
-                operation: "go".into(),
-                input: json!({"args":b}),
-            },
             Query::PlaybackPack {
                 session: session(),
                 frame_start: Some(1),
@@ -94,7 +78,6 @@ fn bridge_preserves_authority_and_lengths() {
             assert!(wire.starts_with(&MAGIC));
             let mut body = wire[4..].to_vec();
             let decoded = bridge::decode(&body).unwrap().unwrap();
-            assert_eq!(decoded.requires_control(), q.requires_control());
             assert_eq!(json!(decoded), json!(q));
             body[1] = 1 + b[3] % 254;
             assert!(bridge::decode(&body).is_err());

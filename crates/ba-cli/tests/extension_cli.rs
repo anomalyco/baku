@@ -764,35 +764,27 @@ export async function run(ctx){
     assert!(!cold_blob.exists());
     let start = run(&["daemon", "start"]);
     assert!(start.status.success(), "{start:?}");
-    let out = ba_ui_rpc::call(
+    let out = ba_ui_rpc::binary::exchange(
         &runtime,
         None,
-        &ba_ui_rpc::Query::ExtInvoke {
+        1,
+        &ba_ui_rpc::binary::Call::ExtInvoke {
             session: "teartest-png".into(),
             id: "demo.image".into(),
             operation: "image.load".into(),
-            input: json!({}),
-        },
-    );
-    let lazy = ba_ui_rpc::call_local(
-        &runtime,
-        &cold,
-        &ba_ui_rpc::Query::ExtInvoke {
-            session: "teartest-png".into(),
-            id: "demo.image".into(),
-            operation: "image.load".into(),
-            input: json!({}),
+            input: ba_ui_rpc::binary::BinVal::Map(BTreeMap::new()),
         },
     );
     run(&["daemon", "stop"]);
-    let lazy = lazy.unwrap();
-    assert_eq!(lazy["result"]["width"], 2, "{lazy}");
-    assert_eq!(fs::read(cold_blob).unwrap(), png);
-    let out = out.unwrap();
-    assert_eq!(out["result"]["width"], 2, "{out}");
-    assert_eq!(out["result"]["height"], 3);
-    assert!(
-        Path::new(out["result"]["path"].as_str().unwrap())
-            .ends_with(format!("asset-views/{hash}.png"))
-    );
+    let frame = out.unwrap();
+    match frame.response {
+        ba_ui_rpc::binary::Response::Error { message, .. } => {
+            assert!(
+                message.contains("v1 JavaScript extensions have been removed"),
+                "unexpected ExtInvoke error: {message}"
+            );
+        }
+        other => panic!("expected v1 JS extension removal error, got {other:?}"),
+    }
+    let _ = cold_blob;
 }

@@ -8,22 +8,6 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-/// These transport-only reads are not registered commands. Only Never
-/// operations can be routed to the observation mailbox.
-pub fn scene_write(method: &str) -> Option<ba_spec::schema::SceneWrite> {
-    use ba_spec::schema::SceneWrite;
-    ba_protocol::watch::method(method).then_some(
-        if matches!(
-            method,
-            "ext.invoke" | "scene.set_frame" | "anim.keys.edit"
-        ) {
-            SceneWrite::Always
-        } else {
-            SceneWrite::Never
-        },
-    )
-}
-
 #[derive(Default)]
 pub struct Snapshot {
     pub scene: Value,

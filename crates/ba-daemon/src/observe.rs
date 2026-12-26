@@ -191,7 +191,7 @@ pub fn serve(
                 include_skin,
             }),
         ),
-        _ => return Err(io::ErrorKind::InvalidInput.into()),
+        Query::List {} => return Err(io::ErrorKind::InvalidInput.into()),
     };
     observe(s, shared, tx, read, interval)
 }

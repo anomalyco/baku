@@ -148,7 +148,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(q.session(), Some("local"));
-        assert!(!q.requires_control() && !q.continuous());
+        assert!(!q.continuous());
         assert_eq!(Range::default().resolve(4, 24), Some((4, 24, true)));
         assert_eq!(
             Range {

@@ -775,7 +775,6 @@ fn binary_session(
     tx: &Sender<ActorMsg>,
     opts: &ServerOptions,
 ) {
-    use ba_protocol::watch::Query;
     use ba_ui_rpc::binary::{Call, Request};
     let mut out = crate::observe::Reply::new(socket);
     out.binary = Some(0);
@@ -797,65 +796,20 @@ fn binary_session(
         if req.call.session().is_some_and(|s| s != shared.session_id) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let query = match req.call {
-            Call::SetFrame { session, frame } => Query::SetFrame { session, frame },
-            Call::ExtList { session } => Query::ExtList { session },
-            Call::ExtPanel {
-                session,
-                id,
-                selection,
-            } => Query::ExtPanel {
-                session,
-                id,
-                selection: Some(selection),
-            },
-            Call::ExtInvoke {
-                session,
-                id,
-                operation,
-                input,
-            } => Query::ExtInvoke {
-                session,
-                id,
-                operation,
-                input: input.into_input(),
-            },
-            Call::ExtOverlay {
-                session,
-                id,
-                selection,
-            } => Query::ExtOverlay {
-                session,
-                id,
-                selection,
-            },
-            Call::AnimKeysList { session } => Query::AnimKeysList { session },
-            Call::AnimKeysEdit {
-                session,
-                operation,
-                input,
-            } => Query::AnimKeysEdit {
-                session,
-                operation,
-                input: input.into_input(),
-            },
+        match req.call {
+            call @ (Call::SetFrame { .. }
+            | Call::ExtList { .. }
+            | Call::ExtPanel { .. }
+            | Call::ExtInvoke { .. }
+            | Call::ExtOverlay { .. }
+            | Call::AnimKeysList { .. }
+            | Call::AnimKeysEdit { .. }) => session_rpc::serve_binary(&mut out, shared, tx, call),
             call @ (Call::SessionInfo { .. }
             | Call::RenderFrame { .. }
             | Call::RenderSequence { .. }
-            | Call::ProgramRun { .. }) => {
-                return serve_bin_rpc(&mut out, req.id, shared, tx, call);
-            }
-            other => {
-                return crate::observe::binary_read(
-                    &mut out,
-                    shared,
-                    tx,
-                    other,
-                    &opts.runtime_root,
-                );
-            }
-        };
-        session_rpc::serve_query(&mut out, shared, tx, query, None)
+            | Call::ProgramRun { .. }) => serve_bin_rpc(&mut out, req.id, shared, tx, call),
+            other => crate::observe::binary_read(&mut out, shared, tx, other, &opts.runtime_root),
+        }
     })();
     if let Err(err) = result {
         out.fail(&err.to_string());
@@ -961,13 +915,6 @@ fn connection_loop(
             continue;
         }
 
-        if is_legacy_session_rpc(&req) {
-            let mut reply = crate::observe::Reply::new(&writer);
-            if let Err(e) = session_rpc::serve(&mut reply, &shared, &tx, req) {
-                reply.fail(&e.to_string());
-            }
-            break;
-        }
         // Internal lifecycle request; never dispatchable through program.run.
         // No shutdown, signal, or queued job cancellation on this path.
         if req.cmd == "session.park_clean" {
@@ -1009,7 +956,7 @@ fn connection_loop(
             continue;
         }
 
-        if is_legacy_observe(&req.cmd) {
+        if ba_protocol::watch::method(&req.cmd) {
             let mut reply = crate::observe::Reply::new(&writer);
             if let Err(e) = crate::observe::serve(&mut reply, &shared, &tx, req, &opts.runtime_root)
             {
@@ -1399,32 +1346,6 @@ fn admission<'a>(
 pub(crate) fn specs() -> &'static SpecRegistry {
     static SPECS: OnceLock<SpecRegistry> = OnceLock::new();
     SPECS.get_or_init(SpecRegistry::load_all)
-}
-
-/// True when a legacy framed `Request` targets the unwrapped `session_rpc` watch
-/// transport rather than the standard `Response`-enveloped command dispatcher.
-///
-/// `anim.keys.list` is both a registered `ba-spec` command (empty `params`,
-/// `additionalProperties: false`) and a typed `watch::Query::AnimKeysList { session }`,
-/// so only requests carrying `params.session` take the unwrapped watch route.
-pub(crate) fn is_legacy_session_rpc(req: &Request) -> bool {
-    if !ba_protocol::watch::session_call(&req.cmd) {
-        return false;
-    }
-    if req.cmd == "anim.keys.list" {
-        return req.params.get("session").is_some();
-    }
-    true
-}
-
-/// True when a legacy framed `Request` targets the unwrapped `observe` stream
-/// (`session.list`, `session.watch`, `scene.snapshot`, `scene.preview`,
-/// `scene.playback_pack`). `session_call` methods are excluded so a registered
-/// command such as `anim.keys.list` (without `params.session`) falls through to
-/// normal command dispatch instead of `observe::serve`.
-pub(crate) fn is_legacy_observe(cmd: &str) -> bool {
-    !ba_protocol::watch::session_call(cmd)
-        && handlers::watch::scene_write(cmd) == Some(ba_spec::schema::SceneWrite::Never)
 }
 
 /// The command validation of every request that goes to the actor, done as it arrives: a request
@@ -2346,50 +2267,27 @@ mod tests {
     }
 
     #[test]
-    fn anim_keys_list_routes_command_vs_watch_session_rpc() {
-        // Guard against future silent collisions between registered ba-spec commands
-        // and unwrapped legacy watch/session_rpc transport methods.
+    fn watch_methods_never_collide_with_commands() {
+        // Guard against silent collisions between registered ba-spec commands
+        // and read-only streaming observe methods.
         let collisions: Vec<String> = specs()
             .names()
             .into_iter()
             .filter(|name| ba_protocol::watch::method(name))
             .collect();
-        assert_eq!(collisions, vec!["anim.keys.list".to_string()]);
+        assert!(collisions.is_empty(), "unexpected collisions: {collisions:?}");
 
-        // Standard CLI/MCP command requests (no params.session) must take normal
-        // Response-enveloped dispatch, never session_rpc or observe.
-        for params in [json!({}), Value::Null, json!({"background": true}), json!({"bogus": 1})] {
-            let req = Request::new("anim.keys.list", params.clone());
-            assert!(
-                !is_legacy_session_rpc(&req),
-                "anim.keys.list with params={params} must not route to session_rpc"
-            );
-            assert!(
-                !is_legacy_observe(&req.cmd),
-                "anim.keys.list must not route to observe"
-            );
-        }
-
-        // Typed watch::Query::AnimKeysList { session } carries params.session and
-        // stays on the unwrapped session_rpc route.
-        let watch_req = ba_protocol::watch::Query::AnimKeysList {
-            session: "s1".to_string(),
-        }
-        .request(None);
-        assert!(is_legacy_session_rpc(&watch_req));
-        assert!(!is_legacy_observe(&watch_req.cmd));
-
-        // Transport-only session_rpc and observe methods are unchanged.
-        for cmd in [
+        let removed_session_calls = [
             "ext.list",
             "ext.panel",
             "ext.invoke",
             "ext.overlay",
             "anim.keys.edit",
             "scene.set_frame",
-        ] {
-            assert!(is_legacy_session_rpc(&Request::new(cmd, json!({}))));
-            assert!(!is_legacy_observe(cmd));
+        ];
+        assert!(!ba_protocol::watch::method("anim.keys.list"));
+        for cmd in removed_session_calls {
+            assert!(!ba_protocol::watch::method(cmd), "{cmd} must not be a watch method");
         }
         for cmd in [
             "session.list",
@@ -2398,13 +2296,11 @@ mod tests {
             "scene.preview",
             "scene.playback_pack",
         ] {
-            assert!(!is_legacy_session_rpc(&Request::new(cmd, json!({}))));
-            assert!(is_legacy_observe(cmd));
+            assert!(ba_protocol::watch::method(cmd), "{cmd} must be a watch method");
         }
 
-        // Verify PROTO_LEGACY_ADMIT (used by pure-Blood ba-daemon) matches:
-        // plane byte 0 == 1 (scene command) for {}, plane == 0 with route=session_rpc
-        // for {"session": "s1"}, and rc == 1 (error Response) for unknown params.
+        // Verify PROTO_LEGACY_ADMIT (used by pure-Blood ba-daemon) routes anim.keys.list
+        // strictly as a standard scene-plane command and rejects removed unwrapped calls.
         let admit_raw = |req: &Request| {
             let bytes = serde_json::to_vec(req).unwrap();
             crate::engine_ops::eng_proto(crate::engine_ops::PROTO_LEGACY_ADMIT, &bytes).unwrap()
@@ -2419,23 +2315,20 @@ mod tests {
                 .any(|w| w == b"session_rpc")
         );
 
-        let watch_reply = admit_raw(&watch_req);
-        assert_eq!(watch_reply.rc, 0);
-        assert_eq!(watch_reply.out[0], 0, "expected session_rpc route (plane=0)");
-        assert!(
-            watch_reply
-                .out
-                .windows(b"session_rpc".len())
-                .any(|w| w == b"session_rpc")
-        );
+        for bad_params in [json!({"session": "s1"}), json!({"bogus": 1})] {
+            let bad_reply = admit_raw(&Request::new("anim.keys.list", bad_params.clone()));
+            assert_eq!(bad_reply.rc, 1, "expected validation error for {bad_params}");
+            let bad_resp: Response = serde_json::from_slice(&bad_reply.out).unwrap();
+            assert!(!bad_resp.ok);
+            assert_eq!(bad_resp.error.unwrap().code, ErrorCode::ValidationError);
+        }
 
-        let bad_reply = admit_raw(&Request::new("anim.keys.list", json!({"bogus": 1})));
-        assert_eq!(bad_reply.rc, 1, "expected enveloped validation error");
-        let bad_resp: Response = serde_json::from_slice(&bad_reply.out).unwrap();
-        assert!(!bad_resp.ok);
-        assert_eq!(
-            bad_resp.error.unwrap().code,
-            ErrorCode::ValidationError
-        );
+        for cmd in removed_session_calls {
+            let reply = admit_raw(&Request::new(cmd, json!({"session": "s1"})));
+            assert_eq!(reply.rc, 1, "expected unknown command error for {cmd}");
+            let resp: Response = serde_json::from_slice(&reply.out).unwrap();
+            assert!(!resp.ok);
+            assert_eq!(resp.error.unwrap().code, ErrorCode::UnknownCommand, "{cmd}");
+        }
     }
 }

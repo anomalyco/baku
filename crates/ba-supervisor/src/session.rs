@@ -2211,20 +2211,9 @@ fn round_ms(ms: f64) -> f64 {
 /// Attach to an existing actor only: no wake, recovery, spawn, or user-supplied
 /// socket path. The broker never forwards the peer's request as a daemon command.
 pub fn observe(root: &Path, query: &ba_protocol::watch::Query) -> std::io::Result<Stream> {
-    observe_bound(root, query, None)
-}
-
-/// Direct clients can bind a project for this call only. A broker always
-/// uses the session's own binding and forwards only the closed Query.
-pub fn observe_bound(
-    root: &Path,
-    query: &ba_protocol::watch::Query,
-    project: Option<&Path>,
-) -> std::io::Result<Stream> {
     let name = query.session().ok_or(std::io::ErrorKind::InvalidInput)?;
     let (mut stream, token) = observe_socket(root, name)?;
     let mut req = query.request(None);
-    req.extensions = project.map(|p| p.to_string_lossy().into_owned());
     req.token = Some(token);
     write_frame(&mut stream, &req)?;
     Ok(stream)
