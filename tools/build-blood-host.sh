@@ -10,6 +10,7 @@
 #   BLOOD / BA_BLOOD_BIN  Path to the Blood compiler executable
 #   CARGO_BUILD_JOBS      Parallel Rust build jobs (default: 8)
 #   CARGO_TARGET_DIR      Cargo target directory (default: <repo>/target)
+#   CARGO_LOCKED=true     Pass --locked to cargo (cargo itself ignores this variable)
 set -euo pipefail
 
 die() { echo "build-blood-host: $*" >&2; exit 1; }
@@ -85,7 +86,9 @@ out_dir="$(cd "$out_dir" && pwd)"
 
 if [[ "$skip_rust" -eq 0 ]]; then
   echo "[build-blood-host] building ba-host-bridge (release, jobs=$CARGO_BUILD_JOBS)"
-  cargo build --manifest-path "$repo_root/Cargo.toml" --release -p ba-host-bridge
+  cargo_flags=(--release)
+  [[ "${CARGO_LOCKED:-}" == true ]] && cargo_flags+=(--locked)
+  cargo build --manifest-path "$repo_root/Cargo.toml" "${cargo_flags[@]}" -p ba-host-bridge
 fi
 
 src_lib="$target_dir/release/$src_lib_name"
