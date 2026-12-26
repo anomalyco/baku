@@ -109,11 +109,12 @@ pub(super) fn extract_refusal_detail(row: &Value, secrets: &[&str]) -> Option<St
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
-/// True when an explicit HTTP 400 refusal indicates transient GPU capacity or
-/// placement exhaustion (safe to retry across fallback datacenters or after a
-/// short backoff, never matching billing/balance errors).
+/// True when an explicit HTTP 400/429/503 refusal indicates transient GPU
+/// capacity or host-placement exhaustion (safe to retry across fallback
+/// datacenters or after a short backoff, never matching billing/balance errors
+/// or a generic HTTP 503 "Service Unavailable").
 pub(super) fn is_transient_capacity_refusal(code: u16, detail: Option<&str>) -> bool {
-    if code != 400 {
+    if !matches!(code, 400 | 429 | 503) {
         return false;
     }
     let Some(detail) = detail else {
@@ -126,21 +127,28 @@ pub(super) fn is_transient_capacity_refusal(code: u16, detail: Option<&str>) -> 
     {
         return false;
     }
-    [
+    let matches_capacity = [
+        "does not have the resources to deploy",
+        "does not have the resources",
+        "try a different machine",
+        "no longer any instances available",
+        "no longer any instances",
         "no available",
         "no instances",
         "no machines",
-        "no longer any instances",
         "not available",
-        "unavailable",
-        "supply",
-        "insufficient",
+        "not enough resources",
+        "not enough free",
         "out of stock",
         "capacity",
-        "not enough free",
+        "supply",
+        "insufficient",
     ]
     .iter()
-    .any(|needle| lower.contains(needle))
+    .any(|needle| lower.contains(needle));
+    // Bare "unavailable" is only definitive on HTTP 400; on 503 a generic
+    // "Service Unavailable" proxy error must stay unconfirmed.
+    matches_capacity || (code == 400 && lower.contains("unavailable"))
 }
 
 /// A missing response can be a delayed index. A terminal response has
@@ -1318,6 +1326,14 @@ impl Client<'_> {
                 code,
                 detail: extract_refusal_detail(&row, &[self.key, launch.token]),
             }),
+            429 | 503 => {
+                let detail = extract_refusal_detail(&row, &[self.key, launch.token]);
+                if is_transient_capacity_refusal(code, detail.as_deref()) {
+                    Ok(Creation::Refused { code, detail })
+                } else {
+                    anyhow::bail!("provider did not confirm creation")
+                }
+            }
             _ => anyhow::bail!("provider did not confirm creation"),
         }
     }
@@ -1871,6 +1887,10 @@ mod tests {
     #[test]
     fn transient_capacity_refusal_matches_supply_and_excludes_billing() {
         for msg in [
+            "This machine does not have the resources to deploy your pod. Please try a different machine",
+            "There are no longer any instances available with the requested specifications",
+            "THIS MACHINE DOES NOT HAVE THE RESOURCES TO DEPLOY YOUR POD",
+            "Please try a different machine",
             "There are no available machines in EU-RO-1",
             "insufficient GPU supply for request",
             "requested GPU is not available",
@@ -1878,19 +1898,34 @@ mod tests {
             "out of stock in selected region",
             "not enough free GPU capacity",
         ] {
-            assert!(
-                is_transient_capacity_refusal(400, Some(msg)),
-                "expected transient: {msg}"
-            );
+            for code in [400, 429, 503] {
+                assert!(
+                    is_transient_capacity_refusal(code, Some(msg)),
+                    "expected transient: ({code}, {msg})"
+                );
+            }
         }
+        assert!(is_transient_capacity_refusal(
+            400,
+            Some("selected host unavailable")
+        ));
         for (code, msg) in [
             (400, None),
             (400, Some("invalid image digest")),
+            (400, Some("invalid gpuTypeId: NVIDIA_FAKE_9000")),
+            (400, Some("unauthorized")),
             (400, Some("insufficient funds to launch pod")),
             (400, Some("insufficient account balance")),
             (400, Some("insufficient credits")),
+            (401, Some("unauthorized")),
+            (401, Some("no available machines")),
             (403, Some("no available machines")),
             (422, Some("not available")),
+            (429, None),
+            (429, Some("rate limit exceeded")),
+            (503, None),
+            (503, Some("Service Unavailable")),
+            (503, Some("upstream temporarily unavailable")),
         ] {
             assert!(
                 !is_transient_capacity_refusal(code, msg),

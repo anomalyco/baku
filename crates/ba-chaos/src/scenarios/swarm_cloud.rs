@@ -1063,8 +1063,13 @@ fn rewrite_loopback_strings(node: &mut Value, proxy_port: u16, found: &mut Optio
 /// instead of 2x.
 pub fn async_late_join_p2p_swarm(h: &Harness) -> Result<Value> {
     let env = IsolatedHome::new(h, "ba-g1-", "CPU", false, false)?;
-    let frames = 36u32;
-    let (width, height) = (512u32, 384u32);
+    // Size the frame count and resolution like G3 so Cycles adaptive sampling
+    // cannot cap per-frame CPU time far below `target_ms` on 64C/128T hosts
+    // and drain the queue before the 5.3s staggered late worker joins, pulls
+    // P2P chunks, and commits verified frames. `calibrate_cpu_samples` scales
+    // `samples` down proportionally on smaller hosts.
+    let frames = 72u32;
+    let (width, height) = (1024u32, 768u32);
     let scene_dir = env.base.join("assets/g1-scene");
     let (_blend, blend_bytes) = build_textured_blend(&env, "chaos", &scene_dir, 5, 1024, frames)?;
     ensure!(
@@ -1078,7 +1083,7 @@ pub fn async_late_join_p2p_swarm(h: &Harness) -> Result<Value> {
         &scene_dir.join("probe"),
         width,
         height,
-        650.0,
+        1200.0,
         65536,
     )?;
 
@@ -1171,7 +1176,8 @@ pub fn async_late_join_p2p_swarm(h: &Harness) -> Result<Value> {
     while staged_start.elapsed() < Duration::from_millis(5300) {
         ensure!(
             !render.finished()?,
-            "G1 render finished before 5s staggered late-join delay"
+            "G1 render finished at {:.2}s before 5s staggered late-join delay (frames={frames}, samples={samples}, solo_home_bytes={solo_home_bytes})",
+            staged_start.elapsed().as_secs_f64()
         );
         env.pause(Duration::from_millis(80))?;
     }
@@ -1231,7 +1237,7 @@ pub fn async_late_join_p2p_swarm(h: &Harness) -> Result<Value> {
 
     ensure!(
         peer_bytes > 0 && p2p_saved > 0,
-        "expected dynamic Message::Swarm P2P transfer > 0, got peer_bytes={peer_bytes}, p2p_saved={p2p_saved}"
+        "expected dynamic Message::Swarm P2P transfer > 0, got peer_bytes={peer_bytes}, p2p_saved={p2p_saved} (frames={frames}, samples={samples}, late_join_skew_s={late_join_skew_s:.2}, late_worker_frames={late_rendered_frames}, home_sent={home_sent}, solo_home_bytes={solo_home_bytes})"
     );
     ensure!(
         late_rendered_frames > 0,
