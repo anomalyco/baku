@@ -46,6 +46,7 @@ fn spec() -> RunSpec {
             percentage: 100,
             samples: 1,
         },
+        extensions: Default::default(),
     }
 }
 

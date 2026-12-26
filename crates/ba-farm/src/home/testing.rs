@@ -274,6 +274,7 @@ pub fn projected_leaves(
         digest: crate::sha256(&descriptor),
         descriptor,
         view: None,
+        ext_tail: None,
     };
     let projected = index.project(&source, units)?;
     let view = projected.view.as_ref().context("no view")?;

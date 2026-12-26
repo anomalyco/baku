@@ -1,6 +1,7 @@
 //! Local-only capacity management. Provider options never enter a render request or the
 //! MCP schema. Only the broker can turn live invitations into an operation permit.
 mod adapter;
+mod ext;
 mod http;
 mod pool;
 mod registry;
@@ -22,9 +23,12 @@ ba farm provider add NAME (--builtin runpod|shadeform|huggingface | --file FILE 
   [--funding-project PROJECT] [--funding-cap-usd USD] [--namespace NAME]
   [--cloud-region REGION] [--cloud-volume ID[:MOUNT]] [--volume-id ID --volume-mount PATH]
   [--max-instances N --max-usd-per-hour USD --max-total-usd USD --idle-shutdown-s S --max-lifetime-s S]
-ba farm up --provider NAME --preset PRESET --count N [--image IMAGE] [--cloud-region REGION] [--cloud-volume ID[:MOUNT]] [--keep-warm 10m] [--max-usd USD] [--dry-run]
+ba farm ext add ID --source PATH|URL [--target TRIPLE|source]
+ba farm ext list
+ba farm ext rm ID [--target TRIPLE|source]
+ba farm up --provider NAME --preset PRESET --count N [--image IMAGE] [--cloud-region REGION] [--cloud-volume ID[:MOUNT]] [--ext-source ID=PATH|URL] [--require-extensions] [--keep-warm 10m] [--max-usd USD] [--dry-run]
 ba farm status|reconcile|down --provider NAME
-ba render.sequence --provider NAME --preset PRESET --count N [--cloud-image IMAGE] [--cloud-only] [--force-cloud] [--cloud-region REGION] [--cloud-volume ID[:MOUNT]] [--keep-warm 10m] [--max-usd USD] [--dry-run] --out_dir DIR
+ba render.sequence --provider NAME --preset PRESET --count N [--cloud-image IMAGE] [--cloud-only] [--force-cloud] [--cloud-region REGION] [--cloud-volume ID[:MOUNT]] [--ext-source ID=PATH|URL] [--require-extensions | --bake-actors] [--keep-warm 10m] [--max-usd USD] [--dry-run] --out_dir DIR
 Set relay:true in farm-policy.json. Re-running provider add updates NAME in place.
 ";
 
@@ -189,7 +193,10 @@ fn duration(s: &str) -> Result<u64> {
 }
 
 #[derive(Default)]
-struct Flags(BTreeMap<String, String>);
+struct Flags {
+    map: BTreeMap<String, String>,
+    ext_sources: Vec<String>,
+}
 
 impl Flags {
     fn split(args: &[String], render: bool) -> Result<(Self, Vec<String>)> {
@@ -236,7 +243,7 @@ impl Flags {
             ensure!(name.starts_with("--"), "expected a farm flag");
             let value = if matches!(
                 name,
-                "--dry-run" | "--sandbox-ready" | "--cloud-only" | "--force-cloud"
+                "--dry-run" | "--sandbox-ready" | "--cloud-only" | "--force-cloud" | "--require-extensions"
             ) {
                 ensure!(inline.is_none(), "unexpected value on boolean flag");
                 "true"
@@ -246,15 +253,19 @@ impl Flags {
                     .filter(|s| !s.is_empty() && !s.starts_with("--"))
                     .context("missing farm flag value")?
             };
-            ensure!(
-                flags.0.insert(name.to_owned(), value.to_owned()).is_none(),
-                "duplicate farm flag"
-            );
+            if name == "--ext-source" {
+                flags.ext_sources.push(value.to_owned());
+            } else {
+                ensure!(
+                    flags.map.insert(name.to_owned(), value.to_owned()).is_none(),
+                    "duplicate farm flag"
+                );
+            }
         }
         Ok((flags, rest))
     }
     fn take(&mut self, name: &str) -> Option<String> {
-        self.0.remove(name)
+        self.map.remove(name)
     }
     fn need(&mut self, name: &str) -> Result<String> {
         self.take(name)
@@ -262,7 +273,7 @@ impl Flags {
     }
     fn finish(self) -> Result<()> {
         ensure!(
-            self.0.is_empty(),
+            self.map.is_empty() && self.ext_sources.is_empty(),
             "unknown or misplaced farm flag; see ba farm --help"
         );
         Ok(())
@@ -376,10 +387,16 @@ fn farm(g: &Globals, args: &[String]) -> Result<Option<Value>> {
             Ok(None)
         }
         [verb, rest @ ..] if verb == "provider" => registry::manage(rest).map(Some),
+        [verb, rest @ ..] if verb == "ext" => ext::manage(rest).map(Some),
         [verb, rest @ ..] => {
             let (mut f, _) = Flags::split(rest, false)?;
             if verb == "up" {
+                let _require_exts = f.take("--require-extensions").is_some();
+                let ext_specs = std::mem::take(&mut f.ext_sources);
                 let selection = Selection::parse(f)?;
+                if !ext_specs.is_empty() {
+                    ext::register_inline(&ext_specs)?;
+                }
                 if selection.dry {
                     return pool::estimate(g, &selection).map(Some);
                 }
@@ -497,6 +514,16 @@ fn render(g: &Globals, args: &[String]) -> Result<i32> {
     let mut preflight_params = params.clone();
     if cloud_only && let Some(obj) = preflight_params.as_object_mut() {
         obj.insert("_cloud_only".to_owned(), Value::Bool(true));
+    }
+    if let Some(obj) = preflight_params.as_object_mut()
+        && selection.is_some()
+    {
+        let target = std::env::var("BAKU_CLOUD_TARGET")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "linux-x86_64".to_owned());
+        obj.insert("_cloud_target".to_owned(), Value::String(target));
     }
     if let Some(s) = &selection {
         let mock_http =
@@ -657,7 +684,7 @@ mod tests {
     fn render_values_cannot_select_a_provider() {
         let args = ["--json", "--provider", "--", "--provider", "x"].map(String::from);
         let (f, t) = Flags::split(&args, true).unwrap();
-        assert!(f.0.is_empty());
+        assert!(f.map.is_empty() && f.ext_sources.is_empty());
         assert_eq!(t, args);
     }
 

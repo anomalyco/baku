@@ -189,6 +189,35 @@ pub(crate) fn configure_common_env(
     }
 }
 
+/// Prepend farm-cached extension directories (for the active offer) to a
+/// render child command's `BA_EXTENSIONS_DIR`, preserving any existing entries.
+pub fn prepend_ext_dirs(cmd: &mut Command, extra: &[PathBuf]) {
+    if extra.is_empty() {
+        return;
+    }
+    let mut dirs: Vec<PathBuf> = Vec::with_capacity(extra.len() + 2);
+    for d in extra {
+        if !d.as_os_str().is_empty() && !dirs.contains(d) {
+            dirs.push(d.clone());
+        }
+    }
+    let existing = cmd
+        .get_envs()
+        .find(|(k, _)| *k == "BA_EXTENSIONS_DIR")
+        .and_then(|(_, v)| v.map(std::ffi::OsStr::to_os_string))
+        .or_else(|| std::env::var_os("BA_EXTENSIONS_DIR"));
+    if let Some(val) = existing {
+        for p in std::env::split_paths(&val) {
+            if !p.as_os_str().is_empty() && !dirs.contains(&p) {
+                dirs.push(p);
+            }
+        }
+    }
+    if let Ok(joined) = std::env::join_paths(dirs) {
+        cmd.env("BA_EXTENSIONS_DIR", joined);
+    }
+}
+
 /// Create the standard per-job subdirectories under `jobs`.
 pub(crate) fn create_job_dirs(jobs: &Path) -> Result<()> {
     for sub in ["", "home", "tmp", "config", "cache", "data", "run"] {

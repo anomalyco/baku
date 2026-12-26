@@ -110,6 +110,17 @@ impl Job {
         output: &Path,
         device: Device,
     ) -> Result<Self> {
+        Self::spawn_with_ext_dirs(exe, lib, scene, output, device, &[])
+    }
+
+    pub fn spawn_with_ext_dirs(
+        exe: &Path,
+        lib: &Path,
+        scene: &Path,
+        output: &Path,
+        device: Device,
+        ext_dirs: &[std::path::PathBuf],
+    ) -> Result<Self> {
         let (exe, lib, scene, output) = validate_inputs(exe, lib, scene, output)?;
         ensure!(available(device), "device {} is not available on Windows", device.backend());
         fs::create_dir_all(&output)
@@ -129,6 +140,7 @@ impl Job {
             .stderr(Stdio::piped())
             .creation_flags(thr::CREATE_NO_WINDOW);
         configure_common_env(&mut cmd, &lib, &scene, &output, &jobs, device);
+        super::prepend_ext_dirs(&mut cmd, ext_dirs);
 
         let mut child = cmd.spawn().context("spawning render child")?;
         // SAFETY: `job.0` and `child`'s process handle are both live.

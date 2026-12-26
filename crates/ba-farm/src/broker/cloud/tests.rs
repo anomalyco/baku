@@ -48,6 +48,7 @@ fn spec() -> RunSpec {
         },
         frames: (1..=8).collect(),
         chunk_size: 1,
+        extensions: Default::default(),
     }
 }
 

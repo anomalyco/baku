@@ -473,6 +473,7 @@ mod warm_lane {
                         product: Product::Sequence,
                         device: Device::Metal,
                     },
+                    extensions: Default::default(),
                 };
                 let mut scene = b"BLENDER".to_vec();
                 scene.push(revision);

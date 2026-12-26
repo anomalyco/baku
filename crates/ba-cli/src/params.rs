@@ -76,8 +76,16 @@ pub fn coerce_params_with_stdin(
         };
         let key = if spec.name == "scene.lint" || spec.category == "spatial" {
             key.replace('-', "_")
-        } else if spec.name == "render.sequence" && key == "farm-calibration" {
-            "farm_calibration".to_owned()
+        } else if spec.name == "render.sequence"
+            && matches!(
+                key.as_str(),
+                "farm-calibration" | "ext-source" | "ext-sources" | "require-extensions" | "bake-actors"
+            )
+        {
+            match key.as_str() {
+                "ext-source" | "ext-sources" => "ext_sources".to_owned(),
+                other => other.replace('-', "_"),
+            }
         } else {
             key
         };
@@ -191,7 +199,12 @@ pub fn coerce_params_with_stdin(
         let value = match raw_opt {
             None => Value::Bool(true),
             Some(raw) => {
-                if spec.name == "scene.lint"
+                if spec.name == "render.sequence"
+                    && key == "ext_sources"
+                    && !raw.trim_start().starts_with('[')
+                {
+                    json!([raw])
+                } else if spec.name == "scene.lint"
                     && key == "suppress"
                     && !raw.trim_start().starts_with('[')
                 {

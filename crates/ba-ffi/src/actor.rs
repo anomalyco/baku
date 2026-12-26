@@ -9,12 +9,15 @@
 use crate::engine::{self, EngineCtx, shim_err};
 use crate::ext::native_ext_registry;
 use crate::*;
-use ba_core::dom::frame_data::{self, BINDING_KEY, DeformSample, FrameEvaluator};
+use ba_core::dom::frame_data::{self, BINDING_KEY, DeformSample, EXT_META_KEY, FrameEvaluator};
 use ba_core::dom::{Handle, Kind, NativeEngine, ShimError};
 use ba_ext::eval_v3::{
     ChannelKind, ChannelValue, EvalOutput, channel_hash, decode_eval, encode_inputs,
 };
-use ba_ext::native_v2::{NativeActorInfo, NativeExtError};
+use ba_ext::native_v2::{NativeActorInfo, NativeExtError, NativeExtManifest};
+use ba_protocol::farm::ext::{
+    ExtProvenance, ExtRequirement, decode_provenance, encode_provenance, host_target_triple,
+};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_char;
@@ -499,6 +502,10 @@ impl FrameEvaluator for ActorHost {
         let round = Round::new(Need::Exposure);
         frames.iter().map(|&frame| sample_at(blend, frame, &round)).collect()
     }
+
+    fn sync_metadata(&self, engine: &mut NativeEngine) -> DomResult<()> {
+        record_scene_extensions(engine)
+    }
 }
 
 fn sample_at(blend: &ba_blend::Blend<'_>, frame: f32, round: &Round) -> DomResult<DeformSample> {
@@ -717,35 +724,249 @@ pub fn apply_captured_eval(
     })
 }
 
-/// Remove `ba_actor` bindings from any object whose evaluator extension is not
-/// installed in this process, keeping its already-evaluated stored mesh/curve
-/// part objects intact. Used by disposable farm render children when rendering
-/// a sealed `.blend` without pre-captured actor tracks or a local extension.
-pub fn unbind_unavailable(engine: &mut NativeEngine) -> DomResult<usize> {
+fn active_scene_handle(engine: &NativeEngine) -> Option<Handle> {
+    let cur_addr = engine
+        .document()
+        .ids("GLOB")
+        .next()
+        .and_then(|v| v.follow("curscene"))
+        .filter(|v| v.ty() == "Scene")
+        .map(|v| v.old());
+    let scenes = engine.items(Kind::Scene);
+    if let Some(addr) = cur_addr
+        && let Some(&h) = scenes.iter().find(|h| h.old() == addr)
+    {
+        return Some(h);
+    }
+    scenes.into_iter().next()
+}
+
+fn provenance_from_manifest(m: &NativeExtManifest, eval_id: &str) -> ExtProvenance {
+    let mut eval_ids = m.capabilities.evaluators.clone();
+    if !eval_id.is_empty() && !eval_ids.iter().any(|e| e == eval_id) {
+        eval_ids.push(eval_id.to_owned());
+    }
+    eval_ids.sort();
+    eval_ids.dedup();
+    let blake3 = m
+        .library_path
+        .as_ref()
+        .and_then(|p| std::fs::read(p).ok())
+        .map(|b| *blake3::hash(&b).as_bytes());
+    let source = m
+        .source
+        .clone()
+        .or_else(|| m.homepage.clone())
+        .unwrap_or_default();
+    ExtProvenance {
+        id: m.id.clone(),
+        version: m.version.clone(),
+        eval_ids,
+        source,
+        repository: m.repository.clone().unwrap_or_default(),
+        commit: m.commit.clone().unwrap_or_default(),
+        blake3,
+        releases: m.releases.clone(),
+    }
+}
+
+fn merge_provenance(dst: &mut ExtProvenance, src: &ExtProvenance) {
+    if dst.version.is_empty() {
+        dst.version.clone_from(&src.version);
+    }
+    if dst.source.is_empty() {
+        dst.source.clone_from(&src.source);
+    }
+    if dst.repository.is_empty() {
+        dst.repository.clone_from(&src.repository);
+    }
+    if dst.commit.is_empty() {
+        dst.commit.clone_from(&src.commit);
+    }
+    if dst.blake3.is_none() {
+        dst.blake3 = src.blake3;
+    }
+    for (k, v) in &src.releases {
+        dst.releases.entry(k.clone()).or_insert_with(|| v.clone());
+    }
+    for ev in &src.eval_ids {
+        if !dst.eval_ids.contains(ev) {
+            dst.eval_ids.push(ev.clone());
+        }
+    }
+    dst.eval_ids.sort();
+}
+
+/// Read packed `BAEXTM01` extension provenance stored in the `.blend`'s `Scene`
+/// `ba_extensions` IDProperty (standard Blender 5.3+ byte-array IDProperty, zero JSON).
+pub fn read_scene_extensions(engine: &NativeEngine) -> Vec<ExtProvenance> {
+    let mut by_id: std::collections::BTreeMap<String, ExtProvenance> = Default::default();
+    for scene in engine.document().ids("SC") {
+        let Some(bytes) = frame_data::ext_meta(scene) else {
+            continue;
+        };
+        let Ok(entries) = decode_provenance(bytes) else {
+            continue;
+        };
+        for entry in entries {
+            by_id
+                .entry(entry.id.clone())
+                .and_modify(|existing| merge_provenance(existing, &entry))
+                .or_insert(entry);
+        }
+    }
+    by_id.into_values().collect()
+}
+
+/// Write packed `BAEXTM01` extension provenance directly onto the active `Scene`
+/// `ba_extensions` IDProperty.
+pub fn write_scene_extensions(
+    engine: &mut NativeEngine,
+    entries: &[ExtProvenance],
+) -> DomResult<()> {
+    let Some(scene) = active_scene_handle(engine) else {
+        return Ok(());
+    };
+    let encoded = encode_provenance(entries);
+    if let Ok(val) = engine.value(scene)
+        && frame_data::ext_meta(val) == Some(encoded.as_slice())
+    {
+        return Ok(());
+    }
+    engine.defer_edit_no_flush(|engine| engine.idprop_set_bytes(scene, EXT_META_KEY, &encoded))
+}
+
+/// Collect every native v2 extension required by bound `ba_actor` objects in
+/// `engine`, resolving `eval_id` -> extension `id` and merging provenance from
+/// loaded extensions, discovered local `extension.toml` manifests, and the
+/// `.blend`'s stored `ba_extensions` `Scene` IDProperty.
+pub fn required_extensions(engine: &NativeEngine) -> Vec<ExtRequirement> {
+    let mut eval_ids = std::collections::BTreeSet::new();
+    for object in engine.items(Kind::Object) {
+        if let Ok(Some(binding)) = read_binding(engine, object)
+            && !binding.eval_id.is_empty()
+        {
+            eval_ids.insert(binding.eval_id);
+        }
+    }
+    if eval_ids.is_empty() {
+        return Vec::new();
+    }
+    let stored = read_scene_extensions(engine);
+    let registry = native_ext_registry();
+    let (discovered, _) = ba_ext::native_v2::discover_manifests(&[], None);
+
+    let mut by_id: std::collections::BTreeMap<String, ExtRequirement> = Default::default();
+    for eval_id in eval_ids {
+        let loaded_manifest = registry.manifest_for_evaluator(&eval_id);
+        let loaded_id = registry.extension_id_for_evaluator(&eval_id);
+        let disc_manifest = discovered.iter().find(|m| {
+            m.capabilities.evaluators.iter().any(|e| e == &eval_id)
+                || loaded_id.as_deref() == Some(m.id.as_str())
+        });
+        let stored_prov = stored
+            .iter()
+            .find(|p| p.eval_ids.iter().any(|e| e == &eval_id))
+            .or_else(|| {
+                loaded_id
+                    .as_deref()
+                    .and_then(|id| stored.iter().find(|p| p.id == id))
+            });
+
+        let manifest = loaded_manifest.as_ref().or(disc_manifest);
+        let ext_id = loaded_id
+            .or_else(|| manifest.map(|m| m.id.clone()))
+            .or_else(|| stored_prov.map(|p| p.id.clone()))
+            .unwrap_or_else(|| eval_id.clone());
+
+        let mut prov: Option<ExtProvenance> = manifest.map(|m| provenance_from_manifest(m, &eval_id));
+        if let Some(sp) = stored_prov.or_else(|| stored.iter().find(|p| p.id == ext_id)) {
+            match &mut prov {
+                Some(p) => merge_provenance(p, sp),
+                None => {
+                    let mut p = sp.clone();
+                    if !p.eval_ids.contains(&eval_id) {
+                        p.eval_ids.push(eval_id.clone());
+                        p.eval_ids.sort();
+                    }
+                    prov = Some(p);
+                }
+            }
+        }
+        let req = by_id.entry(ext_id.clone()).or_insert_with(|| ExtRequirement {
+            id: ext_id,
+            eval_ids: Vec::new(),
+            provenance: None,
+        });
+        if !req.eval_ids.contains(&eval_id) {
+            req.eval_ids.push(eval_id);
+        }
+        if let Some(p) = prov {
+            match &mut req.provenance {
+                Some(existing) => merge_provenance(existing, &p),
+                None => req.provenance = Some(p),
+            }
+        }
+    }
+    by_id.into_values().collect()
+}
+
+/// Record provenance metadata (`BAEXTM01`) for every currently bound native v2
+/// extension into the active `Scene`'s `ba_extensions` IDProperty. Preserves
+/// previously stored provenance for extensions that are not installed locally,
+/// and leaves the document untouched when nothing changed.
+pub fn record_scene_extensions(engine: &mut NativeEngine) -> DomResult<()> {
+    let reqs = required_extensions(engine);
+    if reqs.is_empty() {
+        return Ok(());
+    }
+    let entries: Vec<ExtProvenance> = reqs
+        .into_iter()
+        .filter_map(|r| r.provenance)
+        .collect();
+    if entries.is_empty() {
+        return Ok(());
+    }
+    write_scene_extensions(engine, &entries)
+}
+
+/// Verify that every remaining `ba_actor` binding in `engine` has its native
+/// extension evaluator available in this process. Never drops or silently
+/// skips a missing extension — fails loudly with the exact entity, evaluator,
+/// extension ID, target triple, and remediation command.
+pub fn verify_bound_evaluators(engine: &NativeEngine) -> DomResult<()> {
+    let stored = read_scene_extensions(engine);
     let mut missing = Vec::new();
     for object in engine.items(Kind::Object) {
         let Some(binding) = read_binding(engine, object)? else {
             continue;
         };
-        if !is_evaluator_available(&binding.eval_id) {
+        if let Err(err) = describe(&binding.eval_id) {
             let entity = engine.value(object)?.id_name().to_owned();
-            missing.push((object, entity, binding.eval_id));
+            let ext_id = stored
+                .iter()
+                .find(|p| p.eval_ids.iter().any(|e| e == &binding.eval_id))
+                .map(|p| p.id.clone())
+                .unwrap_or_else(|| binding.eval_id.clone());
+            missing.push((entity, binding.eval_id, ext_id, err.message));
         }
     }
     if missing.is_empty() {
-        return Ok(0);
+        return Ok(());
     }
-    let count = missing.len();
-    engine.defer_edit_no_flush(|engine| {
-        for (object, entity, eval_id) in &missing {
-            eprintln!(
-                "ba-daemon: actor '{entity}' evaluator '{eval_id}' is not installed; rendering stored scene geometry"
-            );
-            engine.idprop_remove(*object, BINDING_KEY)?;
-        }
-        Ok(())
-    })?;
-    Ok(count)
+    let target = host_target_triple();
+    let mut lines = vec![format!(
+        "missing required native extension(s) on worker target '{target}' (refusing to render stale/unbound actor geometry):"
+    )];
+    for (entity, eval_id, ext_id, detail) in missing {
+        lines.push(format!(
+            "  - actor '{entity}' requires evaluator '{eval_id}' (extension '{ext_id}'): {detail}"
+        ));
+        lines.push(format!(
+            "    fix: ba farm ext add {ext_id} --source <path|url> --target {target} (or --ext-source {ext_id}=<path|url>)"
+        ));
+    }
+    Err(fail(lines.join("\n")))
 }
 
 fn engine_only(scene: u64) -> Result {
@@ -898,6 +1119,7 @@ pub unsafe extern "C" fn ba_actor_bind(
                 engine::with_engine(scene, |ctx| {
                     let object = ctx.engine.find(Kind::Object, &entity).map_err(shim_err)?;
                     ctx.engine.refresh_frame_data().map_err(shim_err)?;
+                    record_scene_extensions(ctx.engine).map_err(shim_err)?;
                     ctx.mark_edited();
                     Ok(ctx.intern_object(object))
                 })
@@ -1166,7 +1388,7 @@ mod tests {
     }
 
     #[test]
-    fn unbind_unavailable_and_apply_captured_none_clear_missing_binding() {
+    fn missing_evaluator_fails_loudly_and_explicit_captured_eval_applies() {
         install_actors();
         let mut engine = NativeEngine::init_default(false).unwrap();
         let obj = engine.create(Kind::Object, "Hero").unwrap();
@@ -1179,13 +1401,67 @@ mod tests {
         assert_eq!(bound_entities(&engine), vec!["Hero".to_string()]);
         assert!(engine.refresh_frame_data().is_err());
 
-        assert_eq!(unbind_unavailable(&mut engine).unwrap(), 1);
-        assert!(bound_entities(&engine).is_empty());
-        assert!(engine.refresh_frame_data().is_ok());
+        let err = verify_bound_evaluators(&engine).unwrap_err();
+        assert!(err.message.contains("Hero"), "{}", err.message);
+        assert!(err.message.contains("nonexistent.test.eval"), "{}", err.message);
+        assert!(err.message.contains(&host_target_triple()), "{}", err.message);
+        assert!(err.message.contains("ba farm ext add"), "{}", err.message);
+        // Binding is NEVER silently removed.
+        assert_eq!(bound_entities(&engine), vec!["Hero".to_string()]);
 
-        write_binding(&mut engine, obj, &binding).unwrap();
+        // Explicit --bake-actors captured payload still applies and clears the binding.
         apply_captured_eval(&mut engine, "Hero", None).unwrap();
         assert!(bound_entities(&engine).is_empty());
+        assert!(verify_bound_evaluators(&engine).is_ok());
         assert!(decode_captured_eval(b"BAAF0001\xff").is_err());
+    }
+
+    #[test]
+    fn blend_save_reload_preserves_extension_provenance_without_json() {
+        install_actors();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("prov.blend");
+        let mut engine = NativeEngine::init_default(false).unwrap();
+        let obj = engine.create(Kind::Object, "Hero").unwrap();
+        let binding = Binding {
+            eval_id: "baku.demo.eval".into(),
+            slot_id: "baku.demo.slot".into(),
+            ..Binding::default()
+        };
+        write_binding(&mut engine, obj, &binding).unwrap();
+        let mut releases = std::collections::BTreeMap::new();
+        releases.insert(
+            "linux-x86_64".to_owned(),
+            "https://example.invalid/baku.demo-linux-x86_64.baext".to_owned(),
+        );
+        let prov = ExtProvenance {
+            id: "baku.demo".into(),
+            version: "1.4.2".into(),
+            eval_ids: vec!["baku.demo.eval".into()],
+            source: "https://example.invalid/baku.demo.tar.gz".into(),
+            repository: "https://github.com/anomalyco/baku-demo".into(),
+            commit: "0123456789abcdef".into(),
+            blake3: Some([0x42; 32]),
+            releases,
+        };
+        write_scene_extensions(&mut engine, std::slice::from_ref(&prov)).unwrap();
+        engine.save(&path).unwrap();
+
+        let mut reopened = NativeEngine::init_default(false).unwrap();
+        reopened.file_open(&path).unwrap();
+        let raw = reopened
+            .document()
+            .ids("SC")
+            .find_map(frame_data::ext_meta)
+            .expect("ba_extensions IDProperty persisted in .blend");
+        assert!(raw.starts_with(ba_protocol::farm::ext::PROVENANCE_MAGIC));
+        assert!(!raw.starts_with(b"{") && !raw.starts_with(b"["));
+        assert_eq!(read_scene_extensions(&reopened), vec![prov.clone()]);
+
+        let reqs = required_extensions(&reopened);
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].id, "baku.demo");
+        assert_eq!(reqs[0].eval_ids, vec!["baku.demo.eval".to_string()]);
+        assert_eq!(reqs[0].provenance.as_ref(), Some(&prov));
     }
 }

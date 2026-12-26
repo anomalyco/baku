@@ -215,6 +215,7 @@ struct Offer {
     relay: Arc<std::sync::atomic::AtomicU64>,
     scope: Scope,
     bundle: Arc<Bundle>,
+    ext_bundles: Vec<Arc<crate::ext::PackedBundle>>,
     cancel: CancellationToken,
     owner: Owner,
     peer: EndpointId,
@@ -288,6 +289,7 @@ impl Home {
         let mut link = hello.finish(epoch);
         let Message::Caps {
             names,
+            ext_caps,
             abi,
             profile,
             device,
@@ -338,6 +340,7 @@ impl Home {
             cloud,
             route,
             native,
+            ext_caps.unwrap_or_default(),
         )? {
             if cloud.is_none() {
                 link.multiplex(&self.lock().trust, true);
@@ -403,6 +406,7 @@ impl Home {
         cloud: Option<Id>,
         route: Option<EndpointAddr>,
         native: Option<crate::bsg::Capabilities>,
+        ext_caps: crate::ext::ExtCaps,
     ) -> Result<bool> {
         let mut s = self.lock();
         self.register_locked(
@@ -415,6 +419,7 @@ impl Home {
             cloud,
             route,
             native,
+            ext_caps,
         )
     }
 
@@ -430,6 +435,7 @@ impl Home {
         cloud: Option<Id>,
         route: Option<EndpointAddr>,
         native: Option<crate::bsg::Capabilities>,
+        ext_caps: crate::ext::ExtCaps,
     ) -> Result<bool> {
         ensure!(self.resume(s, peer)? == cloud, "revoked");
         if !self.can_register_cohort(cohort, cloud.is_some()) {
@@ -457,6 +463,7 @@ impl Home {
         let mut preserved_health = crate::health::HealthStatus::Unknown;
         let mut preserved_hostname = hostname;
         let mut preserved_label = label;
+        let mut preserved_ext_caps = ext_caps;
         if let Some(old) = s.peers.remove(&peer) {
             let old_owner = if old.state == "reconnecting" {
                 old.reconnecting_owner.unwrap_or(old.owner)
@@ -481,6 +488,9 @@ impl Home {
                 preserved_input = old.input;
                 preserved_last_scene = old.last_scene;
                 preserved_peer_bytes = old.peer_bytes;
+                if preserved_ext_caps.target.is_empty() {
+                    preserved_ext_caps = old.ext_caps;
+                }
                 if preserved_route.is_none() {
                     preserved_route = old.route;
                 }
@@ -528,6 +538,7 @@ impl Home {
             peer,
             Peer {
                 native,
+                ext_caps: preserved_ext_caps,
                 meter: Default::default(),
                 cloud,
                 hostname: preserved_hostname,
@@ -612,6 +623,48 @@ impl Home {
                     && !self.exact(cohort, r.spec.recipe.device)
                     && r.spec.calibration != ba_protocol::farm::Calibration::Off
             };
+            let ext_bundles = if r.bundle.manifest.bsg1_ocio().is_none()
+                && !r.spec.extensions.bake_actors
+                && !r.spec.extensions.required.is_empty()
+            {
+                if let Some(cached) = r.ext_bundles.get(&peer) {
+                    cached.clone()
+                } else {
+                    let opts = self.ext_resolve_options(&r.spec.extensions.sources);
+                    let peer_caps = [lane.ext_caps.clone()];
+                    match crate::ext::resolve_for_targets(
+                        &r.spec.extensions.required,
+                        &peer_caps,
+                        &opts,
+                    ) {
+                        Ok(mut list) => {
+                            let resolved = list.pop().unwrap_or_default();
+                            s.runs
+                                .get_mut(&id)
+                                .expect("active run")
+                                .ext_bundles
+                                .insert(peer, resolved.clone());
+                            resolved
+                        }
+                        Err(err) => {
+                            let run = s.runs.get_mut(&id).expect("active run");
+                            run.declined.insert(owner.peer);
+                            run.refusal.get_or_insert_with(|| {
+                                serde_json::json!({
+                                    "reason": "missing_extension",
+                                    "worker": peer.to_string(),
+                                    "detail": err.to_string(),
+                                })
+                            });
+                            continue;
+                        }
+                    }
+                }
+            } else {
+                Vec::new()
+            };
+            let r = &s.runs[&id];
+            let lane = &s.peers[&peer];
             let mut offer = Offer {
                 reserved: None,
                 slices: r.slices.clone(),
@@ -625,6 +678,7 @@ impl Home {
                     ordinal: None,
                 },
                 bundle: r.bundle.for_device(cohort.device)?,
+                ext_bundles,
                 cancel: r.cancel.clone(),
                 owner,
                 peer,
@@ -1109,6 +1163,7 @@ impl Home {
                     cloud,
                     None,
                     None,
+                    Default::default(),
                 )?,
                 "mesh register refused"
             );
@@ -1572,6 +1627,11 @@ impl Home {
         // Only indexed tracks require an up-front reservation. Reissue a
         // fresh immutable projection for every physical slice (also probes).
         let Some(index) = o.slices.clone() else {
+            if !o.ext_bundles.is_empty() {
+                let base = o.bundle.clone();
+                let exts = o.ext_bundles.clone();
+                o.bundle = tokio::task::spawn_blocking(move || base.with_extensions(&exts)).await??;
+            }
             return self.stage_and_lease(link, o, None).await;
         };
         let lease = o.reserved.take().context("unreserved slice")?;
@@ -1579,7 +1639,11 @@ impl Home {
         let units = lease.units.clone();
         let source = o.bundle.clone();
         let budget = Duration::from_millis(crate::transfer::staging_ms(source.manifest.len).into());
-        let projection = tokio::task::spawn_blocking(move || index.project(&source, &units));
+        let exts = o.ext_bundles.clone();
+        let projection = tokio::task::spawn_blocking(move || {
+            let projected = index.project(&source, &units)?;
+            projected.with_extensions(&exts)
+        });
         o.bundle = transfer_with_renewal(
             async {
                 tokio::select! {
@@ -1677,9 +1741,19 @@ impl Home {
                     .find(|a| reachable(a))
                     .map(|a| a.id)
             });
+        let shared = o.bundle.view.as_ref().map(|v| {
+            let (prefix, start, end) = v.shared;
+            if let Some(tail) = &o.bundle.ext_tail {
+                let scene_chunks = (o.bundle.manifest.chunks.len() - tail.chunks.len()) as u32;
+                if end == scene_chunks {
+                    return (prefix, start, end + tail.bundle_chunk_count as u32);
+                }
+            }
+            (prefix, start, end)
+        });
         let manifest = crate::swarm::SeedManifest {
             chunks: &o.bundle.manifest.chunks,
-            shared: o.bundle.view.as_ref().map(|v| v.shared),
+            shared,
             producer,
         };
         let key = s.trust.key();
@@ -2010,16 +2084,27 @@ impl Home {
         self.authorize(&state, o)?;
         let data = match kind {
             Kind::Manifest if index == 0 => Ok(o.bundle.descriptor.as_slice()),
-            Kind::Input if o.bundle.view.is_some() => o
-                .bundle
-                .view
-                .as_ref()
-                .unwrap()
-                .leaf(o.bundle.scene.as_ref().as_ref(), index as usize),
-            Kind::Input => o
-                .bundle
-                .manifest
-                .validated_chunk(index, o.bundle.scene.as_ref().as_ref()),
+            Kind::Input => {
+                let idx = index as usize;
+                let tail = o.bundle.ext_tail.as_ref();
+                let scene_chunks = o.bundle.manifest.chunks.len()
+                    - tail.map_or(0, |t| t.chunks.len());
+                if let Some(tail) = tail
+                    && idx >= scene_chunks
+                {
+                    tail.leaf(idx - scene_chunks)
+                } else if let Some(view) = &o.bundle.view {
+                    view.leaf(o.bundle.scene.as_ref().as_ref(), idx)
+                } else if tail.is_some() {
+                    o.bundle
+                        .manifest
+                        .validated_prefix_chunk(index, o.bundle.scene.as_ref().as_ref())
+                } else {
+                    o.bundle
+                        .manifest
+                        .validated_chunk(index, o.bundle.scene.as_ref().as_ref())
+                }
+            }
             _ => bail!("invalid offer input"),
         }?;
         // Charge at the authorized handoff even if the worker disappears

@@ -3,6 +3,7 @@
 use crate::CommandError;
 use serde::{Deserialize, Serialize};
 
+pub mod ext;
 pub mod linked;
 pub mod sim_bundle;
 /// Shared upper bound for broker membership, invitations and a cloud batch.
@@ -115,6 +116,8 @@ pub struct RunSpec {
     pub recipe: Recipe,
     pub frames: Vec<i32>,
     pub chunk_size: u32,
+    #[serde(default, skip_serializing_if = "ext::ExtRunSpec::is_empty")]
+    pub extensions: ext::ExtRunSpec,
 }
 
 /// Synchronous callbacks on the actor thread. `verified` may arrive out of order.
@@ -149,6 +152,12 @@ pub struct Worker {
     pub label: String,
     pub state: String,
     pub device: Device,
+    #[serde(default)]
+    pub target: String,
+    #[serde(default)]
+    pub has_blood: bool,
+    #[serde(default)]
+    pub extensions: Vec<ext::InstalledExt>,
 }
 
 #[derive(Default, Debug, Serialize, Deserialize)]
@@ -250,6 +259,16 @@ pub trait FarmClient {
         false
     }
 
+    /// Fail-fast extension resolution check against live/planned worker targets.
+    fn preflight_extensions(
+        &self,
+        _required: &[ext::ExtRequirement],
+        _sources: &[ext::ExtSource],
+        _targets: &[ext::ExtCaps],
+    ) -> Result<(), CommandError> {
+        Ok(())
+    }
+
     /// Cheap eligibility check before exporting a scene. Never starts a broker.
     fn available(&self, session: &str) -> bool;
     fn ineligible(&self, session: &str, _product: Product) -> Option<&'static str> {
@@ -298,6 +317,9 @@ fn configured_and_hex_selectors_cannot_be_redirected_by_advertised_names() {
             label: "linux".into(),
             state: "idle".into(),
             device: Device::Optix,
+            target: String::new(),
+            has_blood: false,
+            extensions: Vec::new(),
         }],
         aliases: [
             ("Linux".into(), "b".repeat(64)),

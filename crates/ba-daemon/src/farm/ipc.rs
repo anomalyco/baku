@@ -95,7 +95,7 @@ enum Open {
         actor: Option<Actor>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         scene_label: Option<String>,
-        spec: RunSpec,
+        spec: Box<RunSpec>,
         generation: Option<Id>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         permit: Option<Box<ScopedPermit>>,
@@ -334,7 +334,7 @@ fn session(mut s: Stream, root: &Path, home: &Home, rt: &Handle) -> Result<()> {
             permit,
             bytes,
             scene_label,
-        } => (actor, spec, generation, permit, bytes, scene_label),
+        } => (actor, *spec, generation, permit, bytes, scene_label),
     };
     let names = super::names(root)?;
     ensure!(
@@ -388,9 +388,24 @@ fn session(mut s: Stream, root: &Path, home: &Home, rt: &Handle) -> Result<()> {
     write(&mut s, &Reply::Upload)?;
     let total = spec.frames.len() as u32;
     let publication = spec.recipe.product == Product::Sequence;
-    let run = match admission {
-        Admission::Cloud(p) => home.start_cloud_stream(spec, generation, p.id(), size, &mut s)?,
-        Admission::Lan(id) => home.start_stream(spec, id, size, &mut s)?,
+    let started = match admission {
+        Admission::Cloud(p) => home.start_cloud_stream(spec, generation, p.id(), size, &mut s),
+        Admission::Lan(id) => home.start_stream(spec, id, size, &mut s),
+    };
+    let run = match started {
+        Ok(run) => run,
+        Err(err) if err.is::<ba_farm::ext::MissingExtensionsError>() => {
+            let missing = err.downcast_ref::<ba_farm::ext::MissingExtensionsError>().unwrap();
+            return write(
+                &mut s,
+                &Reply::Refused(serde_json::json!({
+                    "reason": "missing_extension",
+                    "detail": missing.to_string(),
+                    "hint": ba_protocol::farm::ext::format_missing_hint(&missing.missing),
+                })),
+            );
+        }
+        Err(err) => return Err(err),
     };
     let Some(mut run) = run else {
         return write(&mut s, &Reply::Local);
@@ -570,6 +585,15 @@ fn failed(error: impl std::fmt::Display) -> CommandError {
 }
 
 fn refused(detail: serde_json::Value) -> CommandError {
+    if detail.get("reason").and_then(serde_json::Value::as_str) == Some("missing_extension")
+        && let Some(msg) = detail.get("detail").and_then(serde_json::Value::as_str)
+    {
+        let mut err = CommandError::new(ErrorCode::InvalidState, msg.to_owned());
+        if let Some(hint) = detail.get("hint").and_then(serde_json::Value::as_str) {
+            err = err.with_hint(hint.to_owned());
+        }
+        return err.with_details(detail);
+    }
     let error = match detail.get("reason").and_then(serde_json::Value::as_str) {
         Some(reason) if !reason.is_empty() => failed(format!("worker refused: {reason}")),
         _ => failed("worker refused"),
@@ -612,6 +636,24 @@ fn broker_wait<T>(exchange: impl FnOnce() -> T) -> T {
 impl FarmClient for Client {
     fn skip_home(&self) -> bool {
         CloudPermit::current().is_some_and(|p| p.skip_home())
+    }
+
+    fn preflight_extensions(
+        &self,
+        required: &[ba_protocol::farm::ext::ExtRequirement],
+        sources: &[ba_protocol::farm::ext::ExtSource],
+        targets: &[ba_protocol::farm::ext::ExtCaps],
+    ) -> Result<(), CommandError> {
+        ba_farm::ext::preflight_targets(required, sources, targets).map_err(|err| {
+            let hint = ba_protocol::farm::ext::format_missing_hint(&err.missing);
+            let msg = err.to_string();
+            CommandError::new(ErrorCode::InvalidState, msg.clone())
+                .with_hint(hint)
+                .with_details(serde_json::json!({
+                    "reason": "missing_extension",
+                    "detail": msg,
+                }))
+        })
     }
 
     fn roster(&self) -> Result<Roster, &'static str> {
@@ -696,7 +738,7 @@ impl FarmClient for Client {
         let open = Open::Start {
             scene_label: lane.scene_label(),
             actor: Some(actor),
-            spec,
+            spec: Box::new(spec),
             generation,
             permit: permit.map(Box::new),
             bytes: scene.len() as u64,
@@ -871,6 +913,7 @@ fn cloud_only_admission_is_private_to_one_synchronous_sequence() {
         frames: vec![1, 2],
         calibration: Default::default(),
         chunk_size: 1,
+        extensions: Default::default(),
     };
     let id = "0123456789abcdef".repeat(2);
     let _request = CloudPermit::enter(Some(CloudPermit::try_from(id.clone()).unwrap()));

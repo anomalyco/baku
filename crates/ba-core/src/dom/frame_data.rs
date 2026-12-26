@@ -15,6 +15,9 @@ use std::{
 /// Byte ID property on an object that owns evaluated data.
 pub const BINDING_KEY: &str = "ba_actor";
 
+/// Byte ID property on a Scene storing packed `BAEXTM01` extension provenance.
+pub const EXT_META_KEY: &str = "ba_extensions";
+
 /// Deformed points per object address: mesh vertices or curve control points.
 pub type DeformSample = HashMap<u64, Arc<Vec<[f32; 3]>>>;
 
@@ -24,6 +27,11 @@ pub trait FrameEvaluator: Send + Sync {
     fn apply(&self, engine: &mut NativeEngine) -> Result<()>;
     /// Points of every bound object's data at each of `frames`, the times of one exposure.
     fn sample(&self, blend: &Blend<'_>, frames: &[f32]) -> Result<Vec<DeformSample>>;
+    /// Persist self-describing extension provenance metadata into the Scene's
+    /// `ba_extensions` IDProperty before saving. Must be a no-op when unchanged.
+    fn sync_metadata(&self, _engine: &mut NativeEngine) -> Result<()> {
+        Ok(())
+    }
 }
 
 static EVALUATOR: OnceLock<&'static dyn FrameEvaluator> = OnceLock::new();
@@ -39,18 +47,27 @@ fn installed() -> Result<&'static dyn FrameEvaluator> {
     })
 }
 
-/// The binding bytes of one object record.
-pub fn binding<'a>(object: Value<'a>) -> Option<&'a [u8]> {
+fn idprop_bytes<'a>(record: Value<'a>, key: &str) -> Option<&'a [u8]> {
     ["id.system_properties", "id.properties"]
         .into_iter()
-        .filter_map(|field| object.follow(field))
+        .filter_map(|field| record.follow(field))
         .filter(|root| root.ty() == "IDProperty")
         .flat_map(|root| root.list("data.group"))
-        .find(|item| item.string("name") == BINDING_KEY)
+        .find(|item| item.string("name") == key)
         .and_then(|item| {
             let len = usize::try_from(item.int("len")).ok()?;
             item.data("data.pointer")?.get(..len)
         })
+}
+
+/// The binding bytes of one object record.
+pub fn binding<'a>(object: Value<'a>) -> Option<&'a [u8]> {
+    idprop_bytes(object, BINDING_KEY)
+}
+
+/// The packed `BAEXTM01` extension provenance bytes of one Scene record.
+pub fn ext_meta<'a>(scene: Value<'a>) -> Option<&'a [u8]> {
+    idprop_bytes(scene, EXT_META_KEY)
 }
 
 pub fn has_bindings(blend: &Blend<'_>) -> bool {
@@ -76,6 +93,21 @@ impl NativeEngine {
         let evaluator = installed()?;
         self.frame_eval_active = true;
         let outcome = self.defer_edit_no_flush(|engine| evaluator.apply(engine));
+        self.frame_eval_active = false;
+        outcome
+    }
+
+    /// Sync self-describing extension provenance into the Scene IDProperty when
+    /// this document has bound extension data and an evaluator is installed.
+    pub fn sync_frame_metadata(&mut self) -> Result<()> {
+        if self.frame_eval_active || !has_bindings(self.document()) {
+            return Ok(());
+        }
+        let Some(evaluator) = EVALUATOR.get().copied() else {
+            return Ok(());
+        };
+        self.frame_eval_active = true;
+        let outcome = evaluator.sync_metadata(self);
         self.frame_eval_active = false;
         outcome
     }

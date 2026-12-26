@@ -96,6 +96,7 @@ struct SpawnCtx {
     demand: fs::File,
     running: Arc<AtomicBool>,
     permit_held: Arc<AtomicBool>,
+    ext_dirs: Vec<PathBuf>,
 }
 
 impl SpawnCtx {
@@ -135,7 +136,7 @@ impl Lane {
         }
         let lib = super::launcher::cycles_runtime_dir()?;
         let linked = super::linked::stage(&input_path, dir.path()).await?;
-        let cmd = sandbox::command_with_tree(
+        let mut cmd = sandbox::command_with_tree(
             &ctx.exe,
             &lib,
             &input_path,
@@ -143,6 +144,7 @@ impl Lane {
             recipe.device,
             linked,
         )?;
+        sandbox::prepend_ext_dirs(&mut cmd, &ctx.ext_dirs);
         if recipe.device == Device::Optix {
             super::shader::restore(
                 &ctx.state,
@@ -351,6 +353,7 @@ impl Pool {
             demand,
             running: launcher.running.clone(),
             permit_held: self.permit_held.clone(),
+            ext_dirs: launcher.ext_dirs.lock().unwrap_or_else(|e| e.into_inner()).clone(),
         };
         let pool_lane = self.lane.clone();
         let reaping = launcher.reaping.clone().lock_owned().await;

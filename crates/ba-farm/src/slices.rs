@@ -696,6 +696,7 @@ fn finalize_projection(
         digest: crate::sha256(&descriptor),
         descriptor,
         view: Some(Arc::new(view)),
+        ext_tail: None,
     }))
 }
 
@@ -808,6 +809,7 @@ pub fn test_project_sim_bundle(data: Vec<u8>, frames: &[i32]) -> Result<Projecte
         digest: crate::sha256(&descriptor),
         descriptor,
         view: None,
+        ext_tail: None,
     };
     let units: Vec<Unit> = frames
         .iter()
@@ -980,6 +982,7 @@ mod tests {
                 digest: crate::sha256(&descriptor),
                 descriptor,
                 view: None,
+        ext_tail: None,
             };
             assert!(index.project(&source, &[unit(21)]).is_err());
             let projected = index.project(&source, &[unit(9), unit(10)])?;
@@ -1095,6 +1098,7 @@ mod tests {
             digest: crate::sha256(&descriptor),
             descriptor,
             view: None,
+        ext_tail: None,
         };
 
         let p1 = index.project(&source, &[unit(1)])?;
@@ -1212,6 +1216,7 @@ mod tests {
             digest: crate::sha256(&descriptor),
             descriptor,
             view: None,
+        ext_tail: None,
         };
         let projected = index.project(&source, &[unit(1)])?;
         let view = projected.view.as_ref().unwrap();
@@ -1274,6 +1279,7 @@ mod tests {
             digest: crate::sha256(&descriptor),
             descriptor,
             view: None,
+        ext_tail: None,
         };
         let projected = index.project(&source, &[unit(1), unit(2), unit(4)])?;
         let view = projected.view.as_ref().unwrap();

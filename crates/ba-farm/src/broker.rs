@@ -117,6 +117,7 @@ const RETIRED_RUNS: usize = 32;
 
 pub(crate) struct Bundle {
     pub view: Option<Arc<crate::slices::View>>,
+    pub ext_tail: Option<Arc<crate::ext::ExtTail>>,
     pub scene: Arc<dyn AsRef<[u8]> + Send + Sync>,
     pub manifest: Manifest,
     pub descriptor: Vec<u8>,
@@ -134,6 +135,59 @@ impl Bundle {
         Ok(Arc::new(Self {
             scene: self.scene.clone(),
             view: self.view.clone(),
+            ext_tail: self.ext_tail.clone(),
+            manifest,
+            digest: sha256(&descriptor),
+            descriptor,
+        }))
+    }
+
+    /// Append a zero-copy `BAEXTE01` extension-bundle tail so extension chunks
+    /// ride the exact same `Manifest` / `Store` CAS / P2P swarm transfer as the
+    /// scene itself, with independent `CHUNK_SIZE` leaf boundaries.
+    pub fn with_extensions(
+        self: &Arc<Self>,
+        bundles: &[Arc<crate::ext::PackedBundle>],
+    ) -> Result<Arc<Self>> {
+        if bundles.is_empty() {
+            return Ok(self.clone());
+        }
+        ensure!(self.ext_tail.is_none(), "extension tail already attached");
+        let tail = crate::ext::ExtTail::build(self.manifest.len, bundles)?;
+        use sha2::Digest;
+        let mut hasher = sha2::Sha256::new();
+        {
+            let scene_bytes = self.scene.as_ref().as_ref();
+            if let Some(view) = &self.view {
+                for idx in 0..self.manifest.chunks.len() {
+                    hasher.update(view.leaf(scene_bytes, idx)?);
+                }
+            } else {
+                hasher.update(scene_bytes);
+            }
+            tail.update_sha256(&mut hasher);
+        }
+        let payload_sha: Hash = hasher.finalize().into();
+        let mut chunks = Vec::with_capacity(self.manifest.chunks.len() + tail.chunks.len());
+        chunks.extend_from_slice(&self.manifest.chunks);
+        chunks.extend_from_slice(&tail.chunks);
+        let total_len = self
+            .manifest
+            .len
+            .checked_add(tail.total_len)
+            .context("offer payload length overflow")?;
+        let manifest = Manifest::projected(
+            chunks,
+            total_len,
+            payload_sha,
+            self.manifest.recipe,
+            false,
+        )?;
+        let descriptor = manifest.encode()?;
+        Ok(Arc::new(Self {
+            scene: self.scene.clone(),
+            view: self.view.clone(),
+            ext_tail: Some(Arc::new(tail)),
             manifest,
             digest: sha256(&descriptor),
             descriptor,
@@ -224,6 +278,7 @@ pub(crate) struct Run {
     /// Pin both the authenticated endpoint and this connection epoch.
     pub direct: Option<Owner>,
     pub bundle: Arc<Bundle>,
+    pub ext_bundles: BTreeMap<EndpointId, Vec<Arc<crate::ext::PackedBundle>>>,
     pub slices: Option<Arc<crate::slices::Index>>,
     pub swarm: crate::swarm::Plan,
     pub peer_bytes: u64,
@@ -518,6 +573,7 @@ impl PeerLink {
 
 pub(crate) struct Peer {
     pub native: Option<crate::bsg::Capabilities>,
+    pub ext_caps: crate::ext::ExtCaps,
     pub cloud: Option<Id>,
     pub meter: telemetry::Meter,
     pub hostname: String,
@@ -718,6 +774,7 @@ pub(crate) struct Shared {
     upgrading: Box<dyn Fn() -> bool + Send + Sync>,
     disconnect_grace: Duration,
     health_probe: HealthProbe,
+    pub ext_resolve_opts: Option<crate::ext::ResolveOptions>,
     #[cfg(feature = "test-hooks")]
     pub clock: Option<Mutex<Instant>>,
     #[cfg(feature = "test-hooks")]
@@ -801,6 +858,7 @@ impl Home {
             upgrading: Box::new(|| false),
             disconnect_grace: Duration::from_secs(DEFAULT_DISCONNECT_GRACE_SECS),
             health_probe: health::default_probe(),
+            ext_resolve_opts: None,
             #[cfg(feature = "test-hooks")]
             clock: None,
             #[cfg(feature = "test-hooks")]
@@ -846,6 +904,30 @@ impl Home {
         self
     }
 
+    /// Override the extension resolver options (search dirs, config path, fetch cache, offline mode).
+    pub fn with_ext_resolve_options(mut self, opts: crate::ext::ResolveOptions) -> Self {
+        Arc::get_mut(&mut self.0)
+            .expect("before listening")
+            .ext_resolve_opts = Some(opts);
+        self
+    }
+
+    pub(crate) fn ext_resolve_options(
+        &self,
+        extra_sources: &[crate::ext::ExtSource],
+    ) -> crate::ext::ResolveOptions {
+        let mut opts = self.0.ext_resolve_opts.clone().unwrap_or_default();
+        let mut merged = extra_sources.to_vec();
+        merged.extend(opts.extra_sources);
+        opts.extra_sources = merged;
+        opts
+    }
+
+    /// Return the advertised extension capabilities of a connected peer (LAN or cloud).
+    pub fn peer_ext_caps(&self, id: EndpointId) -> Option<crate::ext::ExtCaps> {
+        self.lock().peers.get(&id).map(|p| p.ext_caps.clone())
+    }
+
     pub fn with_peer_names(mut self, names: BTreeMap<String, String>) -> Self {
         Arc::get_mut(&mut self.0).expect("before listening").aliases = names;
         self
@@ -866,6 +948,9 @@ impl Home {
                 label: p.label.clone(),
                 state: p.state.into(),
                 device: p.cohort.device,
+                target: p.ext_caps.target.clone(),
+                has_blood: p.ext_caps.has_blood,
+                extensions: p.ext_caps.installed.clone(),
             })
             .collect();
         ba_protocol::farm::Roster {
@@ -1360,8 +1445,10 @@ impl Home {
                 peer_bytes: 0,
                 sample_bytes: 0,
                 max_sample_bytes: 0,
+                ext_bundles: BTreeMap::new(),
                 bundle: Arc::new(Bundle {
                     view: None,
+                    ext_tail: None,
                     scene: Arc::new(scene),
                     manifest,
                     descriptor,
@@ -1797,6 +1884,43 @@ impl Home {
                 .context("empty run")?;
             (None, queue(first))
         };
+        let ext_bundles = if ocio.is_none()
+            && !spec.extensions.bake_actors
+            && !spec.extensions.required.is_empty()
+        {
+            let candidates: Vec<(EndpointId, crate::ext::ExtCaps)> = s
+                .peers
+                .iter()
+                .filter(|(pid, p)| {
+                    direct.is_none_or(|target| target == p.owner)
+                        && p.native.is_none()
+                        && p.conn.open()
+                        && self.matches_for_run(p.cohort, spec.recipe.device, access.skip_home)
+                        && (self.exact(p.cohort, spec.recipe.device)
+                            || spec.recipe.product == crate::Product::Sequence)
+                        && match p.cloud {
+                            Some(grant) => {
+                                access.includes(**pid, Some(grant))
+                                    && s.cloud.bound(self, **pid, grant)
+                            }
+                            None => access.lan.is_some_and(|g| s.trust.allowed(**pid, g)),
+                        }
+                })
+                .map(|(pid, p)| (*pid, p.ext_caps.clone()))
+                .collect();
+            let caps: Vec<crate::ext::ExtCaps> =
+                candidates.iter().map(|(_, c)| c.clone()).collect();
+            let opts = self.ext_resolve_options(&spec.extensions.sources);
+            let resolved =
+                crate::ext::resolve_for_targets(&spec.extensions.required, &caps, &opts)?;
+            candidates
+                .into_iter()
+                .zip(resolved)
+                .map(|((pid, _), bundles)| (pid, bundles))
+                .collect()
+        } else {
+            BTreeMap::new()
+        };
         s.runs.insert(
             id,
             Run {
@@ -1814,8 +1938,10 @@ impl Home {
                 peer_bytes: 0,
                 sample_bytes: 0,
                 max_sample_bytes: 0,
+                ext_bundles,
                 bundle: Arc::new(Bundle {
                     view: None,
+                    ext_tail: None,
                     scene: Arc::new(scene),
                     manifest,
                     descriptor,
@@ -3001,6 +3127,7 @@ mod publication_tests {
             },
             frames: vec![1],
             chunk_size: 1,
+            extensions: Default::default(),
         };
         let generation = [9; 16];
         let mut scene = vec![57; 4096];
@@ -3032,8 +3159,10 @@ mod publication_tests {
             spec,
             scene_label: String::new(),
             direct: None,
+            ext_bundles: BTreeMap::new(),
             bundle: Arc::new(Bundle {
                 view: None,
+                ext_tail: None,
                 scene: Arc::new(scene),
                 manifest,
                 descriptor,

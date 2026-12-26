@@ -2107,6 +2107,7 @@ impl NativeEngine {
         write_file(path.as_ref(), self.document().as_bytes())
     }
     pub fn file_save(&mut self, path: impl AsRef<Path>, copy: bool, compress: bool) -> Result<u64> {
+        self.sync_frame_metadata()?;
         let path = path.as_ref();
         let len = if compress {
             write_file(path, &self.document().to_bytes(Compression::Zstd)?)?
@@ -2119,6 +2120,7 @@ impl NativeEngine {
         Ok(len)
     }
     pub fn save(&mut self, path: impl AsRef<Path>) -> Result<u64> {
+        self.sync_frame_metadata()?;
         let len = write_file(path.as_ref(), self.exact_save())?;
         self.doc.path = path.as_ref().to_owned();
         Ok(len)

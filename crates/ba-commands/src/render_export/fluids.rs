@@ -63,6 +63,9 @@ pub struct Bundle {
     actor_tracks: Vec<ActorTrack>,
 }
 
+type CapturedActorFrames = BTreeMap<i32, Option<Vec<u8>>>;
+type CapturedActors = Vec<(String, CapturedActorFrames)>;
+
 struct SnowSource {
     index: u32,
     target_object: String,
@@ -1038,36 +1041,40 @@ impl Bundle {
         farm: bool,
         warnings: &mut Vec<String>,
     ) -> Result<Option<Self>, ExportError> {
+        Self::capture_reporting_with_actors(engine, scratch, frames, farm, false, warnings)
+    }
+
+    pub(crate) fn capture_reporting_with_actors(
+        engine: &NativeEngine,
+        scratch: &Path,
+        frames: &[i32],
+        farm: bool,
+        bake_actors: bool,
+        warnings: &mut Vec<String>,
+    ) -> Result<Option<Self>, ExportError> {
         let inputs = sources(engine, farm).map_err(|_| ExportError::reason(LOCAL_ONLY))?;
         let (snow_inputs, liq01_inputs) =
             discover_sim_sources(engine).map_err(|_| ExportError::reason(LOCAL_ONLY))?;
-        let actor_entities = if farm {
+        let actor_entities = if farm && bake_actors {
             ba_ffi::actor::bound_entities(engine)
         } else {
             Vec::new()
         };
-        let mut captured_actors: Vec<(String, BTreeMap<i32, Option<Vec<u8>>>)> = Vec::new();
+        let mut captured_actors: CapturedActors = Vec::new();
         for entity in actor_entities {
             let mut per_frame = BTreeMap::new();
-            let mut ok = true;
             for &frame in frames {
-                match ba_ffi::actor::capture_frame_eval(engine, &entity, frame) {
-                    Ok(payload) => {
-                        per_frame.insert(frame, payload);
-                    }
-                    Err(err) => {
-                        warnings.push(format!(
-                            "actor '{entity}' frame {frame} could not be pre-evaluated ({}); workers will use local extension or stored geometry",
+                let payload = ba_ffi::actor::capture_frame_eval(engine, &entity, frame).map_err(
+                    |err| {
+                        ExportError::missing(format!(
+                            "--bake-actors failed for actor '{entity}' at frame {frame}: {}",
                             err.message
-                        ));
-                        ok = false;
-                        break;
-                    }
-                }
+                        ))
+                    },
+                )?;
+                per_frame.insert(frame, payload);
             }
-            if ok {
-                captured_actors.push((entity, per_frame));
-            }
+            captured_actors.push((entity, per_frame));
         }
         let no_tracks = inputs.is_empty()
             && snow_inputs.is_empty()
@@ -1132,7 +1139,7 @@ impl Bundle {
         inputs: Vec<Source>,
         snow_inputs: Vec<SnowSource>,
         liq01_inputs: Vec<Liquid01Source>,
-        captured_actors: Vec<(String, BTreeMap<i32, Option<Vec<u8>>>)>,
+        captured_actors: CapturedActors,
         frames: &[i32],
     ) -> Result<Self> {
         if snow_inputs.is_empty() && liq01_inputs.is_empty() {
@@ -2314,7 +2321,7 @@ fn oversized_vdb_is_refused_before_payload_copy() {
         timing: None,
         frames: None,
     };
-    let result = Bundle::pack(b"BLENDER", &root, &root, vec![source], vec![], vec![], &[1]);
+    let result = Bundle::pack(b"BLENDER", &root, &root, vec![source], vec![], vec![], vec![], &[1]);
     assert_eq!(result.err().unwrap().to_string(), STAGING);
 }
 
@@ -2375,6 +2382,7 @@ fn bind_restores_checkpoint_when_later_track_fails() {
                 frames: None,
             },
         ],
+        vec![],
         vec![],
         vec![],
         &[1],

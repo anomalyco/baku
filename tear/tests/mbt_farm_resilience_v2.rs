@@ -581,6 +581,7 @@ mod fanout {
                 percentage: 100,
                 samples: 1,
             },
+            extensions: Default::default(),
         };
         let data = if let Some(scene) = std::env::var_os("BAKU_FR_CLASSROOM") {
             {

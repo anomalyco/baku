@@ -52,7 +52,7 @@ pub(crate) enum Work {
     Invoke(Admitted),
     SetFrame(i32),
     #[cfg(feature = "farm")]
-    FarmPreflight(Admitted, bool, bool),
+    FarmPreflight(Admitted, bool, bool, Vec<String>),
 }
 
 /// Messages the main-thread actor understands.
@@ -1033,6 +1033,13 @@ fn connection_loop(
                 .and_then(|obj| obj.remove("_cloud_only"))
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            let cloud_targets: Vec<String> = pf_params
+                .as_object_mut()
+                .and_then(|obj| obj.remove("_cloud_target"))
+                .and_then(|v| v.as_str().map(|s| s.trim().to_owned()))
+                .filter(|s| !s.is_empty())
+                .into_iter()
+                .collect();
             let check_req = Request {
                 id: req.id.clone(),
                 cmd: "render.sequence".to_owned(),
@@ -1042,7 +1049,7 @@ fn connection_loop(
                 extensions: req.extensions.clone(),
             };
             match admit(&check_req) {
-                Ok(admitted) => Work::FarmPreflight(admitted.queued(), require_gpu, cloud_only),
+                Ok(admitted) => Work::FarmPreflight(admitted.queued(), require_gpu, cloud_only, cloud_targets),
                 Err(error) => {
                     let resp = Response::err(request_id, error.to_body(), ms(started));
                     let resp = resp.with_build(build());

@@ -246,6 +246,7 @@ async fn crash_fences_a_real_native_lease() -> Result<()> {
         frames: vec![1],
         chunk_size: 1,
         recipe: recipe(),
+        extensions: Default::default(),
     };
     assert!(
         home.start(spec.clone(), generation, b"BLENDER".to_vec())?

@@ -65,6 +65,7 @@ fn spec(frames: Vec<i32>, chunk_size: u32) -> RunSpec {
         },
         frames,
         chunk_size,
+        extensions: Default::default(),
     }
 }
 

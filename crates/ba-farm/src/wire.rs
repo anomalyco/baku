@@ -376,6 +376,8 @@ pub enum Message {
     Caps {
         /// Optional bounded suffix; older workers are selectable by ID.
         names: Option<(String, String)>,
+        /// Optional packed little-endian extension & target-triple capabilities suffix.
+        ext_caps: Option<ba_protocol::farm::ext::ExtCaps>,
         abi: Hash,
         profile: Hash,
         device: Device,
@@ -1240,6 +1242,7 @@ fn encode_body(msg: &Message) -> Result<Vec<u8>> {
         }
         Message::Caps {
             names,
+            ext_caps,
             abi,
             profile,
             device,
@@ -1254,6 +1257,13 @@ fn encode_body(msg: &Message) -> Result<Vec<u8>> {
             if let Some((hostname, label)) = names {
                 e.bytes(hostname.as_bytes());
                 e.bytes(label.as_bytes());
+            } else if ext_caps.is_some() {
+                e.bytes(&[]);
+                e.bytes(&[]);
+            }
+            if let Some(caps) = ext_caps {
+                let packed = caps.encode_le();
+                e.bytes(&packed);
             }
         }
         Message::Ping { nonce, active } | Message::Pong { nonce, active } => {
@@ -1578,21 +1588,43 @@ fn decode_body(tag: u8, body: &[u8]) -> Result<Message> {
             lease_ms: d.u32v()?,
             route_hints: d.bytes(MAX_ROUTE_HINTS)?,
         },
-        5 => Message::Caps {
-            abi: d.hash()?,
-            profile: d.hash()?,
-            device: device_from_code(d.u32v()?)?,
-            caps_rev: d.u64v()?,
-            credit: d.byte()?,
-            names: if d.remaining() == 0 {
-                None
+        5 => {
+            let abi = d.hash()?;
+            let profile = d.hash()?;
+            let device = device_from_code(d.u32v()?)?;
+            let caps_rev = d.u64v()?;
+            let credit = d.byte()?;
+            let (names, ext_caps) = if d.remaining() == 0 {
+                (None, None)
             } else {
-                Some((
-                    String::from_utf8(d.bytes(253)?)?,
-                    String::from_utf8(d.bytes(16)?)?,
-                ))
-            },
-        },
+                let hostname = String::from_utf8(d.bytes(253)?)?;
+                let label = String::from_utf8(d.bytes(16)?)?;
+                let ext_caps = if d.remaining() > 0 {
+                    let raw = d.bytes(MAX_CONTROL_FRAME)?;
+                    Some(
+                        ba_protocol::farm::ext::ExtCaps::decode_le(&raw)
+                            .map_err(anyhow::Error::msg)?,
+                    )
+                } else {
+                    None
+                };
+                let names = if hostname.is_empty() && label.is_empty() && ext_caps.is_some() {
+                    None
+                } else {
+                    Some((hostname, label))
+                };
+                (names, ext_caps)
+            };
+            Message::Caps {
+                names,
+                ext_caps,
+                abi,
+                profile,
+                device,
+                caps_rev,
+                credit,
+            }
+        }
         38 => Message::Bsg1Caps(crate::bsg::Capabilities {
             bsg1_schema_hash: d.hash()?,
             cycles_worker_version: d.u32v()?,
@@ -2140,6 +2172,7 @@ mod tests {
             },
             Message::Caps {
                 names: None,
+                ext_caps: None,
                 abi: hash(4),
                 profile: hash(5),
                 device: Device::Cuda,
@@ -2394,6 +2427,32 @@ mod tests {
             _cx: &mut std::task::Context<'_>,
         ) -> Poll<std::io::Result<()>> {
             Poll::Ready(Ok(()))
+        }
+    }
+
+    #[test]
+    fn caps_ext_caps_suffix_roundtrips() {
+        for names in [None, Some(("node-1".to_owned(), "linux".to_owned()))] {
+            let msg = Message::Caps {
+                names,
+                ext_caps: Some(ba_protocol::farm::ext::ExtCaps {
+                    target: "linux-x86_64".into(),
+                    has_blood: true,
+                    installed: vec![ba_protocol::farm::ext::InstalledExt {
+                        id: "baku.test_ext".into(),
+                        version: "1.0.0".into(),
+                        blake3: hash(9),
+                    }],
+                }),
+                abi: hash(4),
+                profile: hash(5),
+                device: Device::Optix,
+                caps_rev: 1,
+                credit: 0,
+            };
+            let body = encode_body(&msg).expect("encode");
+            let decoded = decode_body(msg.tag(), &body).expect("decode");
+            assert_eq!(decoded, msg);
         }
     }
 
@@ -2722,6 +2781,7 @@ mod tests {
             (
                 Message::Caps {
                     names: None,
+                    ext_caps: None,
                     abi: hash(4),
                     profile: hash(5),
                     device: Device::Cuda,
@@ -3124,6 +3184,7 @@ mod tests {
                     &mut sink,
                     &Message::Caps {
                         names: None,
+                        ext_caps: None,
                         abi: hash(1),
                         profile: hash(2),
                         device: Device::Cpu,

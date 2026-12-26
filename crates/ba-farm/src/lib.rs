@@ -10,6 +10,7 @@ pub mod channels;
 pub mod cycles;
 pub mod diagnostic;
 pub mod endpoint;
+pub mod ext;
 pub mod health;
 pub mod home;
 pub mod invite;
