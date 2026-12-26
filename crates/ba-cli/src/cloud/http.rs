@@ -23,6 +23,7 @@ const _: () = assert!(!matches!(
 
 const MAX_REQUEST: usize = 256 * 1024;
 const MAX_RESPONSE: u64 = 4 * 1024 * 1024;
+const MAX_ERROR_RESPONSE: u64 = 16 * 1024;
 
 pub(super) fn validate_origin(origin: &str) -> Result<()> {
     const RESERVED: &[&str] = &[
@@ -340,8 +341,11 @@ fn decode(response: Response<Body>) -> Result<(u16, Value)> {
         "incomplete or paginated provider response"
     );
     match status {
-        // Expose only the status. Error bodies may include the full invite.
-        400 | 403 | 404 | 409 | 422 => return Ok((status, Value::Null)),
+        // Error bodies may include the full invite or bootstrap environment.
+        // Retain only bounded, allowlisted diagnostic string fields from a
+        // valid strict JSON object; callers must redact credentials before
+        // surfacing any text.
+        400 | 403 | 404 | 409 | 422 => return Ok((status, decode_error_fields(response))),
         200..=299 => {}
         _ => bail!("provider rejected the request"),
     }
@@ -361,6 +365,54 @@ fn decode(response: Response<Body>) -> Result<(u16, Value)> {
     serde_json::from_str::<serde::de::IgnoredAny>(text).map_err(|_| invalid())?;
     let value = parse_json_strict(text).map_err(|_| invalid())?;
     Ok((status, value))
+}
+
+fn decode_error_fields(response: Response<Body>) -> Value {
+    let Ok(bytes) = response
+        .into_body()
+        .into_with_config()
+        .limit(MAX_ERROR_RESPONSE)
+        .read_to_vec()
+    else {
+        return Value::Null;
+    };
+    if bytes.is_empty() {
+        return Value::Null;
+    }
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return Value::Null;
+    };
+    if serde_json::from_str::<serde::de::IgnoredAny>(text).is_err() {
+        return Value::Null;
+    }
+    let Ok(Value::Object(map)) = parse_json_strict(text) else {
+        return Value::Null;
+    };
+    let mut out = serde_json::Map::new();
+    for key in ["detail", "error", "message"] {
+        match map.get(key) {
+            Some(Value::String(s)) => {
+                out.insert(key.to_owned(), Value::String(s.clone()));
+            }
+            Some(Value::Object(inner)) if key == "error" => {
+                let mut nested = serde_json::Map::new();
+                for sub in ["detail", "message"] {
+                    if let Some(Value::String(s)) = inner.get(sub) {
+                        nested.insert(sub.to_owned(), Value::String(s.clone()));
+                    }
+                }
+                if !nested.is_empty() {
+                    out.insert(key.to_owned(), Value::Object(nested));
+                }
+            }
+            _ => {}
+        }
+    }
+    if out.is_empty() {
+        Value::Null
+    } else {
+        Value::Object(out)
+    }
 }
 
 const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
@@ -834,6 +886,27 @@ mod tests {
                 (status, Value::Null)
             );
         }
+        // Only allowlisted diagnostic string fields survive a structured 4xx body;
+        // arbitrary fields such as echoed env/request payloads are dropped.
+        assert_eq!(
+            decode(response(
+                400,
+                r#"{"env":{"BAKU_JOIN_TOKEN":"bkt1_secret"},"request":"raw"}"#
+            ))
+            .unwrap(),
+            (400, Value::Null)
+        );
+        assert_eq!(
+            decode(response(
+                400,
+                r#"{"env":{"BAKU_JOIN_TOKEN":"bkt1_secret"},"error":"no available machines","detail":"EU-RO-1"}"#
+            ))
+            .unwrap(),
+            (
+                400,
+                serde_json::json!({"detail": "EU-RO-1", "error": "no available machines"})
+            )
+        );
         for status in [200, 301, 307, 401, 408, 429, 500] {
             let err = decode(response(status, "private-marker")).unwrap_err();
             assert!(!format!("{err:?}").contains("private-marker"));

@@ -34,6 +34,19 @@ fn next(input: &mut impl Read, watch: &mut Watch) -> Result<()> {
     }
 }
 
+fn next_poll(input: &mut impl Read, watch: &mut Watch) -> Result<bool> {
+    let frame = Frame::read(input, 1)?;
+    match frame.response {
+        Response::FarmWatch {} => {
+            watch.apply(&frame.buffers[0])?;
+            Ok(true)
+        }
+        Response::Heartbeat {} => Ok(false),
+        Response::Error { code, .. } => bail!("watch refused: {code}"),
+        _ => bail!("unexpected watch response"),
+    }
+}
+
 pub fn subscribe(h: &Harness) -> Result<impl Iterator<Item = Result<Snapshot>> + '_> {
     let socket = binary::connect(&h.rt, None, 1, &Call::FarmWatch {})?;
     socket.set_read_timeout(Some(Duration::from_secs(5)))?;
@@ -46,6 +59,34 @@ pub fn subscribe(h: &Harness) -> Result<impl Iterator<Item = Result<Snapshot>> +
                 .map(|_| watch.snapshot().clone()),
         )
     }))
+}
+
+/// Like [`subscribe`], but yields `Ok(None)` on `Heartbeat` frames so callers
+/// can check `render.finished()` / `job.status` and deadlines without waiting
+/// for the next telemetry delta.
+pub fn subscribe_poll(h: &Harness) -> Result<impl Iterator<Item = Result<Option<Snapshot>>> + '_> {
+    let socket = binary::connect(&h.rt, None, 1, &Call::FarmWatch {})?;
+    socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let mut input = BufReader::new(socket);
+    let mut watch = Watch::new();
+    Ok(std::iter::from_fn(move || {
+        Some(
+            h.check()
+                .and_then(|_| next_poll(&mut input, &mut watch))
+                .map(|updated| updated.then(|| watch.snapshot().clone())),
+        )
+    }))
+}
+
+/// Consume frames from [`subscribe_poll`] until the first `FarmWatch` snapshot.
+pub fn initial_snapshot(
+    stream: &mut impl Iterator<Item = Result<Option<Snapshot>>>,
+) -> Result<Snapshot> {
+    loop {
+        if let Some(snapshot) = stream.next().context("missing initial snapshot")?? {
+            return Ok(snapshot);
+        }
+    }
 }
 
 /// Open a `BKU1` `FarmWatch` subscription and read a single initial snapshot.

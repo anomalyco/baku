@@ -20,7 +20,7 @@ use std::{
 
 /// Read the public stream before starting the job; the history also contains
 /// older completions for this session, so require a live transition first.
-pub fn endurance(h: &Harness, w: &Workload) -> Result<Value> {
+pub fn endurance(h: &Harness, w: &Workload, extra: &[&str]) -> Result<Value> {
     let mut full = w.clone();
     if h.cfg.run.profile == Profile::Nightmare {
         full.width = full.width.max(1920);
@@ -29,19 +29,19 @@ pub fn endurance(h: &Harness, w: &Workload) -> Result<Value> {
     }
     let w = &full;
     let out = h.root.join(format!("endurance-{}", w.name));
-    let mut stream = watch::subscribe(h)?;
-    let _initial = stream.next().context("missing initial snapshot")??;
-    let mut render = h.render(w, &out, &[])?;
+    let mut stream = watch::subscribe_poll(h)?;
+    let _initial = watch::initial_snapshot(&mut stream)?;
+    let mut render = h.render(w, &out, extra)?;
     let mut live = false;
     let mut exited = None;
     let mut audit = None;
     for update in stream {
         h.check()?;
-        let snapshot = update?;
-        if let Some(job) = snapshot
-            .jobs
-            .first()
-            .filter(|j| j.session == "chaos" && j.total == w.frames)
+        if let Some(snapshot) = update?
+            && let Some(job) = snapshot
+                .jobs
+                .first()
+                .filter(|j| j.session == "chaos" && j.total == w.frames)
         {
             if job.stage == "render" || job.stage == "publishing" {
                 live = true;
@@ -71,8 +71,8 @@ pub fn endurance(h: &Harness, w: &Workload) -> Result<Value> {
     })?;
     let mut parity = vec![];
     // Per-worker `--worker <id>` parity compares paired LAN workers against
-    // Home; in cloud-only topologies `F10` runs after provider teardown with
-    // no paired LAN workers, so skip LAN-only parity cleanly.
+    // Home; in cloud-only topologies there are no paired LAN workers, so skip
+    // LAN-only parity cleanly.
     if h.cfg.run.strict_parity_db > 0.0 && !h.workers.is_empty() {
         let mut pair = w.clone();
         pair.frames = pair.frames.min(4);
@@ -120,15 +120,16 @@ pub(super) fn psnr(a: &Path, b: &Path, frames: u32) -> Result<f64> {
 
 pub fn crash(h: &Harness, w: &Workload, flags: &[&str]) -> Result<Value> {
     let first = h.root.join("interrupted");
-    let mut stream = watch::subscribe(h)?;
-    let _initial = stream.next().context("missing snapshot")??;
+    let mut stream = watch::subscribe_poll(h)?;
+    let _initial = watch::initial_snapshot(&mut stream)?;
     let mut render = h.render(w, &first, flags)?;
     loop {
-        let state = stream.next().context("watch ended")??;
-        if state
-            .jobs
-            .first()
-            .is_some_and(|j| j.stage == "render" && j.in_flight > 0 && j.verified > 0)
+        h.check()?;
+        if let Some(state) = stream.next().context("watch ended")??
+            && state
+                .jobs
+                .first()
+                .is_some_and(|j| j.stage == "render" && j.in_flight > 0 && j.verified > 0)
             && (flags.is_empty()
                 || state
                     .nodes
@@ -137,7 +138,15 @@ pub fn crash(h: &Harness, w: &Workload, flags: &[&str]) -> Result<Value> {
         {
             break;
         }
-        ensure!(!render.finished()?, "no live lease for Home crash");
+        if render.finished()? {
+            match render.wait() {
+                Ok(receipt) => anyhow::bail!(
+                    "no live lease for Home crash (render exited early; farm_ineligibility={:?})",
+                    receipt.get("farm_ineligibility")
+                ),
+                Err(err) => anyhow::bail!("no live lease for Home crash: {err:#}"),
+            }
+        }
     }
     drop(stream);
     process::stop_broker(&h.rt, "KILL")?;

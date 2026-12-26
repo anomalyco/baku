@@ -2,7 +2,9 @@
 //! that billing has stopped. Failed cleanup leaves a durable, non-reusable liability.
 use super::{
     Config, Globals, Launch, Selection,
-    adapter::{Client, Creation, Presence},
+    adapter::{
+        Client, Creation, Presence, expand_region_preference, is_transient_capacity_refusal,
+    },
     billing::{Instance, Plan, Request, Store},
     key, micro, registry,
 };
@@ -21,6 +23,82 @@ use std::{
 };
 
 const BOOT_S: u64 = 300;
+const CAPACITY_RETRY_BACKOFF: [Duration; 2] = [
+    Duration::from_millis(500),
+    Duration::from_millis(1500),
+];
+
+fn format_refusal(code: u16, detail: Option<&str>) -> String {
+    match detail {
+        Some(detail) if !detail.is_empty() => {
+            format!("provider refused create (HTTP {code}): {detail}")
+        }
+        _ => format!("provider refused create (HTTP {code})"),
+    }
+}
+
+/// Build up to 3 placement attempts (1 initial + up to 2 retries) for transient
+/// HTTP 400 capacity/placement refusals. When `allow_region_fallback` is true
+/// (i.e. no datacenter-pinned network volume), try any remaining fallback
+/// datacenters in the region preference and/or drop the first datacenter before
+/// retrying the initial placement with short backoff.
+fn capacity_retry_plans(
+    initial: &[String],
+    fallback: &[String],
+    allow_region_fallback: bool,
+) -> Vec<Vec<String>> {
+    const MAX_ATTEMPTS: usize = 1 + CAPACITY_RETRY_BACKOFF.len();
+    let mut plans = vec![initial.to_vec()];
+    if allow_region_fallback {
+        let extra: Vec<String> = fallback
+            .iter()
+            .filter(|dc| !initial.contains(dc))
+            .cloned()
+            .collect();
+        if !extra.is_empty() {
+            plans.push(extra);
+        }
+        if initial.len() > 1 {
+            let tail = initial[1..].to_vec();
+            if !plans.contains(&tail) {
+                plans.push(tail);
+            }
+        }
+    }
+    while plans.len() < MAX_ATTEMPTS {
+        plans.push(initial.to_vec());
+    }
+    plans.truncate(MAX_ATTEMPTS);
+    plans
+}
+
+/// Execute a single reserved `create`, retrying ONLY on definitive, transient
+/// HTTP 400 capacity/placement refusals (never on unconfirmed `Err`, timeouts,
+/// or non-capacity refusals).
+fn create_with_capacity_retry(
+    plans: &[Vec<String>],
+    backoff: &[Duration],
+    mut attempt: impl FnMut(&[String]) -> Result<Creation>,
+    mut sleep: impl FnMut(Duration),
+) -> Result<Creation> {
+    let total = plans.len().max(1);
+    for idx in 0..total {
+        let dcs = plans.get(idx).map(Vec::as_slice).unwrap_or(&[]);
+        match attempt(dcs)? {
+            Creation::Refused { code, detail }
+                if idx + 1 < total && is_transient_capacity_refusal(code, detail.as_deref()) =>
+            {
+                if let Some(&delay) = backoff.get(idx)
+                    && !delay.is_zero()
+                {
+                    sleep(delay);
+                }
+            }
+            outcome => return Ok(outcome),
+        }
+    }
+    unreachable!("loop always returns on the final attempt")
+}
 
 // Resolve the installation before replacing the filename: on macOS the
 // user's bin directory can contain a symlink to `ba` alone.
@@ -715,6 +793,15 @@ pub(super) fn acquire<'a>(g: &'a Globals, s: &'a Selection, render: bool) -> Res
         } else {
             Vec::new()
         };
+        let fallback_dcs = if count > 0 && !data_centers.is_empty() && !preset.region.is_empty() {
+            expand_region_preference(&preset.region)
+                .map(|(_, dcs)| dcs)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let retry_plans =
+            capacity_retry_plans(&data_centers, &fallback_dcs, preset.volume_id.is_empty());
         let mut batch = Batch {
             globals: g,
             pending: Vec::new(),
@@ -758,23 +845,30 @@ pub(super) fn acquire<'a>(g: &'a Globals, s: &'a Selection, render: bool) -> Res
                 .push(claim(&store, row)?.context("machine already reserved")?);
             store.save()?;
             let ticket = batch.pending.pop().context("missing batch invitation")?;
-            let launch = Launch {
-                namespace: &c.namespace,
-                preset,
-                data_centers: data_centers.clone(),
-                image: &c.image,
-                tag: &tag,
-                token: &ticket.token,
-                expires_at: row.expires_at,
-                lifetime_s: policy.max_lifetime_s,
-                budget_micro: plan.unit_micro,
-            };
-            let (id, observed_live) = match api
-                .create(&launch)
-                .context("create unconfirmed; reserved for reconciliation")?
-            {
+            let expires_at = row.expires_at;
+            let outcome = create_with_capacity_retry(
+                &retry_plans,
+                &CAPACITY_RETRY_BACKOFF,
+                |dcs| {
+                    let launch = Launch {
+                        namespace: &c.namespace,
+                        preset,
+                        data_centers: dcs.to_vec(),
+                        image: &c.image,
+                        tag: &tag,
+                        token: &ticket.token,
+                        expires_at,
+                        lifetime_s: policy.max_lifetime_s,
+                        budget_micro: plan.unit_micro,
+                    };
+                    api.create(&launch)
+                },
+                thread::sleep,
+            )
+            .context("create unconfirmed; reserved for reconciliation")?;
+            let (id, observed_live) = match outcome {
                 Creation::Accepted { id, observed_live } => (id, observed_live),
-                Creation::Refused(code) => {
+                Creation::Refused { code, detail } => {
                     // We still hold the ledger lock and this is precisely the
                     // intent just appended. No machine, hence no elapsed charge.
                     // Roll back earlier launches normally, even mid-batch.
@@ -785,7 +879,7 @@ pub(super) fn acquire<'a>(g: &'a Globals, s: &'a Selection, render: bool) -> Res
                     lease.ids.pop();
                     lease.created.pop();
                     let _ = std::fs::remove_file(store.directory().join(format!("{tag}.use")));
-                    bail!("provider refused create (HTTP {code})");
+                    bail!("{}", format_refusal(code, detail.as_deref()));
                 }
             };
             ensure!(
@@ -870,5 +964,93 @@ mod tests {
         assert!(!settled(Presence::Missing, true, true, BOOT_S + 1));
         assert!(!settled(Presence::Terminal, true, true, BOOT_S + 1));
         assert!(!settled(Presence::Live, false, true, BOOT_S + 1));
+    }
+
+    #[test]
+    fn capacity_retry_falls_back_across_regions_and_respects_volume_pinning() {
+        let initial = vec!["EU-RO-1".to_owned(), "EU-NL-1".to_owned()];
+        let fallback = vec![
+            "EU-RO-1".to_owned(),
+            "EU-NL-1".to_owned(),
+            "EU-CZ-1".to_owned(),
+        ];
+        assert_eq!(
+            capacity_retry_plans(&initial, &fallback, true),
+            vec![
+                vec!["EU-RO-1".to_owned(), "EU-NL-1".to_owned()],
+                vec!["EU-CZ-1".to_owned()],
+                vec!["EU-NL-1".to_owned()],
+            ]
+        );
+        // Volume-pinned preset must not drift to other datacenters.
+        assert_eq!(
+            capacity_retry_plans(&initial, &fallback, false),
+            vec![initial.clone(), initial.clone(), initial.clone()]
+        );
+
+        let plans = capacity_retry_plans(&initial, &fallback, true);
+        let mut seen = Vec::new();
+        let mut sleeps = 0usize;
+        let res = create_with_capacity_retry(
+            &plans,
+            &[Duration::from_millis(1), Duration::from_millis(2)],
+            |dcs| {
+                seen.push(dcs.to_vec());
+                if seen.len() == 1 {
+                    Ok(Creation::Refused {
+                        code: 400,
+                        detail: Some("no available machines in EU-RO-1".into()),
+                    })
+                } else {
+                    Ok(Creation::Accepted {
+                        id: "pod-ok".into(),
+                        observed_live: true,
+                    })
+                }
+            },
+            |_| sleeps += 1,
+        )
+        .unwrap();
+        assert!(matches!(res, Creation::Accepted { ref id, .. } if id == "pod-ok"));
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[1], vec!["EU-CZ-1".to_owned()]);
+        assert_eq!(sleeps, 1);
+
+        // Non-capacity 400 and unconfirmed Err must never retry.
+        let mut calls = 0usize;
+        let refused = create_with_capacity_retry(
+            &plans,
+            &[Duration::ZERO, Duration::ZERO],
+            |_| {
+                calls += 1;
+                Ok(Creation::Refused {
+                    code: 400,
+                    detail: Some("insufficient funds".into()),
+                })
+            },
+            |_| panic!("must not sleep on non-capacity refusal"),
+        )
+        .unwrap();
+        assert_eq!(calls, 1);
+        assert!(matches!(refused, Creation::Refused { code: 400, .. }));
+
+        let mut err_calls = 0usize;
+        let err = create_with_capacity_retry(
+            &plans,
+            &[Duration::ZERO, Duration::ZERO],
+            |_| {
+                err_calls += 1;
+                bail!("provider did not confirm creation")
+            },
+            |_| panic!("must not sleep on unconfirmed error"),
+        );
+        assert!(err.is_err());
+        assert_eq!(err_calls, 1);
+
+        assert_eq!(
+            format_refusal(400, Some("no available machines")),
+            "provider refused create (HTTP 400): no available machines"
+        );
+        assert_eq!(format_refusal(400, None), "provider refused create (HTTP 400)");
     }
 }

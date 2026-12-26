@@ -976,14 +976,15 @@ fn restrict_files_for_role(
         }
     }
     // NVIDIA libcuda.so (drivers <= 595.x) names its "cuda-EvtHandlr" helper
-    // thread via pthread_setname_np -> openat("/proc/self/task/<tid>/comm", O_RDWR).
+    // thread via pthread_setname_np -> openat("/proc/self/task/<tid>/comm", O_RDWR | O_TRUNC).
+    // Landlock ABI >= 3 gates O_TRUNC behind LANDLOCK_ACCESS_FS_TRUNCATE (1 << 14).
     let proc_self_task = Path::new("/proc/self/task");
     if proc_self_task.is_dir() {
-        allow(proc_self_task, READ | WRITE | LIST)?;
+        allow(proc_self_task, READ | WRITE | LIST | truncate)?;
     }
-    allow(Path::new("/dev/null"), READ | WRITE)?;
+    allow(Path::new("/dev/null"), READ | WRITE | truncate)?;
     for path in device_binds(device)? {
-        allow(&path, READ | WRITE)?;
+        allow(&path, READ | WRITE | truncate)?;
     }
     // SAFETY: valid ruleset, no flags; no_new_privs was set before exec.
     if unsafe { libc::syscall(libc::SYS_landlock_restrict_self, rules.as_raw_fd(), 0) } != 0 {
@@ -1643,6 +1644,144 @@ mod tests {
             .write(true)
             .open("frame.png")?
             .write_all(b"ffi-ok")?;
+        Ok(())
+    }
+
+    #[test]
+    fn cycles_worker_landlock_allows_task_comm_and_dev_null_truncate() -> Result<()> {
+        // SAFETY: null attr, zero length and LANDLOCK_CREATE_RULESET_VERSION.
+        let abi = unsafe {
+            libc::syscall(
+                libc::SYS_landlock_create_ruleset,
+                std::ptr::null::<u8>(),
+                0,
+                1,
+            )
+        };
+        if abi < 3 {
+            eprintln!("skipping Landlock ABI >= 3 truncate test (host ABI = {abi})");
+            return Ok(());
+        }
+        let mut devices = vec![Device::Cpu];
+        if device_binds(Device::Optix).is_ok() {
+            devices.push(Device::Optix);
+        }
+        for device in devices {
+            let job = tempfile::tempdir()?;
+            let job = job.path();
+            fs::create_dir(job.join("out"))?;
+            fs::write(job.join("out/frame.png"), b"")?;
+            fs::create_dir_all(job.join("jobs/tmp"))?;
+            fs::create_dir_all(job.join("lib/lib"))?;
+            let worker = job.join("lib/ba-cycles-worker");
+            fs::write(&worker, b"worker")?;
+            fs::set_permissions(&worker, fs::Permissions::from_mode(0o755))?;
+            fs::write(job.join("scene.blend"), b"scene")?;
+            fs::write(job.join("broker-secret"), b"private")?;
+
+            let output = Command::new(std::env::current_exe()?)
+                .args([
+                    "--ignored",
+                    "cycles_worker_landlock_truncate_sentinel",
+                    "--test-threads=1",
+                ])
+                .env("BA_TEST_LANDLOCK_JOB", job)
+                .env(
+                    "BA_TEST_LANDLOCK_DEVICE",
+                    if device == Device::Cpu { "cpu" } else { "optix" },
+                )
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .output()?;
+            ensure!(
+                output.status.success(),
+                "CyclesWorker Landlock truncate sentinel failed ({device:?}): status={:?} stdout={} stderr={}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            assert_eq!(fs::read(job.join("broker-secret"))?, b"private");
+            assert_eq!(fs::read(job.join("scene.blend"))?, b"scene");
+            assert_eq!(fs::read(job.join("out/frame.png"))?, b"");
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "sentinel: only run by cycles_worker_landlock_allows_task_comm_and_dev_null_truncate"]
+    fn cycles_worker_landlock_truncate_sentinel() -> Result<()> {
+        let job = PathBuf::from(std::env::var_os("BA_TEST_LANDLOCK_JOB").context("job env")?);
+        let device = match std::env::var("BA_TEST_LANDLOCK_DEVICE")?.as_str() {
+            "cpu" => Device::Cpu,
+            "optix" => Device::Optix,
+            other => anyhow::bail!("unexpected device {other}"),
+        };
+        let lib = job.join("lib");
+        // SAFETY: PR_SET_NO_NEW_PRIVS takes (1, 0, 0, 0) and is required before landlock_restrict_self.
+        ensure!(
+            unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } == 0,
+            "PR_SET_NO_NEW_PRIVS failed: {}",
+            io::Error::last_os_error()
+        );
+        restrict_files_for_role(&job, &lib, device, LandlockRole::CyclesWorker)?;
+
+        // Main thread and a spawned helper thread must both be able to open
+        // /proc/self/task/<tid>/comm with O_RDWR | O_TRUNC (glibc pthread_setname_np / libcuda.so).
+        let rename_self = |name: &[u8]| -> Result<()> {
+            // SAFETY: SYS_gettid has no arguments and returns the calling thread's kernel TID.
+            let tid = unsafe { libc::syscall(libc::SYS_gettid) };
+            let comm = PathBuf::from(format!("/proc/self/task/{tid}/comm"));
+            let mut file = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .truncate(true)
+                .open(&comm)
+                .with_context(|| format!("open {} with O_RDWR | O_TRUNC", comm.display()))?;
+            file.write_all(name)?;
+            Ok(())
+        };
+        rename_self(b"ba-ll-main")?;
+        std::thread::spawn(move || rename_self(b"cuda-EvtHandlr"))
+            .join()
+            .expect("helper thread panicked")?;
+
+        // /dev/null must also accept O_RDWR | O_TRUNC under Landlock ABI >= 3.
+        let mut dev_null = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .truncate(true)
+            .open("/dev/null")
+            .context("open /dev/null with O_RDWR | O_TRUNC")?;
+        dev_null.write_all(b"ok")?;
+
+        // Unauthorized writes and truncates outside allowed paths must stay PermissionDenied.
+        // SAFETY: getppid has no arguments and cannot fail.
+        let ppid = unsafe { libc::getppid() };
+        for forbidden in [
+            job.join("broker-secret"),
+            job.join("scene.blend"),
+            job.join("out/frame.png"),
+            PathBuf::from(format!("/proc/{ppid}/task/{ppid}/comm")),
+        ] {
+            let err = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .truncate(true)
+                .open(&forbidden)
+                .expect_err(&format!(
+                    "expected PermissionDenied opening {} for write+truncate",
+                    forbidden.display()
+                ));
+            assert_eq!(
+                err.kind(),
+                io::ErrorKind::PermissionDenied,
+                "unexpected error on {}: {err:?}",
+                forbidden.display()
+            );
+        }
+        let shm_err = fs::write("/dev/shm/ba-landlock-trunc-probe", b"x")
+            .expect_err("expected PermissionDenied writing /dev/shm");
+        assert_eq!(shm_err.kind(), io::ErrorKind::PermissionDenied);
         Ok(())
     }
 }

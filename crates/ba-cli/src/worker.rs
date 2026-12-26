@@ -509,11 +509,16 @@ struct Admin {
     root: Option<PathBuf>,
 }
 
-/// Continuously drain the pipe, retaining only a bounded line. Never keep
+/// Continuously drain the pipe, retaining only bounded, redacted lines: the
+/// final line plus up to the last two `render child exited`/`killed` root-cause
+/// lines so later shutdown lines never swallow the failure status. Never keep
 /// a sliding byte tail: it could start halfway through a bearer credential.
 fn worker_diagnostic(stderr: impl Read) -> String {
     const LIMIT: usize = 512;
+    const MAX_CHILD_LINES: usize = 2;
     let mut last = String::new();
+    let mut child_failures: std::collections::VecDeque<String> =
+        std::collections::VecDeque::with_capacity(MAX_CHILD_LINES);
     let mut line = Vec::with_capacity(LIMIT);
     let mut overflow = false;
     for byte in std::io::BufReader::new(stderr)
@@ -545,16 +550,33 @@ fn worker_diagnostic(stderr: impl Read) -> String {
                 .iter()
                 .filter_map(|marker| lower.find(marker))
                 .min();
-                last = match sensitive {
+                let redacted = match sensitive {
                     Some(at) => format!("{}[redacted]", &text[..at]),
                     None => text.to_owned(),
                 };
+                if (redacted.contains("render child exited")
+                    || redacted.contains("render child killed"))
+                    && child_failures.back() != Some(&redacted)
+                {
+                    if child_failures.len() == MAX_CHILD_LINES {
+                        child_failures.pop_front();
+                    }
+                    child_failures.push_back(redacted.clone());
+                }
+                last = redacted;
             }
         }
         line.clear();
         overflow = false;
     }
-    last
+    let mut out: Vec<String> = child_failures
+        .into_iter()
+        .filter(|entry| entry != &last)
+        .collect();
+    if !last.is_empty() {
+        out.push(last);
+    }
+    out.join(" | ")
 }
 
 impl Admin {
@@ -1094,6 +1116,23 @@ mod tests {
             let msg = worker_diagnostic(log.as_bytes());
             assert!(msg.contains("home unreachable") && !msg.contains("private"));
         }
+        let with_child_exit = concat!(
+            "noise\n",
+            "ba-daemon: render child exited with status 89 (cycles_render_failed); stderr tail: CUDA error bkt1_secret\n",
+            "ba-daemon: shutting down worker\n",
+            "ba-daemon: GPU probe failed\n",
+        );
+        let msg = worker_diagnostic(with_child_exit.as_bytes());
+        assert_eq!(
+            msg,
+            "ba-daemon: render child exited with status 89 (cycles_render_failed); stderr tail: CUDA error [redacted] | ba-daemon: GPU probe failed"
+        );
+        // If the render child exit line is already the final line, do not duplicate it.
+        let only_exit = "ba-daemon: render child exited with status 89 (cycles_render_failed)\n";
+        assert_eq!(
+            worker_diagnostic(only_exit.as_bytes()),
+            "ba-daemon: render child exited with status 89 (cycles_render_failed)"
+        );
     }
 
     #[cfg(unix)]

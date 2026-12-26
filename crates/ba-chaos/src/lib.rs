@@ -618,10 +618,17 @@ fn suite(h: &mut Harness, r: &mut Report) -> Result<()> {
             );
         }
     }
+    let cloud_only = h.is_cloud_only();
     let mut crashed = false;
+    let mut cancelled = false;
+    let mut endurance_ran = false;
     let mut physics_ran = false;
     for p in h.cfg.providers.iter().filter(|p| {
-        selected("F9") || selected("F6") || selected("H3") || (selected("F4") && p.count >= 3)
+        selected("F9")
+            || selected("F6")
+            || selected("H3")
+            || (selected("F4") && p.count >= 3)
+            || (cloud_only && (selected("F7") || selected("F10")))
     }) {
         let mut cloud = scenarios::cloud::Cloud::setup(h, p)?;
         if p.count >= 3 && selected("F4") {
@@ -650,6 +657,33 @@ fn suite(h: &mut Harness, r: &mut Report) -> Result<()> {
             // Restore the primary workload for subsequent scenarios.
             h.open(w)?;
         }
+        if cloud_only && selected("F7") && !cancelled {
+            h.ready()?;
+            let args = cloud.render_flags();
+            let flags: Vec<_> = args.iter().map(String::as_str).collect();
+            r.record(
+                "F7",
+                h.ensure_home_broker_alive()
+                    .and_then(|()| scenarios::jobs::cancel(h, w, &flags)),
+            );
+            cancelled = true;
+        }
+        if cloud_only && selected("F10") && !endurance_ran {
+            let args = cloud.render_flags();
+            let flags: Vec<_> = args.iter().map(String::as_str).collect();
+            for ew in &workloads {
+                h.ready()?;
+                h.open(ew)?;
+                r.record(
+                    &format!("F10-{}", ew.name),
+                    h.ensure_home_broker_alive()
+                        .and_then(|()| scenarios::endurance(h, ew, &flags)),
+                );
+            }
+            endurance_ran = true;
+            // Restore the primary workload for F9 and subsequent scenarios.
+            h.open(w)?;
+        }
         if selected("F9") && !crashed {
             h.ready()?;
             let args = cloud.render_flags();
@@ -666,12 +700,12 @@ fn suite(h: &mut Harness, r: &mut Report) -> Result<()> {
         r.record(&format!("F11-{}", p.name), audit);
         ensure!(clean, "provider cleanup incomplete");
     }
-    if selected("F7") {
+    if selected("F7") && !cancelled {
         h.ready()?;
         r.record(
             "F7",
             h.ensure_home_broker_alive()
-                .and_then(|()| scenarios::jobs::cancel(h, w)),
+                .and_then(|()| scenarios::jobs::cancel(h, w, &[])),
         );
     }
     if selected("F9") && !crashed {
@@ -682,13 +716,13 @@ fn suite(h: &mut Harness, r: &mut Report) -> Result<()> {
                 .and_then(|()| scenarios::crash(h, w, &[])),
         );
     }
-    for w in workloads.iter().filter(|_| selected("F10")) {
+    for w in workloads.iter().filter(|_| selected("F10") && !endurance_ran) {
         h.ready()?;
         h.open(w)?;
         r.record(
             &format!("F10-{}", w.name),
             h.ensure_home_broker_alive()
-                .and_then(|()| scenarios::endurance(h, w)),
+                .and_then(|()| scenarios::endurance(h, w, &[])),
         );
     }
     if selected("G1") {

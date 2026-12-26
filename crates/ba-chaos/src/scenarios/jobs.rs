@@ -65,7 +65,13 @@ fn cancel_submitted_best_effort(h: &Harness, ids: &[String]) {
     }
 }
 
-pub fn cancel(h: &Harness, w: &Workload) -> Result<Value> {
+pub fn cancel(h: &Harness, w: &Workload, extra: &[&str]) -> Result<Value> {
+    if !extra.is_empty() {
+        // Cloud renders (`--provider ...`) require foreground execution so the
+        // CLI holds the pod lease lock; exercise live cancel-on-disconnect and
+        // replacement submission against the real cloud workers.
+        return cancel_cloud(h, w, extra);
+    }
     let mut submitted = Vec::new();
     let result = cancel_inner(h, w, &mut submitted);
     if result.is_err() && !submitted.is_empty() {
@@ -74,29 +80,150 @@ pub fn cancel(h: &Harness, w: &Workload) -> Result<Value> {
     result
 }
 
+fn check_background_job_alive(h: &Harness, id: &str) -> Result<()> {
+    let text = h.ba(&["job.status", "--job_id", id])?;
+    let status: Value = serde_json::from_str(&text).context("invalid job.status reply")?;
+    let state = status["state"].as_str().unwrap_or("");
+    if matches!(state, "succeeded" | "failed" | "cancelled") {
+        let inelig = status
+            .pointer("/result/farm_ineligibility")
+            .or_else(|| status.get("farm_ineligibility"));
+        let err = status.get("error").filter(|v| !v.is_null());
+        anyhow::bail!(
+            "job {id} exited with state={state} before appearing on farm watch (farm_ineligibility={inelig:?}, error={err:?})"
+        );
+    }
+    Ok(())
+}
+
+fn cancel_cloud(h: &Harness, w: &Workload, extra: &[&str]) -> Result<Value> {
+    let [a, c] = ["cancelled", "replacement"].map(|s| h.root.join(s));
+    let mut long = w.clone();
+    long.frames = long.frames.max(64);
+    let mut stream = super::watch::subscribe_poll(h)?;
+    let _initial = super::watch::initial_snapshot(&mut stream)?;
+    let mut render = h.render(&long, &a, extra)?;
+    loop {
+        h.check()?;
+        if let Some(sample) = stream.next().context("watch closed before cancel")?? {
+            if sample.jobs.first().is_some_and(|j| {
+                j.total == long.frames && j.stage == "render" && j.verified > 0 && j.in_flight > 0
+            }) {
+                break;
+            }
+            if sample
+                .jobs
+                .first()
+                .is_some_and(|j| j.total == long.frames && j.stage == "complete")
+            {
+                anyhow::bail!("could not cancel before completion");
+            }
+        }
+        if render.finished()? {
+            match render.wait() {
+                Ok(receipt) => anyhow::bail!(
+                    "cloud render exited before cancel (farm_ineligibility={:?})",
+                    receipt.get("farm_ineligibility")
+                ),
+                Err(err) => anyhow::bail!("cloud render failed before cancel: {err:#}"),
+            }
+        }
+    }
+    let old = h.renderer_pids()?;
+    let cancel_start = Instant::now();
+    // Dropping `render` terminates the foreground CLI, closing its session RPC
+    // socket so `ba-daemon` cancels the active render and releases the OS `.use`
+    // locks on the warm cloud pods.
+    drop(render);
+    let drain_until = Instant::now() + Duration::from_secs(60);
+    loop {
+        h.check()?;
+        if let Some(sample) = stream.next().context("watch closed during cancel")?? {
+            let active = sample.jobs.first().is_some_and(|j| {
+                j.total == long.frames && matches!(j.stage.as_str(), "render" | "publishing")
+            });
+            if !active {
+                let completed = sample
+                    .jobs
+                    .first()
+                    .is_some_and(|j| j.total == long.frames && j.stage == "complete");
+                ensure!(!completed, "cancelled cloud job completed instead of stopping");
+                break;
+            }
+        }
+        ensure!(
+            Instant::now() < drain_until,
+            "cancelled cloud job did not stop within 60s"
+        );
+    }
+    let cancel_s = cancel_start.elapsed().as_secs_f64();
+    drop(stream);
+
+    let resubmit_start = Instant::now();
+    let replacement = h.render(w, &c, extra)?;
+    let delay = resubmit_start.elapsed();
+    let done = replacement.wait()?;
+    let rendered = done
+        .get("frame_count")
+        .or_else(|| done.get("frames_rendered"))
+        .or_else(|| done.pointer("/detail/frames_rendered"))
+        .and_then(Value::as_u64);
+    ensure!(
+        rendered == Some(u64::from(w.frames)),
+        "incomplete replacement job receipt (expected {}, got {rendered:?})",
+        w.frames
+    );
+    h.audit(w, &c)?;
+    ensure!(
+        !a.exists() || fs::read_dir(&a)?.next().is_none(),
+        "cancelled job published files"
+    );
+    let current = h.renderer_pids()?;
+    ensure!(
+        !old.iter().any(|pid| current.contains(pid)),
+        "old renderer survived cancel"
+    );
+    Ok(json!({
+        "mode": "cloud_foreground",
+        "cancel_s": cancel_s,
+        "resubmit_ms": delay.as_secs_f64() * 1000.0,
+        "frames": w.frames,
+        "pre_cancel_renderers": old.len(),
+    }))
+}
+
 fn cancel_inner(h: &Harness, w: &Workload, submitted: &mut Vec<String>) -> Result<Value> {
     let [a, b, c] = ["cancelled", "queued", "replacement"].map(|s| h.root.join(s));
     let mut long = w.clone();
     long.frames = long.frames.max(64);
     // Subscribe before submitting so a missing/refused `watch.sock` fails
     // without leaving a 64-frame background job running on the session.
-    let mut stream = super::watch::subscribe(h)?;
-    let _initial = stream.next().context("missing initial snapshot")??;
+    let mut stream = super::watch::subscribe_poll(h)?;
+    let _initial = super::watch::initial_snapshot(&mut stream)?;
     let id = job_id(serde_json::from_str(&submit(h, &long, &a)?.wait()?)?)?;
     submitted.push(id.clone());
+    let mut last_status_check = Instant::now();
     loop {
-        let sample = stream.next().context("watch closed before cancel")??;
-        if sample.jobs.first().is_some_and(|j| {
-            j.total == long.frames && j.stage == "render" && j.verified > 0 && j.in_flight > 0
-        }) {
-            break;
+        h.check()?;
+        let update = stream.next().context("watch closed before cancel")??;
+        let is_heartbeat = update.is_none();
+        if let Some(sample) = update {
+            if sample.jobs.first().is_some_and(|j| {
+                j.total == long.frames && j.stage == "render" && j.verified > 0 && j.in_flight > 0
+            }) {
+                break;
+            }
+            if sample
+                .jobs
+                .first()
+                .is_some_and(|j| j.total == long.frames && j.stage == "complete")
+            {
+                anyhow::bail!("could not cancel before completion")
+            }
         }
-        if sample
-            .jobs
-            .first()
-            .is_some_and(|j| j.total == long.frames && j.stage == "complete")
-        {
-            anyhow::bail!("could not cancel before completion")
+        if is_heartbeat || last_status_check.elapsed() >= Duration::from_millis(500) {
+            check_background_job_alive(h, &id)?;
+            last_status_check = Instant::now();
         }
     }
     drop(stream);

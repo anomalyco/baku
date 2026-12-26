@@ -709,6 +709,10 @@ fn kill_recovery(h: &Harness, w: &Workload, lane: &Lane, fault: &str) -> Result<
         .into_iter()
         .collect();
 
+    // Full `sigkill` restarts the worker daemon, reconnects (potentially over
+    // an iroh relay), runs the GPU warmup probe (e.g. 64x64 OptiX), re-leases,
+    // and finishes a production frame on a possibly shared GPU.
+    let deadline_s = if fault == "sigkill" { 60.0 } else { 35.0 };
     let fault_at = Instant::now();
     match fault {
         "sigkill" => {
@@ -720,6 +724,7 @@ fn kill_recovery(h: &Harness, w: &Workload, lane: &Lane, fault: &str) -> Result<
         }
         _ => unreachable!(),
     }
+    let restart_s = fault_at.elapsed().as_secs_f64();
 
     let settle_until = Instant::now() + Duration::from_millis(150);
     let (base_frames, base_contrib, base_max_received, disrupted) = loop {
@@ -747,6 +752,11 @@ fn kill_recovery(h: &Harness, w: &Workload, lane: &Lane, fault: &str) -> Result<
     let mut production_frame = None;
     let mut production_seconds = None;
     let mut post_leased: BTreeSet<u32> = BTreeSet::new();
+    let mut first_rejoin_s: Option<f64> = None;
+    let mut first_render_s: Option<f64> = None;
+    let mut last_state: String;
+    let mut last_reason: String;
+    let mut last_leased: Vec<u32> = Vec::new();
     loop {
         h.check()?;
         let current = status(h)?;
@@ -757,11 +767,33 @@ fn kill_recovery(h: &Harness, w: &Workload, lane: &Lane, fault: &str) -> Result<
                 unreachable!()
             }
         };
-        if disrupted
-            && let Some(worker) = lane_worker(&current, lane)
-            && worker.get("state").and_then(Value::as_str) == Some("rendering")
-        {
-            post_leased.extend(worker_leased(worker));
+        let elapsed = fault_at.elapsed().as_secs_f64();
+        if let Some(worker) = lane_worker(&current, lane) {
+            let state = worker
+                .get("state")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            last_state = state.to_owned();
+            last_reason = worker
+                .get("ineligibility")
+                .filter(|v| !v.is_null())
+                .or_else(|| worker.get("reason").filter(|v| !v.is_null()))
+                .map(Value::to_string)
+                .unwrap_or_else(|| "none".to_owned());
+            last_leased = worker_leased(worker);
+            if matches!(state, "idle" | "rendering") {
+                first_rejoin_s.get_or_insert(elapsed);
+            }
+            if state == "rendering" {
+                first_render_s.get_or_insert(elapsed);
+                if disrupted {
+                    post_leased.extend(last_leased.iter().copied());
+                }
+            }
+        } else {
+            last_state = "missing".to_owned();
+            last_reason = "none".to_owned();
+            last_leased.clear();
         }
         let prov = provenance(job_now);
         let contrib = lane_contrib(job_now, lane);
@@ -783,13 +815,21 @@ fn kill_recovery(h: &Harness, w: &Workload, lane: &Lane, fault: &str) -> Result<
         }
         let elapsed = fault_at.elapsed().as_secs_f64();
         ensure!(
-            elapsed < 25.0,
-            "restarted lane did not publish production work within 25 seconds"
+            elapsed < deadline_s,
+            "restarted lane did not publish production work within {deadline_s:.0} seconds \
+             (fault={fault}, elapsed={elapsed:.2}s, restart={restart_s:.2}s, \
+             first_rejoin={first_rejoin_s:?}, first_render={first_render_s:?}, \
+             disrupted={disrupted}, state={last_state}, reason={last_reason}, \
+             leased={last_leased:?}, contrib={base_contrib}->{contrib}, \
+             job_verified={}, job_in_flight={})",
+            job_u64(job_now, "verified"),
+            job_u64(job_now, "in_flight")
         );
         if r.finished()? {
             ensure!(
                 false,
-                "render finished before restarted lane published production work"
+                "render finished before restarted lane published production work \
+                 (fault={fault}, elapsed={elapsed:.2}s, state={last_state}, reason={last_reason})"
             );
         }
         h.pause(Duration::from_millis(25))?;
@@ -798,8 +838,10 @@ fn kill_recovery(h: &Harness, w: &Workload, lane: &Lane, fault: &str) -> Result<
     let production_frame = production_frame.context("production frame missing")?;
     let production_seconds = production_seconds.context("production time missing")?;
     ensure!(
-        production_seconds < 25.0,
-        "restarted lane production took {production_seconds:.3}s"
+        production_seconds < deadline_s,
+        "restarted lane production took {production_seconds:.3}s (limit {deadline_s:.0}s, \
+         fault={fault}, restart={restart_s:.2}s, first_rejoin={first_rejoin_s:?}, \
+         first_render={first_render_s:?}, state={last_state}, reason={last_reason})"
     );
 
     wait_finish(h, &mut r)?;

@@ -36,7 +36,111 @@ pub(super) struct Client<'a> {
 
 pub(super) enum Creation {
     Accepted { id: String, observed_live: bool },
-    Refused(u16),
+    Refused { code: u16, detail: Option<String> },
+}
+
+const MAX_REFUSAL_DETAIL_CHARS: usize = 240;
+
+/// Extract a bounded, single-line, secret-redacted error snippet from a
+/// provider refusal body (`detail` / `error` / `message`).
+pub(super) fn extract_refusal_detail(row: &Value, secrets: &[&str]) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    let mut push = |raw: &str| {
+        let cleaned: String = raw
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect();
+        let mut text = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+        if text.is_empty() {
+            return;
+        }
+        let lower = text.to_ascii_lowercase();
+        let sensitive = [
+            "bkt1_",
+            "bakuwrk",
+            "rpa_",
+            "token",
+            "bearer",
+            "authorization",
+            "password",
+            "api_key",
+            "apikey",
+            "secret",
+        ]
+        .iter()
+        .filter_map(|marker| lower.find(marker))
+        .min();
+        if let Some(at) = sensitive {
+            text = format!("{}[redacted]", &text[..at]);
+        }
+        for secret in secrets {
+            if !secret.is_empty() && text.contains(secret) {
+                text = text.replace(secret, "[redacted]");
+            }
+        }
+        let trimmed = text.trim();
+        if !trimmed.is_empty() && !parts.iter().any(|p| p == trimmed) {
+            parts.push(trimmed.to_owned());
+        }
+    };
+    if let Some(s) = row.get("detail").and_then(Value::as_str) {
+        push(s);
+    }
+    match row.get("error") {
+        Some(Value::String(s)) => push(s),
+        Some(Value::Object(inner)) => {
+            for key in ["detail", "message"] {
+                if let Some(s) = inner.get(key).and_then(Value::as_str) {
+                    push(s);
+                }
+            }
+        }
+        _ => {}
+    }
+    if let Some(s) = row.get("message").and_then(Value::as_str) {
+        push(s);
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let joined = parts.join(" — ");
+    let bounded: String = joined.chars().take(MAX_REFUSAL_DETAIL_CHARS).collect();
+    let trimmed = bounded.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+/// True when an explicit HTTP 400 refusal indicates transient GPU capacity or
+/// placement exhaustion (safe to retry across fallback datacenters or after a
+/// short backoff, never matching billing/balance errors).
+pub(super) fn is_transient_capacity_refusal(code: u16, detail: Option<&str>) -> bool {
+    if code != 400 {
+        return false;
+    }
+    let Some(detail) = detail else {
+        return false;
+    };
+    let lower = detail.to_ascii_lowercase();
+    if ["fund", "balance", "credit", "billing", "payment"]
+        .iter()
+        .any(|w| lower.contains(w))
+    {
+        return false;
+    }
+    [
+        "no available",
+        "no instances",
+        "no machines",
+        "no longer any instances",
+        "not available",
+        "unavailable",
+        "supply",
+        "insufficient",
+        "out of stock",
+        "capacity",
+        "not enough free",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
 }
 
 /// A missing response can be a delayed index. A terminal response has
@@ -1210,7 +1314,10 @@ impl Client<'_> {
             }),
             // Only an explicit refusal of this fresh POST is final. A
             // timeout (including HTTP 408) or malformed success is not.
-            400 | 403 | 404 | 409 | 422 => Ok(Creation::Refused(code)),
+            400 | 403 | 404 | 409 | 422 => Ok(Creation::Refused {
+                code,
+                detail: extract_refusal_detail(&row, &[self.key, launch.token]),
+            }),
             _ => anyhow::bail!("provider did not confirm creation"),
         }
     }
@@ -1727,6 +1834,68 @@ mod tests {
         for bad in ["EU-RO-1,EU-RO-1", "EU-RO-1,", ",EU-RO-1", "EU/RO", "EU;rm"] {
             p.region = bad.into();
             assert!(a.check_preset(&p, "").is_err(), "accepted {bad}");
+        }
+    }
+
+    #[test]
+    fn refusal_detail_extracts_bounds_and_redacts_secrets() {
+        let row = json!({
+            "error": "There are no available machines\nfor\tRTX 4090",
+            "detail": "EU-RO-1 supply exhausted",
+            "message": "EU-RO-1 supply exhausted",
+            "env": {"BAKU_JOIN_TOKEN": "bkt1_ignored"}
+        });
+        assert_eq!(
+            extract_refusal_detail(&row, &["my-api-key", "bkt1_tok"]).as_deref(),
+            Some("EU-RO-1 supply exhausted — There are no available machines for RTX 4090")
+        );
+
+        let nested = json!({"error": {"message": "bad key my-api-key for rpa_123456"}});
+        let msg = extract_refusal_detail(&nested, &["my-api-key", "bkt1_tok"]).unwrap();
+        assert!(!msg.contains("my-api-key"));
+        assert!(!msg.contains("rpa_123456"));
+        assert!(msg.contains("[redacted]"));
+
+        let invite = json!({"detail": "rejected env bkt1_deadbeef01234567"});
+        let msg = extract_refusal_detail(&invite, &["k", "bkt1_other"]).unwrap();
+        assert_eq!(msg, "rejected env [redacted]");
+
+        let long = json!({"message": "x".repeat(1000)});
+        let msg = extract_refusal_detail(&long, &[]).unwrap();
+        assert_eq!(msg.chars().count(), MAX_REFUSAL_DETAIL_CHARS);
+
+        assert_eq!(extract_refusal_detail(&Value::Null, &[]), None);
+        assert_eq!(extract_refusal_detail(&json!({"other": "ignored"}), &[]), None);
+    }
+
+    #[test]
+    fn transient_capacity_refusal_matches_supply_and_excludes_billing() {
+        for msg in [
+            "There are no available machines in EU-RO-1",
+            "insufficient GPU supply for request",
+            "requested GPU is not available",
+            "no instances currently available",
+            "out of stock in selected region",
+            "not enough free GPU capacity",
+        ] {
+            assert!(
+                is_transient_capacity_refusal(400, Some(msg)),
+                "expected transient: {msg}"
+            );
+        }
+        for (code, msg) in [
+            (400, None),
+            (400, Some("invalid image digest")),
+            (400, Some("insufficient funds to launch pod")),
+            (400, Some("insufficient account balance")),
+            (400, Some("insufficient credits")),
+            (403, Some("no available machines")),
+            (422, Some("not available")),
+        ] {
+            assert!(
+                !is_transient_capacity_refusal(code, msg),
+                "expected non-transient: ({code}, {msg:?})"
+            );
         }
     }
 }
