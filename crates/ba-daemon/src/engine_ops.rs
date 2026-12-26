@@ -1721,6 +1721,13 @@ pub unsafe fn eng_exec_cmd(handle: u64, req_bin: &[u8], cancel_ptr: u64) -> Resu
                             .and_then(|o| o.remove("_cloud_only"))
                             .and_then(|v| v.as_bool())
                             .unwrap_or(false);
+                        let cloud_targets: Vec<String> = pf_params
+                            .as_object_mut()
+                            .and_then(|o| o.remove("_cloud_target"))
+                            .and_then(|v| v.as_str().map(|s| s.trim().to_owned()))
+                            .filter(|s| !s.is_empty())
+                            .into_iter()
+                            .collect();
                         let require_gpu = (pf_flags & 1) != 0 || req_gpu_param;
                         let cloud_only = (pf_flags & 2) != 0 || cloud_only_param;
                         let check_req = Request {
@@ -1742,11 +1749,12 @@ pub unsafe fn eng_exec_cmd(handle: u64, req_bin: &[u8], cancel_ptr: u64) -> Resu
                                     registry: &eng.specs,
                                     registered_commands: &names,
                                 };
-                                let res = handlers::render::preflight_farm_sequence_with_mode(
+                                let res = handlers::render::preflight_farm_sequence_with_targets(
                                     &mut ctx,
                                     admitted.params(),
                                     require_gpu,
                                     cloud_only,
+                                    &cloud_targets,
                                 );
                                 let elapsed = started.elapsed().as_secs_f64() * 1000.0;
                                 match res {
@@ -4363,6 +4371,7 @@ pub fn eng_proto(op: u32, payload: &[u8]) -> Result<OpReply, String> {
                         .and_then(|o| o.remove("_cloud_only"))
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
+                    let _ = pf.as_object_mut().and_then(|o| o.remove("_cloud_target"));
                     let check_req = Request {
                         id: req.id.clone(),
                         cmd: "render.sequence".to_owned(),
