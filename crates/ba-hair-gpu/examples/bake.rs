@@ -248,7 +248,7 @@ fn run(
         rod.validate()?;
         rest.push(rod);
     }
-    ensure!(rest.len() <= ba_hair_gpu::MAX_GUIDES, "too many rods");
+    ensure!(!rest.is_empty(), "need at least one rod");
     let mut guides = rest.clone();
     if a.settle {
         ensure!(

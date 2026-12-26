@@ -6,7 +6,7 @@ struct Step {
  air:vec4f, gravity:vec4f, load:vec4f, drag:vec4f,
  surface:vec4f, slip:vec4f, grid:vec4f,
  ramp:vec4f, wall:vec4f, wall_v:vec4f, load_axis:vec4f,
- info:vec4u, flags:vec4u, previous:array<vec4f,8>, current:array<vec4f,8>,
+ info:vec4u, flags:vec4u, dispatch:vec4u,
 }
 struct Element {
  root_l:vec4f, hinge:vec4f, kappa:vec4f, physical:vec4f,
@@ -23,6 +23,7 @@ struct Cell { mass:atomic<i32>,x:atomic<i32>,y:atomic<i32>,z:atomic<i32>,
 @group(0) @binding(4) var<storage,read_write> grid:array<Cell>;
 @group(0) @binding(5) var<storage,read> field:array<vec4f>;
 @group(0) @binding(6) var<storage,read_write> result:array<vec4f>;
+@group(0) @binding(7) var<storage,read> spheres:array<vec4f>;
 
 fn unit(x:vec3f,alt:vec3f)->vec3f{
  let d=dot(x,x); return select(alt,x*inverseSqrt(max(1e-30,d)),d>1e-19);
@@ -53,9 +54,10 @@ fn stencil(mid:vec3f)->Stencil{
 }
 @compute @workgroup_size(128)
 fn scatter(@builtin(global_invocation_id) id:vec3u){
- if id.x>=N*s.info.x{return;}
- let g=id.x/N;
- let e=element[id.x];let j=id.x+g;
+ let idx=id.y*(s.dispatch.y*128u)+id.x;
+ if idx>=N*s.info.x{return;}
+ let g=idx/N;
+ let e=element[idx];let j=idx+g;
  let a=state[j];let b=state[j+1u];let mid=(a.p.xyz+b.p.xyz)*0.5;
  let st=stencil(mid);
  if st.key.x>=32768u{atomicStore(&grid[0].bad,1u);return;}
@@ -73,7 +75,7 @@ fn scatter(@builtin(global_invocation_id) id:vec3u){
    atomicAdd(&grid[l].mass,m);atomicAdd(&grid[l].x,impulse.x);
    atomicAdd(&grid[l].y,impulse.y);atomicAdd(&grid[l].z,impulse.z);
    atomicAdd(&grid[l].area,i32(round(w*area)));
-   atomicMax(&grid[l].first,8192u-g);atomicMax(&grid[l].last,g+1u);
+   atomicMax(&grid[l].first,s.info.x-g);atomicMax(&grid[l].last,g+1u);
   }
  }
 }
@@ -114,7 +116,7 @@ fn closest(p:vec3f)->Touch{
   }
  }
  for(var i=0u;i<s.info.z;i++){
-  let a=s.previous[i];let b=s.current[i];let w=mix(a,b,s.ramp.y);
+  let a=spheres[2u*i];let b=spheres[2u*i+1u];let w=mix(a,b,s.ramp.y);
   let d=p-w.xyz;let gap=length(d)-w.w-s.slip.x;
   if gap<c.gap{c=Touch(gap,unit(d,vec3f(0,1,0)),(b.xyz-a.xyz)*s.ramp.z);}
  }
@@ -150,7 +152,9 @@ fn edge_dist(a:vec3f,b:vec3f)->f32{
 }
 @compute @workgroup_size(N)
 fn rods(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) i:u32){
- let index=group.x*N+i;let j=index+group.x+1u;
+ let gid=group.y*s.dispatch.x+group.x;
+ if gid>=s.info.x{return;}
+ let index=gid*N+i;let j=index+gid+1u;
  let e=element[index];let l=e.root_l.w;let h=s.air.w;
  let pin=rotate(normalize(mix(s.old_q,s.new_q,s.ramp.y)),e.root_l.xyz)+s.ramp.y*s.delta.xyz;
  let initial=state[j];let left=state[j-1u];
@@ -164,7 +168,7 @@ fn rods(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) i:u3
    for(var k=0u;k<4u;k++){
     let key=st.key[k];let weight=st.w[k];
     let count=atomicLoad(&grid[key].mass);
-    if count>0 && (atomicLoad(&grid[key].first)!=8192u-group.x||atomicLoad(&grid[key].last)!=group.x+1u){
+    if count>0 && (atomicLoad(&grid[key].first)!=s.info.x-gid||atomicLoad(&grid[key].last)!=gid+1u){
      let mean=vec3f(f32(atomicLoad(&grid[key].x)),f32(atomicLoad(&grid[key].y)),f32(atomicLoad(&grid[key].z)))/f32(count);
      exchange+=weight*s.grid.z*(mean-vel);
      let depth=f32(atomicLoad(&grid[key].area))*s.grid.w;
@@ -192,7 +196,7 @@ fn rods(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) i:u3
  // curvature block. Rows are stored transposed for coalesced lane reads.
  var q=vec3f(0.);
  for(var k=0u;k<N;k++){
-   let ab=response[group.x*N*N+k*N+i];
+   let ab=response[gid*N*N+k*N+i];
    q+=ab.x*position[k].xyz+ab.y*curvature[k].xyz;
  }
  q+=pin;
@@ -253,8 +257,8 @@ fn rods(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) i:u3
  // Conservative swept edge/sphere bound: use the actual previous SUBSTEP.
  // If the middle of a moving edge cannot be certified, fail the step.
  for(var k=0u;k<s.info.z;k++){
-  let c0=mix(s.previous[k],s.current[k],s.ramp.x);
-  let c1=mix(s.previous[k],s.current[k],s.ramp.y);
+  let c0=mix(spheres[2u*k],spheres[2u*k+1u],s.ramp.x);
+  let c1=mix(spheres[2u*k],spheres[2u*k+1u],s.ramp.y);
   let r=c1.w+s.slip.w;
   let u=left.p.xyz-c0.xyz;let z=x-c0.xyz;
   let m=lead-c1.xyz;let y=q-c1.xyz;
@@ -271,7 +275,7 @@ fn rods(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) i:u3
   }
  }
  if s.flags.w!=0u && atomicLoad(&grid[0].bad)!=0u{breach=1.;}
- let base=group.x*(N+3u);
+ let base=gid*(N+3u);
  normal[i]=vec4f(error,residual,breach,length(new_v));
  let shift=select(vec3f(0.),s.delta.xyz,s.ramp.y>=1.);
  // Boundary balance: subtract applied loads, moving-surface impulses,

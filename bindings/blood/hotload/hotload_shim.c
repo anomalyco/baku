@@ -1190,3 +1190,26 @@ BA_HIDDEN BaStatus ba_scene_garments_ex(BaScene scene, const BaGarmentConfig *cf
     attachments, attachment_count, ties, tie_count, disabled_collisions, disabled_collision_count, wind,
     weights, weight_count, indices, index_count, names, cache_dir, out);
 }
+BA_HIDDEN BaStatus ba_scene_hair_groom(BaScene scene, uint32_t id, const BaHairGroom *cfg,
+                                       uint32_t skin_mesh_id, const float *spheres, size_t sphere_count,
+                                       const float *capsules, size_t capsule_count,
+                                       const uint32_t *collider_meshes, size_t mesh_count) {
+  BA_REQ_API(); return BA_TLS_HOST->scene_hair_groom(scene, id, cfg, skin_mesh_id, spheres, sphere_count,
+    capsules, capsule_count, collider_meshes, mesh_count);
+}
+BA_HIDDEN BaStatus ba_scene_hair_settle(BaScene scene, uint32_t id, const BaHairGroom *cfg,
+                                        uint32_t skin_mesh_id, const float *spheres, size_t sphere_count,
+                                        const float *capsules, size_t capsule_count,
+                                        const uint32_t *collider_meshes, size_t mesh_count,
+                                        BaHairSettleStats *out_stats) {
+  BA_REQ_API(); return BA_TLS_HOST->scene_hair_settle(scene, id, cfg, skin_mesh_id, spheres, sphere_count,
+    capsules, capsule_count, collider_meshes, mesh_count, out_stats);
+}
+BA_HIDDEN BaStatus ba_scene_fur_children(BaScene scene, uint32_t guides_id, uint32_t skin_mesh_id,
+                                         uint32_t material_id, const char *name,
+                                         const BaFurLayer *layers, size_t layer_count,
+                                         const float *density_weights, size_t density_count,
+                                         const uint32_t *part_ids, size_t part_count, uint32_t *out_id) {
+  BA_REQ_API(); return BA_TLS_HOST->scene_fur_children(scene, guides_id, skin_mesh_id, material_id, name,
+    layers, layer_count, density_weights, density_count, part_ids, part_count, out_id);
+}

@@ -1088,7 +1088,7 @@ fn hair_ex_works_in_engine_scene_with_mesh_collider() {
     // Root stays pinned at z = 0; tip dropped onto the flat floor (not blown out by a 2.8m sphere!).
     assert!(pts[2].abs() < 1e-3, "root moved: {}", pts[2]);
     let tip_z = pts[5 * 3 + 2];
-    assert!(tip_z < -0.05 && tip_z >= -0.101, "unexpected tip z={tip_z}");
+    assert!((-0.101..-0.05).contains(&tip_z), "unexpected tip z={tip_z}");
 }
 
 #[test]
@@ -1124,8 +1124,10 @@ fn links_c_abi_roundtrip_and_struct_size_guard() {
             std::ptr::null(), 0,
             &mut h,
         ));
-        let mut bad_step = BaLinksStep::default();
-        bad_step.struct_size = 8;
+        let bad_step = BaLinksStep {
+            struct_size: 8,
+            ..Default::default()
+        };
         assert_eq!(
             (api.links_step)(h, &bad_step, std::ptr::null(), 0, std::ptr::null(), 0, std::ptr::null_mut()),
             BaStatus::InvalidArgument
@@ -1146,4 +1148,193 @@ fn links_c_abi_roundtrip_and_struct_size_guard() {
         ok((api.links_free)(h));
         assert_eq!((api.links_free)(h), BaStatus::InvalidHandle);
     }
+}
+
+#[test]
+fn hair_groom_settle_and_fur_children_c_abi() {
+    let mut engine = NativeEngine::new().unwrap();
+    engine.create(Kind::Material, "FurMat").unwrap();
+    let skin_v: [f32; 12] = [
+        -0.1, -0.1, 0.0, 0.1, -0.1, 0.0, 0.1, 0.1, 0.0, -0.1, 0.1, 0.0,
+    ];
+    let skin_i: [u32; 6] = [0, 1, 2, 0, 2, 3];
+    let floor_v: [f32; 12] = [
+        -0.5, -0.5, -0.05, 0.5, -0.5, -0.05, 0.5, 0.5, -0.05, -0.5, 0.5, -0.05,
+    ];
+    // Two variable-length guide strands: 5 points and 7 points.
+    let mut xyz = Vec::new();
+    let mut rad = Vec::new();
+    for i in 0..5 {
+        xyz.extend_from_slice(&[-0.03 + i as f32 * 0.025, 0.0, 0.0]);
+        rad.push(50e-6);
+    }
+    for i in 0..7 {
+        xyz.extend_from_slice(&[0.03 + i as f32 * 0.02, 0.02, 0.0]);
+        rad.push(40e-6);
+    }
+    let offsets = [0u32, 5, 12];
+    let mut stats = BaHairSettleStats::default();
+    on(&mut engine, |s| unsafe {
+        let mut skin_id = 0u32;
+        ok(ba_scene_add_mesh(
+            s,
+            c"Skin".as_ptr(),
+            skin_v.as_ptr(),
+            4,
+            skin_i.as_ptr(),
+            2,
+            &mut skin_id,
+        ));
+        let mut floor_id = 0u32;
+        ok(ba_scene_add_mesh(
+            s,
+            c"Floor".as_ptr(),
+            floor_v.as_ptr(),
+            4,
+            skin_i.as_ptr(),
+            2,
+            &mut floor_id,
+        ));
+        let mut guides_id = 0u32;
+        ok(ba_scene_curves(
+            s,
+            c"Guides".as_ptr(),
+            0,
+            xyz.as_ptr(),
+            rad.as_ptr(),
+            12,
+            offsets.as_ptr(),
+            2,
+            &mut guides_id,
+        ));
+
+        // struct_size guard rejects mismatched size.
+        let bad = BaHairGroom {
+            struct_size: 4,
+            ..Default::default()
+        };
+        assert_eq!(
+            ba_scene_hair_settle(
+                s,
+                guides_id,
+                &bad,
+                u32::MAX,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                &mut stats,
+            ),
+            BaStatus::InvalidArgument
+        );
+
+        let cfg = BaHairGroom {
+            fps: 30.0,
+            substeps: 4,
+            iterations: 8,
+            bend_compliance: 0.05,
+            root_stiffness: 0.0,
+            air_density: 0.0,
+            settle_steps: 180,
+            settle_tol: 3e-4,
+            ..Default::default()
+        };
+        ok(ba_scene_hair_settle(
+            s,
+            guides_id,
+            &cfg,
+            skin_id,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+            &floor_id,
+            1,
+            &mut stats,
+        ));
+        assert!(stats.peak_strain < 1e-3, "strain={}", stats.peak_strain);
+        assert!(stats.max_penetration < 5e-4, "pen={}", stats.max_penetration);
+
+        // Dynamics with deforming-mesh root binding.
+        let dyn_cfg = BaHairGroom {
+            frames: 4,
+            ..cfg
+        };
+        ok(ba_scene_hair_groom(
+            s,
+            guides_id,
+            &dyn_cfg,
+            skin_id,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+            &floor_id,
+            1,
+        ));
+
+        // Multi-layer fur child generation (undercoat + guard).
+        let layers = [
+            BaFurLayer {
+                kind: 0,
+                count: 80,
+                segments: 5,
+                max_guides: 2,
+                length_scale: 0.55,
+                length_jitter: 0.15,
+                root_radius: 18e-6,
+                tip_radius: 3e-6,
+                taper_power: 1.2,
+                clump: 0.25,
+                clump_power: 1.4,
+                curl_amplitude: 0.0,
+                curl_frequency: 0.0,
+                kink_amplitude: 0.001,
+                kink_frequency: 4.0,
+                frizz: 0.0005,
+                seed: 11,
+            },
+            BaFurLayer {
+                kind: 1,
+                count: 40,
+                segments: 7,
+                max_guides: 2,
+                length_scale: 1.0,
+                length_jitter: 0.1,
+                root_radius: 55e-6,
+                tip_radius: 4e-6,
+                taper_power: 1.8,
+                clump: 0.4,
+                clump_power: 1.5,
+                curl_amplitude: 0.0,
+                curl_frequency: 0.0,
+                kink_amplitude: 0.0,
+                kink_frequency: 0.0,
+                frizz: 0.0003,
+                seed: 22,
+            },
+        ];
+        let mut fur_id = 0u32;
+        ok(ba_scene_fur_children(
+            s,
+            guides_id,
+            skin_id,
+            0,
+            c"FurCoat".as_ptr(),
+            layers.as_ptr(),
+            layers.len(),
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+            &mut fur_id,
+        ));
+        assert_ne!(fur_id, guides_id);
+    });
+    let fur_pts = strand_points(&engine, "FurCoat");
+    // 80 * 6 + 40 * 8 = 480 + 320 = 800 points * 3 floats = 2400.
+    assert_eq!(fur_pts.len(), 800 * 3);
+    assert!(fur_pts.iter().all(|v| v.is_finite()));
 }

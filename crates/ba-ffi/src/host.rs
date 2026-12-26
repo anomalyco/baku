@@ -1116,6 +1116,45 @@ pub struct BaHostApi {
     pub links_free: extern "C" fn(crate::BaLinks) -> BaStatus,
     pub scene_set_film_engine: unsafe extern "C" fn(u64, *const c_char, *mut u32) -> BaStatus,
     pub scene_garments_ex: SceneGarmentsEx,
+    pub scene_hair_groom: unsafe extern "C" fn(
+        u64,
+        u32,
+        *const crate::BaHairGroom,
+        u32,
+        *const f32,
+        usize,
+        *const f32,
+        usize,
+        *const u32,
+        usize,
+    ) -> BaStatus,
+    pub scene_hair_settle: unsafe extern "C" fn(
+        u64,
+        u32,
+        *const crate::BaHairGroom,
+        u32,
+        *const f32,
+        usize,
+        *const f32,
+        usize,
+        *const u32,
+        usize,
+        *mut crate::BaHairSettleStats,
+    ) -> BaStatus,
+    pub scene_fur_children: unsafe extern "C" fn(
+        u64,
+        u32,
+        u32,
+        u32,
+        *const c_char,
+        *const crate::BaFurLayer,
+        usize,
+        *const f32,
+        usize,
+        *const u32,
+        usize,
+        *mut u32,
+    ) -> BaStatus,
 }
 
 pub static BA_HOST_API: BaHostApi = BaHostApi {
@@ -1435,6 +1474,9 @@ pub static BA_HOST_API: BaHostApi = BaHostApi {
     links_free: crate::ba_links_free,
     scene_set_film_engine: crate::ba_scene_set_film_engine,
     scene_garments_ex: ba_scene_garments_ex,
+    scene_hair_groom: crate::ba_scene_hair_groom,
+    scene_hair_settle: crate::ba_scene_hair_settle,
+    scene_fur_children: crate::ba_scene_fur_children,
 };
 
 #[unsafe(no_mangle)]
@@ -2710,10 +2752,10 @@ mod tests {
         let api = unsafe { &*ba_host_api() };
         assert_eq!(api.abi_version, BA_HOST_ABI_VERSION);
         assert_eq!(api.struct_size as usize, size_of::<BaHostApi>());
-        // 8-byte header (abi_version + struct_size) + 314 function pointers.
+        // 8-byte header (abi_version + struct_size) + 317 function pointers.
         assert_eq!(
             size_of::<BaHostApi>(),
-            8 + 314 * size_of::<usize>(),
+            8 + 317 * size_of::<usize>(),
             "BaHostApi field count drifted from baku.h"
         );
 
