@@ -746,8 +746,6 @@ fn map_pack_error(e: anyhow::Error) -> ExportError {
     }
 }
 
-type CapturedActors = Vec<(String, BTreeMap<i32, Option<Vec<u8>>>)>;
-
 impl Bundle {
     /// Fast, read-only Home farm preflight: validates linked/external assets and
     /// all fluid/VDB tracks (including denylist, existence, and worker scratch
