@@ -1210,4 +1210,26 @@ mod tests {
             assert!(compiled.plugin_path.is_file(), "{name} plugin missing");
         }
     }
+
+    #[test]
+    fn expected_blood_version_matches_toolchain_toml() {
+        let toml = include_str!("../../../tools/blood-toolchain.toml");
+        let pinned = toml
+            .lines()
+            .filter_map(|line| line.split_once('='))
+            .find(|(k, _)| k.trim() == "version")
+            .map(|(_, v)| v.trim().trim_matches('"'))
+            .expect("version key in tools/blood-toolchain.toml");
+        assert_eq!(
+            EXPECTED_BLOOD_VERSION, pinned,
+            "crates/ba-commands/src/blood_compile.rs drifted from tools/blood-toolchain.toml"
+        );
+
+        let blood_src = include_str!("../../../blood/ba/blood_compile.blood");
+        let expected_line = format!("pub const EXPECTED_BLOOD_VERSION: str = \"{pinned}\"");
+        assert!(
+            blood_src.lines().any(|line| line.trim() == expected_line),
+            "blood/ba/blood_compile.blood drifted from tools/blood-toolchain.toml (expected `{expected_line}`)"
+        );
+    }
 }

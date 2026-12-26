@@ -63,12 +63,6 @@ env:
   # The CLI and the SDK carry the standalone Cycles worker (tools/ci-build-native.sh,
   # tools/ci-build-native.ps1), and the release tools fail without it.
   BAKU_BUNDLE_CYCLES: "1"
-  # Pinned Blood compiler for pure-Blood ba and ba-daemon (matches EXPECTED_BLOOD_VERSION in
-  # crates/ba-commands/src/blood_compile.rs and blood/ba/blood_compile.blood). Downloaded fresh
-  # with SHA-256 verification; never cached.
-  BLOOD_VERSION: "0.0.20"
-  BLOOD_LINUX_X64_SHA256: "84c56ebaf9043debfb346ecb1e1463bfe58f95ad533884f2b26b890d7d7d91c7"
-  BLOOD_DARWIN_ARM64_SHA256: "37dc883a2d77a5331526331da3afc10ed796ebaae739c5d676e05614f3cd4d92"
 
 jobs:
   plan:
@@ -149,16 +143,7 @@ jobs:
           echo "Native bundle built in $(( $(date +%s) - start )) s." | tee -a "$GITHUB_STEP_SUMMARY"
           rm -rf "$BA_CI_SRC"
       - name: Install Blood
-        run: |
-          archive="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
-          curl -fsSL --proto '=https' --tlsv1.2 --retry 3 \
-            -o "/tmp/$archive" \
-            "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/$archive"
-          echo "${BLOOD_LINUX_X64_SHA256}  /tmp/$archive" | sha256sum -c -
-          mkdir -p /opt/blood
-          tar -xzf "/tmp/$archive" -C /opt/blood
-          rm -f "/tmp/$archive"
-          /opt/blood/blood --version
+        run: bash tools/ci-install-blood.sh /opt/blood
       - name: Build and pack
         run: |
           source /opt/rh/gcc-toolset-14/enable
@@ -199,16 +184,7 @@ jobs:
           echo "Native bundle built in $(( $(date +%s) - start )) s." | tee -a "$GITHUB_STEP_SUMMARY"
           rm -rf "$BA_CI_SRC"
       - name: Install Blood
-        run: |
-          archive="blood-${BLOOD_VERSION}-macos-arm64.tar.gz"
-          curl -fsSL --proto '=https' --tlsv1.2 --retry 3 \
-            -o "$RUNNER_TEMP/$archive" \
-            "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/$archive"
-          echo "${BLOOD_DARWIN_ARM64_SHA256}  $RUNNER_TEMP/$archive" | shasum -a 256 -c -
-          mkdir -p "$RUNNER_TEMP/blood"
-          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP/blood"
-          rm -f "$RUNNER_TEMP/$archive"
-          "$RUNNER_TEMP/blood/blood" --version
+        run: bash tools/ci-install-blood.sh "$RUNNER_TEMP/blood"
       - name: Build and pack
         run: |
           BLOOD="$RUNNER_TEMP/blood/blood" CARGO_BUILD_JOBS=$(sysctl -n hw.ncpu) tools/release-build.sh "$RUNNER_TEMP/dist"
