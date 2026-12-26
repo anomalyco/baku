@@ -5,14 +5,17 @@ use glam::{Quat, Vec3};
 use wgpu::{Buffer, BufferUsages as Usage};
 
 use crate::{
-    SnowConfig, SnowError, SnowParticle, SnowResult,
+    SnowCollider, SnowConfig, SnowError, SnowParticle, SnowResult,
     gpu::{
         Access::{self, Read as R, Uniform as U, Write as W},
         Clock, Kernel, Staging, dynamic_layout, shader, storage,
     },
     sdf::MeshSdf,
 };
-use ba_fluid_gpu::{collider::ColliderShape, gpu_context::GpuContext};
+use ba_fluid_gpu::{
+    collider::{ColliderPose, ColliderShape, TriangleMeshData},
+    gpu_context::GpuContext,
+};
 
 pub(crate) const COMMON: &str = include_str!("../shaders/common.wgsl");
 pub(crate) const COLLIDER: &str = include_str!("../shaders/collider.wgsl");
@@ -420,27 +423,13 @@ impl SnowSolver {
                     s.p1[3] = *half_height;
                 }
                 ColliderShape::TriangleMesh(mesh) => {
-                    let cell = self.config.cell;
-                    // Small tools get a lattice finer than the grid; it moves with them.
-                    let extent = (0..3)
-                        .map(|k| {
-                            let (lo, hi) = mesh
-                                .vertices
-                                .iter()
-                                .fold((f32::MAX, f32::MIN), |(lo, hi), v| {
-                                    (lo.min(v[k]), hi.max(v[k]))
-                                });
-                            hi - lo
-                        })
-                        .fold(0.0, f32::max);
-                    let voxel = if extent < 128.0 * cell {
-                        0.5 * cell
-                    } else {
-                        cell
-                    };
-                    let shell = if c.shell > 0.0 { c.shell } else { 0.5 * cell };
-                    let sdf =
-                        MeshSdf::build(&mesh.vertices, &mesh.triangles, voxel, 3.0 * cell, shell)?;
+                    let sdf = build_collider_sdf(
+                        c,
+                        mesh,
+                        self.config.cell,
+                        self.config.min,
+                        self.config.max,
+                    )?;
                     s.kind[0] = 5;
                     s.kind[1] = u32::try_from(lattice.len()).map_err(|_| {
                         SnowError::InvalidGeometry(
@@ -2261,4 +2250,214 @@ fn passes(ctx: &GpuContext, substep: &wgpu::BindGroupLayout) -> HashMap<&'static
         false,
     );
     out
+}
+
+/// Conservative collider-local AABB of the snow domain (expanded by `pad`),
+/// or `None` when unbounded constant velocity prevents bounding the swept region.
+fn collider_domain_bounds(
+    c: &SnowCollider,
+    dom_min: [f32; 3],
+    dom_max: [f32; 3],
+    pad: f32,
+) -> Option<([f32; 3], [f32; 3])> {
+    if c.solid.keyframes.is_empty()
+        && (c.solid.linear_velocity != [0.0; 3] || c.solid.angular_velocity != [0.0; 3])
+    {
+        return None;
+    }
+    let dmin = Vec3::from(dom_min) - Vec3::splat(pad);
+    let dmax = Vec3::from(dom_max) + Vec3::splat(pad);
+    if c.solid.keyframes.is_empty() {
+        return Some((dmin.to_array(), dmax.to_array()));
+    }
+    let corners = [
+        Vec3::new(dmin.x, dmin.y, dmin.z),
+        Vec3::new(dmax.x, dmin.y, dmin.z),
+        Vec3::new(dmin.x, dmax.y, dmin.z),
+        Vec3::new(dmax.x, dmax.y, dmin.z),
+        Vec3::new(dmin.x, dmin.y, dmax.z),
+        Vec3::new(dmax.x, dmin.y, dmax.z),
+        Vec3::new(dmin.x, dmax.y, dmax.z),
+        Vec3::new(dmax.x, dmax.y, dmax.z),
+    ];
+    let mut lo = Vec3::splat(f32::INFINITY);
+    let mut hi = Vec3::splat(f32::NEG_INFINITY);
+    let include_pose = |p: ColliderPose, lo: &mut Vec3, hi: &mut Vec3| {
+        let centre = p.pivot + p.translation;
+        let origin = centre - p.rotation * p.pivot;
+        let inv_rot = p.rotation.conjugate();
+        for corner in corners {
+            let local = inv_rot * (corner - origin);
+            *lo = lo.min(local);
+            *hi = hi.max(local);
+        }
+    };
+    if c.solid.keyframes.len() == 1 {
+        include_pose(c.pose(f64::from(c.solid.keyframes[0].frame), 1.0), &mut lo, &mut hi);
+    } else {
+        let center = (dmin + dmax) * 0.5;
+        let radius = (dmax - dmin).length() * 0.5;
+        for seg in c.solid.keyframes.windows(2) {
+            let f0 = f64::from(seg[0].frame);
+            let span = f64::from(seg[1].frame.saturating_sub(seg[0].frame));
+            let qa = Quat::from_array(seg[0].rotation).normalize();
+            let qb = Quat::from_array(seg[1].rotation).normalize();
+            let rot_angle = qa.angle_between(qb);
+            let steps = ((rot_angle / 0.25).ceil() as u32).clamp(4, 64);
+            let half_step = 0.5 * rot_angle / steps as f32;
+            let sagitta_factor = 1.0 - half_step.cos();
+            for sub in 0..=steps {
+                let t = f0 + span * (f64::from(sub) / f64::from(steps));
+                let p = c.pose(t, 1.0);
+                include_pose(p, &mut lo, &mut hi);
+                let centre = p.pivot + p.translation;
+                let origin = centre - p.rotation * p.pivot;
+                let local_center = p.rotation.conjugate() * (center - origin);
+                let sagitta = center.distance(centre) * sagitta_factor;
+                let pad_r = radius + sagitta;
+                lo = lo.min(local_center - Vec3::splat(pad_r));
+                hi = hi.max(local_center + Vec3::splat(pad_r));
+            }
+        }
+    }
+    (lo.is_finite() && hi.is_finite()).then_some((lo.to_array(), hi.to_array()))
+}
+
+pub(crate) fn build_collider_sdf(
+    c: &SnowCollider,
+    mesh: &TriangleMeshData,
+    cell: f32,
+    dom_min: [f32; 3],
+    dom_max: [f32; 3],
+) -> SnowResult<MeshSdf> {
+    let shell = if c.shell > 0.0 { c.shell } else { 0.5 * cell };
+    let margin = 3.0 * cell;
+    let bounds = collider_domain_bounds(c, dom_min, dom_max, shell);
+    // Small tools get a lattice finer than the grid; size against the overlap
+    // with the snow domain so large world meshes don't blow up the GPU lattice.
+    let extent = (0..3)
+        .map(|k| {
+            let (mut lo, mut hi) = mesh
+                .vertices
+                .iter()
+                .fold((f32::MAX, f32::MIN), |(lo, hi), v| {
+                    (lo.min(v[k]), hi.max(v[k]))
+                });
+            if let Some((bmin, bmax)) = bounds {
+                lo = lo.max(bmin[k]);
+                hi = hi.min(bmax[k]);
+            }
+            (hi - lo).max(0.0)
+        })
+        .fold(0.0, f32::max);
+    let voxel = if extent < 128.0 * cell {
+        0.5 * cell
+    } else {
+        cell
+    };
+    match bounds {
+        Some(bounds) => {
+            MeshSdf::build_bounded(&mesh.vertices, &mesh.triangles, voxel, margin, shell, bounds)
+        }
+        None => MeshSdf::build(&mesh.vertices, &mesh.triangles, voxel, margin, shell),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_ground_mesh_sizes_lattice_from_snow_domain() {
+        // Reproduces #616: 107 x 116 x 10.6 m ground mesh vs 16 x 12 x 2.5 m snow domain at 5 cm.
+        let vertices = vec![
+            [130.8, -79.3, -2.5],
+            [237.7, -79.3, -2.5],
+            [237.7, 36.6, 8.1],
+            [130.8, 36.6, 8.1],
+            // Flat ground strip passing through the snow domain at z = -0.5.
+            [175.0, -55.0, -0.5],
+            [200.0, -55.0, -0.5],
+            [200.0, -35.0, -0.5],
+            [175.0, -35.0, -0.5],
+        ];
+        let triangles = vec![[0, 1, 2], [0, 2, 3], [4, 5, 6], [4, 6, 7]];
+        let mesh = TriangleMeshData {
+            vertices,
+            triangles,
+        };
+        let collider = SnowCollider::new("ground", ColliderShape::TriangleMesh(mesh.clone()));
+        let dom_min = [180.0, -50.0, -1.5];
+        let dom_max = [196.0, -38.0, 1.0];
+        let sdf = build_collider_sdf(&collider, &mesh, 0.05, dom_min, dom_max).unwrap();
+        // Unbounded would be ~4.39e9 entries; domain-bounded is ~4.7M entries.
+        assert!(
+            sdf.phi.len() < 10_000_000,
+            "expected domain-sized lattice, got {} entries (dims {:?})",
+            sdf.phi.len(),
+            sdf.dims
+        );
+        // Surface at z = -0.5 with default shell 0.025 m is accurately represented inside the domain
+        // (half-voxel offset samples |z - (-0.5)| - 0.025 in [-0.025, 0.0]).
+        let on_ground = sdf.sample([188.0, -44.0, -0.5]);
+        assert!(
+            (-0.026..=0.005).contains(&on_ground),
+            "on_ground={on_ground}"
+        );
+        let above_ground = sdf.sample([188.0, -44.0, 0.0]);
+        assert!(
+            (above_ground - (0.5 - 0.025)).abs() < 0.05,
+            "above_ground={above_ground}"
+        );
+    }
+
+    #[test]
+    fn keyframed_rotating_collider_bounds_include_swept_domain() {
+        use ba_fluid_gpu::collider::ColliderKeyframe;
+        let mesh = TriangleMeshData {
+            vertices: vec![
+                [-50.0, -50.0, 0.0],
+                [50.0, -50.0, 0.0],
+                [50.0, 50.0, 0.0],
+                [-50.0, 50.0, 0.0],
+            ],
+            triangles: vec![[0, 1, 2], [0, 2, 3]],
+        };
+        let collider = SnowCollider::new("deck", ColliderShape::TriangleMesh(mesh.clone())).keys(
+            vec![
+                ColliderKeyframe {
+                    frame: 0,
+                    translation: [0.0, 0.0, 0.0],
+                    rotation: Quat::IDENTITY.to_array(),
+                },
+                ColliderKeyframe {
+                    frame: 10,
+                    translation: [2.0, 0.0, 0.0],
+                    rotation: Quat::from_rotation_z(std::f32::consts::FRAC_PI_2).to_array(),
+                },
+            ],
+        );
+        let dom_min = [-1.0, -1.0, -0.5];
+        let dom_max = [1.0, 1.0, 1.0];
+        let (lo, hi) = collider_domain_bounds(&collider, dom_min, dom_max, 0.05).unwrap();
+        // Verify every mid-frame inverse-transformed domain corner lies inside [lo, hi].
+        for step in 0..=20 {
+            let p = collider.pose(f64::from(step) * 0.5, 1.0 / 24.0);
+            let centre = p.pivot + p.translation;
+            let origin = centre - p.rotation * p.pivot;
+            let inv = p.rotation.conjugate();
+            for &x in &[dom_min[0], dom_max[0]] {
+                for &y in &[dom_min[1], dom_max[1]] {
+                    for &z in &[dom_min[2], dom_max[2]] {
+                        let local = inv * (Vec3::new(x, y, z) - origin);
+                        assert!(local.x >= lo[0] && local.x <= hi[0], "x out: {local:?}");
+                        assert!(local.y >= lo[1] && local.y <= hi[1], "y out: {local:?}");
+                        assert!(local.z >= lo[2] && local.z <= hi[2], "z out: {local:?}");
+                    }
+                }
+            }
+        }
+        // Still orders of magnitude smaller than the 100 x 100 m mesh.
+        assert!(hi[0] - lo[0] < 12.0 && hi[1] - lo[1] < 12.0);
+    }
 }

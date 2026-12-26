@@ -35,6 +35,31 @@ impl MeshSdf {
             voxel,
             margin,
             shell,
+            None,
+            thread_count(),
+        )
+    }
+
+    /// Like [`Self::build`], but restricts the lattice to the overlap with
+    /// `bounds` (expanded by `margin`). Triangles outside that box still
+    /// participate in the closed-mesh sign test so solid meshes keep their
+    /// interior sign without sizing the lattice to the full mesh.
+    pub fn build_bounded(
+        vertices: &[[f32; 3]],
+        triangles: &[[u32; 3]],
+        voxel: f32,
+        margin: f32,
+        shell: f32,
+        bounds: ([f32; 3], [f32; 3]),
+    ) -> SnowResult<Self> {
+        Self::build_inner(
+            vertices,
+            None,
+            triangles,
+            voxel,
+            margin,
+            shell,
+            Some(bounds),
             thread_count(),
         )
     }
@@ -54,6 +79,7 @@ impl MeshSdf {
             voxel,
             margin,
             shell,
+            None,
             thread_count(),
         )
     }
@@ -86,17 +112,17 @@ impl MeshSdf {
         let ny = self.dims[1] as usize;
         let layer = nx * ny;
         let dx = if self.dims[0] > 1 { 1 } else { 0 };
-        let dy = if self.dims[1] > 1 { layer } else { 0 };
-        let dz = if self.dims[2] > 1 { nx } else { 0 };
+        let dy = if self.dims[1] > 1 { nx } else { 0 };
+        let dz = if self.dims[2] > 1 { layer } else { 0 };
         let base = lo[2] * layer + lo[1] * nx + lo[0];
         let i000 = base;
         let i100 = base + dx;
-        let i010 = base + dz;
-        let i110 = base + dz + dx;
-        let i001 = base + dy;
-        let i101 = base + dy + dx;
-        let i011 = base + dy + dz;
-        let i111 = base + dy + dz + dx;
+        let i010 = base + dy;
+        let i110 = base + dy + dx;
+        let i001 = base + dz;
+        let i101 = base + dz + dx;
+        let i011 = base + dz + dy;
+        let i111 = base + dz + dy + dx;
         let c00 = lerp(self.phi[i000] as f64, self.phi[i100] as f64, t[0]);
         let c10 = lerp(self.phi[i010] as f64, self.phi[i110] as f64, t[0]);
         let c01 = lerp(self.phi[i001] as f64, self.phi[i101] as f64, t[0]);
@@ -125,6 +151,7 @@ impl MeshSdf {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_inner(
         vertices: &[[f32; 3]],
         velocities: Option<&[[f32; 3]]>,
@@ -132,9 +159,19 @@ impl MeshSdf {
         voxel: f32,
         margin: f32,
         shell: f32,
+        bounds: Option<([f32; 3], [f32; 3])>,
         threads: usize,
     ) -> SnowResult<Self> {
         validate(vertices, velocities, triangles, voxel, margin, shell)?;
+        if let Some((lo, hi)) = bounds {
+            for c in 0..3 {
+                if !lo[c].is_finite() || !hi[c].is_finite() || hi[c] < lo[c] {
+                    return Err(SnowError::InvalidConfig(
+                        "lattice bounds must be finite with max >= min".into(),
+                    ));
+                }
+            }
+        }
         let threads = threads.max(1);
 
         let mut bmin = [f64::INFINITY; 3];
@@ -147,15 +184,54 @@ impl MeshSdf {
             }
         }
         let margin64 = margin as f64;
+        let open_topology = is_open_mesh(vertices, triangles);
+        let mut lat_min = [0.0f64; 3];
+        let mut lat_max = [0.0f64; 3];
+        for c in 0..3 {
+            lat_min[c] = bmin[c] - margin64;
+            lat_max[c] = bmax[c] + margin64;
+        }
+        let mut clipped = false;
+        if let Some((dom_min, dom_max)) = bounds {
+            let mut disjoint = false;
+            for c in 0..3 {
+                let d_lo = dom_min[c] as f64 - margin64;
+                let d_hi = dom_max[c] as f64 + margin64;
+                if d_lo > lat_min[c] {
+                    lat_min[c] = d_lo;
+                    clipped = true;
+                }
+                if d_hi < lat_max[c] {
+                    lat_max[c] = d_hi;
+                    clipped = true;
+                }
+                if lat_min[c] > lat_max[c] {
+                    disjoint = true;
+                }
+            }
+            if disjoint {
+                let dist = aabb_gap(dom_min, dom_max, bmin, bmax);
+                let phi = (dist - if open_topology { shell as f64 } else { 0.0 })
+                    .max(voxel as f64) as f32;
+                return Ok(constant_box_sdf(
+                    dom_min,
+                    dom_max,
+                    voxel,
+                    phi,
+                    velocities.is_some(),
+                ));
+            }
+        }
+
         let mut origin = [0.0f32; 3];
         for c in 0..3 {
-            origin[c] = (bmin[c] - margin64) as f32;
+            origin[c] = lat_min[c] as f32;
         }
         let mut dims = [0u32; 3];
         for c in 0..3 {
-            let span = bmax[c] + margin64 - origin[c] as f64;
+            let span = lat_max[c] - origin[c] as f64;
             let n = if span <= 0.0 {
-                1u32
+                if margin > 0.0 { 2u32 } else { 1u32 }
             } else {
                 let step = (span / voxel as f64).ceil();
                 if !step.is_finite() || step > (u32::MAX as f64 - 1.0) {
@@ -187,7 +263,7 @@ impl MeshSdf {
             ));
         }
 
-        let open = is_open_mesh(vertices, triangles);
+        let band_voxels = BAND_VOXELS.max((shell / voxel).ceil() + 1.0);
         let voxel64 = voxel as f64;
         let origin64 = [origin[0] as f64, origin[1] as f64, origin[2] as f64];
         let mut q64 = vec![[0.0f64; 3]; vertices.len()];
@@ -230,6 +306,7 @@ impl MeshSdf {
                             dims,
                             z0,
                             z1,
+                            band_voxels,
                         );
                     });
                 }
@@ -237,14 +314,58 @@ impl MeshSdf {
         }
         drop(band);
 
-        let votes = if open {
+        if let Some((dom_min, dom_max)) = bounds
+            && base.iter().all(|&b| b == u32::MAX)
+        {
+            // No triangle entered the bounded narrow band: the entire domain box lies
+            // strictly on one side of the surface (either far outside or deep inside
+            // a closed mesh).
+            let inside = if open_topology {
+                false
+            } else {
+                let center = [
+                    (dom_min[0] as f64 + dom_max[0] as f64) * 0.5,
+                    (dom_min[1] as f64 + dom_max[1] as f64) * 0.5,
+                    (dom_min[2] as f64 + dom_max[2] as f64) * 0.5,
+                ];
+                let q_center: Vec<[f64; 3]> = vertices
+                    .iter()
+                    .map(|v| {
+                        [
+                            v[0] as f64 - center[0],
+                            v[1] as f64 - center[1],
+                            v[2] as f64 - center[2],
+                        ]
+                    })
+                    .collect();
+                compute_votes(&q_center, triangles, [1, 1, 1], 1)?[0] >= 2
+            };
+            let dist = band_voxels as f64 * voxel64;
+            let phi = if inside {
+                -(dist as f32)
+            } else {
+                (dist - if open_topology { shell as f64 } else { 0.0 }).max(voxel64) as f32
+            };
+            return Ok(constant_box_sdf(
+                dom_min,
+                dom_max,
+                voxel,
+                phi,
+                velocities.is_some(),
+            ));
+        }
+
+        let votes = if open_topology {
             Vec::new()
         } else {
             compute_votes(&q64, triangles, dims, threads)?
         };
         // A closed plate thinner than a voxel has no sample inside to carry a
-        // sign, so it is handled as a sheet.
-        let open = open || !votes.iter().any(|v| *v >= 2);
+        // sign, so it is handled as a sheet. When clipped by `bounds`, a thick
+        // closed mesh whose interior sits just outside the bounded lattice must
+        // stay closed so outside distances do not lose `shell`.
+        let thin_mesh = (0..3).any(|c| bmax[c] - bmin[c] < voxel64);
+        let open = open_topology || ((!clipped || thin_mesh) && !votes.iter().any(|v| *v >= 2));
 
         let codec = SeedCodec::new(dims).ok_or_else(|| {
             SnowError::InvalidConfig("lattice too large to pack seed coordinates".into())
@@ -469,6 +590,40 @@ fn canon_bits(x: f32) -> u32 {
     if x == 0.0 { 0 } else { x.to_bits() }
 }
 
+fn aabb_gap(a_min: [f32; 3], a_max: [f32; 3], b_min: [f64; 3], b_max: [f64; 3]) -> f64 {
+    let mut sum = 0.0f64;
+    for c in 0..3 {
+        let g = (b_min[c] - a_max[c] as f64).max(a_min[c] as f64 - b_max[c]).max(0.0);
+        sum += g * g;
+    }
+    sum.sqrt()
+}
+
+fn constant_box_sdf(
+    dom_min: [f32; 3],
+    dom_max: [f32; 3],
+    voxel: f32,
+    phi: f32,
+    with_velocity: bool,
+) -> MeshSdf {
+    let span = (dom_max[0] - dom_min[0])
+        .max(dom_max[1] - dom_min[1])
+        .max(dom_max[2] - dom_min[2])
+        .max(voxel);
+    MeshSdf {
+        origin: dom_min,
+        voxel: span,
+        dims: [2, 2, 2],
+        phi: vec![phi; 8],
+        velocity: if with_velocity {
+            vec![[0.0; 3]; 8]
+        } else {
+            Vec::new()
+        },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn narrow_band_slab(
     base_chunk: &mut [u32],
     band_chunk: &mut [f32],
@@ -477,6 +632,7 @@ fn narrow_band_slab(
     dims: [u32; 3],
     z0: usize,
     z1: usize,
+    band_voxels: f32,
 ) {
     let nx = dims[0] as usize;
     let ny = dims[1] as usize;
@@ -489,12 +645,12 @@ fn narrow_band_slab(
         let a = q32[t[0] as usize];
         let b = q32[t[1] as usize];
         let c = q32[t[2] as usize];
-        let minx = a[0].min(b[0]).min(c[0]) - BAND_VOXELS;
-        let maxx = a[0].max(b[0]).max(c[0]) + BAND_VOXELS;
-        let miny = a[1].min(b[1]).min(c[1]) - BAND_VOXELS;
-        let maxy = a[1].max(b[1]).max(c[1]) + BAND_VOXELS;
-        let minz = a[2].min(b[2]).min(c[2]) - BAND_VOXELS;
-        let maxz = a[2].max(b[2]).max(c[2]) + BAND_VOXELS;
+        let minx = a[0].min(b[0]).min(c[0]) - band_voxels;
+        let maxx = a[0].max(b[0]).max(c[0]) + band_voxels;
+        let miny = a[1].min(b[1]).min(c[1]) - band_voxels;
+        let maxy = a[1].max(b[1]).max(c[1]) + band_voxels;
+        let minz = a[2].min(b[2]).min(c[2]) - band_voxels;
+        let maxz = a[2].max(b[2]).max(c[2]) + band_voxels;
         let ix0 = (minx.floor() as i64).max(0);
         let ix1 = (maxx.ceil() as i64).min(nxi - 1);
         let iy0 = (miny.floor() as i64).max(0);
@@ -513,7 +669,7 @@ fn narrow_band_slab(
                     let idx = row * nx + ix as usize;
                     let p = [ix as f32, iy as f32, iz as f32];
                     let d2 = closest_triangle(p, a, b, c).0;
-                    if d2 <= BAND_VOXELS * BAND_VOXELS && d2 < band_chunk[idx] {
+                    if d2 <= band_voxels * band_voxels && d2 < band_chunk[idx] {
                         band_chunk[idx] = d2;
                         base_chunk[idx] = tri_idx as u32;
                     }
@@ -1325,14 +1481,96 @@ mod tests {
     #[test]
     fn deterministic_thread_counts() {
         let (v, t) = icosphere(2, 1.0);
-        let a = MeshSdf::build_inner(&v, None, &t, 0.1, 0.2, 0.0, 1).unwrap();
+        let a = MeshSdf::build_inner(&v, None, &t, 0.1, 0.2, 0.0, None, 1).unwrap();
         for threads in [2, 3, 8, 16] {
-            let b = MeshSdf::build_inner(&v, None, &t, 0.1, 0.2, 0.0, threads).unwrap();
+            let b = MeshSdf::build_inner(&v, None, &t, 0.1, 0.2, 0.0, None, threads).unwrap();
             assert_eq!(a.origin, b.origin);
             assert_eq!(a.dims, b.dims);
             assert_eq!(a.phi, b.phi);
             assert_eq!(a.velocity, b.velocity);
         }
+    }
+
+    #[test]
+    fn bounded_sdf_clips_large_closed_mesh_and_keeps_sign() {
+        // Huge closed slab (100 x 100 x 10 m) queried inside a small 4 x 4 x 2 m domain
+        // that straddles the top face at z = 0.0.
+        let (v, t) = box_mesh([-50.0, -50.0, -10.0], [50.0, 50.0, 0.0]);
+        let dom = ([-2.0, -2.0, -1.0], [2.0, 2.0, 1.0]);
+        let sdf = MeshSdf::build_bounded(&v, &t, 0.1, 0.3, 0.05, dom).unwrap();
+        // Sized to the domain + margin (~4.6 x 4.6 x 2.6 m), not the 100 m mesh.
+        assert!(sdf.phi.len() < 100_000, "lattice too large: {}", sdf.phi.len());
+        assert!((sdf.sample([0.0, 0.0, 0.5]) - 0.5).abs() < 0.05);
+        assert!((sdf.sample([0.0, 0.0, 0.0])).abs() < 0.05);
+        assert!((sdf.sample([0.0, 0.0, -0.5]) + 0.5).abs() < 0.05);
+    }
+
+    #[test]
+    fn bounded_sdf_handles_disjoint_and_enclosing_meshes() {
+        // Disjoint: mesh far away from domain -> compact 2x2x2 positive lattice.
+        let (v, t) = box_mesh([100.0, 100.0, 0.0], [105.0, 105.0, 2.0]);
+        let dom = ([0.0, 0.0, 0.0], [2.0, 2.0, 2.0]);
+        let far = MeshSdf::build_bounded(&v, &t, 0.1, 0.3, 0.05, dom).unwrap();
+        assert_eq!(far.dims, [2, 2, 2]);
+        assert!(far.sample([1.0, 1.0, 1.0]) > 10.0);
+
+        // Enclosing closed mesh with no triangles inside the domain -> compact 2x2x2 negative lattice.
+        let (big_v, big_t) = box_mesh([-50.0, -50.0, -50.0], [50.0, 50.0, 50.0]);
+        let inside = MeshSdf::build_bounded(&big_v, &big_t, 0.1, 0.3, 0.05, dom).unwrap();
+        assert_eq!(inside.dims, [2, 2, 2]);
+        assert!(inside.sample([1.0, 1.0, 1.0]) < 0.0);
+    }
+
+    #[test]
+    fn bounded_sdf_flat_grazing_and_near_closed_edge_cases() {
+        // 1. Flat open quad with margin = 0 inside bounds must NOT be treated as disjoint.
+        let quad_v = vec![
+            [-10.0, -10.0, 0.0],
+            [10.0, -10.0, 0.0],
+            [10.0, 10.0, 0.0],
+            [-10.0, 10.0, 0.0],
+        ];
+        let quad_t = vec![[0, 1, 2], [0, 2, 3]];
+        let flat = MeshSdf::build_bounded(
+            &quad_v,
+            &quad_t,
+            0.1,
+            0.0,
+            0.02,
+            ([-1.0, -1.0, -1.0], [1.0, 1.0, 1.0]),
+        )
+        .unwrap();
+        assert!((flat.sample([0.0, 0.0, 0.0]) + 0.02).abs() < 1e-3);
+
+        // 2. Mesh whose padded AABB grazes dom_max + margin at a single X coordinate keeps dims >= 2.
+        let (graze_v, graze_t) = box_mesh([1.6, -1.0, -1.0], [2.6, 1.0, 1.0]);
+        let graze = MeshSdf::build_bounded(
+            &graze_v,
+            &graze_t,
+            0.1,
+            0.3,
+            0.05,
+            ([0.0, -1.0, -1.0], [1.0, 1.0, 1.0]),
+        )
+        .unwrap();
+        assert!(graze.dims[0] >= 2 && graze.dims[1] >= 2 && graze.dims[2] >= 2);
+        assert!(graze.sample([0.5, 0.0, 0.0]) > 0.0);
+
+        // 3. Thick closed box sitting just below lat_min.z (seeding narrow band, zero interior voxels)
+        //    stays closed so outside distance is exact +dist (not dist - shell).
+        let (slab_v, slab_t) = box_mesh([-20.0, -20.0, -5.0], [20.0, 20.0, -0.35]);
+        let closed_near = MeshSdf::build_bounded(
+            &slab_v,
+            &slab_t,
+            0.1,
+            0.3,
+            0.25,
+            ([-1.0, -1.0, 0.0], [1.0, 1.0, 1.0]),
+        )
+        .unwrap();
+        // Distance from z = 0.0 to top face at z = -0.35 is 0.35 (NOT 0.35 - 0.25 = 0.10).
+        let d = closed_near.sample([0.0, 0.0, 0.0]);
+        assert!((d - 0.35).abs() < 0.05, "expected closed dist ~0.35, got {d}");
     }
 
     #[test]
