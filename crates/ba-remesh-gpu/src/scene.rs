@@ -454,7 +454,7 @@ pub fn sampled_chamfer(a: &Mesh, b: &Mesh, pitch: f32) -> Result<f64> {
             .sum::<f64>();
         Ok(sum / from.positions.len() as f64)
     };
-    a.validate()?;
-    b.validate()?;
-    Ok((directed(a, b)? + directed(b, a)?) * 0.5)
+    let a = a.repair_degenerates()?;
+    let b = b.repair_degenerates()?;
+    Ok((directed(&a, &b)? + directed(&b, &a)?) * 0.5)
 }

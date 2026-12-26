@@ -500,7 +500,23 @@ impl FrameEvaluator for ActorHost {
 
     fn sample(&self, blend: &ba_blend::Blend<'_>, frames: &[f32]) -> DomResult<Vec<DeformSample>> {
         let round = Round::new(Need::Exposure);
-        frames.iter().map(|&frame| sample_at(blend, frame, &round)).collect()
+        frames
+            .iter()
+            .map(|&frame| sample_at(blend, frame, &round, None))
+            .collect()
+    }
+
+    fn sample_targets(
+        &self,
+        blend: &ba_blend::Blend<'_>,
+        targets: &[u64],
+        frames: &[f32],
+    ) -> DomResult<Vec<DeformSample>> {
+        let round = Round::new(Need::Exposure);
+        frames
+            .iter()
+            .map(|&frame| sample_at(blend, frame, &round, Some(targets)))
+            .collect()
     }
 
     fn sync_metadata(&self, engine: &mut NativeEngine) -> DomResult<()> {
@@ -508,21 +524,40 @@ impl FrameEvaluator for ActorHost {
     }
 }
 
-fn sample_at(blend: &ba_blend::Blend<'_>, frame: f32, round: &Round) -> DomResult<DeformSample> {
+fn sample_at(
+    blend: &ba_blend::Blend<'_>,
+    frame: f32,
+    round: &Round,
+    only: Option<&[u64]>,
+) -> DomResult<DeformSample> {
     let mut out = DeformSample::new();
     for object in blend.ids("OB") {
         let Some(bytes) = frame_data::binding(object) else {
             continue;
         };
+        if let Some(only) = only
+            && !only.contains(&object.old())
+            && !only
+                .iter()
+                .any(|&t| blend.get(t).is_some_and(|v| v.ptr("parent") == object.old()))
+        {
+            continue;
+        }
         let entity = object.id_name();
         let named = |error: ShimError| fail(format!("actor '{entity}': {}", error.message));
         let binding = Binding::decode(bytes).map_err(named)?;
+        let targets = parts::resolve(blend, object.old(), &binding);
+        if let Some(only) = only
+            && !only.contains(&object.old())
+            && !targets.iter().flatten().any(|t| only.contains(t))
+        {
+            continue;
+        }
         let actor = describe(&binding.eval_id).map_err(named)?;
         let request = request(blend, object, &binding, &actor, frame).map_err(named)?;
         let held = resident(&binding, |_| true);
         let output = round.evaluate(&binding.eval_id, &request, &held).map_err(named)?;
         let output = bake::displace(&binding, output, frame).map_err(named)?;
-        let targets = parts::resolve(blend, object.old(), &binding);
         for (part, target) in binding.parts.iter().zip(targets) {
             let points = match part.kind {
                 PartKind::Mesh => output

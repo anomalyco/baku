@@ -109,12 +109,14 @@ fn emit_vertices_coupled(
         let q = v[k + step];
         if ((p < 0.0) == (q < 0.0)) { continue; }
         var x = vec3<f32>(vec3(k & 1u, (k >> 1u) & 1u, k >> 2u));
-        x[axis] = p / (p - q);
+        // Keep crossings strictly inside each cube edge so exact zero-crossings
+        // never collapse adjacent Surface Nets vertices onto a shared corner.
+        x[axis] = clamp(p / (p - q), 0.002, 0.998);
         sum += x;
         count += 1.0;
       }
     }
-    let f = sum / max(count, 1.0);
+    let f = clamp(sum / max(count, 1.0), vec3(0.002), vec3(0.998));
     let gx = mix(mix(v[1] - v[0], v[3] - v[2], f.y), mix(v[5] - v[4], v[7] - v[6], f.y), f.z);
     let gy = mix(mix(v[2] - v[0], v[3] - v[1], f.x), mix(v[6] - v[4], v[7] - v[5], f.x), f.z);
     let gz = mix(mix(v[4] - v[0], v[5] - v[1], f.x), mix(v[6] - v[2], v[7] - v[3], f.x), f.y);

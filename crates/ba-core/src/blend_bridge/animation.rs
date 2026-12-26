@@ -332,7 +332,7 @@ pub(super) fn viewport_stack(object: &mut Object) {
     }
 }
 
-fn sample_actions(
+pub(super) fn sample_actions(
     file: &Blend<'_>,
     objects: &mut [Object],
     frame: f32,

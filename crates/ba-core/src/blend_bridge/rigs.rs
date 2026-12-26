@@ -250,6 +250,91 @@ pub(super) fn evaluate_pose(
     sample
 }
 
+/// Pre-bound armature rigs with zero skinned meshes, used to sample bone poses
+/// across many frames for bone-parented or bone-constrained objects without
+/// skinning geometry or building a BSG1 snapshot.
+pub(super) struct BoneRigs {
+    players: Vec<(u64, AnimatedRig)>,
+}
+
+impl BoneRigs {
+    pub(super) fn prepare(
+        file: &Blend<'_>,
+        dir: &Path,
+        objects: &[Object],
+        needed: &std::collections::BTreeSet<u64>,
+    ) -> Self {
+        if needed.is_empty() {
+            return Self {
+                players: Vec::new(),
+            };
+        }
+        let by_old: HashMap<_, _> = objects.iter().map(|o| (o.old, o)).collect();
+        let mut names = HashMap::<String, usize>::new();
+        for v in file.ids("OB") {
+            *names.entry(v.id_name().to_owned()).or_insert(0) += 1;
+        }
+        let linked = file
+            .libraries()
+            .next()
+            .and_then(|_| resolve_file_libraries(file, dir));
+        let engine = Engine::cpu();
+        let mut players = Vec::with_capacity(needed.len());
+        for &id in needed {
+            let Some(&arm) = by_old.get(&id) else {
+                continue;
+            };
+            if arm.ty != ObjectType::Armature
+                || arm.name.is_empty()
+                || names.get(&arm.name) != Some(&1)
+            {
+                continue;
+            }
+            let rig = match &linked {
+                Some((graph, files)) => Rig::read_linked(graph, files, &arm.name, &[]),
+                None => Rig::read(file, &arm.name, &[]),
+            };
+            let Ok(rig) = rig else {
+                continue;
+            };
+            let Ok(player) = AnimatedRig::prepare(&engine, rig) else {
+                continue;
+            };
+            players.push((id, player));
+        }
+        Self { players }
+    }
+
+    pub(super) fn evaluate(&mut self, frame: f32) -> HashMap<u64, Pose> {
+        let mut poses = HashMap::with_capacity(self.players.len());
+        if !frame.is_finite() {
+            return poses;
+        }
+        for (id, player) in &mut self.players {
+            let Ok((pose, _)) = player.evaluate(frame) else {
+                continue;
+            };
+            let bones = player
+                .rig()
+                .pose()
+                .armature()
+                .bones
+                .iter()
+                .zip(pose.bones)
+                .map(|(b, m)| (b.name.clone(), (m, b.length)))
+                .collect();
+            poses.insert(
+                *id,
+                Pose {
+                    world: pose.world,
+                    bones,
+                },
+            );
+        }
+        poses
+    }
+}
+
 /// Work `skin_generated` spends binding the object: its base mesh and every
 /// shape key are read, as for the skins of `evaluate_pose`.
 pub(super) fn generated_skin_cost(file: &Blend<'_>, object: &Object) -> Result<usize> {

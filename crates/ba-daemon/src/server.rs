@@ -994,7 +994,7 @@ fn connection_loop(
         }
 
         if !job_options.background
-            && let Some(resp) = control_plane(&shared, &tx, &req, started)
+            && let Some(resp) = control_plane(&shared, &tx, &req, started, &writer)
         {
             let resp = shared.wake_reply(resp, req.cmd == "session.ping");
             if write_frame(&mut writer, &resp).is_err() {
@@ -1363,6 +1363,57 @@ fn job_control(req: &Request, started: Instant) -> Response {
     respond(req.id.clone(), result, started)
 }
 
+/// Return the Unix peer process ID connected to `stream`, when supported.
+fn peer_pid(stream: &Stream) -> Option<u32> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let mut cred = std::mem::MaybeUninit::<libc::ucred>::uninit();
+        let mut size = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        // SAFETY: the socket stays open and cred has the exact reported capacity.
+        let rc = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                cred.as_mut_ptr().cast(),
+                &mut size,
+            )
+        };
+        if rc == 0 && size as usize == std::mem::size_of::<libc::ucred>() {
+            // SAFETY: SO_PEERCRED returned a complete ucred.
+            let pid = unsafe { cred.assume_init() }.pid;
+            return u32::try_from(pid).ok().filter(|&p| p > 0);
+        }
+        None
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        let mut pid: libc::pid_t = 0;
+        let mut size = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+        // SAFETY: the socket stays open and pid has the exact reported capacity.
+        let rc = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_LOCAL,
+                libc::LOCAL_PEERPID,
+                (&raw mut pid).cast(),
+                &mut size,
+            )
+        };
+        if rc == 0 && size as usize == std::mem::size_of::<libc::pid_t>() {
+            return u32::try_from(pid).ok().filter(|&p| p > 0);
+        }
+        None
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = stream;
+        None
+    }
+}
+
 /// Answer a control-plane command without the actor, or `None` when it has to run
 /// on the actor (scene plane, `session.ping` with `init_gpu`, config not loaded yet).
 fn control_plane(
@@ -1370,6 +1421,7 @@ fn control_plane(
     tx: &Sender<ActorMsg>,
     req: &Request,
     started: Instant,
+    stream: &Stream,
 ) -> Option<Response> {
     if req.cmd == "session.status" {
         let view = shared.status_view()?;
@@ -1429,15 +1481,28 @@ fn control_plane(
         ("session.shutdown", _) => {
             // Queued jobs are cancelled when the actor exits; the running one is
             // asked to stop so the daemon does not wait for a long render.
+            let caller = match peer_pid(stream) {
+                Some(pid) => format!("pid={pid}"),
+                None => "pid=unknown".to_owned(),
+            };
             let committed = shared
                 .upgrade_committed
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             if *committed {
+                crate::actor::log(&format!(
+                    "session.shutdown from {caller} refused (upgrade committed, session={})",
+                    shared.session_id
+                ));
                 return Some(respond(req.id.clone(), Err(parking_error(shared)), started));
             }
             shared.stop_requested.store(true, Ordering::SeqCst);
+            crate::renderer::set_stop_requested(true);
             drop(committed);
+            crate::actor::log(&format!(
+                "session.shutdown requested by {caller} (session={})",
+                shared.session_id
+            ));
             shared.queue.cancel_running();
             cmd_jobs::stop_all();
             let _ = tx.send(ActorMsg::Wake);
@@ -2011,6 +2076,13 @@ mod tests {
 
     /// A supervisor must be able to stop a parking daemon: shutdown is a lifecycle call, not
     /// Blender work, so it is answered instead of waiting for (or being refused by) the park.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn peer_pid_reports_connected_unix_process() {
+        let (a, _b) = ba_protocol::transport::pair().unwrap();
+        assert_eq!(peer_pid(&a), Some(std::process::id()));
+    }
+
     #[test]
     fn session_shutdown_is_answered_during_a_park() {
         let shared = shared();

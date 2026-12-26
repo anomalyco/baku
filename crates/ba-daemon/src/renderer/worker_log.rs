@@ -59,6 +59,14 @@ pub(super) fn capture(
         }
     };
     let (tx, rx) = mpsc::sync_channel(QUEUE);
+    if file.is_some() {
+        let header = format!(
+            "=== {} renderer boot pid={pid} daemon_pid={} session={session} ===\n",
+            crate::actor::utc_timestamp(),
+            std::process::id(),
+        );
+        let _ = tx.try_send(header.into_bytes());
+    }
     let dropped = Arc::new(AtomicU64::new(0));
     let writer = {
         let (dir, session, dropped) = (dir.to_owned(), session.to_owned(), dropped.clone());
@@ -266,6 +274,49 @@ mod tests {
         );
         assert!(!blocked.join("s.renderer-8.log").exists());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn capture_writes_boot_separator_header() {
+        let dir = std::env::temp_dir().join(format!("ba-worker-hdr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("s.renderer-99.log");
+        assert_eq!(
+            capture(&b"hello\n"[..], &dir, "s", 99),
+            Destination::File(file.clone())
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let text = loop {
+            let text = std::fs::read_to_string(&file).unwrap_or_default();
+            if text.ends_with("hello\n") || std::time::Instant::now() >= deadline {
+                break text;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        let first = text.lines().next().unwrap_or_default();
+        assert!(first.starts_with("=== "), "{text}");
+        assert!(
+            first.contains(&format!(
+                "renderer boot pid=99 daemon_pid={} session=s ===",
+                std::process::id()
+            )),
+            "{text}"
+        );
+        assert!(text.ends_with("hello\n"), "{text}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn cancelled_error_distinguishes_session_shutdown() {
+        assert_eq!(
+            super::super::cancelled_error_for(false).message,
+            "GPU render cancelled"
+        );
+        assert_eq!(
+            super::super::cancelled_error_for(true).message,
+            "GPU render cancelled (session.shutdown)"
+        );
     }
 
     #[test]

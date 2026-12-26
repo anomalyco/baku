@@ -935,10 +935,10 @@ fn serve_in_runtime(
     }));
     let unclaimed_lease = unclaimed_lease_from_env();
     if let Some(lease) = unclaimed_lease {
-        eprintln!(
-            "[ba-daemon] unclaimed start: it exits after {} s unless its first operation claims it",
+        actor::log(&format!(
+            "unclaimed start: it exits after {} s unless its first operation claims it",
             lease.as_secs()
-        );
+        ));
     }
     let shared = Arc::new(Shared::new(
         session_id.clone(),

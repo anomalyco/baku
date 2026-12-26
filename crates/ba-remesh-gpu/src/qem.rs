@@ -750,12 +750,14 @@ pub fn decimate_best_effort(mesh: &Mesh, settings: Decimate) -> Result<Mesh> {
     simplify(mesh, settings, false)
 }
 fn simplify(mesh: &Mesh, settings: Decimate, exact: bool) -> Result<Mesh> {
-    mesh.validate()?;
+    let raw_tris = mesh.triangles.len();
+    let cleaned = mesh.repair_degenerates()?;
+    let mesh = cleaned.as_ref();
     let input_tris = mesh.triangles.len();
     let target = settings.target_tris;
     ensure!(target > 0, "target_tris must be at least 1");
-    if target == input_tris {
-        return Ok(mesh.clone());
+    if target == input_tris || (!exact && target > input_tris && target <= raw_tris) {
+        return Ok(cleaned.into_owned());
     }
     ensure!(
         target < input_tris,

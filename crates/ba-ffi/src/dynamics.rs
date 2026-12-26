@@ -46,7 +46,32 @@ fn evaluated_geometry(
         return ctx.engine.mesh_geometry(mesh_h).map_err(engine::shim_err);
     }
     ctx.engine.flush_deferred().map_err(engine::shim_err)?;
-    match ctx.engine.evaluated_polygon_mesh(obj) {
+    mesh_or_raw(ctx, mesh_h, ctx.engine.evaluated_polygon_mesh(obj))
+}
+
+fn evaluated_geometry_at(
+    ctx: &engine::EngineCtx<'_>,
+    obj: Handle,
+    mesh_h: Handle,
+    frame: f32,
+) -> Result<ba_core::dom::mesh::MeshGeometry> {
+    let has_modifiers = !ctx
+        .engine
+        .modifiers(obj)
+        .map_err(engine::shim_err)?
+        .is_empty();
+    if !has_modifiers {
+        return ctx.engine.mesh_geometry(mesh_h).map_err(engine::shim_err);
+    }
+    mesh_or_raw(ctx, mesh_h, ctx.engine.evaluated_polygon_mesh_at(obj, frame))
+}
+
+fn mesh_or_raw(
+    ctx: &engine::EngineCtx<'_>,
+    mesh_h: Handle,
+    evaluated: std::result::Result<Option<ba_blend::mesh::Mesh>, ba_core::dom::ShimError>,
+) -> Result<ba_core::dom::mesh::MeshGeometry> {
+    match evaluated {
         Ok(Some(mesh)) => Ok(ba_core::dom::mesh::MeshGeometry {
             positions: mesh.positions,
             edges: mesh.edges,
@@ -882,11 +907,7 @@ fn rigid_in_engine(ctx: &mut engine::EngineCtx<'_>, c: &BaRigid, specs: &[BaBody
         baked.push(earlier);
         objects.push(object);
     }
-    let checkpoint = ctx.engine.checkpoint();
-    let sampled = sample_bodies(ctx, c, specs, &objects, &moving);
-    let restored = ctx.engine.restore(&checkpoint).map_err(shim);
-    let bodies = sampled?;
-    restored?;
+    let bodies = sample_bodies(ctx, c, specs, &objects, &moving)?;
     let frames = solve_rigid(c, &bodies)?;
     for (i, &object) in objects.iter().enumerate() {
         if specs[i].mass == 0. {
@@ -930,7 +951,9 @@ fn rigid_in_engine(ctx: &mut engine::EngineCtx<'_>, c: &BaRigid, specs: &[BaBody
 }
 
 /// The bodies as they stand at frame 0, with the path of those that move by
-/// themselves. The caller restores the document.
+/// themselves. Evaluates transforms (including parent chains, constraints, and
+/// referenced armature poses) directly in memory without flushing or building a
+/// BSG1 snapshot.
 fn sample_bodies(
     ctx: &mut engine::EngineCtx<'_>,
     c: &BaRigid,
@@ -939,38 +962,68 @@ fn sample_bodies(
     moving: &[bool],
 ) -> Result<Vec<rigid::Body>> {
     let shim = engine::shim_err;
-    let mut bodies: Vec<rigid::Body> = vec![];
     let last = if moving.contains(&true) { c.frames } else { 1 };
-    for frame in 0..last {
-        let at = i32::try_from(frame).map_err(|_| invalid("too many rigid frames"))?;
-        ctx.engine.frame_set(at).map_err(shim)?;
-        ctx.engine.flush_deferred_eval().map_err(shim)?;
-        ctx.engine.flush_deferred().map_err(shim)?;
-        let snapshot = ctx.engine.snapshot();
-        for (i, &object) in objects.iter().enumerate() {
-            if frame > 0 && !moving[i] {
-                continue;
-            }
+    if last == 0 {
+        return Ok(vec![]);
+    }
+    let _ = i32::try_from(last - 1).map_err(|_| invalid("too many rigid frames"))?;
+
+    let mut per_body: Vec<Option<Vec<glam::Mat4>>> = vec![None; objects.len()];
+    let mut moving_idx = Vec::new();
+    let mut static_idx = Vec::new();
+    for (i, &is_moving) in moving.iter().enumerate() {
+        if last > 1 && is_moving {
+            moving_idx.push(i);
+        } else {
+            static_idx.push(i);
+        }
+    }
+    let mut fill = |indices: &[usize], frames: &[f32]| -> Result<()> {
+        if indices.is_empty() {
+            return Ok(());
+        }
+        let targets: Vec<_> = indices.iter().map(|&i| objects[i]).collect();
+        let sampled = ctx.engine.sample_world_matrices(&targets, frames).map_err(shim)?;
+        for (&i, poses) in indices.iter().zip(sampled) {
+            let poses = poses.ok_or_else(|| {
+                let name = ctx.object_name_str(objects[i]);
+                invalid(&format!("rigid body '{name}' is not in the scene"))
+            })?;
+            per_body[i] = Some(poses);
+        }
+        Ok(())
+    };
+    fill(&static_idx, &[0.0])?;
+    if !moving_idx.is_empty() {
+        let frames: Vec<f32> = (0..last).map(|f| f as f32).collect();
+        fill(&moving_idx, &frames)?;
+    }
+
+    let mut bodies: Vec<rigid::Body> = Vec::with_capacity(objects.len());
+    for (i, &object) in objects.iter().enumerate() {
+        let poses = per_body[i].as_deref().ok_or_else(|| {
             let name = ctx.object_name_str(object);
-            let entity = ctx
-                .engine
-                .object_entity_id(&name)
-                .and_then(|id| snapshot.entity(id))
-                .ok_or_else(|| invalid(&format!("rigid body '{name}' is not in the scene")))?;
-            let matrix = garment::affine(entity.transform);
-            let (scale, rotation, position) = matrix.to_scale_rotation_translation();
-            let pose = rigid::Pose { position, rotation };
-            if frame == 0 {
-                bodies.push(rigid_body(&specs[i], pose, scale, || {
-                    let (_, mesh) = ctx.resolve_mesh_object(specs[i].id)?;
-                    let geometry = evaluated_geometry(ctx, object, mesh)?;
-                    Ok(model::unpack(&engine::mesh_ops::dom_to_writer_geo(&geometry)))
-                })?);
-            }
-            if moving[i] {
-                bodies[i].keyframes.push(pose);
+            invalid(&format!("rigid body '{name}' is not in the scene"))
+        })?;
+        let first = *poses.first().ok_or_else(|| {
+            let name = ctx.object_name_str(object);
+            invalid(&format!("rigid body '{name}' is not in the scene"))
+        })?;
+        let (scale, rotation, position) = first.to_scale_rotation_translation();
+        let start = rigid::Pose { position, rotation };
+        let mut body = rigid_body(&specs[i], start, scale, || {
+            let (_, mesh) = ctx.resolve_mesh_object(specs[i].id)?;
+            let geometry = evaluated_geometry_at(ctx, object, mesh, 0.0)?;
+            Ok(model::unpack(&engine::mesh_ops::dom_to_writer_geo(&geometry)))
+        })?;
+        if moving[i] {
+            body.keyframes.reserve(poses.len());
+            for matrix in poses {
+                let (_, rotation, position) = matrix.to_scale_rotation_translation();
+                body.keyframes.push(rigid::Pose { position, rotation });
             }
         }
+        bodies.push(body);
     }
     Ok(bodies)
 }
@@ -2477,4 +2530,102 @@ pub unsafe extern "C" fn ba_scene_fur_children(
         unsafe { out_ptr.write(new_id) };
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sample_bodies_keyframed_and_constrained_zero_bsg1_and_zero_actor_eval() {
+        let mut eng = ba_core::dom::NativeEngine::init_default(false).unwrap();
+        let tri = ba_core::dom::mesh::MeshGeometry {
+            positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            edges: vec![[0, 1], [1, 2], [2, 0]],
+            face_offsets: vec![0, 3],
+            corner_verts: vec![0, 1, 2],
+            uvs: vec![],
+            material_indices: vec![0],
+            sharp_face: vec![true],
+            sharp_edge: vec![false, false, false],
+        };
+        let ((), _) = crate::engine::with_engine_scene(&mut eng, |scene| {
+            crate::engine::with_engine(scene, |ctx| {
+                let id = ctx.make_mesh_object("Pusher", &tri, false)?;
+                let fol_id = ctx.make_mesh_object("Follower", &tri, false)?;
+                let obj = ctx.resolve_object(id)?;
+                let fol = ctx.resolve_object(fol_id)?;
+                ctx.engine
+                    .keyframes_insert_batch(
+                        obj,
+                        &[(
+                            "location".to_owned(),
+                            vec![(0.0, vec![0.0, 0.0, 0.0]), (119.0, vec![8.0, 0.0, 0.0])],
+                        )],
+                    )
+                    .map_err(engine::shim_err)?;
+                let con = ctx
+                    .engine
+                    .create_constraint(fol, "COPY_LOCATION", "Follow")
+                    .map_err(engine::shim_err)?;
+                ctx.engine
+                    .set_ptr(con, "target", Some(obj))
+                    .map_err(engine::shim_err)?;
+                ctx.engine.frame_set(2).map_err(engine::shim_err)?;
+                let sentinel = ctx
+                    .engine
+                    .create_object("ActorSentinel", None)
+                    .map_err(engine::shim_err)?;
+                ctx.engine
+                    .idprop_set_bytes(
+                        sentinel,
+                        ba_core::dom::frame_data::BINDING_KEY,
+                        b"invalid-actor-binding",
+                    )
+                    .map_err(engine::shim_err)?;
+                let cfg = BaRigid {
+                    frames: 120,
+                    fps: 24.0,
+                    gravity: [0.0, 0.0, -9.81],
+                    substeps: 1,
+                    iterations: 1,
+                    budget_bytes: 0,
+                };
+                let mk = |body_id: u32| BaBody {
+                    scene,
+                    id: body_id,
+                    shape: 0,
+                    half: [0.5, 0.5, 0.5],
+                    mass: 0.0,
+                    velocity: [0.0; 3],
+                    angular_velocity: [0.0; 3],
+                    friction: 0.5,
+                    restitution: 0.0,
+                    linear_damping: 0.0,
+                    angular_damping: 0.0,
+                };
+                let lower_before = ba_core::dom::eval::bsg_lower_calls();
+                let bodies = sample_bodies(
+                    ctx,
+                    &cfg,
+                    &[mk(id), mk(fol_id)],
+                    &[obj, fol],
+                    &[true, true],
+                )
+                .expect(
+                    "keyframed and constrained rigid bodies must not evaluate unrelated actors",
+                );
+                assert_eq!(ba_core::dom::eval::bsg_lower_calls(), lower_before);
+                assert_eq!(ctx.engine.frame(), 2);
+                assert_eq!(bodies.len(), 2);
+                assert_eq!(bodies[0].keyframes.len(), 120);
+                assert_eq!(bodies[1].keyframes.len(), 120);
+                assert!((bodies[0].keyframes[0].position.x - 0.0).abs() < 1e-4);
+                assert!((bodies[0].keyframes[119].position.x - 8.0).abs() < 1e-4);
+                assert!((bodies[1].keyframes[119].position.x - 8.0).abs() < 1e-4);
+                Ok(())
+            })
+            .unwrap();
+        });
+    }
 }
