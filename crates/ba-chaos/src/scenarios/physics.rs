@@ -77,6 +77,26 @@ fn worker_leased_frames(status: &Value, lane_id: &str) -> Vec<u32> {
     Vec::new()
 }
 
+fn status_has_cloud_lease(status: &Value) -> bool {
+    status
+        .get("workers")
+        .and_then(Value::as_array)
+        .is_some_and(|ws| {
+            ws.iter().any(|w| {
+                w.get("role").and_then(Value::as_str) == Some("cloud")
+                    && w.get("leased")
+                        .and_then(Value::as_array)
+                        .is_some_and(|arr| !arr.is_empty())
+            })
+        })
+}
+
+fn watch_has_cloud_lease(snap: &ba_ui_rpc::binary::farm::Snapshot) -> bool {
+    snap.nodes
+        .iter()
+        .any(|n| n.role == "cloud" && !n.leased_frames.is_empty())
+}
+
 fn stale_status_leases(snap: &Value) -> Vec<(String, usize)> {
     let Some(ws) = snap.get("workers").and_then(Value::as_array) else {
         return Vec::new();
@@ -233,6 +253,7 @@ pub fn run(h: &Harness, base: &Workload, tag: &str, cloud_flags: &[&str]) -> Res
         loop {
             h.check()?;
             if let Ok(snap) = h.status() {
+                saw_cloud_lease |= status_has_cloud_lease(&snap);
                 let leased = worker_leased_frames(&snap, &lane.id);
                 if !leased.is_empty() {
                     killed_leased_frames = leased;
@@ -247,16 +268,16 @@ pub fn run(h: &Harness, base: &Workload, tag: &str, cloud_flags: &[&str]) -> Res
             }
             h.pause(Duration::from_millis(50))?;
         }
-    } else if !cloud_flags.is_empty()
+    }
+    if !saw_cloud_lease
+        && !cloud_flags.is_empty()
+        && !render.finished()?
         && let Ok(mut stream) = watch::subscribe_poll(h)
     {
         while !render.finished()? {
             h.check()?;
             if let Some(Ok(Some(snap))) = stream.next()
-                && snap
-                    .nodes
-                    .iter()
-                    .any(|n| n.role == "cloud" && !n.leased_frames.is_empty())
+                && watch_has_cloud_lease(&snap)
             {
                 saw_cloud_lease = true;
                 break;
@@ -408,5 +429,33 @@ mod tests {
             ..Snapshot::default()
         };
         assert_eq!(stale_watch_leases(&snap), vec![("b".repeat(64), 1)]);
+        assert!(!watch_has_cloud_lease(&snap));
+        let mut cloud_node = make_node("c".repeat(64), vec![3]);
+        cloud_node.role = "cloud".into();
+        let mixed_snap = Snapshot {
+            nodes: vec![make_node("a".repeat(64), vec![1]), cloud_node],
+            ..Snapshot::default()
+        };
+        assert!(watch_has_cloud_lease(&mixed_snap));
+    }
+
+    #[test]
+    fn status_cloud_lease_detects_cloud_alongside_lan_workers() {
+        let lan_only = json!({
+            "workers": [
+                {"id": "home", "role": "home", "leased": [1]},
+                {"id": "lan-1", "role": "lan", "leased": [2]},
+                {"id": "cloud-1", "role": "cloud", "leased": []},
+            ]
+        });
+        assert!(!status_has_cloud_lease(&lan_only));
+
+        let mixed = json!({
+            "workers": [
+                {"id": "lan-1", "role": "lan", "leased": [2]},
+                {"id": "cloud-1", "role": "cloud", "leased": [5]},
+            ]
+        });
+        assert!(status_has_cloud_lease(&mixed));
     }
 }

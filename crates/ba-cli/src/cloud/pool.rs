@@ -23,9 +23,12 @@ use std::{
 };
 
 const BOOT_S: u64 = 300;
-const CAPACITY_RETRY_BACKOFF: [Duration; 2] = [
+const CAPACITY_RETRY_BACKOFF: [Duration; 5] = [
     Duration::from_millis(500),
+    Duration::from_millis(1000),
     Duration::from_millis(1500),
+    Duration::from_millis(2000),
+    Duration::from_millis(2000),
 ];
 
 fn format_refusal(code: u16, detail: Option<&str>) -> String {
@@ -37,16 +40,20 @@ fn format_refusal(code: u16, detail: Option<&str>) -> String {
     }
 }
 
-/// Build up to 3 placement attempts (1 initial + up to 2 retries) for transient
-/// HTTP 400 capacity/placement refusals. When `allow_region_fallback` is true
-/// (i.e. no datacenter-pinned network volume), try any remaining fallback
-/// datacenters in the region preference and/or drop the first datacenter before
-/// retrying the initial placement with short backoff.
+/// Build placement attempts (at least 3: 1 initial + 2 retries, up to 6 when
+/// advancing across a multi-datacenter preference) for transient HTTP
+/// 400/429/503 capacity/placement refusals. When `allow_region_fallback` is
+/// true (i.e. no datacenter-pinned network volume), try any remaining fallback
+/// datacenters and advance past each leading datacenter in `initial` so a
+/// depleted or unhealthy host/DC is not immediately re-selected. Single-DC,
+/// unset-region, and volume-pinned presets retry `initial` with short backoff
+/// so the provider can pick another machine.
 fn capacity_retry_plans(
     initial: &[String],
     fallback: &[String],
     allow_region_fallback: bool,
 ) -> Vec<Vec<String>> {
+    const MIN_ATTEMPTS: usize = 3;
     const MAX_ATTEMPTS: usize = 1 + CAPACITY_RETRY_BACKOFF.len();
     let mut plans = vec![initial.to_vec()];
     if allow_region_fallback {
@@ -58,14 +65,14 @@ fn capacity_retry_plans(
         if !extra.is_empty() {
             plans.push(extra);
         }
-        if initial.len() > 1 {
-            let tail = initial[1..].to_vec();
+        for start in 1..initial.len() {
+            let tail = initial[start..].to_vec();
             if !plans.contains(&tail) {
                 plans.push(tail);
             }
         }
     }
-    while plans.len() < MAX_ATTEMPTS {
+    while plans.len() < MIN_ATTEMPTS {
         plans.push(initial.to_vec());
     }
     plans.truncate(MAX_ATTEMPTS);
@@ -73,8 +80,8 @@ fn capacity_retry_plans(
 }
 
 /// Execute a single reserved `create`, retrying ONLY on definitive, transient
-/// HTTP 400 capacity/placement refusals (never on unconfirmed `Err`, timeouts,
-/// or non-capacity refusals).
+/// HTTP 400/429/503 capacity/placement refusals (never on unconfirmed `Err`,
+/// timeouts, or non-capacity refusals).
 fn create_with_capacity_retry(
     plans: &[Vec<String>],
     backoff: &[Duration],
@@ -88,7 +95,7 @@ fn create_with_capacity_retry(
             Creation::Refused { code, detail }
                 if idx + 1 < total && is_transient_capacity_refusal(code, detail.as_deref()) =>
             {
-                if let Some(&delay) = backoff.get(idx)
+                if let Some(&delay) = backoff.get(idx).or_else(|| backoff.last())
                     && !delay.is_zero()
                 {
                     sleep(delay);
@@ -1052,5 +1059,126 @@ mod tests {
             "provider refused create (HTTP 400): no available machines"
         );
         assert_eq!(format_refusal(400, None), "provider refused create (HTTP 400)");
+    }
+
+    #[test]
+    fn capacity_retry_advances_across_multi_dc_and_retries_runpod_host_refusals() {
+        let (_, dcs) =
+            expand_region_preference("EU-RO-1,EUR-IS-1,EUR-IS-2,US-IL-1,US-NC-1").unwrap();
+        let plans = capacity_retry_plans(&dcs, &dcs, true);
+        assert_eq!(
+            plans,
+            vec![
+                dcs[0..].to_vec(),
+                dcs[1..].to_vec(),
+                dcs[2..].to_vec(),
+                dcs[3..].to_vec(),
+                dcs[4..].to_vec(),
+            ]
+        );
+
+        let refusals = [
+            (
+                400,
+                "This machine does not have the resources to deploy your pod. Please try a different machine",
+            ),
+            (
+                400,
+                "There are no longer any instances available with the requested specifications",
+            ),
+            (429, "no available machines right now"),
+            (503, "out of stock in US-IL-1"),
+        ];
+        let mut seen = Vec::new();
+        let mut delays = Vec::new();
+        let res = create_with_capacity_retry(
+            &plans,
+            &[Duration::from_millis(1), Duration::from_millis(2)],
+            |attempt_dcs| {
+                let idx = seen.len();
+                seen.push(attempt_dcs.to_vec());
+                if let Some(&(code, msg)) = refusals.get(idx) {
+                    Ok(Creation::Refused {
+                        code,
+                        detail: Some(msg.into()),
+                    })
+                } else {
+                    Ok(Creation::Accepted {
+                        id: "pod-us-nc".into(),
+                        observed_live: true,
+                    })
+                }
+            },
+            |d| delays.push(d),
+        )
+        .unwrap();
+        assert!(matches!(res, Creation::Accepted { ref id, .. } if id == "pod-us-nc"));
+        assert_eq!(seen.len(), 5);
+        assert_eq!(seen[4], vec!["US-NC-1".to_owned()]);
+        assert_eq!(
+            delays,
+            vec![
+                Duration::from_millis(1),
+                Duration::from_millis(2),
+                Duration::from_millis(2),
+                Duration::from_millis(2),
+            ]
+        );
+
+        // Single-DC retries the same datacenter so the provider can pick another host.
+        let single = vec!["EU-RO-1".to_owned()];
+        let single_plans = capacity_retry_plans(&single, &single, true);
+        assert_eq!(single_plans, vec![single.clone(), single.clone(), single]);
+        let mut single_calls = 0usize;
+        let single_res = create_with_capacity_retry(
+            &single_plans,
+            &[Duration::from_millis(1)],
+            |_| {
+                single_calls += 1;
+                if single_calls == 1 {
+                    Ok(Creation::Refused {
+                        code: 400,
+                        detail: Some(
+                            "This machine does not have the resources to deploy your pod. Please try a different machine".into(),
+                        ),
+                    })
+                } else {
+                    Ok(Creation::Accepted {
+                        id: "pod-eu-2".into(),
+                        observed_live: true,
+                    })
+                }
+            },
+            |_| {},
+        )
+        .unwrap();
+        assert!(matches!(single_res, Creation::Accepted { ref id, .. } if id == "pod-eu-2"));
+        assert_eq!(single_calls, 2);
+
+        // Genuine config / auth errors must fail fast without retrying.
+        for (code, msg) in [
+            (400, "invalid image digest"),
+            (400, "invalid gpuTypeId: BAD_GPU"),
+            (401, "unauthorized"),
+            (403, "forbidden"),
+            (422, "unknown gpu type"),
+        ] {
+            let mut calls = 0usize;
+            let out = create_with_capacity_retry(
+                &plans,
+                &[Duration::from_millis(1)],
+                |_| {
+                    calls += 1;
+                    Ok(Creation::Refused {
+                        code,
+                        detail: Some(msg.into()),
+                    })
+                },
+                |_| panic!("must not retry ({code}, {msg})"),
+            )
+            .unwrap();
+            assert_eq!(calls, 1, "expected fail-fast for ({code}, {msg})");
+            assert!(matches!(out, Creation::Refused { code: c, .. } if c == code));
+        }
     }
 }

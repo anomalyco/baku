@@ -346,6 +346,16 @@ fn decode(response: Response<Body>) -> Result<(u16, Value)> {
         // valid strict JSON object; callers must redact credentials before
         // surfacing any text.
         400 | 403 | 404 | 409 | 422 => return Ok((status, decode_error_fields(response))),
+        // Only surface 429/503 when a strict-JSON body carries allowlisted
+        // diagnostic fields (so callers can recognize explicit transient
+        // capacity refusals); unstructured/empty 429/503 stays an error.
+        429 | 503 => {
+            let fields = decode_error_fields(response);
+            if !fields.is_null() {
+                return Ok((status, fields));
+            }
+            bail!("provider rejected the request");
+        }
         200..=299 => {}
         _ => bail!("provider rejected the request"),
     }
@@ -907,7 +917,24 @@ mod tests {
                 serde_json::json!({"detail": "EU-RO-1", "error": "no available machines"})
             )
         );
-        for status in [200, 301, 307, 401, 408, 429, 500] {
+        for status in [429, 503] {
+            assert_eq!(
+                decode(response(
+                    status,
+                    r#"{"env":{"BAKU_JOIN_TOKEN":"bkt1_secret"},"message":"out of stock"}"#
+                ))
+                .unwrap(),
+                (status, serde_json::json!({"message": "out of stock"}))
+            );
+            assert!(
+                decode(response(
+                    status,
+                    r#"{"env":{"BAKU_JOIN_TOKEN":"bkt1_secret"}}"#
+                ))
+                .is_err()
+            );
+        }
+        for status in [200, 301, 307, 401, 408, 429, 500, 503] {
             let err = decode(response(status, "private-marker")).unwrap_err();
             assert!(!format!("{err:?}").contains("private-marker"));
         }

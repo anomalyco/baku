@@ -511,11 +511,47 @@ impl Observed {
     }
 }
 
+/// End-to-end SLA for a cloud orchestrator (e.g. RunPod `podTerminate`) to
+/// actually stop a terminated pod and for the broker to observe the drop.
+const CLOUD_TERMINATE_DROP_SLA_S: f64 = 90.0;
+/// Maximum broker reaction latency to drop `active_pods` and `hourly_micro`
+/// once the terminated node is observed disconnected/expired/dead in a
+/// `FarmWatch` snapshot.
+const BROKER_DROP_REACTION_SLA_S: f64 = 2.0;
+
+fn node_is_gone_or_dead(state: &str, health_status: &str) -> bool {
+    matches!(
+        state,
+        "offline" | "disconnected" | "terminated" | "dead" | "expired"
+    ) || matches!(health_status, "terminated" | "unhealthy" | "dead")
+}
+
+fn evaluate_drop_latency(
+    delete_num: usize,
+    drop_s: f64,
+    broker_reaction_s: f64,
+    p2p_bytes: u64,
+) -> Option<String> {
+    if drop_s >= CLOUD_TERMINATE_DROP_SLA_S {
+        return Some(format!(
+            "targeted delete {delete_num} took {drop_s:.3}s after terminate confirmation to drop pod and rate (SLA < {CLOUD_TERMINATE_DROP_SLA_S:.1}s, broker_reaction_s={broker_reaction_s:.3}s, p2p_bytes={p2p_bytes})"
+        ));
+    }
+    if broker_reaction_s >= BROKER_DROP_REACTION_SLA_S {
+        return Some(format!(
+            "targeted delete {delete_num} broker took {broker_reaction_s:.3}s after node disconnect/expiry to drop pod and rate (SLA < {BROKER_DROP_REACTION_SLA_S:.1}s, drop_s={drop_s:.3}s, p2p_bytes={p2p_bytes})"
+        ));
+    }
+    None
+}
+
 struct PendingDrop {
     node_id: String,
     active_pods_before: u32,
     hourly_micro_before: u64,
     started: Instant,
+    confirmed_at: Instant,
+    disconnected_at: Option<Instant>,
     delete_index: usize,
 }
 
@@ -1325,7 +1361,10 @@ pub fn loss(h: &Harness, w: &Workload, p: &Provider, cloud: &mut Cloud<'_>) -> R
         let Some(snapshot) = item? else {
             if render.finished()? {
                 let start = exited.get_or_insert_with(Instant::now);
-                if start.elapsed() >= Duration::from_secs(3) {
+                let pending_done = pending.as_ref().is_none_or(|pd| {
+                    pd.confirmed_at.elapsed().as_secs_f64() >= CLOUD_TERMINATE_DROP_SLA_S
+                });
+                if start.elapsed() >= Duration::from_secs(3) && pending_done {
                     break;
                 }
             } else {
@@ -1334,28 +1373,47 @@ pub fn loss(h: &Harness, w: &Workload, p: &Provider, cloud: &mut Cloud<'_>) -> R
             continue;
         };
         obs.update(&snapshot, w, &p.name);
-        if let Some(pd) = pending.take() {
+        if let Some(mut pd) = pending.take() {
+            let now = Instant::now();
             let pod_drop = snapshot.active_pods < pd.active_pods_before;
             let rate_drop = snapshot.hourly_micro < pd.hourly_micro_before;
-            let node_inactive = !snapshot
-                .nodes
-                .iter()
-                .any(|n| n.id == pd.node_id && n.state == "rendering");
+            let node = snapshot.nodes.iter().find(|n| n.id == pd.node_id);
+            let node_inactive = !node.is_some_and(|n| n.state == "rendering");
+            let node_gone_or_dead =
+                node.is_none_or(|n| node_is_gone_or_dead(&n.state, &n.health_status));
+            if node_gone_or_dead && pd.disconnected_at.is_none() {
+                pd.disconnected_at = Some(now);
+            }
             if pod_drop && rate_drop && node_inactive {
-                let drop_s = pd.started.elapsed().as_secs_f64();
+                let drop_s = now.duration_since(pd.confirmed_at).as_secs_f64();
+                let total_drop_s = now.duration_since(pd.started).as_secs_f64();
+                let broker_reaction_s = pd
+                    .disconnected_at
+                    .map_or(0.0, |t| now.duration_since(t).as_secs_f64());
+                let observed_p2p = obs
+                    .max_job_peer_bytes
+                    .max(obs.max_job_p2p_saved_bytes)
+                    .max(obs.max_link_p2p_bytes);
                 deletes[pd.delete_index]["drop_observed"] = json!(true);
                 deletes[pd.delete_index]["drop_s"] = json!(drop_s);
+                deletes[pd.delete_index]["total_drop_s"] = json!(total_drop_s);
+                deletes[pd.delete_index]["broker_reaction_s"] = json!(broker_reaction_s);
                 deletes[pd.delete_index]["pod_drop"] = json!(pod_drop);
                 deletes[pd.delete_index]["rate_drop"] = json!(rate_drop);
                 deletes[pd.delete_index]["after_active_pods"] = json!(snapshot.active_pods);
                 deletes[pd.delete_index]["after_hourly_micro"] = json!(snapshot.hourly_micro);
                 deletes[pd.delete_index]["within_2s"] = json!(drop_s < 2.0);
-                if drop_s >= 2.0 {
-                    failures.push(format!(
-                        "targeted delete {} took {:.3}s to drop pod and rate",
-                        pd.delete_index + 1,
-                        drop_s
-                    ));
+                deletes[pd.delete_index]["within_sla"] =
+                    json!(drop_s < CLOUD_TERMINATE_DROP_SLA_S);
+                deletes[pd.delete_index]["broker_within_2s"] =
+                    json!(broker_reaction_s < BROKER_DROP_REACTION_SLA_S);
+                if let Some(msg) = evaluate_drop_latency(
+                    pd.delete_index + 1,
+                    drop_s,
+                    broker_reaction_s,
+                    observed_p2p,
+                ) {
+                    failures.push(msg);
                 }
                 next_delete_at = Instant::now() + Duration::from_secs(1);
             } else {
@@ -1365,7 +1423,10 @@ pub fn loss(h: &Harness, w: &Workload, p: &Provider, cloud: &mut Cloud<'_>) -> R
         let finished = render.finished()?;
         if finished {
             let start = exited.get_or_insert_with(Instant::now);
-            if start.elapsed() >= Duration::from_secs(3) {
+            let pending_done = pending.as_ref().is_none_or(|pd| {
+                pd.confirmed_at.elapsed().as_secs_f64() >= CLOUD_TERMINATE_DROP_SLA_S
+            });
+            if start.elapsed() >= Duration::from_secs(3) && pending_done {
                 break;
             }
         } else {
@@ -1447,7 +1508,8 @@ pub fn loss(h: &Harness, w: &Workload, p: &Provider, cloud: &mut Cloud<'_>) -> R
             let started = Instant::now();
             match terminate_pod(h, p, &mapped.id, &mapped.tag) {
                 Ok(_) => {
-                    let response_s = started.elapsed().as_secs_f64();
+                    let confirmed_at = Instant::now();
+                    let response_s = confirmed_at.duration_since(started).as_secs_f64();
                     tried_nodes.insert(target.node_id.clone());
                     deleted_pods.insert(mapped.id.clone());
                     let index = deletes.len();
@@ -1463,15 +1525,21 @@ pub fn loss(h: &Harness, w: &Workload, p: &Provider, cloud: &mut Cloud<'_>) -> R
                         "delete_response_s": response_s,
                         "drop_observed": false,
                         "drop_s": null,
+                        "total_drop_s": null,
+                        "broker_reaction_s": null,
                         "pod_drop": false,
                         "rate_drop": false,
                         "within_2s": false,
+                        "within_sla": false,
+                        "broker_within_2s": false,
                     }));
                     pending = Some(PendingDrop {
                         node_id: target.node_id,
                         active_pods_before,
                         hourly_micro_before,
                         started,
+                        confirmed_at,
+                        disconnected_at: None,
                         delete_index: index,
                     });
                 }
@@ -1589,9 +1657,18 @@ pub fn loss(h: &Harness, w: &Workload, p: &Provider, cloud: &mut Cloud<'_>) -> R
             None => failures.push("no peer-to-peer bytes were observed".to_owned()),
         }
     }
+    let drop_summary: Vec<String> = deletes
+        .iter()
+        .enumerate()
+        .map(|(i, d)| match d.get("drop_s").and_then(Value::as_f64) {
+            Some(s) => format!("d{}={s:.3}s", i + 1),
+            None => format!("d{}=unobserved", i + 1),
+        })
+        .collect();
     ensure!(
         failures.is_empty(),
-        "F4 loss failed: {}",
+        "F4 loss failed (p2p_bytes={p2p_bytes}, drops=[{}]): {}",
+        drop_summary.join(", "),
         failures.join("; ")
     );
     Ok(json!({
@@ -1650,5 +1727,31 @@ mod tests {
         assert!(!should_defer_first_delete(0, true, 32_768, 2, 24));
         assert!(!should_defer_first_delete(1, true, 0, 2, 24));
         assert!(!should_defer_first_delete(0, true, 0, 12, 24));
+    }
+
+    #[test]
+    fn f4_drop_latency_separates_orchestrator_sla_from_broker_reaction() {
+        // RunPod async podTerminate taking ~29s with immediate broker drop passes.
+        assert_eq!(evaluate_drop_latency(1, 29.268, 0.0, 16_000_000), None);
+        assert_eq!(evaluate_drop_latency(2, 12.5, 0.4, 16_000_000), None);
+
+        // Exceeding cloud orchestrator SLA fails and includes telemetry.
+        let slow_cloud = evaluate_drop_latency(1, 95.25, 0.1, 42_000).unwrap();
+        assert!(slow_cloud.contains("95.250s"));
+        assert!(slow_cloud.contains("p2p_bytes=42000"));
+
+        // Slow broker reaction after node disconnect/expiry fails and includes telemetry.
+        let slow_broker = evaluate_drop_latency(1, 10.0, 2.5, 12_345).unwrap();
+        assert!(slow_broker.contains("2.500s"));
+        assert!(slow_broker.contains("drop_s=10.000s"));
+        assert!(slow_broker.contains("p2p_bytes=12345"));
+
+        // Node disconnect/expiry classification keeps live & reconnecting nodes alive.
+        assert!(!node_is_gone_or_dead("rendering", "healthy"));
+        assert!(!node_is_gone_or_dead("idle", "healthy"));
+        assert!(!node_is_gone_or_dead("reconnecting", "unknown"));
+        assert!(node_is_gone_or_dead("reconnecting", "terminated"));
+        assert!(node_is_gone_or_dead("offline", "healthy"));
+        assert!(node_is_gone_or_dead("disconnected", "unknown"));
     }
 }
