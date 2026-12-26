@@ -130,7 +130,59 @@ fn unpack(packed: &[PackedVertex], indices: &[u8], with_stain: bool) -> SnowMesh
             }
         }
     });
+    flip_degenerate_quad_diagonals(&mesh.positions, &mut mesh.indices);
     mesh
+}
+
+/// `emit_triangles` writes every Surface Nets quad as `[q0, q1, q2, q0, q2, q3]`
+/// with its 4 vertices clamped strictly inside the 4 disjoint open cubes around
+/// the crossed grid edge. No line can cross all 4 open quadrants in the plane
+/// perpendicular to that edge, so if the `(q0, q2)` diagonal produces a
+/// collinear zero-area triangle, flipping to `(q1, q3)` yields two strictly
+/// positive-area triangles while preserving the exact watertight quad topology.
+fn flip_degenerate_quad_diagonals(positions: &[[f32; 3]], indices: &mut [u32]) {
+    for quad in indices.as_chunks_mut::<6>().0 {
+        let [q0, q1, q2, r0, r2, q3] = *quad;
+        if r0 != q0 || r2 != q2 {
+            continue;
+        }
+        let min_ac = tri_area_sq(positions, q0, q1, q2).min(tri_area_sq(positions, q0, q2, q3));
+        if min_ac > 0.0 {
+            continue;
+        }
+        let min_bd = tri_area_sq(positions, q1, q2, q3).min(tri_area_sq(positions, q1, q3, q0));
+        if min_bd > 0.0 {
+            quad.copy_from_slice(&[q1, q2, q3, q1, q3, q0]);
+        }
+    }
+}
+
+fn tri_area_sq(positions: &[[f32; 3]], i0: u32, i1: u32, i2: u32) -> f64 {
+    if i0 == i1 || i1 == i2 || i2 == i0 {
+        return 0.0;
+    }
+    let (Some(&a), Some(&b), Some(&c)) = (
+        positions.get(i0 as usize),
+        positions.get(i1 as usize),
+        positions.get(i2 as usize),
+    ) else {
+        return 0.0;
+    };
+    let ab = [
+        f64::from(b[0]) - f64::from(a[0]),
+        f64::from(b[1]) - f64::from(a[1]),
+        f64::from(b[2]) - f64::from(a[2]),
+    ];
+    let ac = [
+        f64::from(c[0]) - f64::from(a[0]),
+        f64::from(c[1]) - f64::from(a[1]),
+        f64::from(c[2]) - f64::from(a[2]),
+    ];
+    let cx = ab[1] * ac[2] - ab[2] * ac[1];
+    let cy = ab[2] * ac[0] - ab[0] * ac[2];
+    let cz = ab[0] * ac[1] - ab[1] * ac[0];
+    let len_sq = cx * cx + cy * cy + cz * cz;
+    if len_sq.is_finite() { len_sq } else { 0.0 }
 }
 
 impl SnowSolver {
@@ -288,6 +340,68 @@ impl SnowSolver {
                 let (vertices, indices) = bytes.split_at(v as usize);
                 unpack(bytemuck::cast_slice(vertices), indices, with_stain)
             });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unpack_flips_collinear_quad_diagonal_and_stays_watertight() {
+        let mk = |position: [f32; 3]| PackedVertex {
+            position,
+            normal: 0,
+            surface: 0,
+            velocity: [0; 2],
+            spare: 0,
+        };
+        // Closed 8-vertex box whose top face (4, 5, 6, 7) has 4, 5, 6 strictly
+        // inside quadrants Q1, Q2, Q3 and collinear along y = x + 0.5, while 7
+        // is in Q4. The (4, 6) diagonal makes (4, 5, 6) zero-area; flipping to
+        // (5, 7) keeps all 12 triangles watertight and strictly non-degenerate.
+        let verts = [
+            mk([0.5, 0.5, 0.0]),
+            mk([-0.5, 0.5, 0.0]),
+            mk([-0.5, -0.5, 0.0]),
+            mk([0.5, -0.5, 0.0]),
+            mk([0.25, 0.75, 1.0]),   // Q1: y = x + 0.5
+            mk([-0.25, 0.25, 1.0]),  // Q2: y = x + 0.5 (midpoint of 4 and 6)
+            mk([-0.75, -0.25, 1.0]), // Q3: y = x + 0.5
+            mk([0.5, -0.5, 1.0]),    // Q4
+        ];
+        let quads: [[u32; 4]; 6] = [
+            [0, 3, 2, 1], // bottom
+            [4, 5, 6, 7], // top (4, 5, 6 collinear!)
+            [0, 1, 5, 4],
+            [1, 2, 6, 5],
+            [2, 3, 7, 6],
+            [3, 0, 4, 7],
+        ];
+        let mut raw_indices = Vec::with_capacity(36);
+        for [q0, q1, q2, q3] in quads {
+            raw_indices.extend_from_slice(&[q0, q1, q2, q0, q2, q3]);
+        }
+        let mesh = unpack(&verts, bytemuck::cast_slice(&raw_indices), false);
+        assert_eq!(mesh.indices.len(), 36, "no triangles may be dropped");
+        assert_eq!(&mesh.indices[6..12], &[5, 6, 7, 5, 7, 4]);
+
+        let mut half_edges = std::collections::HashSet::new();
+        for &[a, b, c] in mesh.indices.as_chunks::<3>().0 {
+            assert!(
+                tri_area_sq(&mesh.positions, a, b, c) > 0.0,
+                "triangle ({a}, {b}, {c}) must be non-degenerate"
+            );
+            for e in [(a, b), (b, c), (c, a)] {
+                assert!(half_edges.insert(e), "duplicate directed half-edge {e:?}");
+            }
+        }
+        for &(u, v) in &half_edges {
+            assert!(
+                half_edges.contains(&(v, u)),
+                "unpaired boundary half-edge ({u}, {v})"
+            );
         }
     }
 }

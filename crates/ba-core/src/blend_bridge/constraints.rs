@@ -343,7 +343,7 @@ pub(super) fn solve(
     active
 }
 
-fn constraint_targets(object: Value<'_>) -> Option<Vec<u64>> {
+pub(super) fn constraint_targets(object: Value<'_>) -> Option<Vec<u64>> {
     let constraints = ba_blend::pose::constraints(object).ok()?;
     let raw: Vec<_> = object.list("constraints").collect();
     if raw.len() != constraints.len() {

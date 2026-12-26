@@ -14,7 +14,7 @@ use ba_snow_gpu::{
     cover::CoverConfig,
     crystal::{self, Mist},
 };
-use glam::{Mat4, Quat, Vec3};
+use glam::{Quat, Vec3};
 use std::collections::HashSet;
 use std::path::PathBuf;
 
@@ -2447,49 +2447,53 @@ fn sample_engine_matrices(
     if handles.is_empty() {
         return Ok(sampled);
     }
-    let names: Vec<(u32, String)> = handles
-        .iter()
-        .map(|(id, handle)| (*id, ctx.object_name_str(*handle)))
-        .collect();
-    let checkpoint = ctx.engine.checkpoint();
-    let outcome = (|| -> Result<()> {
-        let last = if solid_ids.is_empty() { 0 } else { last_frame };
-        for frame in 0..=last {
-            let frame_i = i32::try_from(frame)
-                .map_err(|_| invalid("snow last_frame exceeds scene frame range"))?;
-            ctx.engine.frame_set(frame_i).map_err(engine::shim_err)?;
-            ctx.engine
-                .flush_deferred_eval()
-                .map_err(engine::shim_err)?;
-            let snapshot = ctx.engine.snapshot();
-            for (id, name) in &names {
-                if frame > 0 && !solid_ids.contains(id) {
-                    continue;
-                }
-                let entity_id = ctx.engine.object_entity_id(name).ok_or_else(|| {
-                    invalid(&format!("snow object '{name}' is missing from the evaluated frame"))
-                })?;
-                let entity = snapshot.entity(entity_id).ok_or_else(|| {
-                    invalid(&format!("snow object '{name}' has no evaluated transform"))
-                })?;
-                let a = entity.transform;
-                let matrix = Mat4::from_cols_array(&[
-                    a[0], a[4], a[8], 0.0, a[1], a[5], a[9], 0.0, a[2], a[6], a[10], 0.0, a[3],
-                    a[7], a[11], 1.0,
-                ]);
-                let transform = scene::transform_from_mat4(matrix).map_err(engine)?;
-                sampled
-                    .get_mut(id)
-                    .ok_or_else(|| invalid("missing sampled snow object"))?
-                    .push(transform);
+    let last = if solid_ids.is_empty() { 0 } else { last_frame };
+    let _ = i32::try_from(last)
+        .map_err(|_| invalid("snow last_frame exceeds scene frame range"))?;
+    let mut solid_entries = Vec::new();
+    let mut static_entries = Vec::new();
+    for &(id, handle) in handles {
+        if last > 0 && solid_ids.contains(&id) {
+            solid_entries.push((id, handle));
+        } else {
+            static_entries.push((id, handle));
+        }
+    }
+    let mut record = |entries: &[(u32, ba_core::dom::Handle)], frames: &[f32]| -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let targets: Vec<_> = entries.iter().map(|&(_, handle)| handle).collect();
+        let matrices = ctx
+            .engine
+            .sample_world_matrices(&targets, frames)
+            .map_err(engine::shim_err)?;
+        for (&(id, handle), poses) in entries.iter().zip(matrices) {
+            let poses = poses.ok_or_else(|| {
+                let name = ctx.object_name_str(handle);
+                invalid(&format!(
+                    "snow object '{name}' is missing from the evaluated frame"
+                ))
+            })?;
+            if poses.len() != frames.len() {
+                let name = ctx.object_name_str(handle);
+                return Err(invalid(&format!(
+                    "snow object '{name}' has no evaluated transform"
+                )));
+            }
+            let out = sampled
+                .get_mut(&id)
+                .ok_or_else(|| invalid("missing sampled snow object"))?;
+            for matrix in poses {
+                out.push(scene::transform_from_mat4(matrix).map_err(engine)?);
             }
         }
         Ok(())
-    })();
-    let restored = ctx.engine.restore(&checkpoint).map_err(engine::shim_err);
-    match outcome {
-        Ok(()) => restored?,
-        Err(error) => return Err(error),
+    };
+    record(&static_entries, &[0.0])?;
+    if !solid_entries.is_empty() {
+        let frames: Vec<f32> = (0..=last).map(|f| f as f32).collect();
+        record(&solid_entries, &frames)?;
     }
     for (id, poses) in &sampled {
         if !solid_ids.contains(id) && poses.len() != 1 {
@@ -3674,5 +3678,178 @@ mod tests {
             let reloaded = cache::read_frame(dir.path(), f).unwrap();
             assert_eq!(reloaded, expected);
         }
+    }
+
+    #[test]
+    fn sample_engine_matrices_keyframed_and_constrained_zero_bsg1_and_zero_actor_eval() {
+        let mut eng = ba_core::dom::NativeEngine::init_default(false).unwrap();
+        let tri = ba_core::dom::mesh::MeshGeometry {
+            positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            edges: vec![[0, 1], [1, 2], [2, 0]],
+            face_offsets: vec![0, 3],
+            corner_verts: vec![0, 1, 2],
+            uvs: vec![],
+            material_indices: vec![0],
+            sharp_face: vec![true],
+            sharp_edge: vec![false, false, false],
+        };
+        let ((), _) = crate::engine::with_engine_scene(&mut eng, |scene| {
+            crate::engine::with_engine(scene, |ctx| {
+                let solid_id = ctx.make_mesh_object("Boot", &tri, false)?;
+                let follower_id = ctx.make_mesh_object("Follower", &tri, false)?;
+                let child_id = ctx.make_mesh_object("Child", &tri, false)?;
+                let recv_id = ctx.make_mesh_object("Ground", &tri, false)?;
+                let solid = ctx.resolve_object(solid_id)?;
+                let follower = ctx.resolve_object(follower_id)?;
+                let child = ctx.resolve_object(child_id)?;
+                let recv = ctx.resolve_object(recv_id)?;
+
+                ctx.engine
+                    .set_vec(recv, "location", &[3.0, -2.0, 0.5])
+                    .map_err(engine::shim_err)?;
+                ctx.engine
+                    .keyframes_insert_batch(
+                        solid,
+                        &[
+                            (
+                                "location".to_owned(),
+                                vec![
+                                    (0.0, vec![0.0, 0.0, 1.0]),
+                                    (120.0, vec![6.0, -3.0, 4.0]),
+                                ],
+                            ),
+                            (
+                                "rotation_euler".to_owned(),
+                                vec![
+                                    (0.0, vec![0.0, 0.0, 0.0]),
+                                    (120.0, vec![0.0, 0.0, 1.0]),
+                                ],
+                            ),
+                            (
+                                "scale".to_owned(),
+                                vec![
+                                    (0.0, vec![1.0, 1.0, 1.0]),
+                                    (120.0, vec![2.0, 2.0, 2.0]),
+                                ],
+                            ),
+                        ],
+                    )
+                    .map_err(engine::shim_err)?;
+
+                // Constrained collider copying Boot's location, plus a child parented to it.
+                let con = ctx
+                    .engine
+                    .create_constraint(follower, "COPY_LOCATION", "FollowBoot")
+                    .map_err(engine::shim_err)?;
+                ctx.engine
+                    .set_ptr(con, "target", Some(solid))
+                    .map_err(engine::shim_err)?;
+                ctx.engine
+                    .set_ptr(child, "parent", Some(follower))
+                    .map_err(engine::shim_err)?;
+                ctx.engine
+                    .set_vec(child, "location", &[0.0, 1.5, -0.25])
+                    .map_err(engine::shim_err)?;
+
+                // Reference poses from full snapshot evaluation before installing the sentinel.
+                let check_frames = [0u32, 1, 17, 60, 103, 120];
+                let mut expected: HashMap<(&str, u32), Transform> = HashMap::new();
+                for &frame in &check_frames {
+                    ctx.engine
+                        .frame_set(frame as i32)
+                        .map_err(engine::shim_err)?;
+                    ctx.engine.flush_deferred_eval().map_err(engine::shim_err)?;
+                    let snap = ctx.engine.snapshot();
+                    for name in ["Boot", "Follower", "Child"] {
+                        let eid = ctx.engine.object_entity_id(name).unwrap();
+                        let a = snap.entity(eid).unwrap().transform;
+                        let m = glam::Mat4::from_cols_array(&[
+                            a[0], a[4], a[8], 0.0, a[1], a[5], a[9], 0.0, a[2], a[6], a[10], 0.0,
+                            a[3], a[7], a[11], 1.0,
+                        ]);
+                        expected.insert((name, frame), scene::transform_from_mat4(m).unwrap());
+                    }
+                }
+                ctx.engine.frame_set(4).map_err(engine::shim_err)?;
+
+                // Unrelated object with an invalid actor binding: any frame_set or
+                // flush_deferred_eval call triggers refresh_frame_data() and fails.
+                let sentinel = ctx
+                    .engine
+                    .create_object("ActorSentinel", None)
+                    .map_err(engine::shim_err)?;
+                ctx.engine
+                    .idprop_set_bytes(
+                        sentinel,
+                        ba_core::dom::frame_data::BINDING_KEY,
+                        b"invalid-actor-binding",
+                    )
+                    .map_err(engine::shim_err)?;
+                assert!(
+                    ctx.engine.flush_deferred_eval().is_err(),
+                    "sentinel must fail if flush_deferred_eval runs"
+                );
+
+                let handles = vec![
+                    (solid_id, solid),
+                    (follower_id, follower),
+                    (child_id, child),
+                    (recv_id, recv),
+                ];
+                let solid_ids = HashSet::from([solid_id, follower_id, child_id]);
+                let lower_before = ba_core::dom::eval::bsg_lower_calls();
+                let sampled = sample_engine_matrices(ctx, &handles, &solid_ids, 120).expect(
+                    "keyframed and constrained colliders must not evaluate unrelated actors",
+                );
+                assert_eq!(
+                    ba_core::dom::eval::bsg_lower_calls(),
+                    lower_before,
+                    "sampling 120 frames must perform zero BSG1 re-lowerings"
+                );
+                assert_eq!(ctx.engine.frame(), 4, "scene frame must remain untouched");
+
+                for (name, id) in [
+                    ("Boot", solid_id),
+                    ("Follower", follower_id),
+                    ("Child", child_id),
+                ] {
+                    let poses = &sampled[&id];
+                    assert_eq!(poses.len(), 121);
+                    for &frame in &check_frames {
+                        let got = &poses[frame as usize];
+                        let want = &expected[&(name, frame)];
+                        for axis in 0..3 {
+                            assert!(
+                                (got.location[axis] - want.location[axis]).abs() < 1e-4,
+                                "{name} frame {frame} loc[{axis}]: got {:?}, want {:?}",
+                                got.location,
+                                want.location
+                            );
+                            assert!(
+                                (got.rotation[axis] - want.rotation[axis]).abs() < 1e-4,
+                                "{name} frame {frame} rot[{axis}]: got {:?}, want {:?}",
+                                got.rotation,
+                                want.rotation
+                            );
+                            assert!(
+                                (got.scale[axis] - want.scale[axis]).abs() < 1e-4,
+                                "{name} frame {frame} scale[{axis}]: got {:?}, want {:?}",
+                                got.scale,
+                                want.scale
+                            );
+                        }
+                    }
+                }
+                // Confirm the constrained follower actually moved with Boot.
+                assert!((sampled[&follower_id][120].location[0] - 6.0).abs() < 1e-4);
+                assert!((sampled[&child_id][120].location[1] - (-3.0 + 1.5)).abs() < 1e-4);
+
+                let recv_poses = &sampled[&recv_id];
+                assert_eq!(recv_poses.len(), 1);
+                assert_eq!(recv_poses[0].location, [3.0, -2.0, 0.5]);
+                Ok(())
+            })
+            .unwrap();
+        });
     }
 }

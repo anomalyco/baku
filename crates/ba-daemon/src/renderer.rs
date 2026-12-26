@@ -37,6 +37,27 @@ use output::Output;
 use stall::{Clock, Watch};
 #[cfg(test)]
 mod tests;
+static STOP_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Record whether `session.shutdown` has asked this daemon to stop, so
+/// cancelled GPU renders distinguish shutdown from an explicit job cancel.
+pub(crate) fn set_stop_requested(stopped: bool) {
+    STOP_REQUESTED.store(stopped, Ordering::SeqCst);
+}
+
+fn cancelled_error_for(stop_requested: bool) -> CommandError {
+    let message = if stop_requested {
+        "GPU render cancelled (session.shutdown)"
+    } else {
+        "GPU render cancelled"
+    };
+    CommandError::new(ErrorCode::JobCancelled, message)
+}
+
+fn cancelled_error() -> CommandError {
+    cancelled_error_for(STOP_REQUESTED.load(Ordering::SeqCst))
+}
+
 const CANCEL_POLL_MS: i32 = 20;
 const IDLE_POLL_MS: i32 = 100;
 const REAP_GRACE: Duration = Duration::from_secs(4);
@@ -223,10 +244,7 @@ impl Lane {
         loop {
             if jobs::is_cancelled() {
                 self.terminate();
-                return Err(CommandError::new(
-                    ErrorCode::JobCancelled,
-                    "GPU render cancelled",
-                ));
+                return Err(cancelled_error());
             }
             if let Some(watch) = watch.as_deref()
                 && watch.expired(self.clock.now())
@@ -374,6 +392,7 @@ pub struct Local {
 
 impl Local {
     pub fn new(opts: &crate::ServerOptions) -> Self {
+        set_stop_requested(false);
         Self {
             runtime: opts.runtime_root.clone(),
             owner: Owner {
@@ -649,6 +668,7 @@ impl CallbackExecutor {
         cb: crate::engine_ops::HookCb,
         ctx: u64,
     ) -> Self {
+        set_stop_requested(false);
         Self {
             cb,
             ctx,
@@ -812,10 +832,7 @@ impl CallbackExecutor {
         loop {
             if jobs::is_cancelled() {
                 self.kill_reap();
-                return Err(CommandError::new(
-                    ErrorCode::JobCancelled,
-                    "GPU render cancelled",
-                ));
+                return Err(cancelled_error());
             }
             if let Some(watch) = watch.as_deref()
                 && watch.expired(self.clock.now())

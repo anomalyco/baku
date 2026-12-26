@@ -204,7 +204,24 @@ fn stitch(scene: &Scene<'_>, active: &[(IVec3, Cell)]) -> Result<Mesh> {
                 quad.swap(1, 3);
             }
             let [a, b, c, d] = quad.map(|id| Vec3::from(mesh.positions[id as usize]));
-            if a.distance_squared(c) > b.distance_squared(d) {
+            let [da, db, dc, dd] =
+                quad.map(|id| glam::DVec3::from(mesh.positions[id as usize].map(f64::from)));
+            let min_ac = (db - da)
+                .cross(dc - da)
+                .length_squared()
+                .min((dc - da).cross(dd - da).length_squared());
+            let min_bd = (dc - db)
+                .cross(dd - db)
+                .length_squared()
+                .min((dd - db).cross(da - db).length_squared());
+            let flip = if min_ac == 0. && min_bd > 0. {
+                true
+            } else if min_bd == 0. && min_ac > 0. {
+                false
+            } else {
+                a.distance_squared(c) > b.distance_squared(d)
+            };
+            if flip {
                 quad.rotate_left(1);
             }
             let [a, b, c, d] = quad;

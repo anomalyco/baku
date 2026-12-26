@@ -135,9 +135,40 @@ pub(crate) fn set_log_quiet(quiet: bool) {
     LOG_QUIET.store(quiet, Ordering::Relaxed);
 }
 
+/// RFC 3339 UTC timestamp with millisecond precision for daemon and worker logs.
+pub(crate) fn utc_timestamp() -> String {
+    let since_epoch = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    format_utc(since_epoch)
+}
+
+fn format_utc(since_epoch: Duration) -> String {
+    let secs = since_epoch.as_secs() as i64;
+    let millis = since_epoch.subsec_millis();
+    let days = secs.div_euclid(86_400);
+    let sod = secs.rem_euclid(86_400);
+    // Howard Hinnant's civil_from_days (days since 1970-01-01 -> Y/M/D).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = mp + if mp < 10 { 3 } else { -9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{millis:03}Z",
+        sod / 3_600,
+        (sod % 3_600) / 60,
+        sod % 60,
+    )
+}
+
 pub(crate) fn log(label: &str) {
     if !LOG_QUIET.load(Ordering::Relaxed) {
-        eprintln!("[ba-daemon] {}", label);
+        eprintln!("{} [ba-daemon] {}", utc_timestamp(), label);
     }
 }
 
@@ -1216,4 +1247,14 @@ fn only_an_unpinned_top_level_sequence_accepts_a_cloud_id() {
     ] {
         assert!(CloudPermit::for_request(&req.clone().with_id(invalid), &work).is_none());
     }
+}
+
+#[test]
+fn format_utc_emits_rfc3339_milliseconds() {
+    assert_eq!(format_utc(Duration::ZERO), "1970-01-01T00:00:00.000Z");
+    // 2026-12-26T22:15:09.042Z
+    assert_eq!(
+        format_utc(Duration::new(1_798_323_309, 42_000_000)),
+        "2026-12-26T22:15:09.042Z"
+    );
 }

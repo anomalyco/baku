@@ -32,6 +32,17 @@ pub trait FrameEvaluator: Send + Sync {
     fn sync_metadata(&self, _engine: &mut NativeEngine) -> Result<()> {
         Ok(())
     }
+    /// Points of only the bound objects that own any address in `targets`, at
+    /// each of `frames`. Unrelated bound objects are not evaluated.
+    fn sample_targets(
+        &self,
+        blend: &Blend<'_>,
+        targets: &[u64],
+        frames: &[f32],
+    ) -> Result<Vec<DeformSample>> {
+        let _ = targets;
+        self.sample(blend, frames)
+    }
 }
 
 static EVALUATOR: OnceLock<&'static dyn FrameEvaluator> = OnceLock::new();
@@ -80,6 +91,19 @@ pub(crate) fn sample(blend: &Blend<'_>, frames: &[f32]) -> Result<Vec<DeformSamp
         installed()?.sample(blend, frames)
     } else {
         Ok(vec![DeformSample::new(); frames.len()])
+    }
+}
+
+/// Sample only the bound objects owning any address in `targets` at each of `frames`.
+pub(crate) fn sample_targets(
+    blend: &Blend<'_>,
+    targets: &[u64],
+    frames: &[f32],
+) -> Result<Vec<DeformSample>> {
+    if targets.is_empty() || !has_bindings(blend) {
+        Ok(vec![DeformSample::new(); frames.len()])
+    } else {
+        installed()?.sample_targets(blend, targets, frames)
     }
 }
 

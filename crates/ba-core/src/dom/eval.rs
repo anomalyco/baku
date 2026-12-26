@@ -14,6 +14,15 @@ use std::{collections::BTreeSet, path::Path, sync::Arc};
 pub(super) fn lower(bytes: &[u8], path: &Path) -> Result<(Arc<BlendSidecar>, Arc<Snapshot>)> {
     lower_in_memory(bytes, path, None, None, None)
 }
+thread_local! {
+    static BSG_LOWER_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Number of `.blend` -> `BSG1` lowerings performed on the current thread.
+pub fn bsg_lower_calls() -> u64 {
+    BSG_LOWER_CALLS.with(std::cell::Cell::get)
+}
+
 pub(super) fn lower_in_memory(
     bytes: &[u8],
     path: &Path,
@@ -21,6 +30,7 @@ pub(super) fn lower_in_memory(
     document_id: Option<Id>,
     cache: Option<&blend_bridge::EvalCache>,
 ) -> Result<(Arc<BlendSidecar>, Arc<Snapshot>)> {
+    BSG_LOWER_CALLS.with(|c| c.set(c.get() + 1));
     let dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -38,6 +48,7 @@ pub(super) fn lower_blend_rev(
     cache: Option<&blend_bridge::EvalCache>,
     authored_rev: Option<u64>,
 ) -> Result<(Arc<BlendSidecar>, Arc<Snapshot>)> {
+    BSG_LOWER_CALLS.with(|c| c.set(c.get() + 1));
     let dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -60,6 +71,7 @@ pub(super) fn lower_existing_sidecar_rev(
     cache: Option<&blend_bridge::EvalCache>,
     authored_rev: Option<u64>,
 ) -> Result<(Arc<BlendSidecar>, Arc<Snapshot>)> {
+    BSG_LOWER_CALLS.with(|c| c.set(c.get() + 1));
     let dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -177,22 +189,64 @@ pub fn evaluated_mesh(snapshot: &Snapshot, entity: Id) -> Result<EvaluatedMesh> 
 impl NativeEngine {
     /// Evaluate a mesh object's active modifier stack and return its evaluated
     /// polygon mesh (preserving quads/ngons and attributes before triangulation).
+    /// Evaluate world matrices for `targets` at each frame in `frames` directly
+    /// from the document's animation channels, drivers, parent chains,
+    /// constraints, and referenced armature poses — without flushing the
+    /// document, building a BSG1 snapshot, or evaluating unrelated actors.
+    pub fn sample_world_matrices(
+        &self,
+        targets: &[super::Handle],
+        frames: &[f32],
+    ) -> Result<Vec<Option<Vec<glam::Mat4>>>> {
+        let mut olds = Vec::with_capacity(targets.len());
+        for &handle in targets {
+            let value = self.value(handle)?;
+            if value.ty() != "Object" {
+                return Err(ShimError::invalid("expected an Object"));
+            }
+            olds.push(handle.old());
+        }
+        let dir = self
+            .doc
+            .path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        Ok(blend_bridge::sample_object_world_matrices(
+            self.document(),
+            dir,
+            &olds,
+            frames,
+        ))
+    }
+
     pub fn evaluated_polygon_mesh(
         &self,
         object: super::Handle,
     ) -> Result<Option<ba_blend::mesh::Mesh>> {
-        Ok(self.polygon_mesh_of(object)?.ok())
+        Ok(self.polygon_mesh_of(object, None)?.ok())
+    }
+
+    /// Like [`Self::evaluated_polygon_mesh`], evaluated at `frame` without
+    /// mutating the engine's current frame or flushing a BSG1 snapshot.
+    pub fn evaluated_polygon_mesh_at(
+        &self,
+        object: super::Handle,
+        frame: f32,
+    ) -> Result<Option<ba_blend::mesh::Mesh>> {
+        Ok(self.polygon_mesh_of(object, Some(frame))?.ok())
     }
 
     /// [`Self::evaluated_polygon_mesh`], or the reason why its modifiers leave none.
     pub fn require_polygon_mesh(&self, object: super::Handle) -> Result<ba_blend::mesh::Mesh> {
-        self.polygon_mesh_of(object)?
+        self.polygon_mesh_of(object, None)?
             .map_err(|error| ShimError::invalid(format!("{error:#}")))
     }
 
     fn polygon_mesh_of(
         &self,
         object: super::Handle,
+        frame: Option<f32>,
     ) -> Result<anyhow::Result<ba_blend::mesh::Mesh>> {
         let value = self.value(object)?;
         if value.ty() != "Object" || value.int("type") != 1 {
@@ -204,10 +258,11 @@ impl NativeEngine {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
-        Ok(blend_bridge::evaluate_polygon_mesh(
+        Ok(blend_bridge::evaluate_polygon_mesh_at(
             self.document(),
             dir,
             object.old(),
+            frame,
         ))
     }
 }
