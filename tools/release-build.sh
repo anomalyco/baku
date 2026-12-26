@@ -3,8 +3,9 @@
 # them with the native bundle from BAKU_NATIVE_DIR (<prefix> or <prefix>/lib built by
 # tools/ci-build-native.sh) as one relocatable prefix:
 #
-#   bin/ba, bin/ba-daemon    executables; they find sibling runtime assets in ../lib, wherever
-#                            the prefix is unpacked
+#   bin/ba, bin/ba-daemon    pure-Blood executables (tools/build-blood-host.sh); they find
+#                            libba_ffi and sibling runtime assets in ../lib, wherever unpacked
+#   lib/libba_ffi.{so,dylib} unified shared engine library loaded by bin/ba and bin/ba-daemon
 #   lib/cycles/              the standalone ba-cycles-worker with its own libraries, GPU kernels
 #                            (or Metal kernel sources on macOS) and colour management
 #   lib/edit/                private FFmpeg 8 runtime (libba_media) loaded by ba edit
@@ -38,6 +39,7 @@
 # usage: tools/release-build.sh <out>
 #        tools/release-build.sh --verify-gates [known-python-binary]
 # Environment: RELEASE_VERSION, PLATFORM (linux-x64 or darwin-arm64), BAKU_NATIVE_DIR,
+#              BLOOD (optional path to the Blood compiler for tools/build-blood-host.sh),
 #              BA_PYTHON_CONTROL (optional control binary for --verify-gates).
 set -euo pipefail
 
@@ -53,7 +55,7 @@ PY_DEP_SO_RE='NEEDED.*\[libpython[0-9.]*\.so'
 PY_DEP_DYLIB_RE='libpython[0-9.]*\.dylib|/Python\.framework/'
 BANNED_SO_RE='NEEDED.*\[(libX11|libGLX|libGL\.|libOpenGL)'
 # Exact runtime paths inside the lib tree.
-REQUIRED_LIBS=(edit/libba_media)
+REQUIRED_LIBS=(libba_ffi edit/libba_media)
 
 bad=""
 add_bad() {
@@ -92,6 +94,7 @@ check_required_lib() {
   label="${rel}.${ext_}"
   path="${root}/${label}"
   case "${rel}" in
+    libba_ffi)        req='^ba_last_error$ ^ba_scene_new$ ^ba_cli_dispatch$ ^ba_eng_new$' ;;
     edit/libba_media) req='^avcodec_version$ ^avformat_version$ ^avutil_version$' ;;
     *)                req='' ;;
   esac
@@ -113,7 +116,7 @@ check_required_lib() {
   fi
   case "${platform}" in
     darwin-arm64)
-      if [ "$rel" = edit/libba_media ]; then
+      if [ "$rel" = edit/libba_media ] || [ "$rel" = libba_ffi ]; then
         # A cache hit bypasses the codec linker. Reject a wrong-architecture
         # object, an executable or a link even if it exports the same symbols.
         [ ! -L "$path" ] && [ "$(lipo -archs "$path")" = arm64 ] &&
@@ -172,7 +175,7 @@ scan_binary_file() {
       n="$(count_matches "$deps" "$PY_DEP_SO_RE")"
       [ "$n" -eq 0 ] || add_bad "$rel links libpython: $(sample_matches "$deps" "$PY_DEP_SO_RE" 2 | tr -s ' ' | tr '\n' ' ')"
       case "$base" in
-        ba|ba-daemon|libba_media.*)
+        ba|ba-daemon|libba_ffi.*|libba_media.*)
           n="$(count_matches "$deps" "$BANNED_SO_RE")"
           [ "$n" -eq 0 ] || add_bad "$rel links X11/GL/OpenGL: $(sample_matches "$deps" "$BANNED_SO_RE" 2 | tr -s ' ' | tr '\n' ' ')"
           case "$deps" in
@@ -358,10 +361,10 @@ verify_gates() {
   check_cycles_bundle "$tmp/lib/cycles"
   scan_python_payload "$tmp"
   n="$(printf '%s\n' "$bad" | grep -c . || true)"
-  if [ "$n" -ge 8 ]; then
-    echo "  ok: tree scan flags $n expected findings (missing edit/libba_media, missing lib/cycles + Python payloads)"
+  if [ "$n" -ge 9 ]; then
+    echo "  ok: tree scan flags $n expected findings (missing libba_ffi, edit/libba_media, missing lib/cycles + Python payloads)"
   else
-    echo "  FAILED: tree scan found $n/8 expected findings in the fixture tree" >&2
+    echo "  FAILED: tree scan found $n/9 expected findings in the fixture tree" >&2
     failures=$((failures + 1))
   fi
   if [ "$(count_matches "$bad" 'Python-2\.0\.txt')" -gt 0 ]; then
@@ -393,7 +396,7 @@ verify_gates() {
     echo "  FAILED: 0-byte libraries produced only $n/$required required-library findings" >&2
     failures=$((failures + 1))
   else
-    echo "  ok: all $required empty .$fake_ext libraries rejected (edit/libba_media)"
+    echo "  ok: all $required empty .$fake_ext libraries rejected (libba_ffi, edit/libba_media)"
   fi
   rm -rf "$fake"
 
@@ -501,15 +504,22 @@ name="baku-$v-$platform"
 # The version ba --version and the daemon report: BAKU_VERSION at build time, so the tree stays
 # as committed and the commit stamp clean.
 cd "$root"
-BAKU_VERSION="$v" cargo build --release --locked -p ba-cli -p ba-daemon
-target="${CARGO_TARGET_DIR:-$root/target}/release"
+if [ "$platform" = linux-x64 ]; then
+  # tools/build-blood-host.sh uses patchelf to set $ORIGIN/../lib so bin/ba and bin/ba-daemon
+  # resolve lib/libba_ffi.so without a bin/lib -> ../lib symlink (which the symlink gate rejects).
+  command -v patchelf >/dev/null 2>&1 || die "patchelf is required on Linux to set \$ORIGIN/../lib rpath"
+fi
 
 stage="$(mktemp -d)"
 trap 'rm -rf "$stage"' EXIT
+host="$stage/blood-host"
+BAKU_VERSION="$v" CARGO_LOCKED=true "$root/tools/build-blood-host.sh" --strip --out "$host"
+
 pkg="$stage/$name"
 mkdir -p "$pkg/bin" "$pkg/lib"
-cp "$target/ba" "$target/ba-daemon" "$pkg/bin/"
+cp "$host/bin/ba" "$host/bin/ba-daemon" "$pkg/bin/"
 cp -a "$native/." "$pkg/lib/"
+cp "$host/lib/libba_ffi.$(shlib_ext)" "$pkg/lib/"
 if [ -n "${BAKU_BLOOD_CYCLES_WORKER:-}" ]; then
   [ -f "$BAKU_BLOOD_CYCLES_WORKER" ] && [ -x "$BAKU_BLOOD_CYCLES_WORKER" ] && is_binary "$BAKU_BLOOD_CYCLES_WORKER" ||
     die "BAKU_BLOOD_CYCLES_WORKER is missing or not an executable binary: $BAKU_BLOOD_CYCLES_WORKER"
@@ -601,6 +611,11 @@ else
   [ "$machos" -ge "$minimum" ] || add_bad "only $machos Mach-O files inspected (at least $minimum required)"
 fi
 
+if [ "$platform" = darwin-arm64 ]; then
+  ffi_id="$(otool -D "$pkg/lib/libba_ffi.dylib" | tail -n 1)"
+  [ "$ffi_id" = "@rpath/libba_ffi.dylib" ] || add_bad "lib/libba_ffi.dylib install name is '$ffi_id', expected '@rpath/libba_ffi.dylib'"
+fi
+
 # Required libraries, Python-free payload scan, and the standalone Cycles worker bundle.
 check_required_binaries "$pkg/lib"
 scan_python_payload "$pkg"
@@ -611,6 +626,7 @@ if [ "$platform" = linux-x64 ]; then
   echo "Checked $elves ELF files: search paths relative, glibc 2.28 and libstdc++ 3.4.25 at most,"
   echo "  no Python/boost::python symbols or libpython dependencies, required libraries present."
   echo "Cycles kernels: $(find "$pkg/lib/cycles/lib" -name 'kernel_*' -type f | wc -l) files in lib/cycles/lib."
+  readelf -d "$pkg/bin/ba" | grep -E 'RUNPATH|RPATH' || true
   readelf -d "$pkg/bin/ba-daemon" | grep -E 'RUNPATH|RPATH' || true
 else
   echo "Checked $machos Mach-O files: search paths relative, links only the system and the package,"

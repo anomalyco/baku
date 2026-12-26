@@ -5,7 +5,8 @@
 # Hex's sign-macos.sh, for a prefix of executables and libraries instead of an app):
 #
 #   baku-<version>-darwin-arm64.tar.xz   bin/ba (anomaly.baku.cli), bin/ba-daemon
-#                                        (anomaly.baku.daemon, entitlements.plist), the
+#                                        (anomaly.baku.daemon, entitlements.plist),
+#                                        lib/libba_ffi.dylib (anomaly.baku.ffi), the
 #                                        standalone Cycles worker lib/cycles/ba-cycles-worker
 #                                        (anomaly.baku.cycles, entitlements.plist) and
 #                                        every Mach-O library under lib/; notarized, not stapled (bare
@@ -25,6 +26,7 @@ build=$(cd "$1" && pwd)
 out=$2
 release=$(cd "$(dirname "$0")" && pwd)
 archive=$(archive darwin-arm64)
+FFI=lib/libba_ffi.dylib
 WORKER=lib/cycles/ba-cycles-worker
 prefix=${archive%.tar.xz}
 work=$(mktemp -d)
@@ -54,15 +56,20 @@ while IFS= read -r file; do
     *executable*) [ "$file" = "$WORKER" ] || die "Unexpected executable in lib/: $file" ;;
   esac
 done < "$work/macho"
+grep -qxF "$FFI" "$work/macho" || die "$archive lacks $FFI."
+[[ "$(file -b "$root/$FFI")" = "Mach-O 64-bit dynamically linked shared library arm64"* ]] ||
+  die "Expected a thin arm64 dylib at $FFI."
 grep -qxF "$WORKER" "$work/macho" || die "$archive lacks $WORKER."
 echo "Signing $(wc -l < "$work/macho" | tr -d ' ') Mach-O files."
 
-# Libraries first, then the executables that load them.
+# Libraries first, then the executables that load them. bin/ba loads lib/libba_ffi.dylib signed
+# with the same Team ID, so hardened-runtime library validation allows it without entitlements.
 while IFS= read -r file; do
   case "$file" in
-    lib/*) [ "$file" = "$WORKER" ] || sign "$root/$file" > /dev/null ;;
+    lib/*) [ "$file" = "$WORKER" ] || [ "$file" = "$FFI" ] || sign "$root/$file" > /dev/null ;;
   esac
 done < "$work/macho"
+sign --identifier "$ID.ffi" "$root/$FFI"
 # The worker compiles OSL shaders with LLVM, as ba-daemon does.
 sign --identifier "$ID.cycles" --entitlements "$release/entitlements.plist" "$root/$WORKER"
 sign --identifier "$ID.daemon" --entitlements "$release/entitlements.plist" "$root/bin/$CLI-daemon"

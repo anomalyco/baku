@@ -63,6 +63,12 @@ env:
   # The CLI and the SDK carry the standalone Cycles worker (tools/ci-build-native.sh,
   # tools/ci-build-native.ps1), and the release tools fail without it.
   BAKU_BUNDLE_CYCLES: "1"
+  # Pinned Blood compiler for pure-Blood ba and ba-daemon (matches EXPECTED_BLOOD_VERSION in
+  # crates/ba-commands/src/blood_compile.rs and blood/ba/blood_compile.blood). Downloaded fresh
+  # with SHA-256 verification; never cached.
+  BLOOD_VERSION: "0.0.20"
+  BLOOD_LINUX_X64_SHA256: "84c56ebaf9043debfb346ecb1e1463bfe58f95ad533884f2b26b890d7d7d91c7"
+  BLOOD_DARWIN_ARM64_SHA256: "37dc883a2d77a5331526331da3afc10ed796ebaae739c5d676e05614f3cd4d92"
 
 jobs:
   plan:
@@ -122,7 +128,7 @@ jobs:
         run: |
           dnf -y -q install dnf-plugins-core epel-release
           dnf config-manager --set-enabled powertools
-          dnf -y -q install gcc-toolset-14 gcc-toolset-14-libatomic-devel lld git git-lfs ninja-build cmake zstd xz patch \
+          dnf -y -q install gcc-toolset-14 gcc-toolset-14-libatomic-devel clang lld patchelf git git-lfs ninja-build cmake zstd xz patch \
             which findutils diffutils file jq tar curl openssl3
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -142,10 +148,21 @@ jobs:
           JOBS=$(nproc) tools/ci-build-native.sh "$BAKU_NATIVE_DIR"
           echo "Native bundle built in $(( $(date +%s) - start )) s." | tee -a "$GITHUB_STEP_SUMMARY"
           rm -rf "$BA_CI_SRC"
+      - name: Install Blood
+        run: |
+          archive="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+          curl -fsSL --proto '=https' --tlsv1.2 --retry 3 \
+            -o "/tmp/$archive" \
+            "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/$archive"
+          echo "${BLOOD_LINUX_X64_SHA256}  /tmp/$archive" | sha256sum -c -
+          mkdir -p /opt/blood
+          tar -xzf "/tmp/$archive" -C /opt/blood
+          rm -f "/tmp/$archive"
+          /opt/blood/blood --version
       - name: Build and pack
         run: |
           source /opt/rh/gcc-toolset-14/enable
-          tools/release-build.sh /opt/dist
+          BLOOD=/opt/blood/blood CARGO_BUILD_JOBS=$(nproc) tools/release-build.sh /opt/dist
           tools/release-build-lib.sh /opt/dist
       - id: upload
         uses: ./.github/release/upload
@@ -181,9 +198,20 @@ jobs:
           JOBS=$(sysctl -n hw.ncpu) tools/ci-build-native.sh "$BAKU_NATIVE_DIR"
           echo "Native bundle built in $(( $(date +%s) - start )) s." | tee -a "$GITHUB_STEP_SUMMARY"
           rm -rf "$BA_CI_SRC"
+      - name: Install Blood
+        run: |
+          archive="blood-${BLOOD_VERSION}-macos-arm64.tar.gz"
+          curl -fsSL --proto '=https' --tlsv1.2 --retry 3 \
+            -o "$RUNNER_TEMP/$archive" \
+            "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/$archive"
+          echo "${BLOOD_DARWIN_ARM64_SHA256}  $RUNNER_TEMP/$archive" | shasum -a 256 -c -
+          mkdir -p "$RUNNER_TEMP/blood"
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP/blood"
+          rm -f "$RUNNER_TEMP/$archive"
+          "$RUNNER_TEMP/blood/blood" --version
       - name: Build and pack
         run: |
-          tools/release-build.sh "$RUNNER_TEMP/dist"
+          BLOOD="$RUNNER_TEMP/blood/blood" CARGO_BUILD_JOBS=$(sysctl -n hw.ncpu) tools/release-build.sh "$RUNNER_TEMP/dist"
           tools/release-build-lib.sh "$RUNNER_TEMP/dist"
       - id: upload
         uses: ./.github/release/upload
@@ -473,14 +501,28 @@ jobs:
           tar -xJf "$RUNNER_TEMP/in/sign-darwin-arm64/$prefix.tar.xz" -C "$check"
           sdk="baku-lib-$RELEASE_VERSION-darwin-arm64"
           tar -xJf "$RUNNER_TEMP/in/sign-darwin-arm64/$sdk.tar.xz" -C "$check"
-          for file in "$prefix/bin/ba" "$prefix/bin/ba-daemon" "$prefix/lib/cycles/ba-cycles-worker" \
-            "$prefix/lib/edit/libba_media.dylib" \
+          for file in "$prefix/bin/ba" "$prefix/bin/ba-daemon" "$prefix/lib/libba_ffi.dylib" \
+            "$prefix/lib/cycles/ba-cycles-worker" "$prefix/lib/edit/libba_media.dylib" \
             "$sdk/lib/libba_ffi.dylib" "$sdk/lib/cycles/ba-cycles-worker"; do
             codesign --verify --strict --verbose=2 "$check/$file"
             spctl --assess --type open --context context:primary-signature --verbose=2 "$check/$file"
             codesign -dv --verbose=2 "$check/$file" 2>&1 | grep -E '^(Identifier|TeamIdentifier|Authority=Developer|Runtime)' | tee -a "$GITHUB_STEP_SUMMARY"
           done
-          "$check/$prefix/bin/ba" --version | tee -a "$GITHUB_STEP_SUMMARY"
+          [ "$(otool -D "$check/$prefix/lib/libba_ffi.dylib" | tail -n 1)" = "@rpath/libba_ffi.dylib" ]
+          for file in "$prefix/bin/ba" "$prefix/bin/ba-daemon" "$prefix/lib/libba_ffi.dylib"; do
+            deps=$(otool -L "$check/$file" | tail -n +2 | awk '{ print $1 }')
+            while IFS= read -r dep; do
+              case "$dep" in
+                /usr/lib/* | /System/* | @rpath/* | @loader_path/* | @executable_path/*) ;;
+                *) echo "::error::$file links unexpected path: $dep"; exit 1 ;;
+              esac
+            done <<< "$deps"
+          done
+          env -u DYLD_LIBRARY_PATH -u DYLD_FALLBACK_LIBRARY_PATH "$check/$prefix/bin/ba" --version | tee -a "$GITHUB_STEP_SUMMARY"
+          daemon_help=$(env -u DYLD_LIBRARY_PATH -u DYLD_FALLBACK_LIBRARY_PATH "$check/$prefix/bin/ba-daemon" --help)
+          daemon_line=$(printf '%s\n' "$daemon_help" | sed -n '1p')
+          [ "$daemon_line" = "ba-daemon $RELEASE_VERSION" ] || { echo "::error::ba-daemon --help started with '$daemon_line'"; exit 1; }
+          echo "$daemon_line" | tee -a "$GITHUB_STEP_SUMMARY"
           for worker in "$prefix" "$sdk"; do
             "$check/$worker/lib/cycles/ba-cycles-worker" --version --features | tee -a "$GITHUB_STEP_SUMMARY"
           done
