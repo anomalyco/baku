@@ -193,7 +193,6 @@ dependencies = [
  "ba-commands",
  "ba-core",
  "ba-edit",
- "ba-ext",
  "ba-fluid-gpu",
  "ba-imaging",
  "ba-mcp",
@@ -404,19 +403,10 @@ dependencies = [
 name = "ba-ext"
 version = "0.7.5"
 dependencies = [
- "blake3",
- "flate2",
- "http",
  "libloading 0.8.9",
  "serde",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
  "thiserror 2.0.21",
  "toml",
- "unicode-normalization",
- "ureq",
- "url",
 ]
 
 [[package]]
@@ -596,7 +586,6 @@ name = "ba-mcp"
 version = "0.7.5"
 dependencies = [
  "ba-edit",
- "ba-ext",
  "ba-protocol",
  "ba-spec",
  "ba-supervisor",
@@ -742,7 +731,6 @@ dependencies = [
  "ba-daemon",
  "ba-edit",
  "ba-eval-gpu",
- "ba-ext",
  "ba-farm",
  "ba-ffi",
  "ba-fluid-gpu",

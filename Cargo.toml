@@ -96,7 +96,6 @@ sha2 = "0.10"
 tempfile = "3"
 blake3 = { version = "1.8", features = ["rayon"] }
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
-unicode-normalization = "0.1"
 
 # Keep the standard executables' hot working set small. The declarative
 # registry is read at boot; networking stays in cold broker entry points.

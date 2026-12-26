@@ -245,14 +245,13 @@ pub(crate) fn daemon_exchange(
         }
         Err(e) => return Err(e),
     };
-    let ext_dir = ba_ext::env_extensions_project().map(|p| p.display().to_string());
     let req = Request {
         id: Some("cli-blood".into()),
         cmd: cmd.to_owned(),
         params,
         token: resolved.token.clone(),
         protocol: ba_protocol::PROTOCOL_VERSION,
-        extensions: ext_dir,
+        extensions: None,
     };
     let resp = conn.exchange(&req).map_err(|e| e.into_error())?;
     if resp.ok {

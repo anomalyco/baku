@@ -88,14 +88,6 @@ pub fn parse_globals(kv: &[(String, String)]) -> Result<Globals, String> {
             "native" => g.native = parse_bool(v),
             "native_strict" => g.native_strict = parse_bool(v),
             "daemon" => g.daemon = parse_bool(v),
-            "no_default_exts" | "no_default_extensions" => {
-                if parse_bool(v) {
-                    g.extensions.defaults_enabled = false;
-                }
-            }
-            "disable_ext" | "disable_extension" if !v.is_empty() => {
-                g.extensions.disable(v).map_err(|e| e.to_string())?;
-            }
             // Optional/reserved keys not represented on `args::Globals`.
             "quiet" | "timeout_secs" | "gpu" | "raw_globals" => {}
             _ => {}
@@ -112,7 +104,6 @@ pub fn capture_cloud_keys() {
 
 /// Apply per-process CLI initialization matching `dispatch()` in `main.rs`.
 pub fn cli_init(globals: &Globals) {
-    globals.extensions.clone().set_process();
     ba_supervisor::liveness::prune_stale_scratch_dirs(&session::runtime_root(globals));
     let gate = globals.clone();
     ba_core::dom::gpu_gate::install(move |workload| {
@@ -948,7 +939,6 @@ fn dispatch(argv: &[String]) -> i32 {
         }
     };
     let globals = parsed.globals;
-    globals.extensions.clone().set_process();
     // Remove scratch dirs left by dead daemons in this runtime; live owners and the current
     // process are never touched.
     ba_supervisor::liveness::prune_stale_scratch_dirs(&session::runtime_root(&globals));
@@ -1232,7 +1222,7 @@ pub fn run_command(globals: &Globals, command: &str, tokens: &[String]) -> i32 {
 fn daemon_command(
     globals: &Globals,
     command: &str,
-    mut params: Value,
+    params: Value,
     spec: &ba_spec::CommandSpec,
     status: bool,
 ) -> i32 {
@@ -1246,7 +1236,6 @@ fn daemon_command(
         }
         Ok(())
     };
-    ba_ext::Policy::forward(command, &mut params);
     // One keyed creation, or a command on a session still pending its reset, goes through the
     // shared logical path; every other call keeps the CLI's direct daemon flow.
     match session::logical_dispatch(globals, command, &params) {
@@ -1324,7 +1313,6 @@ fn daemon_command(
     };
     let restarted =
         can_start && !recovered && command != "session.ping" && session::park_stale(&resolved);
-    let ext_dir = ba_ext::env_extensions_project().map(|p| p.display().to_string());
     let wire_cmd = if status { "session.status" } else { command };
     let request_for = |session: &session::Session, cmd_name: &str| Request {
         id: Some("cli".to_string()),
@@ -1332,7 +1320,7 @@ fn daemon_command(
         params: params.clone(),
         token: session.token.clone(),
         protocol: ba_protocol::PROTOCOL_VERSION,
-        extensions: ext_dir.clone(),
+        extensions: None,
     };
     let request = |session: &session::Session| request_for(session, wire_cmd);
     // A clean upgrade and a concurrent idle park both hand off an
@@ -1883,7 +1871,7 @@ fn run_mcp(globals: &Globals, args: McpArgs) -> i32 {
         session_id: session,
         output_schema: !args.no_output_schema,
         edit,
-        extensions: args.extensions.or_else(ba_ext::env_extensions_project),
+        extensions: args.extensions,
     })
 }
 

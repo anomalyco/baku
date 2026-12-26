@@ -39,7 +39,6 @@ pub struct Globals {
     pub native_strict: bool,
     /// Serve the session from ba-daemon instead of in process (`--daemon`).
     pub daemon: bool,
-    pub extensions: ba_ext::Policy,
 }
 
 impl Globals {
@@ -335,9 +334,8 @@ const VALUE_GLOBALS: &[&str] = &[
     "runtime-dir",
     "request-key",
     "idle-shutdown",
-    "disable-extension",
 ];
-const BOOL_GLOBALS: &[&str] = &["pretty", "no-start", "no-default-extensions", "daemon"];
+const BOOL_GLOBALS: &[&str] = &["pretty", "no-start", "daemon"];
 
 fn is_global_name(name: &str) -> bool {
     VALUE_GLOBALS.contains(&name) || BOOL_GLOBALS.contains(&name)
@@ -435,11 +433,6 @@ pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
                 i += 1;
                 continue;
             }
-            "--no-default-extensions" => {
-                globals.extensions.defaults_enabled = false;
-                i += 1;
-                continue;
-            }
             "--native" | "--native-strict" => {
                 globals.native = true;
                 globals.native_strict |= arg == "--native-strict";
@@ -463,8 +456,7 @@ pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
             | "--token"
             | "--runtime-dir"
             | "--request-key"
-            | "--idle-shutdown"
-            | "--disable-extension" => {
+            | "--idle-shutdown" => {
                 let value = argv.get(i + 1).ok_or_else(|| {
                     CliError::parse(format!("{arg} expects a value"))
                         .with_hint("Example: ba --session hero session.ping")
@@ -738,16 +730,12 @@ pub fn subcommand_help(command: &str, first: Option<&String>) -> Option<&'static
             "The previous version stays available to running sessions. Restart clients to reload the bundled skill.\n"
         ),
         "extension" | "ext" => concat!(
-            "Usage: ba ext <install|list|describe|verify|remove|enable|disable> [OPTIONS]\n\n",
-            "Manage verified, BLAKE3-locked Baku extensions for a project:\n",
-            "  install <dir|archive> [--project DIR] [--grant e1,e2] [--fetch-assets]  verify & lock a package\n",
-            "  fetch [ID] [--project DIR]                             stage verified remote assets\n",
-            "  list [--project DIR]                                   origin, enabled and shadow status\n",
-            "  enable|disable ID|--all-defaults [--project DIR]        persist user or project policy\n",
-            "  list --query <q> [--limit 1..3] [--project DIR]        1-turn ranked search (max 3)\n",
-            "  describe <id|ext:sel> [--operation OP] [--full]        inspect one operation schema\n",
-            "  verify [--project DIR]                                 re-verify lock, blobs & index\n",
-            "  remove <id> [--project DIR]                            remove from lock & re-index\n"
+            "Usage: ba ext <native-list|call|state-get|state-set> [OPTIONS]\n\n",
+            "Inspect and invoke native ba-ext v2 extensions in the active session:\n",
+            "  native-list                                                          list loaded native v2 extensions\n",
+            "  call <op> [--hex <HEX> | --b64 <B64> | --file <PATH>]                invoke a registered v2 op\n",
+            "  state-get [entity] <slot_id>                                         read a binary state slot\n",
+            "  state-set <entity> <slot_id> [--hex <HEX> | --b64 <B64> | --file <PATH>]  write a binary state slot\n"
         ),
         "gpu" => {
             "Usage: ba gpu status | ba [--session NAME] gpu run -- PROGRAM [ARG...]\nRun an external GPU workload in the host queue. Baku renders and fluid solves already queue.\n"
@@ -1019,14 +1007,6 @@ fn apply_global(globals: &mut Globals, name: &str, value: Option<String>) -> Res
                 .with_hint("Pass --idle-shutdown 0 to disable idle shutdown.")
             })?;
             globals.idle_shutdown_secs = Some(secs);
-        }
-        "disable-extension" => globals
-            .extensions
-            .disable(&value)
-            .map_err(|e| CliError::parse(e.message))?,
-        "no-default-extensions" => {
-            globals.extensions.defaults_enabled =
-                !parse_bool(&value).ok_or_else(|| CliError::parse("expected true or false"))?
         }
         "pretty" => {
             globals.pretty = parse_bool(&value).ok_or_else(|| {

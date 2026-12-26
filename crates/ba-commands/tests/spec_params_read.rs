@@ -30,11 +30,6 @@ const HANDLED_ELSEWHERE: &[(&str, &str, &str)] = &[
     ),
     (
         "program.run",
-        "disable_extension",
-        "ba_ext::policy::ExtensionPolicy::from_params parses disable_extension",
-    ),
-    (
-        "program.run",
         "code",
         "CLI/MCP compiles Blood source to a trusted blood-cache plugin before RPC",
     ),
@@ -72,21 +67,6 @@ const HANDLED_ELSEWHERE: &[(&str, &str, &str)] = &[
         "program.run",
         "device",
         "CLI/MCP translates device into post_render.device",
-    ),
-    (
-        "program.run",
-        "no_default_extensions",
-        "ba_ext::policy::ExtensionPolicy::from_params parses no_default_extensions",
-    ),
-    (
-        "session.open",
-        "disable_extension",
-        "ba_ext::policy::ExtensionPolicy::from_params parses disable_extension",
-    ),
-    (
-        "session.open",
-        "no_default_extensions",
-        "ba_ext::policy::ExtensionPolicy::from_params parses no_default_extensions",
     ),
     (
         "bake.maps",

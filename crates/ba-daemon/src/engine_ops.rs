@@ -1332,7 +1332,6 @@ pub fn eng_new(opts_kv: &[(String, String)], direct_abi_tag: u64) -> Result<(u64
     let mut in_process_gpu = false;
     let mut has_idle_flag: Option<bool> = None;
     let mut idle_secs_val: Option<u64> = None;
-    let mut extensions = ba_ext::Policy::default();
 
     for (k, v) in opts_kv {
         match k.as_str() {
@@ -1366,14 +1365,6 @@ pub fn eng_new(opts_kv: &[(String, String)], direct_abi_tag: u64) -> Result<(u64
                 opts.max_jobs_retained = n.max(8);
             }
             "log_level" if !v.trim().is_empty() => opts.log_level = Some(v.clone()),
-            "no_default_extensions" => {
-                if parse_bool(v) {
-                    extensions.defaults_enabled = false;
-                }
-            }
-            "disable_extension" if !v.is_empty() => {
-                extensions.disable(v).map_err(|e| e.to_string())?;
-            }
             "park_on_idle" => {}
             _ => {}
         }
@@ -1402,7 +1393,6 @@ pub fn eng_new(opts_kv: &[(String, String)], direct_abi_tag: u64) -> Result<(u64
         gpu_flag = Some((true, "--in-process-gpu".into()));
     }
 
-    extensions.set_process();
     opts.socket_path = socket
         .unwrap_or_else(|| ba_supervisor::socket_path_for(&opts.runtime_root, &opts.session_id));
     if let Err(error) = ba_supervisor::check_socket_path(&opts.socket_path, &opts.runtime_root) {
@@ -2371,14 +2361,8 @@ pub unsafe fn eng_exec_bku1(
                 bku1_header_frame(id, &hdr)?
             }
             Call::ExtList { .. } => {
-                let hdr = match ext_list_json(None) {
-                    Ok(v) => {
-                        ok = true;
-                        v
-                    }
-                    Err(e) => json!({"error": e}),
-                };
-                bku1_header_frame(id, &hdr)?
+                ok = true;
+                bku1_header_frame(id, &json!({"extensions": []}))?
             }
             Call::ExtPanel { .. } | Call::ExtOverlay { .. } | Call::ExtInvoke { .. } => {
                 bku1_header_frame(
@@ -2411,24 +2395,6 @@ pub unsafe fn eng_exec_bku1(
     })
 }
 
-fn ext_list_json(extensions: Option<&str>) -> Result<Value, String> {
-    let project = session_rpc::resolve_extensions_project(extensions);
-    let registry = session_rpc::cached_registry(project).map_err(|e| e.to_string())?;
-    let mut items = Vec::new();
-    for m in registry.manifests().map_err(|e| e.to_string())? {
-        let mut item = json!({
-            "id": m.id,
-            "version": m.version,
-            "summary": m.summary,
-            "operations": m.operations.keys().collect::<Vec<_>>(),
-        });
-        if let Some(spec) = m.panel {
-            item["panel"] = json!(spec);
-        }
-        items.push(item);
-    }
-    Ok(json!({"extensions": items}))
-}
 
 // ---------------------------------------------------------------------------
 // BKU2 engine-side execution (`ba_eng_exec_bku2`)
@@ -2865,63 +2831,18 @@ pub unsafe fn eng_exec_bku2(handle: u64, kind: u32, payload: &[u8]) -> Result<Op
                         Err(_) => Err(("INTERNAL_ERROR".into(), "no reply".into())),
                     }
                 }
-                // 7 = NativeStudioPanel(has_character_tab: u8, selection_bsl, optional lp(ext_id))
+                // 7 = legacy v1 ExtPanel(has_character_tab: u8, selection_bsl, optional lp(ext_id))
                 7 => {
                     let _has_character_tab_hint = r.u8()? != 0;
-                    let selection = r.bsl()?;
-                    let ext_id = if r.remaining() >= 4 {
-                        let s = r.lp_str()?;
-                        if s.is_empty() { "baku.humanoid" } else { s }
-                    } else {
-                        "baku.humanoid"
-                    };
-                    (|| -> Result<Vec<u8>, String> {
-                        let project = session_rpc::resolve_extensions_project(None);
-                        let registry =
-                            session_rpc::cached_registry(project).map_err(|e| e.to_string())?;
-                        let spec = registry
-                            .panel(ext_id)
-                            .map_err(|e| e.to_string())?
-                            .ok_or_else(|| "no enabled panel".to_owned())?;
-                        let selector = registry
-                            .selector(ext_id, Some(&spec.state_op))
-                            .map_err(|e| e.to_string())?;
-                        let op = registry.resolve(&selector).map_err(|e| e.to_string())?;
-                        let mut input = json!({"selection": &selection});
-                        if op.schema["additionalProperties"] == false
-                            && op.schema["properties"].get("selection").is_none()
-                        {
-                            input = json!({});
-                        }
-                        op.validate_input(&input).map_err(|e| e.to_string())?;
-                        if ext_id == "baku.humanoid" {
-                            let has_character_tab =
-                                ["character_preset", "face", "skin", "hair", "dress"]
-                                    .iter()
-                                    .all(|op_name| spec.actions.iter().any(|a| a == op_name));
-                            let (tx, rx) = mpsc::channel();
-                            run_req(
-                                eng,
-                                Bku2ActorReq::NativeStudioPanel {
-                                    selection,
-                                    has_character_tab,
-                                    reply: tx,
-                                },
-                            );
-                            if let Ok(Ok((_rev, val))) = rx.recv()
-                                && ba_ext::validate_panel(&spec, &val).is_ok()
-                                && let Ok(bytes) =
-                                    binary::from_header(&val).and_then(|r| r.encode_body())
-                            {
-                                return Ok(bytes);
-                            }
-                        }
-                        Err(
-                            "v1 JavaScript extensions have been removed; use ba-ext v2 native Blood extensions"
-                                .to_owned(),
-                        )
-                    })()
-                    .map_err(|e| ("EXT_PANEL_ERROR".into(), e))
+                    let _selection = r.bsl()?;
+                    if r.remaining() >= 4 {
+                        let _ = r.lp_str()?;
+                    }
+                    Err((
+                        "EXT_PANEL_ERROR".into(),
+                        "v1 JavaScript extensions have been removed; use ba-ext v2 native Blood extensions"
+                            .into(),
+                    ))
                 }
                 // 8 = AnimKeysEdit(operation, raw_params_or_action_args, trace_id, seq)
                 8 => {
@@ -4866,9 +4787,8 @@ pub fn eng_proto(op: u32, payload: &[u8]) -> Result<OpReply, String> {
                 // 1 = BKU1 ExtList(id: u32, lp(extensions))
                 1 => {
                     let id = r.u32()?;
-                    let ext = r.lp_str()?;
-                    let val = ext_list_json((!ext.is_empty()).then_some(ext))?;
-                    Ok(OpReply::ok(bku1_header_frame(id, &val)?))
+                    let _ext = r.lp_str()?;
+                    Ok(OpReply::ok(bku1_header_frame(id, &json!({"extensions": []}))?))
                 }
                 other => Err(format!("unknown PROTO_BKU1_SESSION_RPC sub {other}")),
             }

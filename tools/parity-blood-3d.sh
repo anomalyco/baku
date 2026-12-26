@@ -454,7 +454,6 @@ start_daemon() {
     --socket "$sock" \
     --session "parity_${side}_${tag}" \
     --token "$tok" \
-    --no-default-extensions \
     --idle-shutdown 300 \
     >"$log" 2>&1 &
   local pid=$!

@@ -870,7 +870,6 @@ fn describe_tool_definition() -> Value {
                 "command": {"type": "string"},
                 "full": {"type": "boolean"},
                 "errors": {"type": "boolean"},
-                "query": {"type": "string"},
                 "topic": {"type":"string", "enum":guide_sections().map(|(name,_)|name).collect::<Vec<_>>()}
             }
         },

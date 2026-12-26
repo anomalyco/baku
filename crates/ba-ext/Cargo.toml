@@ -4,33 +4,13 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "Baku generic, domain-agnostic, 1-turn searchable extensions host (manifest, JCS+BLAKE3 integrity, lockfile, offline inverted index, verified ESM closure resolver)"
-
-[features]
-test-hooks = []
+description = "Baku generic native extension host (ba-ext v2 C11/Blood ABI, extension.toml discovery, and eval_v3 binary codecs)"
 
 [dependencies]
-ureq = { version = "=3.5.2", default-features = false, features = ["rustls"] }
-url = "2"
-tempfile.workspace = true
-blake3.workspace = true
-http = "1"
-sha2.workspace = true
-flate2.workspace = true
 libloading = "0.8"
 serde.workspace = true
-serde_json.workspace = true
 thiserror.workspace = true
 toml = "0.9"
-unicode-normalization.workspace = true
 
-[build-dependencies]
-blake3.workspace = true
-http = "1"
-sha2.workspace = true
-flate2.workspace = true
-serde.workspace = true
-serde_json.workspace = true
-thiserror.workspace = true
-unicode-normalization.workspace = true
+[dev-dependencies]
 tempfile.workspace = true

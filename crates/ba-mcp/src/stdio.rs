@@ -48,7 +48,7 @@ pub fn run_mcp_stdio(session_id: &str, output_schema: bool) -> i32 {
         session_id: session_id.to_string(),
         output_schema,
         edit: None,
-        extensions: ba_ext::env_extensions_project(),
+        extensions: None,
     })
 }
 
@@ -76,7 +76,6 @@ pub fn run_mcp_stdio_with_options(options: StdioOptions) -> i32 {
     client.extensions = options.extensions.clone();
     let mut server = McpServer::new(Box::new(SessionClient::new(client.clone())));
     server.set_output_schema(options.output_schema);
-    server.set_extensions_project(options.extensions);
     if let Some(project) = options.edit {
         server.enable_edit(project);
     }

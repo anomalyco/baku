@@ -11,157 +11,6 @@ const ANIM_EDIT_OPS: [&str; 5] = [
     "anim.clip.set_loop",
 ];
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct FileMetaStamp {
-    present: bool,
-    mtime_ns: u128,
-    len: u64,
-}
-
-fn stat_stamp(path: &std::path::Path) -> FileMetaStamp {
-    match std::fs::metadata(path) {
-        Ok(meta) => {
-            let mtime_ns = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map_or(0, |d| d.as_nanos());
-            FileMetaStamp {
-                present: true,
-                mtime_ns,
-                len: meta.len(),
-            }
-        }
-        Err(_) => FileMetaStamp {
-            present: false,
-            mtime_ns: 0,
-            len: 0,
-        },
-    }
-}
-
-struct CachedRegistryEntry {
-    lockfile_mtime_ns: u128,
-    lockfile_len: u64,
-    lockfile_blake3: [u8; 32],
-    project_policy: FileMetaStamp,
-    user_policy: FileMetaStamp,
-    registry: Arc<ba_ext::Registry>,
-}
-
-pub(crate) fn resolve_extensions_project(extensions: Option<&str>) -> Option<std::path::PathBuf> {
-    extensions
-        .filter(|v| !v.is_empty())
-        .map(std::path::PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("BAKU_SESSION_EXTENSIONS")
-                .map(std::path::PathBuf::from)
-                .filter(|p| p.is_absolute())
-        })
-        .or_else(ba_ext::env_extensions_project)
-}
-
-/// Process-wide `Arc<ba_ext::Registry>` cache keyed by
-/// `(canonical_project_path, lockfile_mtime_ns, lockfile_len, lockfile_blake3)`.
-///
-/// Stats `baku.extensions.lock` in `~1 us` and only re-hashes / reloads `ba_ext::Registry::new`
-/// when `(mtime_ns, len)` (or policy file metadata) actually changed.
-pub(crate) fn cached_registry(
-    project: Option<std::path::PathBuf>,
-) -> io::Result<Arc<ba_ext::Registry>> {
-    use std::collections::HashMap;
-
-    static CACHE: OnceLock<Mutex<HashMap<Option<std::path::PathBuf>, CachedRegistryEntry>>> =
-        OnceLock::new();
-
-    let canonical_key = project
-        .as_ref()
-        .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()));
-    let lock_path = canonical_key
-        .as_ref()
-        .map(|dir| dir.join(ba_ext::LOCKFILE_NAME));
-    let lock_stamp = lock_path
-        .as_deref()
-        .map_or(
-            FileMetaStamp {
-                present: false,
-                mtime_ns: 0,
-                len: 0,
-            },
-            stat_stamp,
-        );
-    let project_policy = canonical_key
-        .as_ref()
-        .map(|dir| dir.join(".baku").join("extensions").join("policy.json"))
-        .as_deref()
-        .map_or(
-            FileMetaStamp {
-                present: false,
-                mtime_ns: 0,
-                len: 0,
-            },
-            stat_stamp,
-        );
-    let user_policy = ba_ext::user_extensions_config_path()
-        .as_deref()
-        .map_or(
-            FileMetaStamp {
-                present: false,
-                mtime_ns: 0,
-                len: 0,
-            },
-            stat_stamp,
-        );
-
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    {
-        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = guard.get(&canonical_key)
-            && entry.lockfile_mtime_ns == lock_stamp.mtime_ns
-            && entry.lockfile_len == lock_stamp.len
-            && entry.project_policy == project_policy
-            && entry.user_policy == user_policy
-        {
-            return Ok(Arc::clone(&entry.registry));
-        }
-    }
-
-    let lockfile_blake3 = match lock_path.as_deref() {
-        Some(path) if lock_stamp.present => {
-            let bytes = std::fs::read(path)?;
-            *blake3::hash(&bytes).as_bytes()
-        }
-        _ => [0u8; 32],
-    };
-
-    {
-        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = guard.get_mut(&canonical_key)
-            && entry.lockfile_blake3 == lockfile_blake3
-            && entry.project_policy == project_policy
-            && entry.user_policy == user_policy
-        {
-            entry.lockfile_mtime_ns = lock_stamp.mtime_ns;
-            entry.lockfile_len = lock_stamp.len;
-            return Ok(Arc::clone(&entry.registry));
-        }
-    }
-
-    let registry = Arc::new(ba_ext::Registry::new(project, &Value::Null).map_err(io::Error::other)?);
-    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-    guard.insert(
-        canonical_key,
-        CachedRegistryEntry {
-            lockfile_mtime_ns: lock_stamp.mtime_ns,
-            lockfile_len: lock_stamp.len,
-            lockfile_blake3,
-            project_policy,
-            user_policy,
-            registry: Arc::clone(&registry),
-        },
-    );
-    Ok(registry)
-}
 
 pub(crate) const BKU2_ANIM_EDIT_OPS: [&str; 5] = ANIM_EDIT_OPS;
 
@@ -183,8 +32,6 @@ pub(super) fn serve_binary(
     tx: &Sender<ActorMsg>,
     call: Call,
 ) -> io::Result<()> {
-    let project = resolve_extensions_project(None);
-
     if call.session() != Some(&shared.session_id) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
@@ -194,20 +41,18 @@ pub(super) fn serve_binary(
         .transpose()
         .map_err(io::Error::other)?;
     match call {
-        Call::SetFrame { frame, .. } => {
-            return dispatch(
-                out,
-                shared,
-                tx,
-                Request::new("scene.set_frame", json!({"frame":frame})),
-                Work::SetFrame(frame),
-                ReplyKind::Raw,
-            );
-        }
+        Call::SetFrame { frame, .. } => dispatch(
+            out,
+            shared,
+            tx,
+            Request::new("scene.set_frame", json!({"frame":frame})),
+            Work::SetFrame(frame),
+            ReplyKind::Raw,
+        ),
         Call::AnimKeysList { .. } => {
             let req = Request::new("anim.keys.list", json!({}));
             let admitted = admit(&req).map_err(io::Error::other)?;
-            return dispatch(out, shared, tx, req, Work::Panel(admitted), ReplyKind::Raw);
+            dispatch(out, shared, tx, req, Work::Panel(admitted), ReplyKind::Raw)
         }
         Call::AnimKeysEdit {
             operation, input, ..
@@ -220,101 +65,23 @@ pub(super) fn serve_binary(
             }
             let req = Request::new(&operation, input.into_input());
             let admitted = admit(&req).map_err(io::Error::other)?;
-            return dispatch(
+            dispatch(
                 out,
                 shared,
                 tx,
                 req,
                 Work::Invoke(admitted),
                 ReplyKind::AnimEdit,
-            );
-        }
-        _ => {}
-    }
-    let registry = cached_registry(project.clone())?;
-    #[derive(Clone, Copy, PartialEq)]
-    enum ExtKind {
-        Panel,
-        Overlay,
-        Invoke,
-    }
-    let (id, operation, mut input, ext_kind) = match call {
-        Call::ExtList { .. } => {
-            let mut items = vec![];
-            for m in registry.manifests().map_err(io::Error::other)? {
-                let mut item = json!({"id":m.id,"version":m.version,"summary":m.summary,"operations":m.operations.keys().collect::<Vec<_>>()});
-                if let Some(spec) = m.panel {
-                    item["panel"] = json!(spec);
-                }
-                items.push(item);
-            }
-            return out.message(&json!({"extensions":items}));
-        }
-        Call::ExtPanel { id, selection, .. } => {
-            let spec = registry
-                .panel(&id)
-                .map_err(io::Error::other)?
-                .ok_or_else(|| io::Error::other("no enabled panel"))?;
-            (
-                id,
-                spec.state_op,
-                json!({"selection":selection}),
-                ExtKind::Panel,
             )
         }
-        Call::ExtOverlay { id, selection, .. } => {
-            let spec = registry
-                .panel(&id)
-                .map_err(io::Error::other)?
-                .ok_or_else(|| io::Error::other("no enabled panel"))?;
-            let op = spec
-                .overlay_op
-                .clone()
-                .ok_or_else(|| io::Error::other("panel declares no overlay_op"))?;
-            (id, op, json!({"selection":selection}), ExtKind::Overlay)
+        Call::ExtList { .. } => out.message(&json!({"extensions": []})),
+        Call::ExtPanel { .. } | Call::ExtOverlay { .. } | Call::ExtInvoke { .. } => {
+            Err(io::Error::other(
+                "v1 JavaScript extensions have been removed; use ba-ext v2 native Blood extensions",
+            ))
         }
-        Call::ExtInvoke {
-            id,
-            operation,
-            input,
-            ..
-        } => (id, operation, input.into_input(), ExtKind::Invoke),
-        _ => return Err(io::ErrorKind::InvalidInput.into()),
-    };
-    let read = ext_kind != ExtKind::Invoke;
-    let selector = registry
-        .selector(&id, Some(&operation))
-        .map_err(io::Error::other)?;
-    let op = registry.resolve(&selector).map_err(io::Error::other)?;
-    let panel = op.package.manifest.panel.clone();
-    let panel_ok = match (ext_kind, &panel) {
-        (ExtKind::Panel, Some(p)) => op.op == operation && operation == p.state_op,
-        (ExtKind::Overlay, Some(p)) => {
-            op.op == operation && p.overlay_op.as_deref() == Some(operation.as_str())
-        }
-        (ExtKind::Invoke, _) => true,
-        _ => false,
-    };
-    if op.id != id || op.op != operation || !panel_ok {
-        return Err(io::Error::other("INDEX_CHANGED"));
+        _ => Err(io::ErrorKind::InvalidInput.into()),
     }
-    // A global state operation can explicitly reject extra properties.
-    // Never discard a selection that was declared but failed its constraints.
-    if read
-        && op.schema["additionalProperties"] == false
-        && op.schema["properties"].get("selection").is_none()
-    {
-        input = json!({});
-    }
-    // Brief adapters normalize first. The verified facade validates their
-    // result before calling the operation, exactly as for a named script call.
-    if !(op.has_brief_adapter && input["brief"].is_string()) {
-        op.validate_input(&input).map_err(io::Error::other)?;
-    }
-    let _ = (out, shared, tx, project, selector, input, read, panel, ext_kind);
-    Err(io::Error::other(
-        "v1 JavaScript extensions have been removed; use ba-ext v2 native Blood extensions",
-    ))
 }
 
 fn dispatch(

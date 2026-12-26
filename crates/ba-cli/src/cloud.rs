@@ -461,7 +461,6 @@ fn render(g: &Globals, args: &[String]) -> Result<i32> {
     if std::env::var_os("BAKU_NO_AUTO_BAKE").is_some_and(|v| v == "1") {
         params["auto_bake"] = false.into();
     }
-    ba_ext::Policy::forward(cmd, &mut params);
     let resolved = (|| {
         session::logical_dispatch(g, "session.info", &json!({}))?;
         crate::native::handoff_to_daemon_if_native(
@@ -503,7 +502,7 @@ fn render(g: &Globals, args: &[String]) -> Result<i32> {
         params: preflight_params,
         token: session.token.clone(),
         protocol: ba_protocol::PROTOCOL_VERSION,
-        extensions: ba_ext::env_extensions_project().map(|p| p.display().to_string()),
+        extensions: None,
     };
     let preflight_info = match client::Client::connect(&session.socket_path)
         .and_then(|mut c| c.call(&preflight_req))
@@ -583,7 +582,7 @@ fn render(g: &Globals, args: &[String]) -> Result<i32> {
         params,
         token: session.token.clone(),
         protocol: ba_protocol::PROTOCOL_VERSION,
-        extensions: ba_ext::env_extensions_project().map(|p| p.display().to_string()),
+        extensions: None,
     };
     let response = client::Client::connect(&session.socket_path).and_then(|mut c| c.call(&req));
     drop(lease);

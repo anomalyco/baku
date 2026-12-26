@@ -258,8 +258,6 @@ impl BlenderClient {
     ) -> (Result<Value, ClientError>, bool) {
         self.next_id += 1;
         let id = format!("mcp-{}", self.next_id);
-        let mut params = params;
-        ba_ext::Policy::forward(cmd, &mut params);
         let request = Request {
             id: Some(id),
             cmd: cmd.to_string(),

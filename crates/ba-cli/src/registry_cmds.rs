@@ -108,8 +108,6 @@ Global flags (anywhere before --)
   --native                 Use ba-core when supported
   --native-strict          Require native execution
   --daemon                 Serve the session from ba-daemon
-  --no-default-extensions  Skip default extensions
-  --disable-extension ID   Disable one extension (repeatable)
   -p, --pretty             Pretty-print JSON
   -h, --help               Show this summary
   -V, --version            Print the version

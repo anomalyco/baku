@@ -16,8 +16,6 @@ fn usage() {
          Usage: ba-daemon [OPTIONS]\n\
          \n\
          Options:\n\
-           --no-default-extensions   Disable all bundled extensions\n\
-           --disable-extension ID    Disable an extension (repeatable)\n\
            --socket PATH            Local socket to listen on (default: <runtime folder>/sockets/<session>.sock)\n\
            --session NAME           Session id reported by session.info (default 'default')\n\
            --token TOKEN            Required request token (or BAKU_TOKEN)\n\
@@ -101,22 +99,10 @@ fn main() {
         opts.config_path = Some(PathBuf::from(raw));
     }
 
-    let mut extensions = ba_ext::Policy::default();
     let mut socket = None;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
-            "--no-default-extensions" => {
-                extensions.defaults_enabled = false;
-                index += 1;
-            }
-            "--disable-extension" if index + 1 < args.len() => {
-                if let Err(e) = extensions.disable(&args[index + 1]) {
-                    eprintln!("ba-daemon: {e}");
-                    std::process::exit(2);
-                }
-                index += 2;
-            }
             "--socket" if index + 1 < args.len() => {
                 socket = Some(PathBuf::from(&args[index + 1]));
                 index += 2;
@@ -201,7 +187,6 @@ fn main() {
         }
         gpu_flag = Some((true, "--in-process-gpu".into()));
     }
-    extensions.set_process();
     // Without --socket, the session's socket is where a supervisor would put it.
     opts.socket_path = socket
         .unwrap_or_else(|| ba_supervisor::socket_path_for(&opts.runtime_root, &opts.session_id));

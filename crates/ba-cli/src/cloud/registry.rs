@@ -77,7 +77,7 @@ fn read<T: DeserializeOwned>(path: &Path) -> Result<T> {
     let parsed = serde_json::from_str(text).map_err(|_| invalid())?;
     // Serde rejects duplicate struct fields, but maps (including body
     // destinations and machine presets) otherwise silently take the last one.
-    ba_ext::parse_json_strict(text).map_err(|_| invalid())?;
+    super::http::parse_json_strict(text).map_err(|_| invalid())?;
     Ok(parsed)
 }
 

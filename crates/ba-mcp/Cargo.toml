@@ -9,7 +9,6 @@ farm = ["ba-protocol/farm", "ba-supervisor/farm"]
 
 [dependencies]
 ba-edit = { path = "../ba-edit" }
-ba-ext = { path = "../ba-ext" }
 ba-protocol = { path = "../ba-protocol" }
 ba-spec = { path = "../ba-spec" }
 ba-supervisor = { path = "../ba-supervisor" }

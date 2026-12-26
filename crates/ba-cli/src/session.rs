@@ -740,7 +740,7 @@ pub(crate) fn call_logical(
         token: globals.token.clone(),
         autostart: !globals.no_start,
         respect_env: std::env::var_os("BAKU_SOCKET").is_none(),
-        extensions: ba_ext::env_extensions_project(),
+        extensions: None,
         ..Default::default()
     };
     ba_mcp::logical_call(options, command, params.clone(), key).map_err(client_error)
