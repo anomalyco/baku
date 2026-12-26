@@ -91,7 +91,7 @@ fn mesh(fixture: &str) -> (Vec<f32>, Vec<i32>, Vec<f32>) {
     (xyz, triangles, uv)
 }
 
-const BSG_REGISTRY: &str = "d51791ef8508e3a4a45f4014baea6a4d97f95c0067e5331d6b3ac9853d3ad5b8";
+const BSG_REGISTRY: &str = "29455b3502884d207ee8a7609a5d27de6e958842b93cef3b6ce1824f56573524";
 const REGISTRY: &str = "fcb5f99e5bf13b511bdc18bd4d8b662765642b52ea2ba5b3231f2759e7f367b3";
 
 #[test]

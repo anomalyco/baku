@@ -122,7 +122,7 @@ impl Variant {
             mixed: seq.mixed,
             phase_sss: seq.phase_sss,
             foam: seq.foam,
-            legacy: seq.legacy_foam(),
+            legacy: false,
             thin: false,
         }
     }

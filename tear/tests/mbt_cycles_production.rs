@@ -14,7 +14,7 @@ mod fixture;
 mod oracle;
 
 const ENTITY: &str = "1142534733420102030405060708090a";
-const REGISTRY: &str = "d51791ef8508e3a4a45f4014baea6a4d97f95c0067e5331d6b3ac9853d3ad5b8";
+const REGISTRY: &str = "29455b3502884d207ee8a7609a5d27de6e958842b93cef3b6ce1824f56573524";
 
 fn mesh(kind: &str) -> (Vec<f32>, Vec<i32>, Vec<f32>) {
     if matches!(kind, "bake" | "collapsed" | "outside" | "subpixel") {

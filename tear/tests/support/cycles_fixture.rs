@@ -88,10 +88,10 @@ struct Store {
 
 impl Store {
     fn new() -> Self {
-        // ba_scene_graph::wire::SCHEMA at 88041346. Keep Tear independent
+        // Current ba_scene_graph::wire::SCHEMA. Keep Tear independent
         // of a workspace dependency on the native graph crate.
         let schema = blake3::Hash::from_hex(
-            "ad6a2330d40d50ae7cc03d1aed12ea804522791d3bf0f8983d04660e2a270e1f",
+            "6e9887d3e7bf01514940c55d1ed7b753f9bb5712c0ae7d9b94b9d3810f93141d",
         )
         .unwrap();
         Self {
@@ -608,7 +608,7 @@ pub(super) struct Extended {
 #[allow(dead_code)]
 pub(super) fn extended(dir: &Path, scene: Extended) {
     let registry =
-        *blake3::Hash::from_hex("48b687296218cec2c29d3feadd7148124a2d439c710e73d31186fdc1f872add9")
+        *blake3::Hash::from_hex("29455b3502884d207ee8a7609a5d27de6e958842b93cef3b6ce1824f56573524")
             .unwrap()
             .as_bytes();
     let kind = if scene.volume_padding == 0 {
@@ -723,7 +723,7 @@ pub fn write(dir: &Path, fixture: &str, registry: [u8; 32], bad_node: bool) -> [
 #[allow(dead_code)]
 pub fn farm_frame(dir: &Path, revision: u64, shift: f32) {
     let registry =
-        *blake3::Hash::from_hex("d51791ef8508e3a4a45f4014baea6a4d97f95c0067e5331d6b3ac9853d3ad5b8")
+        *blake3::Hash::from_hex("29455b3502884d207ee8a7609a5d27de6e958842b93cef3b6ce1824f56573524")
             .unwrap()
             .as_bytes();
     build(
@@ -827,7 +827,7 @@ pub fn transition(
 
 fn live_scene(dir: &Path, revision: u64, live: Live) -> Hash {
     let registry =
-        *blake3::Hash::from_hex("d51791ef8508e3a4a45f4014baea6a4d97f95c0067e5331d6b3ac9853d3ad5b8")
+        *blake3::Hash::from_hex("29455b3502884d207ee8a7609a5d27de6e958842b93cef3b6ce1824f56573524")
             .unwrap()
             .as_bytes();
     build(
@@ -874,11 +874,6 @@ fn build(
     let mut dimensions = [512, 512];
     let mut padding = 0;
     if let Some(ext) = &live.extended {
-        store.schema = *blake3::Hash::from_hex(
-            "13505b81a9dacc0fb6c5aa8ba2f2480b111f99ff02afe3b054bc61d61ee837a8",
-        )
-        .unwrap()
-        .as_bytes();
         dimensions = ext.dimensions;
         padding = ext.volume_padding;
     }

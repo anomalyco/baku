@@ -421,7 +421,7 @@ fn cached_slab_corruption_fails_closed() {
     };
     let dir = tempfile::tempdir().unwrap();
     let registry =
-        *blake3::Hash::from_hex("d51791ef8508e3a4a45f4014baea6a4d97f95c0067e5331d6b3ac9853d3ad5b8")
+        *blake3::Hash::from_hex("29455b3502884d207ee8a7609a5d27de6e958842b93cef3b6ce1824f56573524")
             .unwrap()
             .as_bytes();
     fixture::write(dir.path(), "cube", registry, false);

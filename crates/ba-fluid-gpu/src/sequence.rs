@@ -831,9 +831,6 @@ impl Sequence {
         self.filtered_drops()
             && (layer == Layer::Spray || (layer == Layer::Liquid && self.output.no_mesh))
     }
-    pub fn legacy_foam(&self) -> bool {
-        false
-    }
     fn scalar_track(&self) -> bool {
         !self.output.no_mesh && (self.mixed || self.foam.is_some())
     }

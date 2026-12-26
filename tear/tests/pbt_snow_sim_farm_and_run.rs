@@ -7,7 +7,7 @@
 //! - PR #548: packed binary `ba-frames` EXR / multi-layer EXR round-trip and
 //!   prune, `colorInteropID` + Rec.709/D65 chromaticities, per-camera sequence
 //!   digest isolation, and pure-binary `BKU1` `0x0f`/`0x10`/`0x1a` codecs.
-//! - PR #549: `BSNOW002` chunk-dedup + zstd and `BSNOW001` compat, `BFLUID01`
+//! - PR #549: `BSNOW002` chunk-dedup + zstd (rejecting standalone `BSNOW001`), `BFLUID01`
 //!   round-trip and bounded RAM LRU caches, `camera_key_target` non-snapshot
 //!   invariant, `ba run` CLI args hash invariance and sibling module
 //!   invalidation, typed zero-JSON `ba edit` CLI and unified `ba guide` /
@@ -1242,9 +1242,9 @@ fn pbt_bku1_render_opcodes_codec_and_validation() {
     .check();
 }
 
-/// P-SFR-7: `BSNOW002` chunk-dedup + zstd and `BSNOW001` compat (PR #549).
+/// P-SFR-7: `BSNOW002` chunk-dedup + zstd and standalone `BSNOW001` rejection (PR #549).
 #[tear_pbt::test(profile = "pr")]
-fn pbt_bsnow002_chunk_dedup_zstd_and_bsnow001_compat() {
+fn pbt_bsnow002_chunk_dedup_zstd_and_bsnow001_rejection() {
     let cases = r#gen::tuple((
         r#gen::u32_range(3..=5),
         r#gen::u32_range(64..=1024),
@@ -1255,7 +1255,7 @@ fn pbt_bsnow002_chunk_dedup_zstd_and_bsnow001_compat() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("snow");
         let static_z = static_cm as f32 * 0.01;
-        let mut total_v1_bytes = 0u64;
+        let mut total_inner_bytes = 0u64;
         let mut total_raw_bytes = 0u64;
         let mut total_refs = 0usize;
         let mut per_frame_refs = Vec::new();
@@ -1266,15 +1266,14 @@ fn pbt_bsnow002_chunk_dedup_zstd_and_bsnow001_compat() {
             total_raw_bytes += (orig.mesh.positions.len() * (12 + 12 + 16 + 12 + 16 + 4)
                 + orig.mesh.indices.len() * 4) as u64;
 
-            let v1 = cache::encode(&orig).unwrap();
-            prop_assert_eq!(&v1[..8], &cache::MAGIC);
-            total_v1_bytes += v1.len() as u64;
-            let dec_v1 = cache::decode(&v1).unwrap();
-
             let v2_inline = cache::encode_v2(&orig).unwrap();
             prop_assert_eq!(&v2_inline[..8], &cache::MAGIC_V2);
+            prop_assert!(cache::referenced_chunks(&v2_inline).unwrap().is_empty());
+            // Bytes 24..32 carry the uncompressed inner BSNOW001 payload length.
+            total_inner_bytes += u64::from_le_bytes(v2_inline[24..32].try_into().unwrap());
             let dec_v2_inline = cache::decode(&v2_inline).unwrap();
-            prop_assert_eq!(dec_v2_inline.mesh.positions, dec_v1.mesh.positions);
+            prop_assert_eq!(dec_v2_inline.frame, f);
+            prop_assert_eq!(dec_v2_inline.mesh.positions.len(), orig.mesh.positions.len());
 
             let path = cache::write_frame(&dir, &orig).unwrap();
             let disk_bytes = fs::read(&path).unwrap();
@@ -1284,18 +1283,15 @@ fn pbt_bsnow002_chunk_dedup_zstd_and_bsnow001_compat() {
             total_refs += refs.len();
             per_frame_refs.push(refs.into_iter().collect::<BTreeSet<_>>());
 
-            let hdr_v1 = cache::header(&v1).unwrap();
-            prop_assert_eq!(hdr_v1.frame, f);
-            prop_assert_eq!(hdr_v1.vertex_count as usize, orig.mesh.positions.len());
             prop_assert_eq!(
                 &disk_bytes[32..32 + cache::HEADER_SIZE],
-                &v1[..cache::HEADER_SIZE]
+                &v2_inline[32..32 + cache::HEADER_SIZE]
             );
             prop_assert!(cache::has_frame(&dir, f));
 
             let dec_disk = cache::read_frame(&dir, f).unwrap();
-            prop_assert_eq!(dec_disk.mesh.positions, dec_v1.mesh.positions);
-            prop_assert_eq!(dec_disk.mesh.normals, dec_v1.mesh.normals);
+            prop_assert_eq!(dec_disk.mesh.positions, dec_v2_inline.mesh.positions);
+            prop_assert_eq!(dec_disk.mesh.normals, dec_v2_inline.mesh.normals);
             prop_assert_eq!(dec_disk.mesh.indices, orig.mesh.indices);
             prop_assert_eq!(dec_disk.air.len(), orig.air.len());
             for (a, b) in orig.mesh.positions.iter().zip(&dec_disk.mesh.positions) {
@@ -1323,25 +1319,30 @@ fn pbt_bsnow002_chunk_dedup_zstd_and_bsnow001_compat() {
 
         let disk_total = dir_total_bytes(&dir);
         prop_assert!(
-            disk_total < total_v1_bytes && disk_total < total_raw_bytes,
-            "P-SFR-7: expected strong compression: disk={disk_total} v1={total_v1_bytes} raw={total_raw_bytes}"
+            disk_total < total_inner_bytes && disk_total < total_raw_bytes,
+            "P-SFR-7: expected strong compression: disk={disk_total} inner={total_inner_bytes} raw={total_raw_bytes}"
         );
 
-        // BSNOW001 placed on disk must also be read cleanly by cache::read_frame.
-        let legacy_frame = make_small_snow_frame(99, 2, 0.75);
-        fs::write(
-            dir.join(cache::frame_name(99)),
-            cache::encode(&legacy_frame).unwrap(),
-        )
-        .unwrap();
-        let legacy_dec = cache::read_frame(&dir, 99).unwrap();
-        prop_assert_eq!(legacy_dec.frame, 99);
-        prop_assert_eq!(legacy_dec.mesh.indices, legacy_frame.mesh.indices);
+        // Inline BSNOW002 placed on disk reads cleanly; standalone BSNOW001 is rejected.
+        let inline_frame = make_small_snow_frame(99, 2, 0.75);
+        let inline_bytes = cache::encode_v2(&inline_frame).unwrap();
+        fs::write(dir.join(cache::frame_name(99)), &inline_bytes).unwrap();
+        let inline_dec = cache::read_frame(&dir, 99).unwrap();
+        prop_assert_eq!(inline_dec.frame, 99);
+        prop_assert_eq!(inline_dec.mesh.indices, inline_frame.mesh.indices);
+
+        let inner_v1 = &inline_bytes[32..32 + cache::HEADER_SIZE];
+        prop_assert_eq!(&inner_v1[..8], b"BSNOW001");
+        prop_assert!(cache::decode(inner_v1).is_err());
+        prop_assert!(cache::referenced_chunks(inner_v1).is_err());
+        fs::write(dir.join(cache::frame_name(100)), inner_v1).unwrap();
+        prop_assert!(!cache::has_frame(&dir, 100));
+        prop_assert!(cache::read_frame(&dir, 100).is_err());
     })
     .seed(0x5490_0007)
     .runs(6)
     .property_id("P-SFR-7")
-    .title("BSNOW002 deduplicates static chunks with zstd and preserves BSNOW001 compatibility")
+    .title("BSNOW002 deduplicates static chunks with zstd and rejects standalone BSNOW001")
     .check();
 }
 

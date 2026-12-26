@@ -1478,7 +1478,7 @@ impl Proxy {
             time: seq.sample_time(frame),
             mixed: liquid && seq.mixed,
             foam: liquid && seq.foam.is_some(),
-            current: liquid && !seq.legacy_foam(),
+            current: liquid,
         })
     }
 
