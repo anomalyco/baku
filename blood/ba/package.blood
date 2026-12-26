@@ -16,7 +16,7 @@ Package {
             ]
         }
         linux: Link {
-            libs: ["ba_ffi"]
+            libs: ["ba_ffi", "pthread", "dl"]
             ld_flags: [
                 "-Wl,-rpath,$$ORIGIN"
                 "-Wl,-rpath,$$ORIGIN/lib"
