@@ -503,4 +503,13 @@ mod tests {
         cloud_only.providers.clear();
         assert!(cloud_only.validate().is_err());
     }
+
+    #[test]
+    fn hybrid_example_primary_workload_sized_for_gpu_fault_windows() {
+        let hybrid = Config::parse(include_str!("../examples/hybrid-lan-cloud.toml")).unwrap();
+        let primary = &hybrid.workloads[0];
+        assert_eq!((primary.width, primary.height), (1280, 720));
+        assert_eq!(primary.samples, 256);
+        assert_eq!(primary.frames, 120);
+    }
 }

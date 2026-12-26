@@ -7,19 +7,66 @@ mod scenarios;
 pub mod workloads;
 
 use anyhow::{Context, Result, ensure};
+use ba_ui_rpc::binary::farm::Snapshot;
 use config::{Config, Profile, Workload};
 use process::{Process, capture, isolated, stop_broker};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     cell::{Cell, RefCell},
-    fs,
+    fs, io,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::atomic::{AtomicBool, Ordering},
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+
+/// Dedicated session name for the cloud-only Home broker hold invite.
+/// `ba-daemon` binds pending invites to the session's document generation
+/// without spawning a session daemon; keeping it distinct from `"chaos"`
+/// prevents `session.reset` from invalidating the hold.
+const HOLD_INVITE_SESSION: &str = "chaos-hold";
+/// `ba-farm` keeps unredeemed (`Binding::Pending`) invites live for 300 s
+/// regardless of `lifetime_s`, so renew well before expiry.
+const HOLD_INVITE_RENEW_AFTER: Duration = Duration::from_secs(120);
+/// `ba-daemon --farm-admin invite` accepts lifetimes in `1..=86_400` seconds.
+const MAX_INVITE_LIFETIME_S: u64 = 86_400;
+
+fn hold_invite_ttl_s(timeout_s: u64) -> u64 {
+    timeout_s.clamp(60, MAX_INVITE_LIFETIME_S)
+}
+
+pub(crate) fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+pub(crate) fn status_published_at_ms(rt: &Path) -> Option<u64> {
+    let bytes = fs::read(rt.join("farm/status.json")).ok()?;
+    let doc: Value = serde_json::from_slice(&bytes).ok()?;
+    if doc["snapshot"]["role"] != "home" {
+        return None;
+    }
+    doc.get("published_at_ms").and_then(Value::as_u64)
+}
+
+pub(crate) fn is_transient_watch_error(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause.downcast_ref::<io::Error>().is_some_and(|e| {
+            matches!(
+                e.kind(),
+                io::ErrorKind::ConnectionRefused
+                    | io::ErrorKind::NotFound
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::UnexpectedEof
+                    | io::ErrorKind::BrokenPipe
+            )
+        })
+    })
+}
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
@@ -44,6 +91,7 @@ struct Harness {
     private: tempfile::TempDir,
     viewers: Vec<RefCell<lan::Viewer>>,
     cloud_pending: Cell<bool>,
+    hold_invite: RefCell<Option<(String, Instant)>>,
     resumed: RefCell<Option<Child>>,
     closed: bool,
     store: bool,
@@ -109,6 +157,7 @@ impl Harness {
             home_id: String::new(),
             viewers: vec![],
             cloud_pending: Cell::new(false),
+            hold_invite: RefCell::new(None),
             resumed: RefCell::new(None),
             closed: false,
             store: false,
@@ -128,22 +177,13 @@ impl Harness {
                 .to_owned();
             h.ready()?;
         } else if !h.cfg.providers.is_empty() {
-            // Cloud-only topology: bootstrap the Home broker via a short-lived
-            // invite (immediately revoked) so BKU1 FarmWatch and status work
-            // before any cloud pod connects.
-            let daemon = lan::resolve_local_daemon(&h.cfg.home.ba_bin);
-            let out = isolated(&h, daemon.to_str().context("daemon path")?)
-                .args(["--farm-admin", "invite", "chaos", "60"])
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .output()
-                .context("bootstrapping cloud-only Home broker")?;
-            ensure!(out.status.success(), "failed to bootstrap Home broker");
-            if let Ok(v) = serde_json::from_slice::<Value>(&out.stdout)
-                && let Some(id) = v["id"].as_str()
-            {
-                let _ = h.ba(&["worker", "revoke", id]);
-            }
+            // Cloud-only topology: keep a pending hold invite alive until
+            // `Harness::cleanup()`. Immediately revoking the last invite makes
+            // `ba-daemon` observe `!home.active()` and shut down the broker,
+            // removing `watch.sock` before scenarios start.
+            let started_ms = now_unix_ms();
+            h.issue_hold_invite(false)?;
+            h.wait_home_broker_ready(started_ms, false)?;
             if let Ok(bytes) = fs::read(base.join("baku/workers.json"))
                 && let Ok(trust) = serde_json::from_slice::<Value>(&bytes)
                 && let Some(id) = trust["self_id"].as_str()
@@ -196,6 +236,156 @@ impl Harness {
             self.pause(Duration::from_millis(150))
                 .context("waiting for idle workers")?;
         }
+    }
+    fn is_cloud_only(&self) -> bool {
+        self.workers.is_empty() && !self.cfg.providers.is_empty()
+    }
+    fn issue_hold_invite(&self, revoke_previous: bool) -> Result<String> {
+        let daemon = lan::resolve_local_daemon(&self.cfg.home.ba_bin);
+        let ttl = hold_invite_ttl_s(self.cfg.run.timeout_s).to_string();
+        // `--farm-admin invite` requires a real stdout pipe (not a regular file).
+        let out = isolated(self, daemon.to_str().context("daemon path")?)
+            .args(["--farm-admin", "invite", HOLD_INVITE_SESSION, &ttl])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+            .context("bootstrapping cloud-only Home broker")?;
+        ensure!(out.status.success(), "failed to bootstrap Home broker");
+        let parsed: Value =
+            serde_json::from_slice(&out.stdout).context("invalid hold invite reply")?;
+        let id = parsed["id"]
+            .as_str()
+            .context("hold invite reply missing id")?
+            .to_owned();
+        let prev = self
+            .hold_invite
+            .borrow_mut()
+            .replace((id.clone(), Instant::now()));
+        if revoke_previous && let Some((old_id, _)) = prev {
+            // Revoke the previous hold only after the replacement is live so
+            // `home.active()` never dips to false during renewal.
+            self.revoke_hold_invite(&old_id);
+        }
+        Ok(id)
+    }
+    fn revoke_hold_invite(&self, id: &str) {
+        let daemon = lan::resolve_local_daemon(&self.cfg.home.ba_bin);
+        let Some(daemon_str) = daemon.to_str() else {
+            return;
+        };
+        let Ok(mut child) = isolated(self, daemon_str)
+            .args(["--farm-admin", "revoke", id])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            return;
+        };
+        let end = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < end {
+            if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    fn wait_home_broker_ready(
+        &self,
+        started_ms: u64,
+        check_resumed_child: bool,
+    ) -> Result<Snapshot> {
+        let wait_until = Instant::now() + Duration::from_secs(60);
+        let mut last_err: Option<String> = None;
+        loop {
+            self.check()?;
+            if check_resumed_child
+                && let Some(status) = self
+                    .resumed
+                    .borrow_mut()
+                    .as_mut()
+                    .context("missing resumed Home broker handle")?
+                    .try_wait()?
+            {
+                anyhow::bail!("Home broker restart exited early ({status})");
+            }
+            let status_fresh = status_published_at_ms(&self.rt).is_some_and(|ts| ts >= started_ms);
+            if self.home_fds().is_ok() && status_fresh {
+                match scenarios::watch::probe_snapshot(self) {
+                    Ok(snapshot) => return Ok(snapshot),
+                    Err(e) if is_transient_watch_error(&e) => {
+                        last_err = Some(format!("{e:#}"));
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            ensure!(
+                Instant::now() < wait_until,
+                "Home broker did not become ready within 60s (status_fresh={status_fresh}, last_watch_err={last_err:?})"
+            );
+            self.pause(Duration::from_millis(80))?;
+        }
+    }
+    /// Spawn a stopped Home broker and wait until it is alive, has republished
+    /// `status.json` at or after `restart_started_ms`, and serves a fresh
+    /// `BKU1` `FarmWatch` snapshot on a rebound `watch.sock`.
+    pub(crate) fn resume_home_broker(&self) -> Result<Snapshot> {
+        if let Some(mut old) = self.resumed.borrow_mut().take() {
+            let _ = old.kill();
+            let _ = old.wait();
+        }
+        let mut restart_started_ms = now_unix_ms();
+        while status_published_at_ms(&self.rt).is_some_and(|ts| ts >= restart_started_ms) {
+            thread::sleep(Duration::from_millis(1));
+            restart_started_ms = now_unix_ms();
+        }
+        if self.is_cloud_only() {
+            // Without paired LAN workers `trust.active()` is false, so bare
+            // `--farm-home --resume` exits immediately; re-issuing the hold
+            // invite activates the broker with a fresh pending grant (and does
+            // not increment `active_pods`, which tracks ledgered pods only).
+            self.issue_hold_invite(false)?;
+            return self.wait_home_broker_ready(restart_started_ms, false);
+        }
+        let daemon = lan::resolve_local_daemon(&self.cfg.home.ba_bin);
+        *self.resumed.borrow_mut() = Some(
+            isolated(self, daemon.to_str().context("daemon path")?)
+                .args(["--farm-home", "--resume"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .context("restart Home broker")?,
+        );
+        self.wait_home_broker_ready(restart_started_ms, true)
+    }
+    /// `SIGKILL` the running Home broker and wait for a clean, fully rebound
+    /// replacement.
+    pub(crate) fn restart_home_broker(&self) -> Result<(f64, Snapshot)> {
+        let start = Instant::now();
+        stop_broker(&self.rt, "KILL")?;
+        let snapshot = self.resume_home_broker()?;
+        Ok((start.elapsed().as_secs_f64(), snapshot))
+    }
+    /// Ensure the Home broker and `watch.sock` are live before a scenario that
+    /// depends on `BKU1` `FarmWatch`, renewing the cloud-only hold invite
+    /// before `ba-farm`'s 300 s pending-invite TTL expires.
+    pub(crate) fn ensure_home_broker_alive(&self) -> Result<()> {
+        let alive = self.home_fds().is_ok() && scenarios::watch::probe_snapshot(self).is_ok();
+        if alive {
+            if self.is_cloud_only() {
+                let needs_renew = self
+                    .hold_invite
+                    .borrow()
+                    .as_ref()
+                    .is_none_or(|(_, issued)| issued.elapsed() >= HOLD_INVITE_RENEW_AFTER);
+                if needs_renew {
+                    self.issue_hold_invite(true)?;
+                }
+            }
+            return Ok(());
+        }
+        self.resume_home_broker().map(|_| ())
     }
     fn status(&self) -> Result<Value> {
         let mut doc: Value = serde_json::from_slice(&fs::read(self.rt.join("farm/status.json"))?)?;
@@ -324,6 +514,9 @@ impl Harness {
         if let Err(e) = process::shutdown(self) {
             failures.push(e.to_string())
         }
+        if let Some((id, _)) = self.hold_invite.get_mut().take() {
+            self.revoke_hold_invite(&id);
+        }
         if let Err(e) = stop_broker(&self.rt, "TERM") {
             failures.push(e.to_string())
         }
@@ -405,7 +598,11 @@ fn suite(h: &mut Harness, r: &mut Report) -> Result<()> {
     let w = &workloads[0];
     h.open(w)?;
     if selected("F5") {
-        r.record("F5", scenarios::watch::storm(h));
+        r.record(
+            "F5",
+            h.ensure_home_broker_alive()
+                .and_then(|()| scenarios::watch::storm(h)),
+        );
     }
     for lane in &h.workers {
         for fault in &lane.worker.faults {
@@ -437,7 +634,8 @@ fn suite(h: &mut Harness, r: &mut Report) -> Result<()> {
         if selected("F6") {
             r.record(
                 &format!("F6-{}", p.name),
-                scenarios::cloud::reuse(h, w, p, &mut cloud),
+                h.ensure_home_broker_alive()
+                    .and_then(|()| scenarios::cloud::reuse(h, w, p, &mut cloud)),
             );
         }
         if selected("H3") {
@@ -456,7 +654,11 @@ fn suite(h: &mut Harness, r: &mut Report) -> Result<()> {
             h.ready()?;
             let args = cloud.render_flags();
             let flags: Vec<_> = args.iter().map(String::as_str).collect();
-            r.record("F9", scenarios::crash(h, w, &flags));
+            r.record(
+                "F9",
+                h.ensure_home_broker_alive()
+                    .and_then(|()| scenarios::crash(h, w, &flags)),
+            );
             crashed = true;
         }
         let audit = cloud.cleanup(h);
@@ -466,16 +668,28 @@ fn suite(h: &mut Harness, r: &mut Report) -> Result<()> {
     }
     if selected("F7") {
         h.ready()?;
-        r.record("F7", scenarios::jobs::cancel(h, w));
+        r.record(
+            "F7",
+            h.ensure_home_broker_alive()
+                .and_then(|()| scenarios::jobs::cancel(h, w)),
+        );
     }
     if selected("F9") && !crashed {
         h.ready()?;
-        r.record("F9", scenarios::crash(h, w, &[]));
+        r.record(
+            "F9",
+            h.ensure_home_broker_alive()
+                .and_then(|()| scenarios::crash(h, w, &[])),
+        );
     }
     for w in workloads.iter().filter(|_| selected("F10")) {
         h.ready()?;
         h.open(w)?;
-        r.record(&format!("F10-{}", w.name), scenarios::endurance(h, w));
+        r.record(
+            &format!("F10-{}", w.name),
+            h.ensure_home_broker_alive()
+                .and_then(|()| scenarios::endurance(h, w)),
+        );
     }
     if selected("G1") {
         h.check()?;
@@ -525,7 +739,11 @@ fn suite(h: &mut Harness, r: &mut Report) -> Result<()> {
     }
     if selected("H2") {
         h.check()?;
-        r.record("H2-preview_bku1_chaos", scenarios::preview_bku1::run(h));
+        r.record(
+            "H2-preview_bku1_chaos",
+            h.ensure_home_broker_alive()
+                .and_then(|()| scenarios::preview_bku1::run(h)),
+        );
     }
     if selected("H3") && !physics_ran {
         h.check()?;
@@ -584,4 +802,63 @@ pub fn run(mut cfg: Config) -> Result<PathBuf> {
         root.join("report.json").display()
     );
     Ok(root)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hold_invite_ttl_clamps_to_daemon_bounds() {
+        assert_eq!(hold_invite_ttl_s(1), 60);
+        assert_eq!(hold_invite_ttl_s(60), 60);
+        assert_eq!(hold_invite_ttl_s(3600), 3600);
+        assert_eq!(hold_invite_ttl_s(86_400), 86_400);
+        assert_eq!(hold_invite_ttl_s(604_800), 86_400);
+    }
+
+    #[test]
+    fn status_published_at_ms_reads_only_home_envelopes() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(status_published_at_ms(dir.path()), None);
+        let farm = dir.path().join("farm");
+        fs::create_dir_all(&farm).unwrap();
+        let path = farm.join("status.json");
+
+        fs::write(&path, b"not-json").unwrap();
+        assert_eq!(status_published_at_ms(dir.path()), None);
+
+        fs::write(
+            &path,
+            json!({"v": 1, "published_at_ms": 42, "snapshot": {"role": "worker"}}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(status_published_at_ms(dir.path()), None);
+
+        fs::write(
+            &path,
+            json!({"v": 1, "published_at_ms": 1_700_000_123_456u64, "snapshot": {"role": "home"}})
+                .to_string(),
+        )
+        .unwrap();
+        assert_eq!(status_published_at_ms(dir.path()), Some(1_700_000_123_456));
+    }
+
+    #[test]
+    fn transient_watch_error_matches_rebind_io_kinds() {
+        for kind in [
+            io::ErrorKind::ConnectionRefused,
+            io::ErrorKind::NotFound,
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::UnexpectedEof,
+            io::ErrorKind::BrokenPipe,
+        ] {
+            let err = anyhow::Error::new(io::Error::from(kind)).context("connecting watch.sock");
+            assert!(is_transient_watch_error(&err), "expected transient: {kind:?}");
+        }
+        let perm =
+            anyhow::Error::new(io::Error::from(io::ErrorKind::PermissionDenied)).context("watch");
+        assert!(!is_transient_watch_error(&perm));
+        assert!(!is_transient_watch_error(&anyhow::anyhow!("watch refused: 7")));
+    }
 }

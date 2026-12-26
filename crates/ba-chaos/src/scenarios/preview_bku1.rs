@@ -19,7 +19,6 @@ use std::{
     fs,
     io::BufReader,
     path::{Path, PathBuf},
-    process::Stdio,
     sync::{
         Arc,
         atomic::{AtomicU32, Ordering},
@@ -100,37 +99,6 @@ fn verify_rendered(path: &Path, engine: u8, fmt: u8, dims: (u32, u32)) -> Result
         }
         other => bail!("unexpected BKU1 file_format {other}"),
     }
-}
-
-fn restart_home_broker(h: &Harness) -> Result<f64> {
-    let start = Instant::now();
-    process::stop_broker(&h.rt, "KILL")?;
-    if let Some(mut old) = h.resumed.borrow_mut().take() {
-        let _ = old.kill();
-        let _ = old.wait();
-    }
-    let daemon = crate::lan::resolve_local_daemon(&h.cfg.home.ba_bin);
-    *h.resumed.borrow_mut() = Some(
-        process::isolated(h, daemon.to_str().context("daemon path")?)
-            .args(["--farm-home", "--resume"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .context("restart Home broker")?,
-    );
-    while h.home_fds().is_err() {
-        ensure!(
-            h.resumed
-                .borrow_mut()
-                .as_mut()
-                .unwrap()
-                .try_wait()?
-                .is_none(),
-            "Home broker restart exited early"
-        );
-        h.pause(Duration::from_millis(80))?;
-    }
-    Ok(start.elapsed().as_secs_f64())
 }
 
 pub fn run(h: &Harness) -> Result<Value> {
@@ -462,6 +430,19 @@ pub fn run(h: &Harness) -> Result<Value> {
         }
     }
 
+    // `sequence_digest` is `Frozen::scene` (`scene:bin:v2`: canonical scene,
+    // resolution, samples, film_transparent, sim_manifest, engine, preset); it
+    // intentionally does not hash `opts.format` directly (so `e{engine}_f0` and
+    // `e{engine}_f1` match on the unsealed/DigestCache path, and may differ
+    // when `wants_farm` applies `set_format` before sealing a `.blend`).
+    // Format isolation (PNG vs OPEN_EXR) is enforced by `Frozen::with_format`,
+    // verified by the `(0, 2)` miss / `(2, 0)` hit assertions above.
+    ensure!(
+        seq_digests.len() == 6,
+        "expected 6 (engine, format) sequence_digest entries, got {}",
+        seq_digests.len()
+    );
+
     // 5. Mixed concurrent BKU1 storm while injecting worker disconnect + Home broker restart.
     let storm_dir = work.join("storm");
     fs::create_dir_all(&storm_dir)?;
@@ -572,7 +553,7 @@ pub fn run(h: &Harness) -> Result<Value> {
         disconnected_lane = Some(lane.worker.name.clone());
     }
     let home_restart_s = if h.home_fds().is_ok() {
-        Some(restart_home_broker(h)?)
+        Some(h.restart_home_broker()?.0)
     } else {
         None
     };

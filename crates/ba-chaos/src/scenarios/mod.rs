@@ -15,7 +15,6 @@ use serde_json::{Value, json};
 use std::{
     fs,
     path::Path,
-    process::Stdio,
     time::{Duration, Instant},
 };
 
@@ -71,7 +70,10 @@ pub fn endurance(h: &Harness, w: &Workload) -> Result<Value> {
         )
     })?;
     let mut parity = vec![];
-    if h.cfg.run.strict_parity_db > 0.0 {
+    // Per-worker `--worker <id>` parity compares paired LAN workers against
+    // Home; in cloud-only topologies `F10` runs after provider teardown with
+    // no paired LAN workers, so skip LAN-only parity cleanly.
+    if h.cfg.run.strict_parity_db > 0.0 && !h.workers.is_empty() {
         let mut pair = w.clone();
         pair.frames = pair.frames.min(4);
         let reference = h.root.join(format!("ref-{}", w.name));
@@ -151,28 +153,8 @@ pub fn crash(h: &Harness, w: &Workload, flags: &[&str]) -> Result<Value> {
         "interrupted job leaked frames"
     );
     let start = Instant::now();
-    let daemon = crate::lan::resolve_local_daemon(&h.cfg.home.ba_bin);
-    *h.resumed.borrow_mut() = Some(
-        process::isolated(h, daemon.to_str().context("daemon path")?)
-            .args(["--farm-home", "--resume"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?,
-    );
-    while h.home_fds().is_err() {
-        ensure!(
-            h.resumed
-                .borrow_mut()
-                .as_mut()
-                .unwrap()
-                .try_wait()?
-                .is_none(),
-            "Home restart failed"
-        );
-        h.pause(Duration::from_millis(100))?;
-    }
+    let snapshot = h.resume_home_broker()?;
     h.ready()?;
-    let snapshot = watch::subscribe(h)?.next().context("no fresh snapshot")??;
     ensure!(
         snapshot.active_pods == 0,
         "cloud capacity remained after restart"

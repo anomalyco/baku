@@ -38,12 +38,52 @@ fn wait(h: &Harness, id: &str, state: &str) -> Result<Value> {
         return Ok(done);
     }
 }
+fn cancel_submitted_best_effort(h: &Harness, ids: &[String]) {
+    let budget = Instant::now() + Duration::from_secs(10);
+    for id in ids {
+        let _ = crate::process::capture(
+            h.command().args(["job.cancel", "--job_id", id]),
+            budget,
+        );
+    }
+    for id in ids {
+        while Instant::now() < budget {
+            let Ok(text) = crate::process::capture(
+                h.command()
+                    .args(["job.wait", "--job_id", id, "--timeout_ms", "2000"]),
+                budget,
+            ) else {
+                break;
+            };
+            let Ok(done) = serde_json::from_str::<Value>(&text) else {
+                break;
+            };
+            if done["timed_out"] != true {
+                break;
+            }
+        }
+    }
+}
+
 pub fn cancel(h: &Harness, w: &Workload) -> Result<Value> {
+    let mut submitted = Vec::new();
+    let result = cancel_inner(h, w, &mut submitted);
+    if result.is_err() && !submitted.is_empty() {
+        cancel_submitted_best_effort(h, &submitted);
+    }
+    result
+}
+
+fn cancel_inner(h: &Harness, w: &Workload, submitted: &mut Vec<String>) -> Result<Value> {
     let [a, b, c] = ["cancelled", "queued", "replacement"].map(|s| h.root.join(s));
     let mut long = w.clone();
     long.frames = long.frames.max(64);
-    let id = job_id(serde_json::from_str(&submit(h, &long, &a)?.wait()?)?)?;
+    // Subscribe before submitting so a missing/refused `watch.sock` fails
+    // without leaving a 64-frame background job running on the session.
     let mut stream = super::watch::subscribe(h)?;
+    let _initial = stream.next().context("missing initial snapshot")??;
+    let id = job_id(serde_json::from_str(&submit(h, &long, &a)?.wait()?)?)?;
+    submitted.push(id.clone());
     loop {
         let sample = stream.next().context("watch closed before cancel")??;
         if sample.jobs.first().is_some_and(|j| {
@@ -62,11 +102,10 @@ pub fn cancel(h: &Harness, w: &Workload) -> Result<Value> {
     drop(stream);
     let old = h.renderer_pids()?;
     let queued: Value = serde_json::from_str(&submit(h, w, &b)?.wait()?)?;
-    ensure!(
-        queued["state"] == "queued",
-        "second submission did not overlap"
-    );
+    let second_is_queued = queued["state"] == "queued";
     let second = job_id(queued)?;
+    submitted.push(second.clone());
+    ensure!(second_is_queued, "second submission did not overlap");
     let cancel = || {
         Process::spawn(
             h.command().args(["job.cancel", "--job_id", &id]),
@@ -77,6 +116,16 @@ pub fn cancel(h: &Harness, w: &Workload) -> Result<Value> {
     let requests = [cancel()?, cancel()?];
     let new = submit(h, w, &c)?;
     let delay = start.elapsed();
+    // Always collect the third submission's job ID before checking `delay` or
+    // cancel receipts so an early failure cancels it instead of leaving the
+    // session busy for the next scenario.
+    let third_res = new
+        .wait()
+        .and_then(|text| Ok(serde_json::from_str::<Value>(&text)?))
+        .and_then(job_id);
+    if let Ok(ref third_id) = third_res {
+        submitted.push(third_id.clone());
+    }
     ensure!(
         delay < Duration::from_millis(100),
         "cancel to resubmit took {delay:?}"
@@ -88,7 +137,7 @@ pub fn cancel(h: &Harness, w: &Workload) -> Result<Value> {
         accepted |= v["cancelled"] == true;
     }
     ensure!(accepted, "no cancellation acknowledged");
-    let third = job_id(serde_json::from_str(&new.wait()?)?)?;
+    let third = third_res?;
     ensure!(
         id != second && second != third && third != id,
         "job id collision"

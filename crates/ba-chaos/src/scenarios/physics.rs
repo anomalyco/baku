@@ -77,24 +77,64 @@ fn worker_leased_frames(status: &Value, lane_id: &str) -> Vec<u32> {
     Vec::new()
 }
 
-fn assert_no_stale_leases(h: &Harness) -> Result<()> {
-    let Ok(snap) = h.status() else {
-        return Ok(());
+fn stale_status_leases(snap: &Value) -> Vec<(String, usize)> {
+    let Some(ws) = snap.get("workers").and_then(Value::as_array) else {
+        return Vec::new();
     };
-    if let Some(ws) = snap.get("workers").and_then(Value::as_array) {
-        for w in ws {
+    ws.iter()
+        .filter_map(|w| {
             let leased = w
                 .get("leased")
                 .and_then(Value::as_array)
                 .map_or(0, Vec::len);
-            ensure!(
-                leased == 0,
-                "stale lease remained on worker {:?}: {leased} frame(s)",
-                w.get("id")
-            );
+            (leased > 0).then(|| {
+                let id = w
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("<unknown>")
+                    .to_owned();
+                (id, leased)
+            })
+        })
+        .collect()
+}
+
+fn stale_watch_leases(snap: &ba_ui_rpc::binary::farm::Snapshot) -> Vec<(String, usize)> {
+    snap.nodes
+        .iter()
+        .filter(|n| !n.leased_frames.is_empty())
+        .map(|n| (n.id.clone(), n.leased_frames.len()))
+        .collect()
+}
+
+fn assert_no_stale_leases(h: &Harness) -> Result<()> {
+    h.ready()?;
+    // Wait past `ba-daemon`'s 100 ms `status.json` publish coalesce window and
+    // 1 s broker tick, verifying both a live `BKU1` `FarmWatch` snapshot (when
+    // reachable) and `status.json`.
+    let until = Instant::now() + Duration::from_secs(3);
+    loop {
+        let watch_stale = watch::probe_snapshot(h)
+            .ok()
+            .map(|s| stale_watch_leases(&s))
+            .unwrap_or_default();
+        let status_stale = h
+            .status()
+            .ok()
+            .map(|s| stale_status_leases(&s))
+            .unwrap_or_default();
+        if watch_stale.is_empty() && status_stale.is_empty() {
+            return Ok(());
         }
+        if Instant::now() >= until {
+            let (id, leased) = watch_stale
+                .first()
+                .or_else(|| status_stale.first())
+                .expect("checked non-empty");
+            anyhow::bail!("stale lease remained on worker {id:?}: {leased} frame(s)");
+        }
+        h.pause(Duration::from_millis(100))?;
     }
-    Ok(())
 }
 
 pub fn run(h: &Harness, base: &Workload, tag: &str, cloud_flags: &[&str]) -> Result<Value> {
@@ -313,4 +353,60 @@ pub fn run(h: &Harness, base: &Workload, tag: &str, cloud_flags: &[&str]) -> Res
         "parity": parity,
         "elapsed_s": started.elapsed().as_secs_f64(),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ba_ui_rpc::binary::farm::{Node, Snapshot};
+
+    #[test]
+    fn stale_lease_extractors_ignore_empty_and_report_active() {
+        let status = json!({
+            "workers": [
+                {"id": "w-idle", "leased": []},
+                {"id": "w-busy", "leased": [3, 4]},
+                {"id": "w-none"}
+            ]
+        });
+        assert_eq!(stale_status_leases(&status), vec![("w-busy".to_owned(), 2)]);
+        assert!(stale_status_leases(&json!({})).is_empty());
+
+        let make_node = |id: String, leased_frames: Vec<i32>| Node {
+            id,
+            label: String::new(),
+            role: "worker".into(),
+            cycles: String::new(),
+            state: "idle".into(),
+            path: String::new(),
+            congestion: String::new(),
+            active_job_session: String::new(),
+            provider: String::new(),
+            preset: String::new(),
+            last_error: String::new(),
+            leased_frames,
+            verified_frames: 0,
+            frame_ms_ema: 0,
+            rtt_us: 0,
+            rtt_baseline_us: 0,
+            tx_bps: 0,
+            rx_bps: 0,
+            peer_tx_bps: 0,
+            peer_rx_bps: 0,
+            cache_used_bytes: 0,
+            cache_budget_bytes: 0,
+            cache_hit_bytes: 0,
+            warm_remaining_s: 0,
+            rate_micro_hr: 0,
+            relay_peer_id: String::new(),
+            health_status: "healthy".into(),
+            outbox_frames: 0,
+            grace_remaining_s: 0,
+        };
+        let snap = Snapshot {
+            nodes: vec![make_node("a".repeat(64), vec![]), make_node("b".repeat(64), vec![7])],
+            ..Snapshot::default()
+        };
+        assert_eq!(stale_watch_leases(&snap), vec![("b".repeat(64), 1)]);
+    }
 }

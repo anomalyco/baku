@@ -785,31 +785,55 @@ fn calibrate_cpu_samples(
         ],
         &[],
     )?;
-    let t0 = Instant::now();
-    let receipt = env.ba_json(
-        session,
-        &[
-            "--daemon",
-            "render.frame",
-            "--device",
-            "CPU",
-            "--width",
-            &w_s,
-            "--height",
-            &h_s,
-            "--samples",
-            &spp_s,
-            "--path",
-            &probe_str,
-        ],
-        &[],
-    )?;
-    let measured_ms = receipt["render_ms"]
-        .as_f64()
-        .unwrap_or_else(|| t0.elapsed().as_secs_f64() * 1000.0)
-        .max(4.0);
-    let scaled = ((target_ms / measured_ms) * f64::from(base_spp)).round() as u32;
-    Ok(scaled.clamp(16, max_samples))
+    // Measure 3 warm frames and take the median so a single background-noise
+    // spike on a many-core host does not under-estimate `samples` and let Home
+    // drain the queue before remote/high-RTT workers finish staging.
+    let mut probes = Vec::with_capacity(3);
+    for _ in 0..3 {
+        let t0 = Instant::now();
+        let receipt = env.ba_json(
+            session,
+            &[
+                "--daemon",
+                "render.frame",
+                "--device",
+                "CPU",
+                "--width",
+                &w_s,
+                "--height",
+                &h_s,
+                "--samples",
+                &spp_s,
+                "--path",
+                &probe_str,
+            ],
+            &[],
+        )?;
+        let ms = receipt["render_ms"]
+            .as_f64()
+            .unwrap_or_else(|| t0.elapsed().as_secs_f64() * 1000.0)
+            .max(4.0);
+        probes.push(ms);
+    }
+    let measured_ms = median_f64(&mut probes);
+    Ok(scale_cpu_samples(target_ms, measured_ms, base_spp, max_samples))
+}
+
+fn median_f64(values: &mut [f64]) -> f64 {
+    assert!(!values.is_empty(), "median requires at least one value");
+    values.sort_by(f64::total_cmp);
+    let mid = values.len() / 2;
+    if values.len().is_multiple_of(2) {
+        (values[mid - 1] + values[mid]) * 0.5
+    } else {
+        values[mid]
+    }
+}
+
+fn scale_cpu_samples(target_ms: f64, measured_ms: f64, base_spp: u32, max_samples: u32) -> u32 {
+    let clamped_ms = measured_ms.max(4.0);
+    let scaled = ((target_ms / clamped_ms) * f64::from(base_spp)).round() as u32;
+    scaled.clamp(16, max_samples)
 }
 
 fn find_file_recursive(dir: &Path, target_name: &str, max_depth: usize) -> Option<PathBuf> {
@@ -1469,8 +1493,15 @@ pub fn high_rtt_bdp_and_ttl_renewal(h: &Harness) -> Result<Value> {
     let env = IsolatedHome::new(h, "ba-g3-", "CPU", false, false)?;
     let nightmare = h.cfg.run.profile == Profile::Nightmare;
     let tex_count = if nightmare { 7 } else { 6 };
-    let total_frames = if nightmare { 160u32 } else { 64u32 };
-    let (width, height) = (512u32, 384u32);
+    // Size the frame and per-frame sample budget so a fast many-core Home
+    // cannot drain the entire queue before the 380 ms RTT cohort completes
+    // initial P2P staging and the post-renewal late peer joins.
+    let total_frames = if nightmare { 160u32 } else { 96u32 };
+    // Use 1024x768 so Cycles adaptive sampling cannot cap per-frame CPU time
+    // far below `target_frame_ms` on 64C/128T hosts (where 512x384 finishes in
+    // ~300 ms/frame even at >1000 spp); `calibrate_cpu_samples` scales `samples`
+    // down proportionally on smaller hosts.
+    let (width, height) = (1024u32, 768u32);
     let scene_dir = env.base.join("assets/g3-scene");
     let (_blend, blend_bytes) =
         build_textured_blend(&env, "chaos", &scene_dir, tex_count, 1024, total_frames)?;
@@ -1484,7 +1515,7 @@ pub fn high_rtt_bdp_and_ttl_renewal(h: &Harness) -> Result<Value> {
     } else {
         Duration::from_secs(13)
     };
-    let target_frame_ms = if nightmare { 2400.0 } else { 950.0 };
+    let target_frame_ms = if nightmare { 2800.0 } else { 1500.0 };
     let samples = calibrate_cpu_samples(
         &env,
         "chaos",
@@ -1592,11 +1623,18 @@ pub fn high_rtt_bdp_and_ttl_renewal(h: &Harness) -> Result<Value> {
                     .args(["--farm-home", "--resume"])
                     .stdout(Stdio::null())
                     .stderr(Stdio::null());
+                let mut restart_ms = crate::now_unix_ms();
+                while crate::status_published_at_ms(&env.rt).is_some_and(|ts| ts >= restart_ms) {
+                    std::thread::sleep(Duration::from_millis(1));
+                    restart_ms = crate::now_unix_ms();
+                }
                 let mut child = home_cmd
                     .spawn()
                     .context("restart NAT-guarded Home broker")?;
-                let wait_home = Instant::now() + Duration::from_secs(15);
-                while !env.rt.join("farm/status.json").is_file() || child.try_wait()?.is_some() {
+                let wait_home = Instant::now() + Duration::from_secs(30);
+                while crate::status_published_at_ms(&env.rt).is_none_or(|ts| ts < restart_ms)
+                    || child.try_wait()?.is_some()
+                {
                     ensure!(
                         child.try_wait()?.is_none(),
                         "NAT-guarded Home broker exited unexpectedly"
@@ -1671,6 +1709,9 @@ pub fn high_rtt_bdp_and_ttl_renewal(h: &Harness) -> Result<Value> {
     let mut observed_rtt_ms: f64 = 0.0;
     let mut stage_elapsed_s: Option<f64> = None;
     let mut pre_renewal_peer_bytes = 0u64;
+    let mut last_pb = 0u64;
+    let mut last_both_rendering = false;
+    let mut last_states = String::new();
     let stage_deadline = Instant::now() + Duration::from_secs(60);
     while Instant::now() < stage_deadline {
         env.check()?;
@@ -1691,20 +1732,46 @@ pub fn high_rtt_bdp_and_ttl_renewal(h: &Harness) -> Result<Value> {
                 .and_then(|j| j.first())
                 .and_then(|j| j["peer_bytes_transferred"].as_u64())
                 .unwrap_or(0);
+            last_both_rendering = both_rendering;
+            last_pb = last_pb.max(pb);
+            last_states = all_ids[..2]
+                .iter()
+                .enumerate()
+                .map(|(i, id)| {
+                    let st = ws
+                        .iter()
+                        .find(|w| w["id"] == *id)
+                        .and_then(|w| w["state"].as_str())
+                        .unwrap_or("missing");
+                    format!("s{i}={st}")
+                })
+                .collect::<Vec<_>>()
+                .join(",");
             if both_rendering && pb >= blend_bytes / 2 {
                 pre_renewal_peer_bytes = pb;
                 stage_elapsed_s = Some(run_started.elapsed().as_secs_f64());
                 break;
             }
         }
-        ensure!(
-            !render.finished()?,
-            "G3 render finished before high-RTT cohort finished initial P2P staging"
-        );
+        if render.finished()? {
+            let proxy_bytes = proxy_a.bytes_up()
+                + proxy_a.bytes_down()
+                + proxy_b.bytes_up()
+                + proxy_b.bytes_down();
+            anyhow::bail!(
+                "G3 render finished at {:.1}s before high-RTT cohort finished initial P2P staging (observed_rtt_ms={observed_rtt_ms:.1}, pb={last_pb}, blend_bytes={blend_bytes}, both_rendering={last_both_rendering}, states=[{last_states}], proxy_bytes={proxy_bytes}, samples={samples})",
+                run_started.elapsed().as_secs_f64()
+            );
+        }
         env.pause(Duration::from_millis(60))?;
     }
-    let bdp_stage_s =
-        stage_elapsed_s.context("high-RTT cohort did not complete initial staging")?;
+    let bdp_stage_s = stage_elapsed_s.with_context(|| {
+        let proxy_bytes =
+            proxy_a.bytes_up() + proxy_a.bytes_down() + proxy_b.bytes_up() + proxy_b.bytes_down();
+        format!(
+            "high-RTT cohort did not complete initial staging within 60s (observed_rtt_ms={observed_rtt_ms:.1}, pb={last_pb}, blend_bytes={blend_bytes}, both_rendering={last_both_rendering}, states=[{last_states}], proxy_bytes={proxy_bytes}, samples={samples})"
+        )
+    })?;
     let proxy_a_bytes =
         proxy_a.bytes_up() + proxy_a.bytes_down() + proxy_b.bytes_up() + proxy_b.bytes_down();
     let proxy_a_packets = proxy_a.packets_up()
@@ -2525,4 +2592,21 @@ pub fn runpod_region_and_volume_wiring(h: &Harness) -> Result<Value> {
         "volumes_verified": ["vol_eu_default:/runpod-volume", "vol_us_99:/workspace/shared-cas", "vol_ca_7:/mnt/baku-cas"],
         "negative_cases_rejected": bad_cases.len(),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn median_and_sample_scaling_reject_single_spike() {
+        let mut odd = [900.0, 150.0, 160.0];
+        assert_eq!(median_f64(&mut odd), 160.0);
+        let mut even = [400.0, 100.0, 200.0, 300.0];
+        assert_eq!(median_f64(&mut even), 250.0);
+
+        assert_eq!(scale_cpu_samples(1500.0, 160.0, 128, 262_144), 1200);
+        assert_eq!(scale_cpu_samples(10.0, 10_000.0, 128, 262_144), 16);
+        assert_eq!(scale_cpu_samples(100_000.0, 1.0, 128, 4096), 4096);
+    }
 }

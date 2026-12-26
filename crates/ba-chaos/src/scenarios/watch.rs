@@ -48,6 +48,11 @@ pub fn subscribe(h: &Harness) -> Result<impl Iterator<Item = Result<Snapshot>> +
     }))
 }
 
+/// Open a `BKU1` `FarmWatch` subscription and read a single initial snapshot.
+pub fn probe_snapshot(h: &Harness) -> Result<Snapshot> {
+    subscribe(h)?.next().context("missing initial snapshot")?
+}
+
 struct Client {
     stop: Arc<AtomicBool>,
     packets: Arc<AtomicUsize>,
