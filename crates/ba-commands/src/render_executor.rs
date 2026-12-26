@@ -265,6 +265,10 @@ fn dispatch_timed(
     params: &Value,
     phases: &mut Phases,
 ) -> Result<Value, CommandError> {
+    if matches!(op, Operation::Preview) {
+        let frame = ctx.engine.frame();
+        crate::handlers::render::ensure_live_snow_frames(ctx, &[frame])?;
+    }
     let started = Instant::now();
     ctx.state.inputs.refresh(ctx.engine)?;
     let bake = matches!(op, Operation::Bake | Operation::BakeImage);

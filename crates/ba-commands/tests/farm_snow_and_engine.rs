@@ -776,3 +776,317 @@ fn checkpoint_save_and_restore_persists_bsnow002_on_unsaved_session() {
     assert!(restored.file_path().is_empty());
     assert_reopened_binds_animated_bsnow002(&mut restored, &cache_root);
 }
+
+fn attach_uncached_snow_overlay(
+    engine: &mut NativeEngine,
+    default_cache_dir: &Path,
+) -> ba_ffi::EngineOverlay {
+    use ba_ffi::{
+        BA_SNOW_SOLID_PLANE, BaSnowConfig, BaSnowCover, BaSnowLook, BaSnowMaterial, BaSnowSolid,
+        BaStatus, EngineOverlay, ba_scene_find_object, ba_scene_snow, ba_snow_material,
+        with_engine_scene_overlay,
+    };
+    use std::ffi::CString;
+
+    let verts: [f32; 12] = [
+        -1.0, -1.0, 0.0, 1.0, -1.0, 0.0, 1.0, 1.0, 0.0, -1.0, 1.0, 0.0,
+    ];
+    engine
+        .mesh_upload("Ground", &verts, &[0, 1, 2, 0, 2, 3], &[3, 3], true)
+        .unwrap();
+    engine.flush_deferred().unwrap();
+
+    let mut overlay = EngineOverlay::default();
+    overlay.set_default_snow_cache_dir(Some(default_cache_dir.to_path_buf()));
+    let ground_c = CString::new("Ground").unwrap();
+
+    let ((), _) = with_engine_scene_overlay(engine, &mut overlay, |scene| {
+        let mut ground_id = 0u32;
+        assert_eq!(
+            unsafe { ba_scene_find_object(scene, ground_c.as_ptr(), &mut ground_id) },
+            BaStatus::Ok,
+            "{}",
+            ba_ffi::last_error_string()
+        );
+        let cfg = BaSnowConfig {
+            cell: 0.08,
+            fps: 24.0,
+            min: [-0.4, -0.4, -0.1],
+            max: [0.4, 0.4, 0.4],
+            gravity: [0.0, 0.0, -9.81],
+            substeps: 1,
+            courant: 0.45,
+            rest_speed: 0.03,
+            rest_frames: 5,
+            measure_contact: 0,
+            last_frame: 2,
+        };
+        let mut packed = BaSnowMaterial::default();
+        assert_eq!(
+            unsafe { ba_snow_material(c"packed".as_ptr(), &mut packed) },
+            BaStatus::Ok,
+            "{}",
+            ba_ffi::last_error_string()
+        );
+        let mats = [packed];
+        let solids = [BaSnowSolid {
+            kind: BA_SNOW_SOLID_PLANE,
+            p0: [0.0, 0.0, 0.0],
+            p1: [0.0, 0.0, 1.0],
+            friction: 0.6,
+            adhesion: 300.0,
+            ..Default::default()
+        }];
+        let cover = BaSnowCover {
+            depth_m: 0.08,
+            min: [-0.3, -0.3],
+            max: [0.3, 0.3],
+            first_receiver: 0,
+            receiver_count: 1,
+            ..Default::default()
+        };
+        let receivers = [ground_id];
+        let look = BaSnowLook::default();
+        let mut out = 0u32;
+        // Pass NULL cache_dir (just like `s.snow(baku.Snow { ... })` with omitted `cache`),
+        // and do NOT sample/export or call snow_materialize inside the script.
+        assert_eq!(
+            unsafe {
+                ba_scene_snow(
+                    scene,
+                    &cfg,
+                    mats.as_ptr(),
+                    mats.len(),
+                    solids.as_ptr(),
+                    solids.len(),
+                    &cover,
+                    1,
+                    receivers.as_ptr(),
+                    receivers.len(),
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    &look,
+                    std::ptr::null(),
+                    &mut out,
+                )
+            },
+            BaStatus::Ok,
+            "{}",
+            ba_ffi::last_error_string()
+        );
+        assert_eq!(out, 0);
+    });
+    assert!(overlay.has_snow());
+    overlay
+}
+
+#[test]
+fn uncached_snow_overlay_auto_caches_saves_to_blendcache_and_fails_loudly() {
+    use ba_commands::HandlerRegistry;
+    use ba_commands::handlers::blood::{BloodSceneState, persist_sim_sources};
+    use ba_commands::render_export::fluids::Local;
+    use ba_ffi::sim_persist::read_persisted_sim_sources;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let mut cfg = ba_protocol::BaConfig {
+        cache_dir: Some(root.join("cache")),
+        ..Default::default()
+    };
+    let mut state = SessionState::new("auto-bsnow");
+    let auto_snow_root = state.ensure_auto_snow_cache_dir(&cfg);
+    let session_auto_dir = state.auto_sim_cache_dir.clone().unwrap();
+
+    let mut engine = factory_engine("CYCLES");
+    let overlay = attach_uncached_snow_overlay(&mut engine, &auto_snow_root);
+    state.blood_scene = Some(BloodSceneState { overlay });
+
+    // 1. Persisting an uncached s.snow() must NOT silently skip it, and its
+    //    auto cache directory must be allowed by Home farm export policy.
+    assert!(persist_sim_sources(&mut engine, &mut state).unwrap());
+    let persisted = read_persisted_sim_sources(&engine)
+        .unwrap()
+        .expect("uncached s.snow() must persist BASIMSRC");
+    assert_eq!(persisted.snow.len(), 1);
+    let auto_key_dir = std::path::PathBuf::from(&persisted.snow[0].cache_dir);
+    assert!(auto_key_dir.starts_with(&auto_snow_root));
+    assert!(
+        !ba_ffi::sim_persist::is_protected_baku_cache_path(&auto_key_dir),
+        "auto snow cache {auto_key_dir:?} must not be denied by farm export policy"
+    );
+
+    // 2. On-demand frame solving writes and flushes .bsnow frames without snow_materialize.
+    {
+        let bs = state.blood_scene.as_mut().unwrap();
+        ba_ffi::engine_ensure_snow_frames(&mut engine, &mut bs.overlay, &[2, 0])
+            .expect("engine_ensure_snow_frames must solve and flush frames 0..=2");
+    }
+    for f in 0..=2u32 {
+        let p = auto_key_dir.join(cache::frame_name(f));
+        let raw = fs::read(&p).unwrap_or_else(|e| panic!("missing {}: {e}", p.display()));
+        assert_eq!(&raw[..8], &cache::MAGIC_V2);
+    }
+
+    // 3. Farm preflight succeeds directly on the unsaved session's auto cache.
+    let specs = ba_spec::SpecRegistry::load_all();
+    let handlers = HandlerRegistry::new();
+    let registered = handlers.names();
+    {
+        let mut ctx = CommandContext {
+            engine: &mut engine,
+            state: &mut state,
+            config: &mut cfg,
+            registry: &specs,
+            registered_commands: &registered,
+        };
+        let pf = preflight_farm_sequence(
+            &mut ctx,
+            &json!({"frame_start": 0, "frame_end": 2, "out_dir": root.join("out")}),
+            false,
+        )
+        .expect("farm preflight must accept auto-cached snow on unsaved session");
+        assert_eq!(pf["eligible"], true, "preflight: {pf}");
+    }
+
+    // 4. session.save (copy: true) writes sibling blendcache_copy/snow without
+    //    repointing the live session.
+    let copy_path = root.join("sub").join("copy.blend");
+    handlers
+        .dispatch(
+            "session.save",
+            &json!({"path": copy_path.to_str().unwrap(), "copy": true}),
+            &mut engine,
+            &mut state,
+            &mut cfg,
+            &specs,
+        )
+        .expect("session.save copy must succeed");
+    let live_after_copy = read_persisted_sim_sources(&engine).unwrap().unwrap();
+    assert_eq!(
+        live_after_copy.snow[0].cache_dir,
+        auto_key_dir.to_string_lossy(),
+        "copy save must not repoint live session BASIMSRC"
+    );
+    let mut reopened_copy = NativeEngine::init_default(false).unwrap();
+    reopened_copy.file_open(&copy_path).unwrap();
+    let copy_persisted = read_persisted_sim_sources(&reopened_copy).unwrap().unwrap();
+    let copy_key_dir = std::path::PathBuf::from(&copy_persisted.snow[0].cache_dir);
+    assert!(
+        copy_key_dir.starts_with(root.join("sub").join("blendcache_copy").join("snow")),
+        "copy cache dir: {copy_key_dir:?}"
+    );
+    assert!(copy_key_dir.join(cache::frame_name(2)).is_file());
+
+    // 5. session.save relocates auto cache to sibling blendcache_shot/snow, and
+    //    dropping SessionState cleans up the temporary session auto-cache dir.
+    let saved_path = root.join("shot.blend");
+    handlers
+        .dispatch(
+            "session.save",
+            &json!({"path": saved_path.to_str().unwrap()}),
+            &mut engine,
+            &mut state,
+            &mut cfg,
+            &specs,
+        )
+        .expect("session.save must succeed");
+    drop(state);
+    drop(engine);
+    assert!(
+        !session_auto_dir.exists(),
+        "session-owned auto snow cache {session_auto_dir:?} must be cleaned up on drop"
+    );
+
+    // 6. Reopen in a fresh engine and verify binding works for frames 0 and 2.
+    let mut reopened = NativeEngine::init_default(false).unwrap();
+    reopened.file_open(&saved_path).unwrap();
+    let saved_persisted = read_persisted_sim_sources(&reopened).unwrap().unwrap();
+    let saved_key_dir = std::path::PathBuf::from(&saved_persisted.snow[0].cache_dir);
+    assert!(
+        saved_key_dir.starts_with(root.join("blendcache_shot").join("snow")),
+        "saved cache dir: {saved_key_dir:?}"
+    );
+    let local = Local::discover_sim_only(&reopened)
+        .unwrap()
+        .expect("reopened .blend must discover BASIMSRC");
+    for f in [0i32, 2i32] {
+        let bound = local.bind(&mut reopened, f).expect("bind saved snow frame");
+        assert!(reopened.find(Kind::Object, "Snow.0.Surface").is_ok());
+        bound.finish(&mut reopened).unwrap();
+    }
+
+    // 7. Zero silent omission: missing or corrupt .bsnow frames fail loudly.
+    let f2_path = saved_key_dir.join(cache::frame_name(2));
+    fs::remove_file(&f2_path).unwrap();
+    let missing_err = local
+        .bind(&mut reopened, 2)
+        .err()
+        .expect("missing .bsnow frame must fail loudly");
+    let missing_msg = format!("{missing_err:#}");
+    assert!(
+        missing_msg.contains("snow_000002.bsnow"),
+        "missing error must name file: {missing_msg}"
+    );
+
+    let f0_path = saved_key_dir.join(cache::frame_name(0));
+    fs::write(&f0_path, b"NOTBSNOWgarbage!").unwrap();
+    let corrupt_err = local
+        .bind(&mut reopened, 0)
+        .err()
+        .expect("corrupt .bsnow frame must fail loudly");
+    let corrupt_msg = format!("{corrupt_err:#}");
+    assert!(
+        corrupt_msg.contains("snow_000000.bsnow") && corrupt_msg.contains("BSNOW002"),
+        "corrupt error must name file and cause: {corrupt_msg}"
+    );
+}
+
+#[test]
+fn checkpoint_save_retains_auto_snow_cache_on_unsaved_session() {
+    use ba_commands::handlers::blood::BloodSceneState;
+    use ba_commands::render_export::fluids::Local;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let park_dir = root.join("park");
+    fs::create_dir_all(&park_dir).unwrap();
+    let cfg = ba_protocol::BaConfig {
+        cache_dir: Some(root.join("cache")),
+        ..Default::default()
+    };
+
+    let mut state = SessionState::new("park-auto-bsnow");
+    let auto_snow_root = state.ensure_auto_snow_cache_dir(&cfg);
+    let session_auto_dir = state.auto_sim_cache_dir.clone().unwrap();
+    let mut engine = factory_engine("CYCLES");
+    let overlay = attach_uncached_snow_overlay(&mut engine, &auto_snow_root);
+    state.blood_scene = Some(BloodSceneState { overlay });
+    {
+        let bs = state.blood_scene.as_mut().unwrap();
+        ba_ffi::engine_ensure_snow_frames(&mut engine, &mut bs.overlay, &[0]).unwrap();
+    }
+
+    let meta = ba_commands::checkpoint::save(&park_dir, &mut engine, &mut state)
+        .expect("checkpoint::save must persist auto-cached snow");
+    assert!(state.keep_auto_sim_cache);
+    drop(state);
+    drop(engine);
+    assert!(
+        session_auto_dir.exists(),
+        "parked unsaved session must retain its auto snow cache"
+    );
+
+    let mut restored = NativeEngine::init_default(false).unwrap();
+    let mut restored_state = SessionState::new("park-auto-bsnow");
+    ba_commands::checkpoint::restore(&park_dir, &meta, &mut restored, &mut restored_state)
+        .expect("checkpoint::restore must succeed");
+    let local = Local::discover_sim_only(&restored)
+        .unwrap()
+        .expect("restored session must discover BASIMSRC");
+    let bound = local.bind(&mut restored, 0).expect("bind parked snow frame 0");
+    assert!(restored.find(Kind::Object, "Snow.0.Surface").is_ok());
+    bound.finish(&mut restored).unwrap();
+}

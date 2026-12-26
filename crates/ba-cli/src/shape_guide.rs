@@ -415,7 +415,7 @@ BUILD (declare after all solids are keyed; frame n matches film frame n):
           .box(center,half_extents) | .sphere(center,r) | .capsule(a,b,r) |
           .cylinder(center,r,half_height); .with_shell(shell) adds a bonded crust.
   Stats & look: s.snow_stats(idx), s.snow_contact(idx, solid_idx), s.snow_material("Snow", 1.0, 0.03).
-  Set cache: "path" to solve once and replay; leave look alone for the built-in snow shader.
+  Solved snow renders directly in s.render, render.frame, render.contact_sheet, render.sequence, farm renders, and reopened .blend saves (no per-frame snow_materialize needed). Omit cache for an automatic session .bsnow cache (saved to blendcache_<name>/snow on session.save), or set cache: "path" for an explicit shared folder; leave look alone for the built-in snow shader.
 
 SNOW-LIQUID COUPLING (two-way GPU, auto-enabled when snow and liquid overlap):
   s.couple_snow_liquid(true)?

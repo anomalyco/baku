@@ -153,6 +153,15 @@ fn save_into(
     // reading identity, digesting, and writing scene.blend.
     crate::handlers::blood::persist_sim_sources(engine, state)
         .map_err(|e| format!("checkpoint: could not persist simulation sources: {e}"))?;
+    if let Some(auto_dir) = state.auto_sim_cache_dir.as_deref()
+        && let Ok(Some(persisted)) = ba_ffi::sim_persist::read_persisted_sim_sources(engine)
+        && persisted
+            .snow
+            .iter()
+            .any(|s| Path::new(&s.cache_dir).starts_with(auto_dir))
+    {
+        state.keep_auto_sim_cache = true;
+    }
     let identity = read_identity(engine)?;
     // The semantic digest complements the supervisor's file checksums. It is of the stream
     // the scene file is written from.

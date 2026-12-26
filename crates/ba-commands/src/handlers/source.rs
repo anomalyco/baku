@@ -16,7 +16,7 @@ const CACHE_PATH_KEYS: [&str; 5] = [
 ];
 
 pub(super) fn error(err: impl std::fmt::Display) -> CommandError {
-    CommandError::new(ErrorCode::InvalidState, format!("Edit source: {err}")).with_hint(
+    CommandError::new(ErrorCode::InvalidState, format!("Edit source: {err:#}")).with_hint(
         "Use session.open --path SHOT_ID or ba edit verify to check the project's sources.",
     )
 }

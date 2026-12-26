@@ -36,6 +36,7 @@ pub struct EngineOverlay {
     pub(crate) snow_sources_gen: u64,
     pub(crate) snow_turn_prepared: bool,
     pub(crate) prev_snow: Vec<Arc<Mutex<crate::snow::Source>>>,
+    pub(crate) default_snow_cache_dir: Option<std::path::PathBuf>,
     pub(crate) garment_turn_prepared: bool,
     pub(crate) prev_garments: Vec<Arc<Mutex<crate::garment::Source>>>,
     pub(crate) materialized_key: Option<(u64, u64, u32)>,
@@ -57,6 +58,7 @@ pub struct EngineOverlayCheckpoint {
     pub(crate) snow_sources_gen: u64,
     pub(crate) snow_turn_prepared: bool,
     pub(crate) prev_snow: Vec<Arc<Mutex<crate::snow::Source>>>,
+    pub(crate) default_snow_cache_dir: Option<std::path::PathBuf>,
     pub(crate) garment_turn_prepared: bool,
     pub(crate) prev_garments: Vec<Arc<Mutex<crate::garment::Source>>>,
     pub(crate) materialized_key: Option<(u64, u64, u32)>,
@@ -84,6 +86,16 @@ impl EngineOverlay {
         self.doc
             .as_ref()
             .is_some_and(|doc| !doc.film.snow.is_empty())
+    }
+
+    /// Default root directory used for `.bsnow` caches when a script calls
+    /// `s.snow(...)` without an explicit `cache` directory.
+    pub fn set_default_snow_cache_dir(&mut self, dir: Option<std::path::PathBuf>) {
+        self.default_snow_cache_dir = dir;
+    }
+
+    pub fn default_snow_cache_dir(&self) -> Option<&std::path::Path> {
+        self.default_snow_cache_dir.as_deref()
     }
 
     pub(crate) fn garments(&self) -> Vec<Arc<Mutex<crate::garment::Source>>> {
@@ -204,6 +216,7 @@ impl EngineOverlay {
             snow_sources_gen: self.snow_sources_gen,
             snow_turn_prepared: self.snow_turn_prepared,
             prev_snow: self.prev_snow.clone(),
+            default_snow_cache_dir: self.default_snow_cache_dir.clone(),
             garment_turn_prepared: self.garment_turn_prepared,
             prev_garments: self.prev_garments.clone(),
             materialized_key: self.materialized_key,
@@ -226,6 +239,7 @@ impl EngineOverlay {
         self.snow_sources_gen = checkpoint.snow_sources_gen;
         self.snow_turn_prepared = checkpoint.snow_turn_prepared;
         self.prev_snow = checkpoint.prev_snow.clone();
+        self.default_snow_cache_dir = checkpoint.default_snow_cache_dir.clone();
         self.garment_turn_prepared = checkpoint.garment_turn_prepared;
         self.prev_garments = checkpoint.prev_garments.clone();
         self.materialized_key = checkpoint.materialized_key;

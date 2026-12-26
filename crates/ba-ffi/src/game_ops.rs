@@ -2013,13 +2013,26 @@ pub unsafe extern "C" fn ba_scene_save_blend_ex(
                         frame,
                     )?;
                 }
-                if ctx.overlay.has_snow() || ctx.overlay.has_liquids() {
-                    let _ = crate::sim_persist::engine_persist_sim_sources(
+                let prev_sim_sources = if copy != 0
+                    && (ctx.overlay.has_snow() || ctx.overlay.has_liquids())
+                {
+                    crate::sim_persist::read_persisted_sim_sources(ctx.engine)
+                        .map_err(|e| engine_err(format!("{e:#}")))?
+                } else {
+                    None
+                };
+                let persisted_for_copy = if ctx.overlay.has_snow() || ctx.overlay.has_liquids() {
+                    let _ = crate::sim_persist::engine_persist_sim_sources_for_save(
                         ctx.engine,
                         ctx.overlay,
+                        Path::new(&path),
+                        copy != 0,
                     )
                     .map_err(engine_err)?;
-                }
+                    copy != 0
+                } else {
+                    false
+                };
                 dom(ctx.engine.flush_deferred_eval())?;
                 dom(ctx.engine.flush_deferred())?;
                 if autopack != 0 {
@@ -2035,9 +2048,14 @@ pub unsafe extern "C" fn ba_scene_save_blend_ex(
                         dom(ctx.engine.remap_relative_paths(from_dir, to_dir))?;
                     }
                 }
-                dom(ctx
+                let save_res = dom(ctx
                     .engine
-                    .file_save(Path::new(&path), copy != 0, compress != 0))?;
+                    .file_save(Path::new(&path), copy != 0, compress != 0));
+                if persisted_for_copy {
+                    let restore = prev_sim_sources.unwrap_or_default();
+                    let _ = crate::sim_persist::write_persisted_sim_sources(ctx.engine, &restore);
+                }
+                save_res?;
                 Ok(())
             })
         } else {

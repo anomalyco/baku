@@ -4270,6 +4270,54 @@ fn overlay_active(ctx: &CommandContext<'_>) -> bool {
     })
 }
 
+/// Solve and flush every requested frame of any live Blood `s.snow(...)` source
+/// into its `.bsnow` cache directory and ensure `BASIMSRC` plus its fake-user
+/// materials are recorded on the active scene before rendering, dispatching to
+/// the GPU replica worker, or packing for the farm.
+pub(crate) fn ensure_live_snow_frames(
+    ctx: &mut CommandContext<'_>,
+    frames: &[i32],
+) -> Result<(), CommandError> {
+    if frames.is_empty()
+        || !ctx
+            .state
+            .blood_scene
+            .as_ref()
+            .is_some_and(|bs| bs.overlay.has_snow())
+    {
+        return Ok(());
+    }
+    let Some(bs) = ctx.state.blood_scene.as_mut() else {
+        return Ok(());
+    };
+    let changed = ba_ffi::engine_ensure_snow_frames(ctx.engine, &mut bs.overlay, frames).map_err(
+        |err| {
+            CommandError::new(
+                ErrorCode::BlenderError,
+                format!("Could not solve/cache Blood snow frames: {err}"),
+            )
+        },
+    )?;
+    if changed {
+        ctx.engine.flush_deferred().map_err(render_err)?;
+    }
+    Ok(())
+}
+
+fn requested_sheet_frames(
+    eng: &NativeEngine,
+    params: &Value,
+) -> Result<Vec<i32>, CommandError> {
+    let scene_start = rna_i32(eng, "scene.frame_start").unwrap_or(1);
+    let scene_end = rna_i32(eng, "scene.frame_end").unwrap_or(250);
+    let (chosen, _, _) = sheet_source(eng, params, scene_start, scene_end)?;
+    let params = chosen.as_ref().unwrap_or(params);
+    match plan_shot_tiles(eng, params, scene_start, scene_end)? {
+        Some(plan) => Ok(plan.tiles.iter().map(|t| t.frame).collect()),
+        None => resolve_frames(params, scene_start, scene_end),
+    }
+}
+
 /// Puts the fluids, garments and cloths of a Blood script in place for `frame`. The caller restores
 /// the document.
 fn stage_overlay(ctx: &mut CommandContext<'_>, frame: i32) -> Result<(), CommandError> {
@@ -4410,6 +4458,7 @@ fn handle_frame_inner(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
         ));
     }
     stage_overlay(ctx, frame)?;
+    ensure_live_snow_frames(ctx, &[frame])?;
     ensure_cycles_default_device(ctx, engine)?;
     let engine_source = if preview.is_some() {
         format!("preset {preset}")
@@ -4906,8 +4955,10 @@ fn handle_contact_sheet_scene(
     let (chosen, source, cameras) = sheet_source(ctx.engine, params, scene_start, scene_end)?;
     let params = chosen.as_ref().unwrap_or(params);
     let shot_plan = plan_shot_tiles(ctx.engine, params, scene_start, scene_end)?;
-    if (ctx.state.blood_scene.as_ref()).is_some_and(|bs| bs.overlay.has_garments()) {
-        // Tiles are kept by the document, which does not show what its garments and cloths do.
+    if (ctx.state.blood_scene.as_ref())
+        .is_some_and(|bs| bs.overlay.has_garments() || bs.overlay.has_snow())
+    {
+        // Tiles are kept by the document, which does not show what its garments, cloths or snow do.
         ctx.state.shot_tiles = Default::default();
     }
     let frames = match &shot_plan {
@@ -5050,6 +5101,7 @@ fn handle_contact_sheet_scene(
         tile_width,
         tile_height,
     };
+    ensure_live_snow_frames(ctx, &frames)?;
     #[cfg(feature = "farm")]
     let fluid = super::source::local(ctx.engine, params)?;
     #[cfg(feature = "farm")]
@@ -7291,6 +7343,7 @@ fn preflight_farm_sequence_inner(
         check_range("samples", samples, 1, SAMPLES_MAX)?;
     }
     let _engine_override = apply_sequence_engine_override(ctx.engine, params)?;
+    ensure_live_snow_frames(ctx, &frames)?;
     persist_live_sim_sources(ctx)?;
     let (guard, selected_device) = if !ctx.engine.gpu_enabled() && crate::render_executor::enabled()
     {
@@ -8056,6 +8109,7 @@ fn render_sequence_inner(
     }
     // Sequences default to the scene's own engine and Simplify; engine, samples and size may be overridden.
     let _engine_override = apply_sequence_engine_override(ctx.engine, params)?;
+    ensure_live_snow_frames(ctx, &frames)?;
     #[cfg(feature = "farm")]
     persist_live_sim_sources(ctx)?;
     ensure_cycles_default_device(ctx, None)?;
@@ -8874,6 +8928,36 @@ fn dispatch_render(
                     || p["path"].as_str().is_some_and(|s| s.contains('#')))
             {
                 frame_files(ctx, p, preview)?;
+            }
+            if ctx
+                .state
+                .blood_scene
+                .as_ref()
+                .is_some_and(|bs| bs.overlay.has_snow())
+            {
+                match op {
+                    Operation::Frame => {
+                        let target_f = p
+                            .get("frame")
+                            .and_then(Value::as_i64)
+                            .map(|f| f as i32)
+                            .unwrap_or_else(|| current_frame(ctx.engine));
+                        ensure_live_snow_frames(ctx, &[target_f])?;
+                    }
+                    Operation::Sheet => {
+                        let frames = requested_sheet_frames(ctx.engine, p)?;
+                        ensure_live_snow_frames(ctx, &frames)?;
+                    }
+                    Operation::Sequence => {
+                        let (frames, _) = sequence_frames(ctx.engine, p)?;
+                        ensure_live_snow_frames(ctx, &frames)?;
+                    }
+                    Operation::Preview => {
+                        let target_f = current_frame(ctx.engine);
+                        ensure_live_snow_frames(ctx, &[target_f])?;
+                    }
+                    Operation::Bake | Operation::BakeImage => {}
+                }
             }
             if overlay_active && matches!(op, Operation::Frame) {
                 let target_f = p

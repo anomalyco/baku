@@ -743,6 +743,8 @@ fn map_pack_error(e: anyhow::Error) -> ExportError {
     }
 }
 
+type CapturedActors = Vec<(String, BTreeMap<i32, Option<Vec<u8>>>)>;
+
 impl Bundle {
     /// Fast, read-only Home farm preflight: validates linked/external assets and
     /// all fluid/VDB tracks (including denylist, existence, and worker scratch
@@ -1046,7 +1048,7 @@ impl Bundle {
         } else {
             Vec::new()
         };
-        let mut captured_actors: Vec<(String, BTreeMap<i32, Option<Vec<u8>>>)> = Vec::new();
+        let mut captured_actors: CapturedActors = Vec::new();
         for entity in actor_entities {
             let mut per_frame = BTreeMap::new();
             let mut ok = true;
@@ -1132,7 +1134,7 @@ impl Bundle {
         inputs: Vec<Source>,
         snow_inputs: Vec<SnowSource>,
         liq01_inputs: Vec<Liquid01Source>,
-        captured_actors: Vec<(String, BTreeMap<i32, Option<Vec<u8>>>)>,
+        captured_actors: CapturedActors,
         frames: &[i32],
     ) -> Result<Self> {
         if snow_inputs.is_empty() && liq01_inputs.is_empty() {
@@ -1804,7 +1806,13 @@ impl Local {
                         })
                     })?
                 } else {
-                    ba_snow_gpu::cache::read_frame(&dir, number)?
+                    ba_snow_gpu::cache::read_frame(&dir, number).with_context(|| {
+                        format!(
+                            "read snow source {} frame {number} from {}",
+                            src.index,
+                            path.display()
+                        )
+                    })?
                 };
                 ensure!(
                     decoded.frame == number,
@@ -2314,7 +2322,7 @@ fn oversized_vdb_is_refused_before_payload_copy() {
         timing: None,
         frames: None,
     };
-    let result = Bundle::pack(b"BLENDER", &root, &root, vec![source], vec![], vec![], &[1]);
+    let result = Bundle::pack(b"BLENDER", &root, &root, vec![source], vec![], vec![], vec![], &[1]);
     assert_eq!(result.err().unwrap().to_string(), STAGING);
 }
 
@@ -2375,6 +2383,7 @@ fn bind_restores_checkpoint_when_later_track_fails() {
                 frames: None,
             },
         ],
+        vec![],
         vec![],
         vec![],
         &[1],
