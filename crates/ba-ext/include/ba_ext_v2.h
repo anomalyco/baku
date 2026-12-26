@@ -447,7 +447,10 @@ typedef struct BaExtDescriptor {
 
 /* Single C ABI entrypoint exported by every compiled native extension cdylib.
  * `host_api` points to `const BaHostApi` (from `baku.h`) or NULL when loaded standalone
- * purely for offline evaluation / panel inspection (e.g., inside `baku-ui`). */
+ * purely for offline evaluation / panel inspection (e.g., inside `baku-ui`).
+ * Inside `eval()` (where no `BaScene` handle is present), extensions may invoke
+ * scene-free `BaHostApi` slots such as `hair_settle_raw`, `hair_step_raw`,
+ * `fur_children_raw`, and `fur_children_raw_free` after checking `struct_size`. */
 typedef const BaExtDescriptor *(*BaExtInitFn)(const void *host_api);
 
 /* Optional export `ba_ext_set_root`, called once before `ba_ext_init` with the

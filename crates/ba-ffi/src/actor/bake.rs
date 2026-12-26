@@ -1,11 +1,10 @@
 //! Secondary motion: parts that carry a `SIM1` record are simulated over a
 //! frame range and kept as displacements on disk.
 //!
-//! Cloth and `SIM1` strands share the XPBD cloth solver here (a strand guide
-//! is a narrow ribbon, preserving `SOLVER_VERSION = 3` cache compatibility).
-//! For standalone variable-length XPBD-Cosserat hair & fur with deforming-mesh
-//! root binding, one-shot settling and child-strand interpolation, see
-//! `ba-hair-gpu` (`GroomSolver`) and `ba_scene_hair_groom` / `ba_scene_hair_settle`.
+//! Cloth uses the XPBD cloth solver (`ba-cloth-gpu`); `SIM1` strands use the
+//! exact same coupled Cosserat solver (`ba-hair-gpu`) as `ba_scene_hair_groom`,
+//! `ba_scene_hair_settle`, and `ba_hair_settle_raw`, driven by per-guide
+//! kinematic root frames and deforming BVH mesh colliders.
 
 use super::bake_cache::{self, CachedPart, Layout, PartKind, StrandMap, Writer, centroid};
 use super::*;
@@ -29,7 +28,7 @@ const GROUPS_APART: f32 = 100.;
 const GROUP_ATTRIBUTE: &str = "sim_group";
 const GRAVITY: Vec3 = Vec3::new(0., 0., -9.81);
 /// Changes whenever equal inputs would give a different bake.
-const SOLVER_VERSION: u32 = 3;
+const SOLVER_VERSION: u32 = 4;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Bake {
@@ -369,22 +368,20 @@ struct StrandPart {
     name: String,
     guides: Vec<u32>,
     keys: usize,
-    half: f32,
-    /// Direction across each guide's root and its root tangent, last frame.
-    across: Vec<(Vec3, Vec3)>,
-    /// How far each target is raised so the authored shape is at rest.
-    lift: Vec<Vec3>,
     offsets: Vec<u32>,
-    solver: Solver,
+    /// Last-frame parallel-transported root orientation per guide strand.
+    root_quats: Vec<Quat>,
+    prev_centres: Vec<Vec3>,
+    last_points: Vec<[f32; 3]>,
+    last_vels: Vec<[f32; 3]>,
+    fps: f32,
+    launch: bool,
+    colliders: ba_hair_gpu::Colliders,
+    solver: crate::dynamics::AnyGroomSolver,
 }
 
 impl StrandPart {
-    fn centres(
-        points: &[Vec3],
-        offsets: &[u32],
-        guides: &[u32],
-        keys: usize,
-    ) -> Vec<Vec3> {
+    fn centres(points: &[Vec3], offsets: &[u32], guides: &[u32], keys: usize) -> Vec<Vec3> {
         guides
             .iter()
             .flat_map(|&g| {
@@ -392,29 +389,6 @@ impl StrandPart {
                 resample(&points[range], keys)
             })
             .collect()
-    }
-
-    /// Two vertices per key, carried along the guide without twisting.
-    fn ribbon(centres: &[Vec3], keys: usize, half: f32, across: &mut [(Vec3, Vec3)]) -> Vec<Vec3> {
-        let mut out = Vec::with_capacity(centres.len() * 2);
-        for (line, (side, root)) in centres.chunks_exact(keys).zip(across) {
-            let resting = *root;
-            let tangent = |k: usize| {
-                let k = k.min(keys - 2);
-                (line[k + 1] - line[k]).normalize_or(resting)
-            };
-            let mut previous = tangent(0);
-            let mut rung = Quat::from_rotation_arc(resting, previous) * *side;
-            rung = rung.reject_from(previous).normalize_or(previous.any_orthonormal_vector());
-            (*side, *root) = (rung, previous);
-            for (k, &p) in line.iter().enumerate() {
-                let direction = tangent(k);
-                rung = Quat::from_rotation_arc(previous, direction) * rung;
-                previous = direction;
-                out.extend([p - rung * half, p + rung * half]);
-            }
-        }
-        out
     }
 
     fn new(
@@ -426,19 +400,24 @@ impl StrandPart {
         obstacles: &Obstacles,
     ) -> DomResult<(Self, StrandMap)> {
         let named = |e: String| fail(format!("cannot simulate strands '{}': {e}", curves.name));
-        // Hair is damped by the hair around it, which travels with the body.
-        let settings = Settings { follow: 1., ..clock.settings(sim, &curves.name)? };
+        let unit = 0. ..=1.;
+        if !unit.contains(&sim.stiffness) || !unit.contains(&sim.damping) {
+            return Err(fail(format!(
+                "part '{}' needs stiffness and damping in 0..1",
+                curves.name
+            )));
+        }
         let topology = curves.topology.as_ref().expect("a bake evaluates complete output");
         let offsets = &topology.offsets;
         if offsets.len() < 2 {
             return Err(named("there are none".into()));
         }
+        let held = pins(sim, &curves.attributes, &curves.name)?;
         let base = points(&curves.positions, world);
         let wanted = [wanted as u32, sim.guides, DEFAULT_GUIDES].into_iter().find(|&n| n > 0);
-        let groups = curves
-            .attributes
-            .iter()
-            .find(|a| a.name == GROUP_ATTRIBUTE && a.domain == EvalDomain::Strand && a.components == 1);
+        let groups = curves.attributes.iter().find(|a| {
+            a.name == GROUP_ATTRIBUTE && a.domain == EvalDomain::Strand && a.components == 1
+        });
         let (guides, weights) = choose_guides(
             &base,
             offsets,
@@ -448,91 +427,107 @@ impl StrandPart {
         let most = offsets.windows(2).map(|w| w[1] - w[0]).max().unwrap_or(2);
         let keys = most.clamp(8, 32) as usize;
         let centres = Self::centres(&base, offsets, &guides, keys);
-        let segments = centres.len() - guides.len();
-        let segment = centres
-            .chunks_exact(keys)
-            .flat_map(|line| line.windows(2))
-            .map(|w| w[0].distance(w[1]))
-            .sum::<f32>()
-            / segments as f32;
-        let half = 0.25 * segment;
-        let mut across: Vec<_> = centres
-            .chunks_exact(keys)
-            .map(|line| {
-                let root = (line[1] - line[0]).normalize_or(Vec3::Z);
-                (root.any_orthonormal_vector(), root)
-            })
-            .collect();
-        let rest = Self::ribbon(&centres, keys, half, &mut across);
-        let mut faces = Vec::with_capacity(segments * 2);
-        let mut sides = Vec::with_capacity(segments * 4);
-        for guide in 0..guides.len() {
-            for k in 0..keys - 1 {
-                let a = 2 * (guide * keys + k) as u32;
-                let [b, c, d] = [a + 1, a + 2, a + 3];
-                faces.extend([[a, b, d], [a, d, c]]);
-                sides.extend([[a, b], [a, c], [b, d], [c, d]]);
+
+        let mut g_offsets = Vec::with_capacity(guides.len() + 1);
+        let mut g_points = Vec::with_capacity(centres.len());
+        let mut g_radii = Vec::with_capacity(centres.len());
+        let mut root_quats = Vec::with_capacity(guides.len());
+        let mut root_pin_sum = 0.0f32;
+        g_offsets.push(0);
+        for (&g, line) in guides.iter().zip(centres.chunks_exact(keys)) {
+            let own = offsets[g as usize] as usize..offsets[g as usize + 1] as usize;
+            let t0 = (line[1] - line[0]).normalize_or(Vec3::NEG_Z);
+            root_quats.push(ba_hair_gpu::transport(Quat::IDENTITY, t0));
+            if let Some(vals) = held {
+                let s = &vals[own.clone()];
+                root_pin_sum += s.get(1).copied().unwrap_or(s[0]);
+            } else {
+                root_pin_sum += 1.0;
             }
-        }
-        // Only the ratio of rigidity to mass shapes the motion. That of a
-        // 70 micron keratin fibre is 7e-4 m4/s2; stiffness spans two decades.
-        let density = 0.2 * if sim.mass > 0. { sim.mass / 1300. } else { 1. };
-        let ratio = 7e-4 * 10f32.powf(2. * sim.stiffness - 1.);
-        let fabric = Fabric {
-            name: "extension",
-            kg_m2: density,
-            stretch: 4e-5,
-            shear: 4e-4,
-            bend: (segment / (ratio * density * 2. * half)).min(1e9),
-            drag: 0.3,
-            lift: 0.,
-            friction: sim.friction.max(0.),
-        };
-        let mass = masses(&rest, &faces, density);
-        let dt = 1. / (settings.fps * settings.substeps as f32);
-        let held = pins(sim, &curves.attributes, &curves.name)?;
-        let down = Vec3::from(settings.gravity);
-        let mut lift = Vec::with_capacity(centres.len());
-        let mut holds = Vec::with_capacity(rest.len());
-        for (guide, line) in guides.iter().zip(centres.chunks_exact(keys)) {
-            let own = offsets[*guide as usize] as usize..offsets[*guide as usize + 1] as usize;
-            let mut reach = 0.;
-            for k in 0..keys {
-                let t = k as f32 / (keys - 1) as f32;
-                if k > 0 {
-                    reach += line[k].distance(line[k - 1]);
-                }
-                let pin = match held {
-                    Some(values) => {
-                        let values = &values[own.clone()];
-                        let x = t * (values.len() - 1) as f32;
-                        let i = (x as usize).min(values.len() - 2);
-                        values[i] + (values[i + 1] - values[i]) * (x - i as f32)
+            for (k, &p) in line.iter().enumerate() {
+                g_points.push(p.to_array());
+                let r = match &curves.radii {
+                    Some(rs) if rs.len() == curves.positions.len() => {
+                        let s = &rs[own.clone()];
+                        let u = k as f32 / (keys - 1) as f32;
+                        let x = u * (s.len() - 1) as f32;
+                        let i = (x as usize).min(s.len().saturating_sub(2));
+                        let v = if s.len() >= 2 {
+                            s[i] + (s[i + 1] - s[i]) * (x - i as f32)
+                        } else {
+                            s[0]
+                        };
+                        if v.is_finite() && v > 0.0 { v } else { 35e-6 }
                     }
-                    // Two fixed keys hold where a strand grows and which way.
-                    None => f32::from(k < 2),
+                    _ => 35e-6,
                 };
-                if pin >= 0.999 {
-                    lift.push(Vec3::ZERO);
-                    holds.extend([1.; 2]);
-                    continue;
-                }
-                let shape = 8. * sim.stiffness.powf(1.5) * (1.4 - 0.7 * t);
-                let hertz = shape.max(10. * pin);
-                if hertz <= 0. {
-                    lift.push(Vec3::ZERO);
-                    holds.extend([0.; 2]);
-                    continue;
-                }
-                let sag = down.length() / (TAU * hertz).powi(2);
-                lift.push(-down.normalize_or_zero() * sag.min(0.5 * reach));
-                let at = holds.len();
-                holds.extend([follow(hertz, mass[at], dt), follow(hertz, mass[at + 1], dt)]);
+                g_radii.push(r);
             }
+            g_offsets.push(g_points.len() as u32);
         }
-        let shape = Topology::new(&arrays(&rest), &faces, &sides, &holds, fabric).map_err(named)?;
-        let solver =
-            Solver::new(shape, settings, &obstacles.points, &obstacles.faces).map_err(named)?;
+
+        let groom = ba_hair_gpu::Groom::new(g_offsets, g_points, g_radii)
+            .map_err(|e| named(e.to_string()))?;
+        let thickness = if sim.thickness > 0. {
+            sim.thickness
+        } else {
+            DEFAULT_THICKNESS
+        };
+        let root_stiffness = (root_pin_sum / guides.len().max(1) as f32).clamp(0.0, 1.0);
+        let mu_s = sim.friction.max(0.0);
+        // Real human keratin (~3 GPa at stiffness = 0.5); spans two decades across 0..=1.
+        let young_modulus = 3.0e9 * 10f32.powf(2.0 * sim.stiffness - 1.0);
+        let settings = ba_hair_gpu::GroomSettings {
+            fps: clock.fps,
+            substeps: if sim.substeps == 0 {
+                DEFAULT_SUBSTEPS
+            } else {
+                sim.substeps
+            },
+            iterations: 6,
+            gravity: (GRAVITY * sim.gravity).to_array(),
+            wind: clock.wind.to_array(),
+            root_stiffness,
+            stiffness_taper: 1.0,
+            damping: 0.2 + 12.0 * sim.damping * sim.damping,
+            density: if sim.mass > 0.0 { sim.mass } else { 1300.0 },
+            margin: thickness,
+            static_friction: mu_s,
+            kinetic_friction: mu_s * 0.65,
+            young_modulus,
+            poisson: 0.35,
+            gravity_compensation: sim.stiffness > 0.0 && root_stiffness > 0.0,
+            interaction: ba_hair_gpu::InteractionParams {
+                self_contact: sim.self_collide,
+                contact_radius: if sim.self_collide { thickness * 0.5 } else { 0.0 },
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mesh = if obstacles.faces.is_empty() {
+            None
+        } else {
+            Some(
+                ba_hair_gpu::MeshCollider::new(
+                    obstacles.points.clone(),
+                    obstacles.faces.clone(),
+                    false,
+                )
+                .map_err(|e| named(e.to_string()))?,
+            )
+        };
+        let colliders = ba_hair_gpu::Colliders {
+            mesh,
+            ..Default::default()
+        };
+        let solver = crate::dynamics::AnyGroomSolver::new(
+            &groom,
+            settings,
+            ba_hair_gpu::RigidFrame::default(),
+            None,
+        )
+        .map_err(|e| named(format!("{e:?}")))?;
+
         let map = StrandMap {
             offsets: offsets.clone(),
             guides: guides.len() as u32,
@@ -543,34 +538,70 @@ impl StrandPart {
             name: curves.name.clone(),
             guides,
             keys,
-            half,
-            across,
-            lift,
             offsets: offsets.clone(),
+            root_quats,
+            last_points: arrays(&centres),
+            last_vels: vec![[0.0; 3]; centres.len()],
+            prev_centres: centres,
+            fps: clock.fps,
+            launch: false,
+            colliders,
             solver,
         };
         Ok((part, map))
     }
 
+    fn launch(&mut self) {
+        self.launch = true;
+    }
+
     /// World displacement of every guide key from the evaluated pose.
     fn advance(&mut self, base: &[Vec3], obstacles: &Obstacles) -> DomResult<Vec<Vec3>> {
+        let named = |e: String| fail(format!("cannot simulate strands '{}': {e}", self.name));
         let centres = Self::centres(base, &self.offsets, &self.guides, self.keys);
-        let mut targets = Self::ribbon(&centres, self.keys, self.half, &mut self.across);
-        for (pair, &lift) in targets.as_chunks_mut::<2>().0.iter_mut().zip(&self.lift) {
-            pair[0] += lift;
-            pair[1] += lift;
+        if self.launch {
+            self.launch = false;
+            let vels: Vec<[f32; 3]> = self
+                .last_vels
+                .iter()
+                .zip(centres.iter().zip(&self.prev_centres))
+                .map(|(&v, (&c, &pc))| (Vec3::from(v) + (c - pc) * self.fps).to_array())
+                .collect();
+            self.solver
+                .set_state(&self.last_points, Some(&vels))
+                .map_err(|e| named(format!("{e:?}")))?;
         }
-        let moved = self
-            .solver
-            .advance(&arrays(&targets), &obstacles.points)
-            .map_err(|e| fail(format!("cannot simulate strands '{}': {e}", self.name)))?;
-        Ok(moved
-            .as_chunks::<2>()
-            .0
+        let mut root_frames = Vec::with_capacity(self.guides.len());
+        for (line, prev_q) in centres.chunks_exact(self.keys).zip(&mut self.root_quats) {
+            let t0 = (line[1] - line[0]).normalize_or(*prev_q * Vec3::Z);
+            let q = ba_hair_gpu::transport(*prev_q, t0);
+            *prev_q = q;
+            root_frames.push(ba_hair_gpu::RigidFrame {
+                origin: line[0].to_array(),
+                rotation: q.to_array(),
+            });
+        }
+        if let Some(mc) = self.colliders.mesh.as_mut()
+            && obstacles.points.len() == mc.positions.len()
+        {
+            mc.advance_positions(&obstacles.points)
+                .map_err(|e| named(e.to_string()))?;
+        }
+        let input = ba_hair_gpu::StepInput {
+            root_frames: &root_frames,
+            ..ba_hair_gpu::StepInput::new(&self.colliders)
+        };
+        let frame = self.solver.step(&input).map_err(|e| named(format!("{e:?}")))?;
+        let disp = frame
+            .points
             .iter()
             .zip(&centres)
-            .map(|(pair, &base)| (Vec3::from(pair[0]) + Vec3::from(pair[1])) * 0.5 - base)
-            .collect())
+            .map(|(&p, &b)| Vec3::from(p) - b)
+            .collect();
+        self.last_points = frame.points;
+        self.last_vels = frame.velocities;
+        self.prev_centres = centres;
+        Ok(disp)
     }
 }
 
@@ -1301,7 +1332,7 @@ impl Take {
     fn launch(&mut self) {
         self.solids.iter_mut().for_each(|s| s.solver.launch());
         self.cloth.iter_mut().for_each(|c| c.solver.launch());
-        self.strands.iter_mut().for_each(|s| s.solver.launch());
+        self.strands.iter_mut().for_each(StrandPart::launch);
     }
 
     /// One frame of `BSC1` v2 values in the entity's space.

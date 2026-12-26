@@ -1684,6 +1684,41 @@ pub struct BaHairGroom {
     pub settle_tol: f32,
     /// `1` to treat collider triangle meshes as double-sided thin shells (cloth).
     pub double_sided: u32,
+    /// Physical fibre Young's modulus `E` in Pa (`0.0` = derive from `bend_compliance`,
+    /// where default `0.002` maps to `3.0e9` Pa human keratin).
+    pub young_modulus: f32,
+    /// Fibre Poisson's ratio in `[0, 0.5)` (`GJ = EI / (1 + poisson)`).
+    pub poisson: f32,
+    /// `1` to solve exact inverse-gravity intrinsic Darboux curvature from the styled pose.
+    pub gravity_compensation: u32,
+    /// `1` to enable solid segment-segment (capsule-capsule) strand-strand contact.
+    pub self_contact: u32,
+    /// Minimum effective capsule contact radius in metres for `self_contact` (`0.0` = strand radius).
+    pub contact_radius: f32,
+}
+
+/// Byte size of the original `#629` `BaHairGroom` prefix (before `young_modulus`).
+const BA_HAIR_GROOM_V1_SIZE: usize = std::mem::offset_of!(BaHairGroom, young_modulus);
+
+unsafe fn read_hair_groom_cfg(cfg: *const BaHairGroom) -> Result<BaHairGroom> {
+    let p = pointer(cfg.cast_mut())?;
+    let sz = unsafe { p.cast::<u32>().read() } as usize;
+    if sz == 0 || sz == size_of::<BaHairGroom>() {
+        return Ok(unsafe { p.read() });
+    }
+    if sz == BA_HAIR_GROOM_V1_SIZE {
+        let mut out = BaHairGroom::default();
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                p.as_ptr().cast::<u8>(),
+                (&mut out as *mut BaHairGroom).cast::<u8>(),
+                BA_HAIR_GROOM_V1_SIZE,
+            );
+        }
+        out.struct_size = size_of::<BaHairGroom>() as u32;
+        return Ok(out);
+    }
+    Err(invalid("BaHairGroom struct_size mismatch"))
 }
 
 impl Default for BaHairGroom {
@@ -1722,6 +1757,11 @@ impl Default for BaHairGroom {
             settle_steps: 0,
             settle_tol: 1e-4,
             double_sided: 0,
+            young_modulus: d.young_modulus,
+            poisson: d.poisson,
+            gravity_compensation: u32::from(d.gravity_compensation),
+            self_contact: u32::from(d.interaction.self_contact),
+            contact_radius: d.interaction.contact_radius,
         }
     }
 }
@@ -1733,6 +1773,12 @@ impl BaHairGroom {
         }
         if self.double_sided > 1 {
             return Err(invalid("BaHairGroom double_sided must be 0 or 1"));
+        }
+        if self.gravity_compensation > 1 {
+            return Err(invalid("BaHairGroom gravity_compensation must be 0 or 1"));
+        }
+        if self.self_contact > 1 {
+            return Err(invalid("BaHairGroom self_contact must be 0 or 1"));
         }
         let s = hair::GroomSettings {
             fps: if self.fps == 0.0 { 24.0 } else { self.fps },
@@ -1756,6 +1802,9 @@ impl BaHairGroom {
             margin: self.margin,
             static_friction: self.static_friction,
             kinetic_friction: self.kinetic_friction,
+            young_modulus: self.young_modulus,
+            poisson: self.poisson,
+            gravity_compensation: self.gravity_compensation != 0,
             interaction: hair::InteractionParams {
                 cell_size: if self.cell_size == 0.0 { 0.015 } else { self.cell_size },
                 grid_buckets: 0,
@@ -1764,6 +1813,8 @@ impl BaHairGroom {
                 friction: self.inter_friction,
                 clump: self.clump,
                 cohesion: self.cohesion,
+                self_contact: self.self_contact != 0,
+                contact_radius: self.contact_radius,
             },
         };
         s.validate().map_err(|e| invalid(&e.to_string()))?;
@@ -1944,19 +1995,30 @@ struct GroomSample {
     col_tris: Vec<[u32; 3]>,
 }
 
-enum AnyGroomSolver {
+pub(crate) enum AnyGroomSolver {
     Gpu(Box<hair::GroomSolver>),
     Cpu(Box<hair::CpuGroomSolver>),
 }
 
 impl AnyGroomSolver {
-    fn new(
+    pub(crate) fn new(
         groom: &hair::Groom,
         settings: hair::GroomSettings,
         rigid: hair::RigidFrame,
         skin: Option<&hair::SkinMesh>,
     ) -> Result<Self> {
-        if ba_fluid_gpu::gpu_context::gpu_available()
+        Self::new_with_mode(groom, settings, rigid, skin, false)
+    }
+
+    pub(crate) fn new_with_mode(
+        groom: &hair::Groom,
+        settings: hair::GroomSettings,
+        rigid: hair::RigidFrame,
+        skin: Option<&hair::SkinMesh>,
+        force_cpu: bool,
+    ) -> Result<Self> {
+        if !force_cpu
+            && ba_fluid_gpu::gpu_context::gpu_available()
             && let Ok(gpu) = ba_fluid_gpu::gpu_context::GpuContext::acquire()
         {
             let s = hair::GroomSolver::new(&gpu.device, &gpu.queue, groom, settings, rigid, skin)
@@ -1967,14 +2029,26 @@ impl AnyGroomSolver {
         Ok(Self::Cpu(Box::new(s)))
     }
 
-    fn step(&mut self, input: &hair::StepInput<'_>) -> Result<hair::GroomFrame> {
+    pub(crate) fn set_state(
+        &mut self,
+        points: &[[f32; 3]],
+        velocities: Option<&[[f32; 3]]>,
+    ) -> Result<()> {
+        match self {
+            Self::Gpu(s) => s.set_state(points, velocities),
+            Self::Cpu(s) => s.set_state(points, velocities),
+        }
+        .map_err(|e| invalid(&e.to_string()))
+    }
+
+    pub(crate) fn step(&mut self, input: &hair::StepInput<'_>) -> Result<hair::GroomFrame> {
         match self {
             Self::Gpu(s) => s.step(input).map_err(engine),
             Self::Cpu(s) => s.step(input).map_err(engine),
         }
     }
 
-    fn settle(
+    pub(crate) fn settle(
         &mut self,
         input: &hair::StepInput<'_>,
         params: hair::SettleParams,
@@ -1992,6 +2066,7 @@ type GroomRun = (Vec<Vec<[f32; 3]>>, BaHairSettleStats);
 fn run_groom_sequence(
     cfg: &BaHairGroom,
     rest: &[[f32; 3]],
+    initial_positions: Option<&[[f32; 3]]>,
     radii: &[f32],
     offsets: &[u32],
     spheres: &[[f32; 4]],
@@ -1999,6 +2074,11 @@ fn run_groom_sequence(
     settle_only: bool,
     mut sample_at: impl FnMut(u32) -> Result<GroomSample>,
 ) -> Result<GroomRun> {
+    if let Some(init) = initial_positions
+        && init.len() != rest.len()
+    {
+        return Err(invalid("initial_positions count must match curve point count"));
+    }
     let settings = cfg.to_settings()?;
     let (sp, cp) = build_prim_colliders(spheres, capsules)?;
     let double_sided = cfg.double_sided != 0;
@@ -2038,9 +2118,18 @@ fn run_groom_sequence(
     };
 
     let mut solver = AnyGroomSolver::new(&groom, settings, rigid0, skin.as_ref())?;
+    let mut first_local = if let Some(init) = initial_positions {
+        let world_init: Vec<[f32; 3]> = init
+            .iter()
+            .map(|&p| s0.matrix.transform_point3(Vec3::from(p)).to_array())
+            .collect();
+        solver.set_state(&world_init, None)?;
+        init.to_vec()
+    } else {
+        rest.to_vec()
+    };
     let mut stats = BaHairSettleStats::default();
     let inv0 = s0.matrix.inverse();
-    let mut first_local = rest.to_vec();
 
     if settle_only || cfg.settle_steps > 0 {
         let sp_cfg = cfg.to_settle_params()?;
@@ -2050,6 +2139,7 @@ fn run_groom_sequence(
             colliders: &colliders,
             force_fields: &[],
             wind: None,
+            root_frames: &[],
         };
         let rep = solver.settle(&input, sp_cfg)?;
         stats = BaHairSettleStats {
@@ -2094,6 +2184,7 @@ fn run_groom_sequence(
             colliders: &colliders,
             force_fields: &[],
             wind: None,
+            root_frames: &[],
         };
         let out = solver.step(&input)?;
         let inv = sf.matrix.inverse();
@@ -2116,6 +2207,7 @@ fn dispatch_hair_groom(
     spheres: &[[f32; 4]],
     capsules: &[[f32; 7]],
     col_meshes: &[u32],
+    initial_positions: Option<&[[f32; 3]]>,
     settle_only: bool,
 ) -> Result<BaHairSettleStats> {
     if !settle_only && cfg.frames == 0 {
@@ -2142,6 +2234,7 @@ fn dispatch_hair_groom(
             let solved = run_groom_sequence(
                 cfg,
                 &rest,
+                initial_positions,
                 &radii,
                 &offsets,
                 spheres,
@@ -2213,6 +2306,7 @@ fn dispatch_hair_groom(
         let (frames, stats) = run_groom_sequence(
             cfg,
             &rest,
+            initial_positions,
             &radii,
             &offsets,
             spheres,
@@ -2286,11 +2380,11 @@ pub unsafe extern "C" fn ba_scene_hair_groom(
     mesh_count: usize,
 ) -> BaStatus {
     boundary(|| {
-        let c = unsafe { pointer(cfg.cast_mut())?.read() };
+        let c = unsafe { read_hair_groom_cfg(cfg)? };
         let sp = unsafe { slice(spheres.cast::<[f32; 4]>(), sphere_count)? };
         let cp = unsafe { slice(capsules.cast::<[f32; 7]>(), capsule_count)? };
         let cm = unsafe { slice(collider_meshes, mesh_count)? };
-        dispatch_hair_groom(scene, id, &c, skin_mesh_id, sp, cp, cm, false)?;
+        dispatch_hair_groom(scene, id, &c, skin_mesh_id, sp, cp, cm, None, false)?;
         Ok(())
     })
 }
@@ -2315,13 +2409,652 @@ pub unsafe extern "C" fn ba_scene_hair_settle(
     out_stats: *mut BaHairSettleStats,
 ) -> BaStatus {
     boundary(|| {
-        let c = unsafe { pointer(cfg.cast_mut())?.read() };
+        let c = unsafe { read_hair_groom_cfg(cfg)? };
         let sp = unsafe { slice(spheres.cast::<[f32; 4]>(), sphere_count)? };
         let cp = unsafe { slice(capsules.cast::<[f32; 7]>(), capsule_count)? };
         let cm = unsafe { slice(collider_meshes, mesh_count)? };
-        let stats = dispatch_hair_groom(scene, id, &c, skin_mesh_id, sp, cp, cm, true)?;
+        let stats = dispatch_hair_groom(scene, id, &c, skin_mesh_id, sp, cp, cm, None, true)?;
         if !out_stats.is_null() {
             unsafe { pointer(out_stats)?.write(stats) };
+        }
+        Ok(())
+    })
+}
+
+/// Like [`ba_scene_hair_groom`], with optional object-local `initial_positions`
+/// (`3 * initial_point_count` floats; pass NULL/0 to start from the curve's rest pose)
+/// for seamless warm-starting across pose changes without altering intrinsic rest curvature.
+///
+/// # Safety
+/// All pointer arguments must be readable for their respective counts (or null when count is 0).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_scene_hair_groom_ex(
+    scene: u64,
+    id: u32,
+    cfg: *const BaHairGroom,
+    skin_mesh_id: u32,
+    spheres: *const f32,
+    sphere_count: usize,
+    capsules: *const f32,
+    capsule_count: usize,
+    collider_meshes: *const u32,
+    mesh_count: usize,
+    initial_positions: *const f32,
+    initial_point_count: usize,
+) -> BaStatus {
+    boundary(|| {
+        let c = unsafe { read_hair_groom_cfg(cfg)? };
+        let sp = unsafe { slice(spheres.cast::<[f32; 4]>(), sphere_count)? };
+        let cp = unsafe { slice(capsules.cast::<[f32; 7]>(), capsule_count)? };
+        let cm = unsafe { slice(collider_meshes, mesh_count)? };
+        let init = if initial_point_count == 0 {
+            None
+        } else {
+            Some(unsafe { slice(initial_positions.cast::<[f32; 3]>(), initial_point_count)? })
+        };
+        dispatch_hair_groom(scene, id, &c, skin_mesh_id, sp, cp, cm, init, false)?;
+        Ok(())
+    })
+}
+
+/// Like [`ba_scene_hair_settle`], with optional object-local `initial_positions`
+/// (`3 * initial_point_count` floats; pass NULL/0 to start from the curve's rest pose)
+/// for seamless warm-starting across pose changes without altering intrinsic rest curvature.
+///
+/// # Safety
+/// All pointer arguments must be readable for their counts; `out_stats` may be null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_scene_hair_settle_ex(
+    scene: u64,
+    id: u32,
+    cfg: *const BaHairGroom,
+    skin_mesh_id: u32,
+    spheres: *const f32,
+    sphere_count: usize,
+    capsules: *const f32,
+    capsule_count: usize,
+    collider_meshes: *const u32,
+    mesh_count: usize,
+    initial_positions: *const f32,
+    initial_point_count: usize,
+    out_stats: *mut BaHairSettleStats,
+) -> BaStatus {
+    boundary(|| {
+        let c = unsafe { read_hair_groom_cfg(cfg)? };
+        let sp = unsafe { slice(spheres.cast::<[f32; 4]>(), sphere_count)? };
+        let cp = unsafe { slice(capsules.cast::<[f32; 7]>(), capsule_count)? };
+        let cm = unsafe { slice(collider_meshes, mesh_count)? };
+        let init = if initial_point_count == 0 {
+            None
+        } else {
+            Some(unsafe { slice(initial_positions.cast::<[f32; 3]>(), initial_point_count)? })
+        };
+        let stats = dispatch_hair_groom(scene, id, &c, skin_mesh_id, sp, cp, cm, init, true)?;
+        if !out_stats.is_null() {
+            unsafe { pointer(out_stats)?.write(stats) };
+        }
+        Ok(())
+    })
+}
+
+/// Flag for [`BaHairRawInput::flags`]: force the deterministic CPU solver (skip GPU).
+pub const BA_HAIR_RAW_FORCE_CPU: u32 = 1 << 0;
+
+/// Scene-free raw buffer descriptor for [`ba_hair_settle_raw`], [`ba_hair_step_raw`],
+/// and [`ba_fur_children_raw`]. Callable from native v2 extensions inside `eval()`
+/// with zero `BaScene` handle required.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct BaHairRawInput {
+    /// `sizeof(BaHairRawInput)` (or `0` to accept the current layout).
+    pub struct_size: u32,
+    /// Bitmask of `BA_HAIR_RAW_*` flags.
+    pub flags: u32,
+    /// CSR strand offsets (`strand_count + 1` elements, starting at 0, ending at `point_count`).
+    pub offsets: *const u32,
+    pub strand_count: usize,
+    /// Styled/rest positions (`3 * point_count` floats, world space or rigid-local when `curr_rigid` is set).
+    pub rest_positions: *const f32,
+    /// Optional warm-start positions (`3 * point_count` floats, world space; NULL = start from rest).
+    pub initial_positions: *const f32,
+    /// Optional initial velocities (`3 * point_count` floats, world space; NULL = zero; used by `step_raw`).
+    pub initial_velocities: *const f32,
+    /// Optional per-point radii in metres (`point_count` floats; NULL = `35e-6` m).
+    pub radii: *const f32,
+    pub point_count: usize,
+    /// Optional per-strand clump group IDs (`strand_count`; NULL = none).
+    pub clump_ids: *const u32,
+    /// Optional per-strand parting region IDs (`strand_count`; NULL = none).
+    pub part_ids: *const u32,
+    /// Optional per-strand stiffness multiplier (`strand_count`; NULL = 1.0).
+    pub stiffness_scale: *const f32,
+    /// Optional previous rigid root frame `[ox, oy, oz, qx, qy, qz, qw]` (NULL = `curr_rigid` or identity).
+    pub prev_rigid: *const f32,
+    /// Optional current rigid root frame `[ox, oy, oz, qx, qy, qz, qw]` (NULL = identity).
+    pub curr_rigid: *const f32,
+    /// Optional deforming skin mesh for root binding / child scattering (`3 * skin_vert_count`).
+    pub skin_verts: *const f32,
+    /// Optional previous-frame skin mesh vertices (`3 * skin_vert_count`; NULL = stationary).
+    pub skin_prev_verts: *const f32,
+    pub skin_vert_count: usize,
+    /// Skin mesh triangle indices (`3 * skin_tri_count`).
+    pub skin_tris: *const u32,
+    pub skin_tri_count: usize,
+    /// Optional sphere colliders (`4 * sphere_count`: `x, y, z, r`).
+    pub spheres: *const f32,
+    pub sphere_count: usize,
+    /// Optional capsule colliders (`7 * capsule_count`: `ax, ay, az, bx, by, bz, r`).
+    pub capsules: *const f32,
+    pub capsule_count: usize,
+    /// Optional triangle-mesh collider vertices (`3 * collider_vert_count`).
+    pub collider_verts: *const f32,
+    /// Optional previous-frame collider vertices (`3 * collider_vert_count`; NULL = stationary).
+    pub collider_prev_verts: *const f32,
+    pub collider_vert_count: usize,
+    /// Triangle-mesh collider indices (`3 * collider_tri_count`).
+    pub collider_tris: *const u32,
+    pub collider_tri_count: usize,
+    /// Optional per-triangle flags (`collider_tri_count`; bit 0 = double-sided; NULL = uses `cfg.double_sided`).
+    pub collider_tri_flags: *const u32,
+}
+
+impl Default for BaHairRawInput {
+    fn default() -> Self {
+        Self {
+            struct_size: size_of::<Self>() as u32,
+            flags: 0,
+            offsets: std::ptr::null(),
+            strand_count: 0,
+            rest_positions: std::ptr::null(),
+            initial_positions: std::ptr::null(),
+            initial_velocities: std::ptr::null(),
+            radii: std::ptr::null(),
+            point_count: 0,
+            clump_ids: std::ptr::null(),
+            part_ids: std::ptr::null(),
+            stiffness_scale: std::ptr::null(),
+            prev_rigid: std::ptr::null(),
+            curr_rigid: std::ptr::null(),
+            skin_verts: std::ptr::null(),
+            skin_prev_verts: std::ptr::null(),
+            skin_vert_count: 0,
+            skin_tris: std::ptr::null(),
+            skin_tri_count: 0,
+            spheres: std::ptr::null(),
+            sphere_count: 0,
+            capsules: std::ptr::null(),
+            capsule_count: 0,
+            collider_verts: std::ptr::null(),
+            collider_prev_verts: std::ptr::null(),
+            collider_vert_count: 0,
+            collider_tris: std::ptr::null(),
+            collider_tri_count: 0,
+            collider_tri_flags: std::ptr::null(),
+        }
+    }
+}
+
+/// Host-allocated output buffers returned by [`ba_fur_children_raw`].
+/// Release with [`ba_fur_children_raw_free`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct BaFurChildrenRaw {
+    pub offsets: *mut u32,
+    pub points: *mut f32,
+    pub radii: *mut f32,
+    pub surface_uv: *mut f32,
+    pub layer_ids: *mut u32,
+    pub random: *mut f32,
+    pub strand_count: usize,
+    pub point_count: usize,
+}
+
+impl Default for BaFurChildrenRaw {
+    fn default() -> Self {
+        Self {
+            offsets: std::ptr::null_mut(),
+            points: std::ptr::null_mut(),
+            radii: std::ptr::null_mut(),
+            surface_uv: std::ptr::null_mut(),
+            layer_ids: std::ptr::null_mut(),
+            random: std::ptr::null_mut(),
+            strand_count: 0,
+            point_count: 0,
+        }
+    }
+}
+
+struct ParsedRawHair {
+    groom: hair::Groom,
+    initial_positions: Option<Vec<[f32; 3]>>,
+    initial_velocities: Option<Vec<[f32; 3]>>,
+    prev_rigid: hair::RigidFrame,
+    curr_rigid: hair::RigidFrame,
+    skin_init: Option<hair::SkinMesh>,
+    skin_curr: Option<hair::SkinMesh>,
+    colliders: hair::Colliders,
+    force_cpu: bool,
+}
+
+unsafe fn parse_rigid_opt(ptr: *const f32) -> Result<Option<hair::RigidFrame>> {
+    if ptr.is_null() {
+        return Ok(None);
+    }
+    let a = unsafe { slice(ptr, 7)? };
+    let rf = hair::RigidFrame {
+        origin: [a[0], a[1], a[2]],
+        rotation: [a[3], a[4], a[5], a[6]],
+    };
+    rf.validate().map_err(|e| invalid(&e.to_string()))?;
+    Ok(Some(rf))
+}
+
+unsafe fn parse_raw_hair(raw: *const BaHairRawInput, double_sided: bool) -> Result<ParsedRawHair> {
+    let inp = unsafe { pointer(raw.cast_mut())?.read() };
+    if inp.struct_size != 0 && inp.struct_size as usize != size_of::<BaHairRawInput>() {
+        return Err(invalid("BaHairRawInput struct_size mismatch"));
+    }
+    if (inp.flags & !BA_HAIR_RAW_FORCE_CPU) != 0 {
+        return Err(invalid("unknown BaHairRawInput flags"));
+    }
+    if inp.strand_count == 0 || inp.point_count == 0 {
+        return Err(invalid("BaHairRawInput requires non-empty strands and points"));
+    }
+    let off_len = inp
+        .strand_count
+        .checked_add(1)
+        .ok_or_else(|| invalid("strand_count overflow"))?;
+    let offsets = unsafe { slice(inp.offsets, off_len)? }.to_vec();
+    let rest = unsafe { slice(inp.rest_positions.cast::<[f32; 3]>(), inp.point_count)? }.to_vec();
+    let radii = if inp.radii.is_null() {
+        vec![35e-6; inp.point_count]
+    } else {
+        unsafe { slice(inp.radii, inp.point_count)? }.to_vec()
+    };
+    let mut groom =
+        hair::Groom::new(offsets, rest, radii).map_err(|e| invalid(&e.to_string()))?;
+    if !inp.clump_ids.is_null() {
+        groom.clump_ids = unsafe { slice(inp.clump_ids, inp.strand_count)? }.to_vec();
+    }
+    if !inp.part_ids.is_null() {
+        groom.part_ids = unsafe { slice(inp.part_ids, inp.strand_count)? }.to_vec();
+    }
+    if !inp.stiffness_scale.is_null() {
+        groom.stiffness_scale = unsafe { slice(inp.stiffness_scale, inp.strand_count)? }.to_vec();
+    }
+    groom.validate().map_err(|e| invalid(&e.to_string()))?;
+
+    let initial_positions = if inp.initial_positions.is_null() {
+        None
+    } else {
+        Some(unsafe { slice(inp.initial_positions.cast::<[f32; 3]>(), inp.point_count)? }.to_vec())
+    };
+    let initial_velocities = if inp.initial_velocities.is_null() {
+        None
+    } else {
+        Some(unsafe { slice(inp.initial_velocities.cast::<[f32; 3]>(), inp.point_count)? }.to_vec())
+    };
+
+    let curr_rigid = unsafe { parse_rigid_opt(inp.curr_rigid)? }.unwrap_or_default();
+    let prev_rigid = unsafe { parse_rigid_opt(inp.prev_rigid)? }.unwrap_or(curr_rigid);
+
+    let (skin_init, skin_curr) = if inp.skin_tri_count > 0 {
+        let sv = unsafe { slice(inp.skin_verts.cast::<[f32; 3]>(), inp.skin_vert_count)? }.to_vec();
+        let st = unsafe { slice(inp.skin_tris.cast::<[u32; 3]>(), inp.skin_tri_count)? }.to_vec();
+        if !inp.skin_prev_verts.is_null() {
+            let spv =
+                unsafe { slice(inp.skin_prev_verts.cast::<[f32; 3]>(), inp.skin_vert_count)? }
+                    .to_vec();
+            let sm_init =
+                hair::SkinMesh::new(spv, st).map_err(|e| invalid(&e.to_string()))?;
+            groom
+                .bind_to_mesh(&sm_init)
+                .map_err(|e| invalid(&e.to_string()))?;
+            let mut sm_curr = sm_init.clone();
+            sm_curr
+                .advance_positions(&sv)
+                .map_err(|e| invalid(&e.to_string()))?;
+            (Some(sm_init), Some(sm_curr))
+        } else {
+            let sm = hair::SkinMesh::new(sv, st).map_err(|e| invalid(&e.to_string()))?;
+            groom
+                .bind_to_mesh(&sm)
+                .map_err(|e| invalid(&e.to_string()))?;
+            (Some(sm.clone()), Some(sm))
+        }
+    } else {
+        (None, None)
+    };
+
+    let sp = unsafe { slice(inp.spheres.cast::<[f32; 4]>(), inp.sphere_count)? };
+    let cp = unsafe { slice(inp.capsules.cast::<[f32; 7]>(), inp.capsule_count)? };
+    let (spheres, capsules) = build_prim_colliders(sp, cp)?;
+
+    let mesh = if inp.collider_tri_count > 0 {
+        let cv = unsafe { slice(inp.collider_verts.cast::<[f32; 3]>(), inp.collider_vert_count)? }
+            .to_vec();
+        let cpv = if inp.collider_prev_verts.is_null() {
+            cv.clone()
+        } else {
+            unsafe { slice(inp.collider_prev_verts.cast::<[f32; 3]>(), inp.collider_vert_count)? }
+                .to_vec()
+        };
+        let ct =
+            unsafe { slice(inp.collider_tris.cast::<[u32; 3]>(), inp.collider_tri_count)? }
+                .to_vec();
+        let mc = if !inp.collider_tri_flags.is_null() {
+            let tf = unsafe { slice(inp.collider_tri_flags, inp.collider_tri_count)? }.to_vec();
+            hair::MeshCollider::with_flags(cpv, cv, ct, tf)
+        } else {
+            hair::MeshCollider::moving(cpv, cv, ct, double_sided)
+        }
+        .map_err(|e| invalid(&e.to_string()))?;
+        Some(mc)
+    } else {
+        None
+    };
+
+    Ok(ParsedRawHair {
+        groom,
+        initial_positions,
+        initial_velocities,
+        prev_rigid,
+        curr_rigid,
+        skin_init,
+        skin_curr,
+        colliders: hair::Colliders {
+            spheres,
+            capsules,
+            mesh,
+        },
+        force_cpu: (inp.flags & BA_HAIR_RAW_FORCE_CPU) != 0,
+    })
+}
+
+/// Scene-free one-shot hair & fur equilibrium settle over raw buffers.
+/// Callable directly from native v2 extensions inside `eval()` with zero `BaScene` handle.
+/// Uses the GPU solver when available and seamlessly falls back to exact-parity CPU.
+///
+/// # Safety
+/// `cfg` and `input` (and all non-null buffers inside `input`) must be readable for their
+/// counts; `out_positions` must be writable for `3 * input->point_count` floats; `out_stats`
+/// may be null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_hair_settle_raw(
+    cfg: *const BaHairGroom,
+    input: *const BaHairRawInput,
+    out_positions: *mut f32,
+    out_stats: *mut BaHairSettleStats,
+) -> BaStatus {
+    boundary(|| {
+        let c = unsafe { read_hair_groom_cfg(cfg)? };
+        let settings = c.to_settings()?;
+        let sp_cfg = c.to_settle_params()?;
+        let parsed = unsafe { parse_raw_hair(input, c.double_sided != 0)? };
+        let np = parsed.groom.point_count();
+        let out_ptr = pointer(out_positions)?;
+        let out_slice = unsafe { std::slice::from_raw_parts_mut(out_ptr.as_ptr().cast::<[f32; 3]>(), np) };
+
+        let mut solver = AnyGroomSolver::new_with_mode(
+            &parsed.groom,
+            settings,
+            parsed.curr_rigid,
+            parsed.skin_curr.as_ref(),
+            parsed.force_cpu,
+        )?;
+        if let Some(init) = &parsed.initial_positions {
+            solver.set_state(init, None)?;
+        }
+        let step_in = hair::StepInput {
+            rigid: parsed.curr_rigid,
+            skin: parsed.skin_curr.as_ref(),
+            colliders: &parsed.colliders,
+            force_fields: &[],
+            wind: None,
+            root_frames: &[],
+        };
+        let rep = solver.settle(&step_in, sp_cfg)?;
+        out_slice.copy_from_slice(&rep.points);
+        if !out_stats.is_null() {
+            unsafe {
+                pointer(out_stats)?.write(BaHairSettleStats {
+                    steps: rep.steps,
+                    converged: u32::from(rep.converged),
+                    max_disp: rep.max_disp,
+                    peak_strain: rep.peak_strain,
+                    max_penetration: rep.max_penetration,
+                    elapsed_ms: rep.elapsed_ms as f32,
+                });
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Scene-free dynamic hair & fur step (`cfg->frames.max(1)` frames) over raw buffers.
+/// Callable directly from native v2 extensions inside `eval()` with zero `BaScene` handle.
+///
+/// # Safety
+/// `cfg` and `input` must be readable; `out_positions` must be writable for
+/// `3 * input->point_count` floats; `out_velocities` (if non-null) must be writable for
+/// `3 * input->point_count` floats; `out_stats` may be null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_hair_step_raw(
+    cfg: *const BaHairGroom,
+    input: *const BaHairRawInput,
+    out_positions: *mut f32,
+    out_velocities: *mut f32,
+    out_stats: *mut BaHairSettleStats,
+) -> BaStatus {
+    boundary(|| {
+        let c = unsafe { read_hair_groom_cfg(cfg)? };
+        let settings = c.to_settings()?;
+        let parsed = unsafe { parse_raw_hair(input, c.double_sided != 0)? };
+        let np = parsed.groom.point_count();
+        let out_p = unsafe {
+            std::slice::from_raw_parts_mut(pointer(out_positions)?.as_ptr().cast::<[f32; 3]>(), np)
+        };
+        let out_v = if out_velocities.is_null() {
+            None
+        } else {
+            Some(unsafe {
+                std::slice::from_raw_parts_mut(pointer(out_velocities)?.as_ptr().cast::<[f32; 3]>(), np)
+            })
+        };
+
+        let mut solver = AnyGroomSolver::new_with_mode(
+            &parsed.groom,
+            settings,
+            parsed.prev_rigid,
+            parsed.skin_init.as_ref(),
+            parsed.force_cpu,
+        )?;
+        if parsed.initial_positions.is_some() || parsed.initial_velocities.is_some() {
+            let pts = parsed
+                .initial_positions
+                .as_deref()
+                .unwrap_or(&parsed.groom.points);
+            solver.set_state(pts, parsed.initial_velocities.as_deref())?;
+        }
+        let n_frames = c.frames.max(1);
+        let step_in = hair::StepInput {
+            rigid: parsed.curr_rigid,
+            skin: parsed.skin_curr.as_ref(),
+            colliders: &parsed.colliders,
+            force_fields: &[],
+            wind: None,
+            root_frames: &[],
+        };
+        let mut last = None;
+        let mut total_ms = 0.0f64;
+        for _ in 0..n_frames {
+            let fr = solver.step(&step_in)?;
+            total_ms += fr.diagnostics.elapsed_ms;
+            last = Some(fr);
+        }
+        let fr = last.unwrap();
+        out_p.copy_from_slice(&fr.points);
+        if let Some(ov) = out_v {
+            ov.copy_from_slice(&fr.velocities);
+        }
+        if !out_stats.is_null() {
+            unsafe {
+                pointer(out_stats)?.write(BaHairSettleStats {
+                    steps: n_frames,
+                    converged: 1,
+                    max_disp: fr.diagnostics.max_disp,
+                    peak_strain: fr.diagnostics.peak_strain,
+                    max_penetration: fr.diagnostics.max_penetration,
+                    elapsed_ms: total_ms as f32,
+                });
+            }
+        }
+        Ok(())
+    })
+}
+
+fn leak_boxed_slice<T>(v: Vec<T>) -> *mut T {
+    if v.is_empty() {
+        return std::ptr::null_mut();
+    }
+    let mut b = v.into_boxed_slice();
+    let ptr = b.as_mut_ptr();
+    std::mem::forget(b);
+    ptr
+}
+
+/// Scene-free multi-layer fur/hair child strand interpolation over raw buffers.
+/// Uses `input->initial_positions` as the simulated guide pose when non-null (otherwise
+/// `input->rest_positions`), and `input->skin_verts` / `input->skin_tris` as the scatter
+/// surface. Release `out` with [`ba_fur_children_raw_free`].
+///
+/// # Safety
+/// All non-null input pointers must be readable for their counts; `out` must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_fur_children_raw(
+    input: *const BaHairRawInput,
+    skin_uvs: *const f32,
+    layers: *const BaFurLayer,
+    layer_count: usize,
+    density_weights: *const f32,
+    density_count: usize,
+    part_ids: *const u32,
+    part_count: usize,
+    out: *mut BaFurChildrenRaw,
+) -> BaStatus {
+    boundary(|| {
+        let out_ptr = pointer(out)?;
+        let parsed = unsafe { parse_raw_hair(input, false)? };
+        let mut skin = parsed
+            .skin_curr
+            .ok_or_else(|| invalid("ba_fur_children_raw requires a skin mesh"))?;
+        if !skin_uvs.is_null() {
+            let uvs =
+                unsafe { slice(skin_uvs.cast::<[f32; 2]>(), skin.positions.len())? }.to_vec();
+            skin = skin.with_uvs(uvs).map_err(|e| invalid(&e.to_string()))?;
+        }
+        let raw_layers = unsafe { slice(layers, layer_count)? };
+        let fur_layers = raw_layers
+            .iter()
+            .map(|l| l.to_layer())
+            .collect::<Result<Vec<_>>>()?;
+        let maps = hair::SurfaceMaps {
+            density: unsafe { slice(density_weights, density_count)? }.to_vec(),
+            part_ids: unsafe { slice(part_ids, part_count)? }.to_vec(),
+            ..Default::default()
+        };
+        let guide_pts = parsed
+            .initial_positions
+            .as_deref()
+            .unwrap_or(&parsed.groom.points);
+        let child = if !parsed.force_cpu
+            && ba_fluid_gpu::gpu_context::gpu_available()
+            && let Ok(gpu) = ba_fluid_gpu::gpu_context::GpuContext::acquire()
+        {
+            hair::interpolate_children_gpu(
+                &gpu.device,
+                &gpu.queue,
+                &parsed.groom,
+                guide_pts,
+                &skin,
+                &maps,
+                &fur_layers,
+            )
+        } else {
+            hair::interpolate_children_cpu(&parsed.groom, guide_pts, &skin, &maps, &fur_layers)
+        }
+        .map_err(|e| invalid(&e.to_string()))?;
+
+        let strand_count = child.strand_count();
+        let point_count = child.points.len();
+        let flat_pts: Vec<f32> = child.points.into_iter().flatten().collect();
+        let flat_uvs: Vec<f32> = child.surface_uv.into_iter().flatten().collect();
+        let res = BaFurChildrenRaw {
+            offsets: leak_boxed_slice(child.offsets),
+            points: leak_boxed_slice(flat_pts),
+            radii: leak_boxed_slice(child.radii),
+            surface_uv: leak_boxed_slice(flat_uvs),
+            layer_ids: leak_boxed_slice(child.layer_ids),
+            random: leak_boxed_slice(child.random),
+            strand_count,
+            point_count,
+        };
+        unsafe { out_ptr.write(res) };
+        Ok(())
+    })
+}
+
+/// Free buffers previously allocated by [`ba_fur_children_raw`] and zero `out`.
+///
+/// # Safety
+/// `out` must be null or point to a `BaFurChildrenRaw` produced by [`ba_fur_children_raw`]
+/// (or zero-initialized) that has not already been freed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_fur_children_raw_free(out: *mut BaFurChildrenRaw) -> BaStatus {
+    boundary(|| {
+        if out.is_null() {
+            return Ok(());
+        }
+        let p = pointer(out)?;
+        let v = unsafe { p.read() };
+        unsafe {
+            if !v.offsets.is_null() {
+                drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
+                    v.offsets,
+                    v.strand_count + 1,
+                )));
+            }
+            if !v.points.is_null() {
+                drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
+                    v.points,
+                    v.point_count * 3,
+                )));
+            }
+            if !v.radii.is_null() {
+                drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
+                    v.radii,
+                    v.point_count,
+                )));
+            }
+            if !v.surface_uv.is_null() {
+                drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
+                    v.surface_uv,
+                    v.strand_count * 2,
+                )));
+            }
+            if !v.layer_ids.is_null() {
+                drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
+                    v.layer_ids,
+                    v.strand_count,
+                )));
+            }
+            if !v.random.is_null() {
+                drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
+                    v.random,
+                    v.strand_count,
+                )));
+            }
+            p.write(BaFurChildrenRaw::default());
         }
         Ok(())
     })

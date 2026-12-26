@@ -1155,6 +1155,60 @@ pub struct BaHostApi {
         usize,
         *mut u32,
     ) -> BaStatus,
+    pub scene_hair_groom_ex: unsafe extern "C" fn(
+        u64,
+        u32,
+        *const crate::BaHairGroom,
+        u32,
+        *const f32,
+        usize,
+        *const f32,
+        usize,
+        *const u32,
+        usize,
+        *const f32,
+        usize,
+    ) -> BaStatus,
+    pub scene_hair_settle_ex: unsafe extern "C" fn(
+        u64,
+        u32,
+        *const crate::BaHairGroom,
+        u32,
+        *const f32,
+        usize,
+        *const f32,
+        usize,
+        *const u32,
+        usize,
+        *const f32,
+        usize,
+        *mut crate::BaHairSettleStats,
+    ) -> BaStatus,
+    pub hair_settle_raw: unsafe extern "C" fn(
+        *const crate::BaHairGroom,
+        *const crate::BaHairRawInput,
+        *mut f32,
+        *mut crate::BaHairSettleStats,
+    ) -> BaStatus,
+    pub hair_step_raw: unsafe extern "C" fn(
+        *const crate::BaHairGroom,
+        *const crate::BaHairRawInput,
+        *mut f32,
+        *mut f32,
+        *mut crate::BaHairSettleStats,
+    ) -> BaStatus,
+    pub fur_children_raw: unsafe extern "C" fn(
+        *const crate::BaHairRawInput,
+        *const f32,
+        *const crate::BaFurLayer,
+        usize,
+        *const f32,
+        usize,
+        *const u32,
+        usize,
+        *mut crate::BaFurChildrenRaw,
+    ) -> BaStatus,
+    pub fur_children_raw_free: unsafe extern "C" fn(*mut crate::BaFurChildrenRaw) -> BaStatus,
 }
 
 pub static BA_HOST_API: BaHostApi = BaHostApi {
@@ -1477,6 +1531,12 @@ pub static BA_HOST_API: BaHostApi = BaHostApi {
     scene_hair_groom: crate::ba_scene_hair_groom,
     scene_hair_settle: crate::ba_scene_hair_settle,
     scene_fur_children: crate::ba_scene_fur_children,
+    scene_hair_groom_ex: crate::ba_scene_hair_groom_ex,
+    scene_hair_settle_ex: crate::ba_scene_hair_settle_ex,
+    hair_settle_raw: crate::ba_hair_settle_raw,
+    hair_step_raw: crate::ba_hair_step_raw,
+    fur_children_raw: crate::ba_fur_children_raw,
+    fur_children_raw_free: crate::ba_fur_children_raw_free,
 };
 
 #[unsafe(no_mangle)]
@@ -2752,10 +2812,10 @@ mod tests {
         let api = unsafe { &*ba_host_api() };
         assert_eq!(api.abi_version, BA_HOST_ABI_VERSION);
         assert_eq!(api.struct_size as usize, size_of::<BaHostApi>());
-        // 8-byte header (abi_version + struct_size) + 317 function pointers.
+        // 8-byte header (abi_version + struct_size) + 323 function pointers.
         assert_eq!(
             size_of::<BaHostApi>(),
-            8 + 317 * size_of::<usize>(),
+            8 + 323 * size_of::<usize>(),
             "BaHostApi field count drifted from baku.h"
         );
 

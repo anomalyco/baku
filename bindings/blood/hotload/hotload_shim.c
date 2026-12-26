@@ -1213,3 +1213,40 @@ BA_HIDDEN BaStatus ba_scene_fur_children(BaScene scene, uint32_t guides_id, uint
   BA_REQ_API(); return BA_TLS_HOST->scene_fur_children(scene, guides_id, skin_mesh_id, material_id, name,
     layers, layer_count, density_weights, density_count, part_ids, part_count, out_id);
 }
+BA_HIDDEN BaStatus ba_scene_hair_groom_ex(BaScene scene, uint32_t id, const BaHairGroom *cfg,
+                                          uint32_t skin_mesh_id, const float *spheres, size_t sphere_count,
+                                          const float *capsules, size_t capsule_count,
+                                          const uint32_t *collider_meshes, size_t mesh_count,
+                                          const float *initial_positions, size_t initial_point_count) {
+  BA_REQ_API(); return BA_TLS_HOST->scene_hair_groom_ex(scene, id, cfg, skin_mesh_id, spheres, sphere_count,
+    capsules, capsule_count, collider_meshes, mesh_count, initial_positions, initial_point_count);
+}
+BA_HIDDEN BaStatus ba_scene_hair_settle_ex(BaScene scene, uint32_t id, const BaHairGroom *cfg,
+                                           uint32_t skin_mesh_id, const float *spheres, size_t sphere_count,
+                                           const float *capsules, size_t capsule_count,
+                                           const uint32_t *collider_meshes, size_t mesh_count,
+                                           const float *initial_positions, size_t initial_point_count,
+                                           BaHairSettleStats *out_stats) {
+  BA_REQ_API(); return BA_TLS_HOST->scene_hair_settle_ex(scene, id, cfg, skin_mesh_id, spheres, sphere_count,
+    capsules, capsule_count, collider_meshes, mesh_count, initial_positions, initial_point_count, out_stats);
+}
+BA_HIDDEN BaStatus ba_hair_settle_raw(const BaHairGroom *cfg, const BaHairRawInput *input,
+                                      float *out_positions, BaHairSettleStats *out_stats) {
+  BA_REQ_API(); return BA_TLS_HOST->hair_settle_raw(cfg, input, out_positions, out_stats);
+}
+BA_HIDDEN BaStatus ba_hair_step_raw(const BaHairGroom *cfg, const BaHairRawInput *input,
+                                    float *out_positions, float *out_velocities,
+                                    BaHairSettleStats *out_stats) {
+  BA_REQ_API(); return BA_TLS_HOST->hair_step_raw(cfg, input, out_positions, out_velocities, out_stats);
+}
+BA_HIDDEN BaStatus ba_fur_children_raw(const BaHairRawInput *input, const float *skin_uvs,
+                                       const BaFurLayer *layers, size_t layer_count,
+                                       const float *density_weights, size_t density_count,
+                                       const uint32_t *part_ids, size_t part_count,
+                                       BaFurChildrenRaw *out) {
+  BA_REQ_API(); return BA_TLS_HOST->fur_children_raw(input, skin_uvs, layers, layer_count,
+    density_weights, density_count, part_ids, part_count, out);
+}
+BA_HIDDEN BaStatus ba_fur_children_raw_free(BaFurChildrenRaw *out) {
+  BA_REQ_API(); return BA_TLS_HOST->fur_children_raw_free(out);
+}

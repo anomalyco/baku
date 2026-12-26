@@ -673,7 +673,7 @@ fn decode_captured_eval(bytes: &[u8]) -> DomResult<EvalOutput> {
                 .ok_or_else(|| fail("BAAF0001 point count overflow"))?,
         )?;
         let mut pts = Vec::with_capacity(n_pts);
-        for chunk in pt_bytes.chunks_exact(12) {
+        for chunk in pt_bytes.as_chunks::<12>().0 {
             pts.push([
                 f32::from_le_bytes(chunk[0..4].try_into().unwrap()),
                 f32::from_le_bytes(chunk[4..8].try_into().unwrap()),

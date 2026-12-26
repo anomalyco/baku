@@ -563,3 +563,297 @@ fn p_hair_fur_40cm_shoulder_settle_equilibrium_and_speed() {
     .seed(0x507A_0008)
     .check();
 }
+
+/// P-HAIR-FUR-9: 6 cm cantilever matches exact f64 nonlinear elastica within < 2%
+/// and varies < 1% across 1x/2x/4x substeps & iterations (CPU + GPU).
+#[test]
+fn p_hair_fur_cantilever_elastica_and_substep_independence() {
+    let gpu = ba_fluid_gpu::gpu_context::gpu_available()
+        .then(|| ba_fluid_gpu::gpu_context::GpuContext::acquire().unwrap());
+    property(r#gen::f64_range(2.0e9..=4.0e9), |_cx, young| {
+        let len = 0.06f32;
+        let segs = 20usize;
+        let fibre = ba_hair_gpu::Fibre {
+            young,
+            ..Default::default()
+        };
+        let r = (fibre.diameter * 0.5) as f32;
+        let eq = ba_hair_gpu::reference::settle(
+            &vec![f64::from(len) / segs as f64; segs],
+            fibre,
+            9.81,
+            std::f64::consts::FRAC_PI_2,
+            ba_hair_gpu::Binding::Clamp {
+                axis: [1.0, 0.0, 0.0],
+            },
+            [0.0, 0.0],
+        )
+        .unwrap();
+        let exact = eq.tip[1];
+        let groom =
+            Groom::from_strands(&[straight(Vec3::ZERO, Vec3::X, len, segs)], r, r).unwrap();
+        let cfg = GroomSettings {
+            young_modulus: young as f32,
+            poisson: fibre.poisson as f32,
+            density: fibre.density as f32,
+            root_stiffness: 1.0,
+            stiffness_taper: 1.0,
+            ..Default::default()
+        };
+        let no_col = Colliders::default();
+        let input = StepInput::new(&no_col);
+        let mut cpu_drops = Vec::new();
+        let mut gpu_drops = Vec::new();
+        for (sub, it) in [(2u32, 2u32), (4, 4), (8, 8)] {
+            let sp = SettleParams {
+                max_steps: 300,
+                substeps: sub,
+                iterations: it,
+                damping: 12.0,
+                tolerance: 1e-6,
+                ..Default::default()
+            };
+            let cr = settle_cpu(&groom, cfg, &input, sp).unwrap();
+            let cd = (-cr.points.last().unwrap()[2]) as f64;
+            prop_assert!(cr.converged);
+            prop_assert!(((cd - exact) / exact).abs() < 0.02);
+            cpu_drops.push(cd);
+            if let Some(gpu) = &gpu {
+                let gr = settle_gpu(&gpu.device, &gpu.queue, &groom, cfg, &input, sp).unwrap();
+                let gd = (-gr.points.last().unwrap()[2]) as f64;
+                prop_assert!(gr.converged);
+                prop_assert!(((gd - exact) / exact).abs() < 0.02);
+                gpu_drops.push(gd);
+            }
+        }
+        let spread = |v: &[f64]| {
+            (v.iter().copied().fold(f64::MIN, f64::max)
+                - v.iter().copied().fold(f64::MAX, f64::min))
+                / exact
+        };
+        prop_assert!(spread(&cpu_drops) < 0.01);
+        if !gpu_drops.is_empty() {
+            prop_assert!(spread(&gpu_drops) < 0.01);
+        }
+    })
+    .runs(3)
+    .suppress_health_check(HealthCheck::TooSlow)
+    .property_id("P-HAIR-FUR-9")
+    .title("6 cm cantilever matches exact nonlinear elastica < 2% and is < 1% substep-invariant")
+    .seed(0x507A_0009)
+    .check();
+}
+
+/// P-HAIR-FUR-10: Gravity-compensated styled 3D curls hold equilibrium to < 0.1 mm (CPU + GPU).
+#[test]
+fn p_hair_fur_gravity_compensated_curl_equilibrium() {
+    let gpu = ba_fluid_gpu::gpu_context::gpu_available()
+        .then(|| ba_fluid_gpu::gpu_context::GpuContext::acquire().unwrap());
+    property(r#gen::f64_range(0.010..=0.020), |_cx, rad| {
+        let rad = rad as f32;
+        let segs = 28usize;
+        let styled: Vec<[f32; 3]> = (0..=segs)
+            .map(|i| {
+                let u = i as f32 / segs as f32;
+                let a = u * 1.75 * TAU;
+                [rad * (a.cos() - 1.0), rad * a.sin(), -u * 0.07]
+            })
+            .collect();
+        let groom = Groom::from_strands(std::slice::from_ref(&styled), 40e-6, 30e-6).unwrap();
+        let cfg = GroomSettings {
+            young_modulus: 3.0e9,
+            root_stiffness: 1.0,
+            stiffness_taper: 1.0,
+            gravity_compensation: true,
+            ..Default::default()
+        };
+        let no_col = Colliders::default();
+        let input = StepInput::new(&no_col);
+        let sp = SettleParams {
+            max_steps: 120,
+            tolerance: 1e-6,
+            ..Default::default()
+        };
+        let dev = |pts: &[[f32; 3]]| {
+            pts.iter()
+                .zip(&styled)
+                .map(|(a, b)| Vec3::from(*a).distance(Vec3::from(*b)))
+                .fold(0.0f32, f32::max)
+        };
+        let cr = settle_cpu(&groom, cfg, &input, sp).unwrap();
+        prop_assert!(cr.converged && dev(&cr.points) < 1e-4);
+        if let Some(gpu) = &gpu {
+            let gr = settle_gpu(&gpu.device, &gpu.queue, &groom, cfg, &input, sp).unwrap();
+            prop_assert!(gr.converged && dev(&gr.points) < 1e-4);
+        }
+    })
+    .runs(3)
+    .suppress_health_check(HealthCheck::TooSlow)
+    .property_id("P-HAIR-FUR-10")
+    .title("Gravity-compensated styled 3D curls hold equilibrium within < 0.1 mm")
+    .seed(0x507A_000A)
+    .check();
+}
+
+/// P-HAIR-FUR-11: Sharp 90-degree mesh-edge drape has < 0.05 mm true segment penetration (CPU + GPU).
+#[test]
+fn p_hair_fur_sharp_edge_drape_no_cut_through() {
+    let gpu = ba_fluid_gpu::gpu_context::gpu_available()
+        .then(|| ba_fluid_gpu::gpu_context::GpuContext::acquire().unwrap());
+    property(r#gen::f64_range(0.044..=0.056), |_cx, ax| {
+        let apex_x = ax as f32;
+        let apex_z = -0.015f32;
+        let hw = 0.06f32;
+        let hy = 0.10f32;
+        let z0 = apex_z - hw;
+        let wedge = MeshCollider::new(
+            vec![
+                [apex_x - hw, -hy, z0],
+                [apex_x, -hy, apex_z],
+                [apex_x + hw, -hy, z0],
+                [apex_x - hw, hy, z0],
+                [apex_x, hy, apex_z],
+                [apex_x + hw, hy, z0],
+            ],
+            vec![
+                [0, 1, 4],
+                [0, 4, 3],
+                [1, 2, 5],
+                [1, 5, 4],
+                [0, 3, 5],
+                [0, 5, 2],
+                [0, 2, 1],
+                [3, 4, 5],
+            ],
+            false,
+        )
+        .unwrap();
+        let col = Colliders {
+            mesh: Some(wedge),
+            ..Default::default()
+        };
+        let groom =
+            Groom::from_strands(&[straight(Vec3::ZERO, Vec3::X, 0.12, 6)], 35e-6, 35e-6).unwrap();
+        let cfg = GroomSettings {
+            young_modulus: 0.5e9,
+            root_stiffness: 0.0,
+            stiffness_taper: 1.0,
+            margin: 0.0005,
+            ..Default::default()
+        };
+        let sp = SettleParams {
+            max_steps: 250,
+            tolerance: 5e-5,
+            ..Default::default()
+        };
+        let true_pen = |pts: &[[f32; 3]]| {
+            let mut worst = 0.0f32;
+            for w in pts.windows(2) {
+                let (a, b) = (Vec3::from(w[0]), Vec3::from(w[1]));
+                for k in 0..=400 {
+                    let p = a.lerp(b, k as f32 / 400.0);
+                    let roof = apex_z - (p.x - apex_x).abs();
+                    if p.z < roof && p.z >= z0 && p.y.abs() <= hy {
+                        worst = worst.max((roof - p.z) * std::f32::consts::FRAC_1_SQRT_2);
+                    }
+                }
+            }
+            worst
+        };
+        let input = StepInput::new(&col);
+        let cr = settle_cpu(&groom, cfg, &input, sp).unwrap();
+        prop_assert!(true_pen(&cr.points) < 5e-5);
+        if let Some(gpu) = &gpu {
+            let gr = settle_gpu(&gpu.device, &gpu.queue, &groom, cfg, &input, sp).unwrap();
+            prop_assert!(true_pen(&gr.points) < 5e-5);
+        }
+    })
+    .runs(3)
+    .suppress_health_check(HealthCheck::TooSlow)
+    .property_id("P-HAIR-FUR-11")
+    .title("Sharp mesh-edge drape keeps true segment penetration < 0.05 mm")
+    .seed(0x507A_000B)
+    .check();
+}
+
+/// P-HAIR-FUR-12: Solid hair-on-hair capsule-capsule contact stops top strands falling through (CPU + GPU).
+#[test]
+fn p_hair_fur_strand_on_strand_stacking() {
+    let gpu = ba_fluid_gpu::gpu_context::gpu_available()
+        .then(|| ba_fluid_gpu::gpu_context::GpuContext::acquire().unwrap());
+    let cr = 0.002f32;
+    let floor = Colliders {
+        mesh: Some(plane_mesh(0.0, 0.3, 0.0)),
+        ..Default::default()
+    };
+    let mut strands = Vec::new();
+    for i in 0..4 {
+        let y = (i as f32 - 1.5) * 0.006;
+        strands.push(straight(Vec3::new(0.0, y, 0.0021), Vec3::X, 0.10, 10));
+    }
+    for j in 0..2 {
+        let x = 0.04 + j as f32 * 0.02;
+        strands.push(straight(Vec3::new(x, -0.05, 0.016), Vec3::Y, 0.10, 10));
+    }
+    let groom = Groom::from_strands(&strands, 35e-6, 35e-6).unwrap();
+    let cfg = GroomSettings {
+        fps: 30.0,
+        substeps: 6,
+        iterations: 6,
+        young_modulus: 0.2e9,
+        root_stiffness: 0.0,
+        stiffness_taper: 1.0,
+        margin: 0.002,
+        damping: 8.0,
+        air_density: 0.0,
+        interaction: InteractionParams {
+            cell_size: 0.015,
+            self_contact: true,
+            contact_radius: cr,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let min_dz = |pts: &[[f32; 3]]| {
+        let mut worst = f32::INFINITY;
+        for ti in 4..6 {
+            let (ts, te) = (groom.offsets[ti] as usize, groom.offsets[ti + 1] as usize);
+            for bi in 0..4 {
+                let (bs, be) = (groom.offsets[bi] as usize, groom.offsets[bi + 1] as usize);
+                for ea in ts..te - 1 {
+                    let (a0, a1) = (Vec3::from(pts[ea]), Vec3::from(pts[ea + 1]));
+                    for eb in bs..be - 1 {
+                        let (b0, b1) = (Vec3::from(pts[eb]), Vec3::from(pts[eb + 1]));
+                        let (s, t, ca, cb) = ba_hair_gpu::closest_points_segments(
+                            Vec3::new(a0.x, a0.y, 0.0),
+                            Vec3::new(a1.x, a1.y, 0.0),
+                            Vec3::new(b0.x, b0.y, 0.0),
+                            Vec3::new(b1.x, b1.y, 0.0),
+                        );
+                        if ca.distance(cb) < 0.0005 {
+                            worst = worst.min(a0.lerp(a1, s).z - b0.lerp(b1, t).z);
+                        }
+                    }
+                }
+            }
+        }
+        worst
+    };
+    let input = StepInput::new(&floor);
+    let mut cpu = CpuGroomSolver::new(&groom, cfg, RigidFrame::default(), None).unwrap();
+    let mut cp = Vec::new();
+    for _ in 0..50 {
+        cp = cpu.step(&input).unwrap().points;
+    }
+    assert!(min_dz(&cp) >= 2.0 * cr * 0.85, "CPU dz={}", min_dz(&cp));
+    if let Some(gpu) = &gpu {
+        let mut gs =
+            GroomSolver::new(&gpu.device, &gpu.queue, &groom, cfg, RigidFrame::default(), None)
+                .unwrap();
+        let mut gp = Vec::new();
+        for _ in 0..50 {
+            gp = gs.step(&input).unwrap().points;
+        }
+        assert!(min_dz(&gp) >= 2.0 * cr * 0.85, "GPU dz={}", min_dz(&gp));
+    }
+}

@@ -3,9 +3,9 @@
 
 use crate::Error;
 use crate::groom::{
-    CLUMP_BINS, DIAG_WORDS, GpuParams, GpuParticle, GpuRoot, GpuStrand, Groom, GroomDiagnostics,
-    GroomFrame, GroomSettings, RigidFrame, RootBinding, SettleParams, SettleReport, SkinMesh,
-    StepInput, compile_groom, eval_roots, pack_prims,
+    CLUMP_BINS, CONTACT_ITERS, DIAG_WORDS, GpuParams, GpuParticle, GpuRoot, GpuStrand, Groom,
+    GroomDiagnostics, GroomFrame, GroomSettings, RigidFrame, RootBinding, SettleParams,
+    SettleReport, SkinMesh, StepInput, compile_groom, eval_roots, pack_prims,
 };
 use crate::solver::dispatch_2d;
 use glam::{Quat, Vec3};
@@ -24,7 +24,18 @@ struct UploadedFrame {
     wind: [f32; 3],
 }
 
-/// GPU-accelerated XPBD-Cosserat hair & fur solver (uses 7 storage buffers,
+#[derive(Clone, Copy)]
+struct GridLayout {
+    buckets: u32,
+    clump_off: u32,
+    seg_head_off: u32,
+    seg_next_off: u32,
+    seg_acc_off: u32,
+    diag_off: u32,
+    bytes: u64,
+}
+
+/// GPU-accelerated coupled Cosserat hair & fur solver (uses 8 storage buffers,
 /// fitting inside default `wgpu::Limits` with zero arbitrary strand or collider caps).
 pub struct GroomSolver {
     device: wgpu::Device,
@@ -35,6 +46,10 @@ pub struct GroomSolver {
     solve_wg_pipe: wgpu::ComputePipeline,
     settle_fused_pipe: wgpu::ComputePipeline,
     settle_wg_pipe: wgpu::ComputePipeline,
+    seg_hash_pipe: wgpu::ComputePipeline,
+    seg_solve_pipe: wgpu::ComputePipeline,
+    seg_apply_pipe: wgpu::ComputePipeline,
+    seg_align_pipe: wgpu::ComputePipeline,
     settle_check_pipe: wgpu::ComputePipeline,
     zero_vel_pipe: wgpu::ComputePipeline,
     uniform: wgpu::Buffer,
@@ -47,6 +62,7 @@ pub struct GroomSolver {
     prims_buf: wgpu::Buffer,
     mesh_buf: wgpu::Buffer,
     grid_buf: wgpu::Buffer,
+    scratch_buf: wgpu::Buffer,
     state_staging: wgpu::Buffer,
     diag_staging: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
@@ -55,12 +71,12 @@ pub struct GroomSolver {
     point_masses: Vec<f64>,
     point_count: usize,
     max_strand_len: usize,
+    max_edge_len: f32,
+    max_radius: f32,
     prev_roots: Vec<(Vec3, Quat)>,
     settings: GroomSettings,
-    grid_buckets: u32,
+    gl: GridLayout,
     clump_count: u32,
-    clump_off_i32: u32,
-    diag_off_i32: u32,
     center: Vec3,
     time: f32,
 }
@@ -93,7 +109,7 @@ impl GroomSolver {
     ) -> Result<Self, Error> {
         let (compiled, roots) = compile_groom(groom, &settings, initial_rigid, initial_skin)?;
         let limits = device.limits();
-        if limits.max_storage_buffers_per_shader_stage < 7
+        if limits.max_storage_buffers_per_shader_stage < 8
             || limits.max_compute_invocations_per_workgroup < 128
             || limits.max_compute_workgroup_size_x < 128
         {
@@ -102,16 +118,23 @@ impl GroomSolver {
 
         let point_count = compiled.particles.len();
         let strand_count = compiled.strands.len();
-        let (grid_buckets, clump_off_i32, diag_off_i32, grid_bytes) =
-            grid_layout(&settings, point_count, compiled.clump_count)?;
+        let max_strand_len = groom.max_strand_len();
+        let gl = grid_layout(&settings, point_count, compiled.clump_count)?;
 
         let state_bytes = (point_count as u64)
             .checked_mul(size_of::<GpuParticle>() as u64)
             .ok_or(Error::Invalid("state buffer size overflow"))?;
+        let scratch_bytes = if max_strand_len > 64 {
+            (point_count as u64)
+                .checked_mul(6 * 16)
+                .ok_or(Error::Invalid("scratch buffer size overflow"))?
+        } else {
+            64
+        };
         let max_bind = limits
             .max_storage_buffer_binding_size
             .min(limits.max_buffer_size);
-        if state_bytes > max_bind || grid_bytes > max_bind {
+        if state_bytes > max_bind || gl.bytes > max_bind || scratch_bytes > max_bind {
             return Err(Error::Invalid(
                 "groom exceeds GPU adapter max storage buffer size",
             ));
@@ -155,9 +178,10 @@ impl GroomSolver {
         let grid_buf = make_buf(
             device,
             "groom grid",
-            grid_bytes,
+            gl.bytes,
             Usage::STORAGE | Usage::COPY_DST | Usage::COPY_SRC,
         );
+        let scratch_buf = make_buf(device, "groom aba scratch", scratch_bytes, Usage::STORAGE);
         let state_staging = make_buf(
             device,
             "groom state staging",
@@ -171,7 +195,7 @@ impl GroomSolver {
             Usage::MAP_READ | Usage::COPY_DST,
         );
 
-        let layout_entries: [_; 8] = std::array::from_fn(|i| wgpu::BindGroupLayoutEntry {
+        let layout_entries: [_; 9] = std::array::from_fn(|i| wgpu::BindGroupLayoutEntry {
             binding: i as u32,
             visibility: wgpu::ShaderStages::COMPUTE,
             ty: wgpu::BindingType::Buffer {
@@ -202,6 +226,7 @@ impl GroomSolver {
             &prims_buf,
             &mesh_buf,
             &grid_buf,
+            &scratch_buf,
         );
         let pipe_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("groom layout"),
@@ -232,6 +257,10 @@ impl GroomSolver {
             solve_wg_pipe: mk("solve_wg"),
             settle_fused_pipe: mk("settle_fused"),
             settle_wg_pipe: mk("settle_wg"),
+            seg_hash_pipe: mk("seg_hash_build"),
+            seg_solve_pipe: mk("seg_contact_solve"),
+            seg_apply_pipe: mk("seg_contact_apply"),
+            seg_align_pipe: mk("seg_contact_align"),
             settle_check_pipe: mk("settle_check"),
             zero_vel_pipe: mk("zero_vel"),
             uniform,
@@ -244,6 +273,7 @@ impl GroomSolver {
             prims_buf,
             mesh_buf,
             grid_buf,
+            scratch_buf,
             state_staging,
             diag_staging,
             bind_group,
@@ -251,13 +281,13 @@ impl GroomSolver {
             strands: compiled.strands,
             point_masses: compiled.point_masses,
             point_count,
-            max_strand_len: groom.max_strand_len(),
+            max_strand_len,
+            max_edge_len: compiled.max_edge_len,
+            max_radius: compiled.max_radius,
             prev_roots: roots,
             settings,
-            grid_buckets,
+            gl,
             clump_count: compiled.clump_count,
-            clump_off_i32,
-            diag_off_i32,
             center: compiled.center,
             time: 0.0,
         })
@@ -275,6 +305,7 @@ impl GroomSolver {
             &self.prims_buf,
             &self.mesh_buf,
             &self.grid_buf,
+            &self.scratch_buf,
         );
     }
 
@@ -322,10 +353,12 @@ impl GroomSolver {
             );
             dirty = true;
         }
-        let (buckets, clump_off, diag_off, grid_bytes) =
-            grid_layout(&self.settings, self.point_count, self.clump_count)?;
-        if grid_bytes > self.grid_buf.size() || buckets != self.grid_buckets {
-            if grid_bytes > max_bind {
+        let gl = grid_layout(&self.settings, self.point_count, self.clump_count)?;
+        if gl.bytes > self.grid_buf.size()
+            || gl.buckets != self.gl.buckets
+            || gl.diag_off != self.gl.diag_off
+        {
+            if gl.bytes > max_bind {
                 return Err(Error::Invalid(
                     "interaction grid exceeds GPU adapter max storage buffer size",
                 ));
@@ -333,12 +366,10 @@ impl GroomSolver {
             self.grid_buf = make_buf(
                 &self.device,
                 "groom grid",
-                grid_bytes,
+                gl.bytes,
                 Usage::STORAGE | Usage::COPY_DST | Usage::COPY_SRC,
             );
-            self.grid_buckets = buckets;
-            self.clump_off_i32 = clump_off;
-            self.diag_off_i32 = diag_off;
+            self.gl = gl;
             dirty = true;
         }
         if dirty {
@@ -349,8 +380,22 @@ impl GroomSolver {
 
     /// Overwrite current particle positions on the GPU and zero velocities.
     pub fn set_positions(&mut self, points: &[[f32; 3]]) -> Result<(), Error> {
+        self.set_state(points, None)
+    }
+
+    /// Overwrite current particle positions and optional world-space velocities on the GPU.
+    pub fn set_state(
+        &mut self,
+        points: &[[f32; 3]],
+        velocities: Option<&[[f32; 3]]>,
+    ) -> Result<(), Error> {
         if points.len() != self.point_count || points.iter().flatten().any(|v| !v.is_finite()) {
             return Err(Error::Invalid("invalid solver position override"));
+        }
+        if let Some(vels) = velocities
+            && (vels.len() != self.point_count || vels.iter().flatten().any(|v| !v.is_finite()))
+        {
+            return Err(Error::Invalid("invalid solver velocity override"));
         }
         let mut particles = vec![bytemuck::Zeroable::zeroed(); self.point_count];
         for (s, st) in self.strands.iter().enumerate() {
@@ -358,11 +403,16 @@ impl GroomSolver {
             let len = st.len as usize;
             let mut prev_q = self.prev_roots[s].1;
             for i in 0..len {
-                let xyz = points[start + i];
+                let idx = start + i;
+                let xyz = points[idx];
                 let pos = [xyz[0], xyz[1], xyz[2], f32::from_bits(s as u32)];
+                let vel = match velocities {
+                    Some(vs) => [vs[idx][0], vs[idx][1], vs[idx][2], 0.0],
+                    None => [0.0; 4],
+                };
                 let q = if i + 1 < len {
                     let a = Vec3::from(xyz);
-                    let b = Vec3::from(points[start + i + 1]);
+                    let b = Vec3::from(points[idx + 1]);
                     let t = crate::collider::safe_unit(b - a, prev_q * Vec3::Z);
                     let nq = crate::transport(prev_q, t);
                     prev_q = nq;
@@ -371,10 +421,10 @@ impl GroomSolver {
                     prev_q
                 };
                 let qa = q.to_array();
-                particles[start + i] = GpuParticle {
+                particles[idx] = GpuParticle {
                     pos,
                     prev_pos: pos,
-                    vel: [0.0; 4],
+                    vel,
                     quat: qa,
                     prev_quat: qa,
                     ang_vel: [0.0; 4],
@@ -384,6 +434,14 @@ impl GroomSolver {
         self.queue
             .write_buffer(&self.state_buf, 0, bytemuck::cast_slice(&particles));
         Ok(())
+    }
+
+    fn contact_cell_size(&self) -> f32 {
+        let max_r = self.max_radius.max(self.settings.interaction.contact_radius);
+        self.settings
+            .interaction
+            .cell_size
+            .max(self.max_edge_len + 2.0 * max_r + 1e-4)
     }
 
     fn upload_frame_inputs(
@@ -402,8 +460,13 @@ impl GroomSolver {
         if wind.iter().any(|v| !v.is_finite()) {
             return Err(Error::Invalid("non-finite wind"));
         }
-        let (roots, next_roots) =
-            eval_roots(&self.bindings, input.rigid, input.skin, &self.prev_roots)?;
+        let (roots, next_roots) = eval_roots(
+            &self.bindings,
+            input.rigid,
+            input.skin,
+            input.root_frames,
+            &self.prev_roots,
+        )?;
         let (prims, cap_off, field_off) = pack_prims(input.colliders, input.force_fields);
         let (mesh_data, tri_off, vert_off, has_mesh, max_depth) = match &input.colliders.mesh {
             Some(m) if !m.is_empty() => {
@@ -459,9 +522,11 @@ impl GroomSolver {
         let s = self.settings;
         let h = 1.0 / (s.fps * s.substeps as f32);
         let drag_base = s.air_density / (s.density * PI);
-        let interact = s.interaction.is_active();
+        let eulerian = s.interaction.has_eulerian();
+        let self_contact = s.interaction.self_contact;
+        let contact_cell = self.contact_cell_size();
         let max_dim = self.device.limits().max_compute_workgroups_per_dimension;
-        let use_wg = self.use_wg_path(settle.is_some());
+        let use_wg = self.use_wg_path();
         let solve_groups = if use_wg {
             self.strands.len() as u32
         } else {
@@ -473,7 +538,7 @@ impl GroomSolver {
         let mut buf = vec![0u8; (self.uniform_stride * s.substeps) as usize];
         for k in 0..s.substeps {
             let mut flags = 0u32;
-            if interact {
+            if eulerian {
                 flags |= 1;
             }
             if vel_reset && k == 0 {
@@ -484,6 +549,9 @@ impl GroomSolver {
             }
             if settle.is_some() {
                 flags |= 8;
+            }
+            if self_contact {
+                flags |= 16;
             }
             let p = GpuParams {
                 gravity_h: [s.gravity[0], s.gravity[1], s.gravity[2], h],
@@ -530,13 +598,13 @@ impl GroomSolver {
                     input.colliders.spheres.len() as u32,
                     input.colliders.capsules.len() as u32,
                     input.force_fields.len() as u32,
-                    self.grid_buckets,
+                    self.gl.buckets,
                 ],
                 offsets,
                 layout: [
                     self.clump_count,
-                    self.clump_off_i32,
-                    self.diag_off_i32,
+                    self.gl.clump_off,
+                    self.gl.diag_off,
                     solve_gx,
                 ],
                 dispatch: [
@@ -544,6 +612,13 @@ impl GroomSolver {
                     k,
                     s.substeps,
                     settle.map_or(0, |(_, max_steps)| max_steps),
+                ],
+                self_col: [contact_cell, s.interaction.contact_radius, 0.0, 0.0],
+                self_layout: [
+                    self.gl.seg_head_off,
+                    self.gl.seg_next_off,
+                    self.gl.seg_acc_off,
+                    0,
                 ],
             };
             let base = (k * self.uniform_stride) as usize;
@@ -553,8 +628,68 @@ impl GroomSolver {
         (solve_gx, solve_gy, scat_gx, scat_gy)
     }
 
-    fn use_wg_path(&self, is_settle: bool) -> bool {
-        self.max_strand_len <= 64 && (is_settle || self.max_strand_len >= 6)
+    fn use_wg_path(&self) -> bool {
+        self.max_strand_len <= 64
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_coupled_substep(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        spipe: &wgpu::ComputePipeline,
+        k: u32,
+        solve_gx: u32,
+        solve_gy: u32,
+        scat_gx: u32,
+        scat_gy: u32,
+    ) {
+        let dyn_off = [k * self.uniform_stride];
+        let eulerian = self.settings.interaction.has_eulerian();
+        let self_contact = self.settings.interaction.self_contact;
+        if eulerian {
+            let euler_bytes = u64::from(self.gl.seg_head_off) * 4;
+            if euler_bytes > 0 {
+                encoder.clear_buffer(&self.grid_buf, 0, Some(euler_bytes));
+            }
+        }
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("groom substep"),
+                timestamp_writes: None,
+            });
+            pass.set_bind_group(0, &self.bind_group, &dyn_off);
+            if eulerian {
+                pass.set_pipeline(&self.scatter_pipe);
+                pass.dispatch_workgroups(scat_gx, scat_gy, 1);
+            }
+            pass.set_pipeline(spipe);
+            pass.dispatch_workgroups(solve_gx, solve_gy, 1);
+        }
+        if self_contact {
+            let seg_off = u64::from(self.gl.seg_head_off) * 4;
+            let seg_bytes = u64::from(self.gl.diag_off - self.gl.seg_head_off) * 4;
+            for _ in 0..CONTACT_ITERS {
+                encoder.clear_buffer(&self.grid_buf, seg_off, Some(seg_bytes));
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("groom self-contact"),
+                    timestamp_writes: None,
+                });
+                pass.set_bind_group(0, &self.bind_group, &dyn_off);
+                pass.set_pipeline(&self.seg_hash_pipe);
+                pass.dispatch_workgroups(scat_gx, scat_gy, 1);
+                pass.set_pipeline(&self.seg_solve_pipe);
+                pass.dispatch_workgroups(scat_gx, scat_gy, 1);
+                pass.set_pipeline(&self.seg_apply_pipe);
+                pass.dispatch_workgroups(scat_gx, scat_gy, 1);
+            }
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("groom self-contact align"),
+                timestamp_writes: None,
+            });
+            pass.set_bind_group(0, &self.bind_group, &dyn_off);
+            pass.set_pipeline(&self.seg_align_pipe);
+            pass.dispatch_workgroups(scat_gx, scat_gy, 1);
+        }
     }
 
     fn encode_step(
@@ -566,9 +701,9 @@ impl GroomSolver {
         scat_gy: u32,
     ) {
         let interact = self.settings.interaction.is_active();
-        let diag_byte_off = u64::from(self.diag_off_i32) * 4;
+        let diag_byte_off = u64::from(self.gl.diag_off) * 4;
         encoder.clear_buffer(&self.grid_buf, diag_byte_off, Some((DIAG_WORDS * 4) as u64));
-        let spipe = if self.use_wg_path(false) {
+        let spipe = if self.use_wg_path() {
             &self.solve_wg_pipe
         } else {
             &self.solve_pipe
@@ -585,16 +720,7 @@ impl GroomSolver {
             }
         } else {
             for k in 0..self.settings.substeps {
-                encoder.clear_buffer(&self.grid_buf, 0, Some(diag_byte_off));
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("groom substep"),
-                    timestamp_writes: None,
-                });
-                pass.set_bind_group(0, &self.bind_group, &[k * self.uniform_stride]);
-                pass.set_pipeline(&self.scatter_pipe);
-                pass.dispatch_workgroups(scat_gx, scat_gy, 1);
-                pass.set_pipeline(spipe);
-                pass.dispatch_workgroups(solve_gx, solve_gy, 1);
+                self.encode_coupled_substep(encoder, spipe, k, solve_gx, solve_gy, scat_gx, scat_gy);
             }
         }
     }
@@ -618,7 +744,7 @@ impl GroomSolver {
                 label: Some("groom step"),
             });
         self.encode_step(&mut encoder, sgx, sgy, cgx, cgy);
-        let diag_byte_off = u64::from(self.diag_off_i32) * 4;
+        let diag_byte_off = u64::from(self.gl.diag_off) * 4;
         encoder.copy_buffer_to_buffer(
             &self.grid_buf,
             diag_byte_off,
@@ -686,11 +812,13 @@ impl GroomSolver {
             .map_err(|e| Error::Gpu(e.to_string()))?;
         let particles: &[GpuParticle] = bytemuck::cast_slice(&sview);
         let mut points = Vec::with_capacity(self.point_count);
+        let mut velocities = Vec::with_capacity(self.point_count);
         let mut sum = Vec3::ZERO;
         let mut finite = !bad;
         for p in particles {
             finite &= p.pos[0].is_finite() & p.pos[1].is_finite() & p.pos[2].is_finite();
             points.push([p.pos[0], p.pos[1], p.pos[2]]);
+            velocities.push([p.vel[0], p.vel[1], p.vel[2]]);
             sum += Vec3::new(p.pos[0], p.pos[1], p.pos[2]);
         }
         let mut orientations =
@@ -717,6 +845,7 @@ impl GroomSolver {
 
         Ok(GroomFrame {
             points,
+            velocities,
             orientations,
             diagnostics: diag,
         })
@@ -768,7 +897,7 @@ impl GroomSolver {
                 params.velocity_reset,
                 Some((params.tolerance, params.max_steps)),
             );
-            let diag_byte_off = u64::from(self.diag_off_i32) * 4;
+            let diag_byte_off = u64::from(self.gl.diag_off) * 4;
             let diag_bytes = (DIAG_WORDS * 4) as u64;
 
             let mut encoder =
@@ -784,30 +913,21 @@ impl GroomSolver {
                     timestamp_writes: None,
                 });
                 pass.set_bind_group(0, &self.bind_group, &[0]);
-                pass.set_pipeline(if self.use_wg_path(true) {
+                pass.set_pipeline(if self.use_wg_path() {
                     &self.settle_wg_pipe
                 } else {
                     &self.settle_fused_pipe
                 });
                 pass.dispatch_workgroups(sgx, sgy, 1);
             } else {
-                let spipe = if self.use_wg_path(true) {
+                let spipe = if self.use_wg_path() {
                     &self.solve_wg_pipe
                 } else {
                     &self.solve_pipe
                 };
                 for _ in 0..params.max_steps {
                     for k in 0..cfg.substeps {
-                        encoder.clear_buffer(&self.grid_buf, 0, Some(diag_byte_off));
-                        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                            label: Some("groom settle substep"),
-                            timestamp_writes: None,
-                        });
-                        pass.set_bind_group(0, &self.bind_group, &[k * self.uniform_stride]);
-                        pass.set_pipeline(&self.scatter_pipe);
-                        pass.dispatch_workgroups(cgx, cgy, 1);
-                        pass.set_pipeline(spipe);
-                        pass.dispatch_workgroups(sgx, sgy, 1);
+                        self.encode_coupled_substep(&mut encoder, spipe, k, sgx, sgy, cgx, cgy);
                     }
                     let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                         label: Some("groom settle_check"),
@@ -949,7 +1069,7 @@ fn grid_layout(
     settings: &GroomSettings,
     point_count: usize,
     clump_count: u32,
-) -> Result<(u32, u32, u32, u64), Error> {
+) -> Result<GridLayout, Error> {
     let buckets = if settings.interaction.is_active() {
         settings.interaction.resolved_buckets(point_count)
     } else {
@@ -965,11 +1085,37 @@ fn grid_layout(
     } else {
         4
     };
-    let diag_off = clump_off
+    let seg_head_off = clump_off
         .checked_add(clump_words)
         .ok_or(Error::Invalid("grid size overflow"))?;
+    let (seg_next_off, seg_acc_off, diag_off) = if settings.interaction.self_contact {
+        let np = u32::try_from(point_count).map_err(|_| Error::Invalid("grid size overflow"))?;
+        let next_off = seg_head_off
+            .checked_add(buckets)
+            .ok_or(Error::Invalid("grid size overflow"))?;
+        let acc_off = next_off
+            .checked_add(np)
+            .ok_or(Error::Invalid("grid size overflow"))?;
+        let acc_words = np
+            .checked_mul(4)
+            .ok_or(Error::Invalid("grid size overflow"))?;
+        let doff = acc_off
+            .checked_add(acc_words)
+            .ok_or(Error::Invalid("grid size overflow"))?;
+        (next_off, acc_off, doff)
+    } else {
+        (seg_head_off, seg_head_off, seg_head_off)
+    };
     let total_words = u64::from(diag_off) + DIAG_WORDS as u64;
-    Ok((buckets, clump_off, diag_off, total_words * 4))
+    Ok(GridLayout {
+        buckets,
+        clump_off,
+        seg_head_off,
+        seg_next_off,
+        seg_acc_off,
+        diag_off,
+        bytes: total_words * 4,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -984,9 +1130,12 @@ fn create_bind_group(
     prims: &wgpu::Buffer,
     mesh: &wgpu::Buffer,
     grid: &wgpu::Buffer,
+    scratch: &wgpu::Buffer,
 ) -> wgpu::BindGroup {
-    let bufs = [uniform, strands, rest, state, roots, prims, mesh, grid];
-    let entries: [_; 8] = std::array::from_fn(|i| wgpu::BindGroupEntry {
+    let bufs = [
+        uniform, strands, rest, state, roots, prims, mesh, grid, scratch,
+    ];
+    let entries: [_; 9] = std::array::from_fn(|i| wgpu::BindGroupEntry {
         binding: i as u32,
         resource: if i == 0 {
             wgpu::BindingResource::Buffer(wgpu::BufferBinding {

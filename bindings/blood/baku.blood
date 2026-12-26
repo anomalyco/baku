@@ -604,6 +604,8 @@ pub extern service Baku {
     fn hair_groom(scene: u64, id: u32, @ptr cfg: [HairGroom], skin_mesh: u32, @ptr spheres: [f32], sphere_count: std.ffi.CSize, @ptr capsules: [f32], capsule_count: std.ffi.CSize, collider_meshes: [u32]) -> i32 = "ba_scene_hair_groom";
     fn hair_settle(scene: u64, id: u32, @ptr cfg: [HairGroom], skin_mesh: u32, @ptr spheres: [f32], sphere_count: std.ffi.CSize, @ptr capsules: [f32], capsule_count: std.ffi.CSize, collider_meshes: [u32], @ptr mut stats: [HairSettleStats]) -> i32 = "ba_scene_hair_settle";
     fn fur_children(scene: u64, guides_id: u32, skin_mesh: u32, material_id: u32, name: std.ffi.CStr, layers: [FurLayer], density: [f32], part_ids: [u32], mut out_id: u32) -> i32 = "ba_scene_fur_children";
+    fn hair_groom_ex(scene: u64, id: u32, @ptr cfg: [HairGroom], skin_mesh: u32, @ptr spheres: [f32], sphere_count: std.ffi.CSize, @ptr capsules: [f32], capsule_count: std.ffi.CSize, collider_meshes: [u32], @ptr initial_positions: [f32], initial_point_count: std.ffi.CSize) -> i32 = "ba_scene_hair_groom_ex";
+    fn hair_settle_ex(scene: u64, id: u32, @ptr cfg: [HairGroom], skin_mesh: u32, @ptr spheres: [f32], sphere_count: std.ffi.CSize, @ptr capsules: [f32], capsule_count: std.ffi.CSize, collider_meshes: [u32], @ptr initial_positions: [f32], initial_point_count: std.ffi.CSize, @ptr mut stats: [HairSettleStats]) -> i32 = "ba_scene_hair_settle_ex";
     fn smoke_ex(scene: u64, @ptr cfg: [SmokeEx], emitters: [GasEmitter], colliders: [u32], mut out_id: u32) -> i32 = "ba_scene_smoke_ex";
     fn set_color_config(scene: u64, @ptr cfg: [BaColorConfig]) -> i32 = "ba_scene_set_color_config";
     fn set_view_curves(scene: u64, @ptr curves: Option<[BaViewCurves]>, points: [BaCurvePoint]) -> i32 = "ba_scene_set_view_curves";

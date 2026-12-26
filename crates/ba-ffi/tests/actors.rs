@@ -1338,3 +1338,170 @@ fn hair_groom_settle_and_fur_children_c_abi() {
     assert_eq!(fur_pts.len(), 800 * 3);
     assert!(fur_pts.iter().all(|v| v.is_finite()));
 }
+
+#[test]
+fn hair_raw_c_abi_scene_free_and_warm_start() {
+    // Zero BaScene handle and zero NativeEngine: invoke strictly through BaHostApi
+    // (exactly how a native v2 extension calls inside eval()).
+    let api = unsafe { &*ba_host_api() };
+    let segs = 12usize;
+    let np = segs + 1;
+    let mut rest = Vec::with_capacity(np * 3);
+    let mut radii = Vec::with_capacity(np);
+    for i in 0..np {
+        rest.extend_from_slice(&[0.06 * i as f32 / segs as f32, 0.0, 0.0]);
+        radii.push(35e-6);
+    }
+    let offsets = [0u32, np as u32];
+    let floor_v: [f32; 12] = [
+        -0.2, -0.2, -0.05, 0.2, -0.2, -0.05, 0.2, 0.2, -0.05, -0.2, 0.2, -0.05,
+    ];
+    let floor_i: [u32; 6] = [0, 1, 2, 0, 2, 3];
+
+    let cfg = BaHairGroom {
+        fps: 30.0,
+        substeps: 4,
+        iterations: 4,
+        young_modulus: 3.0e9,
+        poisson: 0.35,
+        root_stiffness: 1.0,
+        stiffness_taper: 1.0,
+        settle_steps: 200,
+        settle_tol: 1e-5,
+        ..Default::default()
+    };
+
+    // 1. Cold-start scene-free settle on CPU (via BA_HAIR_RAW_FORCE_CPU) and default (GPU if present).
+    let mut cold_out = vec![0.0f32; np * 3];
+    let mut cold_stats = BaHairSettleStats::default();
+    let cold_in = BaHairRawInput {
+        flags: BA_HAIR_RAW_FORCE_CPU,
+        offsets: offsets.as_ptr(),
+        strand_count: 1,
+        rest_positions: rest.as_ptr(),
+        radii: radii.as_ptr(),
+        point_count: np,
+        collider_verts: floor_v.as_ptr(),
+        collider_vert_count: 4,
+        collider_tris: floor_i.as_ptr(),
+        collider_tri_count: 2,
+        ..Default::default()
+    };
+    ok(unsafe { (api.hair_settle_raw)(&cfg, &cold_in, cold_out.as_mut_ptr(), &mut cold_stats) });
+    assert_eq!(cold_stats.converged, 1);
+    let cold_drop_mm = -cold_out[(np - 1) * 3 + 2] * 1000.0;
+    assert!(
+        (19.5..=21.5).contains(&cold_drop_mm),
+        "raw 6 cm cantilever drop = {cold_drop_mm:.3} mm"
+    );
+
+    // 2. Warm-start from `cold_out` via `initial_positions`: converges in the minimum 8 steps!
+    let mut warm_out = vec![0.0f32; np * 3];
+    let mut warm_stats = BaHairSettleStats::default();
+    let warm_in = BaHairRawInput {
+        initial_positions: cold_out.as_ptr(),
+        ..cold_in
+    };
+    ok(unsafe { (api.hair_settle_raw)(&cfg, &warm_in, warm_out.as_mut_ptr(), &mut warm_stats) });
+    assert_eq!(warm_stats.converged, 1);
+    assert!(
+        warm_stats.steps < cold_stats.steps,
+        "warm-start should converge faster: warm={} vs cold={}",
+        warm_stats.steps,
+        cold_stats.steps
+    );
+    assert_eq!(warm_stats.steps, 8);
+
+    // 3. Default (GPU-when-available) raw settle matches CPU.
+    let mut auto_out = vec![0.0f32; np * 3];
+    let mut auto_stats = BaHairSettleStats::default();
+    let auto_in = BaHairRawInput {
+        flags: 0,
+        ..cold_in
+    };
+    ok(unsafe { ba_hair_settle_raw(&cfg, &auto_in, auto_out.as_mut_ptr(), &mut auto_stats) });
+    assert_eq!(auto_stats.converged, 1);
+    let auto_drop_mm = -auto_out[(np - 1) * 3 + 2] * 1000.0;
+    assert!((auto_drop_mm - cold_drop_mm).abs() < 0.2);
+
+    // 4. Scene-free dynamic step_raw with initial_positions + out_velocities.
+    let mut step_p = vec![0.0f32; np * 3];
+    let mut step_v = vec![0.0f32; np * 3];
+    let mut step_stats = BaHairSettleStats::default();
+    let step_cfg = BaHairGroom {
+        frames: 2,
+        ..cfg
+    };
+    ok(unsafe {
+        (api.hair_step_raw)(
+            &step_cfg,
+            &cold_in,
+            step_p.as_mut_ptr(),
+            step_v.as_mut_ptr(),
+            &mut step_stats,
+        )
+    });
+    assert!(step_v[(np - 1) * 3 + 2] < -0.01, "tip should accelerate downward");
+
+    // 5. Scene-free fur_children_raw + free.
+    let skin_v: [f32; 12] = [
+        -0.05, -0.05, 0.0, 0.05, -0.05, 0.0, 0.05, 0.05, 0.0, -0.05, 0.05, 0.0,
+    ];
+    let fur_in = BaHairRawInput {
+        flags: BA_HAIR_RAW_FORCE_CPU,
+        offsets: offsets.as_ptr(),
+        strand_count: 1,
+        rest_positions: rest.as_ptr(),
+        initial_positions: cold_out.as_ptr(),
+        radii: radii.as_ptr(),
+        point_count: np,
+        skin_verts: skin_v.as_ptr(),
+        skin_vert_count: 4,
+        skin_tris: floor_i.as_ptr(),
+        skin_tri_count: 2,
+        ..Default::default()
+    };
+    let layer = BaFurLayer {
+        kind: 1,
+        count: 24,
+        segments: 6,
+        max_guides: 1,
+        length_scale: 1.0,
+        length_jitter: 0.0,
+        root_radius: 40e-6,
+        tip_radius: 10e-6,
+        taper_power: 1.5,
+        clump: 0.2,
+        clump_power: 1.5,
+        curl_amplitude: 0.0,
+        curl_frequency: 0.0,
+        kink_amplitude: 0.0,
+        kink_frequency: 0.0,
+        frizz: 0.0,
+        seed: 7,
+    };
+    let mut children = BaFurChildrenRaw::default();
+    ok(unsafe {
+        (api.fur_children_raw)(
+            &fur_in,
+            std::ptr::null(),
+            &layer,
+            1,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+            &mut children,
+        )
+    });
+    assert_eq!(children.strand_count, 24);
+    assert_eq!(children.point_count, 24 * 7);
+    ok(unsafe { (api.fur_children_raw_free)(&mut children) });
+    assert!(children.points.is_null() && children.strand_count == 0);
+
+    // 6. Legacy v1 BaHairGroom struct_size remains accepted.
+    let mut v1_cfg = cfg;
+    v1_cfg.struct_size = std::mem::offset_of!(BaHairGroom, young_modulus) as u32;
+    let mut v1_out = vec![0.0f32; np * 3];
+    ok(unsafe { (api.hair_settle_raw)(&v1_cfg, &cold_in, v1_out.as_mut_ptr(), std::ptr::null_mut()) });
+}

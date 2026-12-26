@@ -15,8 +15,9 @@ pub mod reference;
 mod solver;
 pub use cache::{CacheKey, PointCache};
 pub use collider::{
-    BVH_NONE, BvhNode, CapsuleCollider, Colliders, ContactHit, MeshCollider, SphereCollider,
-    TRI_DOUBLE_SIDED, apply_coulomb, closest_point_triangle, compute_vertex_normals, query_contact,
+    BVH_NONE, BvhNode, CapsuleCollider, Colliders, ContactHit, MeshCollider, SegmentContactHit,
+    SphereCollider, TRI_DOUBLE_SIDED, apply_coulomb, closest_point_triangle,
+    closest_points_segments, compute_vertex_normals, query_contact, query_segment_contact,
 };
 pub use contact::*;
 pub use cpu::{CpuGroomSolver, settle_cpu};

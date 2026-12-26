@@ -346,7 +346,9 @@ fn source_needs_gpu(device: &str, source: &str) -> bool {
         || source.contains(".soft_body(")
         || source.contains(".hair(")
         || source.contains(".hair_groom(")
+        || source.contains(".hair_groom_ex(")
         || source.contains(".hair_settle(")
+        || source.contains(".hair_settle_ex(")
         || source.contains(".fur_children(")
         || source.contains(".rigid(")
 }
