@@ -15,17 +15,17 @@ use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::OnceLock};
 
 const HELP: &str = "\
-ba farm provider list | show NAME | rm NAME | preset NAME PRESET [FILE] [--cloud-region REGION] [--cloud-volume ID[:MOUNT]] [--volume-id ID --volume-mount PATH]
+ba farm provider list | show NAME | set-image NAME IMAGE | rm NAME
+ba farm provider preset NAME PRESET [FILE] [--cloud-region REGION] [--cloud-volume ID[:MOUNT]] [--volume-id ID --volume-mount PATH]
 ba farm provider add NAME (--builtin runpod|shadeform|huggingface | --file FILE --origin HTTPS_ORIGIN)
-  --api-key-env BAKU_NAME_API_KEY --image REGISTRY/IMAGE@sha256:DIGEST
-  --funding-project PROJECT --funding-cap-usd USD --sandbox-ready [--namespace NAME]
+  --api-key-env BAKU_NAME_API_KEY --image REPO/IMAGE(:TAG|@sha256:DIGEST)
+  [--funding-project PROJECT] [--funding-cap-usd USD] [--namespace NAME]
   [--cloud-region REGION] [--cloud-volume ID[:MOUNT]] [--volume-id ID --volume-mount PATH]
   [--max-instances N --max-usd-per-hour USD --max-total-usd USD --idle-shutdown-s S --max-lifetime-s S]
-ba farm up --provider NAME --preset PRESET --count N [--cloud-region REGION] [--cloud-volume ID[:MOUNT]] [--keep-warm 10m] [--max-usd USD] [--dry-run]
+ba farm up --provider NAME --preset PRESET --count N [--image IMAGE] [--cloud-region REGION] [--cloud-volume ID[:MOUNT]] [--keep-warm 10m] [--max-usd USD] [--dry-run]
 ba farm status|reconcile|down --provider NAME
-ba render.sequence --provider NAME --preset PRESET --count N [--cloud-only] [--force-cloud] [--cloud-region REGION] [--cloud-volume ID[:MOUNT]] [--keep-warm 10m] [--max-usd USD] [--dry-run] --out_dir DIR
-Use a dedicated capped project without automatic recharge. Set relay:true in farm-policy.json.
---sandbox-ready confirms a compatible contained runtime; see docker/baku-worker/README.md.
+ba render.sequence --provider NAME --preset PRESET --count N [--cloud-image IMAGE] [--cloud-only] [--force-cloud] [--cloud-region REGION] [--cloud-volume ID[:MOUNT]] [--keep-warm 10m] [--max-usd USD] [--dry-run] --out_dir DIR
+Set relay:true in farm-policy.json. Re-running provider add updates NAME in place.
 ";
 
 static KEYS: OnceLock<BTreeMap<String, String>> = OnceLock::new();
@@ -220,6 +220,7 @@ impl Flags {
                         | "--max-usd"
                         | "--dry-run"
                         | "--invite"
+                        | "--cloud-image"
                         | "--cloud-only"
                         | "--force-cloud"
                         | "--cloud-region"
@@ -272,6 +273,7 @@ struct Selection {
     provider: String,
     preset: String,
     count: u32,
+    image: Option<String>,
     keep: Option<u64>,
     cap: Option<u64>,
     dry: bool,
@@ -282,6 +284,16 @@ struct Selection {
 
 impl Selection {
     fn parse(mut f: Flags) -> Result<Self> {
+        let image_a = f.take("--image");
+        let image_b = f.take("--cloud-image");
+        ensure!(
+            !(image_a.is_some() && image_b.is_some()),
+            "specify at most one of --image or --cloud-image"
+        );
+        let image = image_a.or(image_b);
+        if let Some(img) = &image {
+            ensure!(registry::valid_image(img), "{}", registry::BAD_IMAGE);
+        }
         let region_a = f.take("--cloud-region");
         let region_b = f.take("--region");
         ensure!(
@@ -305,6 +317,7 @@ impl Selection {
             provider: f.need("--provider")?,
             preset: f.need("--preset")?,
             count: f.need("--count")?.parse().context("invalid count")?,
+            image,
             keep: f.take("--keep-warm").as_deref().map(duration).transpose()?,
             cap: f.take("--max-usd").as_deref().map(micro).transpose()?,
             dry: f.take("--dry-run").is_some(),
@@ -329,6 +342,7 @@ pub(super) fn selected(args: &[String]) -> bool {
             Some(
                 "--provider"
                     | "--invite"
+                    | "--cloud-image"
                     | "--cloud-only"
                     | "--force-cloud"
                     | "--cloud-region"
@@ -361,7 +375,7 @@ fn farm(g: &Globals, args: &[String]) -> Result<Option<Value>> {
             output::print_text(HELP);
             Ok(None)
         }
-        [verb, rest @ ..] if verb == "provider" => registry::manage(g, rest).map(Some),
+        [verb, rest @ ..] if verb == "provider" => registry::manage(rest).map(Some),
         [verb, rest @ ..] => {
             let (mut f, _) = Flags::split(rest, false)?;
             if verb == "up" {
@@ -489,7 +503,7 @@ fn render(g: &Globals, args: &[String]) -> Result<i32> {
             cfg!(feature = "test-hooks") && std::env::var_os("BAKU_FARM_MOCK_HTTP").is_some();
         // Mock fleets may use CPU-only fixtures with no device request.
         // Explicit device selections always exercise real GPU eligibility.
-        if pool::preset_is_gpu(g, s)?
+        if pool::preset_is_gpu(s)?
             && (params["device"].is_string() || !mock_http)
             && let Some(obj) = preflight_params.as_object_mut()
         {
@@ -662,6 +676,8 @@ mod tests {
             "EU",
             "--cloud-volume",
             "vol_99",
+            "--cloud-image",
+            "repo/worker:0.0.0-dev-119",
             "--out_dir",
             "/tmp/out",
         ]
@@ -678,6 +694,7 @@ mod tests {
         assert_eq!(sel.region.as_deref(), Some("EU"));
         assert_eq!(sel.volume_id.as_deref(), Some("vol_99"));
         assert_eq!(sel.volume_mount.as_deref(), Some("/runpod-volume"));
+        assert_eq!(sel.image.as_deref(), Some("repo/worker:0.0.0-dev-119"));
 
         let (id, custom_mount) = parse_cloud_volume("vol_99:/workspace/baku-cas").unwrap();
         assert_eq!(id, "vol_99");
