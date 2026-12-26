@@ -1,6 +1,5 @@
 use crate::{
-    Bending, Error, Guide, MAX_COLLIDERS, MAX_GUIDES, Plane, Pose, Rod, Settings, Surface, WGSL,
-    axial_phase, directors,
+    Bending, Error, Guide, Plane, Pose, Rod, Settings, Surface, WGSL, axial_phase, directors,
 };
 use bytemuck::{Pod, Zeroable};
 use glam::{Quat, Vec3};
@@ -49,8 +48,16 @@ struct Step {
     load_axis: V,
     info: [u32; 4],
     flags: [u32; 4],
-    previous: [V; MAX_COLLIDERS],
-    current: [V; MAX_COLLIDERS],
+    dispatch: [u32; 4],
+}
+
+pub(crate) fn dispatch_2d(groups: u32, max_dim: u32) -> (u32, u32) {
+    let limit = max_dim.max(1);
+    if groups <= limit {
+        (groups.max(1), 1)
+    } else {
+        (limit, groups.div_ceil(limit))
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -182,6 +189,7 @@ pub struct Solver {
     grid: wgpu::Buffer,
     field: wgpu::Buffer,
     field_history: Option<wgpu::Buffer>,
+    spheres_buf: wgpu::Buffer,
     output: wgpu::Buffer,
     staging: wgpu::Buffer,
     scatter: wgpu::ComputePipeline,
@@ -227,7 +235,7 @@ impl Solver {
     ) -> Result<Self, Error> {
         s.validate()?;
         pose.validate()?;
-        if rods.is_empty() || rods.len() > MAX_GUIDES {
+        if rods.is_empty() || u32::try_from(rods.len()).is_err() {
             return Err(Error::Invalid("guide count out of range"));
         }
         let n = rods[0].points.len().saturating_sub(1);
@@ -247,15 +255,28 @@ impl Solver {
             validate_surface(surf)?
         }
         let limits = device.limits();
-        let op_bytes = (n * n * rods.len() * 8) as u64;
+        let op_bytes = (n as u64)
+            .checked_mul(n as u64)
+            .and_then(|v| v.checked_mul(rods.len() as u64))
+            .and_then(|v| v.checked_mul(8))
+            .ok_or(Error::Invalid("rod operator size overflow"))?;
         let grid_bytes = 32u64.pow(3) * 32;
         let field_bytes = surface.map_or(32, |h| h.field.len() as u64 * 32);
-        let max_size = op_bytes.max(grid_bytes).max(field_bytes);
-        if limits.max_storage_buffers_per_shader_stage < 6
+        let sphere_bytes = (pose.spheres.len().max(1) as u64) * 32;
+        let max_size = op_bytes.max(grid_bytes).max(field_bytes).max(sphere_bytes);
+        let (_, rod_gy) = dispatch_2d(rods.len() as u32, limits.max_compute_workgroups_per_dimension);
+        let total_edges = u32::try_from(rods.len().saturating_mul(n))
+            .map_err(|_| Error::Invalid("edge count overflow"))?;
+        let (_, scat_gy) = dispatch_2d(
+            total_edges.div_ceil(128),
+            limits.max_compute_workgroups_per_dimension,
+        );
+        if limits.max_storage_buffers_per_shader_stage < 7
             || limits.max_compute_invocations_per_workgroup < 128
             || limits.max_compute_workgroup_size_x < 128
             || limits.max_compute_workgroup_storage_size < 96 * n as u32
-            || limits.max_compute_workgroups_per_dimension < rods.len() as u32
+            || rod_gy > limits.max_compute_workgroups_per_dimension
+            || scat_gy > limits.max_compute_workgroups_per_dimension
             || max_size > limits.max_storage_buffer_binding_size
             || max_size > limits.max_buffer_size
         {
@@ -394,6 +415,11 @@ impl Solver {
                 Usage::COPY_SRC | Usage::COPY_DST,
             )
         });
+        let spheres_buf = empty(
+            "collider spheres",
+            sphere_bytes,
+            Usage::STORAGE | Usage::COPY_DST,
+        );
         let bytes = (rods.len() * (n + 3) * size_of::<V>()) as u64;
         let output = empty(
             "positions and diagnostics",
@@ -415,7 +441,7 @@ impl Solver {
                     empty("queries", 16, Usage::QUERY_RESOLVE | Usage::COPY_SRC),
                 )
             });
-        let layout_entries: [_; 7] = std::array::from_fn(|i| wgpu::BindGroupLayoutEntry {
+        let layout_entries: [_; 8] = std::array::from_fn(|i| wgpu::BindGroupLayoutEntry {
             binding: i as u32,
             visibility: wgpu::ShaderStages::COMPUTE,
             ty: wgpu::BindingType::Buffer {
@@ -423,7 +449,7 @@ impl Solver {
                     wgpu::BufferBindingType::Uniform
                 } else {
                     wgpu::BufferBindingType::Storage {
-                        read_only: matches!(i, 1 | 3 | 5),
+                        read_only: matches!(i, 1 | 3 | 5 | 7),
                     }
                 },
                 has_dynamic_offset: i == 0,
@@ -436,9 +462,16 @@ impl Solver {
             entries: &layout_entries,
         });
         let buffers = [
-            &uniform, &element, &particles, &operator, &grid, &field, &output,
+            &uniform,
+            &element,
+            &particles,
+            &operator,
+            &grid,
+            &field,
+            &output,
+            &spheres_buf,
         ];
-        let entries: [_; 7] = std::array::from_fn(|i| wgpu::BindGroupEntry {
+        let entries: [_; 8] = std::array::from_fn(|i| wgpu::BindGroupEntry {
             binding: i as u32,
             resource: if i == 0 {
                 wgpu::BindingResource::Buffer(wgpu::BufferBinding {
@@ -485,6 +518,7 @@ impl Solver {
             grid,
             field,
             field_history,
+            spheres_buf,
             output,
             staging,
             scatter: pipeline("scatter"),
@@ -630,10 +664,19 @@ impl Solver {
         u.grid[3] *= (self.grid_params[0] / u.grid[0]).powi(2);
         u.flags[3] = u32::from(coupled);
         u.surface[3] = 8.;
-        for (i, (&a, &b)) in prev.spheres.iter().zip(&p.spheres).enumerate() {
+        let max_dim = self.device.limits().max_compute_workgroups_per_dimension;
+        let (rod_gx, rod_gy) = dispatch_2d(u.info[0], max_dim);
+        let (scat_gx, scat_gy) = dispatch_2d((self.n as u32 * u.info[0]).div_ceil(128), max_dim);
+        u.dispatch = [rod_gx, scat_gx, 0, 0];
+        if !p.spheres.is_empty() {
+            let mut packed = Vec::with_capacity(p.spheres.len() * 2);
             let local = |v: V| pack((Vec3::new(v[0], v[1], v[2]) - old).to_array(), v[3]);
-            u.previous[i] = local(a);
-            u.current[i] = local(b);
+            for (&a, &b) in prev.spheres.iter().zip(&p.spheres) {
+                packed.push(local(a));
+                packed.push(local(b));
+            }
+            self.queue
+                .write_buffer(&self.spheres_buf, 0, bytemuck::cast_slice(&packed));
         }
         if let Some(plane) = self.plane {
             u.flags[2] = 1;
@@ -692,10 +735,10 @@ impl Solver {
             pass.set_bind_group(0, &self.bindings, &[self.stride * k]);
             if coupled {
                 pass.set_pipeline(&self.scatter);
-                pass.dispatch_workgroups((self.n as u32 * u.info[0]).div_ceil(128), 1, 1);
+                pass.dispatch_workgroups(scat_gx, scat_gy, 1);
             }
             pass.set_pipeline(&self.solve);
-            pass.dispatch_workgroups(u.info[0], 1, 1);
+            pass.dispatch_workgroups(rod_gx, rod_gy, 1);
         }
         if let Some(history) = &self.field_history {
             let len = history.size();

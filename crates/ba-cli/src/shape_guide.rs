@@ -559,6 +559,9 @@ GPU PHYSICS (native in ba run / program.run):
   soft:   o.soft_body(baku.Cloth { frames: 48 }, baku.SoftBody { resolution: 8, material: 4 }, pins, ids)?
           presets 0-5 flesh, muscle, foam, silicone, jelly, firm rubber.
   hair:   s.curves("Line", material, xyz, radii, offsets)?; strands.hair(baku.Hair { ... }, spheres)?
+          strands.hair_groom(baku.HairGroom { frames: 48, ... }, skin_id_or_NO_SKIN_MESH, spheres, capsules, col_ids)?
+          let st = strands.hair_settle(baku.HairGroom { settle_steps: 120, ... }, skin_id, spheres, capsules, col_ids)?
+          let fur = strands.fur_children(skin.id, mat, "Fur", [baku.FurLayer { kind: baku.FUR_UNDERCOAT, count: 50000 }], [], [])?
   fields: s.force_field(baku.ForceField { ... })?; s.clear_force_fields()?
   Fluid, rain, smoke and snow: ba guide fluid | snow.
 

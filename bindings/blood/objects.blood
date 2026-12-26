@@ -288,6 +288,98 @@ pub fn Obj.hair_ex(o: Obj, c: Hair, spheres: [f32], collider_meshes: [u32]) -> O
     expect_ok(Baku.hair_ex(o.scene.handle, o.id, cfg, spheres, std.ffi.CSize.from_u64(spheres.len / 4u64), collider_meshes))?
     o
 }
+pub const NO_SKIN_MESH: u32 = 4294967295u32
+pub const FUR_UNDERCOAT: u32 = 0u32
+pub const FUR_GUARD: u32 = 1u32
+pub const FUR_WHISKER: u32 = 2u32
+pub const FUR_HAIR: u32 = 3u32
+
+@repr(C) pub struct HairGroom {
+    pub struct_size: u32 = 0
+    pub frames: u32 = 1
+    pub fps: f32 = 24.0
+    pub substeps: u32 = 8
+    pub iterations: u32 = 6
+    pub gravity: [f32; 3] = [0.0,0.0,-9.81]
+    pub wind: [f32; 3] = [0.0,0.0,0.0]
+    pub wind_turbulence: f32 = 0.0
+    pub wind_frequency: f32 = 2.5
+    pub wind_speed: f32 = 3.0
+    pub bend_compliance: f32 = 0.002
+    pub twist_compliance: f32 = 0.002
+    pub root_stiffness: f32 = 0.35
+    pub stiffness_taper: f32 = 0.35
+    pub damping: f32 = 1.5
+    pub angular_damping: f32 = 2.5
+    pub air_density: f32 = 1.2
+    pub normal_drag: f32 = 1.2
+    pub tangent_drag: f32 = 0.06
+    pub density: f32 = 1300.0
+    pub margin: f32 = 0.001
+    pub static_friction: f32 = 0.35
+    pub kinetic_friction: f32 = 0.22
+    pub cell_size: f32 = 0.015
+    pub repulsion: f32 = 0.0
+    pub target_density: f32 = 1.0
+    pub inter_friction: f32 = 0.0
+    pub clump: f32 = 0.0
+    pub cohesion: f32 = 0.0
+    pub settle_steps: u32 = 0
+    pub settle_tol: f32 = 0.0001
+    pub double_sided: u32 = 0
+}
+
+@repr(C) pub struct HairSettleStats {
+    pub steps: u32 = 0
+    pub converged: u32 = 0
+    pub max_disp: f32 = 0.0
+    pub peak_strain: f32 = 0.0
+    pub max_penetration: f32 = 0.0
+    pub elapsed_ms: f32 = 0.0
+}
+
+@repr(C) pub struct FurLayer {
+    pub kind: u32 = 1
+    pub count: u32 = 1000
+    pub segments: u32 = 8
+    pub max_guides: u32 = 3
+    pub length_scale: f32 = 1.0
+    pub length_jitter: f32 = 0.15
+    pub root_radius: f32 = 0.000055
+    pub tip_radius: f32 = 0.000004
+    pub taper_power: f32 = 1.8
+    pub clump: f32 = 0.45
+    pub clump_power: f32 = 1.6
+    pub curl_amplitude: f32 = 0.0
+    pub curl_frequency: f32 = 0.0
+    pub kink_amplitude: f32 = 0.0
+    pub kink_frequency: f32 = 0.0
+    pub frizz: f32 = 0.0005
+    pub seed: u64 = 1
+}
+
+pub fn Obj.hair_groom(o: Obj, c: HairGroom, skin_mesh: u32, spheres: [f32], capsules: [f32], collider_meshes: [u32]) -> Obj needs { Baku } fails { BaError } {
+    if spheres.len % 4u64 != 0u64 || capsules.len % 7u64 != 0u64 { fail BaError { status: BA_INVALID_ARGUMENT } }
+    let cfg: [HairGroom; 1] = [c.clone()]
+    expect_ok(Baku.hair_groom(o.scene.handle, o.id, cfg, skin_mesh, spheres, std.ffi.CSize.from_u64(spheres.len / 4u64), capsules, std.ffi.CSize.from_u64(capsules.len / 7u64), collider_meshes))?
+    o
+}
+
+pub fn Obj.hair_settle(o: Obj, c: HairGroom, skin_mesh: u32, spheres: [f32], capsules: [f32], collider_meshes: [u32]) -> HairSettleStats needs { Baku } fails { BaError } {
+    if spheres.len % 4u64 != 0u64 || capsules.len % 7u64 != 0u64 { fail BaError { status: BA_INVALID_ARGUMENT } }
+    let cfg: [HairGroom; 1] = [c.clone()]
+    let stats: [HairSettleStats; 1] = [HairSettleStats {}]
+    expect_ok(Baku.hair_settle(o.scene.handle, o.id, cfg, skin_mesh, spheres, std.ffi.CSize.from_u64(spheres.len / 4u64), capsules, std.ffi.CSize.from_u64(capsules.len / 7u64), collider_meshes, mut stats))?
+    stats[0].clone()
+}
+
+pub fn Obj.fur_children(o: Obj, skin_mesh: u32, material: Mat, name: str, layers: [FurLayer], density: [f32], part_ids: [u32]) -> Obj needs { Baku } fails { BaError } {
+    let id = 0u32
+    provide { std.mem.Arena } {
+        expect_ok(Baku.fur_children(o.scene.handle, o.id, skin_mesh, material.id, cstr(name)?, layers, density, part_ids, mut id))?
+    }
+    Obj { scene: o.scene, id: id }
+}
 pub fn Scene.smoke_ex(s: Scene, cfg: SmokeEx, emitters: [GasEmitter], colliders: [u32]) -> u32 needs { Baku } fails { BaError } {
     let cfgs: [SmokeEx; 1] = [cfg.clone()]
     let id = 0u32

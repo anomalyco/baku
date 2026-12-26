@@ -1643,3 +1643,838 @@ pub unsafe extern "C" fn ba_scene_hair_ex(
         })
     })
 }
+
+/// Variable-length CSR XPBD-Cosserat hair & fur simulation configuration.
+/// Pass `struct_size = sizeof(BaHairGroom)` (or `0` to accept the current layout).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct BaHairGroom {
+    pub struct_size: u32,
+    pub frames: u32,
+    pub fps: f32,
+    pub substeps: u32,
+    pub iterations: u32,
+    pub gravity: [f32; 3],
+    pub wind: [f32; 3],
+    pub wind_turbulence: f32,
+    pub wind_frequency: f32,
+    pub wind_speed: f32,
+    pub bend_compliance: f32,
+    pub twist_compliance: f32,
+    pub root_stiffness: f32,
+    pub stiffness_taper: f32,
+    pub damping: f32,
+    pub angular_damping: f32,
+    pub air_density: f32,
+    pub normal_drag: f32,
+    pub tangent_drag: f32,
+    pub density: f32,
+    pub margin: f32,
+    pub static_friction: f32,
+    pub kinetic_friction: f32,
+    pub cell_size: f32,
+    pub repulsion: f32,
+    pub target_density: f32,
+    pub inter_friction: f32,
+    pub clump: f32,
+    pub cohesion: f32,
+    /// Optional pre-settle steps before dynamics (or `max_steps` for `ba_scene_hair_settle`).
+    pub settle_steps: u32,
+    /// Convergence displacement tolerance in metres for settling.
+    pub settle_tol: f32,
+    /// `1` to treat collider triangle meshes as double-sided thin shells (cloth).
+    pub double_sided: u32,
+}
+
+impl Default for BaHairGroom {
+    fn default() -> Self {
+        let d = hair::GroomSettings::default();
+        Self {
+            struct_size: size_of::<Self>() as u32,
+            frames: 1,
+            fps: d.fps,
+            substeps: d.substeps,
+            iterations: d.iterations,
+            gravity: d.gravity,
+            wind: d.wind,
+            wind_turbulence: d.wind_turbulence,
+            wind_frequency: d.wind_frequency,
+            wind_speed: d.wind_speed,
+            bend_compliance: d.bend_compliance,
+            twist_compliance: d.twist_compliance,
+            root_stiffness: d.root_stiffness,
+            stiffness_taper: d.stiffness_taper,
+            damping: d.damping,
+            angular_damping: d.angular_damping,
+            air_density: d.air_density,
+            normal_drag: d.normal_drag,
+            tangent_drag: d.tangent_drag,
+            density: d.density,
+            margin: d.margin,
+            static_friction: d.static_friction,
+            kinetic_friction: d.kinetic_friction,
+            cell_size: d.interaction.cell_size,
+            repulsion: d.interaction.repulsion,
+            target_density: d.interaction.target_density,
+            inter_friction: d.interaction.friction,
+            clump: d.interaction.clump,
+            cohesion: d.interaction.cohesion,
+            settle_steps: 0,
+            settle_tol: 1e-4,
+            double_sided: 0,
+        }
+    }
+}
+
+impl BaHairGroom {
+    fn to_settings(self) -> Result<hair::GroomSettings> {
+        if self.struct_size != 0 && self.struct_size as usize != size_of::<Self>() {
+            return Err(invalid("BaHairGroom struct_size mismatch"));
+        }
+        if self.double_sided > 1 {
+            return Err(invalid("BaHairGroom double_sided must be 0 or 1"));
+        }
+        let s = hair::GroomSettings {
+            fps: if self.fps == 0.0 { 24.0 } else { self.fps },
+            substeps: self.substeps.max(1),
+            iterations: self.iterations.max(1),
+            gravity: self.gravity,
+            wind: self.wind,
+            wind_turbulence: self.wind_turbulence,
+            wind_frequency: self.wind_frequency,
+            wind_speed: self.wind_speed,
+            bend_compliance: self.bend_compliance,
+            twist_compliance: self.twist_compliance,
+            root_stiffness: self.root_stiffness,
+            stiffness_taper: self.stiffness_taper,
+            damping: self.damping,
+            angular_damping: self.angular_damping,
+            air_density: self.air_density,
+            normal_drag: self.normal_drag,
+            tangent_drag: self.tangent_drag,
+            density: if self.density == 0.0 { 1300.0 } else { self.density },
+            margin: self.margin,
+            static_friction: self.static_friction,
+            kinetic_friction: self.kinetic_friction,
+            interaction: hair::InteractionParams {
+                cell_size: if self.cell_size == 0.0 { 0.015 } else { self.cell_size },
+                grid_buckets: 0,
+                repulsion: self.repulsion,
+                target_density: self.target_density,
+                friction: self.inter_friction,
+                clump: self.clump,
+                cohesion: self.cohesion,
+            },
+        };
+        s.validate().map_err(|e| invalid(&e.to_string()))?;
+        Ok(s)
+    }
+
+    fn to_settle_params(self) -> Result<hair::SettleParams> {
+        let p = hair::SettleParams {
+            max_steps: if self.settle_steps == 0 { 400 } else { self.settle_steps },
+            substeps: self.substeps.max(1),
+            iterations: self.iterations.max(1),
+            dt: 1.0 / (if self.fps > 0.0 { self.fps } else { 30.0 }),
+            damping: if self.damping > 0.0 {
+                self.damping.clamp(6.0, 14.0)
+            } else {
+                10.0
+            },
+            tolerance: if self.settle_tol > 0.0 { self.settle_tol } else { 1e-4 },
+            velocity_reset: false,
+        };
+        p.validate().map_err(|e| invalid(&e.to_string()))?;
+        Ok(p)
+    }
+}
+
+/// Output diagnostics from [`ba_scene_hair_settle`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct BaHairSettleStats {
+    pub steps: u32,
+    pub converged: u32,
+    pub max_disp: f32,
+    pub peak_strain: f32,
+    pub max_penetration: f32,
+    pub elapsed_ms: f32,
+}
+
+/// One multi-layer fur or hair child-strand layer for [`ba_scene_fur_children`].
+/// `kind`: `0` = undercoat, `1` = guard, `2` = whisker (single-guide exact), `3` = hair.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct BaFurLayer {
+    pub kind: u32,
+    pub count: u32,
+    pub segments: u32,
+    pub max_guides: u32,
+    pub length_scale: f32,
+    pub length_jitter: f32,
+    pub root_radius: f32,
+    pub tip_radius: f32,
+    pub taper_power: f32,
+    pub clump: f32,
+    pub clump_power: f32,
+    pub curl_amplitude: f32,
+    pub curl_frequency: f32,
+    pub kink_amplitude: f32,
+    pub kink_frequency: f32,
+    pub frizz: f32,
+    pub seed: u64,
+}
+
+impl BaFurLayer {
+    fn to_layer(self) -> Result<hair::FurLayer> {
+        let kind = match self.kind {
+            0 => hair::FurLayerKind::Undercoat,
+            1 => hair::FurLayerKind::Guard,
+            2 => hair::FurLayerKind::Whisker,
+            3 => hair::FurLayerKind::Hair,
+            _ => return Err(invalid("BaFurLayer kind must be 0..=3")),
+        };
+        let l = hair::FurLayer {
+            kind,
+            count: self.count,
+            segments: self.segments,
+            length_scale: self.length_scale,
+            length_jitter: self.length_jitter,
+            root_radius: self.root_radius,
+            tip_radius: self.tip_radius,
+            taper_power: self.taper_power,
+            clump: self.clump,
+            clump_power: self.clump_power,
+            curl_amplitude: self.curl_amplitude,
+            curl_frequency: self.curl_frequency,
+            kink_amplitude: self.kink_amplitude,
+            kink_frequency: self.kink_frequency,
+            frizz: self.frizz,
+            max_guides: if self.max_guides == 0 { 3 } else { self.max_guides },
+            seed: self.seed,
+        };
+        l.validate().map_err(|e| invalid(&e.to_string()))?;
+        Ok(l)
+    }
+}
+
+type PrimColliders = (Vec<hair::SphereCollider>, Vec<hair::CapsuleCollider>);
+type TriMesh = (Vec<[f32; 3]>, Vec<[u32; 3]>);
+
+fn build_prim_colliders(spheres: &[[f32; 4]], capsules: &[[f32; 7]]) -> Result<PrimColliders> {
+    let mut sp = Vec::with_capacity(spheres.len());
+    for &s in spheres {
+        let sc = hair::SphereCollider::stationary([s[0], s[1], s[2]], s[3]);
+        sc.validate().map_err(|e| invalid(&e.to_string()))?;
+        sp.push(sc);
+    }
+    let mut cp = Vec::with_capacity(capsules.len());
+    for &c in capsules {
+        let cc = hair::CapsuleCollider::stationary([c[0], c[1], c[2]], [c[3], c[4], c[5]], c[6]);
+        cc.validate().map_err(|e| invalid(&e.to_string()))?;
+        cp.push(cc);
+    }
+    Ok((sp, cp))
+}
+
+fn rigid_from_mat4(m: glam::Mat4) -> Result<hair::RigidFrame> {
+    let (scale, rot, pos) = m.to_scale_rotation_translation();
+    if [scale.x, scale.y, scale.z]
+        .iter()
+        .any(|x| !x.is_finite() || (x - 1.0).abs() > 1e-4)
+    {
+        return Err(invalid("hair groom dynamics require unit world scale"));
+    }
+    let rf = hair::RigidFrame {
+        origin: pos.to_array(),
+        rotation: rot.normalize().to_array(),
+    };
+    rf.validate().map_err(|e| invalid(&e.to_string()))?;
+    Ok(rf)
+}
+
+fn sample_engine_mesh(
+    ctx: &engine::EngineCtx<'_>,
+    snapshot: &ba_scene_graph::Snapshot,
+    name: &str,
+) -> Result<TriMesh> {
+    let (mesh, m, pts) = garment::evaluated(ctx.engine, snapshot, name)?
+        .ok_or_else(|| invalid(&format!("mesh '{name}' is not in the scene")))?;
+    let verts = pts
+        .into_iter()
+        .map(|p| m.transform_point3(Vec3::from(p)).to_array())
+        .collect();
+    let tris = garment::mesh_triangles(snapshot, mesh).collect();
+    Ok((verts, tris))
+}
+
+fn sample_engine_colliders(
+    ctx: &engine::EngineCtx<'_>,
+    snapshot: &ba_scene_graph::Snapshot,
+    names: &[String],
+) -> Result<TriMesh> {
+    let mut verts = Vec::new();
+    let mut tris = Vec::new();
+    for name in names {
+        let (v, t) = sample_engine_mesh(ctx, snapshot, name)?;
+        let base = u32::try_from(verts.len())
+            .map_err(|_| invalid("collider vertex count overflow"))?;
+        verts.extend(v);
+        tris.extend(t.into_iter().map(|tri| tri.map(|i| i + base)));
+    }
+    Ok((verts, tris))
+}
+
+fn read_engine_radii(
+    ctx: &engine::EngineCtx<'_>,
+    curves_h: ba_core::dom::Handle,
+    n: usize,
+) -> Vec<f32> {
+    ctx.engine
+        .curves_attribute_get_floats(curves_h, "radius", 1)
+        .ok()
+        .filter(|r| r.len() == n && r.iter().all(|&v| v.is_finite() && v > 0.0))
+        .unwrap_or_else(|| vec![35e-6; n])
+}
+
+struct GroomSample {
+    matrix: glam::Mat4,
+    skin: Option<TriMesh>,
+    col_verts: Vec<[f32; 3]>,
+    col_tris: Vec<[u32; 3]>,
+}
+
+enum AnyGroomSolver {
+    Gpu(Box<hair::GroomSolver>),
+    Cpu(Box<hair::CpuGroomSolver>),
+}
+
+impl AnyGroomSolver {
+    fn new(
+        groom: &hair::Groom,
+        settings: hair::GroomSettings,
+        rigid: hair::RigidFrame,
+        skin: Option<&hair::SkinMesh>,
+    ) -> Result<Self> {
+        if ba_fluid_gpu::gpu_context::gpu_available()
+            && let Ok(gpu) = ba_fluid_gpu::gpu_context::GpuContext::acquire()
+        {
+            let s = hair::GroomSolver::new(&gpu.device, &gpu.queue, groom, settings, rigid, skin)
+                .map_err(engine)?;
+            return Ok(Self::Gpu(Box::new(s)));
+        }
+        let s = hair::CpuGroomSolver::new(groom, settings, rigid, skin).map_err(engine)?;
+        Ok(Self::Cpu(Box::new(s)))
+    }
+
+    fn step(&mut self, input: &hair::StepInput<'_>) -> Result<hair::GroomFrame> {
+        match self {
+            Self::Gpu(s) => s.step(input).map_err(engine),
+            Self::Cpu(s) => s.step(input).map_err(engine),
+        }
+    }
+
+    fn settle(
+        &mut self,
+        input: &hair::StepInput<'_>,
+        params: hair::SettleParams,
+    ) -> Result<hair::SettleReport> {
+        match self {
+            Self::Gpu(s) => s.settle(input, params).map_err(engine),
+            Self::Cpu(s) => s.settle(input, params).map_err(engine),
+        }
+    }
+}
+
+type GroomRun = (Vec<Vec<[f32; 3]>>, BaHairSettleStats);
+
+#[allow(clippy::too_many_arguments)]
+fn run_groom_sequence(
+    cfg: &BaHairGroom,
+    rest: &[[f32; 3]],
+    radii: &[f32],
+    offsets: &[u32],
+    spheres: &[[f32; 4]],
+    capsules: &[[f32; 7]],
+    settle_only: bool,
+    mut sample_at: impl FnMut(u32) -> Result<GroomSample>,
+) -> Result<GroomRun> {
+    let settings = cfg.to_settings()?;
+    let (sp, cp) = build_prim_colliders(spheres, capsules)?;
+    let double_sided = cfg.double_sided != 0;
+
+    let s0 = sample_at(0)?;
+    let rigid0 = rigid_from_mat4(s0.matrix)?;
+    let has_skin = s0.skin.is_some();
+    let groom_pts: Vec<[f32; 3]> = if has_skin {
+        rest.iter()
+            .map(|&p| s0.matrix.transform_point3(Vec3::from(p)).to_array())
+            .collect()
+    } else {
+        rest.to_vec()
+    };
+    let mut groom = hair::Groom::new(offsets.to_vec(), groom_pts, radii.to_vec())
+        .map_err(|e| invalid(&e.to_string()))?;
+    let mut skin = match s0.skin {
+        Some((v, t)) => {
+            let sm = hair::SkinMesh::new(v, t).map_err(|e| invalid(&e.to_string()))?;
+            groom.bind_to_mesh(&sm).map_err(|e| invalid(&e.to_string()))?;
+            Some(sm)
+        }
+        None => None,
+    };
+    let mesh_col = if s0.col_tris.is_empty() {
+        None
+    } else {
+        Some(
+            hair::MeshCollider::new(s0.col_verts, s0.col_tris, double_sided)
+                .map_err(|e| invalid(&e.to_string()))?,
+        )
+    };
+    let mut colliders = hair::Colliders {
+        spheres: sp,
+        capsules: cp,
+        mesh: mesh_col,
+    };
+
+    let mut solver = AnyGroomSolver::new(&groom, settings, rigid0, skin.as_ref())?;
+    let mut stats = BaHairSettleStats::default();
+    let inv0 = s0.matrix.inverse();
+    let mut first_local = rest.to_vec();
+
+    if settle_only || cfg.settle_steps > 0 {
+        let sp_cfg = cfg.to_settle_params()?;
+        let input = hair::StepInput {
+            rigid: rigid0,
+            skin: skin.as_ref(),
+            colliders: &colliders,
+            force_fields: &[],
+            wind: None,
+        };
+        let rep = solver.settle(&input, sp_cfg)?;
+        stats = BaHairSettleStats {
+            steps: rep.steps,
+            converged: u32::from(rep.converged),
+            max_disp: rep.max_disp,
+            peak_strain: rep.peak_strain,
+            max_penetration: rep.max_penetration,
+            elapsed_ms: rep.elapsed_ms as f32,
+        };
+        first_local = rep
+            .points
+            .iter()
+            .map(|&p| inv0.transform_point3(Vec3::from(p)).to_array())
+            .collect();
+        if settle_only {
+            return Ok((vec![first_local], stats));
+        }
+    }
+
+    let mut frames = Vec::with_capacity(cfg.frames as usize);
+    frames.push(first_local);
+    for frame in 1..cfg.frames {
+        let sf = sample_at(frame)?;
+        let rigid = rigid_from_mat4(sf.matrix)?;
+        if let (Some(sm), Some((v, _))) = (skin.as_mut(), sf.skin) {
+            sm.advance_positions(&v).map_err(|e| invalid(&e.to_string()))?;
+        }
+        if let Some(mc) = colliders.mesh.as_mut() {
+            if sf.col_verts.len() != mc.positions.len() || sf.col_tris.len() != mc.triangles.len()
+            {
+                return Err(invalid(
+                    "hair collider mesh topology changed during simulation",
+                ));
+            }
+            mc.advance_positions(&sf.col_verts)
+                .map_err(|e| invalid(&e.to_string()))?;
+        }
+        let input = hair::StepInput {
+            rigid,
+            skin: skin.as_ref(),
+            colliders: &colliders,
+            force_fields: &[],
+            wind: None,
+        };
+        let out = solver.step(&input)?;
+        let inv = sf.matrix.inverse();
+        let local = out
+            .points
+            .iter()
+            .map(|&p| inv.transform_point3(Vec3::from(p)).to_array())
+            .collect();
+        frames.push(local);
+    }
+    Ok((frames, stats))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_hair_groom(
+    scene: u64,
+    id: u32,
+    cfg: &BaHairGroom,
+    skin_mesh_id: u32,
+    spheres: &[[f32; 4]],
+    capsules: &[[f32; 7]],
+    col_meshes: &[u32],
+    settle_only: bool,
+) -> Result<BaHairSettleStats> {
+    if !settle_only && cfg.frames == 0 {
+        return Err(invalid("hair groom frames must be >= 1"));
+    }
+    let skin_opt = (skin_mesh_id != u32::MAX).then_some(skin_mesh_id);
+
+    if engine::is_engine_scene(scene) {
+        return engine::with_engine(scene, |ctx| {
+            let shim = engine::shim_err;
+            let (object, curves_h, rest, offsets) = engine::curve_ops::read(ctx, id)?;
+            let radii = read_engine_radii(ctx, curves_h, rest.len());
+            let skin_name = skin_opt
+                .map(|sid| Ok(ctx.object_name_str(ctx.resolve_mesh_object(sid)?.0)))
+                .transpose()?;
+            let col_names = col_meshes
+                .iter()
+                .map(|&mid| Ok(ctx.object_name_str(ctx.resolve_mesh_object(mid)?.0)))
+                .collect::<Result<Vec<_>>>()?;
+            let mut worn = ctx.overlay.dressing();
+            worn.cloths.retain(|b| b.object != object);
+            let cur_frame = ctx.engine.frame();
+            let checkpoint = ctx.engine.checkpoint();
+            let solved = run_groom_sequence(
+                cfg,
+                &rest,
+                &radii,
+                &offsets,
+                spheres,
+                capsules,
+                settle_only,
+                |frame| {
+                    if !settle_only {
+                        let at = i32::try_from(frame)
+                            .map_err(|_| invalid("too many hair frames"))?;
+                        ctx.engine.frame_set(at).map_err(shim)?;
+                        garment::dress(ctx.engine, &worn, frame)?;
+                    }
+                    ctx.engine.flush_deferred_eval().map_err(shim)?;
+                    ctx.engine.flush_deferred().map_err(shim)?;
+                    let matrix = ctx
+                        .evaluated_world_matrix(object)
+                        .unwrap_or_else(|_| ctx.world_matrix(object));
+                    let snapshot = ctx.engine.snapshot();
+                    let skin = skin_name
+                        .as_deref()
+                        .map(|n| sample_engine_mesh(ctx, &snapshot, n))
+                        .transpose()?;
+                    let (col_verts, col_tris) =
+                        sample_engine_colliders(ctx, &snapshot, &col_names)?;
+                    Ok(GroomSample {
+                        matrix,
+                        skin,
+                        col_verts,
+                        col_tris,
+                    })
+                },
+            );
+            ctx.engine.restore(&checkpoint).map_err(shim)?;
+            let (frames, stats) = solved?;
+            if settle_only {
+                engine::curve_ops::write_points(ctx.engine, curves_h, &frames[0], None)?;
+            } else {
+                let frames = Arc::new(frames);
+                let idx = (cur_frame.max(0) as usize).min(frames.len().saturating_sub(1));
+                engine::curve_ops::write_points(ctx.engine, curves_h, &frames[idx], None)?;
+                let doc = ctx.overlay.ensure_doc();
+                doc.film.cloths.retain(|b| b.object != object);
+                doc.film.cloths.push(garment::Baked { object, frames });
+                doc.edited = true;
+            }
+            ctx.mark_edited();
+            Ok(stats)
+        });
+    }
+
+    let mut refs = Vec::with_capacity(2 + col_meshes.len());
+    refs.push(id);
+    if let Some(sid) = skin_opt {
+        refs.push(sid);
+    }
+    refs.extend_from_slice(col_meshes);
+    let mut out_stats = BaHairSettleStats::default();
+    edit_document(scene, &refs, |d, map| {
+        let local_id = map.get(&id).copied().unwrap_or(id);
+        let curves = d
+            .film
+            .objects
+            .curves
+            .get(&local_id)
+            .ok_or_else(|| invalid("hair groom needs a curves object"))?;
+        let rest = curves.rest.clone();
+        let radii = curves.radii.clone();
+        let offsets = curves.offsets.clone();
+        let (frames, stats) = run_groom_sequence(
+            cfg,
+            &rest,
+            &radii,
+            &offsets,
+            spheres,
+            capsules,
+            settle_only,
+            |frame| {
+                let f = if settle_only { d.film.frame } else { frame };
+                let s = d.film.geometry(&d.scene, f)?;
+                let transform = &s.meshes[local_id as usize].transform;
+                let p = pose(transform);
+                let matrix = glam::Mat4::from_scale_rotation_translation(
+                    Vec3::from(transform.scale),
+                    p.rotation,
+                    Vec3::from(transform.location),
+                );
+                let skin = skin_opt
+                    .map(|sid| {
+                        let lsid = map.get(&sid).copied().unwrap_or(sid);
+                        let (tri, _) = model::world_in(&s, lsid)?;
+                        Ok((tri.positions, tri.indices))
+                    })
+                    .transpose()?;
+                let mut col_verts = Vec::new();
+                let mut col_tris = Vec::new();
+                for &mid in col_meshes {
+                    let lmid = map.get(&mid).copied().unwrap_or(mid);
+                    let (tri, _) = model::world_in(&s, lmid)?;
+                    let base = u32::try_from(col_verts.len())
+                        .map_err(|_| invalid("collider vertex count overflow"))?;
+                    col_verts.extend_from_slice(&tri.positions);
+                    col_tris.extend(tri.indices.iter().map(|t| t.map(|i| i + base)));
+                }
+                Ok(GroomSample {
+                    matrix,
+                    skin,
+                    col_verts,
+                    col_tris,
+                })
+            },
+        )?;
+        let entry = d.film.objects.curves.get_mut(&local_id).unwrap();
+        if settle_only {
+            entry.rest = frames[0].clone();
+            entry.frames.clear();
+        } else {
+            entry.frames = frames;
+        }
+        out_stats = stats;
+        Ok(())
+    })?;
+    Ok(out_stats)
+}
+
+/// Simulate variable-length CSR hair & fur dynamics with optional deforming-mesh
+/// root binding (`skin_mesh_id = UINT32_MAX` for rigid attachment), unlimited
+/// spheres (`XYZR`), capsules (`AX AY AZ BX BY BZ R`), and deforming triangle-mesh colliders.
+///
+/// # Safety
+/// `cfg`, `spheres`, `capsules`, and `collider_meshes` must be readable for their counts.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_scene_hair_groom(
+    scene: u64,
+    id: u32,
+    cfg: *const BaHairGroom,
+    skin_mesh_id: u32,
+    spheres: *const f32,
+    sphere_count: usize,
+    capsules: *const f32,
+    capsule_count: usize,
+    collider_meshes: *const u32,
+    mesh_count: usize,
+) -> BaStatus {
+    boundary(|| {
+        let c = unsafe { pointer(cfg.cast_mut())?.read() };
+        let sp = unsafe { slice(spheres.cast::<[f32; 4]>(), sphere_count)? };
+        let cp = unsafe { slice(capsules.cast::<[f32; 7]>(), capsule_count)? };
+        let cm = unsafe { slice(collider_meshes, mesh_count)? };
+        dispatch_hair_groom(scene, id, &c, skin_mesh_id, sp, cp, cm, false)?;
+        Ok(())
+    })
+}
+
+/// One-shot quasi-static equilibrium settle for a hair or fur curves object.
+/// Updates the curves' points in place and writes diagnostics to `out_stats` (if non-null).
+///
+/// # Safety
+/// `cfg`, `spheres`, `capsules`, `collider_meshes` must be readable; `out_stats` may be null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_scene_hair_settle(
+    scene: u64,
+    id: u32,
+    cfg: *const BaHairGroom,
+    skin_mesh_id: u32,
+    spheres: *const f32,
+    sphere_count: usize,
+    capsules: *const f32,
+    capsule_count: usize,
+    collider_meshes: *const u32,
+    mesh_count: usize,
+    out_stats: *mut BaHairSettleStats,
+) -> BaStatus {
+    boundary(|| {
+        let c = unsafe { pointer(cfg.cast_mut())?.read() };
+        let sp = unsafe { slice(spheres.cast::<[f32; 4]>(), sphere_count)? };
+        let cp = unsafe { slice(capsules.cast::<[f32; 7]>(), capsule_count)? };
+        let cm = unsafe { slice(collider_meshes, mesh_count)? };
+        let stats = dispatch_hair_groom(scene, id, &c, skin_mesh_id, sp, cp, cm, true)?;
+        if !out_stats.is_null() {
+            unsafe { pointer(out_stats)?.write(stats) };
+        }
+        Ok(())
+    })
+}
+
+/// Generate a dense multi-layer fur/hair child `Curves` object from simulated
+/// guide curves and a scalp/body mesh, propagating tapered radii, `surface_uv_coordinate`,
+/// `fur_layer`, and `fur_random` attributes for Cycles `Principled Hair BSDF`.
+///
+/// # Safety
+/// `name`, `layers`, `density_weights`, `part_ids` must be readable for their counts; `out_id` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_scene_fur_children(
+    scene: u64,
+    guides_id: u32,
+    skin_mesh_id: u32,
+    material_id: u32,
+    name: *const c_char,
+    layers: *const BaFurLayer,
+    layer_count: usize,
+    density_weights: *const f32,
+    density_count: usize,
+    part_ids: *const u32,
+    part_count: usize,
+    out_id: *mut u32,
+) -> BaStatus {
+    boundary(|| {
+        let out_ptr = pointer(out_id)?;
+        let obj_name = unsafe { text(name)? };
+        let raw_layers = unsafe { slice(layers, layer_count)? };
+        let density = unsafe { slice(density_weights, density_count)? };
+        let parts = unsafe { slice(part_ids, part_count)? };
+        let fur_layers = raw_layers
+            .iter()
+            .map(|l| l.to_layer())
+            .collect::<Result<Vec<_>>>()?;
+        let maps = hair::SurfaceMaps {
+            density: density.to_vec(),
+            part_ids: parts.to_vec(),
+            ..Default::default()
+        };
+
+        let eval = |groom: &hair::Groom, skin: &hair::SkinMesh| -> Result<hair::ChildCurves> {
+            if ba_fluid_gpu::gpu_context::gpu_available()
+                && let Ok(gpu) = ba_fluid_gpu::gpu_context::GpuContext::acquire()
+            {
+                return hair::interpolate_children_gpu(
+                    &gpu.device,
+                    &gpu.queue,
+                    groom,
+                    &groom.points,
+                    skin,
+                    &maps,
+                    &fur_layers,
+                )
+                .map_err(|e| invalid(&e.to_string()));
+            }
+            hair::interpolate_children_cpu(groom, &groom.points, skin, &maps, &fur_layers)
+                .map_err(|e| invalid(&e.to_string()))
+        };
+
+        if engine::is_engine_scene(scene) {
+            let new_id = engine::with_engine(scene, |ctx| {
+                let (g_obj, curves_h, rest, offsets) = engine::curve_ops::read(ctx, guides_id)?;
+                let radii = read_engine_radii(ctx, curves_h, rest.len());
+                let g_mat = ctx
+                    .evaluated_world_matrix(g_obj)
+                    .unwrap_or_else(|_| ctx.world_matrix(g_obj));
+                let world_pts: Vec<[f32; 3]> = rest
+                    .iter()
+                    .map(|&p| g_mat.transform_point3(Vec3::from(p)).to_array())
+                    .collect();
+                let skin_name = ctx.object_name_str(ctx.resolve_mesh_object(skin_mesh_id)?.0);
+                let snapshot = ctx.engine.snapshot();
+                let (sv, st) = sample_engine_mesh(ctx, &snapshot, &skin_name)?;
+                let skin = hair::SkinMesh::new(sv, st).map_err(|e| invalid(&e.to_string()))?;
+                let groom = hair::Groom::new(offsets, world_pts, radii)
+                    .map_err(|e| invalid(&e.to_string()))?;
+                let child = eval(&groom, &skin)?;
+                let geom = crate::objects::StrandGeometry::new(
+                    &child.points,
+                    &child.radii,
+                    &child.offsets,
+                    Some(&child.surface_uv),
+                )?;
+                let cid = engine::curve_ops::add(ctx, &obj_name, material_id, &geom)?;
+                let layer_f: Vec<f32> = child.layer_ids.iter().map(|&v| v as f32).collect();
+                engine::curve_ops::set_attribute(ctx, cid, "fur_layer", true, 1, &layer_f)?;
+                engine::curve_ops::set_attribute(ctx, cid, "fur_random", true, 1, &child.random)?;
+                Ok(cid)
+            })?;
+            unsafe { out_ptr.write(new_id) };
+            return Ok(());
+        }
+
+        let child = {
+            let mut result = None;
+            edit_document(scene, &[guides_id, skin_mesh_id], |d, map| {
+                let lg = map.get(&guides_id).copied().unwrap_or(guides_id);
+                let ls = map.get(&skin_mesh_id).copied().unwrap_or(skin_mesh_id);
+                let frame = d.film.frame;
+                let s = d.film.geometry(&d.scene, frame)?;
+                let curves = d
+                    .film
+                    .objects
+                    .curves
+                    .get(&lg)
+                    .ok_or_else(|| invalid("fur_children needs a guide curves object"))?;
+                let gt = &s.meshes[lg as usize].transform;
+                let gp = pose(gt);
+                let gm = glam::Mat4::from_scale_rotation_translation(
+                    Vec3::from(gt.scale),
+                    gp.rotation,
+                    Vec3::from(gt.location),
+                );
+                let src = curves
+                    .frames
+                    .get((d.film.frame as usize).min(curves.frames.len().saturating_sub(1)))
+                    .unwrap_or(&curves.rest);
+                let world_pts: Vec<[f32; 3]> = src
+                    .iter()
+                    .map(|&p| gm.transform_point3(Vec3::from(p)).to_array())
+                    .collect();
+                let (tri, _) = model::world_in(&s, ls)?;
+                let skin = hair::SkinMesh::new(tri.positions, tri.indices)
+                    .map_err(|e| invalid(&e.to_string()))?;
+                let groom =
+                    hair::Groom::new(curves.offsets.clone(), world_pts, curves.radii.clone())
+                        .map_err(|e| invalid(&e.to_string()))?;
+                result = Some(eval(&groom, &skin)?);
+                Ok(())
+            })?;
+            result.unwrap()
+        };
+        let mut new_id = 0u32;
+        let status = unsafe {
+            crate::ba_scene_curves_uv(
+                scene,
+                name,
+                material_id,
+                child.points.as_ptr().cast::<f32>(),
+                child.radii.as_ptr(),
+                child.points.len(),
+                child.offsets.as_ptr(),
+                child.strand_count(),
+                child.surface_uv.as_ptr().cast::<f32>(),
+                &mut new_id,
+            )
+        };
+        if status != BaStatus::Ok {
+            return Err(invalid("failed to create fur child curves object"));
+        }
+        unsafe { out_ptr.write(new_id) };
+        Ok(())
+    })
+}

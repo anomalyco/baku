@@ -1,6 +1,6 @@
 //! Blender's PC2 mesh-cache format. Geometry Nodes samples the carrier into
 //! CURVES. All numeric data is explicitly little-endian and frame-major.
-use crate::{Error, MAX_GUIDES, POINTS};
+use crate::{Error, POINTS};
 use std::io::Write;
 
 pub struct PointCache<W> {
@@ -11,13 +11,20 @@ pub struct PointCache<W> {
 
 impl<W: Write> PointCache<W> {
     pub fn new(out: W, guides: usize, frames: u32) -> Result<Self, Error> {
-        if !(1..=MAX_GUIDES).contains(&guides) || frames == 0 || frames > i32::MAX as u32 {
+        let Some(count) = guides.checked_mul(POINTS) else {
+            return Err(Error::Invalid("invalid PC2 dimensions"));
+        };
+        if guides == 0 || frames == 0 || frames > i32::MAX as u32 {
             return Err(Error::Invalid("invalid PC2 dimensions"));
         }
-        Self::new_points(out, guides * POINTS, frames)
+        Self::new_points(out, count, frames)
     }
     pub fn new_points(mut out: W, count: usize, frames: u32) -> Result<Self, Error> {
-        if !(1..=MAX_GUIDES * 128 * 3).contains(&count) || frames == 0 || frames > i32::MAX as u32 {
+        if count == 0
+            || u32::try_from(count).is_err()
+            || frames == 0
+            || frames > i32::MAX as u32
+        {
             return Err(Error::Invalid("invalid PC2 shape"));
         }
         out.write_all(b"POINTCACHE2\0")?;
@@ -78,8 +85,11 @@ impl CacheKey {
             || points == 0
             || frames == 0
             || frames > i32::MAX as u32
-            || points as usize > MAX_GUIDES * 128 * 3
-            || 32 + u64::from(points) * 12 * u64::from(frames) != file.len() as u64
+            || u64::from(points)
+                .checked_mul(12)
+                .and_then(|v| v.checked_mul(u64::from(frames)))
+                .and_then(|v| v.checked_add(32))
+                != Some(file.len() as u64)
             || file[32..]
                 .as_chunks::<4>()
                 .0

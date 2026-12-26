@@ -1,10 +1,11 @@
 //! Secondary motion: parts that carry a `SIM1` record are simulated over a
 //! frame range and kept as displacements on disk.
 //!
-//! Cloth and strands share the XPBD cloth solver. A strand guide is a narrow
-//! ribbon, which gives it bending, deforming roots and contact with moving
-//! meshes. The rods of `ba-hair-gpu` hang from one rigid pose, so they cannot
-//! follow a surface that deforms.
+//! Cloth and `SIM1` strands share the XPBD cloth solver here (a strand guide
+//! is a narrow ribbon, preserving `SOLVER_VERSION = 3` cache compatibility).
+//! For standalone variable-length XPBD-Cosserat hair & fur with deforming-mesh
+//! root binding, one-shot settling and child-strand interpolation, see
+//! `ba-hair-gpu` (`GroomSolver`) and `ba_scene_hair_groom` / `ba_scene_hair_settle`.
 
 use super::bake_cache::{self, CachedPart, Layout, PartKind, StrandMap, Writer, centroid};
 use super::*;

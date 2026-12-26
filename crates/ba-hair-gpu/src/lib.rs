@@ -4,21 +4,40 @@
 
 #![forbid(unsafe_code)]
 mod cache;
+mod collider;
 mod contact;
+mod cpu;
+mod gpu;
+mod groom;
+mod interp;
 mod mechanics;
 pub mod reference;
 mod solver;
 pub use cache::{CacheKey, PointCache};
+pub use collider::{
+    BVH_NONE, BvhNode, CapsuleCollider, Colliders, ContactHit, MeshCollider, SphereCollider,
+    TRI_DOUBLE_SIDED, apply_coulomb, closest_point_triangle, compute_vertex_normals, query_contact,
+};
 pub use contact::*;
+pub use cpu::{CpuGroomSolver, settle_cpu};
 use glam::{Quat, Vec3};
+pub use gpu::{GROOM_WGSL, GroomSolver, settle_gpu};
+pub use groom::{
+    CLUMP_BINS, ForceField, ForceFieldKind, Groom, GroomDiagnostics, GroomFrame, GroomSettings,
+    InteractionParams, RigidFrame, RootBinding, SettleParams, SettleReport, SkinMesh, StepInput,
+    SurfaceBinding, curl_noise_3d,
+};
+pub use interp::{
+    ChildBinding, ChildCurves, FurLayer, FurLayerKind, GpuChildEvaluator, INTERP_WGSL, SurfaceMaps,
+    interpolate_children_cpu, interpolate_children_gpu,
+};
 pub use mechanics::*;
 pub use solver::{Diagnostics, Frame, Solver};
 
-/// One invocation per edge and one workgroup per open strand.
+/// Default uniform segment count for the fixed-layout [`Guide`] helper.
+/// Use [`Groom`] with [`GroomSolver`] / [`CpuGroomSolver`] for arbitrary variable-length strands.
 pub const SEGMENTS: usize = 32;
 pub const POINTS: usize = SEGMENTS + 1;
-pub const MAX_GUIDES: usize = 8192;
-pub const MAX_COLLIDERS: usize = 8;
 pub const WGSL: &str = include_str!("../shaders/rods.wgsl");
 
 #[derive(Debug, thiserror::Error)]
@@ -68,11 +87,10 @@ impl Pose {
                 "non-finite/out-of-range pose or non-unit orientation",
             ));
         }
-        if self.spheres.len() > MAX_COLLIDERS
-            || self
-                .spheres
-                .iter()
-                .any(|&[x, y, z, r]| !bounded([x, y, z], 100.) || !(0.002..=3.).contains(&r))
+        if self
+            .spheres
+            .iter()
+            .any(|&[x, y, z, r]| !bounded([x, y, z], 100.) || !(0.002..=3.).contains(&r))
         {
             return Err(Error::Invalid("invalid sphere set"));
         }

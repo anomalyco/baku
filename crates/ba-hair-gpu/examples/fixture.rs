@@ -1,6 +1,6 @@
 //! Self-contained perturbations. Use a calibrated actor export for filming.
 use anyhow::{Result, ensure};
-use ba_hair_gpu::{MAX_GUIDES, POINTS, SEGMENTS};
+use ba_hair_gpu::{POINTS, SEGMENTS};
 use serde_json::json;
 use std::{
     f32::consts::{PI, TAU},
@@ -14,7 +14,7 @@ fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let case = args.next().unwrap_or("gust".into());
     let count = args.next().as_deref().unwrap_or("500").parse::<usize>()?;
-    ensure!((1..=MAX_GUIDES).contains(&count), "invalid guide count");
+    ensure!(count >= 1, "invalid guide count");
     ensure!(
         matches!(
             case.as_str(),

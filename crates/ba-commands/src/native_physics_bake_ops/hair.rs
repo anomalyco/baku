@@ -3,7 +3,7 @@
 //! A relative mesh-cache modifier lets both the document and a saved copy play the take.
 
 use super::{NativeContext, invalid, scene, state};
-use ba_hair_gpu::{Guide, MAX_GUIDES, POINTS, PointCache, Pose, SEGMENTS, Settings, Solver};
+use ba_hair_gpu::{Guide, POINTS, PointCache, Pose, SEGMENTS, Settings, Solver};
 use ba_protocol::{CommandError, ErrorCode};
 use glam::Mat4;
 use serde::Deserialize;
@@ -71,17 +71,18 @@ pub fn handle_solve(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value
     let object = scene::object(ctx.engine, name)?;
     let mesh = ctx.engine.mesh_geometry(object)?;
     let (blocks, tail) = mesh.positions.as_chunks::<POINTS>();
-    if blocks.is_empty()
-        || !tail.is_empty()
-        || blocks.len() > MAX_GUIDES
-        || !mesh.corner_verts.is_empty()
-    {
+    if blocks.is_empty() || !tail.is_empty() || !mesh.corner_verts.is_empty() {
         return Err(failed(format!(
-            "a carrier needs 1..{MAX_GUIDES} guides of {POINTS} points each and no faces"
+            "a carrier needs at least 1 guide of {POINTS} points each and no faces"
         )));
     }
-    if mesh.positions.len() * request.frames as usize > 40_000_000 {
-        return Err(failed("guide playback exceeds 40M point samples"));
+    if mesh
+        .positions
+        .len()
+        .checked_mul(request.frames as usize)
+        .is_none()
+    {
+        return Err(failed("guide playback sample count overflow"));
     }
     if !ctx.engine.modifiers(object)?.is_empty() || ctx.hooks.is_installed(name) {
         return Err(failed("use a carrier without modifiers or resident stacks"));

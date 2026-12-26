@@ -1703,6 +1703,87 @@ BaStatus ba_scene_garment_stats(BaScene scene, uint32_t index, BaGarmentStats *s
 /* silk_charmeuse, chiffon, cotton_poplin, knit_jersey, heavy_fleece, linen,
  * wool_suiting, heavy_denim, leather. */
 BaStatus ba_garment_material(const char *name, BaGarmentMaterial *out);
+/* Variable-length CSR XPBD-Cosserat hair & fur dynamics, one-shot settle, and
+ * multi-layer child strand interpolation (ba-hair-gpu). */
+typedef struct BaHairGroom {
+  uint32_t struct_size;
+  uint32_t frames;
+  float fps;
+  uint32_t substeps;
+  uint32_t iterations;
+  float gravity[3];
+  float wind[3];
+  float wind_turbulence;
+  float wind_frequency;
+  float wind_speed;
+  float bend_compliance;
+  float twist_compliance;
+  float root_stiffness;
+  float stiffness_taper;
+  float damping;
+  float angular_damping;
+  float air_density;
+  float normal_drag;
+  float tangent_drag;
+  float density;
+  float margin;
+  float static_friction;
+  float kinetic_friction;
+  float cell_size;
+  float repulsion;
+  float target_density;
+  float inter_friction;
+  float clump;
+  float cohesion;
+  uint32_t settle_steps;
+  float settle_tol;
+  uint32_t double_sided;
+} BaHairGroom;
+
+typedef struct BaHairSettleStats {
+  uint32_t steps;
+  uint32_t converged;
+  float max_disp;
+  float peak_strain;
+  float max_penetration;
+  float elapsed_ms;
+} BaHairSettleStats;
+
+/* kind: 0 = undercoat, 1 = guard, 2 = whisker (single-guide exact), 3 = hair. */
+typedef struct BaFurLayer {
+  uint32_t kind;
+  uint32_t count;
+  uint32_t segments;
+  uint32_t max_guides;
+  float length_scale;
+  float length_jitter;
+  float root_radius;
+  float tip_radius;
+  float taper_power;
+  float clump;
+  float clump_power;
+  float curl_amplitude;
+  float curl_frequency;
+  float kink_amplitude;
+  float kink_frequency;
+  float frizz;
+  uint64_t seed;
+} BaFurLayer;
+
+BaStatus ba_scene_hair_groom(BaScene scene, uint32_t id, const BaHairGroom *cfg,
+                             uint32_t skin_mesh_id, const float *spheres, size_t sphere_count,
+                             const float *capsules, size_t capsule_count,
+                             const uint32_t *collider_meshes, size_t mesh_count);
+BaStatus ba_scene_hair_settle(BaScene scene, uint32_t id, const BaHairGroom *cfg,
+                              uint32_t skin_mesh_id, const float *spheres, size_t sphere_count,
+                              const float *capsules, size_t capsule_count,
+                              const uint32_t *collider_meshes, size_t mesh_count,
+                              BaHairSettleStats *out_stats);
+BaStatus ba_scene_fur_children(BaScene scene, uint32_t guides_id, uint32_t skin_mesh_id,
+                               uint32_t material_id, const char *name,
+                               const BaFurLayer *layers, size_t layer_count,
+                               const float *density_weights, size_t density_count,
+                               const uint32_t *part_ids, size_t part_count, uint32_t *out_id);
 /* In-process warm-session host vtable for hot-loaded Blood scripts (ba run *.blood). */
 #define BA_HOST_ABI_VERSION 3u
 
@@ -2373,6 +2454,20 @@ typedef struct BaHostApi {
                                 const float *weights, size_t weight_count,
                                 const uint32_t *indices, size_t index_count,
                                 const char *names, const char *cache_dir, uint32_t *out);
+  BaStatus (*scene_hair_groom)(BaScene scene, uint32_t id, const BaHairGroom *cfg,
+                               uint32_t skin_mesh_id, const float *spheres, size_t sphere_count,
+                               const float *capsules, size_t capsule_count,
+                               const uint32_t *collider_meshes, size_t mesh_count);
+  BaStatus (*scene_hair_settle)(BaScene scene, uint32_t id, const BaHairGroom *cfg,
+                                uint32_t skin_mesh_id, const float *spheres, size_t sphere_count,
+                                const float *capsules, size_t capsule_count,
+                                const uint32_t *collider_meshes, size_t mesh_count,
+                                BaHairSettleStats *out_stats);
+  BaStatus (*scene_fur_children)(BaScene scene, uint32_t guides_id, uint32_t skin_mesh_id,
+                                 uint32_t material_id, const char *name,
+                                 const BaFurLayer *layers, size_t layer_count,
+                                 const float *density_weights, size_t density_count,
+                                 const uint32_t *part_ids, size_t part_count, uint32_t *out_id);
 } BaHostApi;
 
 /* Generic Native Extension API (ba-ext v2) & Armature Pose / Full-Body IK */
