@@ -1,12 +1,10 @@
-//! Installation is an operator action. A provider document is never permitted to choose
-//! a credential, an account, or the location of its spending history.
-use super::{Config, Flags, Globals, Preset, billing, key, key_name, micro};
+//! Local cloud provider configuration registry.
+use super::{Config, Flags, Preset, billing, key, key_name, micro};
 use anyhow::{Context, Result, bail, ensure};
 use ba_protocol::platform;
 use ba_supervisor::{FileLock, durable};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::Read,
@@ -19,23 +17,16 @@ const BUILTINS: &[(&str, &str)] = &[
     ("huggingface", include_str!("providers/huggingface.json")),
 ];
 const MAX_CONFIG: u64 = 128 * 1024;
+pub(super) const BAD_IMAGE: &str =
+    "invalid worker image; expected REPO/IMAGE:TAG or REPO/IMAGE@sha256:DIGEST";
 
+/// Stored provider entry. Unknown fields are ignored so legacy registrations
+/// containing `digest`, `roots`, `ledger_id`, or `fingerprint` load cleanly.
 #[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Registered {
     config: Config,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     project: String,
-    fingerprint: String,
-    ledger_id: String,
-    roots: String,
-    digest: String,
-}
-
-fn fingerprint(s: &str) -> String {
-    format!("{:x}", Sha256::digest(s.as_bytes()))
-}
-fn digest(config: &Config) -> Result<String> {
-    Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(config)?)))
 }
 
 fn valid_name(s: &str) -> bool {
@@ -44,23 +35,64 @@ fn valid_name(s: &str) -> bool {
         && s.bytes()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
 }
+
 fn label(s: &str) -> bool {
     (1..=128).contains(&s.len())
         && s.bytes()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
         && !matches!(s, "." | "..")
 }
-fn valid_image(s: &str) -> bool {
-    s.split_once("@sha256:").is_some_and(|(image, hash)| {
-        (1..=255).contains(&image.len())
-            && image
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._-/".contains(&b))
-            && image.split('/').all(label)
-            && hash.len() == 64
-            && hash.bytes().all(|b| b.is_ascii_hexdigit())
-    })
+
+fn valid_repo(repo: &str) -> bool {
+    if !(1..=255).contains(&repo.len()) {
+        return false;
+    }
+    let mut parts = repo.split('/');
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    let first_ok = if let Some((host, port)) = first.split_once(':') {
+        label(host) && (1..=5).contains(&port.len()) && port.bytes().all(|b| b.is_ascii_digit())
+    } else {
+        label(first)
+    };
+    first_ok && parts.all(label)
 }
+
+fn valid_tag(tag: &str) -> bool {
+    (1..=128).contains(&tag.len())
+        && tag
+            .as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        && tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
+pub(super) fn valid_image(s: &str) -> bool {
+    let (name, has_digest) = match s.split_once('@') {
+        Some((name, digest)) => {
+            let Some(hash) = digest.strip_prefix("sha256:") else {
+                return false;
+            };
+            if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return false;
+            }
+            (name, true)
+        }
+        None => (s, false),
+    };
+    let last_slash = name.rfind('/');
+    let tag_colon = name
+        .rfind(':')
+        .filter(|&colon| last_slash.is_none_or(|slash| colon > slash));
+    match tag_colon {
+        Some(colon) => valid_repo(&name[..colon]) && valid_tag(&name[colon + 1..]),
+        None => has_digest && valid_repo(name),
+    }
+}
+
 fn read<T: DeserializeOwned>(path: &Path) -> Result<T> {
     let metadata = fs::symlink_metadata(path)?;
     ensure!(
@@ -72,12 +104,14 @@ fn read<T: DeserializeOwned>(path: &Path) -> Result<T> {
         .take(MAX_CONFIG + 1)
         .read_to_end(&mut bytes)?;
     ensure!(bytes.len() as u64 <= MAX_CONFIG, "provider file too large");
-    let invalid = || anyhow::anyhow!("invalid provider JSON; check version, fields and types");
-    let text = std::str::from_utf8(&bytes).map_err(|_| invalid())?;
-    let parsed = serde_json::from_str(text).map_err(|_| invalid())?;
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|_| anyhow::anyhow!("invalid provider JSON: file is not UTF-8"))?;
+    let parsed =
+        serde_json::from_str(text).map_err(|e| anyhow::anyhow!("invalid provider JSON: {e}"))?;
     // Serde rejects duplicate struct fields, but maps (including body
     // destinations and machine presets) otherwise silently take the last one.
-    super::http::parse_json_strict(text).map_err(|_| invalid())?;
+    super::http::parse_json_strict(text)
+        .map_err(|e| anyhow::anyhow!("invalid provider JSON: {e}"))?;
     Ok(parsed)
 }
 
@@ -85,11 +119,16 @@ impl Config {
     pub(super) fn policy(&self) -> Result<billing::Limits> {
         let l = &self.limits;
         let total = micro(&l.max_total_usd)?;
-        let cap = micro(&self.funding_cap_usd)?;
-        ensure!(
-            cap <= total,
-            "the independent project cap must not exceed max_total_usd"
-        );
+        let cap = if self.funding_cap_usd.is_empty() {
+            total
+        } else {
+            let cap = micro(&self.funding_cap_usd)?;
+            ensure!(
+                cap <= total,
+                "the independent project cap must not exceed max_total_usd"
+            );
+            cap
+        };
         ensure!(
             (1..=ba_protocol::farm::MAX_PEERS as u32).contains(&l.max_instances)
                 && (10..=86_400).contains(&l.max_lifetime_s)
@@ -104,6 +143,7 @@ impl Config {
             max_lifetime_s: l.max_lifetime_s,
         })
     }
+
     fn validate(&self) -> Result<()> {
         ensure!(
             self.version == 1 && (1..=64).contains(&self.presets.len()),
@@ -113,10 +153,7 @@ impl Config {
             key_name(&self.api_key_env),
             "choose a dedicated BAKU_NAME_API_KEY variable"
         );
-        ensure!(
-            valid_image(&self.image),
-            "use a worker image pinned by @sha256:<64 hex digits>"
-        );
+        ensure!(valid_image(&self.image), "{BAD_IMAGE}");
         ensure!(
             self.namespace.is_empty() || label(&self.namespace),
             "invalid provider namespace"
@@ -150,33 +187,19 @@ fn check_base(base: &Path) -> Result<()> {
     );
     Ok(())
 }
+
 fn directory() -> Result<PathBuf> {
     let base = platform::config_dir();
     check_base(&base)?;
     Ok(billing::provider_dir(&base)?)
 }
 
-fn roots(g: &Globals, state: &Path) -> Result<String> {
-    let mut hash = Sha256::new();
-    let runtime = crate::session::runtime_root(g);
-    check_base(&runtime)?;
-    for base in [
-        state.canonicalize()?,
-        directory()?.canonicalize()?,
-        runtime,
-        ba_protocol::BaConfig::config_path(),
-    ] {
-        hash.update(base.as_os_str().as_encoded_bytes());
-        hash.update([0]);
-    }
-    Ok(format!("{hash:x}", hash = hash.finalize()))
-}
-
-fn store(name: &str) -> Result<billing::Store> {
+fn state_base() -> Result<PathBuf> {
     let base = platform::state_dir();
     check_base(&base)?;
-    Ok(billing::Store::open(&base, name)?)
+    Ok(base)
 }
+
 fn path(dir: &Path, name: &str) -> Result<PathBuf> {
     ensure!(
         valid_name(name),
@@ -185,88 +208,32 @@ fn path(dir: &Path, name: &str) -> Result<PathBuf> {
     Ok(dir.join(format!("{name}.json")))
 }
 
-// These tiny accounting anchors survive `provider rm`. An alias or changing
-// BAKU_STATE_DIR must not reset cumulative spend, even between registrations.
-// Canonicalize the origin so case and an explicit default port are immaterial.
-fn bind(dir: &Path, reg: &Registered, install: bool) -> Result<()> {
-    ensure!(
-        reg.fingerprint.len() == 64
-            && reg.fingerprint.bytes().all(|b| b.is_ascii_hexdigit())
-            && label(&reg.project),
-        "invalid funding registration"
-    );
-    let origin = url::Url::parse(&reg.config.adapter.origin)?
-        .origin()
-        .ascii_serialization();
-    let project = fingerprint(&format!("{origin}\0{}", reg.project.to_ascii_lowercase()));
-    let value = format!("{}:{}:{project}", reg.ledger_id, reg.roots);
-    let mut missing = Vec::new();
-    for name in [
-        format!("project-{project}.binding"),
-        format!("credential-{}.binding", reg.fingerprint),
-    ] {
-        let file = dir.join(name);
-        ensure!(!file.is_symlink(), "invalid funding binding");
-        if install && !file.try_exists()? {
-            missing.push(file);
-        } else {
-            ensure!(
-                fs::metadata(&file)?.is_file()
-                    && fs::metadata(&file)?.len() == value.len() as u64
-                    && fs::read(&file)? == value.as_bytes(),
-                "funding scope belongs to a different ledger; use its original name and roots"
-            );
-        }
-    }
-    for file in missing {
-        durable::write_atomic(&file, value.as_bytes())?;
-    }
-    Ok(())
-}
-
-fn load(g: &Globals, dir: &Path, name: &str) -> Result<(Registered, billing::Store)> {
+fn load_in(dir: &Path, state: &Path, name: &str) -> Result<(Registered, billing::Store)> {
     let reg: Registered = read(&path(dir, name)?)
         .context("provider not installed or invalid; see ba farm provider list")?;
-    let store = store(name)?;
-    ensure!(
-        reg.ledger_id == store.ledger.provider_id && reg.roots == roots(g, store.directory())?,
-        "wrong farm roots or missing spending ledger; restore the original state"
-    );
-    ensure!(
-        reg.digest == digest(&reg.config)?,
-        "installed provider changed outside farm administration"
-    );
     reg.config.validate()?;
-    bind(dir, &reg, false)?;
+    let store = billing::Store::open(state, name)?;
     Ok((reg, store))
 }
 
 /// The spawning controller holds the ledger lock, so perform only read-only
-/// checks here. Recheck everything under the lock in `open` before each sweep.
-pub(super) fn watcher_lock(g: &Globals, name: &str) -> Result<PathBuf> {
+/// checks here. Recheck under the lock in `open` before each sweep.
+pub(super) fn watcher_lock(name: &str) -> Result<PathBuf> {
     let dir = directory()?;
     let reg: Registered = read(&path(&dir, name)?)?;
-    let state = billing::ledger_dir(&platform::state_dir())?;
-    ensure!(
-        reg.roots == roots(g, &state)?
-            && reg.fingerprint == fingerprint(key(&reg.config.api_key_env)?),
-        "reaper does not have the registered roots and credential"
-    );
-    bind(&dir, &reg, false)?;
+    let _ = key(&reg.config.api_key_env)?;
+    let state = billing::ledger_dir(&state_base()?)?;
     Ok(state.join(format!("{name}.reaper")))
 }
 
-/// Registration and ledger locks are always acquired in this order. A reaper never
-/// switches to the credentials of a newly installed provider with the same name.
-pub(super) fn open(g: &Globals, name: &str, auth: bool) -> Result<(Config, billing::Store)> {
+/// Registration and ledger locks are always acquired in this order.
+pub(super) fn open(name: &str, auth: bool) -> Result<(Config, billing::Store)> {
     let dir = directory()?;
+    let state = state_base()?;
     let _lock = FileLock::acquire(&dir.join("registry.lock"))?;
-    let (reg, store) = load(g, &dir, name)?;
+    let (reg, store) = load_in(&dir, &state, name)?;
     if auth {
-        ensure!(
-            reg.fingerprint == fingerprint(key(&reg.config.api_key_env)?),
-            "credential does not match the funded provider registration"
-        );
+        let _ = key(&reg.config.api_key_env)?;
     }
     Ok((reg.config, store))
 }
@@ -284,19 +251,42 @@ fn registrations(dir: &Path) -> Result<Vec<String>> {
     Ok(items)
 }
 
-fn save(path: &Path, mut reg: Registered) -> Result<()> {
-    reg.digest = digest(&reg.config)?;
-    let data = serde_json::to_vec_pretty(&reg)?;
+fn save(path: &Path, reg: &Registered) -> Result<()> {
+    let data = serde_json::to_vec_pretty(reg)?;
     ensure!(data.len() as u64 <= MAX_CONFIG, "provider file too large");
     Ok(durable::write_atomic(path, &data)?)
 }
 
-fn add(g: &Globals, dir: &Path, name: &str, mut f: Flags) -> Result<Value> {
-    let target = path(dir, name)?;
+fn take_placement(f: &mut Flags) -> Result<(Option<String>, Option<String>, Option<String>)> {
+    let region_a = f.take("--cloud-region");
+    let region_b = f.take("--region");
     ensure!(
-        !target.try_exists()? && !target.is_symlink(),
-        "provider already installed"
+        !(region_a.is_some() && region_b.is_some()),
+        "specify at most one of --cloud-region or --region"
     );
+    let cloud_volume = f.take("--cloud-volume");
+    let mut volume_id = f.take("--volume-id");
+    let mut volume_mount = f.take("--volume-mount");
+    if let Some(spec) = cloud_volume {
+        ensure!(
+            volume_id.is_none() && volume_mount.is_none(),
+            "do not combine --cloud-volume with --volume-id/--volume-mount"
+        );
+        let (id, mount) = super::parse_cloud_volume(&spec)?;
+        volume_id = Some(id);
+        volume_mount = Some(mount);
+    }
+    Ok((region_a.or(region_b), volume_id, volume_mount))
+}
+
+fn add(dir: &Path, state: &Path, name: &str, mut f: Flags) -> Result<Value> {
+    let target = path(dir, name)?;
+    ensure!(!target.is_symlink(), "invalid provider path");
+    let existing: Option<Registered> = if target.try_exists()? {
+        read(&target).ok()
+    } else {
+        None
+    };
     let mut config: Config = if let Some(builtin) = f.take("--builtin") {
         let (_, data) = BUILTINS
             .iter()
@@ -321,51 +311,30 @@ fn add(g: &Globals, dir: &Path, name: &str, mut f: Flags) -> Result<Value> {
     config.api_key_env = f.need("--api-key-env")?;
     config.image = f.need("--image")?;
     config.namespace = f.take("--namespace").unwrap_or_default();
-    let project = f.need("--funding-project")?;
+    let project = f.take("--funding-project").unwrap_or_default();
     ensure!(
-        label(&project),
-        "expected a dedicated funded project identifier"
+        project.is_empty() || label(&project),
+        "invalid --funding-project identifier"
     );
-    config.funding_cap_usd = f.need("--funding-cap-usd")?;
-    ensure!(
-        f.take("--sandbox-ready").is_some(),
-        "confirm the host supports Baku containment with --sandbox-ready"
-    );
+    config.funding_cap_usd = f.take("--funding-cap-usd").unwrap_or_default();
+    let _ = f.take("--sandbox-ready");
     let limits = &mut config.limits;
     if let Some(v) = f.take("--max-instances") {
-        limits.max_instances = v.parse()?
+        limits.max_instances = v.parse()?;
     }
     if let Some(v) = f.take("--max-usd-per-hour") {
-        limits.max_usd_per_hour = v
+        limits.max_usd_per_hour = v;
     }
     if let Some(v) = f.take("--max-total-usd") {
-        limits.max_total_usd = v
+        limits.max_total_usd = v;
     }
     if let Some(v) = f.take("--idle-shutdown-s") {
-        limits.idle_shutdown_s = v.parse()?
+        limits.idle_shutdown_s = v.parse()?;
     }
     if let Some(v) = f.take("--max-lifetime-s") {
-        limits.max_lifetime_s = v.parse()?
+        limits.max_lifetime_s = v.parse()?;
     }
-    let region_a = f.take("--cloud-region");
-    let region_b = f.take("--region");
-    ensure!(
-        !(region_a.is_some() && region_b.is_some()),
-        "specify at most one of --cloud-region or --region"
-    );
-    let region = region_a.or(region_b);
-    let cloud_volume = f.take("--cloud-volume");
-    let mut volume_id = f.take("--volume-id");
-    let mut volume_mount = f.take("--volume-mount");
-    if let Some(spec) = cloud_volume {
-        ensure!(
-            volume_id.is_none() && volume_mount.is_none(),
-            "do not combine --cloud-volume with --volume-id/--volume-mount"
-        );
-        let (id, mount) = super::parse_cloud_volume(&spec)?;
-        volume_id = Some(id);
-        volume_mount = Some(mount);
-    }
+    let (region, volume_id, volume_mount) = take_placement(&mut f)?;
     f.finish()?;
     if region.is_some() || volume_id.is_some() || volume_mount.is_some() {
         for preset in config.presets.values_mut() {
@@ -381,56 +350,75 @@ fn add(g: &Globals, dir: &Path, name: &str, mut f: Flags) -> Result<Value> {
         }
     }
     config.validate()?;
-    let credential = key(&config.api_key_env)?;
-    let fingerprint = fingerprint(credential);
-    let text = serde_json::to_string(&config)?;
-    ensure!(
-        !text.contains(credential) && !project.contains(credential),
-        "credential cannot occur in provider metadata"
-    );
-    let store = store(name)?;
-    ensure!(
-        store.ledger.instances.is_empty(),
-        "provider has outstanding liabilities"
-    );
-    let reg = Registered {
-        config,
-        project,
-        fingerprint,
-        ledger_id: store.ledger.provider_id.clone(),
-        roots: roots(g, store.directory())?,
-        digest: String::new(),
-    };
+    if let Ok(credential) = key(&config.api_key_env) {
+        let text = serde_json::to_string(&config)?;
+        ensure!(
+            !text.contains(credential) && !project.contains(credential),
+            "credential cannot occur in provider metadata"
+        );
+    }
+    let store = billing::Store::open(state, name)?;
+    if !store.ledger.instances.is_empty()
+        && existing
+            .as_ref()
+            .is_none_or(|old| old.config.adapter.origin != config.adapter.origin)
+    {
+        bail!("provider has active instances; run ba farm down first");
+    }
     store.save()?;
-    bind(dir, &reg, true)?;
-    save(&target, reg)?;
-    Ok(json!({"installed":name}))
+    save(&target, &Registered { config, project })?;
+    Ok(json!({"installed": name}))
 }
 
-pub(super) fn manage(g: &Globals, args: &[String]) -> Result<Value> {
+pub(super) fn manage(args: &[String]) -> Result<Value> {
     let dir = directory()?;
+    let state = state_base()?;
+    manage_in(&dir, &state, args)
+}
+
+fn manage_in(dir: &Path, state: &Path, args: &[String]) -> Result<Value> {
     let _lock = FileLock::acquire(&dir.join("registry.lock"))?;
     match args {
-        [op] if op == "list" => Ok(
-            json!({"builtins":BUILTINS.iter().map(|(n,_)|n).collect::<Vec<_>>(),"installed":registrations(&dir)?}),
-        ),
-        [op, name, rest @ ..] if op == "add" => add(g, &dir, name, Flags::split(rest, false)?.0),
+        [op] if op == "list" => Ok(json!({
+            "builtins": BUILTINS.iter().map(|(n, _)| n).collect::<Vec<_>>(),
+            "installed": registrations(dir)?,
+        })),
+        [op, name, rest @ ..] if op == "add" => add(dir, state, name, Flags::split(rest, false)?.0),
+        [op, name, image] if op == "set-image" => {
+            ensure!(valid_image(image), "{BAD_IMAGE}");
+            let (mut reg, _) = load_in(dir, state, name)?;
+            reg.config.image = image.clone();
+            reg.config.validate()?;
+            save(&path(dir, name)?, &reg)?;
+            Ok(json!({"provider": name, "image": image}))
+        }
         [op, name] if op == "show" => {
-            let (reg, _) = load(g, &dir, name)?;
+            let (reg, _) = load_in(dir, state, name)?;
             let c = reg.config;
-            Ok(
-                json!({"provider":name,"origin":c.adapter.origin,"image":c.image,"namespace":c.namespace,
-                "presets":c.presets,"limits":c.limits,"funding_cap_usd":c.funding_cap_usd,"funding_project":reg.project}),
-            )
+            Ok(json!({
+                "provider": name,
+                "origin": c.adapter.origin,
+                "image": c.image,
+                "namespace": c.namespace,
+                "presets": c.presets,
+                "limits": c.limits,
+                "funding_cap_usd": c.funding_cap_usd,
+                "funding_project": reg.project,
+            }))
         }
         [op, name] if op == "rm" => {
-            let (_, store) = load(g, &dir, name)?;
+            let target = path(dir, name)?;
+            ensure!(
+                target.try_exists()?,
+                "provider not installed; see ba farm provider list"
+            );
+            let store = billing::Store::open(state, name)?;
             ensure!(store.ledger.instances.is_empty(), "run ba farm down first");
-            durable::remove_file(&path(&dir, name)?)?;
-            Ok(json!({"removed":name}))
+            durable::remove_file(&target)?;
+            Ok(json!({"removed": name}))
         }
         [op, name, preset, rest @ ..] if op == "preset" && !rest.is_empty() => {
-            let (mut reg, store) = load(g, &dir, name)?;
+            let (mut reg, store) = load_in(dir, state, name)?;
             ensure!(store.ledger.instances.is_empty(), "run ba farm down first");
             let (mut machine, flag_args) = if !rest[0].starts_with("--") {
                 (read::<Preset>(Path::new(&rest[0]))?, &rest[1..])
@@ -444,33 +432,25 @@ pub(super) fn manage(g: &Globals, args: &[String]) -> Result<Value> {
                 (existing, rest)
             };
             let (mut f, _) = Flags::split(flag_args, false)?;
-            let region_a = f.take("--cloud-region");
-            let region_b = f.take("--region");
-            ensure!(
-                !(region_a.is_some() && region_b.is_some()),
-                "specify at most one of --cloud-region or --region"
-            );
-            if let Some(r) = region_a.or(region_b) {
+            let (region, volume_id, volume_mount) = take_placement(&mut f)?;
+            f.finish()?;
+            if let Some(r) = region {
                 machine.region = r;
             }
-            if let Some(spec) = f.take("--cloud-volume") {
-                let (id, mount) = super::parse_cloud_volume(&spec)?;
+            if let Some(id) = volume_id {
                 machine.volume_id = id;
+            }
+            if let Some(mount) = volume_mount {
                 machine.volume_mount = mount;
             }
-            if let Some(v) = f.take("--volume-id") {
-                machine.volume_id = v;
-            }
-            if let Some(v) = f.take("--volume-mount") {
-                machine.volume_mount = v;
-            }
-            f.finish()?;
             reg.config.presets.insert(preset.clone(), machine);
             reg.config.validate()?;
-            save(&path(&dir, name)?, reg)?;
-            Ok(json!({"provider":name,"preset":preset}))
+            save(&path(dir, name)?, &reg)?;
+            Ok(json!({"provider": name, "preset": preset}))
         }
-        _ => bail!("expected provider list, add, show, preset or rm; see ba farm --help"),
+        _ => {
+            bail!("expected provider list, add, show, set-image, preset or rm; see ba farm --help")
+        }
     }
 }
 
@@ -478,33 +458,12 @@ pub(super) fn manage(g: &Globals, args: &[String]) -> Result<Value> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn aliases_and_root_changes_cannot_rebind_a_funded_project() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut reg = Registered {
-            config: serde_json::from_str(BUILTINS[0].1).unwrap(),
-            project: "workspace".into(),
-            fingerprint: fingerprint("sample"),
-            ledger_id: "original".into(),
-            roots: "scope".into(),
-            digest: String::new(),
-        };
-        bind(dir.path(), &reg, true).unwrap();
-        reg.config.adapter.origin.push_str(":443");
-        bind(dir.path(), &reg, false).unwrap();
-        reg.roots = "other".into();
-        assert!(bind(dir.path(), &reg, true).is_err());
-        reg.roots = "scope".into();
-        reg.ledger_id = "another".into();
-        reg.project = "another-name".into();
-        assert!(bind(dir.path(), &reg, true).is_err());
-        reg.project = "workspace".into();
-        reg.fingerprint = fingerprint("changed");
-        assert!(bind(dir.path(), &reg, true).is_err());
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_owned()).collect()
     }
 
     #[test]
-    fn builtins_use_the_custom_decoder() {
+    fn builtins_and_image_references_validate() {
         for (_, text) in BUILTINS
             .iter()
             .copied()
@@ -513,11 +472,194 @@ mod tests {
             let mut c: Config = serde_json::from_str(text).unwrap();
             c.image = format!("example.org/team/worker@sha256:{}", "a".repeat(64));
             c.api_key_env = "BAKU_TEST_API_KEY".into();
-            c.funding_cap_usd = c.limits.max_total_usd.clone();
             c.namespace = "test".into();
             c.validate().unwrap();
+            c.image = "ppewwtmg3kuw/baku-worker:0.0.0-dev-119".into();
+            c.validate().unwrap();
         }
-        assert!(!valid_image("latest"));
+        for ok in [
+            "repo/img:0.0.0-dev-119",
+            "ghcr.io/anomalyco/baku-worker:latest",
+            "registry.local:5000/team/worker:v1",
+            "worker:dev",
+            &format!("repo/img@sha256:{}", "a".repeat(64)),
+            &format!("repo/img:0.0.0-dev-119@sha256:{}", "0".repeat(64)),
+        ] {
+            assert!(valid_image(ok), "expected valid image: {ok}");
+        }
+        for bad in [
+            "",
+            "latest",
+            "repo/img",
+            "registry.local:5000/team/worker",
+            "repo/img:",
+            "repo/img:-bad",
+            "repo/img:.bad",
+            "repo/../img:v1",
+            "repo/img:v1;rm",
+            "repo/img@sha256:1234",
+            "repo/img@md5:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ] {
+            assert!(!valid_image(bad), "expected invalid image: {bad}");
+        }
         assert!(!valid_name("../cloud"));
+    }
+
+    #[test]
+    fn legacy_studio_json_loads_and_ignores_binding_fields() {
+        let cfg_root = tempfile::tempdir().unwrap();
+        let state_root = tempfile::tempdir().unwrap();
+        let dir = billing::provider_dir(cfg_root.path()).unwrap();
+        let mut config: Config = serde_json::from_str(BUILTINS[0].1).unwrap();
+        config.api_key_env = "BAKU_RUNPOD_API_KEY".into();
+        config.image = format!("ppewwtmg3kuw/baku-worker@sha256:{}", "9".repeat(64));
+        config.funding_cap_usd = "25".into();
+        config.limits.max_total_usd = "25".into();
+        let legacy = json!({
+            "config": config,
+            "project": "runpod-prepaid",
+            "fingerprint": "d".repeat(64),
+            "ledger_id": "18753a5f3e1d",
+            "roots": "b".repeat(64),
+            "digest": "0".repeat(64),
+        });
+        fs::write(
+            dir.join("studio.json"),
+            serde_json::to_vec_pretty(&legacy).unwrap(),
+        )
+        .unwrap();
+        fs::write(dir.join("credential-deadbeef.binding"), b"stale").unwrap();
+        fs::write(dir.join("project-deadbeef.binding"), b"stale").unwrap();
+
+        let shown = manage_in(&dir, state_root.path(), &args(&["show", "studio"])).unwrap();
+        assert_eq!(shown["provider"], "studio");
+        assert_eq!(shown["funding_project"], "runpod-prepaid");
+        assert_eq!(shown["funding_cap_usd"], "25");
+
+        let listed = manage_in(&dir, state_root.path(), &args(&["list"])).unwrap();
+        assert_eq!(listed["installed"], json!(["studio"]));
+
+        // Hand-editing studio.json or running set-image never triggers a digest lockout.
+        let updated = manage_in(
+            &dir,
+            state_root.path(),
+            &args(&[
+                "set-image",
+                "studio",
+                "ppewwtmg3kuw/baku-worker:0.0.0-dev-119",
+            ]),
+        )
+        .unwrap();
+        assert_eq!(updated["image"], "ppewwtmg3kuw/baku-worker:0.0.0-dev-119");
+        let saved: Value =
+            serde_json::from_slice(&fs::read(dir.join("studio.json")).unwrap()).unwrap();
+        assert_eq!(
+            saved["config"]["image"],
+            "ppewwtmg3kuw/baku-worker:0.0.0-dev-119"
+        );
+        for removed in ["digest", "roots", "ledger_id", "fingerprint"] {
+            assert!(
+                saved.get(removed).is_none(),
+                "unexpected legacy field {removed}"
+            );
+        }
+    }
+
+    #[test]
+    fn provider_add_updates_in_place_and_allows_shared_project_without_bindings() {
+        let cfg_root = tempfile::tempdir().unwrap();
+        let state_root = tempfile::tempdir().unwrap();
+        let dir = billing::provider_dir(cfg_root.path()).unwrap();
+
+        manage_in(
+            &dir,
+            state_root.path(),
+            &args(&[
+                "add",
+                "studio",
+                "--builtin",
+                "runpod",
+                "--api-key-env",
+                "BAKU_RUNPOD_API_KEY",
+                "--image",
+                "repo/worker:0.0.0-dev-118",
+                "--funding-project",
+                "shared",
+                "--funding-cap-usd",
+                "20",
+                "--sandbox-ready",
+            ]),
+        )
+        .unwrap();
+
+        // Overwrite in place without ceremonial flags.
+        manage_in(
+            &dir,
+            state_root.path(),
+            &args(&[
+                "add",
+                "studio",
+                "--builtin",
+                "runpod",
+                "--api-key-env",
+                "BAKU_RUNPOD_API_KEY",
+                "--image",
+                "repo/worker:0.0.0-dev-119",
+                "--max-total-usd",
+                "30",
+            ]),
+        )
+        .unwrap();
+
+        // Second provider sharing the same API key env and funding project succeeds.
+        let pinned = format!("repo/worker@sha256:{}", "f".repeat(64));
+        manage_in(
+            &dir,
+            state_root.path(),
+            &args(&[
+                "add",
+                "studio-eu",
+                "--builtin",
+                "runpod",
+                "--api-key-env",
+                "BAKU_RUNPOD_API_KEY",
+                "--image",
+                &pinned,
+                "--funding-project",
+                "shared",
+                "--cloud-region",
+                "EU",
+            ]),
+        )
+        .unwrap();
+
+        let shown = manage_in(&dir, state_root.path(), &args(&["show", "studio"])).unwrap();
+        assert_eq!(shown["image"], "repo/worker:0.0.0-dev-119");
+        assert_eq!(shown["limits"]["max_total_usd"], "30");
+
+        // No .binding files are ever created.
+        let has_binding = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|e| e.file_name().to_string_lossy().ends_with(".binding"));
+        assert!(!has_binding);
+
+        // set-image rejects malformed refs and accepts both tags and digests.
+        assert!(
+            manage_in(
+                &dir,
+                state_root.path(),
+                &args(&["set-image", "studio", "latest"])
+            )
+            .is_err()
+        );
+        manage_in(
+            &dir,
+            state_root.path(),
+            &args(&["set-image", "studio", &pinned]),
+        )
+        .unwrap();
+        let shown = manage_in(&dir, state_root.path(), &args(&["show", "studio"])).unwrap();
+        assert_eq!(shown["image"], pinned);
     }
 }

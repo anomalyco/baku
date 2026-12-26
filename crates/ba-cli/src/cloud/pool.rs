@@ -335,21 +335,21 @@ fn effective_preset(c: &Config, s: &Selection) -> Result<super::Preset> {
     Ok(preset)
 }
 
-pub(super) fn preset_is_gpu(g: &Globals, s: &Selection) -> Result<bool> {
-    let (c, _store) = registry::open(g, &s.provider, false)?;
+pub(super) fn preset_is_gpu(s: &Selection) -> Result<bool> {
+    let (c, _store) = registry::open(&s.provider, false)?;
     let preset = effective_preset(&c, s)?;
     Ok(preset.vram_gb > 0)
 }
 
 pub(super) fn new_instance_plan(g: &Globals, s: &Selection) -> Result<(u32, bool)> {
-    let (c, store) = registry::open(g, &s.provider, false)?;
+    let (c, store) = registry::open(&s.provider, false)?;
     let preset = effective_preset(&c, s)?;
     let (_plan, count) = preflight(s, &g.session_name(), &c, &store)?;
     Ok((count, !preset.volume_id.is_empty()))
 }
 
 pub(super) fn estimate(g: &Globals, s: &Selection) -> Result<Value> {
-    let (c, store) = registry::open(g, &s.provider, false)?;
+    let (c, store) = registry::open(&s.provider, false)?;
     let preset = effective_preset(&c, s)?;
     let (plan, count) = preflight(s, &g.session_name(), &c, &store)?;
     let mut out = json!({
@@ -367,6 +367,9 @@ pub(super) fn estimate(g: &Globals, s: &Selection) -> Result<Value> {
     if !preset.volume_id.is_empty() {
         out["volume_id"] = json!(preset.volume_id);
         out["volume_mount"] = json!(preset.volume_mount);
+    }
+    if let Some(image) = &s.image {
+        out["image"] = json!(image);
     }
     Ok(out)
 }
@@ -566,7 +569,7 @@ fn reconcile(g: &Globals, store: &mut Store, c: &Config, all: bool, live: bool) 
 }
 
 pub(super) fn control(g: &Globals, name: &str, verb: &str) -> Result<Value> {
-    let (c, mut store) = registry::open(g, name, verb != "status")?;
+    let (c, mut store) = registry::open(name, verb != "status")?;
     if verb != "status" && !store.ledger.instances.is_empty() {
         // A failed restart must not prevent the operator from returning machines.
         let watcher = start_watcher(g, name, &c);
@@ -648,7 +651,7 @@ fn start_watcher(g: &Globals, name: &str, c: &Config) -> Result<()> {
 }
 
 pub(super) fn watch(g: &Globals, name: &str) -> Result<()> {
-    let ownership = lock_file(&registry::watcher_lock(g, name)?)?;
+    let ownership = lock_file(&registry::watcher_lock(name)?)?;
     std::io::stdout().write_all(&[1])?;
     std::io::stdout().flush()?;
     let Some(ownership) = ownership else {
@@ -657,7 +660,7 @@ pub(super) fn watch(g: &Globals, name: &str) -> Result<()> {
     let mut next = Instant::now();
     loop {
         {
-            let (c, mut store) = registry::open(g, name, true)?;
+            let (c, mut store) = registry::open(name, true)?;
             let live = Instant::now() >= next;
             if live {
                 next = Instant::now() + Duration::from_secs(30);
@@ -689,7 +692,7 @@ impl Lease<'_> {
             "reused":self.ids.len()-self.created.len(),"invites":self.ids})
     }
     fn finish(&self) -> Result<()> {
-        let (c, mut store) = registry::open(self.globals, &self.selection.provider, true)?;
+        let (c, mut store) = registry::open(&self.selection.provider, true)?;
         let now = now_secs();
         let mut tags = Vec::new();
         for row in &mut store.ledger.instances {
@@ -740,7 +743,7 @@ pub(super) fn acquire<'a>(g: &'a Globals, s: &'a Selection, render: bool) -> Res
     let session = g.session_name();
     {
         // Declared after the lease so rollback always runs after this lock is released.
-        let (c, mut store) = registry::open(g, &s.provider, true)?;
+        let (c, mut store) = registry::open(&s.provider, true)?;
         if let Err(error) = preflight(s, &session, &c, &store) {
             // A different session's revoked or expired row can fill the
             // last slot. Settle it before retrying admission. Never subtract
@@ -861,7 +864,7 @@ pub(super) fn acquire<'a>(g: &'a Globals, s: &'a Selection, render: bool) -> Res
                         namespace: &c.namespace,
                         preset,
                         data_centers: dcs.to_vec(),
-                        image: &c.image,
+                        image: s.image.as_deref().unwrap_or(&c.image),
                         tag: &tag,
                         token: &ticket.token,
                         expires_at,

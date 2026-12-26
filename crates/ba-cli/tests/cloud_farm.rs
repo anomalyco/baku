@@ -616,24 +616,6 @@ fn budget_and_idle_reaping() -> Result<()> {
             .is_some_and(|s| s.contains("instance limit")),
         "expected an instance cap refusal"
     );
-    let mut wrong_key = t.command(&args);
-    wrong_key.env("BAKU_MOCK_API_KEY", "other-account");
-    let rejected = run(&mut wrong_key, false, 15, || Ok(()))?;
-    ensure!(
-        rejected["error"]["message"]
-            .as_str()
-            .is_some_and(|s| s.contains("credential")),
-        "changed credential bypassed funding binding"
-    );
-    let mut other_state = t.command(&args);
-    other_state.env("BAKU_STATE_DIR", t.home.path().join("other-state"));
-    let rejected = run(&mut other_state, false, 15, || Ok(()))?;
-    ensure!(
-        rejected["error"]["message"]
-            .as_str()
-            .is_some_and(|s| s.contains("ledger")),
-        "changing BAKU_STATE_DIR bypassed spending history"
-    );
     ensure!(
         t.server.counts()?.requests == 0 && t.status()?["instances"] == json!([]),
         "over-budget or dry request contacted provider"

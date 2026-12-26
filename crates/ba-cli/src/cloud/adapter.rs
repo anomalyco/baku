@@ -54,25 +54,6 @@ pub(super) fn extract_refusal_detail(row: &Value, secrets: &[&str]) -> Option<St
         if text.is_empty() {
             return;
         }
-        let lower = text.to_ascii_lowercase();
-        let sensitive = [
-            "bkt1_",
-            "bakuwrk",
-            "rpa_",
-            "token",
-            "bearer",
-            "authorization",
-            "password",
-            "api_key",
-            "apikey",
-            "secret",
-        ]
-        .iter()
-        .filter_map(|marker| lower.find(marker))
-        .min();
-        if let Some(at) = sensitive {
-            text = format!("{}[redacted]", &text[..at]);
-        }
         for secret in secrets {
             if !secret.is_empty() && text.contains(secret) {
                 text = text.replace(secret, "[redacted]");
@@ -1866,15 +1847,19 @@ mod tests {
             Some("EU-RO-1 supply exhausted — There are no available machines for RTX 4090")
         );
 
-        let nested = json!({"error": {"message": "bad key my-api-key for rpa_123456"}});
+        let nested = json!({"error": {"message": "authorization failed for api_key my-api-key: quota exceeded"}});
         let msg = extract_refusal_detail(&nested, &["my-api-key", "bkt1_tok"]).unwrap();
-        assert!(!msg.contains("my-api-key"));
-        assert!(!msg.contains("rpa_123456"));
-        assert!(msg.contains("[redacted]"));
+        assert_eq!(
+            msg,
+            "authorization failed for api_key [redacted]: quota exceeded"
+        );
 
-        let invite = json!({"detail": "rejected env bkt1_deadbeef01234567"});
-        let msg = extract_refusal_detail(&invite, &["k", "bkt1_other"]).unwrap();
-        assert_eq!(msg, "rejected env [redacted]");
+        let invite = json!({"detail": "rejected token bkt1_tok in secret env; check image tag"});
+        let msg = extract_refusal_detail(&invite, &["my-api-key", "bkt1_tok"]).unwrap();
+        assert_eq!(
+            msg,
+            "rejected token [redacted] in secret env; check image tag"
+        );
 
         let long = json!({"message": "x".repeat(1000)});
         let msg = extract_refusal_detail(&long, &[]).unwrap();

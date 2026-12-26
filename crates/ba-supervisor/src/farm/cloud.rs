@@ -558,10 +558,7 @@ pub fn observations(state: &Path, config: &Path) -> io::Result<Vec<(String, Ledg
         let Some((ledger, _)) = load(&entry.path(), provider)? else {
             continue;
         };
-        let limit = hourly_limit(
-            &providers.join(format!("{provider}.json")),
-            &ledger.provider_id,
-        );
+        let limit = hourly_limit(&providers.join(format!("{provider}.json")));
         result.push((provider.to_owned(), ledger, limit));
         if result.len() == 32 {
             break;
@@ -570,7 +567,7 @@ pub fn observations(state: &Path, config: &Path) -> io::Result<Vec<(String, Ledg
     Ok(result)
 }
 
-fn hourly_limit(path: &Path, id: &str) -> Option<u64> {
+fn hourly_limit(path: &Path) -> Option<u64> {
     let mut bytes = Vec::new();
     private_file(path)
         .ok()??
@@ -581,9 +578,6 @@ fn hourly_limit(path: &Path, id: &str) -> Option<u64> {
         return None;
     }
     let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    if value["ledger_id"].as_str()? != id {
-        return None;
-    }
     let price = value["config"]["limits"]["max_usd_per_hour"].as_str()?;
     let (whole, part) = price.split_once('.').unwrap_or((price, ""));
     if part.len() > 6 || !part.bytes().all(|b| b.is_ascii_digit()) {
