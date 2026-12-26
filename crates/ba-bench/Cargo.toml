@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 ba-commands = { path = "../ba-commands" }
 ba-core = { path = "../ba-core", default-features = false }
+ba-ext = { path = "../ba-ext" }
 ba-imaging = { path = "../ba-imaging" }
 ba-protocol = { path = "../ba-protocol" }
 ba-spec = { path = "../ba-spec" }

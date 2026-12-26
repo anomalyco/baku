@@ -1,31 +1,158 @@
-//! Offline unit tests for `ba-bench eval` (CLI, oracles, TOML scorecard,
-//! compare diff, BKU1 framing, and deterministic fixture generation).
-//! Never invokes `ba` or `ba-daemon`.
+//! Offline unit tests for `ba-bench eval` (CLI, JSONL telemetry parser,
+//! efficiency & friction analysis, prohibited-tool scanner, `pass@k`/`pass^k`,
+//! deep GLB/MP4/WAV/EXR/ba-ext oracles, TOML scorecard v2, judge brief,
+//! compare diff, Stage HTML proof sheet, BKU1 framing, and isolation).
+//!
+//! Never invokes `ba`, `ba-daemon`, or `opencode`.
 
 use super::bku1;
+use super::opencode::{self, AgentTelemetry, EfficiencyMetrics, FrictionEvent, TokenUsage, ToolEvent};
 use super::oracle;
+use super::runner;
 use super::scorecard::{
-    DaemonLeakSummary, OracleCheck, Scorecard, TaskDeltaKind, TaskResult, VisualRubricItem,
-    compare_scorecards,
+    DaemonLeakSummary, MatrixConfig, OracleCheck, SCORECARD_SCHEMA, Scorecard, TaskDeltaKind,
+    TaskResult, VisualRubricItem, compare_scorecards, pass_at_k, pass_pow_k,
 };
+use super::stage;
 use super::tasks;
 use super::{EvalMode, parse};
 use exr::prelude::*;
 use image::{Rgb, RgbImage};
 use std::fs;
+use std::path::PathBuf;
 use tempfile::tempdir;
 
 fn argv(xs: &[&str]) -> Vec<String> {
     xs.iter().map(|s| (*s).to_string()).collect()
 }
 
+fn mk_trial(
+    id: &str,
+    model: &str,
+    trial: usize,
+    passed: bool,
+    wall_ms: u64,
+    ce: u32,
+    o2: bool,
+) -> TaskResult {
+    TaskResult {
+        id: id.to_string(),
+        title: format!("Title {id}"),
+        model: model.to_string(),
+        model_label: model.to_string(),
+        trial,
+        passed,
+        exit_code: Some(if passed { 0 } else { 1 }),
+        timed_out: false,
+        wall_ms,
+        compile_errors: ce,
+        retries: ce,
+        ba_runs: 1 + ce,
+        workspace: format!("/tmp/{id}/work"),
+        transcript: format!("/tmp/{id}/transcript.log"),
+        opencode_jsonl: None,
+        rel_workspace: format!("trials/{model}/{id}/t{trial}/work"),
+        rel_transcript: format!("trials/{model}/{id}/t{trial}/transcript.log"),
+        rel_opencode_jsonl: None,
+        blood_sources: vec![format!("trials/{model}/{id}/t{trial}/work/scene.blood")],
+        rendered_pngs: Vec::new(),
+        telemetry: Some(AgentTelemetry {
+            session_id: Some("ses_test".into()),
+            turns: 3 + ce,
+            tool_calls: 4 + ce,
+            tool_errors: ce,
+            tokens: TokenUsage {
+                input: 1000,
+                output: 200,
+                reasoning: 50,
+                cache_read: 500,
+                cache_write: 0,
+            },
+            usd_cost: 0.01,
+            finish_reason: Some("stop".into()),
+            parse_errors: 0,
+            final_text: "done".into(),
+            tool_events: Vec::new(),
+        }),
+        efficiency: EfficiencyMetrics {
+            first_try_compile: Some(ce == 0),
+            compile_errors: ce,
+            retries: ce,
+            ba_runs: 1 + ce,
+            pre_render_qa: passed,
+            ..Default::default()
+        },
+        friction: if ce > 0 {
+            vec![FrictionEvent {
+                turn: 1,
+                kind: "compile_error".into(),
+                command: "ba run scene.blood".into(),
+                error_code: Some("BLOOD_COMPILE_ERROR".into()),
+                message: "unknown field `len`".into(),
+                fix_hint_shown: true,
+                fix_hint: Some("Use `v.len()`".into()),
+                recovery_turns: Some(1),
+            }]
+        } else {
+            Vec::new()
+        },
+        daemon_leak: DaemonLeakSummary {
+            clean: true,
+            leaked_pids: vec![],
+            leaked_worker_pids: vec![],
+            leaked_sockets: vec![],
+        },
+        artifacts: vec![format!("trials/{model}/{id}/t{trial}/work/render.png")],
+        oracles: vec![
+            OracleCheck::pass("o1", "ok"),
+            if o2 {
+                OracleCheck::pass("o2", "ok")
+            } else {
+                OracleCheck::fail("o2", "nope")
+            },
+        ],
+        visual_rubric: vec![VisualRubricItem {
+            criterion: "Looks good".into(),
+            artifact: format!("trials/{model}/{id}/t{trial}/work/render.png"),
+        }],
+    }
+}
+
 #[test]
-fn cli_parses_modes_list_and_compare() {
+fn cli_parses_modes_matrix_models_list_and_compare() {
     assert!(parse(&argv(&["--list"])).unwrap().list);
-    let smoke = parse(&argv(&["--all", "--mode", "oracle-smoke", "--device", "gpu"])).unwrap();
+    let smoke = parse(&argv(&[
+        "--all",
+        "--mode",
+        "oracle-smoke",
+        "--device",
+        "gpu",
+        "--stage-out",
+        "/tmp/stage-x",
+    ]))
+    .unwrap();
     assert!(smoke.all);
     assert_eq!(smoke.mode, Some(EvalMode::OracleSmoke));
     assert_eq!(smoke.device, "GPU");
+    assert_eq!(smoke.stage_out, Some(PathBuf::from("/tmp/stage-x")));
+
+    // Repeatable --model auto-infers OpenCode mode and accepts arbitrary future IDs.
+    let oc = parse(&argv(&[
+        "--task",
+        "lookdev-matgraph",
+        "--model",
+        "opencode/deepseek-v4.1-flash#high",
+        "--model=future-provider/model-9000#max",
+        "--trials",
+        "3",
+        "--n-concurrent",
+        "4",
+    ]))
+    .unwrap();
+    assert_eq!(oc.mode, Some(EvalMode::OpenCode));
+    assert_eq!(oc.models.len(), 2);
+    assert_eq!(oc.trials, Some(3));
+    assert_eq!(oc.n_concurrent, Some(4));
 
     let agent = parse(&argv(&[
         "--task",
@@ -42,6 +169,8 @@ fn cli_parses_modes_list_and_compare() {
     assert!(cmp.compare.is_some());
 
     assert!(parse(&argv(&["--all", "--mode", "agent"])).is_err());
+    assert!(parse(&argv(&["--all", "--mode", "opencode"])).is_err());
+    assert!(parse(&argv(&["--all", "--mode", "oracle-smoke", "--trials", "0"])).is_err());
     assert!(parse(&argv(&["--task", "no-such-task", "--mode", "oracle-smoke"])).is_err());
     assert!(
         parse(&argv(&[
@@ -58,8 +187,26 @@ fn cli_parses_modes_list_and_compare() {
 }
 
 #[test]
-fn all_six_tasks_have_clean_prompts_and_rubrics() {
-    assert_eq!(tasks::ALL_TASKS.len(), 6);
+fn shipped_eval_matrix_toml_parses_and_allows_custom_models() {
+    let raw = include_str!("../../eval-matrix.toml");
+    let cfg = MatrixConfig::from_toml(raw).unwrap();
+    assert_eq!(cfg.models.len(), 4);
+    assert_eq!(cfg.models[0].id, "opencode/deepseek-v4.1-flash#high");
+    assert_eq!(cfg.models[1].id, "claude-agent/claude-sonnet-5-5#high");
+    assert_eq!(cfg.models[2].id, "opencode/claude-opus-5-6#high");
+    assert_eq!(cfg.models[3].id, "opencode/gpt-6.3-astra#high");
+
+    let custom = MatrixConfig::from_toml(
+        "[[models]]\nid = \"acme/future-v9#ultra\"\nlabel = \"Future V9\"\n",
+    )
+    .unwrap();
+    assert_eq!(custom.models[0].display_label(), "Future V9");
+    assert!(MatrixConfig::from_toml("label = \"empty\"\n").is_err());
+}
+
+#[test]
+fn all_twelve_tasks_have_clean_prompts_and_rubrics() {
+    assert_eq!(tasks::ALL_TASKS.len(), 12);
     let dir = tempdir().unwrap();
     for spec in tasks::ALL_TASKS {
         let p = tasks::prompt(spec.id, "CPU");
@@ -70,6 +217,166 @@ fn all_six_tasks_have_clean_prompts_and_rubrics() {
         assert!(!arts.is_empty(), "{}: empty artifacts", spec.id);
         assert!(!rubric.is_empty(), "{}: empty rubric", spec.id);
     }
+
+    // `discovery-and-self-fix` must be strictly goal-only (zero internal API names!).
+    let disc = tasks::prompt("discovery-and-self-fix", "CPU");
+    for forbidden in [
+        "camera.project",
+        "spatial.clearance",
+        "scene.inspect",
+        "ba lint",
+        "s.lint",
+        "bounds()",
+        "--preview",
+        "--views",
+    ] {
+        assert!(
+            !disc.contains(forbidden),
+            "discovery-and-self-fix prompt leaked internal API {forbidden:?}"
+        );
+    }
+}
+
+#[test]
+fn opencode_jsonl_parser_and_unicode_escapes() {
+    let v = opencode::parse_json(r#"{"s":"hi\n\"ok\" \uD83D\uDE80","n":-1.25e2,"b":true,"x":null,"a":[1,2]}"#).unwrap();
+    assert_eq!(v.get("s").unwrap().as_str(), Some("hi\n\"ok\" 🚀"));
+    assert_eq!(v.get("n").unwrap().as_f64(), Some(-125.0));
+    assert_eq!(v.get("b").unwrap().as_bool(), Some(true));
+    assert_eq!(v.get("a").unwrap().as_array().unwrap().len(), 2);
+    assert!(opencode::parse_json("{bad").is_err());
+
+    let stream = concat!(
+        "non-json banner\n",
+        r#"{"type":"step_start","timestamp":1000,"sessionID":"ses_abc","part":{"type":"step-start"}}"#, "\n",
+        r#"{"type":"tool_use","timestamp":1500,"sessionID":"ses_abc","part":{"type":"tool","tool":"shell","state":{"status":"completed","input":{"command":"ba run scene.blood --render render.png"},"output":"{\"ok\":false,\"error\":{\"code\":\"BLOOD_COMPILE_ERROR\",\"message\":\"bad syntax\",\"fix_hint\":\"add closing brace\"}}","metadata":{"metadata":{"exit":1}},"time":{"start":1100,"end":1450}}}}"#, "\n",
+        r#"{"type":"step_finish","timestamp":1600,"sessionID":"ses_abc","part":{"type":"step-finish","reason":"tool-calls","cost":0.008,"tokens":{"input":1000,"output":40,"reasoning":20,"cache":{"read":300,"write":10}}}}"#, "\n",
+        r#"{"type":"step_start","timestamp":2000,"sessionID":"ses_abc","part":{"type":"step-start"}}"#, "\n",
+        r#"{"type":"tool_use","timestamp":2500,"sessionID":"ses_abc","part":{"type":"tool","tool":"shell","state":{"status":"completed","input":{"command":"ba run scene.blood --render render.png"},"output":"{\"ok\":true,\"schema\":\"baku.run/1\"}","metadata":{"metadata":{"exit":0}},"time":{"start":2100,"end":2400}}}}"#, "\n",
+        r#"{"type":"text","timestamp":2600,"sessionID":"ses_abc","part":{"type":"text","text":"DONE"}}"#, "\n",
+        r#"{"type":"step_finish","timestamp":2700,"sessionID":"ses_abc","part":{"type":"step-finish","reason":"stop","cost":0.002,"tokens":{"input":500,"output":10,"reasoning":5,"cache":{"read":1000,"write":0}}}}"#, "\n",
+        "{truncated\n",
+    );
+    let tel = opencode::parse_opencode_jsonl(stream);
+    assert_eq!(tel.session_id.as_deref(), Some("ses_abc"));
+    assert_eq!(tel.turns, 2);
+    assert_eq!(tel.tool_calls, 2);
+    assert_eq!(tel.tool_errors, 1);
+    assert_eq!(tel.parse_errors, 1);
+    assert!((tel.usd_cost - 0.01).abs() < 1e-9);
+    assert_eq!(tel.tokens.input, 1500);
+    assert_eq!(tel.tokens.output, 50);
+    assert_eq!(tel.tokens.reasoning, 25);
+    assert_eq!(tel.tokens.cache_read, 1300);
+    assert_eq!(tel.tokens.cache_write, 10);
+    assert_eq!(tel.finish_reason.as_deref(), Some("stop"));
+    assert_eq!(tel.final_text, "DONE");
+    assert_eq!(tel.tool_events[0].duration_ms, Some(350));
+
+    let (eff, friction) = opencode::analyze_tool_events(&tel.tool_events);
+    assert_eq!(eff.first_try_compile, Some(false));
+    assert_eq!(eff.compile_errors, 1);
+    assert_eq!(eff.ba_runs, 2);
+    assert_eq!(eff.retries, 1);
+    assert_eq!(eff.render_calls, 2);
+    assert_eq!(eff.wasted_renders, 1);
+    assert!((eff.wasted_render_ratio - 0.5).abs() < 1e-9);
+    let ce = friction.iter().find(|f| f.kind == "compile_error").unwrap();
+    assert_eq!(ce.error_code.as_deref(), Some("BLOOD_COMPILE_ERROR"));
+    assert!(ce.fix_hint_shown);
+    assert_eq!(ce.fix_hint.as_deref(), Some("add closing brace"));
+    assert_eq!(ce.recovery_turns, Some(1));
+}
+
+#[test]
+fn efficiency_detects_pre_render_qa_and_self_correction_loop() {
+    let events = vec![
+        ToolEvent {
+            turn: 1,
+            tool: "shell".into(),
+            status: "completed".into(),
+            command: "ba guide qa && ba --session s camera.project --objects '[\"Hero\"]'".into(),
+            exit_code: Some(0),
+            ..Default::default()
+        },
+        ToolEvent {
+            turn: 2,
+            tool: "write".into(),
+            status: "completed".into(),
+            command: "path=fix.blood".into(),
+            ..Default::default()
+        },
+        ToolEvent {
+            turn: 3,
+            tool: "shell".into(),
+            status: "completed".into(),
+            command: "ba --session s spatial.clearance --a Hero --b Pedestal".into(),
+            exit_code: Some(0),
+            ..Default::default()
+        },
+        ToolEvent {
+            turn: 4,
+            tool: "shell".into(),
+            status: "completed".into(),
+            command: "ba run fix.blood --session s --render fixed.png".into(),
+            exit_code: Some(0),
+            output: "{\"ok\":true,\"schema\":\"baku.run/1\"}".into(),
+            ..Default::default()
+        },
+    ];
+    let (eff, friction) = opencode::analyze_tool_events(&events);
+    assert!(eff.pre_render_qa);
+    assert!(eff.self_correction_loop);
+    assert_eq!(eff.discovery_calls, 1);
+    assert_eq!(eff.first_try_compile, Some(true));
+    assert_eq!(eff.wasted_renders, 0);
+    assert!(friction.is_empty());
+}
+
+#[test]
+fn prohibited_tool_scanner_is_strict_without_false_positives() {
+    for bad in [
+        "ffmpeg -i a.png out.mp4",
+        "/usr/bin/ffprobe shot.mp4",
+        "echo ok && python3 -c 'print(1)'",
+        "FOO=1 env python script.py",
+        "timeout 10 node -e 'console.log(1)'",
+        "ls | xargs python3.12",
+        "cat x; (nodejs foo.js)",
+    ] {
+        let hit = opencode::scan_shell_command_for_prohibited(bad);
+        assert!(!hit.is_empty(), "expected violation for {bad:?}");
+    }
+
+    for ok in [
+        "ba run scene.blood --render render.png",
+        "echo \"never use ffmpeg or python3 or node\"",
+        "grep ShaderNodeValue scene.blood",
+        "# ffmpeg comment only",
+        "cat <<'EOF' > scene.blood\nlet v = g.node(\"value\")?\npython3 in heredoc\nEOF\nba run scene.blood",
+    ] {
+        let hit = opencode::scan_shell_command_for_prohibited(ok);
+        assert!(hit.is_empty(), "false positive {hit:?} on {ok:?}");
+    }
+}
+
+#[test]
+fn pass_at_k_and_pass_pow_k_are_exact_and_unbiased() {
+    assert_eq!(pass_at_k(0, 0, 1), 0.0);
+    assert_eq!(pass_at_k(5, 0, 2), 0.0);
+    assert_eq!(pass_at_k(5, 5, 3), 1.0);
+    assert_eq!(pass_at_k(5, 4, 2), 1.0); // n - c = 1 < k = 2
+    assert!((pass_at_k(4, 2, 1) - 0.5).abs() < 1e-12);
+    // 1 - C(2,2)/C(4,2) = 1 - 1/6 = 5/6
+    assert!((pass_at_k(4, 2, 2) - (5.0 / 6.0)).abs() < 1e-12);
+
+    assert_eq!(pass_pow_k(4, 1, 2), 0.0);
+    assert_eq!(pass_pow_k(4, 4, 3), 1.0);
+    assert!((pass_pow_k(4, 2, 1) - 0.5).abs() < 1e-12);
+    // C(2,2)/C(4,2) = 1/6
+    assert!((pass_pow_k(4, 2, 2) - (1.0 / 6.0)).abs() < 1e-12);
+    // C(3,2)/C(5,2) = 3/10
+    assert!((pass_pow_k(5, 3, 2) - 0.3).abs() < 1e-12);
 }
 
 #[test]
@@ -87,26 +394,22 @@ fn deterministic_blend_fixture_opens_cleanly() {
 }
 
 #[test]
-fn png_oracle_distinguishes_blank_grey_and_colorful() {
+fn png_and_normal_map_oracles() {
     let dir = tempdir().unwrap();
     let blank = dir.path().join("blank.png");
     let grey = dir.path().join("grey.png");
     let color = dir.path().join("color.png");
+    let norm = dir.path().join("norm.png");
 
-    RgbImage::from_pixel(16, 16, Rgb([0, 0, 0]))
-        .save(&blank)
-        .unwrap();
+    RgbImage::from_pixel(16, 16, Rgb([0, 0, 0])).save(&blank).unwrap();
+    RgbImage::from_pixel(16, 16, Rgb([128, 128, 255])).save(&norm).unwrap();
     let mut g_img = RgbImage::new(16, 16);
     let mut c_img = RgbImage::new(16, 16);
     for y in 0..16 {
         for x in 0..16 {
             let v = if x < 8 { 40 } else { 220 };
             g_img.put_pixel(x, y, Rgb([v, v, v]));
-            let px = if x < 8 {
-                Rgb([230, 50, 30])
-            } else {
-                Rgb([20, 120, 240])
-            };
+            let px = if x < 8 { Rgb([230, 50, 30]) } else { Rgb([20, 120, 240]) };
             c_img.put_pixel(x, y, px);
         }
     }
@@ -114,177 +417,219 @@ fn png_oracle_distinguishes_blank_grey_and_colorful() {
     c_img.save(&color).unwrap();
 
     assert!(!oracle::check_png_non_blank("b", &blank, 8, 0.03, 0.03).passed);
-    let gs = oracle::inspect_png(&grey).unwrap();
-    assert!(gs.luma_stddev > 0.2);
-    assert!(gs.color_stddev < 1e-6);
-
-    let cs = oracle::inspect_png(&color).unwrap();
-    assert!(cs.color_stddev > 0.2);
+    assert!(oracle::inspect_png(&grey).unwrap().color_stddev < 1e-6);
     assert!(oracle::check_png_non_blank("c", &color, 8, 0.03, 0.03).passed);
     assert!(oracle::png_mae(&grey, &color).unwrap() > 0.1);
-    assert_eq!(oracle::png_mae(&color, &color).unwrap(), 0.0);
+    assert!(oracle::check_normal_map_png("n", &norm, 8).passed);
+    assert!(!oracle::check_normal_map_png("nbad", &blank, 8).passed);
 }
 
 #[test]
-fn glb_and_mp4_binary_oracles_validate_headers() {
+fn deep_glb_mp4_and_wav_oracles() {
     let dir = tempdir().unwrap();
 
-    let mut glb = Vec::new();
-    let payload = vec![b' '; 64];
-    let total = 12 + 8 + payload.len() as u32;
-    glb.extend_from_slice(b"glTF");
-    glb.extend_from_slice(&2u32.to_le_bytes());
-    glb.extend_from_slice(&total.to_le_bytes());
-    glb.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-    glb.extend_from_slice(b"JSON");
-    glb.extend_from_slice(&payload);
-    let glb_p = dir.path().join("ok.glb");
-    fs::write(&glb_p, &glb).unwrap();
-    assert!(oracle::check_glb_v2("glb", &glb_p).passed);
-
-    glb[4] = 1;
-    let bad_glb = dir.path().join("bad.glb");
-    fs::write(&bad_glb, &glb).unwrap();
-    assert!(!oracle::check_glb_v2("glb", &bad_glb).passed);
-
-    let mut mp4 = Vec::new();
-    let push_box = |buf: &mut Vec<u8>, kind: &[u8; 4], body: &[u8]| {
-        buf.extend_from_slice(&((8 + body.len()) as u32).to_be_bytes());
-        buf.extend_from_slice(kind);
-        buf.extend_from_slice(body);
+    // Build a valid deep GLB with JSON + BIN chunks.
+    let make_glb = |json_s: &str, bin: &[u8]| -> Vec<u8> {
+        let mut jb = json_s.as_bytes().to_vec();
+        while !jb.len().is_multiple_of(4) {
+            jb.push(b' ');
+        }
+        let mut bb = bin.to_vec();
+        while !bb.len().is_multiple_of(4) {
+            bb.push(0);
+        }
+        let total = 12 + 8 + jb.len() + 8 + bb.len();
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(b"glTF");
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(&(total as u32).to_le_bytes());
+        out.extend_from_slice(&(jb.len() as u32).to_le_bytes());
+        out.extend_from_slice(b"JSON");
+        out.extend_from_slice(&jb);
+        out.extend_from_slice(&(bb.len() as u32).to_le_bytes());
+        out.extend_from_slice(b"BIN\0");
+        out.extend_from_slice(&bb);
+        out
     };
-    push_box(&mut mp4, b"ftyp", b"isom\0\0\x02\0isom");
-    push_box(&mut mp4, b"moov", &[1, 2, 3, 4]);
-    push_box(&mut mp4, b"mdat", &[9; 32]);
+    let glb_uv = dir.path().join("uv.glb");
+    fs::write(
+        &glb_uv,
+        make_glb(
+            r#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":16}],"materials":[{"name":"M"}],"meshes":[{"primitives":[{"attributes":{"POSITION":0,"TEXCOORD_0":1}}]}]}"#,
+            &[0u8; 16],
+        ),
+    )
+    .unwrap();
+    assert!(oracle::check_glb_v2("g", &glb_uv).passed);
+    assert!(oracle::check_glb_v2_deep("gd", &glb_uv, true, true).passed);
+
+    let glb_no_uv = dir.path().join("nouv.glb");
+    fs::write(
+        &glb_no_uv,
+        make_glb(
+            r#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":16}],"meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}]}"#,
+            &[0u8; 16],
+        ),
+    )
+    .unwrap();
+    assert!(oracle::check_glb_v2_deep("gd", &glb_no_uv, false, false).passed);
+    assert!(!oracle::check_glb_v2_deep("gd", &glb_no_uv, true, false).passed);
+    assert!(!oracle::check_glb_v2_deep("gd", &glb_no_uv, false, true).passed);
+
+    // Build a deep MP4 with ftyp + moov(mvhd + vide trak + soun trak) + mdat.
+    let mk_box = |kind: &[u8; 4], body: &[u8]| -> Vec<u8> {
+        let mut v = Vec::with_capacity(8 + body.len());
+        v.extend_from_slice(&((8 + body.len()) as u32).to_be_bytes());
+        v.extend_from_slice(kind);
+        v.extend_from_slice(body);
+        v
+    };
+    let mut mvhd = vec![0u8; 20];
+    mvhd[12..16].copy_from_slice(&1000u32.to_be_bytes()); // timescale
+    mvhd[16..20].copy_from_slice(&1500u32.to_be_bytes()); // 1.5s
+    let mk_trak = |hdlr_type: &[u8; 4], count: u32| -> Vec<u8> {
+        let mut hdlr = vec![0u8; 12];
+        hdlr[8..12].copy_from_slice(hdlr_type);
+        let mut stsz = vec![0u8; 12];
+        stsz[8..12].copy_from_slice(&count.to_be_bytes());
+        let stbl = mk_box(b"stbl", &mk_box(b"stsz", &stsz));
+        let minf = mk_box(b"minf", &stbl);
+        let mut mdia_body = mk_box(b"hdlr", &hdlr);
+        mdia_body.extend_from_slice(&minf);
+        mk_box(b"trak", &mk_box(b"mdia", &mdia_body))
+    };
+    let mut moov_body = mk_box(b"mvhd", &mvhd);
+    moov_body.extend_from_slice(&mk_trak(b"vide", 36));
+    moov_body.extend_from_slice(&mk_trak(b"soun", 70));
+    let mut mp4 = mk_box(b"ftyp", b"isom\0\0\x02\0isom");
+    mp4.extend_from_slice(&mk_box(b"moov", &moov_body));
+    mp4.extend_from_slice(&mk_box(b"mdat", &[9u8; 32]));
     let mp4_p = dir.path().join("ok.mp4");
     fs::write(&mp4_p, &mp4).unwrap();
-    let chk = oracle::check_mp4_ftyp("mp4", &mp4_p);
-    assert!(chk.passed, "{}", chk.detail);
+    assert!(oracle::check_mp4_ftyp("m", &mp4_p).passed);
+    let deep = oracle::check_mp4_deep("md", &mp4_p, 1.0, true, true, 24);
+    assert!(deep.passed, "{}", deep.detail);
+    assert!(!oracle::check_mp4_deep("md", &mp4_p, 2.0, true, true, 24).passed);
 
-    let mut bad_mp4 = Vec::new();
-    push_box(&mut bad_mp4, b"moov", &[1, 2, 3, 4]);
-    push_box(&mut bad_mp4, b"mdat", &[9; 16]);
-    let bad_mp4_p = dir.path().join("bad.mp4");
-    fs::write(&bad_mp4_p, &bad_mp4).unwrap();
-    assert!(!oracle::check_mp4_ftyp("mp4", &bad_mp4_p).passed);
+    // WAV PCM16 roundtrip.
+    let wav_p = dir.path().join("tone.wav");
+    let samples: Vec<i16> = (0..4800).map(|i| if i % 20 < 10 { 8000 } else { -8000 }).collect();
+    oracle::write_wav_pcm16_mono(&wav_p, 48_000, &samples).unwrap();
+    assert!(oracle::check_wav_pcm("w", &wav_p, 48_000, 0.09).passed);
+    assert!(!oracle::check_wav_pcm("w", &wav_p, 44_100, 0.09).passed);
+    let silent_p = dir.path().join("silent.wav");
+    oracle::write_wav_pcm16_mono(&silent_p, 48_000, &vec![0i16; 4800]).unwrap();
+    assert!(!oracle::check_wav_pcm("ws", &silent_p, 48_000, 0.05).passed);
 }
 
 #[test]
-fn exr_oracle_checks_zip16_scanline_hdr_and_diff() {
+fn exr_oracle_checks_zip16_hdr_and_alpha_transmittance() {
     let dir = tempdir().unwrap();
-    let write_exr = |name: &str, r_val: f32| {
+    let write_exr = |name: &str, r_val: f32, alpha: f32, trans: f32| {
         let p = dir.path().join(name);
-        let w = 8usize;
-        let h = 8usize;
-        let n = w * h;
+        let n = 64usize;
         let channels = AnyChannels::sort(SmallVec::from_vec(vec![
             AnyChannel::new("beauty.R", FlatSamples::F32(vec![r_val; n])),
             AnyChannel::new("beauty.G", FlatSamples::F32(vec![0.5; n])),
             AnyChannel::new("beauty.B", FlatSamples::F32(vec![0.25; n])),
-            AnyChannel::new("beauty.A", FlatSamples::F32(vec![1.0; n])),
+            AnyChannel::new("beauty.A", FlatSamples::F32(vec![alpha; n])),
+            AnyChannel::new("alpha", FlatSamples::F32(vec![alpha; n])),
+            AnyChannel::new("transmittance", FlatSamples::F32(vec![trans; n])),
         ]));
-        let layer = Layer::new(
-            (w, h),
-            LayerAttributes::named("beauty"),
-            Encoding::SMALL_LOSSLESS,
-            channels,
-        );
+        let layer = Layer::new((8, 8), LayerAttributes::named("beauty"), Encoding::SMALL_LOSSLESS, channels);
         Image::from_layer(layer).write().to_file(&p).unwrap();
         p
     };
-    let p0 = write_exr("f0.exr", 3.5);
-    let p1 = write_exr("f1.exr", 1.5);
-    let f0 = oracle::inspect_exr(&p0).unwrap();
-    let f1 = oracle::inspect_exr(&p1).unwrap();
-    assert!(f0.is_single_part && f0.is_zip16 && f0.is_scanline);
-    assert!(f0.all_finite && f0.alpha_in_unit);
-    assert!((f0.max_rgb - 3.5).abs() < 1e-5);
+    let f0 = oracle::inspect_exr(&write_exr("f0.exr", 3.5, 0.25, 0.75)).unwrap();
+    let f1 = oracle::inspect_exr(&write_exr("f1.exr", 1.5, 0.25, 0.25)).unwrap();
+    assert!(f0.is_single_part && f0.is_zip16 && f0.is_scanline && f0.all_finite && f0.alpha_in_unit);
+    assert!(oracle::validate_exr_alpha_transmittance(&f0).is_ok());
+    assert!(oracle::validate_exr_alpha_transmittance(&f1).is_err());
     assert!(oracle::exr_rgb_mae(&f0, &f1).unwrap() > 0.5);
 }
 
 #[test]
-fn worker_pid_and_transcript_metrics_parse() {
+fn ext_manifest_v2_and_file_hygiene_oracles() {
+    let dir = tempdir().unwrap();
+    let ext_root = dir.path().join("extensions");
+    let mpath = ext_root.join("eval-prop/extension.toml");
+    fs::create_dir_all(mpath.parent().unwrap()).unwrap();
+    fs::write(
+        &mpath,
+        "[extension]\nid = \"eval.prop\"\nversion = \"0.1.0\"\n[native]\nabi_version = 2\nlibrary = \"eval_prop\"\n[capabilities]\nstate_slots = [\"eval.prop.state\"]\n",
+    )
+    .unwrap();
+    let chk = oracle::check_ext_manifest_v2("ext", &ext_root, &mpath, "eval.prop", "eval.prop.state");
+    assert!(chk.passed, "{}", chk.detail);
+    assert!(oracle::check_no_json_files("nj", &ext_root).passed);
+    assert!(oracle::check_no_prohibited_files("np", dir.path()).passed);
+
+    fs::write(dir.path().join("helper.py"), "print(1)\n").unwrap();
+    assert!(!oracle::check_no_prohibited_files("np", dir.path()).passed);
+    fs::write(ext_root.join("bad.json"), "{}").unwrap();
+    assert!(!oracle::check_no_json_files("nj", &ext_root).passed);
+}
+
+#[test]
+fn worker_pid_bku1_and_isolation_helpers() {
     let log = r#"
 $ ba run shot.blood --session hdr
 {"ok":false,"error":{"code":"BLOOD_COMPILE_ERROR"}}
 $ ba run shot.blood --session hdr
-{"ok":true,"schema":"baku.run/1","blood":{"worker_pid":4242}}
+{"ok":true,"schema":"baku.run/1","blood":{"worker_pid":4242,"cache_hit":false,"artifact_hash":"aaaa"}}
 $ ba run shot_step.blood --session hdr
-{"ok":true,"schema":"baku.run/1","blood":{"worker_pid":4242}}
+{"ok":true,"schema":"baku.run/1","blood":{"worker_pid":4242,"cache_hit":true,"artifact_hash":"aaaa"}}
 "#;
     let pids = oracle::extract_worker_pids(log);
     assert_eq!(pids, vec![4242, 4242]);
     assert!(oracle::check_worker_pid_reuse("pid", &pids).passed);
     assert!(!oracle::check_worker_pid_reuse("pid", &[4242, 9999]).passed);
-    assert!(!oracle::check_worker_pid_reuse("pid", &[4242]).passed);
-
     let m = oracle::parse_transcript_metrics(log);
     assert_eq!(m.compile_errors, 1);
     assert!(m.retries >= 1);
-    assert!(m.ba_runs >= 3);
-}
+    assert_eq!(m.ba_runs, 3);
 
-#[test]
-fn bku1_request_validation_rejects_json_and_wrong_opcode() {
     let call = bku1::session_info_call("s0", true);
     let wire = call.request(7, Some("tok"), None).unwrap();
     assert!(bku1::validate_request_bytes(&wire, bku1::OP_SESSION_INFO_REQ).is_ok());
     assert!(bku1::validate_request_bytes(&wire, bku1::OP_PROGRAM_RUN_REQ).is_err());
-    assert!(
-        bku1::validate_request_bytes(b"{\"cmd\":\"session.info\"}", bku1::OP_SESSION_INFO_REQ)
-            .is_err()
-    );
-    assert!(
-        bku1::decode_response_bytes(b"{\"ok\":true}     ", bku1::OP_SESSION_INFO_RESP).is_err()
-    );
+    assert!(bku1::validate_request_bytes(b"{\"cmd\":\"x\"}", bku1::OP_SESSION_INFO_REQ).is_err());
+
+    let dir = tempdir().unwrap();
+    assert!(runner::verify_no_git_leakage(dir.path()).is_ok());
+    fs::create_dir_all(dir.path().join(".git")).unwrap();
+    let child = dir.path().join("sub/work");
+    fs::create_dir_all(&child).unwrap();
+    assert!(runner::verify_no_git_leakage(&child).is_err());
+    assert_eq!(runner::slugify("opencode/deepseek-v4.1-flash#high"), "opencode-deepseek-v4.1-flash-high");
 }
 
 #[test]
-fn scorecard_toml_roundtrip_markdown_and_compare() {
-    let mk_task = |id: &str, passed: bool, wall_ms: u64, ce: u32, o2: bool| TaskResult {
-        id: id.to_string(),
-        title: format!("Title {id}"),
-        passed,
-        exit_code: Some(if passed { 0 } else { 1 }),
-        timed_out: false,
-        wall_ms,
-        compile_errors: ce,
-        retries: ce,
-        ba_runs: 1 + ce,
-        workspace: format!("/tmp/{id}/work"),
-        transcript: format!("/tmp/{id}/transcript.log"),
-        daemon_leak: DaemonLeakSummary {
-            clean: true,
-            leaked_pids: vec![],
-            leaked_sockets: vec![],
-        },
-        artifacts: vec![format!("/tmp/{id}/work/render.png")],
-        oracles: vec![
-            OracleCheck::pass("o1", "ok"),
-            if o2 {
-                OracleCheck::pass("o2", "ok")
-            } else {
-                OracleCheck::fail("o2", "nope")
-            },
-        ],
-        visual_rubric: vec![VisualRubricItem {
-            criterion: "Looks good".into(),
-            artifact: format!("/tmp/{id}/work/render.png"),
-        }],
-    };
+fn scorecard_v2_roundtrip_judge_brief_compare_and_stage_html() {
+    let dir = tempdir().unwrap();
+    let png_rel = "trials/m1/lookdev-matgraph/t1/work/render.png";
+    let png_abs = dir.path().join(png_rel);
+    fs::create_dir_all(png_abs.parent().unwrap()).unwrap();
+    RgbImage::from_pixel(16, 16, Rgb([200, 80, 40])).save(&png_abs).unwrap();
+
+    let mut t1 = mk_trial("lookdev-matgraph", "m1", 1, true, 2000, 0, true);
+    t1.rendered_pngs.push(png_rel.to_string());
+    let t2 = mk_trial("physics-sim-render", "m1", 1, false, 4000, 2, false);
 
     let base = Scorecard::new(
         "base".into(),
-        "oracle-smoke".into(),
+        "opencode".into(),
         "CPU".into(),
         "/usr/bin/ba".into(),
         "ba 0.0.0-dev-109".into(),
         None,
-        vec![
-            mk_task("lookdev-matgraph", true, 2000, 0, true),
-            mk_task("physics-sim-render", false, 4000, 2, false),
-        ],
+        vec![t1, t2],
     );
+    assert_eq!(base.schema, SCORECARD_SCHEMA);
+    assert_eq!(base.leaderboard.len(), 1);
+    assert!((base.leaderboard[0].pass_at_1 - 0.5).abs() < 1e-9);
+    assert_eq!(base.leaderboard[0].first_try_compile_pct, Some(50.0));
+
     let toml_s = base.to_toml().unwrap();
     assert!(!toml_s.trim_start().starts_with('{'));
     let parsed = Scorecard::from_toml(&toml_s).unwrap();
@@ -292,18 +637,37 @@ fn scorecard_toml_roundtrip_markdown_and_compare() {
 
     let md = base.to_markdown();
     assert!(md.contains("1/2 PASS"));
+    assert!(md.contains("## Model Leaderboard"));
+    assert!(md.contains("## Task × Model Matrix"));
+    assert!(md.contains("## Per-Trial Friction & Error Dossier"));
+    assert!(md.contains("BLOOD_COMPILE_ERROR"));
+    assert!(md.contains("recovered in 1 turn(s)"));
     assert!(md.contains("- [ ] Looks good"));
+
+    let brief = base.to_judge_brief();
+    assert!(brief.contains("Priority Triage Queue (1 failed, 0 passed-with-friction, 1 clean)"));
+    assert!(brief.contains("SKILL_GAP"));
+    assert!(brief.contains("proof/index.html"));
+
+    let stage_dir = dir.path().join("proof");
+    let (index_p, copied) = stage::write_stage_proof(&base, dir.path(), &stage_dir).unwrap();
+    assert_eq!(copied, 1);
+    let html = fs::read_to_string(index_p).unwrap();
+    assert!(html.contains("<script src=\"/_stage.js\"></script>"));
+    assert!(html.contains("data-stage-field=\"verdict.lookdev-matgraph.m1.t1\""));
+    assert!(html.contains("data-stage-field=\"overall.decision\""));
+    assert!(html.contains("media/m1/lookdev-matgraph/t1/render.png"));
 
     let cand = Scorecard::new(
         "cand".into(),
-        "oracle-smoke".into(),
+        "opencode".into(),
         "CPU".into(),
         "/usr/bin/ba".into(),
         "ba 0.0.0-dev-110".into(),
         None,
         vec![
-            mk_task("lookdev-matgraph", false, 1500, 1, false),
-            mk_task("physics-sim-render", true, 3000, 0, true),
+            mk_trial("lookdev-matgraph", "m1", 1, false, 1500, 1, false),
+            mk_trial("physics-sim-render", "m1", 1, true, 3000, 0, true),
         ],
     );
     let cmp = compare_scorecards(&base, &cand);

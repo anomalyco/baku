@@ -1,26 +1,35 @@
 //! On-demand real-agent Baku Eval Suite (`ba-bench eval`).
 //!
 //! Strictly on-demand: never invoked automatically by CI or `cargo test`.
-//! Outputs TOML scorecards and Markdown summaries only (zero JSON).
+//! Outputs a Judge-Ready bundle of TOML (`scorecard.toml`), Markdown
+//! (`summary.md`, `judge_brief.md`), and Stage HTML (`proof/index.html`).
+//! Zero external JSON crate, zero Python/JS, zero `ffmpeg`/`ffprobe`.
 
 mod bku1;
+mod opencode;
 mod oracle;
+mod runner;
 mod scorecard;
+mod stage;
 mod tasks;
 #[cfg(test)]
 mod tests;
 
-use scorecard::{OracleCheck, Scorecard, TaskResult, compare_scorecards};
+use scorecard::{
+    DaemonLeakSummary, MatrixConfig, ModelSpec, OracleCheck, Scorecard, TaskResult,
+    compare_scorecards,
+};
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
+use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tasks::{ALL_TASKS, TaskContext, TaskSpec};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EvalMode {
     Agent,
+    OpenCode,
     OracleSmoke,
 }
 
@@ -28,6 +37,7 @@ impl EvalMode {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Agent => "agent",
+            Self::OpenCode => "opencode",
             Self::OracleSmoke => "oracle-smoke",
         }
     }
@@ -39,15 +49,23 @@ pub struct EvalArgs {
     pub all: bool,
     pub tasks: Vec<String>,
     pub mode: Option<EvalMode>,
+    pub matrix_path: Option<PathBuf>,
+    pub models: Vec<String>,
+    pub trials: Option<usize>,
+    pub n_concurrent: Option<usize>,
     pub agent_cmd: Option<String>,
+    pub opencode_bin: Option<PathBuf>,
     pub compare: Option<(PathBuf, PathBuf)>,
     pub out_md: Option<PathBuf>,
     pub out_dir: Option<PathBuf>,
+    pub stage_out: Option<PathBuf>,
     pub ba_bin: Option<PathBuf>,
     pub daemon_bin: Option<PathBuf>,
     pub skill_path: Option<PathBuf>,
     pub device: String,
+    pub device_explicit: bool,
     pub timeout_secs: u64,
+    pub timeout_explicit: bool,
     pub label: Option<String>,
     pub keep: bool,
     pub help: bool,
@@ -60,15 +78,23 @@ impl Default for EvalArgs {
             all: false,
             tasks: Vec::new(),
             mode: None,
+            matrix_path: None,
+            models: Vec::new(),
+            trials: None,
+            n_concurrent: None,
             agent_cmd: None,
+            opencode_bin: None,
             compare: None,
             out_md: None,
             out_dir: None,
+            stage_out: None,
             ba_bin: None,
             daemon_bin: None,
             skill_path: None,
             device: "CPU".to_string(),
+            device_explicit: false,
             timeout_secs: 600,
+            timeout_explicit: false,
             label: None,
             keep: false,
             help: false,
@@ -78,32 +104,40 @@ impl Default for EvalArgs {
 
 pub fn usage() -> &'static str {
     "\
-ba-bench eval - on-demand real-agent Baku evaluation suite (TOML + Markdown, zero JSON)
+ba-bench eval - on-demand Baku Agent Eval Suite (TOML + Markdown + Stage HTML, zero JSON)
 
 USAGE:
     ba-bench eval --list
     ba-bench eval (--task <id> | --all) --mode oracle-smoke [OPTIONS]
+    ba-bench eval (--task <id> | --all) --matrix <matrix.toml> [--trials N] [OPTIONS]
+    ba-bench eval (--task <id> | --all) --model <provider/model#variant> [--model ...] [--trials N] [OPTIONS]
     ba-bench eval (--task <id> | --all) --mode agent --agent-cmd CMD [OPTIONS]
     ba-bench eval --compare <baseline.toml> <candidate.toml> [--out-md PATH]
 
 OPTIONS:
-    --list                 list all available eval tasks and exit
+    --list                 list all 12 available eval tasks and exit
     --task ID              run one task (repeatable)
-    --all                  run all 6 eval tasks
-    --mode MODE            `agent` or `oracle-smoke`
-    --agent-cmd CMD        shell command to invoke the agent inside each isolated workspace
-                           (receives PROMPT.md on stdin; supports {prompt_file}, {work_dir},
-                           {task} placeholders and BA_EVAL_* + BAKU_RUNTIME_DIR env vars)
+    --all                  run all 12 eval tasks
+    --mode MODE            `oracle-smoke`, `opencode`, or `agent`
+                           (defaults to `opencode` when --model or --matrix is given)
+    --matrix PATH          TOML model matrix (see crates/ba-bench/eval-matrix.toml)
+    --model ID             OpenCode `provider/model#variant` (repeatable; extends --matrix)
+    --trials N             trials per (model, task) for pass@k / pass^k (default: 1 or matrix)
+    --n-concurrent N       parallel trials on CPU (default: 1; forced to 1 on GPU)
+    --opencode PATH        path to `opencode` binary (default: $OPENCODE_BIN, PATH, ~/.opencode/bin/opencode)
+    --agent-cmd CMD        custom shell command for `--mode agent` (receives PROMPT.md on stdin;
+                           supports {prompt_file}, {work_dir}, {task}, {model}, {trial})
     --compare BASE CAND    diff two TOML scorecards side-by-side (Markdown)
     --out-md PATH          also write --compare Markdown output to PATH
-    --out-dir DIR          directory for workspaces, scorecard.toml, and summary.md
+    --out-dir DIR          Judge Pack output dir (scorecard.toml, summary.md, judge_brief.md, proof/)
+    --stage-out DIR        also write the Stage HTML proof sheet (index.html + media/) to DIR
     --ba PATH              path to `ba` binary (default: $BAKU_BIN or `ba` on PATH)
     --daemon PATH          path to `ba-daemon` (default: $BAKU_DAEMON_BIN or sibling of `ba`)
     --skill PATH           path to SKILL.md copied into each workspace
     --device DEV           Cycles device: CPU or GPU (default: CPU)
-    --timeout-secs N       per-task timeout in seconds for --mode agent (default: 600)
-    --label NAME           label recorded in scorecard.toml (default: mode name)
-    --keep                 keep isolated BAKU_RUNTIME_DIR after cleanup
+    --timeout-secs N       per-trial timeout in seconds (default: 600)
+    --label NAME           label recorded in scorecard.toml
+    --keep                 keep isolated BAKU_RUNTIME_DIR and TMPDIR after cleanup
     -h, --help             show this help
 "
 }
@@ -118,23 +152,18 @@ pub fn parse(raw: &[String]) -> Result<EvalArgs, String> {
     };
     while i < raw.len() {
         let arg = raw[i].as_str();
+        if let Some((k, v)) = arg.split_once('=')
+            && k.starts_with("--")
+        {
+            apply_kv(&mut args, k, v)?;
+            i += 1;
+            continue;
+        }
         match arg {
             "--help" | "-h" => args.help = true,
             "--list" => args.list = true,
             "--all" => args.all = true,
             "--keep" => args.keep = true,
-            "--task" => {
-                args.tasks.push(next_val(raw, i, arg)?);
-                i += 1;
-            }
-            "--mode" => {
-                args.mode = Some(parse_mode(&next_val(raw, i, arg)?)?);
-                i += 1;
-            }
-            "--agent-cmd" => {
-                args.agent_cmd = Some(next_val(raw, i, arg)?);
-                i += 1;
-            }
             "--compare" => {
                 let base = raw
                     .get(i + 1)
@@ -145,70 +174,12 @@ pub fn parse(raw: &[String]) -> Result<EvalArgs, String> {
                 args.compare = Some((PathBuf::from(base), PathBuf::from(cand)));
                 i += 2;
             }
-            "--out-md" => {
-                args.out_md = Some(PathBuf::from(next_val(raw, i, arg)?));
+            "--task" | "--mode" | "--matrix" | "--model" | "--trials" | "--n-concurrent"
+            | "--agent-cmd" | "--opencode" | "--out-md" | "--out-dir" | "--stage-out" | "--ba"
+            | "--daemon" | "--skill" | "--device" | "--timeout-secs" | "--label" => {
+                let v = next_val(raw, i, arg)?;
+                apply_kv(&mut args, arg, &v)?;
                 i += 1;
-            }
-            "--out-dir" => {
-                args.out_dir = Some(PathBuf::from(next_val(raw, i, arg)?));
-                i += 1;
-            }
-            "--ba" => {
-                args.ba_bin = Some(PathBuf::from(next_val(raw, i, arg)?));
-                i += 1;
-            }
-            "--daemon" => {
-                args.daemon_bin = Some(PathBuf::from(next_val(raw, i, arg)?));
-                i += 1;
-            }
-            "--skill" => {
-                args.skill_path = Some(PathBuf::from(next_val(raw, i, arg)?));
-                i += 1;
-            }
-            "--device" => {
-                args.device = next_val(raw, i, arg)?.to_ascii_uppercase();
-                i += 1;
-            }
-            "--timeout-secs" => {
-                args.timeout_secs = parse_timeout(&next_val(raw, i, arg)?)?;
-                i += 1;
-            }
-            "--label" => {
-                args.label = Some(next_val(raw, i, arg)?);
-                i += 1;
-            }
-            other if other.starts_with("--task=") => {
-                args.tasks.push(other["--task=".len()..].to_string());
-            }
-            other if other.starts_with("--mode=") => {
-                args.mode = Some(parse_mode(&other["--mode=".len()..])?);
-            }
-            other if other.starts_with("--agent-cmd=") => {
-                args.agent_cmd = Some(other["--agent-cmd=".len()..].to_string());
-            }
-            other if other.starts_with("--out-md=") => {
-                args.out_md = Some(PathBuf::from(&other["--out-md=".len()..]));
-            }
-            other if other.starts_with("--out-dir=") => {
-                args.out_dir = Some(PathBuf::from(&other["--out-dir=".len()..]));
-            }
-            other if other.starts_with("--ba=") => {
-                args.ba_bin = Some(PathBuf::from(&other["--ba=".len()..]));
-            }
-            other if other.starts_with("--daemon=") => {
-                args.daemon_bin = Some(PathBuf::from(&other["--daemon=".len()..]));
-            }
-            other if other.starts_with("--skill=") => {
-                args.skill_path = Some(PathBuf::from(&other["--skill=".len()..]));
-            }
-            other if other.starts_with("--device=") => {
-                args.device = other["--device=".len()..].to_ascii_uppercase();
-            }
-            other if other.starts_with("--timeout-secs=") => {
-                args.timeout_secs = parse_timeout(&other["--timeout-secs=".len()..])?;
-            }
-            other if other.starts_with("--label=") => {
-                args.label = Some(other["--label=".len()..].to_string());
             }
             other => {
                 return Err(format!(
@@ -233,8 +204,11 @@ pub fn parse(raw: &[String]) -> Result<EvalArgs, String> {
             return Err(format!("unknown task {id:?}; run `ba-bench eval --list`"));
         }
     }
+    if args.mode.is_none() && (args.matrix_path.is_some() || !args.models.is_empty()) {
+        args.mode = Some(EvalMode::OpenCode);
+    }
     let Some(mode) = args.mode else {
-        return Err("--mode <agent|oracle-smoke> is required".to_string());
+        return Err("--mode <oracle-smoke|opencode|agent> (or --model / --matrix) is required".to_string());
     };
     if mode == EvalMode::Agent
         && args
@@ -244,15 +218,58 @@ pub fn parse(raw: &[String]) -> Result<EvalArgs, String> {
     {
         return Err("--mode agent requires --agent-cmd \"...\"".to_string());
     }
+    if mode == EvalMode::OpenCode && args.matrix_path.is_none() && args.models.is_empty() {
+        return Err("--mode opencode requires --model <id> or --matrix <file.toml>".to_string());
+    }
     Ok(args)
+}
+
+fn apply_kv(args: &mut EvalArgs, key: &str, val: &str) -> Result<(), String> {
+    match key {
+        "--task" => args.tasks.push(val.to_string()),
+        "--mode" => args.mode = Some(parse_mode(val)?),
+        "--matrix" => args.matrix_path = Some(PathBuf::from(val)),
+        "--model" => {
+            if val.trim().is_empty() {
+                return Err("--model must not be empty".to_string());
+            }
+            args.models.push(val.trim().to_string());
+        }
+        "--trials" => args.trials = Some(parse_pos_usize("--trials", val)?),
+        "--n-concurrent" => args.n_concurrent = Some(parse_pos_usize("--n-concurrent", val)?),
+        "--agent-cmd" => args.agent_cmd = Some(val.to_string()),
+        "--opencode" => args.opencode_bin = Some(PathBuf::from(val)),
+        "--out-md" => args.out_md = Some(PathBuf::from(val)),
+        "--out-dir" => args.out_dir = Some(PathBuf::from(val)),
+        "--stage-out" => args.stage_out = Some(PathBuf::from(val)),
+        "--ba" => args.ba_bin = Some(PathBuf::from(val)),
+        "--daemon" => args.daemon_bin = Some(PathBuf::from(val)),
+        "--skill" => args.skill_path = Some(PathBuf::from(val)),
+        "--device" => {
+            args.device = val.to_ascii_uppercase();
+            args.device_explicit = true;
+        }
+        "--timeout-secs" => {
+            args.timeout_secs = parse_timeout(val)?;
+            args.timeout_explicit = true;
+        }
+        "--label" => args.label = Some(val.to_string()),
+        other => {
+            return Err(format!(
+                "unknown eval argument {other:?}; run `ba-bench eval --help`"
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn parse_mode(s: &str) -> Result<EvalMode, String> {
     match s {
         "agent" => Ok(EvalMode::Agent),
+        "opencode" => Ok(EvalMode::OpenCode),
         "oracle-smoke" => Ok(EvalMode::OracleSmoke),
         other => Err(format!(
-            "--mode expects `agent` or `oracle-smoke`, got {other:?}"
+            "--mode expects `oracle-smoke`, `opencode`, or `agent`, got {other:?}"
         )),
     }
 }
@@ -263,6 +280,16 @@ fn parse_timeout(s: &str) -> Result<u64, String> {
         .map_err(|_| format!("--timeout-secs expects a positive integer, got {s:?}"))?;
     if n == 0 {
         return Err("--timeout-secs must be >= 1".to_string());
+    }
+    Ok(n)
+}
+
+fn parse_pos_usize(flag: &str, s: &str) -> Result<usize, String> {
+    let n: usize = s
+        .parse()
+        .map_err(|_| format!("{flag} expects a positive integer, got {s:?}"))?;
+    if n == 0 {
+        return Err(format!("{flag} must be >= 1"));
     }
     Ok(n)
 }
@@ -281,7 +308,7 @@ pub fn run(raw: &[String]) -> i32 {
     }
     if args.list {
         for t in ALL_TASKS {
-            println!("{:<24} {} — {}", t.id, t.title, t.summary);
+            println!("{:<28} {} — {}", t.id, t.title, t.summary);
         }
         return 0;
     }
@@ -322,10 +349,116 @@ fn run_compare(base_p: &Path, cand_p: &Path, out_md: Option<&Path>) -> i32 {
     0
 }
 
+struct TrialJob {
+    job_idx: usize,
+    model: ModelSpec,
+    spec: &'static TaskSpec,
+    trial: usize,
+}
+
+struct SuiteEnv {
+    mode: EvalMode,
+    run_dir: PathBuf,
+    relocate_work: bool,
+    ba_bin: PathBuf,
+    daemon_bin: PathBuf,
+    opencode_bin: Option<PathBuf>,
+    skill_path: Option<PathBuf>,
+    agent_cmd: Option<String>,
+    device: String,
+    default_timeout_secs: u64,
+    keep: bool,
+}
+
 fn run_suite(args: &EvalArgs) -> Result<bool, String> {
     let mode = args.mode.expect("validated");
+    let matrix_cfg = match &args.matrix_path {
+        Some(p) => Some(MatrixConfig::load(p)?),
+        None => None,
+    };
+
+    let device = if args.device_explicit {
+        args.device.clone()
+    } else {
+        matrix_cfg
+            .as_ref()
+            .and_then(|m| m.device.as_deref())
+            .map(str::to_ascii_uppercase)
+            .unwrap_or_else(|| "CPU".to_string())
+    };
+    let trials = args
+        .trials
+        .or_else(|| matrix_cfg.as_ref().and_then(|m| m.trials))
+        .unwrap_or(1);
+    let default_timeout_secs = if args.timeout_explicit {
+        args.timeout_secs
+    } else {
+        matrix_cfg
+            .as_ref()
+            .and_then(|m| m.timeout_secs)
+            .unwrap_or(args.timeout_secs)
+    };
+    let requested_conc = args
+        .n_concurrent
+        .or_else(|| matrix_cfg.as_ref().and_then(|m| m.n_concurrent))
+        .unwrap_or(1);
+    // GPU admission control: serialize GPU trials so we never oversubscribe VRAM
+    // or deadlock against ba-daemon's own ba_supervisor::gpu_slot lock.
+    let n_concurrent = if device != "CPU" && requested_conc > 1 {
+        eprintln!("[eval] note: clamping --n-concurrent {requested_conc} -> 1 for device {device}");
+        1
+    } else {
+        requested_conc.max(1)
+    };
+
+    let mut models: Vec<ModelSpec> = match mode {
+        EvalMode::OracleSmoke => vec![ModelSpec {
+            id: "oracle-smoke".to_string(),
+            label: Some("Oracle Smoke".to_string()),
+            agent: None,
+            timeout_secs: None,
+            extra_args: Vec::new(),
+        }],
+        EvalMode::Agent => {
+            if args.models.is_empty() && matrix_cfg.is_none() {
+                vec![ModelSpec {
+                    id: "custom-agent".to_string(),
+                    label: args.label.clone().or_else(|| Some("Custom Agent".to_string())),
+                    agent: None,
+                    timeout_secs: None,
+                    extra_args: Vec::new(),
+                }]
+            } else {
+                let mut v = matrix_cfg.as_ref().map(|m| m.models.clone()).unwrap_or_default();
+                for id in &args.models {
+                    if !v.iter().any(|m| &m.id == id) {
+                        v.push(ModelSpec::from_id(id.clone()));
+                    }
+                }
+                v
+            }
+        }
+        EvalMode::OpenCode => {
+            let mut v = matrix_cfg.as_ref().map(|m| m.models.clone()).unwrap_or_default();
+            for id in &args.models {
+                if !v.iter().any(|m| &m.id == id) {
+                    v.push(ModelSpec::from_id(id.clone()));
+                }
+            }
+            v
+        }
+    };
+    if models.is_empty() {
+        models.push(ModelSpec::from_id(mode.as_str()));
+    }
+
     let ba_bin = resolve_ba_bin(args.ba_bin.as_deref())?;
     let daemon_bin = resolve_daemon_bin(args.daemon_bin.as_deref(), &ba_bin)?;
+    let opencode_bin = if mode == EvalMode::OpenCode {
+        Some(runner::resolve_opencode_bin(args.opencode_bin.as_deref())?)
+    } else {
+        None
+    };
     let skill_path = resolve_skill_path(args.skill_path.as_deref(), &ba_bin);
     let ba_version = query_ba_version(&ba_bin);
 
@@ -338,6 +471,13 @@ fn run_suite(args: &EvalArgs) -> Result<bool, String> {
     });
     fs::create_dir_all(&run_dir).map_err(|e| format!("create {}: {e}", run_dir.display()))?;
     let run_dir = fs::canonicalize(&run_dir).unwrap_or(run_dir);
+    let relocate_work = runner::find_git_ancestor(&run_dir).is_some();
+    if relocate_work {
+        eprintln!(
+            "[eval] note: {} is inside a git repo; executing trial workspaces in isolated /tmp dirs to prevent parent-repo leakage",
+            run_dir.display()
+        );
+    }
 
     let selected: Vec<&'static TaskSpec> = if args.all {
         ALL_TASKS.iter().collect()
@@ -348,205 +488,382 @@ fn run_suite(args: &EvalArgs) -> Result<bool, String> {
             .collect()
     };
 
-    let mut results = Vec::with_capacity(selected.len());
-    for (idx, spec) in selected.iter().enumerate() {
-        eprintln!(
-            "[eval {}/{}] running `{}` ({})...",
-            idx + 1,
-            selected.len(),
-            spec.id,
-            mode.as_str()
-        );
-        let res = run_one_task(
-            idx,
-            spec,
-            mode,
-            args,
-            &run_dir,
-            &ba_bin,
-            &daemon_bin,
-            skill_path.as_deref(),
-        );
-        eprintln!(
-            "[eval {}/{}] `{}` -> {} ({:.2}s)",
-            idx + 1,
-            selected.len(),
-            spec.id,
-            if res.passed { "PASS" } else { "FAIL" },
-            res.wall_ms as f64 / 1000.0
-        );
-        results.push(res);
+    let mut jobs = Vec::with_capacity(models.len() * selected.len() * trials);
+    let mut job_idx = 0usize;
+    for model in &models {
+        for &spec in &selected {
+            for trial in 1..=trials {
+                jobs.push(TrialJob {
+                    job_idx,
+                    model: model.clone(),
+                    spec,
+                    trial,
+                });
+                job_idx += 1;
+            }
+        }
     }
+
+    let env = SuiteEnv {
+        mode,
+        run_dir: run_dir.clone(),
+        relocate_work,
+        ba_bin: ba_bin.clone(),
+        daemon_bin,
+        opencode_bin,
+        skill_path,
+        agent_cmd: args.agent_cmd.clone(),
+        device: device.clone(),
+        default_timeout_secs,
+        keep: args.keep,
+    };
+
+    let total_jobs = jobs.len();
+    let workers = n_concurrent.min(total_jobs.max(1));
+    let next_idx = Mutex::new(0usize);
+    let slots: Mutex<Vec<Option<TaskResult>>> = Mutex::new(vec![None; total_jobs]);
+
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let idx = {
+                        let mut g = next_idx.lock().expect("queue lock");
+                        if *g >= total_jobs {
+                            break;
+                        }
+                        let cur = *g;
+                        *g += 1;
+                        cur
+                    };
+                    let job = &jobs[idx];
+                    eprintln!(
+                        "[eval {}/{}] `{}` | {} | t{} ({})...",
+                        idx + 1,
+                        total_jobs,
+                        job.spec.id,
+                        job.model.display_label(),
+                        job.trial,
+                        env.mode.as_str()
+                    );
+                    let res = run_one_trial(job, &env);
+                    eprintln!(
+                        "[eval {}/{}] `{}` | {} | t{} -> {} ({:.2}s)",
+                        idx + 1,
+                        total_jobs,
+                        job.spec.id,
+                        job.model.display_label(),
+                        job.trial,
+                        if res.passed {
+                            "PASS"
+                        } else if res.timed_out {
+                            "TIMEOUT"
+                        } else {
+                            "FAIL"
+                        },
+                        res.wall_ms as f64 / 1000.0
+                    );
+                    slots.lock().expect("slots lock")[idx] = Some(res);
+                }
+            });
+        }
+    });
+
+    let results: Vec<TaskResult> = slots
+        .into_inner()
+        .expect("slots lock")
+        .into_iter()
+        .flatten()
+        .collect();
 
     let label = args
         .label
         .clone()
+        .or_else(|| matrix_cfg.as_ref().and_then(|m| m.label.clone()))
         .unwrap_or_else(|| mode.as_str().to_string());
-    let card = Scorecard::new(
+    let card = Scorecard::with_trials(
         label,
         mode.as_str().to_string(),
-        args.device.clone(),
+        device,
         ba_bin.display().to_string(),
         ba_version,
         args.agent_cmd.clone(),
+        trials,
         results,
     );
 
     let toml_path = run_dir.join("scorecard.toml");
     let md_path = run_dir.join("summary.md");
+    let brief_path = run_dir.join("judge_brief.md");
+    let proof_dir = run_dir.join("proof");
+
     let toml_text = card.to_toml()?;
     let md_text = card.to_markdown();
+    let brief_text = card.to_judge_brief();
     fs::write(&toml_path, &toml_text)
         .map_err(|e| format!("write {}: {e}", toml_path.display()))?;
     fs::write(&md_path, &md_text).map_err(|e| format!("write {}: {e}", md_path.display()))?;
+    fs::write(&brief_path, &brief_text)
+        .map_err(|e| format!("write {}: {e}", brief_path.display()))?;
+
+    let (proof_html, proof_pngs) = stage::write_stage_proof(&card, &run_dir, &proof_dir)?;
+    let mut extra_stage = None;
+    if let Some(so) = &args.stage_out {
+        let so_abs = if so.is_absolute() {
+            so.clone()
+        } else {
+            std::env::current_dir().unwrap_or_default().join(so)
+        };
+        if so_abs != proof_dir {
+            let (p, n) = stage::write_stage_proof(&card, &run_dir, &so_abs)?;
+            extra_stage = Some((p, n));
+        }
+    }
 
     print!("{md_text}");
-    println!("\nScorecard (TOML): {}", toml_path.display());
+    println!("\nJudge Pack:       {}", run_dir.display());
+    println!("Scorecard (TOML): {}", toml_path.display());
     println!("Summary (MD):     {}", md_path.display());
+    println!("Judge Brief (MD): {}", brief_path.display());
+    println!("Stage Proof:      {} ({proof_pngs} PNGs)", proof_html.display());
+    if let Some((p, n)) = extra_stage {
+        println!("Stage Out:        {} ({n} PNGs)", p.display());
+    }
     Ok(card.summary.failed == 0)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_one_task(
-    idx: usize,
-    spec: &TaskSpec,
-    mode: EvalMode,
-    args: &EvalArgs,
-    run_dir: &Path,
-    ba_bin: &Path,
-    daemon_bin: &Path,
-    skill_path: Option<&Path>,
-) -> TaskResult {
-    let task_dir = run_dir.join(spec.id);
-    let work_dir = task_dir.join("work");
-    // Keep BAKU_RUNTIME_DIR short for Unix domain socket sun_path limits.
-    let runtime_dir = std::env::temp_dir().join(format!("ba-ev-{}-{idx}", std::process::id()));
-    let _ = fs::remove_dir_all(&runtime_dir);
-    let _ = fs::create_dir_all(&work_dir);
-    let _ = fs::create_dir_all(&runtime_dir);
+fn rel_to(base: &Path, p: &Path) -> String {
+    p.strip_prefix(base)
+        .unwrap_or(p)
+        .display()
+        .to_string()
+}
 
-    if let Some(sp) = skill_path {
-        let _ = fs::copy(sp, work_dir.join("SKILL.md"));
+fn run_one_trial(job: &TrialJob, env: &SuiteEnv) -> TaskResult {
+    let mslug = runner::slugify(&job.model.id);
+    let task_dir = env
+        .run_dir
+        .join("trials")
+        .join(&mslug)
+        .join(job.spec.id)
+        .join(format!("t{}", job.trial));
+    let archived_work_dir = task_dir.join("work");
+    let pid = std::process::id();
+    let exec_work_dir = if env.relocate_work {
+        std::env::temp_dir().join(format!("ba-ew-{pid}-{}", job.job_idx))
+    } else {
+        archived_work_dir.clone()
+    };
+    // Keep BAKU_RUNTIME_DIR short for Unix domain socket sun_path limits, and
+    // strictly outside work_dir so `ba run` never scans blood-cache.
+    let runtime_dir = std::env::temp_dir().join(format!("ba-ev-{pid}-{}", job.job_idx));
+    let tmp_dir = std::env::temp_dir().join(format!("ba-et-{pid}-{}", job.job_idx));
+    let _ = fs::remove_dir_all(&runtime_dir);
+    let _ = fs::remove_dir_all(&tmp_dir);
+    if env.relocate_work {
+        let _ = fs::remove_dir_all(&exec_work_dir);
     }
-    let prompt_text = tasks::prompt(spec.id, &args.device);
-    let prompt_file = work_dir.join("PROMPT.md");
+    let _ = fs::create_dir_all(&task_dir);
+    let _ = fs::create_dir_all(&exec_work_dir);
+    let _ = fs::create_dir_all(&runtime_dir);
+    let _ = fs::create_dir_all(&tmp_dir);
+
+    let transcript_path = task_dir.join("transcript.log");
+
+    // Guard against any .git / parent-repo leakage before running an agent.
+    if let Err(e) = runner::verify_no_git_leakage(&exec_work_dir) {
+        let _ = fs::write(&transcript_path, format!("[isolation error] {e}\n"));
+        return failed_setup_result(job, env, &archived_work_dir, &transcript_path, &runtime_dir, &tmp_dir, "workspace_isolation", e);
+    }
+
+    if let Some(sp) = &env.skill_path {
+        let _ = fs::copy(sp, exec_work_dir.join("SKILL.md"));
+    }
+    let prompt_text = tasks::prompt(job.spec.id, &env.device);
+    let prompt_file = exec_work_dir.join("PROMPT.md");
     let _ = fs::write(&prompt_file, &prompt_text);
 
     let ctx = TaskContext {
         task_dir: task_dir.clone(),
-        work_dir: work_dir.clone(),
+        work_dir: exec_work_dir.clone(),
         runtime_dir: runtime_dir.clone(),
-        ba_bin: ba_bin.to_path_buf(),
-        daemon_bin: daemon_bin.to_path_buf(),
-        device: args.device.clone(),
+        tmp_dir: tmp_dir.clone(),
+        ba_bin: env.ba_bin.clone(),
+        daemon_bin: env.daemon_bin.clone(),
+        device: env.device.clone(),
     };
 
-    let transcript_path = task_dir.join("transcript.log");
-    let (artifacts, visual_rubric) = tasks::artifacts_and_rubric(spec.id, &work_dir);
-
-    if let Err(e) = tasks::setup_fixture(spec.id, &ctx) {
+    if let Err(e) = tasks::setup_fixture(job.spec.id, &ctx) {
         let _ = fs::write(&transcript_path, format!("[fixture error] {e}\n"));
-        let leak = oracle::check_daemon_leaks(&runtime_dir);
-        oracle::cleanup_runtime_daemons(&runtime_dir, ba_bin);
-        if !args.keep {
-            let _ = fs::remove_dir_all(&runtime_dir);
-        }
-        return TaskResult {
-            id: spec.id.to_string(),
-            title: spec.title.to_string(),
-            passed: false,
-            exit_code: None,
-            timed_out: false,
-            wall_ms: 0,
-            compile_errors: 0,
-            retries: 0,
-            ba_runs: 0,
-            workspace: work_dir.display().to_string(),
-            transcript: transcript_path.display().to_string(),
-            daemon_leak: leak,
-            artifacts,
-            oracles: vec![OracleCheck::fail("fixture_setup", e)],
-            visual_rubric,
-        };
+        return failed_setup_result(job, env, &archived_work_dir, &transcript_path, &runtime_dir, &tmp_dir, "fixture_setup", e);
     }
 
+    let timeout = Duration::from_secs(job.model.timeout_secs.unwrap_or(env.default_timeout_secs));
     let started = Instant::now();
-    let (exit_code, timed_out, transcript) = match mode {
+    let outcome = match env.mode {
         EvalMode::OracleSmoke => {
-            let (code, log) = tasks::run_oracle_smoke(spec.id, &ctx);
-            (Some(code), false, log)
+            let (code, log) = tasks::run_oracle_smoke(job.spec.id, &ctx);
+            runner::AgentRunOutcome {
+                exit_code: Some(code),
+                timed_out: false,
+                transcript: log,
+                telemetry: None,
+                opencode_jsonl_path: None,
+                pgid: None,
+            }
         }
-        EvalMode::Agent => run_agent_cmd(
-            args.agent_cmd.as_deref().unwrap_or_default(),
-            spec.id,
+        EvalMode::OpenCode => runner::run_opencode(
+            env.opencode_bin.as_deref().expect("resolved"),
+            &job.model,
+            job.spec.id,
+            job.trial,
             &ctx,
             &prompt_file,
             &prompt_text,
-            Duration::from_secs(args.timeout_secs),
+            timeout,
+        ),
+        EvalMode::Agent => runner::run_agent_cmd(
+            env.agent_cmd.as_deref().unwrap_or_default(),
+            &job.model.id,
+            job.spec.id,
+            job.trial,
+            &ctx,
+            &prompt_file,
+            &prompt_text,
+            timeout,
         ),
     };
     let wall_ms = started.elapsed().as_millis() as u64;
-    let _ = fs::write(&transcript_path, &transcript);
+    let _ = fs::write(&transcript_path, &outcome.transcript);
 
-    // Check for daemons/sockets leaked by the task itself (before any oracle daemon starts).
-    let task_leak = oracle::check_daemon_leaks(&runtime_dir);
-    let mut oracles = tasks::evaluate(spec.id, &ctx, &transcript);
-    let post_leak = oracle::check_daemon_leaks(&runtime_dir);
-
-    let mut leaked_pids = task_leak.leaked_pids;
-    leaked_pids.extend(post_leak.leaked_pids);
-    leaked_pids.sort_unstable();
-    leaked_pids.dedup();
-    let mut leaked_sockets = task_leak.leaked_sockets;
-    leaked_sockets.extend(post_leak.leaked_sockets);
-    leaked_sockets.sort();
-    leaked_sockets.dedup();
-    let daemon_leak = scorecard::DaemonLeakSummary {
-        clean: leaked_pids.is_empty() && leaked_sockets.is_empty(),
-        leaked_pids,
-        leaked_sockets,
+    // Compute efficiency metrics & friction dossier.
+    let (efficiency, friction) = match &outcome.telemetry {
+        Some(tel) => opencode::analyze_tool_events(&tel.tool_events),
+        None => opencode::analyze_plain_transcript(&outcome.transcript),
     };
 
+    // 1. Check for daemons/workers/sockets leaked by the trial BEFORE reaping pgid
+    //    or starting any oracle daemon.
+    let task_leak = oracle::check_daemon_leaks_with_tmp(&runtime_dir, Some(&tmp_dir));
+
+    // 2. Reap any stray background processes in the agent's process group.
+    if let Some(pgid) = outcome.pgid {
+        runner::kill_process_group(pgid);
+    }
+
+    // 3. Evaluate task-specific + global hard oracles.
+    let mut oracles = tasks::evaluate(job.spec.id, &ctx, &outcome.transcript, &efficiency);
+    oracles.push(if efficiency.prohibited_tools.is_empty() {
+        OracleCheck::pass(
+            "no_prohibited_tools",
+            "0 invocations of ffmpeg/ffprobe/python/python3/node",
+        )
+    } else {
+        OracleCheck::fail(
+            "no_prohibited_tools",
+            format!(
+                "prohibited external tool(s) invoked: {:?}",
+                efficiency.prohibited_tools
+            ),
+        )
+    });
+    oracles.push(oracle::check_no_prohibited_files(
+        "no_prohibited_files",
+        &exec_work_dir,
+    ));
+
+    let post_leak = oracle::check_daemon_leaks_with_tmp(&runtime_dir, Some(&tmp_dir));
+    let daemon_leak = merge_leaks(task_leak, post_leak);
     oracles.push(if daemon_leak.clean {
         OracleCheck::pass(
             "no_leaked_daemons",
-            "0 lingering ba-daemon processes and 0 lingering sockets",
+            "0 lingering ba-daemon, 0 ba-cycles-worker, and 0 sockets",
         )
     } else {
         OracleCheck::fail(
             "no_leaked_daemons",
             format!(
-                "leaked pids={:?}, sockets={:?}",
-                daemon_leak.leaked_pids, daemon_leak.leaked_sockets
+                "leaked daemons={:?}, workers={:?}, sockets={:?}",
+                daemon_leak.leaked_pids,
+                daemon_leak.leaked_worker_pids,
+                daemon_leak.leaked_sockets
             ),
         )
     });
 
     if !daemon_leak.clean {
-        oracle::cleanup_runtime_daemons(&runtime_dir, ba_bin);
-    }
-    if !args.keep {
-        let _ = fs::remove_dir_all(&runtime_dir);
+        oracle::cleanup_runtime_daemons_with_tmp(&runtime_dir, Some(&tmp_dir), &env.ba_bin);
     }
 
-    let metrics = oracle::parse_transcript_metrics(&transcript);
-    let passed = !timed_out
-        && exit_code == Some(0)
+    // Archive relocated workspace back into `<trial_dir>/work`.
+    if env.relocate_work {
+        let _ = runner::copy_dir_recursive(&exec_work_dir, &archived_work_dir);
+        if !env.keep {
+            let _ = fs::remove_dir_all(&exec_work_dir);
+        }
+    }
+    if !env.keep {
+        let _ = fs::remove_dir_all(&runtime_dir);
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    let (raw_artifacts, mut visual_rubric) =
+        tasks::artifacts_and_rubric(job.spec.id, &archived_work_dir);
+    let artifacts: Vec<String> = raw_artifacts
+        .into_iter()
+        .map(|p| rel_to(&env.run_dir, Path::new(&p)))
+        .collect();
+    for item in &mut visual_rubric {
+        item.artifact = rel_to(&env.run_dir, Path::new(&item.artifact));
+    }
+    let blood_sources: Vec<String> =
+        oracle::collect_visible_files_by_ext(&archived_work_dir, &["blood"])
+            .into_iter()
+            .map(|p| rel_to(&env.run_dir, &p))
+            .collect();
+    let rendered_pngs: Vec<String> =
+        oracle::collect_visible_files_by_ext(&archived_work_dir, &["png"])
+        .into_iter()
+        .map(|p| rel_to(&env.run_dir, &p))
+        .collect();
+
+    let passed = !outcome.timed_out
+        && outcome.exit_code == Some(0)
         && daemon_leak.clean
         && oracles.iter().all(|o| o.passed);
 
+    let rel_jsonl = outcome
+        .opencode_jsonl_path
+        .as_ref()
+        .map(|p| rel_to(&env.run_dir, p));
+
     TaskResult {
-        id: spec.id.to_string(),
-        title: spec.title.to_string(),
+        id: job.spec.id.to_string(),
+        title: job.spec.title.to_string(),
+        model: job.model.id.clone(),
+        model_label: job.model.display_label().to_string(),
+        trial: job.trial,
         passed,
-        exit_code,
-        timed_out,
+        exit_code: outcome.exit_code,
+        timed_out: outcome.timed_out,
         wall_ms,
-        compile_errors: metrics.compile_errors,
-        retries: metrics.retries,
-        ba_runs: metrics.ba_runs,
-        workspace: work_dir.display().to_string(),
+        compile_errors: efficiency.compile_errors,
+        retries: efficiency.retries,
+        ba_runs: efficiency.ba_runs,
+        workspace: archived_work_dir.display().to_string(),
         transcript: transcript_path.display().to_string(),
+        opencode_jsonl: outcome
+            .opencode_jsonl_path
+            .as_ref()
+            .map(|p| p.display().to_string()),
+        rel_workspace: rel_to(&env.run_dir, &archived_work_dir),
+        rel_transcript: rel_to(&env.run_dir, &transcript_path),
+        rel_opencode_jsonl: rel_jsonl,
+        blood_sources,
+        rendered_pngs,
+        telemetry: outcome.telemetry.as_ref().map(opencode::compact_telemetry),
+        efficiency,
+        friction,
         daemon_leak,
         artifacts,
         oracles,
@@ -554,80 +871,74 @@ fn run_one_task(
     }
 }
 
-fn run_agent_cmd(
-    template: &str,
-    task_id: &str,
-    ctx: &TaskContext,
-    prompt_file: &Path,
-    prompt_text: &str,
-    timeout: Duration,
-) -> (Option<i32>, bool, String) {
-    let expanded = template
-        .replace("{prompt_file}", &prompt_file.to_string_lossy())
-        .replace("{work_dir}", &ctx.work_dir.to_string_lossy())
-        .replace("{task}", task_id);
-
-    let out_file_path = ctx.task_dir.join("agent_stdio.tmp");
-    let Ok(out_file) = fs::File::create(&out_file_path) else {
-        return (None, false, "failed to create agent_stdio.tmp".to_string());
-    };
-    let Ok(err_file) = out_file.try_clone() else {
-        return (None, false, "failed to clone agent_stdio.tmp".to_string());
-    };
-
-    let mut cmd = if cfg!(windows) {
-        let mut c = Command::new("cmd");
-        c.args(["/C", &expanded]);
-        c
-    } else {
-        let mut c = Command::new("sh");
-        c.args(["-c", &expanded]);
-        c
-    };
-    cmd.current_dir(&ctx.work_dir)
-        .env("BAKU_RUNTIME_DIR", &ctx.runtime_dir)
-        .env("BAKU_BIN", &ctx.ba_bin)
-        .env("BAKU_DAEMON_BIN", &ctx.daemon_bin)
-        .env("BA_EVAL_TASK", task_id)
-        .env("BA_EVAL_PROMPT_FILE", prompt_file)
-        .env("BA_EVAL_WORK_DIR", &ctx.work_dir)
-        .env("BA_EVAL_DEVICE", &ctx.device)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::from(out_file))
-        .stderr(Stdio::from(err_file));
-
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => return (None, false, format!("spawn agent command failed: {e}\n")),
-    };
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(prompt_text.as_bytes());
+#[allow(clippy::too_many_arguments)]
+fn failed_setup_result(
+    job: &TrialJob,
+    env: &SuiteEnv,
+    archived_work_dir: &Path,
+    transcript_path: &Path,
+    runtime_dir: &Path,
+    tmp_dir: &Path,
+    oracle_name: &str,
+    err: String,
+) -> TaskResult {
+    let leak = oracle::check_daemon_leaks_with_tmp(runtime_dir, Some(tmp_dir));
+    oracle::cleanup_runtime_daemons_with_tmp(runtime_dir, Some(tmp_dir), &env.ba_bin);
+    if !env.keep {
+        let _ = fs::remove_dir_all(runtime_dir);
+        let _ = fs::remove_dir_all(tmp_dir);
     }
-
-    let deadline = Instant::now() + timeout;
-    let mut timed_out = false;
-    let exit_code = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status.code(),
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    timed_out = true;
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break None;
-                }
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            Err(_) => break None,
-        }
-    };
-
-    let mut transcript = fs::read_to_string(&out_file_path).unwrap_or_default();
-    let _ = fs::remove_file(&out_file_path);
-    if timed_out {
-        transcript.push_str(&format!("\n[timeout after {}s]\n", timeout.as_secs()));
+    let (artifacts, visual_rubric) = tasks::artifacts_and_rubric(job.spec.id, archived_work_dir);
+    TaskResult {
+        id: job.spec.id.to_string(),
+        title: job.spec.title.to_string(),
+        model: job.model.id.clone(),
+        model_label: job.model.display_label().to_string(),
+        trial: job.trial,
+        passed: false,
+        exit_code: None,
+        timed_out: false,
+        wall_ms: 0,
+        compile_errors: 0,
+        retries: 0,
+        ba_runs: 0,
+        workspace: archived_work_dir.display().to_string(),
+        transcript: transcript_path.display().to_string(),
+        opencode_jsonl: None,
+        rel_workspace: rel_to(&env.run_dir, archived_work_dir),
+        rel_transcript: rel_to(&env.run_dir, transcript_path),
+        rel_opencode_jsonl: None,
+        blood_sources: Vec::new(),
+        rendered_pngs: Vec::new(),
+        telemetry: None,
+        efficiency: Default::default(),
+        friction: Vec::new(),
+        daemon_leak: leak,
+        artifacts,
+        oracles: vec![OracleCheck::fail(oracle_name, err)],
+        visual_rubric,
     }
-    (exit_code, timed_out, transcript)
+}
+
+fn merge_leaks(a: DaemonLeakSummary, b: DaemonLeakSummary) -> DaemonLeakSummary {
+    let mut leaked_pids = a.leaked_pids;
+    leaked_pids.extend(b.leaked_pids);
+    leaked_pids.sort_unstable();
+    leaked_pids.dedup();
+    let mut leaked_worker_pids = a.leaked_worker_pids;
+    leaked_worker_pids.extend(b.leaked_worker_pids);
+    leaked_worker_pids.sort_unstable();
+    leaked_worker_pids.dedup();
+    let mut leaked_sockets = a.leaked_sockets;
+    leaked_sockets.extend(b.leaked_sockets);
+    leaked_sockets.sort();
+    leaked_sockets.dedup();
+    DaemonLeakSummary {
+        clean: leaked_pids.is_empty() && leaked_worker_pids.is_empty() && leaked_sockets.is_empty(),
+        leaked_pids,
+        leaked_worker_pids,
+        leaked_sockets,
+    }
 }
 
 fn find_on_path(name: &str) -> Option<PathBuf> {

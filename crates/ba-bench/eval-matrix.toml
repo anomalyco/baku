@@ -1,0 +1,31 @@
+# Baku Agent Eval Suite — configurable multi-model matrix.
+#
+# Run on demand (never in CI):
+#   ba-bench eval --all --matrix crates/ba-bench/eval-matrix.toml --trials 3 --out-dir /tmp/ba-eval-run
+#
+# Add, remove, or reorder any OpenCode `provider/model#variant` below, or
+# override/extend on the CLI with repeatable `--model <provider/model#variant>`.
+# Zero model IDs are hardcoded in `ba-bench`.
+
+schema = "baku.eval-matrix/1"
+label = "baku-sota-matrix"
+trials = 3
+device = "CPU"
+timeout_secs = 600
+n_concurrent = 1
+
+[[models]]
+id = "opencode/deepseek-v4.1-flash#high"
+label = "DeepSeek V4.1 Flash"
+
+[[models]]
+id = "claude-agent/claude-sonnet-5-5#high"
+label = "Claude Sonnet 5.5"
+
+[[models]]
+id = "opencode/claude-opus-5-6#high"
+label = "Claude Opus 5.6"
+
+[[models]]
+id = "opencode/gpt-6.3-astra#high"
+label = "GPT-6.3 Astra"

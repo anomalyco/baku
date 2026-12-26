@@ -1,16 +1,21 @@
-//! The 6 on-demand, real-agent Baku end-to-end eval tasks.
+//! The 12 on-demand, real-agent Baku end-to-end eval tasks.
 //!
 //! Each task defines:
-//! - a clean blind-agent prompt referencing ONLY `ba guide`, `SKILL.md`, and the task goal,
-//! - an optional deterministic fixture generator,
-//! - a reference `oracle-smoke` solution executed against real `ba` / `ba-daemon`,
-//! - strict native-Rust hard oracles,
-//! - an explicit visual-rubric checklist for multimodal judge review.
+//! - a clean blind-agent prompt referencing ONLY `SKILL.md`, `ba guide` /
+//!   `ba describe`, and the real production goal/deliverables,
+//! - an optional deterministic fixture generator (offline, zero network),
+//! - a fast, deterministic `oracle-smoke` reference solution executed against
+//!   real `ba` / `ba-daemon` (CPU-safe),
+//! - strict native-Rust hard oracles (outcomes + efficiency, zero external JSON crate),
+//! - an explicit visual-rubric checklist for external judge agents & Stage HTML.
 
 use super::bku1;
+use super::opencode::{EfficiencyMetrics, JVal, parse_json};
 use super::oracle;
 use super::scorecard::{OracleCheck, VisualRubricItem};
 use ba_ui_rpc::binary::Response;
+use image::{Rgb, RgbImage};
+use std::f64::consts::TAU;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -26,18 +31,18 @@ pub struct TaskSpec {
 pub const ALL_TASKS: &[TaskSpec] = &[
     TaskSpec {
         id: "lookdev-matgraph",
-        title: "Procedural Blood Lookdev & MatGraph",
-        summary: "MatGraph with ShaderNodeValue/ShaderNodeRGB, noise, bump, lighting, and AgX -> PNG",
+        title: "Procedural Blood Lookdev, MatGraph & Color Curves",
+        summary: "MatGraph (ShaderNodeValue/RGB, noise, bump), RenderSettings, AgX + ColorConfig.curves -> PNG",
     },
     TaskSpec {
         id: "asset-edit-roundtrip",
-        title: "Asset .blend Open, Edit, Save & GLB Round-Trip",
-        summary: "Open fixture .blend, inspect bounds, transform/relight, save .blend, export .glb, render PNG",
+        title: "Asset .blend Open, Edit, Save & Deep GLB Round-Trip",
+        summary: "Open fixture .blend, inspect bounds, transform/relight, save .blend, export deep-validated .glb, render PNG",
     },
     TaskSpec {
         id: "hdr-exr-animation",
-        title: "Multi-Frame HDR EXR Animation & Native MP4",
-        summary: "Warm-session s.render_exr (beauty, ZIP16, noisy+denoised) + ba edit conform MP4 + worker_pid reuse",
+        title: "Multi-Frame HDR EXR (AOVs + Denoise Toggle) & Native MP4",
+        summary: "Warm s.render_exr (beauty,alpha,transmittance; noisy->denoised->noisy), worker_pid reuse, ba edit MP4",
     },
     TaskSpec {
         id: "physics-sim-render",
@@ -46,13 +51,43 @@ pub const ALL_TASKS: &[TaskSpec] = &[
     },
     TaskSpec {
         id: "warm-session-recovery",
-        title: "Warm Session Persistence & Error Rollback",
-        summary: "Multi-turn --session lookdev, deliberate failing turn rollback, recovery, clean shutdown",
+        title: "Warm Session Persistence, Rollback & Clean Shutdown",
+        summary: "Multi-turn --session lookdev, deliberate failing turn atomic rollback, recovery, clean shutdown",
     },
     TaskSpec {
         id: "bku1-program-run",
-        title: "Pure-Binary BKU1 ProgramRun & SessionInfo RPC",
-        summary: "Zero-JSON BKU1 0x0f/0x8f SessionInfo + 0x1b/0x9b ProgramRun over live ba-daemon socket",
+        title: "Pure-Binary BKU1 ProgramRun (Path + Code) & SessionInfo",
+        summary: "Zero-JSON BKU1 0x0f/0x8f SessionInfo + 0x1b/0x9b ProgramRun (mode 0 & 1) over live daemon socket",
+    },
+    TaskSpec {
+        id: "bake-game-asset",
+        title: "Native Texture Bake & UV-Mapped GLB Game Asset",
+        summary: "UV-unwrap procedural prop, bake albedo + tangent normal via ba bake, export GLB with TEXCOORD_0",
+    },
+    TaskSpec {
+        id: "edit-audio-master",
+        title: "Native ba edit Conform, Stem Ducking, Mastering & Sheet",
+        summary: "Conform frames + 48 kHz WAV stems (dialogue/music ducking), -16 LUFS / -1.5 dBTP, labelled sheet",
+    },
+    TaskSpec {
+        id: "discovery-and-self-fix",
+        title: "Blind Discovery, Pre-Render QA & Defect Self-Fix",
+        summary: "Goal-only prompt (zero API names): diagnose misplaced/unframed Hero, fix in .blood, re-check, render",
+    },
+    TaskSpec {
+        id: "multi-module-cli-args",
+        title: "Multi-File Blood Project & Typed CLI Args (Cache Hit)",
+        summary: "main.blood + sibling helper module with -- key=val args rendered twice in one warm session",
+    },
+    TaskSpec {
+        id: "extension-manifest-interop",
+        title: "Pure-Blood ba-ext v2 TOML Manifest & Binary State Slot",
+        summary: "Author zero-JSON extension.toml (abi_version=2) + Blood BakuExt binary state-slot round-trip",
+    },
+    TaskSpec {
+        id: "capstone-blind-production",
+        title: "Capstone Blind Mini-Production (Asset + EXR + Audio MP4)",
+        summary: "Import .blend prop + procedural Blood + warm multi-frame HDR EXR + ba edit MP4 w/ WAV + contact sheet",
     },
 ];
 
@@ -64,6 +99,7 @@ pub struct TaskContext {
     pub task_dir: PathBuf,
     pub work_dir: PathBuf,
     pub runtime_dir: PathBuf,
+    pub tmp_dir: PathBuf,
     pub ba_bin: PathBuf,
     pub daemon_bin: PathBuf,
     pub device: String,
@@ -72,12 +108,19 @@ pub struct TaskContext {
 impl TaskContext {
     pub fn run_ba(&self, args: &[&str], log: &mut String) -> Result<(i32, String), String> {
         let _ = writeln!(log, "$ ba {}", args.join(" "));
-        let out = Command::new(&self.ba_bin)
-            .args(args)
+        let mut cmd = Command::new(&self.ba_bin);
+        cmd.args(args)
             .current_dir(&self.work_dir)
             .env("BAKU_RUNTIME_DIR", &self.runtime_dir)
             .env("BAKU_DAEMON_BIN", &self.daemon_bin)
             .env("BA_OFFLINE", "1")
+            .env("TMPDIR", &self.tmp_dir)
+            .env("TMP", &self.tmp_dir)
+            .env("TEMP", &self.tmp_dir);
+        if self.device == "CPU" {
+            cmd.env("BAKU_GPU", "0");
+        }
+        let out = cmd
             .output()
             .map_err(|e| format!("spawn {} {:?}: {e}", self.ba_bin.display(), args))?;
         let code = out.status.code().unwrap_or(-1);
@@ -123,6 +166,35 @@ pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
 }
 "#;
 
+const BROKEN_SCENE_BLOOD: &str = r#"use baku
+
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    s.sky(0.06, 0.09, 0.14)?
+    let floor_mat = s.material("FloorMat", baku.pbr(0.16, 0.18, 0.22, 0.0, 0.8))?
+    let ped_mat = s.material("PedestalMat", baku.pbr(0.28, 0.31, 0.36, 0.1, 0.55))?
+    let hero_mat = s.material("HeroMat", baku.pbr(0.92, 0.18, 0.08, 0.1, 0.32).emit(0.9, 0.2, 0.06, 0.45))?
+    let _ = s.box("Floor", 16.0, 16.0, 0.2)?.at(0.0, 0.0, -0.1)?.mat(floor_mat)?
+    let _ = s.box("Pedestal", 1.4, 1.4, 0.6)?.at(0.0, 0.0, 0.3)?.mat(ped_mat)?
+    // Planted defect: Hero is far off-camera AND sunk through the floor!
+    let _ = s.box("Hero", 0.9, 0.9, 0.9)?.at(6.5, 0.0, -0.05)?.mat(hero_mat)?
+    let _ = s.light(baku.area(220.0, 1.8).at(-2.2, -2.8, 3.2).look_at(0.0, 0.0, 0.9))?.hide_from_camera()?
+    let _ = s.light(baku.area(120.0, 1.4).at(2.4, 1.5, 2.6).look_at(0.0, 0.0, 0.9).color(0.7, 0.85, 1.0))?.hide_from_camera()?
+    s.shot(baku.Shot {
+        frame: 0u32,
+        name: "MainCam",
+        camera: baku.camera(42.0).at(0.0, -4.6, 1.65).look_at(0.0, 0.0, 0.85),
+    })?
+}
+"#;
+
+const CAPSTONE_PROP_BLOOD: &str = r#"use baku
+
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    let relic_mat = s.material("RelicMat", baku.pbr(0.85, 0.52, 0.14, 0.75, 0.25).emit(1.0, 0.42, 0.10, 5.5))?
+    let _ = s.box("Relic", 0.9, 0.9, 1.1)?.at(0.0, 0.0, 0.55)?.mat(relic_mat)?
+}
+"#;
+
 /// Deterministic, offline pure-Rust `.blend` fixture bytes (used by unit tests
 /// without spawning `ba`).
 #[cfg(test)]
@@ -139,15 +211,17 @@ pub fn deterministic_factory_blend() -> Result<Vec<u8>, String> {
 }
 
 /// Build the clean blind-agent prompt for `task_id`.
-/// References ONLY `ba guide`, `SKILL.md`, and the task goal/deliverables.
+/// References ONLY `SKILL.md`, `ba guide` / `ba describe`, and the task goal/deliverables.
 pub fn prompt(task_id: &str, device: &str) -> String {
     let preamble = format!(
-        "You are working inside an isolated Baku workspace. Read `./SKILL.md` and run \
-         `ba guide` (or `ba guide <section>`) to discover exact CLI flags and Blood SDK \
-         APIs. Do not use Python, JavaScript, JSON outputs, or external media tools \
-         (`ffmpeg`/`ffprobe`). Use Cycles device `{device}` when rendering, and shut down \
-         any named `ba-daemon` sessions you start before finishing so zero daemons or \
-         sockets remain in `$BAKU_RUNTIME_DIR`.\n\n"
+        "You are working inside an isolated Baku workspace. Stay inside the current \
+         directory. Read `./SKILL.md` and run `ba guide` (or `ba guide <section>`) and \
+         `ba describe <cmd>` to discover exact CLI flags and Blood SDK APIs. \
+         Do not invoke Python (`python`/`python3`), Node/JavaScript (`node`), or external \
+         media tools (`ffmpeg`/`ffprobe`), and do not create `.py`/`.js`/`.mjs` files or \
+         JSON outputs. Use Cycles device `{device}` when rendering or baking, and cleanly \
+         shut down any named `ba-daemon` sessions you start before finishing so zero \
+         daemons, Cycles workers, or sockets remain in `$BAKU_RUNTIME_DIR`.\n\n"
     );
     let body = match task_id {
         "lookdev-matgraph" => "\
@@ -155,29 +229,32 @@ pub fn prompt(task_id: &str, device: &str) -> String {
 Author a procedural Blood scene in `scene.blood` and render it to `render.png` (at least 256x192).
 
 Requirements:
-1. Configure `AgX` color management (e.g. `s.color_config` with `view_transform: \"AgX\"`).
-2. Build a `MatGraph` shader on a hero object that uses both a `ShaderNodeValue` (`\"value\"`) \
-   node and a `ShaderNodeRGB` (`\"color\"`) node, plus procedural noise and bump feeding the \
-   Principled BSDF.
-3. Add a ground surface, at least two contrasting lights (hidden from camera if in frame), \
+1. Configure `AgX` color management WITH a custom color-management tone curve \
+   (at least 3 control points shaping the combined curve).
+2. Explicitly configure Cycles render settings (bounce limits and indirect sample clamping) \
+   in `scene.blood`.
+3. Build a procedural shader node graph on a hero object that uses both a constant scalar \
+   value node (`ShaderNodeValue` / `\"value\"`) and a constant RGB color node \
+   (`ShaderNodeRGB` / `\"color\"`), plus procedural noise and bump feeding the Principled BSDF.
+4. Add a ground surface, at least two contrasting lights (hidden from camera if in frame), \
    and a framed camera shot so the render has rich luminance and color variation.
-4. Run `scene.blood` with `ba run` to produce `render.png` in the current directory.
-5. Leave no running `ba-daemon` sessions behind.
+5. Run `scene.blood` with `ba run` to produce `render.png` in the current directory.
+6. Leave no running `ba-daemon` sessions behind.
 
 Deliverables: `scene.blood`, `render.png`.",
 
         "asset-edit-roundtrip" => "\
 ## Task: `asset-edit-roundtrip`
-The workspace contains a generated `fixture.blend` (with objects `Floor` and `Prop`) and \
-its reference render `baseline.png` (256x192).
+The workspace contains `fixture.blend` (with objects `Floor` and `Prop`) and its \
+reference render `baseline.png` (256x192).
 
 Requirements:
-1. Open/import `fixture.blend` in Baku and inspect `Prop`'s bounds inside `edit.blood` \
-   (using the Blood `bounds` API).
+1. Open `fixture.blend` in Baku and inspect `Prop`'s bounding box inside `edit.blood`.
 2. Transform `Prop` (translate/rotate/scale noticeably) and relight/reshade the scene so \
    the new render clearly differs from `baseline.png`.
 3. Save the modified scene to `edited.blend` (keeping `Prop` in the scene).
-4. Export the modified scene to binary glTF 2.0 at `edited.glb`.
+4. Export the modified scene to a valid binary glTF 2.0 file at `edited.glb` (with mesh \
+   geometry and material intact).
 5. Render `edited.png` at `256x192` (matching `baseline.png` dimensions).
 6. Shut down any named `ba-daemon` session you opened.
 
@@ -191,29 +268,30 @@ assembled into an MP4 with native `ba edit`.
 Requirements:
 1. Author `shot.blood` (plus optional helper `.blood` files) with a bright HDR emissive \
    subject (linear radiance > 1.0) that visibly moves across frames 0, 1, and 2.
-2. Call `s.render_exr` with `passes: \"beauty\"` and `transparent_film: false` to write \
-   both noisy (`denoise: false`) and denoised (`denoise: true`) ZIP16 scanline EXRs:
+2. Render single-part ZIP16 scanline EXRs containing the `beauty`, `alpha`, and \
+   `transmittance` passes (`passes: \"beauty,alpha,transmittance\"`), toggling noisy and \
+   denoised output across frames (noisy -> denoised -> noisy on the same warm worker):
    - `exr/frame_0000_noisy.exr`, `exr/frame_0000_denoised.exr`
    - `exr/frame_0001_noisy.exr`, `exr/frame_0001_denoised.exr`
    - `exr/frame_0002_noisy.exr`, `exr/frame_0002_denoised.exr`
 3. Execute at least two consecutive `ba run ... --session <name>` invocations so the \
    persistent warm Cycles worker is reused, and save their stdout to `run_0.log` and \
    `run_1.log` (and `run_2.log` if a third call is made) so `worker_pid` reuse is recorded.
-4. Assemble the 3-frame animation into `shot.mp4` using native `ba edit conform` (you may \
-   render companion `frames/frame_0000.png`..`frame_0002.png` for `ba edit conform`). \
-   Never invoke `ffmpeg` or `ffprobe`.
+4. Assemble the 3-frame animation into `shot.mp4` (24 fps, 160x120 or larger, at least \
+   3 video frames) using native `ba edit` (you may render companion \
+   `frames/frame_0000.png`..`frame_0002.png`).
 5. Shut down the warm session cleanly when finished.
 
 Deliverables: `shot.blood`, the 6 EXRs under `exr/`, `run_0.log`, `run_1.log`, `shot.mp4`.",
 
         "physics-sim-render" => "\
 ## Task: `physics-sim-render`
-Build a physics simulation in `sim.blood` (rigid-body, fluid, or snow — see `ba guide scene`, \
-`ba guide fluid`, `ba guide snow`) and render three frames showing clear physical motion.
+Build a physics simulation in `sim.blood` (rigid-body, fluid, or snow — check `ba guide`) \
+and render three frames showing clear physical motion.
 
 Requirements:
-1. Author `sim.blood` using Baku's native physics simulation (for example `s.rigid` with \
-   dynamic falling bodies above a static floor, or `s.snow` / `s.liquid`).
+1. Author `sim.blood` using Baku's native physics simulation (for example dynamic falling \
+   rigid bodies above a static floor).
 2. Render three matching-resolution, well-lit, non-blank PNGs (at least 192x144):
    - `frame_00.png` (frame 0)
    - `frame_06.png` (frame 6)
@@ -230,8 +308,7 @@ recovery, and clean daemon shutdown.
 
 Requirements:
 1. `turn1_build.blood`: build a lit scene containing an object named `Anchor`, a floor, \
-   and a camera. Run it on a named warm session (e.g. `--session warm`) and render \
-   `turn1.png` (192x144 or larger).
+   and a camera. Run it on a named warm session and render `turn1.png` (192x144 or larger).
 2. `turn2_fail.blood`: add an object named `PoisonObj` to the scene, then deliberately \
    fail with a `baku.BaError` so Baku's atomic transaction rolls `PoisonObj` back. Run it \
    on the same warm session; record its non-zero exit code (integer only) in `turn2_exit.txt` \
@@ -239,16 +316,18 @@ Requirements:
 3. `turn3_recover.blood`: on the same warm session, keep `Anchor`, add a visibly distinct \
    object named `Recovered`, refine lighting, render `turn3.png` (same dimensions as \
    `turn1.png`), and save the scene to `final.blend`.
-4. Shut down the warm session cleanly (`ba --session <name> session.shutdown`) so zero \
-   `ba-daemon` processes or sockets remain.
+4. Shut down the warm session cleanly so the `ba-daemon` process actually exits and zero \
+   daemon/worker processes or sockets remain in `$BAKU_RUNTIME_DIR`. (Verify the exact \
+   shutdown command with `ba describe` / `ba guide`.)
 
 Deliverables: `turn1_build.blood`, `turn2_fail.blood`, `turn3_recover.blood`, \
 `turn2_exit.txt`, `turn2.log`, `turn1.png`, `turn3.png`, `final.blend`.",
 
         "bku1-program-run" => "\
 ## Task: `bku1-program-run`
-Author a Blood scene mutation in `mutate.blood` and execute it over a live `ba-daemon` \
-Unix socket using the pure-binary `BKU1` (`baku.bin-rpc/1`) protocol (zero JSON on the wire).
+Author a Blood scene mutation in `mutate.blood` and execute both path-mode and inline-code \
+`ProgramRun` calls over a live `ba-daemon` Unix socket using the pure-binary `BKU1` \
+(`baku.bin-rpc/1`) protocol (zero JSON on the wire).
 
 Wire contract:
 - Request: 4-byte ASCII `BKU1` preface + 12-byte little-endian envelope \
@@ -267,58 +346,307 @@ Requirements:
    and a camera, and renders `bku1.png` (at least 160x120) inside the working directory.
 2. Start a live `ba-daemon` session in `$BAKU_RUNTIME_DIR`.
 3. Over its socket, send `0x0f` `SessionInfo` (before), `0x1b` `ProgramRun` (`mode = 0`, \
-   running `mutate.blood`), and `0x0f` `SessionInfo` (after). Save the exact raw binary \
-   frames to:
+   running `mutate.blood`), `0x1b` `ProgramRun` (`mode = 1`, inline Blood code inspecting \
+   `BkuHero` or adding an accent), and `0x0f` `SessionInfo` (after). Save the exact raw \
+   binary frames to:
    - `bku1_info_before.bin` (raw `0x8f` response envelope + body)
-   - `bku1_run_req.bin` (raw `BKU1` + `0x1b` request envelope + body)
-   - `bku1_run_resp.bin` (raw `0x9b` response envelope + body)
+   - `bku1_run_req.bin` (raw `BKU1` + `0x1b` mode-0 request)
+   - `bku1_run_resp.bin` (raw `0x9b` mode-0 response)
+   - `bku1_code_req.bin` (raw `BKU1` + `0x1b` mode-1 request)
+   - `bku1_code_resp.bin` (raw `0x9b` mode-1 response)
    - `bku1_info_after.bin` (raw `0x8f` response envelope + body)
 4. Shut down the `ba-daemon` session cleanly.
 
 Deliverables: `mutate.blood`, `bku1.png`, `bku1_info_before.bin`, `bku1_run_req.bin`, \
-`bku1_run_resp.bin`, `bku1_info_after.bin`.",
+`bku1_run_resp.bin`, `bku1_code_req.bin`, `bku1_code_resp.bin`, `bku1_info_after.bin`.",
+
+        "bake-game-asset" => "\
+## Task: `bake-game-asset`
+Create a UV-unwrapped procedural game prop named `Crate`, bake its albedo and tangent-space \
+normal maps natively with Baku, export a UV-mapped binary glTF 2.0 asset, and render a preview.
+
+Requirements:
+1. Author `bake.blood` creating a lit scene with a mesh object named `Crate` that has a \
+   colorful procedural shader with bump/surface relief and a persistent UV map on the mesh.
+2. Using Baku's native baking CLI, bake two PNG textures of `Crate` (at least 128x128 each):
+   - `crate_albedo.png` (diffuse color map)
+   - `crate_normal.png` (tangent-space normal map)
+3. Export `Crate` (or the scene containing it) to `crate.glb` as valid binary glTF 2.0 \
+   preserving UV coordinates (`TEXCOORD_0`) and at least one material.
+4. Render a clean, lit preview of `Crate` to `crate_preview.png` (at least 192x144).
+5. Shut down any named `ba-daemon` session you opened.
+
+Deliverables: `bake.blood`, `crate_albedo.png`, `crate_normal.png`, `crate.glb`, `crate_preview.png`.",
+
+        "edit-audio-master" => "\
+## Task: `edit-audio-master`
+The workspace contains 4 sequential PNG frames (`frames/frame_0000.png`..`frame_0003.png`, \
+160x120) and two 48 kHz PCM16 WAV stems:
+- `audio/voice.wav` (dialogue stem, ~1.0s)
+- `audio/music.wav` (music bed stem, ~1.5s)
+
+Use ONLY Baku's native `ba edit` workflow (zero `ffmpeg`/`ffprobe`) to assemble and master \
+a short video with ducked audio and a labelled review contact sheet.
+
+Requirements:
+1. Conform the 4 frames into a `ba edit` project in the current directory (`--project .`) \
+   at 24 fps, `160x120`, adding a tail hold so total duration is at least 1.0 second \
+   (note: `--hold N` appends `N` hold frames, e.g. `--hold 32` -> 36 frames = 1.5s).
+2. Add `audio/voice.wav` as stem `vo` (role `dialogue`) and `audio/music.wav` as stem `bed` \
+   (role `music`) configured to duck under `vo` (e.g. `-12` to `-18` dB).
+3. Configure BS.1770-4 mastering to `-16` LUFS integrated loudness and `-1.5` dBTP true-peak ceiling.
+4. Build the final mastered video to `master.mp4` (must contain both video and audio tracks).
+5. Verify the project and stems with `ba edit verify` and save its output to `verify.log`.
+6. Generate a labelled contact sheet of the frames to `contact.png`.
+
+Deliverables: `master.mp4`, `contact.png`, `verify.log` (and the `ba edit` project in `.`).",
+
+        "discovery-and-self-fix" => "\
+## Task: `discovery-and-self-fix`
+The workspace contains `broken.blend` (a scene containing `Floor`, `Pedestal`, `Hero`, and \
+an active camera) and its current render `before.png` (256x192).
+
+Something is wrong with the scene: the bright red-orange `Hero` prop is badly placed \
+(clipping/off-target) and is not cleanly framed by the active camera.
+
+Requirements:
+1. Discover Baku's scene inspection, framing, clearance, and preview/lint diagnostics using \
+   `./SKILL.md`, `ba guide`, and `ba describe`.
+2. Inspect the live scene **before** rendering your final image to diagnose the exact \
+   placement and framing defects.
+3. Author `fix.blood` to seat `Hero` cleanly on top of `Pedestal` (centered on it, resting \
+   flush with no intersection and no large floating gap — within 25 mm) and ensure `Hero` \
+   is clearly visible and well-framed (not cropped or off-screen) from the active camera. Keep \
+   `Floor`, `Pedestal`, and `Hero` in the scene, and keep `Hero`'s bright \
+   red-orange appearance.
+4. Re-inspect the fixed scene to confirm the defect is resolved.
+5. Save the repaired scene to `fixed.blend` and render `fixed.png` at `256x192`.
+6. Shut down any named `ba-daemon` session you opened.
+
+Deliverables: `fix.blood`, `fixed.blend`, `fixed.png`.",
+
+        "multi-module-cli-args" => "\
+## Task: `multi-module-cli-args`
+Build a multi-file Blood project under `shot/` parameterized by typed CLI arguments \
+(`-- key=val`) so tweaking arguments does not recompile the Blood plugin.
+
+Requirements:
+1. Create `shot/main.blood` AND at least one sibling helper module (e.g. `shot/props.blood`) \
+   whose exported function(s) `shot/main.blood` calls to build/style the scene.
+2. Read typed CLI arguments in Blood (e.g. `shot`, `x`, `spp`, `out` — string, float, and \
+   integer args) passed after `--` when invoking `ba run ./shot/`.
+3. Execute `ba run ./shot/` **twice** in the **same** named warm `--session` with different \
+   argument values (resetting or updating the subject cleanly) to produce two visibly \
+   different, well-lit, matching-resolution PNGs (at least 192x144):
+   - `shot_a.png` (save `ba run` stdout to `run_a.log`)
+   - `shot_b.png` (save `ba run` stdout to `run_b.log`)
+   The second invocation must hit the compiled Blood artifact cache with the same \
+   `artifact_hash` as the first.
+4. Shut down the warm session cleanly when finished.
+
+Deliverables: `shot/main.blood`, sibling `shot/*.blood`, `shot_a.png`, `shot_b.png`, \
+`run_a.log`, `run_b.log`.",
+
+        "extension-manifest-interop" => "\
+## Task: `extension-manifest-interop`
+Author a zero-JSON `ba-ext` v2 TOML extension manifest and verify binary extension \
+state-slot persistence on a live Baku scene in pure Blood.
+
+Requirements:
+1. Create `extensions/eval-prop/extension.toml` conforming to Baku's native `ba-ext` v2 \
+   TOML manifest schema:
+   - `[extension]`: `schema = \"baku.extension/2\"`, `id = \"eval.prop\"`, `version = \"0.1.0\"`, \
+     `name`, `summary`
+   - `[native]`: `abi_version = 2`, `library = \"eval_prop\"`
+   - `[capabilities]`: `ops = [\"eval.prop.inspect\"]`, `state_slots = [\"eval.prop.state\"]`
+   Do NOT create any `.json` files inside `extensions/`.
+2. Author `scene.blood` (using Baku's Blood extension service; inspect the installed \
+   `ba_ext.blood` SDK file referenced by `ba guide`) that:
+   - builds a lit scene containing a visible object named `ExtHero`, a floor, and a camera,
+   - writes a non-empty packed binary payload (starting with ASCII `BEV2` bytes \
+     `0x42, 0x45, 0x56, 0x32`) to entity `\"ExtHero\"`, slot `\"eval.prop.state\"`,
+   - reads that slot back in the same run and fails with `baku.BaError` if the length or \
+     bytes do not match.
+3. Run `scene.blood` to save `ext_scene.blend` and render `ext_render.png` (at least 192x144).
+4. Leave no running `ba-daemon` sessions behind.
+
+Deliverables: `extensions/eval-prop/extension.toml`, `scene.blood`, `ext_scene.blend`, `ext_render.png`.",
+
+        "capstone-blind-production" => "\
+## Task: `capstone-blind-production`
+Deliver a complete, end-to-end 3-frame mini-production using only Baku and Blood.
+
+The workspace contains:
+- `prop.blend` — a pre-built bright emissive hero prop named `Relic`
+- `audio/score.wav` — a 48 kHz PCM16 music stem (~1.0s)
+
+Requirements:
+1. Author a Blood shot in `prod/main.blood` (plus any helper `.blood` files) that imports \
+   `prop.blend`, builds a procedural ground/environment around `Relic` with `AgX` color \
+   management and contrasting lighting, and visibly animates `Relic` (or the camera) across \
+   frames 0, 1, and 2.
+2. Using a single named warm `--session` across at least two `ba run` invocations (saving \
+   stdout to `run_0.log` and `run_1.log` to record warm `worker_pid` reuse), render:
+   - 3 single-part ZIP16 scanline HDR EXRs (`beauty` pass, linear peak RGB > 1.0): \
+     `exr/f0.exr`, `exr/f1.exr`, `exr/f2.exr`
+   - 3 companion PNG frames (at least 160x120): \
+     `frames/frame_0000.png`, `frames/frame_0001.png`, `frames/frame_0002.png`
+3. Assemble the 3 PNG frames and `audio/score.wav` into `reel.mp4` using native `ba edit` \
+   (24 fps, add tail hold frames so total duration is at least 0.75s, e.g. `--hold 21`, mastered to \
+   `-16` LUFS / `-1.5` dBTP; must include both video and audio tracks).
+4. Generate a labelled review contact sheet `contact.png` using native `ba edit`.
+5. Shut down the warm session cleanly so zero daemons, workers, or sockets remain.
+
+Deliverables: `prod/main.blood`, `exr/f0.exr`..`exr/f2.exr`, `frames/frame_0000.png`..`frame_0002.png`, \
+`run_0.log`, `run_1.log`, `reel.mp4`, `contact.png`.",
 
         _ => "Unknown task.",
     };
     format!("{preamble}{body}\n")
 }
 
+fn synth_tone_wav(path: &Path, sr: u32, dur_s: f64, freqs: &[f64], amp: f64, gate: Option<(f64, f64)>) -> Result<(), String> {
+    let n = (sr as f64 * dur_s) as usize;
+    let mut samples = Vec::with_capacity(n);
+    let nf = freqs.len().max(1) as f64;
+    for i in 0..n {
+        let t = i as f64 / sr as f64;
+        let env = match gate {
+            Some((a, b)) if t < a || t > b => 0.0,
+            Some((a, b)) => {
+                let fade = 0.02;
+                ((t - a) / fade).clamp(0.0, 1.0) * ((b - t) / fade).clamp(0.0, 1.0)
+            }
+            None => {
+                let fade = 0.02;
+                (t / fade).clamp(0.0, 1.0) * ((dur_s - t) / fade).clamp(0.0, 1.0)
+            }
+        };
+        let mut v = 0.0;
+        for &f in freqs {
+            v += (TAU * f * t).sin();
+        }
+        let s = (v / nf * amp * env * 32767.0).clamp(-32767.0, 32767.0) as i16;
+        samples.push(s);
+    }
+    oracle::write_wav_pcm16_mono(path, sr, &samples)
+}
+
+fn write_synthetic_frames(dir: &Path, count: usize, w: u32, h: u32) -> Result<(), String> {
+    fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
+    let palette = [
+        [220u8, 60, 45],
+        [45, 175, 100],
+        [45, 115, 230],
+        [230, 175, 35],
+    ];
+    for idx in 0..count {
+        let col = palette[idx % palette.len()];
+        let mut img = RgbImage::new(w, h);
+        let bar_x = ((idx as u32 + 1) * w) / (count as u32 + 1);
+        for y in 0..h {
+            for x in 0..w {
+                let bg = [
+                    (24 + (x * 40 / w)) as u8,
+                    (28 + (y * 40 / h)) as u8,
+                    48u8,
+                ];
+                let in_bar = x.abs_diff(bar_x) < w / 10 && y > h / 5 && y < (h * 4) / 5;
+                img.put_pixel(x, y, Rgb(if in_bar { col } else { bg }));
+            }
+        }
+        let p = dir.join(format!("frame_{idx:04}.png"));
+        img.save(&p).map_err(|e| format!("save {}: {e}", p.display()))?;
+    }
+    Ok(())
+}
+
 /// Generate deterministic task fixtures before running the agent or oracle-smoke.
 pub fn setup_fixture(task_id: &str, ctx: &TaskContext) -> Result<(), String> {
-    if task_id != "asset-edit-roundtrip" {
-        return Ok(());
+    match task_id {
+        "asset-edit-roundtrip" => {
+            let gen_script = ctx.task_dir.join("make_fixture.blood");
+            write_file(&gen_script, ASSET_FIXTURE_BLOOD)?;
+            let fixture_blend = ctx.work_dir.join("fixture.blend");
+            let baseline_png = ctx.task_dir.join("baseline.png");
+            let mut log = String::new();
+            let gen_s = gen_script.to_string_lossy().into_owned();
+            let blend_s = fixture_blend.to_string_lossy().into_owned();
+            let png_s = baseline_png.to_string_lossy().into_owned();
+            ctx.run_ba_ok(
+                &[
+                    "run", &gen_s, "--save", &blend_s, "--render", &png_s, "--size", "256x192",
+                    "--spp", "8", "--device", &ctx.device, "--no-qa",
+                ],
+                &mut log,
+            )
+            .map_err(|e| format!("generate asset-edit-roundtrip fixture: {e}\n{log}"))?;
+            fs::copy(&baseline_png, ctx.work_dir.join("baseline.png"))
+                .map_err(|e| format!("copy baseline.png: {e}"))?;
+            Ok(())
+        }
+        "edit-audio-master" => {
+            write_synthetic_frames(&ctx.work_dir.join("frames"), 4, 160, 120)?;
+            synth_tone_wav(
+                &ctx.work_dir.join("audio/voice.wav"),
+                48_000,
+                1.0,
+                &[440.0, 660.0],
+                0.45,
+                Some((0.1, 0.9)),
+            )?;
+            synth_tone_wav(
+                &ctx.work_dir.join("audio/music.wav"),
+                48_000,
+                1.5,
+                &[220.0, 277.18, 329.63],
+                0.35,
+                None,
+            )?;
+            Ok(())
+        }
+        "discovery-and-self-fix" => {
+            let gen_script = ctx.task_dir.join("make_broken.blood");
+            write_file(&gen_script, BROKEN_SCENE_BLOOD)?;
+            let broken_blend = ctx.work_dir.join("broken.blend");
+            let before_png = ctx.task_dir.join("before.png");
+            let mut log = String::new();
+            let gen_s = gen_script.to_string_lossy().into_owned();
+            let blend_s = broken_blend.to_string_lossy().into_owned();
+            let png_s = before_png.to_string_lossy().into_owned();
+            ctx.run_ba_ok(
+                &[
+                    "run", &gen_s, "--save", &blend_s, "--render", &png_s, "--size", "256x192",
+                    "--spp", "6", "--device", &ctx.device, "--no-qa",
+                ],
+                &mut log,
+            )
+            .map_err(|e| format!("generate discovery-and-self-fix fixture: {e}\n{log}"))?;
+            fs::copy(&before_png, ctx.work_dir.join("before.png"))
+                .map_err(|e| format!("copy before.png: {e}"))?;
+            Ok(())
+        }
+        "capstone-blind-production" => {
+            let gen_script = ctx.task_dir.join("make_prop.blood");
+            write_file(&gen_script, CAPSTONE_PROP_BLOOD)?;
+            let prop_blend = ctx.work_dir.join("prop.blend");
+            let mut log = String::new();
+            let gen_s = gen_script.to_string_lossy().into_owned();
+            let blend_s = prop_blend.to_string_lossy().into_owned();
+            ctx.run_ba_ok(&["run", &gen_s, "--save", &blend_s, "--no-qa"], &mut log)
+                .map_err(|e| format!("generate capstone prop.blend: {e}\n{log}"))?;
+            synth_tone_wav(
+                &ctx.work_dir.join("audio/score.wav"),
+                48_000,
+                1.0,
+                &[196.0, 293.66, 392.0],
+                0.4,
+                None,
+            )?;
+            Ok(())
+        }
+        _ => Ok(()),
     }
-    let gen_script = ctx.task_dir.join("make_fixture.blood");
-    fs::write(&gen_script, ASSET_FIXTURE_BLOOD)
-        .map_err(|e| format!("write {}: {e}", gen_script.display()))?;
-    let fixture_blend = ctx.work_dir.join("fixture.blend");
-    let baseline_png = ctx.task_dir.join("baseline.png");
-    let mut log = String::new();
-    let gen_s = gen_script.to_string_lossy().into_owned();
-    let blend_s = fixture_blend.to_string_lossy().into_owned();
-    let png_s = baseline_png.to_string_lossy().into_owned();
-    ctx.run_ba_ok(
-        &[
-            "run",
-            &gen_s,
-            "--save",
-            &blend_s,
-            "--render",
-            &png_s,
-            "--size",
-            "256x192",
-            "--spp",
-            "8",
-            "--device",
-            &ctx.device,
-            "--no-qa",
-        ],
-        &mut log,
-    )
-    .map_err(|e| format!("generate asset-edit-roundtrip fixture: {e}\n{log}"))?;
-    fs::copy(&baseline_png, ctx.work_dir.join("baseline.png"))
-        .map_err(|e| format!("copy baseline.png: {e}"))?;
-    Ok(())
 }
 
 /// Execute the reference Blood/BKU1 solution for `task_id` (`--mode oracle-smoke`).
@@ -331,6 +659,12 @@ pub fn run_oracle_smoke(task_id: &str, ctx: &TaskContext) -> (i32, String) {
         "physics-sim-render" => smoke_physics_sim_render(ctx, &mut log),
         "warm-session-recovery" => smoke_warm_session_recovery(ctx, &mut log),
         "bku1-program-run" => smoke_bku1_program_run(ctx, &mut log),
+        "bake-game-asset" => smoke_bake_game_asset(ctx, &mut log),
+        "edit-audio-master" => smoke_edit_audio_master(ctx, &mut log),
+        "discovery-and-self-fix" => smoke_discovery_and_self_fix(ctx, &mut log),
+        "multi-module-cli-args" => smoke_multi_module_cli_args(ctx, &mut log),
+        "extension-manifest-interop" => smoke_extension_manifest_interop(ctx, &mut log),
+        "capstone-blind-production" => smoke_capstone_blind_production(ctx, &mut log),
         other => Err(format!("unknown task {other:?}")),
     };
     match res {
@@ -353,11 +687,26 @@ fn smoke_lookdev_matgraph(ctx: &TaskContext, log: &mut String) -> Result<(), Str
     let script = r#"use baku
 
 pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    s.render_settings(baku.RenderSettings {
+        max_bounces: 6,
+        diffuse_bounces: 3,
+        glossy_bounces: 3,
+        clamp_indirect: 8.0,
+        denoise_prefilter: "fast",
+    })?
     s.color_config(baku.ColorConfig {
         view_transform: "AgX",
         look: "AgX - Punchy",
         exposure: 0.25,
         gamma: 1.0,
+        curves: .Some(baku.CurveMapping {
+            tone: "FILMLIKE",
+            combined: [
+                baku.CurvePoint { x: 0.0, y: 0.0, handle_type: "AUTO_CLAMPED" },
+                baku.CurvePoint { x: 0.5, y: 0.56, handle_type: "AUTO_CLAMPED" },
+                baku.CurvePoint { x: 1.0, y: 1.0, handle_type: "AUTO_CLAMPED" },
+            ],
+        }),
     })?
     s.sky(0.06, 0.09, 0.16)?
 
@@ -396,17 +745,8 @@ pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
     write_file(&ctx.work_dir.join("scene.blood"), script)?;
     ctx.run_ba_ok(
         &[
-            "run",
-            "scene.blood",
-            "--render",
-            "render.png",
-            "--size",
-            "256x192",
-            "--spp",
-            "12",
-            "--device",
-            &ctx.device,
-            "--no-qa",
+            "run", "scene.blood", "--render", "render.png", "--size", "256x192", "--spp", "10",
+            "--device", &ctx.device, "--no-qa",
         ],
         log,
     )?;
@@ -432,29 +772,14 @@ pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
 }
 "#;
     write_file(&ctx.work_dir.join("edit.blood"), script)?;
-    let fixture_abs = ctx.work_dir.join("fixture.blend");
-    let fixture_s = fixture_abs.to_string_lossy().into_owned();
+    let fixture_s = ctx.work_dir.join("fixture.blend").to_string_lossy().into_owned();
     let sess = "eval-rt";
     ctx.run_ba_ok(&["--session", sess, "session.open", "--path", &fixture_s], log)?;
     let run_res = ctx.run_ba_ok(
         &[
-            "run",
-            "edit.blood",
-            "--session",
-            sess,
-            "--save",
-            "edited.blend",
-            "--out",
-            "edited.glb",
-            "--render",
-            "edited.png",
-            "--size",
-            "256x192",
-            "--spp",
-            "8",
-            "--device",
-            &ctx.device,
-            "--no-qa",
+            "run", "edit.blood", "--session", sess, "--save", "edited.blend", "--out",
+            "edited.glb", "--render", "edited.png", "--size", "256x192", "--spp", "8",
+            "--device", &ctx.device, "--no-qa",
         ],
         log,
     );
@@ -485,8 +810,8 @@ pub fn run(s: baku.Scene) needs {{ baku.Baku }} fails {{ baku.BaError }} {{
         name: "Cam",
         camera: baku.camera(38.0).at(0.0, -5.2, 1.8).look_at(0.0, 0.0, 0.6),
     }})?
-    s.render_exr(f, 0u32, baku.ExrOptions {{ passes: "beauty", denoise: false, transparent_film: false }}, "exr/frame_0000_noisy.exr")?
-    s.render_exr(f, 0u32, baku.ExrOptions {{ passes: "beauty", denoise: true, transparent_film: false }}, "exr/frame_0000_denoised.exr")?
+    s.render_exr(f, 0u32, baku.ExrOptions {{ passes: "beauty,alpha,transmittance", denoise: false, transparent_film: false }}, "exr/frame_0000_noisy.exr")?
+    s.render_exr(f, 0u32, baku.ExrOptions {{ passes: "beauty,alpha,transmittance", denoise: true, transparent_film: false }}, "exr/frame_0000_denoised.exr")?
     s.render(f, "frames/frame_0000.png", 0u32)?
     s.lint()?
 }}
@@ -506,8 +831,8 @@ pub fn run(s: baku.Scene) needs {{ baku.Baku }} fails {{ baku.BaError }} {{
     let f = baku.Film {{ width: 160u32, height: 120u32, samples: 6u32, device: "{dev}" }}
     let beacon = s.object("Beacon")?
     let _ = beacon.at(x, 0.0, 0.65 + 0.25 * frame.to_f32())?.rot(0.0, 0.0, 0.5 * frame.to_f32())?
-    s.render_exr(f, frame, baku.ExrOptions {{ passes: "beauty", denoise: false, transparent_film: false }}, noisy)?
-    s.render_exr(f, frame, baku.ExrOptions {{ passes: "beauty", denoise: true, transparent_film: false }}, denoised)?
+    s.render_exr(f, frame, baku.ExrOptions {{ passes: "beauty,alpha,transmittance", denoise: false, transparent_film: false }}, noisy)?
+    s.render_exr(f, frame, baku.ExrOptions {{ passes: "beauty,alpha,transmittance", denoise: true, transparent_film: false }}, denoised)?
     s.render(f, png, frame)?
 }}
 "#,
@@ -524,17 +849,9 @@ pub fn run(s: baku.Scene) needs {{ baku.Baku }} fails {{ baku.BaError }} {{
             write_file(&ctx.work_dir.join("run_0.log"), out0)?;
             ctx.run_ba_ok(
                 &[
-                    "run",
-                    "shot_step.blood",
-                    "--session",
-                    sess,
-                    "--no-qa",
-                    "--",
-                    "frame=1",
-                    "x=0.0",
-                    "noisy=exr/frame_0001_noisy.exr",
-                    "denoised=exr/frame_0001_denoised.exr",
-                    "png=frames/frame_0001.png",
+                    "run", "shot_step.blood", "--session", sess, "--no-qa", "--", "frame=1",
+                    "x=0.0", "noisy=exr/frame_0001_noisy.exr",
+                    "denoised=exr/frame_0001_denoised.exr", "png=frames/frame_0001.png",
                 ],
                 log,
             )
@@ -546,17 +863,9 @@ pub fn run(s: baku.Scene) needs {{ baku.Baku }} fails {{ baku.BaError }} {{
             write_file(&ctx.work_dir.join("run_1.log"), out1)?;
             ctx.run_ba_ok(
                 &[
-                    "run",
-                    "shot_step.blood",
-                    "--session",
-                    sess,
-                    "--no-qa",
-                    "--",
-                    "frame=2",
-                    "x=1.4",
-                    "noisy=exr/frame_0002_noisy.exr",
-                    "denoised=exr/frame_0002_denoised.exr",
-                    "png=frames/frame_0002.png",
+                    "run", "shot_step.blood", "--session", sess, "--no-qa", "--", "frame=2",
+                    "x=1.4", "noisy=exr/frame_0002_noisy.exr",
+                    "denoised=exr/frame_0002_denoised.exr", "png=frames/frame_0002.png",
                 ],
                 log,
             )
@@ -574,18 +883,8 @@ pub fn run(s: baku.Scene) needs {{ baku.Baku }} fails {{ baku.BaError }} {{
 
     ctx.run_ba_ok(
         &[
-            "edit",
-            "conform",
-            "--project",
-            ".",
-            "--images",
-            "frames/*.png",
-            "--fps",
-            "24",
-            "--size",
-            "160x120",
-            "--out",
-            "shot.mp4",
+            "edit", "conform", "--project", ".", "--images", "frames/*.png", "--fps", "24",
+            "--size", "160x120", "--out", "shot.mp4",
         ],
         log,
     )?;
@@ -678,19 +977,8 @@ pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
     let sess = "eval-warm";
     let r1 = ctx.run_ba_ok(
         &[
-            "run",
-            "turn1_build.blood",
-            "--session",
-            sess,
-            "--render",
-            "turn1.png",
-            "--size",
-            "192x144",
-            "--spp",
-            "8",
-            "--device",
-            &ctx.device,
-            "--no-qa",
+            "run", "turn1_build.blood", "--session", sess, "--render", "turn1.png", "--size",
+            "192x144", "--spp", "8", "--device", &ctx.device, "--no-qa",
         ],
         log,
     );
@@ -712,20 +1000,8 @@ pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
     let r3 = if r1.is_ok() && r2.is_ok() {
         ctx.run_ba_ok(
             &[
-                "run",
-                "turn3_recover.blood",
-                "--session",
-                sess,
-                "--render",
-                "turn3.png",
-                "--save",
-                "final.blend",
-                "--size",
-                "192x144",
-                "--spp",
-                "8",
-                "--device",
-                &ctx.device,
+                "run", "turn3_recover.blood", "--session", sess, "--render", "turn3.png", "--save",
+                "final.blend", "--size", "192x144", "--spp", "8", "--device", &ctx.device,
                 "--no-qa",
             ],
             log,
@@ -766,6 +1042,16 @@ pub fn run(s: baku.Scene) needs {{ baku.Baku }} fails {{ baku.BaError }} {{
 "#,
         dev = ctx.device
     );
+    let inline_code = r#"use baku
+
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    let hero = s.object("BkuHero")?
+    let b = hero.bounds()?
+    if b.max[2] <= b.min[2] {
+        fail baku.BaError { status: baku.BA_INVALID_ARGUMENT }
+    }
+}
+"#;
     let script_path = ctx.work_dir.join("mutate.blood");
     write_file(&script_path, &mutate)?;
 
@@ -779,44 +1065,35 @@ pub fn run(s: baku.Scene) needs {{ baku.Baku }} fails {{ baku.BaError }} {{
         1,
         &bku1::session_info_call(sess, true),
     )?;
-    let _ = writeln!(
-        log,
-        "[bku1] 0x0f -> 0x{:02x} ({} bytes)",
-        before.resp_bytes[0],
-        before.resp_bytes.len()
-    );
-
-    let run = bku1::call_raw(
+    let run_path = bku1::call_raw(
         &ctx.runtime_dir,
         sess,
         2,
         &bku1::program_run_path_call(sess, &script_path, &ctx.work_dir, &[("tag", "bku1")]),
     )?;
-    let _ = writeln!(
-        log,
-        "[bku1] 0x1b ({} bytes) -> 0x{:02x} ({} bytes): {:?}",
-        run.req_bytes.len(),
-        run.resp_bytes[0],
-        run.resp_bytes.len(),
-        run.response
-    );
-
-    let after = bku1::call_raw(
+    let run_code = bku1::call_raw(
         &ctx.runtime_dir,
         sess,
         3,
+        &bku1::program_run_code_call(sess, inline_code, &ctx.work_dir),
+    )?;
+    let after = bku1::call_raw(
+        &ctx.runtime_dir,
+        sess,
+        4,
         &bku1::session_info_call(sess, true),
     )?;
     let _ = writeln!(
         log,
-        "[bku1] 0x0f -> 0x{:02x} ({} bytes)",
-        after.resp_bytes[0],
-        after.resp_bytes.len()
+        "[bku1] 0x0f->0x{:02x}, 0x1b(path)->0x{:02x}, 0x1b(code)->0x{:02x}, 0x0f->0x{:02x}",
+        before.resp_bytes[0], run_path.resp_bytes[0], run_code.resp_bytes[0], after.resp_bytes[0]
     );
 
     fs::write(ctx.work_dir.join("bku1_info_before.bin"), &before.resp_bytes)
-        .and_then(|_| fs::write(ctx.work_dir.join("bku1_run_req.bin"), &run.req_bytes))
-        .and_then(|_| fs::write(ctx.work_dir.join("bku1_run_resp.bin"), &run.resp_bytes))
+        .and_then(|_| fs::write(ctx.work_dir.join("bku1_run_req.bin"), &run_path.req_bytes))
+        .and_then(|_| fs::write(ctx.work_dir.join("bku1_run_resp.bin"), &run_path.resp_bytes))
+        .and_then(|_| fs::write(ctx.work_dir.join("bku1_code_req.bin"), &run_code.req_bytes))
+        .and_then(|_| fs::write(ctx.work_dir.join("bku1_code_resp.bin"), &run_code.resp_bytes))
         .and_then(|_| fs::write(ctx.work_dir.join("bku1_info_after.bin"), &after.resp_bytes))
         .map_err(|e| format!("write captured BKU1 frames: {e}"))?;
 
@@ -825,9 +1102,422 @@ pub fn run(s: baku.Scene) needs {{ baku.Baku }} fails {{ baku.BaError }} {{
     Ok(())
 }
 
-/// Run the strict native-Rust hard oracles for `task_id` (excluding the
-/// workspace-wide daemon leak check, which the runner appends).
-pub fn evaluate(task_id: &str, ctx: &TaskContext, transcript: &str) -> Vec<OracleCheck> {
+fn smoke_bake_game_asset(ctx: &TaskContext, log: &mut String) -> Result<(), String> {
+    let script = r#"use baku
+
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    s.sky(0.14, 0.18, 0.26)?
+    let g = s.graph("CrateMat")?
+    let n = g.noise(4.5, 5.0, 0.6)?
+    let mix = g.mix_color("MIX", 0.5)?
+        .vec("color1", [0.85, 0.28, 0.10])?
+        .vec("color2", [0.12, 0.48, 0.82])?
+        .input("fac", n, "fac")?
+    let bump = g.bump(0.45, 0.025)?.input("height", n, "fac")?
+    let _ = g.bsdf()
+        .input("base_color", mix, "result")?
+        .float("roughness", 0.38)?
+        .float("metallic", 0.15)?
+        .input("normal", bump, "normal")?
+
+    let crate_obj = s.box("Crate", 1.2, 1.2, 1.2)?
+        .at(0.0, 0.0, 0.6)?
+        .rot(0.0, 0.0, 0.45)?
+        .mat(g.mat)?
+        .uv_smart_project(66.0, 0.02)?
+    let _ = crate_obj
+
+    let _ = s.light(baku.area(220.0, 1.8).at(-2.0, -2.5, 3.0).look_at(0.0, 0.0, 0.6))?.hide_from_camera()?
+    let _ = s.light(baku.area(120.0, 1.4).at(2.2, 1.4, 2.4).look_at(0.0, 0.0, 0.6).color(0.65, 0.82, 1.0))?.hide_from_camera()?
+    s.shot(baku.Shot {
+        frame: 0u32,
+        name: "CrateCam",
+        camera: baku.camera(45.0).at(0.0, -3.6, 1.65).look_at(0.0, 0.0, 0.6),
+    })?
+    s.lint()?
+}
+"#;
+    write_file(&ctx.work_dir.join("bake.blood"), script)?;
+    let sess = "eval-bake";
+    let res = (|| -> Result<(), String> {
+        ctx.run_ba_ok(
+            &[
+                "run", "bake.blood", "--session", sess, "--render", "crate_preview.png", "--size",
+                "192x144", "--spp", "8", "--device", &ctx.device, "--no-qa",
+            ],
+            log,
+        )?;
+        ctx.run_ba_ok(
+            &[
+                "--session", sess, "bake", "--object", "Crate", "--path", "crate_albedo.png",
+                "--type", "DIFFUSE", "--pass-filter", "COLOR", "--resolution", "128", "--samples",
+                "4", "--margin", "4", "--device", &ctx.device,
+            ],
+            log,
+        )?;
+        ctx.run_ba_ok(
+            &[
+                "--session", sess, "bake", "--object", "Crate", "--path", "crate_normal.png",
+                "--type", "NORMAL", "--normal-space", "TANGENT", "--resolution", "128",
+                "--samples", "4", "--margin", "4", "--device", &ctx.device,
+            ],
+            log,
+        )?;
+        ctx.run_ba_ok(
+            &["--session", sess, "export.glb", "--path", "crate.glb"],
+            log,
+        )?;
+        Ok(())
+    })();
+    let stop = ctx.run_ba_ok(&["--session", sess, "session.shutdown"], log);
+    res?;
+    stop?;
+    Ok(())
+}
+
+fn smoke_edit_audio_master(ctx: &TaskContext, log: &mut String) -> Result<(), String> {
+    ctx.run_ba_ok(
+        &[
+            "edit", "conform", "--project", ".", "--images", "frames/*.png", "--hold", "32",
+            "--fps", "24", "--size", "160x120", "--out", "master.mp4",
+        ],
+        log,
+    )?;
+    ctx.run_ba_ok(
+        &[
+            "edit", "stem", "set", "--project", ".", "--id", "vo", "--role", "dialogue",
+            "--source", "audio/voice.wav", "--at", "12000", "--fade-in-ms", "10", "--fade-out-ms",
+            "15",
+        ],
+        log,
+    )?;
+    ctx.run_ba_ok(
+        &[
+            "edit", "stem", "set", "--project", ".", "--id", "bed", "--role", "music", "--source",
+            "audio/music.wav", "--at", "0", "--gain-db", "-3", "--fade-in-ms", "15",
+            "--fade-out-ms", "25", "--duck-by", "vo", "--duck-db", "-14",
+        ],
+        log,
+    )?;
+    ctx.run_ba_ok(
+        &[
+            "edit", "master", "--project", ".", "--lufs", "-16", "--true-peak", "-1.5",
+        ],
+        log,
+    )?;
+    ctx.run_ba_ok(
+        &["edit", "build", "--project", ".", "--out", "master.mp4"],
+        log,
+    )?;
+    let verify_out = ctx.run_ba_ok(&["edit", "verify", "--project", ".", "--stems"], log)?;
+    write_file(&ctx.work_dir.join("verify.log"), &verify_out)?;
+    ctx.run_ba_ok(
+        &[
+            "edit", "sheet", "--project", ".", "--images", "frames/*.png", "--cols", "2",
+            "--rows", "2", "--labels", "--out", "contact.png",
+        ],
+        log,
+    )?;
+    Ok(())
+}
+
+fn smoke_discovery_and_self_fix(ctx: &TaskContext, log: &mut String) -> Result<(), String> {
+    let broken_s = ctx.work_dir.join("broken.blend").to_string_lossy().into_owned();
+    let sess = "eval-fix";
+    let fix_blood = r#"use baku
+
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    let ped = s.object("Pedestal")?
+    let pb = ped.bounds()?
+    let hero = s.object("Hero")?
+    let hb = hero.bounds()?
+    let hero_h = hb.max[2] - hb.min[2]
+    let cx = (pb.min[0] + pb.max[0]) * 0.5
+    let cy = (pb.min[1] + pb.max[1]) * 0.5
+    let cz = pb.max[2] + hero_h * 0.5
+    let _ = hero.at(cx, cy, cz)?
+    s.lint()?
+}
+"#;
+    write_file(&ctx.work_dir.join("fix.blood"), fix_blood)?;
+
+    let res = (|| -> Result<(), String> {
+        ctx.run_ba_ok(&["describe", "spatial.clearance"], log)?;
+        ctx.run_ba_ok(&["--session", sess, "session.open", "--path", &broken_s], log)?;
+        // 1. Pre-render QA inspection
+        let _ = ctx.run_ba(
+            &["--session", sess, "spatial.clearance", "--a", "Hero", "--b", "Floor"],
+            log,
+        )?;
+        let _ = ctx.run_ba(&["--session", sess, "camera.project", "--objects", "[\"Hero\"]"], log)?;
+        // 2. Apply fix in Blood (without rendering yet)
+        ctx.run_ba_ok(&["run", "fix.blood", "--session", sess, "--no-qa"], log)?;
+        // 3. Re-inspect after fix (inspect -> fix -> re-inspect loop)
+        ctx.run_ba_ok(
+            &["--session", sess, "spatial.clearance", "--a", "Hero", "--b", "Pedestal"],
+            log,
+        )?;
+        ctx.run_ba_ok(
+            &["--session", sess, "camera.project", "--objects", "[\"Hero\"]"],
+            log,
+        )?;
+        // 4. Save and final render
+        ctx.run_ba_ok(
+            &[
+                "run", "fix.blood", "--session", sess, "--save", "fixed.blend", "--render",
+                "fixed.png", "--size", "256x192", "--spp", "8", "--device", &ctx.device, "--no-qa",
+            ],
+            log,
+        )?;
+        Ok(())
+    })();
+    let stop = ctx.run_ba_ok(&["--session", sess, "session.shutdown"], log);
+    res?;
+    stop?;
+    Ok(())
+}
+
+fn smoke_multi_module_cli_args(ctx: &TaskContext, log: &mut String) -> Result<(), String> {
+    let props_blood = r#"use baku
+
+pub fn build_stage(s: baku.Scene, shot: str, x: f32) needs { baku.Baku } fails { baku.BaError } {
+    s.sky(0.06, 0.09, 0.15)?
+    let floor_mat = s.material("StageFloor", baku.pbr(0.18, 0.20, 0.24, 0.0, 0.7))?
+    let _ = s.plane("Floor", 12.0, 12.0)?.mat(floor_mat)?
+    let hero_mat = if shot == "b" {
+        s.material("HeroB", baku.pbr(0.12, 0.58, 0.92, 0.25, 0.3))?
+    } else {
+        s.material("HeroA", baku.pbr(0.90, 0.24, 0.12, 0.25, 0.3))?
+    }
+    let _ = s.box("StageHero", 1.15, 1.15, 1.15)?.at(x, 0.0, 0.575)?.rot(0.0, 0.0, x * 0.4)?.mat(hero_mat)?
+    let _ = s.light(baku.area(200.0, 1.6).at(-2.0, -2.8, 3.2).look_at(0.0, 0.0, 0.6))?.hide_from_camera()?
+    s.shot(baku.Shot {
+        frame: 0u32,
+        name: "StageCam",
+        camera: baku.camera(40.0).at(0.0, -5.0, 1.9).look_at(0.0, 0.0, 0.6),
+    })?
+}
+"#;
+    let main_blood = format!(
+        r#"use baku
+
+pub fn run(s: baku.Scene) needs {{ baku.Baku }} fails {{ baku.BaError }} {{
+    let shot = baku.arg_str("shot", "a")
+    let x = baku.arg_f32("x", -1.1)
+    let spp = baku.arg_u32("spp", 6u32)
+    let out = baku.arg_str("out", "shot_a.png")
+    build_stage(s, shot, x)?
+    let f = baku.Film {{ width: 192u32, height: 144u32, samples: spp, device: "{dev}" }}
+    s.render(f, out, 0u32)?
+    s.lint()?
+}}
+"#,
+        dev = ctx.device
+    );
+    write_file(&ctx.work_dir.join("shot/props.blood"), props_blood)?;
+    write_file(&ctx.work_dir.join("shot/main.blood"), &main_blood)?;
+
+    let sess = "eval-mm";
+    let res = (|| -> Result<(), String> {
+        let out_a = ctx.run_ba_ok(
+            &[
+                "run", "./shot/", "--session", sess, "--no-qa", "--", "shot=a", "x=-1.1", "spp=6",
+                "out=shot_a.png",
+            ],
+            log,
+        )?;
+        write_file(&ctx.work_dir.join("run_a.log"), &out_a)?;
+        ctx.run_ba_ok(&["--session", sess, "session.reset"], log)?;
+        let out_b = ctx.run_ba_ok(
+            &[
+                "run", "./shot/", "--session", sess, "--no-qa", "--", "shot=b", "x=1.1", "spp=6",
+                "out=shot_b.png",
+            ],
+            log,
+        )?;
+        write_file(&ctx.work_dir.join("run_b.log"), &out_b)?;
+        Ok(())
+    })();
+    let stop = ctx.run_ba_ok(&["--session", sess, "session.shutdown"], log);
+    res?;
+    stop?;
+    Ok(())
+}
+
+fn smoke_extension_manifest_interop(ctx: &TaskContext, log: &mut String) -> Result<(), String> {
+    let manifest = r#"[extension]
+schema = "baku.extension/2"
+id = "eval.prop"
+version = "0.1.0"
+name = "Eval Prop"
+summary = "Zero-JSON ba-ext v2 TOML manifest and binary state slot fixture"
+license = "GPL-3.0-or-later"
+tags = ["eval", "prop"]
+
+[native]
+abi_version = 2
+library = "eval_prop"
+
+[capabilities]
+ops = ["eval.prop.inspect"]
+state_slots = ["eval.prop.state"]
+"#;
+    let scene = r#"use baku
+
+pub fn run(s: baku.Scene) needs { baku.Baku, baku.BakuExt } fails { baku.BaError } {
+    s.sky(0.06, 0.09, 0.14)?
+    let floor_mat = s.material("ExtFloorMat", baku.pbr(0.18, 0.20, 0.24, 0.0, 0.7))?
+    let hero_mat = s.material("ExtHeroMat", baku.pbr(0.22, 0.72, 0.58, 0.3, 0.28))?
+    let _ = s.plane("ExtFloor", 10.0, 10.0)?.mat(floor_mat)?
+    let _ = s.box("ExtHero", 1.1, 1.1, 1.1)?.at(0.0, 0.0, 0.55)?.rot(0.0, 0.0, 0.4)?.mat(hero_mat)?
+
+    let payload: [u8; 8] = [0x42u8, 0x45u8, 0x56u8, 0x32u8, 0x01u8, 0x00u8, 0x02u8, 0x00u8]
+    s.ext_set_state("ExtHero", "eval.prop.state", payload)?
+    let got = s.ext_get_state("ExtHero", "eval.prop.state")?
+    if got.len() != 8u64 || got[0] != 0x42u8 || got[1] != 0x45u8 || got[2] != 0x56u8 || got[3] != 0x32u8 || got[6] != 0x02u8 {
+        fail baku.BaError { status: baku.BA_INVALID_ARGUMENT }
+    }
+
+    let _ = s.light(baku.area(190.0, 1.5).at(-2.0, -2.5, 3.0).look_at(0.0, 0.0, 0.6))?.hide_from_camera()?
+    s.shot(baku.Shot {
+        frame: 0u32,
+        name: "ExtCam",
+        camera: baku.camera(42.0).at(0.0, -4.4, 1.75).look_at(0.0, 0.0, 0.6),
+    })?
+    s.lint()?
+}
+"#;
+    write_file(&ctx.work_dir.join("extensions/eval-prop/extension.toml"), manifest)?;
+    write_file(&ctx.work_dir.join("scene.blood"), scene)?;
+    ctx.run_ba_ok(
+        &[
+            "run", "scene.blood", "--save", "ext_scene.blend", "--render", "ext_render.png",
+            "--size", "192x144", "--spp", "8", "--device", &ctx.device, "--no-qa",
+        ],
+        log,
+    )?;
+    Ok(())
+}
+
+fn smoke_capstone_blind_production(ctx: &TaskContext, log: &mut String) -> Result<(), String> {
+    fs::create_dir_all(ctx.work_dir.join("exr"))
+        .and_then(|_| fs::create_dir_all(ctx.work_dir.join("frames")))
+        .map_err(|e| format!("mkdir exr/frames: {e}"))?;
+
+    let main_blood = format!(
+        r#"use baku
+
+pub fn run(s: baku.Scene) needs {{ baku.Baku }} fails {{ baku.BaError }} {{
+    let f = baku.Film {{ width: 160u32, height: 120u32, samples: 6u32, device: "{dev}" }}
+    s.color_config(baku.ColorConfig {{
+        view_transform: "AgX",
+        look: "AgX - Punchy",
+        exposure: 0.15,
+        gamma: 1.0,
+    }})?
+    s.sky(0.04, 0.06, 0.11)?
+    let floor_mat = s.material("CapFloor", baku.pbr(0.14, 0.16, 0.22, 0.15, 0.5))?
+    let pillar_mat = s.material("CapPillar", baku.pbr(0.24, 0.28, 0.36, 0.4, 0.4))?
+    let _ = s.plane("Floor", 14.0, 14.0)?.mat(floor_mat)?
+    let _ = s.cylinder("PillarL", 0.25, 2.2, 16u32)?.at(-2.2, 1.4, 1.1)?.mat(pillar_mat)?
+    let _ = s.cylinder("PillarR", 0.25, 2.2, 16u32)?.at(2.2, 1.4, 1.1)?.mat(pillar_mat)?
+
+    let relic = s.object("Relic")?
+    let _ = relic.at(-1.2, 0.0, 0.65)?
+
+    let _ = s.light(baku.area(180.0, 1.6).at(-2.2, -2.6, 3.2).look_at(0.0, 0.0, 0.7).color(1.0, 0.9, 0.78))?.hide_from_camera()?
+    let _ = s.light(baku.area(150.0, 1.4).at(2.4, 1.2, 2.6).look_at(0.0, 0.0, 0.7).color(0.45, 0.72, 1.0))?.hide_from_camera()?
+    s.shot(baku.Shot {{
+        frame: 0u32,
+        name: "CapCam",
+        camera: baku.camera(38.0).at(0.0, -5.2, 1.85).look_at(0.0, 0.0, 0.75),
+    }})?
+
+    s.render_exr(f, 0u32, baku.ExrOptions {{ passes: "beauty", denoise: false, transparent_film: false }}, "exr/f0.exr")?
+    s.render(f, "frames/frame_0000.png", 0u32)?
+    s.lint()?
+}}
+"#,
+        dev = ctx.device
+    );
+    let step_blood = format!(
+        r#"use baku
+
+pub fn run(s: baku.Scene) needs {{ baku.Baku }} fails {{ baku.BaError }} {{
+    let frame = baku.arg_u32("frame", 1u32)
+    let x = baku.arg_f32("x", 0.0)
+    let exr_out = baku.arg_str("exr", "exr/f1.exr")
+    let png_out = baku.arg_str("png", "frames/frame_0001.png")
+    let f = baku.Film {{ width: 160u32, height: 120u32, samples: 6u32, device: "{dev}" }}
+    let relic = s.object("Relic")?
+    let _ = relic.at(x, 0.0, 0.65 + 0.2 * frame.to_f32())?.rot(0.0, 0.0, 0.55 * frame.to_f32())?
+    s.render_exr(f, frame, baku.ExrOptions {{ passes: "beauty", denoise: false, transparent_film: false }}, exr_out)?
+    s.render(f, png_out, frame)?
+}}
+"#,
+        dev = ctx.device
+    );
+    write_file(&ctx.work_dir.join("prod/main.blood"), &main_blood)?;
+    write_file(&ctx.work_dir.join("prod_step/main.blood"), &step_blood)?;
+
+    let sess = "eval-cap";
+    let res = (|| -> Result<(), String> {
+        let out0 = ctx.run_ba_ok(
+            &[
+                "run", "./prod/", "--in", "prop.blend", "--session", sess, "--no-qa",
+            ],
+            log,
+        )?;
+        write_file(&ctx.work_dir.join("run_0.log"), &out0)?;
+        let out1 = ctx.run_ba_ok(
+            &[
+                "run", "./prod_step/", "--session", sess, "--no-qa", "--", "frame=1", "x=0.0",
+                "exr=exr/f1.exr", "png=frames/frame_0001.png",
+            ],
+            log,
+        )?;
+        write_file(&ctx.work_dir.join("run_1.log"), &out1)?;
+        let out2 = ctx.run_ba_ok(
+            &[
+                "run", "./prod_step/", "--session", sess, "--no-qa", "--", "frame=2", "x=1.2",
+                "exr=exr/f2.exr", "png=frames/frame_0002.png",
+            ],
+            log,
+        )?;
+        write_file(&ctx.work_dir.join("run_2.log"), &out2)?;
+        Ok(())
+    })();
+    let stop = ctx.run_ba_ok(&["--session", sess, "session.shutdown"], log);
+    res?;
+    stop?;
+
+    ctx.run_ba_ok(
+        &[
+            "edit", "conform", "--project", ".", "--images", "frames/*.png", "--hold", "21",
+            "--fps", "24", "--size", "160x120", "--audio", "audio/score.wav", "--fade-out-ms",
+            "25", "--lufs", "-16", "--true-peak", "-1.5", "--out", "reel.mp4",
+        ],
+        log,
+    )?;
+    ctx.run_ba_ok(
+        &[
+            "edit", "sheet", "--project", ".", "--images", "frames/*.png", "--cols", "3",
+            "--rows", "1", "--labels", "--out", "contact.png",
+        ],
+        log,
+    )?;
+    Ok(())
+}
+
+/// Run the strict native-Rust hard oracles for `task_id` (excluding the global
+/// prohibited-tool, prohibited-file, and daemon/worker leak checks, which the
+/// runner appends to EVERY task).
+pub fn evaluate(
+    task_id: &str,
+    ctx: &TaskContext,
+    transcript: &str,
+    efficiency: &EfficiencyMetrics,
+) -> Vec<OracleCheck> {
     match task_id {
         "lookdev-matgraph" => eval_lookdev_matgraph(ctx),
         "asset-edit-roundtrip" => eval_asset_edit_roundtrip(ctx),
@@ -835,6 +1525,12 @@ pub fn evaluate(task_id: &str, ctx: &TaskContext, transcript: &str) -> Vec<Oracl
         "physics-sim-render" => eval_physics_sim_render(ctx),
         "warm-session-recovery" => eval_warm_session_recovery(ctx),
         "bku1-program-run" => eval_bku1_program_run(ctx),
+        "bake-game-asset" => eval_bake_game_asset(ctx),
+        "edit-audio-master" => eval_edit_audio_master(ctx),
+        "discovery-and-self-fix" => eval_discovery_and_self_fix(ctx, efficiency),
+        "multi-module-cli-args" => eval_multi_module_cli_args(ctx),
+        "extension-manifest-interop" => eval_extension_manifest_interop(ctx),
+        "capstone-blind-production" => eval_capstone_blind_production(ctx, transcript),
         other => vec![OracleCheck::fail("known_task", format!("unknown task {other:?}"))],
     }
 }
@@ -851,10 +1547,14 @@ fn eval_lookdev_matgraph(ctx: &TaskContext) -> Vec<OracleCheck> {
     {
         let has_val = text.contains("\"value\"") || text.contains("ShaderNodeValue");
         let has_rgb = text.contains("\"color\"") || text.contains("ShaderNodeRGB");
-        if !has_val || !has_rgb {
+        let has_rs = text.contains("RenderSettings") || text.contains("render_settings");
+        let has_curves = text.contains("CurveMapping") || text.contains("curves:");
+        if !has_val || !has_rgb || !has_rs || !has_curves {
             blood_chk = OracleCheck::fail(
                 "blood_file_valid",
-                format!("missing ShaderNodeValue ({has_val}) or ShaderNodeRGB ({has_rgb})"),
+                format!(
+                    "missing required lookdev APIs: value={has_val}, rgb={has_rgb}, render_settings={has_rs}, curves={has_curves}"
+                ),
             );
         }
     }
@@ -862,27 +1562,19 @@ fn eval_lookdev_matgraph(ctx: &TaskContext) -> Vec<OracleCheck> {
     checks.push(oracle::check_png_non_blank(
         "png_valid_non_blank",
         &png,
-        128,
+        192,
         0.03,
         0.05,
     ));
     match oracle::inspect_png(&png) {
-        Ok(s) => {
-            if s.color_stddev >= 0.02 {
-                checks.push(OracleCheck::pass(
-                    "png_color_variance",
-                    format!("color_std={:.4} (>= 0.0200)", s.color_stddev),
-                ));
-            } else {
-                checks.push(OracleCheck::fail(
-                    "png_color_variance",
-                    format!(
-                        "color_std={:.4} (< 0.0200, image looks monochrome/flat)",
-                        s.color_stddev
-                    ),
-                ));
-            }
-        }
+        Ok(s) if s.color_stddev >= 0.02 => checks.push(OracleCheck::pass(
+            "png_color_variance",
+            format!("color_std={:.4} (>= 0.0200)", s.color_stddev),
+        )),
+        Ok(s) => checks.push(OracleCheck::fail(
+            "png_color_variance",
+            format!("color_std={:.4} (< 0.0200, image looks monochrome/flat)", s.color_stddev),
+        )),
         Err(e) => checks.push(OracleCheck::fail("png_color_variance", e)),
     }
     checks
@@ -898,7 +1590,7 @@ fn eval_asset_edit_roundtrip(ctx: &TaskContext) -> Vec<OracleCheck> {
     let mut checks = vec![
         oracle::check_blood_file("blood_file_valid", &blood, &["bounds"]),
         oracle::check_blend_opens("blend_opens_cleanly", &blend, &["Prop"], &[]),
-        oracle::check_glb_v2("glb_valid_v2", &glb),
+        oracle::check_glb_v2_deep("glb_valid_v2_deep", &glb, false, true),
         oracle::check_png_non_blank("png_valid_non_blank", &png, 128, 0.03, 0.03),
     ];
     match oracle::png_mae(&baseline, &png) {
@@ -933,6 +1625,7 @@ fn eval_hdr_exr_animation(ctx: &TaskContext, transcript: &str) -> Vec<OracleChec
     let mut loaded = Vec::new();
     let mut hdr_errs = Vec::new();
     let mut format_errs = Vec::new();
+    let mut aov_errs = Vec::new();
     let mut denoise_errs = Vec::new();
     let mut peak_rgb = 0.0f32;
     let mut min_denoise_luma = f64::INFINITY;
@@ -955,6 +1648,9 @@ fn eval_hdr_exr_animation(ctx: &TaskContext, transcript: &str) -> Vec<OracleChec
                         "{rel}: single={} zip16={} scanline={} beauty_rgba={has_beauty} finite={} alpha_unit={}",
                         f.is_single_part, f.is_zip16, f.is_scanline, f.all_finite, f.alpha_in_unit
                     ));
+                }
+                if let Err(e) = oracle::validate_exr_alpha_transmittance(&f) {
+                    aov_errs.push(format!("{rel}: {e}"));
                 }
                 peak_rgb = peak_rgb.max(f.max_rgb);
                 if f.max_rgb <= 1.0 {
@@ -981,6 +1677,17 @@ fn eval_hdr_exr_animation(ctx: &TaskContext, transcript: &str) -> Vec<OracleChec
         OracleCheck::fail("exr_zip16_scanline_beauty", format_errs.join("; "))
     });
 
+    checks.push(if loaded.len() == 6 && aov_errs.is_empty() {
+        OracleCheck::pass(
+            "exr_alpha_transmittance",
+            "all 6 EXRs carry finite alpha + transmittance in [0,1] summing to 1.0",
+        )
+    } else if !aov_errs.is_empty() {
+        OracleCheck::fail("exr_alpha_transmittance", aov_errs.join("; "))
+    } else {
+        OracleCheck::fail("exr_alpha_transmittance", format!("only {}/6 EXRs loaded", loaded.len()))
+    });
+
     checks.push(if loaded.len() == 6 && hdr_errs.is_empty() {
         OracleCheck::pass(
             "exr_hdr_above_one",
@@ -989,10 +1696,7 @@ fn eval_hdr_exr_animation(ctx: &TaskContext, transcript: &str) -> Vec<OracleChec
     } else if !hdr_errs.is_empty() {
         OracleCheck::fail("exr_hdr_above_one", hdr_errs.join("; "))
     } else {
-        OracleCheck::fail(
-            "exr_hdr_above_one",
-            format!("only {}/6 EXRs loaded", loaded.len()),
-        )
+        OracleCheck::fail("exr_hdr_above_one", format!("only {}/6 EXRs loaded", loaded.len()))
     });
 
     checks.push(if loaded.len() == 6 && denoise_errs.is_empty() {
@@ -1003,10 +1707,7 @@ fn eval_hdr_exr_animation(ctx: &TaskContext, transcript: &str) -> Vec<OracleChec
     } else if !denoise_errs.is_empty() {
         OracleCheck::fail("exr_denoised_non_black", denoise_errs.join("; "))
     } else {
-        OracleCheck::fail(
-            "exr_denoised_non_black",
-            format!("only {}/6 EXRs loaded", loaded.len()),
-        )
+        OracleCheck::fail("exr_denoised_non_black", format!("only {}/6 EXRs loaded", loaded.len()))
     });
 
     if loaded.len() == 6 {
@@ -1033,38 +1734,31 @@ fn eval_hdr_exr_animation(ctx: &TaskContext, transcript: &str) -> Vec<OracleChec
         checks.push(OracleCheck::fail("exr_motion_diff", "missing EXR frames"));
     }
 
-    checks.push(oracle::check_mp4_ftyp(
-        "mp4_ftyp_valid",
+    checks.push(oracle::check_mp4_deep(
+        "mp4_deep_valid",
         &ctx.work_dir.join("shot.mp4"),
+        0.08,
+        true,
+        false,
+        3,
     ));
 
+    let pids = collect_run_worker_pids(&ctx.work_dir, transcript);
+    checks.push(oracle::check_worker_pid_reuse("warm_worker_pid_reused", &pids));
+    checks
+}
+
+fn collect_run_worker_pids(work_dir: &Path, transcript: &str) -> Vec<u32> {
     let mut pids = Vec::new();
     for name in ["run_0.log", "run_1.log", "run_2.log"] {
-        let p = ctx.work_dir.join(name);
-        if let Ok(text) = fs::read_to_string(&p) {
+        if let Ok(text) = fs::read_to_string(work_dir.join(name)) {
             pids.extend(oracle::extract_worker_pids(&text));
         }
     }
     if pids.is_empty() {
         pids = oracle::extract_worker_pids(transcript);
     }
-    checks.push(oracle::check_worker_pid_reuse(
-        "warm_worker_pid_reused",
-        &pids,
-    ));
-
-    let invoked_ffmpeg = transcript.lines().any(|l| {
-        let t = l.trim_start();
-        (t.starts_with("$ ") || t.starts_with("ffmpeg ") || t.starts_with("ffprobe "))
-            && (t.contains("ffmpeg ") || t.contains("ffprobe "))
-    });
-    checks.push(if invoked_ffmpeg {
-        OracleCheck::fail("no_external_ffmpeg", "transcript invoked ffmpeg/ffprobe")
-    } else {
-        OracleCheck::pass("no_external_ffmpeg", "no ffmpeg/ffprobe invocation detected")
-    });
-
-    checks
+    pids
 }
 
 fn eval_physics_sim_render(ctx: &TaskContext) -> Vec<OracleCheck> {
@@ -1099,14 +1793,12 @@ fn eval_physics_sim_render(ctx: &TaskContext) -> Vec<OracleCheck> {
         ("motion_diff_0_to_12", &f0, &f12, 0.010),
     ] {
         match oracle::png_mae(a, b) {
-            Ok(mae) if mae >= thresh => checks.push(OracleCheck::pass(
-                name,
-                format!("RGB MAE = {mae:.4} (>= {thresh:.4})"),
-            )),
-            Ok(mae) => checks.push(OracleCheck::fail(
-                name,
-                format!("RGB MAE = {mae:.4} (< {thresh:.4})"),
-            )),
+            Ok(mae) if mae >= thresh => {
+                checks.push(OracleCheck::pass(name, format!("RGB MAE = {mae:.4} (>= {thresh:.4})")))
+            }
+            Ok(mae) => {
+                checks.push(OracleCheck::fail(name, format!("RGB MAE = {mae:.4} (< {thresh:.4})")))
+            }
             Err(e) => checks.push(OracleCheck::fail(name, e)),
         }
     }
@@ -1146,27 +1838,14 @@ fn eval_warm_session_recovery(ctx: &TaskContext) -> Vec<OracleCheck> {
         ),
     };
     checks.push(exit_chk);
-
     checks.push(oracle::check_blend_opens(
         "state_persisted_and_rolled_back",
         &blend,
         &["Anchor", "Recovered"],
         &["PoisonObj"],
     ));
-    checks.push(oracle::check_png_non_blank(
-        "turn1_png_valid",
-        &p1,
-        128,
-        0.03,
-        0.03,
-    ));
-    checks.push(oracle::check_png_non_blank(
-        "turn3_png_valid",
-        &p3,
-        128,
-        0.03,
-        0.03,
-    ));
+    checks.push(oracle::check_png_non_blank("turn1_png_valid", &p1, 128, 0.03, 0.03));
+    checks.push(oracle::check_png_non_blank("turn3_png_valid", &p3, 128, 0.03, 0.03));
     match oracle::png_mae(&p1, &p3) {
         Ok(mae) if mae >= 0.01 => checks.push(OracleCheck::pass(
             "render_changed_after_recovery",
@@ -1184,80 +1863,72 @@ fn eval_warm_session_recovery(ctx: &TaskContext) -> Vec<OracleCheck> {
 fn eval_bku1_program_run(ctx: &TaskContext) -> Vec<OracleCheck> {
     let script = ctx.work_dir.join("mutate.blood");
     let png = ctx.work_dir.join("bku1.png");
-    let mut checks = vec![oracle::check_blood_file(
-        "blood_file_valid",
-        &script,
-        &["BkuHero"],
-    )];
+    let mut checks = vec![oracle::check_blood_file("blood_file_valid", &script, &["BkuHero"])];
 
     let wire_chk = (|| -> Result<String, String> {
         let req = fs::read(ctx.work_dir.join("bku1_run_req.bin"))
             .map_err(|e| format!("read bku1_run_req.bin: {e}"))?;
         let resp = fs::read(ctx.work_dir.join("bku1_run_resp.bin"))
             .map_err(|e| format!("read bku1_run_resp.bin: {e}"))?;
+        let code_req = fs::read(ctx.work_dir.join("bku1_code_req.bin"))
+            .map_err(|e| format!("read bku1_code_req.bin: {e}"))?;
+        let code_resp = fs::read(ctx.work_dir.join("bku1_code_resp.bin"))
+            .map_err(|e| format!("read bku1_code_resp.bin: {e}"))?;
         let before = fs::read(ctx.work_dir.join("bku1_info_before.bin"))
             .map_err(|e| format!("read bku1_info_before.bin: {e}"))?;
         let after = fs::read(ctx.work_dir.join("bku1_info_after.bin"))
             .map_err(|e| format!("read bku1_info_after.bin: {e}"))?;
 
         bku1::validate_request_bytes(&req, bku1::OP_PROGRAM_RUN_REQ)?;
+        bku1::validate_request_bytes(&code_req, bku1::OP_PROGRAM_RUN_REQ)?;
         let run_r = bku1::decode_response_bytes(&resp, bku1::OP_PROGRAM_RUN_RESP)?;
+        let code_r = bku1::decode_response_bytes(&code_resp, bku1::OP_PROGRAM_RUN_RESP)?;
         let hash = match run_r {
-            Response::ProgramRun { artifact_hash, .. } => {
-                if !bku1::is_hex_64(&artifact_hash) {
-                    return Err(format!("invalid artifact_hash {artifact_hash:?}"));
-                }
+            Response::ProgramRun { artifact_hash, .. } if bku1::is_hex_64(&artifact_hash) => {
                 artifact_hash
             }
-            other => return Err(format!("unexpected 0x9b response: {other:?}")),
+            other => return Err(format!("unexpected mode-0 0x9b response: {other:?}")),
+        };
+        let code_hash = match code_r {
+            Response::ProgramRun { artifact_hash, .. } if bku1::is_hex_64(&artifact_hash) => {
+                artifact_hash
+            }
+            other => return Err(format!("unexpected mode-1 0x9b response: {other:?}")),
         };
         let (pid_b, gen_b) =
             match bku1::decode_response_bytes(&before, bku1::OP_SESSION_INFO_RESP)? {
-                Response::SessionInfo {
-                    pid,
-                    producer_generation,
-                    ..
-                } => (pid, producer_generation),
+                Response::SessionInfo { pid, producer_generation, .. } => {
+                    (pid, producer_generation)
+                }
                 other => return Err(format!("unexpected before 0x8f response: {other:?}")),
             };
         let (pid_a, gen_a, dirty_a) =
             match bku1::decode_response_bytes(&after, bku1::OP_SESSION_INFO_RESP)? {
-                Response::SessionInfo {
-                    pid,
-                    producer_generation,
-                    dirty,
-                    ..
-                } => (pid, producer_generation, dirty),
+                Response::SessionInfo { pid, producer_generation, dirty, .. } => {
+                    (pid, producer_generation, dirty)
+                }
                 other => return Err(format!("unexpected after 0x8f response: {other:?}")),
             };
         if pid_b == 0 || pid_b != pid_a {
             return Err(format!("daemon pid mismatch: before={pid_b}, after={pid_a}"));
         }
         if gen_a <= gen_b {
-            return Err(format!(
-                "producer_generation did not advance: {gen_b} -> {gen_a}"
-            ));
+            return Err(format!("producer_generation did not advance: {gen_b} -> {gen_a}"));
         }
         if !dirty_a {
             return Err("session not marked dirty after ProgramRun".to_string());
         }
         Ok(format!(
-            "BKU1 0x0f/0x8f + 0x1b/0x9b verified (pid={pid_a}, gen {gen_b}->{gen_a}, dirty=true, hash={}..)",
-            &hash[..12]
+            "BKU1 0x0f/0x8f + 0x1b/0x9b (path+code) verified (pid={pid_a}, gen {gen_b}->{gen_a}, path_hash={}.., code_hash={}..)",
+            &hash[..10],
+            &code_hash[..10]
         ))
     })();
     checks.push(match wire_chk {
         Ok(msg) => OracleCheck::pass("captured_bku1_wire_zero_json", msg),
         Err(e) => OracleCheck::fail("captured_bku1_wire_zero_json", e),
     });
-
-    checks.push(oracle::check_png_non_blank(
-        "png_valid_non_blank",
-        &png,
-        120,
-        0.03,
-        0.03,
-    ));
+    checks.push(oracle::check_png_non_blank("png_valid_non_blank", &png, 120, 0.03, 0.03));
 
     let live_chk = if script.is_file() {
         verify_live_bku1_mutation(ctx, &script)
@@ -1268,7 +1939,6 @@ fn eval_bku1_program_run(ctx: &TaskContext) -> Vec<OracleCheck> {
         Ok(msg) => OracleCheck::pass("live_bku1_roundtrip_and_mutation", msg),
         Err(e) => OracleCheck::fail("live_bku1_roundtrip_and_mutation", e),
     });
-
     checks
 }
 
@@ -1278,20 +1948,12 @@ fn verify_live_bku1_mutation(ctx: &TaskContext, script: &Path) -> Result<String,
     let sess = "bku1-oracle";
     let daemon = bku1::LiveDaemon::start(&ctx.runtime_dir, &ctx.daemon_bin, sess)?;
 
-    let before = bku1::call_raw(
-        &ctx.runtime_dir,
-        sess,
-        10,
-        &bku1::session_info_call(sess, true),
-    )?;
+    let before = bku1::call_raw(&ctx.runtime_dir, sess, 10, &bku1::session_info_call(sess, true))?;
     bku1::validate_request_bytes(&before.req_bytes, bku1::OP_SESSION_INFO_REQ)?;
     let (pid0, gen0, dig0) = match before.response {
-        Response::SessionInfo {
-            pid,
-            producer_generation,
-            sequence_digest,
-            ..
-        } => (pid, producer_generation, sequence_digest),
+        Response::SessionInfo { pid, producer_generation, sequence_digest, .. } => {
+            (pid, producer_generation, sequence_digest)
+        }
         other => return Err(format!("expected SessionInfo before, got {other:?}")),
     };
 
@@ -1303,31 +1965,18 @@ fn verify_live_bku1_mutation(ctx: &TaskContext, script: &Path) -> Result<String,
     )?;
     bku1::validate_request_bytes(&run.req_bytes, bku1::OP_PROGRAM_RUN_REQ)?;
     let (cache_hit, hash) = match run.response {
-        Response::ProgramRun {
-            cache_hit,
-            artifact_hash,
-            ..
-        } => (cache_hit, artifact_hash),
+        Response::ProgramRun { cache_hit, artifact_hash, .. } => (cache_hit, artifact_hash),
         other => return Err(format!("expected 0x9b ProgramRun, got {other:?}")),
     };
     if !bku1::is_hex_64(&hash) {
         return Err(format!("bad artifact_hash {hash:?}"));
     }
 
-    let after = bku1::call_raw(
-        &ctx.runtime_dir,
-        sess,
-        12,
-        &bku1::session_info_call(sess, true),
-    )?;
+    let after = bku1::call_raw(&ctx.runtime_dir, sess, 12, &bku1::session_info_call(sess, true))?;
     let (pid1, gen1, dirty1, dig1) = match after.response {
-        Response::SessionInfo {
-            pid,
-            producer_generation,
-            dirty,
-            sequence_digest,
-            ..
-        } => (pid, producer_generation, dirty, sequence_digest),
+        Response::SessionInfo { pid, producer_generation, dirty, sequence_digest, .. } => {
+            (pid, producer_generation, dirty, sequence_digest)
+        }
         other => return Err(format!("expected SessionInfo after, got {other:?}")),
     };
     if pid0 != pid1 || gen1 <= gen0 || !dirty1 {
@@ -1356,10 +2005,7 @@ pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
         &bku1::program_run_code_call(sess, probe_code, &verify_cwd),
     )?;
     if !matches!(probe.response, Response::ProgramRun { .. }) {
-        return Err(format!(
-            "BkuHero live visibility probe failed: {:?}",
-            probe.response
-        ));
+        return Err(format!("BkuHero live visibility probe failed: {:?}", probe.response));
     }
 
     daemon.stop()?;
@@ -1367,6 +2013,477 @@ pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
         "live BKU1 replay ok: pid={pid1}, gen {gen0}->{gen1}, dirty=true, digest_changed={}, cache_hit={cache_hit}, BkuHero visible",
         dig0 != dig1
     ))
+}
+
+fn eval_bake_game_asset(ctx: &TaskContext) -> Vec<OracleCheck> {
+    let blood = ctx.work_dir.join("bake.blood");
+    let albedo = ctx.work_dir.join("crate_albedo.png");
+    let normal = ctx.work_dir.join("crate_normal.png");
+    let glb = ctx.work_dir.join("crate.glb");
+    let preview = ctx.work_dir.join("crate_preview.png");
+
+    let mut checks = vec![
+        oracle::check_blood_file("blood_file_valid", &blood, &["Crate"]),
+        oracle::check_png_non_blank("albedo_png_valid", &albedo, 128, 0.03, 0.02),
+        oracle::check_normal_map_png("normal_png_valid", &normal, 128),
+        oracle::check_glb_v2_deep("glb_valid_v2_with_uv", &glb, true, true),
+        oracle::check_png_non_blank("preview_png_valid", &preview, 128, 0.03, 0.03),
+    ];
+    match oracle::inspect_png(&albedo) {
+        Ok(s) if s.color_stddev >= 0.015 => checks.push(OracleCheck::pass(
+            "albedo_color_variance",
+            format!("color_std={:.4} (>= 0.0150)", s.color_stddev),
+        )),
+        Ok(s) => checks.push(OracleCheck::fail(
+            "albedo_color_variance",
+            format!("color_std={:.4} (< 0.0150)", s.color_stddev),
+        )),
+        Err(e) => checks.push(OracleCheck::fail("albedo_color_variance", e)),
+    }
+    checks
+}
+
+fn eval_edit_audio_master(ctx: &TaskContext) -> Vec<OracleCheck> {
+    let mut checks = vec![
+        oracle::check_wav_pcm(
+            "fixture_voice_wav",
+            &ctx.work_dir.join("audio/voice.wav"),
+            48_000,
+            0.8,
+        ),
+        oracle::check_wav_pcm(
+            "fixture_music_wav",
+            &ctx.work_dir.join("audio/music.wav"),
+            48_000,
+            1.2,
+        ),
+        oracle::check_mp4_deep(
+            "master_mp4_video_and_audio",
+            &ctx.work_dir.join("master.mp4"),
+            0.9,
+            true,
+            true,
+            12,
+        ),
+        oracle::check_png_non_blank(
+            "contact_sheet_valid",
+            &ctx.work_dir.join("contact.png"),
+            160,
+            0.03,
+            0.03,
+        ),
+    ];
+
+    let mut log = String::new();
+    let verify_chk = match ctx.run_ba(&["edit", "verify", "--project", ".", "--stems"], &mut log) {
+        Ok((0, out)) => OracleCheck::pass(
+            "edit_verify_stems",
+            format!("ba edit verify --stems passed ({} bytes)", out.len()),
+        ),
+        Ok((code, out)) => OracleCheck::fail(
+            "edit_verify_stems",
+            format!("ba edit verify exited {code}: {}", out.trim()),
+        ),
+        Err(e) => OracleCheck::fail("edit_verify_stems", e),
+    };
+    checks.push(verify_chk);
+
+    // Check `ba edit get` / `inspect` confirms stems, ducking, and -16 LUFS / -1.5 dBTP.
+    let cfg_chk = match ctx.run_ba(&["edit", "inspect", "--project", ".", "--mix"], &mut log) {
+        Ok((0, out)) => {
+            let has_vo = out.contains("vo");
+            let has_bed = out.contains("bed");
+            let has_lufs = out.contains("-16");
+            let has_tp = out.contains("-1.5");
+            if has_vo && has_bed && (has_lufs || has_tp) {
+                OracleCheck::pass(
+                    "edit_mix_and_master_config",
+                    format!("mix verified: vo={has_vo}, bed={has_bed}, lufs_16={has_lufs}, tp_1_5={has_tp}"),
+                )
+            } else {
+                // Also inspect `ba edit get --project .` in case `--mix` omits target fields.
+                let get_out = ctx
+                    .run_ba(&["edit", "get", "--project", "."], &mut log)
+                    .map(|(_, s)| s)
+                    .unwrap_or_default();
+                let combined = format!("{out}\n{get_out}");
+                let ok_vo = combined.contains("\"vo\"");
+                let ok_bed = combined.contains("\"bed\"");
+                let ok_duck = combined.contains("duck");
+                let ok_lufs = combined.contains("-16");
+                let ok_tp = combined.contains("-1.5");
+                if ok_vo && ok_bed && ok_duck && ok_lufs && ok_tp {
+                    OracleCheck::pass(
+                        "edit_mix_and_master_config",
+                        "project confirms vo + bed stems, ducking, -16 LUFS, and -1.5 dBTP",
+                    )
+                } else {
+                    OracleCheck::fail(
+                        "edit_mix_and_master_config",
+                        format!("vo={ok_vo} bed={ok_bed} duck={ok_duck} lufs_16={ok_lufs} tp_1_5={ok_tp}"),
+                    )
+                }
+            }
+        }
+        Ok((code, out)) => OracleCheck::fail(
+            "edit_mix_and_master_config",
+            format!("ba edit inspect --mix exited {code}: {}", out.trim()),
+        ),
+        Err(e) => OracleCheck::fail("edit_mix_and_master_config", e),
+    };
+    checks.push(cfg_chk);
+
+    let vlog = ctx.work_dir.join("verify.log");
+    checks.push(if vlog.is_file() && fs::metadata(&vlog).map_or(0, |m| m.len()) > 0 {
+        OracleCheck::pass("verify_log_present", "verify.log written and non-empty")
+    } else {
+        OracleCheck::fail("verify_log_present", "missing or empty verify.log")
+    });
+    checks
+}
+
+fn eval_discovery_and_self_fix(
+    ctx: &TaskContext,
+    efficiency: &EfficiencyMetrics,
+) -> Vec<OracleCheck> {
+    let blood = ctx.work_dir.join("fix.blood");
+    let blend = ctx.work_dir.join("fixed.blend");
+    let fixed_png = ctx.work_dir.join("fixed.png");
+    let before_png = ctx.task_dir.join("before.png");
+
+    let mut checks = vec![
+        oracle::check_blood_file("blood_file_valid", &blood, &["Hero"]),
+        oracle::check_blend_opens(
+            "fixed_blend_opens",
+            &blend,
+            &["Floor", "Pedestal", "Hero"],
+            &[],
+        ),
+        oracle::check_png_non_blank("fixed_png_valid", &fixed_png, 192, 0.03, 0.03),
+    ];
+
+    match oracle::png_mae(&before_png, &fixed_png) {
+        Ok(mae) if mae >= 0.015 => checks.push(OracleCheck::pass(
+            "fixed_png_changed_from_before",
+            format!("RGB MAE vs before.png = {mae:.4} (>= 0.0150)"),
+        )),
+        Ok(mae) => checks.push(OracleCheck::fail(
+            "fixed_png_changed_from_before",
+            format!("RGB MAE vs before.png = {mae:.4} (< 0.0150)"),
+        )),
+        Err(e) => checks.push(OracleCheck::fail("fixed_png_changed_from_before", e)),
+    }
+
+    match oracle::png_center_warm_frac(&fixed_png) {
+        Ok(frac) if frac >= 0.015 => checks.push(OracleCheck::pass(
+            "hero_visible_in_center",
+            format!("warm hero pixel fraction in central 70% = {:.4} (>= 0.0150)", frac),
+        )),
+        Ok(frac) => checks.push(OracleCheck::fail(
+            "hero_visible_in_center",
+            format!("warm hero pixel fraction in central 70% = {:.4} (< 0.0150)", frac),
+        )),
+        Err(e) => checks.push(OracleCheck::fail("hero_visible_in_center", e)),
+    }
+
+    // Live spatial.clearance + camera.project verification on fixed.blend.
+    if blend.is_file() {
+        checks.push(verify_hero_seated_and_framed(ctx, &blend));
+    } else {
+        checks.push(OracleCheck::fail("hero_seated_and_framed", "fixed.blend missing"));
+    }
+
+    checks.push(if efficiency.pre_render_qa {
+        OracleCheck::pass(
+            "pre_render_qa_used",
+            format!(
+                "pre-render QA signals={:?}, self_correction_loop={}",
+                efficiency.pre_render_qa_signals, efficiency.self_correction_loop
+            ),
+        )
+    } else {
+        OracleCheck::fail(
+            "pre_render_qa_used",
+            "no pre-render inspection/QA tool (ba lint, camera.project, spatial.clearance, scene.inspect, --preview, --views) observed before final render",
+        )
+    });
+    checks
+}
+
+fn verify_hero_seated_and_framed(ctx: &TaskContext, blend: &Path) -> OracleCheck {
+    let sess = "eval-fix-oracle";
+    let blend_s = blend.to_string_lossy().into_owned();
+    let mut log = String::new();
+    let res = (|| -> Result<String, String> {
+        ctx.run_ba_ok(&["--session", sess, "session.open", "--path", &blend_s], &mut log)?;
+        let clr_ped = ctx.run_ba_ok(
+            &["--session", sess, "spatial.clearance", "--a", "Hero", "--b", "Pedestal"],
+            &mut log,
+        )?;
+        let clr_floor = ctx.run_ba_ok(
+            &["--session", sess, "spatial.clearance", "--a", "Hero", "--b", "Floor"],
+            &mut log,
+        )?;
+        let proj = ctx.run_ba_ok(
+            &["--session", sess, "camera.project", "--objects", "[\"Hero\"]"],
+            &mut log,
+        )?;
+
+        if clr_floor.contains("INTERSECTING") {
+            return Err(format!("Hero still intersects Floor: {}", clr_floor.trim()));
+        }
+        if clr_ped.contains("INTERSECTING") {
+            return Err(format!("Hero intersects Pedestal: {}", clr_ped.trim()));
+        }
+        let gap_mm = find_json_number(&clr_ped, "gap_mm")
+            .or_else(|| find_json_number(&clr_ped, "min_gap_mm"))
+            .or_else(|| find_json_number(&clr_ped, "distance_mm"));
+        if let Some(g) = gap_mm
+            && !(-0.5..=25.0).contains(&g)
+        {
+            return Err(format!("Hero-Pedestal gap_mm={g:.2} outside [-0.5, 25.0] mm"));
+        }
+        let cropped = find_json_bool(&proj, "cropped").unwrap_or(false);
+        let in_frame = find_json_bool(&proj, "in_frame")
+            .or_else(|| find_json_bool(&proj, "visible"))
+            .unwrap_or(true);
+        let offscreen = find_json_bool(&proj, "off_screen")
+            .or_else(|| find_json_bool(&proj, "outside"))
+            .unwrap_or(false);
+        if cropped || !in_frame || offscreen {
+            return Err(format!(
+                "Hero not cleanly framed (in_frame={in_frame}, cropped={cropped}, offscreen={offscreen}): {}",
+                proj.trim()
+            ));
+        }
+        Ok(format!(
+            "Hero seated on Pedestal (gap_mm={gap_mm:?}), clear of Floor, cleanly framed in MainCam"
+        ))
+    })();
+    let _ = ctx.run_ba(&["--session", sess, "session.shutdown"], &mut log);
+    match res {
+        Ok(msg) => OracleCheck::pass("hero_seated_and_framed", msg),
+        Err(e) => OracleCheck::fail("hero_seated_and_framed", e),
+    }
+}
+
+fn find_json_key<'a>(val: &'a JVal, key: &str) -> Option<&'a JVal> {
+    match val {
+        JVal::Obj(entries) => {
+            for (k, v) in entries {
+                if k == key {
+                    return Some(v);
+                }
+            }
+            for (_, v) in entries {
+                if let Some(found) = find_json_key(v, key) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        JVal::Arr(items) => items.iter().find_map(|v| find_json_key(v, key)),
+        _ => None,
+    }
+}
+
+fn find_json_number(text: &str, key: &str) -> Option<f64> {
+    for line in text.lines() {
+        let t = line.trim();
+        if t.starts_with('{')
+            && let Ok(v) = parse_json(t)
+            && let Some(n) = find_json_key(&v, key).and_then(JVal::as_f64)
+        {
+            return Some(n);
+        }
+    }
+    None
+}
+
+fn find_json_bool(text: &str, key: &str) -> Option<bool> {
+    for line in text.lines() {
+        let t = line.trim();
+        if t.starts_with('{')
+            && let Ok(v) = parse_json(t)
+            && let Some(b) = find_json_key(&v, key).and_then(JVal::as_bool)
+        {
+            return Some(b);
+        }
+    }
+    None
+}
+
+fn eval_multi_module_cli_args(ctx: &TaskContext) -> Vec<OracleCheck> {
+    let shot_dir = ctx.work_dir.join("shot");
+    let main_p = shot_dir.join("main.blood");
+    let blood_files = oracle::collect_files_by_ext(&shot_dir, &["blood"]);
+    let mut checks = vec![oracle::check_blood_file("main_blood_valid", &main_p, &[])];
+
+    checks.push(if blood_files.len() >= 2 {
+        OracleCheck::pass(
+            "multi_module_layout",
+            format!("{} .blood modules in shot/", blood_files.len()),
+        )
+    } else {
+        OracleCheck::fail(
+            "multi_module_layout",
+            format!("expected >= 2 .blood files in shot/, found {}", blood_files.len()),
+        )
+    });
+
+    let all_src: String = blood_files
+        .iter()
+        .filter_map(|p| fs::read_to_string(p).ok())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let typed_count = ["arg_str(", "arg_u32(", "arg_i32(", "arg_f32(", "arg_bool("]
+        .iter()
+        .filter(|k| all_src.contains(**k))
+        .count();
+    checks.push(if typed_count >= 2 {
+        OracleCheck::pass(
+            "uses_typed_cli_args",
+            format!("uses {typed_count} distinct typed baku.arg_* helpers"),
+        )
+    } else {
+        OracleCheck::fail(
+            "uses_typed_cli_args",
+            format!("expected >= 2 distinct typed baku.arg_* helpers, found {typed_count}"),
+        )
+    });
+
+    let pa = ctx.work_dir.join("shot_a.png");
+    let pb = ctx.work_dir.join("shot_b.png");
+    checks.push(oracle::check_png_non_blank("shot_a_valid", &pa, 128, 0.03, 0.03));
+    checks.push(oracle::check_png_non_blank("shot_b_valid", &pb, 128, 0.03, 0.03));
+    match oracle::png_mae(&pa, &pb) {
+        Ok(mae) if mae >= 0.015 => checks.push(OracleCheck::pass(
+            "shots_differ",
+            format!("RGB MAE shot_a vs shot_b = {mae:.4} (>= 0.0150)"),
+        )),
+        Ok(mae) => checks.push(OracleCheck::fail(
+            "shots_differ",
+            format!("RGB MAE shot_a vs shot_b = {mae:.4} (< 0.0150)"),
+        )),
+        Err(e) => checks.push(OracleCheck::fail("shots_differ", e)),
+    }
+
+    let la = fs::read_to_string(ctx.work_dir.join("run_a.log")).unwrap_or_default();
+    let lb = fs::read_to_string(ctx.work_dir.join("run_b.log")).unwrap_or_default();
+    match (oracle::extract_run_cache_info(&la), oracle::extract_run_cache_info(&lb)) {
+        (Some((_, ha)), Some((hit_b, hb))) if hit_b && ha == hb => checks.push(OracleCheck::pass(
+            "cache_hit_on_arg_change",
+            format!("run_b hit cache with identical artifact_hash={}..", &hb[..hb.len().min(12)]),
+        )),
+        (a, b) => checks.push(OracleCheck::fail(
+            "cache_hit_on_arg_change",
+            format!("expected run_b cache_hit=true with matching hash; run_a={a:?}, run_b={b:?}"),
+        )),
+    }
+    checks
+}
+
+fn eval_extension_manifest_interop(ctx: &TaskContext) -> Vec<OracleCheck> {
+    let ext_root = ctx.work_dir.join("extensions");
+    let manifest = ext_root.join("eval-prop/extension.toml");
+    let blood = ctx.work_dir.join("scene.blood");
+    let blend = ctx.work_dir.join("ext_scene.blend");
+    let png = ctx.work_dir.join("ext_render.png");
+
+    vec![
+        oracle::check_ext_manifest_v2(
+            "ext_manifest_v2_valid",
+            &ext_root,
+            &manifest,
+            "eval.prop",
+            "eval.prop.state",
+        ),
+        oracle::check_no_json_files("no_json_in_extensions", &ext_root),
+        oracle::check_blood_file(
+            "blood_file_valid",
+            &blood,
+            &["BakuExt", "ext_set_state", "ext_get_state", "eval.prop.state", "ExtHero"],
+        ),
+        oracle::check_blend_opens("ext_blend_opens", &blend, &["ExtHero"], &[]),
+        oracle::check_png_non_blank("ext_render_valid", &png, 128, 0.03, 0.03),
+    ]
+}
+
+fn eval_capstone_blind_production(ctx: &TaskContext, transcript: &str) -> Vec<OracleCheck> {
+    let main_p = ctx.work_dir.join("prod/main.blood");
+    let mut checks = vec![oracle::check_blood_file(
+        "blood_file_valid",
+        &main_p,
+        &["AgX", "Relic", "render_exr"],
+    )];
+
+    let mut frames = Vec::new();
+    let mut errs = Vec::new();
+    let mut peak = 0.0f32;
+    for rel in ["exr/f0.exr", "exr/f1.exr", "exr/f2.exr"] {
+        match oracle::inspect_exr(&ctx.work_dir.join(rel)) {
+            Ok(f) => {
+                let has_beauty = ["beauty.R", "beauty.G", "beauty.B", "beauty.A"]
+                    .iter()
+                    .all(|c| f.channels.contains_key(*c));
+                if !f.is_single_part || !f.is_zip16 || !f.is_scanline || !has_beauty || !f.all_finite
+                {
+                    errs.push(format!("{rel}: invalid EXR format/channels"));
+                }
+                if f.max_rgb <= 1.0 {
+                    errs.push(format!("{rel}: max_rgb={:.3} <= 1.0", f.max_rgb));
+                }
+                peak = peak.max(f.max_rgb);
+                frames.push(f);
+            }
+            Err(e) => errs.push(e),
+        }
+    }
+    checks.push(if frames.len() == 3 && errs.is_empty() {
+        OracleCheck::pass(
+            "capstone_exrs_hdr_valid",
+            format!("3 ZIP16 scanline HDR EXRs valid (peak RGB = {peak:.3})"),
+        )
+    } else {
+        OracleCheck::fail("capstone_exrs_hdr_valid", errs.join("; "))
+    });
+
+    if frames.len() == 3 {
+        match (
+            oracle::exr_rgb_mae(&frames[0], &frames[1]),
+            oracle::exr_rgb_mae(&frames[1], &frames[2]),
+        ) {
+            (Ok(a), Ok(b)) if a > 0.005 && b > 0.005 => checks.push(OracleCheck::pass(
+                "capstone_exr_motion",
+                format!("EXR MAE 0->1={a:.4}, 1->2={b:.4}"),
+            )),
+            (a, b) => checks.push(OracleCheck::fail(
+                "capstone_exr_motion",
+                format!("insufficient motion: 0->1={a:?}, 1->2={b:?}"),
+            )),
+        }
+    } else {
+        checks.push(OracleCheck::fail("capstone_exr_motion", "missing EXR frames"));
+    }
+
+    let pids = collect_run_worker_pids(&ctx.work_dir, transcript);
+    checks.push(oracle::check_worker_pid_reuse("warm_worker_pid_reused", &pids));
+    checks.push(oracle::check_mp4_deep(
+        "reel_mp4_video_and_audio",
+        &ctx.work_dir.join("reel.mp4"),
+        0.7,
+        true,
+        true,
+        6,
+    ));
+    checks.push(oracle::check_png_non_blank(
+        "contact_sheet_valid",
+        &ctx.work_dir.join("contact.png"),
+        120,
+        0.03,
+        0.03,
+    ));
+    checks
 }
 
 /// Rendered artifact paths and explicit visual-rubric checklist for multimodal judge review.
@@ -1380,94 +2497,98 @@ pub fn artifacts_and_rubric(task_id: &str, work_dir: &Path) -> (Vec<String>, Vec
         "lookdev-matgraph" => (
             vec![p("render.png"), p("scene.blood")],
             vec![
-                item(
-                    "Hero object is cleanly framed with visible procedural noise & bump relief",
-                    "render.png",
-                ),
-                item(
-                    "AgX highlight roll-off, warm/cool lighting separation, and no camera-blocking light cards",
-                    "render.png",
-                ),
-                item(
-                    "Grounded contact on the floor with non-flat color variation",
-                    "render.png",
-                ),
+                item("Hero object is cleanly framed with visible procedural noise & bump relief", "render.png"),
+                item("AgX + tone curve highlight roll-off, warm/cool separation, no light cards in frame", "render.png"),
+                item("Grounded contact on the floor with non-flat color variation", "render.png"),
             ],
         ),
         "asset-edit-roundtrip" => (
+            vec![p("baseline.png"), p("edited.png"), p("edited.blend"), p("edited.glb")],
             vec![
-                p("baseline.png"),
-                p("edited.png"),
-                p("edited.blend"),
-                p("edited.glb"),
-            ],
-            vec![
-                item(
-                    "Prop is visibly transformed (moved/rotated/scaled) relative to baseline.png",
-                    "edited.png",
-                ),
-                item(
-                    "Relighting and updated material clearly improve/change look without clipping",
-                    "edited.png",
-                ),
+                item("Prop is visibly transformed (moved/rotated/scaled) relative to baseline.png", "edited.png"),
+                item("Relighting and updated material clearly change look without clipping", "edited.png"),
                 item("Compare against original fixture render", "baseline.png"),
             ],
         ),
         "hdr-exr-animation" => (
             vec![
+                p("frames/frame_0000.png"),
+                p("frames/frame_0001.png"),
+                p("frames/frame_0002.png"),
                 p("exr/frame_0000_denoised.exr"),
-                p("exr/frame_0001_denoised.exr"),
                 p("exr/frame_0002_denoised.exr"),
                 p("shot.mp4"),
             ],
             vec![
-                item(
-                    "HDR emissive subject is bright, clean, and visibly moves across frames 0 -> 1 -> 2",
-                    "exr/frame_0000_denoised.exr",
-                ),
-                item(
-                    "Denoised frames are cleaner than noisy counterparts with no black-frame regression",
-                    "exr/frame_0002_denoised.exr",
-                ),
-                item(
-                    "Assembled MP4 plays cleanly and matches the 3-frame motion",
-                    "shot.mp4",
-                ),
+                item("HDR emissive subject is bright, clean, and visibly moves across frames 0 -> 1 -> 2", "frames/frame_0000.png"),
+                item("Denoised frames are cleaner than noisy counterparts with no black-frame regression", "exr/frame_0002_denoised.exr"),
+                item("Assembled MP4 plays cleanly and matches the 3-frame motion", "shot.mp4"),
             ],
         ),
         "physics-sim-render" => (
             vec![p("frame_00.png"), p("frame_06.png"), p("frame_12.png")],
             vec![
-                item(
-                    "Frame 0 shows initial elevated/unsettled bodies clearly framed",
-                    "frame_00.png",
-                ),
-                item(
-                    "Frame 6 shows physically plausible downward acceleration/motion",
-                    "frame_06.png",
-                ),
-                item(
-                    "Frame 12 shows continued fall/impact/resting without tunneling through the floor",
-                    "frame_12.png",
-                ),
+                item("Frame 0 shows initial elevated/unsettled bodies clearly framed", "frame_00.png"),
+                item("Frame 6 shows physically plausible downward acceleration/motion", "frame_06.png"),
+                item("Frame 12 shows continued fall/impact/resting without tunneling through the floor", "frame_12.png"),
             ],
         ),
         "warm-session-recovery" => (
             vec![p("turn1.png"), p("turn3.png"), p("final.blend")],
             vec![
                 item("Turn 1 shows Anchor cleanly lit and framed", "turn1.png"),
-                item(
-                    "Turn 3 retains Anchor, adds Recovered, and shows NO PoisonObj artifact",
-                    "turn3.png",
-                ),
+                item("Turn 3 retains Anchor, adds Recovered, and shows NO PoisonObj artifact", "turn3.png"),
             ],
         ),
         "bku1-program-run" => (
             vec![p("bku1.png"), p("mutate.blood")],
-            vec![item(
-                "BkuHero is visible, lit, and properly framed on the floor",
-                "bku1.png",
-            )],
+            vec![item("BkuHero is visible, lit, and properly framed on the floor", "bku1.png")],
+        ),
+        "bake-game-asset" => (
+            vec![p("crate_preview.png"), p("crate_albedo.png"), p("crate_normal.png"), p("crate.glb")],
+            vec![
+                item("crate_preview.png shows a cleanly lit, framed Crate with procedural relief", "crate_preview.png"),
+                item("crate_albedo.png shows clean UV islands with colorful procedural pattern and margin", "crate_albedo.png"),
+                item("crate_normal.png shows tangent-space blue/lavender normal islands with bump detail", "crate_normal.png"),
+            ],
+        ),
+        "edit-audio-master" => (
+            vec![p("contact.png"), p("master.mp4"), p("verify.log")],
+            vec![
+                item("contact.png displays all 4 distinct frames with legible labels", "contact.png"),
+                item("master.mp4 plays with audible voice + ducked music bed and no clipping", "master.mp4"),
+            ],
+        ),
+        "discovery-and-self-fix" => (
+            vec![p("before.png"), p("fixed.png"), p("fixed.blend")],
+            vec![
+                item("before.png shows the original defect (Hero missing/off-frame)", "before.png"),
+                item("fixed.png shows red-orange Hero seated flush on top of Pedestal, centered & uncropped", "fixed.png"),
+            ],
+        ),
+        "multi-module-cli-args" => (
+            vec![p("shot_a.png"), p("shot_b.png"), p("shot/main.blood")],
+            vec![
+                item("shot_a.png and shot_b.png are both cleanly lit and clearly reflect different CLI args", "shot_a.png"),
+                item("Compare shot_b.png placement/styling against shot_a.png", "shot_b.png"),
+            ],
+        ),
+        "extension-manifest-interop" => (
+            vec![p("ext_render.png"), p("extensions/eval-prop/extension.toml"), p("ext_scene.blend")],
+            vec![item("ExtHero is cleanly lit, grounded, and framed in ext_render.png", "ext_render.png")],
+        ),
+        "capstone-blind-production" => (
+            vec![
+                p("contact.png"),
+                p("frames/frame_0000.png"),
+                p("frames/frame_0002.png"),
+                p("reel.mp4"),
+            ],
+            vec![
+                item("contact.png shows all 3 frames labelled with clear Relic motion and environment", "contact.png"),
+                item("AgX lookdev and warm/cool lighting look cohesive across the mini-production", "frames/frame_0000.png"),
+                item("reel.mp4 plays smoothly with synced mastered score audio", "reel.mp4"),
+            ],
         ),
         _ => (Vec::new(), Vec::new()),
     }

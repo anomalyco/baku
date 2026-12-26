@@ -181,6 +181,7 @@ version = "0.7.5"
 dependencies = [
  "ba-commands",
  "ba-core",
+ "ba-ext",
  "ba-imaging",
  "ba-protocol",
  "ba-spec",

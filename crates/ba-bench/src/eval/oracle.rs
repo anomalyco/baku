@@ -1,15 +1,18 @@
 //! Strict native-Rust hard oracles for `ba-bench eval`.
 //!
-//! Zero JSON, zero Python, zero JS, zero `ffmpeg`/`ffprobe`. Uses `image`,
-//! `exr`, `ba_commands::NativeEngine`, and direct binary header parsing.
+//! Zero external JSON crate, zero Python, zero JS, zero `ffmpeg`/`ffprobe`. Uses
+//! `image`, `exr`, `ba_commands::NativeEngine`, `ba_ext::native_v2`, the
+//! in-memory `opencode::parse_json` (strictly for external glTF 2.0 JSON chunks
+//! and `ba` CLI stdout envelopes), and direct binary container parsing.
 
+use super::opencode::{JVal, parse_json};
 use super::scorecard::{DaemonLeakSummary, OracleCheck};
 use ba_commands::NativeEngine;
 use ba_core::dom::Kind;
 use exr::prelude::read_first_flat_layer_from_file;
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -18,10 +21,11 @@ pub struct PngStats {
     pub height: u32,
     pub mean_luma: f64,
     pub luma_stddev: f64,
-    /// Mean per-pixel chromatic spread (`max(r,g,b) - min(r,g,b)`) plus
-    /// channel-difference stddev so flat greyscale renders fail color checks.
+    /// Channel-difference stddev so flat greyscale renders fail color checks.
     pub color_stddev: f64,
     pub non_black_frac: f64,
+    /// Mean RGB computed over non-black pixels (`luma > 0.02`).
+    pub active_mean_rgb: [f64; 3],
 }
 
 pub fn inspect_png(path: &Path) -> Result<PngStats, String> {
@@ -43,6 +47,9 @@ pub fn inspect_png(path: &Path) -> Result<PngStats, String> {
     let mut sum_rb = 0.0f64;
     let mut sum_rb_sq = 0.0f64;
     let mut non_black = 0usize;
+    let mut act_r = 0.0f64;
+    let mut act_g = 0.0f64;
+    let mut act_b = 0.0f64;
 
     for px in img.pixels() {
         let r = px[0] as f64 / 255.0;
@@ -59,6 +66,9 @@ pub fn inspect_png(path: &Path) -> Result<PngStats, String> {
         sum_rb_sq += rb * rb;
         if luma > 0.02 {
             non_black += 1;
+            act_r += r;
+            act_g += g;
+            act_b += b;
         }
     }
     let nf = n as f64;
@@ -69,6 +79,12 @@ pub fn inspect_png(path: &Path) -> Result<PngStats, String> {
     let rg_var = (sum_rg_sq / nf - mean_rg * mean_rg).max(0.0);
     let rb_var = (sum_rb_sq / nf - mean_rb * mean_rb).max(0.0);
     let color_stddev = ((rg_var + rb_var) * 0.5).sqrt();
+    let active_mean_rgb = if non_black > 0 {
+        let nb = non_black as f64;
+        [act_r / nb, act_g / nb, act_b / nb]
+    } else {
+        [0.0, 0.0, 0.0]
+    };
     Ok(PngStats {
         width,
         height,
@@ -76,6 +92,7 @@ pub fn inspect_png(path: &Path) -> Result<PngStats, String> {
         luma_stddev: luma_var.sqrt(),
         color_stddev,
         non_black_frac: non_black as f64 / nf,
+        active_mean_rgb,
     })
 }
 
@@ -104,6 +121,41 @@ pub fn png_mae(a: &Path, b: &Path) -> Result<f64, String> {
         }
     }
     Ok(sum / (n * 3) as f64)
+}
+
+/// Fraction of pixels in the central 70%×70% of `path` that are strongly warm/red
+/// (used to verify the crimson/orange `Hero` is actually visible in-frame).
+pub fn png_center_warm_frac(path: &Path) -> Result<f64, String> {
+    let img = image::open(path)
+        .map_err(|e| format!("decode PNG {}: {e}", path.display()))?
+        .to_rgb8();
+    let (w, h) = img.dimensions();
+    if w < 8 || h < 8 {
+        return Err(format!("PNG too small: {w}x{h}"));
+    }
+    let x0 = (w as f64 * 0.15) as u32;
+    let x1 = (w as f64 * 0.85) as u32;
+    let y0 = (h as f64 * 0.15) as u32;
+    let y1 = (h as f64 * 0.85) as u32;
+    let mut total = 0usize;
+    let mut warm = 0usize;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let px = img.get_pixel(x, y);
+            let r = px[0] as f64 / 255.0;
+            let g = px[1] as f64 / 255.0;
+            let b = px[2] as f64 / 255.0;
+            total += 1;
+            if r > 0.25 && (r - b) > 0.15 && (r - g) > 0.08 {
+                warm += 1;
+            }
+        }
+    }
+    Ok(if total > 0 {
+        warm as f64 / total as f64
+    } else {
+        0.0
+    })
 }
 
 pub fn check_png_non_blank(
@@ -143,6 +195,39 @@ pub fn check_png_non_blank(
     }
 }
 
+/// Verify a baked tangent-space normal map PNG (non-empty and blue-dominant on
+/// active UV texels, with visible non-flat variation or valid `(0.5, 0.5, 1.0)` baseline).
+pub fn check_normal_map_png(name: &str, path: &Path, min_dim: u32) -> OracleCheck {
+    match inspect_png(path) {
+        Ok(s) => {
+            if s.width < min_dim || s.height < min_dim {
+                return OracleCheck::fail(
+                    name,
+                    format!("{}x{} smaller than {min_dim}x{min_dim}", s.width, s.height),
+                );
+            }
+            let [r, g, b] = s.active_mean_rgb;
+            if s.non_black_frac < 0.05 || b < 0.55 || b < r || b < g {
+                return OracleCheck::fail(
+                    name,
+                    format!(
+                        "{}x{} does not look like a tangent-space normal map: non_black={:.3}, active_rgb=({r:.3},{g:.3},{b:.3})",
+                        s.width, s.height, s.non_black_frac
+                    ),
+                );
+            }
+            OracleCheck::pass(
+                name,
+                format!(
+                    "{}x{} tangent normal map ok: non_black={:.3}, active_rgb=({r:.3},{g:.3},{b:.3}), luma_std={:.4}",
+                    s.width, s.height, s.non_black_frac, s.luma_stddev
+                ),
+            )
+        }
+        Err(e) => OracleCheck::fail(name, e),
+    }
+}
+
 pub fn check_blood_file(name: &str, path: &Path, required_all: &[&str]) -> OracleCheck {
     let text = match fs::read_to_string(path) {
         Ok(t) => t,
@@ -175,6 +260,7 @@ pub fn check_blood_file(name: &str, path: &Path, required_all: &[&str]) -> Oracl
 }
 
 /// Verify a binary glTF 2.0 (`.glb`) container header and chunk framing.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn check_glb_v2(name: &str, path: &Path) -> OracleCheck {
     let bytes = match fs::read(path) {
         Ok(b) => b,
@@ -230,6 +316,145 @@ pub fn check_glb_v2(name: &str, path: &Path) -> OracleCheck {
     OracleCheck::pass(
         name,
         format!("glTF v2, {} bytes, {chunks} chunk(s)", bytes.len()),
+    )
+}
+
+/// Deep binary glTF 2.0 (`.glb`) validator (pure-Rust in-memory parser).
+/// Verifies header, 4-byte chunk alignment, `JSON` chunk 0, `BIN\0` chunk 1,
+/// `asset.version == "2.0"`, non-empty `meshes` with `POSITION`, buffer bounds,
+/// and optional `TEXCOORD_0` UV and `materials` presence.
+pub fn check_glb_v2_deep(
+    name: &str,
+    path: &Path,
+    require_uv: bool,
+    require_material: bool,
+) -> OracleCheck {
+    let bytes = match fs::read(path) {
+        Ok(b) => b,
+        Err(e) => return OracleCheck::fail(name, format!("read {}: {e}", path.display())),
+    };
+    if bytes.len() < 20 || &bytes[0..4] != b"glTF" {
+        return OracleCheck::fail(name, format!("invalid GLB header ({} bytes)", bytes.len()));
+    }
+    let version = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    if version != 2 {
+        return OracleCheck::fail(name, format!("expected GLB version 2, got {version}"));
+    }
+    let total_len = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+    if total_len != bytes.len() {
+        return OracleCheck::fail(
+            name,
+            format!("GLB header length {total_len} != file length {}", bytes.len()),
+        );
+    }
+    let mut off = 12usize;
+    let mut json_chunk: Option<&[u8]> = None;
+    let mut bin_len: usize = 0;
+    let mut chunk_idx = 0usize;
+    while off < bytes.len() {
+        if off + 8 > bytes.len() {
+            return OracleCheck::fail(name, format!("truncated GLB chunk header at {off}"));
+        }
+        let clen = u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+            as usize;
+        let ctype = &bytes[off + 4..off + 8];
+        if !clen.is_multiple_of(4) {
+            return OracleCheck::fail(
+                name,
+                format!("GLB chunk {chunk_idx} length {clen} is not 4-byte aligned"),
+            );
+        }
+        let Some(end) = off.checked_add(8).and_then(|v| v.checked_add(clen)) else {
+            return OracleCheck::fail(name, "GLB chunk length overflow");
+        };
+        if end > bytes.len() {
+            return OracleCheck::fail(name, format!("GLB chunk {chunk_idx} exceeds file bounds"));
+        }
+        if chunk_idx == 0 {
+            if ctype != b"JSON" || clen == 0 {
+                return OracleCheck::fail(name, format!("GLB chunk 0 must be non-empty JSON, got {ctype:?}"));
+            }
+            json_chunk = Some(&bytes[off + 8..end]);
+        } else if chunk_idx == 1 && ctype == b"BIN\0" {
+            bin_len = clen;
+        }
+        chunk_idx += 1;
+        off = end;
+    }
+    let Some(jbytes) = json_chunk else {
+        return OracleCheck::fail(name, "GLB missing JSON chunk");
+    };
+    let Ok(jstr) = std::str::from_utf8(jbytes) else {
+        return OracleCheck::fail(name, "GLB JSON chunk is not valid UTF-8");
+    };
+    let root = match parse_json(jstr) {
+        Ok(v) => v,
+        Err(e) => return OracleCheck::fail(name, format!("GLB JSON chunk parse error: {e}")),
+    };
+    let asset_ver = root
+        .get("asset")
+        .and_then(|a| a.get("version"))
+        .and_then(JVal::as_str);
+    if asset_ver != Some("2.0") {
+        return OracleCheck::fail(name, format!("GLB asset.version = {asset_ver:?}, expected \"2.0\""));
+    }
+    let meshes = root.get("meshes").and_then(JVal::as_array).unwrap_or(&[]);
+    if meshes.is_empty() {
+        return OracleCheck::fail(name, "GLB contains 0 meshes");
+    }
+    let mut prim_count = 0usize;
+    let mut has_pos = false;
+    let mut has_uv = false;
+    for m in meshes {
+        if let Some(prims) = m.get("primitives").and_then(JVal::as_array) {
+            for p in prims {
+                prim_count += 1;
+                if let Some(attrs) = p.get("attributes") {
+                    if attrs.get("POSITION").is_some() {
+                        has_pos = true;
+                    }
+                    if attrs.get("TEXCOORD_0").is_some() {
+                        has_uv = true;
+                    }
+                }
+            }
+        }
+    }
+    if prim_count == 0 || !has_pos {
+        return OracleCheck::fail(name, format!("GLB meshes missing POSITION primitive (prims={prim_count})"));
+    }
+    if let Some(buffers) = root.get("buffers").and_then(JVal::as_array)
+        && let Some(b0) = buffers.first()
+        && b0.get("uri").is_none()
+        && let Some(blen) = b0.get("byteLength").and_then(JVal::as_u64)
+        && blen as usize > bin_len
+    {
+        return OracleCheck::fail(
+            name,
+            format!("GLB buffer[0].byteLength ({blen}) > BIN chunk ({bin_len})"),
+        );
+    }
+    let mat_count = root
+        .get("materials")
+        .and_then(JVal::as_array)
+        .map_or(0, <[JVal]>::len);
+    let tex_count = root
+        .get("textures")
+        .and_then(JVal::as_array)
+        .map_or(0, <[JVal]>::len);
+    if require_uv && !has_uv {
+        return OracleCheck::fail(name, "GLB missing TEXCOORD_0 UV attribute on all primitives");
+    }
+    if require_material && mat_count == 0 {
+        return OracleCheck::fail(name, "GLB contains 0 materials");
+    }
+    OracleCheck::pass(
+        name,
+        format!(
+            "glTF 2.0 valid ({} bytes, bin={bin_len}, meshes={}, prims={prim_count}, uv={has_uv}, materials={mat_count}, textures={tex_count})",
+            bytes.len(),
+            meshes.len()
+        ),
     )
 }
 
@@ -381,6 +606,34 @@ pub fn inspect_exr(path: &Path) -> Result<ExrFrame, String> {
     })
 }
 
+/// Verify an EXR frame carries `alpha` and `transmittance` channels that are
+/// finite, in `[0, 1]`, and satisfy `alpha + transmittance ≈ 1.0`.
+pub fn validate_exr_alpha_transmittance(frame: &ExrFrame) -> Result<(), String> {
+    let alpha = frame
+        .channels
+        .get("alpha")
+        .ok_or_else(|| "missing `alpha` channel".to_string())?;
+    let trans = frame
+        .channels
+        .get("transmittance")
+        .ok_or_else(|| "missing `transmittance` channel".to_string())?;
+    if alpha.len() != trans.len() {
+        return Err("alpha/transmittance length mismatch".to_string());
+    }
+    let mut max_err = 0.0f32;
+    for (&a, &t) in alpha.iter().zip(trans.iter()) {
+        if !a.is_finite() || !t.is_finite() || !(0.0..=1.0).contains(&a) || !(0.0..=1.0).contains(&t)
+        {
+            return Err(format!("out-of-range alpha={a}, transmittance={t}"));
+        }
+        max_err = max_err.max((a + t - 1.0).abs());
+    }
+    if max_err > 1e-3 {
+        return Err(format!("max |alpha + transmittance - 1| = {max_err:.5} > 0.001"));
+    }
+    Ok(())
+}
+
 pub fn exr_rgb_mae(a: &ExrFrame, b: &ExrFrame) -> Result<f64, String> {
     if (a.width, a.height) != (b.width, b.height) {
         return Err(format!(
@@ -406,101 +659,559 @@ pub fn exr_rgb_mae(a: &ExrFrame, b: &ExrFrame) -> Result<f64, String> {
     Ok(sum / (n * 3) as f64)
 }
 
-/// Pure-Rust ISO BMFF / MP4 box validator (no `ffprobe` / `ffmpeg`).
-/// Verifies `ftyp` is the first box with a valid major brand and that both
-/// `moov` and `mdat` top-level boxes are present and non-empty.
-pub fn check_mp4_ftyp(name: &str, path: &Path) -> OracleCheck {
-    let bytes = match fs::read(path) {
-        Ok(b) => b,
-        Err(e) => return OracleCheck::fail(name, format!("read {}: {e}", path.display())),
-    };
-    if bytes.len() < 16 {
-        return OracleCheck::fail(name, format!("MP4 too small: {} bytes", bytes.len()));
-    }
-    let mut off = 0usize;
-    let mut first = true;
-    let mut brand = String::new();
-    let mut has_moov = false;
-    let mut has_mdat = false;
-    let mut mdat_payload = 0usize;
+#[derive(Debug, Clone, PartialEq)]
+pub struct Mp4Info {
+    pub brand: String,
+    pub total_bytes: usize,
+    pub has_moov: bool,
+    pub has_mdat: bool,
+    pub mdat_payload: usize,
+    pub duration_secs: Option<f64>,
+    pub video_tracks: usize,
+    pub audio_tracks: usize,
+    pub video_samples: u64,
+    pub audio_samples: u64,
+}
 
-    while off < bytes.len() {
-        if off + 8 > bytes.len() {
-            return OracleCheck::fail(name, format!("truncated MP4 box header at offset {off}"));
+type Mp4Box<'a> = ([u8; 4], &'a [u8]);
+
+fn iter_mp4_boxes(buf: &[u8]) -> Result<Vec<Mp4Box<'_>>, String> {
+    let mut out = Vec::new();
+    let mut off = 0usize;
+    while off < buf.len() {
+        if off + 8 > buf.len() {
+            return Err(format!("truncated MP4 box header at offset {off}"));
         }
-        let size32 =
-            u32::from_be_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]);
-        let kind = &bytes[off + 4..off + 8];
+        let size32 = u32::from_be_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]);
+        let kind = [buf[off + 4], buf[off + 5], buf[off + 6], buf[off + 7]];
         let (box_size, header_len) = match size32 {
-            0 => (bytes.len() - off, 8usize),
+            0 => (buf.len() - off, 8usize),
             1 => {
-                if off + 16 > bytes.len() {
-                    return OracleCheck::fail(name, format!("truncated MP4 largesize at {off}"));
+                if off + 16 > buf.len() {
+                    return Err(format!("truncated MP4 largesize at {off}"));
                 }
                 let s64 = u64::from_be_bytes([
-                    bytes[off + 8],
-                    bytes[off + 9],
-                    bytes[off + 10],
-                    bytes[off + 11],
-                    bytes[off + 12],
-                    bytes[off + 13],
-                    bytes[off + 14],
-                    bytes[off + 15],
+                    buf[off + 8],
+                    buf[off + 9],
+                    buf[off + 10],
+                    buf[off + 11],
+                    buf[off + 12],
+                    buf[off + 13],
+                    buf[off + 14],
+                    buf[off + 15],
                 ]);
-                let Ok(sz) = usize::try_from(s64) else {
-                    return OracleCheck::fail(name, "MP4 largesize overflow");
-                };
+                let sz = usize::try_from(s64).map_err(|_| "MP4 largesize overflow".to_string())?;
                 (sz, 16usize)
             }
             n => (n as usize, 8usize),
         };
-        if box_size < header_len || off.checked_add(box_size).is_none_or(|end| end > bytes.len()) {
-            return OracleCheck::fail(
-                name,
-                format!("invalid MP4 box size {box_size} at offset {off} (file {})", bytes.len()),
-            );
+        if box_size < header_len || off.checked_add(box_size).is_none_or(|end| end > buf.len()) {
+            return Err(format!(
+                "invalid MP4 box size {box_size} at offset {off} (len {})",
+                buf.len()
+            ));
         }
-        if first {
-            if kind != b"ftyp" {
-                return OracleCheck::fail(
-                    name,
-                    format!("first MP4 box is {:?}, expected b\"ftyp\"", kind),
-                );
-            }
-            if box_size < header_len + 8 {
-                return OracleCheck::fail(name, format!("ftyp box too short: {box_size} bytes"));
-            }
-            let b_slice = &bytes[off + header_len..off + header_len + 4];
-            if !b_slice.iter().all(|c| c.is_ascii_graphic() || *c == b' ') {
-                return OracleCheck::fail(name, format!("non-ASCII ftyp major brand: {b_slice:?}"));
-            }
-            brand = String::from_utf8_lossy(b_slice).into_owned();
-            first = false;
-        } else if kind == b"moov" && box_size > header_len {
-            has_moov = true;
-        } else if kind == b"mdat" && box_size > header_len {
-            has_mdat = true;
-            mdat_payload += box_size - header_len;
-        }
+        out.push((kind, &buf[off + header_len..off + box_size]));
         off += box_size;
     }
-    if !has_moov || !has_mdat {
+    Ok(out)
+}
+
+fn parse_mvhd_duration(body: &[u8]) -> Option<f64> {
+    let ver = *body.first()?;
+    if ver == 0 && body.len() >= 20 {
+        let timescale = u32::from_be_bytes([body[12], body[13], body[14], body[15]]) as f64;
+        let dur = u32::from_be_bytes([body[16], body[17], body[18], body[19]]) as f64;
+        (timescale > 0.0).then_some(dur / timescale)
+    } else if ver == 1 && body.len() >= 32 {
+        let timescale = u32::from_be_bytes([body[20], body[21], body[22], body[23]]) as f64;
+        let dur = u64::from_be_bytes([
+            body[24], body[25], body[26], body[27], body[28], body[29], body[30], body[31],
+        ]) as f64;
+        (timescale > 0.0).then_some(dur / timescale)
+    } else {
+        None
+    }
+}
+
+fn parse_trak(body: &[u8]) -> (Option<[u8; 4]>, u64) {
+    let mut handler = None;
+    let mut samples = 0u64;
+    let Ok(boxes) = iter_mp4_boxes(body) else {
+        return (None, 0);
+    };
+    for (k, b) in boxes {
+        if &k == b"mdia"
+            && let Ok(mdia) = iter_mp4_boxes(b)
+        {
+            for (mk, mb) in mdia {
+                if &mk == b"hdlr" && mb.len() >= 12 {
+                    handler = Some([mb[8], mb[9], mb[10], mb[11]]);
+                } else if &mk == b"minf"
+                    && let Ok(minf) = iter_mp4_boxes(mb)
+                {
+                    for (nk, nb) in minf {
+                        if &nk == b"stbl"
+                            && let Ok(stbl) = iter_mp4_boxes(nb)
+                        {
+                            for (sk, sb) in stbl {
+                                if &sk == b"stsz" && sb.len() >= 12 {
+                                    samples = u32::from_be_bytes([sb[8], sb[9], sb[10], sb[11]])
+                                        as u64;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (handler, samples)
+}
+
+/// Pure-Rust ISO BMFF / MP4 inspector (no `ffprobe` / `ffmpeg`).
+pub fn inspect_mp4(path: &Path) -> Result<Mp4Info, String> {
+    let bytes = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    if bytes.len() < 16 {
+        return Err(format!("MP4 too small: {} bytes", bytes.len()));
+    }
+    let top = iter_mp4_boxes(&bytes)?;
+    let Some((first_kind, first_body)) = top.first() else {
+        return Err("MP4 has no boxes".to_string());
+    };
+    if first_kind != b"ftyp" {
+        return Err(format!("first MP4 box is {first_kind:?}, expected b\"ftyp\""));
+    }
+    if first_body.len() < 8 {
+        return Err(format!("ftyp box too short: {} bytes", first_body.len() + 8));
+    }
+    let b_slice = &first_body[0..4];
+    if !b_slice.iter().all(|c| c.is_ascii_graphic() || *c == b' ') {
+        return Err(format!("non-ASCII ftyp major brand: {b_slice:?}"));
+    }
+    let brand = String::from_utf8_lossy(b_slice).into_owned();
+
+    let mut has_moov = false;
+    let mut has_mdat = false;
+    let mut mdat_payload = 0usize;
+    let mut duration_secs = None;
+    let mut video_tracks = 0usize;
+    let mut audio_tracks = 0usize;
+    let mut video_samples = 0u64;
+    let mut audio_samples = 0u64;
+
+    for (kind, body) in &top[1..] {
+        if kind == b"moov" && !body.is_empty() {
+            has_moov = true;
+            if let Ok(children) = iter_mp4_boxes(body) {
+                for (ck, cb) in children {
+                    if &ck == b"mvhd" {
+                        duration_secs = parse_mvhd_duration(cb);
+                    } else if &ck == b"trak" {
+                        let (hdlr, cnt) = parse_trak(cb);
+                        match hdlr.as_ref() {
+                            Some(b"vide") => {
+                                video_tracks += 1;
+                                video_samples += cnt;
+                            }
+                            Some(b"soun") => {
+                                audio_tracks += 1;
+                                audio_samples += cnt;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        } else if kind == b"mdat" && !body.is_empty() {
+            has_mdat = true;
+            mdat_payload += body.len();
+        }
+    }
+
+    Ok(Mp4Info {
+        brand,
+        total_bytes: bytes.len(),
+        has_moov,
+        has_mdat,
+        mdat_payload,
+        duration_secs,
+        video_tracks,
+        audio_tracks,
+        video_samples,
+        audio_samples,
+    })
+}
+
+/// Basic MP4 `ftyp` + `moov` + `mdat` validator (no `ffprobe` / `ffmpeg`).
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn check_mp4_ftyp(name: &str, path: &Path) -> OracleCheck {
+    match inspect_mp4(path) {
+        Ok(info) if info.has_moov && info.has_mdat => OracleCheck::pass(
+            name,
+            format!(
+                "ftyp={:?}, moov+mdat valid, mdat={} bytes, total={} bytes",
+                info.brand, info.mdat_payload, info.total_bytes
+            ),
+        ),
+        Ok(info) => OracleCheck::fail(
+            name,
+            format!(
+                "ftyp={:?} ok, but missing moov={} or mdat={}",
+                info.brand, info.has_moov, info.has_mdat
+            ),
+        ),
+        Err(e) => OracleCheck::fail(name, e),
+    }
+}
+
+/// Deep MP4 validator checking `ftyp`/`moov`/`mdat`, `mvhd` duration, and
+/// `vide`/`soun` tracks + sample counts (zero `ffmpeg`/`ffprobe`).
+pub fn check_mp4_deep(
+    name: &str,
+    path: &Path,
+    min_duration_secs: f64,
+    require_video: bool,
+    require_audio: bool,
+    min_video_samples: u64,
+) -> OracleCheck {
+    let info = match inspect_mp4(path) {
+        Ok(i) => i,
+        Err(e) => return OracleCheck::fail(name, e),
+    };
+    if !info.has_moov || !info.has_mdat {
         return OracleCheck::fail(
             name,
-            format!("ftyp={brand:?} ok, but missing moov={has_moov} or mdat={has_mdat}"),
+            format!(
+                "ftyp={:?} missing moov={} or mdat={}",
+                info.brand, info.has_moov, info.has_mdat
+            ),
+        );
+    }
+    let dur = info.duration_secs.unwrap_or(0.0);
+    if dur < min_duration_secs {
+        return OracleCheck::fail(
+            name,
+            format!("MP4 duration {dur:.3}s < required {min_duration_secs:.3}s"),
+        );
+    }
+    if require_video && (info.video_tracks == 0 || info.video_samples < min_video_samples) {
+        return OracleCheck::fail(
+            name,
+            format!(
+                "MP4 video tracks={} samples={} (need >=1 track, >={min_video_samples} samples)",
+                info.video_tracks, info.video_samples
+            ),
+        );
+    }
+    if require_audio && (info.audio_tracks == 0 || info.audio_samples == 0) {
+        return OracleCheck::fail(
+            name,
+            format!(
+                "MP4 missing audio track (audio_tracks={}, audio_samples={})",
+                info.audio_tracks, info.audio_samples
+            ),
         );
     }
     OracleCheck::pass(
         name,
         format!(
-            "ftyp={brand:?}, moov+mdat valid, mdat={mdat_payload} bytes, total={} bytes",
-            bytes.len()
+            "ftyp={:?}, dur={dur:.3}s, video={} ({} samples), audio={} ({} samples), mdat={}B",
+            info.brand,
+            info.video_tracks,
+            info.video_samples,
+            info.audio_tracks,
+            info.audio_samples,
+            info.mdat_payload
         ),
     )
 }
 
-/// Extract positive `worker_pid` integers from `ba run` logs or TOML/plain text
-/// without pulling in a JSON parser.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WavInfo {
+    pub channels: u16,
+    pub sample_rate: u32,
+    pub bits_per_sample: u16,
+    pub frames: usize,
+    pub duration_secs: f64,
+    pub peak: f64,
+    pub rms: f64,
+}
+
+/// Write a deterministic 16-bit PCM mono WAV file (used for eval audio fixtures).
+pub fn write_wav_pcm16_mono(path: &Path, sample_rate: u32, samples: &[i16]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+    }
+    let data_bytes = (samples.len() * 2) as u32;
+    let riff_size = 36u32 + data_bytes;
+    let byte_rate = sample_rate * 2;
+    let mut buf = Vec::with_capacity(44 + samples.len() * 2);
+    buf.extend_from_slice(b"RIFF");
+    buf.extend_from_slice(&riff_size.to_le_bytes());
+    buf.extend_from_slice(b"WAVE");
+    buf.extend_from_slice(b"fmt ");
+    buf.extend_from_slice(&16u32.to_le_bytes());
+    buf.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    buf.extend_from_slice(&1u16.to_le_bytes()); // mono
+    buf.extend_from_slice(&sample_rate.to_le_bytes());
+    buf.extend_from_slice(&byte_rate.to_le_bytes());
+    buf.extend_from_slice(&2u16.to_le_bytes()); // block align
+    buf.extend_from_slice(&16u16.to_le_bytes()); // bits
+    buf.extend_from_slice(b"data");
+    buf.extend_from_slice(&data_bytes.to_le_bytes());
+    for &s in samples {
+        buf.extend_from_slice(&s.to_le_bytes());
+    }
+    fs::write(path, buf).map_err(|e| format!("write {}: {e}", path.display()))
+}
+
+/// Inspect a RIFF/WAVE PCM16 file in pure Rust.
+pub fn inspect_wav(path: &Path) -> Result<WavInfo, String> {
+    let bytes = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return Err(format!("invalid RIFF/WAVE header in {}", path.display()));
+    }
+    let mut off = 12usize;
+    let mut fmt: Option<(u16, u16, u32, u16)> = None;
+    let mut data: Option<&[u8]> = None;
+    while off + 8 <= bytes.len() {
+        let id = &bytes[off..off + 4];
+        let sz =
+            u32::from_le_bytes([bytes[off + 4], bytes[off + 5], bytes[off + 6], bytes[off + 7]])
+                as usize;
+        let end = off
+            .checked_add(8)
+            .and_then(|v| v.checked_add(sz))
+            .ok_or_else(|| "WAV chunk overflow".to_string())?;
+        if end > bytes.len() {
+            return Err(format!("truncated WAV chunk at {off}"));
+        }
+        let body = &bytes[off + 8..end];
+        if id == b"fmt " && body.len() >= 16 {
+            let audio_fmt = u16::from_le_bytes([body[0], body[1]]);
+            let ch = u16::from_le_bytes([body[2], body[3]]);
+            let sr = u32::from_le_bytes([body[4], body[5], body[6], body[7]]);
+            let bps = u16::from_le_bytes([body[14], body[15]]);
+            fmt = Some((audio_fmt, ch, sr, bps));
+        } else if id == b"data" {
+            data = Some(body);
+        }
+        off = end + (sz & 1);
+    }
+    let (audio_fmt, channels, sample_rate, bits_per_sample) =
+        fmt.ok_or_else(|| "WAV missing fmt chunk".to_string())?;
+    let data = data.ok_or_else(|| "WAV missing data chunk".to_string())?;
+    if audio_fmt != 1 || bits_per_sample != 16 || channels == 0 || sample_rate == 0 {
+        return Err(format!(
+            "unsupported WAV format: fmt={audio_fmt} ch={channels} sr={sample_rate} bps={bits_per_sample}"
+        ));
+    }
+    let total_samples = data.len() / 2;
+    let frames = total_samples / channels as usize;
+    let mut peak = 0.0f64;
+    let mut sum_sq = 0.0f64;
+    for chunk in data.as_chunks::<2>().0 {
+        let s = i16::from_le_bytes([chunk[0], chunk[1]]) as f64 / 32768.0;
+        peak = peak.max(s.abs());
+        sum_sq += s * s;
+    }
+    let rms = if total_samples > 0 {
+        (sum_sq / total_samples as f64).sqrt()
+    } else {
+        0.0
+    };
+    Ok(WavInfo {
+        channels,
+        sample_rate,
+        bits_per_sample,
+        frames,
+        duration_secs: frames as f64 / sample_rate as f64,
+        peak,
+        rms,
+    })
+}
+
+pub fn check_wav_pcm(name: &str, path: &Path, expected_sr: u32, min_dur: f64) -> OracleCheck {
+    match inspect_wav(path) {
+        Ok(w) => {
+            if w.sample_rate != expected_sr || w.duration_secs < min_dur || w.rms < 0.001 {
+                OracleCheck::fail(
+                    name,
+                    format!(
+                        "sr={} (want {expected_sr}), dur={:.3}s (want >={min_dur:.3}s), rms={:.5}",
+                        w.sample_rate, w.duration_secs, w.rms
+                    ),
+                )
+            } else {
+                OracleCheck::pass(
+                    name,
+                    format!(
+                        "PCM16 {}ch {}Hz {:.3}s peak={:.3} rms={:.3}",
+                        w.channels, w.sample_rate, w.duration_secs, w.peak, w.rms
+                    ),
+                )
+            }
+        }
+        Err(e) => OracleCheck::fail(name, e),
+    }
+}
+
+/// Validate a `ba-ext` v2 `extension.toml` manifest via `ba_ext::native_v2`
+/// parsing and directory discovery (zero JSON).
+pub fn check_ext_manifest_v2(
+    name: &str,
+    ext_root: &Path,
+    manifest_path: &Path,
+    expected_id: &str,
+    required_slot: &str,
+) -> OracleCheck {
+    let m = match ba_ext::native_v2::parse_manifest_toml(manifest_path) {
+        Ok(m) => m,
+        Err(e) => return OracleCheck::fail(name, format!("parse_manifest_toml: {e}")),
+    };
+    if m.id != expected_id {
+        return OracleCheck::fail(
+            name,
+            format!("extension.id = {:?}, expected {expected_id:?}", m.id),
+        );
+    }
+    if m.abi_version != ba_ext::native_v2::BA_EXT_ABI_VERSION {
+        return OracleCheck::fail(
+            name,
+            format!("abi_version = {}, expected 2", m.abi_version),
+        );
+    }
+    if !m.capabilities.state_slots.iter().any(|s| s == required_slot) {
+        return OracleCheck::fail(
+            name,
+            format!(
+                "capabilities.state_slots {:?} missing {required_slot:?}",
+                m.capabilities.state_slots
+            ),
+        );
+    }
+    let (found, errs) = ba_ext::native_v2::discover_manifests(&[ext_root.to_path_buf()], None);
+    let local_errs: Vec<String> = errs
+        .into_iter()
+        .filter(|e| e.to_string().contains(&*ext_root.to_string_lossy()))
+        .map(|e| e.to_string())
+        .collect();
+    if !local_errs.is_empty() {
+        return OracleCheck::fail(name, format!("discovery errors: {local_errs:?}"));
+    }
+    if !found.iter().any(|x| x.id == expected_id) {
+        return OracleCheck::fail(name, format!("discover_manifests did not find {expected_id:?}"));
+    }
+    OracleCheck::pass(
+        name,
+        format!(
+            "ba-ext v2 TOML valid & discovered: id={:?} v{} abi={} lib={:?} slots={:?}",
+            m.id, m.version, m.abi_version, m.library_name, m.capabilities.state_slots
+        ),
+    )
+}
+
+/// Recursively collect files under `root` whose lowercase extension matches `exts`.
+pub fn collect_files_by_ext(root: &Path, exts: &[&str]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    collect_walk(root, exts, false, &mut out, 0);
+    out.sort();
+    out
+}
+
+/// Like `collect_files_by_ext`, but skips hidden dot-directories (e.g. `.baku-edit/`).
+pub fn collect_visible_files_by_ext(root: &Path, exts: &[&str]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    collect_walk(root, exts, true, &mut out, 0);
+    out.sort();
+    out
+}
+
+fn collect_walk(dir: &Path, exts: &[&str], skip_hidden_dirs: bool, out: &mut Vec<PathBuf>, depth: usize) {
+    if depth > 8 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            if skip_hidden_dirs
+                && entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with('.'))
+            {
+                continue;
+            }
+            collect_walk(&p, exts, skip_hidden_dirs, out, depth + 1);
+        } else if meta.is_file()
+            && let Some(ext) = p.extension().and_then(|e| e.to_str())
+        {
+            let lower = ext.to_ascii_lowercase();
+            if exts.contains(&lower.as_str()) {
+                out.push(p);
+            }
+        }
+    }
+}
+
+/// Reject any `.py`, `.js`, or `.mjs` script files created in `work_dir`.
+pub fn check_no_prohibited_files(name: &str, work_dir: &Path) -> OracleCheck {
+    let bad = collect_files_by_ext(work_dir, &["py", "js", "mjs", "cjs"]);
+    if bad.is_empty() {
+        OracleCheck::pass(name, "0 prohibited .py/.js/.mjs/.cjs files in workspace")
+    } else {
+        let rels: Vec<String> = bad
+            .iter()
+            .map(|p| p.strip_prefix(work_dir).unwrap_or(p).display().to_string())
+            .collect();
+        OracleCheck::fail(name, format!("prohibited script files found: {rels:?}"))
+    }
+}
+
+/// Reject any `.json` files inside `dir` (e.g. `extensions/`).
+pub fn check_no_json_files(name: &str, dir: &Path) -> OracleCheck {
+    let bad = collect_files_by_ext(dir, &["json"]);
+    if bad.is_empty() {
+        OracleCheck::pass(name, format!("0 .json files in {}", dir.display()))
+    } else {
+        let rels: Vec<String> = bad
+            .iter()
+            .map(|p| p.strip_prefix(dir).unwrap_or(p).display().to_string())
+            .collect();
+        OracleCheck::fail(name, format!("forbidden .json files found: {rels:?}"))
+    }
+}
+
+/// Extract `(cache_hit, artifact_hash)` from a `ba run` stdout log.
+pub fn extract_run_cache_info(text: &str) -> Option<(bool, String)> {
+    for line in text.lines() {
+        let t = line.trim();
+        if t.starts_with('{')
+            && let Ok(v) = parse_json(t)
+        {
+            let blood = v.get("blood").unwrap_or(&v);
+            if let (Some(hit), Some(hash)) = (
+                blood.get("cache_hit").and_then(JVal::as_bool),
+                blood.get("artifact_hash").and_then(JVal::as_str),
+            ) {
+                return Some((hit, hash.to_string()));
+            }
+        }
+    }
+    None
+}
+
+/// Extract positive `worker_pid` integers from `ba run` logs or TOML/plain text.
 pub fn extract_worker_pids(text: &str) -> Vec<u32> {
     let mut out = Vec::new();
     let needle = "worker_pid";
@@ -510,10 +1221,7 @@ pub fn extract_worker_pids(text: &str) -> Vec<u32> {
         let trimmed = after.trim_start_matches(|c: char| {
             c == '"' || c == '\'' || c == ':' || c == '=' || c.is_ascii_whitespace()
         });
-        let digits_len = trimmed
-            .bytes()
-            .take_while(|b| b.is_ascii_digit())
-            .count();
+        let digits_len = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
         if digits_len > 0
             && let Ok(pid) = trimmed[..digits_len].parse::<u32>()
             && pid > 0
@@ -548,6 +1256,7 @@ pub fn check_worker_pid_reuse(name: &str, pids: &[u32]) -> OracleCheck {
     }
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TranscriptMetrics {
     pub compile_errors: u32,
@@ -555,85 +1264,91 @@ pub struct TranscriptMetrics {
     pub ba_runs: u32,
 }
 
-/// Parse compile error, retry, and `ba run` counts from an agent or smoke transcript.
+#[cfg(test)]
 pub fn parse_transcript_metrics(text: &str) -> TranscriptMetrics {
-    let mut compile_errors = 0u32;
-    let mut ba_run_cmds = 0u32;
-    let mut ba_run_envelopes = 0u32;
-    let mut ok_false_lines = 0u32;
-    let mut nonzero_exit_lines = 0u32;
-    let mut explicit_retries = 0u32;
-
-    for line in text.lines() {
-        if line.contains("BLOOD_COMPILE_ERROR")
-            || line.contains("compile failed")
-            || line.contains("blood compile error")
-        {
-            compile_errors += 1;
-        }
-        if line.contains("ba run ") {
-            ba_run_cmds += 1;
-        }
-        if line.contains("baku.run/1") {
-            ba_run_envelopes += 1;
-        }
-        if line.contains("\"ok\":false") {
-            ok_false_lines += 1;
-        }
-        if line.contains("exit_code=") && !line.contains("exit_code=0") {
-            nonzero_exit_lines += 1;
-        }
-        let lower = line.to_ascii_lowercase();
-        if lower.contains("retrying") || lower.contains("retry #") || lower.contains("attempt 2") {
-            explicit_retries += 1;
-        }
-    }
-    let ba_runs = ba_run_cmds.max(ba_run_envelopes);
-    let failed_runs = ok_false_lines.max(nonzero_exit_lines);
-    let retries = explicit_retries.max(failed_runs.min(ba_runs.saturating_sub(1)));
+    let (eff, _) = super::opencode::analyze_plain_transcript(text);
     TranscriptMetrics {
-        compile_errors,
-        retries,
-        ba_runs,
+        compile_errors: eff.compile_errors,
+        retries: eff.retries,
+        ba_runs: eff.ba_runs,
     }
 }
 
-/// Inspect `runtime_dir` and the OS process table for lingering `ba-daemon`
-/// processes or socket files tied to this isolated eval runtime directory.
-pub fn check_daemon_leaks(runtime_dir: &Path) -> DaemonLeakSummary {
-    let mut leaked_sockets = Vec::new();
-    let sock_dir = runtime_dir.join("sockets");
-    if let Ok(entries) = fs::read_dir(&sock_dir) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.exists() || p.symlink_metadata().is_ok() {
-                leaked_sockets.push(p.display().to_string());
+/// Inspect `runtime_dir` (and optional `tmp_dir`) plus `/proc` for lingering
+/// `ba-daemon` AND `ba-cycles-worker` processes or socket files.
+///
+/// Gives an ephemeral daemon that is already shutting down (after `ba run` or
+/// `session.shutdown` returns) up to 500 ms to finish exiting so fast release
+/// runs do not race process teardown. Truly leaked daemons remain alive.
+pub fn check_daemon_leaks_with_tmp(runtime_dir: &Path, tmp_dir: Option<&Path>) -> DaemonLeakSummary {
+    let sample = || {
+        let mut leaked_sockets = Vec::new();
+        let sock_dir = runtime_dir.join("sockets");
+        if let Ok(entries) = fs::read_dir(&sock_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.exists() || p.symlink_metadata().is_ok() {
+                    leaked_sockets.push(p.display().to_string());
+                }
             }
         }
-    }
-    leaked_sockets.sort();
+        leaked_sockets.sort();
 
-    let mut leaked_pids = find_runtime_daemon_pids(runtime_dir);
-    leaked_pids.sort_unstable();
-    leaked_pids.dedup();
+        let (mut leaked_pids, mut leaked_worker_pids) = find_runtime_pids(runtime_dir, tmp_dir);
+        leaked_pids.sort_unstable();
+        leaked_pids.dedup();
+        leaked_worker_pids.sort_unstable();
+        leaked_worker_pids.dedup();
 
-    DaemonLeakSummary {
-        clean: leaked_pids.is_empty() && leaked_sockets.is_empty(),
-        leaked_pids,
-        leaked_sockets,
+        DaemonLeakSummary {
+            clean: leaked_pids.is_empty()
+                && leaked_worker_pids.is_empty()
+                && leaked_sockets.is_empty(),
+            leaked_pids,
+            leaked_worker_pids,
+            leaked_sockets,
+        }
+    };
+
+    let mut last = sample();
+    for _ in 0..10 {
+        if last.clean {
+            return last;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        last = sample();
     }
+    last
 }
 
 #[cfg(target_os = "linux")]
-fn find_runtime_daemon_pids(runtime_dir: &Path) -> Vec<u32> {
-    let needle = runtime_dir.to_string_lossy();
-    let canon = fs::canonicalize(runtime_dir)
-        .ok()
-        .map(|p| p.to_string_lossy().into_owned());
-    let mut pids = Vec::new();
+fn find_runtime_pids(runtime_dir: &Path, tmp_dir: Option<&Path>) -> (Vec<u32>, Vec<u32>) {
+    let mut needles: Vec<String> = vec![runtime_dir.to_string_lossy().into_owned()];
+    if let Ok(c) = fs::canonicalize(runtime_dir) {
+        let s = c.to_string_lossy().into_owned();
+        if !needles.contains(&s) {
+            needles.push(s);
+        }
+    }
+    if let Some(td) = tmp_dir {
+        let s = td.to_string_lossy().into_owned();
+        if !needles.contains(&s) {
+            needles.push(s);
+        }
+        if let Ok(c) = fs::canonicalize(td) {
+            let cs = c.to_string_lossy().into_owned();
+            if !needles.contains(&cs) {
+                needles.push(cs);
+            }
+        }
+    }
+
+    let mut daemons = Vec::new();
+    let mut workers = Vec::new();
     let Ok(entries) = fs::read_dir("/proc") else {
-        return pids;
+        return (daemons, workers);
     };
+    let my_pid = std::process::id();
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name_s) = name.to_str() else {
@@ -642,45 +1357,83 @@ fn find_runtime_daemon_pids(runtime_dir: &Path) -> Vec<u32> {
         let Ok(pid) = name_s.parse::<u32>() else {
             continue;
         };
-        let cmdline_path = entry.path().join("cmdline");
-        let Ok(raw) = fs::read(&cmdline_path) else {
+        if pid == my_pid {
+            continue;
+        }
+        let Ok(raw_cmd) = fs::read(entry.path().join("cmdline")) else {
             continue;
         };
-        if raw.is_empty() {
+        if raw_cmd.is_empty() {
             continue;
         }
-        let text = String::from_utf8_lossy(&raw);
-        if !text.contains("ba-daemon") {
+        // Check argv[0] basename so we don't match unrelated shells mentioning ba-daemon.
+        let argv0_end = raw_cmd.iter().position(|&b| b == 0).unwrap_or(raw_cmd.len());
+        let argv0 = String::from_utf8_lossy(&raw_cmd[..argv0_end]);
+        let base = argv0.rsplit('/').next().unwrap_or(&argv0);
+        let is_daemon = base == "ba-daemon";
+        let is_worker = base == "ba-cycles-worker";
+        if !is_daemon && !is_worker {
             continue;
         }
-        let matches_rt = text.contains(needle.as_ref())
-            || canon.as_deref().is_some_and(|c| text.contains(c));
-        if matches_rt {
-            pids.push(pid);
+        // Skip already-exited zombie/dead processes awaiting parent reap.
+        if let Ok(stat) = fs::read_to_string(entry.path().join("stat"))
+            && let Some(after_comm) = stat.rsplit_once(')').map(|(_, r)| r.trim_start())
+            && matches!(after_comm.as_bytes().first(), Some(b'Z' | b'X'))
+        {
+            continue;
+        }
+        let cmd_text = String::from_utf8_lossy(&raw_cmd);
+        let mut matched = needles.iter().any(|n| cmd_text.contains(n.as_str()));
+        if !matched && let Ok(raw_env) = fs::read(entry.path().join("environ")) {
+            let env_text = String::from_utf8_lossy(&raw_env);
+            matched = needles.iter().any(|n| env_text.contains(n.as_str()));
+        }
+        if matched {
+            if is_daemon {
+                daemons.push(pid);
+            } else {
+                workers.push(pid);
+            }
         }
     }
-    pids
+    (daemons, workers)
 }
 
 #[cfg(not(target_os = "linux"))]
-fn find_runtime_daemon_pids(runtime_dir: &Path) -> Vec<u32> {
-    let _ = runtime_dir;
-    Vec::new()
+fn find_runtime_pids(runtime_dir: &Path, tmp_dir: Option<&Path>) -> (Vec<u32>, Vec<u32>) {
+    let _ = (runtime_dir, tmp_dir);
+    (Vec::new(), Vec::new())
 }
 
-/// Best-effort cleanup of any daemons left behind in `runtime_dir` after the
-/// leak check has already been recorded.
-pub fn cleanup_runtime_daemons(runtime_dir: &Path, ba_bin: &Path) {
+/// Best-effort cleanup of any `ba-daemon` or `ba-cycles-worker` left behind in
+/// `runtime_dir` / `tmp_dir` after the leak check has already been recorded.
+pub fn cleanup_runtime_daemons_with_tmp(
+    runtime_dir: &Path,
+    tmp_dir: Option<&Path>,
+    ba_bin: &Path,
+) {
     let _ = Command::new(ba_bin)
         .args(["daemon", "stop", "--all"])
         .env("BAKU_RUNTIME_DIR", runtime_dir)
         .output();
     #[cfg(unix)]
     {
-        for pid in find_runtime_daemon_pids(runtime_dir) {
+        let (daemons, workers) = find_runtime_pids(runtime_dir, tmp_dir);
+        for pid in daemons.iter().chain(workers.iter()) {
             unsafe {
-                libc::kill(pid as libc::pid_t, libc::SIGTERM);
+                libc::kill(*pid as libc::pid_t, libc::SIGTERM);
+            }
+        }
+        if !daemons.is_empty() || !workers.is_empty() {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            let (d2, w2) = find_runtime_pids(runtime_dir, tmp_dir);
+            for pid in d2.iter().chain(w2.iter()) {
+                unsafe {
+                    libc::kill(*pid as libc::pid_t, libc::SIGKILL);
+                }
             }
         }
     }
+    #[cfg(not(unix))]
+    let _ = tmp_dir;
 }
