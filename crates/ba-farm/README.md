@@ -111,7 +111,7 @@ needed. These takes bypass the frame store to avoid stale proxy geometry.
 
 Host render settings and output names never become remote commands. The
 numeric recipe, exact scene and image receipts travel on `baku/render/1`
-or its negotiated `baku/render+swarm/1` extension.
+or its negotiated `baku/render+swarm/3` extension.
 After authorization the worker requests only the missing leaves of one
 manifest, verified by SHA-256 and BLAKE3. For concurrent offers, Home
 signs a short-lived grant binding the run, participating endpoint keys and
@@ -205,10 +205,6 @@ A new offer clears the lane's previous failure.
 `workers.json` holds public identities, grants, revocations and invite digests.
 Linux and macOS store the private key in `identity.key` (0600) in the private
 config directory (0700, normally `~/.config/baku`). Windows uses user-scope DPAPI.
-On macOS, only a missing key with an old `identity.id` triggers a non-interactive
-login Keychain read. If it fails, run `security unlock-keychain` and retry. If
-access is still denied, stop the broker, back up and move aside `identity.id`
-and `workers.json`, then re-pair with a new invitation and `ba worker join`.
 
 The CAS and journals live under the local state
 directory's `farm` folder. The bounded status snapshot is stale after 10 s.

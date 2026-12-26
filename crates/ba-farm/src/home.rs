@@ -248,8 +248,6 @@ impl Home {
             Router::builder(ep)
                 .accept(crate::wire::BSG1_ALPN, handler.clone())
                 .accept(crate::wire::METERED_ALPN, handler.clone())
-                .accept(crate::wire::METERED_V2_ALPN, handler.clone())
-                .accept(crate::wire::SWARM_ALPN, handler.clone())
                 .accept(ALPN, handler)
                 .accept(crate::mesh::MESH_UPSTREAM_ALPN, mesh_handler),
         )
@@ -309,10 +307,7 @@ impl Home {
         } else {
             None
         };
-        let route = if matches!(
-            conn.alpn(),
-            crate::wire::SWARM_ALPN | crate::wire::METERED_ALPN | crate::wire::METERED_V2_ALPN
-        ) {
+        let route = if crate::wire::metered(conn.alpn()) {
             let Message::Routes { route_hints } = link.recv().await?.1 else {
                 bail!("expected routes")
             };
@@ -1600,10 +1595,7 @@ impl Home {
     }
 
     async fn grant(&self, link: &Link, o: &Offer) -> Result<bool> {
-        if !matches!(
-            link.conn.alpn(),
-            crate::wire::SWARM_ALPN | crate::wire::METERED_ALPN | crate::wire::METERED_V2_ALPN
-        ) {
+        if !crate::wire::metered(link.conn.alpn()) {
             return Ok(false);
         }
         // Sign the first wave once every runnable sibling has had an
@@ -2350,15 +2342,7 @@ impl Home {
                     .is_some_and(|&(p, u)| p == o.owner.peer && u == unit)
                 && r.scheduler.done_by_other(ordinal, o.owner.peer).is_some();
             if raced_other {
-                (
-                    matches!(
-                        link.conn.alpn(),
-                        crate::wire::SWARM_ALPN
-                            | crate::wire::METERED_ALPN
-                            | crate::wire::METERED_V2_ALPN
-                    ),
-                    false,
-                )
+                (crate::wire::metered(link.conn.alpn()), false)
             } else if r
                 .authority(o.owner)
                 .current(o.owner, attempt, ordinal, self.now())

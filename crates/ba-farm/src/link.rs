@@ -210,11 +210,7 @@ impl Hello {
         let protocol_error = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let seed_budget = Arc::new(Mutex::new(std::sync::Weak::<SeedBudget>::new()));
         let budget = seed_budget.clone();
-        let v3 = conn.alpn() == crate::wire::METERED_ALPN;
-        let swarm_capable = matches!(
-            conn.alpn(),
-            crate::wire::SWARM_ALPN | crate::wire::METERED_ALPN | crate::wire::METERED_V2_ALPN
-        );
+        let swarm_capable = crate::wire::metered(conn.alpn());
         let fence = swarm.clone();
         let inbox = swarm_inbox.clone();
         let proto_flag = protocol_error.clone();
@@ -239,7 +235,7 @@ impl Hello {
                         nonce,
                         recipient,
                         leaf,
-                    } if v3 && metered_home => {
+                    } if metered_home => {
                         let allowed = budget.lock().unwrap().upgrade().is_some_and(|b| {
                             b.run == *run
                                 && b.scope.charge(
@@ -263,7 +259,7 @@ impl Hello {
                         }
                         continue;
                     }
-                    Message::SeedBudget { nonce, allowed } if v3 && !metered_home => {
+                    Message::SeedBudget { nonce, allowed } if swarm_capable && !metered_home => {
                         let token = fence.lock().unwrap();
                         let mut pending = token.pending.lock().unwrap();
                         if let Some((_, reply)) = pending.take_if(|(id, _)| id == nonce) {
@@ -291,7 +287,8 @@ impl Hello {
                                 token.mesh_cancel.cancel();
                                 *token = Fence {
                                     run: *run,
-                                    credit_tx: (v3 && !metered_home).then(|| replies.clone()),
+                                    credit_tx: (swarm_capable && !metered_home)
+                                        .then(|| replies.clone()),
                                     ..Fence::default()
                                 };
                                 token.clone()

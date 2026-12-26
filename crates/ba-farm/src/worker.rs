@@ -766,10 +766,7 @@ impl<R: Renderer> Worker<R> {
         if let Some(caps) = native {
             link.send(Message::Bsg1Caps(caps)).await?;
         }
-        if matches!(
-            conn.alpn(),
-            crate::wire::SWARM_ALPN | crate::wire::METERED_ALPN | crate::wire::METERED_V2_ALPN
-        ) {
+        if crate::wire::metered(conn.alpn()) {
             let routes = self.net.address(&self.endpoint).ok();
             #[cfg(feature = "test-hooks")]
             let routes = self.advertised_routes.clone().or(routes);
@@ -1118,10 +1115,7 @@ impl<R: Renderer> Worker<R> {
         let home_addr = self
             .pinned_home_addr()
             .unwrap_or_else(|| EndpointAddr::new(link.conn.remote_id()));
-        if matches!(
-            link.conn.alpn(),
-            crate::wire::SWARM_ALPN | crate::wire::METERED_ALPN | crate::wire::METERED_V2_ALPN
-        ) {
+        if crate::wire::metered(link.conn.alpn()) {
             self.swarm
                 .begin_run_stage(self.id(), home_addr.clone(), scope.run, &manifest.chunks);
         }

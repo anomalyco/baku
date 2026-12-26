@@ -23,14 +23,12 @@ use crate::{Device, Hash, Id, Unit};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-/// Opt-in render v1 extension. Legacy endpoints negotiate ALPN instead.
-/// Adds per-leaf verified peer receipts and cache gauges. Old peers
-/// negotiate the original swarm or single-source protocol unchanged.
-pub const METERED_V2_ALPN: &[u8] = b"baku/render+swarm/2";
-/// Only v3 can authorize relay bulk and report per-leaf failures.
+/// Opt-in swarm extension of render v1: per-leaf verified peer receipts,
+/// cache gauges, relay bulk authorization and per-leaf failure reports.
+/// Single-source endpoints negotiate [`ALPN`] instead.
 pub const METERED_ALPN: &[u8] = b"baku/render+swarm/3";
 pub(crate) fn metered(alpn: &[u8]) -> bool {
-    matches!(alpn, METERED_ALPN | METERED_V2_ALPN)
+    alpn == METERED_ALPN
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,7 +64,6 @@ impl SeedFailure {
     }
 }
 
-pub const SWARM_ALPN: &[u8] = b"baku/render+swarm/1";
 pub const MAX_GRANT: usize = 40 << 10;
 
 /// Opt-in BSG1 extension of render v1. Only a connection that negotiated this

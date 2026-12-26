@@ -27,8 +27,6 @@ use subtle::ConstantTimeEq;
 use crate::invite::{self, Invite};
 use crate::{Hash, Id};
 
-#[cfg(any(target_os = "macos", all(test, unix)))]
-mod keychain;
 mod named;
 pub use named::Names;
 
@@ -190,11 +188,7 @@ impl Trust {
     /// corrupt file, a key that does not match the store, or a store of the other role are all
     /// errors. Pending invitations from an earlier process are invalidated here.
     pub fn open(dir: &Path, role: Role) -> Result<Self> {
-        #[cfg(target_os = "macos")]
-        let migrate = || keychain::migrate(dir, role, keychain::read_item);
-        #[cfg(not(target_os = "macos"))]
-        let migrate = || Ok(None);
-        Self::open_with(dir, role, |dir| load_or_create_key(dir, migrate))
+        Self::open_with(dir, role, load_or_create_key)
     }
 
     /// Tear supplies the fixture key. The real store,
@@ -826,17 +820,10 @@ fn invite_digest(id: &Id, token: &Hash) -> Hash {
 
 /// Load this installation's endpoint key from its private file, or create it on a fresh install.
 ///
-/// Only absence permits migration. An unreadable or corrupt key must never fall back to a
-/// different identity, even if a legacy marker survived an interrupted migration.
-fn load_or_create_key(
-    dir: &Path,
-    migrate: impl FnOnce() -> Result<Option<SecretKey>>,
-) -> Result<SecretKey> {
+/// An unreadable or corrupt key must never fall back to a different identity.
+fn load_or_create_key(dir: &Path) -> Result<SecretKey> {
     if let Some(bytes) = secure::read(dir, KEY_FILE, MAX_KEY_BYTES)? {
-        return parse_key(&bytes, KEY_MAGIC);
-    }
-    if let Some(key) = migrate()? {
-        return Ok(key);
+        return parse_key(&bytes);
     }
     ensure!(
         !has_store(dir)?,
@@ -853,7 +840,7 @@ fn create_key(dir: &Path, key: &SecretKey) -> Result<SecretKey> {
     let path = dir.join(KEY_FILE);
     let stored = secure::read(dir, KEY_FILE, MAX_KEY_BYTES)?
         .ok_or_else(|| anyhow!("{} vanished after it was written", path.display()))?;
-    let parsed = parse_key(&stored, KEY_MAGIC)?;
+    let parsed = parse_key(&stored)?;
     ensure!(
         parsed.to_bytes() == key.to_bytes(),
         "{} does not hold the key that was just written",
@@ -877,23 +864,23 @@ fn encode_key(key: &SecretKey) -> Vec<u8> {
     bytes
 }
 
-fn parse_key(bytes: &[u8], magic: &[u8]) -> Result<SecretKey> {
-    let expected = magic.len() + KEY_SECRET_LEN + 32;
+fn parse_key(bytes: &[u8]) -> Result<SecretKey> {
+    let expected = KEY_MAGIC.len() + KEY_SECRET_LEN + 32;
     ensure!(
         bytes.len() == expected,
         "the identity key has {} bytes, expected {expected}",
         bytes.len()
     );
     ensure!(
-        bytes.starts_with(magic),
+        bytes.starts_with(KEY_MAGIC),
         "the identity key has a foreign header"
     );
-    let (body, digest) = bytes.split_at(magic.len() + KEY_SECRET_LEN);
+    let (body, digest) = bytes.split_at(KEY_MAGIC.len() + KEY_SECRET_LEN);
     ensure!(
         bool::from(crate::sha256(body).as_slice().ct_eq(digest)),
         "the identity key is corrupt (checksum mismatch); restore the original key or start a new installation"
     );
-    let secret: [u8; KEY_SECRET_LEN] = body[magic.len()..]
+    let secret: [u8; KEY_SECRET_LEN] = body[KEY_MAGIC.len()..]
         .try_into()
         .map_err(|_| anyhow!("the identity key is truncated"))?;
     Ok(SecretKey::from_bytes(&secret))
@@ -1753,7 +1740,7 @@ mod tests {
         drop(Trust::open(root, Role::Worker).unwrap());
         let key = root.join(KEY_FILE);
         let backup = root.join("original");
-        let open = || load_or_create_key(root, || panic!("must not attempt migration"));
+        let open = || load_or_create_key(root);
         std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert!(open().unwrap_err().to_string().contains("owner-only"));
         std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
