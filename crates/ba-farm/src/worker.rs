@@ -67,6 +67,9 @@ pub trait Renderer: Send + Sync + 'static {
     fn take_failure_diagnostic(&self) -> Option<RenderChildDiagnostic> {
         None
     }
+    /// Provide the farm-cached native v2 extension directories unpacked for the
+    /// current offer. Called before leasing units and cleared when the offer ends.
+    fn set_offer_extensions(&self, _dirs: Vec<PathBuf>) {}
     fn busy(&self) -> bool;
     fn render(
         &self,
@@ -141,6 +144,7 @@ pub struct Worker<R> {
     #[cfg(feature = "test-hooks")]
     advertised_routes: Option<EndpointAddr>,
     hostname: String,
+    ext_caps_override: Option<crate::ext::ExtCaps>,
     net: Network,
     endpoint: Endpoint,
     trust: Arc<Mutex<Trust>>,
@@ -165,6 +169,7 @@ pub struct Session(Link);
 struct Work {
     scope: Scope,
     scene: Arc<tempfile::TempPath>,
+    ext_dirs: Vec<PathBuf>,
     recipe: Recipe,
     traffic: Traffic,
     _seed: Option<Arc<crate::swarm::Session>>,
@@ -286,6 +291,7 @@ impl<R: Renderer> Worker<R> {
             #[cfg(feature = "test-hooks")]
             advertised_routes: None,
             hostname: String::new(),
+            ext_caps_override: None,
             net,
             endpoint,
             trust: Arc::new(Mutex::new(trust)),
@@ -400,6 +406,17 @@ impl<R: Renderer> Worker<R> {
             );
         }
         self.sync_outbox_count();
+    }
+
+    /// Override the extension & target-triple capabilities advertised on connect.
+    pub fn with_ext_caps(mut self, caps: crate::ext::ExtCaps) -> Self {
+        self.ext_caps_override = Some(caps);
+        self
+    }
+
+    /// Extension cache root (`<worker_cache>/ext/<id>/<blake3>/`).
+    pub fn ext_cache_root(&self) -> &std::path::Path {
+        &self.spool
     }
 
     pub fn with_hostname(mut self, name: String) -> Self {
@@ -754,8 +771,13 @@ impl<R: Renderer> Worker<R> {
             profile,
             device,
         } = self.cohort;
+        let ext_caps = self
+            .ext_caps_override
+            .clone()
+            .unwrap_or_else(|| crate::ext::discover_host_caps(&[]));
         link.send(Message::Caps {
             names: (!ephemeral).then(|| (self.hostname.clone(), std::env::consts::OS.into())),
+            ext_caps: Some(ext_caps),
             abi,
             profile,
             device,
@@ -978,6 +1000,7 @@ impl<R: Renderer> Worker<R> {
                 )
                 .await??;
                 if let Some(mut work) = work {
+                    self.renderer.set_offer_extensions(work.ext_dirs.clone());
                     let result = async {
                         link.send(Message::Prepared {
                             offer,
@@ -991,6 +1014,7 @@ impl<R: Renderer> Worker<R> {
                     // Retain a healthy scene-switching child only after a clean
                     // release. Pressure can retire it even during a successful
                     // upload; never infer readiness from the receipt alone.
+                    self.renderer.set_offer_extensions(Vec::new());
                     let committed = matches!(result, Ok(LeasesOutcome::Committed));
                     warmed = committed && self.renderer.warm_after_offer();
                     if !committed || (!warmed && self.renderer.bsg1().is_none()) {
@@ -1591,6 +1615,16 @@ impl<R: Renderer> Worker<R> {
             })
             .await?;
         }
+        let ext_dirs = if native.is_none() {
+            let staged_path = path.to_path_buf();
+            let cache_root = self.spool.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::ext::strip_and_install_envelope(&staged_path, &cache_root)
+            })
+            .await??
+        } else {
+            Vec::new()
+        };
         let mut status = self.status.lock().unwrap();
         status.input += traffic.input;
         status.peer_bytes += peer_bytes;
@@ -1598,6 +1632,7 @@ impl<R: Renderer> Worker<R> {
         Ok(Some(Work {
             scope,
             scene: Arc::new(path),
+            ext_dirs,
             recipe: manifest.recipe,
             traffic,
             _seed: swarm,

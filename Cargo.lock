@@ -487,9 +487,11 @@ name = "ba-farm"
 version = "0.7.5"
 dependencies = [
  "anyhow",
+ "ba-ext",
  "ba-protocol",
  "blake3",
  "exr",
+ "flate2",
  "fs2",
  "futures-lite",
  "getrandom 0.4.4",
@@ -507,10 +509,12 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "subtle",
+ "tar",
  "tempfile",
  "tokio",
  "tokio-util",
  "tracing",
+ "ureq",
  "windows-sys 0.61.2",
 ]
 
@@ -697,6 +701,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "toml",
  "uds_windows",
  "windows-sys 0.61.2",
 ]

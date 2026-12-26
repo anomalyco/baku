@@ -78,6 +78,7 @@ async fn sequence(
                 percentage: 100,
                 samples: 64,
             },
+            extensions: Default::default(),
         };
         let desc = std::fs::read(dir.join(format!("{frame}.bsg")))?;
         let arena = std::fs::read(dir.join(format!("{frame}.bin")))?;

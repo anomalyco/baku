@@ -526,7 +526,7 @@ pub(super) fn serve() -> Result<()> {
         .transpose()
         .context(Failure(Reason::FrameAssets))?;
     if input.is_some() {
-        ba_ffi::actor::unbind_unavailable(&mut engine).context(Failure(Reason::FrameAssets))?;
+        ba_ffi::actor::verify_bound_evaluators(&engine).context(Failure(Reason::FrameAssets))?;
     }
     let frame = task
         .render(|| render_farm_unit(&mut engine, task.recipe, task.unit, prepared.scratch()))
@@ -630,7 +630,7 @@ mod linux_warm {
                 let bound = bundle
                     .bind(engine, task.unit.frame, prepared.scratch())
                     .context(Failure(Reason::FrameAssets))?;
-                ba_ffi::actor::unbind_unavailable(engine).context(Failure(Reason::FrameAssets))?;
+                ba_ffi::actor::verify_bound_evaluators(engine).context(Failure(Reason::FrameAssets))?;
                 let png = task
                     .render(|| render_farm_unit(engine, task.recipe, task.unit, prepared.scratch()))
                     .map_err(|e| render_failure(&task, e, cycles_kernels_state()))?;
@@ -755,7 +755,7 @@ mod metal {
                     .context("missing scene")?
                     .bind(engine, task.unit.frame, prepared.scratch())
                     .context(Failure(Reason::FrameAssets))?;
-                ba_ffi::actor::unbind_unavailable(engine).context(Failure(Reason::FrameAssets))?;
+                ba_ffi::actor::verify_bound_evaluators(engine).context(Failure(Reason::FrameAssets))?;
                 let png = task
                     .render(|| render_farm_unit(engine, task.recipe, task.unit, prepared.scratch()))
                     .map_err(|e| render_failure(&task, e, cycles_kernels_state()))?;

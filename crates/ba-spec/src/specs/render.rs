@@ -695,6 +695,9 @@ pub fn specs() -> Vec<CommandSpec> {
                     "bloom": bloom_schema(),
                     "worker": {"type":"string","description":"Render every frame on this worker only: hostname, label, unique ID prefix (8+ hex), home or local. No frame reuse or fallback."},
                     "farm_calibration": {"type":"string","enum":["default","strict","off"],"default":"default","description":"--farm-calibration default: mean error <= 2 and p99.99 <= 32 per 8-bit channel. strict uses max <= 32 instead. off skips the shared-frame check for trusted fleets."},
+                    "ext_sources": {"type":"array","items":{"type":"string","minLength":3},"description":"Repeatable --ext-source <ID>=<PATH|URL> (or <ID>@<TARGET>=<PATH|URL>) overrides for automatic farm extension distribution."},
+                    "require_extensions": {"type":"boolean","description":"Require live native v2 extensions on farm workers (the default). Mutually exclusive with bake_actors."},
+                    "bake_actors": {"type":"boolean","default":false,"description":"Explicit opt-in: bake evaluated actor geometry into BASIM001 ActorTracks instead of distributing/running live native v2 extensions on farm workers."},
                     "strict_warnings": strict_warnings_schema(),
                     "encode_mp4": {
                         "title": "MP4 file path (not a bool)",

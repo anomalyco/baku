@@ -811,7 +811,7 @@ fn handle_dispatch(actor: &mut Actor, shared: &Shared, msg: ActorMsg) {
                 }
             }
             #[cfg(feature = "farm")]
-            Work::FarmPreflight(admitted, require_gpu, cloud_only) => {
+            Work::FarmPreflight(admitted, require_gpu, cloud_only, cloud_targets) => {
                 let started = Instant::now();
                 let names = actor.handlers.names();
                 let mut ctx = CommandContext {
@@ -821,11 +821,12 @@ fn handle_dispatch(actor: &mut Actor, shared: &Shared, msg: ActorMsg) {
                     registry: &actor.specs,
                     registered_commands: &names,
                 };
-                let res = handlers::render::preflight_farm_sequence_with_mode(
+                let res = handlers::render::preflight_farm_sequence_with_targets(
                     &mut ctx,
                     admitted.params(),
                     *require_gpu,
                     *cloud_only,
+                    cloud_targets,
                 );
                 let elapsed = started.elapsed().as_secs_f64() * 1000.0;
                 match res {

@@ -56,6 +56,7 @@ fn spec() -> RunSpec {
         },
         frames: (-3..45).step_by(2).collect(),
         chunk_size: 2,
+        extensions: Default::default(),
     }
 }
 

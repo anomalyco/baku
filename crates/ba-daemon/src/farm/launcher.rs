@@ -289,6 +289,8 @@ pub(super) struct Launcher {
     pub state: PathBuf,
     pub device: Device,
     pub running: Arc<AtomicBool>,
+    /// Farm-cached native v2 extension directories for the active offer.
+    pub ext_dirs: Arc<std::sync::Mutex<Vec<PathBuf>>>,
     // The spawned child supervisor owns this guard until the child is
     // reaped, even if its caller (including warmup) drops the JoinHandle.
     pub reaping: Arc<tokio::sync::Mutex<()>>,
@@ -297,6 +299,9 @@ pub(super) struct Launcher {
 impl Renderer for Launcher {
     fn take_failure_diagnostic(&self) -> Option<ba_farm::wire::RenderChildDiagnostic> {
         self.diagnostic.take()
+    }
+    fn set_offer_extensions(&self, dirs: Vec<PathBuf>) {
+        *self.ext_dirs.lock().unwrap_or_else(|e| e.into_inner()) = dirs;
     }
     fn warm_after_offer(&self) -> bool {
         cfg!(target_os = "macos")
@@ -428,6 +433,7 @@ impl Launcher {
         let dir = self.state.clone();
         let running = self.running.clone();
         let diagnostic = self.diagnostic.clone();
+        let ext_dirs = self.ext_dirs.lock().unwrap_or_else(|e| e.into_inner()).clone();
         // A dropped connection cancels the task, but never drops its kernel
         // admission handles while the child might still be alive.
         let _cancel = stop.clone().drop_guard();
@@ -444,7 +450,7 @@ impl Launcher {
                 &cfg,
                 &dir,
                 &exe,
-                (scene, task, diagnostic),
+                (scene, task, diagnostic, ext_dirs),
                 stop,
                 &running,
             )
@@ -498,10 +504,11 @@ async fn render(
     cfg: &BaConfig,
     state: &Path,
     exe: &Path,
-    (scene, task, diagnostic): (
+    (scene, task, diagnostic, ext_dirs): (
         Option<Arc<tempfile::TempPath>>,
         child::Task,
         child::Diagnostic,
+        Vec<PathBuf>,
     ),
     stop: CancellationToken,
     running: &AtomicBool,
@@ -529,8 +536,10 @@ async fn render(
     #[cfg(unix)]
     let linked = scene.is_some() && super::linked::stage(&input, scratch.path()).await?;
     #[cfg(unix)]
-    let command =
+    let mut command =
         sandbox::command_with_tree(exe, &lib, &input, &output, task.recipe.device, linked)?;
+    #[cfg(unix)]
+    sandbox::prepend_ext_dirs(&mut command, &ext_dirs);
     #[cfg(target_os = "linux")]
     let cold_optix = (task.recipe.device == Device::Optix)
         .then(|| scratch.path().join("jobs/cache/optix"))
@@ -568,7 +577,7 @@ async fn render(
         let destination = output.clone();
         let mut job = tokio::task::spawn_blocking(move || {
             fs::create_dir(&destination)?;
-            sandbox::windows::Job::spawn(&daemon, &lib, &input, &destination, task.recipe.device)
+            sandbox::windows::Job::spawn_with_ext_dirs(&daemon, &lib, &input, &destination, task.recipe.device, &ext_dirs)
         })
         .await??;
         // Job::spawn returns a suspended process already in its kill-on-close
@@ -772,6 +781,7 @@ async fn cached_warmup_withholds_credit_until_residency_returns() {
         state: root.path().into(),
         exe: PathBuf::new(),
         running: Default::default(),
+        ext_dirs: Default::default(),
         ready: AtomicBool::new(true),
         diagnostic: Default::default(),
         reaping: Default::default(),

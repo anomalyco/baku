@@ -387,6 +387,7 @@ impl HomeBackend {
             recipe,
             frames: req.frames,
             chunk_size,
+            extensions: Default::default(),
         };
 
         let paired_cloud = self

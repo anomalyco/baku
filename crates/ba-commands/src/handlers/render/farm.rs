@@ -858,6 +858,7 @@ pub(super) struct SequenceFarm {
     pub mixed: bool,
     pub provenance: ba_frames::Provenance,
     pub rendered_here: bool,
+    extensions: ba_protocol::farm::ext::ExtRunSpec,
 }
 
 struct Batch {
@@ -960,6 +961,7 @@ impl SequenceFarm {
             recipe: self.recipe,
             frames: lane.frames.clone(),
             chunk_size: chunk_size as u32,
+            extensions: self.extensions.clone(),
         };
         let outcome = render_plan::run(&spec, &self.scene.bytes, &mut lane).map_err(|e| {
             if self.worker.is_none() || e.code == ErrorCode::JobCancelled {
@@ -1059,6 +1061,59 @@ fn worker_error(detail: serde_json::Value) -> CommandError {
     roster().unwrap_or_default().error(detail)
 }
 
+pub(super) fn parse_ext_options(
+    params: &serde_json::Value,
+) -> Result<(Vec<ba_protocol::farm::ext::ExtSource>, bool), CommandError> {
+    let bake_actors = params
+        .get("bake_actors")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let require_explicit = params
+        .get("require_extensions")
+        .and_then(serde_json::Value::as_bool);
+    if bake_actors && require_explicit == Some(true) {
+        return Err(CommandError::new(
+            ErrorCode::ValidationError,
+            "--require-extensions and --bake-actors are mutually exclusive",
+        )
+        .with_hint("Omit --bake-actors to run live native extensions on workers, or omit --require-extensions to bake actor geometry."));
+    }
+    let mut sources = Vec::new();
+    if let Some(arr) = params.get("ext_sources").and_then(serde_json::Value::as_array) {
+        for item in arr {
+            let Some(raw) = item.as_str() else {
+                return Err(CommandError::new(
+                    ErrorCode::ValidationError,
+                    "ext_sources entries must be strings of the form <ID>=<PATH|URL>",
+                ));
+            };
+            let parsed = ba_protocol::farm::ext::parse_ext_source_flag(raw).map_err(|msg| {
+                CommandError::new(ErrorCode::ValidationError, msg)
+                    .with_hint("Use --ext-source <ID>=<PATH|URL> or --ext-source <ID>@<TARGET>=<PATH|URL>.")
+            })?;
+            sources.push(parsed);
+        }
+    }
+    Ok((sources, bake_actors))
+}
+
+fn check_extensions_for_targets(
+    required: &[ba_protocol::farm::ext::ExtRequirement],
+    sources: &[ba_protocol::farm::ext::ExtSource],
+    targets: &[ba_protocol::farm::ext::ExtCaps],
+) -> Result<(), CommandError> {
+    if required.is_empty() || targets.is_empty() {
+        return Ok(());
+    }
+    if let Some(res) =
+        render_plan::with_client(|c| c.preflight_extensions(required, sources, targets))
+    {
+        res?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn prepare_sequence(
     ctx: &CommandContext<'_>,
     frames: &[i32],
@@ -1066,6 +1121,8 @@ pub(super) fn prepare_sequence(
     samples: Option<i32>,
     audio: Option<&Path>,
     selector: Option<&str>,
+    ext_sources: &[ba_protocol::farm::ext::ExtSource],
+    bake_actors: bool,
     report: &mut Report,
 ) -> Result<Option<SequenceFarm>, CommandError> {
     let session = &ctx.state.session_id;
@@ -1126,11 +1183,45 @@ pub(super) fn prepare_sequence(
     report
         .warnings
         .extend(crate::render_export::metal_texture_warnings(ctx.engine));
-    let scene = match Bundle::capture_reporting(
+    let required = if bake_actors {
+        Vec::new()
+    } else {
+        ba_ffi::actor::required_extensions(ctx.engine)
+    };
+    if !required.is_empty() {
+        let targets: Vec<ba_protocol::farm::ext::ExtCaps> = if let Some(w) = &worker {
+            vec![ba_protocol::farm::ext::ExtCaps {
+                target: w.target.clone(),
+                has_blood: w.has_blood,
+                installed: w.extensions.clone(),
+            }]
+        } else {
+            roster()
+                .map(|r| {
+                    r.workers
+                        .into_iter()
+                        .map(|w| ba_protocol::farm::ext::ExtCaps {
+                            target: w.target,
+                            has_blood: w.has_blood,
+                            installed: w.extensions,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        check_extensions_for_targets(&required, ext_sources, &targets)?;
+    }
+    let extensions = ba_protocol::farm::ext::ExtRunSpec {
+        required,
+        sources: ext_sources.to_vec(),
+        bake_actors,
+    };
+    let scene = match Bundle::capture_reporting_with_actors(
         ctx.engine,
         &ctx.state.scratch_dir,
         frames,
         true,
+        bake_actors,
         &mut report.warnings,
     ) {
         Ok(Some(bytes)) => bytes,
@@ -1186,6 +1277,7 @@ pub(super) fn prepare_sequence(
         mixed: false,
         provenance: ba_frames::Provenance::Exact,
         rendered_here: false,
+        extensions,
     }))
 }
 
@@ -1286,22 +1378,8 @@ pub(crate) fn run_sheet(
         .warnings
         .extend(crate::render_export::metal_texture_warnings(ctx.engine));
     prepare_export(ctx)?;
-    let sealed = if ba_core::dom::frame_data::has_bindings(ctx.engine.document()) {
-        Bundle::capture_reporting(
-            ctx.engine,
-            &ctx.state.scratch_dir,
-            frames,
-            true,
-            &mut report.warnings,
-        )
-        .and_then(|opt| {
-            opt.map(|b| b.bytes)
-                .ok_or_else(|| crate::render_export::ExportError::reason("scene_unavailable"))
-        })
-    } else {
-        seal(ctx.engine, &ctx.state.scratch_dir)
-    };
-    let scene = match sealed {
+    let required_exts = ba_ffi::actor::required_extensions(ctx.engine);
+    let scene = match seal(ctx.engine, &ctx.state.scratch_dir) {
         Ok(bytes) => bytes,
         Err(err) => {
             render_plan::local_only(&session, err.reason);
@@ -1319,6 +1397,11 @@ pub(crate) fn run_sheet(
         recipe,
         frames: frames.to_vec(),
         chunk_size: TILE_CHUNK,
+        extensions: ba_protocol::farm::ext::ExtRunSpec {
+            required: required_exts,
+            sources: Vec::new(),
+            bake_actors: false,
+        },
     };
     let outcome = render_plan::run(&spec, &scene, &mut lane)?;
     match outcome {
@@ -1401,6 +1484,7 @@ fn seal(
 /// provisioned (`ba render.sequence --provider ...`). Runs read-only checks
 /// against the live session without saving `.sealed.blend`, copying assets,
 /// or contacting any cloud provider.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn preflight_sequence(
     ctx: &CommandContext<'_>,
     frames: &[i32],
@@ -1409,6 +1493,9 @@ pub(super) fn preflight_sequence(
     require_gpu: bool,
     cloud_only: bool,
     selected_device: Option<Device>,
+    ext_sources: &[ba_protocol::farm::ext::ExtSource],
+    bake_actors: bool,
+    extra_targets: &[String],
 ) -> Result<(Vec<String>, Device, [u32; 2], u32), CommandError> {
     let eng: &NativeEngine = ctx.engine;
     let check_recipe = || -> Result<(Recipe, Device, [u32; 2]), &'static str> {
@@ -1488,6 +1575,31 @@ pub(super) fn preflight_sequence(
         .with_details(details)
     })?;
     prepare_export(ctx)?;
+    if !bake_actors {
+        let required = ba_ffi::actor::required_extensions(eng);
+        if !required.is_empty() {
+            let mut targets: Vec<ba_protocol::farm::ext::ExtCaps> = extra_targets
+                .iter()
+                .map(|t| ba_protocol::farm::ext::ExtCaps {
+                    target: t.clone(),
+                    has_blood: false,
+                    installed: Vec::new(),
+                })
+                .collect();
+            if !cloud_only
+                && let Ok(r) = roster()
+            {
+                for w in r.workers {
+                    targets.push(ba_protocol::farm::ext::ExtCaps {
+                        target: w.target,
+                        has_blood: w.has_blood,
+                        installed: w.extensions,
+                    });
+                }
+            }
+            check_extensions_for_targets(&required, ext_sources, &targets)?;
+        }
+    }
     Ok((warnings, local_device, dims, recipe.samples))
 }
 
@@ -1586,6 +1698,8 @@ fn unsupported_png_settings_stay_local_before_export() {
                 Some(1),
                 None,
                 None,
+                &[],
+                false,
                 &mut report,
             )
             .unwrap();

@@ -17,8 +17,12 @@ fs2 = "0.4"
 futures-lite = "2.7.0"
 memmap2 = "0.9"
 anyhow = "1"
+ba-ext = { path = "../ba-ext" }
 ba-protocol = { path = "../ba-protocol", features = ["farm"] }
 blake3 = "1"
+flate2 = "1"
+tar = { version = "0.4.46", default-features = false }
+ureq = { version = "=3.5.2", default-features = false, features = ["rustls"] }
 getrandom = { workspace = true }
 hex = "0.4"
 iroh = { version = "=1.7.0", default-features = false, features = ["tls-ring-ml-kem"] }

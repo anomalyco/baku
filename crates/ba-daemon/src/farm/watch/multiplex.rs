@@ -75,6 +75,7 @@ impl Pair {
                 &mut tx,
                 &Message::Caps {
                     names: None,
+                    ext_caps: None,
                     abi: cohort.abi,
                     profile: cohort.profile,
                     device: cohort.device,
@@ -451,6 +452,7 @@ async fn denied_render(metered: bool) -> Result<()> {
                 percentage: 100,
                 samples: 8,
             },
+            extensions: Default::default(),
         };
         let mut run = home
             .start(spec, generation, b"BLENDER scene")?

@@ -363,6 +363,10 @@ impl Manifest {
     // Do not rescan every leaf for every request (quadratic on large scenes).
     pub(crate) fn validated_chunk<'a>(&self, index: u32, data: &'a [u8]) -> Result<&'a [u8]> {
         anyhow::ensure!(data.len() as u64 == self.len, "manifest length mismatch");
+        self.validated_prefix_chunk(index, data)
+    }
+
+    pub(crate) fn validated_prefix_chunk<'a>(&self, index: u32, data: &'a [u8]) -> Result<&'a [u8]> {
         let (start, end) = self.bounds(index)?;
         data.get(start..end)
             .with_context(|| format!("chunk {index} slice is out of range"))

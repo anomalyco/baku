@@ -199,6 +199,7 @@ async fn bench_a_cold_staging_6w_256mib_10mibs() -> Result<()> {
         },
         frames: (1..=12).collect(),
         chunk_size: 2,
+        extensions: Default::default(),
     };
 
     let t0 = Instant::now();
@@ -335,6 +336,7 @@ async fn bench_b_multiframe_24f_3mb_50ms() -> Result<()> {
         },
         frames: (1..=24).collect(),
         chunk_size: 4,
+        extensions: Default::default(),
     };
 
     let t0 = Instant::now();
@@ -479,6 +481,7 @@ async fn bench_c_shared_volume_cas_cross_run_zero_home_upload() -> Result<()> {
         recipe: manifest.recipe,
         frames: (1..=6).collect(),
         chunk_size: 2,
+        extensions: Default::default(),
     };
     let mut run1 = home
         .start(spec1, GENERATION, scene_data.clone())?
@@ -573,6 +576,7 @@ async fn bench_c_shared_volume_cas_cross_run_zero_home_upload() -> Result<()> {
         recipe: manifest.recipe,
         frames: (1..=6).collect(),
         chunk_size: 2,
+        extensions: Default::default(),
     };
     let mut run2 = home.start(spec2, GENERATION, scene_data)?.context("run2")?;
     if let Event::Render { attempt, unit } = run2.next().await? {

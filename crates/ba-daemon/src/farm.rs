@@ -535,6 +535,7 @@ fn worker_launcher(
         state: state.to_owned(),
         device,
         running: Default::default(),
+        ext_dirs: Default::default(),
     })
 }
 

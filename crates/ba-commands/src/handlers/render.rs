@@ -7147,13 +7147,25 @@ pub fn preflight_farm_sequence_with_mode(
     require_gpu: bool,
     cloud_only: bool,
 ) -> Result<Value, CommandError> {
+    preflight_farm_sequence_with_targets(ctx, params, require_gpu, cloud_only, &[])
+}
+
+#[cfg(feature = "farm")]
+pub fn preflight_farm_sequence_with_targets(
+    ctx: &mut CommandContext<'_>,
+    params: &Value,
+    require_gpu: bool,
+    cloud_only: bool,
+    extra_targets: &[String],
+) -> Result<Value, CommandError> {
     let checkpoint = ctx.engine.checkpoint();
     let prev_overlay = ctx
         .state
         .blood_scene
         .as_ref()
         .map(|bs| bs.overlay.save_materialized_state());
-    let result = preflight_farm_sequence_inner(ctx, params, require_gpu, cloud_only);
+    let result =
+        preflight_farm_sequence_inner(ctx, params, require_gpu, cloud_only, extra_targets);
     let _ = ctx.engine.restore(&checkpoint);
     if let Some(state) = prev_overlay
         && let Some(bs) = ctx.state.blood_scene.as_mut()
@@ -7222,6 +7234,7 @@ fn preflight_farm_sequence_inner(
     params: &Value,
     require_gpu: bool,
     cloud_only: bool,
+    extra_targets: &[String],
 ) -> Result<Value, CommandError> {
     if rna_str(ctx.engine, "scene.camera.name")
         .unwrap_or_default()
@@ -7322,6 +7335,15 @@ fn preflight_farm_sequence_inner(
         "BLENDER_EEVEE" => Some(or_scene(samples, "scene.eevee.taa_render_samples", 0)),
         _ => None,
     };
+    let (ext_sources, bake_actors) = match farm::parse_ext_options(params) {
+        Ok(v) => v,
+        Err(e) => {
+            if let Some(g) = guard {
+                g.restore(ctx.engine);
+            }
+            return Err(e);
+        }
+    };
     let preflight = farm::preflight_sequence(
         ctx,
         &frames,
@@ -7330,6 +7352,9 @@ fn preflight_farm_sequence_inner(
         require_gpu,
         cloud_only,
         selected_device,
+        &ext_sources,
+        bake_actors,
+        extra_targets,
     );
     if let Some(g) = guard {
         g.restore(ctx.engine);
@@ -8150,6 +8175,12 @@ fn render_sequence_inner(
         pre_film_guard = Some(FilmOverride::apply(ctx.engine, params)?);
     }
     #[cfg(feature = "farm")]
+    let (ext_sources, bake_actors) = farm::parse_ext_options(params)?;
+    #[cfg(feature = "farm")]
+    if ba_core::dom::frame_data::has_bindings(ctx.engine.document()) {
+        let _ = ba_ffi::actor::record_scene_extensions(ctx.engine);
+    }
+    #[cfg(feature = "farm")]
     let mut farm = farm::prepare_sequence(
         ctx,
         &frames,
@@ -8157,6 +8188,8 @@ fn render_sequence_inner(
         effective_samples,
         audio.as_deref(),
         worker,
+        &ext_sources,
+        bake_actors,
         &mut farm_report,
     )?;
     #[cfg(feature = "farm")]

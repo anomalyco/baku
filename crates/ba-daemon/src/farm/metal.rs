@@ -60,6 +60,7 @@ struct Lane {
     /// Identity of the verified scene bytes currently staged in this private
     /// work directory. None right after a fresh probe, before the first scene.
     scene: Option<Arc<tempfile::TempPath>>,
+    ext_dirs: Vec<std::path::PathBuf>,
 }
 
 // Connection loss can drop the warm-up future while the Metal compiler
@@ -86,7 +87,8 @@ impl Lane {
         fs::write(&scene, b"baku/reference/1")?;
         let library = super::launcher::cycles_runtime_dir()?;
         let budget = cfg.shader_cache_size;
-        let command = sandbox::macos::command(
+        let ext_dirs = launcher.ext_dirs.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut command = sandbox::macos::command(
             &launcher.exe,
             &library,
             &scene,
@@ -94,6 +96,7 @@ impl Lane {
             Device::Metal,
             budget > 0,
         )?;
+        sandbox::prepend_ext_dirs(&mut command, &ext_dirs);
         let cache_key = if budget > 0 {
             let key = super::launcher::metal_cache_key()?;
             // A restored snapshot still gets refreshed after the trusted
@@ -136,6 +139,7 @@ impl Lane {
             dir,
             permit,
             scene: None,
+            ext_dirs,
         }))
     }
 
@@ -348,6 +352,15 @@ impl Pool {
                 .offer_scene
                 .as_ref()
                 .is_some_and(|prev| Arc::ptr_eq(prev, current_scene));
+            let want_ext_dirs = launcher.ext_dirs.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if slot.lane.as_ref().is_some_and(|l| l.ext_dirs != want_ext_dirs) {
+                if let Some(lane) = slot.lane.as_mut() {
+                    lane.stop().await;
+                }
+                slot.lane = None;
+                launcher.ready.store(false, Ordering::Release);
+                return Err(Reason::Warming);
+            }
             if !same_offer {
                 slot.offer_scene = Some(Arc::clone(current_scene));
                 slot.tile_cap = None;

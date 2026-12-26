@@ -123,6 +123,16 @@ pub struct ExtensionHeaderToml {
     #[serde(default)]
     pub license: Option<String>,
     #[serde(default)]
+    pub repository: Option<String>,
+    #[serde(default)]
+    pub homepage: Option<String>,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub commit: Option<String>,
+    #[serde(default)]
+    pub releases: BTreeMap<String, String>,
+    #[serde(default)]
     pub tags: Vec<String>,
 }
 
@@ -173,6 +183,8 @@ struct RawExtensionToml {
     pub blood: Option<BloodSectionToml>,
     #[serde(default)]
     pub capabilities: CapabilitiesSectionToml,
+    #[serde(default)]
+    pub releases: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone)]
@@ -183,6 +195,12 @@ pub struct NativeExtManifest {
     pub summary: String,
     pub abi_version: u32,
     pub library_name: String,
+    pub entry: Option<String>,
+    pub repository: Option<String>,
+    pub homepage: Option<String>,
+    pub source: Option<String>,
+    pub commit: Option<String>,
+    pub releases: BTreeMap<String, String>,
     pub manifest_path: PathBuf,
     pub root_dir: PathBuf,
     pub library_path: Option<PathBuf>,
@@ -219,9 +237,29 @@ fn confine_relative(root: &Path, rel: &str) -> NativeExtResult<PathBuf> {
     Ok(root.join(rel_path))
 }
 
-fn platform_lib_filenames(lib_name: &str) -> Vec<String> {
-    let prefix = std::env::consts::DLL_PREFIX;
-    let ext = std::env::consts::DLL_EXTENSION;
+/// Canonical short target triple for this host, e.g. `linux-x86_64`,
+/// `macos-aarch64`, or `windows-x86_64`.
+pub fn host_target_triple() -> String {
+    format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
+}
+
+/// Shared-library `(prefix, extension)` for a short target triple such as
+/// `linux-x86_64`, `macos-aarch64`, or `windows-x86_64`.
+pub fn target_dll_affixes(target: &str) -> Option<(&'static str, &'static str)> {
+    let os = target.split('-').next()?;
+    match os {
+        "linux" | "freebsd" | "netbsd" | "openbsd" | "android" => Some(("lib", "so")),
+        "macos" | "darwin" | "ios" => Some(("lib", "dylib")),
+        "windows" => Some(("", "dll")),
+        _ => None,
+    }
+}
+
+/// Candidate shared-library filenames for `lib_name` on `target`.
+pub fn target_lib_filenames(lib_name: &str, target: &str) -> Vec<String> {
+    let Some((prefix, ext)) = target_dll_affixes(target) else {
+        return Vec::new();
+    };
     let mut out = Vec::new();
     if lib_name.ends_with(&format!(".{ext}")) {
         out.push(lib_name.to_owned());
@@ -229,26 +267,62 @@ fn platform_lib_filenames(lib_name: &str) -> Vec<String> {
         let bare = lib_name.strip_prefix(prefix).unwrap_or(lib_name);
         out.push(format!("{prefix}{bare}.{ext}"));
         if prefix.is_empty() {
-            out.push(format!("{bare}.{ext}"));
+            let stripped = bare.strip_prefix("lib").unwrap_or(bare);
+            let alt = format!("{stripped}.{ext}");
+            if !out.contains(&alt) {
+                out.push(alt);
+            }
         }
     }
     out
 }
 
-fn resolve_library_path(root: &Path, lib_name: &str) -> NativeExtResult<Option<PathBuf>> {
+/// Resolve a compiled native library inside `root` for an arbitrary `target`
+/// triple (e.g. inspecting a prebuilt `linux-x86_64` extension dir from macOS).
+///
+/// When `target` matches the host, generic build/output subdirectories (`""`,
+/// `lib/`, `bin/`, `.blood/out/`, `target/release/`, `target/debug/`) are also
+/// searched in addition to `lib/<target>/` and `bin/<target>/`. When `target`
+/// differs from the host, `lib/<target>/`, `bin/<target>/`, and (if the target
+/// OS has a distinct DLL extension from the host or `allow_generic` is true)
+/// generic subdirectories are searched.
+pub fn resolve_library_path_for_target(
+    root: &Path,
+    lib_name: &str,
+    target: &str,
+    allow_generic: bool,
+) -> NativeExtResult<Option<PathBuf>> {
+    let Some((_, ext)) = target_dll_affixes(target) else {
+        return Ok(None);
+    };
+    let is_host = target == host_target_triple();
     if lib_name.contains('/') || lib_name.contains('\\') {
         let p = confine_relative(root, lib_name)?;
-        return Ok(p.is_file().then_some(p));
+        let matches_ext = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case(ext));
+        if p.is_file() && matches_ext && (is_host || allow_generic) {
+            return Ok(Some(p));
+        }
+        return Ok(None);
     }
-    let names = platform_lib_filenames(lib_name);
-    let subdirs = [
-        PathBuf::new(),
-        PathBuf::from("lib"),
-        PathBuf::from("bin"),
-        PathBuf::from(".blood").join("out"),
-        PathBuf::from("target").join("release"),
-        PathBuf::from("target").join("debug"),
+    let names = target_lib_filenames(lib_name, target);
+    let mut subdirs = vec![
+        PathBuf::from("lib").join(target),
+        PathBuf::from("bin").join(target),
+        PathBuf::from(target),
     ];
+    if is_host || allow_generic {
+        subdirs.extend([
+            PathBuf::new(),
+            PathBuf::from("lib"),
+            PathBuf::from("bin"),
+            PathBuf::from(".blood").join("out"),
+            PathBuf::from("target").join("release"),
+            PathBuf::from("target").join("debug"),
+        ]);
+    }
     for sub in &subdirs {
         for fname in &names {
             let cand = if sub.as_os_str().is_empty() {
@@ -262,6 +336,31 @@ fn resolve_library_path(root: &Path, lib_name: &str) -> NativeExtResult<Option<P
         }
     }
     Ok(None)
+}
+
+/// Locate a Blood source entry point inside an extension directory, if it can
+/// be compiled with `blood build --release --emit cdylib`.
+pub fn blood_entry_for_dir(root: &Path, manifest: &NativeExtManifest) -> Option<PathBuf> {
+    if let Some(entry) = manifest.entry.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        && entry.ends_with(".blood")
+        && let Ok(p) = confine_relative(root, entry)
+        && p.is_file()
+    {
+        return Some(p);
+    }
+    let candidates = [
+        root.join("package.blood"),
+        root.join("src").join("lib.blood"),
+        root.join("lib.blood"),
+        root.join("src").join("main.blood"),
+        root.join("main.blood"),
+        root.join("blood").join("package.blood"),
+    ];
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+fn resolve_library_path(root: &Path, lib_name: &str) -> NativeExtResult<Option<PathBuf>> {
+    resolve_library_path_for_target(root, lib_name, &host_target_triple(), true)
 }
 
 pub fn parse_manifest_toml(manifest_path: &Path) -> NativeExtResult<NativeExtManifest> {
@@ -338,6 +437,10 @@ pub fn parse_manifest_toml(manifest_path: &Path) -> NativeExtResult<NativeExtMan
         None
     };
 
+    let mut releases = raw.releases;
+    releases.extend(raw.extension.releases);
+    let clean_opt = |v: Option<String>| v.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+
     Ok(NativeExtManifest {
         id: raw.extension.id.clone(),
         version: raw.extension.version.clone(),
@@ -345,6 +448,12 @@ pub fn parse_manifest_toml(manifest_path: &Path) -> NativeExtResult<NativeExtMan
         summary: raw.extension.summary.unwrap_or_default(),
         abi_version,
         library_name: lib_name,
+        entry: clean_opt(native_sec.entry.clone()),
+        repository: clean_opt(raw.extension.repository),
+        homepage: clean_opt(raw.extension.homepage),
+        source: clean_opt(raw.extension.source),
+        commit: clean_opt(raw.extension.commit),
+        releases,
         manifest_path: canonical_manifest,
         root_dir,
         library_path,
@@ -1880,6 +1989,7 @@ pub struct LoadedNativeExt {
     hooks: BloodHooks,
     pub info: NativeExtInfo,
     pub blood_package: Option<BloodPackageSpec>,
+    pub manifest: Option<NativeExtManifest>,
 }
 
 // SAFETY: Extensions own an opaque `ext_ctx` and all descriptor pointers live for the
@@ -2173,6 +2283,7 @@ impl LoadedNativeExt {
             hooks,
             info,
             blood_package,
+            manifest: None,
         })
     }
 
@@ -2547,30 +2658,37 @@ impl NativeExtRegistry {
         path: &Path,
         host_api: *const c_void,
     ) -> NativeExtResult<NativeExtInfo> {
-        let (lib_path, blood_pkg, root) = if path.is_dir() {
+        let (lib_path, blood_pkg, root, manifest) = if path.is_dir() {
             let m = parse_manifest_toml(&path.join("extension.toml"))?;
-            let lib = m.library_path.ok_or_else(|| NativeExtError::LoadLibrary {
+            let lib = m.library_path.clone().ok_or_else(|| NativeExtError::LoadLibrary {
                 path: path.to_path_buf(),
                 message: format!("compiled library '{}' not found under extension root", m.library_name),
             })?;
-            (lib, m.blood_package, Some(m.root_dir))
+            let pkg = m.blood_package.clone();
+            let root = m.root_dir.clone();
+            (lib, pkg, Some(root), Some(m))
         } else if path
             .file_name()
             .and_then(|n| n.to_str())
             .is_some_and(|n| n.eq_ignore_ascii_case("extension.toml"))
         {
             let m = parse_manifest_toml(path)?;
-            let lib = m.library_path.ok_or_else(|| NativeExtError::LoadLibrary {
+            let lib = m.library_path.clone().ok_or_else(|| NativeExtError::LoadLibrary {
                 path: path.to_path_buf(),
                 message: format!("compiled library '{}' not found under extension root", m.library_name),
             })?;
-            (lib, m.blood_package, Some(m.root_dir))
+            let pkg = m.blood_package.clone();
+            let root = m.root_dir.clone();
+            (lib, pkg, Some(root), Some(m))
         } else {
-            (path.to_path_buf(), None, None)
+            (path.to_path_buf(), None, None, None)
         };
 
-        let loaded = Arc::new(unsafe { LoadedNativeExt::load(&lib_path, host_api, blood_pkg, root.as_deref())
-        }?);
+        let mut loaded = unsafe {
+            LoadedNativeExt::load(&lib_path, host_api, blood_pkg, root.as_deref())
+        }?;
+        loaded.manifest = manifest;
+        let loaded = Arc::new(loaded);
         let info = loaded.info.clone();
         let ext_id = info.ext_id.clone();
 
@@ -2786,6 +2904,25 @@ impl NativeExtRegistry {
             (Arc::clone(&g.exts[ext_id]), *idx)
         };
         ext.eval(idx, slot_bytes, frame, inputs)
+    }
+
+    /// The extension ID that owns `eval_id`, or `None` when it is not loaded.
+    pub fn extension_id_for_evaluator(&self, eval_id: &str) -> Option<String> {
+        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        g.evaluators.get(eval_id).map(|(ext_id, _)| ext_id.clone())
+    }
+
+    /// The parsed `extension.toml` manifest for the extension owning `eval_id`, if loaded from one.
+    pub fn manifest_for_evaluator(&self, eval_id: &str) -> Option<NativeExtManifest> {
+        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let (ext_id, _) = g.evaluators.get(eval_id)?;
+        g.exts.get(ext_id)?.manifest.clone()
+    }
+
+    /// The parsed `extension.toml` manifest for `ext_id`, if loaded from one.
+    pub fn manifest_for_extension(&self, ext_id: &str) -> Option<NativeExtManifest> {
+        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        g.exts.get(ext_id)?.manifest.clone()
     }
 
     /// The state slot an evaluator reads, or `None` when it is not loaded.

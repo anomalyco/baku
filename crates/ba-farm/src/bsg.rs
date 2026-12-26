@@ -141,7 +141,7 @@ fn parse_descriptor(descriptor: &[u8]) -> Result<Vec<Entry>> {
         "BSG1 descriptor length does not match slab count"
     );
     ensure!(
-        descriptor[64..96].as_ref() == SCHEMA_HASH.as_slice(),
+        &descriptor[64..96] == SCHEMA_HASH.as_slice(),
         "BSG1 schema mismatch"
     );
     let mut table = blake3::Hasher::new();
@@ -150,7 +150,7 @@ fn parse_descriptor(descriptor: &[u8]) -> Result<Vec<Entry>> {
     table.update(&descriptor[DESCRIPTOR_HEADER..]);
     let table_hash: Hash = table.finalize().into();
     ensure!(
-        descriptor[96..128].as_ref() == table_hash.as_slice(),
+        &descriptor[96..128] == table_hash.as_slice(),
         "BSG1 descriptor table digest mismatch"
     );
 

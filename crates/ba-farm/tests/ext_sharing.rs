@@ -1,0 +1,803 @@
+//! End-to-end loopback and unit tests for generic farm extension capability
+//! advertisement, deterministic BLAKE3 bundling, single-upload + P2P swarm
+//! distribution, real native v2 extension loading/execution on workers,
+//! 5-step automatic resolution (including public HTTP provenance), and strict
+//! fail-fast preflight.
+
+use anyhow::{Context, Result};
+use ba_ext::native_v2::{NativeExtRegistry, decode_eval_v2};
+use ba_farm::{
+    CancellationToken, Device, Id, Product, Recipe, Unit,
+    broker::{Cohort, Event, Home},
+    endpoint::Network,
+    ext::{
+        ExtBundleKind, ExtCaps, ExtProvenance, ExtRequirement, ExtRunSpec, ExtSource,
+        ExtSourcesConfig, InstalledExt, MissingExtensionsError, ResolveOptions, cached_ext_dir,
+        discover_host_caps, host_target_triple, pack_binary_dir, resolve_for_targets,
+        unpack_and_cache,
+    },
+    sandbox,
+    trust::{Role, Trust},
+    wire::Reason,
+    worker::{Renderer, Worker},
+};
+use ba_protocol::farm::RunSpec;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::{Read, Write},
+    net::TcpListener,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering::SeqCst},
+    },
+    time::Duration,
+};
+use tokio::time::{sleep, timeout};
+
+const LAN: Network = Network {
+    relay: false,
+    mdns: false,
+    loopback: true,
+};
+const CPU: Cohort = Cohort {
+    abi: [11; 32],
+    profile: [22; 32],
+    device: Device::Cpu,
+};
+const GENERATION: Id = [7; 16];
+const WAIT: Duration = Duration::from_secs(20);
+
+fn pixels(n: u32) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    {
+        let mut e = png::Encoder::new(&mut bytes, 16, 16);
+        e.set_color(png::ColorType::Rgba);
+        e.set_depth(png::BitDepth::Eight);
+        e.write_header()
+            .unwrap()
+            .write_image_data(&[n as u8, 41, 53, 255].repeat(256))
+            .unwrap();
+    }
+    bytes
+}
+
+fn make_scene(tag: u8) -> Vec<u8> {
+    let mut data = vec![tag; 40_000];
+    data[0..7].copy_from_slice(b"BLENDER");
+    data
+}
+
+fn make_spec(frames: Vec<i32>, extensions: ExtRunSpec) -> RunSpec {
+    RunSpec {
+        worker: None,
+        calibration: Default::default(),
+        session: "shot".into(),
+        job: Some("job-ext-1".into()),
+        recipe: Recipe {
+            device: Device::Cpu,
+            product: Product::Sequence,
+            width: 16,
+            height: 16,
+            percentage: 100,
+            samples: 4,
+        },
+        frames,
+        chunk_size: 1,
+        extensions,
+    }
+}
+
+async fn wait(f: impl Fn() -> bool) -> Result<()> {
+    timeout(WAIT, async {
+        while !f() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("timed out waiting for farm condition")
+}
+
+/// Compile the real C `ba-ext` v2 `test_ext` fixture into `out_dir/test_ext`
+/// along with an `assets/marker.bin` file (and optional extra asset payload).
+#[cfg(unix)]
+fn compile_real_test_ext(out_dir: &Path, extra_asset_bytes: usize) -> PathBuf {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let ext_crate = manifest_dir.parent().unwrap().join("ba-ext");
+    let include_dir = ext_crate.join("include");
+    let src_dir = ext_crate.join("testdata").join("test_ext");
+    let ext_dir = out_dir.join("test_ext");
+    std::fs::create_dir_all(ext_dir.join("assets")).unwrap();
+    std::fs::copy(
+        src_dir.join("extension.toml"),
+        ext_dir.join("extension.toml"),
+    )
+    .unwrap();
+    std::fs::write(ext_dir.join("assets/marker.bin"), b"BAKU_EXT_ASSET_OK").unwrap();
+    if extra_asset_bytes > 0 {
+        let mut blob = vec![0u8; extra_asset_bytes];
+        for (i, b) in blob.iter_mut().enumerate() {
+            *b = ((i * 31 + 17) & 0xff) as u8;
+        }
+        std::fs::write(ext_dir.join("assets/weights.bin"), blob).unwrap();
+    }
+    let out_lib = ext_dir.join(format!(
+        "{}baku_test_ext.{}",
+        std::env::consts::DLL_PREFIX,
+        std::env::consts::DLL_EXTENSION
+    ));
+    let status = Command::new("cc")
+        .args(["-shared", "-fPIC", "-O2", "-I"])
+        .arg(&include_dir)
+        .arg(src_dir.join("test_ext.c"))
+        .arg("-o")
+        .arg(&out_lib)
+        .arg("-lm")
+        .status()
+        .expect("invoke cc");
+    assert!(status.success(), "failed to compile test_ext.c");
+    ext_dir
+}
+
+#[derive(Default)]
+struct ExtCheckingState {
+    ext_dirs: Mutex<Vec<PathBuf>>,
+    seen_ext_dirs: Mutex<Vec<PathBuf>>,
+    expected_scene: Mutex<Vec<u8>>,
+    calls: AtomicUsize,
+    eval_verts: AtomicUsize,
+    errors: Mutex<Vec<String>>,
+    require_test_ext: bool,
+}
+
+struct ExtCheckingRenderer(Arc<ExtCheckingState>);
+
+impl Renderer for ExtCheckingRenderer {
+    fn set_offer_extensions(&self, dirs: Vec<PathBuf>) {
+        if !dirs.is_empty() {
+            *self.0.seen_ext_dirs.lock().unwrap() = dirs.clone();
+        }
+        *self.0.ext_dirs.lock().unwrap() = dirs;
+    }
+
+    fn busy(&self) -> bool {
+        false
+    }
+
+    async fn render(
+        &self,
+        scene: Arc<tempfile::TempPath>,
+        _recipe: Recipe,
+        unit: Unit,
+        _stop: CancellationToken,
+    ) -> Result<Vec<u8>, Reason> {
+        self.0.calls.fetch_add(1, SeqCst);
+        let actual_scene = std::fs::read(&*scene).map_err(|_| Reason::Failed)?;
+        let expected = self.0.expected_scene.lock().unwrap().clone();
+        if !expected.is_empty() && actual_scene != expected {
+            self.0.errors.lock().unwrap().push(format!(
+                "staged scene mismatch: got {} bytes, expected {}",
+                actual_scene.len(),
+                expected.len()
+            ));
+            return Err(Reason::Failed);
+        }
+        if self.0.require_test_ext {
+            let dirs = self.0.ext_dirs.lock().unwrap().clone();
+            if dirs.is_empty() {
+                self.0
+                    .errors
+                    .lock()
+                    .unwrap()
+                    .push("renderer received no offer ext_dirs".into());
+                return Err(Reason::Failed);
+            }
+            // Verify sandbox::prepend_ext_dirs wires BA_EXTENSIONS_DIR for the render child.
+            let mut cmd = Command::new("true");
+            sandbox::prepend_ext_dirs(&mut cmd, &dirs);
+            let env_val = cmd
+                .get_envs()
+                .find(|(k, _)| *k == "BA_EXTENSIONS_DIR")
+                .and_then(|(_, v)| v)
+                .map(|v| v.to_os_string());
+            let Some(env_val) = env_val else {
+                self.0
+                    .errors
+                    .lock()
+                    .unwrap()
+                    .push("BA_EXTENSIONS_DIR not set on child command".into());
+                return Err(Reason::Failed);
+            };
+            let first = std::env::split_paths(&env_val).next();
+            if first.as_deref() != Some(dirs[0].as_path()) {
+                self.0.errors.lock().unwrap().push(format!(
+                    "BA_EXTENSIONS_DIR did not prepend cached dir: {first:?} vs {:?}",
+                    dirs[0]
+                ));
+                return Err(Reason::Failed);
+            }
+            // Verify asset file arrived intact.
+            let marker = std::fs::read(dirs[0].join("assets/marker.bin")).unwrap_or_default();
+            if marker != b"BAKU_EXT_ASSET_OK" {
+                self.0
+                    .errors
+                    .lock()
+                    .unwrap()
+                    .push("missing or corrupt assets/marker.bin".into());
+                return Err(Reason::Failed);
+            }
+            // Actually dlopen & execute the real native v2 extension!
+            let reg = NativeExtRegistry::new();
+            // SAFETY: loading the test_ext.c fixture compiled by this test; it accepts null host_api.
+            let info = match unsafe { reg.load_path(&dirs[0], std::ptr::null()) } {
+                Ok(info) => info,
+                Err(e) => {
+                    self.0
+                        .errors
+                        .lock()
+                        .unwrap()
+                        .push(format!("load_path failed: {e}"));
+                    return Err(Reason::Failed);
+                }
+            };
+            if info.ext_id != "baku.test_ext" {
+                self.0
+                    .errors
+                    .lock()
+                    .unwrap()
+                    .push(format!("unexpected ext_id {}", info.ext_id));
+                return Err(Reason::Failed);
+            }
+            let state = reg
+                .default_state("baku.test_ext.box.v1")
+                .map_err(|_| Reason::Failed)?;
+            let out = reg
+                .eval("baku.test_ext.eval", &state, unit.frame as f32, &[])
+                .map_err(|_| Reason::Failed)?;
+            let decoded = decode_eval_v2(&out).map_err(|_| Reason::Failed)?;
+            let verts: usize = decoded.meshes.iter().map(|m| m.positions.len()).sum();
+            if verts != 8 {
+                self.0
+                    .errors
+                    .lock()
+                    .unwrap()
+                    .push(format!("expected 8 box verts, got {verts}"));
+                return Err(Reason::Failed);
+            }
+            self.0.eval_verts.store(verts, SeqCst);
+        }
+        // Small delay so sibling workers also pick up frames in multi-worker tests.
+        sleep(Duration::from_millis(15)).await;
+        Ok(pixels(unit.ordinal))
+    }
+}
+
+#[tokio::test]
+async fn worker_advertises_target_triple_blood_and_installed_extensions() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let home = Home::new(
+        Trust::open(&dir.path().join("home"), Role::Home)?,
+        dir.path().join("jobs"),
+        vec![CPU],
+    )?;
+    let server = home.listen(LAN).await?;
+
+    let advertised = ExtCaps {
+        target: "linux-x86_64".into(),
+        has_blood: true,
+        installed: vec![InstalledExt {
+            id: "baku.humanoid".into(),
+            version: "1.2.3".into(),
+            blake3: [0x5a; 32],
+        }],
+    };
+    let state = Arc::new(ExtCheckingState::default());
+    let worker = Arc::new(
+        Worker::bind(
+            Trust::open(&dir.path().join("w1"), Role::Worker)?,
+            LAN,
+            dir.path().join("w1-cas"),
+            CPU,
+            ExtCheckingRenderer(state),
+        )
+        .await?
+        .with_hostname("node-a".into())
+        .with_ext_caps(advertised.clone()),
+    );
+    let ticket = home
+        .host(worker.id(), GENERATION, server.address()?)?
+        .context("ticket")?;
+    let session = worker.connect(Some(&ticket.encode())).await?;
+    let w = worker.clone();
+    let task = tokio::spawn(async move { w.serve(session).await });
+
+    wait(|| home.ready(GENERATION, Device::Cpu)).await?;
+
+    assert_eq!(home.peer_ext_caps(worker.id()), Some(advertised.clone()));
+    let roster = home.roster(GENERATION);
+    assert_eq!(roster.workers.len(), 1);
+    assert_eq!(roster.workers[0].target, "linux-x86_64");
+    assert!(roster.workers[0].has_blood);
+    assert_eq!(roster.workers[0].extensions, advertised.installed);
+
+    task.abort();
+    let _ = task.await;
+    worker.shutdown().await?;
+    server.shutdown().await?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn home_ships_real_native_ext_via_store_and_p2p_and_workers_load_and_execute_it() -> Result<()>
+{
+    let dir = tempfile::tempdir()?;
+    let home_exts = dir.path().join("home-exts");
+    // Include a 5 MiB asset so the bundle spans multiple 4 MiB chunks for P2P swarm striping.
+    let ext_dir = compile_real_test_ext(&home_exts, 5 * 1024 * 1024);
+    let host_target = host_target_triple();
+
+    // Verify discover_host_caps finds the compiled extension and packing is deterministic.
+    let host_caps = discover_host_caps(std::slice::from_ref(&home_exts));
+    assert_eq!(host_caps.target, host_target);
+    assert!(host_caps.has_extension("baku.test_ext"));
+    let packed_a = pack_binary_dir(&ext_dir, &host_target, true)?;
+    let packed_b = pack_binary_dir(&ext_dir, &host_target, true)?;
+    assert_eq!(packed_a.blake3, packed_b.blake3, "BAEXTB01 must be deterministic");
+    assert_eq!(packed_a.kind, ExtBundleKind::Binary);
+
+    let opts = ResolveOptions {
+        extra_search_dirs: vec![home_exts],
+        use_default_search_dirs: false,
+        extra_sources: Vec::new(),
+        config_path: None,
+        fetch_cache: dir.path().join("fetch"),
+        allow_network: false,
+    };
+    let home = Home::new(
+        Trust::open(&dir.path().join("home"), Role::Home)?,
+        dir.path().join("jobs"),
+        vec![CPU],
+    )?
+    .with_ext_resolve_options(opts);
+    let server = home.listen(LAN).await?;
+
+    let scene1 = make_scene(0x33);
+    let mut workers = Vec::new();
+    let mut states = Vec::new();
+    let mut tasks = Vec::new();
+    let mut routers = Vec::new();
+    for i in 0..2 {
+        let state = Arc::new(ExtCheckingState {
+            require_test_ext: true,
+            expected_scene: Mutex::new(scene1.clone()),
+            ..Default::default()
+        });
+        let cas = dir.path().join(format!("w{i}-cas"));
+        let worker = Arc::new(
+            Worker::bind(
+                Trust::open(&dir.path().join(format!("w{i}")), Role::Worker)?,
+                LAN,
+                cas,
+                CPU,
+                ExtCheckingRenderer(state.clone()),
+            )
+            .await?
+            // Worker does NOT have baku.test_ext installed!
+            .with_ext_caps(ExtCaps {
+                target: host_target.clone(),
+                has_blood: false,
+                installed: Vec::new(),
+            }),
+        );
+        routers.push(worker.seed_router().spawn());
+        let ticket = home
+            .host(worker.id(), GENERATION, server.address()?)?
+            .context("ticket")?;
+        let session = worker.connect(Some(&ticket.encode())).await?;
+        let w = worker.clone();
+        tasks.push(tokio::spawn(async move { w.serve(session).await }));
+        workers.push(worker);
+        states.push(state);
+    }
+
+    wait(|| {
+        let r = home.roster(GENERATION);
+        r.workers.len() == 2 && r.workers.iter().all(|w| w.state == "idle")
+    })
+    .await?;
+
+    let frames: Vec<i32> = (1..=10).collect();
+    let spec = make_spec(
+        frames.clone(),
+        ExtRunSpec {
+            required: vec![ExtRequirement {
+                id: "baku.test_ext".into(),
+                eval_ids: vec!["baku.test_ext.eval".into()],
+                provenance: None,
+            }],
+            sources: Vec::new(),
+            bake_actors: false,
+        },
+    );
+    let mut run = home
+        .start(spec, GENERATION, scene1.clone())?
+        .context("run started")?;
+    let mut done = BTreeSet::new();
+    timeout(WAIT, async {
+        loop {
+            match run.next().await? {
+                Event::Render { attempt, unit } => {
+                    // Wait slightly so remote workers stage and render frames.
+                    sleep(Duration::from_millis(80)).await;
+                    run.rendered(attempt, unit, pixels(unit.ordinal), 10).await?;
+                }
+                Event::Verified { unit, .. } => {
+                    done.insert(unit.frame);
+                }
+                Event::Complete => break,
+            }
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    assert_eq!(done.len(), frames.len());
+
+    let total_remote: usize = states.iter().map(|s| s.calls.load(SeqCst)).sum();
+    assert!(total_remote > 0, "expected remote workers to render frames");
+    for (i, s) in states.iter().enumerate() {
+        let errs = s.errors.lock().unwrap().clone();
+        assert!(errs.is_empty(), "worker {i} errors: {errs:?}");
+        if s.calls.load(SeqCst) > 0 {
+            assert_eq!(s.eval_verts.load(SeqCst), 8, "worker {i} executed real ext");
+            let expected_dir =
+                cached_ext_dir(workers[i].ext_cache_root(), "baku.test_ext", &packed_a.blake3);
+            assert!(expected_dir.join(".ready").is_file());
+            assert_eq!(*s.seen_ext_dirs.lock().unwrap(), vec![expected_dir]);
+        }
+    }
+
+    // Verify P2P swarm transferred bytes when both workers staged the multi-chunk bundle.
+    let both_staged = states.iter().all(|s| !s.seen_ext_dirs.lock().unwrap().is_empty());
+    if both_staged {
+        let snap = home.snapshot();
+        let peer_bytes: u64 = snap["workers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|w| w["peer_bytes_transferred"].as_u64())
+            .sum();
+        assert!(
+            peer_bytes > 0,
+            "expected P2P swarm transfer of extension/scene chunks, snapshot={snap}"
+        );
+    }
+
+    for t in tasks {
+        t.abort();
+        let _ = t.await;
+    }
+    for r in routers {
+        let _ = r.shutdown().await;
+    }
+    for w in workers {
+        w.shutdown().await?;
+    }
+    server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn cross_platform_missing_extension_fails_fast_with_remediation() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let home_exts = dir.path().join("home-exts");
+    let ext_dir = home_exts.join("private_ext");
+    std::fs::create_dir_all(&ext_dir)?;
+    std::fs::write(
+        ext_dir.join("extension.toml"),
+        r#"[extension]
+id = "studio.private_rig"
+version = "0.9.0"
+
+[native]
+abi_version = 2
+library = "private_rig"
+"#,
+    )?;
+    // Only a host-platform binary exists (no foreign-platform binary, no Blood source).
+    let host_lib = ext_dir.join(format!(
+        "{}private_rig.{}",
+        std::env::consts::DLL_PREFIX,
+        std::env::consts::DLL_EXTENSION
+    ));
+    std::fs::write(&host_lib, b"host-only-binary")?;
+
+    let foreign_target = if cfg!(target_os = "macos") {
+        "linux-x86_64"
+    } else {
+        "macos-aarch64"
+    };
+
+    let opts = ResolveOptions {
+        extra_search_dirs: vec![home_exts],
+        use_default_search_dirs: false,
+        extra_sources: Vec::new(),
+        config_path: None,
+        fetch_cache: dir.path().join("fetch"),
+        allow_network: false,
+    };
+    let home = Home::new(
+        Trust::open(&dir.path().join("home"), Role::Home)?,
+        dir.path().join("jobs"),
+        vec![CPU],
+    )?
+    .with_ext_resolve_options(opts.clone());
+    let server = home.listen(LAN).await?;
+
+    let state = Arc::new(ExtCheckingState::default());
+    let worker = Arc::new(
+        Worker::bind(
+            Trust::open(&dir.path().join("w1"), Role::Worker)?,
+            LAN,
+            dir.path().join("w1-cas"),
+            CPU,
+            ExtCheckingRenderer(state.clone()),
+        )
+        .await?
+        .with_ext_caps(ExtCaps {
+            target: foreign_target.into(),
+            has_blood: false,
+            installed: Vec::new(),
+        }),
+    );
+    let ticket = home
+        .host(worker.id(), GENERATION, server.address()?)?
+        .context("ticket")?;
+    let session = worker.connect(Some(&ticket.encode())).await?;
+    let w = worker.clone();
+    let task = tokio::spawn(async move { w.serve(session).await });
+    wait(|| home.ready(GENERATION, Device::Cpu)).await?;
+
+    let spec = make_spec(
+        vec![1, 2, 3],
+        ExtRunSpec {
+            required: vec![ExtRequirement {
+                id: "studio.private_rig".into(),
+                eval_ids: vec!["studio.private_rig.eval".into()],
+                provenance: None,
+            }],
+            sources: Vec::new(),
+            bake_actors: false,
+        },
+    );
+    let err = match home.start(spec, GENERATION, make_scene(0x11)) {
+        Ok(_) => panic!("expected missing cross-platform extension to fail fast"),
+        Err(e) => e,
+    };
+    assert!(err.is::<MissingExtensionsError>(), "unexpected error: {err:?}");
+    let msg = err.to_string();
+    assert!(msg.contains("studio.private_rig"), "{msg}");
+    assert!(msg.contains(foreign_target), "{msg}");
+    assert!(msg.contains("ba farm ext add studio.private_rig --source"), "{msg}");
+    assert!(msg.contains("--ext-source studio.private_rig="), "{msg}");
+    assert_eq!(state.calls.load(SeqCst), 0, "zero frames leased to worker");
+
+    // Supplying a prebuilt cross-platform directory via --ext-source resolves cleanly!
+    let prebuilt = dir.path().join("prebuilt-foreign");
+    std::fs::create_dir_all(&prebuilt)?;
+    std::fs::copy(ext_dir.join("extension.toml"), prebuilt.join("extension.toml"))?;
+    let foreign_lib = if foreign_target == "macos-aarch64" {
+        "libprivate_rig.dylib"
+    } else {
+        "libprivate_rig.so"
+    };
+    std::fs::write(prebuilt.join(foreign_lib), b"foreign-binary")?;
+    let mut with_src = opts;
+    with_src.extra_sources.push(ExtSource {
+        id: "studio.private_rig".into(),
+        source: prebuilt.display().to_string(),
+        target: Some(foreign_target.into()),
+    });
+    let resolved = resolve_for_targets(
+        &[ExtRequirement {
+            id: "studio.private_rig".into(),
+            eval_ids: vec![],
+            provenance: None,
+        }],
+        &[ExtCaps {
+            target: foreign_target.into(),
+            has_blood: false,
+            installed: vec![],
+        }],
+        &with_src,
+    )
+    .expect("prebuilt --ext-source resolves");
+    assert_eq!(resolved.len(), 1);
+    assert_eq!(resolved[0].len(), 1);
+    assert_eq!(resolved[0][0].target, foreign_target);
+
+    task.abort();
+    let _ = task.await;
+    worker.shutdown().await?;
+    server.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn public_http_release_from_provenance_and_toml_config_resolves_automatically() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let src_dir = dir.path().join("pub_ext");
+    std::fs::create_dir_all(src_dir.join("assets"))?;
+    std::fs::write(
+        src_dir.join("extension.toml"),
+        r#"[extension]
+id = "baku.public_demo"
+version = "2.1.0"
+
+[native]
+abi_version = 2
+library = "public_demo"
+"#,
+    )?;
+    std::fs::write(src_dir.join("libpublic_demo.so"), b"elf-payload-demo")?;
+    std::fs::write(src_dir.join("assets/lut.bin"), b"lut-data")?;
+    let bundle = pack_binary_dir(&src_dir, "linux-x86_64", true)?;
+    let payload = (*bundle.bytes).clone();
+
+    // Serve the .baext bundle over a local HTTP/1.1 listener.
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let server_thread = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut req_buf = [0u8; 1024];
+            let _ = stream.read(&mut req_buf);
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n",
+                payload.len()
+            );
+            let _ = stream.write_all(header.as_bytes());
+            let _ = stream.write_all(&payload);
+        }
+    });
+
+    let mut releases = BTreeMap::new();
+    releases.insert(
+        "linux-x86_64".to_owned(),
+        format!("http://{addr}/baku.public_demo-linux-x86_64.baext"),
+    );
+    let req = ExtRequirement {
+        id: "baku.public_demo".into(),
+        eval_ids: vec!["baku.public_demo.eval".into()],
+        provenance: Some(ExtProvenance {
+            id: "baku.public_demo".into(),
+            version: "2.1.0".into(),
+            eval_ids: vec!["baku.public_demo.eval".into()],
+            releases,
+            ..Default::default()
+        }),
+    };
+    let opts = ResolveOptions {
+        extra_search_dirs: Vec::new(),
+        use_default_search_dirs: false,
+        extra_sources: Vec::new(),
+        config_path: None,
+        fetch_cache: dir.path().join("fetch"),
+        allow_network: true,
+    };
+    let resolved = resolve_for_targets(
+        &[req],
+        &[ExtCaps {
+            target: "linux-x86_64".into(),
+            has_blood: false,
+            installed: vec![],
+        }],
+        &opts,
+    )
+    .expect("auto-fetch from .blend provenance release URL");
+    let _ = server_thread.join();
+    assert_eq!(resolved[0][0].blake3, bundle.blake3);
+
+    // Unpack & cache by BLAKE3.
+    let cache = dir.path().join("worker-cache");
+    let unpacked = unpack_and_cache(&cache, "baku.public_demo", bundle.blake3, &resolved[0][0].bytes)?;
+    assert_eq!(std::fs::read(unpacked.join("assets/lut.bin"))?, b"lut-data");
+    // Second call is an instant cache hit (even with empty bytes!).
+    let hit = unpack_and_cache(&cache, "baku.public_demo", bundle.blake3, &[])?;
+    assert_eq!(hit, unpacked);
+
+    // Also verify TOML config source resolution when no provenance is set.
+    let cfg_path = dir.path().join("farm-extensions.toml");
+    let mut cfg = ExtSourcesConfig::default();
+    cfg.upsert(ExtSource {
+        id: "baku.public_demo".into(),
+        source: src_dir.display().to_string(),
+        target: Some("linux-x86_64".into()),
+    });
+    cfg.save_to(&cfg_path).map_err(anyhow::Error::msg)?;
+    let opts_cfg = ResolveOptions {
+        extra_search_dirs: Vec::new(),
+        use_default_search_dirs: false,
+        extra_sources: Vec::new(),
+        config_path: Some(cfg_path),
+        fetch_cache: dir.path().join("fetch2"),
+        allow_network: false,
+    };
+    let from_cfg = resolve_for_targets(
+        &[ExtRequirement {
+            id: "baku.public_demo".into(),
+            eval_ids: vec![],
+            provenance: None,
+        }],
+        &[ExtCaps {
+            target: "linux-x86_64".into(),
+            has_blood: false,
+            installed: vec![],
+        }],
+        &opts_cfg,
+    )
+    .expect("resolve from farm-extensions.toml");
+    assert_eq!(from_cfg[0][0].blake3, bundle.blake3);
+    Ok(())
+}
+
+#[test]
+fn blood_source_bundle_respects_worker_has_blood() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let src_dir = dir.path().join("blood_ext");
+    std::fs::create_dir_all(&src_dir)?;
+    std::fs::write(
+        src_dir.join("extension.toml"),
+        r#"[extension]
+id = "baku.blood_demo"
+version = "0.1.0"
+
+[native]
+abi_version = 2
+library = "blood_demo"
+"#,
+    )?;
+    std::fs::write(src_dir.join("lib.blood"), "pub fn ping() -> i32 { 42 }\n")?;
+
+    let opts = ResolveOptions {
+        extra_search_dirs: vec![dir.path().to_path_buf()],
+        use_default_search_dirs: false,
+        extra_sources: Vec::new(),
+        config_path: None,
+        fetch_cache: dir.path().join("fetch"),
+        allow_network: false,
+    };
+    let req = [ExtRequirement {
+        id: "baku.blood_demo".into(),
+        eval_ids: vec![],
+        provenance: None,
+    }];
+
+    // Without blood on the worker, fails loudly explaining `blood` is missing.
+    let err = resolve_for_targets(
+        &req,
+        &[ExtCaps {
+            target: "macos-aarch64".into(),
+            has_blood: false,
+            installed: vec![],
+        }],
+        &opts,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("blood"), "{err}");
+
+    // With blood on the worker, packs as a Source bundle for cross-platform build!
+    let ok = resolve_for_targets(
+        &req,
+        &[ExtCaps {
+            target: "macos-aarch64".into(),
+            has_blood: true,
+            installed: vec![],
+        }],
+        &opts,
+    )
+    .expect("source bundle resolves when worker has blood");
+    assert_eq!(ok[0][0].kind, ExtBundleKind::Source);
+    assert_eq!(ok[0][0].target, "source");
+    Ok(())
+}
