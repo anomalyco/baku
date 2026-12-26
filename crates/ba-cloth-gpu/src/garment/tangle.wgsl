@@ -22,8 +22,9 @@ fn way_out(edge: vec4u, face: u32) -> vec3f {
     let a = origin[edge.x].xyz;
     let b = origin[edge.y].xyz;
     let n = face_normal(face);
-    let own = features[edge.x].y;
-    let other = features[ids.x].y;
+    var own = face_layer(edge.z);
+    if edge.w != NO_FACE { own = max(own, face_layer(edge.w)); }
+    let other = face_layer(face);
     // The higher layer belongs outside.
     if own > other { return n; }
     if own < other { return -n; }
@@ -55,8 +56,12 @@ fn cross_faces(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) gro
         let hit = bvh_overlaps(node, lo, hi);
         let inner = node.primitive == BVH_INNER;
         if hit && !inner {
+            let fp = faces[node.primitive].part;
+            let ignored = parts_ignored(faces[edge.z].part, fp)
+                && (edge.w == NO_FACE || parts_ignored(faces[edge.w].part, fp));
             let f = faces[node.primitive].ids;
-            if !any(own == vec2u(kin(f.x))) && !any(own == vec2u(kin(f.y))) && !any(own == vec2u(kin(f.z)))
+            if !ignored
+                && !any(own == vec2u(kin(f.x))) && !any(own == vec2u(kin(f.y))) && !any(own == vec2u(kin(f.z)))
                 && pierces(b - a, origin[f.x].xyz - a, origin[f.y].xyz - a, origin[f.z].xyz - a) {
                 let k = atomicAdd(&counts[CUTS], 1u);
                 if k < tune.room.z {
@@ -100,13 +105,23 @@ fn pull(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) groups: ve
     var way = -0.5 * (way_so_far(c.ids.x) + way_so_far(c.ids.y));
     way += (way_so_far(f.x) + way_so_far(f.y) + way_so_far(f.z)) / 3.;
     let miss = tune.recovery * u.gravity.w + dot(c.n, way);
+    var prev: array<u32, 5>;
     for (var k = 0u; k < 5u; k++) {
         let at = 8u * ids[k];
-        atomicStore(&zones[OF_ZONE * ids[k] + CAUGHT], 1u);
+        if i < tune.room.z {
+            prev[k] = atomicExchange(&zones[OF_ZONE * ids[k] + CAUGHT], 5u * i + k + 1u);
+        }
         if x[ids[k]].w == 0. || miss <= 0. { continue; }
         let side = u32(k > 1u);
         atomicAdd(&sums[at + 7u], 1);
         add_motion(ids[k], select(1., -1., side == 1u) * miss * free[side] / all_free * c.n);
+    }
+    if i < tune.room.z {
+        cuts[tune.room.z + i] = Cut(
+            vec4u(c.ids.x, c.ids.y, c.ids.z, prev[0]),
+            bitcast<vec3f>(vec3u(prev[1], prev[2], prev[3])),
+            bitcast<f32>(prev[4]),
+        );
     }
 }
 
@@ -116,5 +131,9 @@ fn come_out(@builtin(global_invocation_id) id: vec3u) {
     if i == 0u { atomicStore(&counts[CUTS], 0u); }
     if i >= u.counts.x { return; }
     let n = atomicExchange(&sums[8u * i + 7u], 0);
-    if n > 0 { x[i] += vec4f(take(i) / f32(n), 0.); }
+    if n > 0 {
+        let p = x[i];
+        let next = clamp_to_searched(i, p.xyz, p.xyz + take(i) / f32(n));
+        x[i] = vec4f(next, p.w);
+    }
 }

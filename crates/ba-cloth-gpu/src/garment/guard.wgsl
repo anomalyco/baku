@@ -1,17 +1,37 @@
 // The last word of a substep: no vertex passes through a triangle and no edge
 // through an edge on the straight way from `origin` to the end of the substep.
 
+/// Clamps late contact/fence/guard movement to the searched path and flags
+/// `OVER_PUSHED` if any vertex moved further than `NEAR` foresaw, so `check`
+/// widens to all `PAIRS` in-substep without re-running the frame.
+@compute @workgroup_size(64)
+fn keep_in_path(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) groups: vec3u, @builtin(local_invocation_index) local: u32) {
+    let i = item(group, groups, local);
+    if i >= u.counts.x { return; }
+    atomicStore(&sums[8u * i + 7u], 0);
+    if moved[i].w == 0. || lifted[i].w == 0. { return; }
+    let o = origin[i].xyz;
+    let anchor = x[i].xyz;
+    let shove = distance(o + way_of(i), anchor);
+    if shove > tune.reach + slack[i].y {
+        atomicStore(&counts[OVER_PUSHED], 1u);
+    }
+}
+
 @compute @workgroup_size(64)
 fn check(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) groups: vec3u, @builtin(local_invocation_index) local: u32) {
     let place = item(group, groups, local);
-    if place >= atomicLoad(&counts[NEAR]) { return; }
-    let i = near[place];
+    let all_pairs = atomicLoad(&counts[OVER_PUSHED]) > 0u;
+    let limit_n = select(atomicLoad(&counts[NEAR]), atomicLoad(&counts[PAIRS]), all_pairs);
+    if place >= limit_n { return; }
+    var i = place;
+    if !all_pairs { i = near[place]; }
     let pair = pairs[i];
     let edge = (pair.ids.x & EDGES) != 0u;
     let ids = vec4u(pair.ids.x & ~EDGES, pair.ids.yzw);
     // Where no contact changed the way, it was found clear before.
     if lifted[ids.x].w + lifted[ids.y].w + lifted[ids.z].w + lifted[ids.w].w == 0. { return; }
-    if caught(ids) { return; }
+    if caught(ids, edge) { return; }
     // Nothing can part what is held on both sides.
     if moved[ids.x].w + moved[ids.y].w + moved[ids.z].w + moved[ids.w].w == 0. { return; }
     let o = origin[ids.x].xyz;
@@ -426,7 +446,8 @@ fn watch_path(i: u32, p: vec3f) {
     }
     if away > room {
         atomicAdd(&status[STATUS_STRAY], 1u);
-        if u.counts.z + 1u == u.counts.w { fail(FAIL_CAPACITY); }
+        // Force a clean re-search on the next substep.
+        searched[i][1].w = 0.;
     }
 }
 
@@ -455,7 +476,6 @@ fn finish(@builtin(global_invocation_id) id: vec3u) {
         if shove > 0.7 * foreseen && !bad { slack[i].y = 2. * shove; }
         if shove > foreseen && !bad {
             atomicAdd(&status[STATUS_PUSHED], 1u);
-            if u.counts.z + 1u == u.counts.w { fail(FAIL_CAPACITY); }
         }
         p = origin[i].xyz + way;
         x[i] = vec4f(p, moved[i].w);

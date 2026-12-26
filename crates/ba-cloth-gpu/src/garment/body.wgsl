@@ -27,15 +27,27 @@ struct Shell {
 @group(1) @binding(9) var<storage, read> ridge_boxes: array<BvhNode>;
 @group(1) @binding(10) var<storage, read> ridge_ways: array<BvhNode>;
 @group(1) @binding(11) var<storage, read> cover: array<vec4f>; // half thickness, static and kinetic friction, inverse mass
-@group(1) @binding(12) var<storage, read> cloth: array<vec4u>; // w = edges this triangle answers for
+@group(1) @binding(12) var<storage, read> cloth: array<ClothTri>; // corners + owned-edge mask, and rest edge lengths
 @group(1) @binding(13) var<storage, read_write> watch: array<Watch>;
-@group(1) @binding(14) var<storage, read_write> used: array<atomic<u32>, 4>; // links, touches, vertices to search for, longest cloth edge at the start of the frame
+@group(1) @binding(14) var<storage, read_write> used: array<atomic<u32>, 8>; // links, touches, wanted, plane_cursor, heavy_count
 @group(1) @binding(15) var<storage, read_write> sums: array<array<atomic<u32>, 24>>;
 @group(1) @binding(16) var<storage, read_write> carry: array<vec4f>; // way of the body next to a vertex, w = 1 where it is pressed, 2 from both sides, 3 where it is held between them
-@group(1) @binding(17) var<storage, read_write> heads: array<atomic<u32>>; // first plane of every vertex, last search of every cloth triangle, vertices to search for
+// Layout (7n + T): [0..n) deg/write_at, [n..n+T) tri last_search, [n+T..2n+T) wanted,
+// [2n+T..3n+T) longest_edge, [3n+T..4n+T) heavy_list, [4n+T..6n+T) plane_range (base,count),
+// [6n+T..7n+T) rest_edge.
+@group(1) @binding(17) var<storage, read_write> heads: array<atomic<u32>>;
 @group(1) @binding(18) var<storage, read_write> links: array<Link>;
 @group(1) @binding(19) var<storage, read_write> fresh: array<Link>;
 @group(1) @binding(20) var<storage, read_write> touches: array<Touch>;
+@group(1) @binding(21) var<storage, read_write> planes: array<vec4f>;
+
+fn touch_index(group: vec3u, groups: vec3u, local: u32) -> u32 {
+    return (group.y * groups.x + group.x) * 64u + local;
+}
+
+fn sharp_for(s: vec2f, g: f32, l: f32) -> bool {
+    return s.x >= 1e30 || s.x * l > 2. * g || s.y * l * l > 4. * g;
+}
 
 const WORD: f32 = 4294967296.;
 const FIXED: f32 = 1099511627776.; // 1e-12
@@ -281,24 +293,41 @@ fn substeps_left() -> f32 { return f32(u.counts.w - u.counts.z); }
 fn renew() {
     if u.counts.z == 0u {
         atomicStore(&used[0], 0u);
-        atomicStore(&used[3], bitcast<u32>(setup.longest));
+        atomicStore(&used[5], 0u);
     }
     atomicStore(&used[1], 0u);
 }
 
 @compute @workgroup_size(256)
+fn reset_edges(@builtin(global_invocation_id) id: vec3u) {
+    let i = id.x;
+    let n = u.counts.x;
+    if i >= n { return; }
+    let t = u.counts.y;
+    atomicStore(&heads[i], 0u);
+    atomicStore(&heads[2u * n + t + i], atomicLoad(&heads[6u * n + t + i]));
+}
+
+@compute @workgroup_size(256)
 fn measure(@builtin(global_invocation_id) id: vec3u) {
     if id.x >= u.counts.y { return; }
-    let ids = cloth[id.x];
+    let ids = cloth[id.x].ids;
     let a = origin[ids.x].xyz;
     let b = origin[ids.y].xyz;
     let c = origin[ids.z].xyz;
     let most = max(distance(a, b), max(distance(b, c), distance(c, a)));
+    let base = 2u * u.counts.x + u.counts.y;
+    let bits = bitcast<u32>(most);
     // Positive numbers are in the order of their bits.
-    if most > setup.longest { atomicMax(&used[3], bitcast<u32>(most)); }
+    for (var k = 0u; k < 3u; k++) { atomicMax(&heads[base + ids[k]], bits); }
 }
-// With some room to stretch before the next frame.
-fn longest_edge() -> f32 { return 1.25 * bitcast<f32>(atomicLoad(&used[3])); }
+fn rest_edge(i: u32) -> f32 {
+    return bitcast<f32>(atomicLoad(&heads[6u * u.counts.x + u.counts.y + i]));
+}
+// With some room to stretch before the next frame, local to vertex `i`.
+fn longest_edge(i: u32) -> f32 {
+    return 1.25 * bitcast<f32>(atomicLoad(&heads[2u * u.counts.x + u.counts.y + i]));
+}
 
 fn near_children(n: u32, p: vec3f, room: f32, drift: vec3f, left: f32, clear: f32) -> u32 {
     var open = 0u;
@@ -323,12 +352,13 @@ fn wanted_vertex(slot: u32) -> u32 {
 // frame, or until it strays.
 @compute @workgroup_size(64)
 fn seek(@builtin(global_invocation_id) id: vec3u) {
+    if atomicLoad(&used[5]) != 0u { return; }
     let i = wanted_vertex(id.x);
     if i >= u.counts.x { return; }
     let k = u.counts.z;
     let now = u.time.x;
     let old = watch[i];
-    let left = substeps_left();
+    var left = substeps_left();
     let p = origin[i].xyz;
     let half_cloth = cover[i].x;
     let widest = setup.gap + half_cloth;
@@ -344,19 +374,37 @@ fn seek(@builtin(global_invocation_id) id: vec3u) {
     }
     let dt = u.gravity.w;
     let step = x[i].xyz - p;
+    let exp_mask = vec3u(0x7f800000u);
+    if any((bitcast<vec3u>(step) & exp_mask) == exp_mask) || !all(abs(x[i].xyz) < vec3f(1e6)) {
+        fail(FAIL_STATE);
+        return;
+    }
     // Contacts between cloth move it further, by about their thickness.
     let spare = half_cloth * select(0.25, 2., setup.layers == 1u);
     // Fast cloth is searched for again before the frame ends, or its reach would
     // take in the whole body.
-    let speed = 1.25 * length(step - drift);
+    let base_span = 2. * min(rest_edge(i), setup.grain);
+    let rel_step = length(step - drift);
     let fall = length(u.gravity.xyz) * dt * dt;
-    let reach = min((speed + fall * left) * left, max(speed + fall, 2. * min(setup.longest, setup.grain))) + spare;
+    // For an extreme single-substep jump (e.g. a poked or snapped-back vertex),
+    // search a tight 1-substep swept tube along `step` instead of a giant sphere
+    // covering the whole body; `body_plan::check` re-searches it next substep.
+    let fast_tube = rel_step > 4. * max(rest_edge(i), setup.grain);
+    var reach = 0.;
+    if fast_tube {
+        drift = step;
+        left = 1.;
+        reach = base_span + fall + spare;
+    } else {
+        let speed = 1.25 * rel_step;
+        reach = min((speed + fall * left) * left, max(speed + fall, base_span)) + spare;
+    }
     var head = NONE;
     var clear = 0.;
     if k > 0u { clear = old.clear - distance(p, old.at) - setup.travel * f32(k - old.since); }
     let lost = k == 0u || distance(p, old.at + old.drift * f32(k - old.since)) > -old.reach;
-    if old.head == NONE && !lost && clear > widest + reach + setup.travel * left {
-        watch[i] = watch_free(p, reach, drift, clear, left, old.near);
+    if !fast_tube && old.head == NONE && !lost && clear > widest + reach + setup.travel * left {
+        watch[i] = watch_free(i, p, reach, drift, clear, left, old.near);
         return;
     }
     let held = x[i].w == 0.;
@@ -368,7 +416,7 @@ fn seek(@builtin(global_invocation_id) id: vec3u) {
         }
     }
     clear = widest + reach;
-    if k == 0u { clear += longest_edge() + 1.5 * (length(step) + setup.travel) * f32(u.counts.w); }
+    if k == 0u && !fast_tube { clear += longest_edge(i) + 1.5 * (length(step) + setup.travel) * f32(u.counts.w); }
     // The triangle that was closest before is a good first guess.
     var closest = old.near;
     clear = min(clear, near(p, now, closest).d);
@@ -435,15 +483,17 @@ fn seek(@builtin(global_invocation_id) id: vec3u) {
             }
         }
     }
-    if head == NONE {
-        watch[i] = watch_free(p, reach, drift, clear, left, closest);
+    if fast_tube {
+        watch[i] = Watch(p, reach, drift, k, head, clear, 2u, closest);
+    } else if head == NONE {
+        watch[i] = watch_free(i, p, reach, drift, clear, left, closest);
     } else {
         watch[i] = Watch(p, reach, drift, k, head, clear, 0u, closest);
     }
 }
 
-fn watch_free(p: vec3f, reach: f32, drift: vec3f, clear: f32, left: f32, closest: u32) -> Watch {
-    let room = clear - setup.gap - setup.reach - longest_edge() - setup.travel * left;
+fn watch_free(i: u32, p: vec3f, reach: f32, drift: vec3f, clear: f32, left: f32, closest: u32) -> Watch {
+    let room = clear - setup.gap - setup.reach - longest_edge(i) - setup.travel * left;
     // Far away it is known for as long as it stays there, whichever way it moves.
     if room >= reach { return Watch(p, room, vec3f(0.), u.counts.z, NONE, clear, 1u, closest); }
     return Watch(p, reach, drift, u.counts.z, NONE, clear, 0u, closest);
@@ -451,6 +501,7 @@ fn watch_free(p: vec3f, reach: f32, drift: vec3f, clear: f32, left: f32, closest
 
 @compute @workgroup_size(64)
 fn adopt(@builtin(global_invocation_id) id: vec3u) {
+    if atomicLoad(&used[5]) != 0u { return; }
     let i = wanted_vertex(id.x);
     if i >= u.counts.x { return; }
     for (var l = watch[i].head; l != NONE; l = fresh[l].next) { links[l] = fresh[l]; }
@@ -459,25 +510,41 @@ fn adopt(@builtin(global_invocation_id) id: vec3u) {
 // Finds the sharp body edges and corners near a cloth triangle.
 @compute @workgroup_size(64)
 fn brink(@builtin(global_invocation_id) id: vec3u) {
-    if id.x >= u.counts.y { return; }
-    let ids = cloth[id.x];
-    // Until all of them are searched for again.
-    let left = min(substeps_left(), f32(setup.turn - u.counts.z % setup.turn));
+    if id.x >= u.counts.y || atomicLoad(&used[5]) != 0u { return; }
+    let tri = cloth[id.x];
+    let ids = tri.ids;
+    let rest = tri.rest;
     let now = u.time.x;
     let w = array<Watch, 3>(watch[ids.x], watch[ids.y], watch[ids.z]);
     let all_again = u.counts.z % setup.turn == 0u;
     if !all_again && all(vec3u(w[0].since, w[1].since, w[2].since) != vec3u(u.counts.z)) { return; }
+    let any_fast = w[0].far == 2u || w[1].far == 2u || w[2].far == 2u;
+    // Until all of them are searched for again (or 1 substep for a fast-tube corner).
+    let left = select(min(substeps_left(), f32(setup.turn - u.counts.z % setup.turn)), 1., any_fast);
     // Whatever it touched before is found again.
     atomicStore(&heads[u.counts.x + id.x], u.counts.z);
     let p = array<vec3f, 3>(origin[ids.x].xyz, origin[ids.y].xyz, origin[ids.z].xyz);
-    let drift = (w[0].drift + w[1].drift + w[2].drift) / 3.;
-    let half_cloth = max(cover[ids.x].x, max(cover[ids.y].x, cover[ids.z].x));
+    let drift = select((w[0].drift + w[1].drift + w[2].drift) / 3., vec3f(0.), any_fast);
+    let halves = vec3f(cover[ids.x].x, cover[ids.y].x, cover[ids.z].x);
+    let half_cloth = max(halves.x, max(halves.y, halves.z));
+    let min_half = min(halves.x, min(halves.y, halves.z));
+    var reach_k = vec3f(0.);
     var reach = 0.;
+    var lo = vec3f(3e38);
+    var hi = vec3f(-3e38);
+    let pad = setup.gap + half_cloth;
     for (var k = 0u; k < 3u; k++) {
-        let strayed = distance(p[k], w[k].at + w[k].drift * f32(u.counts.z - w[k].since));
-        reach = max(reach, w[k].reach + strayed + distance(w[k].drift, drift) * left);
+        let c0 = w[k].at + w[k].drift * f32(u.counts.z - w[k].since);
+        let c1 = c0 + (w[k].drift - drift) * left;
+        let rk_box = w[k].reach + pad;
+        lo = min(lo, min(p[k], min(c0, c1)) - rk_box);
+        hi = max(hi, max(p[k], max(c0, c1)) + rk_box);
+        let strayed = distance(p[k], c0);
+        let rk = w[k].reach + strayed + distance(w[k].drift, drift) * left;
+        reach_k[k] = rk;
+        reach = max(reach, rk);
     }
-    let near_by = setup.gap + half_cloth + reach;
+    let near_by = pad + reach;
     let size = max(distance(p[0], p[1]), max(distance(p[1], p[2]), distance(p[2], p[0])));
     var clear = 1e30;
     var most = 0.;
@@ -489,10 +556,10 @@ fn brink(@builtin(global_invocation_id) id: vec3u) {
     }
     // Every point is that close to its nearest corner, and to any of them.
     if max(clear - 0.58 * size, most - size) > near_by + (setup.travel + length(drift)) * left { return; }
-    let from_ = min(p[0], min(p[1], p[2]));
-    let to_ = max(p[0], max(p[1], p[2]));
-    let lo = from_ - near_by;
-    let hi = to_ + near_by;
+    if !any_fast {
+        lo = min(p[0], min(p[1], p[2])) - near_by;
+        hi = max(p[0], max(p[1], p[2])) + near_by;
+    }
     let share = u.time.y - u.time.x;
     var n = 0u;
     loop {
@@ -501,22 +568,35 @@ fn brink(@builtin(global_invocation_id) id: vec3u) {
         let inner = node.primitive == BVH_INNER;
         if hit && !inner {
             let r = ridges[node.primitive];
-            let a = flesh(r.a, now);
-            var faster = distance((end[r.a].xyz - start[r.a].xyz) * share, drift);
+            let sh = vec2f(r.sharp_x, r.sharp_y);
+            let sgap = shells[r.shell].gap;
             if r.b == NONE {
-                let c = closest_on_triangle(a, p[0], p[1], p[2]);
-                let q = weigh(Face(p[0], p[1], p[2]), c);
-                if distance(a, q) <= near_by + faster * left { note(4u * id.x + 3u, node.primitive); }
-            } else {
+                if sharp_for(sh, sgap + min_half, rest.w) {
+                    let a = flesh(r.a, now);
+                    let faster = distance((end[r.a].xyz - start[r.a].xyz) * share, drift);
+                    let c = closest_on_triangle(a, p[0], p[1], p[2]);
+                    let q = weigh(Face(p[0], p[1], p[2]), c);
+                    if distance(a, q) <= sgap + half_cloth + reach + faster * left {
+                        note(4u * id.x + 3u, node.primitive);
+                    }
+                }
+            } else if ids.w != 0u && sharp_for(sh, sgap + min_half, rest.w) {
+                let a = flesh(r.a, now);
                 let b = flesh(r.b, now);
-                faster = max(faster, distance((end[r.b].xyz - start[r.b].xyz) * share, drift));
+                let faster = max(
+                    distance((end[r.a].xyz - start[r.a].xyz) * share, drift),
+                    distance((end[r.b].xyz - start[r.b].xyz) * share, drift),
+                );
                 for (var k = 0u; k < 3u; k++) {
                     if (ids.w >> k & 1u) == 0u { continue; }
+                    let k1 = (k + 1u) % 3u;
+                    if !sharp_for(sh, sgap + min(halves[k], halves[k1]), rest[k]) { continue; }
                     let c = p[k];
-                    let e = p[(k + 1u) % 3u];
+                    let e = p[k1];
+                    let edge_near = sgap + max(halves[k], halves[k1]) + max(reach_k[k], reach_k[k1]);
                     let s = closest_on_segments(c, e, a, b);
                     let gap = distance(c + s.x * (e - c), a + s.y * (b - a));
-                    if gap <= near_by + faster * left { note(4u * id.x + k, node.primitive); }
+                    if gap <= edge_near + faster * left { note(4u * id.x + k, node.primitive); }
                 }
             }
         }
@@ -586,7 +666,8 @@ fn over_corner(v: vec3f, corner: u32, time: f32) -> bool {
 
 fn take_along(ids: vec3u, count: u32, q0: vec3f, q1: vec3f, before: Face, after: Face) {
     for (var k = 0u; k < count; k++) {
-        if x[ids[k]].w == 0. { continue; }
+        // `settle` always overwrites `carry` from the nearest link when `head != NONE`.
+        if x[ids[k]].w == 0. || watch[ids[k]].head != NONE { continue; }
         let p = origin[ids[k]].xyz;
         let way = q1 + turned(p - q0, before, after) - p;
         for (var a = 0u; a < 3u; a++) { gather(ids[k], 7u + a, way[a]); }
@@ -627,55 +708,87 @@ fn push(ids: vec3u, w: vec3f, n: vec3f, depth: f32, now: f32, slip: vec3f, shell
 }
 
 @compute @workgroup_size(64)
-fn press(@builtin(global_invocation_id) id: vec3u) { meet(id.x, false); }
+fn press(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) groups: vec3u, @builtin(local_invocation_index) local: u32) {
+    meet(touch_index(group, groups, local), false);
+}
 
-// After the last push: whatever still goes through a body is stopped.
+// After the last push: records each touch's separating plane and counts only
+// corners whose `within_reach` ball can actually cross it.
 @compute @workgroup_size(64)
-fn brace(@builtin(global_invocation_id) id: vec3u) { meet(id.x, true); }
+fn brace(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) groups: vec3u, @builtin(local_invocation_index) local: u32) {
+    let i = touch_index(group, groups, local);
+    if i >= min(atomicLoad(&used[1]), setup.touches) { return; }
+    touches[i].next = vec3u(NONE);
+    meet(i, true);
+}
 
-// Last word on every vertex: brings it back in front of all planes.
-@compute @workgroup_size(64)
-fn stop(@builtin(global_invocation_id) id: vec3u) {
+// Allocates a contiguous slice of `planes` per vertex (order-independent bump
+// allocation; `worst_plane` uses a strict total order on raw bits), copies
+// reachable link planes directly, and lists heavy vertices for 256-thread reduction.
+@compute @workgroup_size(256)
+fn alloc_planes(@builtin(global_invocation_id) id: vec3u) {
     let i = id.x;
-    if i >= u.counts.x { return; }
-    let first = atomicLoad(&heads[i]);
-    if setup.layers == 0u { atomicStore(&heads[i], NONE); }
-    if x[i].w == 0. { return; }
-    let w = watch[i];
-    let still = origin[i].xyz + carry[i].xyz;
-    if carry[i].w == 3. {
-        atomicStore(&heads[i], NONE);
-        repair[i] = vec4f(x[i].xyz - still, 0.);
-        x[i].w = cover[i].w * select(1., 1e-3, setup.layers == 1u);
+    let n = u.counts.x;
+    if i >= n { return; }
+    let t = u.counts.y;
+    let touch_deg = atomicExchange(&heads[i], 0u);
+    let live = x[i].w > 0. && carry[i].w != 3.;
+    var link_deg = 0u;
+    if live {
+        for (var l = watch[i].head; l != NONE; l = links[l].next) {
+            let c = links[l].plane;
+            if any(c.xyz != vec3f(0.)) && plane_reachable(i, c.xyz, c.w) {
+                link_deg += 1u;
+            }
+        }
+    }
+    let total = select(0u, touch_deg + link_deg, live);
+    let r_at = 4u * n + t + 2u * i;
+    if total == 0u {
+        atomicStore(&heads[r_at], 0u);
+        atomicStore(&heads[r_at + 1u], 0u);
         return;
     }
-    let tiny = 2e-7 * max(1., length(still));
-    var p = x[i].xyz;
-    var share = 1.;
-    if first != NONE || w.head != NONE {
-        for (var n = 0u; n < 8u; n++) {
-            let c = worst_plane(p, first, w.head);
-            let d = dot(p, c.xyz) - c.w;
-            if d >= -tiny { break; }
-            p -= c.xyz * d;
-            carry[i].w = max(carry[i].w, 1.);
-        }
-        // Moving along with the body passes none of them.
-        for (var n = 0u; n < 8u; n++) {
-            let c = worst_plane(mix(still, p, share), first, w.head);
-            let to_ = dot(p, c.xyz) - c.w;
-            let at = dot(still, c.xyz) - c.w;
-            if mix(at, to_, share) >= -tiny { break; }
-            share = min(share, clamp(at / (at - to_), 0., 1.));
+    let base = atomicAdd(&used[3], total);
+    atomicStore(&heads[r_at], base);
+    atomicStore(&heads[r_at + 1u], total);
+    var cursor = base;
+    if link_deg > 0u {
+        for (var l = watch[i].head; l != NONE; l = links[l].next) {
+            let c = links[l].plane;
+            if any(c.xyz != vec3f(0.)) && plane_reachable(i, c.xyz, c.w) {
+                planes[cursor] = c;
+                cursor += 1u;
+            }
         }
     }
-    share = min(share, within_reach(i, still, p));
-    if share < 1. {
-        p = mix(still, p, share);
+    atomicStore(&heads[i], cursor);
+    if total > HEAVY_THRESHOLD {
+        let slot = atomicAdd(&used[4], 1u);
+        atomicStore(&heads[3u * n + t + slot], i);
     }
+}
+
+@compute @workgroup_size(64)
+fn scatter_planes(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) groups: vec3u, @builtin(local_invocation_index) local: u32) {
+    let i = touch_index(group, groups, local);
+    if i >= min(atomicLoad(&used[1]), setup.touches) { return; }
+    let vs = touches[i].next;
+    if all(vs == vec3u(NONE)) { return; }
+    let c = touches[i].plane;
+    for (var k = 0u; k < 3u; k++) {
+        let v = vs[k];
+        if v != NONE {
+            let at = atomicAdd(&heads[v], 1u);
+            planes[at] = c;
+        }
+    }
+}
+
+fn finish_stop(i: u32, p: vec3f, still: vec3f, clamped: bool) {
     // Stopped for good, or held between two surfaces: it has the speed of the body
     // and none of its own, or it would never come to rest.
-    if share < 1. || carry[i].w == 2. {
+    if clamped || carry[i].w == 2. {
         repair[i] = vec4f(p - still, 0.);
     } else if carry[i].w > 0. {
         // No more was mended than the vertex moved, or it would be left with a
@@ -685,8 +798,162 @@ fn stop(@builtin(global_invocation_id) id: vec3u) {
         if rr > 0. { repair[i] = vec4f(r * clamp(dot(p - still, r) / rr, 0., 1.), 0.); }
     }
     // Other cloth cannot push it into the body, as if it were held.
-    let pressed = setup.layers == 1u && (carry[i].w > 0. || share < 1.);
+    let pressed = setup.layers == 1u && (carry[i].w > 0. || clamped);
     x[i] = vec4f(p, cover[i].w * select(1., 1e-3, pressed));
+}
+
+// Last word on every vertex with <= HEAVY_THRESHOLD reachable planes.
+@compute @workgroup_size(64)
+fn stop(@builtin(global_invocation_id) id: vec3u) {
+    let i = id.x;
+    if i >= u.counts.x { return; }
+    // Reset degree counter for the next substep's `brace`.
+    atomicStore(&heads[i], 0u);
+    let r_at = 4u * u.counts.x + u.counts.y + 2u * i;
+    let base = atomicLoad(&heads[r_at]);
+    let count = atomicLoad(&heads[r_at + 1u]);
+    if count > HEAVY_THRESHOLD { return; }
+    if setup.layers == 0u {
+        atomicStore(&heads[r_at], 0u);
+        atomicStore(&heads[r_at + 1u], 0u);
+    }
+    if x[i].w == 0. { return; }
+    let still = origin[i].xyz + carry[i].xyz;
+    if carry[i].w == 3. {
+        atomicStore(&heads[r_at], 0u);
+        atomicStore(&heads[r_at + 1u], 0u);
+        repair[i] = vec4f(x[i].xyz - still, 0.);
+        x[i].w = cover[i].w * select(1., 1e-3, setup.layers == 1u);
+        return;
+    }
+    let tiny = 2e-7 * max(1., length(still));
+    var p = x[i].xyz;
+    var clamped = false;
+    let init_s = within_reach(i, still, p);
+    if init_s < 1. {
+        p = mix(still, p, init_s);
+        clamped = true;
+    }
+    var share = 1.;
+    if count > 0u {
+        for (var n = 0u; n < 8u; n++) {
+            let c = worst_plane_slice(p, base, count);
+            let d = dot(p, c.xyz) - c.w;
+            if d >= -tiny { break; }
+            p -= c.xyz * d;
+            let s = within_reach(i, still, p);
+            if s < 1. {
+                p = mix(still, p, s);
+                clamped = true;
+            }
+            carry[i].w = max(carry[i].w, 1.);
+        }
+        // Moving along with the body passes none of them.
+        for (var n = 0u; n < 8u; n++) {
+            let c = worst_plane_slice(mix(still, p, share), base, count);
+            let to_ = dot(p, c.xyz) - c.w;
+            let at = dot(still, c.xyz) - c.w;
+            if mix(at, to_, share) >= -tiny { break; }
+            share = min(share, clamp(at / (at - to_), 0., 1.));
+        }
+    }
+    if share < 1. {
+        p = mix(still, p, share);
+        clamped = true;
+    }
+    finish_stop(i, p, still, clamped);
+}
+
+var<workgroup> wg_stop_meta: vec4u; // i, base, count, active
+var<workgroup> wg_stop_still: vec4f; // xyz = still, w = tiny
+var<workgroup> wg_stop_share: f32;
+var<workgroup> wg_stop_clamped: u32;
+
+// Parallel 256-thread counterpart of `stop` for vertices with > HEAVY_THRESHOLD planes.
+@compute @workgroup_size(256)
+fn stop_heavy(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) groups: vec3u, @builtin(local_invocation_index) lid: u32) {
+    let slot = group.y * groups.x + group.x;
+    if lid == 0u {
+        var info = vec4u(0u);
+        if slot < atomicLoad(&used[4]) {
+            let i = atomicLoad(&heads[3u * u.counts.x + u.counts.y + slot]);
+            let r_at = 4u * u.counts.x + u.counts.y + 2u * i;
+            let base = atomicLoad(&heads[r_at]);
+            let count = atomicLoad(&heads[r_at + 1u]);
+            if setup.layers == 0u {
+                atomicStore(&heads[r_at], 0u);
+                atomicStore(&heads[r_at + 1u], 0u);
+            }
+            if x[i].w > 0. && carry[i].w != 3. {
+                let still = origin[i].xyz + carry[i].xyz;
+                var p = x[i].xyz;
+                var clamped = 0u;
+                let init_s = within_reach(i, still, p);
+                if init_s < 1. {
+                    p = mix(still, p, init_s);
+                    clamped = 1u;
+                }
+                wg_stop_still = vec4f(still, 2e-7 * max(1., length(still)));
+                wg_pos = vec4f(p, 0.);
+                wg_stop_share = 1.;
+                wg_stop_clamped = clamped;
+                info = vec4u(i, base, count, 1u);
+            }
+        }
+        wg_stop_meta = info;
+        wg_done = 0u;
+    }
+    let info = workgroupUniformLoad(&wg_stop_meta);
+    if info.w == 0u { return; }
+    let i = info.x;
+    let base = info.y;
+    let count = info.z;
+    let st = workgroupUniformLoad(&wg_stop_still);
+    for (var n = 0u; n < 8u; n++) {
+        let cur = workgroupUniformLoad(&wg_pos).xyz;
+        let c = worst_plane_wg(cur, base, count, lid);
+        if lid == 0u {
+            let d = dot(cur, c.xyz) - c.w;
+            if d >= -st.w {
+                wg_done = 1u;
+            } else {
+                var p = cur - c.xyz * d;
+                let s = within_reach(i, st.xyz, p);
+                if s < 1. {
+                    p = mix(st.xyz, p, s);
+                    wg_stop_clamped = 1u;
+                }
+                wg_pos = vec4f(p, 0.);
+                carry[i].w = max(carry[i].w, 1.);
+            }
+        }
+        if workgroupUniformLoad(&wg_done) != 0u { break; }
+    }
+    if lid == 0u { wg_done = 0u; }
+    let p_end = workgroupUniformLoad(&wg_pos).xyz;
+    for (var n = 0u; n < 8u; n++) {
+        let share = workgroupUniformLoad(&wg_stop_share);
+        let c = worst_plane_wg(mix(st.xyz, p_end, share), base, count, lid);
+        if lid == 0u {
+            let to_ = dot(p_end, c.xyz) - c.w;
+            let at = dot(st.xyz, c.xyz) - c.w;
+            if mix(at, to_, share) >= -st.w {
+                wg_done = 1u;
+            } else {
+                wg_stop_share = min(share, clamp(at / (at - to_), 0., 1.));
+            }
+        }
+        if workgroupUniformLoad(&wg_done) != 0u { break; }
+    }
+    if lid == 0u {
+        var p = p_end;
+        var clamped = wg_stop_clamped != 0u;
+        if wg_stop_share < 1. {
+            p = mix(st.xyz, p, wg_stop_share);
+            clamped = true;
+        }
+        finish_stop(i, p, st.xyz, clamped);
+    }
 }
 
 fn meet(i: u32, last: bool) {
@@ -694,7 +961,7 @@ fn meet(i: u32, last: bool) {
     let touch = touches[i];
     if atomicLoad(&heads[u.counts.x + touch.side / 4u]) != touch.since { return; }
     let r = ridges[touch.ridge];
-    let ids = cloth[touch.side / 4u].xyz;
+    let ids = cloth[touch.side / 4u].ids.xyz;
     let k = touch.side % 4u;
     let shell = shells[r.shell];
     if k == 3u { corner(ids, r, shell, i, last); } else { edge(vec3u(ids[k], ids[(k + 1u) % 3u], ids[(k + 2u) % 3u]), r, shell, i, last); }
@@ -702,13 +969,22 @@ fn meet(i: u32, last: bool) {
 
 // The plane across the gap between two features at the start parts them, and
 // parts them at the end as well if no corner of the cloth has passed it. It moves
-// along with `q` of the body.
+// along with `q` of the body. Only corners whose `within_reach` ball can reach
+// the plane are recorded (exact, cap-free culling).
 fn part(touch: u32, ids: vec3u, count: u32, gap: vec3f, q: vec3f, before: Face, after: Face, full: f32) {
     let l = length(gap);
     if l == 0. { return; }
-    let n = turned(gap / l, before, after);
-    touches[touch].plane = vec4f(n, dot(q, n) + min(l, 0.25 * full));
-    for (var k = 0u; k < count; k++) { touches[touch].next[k] = atomicExchange(&heads[ids[k]], 3u * touch + k); }
+    let n = unit(turned(gap / l, before, after));
+    if all(n == vec3f(0.)) { return; }
+    let off = dot(q, n) + min(l, 0.25 * full);
+    touches[touch].plane = vec4f(n, off);
+    for (var k = 0u; k < count; k++) {
+        let v = ids[k];
+        if x[v].w == 0. || carry[v].w == 3. { continue; }
+        if !plane_reachable(v, n, off) { continue; }
+        touches[touch].next[k] = v;
+        atomicAdd(&heads[v], 1u);
+    }
 }
 
 // Corners outside but not the part of the cloth between them: that part, from
@@ -863,7 +1139,14 @@ fn relieve(from_: vec3f, head: u32, half_cloth: f32, mend: bool) -> Relieved {
         }
         if worst < exact { break; }
         let r = mat3x3f(cross(m[1], m[2]), cross(m[2], m[0]), cross(m[0], m[1]));
-        p += r * b / dot(m[0], r[0]);
+        let det = dot(m[0], r[0]);
+        if !(det > 1e-30) { break; }
+        var dp = r * b / det;
+        // Three orthogonal planes need at most sqrt(3) * worst; prevent a nearly
+        // opposite wedge from ejecting a vertex sideways by 1/sqrt(1e-4) = 100x.
+        let dpl = length(dp);
+        if dpl > 2. * worst { dp *= (2. * worst) / dpl; }
+        p += dp;
     }
     return Relieved(p, worst);
 }
@@ -872,27 +1155,46 @@ struct Held { way: vec3f, p: vec3f, yes: bool }
 // Two surfaces that leave less room than the cloth needs hold it as long as
 // friction keeps it from squirting out of the wedge between them. It goes where
 // they go on average and lies in the middle.
-fn squeezed(p: vec3f, head: u32, half_cloth: f32, still: f32, again: bool) -> Held {
+fn squeezed(p: vec3f, free: vec3f, head: u32, half_cloth: f32, still: f32, again: bool) -> Held {
     var out = Held(vec3f(0.), p, false);
     var least = 0.;
     for (var a = head; a != NONE; a = links[a].next) {
         let one = links[a];
+        let s1 = tris[one.tri].ids.w;
+        let full1 = shells[s1].gap + half_cloth;
+        if one.depth > full1 + 2. * setup.travel + 1e-4 { continue; }
         for (var b = one.next; b != NONE; b = links[b].next) {
             let two = links[b];
-            // It comes between them from outside of both. Otherwise they are the two
-            // sides of something thin.
-            if !again && min(one.depth, two.depth) < 0. { continue; }
+            let s2 = tris[two.tri].ids.w;
+            if two.depth > shells[s2].gap + half_cloth + 2. * setup.travel + 1e-4 { continue; }
+            let both_solid = shells[s1].solid == 1u && shells[s2].solid == 1u;
+            // On open sheets, require entry from outside both; on closed solids,
+            // `seek` only creates two opposing links from outside both surfaces
+            // (or from two distinct overlapping shells).
+            if !again && !both_solid && min(one.depth, two.depth) < 0. { continue; }
             let way = 0.5 * (one.moved + two.moved);
             let c = contact(p + way, u.time.y, one.tri, one.w, one.side);
             let e = contact(p + way, u.time.y, two.tri, two.w, two.side);
             let short_c = full_gap(one, half_cloth) - c.d;
             let short_e = full_gap(two, half_cloth) - e.d;
             let facing = -dot(c.n, e.n);
-            let grip = still * 0.5 * (shells[tris[one.tri].ids.w].friction + shells[tris[two.tri].ids.w].friction);
-            if -short_c - short_e >= least || facing <= 0. || 1. - facing > grip * grip * (1. + facing) { continue; }
+            let grip = still * 0.5 * (shells[s1].friction + shells[s2].friction);
+            let gripped = 1. - facing <= grip * grip * (1. + facing);
+            // Where two closed colliders genuinely overlap, hold cloth on the
+            // middle surface even outside the friction-wedge cone so opposing
+            // half-spaces cannot ping-pong or eject it; let it slide tangentially.
+            // `short_c + short_e > 0` (checked below via `-short_c - short_e < least`)
+            // means the two closed surfaces leave less room than the cloth needs.
+            let overlapping = both_solid && facing > 0.1;
+            if -short_c - short_e >= least || facing <= 0. || (!gripped && !overlapping) { continue; }
             least = -short_c - short_e;
             let axis = unit(c.n - e.n);
-            out = Held(way, p + way + axis * ((short_c - short_e) / dot(c.n - e.n, axis)), true);
+            var mid = p + way + axis * ((short_c - short_e) / dot(c.n - e.n, axis));
+            if !gripped {
+                let rel = free - (p + way);
+                mid += rel - axis * dot(rel, axis);
+            }
+            out = Held(way, mid, true);
         }
     }
     return out;
@@ -961,7 +1263,7 @@ fn settle(@builtin(global_invocation_id) id: vec3u) {
         let beyond = dot(p - q, n);
         if c.d >= 0. && beyond < 0. { p += n * (min(c.d, full) - beyond); }
     }
-    let held = squeezed(from_, head, half_cloth, cover[i].y, again);
+    let held = squeezed(from_, free, head, half_cloth, cover[i].y, again);
     if held.yes {
         for (var l = head; l != NONE; l = links[l].next) {
             links[l] = follow(links[l], held.p, u.time.y).link;
@@ -977,18 +1279,31 @@ fn settle(@builtin(global_invocation_id) id: vec3u) {
         carry[i].w = max(carry[i].w, 1.);
         for (var l = head; l != NONE; l = links[l].next) {
             let link = links[l];
-            let n = contact(p, u.time.y, link.tri, link.w, link.side).n;
+            let cl = contact(p, u.time.y, link.tri, link.w, link.side);
+            if cl.d > full_gap(link, half_cloth) + 1e-4 { continue; }
+            let n = cl.n;
             let along = dot(way, n);
             if along <= 0. { continue; }
             var share = 0.;
             for (var o = head; o != NONE; o = links[o].next) {
                 let other = links[o];
-                let m = contact(p, u.time.y, other.tri, other.w, other.side).n;
-                if dot(way, m) > 0. { share += max(dot(n, m), 0.); }
+                let co = contact(p, u.time.y, other.tri, other.w, other.side);
+                if co.d <= full_gap(other, half_cloth) + 1e-4 && dot(way, co.n) > 0. {
+                    share += max(dot(n, co.n), 0.);
+                }
             }
+            if !(share > 0.) { continue; }
             let slip = p - from_ - link.moved;
             let grip = cover[i].yz * shells[tris[link.tri].ids.w].friction;
-            p -= stick(slip - n * dot(slip, n), along / share, grip.x, grip.y);
+            // Include the exact tensile equilibrium normal load (computed from
+            // `origin` in `coarse.wgsl::pull`) so Coulomb friction does not lose
+            // hoop/capstan normal force to `1 / (1 + K dt^2 / m)` operator
+            // splitting or finite smoother passes at coarser substep counts.
+            let dt = u.gravity.w;
+            let free_n = dot(link.moved - (v[i].xyz + u.gravity.xyz * dt) * dt, n);
+            let elastic_press = max(dot(-carry[u.counts.x + i].xyz, n) * dt * dt + free_n, 0.);
+            let press = max(along, elastic_press) / share;
+            p -= stick(slip - n * dot(slip, n), press, grip.x, grip.y);
         }
     } else if !shallow {
         if pushed { x[i] = vec4f(p, x[i].w); }

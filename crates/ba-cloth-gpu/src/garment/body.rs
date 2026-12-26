@@ -93,6 +93,23 @@ struct Ridge {
     right: u32,
     shell: u32,
     blunt: f32,
+    sharp: [f32; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct ClothTri {
+    ids: [u32; 4],
+    rest: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct EdgeParams {
+    count: u32,
+    reach_max: f32,
+    min_gap: f32,
+    pad: u32,
 }
 
 /// All bodies as one mesh. Vertices at the same place of a body are one in its
@@ -138,12 +155,11 @@ fn sides(faces: &[Face], id: impl Fn(u32) -> u32) -> Vec<Side> {
 }
 
 impl Surface {
-    /// `reach` is the longest cloth edge, `half` the thinnest half thickness.
-    fn new(bodies: &[Body], reach: f32, half: f32) -> Self {
+    fn new(bodies: &[Body]) -> Self {
         let mut out = Self::default();
         let mut corner_of = vec![];
         for body in bodies {
-            out.add(body, reach, half, &mut corner_of);
+            out.add(body, &mut corner_of);
         }
         let n = out.points.len();
         let around = |lists: Vec<Vec<u32>>, base: usize| {
@@ -187,6 +203,7 @@ impl Surface {
                     right: list.len() as u32,
                     shell: out.ridges[list[0] as usize].shell,
                     blunt: 0.,
+                    sharp: [0.; 2],
                 });
                 out.spokes.extend(list);
             }
@@ -194,7 +211,7 @@ impl Surface {
         out
     }
 
-    fn add(&mut self, body: &Body, reach: f32, half: f32, corner_of: &mut Vec<u32>) {
+    fn add(&mut self, body: &Body, corner_of: &mut Vec<u32>) {
         let base = self.points.len() as u32;
         let first = self.triangles.len();
         let mut places = HashMap::new();
@@ -309,9 +326,9 @@ impl Surface {
                 } else {
                     height(left).min(height(right))
                 };
-                // Over an edge that turns by less, a cloth edge whose ends keep
-                // their distance sags through half of it at most.
-                let turn = 2. * (body.gap + half) / reach * (2. * width / reach).min(1.);
+                // Store the signed adjacent triangle height so sharpness is tested
+                // per pair using each cloth edge's own rest length and thickness.
+                let w = width.max(1e-30);
                 self.ridges.push(Ridge {
                     a,
                     b,
@@ -319,10 +336,11 @@ impl Surface {
                     right,
                     shell: base_shell + shell_of[t],
                     blunt: if shells[shell_of[t] as usize].solid == 1 {
-                        turn
+                        w
                     } else {
-                        -turn
+                        -w
                     },
+                    sharp: [0.; 2],
                 });
             }
         }
@@ -345,28 +363,36 @@ impl Surface {
 
 struct Kernels {
     sharpen: wgpu::ComputePipeline,
+    sharpen_corners: wgpu::ComputePipeline,
     check: wgpu::ComputePipeline,
     renew: wgpu::ComputePipeline,
+    reset_edges: wgpu::ComputePipeline,
     measure: wgpu::ComputePipeline,
     plan: wgpu::ComputePipeline,
+    plan_heavy: wgpu::ComputePipeline,
     seek: wgpu::ComputePipeline,
     adopt: wgpu::ComputePipeline,
     brink: wgpu::ComputePipeline,
     press: wgpu::ComputePipeline,
     brace: wgpu::ComputePipeline,
+    alloc_planes: wgpu::ComputePipeline,
+    scatter_planes: wgpu::ComputePipeline,
     stop: wgpu::ComputePipeline,
+    stop_heavy: wgpu::ComputePipeline,
     settle: wgpu::ComputePipeline,
 }
 
 /// Keeps the contacts between cloth from pushing it into a body. Runs between
-/// their rounds, on the way that they keep for every vertex, and after them.
-/// Until then vertices pressed against a body count as almost held, so that other
-/// cloth gives way and not the body.
+/// their rounds, on the way that they keep for every vertex, and restores
+/// inverse mass after them.
 pub(crate) struct Fence {
     fence: wgpu::ComputePipeline,
+    fence_heavy: wgpu::ComputePipeline,
     release: wgpu::ComputePipeline,
     layout: wgpu::BindGroupLayout,
     way: [Buffer; 2],
+    cc_counts: Buffer,
+    groups: Buffer,
     /// Made anew when the lists of the body stage grow.
     own: Mutex<wgpu::BindGroup>,
 }
@@ -378,10 +404,16 @@ impl Fence {
         pass.set_bind_group(1, &self.own.lock().unwrap(), &[]);
     }
 
+    /// Dispatches the parallel 256-thread reduction for vertices with many planes.
+    pub fn run_heavy(&self, pass: &mut ComputePass<'_>) {
+        pass.set_pipeline(&self.fence_heavy);
+        pass.dispatch_workgroups_indirect(&self.groups, 48);
+    }
+
     pub fn release(&self, core: &Core, pass: &mut ComputePass<'_>) {
         pass.set_pipeline(&self.release);
         pass.set_bind_group(1, &self.own.lock().unwrap(), &[]);
-        core.dispatch(pass, core.vertices, 64);
+        core.dispatch(pass, core.vertices, 256);
     }
 }
 
@@ -390,7 +422,7 @@ struct Lists {
     links: Buffer,
     /// Links at the start of the frame.
     kept: Buffer,
-    touches: Buffer,
+    planes: Buffer,
     own: wgpu::BindGroup,
     room: [usize; 2],
 }
@@ -398,6 +430,8 @@ struct Lists {
 pub(crate) struct Bodies {
     fps: f32,
     surface: Surface,
+    prev_points: Vec<Point>,
+    prev_fitted: bool,
     cloth: Vec<Face>,
     setup: Setup,
     uniform: Buffer,
@@ -407,6 +441,7 @@ pub(crate) struct Bodies {
     cover: Buffer,
     carry: Buffer,
     heads: Buffer,
+    used: Buffer,
     fence: Option<Arc<Fence>>,
     watch: Buffer,
     groups: Buffer,
@@ -439,13 +474,20 @@ impl Bodies {
         let ctx = &core.ctx;
         let n = core.vertices;
         let mut cover = vec![[0f32; 4]; n];
+        let mut rest_edge = vec![0f32; n];
+        let mut tri_rest = Vec::with_capacity(cloth.triangles.len());
         let mut reach = 0f32;
         for (t, face) in cloth.triangles.iter().enumerate() {
             let m = &cloth.materials[cloth.triangle_material[t] as usize];
             let corners = cloth.corners[t];
-            for (k, &i) in face.iter().enumerate() {
-                reach = reach.max(corners[k].distance(corners[(k + 1) % 3]));
-                let c = &mut cover[i as usize];
+            let lens = [0, 1, 2].map(|k| corners[k].distance(corners[(k + 1) % 3]));
+            let most = lens[0].max(lens[1]).max(lens[2]);
+            tri_rest.push([lens[0], lens[1], lens[2], most]);
+            reach = reach.max(most);
+            for &i in face {
+                let idx = i as usize;
+                rest_edge[idx] = rest_edge[idx].max(most);
+                let c = &mut cover[idx];
                 c[0] = c[0].max(0.5 * m.thickness);
                 c[1] += m.body_friction[0];
                 c[2] += m.body_friction[1];
@@ -459,30 +501,32 @@ impl Bodies {
         }
         let cover_half = cover.iter().fold(0f32, |m, c| m.max(c[0]));
         let half = cover.iter().fold(f32::INFINITY, |m, c| m.min(c[0]));
+        let min_body_gap = bodies
+            .iter()
+            .filter(|b| !b.triangles.is_empty())
+            .fold(f32::INFINITY, |m, b| m.min(b.gap));
         let cover = gpu::upload(ctx, "cloth cover", &cover)?;
         let mut answers = vec![0; cloth.triangles.len()];
         for pair in sides(&cloth.triangles, |v| v).chunk_by(|a, b| a.edge == b.edge) {
             answers[pair[0].triangle] |= 1u32 << pair[0].k;
         }
-        let corners: Vec<[u32; 4]> = cloth
+        let corners: Vec<ClothTri> = cloth
             .triangles
             .iter()
             .zip(&answers)
-            .map(|(&[a, b, c], &edges)| [a, b, c, edges])
+            .zip(tri_rest)
+            .map(|((&[a, b, c], &edges), rest)| ClothTri {
+                ids: [a, b, c, edges],
+                rest,
+            })
             .collect();
 
-        let surface = Surface::new(bodies, reach, half);
+        let surface = Surface::new(bodies);
         let still = homogeneous(&surface.points, &surface.border);
         let start = gpu::upload(ctx, "body start", &still)?;
         let end = gpu::upload(ctx, "body end", &still)?;
         let ridges = gpu::upload(ctx, "body ridges", &surface.ridges)?;
         let spokes = gpu::upload(ctx, "body spokes", &surface.spokes)?;
-        let sharp = gpu::storage::<u32>(
-            ctx,
-            "body sharp edges",
-            surface.ridges.len(),
-            Usage::empty(),
-        )?;
         let shells = gpu::upload(ctx, "body shells", &surface.shells)?;
         let watch = vec![
             Watch {
@@ -492,10 +536,10 @@ impl Bodies {
             n
         ];
         let watch = gpu::upload(ctx, "body watch", &watch)?;
-        let used = gpu::storage::<u32>(ctx, "body counts", 4, Usage::empty())?;
-        let groups = gpu::storage::<u32>(ctx, "body groups", 12, Usage::INDIRECT)?;
+        let used = gpu::storage::<u32>(ctx, "body counts", 8, Usage::empty())?;
+        let groups = gpu::storage::<u32>(ctx, "body groups", 16, Usage::INDIRECT)?;
         ctx.queue
-            .write_buffer(&groups, 0, bytemuck::cast_slice(&[[0u32, 1, 1]; 4]));
+            .write_buffer(&groups, 0, bytemuck::cast_slice(&[[0u32, 1, 1]; 5]));
 
         let motion = Motion::Frame {
             start: &start,
@@ -528,7 +572,7 @@ impl Bodies {
         let sharp_ones = |motion| {
             let keep = Keep {
                 source: &kept,
-                buffers: &[&ridges, &spokes, &sharp],
+                buffers: &[&ridges],
             };
             Bvh::filtered(core, "body ridges", &lines, points, motion, rounding, keep)
         };
@@ -562,12 +606,16 @@ impl Bodies {
             usage: Usage::UNIFORM | Usage::COPY_DST,
             mapped_at_creation: false,
         });
-        let heads = gpu::upload(
-            ctx,
-            "body planes of vertices",
-            &vec![NONE; 2 * n + core.triangles],
-        )?;
-        let carry = gpu::storage::<V>(ctx, "body carry", n, Usage::empty())?;
+        let t_count = core.triangles;
+        let mut heads_init = vec![0u32; 7 * n + t_count];
+        heads_init[n..n + t_count].fill(NONE);
+        for (i, &r) in rest_edge.iter().enumerate() {
+            let bits = r.to_bits();
+            heads_init[2 * n + t_count + i] = bits;
+            heads_init[6 * n + t_count + i] = bits;
+        }
+        let heads = gpu::upload(ctx, "body planes of vertices", &heads_init)?;
+        let carry = core.body_carry.clone();
         let sums = gpu::storage::<[u32; 24]>(ctx, "body pushes", n, Usage::empty())?;
         let triangles: Vec<[[u32; 4]; 2]> = (surface.triangles.iter())
             .zip(&surface.across)
@@ -593,7 +641,7 @@ impl Bodies {
         let access = [
             &[Access::Uniform][..],
             &[Access::Read; 12],
-            &[Access::Write; 8],
+            &[Access::Write; 9],
         ]
         .concat();
         let layout = gpu::layout(ctx, "cloth on bodies", &access, false);
@@ -612,29 +660,51 @@ impl Bodies {
         let source = [data, include_str!("body_plan.wgsl")].concat();
         let module = gpu::shader(ctx, "body plan", &source);
         let planned = |entry| gpu::kernel(ctx, &module, entry, &core.layout, Some(&plan_layout));
-        let access = [Access::Read, Access::Read, Access::Write, Access::Uniform];
+        let access = [Access::Read, Access::Write, Access::Read, Access::Uniform];
         let edge_layout = gpu::layout(ctx, "body edges", &access, false);
         let source = [data, include_str!("body_sharp.wgsl")].concat();
         let module = gpu::shader(ctx, "body edges", &source);
         let sharpen = gpu::kernel(ctx, &module, "sharpen", &core.layout, Some(&edge_layout));
-        let edge_counts = gpu::uniform(
+        let sharpen_corners = gpu::kernel(
             ctx,
-            "body edge counts",
-            &[surface.ridges.len() as u32, 0, 0, 0],
+            &module,
+            "sharpen_corners",
+            &core.layout,
+            Some(&edge_layout),
         );
-        let edges = gpu::bind(ctx, &edge_layout, &[&end, &ridges, &sharp, &edge_counts]);
+        let edge_params = gpu::uniform(
+            ctx,
+            "body edge params",
+            &EdgeParams {
+                count: surface.ridges.len() as u32,
+                reach_max: reach,
+                min_gap: if min_body_gap.is_finite() {
+                    min_body_gap + half
+                } else {
+                    half
+                },
+                pad: 0,
+            },
+        );
+        let edges = gpu::bind(ctx, &edge_layout, &[&end, &ridges, &spokes, &edge_params]);
         let kernels = Kernels {
             sharpen,
+            sharpen_corners,
             check: planned("check"),
             plan: planned("plan"),
+            plan_heavy: planned("plan_heavy"),
             renew: kernel("renew"),
+            reset_edges: kernel("reset_edges"),
             measure: kernel("measure"),
             seek: kernel("seek"),
             adopt: kernel("adopt"),
             brink: kernel("brink"),
             press: kernel("press"),
             brace: kernel("brace"),
+            alloc_planes: kernel("alloc_planes"),
+            scatter_planes: kernel("scatter_planes"),
             stop: kernel("stop"),
+            stop_heavy: kernel("stop_heavy"),
             settle: kernel("settle"),
         };
         let planner = gpu::bind(
@@ -642,12 +712,15 @@ impl Bodies {
             &plan_layout,
             &[&uniform, &watch, &used, &groups, &heads],
         );
-        let room = [2 * n, cloth.triangles.len()].map(|n| n.max(1024));
+        let room = [2 * n, 8 * cloth.triangles.len()].map(|n| n.max(1024));
         let lists = Lists::new(core, &layout, &uniform, [&start, &end], &tables, room)?;
+        let prev_points = surface.points.clone();
         Ok(Self {
             fps: config.fps,
             cloth: cloth.triangles.clone(),
             surface,
+            prev_points,
+            prev_fitted: false,
             setup,
             uniform,
             start,
@@ -656,6 +729,7 @@ impl Bodies {
             cover,
             carry,
             heads,
+            used,
             fence: None,
             watch,
             groups,
@@ -674,16 +748,19 @@ impl Bodies {
 
     /// `way` holds the way of every vertex since the start of the substep, as speed
     /// and as repair.
-    pub fn fence(&mut self, core: &Core, way: [Buffer; 2]) -> Arc<Fence> {
+    pub fn fence(&mut self, core: &Core, way: [Buffer; 2], cc_counts: Buffer) -> Arc<Fence> {
         let ctx = &core.ctx;
         let access = [
-            &[Access::Read; 2][..],
-            &[Access::Write],
-            &[Access::Read],
-            &[Access::Write; 2],
-            &[Access::Read; 2],
-        ]
-        .concat();
+            Access::Read,
+            Access::Write,
+            Access::Read,
+            Access::Write,
+            Access::Write,
+            Access::Read,
+            Access::Read,
+            Access::Read,
+            Access::Read,
+        ];
         let layout = gpu::layout(ctx, "body fence", &access, false);
         let source = [
             include_str!("body_data.wgsl"),
@@ -695,10 +772,13 @@ impl Bodies {
         let kernel = |entry| gpu::kernel(ctx, &module, entry, &core.layout, Some(&layout));
         let fence = Arc::new(Fence {
             fence: kernel("fence"),
+            fence_heavy: kernel("fence_heavy"),
             release: kernel("release"),
-            own: Mutex::new(self.fence_group(core, &layout, &way)),
+            own: Mutex::new(self.fence_group(core, &layout, &way, &cc_counts)),
             layout,
             way,
+            cc_counts,
+            groups: self.groups.clone(),
         });
         self.fence = Some(fence.clone());
         fence
@@ -709,17 +789,18 @@ impl Bodies {
         core: &Core,
         layout: &wgpu::BindGroupLayout,
         way: &[Buffer; 2],
+        cc_counts: &Buffer,
     ) -> wgpu::BindGroup {
-        let lists = &self.lists;
         let buffers = [
             &self.watch,
-            &lists.links,
             &self.heads,
-            &lists.touches,
+            &self.lists.planes,
             &way[0],
             &way[1],
             &self.cover,
             &self.carry,
+            cc_counts,
+            &self.used,
         ];
         gpu::bind(&core.ctx, layout, &buffers)
     }
@@ -748,14 +829,16 @@ impl Lists {
         let links = list("body links")?;
         let fresh = list("body links found")?;
         let touches = gpu::storage::<[u32; 12]>(ctx, "body touches", room[1], Usage::empty())?;
+        let plane_cap = room[1].saturating_mul(3).saturating_add(room[0]).max(1);
+        let planes = gpu::storage::<V>(ctx, "body planes", plane_cap, Usage::empty())?;
         let mut buffers = vec![uniform, path[0], path[1]];
         buffers.extend(tables);
-        buffers.extend([&links, &fresh, &touches]);
+        buffers.extend([&links, &fresh, &touches, &planes]);
         Ok(Self {
             own: gpu::bind(ctx, layout, &buffers),
             kept: list("body links kept")?,
             links,
-            touches,
+            planes,
             room,
         })
     }
@@ -764,6 +847,8 @@ impl Lists {
 impl Stage for Bodies {
     fn begin_frame(&mut self, core: &Core, frame: &Frame, dt: f32, _: f32) -> Result<()> {
         let ctx = &core.ctx;
+        self.prev_points.copy_from_slice(&self.surface.points);
+        self.prev_fitted = self.fitted;
         for s in &mut self.surface.shells {
             (s.lo, s.hi) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
         }
@@ -820,6 +905,8 @@ impl Stage for Bodies {
             pass.set_bind_group(1, &self.edges, &[]);
             pass.set_pipeline(&k.sharpen);
             core.dispatch(pass, self.surface.ridges.len(), 64);
+            pass.set_pipeline(&k.sharpen_corners);
+            core.dispatch(pass, self.surface.ridges.len(), 64);
             self.trees.iter().for_each(|t| t.encode(core, pass));
         }
         if !searching {
@@ -834,6 +921,8 @@ impl Stage for Bodies {
             pass.dispatch_workgroups(1, 1, 1);
         }
         if searching {
+            pass.set_pipeline(&k.reset_edges);
+            core.dispatch(pass, vertices, 256);
             pass.set_pipeline(&k.measure);
             core.dispatch(pass, triangles, 256);
         }
@@ -859,8 +948,18 @@ impl Stage for Bodies {
         core.dispatch(pass, vertices, 64);
         pass.set_pipeline(&k.brace);
         pass.dispatch_workgroups_indirect(&self.groups, 36);
+        pass.set_pipeline(&k.alloc_planes);
+        core.dispatch(pass, vertices, 256);
+        pass.set_pipeline(&k.scatter_planes);
+        pass.dispatch_workgroups_indirect(&self.groups, 36);
+        pass.set_bind_group(1, &self.planner, &[]);
+        pass.set_pipeline(&k.plan_heavy);
+        pass.dispatch_workgroups(1, 1, 1);
+        pass.set_bind_group(1, &self.lists.own, &[]);
         pass.set_pipeline(&k.stop);
         core.dispatch(pass, vertices, 64);
+        pass.set_pipeline(&k.stop_heavy);
+        pass.dispatch_workgroups_indirect(&self.groups, 48);
     }
 
     fn state(&self) -> Vec<&Buffer> {
@@ -923,7 +1022,7 @@ impl Stage for Bodies {
         let room = [0, 1].map(|k| {
             let now = self.lists.room[k];
             if needed[k] > now {
-                needed[k] + needed[k] / 2
+                now.saturating_mul(2).max(needed[k].saturating_mul(2))
             } else {
                 now
             }
@@ -945,6 +1044,20 @@ impl Stage for Bodies {
         self.write_setup(core);
         Ok(grew)
     }
+
+    fn rollback(&mut self, core: &Core) {
+        self.surface.points.copy_from_slice(&self.prev_points);
+        self.fitted = false;
+        let _ = self.prev_fitted;
+        let end = homogeneous(&self.surface.points, &self.surface.border);
+        let ctx = &core.ctx;
+        ctx.queue
+            .write_buffer(&self.end, 0, bytemuck::cast_slice(&end));
+        let mut encoder = ctx.device.create_command_encoder(&Default::default());
+        let len = self.lists.kept.size().min(self.lists.links.size());
+        encoder.copy_buffer_to_buffer(&self.lists.kept, 0, &self.lists.links, 0, len);
+        ctx.queue.submit([encoder.finish()]);
+    }
 }
 
 impl Bodies {
@@ -952,7 +1065,8 @@ impl Bodies {
         let path = [&self.start, &self.end];
         self.lists = Lists::new(core, &self.layout, &self.uniform, path, &self.tables, room)?;
         if let Some(fence) = &self.fence {
-            *fence.own.lock().unwrap() = self.fence_group(core, &fence.layout, &fence.way);
+            *fence.own.lock().unwrap() =
+                self.fence_group(core, &fence.layout, &fence.way, &fence.cc_counts);
         }
         Ok(())
     }

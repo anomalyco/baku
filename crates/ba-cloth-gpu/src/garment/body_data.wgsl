@@ -1,5 +1,8 @@
 // Data that the shaders of the body stage share.
 const NONE: u32 = 0xffffffffu;
+// Vertices with more reachable planes than this are reduced in parallel by a
+// full 256-thread workgroup instead of one thread. Every plane is kept (no cap).
+const HEAVY_THRESHOLD: u32 = 64u;
 struct Setup {
     shells: u32,
     links: u32, // room for links and touches
@@ -8,11 +11,15 @@ struct Setup {
     travel: f32, // most that any body vertex moves in a substep of this frame
     recovery: f32, // share of a deep penetration that is mended in a substep
     layers: u32, // 1 when contacts between cloth follow
-    longest: f32, // cloth edge
+    longest: f32, // longest rest cloth edge (used only for BVH-level ridge keep)
     reach: f32, // largest half thickness of the cloth
     leaves: u32, // first leaf of the tree of triangles
     grain: f32, // typical body edge
     turn: u32, // substeps between two searches for all touches
+}
+struct ClothTri {
+    ids: vec4u, // x, y, z = corners; w = bitmask of edges this triangle owns
+    rest: vec4f, // x, y, z = rest edge lengths; w = max(x, y, z)
 }
 // What the last search promises about a vertex: as long as it stays within
 // `reach` of `at` moving on by `drift` per substep, its links are complete.
@@ -32,9 +39,12 @@ struct Ridge {
     left: u32, // opposite vertices, for a corner the range of its edges
     right: u32, // NONE on a border
     shell: u32,
-    // Turn below which the ends of a cloth edge keep it off, radians. Negative on a
-    // sheet, where cloth may lie on the hollow side.
+    // Minimum adjacent triangle height (m). Negative on an open sheet, where
+    // cloth may lie on the hollow side.
     blunt: f32,
+    // Per-frame sharpness (theta, theta / width); (1e30, 1e30) on borders, (0, 0) when blunt.
+    sharp_x: f32,
+    sharp_y: f32,
 }
 struct Link {
     w: vec3f, // weights of the closest point, exactly 0 where it is on an edge
@@ -48,7 +58,7 @@ struct Link {
 }
 struct Touch {
     plane: vec4f, // parts the two features in this substep
-    next: vec3u, // by corner of the cloth: next plane of that vertex, as 3 touch + corner
+    next: vec3u, // by corner of the cloth: target vertex id when reachable, else NONE
     side: u32, // 4 cloth triangle + edge, 3 for the triangle itself
     ridge: u32,
     since: u32, // substep of the search

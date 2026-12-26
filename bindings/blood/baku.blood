@@ -627,6 +627,13 @@ pub extern service Baku {
                 creases: [GarmentCrease], chambers: [GarmentChamber], bodies: [GarmentBody],
                 @ptr wind: Option<[GarmentWind]>, weights: [f32], indices: [u32],
                 names: Option<std.ffi.CStr>, cache: Option<std.ffi.CStr>, mut out: u32) -> i32 = "ba_scene_garments";
+    fn garments_ex(scene: u64, @ptr cfg: [GarmentConfig], garments: [GarmentMesh],
+                   materials: [GarmentMaterial], zones: [GarmentZone], seams: [GarmentSeam],
+                   creases: [GarmentCrease], chambers: [GarmentChamber], bodies: [GarmentBody],
+                   attachments: [GarmentAttachment], ties: [GarmentTie],
+                   disabled_collisions: [GarmentCollisionPair],
+                   @ptr wind: Option<[GarmentWind]>, weights: [f32], indices: [u32],
+                   names: Option<std.ffi.CStr>, cache: Option<std.ffi.CStr>, mut out: u32) -> i32 = "ba_scene_garments_ex";
     fn garment_stats(scene: u64, index: u32, @ptr mut stats: [GarmentStats]) -> i32 = "ba_scene_garment_stats";
     fn garment_material(name: std.ffi.CStr, @ptr mut out: [GarmentMaterial]) -> i32 = "ba_garment_material";
     fn links_new(@ptr nodes: [f32], node_count: std.ffi.CSize,

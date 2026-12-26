@@ -38,6 +38,10 @@ const GIVEN_UP: u32 = 7u; // 1 in a run that lost pairs or ended a substep with 
 const NEAR: u32 = 8u;
 const MEETS: u32 = 9u; // pairs of faces whose boxes meet
 const SETTLED: u32 = 10u; // 1 when `settle` ran in this substep
+const SINCE: u32 = 11u;
+const STRAYED: u32 = 12u;
+const OVER_PUSHED: u32 = 13u;
+const REBUILD: u32 = 14u;
 
 fn aborted() -> bool {
     return (atomicLoad(&status[STATUS_FLAGS]) & FAIL_CAPACITY) != 0u
@@ -78,17 +82,7 @@ fn limit(count: u32, need: u32, most: u32) {
     }
 }
 
-/// 11 face-quad search, 12..16 BVH refit levels.
-@compute @workgroup_size(1)
-fn plan_search() {
-    // Once many vertices strayed far with `every > 1`, the frame will retry
-    // with a shorter search interval and clamped slack; do not launch a wider
-    // search using the un-clamped slack from the doomed window.
-    if tune.every > 1u && atomicLoad(&status[STATUS_WILD]) > u.counts.x / 64u {
-        fail(FAIL_CAPACITY);
-    }
-    let run = !aborted();
-    sizes[11] = groups((u.counts.y + 3u) / 4u);
+fn set_tree_sizes(run: bool) {
     var n = u.counts.y;
     for (var k = 0u; k < 4u; k++) {
         let g = select(0u, (n + 1023u) / 1024u, run && n > 0u);
@@ -97,8 +91,78 @@ fn plan_search() {
     }
 }
 
-/// 0 pairs, 1 contacts, 2 cuts, 3 vertices and 4 near pairs when there are cuts,
-/// 6 near pairs, 7 pairs of faces, 8 apply, 9 settle/apply_last, 10 fence.
+/// 11 face-quad search, 12..16 BVH refit levels, 17 keep.
+@compute @workgroup_size(1)
+fn plan_search() {
+    let run = !aborted();
+    counts[REBUILD] = u32(run);
+    counts[STRAYED] = 0u;
+    sizes[11] = select(vec4u(0u, 1u, 1u, 0u), groups((u.counts.y + 3u) / 4u), run);
+    sizes[17] = select(vec4u(0u, 1u, 1u, 0u), groups(counts[LAST]), run);
+    set_tree_sizes(run);
+}
+
+/// In-substep recovery when `check_stray` found vertices outside their searched
+/// path on a non-scheduled substep. Launches 0 workgroups when none strayed.
+@compute @workgroup_size(1)
+fn plan_stray() {
+    let strayed = counts[STRAYED];
+    counts[STRAYED] = 0u;
+    let run = strayed > 0u && !aborted();
+    counts[REBUILD] = u32(run);
+    if !run {
+        let zero = vec4u(0u, 1u, 1u, 0u);
+        sizes[16] = zero;
+        sizes[17] = zero;
+        sizes[18] = zero;
+        sizes[11] = zero;
+        sizes[7] = zero;
+        set_tree_sizes(false);
+        return;
+    }
+    let places = select(tune.places.y, tune.places.x, u.counts.z == 0u);
+    sizes[18] = groups(strayed);
+    sizes[16] = groups(max(u.counts.x, places));
+    sizes[17] = groups(counts[LAST]);
+    sizes[11] = groups((u.counts.y + 3u) / 4u);
+    set_tree_sizes(true);
+}
+
+/// In-substep recovery after `solve` + `fence` when `check_late_stray` expanded
+/// any vertex's searched ball. Launches 0 workgroups when none strayed.
+@compute @workgroup_size(1)
+fn plan_late() {
+    let strayed = counts[STRAYED];
+    counts[STRAYED] = 0u;
+    let run = strayed > 0u && !aborted();
+    counts[REBUILD] = u32(run);
+    if !run {
+        let zero = vec4u(0u, 1u, 1u, 0u);
+        sizes[11] = zero;
+        sizes[7] = zero;
+        set_tree_sizes(false);
+        return;
+    }
+    counts[MEETS] = 0u;
+    counts[OVER_PUSHED] = 1u;
+    sizes[11] = groups((u.counts.y + 3u) / 4u);
+    set_tree_sizes(true);
+}
+
+/// Sizes `compare` only when this substep actually ran `find`.
+@compute @workgroup_size(1)
+fn plan_compare() {
+    if counts[REBUILD] == 0u {
+        sizes[7] = vec4u(0u, 1u, 1u, 0u);
+        return;
+    }
+    limit(MEETS, STATUS_NEED_MEETS, room.w);
+    if lost_anything() { counts[GIVEN_UP] = 1u; }
+    sizes[7] = groups(counts[MEETS]);
+}
+
+/// 0 pairs, 1 contacts, 2 cuts, 3 vertices and 4 near/all pairs when there are cuts,
+/// 6 near/all pairs, 7 pairs of faces, 8 apply, 9 settle/apply_last, 10 fence.
 @compute @workgroup_size(1)
 fn plan() {
     limit(PAIRS, STATUS_NEED_PAIRS, room.x);
@@ -109,13 +173,14 @@ fn plan() {
     if lost_anything() { counts[GIVEN_UP] = 1u; }
     let any_cut = u32(counts[CUTS] > 0u);
     let any_contact = u32(counts[CONTACTS] > 0u);
-    let need_settle = u32(counts[CONTACTS] > 0u || counts[LAST] > 0u || u.counts.z == 0u);
+    let need_settle = u32(counts[CONTACTS] > 0u || counts[LAST] > 0u || u.counts.z == 0u || tune.tangled != 0u);
+    let check_n = select(counts[NEAR], counts[PAIRS], counts[OVER_PUSHED] > 0u);
     sizes[0] = groups(counts[PAIRS]);
     sizes[1] = groups(counts[CONTACTS]);
     sizes[2] = groups(counts[CUTS]);
     sizes[3] = groups(any_cut * u.counts.x);
-    sizes[4] = groups(any_cut * counts[NEAR]);
-    sizes[6] = groups(need_settle * counts[NEAR]);
+    sizes[4] = groups(any_cut * check_n);
+    sizes[6] = groups(need_settle * check_n);
     sizes[7] = groups(counts[MEETS]);
     sizes[8] = groups256(any_contact * u.counts.x);
     sizes[9] = groups256(need_settle * u.counts.x);
@@ -123,6 +188,21 @@ fn plan() {
     counts[SETTLED] = select(0u, need_settle, !aborted());
     atomicMax(&status[STATUS_MOST_NEAR], counts[NEAR]);
 }
+
+/// Refreshes `sizes[6]` (NEAR) and `sizes[4]` (AGAIN) after `keep_in_path` may
+/// have set `OVER_PUSHED`, so `guard::check` widens to all `PAIRS` in-substep
+/// instead of re-running the whole frame.
+@compute @workgroup_size(1)
+fn plan_check() {
+    limit(PAIRS, STATUS_NEED_PAIRS, room.x);
+    if lost_anything() { counts[GIVEN_UP] = 1u; }
+    sizes[0] = groups(counts[PAIRS]);
+    let check_n = select(counts[NEAR], counts[PAIRS], counts[OVER_PUSHED] > 0u);
+    sizes[6] = groups(counts[SETTLED] * check_n);
+    let live = u32(sizes[3].x > 0u);
+    sizes[4] = groups(live * check_n);
+}
+
 
 /// 2 ties, 3 vertices, 4 pairs to check again, 5 vertices of the first round.
 /// Ties add up over the rounds: a zone only ever grows.
@@ -133,9 +213,10 @@ fn plan_zones() {
     let added = select(0u, counts[CUTS] - counts[TIED], counts[CUTS] > counts[TIED]);
     let fresh = u32(added > 0u);
     atomicAdd(&status[STATUS_ALL_TIES], added);
+    let check_n = select(counts[NEAR], counts[PAIRS], counts[OVER_PUSHED] > 0u);
     sizes[2] = groups(fresh * counts[CUTS]);
     sizes[3] = groups(fresh * u.counts.x);
-    sizes[4] = groups(fresh * counts[NEAR]);
+    sizes[4] = groups(fresh * check_n);
     sizes[5] = groups(select(0u, fresh * u.counts.x, counts[TIED] == 0u));
     counts[TIED] = counts[CUTS];
     counts[ROUND] += 1u;
@@ -160,8 +241,8 @@ fn plan_pull() {
     }
 }
 
-/// Updates `STATUS_MORE` and `counts[GIVEN_UP]` before `watch` reads them, so
-/// no vertex races with thread 0 within the same dispatch.
+/// Updates `STATUS_MORE` and `counts[GIVEN_UP]` before `watch` reads them.
+/// Stray vertices are recovered in-substep and never trigger a whole-frame retry.
 @compute @workgroup_size(1)
 fn plan_watch() {
     limit(PAIRS, STATUS_NEED_PAIRS, room.x);
@@ -170,13 +251,6 @@ fn plan_watch() {
         fail(FAIL_CAPACITY);
     }
     if lost_anything() { counts[GIVEN_UP] = 1u; }
-    // Defer `FAIL_CAPACITY` for pure `STRAY`/`PUSHED` until the last substep so
-    // one deterministic pass gathers every vertex's slack growth without
-    // short-circuiting the rest of the frame.
-    if u.counts.z + 1u == u.counts.w
-        && (atomicLoad(&status[STATUS_STRAY]) > 0u || atomicLoad(&status[STATUS_PUSHED]) > 0u) {
-        fail(FAIL_CAPACITY);
-    }
     counts[LAST] = 0u;
     counts[CONTACTS] = 0u;
     counts[NEAR] = 0u;
@@ -184,6 +258,8 @@ fn plan_watch() {
     counts[TIED] = 0u;
     counts[ROUND] = 0u;
     counts[SETTLED] = 0u;
+    counts[OVER_PUSHED] = 0u;
+    counts[REBUILD] = 0u;
 }
 
 /// Updates `STATUS_CROSSING`/`STATUS_LET_THROUGH` and `counts[GIVEN_UP]` and
@@ -203,14 +279,12 @@ fn plan_finish() {
         }
     }
     if lost_anything() { counts[GIVEN_UP] = 1u; }
-    if u.counts.z + 1u == u.counts.w
-        && (atomicLoad(&status[STATUS_STRAY]) > 0u || atomicLoad(&status[STATUS_PUSHED]) > 0u) {
-        fail(FAIL_CAPACITY);
-    }
     counts[LAST] = counts[CONTACTS];
     counts[CONTACTS] = 0u;
     counts[NEAR] = 0u;
     counts[CUTS] = 0u;
     counts[TIED] = 0u;
     counts[ROUND] = 0u;
+    counts[OVER_PUSHED] = 0u;
+    counts[REBUILD] = 0u;
 }

@@ -63,6 +63,39 @@ type SceneGarments = unsafe extern "C" fn(
     *mut u32,
 ) -> BaStatus;
 
+type SceneGarmentsEx = unsafe extern "C" fn(
+    u64,
+    *const BaGarmentConfig,
+    *const BaGarment,
+    usize,
+    *const BaGarmentMaterial,
+    usize,
+    *const BaGarmentZone,
+    usize,
+    *const BaGarmentSeam,
+    usize,
+    *const BaGarmentCrease,
+    usize,
+    *const BaGarmentChamber,
+    usize,
+    *const BaGarmentBody,
+    usize,
+    *const BaGarmentAttachment,
+    usize,
+    *const BaGarmentTie,
+    usize,
+    *const BaGarmentCollisionPair,
+    usize,
+    *const BaGarmentWind,
+    *const f32,
+    usize,
+    *const u32,
+    usize,
+    *const c_char,
+    *const c_char,
+    *mut u32,
+) -> BaStatus;
+
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct BaHostApi {
@@ -1082,6 +1115,7 @@ pub struct BaHostApi {
     ) -> BaStatus,
     pub links_free: extern "C" fn(crate::BaLinks) -> BaStatus,
     pub scene_set_film_engine: unsafe extern "C" fn(u64, *const c_char, *mut u32) -> BaStatus,
+    pub scene_garments_ex: SceneGarmentsEx,
 }
 
 pub static BA_HOST_API: BaHostApi = BaHostApi {
@@ -1400,6 +1434,7 @@ pub static BA_HOST_API: BaHostApi = BaHostApi {
     links_read: crate::ba_links_read,
     links_free: crate::ba_links_free,
     scene_set_film_engine: crate::ba_scene_set_film_engine,
+    scene_garments_ex: ba_scene_garments_ex,
 };
 
 #[unsafe(no_mangle)]
@@ -2675,10 +2710,10 @@ mod tests {
         let api = unsafe { &*ba_host_api() };
         assert_eq!(api.abi_version, BA_HOST_ABI_VERSION);
         assert_eq!(api.struct_size as usize, size_of::<BaHostApi>());
-        // 8-byte header (abi_version + struct_size) + 313 function pointers.
+        // 8-byte header (abi_version + struct_size) + 314 function pointers.
         assert_eq!(
             size_of::<BaHostApi>(),
-            8 + 313 * size_of::<usize>(),
+            8 + 314 * size_of::<usize>(),
             "BaHostApi field count drifted from baku.h"
         );
 

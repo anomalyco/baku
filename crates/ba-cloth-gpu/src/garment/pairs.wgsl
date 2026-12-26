@@ -52,7 +52,7 @@ struct Contact {
     pair: u32,
 }
 struct Cut { ids: vec4u, n: vec3f, gap: f32 }
-struct Face { ids: vec3u, corners: u32, sides: vec3u } // bits of the vertices that this face lists; edge ids, top bit where another face lists it
+struct Face { ids: vec3u, corners: u32, sides: vec3u, part: u32 } // bits of the vertices that this face lists; edge ids (top bit if owned elsewhere); part ID
 
 @group(1) @binding(0) var<uniform> tune: Tune;
 @group(1) @binding(1) var<storage, read> faces: array<Face>;
@@ -75,6 +75,8 @@ struct Face { ids: vec3u, corners: u32, sides: vec3u } // bits of the vertices t
 @group(1) @binding(18) var<storage, read_write> zones: array<atomic<u32>>; // `OF_ZONE` per vertex: two words for each 64-bit sum over its zone, then as below
 @group(1) @binding(19) var<storage, read_write> near: array<u32>; // pairs that the guard has to look at; before that, faces that may meet
 @group(1) @binding(20) var<storage, read_write> pushed: array<vec4f>; // movement by all pushes of the last substep, already part of `x`; mark of `moved` as they left it
+// [0] = K disabled part pairs, [1..1+2K) = sorted (min, max) pairs, [1+2K..) = per-triangle layer.
+@group(1) @binding(21) var<storage, read> part_meta: array<u32>;
 
 const ZONE: u32 = 32u; // lowest vertex that this one is tied to
 const TIE: u32 = 33u; // the same while it is being lowered
@@ -93,17 +95,94 @@ const GIVEN_UP: u32 = 7u; // 1 in a run that lost pairs or ended a substep with 
 const NEAR: u32 = 8u;
 const MEETS: u32 = 9u; // pairs of faces whose boxes meet
 const SETTLED: u32 = 10u; // 1 when `settle` ran in this substep
+const SINCE: u32 = 11u; // substep of the most recent search
+const STRAYED: u32 = 12u; // vertices that strayed outside `searched` before `touch`
+const OVER_PUSHED: u32 = 13u; // 1 when any vertex moved further than `tune.reach + slack.y`
+const REBUILD: u32 = 14u; // 1 when this substep is executing a search
 
 fn item(group: vec3u, groups: vec3u, local: u32) -> u32 {
     return (group.y * groups.x + group.x) * 64u + local;
 }
 
-fn caught(ids: vec4u) -> bool {
-    if tune.tangled == 0u { return false; }
-    for (var k = 0u; k < 4u; k++) {
-        if atomicLoad(&zones[OF_ZONE * ids[k] + CAUGHT]) != 0u { return true; }
+fn parts_ignored(a: u32, b: u32) -> bool {
+    let k = part_meta[0];
+    if k == 0u { return false; }
+    let lo_key = min(a, b);
+    let hi_key = max(a, b);
+    var lo = 0u;
+    var hi = k;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u;
+        let pa = part_meta[1u + 2u * mid];
+        let pb = part_meta[2u + 2u * mid];
+        if pa < lo_key || (pa == lo_key && pb < hi_key) {
+            lo = mid + 1u;
+        } else if pa == lo_key && pb == hi_key {
+            return true;
+        } else {
+            hi = mid;
+        }
     }
     return false;
+}
+
+fn face_layer(f: u32) -> u32 {
+    return part_meta[1u + 2u * part_meta[0] + f];
+}
+
+fn tangle_next(rec: Cut, slot: u32) -> u32 {
+    if slot == 0u { return rec.ids.w; }
+    if slot == 1u { return bitcast<u32>(rec.n.x); }
+    if slot == 2u { return bitcast<u32>(rec.n.y); }
+    if slot == 3u { return bitcast<u32>(rec.n.z); }
+    return bitcast<u32>(rec.gap);
+}
+
+fn vertex_crossed_with(v: u32, other: vec3u, other_count: u32) -> bool {
+    var h = atomicLoad(&zones[OF_ZONE * v + CAUGHT]);
+    while h != 0u {
+        let idx = h - 1u;
+        let k = idx / 5u;
+        let slot = idx % 5u;
+        let rec = cuts[tune.room.z + k];
+        if slot < 2u {
+            let f = faces[rec.ids.z].ids;
+            for (var j = 0u; j < other_count; j++) {
+                let o = other[j];
+                if o == f.x || o == f.y || o == f.z { return true; }
+            }
+        } else {
+            for (var j = 0u; j < other_count; j++) {
+                let o = other[j];
+                if o == rec.ids.x || o == rec.ids.y { return true; }
+            }
+        }
+        h = tangle_next(rec, slot);
+    }
+    return false;
+}
+
+/// True only when the two sides of `ids` belong to opposite sides of the same
+/// active crossing, so uncrossed pairs of a caught vertex keep their contacts.
+fn caught(ids: vec4u, edge: bool) -> bool {
+    if tune.tangled == 0u { return false; }
+    if edge {
+        let c0 = atomicLoad(&zones[OF_ZONE * ids.x + CAUGHT]) != 0u;
+        let c1 = atomicLoad(&zones[OF_ZONE * ids.y + CAUGHT]) != 0u;
+        let c2 = atomicLoad(&zones[OF_ZONE * ids.z + CAUGHT]) != 0u;
+        let c3 = atomicLoad(&zones[OF_ZONE * ids.w + CAUGHT]) != 0u;
+        if !(c0 || c1) || !(c2 || c3) { return false; }
+        let b = vec3u(ids.z, ids.w, 0u);
+        return (c0 && vertex_crossed_with(ids.x, b, 2u))
+            || (c1 && vertex_crossed_with(ids.y, b, 2u));
+    }
+    let c0 = atomicLoad(&zones[OF_ZONE * ids.x + CAUGHT]) != 0u;
+    if !c0 { return false; }
+    let cb = atomicLoad(&zones[OF_ZONE * ids.y + CAUGHT]) != 0u
+        || atomicLoad(&zones[OF_ZONE * ids.z + CAUGHT]) != 0u
+        || atomicLoad(&zones[OF_ZONE * ids.w + CAUGHT]) != 0u;
+    if !cb { return false; }
+    return vertex_crossed_with(ids.x, ids.yzw, 3u);
 }
 
 /// Largest sum of a value of each side.
@@ -118,10 +197,37 @@ fn notice(thick: f32, limit: f32) -> f32 { return min((1. + AHEAD) * thick, 1.2 
 
 /// Distance of a vertex at the end of the substep from where the last search
 /// expects it.
-fn astray(i: u32, p: vec3f) -> f32 {
+fn expected_at(i: u32) -> vec4f {
     let from_ = searched[i];
-    let steps = f32(u.counts.z % tune.every + 1u);
-    return distance(p, from_[0].xyz + steps * (from_[1].xyz + tune.mean));
+    let since = atomicLoad(&counts[SINCE]);
+    let steps = f32(u.counts.z - since + 1u);
+    return vec4f(from_[0].xyz + steps * (from_[1].xyz + tune.mean), from_[0].w);
+}
+
+fn astray(i: u32, p: vec3f) -> f32 {
+    return distance(p, expected_at(i).xyz);
+}
+
+/// Clamps `p` back into vertex `i`'s searched ball along the segment from
+/// `anchor` (when `anchor` is inside), preserving clearance from body planes.
+fn clamp_to_searched(i: u32, anchor: vec3f, p: vec3f) -> vec3f {
+    let exp_ = expected_at(i);
+    let center = exp_.xyz;
+    let room = exp_.w;
+    let rel = p - center;
+    let d = length(rel);
+    if !(d > room) { return p; }
+    let a = anchor - center;
+    if dot(a, a) >= room * room {
+        return center + rel * (room / d);
+    }
+    let b = p - anchor;
+    let bb = dot(b, b);
+    if !(bb > 1e-30) { return anchor; }
+    let ab = dot(a, b);
+    let root = sqrt(max(ab * ab + bb * (room * room - dot(a, a)), 0.));
+    let t = clamp((root - ab) / bb, 0., 1.);
+    return anchor + b * t;
 }
 
 /// Room between the two sides along `n`; `p` holds the vertices as columns.

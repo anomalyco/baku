@@ -172,12 +172,16 @@ impl Hash {
             materials,
             triangle_material,
             layer,
+            triangle_layer,
+            triangle_part,
             pins,
+            pin_stiffness,
             elastic,
             stiffness,
             creases,
             seams,
             chambers,
+            attachments,
         } = g;
         self.points(positions);
         self.indices(triangles);
@@ -198,9 +202,19 @@ impl Hash {
         materials.iter().for_each(|m| self.material(m));
         self.len(triangle_material.len());
         triangle_material.iter().for_each(|m| self.words([*m]));
-        for values in [pins, stiffness] {
+        for values in [triangle_layer, triangle_part] {
+            self.len(values.len());
+            values.iter().for_each(|v| self.words([*v]));
+        }
+        for values in [pins, pin_stiffness, stiffness] {
             self.len(values.len());
             self.floats(values);
+        }
+        self.len(attachments.len());
+        for a in attachments {
+            self.words([a.vertex, a.body, a.triangle]);
+            self.floats(&a.barycentric);
+            self.floats(&[a.offset, a.normal_stiffness, a.tangent_stiffness]);
         }
         self.len(elastic.len());
         self.floats(elastic.iter().flatten());
@@ -268,7 +282,7 @@ impl Shot {
     }
 
     fn validate(&self) -> Result<()> {
-        self.config.validate()?;
+        self.config.validate_with(&self.garments, &self.bodies)?;
         if self.cloth.len() != self.garments.len() || self.body.len() != self.bodies.len() {
             return Err("every garment and body needs its poses".into());
         }
@@ -295,7 +309,23 @@ impl Shot {
             substeps,
             damping,
             self_collision,
+            ties,
+            disabled_collisions,
+            timeout: _,
+            cancel: _,
         } = &self.config;
+        h.len(ties.len());
+        for t in ties {
+            h.words([
+                t.garment_a,
+                t.vertex_a,
+                t.garment_b,
+                t.vertex_b[0],
+                t.vertex_b[1],
+            ]);
+            h.floats(&[t.t, t.rest_length, t.stiffness]);
+        }
+        h.indices(disabled_collisions);
         h.floats(gravity.iter().chain(&wind.velocity));
         h.floats([
             fps,
@@ -373,6 +403,22 @@ impl Session {
         self.report
     }
 
+    /// Replaces the GPU read-back timeout for subsequent solves.
+    pub fn set_timeout(&mut self, timeout: Option<std::time::Duration>) {
+        self.shot.config.timeout = timeout;
+        if let Some(sim) = &mut self.sim {
+            sim.set_timeout(timeout);
+        }
+    }
+
+    /// Replaces the cooperative cancellation flag for subsequent solves.
+    pub fn set_cancel(&mut self, cancel: Option<Arc<std::sync::atomic::AtomicBool>>) {
+        self.shot.config.cancel = cancel.clone();
+        if let Some(sim) = &mut self.sim {
+            sim.set_cancel(cancel);
+        }
+    }
+
     /// World positions of all garments, one after the other, at a film frame.
     pub fn frame(&mut self, frame: u32) -> Result<Arc<Vec<Point>>> {
         let last = self.shot.last_frame();
@@ -433,26 +479,31 @@ impl Session {
             )?,
         };
         let mut points = None;
-        if sim.frame() == 0 && settle == 0 {
-            let start = Shot::poses(&self.shot.cloth, 0);
-            points = Some(self.record(0, start)?);
-        }
-        while sim.frame() < target {
-            let film = (sim.frame() + 1).saturating_sub(settle);
-            let begun = std::time::Instant::now();
-            let solved = sim.advance(&Frame {
-                targets: &Shot::poses(&self.shot.cloth, film as usize),
-                bodies: &Shot::poses(&self.shot.body, film as usize),
-                wind: None,
-            })?;
-            self.report.solve_ms = begun.elapsed().as_secs_f32() * 1e3;
-            self.report.solved += 1;
-            if sim.frame() >= settle {
-                points = Some(self.record(sim.frame() - settle, solved)?);
+        let outcome: Result<()> = (|| {
+            if sim.frame() == 0 && settle == 0 {
+                let start = Shot::poses(&self.shot.cloth, 0);
+                points = Some(self.record(0, start)?);
             }
-        }
-        // Only a session that got here is worth continuing.
+            while sim.frame() < target {
+                let film = (sim.frame() + 1).saturating_sub(settle);
+                let begun = std::time::Instant::now();
+                let solved = sim.advance(&Frame {
+                    targets: &Shot::poses(&self.shot.cloth, film as usize),
+                    bodies: &Shot::poses(&self.shot.body, film as usize),
+                    wind: None,
+                })?;
+                self.report.solve_ms = begun.elapsed().as_secs_f32() * 1e3;
+                self.report.solved += 1;
+                if sim.frame() >= settle {
+                    points = Some(self.record(sim.frame() - settle, solved)?);
+                }
+            }
+            Ok(())
+        })();
+        // Keep the simulation at its last good frame even after a single-frame
+        // error or cancellation (`Simulation::advance` rolls back on error).
         self.sim = Some(sim);
+        outcome?;
         // A frame may have been damaged on disk right where the simulation stands.
         match points {
             Some(points) => Ok(points),

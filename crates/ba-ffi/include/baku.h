@@ -1586,7 +1586,12 @@ BaStatus ba_scene_set_render_engine(BaScene scene, const char *engine_name);
  * SI units. Lists are spans of two shared pools, weights and indices. */
 enum { BA_GARMENT_REST_MESH = 0, BA_GARMENT_REST_POSE = 1, BA_GARMENT_REST_UV = 2 };
 enum { BA_GARMENT_FOLDS_AUTO = 0, BA_GARMENT_FOLDS_FLAT = 1, BA_GARMENT_FOLDS_SHAPE = 2 };
-enum { BA_GARMENT_ZONE_PIN = 0, BA_GARMENT_ZONE_ELASTIC = 1, BA_GARMENT_ZONE_STIFFEN = 2 };
+enum {
+  BA_GARMENT_ZONE_PIN = 0,
+  BA_GARMENT_ZONE_ELASTIC = 1,
+  BA_GARMENT_ZONE_STIFFEN = 2,
+  BA_GARMENT_ZONE_PIN_STIFFNESS = 3 /* value[0] in N/m (INFINITY = hard pin) */
+};
 typedef struct {
   float kg_m2, stretch[2], shear, poisson, max_stretch[2]; /* warp, weft; N/m */
   float bend[3], bend_hardening; /* warp, weft, bias; N m */
@@ -1596,13 +1601,16 @@ typedef struct {
   float drag, skin_drag, lift;
 } BaGarmentMaterial;
 typedef struct {
+  uint32_t struct_size; /* sizeof(BaGarmentConfig) */
   float fps, gravity[3], air_density, damping;
   uint32_t substeps; /* 0 picks them from the speed and the mesh */
   uint32_t self_collision;
   uint32_t settle_frames; /* solved before frame 0 with everything held still */
   uint32_t last_frame;
+  uint32_t timeout_ms; /* 0 = default (30 s), UINT32_MAX = no deadline */
 } BaGarmentConfig;
 typedef struct {
+  uint32_t struct_size; /* sizeof(BaGarment) */
   uint32_t id, material, layer; /* a higher layer stays outside every lower one */
   uint32_t rest;  /* the modelled mesh, the pose at frame 0 or the UV map as pattern */
   uint32_t folds; /* AUTO is FLAT for a UV pattern, else SHAPE */
@@ -1610,7 +1618,24 @@ typedef struct {
   float uv_scale[2]; /* metres per UV unit; 0, 0 matches the area of the mesh */
   uint32_t smooth;   /* smooth normals instead of the modelled ones */
   uint32_t first_face_material, face_material_count; /* indices: one per face, or none */
+  uint32_t first_face_layer, face_layer_count;       /* indices: optional layer per face */
+  uint32_t first_face_part, face_part_count;         /* indices: optional part ID per face */
 } BaGarment;
+typedef struct {
+  uint32_t struct_size; /* sizeof(BaGarmentAttachment) */
+  uint32_t garment, vertex, body, triangle;
+  float barycentric[3], offset;
+  float normal_stiffness, tangent_stiffness; /* N/m */
+} BaGarmentAttachment;
+typedef struct {
+  uint32_t struct_size; /* sizeof(BaGarmentTie) */
+  uint32_t garment_a, vertex_a, garment_b, vertex_b[2];
+  float t, rest_length, stiffness; /* t in [0, 1]; stiffness in N/m (INFINITY = rigid) */
+} BaGarmentTie;
+typedef struct {
+  uint32_t struct_size; /* sizeof(BaGarmentCollisionPair) */
+  uint32_t part_a, part_b;
+} BaGarmentCollisionPair;
 typedef struct {
   uint32_t garment, kind;
   uint32_t group; /* line of names; UINT32_MAX uses weights, or 1 everywhere without any */
@@ -1655,6 +1680,24 @@ BaStatus ba_scene_garments(BaScene scene, const BaGarmentConfig *cfg,
                            const float *weights, size_t weight_count,
                            const uint32_t *indices, size_t index_count,
                            const char *names, const char *cache_dir, uint32_t *out);
+/* Extended garment solve adding body-triangle attachments, cross-garment ties
+ * and disabled part-collision pairs. */
+BaStatus ba_scene_garments_ex(BaScene scene, const BaGarmentConfig *cfg,
+                              const BaGarment *garments, size_t garment_count,
+                              const BaGarmentMaterial *materials, size_t material_count,
+                              const BaGarmentZone *zones, size_t zone_count,
+                              const BaGarmentSeam *seams, size_t seam_count,
+                              const BaGarmentCrease *creases, size_t crease_count,
+                              const BaGarmentChamber *chambers, size_t chamber_count,
+                              const BaGarmentBody *bodies, size_t body_count,
+                              const BaGarmentAttachment *attachments, size_t attachment_count,
+                              const BaGarmentTie *ties, size_t tie_count,
+                              const BaGarmentCollisionPair *disabled_collisions,
+                              size_t disabled_collision_count,
+                              const BaGarmentWind *wind,
+                              const float *weights, size_t weight_count,
+                              const uint32_t *indices, size_t index_count,
+                              const char *names, const char *cache_dir, uint32_t *out);
 /* Measures the frame evaluated last. */
 BaStatus ba_scene_garment_stats(BaScene scene, uint32_t index, BaGarmentStats *stats);
 /* silk_charmeuse, chiffon, cotton_poplin, knit_jersey, heavy_fleece, linen,
@@ -2314,6 +2357,22 @@ typedef struct BaHostApi {
                          float *poses, size_t pose_count);
   BaStatus (*links_free)(BaLinks links);
   BaStatus (*scene_set_film_engine)(BaScene scene, const char *engine_name, uint32_t *out_prev);
+  BaStatus (*scene_garments_ex)(BaScene scene, const BaGarmentConfig *cfg,
+                                const BaGarment *garments, size_t garment_count,
+                                const BaGarmentMaterial *materials, size_t material_count,
+                                const BaGarmentZone *zones, size_t zone_count,
+                                const BaGarmentSeam *seams, size_t seam_count,
+                                const BaGarmentCrease *creases, size_t crease_count,
+                                const BaGarmentChamber *chambers, size_t chamber_count,
+                                const BaGarmentBody *bodies, size_t body_count,
+                                const BaGarmentAttachment *attachments, size_t attachment_count,
+                                const BaGarmentTie *ties, size_t tie_count,
+                                const BaGarmentCollisionPair *disabled_collisions,
+                                size_t disabled_collision_count,
+                                const BaGarmentWind *wind,
+                                const float *weights, size_t weight_count,
+                                const uint32_t *indices, size_t index_count,
+                                const char *names, const char *cache_dir, uint32_t *out);
 } BaHostApi;
 
 /* Generic Native Extension API (ba-ext v2) & Armature Pose / Full-Body IK */

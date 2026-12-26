@@ -29,6 +29,9 @@ const ROOM: f64 = 1.05;
 /// Share of the cloth whose folds may be too fast for the passes. Such folds,
 /// between slivers, stay stable but bend softer.
 const FAST: f64 = 0.001;
+/// Upper area tail ignored when sizing the global substep rate, so a single
+/// stiff panel (such as a collar or waistband) cannot inflate the whole frame.
+const URGE_TAIL: f64 = 0.25;
 /// Stiffness of a fold over the inertia of a substep, for a turn of one radian from
 /// edge to edge, up to which the stages after this one can hold it. Beyond, every
 /// substep opens it and the threads throw it back.
@@ -74,7 +77,8 @@ struct Node {
     fastest: f32,
     /// 1 on the single node that copies `x[vertex]` into `flight[vertex]`.
     owner: u32,
-    pad: u32,
+    /// This node's share of total bending cloth area, summing to 1.
+    area_share: f32,
 }
 
 /// Moment of the node at one end of a fold per radian.
@@ -156,8 +160,8 @@ struct Speed {
     area: f64,
 }
 
-/// Largest rate, when the slivers are left out.
-fn largest(speeds: &[Speed], rate: impl Fn(&Speed) -> f64) -> f64 {
+/// Largest rate, when the upper `tail` share of cloth area is left out.
+fn quantile(speeds: &[Speed], tail: f64, rate: impl Fn(&Speed) -> f64) -> f64 {
     let mut order: Vec<(f64, f64)> = speeds
         .iter()
         .filter_map(|s| {
@@ -167,12 +171,17 @@ fn largest(speeds: &[Speed], rate: impl Fn(&Speed) -> f64) -> f64 {
         .collect();
     let total: f64 = order.iter().map(|(_, area)| *area).sum();
     order.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
-    let mut left = FAST * total;
+    let mut left = tail * total;
     let need = order.iter().find(|(_, area)| {
         left -= area;
         left < 0.
     });
     need.map_or(0., |n| n.0)
+}
+
+/// Largest rate, when the slivers are left out.
+fn largest(speeds: &[Speed], rate: impl Fn(&Speed) -> f64) -> f64 {
+    quantile(speeds, FAST, rate)
 }
 
 fn passes(speeds: &[Speed], dt: f64) -> usize {
@@ -464,7 +473,7 @@ impl Net {
                     damping: node.damping,
                     fastest: 0.,
                     owner: u32::from(idx == 0),
-                    pad: 0,
+                    area_share: 0.,
                 });
                 net.speeds.push(Speed {
                     elastic: 0.,
@@ -488,6 +497,12 @@ impl Net {
             }
         }
         net.first_weight.push(net.weights.len());
+        let total_area: f64 = net.speeds.iter().map(|s| s.area).sum();
+        if total_area > 0. {
+            for (node, speed) in net.nodes.iter_mut().zip(&net.speeds) {
+                node.area_share = (speed.area / total_area) as f32;
+            }
+        }
         net.pace(cloth);
         net
     }
@@ -855,7 +870,7 @@ impl Bending {
             bufs,
             states,
             triangles: cloth.hinges.iter().map(|h| h.triangles).collect(),
-            usual: largest(&net.speeds, |s| s.elastic),
+            usual: quantile(&net.speeds, URGE_TAIL, |s| s.elastic),
             urge: 0.,
             speeds: net.speeds,
             dt: 0.,
@@ -1044,7 +1059,9 @@ impl Stage for Bending {
     }
 
     fn done(&mut self, status: &[u32]) {
-        self.urge = status[STATUS_BEND_URGE] as f32;
+        let whole = status[STATUS_BEND_URGE] as f64;
+        let frac = status[super::sim::STATUS_BEND_URGE_FRAC] as f64 / 4_294_967_296.;
+        self.urge = (whole + frac) as f32;
     }
 
     fn substeps(&self, seconds: f32) -> u32 {

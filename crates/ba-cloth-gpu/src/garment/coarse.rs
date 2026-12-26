@@ -8,12 +8,12 @@
 //! `Membrane`. So however rough the guess, it is a pull along threads: it keeps
 //! linear and angular momentum and does no work on cloth that folds without
 //! strain. (Moving vertices with the nodes instead feeds waves and folds.)
+use super::Frame;
 use super::assembly::Assembly;
 use super::gpu::ComputePass;
 use super::gpu::{self, Access};
 use super::membrane::Fabric;
 use super::sim::{Core, Stage, Tick, V};
-use super::Frame;
 use crate::{Face, Result};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat2, Mat3, Vec2, Vec3};
@@ -182,11 +182,7 @@ impl Surface {
         let along = |&([a, _], t, k): &([u32; 2], u32, usize)| {
             let (c, f) = (&flat[t as usize], &cloth.triangles[t as usize]);
             let (i, j) = ((k + 1) % 3, (k + 2) % 3);
-            if f[i] == a {
-                c[j] - c[i]
-            } else {
-                c[i] - c[j]
-            }
+            if f[i] == a { c[j] - c[i] } else { c[i] - c[j] }
         };
         let mut across = vec![[(NONE, 0.); 3]; flat.len()];
         let mut scale = vec![(0f32, 0f32); n];
@@ -934,7 +930,7 @@ impl Tension {
         step(
             "pull",
             &[&fan_starts, &fans, &flats, &loads, &core.pulled],
-            &[],
+            &[&core.body_carry],
             None,
             core.vertices.div_ceil(64),
         );
@@ -984,8 +980,8 @@ impl Stage for Tension {
 
 #[cfg(test)]
 mod tests {
-    use super::super::testing::{cotton, sheet};
     use super::super::Garment;
+    use super::super::testing::{cotton, sheet};
     use super::*;
 
     #[test]

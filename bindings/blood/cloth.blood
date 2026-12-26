@@ -9,6 +9,7 @@ pub const BA_GARMENT_FOLDS_SHAPE: u32 = 2u32
 pub const BA_GARMENT_ZONE_PIN: u32 = 0u32
 pub const BA_GARMENT_ZONE_ELASTIC: u32 = 1u32
 pub const BA_GARMENT_ZONE_STIFFEN: u32 = 2u32
+pub const BA_GARMENT_ZONE_PIN_STIFFNESS: u32 = 3u32
 
 /// Measured properties of a cloth, SI units. Mirrors `BaGarmentMaterial` in baku.h.
 /// Start from `garment_material(name)` and change what differs.
@@ -73,6 +74,7 @@ priv fn Fabric.values(f: Fabric) -> GarmentMaterial needs { Baku } fails { BaErr
 /// Mirrors `BaGarmentConfig` in baku.h.
 @repr(C)
 pub struct GarmentConfig {
+    pub struct_size: u32 = 48u32
     pub fps: f32 = 24.0
     pub gravity: [f32; 3] = [0.0, 0.0, -9.81]
     pub air_density: f32 = 1.2
@@ -81,10 +83,12 @@ pub struct GarmentConfig {
     pub self_collision: u32 = 1u32
     pub settle_frames: u32 = 0u32
     pub last_frame: u32 = 24u32
+    pub timeout_ms: u32 = 0u32
 }
 /// Mirrors `BaGarment` in baku.h.
 @derive(Copy) @repr(C)
 pub struct GarmentMesh {
+    pub struct_size: u32 = 72u32
     pub id: u32 = 0u32
     pub material: u32 = 0u32
     pub layer: u32 = 0u32
@@ -95,6 +99,42 @@ pub struct GarmentMesh {
     pub smooth: u32 = 1u32
     pub first_face_material: u32 = 0u32
     pub face_material_count: u32 = 0u32
+    pub first_face_layer: u32 = 0u32
+    pub face_layer_count: u32 = 0u32
+    pub first_face_part: u32 = 0u32
+    pub face_part_count: u32 = 0u32
+}
+/// Mirrors `BaGarmentAttachment` in baku.h.
+@derive(Copy) @repr(C)
+pub struct GarmentAttachment {
+    pub struct_size: u32 = 44u32
+    pub garment: u32 = 0u32
+    pub vertex: u32 = 0u32
+    pub body: u32 = 0u32
+    pub triangle: u32 = 0u32
+    pub barycentric: [f32; 3] = [1.0, 0.0, 0.0]
+    pub offset: f32 = 0.0
+    pub normal_stiffness: f32 = 0.0
+    pub tangent_stiffness: f32 = 0.0
+}
+/// Mirrors `BaGarmentTie` in baku.h.
+@derive(Copy) @repr(C)
+pub struct GarmentTie {
+    pub struct_size: u32 = 36u32
+    pub garment_a: u32 = 0u32
+    pub vertex_a: u32 = 0u32
+    pub garment_b: u32 = 0u32
+    pub vertex_b: [u32; 2] = [0u32, 0u32]
+    pub t: f32 = 0.0
+    pub rest_length: f32 = 0.0
+    pub stiffness: f32 = 0.0
+}
+/// Mirrors `BaGarmentCollisionPair` in baku.h.
+@derive(Copy) @repr(C)
+pub struct GarmentCollisionPair {
+    pub struct_size: u32 = 12u32
+    pub part_a: u32 = 0u32
+    pub part_b: u32 = 0u32
 }
 /// Mirrors `BaGarmentZone` in baku.h.
 @derive(Copy) @repr(C)
@@ -185,10 +225,13 @@ pub struct Garment {
     pub mesh: GarmentMesh = GarmentMesh {}
     priv panels: Vec<Fabric> = []
     priv faces: Vec<u32> = []
+    priv layers: Vec<u32> = []
+    priv parts: Vec<u32> = []
     priv paints: Vec<GarmentPaint> = []
     priv stitches: Vec<GarmentStitch> = []
     priv presses: Vec<GarmentPress> = []
     priv airs: Vec<GarmentAir> = []
+    priv anchors: Vec<GarmentAttachment> = []
 }
 priv fn u32s(items: [u32]) -> Vec<u32> {
     let out: Vec<u32> = []
@@ -247,6 +290,28 @@ pub fn Garment.pinned(g: Garment, group: str) -> Garment {
 pub fn Garment.pinned_by(g: Garment, weights: [f32]) -> Garment {
     g.paint(BA_GARMENT_ZONE_PIN, [1.0, 1.0], "", weights)
 }
+/// Physical soft-pin stiffness in N/m on a vertex group (scaled by group weight).
+pub fn Garment.pin_stiffness(g: Garment, group: str, stiffness: f32) -> Garment {
+    g.paint(BA_GARMENT_ZONE_PIN_STIFFNESS, [stiffness, 0.0], group, [])
+}
+/// Physical soft-pin stiffness in N/m with one weight in 0..1 per vertex.
+pub fn Garment.pin_stiffness_by(g: Garment, weights: [f32], stiffness: f32) -> Garment {
+    g.paint(BA_GARMENT_ZONE_PIN_STIFFNESS, [stiffness, 0.0], "", weights)
+}
+/// Optional worn-order layer per face (e.g. a collar over its own shirt).
+pub fn Garment.face_layers(g: Garment, layers: [u32]) -> Garment {
+    Garment { layers: u32s(layers), ..g.clone() }
+}
+/// Optional generic part ID per face for `Wardrobe.disabled_collisions`.
+pub fn Garment.face_parts(g: Garment, parts: [u32]) -> Garment {
+    Garment { parts: u32s(parts), ..g.clone() }
+}
+/// Anchors vertices of this garment to barycentric points on body triangles.
+pub fn Garment.attached(g: Garment, items: [GarmentAttachment]) -> Garment {
+    let next = g.clone()
+    for a in items { next.anchors.push(a) }
+    next
+}
 /// Elastic and ribbing: rest size along warp and weft, 0.8 pulls in by a fifth.
 /// An empty group takes the whole garment.
 pub fn Garment.elastic(g: Garment, group: str, warp: f32, weft: f32) -> Garment {
@@ -295,6 +360,8 @@ pub fn Garment.filled(g: Garment, faces: [u32], pressure: f32) -> Garment {
 pub struct Wardrobe {
     pub garments: Vec<Garment> = []
     pub bodies: Vec<GarmentBody> = []
+    pub ties: Vec<GarmentTie> = []
+    pub disabled_collisions: Vec<GarmentCollisionPair> = []
     pub wind: Option<GarmentWind> = .None
     pub fps: f32 = 24.0
     pub gravity: [f32; 3] = [0.0, 0.0, -9.81]
@@ -306,6 +373,8 @@ pub struct Wardrobe {
     /// Frames to come to rest before frame 0.
     pub settle: u32 = 0u32
     pub last_frame: u32 = 24u32
+    /// GPU read-back timeout in ms (0 = default 30 s, 4294967295 = no deadline).
+    pub timeout_ms: u32 = 0u32
     /// Folder that keeps solved frames.
     pub cache: str = ""
 }
@@ -314,7 +383,7 @@ pub fn Scene.wardrobe(s: Scene, w: Wardrobe) -> u32 needs { Baku } fails { BaErr
     let config: [GarmentConfig; 1] = [GarmentConfig {
         fps: w.fps, gravity: w.gravity, air_density: w.air_density, damping: w.damping,
         substeps: w.substeps, self_collision: if w.self_collision { 1u32 } else { 0u32 },
-        settle_frames: w.settle, last_frame: w.last_frame,
+        settle_frames: w.settle, last_frame: w.last_frame, timeout_ms: w.timeout_ms,
     }]
     let meshes: Vec<GarmentMesh> = []
     let materials: Vec<GarmentMaterial> = []
@@ -322,6 +391,7 @@ pub fn Scene.wardrobe(s: Scene, w: Wardrobe) -> u32 needs { Baku } fails { BaErr
     let seams: Vec<GarmentSeam> = []
     let creases: Vec<GarmentCrease> = []
     let chambers: Vec<GarmentChamber> = []
+    let attachments: Vec<GarmentAttachment> = []
     let weights: Vec<f32> = []
     let indices: Vec<u32> = []
     let names = ""
@@ -334,10 +404,20 @@ pub fn Scene.wardrobe(s: Scene, w: Wardrobe) -> u32 needs { Baku } fails { BaErr
         for f in g.panels { materials.push(f.values()?) }
         let first_face = indices.len().to_u32()
         for f in g.faces { indices.push(material + 1u32 + f) }
+        let first_layer = indices.len().to_u32()
+        for l in g.layers { indices.push(l) }
+        let first_part = indices.len().to_u32()
+        for p in g.parts { indices.push(p) }
         meshes.push(GarmentMesh {
             id: g.obj.id, material, first_face_material: first_face,
-            face_material_count: g.faces.len().to_u32(), ..g.mesh
+            face_material_count: g.faces.len().to_u32(),
+            first_face_layer: first_layer, face_layer_count: g.layers.len().to_u32(),
+            first_face_part: first_part, face_part_count: g.parts.len().to_u32(),
+            ..g.mesh
         })
+        for a in g.anchors {
+            attachments.push(GarmentAttachment { garment, ..a })
+        }
         for p in g.paints {
             let first = weights.len().to_u32()
             for v in p.weights { weights.push(v) }
@@ -370,8 +450,9 @@ pub fn Scene.wardrobe(s: Scene, w: Wardrobe) -> u32 needs { Baku } fails { BaErr
     let wind: Option<[GarmentWind]> = if w.wind.is_some() { .Some { value: wind_arr } } else { .None }
     let id = 0u32
     provide { std.mem.Arena } {
-        expect_ok(Baku.garments(s.handle, config, meshes, materials, zones, seams, creases, chambers,
-            w.bodies, wind, weights, indices, opt_cstr(names)?, opt_cstr(w.cache)?, mut id))?
+        expect_ok(Baku.garments_ex(s.handle, config, meshes, materials, zones, seams, creases, chambers,
+            w.bodies, attachments, w.ties, w.disabled_collisions, wind, weights, indices,
+            opt_cstr(names)?, opt_cstr(w.cache)?, mut id))?
     }
     id
 }
@@ -385,8 +466,11 @@ pub fn Scene.wardrobe_stats(s: Scene, index: u32) -> GarmentStats needs { Baku }
 
 test "garment ABI layouts match baku.h" {
     assert std.mem.size_of<GarmentMaterial>() == 92u64
-    assert std.mem.size_of<GarmentConfig>() == 40u64
-    assert std.mem.size_of<GarmentMesh>() == 52u64
+    assert std.mem.size_of<GarmentConfig>() == 48u64
+    assert std.mem.size_of<GarmentMesh>() == 72u64
+    assert std.mem.size_of<GarmentAttachment>() == 44u64
+    assert std.mem.size_of<GarmentTie>() == 36u64
+    assert std.mem.size_of<GarmentCollisionPair>() == 12u64
     assert std.mem.size_of<GarmentZone>() == 28u64
     assert std.mem.size_of<GarmentSeam>() == 20u64
     assert std.mem.size_of<GarmentCrease>() == 28u64

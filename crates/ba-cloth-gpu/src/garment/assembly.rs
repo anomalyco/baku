@@ -88,9 +88,17 @@ pub(crate) struct Assembly {
     pub vertex_of: Vec<u32>,
     /// Given vertex whose target each vertex follows where it is held.
     pub target_of: Vec<u32>,
-    /// Worn order of the garment each vertex belongs to.
+    /// Start index in `vertex_of` of each garment as given.
+    pub given_starts: Vec<usize>,
+    /// Worn order of each vertex (max of its incident triangles' layers).
     pub layers: Vec<u32>,
+    /// Worn order of each triangle.
+    pub triangle_layer: Vec<u32>,
+    /// Generic collision-filter part ID of each triangle.
+    pub triangle_part: Vec<u32>,
     pub pins: Vec<f32>,
+    /// Physical soft-pin stiffness per vertex, N/m (0 when free or hard-pinned).
+    pub pin_stiffness: Vec<f32>,
     /// Of the free vertex, also where a pin holds it.
     pub inverse_mass: Vec<f32>,
     pub materials: Vec<Material>,
@@ -104,6 +112,7 @@ pub(crate) struct Assembly {
     pub seams: Vec<SeamPair>,
     pub eases: Vec<Ease>,
     pub chambers: Vec<super::Chamber>,
+    pub attachments: Vec<super::Attachment>,
 }
 
 /// Signed dihedral angle over the edge `a`–`b`, with `c` left of it and `d`
@@ -215,8 +224,12 @@ impl Assembly {
             ranges: vec![],
             vertex_of: vec![],
             target_of: vec![],
+            given_starts: vec![],
             layers: vec![],
+            triangle_layer: vec![],
+            triangle_part: vec![],
             pins: vec![],
+            pin_stiffness: vec![],
             inverse_mass: vec![],
             materials: vec![],
             triangle_material: vec![],
@@ -227,6 +240,7 @@ impl Assembly {
             seams: vec![],
             eases: vec![],
             chambers: vec![],
+            attachments: vec![],
         };
         let mut first = 0;
         let mut joints = vec![];
@@ -325,6 +339,9 @@ impl Assembly {
         };
         // Of every edge as cut, before elastic pulls it in.
         let mut lengths: Vec<[f32; 3]> = Vec::with_capacity(g.triangles.len());
+        let mut tri_areas: Vec<f32> = Vec::with_capacity(g.triangles.len());
+        let mut vertex_layer = vec![0u32; count];
+        let mut has_layer = vec![false; count];
         for (t, face) in g.triangles.iter().enumerate() {
             let mut flat = match &g.rest {
                 Rest::Pattern { corners } => corners[t].map(Vec2::from),
@@ -352,6 +369,7 @@ impl Assembly {
                 return Err(bad(format!("triangle {t} has no area at rest")));
             }
             lengths.push([0, 1, 2].map(|k| flat[k].distance(flat[(k + 1) % 3])));
+            tri_areas.push(area);
             let local = g.triangle_material.get(t).copied().unwrap_or(0);
             let density = g.materials[local as usize].kg_m2;
             for &i in face {
@@ -371,6 +389,19 @@ impl Assembly {
             }
             self.triangles.push(ids);
             self.triangle_material.push(first_material + local);
+            let tl = g.triangle_layer.get(t).copied().unwrap_or(g.layer);
+            self.triangle_layer.push(tl);
+            self.triangle_part
+                .push(g.triangle_part.get(t).copied().unwrap_or(0));
+            for &v in face {
+                let k = own[v as usize] as usize;
+                if has_layer[k] {
+                    vertex_layer[k] = vertex_layer[k].max(tl);
+                } else {
+                    vertex_layer[k] = tl;
+                    has_layer[k] = true;
+                }
+            }
             for k in 3 * t..3 * t + 3 {
                 let mate = mates[k] as usize;
                 if mate < k {
@@ -431,30 +462,109 @@ impl Assembly {
         if let Some(i) = mass.iter().position(|m| !(*m > 0.)) {
             return Err(bad(format!("vertex {i} belongs to no triangle")));
         }
+        // Derive mesh-independent physical soft-pin stiffness (N/m) for vertices
+        // with `0 < pins[i] < 1` and no explicit `pin_stiffness[i]`.
+        let raw_pin = |i: usize| g.pins.get(i).copied().unwrap_or(0.);
+        let raw_k = |i: usize| g.pin_stiffness.get(i).copied().unwrap_or(0.);
+        let is_hard = |i: usize| raw_pin(i) == 1. || raw_k(i).is_infinite();
+        let needs_default_k = (0..n).any(|i| !is_hard(i) && raw_k(i) == 0. && raw_pin(i) > 0.);
+        let (mut pinned_area, mut pinned_len) = (vec![0f32; n], vec![0f32; n]);
+        if needs_default_k {
+            let mut seen_edges = std::collections::HashSet::new();
+            for (t, face) in g.triangles.iter().enumerate() {
+                if face.iter().all(|&v| raw_pin(v as usize) > 0.) {
+                    let share = tri_areas[t] / 3.;
+                    for &v in face {
+                        pinned_area[v as usize] += share;
+                    }
+                }
+                for e in 0..3 {
+                    let (a, b) = (face[e], face[(e + 1) % 3]);
+                    if raw_pin(a as usize) > 0.
+                        && raw_pin(b as usize) > 0.
+                        && seen_edges.insert(key(a, b))
+                    {
+                        let half = 0.5 * lengths[t][e];
+                        pinned_len[a as usize] += half;
+                        pinned_len[b as usize] += half;
+                    }
+                }
+            }
+        }
+        let vertex_k = |i: usize| -> f32 {
+            if is_hard(i) {
+                return 0.;
+            }
+            let explicit = raw_k(i);
+            if explicit > 0. {
+                return explicit;
+            }
+            let w = raw_pin(i);
+            if !(w > 0.) {
+                return 0.;
+            }
+            let s = w / (1. - w);
+            if pinned_area[i] > 0. {
+                super::DEFAULT_PIN_AREA_STIFFNESS * s * pinned_area[i]
+            } else if pinned_len[i] > 0. {
+                super::DEFAULT_PIN_STIFFNESS * s * pinned_len[i]
+            } else {
+                super::DEFAULT_PIN_STIFFNESS * s
+            }
+        };
         let mut total = vec![0f32; count];
         let mut center = vec![Vec3::ZERO; count];
         let mut holder = vec![u32::MAX; count];
-        let pin = |i: usize| g.pins.get(i).copied().unwrap_or(0.);
+        let mut merged_pin = vec![0f32; count];
+        let mut merged_k = vec![0f32; count];
         for (i, &k) in own.iter().enumerate() {
             let k = k as usize;
+            let ki = vertex_k(i);
+            let pi = if is_hard(i) {
+                1.
+            } else if ki > 0. && raw_pin(i) == 0. {
+                0.5
+            } else {
+                raw_pin(i)
+            };
             if holder[k] == u32::MAX {
                 holder[k] = i as u32;
                 center[k] = g.positions[i].into();
-            } else if pin(i) > pin(holder[k] as usize) {
-                holder[k] = i as u32;
+            } else {
+                let h = holder[k] as usize;
+                let better = (is_hard(i) && !is_hard(h))
+                    || (is_hard(i) == is_hard(h)
+                        && (ki > vertex_k(h) || (ki == vertex_k(h) && raw_pin(i) > raw_pin(h))));
+                if better {
+                    holder[k] = i as u32;
+                }
             }
+            merged_pin[k] = merged_pin[k].max(pi);
+            merged_k[k] += ki;
             total[k] += mass[i];
             // Exact where the points already agree.
             let away = Vec3::from(g.positions[i]) - center[k];
             center[k] += away * (mass[i] / total[k]);
         }
+        for (p, k) in merged_pin.iter().zip(&mut merged_k) {
+            if *p == 1. {
+                *k = 0.;
+            }
+        }
+        self.given_starts.push(given as usize);
         self.inverse_mass.extend(total.iter().map(|m| 1. / m));
         self.positions.extend(center.iter().map(|p| p.to_array()));
-        self.pins.extend(holder.iter().map(|&i| pin(i as usize)));
+        self.pins.extend(merged_pin);
+        self.pin_stiffness.extend(merged_k);
         self.target_of.extend(holder.iter().map(|i| given + i));
         self.vertex_of.extend(own.iter().map(|i| base + i));
         self.ranges.push(base as usize..self.positions.len());
-        self.layers.extend(std::iter::repeat_n(g.layer, count));
+        self.layers.extend(vertex_layer);
+        self.attachments
+            .extend(g.attachments.iter().map(|a| super::Attachment {
+                vertex: id(a.vertex),
+                ..*a
+            }));
         self.materials.extend(g.materials.iter().cloned());
         let thickest = g.materials.iter().fold(0f32, |t, m| t.max(m.thickness));
         for ((index, (seam, pair)), closed) in (first_pair..).zip(pairs()).zip(closed) {

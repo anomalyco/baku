@@ -1169,3 +1169,24 @@ BA_HIDDEN BaStatus ba_scene_set_film_engine(BaScene scene, const char *engine_na
                                             uint32_t *out_prev) {
   BA_REQ_API(); return BA_TLS_HOST->scene_set_film_engine(scene, engine_name, out_prev);
 }
+BA_HIDDEN BaStatus ba_scene_garments_ex(BaScene scene, const BaGarmentConfig *cfg,
+                                        const BaGarment *garments, size_t garment_count,
+                                        const BaGarmentMaterial *materials, size_t material_count,
+                                        const BaGarmentZone *zones, size_t zone_count,
+                                        const BaGarmentSeam *seams, size_t seam_count,
+                                        const BaGarmentCrease *creases, size_t crease_count,
+                                        const BaGarmentChamber *chambers, size_t chamber_count,
+                                        const BaGarmentBody *bodies, size_t body_count,
+                                        const BaGarmentAttachment *attachments, size_t attachment_count,
+                                        const BaGarmentTie *ties, size_t tie_count,
+                                        const BaGarmentCollisionPair *disabled_collisions,
+                                        size_t disabled_collision_count,
+                                        const BaGarmentWind *wind,
+                                        const float *weights, size_t weight_count,
+                                        const uint32_t *indices, size_t index_count,
+                                        const char *names, const char *cache_dir, uint32_t *out) {
+  BA_REQ_API(); return BA_TLS_HOST->scene_garments_ex(scene, cfg, garments, garment_count, materials, material_count,
+    zones, zone_count, seams, seam_count, creases, crease_count, chambers, chamber_count, bodies, body_count,
+    attachments, attachment_count, ties, tie_count, disabled_collisions, disabled_collision_count, wind,
+    weights, weight_count, indices, index_count, names, cache_dir, out);
+}

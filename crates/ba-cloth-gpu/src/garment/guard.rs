@@ -8,7 +8,7 @@
 //!
 //! Cuts and zones are rare. They are only recorded for frames that need them.
 use super::body::Fence;
-use super::cloth_contact::{PATIENCE, Record, size};
+use super::cloth_contact::{LateSearch, PATIENCE, Record, size};
 use super::gpu;
 use super::sim::Core;
 use wgpu::ComputePipeline;
@@ -16,13 +16,15 @@ use wgpu::ComputePipeline;
 /// Rounds of cuts before zones.
 const CUTS: usize = 2;
 /// Rounds of zones after which bodies may push back.
-const FENCED: usize = 2;
+const FENCED: usize = 16;
 /// Steps by which zones find together in one round. Each doubles the reach.
 const TIES: usize = 4;
 
 pub(crate) struct Guard {
     plan_watch: ComputePipeline,
+    plan_check: ComputePipeline,
     watch: ComputePipeline,
+    keep_in_path: ComputePipeline,
     check: ComputePipeline,
     cut: ComputePipeline,
     yield_way: ComputePipeline,
@@ -55,7 +57,9 @@ impl Guard {
         let kernel = |entry| gpu::kernel(&core.ctx, &module, entry, &core.layout, Some(layout));
         Self {
             plan_watch: planner("plan_watch"),
+            plan_check: planner("plan_check"),
             watch: kernel("watch"),
+            keep_in_path: kernel("keep_in_path"),
             check: kernel("check"),
             cut: kernel("cut"),
             yield_way: kernel("yield_way"),
@@ -83,10 +87,20 @@ impl Guard {
                 self.rounds[k] = 0;
             }
         }
+        if cut {
+            self.rounds[0] = self.rounds[0].max(CUTS);
+        }
         if zones > 0 {
             // One in reserve.
             self.rounds[1] = self.rounds[1].min(zones + 1);
         }
+    }
+
+    /// Ensures cut rounds are recorded (0-workgroup indirect when no cuts occur)
+    /// so body-fence pushes and new crossings during untangling are resolved
+    /// in-substep without a whole-frame retry.
+    pub fn ensure_cuts(&mut self) {
+        self.rounds[0] = self.rounds[0].max(CUTS);
     }
 
     /// More rounds after pairs still crossed at the end of the last run. False
@@ -102,13 +116,24 @@ impl Guard {
         to.vertices(&self.watch);
     }
 
-    pub fn encode(&self, to: &mut Record, plan: &ComputePipeline, fence: Option<&Fence>) {
+    pub fn encode(
+        &self,
+        to: &mut Record,
+        plan: &ComputePipeline,
+        fence: Option<&Fence>,
+        late: &LateSearch<'_>,
+    ) {
+        to.sized(&self.keep_in_path, size::FENCE);
+        to.plan(&self.plan_check);
         to.sized(&self.check, size::NEAR);
         for _ in 0..self.rounds[0] {
             to.plan(plan);
             to.sized(&self.cut, size::CUTS);
             to.sized(&self.yield_way, size::MOVED);
             to.fence(fence, Some(size::MOVED));
+            to.expand_late(late, size::MOVED);
+            to.sized(&self.keep_in_path, size::MOVED);
+            to.plan(&self.plan_check);
             to.sized(&self.check, size::AGAIN);
         }
         for round in 0..self.rounds[1] {
@@ -127,11 +152,15 @@ impl Guard {
                 to.sized(&self.cut_held, size::CUTS);
                 to.sized(&self.yield_held, size::MOVED);
             }
-            // Zones have the last word. A body that kept moving parts of them away
-            // would never let them settle.
+            // `apply_fence` marks body-backed vertices 1000x heavier so the
+            // next `gather`/`carry` lifts the whole rigid zone clear of the
+            // body; after `FENCED` rounds zones settle opposing-body pinches.
             if round < FENCED {
                 to.fence(fence, Some(size::MOVED));
             }
+            to.expand_late(late, size::MOVED);
+            to.sized(&self.keep_in_path, size::MOVED);
+            to.plan(&self.plan_check);
             to.sized(&self.check, size::AGAIN);
         }
         to.plan(&self.plan_finish);

@@ -85,7 +85,8 @@ pub(crate) fn timing_features() -> Option<wgpu::Features> {
 /// A compute submission that has not completed within half a minute is either
 /// wedged or far beyond the crate's documented memory budget, so reporting a
 /// [`FluidError::GpuExecution`] is better than hanging a render-farm node.
-const READBACK_TIMEOUT: Duration = Duration::from_secs(30);
+pub const DEFAULT_READBACK_TIMEOUT: Duration = Duration::from_secs(30);
+const CANCEL_POLL_SLICE: Duration = Duration::from_millis(50);
 
 /// Returns `true` once a `wgpu` device has been created by [`GpuContext::acquire`].
 ///
@@ -551,7 +552,14 @@ impl GpuContext {
         encoder.copy_buffer_to_buffer(src, 0, &staging, 0, copy_size);
         self.queue.submit(Some(encoder.finish()));
 
-        match self.with_mapped_staging(&staging, copy_size, output_len, decode) {
+        match self.with_mapped_staging(
+            &staging,
+            copy_size,
+            output_len,
+            Some(DEFAULT_READBACK_TIMEOUT),
+            None,
+            decode,
+        ) {
             Ok(result) => {
                 *slot = Some(staging);
                 result
@@ -568,68 +576,137 @@ impl GpuContext {
         copy_size: u64,
         decode: impl FnOnce(&[u8]) -> FluidResult<T>,
     ) -> FluidResult<T> {
-        self.with_mapped_staging(staging, copy_size, usize::MAX, decode)?
+        self.with_mapped_staging(
+            staging,
+            copy_size,
+            usize::MAX,
+            Some(DEFAULT_READBACK_TIMEOUT),
+            None,
+            decode,
+        )?
     }
 
     /// Maps `staging[..copy_size]`, runs `decode` on up to `output_len` bytes,
-    /// and unmaps `staging` before returning. The outer `Err` signals a poll or
-    /// mapping failure; the inner `FluidResult` is `decode`'s outcome after a
-    /// clean unmap.
+    /// and unmaps `staging` before returning. The outer `Err` signals a poll,
+    /// cancellation or mapping failure; the inner `FluidResult` is `decode`'s
+    /// outcome after a clean unmap.
     fn with_mapped_staging<T>(
         &self,
         staging: &wgpu::Buffer,
         copy_size: u64,
         output_len: usize,
+        timeout: Option<Duration>,
+        cancel: Option<&AtomicBool>,
         decode: impl FnOnce(&[u8]) -> FluidResult<T>,
     ) -> Result<FluidResult<T>, FluidError> {
+        let cancelled = || cancel.is_some_and(|flag| flag.load(Ordering::Acquire));
+        if cancelled() {
+            return Err(FluidError::GpuExecution(format!(
+                "cancelled {copy_size}-byte GPU read-back"
+            )));
+        }
+        let deadline = timeout.map(|limit| std::time::Instant::now() + limit);
+        let remaining = || -> Result<Option<Duration>, FluidError> {
+            let Some(end) = deadline else {
+                return Ok(None);
+            };
+            let left = end.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return Err(FluidError::GpuExecution(format!(
+                    "timed out after {:?} waiting for the GPU to finish a {copy_size}-byte read-back",
+                    timeout.unwrap_or_default()
+                )));
+            }
+            Ok(Some(left))
+        };
         let slice = staging.slice(..copy_size);
         let (sender, receiver) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |result| {
-            // The receiver is alive until `recv_timeout` below reports; a closed
+            // The receiver is alive until the wait below reports; a closed
             // channel only means the caller already gave up.
             let _ = sender.send(result);
         });
-        // Never wait forever: a wedged or lost GPU must surface as an error instead of
-        // hanging the caller (which may be a Bake render or a script run) indefinitely.
-        match self.device.poll(wgpu::PollType::Wait {
-            submission_index: None,
-            timeout: Some(READBACK_TIMEOUT),
-        }) {
-            Ok(status) if status.wait_finished() => {}
-            Ok(status) => {
+        loop {
+            if cancelled() {
                 return Err(FluidError::GpuExecution(format!(
-                    "device poll did not complete the {copy_size}-byte GPU read-back ({status:?})"
+                    "cancelled {copy_size}-byte GPU read-back"
                 )));
             }
-            Err(wgpu::PollError::Timeout) => {
-                return Err(FluidError::GpuExecution(format!(
-                    "timed out after {READBACK_TIMEOUT:?} waiting for the GPU to finish a {copy_size}-byte read-back"
-                )));
-            }
-            Err(error) => {
-                return Err(FluidError::GpuExecution(format!(
-                    "device poll failed during read-back of {copy_size} bytes: {error}"
-                )));
+            let left = remaining()?;
+            let wait = if cancel.is_some() {
+                Some(left.map_or(CANCEL_POLL_SLICE, |d| d.min(CANCEL_POLL_SLICE)))
+            } else {
+                left
+            };
+            match self.device.poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: wait,
+            }) {
+                Ok(status) if status.wait_finished() => break,
+                Ok(status) => {
+                    return Err(FluidError::GpuExecution(format!(
+                        "device poll did not complete the {copy_size}-byte GPU read-back ({status:?})"
+                    )));
+                }
+                Err(wgpu::PollError::Timeout) => {
+                    if cancelled() {
+                        return Err(FluidError::GpuExecution(format!(
+                            "cancelled {copy_size}-byte GPU read-back"
+                        )));
+                    }
+                    if cancel.is_none() {
+                        return Err(FluidError::GpuExecution(format!(
+                            "timed out after {:?} waiting for the GPU to finish a {copy_size}-byte read-back",
+                            timeout.unwrap_or_default()
+                        )));
+                    }
+                    let _ = remaining()?;
+                }
+                Err(error) => {
+                    return Err(FluidError::GpuExecution(format!(
+                        "device poll failed during read-back of {copy_size} bytes: {error}"
+                    )));
+                }
             }
         }
 
-        match receiver.recv_timeout(READBACK_TIMEOUT) {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => {
+        loop {
+            if cancelled() {
                 return Err(FluidError::GpuExecution(format!(
-                    "buffer mapping failed during read-back of {copy_size} bytes: {error}"
+                    "cancelled {copy_size}-byte GPU read-back"
                 )));
             }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                return Err(FluidError::GpuExecution(format!(
-                    "timed out after {READBACK_TIMEOUT:?} waiting for a {copy_size}-byte GPU read-back"
-                )));
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                return Err(FluidError::GpuExecution(
-                    "read-back mapping callback was dropped before reporting completion"
-                        .to_string(),
-                ));
+            let left = remaining()?;
+            let recv = match (cancel.is_some(), left) {
+                (true, Some(d)) => receiver.recv_timeout(d.min(CANCEL_POLL_SLICE)),
+                (true, None) => receiver.recv_timeout(CANCEL_POLL_SLICE),
+                (false, Some(d)) => receiver.recv_timeout(d),
+                (false, None) => receiver
+                    .recv()
+                    .map_err(|_| std::sync::mpsc::RecvTimeoutError::Disconnected),
+            };
+            match recv {
+                Ok(Ok(())) => break,
+                Ok(Err(error)) => {
+                    return Err(FluidError::GpuExecution(format!(
+                        "buffer mapping failed during read-back of {copy_size} bytes: {error}"
+                    )));
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if cancel.is_none() {
+                        return Err(FluidError::GpuExecution(format!(
+                            "timed out after {:?} waiting for a {copy_size}-byte GPU read-back",
+                            timeout.unwrap_or_default()
+                        )));
+                    }
+                    let _ = remaining()?;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(FluidError::GpuExecution(
+                        "read-back mapping callback was dropped before reporting completion"
+                            .to_string(),
+                    ));
+                }
             }
         }
 
@@ -716,6 +793,18 @@ impl GpuContext {
         staging: &wgpu::Buffer,
         count: usize,
     ) -> FluidResult<Vec<T>> {
+        self.map_read_typed_with(staging, count, Some(DEFAULT_READBACK_TIMEOUT), None)
+    }
+
+    /// Blocking, type-checked read-back with a caller-configured timeout
+    /// (`None` waits without a deadline) and optional cancellation flag.
+    pub fn map_read_typed_with<T: Pod>(
+        &self,
+        staging: &wgpu::Buffer,
+        count: usize,
+        timeout: Option<Duration>,
+        cancel: Option<&AtomicBool>,
+    ) -> FluidResult<Vec<T>> {
         if !staging.usage().contains(wgpu::BufferUsages::MAP_READ) {
             return Err(FluidError::GpuExecution(format!(
                 "mapped read-back buffer was not created with BufferUsages::MAP_READ (usage: {:?})",
@@ -755,7 +844,7 @@ impl GpuContext {
                 "mapped read-back of {needed} bytes requires a four-byte aligned buffer"
             )));
         }
-        match self.with_mapped_staging(staging, map_size, output_len, |bytes| {
+        match self.with_mapped_staging(staging, map_size, output_len, timeout, cancel, |bytes| {
             let mut values = vec![T::zeroed(); count];
             bytemuck::cast_slice_mut(&mut values).copy_from_slice(bytes);
             Ok(values)
@@ -879,14 +968,12 @@ fn query_device_local_vram(adapter: &wgpu::Adapter) -> u64 {
         unsafe {
             if let Some(hal) = adapter.as_hal::<wgpu::hal::api::Vulkan>() {
                 let instance = hal.shared_instance().raw_instance();
-                let props = instance.get_physical_device_memory_properties(hal.raw_physical_device());
+                let props =
+                    instance.get_physical_device_memory_properties(hal.raw_physical_device());
                 let count = (props.memory_heap_count as usize).min(props.memory_heaps.len());
                 let mut best = 0_u64;
                 for heap in &props.memory_heaps[..count] {
-                    if heap
-                        .flags
-                        .contains(ash::vk::MemoryHeapFlags::DEVICE_LOCAL)
-                    {
+                    if heap.flags.contains(ash::vk::MemoryHeapFlags::DEVICE_LOCAL) {
                         best = best.max(heap.size);
                     }
                 }

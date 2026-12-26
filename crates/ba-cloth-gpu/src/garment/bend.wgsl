@@ -41,7 +41,7 @@ struct Node {
     damping: f32,
     fastest: f32,
     owner: u32, // 1 on the single node that copies x[vertex] into flight[vertex]
-    pad: u32,
+    area_share: f32, // share of total bending cloth area
 }
 struct End { moment: vec3f, node: u32 }
 struct Spoke { moment: vec3f, fold: u32 } // fold == NONE for empty ELLPACK slot
@@ -257,10 +257,11 @@ fn gather(
             } else if demand == 0. {
                 share = 1.;
             }
-            if sharp > 0. && node.fastest > 0. && now.usual > 0. {
-                // A non-interpenetrating hinge turns at most half a turn (pi);
-                // multi-turn unwrapped angles are already softened by `share`
-                // above and must not inflate the whole frame's substep count.
+            if sharp > 0. && node.fastest > 0. && now.usual > 0. && node.area_share > 0. {
+                // `now.usual` is the area-weighted 75th-percentile elastic rate
+                // (over CALM), so a single stiff panel or crease cannot inflate
+                // the global substep count; nodes stiffer than `now.usual` are
+                // already kept stable by `share` above.
                 let turn = min(sharp, 0.5 * TAU);
                 let ask = ceil(turn * sqrt(min(node.fastest / CALM, now.usual)));
                 if ask > 0. {

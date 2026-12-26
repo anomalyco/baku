@@ -340,29 +340,44 @@ fn follow(@builtin(global_invocation_id) id: vec3u) {
 }
 
 @group(1) @binding(3) var<storage, read> loads: array<vec4f>;
+@group(1) @binding(5) var<storage, read_write> elastic_out: array<vec4f>; // [n..2n) tensile accel (m/s^2)
 
 // Moves the vertices by the stress. The shape is that of the start of the
-// substep, which keeps the energy of waves in taut cloth.
+// substep, which keeps the energy of waves in taut cloth. Also records each
+// vertex's exact tensile restoring acceleration at `origin` for body friction.
 @compute @workgroup_size(64)
 fn pull(@builtin(global_invocation_id) id: vec3u) {
     if id.x >= u.counts.x { return; }
     let p = x[id.x];
     let first = starts[id.x];
     let end = starts[id.x + 1u];
-    if p.w == 0. || first == end { return; }
+    if p.w == 0. || first == end {
+        elastic_out[u.counts.x + id.x] = vec4f(0.);
+        return;
+    }
     var move_by = vec3f(0.);
+    var elastic_f = vec3f(0.);
     for (var k = first; k < end; k++) {
         let fan = fans[k];
         let t = flats[fan >> 2u];
         let a = origin[t.ids[0]].xyz;
         let b = origin[t.ids[1]].xyz;
         let c = origin[t.ids[2]].xyz;
+        let s = strain(a, b, c, t.gradients);
         let load = (turned(loads[t.ids[0]].xyz, -t.turns.x, 1.)
             + turned(loads[t.ids[1]].xyz, -t.turns.y, 1.)
             + turned(loads[t.ids[2]].xyz, -t.turns.z, 1.)) * (t.area * (1. / 3.));
-        let pl = pull_of(load, strain(a, b, c, t.gradients));
+        let pl = pull_of(load, s);
         let g = slopes(t.gradients, fan & 3u);
         move_by += g.x * pl.weft + g.y * pl.warp;
+        let det = t.give.x * t.give.y - t.give.z * t.give.z;
+        if det > 1e-30 {
+            let inv_det = 1. / det;
+            let sw = max((t.give.y * s.value.x - t.give.z * s.value.y) * inv_det, 0.);
+            let sf = max((t.give.x * s.value.y - t.give.z * s.value.x) * inv_det, 0.);
+            elastic_f -= t.area * (g.x * sf * s.weft + g.y * sw * s.warp);
+        }
     }
+    elastic_out[u.counts.x + id.x] = vec4f(origin[id.x].w * elastic_f, 0.);
     shift(id.x, p, p.w * move_by + u.keep.x * pulled[id.x].xyz);
 }

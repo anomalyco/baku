@@ -24,6 +24,7 @@ pub const BA_GARMENT_FOLDS_SHAPE: u32 = 2;
 pub const BA_GARMENT_ZONE_PIN: u32 = 0;
 pub const BA_GARMENT_ZONE_ELASTIC: u32 = 1;
 pub const BA_GARMENT_ZONE_STIFFEN: u32 = 2;
+pub const BA_GARMENT_ZONE_PIN_STIFFNESS: u32 = 3;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -96,6 +97,7 @@ impl BaGarmentMaterial {
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct BaGarmentConfig {
+    pub struct_size: u32,
     pub fps: f32,
     pub gravity: [f32; 3],
     pub air_density: f32,
@@ -105,12 +107,15 @@ pub struct BaGarmentConfig {
     pub self_collision: u32,
     pub settle_frames: u32,
     pub last_frame: u32,
+    /// GPU read-back timeout in ms: 0 uses the default (30 s), `u32::MAX` waits without a deadline.
+    pub timeout_ms: u32,
 }
 
 impl Default for BaGarmentConfig {
     fn default() -> Self {
         let c = cloth::Config::default();
         Self {
+            struct_size: size_of::<Self>() as u32,
             fps: c.fps,
             gravity: c.gravity,
             air_density: c.air_density,
@@ -119,6 +124,7 @@ impl Default for BaGarmentConfig {
             self_collision: c.self_collision as u32,
             settle_frames: 0,
             last_frame: 24,
+            timeout_ms: 0,
         }
     }
 }
@@ -126,6 +132,7 @@ impl Default for BaGarmentConfig {
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct BaGarment {
+    pub struct_size: u32,
     pub id: u32,
     pub material: u32,
     pub layer: u32,
@@ -139,11 +146,18 @@ pub struct BaGarment {
     /// One material per face in the index pool, or none.
     pub first_face_material: u32,
     pub face_material_count: u32,
+    /// Optional worn-order layer per face in the index pool, or none.
+    pub first_face_layer: u32,
+    pub face_layer_count: u32,
+    /// Optional generic part ID per face in the index pool, or none.
+    pub first_face_part: u32,
+    pub face_part_count: u32,
 }
 
 impl Default for BaGarment {
     fn default() -> Self {
         Self {
+            struct_size: size_of::<Self>() as u32,
             id: 0,
             material: 0,
             layer: 0,
@@ -154,6 +168,89 @@ impl Default for BaGarment {
             smooth: 1,
             first_face_material: 0,
             face_material_count: 0,
+            first_face_layer: 0,
+            face_layer_count: 0,
+            first_face_part: 0,
+            face_part_count: 0,
+        }
+    }
+}
+
+/// Anchors a garment vertex to a barycentric point on a body triangle.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct BaGarmentAttachment {
+    pub struct_size: u32,
+    pub garment: u32,
+    pub vertex: u32,
+    pub body: u32,
+    pub triangle: u32,
+    pub barycentric: [f32; 3],
+    pub offset: f32,
+    pub normal_stiffness: f32,
+    pub tangent_stiffness: f32,
+}
+
+impl Default for BaGarmentAttachment {
+    fn default() -> Self {
+        Self {
+            struct_size: size_of::<Self>() as u32,
+            garment: 0,
+            vertex: 0,
+            body: 0,
+            triangle: 0,
+            barycentric: [1., 0., 0.],
+            offset: 0.,
+            normal_stiffness: 0.,
+            tangent_stiffness: 0.,
+        }
+    }
+}
+
+/// Ties a vertex of one garment to a vertex or edge point of the same or another garment.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct BaGarmentTie {
+    pub struct_size: u32,
+    pub garment_a: u32,
+    pub vertex_a: u32,
+    pub garment_b: u32,
+    pub vertex_b: [u32; 2],
+    pub t: f32,
+    pub rest_length: f32,
+    pub stiffness: f32,
+}
+
+impl Default for BaGarmentTie {
+    fn default() -> Self {
+        Self {
+            struct_size: size_of::<Self>() as u32,
+            garment_a: 0,
+            vertex_a: 0,
+            garment_b: 0,
+            vertex_b: [0; 2],
+            t: 0.,
+            rest_length: 0.,
+            stiffness: 0.,
+        }
+    }
+}
+
+/// Unordered pair of face part IDs that do not collide with each other.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct BaGarmentCollisionPair {
+    pub struct_size: u32,
+    pub part_a: u32,
+    pub part_b: u32,
+}
+
+impl Default for BaGarmentCollisionPair {
+    fn default() -> Self {
+        Self {
+            struct_size: size_of::<Self>() as u32,
+            part_a: 0,
+            part_b: 0,
         }
     }
 }
@@ -259,8 +356,11 @@ pub struct BaGarmentStats {
 #[cfg(target_pointer_width = "64")]
 const _: () = {
     assert!(size_of::<BaGarmentMaterial>() == 92);
-    assert!(size_of::<BaGarmentConfig>() == 40);
-    assert!(size_of::<BaGarment>() == 52);
+    assert!(size_of::<BaGarmentConfig>() == 48);
+    assert!(size_of::<BaGarment>() == 72);
+    assert!(size_of::<BaGarmentAttachment>() == 44);
+    assert!(size_of::<BaGarmentTie>() == 36);
+    assert!(size_of::<BaGarmentCollisionPair>() == 12);
     assert!(size_of::<BaGarmentZone>() == 28);
     assert!(size_of::<BaGarmentSeam>() == 20);
     assert!(size_of::<BaGarmentCrease>() == 28);
@@ -489,6 +589,9 @@ struct Args {
     creases: Vec<BaGarmentCrease>,
     chambers: Vec<BaGarmentChamber>,
     bodies: Vec<BaGarmentBody>,
+    attachments: Vec<BaGarmentAttachment>,
+    ties: Vec<BaGarmentTie>,
+    disabled_collisions: Vec<BaGarmentCollisionPair>,
     wind: cloth::Wind,
     weights: Vec<f32>,
     indices: Vec<u32>,
@@ -513,10 +616,43 @@ impl Args {
             return Err(invalid("no garment given"));
         }
         let count = self.garments.len() as u32;
+        if self.c.struct_size as usize != size_of::<BaGarmentConfig>() {
+            return Err(invalid("BaGarmentConfig has an unknown size"));
+        }
+        if self
+            .garments
+            .iter()
+            .any(|g| g.struct_size as usize != size_of::<BaGarment>())
+        {
+            return Err(invalid("BaGarment has an unknown size"));
+        }
+        if self
+            .attachments
+            .iter()
+            .any(|a| a.struct_size as usize != size_of::<BaGarmentAttachment>())
+        {
+            return Err(invalid("BaGarmentAttachment has an unknown size"));
+        }
+        if self
+            .ties
+            .iter()
+            .any(|t| t.struct_size as usize != size_of::<BaGarmentTie>())
+        {
+            return Err(invalid("BaGarmentTie has an unknown size"));
+        }
+        if self
+            .disabled_collisions
+            .iter()
+            .any(|p| p.struct_size as usize != size_of::<BaGarmentCollisionPair>())
+        {
+            return Err(invalid("BaGarmentCollisionPair has an unknown size"));
+        }
         let owners = (self.zones.iter().map(|z| z.garment))
             .chain(self.seams.iter().map(|s| s.garment))
             .chain(self.creases.iter().map(|c| c.garment))
-            .chain(self.chambers.iter().map(|c| c.garment));
+            .chain(self.chambers.iter().map(|c| c.garment))
+            .chain(self.attachments.iter().map(|a| a.garment))
+            .chain(self.ties.iter().flat_map(|t| [t.garment_a, t.garment_b]));
         if let Some(wrong) = owners.into_iter().find(|&g| g >= count) {
             return Err(invalid(&format!("there is no garment {wrong}")));
         }
@@ -627,6 +763,18 @@ impl Args {
                 .map(|&f| slots[&given[f as usize]])
                 .collect();
         }
+        let per_face = |first: u32, count: u32, what: &str| -> Result<Vec<u32>> {
+            if count == 0 {
+                return Ok(vec![]);
+            }
+            if count as usize != cage.faces {
+                return Err(cage.problem(format!("{what} need one entry per face")));
+            }
+            let given = span(&self.indices, first, count as usize, what)?;
+            Ok(cage.owner.iter().map(|&f| given[f as usize]).collect())
+        };
+        let triangle_layer = per_face(g.first_face_layer, g.face_layer_count, "face layers")?;
+        let triangle_part = per_face(g.first_face_part, g.face_part_count, "face parts")?;
         let mut out = cloth::Garment {
             name: cage.name.clone(),
             positions,
@@ -636,12 +784,16 @@ impl Args {
             materials,
             triangle_material,
             layer: g.layer,
+            triangle_layer,
+            triangle_part,
             pins: vec![],
+            pin_stiffness: vec![],
             elastic: vec![],
             stiffness: vec![],
             creases: vec![],
             seams: vec![],
             chambers: vec![],
+            attachments: vec![],
         };
         let own = |garment: u32| garment as usize == at;
         for z in self.zones.iter().filter(|z| own(z.garment)) {
@@ -677,6 +829,17 @@ impl Args {
                     out.stiffness.resize(n, 1.);
                     for (stiffness, w) in out.stiffness.iter_mut().zip(weights) {
                         *stiffness *= 1. + (first - 1.) * w;
+                    }
+                }
+                BA_GARMENT_ZONE_PIN_STIFFNESS => {
+                    if first.is_nan() || first < 0. {
+                        return Err(cage.problem("pin stiffness must be non-negative"));
+                    }
+                    out.pin_stiffness.resize(n, 0.);
+                    for (k, w) in out.pin_stiffness.iter_mut().zip(weights) {
+                        if w > 0. {
+                            *k += w * first;
+                        }
                     }
                 }
                 _ => return Err(cage.problem("unknown kind of zone")),
@@ -739,6 +902,17 @@ impl Args {
                 sealed: c.sealed != 0,
             });
         }
+        for a in self.attachments.iter().filter(|a| own(a.garment)) {
+            out.attachments.push(cloth::Attachment {
+                vertex: a.vertex,
+                body: a.body,
+                triangle: a.triangle,
+                barycentric: a.barycentric,
+                offset: a.offset,
+                normal_stiffness: a.normal_stiffness,
+                tangent_stiffness: a.tangent_stiffness,
+            });
+        }
         Ok(out)
     }
 
@@ -770,6 +944,30 @@ impl Args {
                 substeps: (c.substeps != 0).then_some(c.substeps),
                 damping: c.damping,
                 self_collision: c.self_collision != 0,
+                ties: self
+                    .ties
+                    .iter()
+                    .map(|t| cloth::Tie {
+                        garment_a: t.garment_a,
+                        vertex_a: t.vertex_a,
+                        garment_b: t.garment_b,
+                        vertex_b: t.vertex_b,
+                        t: t.t,
+                        rest_length: t.rest_length,
+                        stiffness: t.stiffness,
+                    })
+                    .collect(),
+                disabled_collisions: self
+                    .disabled_collisions
+                    .iter()
+                    .map(|p| [p.part_a, p.part_b])
+                    .collect(),
+                timeout: match c.timeout_ms {
+                    0 => cloth::Config::default().timeout,
+                    u32::MAX => None,
+                    ms => Some(std::time::Duration::from_millis(u64::from(ms))),
+                },
+                cancel: None,
             },
             garments,
             bodies: (bodies.iter().zip(&self.bodies))
@@ -1182,7 +1380,8 @@ pub(super) fn mesh_triangles(
 ) -> impl Iterator<Item = [u32; 3]> + '_ {
     let corner = |c: [u8; 4]| u32::from_le_bytes(c);
     let indices = snapshot.mesh_view(mesh).map(|view| view.indices);
-    (indices.into_iter().flatten()).map(move |t| [0, 4, 8].map(|k| corner(t[k..k + 4].try_into().unwrap())))
+    (indices.into_iter().flatten())
+        .map(move |t| [0, 4, 8].map(|k| corner(t[k..k + 4].try_into().unwrap())))
 }
 
 fn sample_engine(
@@ -1416,8 +1615,88 @@ pub unsafe extern "C" fn ba_scene_garments(
     cache_dir: *const c_char,
     out: *mut u32,
 ) -> BaStatus {
+    unsafe {
+        ba_scene_garments_ex(
+            scene,
+            cfg,
+            garments,
+            garment_count,
+            materials,
+            material_count,
+            zones,
+            zone_count,
+            seams,
+            seam_count,
+            creases,
+            crease_count,
+            chambers,
+            chamber_count,
+            bodies,
+            body_count,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+            wind,
+            weights,
+            weight_count,
+            indices,
+            index_count,
+            names,
+            cache_dir,
+            out,
+        )
+    }
+}
+
+/// # Safety
+/// All pointers are readable for their counts; names, cache_dir and wind may be null.
+/// Sized structs (`BaGarmentConfig`, `BaGarment`, `BaGarmentAttachment`, `BaGarmentTie`,
+/// `BaGarmentCollisionPair`) must have `struct_size` set to their `sizeof`. See baku.h.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn ba_scene_garments_ex(
+    scene: u64,
+    cfg: *const BaGarmentConfig,
+    garments: *const BaGarment,
+    garment_count: usize,
+    materials: *const BaGarmentMaterial,
+    material_count: usize,
+    zones: *const BaGarmentZone,
+    zone_count: usize,
+    seams: *const BaGarmentSeam,
+    seam_count: usize,
+    creases: *const BaGarmentCrease,
+    crease_count: usize,
+    chambers: *const BaGarmentChamber,
+    chamber_count: usize,
+    bodies: *const BaGarmentBody,
+    body_count: usize,
+    attachments: *const BaGarmentAttachment,
+    attachment_count: usize,
+    ties: *const BaGarmentTie,
+    tie_count: usize,
+    disabled_collisions: *const BaGarmentCollisionPair,
+    disabled_collision_count: usize,
+    wind: *const BaGarmentWind,
+    weights: *const f32,
+    weight_count: usize,
+    indices: *const u32,
+    index_count: usize,
+    names: *const c_char,
+    cache_dir: *const c_char,
+    out: *mut u32,
+) -> BaStatus {
     boundary(|| {
         let out = pointer(out)?;
+        let cfg_ptr = pointer(cfg.cast_mut())?;
+        if unsafe { (&raw const (*cfg_ptr.as_ptr()).struct_size).read() } as usize
+            != size_of::<BaGarmentConfig>()
+        {
+            return Err(invalid("BaGarmentConfig has an unknown size"));
+        }
         let materials = unsafe { slice(materials, material_count)? };
         let materials = materials.iter().enumerate();
         let wind = if wind.is_null() {
@@ -1434,7 +1713,7 @@ pub unsafe extern "C" fn ba_scene_garments(
         };
         let args = unsafe {
             Args {
-                c: pointer(cfg.cast_mut())?.read(),
+                c: cfg_ptr.read(),
                 garments: slice(garments, garment_count)?.to_vec(),
                 materials: materials
                     .map(|(i, m)| m.named(format!("material {i}")))
@@ -1444,6 +1723,9 @@ pub unsafe extern "C" fn ba_scene_garments(
                 creases: slice(creases, crease_count)?.to_vec(),
                 chambers: slice(chambers, chamber_count)?.to_vec(),
                 bodies: slice(bodies, body_count)?.to_vec(),
+                attachments: slice(attachments, attachment_count)?.to_vec(),
+                ties: slice(ties, tie_count)?.to_vec(),
+                disabled_collisions: slice(disabled_collisions, disabled_collision_count)?.to_vec(),
                 wind,
                 weights: slice(weights, weight_count)?.to_vec(),
                 indices: slice(indices, index_count)?.to_vec(),
@@ -1565,10 +1847,7 @@ mod tests {
             .for_each(|&v| meet[v as usize] += 1);
         let inner = (1..6).flat_map(|j| (1..6).map(move |i| j * 7 + i));
         let spread: Vec<i32> = inner.map(|v| meet[v]).collect();
-        assert!(
-            spread.contains(&8) && spread.contains(&4),
-            "{spread:?}"
-        );
+        assert!(spread.contains(&8) && spread.contains(&4), "{spread:?}");
         assert!((cage.area(&cage.points) - 1.).abs() < 1e-5);
 
         // Half a unit of UV covers one metre.
@@ -1915,7 +2194,10 @@ mod tests {
         let export = |frame| with(&SCENES, s, |d| Ok(d.export(frame, 16, 16, 1).map(|_| ())));
         let (status, said) = export(2).unwrap().unwrap_err();
         assert_eq!(status, BaStatus::Engine, "{said}");
-        assert!(export(2).unwrap().is_err(), "the second try has to fail alike");
+        assert!(
+            export(2).unwrap().is_err(),
+            "the second try has to fail alike"
+        );
         with(&SCENES, s, |d| {
             d.film.garments.clear();
             Ok(())

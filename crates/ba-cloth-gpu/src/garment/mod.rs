@@ -8,6 +8,7 @@
 
 mod air;
 mod assembly;
+mod attach;
 mod bend;
 mod body;
 mod bvh;
@@ -57,23 +58,31 @@ fn stages(
     cloth: &Assembly,
     bodies: &[Body],
 ) -> Result<Vec<Box<dyn Stage>>> {
+    let (attach_pre, attach_post) = attach::build(core, config, cloth, bodies)?;
     let tension = coarse::Tension::new(core, cloth)?;
     let membrane = membrane::Membrane::new(core, cloth, &tension)?;
     let seams = seam::Seams::new(core, config, cloth, &membrane.slopes)?;
-    let mut stages: Vec<Box<dyn Stage>> = vec![
-        Box::new(bend::Bending::new(core, cloth)?),
+    let mut stages: Vec<Box<dyn Stage>> = Vec::new();
+    if let Some(pre) = attach_pre {
+        stages.push(Box::new(pre));
+    }
+    stages.extend([
+        Box::new(bend::Bending::new(core, cloth)?) as Box<dyn Stage>,
         Box::new(tension),
         Box::new(membrane),
         Box::new(seams),
-    ];
+    ]);
+    if let Some(post) = attach_post {
+        stages.push(Box::new(post));
+    }
     let mut contact = match config.self_collision {
-        true => Some(cloth_contact::ClothContact::new(core, cloth)?),
+        true => Some(cloth_contact::ClothContact::new(core, config, cloth)?),
         false => None,
     };
     if bodies.iter().any(|b| !b.triangles.is_empty()) {
         let mut bodies = body::Bodies::new(core, config, cloth, bodies)?;
         if let Some(contact) = &mut contact {
-            contact.keep_out(bodies.fence(core, contact.way()));
+            contact.keep_out(bodies.fence(core, contact.way(), contact.counts_buffer()));
         }
         stages.push(Box::new(bodies));
     }
