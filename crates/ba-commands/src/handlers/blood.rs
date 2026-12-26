@@ -132,6 +132,24 @@ pub fn persist_sim_sources(
     ba_ffi::engine_persist_sim_sources(engine, &mut bs.overlay)
 }
 
+/// Like [`persist_sim_sources`], relocating/copying any automatically-assigned
+/// `.bsnow` cache directory into `dest_blend`'s sibling `blendcache_<stem>/snow`
+/// folder so the saved `.blend` remains valid after session shutdown.
+pub fn persist_sim_sources_for_save(
+    engine: &mut NativeEngine,
+    state: &mut crate::SessionState,
+    dest_blend: &Path,
+    is_copy: bool,
+) -> Result<bool, String> {
+    let Some(bs) = state.blood_scene.as_mut() else {
+        return Ok(false);
+    };
+    if !bs.overlay.has_snow() && !bs.overlay.has_liquids() {
+        return Ok(false);
+    }
+    ba_ffi::engine_persist_sim_sources_for_save(engine, &mut bs.overlay, dest_blend, is_copy)
+}
+
 pub struct BloodRenderer {
     store: SceneStore,
     live: Option<LiveRenderer>,
@@ -1218,6 +1236,23 @@ fn run_inner(
         ctx.state.blood_scene = Some(BloodSceneState {
             overlay: ba_ffi::EngineOverlay::default(),
         });
+    }
+    let needs_default_snow_dir = ctx
+        .state
+        .blood_scene
+        .as_ref()
+        .is_some_and(|bs| bs.overlay.default_snow_cache_dir().is_none());
+    if needs_default_snow_dir {
+        let open_path = ctx.engine.file_path();
+        let default_dir = if !open_path.is_empty() {
+            ba_ffi::sim_persist::blend_snow_cache_dir(Path::new(&open_path))
+        } else {
+            None
+        }
+        .unwrap_or_else(|| ctx.state.ensure_auto_snow_cache_dir(ctx.config));
+        if let Some(bs) = ctx.state.blood_scene.as_mut() {
+            bs.overlay.set_default_snow_cache_dir(Some(default_dir));
+        }
     }
     let overlay_cp = ctx
         .state

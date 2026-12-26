@@ -1740,6 +1740,7 @@ pub(super) struct Source {
     active_coupled_hash: Option<[u8; 32]>,
     coupled_cache: CoupledSnowCache,
     cache_dir: Option<PathBuf>,
+    auto_cache: bool,
     look: ResolvedLook,
     fps: f32,
     last_frame: u32,
@@ -1756,6 +1757,7 @@ impl Source {
         scene_config: SnowSceneConfig,
         config_hash: [u8; 32],
         cache_dir: Option<PathBuf>,
+        auto_cache: bool,
         look: ResolvedLook,
         last_frame: u32,
         solid_count: usize,
@@ -1768,6 +1770,7 @@ impl Source {
             active_coupled_hash: None,
             coupled_cache: CoupledSnowCache::new(cache_dir.is_some()),
             cache_dir,
+            auto_cache,
             look,
             fps,
             last_frame,
@@ -1797,6 +1800,21 @@ impl Source {
 
     pub(crate) fn cache_dir(&self) -> Option<&std::path::Path> {
         self.cache_dir.as_deref()
+    }
+
+    pub(crate) fn is_auto_cache(&self) -> bool {
+        self.auto_cache
+    }
+
+    pub(crate) fn set_auto_cache_dir(&mut self, dir: PathBuf) -> anyhow::Result<()> {
+        if self.cache_dir.as_deref() == Some(dir.as_path()) {
+            self.auto_cache = true;
+            return Ok(());
+        }
+        self.flush_writer()?;
+        self.cache_dir = Some(dir);
+        self.auto_cache = true;
+        Ok(())
     }
 
     pub(crate) fn set_coupled_hash(&mut self, hash: [u8; 32]) {
@@ -1892,11 +1910,50 @@ impl Source {
         Ok(())
     }
 
-    pub(crate) fn cache_key_dir(&self) -> Option<PathBuf> {
-        let dir = self.cache_dir.as_ref()?;
+    pub(crate) fn cache_key_dir_for(&self, root: &std::path::Path) -> PathBuf {
         let key = self.coupled_hash.unwrap_or(self.config_hash);
         let hex = hex::encode(&key[..8]);
-        Some(dir.join(hex))
+        root.join(hex)
+    }
+
+    pub(crate) fn cache_key_dir(&self) -> Option<PathBuf> {
+        self.cache_dir
+            .as_deref()
+            .map(|dir| self.cache_key_dir_for(dir))
+    }
+
+    pub(crate) fn ensure_frame_cached(&mut self, frame: u32) -> anyhow::Result<()> {
+        if frame > self.last_frame {
+            return Err(anyhow::anyhow!(
+                "snow frame {frame} exceeds last_frame {}",
+                self.last_frame
+            ));
+        }
+        let dir = self
+            .cache_key_dir()
+            .ok_or_else(|| anyhow::anyhow!("snow source has no cache directory"))?;
+        if cache::has_frame(&dir, frame) {
+            return Ok(());
+        }
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.current_frame() >= frame)
+            && let Some(writer) = self.writer.take()
+        {
+            writer.finish().map_err(|e| anyhow::anyhow!(e))?;
+            if cache::has_frame(&dir, frame) {
+                return Ok(());
+            }
+        }
+        if self.coupled_hash.is_some()
+            && let Some(cached) = self.coupled_cache.get(frame).cloned()
+        {
+            self.store(cached)?;
+            return Ok(());
+        }
+        let _ = self.frame(frame)?;
+        Ok(())
     }
 
     pub(crate) fn flush_writer(&mut self) -> anyhow::Result<()> {
@@ -2372,6 +2429,7 @@ fn finish_snow_source(
     powder: Option<PowderConfig>,
     look: BaSnowLook,
     cache: Option<PathBuf>,
+    auto_cache: bool,
     prev_snow: &[Arc<Mutex<Source>>],
 ) -> Result<u32> {
     let resolved_look = ResolvedLook::new(d, look)?;
@@ -2408,7 +2466,7 @@ fn finish_snow_source(
             .map_err(|_| engine("snow source poisoned"))?;
         if guard.config_hash == config_hash
             && guard.last_frame == c.last_frame
-            && guard.cache_dir == cache
+            && (guard.cache_dir == cache || (auto_cache && guard.auto_cache))
         {
             guard.look = resolved_look;
             let index = u32::try_from(d.film.snow.len()).map_err(|_| invalid("snow count"))?;
@@ -2422,6 +2480,7 @@ fn finish_snow_source(
         scene_config,
         config_hash,
         cache,
+        auto_cache,
         resolved_look,
         c.last_frame,
         solid_count,
@@ -2742,6 +2801,13 @@ pub unsafe extern "C" fn ba_scene_snow(
                         }
                         mapped_volumes.push(mapped);
                     }
+                    let (effective_cache, auto_cache) = match args.cache {
+                        Some(dir) => (Some(dir), false),
+                        None => match ctx.overlay.default_snow_cache_dir.clone() {
+                            Some(dir) => (Some(dir), true),
+                            None => (None, false),
+                        },
+                    };
                     let doc = ctx.overlay.ensure_doc();
                     let mut colliders = Vec::with_capacity(mapped_solids.len());
                     for (i, solid) in mapped_solids.iter().enumerate() {
@@ -2772,7 +2838,8 @@ pub unsafe extern "C" fn ba_scene_snow(
                         args.fall,
                         args.powder,
                         local_look,
-                        args.cache,
+                        effective_cache,
+                        auto_cache,
                         &prev_snow,
                     )
                 })();
@@ -2818,6 +2885,7 @@ pub unsafe extern "C" fn ba_scene_snow(
                 args.powder,
                 args.look,
                 args.cache,
+                false,
                 &[],
             )?;
             unsafe { out.write(index) };
@@ -3412,6 +3480,7 @@ mod tests {
             SnowSceneConfig::default(),
             hash,
             Some(dir.path().to_path_buf()),
+            false,
             look,
             0,
             0,

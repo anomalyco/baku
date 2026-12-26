@@ -289,11 +289,249 @@ fn ensure_overlay_material(
 /// materials into `engine` (with `use_fake_user`), and persist disk-backed
 /// snow & `BFLUID01` source metadata into the active scene's binary
 /// `baku_sim_sources` ID property.
+///
+/// Snow sources created without an explicit `cache_dir` are assigned an
+/// automatic cache directory (from `overlay.default_snow_cache_dir()`, the
+/// open `.blend`'s sibling `blendcache_<stem>/snow`, or
+/// [`default_snow_cache_root`]) so solved snow is never silently omitted.
 pub fn engine_persist_sim_sources(
     engine: &mut NativeEngine,
     overlay: &mut EngineOverlay,
 ) -> std::result::Result<bool, String> {
-    persist_sim_sources_inner(engine, overlay).map_err(|e| format!("{e:#}"))
+    persist_sim_sources_inner(engine, overlay, None).map_err(|e| format!("{e:#}"))
+}
+
+/// Like [`engine_persist_sim_sources`], but copies/relocates any
+/// automatically-assigned snow cache directory into `dest_blend`'s sibling
+/// `blendcache_<stem>/snow/<key>` folder so the saved `.blend` survives
+/// session shutdown and scratch cleanup. Explicit caller-supplied `cache_dir`
+/// paths are left untouched.
+///
+/// When `is_copy` is `true`, the live `Source` cache directories are not
+/// repointed; the caller should restore the live `BASIMSRC` property after
+/// writing the copy.
+pub fn engine_persist_sim_sources_for_save(
+    engine: &mut NativeEngine,
+    overlay: &mut EngineOverlay,
+    dest_blend: &Path,
+    is_copy: bool,
+) -> std::result::Result<bool, String> {
+    persist_sim_sources_inner(engine, overlay, Some((dest_blend, is_copy)))
+        .map_err(|e| format!("{e:#}"))
+}
+
+/// Ensure every requested frame of every live overlay snow source is solved,
+/// flushed to its `.bsnow` cache directory on disk, and recorded in the active
+/// scene's `BASIMSRC` (`baku_sim_sources`) ID property with fake-user materials.
+pub fn engine_ensure_snow_frames(
+    engine: &mut NativeEngine,
+    overlay: &mut EngineOverlay,
+    frames: &[i32],
+) -> std::result::Result<bool, String> {
+    ensure_snow_frames_inner(engine, overlay, frames).map_err(|e| format!("{e:#}"))
+}
+
+/// Returns `true` if `path` resides inside Baku's protected config, state, or
+/// runtime directories (or contains a `.baku` component), which Home farm
+/// export intentionally denies.
+pub fn is_protected_baku_cache_path(path: &Path) -> bool {
+    if path.components().any(|c| {
+        matches!(c, std::path::Component::Normal(s) if s.to_string_lossy().eq_ignore_ascii_case(".baku"))
+    }) {
+        return true;
+    }
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let canon = std::fs::canonicalize(&abs).ok();
+    for protected in [
+        ba_protocol::platform::config_dir(),
+        ba_protocol::platform::state_dir(),
+        ba_protocol::platform::runtime_dir(),
+    ] {
+        let p_abs = std::path::absolute(&protected).unwrap_or(protected);
+        if abs.starts_with(&p_abs) {
+            return true;
+        }
+        if let Ok(p_canon) = std::fs::canonicalize(&p_abs)
+            && (abs.starts_with(&p_canon)
+                || canon.as_ref().is_some_and(|c| c.starts_with(&p_canon)))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Default root directory for automatic simulation caches when no explicit
+/// `cache_dir` is supplied. Kept outside Baku's protected config/state/runtime
+/// directories (and `TMPDIR`, which `ba-daemon` points into session scratch)
+/// so farm export can package `.bsnow` caches cleanly.
+pub fn default_snow_cache_root() -> std::path::PathBuf {
+    #[cfg(unix)]
+    if let Some(home) = ba_protocol::platform::home_dir() {
+        let candidate = home.join(".cache").join("baku-sim").join("snow");
+        if !is_protected_baku_cache_path(&candidate) {
+            return candidate;
+        }
+    }
+    let tmp = std::env::temp_dir().join("baku-sim").join("snow");
+    if !is_protected_baku_cache_path(&tmp) {
+        return tmp;
+    }
+    #[cfg(unix)]
+    {
+        std::path::PathBuf::from("/tmp").join("baku-sim").join("snow")
+    }
+    #[cfg(not(unix))]
+    {
+        tmp
+    }
+}
+
+/// Blender-convention sibling snow cache root (`<dir>/blendcache_<stem>/snow`)
+/// for a `.blend` file path.
+pub fn blend_snow_cache_dir(blend_path: &Path) -> Option<std::path::PathBuf> {
+    if blend_path.as_os_str().is_empty() {
+        return None;
+    }
+    let abs = std::path::absolute(blend_path).unwrap_or_else(|_| blend_path.to_path_buf());
+    let parent = abs.parent()?;
+    let stem = abs.file_stem()?.to_string_lossy();
+    if stem.is_empty() {
+        return None;
+    }
+    Some(parent.join(format!("blendcache_{stem}")).join("snow"))
+}
+
+fn resolve_auto_snow_cache_root(
+    engine: &NativeEngine,
+    overlay: &EngineOverlay,
+) -> std::path::PathBuf {
+    if let Some(dir) = overlay.default_snow_cache_dir() {
+        return dir.to_path_buf();
+    }
+    let file_path = engine.file_path();
+    if !file_path.is_empty()
+        && let Some(dir) = blend_snow_cache_dir(Path::new(&file_path))
+    {
+        return dir;
+    }
+    default_snow_cache_root()
+}
+
+fn link_or_copy_file(src: &Path, dst: &Path, overwrite: bool) -> Result<()> {
+    if dst.exists() {
+        if !overwrite {
+            return Ok(());
+        }
+        let _ = std::fs::remove_file(dst);
+    }
+    if std::fs::hard_link(src, dst).is_ok() {
+        return Ok(());
+    }
+    let parent = dst.parent().context("snow cache destination has no parent")?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)
+        .with_context(|| format!("create temp file in {}", parent.display()))?;
+    let mut reader = std::fs::File::open(src)
+        .with_context(|| format!("open snow cache file {}", src.display()))?;
+    std::io::copy(&mut reader, tmp.as_file_mut())
+        .with_context(|| format!("copy snow cache file {}", src.display()))?;
+    tmp.persist(dst)
+        .map_err(|e| anyhow::anyhow!("persist snow cache file {}: {}", dst.display(), e.error))?;
+    Ok(())
+}
+
+fn copy_snow_cache_dir(src: &Path, dst: &Path) -> Result<()> {
+    if src == dst {
+        return Ok(());
+    }
+    if let (Ok(cs), Ok(cd)) = (std::fs::canonicalize(src), std::fs::canonicalize(dst))
+        && cs == cd
+    {
+        return Ok(());
+    }
+    let Ok(meta) = std::fs::symlink_metadata(src) else {
+        return Ok(());
+    };
+    if !meta.is_dir() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(dst)
+        .with_context(|| format!("create snow cache directory {}", dst.display()))?;
+    for entry in std::fs::read_dir(src)
+        .with_context(|| format!("read snow cache directory {}", src.display()))?
+    {
+        let entry = entry?;
+        let path = entry.path();
+        let name = entry.file_name();
+        let entry_meta = std::fs::symlink_metadata(&path)?;
+        if entry_meta.is_file() && path.extension().is_some_and(|e| e == "bsnow") {
+            link_or_copy_file(&path, &dst.join(&name), true)?;
+        } else if entry_meta.is_dir() && name == ba_snow_gpu::cache::CHUNK_DIR {
+            let dst_chunks = dst.join(&name);
+            std::fs::create_dir_all(&dst_chunks).with_context(|| {
+                format!("create snow chunk directory {}", dst_chunks.display())
+            })?;
+            for chunk in std::fs::read_dir(&path)
+                .with_context(|| format!("read snow chunk directory {}", path.display()))?
+            {
+                let chunk = chunk?;
+                let cpath = chunk.path();
+                let cmeta = std::fs::symlink_metadata(&cpath)?;
+                if cmeta.is_file() && cpath.extension().is_some_and(|e| e == "bchk") {
+                    link_or_copy_file(&cpath, &dst_chunks.join(chunk.file_name()), false)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn ensure_snow_frames_inner(
+    engine: &mut NativeEngine,
+    overlay: &mut EngineOverlay,
+    frames: &[i32],
+) -> Result<bool> {
+    if frames.is_empty() {
+        return Ok(false);
+    }
+    let Some(doc) = overlay.doc.clone() else {
+        return Ok(false);
+    };
+    if doc.film.snow.is_empty() {
+        return Ok(false);
+    }
+    let auto_root = resolve_auto_snow_cache_root(engine, overlay);
+    for sn_arc in &doc.film.snow {
+        let mut sn = sn_arc
+            .lock()
+            .map_err(|_| anyhow::anyhow!("snow source poisoned"))?;
+        if sn.cache_dir().is_none() {
+            sn.set_auto_cache_dir(auto_root.clone())?;
+        }
+    }
+    if !doc.film.liquids.is_empty() {
+        crate::coupling::sync_coupled_cache_keys(&doc)?;
+    }
+    let mut ordered = Vec::with_capacity(frames.len());
+    for &frame in frames {
+        let number = u32::try_from(frame)
+            .map_err(|_| anyhow::anyhow!("snow frame {frame} is negative"))?;
+        ordered.push(number);
+    }
+    ordered.sort_unstable();
+    ordered.dedup();
+    for frame in ordered {
+        if !doc.film.liquids.is_empty() {
+            crate::coupling::prepare_coupled_frame(&doc, frame)?;
+        }
+        for sn_arc in &doc.film.snow {
+            let mut sn = sn_arc
+                .lock()
+                .map_err(|_| anyhow::anyhow!("snow source poisoned"))?;
+            sn.ensure_frame_cached(frame)?;
+        }
+    }
+    persist_sim_sources_inner(engine, overlay, None)
 }
 
 fn persisted_cache_dir(dir: &Path) -> String {
@@ -309,6 +547,7 @@ fn persisted_cache_dir(dir: &Path) -> String {
 fn persist_sim_sources_inner(
     engine: &mut NativeEngine,
     overlay: &mut EngineOverlay,
+    save_target: Option<(&Path, bool)>,
 ) -> Result<bool> {
     let Some(doc) = overlay.doc.clone() else {
         return Ok(false);
@@ -316,9 +555,23 @@ fn persist_sim_sources_inner(
     if doc.film.snow.is_empty() && doc.film.liquids.is_empty() {
         return write_persisted_sim_sources(engine, &PersistedSimSources::default());
     }
+    let auto_root = resolve_auto_snow_cache_root(engine, overlay);
+    for sn_arc in &doc.film.snow {
+        let mut sn = sn_arc
+            .lock()
+            .map_err(|_| anyhow::anyhow!("snow source poisoned"))?;
+        if sn.cache_dir().is_none() {
+            sn.set_auto_cache_dir(auto_root.clone())?;
+        }
+    }
     if !doc.film.snow.is_empty() && !doc.film.liquids.is_empty() {
         crate::coupling::sync_coupled_cache_keys(&doc)?;
     }
+
+    let save_snow_root = save_target.and_then(|(dest, is_copy)| {
+        blend_snow_cache_dir(dest).map(|root| (root, is_copy))
+    });
+    let mut relocated_live_root: Option<std::path::PathBuf> = None;
 
     let mut changed = false;
     let mut out = PersistedSimSources::default();
@@ -329,9 +582,20 @@ fn persist_sim_sources_inner(
                 .lock()
                 .map_err(|_| anyhow::anyhow!("snow source poisoned"))?;
             sn.flush_writer()?;
-            let Some(dir) = sn.cache_key_dir() else {
-                continue;
-            };
+            let mut dir = sn.cache_key_dir().ok_or_else(|| {
+                anyhow::anyhow!("snow source {i} has no .bsnow cache directory")
+            })?;
+            if sn.is_auto_cache()
+                && let Some((ref target_root, is_copy)) = save_snow_root
+            {
+                let target_dir = sn.cache_key_dir_for(target_root);
+                copy_snow_cache_dir(&dir, &target_dir)?;
+                if !is_copy {
+                    sn.set_auto_cache_dir(target_root.clone())?;
+                    relocated_live_root = Some(target_root.clone());
+                }
+                dir = target_dir;
+            }
             (dir, sn.look(), sn.fps(), sn.last_frame())
         };
         let (snow_material, c1) =
@@ -353,6 +617,9 @@ fn persist_sim_sources_inner(
             flake_material,
             powder_material,
         });
+    }
+    if let Some(root) = relocated_live_root {
+        overlay.set_default_snow_cache_dir(Some(root));
     }
 
     for (i, liq_arc) in doc.film.liquids.iter().enumerate() {

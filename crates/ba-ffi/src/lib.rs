@@ -28,7 +28,9 @@ mod reply;
 mod scene;
 mod shader;
 pub mod sim_persist;
-pub use sim_persist::engine_persist_sim_sources;
+pub use sim_persist::{
+    engine_ensure_snow_frames, engine_persist_sim_sources, engine_persist_sim_sources_for_save,
+};
 mod smoke;
 pub mod snow_export;
 mod coupling;

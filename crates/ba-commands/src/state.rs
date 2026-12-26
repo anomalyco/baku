@@ -132,6 +132,14 @@ pub struct SessionState {
     pub(crate) replica_sync: Option<crate::render_executor::ReplicaSync>,
     /// Resident hot-loaded Blood scene synchronized with `NativeEngine`.
     pub blood_scene: Option<crate::handlers::blood::BloodSceneState>,
+    /// Session-owned automatic simulation cache directory (kept outside Baku's
+    /// protected runtime/state/config dirs so farm export can read `.bsnow`
+    /// caches). Removed on drop unless retained by an idle-park checkpoint;
+    /// `session.save` copies/relocates auto caches into `blendcache_<stem>/`.
+    pub auto_sim_cache_dir: Option<PathBuf>,
+    /// Retain `auto_sim_cache_dir` on drop because a parked checkpoint
+    /// references it.
+    pub keep_auto_sim_cache: bool,
     /// Persistent isolated `ba-cycles-worker --serve` for warm Blood renders.
     pub blood_renderer: crate::handlers::blood::BloodRenderer,
 }
@@ -221,6 +229,8 @@ impl SessionState {
             metal_tile_cap: None,
             replica_sync: None,
             blood_scene: None,
+            auto_sim_cache_dir: None,
+            keep_auto_sim_cache: false,
             blood_renderer: Default::default(),
         }
     }
@@ -228,6 +238,36 @@ impl SessionState {
     /// The directory of the kept file states.
     pub fn file_store(&self) -> PathBuf {
         self.scratch_dir.join(crate::file_rollback::STORE_DIR)
+    }
+
+    /// Return (and record for cleanup on drop) this session's automatic
+    /// `.bsnow` cache root directory, placed outside Baku's protected
+    /// config/state/runtime directories so farm export can package it.
+    pub fn ensure_auto_snow_cache_dir(&mut self, config: &ba_protocol::BaConfig) -> PathBuf {
+        let base = self.auto_sim_cache_dir.get_or_insert_with(|| {
+            let root = match config.cache_dir.as_deref() {
+                Some(dir)
+                    if !dir.as_os_str().is_empty()
+                        && !ba_ffi::sim_persist::is_protected_baku_cache_path(dir) =>
+                {
+                    dir.join("sim-cache")
+                }
+                _ => {
+                    let snow_root = ba_ffi::sim_persist::default_snow_cache_root();
+                    snow_root
+                        .parent()
+                        .map(Path::to_path_buf)
+                        .unwrap_or(snow_root)
+                }
+            };
+            let leaf = self
+                .scratch_dir
+                .file_name()
+                .map(|n| n.to_os_string())
+                .unwrap_or_else(|| format!("{}-{}", self.session_id, std::process::id()).into());
+            root.join("sessions").join(leaf)
+        });
+        base.join("snow")
     }
 
     /// The latest restore point for files (a snapshot or the running atomic script.run).
@@ -662,6 +702,12 @@ impl Drop for SessionState {
         self.files.end_session();
         // The session ends with this process: the snapshot dirs its crashed predecessors
         // left for recovery go too, then its own (dropping its owner).
+        if !self.keep_auto_sim_cache
+            && let Some(dir) = self.auto_sim_cache_dir.take()
+            && dir.exists()
+        {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
         remove_other_session_dirs(&self.session_id, &self.scratch_dir);
         self.scratch_owner.take();
     }
