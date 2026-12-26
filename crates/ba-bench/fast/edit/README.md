@@ -1,6 +1,6 @@
 # edit-fast/1
 
-A standalone Rust companion to fast-bench. No Blender, model, network,
+A standalone Rust companion to `ba-bench`. No Blender, model, network,
 GPU, interpreter or child processes in the timed binary. It **does** use
 the same in-process CPU codecs and local-disk durability as an actual edit.
 On a development build, set `BAKU_EDIT_LIB_DIR` to an absolute directory

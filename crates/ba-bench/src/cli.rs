@@ -142,6 +142,7 @@ ba-bench - reproducible Baku benchmarks (toy scene + any .blend)
 
 USAGE:
     ba-bench [OPTIONS]
+    ba-bench eval [EVAL OPTIONS]   (run `ba-bench eval --help`)
 
 By default the benchmark is GPU-free: no GPU context is created and no renders
 run. Pass --gpu when the GPU is free to add Workbench, EEVEE and optional Cycles

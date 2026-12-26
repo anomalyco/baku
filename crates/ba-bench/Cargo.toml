@@ -10,7 +10,14 @@ ba-core = { path = "../ba-core", default-features = false }
 ba-imaging = { path = "../ba-imaging" }
 ba-protocol = { path = "../ba-protocol" }
 ba-spec = { path = "../ba-spec" }
-serde_json = { workspace = true }
-
-[target.'cfg(windows)'.dependencies]
+ba-supervisor = { path = "../ba-supervisor" }
+ba-ui-rpc = { path = "../ba-ui-rpc" }
+exr = { workspace = true }
+image = { workspace = true }
 libc = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = "0.9"
+
+[dev-dependencies]
+tempfile = { workspace = true }

@@ -1,3 +1,0 @@
-#!/bin/sh
-set -eu
-exec nice -n 19 ionice -c3 python3 -B "$(dirname "$(realpath "$0")")/run.py" "$@"

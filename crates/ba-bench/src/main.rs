@@ -11,6 +11,7 @@
 
 mod capture;
 mod cli;
+mod eval;
 mod measure;
 mod report;
 mod scene;
@@ -24,6 +25,9 @@ use std::process::Command;
 
 fn main() {
     let raw: Vec<String> = std::env::args().skip(1).collect();
+    if raw.first().map(String::as_str) == Some("eval") {
+        std::process::exit(eval::run(&raw[1..]));
+    }
     let args = match cli::parse(&raw) {
         Ok(args) => args,
         Err(e) => {

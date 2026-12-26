@@ -184,8 +184,15 @@ dependencies = [
  "ba-imaging",
  "ba-protocol",
  "ba-spec",
+ "ba-supervisor",
+ "ba-ui-rpc",
+ "exr",
+ "image",
  "libc",
+ "serde",
  "serde_json",
+ "tempfile",
+ "toml",
 ]
 
 [[package]]
