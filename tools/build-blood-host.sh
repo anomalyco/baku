@@ -137,18 +137,13 @@ if [[ "$skip_blood" -eq 0 ]]; then
 
   if [[ "$os" == "linux" ]]; then
     # Blood 0.0.23 rejects $ORIGIN in package.blood ld_flags. Provide bin/lib -> ../lib
-    # and set $ORIGIN/../lib:$ORIGIN/lib:$ORIGIN directly on the binaries with patchelf
+    # here; patchelf sets $ORIGIN/../lib:$ORIGIN/lib:$ORIGIN below after optional stripping
     # (required by tools/release-build.sh; otherwise callers need LD_LIBRARY_PATH).
     if [[ -d "$out_dir/bin/lib" && ! -L "$out_dir/bin/lib" ]]; then
       rm -rf "$out_dir/bin/lib"
     fi
     ln -sfn ../lib "$out_dir/bin/lib"
     [[ -f "$out_dir/bin/lib/$dst_lib_name" ]] || die "broken symlink: $out_dir/bin/lib -> ../lib"
-    if command -v patchelf >/dev/null 2>&1; then
-      for bin in "$out_dir/bin/ba" "$out_dir/bin/ba-daemon"; do
-        patchelf --set-rpath '$ORIGIN/../lib:$ORIGIN/lib:$ORIGIN' "$bin"
-      done
-    fi
   elif [[ "$os" == "macos" ]]; then
     for bin in "$out_dir/bin/ba" "$out_dir/bin/ba-daemon"; do
       if command -v install_name_tool >/dev/null 2>&1; then
@@ -163,11 +158,15 @@ if [[ "$do_strip" -eq 1 ]]; then
   echo "[build-blood-host] stripping staged artifacts"
   if [[ "$os" == "linux" ]]; then
     strip --strip-unneeded "$dst_lib"
-    for bin in "$out_dir/bin/ba" "$out_dir/bin/ba-daemon"; do
-      if [[ -f "$bin" ]]; then
-        strip "$bin"
-      fi
-    done
+    # Only strip freshly built Blood binaries so --skip-blood --strip never runs
+    # GNU strip on a binary already rewritten by patchelf.
+    if [[ "$skip_blood" -eq 0 ]]; then
+      for bin in "$out_dir/bin/ba" "$out_dir/bin/ba-daemon"; do
+        if [[ -f "$bin" ]]; then
+          strip "$bin"
+        fi
+      done
+    fi
   else
     strip -x "$dst_lib"
     codesign --force --sign - "$dst_lib"
@@ -178,6 +177,17 @@ if [[ "$do_strip" -eq 1 ]]; then
       fi
     done
   fi
+fi
+
+if [[ "$os" == "linux" && "$skip_blood" -eq 0 ]] && command -v patchelf >/dev/null 2>&1; then
+  # Run patchelf strictly after strip: patchelf 0.12 (Rocky Linux 8) relocates
+  # .dynsym/.dynstr when inserting a new DT_RUNPATH, and running GNU strip
+  # afterward warns ("allocated section `.dynsym' not in segment") and corrupts
+  # the ELF (SIGSEGV at startup).
+  for bin in "$out_dir/bin/ba" "$out_dir/bin/ba-daemon"; do
+    # shellcheck disable=SC2016
+    patchelf --set-rpath '$ORIGIN/../lib:$ORIGIN/lib:$ORIGIN' "$bin"
+  done
 fi
 
 echo "[build-blood-host] staged in $out_dir"
