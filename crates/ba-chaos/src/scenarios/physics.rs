@@ -248,11 +248,11 @@ pub fn run(h: &Harness, base: &Workload, tag: &str, cloud_flags: &[&str]) -> Res
             h.pause(Duration::from_millis(50))?;
         }
     } else if !cloud_flags.is_empty()
-        && let Ok(mut stream) = watch::subscribe(h)
+        && let Ok(mut stream) = watch::subscribe_poll(h)
     {
         while !render.finished()? {
             h.check()?;
-            if let Some(Ok(snap)) = stream.next()
+            if let Some(Ok(Some(snap))) = stream.next()
                 && snap
                     .nodes
                     .iter()

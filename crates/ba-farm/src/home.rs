@@ -1644,24 +1644,38 @@ impl Home {
             plan.skipped(reason);
             return Ok(false);
         }
+        // Never pin a relay-disabled LAN worker as the sole producer when
+        // remote cloud peers share the cohort; they cannot dial its private
+        // LAN address and would fall back to Home for every leaf.
+        let has_remote_cloud = run.swarm.participants.values().any(|a| {
+            is_remote_cloud_addr(s.peers.get(&a.id).is_some_and(|p| p.cloud.is_some()), a)
+        });
+        let reachable = |a: &EndpointAddr| {
+            producer_reachable_for_cohort(
+                has_remote_cloud,
+                s.peers.get(&a.id).is_some_and(|p| p.cloud.is_some()),
+                a,
+            )
+        };
         let producer = run
             .swarm
             .participants
             .values()
             .find(|a| {
-                s.peers
-                    .get(&a.id)
-                    .is_some_and(|p| p.last_scene == Some(o.source))
+                reachable(a)
+                    && s.peers
+                        .get(&a.id)
+                        .is_some_and(|p| p.last_scene == Some(o.source))
             })
             .map(|a| a.id)
             .or_else(|| {
                 run.swarm
                     .solo_stagers
                     .iter()
-                    .find(|stager| {
-                        **stager != o.owner && run.swarm.participants.contains_key(*stager)
-                    })
-                    .and_then(|stager| run.swarm.participants.get(stager).map(|a| a.id))
+                    .filter(|stager| **stager != o.owner)
+                    .filter_map(|stager| run.swarm.participants.get(stager))
+                    .find(|a| reachable(a))
+                    .map(|a| a.id)
             });
         let manifest = crate::swarm::SeedManifest {
             chunks: &o.bundle.manifest.chunks,
@@ -2528,6 +2542,51 @@ async fn slow_chunks_renew_without_extending_the_transfer_budget() {
     .unwrap_err();
     assert!(err.to_string().contains("transfer timeout"));
     assert!(beats >= 3);
+}
+
+fn is_remote_cloud_addr(is_cloud: bool, addr: &EndpointAddr) -> bool {
+    is_cloud
+        && addr.addrs.iter().any(|t| match t {
+            iroh::TransportAddr::Ip(s) => !s.ip().to_canonical().is_loopback(),
+            iroh::TransportAddr::Relay(_) => true,
+            _ => false,
+        })
+}
+
+fn producer_reachable_for_cohort(
+    has_remote_cloud: bool,
+    candidate_is_cloud: bool,
+    addr: &EndpointAddr,
+) -> bool {
+    !has_remote_cloud
+        || candidate_is_cloud
+        || addr
+            .addrs
+            .iter()
+            .any(|t| matches!(t, iroh::TransportAddr::Relay(_)))
+}
+
+#[test]
+fn remote_cloud_cohort_skips_lan_only_producer() -> Result<()> {
+    let lan_only = EndpointAddr::new(iroh::SecretKey::generate().public())
+        .with_ip_addr("192.168.1.11:3750".parse()?);
+    let lan_relayed = EndpointAddr::new(iroh::SecretKey::generate().public())
+        .with_ip_addr("192.168.1.12:3750".parse()?)
+        .with_relay_url("https://relay.example.invalid/".parse()?);
+    let cloud_remote = EndpointAddr::new(iroh::SecretKey::generate().public())
+        .with_relay_url("https://relay.example.invalid/".parse()?);
+    let cloud_loopback = EndpointAddr::new(iroh::SecretKey::generate().public())
+        .with_ip_addr("127.0.0.1:3751".parse()?);
+
+    assert!(is_remote_cloud_addr(true, &cloud_remote));
+    assert!(!is_remote_cloud_addr(true, &cloud_loopback));
+    assert!(!is_remote_cloud_addr(false, &lan_relayed));
+
+    assert!(!producer_reachable_for_cohort(true, false, &lan_only));
+    assert!(producer_reachable_for_cohort(true, false, &lan_relayed));
+    assert!(producer_reachable_for_cohort(true, true, &cloud_remote));
+    assert!(producer_reachable_for_cohort(false, false, &lan_only));
+    Ok(())
 }
 
 #[test]

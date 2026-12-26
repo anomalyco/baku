@@ -132,12 +132,42 @@ fn graphql(h: &Harness, p: &Provider, query: &str) -> Result<Value> {
         .map_err(|_| anyhow::anyhow!("could not read RunPod GraphQL response"))?;
     let value: Value = serde_json::from_slice(&bytes).context("invalid RunPod GraphQL response")?;
     ensure!(
-        value
-            .get("errors")
-            .is_none_or(|e| e.is_null() || e.as_array().is_some_and(Vec::is_empty)),
+        !graphql_has_errors(&value),
         "RunPod GraphQL returned errors"
     );
     Ok(value)
+}
+
+fn graphql_has_errors(value: &Value) -> bool {
+    value
+        .get("errors")
+        .is_some_and(|e| !e.is_null() && !e.as_array().is_some_and(Vec::is_empty))
+}
+
+fn runpod_terminate_confirmed(value: &Value) -> bool {
+    if graphql_has_errors(value) {
+        return false;
+    }
+    // RunPod's GraphQL `podTerminate` mutation returns `{"data":{"podTerminate":null}}`
+    // on success (HTTP 200, no `errors`).
+    value
+        .get("data")
+        .and_then(Value::as_object)
+        .and_then(|data| data.get("podTerminate"))
+        .is_some_and(|v| v.as_bool() != Some(false))
+}
+
+fn should_defer_first_delete(
+    deletes_completed: usize,
+    siblings_staging: bool,
+    p2p_bytes_observed: u64,
+    verified_frames: u32,
+    total_frames: u32,
+) -> bool {
+    deletes_completed == 0
+        && siblings_staging
+        && p2p_bytes_observed == 0
+        && verified_frames.saturating_mul(2) < total_frames
 }
 
 fn parse_pods(value: &Value) -> Result<Vec<Pod>> {
@@ -328,9 +358,7 @@ fn terminate_pod(h: &Harness, p: &Provider, id: &str, tag: &str) -> Result<Value
             let mutation = format!("mutation {{ podTerminate(input: {{ podId: \"{id}\" }}) }}");
             let value = graphql(h, p, &mutation)?;
             ensure!(
-                value
-                    .pointer("/data/podTerminate")
-                    .is_some_and(|v| !v.is_null() && v.as_bool() != Some(false)),
+                runpod_terminate_confirmed(&value),
                 "provider did not confirm targeted delete"
             );
             Ok(json!({"pod_id": id, "tag": tag, "method": "graphql"}))
@@ -1043,8 +1071,8 @@ fn run_watched(
     extra: &[&str],
     provider: &str,
 ) -> Result<(Value, Observed, Vec<String>)> {
-    let mut stream = watch::subscribe(h)?;
-    let initial = stream.next().context("missing initial farm snapshot")??;
+    let mut stream = watch::subscribe_poll(h)?;
+    let initial = watch::initial_snapshot(&mut stream)?;
     let mut obs = Observed::default();
     obs.update(&initial, w, provider);
     let mut render = h.render(w, out, extra)?;
@@ -1054,8 +1082,9 @@ fn run_watched(
             Some(item) => item,
             None => break,
         };
-        let snapshot = item?;
-        obs.update(&snapshot, w, provider);
+        if let Some(snapshot) = item? {
+            obs.update(&snapshot, w, provider);
+        }
         if render.finished()? {
             break;
         }
@@ -1271,8 +1300,8 @@ pub fn loss(h: &Harness, w: &Workload, p: &Provider, cloud: &mut Cloud<'_>) -> R
     let extra = cloud.render_flags();
     let refs: Vec<&str> = extra.iter().map(String::as_str).collect();
 
-    let mut stream = watch::subscribe(h)?;
-    let initial = stream.next().context("missing initial farm snapshot")??;
+    let mut stream = watch::subscribe_poll(h)?;
+    let initial = watch::initial_snapshot(&mut stream)?;
     let mut obs = Observed::default();
     obs.update(&initial, w, &p.name);
     let mut render = h.render(w, &out, &refs)?;
@@ -1293,7 +1322,17 @@ pub fn loss(h: &Harness, w: &Workload, p: &Provider, cloud: &mut Cloud<'_>) -> R
                 break;
             }
         };
-        let snapshot = item?;
+        let Some(snapshot) = item? else {
+            if render.finished()? {
+                let start = exited.get_or_insert_with(Instant::now);
+                if start.elapsed() >= Duration::from_secs(3) {
+                    break;
+                }
+            } else {
+                exited = None;
+            }
+            continue;
+        };
         obs.update(&snapshot, w, &p.name);
         if let Some(pd) = pending.take() {
             let pod_drop = snapshot.active_pods < pd.active_pods_before;
@@ -1337,6 +1376,23 @@ pub fn loss(h: &Harness, w: &Workload, p: &Provider, cloud: &mut Cloud<'_>) -> R
             && tried_nodes.len() < 4
             && Instant::now() >= next_delete_at
         {
+            let siblings_staging = snapshot
+                .nodes
+                .iter()
+                .any(|n| n.role == "cloud" && n.provider == p.name && n.state == "staging");
+            let observed_p2p = obs
+                .max_job_peer_bytes
+                .max(obs.max_job_p2p_saved_bytes)
+                .max(obs.max_link_p2p_bytes);
+            if should_defer_first_delete(
+                deletes.len(),
+                siblings_staging,
+                observed_p2p,
+                obs.max_job_verified,
+                w.frames,
+            ) {
+                continue;
+            }
             let Some(target) =
                 select_active_target(&snapshot, w, &p.name, &cloud.node_map, &tried_nodes)
             else {
@@ -1502,12 +1558,36 @@ pub fn loss(h: &Harness, w: &Workload, p: &Provider, cloud: &mut Cloud<'_>) -> R
         .as_ref()
         .and_then(|r| receipt_u64(r, "p2p_saved_bytes"))
         .unwrap_or(0);
+    let mut status_p2p = 0u64;
+    let mut status_diag = None;
+    if let Ok(snap) = h.status()
+        && let Some(job) = snap["jobs"].as_array().and_then(|jobs| {
+            jobs.iter().find(|j| {
+                j["session"].as_str() == Some("chaos")
+                    && j["total"].as_u64() == Some(u64::from(w.frames))
+            })
+        })
+    {
+        status_p2p = job["peer_bytes_transferred"]
+            .as_u64()
+            .unwrap_or(0)
+            .max(job["p2p_saved_bytes"].as_u64().unwrap_or(0));
+        status_diag = Some(format!(
+            "attempted={}, succeeded={}, fallback_reasons={}",
+            job["p2p_attempted"], job["p2p_succeeded"], job["p2p_fallback_reasons"]
+        ));
+    }
     let p2p_bytes = receipt_peer
         .max(receipt_p2p)
         .max(obs.max_job_peer_bytes)
-        .max(obs.max_job_p2p_saved_bytes);
+        .max(obs.max_job_p2p_saved_bytes)
+        .max(obs.max_link_p2p_bytes)
+        .max(status_p2p);
     if p2p_bytes == 0 {
-        failures.push("no peer-to-peer bytes were observed".to_owned());
+        match status_diag {
+            Some(diag) => failures.push(format!("no peer-to-peer bytes were observed ({diag})")),
+            None => failures.push("no peer-to-peer bytes were observed".to_owned()),
+        }
     }
     ensure!(
         failures.is_empty(),
@@ -1530,4 +1610,45 @@ pub fn loss(h: &Harness, w: &Workload, p: &Provider, cloud: &mut Cloud<'_>) -> R
         "frames_audited": hashes.as_ref().map(|h| h.len()),
         "sha256": hashes,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runpod_terminate_accepts_null_and_rejects_errors() {
+        assert!(runpod_terminate_confirmed(
+            &json!({"data": {"podTerminate": null}})
+        ));
+        assert!(runpod_terminate_confirmed(
+            &json!({"data": {"podTerminate": true}})
+        ));
+        assert!(runpod_terminate_confirmed(
+            &json!({"data": {"podTerminate": null}, "errors": []})
+        ));
+        assert!(runpod_terminate_confirmed(
+            &json!({"data": {"podTerminate": null}, "errors": null})
+        ));
+        assert!(!runpod_terminate_confirmed(
+            &json!({"errors": [{"message": "pod not found"}]})
+        ));
+        assert!(!runpod_terminate_confirmed(
+            &json!({"data": {"podTerminate": null}, "errors": [{"message": "denied"}]})
+        ));
+        assert!(!runpod_terminate_confirmed(
+            &json!({"data": {"podTerminate": false}})
+        ));
+        assert!(!runpod_terminate_confirmed(&json!({"data": {}})));
+        assert!(!runpod_terminate_confirmed(&json!({"data": null})));
+    }
+
+    #[test]
+    fn f4_defers_first_delete_while_siblings_stage() {
+        assert!(should_defer_first_delete(0, true, 0, 2, 24));
+        assert!(!should_defer_first_delete(0, false, 0, 2, 24));
+        assert!(!should_defer_first_delete(0, true, 32_768, 2, 24));
+        assert!(!should_defer_first_delete(1, true, 0, 2, 24));
+        assert!(!should_defer_first_delete(0, true, 0, 12, 24));
+    }
 }

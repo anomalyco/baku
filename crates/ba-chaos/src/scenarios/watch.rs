@@ -8,7 +8,7 @@ use ba_ui_rpc::binary::{
 };
 use serde_json::{Value, json};
 use std::{
-    io::{BufReader, Read},
+    io::{BufRead, BufReader, ErrorKind, Read},
     net::Shutdown,
     process::Stdio,
     sync::{
@@ -34,7 +34,24 @@ fn next(input: &mut impl Read, watch: &mut Watch) -> Result<()> {
     }
 }
 
-fn next_poll(input: &mut impl Read, watch: &mut Watch) -> Result<bool> {
+fn is_read_timeout(err: &std::io::Error) -> bool {
+    matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
+}
+
+fn next_poll(input: &mut impl BufRead, watch: &mut Watch) -> Result<bool> {
+    // Peek before reading so an idle SO_RCVTIMEO returns Ok(false) with zero
+    // bytes consumed, while a mid-frame timeout still errors instead of
+    // silently desynchronizing the binary stream.
+    match input.fill_buf() {
+        Ok([]) => {
+            return Err(
+                std::io::Error::new(ErrorKind::UnexpectedEof, "watch stream closed").into(),
+            );
+        }
+        Ok(_) => {}
+        Err(err) if is_read_timeout(&err) => return Ok(false),
+        Err(err) => return Err(err.into()),
+    }
     let frame = Frame::read(input, 1)?;
     match frame.response {
         Response::FarmWatch {} => {
@@ -61,9 +78,10 @@ pub fn subscribe(h: &Harness) -> Result<impl Iterator<Item = Result<Snapshot>> +
     }))
 }
 
-/// Like [`subscribe`], but yields `Ok(None)` on `Heartbeat` frames so callers
-/// can check `render.finished()` / `job.status` and deadlines without waiting
-/// for the next telemetry delta.
+/// Like [`subscribe`], but yields `Ok(None)` on `Heartbeat` frames and idle
+/// socket read timeouts (`WouldBlock` / `TimedOut`) so callers can check
+/// `render.finished()` / `job.status` and deadlines without failing during
+/// >5 s silences such as cloud pod boot.
 pub fn subscribe_poll(h: &Harness) -> Result<impl Iterator<Item = Result<Option<Snapshot>>> + '_> {
     let socket = binary::connect(&h.rt, None, 1, &Call::FarmWatch {})?;
     socket.set_read_timeout(Some(Duration::from_secs(5)))?;
@@ -263,4 +281,63 @@ pub(super) fn verify_routes(h: &Harness) -> Result<()> {
         client.finish()?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+
+    struct ScriptedReader(VecDeque<std::io::Result<Vec<u8>>>);
+
+    impl Read for ScriptedReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            match self.0.pop_front() {
+                Some(Ok(chunk)) => {
+                    let n = chunk.len().min(buf.len());
+                    buf[..n].copy_from_slice(&chunk[..n]);
+                    if n < chunk.len() {
+                        self.0.push_front(Ok(chunk[n..].to_vec()));
+                    }
+                    Ok(n)
+                }
+                Some(Err(err)) => Err(err),
+                None => Ok(0),
+            }
+        }
+    }
+
+    #[test]
+    fn next_poll_treats_idle_would_block_and_timed_out_as_idle() {
+        let heartbeat = Response::Heartbeat {}.prefix(1, 0).unwrap();
+        let mut input = BufReader::new(ScriptedReader(VecDeque::from([
+            Err(std::io::Error::from(ErrorKind::WouldBlock)),
+            Err(std::io::Error::from(ErrorKind::TimedOut)),
+            Ok(heartbeat),
+        ])));
+        let mut watch = Watch::new();
+        assert!(!next_poll(&mut input, &mut watch).unwrap());
+        assert!(!next_poll(&mut input, &mut watch).unwrap());
+        assert!(!next_poll(&mut input, &mut watch).unwrap());
+        let err = next_poll(&mut input, &mut watch).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<std::io::Error>().map(|e| e.kind()),
+            Some(ErrorKind::UnexpectedEof)
+        );
+    }
+
+    #[test]
+    fn next_poll_propagates_mid_frame_timeout() {
+        let heartbeat = Response::Heartbeat {}.prefix(1, 0).unwrap();
+        let mut input = BufReader::new(ScriptedReader(VecDeque::from([
+            Ok(heartbeat[..4].to_vec()),
+            Err(std::io::Error::from(ErrorKind::WouldBlock)),
+        ])));
+        let mut watch = Watch::new();
+        let err = next_poll(&mut input, &mut watch).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<std::io::Error>().map(|e| e.kind()),
+            Some(ErrorKind::WouldBlock)
+        );
+    }
 }
