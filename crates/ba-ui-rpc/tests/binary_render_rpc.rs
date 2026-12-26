@@ -207,8 +207,9 @@ fn render_rpc_rejects_invalid_enum_tags_and_trailing_bytes() {
             use_cache: true,
         };
         let wire = rf.request(10 + engine as u32, None, None).unwrap();
-        let mut cur = &wire[..];
-        let req = Request::read(&mut cur, 1024 * 1024).unwrap();
+        assert_eq!(&wire[..4], &MAGIC);
+        let mut cur = &wire[4..];
+        let req = Request::read(&mut cur, 4 << 20).unwrap();
         assert!(cur.is_empty());
         assert_eq!(req.call, rf);
 
@@ -233,8 +234,9 @@ fn render_rpc_rejects_invalid_enum_tags_and_trailing_bytes() {
             use_cache: true,
         };
         let wire = rs.request(20 + engine as u32, None, None).unwrap();
-        let mut cur = &wire[..];
-        let req = Request::read(&mut cur, 1024 * 1024).unwrap();
+        assert_eq!(&wire[..4], &MAGIC);
+        let mut cur = &wire[4..];
+        let req = Request::read(&mut cur, 4 << 20).unwrap();
         assert!(cur.is_empty());
         assert_eq!(req.call, rs);
     }
