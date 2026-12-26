@@ -732,6 +732,47 @@ impl HostOutBuf {
         self.storage.truncate(self.raw.len);
         Ok(*self.storage)
     }
+
+    /// Extract a plain UTF-8 diagnostic written by a callback that returned a
+    /// non-zero status. Returns `None` when empty, out-of-bounds, invalid UTF-8,
+    /// whitespace-only, or containing binary control bytes.
+    fn error_detail(&self) -> Option<String> {
+        if self.raw.len == 0 || self.raw.len > self.storage.len() {
+            return None;
+        }
+        let bytes = &self.storage[..self.raw.len];
+        let bytes = bytes.strip_suffix(&[0]).unwrap_or(bytes);
+        let text = std::str::from_utf8(bytes).ok()?;
+        if text
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\t' | '\r' | '\n'))
+        {
+            return None;
+        }
+        let trimmed = text.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    }
+}
+
+fn status_name(status: i32) -> Option<&'static str> {
+    match status {
+        BA_EXT_ERR_INVALID_ARG => Some("BA_EXT_ERR_INVALID_ARG"),
+        BA_EXT_ERR_INVALID_HANDLE => Some("BA_EXT_ERR_INVALID_HANDLE"),
+        BA_EXT_ERR_BUFFER_TOO_SMALL => Some("BA_EXT_ERR_BUFFER_TOO_SMALL"),
+        BA_EXT_ERR_IO => Some("BA_EXT_ERR_IO"),
+        BA_EXT_ERR_ENGINE => Some("BA_EXT_ERR_ENGINE"),
+        BA_EXT_ERR_PANIC => Some("BA_EXT_ERR_PANIC"),
+        BA_EXT_ERR_VALIDATION => Some("BA_EXT_ERR_VALIDATION"),
+        BA_EXT_ERR_NOT_FOUND => Some("BA_EXT_ERR_NOT_FOUND"),
+        _ => None,
+    }
+}
+
+fn fallback_detail(what: &str, status: i32) -> String {
+    match status_name(status) {
+        Some(name) => format!("{what} returned non-zero status ({name})"),
+        None => format!("{what} returned non-zero status ({status})"),
+    }
 }
 
 // =============================================================================
@@ -2146,7 +2187,20 @@ impl LoadedNativeExt {
         Err(NativeExtError::CallFailed {
             target: target.to_owned(),
             status,
-            detail: format!("{what} returned non-zero status"),
+            detail: fallback_detail(what, status),
+        })
+    }
+
+    fn check_out(target: &str, status: i32, what: &str, out: &HostOutBuf) -> NativeExtResult<()> {
+        if status == BA_EXT_OK {
+            return Ok(());
+        }
+        Err(NativeExtError::CallFailed {
+            target: target.to_owned(),
+            status,
+            detail: out
+                .error_detail()
+                .unwrap_or_else(|| fallback_detail(what, status)),
         })
     }
 
@@ -2187,7 +2241,7 @@ impl LoadedNativeExt {
         let status = self
             .hooks
             .invoke(&target, || unsafe { list(ctx, out.as_mut_ptr()) })?;
-        Self::check(&target, status, "library listing")?;
+        Self::check_out(&target, status, "library listing", &out)?;
         out.into_vec()
     }
 
@@ -2209,7 +2263,7 @@ impl LoadedNativeExt {
         let status = self.hooks.invoke(&target, || unsafe {
             apply(ctx, item.as_ptr(), state.as_ptr(), state.len(), out.as_mut_ptr())
         })?;
-        Self::check(&target, status, "library apply")?;
+        Self::check_out(&target, status, "library apply", &out)?;
         decode_apply(&out.into_vec()?)
     }
 
@@ -2231,13 +2285,7 @@ impl LoadedNativeExt {
         let st = self.hooks.invoke(op_name, || unsafe {
             call(d.ext_ctx, scene_handle, req.as_ptr(), req.len(), out.as_mut_ptr())
         })?;
-        if st != BA_EXT_OK {
-            return Err(NativeExtError::CallFailed {
-                target: op_name.clone(),
-                status: st,
-                detail: "op returned non-zero status".to_owned(),
-            });
-        }
+        Self::check_out(op_name, st, "op", &out)?;
         out.into_vec()
     }
 
@@ -2256,13 +2304,12 @@ impl LoadedNativeExt {
         let st = self.hooks.invoke(slot_id, || unsafe {
             f(d.ext_ctx, out.as_mut_ptr())
         })?;
-        if st != BA_EXT_OK {
-            return Err(NativeExtError::CallFailed {
-                target: format!("{slot_id}.default_bytes"),
-                status: st,
-                detail: "default_bytes returned non-zero status".to_owned(),
-            });
-        }
+        Self::check_out(
+            &format!("{slot_id}.default_bytes"),
+            st,
+            "default_bytes",
+            &out,
+        )?;
         let bytes = out.into_vec()?;
         if sl.byte_size > 0 && bytes.len() != sl.byte_size as usize {
             return Err(NativeExtError::InvalidBinary {
@@ -2342,13 +2389,7 @@ impl LoadedNativeExt {
                 out.as_mut_ptr(),
             )
         })?;
-        if st != BA_EXT_OK {
-            return Err(NativeExtError::CallFailed {
-                target: format!("{slot_id}.blend"),
-                status: st,
-                detail: "blend returned non-zero status".to_owned(),
-            });
-        }
+        Self::check_out(&format!("{slot_id}.blend"), st, "blend", &out)?;
         out.into_vec()
     }
 
@@ -2379,13 +2420,7 @@ impl LoadedNativeExt {
                 out.as_mut_ptr(),
             )
         })?;
-        if st != BA_EXT_OK {
-            return Err(NativeExtError::CallFailed {
-                target: eval_id.clone(),
-                status: st,
-                detail: "evaluator returned non-zero status".to_owned(),
-            });
-        }
+        Self::check_out(eval_id, st, "evaluator", &out)?;
         out.into_vec()
     }
 
@@ -2409,13 +2444,7 @@ impl LoadedNativeExt {
                 out.as_mut_ptr(),
             )
         })?;
-        if st != BA_EXT_OK {
-            return Err(NativeExtError::CallFailed {
-                target: panel_id.clone(),
-                status: st,
-                detail: "build_panel returned non-zero status".to_owned(),
-            });
-        }
+        Self::check_out(panel_id, st, "build_panel", &out)?;
         let bytes = out.into_vec()?;
         // Validate strict BPN2 binary layout fail-closed.
         let _ = decode_panel_v2(&bytes)?;
@@ -2448,13 +2477,7 @@ impl LoadedNativeExt {
                 out.as_mut_ptr(),
             )
         })?;
-        if st != BA_EXT_OK {
-            return Err(NativeExtError::CallFailed {
-                target: overlay_id.clone(),
-                status: st,
-                detail: "build_overlay returned non-zero status".to_owned(),
-            });
-        }
+        Self::check_out(overlay_id, st, "build_overlay", &out)?;
         let bytes = out.into_vec()?;
         let _ = decode_overlay_v1(&bytes)?;
         Ok(bytes)
@@ -2486,13 +2509,7 @@ impl LoadedNativeExt {
                 out.as_mut_ptr(),
             )
         })?;
-        if st != BA_EXT_OK {
-            return Err(NativeExtError::CallFailed {
-                target: format!("{overlay_id}.on_event"),
-                status: st,
-                detail: "on_event returned non-zero status".to_owned(),
-            });
-        }
+        Self::check_out(&format!("{overlay_id}.on_event"), st, "on_event", &out)?;
         out.into_vec()
     }
 }

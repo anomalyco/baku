@@ -147,3 +147,148 @@ const BaExtDescriptor *ba_ext_init(const void *h) { (void)h; return &BAD; }
         other => panic!("expected AbiMismatch, got {other:?}"),
     }
 }
+#[test]
+fn nonzero_op_propagates_utf8_diagnostic_and_falls_back_safely() {
+    use ba_ext::native_v2::{
+        BA_EXT_ERR_ENGINE, BA_EXT_ERR_INVALID_ARG, BA_EXT_ERR_NOT_FOUND, BA_EXT_ERR_VALIDATION,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let err_c = tmp.path().join("err_ext.c");
+    std::fs::write(
+        &err_c,
+        r#"
+#include "ba_ext_v2.h"
+#include <string.h>
+
+static int32_t write_out(BaExtBuffer *out, const void *data, size_t len) {
+    if (out->reserve(out, len) != BA_EXT_OK) return BA_EXT_ERR_BUFFER_TOO_SMALL;
+    memcpy(out->ptr, data, len);
+    out->len = len;
+    return BA_EXT_OK;
+}
+
+static int32_t op_fail(void *ctx, uint64_t scene, const uint8_t *req, size_t req_len, BaExtBuffer *out) {
+    (void)ctx; (void)scene;
+    uint8_t mode = req_len > 0 ? req[0] : 0;
+    switch (mode) {
+        case 0: {
+            const char *msg = "\"scar\": rotation 200\xC2\xB0 out of range (\xC2\xB1" "180\xC2\xB0)";
+            write_out(out, msg, strlen(msg));
+            return BA_EXT_ERR_VALIDATION;
+        }
+        case 1: {
+            const char msg[] = "  missing anchor \"cheek_l\"\n";
+            write_out(out, msg, sizeof(msg)); /* includes trailing NUL */
+            return BA_EXT_ERR_NOT_FOUND;
+        }
+        case 2:
+            /* empty out */
+            return BA_EXT_ERR_INVALID_ARG;
+        case 3: {
+            /* invalid UTF-8 bytes */
+            const uint8_t bin[] = { 0xFFu, 0xFEu, 0x80u, 0x01u };
+            write_out(out, bin, sizeof(bin));
+            return BA_EXT_ERR_ENGINE;
+        }
+        case 4: {
+            /* valid UTF-8 ASCII containing binary control bytes / interior NUL */
+            const uint8_t bin[] = { 'B', 'E', 'V', '2', 0x03u, 0x00u, 0x00u, 0x00u };
+            write_out(out, bin, sizeof(bin));
+            return BA_EXT_ERR_ENGINE;
+        }
+        case 5:
+            /* out-of-bounds len reported by a buggy extension */
+            out->len = 4096u;
+            return BA_EXT_ERR_ENGINE;
+        case 6: {
+            /* whitespace-only out */
+            const char *msg = "   \t\r\n  ";
+            write_out(out, msg, strlen(msg));
+            return BA_EXT_ERR_INVALID_ARG;
+        }
+        default:
+            /* unknown non-zero status with empty out */
+            return 42;
+    }
+}
+
+static const BaExtOpDesc OPS[] = {
+    { "baku.err_ext.fail", "Fail with configurable out buffer.", 0u, 0u, 0u, 0u, op_fail },
+};
+
+static const BaExtDescriptor DESC = {
+    .abi_version = BA_EXT_ABI_VERSION,
+    .struct_size = (uint32_t)sizeof(BaExtDescriptor),
+    .ext_id = "baku.err_ext",
+    .version = "1.0.0",
+    .name = "ErrExt",
+    .summary = "",
+    .ops = OPS,
+    .op_count = 1u,
+};
+
+const BaExtDescriptor *ba_ext_init(const void *h) { (void)h; return &DESC; }
+"#,
+    )
+    .unwrap();
+    let lib = compile_test_ext(tmp.path(), &err_c, "err_ext");
+    let reg = NativeExtRegistry::new();
+    unsafe { reg.load_path(&lib, std::ptr::null()) }.unwrap();
+
+    let cases: &[(u8, i32, &str)] = &[
+        (
+            0,
+            BA_EXT_ERR_VALIDATION,
+            "\"scar\": rotation 200° out of range (±180°)",
+        ),
+        (1, BA_EXT_ERR_NOT_FOUND, "missing anchor \"cheek_l\""),
+        (
+            2,
+            BA_EXT_ERR_INVALID_ARG,
+            "op returned non-zero status (BA_EXT_ERR_INVALID_ARG)",
+        ),
+        (
+            3,
+            BA_EXT_ERR_ENGINE,
+            "op returned non-zero status (BA_EXT_ERR_ENGINE)",
+        ),
+        (
+            4,
+            BA_EXT_ERR_ENGINE,
+            "op returned non-zero status (BA_EXT_ERR_ENGINE)",
+        ),
+        (
+            5,
+            BA_EXT_ERR_ENGINE,
+            "op returned non-zero status (BA_EXT_ERR_ENGINE)",
+        ),
+        (
+            6,
+            BA_EXT_ERR_INVALID_ARG,
+            "op returned non-zero status (BA_EXT_ERR_INVALID_ARG)",
+        ),
+        (7, 42, "op returned non-zero status (42)"),
+    ];
+
+    for &(mode, want_status, want_detail) in cases {
+        let err = reg.call_op("baku.err_ext.fail", 0, &[mode]).unwrap_err();
+        let rendered = err.to_string();
+        match err {
+            NativeExtError::CallFailed {
+                target,
+                status,
+                detail,
+            } => {
+                assert_eq!(target, "baku.err_ext.fail", "mode {mode}");
+                assert_eq!(status, want_status, "mode {mode}");
+                assert_eq!(detail, want_detail, "mode {mode}");
+            }
+            other => panic!("mode {mode}: expected CallFailed, got {other:?}"),
+        }
+        assert!(
+            rendered.contains(want_detail),
+            "mode {mode}: rendered error {rendered:?} missing {want_detail:?}"
+        );
+    }
+}
