@@ -8,11 +8,12 @@ use crate::{
     schema_oracle,
 };
 use ba_scene_graph::Snapshot;
-use glam::{Vec2, Vec3};
+use glam::{Mat4, Vec2, Vec3, Vec4};
 use serde_json::{Value, json};
 use std::{
+    collections::HashMap,
     sync::{
-        Arc,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -59,10 +60,7 @@ impl RenderOutput {
         preset: preview_raster::Preset,
         elapsed_ms: f64,
     ) -> Self {
-        let mut rgba = Vec::with_capacity(frame.rgba.len() * 4);
-        for pixel in frame.rgba {
-            rgba.extend_from_slice(&pixel);
-        }
+        let rgba = bytemuck::allocation::cast_vec(frame.rgba);
         Self {
             width: frame.width as u32,
             height: frame.height as u32,
@@ -164,24 +162,349 @@ impl RenderOutput {
     }
 }
 
+struct CachedPreviewMesh {
+    mesh: Arc<preview_raster::PreparedMesh>,
+    last_gen: u64,
+}
+
+struct CachedPolyDigest {
+    poly: Arc<crate::blend_bridge::PreviewPolygons>,
+    digest: [u8; 32],
+    last_gen: u64,
+}
+
+/// Persistent content-addressed cache of [`preview_raster::PreparedMesh`]
+/// keyed by BSG1 `MeshRecord` CAS hashes, volume-only slot mask, and optional
+/// `PreviewPolygons` content digest. Prunes entries unused for more than two
+/// scene generations so a scene of any size stays 100% cached without leaking
+/// stale edits.
+#[derive(Default)]
+pub(super) struct PreviewMeshCache {
+    entries: HashMap<preview_raster::MeshKey, CachedPreviewMesh>,
+    poly_digests: HashMap<usize, CachedPolyDigest>,
+    generation: u64,
+    hits: u64,
+    misses: u64,
+}
+
+impl PreviewMeshCache {
+    fn begin_frame(&mut self) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.generation
+    }
+
+    fn poly_digest(
+        &mut self,
+        poly: &Arc<crate::blend_bridge::PreviewPolygons>,
+        frame_gen: u64,
+    ) -> [u8; 32] {
+        let ptr = Arc::as_ptr(poly) as usize;
+        if let Some(entry) = self.poly_digests.get_mut(&ptr)
+            && Arc::ptr_eq(&entry.poly, poly)
+        {
+            entry.last_gen = frame_gen;
+            return entry.digest;
+        }
+        let digest = hash_preview_polygons(poly);
+        self.poly_digests.insert(
+            ptr,
+            CachedPolyDigest {
+                poly: Arc::clone(poly),
+                digest,
+                last_gen: frame_gen,
+            },
+        );
+        digest
+    }
+
+    fn get(
+        &mut self,
+        key: preview_raster::MeshKey,
+        frame_gen: u64,
+    ) -> Option<Arc<preview_raster::PreparedMesh>> {
+        let entry = self.entries.get_mut(&key)?;
+        entry.last_gen = frame_gen;
+        self.hits += 1;
+        Some(Arc::clone(&entry.mesh))
+    }
+
+    fn insert(
+        &mut self,
+        key: preview_raster::MeshKey,
+        mesh: Arc<preview_raster::PreparedMesh>,
+        frame_gen: u64,
+    ) {
+        self.misses += 1;
+        self.entries.insert(
+            key,
+            CachedPreviewMesh {
+                mesh,
+                last_gen: frame_gen,
+            },
+        );
+    }
+
+    fn end_frame(&mut self, frame_gen: u64) {
+        self.entries
+            .retain(|_, e| frame_gen.wrapping_sub(e.last_gen) <= 2);
+        self.poly_digests
+            .retain(|_, e| frame_gen.wrapping_sub(e.last_gen) <= 2);
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.poly_digests.clear();
+    }
+
+    fn stats(&self) -> (u64, u64) {
+        (self.hits, self.misses)
+    }
+}
+
+fn standalone_preview_cache() -> &'static Mutex<PreviewMeshCache> {
+    static CACHE: OnceLock<Mutex<PreviewMeshCache>> = OnceLock::new();
+    CACHE.get_or_init(Mutex::default)
+}
+
+fn hash_preview_polygons(poly: &crate::blend_bridge::PreviewPolygons) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(b"BAKU_PPOLY_V1");
+    h.update(&(poly.vertex_count as u64).to_le_bytes());
+    h.update(&(poly.face_offsets.len() as u64).to_le_bytes());
+    h.update(bytemuck::cast_slice(&poly.face_offsets));
+    h.update(&(poly.corner_verts.len() as u64).to_le_bytes());
+    h.update(bytemuck::cast_slice(&poly.corner_verts));
+    h.update(&(poly.material_indices.len() as u64).to_le_bytes());
+    h.update(bytemuck::cast_slice(&poly.material_indices));
+    h.update(&(poly.sharp_face.len() as u64).to_le_bytes());
+    for chunk in poly.sharp_face.chunks(64) {
+        let mut bits = 0u64;
+        for (i, &sharp) in chunk.iter().enumerate() {
+            if sharp {
+                bits |= 1u64 << i;
+            }
+        }
+        h.update(&bits.to_le_bytes());
+    }
+    *h.finalize().as_bytes()
+}
+
+fn preview_mesh_key(
+    record: &ba_scene_graph::MeshRecord,
+    slot_volume: &[bool],
+    poly_digest: Option<&[u8; 32]>,
+) -> preview_raster::MeshKey {
+    let mut h = blake3::Hasher::new();
+    h.update(b"BAKU_PMESH_BSG1");
+    h.update(&record.positions);
+    h.update(&record.indices);
+    h.update(&record.tri_material);
+    h.update(&record.tri_flags);
+    h.update(&record.slots);
+    h.update(&record.author_topology);
+    h.update(&(slot_volume.len() as u64).to_le_bytes());
+    for chunk in slot_volume.chunks(64) {
+        let mut bits = 0u64;
+        for (i, &vol) in chunk.iter().enumerate() {
+            if vol {
+                bits |= 1u64 << i;
+            }
+        }
+        h.update(&bits.to_le_bytes());
+    }
+    match poly_digest {
+        Some(d) => {
+            h.update(&[1]);
+            h.update(d);
+        }
+        None => {
+            h.update(&[0]);
+        }
+    }
+    preview_raster::MeshKey(*h.finalize().as_bytes())
+}
+
+fn affine_to_mat4(a: &[f32; 12]) -> Mat4 {
+    Mat4::from_cols(
+        Vec4::new(a[0], a[4], a[8], 0.0),
+        Vec4::new(a[1], a[5], a[9], 0.0),
+        Vec4::new(a[2], a[6], a[10], 0.0),
+        Vec4::new(a[3], a[7], a[11], 1.0),
+    )
+}
+
+fn decode_bsg_positions(raw: &[[u8; 12]]) -> Vec<[f32; 3]> {
+    use rayon::prelude::*;
+    let decode = |row: &[u8; 12]| -> [f32; 3] {
+        [
+            f32::from_le_bytes([row[0], row[1], row[2], row[3]]),
+            f32::from_le_bytes([row[4], row[5], row[6], row[7]]),
+            f32::from_le_bytes([row[8], row[9], row[10], row[11]]),
+        ]
+    };
+    if raw.len() >= 16_384 {
+        raw.par_iter().map(decode).collect()
+    } else {
+        raw.iter().map(decode).collect()
+    }
+}
+
+fn build_prepared_mesh(
+    key: preview_raster::MeshKey,
+    view: &ba_scene_graph::MeshView<'_>,
+    poly: Option<&crate::blend_bridge::PreviewPolygons>,
+    slot_volume: &[bool],
+    slot_count: usize,
+) -> Result<preview_raster::PreparedMesh> {
+    let positions = decode_bsg_positions(view.positions);
+    if let Some(poly) = poly {
+        return preview_raster::PreparedMesh::from_polygons(
+            key,
+            positions,
+            &poly.face_offsets,
+            &poly.corner_verts,
+            &poly.sharp_face,
+            &poly.material_indices,
+            slot_volume,
+            slot_count,
+        )
+        .map_err(|e| ShimError::value(e.to_string()));
+    }
+
+    let n_verts = positions.len() as u32;
+    let n_tris = view.indices.len();
+    let any_vol = slot_volume.iter().any(|&v| v);
+    let wire_all =
+        preview_raster::TRI_WIRE_0 | preview_raster::TRI_WIRE_1 | preview_raster::TRI_WIRE_2;
+    let mut indices = Vec::with_capacity(n_tris);
+    let mut tri_flags = Vec::with_capacity(n_tris);
+    for (tri, row) in view.indices.iter().enumerate() {
+        let a = u32::from_le_bytes([row[0], row[1], row[2], row[3]]);
+        let b = u32::from_le_bytes([row[4], row[5], row[6], row[7]]);
+        let c = u32::from_le_bytes([row[8], row[9], row[10], row[11]]);
+        if a >= n_verts || b >= n_verts || c >= n_verts {
+            return Err(ShimError::value("BSG1 mesh index out of range"));
+        }
+        if a == b || b == c || a == c {
+            continue;
+        }
+        if any_vol {
+            let material = view
+                .tri_material
+                .get(tri)
+                .map(|m| u32::from_le_bytes(*m))
+                .unwrap_or(0);
+            if slot_volume.get(material as usize).copied().unwrap_or(false) {
+                continue;
+            }
+        }
+        let smooth = view.tri_flags.get(tri).is_none_or(|flag| flag & 1 != 0);
+        indices.push([a, b, c]);
+        tri_flags.push(if smooth {
+            wire_all | preview_raster::TRI_SMOOTH
+        } else {
+            wire_all
+        });
+    }
+    preview_raster::PreparedMesh::from_raw_triangles(key, positions, indices, tri_flags)
+        .map_err(|e| ShimError::value(e.to_string()))
+}
+
+fn preview_scene_with_sidecar(
+    snapshot: &Snapshot,
+    sidecar: Option<&crate::blend_bridge::BlendSidecar>,
+    cache: &Mutex<PreviewMeshCache>,
+) -> Result<preview_raster::PreparedScene> {
+    let frame_gen = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .begin_frame();
+    let poly_map = sidecar.map(crate::blend_bridge::BlendSidecar::polygons_map);
+    let mut volume_cache: HashMap<ba_scene_graph::Id, bool> = HashMap::new();
+    let mut is_vol = |mat_id: ba_scene_graph::Id| -> bool {
+        *volume_cache
+            .entry(mat_id)
+            .or_insert_with(|| is_volume_only_material(snapshot, mat_id))
+    };
+    let mut scene = preview_raster::PreparedScene::default();
+    for entity in crate::scene::entities(snapshot) {
+        if entity.visibility & 1 == 0 || entity.geometry == [0; 16] {
+            continue;
+        }
+        let Some(view) = snapshot.mesh_view(entity.geometry) else {
+            continue;
+        };
+        if view.positions.is_empty() || view.indices.is_empty() {
+            continue;
+        }
+        let slots = entity_slot_ids(snapshot, &entity, view.slots);
+        let slot_volume: Vec<bool> = slots.iter().map(|&id| is_vol(id)).collect();
+        if !slot_volume.is_empty() && slot_volume.iter().all(|&v| v) {
+            continue;
+        }
+        if !entity.transform.iter().all(|v| v.is_finite()) {
+            return Err(ShimError::value("non-finite BSG1 mesh position"));
+        }
+        let poly_arc = poly_map
+            .as_ref()
+            .and_then(|m| m.get(&entity.geometry))
+            .filter(|p| p.vertex_count == view.positions.len() && p.face_offsets.len() >= 2);
+
+        let (key, cached) = {
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            let poly_digest = poly_arc.map(|p| guard.poly_digest(p, frame_gen));
+            let key = preview_mesh_key(&view.record, &slot_volume, poly_digest.as_ref());
+            let hit = guard.get(key, frame_gen);
+            (key, hit)
+        };
+        let mesh = match cached {
+            Some(m) => m,
+            None => {
+                let built = Arc::new(build_prepared_mesh(
+                    key,
+                    &view,
+                    poly_arc.map(Arc::as_ref),
+                    &slot_volume,
+                    slots.len(),
+                )?);
+                cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(key, Arc::clone(&built), frame_gen);
+                built
+            }
+        };
+        if mesh.indices.is_empty() {
+            continue;
+        }
+        let columns = affine_columns(&entity.transform);
+        let flipped = columns[0].dot(columns[1].cross(columns[2])) < 0.0;
+        scene.instances.push(preview_raster::Instance {
+            mesh,
+            transform: affine_to_mat4(&entity.transform),
+            flipped,
+        });
+    }
+    cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .end_frame(frame_gen);
+    Ok(scene)
+}
+
 fn preview_frame_with_sidecar(
     snapshot: &Snapshot,
     sidecar: Option<&crate::blend_bridge::BlendSidecar>,
+    cache: &Mutex<PreviewMeshCache>,
     settings: preview_raster::Settings,
+    device: preview_raster::Device,
+    need_depth: bool,
 ) -> Result<preview_raster::Frame> {
     let camera = snapshot_camera(snapshot, settings.width as u32, settings.height as u32)?;
-    Ok(preview_raster::render(
-        &preview_mesh_inner(snapshot, sidecar)?,
-        camera,
-        settings,
-    )?)
-}
-
-fn preview_frame(
-    snapshot: &Snapshot,
-    settings: preview_raster::Settings,
-) -> Result<preview_raster::Frame> {
-    preview_frame_with_sidecar(snapshot, None, settings)
+    let scene = preview_scene_with_sidecar(snapshot, sidecar, cache)?;
+    let (frame, _) =
+        preview_raster::render_scene_opts(&scene, camera, settings, device, need_depth)?;
+    Ok(frame)
 }
 
 fn parse_preview_mode(mode: &str) -> Result<preview_raster::Preset> {
@@ -194,7 +517,31 @@ fn parse_preview_mode(mode: &str) -> Result<preview_raster::Preset> {
     }
 }
 
-/// Render a preview raster directly from a BSG1 snapshot.
+/// Render a preview raster directly from a BSG1 snapshot with explicit
+/// settings, device selection, and optional depth output.
+pub fn render_preview_raster_with_options(
+    snapshot: &Snapshot,
+    settings: preview_raster::Settings,
+    device: preview_raster::Device,
+    need_depth: bool,
+) -> Result<RenderOutput> {
+    let started = Instant::now();
+    let preset = settings.preset;
+    let frame = preview_frame_with_sidecar(
+        snapshot,
+        None,
+        standalone_preview_cache(),
+        settings,
+        device,
+        need_depth,
+    )?;
+    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+    Ok(RenderOutput::from_preview(
+        frame, snapshot, preset, elapsed_ms,
+    ))
+}
+
+/// Render a preview raster directly from a BSG1 snapshot (deterministic CPU).
 pub fn render_preview_raster(
     snapshot: &Snapshot,
     mode: impl AsRef<str>,
@@ -208,12 +555,7 @@ pub fn render_preview_raster(
         preset,
         ..Default::default()
     };
-    let started = Instant::now();
-    let frame = preview_frame(snapshot, settings)?;
-    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
-    Ok(RenderOutput::from_preview(
-        frame, snapshot, preset, elapsed_ms,
-    ))
+    render_preview_raster_with_options(snapshot, settings, preview_raster::Device::Cpu, true)
 }
 
 impl NativeEngine {
@@ -236,7 +578,20 @@ impl NativeEngine {
     }
     pub fn gpu_release(&mut self) -> Result<()> {
         self.renderer.take();
+        self.preview_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        preview_raster::release_idle();
         Ok(())
+    }
+
+    /// Return `(hits, misses)` for this engine's persistent preview mesh cache.
+    pub fn preview_cache_stats(&self) -> (u64, u64) {
+        self.preview_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stats()
     }
 
     pub fn release_gpu(&mut self) -> Result<()> {
@@ -342,22 +697,70 @@ impl NativeEngine {
         crate::compositor::extract_scene_compositor(self.document(), val, path)
     }
 
+    fn default_preview_device(&self) -> preview_raster::Device {
+        if self.gpu_enabled() {
+            preview_raster::Device::Auto
+        } else {
+            preview_raster::Device::Cpu
+        }
+    }
+
     pub fn render_preview(
         &self,
         settings: preview_raster::Settings,
     ) -> Result<preview_raster::Frame> {
-        let (snapshot, sidecar) = self.preview_snapshot_and_sidecar();
-        preview_frame_with_sidecar(&snapshot, Some(&sidecar), settings)
+        self.render_preview_with_device(settings, self.default_preview_device())
     }
+
+    pub fn render_preview_with_device(
+        &self,
+        settings: preview_raster::Settings,
+        device: preview_raster::Device,
+    ) -> Result<preview_raster::Frame> {
+        let (snapshot, sidecar) = self.preview_snapshot_and_sidecar();
+        preview_frame_with_sidecar(
+            &snapshot,
+            Some(&sidecar),
+            &self.preview_cache,
+            settings,
+            device,
+            true,
+        )
+    }
+
     /// Preview with the output metadata and helpers needed by render.frame.
     pub fn render_preview_output(
         &self,
         settings: preview_raster::Settings,
     ) -> Result<RenderOutput> {
+        self.render_preview_output_opts(settings, self.default_preview_device(), true)
+    }
+
+    pub fn render_preview_output_with_device(
+        &self,
+        settings: preview_raster::Settings,
+        device: preview_raster::Device,
+    ) -> Result<RenderOutput> {
+        self.render_preview_output_opts(settings, device, true)
+    }
+
+    pub fn render_preview_output_opts(
+        &self,
+        settings: preview_raster::Settings,
+        device: preview_raster::Device,
+        need_depth: bool,
+    ) -> Result<RenderOutput> {
         let started = Instant::now();
         let (snapshot, sidecar) = self.preview_snapshot_and_sidecar();
         let preset = settings.preset;
-        let frame = preview_frame_with_sidecar(&snapshot, Some(&sidecar), settings)?;
+        let frame = preview_frame_with_sidecar(
+            &snapshot,
+            Some(&sidecar),
+            &self.preview_cache,
+            settings,
+            device,
+            need_depth,
+        )?;
         let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
         Ok(RenderOutput::from_preview(
             frame, &snapshot, preset, elapsed_ms,

@@ -172,7 +172,21 @@ pub unsafe extern "C" fn ba_scene_views(
 ) -> BaStatus {
     boundary(|| unsafe {
         let f = pointer(film.cast_mut())?.read();
-        let device = worker::normalize_device(&text(device)?)?;
+        let preview_preset = crate::active_preview_preset();
+        let raw_device = if preview_preset.is_some() {
+            crate::raw_cstr(device)?
+        } else {
+            text(device)?
+        };
+        let preview = match preview_preset {
+            Some(p) => Some((p, crate::parse_preview_device(&raw_device)?)),
+            None => None,
+        };
+        let cycles_device = if preview.is_none() {
+            Some(worker::normalize_device(&raw_device)?)
+        } else {
+            None
+        };
         let path = path_text(png)?;
         let preset = text(preset)?;
         if rulers > 1 || f.width == 0 || f.height == 0 {
@@ -192,11 +206,12 @@ pub unsafe extern "C" fn ba_scene_views(
         };
         if engine::is_engine_scene(scene) {
             let targets = ids.to_vec();
-            let (frames, glare) = engine::with_engine(scene, |ctx| {
+            let (frames, glare, transparent) = engine::with_engine(scene, |ctx| {
                 let glare = ctx
                     .map
                     .glare
                     .or_else(|| ctx.overlay.doc.as_ref().and_then(|doc| doc.film.glare));
+                let transparent = engine::spatial_render::engine_film_transparent(ctx.engine);
                 let (frames, _views) = engine::spatial_render::prepare_views_frames(
                     ctx,
                     &preset,
@@ -207,7 +222,7 @@ pub unsafe extern "C" fn ba_scene_views(
                     &targets,
                     steps,
                 )?;
-                Ok((frames, glare))
+                Ok((frames, glare, transparent))
             })?;
             let columns = if f.columns == 0 {
                 u32::try_from(ba_imaging::auto_cols(frames.len()))
@@ -215,14 +230,16 @@ pub unsafe extern "C" fn ba_scene_views(
             } else {
                 f.columns
             };
-            return engine::spatial_render::render_frames_to_png(
+            return engine::spatial_render::render_frames_to_png_opts(
                 frames,
                 glare,
                 f.width,
                 f.height,
                 f.samples,
                 columns,
-                &device,
+                cycles_device.as_deref().unwrap_or(&raw_device),
+                false,
+                transparent,
                 &path,
             );
         }
@@ -319,10 +336,21 @@ pub unsafe extern "C" fn ba_scene_views(
                         Ok(())
                     },
                 )?;
-                let mut img = image::DynamicImage::ImageRgba8(worker::render_snapshot(
-                    snap, f.width, f.height, f.samples, &device,
-                )?)
-                .into_rgb8();
+                let rgba = if let Some((p, dev)) = preview {
+                    let out = crate::render_preview_snapshot(
+                        &snap, p, f.width, f.height, dev, false, false,
+                    )?;
+                    crate::preview_output_to_rgba(out)?
+                } else {
+                    worker::render_snapshot(
+                        snap,
+                        f.width,
+                        f.height,
+                        f.samples,
+                        cycles_device.as_deref().expect("cycles device"),
+                    )?
+                };
+                let mut img = image::DynamicImage::ImageRgba8(rgba).into_rgb8();
                 if ortho && rulers == 1 {
                     grid(&mut img, center, back, span)
                 }
@@ -582,26 +610,57 @@ fn snapshot(
     sign: i64,
 ) -> Result<RgbaImage> {
     let interval = cfg.interval()?;
-    let snap = if engine::is_engine_scene(scene) {
-        let snapshot = engine::with_engine(scene, |ctx| {
-            engine::spatial_render::snapshot_at_frame(ctx, frame)
+    if engine::is_engine_scene(scene) {
+        let (snapshot, preview_out) = engine::with_engine(scene, |ctx| {
+            let snapshot = engine::spatial_render::snapshot_at_frame(ctx, frame)?;
+            let preview_out = match crate::active_preview_preset() {
+                Some(preset) => {
+                    let dev = crate::parse_preview_device(device)?;
+                    Some(ctx.render_preview_at_frame(
+                        Some(frame),
+                        preset,
+                        cfg.width,
+                        cfg.height,
+                        dev,
+                        false,
+                        false,
+                    )?)
+                }
+                None => None,
+            };
+            Ok((snapshot, preview_out))
         })?;
         let graph = ba_core::scene::rebuild(&snapshot).map_err(engine)?;
         collect_triangles(&graph, triangles, sign);
-        snapshot.as_ref().clone()
-    } else {
-        with(&SCENES, scene, |d| {
-            d.export_snapshot_configured(
-                frame,
-                [cfg.width, cfg.height, cfg.samples],
-                interval,
-                |g| {
-                    collect_triangles(&*g, triangles, sign);
-                    Ok(())
-                },
-            )
-        })?
-    };
+        if let Some(out) = preview_out {
+            return crate::preview_output_to_rgba(out);
+        }
+        return worker::render_snapshot(
+            (*snapshot).clone(),
+            cfg.width,
+            cfg.height,
+            cfg.samples,
+            device,
+        );
+    }
+    let snap = with(&SCENES, scene, |d| {
+        d.export_snapshot_configured(
+            frame,
+            [cfg.width, cfg.height, cfg.samples],
+            interval,
+            |g| {
+                collect_triangles(&*g, triangles, sign);
+                Ok(())
+            },
+        )
+    })?;
+    if let Some(preset) = crate::active_preview_preset() {
+        let dev = crate::parse_preview_device(device)?;
+        let out = crate::render_preview_snapshot(
+            &snap, preset, cfg.width, cfg.height, dev, false, false,
+        )?;
+        return crate::preview_output_to_rgba(out);
+    }
     worker::render_snapshot(snap, cfg.width, cfg.height, cfg.samples, device)
 }
 
@@ -621,7 +680,13 @@ pub unsafe extern "C" fn ba_visual_diff_scenes(
     boundary(|| unsafe {
         let out = pointer(out)?;
         let f = pointer(film.cast_mut())?.read();
-        let device = worker::normalize_device(&text(device)?)?;
+        let device = if crate::active_preview_preset().is_some() {
+            let raw = crate::raw_cstr(device)?;
+            let _ = crate::parse_preview_device(&raw)?;
+            raw
+        } else {
+            worker::normalize_device(&text(device)?)?
+        };
         let mut geometry = HashMap::new();
         let a = snapshot(before, frame_a, f, &device, &mut geometry, 1)?;
         let b = snapshot(after, frame_b, f, &device, &mut geometry, -1)?;

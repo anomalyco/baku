@@ -1231,6 +1231,11 @@ enum { BA_PREFILTER_NONE = 1, BA_PREFILTER_FAST = 2, BA_PREFILTER_ACCURATE = 3 }
  * set keeps ba_last_error, so settings can be put back after a failed render. */
 BaStatus ba_scene_get_render_settings(BaScene scene, BaRenderSettings *settings);
 BaStatus ba_scene_set_render_settings(BaScene scene, const BaRenderSettings *settings);
+/* Set the thread-local scoped preview engine ("CYCLES", "", "WORKBENCH",
+ * "BLENDER_WORKBENCH", or "WIREFRAME") without mutating scene SDNA. Writes the
+ * previous tag (0=CYCLES, 1=WORKBENCH, 2=WIREFRAME) to out_prev if non-null.
+ * A successful set keeps ba_last_error. */
+BaStatus ba_scene_set_film_engine(BaScene scene, const char *engine_name, uint32_t *out_prev);
 BaStatus ba_scene_set_glare(BaScene scene, const BaGlareConfig *cfg);
 BaStatus ba_image_apply_glare(const char *in_path, const BaGlareConfig *cfg, const char *out_path);
 BaStatus ba_scene_render_exr(BaScene scene, const BaFilm *film, const char *device, uint32_t frame,
@@ -2308,6 +2313,7 @@ typedef struct BaHostApi {
                          float *node_quats, size_t quat_count,
                          float *poses, size_t pose_count);
   BaStatus (*links_free)(BaLinks links);
+  BaStatus (*scene_set_film_engine)(BaScene scene, const char *engine_name, uint32_t *out_prev);
 } BaHostApi;
 
 /* Generic Native Extension API (ba-ext v2) & Armature Pose / Full-Body IK */

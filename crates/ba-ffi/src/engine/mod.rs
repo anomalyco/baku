@@ -1198,6 +1198,71 @@ impl EngineCtx<'_> {
             exposed,
         )
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn render_preview_at_frame(
+        &mut self,
+        frame: Option<u32>,
+        preset: ba_core::preview_raster::Preset,
+        width: u32,
+        height: u32,
+        device: ba_core::preview_raster::Device,
+        force_transparent: bool,
+        need_depth: bool,
+    ) -> Result<ba_core::dom::RenderOutput> {
+        let transparent =
+            force_transparent || spatial_render::engine_film_transparent(self.engine);
+        let settings = crate::preview_settings(preset, width, height, transparent);
+        let needs_overlay_merge = self.overlay.has_snow()
+            || self.overlay.has_liquids()
+            || self.overlay.has_garments()
+            || self
+                .overlay
+                .doc
+                .as_ref()
+                .is_some_and(|doc| !doc.film.smoke.is_empty());
+        if needs_overlay_merge {
+            let snapshot = self.snapshot_for_render(frame)?;
+            return ba_core::dom::render_preview_raster_with_options(
+                &snapshot, settings, device, need_depth,
+            )
+            .map_err(spatial_render::engine_err);
+        }
+        let render_frame = frame.unwrap_or_else(|| self.engine.frame().max(0) as u32);
+        let target = frame
+            .map(|target| i32::try_from(target).map_err(|_| invalid("frame outside scene range")))
+            .transpose()?;
+        let need_switch = target.is_some_and(|target| target != self.engine.frame());
+        let checkpoint = need_switch.then(|| self.engine.checkpoint());
+        let prev_mat = need_switch
+            .then(|| {
+                self.overlay
+                    .has_materialized_objects()
+                    .then(|| self.overlay.save_materialized_state())
+            })
+            .flatten();
+        let result = (|| -> Result<ba_core::dom::RenderOutput> {
+            if let Some(target) = target.filter(|_| need_switch) {
+                self.engine.frame_set(target).map_err(shim_err)?;
+            }
+            if self.overlay.has_materialized_objects() {
+                overlay::materialize_overlay_to_engine(self.engine, self.overlay, render_frame)?;
+            }
+            self.engine.flush_deferred_eval().map_err(shim_err)?;
+            self.engine.flush_deferred().map_err(shim_err)?;
+            self.engine
+                .render_preview_output_opts(settings, device, need_depth)
+                .map_err(spatial_render::engine_err)
+        })();
+        if let Some(checkpoint) = checkpoint {
+            let restored = self.engine.restore(&checkpoint).map_err(shim_err);
+            if let Some(prev) = prev_mat {
+                self.overlay.restore_materialized_state(prev);
+            }
+            restored?;
+        }
+        result
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

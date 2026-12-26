@@ -189,7 +189,7 @@ impl Call {
                     && (*height == 0 || (4..=65_536).contains(height))
                     && (*percentage == 0 || (1..=32_767).contains(percentage))
                     && (*samples == 0 || (1..=16_777_216).contains(samples))
-                    && *engine <= 1
+                    && *engine <= 3
                     && *device <= 4
                     && *file_format <= 2
                     && ok_opt(camera)
@@ -227,7 +227,7 @@ impl Call {
                     && (*height == 0 || (4..=65_536).contains(height))
                     && (*percentage == 0 || (1..=32_767).contains(percentage))
                     && (*samples == 0 || (1..=16_777_216).contains(samples))
-                    && *engine <= 1
+                    && *engine <= 3
                     && *device <= 4
                     && *file_format <= 2
                     && ok_opt(camera)

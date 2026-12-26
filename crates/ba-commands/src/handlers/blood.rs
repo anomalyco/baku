@@ -1521,9 +1521,49 @@ fn run_inner(
     let mut post_render_ms = 0.0f64;
     if let Some(post) = post_render {
         let t_render = Instant::now();
+        let preview_preset = match post.get("preset").filter(|v| !v.is_null()) {
+            None => None,
+            Some(v) => match v.as_str() {
+                Some("workbench") => Some(ba_core::preview_raster::Preset::Workbench),
+                Some("wireframe") => Some(ba_core::preview_raster::Preset::Wireframe),
+                _ => {
+                    return Err(CommandError::new(
+                        ErrorCode::ValidationError,
+                        format!(
+                            "invalid post_render.preset {v}; expected \"workbench\" or \"wireframe\""
+                        ),
+                    ));
+                }
+            },
+        };
         let req_device = post.get("device").and_then(Value::as_str).unwrap_or("CPU");
-        let resolved_device = ba_ffi::normalize_render_device(req_device)
-            .map_err(|m| CommandError::new(ErrorCode::ValidationError, m))?;
+        let resolved_device = if preview_preset.is_some() {
+            let upper = req_device.trim().to_ascii_uppercase();
+            match upper.as_str() {
+                "" | "AUTO" => {
+                    if !ctx.engine.gpu_enabled()
+                        || std::env::var("BAKU_GPU").as_deref() == Ok("0")
+                    {
+                        "CPU".to_owned()
+                    } else {
+                        "AUTO".to_owned()
+                    }
+                }
+                "CPU" => "CPU".to_owned(),
+                "GPU" | "OPTIX" | "METAL" | "CUDA" | "HIP" | "ONEAPI" => upper,
+                _ => {
+                    return Err(CommandError::new(
+                        ErrorCode::ValidationError,
+                        format!(
+                            "invalid post_render.device '{req_device}'; expected AUTO, CPU, GPU, OPTIX, or METAL"
+                        ),
+                    ));
+                }
+            }
+        } else {
+            ba_ffi::normalize_render_device(req_device)
+                .map_err(|m| CommandError::new(ErrorCode::ValidationError, m))?
+        };
         let default_frame = ctx.engine.frame().max(0) as u32;
         let engine = &mut *ctx.engine;
         let state = &mut *ctx.state;
@@ -1551,7 +1591,7 @@ fn run_inner(
                 elapsed_ms: frame.elapsed_ms,
             })
         };
-        ba_ffi::with_host_context_full(
+        let mut run_post = || ba_ffi::with_host_context_full(
             cwd.clone(),
             Some(&mut hook),
             || -> Result<(), CommandError> {
@@ -1726,7 +1766,12 @@ fn run_inner(
                 }
                 Ok(())
             },
-        )?;
+        );
+        if preview_preset.is_some() {
+            ba_ffi::with_preview_preset(preview_preset, run_post)?;
+        } else {
+            run_post()?;
+        }
         worker_render_ms += worker_ms_acc;
         post_render_ms = t_render.elapsed().as_secs_f64() * 1000.0;
         if let Some(bs) = ctx.state.blood_scene.as_mut()

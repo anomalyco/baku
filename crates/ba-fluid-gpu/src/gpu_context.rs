@@ -860,6 +860,7 @@ fn negotiate_limits(adapter_limits: &wgpu::Limits) -> wgpu::Limits {
     limits.max_storage_buffer_binding_size = adapter_limits.max_storage_buffer_binding_size;
     limits.max_storage_buffers_per_shader_stage =
         adapter_limits.max_storage_buffers_per_shader_stage;
+    limits.max_texture_dimension_2d = adapter_limits.max_texture_dimension_2d;
     if limits.check_limits(adapter_limits) {
         limits
     } else {

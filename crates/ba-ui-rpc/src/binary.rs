@@ -30,7 +30,7 @@
 //! 0e AnimKeysEdit      s operation:str input:V
 //! 0f SessionInfo       s want_digest:bool camera:str?
 //! 10 RenderFrame       s frame:i32 width:u32 height:u32 percentage:u32
-//!                      samples:u32 engine:u8(0=CYCLES,1=EEVEE)
+//!                      samples:u32 engine:u8(0=CYCLES,1=EEVEE,2=BLENDER_WORKBENCH,3=WIREFRAME)
 //!                      device:u8(0=AUTO,1=CPU,2=GPU,3=OPTIX,4=METAL)
 //!                      file_format:u8(0=PNG,1=OPEN_EXR,2=OPEN_EXR_MULTILAYER)
 //!                      film_transparent:bool camera:str? scene:str?

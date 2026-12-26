@@ -606,6 +606,7 @@ pub extern service Baku {
     fn set_view_curves(scene: u64, @ptr curves: Option<[BaViewCurves]>, points: [BaCurvePoint]) -> i32 = "ba_scene_set_view_curves";
     fn get_render_settings(scene: u64, @ptr mut settings: [BaRenderSettings]) -> i32 = "ba_scene_get_render_settings";
     fn set_render_settings(scene: u64, @ptr settings: [BaRenderSettings]) -> i32 = "ba_scene_set_render_settings";
+    fn set_film_engine(scene: u64, engine_name: std.ffi.CStr, mut out_prev: u32) -> i32 = "ba_scene_set_film_engine";
     fn set_glare(scene: u64, @ptr cfg: [GlareConfig]) -> i32 = "ba_scene_set_glare";
     fn image_apply_glare(in_path: std.ffi.CStr, @ptr cfg: [GlareConfig], out_path: std.ffi.CStr) -> i32 = "ba_image_apply_glare";
     fn render_exr(scene: u64, @ptr film: [BaFilm], device: std.ffi.CStr, frame: u32, passes: std.ffi.CStr, denoise: u32, transparent_film: u32, path: std.ffi.CStr) -> i32 = "ba_scene_render_exr";

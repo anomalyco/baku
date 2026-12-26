@@ -323,6 +323,10 @@ pub fn cli_program_run_rpc(globals: &Globals, req_kv: &[(String, String)]) -> i3
             "cwd" if !v.is_empty() => cwd_override = Some(PathBuf::from(v)),
             "render" | "sheet" | "still" if !v.is_empty() => opts.render = Some(PathBuf::from(v)),
             "preview" => opts.preview = parse_bool(v),
+            "preset" if !v.trim().is_empty() => match run_cmd::parse_preset(v) {
+                Ok(p) => opts.preset = Some(p),
+                Err(e) => return fail_parse(format!("{e:#}")),
+            },
             "views" if !v.is_empty() => opts.views = Some(v.clone()),
             "rulers" => opts.rulers = parse_bool(v),
             "frame" | "at" | "at_frame" if !v.trim().is_empty() => {
@@ -366,6 +370,7 @@ pub fn cli_program_run_rpc(globals: &Globals, req_kv: &[(String, String)]) -> i3
                     );
                 }
                 opts.device = d;
+                opts.device_explicit = true;
             }
             "denoise" => {
                 opts.denoise = parse_bool(v);
@@ -544,7 +549,10 @@ pub fn cli_program_run_rpc(globals: &Globals, req_kv: &[(String, String)]) -> i3
         }
         if opts.render.is_some() || opts.views.is_some() {
             let mut post_render = Map::new();
-            post_render.insert("device".into(), json!(opts.device));
+            post_render.insert("device".into(), json!(opts.effective_device()));
+            if let Some(ref render_preset) = opts.preset {
+                post_render.insert("preset".into(), json!(render_preset));
+            }
             let spp = opts.spp.unwrap_or(32);
             let (w, h) = opts.size.unwrap_or((960, 960));
             if let Some(ref preset) = opts.views {

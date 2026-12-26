@@ -3,10 +3,18 @@
 //! Pixels are top-left first, straight sRGB RGBA; depth is positive axial
 //! camera distance, or infinity for background.
 use crate::bmesh::Mesh;
-use anyhow::{Result, ensure};
+use anyhow::{Result, bail, ensure};
 use glam::{Mat4, Vec2, Vec3};
+use std::sync::{Arc, OnceLock};
+
 mod clip;
 mod draw;
+mod gpu;
+mod scene;
+
+pub use scene::{
+    Instance, MeshKey, PreparedMesh, PreparedScene, TRI_SMOOTH, TRI_WIRE_0, TRI_WIRE_1, TRI_WIRE_2,
+};
 
 #[derive(Debug, Clone, Copy)]
 pub enum Projection {
@@ -45,11 +53,13 @@ impl Default for Camera {
         }
     }
 }
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Preset {
     Workbench,
     Wireframe,
 }
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shading {
     /// Use the mesh's per-polygon smooth flags.
@@ -59,6 +69,32 @@ pub enum Shading {
     /// Analytic studio matcap with specular lobe and rim.
     Matcap,
 }
+
+/// Requested execution device for preview rasterization.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Device {
+    #[default]
+    Auto,
+    Cpu,
+    Gpu,
+}
+
+/// Actual backend that produced a rendered preview frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Backend {
+    Cpu,
+    Gpu,
+}
+
+/// Persistent GPU preview buffer cache counters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GpuCacheStats {
+    pub uploads: u64,
+    pub hits: u64,
+    pub frames: u64,
+    pub cached_meshes: usize,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Settings {
     pub width: usize,
@@ -68,7 +104,7 @@ pub struct Settings {
     pub background: [u8; 4],
     pub clay: [u8; 3],
     pub ink: [u8; 3],
-    /// 2x2 ordered supersampling, resolved per scan band.
+    /// 2x2 ordered supersampling, resolved per tile.
     pub ssaa: bool,
 }
 
@@ -95,15 +131,16 @@ pub struct Frame {
     pub depth: Vec<f32>,
 }
 
-struct View {
-    world_to_view: Mat4,
-    half: Vec2,
-    scale: Vec2,
-    shift_ndc: Vec2,
-    perspective: bool,
-    near: f32,
-    far: f32,
+pub(super) struct View {
+    pub(super) world_to_view: Mat4,
+    pub(super) half: Vec2,
+    pub(super) scale: Vec2,
+    pub(super) shift_ndc: Vec2,
+    pub(super) perspective: bool,
+    pub(super) near: f32,
+    pub(super) far: f32,
 }
+
 impl View {
     fn new(c: Camera, w: usize, h: usize) -> Result<Self> {
         let extent = match c.projection {
@@ -161,13 +198,16 @@ impl View {
         let w = if self.perspective { z } else { 1. };
         (p.truncate() * self.scale - self.shift_ndc * w).extend(z)
     }
+    #[inline(always)]
     fn w(&self, p: Vec3) -> f32 {
         if self.perspective { p.z } else { 1. }
     }
+    #[inline(always)]
     fn project(&self, p: Vec3) -> Vec2 {
         (Vec2::ONE + Vec2::new(p.x, -p.y) / self.w(p)) * self.half
     }
 }
+
 impl Camera {
     /// Pixel-edge coordinates and axial depth. None outside the frustum.
     pub fn project(self, point: Vec3, width: usize, height: usize) -> Result<Option<Vec3>> {
@@ -180,63 +220,138 @@ impl Camera {
         .then(|| view.project(p).extend(p.z)))
     }
 }
-fn pixels(w: usize, h: usize) -> Result<usize> {
+
+fn pixels(w: usize, h: usize, ssaa: bool) -> Result<(usize, usize, usize)> {
+    let factor = if ssaa { 2usize } else { 1usize };
+    let (Some(sw), Some(sh), Some(n)) = (w.checked_mul(factor), h.checked_mul(factor), w.checked_mul(h))
+    else {
+        bail!("invalid frame dimensions");
+    };
     ensure!(
-        w > 0 && h > 0 && w <= 16384 && h <= 16384 && w * h <= 32 * 1024 * 1024,
+        w > 0
+            && h > 0
+            && u32::try_from(sw).is_ok()
+            && u32::try_from(sh).is_ok()
+            && n.checked_mul(4).is_some_and(|b| b <= isize::MAX as usize),
         "invalid frame dimensions"
     );
-    Ok(w * h)
+    Ok((n, sw, sh))
 }
 
-pub fn render(mesh: &Mesh, camera: Camera, settings: Settings) -> Result<Frame> {
-    let Settings { width, height, .. } = settings;
-    let n = pixels(width, height)?;
-    mesh.validate()?;
-    let factor = if settings.ssaa { 2 } else { 1 };
-    let view = View::new(camera, width * factor, height * factor)?;
-    let tris = clip::prepare(mesh, &view, &settings)?;
-    let mut frame = Frame {
-        width,
-        height,
-        rgba: vec![settings.background; n],
-        depth: vec![f32::INFINITY; n],
-    };
-    let workers = if n < 128 * 1024 {
-        1
-    } else {
-        std::thread::available_parallelism()
-            .map_or(1, usize::from)
-            .min(8)
-    };
-    let band = width * height.div_ceil(workers);
-    let draw = |i: usize, color: &mut [[u8; 4]], z: &mut [f32]| {
-        draw::band(
-            &tris,
-            &settings,
-            view.perspective,
-            i * band / width,
-            color,
-            z,
-        );
-    };
-    if workers == 1 {
-        draw(0, &mut frame.rgba, &mut frame.depth);
-    } else {
-        std::thread::scope(|scope| {
-            for (i, (c, z)) in frame
-                .rgba
-                .chunks_mut(band)
-                .zip(frame.depth.chunks_mut(band))
-                .enumerate()
-            {
-                scope.spawn(move || draw(i, c, z));
+#[inline]
+fn gpu_disabled_by_env() -> bool {
+    std::env::var("BAKU_GPU").as_deref() == Ok("0")
+}
+
+/// Exact IEC 61966-2-1 sRGB-to-linear conversion for an 8-bit channel value.
+#[inline]
+pub fn srgb_to_linear_u8(u: u8) -> f32 {
+    static TABLE: OnceLock<[f32; 256]> = OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        std::array::from_fn(|i| {
+            let s = i as f32 / 255.0;
+            if s <= 0.04045 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
             }
-        });
-    }
-    Ok(frame)
+        })
+    });
+    table[usize::from(u)]
 }
 
-/// Row-major contact sheet; unused cells retain the background.
+/// Deterministic CPU-only preview render of a [`Mesh`]. Never probes or
+/// initializes the GPU backend.
+pub fn render(mesh: &Mesh, camera: Camera, settings: Settings) -> Result<Frame> {
+    let (_, sw, sh) = pixels(settings.width, settings.height, settings.ssaa)?;
+    let view = View::new(camera, sw, sh)?;
+    let (chunks, grid) = clip::prepare_bmesh(mesh, &view, &settings, sw, sh)?;
+    Ok(draw::rasterize(
+        chunks,
+        grid,
+        &settings,
+        view.perspective,
+        true,
+    ))
+}
+
+/// Render a [`Mesh`] using the requested [`Device`].
+pub fn render_with_device(
+    mesh: &Mesh,
+    camera: Camera,
+    settings: Settings,
+    device: Device,
+) -> Result<Frame> {
+    if device == Device::Cpu || (device == Device::Auto && gpu_disabled_by_env()) {
+        return render(mesh, camera, settings);
+    }
+    let prepared = Arc::new(PreparedMesh::from_bmesh(mesh)?);
+    let scene = PreparedScene::from_mesh(prepared);
+    render_scene_opts(&scene, camera, settings, device, true).map(|(frame, _)| frame)
+}
+
+/// Render a [`PreparedScene`] with depth output enabled.
+pub fn render_scene(
+    scene: &PreparedScene,
+    camera: Camera,
+    settings: Settings,
+    device: Device,
+) -> Result<(Frame, Backend)> {
+    render_scene_opts(scene, camera, settings, device, true)
+}
+
+/// Render a [`PreparedScene`] using `device`. When `need_depth` is `false`,
+/// `Frame::depth` is left empty to skip depth allocation, conversion, and
+/// GPU readback.
+pub fn render_scene_opts(
+    scene: &PreparedScene,
+    camera: Camera,
+    settings: Settings,
+    device: Device,
+    need_depth: bool,
+) -> Result<(Frame, Backend)> {
+    let (_, sw, sh) = pixels(settings.width, settings.height, settings.ssaa)?;
+    let view = View::new(camera, sw, sh)?;
+    match device {
+        Device::Cpu => {
+            let (chunks, grid) = clip::prepare_scene(scene, &view, &settings, sw, sh)?;
+            let frame = draw::rasterize(chunks, grid, &settings, view.perspective, need_depth);
+            Ok((frame, Backend::Cpu))
+        }
+        Device::Gpu => {
+            let frame = gpu::render_scene(scene, &view, &settings, need_depth)?;
+            Ok((frame, Backend::Gpu))
+        }
+        Device::Auto => {
+            if !gpu_disabled_by_env()
+                && let Ok(frame) = gpu::render_scene(scene, &view, &settings, need_depth)
+            {
+                return Ok((frame, Backend::Gpu));
+            }
+            let (chunks, grid) = clip::prepare_scene(scene, &view, &settings, sw, sh)?;
+            let frame = draw::rasterize(chunks, grid, &settings, view.perspective, need_depth);
+            Ok((frame, Backend::Cpu))
+        }
+    }
+}
+
+/// Release idle GPU preview resources and cached mesh buffers.
+pub fn release_idle() {
+    gpu::release_idle();
+}
+
+/// Return `true` if a GPU preview adapter is available (and `BAKU_GPU != 0`).
+pub fn gpu_available() -> bool {
+    !gpu_disabled_by_env() && gpu::is_available()
+}
+
+/// Return GPU preview cache counters.
+pub fn gpu_stats() -> GpuCacheStats {
+    gpu::stats()
+}
+
+/// Row-major contact sheet; unused cells retain the background overhead-free.
+/// Prepares the mesh once and renders all cameras deterministically on CPU.
 pub fn contact_sheet(
     mesh: &Mesh,
     cameras: &[Camera],
@@ -249,7 +364,9 @@ pub fn contact_sheet(
         .height
         .checked_mul(cameras.len().div_ceil(columns))
         .unwrap_or_default();
-    let n = pixels(width, height)?;
+    let (n, _, _) = pixels(width, height, false)?;
+    let _ = pixels(settings.width, settings.height, settings.ssaa)?;
+    let scene = PreparedScene::from_mesh(Arc::new(PreparedMesh::from_bmesh(mesh)?));
     let mut sheet = Frame {
         width,
         height,
@@ -257,7 +374,7 @@ pub fn contact_sheet(
         depth: vec![f32::INFINITY; n],
     };
     for (i, &camera) in cameras.iter().enumerate() {
-        let cell = render(mesh, camera, settings)?;
+        let (cell, _) = render_scene_opts(&scene, camera, settings, Device::Cpu, true)?;
         for y in 0..cell.height {
             let dst = (i / columns * cell.height + y) * width + i % columns * cell.width;
             let src = y * cell.width;
@@ -353,5 +470,29 @@ mod tests {
             )
             .is_err()
         );
+    }
+    #[test]
+    fn prepared_scene_matches_raw_and_skips_depth_when_unneeded() {
+        let mesh = square();
+        let scene = PreparedScene::from_mesh(Arc::new(PreparedMesh::from_bmesh(&mesh).unwrap()));
+        assert_eq!(scene.triangle_count(), 2);
+        let camera = Camera::default();
+        let settings = Settings {
+            width: 128,
+            height: 96,
+            background: [0, 0, 0, 0],
+            ssaa: true,
+            ..Default::default()
+        };
+        let raw = render(&mesh, camera, settings).unwrap();
+        let (cached, backend) = render_scene(&scene, camera, settings, Device::Cpu).unwrap();
+        assert_eq!(backend, Backend::Cpu);
+        assert_eq!(raw, cached);
+        let (rgba_only, _) =
+            render_scene_opts(&scene, camera, settings, Device::Cpu, false).unwrap();
+        assert_eq!(rgba_only.rgba, raw.rgba);
+        assert!(rgba_only.depth.is_empty());
+        assert_eq!(srgb_to_linear_u8(0), 0.0);
+        assert!((srgb_to_linear_u8(255) - 1.0).abs() < 1e-6);
     }
 }

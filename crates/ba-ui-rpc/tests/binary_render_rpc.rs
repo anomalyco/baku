@@ -154,7 +154,7 @@ fn render_rpc_rejects_invalid_enum_tags_and_trailing_bytes() {
         height: 0,
         percentage: 0,
         samples: 0,
-        engine: 2,
+        engine: 4,
         device: 0,
         file_format: 0,
         film_transparent: false,
@@ -165,6 +165,79 @@ fn render_rpc_rejects_invalid_enum_tags_and_trailing_bytes() {
         use_cache: false,
     };
     assert!(bad_engine.request(1, None, None).is_err());
+
+    let bad_seq_engine = Call::RenderSequence {
+        session: "s".into(),
+        start: Some(1),
+        end: Some(2),
+        step: Some(1),
+        frames: vec![],
+        width: 0,
+        height: 0,
+        percentage: 0,
+        samples: 0,
+        engine: 4,
+        device: 0,
+        file_format: 0,
+        film_transparent: false,
+        camera: None,
+        scene: None,
+        passes: vec![],
+        output_dir: None,
+        use_cache: false,
+    };
+    assert!(bad_seq_engine.request(2, None, None).is_err());
+
+    for engine in [2u8, 3u8] {
+        let rf = Call::RenderFrame {
+            session: "s".into(),
+            frame: 1,
+            width: 64,
+            height: 64,
+            percentage: 100,
+            samples: 0,
+            engine,
+            device: 0,
+            file_format: 1,
+            film_transparent: true,
+            camera: None,
+            scene: None,
+            passes: vec!["beauty".into()],
+            path: None,
+            use_cache: true,
+        };
+        let wire = rf.request(10 + engine as u32, None, None).unwrap();
+        let mut cur = &wire[..];
+        let req = Request::read(&mut cur, 1024 * 1024).unwrap();
+        assert!(cur.is_empty());
+        assert_eq!(req.call, rf);
+
+        let rs = Call::RenderSequence {
+            session: "s".into(),
+            start: None,
+            end: None,
+            step: None,
+            frames: vec![1, 2],
+            width: 64,
+            height: 64,
+            percentage: 100,
+            samples: 0,
+            engine,
+            device: 1,
+            file_format: 0,
+            film_transparent: false,
+            camera: None,
+            scene: None,
+            passes: vec![],
+            output_dir: None,
+            use_cache: true,
+        };
+        let wire = rs.request(20 + engine as u32, None, None).unwrap();
+        let mut cur = &wire[..];
+        let req = Request::read(&mut cur, 1024 * 1024).unwrap();
+        assert!(cur.is_empty());
+        assert_eq!(req.call, rs);
+    }
 
     let bad_resp = Response::RenderFrame {
         path: "/tmp/a.exr".into(),

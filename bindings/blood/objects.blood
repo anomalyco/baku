@@ -170,6 +170,8 @@ pub fn Scene.rigid(s: Scene, c: Rigid, bodies: [Body]) needs { Baku } fails { Ba
     expect_ok(Baku.rigid(s.handle,cfg,bodies))?
 }
 pub fn Obj.bake_film(o: Obj, f: Film, frame: u32, kind: str, margin: u32, filter: str, path: str) needs { Baku } fails { BaError } {
+    let prev_engine = begin_film_engine(o.scene, f.engine)?
+    defer end_film_engine(o.scene, prev_engine)?
     let before = begin_settings(o.scene, f.settings)?
     defer end_settings(o.scene, before)?
     let cfg: [BaFilm; 1] = [BaFilm { width: f.width, height: f.height, samples: f.samples, columns: 0 }]
@@ -178,6 +180,8 @@ pub fn Obj.bake_film(o: Obj, f: Film, frame: u32, kind: str, margin: u32, filter
     }
 }
 pub fn Scene.render_aovs(s: Scene, f: Film, frame: u32, passes: str, path: str) needs { Baku } fails { BaError } {
+    let prev_engine = begin_film_engine(s, f.engine)?
+    defer end_film_engine(s, prev_engine)?
     let before = begin_settings(s, f.settings)?
     defer end_settings(s, before)?
     let cfg: [BaFilm; 1] = [BaFilm { width: f.width, height: f.height, samples: f.samples, columns: 0, shutter: f.shutter }]
@@ -296,6 +300,8 @@ pub struct ExrOptions {
     pub transparent_film: bool = false
 }
 pub fn Scene.render_exr(s: Scene, f: Film, frame: u32, opts: ExrOptions, path: str) needs { Baku } fails { BaError } {
+    let prev_engine = begin_film_engine(s, f.engine)?
+    defer end_film_engine(s, prev_engine)?
     let before = begin_settings(s, f.settings)?
     defer end_settings(s, before)?
     let cfg: [BaFilm; 1] = [BaFilm { width: f.width, height: f.height, samples: f.samples, columns: 0u32, shutter: f.shutter }]

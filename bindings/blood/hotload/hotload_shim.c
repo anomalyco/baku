@@ -1165,3 +1165,7 @@ BA_HIDDEN BaStatus ba_links_read(BaLinks links, float *nodes, size_t node_count,
 BA_HIDDEN BaStatus ba_links_free(BaLinks links) {
   BA_REQ_API(); return BA_TLS_HOST->links_free(links);
 }
+BA_HIDDEN BaStatus ba_scene_set_film_engine(BaScene scene, const char *engine_name,
+                                            uint32_t *out_prev) {
+  BA_REQ_API(); return BA_TLS_HOST->scene_set_film_engine(scene, engine_name, out_prev);
+}

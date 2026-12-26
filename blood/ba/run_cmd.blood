@@ -23,6 +23,7 @@ pub struct RunOpts {
     pub script_args: Vec<ScriptArg>,
     pub render: Option<str>,
     pub preview: bool,
+    pub preset: Option<str>,
     pub views: Option<str>,
     pub rulers: bool,
     pub at_frame: Option<u32>,
@@ -32,6 +33,7 @@ pub struct RunOpts {
     pub size: Option<(u32, u32)>,
     pub spp: Option<u32>,
     pub device: str,
+    pub device_explicit: bool,
     pub denoise: bool,
     pub out_glb: Option<str>,
     pub save_blend: Option<str>,
@@ -74,6 +76,21 @@ fn to_ascii_upper(s: str) -> str {
         let ch = s.byte(i)
         if ch >= 97 && ch <= 122 {
             b.push_byte(ch - 32)
+        } else {
+            b.push_byte(ch)
+        }
+        i = i + 1
+    }
+    try { b.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+fn to_ascii_lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let ch = s.byte(i)
+        if ch >= 65 && ch <= 90 {
+            b.push_byte(ch + 32)
         } else {
             b.push_byte(ch)
         }
@@ -217,6 +234,14 @@ fn validate_device(raw: str) -> str fails { ArgParseError } {
     fail ArgParseError { message: "error[BA404]: --device expects CPU, GPU, AUTO, OPTIX, or METAL" }
 }
 
+pub fn validate_preset(raw: str) -> str fails { ArgParseError } {
+    let p = to_ascii_lower(raw.trim())
+    if p == "workbench" || p == "wireframe" {
+        return p
+    }
+    fail ArgParseError { message: "error[BA404]: --preset expects workbench or wireframe" }
+}
+
 pub fn parse_run_opts(args: Vec<str>) -> RunOpts fails { ArgParseError } {
     let opts = RunOpts {
         help: false,
@@ -227,6 +252,7 @@ pub fn parse_run_opts(args: Vec<str>) -> RunOpts fails { ArgParseError } {
         script_args: Vec.new<ScriptArg>(),
         render: Option.None,
         preview: false,
+        preset: Option.None,
         views: Option.None,
         rulers: false,
         at_frame: Option.None,
@@ -236,6 +262,7 @@ pub fn parse_run_opts(args: Vec<str>) -> RunOpts fails { ArgParseError } {
         size: Option.None,
         spp: Option.None,
         device: "CPU",
+        device_explicit: false,
         denoise: true,
         out_glb: Option.None,
         save_blend: Option.None,
@@ -294,6 +321,12 @@ pub fn parse_run_opts(args: Vec<str>) -> RunOpts fails { ArgParseError } {
             opts.render = Option.Some(move v)
         } else if a == "--preview" {
             opts.preview = true
+        } else if a == "--preset" {
+            let v = next_arg(args, mut i, "--preset")?
+            opts.preset = Option.Some(validate_preset(v)?)
+        } else if a.starts_with("--preset=") {
+            let v = a[9..a.len()].clone()
+            opts.preset = Option.Some(validate_preset(v)?)
         } else if a == "--views" {
             let v = next_arg(args, mut i, "--views")?
             opts.views = Option.Some(move v)
@@ -306,6 +339,7 @@ pub fn parse_run_opts(args: Vec<str>) -> RunOpts fails { ArgParseError } {
         } else if a == "--device" {
             let v = next_arg(args, mut i, "--device")?
             opts.device = validate_device(v)?
+            opts.device_explicit = true
         } else if a == "--denoise" {
             if i + 1 < args.len() && (args[i + 1] == "true" || args[i + 1] == "false") {
                 i = i + 1
@@ -688,8 +722,29 @@ pub fn exec_run(g: Globals, args: Vec<str>) -> i32
     ba_bridge.push_kv(mut req, "denoise", bool_flag(opts.denoise))
     ba_bridge.push_kv(mut req, "include_qa", bool_flag(opts.qa))
     ba_bridge.push_kv(mut req, "preview", bool_flag(opts.preview))
-    ba_bridge.push_kv(mut req, "device", opts.device)
-    ba_bridge.push_kv(mut req, "needs_gpu", bool_flag(source_needs_gpu(opts.device, source)))
+    let has_fast_preset = match opts.preset {
+        .Some(p) => p == "workbench" || p == "wireframe",
+        .None => false,
+    }
+    let effective_device = if has_fast_preset && !opts.device_explicit {
+        "AUTO"
+    } else {
+        opts.device.clone()
+    }
+    let baku_gpu_off = match std.sys.Env.var("BAKU_GPU") {
+        .Some(v) => v == "0",
+        .None => false,
+    }
+    let gpu_slot_device = if has_fast_preset && !opts.device_explicit && baku_gpu_off {
+        "CPU"
+    } else {
+        effective_device.clone()
+    }
+    if opts.preset is .Some(p) {
+        ba_bridge.push_kv(mut req, "preset", p)
+    }
+    ba_bridge.push_kv(mut req, "device", effective_device)
+    ba_bridge.push_kv(mut req, "needs_gpu", bool_flag(source_needs_gpu(gpu_slot_device, source)))
 
     for inp in opts.inputs {
         ba_bridge.push_kv(mut req, "input", abs_path(cwd, inp))

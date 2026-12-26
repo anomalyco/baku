@@ -483,6 +483,8 @@ enum WarmAov {
     Beauty,
     Alpha,
     Transmittance,
+    Depth,
+    Z,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -528,11 +530,57 @@ fn clamp_unit(v: f32) -> f32 {
     }
 }
 
+fn parse_preview_passes(pass: &str, diagnostic: Option<&str>) -> Result<(WarmPassPlan, bool)> {
+    if diagnostic.is_some() {
+        return Ok((WarmPassPlan::Diagnostic, false));
+    }
+    let mut out = Vec::new();
+    let mut need_depth = false;
+    for token in pass.split(',') {
+        let aov = match token {
+            "beauty" => WarmAov::Beauty,
+            "alpha" => WarmAov::Alpha,
+            "transmittance" => WarmAov::Transmittance,
+            "depth" => {
+                need_depth = true;
+                WarmAov::Depth
+            }
+            "z" | "Z" => {
+                need_depth = true;
+                WarmAov::Z
+            }
+            _ => {
+                return Err(invalid(&format!(
+                    "AOV pass {token:?} is not supported by preview engine (supported: beauty, alpha, transmittance, depth)"
+                )));
+            }
+        };
+        if !out.contains(&aov) {
+            out.push(aov);
+        }
+    }
+    if out.is_empty() {
+        return Err(invalid("expected at least one AOV pass"));
+    }
+    Ok((WarmPassPlan::Named(out), need_depth))
+}
+
 fn write_warm_exr(
     path: &Path,
     width: u32,
     height: u32,
     linear: &[[f32; 4]],
+    plan: &WarmPassPlan,
+) -> Result {
+    write_warm_exr_with_depth(path, width, height, linear, None, plan)
+}
+
+fn write_warm_exr_with_depth(
+    path: &Path,
+    width: u32,
+    height: u32,
+    linear: &[[f32; 4]],
+    depth: Option<&[f32]>,
     plan: &WarmPassPlan,
 ) -> Result {
     use exr::prelude::{
@@ -610,6 +658,21 @@ fn write_warm_exr(
                             linear.iter().map(|p| 1.0 - clamp_unit(p[3])).collect();
                         push_f32(&mut channels, "transmittance", t);
                     }
+                    WarmAov::Depth | WarmAov::Z => {
+                        let d = depth.ok_or_else(|| {
+                            engine("depth AOV requested without a depth framebuffer")
+                        })?;
+                        if d.len() != expected {
+                            return Err(engine(format!(
+                                "depth framebuffer length {} does not match {}x{}",
+                                d.len(),
+                                width,
+                                height
+                            )));
+                        }
+                        let name = if aov == WarmAov::Z { "Z" } else { "depth" };
+                        push_f32(&mut channels, name, d.to_vec());
+                    }
                 }
             }
         }
@@ -649,6 +712,66 @@ fn job(
         None
     };
     let png = path.ends_with(".png");
+    if let Some(preset) = crate::active_preview_preset() {
+        if bake.is_some() {
+            return Err(invalid("baking requires Film.engine = \"CYCLES\""));
+        }
+        if (!png && !path.ends_with(".exr"))
+            || cfg.columns != 0
+            || (png && diagnostic.is_none())
+        {
+            return Err(invalid("expected single frame; named AOVs require EXR"));
+        }
+        let dev = crate::parse_preview_device(&device)?;
+        let (plan, need_depth) = parse_preview_passes(&pass, diagnostic)?;
+        let out = if engine::is_engine_scene(scene) {
+            let _ = cfg.interval()?;
+            engine::with_engine(scene, |ctx| {
+                ctx.render_preview_at_frame(
+                    Some(frame),
+                    preset,
+                    cfg.width,
+                    cfg.height,
+                    dev,
+                    transparent_film,
+                    need_depth,
+                )
+            })?
+        } else {
+            let shutter = cfg.interval()?.unwrap_or([0.; 2]);
+            let snap = with(&SCENES, scene, |d| {
+                d.export_snapshot_configured(
+                    frame,
+                    [cfg.width, cfg.height, cfg.samples],
+                    Some(shutter),
+                    |_| Ok(()),
+                )
+            })?;
+            crate::render_preview_snapshot(
+                &snap,
+                preset,
+                cfg.width,
+                cfg.height,
+                dev,
+                transparent_film,
+                need_depth,
+            )?
+        };
+        let out_path = Path::new(&path);
+        if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent).map_err(io)?;
+        }
+        if png {
+            crate::preview_output_to_rgba(out)?
+                .save_with_format(out_path, image::ImageFormat::Png)
+                .map_err(engine)?;
+        } else {
+            let linear = crate::preview_rgba_to_linear(&out.rgba);
+            let depth = need_depth.then_some(out.depth.as_slice());
+            write_warm_exr_with_depth(out_path, out.width, out.height, &linear, depth, &plan)?;
+        }
+        return Ok(());
+    }
     if !png && !path.ends_with(".exr")
         || cfg.columns != 0
         || !matches!(device.as_str(), "CPU" | "OPTIX" | "METAL" | "CUDA" | "HIP" | "ONEAPI")
@@ -929,10 +1052,15 @@ pub unsafe extern "C" fn ba_scene_bake(
         ) {
             return Err(invalid("bake type"));
         }
+        let dev = if crate::active_preview_preset().is_some() {
+            crate::raw_cstr(device)?
+        } else {
+            worker::normalize_device(&text(device)?)?
+        };
         job(
             scene,
             pointer(film.cast_mut())?.read(),
-            worker::normalize_device(&text(device)?)?,
+            dev,
             frame,
             path_text(path)?,
             kind,
@@ -998,10 +1126,15 @@ pub unsafe extern "C" fn ba_scene_render_exr(
                 }
             }
         }
+        let dev = if crate::active_preview_preset().is_some() {
+            crate::raw_cstr(device)?
+        } else {
+            worker::normalize_device(&text(device)?)?
+        };
         job(
             scene,
             pointer(film.cast_mut())?.read(),
-            worker::normalize_device(&text(device)?)?,
+            dev,
             frame,
             path_text(path)?,
             pass,

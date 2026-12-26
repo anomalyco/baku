@@ -44,7 +44,7 @@ pub use light_linking::LightLink;
 pub use pose::{EvaluatedBone, EvaluatedPose};
 mod properties;
 pub mod render;
-pub use render::{RenderCancel, preview_mesh};
+pub use render::{RenderCancel, RenderOutput, preview_mesh, render_preview_raster_with_options};
 mod reset;
 mod rna;
 pub use rna::{RnaRef, RnaValue};
@@ -1122,6 +1122,7 @@ pub struct NativeEngine {
     store: SceneStore,
     epochs: epochs::Epochs,
     renderer: Option<LiveRenderer>,
+    preview_cache: Arc<Mutex<render::PreviewMeshCache>>,
     cancel: RenderCancel,
     gpu: bool,
     defer_eval: bool,
@@ -1238,6 +1239,7 @@ impl NativeEngine {
             doc,
             store: SceneStore::new(graph),
             renderer: None,
+            preview_cache: Arc::default(),
             cancel: RenderCancel::default(),
             epochs: epochs::Epochs::default(),
             gpu: false,
@@ -1598,6 +1600,7 @@ impl NativeEngine {
             doc: self.doc.clone(),
             store: SceneStore::new((*self.snapshot()).clone()),
             renderer: None,
+            preview_cache: Arc::default(),
             cancel: RenderCancel::default(),
             epochs: epochs::Epochs::default(),
             gpu: self.gpu,

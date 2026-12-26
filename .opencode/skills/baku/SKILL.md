@@ -44,6 +44,7 @@ pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
 ```
 
 ```sh
+ba run ./shot/ --preset workbench --render out.png -- beat=1
 ba run ./shot/ --preview --render check.png --device GPU -- beat=1
 ba run ./shot/ --session s01 --views four_angles --rulers --render sheet.png --spp 16 --device GPU -- beat=2
 ba run ./shot/ --render final.png --spp 32 --size 960x960 --out model.glb --device GPU
@@ -54,6 +55,7 @@ ba edit sheet --project reel --images "frames/*.png" --cols 3 --rows 3 --labels 
 ## Key conventions
 
 - **4-step loop:** Build/edit in Blood -> render fast preview or `--views` contact sheet -> inspect image + `qa` -> refine in-place on `--session NAME`.
+- **Fast preview (`workbench` / `wireframe`):** Run `ba run scene.blood --preset workbench --render out.png` (or `--preset wireframe`, composable with `--preview` and `--frames N --out-dir DIR`); uses GPU `wgpu` automatically with parallel CPU fallback (`--device CPU` forces CPU). In Blood, set `baku.Film { engine: "WORKBENCH", device: "AUTO", ... }` or `"WIREFRAME"` (default `"CYCLES"`; or `device: "GPU"`) on `s.render`, `s.render_exr` (scene-linear `beauty.{R,G,B,A}`), `s.contact_sheet`, `s.render_sequence`, and `s.views` — flip one word to `"CYCLES"` for final production. `BKU1` `0x10 RenderFrame` / `0x1a RenderSequence` accept engine tags `2 = BLENDER_WORKBENCH`, `3 = WIREFRAME` (PNG & scene-linear `OPEN_EXR` `beauty.{R,G,B,A}`, isolated `ba-frames` cache keys).
 - **Multi-file modules:** Pass `ba run shot/main.blood` or `ba run ./shot/`; sibling `.blood` modules are compiled and cache-hashed automatically (no wrapper build scripts).
 - **Typed CLI args (zero recompile):** Pass `-- beat=2 spp=96 out=b2`, `-- --beat 2`, or `--arg k=v`. Read with `baku.arg`, `arg_str`, `arg_u32`, `arg_i32`, `arg_f32`, `arg_bool`.
 - **Chaining & return type:** Builders return handles; bind unused results with `let _ = ...` and end `run` with `s.lint()?`.

@@ -758,6 +758,73 @@ pub(crate) fn render_frames_to_png(
     )
 }
 
+pub(crate) fn engine_film_transparent(engine: &NativeEngine) -> bool {
+    let Ok(scene) = engine.active_scene() else {
+        return false;
+    };
+    engine
+        .get_json(scene, "render.film_transparent")
+        .ok()
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_preview_engine_frames_to_png(
+    ctx: &mut EngineCtx<'_>,
+    frames: &[u32],
+    preset: ba_core::preview_raster::Preset,
+    width: u32,
+    height: u32,
+    columns: u32,
+    device: &str,
+    out_png: &str,
+) -> Result {
+    if frames.is_empty() || (columns == 0 && frames.len() != 1) {
+        return Err(invalid("invalid device or frame list"));
+    }
+    let dev = crate::parse_preview_device(device)?;
+    let glare = ctx
+        .map
+        .glare
+        .or_else(|| ctx.overlay.doc.as_ref().and_then(|doc| doc.film.glare));
+    let path = Path::new(out_png);
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(io_err)?;
+    }
+    let dir = if columns > 0 {
+        Some(crate::worker::scratch()?)
+    } else {
+        None
+    };
+    let mut tiles = Vec::new();
+    for (i, &frame) in frames.iter().enumerate() {
+        let out =
+            ctx.render_preview_at_frame(Some(frame), preset, width, height, dev, false, false)?;
+        let mut img = crate::preview_output_to_rgba(out)?;
+        if let Some(cfg) = glare {
+            apply_glare_rgba8(&mut img, cfg);
+        }
+        if columns == 0 {
+            img.save_with_format(path, image::ImageFormat::Png)
+                .map_err(engine_err)?;
+            return Ok(());
+        }
+        let mut label = format!("F{frame:03}");
+        if let Some(name) = marker_label(ctx, frame) {
+            label.push_str("  ");
+            label.push_str(&name);
+        }
+        let dir = dir.as_ref().expect("scratch directory for contact sheet");
+        let tile = dir.path().join(format!("{i}.png"));
+        img.save_with_format(&tile, image::ImageFormat::Png)
+            .map_err(engine_err)?;
+        tiles.push(ba_imaging::ContactSheetTile::with_label(tile, label));
+    }
+    ba_imaging::compose_contact_sheet(&tiles, columns as usize, 4, 0, path).map_err(engine_err)?;
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_frames_to_png_ex(
     snapshots: Vec<(Arc<Snapshot>, String)>,
@@ -770,10 +837,36 @@ pub(crate) fn render_frames_to_png_ex(
     denoise: bool,
     out_png: &str,
 ) -> Result {
+    render_frames_to_png_opts(
+        snapshots, glare, width, height, samples, columns, device, denoise, false, out_png,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_frames_to_png_opts(
+    snapshots: Vec<(Arc<Snapshot>, String)>,
+    glare: Option<BaGlareConfig>,
+    width: u32,
+    height: u32,
+    samples: u32,
+    columns: u32,
+    device: &str,
+    denoise: bool,
+    transparent: bool,
+    out_png: &str,
+) -> Result {
     if snapshots.is_empty() || (columns == 0 && snapshots.len() != 1) {
         return Err(invalid("invalid device or frame list"));
     }
-    let device = crate::worker::normalize_device(device)?;
+    let preview = match crate::active_preview_preset() {
+        Some(preset) => Some((preset, crate::parse_preview_device(device)?)),
+        None => None,
+    };
+    let cycles_device = if preview.is_none() {
+        Some(crate::worker::normalize_device(device)?)
+    } else {
+        None
+    };
     let path = Path::new(out_png);
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).map_err(io_err)?;
@@ -785,14 +878,27 @@ pub(crate) fn render_frames_to_png_ex(
     };
     let mut tiles = Vec::new();
     for (i, (snapshot, label)) in snapshots.into_iter().enumerate() {
-        let mut img = crate::worker::render_snapshot_opts(
-            snapshot.as_ref().clone(),
-            width,
-            height,
-            samples,
-            &device,
-            denoise,
-        )?;
+        let mut img = if let Some((preset, dev)) = preview {
+            let out = crate::render_preview_snapshot(
+                &snapshot,
+                preset,
+                width,
+                height,
+                dev,
+                transparent,
+                false,
+            )?;
+            crate::preview_output_to_rgba(out)?
+        } else {
+            crate::worker::render_snapshot_opts(
+                snapshot.as_ref().clone(),
+                width,
+                height,
+                samples,
+                cycles_device.as_deref().expect("cycles device"),
+                denoise,
+            )?
+        };
         if let Some(cfg) = glare {
             apply_glare_rgba8(&mut img, cfg);
         }
@@ -945,6 +1051,17 @@ pub(crate) fn render_still_direct(
 ) -> std::result::Result<f64, String> {
     let started = std::time::Instant::now();
     let out = out_png.to_string_lossy().into_owned();
+    if let Some(preset) = crate::active_preview_preset() {
+        let (rendered, _) = super::with_engine_scene_overlay(engine, overlay, |scene| {
+            super::with_engine(scene, |ctx| {
+                render_preview_engine_frames_to_png(
+                    ctx, &[frame], preset, width, height, 0, device, &out,
+                )
+            })
+        });
+        rendered.map_err(|(_, msg)| msg)?;
+        return Ok(started.elapsed().as_secs_f64() * 1000.0);
+    }
     let (prepared, _) = super::with_engine_scene_overlay(engine, overlay, |scene| {
         super::with_engine(scene, |ctx| prepare_render_frames(ctx, &[frame]))
     });
@@ -965,7 +1082,18 @@ fn render_ruler_views(
     device: &str,
     out_png: &Path,
 ) -> std::result::Result<(), String> {
-    let device = crate::worker::normalize_device(device).map_err(|(_, m)| m)?;
+    let preview = match crate::active_preview_preset() {
+        Some(preset) => Some((
+            preset,
+            crate::parse_preview_device(device).map_err(|(_, m)| m)?,
+        )),
+        None => None,
+    };
+    let cycles_device = if preview.is_none() {
+        Some(crate::worker::normalize_device(device).map_err(|(_, m)| m)?)
+    } else {
+        None
+    };
     if prepared.frames.is_empty() || columns == 0 {
         return Err("invalid device or view list".into());
     }
@@ -977,14 +1105,22 @@ fn render_ruler_views(
     for (i, ((snapshot, label), grid)) in
         prepared.frames.into_iter().zip(prepared.grids).enumerate()
     {
-        let img = crate::worker::render_snapshot(
-            snapshot.as_ref().clone(),
-            width,
-            height,
-            samples,
-            &device,
-        )
-        .map_err(|(_, m)| m)?;
+        let img = if let Some((preset, dev)) = preview {
+            let out = crate::render_preview_snapshot(
+                &snapshot, preset, width, height, dev, false, false,
+            )
+            .map_err(|(_, m)| m)?;
+            crate::preview_output_to_rgba(out).map_err(|(_, m)| m)?
+        } else {
+            crate::worker::render_snapshot(
+                snapshot.as_ref().clone(),
+                width,
+                height,
+                samples,
+                cycles_device.as_deref().expect("cycles device"),
+            )
+            .map_err(|(_, m)| m)?
+        };
         let mut rgb = image::DynamicImage::ImageRgba8(img).into_rgb8();
         if let Some(spec) = grid {
             draw_grid(&mut rgb, spec.center, spec.back, spec.span);
@@ -1039,8 +1175,9 @@ pub(crate) fn render_views_direct(
     if rulers {
         return render_ruler_views(prepared, width, height, samples, columns, device, out_png);
     }
+    let transparent = engine_film_transparent(engine);
     let out = out_png.to_string_lossy().into_owned();
-    render_frames_to_png(
+    render_frames_to_png_opts(
         prepared.frames,
         None,
         width,
@@ -1048,6 +1185,8 @@ pub(crate) fn render_views_direct(
         samples,
         columns,
         device,
+        false,
+        transparent,
         &out,
     )
     .map_err(|(_, msg)| msg)

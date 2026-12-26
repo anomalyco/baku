@@ -449,6 +449,7 @@ fn handle_reset(ctx: &mut NativeCommandContext<'_>, params: &Value) -> Result<Va
     crate::render_executor::reset();
     ba_bake_gpu::release_idle();
     ba_eval_gpu::release_idle();
+    ba_core::preview_raster::release_idle();
     ctx.state.metal_tile_cap = None;
     ctx.state.digest_cache = Default::default();
     ctx.state.replica_sync = None;

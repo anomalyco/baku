@@ -20,6 +20,7 @@ const MANIFEST: &str = r##"Baku guide sections (run: ba guide <section>)
 const BLOOD: &str = r##"blood — Baku Blood 0.0.23 direct-engine SDK (`ba run *.blood` & `ba program.run`)
 
 WORKFLOW (cached compile, atomic rollback on error, multi-file modules & zero-recompile CLI args):
+  ba run scene.blood --preset workbench --render out.png   # or --preset wireframe (auto wgpu, CPU fallback)
   ba run scene.blood --render hero.png --spp 32 --device GPU
   ba run ./shot_dir/ -- beat=2 spp=96 out=b2   # sibling .blood modules + typed CLI args
   ba run scene.blood --session s01 --views four_angles --rulers --render sheet.png --device GPU
@@ -108,6 +109,11 @@ SNOW (baku.Snow — native GPU MPM snow):
 FILM, BEATS, SEQUENCE & RENDER_VIDEO (baku.Film):
   let film = baku.Film { width: 960, height: 540, samples: 32, device: "GPU", shutter: 0.0, denoise: true }
   s.render(film, "hero.png", 0)?
+  // Fast preview: engine: "WORKBENCH" | "WIREFRAME" (default "CYCLES") on s.render, s.render_exr
+  // (scene-linear beauty.{R,G,B,A}), s.contact_sheet, s.render_sequence, s.views; pass device: "AUTO"
+  // (or "GPU") for auto GPU wgpu with parallel CPU fallback, flip to "CYCLES" for final production.
+  // BKU1 0x10 RenderFrame / 0x1a RenderSequence: engine 2 = BLENDER_WORKBENCH, 3 = WIREFRAME
+  // (PNG & scene-linear OPEN_EXR beauty.{R,G,B,A}, isolated ba-frames cache keys).
   Film.settings: baku.RenderSettings { glossy_bounces: 48, max_bounces: 64, ... } // this render only
   s.render_settings(baku.RenderSettings { ... })?   // part of the scene: --render and exports too
   s.contact_sheet(film, "sheet.png", baku.ContactSheet { frames: [0, 6, 12], columns: 3 })?
@@ -553,6 +559,10 @@ GPU PHYSICS (native in ba run / program.run):
 RENDERING & OUTPUT
   let film = baku.Film { width: 960, height: 540, samples: 32, device: "GPU", shutter: 0.0, denoise: true }
   s.render(film, "hero.png", frame)?
+  // Fast preview: baku.Film { engine: "WORKBENCH", device: "AUTO", ... } or "WIREFRAME" (default
+  // "CYCLES"; or device: "GPU") on s.render, s.render_exr (scene-linear beauty.{R,G,B,A}),
+  // s.contact_sheet, s.render_sequence, s.views — flip to "CYCLES" for final. BKU1 0x10 RenderFrame /
+  // 0x1a RenderSequence: engine 2 = BLENDER_WORKBENCH, 3 = WIREFRAME (PNG & OPEN_EXR, isolated ba-frames keys).
   s.render_settings(baku.RenderSettings { glossy_bounces: 48, max_bounces: 64 })?  // bounces, clamps,
       // adaptive threshold, denoise prefilter; part of the scene. Film.settings: one render only
   s.contact_sheet(film, "sheet.png", baku.ContactSheet { frames: [0, 6, 12], columns: 3 })?
@@ -668,7 +678,8 @@ Usage: ba run <program.blood | dir/ | -> [options] [-- key=val ...]
     --arg KEY=VAL            Pass a runtime argument to the script (repeatable; or after `--`)
     --in FILE                Import .blend/.glb/.gltf asset inside the transaction (repeatable)
     --root DIR               Working directory for relative asset/output paths (default: .)
-    --preview                Fast 400x400 @ 8 spp render (requires --render)
+    --preview                Fast 400x400 @ 8 spp render (requires --render; composes with --preset)
+    --preset NAME            Fast preview: workbench | wireframe (auto GPU wgpu, parallel CPU fallback; --device CPU forces CPU)
     --render FILE.png        Render still (or contact sheet when combined with --views)
     --views PRESET           four_angles | six_angles | orbit | ortho3 | turntable
     --rulers                 Overlay orthographic meter rulers on --views contact sheets
@@ -676,7 +687,7 @@ Usage: ba run <program.blood | dir/ | -> [options] [-- key=val ...]
     --target NAME            Restrict --views framing to named object (repeatable)
     --size WxH               Render resolution (default 960x960)
     --spp N                  Samples per pixel (default 32)
-    --device GPU|CPU         Cycles device (AUTO, CPU, GPU, OPTIX, METAL; default CPU)
+    --device GPU|CPU         Render device (AUTO, CPU, GPU, OPTIX, METAL; default CPU, or AUTO with --preset)
     --denoise / --no-denoise Enable/disable OpenImageDenoise (default: ON for post-render)
     --out FILE.glb           Export binary glTF
     --save FILE.blend        Save .blend snapshot
@@ -684,6 +695,9 @@ Usage: ba run <program.blood | dir/ | -> [options] [-- key=val ...]
     --no-qa                  Omit inline QA from output
 
 Examples:
+  ba run scene.blood --preset workbench --render out.png
+  ba run scene.blood --preset wireframe --preview --render wire.png
+  ba run scene.blood --preset workbench --frames 12 --out-dir frames --device CPU
   ba run scene.blood --preview --render check.png --device GPU
   ba run ./shot/ -- beat=2 spp=96 frames=32,33 out=b2
   ba run scene.blood --session s01 --views four_angles --rulers --render sheet.png --spp 16 --device GPU

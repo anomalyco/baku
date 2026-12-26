@@ -37,14 +37,18 @@ pub const OP_RENDER_SEQUENCE_REPLY: u8 = 0x9a
 
 @derive(Copy, std.Eq)
 pub enum RenderEngine {
-    Cycles // 0
-    Eevee  // 1
+    Cycles    // 0
+    Eevee     // 1
+    Workbench // 2
+    Wireframe // 3
 }
 
 pub fn RenderEngine.to_tag(e: RenderEngine) -> u8 {
     match e {
         .Cycles => 0
         .Eevee => 1
+        .Workbench => 2
+        .Wireframe => 3
     }
 }
 
@@ -52,6 +56,8 @@ pub fn RenderEngine.from_tag(tag: u8) -> Option<RenderEngine> {
     match tag {
         0 => .Some(.Cycles)
         1 => .Some(.Eevee)
+        2 => .Some(.Workbench)
+        3 => .Some(.Wireframe)
         _ => .None
     }
 }
@@ -60,6 +66,8 @@ pub fn RenderEngine.as_str(e: RenderEngine) -> str {
     match e {
         .Cycles => "CYCLES"
         .Eevee => "BLENDER_EEVEE"
+        .Workbench => "BLENDER_WORKBENCH"
+        .Wireframe => "WIREFRAME"
     }
 }
 

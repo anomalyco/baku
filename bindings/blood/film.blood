@@ -1013,12 +1013,35 @@ priv fn end_settings(s: Scene, before: Option<BaRenderSettings>) needs { Baku } 
         .None => {}
     }
 }
-/// `settings` applies to this render only.
+// The previous scoped film engine tag (0=CYCLES, 1=WORKBENCH, 2=WIREFRAME), or none if unchanged.
+priv fn begin_film_engine(s: Scene, engine: str) -> Option<u32> needs { Baku } fails { BaError } {
+    if engine == "CYCLES" || engine == "" { return Option.None }
+    let prev = 0u32
+    provide { std.mem.Arena } {
+        expect_ok(Baku.set_film_engine(s.handle, cstr(engine)?, mut prev))?
+    }
+    Option.Some { value: prev }
+}
+priv fn end_film_engine(s: Scene, prev: Option<u32>) needs { Baku } fails { BaError } {
+    match prev {
+        .Some { value } => {
+            let name = if value == 1u32 { "WORKBENCH" } else if value == 2u32 { "WIREFRAME" } else { "CYCLES" }
+            let ignored = 0u32
+            provide { std.mem.Arena } {
+                expect_ok(Baku.set_film_engine(s.handle, cstr(name)?, mut ignored))?
+            }
+        }
+        .None => {}
+    }
+}
+/// `settings` and `engine` apply to this render only.
+/// `engine` is `"CYCLES"` (default), `"WORKBENCH"`, or `"WIREFRAME"`.
 pub struct Film {
     pub width: u32 = 960
     pub height: u32 = 540
     pub samples: u32 = 32
     pub device: str = "CPU"
+    pub engine: str = "CYCLES"
     pub shutter: f32 = 0.0
     pub denoise: bool = false
     pub settings: RenderSettings = RenderSettings {}
@@ -1026,6 +1049,8 @@ pub struct Film {
 pub struct ContactSheet { pub frames: Vec<u32>, pub columns: u32 = 3 }
 
 priv fn capture(s: Scene, f: Film, path: str, frames: [u32], columns: u32) needs { Baku } fails { BaError } {
+    let prev_engine = begin_film_engine(s, f.engine)?
+    defer end_film_engine(s, prev_engine)?
     let before = begin_settings(s, f.settings)?
     defer end_settings(s, before)?
     let cfg: [BaFilm; 1] = [BaFilm { width: f.width, height: f.height, samples: f.samples, columns, shutter: f.shutter }]
@@ -1197,6 +1222,8 @@ priv fn pack_audio_tracks(tracks: [AudioTrack]) -> Vec<BaAudioTrack> needs { std
 /// Render an arbitrary frame range (or sparse frame list) into `out_dir` using
 /// one persistent warm Cycles worker (zero worker respawn between frames).
 pub fn Scene.render_sequence(s: Scene, f: Film, out_dir: str, opts: SequenceOptions) needs { Baku } fails { BaError } {
+    let prev_engine = begin_film_engine(s, f.engine)?
+    defer end_film_engine(s, prev_engine)?
     let before = begin_settings(s, f.settings)?
     defer end_settings(s, before)?
     let cfg: [BaFilm; 1] = [BaFilm { width: f.width, height: f.height, samples: f.samples, columns: 0u32, shutter: f.shutter }]
@@ -1273,6 +1300,8 @@ pub fn encode_sequence(
 
 /// Render a warm Cycles sequence AND encode the MP4/ProRes movie via `ba-edit` in one call.
 pub fn Scene.render_video(s: Scene, f: Film, out_path: str, opts: RenderVideoOptions) needs { Baku } fails { BaError } {
+    let prev_engine = begin_film_engine(s, f.engine)?
+    defer end_film_engine(s, prev_engine)?
     let before = begin_settings(s, f.settings)?
     defer end_settings(s, before)?
     let cfg: [BaFilm; 1] = [BaFilm { width: f.width, height: f.height, samples: f.samples, columns: 0u32, shutter: f.shutter }]
@@ -1311,6 +1340,8 @@ pub fn Scene.render_video(s: Scene, f: Film, out_path: str, opts: RenderVideoOpt
 /// Render named beat stills into `<out_dir>/beats/<NN>_<label>.png` using the warm worker
 /// AND generate a labeled `<out_dir>/contact_sheet.png` (`grid` or `hero_top`) in one call.
 pub fn Scene.beats(s: Scene, f: Film, out_dir: str, marks: [BeatMark], opts: BeatsOptions) needs { Baku } fails { BaError } {
+    let prev_engine = begin_film_engine(s, f.engine)?
+    defer end_film_engine(s, prev_engine)?
     let before = begin_settings(s, f.settings)?
     defer end_settings(s, before)?
     let cfg: [BaFilm; 1] = [BaFilm { width: f.width, height: f.height, samples: f.samples, columns: 0u32, shutter: f.shutter }]

@@ -263,7 +263,7 @@ fn admit_render(eng: &NativeEngine, engine: Option<&str>) -> Result<(), CommandE
     let daemon_gpu_free = !eng.gpu_enabled()
         && !crate::render_executor::enabled()
         && super::gpu::has_daemon_session();
-    if effective == "BLENDER_WORKBENCH" && !daemon_gpu_free {
+    if effective == "BLENDER_WORKBENCH" && (!daemon_gpu_free || ALLOW_CPU_PREVIEW.get()) {
         if !super::gpu::cpu_renders_queue() {
             super::gpu::skip_slot();
         }
@@ -1009,6 +1009,9 @@ fn film_transparent(eng: &NativeEngine) -> bool {
 
 thread_local! {
     static WIREFRAME_MODE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static ALLOW_CPU_PREVIEW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static PREVIEW_BEAUTY_EXR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static PREVIEW_DEVICE: std::cell::Cell<Option<preview_raster::Device>> = const { std::cell::Cell::new(None) };
     static DENOISE_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static CAMERA_OVERRIDE_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static LAST_DISPLAY_RGBA: RefCell<Option<(Vec<u8>, u32, u32)>> = const { RefCell::new(None) };
@@ -1023,6 +1026,42 @@ impl WireframeGuard {
 impl Drop for WireframeGuard {
     fn drop(&mut self) {
         WIREFRAME_MODE.set(self.0);
+    }
+}
+
+struct AllowCpuPreviewGuard(bool);
+impl AllowCpuPreviewGuard {
+    fn apply(enabled: bool) -> Self {
+        Self(ALLOW_CPU_PREVIEW.replace(enabled))
+    }
+}
+impl Drop for AllowCpuPreviewGuard {
+    fn drop(&mut self) {
+        ALLOW_CPU_PREVIEW.set(self.0);
+    }
+}
+
+struct PreviewBeautyExrGuard(bool);
+impl PreviewBeautyExrGuard {
+    fn apply(enabled: bool) -> Self {
+        Self(PREVIEW_BEAUTY_EXR.replace(enabled))
+    }
+}
+impl Drop for PreviewBeautyExrGuard {
+    fn drop(&mut self) {
+        PREVIEW_BEAUTY_EXR.set(self.0);
+    }
+}
+
+struct PreviewDeviceGuard(Option<preview_raster::Device>);
+impl PreviewDeviceGuard {
+    fn apply(device: Option<preview_raster::Device>) -> Self {
+        Self(PREVIEW_DEVICE.replace(device))
+    }
+}
+impl Drop for PreviewDeviceGuard {
+    fn drop(&mut self) {
+        PREVIEW_DEVICE.set(self.0);
     }
 }
 
@@ -1145,6 +1184,7 @@ struct DeviceOverride {
     previous_reason: Option<String>,
     previous_gpu: Option<bool>,
     scene_checkpoint: Option<Checkpoint>,
+    _preview_device: Option<PreviewDeviceGuard>,
     active: bool,
 }
 impl DeviceOverride {
@@ -1171,6 +1211,39 @@ impl DeviceOverride {
             .map(str::to_string)
             .or_else(|| rna_str(ctx.engine, "scene.render.engine"))
             .unwrap_or_default();
+        if effective == "BLENDER_WORKBENCH" {
+            let preview_dev = match requested.as_str() {
+                "CPU" => preview_raster::Device::Cpu,
+                _ => preview_raster::Device::Gpu,
+            };
+            let mut previous_gpu = None;
+            if preview_dev == preview_raster::Device::Cpu {
+                super::gpu::skip_slot();
+            } else if !ctx.engine.gpu_enabled() {
+                let lazy_gpu_allowed = crate::render_executor::enabled()
+                    || (!matches!(ctx.config.gpu, ba_protocol::GpuMode::Off)
+                        && super::gpu::state(false, true)["enabled"] == true);
+                if !lazy_gpu_allowed {
+                    return Err(CommandError::new(
+                        ErrorCode::InvalidState,
+                        format!(
+                            "device {requested} needs the GPU, but this daemon was started without GPU init (gpu = false)"
+                        ),
+                    )
+                    .with_hint(GPU_OPT_IN_HINT));
+                }
+                previous_gpu = Some(false);
+                ctx.engine.set_gpu_enabled(true);
+            }
+            return Ok(Some(Self {
+                previous: None,
+                previous_reason: None,
+                previous_gpu,
+                scene_checkpoint: None,
+                _preview_device: Some(PreviewDeviceGuard::apply(Some(preview_dev))),
+                active: false,
+            }));
+        }
         if effective != "CYCLES" && effective != "BLENDER_EEVEE" {
             return Err(invalid(
                 format!(
@@ -1189,6 +1262,7 @@ impl DeviceOverride {
             previous_reason: cycles_device_reason(),
             previous_gpu: None,
             scene_checkpoint: None,
+            _preview_device: None,
             active: false,
         };
         if requested == "CPU" {
@@ -1647,7 +1721,12 @@ fn native_render_one_with(
             background,
             ..Default::default()
         };
-        eng.render_preview_output(settings).map_err(render_err)
+        let mut dev = PREVIEW_DEVICE.get().unwrap_or(preview_raster::Device::Auto);
+        if !eng.gpu_enabled() && dev == preview_raster::Device::Auto {
+            dev = preview_raster::Device::Cpu;
+        }
+        eng.render_preview_output_with_device(settings, dev)
+            .map_err(render_err)
     } else {
         let worker = discover_cycles_worker()?;
         let spp = if samples > 0 {
@@ -1988,6 +2067,7 @@ fn encode_render_output(
             Ok(buf)
         }
         "OPEN_EXR" | "OPEN_EXR_MULTILAYER" => {
+            let preview_beauty = PREVIEW_BEAUTY_EXR.get();
             let full_linear: Vec<[f32; 4]> = if out.linear.len() == count {
                 out.linear.clone()
             } else {
@@ -1996,12 +2076,15 @@ fn encode_render_output(
                     .0
                     .iter()
                     .map(|px| {
-                        [
-                            srgb_to_linear(px[0]),
-                            srgb_to_linear(px[1]),
-                            srgb_to_linear(px[2]),
-                            f32::from(px[3]) / 255.0,
-                        ]
+                        let r = srgb_to_linear(px[0]);
+                        let g = srgb_to_linear(px[1]);
+                        let b = srgb_to_linear(px[2]);
+                        let a = f32::from(px[3]) / 255.0;
+                        if preview_beauty && a < 1.0 {
+                            [r * a, g * a, b * a, a]
+                        } else {
+                            [r, g, b, a]
+                        }
                     })
                     .collect()
             };
@@ -2078,6 +2161,9 @@ fn encode_render_output(
                     });
                 }
                 ba_imaging::encode_exr_multilayer(&passes, depth, codec, window)
+                    .map_err(|e| io_err(format!("EXR encode: {e}"), ""))
+            } else if preview_beauty && settings.format == "OPEN_EXR" {
+                ba_imaging::encode_exr_beauty(&cropped_linear, depth, codec, window)
                     .map_err(|e| io_err(format!("EXR encode: {e}"), ""))
             } else {
                 ba_imaging::encode_exr_single(
@@ -2658,7 +2744,14 @@ fn render_frame_raw(
     };
     let (display_view, wb_active) = scene_display_view(eng);
     let (vl_name, requested) = if is_exr {
-        resolve_exr_aov_passes(eng, explicit_passes)
+        if PREVIEW_BEAUTY_EXR.get()
+            && format == "OPEN_EXR"
+            && explicit_passes.is_none_or(|list| list.is_empty())
+        {
+            (String::new(), Vec::new())
+        } else {
+            resolve_exr_aov_passes(eng, explicit_passes)
+        }
     } else {
         (String::new(), Vec::new())
     };
@@ -4327,7 +4420,7 @@ fn handle_frame_inner(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
     let _bloom = bloom::Bloom::apply(params)?;
     let _compositor = CpuCompositor::apply(ctx.engine, engine)?;
     let film = FilmOverride::apply(ctx.engine, params)?;
-    let _wireframe = WireframeGuard::apply(preset == "wireframe");
+    let _wireframe = WireframeGuard::apply(preset == "wireframe" || WIREFRAME_MODE.get());
     let channels = match rna_str(ctx.engine, "scene.render.image_settings.color_mode").as_deref() {
         Some("BW") => ba_imaging::PngChannels::Grey,
         Some("RGBA") => ba_imaging::PngChannels::Rgba,
@@ -6727,6 +6820,8 @@ struct SequenceFreezeOpts<'a> {
     passes: &'a [String],
     film_transparent: Option<bool>,
     sim_manifest: Option<[u8; 32]>,
+    engine: Option<&'a str>,
+    preset: Option<&'a str>,
 }
 
 /// Entire, canonical evaluated take. Do this on the actual rendering actor,
@@ -6860,7 +6955,8 @@ fn freeze_sequence_with(
         && opts.camera.is_none()
         && opts.passes.is_empty()
         && opts.film_transparent.is_none()
-        && opts.sim_manifest.is_none();
+        && opts.sim_manifest.is_none()
+        && opts.preset.is_none();
     if is_legacy {
         let cohort = (
             // v1 could contain mixed-profile farm frames with calibration disabled.
@@ -6893,6 +6989,9 @@ fn freeze_sequence_with(
         sh.u8(1).bytes(sim);
     } else {
         sh.u8(0);
+    }
+    if opts.engine.is_some() || opts.preset.is_some() {
+        sh.opt_str(opts.engine).opt_str(opts.preset);
     }
     let mut rh = ba_frames::KeyHasher::new("renderer:bin:v2");
     rh.str("sequence-machine:v2")
@@ -7462,14 +7561,24 @@ pub struct BinaryRenderSequenceReply {
     pub frames: Vec<BinaryRenderedFrame>,
 }
 
-fn bin_engine_str(tag: u8) -> Result<&'static str, CommandError> {
+fn bin_engine(tag: u8) -> Result<(&'static str, bool), CommandError> {
     match tag {
-        0 => Ok("CYCLES"),
-        1 => Ok("BLENDER_EEVEE"),
+        0 => Ok(("CYCLES", false)),
+        1 => Ok(("BLENDER_EEVEE", false)),
+        2 => Ok(("BLENDER_WORKBENCH", false)),
+        3 => Ok(("BLENDER_WORKBENCH", true)),
         _ => Err(invalid(
             format!("Unknown binary engine tag {tag}"),
-            "Use 0 (CYCLES) or 1 (EEVEE).",
+            "Use 0 (CYCLES), 1 (EEVEE), 2 (BLENDER_WORKBENCH), or 3 (WIREFRAME).",
         )),
+    }
+}
+
+fn bin_preview_device(tag: u8) -> preview_raster::Device {
+    match tag {
+        0 => preview_raster::Device::Auto,
+        1 => preview_raster::Device::Cpu,
+        _ => preview_raster::Device::Gpu,
     }
 }
 
@@ -7503,9 +7612,15 @@ pub fn render_sequence_binary(
     req: &BinaryRenderSequenceReq,
 ) -> Result<BinaryRenderSequenceReply, CommandError> {
     check_scene_guard(ctx.engine, req.scene.as_deref())?;
-    let engine_name = bin_engine_str(req.engine)?;
+    let (engine_name, wireframe) = bin_engine(req.engine)?;
     let device_name = bin_device_str(req.device)?;
     let format = bin_format(req.file_format)?;
+    let is_preview = matches!(req.engine, 2 | 3);
+    let _wireframe = WireframeGuard::apply(wireframe);
+    let _allow_cpu_preview = AllowCpuPreviewGuard::apply(is_preview && matches!(req.device, 0 | 1));
+    let _preview_beauty_exr = PreviewBeautyExrGuard::apply(is_preview);
+    let _preview_device =
+        PreviewDeviceGuard::apply(is_preview.then(|| bin_preview_device(req.device)));
     let out_dir = match &req.output_dir {
         Some(dir) => PathBuf::from(dir),
         None => unique_path(&ctx.state.scratch_dir, "bin-seq"),
@@ -7589,20 +7704,28 @@ pub fn render_frame_binary(
     req: &BinaryRenderFrameReq,
 ) -> Result<BinaryRenderFrameReply, CommandError> {
     check_scene_guard(ctx.engine, req.scene.as_deref())?;
-    let engine_name = bin_engine_str(req.engine)?;
+    let (engine_name, wireframe) = bin_engine(req.engine)?;
     let device_name = bin_device_str(req.device)?;
     let format = bin_format(req.file_format)?;
+    let is_preview = matches!(req.engine, 2 | 3);
+    let _wireframe = WireframeGuard::apply(wireframe);
+    let _allow_cpu_preview = AllowCpuPreviewGuard::apply(is_preview && matches!(req.device, 0 | 1));
+    let _preview_beauty_exr = PreviewBeautyExrGuard::apply(is_preview);
+    let _preview_device =
+        PreviewDeviceGuard::apply(is_preview.then(|| bin_preview_device(req.device)));
     if req.use_cache && ba_frames::Store::from_env().is_some() {
+        let cache_dir = || {
+            ctx.state
+                .scratch_dir
+                .join("bin-frame-cache")
+                .join(format!("engine-{}", req.engine))
+        };
         let out_dir = match &req.path {
             Some(p) => {
                 let abs = abs_path(p);
-                if abs.is_dir() {
-                    abs
-                } else {
-                    ctx.state.scratch_dir.join("bin-frame-cache")
-                }
+                if abs.is_dir() { abs } else { cache_dir() }
             }
-            None => ctx.state.scratch_dir.join("bin-frame-cache"),
+            None => cache_dir(),
         };
         let seq_req = BinaryRenderSequenceReq {
             start: None,
@@ -8054,12 +8177,21 @@ fn render_sequence_inner(
         (_, None) => Some("cropped_border".to_owned()),
         _ => None,
     };
+    let freeze_preset = if WIREFRAME_MODE.get() {
+        Some("wireframe")
+    } else if engine_name == "BLENDER_WORKBENCH" {
+        Some("workbench")
+    } else {
+        None
+    };
     let freeze_opts = SequenceFreezeOpts {
         format,
         camera: requested_camera.as_deref(),
         passes: &canonical_passes,
         film_transparent: film_transparent_opt,
         sim_manifest,
+        engine: (!engine_name.is_empty()).then_some(engine_name.as_str()),
+        preset: freeze_preset,
     };
     let cache = store.zip(size).and_then(|(store, size)| {
         match freeze_sequence_with(
@@ -10446,6 +10578,7 @@ mod tests {
                     passes,
                     film_transparent: None,
                     sim_manifest: None,
+                    ..Default::default()
                 },
             )
             .unwrap()
@@ -10596,6 +10729,7 @@ mod tests {
                 passes: &[],
                 film_transparent: None,
                 sim_manifest: Some([1u8; 32]),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -10612,6 +10746,7 @@ mod tests {
                 passes: &[],
                 film_transparent: None,
                 sim_manifest: Some([2u8; 32]),
+                ..Default::default()
             },
         )
         .unwrap();

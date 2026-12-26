@@ -202,8 +202,11 @@ Errors, jobs, config
   "Shadow buffer full", raise C.scene.eevee.shadow_pool_size (e.g. '1024') if VRAM permits or reduce shadow casters.
   render.frame and render.sequence accept strict_warnings:true: fail on degradation and keep written files.
   Unix socket bind denied? Use BAKU_RUNTIME_DIR=/tmp/baku in a writable sandbox that permits sockets.
-  No GPU/Metal device? BAKU_GPU=0 allows CPU Cycles, not EEVEE or Workbench.
-  Without a GPU Cycles runs on the CPU and EEVEE/Workbench are refused (session.info says why);
+  No GPU/Metal device? BAKU_GPU=0 allows CPU Cycles and fast CPU raster previews.
+  Without a GPU, Cycles runs on CPU; legacy JSON render.frame refuses EEVEE and BLENDER_WORKBENCH
+  unless BAKU_GPU=1 (session.info says why), while `ba run --preset workbench|wireframe`, Blood
+  Film.engine ("WORKBENCH"|"WIREFRAME"), and BKU1 engine=2|3 automatically use GPU wgpu or fall
+  back to the fast parallel CPU rasterizer (pass --device CPU to force CPU);
   renders queue for a GPU slot, first come first served, with no deadline (session.ping and
   job.status show gpu_queue). Only cancelling ends a wait or a command: job.cancel, the client
   disconnecting, or session.shutdown; a program.run cancelled that way is rolled back, and
@@ -424,10 +427,12 @@ CLI
   override BAKU_PREFIX (version tree) and BAKU_INSTALL (command links). See ba update --help.
 
 ```bash
+ba --session s1 run scene.blood --preset workbench --render /path/to/out.png
 ba --session s1 run scene.blood --render /path/to/r1.png
 ba --session s1 program.run --path scene.blood --render /path/to/r1.png
 ```
   `ba run <file.blood>` (or `ba program.run`) compiles and executes Blood 0.0.23 in-place on the warm session; out.previews holds rendered previews.
+  Fast preview: `ba run scene.blood --preset workbench --render out.png` (or `--preset wireframe`, `--preview`, `--frames N --out-dir DIR`, `--device CPU` to force CPU; auto GPU wgpu with parallel CPU fallback). In Blood, set `baku.Film { engine: "WORKBENCH", device: "AUTO", ... }` or `"WIREFRAME"` (default `"CYCLES"`; or `device: "GPU"`) on s.render, s.render_exr (scene-linear beauty.{R,G,B,A}), s.contact_sheet, s.render_sequence and s.views; flip one word to `"CYCLES"` for final production. BKU1 0x10 RenderFrame / 0x1a RenderSequence accept engine tags 2 = BLENDER_WORKBENCH, 3 = WIREFRAME (PNG and scene-linear OPEN_EXR beauty.{R,G,B,A}, isolated ba-frames cache keys).
   Run `ba guide` (or `ba guide --list`) for the unified reference and sections (`run`, `edit`, `shape`, `materials`, `shaders`, `bake`, `assets`, `snow`, `fluid`, `rig`, `scene`, `qa`).
   Flags are snake_case as in the schema (--module_paths, --tile_width). After a ba update:
   session.save, then ba daemon restart --session <name>, and session.open the file again.

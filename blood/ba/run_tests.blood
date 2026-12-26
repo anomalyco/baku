@@ -375,3 +375,61 @@ test "parse_run_opts handles --denoise and --include-qa/--include_qa boolean for
     assert o4.denoise
     assert o4.qa
 }
+
+test "parse_run_opts handles --preset workbench|wireframe, device_explicit, and rejects invalid values" {
+    let a0 = Vec.new<str>()
+    a0.push("scene.blood")
+    let o0 = parse_run_opts(a0)?
+    assert o0.preset is .None
+    assert !o0.device_explicit
+    assert o0.device == "CPU"
+
+    let a1 = Vec.new<str>()
+    a1.push("scene.blood")
+    a1.push("--preset")
+    a1.push("workbench")
+    let o1 = parse_run_opts(a1)?
+    let .Some(p1) = o1.preset else { assert false; return }
+    assert p1 == "workbench"
+    assert !o1.device_explicit
+
+    let a2 = Vec.new<str>()
+    a2.push("scene.blood")
+    a2.push("--preset=wireframe")
+    let o2 = parse_run_opts(a2)?
+    let .Some(p2) = o2.preset else { assert false; return }
+    assert p2 == "wireframe"
+    assert !o2.device_explicit
+
+    let a2_ci = Vec.new<str>()
+    a2_ci.push("scene.blood")
+    a2_ci.push("--preset=  WireFrame ")
+    let o2_ci = parse_run_opts(a2_ci)?
+    let .Some(p2_ci) = o2_ci.preset else { assert false; return }
+    assert p2_ci == "wireframe"
+
+    let a3 = Vec.new<str>()
+    a3.push("scene.blood")
+    a3.push("--preset")
+    a3.push("workbench")
+    a3.push("--device")
+    a3.push("CPU")
+    let o3 = parse_run_opts(a3)?
+    let .Some(p3) = o3.preset else { assert false; return }
+    assert p3 == "workbench"
+    assert o3.device == "CPU"
+    assert o3.device_explicit
+
+    let a4 = Vec.new<str>()
+    a4.push("scene.blood")
+    a4.push("--preset")
+    a4.push("bogus")
+    let err_msg: str = try {
+        let _ = parse_run_opts(a4)?
+        ""
+    } catch {
+        ArgParseError { message } => message
+    }
+    assert err_msg.contains("BA404")
+    assert err_msg.contains("--preset")
+}

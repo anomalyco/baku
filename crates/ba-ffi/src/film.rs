@@ -2038,8 +2038,24 @@ pub unsafe extern "C" fn ba_scene_render_ex(
         }
         let denoise = denoise != 0;
         let cfg = unsafe { pointer(film.cast_mut())?.read() };
-        let (raw_device, path) = unsafe { (text(device)?, path_text(png)?) };
-        let device = worker::normalize_device(&raw_device)?;
+        let preview_preset = crate::active_preview_preset();
+        let (raw_device, path) = unsafe {
+            let dev = if preview_preset.is_some() {
+                crate::raw_cstr(device)?
+            } else {
+                text(device)?
+            };
+            (dev, path_text(png)?)
+        };
+        let preview = match preview_preset {
+            Some(preset) => Some((preset, crate::parse_preview_device(&raw_device)?)),
+            None => None,
+        };
+        let cycles_device = if preview.is_none() {
+            Some(worker::normalize_device(&raw_device)?)
+        } else {
+            None
+        };
         if count == 0
             || count > isize::MAX as usize / 4
             || cfg.columns == 0 && count != 1
@@ -2049,6 +2065,20 @@ pub unsafe extern "C" fn ba_scene_render_ex(
         let frames =
             unsafe { std::slice::from_raw_parts(pointer(frames.cast_mut())?.as_ptr(), count) };
         if engine::is_engine_scene(scene) {
+            if let Some((preset, _)) = preview {
+                return engine::with_engine(scene, |ctx| {
+                    engine::spatial_render::render_preview_engine_frames_to_png(
+                        ctx,
+                        frames,
+                        preset,
+                        cfg.width,
+                        cfg.height,
+                        cfg.columns,
+                        &raw_device,
+                        &path,
+                    )
+                });
+            }
             let (snapshots, glare_cfg) = engine::with_engine(scene, |ctx| {
                 engine::spatial_render::prepare_render_frames(ctx, frames)
             })?;
@@ -2059,7 +2089,7 @@ pub unsafe extern "C" fn ba_scene_render_ex(
                 cfg.height,
                 cfg.samples,
                 cfg.columns,
-                &device,
+                cycles_device.as_deref().expect("cycles device"),
                 denoise,
                 &path,
             );
@@ -2090,20 +2120,25 @@ pub unsafe extern "C" fn ba_scene_render_ex(
                 }
                 snapshots.push((snapshot, label));
             }
-            if !worker::has_live_hook() {
+            if preview.is_none() && !worker::has_live_hook() {
                 standalone_warm = Some(d.warm.0.take().unwrap_or_else(worker::WarmCycles::new));
             }
             Ok(())
         })?;
         let render_res = (|| -> Result {
             for (i, (snapshot, label)) in snapshots.into_iter().enumerate() {
-                let mut img = if let Some(warm) = standalone_warm.as_mut() {
+                let mut img = if let Some((preset, dev)) = preview {
+                    let out = crate::render_preview_snapshot(
+                        &snapshot, preset, cfg.width, cfg.height, dev, false, false,
+                    )?;
+                    crate::preview_output_to_rgba(out)?
+                } else if let Some(warm) = standalone_warm.as_mut() {
                     let frame = warm.render(
                         std::sync::Arc::new(snapshot),
                         cfg.width,
                         cfg.height,
                         cfg.samples,
-                        &device,
+                        cycles_device.as_deref().expect("cycles device"),
                         denoise,
                     )?;
                     image::RgbaImage::from_raw(frame.width, frame.height, frame.rgba8).ok_or_else(
@@ -2115,7 +2150,7 @@ pub unsafe extern "C" fn ba_scene_render_ex(
                         cfg.width,
                         cfg.height,
                         cfg.samples,
-                        &device,
+                        cycles_device.as_deref().expect("cycles device"),
                         denoise,
                     )?
                 };

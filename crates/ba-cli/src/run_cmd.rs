@@ -21,6 +21,7 @@ pub(crate) struct Opts {
     pub(crate) script_args: Vec<(String, String)>,
     pub(crate) render: Option<PathBuf>,
     pub(crate) preview: bool,
+    pub(crate) preset: Option<String>,
     pub(crate) views: Option<String>,
     pub(crate) rulers: bool,
     pub(crate) at_frame: Option<u32>,
@@ -30,6 +31,7 @@ pub(crate) struct Opts {
     pub(crate) size: Option<(u32, u32)>,
     pub(crate) spp: Option<u32>,
     pub(crate) device: String,
+    pub(crate) device_explicit: bool,
     pub(crate) denoise: bool,
     pub(crate) out_glb: Option<PathBuf>,
     pub(crate) save_blend: Option<PathBuf>,
@@ -50,6 +52,7 @@ impl Default for Opts {
             script_args: Vec::new(),
             render: None,
             preview: false,
+            preset: None,
             views: None,
             rulers: false,
             at_frame: None,
@@ -59,6 +62,7 @@ impl Default for Opts {
             size: None,
             spp: None,
             device: "CPU".into(),
+            device_explicit: false,
             denoise: true,
             out_glb: None,
             save_blend: None,
@@ -89,6 +93,43 @@ pub(crate) fn parse_frame_arg(s: &str) -> Result<u32> {
         .context("error[BA404]: --at/--frame expects a non-negative frame integer (e.g. 6 or f6)")
 }
 
+pub(crate) fn parse_preset(s: &str) -> Result<String> {
+    let p = s.trim().to_ascii_lowercase();
+    ensure!(
+        matches!(p.as_str(), "workbench" | "wireframe"),
+        "error[BA404]: --preset expects workbench or wireframe"
+    );
+    Ok(p)
+}
+
+impl Opts {
+    pub(crate) fn is_fast_preset(&self) -> bool {
+        matches!(self.preset.as_deref(), Some("workbench" | "wireframe"))
+    }
+
+    pub(crate) fn effective_device(&self) -> &str {
+        if self.is_fast_preset() && !self.device_explicit {
+            "AUTO"
+        } else {
+            &self.device
+        }
+    }
+
+    fn device_needs_gpu_slot(&self) -> bool {
+        let dev = self.effective_device();
+        if dev == "CPU" {
+            return false;
+        }
+        if self.is_fast_preset()
+            && (!self.device_explicit || dev == "AUTO")
+            && std::env::var("BAKU_GPU").as_deref() == Ok("0")
+        {
+            return false;
+        }
+        true
+    }
+}
+
 pub(crate) use blood_compile::parse_script_kv;
 use blood_compile::parse_trailing_script_args;
 
@@ -101,6 +142,7 @@ fn parse_opts(args: &[String]) -> Result<Opts> {
         script_args: Vec::new(),
         render: None,
         preview: false,
+        preset: None,
         views: None,
         rulers: false,
         at_frame: None,
@@ -110,6 +152,7 @@ fn parse_opts(args: &[String]) -> Result<Opts> {
         size: None,
         spp: None,
         device: "CPU".into(),
+        device_explicit: false,
         denoise: true,
         out_glb: None,
         save_blend: None,
@@ -160,6 +203,10 @@ fn parse_opts(args: &[String]) -> Result<Opts> {
                 opts.render = Some(PathBuf::from(next(&mut i, a)?))
             }
             "--preview" => opts.preview = true,
+            "--preset" => opts.preset = Some(parse_preset(&next(&mut i, "--preset")?)?),
+            other if other.starts_with("--preset=") => {
+                opts.preset = Some(parse_preset(&other["--preset=".len()..])?);
+            }
             "--views" => opts.views = Some(next(&mut i, "--views")?),
             "--size" => opts.size = Some(parse_size(&next(&mut i, "--size")?)?),
             "--spp" | "--samples" => {
@@ -173,6 +220,7 @@ fn parse_opts(args: &[String]) -> Result<Opts> {
                     "error[BA404]: --device expects CPU, GPU, AUTO, OPTIX, or METAL"
                 );
                 opts.device = d;
+                opts.device_explicit = true;
             }
             "--denoise" => opts.denoise = true,
             "--no-denoise" => opts.denoise = false,
@@ -329,7 +377,7 @@ fn exec_blood(globals: &Globals, opts: Opts) -> std::result::Result<Value, CliEr
         text
     };
 
-    let needs_gpu = source_needs_gpu(&opts.device, &source_for_gpu_hint);
+    let needs_gpu = opts.device_needs_gpu_slot() || source_needs_gpu("CPU", &source_for_gpu_hint);
     exec_blood_inner(globals, &cwd, opts, req_params, None, None, None, needs_gpu, t_all)
 }
 
@@ -426,7 +474,7 @@ pub(crate) fn exec_compiled_blood(
 ) -> std::result::Result<Value, CliError> {
     let mut req_params = Map::new();
     req_params.insert("plugin".into(), json!(compiled.plugin_path));
-    let needs_gpu = opts.device != "CPU" || source_needs_gpu;
+    let needs_gpu = opts.device_needs_gpu_slot() || source_needs_gpu;
     exec_blood_inner(
         globals,
         cwd,
@@ -475,7 +523,10 @@ fn exec_blood_inner(
 
     let mut post_render = Map::new();
     if opts.views.is_some() || abs_render.is_some() || opts.frames.is_some() {
-        post_render.insert("device".into(), json!(opts.device));
+        post_render.insert("device".into(), json!(opts.effective_device()));
+        if let Some(ref render_preset) = opts.preset {
+            post_render.insert("preset".into(), json!(render_preset));
+        }
         if let Some(ref preset) = opts.views {
             let (tw, th) = opts
                 .size

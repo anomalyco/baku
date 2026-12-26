@@ -130,8 +130,12 @@ test "BKU1 SessionInfo (0x0f/0x8f) binary codec matches exact packed LE layout a
 test "BKU1 RenderFrame (0x10/0x90) and RenderSequence (0x1a/0x9a) codecs, enum tags, and receipt validation" {
     // Exact enum wire tags
     assert RenderEngine.Cycles.to_tag() == 0 && RenderEngine.Eevee.to_tag() == 1
+    assert RenderEngine.Workbench.to_tag() == 2 && RenderEngine.Wireframe.to_tag() == 3
     assert RenderEngine.from_tag(0) == .Some(.Cycles) && RenderEngine.from_tag(1) == .Some(.Eevee)
-    assert RenderEngine.from_tag(2) == .None
+    assert RenderEngine.from_tag(2) == .Some(.Workbench) && RenderEngine.from_tag(3) == .Some(.Wireframe)
+    assert RenderEngine.from_tag(4) == .None
+    assert RenderEngine.Cycles.as_str() == "CYCLES" && RenderEngine.Eevee.as_str() == "BLENDER_EEVEE"
+    assert RenderEngine.Workbench.as_str() == "BLENDER_WORKBENCH" && RenderEngine.Wireframe.as_str() == "WIREFRAME"
 
     assert RenderDevice.Auto.to_tag() == 0 && RenderDevice.Cpu.to_tag() == 1
     assert RenderDevice.Gpu.to_tag() == 2 && RenderDevice.Optix.to_tag() == 3 && RenderDevice.Metal.to_tag() == 4
@@ -162,7 +166,7 @@ test "BKU1 RenderFrame (0x10/0x90) and RenderSequence (0x1a/0x9a) codecs, enum t
     let .Ok((fr, fq)) = try decode_render_frame_req(fw.view_of()) else { assert false; return }
     assert fr == route && fq == f_req
 
-    // Also verify PNG + EEVEE + OPEN_EXR builders
+    // Also verify PNG + EEVEE + OPEN_EXR builders, plus Workbench and Wireframe
     let p_req = RenderFrameReq.png(1)
     p_req.session = "shotA"
     p_req.engine = .Eevee
@@ -170,6 +174,22 @@ test "BKU1 RenderFrame (0x10/0x90) and RenderSequence (0x1a/0x9a) codecs, enum t
     let .Ok(pw) = try encode_render_frame_req(p_req, Bku1Route {}) else { assert false; return }
     let .Ok((_, pq)) = try decode_render_frame_req(pw.view_of()) else { assert false; return }
     assert pq == p_req
+
+    let wb_req = RenderFrameReq.exr(2)
+    wb_req.session = "shotA"
+    wb_req.engine = .Workbench
+    wb_req.device = .Auto
+    let .Ok(wbw) = try encode_render_frame_req(wb_req, Bku1Route { id: 21 }) else { assert false; return }
+    let .Ok((_, wbq)) = try decode_render_frame_req(wbw.view_of()) else { assert false; return }
+    assert wbq == wb_req
+
+    let wf_req = RenderFrameReq.png(3)
+    wf_req.session = "shotA"
+    wf_req.engine = .Wireframe
+    wf_req.device = .Cpu
+    let .Ok(wfw) = try encode_render_frame_req(wf_req, Bku1Route { id: 22 }) else { assert false; return }
+    let .Ok((_, wfq)) = try decode_render_frame_req(wfw.view_of()) else { assert false; return }
+    assert wfq == wf_req
 
     // RenderFrame reply 0x90 + validation
     let f_rec = RenderFrameReceipt {
@@ -233,6 +253,24 @@ test "BKU1 RenderFrame (0x10/0x90) and RenderSequence (0x1a/0x9a) codecs, enum t
     let .Ok(ssw) = try encode_render_sequence_req(s_sparse, Bku1Route { id: 12 }) else { assert false; return }
     let .Ok((_, ssq)) = try decode_render_sequence_req(ssw.view_of()) else { assert false; return }
     assert ssq == s_sparse
+
+    let s_wb = RenderSequenceReq.range(1, 4, 1)
+    s_wb.session = "shotA"
+    s_wb.engine = .Workbench
+    s_wb.device = .Auto
+    s_wb.file_format = .OpenExr
+    let .Ok(swbw) = try encode_render_sequence_req(s_wb, Bku1Route { id: 23 }) else { assert false; return }
+    let .Ok((_, swbq)) = try decode_render_sequence_req(swbw.view_of()) else { assert false; return }
+    assert swbq == s_wb
+
+    let s_wf = RenderSequenceReq.sparse([1, 3])
+    s_wf.session = "shotA"
+    s_wf.engine = .Wireframe
+    s_wf.device = .Cpu
+    s_wf.file_format = .Png
+    let .Ok(swfw) = try encode_render_sequence_req(s_wf, Bku1Route { id: 24 }) else { assert false; return }
+    let .Ok((_, swfq)) = try decode_render_sequence_req(swfw.view_of()) else { assert false; return }
+    assert swfq == s_wf
 
     // Reject invalid range/step
     let bad_step = RenderSequenceReq.range(1, 10, 0); bad_step.session = "shotA"

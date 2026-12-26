@@ -47,7 +47,8 @@ pub use stats::{
 };
 pub use exr_io::{
     COLOR_INTEROP_ID_ATTR, EXR_MAGIC, ExrChannels, ExrCodec, ExrDepth, ExrOptions, ExrPass,
-    ExrWindow, LIN_REC709_SCENE, VerifiedExr, encode_exr_multilayer, encode_exr_single,
+    ExrWindow, LIN_REC709_SCENE, VerifiedExr, encode_exr_beauty, encode_exr_multilayer,
+    encode_exr_single,
     rec709_chromaticities, verify_exr,
 };
 pub use thumbnail::{

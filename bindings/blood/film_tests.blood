@@ -502,6 +502,38 @@ test "ray-visibility constants, light camera helpers, and Film.denoise" {
     }
 }
 
+test "Film.engine defaults to CYCLES and supports WORKBENCH and WIREFRAME" {
+    let default_film = Film {}
+    assert default_film.engine == "CYCLES"
+    let wb_film = Film { width: 64, height: 64, samples: 1, engine: "WORKBENCH" }
+    assert wb_film.engine == "WORKBENCH"
+    let wf_film = Film { width: 64, height: 64, samples: 1, engine: "WIREFRAME" }
+    assert wf_film.engine == "WIREFRAME"
+
+    provide { Baku } {
+        let s = Scene.new()?
+        defer s.close()?
+        let box_obj = s.box("Subject", 1.0, 1.0, 1.0)?
+        s.shot(Shot { frame: 0, name: "Hero", camera: camera(50.0).at(0.0, -3.0, 1.0).look_at(0.0, 0.0, 0.0) })?
+        s.render(wb_film, ".test-out/film_workbench.png", 0)?
+        let wb_stats = image_stats(".test-out/film_workbench.png")?
+        assert wb_stats.width == 64 && wb_stats.height == 64 && wb_stats.is_blank == 0
+        s.render(wf_film, ".test-out/film_wireframe.png", 0)?
+        let wf_stats = image_stats(".test-out/film_wireframe.png")?
+        assert wf_stats.width == 64 && wf_stats.height == 64 && wf_stats.is_blank == 0
+        let bad = try {
+            s.render(Film { width: 32, height: 32, samples: 1, engine: "BOGUS" }, ".test-out/film_bad.png", 0)?
+            BA_OK
+        } catch { BaError { status } => status }
+        assert bad == BA_INVALID_ARGUMENT
+        let bad_bake = try {
+            box_obj.bake_film(wb_film, 0, "COMBINED", 2, "", ".test-out/film_bad_bake.png")?
+            BA_OK
+        } catch { BaError { status } => status }
+        assert bad_bake == BA_INVALID_ARGUMENT
+    }
+}
+
 test "BakeOptions serializes all types, pass filters and escaped strings" {
     let types: [BakeType; 12] = [
         .Combined, .Diffuse, .Glossy, .Transmission, .Ao, .Shadow,

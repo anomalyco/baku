@@ -379,6 +379,47 @@ fn render_snapshot_for(scene: u64, frame: u32, cfg: &BaFilm) -> Result<ba_scene_
     }
 }
 
+fn render_preview_frame_for(
+    scene: u64,
+    frame: u32,
+    cfg: &BaFilm,
+    preset: ba_core::preview_raster::Preset,
+    dev: ba_core::preview_raster::Device,
+    need_linear: bool,
+) -> Result<worker::RenderedFrame> {
+    let out = if engine::is_engine_scene(scene) {
+        let _ = cfg.interval()?;
+        engine::with_engine(scene, |ctx| {
+            ctx.render_preview_at_frame(
+                Some(frame),
+                preset,
+                cfg.width,
+                cfg.height,
+                dev,
+                false,
+                false,
+            )
+        })?
+    } else {
+        let snapshot = render_snapshot_for(scene, frame, cfg)?;
+        crate::render_preview_snapshot(
+            &snapshot, preset, cfg.width, cfg.height, dev, false, false,
+        )?
+    };
+    let linear = if need_linear {
+        crate::preview_rgba_to_linear(&out.rgba)
+    } else {
+        Vec::new()
+    };
+    Ok(worker::RenderedFrame {
+        width: out.width,
+        height: out.height,
+        rgba8: out.rgba,
+        linear,
+        elapsed_ms: out.elapsed_ms,
+    })
+}
+
 fn render_sequence_inner(job: SequenceJob<'_>) -> Result<Vec<PathBuf>> {
     let SequenceJob {
         scene,
@@ -405,7 +446,15 @@ fn render_sequence_inner(job: SequenceJob<'_>) -> Result<Vec<PathBuf>> {
         ));
     }
     fs::create_dir_all(out_dir).map_err(io)?;
-    let device = worker::normalize_device(device)?;
+    let preview = match crate::active_preview_preset() {
+        Some(preset) => Some((preset, crate::parse_preview_device(device)?)),
+        None => None,
+    };
+    let cycles_device = if preview.is_none() {
+        Some(worker::normalize_device(device)?)
+    } else {
+        None
+    };
     let denoise = opts.denoise != 0;
     let overwrite = opts.overwrite != 0;
     let total = frames.len();
@@ -422,26 +471,38 @@ fn render_sequence_inner(job: SequenceJob<'_>) -> Result<Vec<PathBuf>> {
         let elapsed_ms = if resumed {
             0.0
         } else {
-            let snapshot = render_snapshot_for(scene, frame, &cfg)?;
-            let rendered = if worker::has_live_hook() {
-                worker::render_snapshot_full(
-                    snapshot,
-                    cfg.width,
-                    cfg.height,
-                    cfg.samples,
-                    &device,
-                    denoise,
+            let rendered = if let Some((preset, dev)) = preview {
+                render_preview_frame_for(
+                    scene,
+                    frame,
+                    &cfg,
+                    preset,
+                    dev,
+                    opts.format == BA_SEQ_EXR,
                 )?
             } else {
-                let runner = warm.get_or_insert_with(worker::WarmCycles::new);
-                runner.render(
-                    Arc::new(snapshot),
-                    cfg.width,
-                    cfg.height,
-                    cfg.samples,
-                    &device,
-                    denoise,
-                )?
+                let device = cycles_device.as_deref().expect("cycles device");
+                let snapshot = render_snapshot_for(scene, frame, &cfg)?;
+                if worker::has_live_hook() {
+                    worker::render_snapshot_full(
+                        snapshot,
+                        cfg.width,
+                        cfg.height,
+                        cfg.samples,
+                        device,
+                        denoise,
+                    )?
+                } else {
+                    let runner = warm.get_or_insert_with(worker::WarmCycles::new);
+                    runner.render(
+                        Arc::new(snapshot),
+                        cfg.width,
+                        cfg.height,
+                        cfg.samples,
+                        device,
+                        denoise,
+                    )?
+                }
             };
             write_rendered_frame(&out_path, opts.format, &rendered)?;
             rendered.elapsed_ms
@@ -489,7 +550,13 @@ pub unsafe extern "C" fn ba_scene_render_sequence(
         if opts.format > BA_SEQ_EXR || opts.overwrite > 1 || opts.denoise > 1 || opts.log_progress > 1 {
             return Err(invalid("invalid sequence option flag"));
         }
-        let dev = unsafe { text(device)? };
+        let dev = unsafe {
+            if crate::active_preview_preset().is_some() {
+                crate::raw_cstr(device)?
+            } else {
+                text(device)?
+            }
+        };
         let out_dir_str = unsafe { path_text(out_dir)? };
         let pat = optional_text(pattern)?
             .unwrap_or_else(|| default_pattern(opts.format).unwrap().to_owned());
@@ -597,7 +664,13 @@ pub unsafe extern "C" fn ba_scene_render_video(
         {
             return Err(invalid("invalid sequence option flag"));
         }
-        let dev = unsafe { text(device)? };
+        let dev = unsafe {
+            if crate::active_preview_preset().is_some() {
+                crate::raw_cstr(device)?
+            } else {
+                text(device)?
+            }
+        };
         let out = unsafe { path_text(out_path)? };
         let keep_dir = optional_text(keep_frames_dir)?.map(resolve_host_path);
         let v_opts = parse_video_options(video_options, audio_tracks, audio_count)?;
@@ -664,7 +737,23 @@ pub unsafe extern "C" fn ba_scene_render_beats(
             return Err(invalid("invalid beats option flag"));
         }
         let title = optional_text(opts.title)?;
-        let dev = worker::normalize_device(&unsafe { text(device)? })?;
+        let preview_preset = crate::active_preview_preset();
+        let raw_dev = unsafe {
+            if preview_preset.is_some() {
+                crate::raw_cstr(device)?
+            } else {
+                text(device)?
+            }
+        };
+        let preview = match preview_preset {
+            Some(preset) => Some((preset, crate::parse_preview_device(&raw_dev)?)),
+            None => None,
+        };
+        let cycles_dev = if preview.is_none() {
+            Some(worker::normalize_device(&raw_dev)?)
+        } else {
+            None
+        };
         let out_root = PathBuf::from(unsafe { path_text(out_dir)? });
         let beats_dir = out_root.join("beats");
         fs::create_dir_all(&beats_dir).map_err(io)?;
@@ -728,26 +817,31 @@ pub unsafe extern "C" fn ba_scene_render_beats(
         let mut warm: Option<worker::WarmCycles> = None;
 
         for (idx, (frame, label)) in marks.iter().enumerate() {
-            let snapshot = render_snapshot_for(scene, *frame, &cfg)?;
-            let rendered = if worker::has_live_hook() {
-                worker::render_snapshot_full(
-                    snapshot,
-                    cfg.width,
-                    cfg.height,
-                    cfg.samples,
-                    &dev,
-                    denoise,
-                )?
+            let rendered = if let Some((preset, dev)) = preview {
+                render_preview_frame_for(scene, *frame, &cfg, preset, dev, false)?
             } else {
-                let runner = warm.get_or_insert_with(worker::WarmCycles::new);
-                runner.render(
-                    Arc::new(snapshot),
-                    cfg.width,
-                    cfg.height,
-                    cfg.samples,
-                    &dev,
-                    denoise,
-                )?
+                let dev = cycles_dev.as_deref().expect("cycles device");
+                let snapshot = render_snapshot_for(scene, *frame, &cfg)?;
+                if worker::has_live_hook() {
+                    worker::render_snapshot_full(
+                        snapshot,
+                        cfg.width,
+                        cfg.height,
+                        cfg.samples,
+                        dev,
+                        denoise,
+                    )?
+                } else {
+                    let runner = warm.get_or_insert_with(worker::WarmCycles::new);
+                    runner.render(
+                        Arc::new(snapshot),
+                        cfg.width,
+                        cfg.height,
+                        cfg.samples,
+                        dev,
+                        denoise,
+                    )?
+                }
             };
             let slug = sanitize_beat_slug(label);
             let still_path = beats_dir.join(format!("{:02}_{slug}.png", idx + 1));

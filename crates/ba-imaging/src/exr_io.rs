@@ -229,14 +229,9 @@ fn encoding_for(codec: ExrCodec) -> Encoding {
     }
 }
 
-/// Encode a single-layer OpenEXR from row-major top-down scene-linear RGBA
-/// pixels covering `options.window.data_size`.
-pub fn encode_exr_single(
-    linear_rgba: &[[f32; 4]],
-    options: ExrOptions,
-) -> Result<Vec<u8>, String> {
-    let [dw, dh] = options.window.data_size;
-    let [disp_w, disp_h] = options.window.display_size;
+fn validate_linear_rgba(linear_rgba: &[[f32; 4]], window: ExrWindow) -> Result<(), String> {
+    let [dw, dh] = window.data_size;
+    let [disp_w, disp_h] = window.display_size;
     if dw == 0 || dh == 0 || disp_w == 0 || disp_h == 0 {
         return Err("EXR dimensions must be non-zero".to_owned());
     }
@@ -249,6 +244,47 @@ pub fn encode_exr_single(
             linear_rgba.len()
         ));
     }
+    Ok(())
+}
+
+fn write_single_layer_exr(
+    chans: SmallVec<[AnyChannel<FlatSamples>; 4]>,
+    codec: ExrCodec,
+    window: ExrWindow,
+) -> Result<Vec<u8>, String> {
+    let [dw, dh] = window.data_size;
+    let [disp_w, disp_h] = window.display_size;
+    let mut layer_attrs = LayerAttributes {
+        layer_position: Vec2(window.data_origin[0], window.data_origin[1]),
+        ..LayerAttributes::default()
+    };
+    tag_scene_linear_layer(&mut layer_attrs);
+    let layer = Layer::new(
+        (dw as usize, dh as usize),
+        layer_attrs,
+        encoding_for(codec),
+        AnyChannels::sort(chans),
+    );
+    let img_attrs = scene_linear_image_attributes(disp_w, disp_h);
+    let image = Image {
+        attributes: img_attrs,
+        layer_data: layer,
+    };
+    let mut buf = Cursor::new(Vec::new());
+    image
+        .write()
+        .to_buffered(&mut buf)
+        .map_err(|e| format!("EXR encode failed: {e}"))?;
+    Ok(buf.into_inner())
+}
+
+/// Encode a single-layer OpenEXR from row-major top-down scene-linear RGBA
+/// pixels covering `options.window.data_size`.
+pub fn encode_exr_single(
+    linear_rgba: &[[f32; 4]],
+    options: ExrOptions,
+) -> Result<Vec<u8>, String> {
+    validate_linear_rgba(linear_rgba, options.window)?;
     let mut chans: SmallVec<[AnyChannel<FlatSamples>; 4]> = SmallVec::new();
     match options.channels {
         ExrChannels::Grey => {
@@ -279,28 +315,28 @@ pub fn encode_exr_single(
             chans.push(make_channel("R", r, options.depth));
         }
     }
-    let mut layer_attrs = LayerAttributes {
-        layer_position: Vec2(options.window.data_origin[0], options.window.data_origin[1]),
-        ..LayerAttributes::default()
-    };
-    tag_scene_linear_layer(&mut layer_attrs);
-    let layer = Layer::new(
-        (dw as usize, dh as usize),
-        layer_attrs,
-        encoding_for(options.codec),
-        AnyChannels::sort(chans),
-    );
-    let img_attrs = scene_linear_image_attributes(disp_w, disp_h);
-    let image = Image {
-        attributes: img_attrs,
-        layer_data: layer,
-    };
-    let mut buf = Cursor::new(Vec::new());
-    image
-        .write()
-        .to_buffered(&mut buf)
-        .map_err(|e| format!("EXR encode failed: {e}"))?;
-    Ok(buf.into_inner())
+    write_single_layer_exr(chans, options.codec, options.window)
+}
+
+/// Encode a single-layer OpenEXR with `beauty.{A,B,G,R}` channels from
+/// row-major top-down scene-linear RGBA pixels covering `window.data_size`.
+pub fn encode_exr_beauty(
+    linear_rgba: &[[f32; 4]],
+    depth: ExrDepth,
+    codec: ExrCodec,
+    window: ExrWindow,
+) -> Result<Vec<u8>, String> {
+    validate_linear_rgba(linear_rgba, window)?;
+    let mut chans: SmallVec<[AnyChannel<FlatSamples>; 4]> = SmallVec::new();
+    let a: Vec<f32> = linear_rgba.iter().map(|p| p[3]).collect();
+    let b: Vec<f32> = linear_rgba.iter().map(|p| p[2]).collect();
+    let g: Vec<f32> = linear_rgba.iter().map(|p| p[1]).collect();
+    let r: Vec<f32> = linear_rgba.iter().map(|p| p[0]).collect();
+    chans.push(make_channel("beauty.A", a, depth));
+    chans.push(make_channel("beauty.B", b, depth));
+    chans.push(make_channel("beauty.G", g, depth));
+    chans.push(make_channel("beauty.R", r, depth));
+    write_single_layer_exr(chans, codec, window)
 }
 
 /// Encode a multilayer OpenEXR containing one or more named AOV / render pass

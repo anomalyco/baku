@@ -11,21 +11,25 @@ exr.workspace = true
 image = { workspace = true, features = ["exr", "pnm", "tiff", "hdr", "bmp", "tga"] }
 ba-anim = { path = "../ba-anim" }
 ba-blend = { path = "../ba-blend" }
+ba-fluid-gpu = { path = "../ba-fluid-gpu" }
 ba-geonodes-gpu = { path = "../ba-geonodes-gpu" }
 ba-scene-graph = { path = "../ba-scene-graph" }
 ba-ui-rpc = { path = "../ba-ui-rpc" }
 ba-protocol = { path = "../ba-protocol" }
 blake3.workspace = true
+bytemuck = { version = "1", features = ["derive", "extern_crate_alloc"] }
 getrandom.workspace = true
 glam = "0.30"
 memmap2 = "0.9"
 manifold-rust = { version = "=0.19.9", features = ["parallel"] }
+pollster = "0.4"
 rayon = "1"
 serde.workspace = true
 serde_json = { workspace = true, features = ["float_roundtrip", "raw_value"] }
 subtle = "2.6"
 tempfile.workspace = true
 thiserror.workspace = true
+wgpu = "30"
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["net"] }
