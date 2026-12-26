@@ -662,7 +662,7 @@ impl FileJournal {
                     ),
                 )
                 .with_hint(format!(
-                    "Free space in {}, raise config file_rollback_max_bytes, or pass script.run atomic: false to write without that guarantee.",
+                    "Free space in {} or raise config file_rollback_max_bytes so program.run can keep a rollback copy.",
                     store.display()
                 ))
                 .with_details(json!({"path": key.to_string_lossy(), "reason": reason})));

@@ -222,8 +222,6 @@ mod tests {
             ("gpu_slot_prefix", json!("/tmp/baku-slot")),
             ("gpu_slots_for_cpu_renders", json!(true)),
             ("gpu_priority", json!({"film-*": 10, "scratch": -5})),
-            ("script_max_source_bytes", json!(65_536)),
-            ("script_module_paths", json!(["/tmp/modules"])),
             ("file_rollback_max_bytes", json!(4096)),
             ("tasks", json!(false)),
         ];
@@ -265,7 +263,6 @@ mod tests {
             json!({"cycles_device": "VULKAN"}),
             json!({"gpu": "sometimes"}),
             json!({"gpu_priority": {"film-*": 101}}),
-            json!({"script_module_paths": "one"}),
             json!({"max_gpu_sessions": 9}),
             json!({"no_such_key": 1}),
             json!({"persist": true}),

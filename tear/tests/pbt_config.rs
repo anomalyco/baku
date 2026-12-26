@@ -5,10 +5,10 @@
 //! - BaConfig is JSON with every field defaulted: save_to then load_file round-trips any config,
 //!   the file is pretty JSON with a trailing newline, a missing/blank file is the default, a
 //!   missing field takes its default and an unknown field is ignored.
-//! - ENV_OVERRIDES lists, in order, the 16 canonical BAKU_* variables mapped by name to
+//! - ENV_OVERRIDES lists, in order, the 14 canonical BAKU_* variables mapped by name to
 //!   gpu, default_engine, cycles_device, cache_dir, default_timeout_ms, idle_shutdown_secs,
-//!   render_stall_secs, log_level, shader_cache_size, gpu_slots, gpu_min_free_mib, gpu_slot_prefix, gpu_slots_for_cpu_renders, script_max_source_bytes
-//!   script_module_paths (the platform's path list, empty entries dropped) and tasks.
+//!   render_stall_secs, log_level, shader_cache_size, gpu_slots, gpu_min_free_mib,
+//!   gpu_slot_prefix, gpu_slots_for_cpu_renders and tasks.
 //! - Precedence is environment over file over default. Values are trimmed first. Booleans accept
 //!   1/true/yes/on and 0/false/no/off case-insensitively; integer fields parse as integers of
 //!   their field type (Rust's FromStr: decimal digits, optional '+'); text fields reject an
@@ -21,7 +21,7 @@
 //! never read or written.
 
 use ba_protocol::config::{
-    DEFAULT_GPU_SLOTS, DEFAULT_SCRIPT_MAX_SOURCE_BYTES, DEFAULT_SHADER_CACHE_SIZE,
+    DEFAULT_GPU_SLOTS, DEFAULT_SHADER_CACHE_SIZE,
     FILE_ROLLBACK_MAX_BYTES_CEILING, MAX_GPU_SESSIONS_CEILING, MAX_PARKED_BYTES_CEILING,
     PARKED_TTL_SECS_CEILING,
 };
@@ -73,8 +73,6 @@ enum Kind {
     Text,
     /// An optional path (cache_dir, gpu_slot_prefix): empty is None.
     CacheDir,
-    /// A list of paths (script_module_paths): the platform's separator, empty entries dropped.
-    PathList,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -106,16 +104,6 @@ const KEYS: &[KeySpec] = &[
         "gpu_slots_for_cpu_renders",
         Kind::Bool,
     ),
-    key(
-        "BAKU_SCRIPT_MAX_SOURCE_BYTES",
-        "script_max_source_bytes",
-        Kind::U64,
-    ),
-    key(
-        "BAKU_SCRIPT_MODULE_PATHS",
-        "script_module_paths",
-        Kind::PathList,
-    ),
     key("BAKU_TASKS", "tasks", Kind::Bool),
 ];
 
@@ -126,7 +114,6 @@ enum RefValue {
     UInt(u64),
     Text(String),
     CacheDir(Option<PathBuf>),
-    Paths(Vec<PathBuf>),
 }
 
 impl RefValue {
@@ -140,12 +127,6 @@ impl RefValue {
             RefValue::Text(v) => Value::String(v.clone()),
             RefValue::CacheDir(Some(path)) => Value::String(path.display().to_string()),
             RefValue::CacheDir(None) => Value::Null,
-            RefValue::Paths(paths) => Value::Array(
-                paths
-                    .iter()
-                    .map(|p| Value::String(p.display().to_string()))
-                    .collect(),
-            ),
         }
     }
 }
@@ -168,8 +149,6 @@ fn reference_default(env: &str) -> RefValue {
         "BAKU_GPU_SLOT_PREFIX" => RefValue::CacheDir(None),
         "BAKU_GPU_SLOTS_FOR_CPU_RENDERS" => RefValue::Bool(false),
         "BAKU_TASKS" => RefValue::Bool(true),
-        "BAKU_SCRIPT_MAX_SOURCE_BYTES" => RefValue::UInt(DEFAULT_SCRIPT_MAX_SOURCE_BYTES),
-        "BAKU_SCRIPT_MODULE_PATHS" => RefValue::Paths(Vec::new()),
         other => panic!("unknown reference key {other}"),
     }
 }
@@ -190,8 +169,6 @@ fn field(config: &BaConfig, env: &str) -> RefValue {
         "BAKU_GPU_SLOT_PREFIX" => RefValue::CacheDir(config.gpu_slot_prefix.clone()),
         "BAKU_GPU_SLOTS_FOR_CPU_RENDERS" => RefValue::Bool(config.gpu_slots_for_cpu_renders),
         "BAKU_TASKS" => RefValue::Bool(config.tasks),
-        "BAKU_SCRIPT_MAX_SOURCE_BYTES" => RefValue::UInt(config.script_max_source_bytes),
-        "BAKU_SCRIPT_MODULE_PATHS" => RefValue::Paths(config.script_module_paths.clone()),
         other => panic!("unknown reference key {other}"),
     }
 }
@@ -230,13 +207,6 @@ fn parse_ref(kind: Kind, raw: &str) -> Result<RefValue, ()> {
         } else {
             Some(PathBuf::from(trimmed))
         })),
-        Kind::PathList => Ok(RefValue::Paths(
-            trimmed
-                .split(if cfg!(windows) { ';' } else { ':' })
-                .filter(|p| !p.is_empty())
-                .map(PathBuf::from)
-                .collect(),
-        )),
     }
 }
 
@@ -276,7 +246,6 @@ fn file_value(kind: Kind) -> Gen<RefValue> {
         Kind::Usize | Kind::U64 => r#gen::u64_range(0..=u64::MAX).map(RefValue::UInt),
         Kind::Text => text().map(RefValue::Text),
         Kind::CacheDir => r#gen::option(text().map(PathBuf::from)).map(RefValue::CacheDir),
-        Kind::PathList => path_list().map(RefValue::Paths),
     }
 }
 
@@ -286,11 +255,6 @@ fn gpu_mode() -> Gen<GpuMode> {
 
 fn gpu_from(on: bool) -> GpuMode {
     if on { GpuMode::On } else { GpuMode::Off }
-}
-
-/// Up to three paths, as a JSON file may list them.
-fn path_list() -> Gen<Vec<PathBuf>> {
-    r#gen::u8_range(0..=3).flat_map(|n| r#gen::vec(text().map(PathBuf::from), n as usize))
 }
 
 fn padded(raw: String, pad: u8) -> String {
@@ -316,9 +280,6 @@ fn env_raw(kind: Kind, valid_only: bool) -> Gen<String> {
         ]),
         Kind::Usize | Kind::U64 => r#gen::u64_range(0..=u64::MAX).map(|n| n.to_string()),
         Kind::Text | Kind::CacheDir => text(),
-        Kind::PathList => r#gen::u8_range(0..=3)
-            .flat_map(|n| r#gen::vec(r#gen::alphanumeric().min_len(1).max_len(8), n as usize))
-            .map(|parts| parts.join(if cfg!(windows) { ";" } else { ":" })),
     };
     let near_miss = r#gen::constant_from(
         [
@@ -398,12 +359,7 @@ fn config_gen() -> Gen<BaConfig> {
             r#gen::u64_range(0..=u64::MAX),
             r#gen::option(text().map(PathBuf::from)),
         )),
-        r#gen::tuple((
-            r#gen::bool(),
-            r#gen::u64_range(0..=201),
-            r#gen::u64_range(0..=u64::MAX),
-            path_list(),
-        )),
+        r#gen::tuple((r#gen::bool(), r#gen::u64_range(0..=201))),
         r#gen::tuple((
             r#gen::u64_range(1..=MAX_GPU_SESSIONS_CEILING as u64),
             r#gen::u64_range(0..=MAX_PARKED_BYTES_CEILING),
@@ -420,7 +376,7 @@ fn config_gen() -> Gen<BaConfig> {
             (gpu, default_engine, cycles_device),
             (cache_dir, default_timeout_ms, idle_shutdown_secs, log_level),
             (shader_cache_size, gpu_slots, gpu_min_free_mib, gpu_slot_prefix),
-            (gpu_slots_for_cpu_renders, priority, script_max_source_bytes, script_module_paths),
+            (gpu_slots_for_cpu_renders, priority),
             (max_gpu_sessions, max_parked_bytes, parked_ttl_secs),
             (tasks, file_rollback_max_bytes, render_stall_secs),
         )| BaConfig {
@@ -446,8 +402,6 @@ fn config_gen() -> Gen<BaConfig> {
                 .then(|| ("film-*".to_string(), priority as i32 - 100))
                 .into_iter()
                 .collect(),
-            script_max_source_bytes,
-            script_module_paths,
             file_rollback_max_bytes,
             tasks,
             // This generator models session settings, never worker activation.
@@ -642,7 +596,7 @@ fn invalid_raw(kind: Kind) -> &'static [&'static str] {
             "999999999999999999999999999999999",
         ],
         Kind::Text => &["", "   ", "\t\n"],
-        Kind::CacheDir | Kind::PathList => &[],
+        Kind::CacheDir => &[],
     }
 }
 

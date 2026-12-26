@@ -460,8 +460,7 @@ impl Default for HandlerRegistry {
 ///
 /// A dot descends one level (script.run's post.save). Post previews go through render.frame.
 /// `render.contact_sheet`'s `images` is a string, an array of strings or an array of
-/// `{path, frame}` rows; `script.run`'s `module_paths` and `config.set`'s
-/// `script_module_paths` are arrays of directories. All are expanded item by item.
+/// `{path, frame}` rows, expanded item by item.
 ///
 /// Script `fs` paths are deliberately absent: `script_fs` keeps them confined to the run's
 /// root and module paths, where `~` is just a file name.
@@ -479,7 +478,6 @@ pub const PATH_PARAMS: &[(&str, &str)] = &[
     ("camera.fit", "render"),
     ("config.set", "cache_dir"),
     ("config.set", "gpu_slot_prefix"),
-    ("config.set", "script_module_paths"),
     ("export.glb", "path"),
     ("image.stats", "path"),
     ("image.stats", "paths"),

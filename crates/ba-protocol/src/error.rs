@@ -121,7 +121,7 @@ impl ErrorCode {
             }
             Self::Timeout => "The command or job wait passed its deadline.",
             Self::ScriptError => {
-                "A script.run program threw an error no ba command raised (a TypeError, its own throw, a limit other than time)."
+                "A ba run / program.run program failed with an error no ba command raised (a compile error, runtime failure, or limit other than time)."
             }
             Self::InternalError => "Unexpected daemon bug.",
         }

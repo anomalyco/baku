@@ -117,7 +117,7 @@ fn the_short_describe_always_shows_an_example_and_keeps_its_parameters() {
     // Showing the example takes no parameter name off the signature.
     for (command, param) in [
         ("program.run", "post_render"),
-        ("config.set", "script_module_paths"),
+        ("config.set", "log_level"),
         ("render.contact_sheet", "tile_height"),
     ] {
         let line = signature(command);

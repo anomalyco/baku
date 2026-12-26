@@ -2,13 +2,13 @@ use crate::schema::{CommandExample, CommandPlane, CommandSpec};
 use ba_protocol::config::{
     CYCLES_DEVICES, DEFAULT_FILE_ROLLBACK_MAX_BYTES, DEFAULT_GPU_SLOTS, DEFAULT_MAX_GPU_SESSIONS,
     DEFAULT_MAX_PARKED_BYTES, DEFAULT_PARKED_TTL_SECS, DEFAULT_RENDER_STALL_SECS,
-    DEFAULT_SCRIPT_MAX_SOURCE_BYTES, DEFAULT_SHADER_CACHE_SIZE, FILE_ROLLBACK_MAX_BYTES_CEILING,
-    HOST_POLICY_KEYS, MAX_GPU_SESSIONS_CEILING, MAX_PARKED_BYTES_CEILING, PARKED_TTL_SECS_CEILING,
-    SCRIPT_MAX_SOURCE_BYTES_CEILING, SHADER_CACHE_SIZE_CEILING,
+    DEFAULT_SHADER_CACHE_SIZE, FILE_ROLLBACK_MAX_BYTES_CEILING, HOST_POLICY_KEYS,
+    MAX_GPU_SESSIONS_CEILING, MAX_PARKED_BYTES_CEILING, PARKED_TTL_SECS_CEILING,
+    SHADER_CACHE_SIZE_CEILING,
 };
 use serde_json::{Value, json};
 
-const CONFIG_KEYS: [&str; 21] = [
+const CONFIG_KEYS: [&str; 19] = [
     "gpu",
     "default_engine",
     "cycles_device",
@@ -23,8 +23,6 @@ const CONFIG_KEYS: [&str; 21] = [
     "gpu_slot_prefix",
     "gpu_slots_for_cpu_renders",
     "gpu_priority",
-    "script_max_source_bytes",
-    "script_module_paths",
     "file_rollback_max_bytes",
     "tasks",
     "max_gpu_sessions",
@@ -130,25 +128,12 @@ fn config_properties() -> Value {
             "default": {},
             "description": "GPU admission priority by session: an exact session name or a prefix ending in '*' (the longest match wins) to -100..100, default 0. A waiting render goes before every waiting render of lower priority; under constant higher-priority load a lower one waits. Persist it ({\"film-*\": 10}) so it covers every matching session, restarts included."
         },
-        "script_max_source_bytes": {
-            "type": "integer",
-            "minimum": 1,
-            "maximum": SCRIPT_MAX_SOURCE_BYTES_CEILING,
-            "default": DEFAULT_SCRIPT_MAX_SOURCE_BYTES,
-            "description": "Cap on program source UTF-8 bytes. Env BAKU_SCRIPT_MAX_SOURCE_BYTES."
-        },
         "file_rollback_max_bytes": {
             "type": "integer",
             "minimum": 0,
             "maximum": FILE_ROLLBACK_MAX_BYTES_CEILING,
             "default": DEFAULT_FILE_ROLLBACK_MAX_BYTES,
             "description": "Cap on the previous contents kept of overwritten files for rollback and snapshot.restore."
-        },
-        "script_module_paths": {
-            "type": "array",
-            "items": {"type": "string"},
-            "default": [],
-            "description": "Read-only directories for auxiliary module paths. Env BAKU_SCRIPT_MODULE_PATHS (';' on Windows, ':' on Unix)."
         },
         "max_gpu_sessions": {
             "type": "integer",
@@ -257,10 +242,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 },
                 "required": ["updated", "config"]
             }),
-            // The first example's keys lead the short signature: 23 parameters don't all fit,
-            // and script_module_paths is the one an agent most needs to know about.
+            // The first example's keys lead the short signature: all parameters don't fit.
             examples: vec![
-                CommandExample { params: json!({"script_module_paths": []}), note: "Clear configured module search directories.".into() },
                 CommandExample { params: json!({"log_level": "debug"}), note: "Verbose logs.".into() },
                 CommandExample { params: json!({"default_timeout_ms": 1800000, "idle_shutdown_secs": 0}), note: "Allow 30-minute commands and keep the daemon alive.".into() },
             ],

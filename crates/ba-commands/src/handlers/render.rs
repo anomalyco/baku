@@ -6410,7 +6410,7 @@ fn plan_shot_tiles(
             ErrorCode::InvalidState,
             format!("No shots in frames {start}..{end}: no timeline marker has a renderable camera bound"),
         )
-        .with_hint("Markers exist only in the scene: bind a camera to a timeline marker from script.run (D and C); scene.inspect lists the objects and cameras.")
+        .with_hint("Markers exist only in the scene: bind a camera to a timeline marker from ba run / program.run; scene.inspect lists the objects and cameras.")
         .with_details(json!({"skipped_markers": skipped.len()})));
     }
     let mut tiles = Vec::new();

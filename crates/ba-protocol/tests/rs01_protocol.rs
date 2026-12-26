@@ -202,8 +202,6 @@ fn config_json_roundtrip_defaults_and_env_overrides() {
         gpu_slot_prefix: Some(dir.join("gpu-slot")),
         gpu_slots_for_cpu_renders: true,
         gpu_priority: [("film-*".to_string(), 10)].into_iter().collect(),
-        script_max_source_bytes: 2 << 20,
-        script_module_paths: vec![dir.join("kit")],
         tasks: false,
         ..BaConfig::default()
     };
@@ -321,14 +319,6 @@ fn config_json_roundtrip_defaults_and_env_overrides() {
     assert_eq!(config.shader_cache_size, 0);
 
     let mut config = BaConfig::default();
-    config
-        .apply_env_overrides_with(|name| {
-            (name == "BAKU_SCRIPT_MAX_SOURCE_BYTES").then(|| "2048".to_string())
-        })
-        .unwrap();
-    assert_eq!(config.script_max_source_bytes, 2048);
-
-    let mut config = BaConfig::default();
     assert_eq!((config.gpu_slots, config.gpu_min_free_mib), (2, 0));
     config
         .apply_env_overrides_with(|name| match name {
@@ -355,7 +345,7 @@ fn config_json_roundtrip_defaults_and_env_overrides() {
         .unwrap();
     assert_eq!(config.render_stall_secs, 0);
 
-    assert_eq!(ENV_OVERRIDES.len(), 16);
+    assert_eq!(ENV_OVERRIDES.len(), 14);
     assert!(BaConfig::config_path().ends_with("config.json"));
 
     let _ = fs::remove_dir_all(&dir);

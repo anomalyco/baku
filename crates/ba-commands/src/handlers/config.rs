@@ -45,8 +45,6 @@ pub const KEYS: &[&str] = &[
     "gpu_slot_prefix",
     "gpu_slots_for_cpu_renders",
     "gpu_priority",
-    "script_max_source_bytes",
-    "script_module_paths",
     "file_rollback_max_bytes",
     "tasks",
 ];
@@ -74,8 +72,6 @@ pub const ENV_KEYS: &[(&str, &str)] = &[
         "BAKU_GPU_SLOTS_FOR_CPU_RENDERS",
         "gpu_slots_for_cpu_renders",
     ),
-    ("BAKU_SCRIPT_MAX_SOURCE_BYTES", "script_max_source_bytes"),
-    ("BAKU_SCRIPT_MODULE_PATHS", "script_module_paths"),
     ("BAKU_TASKS", "tasks"),
 ];
 
@@ -220,25 +216,16 @@ fn expand_config_paths(cfg: &mut BaConfig) {
     if let Some(prefix) = &mut cfg.gpu_slot_prefix {
         *prefix = ba_protocol::platform::expand_home(&prefix.to_string_lossy());
     }
-    for dir in &mut cfg.script_module_paths {
-        *dir = ba_protocol::platform::expand_home(&dir.to_string_lossy());
-    }
 }
 
 fn parse_env_value(key: &str, raw: &str) -> Option<Value> {
     match key {
-        "script_module_paths" => Some(json!(
-            std::env::split_paths(raw)
-                .map(|p| p.to_string_lossy().into_owned())
-                .collect::<Vec<_>>()
-        )),
         "default_timeout_ms"
         | "idle_shutdown_secs"
         | "render_stall_secs"
         | "shader_cache_size"
         | "gpu_slots"
         | "gpu_min_free_mib"
-        | "script_max_source_bytes"
         | "file_rollback_max_bytes" => raw.trim().parse::<u64>().ok().map(|n| json!(n)),
         "gpu" => ba_protocol::GpuMode::parse(raw).map(ba_protocol::GpuMode::to_json),
         "gpu_slots_for_cpu_renders" | "tasks" => match raw.trim().to_ascii_lowercase().as_str() {
@@ -317,17 +304,6 @@ pub fn apply_update(cfg: &mut BaConfig, key: &str, value: &Value) -> Result<(), 
             )?
         }
         "cycles_device" => cfg.cycles_device = as_choice(key, value, ba_protocol::CYCLES_DEVICES)?,
-        "script_module_paths" => {
-            let list = value
-                .as_array()
-                .ok_or_else(|| invalid(key, "expected an array of directory paths"))?;
-            // Paths arrive home-expanded (dispatch for config.set, expand_config_paths
-            // for the file and environment).
-            cfg.script_module_paths = list
-                .iter()
-                .map(|p| as_string(key, p).map(PathBuf::from))
-                .collect::<Result<_, _>>()?;
-        }
         "cache_dir" => {
             if value.is_null() {
                 cfg.cache_dir = None;
@@ -382,14 +358,6 @@ pub fn apply_update(cfg: &mut BaConfig, key: &str, value: &Value) -> Result<(), 
                     Ok((pattern.clone(), n as i32))
                 })
                 .collect::<Result<_, CommandError>>()?;
-        }
-        "script_max_source_bytes" => {
-            cfg.script_max_source_bytes = as_number(
-                key,
-                value,
-                1,
-                ba_protocol::config::SCRIPT_MAX_SOURCE_BYTES_CEILING,
-            )?
         }
         "file_rollback_max_bytes" => {
             cfg.file_rollback_max_bytes = as_number(
@@ -1042,16 +1010,12 @@ mod tests {
         let path = dir.join("config.json");
         fs::write(
             &path,
-            r#"{"cache_dir": "~/ba-cache", "gpu_slot_prefix": "~/ba-slot", "script_module_paths": ["~/ba-mods", "/tmp"]}"#,
+            r#"{"cache_dir": "~/ba-cache", "gpu_slot_prefix": "~/ba-slot"}"#,
         )
         .unwrap();
         let (cfg, _) = load_config_from(path.clone());
         assert_eq!(cfg.cache_dir, Some(home.join("ba-cache")));
         assert_eq!(cfg.gpu_slot_prefix, Some(home.join("ba-slot")));
-        assert_eq!(
-            cfg.script_module_paths,
-            vec![home.join("ba-mods"), PathBuf::from("/tmp")]
-        );
         // ~user/... and a ~ inside a path stay as written.
         fs::write(
             &path,
@@ -1065,11 +1029,11 @@ mod tests {
         let mut cfg = BaConfig::default();
         apply_env_overrides(&mut cfg, |key| match key {
             "BAKU_CACHE_DIR" => Some("~/ba-env-cache".to_string()),
-            "BAKU_SCRIPT_MODULE_PATHS" => Some("~/ba-env-mods".to_string()),
+            "BAKU_GPU_SLOT_PREFIX" => Some("~/ba-env-slot".to_string()),
             _ => None,
         });
         assert_eq!(cfg.cache_dir, Some(home.join("ba-env-cache")));
-        assert_eq!(cfg.script_module_paths, vec![home.join("ba-env-mods")]);
+        assert_eq!(cfg.gpu_slot_prefix, Some(home.join("ba-env-slot")));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1079,16 +1043,14 @@ mod tests {
         let applied = apply_env_overrides(&mut cfg, |key| match key {
             "BAKU_GPU_SLOTS" => Some("9".to_string()),
             "BAKU_IDLE_SHUTDOWN_SECS" => Some("0".to_string()),
-            "BAKU_SCRIPT_MAX_SOURCE_BYTES" => Some("1024".to_string()),
             "BAKU_LOG_LEVEL" => Some("debug".to_string()),
             _ => None,
         });
         assert_eq!(cfg.gpu_slots, 9);
         assert_eq!(cfg.idle_shutdown_secs, 0);
-        assert_eq!(cfg.script_max_source_bytes, 1024);
         assert_eq!(cfg.log_level, "debug");
         assert_eq!(applied["BAKU_GPU_SLOTS"], "9");
-        assert_eq!(applied.len(), 4);
+        assert_eq!(applied.len(), 3);
     }
 
     #[test]

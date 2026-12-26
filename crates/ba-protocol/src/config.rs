@@ -29,8 +29,6 @@ pub const ENV_OVERRIDES: &[&str] = &[
     "BAKU_GPU_MIN_FREE_MIB",
     "BAKU_GPU_SLOT_PREFIX",
     "BAKU_GPU_SLOTS_FOR_CPU_RENDERS",
-    "BAKU_SCRIPT_MAX_SOURCE_BYTES",
-    "BAKU_SCRIPT_MODULE_PATHS",
     "BAKU_TASKS",
 ];
 
@@ -137,11 +135,6 @@ pub struct GpuDecision {
     pub reason: String,
 }
 
-/// Default cap on a script.run program's source (config script_max_source_bytes).
-pub const DEFAULT_SCRIPT_MAX_SOURCE_BYTES: u64 = 64 << 20;
-/// Hard ceiling for config script_max_source_bytes.
-pub const SCRIPT_MAX_SOURCE_BYTES_CEILING: u64 = 1 << 30;
-
 /// Default cap on the bytes a session keeps to roll back the files it writes (config
 /// file_rollback_max_bytes), 4 GiB.
 pub const DEFAULT_FILE_ROLLBACK_MAX_BYTES: u64 = 4 << 30;
@@ -203,13 +196,8 @@ pub struct BaConfig {
     /// (the longest match wins), to a number in -100..=100 (default 0). A waiting render is
     /// admitted before every waiting render of lower priority.
     pub gpu_priority: std::collections::BTreeMap<String, i32>,
-    /// Cap in bytes on a script.run program's source and on each module file it imports.
-    pub script_max_source_bytes: u64,
-    /// Read-only directories script.run imports module files from (script.run module_paths
-    /// overrides them per call).
-    pub script_module_paths: Vec<PathBuf>,
     /// Cap in bytes on the previous contents a session keeps of the files it writes, to restore
-    /// them on a failed atomic script.run or a snapshot.restore.
+    /// them on a failed program.run or a snapshot.restore.
     pub file_rollback_max_bytes: u64,
     /// The task system (`ba task`, `put`, `wait`, `status`; MCP task, put, wait, status): when
     /// false none of it is registered and daemons record no job events.
@@ -248,8 +236,6 @@ impl Default for BaConfig {
             gpu_slot_prefix: None,
             gpu_slots_for_cpu_renders: false,
             gpu_priority: std::collections::BTreeMap::new(),
-            script_max_source_bytes: DEFAULT_SCRIPT_MAX_SOURCE_BYTES,
-            script_module_paths: Vec::new(),
             file_rollback_max_bytes: DEFAULT_FILE_ROLLBACK_MAX_BYTES,
             tasks: true,
             #[cfg(feature = "farm")]
@@ -544,15 +530,6 @@ impl BaConfig {
         }
         if let Some(value) = clean(&mut get, "BAKU_TASKS") {
             self.tasks = parse_bool("BAKU_TASKS", &value)?;
-        }
-        if let Some(value) = clean(&mut get, "BAKU_SCRIPT_MAX_SOURCE_BYTES") {
-            self.script_max_source_bytes = parse_env("BAKU_SCRIPT_MAX_SOURCE_BYTES", &value)?;
-        }
-        if let Some(value) = clean(&mut get, "BAKU_SCRIPT_MODULE_PATHS") {
-            // The platform's path list (':'-separated, ';' on Windows); empty entries are dropped.
-            self.script_module_paths = std::env::split_paths(&value)
-                .filter(|p| !p.as_os_str().is_empty())
-                .collect();
         }
         Ok(())
     }

@@ -2092,7 +2092,7 @@ mod tests {
 
     /// Write the same geometry for the independent CLI oracle and the
     /// standalone renderer. Emission is a BSG1 graph parameter; the oracle
-    /// assigns it through RNA in tests/aov_reference.js.
+    /// assigns it through RNA.
     #[test]
     #[ignore = "set BA_AOV_FIXTURE to an empty directory"]
     fn write_aov_fixture() -> Result<()> {

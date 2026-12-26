@@ -159,7 +159,7 @@ pub fn mesh_handle(engine: &NativeEngine, object_name: &str) -> Result<Handle, C
             return Err(invalid_state(format!(
                 "Object '{object_name}' is a {kind} object, not a mesh"
             ))
-            .with_hint("Use a mesh object, or build geometry from script.run.")
+            .with_hint("Use a mesh object, or build geometry from ba run / program.run.")
             .with_details(json!({"object": object_name, "type": kind})));
         }
     };
