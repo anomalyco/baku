@@ -1,4 +1,4 @@
-//! program.run: hot-load and run a Blood 0.0.20 program in-place on the warm session's NativeEngine.
+//! program.run: hot-load and run a Blood 0.0.23 program in-place on the warm session's NativeEngine.
 
 use crate::schema::{CommandExample, CommandPlane, CommandSpec};
 use serde_json::json;
@@ -7,8 +7,8 @@ pub fn specs() -> Vec<CommandSpec> {
     vec![CommandSpec {
         name: "program.run".into(),
         category: "program".into(),
-        summary: "Hot-load and run a Blood 0.0.20 program in-place on the warm session's NativeEngine, compiling source or a .blood file through the trusted blood cache and attaching rendered previews.".into(),
-        description: "Blood 0.0.20 source defines pub fn run(s: baku.Scene). Supply code (source via stdin) or path (a .blood file); CLI/MCP compiles the source into the trusted <runtime>/blood-cache/<blake3>.<dll> plugin and runs it against the warm session. Raw callers may pass plugin directly with a pre-compiled trusted cache path. The program executes in-place on the session's NativeEngine with full rollback on failure, then optional post_render still, contact-sheet views or sequence frames run on the warm live renderer. Rendered PNG paths are returned in artifacts and previews and attached by MCP as image blocks.".into(),
+        summary: "Hot-load and run a Blood 0.0.23 program in-place on the warm session's NativeEngine, compiling source or a .blood file through the trusted blood cache and attaching rendered previews.".into(),
+        description: "Blood 0.0.23 source defines pub fn run(s: baku.Scene). Supply code (source via stdin) or path (a .blood file); CLI/MCP compiles the source into the trusted <runtime>/blood-cache/<blake3>.<dll> plugin and runs it against the warm session. Raw callers may pass plugin directly with a pre-compiled trusted cache path. The program executes in-place on the session's NativeEngine with full rollback on failure, then optional post_render still, contact-sheet views or sequence frames run on the warm live renderer. Rendered PNG paths are returned in artifacts and previews and attached by MCP as image blocks.".into(),
         side_effects: "Changes the open scene in place; writes compiled plugins to the runtime blood cache and any requested render, sheet or sequence images.".into(),
         cost_hint: "Grows with program work and requested renders; the compiled plugin is cached by source hash.".into(),
         params_schema: json!({
@@ -17,8 +17,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 "code": {
                     "type": "string",
                     "minLength": 1,
-                    "title": "Blood 0.0.20 source with pub fn run(s: baku.Scene)",
-                    "description": "Blood 0.0.20 source containing pub fn run(s: baku.Scene). Supply exactly one of code, path or plugin."
+                    "title": "Blood 0.0.23 source with pub fn run(s: baku.Scene)",
+                    "description": "Blood 0.0.23 source containing pub fn run(s: baku.Scene). Supply exactly one of code, path or plugin."
                 },
                 "path": {
                     "type": "string",

@@ -17,7 +17,7 @@ fn primer() -> String {
 fn the_primer_keeps_every_turn_one_cue() {
     let text = primer();
     for cue in [
-        "program_run: Blood 0.0.20",
+        "program_run: Blood 0.0.23",
         "One round = one program_run against the warm session's NativeEngine",
         "camera_fit {reference:target, render:lastPng, apply:true}",
         "rms_px",
@@ -35,7 +35,7 @@ fn program_run_describes_code_path_and_plugin() {
     assert!(registry.get("script.run").is_none());
     assert!(registry.get("script.run_blood").is_none());
     let spec = registry.get("program.run").expect("program.run");
-    assert!(spec.summary.contains("Blood 0.0.20"), "{}", spec.summary);
+    assert!(spec.summary.contains("Blood 0.0.23"), "{}", spec.summary);
     for key in ["code", "path", "plugin", "render", "views"] {
         assert!(
             spec.params_schema["properties"].get(key).is_some(),

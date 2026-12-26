@@ -1,4 +1,4 @@
-//! Blood 0.0.20 hot-load compiler, ergonomic script trampoline, and BLAKE3 artifact cache.
+//! Blood 0.0.23 hot-load compiler, ergonomic script trampoline, and BLAKE3 artifact cache.
 //!
 //! Compiles zero-boilerplate `.blood` scripts (`pub fn run(s: baku.Scene) ...`) into
 //! compact C-ABI shared libraries (`<runtime>/blood-cache/<blake3>.<dll>`) exporting
@@ -69,7 +69,7 @@ const SCRIPT_PACKAGE_MANIFEST: &str = "Package {\n\
     } }\n\
 }\n";
 
-pub const EXPECTED_BLOOD_VERSION: &str = "0.0.20";
+pub const EXPECTED_BLOOD_VERSION: &str = "0.0.23";
 
 #[derive(Debug)]
 pub struct BloodCompileError {
@@ -1089,13 +1089,13 @@ mod tests {
         let te = err
             .downcast_ref::<BloodToolchainError>()
             .expect("should return structured BloodToolchainError");
-        assert!(te.message.contains("0.0.20"), "{}", te.message);
+        assert!(te.message.contains("0.0.23"), "{}", te.message);
         assert!(te.message.contains("blood 0.0.21"), "{}", te.message);
         assert!(te.fix_hint.contains("BLOOD"), "{}", te.fix_hint);
         assert!(te.fix_hint.contains("BA_BLOOD_BIN"), "{}", te.fix_hint);
         assert!(te.fix_hint.contains("PATH"), "{}", te.fix_hint);
         assert!(
-            te.fix_hint.contains("blood-0.0.20"),
+            te.fix_hint.contains("blood-0.0.23"),
             "{}",
             te.fix_hint
         );

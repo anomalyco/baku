@@ -6,7 +6,7 @@ use crate::output;
 use ba_spec::{CommandSpec, SpecRegistry, describe};
 use serde_json::{Value, json};
 
-const STUDIO: &str = r#"Baku — Blood 0.0.20 3D, simulation, rendering & media engine
+const STUDIO: &str = r#"Baku — Blood 0.0.23 3D, simulation, rendering & media engine
 
 Quick start (`ba run` — cached compile, atomic rollback, inline QA, zero env vars needed):
 cat <<'EOF' > scene.blood
@@ -49,11 +49,11 @@ Guide sections (`ba guide <section>` or `ba guide --list`):
 pub(crate) fn help_text() -> String {
     let mut text = format!(
         r#"Baku CLI (ba {}) - native, agent-first 3D, texture, simulation, rendering
-and media engine. Author scenes in Blood 0.0.20 (`ba run *.blood`) or drive
+and media engine. Author scenes in Blood 0.0.23 (`ba run *.blood`) or drive
 native CLI/GPU tools directly. Compatible with .blend files (--native-strict
 keeps a session in process).
 
-Quick start: Blood 0.0.20 direct-engine scripting
+Quick start: Blood 0.0.23 direct-engine scripting
   ba run scene.blood --render hero.png --spp 32 --out model.glb --device GPU
   ba program.run --path scene.blood --render hero.png --device GPU
   ba guide              # Single Baku guide (quickstart, SDK, edit, physics)
@@ -115,7 +115,7 @@ Global flags (anywhere before --)
   -V, --version            Print the version
 
 Environment
-  BLOOD / BA_BLOOD_BIN     Override the Blood 0.0.20 compiler binary
+  BLOOD / BA_BLOOD_BIN     Override the Blood 0.0.23 compiler binary
   BAKU_GPU=auto|1|0        Select daemon GPU support
   BAKU_DAEMON_BIN          Override the daemon executable
   BAKU_CONFIG              Override the config file path

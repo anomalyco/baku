@@ -1417,7 +1417,7 @@ fn legacy_instructions_leave_out_the_stateless_guide() {
     );
     let modern = replies[0]["result"]["instructions"].as_str().unwrap();
     for rule in [
-        "program_run: Blood 0.0.20",
+        "program_run: Blood 0.0.23",
         "One round = one program_run",
         "details.fix",
         "render_contact_sheet",
@@ -1431,7 +1431,7 @@ fn legacy_instructions_leave_out_the_stateless_guide() {
         "await tools.baku.<tool>(args)",
         r#"{"errors":true}"#,
         "isError",
-        "program_run: Blood 0.0.20",
+        "program_run: Blood 0.0.23",
     ] {
         assert!(modern.contains(text) && legacy.contains(text), "{text}");
         assert!(

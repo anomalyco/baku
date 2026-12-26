@@ -237,8 +237,11 @@ if [ -n "${BLOOD:-}" ]; then
     "$BLOOD" check
     "$BLOOD" lint
     LIBRARY_PATH="$sdk/lib" "$BLOOD" build baku.main -o smoke
-    if [ "$PLATFORM" = linux-x64 ]; then ln -sfn ../lib lib; fi
-    env -i PATH=/usr/bin:/bin HOME="$PWD" ./smoke
+    if [ "$PLATFORM" = linux-x64 ]; then
+      env -i PATH=/usr/bin:/bin HOME="$PWD" LD_LIBRARY_PATH="$sdk/lib" ./smoke
+    else
+      env -i PATH=/usr/bin:/bin HOME="$PWD" ./smoke
+    fi
   )
   [ -z "$cycles" ] || [ -s "$blood/beauty.exr" ] || die "The Blood smoke did not render with the bundled worker"
   echo "Blood bindings: checked, linted, built and run with $("$BLOOD" --version)"

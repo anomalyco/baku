@@ -31,13 +31,7 @@ Package {
                 "-Wl,-rpath,@loader_path/../lib"
             ]
         }
-        linux: Link {
-            libs: ["ba_ffi"]
-            ld_flags: [
-                "-Wl,-rpath,$$ORIGIN"
-                "-Wl,-rpath,$$ORIGIN/lib"
-            ]
-        }
+        linux: Link { libs: ["ba_ffi"] }
         windows: Link { libs: ["ba_ffi.dll"] }
     } }
 }

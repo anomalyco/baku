@@ -1,11 +1,11 @@
 ---
 name: baku
-description: Native agent-first 3D engine. Use `ba run` (Blood 0.0.20) for modeling, PBR, shaders, animation, GPU snow/fluid/cloth/rigid physics, Cycles rendering, baking, and `ba edit` for video, contact sheets, and audio mastering.
+description: Native agent-first 3D engine. Use `ba run` (Blood 0.0.23) for modeling, PBR, shaders, animation, GPU snow/fluid/cloth/rigid physics, Cycles rendering, baking, and `ba edit` for video, contact sheets, and audio mastering.
 ---
 
 # Baku
 
-Author 3D scenes in Blood 0.0.20 with `use baku;` — Z-up, meters, XYZ Euler radians, scene-linear RGB (`baku.srgb` for swatches). Run with `ba run`: cached compile, atomic rollback on error, inline QA, OIDN on, zero env vars required.
+Author 3D scenes in Blood 0.0.23 with `use baku;` — Z-up, meters, XYZ Euler radians, scene-linear RGB (`baku.srgb` for swatches). Run with `ba run`: cached compile, atomic rollback on error, inline QA, OIDN on, zero env vars required.
 
 ## Discovery (tiered)
 

@@ -1,4 +1,4 @@
-//! Tiered, self-contained CLI documentation for Blood 0.0.20 direct-engine workflows.
+//! Tiered, self-contained CLI documentation for Blood 0.0.23 direct-engine workflows.
 //! Kept out of the MCP tool catalog so tools/list pays zero extra bytes.
 
 const MANIFEST: &str = r##"Baku guide sections (run: ba guide <section>)
@@ -17,7 +17,7 @@ const MANIFEST: &str = r##"Baku guide sections (run: ba guide <section>)
   all        Concatenation of all sections
 "##;
 
-const BLOOD: &str = r##"blood — Baku Blood 0.0.20 direct-engine SDK (`ba run *.blood` & `ba program.run`)
+const BLOOD: &str = r##"blood — Baku Blood 0.0.23 direct-engine SDK (`ba run *.blood` & `ba program.run`)
 
 WORKFLOW (cached compile, atomic rollback on error, multi-file modules & zero-recompile CLI args):
   ba run scene.blood --render hero.png --spp 32 --device GPU
@@ -26,7 +26,7 @@ WORKFLOW (cached compile, atomic rollback on error, multi-file modules & zero-re
   ba run relight.blood --session s01 --render after.png --spp 64 --device GPU
   ba program.run --path scene.blood --render hero.png --device GPU
   CLI args in Blood: baku.arg(k), arg_str(k,d), arg_u32(k,d), arg_i32(k,d), arg_f32(k,d), arg_bool(k,d).
-  (Override compiler path via BLOOD=... or BA_BLOOD_BIN=...; expects blood 0.0.20.)
+  (Override compiler path via BLOOD=... or BA_BLOOD_BIN=...; expects blood 0.0.23.)
 
 ENTRYPOINT & RETURN-TYPE RULE:
   use baku;
@@ -646,9 +646,9 @@ Verify, inspect & export:
   ba edit export --project reel --out take_pkg --format take
 "##;
 
-const RUN: &str = r##"run — single-command Blood 0.0.20 workflow
+const RUN: &str = r##"run — single-command Blood 0.0.23 workflow
 Usage: ba run <program.blood | dir/ | -> [options] [-- key=val ...]
-  Compiles Blood 0.0.20 source into a cached plugin, executes `pub fn run(s: baku.Scene)`
+  Compiles Blood 0.0.23 source into a cached plugin, executes `pub fn run(s: baku.Scene)`
   atomically (with rollback on error), appends inline QA, and optionally renders/exports.
   Pass `--session NAME` to reuse a warm `ba-daemon` + warm Cycles worker.
 

@@ -12,7 +12,7 @@ Model
   same params, results and errors as CLI `ba render.frame --frame 12`, MCP tool render_frame
   (dots become _).
   Open a .blend once. Edit the live scene with
-  Blood 0.0.20 programs via `ba run scene.blood` or `program.run`, save,
+  Blood 0.0.23 programs via `ba run scene.blood` or `program.run`, save,
   render, look at the images. Never reopen a source .blend twice.
   A round is one program.run (or `ba run scene.blood`) against the warm session's NativeEngine.
   Pass code or path (a .blood file defining `pub fn run(s: baku.Scene)`) with optional render/views.
@@ -427,7 +427,7 @@ CLI
 ba --session s1 run scene.blood --render /path/to/r1.png
 ba --session s1 program.run --path scene.blood --render /path/to/r1.png
 ```
-  `ba run <file.blood>` (or `ba program.run`) compiles and executes Blood 0.0.20 in-place on the warm session; out.previews holds rendered previews.
+  `ba run <file.blood>` (or `ba program.run`) compiles and executes Blood 0.0.23 in-place on the warm session; out.previews holds rendered previews.
   Run `ba guide` (or `ba guide --list`) for the unified reference and sections (`run`, `edit`, `shape`, `materials`, `shaders`, `bake`, `assets`, `snow`, `fluid`, `rig`, `scene`, `qa`).
   Flags are snake_case as in the schema (--module_paths, --tile_width). After a ba update:
   session.save, then ba daemon restart --session <name>, and session.open the file again.
@@ -483,7 +483,7 @@ MCP primer
   Results: structuredContent, text, images. isError: code then JSON; Code Mode throws the text.
   ba_describe {"command":"render.frame","full":true} for schemas/examples, {"errors":true} for codes.
   RNA: schema_search, schema_describe.
-  program_run: Blood 0.0.20 (`pub fn run(s: baku.Scene)`), pass code or path with optional render/views/size/spp/device.
+  program_run: Blood 0.0.23 (`pub fn run(s: baku.Scene)`), pass code or path with optional render/views/size/spp/device.
   One round = one program_run against the warm session's NativeEngine, with atomic rollback on failure and automatic preview attachment.
   Before Cycles, check geometry/motion with preset:"workbench" or render_contact_sheet; render_sequence for animation.
   Cuts/audio/MP4: ba edit; GPU pool: ba worker (topics edit, farm).

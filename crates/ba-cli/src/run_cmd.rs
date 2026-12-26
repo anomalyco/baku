@@ -1,5 +1,5 @@
 //! Single-command transactional `ba run <program.blood|->` and `ba program.run` workflow.
-//! Compiles Blood 0.0.20 programs into `<runtime>/blood-cache/` and executes them in-place
+//! Compiles Blood 0.0.23 programs into `<runtime>/blood-cache/` and executes them in-place
 //! on `ba-daemon`'s warm `NativeEngine` via `BaHostApi`.
 
 use crate::{blood_compile, client, error::CliError, native, output, session};

@@ -10,7 +10,7 @@ use ba_spec::SpecRegistry;
 fn the_instructions_carry_the_primer_recipes() {
     let text = instructions();
     for cue in [
-        "program_run: Blood 0.0.20",
+        "program_run: Blood 0.0.23",
         "One round = one program_run against the warm session's NativeEngine",
         "A job holds its session; work in another",
         "{code,fix_hint,retryable,details}",
@@ -36,7 +36,7 @@ fn the_listed_schemas_describe_program_run_and_camera_fit() {
     assert!(
         prog["properties"]["code"]["description"]
             .as_str()
-            .is_some_and(|d| d.contains("Blood 0.0.20")),
+            .is_some_and(|d| d.contains("Blood 0.0.23")),
         "{prog}"
     );
     let fit = input_schema(registry.get("camera.fit").expect("camera.fit"));

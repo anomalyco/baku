@@ -115,13 +115,13 @@ test "image handles, float samples, UDIM, UV seams and photo reprojection" {
             Photo { image: rect, eye: [0.5,0.0,3.0], target: [0.0,0.0,0.0], up: [0.0,1.0,0.0], focal: [30.0,30.0] }
         ],32,2)?
         assert bake.coverage_pct > 80.0
-        bake.albedo.save_png(".blood/albedo.png")?
-        let stats = image_stats(".blood/albedo.png")?
+        bake.albedo.save_png(".test-out/albedo.png")?
+        let stats = image_stats(".test-out/albedo.png")?
         assert stats.width == 32 && stats.std_luma > 0.01
         s.lint()?
         s.shot(Shot { frame: 0, name: "Top", camera: camera(50.0).at(0.0,0.0,4.0) })?
-        s.render(Film { width: 48, height: 48, samples: 1 },".blood/udim.png",0)?
-        assert image_stats(".blood/udim.png")?.is_blank == 0
+        s.render(Film { width: 48, height: 48, samples: 1 },".test-out/udim.png",0)?
+        assert image_stats(".test-out/udim.png")?.is_blank == 0
     }
 }
 
@@ -164,17 +164,17 @@ test "rulers and visual diff measure the edit without changing the hero camera" 
         o.key_loc(0,0.0,0.0,0.0)?.key_loc(1,0.5,0.0,0.0)?
         s.sky(0.3,0.4,0.5)?
         s.shot(Shot { frame: 0, name: "Hero", camera: camera(50.0) })?
-        s.render(f,".blood/a.png",0)?
-        s.views("four_angles",f,".blood/rulers.png",Views { rulers: true, targets: [s.find_mesh("Box")?] })?
-        let stats = image_stats(".blood/rulers.png")?
+        s.render(f,".test-out/a.png",0)?
+        s.views("four_angles",f,".test-out/rulers.png",Views { rulers: true, targets: [s.find_mesh("Box")?] })?
+        let stats = image_stats(".test-out/rulers.png")?
         assert stats.width > 192 && stats.height > 160 && stats.is_blank == 0
-        s.render(f,".blood/b.png",1)?
-        let diff = visual_diff(".blood/a.png",".blood/b.png",".blood/comparison.png")?
+        s.render(f,".test-out/b.png",1)?
+        let diff = visual_diff(".test-out/a.png",".test-out/b.png",".test-out/comparison.png")?
         assert diff.has_2d == 1 && diff.has_3d == 0 && diff.changed_pct > 1.0 && diff.ssim < 1.0
-        let frames = visual_diff_scenes(s,0,s,1,f,".blood/frames.png")?
+        let frames = visual_diff_scenes(s,0,s,1,f,".test-out/frames.png")?
         assert frames.has_3d == 1 && frames.bbox_3d[0] == -0.5 && frames.bbox_3d[3] == 1.0
         assert frames.mse == diff.mse
-        let same_pixels = image_diff(".blood/a.png",".blood/a.png",".blood/heat.png")?
+        let same_pixels = image_diff(".test-out/a.png",".test-out/a.png",".test-out/heat.png")?
         assert same_pixels.mse == 0.0 && same_pixels.has_2d == 0 && same_pixels.ssim > 0.99999
     }
 }
@@ -197,12 +197,12 @@ test "known RGB deltas retain precision and inclusive bounds" {
         defer s.close()?
         let a = s.image_from_rgba8("Black",2,1,[0,0,0,255, 0,0,0,255],ColorSpace {})?
         let b = s.image_from_rgba8("Split",2,1,[0,0,0,255, 255,255,255,255],ColorSpace {})?
-        a.save_png(".blood/black.png")?
-        b.save_png(".blood/split.png")?
-        let stats = image_stats(".blood/split.png")?
+        a.save_png(".test-out/black.png")?
+        b.save_png(".test-out/split.png")?
+        let stats = image_stats(".test-out/split.png")?
         assert stats.mean_luma > 0.49999 && stats.mean_luma < 0.50001 && stats.clipped_pct == 50.0
         assert stats.std_luma > 0.49999 && stats.std_luma < 0.50001 && stats.min_luma == 0.0
-        let d = image_diff(".blood/black.png",".blood/split.png",".blood/delta.png")?
+        let d = image_diff(".test-out/black.png",".test-out/split.png",".test-out/delta.png")?
         assert d.mse == 0.5 && d.mean_abs_diff == 0.5 && d.max_abs_diff == 1.0 && d.changed_pct == 50.0
         assert d.psnr_db > 3.01029 && d.psnr_db < 3.01031 && d.bbox_2d[0] == 1 && d.bbox_2d[2] == 1
     }
@@ -306,15 +306,15 @@ test "in-place mesh update, bmesh ops, modifier stack, typed matgraph, keyframed
         s.no_view_curves()?
         s.glare(GlareConfig { enabled: 1u32, threshold: 0.8, intensity: 0.35, size: 6u32 })?
         s.force_field(ForceField { kind: BA_FORCE_WIND, strength: 2.0, direction: [1.0, 0.0, 0.0] })?
-        s.export_asset(0u32, ".blood/sdk_roundtrip.obj")?
-        s.export_asset(0u32, ".blood/sdk_roundtrip.usda")?
-        let imp = s.import_asset(".blood/sdk_roundtrip.obj")?
+        s.export_asset(0u32, ".test-out/sdk_roundtrip.obj")?
+        s.export_asset(0u32, ".test-out/sdk_roundtrip.usda")?
+        let imp = s.import_asset(".test-out/sdk_roundtrip.obj")?
         assert imp.id == 0u32
         s.lint()?
     }
 }
 
-/// Type-checked exercise of the Blood 0.0.20 direct-engine scene/object/material/camera API surface.
+/// Type-checked exercise of the Blood 0.0.23 direct-engine scene/object/material/camera API surface.
 pub fn exercise_blood_020_direct_api(s: Scene) -> Option<Obj> needs { Baku } fails { BaError } {
     let info = s.scene_info()?
     let _ = info.object_count + info.mesh_count + info.material_count + info.light_count + info.camera_count + info.collection_count
@@ -364,7 +364,7 @@ pub fn exercise_blood_020_direct_api(s: Scene) -> Option<Obj> needs { Baku } fai
     found
 }
 
-test "Blood 0.0.20 ObjectKind and AlignMode map native discriminants" {
+test "Blood 0.0.23 ObjectKind and AlignMode map native discriminants" {
     assert object_kind_from_u32(BA_OBJ_UNKNOWN) == ObjectKind.Unknown
     assert object_kind_from_u32(BA_OBJ_MESH) == ObjectKind.Mesh
     assert object_kind_from_u32(BA_OBJ_CURVE) == ObjectKind.Curve
@@ -387,7 +387,7 @@ test "Blood 0.0.20 ObjectKind and AlignMode map native discriminants" {
     assert align_mode_to_u32(AlignMode.MaxToMin) == BA_ALIGN_MAX_TO_MIN
 }
 
-test "Blood 0.0.20 Bounds and SceneInfo expose size, center and engine metadata" {
+test "Blood 0.0.23 Bounds and SceneInfo expose size, center and engine metadata" {
     let b = Bounds { min: [-1.0f32, 2.0f32, 0.5f32], max: [3.0f32, 4.0f32, 2.5f32] }
     let sz = b.size()
     let ctr = b.center()
@@ -429,7 +429,7 @@ test "Blood 0.0.20 Bounds and SceneInfo expose size, center and engine metadata"
     assert bounds_ok
 }
 
-test "Blood 0.0.20 buffer helpers decode UTF-8 and NUL-separated lists" {
+test "Blood 0.0.23 buffer helpers decode UTF-8 and NUL-separated lists" {
     let hello: Vec<u8> = []
     hello.push(104u8)
     hello.push(105u8)

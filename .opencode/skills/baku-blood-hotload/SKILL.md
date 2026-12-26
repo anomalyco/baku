@@ -1,11 +1,11 @@
 ---
 name: baku-blood-hotload
-description: Warm-session iterative 3D authoring, GPU fluid/cloth/hair dynamics, Cycles lighting and visual QA via direct in-place Blood 0.0.20 execution (`ba run *.blood` + `dlopen` + `BaHostApi` ABI v3).
+description: Warm-session iterative 3D authoring, GPU fluid/cloth/hair dynamics, Cycles lighting and visual QA via direct in-place Blood 0.0.23 execution (`ba run *.blood` + `dlopen` + `BaHostApi` ABI v3).
 ---
 
 # Warm-Session Hot-Loaded Blood Scripting (`ba run *.blood`)
 
-Compile `.blood` scripts with `blood 0.0.20` into BLAKE3-cached shared libraries (`<runtime>/blood-cache/<blake3>.so` / `.dylib`) and `dlopen` them directly inside a warm `ba-daemon` session against the live in-memory `NativeEngine` — **direct in-place execution with zero scene conversion, zero full-scene reload, zero fluid re-solve, persistent warm `ba-cycles-worker --serve`, full static type-checking before mutating anything, and atomic rollback on any error**.
+Compile `.blood` scripts with `blood 0.0.23` into BLAKE3-cached shared libraries (`<runtime>/blood-cache/<blake3>.so` / `.dylib`) and `dlopen` them directly inside a warm `ba-daemon` session against the live in-memory `NativeEngine` — **direct in-place execution with zero scene conversion, zero full-scene reload, zero fluid re-solve, persistent warm `ba-cycles-worker --serve`, full static type-checking before mutating anything, and atomic rollback on any error**.
 
 Every run is transactional and in-place:
 - `checkpoint()` captures engine state atomically before the script mutates anything.
@@ -121,7 +121,7 @@ ba --session s01 export.glb --path model.glb
 Inside `.blood` scripts you also have direct zero-JSON FFI calls to `baku.visual_diff("before.png", "after.png", "diff.png")?`, `baku.image_stats("after.png")?`, `baku.clearance_exact(a, b)?`, `s.overlaps([a, b])?`, `obj.section(origin, normal)?`, `s.camera_fit(...)?`, and `cam.project(film, xyz)?`.
 
 ### 4. Atomic Rollback Guarantee
-- **Compile errors** (`blood 0.0.20` type/effect/syntax checks) fail fast with `BLOOD_COMPILE_ERROR` and exact `<file>.blood:LINE:COL` diagnostics before connecting to the session.
+- **Compile errors** (`blood 0.0.23` type/effect/syntax checks) fail fast with `BLOOD_COMPILE_ERROR` and exact `<file>.blood:LINE:COL` diagnostics before connecting to the session.
 - **Runtime errors** (`BaError` `?` propagation, Blood runtime traps like bounds/overflow/assert, or FFI panics) restore the run's atomic `checkpoint()`: deferred edits are discarded without flushing, and the warm session stays 100% bit-for-bit unchanged (`details.rolled_back == true`).
 
 ## Characters, Rigged Assets & `baku.humanoid` Interop

@@ -514,8 +514,13 @@ pub unsafe extern "C" fn ba_image_save_png(scene: u64, id: u32, path: *const c_c
     }
     boundary(|| {
         with(&SCENES, scene, |d| {
+            let out_path = unsafe { path_text(path)? };
+            let out = std::path::Path::new(&out_path);
+            if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
+                std::fs::create_dir_all(parent).map_err(engine)?;
+            }
             photo(image(d, id)?)?
-                .save_with_format(unsafe { path_text(path)? }, image::ImageFormat::Png)
+                .save_with_format(out, image::ImageFormat::Png)
                 .map_err(engine)
         })
     })

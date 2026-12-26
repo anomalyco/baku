@@ -11,7 +11,7 @@
 #   lib/edit/                private FFmpeg 8 runtime (libba_media) loaded by ba edit
 #   lib/license/             third-party attribution, including the vendored ufbx license
 #   skills/baku/             the Blood SDK agent skill (bindings/blood/SKILL.md + references/)
-#   bindings/blood/          the bundled Blood 0.0.20 SDK (*.blood, references/, examples/)
+#   bindings/blood/          the bundled Blood 0.0.23 SDK (*.blood, references/, examples/)
 #
 # into <out>/baku-<version>-<platform>.tar.zst (Linux) or .tar.xz (macOS, whose tar reads no zstd).
 # It refuses the package when any executable or library in it searches an absolute directory for

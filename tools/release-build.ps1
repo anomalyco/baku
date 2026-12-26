@@ -12,7 +12,7 @@ relocatable prefix:
   lib/edit/ba_media.dll           private FFmpeg 8 export-forwarder DLL loaded by ba edit
   lib/license/                    third-party attribution, including the vendored ufbx license
   skills/baku/                    the Blood SDK agent skill (bindings/blood/SKILL.md + references/)
-  bindings/blood/                 the bundled Blood 0.0.20 SDK (*.blood, references/, examples/)
+  bindings/blood/                 the bundled Blood 0.0.23 SDK (*.blood, references/, examples/)
 
 into <out>/baku-<version>-windows-x64.zip.
 

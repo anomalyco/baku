@@ -109,14 +109,16 @@ See [the film SDK](../../bindings/blood/SKILL.md) for scene authoring and Cycles
 
 Copy `bindings/blood/{assets,baku,film,fluid,model,objects,shader}.blood` into your host and include the C symbols
 from the example manifest in its FFI policy. The checked wrappers use `Baku`
-as an explicit service. The manifest's `Link` blocks use `libs: ["ba_ffi"]`
-and `ld_flags` with relative rpaths: `@executable_path/../lib` and
-`@loader_path/../lib` on macOS, and `$ORIGIN` plus `$ORIGIN/lib` on Linux.
-Place the built binary where those rpaths resolve the library (on macOS in a
-sibling directory of `lib/` such as `bin/`; on Linux in `lib/` or in a
-directory with a `lib` child pointing at the SDK's `lib`), and it loads the
-library without manual `LD_LIBRARY_PATH` or `DYLD_LIBRARY_PATH`. For C callers,
-`pkg-config --cflags --libs baku` embeds the SDK rpath the same way.
+as an explicit service. The manifest's `Link` blocks use `libs: ["ba_ffi"]`,
+with `ld_flags` setting `@executable_path/../lib` and
+`@loader_path/../lib` on macOS.
+On macOS, place the built binary in a sibling directory of `lib/` (such as
+`bin/`) so the `@executable_path/../lib` and `@loader_path/../lib` rpaths load
+the library without `DYLD_LIBRARY_PATH`. On Linux, Blood 0.0.23 refuses
+`$ORIGIN` in `package.blood` `ld_flags`, so pass `LD_LIBRARY_PATH="$sdk/lib"`
+(or install `libba_ffi.so` in a system library directory / run
+`patchelf --set-rpath '$ORIGIN/lib'`). For C callers,
+`pkg-config --cflags --libs baku` embeds the SDK rpath directly.
 
 With the prebuilt SDK:
 
@@ -130,9 +132,11 @@ cp -R "$sdk/bindings/blood/examples" "$out/"
   cd "$out"
   blood load . && blood check && blood lint
   LIBRARY_PATH="$sdk/lib" blood build baku.main -o smoke
-  # Keep a lib/ sibling pointing at the SDK library on Linux.
-  [ "$(uname -s)" != Linux ] || ln -sfn ../lib lib
-  env -i PATH=/usr/bin:/bin HOME="$PWD" ./smoke
+  if [ "$(uname -s)" = Linux ]; then
+    env -i PATH=/usr/bin:/bin HOME="$PWD" LD_LIBRARY_PATH="$sdk/lib" ./smoke
+  else
+    env -i PATH=/usr/bin:/bin HOME="$PWD" ./smoke
+  fi
 )
 ```
 
