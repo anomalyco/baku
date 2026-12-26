@@ -1528,7 +1528,7 @@ fn p_bh_08_direct_plugin_negotiation_and_abi_guard() {
 }
 
 /// P-BH-9 (P1-4): Blood `ba program.run` parameter parity with Rust `ba program.run` for
-/// `inputs`, `args`, `post_render`, `--denoise false`, `--include_qa false/true`, `--params`,
+/// `inputs`, `args`, `post_render`, `--denoise false`, `--include_qa false/true`, `--json`,
 /// and `--json`.
 #[test]
 fn p_bh_09_program_run_param_parity() {
@@ -1655,8 +1655,8 @@ fn p_bh_09_program_run_param_parity() {
         json!({"path": glb.to_string_lossy()}),
     );
 
-    // --json and --params with inputs, args, post_render, denoise=false, include_qa=false.
-    for (flag, box_name) in [("--json", "FromJsonP9"), ("--params", "FromParamsP9")] {
+    // --json with inputs, args, post_render, denoise=false, include_qa=false.
+    for (flag, box_name) in [("--json", "FromJsonP9")] {
         let payload = json!({
             "path": script_s,
             "inputs": [glb.to_string_lossy()],

@@ -1871,7 +1871,6 @@ fn subcommand_help_prints_usage_and_exits_zero() {
         (&["mcp", "--help"][..], "Usage: ba mcp "),
         (&["daemon", "-h"], "Usage: ba daemon "),
         (&["daemon", "start", "--help"], "Usage: ba daemon "),
-        (&["job", "--help"], "Usage: ba job "),
         (&["commands", "--help"], "Usage: ba commands"),
         (&["describe", "--help"], "Usage: ba describe "),
         (&["search", "-h"], "Usage: ba search "),
@@ -1886,7 +1885,7 @@ fn subcommand_help_prints_usage_and_exits_zero() {
         );
     }
     // A registry command under job/config prints its describe text instead.
-    let output = ba(runtime.path(), &["job", "list", "--help"]);
+    let output = ba(runtime.path(), &["job.list", "--help"]);
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     assert!(stdout_text(&output).starts_with("job.list"), "{output:?}");
 }

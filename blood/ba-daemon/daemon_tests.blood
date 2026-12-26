@@ -81,11 +81,9 @@ test "parse_args defaults with empty args and env" {
     assert opts.disable_extensions.is_empty()
 }
 
-test "parse_args applies env vars and BA_INIT_GPU deprecation" {
+test "parse_args applies env vars" {
     let env = EnvInput {
         baku_token: .Some("secret-tok"),
-        baku_gpu_set: false,
-        ba_init_gpu: .Some(" yes "),
         baku_idle_shutdown_secs: .Some(" 120 "),
         baku_config: .Some("/etc/baku/config.toml"),
         baku_runtime_dir: .Some("/tmp/baku-rt"),
@@ -95,20 +93,17 @@ test "parse_args applies env vars and BA_INIT_GPU deprecation" {
         assert false
         return
     }
-    assert warnings.len() == 1
-    assert warnings[0] == "[ba-daemon] warning: BA_INIT_GPU is deprecated; use BAKU_GPU instead"
+    assert warnings.is_empty()
     assert opts.has_token && opts.token == "secret-tok"
-    assert opts.gpu_set && opts.gpu && opts.gpu_reason == "env BA_INIT_GPU=yes"
+    assert !opts.gpu_set
     assert opts.has_idle_shutdown && opts.idle_shutdown_secs == 120
     assert opts.has_config && opts.config_path == "/etc/baku/config.toml"
     assert opts.has_runtime_root && opts.runtime_root == "/tmp/baku-rt"
 }
 
-test "parse_args ignores empty BAKU_TOKEN, invalid idle env, and BA_INIT_GPU when BAKU_GPU is set" {
+test "parse_args ignores empty BAKU_TOKEN and invalid idle env" {
     let env = EnvInput {
         baku_token: .Some(""),
-        baku_gpu_set: true,
-        ba_init_gpu: .Some("1"),
         baku_idle_shutdown_secs: .Some("not-a-number"),
         baku_config: .Some("   "),
         baku_runtime_dir: .Some("  "),

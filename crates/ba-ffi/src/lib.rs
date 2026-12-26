@@ -443,7 +443,7 @@ struct Document {
 pub(crate) fn canonical_render_engine(raw: &str) -> Result<&'static str> {
     match raw {
         "CYCLES" => Ok("CYCLES"),
-        "BLENDER_EEVEE" | "BLENDER_EEVEE_NEXT" | "EEVEE" => Ok("BLENDER_EEVEE"),
+        "BLENDER_EEVEE" | "EEVEE" => Ok("BLENDER_EEVEE"),
         "BLENDER_WORKBENCH" | "WORKBENCH" => Ok("BLENDER_WORKBENCH"),
         _ => Err(invalid(&format!(
             "unsupported render engine '{raw}'; expected CYCLES, BLENDER_EEVEE or BLENDER_WORKBENCH"

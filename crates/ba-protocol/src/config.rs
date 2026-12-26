@@ -479,10 +479,6 @@ impl BaConfig {
         if let Some(value) = clean(&mut get, "BAKU_GPU") {
             self.gpu = parse_gpu("BAKU_GPU", &value)?;
             self.gpu_env = Some(format!("BAKU_GPU={value}"));
-        } else if let Some(value) = clean(&mut get, "BA_INIT_GPU") {
-            eprintln!("[baku] warning: BA_INIT_GPU is deprecated; use BAKU_GPU instead");
-            self.gpu = parse_gpu("BA_INIT_GPU", &value)?;
-            self.gpu_env = Some(format!("BA_INIT_GPU={value}"));
         }
         if let Some(value) = clean(&mut get, "BAKU_DEFAULT_ENGINE") {
             self.default_engine = require_non_empty("BAKU_DEFAULT_ENGINE", value)?;

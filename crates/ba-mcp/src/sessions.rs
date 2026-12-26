@@ -181,10 +181,14 @@ pub(crate) fn call(
     } else {
         None
     };
-    // Validate on a copy before allocating. Forward the original so the daemon can
-    // still return its normal deprecation notices.
+    // Validate on a copy before allocating.
     let mut canonical = args.clone();
-    ba_spec::deprecated::canonicalize(command, &mut canonical).map_err(invalid)?;
+    if matches!(command, "render.frame" | "render.sequence")
+        && let Some(Value::String(engine)) = canonical.get_mut("engine")
+        && engine == "EEVEE"
+    {
+        *engine = "BLENDER_EEVEE".to_owned();
+    }
     ba_spec::coerce_params(&mut canonical, &spec.params_schema);
     ba_spec::check(command, &canonical, &spec.params_schema)
         .map_err(|e| invalid(e.message).with_hint(e.hint).with_details(e.details))?;

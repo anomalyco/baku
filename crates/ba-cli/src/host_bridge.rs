@@ -1158,8 +1158,7 @@ pub fn run_command(globals: &Globals, command: &str, tokens: &[String]) -> i32 {
         }
     }
 
-    // Normalize the same unambiguous scalar strings as the daemon. Keep
-    // deprecated keys intact for the daemon's existing warning path.
+    // Normalize the same unambiguous scalar strings as the daemon.
     ba_spec::coerce_params(&mut params, &spec.params_schema);
     if command == "spatial.lasso" {
         for key in ["image", "cam_meta", "scene", "out_crop"] {

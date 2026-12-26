@@ -14,8 +14,7 @@
 //!   their field type (Rust's FromStr: decimal digits, optional '+'); text fields reject an
 //!   empty value; cache_dir and gpu_slot_prefix map empty to None. gpu also accepts auto (its
 //!   default; JSON "auto", true or false).
-//! - An invalid value is ConfigError::InvalidEnv naming the variable. BA_INIT_GPU is a deprecated
-//!   alias for BAKU_GPU and loses when both are set.
+//! - An invalid value is ConfigError::InvalidEnv naming the variable.
 //!
 //! Overrides go through apply_env_overrides_with and a closure only; the process environment is
 //! never read or written.
@@ -251,10 +250,6 @@ fn file_value(kind: Kind) -> Gen<RefValue> {
 
 fn gpu_mode() -> Gen<GpuMode> {
     r#gen::constant_from(vec![GpuMode::Auto, GpuMode::On, GpuMode::Off])
-}
-
-fn gpu_from(on: bool) -> GpuMode {
-    if on { GpuMode::On } else { GpuMode::Off }
 }
 
 fn padded(raw: String, pad: u8) -> String {
@@ -640,71 +635,3 @@ fn p_cfg_2_invalid_env_names_the_variable() {
     .check();
 }
 
-#[tear_pbt::test]
-fn p_cfg_2_deprecated_gpu_alias_loses() {
-    property(
-        r#gen::tuple((bool_case(), r#gen::bool())),
-        |cx, ((primary_raw, primary), file_gpu)| {
-            cx.collect(if primary {
-                "primary true"
-            } else {
-                "primary false"
-            });
-            let alias_raw = if primary { "0" } else { "1" };
-            let start = BaConfig {
-                gpu: gpu_from(file_gpu),
-                ..BaConfig::default()
-            };
-
-            // The canonical variable wins when both are set.
-            let mut config = start.clone();
-            config
-                .apply_env_overrides_with(|name| match name {
-                    "BAKU_GPU" => Some(primary_raw.to_string()),
-                    "BA_INIT_GPU" => Some(alias_raw.to_string()),
-                    _ => None,
-                })
-                .expect("two valid booleans are accepted");
-            prop_assert_eq!(config.gpu, gpu_from(primary));
-
-            // The deprecated alias still beats the file when the canonical variable is absent.
-            let mut config = start.clone();
-            config
-                .apply_env_overrides_with(|name| {
-                    (name == "BA_INIT_GPU").then(|| alias_raw.to_string())
-                })
-                .expect("the alias is accepted on its own");
-            prop_assert_eq!(config.gpu, gpu_from(!primary));
-
-            // A bad alias value names the alias.
-            let mut config = start.clone();
-            let err = config
-                .apply_env_overrides_with(|name| {
-                    (name == "BA_INIT_GPU").then(|| "sometimes".to_string())
-                })
-                .expect_err("a bad alias value is rejected");
-            match &err {
-                ConfigError::InvalidEnv { var, .. } => prop_assert_eq!(*var, "BA_INIT_GPU"),
-                other => prop_assert!(false, "expected InvalidEnv for the alias, got {other:?}"),
-            }
-
-            // A bad canonical value is an error naming it, even with a valid alias beside it.
-            let mut config = start.clone();
-            let err = config
-                .apply_env_overrides_with(|name| match name {
-                    "BAKU_GPU" => Some("sometimes".to_string()),
-                    "BA_INIT_GPU" => Some(alias_raw.to_string()),
-                    _ => None,
-                })
-                .expect_err("a bad canonical value is rejected");
-            match &err {
-                ConfigError::InvalidEnv { var, .. } => prop_assert_eq!(*var, "BAKU_GPU"),
-                other => prop_assert!(
-                    false,
-                    "expected InvalidEnv for the canonical, got {other:?}"
-                ),
-            }
-        },
-    )
-    .check();
-}

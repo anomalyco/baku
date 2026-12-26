@@ -124,7 +124,6 @@ pub struct EditRequest {
     // (no JSON parsing or emission is performed in Blood).
     pub legacy_ops: Option<str>
     pub legacy_timeline: Option<str>
-    pub legacy_args: Option<str>
 }
 
 /// Top-level result of parsing `ba edit` tokens.
@@ -758,10 +757,6 @@ priv fn edit_parse_inner(tokens: Vec<str>) -> ParsedEdit fails { EditParseError 
         }
     }
 
-    // Legacy `--args` remains silently accepted for compatibility with existing callers
-    // and is validated/merged by `libba_ffi` without adding JSON parsing in Blood.
-    let legacy_args = flags.shift_remove("args")
-
     let gpu: Option<bool> = match flags.shift_remove("gpu") {
         .None => .None
         .Some(s) => {
@@ -821,7 +816,6 @@ priv fn edit_parse_inner(tokens: Vec<str>) -> ParsedEdit fails { EditParseError 
         export_stems,
         legacy_ops,
         legacy_timeline,
-        legacy_args,
     })
 }
 

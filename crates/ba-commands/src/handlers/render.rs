@@ -1412,13 +1412,16 @@ fn first_scene_camera(eng: &NativeEngine) -> Result<Option<String>, CommandError
     Ok(names.into_iter().min())
 }
 
+fn normalize_engine(raw: &str) -> &str {
+    match raw {
+        "EEVEE" => "BLENDER_EEVEE",
+        other => other,
+    }
+}
+
 fn frame_engine(requested: Option<&str>, fallback: bool) -> Option<&str> {
     match requested {
-        Some(raw) => Some(ba_spec::deprecated::canonical_value(
-            "render.frame",
-            "engine",
-            raw,
-        )),
+        Some(raw) => Some(normalize_engine(raw)),
         None if fallback => Some("CYCLES"),
         engine => engine,
     }
@@ -1426,7 +1429,7 @@ fn frame_engine(requested: Option<&str>, fallback: bool) -> Option<&str> {
 
 #[test]
 fn explicit_engines_never_fall_back() {
-    for eevee in ["EEVEE", "BLENDER_EEVEE_NEXT", "BLENDER_EEVEE"] {
+    for eevee in ["EEVEE", "BLENDER_EEVEE"] {
         assert_eq!(frame_engine(Some(eevee), true), Some("BLENDER_EEVEE"));
     }
     assert_eq!(frame_engine(None, true), Some("CYCLES"));
@@ -4306,8 +4309,7 @@ fn handle_frame_inner(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
     };
     // The frame shim already scopes an engine override on every exit. Keep
     // explicit engine/preset requests on the normal device admission path.
-    let canonical_req =
-        requested.map(|raw| ba_spec::deprecated::canonical_value("render.frame", "engine", raw));
+    let canonical_req = requested.map(normalize_engine);
     let daemon_gpu_free = !eng.gpu_enabled()
         && !crate::render_executor::enabled()
         && super::gpu::has_daemon_session();
@@ -7843,7 +7845,7 @@ fn apply_sequence_engine_override(
     let Some(raw) = get_str(params, "engine")? else {
         return Ok(None);
     };
-    let canonical = ba_spec::deprecated::canonical_value("render.sequence", "engine", raw);
+    let canonical = normalize_engine(raw);
     let Some(&matched) = ALLOWED_ENGINES.iter().find(|&&e| e == canonical) else {
         return Err(invalid(
             format!("Unsupported render engine '{raw}'"),

@@ -106,7 +106,6 @@ fn gpu_is_on_by_default_when_a_device_exists_and_says_why_not() {
     std::fs::write(&config_file, "{}").unwrap();
     set_env("BAKU_CONFIG", Some(config_file.to_str().unwrap()));
     set_env("BAKU_GPU", None);
-    set_env("BA_INIT_GPU", None);
 
     // auto, no usable device: GPU-free, and every GPU report says why.
     set_env("BAKU_GPU_DEVICE_PROBE", Some("none"));

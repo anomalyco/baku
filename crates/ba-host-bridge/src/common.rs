@@ -24,7 +24,6 @@ const RT_SOCKET_PATH_FOR: u32 = 7;
 const RT_LIFE_LOCK_PATH: u32 = 8;
 const RT_PRUNE_STALE_SCRATCH: u32 = 9;
 const RT_SEED_CYCLES_ENV: u32 = 10;
-const RT_RENAMED_ENV_NOTICE: u32 = 11;
 const RT_BOOT_STAGE: u32 = 12;
 const RT_RUNTIME_FS_NETWORK: u32 = 13;
 const RT_SESSION_REMOVE_OWN: u32 = 14;
@@ -187,12 +186,6 @@ pub(crate) fn runtime_dispatch(op: u32, payload: &[u8]) -> i32 {
                 1
             }
         },
-        RT_RENAMED_ENV_NOTICE => {
-            if let Some(notice) = engine_ops::renamed_env_notice_current() {
-                set_out(notice);
-            }
-            0
-        }
         RT_BOOT_STAGE => match read_u32(payload) {
             Ok(stage) => {
                 engine_ops::boot_stage(stage);

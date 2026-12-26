@@ -3,8 +3,6 @@ namespace ba_daemon
 /// Environment variables consulted by `ba-daemon` before CLI flags are parsed.
 pub struct EnvInput {
     pub baku_token: Option<str>,
-    pub baku_gpu_set: bool,
-    pub ba_init_gpu: Option<str>,
     pub baku_idle_shutdown_secs: Option<str>,
     pub baku_config: Option<str>,
     pub baku_runtime_dir: Option<str>,
@@ -13,8 +11,6 @@ pub struct EnvInput {
 pub fn EnvInput.empty() -> EnvInput {
     EnvInput {
         baku_token: .None,
-        baku_gpu_set: false,
-        ba_init_gpu: .None,
         baku_idle_shutdown_secs: .None,
         baku_config: .None,
         baku_runtime_dir: .None,
@@ -24,8 +20,6 @@ pub fn EnvInput.empty() -> EnvInput {
 pub fn read_env() -> EnvInput needs { std.sys.Env } {
     EnvInput {
         baku_token: std.sys.Env.var("BAKU_TOKEN"),
-        baku_gpu_set: std.sys.Env.var_bytes("BAKU_GPU").is_some(),
-        ba_init_gpu: std.sys.Env.var("BA_INIT_GPU"),
         baku_idle_shutdown_secs: std.sys.Env.var("BAKU_IDLE_SHUTDOWN_SECS"),
         baku_config: std.sys.Env.var("BAKU_CONFIG"),
         baku_runtime_dir: std.sys.Env.var("BAKU_RUNTIME_DIR"),
@@ -205,16 +199,6 @@ pub fn parse_args(args: Vec<str>, env: EnvInput) -> ParseResult {
         if !tok.is_empty() {
             opts.token = tok.clone()
             opts.has_token = true
-        }
-    }
-
-    if !env.baku_gpu_set {
-        if env.ba_init_gpu is .Some(raw) {
-            warnings.push("[ba-daemon] warning: BA_INIT_GPU is deprecated; use BAKU_GPU instead")
-            let trimmed = raw.trim()
-            opts.gpu_set = true
-            opts.gpu = parse_bool(raw)
-            opts.gpu_reason = "env BA_INIT_GPU=${trimmed}"
         }
     }
 

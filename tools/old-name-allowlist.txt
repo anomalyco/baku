@@ -1,8 +1,4 @@
 # Where blender-agent's old name stays after the rename to Baku (tools/check-old-name.sh).
 # <path glob> :: <line regex, extended; * = any line> :: <reason>
-crates/ba-daemon/src/lib.rs :: BLENDER_AGENT_|blender-agent was renamed Baku :: the daemon's startup notice names the ignored old variables
-crates/ba-daemon/tests/renamed_env.rs :: * :: tests that notice with old variables set
-tools/move-state.sh :: * :: the one-time move of the old folders and install dirs to Baku's
-crates/ba-supervisor/tests/move_state_script.rs :: * :: tests that move on a home with the old folders
 tools/check-old-name.sh :: * :: this check, which searches for the old name
 crates/ba-spec/tests/old_name.rs :: * :: tests this check with the old name

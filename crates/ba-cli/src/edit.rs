@@ -609,20 +609,6 @@ fn parse_edit(tokens: &[String]) -> Result<ParsedEdit, CliError> {
             args["stems"] = json!(ids);
         }
     }
-    // Legacy --args remains silently accepted for compatibility with existing callers.
-    if let Some(raw) = flags.remove("args") {
-        let Value::Object(map) = json_arg(&raw, "args")? else {
-            return Err(bad("--args takes a JSON object"));
-        };
-        if let Value::Object(args) = &mut args {
-            for (name, value) in map {
-                if args.get(&name).is_some_and(|v| !v.is_null()) {
-                    return Err(bad(format!("duplicate argument '{name}'")));
-                }
-                args.insert(name, value);
-            }
-        }
-    }
     let mut args = compact(args);
     if is_conform {
         args = json!({"conform": args});
@@ -1011,18 +997,22 @@ fn conform_keeps_revision_outside_the_cut_and_rejects_ambiguous_rates() {
         "2",
         "--rate",
         "30000/1001",
-        "--args",
-        r#"{"clips":[{"still":"card.png","duration":30}]}"#,
+        "--images",
+        "frames/*.png",
+        "--hold",
+        "30",
     ];
     let (_, input) = request(&flags.map(String::from)).unwrap().unwrap();
     assert_eq!(
         input,
         json!({"action":"build","rev":2,"args":{"conform":{
-            "rate":[30000,1001],"clips":[{"still":"card.png","duration":30}]
+            "rate":[30000,1001],"clips":[{"images":"frames/*.png","hold_frames":30}]
         }}})
     );
-    let flags = ["conform", "--rate", "24/1", "--args", r#"{"rate":[25,1]}"#];
+    let flags = ["conform", "--rate", "24/1", "--fps", "25"];
     assert!(request(&flags.map(String::from)).is_err());
+    let legacy = ["conform", "--args", r#"{}"#];
+    assert!(request(&legacy.map(String::from)).is_err());
 }
 
 #[cfg(test)]

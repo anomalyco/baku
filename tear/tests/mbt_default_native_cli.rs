@@ -28,7 +28,6 @@ fn ba(dir: &Path) -> Command {
     let mut c = Command::new(ba_exe());
     c.env_remove("BA_NATIVE")
         .env_remove("BA_DAEMON")
-        .env_remove("BA_LEGACY_BLENDER")
         .env_remove("BAKU_EXTENSIONS_PROJECT")
         .env("BAKU_RUNTIME_DIR", dir)
         .env("BAKU_SESSION", "proof")
@@ -489,7 +488,6 @@ return await ba.image.save({image:img.name,path:params.path,raw:true,bit_depth:1
             let mut c = Command::new(if oracle_side { &oracle } else { &binary });
             c.env_remove("BA_NATIVE")
                 .env_remove("BA_DAEMON")
-                .env_remove("BA_LEGACY_BLENDER")
                 .env_remove("BAKU_EXTENSIONS_PROJECT")
                 .env(
                     "BAKU_RUNTIME_DIR",
@@ -498,7 +496,7 @@ return await ba.image.save({image:img.name,path:params.path,raw:true,bit_depth:1
                 .env("BAKU_SESSION", "moon")
                 .env("BAKU_GPU", "0");
             if oracle_side {
-                c.env_remove("BAKU_DAEMON_BIN").env_remove("BA_DAEMON_BIN");
+                c.env_remove("BAKU_DAEMON_BIN");
             } else {
                 c.env("BAKU_DAEMON_BIN", path("no-daemon"));
             }
@@ -881,8 +879,7 @@ fn daemon_generation_owns_checkpoint_and_reason() {
             .unwrap())
     };
     call(&["session.reset"]);
-    // The deprecated spelling still selects the daemon.
-    call(&["--legacy-blender", "session.ping"]);
+    call(&["--daemon", "session.ping"]);
     call(&["session.ping"]);
     let status = call(&["status"]);
     let path = Path::new(status["filepath"].as_str().unwrap());

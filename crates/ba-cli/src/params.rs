@@ -10,12 +10,10 @@
 //! * A union type (for example `["number", "boolean"]`) tries its types in declared order and
 //!   the first that reads the text wins, so a string member accepts any text that the members
 //!   before it rejected. A parameter without a type takes JSON, else the raw text as a string.
-//! * `--json OBJ` (or `--params OBJ`) gives the whole params object; OBJ may also be `-` for stdin
-//!   or `@file`. Several of them deep-merge in argv order, the later one winning per key.
+//! * `--json OBJ` gives the whole params object; OBJ may also be `-` for stdin or `@file`.
+//!   Several of them deep-merge in argv order, the later one winning per key.
 //! * Typed flags override that object per key wherever they stand on the line, and every other
 //!   key of the object is kept.
-//! * On a command that declares a parameter named `params` (script.run, session.open),
-//!   `--params` is that parameter's typed flag; pass the whole object with `--json`.
 //! * Flag names are the schema's parameter names, snake_case (`--timeout_ms`, `--module_paths`);
 //!   a hyphenated spelling is refused with a hint naming the snake_case flag.
 //!
@@ -42,14 +40,13 @@ pub fn coerce_params(spec: &CommandSpec, tokens: &[String]) -> Result<Value, Cli
     coerce_params_with_stdin(spec, tokens, &mut std::io::stdin())
 }
 
-/// [`coerce_params`] reading `--json -` / `--params -` from `stdin` instead of the process's
+/// [`coerce_params`] reading `--json -` from `stdin` instead of the process's
 /// standard input.
 pub fn coerce_params_with_stdin(
     spec: &CommandSpec,
     tokens: &[String],
     stdin: &mut dyn Read,
 ) -> Result<Value, CliError> {
-    let params_is_parameter = declares_property(&spec.params_schema, "params");
     let mut root = Value::Object(Map::new());
     struct PendingFlag<'a> {
         path: Vec<String>,
@@ -89,10 +86,7 @@ pub fn coerce_params_with_stdin(
                 .with_hint("Use --name value or --name=value."));
         }
 
-        if key == "json" || (key == "params" && !params_is_parameter) {
-            if key == "params" {
-                eprintln!("[ba] warning: --params is deprecated; use --json instead");
-            }
+        if key == "json" {
             let raw = match inline {
                 Some(value) => value,
                 None => {
@@ -132,9 +126,7 @@ pub fn coerce_params_with_stdin(
         }
 
         let path: Vec<String> = key.split('.').map(|segment| segment.to_string()).collect();
-        let Some(slot) =
-            resolve_slot(&spec.params_schema, &path).or_else(|| deprecated_slot(spec, &path))
-        else {
+        let Some(slot) = resolve_slot(&spec.params_schema, &path) else {
             return Err(unknown_parameter(
                 spec,
                 &key,
@@ -190,7 +182,7 @@ pub fn coerce_params_with_stdin(
         }
     }
 
-    // Typed flags override the --json/--params base per key, wherever they stood.
+    // Typed flags override the --json base per key, wherever they stood.
     // Subsequent occurrences of the same array flag append to the first flag's array.
     let mut seen_arrays: std::collections::BTreeSet<Vec<String>> =
         std::collections::BTreeSet::new();
@@ -205,7 +197,14 @@ pub fn coerce_params_with_stdin(
                 {
                     json!(raw.split(',').map(str::trim).collect::<Vec<_>>())
                 } else {
-                    let canon = ba_spec::deprecated::canonical_value(&spec.name, &key, &raw);
+                    let canon = if matches!(spec.name.as_str(), "render.frame" | "render.sequence")
+                        && key == "engine"
+                        && raw == "EEVEE"
+                    {
+                        "BLENDER_EEVEE"
+                    } else {
+                        raw.as_str()
+                    };
                     coerce_value_with_repeat(canon, &slot, &key, repeated)?
                 }
             }
@@ -217,19 +216,13 @@ pub fn coerce_params_with_stdin(
         }
     }
     assign_positionals(spec, &mut root, positionals)?;
-    // Deprecated names are validated as their canonical keys but sent unchanged, so the
-    // daemon rewrites them and warns exactly as for MCP or direct calls.
-    let mut checked = root.clone();
-    if let Err(message) = ba_spec::deprecated::canonicalize(&spec.name, &mut checked) {
-        return Err(CliError::validation(format!(
-            "Invalid parameters for '{}': {message}",
-            spec.name
-        ))
-        .with_hint(format!(
-            "Run \"ba describe {}\" to see the parameter names.",
-            spec.name
-        )));
+    if matches!(spec.name.as_str(), "render.frame" | "render.sequence")
+        && let Some(Value::String(engine)) = root.get_mut("engine")
+        && engine == "EEVEE"
+    {
+        *engine = "BLENDER_EEVEE".to_owned();
     }
+    let mut checked = root.clone();
     ba_spec::coerce_params(&mut checked, &spec.params_schema);
     let mut errors = ba_spec::validate_params(&checked, &spec.params_schema);
     if errors.is_empty() {
@@ -360,28 +353,11 @@ fn merge_value_object(existing: &mut Map<String, Value>, incoming: Map<String, V
     }
 }
 
-/// Whether `schema` (or one of its anyOf/oneOf branches) declares the property `name`.
-fn declares_property(schema: &Value, name: &str) -> bool {
-    schema
-        .get("properties")
-        .and_then(|value| value.as_object())
-        .is_some_and(|properties| properties.contains_key(name))
-        || branches(schema).any(|branch| declares_property(branch, name))
-}
-
 fn branches(schema: &Value) -> impl Iterator<Item = &Value> {
     ["anyOf", "oneOf"]
         .into_iter()
         .filter_map(|key| schema.get(key).and_then(|value| value.as_array()))
         .flatten()
-}
-
-/// The slot of a deprecated parameter name: its canonical key's (see [`ba_spec::deprecated`]).
-fn deprecated_slot<'a>(spec: &'a CommandSpec, path: &[String]) -> Option<Slot<'a>> {
-    let entry = ba_spec::deprecated::lookup(&spec.name, path.first()?)?;
-    let mut canonical = path.to_vec();
-    canonical[0] = entry.canonical.to_string();
-    resolve_slot(&spec.params_schema, &canonical)
 }
 
 fn resolve_slot<'a>(root: &'a Value, path: &[String]) -> Option<Slot<'a>> {
@@ -1112,34 +1088,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn deprecated_names_validate_as_canonical_and_pass_through() {
-        let spec = ba_spec::SpecRegistry::find_command("render.contact_sheet").unwrap();
-        let params = coerce_params(&spec, &tokens(&["--preview_mode", "eevee_fast"])).unwrap();
-        assert_eq!(
-            params,
-            json!({"preview_mode": "eevee_fast"}),
-            "the daemon rewrites and warns"
-        );
-        let both = coerce_params(
-            &spec,
-            &tokens(&["--preview_mode", "eevee_fast", "--preset", "workbench"]),
-        )
-        .unwrap_err();
-        assert!(
-            both.message.contains("pass only 'preset'"),
-            "{}",
-            both.message
-        );
-        let wrong_type =
-            coerce_params(&spec, &tokens(&["--json", r#"{"preview_mode": 3}"#])).unwrap_err();
-        assert!(
-            wrong_type.message.contains("params.preset"),
-            "{}",
-            wrong_type.message
-        );
-    }
-
     fn tokens(list: &[&str]) -> Vec<String> {
         list.iter().map(|item| item.to_string()).collect()
     }
@@ -1202,17 +1150,13 @@ mod tests {
     }
 
     #[test]
-    fn explicit_eevee_aliases_reach_device_admission() {
+    fn explicit_eevee_shorthand_reaches_device_admission() {
         let spec = ba_spec::SpecRegistry::find_command("render.frame").unwrap();
-        for args in [
-            tokens(&["--engine", "EEVEE"]),
-            tokens(&["--engine=BLENDER_EEVEE_NEXT"]),
-        ] {
-            assert_eq!(
-                coerce_params(&spec, &args).unwrap()["engine"],
-                "BLENDER_EEVEE"
-            );
-        }
+        assert_eq!(
+            coerce_params(&spec, &tokens(&["--engine", "EEVEE"])).unwrap()["engine"],
+            "BLENDER_EEVEE"
+        );
+        assert!(coerce_params(&spec, &tokens(&["--engine=BLENDER_EEVEE_NEXT"])).is_err());
     }
 
     #[test]

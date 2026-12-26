@@ -202,13 +202,7 @@ fn audio_only_export_matches_take_and_is_inspectable_without_a_project_file() ->
     ])?;
     assert_eq!(selected["audio"], json!([take["audio"][0]]));
     assert_eq!(fs::read_dir(root.join("one"))?.count(), 2);
-    let levels = run(&[
-        "get",
-        "--project",
-        "one",
-        "--args",
-        r#"{"wav":"stem-1.wav"}"#,
-    ])?;
+    let levels = run(&["inspect", "--project", "one", "--audio", "stem-1.wav"])?;
     assert_eq!(levels["samples"], 48000);
     assert_eq!(levels["meter"]["sample_rate"], 48000);
     assert!(levels["meter"]["sample_peak"].as_f64().unwrap() > 0.);

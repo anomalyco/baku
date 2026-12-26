@@ -243,7 +243,7 @@ fn config_json_roundtrip_defaults_and_env_overrides() {
     ));
 
     let values = [
-        ("BAKU_DEFAULT_ENGINE", "BLENDER_EEVEE_NEXT"),
+        ("BAKU_DEFAULT_ENGINE", "BLENDER_EEVEE"),
         ("BAKU_CYCLES_DEVICE", "OPTIX"),
         ("BAKU_CACHE_DIR", "/tmp/ba-cache"),
         ("BAKU_DEFAULT_TIMEOUT_MS", "9000"),
@@ -259,24 +259,7 @@ fn config_json_roundtrip_defaults_and_env_overrides() {
                 .map(|(_, value)| (*value).to_string())
         })
         .unwrap();
-    assert_eq!(config.default_engine, "BLENDER_EEVEE_NEXT");
-    // Deprecated BA_INIT_GPU alias still maps to gpu when BAKU_GPU is unset.
-    let mut legacy_gpu_cfg = BaConfig::default();
-    legacy_gpu_cfg
-        .apply_env_overrides_with(|name| (name == "BA_INIT_GPU").then(|| "1".to_string()))
-        .unwrap();
-    assert_eq!(legacy_gpu_cfg.gpu, GpuMode::On);
-    assert_eq!(legacy_gpu_cfg.gpu_env.as_deref(), Some("BA_INIT_GPU=1"));
-    // Canonical BAKU_GPU takes precedence over deprecated BA_INIT_GPU.
-    let mut prec_cfg = BaConfig::default();
-    prec_cfg
-        .apply_env_overrides_with(|name| match name {
-            "BAKU_GPU" => Some("0".to_string()),
-            "BA_INIT_GPU" => Some("1".to_string()),
-            _ => None,
-        })
-        .unwrap();
-    assert_eq!(prec_cfg.gpu, GpuMode::Off);
+    assert_eq!(config.default_engine, "BLENDER_EEVEE");
     assert_eq!(config.cycles_device, "OPTIX");
     assert_eq!(
         config.cache_dir.as_deref(),

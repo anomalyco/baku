@@ -61,15 +61,9 @@ pub fn exe_dir() -> Option<str> needs { ba_bridge.Bridge } {
 
 /// Locate the `ba-daemon` binary:
 /// 1. `$BAKU_DAEMON_BIN`
-/// 2. `$BA_DAEMON_BIN`
-/// 3. `<exe_dir>/ba-daemon`
+/// 2. `<exe_dir>/ba-daemon`
 pub fn find_sibling_daemon() -> Option<str> needs { ba_bridge.Bridge, std.sys.Env } {
     if std.sys.Env.var("BAKU_DAEMON_BIN") is .Some(p) {
-        if is_exec(p) {
-            return .Some(canonical_or_self(p))
-        }
-    }
-    if std.sys.Env.var("BA_DAEMON_BIN") is .Some(p) {
         if is_exec(p) {
             return .Some(canonical_or_self(p))
         }

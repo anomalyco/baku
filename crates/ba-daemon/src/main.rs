@@ -9,13 +9,6 @@ use ba_daemon::ServerOptions;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-fn parse_bool(raw: &str) -> bool {
-    matches!(
-        raw.trim().to_ascii_lowercase().as_str(),
-        "1" | "true" | "yes" | "on"
-    )
-}
-
 fn usage() {
     println!(
         "ba-daemon {}\n\
@@ -86,10 +79,6 @@ fn main() {
     #[cfg(unix)]
     close_inherited_non_stdio_fds();
     ba_supervisor::boot::enter(ba_supervisor::boot::Stage::Setup);
-    let names = std::env::vars_os().filter_map(|(name, _)| name.into_string().ok());
-    if let Some(notice) = ba_daemon::renamed_env_notice(names) {
-        eprintln!("{notice}");
-    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut opts = ServerOptions {
         token: std::env::var("BAKU_TOKEN")
@@ -97,16 +86,10 @@ fn main() {
             .filter(|token| !token.is_empty()),
         ..ServerOptions::default()
     };
-    // --gpu / --no-gpu, or the deprecated BA_INIT_GPU; otherwise the config decides below.
+    // --gpu / --no-gpu; otherwise the config (including BAKU_GPU) decides below.
     let mut in_process_gpu = false;
     let mut park_on_idle = false;
     let mut gpu_flag: Option<(bool, String)> = None;
-    if std::env::var_os("BAKU_GPU").is_none()
-        && let Ok(raw) = std::env::var("BA_INIT_GPU")
-    {
-        eprintln!("[ba-daemon] warning: BA_INIT_GPU is deprecated; use BAKU_GPU instead");
-        gpu_flag = Some((parse_bool(&raw), format!("env BA_INIT_GPU={}", raw.trim())));
-    }
     if let Ok(raw) = std::env::var("BAKU_IDLE_SHUTDOWN_SECS")
         && let Ok(secs) = raw.trim().parse::<u64>()
     {

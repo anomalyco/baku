@@ -4,10 +4,10 @@
 //! Every expectation comes from a reference written here from the documented grammar, never from
 //! the parser itself:
 //! - global flags: `ba --help` and the `args.rs` module docs (any position before `--`, values
-//!   after `--json`/`--params`/`--file`/`-f` are verbatim, a repeated flag with another value is
+//!   after `--json`/`--file`/`-f` are verbatim, a repeated flag with another value is
 //!   a PARSE_ERROR);
 //! - typed flags: the `params.rs` module docs (a bare boolean flag means true, dotted keys nest,
-//!   `--json`/`--params` take an object, `-` for stdin or `@file`, flags override it, every
+//!   `--json` takes an object, `-` for stdin or `@file`, flags override it, every
 //!   problem is a local VALIDATION_ERROR);
 //! - the schemas: the JSON Schema subset listed in ba-spec's `validate_params` docs, read with
 //!   standard JSON Schema semantics (sibling keywords of `anyOf` still apply).
@@ -534,20 +534,9 @@ fn ref_float(raw: &str) -> Option<f64> {
     value.is_finite().then_some(value)
 }
 
-/// Whether a schema (or one of its anyOf/oneOf branches) declares the property `name`.
-fn declares(schema: &Value, name: &str) -> bool {
-    properties(schema).is_some_and(|p| p.contains_key(name))
-        || branches(schema).into_iter().any(|b| declares(b, name))
-}
-
-/// The flags that give the whole params object: `--json`, and `--params` unless the command
-/// declares a parameter named `params`, whose typed flag `--params` then is.
-fn sources(spec: &CommandSpec) -> &'static [&'static str] {
-    if declares(&spec.params_schema, "params") {
-        &["--json"]
-    } else {
-        &["--json", "--params"]
-    }
+/// The flags that give the whole params object.
+fn sources(_spec: &CommandSpec) -> &'static [&'static str] {
+    &["--json"]
 }
 
 fn json_or_string(raw: &str) -> Value {
@@ -1227,7 +1216,7 @@ fn command_units(src: &mut ChoiceSource) -> Draw<Vec<Vec<String>>> {
             1 => vec![format!("--k{}={}", word(src)?, pick(src, PLAIN)?)],
             2 => vec![pick(src, PLAIN)?.to_string()],
             _ => vec![
-                pick(src, &["--json", "--params", "--file", "-f"])?.to_string(),
+                pick(src, &["--json", "--file", "-f"])?.to_string(),
                 pick(src, PAYLOADS)?.to_string(),
             ],
         });
@@ -1262,21 +1251,13 @@ fn globals_case() -> Gen<GlobalsCase> {
                 (units, tail, RefInv::Run { cmd, args })
             }
             1 => {
-                let base = "job".to_string();
-                let sub = word(src)?;
+                let cmd = format!("job.{}", word(src)?);
                 let rest = command_units(src)?;
                 let tail = gen_tail(src)?;
                 let args = flat(&rest, &tail);
-                let mut units = vec![vec![base.clone()], vec![sub.clone()]];
+                let mut units = vec![vec![cmd.clone()]];
                 units.extend(rest);
-                (
-                    units,
-                    tail,
-                    RefInv::Run {
-                        cmd: format!("{base}.{sub}"),
-                        args,
-                    },
-                )
+                (units, tail, RefInv::Run { cmd, args })
             }
             2 => {
                 let mut rest = Vec::new();
@@ -1552,10 +1533,7 @@ fn source_case(src: &mut ChoiceSource, spec: &'static CommandSpec) -> Draw<Sourc
     let flag = |src: &mut ChoiceSource| -> Draw<&'static str> { Ok(*pick(src, sources(spec))?) };
     let mut variants = Vec::new();
     for source in sources(spec) {
-        let (spaced, joined) = match *source {
-            "--json" => ("--json VALUE", "--json=VALUE"),
-            _ => ("--params VALUE", "--params=VALUE"),
-        };
+        let (spaced, joined) = ("--json VALUE", "--json=VALUE");
         let (a, b) = if one_in(src, 2)? {
             (&compact, &pretty)
         } else {
@@ -2282,8 +2260,7 @@ fn bad_case() -> Gen<BadCase> {
                     parse_error("bad boolean global", [vec![flag], core].concat()),
                 )
             }
-            7 => parse_error("alias without a subcommand", s(&["job"])),
-            8 => parse_error("mcp with an argument", vec!["mcp".into(), word(src)?]),
+            7 | 8 => parse_error("mcp with an argument", vec!["mcp".into(), word(src)?]),
             9 => {
                 let closed_specs: Vec<&CommandSpec> =
                     SPECS.iter().filter(|s| closed(&s.params_schema)).collect();

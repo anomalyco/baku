@@ -147,7 +147,6 @@ fn ba_cmd(runtime_dir: &Path, worker: &Path, session: &str) -> Command {
     let mut cmd = Command::new(ba_bin());
     cmd.env_remove("BA_NATIVE")
         .env_remove("BA_DAEMON")
-        .env_remove("BA_LEGACY_BLENDER")
         .env_remove("BAKU_EXTENSIONS_PROJECT")
         .env("BAKU_RUNTIME_DIR", runtime_dir)
         .env("BAKU_SESSION", session)

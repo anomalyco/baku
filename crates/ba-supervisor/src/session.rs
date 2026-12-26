@@ -709,14 +709,7 @@ impl SessionManager {
         if let Some(program) = &self.daemon.program {
             return explicit(program).ok_or(SupervisorError::DaemonNotFound { searched });
         }
-        let env_daemon = std::env::var_os("BAKU_DAEMON_BIN").or_else(|| {
-            let legacy = std::env::var_os("BA_DAEMON_BIN")?;
-            eprintln!(
-                "[ba-supervisor] warning: BA_DAEMON_BIN is deprecated; use BAKU_DAEMON_BIN instead"
-            );
-            Some(legacy)
-        });
-        if let Some(program) = env_daemon
+        if let Some(program) = std::env::var_os("BAKU_DAEMON_BIN")
             .as_deref()
             .and_then(|path| explicit(Path::new(path)))
         {

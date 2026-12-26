@@ -11,16 +11,13 @@
 //! Precedence & conflict rules:
 //!   * Tokens after `--` are passed verbatim to the command and are never
 //!     interpreted as global flags.
-//!   * Values immediately following `--json`, `--params`, `--file`, or `-f`
+//!   * Values immediately following `--json`, `--file`, or `-f`
 //!     are consumed verbatim as that flag's value.
 //!   * Repeating a single-valued global flag with conflicting values (e.g.
 //!     `--session a daemon stop --session b`) fails with `PARSE_ERROR`.
 //!   * None of the 83 registered commands declare a top-level parameter named
 //!     after a global flag; if a command ever needs a literal parameter with a
 //!     matching name, pass it via `--json '{...}'` or after `--`.
-//!   * `--params` is an alias of `--json` except on commands that declare a
-//!     parameter named `params` (custom properties),
-//!     where it is that parameter's typed flag; see `params.rs`.
 
 use crate::error::CliError;
 use serde_json::Value;
@@ -340,13 +337,7 @@ const VALUE_GLOBALS: &[&str] = &[
     "idle-shutdown",
     "disable-extension",
 ];
-const BOOL_GLOBALS: &[&str] = &[
-    "pretty",
-    "no-start",
-    "no-default-extensions",
-    "daemon",
-    "legacy-blender",
-];
+const BOOL_GLOBALS: &[&str] = &["pretty", "no-start", "no-default-extensions", "daemon"];
 
 fn is_global_name(name: &str) -> bool {
     VALUE_GLOBALS.contains(&name) || BOOL_GLOBALS.contains(&name)
@@ -371,8 +362,7 @@ fn check_backend_conflict(globals: &Globals) -> Result<(), CliError> {
 pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
     let mut globals = Globals {
         native: env_enabled("BA_NATIVE"),
-        // BA_LEGACY_BLENDER and --legacy-blender are the deprecated spellings.
-        daemon: env_enabled("BA_DAEMON") || env_enabled("BA_LEGACY_BLENDER"),
+        daemon: env_enabled("BA_DAEMON"),
         ..Globals::default()
     };
     check_backend_conflict(&globals)?;
@@ -457,7 +447,7 @@ pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
                 i += 1;
                 continue;
             }
-            "--daemon" | "--legacy-blender" => {
+            "--daemon" => {
                 globals.daemon = true;
                 check_backend_conflict(&globals)?;
                 i += 1;
@@ -502,7 +492,7 @@ pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
             Some("changelog" | "update" | "session.list")
         ) || (command.as_deref() == Some("session")
             && rest.first().is_some_and(|s| s == "list"));
-        if matches!(arg.as_str(), "--params" | "--file" | "-f") || (arg == "--json" && !json_switch)
+        if matches!(arg.as_str(), "--file" | "-f") || (arg == "--json" && !json_switch)
         {
             rest.push(arg.clone());
             if let Some(next) = argv.get(i + 1) {
@@ -676,19 +666,6 @@ pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
                 args: rest[1..].to_vec(),
             }
         }
-        "job" => {
-            let (sub, tail) = rest.split_first().ok_or_else(|| {
-                CliError::parse(format!("'ba {command}' needs a subcommand"))
-                    .with_hint(format!("Example: ba {command} list."))
-            })?;
-            eprintln!(
-                "[ba] warning: ba {command} {sub} is deprecated; use ba {command}.{sub} instead"
-            );
-            Invocation::Run {
-                cmd: format!("{command}.{sub}"),
-                args: tail.to_vec(),
-            }
-        }
         other => Invocation::Run {
             cmd: other.to_string(),
             args: rest,
@@ -734,8 +711,8 @@ fn misplaced_flag(flag: &str, after: &[String]) -> CliError {
     .with_details(serde_json::json!({"flag": format!("--{name}"), "command": cmd}))
 }
 
-/// Usage of the CLI's own subcommands for --help. Registry commands (including
-/// "ba job list --help") print their describe text instead, so they return None.
+/// Usage of the CLI's own subcommands for --help. Registry commands print their
+/// describe text instead, so they return None.
 pub fn subcommand_help(command: &str, first: Option<&String>) -> Option<&'static str> {
     if command == "session"
         && first.is_some_and(|s| matches!(s.as_str(), "list" | "watch" | "preview"))
@@ -744,7 +721,6 @@ pub fn subcommand_help(command: &str, first: Option<&String>) -> Option<&'static
             "ba session list [--peer PEER] [--json]\nba session watch [--peer PEER] SESSION [--interval-ms 100] [--once] [--format binary|json]\nba session preview --peer PEER SESSION --out LOCAL.png [--samples 4]\n",
         );
     }
-    let bare = first.is_none_or(|arg| arg.starts_with('-'));
     Some(match command {
         "changelog" => concat!(
             "Usage: ba changelog [--json]       current release (latest on dev); --json works with any form\n",
@@ -956,11 +932,6 @@ pub fn subcommand_help(command: &str, first: Option<&String>) -> Option<&'static
         "search" => {
             "Usage: ba search <term> [--json]\n\nFind commands whose name, summary or description matches.\n"
         }
-        "job" if bare => concat!(
-            "Usage: ba job <list|status|wait|cancel> [--param value ...]\n\n",
-            "Deprecated shorthand (use ba job.<sub>) for job.list, job.status, job.wait and job.cancel; ba describe job.wait\n",
-            "shows a subcommand's parameters.\n"
-        ),
         _ => return None,
     })
 }
@@ -1071,7 +1042,7 @@ fn apply_global(globals: &mut Globals, name: &str, value: Option<String>) -> Res
                 )
             })?;
         }
-        "daemon" | "legacy-blender" => {
+        "daemon" => {
             globals.daemon = parse_bool(&value).ok_or_else(|| {
                 CliError::parse(format!("--daemon expects true/false, got '{value}'")).with_hint(
                     "Use a bare --daemon, or --daemon=true|false (also 1/0, yes/no, on/off).",
@@ -1206,8 +1177,8 @@ mod tests {
             other => panic!("unexpected: {other:?}"),
         }
 
-        // job / mcp with trailing globals
-        let pj = parsed_for(&["job", "list", "--session", "s1"]);
+        // job.list / mcp with trailing globals
+        let pj = parsed_for(&["job.list", "--session", "s1"]);
         assert_eq!(pj.globals.session.as_deref(), Some("s1"));
         assert!(matches!(pj.invocation, Invocation::Run { ref cmd, .. } if cmd == "job.list"));
 
@@ -1316,20 +1287,6 @@ mod tests {
             assert_eq!(parsed.command.as_deref(), Some(command));
             assert!(matches!(parsed.invocation, Invocation::Describe(args) if args.is_empty()));
         }
-    }
-
-    #[test]
-    fn translates_job_aliases() {
-        match parsed_for(&["job", "wait", "--job-id", "j1"]).invocation {
-            Invocation::Run { cmd, args } => {
-                assert_eq!(cmd, "job.wait");
-                assert_eq!(args, vec!["--job-id".to_string(), "j1".to_string()]);
-            }
-            other => panic!("unexpected invocation: {other:?}"),
-        }
-        let err = parse(&["job".to_string()]).expect_err("missing subcommand");
-        assert_eq!(err.code, "PARSE_ERROR");
-        assert_eq!(err.exit, 2);
     }
 
     #[test]
@@ -1561,13 +1518,7 @@ mod tests {
 
     #[test]
     fn daemon_flag_conflicts_with_native() {
-        // --legacy-blender is the deprecated spelling of --daemon.
-        for flag in [
-            "--daemon",
-            "--daemon=true",
-            "--legacy-blender",
-            "--legacy-blender=1",
-        ] {
+        for flag in ["--daemon", "--daemon=true"] {
             let parsed = parsed_for(&[flag, "commands"]);
             assert!(parsed.globals.daemon, "{flag}");
             assert!(!parsed.globals.native);
@@ -1578,8 +1529,6 @@ mod tests {
             &["--daemon", "--native", "commands"][..],
             &["--native", "--daemon", "commands"][..],
             &["--daemon", "--native-strict", "commands"][..],
-            &["--legacy-blender", "--native", "commands"][..],
-            &["--native", "--legacy-blender=true", "commands"][..],
         ] {
             let err = err_for(argv);
             assert_eq!(err.code, "PARSE_ERROR");

@@ -22,7 +22,6 @@ fn run_ba(args: &[&str]) -> Output {
         .args(args)
         .env_remove("BAKU_SESSION")
         .env_remove("BA_DAEMON")
-        .env_remove("BA_LEGACY_BLENDER")
         .output()
         .expect("spawn ba binary")
 }

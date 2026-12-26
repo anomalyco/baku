@@ -200,6 +200,7 @@ test "edit conform and sheet parsing" {
 
     ge_assert_err(parse_edit(["conform", "--hold", "4"]), "--hold requires --images")
     ge_assert_err(parse_edit(["conform", "--fade-out-ms", "10"]), "--fade-out-ms requires --audio")
+    ge_assert_err(parse_edit(["conform", "--args", "{}"]), "unknown flag '--args'")
 
     // Standalone image-glob sheet
     match parse_edit(["sheet", "--project", "reel", "--images", "frames/*.png", "--cols", "3", "--rows", "2", "--labels", "--out", "grid.png"]) {

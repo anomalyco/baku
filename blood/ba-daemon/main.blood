@@ -128,13 +128,6 @@ priv fn main_run() -> i32 needs { ba_bridge.Bridge, Os, std.sys.Env, std.sys.Std
     Os.close_inherited_fds()
     ba_bridge.rt_boot_stage(ba_bridge.BOOT_SETUP)
 
-    if ba_bridge.rt_call_empty(ba_bridge.RT_RENAMED_ENV_NOTICE) == 0 {
-        let notice = ba_bridge.take_out_str()
-        if !notice.is_empty() {
-            std.sys.Stdio.eprintln(notice)
-        }
-    }
-
     let env = read_env()
     let parsed = parse_args(args, env)
     let opts = match move parsed {

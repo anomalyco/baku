@@ -294,15 +294,6 @@ fn root_any_of_keeps_flags_typed_and_checks_alternatives() {
 }
 
 #[test]
-fn a_parameter_named_params_takes_the_params_flag() {
-    // Commands without a 'params' parameter keep --params as the whole-object source.
-    assert_eq!(
-        run("scene.inspect", &["--params", r#"{"detail":true}"#]).unwrap(),
-        json!({"detail": true})
-    );
-}
-
-#[test]
 fn typed_flags_beat_json_wherever_they_stand() {
     assert_eq!(
         run(
@@ -331,7 +322,7 @@ fn typed_flags_beat_json_wherever_they_stand() {
             &[
                 "--json",
                 r#"{"path":"/tmp/a.png","frame":35}"#,
-                "--params",
+                "--json",
                 r#"{"frame":50}"#
             ]
         )
@@ -361,7 +352,6 @@ fn usage_errors_carry_a_hint_naming_the_flag() {
     }
 
     rejected(run("session.ping", &["--json"]), Some("--json"));
-    rejected(run("session.ping", &["--params"]), Some("--params"));
     for bad in ["[1]", "3", r#""s""#, "null"] {
         rejected(
             run("session.ping", &[&format!("--json={bad}")]),

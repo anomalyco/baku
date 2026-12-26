@@ -91,12 +91,12 @@ test "parse_args: global flags with space and = forms, interspersed" {
     }
 }
 
-test "parse_args: --flag=val boolean parsing and -p alias and --legacy-blender" {
+test "parse_args: --flag=val boolean parsing and -p alias and --daemon" {
     let .Ok(p) = ct_parse([
         "-p",
         "--no-start=yes",
         "--no-default-extensions=false",
-        "--legacy-blender",
+        "--daemon",
         "session.info",
     ]) else { assert false; return }
     assert p.globals.pretty
@@ -312,8 +312,7 @@ test "parse_args: session aliases, cloth, softbody, rigid, mesh, job, worker, mc
         _ => assert false
     }
 
-    let .Ok(jb) = ct_parse(["job", "list"]) else { assert false; return }
-    assert !jb.warning.is_empty()
+    let .Ok(jb) = ct_parse(["job.list"]) else { assert false; return }
     match jb.invocation {
         .Run { cmd, args } => assert cmd == "job.list" && args.is_empty()
         _ => assert false
@@ -348,15 +347,15 @@ test "parse_args: session aliases, cloth, softbody, rigid, mesh, job, worker, mc
         _ => assert false
     }
 
-    // `ba job list --help` falls through to registry describe, not SubHelp.
-    let .Ok(jlh) = ct_parse(["job", "list", "--help"]) else { assert false; return }
+    // `ba job.list --help` falls through to registry describe, not SubHelp.
+    let .Ok(jlh) = ct_parse(["job.list", "--help"]) else { assert false; return }
     match jlh.invocation {
         .Run { cmd, args } => assert cmd == "job.list" && args.len() == 1 && args[0] == "--help"
         _ => assert false
     }
 }
 
-test "parse_args: payload-bearing --file/--params/--json values are not scanned as globals" {
+test "parse_args: payload-bearing --file/--json values are not scanned as globals" {
     let .Ok(p) = ct_parse(["scene.inspect", "--file", "--session", "--json", "--pretty"]) else {
         assert false
         return

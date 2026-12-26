@@ -312,8 +312,7 @@ impl Side {
             .env("RUST_BACKTRACE", "0")
             .env_remove("BAKU_SOCKET")
             .env_remove("BAKU_TOKEN")
-            .env_remove("BAKU_SESSION")
-            .env_remove("BA_INIT_GPU");
+            .env_remove("BAKU_SESSION");
         if std::env::var_os("BA_CYCLES_WORKER").is_none() {
             let worker = self.lib_dir.join("cycles").join("ba-cycles-worker");
             if worker.is_file() {

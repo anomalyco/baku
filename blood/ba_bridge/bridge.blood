@@ -119,7 +119,6 @@ pub const RT_SOCKET_PATH_FOR: u32 = 7         // in: BSL1 [root, session] -> out
 pub const RT_LIFE_LOCK_PATH: u32 = 8          // in: BSL1 [root, session] -> out: path
 pub const RT_PRUNE_STALE_SCRATCH: u32 = 9     // in: root path
 pub const RT_SEED_CYCLES_ENV: u32 = 10        // in: empty (call single-threaded at startup)
-pub const RT_RENAMED_ENV_NOTICE: u32 = 11     // in: empty -> out: notice string (empty if none)
 pub const RT_BOOT_STAGE: u32 = 12             // in: stage:u32 LE (0=Setup, 1=Lock, 2=Blender, 3=Devices, 4=Socket, 5=Ready)
 pub const RT_RUNTIME_FS_NETWORK: u32 = 13     // in: root path -> out: fs name (empty if local)
 pub const RT_SESSION_REMOVE_OWN: u32 = 14     // in: BSL1 [root, session]

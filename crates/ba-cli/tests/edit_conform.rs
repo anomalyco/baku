@@ -44,13 +44,6 @@ fn ordered_png_hold_and_trim_fade_pad_match_both_clocks() -> Result<(), Box<dyn 
         wav.write_sample(value)?;
     }
     wav.finalize()?;
-    fs::write(
-        root.join("cut.json"),
-        serde_json::to_vec(&json!({
-            "clips":[{"images":"frames/jet*.png","range":[9,11],"hold_frames":466}],
-            "audio":{"path":"track.wav","trim_start":0.25,"trim_end":18.37,"fade_out_ms":25,"pad_to_video":true}
-        }))?,
-    )?;
     let run = |args: &[&str]| -> Value {
         let out = Command::new(ba_bin())
             .current_dir(root)
@@ -66,15 +59,21 @@ fn ordered_png_hold_and_trim_fade_pad_match_both_clocks() -> Result<(), Box<dyn 
         );
         serde_json::from_slice(&out.stdout).unwrap()
     };
-    let result = run(&[
-        "conform",
-        "--size",
-        "96x64",
-        "--rate",
-        "24/1",
-        "--args",
-        "@cut.json",
-    ]);
+    let result = ba_edit::request_with_media_root(
+        root,
+        Some(root),
+        json!({
+            "action": "build",
+            "args": {
+                "conform": {
+                    "canvas": [96, 64],
+                    "rate": [24, 1],
+                    "clips": [{"images": "frames/jet*.png", "range": [9, 11], "hold_frames": 466}],
+                    "audio": {"path": "track.wav", "trim_start": 0.25, "trim_end": 18.37, "fade_out_ms": 25, "pad_to_video": true}
+                }
+            }
+        }),
+    )?;
     let movie = std::path::Path::new(result["directory"].as_str().unwrap()).join("sdr.mp4");
     let probe = Command::new("ffprobe").args(["-v","error","-count_frames","-show_entries",
         "stream=codec_name,start_pts,duration,duration_ts,time_base,nb_read_frames,avg_frame_rate:format=duration",

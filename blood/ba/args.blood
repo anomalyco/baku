@@ -208,7 +208,6 @@ pub struct Parsed {
     pub command: Option<str>
     pub globals: Globals
     pub invocation: Invocation
-    pub warning: str
 }
 
 const MCP_USAGE: str = "Usage: ba mcp [--session NAME] [--runtime-dir PATH] [--edit DIR] [--extensions DIR] [--no-output-schema]"
@@ -233,8 +232,7 @@ fn is_bool_global(name: str) -> bool {
     name == "pretty" ||
         name == "no-start" ||
         name == "no-default-extensions" ||
-        name == "daemon" ||
-        name == "legacy-blender"
+        name == "daemon"
 }
 
 fn is_global_name(name: str) -> bool {
@@ -529,7 +527,7 @@ fn apply_global(
             ))
         }
     }
-    if name == "daemon" || name == "legacy-blender" {
+    if name == "daemon" {
         match parse_bool(value) {
             .Some(b) => {
                 g.daemon = b
@@ -674,21 +672,12 @@ fn finalize_globals(mut g: Globals, has_token: bool) {
 
 /// Parse CLI arguments (excluding `argv[0]`) using the live process environment.
 pub fn parse_args(argv: Vec<str>) -> Result<Parsed, ParseError>
-    needs { std.sys.Env, std.sys.Stdio } {
+    needs { std.sys.Env } {
     let env_native = env_enabled("BA_NATIVE")
-    let env_daemon = env_enabled("BA_DAEMON") || env_enabled("BA_LEGACY_BLENDER")
+    let env_daemon = env_enabled("BA_DAEMON")
     let home = std.sys.Env.var_non_empty("HOME") ?? (if std.os.windows() { std.sys.Env.var_non_empty("USERPROFILE") ?? "" } else { "" })
     let cwd = std.sys.Env.var("PWD") ?? ""
-    let res = parse_args_with_env(argv, env_native, env_daemon, home, cwd)
-    match res {
-        .Ok(parsed) => {
-            if !parsed.warning.is_empty() {
-                std.sys.Stdio.eprintln(parsed.warning)
-            }
-            .Ok(parsed)
-        }
-        .Err(err) => .Err(err)
-    }
+    parse_args_with_env(argv, env_native, env_daemon, home, cwd)
 }
 
 /// Pure, deterministic argument parser (excluding `argv[0]`).
@@ -741,7 +730,6 @@ pub fn parse_args_with_env(
                 command: .None,
                 globals,
                 invocation: .Help,
-                warning: "",
             })
         }
         if command.is_none() && (arg == "-V" || arg == "--version") {
@@ -750,7 +738,6 @@ pub fn parse_args_with_env(
                 command: .None,
                 globals,
                 invocation: .Version,
-                warning: "",
             })
         }
 
@@ -808,7 +795,7 @@ pub fn parse_args_with_env(
             i = i + 1
             continue
         }
-        if arg == "--daemon" || arg == "--legacy-blender" {
+        if arg == "--daemon" {
             globals.daemon = true
             if check_backend_conflict(globals) is .Some(e) {
                 return .Err(e)
@@ -858,7 +845,7 @@ pub fn parse_args_with_env(
             cmd_str == "update" ||
             cmd_str == "session.list" ||
             (cmd_str == "session" && rest.len() > 0 && rest[0] == "list")
-        if arg == "--params" || arg == "--file" || arg == "-f" || (arg == "--json" && !json_switch) {
+        if arg == "--file" || arg == "-f" || (arg == "--json" && !json_switch) {
             rest.push(arg.clone())
             if i + 1 < argv.len() {
                 rest.push(argv[i + 1].clone())
@@ -880,7 +867,6 @@ pub fn parse_args_with_env(
             command: .None,
             globals,
             invocation: .Help,
-            warning: "",
         })
     }
 
@@ -901,7 +887,6 @@ pub fn parse_args_with_env(
                 command: .Some(cmd),
                 globals,
                 invocation: .SubHelp(text),
-                warning: "",
             })
         }
     }
@@ -912,7 +897,6 @@ pub fn parse_args_with_env(
         return .Err(parse_err("cannot combine --socket and --all"))
     }
 
-    let warning = ""
     let invocation: Invocation = if cmd == "commands" {
         .Commands(rest)
     } else if cmd == "guide" || cmd == "help" {
@@ -1027,16 +1011,6 @@ pub fn parse_args_with_env(
     } else if cmd == "mesh" && rest.len() > 0 && is_mesh_subcmd(rest[0]) {
         let sub = rest[0].clone()
         .Run { cmd: "mesh.$sub", args: slice_from(rest, 1) }
-    } else if cmd == "job" {
-        if rest.is_empty() {
-            return .Err(parse_err_hint(
-                "'ba $cmd' needs a subcommand",
-                "Example: ba $cmd list.",
-            ))
-        }
-        let sub = rest[0].clone()
-        warning = "[ba] warning: ba $cmd $sub is deprecated; use ba $cmd.$sub instead"
-        .Run { cmd: "$cmd.$sub", args: slice_from(rest, 1) }
     } else {
         .Run { cmd: cmd.clone(), args: rest }
     }
@@ -1045,7 +1019,6 @@ pub fn parse_args_with_env(
         command: .Some(cmd),
         globals,
         invocation,
-        warning,
     })
 }
 
@@ -1058,10 +1031,6 @@ pub fn subcommand_help(command: str, first: Option<str>) -> Option<str> {
                 return .Some("ba session list [--peer PEER] [--json]\nba session watch [--peer PEER] SESSION [--interval-ms 100] [--once] [--format binary|json]\nba session preview --peer PEER SESSION --out LOCAL.png [--samples 4]\n")
             }
         }
-    }
-    let bare = match first {
-        .Some(arg) => arg.starts_with("-")
-        .None => true
     }
     if command == "changelog" {
         return .Some("Usage: ba changelog [--json]       current release (latest on dev); --json works with any form\n       ba changelog --since VER    releases newer than VER, newest first\n       ba changelog --version VER  show one release\n       ba changelog --check VER    fail if release notes are missing\n       ba changelog --all | --list all notes or just versions, newest first\n")
@@ -1116,9 +1085,6 @@ pub fn subcommand_help(command: str, first: Option<str>) -> Option<str> {
     }
     if command == "search" {
         return .Some("Usage: ba search <term> [--json]\n\nFind commands whose name, summary or description matches.\n")
-    }
-    if command == "job" && bare {
-        return .Some("Usage: ba job <list|status|wait|cancel> [--param value ...]\n\nDeprecated shorthand (use ba job.<sub>) for job.list, job.status, job.wait and job.cancel; ba describe job.wait\nshows a subcommand's parameters.\n")
     }
     .None
 }

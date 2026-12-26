@@ -197,7 +197,7 @@ impl Flags {
         let mut rest = Vec::new();
         let mut iter = args.iter();
         while let Some(arg) = iter.next() {
-            if render && matches!(arg.as_str(), "--json" | "--params") {
+            if render && arg == "--json" {
                 rest.push(arg.clone());
                 rest.push(iter.next().context("missing JSON argument")?.clone());
                 continue;

@@ -1633,8 +1633,7 @@ pub unsafe fn eng_exec_cmd(handle: u64, req_bin: &[u8], cancel_ptr: u64) -> Resu
         let frame_i32 = r.i32()?;
         let pf_flags = r.u8()?;
         let raw_req = r.lp()?;
-        let warnings_raw = r.lp()?;
-        let warnings = decode_bsl(warnings_raw)?;
+        let _warnings_raw = r.lp()?;
         let caller_scene_rev = if r.remaining() >= 8 {
             Some(r.u64()?)
         } else {
@@ -1660,12 +1659,11 @@ pub unsafe fn eng_exec_cmd(handle: u64, req_bin: &[u8], cancel_ptr: u64) -> Resu
         }
         let _wd = WorkDone(!is_panel);
 
-        let mut req: Request = if raw_req.is_empty() && work_kind == 3 {
+        let req: Request = if raw_req.is_empty() && work_kind == 3 {
             Request::new("scene.set_frame", json!({"frame": frame_i32}))
         } else {
             serde_json::from_slice(raw_req).map_err(|e| format!("invalid legacy request: {e}"))?
         };
-        let _ = ba_spec::deprecated::canonicalize(&req.cmd, &mut req.params);
 
         let mut resp = if cancel_ptr_is_set(cancel_ptr) {
             let error = CommandError::new(
@@ -1809,7 +1807,7 @@ pub unsafe fn eng_exec_cmd(handle: u64, req_bin: &[u8], cancel_ptr: u64) -> Resu
         if !config_changed && to_json_bytes(&eng.config)? != before_cfg {
             config_changed = true;
         }
-        let resp = server::with_deprecations(resp, &warnings).with_build(server::build());
+        let resp = resp.with_build(server::build());
         eng.encode_cmd_reply(resp, scene_changed, config_changed)
     })
 }
@@ -3291,8 +3289,6 @@ pub unsafe fn eng_run_blood(handle: u64, plugin_bin: &[u8]) -> Result<Vec<u8>, S
         } else {
             serde_json::from_slice(raw_req).map_err(|e| format!("invalid legacy request: {e}"))?
         };
-        let warnings = ba_spec::deprecated::canonicalize(&req.cmd, &mut req.params)
-            .unwrap_or_default();
         if !plugin_path.is_empty()
             && let Some(obj) = req.params.as_object_mut()
             && obj.get("plugin").and_then(Value::as_str).is_none_or(str::is_empty)
@@ -3359,7 +3355,7 @@ pub unsafe fn eng_run_blood(handle: u64, plugin_bin: &[u8]) -> Result<Vec<u8>, S
         if !config_changed && to_json_bytes(&eng.config)? != before_cfg {
             config_changed = true;
         }
-        let resp = server::with_deprecations(resp, &warnings).with_build(server::build());
+        let resp = resp.with_build(server::build());
         eng.encode_cmd_reply(resp, scene_changed, config_changed)
     })
 }
@@ -4177,7 +4173,7 @@ pub fn eng_proto(op: u32, payload: &[u8]) -> Result<OpReply, String> {
             }
         },
         PROTO_LEGACY_ADMIT => {
-            let mut req: Request = match serde_json::from_slice(payload) {
+            let req: Request = match serde_json::from_slice(payload) {
                 Ok(r) => r,
                 Err(e) => {
                     let err =
@@ -4275,22 +4271,6 @@ pub fn eng_proto(op: u32, payload: &[u8]) -> Result<OpReply, String> {
                 )));
             }
 
-            let warnings = match ba_spec::deprecated::canonicalize(&req.cmd, &mut req.params) {
-                Ok(w) => w,
-                Err(message) => {
-                    let err = CommandError::new(
-                        ErrorCode::ValidationError,
-                        format!("Invalid parameters for '{}': {message}", req.cmd),
-                    )
-                    .with_hint(format!(
-                        "Run `ba describe {}` to see the parameter names.",
-                        req.cmd
-                    ));
-                    let resp = Response::err(req_id, err.to_body(), 0.0).with_build(server::build());
-                    return Ok(OpReply::code(1, to_json_bytes(&resp)?));
-                }
-            };
-
             let (job_opts, cleaned_params) = cmd_jobs::extract_job_options(&req.params);
             let coerced = server::request_params(&req);
             let mut extra = Vec::new();
@@ -4367,7 +4347,7 @@ pub fn eng_proto(op: u32, payload: &[u8]) -> Result<OpReply, String> {
                     job_id.as_deref(),
                     &req.cmd,
                     &to_json_bytes(&coerced)?,
-                    &warnings,
+                    &[],
                     &extra,
                 )));
             }
@@ -4401,7 +4381,7 @@ pub fn eng_proto(op: u32, payload: &[u8]) -> Result<OpReply, String> {
                     None,
                     &req.cmd,
                     &to_json_bytes(&coerced)?,
-                    &warnings,
+                    &[],
                     &extra,
                 )));
             }
@@ -4443,7 +4423,7 @@ pub fn eng_proto(op: u32, payload: &[u8]) -> Result<OpReply, String> {
                     None,
                     &req.cmd,
                     &norm_params,
-                    &warnings,
+                    &[],
                     &extra,
                 )));
             }
@@ -4471,11 +4451,8 @@ pub fn eng_proto(op: u32, payload: &[u8]) -> Result<OpReply, String> {
                         extensions: req.extensions.clone(),
                     };
                     if let Err(err) = server::admit(&check_req) {
-                        let resp = server::with_deprecations(
-                            Response::err(req_id, err.to_body(), 0.0),
-                            &warnings,
-                        )
-                        .with_build(server::build());
+                        let resp =
+                            Response::err(req_id, err.to_body(), 0.0).with_build(server::build());
                         return Ok(OpReply::code(1, to_json_bytes(&resp)?));
                     }
                     let pf_flags = u8::from(rg) | (u8::from(co) << 1);
@@ -4493,11 +4470,8 @@ pub fn eng_proto(op: u32, payload: &[u8]) -> Result<OpReply, String> {
                 }
             } else {
                 if let Err(err) = server::admit(&req) {
-                    let resp = server::with_deprecations(
-                        Response::err(req_id, err.to_body(), 0.0),
-                        &warnings,
-                    )
-                    .with_build(server::build());
+                    let resp =
+                        Response::err(req_id, err.to_body(), 0.0).with_build(server::build());
                     return Ok(OpReply::code(1, to_json_bytes(&resp)?));
                 }
                 0u8
@@ -4514,7 +4488,7 @@ pub fn eng_proto(op: u32, payload: &[u8]) -> Result<OpReply, String> {
                 None,
                 &req.cmd,
                 &to_json_bytes(&cleaned_params)?,
-                &warnings,
+                &[],
                 &extra,
             )))
         }
@@ -5129,11 +5103,6 @@ pub fn build_id() -> &'static str {
 
 pub fn set_direct_host_info(supported: bool, abi_tag: u64) {
     handlers::blood::set_direct_host_info(supported, abi_tag);
-}
-
-pub fn renamed_env_notice_current() -> Option<String> {
-    let names = std::env::vars_os().filter_map(|(name, _)| name.into_string().ok());
-    crate::renamed_env_notice(names)
 }
 
 pub fn boot_stage(stage: u32) {

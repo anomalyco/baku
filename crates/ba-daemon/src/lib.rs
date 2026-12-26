@@ -1069,24 +1069,6 @@ fn serve_in_runtime(
     result.map(drop)
 }
 
-/// The line a daemon logs once at startup for the legacy `BLENDER_AGENT_*` variables among
-/// `names`: nothing reads them since the rename to Baku, each is now `BAKU_*`. A report,
-/// not compatibility: None when there are none.
-pub fn renamed_env_notice(names: impl IntoIterator<Item = String>) -> Option<String> {
-    const OLD: &str = "BLENDER_AGENT_";
-    let mut old: Vec<String> = names.into_iter().filter(|n| n.starts_with(OLD)).collect();
-    if old.is_empty() {
-        return None;
-    }
-    old.sort();
-    let new: Vec<String> = old.iter().map(|n| n.replacen(OLD, "BAKU_", 1)).collect();
-    Some(format!(
-        "[ba-daemon] warning: ignored {}: renamed to {}",
-        old.join(", "),
-        new.join(", ")
-    ))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

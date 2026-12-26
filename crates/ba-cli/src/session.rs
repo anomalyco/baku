@@ -213,7 +213,6 @@ fn upgrade_requires_positive_evidence_of_age() {
 pub fn park_stale(session: &Session) -> bool {
     // Only the colocated daemon can be assumed to match this CLI.
     if std::env::var_os("BAKU_DAEMON_BIN").is_some()
-        || std::env::var_os("BA_DAEMON_BIN").is_some()
         || !std::env::current_exe()
             .and_then(std::fs::canonicalize)
             .is_ok_and(|exe| {

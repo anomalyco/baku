@@ -1,7 +1,6 @@
 //! Single source of truth for all Baku commands, schemas, docs, and validation.
 #![recursion_limit = "256"]
 
-pub mod deprecated;
 pub mod describe;
 pub mod detail;
 pub mod guide;

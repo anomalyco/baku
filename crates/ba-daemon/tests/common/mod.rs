@@ -190,7 +190,6 @@ pub fn run_external_daemon(
     }
     cmd.env("BAKU_RUNTIME_DIR", &opts.runtime_root)
         .env_remove("BAKU_GPU")
-        .env_remove("BA_INIT_GPU")
         .env_remove("BAKU_TOKEN")
         .env_remove("BAKU_CONFIG")
         .env_remove("BAKU_IDLE_SHUTDOWN_SECS")
