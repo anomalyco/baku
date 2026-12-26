@@ -594,4 +594,48 @@ mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn farm_admin_writes_no_bperf_files() -> Result<()> {
+        assert!(!super::super::records_perf("--farm-admin"));
+        assert!(super::super::records_perf("--farm-home"));
+        assert!(super::super::records_perf("--farm-worker"));
+
+        let dir = tempfile::tempdir_in(ba_test_support::test_root())?;
+        let out = Command::new(std::env::current_exe()?)
+            .args([
+                "--ignored",
+                "farm_admin_no_bperf_sentinel",
+                "--test-threads=1",
+            ])
+            .env(platform::ENV_RUNTIME_DIR, dir.path())
+            .output()?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        ensure!(
+            out.status.success() && stdout.contains("1 passed"),
+            "sentinel failed: status={:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            out.status
+        );
+        let logs = dir.path().join("logs");
+        if logs.exists() {
+            let bperf: Vec<_> = fs::read_dir(&logs)?
+                .filter_map(Result::ok)
+                .map(|e| e.path())
+                .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("bperf"))
+                .collect();
+            assert!(
+                bperf.is_empty(),
+                "--farm-admin wrote unexpected .bperf files: {bperf:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "sentinel: only run by farm_admin_writes_no_bperf_files"]
+    fn farm_admin_no_bperf_sentinel() {
+        let args = vec!["--farm-admin".to_owned(), "inspect".to_owned(), ID.to_owned()];
+        crate::engine_ops::farm_run(&args).expect("--farm-admin inspect");
+    }
 }

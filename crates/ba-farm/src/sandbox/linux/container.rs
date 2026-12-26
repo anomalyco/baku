@@ -842,6 +842,24 @@ fn run_worker_supervisor(job: &Path, lib: &Path, device: Device, req: SpawnReque
     }
 }
 
+/// Executable/shared-library files granted `EXEC | READ` for one Landlock role.
+fn role_exec_paths(lib: &Path, role: LandlockRole<'_>) -> Vec<PathBuf> {
+    match role {
+        LandlockRole::RenderParent { exe, trampoline } => {
+            let mut paths = vec![exe.to_path_buf(), trampoline.to_path_buf()];
+            // Pure-Blood `ba-daemon` dynamically links `libba_ffi.so` via
+            // `$ORIGIN/../lib:$ORIGIN/lib:$ORIGIN`. The worker trampoline
+            // re-execs `exe` inside this Landlock domain, so `ld.so` must be
+            // allowed to open and map `libba_ffi.so`.
+            if let Some(ffi_so) = crate::sandbox::find_ba_ffi(exe) {
+                paths.push(ffi_so);
+            }
+            paths
+        }
+        LandlockRole::CyclesWorker => vec![lib.join("ba-cycles-worker")],
+    }
+}
+
 // Landlock applies independently to the render parent (`PID P1`, pinned to
 // `/proc/<P1>`) and to each spawned `ba-cycles-worker` (`PID P2`, pinned to
 // `/proc/<P2>` after fork). `/proc/<broker>`, other PIDs, credentials, other
@@ -905,15 +923,11 @@ fn restrict_files_for_role(
     if bundled_libs.is_dir() {
         allow(&bundled_libs, EXEC | READ | LIST)?;
     }
-    match role {
-        LandlockRole::RenderParent { exe, trampoline } => {
-            allow(exe, EXEC | READ)?;
-            allow(trampoline, EXEC | READ)?;
-            allow(&job.join("out/frame.png"), WRITE)?;
-        }
-        LandlockRole::CyclesWorker => {
-            allow(&lib.join("ba-cycles-worker"), EXEC | READ)?;
-        }
+    for path in role_exec_paths(lib, role) {
+        allow(&path, EXEC | READ)?;
+    }
+    if matches!(role, LandlockRole::RenderParent { .. }) {
+        allow(&job.join("out/frame.png"), WRITE)?;
     }
     allow(&job.join("scene.blend"), READ)?;
     allow(&job.join("jobs"), SCRATCH | truncate)?;
@@ -1440,6 +1454,195 @@ mod tests {
             .write(true)
             .open("frame.png")?
             .write_all(b"cycles-ok")?;
+        Ok(())
+    }
+
+    #[test]
+    fn find_ba_ffi_and_render_parent_role_rules() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let bin = root.path().join("bin");
+        let parent_lib = root.path().join("lib");
+        let cycles_lib = root.path().join("cycles");
+        fs::create_dir_all(&bin)?;
+        fs::create_dir_all(&parent_lib)?;
+        fs::create_dir_all(&cycles_lib)?;
+        let exe = bin.join("ba-daemon");
+        let trampoline = root.path().join("trampoline");
+        fs::write(&exe, b"exe")?;
+        fs::write(&trampoline, b"trampoline")?;
+
+        // Absent -> not added to RenderParent.
+        assert_eq!(crate::sandbox::find_ba_ffi(&exe), None);
+        assert_eq!(
+            role_exec_paths(
+                &cycles_lib,
+                LandlockRole::RenderParent {
+                    exe: &exe,
+                    trampoline: &trampoline,
+                },
+            ),
+            vec![exe.clone(), trampoline.clone()]
+        );
+
+        // A directory named libba_ffi.so is ignored.
+        let parent_ffi = parent_lib.join("libba_ffi.so");
+        fs::create_dir(&parent_ffi)?;
+        assert_eq!(crate::sandbox::find_ba_ffi(&exe), None);
+        fs::remove_dir(&parent_ffi)?;
+
+        // ../lib/libba_ffi.so (standard pure-Blood release layout).
+        fs::write(&parent_ffi, b"parent-ffi")?;
+        let parent_ffi_canon = fs::canonicalize(&parent_ffi)?;
+        assert_eq!(
+            crate::sandbox::find_ba_ffi(&exe).as_deref(),
+            Some(parent_ffi_canon.as_path())
+        );
+        assert_eq!(
+            role_exec_paths(
+                &cycles_lib,
+                LandlockRole::RenderParent {
+                    exe: &exe,
+                    trampoline: &trampoline,
+                },
+            ),
+            vec![exe.clone(), trampoline.clone(), parent_ffi_canon]
+        );
+        // CyclesWorker runs standalone ba-cycles-worker and does not get libba_ffi.so.
+        assert_eq!(
+            role_exec_paths(&cycles_lib, LandlockRole::CyclesWorker),
+            vec![cycles_lib.join("ba-cycles-worker")]
+        );
+
+        // bin/lib/libba_ffi.so takes precedence over ../lib/libba_ffi.so.
+        let nested_lib = bin.join("lib");
+        fs::create_dir(&nested_lib)?;
+        let nested_ffi = nested_lib.join("libba_ffi.so");
+        fs::write(&nested_ffi, b"nested-ffi")?;
+        assert_eq!(
+            crate::sandbox::find_ba_ffi(&exe),
+            Some(fs::canonicalize(&nested_ffi)?)
+        );
+
+        // bin/libba_ffi.so takes precedence over bin/lib/libba_ffi.so.
+        let sibling_ffi = bin.join("libba_ffi.so");
+        fs::write(&sibling_ffi, b"sibling-ffi")?;
+        assert_eq!(
+            crate::sandbox::find_ba_ffi(&exe),
+            Some(fs::canonicalize(&sibling_ffi)?)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn direct_child_allows_staged_parent_libba_ffi() -> Result<()> {
+        let layout = tempfile::tempdir()?;
+        let bin = layout.path().join("bin");
+        let app_lib = layout.path().join("lib");
+        fs::create_dir_all(&bin)?;
+        fs::create_dir_all(&app_lib)?;
+        let staged_exe = bin.join("ba-daemon");
+        fs::copy(std::env::current_exe()?, &staged_exe)?;
+        fs::set_permissions(&staged_exe, fs::Permissions::from_mode(0o755))?;
+        let ffi_so = app_lib.join("libba_ffi.so");
+        fs::write(&ffi_so, b"ffi-payload-ok")?;
+        fs::set_permissions(&ffi_so, fs::Permissions::from_mode(0o755))?;
+        fs::write(app_lib.join("unrelated-secret.so"), b"secret")?;
+
+        let job = tempfile::tempdir()?;
+        let job = job.path();
+        fs::create_dir(job.join("out"))?;
+        fs::create_dir_all(job.join("lib/colormanagement"))?;
+        fs::create_dir_all(job.join("lib/lib"))?;
+        let worker = job.join("lib/ba-cycles-worker");
+        fs::write(&worker, b"worker")?;
+        fs::set_permissions(&worker, fs::Permissions::from_mode(0o755))?;
+        fs::write(job.join("lib/colormanagement/config.ocio"), "ocio")?;
+        fs::write(job.join("scene.blend"), "scene")?;
+
+        let entry = Entry {
+            program: staged_exe,
+            args: [
+                "--ignored",
+                "direct_child_libba_ffi_sentinel",
+                "--test-threads=1",
+            ]
+            .map(OsString::from)
+            .to_vec(),
+            lib: Some(job.join("lib")),
+            scene: Some(job.join("scene.blend")),
+        };
+        let output = direct_command(&entry, job, Device::Cpu)?
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()?;
+        ensure!(
+            output.status.success(),
+            "libba_ffi sentinel failed: {output:?}"
+        );
+        assert_eq!(fs::read(job.join("out/frame.png"))?, b"ffi-ok");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "sentinel: only run by direct_child_allows_staged_parent_libba_ffi"]
+    fn direct_child_libba_ffi_sentinel() -> Result<()> {
+        let exe = std::env::current_exe()?;
+        let job = std::env::current_dir()?.parent().unwrap().to_owned();
+        let lib = job.join("lib");
+        setup_direct_sandbox(&job, &exe, &lib, Device::Cpu)?;
+
+        let bin_dir = exe.parent().context("exe bin dir")?;
+        let app_lib = bin_dir.parent().context("app root")?.join("lib");
+        let ffi_rel = bin_dir.join("../lib/libba_ffi.so");
+        let ffi_abs = app_lib.join("libba_ffi.so");
+        assert_eq!(fs::read(&ffi_rel)?, b"ffi-payload-ok");
+        assert_eq!(fs::read(&ffi_abs)?, b"ffi-payload-ok");
+
+        // Verify ld.so-style PROT_READ | PROT_EXEC mapping works on libba_ffi.so.
+        let file = File::open(&ffi_abs)?;
+        // SAFETY: valid readable file descriptor, private read-exec mapping of 1 page, unmapped immediately.
+        unsafe {
+            let ptr = libc::mmap(
+                std::ptr::null_mut(),
+                4096,
+                libc::PROT_READ | libc::PROT_EXEC,
+                libc::MAP_PRIVATE,
+                file.as_raw_fd(),
+                0,
+            );
+            assert_ne!(
+                ptr,
+                libc::MAP_FAILED,
+                "mmap PROT_READ|PROT_EXEC failed: {}",
+                io::Error::last_os_error()
+            );
+            assert_eq!(libc::munmap(ptr, 4096), 0);
+        }
+
+        // libba_ffi.so stays read-only, and sibling files / directory listing stay closed.
+        assert_eq!(
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&ffi_abs)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            fs::read(app_lib.join("unrelated-secret.so"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            fs::read_dir(&app_lib).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+
+        fs::OpenOptions::new()
+            .write(true)
+            .open("frame.png")?
+            .write_all(b"ffi-ok")?;
         Ok(())
     }
 }

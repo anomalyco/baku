@@ -1160,6 +1160,14 @@ fn supervise(mode: &str, activate: bool, flags: &[String]) -> Result<()> {
     std::process::exit(code)
 }
 
+/// Whether a farm CLI mode should configure and flush a `.bperf` file on exit.
+///
+/// Short-lived `--farm-admin` probes (polled every ~350 ms by `ba farm up`)
+/// record no farm spans and must not flood `<runtime>/logs/` with `.bperf` files.
+pub fn records_perf(mode: &str) -> bool {
+    mode != "--farm-admin"
+}
+
 #[cold]
 #[inline(never)]
 pub fn entry() -> Result<()> {

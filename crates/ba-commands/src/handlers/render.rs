@@ -718,11 +718,43 @@ pub fn enabled_cycles_devices() -> Result<Value, CommandError> {
     }
 }
 
+/// Resolve the stable backend label for [`renderer_identity`].
+///
+/// `NativeEngine::gpu_info_json` intentionally reports `"lazy"` before the
+/// first `LiveRenderer` starts (and the previous worker's device until a new
+/// one replaces it). Never hash that transient sentinel into a frame-reuse key.
+fn resolve_identity_backend(
+    gpu_enabled: bool,
+    last_device: Option<&str>,
+    reported_backend: Option<&str>,
+) -> String {
+    if !gpu_enabled {
+        return "NONE".to_owned();
+    }
+    if let Some(chosen) = last_device {
+        return if chosen == "CPU" || chosen == "NONE" {
+            "CPU".to_owned()
+        } else {
+            chosen.to_owned()
+        };
+    }
+    match reported_backend {
+        Some(b) if !b.is_empty() && b != "lazy" => b.to_owned(),
+        _ => "CPU".to_owned(),
+    }
+}
+
 pub fn renderer_identity(eng: &NativeEngine) -> Result<Value, String> {
     let info: Value = serde_json::from_str(&eng.gpu_info_json().map_err(|e| e.to_string())?)
         .map_err(|e| format!("GPU info: {e}"))?;
+    let last = last_cycles_device();
+    let backend = resolve_identity_backend(
+        eng.gpu_enabled(),
+        last.as_deref(),
+        info["backend"].as_str(),
+    );
     Ok(json!({
-        "gpu": [info["backend"], info["vendor"], info["renderer"], info["version"]],
+        "gpu": [backend, info["vendor"], info["renderer"], info["version"]],
         "cycles": enabled_cycles_devices().map_err(|e| e.message)?,
         "driver": ba_supervisor::driver::gpu_identity()?,
     }))
@@ -10540,6 +10572,97 @@ mod tests {
             })
             .unwrap();
         assert_eq!((second.rendered, second.hit_verified), (0, 2));
+    }
+
+    #[test]
+    fn renderer_identity_never_hashes_lazy_and_matches_cold_to_warm() {
+        assert_eq!(resolve_identity_backend(false, Some("OPTIX"), Some("NONE")), "NONE");
+        assert_eq!(resolve_identity_backend(true, Some("OPTIX"), Some("lazy")), "OPTIX");
+        assert_eq!(resolve_identity_backend(true, Some("OPTIX"), Some("OPTIX")), "OPTIX");
+        assert_eq!(resolve_identity_backend(true, Some("OPTIX"), Some("CPU")), "OPTIX");
+        assert_eq!(resolve_identity_backend(true, Some("CUDA"), Some("OPTIX")), "CUDA");
+        assert_eq!(resolve_identity_backend(true, Some("CPU"), Some("OPTIX")), "CPU");
+        assert_eq!(resolve_identity_backend(true, Some("NONE"), Some("lazy")), "CPU");
+        assert_eq!(resolve_identity_backend(true, None, Some("lazy")), "CPU");
+        assert_eq!(resolve_identity_backend(true, None, Some("METAL")), "METAL");
+
+        // Run in a fresh subprocess so NVML's OnceLock and LAST_CYCLES_DEVICE
+        // are completely cold and isolated from parallel tests.
+        let exe = std::env::current_exe().expect("current_exe");
+        let out = std::process::Command::new(exe)
+            .args([
+                "--ignored",
+                "renderer_identity_cold_warm_sentinel",
+                "--test-threads=1",
+            ])
+            .output()
+            .expect("spawn renderer_identity sentinel");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "sentinel failed: status={:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            out.status
+        );
+    }
+
+    #[test]
+    #[ignore = "sentinel: only run by renderer_identity_never_hashes_lazy_and_matches_cold_to_warm"]
+    fn renderer_identity_cold_warm_sentinel() {
+        let _ = crate::BUILD.set(("0.0.1-test", "deadbeef", "2026-01-01"));
+        let (mut eng, mut state, mut cfg, specs, _reg, _dir) = factory_render_session();
+        let gpu_name = if cfg!(target_os = "macos") {
+            "METAL"
+        } else {
+            "OPTIX"
+        };
+        eng.set_gpu_enabled(true);
+        activate_cycles_device(&mut eng, gpu_name).expect("activate GPU device");
+        eng.rna_set_str("scene.cycles.device", "GPU")
+            .expect("set scene.cycles.device");
+
+        // Cold engine still reports "lazy" in gpu_info_json (session contract).
+        let cold_info: Value = serde_json::from_str(&eng.gpu_info_json().unwrap()).unwrap();
+        assert_eq!(cold_info["backend"], "lazy");
+
+        let no_cmds: &[String] = &[];
+        let mut ctx = CommandContext {
+            engine: &mut eng,
+            state: &mut state,
+            config: &mut cfg,
+            registry: &specs,
+            registered_commands: no_cmds,
+        };
+        let cold_id = renderer_identity(ctx.engine).expect("cold renderer_identity");
+        assert_eq!(cold_id["gpu"][0], gpu_name);
+        let cold_frozen =
+            freeze_sequence(&mut ctx, [32, 24], [32, 24, 100], Some(4), gpu_name, None)
+                .expect("cold freeze_sequence");
+
+        // Second call (after NVML is loaded) must match byte-for-byte.
+        let warm_id = renderer_identity(ctx.engine).expect("warm renderer_identity");
+        assert_eq!(cold_id.to_string(), warm_id.to_string());
+        let warm_frozen =
+            freeze_sequence(&mut ctx, [32, 24], [32, 24, 100], Some(4), gpu_name, None)
+                .expect("warm freeze_sequence");
+        assert_eq!(cold_frozen.renderer, warm_frozen.renderer);
+
+        // If a Cycles worker is installed, also start a LiveRenderer so
+        // gpu_info_json transitions from "lazy" to gpu_name and re-check.
+        if let Ok(worker) = discover_cycles_worker() {
+            let live_cfg = LiveConfig::new(worker, 32, 24, vec![1]).with_device(gpu_name);
+            if ctx.engine.live_renderer(live_cfg).is_ok() {
+                let after_info: Value =
+                    serde_json::from_str(&ctx.engine.gpu_info_json().unwrap()).unwrap();
+                assert_eq!(after_info["backend"], gpu_name);
+                let live_id = renderer_identity(ctx.engine).expect("live renderer_identity");
+                assert_eq!(cold_id.to_string(), live_id.to_string());
+                let live_frozen =
+                    freeze_sequence(&mut ctx, [32, 24], [32, 24, 100], Some(4), gpu_name, None)
+                        .expect("live freeze_sequence");
+                assert_eq!(cold_frozen.renderer, live_frozen.renderer);
+            }
+        }
     }
 
     #[test]

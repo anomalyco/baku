@@ -43,9 +43,15 @@ pub fn identity() -> Result<Value, String> {
 
 /// Include the live driver's API versions when the process owns a GPU.
 pub fn gpu_identity() -> Result<Value, String> {
+    // Query NVML before `identity()` reads `/proc/self/maps`: `nvidia_driver()`
+    // lazily `dlopen`s `libnvidia-ml.so.1`, which matches `RUNTIMES`. Loading it
+    // first keeps the cold first call and all subsequent calls byte-identical.
+    let nvidia = ba_protocol::platform::nvidia_driver_present()
+        .then(|| crate::vram::nvidia_driver().unwrap_or_default());
     let mut id = identity()?;
-    if !id["nvidia"].is_null() {
-        let (driver, cuda) = crate::vram::nvidia_driver().unwrap_or_default();
+    if let Some((driver, cuda)) = nvidia
+        && !id["nvidia"].is_null()
+    {
         id["nvidia"]["driver"] = json!(driver);
         id["nvidia"]["cuda"] = json!(cuda);
     }
@@ -182,6 +188,46 @@ mod tests {
                 "/usr/lib/x86_64-linux-gnu/libnvidia-ptxjitcompiler.so.580.82.07",
             ]
             .map(PathBuf::from)
+        );
+    }
+
+    #[test]
+    fn gpu_identity_is_stable_across_cold_and_warm_calls() {
+        // Run in a fresh subprocess so NVML's OnceLock cannot be pre-warmed by
+        // another test in this binary.
+        let exe = std::env::current_exe().expect("current_exe");
+        let out = std::process::Command::new(exe)
+            .args([
+                "--ignored",
+                "gpu_identity_cold_warm_sentinel",
+                "--test-threads=1",
+            ])
+            .output()
+            .expect("spawn gpu_identity sentinel");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "sentinel failed: status={:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            out.status
+        );
+    }
+
+    #[test]
+    #[ignore = "sentinel: only run by gpu_identity_is_stable_across_cold_and_warm_calls"]
+    fn gpu_identity_cold_warm_sentinel() {
+        let before_maps = std::fs::read_to_string("/proc/self/maps").expect("read maps");
+        assert!(
+            !before_maps.contains("libnvidia-ml.so"),
+            "NVML must not be mapped before the first gpu_identity() call"
+        );
+        let first = gpu_identity().expect("cold gpu_identity");
+        let second = gpu_identity().expect("warm gpu_identity");
+        assert_eq!(first, second, "gpu_identity drifted between call 1 and 2");
+        assert_eq!(
+            first.to_string(),
+            second.to_string(),
+            "gpu_identity serialization drifted between call 1 and 2"
         );
     }
 }

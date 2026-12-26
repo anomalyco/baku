@@ -5178,15 +5178,22 @@ pub fn render_worker() -> Result<(), String> {
 pub fn farm_run(args: &[String]) -> Result<(), String> {
     #[cfg(feature = "farm")]
     {
-        ba_core::perf_ring::global().configure(
-            ba_core::perf_ring::PerfRole::Farm,
-            ba_supervisor::resolve_runtime_root(None),
-            "farm",
-        );
+        let record_perf = args
+            .first()
+            .is_some_and(|mode| crate::farm::records_perf(mode));
+        if record_perf {
+            ba_core::perf_ring::global().configure(
+                ba_core::perf_ring::PerfRole::Farm,
+                ba_supervisor::resolve_runtime_root(None),
+                "farm",
+            );
+        }
         let res = crate::farm::entry_with_args(args).map_err(|e| format!("{e:#}"));
         let _ = std::io::Write::flush(&mut std::io::stdout());
         let _ = std::io::Write::flush(&mut std::io::stderr());
-        let _ = ba_core::perf_ring::global().flush(ba_core::perf_ring::FlushTrigger::Shutdown);
+        if record_perf {
+            let _ = ba_core::perf_ring::global().flush(ba_core::perf_ring::FlushTrigger::Shutdown);
+        }
         res
     }
     #[cfg(not(feature = "farm"))]

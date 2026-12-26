@@ -49,17 +49,26 @@ fn main() {
         return;
     }
     #[cfg(feature = "farm")]
-    if matches!(
-        first.as_deref().and_then(std::ffi::OsStr::to_str),
-        Some("--farm-home" | "--farm-worker" | "--farm-admin" | "--render-child" | "--farm-verify")
-    ) {
-        ba_core::perf_ring::global().configure(
-            ba_core::perf_ring::PerfRole::Farm,
-            ba_supervisor::resolve_runtime_root(None),
-            "farm",
-        );
+    if let Some(
+        mode @ ("--farm-home"
+        | "--farm-worker"
+        | "--farm-admin"
+        | "--render-child"
+        | "--farm-verify"),
+    ) = first.as_deref().and_then(std::ffi::OsStr::to_str)
+    {
+        let record_perf = ba_daemon::farm::records_perf(mode);
+        if record_perf {
+            ba_core::perf_ring::global().configure(
+                ba_core::perf_ring::PerfRole::Farm,
+                ba_supervisor::resolve_runtime_root(None),
+                "farm",
+            );
+        }
         let res = ba_daemon::farm::entry();
-        let _ = ba_core::perf_ring::global().flush(ba_core::perf_ring::FlushTrigger::Shutdown);
+        if record_perf {
+            let _ = ba_core::perf_ring::global().flush(ba_core::perf_ring::FlushTrigger::Shutdown);
+        }
         if let Err(error) = res {
             eprintln!("ba-daemon: {error:#}");
             std::process::exit(1);

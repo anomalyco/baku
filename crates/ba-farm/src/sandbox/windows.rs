@@ -1355,6 +1355,9 @@ fn stage_job(
         .file_name()
         .ok_or_else(|| anyhow!("{} has no file name", exe.display()))?;
     copy_file(exe, &bin.join(exe_name), &mut buffer)?;
+    if let Some(ffi_dll) = super::find_ba_ffi(exe) {
+        copy_file(&ffi_dll, &bin.join("ba_ffi.dll"), &mut buffer)?;
+    }
 
     let environment = child_environment(root)?;
     Ok(Staged {

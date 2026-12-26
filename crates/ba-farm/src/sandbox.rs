@@ -77,6 +77,26 @@ pub const SCRATCH_BYTES: u64 = ba_protocol::farm::WORKER_SCRATCH_BYTES;
 /// CPU time limit (seconds) inherited by the child through `RLIMIT_CPU`.
 pub const CPU_TIME_LIMIT_SECS: u64 = 3_600;
 
+/// Locate the companion `libba_ffi` shared library next to a pure-Blood
+/// `ba-daemon` executable, matching its `RUNPATH` search order
+/// (`<bin>/`, `<bin>/lib/`, `<bin>/../lib/`).
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub(crate) fn find_ba_ffi(program: &Path) -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "linux")]
+    const NAME: &str = "libba_ffi.so";
+    #[cfg(target_os = "windows")]
+    const NAME: &str = "ba_ffi.dll";
+    let bin_dir = program.parent()?;
+    let candidates = [
+        bin_dir.join(NAME),
+        bin_dir.join("lib").join(NAME),
+        bin_dir.join("..").join("lib").join(NAME),
+    ];
+    candidates
+        .iter()
+        .find_map(|p| std::fs::canonicalize(p).ok().filter(|c| c.is_file()))
+}
+
 /// Builds the command for one restricted `ba-daemon --render-child`.
 ///
 /// The caller writes the small local JSON job description to the child's
