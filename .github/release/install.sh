@@ -267,11 +267,12 @@ fi
 # A leftover copy of this version that isn't current (a failed or older install) is replaced.
 rm -rf "$prefix/versions/$version"
 mv "$new" "$prefix/versions/$version"
-# current moves in one rename, so it always names a whole version.
+# current moves in one rename, so it always names a whole version. On macOS that's /bin/mv -h:
+# a GNU mv earlier on PATH (Nix, Homebrew's coreutils) has -T, not -h.
 ln -s "versions/$version" "$tmp/current"
 case "$platform" in
   linux-*) mv -T "$tmp/current" "$prefix/current" ;;
-  darwin-*) mv -h "$tmp/current" "$prefix/current" ;;
+  darwin-*) /bin/mv -h "$tmp/current" "$prefix/current" ;;
 esac
 mv -f "$tmp/install.json" "$prefix/install.json"
 
