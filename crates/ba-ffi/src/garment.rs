@@ -1109,6 +1109,16 @@ fn put(eng: &mut NativeEngine, object: Handle, points: &[[f32; 3]], stale: &[&st
         mesh = eng.copy_id(mesh).map_err(shim)?;
         eng.set_ptr(object, "data", Some(mesh)).map_err(shim)?;
     }
+    if eng.kind(mesh).ok() == Some(ba_core::dom::Kind::Curves) {
+        let count = eng.curves_point_count(mesh).map_err(shim)?;
+        if count != points.len() {
+            return Err(invalid(&format!(
+                "'{}' has other points now than its solved curves: declare it again",
+                engine::read_id_name(eng, object)
+            )));
+        }
+        return engine::curve_ops::write_points(eng, mesh, points, None);
+    }
     let value = eng.value(mesh).map_err(shim)?;
     let count = value.int("verts_num").max(value.int("totvert"));
     if count != points.len() as i64 {

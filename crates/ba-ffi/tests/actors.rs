@@ -55,6 +55,7 @@ fn extensions() -> &'static Path {
             ("baku_test_actor", "actor_ext/actor_ext.c"),
             ("baku_test_ext", "test_ext/test_ext.c"),
             ("baku_test_sim", "sim_ext/sim_ext.c"),
+            ("baku_test_links", "links_ext/links_ext.c"),
         ] {
             let package = c(build(dir.path(), name, source).to_str().unwrap());
             let mut id = [0u8; 64];
@@ -910,4 +911,239 @@ fn an_actor_without_its_materials_gets_them_again() {
     let slots = engine.material_slots(body).unwrap();
     let names = slots.into_iter().map(|slot| engine.value(slot.unwrap()).unwrap().id_name().to_owned());
     assert_eq!(names.collect::<Vec<_>>(), ["TestActor.Top", "TestActor.Base"]);
+}
+
+#[test]
+fn links_bake_runs_without_gpu_plays_out_of_order_and_saves() {
+    extensions();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("links.bsc");
+    let mut engine = NativeEngine::new().unwrap();
+    on(&mut engine, |s| unsafe {
+        ok(ba_actor_bind(
+            s,
+            c"Rig".as_ptr(),
+            c"baku.test_links.eval".as_ptr(),
+            std::ptr::null(),
+            0,
+            std::ptr::null_mut(),
+        ));
+    });
+    let bead_rest = vertices(&engine, "Rig.Bead");
+    let edge_len = |v: &[[f32; 3]], a: usize, b: usize| -> f32 {
+        (0..3).map(|i| (v[a][i] - v[b][i]).powi(2)).sum::<f32>().sqrt()
+    };
+    let rest_edges = [
+        edge_len(&bead_rest, 0, 1),
+        edge_len(&bead_rest, 1, 2),
+        edge_len(&bead_rest, 2, 0),
+    ];
+
+    let options = BaActorBake {
+        struct_size: size_of::<BaActorBake>() as u32,
+        first: 1,
+        last: 12,
+        settle: 0,
+        guides: 0,
+        wind: [0.; 3],
+    };
+    let p_c = c(path.to_str().unwrap());
+    engine.frame_set(2).unwrap();
+    on(&mut engine, |s| unsafe {
+        ok(ba_actor_bake(s, c"Rig".as_ptr(), &options, p_c.as_ptr()));
+    });
+    assert_eq!(engine.frame(), 2);
+
+    let mut info = BaActorBakeInfo::default();
+    on(&mut engine, |s| {
+        ok(unsafe { ba_actor_bake_info(s, c"Rig".as_ptr(), &mut info) })
+    });
+    assert_eq!((info.baked, info.current, info.first, info.last, info.parts), (1, 1, 1, 12, 2));
+
+    // Jump to frame 10: free end must have dropped and stayed above the floor at z = -0.10.
+    engine.frame_set(10).unwrap();
+    let c10 = strand_points(&engine, "Rig.Chain");
+    let b10 = vertices(&engine, "Rig.Bead");
+    assert!(c10[2].abs() < 1e-3, "pinned root moved: z={}", c10[2]);
+    let tip_z = c10[10 * 3 + 2];
+    assert!(tip_z < -0.05, "free tip did not drop: z={tip_z}");
+    for i in 0..11 {
+        let z = c10[i * 3 + 2];
+        assert!(z >= -0.101, "node {i} penetrated floor: z={z}");
+    }
+    // BND1: all 3 vertices share link_s = 0.20, so the triangle moves strictly rigidly!
+    for (k, (a, b)) in [(0, 1), (1, 2), (2, 0)].into_iter().enumerate() {
+        let got = edge_len(&b10, a, b);
+        assert!(
+            (got - rest_edges[k]).abs() < 1e-5,
+            "BND1 link edge {k} deformed: {got} vs {}",
+            rest_edges[k]
+        );
+    }
+
+    // Subframe interpolation also stays strictly rigid.
+    engine.frame_set_subframe(5, 0.5).unwrap();
+    let b_sub = vertices(&engine, "Rig.Bead");
+    for (k, (a, b)) in [(0, 1), (1, 2), (2, 0)].into_iter().enumerate() {
+        let got = edge_len(&b_sub, a, b);
+        assert!((got - rest_edges[k]).abs() < 1e-5, "subframe BND1 edge {k} deformed");
+    }
+
+    // Out-of-order playback matches after save & reopen.
+    engine.frame_set(4).unwrap();
+    let c4 = strand_points(&engine, "Rig.Chain");
+    let bytes = engine.exact_save();
+    let mut reopened = NativeEngine::from_bytes(bytes).unwrap();
+    reopened.frame_set(12).unwrap();
+    reopened.frame_set(4).unwrap();
+    assert_eq!(strand_points(&reopened, "Rig.Chain"), c4);
+    reopened.frame_set(10).unwrap();
+    assert_eq!(strand_points(&reopened, "Rig.Chain"), c10);
+    assert_eq!(vertices(&reopened, "Rig.Bead"), b10);
+}
+
+#[test]
+fn hair_ex_works_in_engine_scene_with_mesh_collider() {
+    let mut engine = NativeEngine::new().unwrap();
+    // Create a large flat floor at z = -0.10 (whose bounding sphere would be huge if collapsed!).
+    let floor_v: [f32; 12] = [
+        -2.0, -2.0, -0.10,
+         2.0, -2.0, -0.10,
+         2.0,  2.0, -0.10,
+        -2.0,  2.0, -0.10,
+    ];
+    let floor_i: [u32; 6] = [0, 1, 2, 0, 2, 3];
+    // Horizontal strand at z = 0.0, from x = 0.0 to x = 0.25 (6 points).
+    let mut xyz = Vec::new();
+    let mut rad = Vec::new();
+    for i in 0..6 {
+        xyz.extend_from_slice(&[0.05 * i as f32, 0.0, 0.0]);
+        rad.push(0.0005);
+    }
+    let offsets = [0u32, 6];
+    let cfg = BaHair {
+        frames: 10,
+        fps: 24.0,
+        substeps: 8,
+        iterations: 2,
+        diameter: 0.0001,
+        young: 4.0e9,
+        density: 1300.0,
+        poisson: 0.35,
+        gravity: [0.0, 0.0, -9.81],
+        wind: [0.0; 3],
+        tip_force: [0.0; 3],
+        end_torque: 0.0,
+        viscosity: 0.05,
+        air_density: 1.2,
+        cross_drag: 0.5,
+        axial_drag: 0.1,
+        exposure: 1.0,
+        friction: 0.3,
+        kinetic: 0.2,
+        margin: 0.002,
+        elastic: 0,
+        coupling: 0.0,
+        pressure: 0.0,
+        pitch: 0.01,
+    };
+    engine.create(Kind::Material, "HairMat").unwrap();
+    engine.frame_set(9).unwrap();
+    on(&mut engine, |s| unsafe {
+        let mat = 0u32;
+        let mut floor_id = 0u32;
+        ok(ba_scene_add_mesh(
+            s,
+            c"Floor".as_ptr(),
+            floor_v.as_ptr(),
+            4,
+            floor_i.as_ptr(),
+            2,
+            &mut floor_id,
+        ));
+        let mut hair_id = 0u32;
+        ok(ba_scene_curves(
+            s,
+            c"Strand".as_ptr(),
+            mat,
+            xyz.as_ptr(),
+            rad.as_ptr(),
+            6,
+            offsets.as_ptr(),
+            1,
+            &mut hair_id,
+        ));
+        ok(ba_scene_hair_ex(
+            s,
+            hair_id,
+            &cfg,
+            std::ptr::null(),
+            0,
+            &floor_id,
+            1,
+        ));
+    });
+    let pts = strand_points(&engine, "Strand");
+    assert_eq!(pts.len(), 18);
+    // Root stays pinned at z = 0; tip dropped onto the flat floor (not blown out by a 2.8m sphere!).
+    assert!(pts[2].abs() < 1e-3, "root moved: {}", pts[2]);
+    let tip_z = pts[5 * 3 + 2];
+    assert!(tip_z < -0.05 && tip_z >= -0.101, "unexpected tip z={tip_z}");
+}
+
+#[test]
+fn links_c_abi_roundtrip_and_struct_size_guard() {
+    let api = unsafe { &*ba_host_api() };
+    let nodes: [f32; 9] = [0.0, 0.0, 0.0, 0.1, 0.0, 0.0, 0.2, 0.0, 0.0];
+    let rod = BaLinksRod {
+        first: 0,
+        count: 3,
+        kg_m: 0.01,
+        stretch_n: 5000.0,
+        radius: 0.001,
+        ..Default::default()
+    };
+    let pin = BaLinksJoint {
+        kind: BA_JOINT_POINT,
+        a_kind: BA_LINK_WORLD,
+        a: u32::MAX,
+        b_kind: BA_LINK_NODE,
+        b: 0,
+        ..Default::default()
+    };
+    let mut h: BaLinks = 0;
+    unsafe {
+        ok((api.links_new)(
+            nodes.as_ptr(), 3,
+            &rod, 1,
+            std::ptr::null(), 0,
+            std::ptr::null(), 0,
+            &pin, 1,
+            std::ptr::null(), 0,
+            std::ptr::null(), 0,
+            std::ptr::null(), 0,
+            &mut h,
+        ));
+        let mut bad_step = BaLinksStep::default();
+        bad_step.struct_size = 8;
+        assert_eq!(
+            (api.links_step)(h, &bad_step, std::ptr::null(), 0, std::ptr::null(), 0, std::ptr::null_mut()),
+            BaStatus::InvalidArgument
+        );
+        let step = BaLinksStep::default();
+        let mut stats = BaLinksStats {
+            struct_size: size_of::<BaLinksStats>() as u32,
+            ..Default::default()
+        };
+        ok((api.links_step)(h, &step, std::ptr::null(), 0, std::ptr::null(), 0, &mut stats));
+        assert!(stats.solves > 0);
+        let mut out = [0.0f32; 9];
+        ok((api.links_read)(h, out.as_mut_ptr(), 3, std::ptr::null_mut(), 0, std::ptr::null_mut(), 0));
+        assert!(out[8] < -0.001, "free end should fall under gravity: {}", out[8]);
+        ok((api.links_pose)(h, nodes.as_ptr(), 3, std::ptr::null(), 0));
+        ok((api.links_read)(h, out.as_mut_ptr(), 3, std::ptr::null_mut(), 0, std::ptr::null_mut(), 0));
+        assert_eq!(out, nodes);
+        ok((api.links_free)(h));
+        assert_eq!((api.links_free)(h), BaStatus::InvalidHandle);
+    }
 }

@@ -1761,6 +1761,66 @@ BaStatus ba_actor_bake(BaScene scene, const char *entity, const BaActorBake *opt
 BaStatus ba_actor_bake_clear(BaScene scene, const char *entity);
 BaStatus ba_actor_bake_info(BaScene scene, const char *entity, BaActorBakeInfo *out);
 
+/* Generic implicit rods, chains, attached rigid bodies, joints & layered contact (CPU). */
+typedef uint64_t BaLinks;
+enum { BA_LINK_WORLD = 0, BA_LINK_NODE = 1, BA_LINK_BODY = 2, BA_LINK_SURFACE = 3 };
+enum { BA_JOINT_POINT = 0, BA_JOINT_HINGE = 1, BA_JOINT_WELD = 2 };
+typedef struct {
+  uint32_t first, count, closed, collide; /* collide: group bits */
+  float radius, half_width, bridge;       /* m; bridge 0 = radius */
+  float kg_m, stretch_n, bend, bend_flat, twist; /* kg/m, N, N m2 */
+  float friction[2], damping;             /* [static, kinetic] (geometric mean w/ collider), 1/s */
+  int32_t layer;                          /* outside layers <= layer, inside higher layers */
+} BaLinksRod;                             /* 64 bytes */
+typedef struct {
+  float mass, com[3], inertia[6];         /* inertia about com: ixx, iyy, izz, ixy, ixz, iyz */
+  uint32_t first_point, point_count, collide;
+  int32_t layer;
+  float friction[2], damping[2], radius;  /* damping: [linear, angular] 1/s */
+  uint32_t kinematic;
+} BaLinksBody;                            /* 80 bytes */
+typedef struct {
+  uint32_t kind, a_kind, a, b_kind, b;
+  float a_at[3], b_at[3], a_axis[3], b_axis[3]; /* SURFACE: barycentric [u,v,w] */
+  float limit[2], compliance, damping;    /* hinge limit [min,max] rad, active when min < max */
+} BaLinksJoint;                           /* 84 bytes */
+typedef struct {
+  uint32_t first_vertex, vertex_count, first_triangle, triangle_count;
+  uint32_t group;
+  int32_t layer;
+  float thickness, friction, depth;
+  uint32_t face_groups;                   /* first entry in face_groups, or UINT32_MAX */
+} BaLinksCollider;                        /* 40 bytes */
+typedef struct {
+  uint32_t struct_size, substeps, settle; /* settle: 0=step, 1=solve to rest, >1=max steps */
+  float dt, gravity[3], wind[3];
+} BaLinksStep;                            /* 40 bytes */
+typedef struct {
+  uint32_t struct_size, substeps, solves, contacts;
+  float stretch, penetration, speed, ms;
+} BaLinksStats;                           /* 32 bytes */
+
+/* Triangle indices reference the global `vertices` array within [first_vertex, first_vertex+vertex_count). */
+BaStatus ba_links_new(const float *nodes, size_t node_count,
+                      const BaLinksRod *rods, size_t rod_count,
+                      const BaLinksBody *bodies, size_t body_count,
+                      const float *body_points, size_t body_point_count,
+                      const BaLinksJoint *joints, size_t joint_count,
+                      const BaLinksCollider *colliders, size_t collider_count,
+                      const uint32_t *triangles, size_t triangle_count,
+                      const uint32_t *face_groups, size_t face_group_count,
+                      BaLinks *out);
+BaStatus ba_links_pose(BaLinks links, const float *nodes, size_t node_count,
+                       const float *poses, size_t pose_count); /* xyz + xyzw, at rest */
+BaStatus ba_links_step(BaLinks links, const BaLinksStep *step,
+                       const float *vertices, size_t vertex_count,
+                       const float *targets, size_t target_count, /* row-major 3x4 per WORLD target */
+                       BaLinksStats *stats);
+BaStatus ba_links_read(BaLinks links, float *nodes, size_t node_count,
+                       float *node_quats, size_t quat_count,
+                       float *poses, size_t pose_count); /* xyz + xyzw */
+BaStatus ba_links_free(BaLinks links);
+
 typedef struct BaHostApi {
   uint32_t abi_version;
   uint32_t struct_size;
@@ -2229,6 +2289,25 @@ typedef struct BaHostApi {
                         uint32_t *triangle_faces, uint32_t *sharp_edges);
   BaStatus (*scene_set_view_curves)(BaScene scene, const BaViewCurves *curves,
                                     const BaCurvePoint *points, size_t count);
+  BaStatus (*links_new)(const float *nodes, size_t node_count,
+                        const BaLinksRod *rods, size_t rod_count,
+                        const BaLinksBody *bodies, size_t body_count,
+                        const float *body_points, size_t body_point_count,
+                        const BaLinksJoint *joints, size_t joint_count,
+                        const BaLinksCollider *colliders, size_t collider_count,
+                        const uint32_t *triangles, size_t triangle_count,
+                        const uint32_t *face_groups, size_t face_group_count,
+                        BaLinks *out);
+  BaStatus (*links_pose)(BaLinks links, const float *nodes, size_t node_count,
+                         const float *poses, size_t pose_count);
+  BaStatus (*links_step)(BaLinks links, const BaLinksStep *step,
+                         const float *vertices, size_t vertex_count,
+                         const float *targets, size_t target_count,
+                         BaLinksStats *stats);
+  BaStatus (*links_read)(BaLinks links, float *nodes, size_t node_count,
+                         float *node_quats, size_t quat_count,
+                         float *poses, size_t pose_count);
+  BaStatus (*links_free)(BaLinks links);
 } BaHostApi;
 
 /* Generic Native Extension API (ba-ext v2) & Armature Pose / Full-Body IK */

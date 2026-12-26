@@ -628,6 +628,23 @@ pub extern service Baku {
                 names: Option<std.ffi.CStr>, cache: Option<std.ffi.CStr>, mut out: u32) -> i32 = "ba_scene_garments";
     fn garment_stats(scene: u64, index: u32, @ptr mut stats: [GarmentStats]) -> i32 = "ba_scene_garment_stats";
     fn garment_material(name: std.ffi.CStr, @ptr mut out: [GarmentMaterial]) -> i32 = "ba_garment_material";
+    fn links_new(@ptr nodes: [f32], node_count: std.ffi.CSize,
+                 rods: [LinksRod], bodies: [LinksBody],
+                 @ptr body_points: [f32], body_point_count: std.ffi.CSize,
+                 joints: [LinksJoint], colliders: [LinksCollider],
+                 @ptr triangles: [u32], triangle_count: std.ffi.CSize,
+                 face_groups: [u32], mut out: u64) -> i32 = "ba_links_new";
+    fn links_pose(links: u64, @ptr nodes: [f32], node_count: std.ffi.CSize,
+                  @ptr poses: [f32], pose_count: std.ffi.CSize) -> i32 = "ba_links_pose";
+    fn links_step(links: u64, @ptr step: [LinksStep],
+                  @ptr vertices: [f32], vertex_count: std.ffi.CSize,
+                  @ptr targets: [f32], target_count: std.ffi.CSize,
+                  @ptr mut stats: [LinksStats]) -> i32 = "ba_links_step";
+    fn links_read(links: u64,
+                  @ptr mut nodes: Option<[f32]>, node_count: std.ffi.CSize,
+                  @ptr mut node_quats: Option<[f32]>, quat_count: std.ffi.CSize,
+                  @ptr mut poses: Option<[f32]>, pose_count: std.ffi.CSize) -> i32 = "ba_links_read";
+    fn links_free(links: u64) -> i32 = "ba_links_free";
     fn ba_last_error() -> std.ffi.CStr = "ba_last_error";
     fn ba_scene_new(mut out: u64) -> i32 = "ba_scene_new";
     fn ba_scene_open_blend(path: std.ffi.CStr, mut out: u64) -> i32 = "ba_scene_open_blend";

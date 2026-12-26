@@ -593,7 +593,7 @@ fn solve_cloth(
         speed_limit: c.speed_limit,
         budget_mb: c.budget_mb,
         relax_pins: c.relax_pins != 0,
-        follow: 0.,
+        follow: if solid.is_some() { 1. } else { 0. },
     };
     let tri = model::unpack(geometry).indices;
     let mut structural = vec![];
@@ -1031,6 +1031,11 @@ pub unsafe extern "C" fn ba_scene_hair(
         if c.frames == 0 || c.elastic > 1 {
             return Err(invalid("hair frames or elasticity"));
         }
+        if engine::is_engine_scene(scene) {
+            return engine::with_engine(scene, |ctx| {
+                hair_in_engine(ctx, id, &c, spheres, &[])
+            });
+        }
         edit_document(scene, &[id], |d, map| {
         let local_id = map.get(&id).copied().unwrap_or(id);
         let curves = d
@@ -1215,6 +1220,275 @@ pub unsafe extern "C" fn ba_scene_soft_body_vgroup(
     })
 }
 
+fn mat4_to_row3x4(m: glam::Mat4) -> [f32; 12] {
+    let c = m.to_cols_array_2d();
+    [
+        c[0][0], c[1][0], c[2][0], c[3][0],
+        c[0][1], c[1][1], c[2][1], c[3][1],
+        c[0][2], c[1][2], c[2][2], c[3][2],
+    ]
+}
+
+fn append_uv_sphere(
+    verts: &mut Vec<[f32; 3]>,
+    tris: &mut Vec<[u32; 3]>,
+    center: [f32; 3],
+    radius: f32,
+) {
+    let rings = 10u32;
+    let sectors = 16u32;
+    let base = verts.len() as u32;
+    let r = radius.max(1e-4);
+    for i in 0..=rings {
+        let phi = std::f32::consts::PI * (i as f32) / (rings as f32);
+        let (sp, cp) = phi.sin_cos();
+        for j in 0..sectors {
+            let theta = std::f32::consts::TAU * (j as f32) / (sectors as f32);
+            let (st, ct) = theta.sin_cos();
+            verts.push([
+                center[0] + r * sp * ct,
+                center[1] + r * sp * st,
+                center[2] + r * cp,
+            ]);
+        }
+    }
+    for i in 0..rings {
+        for j in 0..sectors {
+            let jn = (j + 1) % sectors;
+            let a = base + i * sectors + j;
+            let b = base + (i + 1) * sectors + j;
+            let c = base + (i + 1) * sectors + jn;
+            let d = base + i * sectors + jn;
+            if i > 0 {
+                tris.push([a, b, d]);
+            }
+            if i + 1 < rings {
+                tris.push([d, b, c]);
+            }
+        }
+    }
+}
+
+/// Solve hair/strand dynamics using `ba-links` (CPU, real animated mesh colliders,
+/// no bounding-sphere collapse, works in both engine and writer scenes).
+fn solve_hair_with_links(
+    c: &BaHair,
+    fields: &[BaForceField],
+    rest: &[[f32; 3]],
+    offsets: &[u32],
+    spheres: &[[f32; 4]],
+    mut at: impl FnMut(u32) -> Result<(glam::Mat4, Vec<[f32; 3]>, Vec<[u32; 3]>)>,
+) -> Result<Vec<Vec<[f32; 3]>>> {
+    if !c.fps.is_finite() || c.fps <= 0.0 {
+        return Err(invalid("hair fps must be positive"));
+    }
+    if offsets.len() < 2 || rest.len() < 2 {
+        return Err(invalid("hair needs at least one strand"));
+    }
+    let radius = (c.diameter * 0.5).max(1e-5);
+    let area = std::f32::consts::PI * radius * radius;
+    let density = if c.density > 0.0 { c.density } else { 1300.0 };
+    let young = if c.young > 0.0 { c.young } else { 4.0e9 };
+    let kg_m = (area * density).max(1e-9);
+    let stretch_n = (young * area).clamp(1e-2, 1e8);
+    let i_area = 0.25 * std::f32::consts::PI * radius.powi(4);
+    let bend = (young * i_area).max(0.0);
+    let friction = [c.friction.max(0.0), c.kinetic.max(0.0)];
+    let damping = (c.viscosity.max(0.0) * 10.0 + c.cross_drag.max(0.0) * 0.5).min(50.0);
+
+    let (m0, mut v0, mut t0) = at(0)?;
+    let (scale0, _, _) = m0.to_scale_rotation_translation();
+    if [scale0.x, scale0.y, scale0.z].iter().any(|x| (x - 1.0).abs() > 1e-4) {
+        return Err(invalid("hair dynamics require unit world scale"));
+    }
+    let mut sphere_verts = Vec::new();
+    let mut sphere_tris = Vec::new();
+    for &sp in spheres {
+        if sp[3] > 0.0 {
+            append_uv_sphere(&mut sphere_verts, &mut sphere_tris, [sp[0], sp[1], sp[2]], sp[3]);
+        }
+    }
+    let mesh_v_count = v0.len();
+    let mesh_t_count = t0.len();
+    let mut colliders = Vec::new();
+    if mesh_t_count > 0 {
+        colliders.push(ba_links::LinksCollider {
+            first_vertex: 0,
+            vertex_count: mesh_v_count as u32,
+            first_triangle: 0,
+            triangle_count: mesh_t_count as u32,
+            group: 1,
+            layer: 0,
+            thickness: c.margin.max(0.0),
+            friction: c.friction.max(0.0),
+            depth: 0.0,
+            face_groups: u32::MAX,
+        });
+    }
+    if !sphere_tris.is_empty() {
+        let fv = v0.len() as u32;
+        let ft = t0.len() as u32;
+        v0.extend_from_slice(&sphere_verts);
+        t0.extend(sphere_tris.iter().map(|tri| tri.map(|i| i + fv)));
+        colliders.push(ba_links::LinksCollider {
+            first_vertex: fv,
+            vertex_count: sphere_verts.len() as u32,
+            first_triangle: ft,
+            triangle_count: sphere_tris.len() as u32,
+            group: 1,
+            layer: 0,
+            thickness: c.margin.max(0.0),
+            friction: c.friction.max(0.0),
+            depth: 0.0,
+            face_groups: u32::MAX,
+        });
+    }
+
+    let world_nodes: Vec<[f32; 3]> = rest
+        .iter()
+        .map(|&p| m0.transform_point3(Vec3::from(p)).to_array())
+        .collect();
+    let mut rods = Vec::with_capacity(offsets.len() - 1);
+    let mut joints = Vec::with_capacity(offsets.len() - 1);
+    for w in offsets.windows(2) {
+        let first = w[0];
+        let count = w[1] - w[0];
+        if count < 2 {
+            return Err(invalid("every hair strand needs at least 2 points"));
+        }
+        rods.push(ba_links::LinksRod {
+            first,
+            count,
+            closed: 0,
+            collide: if colliders.is_empty() { 0 } else { 1 },
+            radius,
+            half_width: 0.0,
+            bridge: 0.0,
+            kg_m,
+            stretch_n,
+            bend,
+            bend_flat: bend,
+            twist: 0.0,
+            friction,
+            damping,
+            layer: 0,
+        });
+        let p0 = Vec3::from(rest[first as usize]);
+        let p1 = Vec3::from(rest[first as usize + 1]);
+        let dir = (p1 - p0).normalize_or_zero();
+        joints.push(ba_links::LinksJoint {
+            kind: if count >= 3 {
+                ba_links::JOINT_WELD
+            } else {
+                ba_links::JOINT_POINT
+            },
+            a_kind: ba_links::LINK_WORLD,
+            a: 0,
+            b_kind: ba_links::LINK_NODE,
+            b: first,
+            a_at: p0.to_array(),
+            b_at: [0.0; 3],
+            a_axis: dir.to_array(),
+            b_axis: [0.0; 3],
+            limit: [0.0; 2],
+            compliance: 0.0,
+            damping: 0.0,
+        });
+    }
+
+    let mut sim = ba_links::Links::new(&world_nodes, &rods, &[], &[], &joints, &colliders, &t0, &[])
+        .map_err(|e| invalid(&e.to_string()))?;
+    let mut frames = Vec::with_capacity(c.frames as usize);
+    frames.push(rest.to_vec());
+    let mut read_buf = vec![[0.0f32; 3]; rest.len()];
+    let substeps = c.substeps.max(1);
+    for frame in 1..c.frames {
+        let (mf, mut vf, tf) = at(frame)?;
+        if vf.len() != mesh_v_count || tf.len() != mesh_t_count {
+            return Err(invalid("hair collider mesh topology changed during simulation"));
+        }
+        if !sphere_verts.is_empty() {
+            vf.extend_from_slice(&sphere_verts);
+        }
+        let (gravity, wind, _) = combine_force_fields(fields, c.gravity, c.wind, frame);
+        let step = ba_links::LinksStep {
+            struct_size: size_of::<ba_links::LinksStep>() as u32,
+            substeps,
+            settle: 0,
+            dt: 1.0 / c.fps,
+            gravity,
+            wind,
+        };
+        let target = [mat4_to_row3x4(mf)];
+        sim.step(&step, &vf, &target)
+            .map_err(|e| invalid(&e.to_string()))?;
+        sim.read(Some(&mut read_buf), None, None)
+            .map_err(|e| invalid(&e.to_string()))?;
+        let inv = mf.inverse();
+        let local: Vec<[f32; 3]> = read_buf
+            .iter()
+            .map(|&p| inv.transform_point3(Vec3::from(p)).to_array())
+            .collect();
+        frames.push(local);
+    }
+    Ok(frames)
+}
+
+fn hair_in_engine(
+    ctx: &mut engine::EngineCtx<'_>,
+    id: u32,
+    c: &BaHair,
+    spheres: &[[f32; 4]],
+    col_meshes: &[u32],
+) -> Result {
+    let shim = engine::shim_err;
+    let (object, curves_h, rest, offsets) = engine::curve_ops::read(ctx, id)?;
+    let bodies = col_meshes
+        .iter()
+        .map(|&mid| Ok(ctx.object_name_str(ctx.resolve_mesh_object(mid)?.0)))
+        .collect::<Result<Vec<_>>>()?;
+    let mut worn = ctx.overlay.dressing();
+    worn.cloths.retain(|b| b.object != object);
+    let fields = ctx.overlay.ensure_doc().film.force_fields.clone();
+    let cur_frame = ctx.engine.frame();
+    let checkpoint = ctx.engine.checkpoint();
+    let solved = solve_hair_with_links(c, &fields, &rest, &offsets, spheres, |frame| {
+        let at = i32::try_from(frame).map_err(|_| invalid("too many hair frames"))?;
+        ctx.engine.frame_set(at).map_err(shim)?;
+        garment::dress(ctx.engine, &worn, frame)?;
+        ctx.engine.flush_deferred_eval().map_err(shim)?;
+        ctx.engine.flush_deferred().map_err(shim)?;
+        let matrix = ctx.evaluated_world_matrix(object).unwrap_or_else(|_| ctx.world_matrix(object));
+        let snapshot = ctx.engine.snapshot();
+        let mut verts = Vec::new();
+        let mut tris = Vec::new();
+        for name in &bodies {
+            let (mesh, m, pts) = garment::evaluated(ctx.engine, &snapshot, name)?
+                .ok_or_else(|| invalid(&format!("collider '{name}' is not in the scene")))?;
+            let base = u32::try_from(verts.len())
+                .map_err(|_| invalid("collider vertex count overflow"))?;
+            verts.extend(
+                pts.into_iter()
+                    .map(|p| m.transform_point3(Vec3::from(p)).to_array()),
+            );
+            tris.extend(garment::mesh_triangles(&snapshot, mesh).map(|t| t.map(|i| i + base)));
+        }
+        Ok((matrix, verts, tris))
+    });
+    ctx.engine.restore(&checkpoint).map_err(shim)?;
+    let frames = Arc::new(solved?);
+    let idx = (cur_frame.max(0) as usize).min(frames.len().saturating_sub(1));
+    if idx > 0 {
+        engine::curve_ops::write_points(ctx.engine, curves_h, &frames[idx], None)?;
+    }
+    let doc = ctx.overlay.ensure_doc();
+    doc.film.cloths.retain(|b| b.object != object);
+    doc.film.cloths.push(garment::Baked { object, frames });
+    doc.edited = true;
+    ctx.mark_edited();
+    Ok(())
+}
+
 /// # Safety
 /// cfg, spheres (count * 4 floats XYZR), and collider_meshes (mesh_count u32 IDs) must be readable.
 #[unsafe(no_mangle)]
@@ -1234,39 +1508,53 @@ pub unsafe extern "C" fn ba_scene_hair_ex(
         if c.frames == 0 || c.elastic > 1 {
             return Err(invalid("hair frames or elasticity"));
         }
+        if engine::is_engine_scene(scene) {
+            return engine::with_engine(scene, |ctx| {
+                hair_in_engine(ctx, id, &c, explicit_spheres, col_meshes)
+            });
+        }
         let mut refs = Vec::with_capacity(1 + col_meshes.len());
         refs.push(id);
         refs.extend_from_slice(col_meshes);
         edit_document(scene, &refs, |d, map| {
         let local_id = map.get(&id).copied().unwrap_or(id);
-        let (gravity, wind, _) = combine_force_fields(&d.film.force_fields, c.gravity, c.wind, 0);
-        c.gravity = gravity;
-        c.wind = wind;
-        // Build bounding spheres for collider meshes so arbitrary scene meshes deflect hair cleanly.
-        let mut all_spheres = explicit_spheres.to_vec();
-        let s0 = d.film.geometry(&d.scene, 0)?;
-        for &mid in col_meshes {
-            let local_mid = map.get(&mid).copied().unwrap_or(mid);
-            let (tri, _) = model::world_in(&s0, local_mid)?;
-            if tri.positions.is_empty() {
-                continue;
-            }
-            let (mut lo, mut hi) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
-            for &p in &tri.positions {
-                let v = Vec3::from(p);
-                lo = lo.min(v);
-                hi = hi.max(v);
-            }
-            let center = (lo + hi) * 0.5;
-            let radius = ((hi - lo) * 0.5).length().max(0.01);
-            all_spheres.push([center.x, center.y, center.z, radius]);
-        }
         let curves = d
             .film
             .objects
             .curves
             .get(&local_id)
             .ok_or_else(|| invalid("hair needs a curves object"))?;
+        if !col_meshes.is_empty() || !ba_fluid_gpu::gpu_context::gpu_available() {
+            let rest = curves.rest.clone();
+            let offsets = curves.offsets.clone();
+            let fields = d.film.force_fields.clone();
+            let frames = solve_hair_with_links(&c, &fields, &rest, &offsets, explicit_spheres, |frame| {
+                let s = d.film.geometry(&d.scene, frame)?;
+                let transform = &s.meshes[local_id as usize].transform;
+                let p = pose(transform);
+                let matrix = glam::Mat4::from_scale_rotation_translation(
+                    Vec3::from(transform.scale),
+                    p.rotation,
+                    Vec3::from(transform.location),
+                );
+                let mut verts = Vec::new();
+                let mut tris = Vec::new();
+                for &mid in col_meshes {
+                    let local_mid = map.get(&mid).copied().unwrap_or(mid);
+                    let (tri, _) = model::world_in(&s, local_mid)?;
+                    let base = verts.len() as u32;
+                    verts.extend_from_slice(&tri.positions);
+                    tris.extend(tri.indices.iter().map(|t| t.map(|i| i + base)));
+                }
+                Ok((matrix, verts, tris))
+            })?;
+            d.film.objects.curves.get_mut(&local_id).unwrap().frames = frames;
+            return Ok(());
+        }
+        let (gravity, wind, _) = combine_force_fields(&d.film.force_fields, c.gravity, c.wind, 0);
+        c.gravity = gravity;
+        c.wind = wind;
+        let all_spheres = explicit_spheres.to_vec();
         let mut rods = vec![];
         for w in curves.offsets.windows(2) {
             let mut rod = hair::Rod::straight(curves.rest[w[0] as usize..w[1] as usize].to_vec());

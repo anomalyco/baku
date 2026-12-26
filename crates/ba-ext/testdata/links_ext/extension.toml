@@ -1,0 +1,11 @@
+[extension]
+schema = "baku.extension/2"
+id = "baku.test_links"
+version = "1.0.0"
+name = "Test links"
+summary = "Generic rod, bound rigid link mesh, and layered collider (CPU-only)"
+license = "Apache-2.0"
+
+[native]
+abi_version = 2
+library = "baku_test_links"

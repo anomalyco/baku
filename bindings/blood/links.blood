@@ -1,0 +1,197 @@
+namespace baku
+
+pub const BA_LINK_WORLD: u32 = 0u32
+pub const BA_LINK_NODE: u32 = 1u32
+pub const BA_LINK_BODY: u32 = 2u32
+pub const BA_LINK_SURFACE: u32 = 3u32
+
+pub const BA_JOINT_POINT: u32 = 0u32
+pub const BA_JOINT_HINGE: u32 = 1u32
+pub const BA_JOINT_WELD: u32 = 2u32
+
+pub const BA_LINKS_NO_FACE_GROUPS: u32 = 0xffffffffu32
+
+/// Rod descriptor (64 bytes). Mirrors `BaLinksRod` in baku.h.
+@derive(Copy) @repr(C)
+pub struct LinksRod {
+    pub first: u32 = 0u32
+    pub count: u32 = 0u32
+    pub closed: u32 = 0u32
+    pub collide: u32 = 1u32
+    pub radius: f32 = 0.001
+    pub half_width: f32 = 0.0
+    pub bridge: f32 = 0.0
+    pub kg_m: f32 = 0.01
+    pub stretch_n: f32 = 10000.0
+    pub bend: f32 = 0.0
+    pub bend_flat: f32 = 0.0
+    pub twist: f32 = 0.0
+    pub friction: [f32; 2] = [0.3, 0.3]
+    pub damping: f32 = 0.5
+    pub layer: i32 = 0i32
+}
+
+/// Rigid body descriptor (80 bytes). Mirrors `BaLinksBody` in baku.h.
+@derive(Copy) @repr(C)
+pub struct LinksBody {
+    pub mass: f32 = 0.0
+    pub com: [f32; 3] = [0.0, 0.0, 0.0]
+    pub inertia: [f32; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    pub first_point: u32 = 0u32
+    pub point_count: u32 = 0u32
+    pub collide: u32 = 1u32
+    pub layer: i32 = 0i32
+    pub friction: [f32; 2] = [0.3, 0.3]
+    pub damping: [f32; 2] = [0.5, 0.5]
+    pub radius: f32 = 0.005
+    pub kinematic: u32 = 0u32
+}
+
+/// Joint descriptor (84 bytes). Mirrors `BaLinksJoint` in baku.h.
+@derive(Copy) @repr(C)
+pub struct LinksJoint {
+    pub kind: u32 = 0u32
+    pub a_kind: u32 = 0u32
+    pub a: u32 = 0u32
+    pub b_kind: u32 = 0u32
+    pub b: u32 = 0u32
+    pub a_at: [f32; 3] = [0.0, 0.0, 0.0]
+    pub b_at: [f32; 3] = [0.0, 0.0, 0.0]
+    pub a_axis: [f32; 3] = [0.0, 0.0, 1.0]
+    pub b_axis: [f32; 3] = [0.0, 0.0, 1.0]
+    pub limit: [f32; 2] = [0.0, 0.0]
+    pub compliance: f32 = 0.0
+    pub damping: f32 = 0.0
+}
+
+/// Animated mesh collider descriptor (40 bytes). Mirrors `BaLinksCollider` in baku.h.
+@derive(Copy) @repr(C)
+pub struct LinksCollider {
+    pub first_vertex: u32 = 0u32
+    pub vertex_count: u32 = 0u32
+    pub first_triangle: u32 = 0u32
+    pub triangle_count: u32 = 0u32
+    pub group: u32 = 1u32
+    pub layer: i32 = 0i32
+    pub thickness: f32 = 0.0
+    pub friction: f32 = 0.3
+    pub depth: f32 = 0.0
+    pub face_groups: u32 = 0xffffffffu32
+}
+
+/// Step parameters (40 bytes). Mirrors `BaLinksStep` in baku.h.
+@derive(Copy) @repr(C)
+pub struct LinksStep {
+    pub struct_size: u32 = 40u32
+    pub substeps: u32 = 12u32
+    pub settle: u32 = 0u32
+    pub dt: f32 = 0.041666668
+    pub gravity: [f32; 3] = [0.0, 0.0, -9.81]
+    pub wind: [f32; 3] = [0.0, 0.0, 0.0]
+}
+
+/// Step diagnostics (32 bytes). Mirrors `BaLinksStats` in baku.h.
+@derive(Copy) @repr(C)
+pub struct LinksStats {
+    pub struct_size: u32 = 32u32
+    pub substeps: u32 = 0u32
+    pub solves: u32 = 0u32
+    pub contacts: u32 = 0u32
+    pub stretch: f32 = 0.0
+    pub penetration: f32 = 0.0
+    pub speed: f32 = 0.0
+    pub ms: f32 = 0.0
+}
+
+/// Handle to a deterministic CPU rod/body/joint/contact solver (`BaLinks`).
+@derive(Copy)
+pub struct Links {
+    pub handle: u64
+}
+
+/// Create a new `Links` solver from rest-pose arrays.
+/// `nodes` has `3 * node_count` floats, `body_points` has `3 * point_count` floats,
+/// and `triangles` has `3 * triangle_count` indices.
+pub fn Links.new(
+    nodes: [f32],
+    rods: [LinksRod],
+    bodies: [LinksBody],
+    body_points: [f32],
+    joints: [LinksJoint],
+    colliders: [LinksCollider],
+    triangles: [u32],
+    face_groups: [u32],
+) -> Links needs { Baku } fails { BaError } {
+    if nodes.len % 3u64 != 0u64 || body_points.len % 3u64 != 0u64 || triangles.len % 3u64 != 0u64 {
+        fail BaError { status: BA_INVALID_ARGUMENT }
+    }
+    let out: u64 = 0u64
+    expect_ok(Baku.links_new(
+        nodes, std.ffi.CSize.from_u64(nodes.len / 3u64),
+        rods,
+        bodies,
+        body_points, std.ffi.CSize.from_u64(body_points.len / 3u64),
+        joints,
+        colliders,
+        triangles, std.ffi.CSize.from_u64(triangles.len / 3u64),
+        face_groups,
+        mut out,
+    ))?
+    Links { handle: out }
+}
+
+/// Set node positions (`3 * N`) and body origin poses (`7 * B`: `xyz + xyzw`) at rest,
+/// clearing all prior velocity and contact history.
+pub fn Links.pose(l: Links, nodes: [f32], poses: [f32]) needs { Baku } fails { BaError } {
+    if nodes.len % 3u64 != 0u64 || poses.len % 7u64 != 0u64 {
+        fail BaError { status: BA_INVALID_ARGUMENT }
+    }
+    expect_ok(Baku.links_pose(
+        l.handle,
+        nodes, std.ffi.CSize.from_u64(nodes.len / 3u64),
+        poses, std.ffi.CSize.from_u64(poses.len / 7u64),
+    ))?
+}
+
+/// Advance one frame (or solve to rest when `cfg.settle != 0`).
+/// `vertices` has `3 * V` floats; `targets` has `12 * T` floats (row-major 3x4).
+pub fn Links.step(l: Links, cfg: LinksStep, vertices: [f32], targets: [f32]) -> LinksStats needs { Baku } fails { BaError } {
+    if vertices.len % 3u64 != 0u64 || targets.len % 12u64 != 0u64 {
+        fail BaError { status: BA_INVALID_ARGUMENT }
+    }
+    let s: [LinksStep; 1] = [LinksStep { struct_size: 40u32, ..cfg }]
+    let stats: [LinksStats; 1] = [LinksStats { struct_size: 32u32 }]
+    expect_ok(Baku.links_step(
+        l.handle,
+        s,
+        vertices, std.ffi.CSize.from_u64(vertices.len / 3u64),
+        targets, std.ffi.CSize.from_u64(targets.len / 12u64),
+        mut stats,
+    ))?
+    stats[0]
+}
+
+/// Read node positions (`3 * N`), node frame quaternions (`4 * N`, `xyzw`), and
+/// body origin poses (`7 * B`, `xyz + xyzw`). Pass an empty slice to skip an output.
+pub fn Links.read(l: Links, mut nodes: [f32], mut node_quats: [f32], mut poses: [f32]) needs { Baku } fails { BaError } {
+    if nodes.len % 3u64 != 0u64 || node_quats.len % 4u64 != 0u64 || poses.len % 7u64 != 0u64 {
+        fail BaError { status: BA_INVALID_ARGUMENT }
+    }
+    let nc = nodes.len / 3u64
+    let qc = node_quats.len / 4u64
+    let pc = poses.len / 7u64
+    let n_opt: Option<[f32]> = if nc == 0u64 { Option.None } else { Option.Some { value: nodes } }
+    let q_opt: Option<[f32]> = if qc == 0u64 { Option.None } else { Option.Some { value: node_quats } }
+    let p_opt: Option<[f32]> = if pc == 0u64 { Option.None } else { Option.Some { value: poses } }
+    expect_ok(Baku.links_read(
+        l.handle,
+        mut n_opt, std.ffi.CSize.from_u64(nc),
+        mut q_opt, std.ffi.CSize.from_u64(qc),
+        mut p_opt, std.ffi.CSize.from_u64(pc),
+    ))?
+}
+
+/// Free the solver handle.
+pub fn Links.free(l: Links) needs { Baku } fails { BaError } {
+    expect_ok(Baku.links_free(l.handle))?
+}

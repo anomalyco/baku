@@ -16,6 +16,7 @@ mod garment;
 mod fluid;
 mod game_ops;
 pub mod host;
+mod links;
 mod liquid;
 mod model;
 mod motion;
@@ -59,6 +60,7 @@ pub use game_ops::{
 };
 pub use host::*;
 pub use host::{HostBakeFn, HostExportFn, HostImport, HostImportFn, HostJoint, with_host_pipeline_ops};
+pub use links::*;
 pub use liquid::*;
 pub use model::*;
 pub use objects::*;

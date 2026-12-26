@@ -469,6 +469,7 @@ dependencies = [
  "ba-geonodes-gpu",
  "ba-hair-gpu",
  "ba-imaging",
+ "ba-links",
  "ba-protocol",
  "ba-remesh-gpu",
  "ba-rigid-gpu",
@@ -584,6 +585,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ba-links"
+version = "0.7.5"
+dependencies = [
+ "glam",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "ba-mcp"
 version = "0.7.5"
 dependencies = [
@@ -647,6 +656,7 @@ name = "ba-rigid-gpu"
 version = "0.7.5"
 dependencies = [
  "anyhow",
+ "ba-links",
  "bytemuck",
  "glam",
  "wgpu",
@@ -741,6 +751,7 @@ dependencies = [
  "ba-geonodes-gpu",
  "ba-hair-gpu",
  "ba-imaging",
+ "ba-links",
  "ba-mcp",
  "ba-protocol",
  "ba-remesh-gpu",

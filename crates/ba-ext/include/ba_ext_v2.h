@@ -155,6 +155,36 @@ extern "C" {
 #define BA_EVAL_SIM_STRANDS         2u
 #define BA_EVAL_SIM_SELF_COLLIDE    (1u << 0)
 
+/* Extra "LNK1": generic implicit rod (on curves) or rigid body (on mesh) + joints.
+ *   u32 kind (1 = rod, 2 = body); u32 substeps (0 = 12);
+ *   rod:  u32 closed, collide; f32 radius, half_width, bridge, kg_m, stretch_n,
+ *         bend, bend_flat, twist, friction[2], damping; i32 layer;
+ *   body: f32 mass, com[3], inertia[6]; u32 collide; i32 layer;
+ *         f32 friction[2], damping[2], radius; u32 kinematic;
+ *   u32 joint_count; joint[joint_count]:
+ *     u32 kind (0=point, 1=hinge, 2=weld), a_kind, a_index, b_kind, b_index;
+ *     f32 a_at[3], b_at[3], a_axis[3], b_axis[3], limit[2], compliance, damping;
+ *     str a_part, b_part (empty = this part, or actor root for WORLD). */
+#define BA_EVAL_EXTRA_LNK           0x314B4E4Cu
+#define BA_EVAL_LNK_ROD             1u
+#define BA_EVAL_LNK_BODY            2u
+
+/* Extra "BND1": mesh follows a LNK1 rod by a POINT float attribute (metres).
+ * Equal values move rigidly so discrete links stay stiff.
+ *   u32 strand; str target; str attr (empty = "link_s"). */
+#define BA_EVAL_EXTRA_BND           0x31444E42u
+
+/* Extra "COL1": layered collider metadata for a mesh.
+ *   u32 group; i32 layer; f32 friction, thickness, depth;
+ *   u32 face_group_count; u32 face_groups[face_group_count]. */
+#define BA_EVAL_EXTRA_COL           0x314C4F43u
+
+/* Extra "SLD1": volumetric soft solid (gravity defaults to 0: authored pose at rest).
+ *   u32 resolution (0 = 12), substeps (0 = 12);
+ *   f32 young, poisson, density, damping (1/s), friction, gravity, core_depth;
+ *   str pins. */
+#define BA_EVAL_EXTRA_SLD           0x31444C53u
+
 /* ---------------------------------------------------------------------------
  * BCI1: what the host passes as evaluator inputs for a bound actor.
  *   u32 magic; u16 version = 1; u16 flags = 0;

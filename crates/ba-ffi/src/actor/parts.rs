@@ -746,6 +746,10 @@ mod tests {
                 }),
                 attributes: Vec::new(),
                 sim: None,
+                link: None,
+                bind: None,
+                collider_info: None,
+                solid: None,
             }],
             curves: vec![EvalCurves {
                 name: "Fibre".into(),
@@ -762,6 +766,7 @@ mod tests {
                 }),
                 attributes: Vec::new(),
                 sim: None,
+                link: None,
             }],
             ..EvalOutput::default()
         }

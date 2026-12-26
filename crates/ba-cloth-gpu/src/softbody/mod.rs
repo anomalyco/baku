@@ -1,5 +1,6 @@
 //! Volumetric XPBD. Positions are world-space metres, stiffness in pascals.
 mod cage;
+mod cpu;
 use crate::{
     BindVertex, Face, PaletteMatrix, Point, Result, Settings, Solver,
     gpu::{Input, Model},
@@ -253,12 +254,22 @@ fn patches(nodes: &[Point], rest: &[Point], influences: &[Influence]) -> Vec<Pat
         })
         .collect()
 }
+enum Backend {
+    Gpu(Box<Solver>),
+    Cpu(Box<cpu::CpuSoft>),
+}
+
 pub struct SoftSolver {
-    gpu: Solver,
+    backend: Backend,
     nodes: Vec<Point>,
     rest: Vec<Point>,
     patches: Vec<Patch>,
     influences: Vec<Influence>,
+    /// Cage nodes directly influenced by at least one surface vertex.
+    has_surface_goal: Vec<bool>,
+    /// Cage nodes with no direct surface influence, plus their tet-graph neighbors
+    /// for smooth harmonic goal diffusion (reproduces rigid translation exactly).
+    interior: Vec<(usize, Vec<usize>)>,
     hard: Vec<usize>,
     queued: Vec<Vec<Point>>,
     pub bytes: u64,
@@ -277,6 +288,43 @@ impl SoftSolver {
         let initial = cage.nodes.clone();
         Self::from_pose(cage, &initial, rest, pins, material, settings, body, faces)
     }
+    /// Construct with `core_depth` pinning: cage nodes strictly deeper than
+    /// `core_depth` metres from `rest` are held to their evaluated-surface goal.
+    /// `core_depth <= 0` disables core pinning. Uses GPU when available, else
+    /// falls back cleanly to the deterministic CPU XPBD solver.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_core_depth(
+        cage: Cage,
+        rest: &[Point],
+        pins: &[f32],
+        material: Material,
+        settings: Settings,
+        core_depth: f32,
+        body: &[Point],
+        faces: &[Face],
+    ) -> Result<Self> {
+        let initial = cage.nodes.clone();
+        Self::build(
+            cage, &initial, rest, pins, material, settings, core_depth, false, body, faces,
+        )
+    }
+    /// Construct explicitly on the deterministic CPU XPBD backend (no GPU required).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_cpu(
+        cage: Cage,
+        rest: &[Point],
+        pins: &[f32],
+        material: Material,
+        settings: Settings,
+        core_depth: f32,
+        body: &[Point],
+        faces: &[Face],
+    ) -> Result<Self> {
+        let initial = cage.nodes.clone();
+        Self::build(
+            cage, &initial, rest, pins, material, settings, core_depth, true, body, faces,
+        )
+    }
     /// The initial pose is separate from Dm so a simulation can start
     /// deformed, flat or inverted without corrupting its rest volumes.
     #[allow(clippy::too_many_arguments)]
@@ -286,7 +334,24 @@ impl SoftSolver {
         rest: &[Point],
         pins: &[f32],
         material: Material,
+        settings: Settings,
+        body: &[Point],
+        faces: &[Face],
+    ) -> Result<Self> {
+        Self::build(
+            cage, initial, rest, pins, material, settings, 0.0, false, body, faces,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        cage: Cage,
+        initial: &[Point],
+        rest: &[Point],
+        pins: &[f32],
+        material: Material,
         mut settings: Settings,
+        core_depth: f32,
+        force_cpu: bool,
         body: &[Point],
         faces: &[Face],
     ) -> Result<Self> {
@@ -296,6 +361,8 @@ impl SoftSolver {
             || !(1..=2_000_000).contains(&cage.tets.len())
             || pins.len() != rest.len()
             || pins.iter().any(|w| !(0.0..=1.).contains(w))
+            || !core_depth.is_finite()
+            || core_depth < 0.0
         {
             return Err("invalid soft-body mesh or goal weights".into());
         }
@@ -305,10 +372,15 @@ impl SoftSolver {
         settings.self_distance = 0.;
         settings.relax_pins = false;
         settings.damping = material.damping;
+        // Damp relative to the moving evaluated-surface goal frame so carried
+        // soft solids never drag behind in world space (identical to 0 when static).
+        settings.follow = 1.;
         settings.validate(true)?;
         let mut weights = vec![0f32; n];
-        let mut sum = vec![0f32; n];
-        let mut influences = Vec::new();
+        let mut pin_sum = vec![0f32; n];
+        let mut all_sum = vec![0f32; n];
+        let mut pin_influences = Vec::new();
+        let mut all_influences = Vec::new();
         let mut hard = vec![];
         let mut packed = Vec::with_capacity(rest.len());
         for (surface, e) in cage.embedding.iter().enumerate() {
@@ -323,76 +395,247 @@ impl SoftSolver {
             if pin == 1. {
                 hard.push(surface);
             }
-            if pin == 0. {
-                continue;
-            }
             for (id, w) in e.ids.into_iter().zip(e.weights) {
                 if w == 0. {
                     continue;
                 }
                 let node = id as usize;
-                // Only a coincident full goal may prescribe a cage DOF.
-                // A vertex inside a tet must not freeze its four corners.
-                weights[node] = weights[node].max(pin * w);
-                sum[node] += w * pin;
-                influences.push(Influence {
+                all_sum[node] += w;
+                all_influences.push(Influence {
                     surface,
                     node,
-                    weight: w * pin,
+                    weight: w,
                 });
+                if pin > 0. {
+                    // Only a coincident full goal may prescribe a cage DOF.
+                    // A vertex inside a tet must not freeze its four corners.
+                    weights[node] = weights[node].max(pin * w);
+                    pin_sum[node] += w * pin;
+                    pin_influences.push(Influence {
+                        surface,
+                        node,
+                        weight: w * pin,
+                    });
+                }
             }
         }
-        // Lift animated displacements through the normalized transpose
-        // of the embedding. A translation is reproduced exactly.
-        for b in &mut influences {
-            b.weight /= sum[b.node];
+        // Derive every surface-adjacent cage node's goal from the evaluated surface:
+        // pinned nodes keep their pin-weighted support; unpinned nodes use the full
+        // embedding's normalized transpose so their moving-frame velocity is exact.
+        let mut influences = Vec::with_capacity(all_influences.len());
+        let mut has_surface_goal = vec![false; n];
+        for mut b in pin_influences {
+            b.weight /= pin_sum[b.node];
+            has_surface_goal[b.node] = true;
+            influences.push(b);
         }
+        for mut b in all_influences {
+            if pin_sum[b.node] == 0. {
+                b.weight /= all_sum[b.node];
+                has_surface_goal[b.node] = true;
+                influences.push(b);
+            }
+        }
+
+        // Hold cage nodes deeper than `core_depth` from the rest surface.
+        if core_depth > 0.0 {
+            let d2_thresh = core_depth * core_depth;
+            for (i, &node) in cage.nodes.iter().enumerate() {
+                if weights[i] >= 1.0 {
+                    continue;
+                }
+                let p = Vec3::from(node);
+                let mut min_d2 = f32::INFINITY;
+                for &s in rest {
+                    let d2 = p.distance_squared(Vec3::from(s));
+                    if d2 < min_d2 {
+                        min_d2 = d2;
+                        if min_d2 <= d2_thresh {
+                            break;
+                        }
+                    }
+                }
+                if min_d2 > d2_thresh {
+                    weights[i] = 1.0;
+                }
+            }
+        }
+
+        // Build adjacency only for deep interior nodes with no direct surface influence.
+        let mut interior = Vec::new();
+        if has_surface_goal.iter().any(|&h| !h) {
+            let mut adj = vec![Vec::<usize>::new(); n];
+            for &tet in &cage.tets {
+                if tet.iter().any(|&id| id as usize >= n) {
+                    continue;
+                }
+                for a in 0..4 {
+                    for b in (a + 1)..4 {
+                        let (u, v) = (tet[a] as usize, tet[b] as usize);
+                        if !has_surface_goal[u] {
+                            adj[u].push(v);
+                        }
+                        if !has_surface_goal[v] {
+                            adj[v].push(u);
+                        }
+                    }
+                }
+            }
+            for (i, mut nbs) in adj.into_iter().enumerate() {
+                if !has_surface_goal[i] {
+                    nbs.sort_unstable();
+                    nbs.dedup();
+                    interior.push((i, nbs));
+                }
+            }
+        }
+
         let (model, rules) = cage.prepare(&weights, material, settings)?;
-        let gpu = Solver::build(
-            Input {
-                model,
+        let use_gpu = !force_cpu && ba_fluid_gpu::gpu_context::gpu_available();
+        let (backend, bytes) = if use_gpu {
+            let gpu = Solver::build(
+                Input {
+                    model,
+                    initial,
+                    pins: &weights,
+                    rules: cast_slice(&rules),
+                    incident: cast_slice(&packed),
+                },
+                settings,
+                body,
+                faces,
+            )?;
+            let b = gpu.bytes;
+            (Backend::Gpu(Box::new(gpu)), b)
+        } else {
+            let cpu = cpu::CpuSoft::new(
                 initial,
-                pins: &weights,
-                rules: cast_slice(&rules),
-                incident: cast_slice(&packed),
-            },
-            settings,
-            body,
-            faces,
-        )?;
+                model.inv,
+                &weights,
+                rules,
+                cage.embedding,
+                material.friction,
+                settings,
+                body,
+                faces,
+            )?;
+            let b = cpu.bytes;
+            (Backend::Cpu(Box::new(cpu)), b)
+        };
         Ok(Self {
-            bytes: gpu.bytes,
-            gpu,
+            bytes,
+            backend,
             patches: patches(&cage.nodes, rest, &influences),
             nodes: cage.nodes,
             rest: rest.to_vec(),
             influences,
+            has_surface_goal,
+            interior,
             hard,
             queued: vec![],
         })
     }
     pub fn adapter(&self) -> String {
-        self.gpu.adapter()
+        match &self.backend {
+            Backend::Gpu(gpu) => gpu.adapter(),
+            Backend::Cpu(_) => "cpu".to_owned(),
+        }
     }
     pub fn capacity(&self) -> usize {
-        self.gpu.capacity()
+        match &self.backend {
+            Backend::Gpu(gpu) => gpu.capacity(),
+            Backend::Cpu(_) => usize::MAX,
+        }
+    }
+    /// Add the speed of the moving targets once at the start of the next frame,
+    /// for a soft solid that is already in motion when a take begins.
+    pub fn launch(&mut self) {
+        match &mut self.backend {
+            Backend::Gpu(gpu) => gpu.launch(),
+            Backend::Cpu(cpu) => cpu.launch(),
+        }
     }
     pub fn bind_evaluated(&mut self, sources: &[crate::Collider]) -> Result<()> {
-        self.gpu.bind_evaluated(sources)?;
-        self.bytes = self.gpu.bytes;
-        Ok(())
+        match &mut self.backend {
+            Backend::Gpu(gpu) => {
+                gpu.bind_evaluated(sources)?;
+                self.bytes = gpu.bytes;
+                Ok(())
+            }
+            Backend::Cpu(_) => Err("resident GPU colliders require a GPU adapter".into()),
+        }
     }
     pub fn bind_colliders(
         &mut self,
         vertices: &[BindVertex],
         initial: &[PaletteMatrix],
     ) -> Result<()> {
-        self.gpu.bind_colliders(vertices, initial)?;
-        self.bytes = self.gpu.bytes;
-        Ok(())
+        match &mut self.backend {
+            Backend::Gpu(gpu) => {
+                gpu.bind_colliders(vertices, initial)?;
+                self.bytes = gpu.bytes;
+                Ok(())
+            }
+            Backend::Cpu(_) => Err("skinned GPU colliders require a GPU adapter".into()),
+        }
     }
     pub fn enqueue(&mut self, targets: &[Point], body: &[Point]) -> Result<()> {
         self.enqueue_palette(targets, body, &[])
+    }
+    fn compute_goals(&self, targets: &[Point]) -> Vec<Point> {
+        let mut goals = self.nodes.clone();
+        if self.influences.is_empty() {
+            return goals;
+        }
+        for b in &self.influences {
+            let displacement = Vec3::from(targets[b.surface]) - Vec3::from(self.rest[b.surface]);
+            goals[b.node] = (Vec3::from(goals[b.node]) + b.weight * displacement).to_array();
+        }
+        if !self.patches.is_empty() {
+            let mut centers = vec![Vec3::ZERO; goals.len()];
+            for b in &self.influences {
+                centers[b.node] += b.weight * Vec3::from(targets[b.surface]);
+            }
+            for patch in &self.patches {
+                let center = centers[patch.node];
+                let [x, y] = patch.axes.map(|i| Vec3::from(targets[i]) - center);
+                if let Some(frame) = basis(x, y) {
+                    goals[patch.node] = (center + frame * patch.offset).to_array();
+                }
+            }
+        }
+        if !self.interior.is_empty() {
+            // Diffuse displacement from surface-adjacent nodes into deep interior nodes.
+            let mut disp: Vec<Vec3> = goals
+                .iter()
+                .zip(&self.nodes)
+                .map(|(&g, &r)| Vec3::from(g) - Vec3::from(r))
+                .collect();
+            let mut sum = Vec3::ZERO;
+            let mut cnt = 0usize;
+            for (i, &has) in self.has_surface_goal.iter().enumerate() {
+                if has {
+                    sum += disp[i];
+                    cnt += 1;
+                }
+            }
+            let mean = if cnt > 0 { sum / cnt as f32 } else { Vec3::ZERO };
+            for &(i, _) in &self.interior {
+                disp[i] = mean;
+            }
+            for _ in 0..24 {
+                for (i, nbs) in &self.interior {
+                    if !nbs.is_empty() {
+                        let acc: Vec3 = nbs.iter().map(|&j| disp[j]).sum();
+                        disp[*i] = acc / nbs.len() as f32;
+                    }
+                }
+            }
+            for &(i, _) in &self.interior {
+                goals[i] = (Vec3::from(self.nodes[i]) + disp[i]).to_array();
+            }
+        }
+        goals
     }
     pub fn enqueue_palette(
         &mut self,
@@ -401,36 +644,25 @@ impl SoftSolver {
         palette: &[PaletteMatrix],
     ) -> Result<()> {
         points(targets, self.rest.len())?;
-        if self.influences.is_empty() {
-            self.gpu.enqueue_palette(&self.nodes, body, palette)?;
-        } else {
-            let mut goals = self.nodes.clone();
-            for b in &self.influences {
-                let displacement =
-                    Vec3::from(targets[b.surface]) - Vec3::from(self.rest[b.surface]);
-                goals[b.node] = (Vec3::from(goals[b.node]) + b.weight * displacement).to_array();
-            }
-            if !self.patches.is_empty() {
-                let mut centers = vec![Vec3::ZERO; goals.len()];
-                for b in &self.influences {
-                    centers[b.node] += b.weight * Vec3::from(targets[b.surface]);
+        let goals = self.compute_goals(targets);
+        match &mut self.backend {
+            Backend::Gpu(gpu) => gpu.enqueue_palette(&goals, body, palette)?,
+            Backend::Cpu(cpu) => {
+                if !palette.is_empty() {
+                    return Err("unexpected collider palette".into());
                 }
-                for patch in &self.patches {
-                    let center = centers[patch.node];
-                    let [x, y] = patch.axes.map(|i| Vec3::from(targets[i]) - center);
-                    if let Some(frame) = basis(x, y) {
-                        goals[patch.node] = (center + frame * patch.offset).to_array();
-                    }
-                }
+                cpu.enqueue(&goals, body)?;
             }
-            self.gpu.enqueue_palette(&goals, body, palette)?;
         }
         self.queued
             .push(self.hard.iter().map(|&i| targets[i]).collect());
         Ok(())
     }
     pub fn drain(&mut self) -> Result<Vec<Vec<Point>>> {
-        let mut frames = self.gpu.drain()?;
+        let mut frames = match &mut self.backend {
+            Backend::Gpu(gpu) => gpu.drain()?,
+            Backend::Cpu(cpu) => cpu.drain(),
+        };
         for (frame, goals) in frames.iter_mut().zip(self.queued.drain(..)) {
             for (&i, p) in self.hard.iter().zip(goals) {
                 frame[i] = p;

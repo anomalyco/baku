@@ -69,6 +69,51 @@ pub(crate) fn make_object(
     Ok(object)
 }
 
+pub(crate) type CurvesData = (Handle, Handle, Vec<[f32; 3]>, Vec<u32>);
+
+pub(crate) fn read(ctx: &EngineCtx<'_>, id: u32) -> Result<CurvesData> {
+    let object = ctx.resolve_object(id)?;
+    let curves = resolve(ctx, id)?;
+    let point_count = dom(ctx.engine.curves_point_count(curves))?;
+    let curve_count = dom(ctx.engine.curves_curve_count(curves))?;
+    if curve_count == 0 || point_count < 2 {
+        return Err(invalid("curves object has no strands"));
+    }
+    let flat = dom(ctx.engine.curves_attribute_get_floats(curves, "position", 3))?;
+    if flat.len() != point_count * 3 {
+        return Err(invalid("curves position attribute length mismatch"));
+    }
+    let positions: Vec<[f32; 3]> = flat
+        .as_chunks::<3>()
+        .0
+        .to_vec();
+    let cv = dom(ctx.engine.value(curves))?;
+    let off_bytes = cv
+        .data("geometry.curve_offsets")
+        .ok_or_else(|| invalid("curves object is missing curve_offsets"))?;
+    let need = (curve_count + 1) * 4;
+    if off_bytes.len() < need {
+        return Err(invalid("curves curve_offsets is truncated"));
+    }
+    let endian = ctx.engine.document().header().endian;
+    let mut offsets = Vec::with_capacity(curve_count + 1);
+    for chunk in off_bytes[..need].as_chunks::<4>().0 {
+        let v = match endian {
+            ba_blend::Endian::Little => i32::from_le_bytes(*chunk),
+            ba_blend::Endian::Big => i32::from_be_bytes(*chunk),
+        };
+        let u = u32::try_from(v).map_err(|_| invalid("negative curve offset"))?;
+        offsets.push(u);
+    }
+    if offsets[0] != 0
+        || *offsets.last().unwrap() as usize != point_count
+        || offsets.windows(2).any(|w| w[1] < w[0] || w[1] - w[0] < 2)
+    {
+        return Err(invalid("invalid curve_offsets (each strand needs at least 2 points)"));
+    }
+    Ok((object, curves, positions, offsets))
+}
+
 fn resolve(ctx: &EngineCtx<'_>, id: u32) -> Result<Handle> {
     let object = ctx.resolve_object(id)?;
     if object_kind_code(ctx.engine, object) != BA_OBJ_CURVES {

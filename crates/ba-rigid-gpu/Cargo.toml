@@ -8,6 +8,7 @@ description = "GPU rigid body baking for Baku"
 publish = false
 
 [dependencies]
+ba-links = { path = "../ba-links" }
 bytemuck = { version = "1", features = ["derive"] }
 glam = "0.30"
 anyhow.workspace = true

@@ -1036,6 +1036,51 @@ pub struct BaHostApi {
         *const crate::BaCurvePoint,
         usize,
     ) -> BaStatus,
+    pub links_new: unsafe extern "C" fn(
+        *const f32,
+        usize,
+        *const crate::BaLinksRod,
+        usize,
+        *const crate::BaLinksBody,
+        usize,
+        *const f32,
+        usize,
+        *const crate::BaLinksJoint,
+        usize,
+        *const crate::BaLinksCollider,
+        usize,
+        *const u32,
+        usize,
+        *const u32,
+        usize,
+        *mut crate::BaLinks,
+    ) -> BaStatus,
+    pub links_pose: unsafe extern "C" fn(
+        crate::BaLinks,
+        *const f32,
+        usize,
+        *const f32,
+        usize,
+    ) -> BaStatus,
+    pub links_step: unsafe extern "C" fn(
+        crate::BaLinks,
+        *const crate::BaLinksStep,
+        *const f32,
+        usize,
+        *const f32,
+        usize,
+        *mut crate::BaLinksStats,
+    ) -> BaStatus,
+    pub links_read: unsafe extern "C" fn(
+        crate::BaLinks,
+        *mut f32,
+        usize,
+        *mut f32,
+        usize,
+        *mut f32,
+        usize,
+    ) -> BaStatus,
+    pub links_free: extern "C" fn(crate::BaLinks) -> BaStatus,
 }
 
 pub static BA_HOST_API: BaHostApi = BaHostApi {
@@ -1348,6 +1393,11 @@ pub static BA_HOST_API: BaHostApi = BaHostApi {
     light_link: ba_light_link,
     mesh_read: crate::ba_mesh_read,
     scene_set_view_curves: crate::ba_scene_set_view_curves,
+    links_new: crate::ba_links_new,
+    links_pose: crate::ba_links_pose,
+    links_step: crate::ba_links_step,
+    links_read: crate::ba_links_read,
+    links_free: crate::ba_links_free,
 };
 
 #[unsafe(no_mangle)]
@@ -2623,10 +2673,10 @@ mod tests {
         let api = unsafe { &*ba_host_api() };
         assert_eq!(api.abi_version, BA_HOST_ABI_VERSION);
         assert_eq!(api.struct_size as usize, size_of::<BaHostApi>());
-        // 8-byte header (abi_version + struct_size) + 307 function pointers.
+        // 8-byte header (abi_version + struct_size) + 312 function pointers.
         assert_eq!(
             size_of::<BaHostApi>(),
-            8 + 307 * size_of::<usize>(),
+            8 + 312 * size_of::<usize>(),
             "BaHostApi field count drifted from baku.h"
         );
 

@@ -9,6 +9,10 @@ pub const MAGIC_INPUTS_V1: u32 = 0x3149_4342; // "BCI1"
 pub const MAGIC_LIBRARY_V1: u32 = 0x3142_4C42; // "BLB1"
 pub const MAGIC_APPLY_V1: u32 = 0x3141_4C42; // "BLA1"
 const EXTRA_SIM: u32 = 0x314D_4953; // "SIM1"
+const EXTRA_LNK: u32 = 0x314B_4E4C; // "LNK1"
+const EXTRA_BND: u32 = 0x3144_4E42; // "BND1"
+const EXTRA_COL: u32 = 0x314C_4F43; // "COL1"
+const EXTRA_SLD: u32 = 0x3144_4C53; // "SLD1"
 
 const MESH_TOPOLOGY: u32 = 1 << 0;
 const MESH_QUADS: u32 = 1 << 1;
@@ -80,6 +84,101 @@ pub struct EvalSim {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct EvalLinkJoint {
+    pub kind: u32,
+    pub a_kind: u32,
+    pub a_index: u32,
+    pub b_kind: u32,
+    pub b_index: u32,
+    pub a_at: [f32; 3],
+    pub b_at: [f32; 3],
+    pub a_axis: [f32; 3],
+    pub b_axis: [f32; 3],
+    pub limit: [f32; 2],
+    pub compliance: f32,
+    pub damping: f32,
+    pub a_part: String,
+    pub b_part: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum EvalLinkKind {
+    Rod {
+        closed: bool,
+        collide: u32,
+        radius: f32,
+        half_width: f32,
+        bridge: f32,
+        kg_m: f32,
+        stretch_n: f32,
+        bend: f32,
+        bend_flat: f32,
+        twist: f32,
+        friction: [f32; 2],
+        damping: f32,
+        layer: i32,
+    },
+    Body {
+        mass: f32,
+        com: [f32; 3],
+        inertia: [f32; 6],
+        collide: u32,
+        layer: i32,
+        friction: [f32; 2],
+        damping: [f32; 2],
+        radius: f32,
+        kinematic: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct EvalLink {
+    pub substeps: u32,
+    pub kind: EvalLinkKind,
+    pub joints: Vec<EvalLinkJoint>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct EvalBind {
+    pub strand: u32,
+    pub target: String,
+    pub attr: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct EvalCollider {
+    pub group: u32,
+    pub layer: i32,
+    pub friction: f32,
+    pub thickness: f32,
+    pub depth: f32,
+    pub face_groups: Vec<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct EvalSolid {
+    pub resolution: u32,
+    pub substeps: u32,
+    pub young: f32,
+    pub poisson: f32,
+    pub density: f32,
+    pub damping: f32,
+    pub friction: f32,
+    pub gravity: f32,
+    pub core_depth: f32,
+    pub pins: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+struct EvalExtras {
+    sim: Option<EvalSim>,
+    link: Option<EvalLink>,
+    bind: Option<EvalBind>,
+    collider_info: Option<EvalCollider>,
+    solid: Option<EvalSolid>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct EvalMesh {
     pub name: String,
     pub topology_hash: u64,
@@ -97,6 +196,10 @@ pub struct EvalMesh {
     pub topology: Option<EvalMeshTopology>,
     pub attributes: Vec<EvalAttribute>,
     pub sim: Option<EvalSim>,
+    pub link: Option<EvalLink>,
+    pub bind: Option<EvalBind>,
+    pub collider_info: Option<EvalCollider>,
+    pub solid: Option<EvalSolid>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -118,6 +221,7 @@ pub struct EvalCurves {
     pub topology: Option<EvalCurvesTopology>,
     pub attributes: Vec<EvalAttribute>,
     pub sim: Option<EvalSim>,
+    pub link: Option<EvalLink>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -285,40 +389,183 @@ fn read_attributes(
     Ok(out)
 }
 
-fn read_extras(r: &mut Reader<'_>) -> NativeExtResult<Option<EvalSim>> {
-    let mut sim = None;
+fn read_extras(r: &mut Reader<'_>) -> NativeExtResult<EvalExtras> {
+    let mut out = EvalExtras::default();
     while !r.done() {
         let tag = r.u32()?;
         let size = r.count()?;
         let payload = r.take(size)?;
         r.align()?;
-        if tag != EXTRA_SIM {
-            continue;
-        }
         let mut s = Reader::new(payload, "BEV2");
-        let kind = match s.u32()? {
-            1 => SimKind::Cloth,
-            2 => SimKind::Strands,
-            other => return Err(r.err(format!("unknown simulation kind {other}"))),
-        };
-        let flags = s.u32()?;
-        let substeps = s.u32()?;
-        let [stiffness, damping, gravity, thickness, friction, mass] = s.floats::<6>(1)?[0];
-        sim = Some(EvalSim {
-            kind,
-            self_collide: flags & 1 != 0,
-            substeps,
-            stiffness,
-            damping,
-            gravity,
-            thickness,
-            friction,
-            mass,
-            pins: s.str()?,
-            guides: if s.done() { 0 } else { s.u32()? },
-        });
+        match tag {
+            EXTRA_SIM => {
+                let kind = match s.u32()? {
+                    1 => SimKind::Cloth,
+                    2 => SimKind::Strands,
+                    other => return Err(r.err(format!("unknown simulation kind {other}"))),
+                };
+                let flags = s.u32()?;
+                let substeps = s.u32()?;
+                let [stiffness, damping, gravity, thickness, friction, mass] =
+                    s.floats::<6>(1)?[0];
+                out.sim = Some(EvalSim {
+                    kind,
+                    self_collide: flags & 1 != 0,
+                    substeps,
+                    stiffness,
+                    damping,
+                    gravity,
+                    thickness,
+                    friction,
+                    mass,
+                    pins: s.str()?,
+                    guides: if s.done() { 0 } else { s.u32()? },
+                });
+            }
+            EXTRA_LNK => {
+                let kind_code = s.u32()?;
+                let substeps = s.u32()?;
+                let kind = match kind_code {
+                    1 => {
+                        let closed = s.u32()? != 0;
+                        let collide = s.u32()?;
+                        let f = s.floats::<11>(1)?[0];
+                        let layer = s.u32()? as i32;
+                        EvalLinkKind::Rod {
+                            closed,
+                            collide,
+                            radius: f[0],
+                            half_width: f[1],
+                            bridge: f[2],
+                            kg_m: f[3],
+                            stretch_n: f[4],
+                            bend: f[5],
+                            bend_flat: f[6],
+                            twist: f[7],
+                            friction: [f[8], f[9]],
+                            damping: f[10],
+                            layer,
+                        }
+                    }
+                    2 => {
+                        let mass = s.f32()?;
+                        let com = s.floats::<3>(1)?[0];
+                        let inertia = s.floats::<6>(1)?[0];
+                        let collide = s.u32()?;
+                        let layer = s.u32()? as i32;
+                        let f = s.floats::<5>(1)?[0];
+                        let kinematic = s.u32()? != 0;
+                        EvalLinkKind::Body {
+                            mass,
+                            com,
+                            inertia,
+                            collide,
+                            layer,
+                            friction: [f[0], f[1]],
+                            damping: [f[2], f[3]],
+                            radius: f[4],
+                            kinematic,
+                        }
+                    }
+                    other => return Err(r.err(format!("unknown LNK1 kind {other}"))),
+                };
+                let j_count = s.count()?;
+                let mut joints = Vec::new();
+                for _ in 0..j_count {
+                    let jkind = s.u32()?;
+                    let a_kind = s.u32()?;
+                    let a_index = s.u32()?;
+                    let b_kind = s.u32()?;
+                    let b_index = s.u32()?;
+                    let a_at = s.floats::<3>(1)?[0];
+                    let b_at = s.floats::<3>(1)?[0];
+                    let a_axis = s.floats::<3>(1)?[0];
+                    let b_axis = s.floats::<3>(1)?[0];
+                    let [l0, l1, compliance, damping] = s.floats::<4>(1)?[0];
+                    let a_part = s.str()?;
+                    let b_part = s.str()?;
+                    joints.push(EvalLinkJoint {
+                        kind: jkind,
+                        a_kind,
+                        a_index,
+                        b_kind,
+                        b_index,
+                        a_at,
+                        b_at,
+                        a_axis,
+                        b_axis,
+                        limit: [l0, l1],
+                        compliance,
+                        damping,
+                        a_part,
+                        b_part,
+                    });
+                }
+                out.link = Some(EvalLink {
+                    substeps,
+                    kind,
+                    joints,
+                });
+            }
+            EXTRA_BND => {
+                let strand = s.u32()?;
+                let target = s.str()?;
+                if target.is_empty() {
+                    return Err(r.err("BND1 record has an empty target name"));
+                }
+                let attr = if s.done() { String::new() } else { s.str()? };
+                out.bind = Some(EvalBind {
+                    strand,
+                    target,
+                    attr: if attr.is_empty() {
+                        "link_s".to_owned()
+                    } else {
+                        attr
+                    },
+                });
+            }
+            EXTRA_COL => {
+                let group = s.u32()?;
+                let layer = s.u32()? as i32;
+                let [friction, thickness, depth] = s.floats::<3>(1)?[0];
+                let fg_count = if s.done() { 0 } else { s.count()? };
+                let face_groups = if fg_count > 0 {
+                    s.u32s(fg_count)?
+                } else {
+                    Vec::new()
+                };
+                out.collider_info = Some(EvalCollider {
+                    group,
+                    layer,
+                    friction,
+                    thickness,
+                    depth,
+                    face_groups,
+                });
+            }
+            EXTRA_SLD => {
+                let resolution = s.u32()?;
+                let substeps = s.u32()?;
+                let [young, poisson, density, damping, friction, gravity, core_depth] =
+                    s.floats::<7>(1)?[0];
+                let pins = if s.done() { String::new() } else { s.str()? };
+                out.solid = Some(EvalSolid {
+                    resolution,
+                    substeps,
+                    young,
+                    poisson,
+                    density,
+                    damping,
+                    friction,
+                    gravity,
+                    core_depth,
+                    pins,
+                });
+            }
+            _ => continue,
+        }
     }
-    Ok(sim)
+    Ok(out)
 }
 
 fn select<const N: usize, T: Copy>(values: &[T], kept: &[u32]) -> Vec<T> {
@@ -347,6 +594,11 @@ impl EvalMesh {
                 .iter()
                 .flat_map(|&i| a.values[i as usize * width..(i as usize + 1) * width].to_vec())
                 .collect();
+        }
+        if let Some(col) = &mut self.collider_info
+            && !col.face_groups.is_empty()
+        {
+            col.face_groups = select::<1, _>(&col.face_groups, &faces);
         }
     }
 }
@@ -475,7 +727,16 @@ fn read_mesh(r: &mut Reader<'_>) -> NativeExtResult<EvalMesh> {
         EvalDomain::Face => Some(faces),
         EvalDomain::Strand => None,
     })?;
-    let sim = read_extras(r)?;
+    let extras = read_extras(r)?;
+    if let Some(col) = &extras.collider_info
+        && !col.face_groups.is_empty()
+        && col.face_groups.len() != faces
+    {
+        return Err(r.err(format!(
+            "mesh '{name}' COL1 face_groups has {} entries, expected {faces}",
+            col.face_groups.len()
+        )));
+    }
     let mut mesh = EvalMesh {
         name,
         topology_hash,
@@ -492,7 +753,11 @@ fn read_mesh(r: &mut Reader<'_>) -> NativeExtResult<EvalMesh> {
         normals,
         topology,
         attributes,
-        sim,
+        sim: extras.sim,
+        link: extras.link,
+        bind: extras.bind,
+        collider_info: extras.collider_info,
+        solid: extras.solid,
     };
     mesh.apply_mask();
     Ok(mesh)
@@ -550,7 +815,7 @@ fn read_curves(r: &mut Reader<'_>) -> NativeExtResult<EvalCurves> {
         EvalDomain::Strand => Some(strands),
         EvalDomain::Corner | EvalDomain::Face => None,
     })?;
-    let sim = read_extras(r)?;
+    let extras = read_extras(r)?;
     Ok(EvalCurves {
         name,
         topology_hash,
@@ -562,7 +827,8 @@ fn read_curves(r: &mut Reader<'_>) -> NativeExtResult<EvalCurves> {
         radii,
         topology,
         attributes,
-        sim,
+        sim: extras.sim,
+        link: extras.link,
     })
 }
 
@@ -598,6 +864,10 @@ fn upgrade(mesh: EvalMeshV2) -> EvalMesh {
         }),
         attributes: Vec::new(),
         sim: None,
+        link: None,
+        bind: None,
+        collider_info: None,
+        solid: None,
     }
 }
 

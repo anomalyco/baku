@@ -111,6 +111,43 @@ typedef struct BaEvalSim {
     const char *pins;
     uint32_t guides;                /* strands: how many are simulated, 0 = the host decides */
 } BaEvalSim;
+typedef struct BaEvalLinkJoint {
+    uint32_t kind, a_kind, a_index, b_kind, b_index;
+    float a_at[3], b_at[3], a_axis[3], b_axis[3];
+    float limit[2], compliance, damping;
+    const char *a_part, *b_part;    /* nullable/empty = this part (or actor root for WORLD) */
+} BaEvalLinkJoint;
+typedef struct BaEvalLink {
+    uint32_t kind, substeps;        /* BA_EVAL_LNK_ROD (1) or BA_EVAL_LNK_BODY (2) */
+    /* Rod fields (when kind == BA_EVAL_LNK_ROD): */
+    uint32_t closed, collide;
+    float radius, half_width, bridge;
+    float kg_m, stretch_n, bend, bend_flat, twist;
+    float friction[2], damping;
+    int32_t layer;
+    /* Body fields (when kind == BA_EVAL_LNK_BODY; reuses collide, layer, friction, radius): */
+    float mass, com[3], inertia[6], angular_damping;
+    uint32_t kinematic;
+    const BaEvalLinkJoint *joints;
+    uint32_t joint_count;
+} BaEvalLink;
+typedef struct BaEvalBind {
+    uint32_t strand;
+    const char *target;
+    const char *attr;               /* nullable/empty = "link_s" */
+} BaEvalBind;
+typedef struct BaEvalCollider {
+    uint32_t group;
+    int32_t layer;
+    float friction, thickness, depth;
+    const uint32_t *face_groups;    /* nullable; if set, face_group_count == face_count */
+    uint32_t face_group_count;
+} BaEvalCollider;
+typedef struct BaEvalSolid {
+    uint32_t resolution, substeps;
+    float young, poisson, density, damping, friction, gravity, core_depth;
+    const char *pins;               /* nullable */
+} BaEvalSolid;
 
 /* A part is known by its name. As long as that stays, the scene keeps its object and all
  * that is bound to it, whatever its layout: do not put a choice such as a style into it. */
@@ -134,6 +171,10 @@ typedef struct BaEvalMesh {
     uint8_t color[4];
     float roughness, metallic;
     const BaEvalSim *sim;           /* nullable */
+    const BaEvalLink *link;         /* nullable (LNK1 body) */
+    const BaEvalBind *bind;         /* nullable (BND1) */
+    const BaEvalCollider *collider_info; /* nullable (COL1) */
+    const BaEvalSolid *solid;       /* nullable (SLD1) */
 } BaEvalMesh;
 
 typedef struct BaEvalCurves {
@@ -151,6 +192,7 @@ typedef struct BaEvalCurves {
     uint8_t color[4];
     float roughness;
     const BaEvalSim *sim;           /* nullable */
+    const BaEvalLink *link;         /* nullable (LNK1 rod) */
 } BaEvalCurves;
 
 static inline void ba_eval_begin(BaWriter *w, uint16_t flags) {
@@ -193,6 +235,103 @@ static inline void ba_w_sim(BaWriter *w, const BaEvalSim *s) {
     ba_w_str(w, s->pins);
     ba_w_u32(w, s->guides);
 }
+static inline uint32_t ba_w_str_size(const char *s) {
+    const uint32_t n = s ? (uint32_t)strlen(s) : 0;
+    return 4u + ((n + 3u) & ~3u);
+}
+static inline void ba_w_link(BaWriter *w, const BaEvalLink *l) {
+    if (!l) return;
+    uint32_t sz = 8u + (l->kind == BA_EVAL_LNK_ROD ? 14u * 4u : 18u * 4u) + 4u;
+    for (uint32_t i = 0; i < l->joint_count; ++i) {
+        sz += 21u * 4u + ba_w_str_size(l->joints[i].a_part) + ba_w_str_size(l->joints[i].b_part);
+    }
+    ba_w_u32(w, BA_EVAL_EXTRA_LNK);
+    ba_w_u32(w, sz);
+    ba_w_u32(w, l->kind);
+    ba_w_u32(w, l->substeps);
+    if (l->kind == BA_EVAL_LNK_ROD) {
+        ba_w_u32(w, l->closed);
+        ba_w_u32(w, l->collide);
+        ba_w_f32(w, l->radius);
+        ba_w_f32(w, l->half_width);
+        ba_w_f32(w, l->bridge);
+        ba_w_f32(w, l->kg_m);
+        ba_w_f32(w, l->stretch_n);
+        ba_w_f32(w, l->bend);
+        ba_w_f32(w, l->bend_flat);
+        ba_w_f32(w, l->twist);
+        ba_w_f32(w, l->friction[0]);
+        ba_w_f32(w, l->friction[1]);
+        ba_w_f32(w, l->damping);
+        ba_w_u32(w, (uint32_t)l->layer);
+    } else {
+        ba_w_f32(w, l->mass);
+        ba_w_bytes(w, l->com, 12);
+        ba_w_bytes(w, l->inertia, 24);
+        ba_w_u32(w, l->collide);
+        ba_w_u32(w, (uint32_t)l->layer);
+        ba_w_f32(w, l->friction[0]);
+        ba_w_f32(w, l->friction[1]);
+        ba_w_f32(w, l->damping);
+        ba_w_f32(w, l->angular_damping);
+        ba_w_f32(w, l->radius);
+        ba_w_u32(w, l->kinematic);
+    }
+    ba_w_u32(w, l->joint_count);
+    for (uint32_t i = 0; i < l->joint_count; ++i) {
+        const BaEvalLinkJoint *j = &l->joints[i];
+        ba_w_u32(w, j->kind);
+        ba_w_u32(w, j->a_kind);
+        ba_w_u32(w, j->a_index);
+        ba_w_u32(w, j->b_kind);
+        ba_w_u32(w, j->b_index);
+        ba_w_bytes(w, j->a_at, 12);
+        ba_w_bytes(w, j->b_at, 12);
+        ba_w_bytes(w, j->a_axis, 12);
+        ba_w_bytes(w, j->b_axis, 12);
+        ba_w_bytes(w, j->limit, 8);
+        ba_w_f32(w, j->compliance);
+        ba_w_f32(w, j->damping);
+        ba_w_str(w, j->a_part);
+        ba_w_str(w, j->b_part);
+    }
+}
+static inline void ba_w_bind(BaWriter *w, const BaEvalBind *b) {
+    if (!b) return;
+    ba_w_u32(w, BA_EVAL_EXTRA_BND);
+    ba_w_u32(w, 4u + ba_w_str_size(b->target) + ba_w_str_size(b->attr));
+    ba_w_u32(w, b->strand);
+    ba_w_str(w, b->target);
+    ba_w_str(w, b->attr);
+}
+static inline void ba_w_collider(BaWriter *w, const BaEvalCollider *c) {
+    if (!c) return;
+    const uint32_t n = c->face_groups ? c->face_group_count : 0u;
+    ba_w_u32(w, BA_EVAL_EXTRA_COL);
+    ba_w_u32(w, 6u * 4u + n * 4u);
+    ba_w_u32(w, c->group);
+    ba_w_u32(w, (uint32_t)c->layer);
+    ba_w_f32(w, c->friction);
+    ba_w_f32(w, c->thickness);
+    ba_w_f32(w, c->depth);
+    ba_w_u32(w, n);
+    if (n) ba_w_array(w, c->face_groups, n, 4);
+}
+static inline void ba_w_solid(BaWriter *w, const BaEvalSolid *s) {
+    if (!s) return;
+    ba_w_u32(w, BA_EVAL_EXTRA_SLD);
+    ba_w_u32(w, 9u * 4u + ba_w_str_size(s->pins));
+    ba_w_u32(w, s->resolution);
+    ba_w_u32(w, s->substeps);
+    ba_w_f32(w, s->young);
+    ba_w_f32(w, s->poisson);
+    ba_w_f32(w, s->density);
+    ba_w_f32(w, s->damping);
+    ba_w_f32(w, s->friction);
+    ba_w_f32(w, s->gravity);
+    ba_w_f32(w, s->core_depth);
+    ba_w_str(w, s->pins);
+}
 static inline void ba_eval_mesh(BaWriter *w, const BaEvalMesh *m) {
     const size_t v = m->vertex_count, f = m->face_count, c = m->corner_count;
     const uint32_t topology = m->flags & BA_EVAL_MESH_TOPOLOGY;
@@ -230,6 +369,10 @@ static inline void ba_eval_mesh(BaWriter *w, const BaEvalMesh *m) {
     }
     ba_w_attributes(w, m->attributes, m->attribute_count, elements);
     ba_w_sim(w, m->sim);
+    ba_w_link(w, m->link);
+    ba_w_bind(w, m->bind);
+    ba_w_collider(w, m->collider_info);
+    ba_w_solid(w, m->solid);
     ba_w_record_end(w);
     w->counts[0]++;
 }
@@ -255,6 +398,7 @@ static inline void ba_eval_curves(BaWriter *w, const BaEvalCurves *g) {
     }
     ba_w_attributes(w, g->attributes, g->attribute_count, elements);
     ba_w_sim(w, g->sim);
+    ba_w_link(w, g->link);
     ba_w_record_end(w);
     w->counts[1]++;
 }

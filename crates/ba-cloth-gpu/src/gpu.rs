@@ -561,7 +561,7 @@ impl Solver {
                 ],
                 // The first targets may lie off the rest shape, which is no motion.
                 follow: [
-                    if self.first_frame { 0. } else { s.follow },
+                    if self.first_frame && !launch { 0. } else { s.follow },
                     f32::from(u8::from(k == 0 && launch)),
                     0.,
                     0.,

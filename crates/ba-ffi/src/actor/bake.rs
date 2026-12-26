@@ -6,11 +6,16 @@
 //! meshes. The rods of `ba-hair-gpu` hang from one rigid pose, so they cannot
 //! follow a surface that deforms.
 
-use super::bake_cache::{self, CachedPart, Layout, StrandMap, Writer};
+use super::bake_cache::{self, CachedPart, Layout, PartKind, StrandMap, Writer, centroid};
 use super::*;
+use ba_cloth_gpu::softbody::{Cage, Material as SoftMaterial, SoftSolver};
 use ba_cloth_gpu::{Fabric, Settings, Solver, Topology};
-use ba_ext::eval_v3::{EvalAttribute, EvalCurves, EvalDomain, EvalMesh, EvalSim, SimKind};
+use ba_ext::eval_v3::{
+    EvalAttribute, EvalCurves, EvalDomain, EvalLinkJoint, EvalLinkKind, EvalMesh, EvalSim,
+    EvalSolid, SimKind,
+};
 use glam::{Mat4, Quat, Vec3};
+use std::collections::HashMap;
 use std::f32::consts::TAU;
 
 const DEFAULT_GUIDES: u32 = 1024;
@@ -23,7 +28,7 @@ const GROUPS_APART: f32 = 100.;
 const GROUP_ATTRIBUTE: &str = "sim_group";
 const GRAVITY: Vec3 = Vec3::new(0., 0., -9.81);
 /// Changes whenever equal inputs would give a different bake.
-const SOLVER_VERSION: u32 = 2;
+const SOLVER_VERSION: u32 = 3;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Bake {
@@ -568,9 +573,621 @@ impl StrandPart {
     }
 }
 
+fn pin_attr<'a>(
+    name: &str,
+    attributes: &'a [EvalAttribute],
+    part: &str,
+) -> DomResult<Option<&'a [f32]>> {
+    if name.is_empty() {
+        return Ok(None);
+    }
+    let found = attributes
+        .iter()
+        .find(|a| a.name == name && a.domain == EvalDomain::Point && a.components == 1)
+        .ok_or_else(|| {
+            fail(format!(
+                "part '{part}' is pinned by '{name}', which is not a float point attribute"
+            ))
+        })?;
+    if found.values.iter().any(|v| !(0. ..=1.).contains(v)) {
+        return Err(fail(format!("pins '{name}' leave 0..1")));
+    }
+    Ok(Some(&found.values))
+}
+
+struct SolidPart {
+    name: String,
+    collider: bool,
+    faces: Vec<[u32; 3]>,
+    solver: SoftSolver,
+}
+
+impl SolidPart {
+    fn new(
+        mesh: &EvalMesh,
+        sld: &EvalSolid,
+        world: Mat4,
+        clock: &Clock,
+        obstacles: &Obstacles,
+    ) -> DomResult<Self> {
+        let named = |e: String| fail(format!("cannot simulate soft solid '{}': {e}", mesh.name));
+        let faces = triangles(mesh);
+        let rest = arrays(&points(&mesh.positions, world));
+        let held = pin_attr(&sld.pins, &mesh.attributes, &mesh.name)?;
+        let pin_vec: Vec<f32> = match held {
+            Some(v) => v.to_vec(),
+            None => vec![0.0; rest.len()],
+        };
+        let material = SoftMaterial {
+            name: "extension",
+            density: if sld.density > 0.0 { sld.density } else { 1000.0 },
+            youngs_modulus: if sld.young > 0.0 { sld.young } else { 18000.0 },
+            poisson_ratio: sld.poisson,
+            damping: sld.damping.max(0.0),
+            friction: sld.friction.max(0.0),
+        };
+        let settings = Settings {
+            fps: clock.fps,
+            gravity: (GRAVITY * sld.gravity).to_array(),
+            wind: [0.0; 3],
+            damping: material.damping,
+            follow: 1.0,
+            substeps: if sld.substeps == 0 {
+                DEFAULT_SUBSTEPS
+            } else {
+                sld.substeps
+            },
+            iterations: 2,
+            thickness: DEFAULT_THICKNESS,
+            self_distance: 0.0,
+            pin_compliance: PIN_COMPLIANCE,
+            speed_limit: 50.0,
+            budget_mb: 2048,
+            relax_pins: false,
+        };
+        let res = if sld.resolution == 0 { 12 } else { sld.resolution };
+        let cage = Cage::generate(&rest, &faces, res).map_err(named)?;
+        let solver = SoftSolver::with_core_depth(
+            cage,
+            &rest,
+            &pin_vec,
+            material,
+            settings,
+            sld.core_depth.max(0.0),
+            &obstacles.points,
+            &obstacles.faces,
+        )
+        .map_err(named)?;
+        Ok(Self {
+            name: mesh.name.clone(),
+            collider: mesh.collider || mesh.collider_info.is_some(),
+            faces,
+            solver,
+        })
+    }
+
+    fn advance(&mut self, base: &[Vec3], obstacles: &Obstacles) -> DomResult<Vec<Vec3>> {
+        let moved = self
+            .solver
+            .advance(&arrays(base), &obstacles.points)
+            .map_err(|e| fail(format!("cannot simulate soft solid '{}': {e}", self.name)))?;
+        Ok(moved.into_iter().map(Vec3::from).collect())
+    }
+}
+
+struct LinksRodEntry {
+    name: String,
+    first_node: usize,
+    offsets: Vec<u32>,
+}
+
+struct LinksBodyEntry {
+    name: String,
+    body_idx: usize,
+}
+
+struct LinksColliderEntry {
+    name: String,
+    vertex_count: usize,
+}
+
+/// All `LNK1` rods, bodies, and joints of one actor, solved together on the CPU
+/// with shared time-interpolated collider BVHs (no GPU required).
+struct LinksStage {
+    sim: ba_links::Links,
+    rods: Vec<LinksRodEntry>,
+    bodies: Vec<LinksBodyEntry>,
+    colliders: Vec<LinksColliderEntry>,
+    substeps: u32,
+    dt: f32,
+    wind: [f32; 3],
+    node_buf: Vec<[f32; 3]>,
+    quat_buf: Vec<[f32; 4]>,
+    pose_buf: Vec<[f32; 7]>,
+}
+
+fn mat4_row3x4(m: Mat4) -> [f32; 12] {
+    let c = m.to_cols_array_2d();
+    [
+        c[0][0], c[1][0], c[2][0], c[3][0],
+        c[0][1], c[1][1], c[2][1], c[3][1],
+        c[0][2], c[1][2], c[2][2], c[3][2],
+    ]
+}
+
+fn triangles_with_groups(mesh: &EvalMesh, face_groups: &[u32]) -> (Vec<[u32; 3]>, Vec<u32>) {
+    let topology = mesh.topology.as_ref().expect("a bake evaluates complete output");
+    let mut tris = Vec::new();
+    let mut groups = Vec::new();
+    let mut at = 0;
+    for (fi, &size) in topology.face_sizes.iter().enumerate() {
+        let face = &topology.corner_verts[at..at + usize::from(size)];
+        at += usize::from(size);
+        for i in 1..face.len() - 1 {
+            tris.push([face[0], face[i], face[i + 1]]);
+            if !face_groups.is_empty() {
+                groups.push(face_groups[fi]);
+            }
+        }
+    }
+    (tris, groups)
+}
+
+impl LinksStage {
+    fn new(
+        output: &EvalOutput,
+        world: Mat4,
+        clock: &Clock,
+        parts: &mut Vec<CachedPart>,
+    ) -> DomResult<Option<Self>> {
+        let has_any = output.curves.iter().any(|c| c.link.is_some())
+            || output.meshes.iter().any(|m| m.link.is_some());
+        if !has_any {
+            return Ok(None);
+        }
+
+        let (_, world_rot, _) = world.to_scale_rotation_translation();
+        let mut nodes = Vec::<[f32; 3]>::new();
+        let mut rod_descs = Vec::<ba_links::LinksRod>::new();
+        let mut rod_entries = Vec::<LinksRodEntry>::new();
+        let mut rod_node_base: HashMap<String, (usize, usize)> = HashMap::new();
+        let mut rod_part_idx: HashMap<String, (u32, usize)> = HashMap::new();
+        let mut substeps = DEFAULT_SUBSTEPS;
+        let mut raw_joints: Vec<(String, EvalLinkJoint)> = Vec::new();
+
+        for curves in &output.curves {
+            let Some(link) = &curves.link else { continue };
+            let EvalLinkKind::Rod {
+                closed,
+                collide,
+                radius,
+                half_width,
+                bridge,
+                kg_m,
+                stretch_n,
+                bend,
+                bend_flat,
+                twist,
+                friction,
+                damping,
+                layer,
+            } = link.kind
+            else {
+                return Err(fail(format!("curves '{}' LNK1 must be a rod", curves.name)));
+            };
+            if link.substeps > 0 {
+                substeps = substeps.max(link.substeps);
+            }
+            let topo = curves
+                .topology
+                .as_ref()
+                .expect("a bake evaluates complete output");
+            let base = nodes.len();
+            nodes.extend(
+                curves
+                    .positions
+                    .iter()
+                    .map(|&p| world.transform_point3(Vec3::from(p)).to_array()),
+            );
+            for w in topo.offsets.windows(2) {
+                rod_descs.push(ba_links::LinksRod {
+                    first: (base as u32) + w[0],
+                    count: w[1] - w[0],
+                    closed: u32::from(closed),
+                    collide,
+                    radius,
+                    half_width,
+                    bridge,
+                    kg_m,
+                    stretch_n,
+                    bend,
+                    bend_flat,
+                    twist,
+                    friction,
+                    damping,
+                    layer,
+                });
+            }
+            rod_node_base.insert(curves.name.clone(), (base, curves.positions.len()));
+            rod_part_idx.insert(
+                curves.name.clone(),
+                (parts.len() as u32, topo.offsets.len().saturating_sub(1)),
+            );
+            parts.push(CachedPart {
+                name: curves.name.clone(),
+                points: curves.positions.len() as u32,
+                topology: curves.topology_hash,
+                kind: PartKind::Rod {
+                    closed,
+                    offsets: topo.offsets.clone(),
+                },
+            });
+            rod_entries.push(LinksRodEntry {
+                name: curves.name.clone(),
+                first_node: base,
+                offsets: topo.offsets.clone(),
+            });
+            for j in &link.joints {
+                raw_joints.push((curves.name.clone(), j.clone()));
+            }
+        }
+
+        let mut body_descs = Vec::<ba_links::LinksBody>::new();
+        let mut body_points = Vec::<[f32; 3]>::new();
+        let mut body_entries = Vec::<LinksBodyEntry>::new();
+        let mut body_poses = Vec::<[f32; 7]>::new();
+        let mut body_map: HashMap<String, (usize, Vec3)> = HashMap::new();
+
+        for mesh in &output.meshes {
+            let Some(link) = &mesh.link else { continue };
+            let EvalLinkKind::Body {
+                mass,
+                com,
+                inertia,
+                collide,
+                layer,
+                friction,
+                damping,
+                radius,
+                kinematic,
+            } = link.kind
+            else {
+                return Err(fail(format!("mesh '{}' LNK1 must be a body", mesh.name)));
+            };
+            if link.substeps > 0 {
+                substeps = substeps.max(link.substeps);
+            }
+            let c_local = centroid(&mesh.positions);
+            let fp = body_points.len() as u32;
+            let local_verts: Vec<Vec3> = mesh
+                .positions
+                .iter()
+                .map(|&p| Vec3::from(p) - c_local)
+                .collect();
+            for &v in &local_verts {
+                body_points.push(v.to_array());
+            }
+            let (mut use_com, mut use_inertia) = (com, inertia);
+            if !kinematic && mass > 0.0 && inertia == [0.0; 6] {
+                let tris = triangles(mesh);
+                if let Ok(sp) = ba_links::solid_props(&local_verts, &tris, mass, true) {
+                    use_com = sp.com.to_array();
+                    use_inertia = sp.inertia;
+                }
+            }
+            let bi = body_descs.len();
+            body_descs.push(ba_links::LinksBody {
+                mass,
+                com: use_com,
+                inertia: use_inertia,
+                first_point: fp,
+                point_count: local_verts.len() as u32,
+                collide,
+                layer,
+                friction,
+                damping,
+                radius,
+                kinematic: u32::from(kinematic),
+            });
+            let c_world = world.transform_point3(c_local);
+            body_poses.push([
+                c_world.x,
+                c_world.y,
+                c_world.z,
+                world_rot.x,
+                world_rot.y,
+                world_rot.z,
+                world_rot.w,
+            ]);
+            body_map.insert(mesh.name.clone(), (bi, c_local));
+            parts.push(CachedPart {
+                name: mesh.name.clone(),
+                points: mesh.positions.len() as u32,
+                topology: mesh.topology_hash,
+                kind: PartKind::Body,
+            });
+            body_entries.push(LinksBodyEntry {
+                name: mesh.name.clone(),
+                body_idx: bi,
+            });
+            for j in &link.joints {
+                raw_joints.push((mesh.name.clone(), j.clone()));
+            }
+        }
+
+        // Collect `BND1` bound meshes (0 bytes/frame in BSC1 v2).
+        for mesh in &output.meshes {
+            let Some(bind) = &mesh.bind else { continue };
+            let Some(&(rod_part, strand_count)) = rod_part_idx.get(&bind.target) else {
+                return Err(fail(format!(
+                    "mesh '{}' BND1 targets unknown rod '{}'",
+                    mesh.name, bind.target
+                )));
+            };
+            if (bind.strand as usize) >= strand_count {
+                return Err(fail(format!(
+                    "mesh '{}' BND1 strand {} out of range",
+                    mesh.name, bind.strand
+                )));
+            }
+            let attr = mesh
+                .attributes
+                .iter()
+                .find(|a| a.name == bind.attr && a.domain == EvalDomain::Point && a.components == 1)
+                .ok_or_else(|| {
+                    fail(format!(
+                        "mesh '{}' BND1 needs POINT float attribute '{}'",
+                        mesh.name, bind.attr
+                    ))
+                })?;
+            parts.push(CachedPart {
+                name: mesh.name.clone(),
+                points: mesh.positions.len() as u32,
+                topology: mesh.topology_hash,
+                kind: PartKind::Bound {
+                    rod_part,
+                    strand: bind.strand,
+                    link_s: attr.values.clone(),
+                },
+            });
+        }
+
+        // Collect layered colliders (static, soft-solid, and simulated cloth meshes).
+        let mut col_descs = Vec::<ba_links::LinksCollider>::new();
+        let mut col_entries = Vec::<LinksColliderEntry>::new();
+        let mut col_tri_base: HashMap<String, (u32, u32)> = HashMap::new();
+        let mut all_tris = Vec::<[u32; 3]>::new();
+        let mut all_fg = Vec::<u32>::new();
+        let mut vert_cursor = 0u32;
+        for mesh in &output.meshes {
+            if mesh.link.is_some() || mesh.bind.is_some() {
+                continue;
+            }
+            if !mesh.collider && mesh.collider_info.is_none() {
+                continue;
+            }
+            let (group, layer, friction, thickness, depth, fg_src) = match &mesh.collider_info {
+                Some(ci) => (
+                    ci.group,
+                    ci.layer,
+                    ci.friction,
+                    ci.thickness,
+                    ci.depth,
+                    ci.face_groups.as_slice(),
+                ),
+                None => (1u32, 0i32, 0.3f32, 0.0f32, 0.0f32, &[][..]),
+            };
+            let (tris, tri_fg) = triangles_with_groups(mesh, fg_src);
+            if tris.is_empty() {
+                continue;
+            }
+            let fv = vert_cursor;
+            let vc = mesh.positions.len() as u32;
+            let ft = all_tris.len() as u32;
+            let tc = tris.len() as u32;
+            all_tris.extend(tris.into_iter().map(|t| t.map(|i| i + fv)));
+            let fg_off = if tri_fg.is_empty() {
+                u32::MAX
+            } else {
+                let off = all_fg.len() as u32;
+                all_fg.extend(tri_fg);
+                off
+            };
+            col_descs.push(ba_links::LinksCollider {
+                first_vertex: fv,
+                vertex_count: vc,
+                first_triangle: ft,
+                triangle_count: tc,
+                group,
+                layer,
+                thickness,
+                friction,
+                depth,
+                face_groups: fg_off,
+            });
+            col_tri_base.insert(mesh.name.clone(), (ft, tc));
+            col_entries.push(LinksColliderEntry {
+                name: mesh.name.clone(),
+                vertex_count: vc as usize,
+            });
+            vert_cursor += vc;
+        }
+
+        // Resolve named joints.
+        let mut joints = Vec::with_capacity(raw_joints.len());
+        let resolve_ep = |owner: &str,
+                          kind: u32,
+                          part: &str,
+                          idx: u32,
+                          at: [f32; 3]|
+         -> DomResult<(u32, [f32; 3])> {
+            let name = if part.is_empty() { owner } else { part };
+            match kind {
+                ba_links::LINK_WORLD => Ok((0, at)),
+                ba_links::LINK_NODE => {
+                    let &(base, len) = rod_node_base
+                        .get(name)
+                        .ok_or_else(|| fail(format!("joint references unknown rod '{name}'")))?;
+                    if (idx as usize) >= len {
+                        return Err(fail(format!("joint node {idx} out of range on '{name}'")));
+                    }
+                    Ok(((base as u32) + idx, at))
+                }
+                ba_links::LINK_BODY => {
+                    let &(bi, c_local) = body_map
+                        .get(name)
+                        .ok_or_else(|| fail(format!("joint references unknown body '{name}'")))?;
+                    // `at` is given in entity space; shift into body-local space centered at c_local.
+                    Ok((bi as u32, (Vec3::from(at) - c_local).to_array()))
+                }
+                ba_links::LINK_SURFACE => {
+                    let &(ft, tc) = col_tri_base.get(name).ok_or_else(|| {
+                        fail(format!("joint references unknown collider '{name}'"))
+                    })?;
+                    if idx >= tc {
+                        return Err(fail(format!("joint triangle {idx} out of range on '{name}'")));
+                    }
+                    Ok((ft + idx, at))
+                }
+                _ => Err(fail(format!("joint has unknown endpoint kind {kind}"))),
+            }
+        };
+        for (owner, j) in &raw_joints {
+            let (a, a_at) = resolve_ep(owner, j.a_kind, &j.a_part, j.a_index, j.a_at)?;
+            let (b, b_at) = resolve_ep(owner, j.b_kind, &j.b_part, j.b_index, j.b_at)?;
+            joints.push(ba_links::LinksJoint {
+                kind: j.kind,
+                a_kind: j.a_kind,
+                a,
+                b_kind: j.b_kind,
+                b,
+                a_at,
+                b_at,
+                a_axis: j.a_axis,
+                b_axis: j.b_axis,
+                limit: j.limit,
+                compliance: j.compliance,
+                damping: j.damping,
+            });
+        }
+
+        let mut sim = ba_links::Links::new(
+            &nodes,
+            &rod_descs,
+            &body_descs,
+            &body_points,
+            &joints,
+            &col_descs,
+            &all_tris,
+            &all_fg,
+        )
+        .map_err(|e| fail(format!("cannot build links solver: {e}")))?;
+        if !body_poses.is_empty() {
+            sim.pose(&nodes, &body_poses)
+                .map_err(|e| fail(format!("cannot pose links solver: {e}")))?;
+        }
+        let n_nodes = nodes.len();
+        let n_bodies = body_descs.len();
+        Ok(Some(Self {
+            sim,
+            rods: rod_entries,
+            bodies: body_entries,
+            colliders: col_entries,
+            substeps,
+            dt: 1.0 / clock.fps,
+            wind: clock.wind.to_array(),
+            node_buf: vec![[0.0; 3]; n_nodes],
+            quat_buf: vec![[0.0, 0.0, 0.0, 1.0]; n_nodes],
+            pose_buf: vec![[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]; n_bodies],
+        }))
+    }
+
+    fn advance(
+        &mut self,
+        output: &EvalOutput,
+        world: Mat4,
+        back: Mat4,
+        moved_meshes: &HashMap<String, Vec<Vec3>>,
+        out: &mut Vec<f32>,
+    ) -> DomResult<()> {
+        let mut verts = Vec::new();
+        for col in &self.colliders {
+            if let Some(moved) = moved_meshes.get(&col.name) {
+                if moved.len() != col.vertex_count {
+                    return Err(fail(format!("collider '{}' changed vertex count", col.name)));
+                }
+                verts.extend(moved.iter().map(|p| p.to_array()));
+            } else {
+                let mesh = mesh_named(output, &col.name)?;
+                if mesh.positions.len() != col.vertex_count {
+                    return Err(fail(format!("collider '{}' changed vertex count", col.name)));
+                }
+                verts.extend(
+                    mesh.positions
+                        .iter()
+                        .map(|&p| world.transform_point3(Vec3::from(p)).to_array()),
+                );
+            }
+        }
+        let step = ba_links::LinksStep {
+            struct_size: size_of::<ba_links::LinksStep>() as u32,
+            substeps: self.substeps,
+            settle: 0,
+            dt: self.dt,
+            gravity: GRAVITY.to_array(),
+            wind: self.wind,
+        };
+        let targets = [mat4_row3x4(world)];
+        self.sim
+            .step(&step, &verts, &targets)
+            .map_err(|e| fail(format!("cannot simulate links: {e}")))?;
+        self.sim
+            .read(
+                Some(&mut self.node_buf),
+                Some(&mut self.quat_buf),
+                Some(&mut self.pose_buf),
+            )
+            .map_err(|e| fail(format!("cannot read links: {e}")))?;
+
+        let (_, world_rot, _) = world.to_scale_rotation_translation();
+        let inv_rot = world_rot.conjugate();
+
+        for r in &self.rods {
+            let curves = output
+                .curves
+                .iter()
+                .find(|c| c.name == r.name)
+                .filter(|c| c.topology.as_ref().is_some_and(|t| t.offsets == r.offsets))
+                .ok_or_else(|| fail(format!("rod '{}' changed layout during the bake", r.name)))?;
+            for (k, &ep) in curves.positions.iter().enumerate() {
+                let wp = Vec3::from(self.node_buf[r.first_node + k]);
+                let lp = back.transform_point3(wp);
+                let d = lp - Vec3::from(ep);
+                let wq = self.quat_buf[r.first_node + k];
+                let lq = (inv_rot * Quat::from_xyzw(wq[0], wq[1], wq[2], wq[3])).normalize();
+                out.extend_from_slice(&[d.x, d.y, d.z, lq.x, lq.y, lq.z, lq.w]);
+            }
+        }
+        for b in &self.bodies {
+            let mesh = mesh_named(output, &b.name)?;
+            let c_eval = centroid(&mesh.positions);
+            let p = self.pose_buf[b.body_idx];
+            let t_local = back.transform_point3(Vec3::new(p[0], p[1], p[2]));
+            let d = t_local - c_eval;
+            let q_local = (inv_rot * Quat::from_xyzw(p[3], p[4], p[5], p[6])).normalize();
+            out.extend_from_slice(&[d.x, d.y, d.z, q_local.x, q_local.y, q_local.z, q_local.w]);
+        }
+        Ok(())
+    }
+}
+
 fn obstacles(output: &EvalOutput, world: Mat4) -> Obstacles {
     let mut out = Obstacles::default();
-    for mesh in output.meshes.iter().filter(|m| m.collider && m.sim.is_none()) {
+    for mesh in output
+        .meshes
+        .iter()
+        .filter(|m| m.collider && m.sim.is_none() && m.solid.is_none() && m.link.is_none())
+    {
         out.add(&points(&mesh.positions, world), &triangles(mesh));
     }
     out
@@ -585,35 +1202,68 @@ fn mesh_named<'a>(output: &'a EvalOutput, name: &str) -> DomResult<&'a EvalMesh>
 }
 
 struct Take {
+    solids: Vec<SolidPart>,
     cloth: Vec<ClothPart>,
+    links: Option<LinksStage>,
     strands: Vec<StrandPart>,
     parts: Vec<CachedPart>,
+    hits_solids: bool,
     hits_cloth: bool,
 }
 
 impl Take {
+    /// Solve order: soft solids -> cloth -> links -> strands.
+    /// A links-only bake never touches the GPU.
     fn new(output: &EvalOutput, world: Mat4, clock: &Clock, wanted: usize) -> DomResult<Self> {
-        let mut solid = obstacles(output, world);
-        let (mut cloth, mut strands, mut parts) = (Vec::new(), Vec::new(), Vec::new());
+        let mut solid_obs = obstacles(output, world);
+        let (mut solids, mut cloth, mut strands, mut parts) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+
         for mesh in &output.meshes {
-            let Some(sim) = &mesh.sim else { continue };
-            if sim.kind != SimKind::Cloth {
-                return Err(fail(format!("mesh '{}' can only be simulated as cloth", mesh.name)));
-            }
-            cloth.push(ClothPart::new(mesh, sim, world, clock, &solid)?);
+            let Some(sld) = &mesh.solid else { continue };
+            solids.push(SolidPart::new(mesh, sld, world, clock, &solid_obs)?);
             parts.push(CachedPart {
                 name: mesh.name.clone(),
                 points: mesh.positions.len() as u32,
                 topology: mesh.topology_hash,
-                samples: mesh.positions.len() as u32,
-                strands: None,
+                kind: PartKind::Mesh,
             });
         }
-        // Strands meet the simulated cloth, not only its evaluated pose.
+        let hits_solids = solids.iter().any(|s| s.collider);
+        for part in solids.iter().filter(|s| s.collider) {
+            solid_obs.add(
+                &points(&mesh_named(output, &part.name)?.positions, world),
+                &part.faces,
+            );
+        }
+
+        for mesh in &output.meshes {
+            let Some(sim) = &mesh.sim else { continue };
+            if sim.kind != SimKind::Cloth {
+                return Err(fail(format!(
+                    "mesh '{}' can only be simulated as cloth",
+                    mesh.name
+                )));
+            }
+            cloth.push(ClothPart::new(mesh, sim, world, clock, &solid_obs)?);
+            parts.push(CachedPart {
+                name: mesh.name.clone(),
+                points: mesh.positions.len() as u32,
+                topology: mesh.topology_hash,
+                kind: PartKind::Mesh,
+            });
+        }
+        // Links and strands meet the simulated cloth, not only its evaluated pose.
         let hits_cloth = cloth.iter().any(|c| c.collider);
         for part in cloth.iter().filter(|c| c.collider) {
-            solid.add(&points(&mesh_named(output, &part.name)?.positions, world), &part.faces);
+            solid_obs.add(
+                &points(&mesh_named(output, &part.name)?.positions, world),
+                &part.faces,
+            );
         }
+
+        let links = LinksStage::new(output, world, clock, &mut parts)?;
+
         for curves in &output.curves {
             let Some(sim) = &curves.sim else { continue };
             if sim.kind != SimKind::Strands {
@@ -622,50 +1272,99 @@ impl Take {
                     curves.name
                 )));
             }
-            let (part, map) = StrandPart::new(curves, sim, world, clock, wanted, &solid)?;
+            let (part, map) = StrandPart::new(curves, sim, world, clock, wanted, &solid_obs)?;
             parts.push(CachedPart {
                 name: curves.name.clone(),
                 points: curves.positions.len() as u32,
                 topology: curves.topology_hash,
-                samples: map.guides * map.keys,
-                strands: Some(map),
+                kind: PartKind::Strands(map),
             });
             strands.push(part);
         }
         if parts.is_empty() {
-            return Err(fail("no part of this actor asks to be simulated (SIM1)"));
+            return Err(fail(
+                "no part of this actor asks to be simulated (SIM1/LNK1/SLD1)",
+            ));
         }
         Ok(Self {
+            solids,
             cloth,
+            links,
             strands,
             parts,
+            hits_solids,
             hits_cloth,
         })
     }
 
     fn launch(&mut self) {
+        self.solids.iter_mut().for_each(|s| s.solver.launch());
         self.cloth.iter_mut().for_each(|c| c.solver.launch());
         self.strands.iter_mut().for_each(|s| s.solver.launch());
     }
 
-    /// One frame of displacements in the entity's space.
-    fn advance(&mut self, output: &EvalOutput, world: Mat4) -> DomResult<Vec<Vec3>> {
-        let mut solid = obstacles(output, world);
+    /// One frame of `BSC1` v2 values in the entity's space.
+    fn advance(&mut self, output: &EvalOutput, world: Mat4) -> DomResult<Vec<f32>> {
+        let back = world.inverse();
+        if !back.is_finite() {
+            return Err(fail("the actor is scaled to nothing"));
+        }
+        let mut solid_obs = obstacles(output, world);
         let mut out = Vec::new();
+        let mut moved_meshes: HashMap<String, Vec<Vec3>> = HashMap::new();
+        let need_moved = self.links.is_some();
+
+        let push_disp = |out: &mut Vec<f32>, moved: &[Vec3], base: &[Vec3]| {
+            for (p, b) in moved.iter().zip(base) {
+                let d = back.transform_vector3(*p - *b);
+                out.extend_from_slice(&[d.x, d.y, d.z]);
+            }
+        };
+
+        let mut solid_draped = Obstacles::default();
+        for part in &mut self.solids {
+            let base = points(&mesh_named(output, &part.name)?.positions, world);
+            let moved = part.advance(&base, &solid_obs)?;
+            push_disp(&mut out, &moved, &base);
+            if part.collider {
+                solid_draped.add(&moved, &part.faces);
+            }
+            if need_moved {
+                moved_meshes.insert(part.name.clone(), moved);
+            }
+        }
+        if self.hits_solids {
+            let start = solid_obs.points.len() as u32;
+            solid_obs.points.extend(solid_draped.points);
+            solid_obs
+                .faces
+                .extend(solid_draped.faces.iter().map(|f| f.map(|i| i + start)));
+        }
+
         let mut draped = Obstacles::default();
         for part in &mut self.cloth {
             let base = points(&mesh_named(output, &part.name)?.positions, world);
-            let moved = part.advance(&base, &solid)?;
-            out.extend(moved.iter().zip(&base).map(|(p, b)| *p - *b));
+            let moved = part.advance(&base, &solid_obs)?;
+            push_disp(&mut out, &moved, &base);
             if part.collider {
                 draped.add(&moved, &part.faces);
             }
+            if need_moved {
+                moved_meshes.insert(part.name.clone(), moved);
+            }
         }
         if self.hits_cloth {
-            let start = solid.points.len() as u32;
-            solid.points.extend(draped.points);
-            solid.faces.extend(draped.faces.iter().map(|f| f.map(|i| i + start)));
+            let start = solid_obs.points.len() as u32;
+            solid_obs.points.extend(draped.points);
+            solid_obs
+                .faces
+                .extend(draped.faces.iter().map(|f| f.map(|i| i + start)));
         }
+
+        if let Some(links) = &mut self.links {
+            links.advance(output, world, back, &moved_meshes, &mut out)?;
+        }
+
         for part in &mut self.strands {
             let curves = output
                 .curves
@@ -673,15 +1372,16 @@ impl Take {
                 .find(|c| c.name == part.name)
                 .filter(|c| c.topology.as_ref().is_some_and(|t| t.offsets == part.offsets))
                 .ok_or_else(|| {
-                    fail(format!("strands '{}' change their layout during the bake", part.name))
+                    fail(format!(
+                        "strands '{}' change their layout during the bake",
+                        part.name
+                    ))
                 })?;
-            out.extend(part.advance(&points(&curves.positions, world), &solid)?);
+            for d in part.advance(&points(&curves.positions, world), &solid_obs)? {
+                let ld = back.transform_vector3(d);
+                out.extend_from_slice(&[ld.x, ld.y, ld.z]);
+            }
         }
-        let back = world.inverse();
-        if !back.is_finite() {
-            return Err(fail("the actor is scaled to nothing"));
-        }
-        out.iter_mut().for_each(|d| *d = back.transform_vector3(*d));
         Ok(out)
     }
 }
@@ -766,7 +1466,7 @@ fn simulate(
                 frames: options.last.abs_diff(options.first) + 1,
                 parts: take.parts.clone(),
             };
-            let mut still = vec![Vec3::ZERO; take.parts.iter().map(|p| p.samples as usize).sum()];
+            let mut still = layout.identity_frame(&output);
             for _ in 0..options.settle {
                 still = take.advance(&output, world)?;
             }

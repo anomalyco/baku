@@ -1126,3 +1126,38 @@ BA_HIDDEN BaStatus ba_scene_set_view_curves(BaScene scene, const BaViewCurves *c
                                             const BaCurvePoint *points, size_t count) {
   BA_REQ_API(); return BA_TLS_HOST->scene_set_view_curves(scene, curves, points, count);
 }
+BA_HIDDEN BaStatus ba_links_new(const float *nodes, size_t node_count,
+                                const BaLinksRod *rods, size_t rod_count,
+                                const BaLinksBody *bodies, size_t body_count,
+                                const float *body_points, size_t body_point_count,
+                                const BaLinksJoint *joints, size_t joint_count,
+                                const BaLinksCollider *colliders, size_t collider_count,
+                                const uint32_t *triangles, size_t triangle_count,
+                                const uint32_t *face_groups, size_t face_group_count,
+                                BaLinks *out) {
+  BA_REQ_API(); return BA_TLS_HOST->links_new(nodes, node_count, rods, rod_count,
+                                              bodies, body_count, body_points, body_point_count,
+                                              joints, joint_count, colliders, collider_count,
+                                              triangles, triangle_count, face_groups, face_group_count,
+                                              out);
+}
+BA_HIDDEN BaStatus ba_links_pose(BaLinks links, const float *nodes, size_t node_count,
+                                 const float *poses, size_t pose_count) {
+  BA_REQ_API(); return BA_TLS_HOST->links_pose(links, nodes, node_count, poses, pose_count);
+}
+BA_HIDDEN BaStatus ba_links_step(BaLinks links, const BaLinksStep *step,
+                                 const float *vertices, size_t vertex_count,
+                                 const float *targets, size_t target_count,
+                                 BaLinksStats *stats) {
+  BA_REQ_API(); return BA_TLS_HOST->links_step(links, step, vertices, vertex_count,
+                                               targets, target_count, stats);
+}
+BA_HIDDEN BaStatus ba_links_read(BaLinks links, float *nodes, size_t node_count,
+                                 float *node_quats, size_t quat_count,
+                                 float *poses, size_t pose_count) {
+  BA_REQ_API(); return BA_TLS_HOST->links_read(links, nodes, node_count,
+                                               node_quats, quat_count, poses, pose_count);
+}
+BA_HIDDEN BaStatus ba_links_free(BaLinks links) {
+  BA_REQ_API(); return BA_TLS_HOST->links_free(links);
+}

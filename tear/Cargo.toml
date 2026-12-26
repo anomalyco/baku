@@ -41,6 +41,7 @@ ba-snow-gpu = { path = "../crates/ba-snow-gpu" }
 exr = { version = "1.74.3", default-features = false }
 bytemuck = { version = "1", features = ["derive"] }
 ba-hair-gpu = { path = "../crates/ba-hair-gpu" }
+ba-links = { path = "../crates/ba-links" }
 ba-rigid-gpu = { path = "../crates/ba-rigid-gpu" }
 ba-eval-gpu = { path = "../crates/ba-eval-gpu" }
 ba-bake-gpu = { path = "../crates/ba-bake-gpu" }
