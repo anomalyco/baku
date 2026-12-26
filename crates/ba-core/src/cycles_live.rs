@@ -1331,6 +1331,8 @@ pub(crate) struct StagedInput {
     pub(crate) bsg: PathBuf,
     pub(crate) arena: PathBuf,
     pub(crate) delta_arena: bool,
+    delta_base: Option<Arc<std::collections::HashSet<ba_scene_graph::H>>>,
+    arena_empty: bool,
     pub(crate) slab_hashes: Arc<std::collections::HashSet<ba_scene_graph::H>>,
 }
 
@@ -1339,10 +1341,42 @@ impl StagedInput {
         Self::create_with_resident(snapshot, false, None, None)
     }
 
+    /// Return `true` when this staged arena can be decoded against the worker's
+    /// current resident slab set.
+    ///
+    /// Full arenas are self-contained and always reusable. A delta arena encodes
+    /// strictly `slab_hashes \ delta_base`, so it is valid only while the worker
+    /// is idle with `delta_arena` enabled and holds either that exact base set
+    /// or, for a 0-byte delta arena, a superset containing every slab in
+    /// `slab_hashes`. Reusing a non-empty delta after the worker has already
+    /// loaded `slab_hashes` leaves unread bytes that `bsg_reader.cpp` rejects as
+    /// `trailing BSG1 data`, and reusing any delta after a worker restart fails
+    /// on missing slabs.
+    fn matches_resident(
+        &self,
+        supports_delta: bool,
+        worker_idle: bool,
+        current_resident: Option<&Arc<std::collections::HashSet<ba_scene_graph::H>>>,
+    ) -> bool {
+        let Some(base) = &self.delta_base else {
+            return true;
+        };
+        if !supports_delta || !worker_idle {
+            return false;
+        }
+        let Some(current) = current_resident else {
+            return false;
+        };
+        Arc::ptr_eq(base, current)
+            || (self.arena_empty
+                && (Arc::ptr_eq(&self.slab_hashes, current)
+                    || self.slab_hashes.is_subset(current)))
+    }
+
     fn create_with_resident(
         snapshot: &Snapshot,
         strip_profile_v2: bool,
-        resident: Option<&std::collections::HashSet<ba_scene_graph::H>>,
+        resident: Option<&Arc<std::collections::HashSet<ba_scene_graph::H>>>,
         finite_uv_cache: Option<&mut std::collections::HashSet<ba_scene_graph::H>>,
     ) -> Result<Self> {
         let snapshot = render_view_with_cache(snapshot, strip_profile_v2, finite_uv_cache)?;
@@ -1388,6 +1422,7 @@ impl StagedInput {
         let arena = dir.path().join("scene.bin");
         fs::write(&bsg, &descriptor).context("writing BSG1 descriptor lease")?;
         let delta_arena = resident.is_some();
+        let mut arena_empty = true;
         let mut slab_hashes = std::collections::HashSet::with_capacity(slabs);
         let mut writer =
             io::BufWriter::new(File::create(&arena).context("creating BSG1 arena lease")?);
@@ -1398,6 +1433,7 @@ impl StagedInput {
             if resident.is_some_and(|known| known.contains(&h)) {
                 continue;
             }
+            arena_empty = false;
             let bytes = slab.bytes();
             writer
                 .write_all(bytes)
@@ -1420,6 +1456,8 @@ impl StagedInput {
             bsg,
             arena,
             delta_arena,
+            delta_base: resident.map(Arc::clone),
+            arena_empty,
             slab_hashes: Arc::new(slab_hashes),
         })
     }
@@ -1819,8 +1857,19 @@ impl Supervisor {
         self.superseding = false;
         self.last_frame_seq = 0;
         self.last_delivered = None;
-        self.worker_resident = None;
+        self.reset_worker_resident();
         Ok(())
+    }
+
+    fn reset_worker_resident(&mut self) {
+        self.worker_resident = None;
+        if self
+            .last_staged
+            .as_ref()
+            .is_some_and(|(_, _, _, staged)| staged.delta_arena)
+        {
+            self.last_staged = None;
+        }
     }
 
     fn queue_subscription(&mut self, revision: u64) -> Result<()> {
@@ -1937,7 +1986,7 @@ impl Supervisor {
         self.superseding = false;
         self.last_frame_seq = 0;
         self.last_delivered = None;
-        self.worker_resident = None;
+        self.reset_worker_resident();
     }
 
     fn fatal_close(&mut self, message: String) {
@@ -2207,27 +2256,38 @@ impl Supervisor {
         };
         let root = pending.snapshot.root();
         let strip_profile_v2 = !self.features.profile_v2;
-        let worker_idle = self
-            .sent_request
-            .and_then(|previous| {
-                self.inflight
-                    .get(&previous)
-                    .map(|inflight| (previous, *inflight.samples.last().unwrap()))
+        let worker_idle = self.sent_request.is_none_or(|previous| {
+            self.inflight.get(&previous).is_some_and(|inflight| {
+                self.last_delivered == Some((previous, *inflight.samples.last().unwrap()))
             })
-            .is_none_or(|(previous, last)| self.last_delivered == Some((previous, last)));
-        let cached = if let Some(previous) = self.inflight.get(&pending.request_id) {
-            Some(Arc::clone(&previous.staged))
-        } else {
-            self.last_staged
-                .as_ref()
-                .filter(|(cached_root, cached_revision, cached_strip, staged)| {
-                    *cached_root == root
-                        && *cached_revision == worker_revision
-                        && *cached_strip == strip_profile_v2
-                        && (!staged.delta_arena || worker_idle)
-                })
-                .map(|(_, _, _, staged)| Arc::clone(staged))
-        };
+        });
+        let cached = self
+            .inflight
+            .get(&pending.request_id)
+            .map(|previous| &previous.staged)
+            .filter(|staged| {
+                staged.matches_resident(
+                    self.features.delta_arena,
+                    worker_idle,
+                    self.worker_resident.as_ref(),
+                )
+            })
+            .or_else(|| {
+                self.last_staged
+                    .as_ref()
+                    .filter(|(cached_root, cached_revision, cached_strip, staged)| {
+                        *cached_root == root
+                            && *cached_revision == worker_revision
+                            && *cached_strip == strip_profile_v2
+                            && staged.matches_resident(
+                                self.features.delta_arena,
+                                worker_idle,
+                                self.worker_resident.as_ref(),
+                            )
+                    })
+                    .map(|(_, _, _, staged)| staged)
+            })
+            .map(Arc::clone);
         let staged = if let Some(staged) = cached {
             staged
         } else {
@@ -2258,7 +2318,7 @@ impl Supervisor {
             match StagedInput::create_with_resident(
                 source,
                 strip_profile_v2,
-                resident.as_deref(),
+                resident.as_ref(),
                 Some(&mut self.finite_uv_cache),
             ) {
                 Ok(staged) => Arc::new(staged),
@@ -2357,6 +2417,9 @@ impl Supervisor {
             // its remaining samples can fail while cancellation is pending.
             self.sent_request = Some(pending.request_id);
             self.superseding = previous_unfinished;
+            // Resident slabs are unknown again until a frame notification
+            // confirms the worker finished Stream::prepare for this request.
+            self.worker_resident = None;
         }
     }
 
@@ -3657,6 +3720,154 @@ mod projection_tests {
                 );
             }
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod delta_arena_tests {
+    use super::*;
+    use ba_scene_graph::{H, Scene};
+    use std::collections::HashSet;
+
+    fn snapshot_with_seed(seed: u32) -> Snapshot {
+        let mut scene = Scene::default();
+        scene.render.seed = seed;
+        scene.build().expect("build BSG1 snapshot")
+    }
+
+    /// Mirror `ba::Store::init` arena consumption in `bsg_reader.cpp` and
+    /// return the number of unread trailing bytes (or an error on truncation).
+    fn simulate_worker_arena_remainder(
+        staged: &StagedInput,
+        resident: &HashSet<H>,
+    ) -> Result<usize> {
+        let descriptor = fs::read(&staged.bsg)?;
+        let arena = fs::read(&staged.arena)?;
+        let count = u32::from_le_bytes(descriptor[24..28].try_into()?) as usize;
+        let mut cursor = 0usize;
+        for i in 0..count {
+            let off = 128 + i * 64;
+            let hash: H = descriptor[off..off + 32].try_into()?;
+            let size = u64::from_le_bytes(descriptor[off + 48..off + 56].try_into()?) as usize;
+            if staged.delta_arena && resident.contains(&hash) {
+                continue;
+            }
+            if size > arena.len().saturating_sub(cursor) {
+                bail!("invalid slab extent");
+            }
+            cursor += size;
+            let padding = if size == 0 { 64 } else { (64 - size % 64) % 64 };
+            if cursor < arena.len() {
+                if padding > arena.len() - cursor {
+                    bail!("truncated slab padding");
+                }
+                cursor += padding;
+            }
+        }
+        Ok(arena.len() - cursor)
+    }
+
+    #[test]
+    fn delta_arena_matches_resident_rejects_stale_base_and_restart() -> Result<()> {
+        let snap_a = snapshot_with_seed(1);
+        let snap_b = snapshot_with_seed(2);
+        assert_ne!(snap_a.root(), snap_b.root());
+
+        // Full arena is self-contained and always reusable.
+        let full_a = StagedInput::create_with_resident(&snap_a, false, None, None)?;
+        assert!(!full_a.delta_arena);
+        assert_eq!(simulate_worker_arena_remainder(&full_a, &HashSet::new())?, 0);
+        let res_a = Arc::clone(&full_a.slab_hashes);
+        assert!(full_a.matches_resident(true, true, None));
+        assert!(full_a.matches_resident(true, false, Some(&res_a)));
+        assert!(full_a.matches_resident(false, false, None));
+
+        // Non-empty delta arena B \ A is valid only while the idle worker holds A.
+        let delta_b_from_a =
+            StagedInput::create_with_resident(&snap_b, false, Some(&res_a), None)?;
+        assert!(delta_b_from_a.delta_arena);
+        assert!(!delta_b_from_a.arena_empty);
+        assert!(fs::metadata(&delta_b_from_a.arena)?.len() > 0);
+        assert_eq!(simulate_worker_arena_remainder(&delta_b_from_a, &res_a)?, 0);
+        assert!(delta_b_from_a.matches_resident(true, true, Some(&res_a)));
+
+        // Once the worker prepares B, re-sending B \ A would leave trailing BSG1 data.
+        let res_b = Arc::clone(&delta_b_from_a.slab_hashes);
+        assert!(simulate_worker_arena_remainder(&delta_b_from_a, &res_b)? > 0);
+        assert!(!delta_b_from_a.matches_resident(true, true, Some(&res_b)));
+        // Restarted worker (None), busy worker, or worker lacking delta_arena must reject it.
+        assert!(!delta_b_from_a.matches_resident(true, true, None));
+        assert!(!delta_b_from_a.matches_resident(true, false, Some(&res_a)));
+        assert!(!delta_b_from_a.matches_resident(false, true, Some(&res_a)));
+
+        // Re-staging B against resident B produces a 0-byte delta arena that is
+        // valid across subsequent renders (including resolution changes) while
+        // the worker still holds B, even via a distinct Arc allocation.
+        let delta_b_from_b =
+            StagedInput::create_with_resident(&snap_b, false, Some(&res_b), None)?;
+        assert!(delta_b_from_b.delta_arena);
+        assert!(delta_b_from_b.arena_empty);
+        assert_eq!(fs::metadata(&delta_b_from_b.arena)?.len(), 0);
+        assert_eq!(simulate_worker_arena_remainder(&delta_b_from_b, &res_b)?, 0);
+        let res_b_copy = Arc::new((*res_b).clone());
+        assert!(delta_b_from_b.matches_resident(true, true, Some(&res_b)));
+        assert!(delta_b_from_b.matches_resident(true, true, Some(&res_b_copy)));
+        assert!(!delta_b_from_b.matches_resident(true, true, Some(&res_a)));
+        assert!(!delta_b_from_b.matches_resident(true, true, None));
+        assert!(!delta_b_from_b.matches_resident(true, false, Some(&res_b)));
+        Ok(())
+    }
+
+    #[test]
+    fn supervisor_stop_drops_delta_last_staged_and_keeps_full() -> Result<()> {
+        let snap_a = snapshot_with_seed(10);
+        let snap_b = snapshot_with_seed(20);
+        let store = SceneStore::new(snap_a.clone());
+        let subscription = store.subscribe("test.delta-arena");
+        let shared = Arc::new(Shared::new(subscription.cursor()));
+        let config = Config {
+            binary: PathBuf::from("ba-cycles-worker"),
+            width: 32,
+            height: 32,
+            samples: vec![1],
+            device: "CPU".to_owned(),
+            denoise: false,
+        };
+        let features = WorkerFeatures {
+            profile_v2: true,
+            request_id: true,
+            delta_arena: true,
+        };
+        let mut sup = Supervisor::new(
+            store,
+            subscription,
+            config,
+            features,
+            shared,
+            Viewport::default(),
+            true,
+        )?;
+
+        let full_a = Arc::new(StagedInput::create_with_resident(&snap_a, false, None, None)?);
+        let res_a = Arc::clone(&full_a.slab_hashes);
+        sup.worker_resident = Some(Arc::clone(&res_a));
+        sup.last_staged = Some((snap_a.root(), snap_a.revision(), false, Arc::clone(&full_a)));
+        sup.stop_and_cleanup(Duration::ZERO);
+        assert!(sup.worker_resident.is_none());
+        assert!(sup.last_staged.is_some(), "full arena remains reusable after stop");
+
+        let delta_b = Arc::new(StagedInput::create_with_resident(
+            &snap_b,
+            false,
+            Some(&res_a),
+            None,
+        )?);
+        sup.worker_resident = Some(Arc::clone(&delta_b.slab_hashes));
+        sup.last_staged = Some((snap_b.root(), snap_b.revision(), false, delta_b));
+        sup.stop_and_cleanup(Duration::ZERO);
+        assert!(sup.worker_resident.is_none());
+        assert!(sup.last_staged.is_none(), "delta arena must be cleared on stop");
         Ok(())
     }
 }

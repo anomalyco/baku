@@ -844,3 +844,275 @@ fn standalone_ba_scene_render_exr_reuses_document_warm_and_cleans_up_on_free() {
     }
     eprintln!("standalone_ba_scene_render_exr: reused pid={pid1} across 3 EXRs + 2-frame PNG sheet, cleanly exited on ba_scene_free");
 }
+
+#[test]
+fn warm_exr_reset_and_resolution_change_never_emit_trailing_bsg1() {
+    let Some(worker) = find_cycles_worker() else {
+        eprintln!("skipping warm_exr_reset_and_resolution_change: ba-cycles-worker not found");
+        return;
+    };
+    let (Some(ba), Some(daemon)) = (
+        find_bin("BA_NATIVE_CLI", "ba"),
+        find_bin("BAKU_DAEMON_BIN", "ba-daemon"),
+    ) else {
+        eprintln!("skipping warm_exr_reset_and_resolution_change: ba or ba-daemon binary not built");
+        return;
+    };
+    if !has_blood_compiler() {
+        eprintln!("skipping warm_exr_reset_and_resolution_change: blood compiler not on PATH");
+        return;
+    }
+    let sdk = repo_root().join("bindings/blood");
+    assert!(
+        sdk.join("baku.blood").is_file(),
+        "missing Blood SDK at {}",
+        sdk.display()
+    );
+
+    let rt = tempfile::Builder::new()
+        .prefix("bwbsg")
+        .tempdir_in("/tmp")
+        .expect("runtime tempdir");
+    let work = tempfile::Builder::new()
+        .prefix("bwbsgw")
+        .tempdir()
+        .expect("work tempdir");
+    fs::create_dir_all(work.path().join("exr")).expect("create exr dir");
+    fs::create_dir_all(work.path().join("frames")).expect("create frames dir");
+    let session = format!("warmbsg{}", std::process::id());
+    let _guard = DaemonGuard {
+        ba: ba.clone(),
+        daemon: daemon.clone(),
+        runtime_dir: rt.path().to_path_buf(),
+        session: session.clone(),
+    };
+
+    // Mirrors the hdr-exr-animation warm-session sequence:
+    // 1. Render frame 1 then frame 0 at 64x48 (stages frame 0 as a non-empty
+    //    delta_arena against frame 1), then re-render the exact same frame 0
+    //    snapshot at 128x96 (forces live.cpp `reusable == false` -> Store::init)
+    //    and again at 96x64 (reuses the 0-byte delta_arena).
+    // 2. `session.reset` on the same warm session.
+    // 3. Rebuild the identical scene, run `s.render_exr` (noisy + denoised) and
+    //    CLI `--render frames/frame_0000.png --size 128x96 --spp 4 --denoise`.
+    // 4. Subsequent `reuse=true` `s.render_exr` + `--render` on frame 1 at
+    //    128x96 followed by a 64x48 `s.render_exr` of the same frame 1.
+    let shot = work.path().join("shot.blood");
+    fs::write(
+        &shot,
+        r#"use baku;
+
+fn build(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    s.frame_range(0, 2)?
+    s.fps(24)?
+    s.sky(0.02, 0.04, 0.08)?
+    s.shot(baku.Shot {
+        frame: 0,
+        name: "Perihelion",
+        camera: baku.camera(50.0).at(0.0, -5.0, 1.0).look_at(0.0, 0.0, 0.0),
+    })?
+    let m = s.material("Sun", baku.pbr(0.8, 0.3, 0.1, 0.0, 0.4).emit(1.0, 0.45, 0.1, 4.0))?
+    let o = s.box("Body", 1.0, 1.0, 1.0)?.mat(m)?
+    let _ = o.key_loc(0, -1.0, 0.0, 0.0)?
+    let _ = o.key_loc(1, 1.0, 0.0, 0.0)?
+    let _ = o.key_loc(2, 0.0, 0.0, 0.8)?
+}
+
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    let probe = baku.arg_bool("probe", false)
+    if !baku.arg_bool("reuse", false) {
+        build(s)?
+    }
+    let raw = baku.ExrOptions { passes: "beauty,alpha,transmittance", denoise: false }
+    let oidn = baku.ExrOptions { passes: "beauty,alpha,transmittance", denoise: true }
+    if probe {
+        let small = baku.Film { width: 64, height: 48, samples: 3, device: "CPU", denoise: false }
+        let large = baku.Film { width: 128, height: 96, samples: 3, device: "CPU", denoise: false }
+        let mid = baku.Film { width: 96, height: 64, samples: 3, device: "CPU", denoise: true }
+        s.render_exr(small, 1, raw, "exr/probe_f1_64.exr")?
+        // Frame 0 is staged as a non-empty delta_arena relative to frame 1.
+        s.render_exr(small, 0, raw, "exr/probe_f0_64.exr")?
+        // Same frame 0 snapshot at a new resolution: must NOT replay the stale
+        // non-empty delta_arena (previously failed with `trailing BSG1 data`).
+        s.render_exr(large, 0, raw, "exr/probe_f0_128.exr")?
+        s.render_exr(large, 0, oidn, "exr/probe_f0_128_den.exr")?
+        s.render_exr(mid, 0, oidn, "exr/probe_f0_96_den.exr")?
+        // Leave the worker on frame 0 @ 64x48 after a frame-1 -> frame-0 delta
+        // right before `session.reset`, matching the eval trial's turn 42.
+        s.render_exr(small, 1, raw, "exr/probe_f1_again.exr")?
+        s.render_exr(small, 0, oidn, "exr/probe_f0_pre_reset.exr")?
+        return
+    }
+    let f = baku.arg_u32("f", 0u32)
+    s.frame(f)?
+    let noisy = baku.Film { width: 128, height: 96, samples: 4, device: "CPU", shutter: 0.0, denoise: false }
+    let clean = baku.Film { width: 128, height: 96, samples: 4, device: "CPU", shutter: 0.0, denoise: true }
+    if f == 0u32 {
+        s.render_exr(noisy, f, raw, "exr/frame_0000_noisy.exr")?
+        s.render_exr(clean, f, oidn, "exr/frame_0000_denoised.exr")?
+    } else {
+        s.render_exr(noisy, f, raw, "exr/frame_0001_noisy.exr")?
+        s.render_exr(clean, f, oidn, "exr/frame_0001_denoised.exr")?
+        let thumb = baku.Film { width: 64, height: 48, samples: 3, device: "CPU", denoise: false }
+        s.render_exr(thumb, f, raw, "exr/frame_0001_thumb.exr")?
+    }
+}
+"#,
+    )
+    .expect("write shot.blood");
+
+    let run_ba = |args: &[&str]| -> String {
+        let out = Command::new(&ba)
+            .current_dir(work.path())
+            .args(args)
+            .env("BAKU_DAEMON_BIN", &daemon)
+            .env("BAKU_BLOOD_SDK", &sdk)
+            .env("BA_CYCLES_WORKER", &worker)
+            .env("BAKU_GPU", "0")
+            .env_remove("BA_NATIVE")
+            .output()
+            .expect("spawn ba");
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(
+            !stdout.contains("trailing BSG1 data") && !stderr.contains("trailing BSG1 data"),
+            "unexpected trailing BSG1 data for ba {args:?}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        assert!(
+            out.status.success(),
+            "ba {args:?} failed ({})\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            out.status
+        );
+        stdout
+    };
+
+    let rt_str = rt.path().to_str().expect("utf-8 runtime dir");
+    let shot_str = shot.to_str().expect("utf-8 shot path");
+
+    // Step 1: warm s.render_exr probe across frames and resolutions.
+    let probe_out = run_ba(&[
+        "run",
+        shot_str,
+        "--session",
+        &session,
+        "--device",
+        "CPU",
+        "--no-qa",
+        "--runtime-dir",
+        rt_str,
+        "--",
+        "probe=true",
+    ]);
+    let probe_env: Value = serde_json::from_str(probe_out.trim()).expect("parse probe envelope");
+    assert_eq!(probe_env["ok"], true, "probe envelope: {probe_env}");
+    let pid_probe = probe_env["blood"]["worker_pid"]
+        .as_u64()
+        .expect("probe worker_pid");
+    assert!(pid_probe > 0);
+
+    // Step 2: session.reset on the warm session.
+    let _ = run_ba(&[
+        "--session",
+        &session,
+        "--runtime-dir",
+        rt_str,
+        "session.reset",
+        "--width",
+        "128",
+        "--height",
+        "96",
+        "--fps",
+        "24",
+    ]);
+
+    // Step 3: rebuild identical scene, s.render_exr (noisy + denoised) + --render PNG.
+    let f0_out = run_ba(&[
+        "run",
+        shot_str,
+        "--session",
+        &session,
+        "--device",
+        "CPU",
+        "--at",
+        "0",
+        "--render",
+        "frames/frame_0000.png",
+        "--size",
+        "128x96",
+        "--spp",
+        "4",
+        "--denoise",
+        "--no-qa",
+        "--runtime-dir",
+        rt_str,
+        "--",
+        "f=0",
+    ]);
+    let f0_env: Value = serde_json::from_str(f0_out.trim()).expect("parse f0 envelope");
+    assert_eq!(f0_env["ok"], true, "f0 envelope: {f0_env}");
+    let pid_f0 = f0_env["blood"]["worker_pid"]
+        .as_u64()
+        .expect("f0 worker_pid");
+    assert!(pid_f0 > 0);
+
+    // Step 4: subsequent warm s.render_exr (including resolution change) + --render PNG.
+    let f1_out = run_ba(&[
+        "run",
+        shot_str,
+        "--session",
+        &session,
+        "--device",
+        "CPU",
+        "--at",
+        "1",
+        "--render",
+        "frames/frame_0001.png",
+        "--size",
+        "128x96",
+        "--spp",
+        "4",
+        "--denoise",
+        "--no-qa",
+        "--runtime-dir",
+        rt_str,
+        "--",
+        "f=1",
+        "reuse=true",
+    ]);
+    let f1_env: Value = serde_json::from_str(f1_out.trim()).expect("parse f1 envelope");
+    assert_eq!(f1_env["ok"], true, "f1 envelope: {f1_env}");
+    let pid_f1 = f1_env["blood"]["worker_pid"]
+        .as_u64()
+        .expect("f1 worker_pid");
+    assert_eq!(pid_f0, pid_f1, "warm worker must stay alive across f0 -> f1");
+
+    // Verify all EXRs and PNGs were written cleanly with expected dimensions and finite HDR pixels.
+    for (rel, w, h) in [
+        ("exr/probe_f1_64.exr", 64, 48),
+        ("exr/probe_f0_64.exr", 64, 48),
+        ("exr/probe_f0_128.exr", 128, 96),
+        ("exr/probe_f0_128_den.exr", 128, 96),
+        ("exr/probe_f0_96_den.exr", 96, 64),
+        ("exr/probe_f0_pre_reset.exr", 64, 48),
+        ("exr/frame_0000_noisy.exr", 128, 96),
+        ("exr/frame_0000_denoised.exr", 128, 96),
+        ("exr/frame_0001_noisy.exr", 128, 96),
+        ("exr/frame_0001_denoised.exr", 128, 96),
+        ("exr/frame_0001_thumb.exr", 64, 48),
+    ] {
+        let path = work.path().join(rel);
+        assert_warm_exr_header(&path);
+        let data = ExrData::read(&path);
+        assert_eq!((data.width, data.height), (w, h), "{rel} dimensions");
+        data.assert_all_finite(rel);
+        assert!(data.mean_luma("beauty.") > 0.01, "{rel} must be non-black");
+    }
+    for rel in ["frames/frame_0000.png", "frames/frame_0001.png"] {
+        let meta = fs::metadata(work.path().join(rel))
+            .unwrap_or_else(|e| panic!("missing {rel}: {e}"));
+        assert!(meta.len() > 0, "{rel} must be non-empty");
+    }
+    eprintln!(
+        "warm_exr_reset_and_resolution_change: pid_probe={pid_probe}, pid_f0={pid_f0}, pid_f1={pid_f1} (0 trailing BSG1 errors)"
+    );
+}
