@@ -65,6 +65,13 @@ fn write_file(path: &Path, bytes: &[u8]) {
     fs::write(path, bytes).expect("write file");
 }
 
+fn expected_guide_output(ext_dir: &Path, body: &[u8]) -> Vec<u8> {
+    let canonical = fs::canonicalize(ext_dir).expect("canonicalize ext dir");
+    let mut out = format!("Extension directory: {}\n\n", canonical.display()).into_bytes();
+    out.extend_from_slice(body);
+    out
+}
+
 #[test]
 fn guide_list_and_overview_discover_installed_extensions_and_skip_guideless() {
     let sb = Sandbox::new();
@@ -158,37 +165,38 @@ fn guide_prints_extension_guide_bytes_verbatim_and_resolves_aliases() {
     );
     write_file(&sb.ext_dir.join("beta-gadget-dir/guide.md"), gadget_bytes);
 
+    let expected_widget = expected_guide_output(&sb.ext_dir.join("acme.widget"), widget_bytes);
     for query in ["acme.widget", "ACME.WIDGET", "acme-widget", "acme_widget", "widget"] {
         let out = sb.run(&["guide", query]);
         assert!(out.status.success(), "query {query} failed: {out:?}");
         assert!(out.stderr.is_empty());
-        assert_eq!(out.stdout, widget_bytes, "query {query}");
+        assert_eq!(out.stdout, expected_widget, "query {query}");
     }
 
+    let expected_gadget = expected_guide_output(&sb.ext_dir.join("beta-gadget-dir"), gadget_bytes);
     for query in ["beta.gadget", "beta-gadget-dir", "beta-gadget", "beta_gadget", "gadget"] {
         let out = sb.run(&["guide", query]);
         assert!(out.status.success(), "query {query} failed: {out:?}");
         assert!(out.stderr.is_empty());
-        assert_eq!(out.stdout, gadget_bytes, "query {query}");
+        assert_eq!(out.stdout, expected_gadget, "query {query}");
     }
 
     // Direct extension directory in BA_EXTENSIONS_DIR.
     let solo_dir = sb._root.path().join("solo-ext");
     let solo_bytes = b"# Solo\nDirect directory entry.\n";
     write_file(&solo_dir.join("GUIDE.md"), solo_bytes);
+    let expected_solo = expected_guide_output(&solo_dir, solo_bytes);
     let solo_out = sb.run_with_ext_dirs(&[solo_dir], &["guide", "solo-ext"]);
     assert!(solo_out.status.success());
-    assert_eq!(solo_out.stdout, solo_bytes);
+    assert_eq!(solo_out.stdout, expected_solo);
 
     // Project-local <cwd>/.baku/extensions discovery.
+    let local_dir = sb.cwd.join(".baku/extensions/local.tool");
     let local_bytes = b"# Local Tool\nProject-scoped guide.\n";
-    write_file(
-        &sb.cwd.join(".baku/extensions/local.tool/GUIDE.md"),
-        local_bytes,
-    );
+    write_file(&local_dir.join("GUIDE.md"), local_bytes);
     let local_out = sb.run(&["guide", "local.tool"]);
     assert!(local_out.status.success());
-    assert_eq!(local_out.stdout, local_bytes);
+    assert_eq!(local_out.stdout, expected_guide_output(&local_dir, local_bytes));
 }
 
 #[test]
@@ -203,14 +211,16 @@ fn guide_precedence_deduplication_and_ambiguous_alias_rejection() {
     write_file(&dir_low.join("acme.widget/GUIDE.md"), low_bytes);
     write_file(&dir_low.join("other.widget/GUIDE.md"), other_bytes);
 
+    let expected_high = expected_guide_output(&dir_high.join("acme.widget"), high_bytes);
+    let expected_other = expected_guide_output(&dir_low.join("other.widget"), other_bytes);
     let dirs = vec![dir_high, dir_low];
     let out = sb.run_with_ext_dirs(&dirs, &["guide", "acme.widget"]);
     assert!(out.status.success());
-    assert_eq!(out.stdout, high_bytes);
+    assert_eq!(out.stdout, expected_high);
 
     let other_out = sb.run_with_ext_dirs(&dirs, &["guide", "other.widget"]);
     assert!(other_out.status.success());
-    assert_eq!(other_out.stdout, other_bytes);
+    assert_eq!(other_out.stdout, expected_other);
 
     let base_list = String::from_utf8(sb.run(&["guide", "--list"]).stdout).expect("utf8");
     let list = String::from_utf8(sb.run_with_ext_dirs(&dirs, &["guide", "--list"]).stdout)
@@ -337,5 +347,143 @@ fn guide_symlink_escaping_extension_root_is_rejected_while_symlinked_ext_dir_wor
 
     let good_out = sb.run(&["guide", "good.ext"]);
     assert!(good_out.status.success());
-    assert_eq!(good_out.stdout, good_bytes);
+    assert_eq!(good_out.stdout, expected_guide_output(&real_ext, good_bytes));
+
+    // A GUIDE.md symlinked to a file inside a subdirectory of the extension root
+    // must report the extension root directory, not the subdirectory.
+    let nested_ext = sb.ext_dir.join("nested.ext");
+    let nested_bytes = b"# Nested\nSee assets/preset.toml.\n";
+    let nested_target = nested_ext.join("docs/GUIDE.md");
+    write_file(&nested_target, nested_bytes);
+    symlink(&nested_target, nested_ext.join("GUIDE.md")).expect("symlink internal guide");
+    let nested_out = sb.run(&["guide", "nested.ext"]);
+    assert!(nested_out.status.success());
+    assert_eq!(
+        nested_out.stdout,
+        expected_guide_output(&nested_ext, nested_bytes)
+    );
+}
+
+#[test]
+fn guide_search_and_ba_search_match_installed_extension_guides() {
+    let sb = Sandbox::new();
+    write_file(
+        &sb.ext_dir.join("acme.widget/GUIDE.md"),
+        concat!(
+            "# Acme Widget\n",
+            "\n",
+            "## KzvStage947\n",
+            "Set `qvz947xpk` to wpx831 before baking.\n",
+            "Another line mentioning QVZ947XPK in uppercase.\n",
+        )
+        .as_bytes(),
+    );
+    write_file(
+        &sb.ext_dir.join("zqx.gmv947/GUIDE.md"),
+        b"# Gizmo Toolkit\nGeneral overview without repeating the full id.\n",
+    );
+
+    let expected_hits = concat!(
+        "ba guide acme.widget\textension-guide\tacme.widget:4 [KzvStage947] Set `qvz947xpk` to wpx831 before baking.\n",
+        "ba guide acme.widget\textension-guide\tacme.widget:5 [KzvStage947] Another line mentioning QVZ947XPK in uppercase.\n",
+    );
+
+    let guide_search = sb.run(&["guide", "--search", "qvz947xpk"]);
+    assert!(guide_search.status.success(), "{guide_search:?}");
+    assert!(guide_search.stderr.is_empty());
+    assert_eq!(
+        String::from_utf8(guide_search.stdout).expect("utf8"),
+        expected_hits
+    );
+
+    // `ba search` shares the same guide search path and matches case-insensitively.
+    let top_search = sb.run(&["search", "QVZ947XPK"]);
+    assert!(top_search.status.success(), "{top_search:?}");
+    assert!(top_search.stderr.is_empty());
+    assert_eq!(
+        String::from_utf8(top_search.stdout).expect("utf8"),
+        expected_hits
+    );
+
+    // Multi-word query combining section heading and line content.
+    let section_search = sb.run(&["guide", "--search", "kzvstage947", "wpx831"]);
+    assert!(section_search.status.success(), "{section_search:?}");
+    assert_eq!(
+        String::from_utf8(section_search.stdout).expect("utf8"),
+        "ba guide acme.widget\textension-guide\tacme.widget:4 [KzvStage947] Set `qvz947xpk` to wpx831 before baking.\n"
+    );
+
+    // Heading-line match does not duplicate the bracketed section name.
+    let heading_search = sb.run(&["guide", "--search", "kzvstage947"]);
+    assert!(heading_search.status.success(), "{heading_search:?}");
+    assert_eq!(
+        String::from_utf8(heading_search.stdout).expect("utf8"),
+        "ba guide acme.widget\textension-guide\tacme.widget:3 ## KzvStage947\n"
+    );
+
+    // Extension ID match when the guide body does not repeat the ID.
+    let id_search = sb.run(&["guide", "--search", "zqx.gmv947"]);
+    assert!(id_search.status.success(), "{id_search:?}");
+    assert_eq!(
+        String::from_utf8(id_search.stdout).expect("utf8"),
+        "ba guide zqx.gmv947\textension-guide\tGizmo Toolkit\n"
+    );
+
+    // Unmatched query still exits 3 (not found).
+    let miss = sb.run(&["guide", "--search", "zzqx991vkp"]);
+    assert_eq!(miss.status.code(), Some(3));
+}
+
+#[test]
+fn run_missing_extension_import_reports_clear_diagnostic_and_searched_dirs() {
+    let sb = Sandbox::new();
+    let runtime_dir = sb._root.path().join("runtime");
+    fs::create_dir_all(&runtime_dir).expect("create runtime dir");
+
+    let script = sb.cwd.join("scene.blood");
+    write_file(
+        &script,
+        concat!(
+            "use baku;\n",
+            "// use commented_out_pkg;\n",
+            "/*\n",
+            "use block_commented_pkg;\n",
+            "*/\n",
+            "use missing_widget_pkg;\n",
+            "pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {\n",
+            "    let _ = \"use inside_string_pkg;\";\n",
+            "    s.lint()?\n",
+            "}\n",
+        )
+        .as_bytes(),
+    );
+
+    let rt_arg = runtime_dir.to_str().expect("utf8 runtime dir");
+    let script_arg = script.to_str().expect("utf8 script path");
+    let out = sb.run(&["--runtime-dir", rt_arg, "--no-start", "run", script_arg]);
+    assert!(!out.status.success(), "expected failure, got {out:?}");
+    assert!(out.stdout.is_empty(), "unexpected stdout: {:?}", out.stdout);
+
+    let err: Value = serde_json::from_slice(&out.stderr).expect("stderr json");
+    assert_eq!(err["ok"], false);
+    assert_eq!(err["error"]["code"], "BLOOD_COMPILE_ERROR");
+
+    let canonical_cwd = fs::canonicalize(&sb.cwd).expect("canonical cwd");
+    let expected_msg = format!(
+        "error: module/extension package 'missing_widget_pkg' is not installed (imported at {script_arg}:6)\n\
+         Searched extension directories:\n\
+         \x20 - {}\n\
+         \x20 - {}\n\
+         \x20 - {}\n\
+         Run `ba guide --list` to list installed extension guides, or set BA_EXTENSIONS_DIR to the directory containing the extension.",
+        sb.ext_dir.display(),
+        canonical_cwd.join(".baku/extensions").display(),
+        sb.xdg_data.join("baku/extensions").display(),
+    );
+    let actual_msg = err["error"]["message"].as_str().expect("error.message");
+    assert_eq!(actual_msg, expected_msg);
+    assert_eq!(
+        err["error"]["fix_hint"].as_str().expect("error.fix_hint"),
+        "Install the missing extension into ~/.local/share/baku/extensions/ or <project>/.baku/extensions/, or set BA_EXTENSIONS_DIR to its directory. Run `ba guide --list` to inspect installed extensions (or `ba farm ext add <id> --source <path|url>` for farm workers)."
+    );
 }

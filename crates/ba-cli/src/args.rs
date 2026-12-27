@@ -82,7 +82,7 @@ pub enum Invocation {
     /// "ba session.list": the logical view (live and pending) of this runtime root.
     SessionList(Vec<String>),
     Observe(Vec<String>),
-    /// "ba extension <install|fetch|list|describe|verify|remove>": generic extension host CLI.
+    /// "ba ext <native-list|call|state-get|state-set>": native v2 extension host CLI.
     Extension(Vec<String>),
     /// "ba fluid <presets|solve|bench>": the standalone pure-Rust + WGSL GPU fluid CLI,
     /// answered locally so it never needs a daemon.
@@ -735,7 +735,10 @@ pub fn subcommand_help(command: &str, first: Option<&String>) -> Option<&'static
             "  native-list                                                          list loaded native v2 extensions\n",
             "  call <op> [--hex <HEX> | --b64 <B64> | --file <PATH>]                invoke a registered v2 op\n",
             "  state-get [entity] <slot_id>                                         read a binary state slot\n",
-            "  state-set <entity> <slot_id> [--hex <HEX> | --b64 <B64> | --file <PATH>]  write a binary state slot\n"
+            "  state-set <entity> <slot_id> [--hex <HEX> | --b64 <B64> | --file <PATH>]  write a binary state slot\n\n",
+            "Discovery: place extensions in ~/.local/share/baku/extensions/ (or XDG_DATA_HOME/baku/extensions/),\n",
+            "<project>/.baku/extensions/, or set BA_EXTENSIONS_DIR. Run `ba guide --list` to list installed guides,\n",
+            "or `ba farm ext add <ID> --source <PATH|URL>` to register a source for render-farm workers.\n"
         ),
         "gpu" => {
             "Usage: ba gpu status | ba [--session NAME] gpu run -- PROGRAM [ARG...]\nRun an external GPU workload in the host queue. Baku renders and fluid solves already queue.\n"

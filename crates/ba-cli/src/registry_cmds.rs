@@ -184,13 +184,17 @@ fn topic(name: &str) -> Result<String, CliError> {
     }
     let ext_guides = crate::shape_guide::discover_extension_guides();
     if let Some(guide) = ba_ext::native_v2::find_guide(&ext_guides, name) {
-        return std::fs::read_to_string(&guide.path).map_err(|err| {
+        let body = std::fs::read_to_string(&guide.path).map_err(|err| {
             CliError::internal(format!(
                 "Failed to read guide for extension '{}' at {}: {err}",
                 guide.id,
                 guide.path.display()
             ))
-        });
+        })?;
+        return Ok(format!(
+            "Extension directory: {}\n\n{body}",
+            guide.root_dir.display()
+        ));
     }
     let names = topics()
         .map(|(title, _)| title)
@@ -451,7 +455,15 @@ pub fn search(globals: &Globals, args: &[String]) -> i32 {
     let query = words.join(" ");
     let registry = SpecRegistry::load_all();
     let found = ba_spec::search::search(&registry, &query);
-    let guide = ba_spec::guide::search_help(&query);
+    let guide = match (
+        ba_spec::guide::search_help(&query),
+        crate::shape_guide::search_extension_guides(&query),
+    ) {
+        (Some(builtin), Some(ext)) => Some(format!("{builtin}\n{ext}")),
+        (Some(builtin), None) => Some(builtin),
+        (None, Some(ext)) => Some(ext),
+        (None, None) => None,
+    };
     let nearest = if found.is_empty() {
         ba_spec::search::nearest(&registry, &query)
     } else {
