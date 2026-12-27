@@ -1932,17 +1932,35 @@ impl BoundFrame {
                         && mesh.indices.len() <= i32::MAX as usize,
                     "mesh exceeds Blender index limits"
                 );
-                let face_sizes = vec![3i32; mesh.triangle_count()];
+                let face_count = mesh.triangle_count();
+                let face_offsets = if face_count == 0 {
+                    Vec::new()
+                } else {
+                    (0..=face_count).map(|i| (i * 3) as i32).collect()
+                };
+                let geometry = ba_core::dom::mesh::MeshGeometry {
+                    positions: mesh.positions.clone(),
+                    face_offsets,
+                    corner_verts: bytemuck::cast_slice::<u32, i32>(&mesh.indices).to_vec(),
+                    sharp_face: vec![false; face_count],
+                    ..Default::default()
+                };
                 engine
                     .transaction(|engine| {
-                        engine.mesh_upload(
-                            object,
-                            mesh.positions.as_flattened(),
-                            bytemuck::cast_slice(&mesh.indices),
-                            &face_sizes,
-                            true,
-                        )?;
                         let target = engine.find(Kind::Object, object)?;
+                        // Reconstructed fluid surfaces change vertex/face/corner counts
+                        // every frame; drop incompatible prior-frame attributes (such as
+                        // `custom_normal`, `velocity`, `flow_*`, `foam`) before uploading
+                        // the new frame's attributes.
+                        engine.mesh_replace_dropping_attrs(target, &geometry)?;
+                        if mesh.indices.is_empty()
+                            && engine
+                                .mesh_attributes(target)?
+                                .iter()
+                                .any(|attr| attr.name == "custom_normal")
+                        {
+                            engine.mesh_attribute_remove(target, "custom_normal")?;
+                        }
                         if !mesh.positions.is_empty() {
                             upload_proxy_attributes(
                                 engine, target, mesh, &scalars, time, mixed, foam, has_foam,
@@ -2559,4 +2577,110 @@ fn external_vdb_volume_uses_vo_code_and_preflights_vdb_track() {
     assert_eq!(found[0].name, "Smoke");
     let err = Bundle::preflight(&patched, &[1]).unwrap_err();
     assert_eq!(err.reason, MISSING_DATA, "expected MISSING_DATA, got {err:?}");
+}
+
+#[test]
+fn fluid_playback_replaces_topology_with_custom_normal() {
+    let mut engine = NativeEngine::from_bytes(
+        &ba_core::dom::ResetSpec {
+            factory: true,
+            ..Default::default()
+        }
+        .encode()
+        .unwrap(),
+    )
+    .unwrap();
+    let cube = engine.find(Kind::Object, "Cube").unwrap();
+    let cube_mesh = engine.ptr(cube, "data").unwrap().unwrap();
+    // Seed a CORNER-domain custom_normal (24 corners on the factory cube) as if
+    // produced by a prior split-normal / smooth-shading pass.
+    let corner_count = engine.mesh_geometry(cube_mesh).unwrap().corner_verts.len();
+    engine
+        .mesh_attribute_set(
+            cube,
+            "custom_normal",
+            MeshAttributeDomain::Corner,
+            MeshAttributeType::FloatVector,
+            MeshAttributeValues::Floats(&[0.0, 0.0, 1.0].repeat(corner_count)),
+        )
+        .unwrap();
+
+    let make_proxy = |positions: Vec<[f32; 3]>, normals: Vec<[f32; 3]>, indices: Vec<u32>, t: f32| {
+        let vcount = positions.len();
+        Proxy {
+            surface: Surface {
+                mesh: ba_fluid_gpu::mesher::FluidMesh {
+                    positions,
+                    normals,
+                    velocities: vec![[0.2, 0.0, 0.0]; vcount],
+                    indices,
+                    active_cells: 1,
+                    vertex_overflow: false,
+                    triangle_overflow: false,
+                    extract_ms: 0.0,
+                },
+                scalars: Vec::new(),
+            },
+            time: t,
+            mixed: false,
+            foam: false,
+            current: false,
+        }
+    };
+
+    let mut bound = BoundFrame::begin(&engine);
+    // Frame 1: 3 verts, 1 tri (replaces 8-vert/24-corner cube + CORNER custom_normal).
+    bound
+        .apply(
+            &mut engine,
+            "Cube",
+            Layer::Liquid,
+            make_proxy(
+                vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+                vec![[0.0, 0.0, 1.0]; 3],
+                vec![0, 1, 2],
+                0.0,
+            ),
+        )
+        .expect("frame 1 fluid playback must drop stale CORNER custom_normal");
+
+    // Frame 2: 4 verts, 2 tris (replaces Frame 1's POINT custom_normal + flow/velocity/foam).
+    bound
+        .apply(
+            &mut engine,
+            "Cube",
+            Layer::Liquid,
+            make_proxy(
+                vec![
+                    [0.0, 0.0, 0.0],
+                    [1.0, 0.0, 0.0],
+                    [1.0, 1.0, 0.0],
+                    [0.0, 1.0, 0.0],
+                ],
+                vec![[0.0, 1.0, 0.0]; 4],
+                vec![0, 1, 2, 0, 2, 3],
+                1.0 / 24.0,
+            ),
+        )
+        .expect("frame 2 fluid playback must replace POINT custom_normal on topology change");
+
+    let geom2 = engine.mesh_geometry(cube_mesh).unwrap();
+    assert_eq!(geom2.positions.len(), 4);
+    assert_eq!(geom2.corner_verts.len(), 6);
+    let norms2 = engine
+        .foreach_get_floats(cube_mesh, "attributes", "custom_normal", 3)
+        .unwrap();
+    assert_eq!(norms2, [0.0, 1.0, 0.0].repeat(4));
+
+    // Frame 3: empty 0-vert frame clears cleanly without domain-count error.
+    bound
+        .apply(
+            &mut engine,
+            "Cube",
+            Layer::Liquid,
+            make_proxy(vec![], vec![], vec![], 2.0 / 24.0),
+        )
+        .expect("frame 3 empty fluid playback");
+    assert_eq!(engine.mesh_geometry(cube_mesh).unwrap().positions.len(), 0);
+    bound.finish(&mut engine).unwrap();
 }

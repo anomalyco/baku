@@ -1296,6 +1296,7 @@ impl NativeEngine {
             };
             if !compatible {
                 if drop_incompatible {
+                    superseded.extend(attr.refs());
                     continue;
                 }
                 return Err(ShimError::unsupported(format!(

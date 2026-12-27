@@ -745,10 +745,58 @@ fn assign_material_if_present(
     Ok(())
 }
 
-fn clear_existing_mesh(engine: &mut NativeEngine, name: &str) -> Result<()> {
-    if engine.find(Kind::Object, name).is_ok() {
+/// Upload a smooth triangle mesh into `name`, dropping any prior-frame
+/// attributes (such as `custom_normal`, `velocity`, or `snow_*`) whose domain
+/// count no longer matches when `name` already exists.
+pub(crate) fn upload_or_replace_tri_mesh(
+    engine: &mut NativeEngine,
+    name: &str,
+    positions: &[[f32; 3]],
+    corners: &[i32],
+) -> ba_core::dom::Result<()> {
+    let face_count = corners.len() / 3;
+    match engine.find(Kind::Object, name) {
+        Ok(object) => {
+            let face_offsets = if face_count == 0 {
+                Vec::new()
+            } else {
+                (0..=face_count).map(|i| (i * 3) as i32).collect()
+            };
+            let geometry = ba_core::dom::mesh::MeshGeometry {
+                positions: positions.to_vec(),
+                face_offsets,
+                corner_verts: corners.to_vec(),
+                sharp_face: vec![false; face_count],
+                ..Default::default()
+            };
+            engine.mesh_replace_dropping_attrs(object, &geometry)
+        }
+        Err(err) if err.code == ba_core::dom::BA_ERR_NOT_FOUND => {
+            let sizes = vec![3i32; face_count];
+            engine.mesh_upload(name, positions.as_flattened(), corners, &sizes, true)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn remove_attr_if_present(engine: &mut NativeEngine, object: Handle, name: &str) -> Result<()> {
+    let has = engine
+        .mesh_attributes(object)
+        .map_err(anyhow::Error::msg)?
+        .iter()
+        .any(|attr| attr.name == name);
+    if has {
         engine
-            .mesh_upload(name, &[], &[], &[], true)
+            .mesh_attribute_remove(object, name)
+            .map_err(anyhow::Error::msg)?;
+    }
+    Ok(())
+}
+
+fn clear_existing_mesh(engine: &mut NativeEngine, name: &str) -> Result<()> {
+    if let Ok(object) = engine.find(Kind::Object, name) {
+        engine
+            .mesh_replace_dropping_attrs(object, &ba_core::dom::mesh::MeshGeometry::default())
             .map_err(anyhow::Error::msg)?;
     }
     Ok(())
@@ -774,10 +822,7 @@ fn upload_tri_mesh(
         .map(|&i| i32::try_from(i))
         .collect::<std::result::Result<_, _>>()
         .with_context(|| format!("mesh '{name}' index exceeds Blender limits"))?;
-    let sizes = vec![3i32; indices.len() / 3];
-    engine
-        .mesh_upload(name, positions.as_flattened(), &corners, &sizes, true)
-        .map_err(anyhow::Error::msg)?;
+    upload_or_replace_tri_mesh(engine, name, positions, &corners).map_err(anyhow::Error::msg)?;
     let object = engine
         .find(Kind::Object, name)
         .map_err(anyhow::Error::msg)?;
@@ -804,6 +849,8 @@ fn upload_tri_mesh(
                     MeshAttributeValues::Floats(normals.as_flattened()),
                 )
                 .map_err(anyhow::Error::msg)?;
+        } else {
+            remove_attr_if_present(engine, object, "custom_normal")?;
         }
         if velocities.len() == vcount {
             engine
@@ -815,6 +862,8 @@ fn upload_tri_mesh(
                     MeshAttributeValues::Floats(velocities.as_flattened()),
                 )
                 .map_err(anyhow::Error::msg)?;
+        } else {
+            remove_attr_if_present(engine, object, "velocity")?;
         }
     }
     assign_material_if_present(engine, object, material_name)?;
@@ -1232,5 +1281,111 @@ mod tests {
             eng.rna_get_json("scene.render.engine").unwrap(),
             "\"CYCLES\""
         );
+    }
+
+    #[test]
+    fn bfluid01_and_snow_playback_replace_topology_with_custom_normal() {
+        let make_mesh = |positions: Vec<[f32; 3]>, normals: Vec<[f32; 3]>, indices: Vec<u32>| {
+            let vcount = positions.len();
+            FluidMesh {
+                positions,
+                normals,
+                velocities: vec![[0.1, 0.0, -0.2]; vcount],
+                indices,
+                active_cells: 1,
+                vertex_overflow: false,
+                triangle_overflow: false,
+                extract_ms: 0.0,
+            }
+        };
+        let f1_mesh = make_mesh(
+            vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            vec![[0.0, 0.0, 1.0]; 3],
+            vec![0, 1, 2],
+        );
+        let f2_mesh = make_mesh(
+            vec![
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [1.0, 1.0, 0.0],
+                [0.0, 1.0, 0.0],
+            ],
+            vec![[0.0, 1.0, 0.0]; 4],
+            vec![0, 1, 2, 0, 2, 3],
+        );
+        let f3_empty = make_mesh(vec![], vec![], vec![]);
+
+        let b1 = encode_bfluid01_bytes(1, f1_mesh.clone(), None, Some((f1_mesh, vec![0.5; 3])))
+            .unwrap();
+        let b2 = encode_bfluid01_bytes(2, f2_mesh.clone(), None, Some((f2_mesh, vec![0.8; 4])))
+            .unwrap();
+        let b3 = encode_bfluid01_bytes(3, f3_empty, None, None).unwrap();
+
+        let spec = Liquid01BindSpec {
+            index: 0,
+            body_material: "",
+            spray_material: "",
+            pool_material: "",
+        };
+        let mut engine = NativeEngine::new().unwrap();
+        apply_bfluid01_to_engine(&mut engine, &spec, &b1, 1).expect("frame 1");
+        apply_bfluid01_to_engine(&mut engine, &spec, &b2, 2)
+            .expect("frame 2 topology change with custom_normal + velocity + wet_mask");
+
+        let liq = engine.find(Kind::Object, "Fluid.0.Liquid").unwrap();
+        let liq_mesh = engine.ptr(liq, "data").unwrap().unwrap();
+        assert_eq!(engine.mesh_geometry(liq_mesh).unwrap().positions.len(), 4);
+        let norms = engine
+            .foreach_get_floats(liq_mesh, "attributes", "custom_normal", 3)
+            .unwrap();
+        assert_eq!(norms, [0.0, 1.0, 0.0].repeat(4));
+
+        // Clearing to an empty frame must also drop incompatible attributes cleanly.
+        apply_bfluid01_to_engine(&mut engine, &spec, &b3, 3).expect("frame 3 empty clear");
+        assert_eq!(engine.mesh_geometry(liq_mesh).unwrap().positions.len(), 0);
+
+        // Snow surface playback across changing vertex counts with custom_normal + snow_state.
+        let snow_obj = upload_tri_mesh(
+            &mut engine,
+            "Snow.0.Surface",
+            &[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            &[[0.0, 0.0, 1.0]; 3],
+            &[[0.0; 3]; 3],
+            &[0, 1, 2],
+            true,
+            "",
+        )
+        .unwrap();
+        engine
+            .mesh_attribute_set(
+                snow_obj,
+                "snow_state",
+                MeshAttributeDomain::Point,
+                MeshAttributeType::FloatColor,
+                MeshAttributeValues::Floats(&[0.5; 12]),
+            )
+            .unwrap();
+        let snow_obj2 = upload_tri_mesh(
+            &mut engine,
+            "Snow.0.Surface",
+            &[
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [1.0, 1.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.5, 0.5, 0.2],
+            ],
+            &[[1.0, 0.0, 0.0]; 5],
+            &[[0.0; 3]; 5],
+            &[0, 1, 4, 1, 2, 4, 2, 3, 4],
+            true,
+            "",
+        )
+        .expect("snow frame 2 topology change");
+        let snow_mesh = engine.ptr(snow_obj2, "data").unwrap().unwrap();
+        let snow_norms = engine
+            .foreach_get_floats(snow_mesh, "attributes", "custom_normal", 3)
+            .unwrap();
+        assert_eq!(snow_norms, [1.0, 0.0, 0.0].repeat(5));
     }
 }

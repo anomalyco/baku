@@ -851,10 +851,30 @@ fn upload_snow_mesh(
                 "Snow mesh index exceeds Blender limits",
             )
         })?;
-    let sizes = vec![3; mesh.indices.len() / 3];
-    engine
-        .mesh_upload(name, mesh.positions.as_flattened(), &corners, &sizes, true)
-        .map_err(|error| scene::shim(&format!("uploading snow mesh '{name}'"), error))?;
+    let face_count = mesh.indices.len() / 3;
+    let upload_res = match engine.find(Kind::Object, name) {
+        Ok(existing) => {
+            let face_offsets = if face_count == 0 {
+                Vec::new()
+            } else {
+                (0..=face_count).map(|i| (i * 3) as i32).collect()
+            };
+            let geometry = ba_core::dom::mesh::MeshGeometry {
+                positions: mesh.positions.clone(),
+                face_offsets,
+                corner_verts: corners,
+                sharp_face: vec![false; face_count],
+                ..Default::default()
+            };
+            engine.mesh_replace_dropping_attrs(existing, &geometry)
+        }
+        Err(err) if err.code == ba_core::dom::BA_ERR_NOT_FOUND => {
+            let sizes = vec![3; face_count];
+            engine.mesh_upload(name, mesh.positions.as_flattened(), &corners, &sizes, true)
+        }
+        Err(err) => Err(err),
+    };
+    upload_res.map_err(|error| scene::shim(&format!("uploading snow mesh '{name}'"), error))?;
     let object = scene::object(engine, name)?;
     if vertex_count > 0 {
         engine
