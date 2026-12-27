@@ -1236,6 +1236,23 @@ fn daemon_command(
         }
         Ok(())
     };
+    // Read-only `ba status` must never wake or restore a parked checkpoint (for example
+    // an older build's checkpoint left behind after an upgrade).
+    if status && globals.socket.is_none() {
+        let root = session::runtime_root(globals);
+        let name = globals.session_name();
+        match session::parked_status(globals, &root, &name) {
+            Ok(Some(value)) => {
+                out::print_json(&value, globals.pretty);
+                return 0;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                out::print_error(&error, globals.pretty);
+                return error.exit;
+            }
+        }
+    }
     // One keyed creation, or a command on a session still pending its reset, goes through the
     // shared logical path; every other call keeps the CLI's direct daemon flow.
     match session::logical_dispatch(globals, command, &params) {
@@ -1311,8 +1328,11 @@ fn daemon_command(
             return error.exit;
         }
     };
-    let restarted =
-        can_start && !recovered && command != "session.ping" && session::park_stale(&resolved);
+    let restarted = can_start
+        && !recovered
+        && !status
+        && command != "session.ping"
+        && session::park_stale(&resolved);
     let wire_cmd = if status { "session.status" } else { command };
     let request_for = |session: &session::Session, cmd_name: &str| Request {
         id: Some("cli".to_string()),
@@ -1342,6 +1362,22 @@ fn daemon_command(
         drop(connection);
         let name = &resolved.session_id;
         let root = session::runtime_root(globals);
+        if status && globals.socket.is_none() {
+            match ba_supervisor::parking::after_park(&root, name)
+                .map_err(CliError::internal)
+                .and_then(|_| session::parked_status(globals, &root, name))
+            {
+                Ok(Some(value)) => {
+                    out::print_json(&value, globals.pretty);
+                    return 0;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    out::print_error(&e, globals.pretty);
+                    return e.exit;
+                }
+            }
+        }
         let retried = ba_supervisor::parking::after_park(&root, name)
             .map_err(CliError::internal)
             .and_then(|_| session::call_logical(globals, name, command, &params, None));

@@ -22,6 +22,7 @@ ba guide snow                 # GPU MPM snow, snow-liquid coupling & cache
 ba guide fluid                # GPU APIC/FLIP fluids, smoke, rain & optics
 ba guide scene                # Cameras, lights, animation, cloth/rigid & rendering
 ba guide qa                   # Spatial QA, clearances, contact sheets & BA1xx-BA5xx errors
+ba guide farm                 # LAN & Cloud render farm, pairing, dispatch & P2P extensions
 ba commands | ba search <q>   # Full CLI/MCP command index
 ba describe <cmd> [--full]    # Command signature, schema & examples
 ```
@@ -69,6 +70,13 @@ ba edit sheet --project reel --images "frames/*.png" --cols 3 --rows 3 --labels 
 - **Key SDK signatures:** `s.sphere(name, r, n)` (3 args); `s.render_exr(film, frame, baku.ExrOptions { denoise: true }, "out.exr")?`; on `MatGraph`, `m.graph()` and `g.bsdf()` are infallible while `g.node`, `g.noise(scale, detail, roughness)`, `.float`, `.vec`, and `.input` fail with `BaError` (use `?`).
 - **Exact SDK signatures:** Read `references/*.md` (geometry, materials, shader, lighting, fluid, dynamics, characters, diagnosis) or `bindings/blood/*.blood`.
 
+## LAN & Cloud render farm
+
+Rendering on another machine: always use Baku's LAN/Cloud farm (`ba guide farm`). Never copy scenes over SSH or build custom render queues.
+- Baku ships a built-in LAN, Cloud, and Mixed render farm with single-upload P2P scene, cache, and native v2 extension distribution (plus self-describing `.blend` provenance).
+- Check paired peers and jobs with `ba status` (or `ba --session NAME status`), and run `ba guide farm` for exact 2-machine LAN pairing (`ba worker join` / `host`), cloud providers (`ba farm`), and extension sources (`ba farm ext`).
+- `render.sequence` and `render.contact_sheet` dispatch across the farm; `render.frame` is local-only (for one remote still, run `ba render.sequence --frames N --worker <NAME|ID> --out_dir DIR --device GPU`).
+
 ## Capabilities
 
 | Area | Commands / Guide |
@@ -79,6 +87,6 @@ ba edit sheet --project reel --images "frames/*.png" --cols 3 --rows 3 --labels 
 | Physics (GPU) | `s.snow`, `s.blood_jet`/`s.liquid`/`s.vdb_smoke`, `s.couple_snow_liquid`, `s.wardrobe`, `ba fluid`, `ba cloth`, `ba rigid`, `ba softbody` (`ba guide snow`, `fluid`) |
 | Shaders & rig | `s.graph(...)` (`ba guide shaders`), armature/pose/IK (`ba guide rig`) |
 | Assets | `--in file.{blend,glb,gltf}`, `ba asset.import`, `ba asset.export`, `ba export.glb` (`ba guide assets`) |
-| Farm & jobs | `ba farm`, `ba worker`, `ba status`, `ba job.wait` |
+| Farm & jobs | `ba farm`, `ba worker`, `ba status`, `ba job.wait` (`ba guide farm`) |
 | QA & diff | `ba lint`, `ba image stats\|diff`, `ba spatial.clearance\|section`, `ba camera.fit`, `ba snapshot.save\|restore` (`ba guide qa`) |
 | MCP | `ba mcp [--session NAME] [--edit DIR]` |

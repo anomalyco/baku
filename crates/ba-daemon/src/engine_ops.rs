@@ -1467,13 +1467,15 @@ pub fn eng_new(opts_kv: &[(String, String)], direct_abi_tag: u64) -> Result<(u64
                 "SESSION_RESTORE_FAILED: the requested checkpoint is no longer available".into(),
             );
         }
-        if let Some((_, meta)) = &restore {
-            if meta["build"]["commit"] != env!("BA_BUILD_COMMIT")
-                && !(meta["dirty"] == false && meta["upgrade_to"] == env!("BA_BUILD_COMMIT"))
-            {
-                return Err(
-                    "SESSION_RESTORE_FAILED: checkpoint needs the original daemon build".into(),
-                );
+        if let Some((dir, meta)) = &restore {
+            if !ba_supervisor::parking::build_compatible(meta, env!("BA_BUILD_COMMIT")) {
+                let old = meta["build"]["commit"].as_str().unwrap_or("unknown");
+                return Err(format!(
+                    "SESSION_RESTORE_FAILED: checkpoint needs the original daemon build (checkpoint {old}, current {}; retained at {}/scene.blend; discard with 'ba --session {} session.shutdown' after backing up)",
+                    env!("BA_BUILD_COMMIT"),
+                    dir.display(),
+                    opts.session_id,
+                ));
             }
             config::restore_session_overrides(
                 serde_json::from_value(meta["overrides"].clone()).map_err(|e| e.to_string())?,

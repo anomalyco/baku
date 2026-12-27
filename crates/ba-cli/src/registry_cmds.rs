@@ -41,6 +41,7 @@ Guide sections (`ba guide <section>` or `ba guide --list`):
   rig        skeletal rigging, armature pose, IK
   scene      groups, animation, cloth/rigid physics, cameras, lighting, rendering
   qa         spatial QA, clearance, contact sheets, BA1xx-BA5xx errors
+  farm       LAN & Cloud render farm, pairing, dispatch, P2P extensions (ba guide farm)
   Farm/jobs: ba farm | ba worker | ba status | ba job.wait
   SDK files: ~/.local/share/baku/current/bindings/blood/*.blood (or bindings/blood/*.blood)
 
@@ -77,7 +78,7 @@ Capabilities
         env!("BA_BUILD_VERSION")
     );
     #[cfg(feature = "farm")]
-    text.push_str("  Farm        ba farm | ba worker\n");
+    text.push_str("  Farm        ba farm | ba worker | ba guide farm\n");
     text.push_str(
         r#"  Extensions  ba ext
   Tasks       ba tasks | ba job.wait | ba status

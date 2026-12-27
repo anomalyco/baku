@@ -65,6 +65,10 @@ test "guide topic normalization and aliases" {
     for a in qa_aliases {
         assert guide_normalize_topic(a) == .Some(GuideSection.Qa)
     }
+    let farm_aliases: Vec<str> = ["farm", "worker", "cloud", "lan", "FARM"]
+    for a in farm_aliases {
+        assert guide_normalize_topic(a) == .Some(GuideSection.Farm)
+    }
     assert guide_normalize_topic("all") == .Some(GuideSection.All)
     assert guide_normalize_topic("render.frame") == .None
     assert guide_normalize_topic("The loop") == .None
@@ -95,10 +99,17 @@ test "guide embedded text parity invariants" {
     assert !edit_doc.contains("ffmpeg")
     assert !edit_doc.contains("ffprobe")
 
+    let farm_doc = guide_section_text(GuideSection.Farm)
+    assert farm_doc.contains("2-MACHINE LAN SETUP")
+    assert farm_doc.contains("ba worker join -")
+    assert farm_doc.contains("ba farm ext add")
+    assert farm_doc.contains("LOCAL ONLY")
+    assert GUIDE_MANIFEST.contains("farm       ")
+
     let all_doc = guide_section_text(GuideSection.All)
     let sections: Vec<GuideSection> = [
         .Blood, .Run, .Edit, .Shape, .Materials, .Shaders,
-        .Bake, .Assets, .Snow, .Fluid, .Rig, .Scene, .Qa,
+        .Bake, .Assets, .Snow, .Fluid, .Rig, .Scene, .Qa, .Farm,
     ]
     for sec in sections {
         assert all_doc.contains(guide_section_text(sec))

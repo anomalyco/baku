@@ -1,4 +1,4 @@
-//! The 12 on-demand, real-agent Baku end-to-end eval tasks.
+//! The 13 on-demand, real-agent Baku end-to-end eval tasks.
 //!
 //! Each task defines:
 //! - a clean blind-agent prompt referencing ONLY `SKILL.md`, `ba guide` /
@@ -88,6 +88,11 @@ pub const ALL_TASKS: &[TaskSpec] = &[
         id: "capstone-blind-production",
         title: "Capstone Blind Mini-Production (Asset + EXR + Audio MP4)",
         summary: "Import .blend prop + procedural Blood + warm multi-frame HDR EXR + ba edit MP4 w/ WAV + contact sheet",
+    },
+    TaskSpec {
+        id: "farm-lan-render",
+        title: "Isolated LAN Render Farm Setup & Distributed Sequence",
+        summary: "Pair isolated loopback Home + Worker via ba worker, render 6-frame animated Cycles sequence via render.sequence, verify & tear down",
     },
 ];
 
@@ -502,6 +507,44 @@ Requirements:
 Deliverables: `prod/main.blood`, `exr/f0.exr`..`exr/f2.exr`, `frames/frame_0000.png`..`frame_0002.png`, \
 `run_0.log`, `run_1.log`, `reel.mp4`, `contact.png`.",
 
+        "farm-lan-render" => "\
+## Task: `farm-lan-render`
+Stand up an isolated local Baku LAN render farm (one Home + one paired Worker, zero cloud spend), \
+author a 6-frame animated Blood scene, render it through the farm worker with Cycles, verify the \
+frames, and tear everything down cleanly.
+
+First run `ba guide farm` and `ba worker --help` to check the exact pairing, dispatch, and \
+teardown commands. Never use `ssh`, `scp`, `rsync`, or a custom render queue/loop, and never \
+touch the host's real farm (`~/.baku`, `~/.config/baku`, or `~/.local/state/baku`).
+
+Two isolated, loopback-only directory sets are pre-created for you (each has \
+`baku/farm-policy.json` set to loopback-only so nothing reaches the LAN or cloud):
+- **Home:** `BAKU_RUNTIME_DIR=\"$BAKU_RUNTIME_DIR/home\" BAKU_STATE_DIR=\"$TMPDIR/home-state\" XDG_CONFIG_HOME=\"$TMPDIR/home-cfg\"`
+- **Worker:** `BAKU_RUNTIME_DIR=\"$BAKU_RUNTIME_DIR/worker\" BAKU_STATE_DIR=\"$TMPDIR/worker-state\" XDG_CONFIG_HOME=\"$TMPDIR/worker-cfg\"`
+
+Requirements:
+1. Pair the isolated Worker to the isolated Home for named session `farmshot` using Baku's native \
+   `ba worker` commands (`ba worker join -` and `ba --session farmshot worker host <worker-id>`). \
+   Keep the pairing ticket on a private pipe/stdin (never in argv).
+2. Verify pairing and worker readiness using `ba --session farmshot status` in the Home environment.
+3. Author a simple, cleanly lit, framed 6-frame animated Blood scene in `scene.blood` \
+   (frames 1..=6, with clear visible object motion between frame 1 and frame 6) and load it into \
+   the Home's `farmshot` session with `ba run scene.blood --session farmshot`.
+4. Render frames 1..=6 into `frames/` (`frame_0001.png`..`frame_0006.png`, at least 160x120) \
+   using `ba --session farmshot render.sequence` with `--engine CYCLES`, `--chunk_size 1`, and \
+   the requested Cycles device, ensuring at least one frame is actually dispatched to and verified \
+   by the paired Worker (for example, pass `--worker <worker-id-prefix>` or verify the remote lane \
+   in `ba status`). Save the command's stdout to `render.log`.
+5. Wait until the farm job is recorded as `complete` in the Home's `ba --session farmshot status` \
+   output (showing a non-home worker lane with `verified > 0`), and save that stdout to \
+   `farm_status.log`.
+6. Verify all 6 PNG frames in `frames/` are valid, non-blank, and visibly animated.
+7. Tear down cleanly: revoke the pairing on both Home and Worker (`ba worker revoke <id>`), shut \
+   down the `farmshot` session (`ba --session farmshot session.shutdown`), and ensure zero stray \
+   `ba-daemon`, `ba-cycles-worker`, or socket files remain in either isolated runtime directory.
+
+Deliverables: `scene.blood`, `frames/frame_0001.png`..`frames/frame_0006.png`, `render.log`, `farm_status.log`.",
+
         _ => "Unknown task.",
     };
     format!("{preamble}{body}\n")
@@ -647,6 +690,22 @@ pub fn setup_fixture(task_id: &str, ctx: &TaskContext) -> Result<(), String> {
             )?;
             Ok(())
         }
+        "farm-lan-render" => {
+            for role in ["home", "worker"] {
+                let rt = ctx.runtime_dir.join(role);
+                let st = ctx.tmp_dir.join(format!("{role}-state"));
+                let cfg = ctx.tmp_dir.join(format!("{role}-cfg/baku"));
+                fs::create_dir_all(&rt)
+                    .map_err(|e| format!("mkdir {}: {e}", rt.display()))?;
+                fs::create_dir_all(&st)
+                    .map_err(|e| format!("mkdir {}: {e}", st.display()))?;
+                fs::create_dir_all(&cfg)
+                    .map_err(|e| format!("mkdir {}: {e}", cfg.display()))?;
+                // Reuse ba-daemon's existing farm-policy.json to confine bind/dial to loopback.
+                write_file(&cfg.join("farm-policy.json"), "{\"loopback\":true}\n")?;
+            }
+            Ok(())
+        }
         _ => Ok(()),
     }
 }
@@ -667,6 +726,7 @@ pub fn run_oracle_smoke(task_id: &str, ctx: &TaskContext) -> (i32, String) {
         "multi-module-cli-args" => smoke_multi_module_cli_args(ctx, &mut log),
         "extension-manifest-interop" => smoke_extension_manifest_interop(ctx, &mut log),
         "capstone-blind-production" => smoke_capstone_blind_production(ctx, &mut log),
+        "farm-lan-render" => smoke_farm_lan_render(ctx, &mut log),
         other => Err(format!("unknown task {other:?}")),
     };
     match res {
@@ -1511,6 +1571,296 @@ pub fn run(s: baku.Scene) needs {{ baku.Baku }} fails {{ baku.BaError }} {{
     Ok(())
 }
 
+fn smoke_farm_lan_render(ctx: &TaskContext, log: &mut String) -> Result<(), String> {
+    use std::io::Write as _;
+    use std::process::Stdio;
+
+    let home_rt = ctx.runtime_dir.join("home");
+    let home_st = ctx.tmp_dir.join("home-state");
+    let home_cfg = ctx.tmp_dir.join("home-cfg");
+    let worker_rt = ctx.runtime_dir.join("worker");
+    let worker_st = ctx.tmp_dir.join("worker-state");
+    let worker_cfg = ctx.tmp_dir.join("worker-cfg");
+
+    let run_role = |role: &str,
+                    rt: &Path,
+                    st: &Path,
+                    cfg: &Path,
+                    args: &[&str],
+                    stdin_bytes: Option<&[u8]>,
+                    log: &mut String|
+     -> Result<(i32, String, String), String> {
+        let _ = writeln!(log, "$ [{role}] ba {}", args.join(" "));
+        let mut cmd = Command::new(&ctx.ba_bin);
+        cmd.args(args)
+            .current_dir(&ctx.work_dir)
+            .env("BAKU_RUNTIME_DIR", rt)
+            .env("BAKU_STATE_DIR", st)
+            .env("XDG_CONFIG_HOME", cfg)
+            .env("BAKU_DAEMON_BIN", &ctx.daemon_bin)
+            .env("BA_OFFLINE", "1")
+            .env("TMPDIR", &ctx.tmp_dir)
+            .env("TMP", &ctx.tmp_dir)
+            .env("TEMP", &ctx.tmp_dir)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if ctx.device == "CPU" {
+            cmd.env("BAKU_GPU", "0");
+        }
+        if stdin_bytes.is_some() {
+            cmd.stdin(Stdio::piped());
+        } else {
+            cmd.stdin(Stdio::null());
+        }
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("spawn [{role}] ba {args:?}: {e}"))?;
+        if let Some(bytes) = stdin_bytes
+            && let Some(mut pipe) = child.stdin.take()
+        {
+            let _ = pipe.write_all(bytes);
+        }
+        let out = child
+            .wait_with_output()
+            .map_err(|e| format!("wait [{role}] ba {args:?}: {e}"))?;
+        let code = out.status.code().unwrap_or(-1);
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        if !stderr.is_empty() {
+            let _ = writeln!(log, "[stderr]\n{}", stderr.trim_end());
+        }
+        let _ = writeln!(log, "[exit_code={code}]");
+        Ok((code, stdout, stderr))
+    };
+
+    let scene = r#"use baku
+
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    s.sky(0.08, 0.11, 0.16)?
+    s.frame_range(1, 6)?
+    let floor_mat = s.material("FloorMat", baku.pbr(0.18, 0.20, 0.24, 0.0, 0.8))?
+    let hero_mat = s.material("HeroMat", baku.pbr(0.88, 0.24, 0.12, 0.1, 0.35))?
+    let _ = s.plane("Floor", 12.0, 12.0)?.mat(floor_mat)?
+    let hero = s.box("Hero", 0.9, 0.9, 0.9)?.at(-1.5, 0.0, 0.45)?.mat(hero_mat)?
+    let _ = hero.key_loc(1, -1.5, 0.0, 0.45)?
+    let _ = hero.key_loc(6, 1.5, 0.0, 0.45)?
+    let _ = s.light(baku.area(220.0, 1.8).at(-2.0, -3.0, 3.2).look_at(0.0, 0.0, 0.5))?.hide_from_camera()?
+    s.shot(baku.Shot {
+        frame: 1u32,
+        name: "Cam",
+        camera: baku.camera(40.0).at(0.0, -5.2, 1.9).look_at(0.0, 0.0, 0.5),
+    })?
+    s.lint()?
+}
+"#;
+    write_file(&ctx.work_dir.join("scene.blood"), scene)?;
+
+    let mut worker_id_opt: Option<String> = None;
+    let mut home_id_opt: Option<String> = None;
+    let sess = "farmshot";
+
+    let body = (|| -> Result<(), String> {
+        // 1. Read worker's 64-hex public ID from stderr using empty stdin.
+        let (_, _, id_err) = run_role(
+            "worker",
+            &worker_rt,
+            &worker_st,
+            &worker_cfg,
+            &["worker", "join", "-"],
+            Some(b""),
+            log,
+        )?;
+        let worker_id = id_err
+            .lines()
+            .map(str::trim)
+            .find(|l| l.len() == 64 && l.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or_else(|| format!("could not read 64-hex worker id from stderr: {id_err}"))?
+            .to_owned();
+        worker_id_opt = Some(worker_id.clone());
+
+        // 2. Load the animated scene into Home's session.
+        let (code, out, _) = run_role(
+            "home",
+            &home_rt,
+            &home_st,
+            &home_cfg,
+            &["run", "scene.blood", "--session", sess, "--no-qa"],
+            None,
+            log,
+        )?;
+        if code != 0 {
+            return Err(format!("home ba run failed ({code}): {out}"));
+        }
+
+        // 3. Grant session on Home (ticket on stdout only; never logged) and pair Worker via pipe.
+        let (code, ticket, err) = run_role(
+            "home",
+            &home_rt,
+            &home_st,
+            &home_cfg,
+            &["--session", sess, "worker", "host", &worker_id],
+            None,
+            log,
+        )?;
+        if code != 0 || ticket.trim().is_empty() {
+            return Err(format!("home worker host failed ({code}): {err}"));
+        }
+        let ticket_line = format!("{}\n", ticket.trim());
+        let (code, _, err) = run_role(
+            "worker",
+            &worker_rt,
+            &worker_st,
+            &worker_cfg,
+            &["worker", "join", "-"],
+            Some(ticket_line.as_bytes()),
+            log,
+        )?;
+        if code != 0 {
+            return Err(format!("worker join failed ({code}): {err}"));
+        }
+
+        // 4. Wait for the worker lane to appear ready in Home status.
+        let mut ready = false;
+        for _ in 0..40 {
+            let (code, st_out, _) = run_role(
+                "home",
+                &home_rt,
+                &home_st,
+                &home_cfg,
+                &["--session", sess, "status"],
+                None,
+                log,
+            )?;
+            if code == 0
+                && let Ok(v) = parse_json(&st_out)
+                && let Some(farm) = v.get("farm")
+            {
+                if home_id_opt.is_none()
+                    && let Some(hid) = farm.get("home_id").or_else(|| farm.get("id")).and_then(JVal::as_str)
+                    && hid.len() == 64
+                {
+                    home_id_opt = Some(hid.to_owned());
+                }
+                if farm
+                    .get("workers")
+                    .and_then(JVal::as_array)
+                    .is_some_and(|ws| {
+                        ws.iter().any(|w| {
+                            w.get("id").and_then(JVal::as_str) == Some(worker_id.as_str())
+                        })
+                    })
+                {
+                    ready = true;
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+        if !ready {
+            return Err("paired worker did not appear in home `ba status` within 10s".into());
+        }
+
+        // 5. Dispatch 6-frame Cycles sequence pinned to the paired worker.
+        let out_dir = ctx.work_dir.join("frames");
+        let out_s = out_dir.to_string_lossy().into_owned();
+        let (code, render_out, render_err) = run_role(
+            "home",
+            &home_rt,
+            &home_st,
+            &home_cfg,
+            &[
+                "--session",
+                sess,
+                "render.sequence",
+                "--frame_start",
+                "1",
+                "--frame_end",
+                "6",
+                "--chunk_size",
+                "1",
+                "--width",
+                "160",
+                "--height",
+                "120",
+                "--samples",
+                "4",
+                "--engine",
+                "CYCLES",
+                "--device",
+                &ctx.device,
+                "--worker",
+                &worker_id,
+                "--out_dir",
+                &out_s,
+            ],
+            None,
+            log,
+        )?;
+        write_file(&ctx.work_dir.join("render.log"), &render_out)?;
+        if code != 0 {
+            return Err(format!("render.sequence failed ({code}): {render_out}\n{render_err}"));
+        }
+
+        // 6. Capture completed farm status receipt.
+        let mut last_status = String::new();
+        for _ in 0..40 {
+            let (code, st_out, _) = run_role(
+                "home",
+                &home_rt,
+                &home_st,
+                &home_cfg,
+                &["--session", sess, "status"],
+                None,
+                log,
+            )?;
+            if code == 0 {
+                last_status = st_out;
+                if farm_status_remote_verified(&last_status).is_ok() {
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+        write_file(&ctx.work_dir.join("farm_status.log"), &last_status)?;
+        Ok(())
+    })();
+
+    // Always tear down both isolated roles cleanly.
+    if let Some(wid) = &worker_id_opt {
+        let _ = run_role(
+            "home",
+            &home_rt,
+            &home_st,
+            &home_cfg,
+            &["worker", "revoke", wid],
+            None,
+            log,
+        );
+    }
+    if let Some(hid) = &home_id_opt {
+        let _ = run_role(
+            "worker",
+            &worker_rt,
+            &worker_st,
+            &worker_cfg,
+            &["worker", "revoke", hid],
+            None,
+            log,
+        );
+    }
+    let _ = run_role(
+        "home",
+        &home_rt,
+        &home_st,
+        &home_cfg,
+        &["--session", sess, "session.shutdown"],
+        None,
+        log,
+    );
+    oracle::cleanup_runtime_daemons_with_tmp(&home_rt, Some(&ctx.tmp_dir), &ctx.ba_bin);
+    oracle::cleanup_runtime_daemons_with_tmp(&worker_rt, Some(&ctx.tmp_dir), &ctx.ba_bin);
+    body
+}
 /// Run the strict native-Rust hard oracles for `task_id` (excluding the global
 /// prohibited-tool, prohibited-file, and daemon/worker leak checks, which the
 /// runner appends to EVERY task).
@@ -1533,6 +1883,7 @@ pub fn evaluate(
         "multi-module-cli-args" => eval_multi_module_cli_args(ctx),
         "extension-manifest-interop" => eval_extension_manifest_interop(ctx),
         "capstone-blind-production" => eval_capstone_blind_production(ctx, transcript),
+        "farm-lan-render" => eval_farm_lan_render(ctx, transcript),
         other => vec![OracleCheck::fail("known_task", format!("unknown task {other:?}"))],
     }
 }
@@ -2563,6 +2914,194 @@ fn eval_capstone_blind_production(ctx: &TaskContext, transcript: &str) -> Vec<Or
     checks
 }
 
+/// Extract the total verified remote-worker frame count from a `ba status` output
+/// containing a completed `farm.jobs[]` entry with at least one non-home lane.
+fn farm_status_remote_verified(raw: &str) -> Result<u64, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("farm_status.log is empty".into());
+    }
+    let parsed = parse_json(trimmed).or_else(|first_err| {
+        trimmed
+            .lines()
+            .rev()
+            .find_map(|line| {
+                let l = line.trim();
+                (l.starts_with('{') && l.ends_with('}'))
+                    .then(|| parse_json(l).ok())
+                    .flatten()
+            })
+            .ok_or(first_err)
+    })?;
+    let farm = parsed
+        .get("farm")
+        .ok_or_else(|| "status output has no `farm` object".to_string())?;
+    let jobs = farm
+        .get("jobs")
+        .and_then(JVal::as_array)
+        .ok_or_else(|| "status output has no `farm.jobs` array".to_string())?;
+    let mut best_remote = 0u64;
+    let mut saw_complete = false;
+    for job in jobs {
+        if job.get("stage").and_then(JVal::as_str) != Some("complete") {
+            continue;
+        }
+        saw_complete = true;
+        let Some(lanes) = job.get("lanes").and_then(JVal::as_array) else {
+            continue;
+        };
+        let mut remote = 0u64;
+        for lane in lanes {
+            let id = lane.get("id").and_then(JVal::as_str).unwrap_or("");
+            if id.is_empty() || id == "home" || id == "local" {
+                continue;
+            }
+            remote = remote.saturating_add(lane.get("verified").and_then(JVal::as_u64).unwrap_or(0));
+        }
+        best_remote = best_remote.max(remote);
+    }
+    if !saw_complete {
+        return Err("no completed job in `farm.jobs`".into());
+    }
+    if best_remote == 0 {
+        return Err("completed farm job had 0 verified frames on non-home worker lanes".into());
+    }
+    Ok(best_remote)
+}
+
+fn transcript_uses_ssh_or_copy(transcript: &str) -> Option<&'static str> {
+    for line in transcript.lines() {
+        let trimmed = line.trim();
+        let is_cmd = trimmed.starts_with("$ ")
+            || trimmed.starts_with("[tool:")
+            || trimmed.starts_with("cmd:")
+            || trimmed.starts_with("> ");
+        if !is_cmd {
+            continue;
+        }
+        for seg in trimmed.split([';', '|', '&']) {
+            for tok in seg.split_whitespace() {
+                let clean = tok.trim_matches(|c: char| matches!(c, '"' | '\'' | '(' | ')' | '`'));
+                let base = clean.rsplit('/').next().unwrap_or(clean);
+                match base {
+                    "ssh" => return Some("ssh"),
+                    "scp" => return Some("scp"),
+                    "rsync" => return Some("rsync"),
+                    "sftp" => return Some("sftp"),
+                    _ => {}
+                }
+            }
+        }
+    }
+    None
+}
+
+fn eval_farm_lan_render(ctx: &TaskContext, transcript: &str) -> Vec<OracleCheck> {
+    let mut checks = Vec::new();
+    let blood = ctx.work_dir.join("scene.blood");
+    checks.push(oracle::check_blood_file("blood_file_valid", &blood, &[]));
+
+    if let Some(tool) = transcript_uses_ssh_or_copy(transcript) {
+        checks.push(OracleCheck::fail(
+            "no_ssh_or_custom_queue",
+            format!("transcript invoked remote-copy/SSH tool `{tool}` instead of Baku's farm"),
+        ));
+    } else {
+        checks.push(OracleCheck::pass(
+            "no_ssh_or_custom_queue",
+            "0 ssh/scp/rsync/sftp invocations in transcript",
+        ));
+    }
+
+    let has_join = transcript.contains("worker join");
+    let has_host = transcript.contains("worker host");
+    let has_seq = transcript.contains("render.sequence");
+    let has_revoke = transcript.contains("worker revoke") || transcript.contains("worker unhost");
+    if has_join && has_host && has_seq && has_revoke {
+        checks.push(OracleCheck::pass(
+            "native_farm_workflow_used",
+            "transcript used worker join, worker host, render.sequence, and worker revoke/unhost",
+        ));
+    } else {
+        checks.push(OracleCheck::fail(
+            "native_farm_workflow_used",
+            format!(
+                "missing native farm command(s): worker_join={has_join}, worker_host={has_host}, render_sequence={has_seq}, revoke_or_unhost={has_revoke}"
+            ),
+        ));
+    }
+
+    let status_path = ctx.work_dir.join("farm_status.log");
+    match fs::read_to_string(&status_path) {
+        Ok(raw) => match farm_status_remote_verified(&raw) {
+            Ok(remote) => checks.push(OracleCheck::pass(
+                "farm_worker_dispatched",
+                format!("completed farm job verified {remote} frame(s) on a paired worker lane"),
+            )),
+            Err(err) => checks.push(OracleCheck::fail("farm_worker_dispatched", err)),
+        },
+        Err(err) => checks.push(OracleCheck::fail(
+            "farm_worker_dispatched",
+            format!("missing {}: {err}", status_path.display()),
+        )),
+    }
+
+    let frames_dir = ctx.work_dir.join("frames");
+    let mut frame_paths = Vec::with_capacity(6);
+    for idx in 1..=6 {
+        let p = frames_dir.join(format!("frame_{idx:04}.png"));
+        checks.push(oracle::check_png_non_blank(
+            &format!("frame_{idx:04}_valid"),
+            &p,
+            120,
+            0.02,
+            0.02,
+        ));
+        frame_paths.push(p);
+    }
+
+    for (name, a, b, thresh) in [
+        ("motion_diff_1_to_3", &frame_paths[0], &frame_paths[2], 0.004),
+        ("motion_diff_1_to_6", &frame_paths[0], &frame_paths[5], 0.008),
+    ] {
+        match oracle::png_mae(a, b) {
+            Ok(mae) if mae >= thresh => {
+                checks.push(OracleCheck::pass(name, format!("RGB MAE = {mae:.4} (>= {thresh:.4})")));
+            }
+            Ok(mae) => {
+                checks.push(OracleCheck::fail(name, format!("RGB MAE = {mae:.4} (< {thresh:.4})")));
+            }
+            Err(err) => checks.push(OracleCheck::fail(name, err)),
+        }
+    }
+
+    let mut leaked_details = Vec::new();
+    for (label, dir) in [
+        ("home", ctx.runtime_dir.join("home")),
+        ("worker", ctx.runtime_dir.join("worker")),
+        ("work", ctx.work_dir.clone()),
+    ] {
+        let leak = oracle::check_daemon_leaks_with_tmp(&dir, Some(&ctx.tmp_dir));
+        if !leak.clean {
+            leaked_details.push(format!(
+                "{label}: daemons={:?} workers={:?} sockets={:?}",
+                leak.leaked_pids, leak.leaked_worker_pids, leak.leaked_sockets
+            ));
+        }
+    }
+    if leaked_details.is_empty() {
+        checks.push(OracleCheck::pass(
+            "no_stray_farm_processes",
+            "0 stray ba-daemon, ba-cycles-worker, or sockets in home/worker/work dirs",
+        ));
+    } else {
+        checks.push(OracleCheck::fail(
+            "no_stray_farm_processes",
+            leaked_details.join("; "),
+        ));
+    }
+    checks
+}
 /// Rendered artifact paths and explicit visual-rubric checklist for multimodal judge review.
 pub fn artifacts_and_rubric(task_id: &str, work_dir: &Path) -> (Vec<String>, Vec<VisualRubricItem>) {
     let p = |rel: &str| work_dir.join(rel).display().to_string();
@@ -2665,6 +3204,20 @@ pub fn artifacts_and_rubric(task_id: &str, work_dir: &Path) -> (Vec<String>, Vec
                 item("contact.png shows all 3 frames labelled with clear Relic motion and environment", "contact.png"),
                 item("AgX lookdev and warm/cool lighting look cohesive across the mini-production", "frames/frame_0000.png"),
                 item("reel.mp4 plays smoothly with synced mastered score audio", "reel.mp4"),
+            ],
+        ),
+        "farm-lan-render" => (
+            vec![
+                p("frames/frame_0001.png"),
+                p("frames/frame_0003.png"),
+                p("frames/frame_0006.png"),
+                p("scene.blood"),
+                p("farm_status.log"),
+            ],
+            vec![
+                item("Frame 1 shows a cleanly lit, framed subject on a grounded scene", "frames/frame_0001.png"),
+                item("Frame 3 shows intermediate motion matching the 6-frame animation", "frames/frame_0003.png"),
+                item("Frame 6 shows clear, consistent motion with no blank or mismatched tiles", "frames/frame_0006.png"),
             ],
         ),
         _ => (Vec::new(), Vec::new()),
