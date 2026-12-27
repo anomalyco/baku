@@ -124,11 +124,21 @@ fn library_base(file: &Blend<'_>, lib_old: u64, blend: &Path) -> Result<PathBuf,
 
 fn id_base(file: &Blend<'_>, rec: Record<'_>, blend: &Path) -> Result<PathBuf, String> {
     let lib = rec.ptr("id.lib");
-    if lib == 0 {
-        Ok(blend.to_owned())
-    } else {
-        library_base(file, lib, blend)
+    if lib != 0 {
+        return library_base(file, lib, blend);
     }
+    // A local override of a linked datablock (such as an Image created by
+    // `s.link_asset(..., true)`) keeps the master's `//`-relative filepath
+    // until edited locally; resolve it against its reference's owning library.
+    if let Some(over) = rec.follow("id.override_library")
+        && let Some(reference) = over.follow("reference")
+    {
+        let ref_lib = reference.ptr("id.lib");
+        if ref_lib != 0 && record_path(rec) == record_path(reference) {
+            return library_base(file, ref_lib, blend);
+        }
+    }
+    Ok(blend.to_owned())
 }
 
 fn record_root_aliases(raw: &str, blend: &Path, out: &mut BTreeSet<PathBuf>) {
@@ -199,7 +209,7 @@ fn scan(
         let raw = record_path(img);
         let base = id_base(file, img, blend)?;
         let resolved = resolve(&raw, &base);
-        if img.ptr("id.lib") != 0 || skipped(name) {
+        if img.ptr("id.lib") != 0 || base != blend || skipped(name) {
             record_root_aliases(&raw, blend, &mut root_aliases);
         }
         if skipped(name) {
@@ -517,5 +527,47 @@ mod tests {
         let found = scan(&patched, &root_blend, None).unwrap();
         let paths: Vec<&Path> = found.files.iter().map(|(_, p)| p.as_path()).collect();
         assert_eq!(paths, vec![normalize(tex_path).as_path()]);
+    }
+
+    #[test]
+    fn overridden_linked_image_resolves_against_owning_library() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib_dir = dir.path().join("assets");
+        let lib_blend = lib_dir.join("prop.blend");
+        let tex_path = lib_dir.join("tex").join("paint.png");
+        std::fs::create_dir_all(tex_path.parent().unwrap()).unwrap();
+        std::fs::write(&tex_path, b"png").unwrap();
+
+        let mut master = NativeEngine::new().unwrap();
+        let img = master.create(ba_core::dom::Kind::Image, "Paint").unwrap();
+        master.set_image_filepath(img, "//tex/paint.png").unwrap();
+        master.file_save_exact(&lib_blend).unwrap();
+
+        let master_bytes = std::fs::read(&lib_blend).unwrap();
+        let parsed = Blend::parse(&master_bytes).unwrap();
+        let img_old = parsed
+            .ids("IM")
+            .find(|v| v.id_name() == "Paint")
+            .unwrap()
+            .old();
+
+        // Unsaved shot session linking the image with Mode::Override.
+        let mut shot = NativeEngine::new().unwrap();
+        let lib_str = lib_blend.to_str().unwrap();
+        shot.load_ids_with_source_path(
+            &parsed,
+            lib_str,
+            lib_str,
+            &[img_old],
+            ba_blend::linker::Mode::Override,
+        )
+        .unwrap();
+
+        let mut inputs = Inputs::default();
+        inputs.imported(&shot).unwrap();
+        inputs.verify_libraries().unwrap();
+        inputs.verify_render().unwrap();
+        let tracked: Vec<&Path> = inputs.paths().collect();
+        assert_eq!(tracked, vec![normalize(tex_path).as_path()]);
     }
 }
