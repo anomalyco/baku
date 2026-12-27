@@ -1,0 +1,13 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// `ba.csg`: pure-Blood watertight manifold 3D boolean CSG on triangle meshes:
+/// exact orientation predicates, shared corefinement, constrained 2D retriangulation,
+/// and winding-number classification for union, difference and intersection.
+/// Pure Blood: no capabilities, no FFI, and zero `unsafe`.
+Package {
+    name: "ba.csg"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

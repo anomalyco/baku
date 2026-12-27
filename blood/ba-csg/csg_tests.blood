@@ -1,0 +1,1346 @@
+/// Hermetic tests for `blood/ba-csg`: exact predicates, vectors and transforms, validated meshes,
+/// primitives, triangulation, vertex welding, corefinement, winding numbers, and booleans.
+namespace ba.csg.tests
+
+priv fn naive_orient2d(a: ba.csg.Vec2, b: ba.csg.Vec2, c: ba.csg.Vec2) -> f64 {
+    (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+}
+
+priv fn naive_orient3d(a: ba.csg.Vec3, b: ba.csg.Vec3, c: ba.csg.Vec3, d: ba.csg.Vec3) -> f64 {
+    let ab = b.sub(a)
+    let ac = c.sub(a)
+    let ad = d.sub(a)
+    ab.cross(ac).dot(ad)
+}
+
+priv fn assert_near(actual: f64, expected: f64, tol: f64) {
+    assert (actual - expected).abs() <= tol
+}
+
+priv fn vec2_near(a: ba.csg.Vec2, b: ba.csg.Vec2, tol: f64) -> bool {
+    (a.x - b.x).abs() <= tol && (a.y - b.y).abs() <= tol
+}
+
+priv fn vec3_near(a: ba.csg.Vec3, b: ba.csg.Vec3, tol: f64) -> bool {
+    (a.x - b.x).abs() <= tol && (a.y - b.y).abs() <= tol && (a.z - b.z).abs() <= tol
+}
+
+priv fn assert_vec3_near(a: ba.csg.Vec3, b: ba.csg.Vec3, tol: f64) {
+    assert vec3_near(a, b, tol)
+}
+
+priv fn assert_closed_manifold(m: ba.csg.Mesh, euler: i64) {
+    assert m.is_closed()
+    assert m.is_manifold()
+    assert m.euler_characteristic() == euler
+}
+
+priv fn expect_from_triangles_error(
+    move positions: Vec<ba.csg.Vec3>,
+    move triangles: Vec<[u32; 3]>,
+) -> ba.csg.Error {
+    let .Err(e) = try ba.csg.Mesh.from_triangles(move positions, move triangles) else {
+        return ba.csg.Error.CorefinementFailed
+    }
+    e
+}
+
+priv fn expect_validate_error(m: ba.csg.Mesh) -> ba.csg.Error {
+    let .Err(e) = try m.validate() else { return ba.csg.Error.CorefinementFailed }
+    e
+}
+
+priv fn open_cube() -> ba.csg.Mesh fails { ba.csg.Error } {
+    let cube = ba.csg.cube(2.0)?
+    let triangles: Vec<[u32; 3]> = []
+    for i in 0..cube.triangles.len() - 1 { triangles.push(cube.triangles[i]) }
+    ba.csg.Mesh { positions: cube.positions.clone(), triangles }
+}
+
+priv fn pinched_mesh() -> ba.csg.Mesh {
+    let positions: Vec<ba.csg.Vec3> = [
+        ba.csg.Vec3.new(0.0, 0.0, 0.0),
+        ba.csg.Vec3.new(1.0, 0.0, 0.0),
+        ba.csg.Vec3.new(0.0, 1.0, 0.0),
+        ba.csg.Vec3.new(0.0, 0.0, 1.0),
+        ba.csg.Vec3.new(-1.0, 0.0, 0.0),
+        ba.csg.Vec3.new(0.0, -1.0, 0.0),
+        ba.csg.Vec3.new(0.0, 0.0, -1.0),
+    ]
+    let triangles: Vec<[u32; 3]> = [
+        [1, 2, 3],
+        [0, 2, 1],
+        [0, 1, 3],
+        [0, 3, 2],
+        [4, 6, 5],
+        [0, 4, 5],
+        [0, 6, 4],
+        [0, 5, 6],
+    ]
+    ba.csg.Mesh { positions, triangles }
+}
+
+priv fn nan_cube() -> ba.csg.Mesh {
+    let c = ba.csg.Mesh {
+        positions: [
+            ba.csg.Vec3.new(std.f64.NAN, 0.0, 0.0),
+            ba.csg.Vec3.new(1.0, 0.0, 0.0),
+            ba.csg.Vec3.new(0.0, 1.0, 0.0),
+        ]
+        triangles: [[0, 1, 2]]
+    }
+    c
+}
+
+priv fn expect_triangulate_error(points: Vec<ba.csg.Vec2>) -> ba.csg.Error {
+    let .Err(e) = try ba.csg.triangulate_polygon(points) else { return ba.csg.Error.CorefinementFailed }
+    e
+}
+
+priv fn expect_convex_error(points: Vec<ba.csg.Vec2>, constraints: Vec<(u32, u32)>) -> ba.csg.Error {
+    let .Err(e) = try ba.csg.triangulate_convex(points, constraints) else {
+        return ba.csg.Error.CorefinementFailed
+    }
+    e
+}
+
+priv fn split_points_contain(points: Vec<u32>, id: u32) -> bool {
+    for p in points {
+        if p == id { return true }
+    }
+    false
+}
+
+priv fn splits_have_coplanar(splits: Vec<ba.csg.SplitTriangle>, kind: ba.csg.CoplanarKind) -> bool {
+    for split in splits {
+        if split.coplanar == kind { return true }
+    }
+    false
+}
+
+priv fn splits_have_split_points(splits: Vec<ba.csg.SplitTriangle>) -> bool {
+    for split in splits {
+        if split.points.len() > 3 { return true }
+    }
+    false
+}
+
+priv fn assert_splits_well_formed(
+    pool: ba.csg.VertexPool,
+    splits: Vec<ba.csg.SplitTriangle>,
+) fails { ba.csg.Error } {
+    for split in splits {
+        assert split.points.len() >= 3
+        for i in 0..split.points.len() {
+            let id = split.points[i]
+            let p = pool.point(id)?
+            assert p.is_finite()
+            for j in 0..i { assert split.points[j] != id }
+        }
+        for edge in split.constraints {
+            assert edge.0 != edge.1
+            assert split_points_contain(split.points, edge.0)
+            assert split_points_contain(split.points, edge.1)
+        }
+        for i in 0..split.constraints.len() {
+            let a = split.constraints[i]
+            for j in 0..i {
+                let b = split.constraints[j]
+                let same = (a.0 == b.0 && a.1 == b.1) || (a.0 == b.1 && a.1 == b.0)
+                assert !same
+            }
+        }
+    }
+}
+
+priv fn shared_split_id_count(
+    a_splits: Vec<ba.csg.SplitTriangle>,
+    b_splits: Vec<ba.csg.SplitTriangle>,
+) -> u64 {
+    let ids = Set.new<u32>()
+    for split in a_splits {
+        for id in split.points { let _ = ids.insert(move id) }
+    }
+    let shared = 0u64
+    let seen = Set.new<u32>()
+    for split in b_splits {
+        for id in split.points {
+            if ids.contains(id) && !seen.contains(id) {
+                let _ = seen.insert(move id)
+                shared += 1
+            }
+        }
+    }
+    shared
+}
+
+priv fn has_triangle_edge(tris: Vec<[u32; 3]>, a: u32, b: u32) -> bool {
+    for tri in tris {
+        for e in 0..3 {
+            let u = tri[e]
+            let v = tri[(e + 1) % 3]
+            if (u == a && v == b) || (u == b && v == a) { return true }
+        }
+    }
+    false
+}
+
+test "orient2d keeps the exact sign when naive f64 cancels to zero" {
+    let n = 9007199254740992.0
+    let a = ba.csg.Vec2.new(0.0, 0.0)
+    let b = ba.csg.Vec2.new(n, n + 2.0)
+    let c = ba.csg.Vec2.new(n + 2.0, n + 4.0)
+    assert naive_orient2d(a, b, c) == 0.0
+    assert ba.csg.orient2d(a, b, c) == -1
+    assert ba.csg.orient2d(a, c, b) == 1
+    assert ba.csg.orient2d(ba.csg.Vec2.new(0.0, 0.0), ba.csg.Vec2.new(1.0, 0.0), ba.csg.Vec2.new(0.0, 1.0)) == 1
+    assert ba.csg.orient2d(ba.csg.Vec2.new(0.0, 0.0), ba.csg.Vec2.new(1.0, 0.0), ba.csg.Vec2.new(2.0, 0.0)) == 0
+    assert ba.csg.orient2d(ba.csg.Vec2.new(std.f64.NAN, 0.0), ba.csg.Vec2.new(1.0, 0.0), ba.csg.Vec2.new(0.0, 1.0)) == 0
+    assert ba.csg.orient2d(ba.csg.Vec2.new(0.0, 0.0), ba.csg.Vec2.new(std.f64.INFINITY, 0.0), ba.csg.Vec2.new(0.0, 1.0)) == 0
+}
+
+test "orient3d keeps the exact near-coplanar sign and rejects non-finite input" {
+    let n = 9007199254740992.0
+    let a = ba.csg.Vec3.new(0.0, 0.0, 0.0)
+    let b = ba.csg.Vec3.new(n, n + 2.0, 0.0)
+    let c = ba.csg.Vec3.new(n + 2.0, n + 4.0, 0.0)
+    assert naive_orient3d(a, b, c, ba.csg.Vec3.new(0.0, 0.0, 1.0)) == 0.0
+    assert ba.csg.orient3d(a, b, c, ba.csg.Vec3.new(0.0, 0.0, 1.0)) == -1
+    assert ba.csg.orient3d(a, b, c, ba.csg.Vec3.new(0.0, 0.0, -1.0)) == 1
+    let o = ba.csg.Vec3.new(0.0, 0.0, 0.0)
+    assert ba.csg.orient3d(o, ba.csg.Vec3.X, ba.csg.Vec3.Y, ba.csg.Vec3.Z) == 1
+    assert ba.csg.orient3d(o, ba.csg.Vec3.X, ba.csg.Vec3.Y, ba.csg.Vec3.NEG_Z) == -1
+    assert ba.csg.orient3d(o, ba.csg.Vec3.X, ba.csg.Vec3.Y, ba.csg.Vec3.new(0.25, 0.25, 0.0)) == 0
+    assert ba.csg.orient3d(ba.csg.Vec3.new(std.f64.NAN, 0.0, 0.0), ba.csg.Vec3.X, ba.csg.Vec3.Y, ba.csg.Vec3.Z) == 0
+    assert ba.csg.orient3d(o, ba.csg.Vec3.X, ba.csg.Vec3.Y, ba.csg.Vec3.new(0.0, std.f64.INFINITY, 0.0)) == 0
+}
+
+test "Vec2 and Vec3 arithmetic, normalization, components and finiteness behave as specified" {
+    let a2 = ba.csg.Vec2.new(3.0, 4.0)
+    let b2 = ba.csg.Vec2.new(-1.0, 2.0)
+    assert vec2_near(ba.csg.Vec2.add(a2, b2), ba.csg.Vec2.new(2.0, 6.0), 1e-12)
+    assert vec2_near(ba.csg.Vec2.sub(a2, b2), ba.csg.Vec2.new(4.0, 2.0), 1e-12)
+    assert vec2_near(ba.csg.Vec2.scale(a2, 2.0), ba.csg.Vec2.new(6.0, 8.0), 1e-12)
+    assert vec2_near(ba.csg.Vec2.neg(a2), ba.csg.Vec2.new(-3.0, -4.0), 1e-12)
+    assert_near(ba.csg.Vec2.dot(a2, b2), 5.0, 1e-12)
+    assert_near(ba.csg.Vec2.cross(a2, b2), 10.0, 1e-12)
+    assert_near(ba.csg.Vec2.length_sq(a2), 25.0, 1e-12)
+    assert_near(ba.csg.Vec2.length(a2), 5.0, 1e-12)
+    assert_near(ba.csg.Vec2.distance(a2, b2), std.f64.sqrt(20.0), 1e-12)
+    assert ba.csg.Vec2.is_finite(a2)
+    assert !ba.csg.Vec2.is_finite(ba.csg.Vec2.new(std.f64.NAN, 0.0))
+
+    let a = ba.csg.Vec3.new(1.0, 2.0, 3.0)
+    let b = ba.csg.Vec3.new(4.0, -5.0, 6.0)
+    assert_vec3_near(ba.csg.Vec3.add(a, b), ba.csg.Vec3.new(5.0, -3.0, 9.0), 1e-12)
+    assert_vec3_near(ba.csg.Vec3.sub(a, b), ba.csg.Vec3.new(-3.0, 7.0, -3.0), 1e-12)
+    assert_vec3_near(ba.csg.Vec3.scale(a, 2.0), ba.csg.Vec3.new(2.0, 4.0, 6.0), 1e-12)
+    assert_vec3_near(ba.csg.Vec3.neg(a), ba.csg.Vec3.new(-1.0, -2.0, -3.0), 1e-12)
+    assert_near(ba.csg.Vec3.dot(a, b), 12.0, 1e-12)
+    assert_vec3_near(ba.csg.Vec3.cross(ba.csg.Vec3.X, ba.csg.Vec3.Y), ba.csg.Vec3.Z, 1e-12)
+    assert_near(ba.csg.Vec3.length_sq(a), 14.0, 1e-12)
+    assert_near(ba.csg.Vec3.length(a), std.f64.sqrt(14.0), 1e-12)
+    assert_near(ba.csg.Vec3.distance_sq(a, b), 67.0, 1e-12)
+    assert_near(ba.csg.Vec3.distance(a, b), std.f64.sqrt(67.0), 1e-12)
+    assert ba.csg.Vec3.is_finite(a)
+    assert !ba.csg.Vec3.is_finite(ba.csg.Vec3.new(0.0, std.f64.INFINITY, 0.0))
+    assert_vec3_near(ba.csg.Vec3.abs(ba.csg.Vec3.new(-1.0, 2.0, -3.0)), ba.csg.Vec3.new(1.0, 2.0, 3.0), 1e-12)
+    assert_vec3_near(ba.csg.Vec3.min(a, b), ba.csg.Vec3.new(1.0, -5.0, 3.0), 1e-12)
+    assert_vec3_near(ba.csg.Vec3.max(a, b), ba.csg.Vec3.new(4.0, 2.0, 6.0), 1e-12)
+    assert_near(ba.csg.Vec3.component(a, 0), 1.0, 0.0)
+    assert_near(ba.csg.Vec3.component(a, 1), 2.0, 0.0)
+    assert_near(ba.csg.Vec3.component(a, 2), 3.0, 0.0)
+    assert_near(ba.csg.Vec3.component(a, 9), 0.0, 0.0)
+    assert_vec3_near(ba.csg.Vec3.with_component(a, 1, 7.0), ba.csg.Vec3.new(1.0, 7.0, 3.0), 1e-12)
+    assert_vec3_near(ba.csg.Vec3.with_component(a, 7, 9.0), a, 1e-12)
+    assert_vec3_near(ba.csg.Vec3.lerp(a, b, 0.25), ba.csg.Vec3.new(1.75, 0.25, 3.75), 1e-12)
+    let dir = ba.csg.Vec3.new(0.0, 3.0, 4.0)
+    let .Some(unit) = ba.csg.Vec3.try_normalize(dir) else {
+        assert false
+        return
+    }
+    assert_vec3_near(unit, ba.csg.Vec3.new(0.0, 0.6, 0.8), 1e-12)
+    assert ba.csg.Vec3.try_normalize(ba.csg.Vec3.ZERO) is .None
+    assert ba.csg.Vec3.try_normalize(ba.csg.Vec3.new(std.f64.NAN, 0.0, 0.0)) is .None
+    assert_vec3_near(ba.csg.Vec3.normalize_or_zero(ba.csg.Vec3.ZERO), ba.csg.Vec3.ZERO, 0.0)
+}
+
+test "Mat3 multiplies row-major vectors, computes determinants and right-handed rotations" {
+    let id = ba.csg.Mat3.identity()
+    assert_vec3_near(id.mul_vec(ba.csg.Vec3.new(2.0, -3.0, 4.0)), ba.csg.Vec3.new(2.0, -3.0, 4.0), 1e-12)
+    let m = ba.csg.Mat3.new([1.0, 2.0, 3.0], [0.0, 4.0, 5.0], [1.0, 0.0, 6.0])
+    assert_vec3_near(m.mul_vec(ba.csg.Vec3.new(1.0, 2.0, 3.0)), ba.csg.Vec3.new(14.0, 23.0, 19.0), 1e-12)
+    assert_near(ba.csg.Mat3.det(m), 22.0, 1e-12)
+    assert_near(ba.csg.Mat3.det(id), 1.0, 1e-12)
+    let half_turn = std.f64.PI * 0.5
+    let .Some(rot_z) = ba.csg.Mat3.rotation_axis_angle(ba.csg.Vec3.Z, half_turn) else {
+        assert false
+        return
+    }
+    assert_vec3_near(rot_z.mul_vec(ba.csg.Vec3.X), ba.csg.Vec3.Y, 1e-12)
+    assert_vec3_near(rot_z.mul_vec(ba.csg.Vec3.Y), ba.csg.Vec3.NEG_X, 1e-12)
+    let .Some(rot_x) = ba.csg.Mat3.rotation_axis_angle(ba.csg.Vec3.X, half_turn) else {
+        assert false
+        return
+    }
+    assert_vec3_near(rot_x.mul_vec(ba.csg.Vec3.Y), ba.csg.Vec3.Z, 1e-12)
+    assert ba.csg.Mat3.rotation_axis_angle(ba.csg.Vec3.ZERO, half_turn) is .None
+    assert ba.csg.Mat3.rotation_axis_angle(ba.csg.Vec3.new(std.f64.NAN, 0.0, 0.0), half_turn) is .None
+    assert ba.csg.Mat3.rotation_axis_angle(ba.csg.Vec3.Z, std.f64.INFINITY) is .None
+}
+
+test "Bounds expands, includes, grows, intersects and reports centers and extents" {
+    let empty = ba.csg.Bounds.empty()
+    assert empty.is_empty()
+    assert !empty.is_finite()
+    assert !empty.contains(ba.csg.Vec3.ZERO)
+    assert !empty.intersects(empty)
+    assert_vec3_near(empty.center(), ba.csg.Vec3.ZERO, 0.0)
+    assert_vec3_near(empty.extents(), ba.csg.Vec3.ZERO, 0.0)
+
+    let p = ba.csg.Vec3.new(2.0, -3.0, 5.0)
+    let point_box = ba.csg.Bounds.from_point(p)
+    assert !point_box.is_empty()
+    assert point_box.is_finite()
+    assert point_box.contains(p)
+    assert_vec3_near(point_box.center(), p, 1e-12)
+    assert_vec3_near(point_box.extents(), ba.csg.Vec3.ZERO, 1e-12)
+
+    let tri_box = ba.csg.Bounds.from_triangle(
+        ba.csg.Vec3.new(-1.0, 0.0, 2.0),
+        ba.csg.Vec3.new(3.0, -4.0, 0.0),
+        ba.csg.Vec3.new(1.0, 2.0, 6.0),
+    )
+    assert_vec3_near(tri_box.min, ba.csg.Vec3.new(-1.0, -4.0, 0.0), 0.0)
+    assert_vec3_near(tri_box.max, ba.csg.Vec3.new(3.0, 2.0, 6.0), 0.0)
+    assert_vec3_near(tri_box.center(), ba.csg.Vec3.new(1.0, -1.0, 3.0), 1e-12)
+    assert_vec3_near(tri_box.extents(), ba.csg.Vec3.new(4.0, 6.0, 6.0), 1e-12)
+
+    let other = ba.csg.Bounds.new(ba.csg.Vec3.new(3.0, 0.0, 6.0), ba.csg.Vec3.new(5.0, 1.0, 8.0))
+    let joined = tri_box.include(other)
+    assert_vec3_near(joined.min, ba.csg.Vec3.new(-1.0, -4.0, 0.0), 0.0)
+    assert_vec3_near(joined.max, ba.csg.Vec3.new(5.0, 2.0, 8.0), 0.0)
+    assert tri_box.intersects(other)
+    assert !ba.csg.Bounds.include(tri_box, empty).is_empty()
+    let grown = tri_box.grow(0.5)
+    assert_vec3_near(grown.min, ba.csg.Vec3.new(-1.5, -4.5, -0.5), 1e-12)
+    assert_vec3_near(grown.max, ba.csg.Vec3.new(3.5, 2.5, 6.5), 1e-12)
+    assert tri_box.grow(-1.0).min.x == tri_box.min.x
+    let ignored = tri_box.expand(ba.csg.Vec3.new(std.f64.NAN, 100.0, 0.0))
+    assert_vec3_near(ignored.max, tri_box.max, 0.0)
+}
+
+test "Mesh.from_triangles rejects non-finite, invalid-index, degenerate and duplicate triangles" {
+    let p0 = ba.csg.Vec3.new(0.0, 0.0, 0.0)
+    let p1 = ba.csg.Vec3.new(1.0, 0.0, 0.0)
+    let p2 = ba.csg.Vec3.new(0.0, 1.0, 0.0)
+    let nan = ba.csg.Vec3.new(std.f64.NAN, 0.0, 0.0)
+    let mid = ba.csg.Vec3.new(2.0, 0.0, 0.0)
+    assert expect_from_triangles_error([p0, nan, p2], [[0, 1, 2]]) == ba.csg.Error.NonFinite
+    assert expect_from_triangles_error([p0, p1, p2], [[0, 1, 9]]) ==
+        ba.csg.Error.InvalidIndex { at: 0, index: 9 }
+    assert expect_from_triangles_error([p0, p1, p2], [[0, 0, 1]]) ==
+        ba.csg.Error.DegenerateTriangle { at: 0 }
+    assert expect_from_triangles_error([p0, p1, mid], [[0, 1, 2]]) ==
+        ba.csg.Error.DegenerateTriangle { at: 0 }
+    assert expect_from_triangles_error([p0, p1, p2], [[0, 1, 2], [0, 2, 1]]) ==
+        ba.csg.Error.DuplicateTriangle { at: 1 }
+}
+
+test "Mesh.validate accepts the empty mesh and rejects open and pinched meshes" {
+    let empty = ba.csg.Mesh.new()
+    empty.validate()?
+    assert empty.positions.len() == 0
+    assert empty.triangles.len() == 0
+    assert empty.bounds() is .None
+    assert empty.signed_volume() == 0.0
+    assert empty.surface_area() == 0.0
+    assert empty.euler_characteristic() == 0
+
+    let open = open_cube()?
+    assert !open.is_closed()
+    assert !open.is_manifold()
+    assert expect_validate_error(open) == ba.csg.Error.OpenMesh
+
+    let pinch = pinched_mesh()
+    assert pinch.is_closed()
+    assert !pinch.is_manifold()
+    assert expect_validate_error(pinch) == ba.csg.Error.NotManifold
+}
+
+test "Mesh invariants report Euler characteristic, volume, area and bounds" {
+    let tetra = ba.csg.tetrahedron(2.0)?
+    tetra.validate()?
+    assert_closed_manifold(tetra, 2)
+    assert tetra.positions.len() == 4
+    assert tetra.triangles.len() == 4
+    let expected_volume = 8.0 / (6.0 * std.f64.sqrt(2.0))
+    let expected_area = 4.0 * std.f64.sqrt(3.0)
+    assert_near(tetra.signed_volume(), expected_volume, 1e-12)
+    assert_near(tetra.surface_area(), expected_area, 1e-12)
+    let .Some(box) = tetra.bounds() else {
+        assert false
+        return
+    }
+    assert_near(ba.csg.Bounds.center(box).x, 0.0, 1e-12)
+    assert_near(ba.csg.Bounds.center(box).y, 0.0, 1e-12)
+    assert_near(ba.csg.Bounds.center(box).z, 0.0, 1e-12)
+}
+
+test "Mesh transforms preserve winding under reflection and reject singular or non-finite input" {
+    let cube = ba.csg.cube(2.0)?
+    let moved = cube.translate(ba.csg.Vec3.new(1.0, 2.0, 3.0))?
+    moved.validate()?
+    assert_closed_manifold(moved, 2)
+    assert_vec3_near(ba.csg.Bounds.center(moved.bounds() ?? ba.csg.Bounds.empty()), ba.csg.Vec3.new(1.0, 2.0, 3.0), 1e-12)
+    let mirrored = cube.scale(ba.csg.Vec3.new(-1.0, 1.0, 1.0))?
+    mirrored.validate()?
+    assert_closed_manifold(mirrored, 2)
+    assert_near(mirrored.signed_volume(), 8.0, 1e-12)
+
+    let .Some(rot) = ba.csg.Mat3.rotation_axis_angle(ba.csg.Vec3.Y, std.f64.PI * 0.5) else {
+        assert false
+        return
+    }
+    let turned = cube.transform(rot, ba.csg.Vec3.ZERO)?
+    turned.validate()?
+    assert_closed_manifold(turned, 2)
+    assert_near(turned.signed_volume(), 8.0, 1e-12)
+
+    let .Err(e1) = try cube.scale(ba.csg.Vec3.new(1.0, 0.0, 1.0)) else {
+        assert false
+        return
+    }
+    assert e1 == ba.csg.Error.InvalidTransform
+    let .Err(e2) = try cube.scale(ba.csg.Vec3.new(std.f64.NAN, 1.0, 1.0)) else {
+        assert false
+        return
+    }
+    assert e2 == ba.csg.Error.NonFinite
+    let .Err(e3) = try cube.rotate_axis_angle(ba.csg.Vec3.ZERO, 0.5) else {
+        assert false
+        return
+    }
+    assert e3 == ba.csg.Error.InvalidTransform
+    let .Err(e4) = try cube.rotate_axis_angle(ba.csg.Vec3.Y, std.f64.INFINITY) else {
+        assert false
+        return
+    }
+    assert e4 == ba.csg.Error.NonFinite
+    let singular = ba.csg.Mat3.new([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0])
+    let .Err(e5) = try cube.transform(singular, ba.csg.Vec3.ZERO) else {
+        assert false
+        return
+    }
+    assert e5 == ba.csg.Error.InvalidTransform
+    let .Err(e6) = try cube.translate(ba.csg.Vec3.new(std.f64.NAN, 0.0, 0.0)) else {
+        assert false
+        return
+    }
+    assert e6 == ba.csg.Error.NonFinite
+}
+
+test "box and cube primitives are closed, manifold, and match analytic volume and area" {
+    let cube = ba.csg.cube(2.0)?
+    cube.validate()?
+    assert_closed_manifold(cube, 2)
+    assert cube.positions.len() == 8
+    assert cube.triangles.len() == 12
+    assert_near(cube.signed_volume(), 8.0, 1e-12)
+    assert_near(cube.surface_area(), 24.0, 1e-12)
+    let .Some(cube_box) = cube.bounds() else {
+        assert false
+        return
+    }
+    assert_vec3_near(ba.csg.Bounds.center(cube_box), ba.csg.Vec3.ZERO, 1e-12)
+    assert_vec3_near(ba.csg.Bounds.extents(cube_box), ba.csg.Vec3.splat(2.0), 1e-12)
+
+    let box = ba.csg.box_mesh(ba.csg.Vec3.new(2.0, 4.0, 6.0))?
+    box.validate()?
+    assert_closed_manifold(box, 2)
+    assert box.positions.len() == 8
+    assert box.triangles.len() == 12
+    assert_near(box.signed_volume(), 48.0, 1e-12)
+    assert_near(box.surface_area(), 88.0, 1e-12)
+    let .Some(real_box) = box.bounds() else {
+        assert false
+        return
+    }
+    assert_vec3_near(ba.csg.Bounds.extents(real_box), ba.csg.Vec3.new(2.0, 4.0, 6.0), 1e-12)
+
+    let .Err(e1) = try ba.csg.box_mesh(ba.csg.Vec3.new(0.0, 1.0, 1.0)) else {
+        assert false
+        return
+    }
+    assert e1 == ba.csg.Error.InvalidPrimitive
+    let .Err(e2) = try ba.csg.cube(-1.0) else {
+        assert false
+        return
+    }
+    assert e2 == ba.csg.Error.InvalidPrimitive
+    let .Err(e3) = try ba.csg.cube(std.f64.NAN) else {
+        assert false
+        return
+    }
+    assert e3 == ba.csg.Error.NonFinite
+}
+
+test "sphere primitive has analytic topology and converges to analytic volume and area" {
+    let sphere = ba.csg.sphere(1.0, 24, 48)?
+    sphere.validate()?
+    assert_closed_manifold(sphere, 2)
+    assert sphere.positions.len() == 2 + 23 * 48
+    assert sphere.triangles.len() == 2 * 48 * 23
+    assert_near(sphere.signed_volume(), 4.0 * std.f64.PI / 3.0, 0.05)
+    assert_near(sphere.surface_area(), 4.0 * std.f64.PI, 0.1)
+    let .Some(box) = sphere.bounds() else {
+        assert false
+        return
+    }
+    assert_near(box.max.y, 1.0, 1e-12)
+    assert_near(box.min.y, -1.0, 1e-12)
+    assert_near(ba.csg.Bounds.center(box).x, 0.0, 1e-12)
+    assert_near(ba.csg.Bounds.center(box).z, 0.0, 1e-12)
+    let has_north = false
+    let has_south = false
+    for p in sphere.positions {
+        assert_near(p.length_sq(), 1.0, 1e-12)
+        if vec3_near(p, ba.csg.Vec3.Y, 1e-12) { has_north = true }
+        if vec3_near(p, ba.csg.Vec3.NEG_Y, 1e-12) { has_south = true }
+    }
+    assert has_north
+    assert has_south
+
+    let bipyramid = ba.csg.sphere(2.0, 2, 3)?
+    bipyramid.validate()?
+    assert_closed_manifold(bipyramid, 2)
+    assert bipyramid.positions.len() == 5
+    assert bipyramid.triangles.len() == 6
+
+    let .Err(e1) = try ba.csg.sphere(0.0, 4, 8) else {
+        assert false
+        return
+    }
+    assert e1 == ba.csg.Error.InvalidPrimitive
+    let .Err(e2) = try ba.csg.sphere(1.0, 1, 8) else {
+        assert false
+        return
+    }
+    assert e2 == ba.csg.Error.InvalidPrimitive
+    let .Err(e3) = try ba.csg.sphere(1.0, 4, 2) else {
+        assert false
+        return
+    }
+    assert e3 == ba.csg.Error.InvalidPrimitive
+    let .Err(e4) = try ba.csg.sphere(std.f64.NAN, 4, 8) else {
+        assert false
+        return
+    }
+    assert e4 == ba.csg.Error.NonFinite
+}
+
+test "cylinder and cone primitives match polygon-exact and analytic volumes" {
+    let segments = 64u32
+    let cylinder = ba.csg.cylinder(1.0, 2.0, segments)?
+    cylinder.validate()?
+    assert_closed_manifold(cylinder, 2)
+    assert cylinder.positions.len() == 2 * 64 + 2
+    assert cylinder.triangles.len() == 4 * 64
+    let polygon_area = 32.0 * std.f64.sin(2.0 * std.f64.PI / 64.0)
+    assert_near(cylinder.signed_volume(), polygon_area * 2.0, 1e-12)
+    assert_near(cylinder.signed_volume(), std.f64.PI * 2.0, 0.02)
+    let .Some(cyl_box) = cylinder.bounds() else {
+        assert false
+        return
+    }
+    assert_near(cyl_box.max.y, 1.0, 1e-12)
+    assert_near(cyl_box.min.y, -1.0, 1e-12)
+
+    let cone = ba.csg.cone(1.0, 2.0, segments)?
+    cone.validate()?
+    assert_closed_manifold(cone, 2)
+    assert cone.positions.len() == 64 + 2
+    assert cone.triangles.len() == 2 * 64
+    assert_near(cone.signed_volume(), polygon_area * 2.0 / 3.0, 1e-12)
+    assert_near(cone.signed_volume(), std.f64.PI * 2.0 / 3.0, 0.02)
+    let .Some(cone_box) = cone.bounds() else {
+        assert false
+        return
+    }
+    assert_near(cone_box.max.y, 1.0, 1e-12)
+    assert_near(cone_box.min.y, -1.0, 1e-12)
+
+    let .Err(e1) = try ba.csg.cylinder(0.0, 2.0, 8) else {
+        assert false
+        return
+    }
+    assert e1 == ba.csg.Error.InvalidPrimitive
+    let .Err(e2) = try ba.csg.cylinder(1.0, -1.0, 8) else {
+        assert false
+        return
+    }
+    assert e2 == ba.csg.Error.InvalidPrimitive
+    let .Err(e3) = try ba.csg.cylinder(1.0, 2.0, 2) else {
+        assert false
+        return
+    }
+    assert e3 == ba.csg.Error.InvalidPrimitive
+    let .Err(e4) = try ba.csg.cone(std.f64.INFINITY, 2.0, 8) else {
+        assert false
+        return
+    }
+    assert e4 == ba.csg.Error.NonFinite
+    let .Err(e5) = try ba.csg.cone(1.0, 0.0, 8) else {
+        assert false
+        return
+    }
+    assert e5 == ba.csg.Error.InvalidPrimitive
+}
+
+test "tetrahedron primitive has regular edge lengths and analytic volume" {
+    let t = ba.csg.tetrahedron(2.0)?
+    t.validate()?
+    assert_closed_manifold(t, 2)
+    assert t.positions.len() == 4
+    assert t.triangles.len() == 4
+    assert_near(t.signed_volume(), 8.0 / (6.0 * std.f64.sqrt(2.0)), 1e-12)
+    assert_near(t.surface_area(), 4.0 * std.f64.sqrt(3.0), 1e-12)
+    for tri in t.triangles {
+        let a = t.positions[tri[0].to_u64()]
+        let b = t.positions[tri[1].to_u64()]
+        let c = t.positions[tri[2].to_u64()]
+        assert_near(a.distance(b), 2.0, 1e-12)
+        assert_near(b.distance(c), 2.0, 1e-12)
+        assert_near(c.distance(a), 2.0, 1e-12)
+    }
+    let .Err(e1) = try ba.csg.tetrahedron(0.0) else {
+        assert false
+        return
+    }
+    assert e1 == ba.csg.Error.InvalidPrimitive
+    let .Err(e2) = try ba.csg.tetrahedron(std.f64.NAN) else {
+        assert false
+        return
+    }
+    assert e2 == ba.csg.Error.NonFinite
+}
+
+test "extrude builds closed concave prisms from either winding in XY" {
+    let polygon: Vec<ba.csg.Vec2> = [
+        ba.csg.Vec2.new(0.0, 0.0),
+        ba.csg.Vec2.new(2.0, 0.0),
+        ba.csg.Vec2.new(2.0, 1.0),
+        ba.csg.Vec2.new(1.0, 1.0),
+        ba.csg.Vec2.new(1.0, 2.0),
+        ba.csg.Vec2.new(0.0, 2.0),
+    ]
+    let prism = ba.csg.extrude(polygon, 2.0)?
+    prism.validate()?
+    assert_closed_manifold(prism, 2)
+    assert prism.positions.len() == 12
+    assert prism.triangles.len() == 20
+    assert_near(prism.signed_volume(), 6.0, 1e-12)
+    assert_near(prism.surface_area(), 22.0, 1e-12)
+    let .Some(box) = prism.bounds() else {
+        assert false
+        return
+    }
+    assert_near(box.min.z, 0.0, 1e-12)
+    assert_near(box.max.z, 2.0, 1e-12)
+
+    let reversed: Vec<ba.csg.Vec2> = [
+        ba.csg.Vec2.new(0.0, 2.0),
+        ba.csg.Vec2.new(1.0, 2.0),
+        ba.csg.Vec2.new(1.0, 1.0),
+        ba.csg.Vec2.new(2.0, 1.0),
+        ba.csg.Vec2.new(2.0, 0.0),
+        ba.csg.Vec2.new(0.0, 0.0),
+    ]
+    let prism_rev = ba.csg.extrude(reversed, 2.0)?
+    prism_rev.validate()?
+    assert_closed_manifold(prism_rev, 2)
+    assert_near(prism_rev.signed_volume(), 6.0, 1e-12)
+
+    let .Err(e1) = try ba.csg.extrude(polygon, 0.0) else {
+        assert false
+        return
+    }
+    assert e1 == ba.csg.Error.InvalidPrimitive
+    let .Err(e2) = try ba.csg.extrude(polygon, std.f64.NAN) else {
+        assert false
+        return
+    }
+    assert e2 == ba.csg.Error.NonFinite
+    let tiny: Vec<ba.csg.Vec2> = [ba.csg.Vec2.new(0.0, 0.0), ba.csg.Vec2.new(1.0, 0.0)]
+    let .Err(e3) = try ba.csg.extrude(tiny, 1.0) else {
+        assert false
+        return
+    }
+    assert e3 == ba.csg.Error.InvalidPolygon
+    let repeated: Vec<ba.csg.Vec2> = [
+        ba.csg.Vec2.new(0.0, 0.0),
+        ba.csg.Vec2.new(1.0, 0.0),
+        ba.csg.Vec2.new(1.0, 0.0),
+        ba.csg.Vec2.new(0.0, 1.0),
+    ]
+    let .Err(e4) = try ba.csg.extrude(repeated, 1.0) else {
+        assert false
+        return
+    }
+    assert e4 == ba.csg.Error.InvalidPolygon
+    let collinear: Vec<ba.csg.Vec2> = [
+        ba.csg.Vec2.new(0.0, 0.0),
+        ba.csg.Vec2.new(1.0, 0.0),
+        ba.csg.Vec2.new(2.0, 0.0),
+    ]
+    let .Err(e5) = try ba.csg.extrude(collinear, 1.0) else {
+        assert false
+        return
+    }
+    assert e5 == ba.csg.Error.InvalidPolygon
+    let bowtie: Vec<ba.csg.Vec2> = [
+        ba.csg.Vec2.new(0.0, 0.0),
+        ba.csg.Vec2.new(1.0, 1.0),
+        ba.csg.Vec2.new(1.0, 0.0),
+        ba.csg.Vec2.new(0.0, 1.0),
+    ]
+    let .Err(e6) = try ba.csg.extrude(bowtie, 1.0) else {
+        assert false
+        return
+    }
+    assert e6 == ba.csg.Error.InvalidPolygon
+}
+
+test "triangulate_polygon covers a concave polygon from either winding" {
+    let polygon: Vec<ba.csg.Vec2> = [
+        ba.csg.Vec2.new(0.0, 0.0),
+        ba.csg.Vec2.new(2.0, 0.0),
+        ba.csg.Vec2.new(2.0, 1.0),
+        ba.csg.Vec2.new(1.0, 1.0),
+        ba.csg.Vec2.new(1.0, 2.0),
+        ba.csg.Vec2.new(0.0, 2.0),
+    ]
+    let tris = ba.csg.triangulate_polygon(polygon)?
+    assert tris.len() == 4
+    let area = 0.0
+    for tri in tris {
+        let a = polygon[tri[0].to_u64()]
+        let b = polygon[tri[1].to_u64()]
+        let c = polygon[tri[2].to_u64()]
+        assert ba.csg.orient2d(a, b, c) > 0
+        area += naive_orient2d(a, b, c) * 0.5
+    }
+    assert_near(area, 3.0, 1e-12)
+
+    let reversed: Vec<ba.csg.Vec2> = [
+        ba.csg.Vec2.new(0.0, 2.0),
+        ba.csg.Vec2.new(1.0, 2.0),
+        ba.csg.Vec2.new(1.0, 1.0),
+        ba.csg.Vec2.new(2.0, 1.0),
+        ba.csg.Vec2.new(2.0, 0.0),
+        ba.csg.Vec2.new(0.0, 0.0),
+    ]
+    let tris_rev = ba.csg.triangulate_polygon(reversed)?
+    assert tris_rev.len() == 4
+    let area_rev = 0.0
+    for tri in tris_rev {
+        let a = reversed[tri[0].to_u64()]
+        let b = reversed[tri[1].to_u64()]
+        let c = reversed[tri[2].to_u64()]
+        assert ba.csg.orient2d(a, b, c) > 0
+        area_rev += naive_orient2d(a, b, c) * 0.5
+    }
+    assert_near(area_rev, 3.0, 1e-12)
+
+    let tiny: Vec<ba.csg.Vec2> = [ba.csg.Vec2.new(0.0, 0.0), ba.csg.Vec2.new(1.0, 0.0)]
+    assert expect_triangulate_error(tiny) == ba.csg.Error.InvalidPolygon
+    let repeated: Vec<ba.csg.Vec2> = [
+        ba.csg.Vec2.new(0.0, 0.0),
+        ba.csg.Vec2.new(1.0, 0.0),
+        ba.csg.Vec2.new(1.0, 0.0),
+        ba.csg.Vec2.new(0.0, 1.0),
+    ]
+    assert expect_triangulate_error(repeated) == ba.csg.Error.InvalidPolygon
+    let collinear: Vec<ba.csg.Vec2> = [
+        ba.csg.Vec2.new(0.0, 0.0),
+        ba.csg.Vec2.new(1.0, 0.0),
+        ba.csg.Vec2.new(2.0, 0.0),
+    ]
+    assert expect_triangulate_error(collinear) == ba.csg.Error.InvalidPolygon
+    let nan_poly: Vec<ba.csg.Vec2> = [
+        ba.csg.Vec2.new(std.f64.NAN, 0.0),
+        ba.csg.Vec2.new(1.0, 0.0),
+        ba.csg.Vec2.new(0.0, 1.0),
+    ]
+    assert expect_triangulate_error(nan_poly) == ba.csg.Error.NonFinite
+}
+
+test "triangulate_convex preserves constraints and uses interior and boundary points" {
+    let points: Vec<ba.csg.Vec2> = [
+        ba.csg.Vec2.new(0.0, 0.0),
+        ba.csg.Vec2.new(4.0, 0.0),
+        ba.csg.Vec2.new(4.0, 4.0),
+        ba.csg.Vec2.new(0.0, 4.0),
+        ba.csg.Vec2.new(2.0, 2.0),
+        ba.csg.Vec2.new(2.0, 0.0),
+    ]
+    let constraints: Vec<(u32, u32)> = [(0, 4), (1, 4), (2, 4), (3, 4)]
+    let tris = ba.csg.triangulate_convex(points, constraints)?
+    assert tris.len() == 5
+    let used = [false, false, false, false, false, false]
+    let area = 0.0
+    for tri in tris {
+        used[tri[0].to_u64()] = true
+        used[tri[1].to_u64()] = true
+        used[tri[2].to_u64()] = true
+        let a = points[tri[0].to_u64()]
+        let b = points[tri[1].to_u64()]
+        let c = points[tri[2].to_u64()]
+        assert ba.csg.orient2d(a, b, c) > 0
+        area += naive_orient2d(a, b, c) * 0.5
+    }
+    for flag in used { assert flag }
+    assert_near(area, 16.0, 1e-12)
+    for edge in constraints {
+        assert has_triangle_edge(tris, edge.0, edge.1)
+    }
+
+    let bad_constraints: Vec<(u32, u32)> = [(0, 99)]
+    let square: Vec<ba.csg.Vec2> = [
+        ba.csg.Vec2.new(0.0, 0.0),
+        ba.csg.Vec2.new(1.0, 0.0),
+        ba.csg.Vec2.new(1.0, 1.0),
+        ba.csg.Vec2.new(0.0, 1.0),
+    ]
+    assert expect_convex_error(square, bad_constraints) == ba.csg.Error.InvalidIndex { at: 0, index: 99 }
+    let self_loop: Vec<(u32, u32)> = [(0, 0)]
+    assert expect_convex_error(square, self_loop) == ba.csg.Error.TriangulationFailed
+    let duplicate_edge: Vec<(u32, u32)> = [(0, 1), (1, 0)]
+    assert expect_convex_error(square, duplicate_edge) == ba.csg.Error.TriangulationFailed
+    let duplicate_points: Vec<ba.csg.Vec2> = [
+        ba.csg.Vec2.new(0.0, 0.0),
+        ba.csg.Vec2.new(1.0, 0.0),
+        ba.csg.Vec2.new(1.0, 1.0),
+        ba.csg.Vec2.new(0.0, 0.0),
+    ]
+    let no_constraints: Vec<(u32, u32)> = []
+    assert expect_convex_error(duplicate_points, no_constraints) == ba.csg.Error.TriangulationFailed
+    let collinear_hull: Vec<ba.csg.Vec2> = [
+        ba.csg.Vec2.new(0.0, 0.0),
+        ba.csg.Vec2.new(1.0, 0.0),
+        ba.csg.Vec2.new(2.0, 0.0),
+    ]
+    assert expect_convex_error(collinear_hull, no_constraints) == ba.csg.Error.TriangulationFailed
+    let nan_points: Vec<ba.csg.Vec2> = [
+        ba.csg.Vec2.new(std.f64.NAN, 0.0),
+        ba.csg.Vec2.new(1.0, 0.0),
+        ba.csg.Vec2.new(0.0, 1.0),
+    ]
+    assert expect_convex_error(nan_points, no_constraints) == ba.csg.Error.NonFinite
+}
+
+test "VertexPool welds points within tolerance and rejects invalid inputs" {
+    let pool = ba.csg.VertexPool.new(1.0e-6)?
+    assert pool.len() == 0
+    assert_near(pool.tolerance(), 1.0e-6, 0.0)
+    let base = ba.csg.Vec3.new(1.0, 2.0, 3.0)
+    let near = ba.csg.Vec3.new(1.0 + 5.0e-7, 2.0, 3.0)
+    let far = ba.csg.Vec3.new(1.0 + 3.0e-6, 2.0, 3.0)
+    let id_base = pool.intern(base)?
+    let id_near = pool.intern(near)?
+    let id_far = pool.intern(far)?
+    assert id_base == id_near
+    assert id_base != id_far
+    assert pool.len() == 2
+    assert_vec3_near(pool.point(id_base)?, base, 1e-12)
+    assert_vec3_near(pool.point(id_far)?, far, 1e-12)
+    let .Err(e1) = try pool.point(9) else {
+        assert false
+        return
+    }
+    assert e1 == ba.csg.Error.InvalidIndex { at: 0, index: 9 }
+    let .Err(e2) = try pool.intern(ba.csg.Vec3.new(std.f64.NAN, 0.0, 0.0)) else {
+        assert false
+        return
+    }
+    assert e2 == ba.csg.Error.NonFinite
+    let .Err(e3) = try ba.csg.VertexPool.new(0.0) else {
+        assert false
+        return
+    }
+    assert e3 == ba.csg.Error.InvalidPrimitive
+    let .Err(e4) = try ba.csg.VertexPool.new(std.f64.NAN) else {
+        assert false
+        return
+    }
+    assert e4 == ba.csg.Error.NonFinite
+}
+
+test "corefine shares split ids and preserves triangle corners and coplanar kinds" {
+    let a = ba.csg.cube(2.0)?
+    let b = ba.csg.cube(2.0)?.translate(ba.csg.Vec3.new(1.0, 0.0, 0.0))?
+    let core = ba.csg.corefine(a, b)?
+    assert core.a_vertex_ids.len() == a.positions.len()
+    assert core.b_vertex_ids.len() == b.positions.len()
+    assert core.a_splits.len() == a.triangles.len()
+    assert core.b_splits.len() == b.triangles.len()
+    assert_splits_well_formed(core.pool, core.a_splits)?
+    assert_splits_well_formed(core.pool, core.b_splits)?
+    let shared = shared_split_id_count(core.a_splits, core.b_splits)
+    assert shared > 0
+    assert splits_have_coplanar(core.a_splits, ba.csg.CoplanarKind.SameNormal)
+    let a_ids = Set.new<u32>()
+    for id in core.a_vertex_ids { let _ = a_ids.insert(move id) }
+    for split in core.a_splits {
+        for k in 0..3 {
+            assert a_ids.contains(split.points[k])
+        }
+    }
+    let b_ids = Set.new<u32>()
+    for id in core.b_vertex_ids { let _ = b_ids.insert(move id) }
+    for split in core.b_splits {
+        for k in 0..3 {
+            assert b_ids.contains(split.points[k])
+        }
+    }
+
+    let left = ba.csg.cube(2.0)?
+    let right = ba.csg.cube(2.0)?.translate(ba.csg.Vec3.new(2.0, 0.0, 0.0))?
+    let touching = ba.csg.corefine(left, right)?
+    assert_splits_well_formed(touching.pool, touching.a_splits)?
+    assert_splits_well_formed(touching.pool, touching.b_splits)?
+    assert splits_have_coplanar(touching.a_splits, ba.csg.CoplanarKind.OppositeNormal)
+}
+
+test "corefine splits boundary edges and is deterministic" {
+    let block = ba.csg.cube(2.0)?
+    let punch = ba.csg.box_mesh(ba.csg.Vec3.new(0.5, 4.0, 0.5))?
+    let first = ba.csg.corefine(block, punch)?
+    let second = ba.csg.corefine(block, punch)?
+    assert first.pool.len() == second.pool.len()
+    assert first.a_splits.len() == second.a_splits.len()
+    assert first.b_splits.len() == second.b_splits.len()
+    assert_splits_well_formed(first.pool, first.a_splits)?
+    assert_splits_well_formed(first.pool, first.b_splits)?
+    assert splits_have_split_points(first.a_splits)
+    assert splits_have_split_points(first.b_splits)
+    for i in 0..first.a_splits.len() {
+        assert first.a_splits[i].points.len() == second.a_splits[i].points.len()
+        assert first.a_splits[i].constraints.len() == second.a_splits[i].constraints.len()
+        for p in first.a_splits[i].points { assert p < first.pool.len().to_u32() }
+    }
+
+    let empty = ba.csg.Mesh.new()
+    let with_empty = ba.csg.corefine(empty, block)?
+    assert with_empty.a_splits.len() == 0
+    assert with_empty.b_splits.len() == block.triangles.len()
+    assert with_empty.a_vertex_ids.len() == 0
+    assert with_empty.b_vertex_ids.len() == block.positions.len()
+}
+
+test "winding_number classifies interior, exterior, surface and empty meshes" {
+    let cube = ba.csg.cube(2.0)?
+    assert_near(ba.csg.winding_number(ba.csg.Vec3.ZERO, cube)?, 1.0, 1e-9)
+    assert_near(ba.csg.winding_number(ba.csg.Vec3.new(5.0, 0.0, 0.0), cube)?, 0.0, 1e-9)
+    assert_near(ba.csg.winding_number(ba.csg.Vec3.new(1.0, 0.0, 0.0), cube)?, 0.5, 1e-9)
+    assert_near(ba.csg.winding_number(ba.csg.Vec3.new(0.0, 1.0, 0.0), cube)?, 0.5, 1e-9)
+    assert_near(ba.csg.winding_number(ba.csg.Vec3.new(1.1, 0.0, 0.0), cube)?, 0.0, 1e-9)
+    assert_near(ba.csg.winding_number(ba.csg.Vec3.new(0.9, 0.0, 0.0), cube)?, 1.0, 1e-9)
+    let empty = ba.csg.Mesh.new()
+    assert ba.csg.winding_number(ba.csg.Vec3.ZERO, empty)? == 0.0
+    let .Err(e1) = try ba.csg.winding_number(ba.csg.Vec3.new(std.f64.NAN, 0.0, 0.0), cube) else {
+        assert false
+        return
+    }
+    assert e1 == ba.csg.Error.NonFinite
+    let open = open_cube()?
+    let .Err(e2) = try ba.csg.winding_number(ba.csg.Vec3.ZERO, open) else {
+        assert false
+        return
+    }
+    assert e2 == ba.csg.Error.OpenMesh
+}
+
+test "overlapping axis-aligned cubes satisfy union, difference and intersection volume laws" {
+    let a = ba.csg.cube(2.0)?
+    let b = ba.csg.cube(2.0)?.translate(ba.csg.Vec3.new(1.0, 0.0, 0.0))?
+    let u = ba.csg.union(a, b)?
+    u.validate()?
+    assert_closed_manifold(u, 2)
+    assert_near(u.signed_volume(), 12.0, 1e-6)
+    assert_near(u.surface_area(), 32.0, 1e-6)
+    let d = ba.csg.difference(a, b)?
+    d.validate()?
+    assert_closed_manifold(d, 2)
+    assert_near(d.signed_volume(), 4.0, 1e-6)
+    assert_near(d.surface_area(), 16.0, 1e-6)
+    let i = ba.csg.intersection(a, b)?
+    i.validate()?
+    assert_closed_manifold(i, 2)
+    assert_near(i.signed_volume(), 4.0, 1e-6)
+    assert_near(i.surface_area(), 16.0, 1e-6)
+    assert_near(u.signed_volume(), a.signed_volume() + b.signed_volume() - i.signed_volume(), 1e-9)
+    assert_near(d.signed_volume(), a.signed_volume() - i.signed_volume(), 1e-9)
+}
+
+test "coplanar identical and face-sharing cubes produce closed results" {
+    let a = ba.csg.cube(2.0)?
+    let same_union = ba.csg.union(a, a)?
+    same_union.validate()?
+    assert_closed_manifold(same_union, 2)
+    assert_near(same_union.signed_volume(), 8.0, 1e-6)
+    let same_intersection = ba.csg.intersection(a, a)?
+    same_intersection.validate()?
+    assert_closed_manifold(same_intersection, 2)
+    assert_near(same_intersection.signed_volume(), 8.0, 1e-6)
+    let same_difference = ba.csg.difference(a, a)?
+    same_difference.validate()?
+    assert same_difference.triangles.len() == 0
+
+    let b = ba.csg.cube(2.0)?.translate(ba.csg.Vec3.new(2.0, 0.0, 0.0))?
+    let u = ba.csg.union(a, b)?
+    u.validate()?
+    assert_closed_manifold(u, 2)
+    assert_near(u.signed_volume(), 16.0, 1e-6)
+    assert_near(u.surface_area(), 40.0, 1e-6)
+    let d = ba.csg.difference(a, b)?
+    d.validate()?
+    assert_closed_manifold(d, 2)
+    assert_near(d.signed_volume(), 8.0, 1e-6)
+    assert_near(d.surface_area(), 24.0, 1e-6)
+    let i = ba.csg.intersection(a, b)?
+    i.validate()?
+    assert i.triangles.len() == 0
+}
+
+test "hollow difference keeps an inward cavity with Euler characteristic four" {
+    let outer = ba.csg.cube(4.0)?
+    let inner = ba.csg.cube(2.0)?
+    let hollow = ba.csg.difference(outer, inner)?
+    hollow.validate()?
+    assert_closed_manifold(hollow, 4)
+    assert_near(hollow.signed_volume(), 56.0, 1e-6)
+    assert_near(hollow.surface_area(), 120.0, 1e-6)
+    let u = ba.csg.union(outer, inner)?
+    u.validate()?
+    assert_closed_manifold(u, 2)
+    assert_near(u.signed_volume(), 64.0, 1e-6)
+    let i = ba.csg.intersection(outer, inner)?
+    i.validate()?
+    assert_closed_manifold(i, 2)
+    assert_near(i.signed_volume(), 8.0, 1e-6)
+    let gone = ba.csg.difference(inner, outer)?
+    gone.validate()?
+    assert gone.triangles.len() == 0
+}
+
+test "subtracting a taller box creates a genus-one through-hole with Euler characteristic zero" {
+    let block = ba.csg.cube(2.0)?
+    let punch = ba.csg.box_mesh(ba.csg.Vec3.new(0.5, 4.0, 0.5))?
+    let holed = ba.csg.difference(block, punch)?
+    holed.validate()?
+    assert holed.is_closed()
+    assert holed.is_manifold()
+    assert holed.euler_characteristic() == 0
+    assert_near(holed.signed_volume(), 7.5, 1e-6)
+    assert_near(holed.surface_area(), 27.5, 1e-5)
+}
+
+test "rotated cube booleans satisfy volume laws at 45 degrees and arbitrary tilt" {
+    let a = ba.csg.cube(2.0)?
+    let b45 = ba.csg.cube(2.0)?.rotate_axis_angle(ba.csg.Vec3.Y, std.f64.PI * 0.25)?
+    let expected = 16.0 * (std.f64.sqrt(2.0) - 1.0)
+    let inter = ba.csg.intersection(a, b45)?
+    inter.validate()?
+    assert_closed_manifold(inter, 2)
+    assert_near(inter.signed_volume(), expected, 1e-5)
+    let uni = ba.csg.union(a, b45)?
+    uni.validate()?
+    assert_closed_manifold(uni, 2)
+    assert_near(uni.signed_volume(), 16.0 - expected, 1e-5)
+    let diff = ba.csg.difference(a, b45)?
+    diff.validate()?
+    assert diff.is_closed()
+    assert diff.is_manifold()
+    assert diff.euler_characteristic() == 8
+    assert_near(diff.signed_volume(), 8.0 - expected, 1e-5)
+
+    let tilted = ba.csg.cube(2.0)?.rotate_axis_angle(ba.csg.Vec3.new(1.0, 2.0, 3.0), 0.7)?
+    let ti = ba.csg.intersection(a, tilted)?
+    ti.validate()?
+    assert ti.is_closed()
+    assert ti.is_manifold()
+    let tu = ba.csg.union(a, tilted)?
+    tu.validate()?
+    assert tu.is_closed()
+    assert tu.is_manifold()
+    let td = ba.csg.difference(a, tilted)?
+    td.validate()?
+    assert td.is_closed()
+    assert td.is_manifold()
+    assert_near(tu.signed_volume(), 16.0 - ti.signed_volume(), 1e-4)
+    assert_near(td.signed_volume(), 8.0 - ti.signed_volume(), 1e-4)
+    assert td.signed_volume() > 0.0
+    assert ti.signed_volume() > 0.0
+}
+
+test "sphere minus contained box forms a two-shell solid and obeys volume laws" {
+    let sphere = ba.csg.sphere(1.0, 8, 16)?
+    let box = ba.csg.box_mesh(ba.csg.Vec3.new(1.0, 1.0, 1.0))?
+    let d = ba.csg.difference(sphere, box)?
+    d.validate()?
+    assert_closed_manifold(d, 4)
+    assert_near(d.signed_volume(), sphere.signed_volume() - 1.0, 1e-5)
+    assert_near(d.signed_volume(), 4.0 * std.f64.PI / 3.0 - 1.0, 0.35)
+    let i = ba.csg.intersection(sphere, box)?
+    i.validate()?
+    assert_closed_manifold(i, 2)
+    assert_near(i.signed_volume(), 1.0, 1e-5)
+    let u = ba.csg.union(sphere, box)?
+    u.validate()?
+    assert_closed_manifold(u, 2)
+    assert_near(u.signed_volume(), sphere.signed_volume(), 1e-5)
+}
+
+test "cylinder and box booleans stay closed manifold and satisfy volume laws" {
+    let cylinder = ba.csg.cylinder(1.0, 2.0, 16)?
+    let box = ba.csg.box_mesh(ba.csg.Vec3.new(1.5, 1.0, 1.5))?.translate(ba.csg.Vec3.new(0.5, 0.0, 0.0))?
+    let u = ba.csg.union(cylinder, box)?
+    u.validate()?
+    assert_closed_manifold(u, 2)
+    let i = ba.csg.intersection(cylinder, box)?
+    i.validate()?
+    assert_closed_manifold(i, 2)
+    let d = ba.csg.difference(cylinder, box)?
+    d.validate()?
+    assert_closed_manifold(d, 2)
+    assert_near(u.signed_volume(), cylinder.signed_volume() + box.signed_volume() - i.signed_volume(), 1e-4)
+    assert_near(d.signed_volume(), cylinder.signed_volume() - i.signed_volume(), 1e-4)
+    assert u.signed_volume() > 0.0
+    assert d.signed_volume() > 0.0
+    assert i.signed_volume() > 0.0
+}
+
+test "disjoint cubes keep two components in union and empty intersection" {
+    let a = ba.csg.cube(2.0)?
+    let b = ba.csg.cube(2.0)?.translate(ba.csg.Vec3.new(5.0, 0.0, 0.0))?
+    let u = ba.csg.union(a, b)?
+    u.validate()?
+    assert u.is_closed()
+    assert u.is_manifold()
+    assert u.euler_characteristic() == 4
+    assert_near(u.signed_volume(), 16.0, 1e-6)
+    let i = ba.csg.intersection(a, b)?
+    i.validate()?
+    assert i.triangles.len() == 0
+    let d = ba.csg.difference(a, b)?
+    d.validate()?
+    assert_closed_manifold(d, 2)
+    assert_near(d.signed_volume(), 8.0, 1e-6)
+    let rev = ba.csg.difference(b, a)?
+    rev.validate()?
+    assert_closed_manifold(rev, 2)
+    assert_near(rev.signed_volume(), 8.0, 1e-6)
+}
+
+test "chained union then difference produces a genus-one solid" {
+    let a = ba.csg.cube(2.0)?
+    let b = ba.csg.cube(2.0)?.translate(ba.csg.Vec3.new(1.0, 0.0, 0.0))?
+    let ab = ba.csg.union(a, b)?
+    let punch = ba.csg.box_mesh(ba.csg.Vec3.new(1.0, 4.0, 1.0))?
+    let result = ba.csg.difference(ab, punch)?
+    result.validate()?
+    assert result.is_closed()
+    assert result.is_manifold()
+    assert result.euler_characteristic() == 0
+    assert_near(result.signed_volume(), 10.0, 1e-5)
+}
+
+test "boolean handles empty operands as identity and empty" {
+    let empty = ba.csg.Mesh.new()
+    let cube = ba.csg.cube(2.0)?
+    let u = ba.csg.union(empty, cube)?
+    u.validate()?
+    assert_closed_manifold(u, 2)
+    assert_near(u.signed_volume(), 8.0, 1e-12)
+    let d = ba.csg.difference(cube, empty)?
+    d.validate()?
+    assert_closed_manifold(d, 2)
+    assert_near(d.signed_volume(), 8.0, 1e-12)
+    let de = ba.csg.difference(empty, cube)?
+    de.validate()?
+    assert de.triangles.len() == 0
+    let i1 = ba.csg.intersection(empty, cube)?
+    i1.validate()?
+    assert i1.triangles.len() == 0
+    let i2 = ba.csg.intersection(cube, empty)?
+    i2.validate()?
+    assert i2.triangles.len() == 0
+}
+
+test "transformed inputs compose through booleans with preserved orientation" {
+    let a = ba.csg.cube(2.0)?.scale(ba.csg.Vec3.new(2.0, 1.0, 1.0))?
+    let b = ba.csg.cube(2.0)?.translate(ba.csg.Vec3.new(1.0, 0.0, 0.0))?.rotate_axis_angle(ba.csg.Vec3.Z, std.f64.PI / 6.0)?
+    let u = ba.csg.union(a, b)?
+    u.validate()?
+    assert_closed_manifold(u, 2)
+    let i = ba.csg.intersection(a, b)?
+    i.validate()?
+    assert_closed_manifold(i, 2)
+    let d = ba.csg.difference(a, b)?
+    d.validate()?
+    assert d.is_closed()
+    assert d.is_manifold()
+    assert_near(u.signed_volume(), a.signed_volume() + b.signed_volume() - i.signed_volume(), 1e-4)
+    assert_near(d.signed_volume(), a.signed_volume() - i.signed_volume(), 1e-4)
+    assert u.signed_volume() > 0.0
+    assert d.signed_volume() > 0.0
+}
+
+test "boolean rejects open, pinched, and non-finite input meshes" {
+    let good = ba.csg.cube(2.0)?
+    let open = open_cube()?
+    let .Err(e1) = try ba.csg.union(open, good) else {
+        assert false
+        return
+    }
+    assert e1 == ba.csg.Error.OpenMesh
+    let pinch = pinched_mesh()
+    let .Err(e2) = try ba.csg.intersection(good, pinch) else {
+        assert false
+        return
+    }
+    assert e2 == ba.csg.Error.NotManifold
+    let nan = nan_cube()
+    let .Err(e3) = try ba.csg.difference(nan, good) else {
+        assert false
+        return
+    }
+    assert e3 == ba.csg.Error.NonFinite
+}
+
+test "rotated face-sharing cubes keep coplanar seams watertight" {
+    let axis = ba.csg.Vec3.new(1.0, 2.0, 3.0)
+    let a = ba.csg.cube(2.0)?.rotate_axis_angle(axis, 0.4)?
+    let b = ba.csg.cube(2.0)?.translate(ba.csg.Vec3.new(2.0, 0.0, 0.0))?.rotate_axis_angle(axis, 0.4)?
+    let u = ba.csg.union(a, b)?
+    u.validate()?
+    assert_closed_manifold(u, 2)
+    assert_near(u.signed_volume(), 16.0, 1e-4)
+    assert_near(u.surface_area(), 40.0, 1e-4)
+    let d = ba.csg.difference(a, b)?
+    d.validate()?
+    assert_closed_manifold(d, 2)
+    assert_near(d.signed_volume(), 8.0, 1e-4)
+    let i = ba.csg.intersection(a, b)?
+    i.validate()?
+    assert i.triangles.len() == 0
+}
+
+test "touching partial and nested coplanar boxes satisfy boolean laws" {
+    let a = ba.csg.cube(2.0)?
+    let partial = ba.csg.box_mesh(ba.csg.Vec3.new(1.0, 1.0, 1.0))?.translate(ba.csg.Vec3.new(1.5, 0.5, 0.5))?
+    let u = ba.csg.union(a, partial)?
+    u.validate()?
+    assert_closed_manifold(u, 2)
+    assert_near(u.signed_volume(), 9.0, 1e-5)
+    assert_near(u.surface_area(), 28.0, 1e-5)
+    let d = ba.csg.difference(a, partial)?
+    d.validate()?
+    assert_closed_manifold(d, 2)
+    assert_near(d.signed_volume(), 8.0, 1e-5)
+    assert_near(d.surface_area(), 24.0, 1e-5)
+    let empty = ba.csg.intersection(a, partial)?
+    empty.validate()?
+    assert empty.triangles.len() == 0
+
+    let nested = ba.csg.box_mesh(ba.csg.Vec3.new(1.0, 1.0, 1.0))?.translate(ba.csg.Vec3.new(0.0, 0.0, 0.5))?
+    let nu = ba.csg.union(a, nested)?
+    nu.validate()?
+    assert_closed_manifold(nu, 2)
+    assert_near(nu.signed_volume(), 8.0, 1e-5)
+    assert_near(nu.surface_area(), 24.0, 1e-5)
+    let ni = ba.csg.intersection(a, nested)?
+    ni.validate()?
+    assert_closed_manifold(ni, 2)
+    assert_near(ni.signed_volume(), 1.0, 1e-5)
+    assert_near(ni.surface_area(), 6.0, 1e-5)
+    let nd = ba.csg.difference(a, nested)?
+    nd.validate()?
+    assert_closed_manifold(nd, 2)
+    assert_near(nd.signed_volume(), 7.0, 1e-5)
+    assert_near(nd.surface_area(), 28.0, 1e-5)
+}
+
+test "refilling a subtracted cylinder heals coplanar hole walls" {
+    let block = ba.csg.cube(2.0)?
+    let punch = ba.csg.cylinder(0.4, 4.0, 12)?
+    let holed = ba.csg.difference(block, punch)?
+    holed.validate()?
+    assert_closed_manifold(holed, 0)
+    let filled = ba.csg.union(holed, punch)?
+    filled.validate()?
+    assert_closed_manifold(filled, 2)
+    let clipped = ba.csg.intersection(block, punch)?
+    clipped.validate()?
+    assert_closed_manifold(clipped, 2)
+    assert_near(
+        filled.signed_volume(),
+        block.signed_volume() + punch.signed_volume() - clipped.signed_volume(),
+        1e-4,
+    )
+    let again = ba.csg.difference(filled, punch)?
+    again.validate()?
+    assert_closed_manifold(again, 0)
+    assert_near(again.signed_volume(), holed.signed_volume(), 1e-4)
+}
+
+test "chained parallel through-holes accumulate genus without losing manifoldness" {
+    let base = ba.csg.cube(2.0)?
+    let p1 = ba.csg.box_mesh(ba.csg.Vec3.new(0.5, 0.5, 4.0))?.translate(ba.csg.Vec3.new(-0.5, -0.5, 0.0))?
+    let p2 = ba.csg.box_mesh(ba.csg.Vec3.new(0.5, 0.5, 4.0))?.translate(ba.csg.Vec3.new(0.5, -0.5, 0.0))?
+    let p3 = ba.csg.box_mesh(ba.csg.Vec3.new(0.5, 0.5, 4.0))?.translate(ba.csg.Vec3.new(0.0, 0.5, 0.0))?
+    let r1 = ba.csg.difference(base, p1)?
+    r1.validate()?
+    assert_closed_manifold(r1, 0)
+    let r2 = ba.csg.difference(r1, p2)?
+    r2.validate()?
+    assert_closed_manifold(r2, -2)
+    let r3 = ba.csg.difference(r2, p3)?
+    r3.validate()?
+    assert_closed_manifold(r3, -4)
+    assert_near(r3.signed_volume(), 6.5, 1e-4)
+}
+
+test "three-way rotated cube union obeys inclusion-exclusion" {
+    let a = ba.csg.cube(2.0)?
+    let b = ba.csg.cube(2.0)?.translate(ba.csg.Vec3.new(0.7, 0.3, 0.2))?.rotate_axis_angle(ba.csg.Vec3.Y, 0.3)?
+    let c = ba.csg.cube(2.0)?.translate(ba.csg.Vec3.new(-0.4, 0.5, -0.2))?.rotate_axis_angle(ba.csg.Vec3.X, 0.4)?
+    let ab = ba.csg.union(a, b)?
+    let abc = ba.csg.union(ab, c)?
+    abc.validate()?
+    assert_closed_manifold(abc, 2)
+    let pab = ba.csg.intersection(a, b)?
+    let pac = ba.csg.intersection(a, c)?
+    let pbc = ba.csg.intersection(b, c)?
+    let triple = ba.csg.intersection(pab, c)?
+    pab.validate()?
+    pac.validate()?
+    pbc.validate()?
+    triple.validate()?
+    assert_closed_manifold(pab, 2)
+    assert_closed_manifold(pac, 2)
+    assert_closed_manifold(pbc, 2)
+    assert_closed_manifold(triple, 2)
+    assert pab.signed_volume() > 0.0
+    assert pac.signed_volume() > 0.0
+    assert pbc.signed_volume() > 0.0
+    assert triple.signed_volume() > 0.0
+    assert_near(
+        abc.signed_volume(),
+        a.signed_volume() + b.signed_volume() + c.signed_volume()
+            - pab.signed_volume() - pac.signed_volume() - pbc.signed_volume()
+            + triple.signed_volume(),
+        1e-3,
+    )
+}
