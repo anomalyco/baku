@@ -557,6 +557,10 @@ impl<R: Renderer> Worker<R> {
         self.endpoint.clone()
     }
 
+    pub fn network(&self) -> Network {
+        self.net
+    }
+
     pub fn is_paired(&self) -> bool {
         self.trust.lock().unwrap().is_paired()
     }

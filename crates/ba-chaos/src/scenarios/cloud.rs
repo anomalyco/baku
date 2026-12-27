@@ -1035,10 +1035,7 @@ impl<'a> Cloud<'a> {
             };
             final_live = live;
             final_owned = owned;
-            if final_owned.is_empty()
-                && ledger_remaining == 0
-                && final_live.iter().all(|pod| self.baseline.contains(&pod.id))
-            {
+            if cleanup_is_clean(final_owned.len(), ledger_remaining) {
                 clean = true;
                 break;
             }
@@ -1065,11 +1062,7 @@ impl<'a> Cloud<'a> {
             Ok(_) => removed = true,
             Err(error) => warnings.push(format!("provider rm: {error}")),
         }
-        let unrelated: Vec<String> = final_live
-            .iter()
-            .filter(|pod| !self.is_owned(pod) && !self.baseline.contains(&pod.id))
-            .map(|pod| pod.id.clone())
-            .collect();
+        let unrelated = unrelated_live_ids(&final_live, &self.baseline, |pod| self.is_owned(pod));
         let report = json!({
             "provider": self.provider.name,
             "clean": true,
@@ -1689,9 +1682,52 @@ pub fn loss(h: &Harness, w: &Workload, p: &Provider, cloud: &mut Cloud<'_>) -> R
     }))
 }
 
+/// F11 succeeds as soon as no owned pods and no local ledger liability remain.
+/// Concurrent pods spawned by unrelated sessions are reported in `unrelated_live`
+/// instead of aborting cleanup.
+fn cleanup_is_clean(owned_live: usize, ledger_remaining: usize) -> bool {
+    owned_live == 0 && ledger_remaining == 0
+}
+
+fn unrelated_live_ids(
+    live: &[Pod],
+    baseline: &BTreeSet<String>,
+    is_owned: impl Fn(&Pod) -> bool,
+) -> Vec<String> {
+    live.iter()
+        .filter(|pod| !is_owned(pod) && !baseline.contains(&pod.id))
+        .map(|pod| pod.id.clone())
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn f11_cleanup_ignores_unrelated_concurrent_pods_and_logs_them() {
+        let baseline = BTreeSet::from(["preexisting-1".to_owned()]);
+        let live = vec![
+            Pod {
+                id: "preexisting-1".into(),
+                name: "other-old".into(),
+            },
+            Pod {
+                id: "concurrent-5090".into(),
+                name: "ba-other-session".into(),
+            },
+        ];
+        let owned: Vec<&Pod> = live.iter().filter(|p| p.id == "owned-1").collect();
+        assert!(cleanup_is_clean(owned.len(), 0));
+        assert_eq!(
+            unrelated_live_ids(&live, &baseline, |p| p.id == "owned-1"),
+            vec!["concurrent-5090".to_owned()]
+        );
+        // Any remaining owned pod or ledger row still fails F11.
+        assert!(!cleanup_is_clean(1, 0));
+        assert!(!cleanup_is_clean(0, 1));
+        assert!(!cleanup_is_clean(2, 3));
+    }
 
     #[test]
     fn runpod_terminate_accepts_null_and_rejects_errors() {

@@ -565,6 +565,12 @@ impl Admin {
                 command.env_remove(name);
             }
         }
+        // Only `host` may start a Home broker; forward captured local cloud
+        // keys so Home can broker paired LAN-peer cloud renders without
+        // copying secrets to peers. Worker commands never receive keys.
+        if args.first() == Some(&"host") {
+            crate::cloud::apply_captured_keys(&mut command);
+        }
         if std::env::var_os("RUST_BACKTRACE").is_none() {
             command.env("RUST_BACKTRACE", "1");
         }

@@ -248,6 +248,40 @@ impl State {
 
 impl Home {
     /// A document incarnation is independent of the LAN named grant index.
+    /// Authorize a durably paired, non-revoked LAN peer for cloud-broker RPCs.
+    /// Ephemeral cloud workers, pending invitations, unpaired peers, and revoked
+    /// peers are all rejected with a distinct, actionable error.
+    pub fn lan_peer_auth(
+        &self,
+        peer: EndpointId,
+    ) -> std::result::Result<(), ba_protocol::farm::cloud_broker::BrokerError> {
+        use ba_protocol::farm::cloud_broker::{BrokerError, BrokerErrorKind};
+        let s = self.lock();
+        if !s.trust.is_home() {
+            return Err(BrokerError::new(
+                BrokerErrorKind::Unavailable,
+                "this broker is not a Home",
+            ));
+        }
+        if s.trust.admitted(peer) {
+            return Ok(());
+        }
+        if s.trust.is_revoked(peer) {
+            return Err(BrokerError::new(
+                BrokerErrorKind::Revoked,
+                format!(
+                    "peer {peer} was revoked on Home; re-pair with `ba --session NAME worker host {peer}`"
+                ),
+            ));
+        }
+        Err(BrokerError::new(
+            BrokerErrorKind::Unauthorized,
+            format!(
+                "peer {peer} is not a paired LAN peer on Home; authorize it with `ba --session NAME worker host {peer}`"
+            ),
+        ))
+    }
+
     /// Without an authoritative supervisor callback cloud access stays shut.
     pub fn with_document_check(
         mut self,

@@ -1,0 +1,1119 @@
+//! Authenticated paired LAN-peer cloud-broker forwarding over Home's existing
+//! `iroh` QUIC trust channel (`baku/cloud-broker/1`, `BCB1` packed LE binary).
+//!
+//! Home holds all cloud provider configs, `BAKU_*_API_KEY` credentials, and the
+//! single authoritative cloud ledger. Paired LAN peers hold zero cloud secrets
+//! and zero duplicated provider configs.
+
+pub use ba_protocol::farm::cloud_broker::*;
+
+use crate::{
+    CancellationToken, Id, Product,
+    broker::{Event, Home},
+    endpoint::Network,
+    sha256,
+    transfer::MAX_SCENE,
+};
+use anyhow::Result;
+use ba_protocol::farm::{Calibration, RunSpec, ext::ExtSource};
+use iroh::{
+    Endpoint, EndpointAddr, EndpointId,
+    endpoint::{
+        Connection, ConnectionError, ReadError, ReadExactError, RecvStream, SendStream, WriteError,
+    },
+    protocol::{AcceptError, ProtocolHandler, RouterBuilder},
+};
+use sha2::{Digest, Sha256};
+use std::{
+    future::Future,
+    io::{Seek, SeekFrom, Write},
+    path::PathBuf,
+    pin::Pin,
+    sync::Arc,
+    time::Duration,
+};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const OPEN_TIMEOUT: Duration = Duration::from_secs(15);
+const REVOCATION_POLL: Duration = Duration::from_millis(200);
+const IO_CHUNK: usize = 64 * 1024;
+
+/// Guard representing an active cloud-pod lease reserved on Home's unified ledger.
+pub trait LeaseGuard: Send + Sync {
+    /// Release or keep-warm the leased pods. When `committed` is `false`
+    /// (error, cancel, disconnect, or revocation), newly created pods MUST be
+    /// retired and their ledger entries settled.
+    fn finish(self: Box<Self>, committed: bool) -> BoxFuture<'static, Result<()>>;
+}
+
+/// Result of acquiring or reusing cloud pods on Home's unified ledger.
+pub struct AcquiredLease {
+    /// Home-owned session name bound to the cloud invitations.
+    pub session: String,
+    /// Document generation on Home authorizing `invite_ids`.
+    pub document: Id,
+    /// Public 32-hex invitation IDs of the ready cloud workers.
+    pub invite_ids: Vec<String>,
+    /// Effective worker image used for the run.
+    pub image: String,
+    /// Number of already-warm pods reused from Home's pool.
+    pub reused_pods: u32,
+    /// Full, unredacted provisioning diagnostics (if any).
+    pub diagnostics: Vec<String>,
+    /// Cleanup handle invoked on every exit path.
+    pub guard: Box<dyn LeaseGuard>,
+}
+
+/// Home-local backend bridging `baku/cloud-broker/1` to Home's provider
+/// registry, local credentials, and single authoritative cloud ledger.
+pub trait CloudBrokerBackend: Send + Sync + 'static {
+    /// Return strictly non-secret summaries of all locally configured providers.
+    fn catalog(&self) -> BoxFuture<'static, std::result::Result<Vec<ProviderSummary>, BrokerError>>;
+
+    /// Fast pre-upload validation (provider, preset, credential readiness, and
+    /// ledger headroom). Must NOT allocate pods.
+    fn preflight(
+        &self,
+        peer: EndpointId,
+        selection: CloudSelection,
+    ) -> BoxFuture<'static, std::result::Result<ProviderSummary, BrokerError>>;
+
+    /// Acquire or reuse cloud pods on Home's unified ledger for `peer`.
+    /// Must honour `cancel` and avoid leaking pods if cancelled mid-boot.
+    fn acquire(
+        &self,
+        peer: EndpointId,
+        selection: CloudSelection,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'static, std::result::Result<AcquiredLease, BrokerError>>;
+}
+
+/// `iroh` protocol handler serving `baku/cloud-broker/1` on Home.
+#[derive(Clone)]
+pub struct CloudBrokerService {
+    home: Home,
+    backend: Arc<dyn CloudBrokerBackend>,
+    stage_dir: PathBuf,
+}
+
+impl std::fmt::Debug for CloudBrokerService {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CloudBroker")
+    }
+}
+
+impl CloudBrokerService {
+    pub fn new(home: Home, backend: Arc<dyn CloudBrokerBackend>, stage_dir: PathBuf) -> Self {
+        Self {
+            home,
+            backend,
+            stage_dir,
+        }
+    }
+
+    pub fn register(self, router: RouterBuilder) -> RouterBuilder {
+        router.accept(ALPN, self)
+    }
+}
+
+fn close_for_auth(conn: &Connection, err: &BrokerError) {
+    let code = match err.kind {
+        BrokerErrorKind::Revoked => CLOSE_REVOKED,
+        BrokerErrorKind::Unauthorized => CLOSE_UNPAIRED,
+        _ => CLOSE_UNAVAILABLE,
+    };
+    conn.close(code.into(), err.message.as_bytes());
+}
+
+fn map_conn_error(err: &ConnectionError) -> BrokerError {
+    if let ConnectionError::ApplicationClosed(closed) = err {
+        let reason = String::from_utf8_lossy(&closed.reason).into_owned();
+        let code = closed.error_code.into_inner();
+        if code == u64::from(CLOSE_REVOKED) {
+            return BrokerError::new(
+                BrokerErrorKind::Revoked,
+                if reason.is_empty() {
+                    "peer pairing was revoked on Home".to_owned()
+                } else {
+                    reason
+                },
+            );
+        }
+        if code == u64::from(CLOSE_UNPAIRED) {
+            return BrokerError::new(
+                BrokerErrorKind::Unauthorized,
+                if reason.is_empty() {
+                    "peer is not paired with Home".to_owned()
+                } else {
+                    reason
+                },
+            );
+        }
+        if code == u64::from(CLOSE_UNAVAILABLE) {
+            return BrokerError::new(
+                BrokerErrorKind::Unavailable,
+                if reason.is_empty() {
+                    "Home cloud broker is unavailable".to_owned()
+                } else {
+                    reason
+                },
+            );
+        }
+    }
+    BrokerError::new(
+        BrokerErrorKind::Unavailable,
+        format!("Home cloud-broker connection closed: {err}"),
+    )
+}
+
+fn map_read_exact_error(err: ReadExactError) -> BrokerError {
+    match err {
+        ReadExactError::ReadError(ReadError::ConnectionLost(c)) => map_conn_error(&c),
+        ReadExactError::FinishedEarly(_) => BrokerError::new(
+            BrokerErrorKind::Unavailable,
+            "Home cloud-broker stream closed unexpectedly",
+        ),
+        other => BrokerError::new(
+            BrokerErrorKind::Unavailable,
+            format!("Home cloud-broker read failed: {other}"),
+        ),
+    }
+}
+
+fn map_write_error(err: WriteError) -> BrokerError {
+    match err {
+        WriteError::ConnectionLost(c) => map_conn_error(&c),
+        other => BrokerError::new(
+            BrokerErrorKind::Unavailable,
+            format!("Home cloud-broker write failed: {other}"),
+        ),
+    }
+}
+
+async fn write_frame(
+    send: &mut SendStream,
+    bytes: &[u8],
+) -> std::result::Result<(), BrokerError> {
+    send.write_all(bytes).await.map_err(map_write_error)
+}
+
+async fn read_raw_frame(
+    recv: &mut RecvStream,
+) -> std::result::Result<(u8, Vec<u8>), BrokerError> {
+    let mut hdr = [0u8; HEADER_LEN];
+    recv.read_exact(&mut hdr)
+        .await
+        .map_err(map_read_exact_error)?;
+    let (tag, len) = decode_header(&hdr)
+        .map_err(|e| BrokerError::new(BrokerErrorKind::InvalidRequest, e))?;
+    let n = usize::try_from(len)
+        .map_err(|_| BrokerError::new(BrokerErrorKind::InvalidRequest, "BCB1 frame overflow"))?;
+    let mut body = vec![0u8; n];
+    if n > 0 {
+        recv.read_exact(&mut body)
+            .await
+            .map_err(map_read_exact_error)?;
+    }
+    Ok((tag, body))
+}
+
+async fn send_response(
+    send: &mut SendStream,
+    frame: &ResponseFrame,
+) -> std::result::Result<(), BrokerError> {
+    let bytes = frame
+        .encode()
+        .map_err(|e| BrokerError::new(BrokerErrorKind::InvalidRequest, e))?;
+    write_frame(send, &bytes).await
+}
+
+async fn send_request(
+    send: &mut SendStream,
+    frame: &RequestFrame,
+) -> std::result::Result<(), BrokerError> {
+    let bytes = frame
+        .encode()
+        .map_err(|e| BrokerError::new(BrokerErrorKind::InvalidRequest, e))?;
+    write_frame(send, &bytes).await
+}
+
+impl ProtocolHandler for CloudBrokerService {
+    async fn accept(&self, conn: Connection) -> std::result::Result<(), AcceptError> {
+        let peer = conn.remote_id();
+        if let Err(err) = self.home.lan_peer_auth(peer) {
+            close_for_auth(&conn, &err);
+            return Ok(());
+        }
+        let Ok(Ok((mut send, mut recv))) = tokio::time::timeout(OPEN_TIMEOUT, conn.accept_bi()).await
+        else {
+            conn.close(CLOSE_OK.into(), b"end");
+            return Ok(());
+        };
+        let req = match read_raw_frame(&mut recv).await.and_then(|(tag, body)| {
+            RequestFrame::decode_body(tag, &body)
+                .map_err(|e| BrokerError::new(BrokerErrorKind::InvalidRequest, e))
+        }) {
+            Ok(req) => req,
+            Err(err) => {
+                let _ = send_response(&mut send, &ResponseFrame::Error(err)).await;
+                let _ = send.finish();
+                return Ok(());
+            }
+        };
+        if let Err(err) = self.home.lan_peer_auth(peer) {
+            let _ = send_response(&mut send, &ResponseFrame::Error(err.clone())).await;
+            let _ = send.finish();
+            close_for_auth(&conn, &err);
+            return Ok(());
+        }
+        match req {
+            RequestFrame::ListProviders => {
+                let resp = match self.backend.catalog().await {
+                    Ok(providers) => ResponseFrame::Catalog(ProviderCatalog {
+                        home_id: *self.home.id().as_bytes(),
+                        providers,
+                    }),
+                    Err(err) => ResponseFrame::Error(err),
+                };
+                let _ = send_response(&mut send, &resp).await;
+                let _ = send.finish();
+                let _ = send.stopped().await;
+            }
+            RequestFrame::SubmitJob(header) => {
+                if let Err(err) = self
+                    .handle_submit(&conn, peer, *header, &mut send, recv)
+                    .await
+                {
+                    let _ = send_response(&mut send, &ResponseFrame::Error(err)).await;
+                }
+                let _ = send.finish();
+                let _ = tokio::time::timeout(Duration::from_secs(5), send.stopped()).await;
+            }
+            RequestFrame::Cancel => {
+                let _ = send.finish();
+            }
+        }
+        Ok(())
+    }
+}
+
+fn validate_submit(header: &SubmitHeader) -> std::result::Result<(), BrokerError> {
+    let bad = |msg: &str| BrokerError::new(BrokerErrorKind::InvalidRequest, msg);
+    if header.selection.provider.is_empty() || header.selection.preset.is_empty() {
+        return Err(bad("provider and preset are required"));
+    }
+    if header.selection.count == 0
+        || header.selection.count > ba_protocol::farm::MAX_PEERS as u32
+    {
+        return Err(BrokerError::new(
+            BrokerErrorKind::InvalidRequest,
+            format!(
+                "expected 1 to {} cloud machines, got {}",
+                ba_protocol::farm::MAX_PEERS,
+                header.selection.count
+            ),
+        ));
+    }
+    if header.spec.recipe.product != Product::Sequence {
+        return Err(bad("forwarded cloud renders require render.sequence"));
+    }
+    if header.spec.worker.is_some() {
+        return Err(bad("forwarded cloud renders cannot pin --worker"));
+    }
+    if header.spec.recipe.dimensions().is_none() {
+        return Err(bad("invalid render recipe dimensions or samples"));
+    }
+    if header.spec.frames.is_empty() {
+        return Err(bad("render job must include at least one frame"));
+    }
+    if header.spec.calibration == Calibration::Strict && header.selection.count < 2 {
+        return Err(bad(
+            "strict calibration on a forwarded cloud render requires at least 2 cloud workers for cross-checking",
+        ));
+    }
+    if header.scene_len == 0 || header.scene_len > MAX_SCENE as u64 {
+        return Err(BrokerError::new(
+            BrokerErrorKind::InvalidRequest,
+            format!("invalid scene payload length {}", header.scene_len),
+        ));
+    }
+    Ok(())
+}
+
+async fn recv_to_file_hashed(
+    recv: &mut RecvStream,
+    file: &mut std::fs::File,
+    mut remaining: u64,
+) -> std::result::Result<[u8; 32], BrokerError> {
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; IO_CHUNK];
+    while remaining > 0 {
+        let want = usize::try_from(remaining.min(buf.len() as u64)).unwrap_or(buf.len());
+        recv.read_exact(&mut buf[..want])
+            .await
+            .map_err(map_read_exact_error)?;
+        hasher.update(&buf[..want]);
+        file.write_all(&buf[..want]).map_err(|e| {
+            BrokerError::new(
+                BrokerErrorKind::Unavailable,
+                format!("failed to stage forwarded scene on Home: {e}"),
+            )
+        })?;
+        remaining -= want as u64;
+    }
+    file.flush().map_err(|e| {
+        BrokerError::new(
+            BrokerErrorKind::Unavailable,
+            format!("failed to flush staged scene on Home: {e}"),
+        )
+    })?;
+    file.seek(SeekFrom::Start(0)).map_err(|e| {
+        BrokerError::new(
+            BrokerErrorKind::Unavailable,
+            format!("failed to rewind staged scene on Home: {e}"),
+        )
+    })?;
+    Ok(hasher.finalize().into())
+}
+
+async fn recv_bytes_hashed(
+    recv: &mut RecvStream,
+    len: u64,
+) -> std::result::Result<(Vec<u8>, [u8; 32]), BrokerError> {
+    let n = usize::try_from(len)
+        .map_err(|_| BrokerError::new(BrokerErrorKind::InvalidRequest, "payload size overflow"))?;
+    let mut out = vec![0u8; n];
+    if n > 0 {
+        recv.read_exact(&mut out)
+            .await
+            .map_err(map_read_exact_error)?;
+    }
+    let digest = sha256(&out);
+    Ok((out, digest))
+}
+
+impl CloudBrokerService {
+    async fn handle_submit(
+        &self,
+        conn: &Connection,
+        peer: EndpointId,
+        header: SubmitHeader,
+        send: &mut SendStream,
+        mut recv: RecvStream,
+    ) -> std::result::Result<(), BrokerError> {
+        validate_submit(&header)?;
+
+        let mut total_bytes = header.scene_len;
+        for ext in &header.ext_bundles {
+            total_bytes = total_bytes.checked_add(ext.len).ok_or_else(|| {
+                BrokerError::new(BrokerErrorKind::InvalidRequest, "bundle length overflow")
+            })?;
+        }
+        let available = self.home.available_bytes().map_err(|e| {
+            BrokerError::new(
+                BrokerErrorKind::Unavailable,
+                format!("cannot inspect Home disk space: {e}"),
+            )
+        })?;
+        if total_bytes > available {
+            return Err(BrokerError::new(
+                BrokerErrorKind::DiskFull,
+                format!(
+                    "insufficient disk space on Home to stage forwarded render: need {total_bytes} bytes, {available} available"
+                ),
+            ));
+        }
+
+        // Preflight provider, preset, credential readiness, and unified ledger
+        // headroom BEFORE the peer uploads the scene over the LAN.
+        let _summary = self
+            .backend
+            .preflight(peer, header.selection.clone())
+            .await?;
+
+        std::fs::create_dir_all(&self.stage_dir).map_err(|e| {
+            BrokerError::new(
+                BrokerErrorKind::Unavailable,
+                format!("cannot create Home staging directory: {e}"),
+            )
+        })?;
+        let mut scene_file = tempfile::tempfile_in(&self.stage_dir).map_err(|e| {
+            BrokerError::new(
+                BrokerErrorKind::Unavailable,
+                format!("cannot create Home staging file: {e}"),
+            )
+        })?;
+
+        send_response(send, &ResponseFrame::UploadReady).await?;
+
+        let actual_scene_sha =
+            recv_to_file_hashed(&mut recv, &mut scene_file, header.scene_len).await?;
+        if actual_scene_sha != header.scene_sha256 {
+            return Err(BrokerError::new(
+                BrokerErrorKind::InvalidRequest,
+                format!(
+                    "forwarded scene SHA-256 mismatch: expected {}, got {}",
+                    hex::encode(header.scene_sha256),
+                    hex::encode(actual_scene_sha)
+                ),
+            ));
+        }
+
+        // Stage any peer-shipped BAEXTB01 extension bundles into a private
+        // per-job directory so Home distributes them via its existing
+        // single-upload + P2P swarm path.
+        let mut spec = header.spec;
+        let _ext_tempdir = if !header.ext_bundles.is_empty() {
+            let dir = tempfile::Builder::new()
+                .prefix("peer-ext-")
+                .tempdir_in(&self.stage_dir)
+                .map_err(|e| {
+                    BrokerError::new(
+                        BrokerErrorKind::Unavailable,
+                        format!("cannot create extension staging dir on Home: {e}"),
+                    )
+                })?;
+            for meta in &header.ext_bundles {
+                let (bytes, actual_sha) = recv_bytes_hashed(&mut recv, meta.len).await?;
+                if actual_sha != meta.sha256 {
+                    return Err(BrokerError::new(
+                        BrokerErrorKind::InvalidRequest,
+                        format!(
+                            "forwarded extension '{}' SHA-256 mismatch: expected {}, got {}",
+                            meta.id,
+                            hex::encode(meta.sha256),
+                            hex::encode(actual_sha)
+                        ),
+                    ));
+                }
+                let parsed = crate::ext::parse_bundle(bytes).map_err(|e| {
+                    BrokerError::new(
+                        BrokerErrorKind::InvalidRequest,
+                        format!("invalid forwarded extension bundle '{}': {e:#}", meta.id),
+                    )
+                })?;
+                if parsed.id != meta.id {
+                    return Err(BrokerError::new(
+                        BrokerErrorKind::InvalidRequest,
+                        format!(
+                            "forwarded extension bundle ID mismatch: header '{}', bundle '{}'",
+                            meta.id, parsed.id
+                        ),
+                    ));
+                }
+                let unpacked = crate::ext::unpack_and_cache(
+                    dir.path(),
+                    &parsed.id,
+                    parsed.blake3,
+                    &parsed.bytes,
+                )
+                .map_err(|e| {
+                    BrokerError::new(
+                        BrokerErrorKind::InvalidRequest,
+                        format!("failed to unpack forwarded extension '{}': {e:#}", meta.id),
+                    )
+                })?;
+                spec.extensions.sources.insert(
+                    0,
+                    ExtSource {
+                        id: parsed.id,
+                        source: unpacked.to_string_lossy().into_owned(),
+                        target: (!parsed.target.is_empty()).then_some(parsed.target),
+                    },
+                );
+            }
+            Some(dir)
+        } else {
+            None
+        };
+
+        // Re-check peer trust after the upload completes.
+        self.home.lan_peer_auth(peer)?;
+
+        // Watch for explicit Cancel frame, stream close/reset, QUIC disconnect,
+        // or mid-job revocation of the requesting peer.
+        let cancel = CancellationToken::new();
+        let revoked_err: Arc<std::sync::Mutex<Option<BrokerError>>> = Arc::default();
+        let watcher = {
+            let cancel = cancel.clone();
+            let conn = conn.clone();
+            let home = self.home.clone();
+            let revoked_err = revoked_err.clone();
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(REVOCATION_POLL);
+                loop {
+                    tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        _ = conn.closed() => {
+                            cancel.cancel();
+                            break;
+                        }
+                        frame = read_raw_frame(&mut recv) => {
+                            let _ = frame;
+                            cancel.cancel();
+                            break;
+                        }
+                        _ = tick.tick() => {
+                            if let Err(err) = home.lan_peer_auth(peer) {
+                                *revoked_err.lock().unwrap() = Some(err);
+                                cancel.cancel();
+                                break;
+                            }
+                        }
+                    }
+                }
+            })
+        };
+
+        let cancel_reason = || {
+            revoked_err.lock().unwrap().clone().unwrap_or_else(|| {
+                BrokerError::new(
+                    BrokerErrorKind::Cancelled,
+                    "forwarded cloud render cancelled",
+                )
+            })
+        };
+
+        let lease = match self
+            .backend
+            .acquire(peer, header.selection.clone(), cancel.clone())
+            .await
+        {
+            Ok(lease) => lease,
+            Err(err) => {
+                cancel.cancel();
+                let _ = watcher.await;
+                return Err(if err.kind == BrokerErrorKind::Cancelled {
+                    cancel_reason()
+                } else {
+                    err
+                });
+            }
+        };
+
+        if cancel.is_cancelled() {
+            let _ = lease.guard.finish(false).await;
+            let _ = watcher.await;
+            return Err(cancel_reason());
+        }
+
+        let AcquiredLease {
+            session,
+            document,
+            invite_ids,
+            image,
+            reused_pods,
+            diagnostics,
+            guard,
+        } = lease;
+
+        let run_result: std::result::Result<CompleteInfo, BrokerError> = async {
+            self.home.lan_peer_auth(peer)?;
+            // Forwarded jobs always run with skip_home = true because there is
+            // no local Blender actor on Home for the peer's session.
+            let permit = self
+                .home
+                .permit_with_options(&session, document, &invite_ids, true)
+                .map_err(|e| {
+                    BrokerError::new(
+                        BrokerErrorKind::Unavailable,
+                        format!("Home could not issue cloud render permit: {e:#}"),
+                    )
+                })?;
+
+            spec.session = session;
+            spec.job = None;
+            spec.worker = None;
+            let total = spec.frames.len() as u32;
+            let scene_len = header.scene_len;
+            let home_for_start = self.home.clone();
+            let started = tokio::task::spawn_blocking(move || {
+                home_for_start.start_cloud_stream(spec, None, &permit, scene_len, scene_file)
+            })
+            .await
+            .map_err(|e| {
+                BrokerError::new(
+                    BrokerErrorKind::Unavailable,
+                    format!("Home scene staging task failed: {e}"),
+                )
+            })?;
+
+            let mut run = match started {
+                Ok(Some(run)) => run,
+                Ok(None) => {
+                    return Err(BrokerError::new(
+                        BrokerErrorKind::Unavailable,
+                        "Home could not start forwarded cloud run: leased cloud workers were not ready or compatible",
+                    ));
+                }
+                Err(err) if err.is::<crate::ext::MissingExtensionsError>() => {
+                    let missing = err.downcast_ref::<crate::ext::MissingExtensionsError>().unwrap();
+                    let hint = ba_protocol::farm::ext::format_missing_hint(&missing.missing);
+                    return Err(BrokerError::new(
+                        BrokerErrorKind::MissingExtension,
+                        format!("{missing}\n{hint}"),
+                    ));
+                }
+                Err(err) => {
+                    return Err(BrokerError::new(
+                        BrokerErrorKind::RenderFailed,
+                        format!("Home failed to start forwarded cloud run: {err:#}"),
+                    ));
+                }
+            };
+
+            if let Some(label) = &header.scene_label {
+                run.set_scene_label(label);
+            }
+            let run_id = run.id();
+
+            send_response(
+                send,
+                &ResponseFrame::Accepted(AcceptedInfo {
+                    job_id: run_id,
+                    image,
+                    pods: invite_ids.len() as u32,
+                    reused_pods,
+                }),
+            )
+            .await?;
+
+            for diag in &diagnostics {
+                send_response(send, &ResponseFrame::Diagnostic(diag.clone())).await?;
+            }
+
+            let mut delivered = 0u32;
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => {
+                        self.home.cancel(run_id);
+                        return Err(cancel_reason());
+                    }
+                    ev = run.next() => {
+                        match ev {
+                            Ok(Event::Verified { unit, png, elapsed_ms, done }) => {
+                                let meta = VerifiedFrameMeta {
+                                    unit,
+                                    elapsed_ms,
+                                    done,
+                                    total,
+                                    len: png.len() as u64,
+                                    sha256: sha256(&png),
+                                };
+                                if let Err(err) = send_response(send, &ResponseFrame::VerifiedFrame(meta)).await {
+                                    self.home.cancel(run_id);
+                                    return Err(err);
+                                }
+                                if let Err(err) = write_frame(send, &png).await {
+                                    self.home.cancel(run_id);
+                                    return Err(err);
+                                }
+                                delivered = done;
+                            }
+                            Ok(Event::Complete) => {
+                                let mut out_diags = diagnostics.clone();
+                                if let Some(refusal) = run.refusal() {
+                                    out_diags.push(refusal.to_string());
+                                }
+                                return Ok(CompleteInfo {
+                                    mixed_device: run.mixed(),
+                                    verified_frames: delivered,
+                                    diagnostics: out_diags,
+                                });
+                            }
+                            Ok(Event::Render { .. }) => {
+                                self.home.cancel(run_id);
+                                return Err(BrokerError::new(
+                                    BrokerErrorKind::RenderFailed,
+                                    "unexpected local render request on forwarded cloud-only run",
+                                ));
+                            }
+                            Err(err) => {
+                                let refusal = run.refusal();
+                                self.home.cancel(run_id);
+                                let msg = match refusal {
+                                    Some(detail) => format!("{err:#} (detail: {detail})"),
+                                    None => format!("{err:#}"),
+                                };
+                                return Err(BrokerError::new(BrokerErrorKind::RenderFailed, msg));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .await;
+
+        let committed = run_result.is_ok();
+        cancel.cancel();
+        let _ = watcher.await;
+        if let Err(cleanup_err) = guard.finish(committed).await {
+            eprintln!("ba-farm: cloud-broker lease cleanup failed: {cleanup_err:#}");
+            if committed {
+                return Err(BrokerError::new(
+                    BrokerErrorKind::Unavailable,
+                    format!("cloud lease cleanup failed on Home: {cleanup_err:#}"),
+                ));
+            }
+        }
+        let complete = run_result?;
+        send_response(send, &ResponseFrame::Complete(complete)).await
+    }
+}
+
+/// Dial Home's `baku/cloud-broker/1` ALPN using the peer's existing `iroh`
+/// endpoint and route policy.
+pub async fn connect(
+    network: Network,
+    ep: &Endpoint,
+    mut home_addr: EndpointAddr,
+    wait: Duration,
+) -> std::result::Result<Connection, BrokerError> {
+    if home_addr.addrs.len() > 16 || ep.id() == home_addr.id {
+        return Err(BrokerError::new(
+            BrokerErrorKind::InvalidRequest,
+            "invalid paired Home endpoint address",
+        ));
+    }
+    #[cfg(feature = "test-hooks")]
+    if crate::endpoint::is_direct_blocked(ep.id(), home_addr.id) {
+        return Err(BrokerError::new(
+            BrokerErrorKind::Unavailable,
+            "direct link to paired Home is partitioned",
+        ));
+    }
+    home_addr.addrs.retain(|a| network.permitted(a));
+    if home_addr.is_empty() && !network.mdns {
+        return Err(BrokerError::new(
+            BrokerErrorKind::Unavailable,
+            "no permitted route to paired Home",
+        ));
+    }
+    let expected = home_addr.id;
+    let conn = tokio::time::timeout(wait, ep.connect(home_addr, ALPN))
+        .await
+        .map_err(|_| {
+            BrokerError::new(
+                BrokerErrorKind::Unavailable,
+                format!("timed out connecting to paired Home {expected}"),
+            )
+        })?
+        .map_err(|err| {
+            if let iroh::endpoint::ConnectError::Connection { source, .. } = &err {
+                return map_conn_error(source);
+            }
+            BrokerError::new(
+                BrokerErrorKind::Unavailable,
+                format!("cannot connect to paired Home {expected}: {err}"),
+            )
+        })?;
+    if conn.remote_id() != expected {
+        conn.close(CLOSE_UNPAIRED.into(), b"identity mismatch");
+        return Err(BrokerError::new(
+            BrokerErrorKind::Unauthorized,
+            "paired Home identity mismatch",
+        ));
+    }
+    Ok(conn)
+}
+
+/// Query a paired Home's strictly non-secret cloud provider catalog.
+pub async fn list_providers(
+    network: Network,
+    ep: &Endpoint,
+    home_addr: EndpointAddr,
+) -> std::result::Result<ProviderCatalog, BrokerError> {
+    let conn = connect(network, ep, home_addr, CONNECT_TIMEOUT).await?;
+    let (mut send, mut recv) = conn.open_bi().await.map_err(|e| map_conn_error(&e))?;
+    send_request(&mut send, &RequestFrame::ListProviders).await?;
+    let _ = send.finish();
+    let (tag, body) = read_raw_frame(&mut recv).await?;
+    let resp = ResponseFrame::decode_body(tag, &body)
+        .map_err(|e| BrokerError::new(BrokerErrorKind::InvalidRequest, e))?;
+    conn.close(CLOSE_OK.into(), b"end");
+    match resp {
+        ResponseFrame::Catalog(cat) => Ok(cat),
+        ResponseFrame::Error(err) => Err(err),
+        other => Err(BrokerError::new(
+            BrokerErrorKind::InvalidRequest,
+            format!("unexpected response to ListProviders: {other:?}"),
+        )),
+    }
+}
+
+/// Scene payload supplied to [`submit_job`].
+pub enum SceneSource {
+    Bytes(Vec<u8>),
+    File(PathBuf),
+}
+
+/// One packed `BAEXTB01` extension bundle supplied to [`submit_job`].
+#[derive(Clone, Debug)]
+pub struct SubmitExtBundle {
+    pub id: String,
+    pub target: String,
+    pub bytes: Arc<Vec<u8>>,
+}
+
+/// Request passed to [`submit_job`].
+pub struct SubmitRequest {
+    pub selection: CloudSelection,
+    pub scene_label: Option<String>,
+    pub spec: RunSpec,
+    pub scene: SceneSource,
+    pub ext_bundles: Vec<SubmitExtBundle>,
+}
+
+/// Streaming events delivered to the caller of [`submit_job`].
+#[derive(Debug)]
+pub enum ClientEvent {
+    Accepted(AcceptedInfo),
+    VerifiedFrame {
+        meta: VerifiedFrameMeta,
+        data: Vec<u8>,
+    },
+    Diagnostic(String),
+}
+
+/// Final outcome of [`submit_job`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubmitOutcome {
+    pub accepted: AcceptedInfo,
+    pub complete: CompleteInfo,
+}
+
+async fn hash_scene(scene: &SceneSource) -> std::result::Result<(u64, [u8; 32]), BrokerError> {
+    match scene {
+        SceneSource::Bytes(b) => Ok((b.len() as u64, sha256(b))),
+        SceneSource::File(path) => {
+            let mut file = tokio::fs::File::open(path).await.map_err(|e| {
+                BrokerError::new(
+                    BrokerErrorKind::InvalidRequest,
+                    format!("cannot open scene file {}: {e}", path.display()),
+                )
+            })?;
+            let mut hasher = Sha256::new();
+            let mut buf = vec![0u8; IO_CHUNK];
+            let mut total = 0u64;
+            loop {
+                let n = file.read(&mut buf).await.map_err(|e| {
+                    BrokerError::new(
+                        BrokerErrorKind::InvalidRequest,
+                        format!("cannot read scene file {}: {e}", path.display()),
+                    )
+                })?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+                total = total.checked_add(n as u64).ok_or_else(|| {
+                    BrokerError::new(BrokerErrorKind::InvalidRequest, "scene size overflow")
+                })?;
+            }
+            Ok((total, hasher.finalize().into()))
+        }
+    }
+}
+
+async fn write_scene(
+    send: &mut SendStream,
+    scene: &SceneSource,
+    expected_len: u64,
+) -> std::result::Result<(), BrokerError> {
+    match scene {
+        SceneSource::Bytes(b) => write_frame(send, b).await,
+        SceneSource::File(path) => {
+            let mut file = tokio::fs::File::open(path).await.map_err(|e| {
+                BrokerError::new(
+                    BrokerErrorKind::InvalidRequest,
+                    format!("cannot open scene file {}: {e}", path.display()),
+                )
+            })?;
+            let mut buf = vec![0u8; IO_CHUNK];
+            let mut sent = 0u64;
+            loop {
+                let n = file.read(&mut buf).await.map_err(|e| {
+                    BrokerError::new(
+                        BrokerErrorKind::InvalidRequest,
+                        format!("cannot read scene file {}: {e}", path.display()),
+                    )
+                })?;
+                if n == 0 {
+                    break;
+                }
+                write_frame(send, &buf[..n]).await?;
+                sent += n as u64;
+            }
+            if sent != expected_len {
+                return Err(BrokerError::new(
+                    BrokerErrorKind::InvalidRequest,
+                    format!(
+                        "scene file changed size during upload: expected {expected_len}, sent {sent}"
+                    ),
+                ));
+            }
+            let _ = send.flush().await;
+            Ok(())
+        }
+    }
+}
+
+/// Submit a cloud render job from a paired LAN peer to Home's cloud broker.
+///
+/// Every returned frame is SHA-256 verified against Home's `VerifiedFrameMeta`
+/// before `on_event` is called. Cancelling `cancel` sends a `Cancel` frame and
+/// closes the connection so Home cancels the run and retires leased pods.
+pub async fn submit_job<F>(
+    network: Network,
+    ep: &Endpoint,
+    home_addr: EndpointAddr,
+    req: SubmitRequest,
+    cancel: CancellationToken,
+    mut on_event: F,
+) -> std::result::Result<SubmitOutcome, BrokerError>
+where
+    F: FnMut(ClientEvent) -> std::result::Result<(), BrokerError>,
+{
+    let (scene_len, scene_sha256) = hash_scene(&req.scene).await?;
+    let ext_meta: Vec<PackedExtMeta> = req
+        .ext_bundles
+        .iter()
+        .map(|b| PackedExtMeta {
+            id: b.id.clone(),
+            target: b.target.clone(),
+            len: b.bytes.len() as u64,
+            sha256: sha256(&b.bytes),
+        })
+        .collect();
+    let header = SubmitHeader {
+        selection: req.selection,
+        scene_label: req.scene_label,
+        spec: req.spec,
+        scene_len,
+        scene_sha256,
+        ext_bundles: ext_meta,
+    };
+    let conn = connect(network, ep, home_addr, CONNECT_TIMEOUT).await?;
+    let (mut send, mut recv) = conn.open_bi().await.map_err(|e| map_conn_error(&e))?;
+    send_request(&mut send, &RequestFrame::SubmitJob(Box::new(header))).await?;
+
+    // Wait for Home's pre-upload admission (auth, provider, preset, budget, disk).
+    let (tag, body) = tokio::select! {
+        _ = cancel.cancelled() => {
+            let _ = send_request(&mut send, &RequestFrame::Cancel).await;
+            conn.close(CLOSE_OK.into(), b"cancelled");
+            return Err(BrokerError::new(BrokerErrorKind::Cancelled, "forwarded cloud render cancelled"));
+        }
+        res = read_raw_frame(&mut recv) => res?,
+    };
+    match ResponseFrame::decode_body(tag, &body)
+        .map_err(|e| BrokerError::new(BrokerErrorKind::InvalidRequest, e))?
+    {
+        ResponseFrame::UploadReady => {}
+        ResponseFrame::Error(err) => {
+            conn.close(CLOSE_OK.into(), b"end");
+            return Err(err);
+        }
+        other => {
+            conn.close(CLOSE_OK.into(), b"end");
+            return Err(BrokerError::new(
+                BrokerErrorKind::InvalidRequest,
+                format!("expected UploadReady from Home, got {other:?}"),
+            ));
+        }
+    }
+
+    // Stream scene bytes + extension bundles (keep `send` open for Cancel).
+    let upload = async {
+        write_scene(&mut send, &req.scene, scene_len).await?;
+        for ext in &req.ext_bundles {
+            write_frame(&mut send, &ext.bytes).await?;
+        }
+        Ok::<(), BrokerError>(())
+    };
+    tokio::select! {
+        _ = cancel.cancelled() => {
+            conn.close(CLOSE_OK.into(), b"cancelled");
+            return Err(BrokerError::new(BrokerErrorKind::Cancelled, "forwarded cloud render cancelled during upload"));
+        }
+        res = upload => res?,
+    }
+
+    let mut accepted: Option<AcceptedInfo> = None;
+    loop {
+        let (tag, body) = tokio::select! {
+            _ = cancel.cancelled() => {
+                let _ = send_request(&mut send, &RequestFrame::Cancel).await;
+                let _ = send.finish();
+                conn.close(CLOSE_OK.into(), b"cancelled");
+                return Err(BrokerError::new(BrokerErrorKind::Cancelled, "forwarded cloud render cancelled"));
+            }
+            res = read_raw_frame(&mut recv) => res?,
+        };
+        let frame = ResponseFrame::decode_body(tag, &body)
+            .map_err(|e| BrokerError::new(BrokerErrorKind::InvalidRequest, e))?;
+        match frame {
+            ResponseFrame::Accepted(info) => {
+                accepted = Some(info.clone());
+                on_event(ClientEvent::Accepted(info))?;
+            }
+            ResponseFrame::Diagnostic(msg) => {
+                on_event(ClientEvent::Diagnostic(msg))?;
+            }
+            ResponseFrame::VerifiedFrame(meta) => {
+                let (data, actual_sha) = tokio::select! {
+                    _ = cancel.cancelled() => {
+                        let _ = send_request(&mut send, &RequestFrame::Cancel).await;
+                        conn.close(CLOSE_OK.into(), b"cancelled");
+                        return Err(BrokerError::new(BrokerErrorKind::Cancelled, "forwarded cloud render cancelled"));
+                    }
+                    res = recv_bytes_hashed(&mut recv, meta.len) => res?,
+                };
+                if actual_sha != meta.sha256 {
+                    let _ = send_request(&mut send, &RequestFrame::Cancel).await;
+                    conn.close(CLOSE_OK.into(), b"corrupt frame");
+                    return Err(BrokerError::new(
+                        BrokerErrorKind::RenderFailed,
+                        format!(
+                            "verified frame {} SHA-256 mismatch: expected {}, got {}",
+                            meta.unit.frame,
+                            hex::encode(meta.sha256),
+                            hex::encode(actual_sha)
+                        ),
+                    ));
+                }
+                if let Err(err) = on_event(ClientEvent::VerifiedFrame { meta, data }) {
+                    let _ = send_request(&mut send, &RequestFrame::Cancel).await;
+                    conn.close(CLOSE_OK.into(), b"client error");
+                    return Err(err);
+                }
+            }
+            ResponseFrame::Complete(complete) => {
+                let _ = send.finish();
+                conn.close(CLOSE_OK.into(), b"end");
+                let accepted = accepted.ok_or_else(|| {
+                    BrokerError::new(
+                        BrokerErrorKind::InvalidRequest,
+                        "Home sent Complete before Accepted",
+                    )
+                })?;
+                return Ok(SubmitOutcome { accepted, complete });
+            }
+            ResponseFrame::Error(err) => {
+                let _ = send.finish();
+                conn.close(CLOSE_OK.into(), b"end");
+                return Err(err);
+            }
+            other => {
+                conn.close(CLOSE_OK.into(), b"protocol");
+                return Err(BrokerError::new(
+                    BrokerErrorKind::InvalidRequest,
+                    format!("unexpected frame from Home: {other:?}"),
+                ));
+            }
+        }
+    }
+}

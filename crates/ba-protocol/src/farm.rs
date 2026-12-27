@@ -3,6 +3,7 @@
 use crate::CommandError;
 use serde::{Deserialize, Serialize};
 
+pub mod cloud_broker;
 pub mod ext;
 pub mod linked;
 pub mod sim_bundle;
@@ -103,7 +104,7 @@ pub enum Calibration {
     Off,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RunSpec {
     /// A resolved public ID only. Selectors never cross the scheduling fence.

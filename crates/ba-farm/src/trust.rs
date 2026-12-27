@@ -308,6 +308,16 @@ impl Trust {
             .is_some_and(|entry| self.entry_admitted(entry))
     }
 
+    /// Whether `peer` has a durable revocation tombstone and is not currently admitted.
+    pub fn is_revoked(&self, peer: EndpointId) -> bool {
+        !self.admitted(peer)
+            && self
+                .state
+                .peers
+                .iter()
+                .any(|entry| entry.id == peer && entry.revoked_at.is_some())
+    }
+
     /// Whether an unexpired invitation or pinned pairing for `peer` is outstanding.
     pub fn pending(&self, peer: EndpointId) -> bool {
         if self

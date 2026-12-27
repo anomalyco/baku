@@ -3,7 +3,9 @@
 //! touch identity state, or open an iroh endpoint.
 mod admin;
 mod child;
+mod cloud_broker;
 mod ipc;
+pub use cloud_broker::capture_home_keys;
 mod launcher;
 mod linked;
 #[cfg(target_os = "linux")]
@@ -622,6 +624,7 @@ async fn listen(
     network: Network,
     port_file: &Path,
     reads: watch::Service,
+    cloud: ba_farm::cloud_broker::CloudBrokerService,
 ) -> Result<ba_farm::home::Server> {
     let port = match fs::read_to_string(port_file) {
         Ok(text) => text
@@ -631,7 +634,7 @@ async fn listen(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
         Err(e) => return Err(e.into()),
     };
-    let register = |r| reads.clone().register(r);
+    let register = |r| cloud.clone().register(reads.clone().register(r));
     let server = match home.listen_with(network, port, register).await {
         Ok(server) => server,
         Err(e)
@@ -748,8 +751,20 @@ impl Broker {
         let reads = self
             .policy
             .watch_service(self.root.clone(), ba_farm::watch::Peers::home(home.clone()))?;
+        let cloud_service = ba_farm::cloud_broker::CloudBrokerService::new(
+            home.clone(),
+            Arc::new(cloud_broker::HomeCloudBackend::new(self.root.clone())),
+            cloud_broker::stage_dir(&self.state),
+        );
         let network = self.policy.network();
-        let server = listen(&home, network, &self.state.join("home.port"), reads.clone()).await?;
+        let server = listen(
+            &home,
+            network,
+            &self.state.join("home.port"),
+            reads.clone(),
+            cloud_service,
+        )
+        .await?;
         if self.primary {
             reads.proxy(server.endpoint(), self.policy.peer_names)?;
         }
@@ -893,7 +908,7 @@ impl Broker {
         Ok(home.active() && self.upgrade.pending())
     }
 
-    async fn worker(mut self, trust: Trust) -> Result<bool> {
+    async fn worker(mut self, trust: Trust, session_cap: Hash) -> Result<bool> {
         let upgrade = self.upgrade.clone();
         let cfg = self.config;
         let mut devices = self
@@ -925,9 +940,26 @@ impl Broker {
         let endpoint = worker.endpoint();
         let router = reads.clone().register(worker.seed_router()).spawn();
         if self.primary {
-            reads.proxy(endpoint, self.policy.peer_names.clone())?;
+            reads.proxy(endpoint.clone(), self.policy.peer_names.clone())?;
             self.upgrade.running.publish(&self.root, false)?;
         }
+        let pending_forwards = cloud_broker::PendingForwards::default();
+        let forward_home: Arc<std::sync::Mutex<Option<ba_farm::iroh::EndpointAddr>>> =
+            Arc::new(std::sync::Mutex::new(
+                worker
+                    .is_paired()
+                    .then(|| worker.pinned_home_endpoint())
+                    .flatten(),
+            ));
+        let sessions = ipc::Listener::bind(farm::cloud_forward_path(&self.root), session_cap)?;
+        sessions.worker_sessions(
+            self.root.clone(),
+            cloud_broker::stage_dir(&self.state),
+            worker.network(),
+            endpoint,
+            forward_home.clone(),
+            pending_forwards.clone(),
+        );
         respond_ready(self.activate)?;
         let mut draining = false;
         let mut attempts = JoinSet::new();
@@ -1027,6 +1059,7 @@ impl Broker {
                         match worker.connect(Some(ticket)).await {
                             Ok(session) => {
                                 admin::enabled(true)?;
+                                *forward_home.lock().unwrap() = worker.pinned_home_endpoint();
                                 resume = true;
                                 started = Instant::now();
                                 let peer = worker.clone();
@@ -1037,8 +1070,54 @@ impl Broker {
                             Err(e) => Reply::Rejected(sanitize_ticket_error(&e, ticket)),
                         }
                     }
+                    Admin::CloudProviders => {
+                        if !worker.is_paired() {
+                            Reply::Rejected(
+                                "this machine is not paired with a Home broker; run `ba worker join` first"
+                                    .to_owned(),
+                            )
+                        } else if let Some(home_addr) = worker.pinned_home_endpoint() {
+                            *forward_home.lock().unwrap() = Some(home_addr.clone());
+                            match ba_farm::cloud_broker::list_providers(
+                                worker.network(),
+                                &worker.endpoint(),
+                                home_addr,
+                            )
+                            .await
+                            {
+                                Ok(cat) => match cat.encode_le() {
+                                    Ok(bytes) => Reply::CloudProviders(bytes),
+                                    Err(e) => Reply::Rejected(e),
+                                },
+                                Err(err) => Reply::Rejected(err.to_string()),
+                            }
+                        } else {
+                            Reply::Rejected(
+                                "paired Home endpoint address is unavailable".to_owned(),
+                            )
+                        }
+                    }
+                    Admin::CloudForwardPrepare(raw) => {
+                        if !worker.is_paired() {
+                            Reply::Rejected(
+                                "this machine is not paired with a Home broker; run `ba worker join` first"
+                                    .to_owned(),
+                            )
+                        } else if let Some(home_addr) = worker.pinned_home_endpoint() {
+                            *forward_home.lock().unwrap() = Some(home_addr);
+                            match ba_farm::cloud_broker::CloudSelection::decode_le(raw) {
+                                Ok(sel) => Reply::Permit(pending_forwards.insert(sel)),
+                                Err(e) => Reply::Rejected(e),
+                            }
+                        } else {
+                            Reply::Rejected(
+                                "paired Home endpoint address is unavailable".to_owned(),
+                            )
+                        }
+                    }
                     Admin::Revoke { id } => match worker.revoke(id) {
                         Ok(true) => {
+                            *forward_home.lock().unwrap() = None;
                             revoked = true;
                             admin::disable_if_idle(&self.root, &self.base, Role::Worker)?;
                             Reply::Ok
@@ -1296,11 +1375,13 @@ fn run(role: Role, activate: bool, options: BrokerOptions, upgrade: Arc<Upgrade>
     let rt = broker_runtime()?;
     let result = match role {
         Role::Home => rt.block_on(broker.home(trust, session_cap)),
-        Role::Worker => rt.block_on(broker.worker(trust)),
+        Role::Worker => rt.block_on(broker.worker(trust, session_cap)),
     };
     let mut owned = vec![endpoints.admin];
     if role == Role::Home {
         owned.push(farm::session_path(&root));
+    } else {
+        owned.push(farm::cloud_forward_path(&root));
     }
     if endpoints.primary {
         owned.push(farm::watch_path(&root));
@@ -1454,6 +1535,9 @@ pub fn entry_with_args(args: &[String]) -> Result<()> {
                     let target = upgrade.target.get().context("missing replacement")?;
                     let mut cmd = std::process::Command::new(target);
                     admin::scrub(&mut cmd);
+                    if role == Role::Home {
+                        cloud_broker::apply_home_keys(&mut cmd);
+                    }
                     cmd.args([mode, "--resume"]).args(flags);
                     use std::os::unix::process::CommandExt;
                     return Err(cmd.exec().into());
@@ -1723,12 +1807,20 @@ async fn occupied_home_port_is_replaced_only_without_existing_routes() -> Result
         dir.path().join("runs"),
         vec![cohort],
     )?;
+    let cloud = || {
+        ba_farm::cloud_broker::CloudBrokerService::new(
+            home.clone(),
+            Arc::new(cloud_broker::HomeCloudBackend::new(dir.path().into())),
+            cloud_broker::stage_dir(dir.path()),
+        )
+    };
     fs::write(&port_file, port.to_string())?;
     let server = listen(
         &home,
         net,
         &port_file,
         watch::Service::new(dir.path().into(), ba_farm::watch::Peers::home(home.clone())),
+        cloud(),
     )
     .await?;
     assert_ne!(server.port()?, port);
@@ -1742,7 +1834,8 @@ async fn occupied_home_port_is_replaced_only_without_existing_routes() -> Result
             &home,
             net,
             &port_file,
-            watch::Service::new(dir.path().into(), ba_farm::watch::Peers::home(home.clone()))
+            watch::Service::new(dir.path().into(), ba_farm::watch::Peers::home(home.clone())),
+            cloud(),
         )
         .await
         .is_err()
