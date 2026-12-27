@@ -861,6 +861,7 @@ pub(super) struct SequenceFarm {
     /// Captured before `Client::run` consumes the one-shot thread-local cloud permit.
     pub skip_home: bool,
     wait_for_worker: bool,
+    wait_ticket: Option<WaitTicket>,
     extensions: ba_protocol::farm::ext::ExtRunSpec,
 }
 
@@ -957,7 +958,7 @@ impl SequenceFarm {
         let pinned_id = self.worker.as_ref().map(|w| w.id.clone());
         let completed = match run_with_worker_retry(
             eng,
-            self.directory(),
+            self.stage.path(),
             self.recipe,
             &missing,
             chunk_size as u32,
@@ -966,17 +967,24 @@ impl SequenceFarm {
             pinned_id.as_deref(),
             skip_home,
             self.wait_for_worker,
+            self.wait_ticket.as_mut(),
             &self.extensions,
             &self.scene.bytes,
             Some(&self.scene),
         )? {
             DispatchResult::Local(reason) => {
+                self.wait_ticket.take();
                 render_plan::local_only(&self.session, reason);
                 report.local(reason, render_plan::local_warning(reason));
                 self.rendered_here = true;
                 return Ok(());
             }
-            DispatchResult::Completed(done) => done,
+            DispatchResult::Completed(done) => {
+                // Release the FIFO ticket as soon as all remote frames are
+                // verified so the next waiter does not wait on local publish/mux.
+                self.wait_ticket.take();
+                done
+            }
         };
         if self.worker.is_none() && matches!(completed.outcome, Outcome::Mixed(_)) {
             self.provenance = ba_frames::Provenance::Mixed;
@@ -1203,7 +1211,62 @@ pub(super) fn run_frame(
 }
 
 fn roster() -> Result<Roster, &'static str> {
-    render_plan::with_client(|c| c.roster()).unwrap_or(Err("broker_unavailable"))
+    roster_for(None)
+}
+
+fn roster_for(waiter: Option<[u8; 16]>) -> Result<Roster, &'static str> {
+    render_plan::with_client(|c| c.roster_for(waiter)).unwrap_or(Err("broker_unavailable"))
+}
+
+/// RAII FIFO admission ticket for a single pinned `--worker` invocation.
+/// Kept alive across `resolve_worker_waiting`, scene sealing, and all
+/// mid-batch preemption retries so the oldest waiting caller is strictly
+/// admitted first; dropped (and withdrawn on Home) immediately on completion,
+/// error, or cancellation.
+struct WaitTicket {
+    id: [u8; 16],
+    worker_id: Option<String>,
+}
+
+impl WaitTicket {
+    fn new() -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(1);
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0u128, |d| d.as_nanos());
+        let mut h = blake3::Hasher::new();
+        h.update(b"baku/farm/waiter/1");
+        h.update(&std::process::id().to_le_bytes());
+        h.update(&seq.to_le_bytes());
+        h.update(&nanos.to_le_bytes());
+        let digest = h.finalize();
+        let mut id = [0u8; 16];
+        id.copy_from_slice(&digest.as_bytes()[..16]);
+        Self {
+            id,
+            worker_id: None,
+        }
+    }
+
+    fn refresh(&mut self, worker_id: &str) -> Result<usize, &'static str> {
+        if self.worker_id.as_deref() != Some(worker_id) {
+            if let Some(prev) = self.worker_id.take() {
+                render_plan::with_client(|c| c.release_worker_waiter(&prev, self.id));
+            }
+            self.worker_id = Some(worker_id.to_owned());
+        }
+        render_plan::with_client(|c| c.queue_worker(worker_id, self.id)).unwrap_or(Ok(0))
+    }
+}
+
+impl Drop for WaitTicket {
+    fn drop(&mut self) {
+        if let Some(worker_id) = self.worker_id.take() {
+            render_plan::with_client(|c| c.release_worker_waiter(&worker_id, self.id));
+        }
+    }
 }
 
 pub(super) fn worker_error(detail: serde_json::Value) -> CommandError {
@@ -1364,17 +1427,24 @@ fn pinned_retry_or_error(
     wait_for_worker: bool,
     all_done: bool,
     waiter: &mut WorkerWaiter,
+    mut ticket: Option<&mut WaitTicket>,
 ) -> Result<bool, CommandError> {
     let reason = detail["reason"].as_str().unwrap_or("worker_unavailable");
+    let waiter_id = ticket.as_deref().map(|t| t.id);
     let transient_race = matches!(reason, "no_compatible_worker" | "worker_unavailable")
-        .then(|| pinned_worker_transient_status(worker_id))
+        .then(|| pinned_worker_transient_status(worker_id, waiter_id))
         .flatten();
     if wait_for_worker && (is_retryable_worker_reason(reason) || transient_race.is_some()) {
         if all_done {
             return Ok(true);
         }
+        if let Some(t) = ticket.as_deref_mut() {
+            // Refresh immediately on preemption so our original head-of-line
+            // FIFO position stays live across the backoff step.
+            let _ = t.refresh(worker_id);
+        }
         waiter.step()?;
-        wait_for_pinned_worker_idle(worker_id, waiter)?;
+        wait_for_pinned_worker_idle(worker_id, waiter, ticket)?;
         waiter.reset();
         return Ok(false);
     }
@@ -1404,6 +1474,7 @@ fn run_with_worker_retry(
     pinned_id: Option<&str>,
     skip_home: bool,
     wait_for_worker: bool,
+    mut ticket: Option<&mut WaitTicket>,
     extensions: &ba_protocol::farm::ext::ExtRunSpec,
     scene_bytes: &[u8],
     bundle: Option<&Bundle>,
@@ -1453,7 +1524,8 @@ fn run_with_worker_retry(
             chunk_size,
             extensions: extensions.clone(),
         };
-        let run_res = render_plan::run(&spec, scene_bytes, &mut lane);
+        let waiter_id = ticket.as_deref().map(|t| t.id);
+        let run_res = render_plan::run_as_waiter(&spec, scene_bytes, &mut lane, waiter_id);
         if forbid_local && lane.rendered_here {
             return Err(if skip_home {
                 cloud_only_error(
@@ -1488,7 +1560,14 @@ fn run_with_worker_retry(
                     .details
                     .unwrap_or_else(|| json!({"reason": "worker_unavailable"}));
                 let all_done = done.iter().all(|&d| d);
-                if pinned_retry_or_error(worker_id, detail, wait_for_worker, all_done, &mut waiter)?
+                if pinned_retry_or_error(
+                    worker_id,
+                    detail,
+                    wait_for_worker,
+                    all_done,
+                    &mut waiter,
+                    ticket.as_deref_mut(),
+                )?
                 {
                     return Ok(DispatchResult::Completed(VerifiedBatch {
                         stage: batch_stage,
@@ -1517,6 +1596,7 @@ fn run_with_worker_retry(
                     wait_for_worker,
                     all_done,
                     &mut waiter,
+                    ticket.as_deref_mut(),
                 )? {
                     return Ok(DispatchResult::Completed(VerifiedBatch {
                         stage: batch_stage,
@@ -1537,7 +1617,14 @@ fn run_with_worker_retry(
                     &mut elapsed_ms,
                 )?;
                 let all_done = done.iter().all(|&d| d);
-                if pinned_retry_or_error(worker_id, detail, wait_for_worker, all_done, &mut waiter)?
+                if pinned_retry_or_error(
+                    worker_id,
+                    detail,
+                    wait_for_worker,
+                    all_done,
+                    &mut waiter,
+                    ticket.as_deref_mut(),
+                )?
                 {
                     return Ok(DispatchResult::Completed(VerifiedBatch {
                         stage: batch_stage,
@@ -1585,8 +1672,11 @@ fn error_reason(err: &CommandError) -> Option<&str> {
     err.details.as_ref()?.get("reason")?.as_str()
 }
 
-fn pinned_worker_transient_status(worker_id: &str) -> Option<&'static str> {
-    match roster() {
+fn pinned_worker_transient_status(
+    worker_id: &str,
+    waiter_id: Option<[u8; 16]>,
+) -> Option<&'static str> {
+    match roster_for(waiter_id) {
         Err("broker_offline" | "broker_unavailable") => Some("broker_offline"),
         Err(_) => None,
         Ok(peers) => {
@@ -1656,13 +1746,15 @@ fn resolve_worker_waiting(
     selector: &str,
     farm_enabled: bool,
     wait: bool,
-) -> Result<Option<Worker>, CommandError> {
+) -> Result<(Option<Worker>, Option<WaitTicket>), CommandError> {
     let mut waiter = WorkerWaiter::new();
+    let mut ticket = wait.then(WaitTicket::new);
     loop {
         if jobs::is_cancelled() {
             return Err(cancelled_render());
         }
-        let peers = match roster() {
+        let waiter_id = ticket.as_ref().map(|t| t.id);
+        let peers = match roster_for(waiter_id) {
             Ok(peers) => peers,
             Err("broker_offline") if wait && farm_enabled => {
                 waiter.step()?;
@@ -1673,11 +1765,29 @@ fn resolve_worker_waiting(
             }
         };
         match peers.resolve(selector) {
-            Ok(worker) => {
+            Ok(Some(worker)) => {
                 if !farm_enabled {
                     return Err(peers.error(json!({"reason": "farm_disabled"})));
                 }
-                return Ok(worker.cloned());
+                if let Some(t) = ticket.as_mut() {
+                    match t.refresh(&worker.id) {
+                        Ok(0) => {}
+                        Ok(_) | Err("broker_offline" | "broker_unavailable") => {
+                            waiter.step()?;
+                            continue;
+                        }
+                        Err(reason) => {
+                            return Err(peers.error(json!({"reason": reason})));
+                        }
+                    }
+                }
+                return Ok((Some(worker.clone()), ticket));
+            }
+            Ok(None) => {
+                if !farm_enabled {
+                    return Err(peers.error(json!({"reason": "farm_disabled"})));
+                }
+                return Ok((None, None));
             }
             Err(err) => {
                 if !farm_enabled {
@@ -1706,6 +1816,9 @@ fn resolve_worker_waiting(
                 if !transient {
                     return Err(err);
                 }
+                if let (Some(t), Some(id)) = (ticket.as_mut(), matched_id) {
+                    let _ = t.refresh(id);
+                }
                 waiter.step()?;
             }
         }
@@ -1715,12 +1828,27 @@ fn resolve_worker_waiting(
 fn wait_for_pinned_worker_idle(
     worker_id: &str,
     waiter: &mut WorkerWaiter,
+    mut ticket: Option<&mut WaitTicket>,
 ) -> Result<(), CommandError> {
     loop {
         if jobs::is_cancelled() {
             return Err(cancelled_render());
         }
-        let peers = match roster() {
+        let mut head = true;
+        if let Some(t) = ticket.as_deref_mut() {
+            match t.refresh(worker_id) {
+                Ok(pos) => head = pos == 0,
+                Err("broker_offline" | "broker_unavailable") => {
+                    waiter.step()?;
+                    continue;
+                }
+                Err(reason) => {
+                    return Err(Roster::default().error(json!({"reason": reason})));
+                }
+            }
+        }
+        let waiter_id = ticket.as_deref().map(|t| t.id);
+        let peers = match roster_for(waiter_id) {
             Ok(peers) => peers,
             Err("broker_offline" | "broker_unavailable") => {
                 waiter.step()?;
@@ -1731,7 +1859,8 @@ fn wait_for_pinned_worker_idle(
             }
         };
         match peers.resolve(worker_id) {
-            Ok(Some(_)) => return Ok(()),
+            Ok(Some(_)) if head => return Ok(()),
+            Ok(Some(_)) => waiter.step()?,
             Ok(None) => return Err(peers.error(json!({"reason": "worker_unavailable"}))),
             Err(err) => {
                 let reason = error_reason(&err);
@@ -1866,7 +1995,7 @@ pub(super) fn prepare_sequence(
 ) -> Result<Option<SequenceFarm>, CommandError> {
     let session = &ctx.state.session_id;
     let skip_home = render_plan::skip_home();
-    let worker = if let Some(selector) = selector {
+    let (worker, wait_ticket) = if let Some(selector) = selector {
         if ba_protocol::farm::is_home(selector) {
             return Ok(None);
         }
@@ -1889,7 +2018,7 @@ pub(super) fn prepare_sequence(
             }
             return Ok(None);
         }
-        None
+        (None, None)
     };
     let recipe = (|| {
         let eng: &NativeEngine = ctx.engine;
@@ -2049,6 +2178,7 @@ pub(super) fn prepare_sequence(
         rendered_here: false,
         skip_home,
         wait_for_worker,
+        wait_ticket,
         extensions,
     }))
 }
@@ -2095,7 +2225,7 @@ pub(crate) fn run_sheet(
         return Ok(None);
     }
     let skip_home = render_plan::skip_home();
-    let worker = if let Some(selector) = selector {
+    let (worker, mut wait_ticket) = if let Some(selector) = selector {
         if ba_protocol::farm::is_home(selector) {
             return Ok(None);
         }
@@ -2118,7 +2248,7 @@ pub(crate) fn run_sheet(
             }
             return Ok(None);
         }
-        None
+        (None, None)
     };
     let pinned = worker.is_some();
     let session = ctx.state.session_id.clone();
@@ -2239,16 +2369,21 @@ pub(crate) fn run_sheet(
         pinned_id,
         skip_home,
         wait_for_worker,
+        wait_ticket.as_mut(),
         &extensions,
         &scene,
         None,
     )? {
         DispatchResult::Local(reason) => {
+            drop(wait_ticket);
             render_plan::local_only(&session, reason);
             report.local(reason, render_plan::local_warning(reason));
             return Ok(None);
         }
-        DispatchResult::Completed(done) => done,
+        DispatchResult::Completed(done) => {
+            drop(wait_ticket);
+            done
+        }
     };
     match completed.outcome {
         Outcome::Complete => {}
@@ -3788,4 +3923,212 @@ fn pinned_worker_survives_broker_restart_and_offline_but_rejects_unknown_and_rev
             "unknown_offline_or_unauthorized"
         );
     }
+}
+
+#[test]
+fn pinned_worker_wait_ticket_enqueues_reuses_and_releases() {
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    struct TicketStub {
+        worker_id: String,
+        queued: Arc<Mutex<Vec<[u8; 16]>>>,
+        released: Arc<Mutex<Vec<[u8; 16]>>>,
+        run_waiters: Arc<Mutex<Vec<Option<[u8; 16]>>>>,
+        queue_calls: Arc<AtomicUsize>,
+        fail_first_run: bool,
+        runs: AtomicUsize,
+    }
+
+    impl ba_protocol::farm::FarmClient for TicketStub {
+        fn roster(&self) -> Result<Roster, &'static str> {
+            Ok(Roster {
+                workers: vec![Worker {
+                    id: self.worker_id.clone(),
+                    hostname: "studio-node".into(),
+                    label: "linux".into(),
+                    state: "idle".into(),
+                    device: Device::Cpu,
+                    target: String::new(),
+                    has_blood: false,
+                    extensions: Vec::new(),
+                }],
+                aliases: Default::default(),
+                offline: Vec::new(),
+            })
+        }
+        fn queue_worker(&self, worker_id: &str, waiter: [u8; 16]) -> Result<usize, &'static str> {
+            assert_eq!(worker_id, self.worker_id);
+            self.queued.lock().unwrap().push(waiter);
+            // First poll sees position 1 (someone ahead); subsequent polls see 0.
+            let n = self.queue_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(usize::from(n == 0))
+        }
+        fn release_worker_waiter(&self, worker_id: &str, waiter: [u8; 16]) {
+            assert_eq!(worker_id, self.worker_id);
+            self.released.lock().unwrap().push(waiter);
+        }
+        fn available(&self, _: &str) -> bool {
+            true
+        }
+        fn local_only(&self, _: &str, _: &'static str) {}
+        fn run(
+            &self,
+            spec: &RunSpec,
+            scene: &[u8],
+            lane: &mut dyn RenderLane,
+        ) -> Result<Outcome, CommandError> {
+            self.run_as_waiter(spec, scene, lane, None)
+        }
+        fn run_as_waiter(
+            &self,
+            spec: &RunSpec,
+            _: &[u8],
+            lane: &mut dyn RenderLane,
+            waiter: Option<[u8; 16]>,
+        ) -> Result<Outcome, CommandError> {
+            self.run_waiters.lock().unwrap().push(waiter);
+            let attempt = self.runs.fetch_add(1, Ordering::SeqCst);
+            if self.fail_first_run && attempt == 0 {
+                return Err(CommandError::new(ErrorCode::BlenderError, "local_priority")
+                    .with_details(json!({"reason": "local_priority", "worker": self.worker_id})));
+            }
+            let rgba = [80u8, 120, 160, 255].repeat(16 * 16);
+            let png =
+                ba_imaging::encode_png_rgba8(16, 16, &rgba, ba_imaging::PngChannels::Rgba).unwrap();
+            for (ord, &frame) in spec.frames.iter().enumerate() {
+                lane.verified(
+                    Unit {
+                        ordinal: ord as u32,
+                        frame,
+                        recipe_index: 0,
+                    },
+                    &png,
+                    10,
+                )?;
+            }
+            Ok(Outcome::Complete)
+        }
+    }
+
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            render_plan::install(None);
+        }
+    }
+    let _reset = Reset;
+
+    let make_ctx = || {
+        let bytes = ba_core::dom::ResetSpec {
+            width: 16,
+            height: 16,
+            samples: 1,
+            fps: 24,
+            factory: true,
+        }
+        .encode()
+        .unwrap();
+        let mut engine = NativeEngine::from_bytes(&bytes).unwrap();
+        engine.rna_set_str("scene.render.engine", "CYCLES").unwrap();
+        engine
+            .rna_set_str("scene.render.image_settings.file_format", "PNG")
+            .unwrap();
+        engine
+            .rna_set_str("scene.render.image_settings.color_mode", "RGBA")
+            .unwrap();
+        (
+            engine,
+            crate::SessionState::new("fifo-ticket"),
+            ba_protocol::BaConfig {
+                farm: true,
+                ..Default::default()
+            },
+        )
+    };
+
+    let worker_id = "12".repeat(32);
+    let specs = ba_spec::SpecRegistry::load_all();
+    let mut reg = crate::HandlerRegistry::new();
+    super::register(&mut reg);
+
+    // 1. Default wait=true keeps ONE stable waiter ID across initial queue wait
+    //    and mid-batch local_priority retry, and releases it once on finish.
+    let queued = Arc::new(Mutex::new(Vec::new()));
+    let released = Arc::new(Mutex::new(Vec::new()));
+    let run_waiters = Arc::new(Mutex::new(Vec::new()));
+    render_plan::install(Some(Box::new(TicketStub {
+        worker_id: worker_id.clone(),
+        queued: queued.clone(),
+        released: released.clone(),
+        run_waiters: run_waiters.clone(),
+        queue_calls: Arc::new(AtomicUsize::new(0)),
+        fail_first_run: true,
+        runs: AtomicUsize::new(0),
+    })));
+    let (mut engine, mut state, mut config) = make_ctx();
+    let out_dir = tempfile::tempdir().unwrap();
+    reg.dispatch(
+        "render.sequence",
+        &json!({
+            "out_dir": out_dir.path().to_string_lossy(),
+            "frames": [1],
+            "width": 16,
+            "height": 16,
+            "samples": 1,
+            "engine": "CYCLES",
+            "device": "CPU",
+            "worker": "linux",
+        }),
+        &mut engine,
+        &mut state,
+        &mut config,
+        &specs,
+    )
+    .expect("sequence should succeed after waiting for head-of-line and retry");
+    let q = queued.lock().unwrap().clone();
+    assert!(q.len() >= 3, "expected initial pos=1, pos=0, and retry refresh: {q:?}");
+    let ticket_id = q[0];
+    assert!(q.iter().all(|&id| id == ticket_id), "ticket ID must stay stable");
+    assert_eq!(*run_waiters.lock().unwrap(), vec![Some(ticket_id), Some(ticket_id)]);
+    assert_eq!(*released.lock().unwrap(), vec![ticket_id]);
+
+    // 2. --no-wait never enqueues a FIFO ticket and passes waiter = None.
+    let queued2 = Arc::new(Mutex::new(Vec::new()));
+    let released2 = Arc::new(Mutex::new(Vec::new()));
+    let run_waiters2 = Arc::new(Mutex::new(Vec::new()));
+    render_plan::install(Some(Box::new(TicketStub {
+        worker_id,
+        queued: queued2.clone(),
+        released: released2.clone(),
+        run_waiters: run_waiters2.clone(),
+        queue_calls: Arc::new(AtomicUsize::new(0)),
+        fail_first_run: false,
+        runs: AtomicUsize::new(0),
+    })));
+    let out_dir2 = tempfile::tempdir().unwrap();
+    reg.dispatch(
+        "render.sequence",
+        &json!({
+            "out_dir": out_dir2.path().to_string_lossy(),
+            "frames": [2],
+            "width": 16,
+            "height": 16,
+            "samples": 1,
+            "engine": "CYCLES",
+            "device": "CPU",
+            "worker": "linux",
+            "no_wait": true,
+        }),
+        &mut engine,
+        &mut state,
+        &mut config,
+        &specs,
+    )
+    .expect("no_wait on idle worker succeeds");
+    assert!(queued2.lock().unwrap().is_empty());
+    assert!(released2.lock().unwrap().is_empty());
+    assert_eq!(*run_waiters2.lock().unwrap(), vec![None]);
 }

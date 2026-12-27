@@ -623,6 +623,33 @@ pub(crate) struct State {
     /// Exact total of genuine stale lease uploads rejected by this broker.
     pub stale_rejections: u64,
     pub retired: VecDeque<RetiredRun>,
+    /// Monotonic arrival sequence for pinned `--worker` FIFO admission tickets.
+    next_waiter_seq: u64,
+    /// Per-worker FIFO queue of waiting (or actively running, preemptible)
+    /// pinned `--worker` callers, ordered strictly by ascending `seq`.
+    waiters: BTreeMap<EndpointId, VecDeque<PinnedWaiter>>,
+}
+
+/// Liveness lease for a queued pinned-worker waiter. Clients refresh on every
+/// poll (at most every 1 s) and withdraw immediately on completion, error, or
+/// cancellation; this TTL only evicts a crashed client so it can never wedge
+/// the queue behind it.
+pub const WAITER_TTL: Duration = Duration::from_secs(10);
+/// Grace window while the head-of-line waiter is sealing/uploading its scene
+/// onto an idle worker between `resolve` and `start_payload`.
+pub const WAITER_CLAIM_TTL: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Copy, Debug)]
+struct PinnedWaiter {
+    id: Id,
+    generation: Id,
+    #[allow(dead_code)]
+    seq: u64,
+    /// Set while this waiter owns an active `Run` on the worker so its ticket
+    /// never expires mid-render and keeps its original head-of-line position if
+    /// preempted by `local_priority` or a transient disconnect.
+    active_run: Option<Id>,
+    expires_at: Instant,
 }
 
 impl State {
@@ -838,6 +865,8 @@ impl Home {
                 reason: None,
                 stale_rejections: 0,
                 retired: VecDeque::new(),
+                next_waiter_seq: 1,
+                waiters: BTreeMap::new(),
             }),
             dir,
             cohorts,
@@ -951,20 +980,111 @@ impl Home {
     /// start `spec` when the condition is transient (`daemon_restarting`,
     /// `worker_offline`, or `worker_busy`). Returns `None` for unknown,
     /// revoked, unauthorized, incompatible, or permanently unavailable peers.
+    /// Register or refresh a caller's FIFO admission ticket for a pinned LAN
+    /// worker. Returns the caller's 0-based queue position (`0` = head of
+    /// line), or `None` if `worker_id` is invalid, unauthorized for
+    /// `generation`, or collides with another session's ticket.
+    pub fn enqueue_waiter(&self, generation: Id, worker_id: &str, waiter: Id) -> Option<usize> {
+        let worker = worker_id.parse::<EndpointId>().ok()?;
+        let now = self.now();
+        let mut s = self.lock();
+        if !s.trust.allowed(worker, generation) {
+            return None;
+        }
+        s.prune_waiters(worker, now);
+        let peer_idle = s.peers.get(&worker).is_some_and(|p| {
+            p.cloud.is_none()
+                && p.conn.open()
+                && p.state == "idle"
+                && !Self::has_active_direct(&s, p.owner)
+        });
+        if let Some(pos) = s
+            .waiters
+            .get(&worker)
+            .and_then(|q| q.iter().position(|w| w.id == waiter))
+        {
+            let entry = &mut s.waiters.get_mut(&worker).unwrap()[pos];
+            if entry.generation != generation {
+                return None;
+            }
+            let ttl = if pos == 0 && peer_idle {
+                WAITER_CLAIM_TTL
+            } else {
+                WAITER_TTL
+            };
+            entry.expires_at = now + ttl;
+            return Some(pos);
+        }
+        let seq = s.next_waiter_seq;
+        s.next_waiter_seq = s.next_waiter_seq.saturating_add(1);
+        let queue = s.waiters.entry(worker).or_default();
+        let pos = queue.len();
+        let ttl = if pos == 0 && peer_idle {
+            WAITER_CLAIM_TTL
+        } else {
+            WAITER_TTL
+        };
+        queue.push_back(PinnedWaiter {
+            id: waiter,
+            generation,
+            seq,
+            active_run: None,
+            expires_at: now + ttl,
+        });
+        Some(pos)
+    }
+
+    /// Immediately withdraw a caller's FIFO admission ticket when its order
+    /// finishes, fails, or is cancelled.
+    pub fn release_waiter(&self, generation: Id, worker_id: &str, waiter: Id) {
+        let Ok(worker) = worker_id.parse::<EndpointId>() else {
+            return;
+        };
+        let removed = {
+            let mut s = self.lock();
+            let mut changed = false;
+            if let Some(queue) = s.waiters.get_mut(&worker) {
+                let before = queue.len();
+                queue.retain(|w| !(w.id == waiter && w.generation == generation));
+                changed = queue.len() != before;
+                if queue.is_empty() {
+                    s.waiters.remove(&worker);
+                }
+            }
+            changed
+        };
+        if removed {
+            self.0.changed.notify_waiters();
+        }
+    }
+
     pub fn pinned_worker_transient_reason(
         &self,
         generation: Id,
         spec: &RunSpec,
     ) -> Option<&'static str> {
+        self.pinned_worker_transient_reason_for(generation, spec, None)
+    }
+
+    /// Like [`Self::pinned_worker_transient_reason`], accounting for the
+    /// caller's FIFO `waiter` ticket on `spec.worker`.
+    pub fn pinned_worker_transient_reason_for(
+        &self,
+        generation: Id,
+        spec: &RunSpec,
+        waiter: Option<Id>,
+    ) -> Option<&'static str> {
         let target = spec.worker.as_deref()?;
         let id = target.parse::<EndpointId>().ok()?;
-        let s = self.lock();
+        let now = self.now();
+        let mut s = self.lock();
         if !s.trust.allowed(id, generation) {
             return None;
         }
         if (self.0.upgrading)() {
             return Some("daemon_restarting");
         }
+        s.prune_waiters(id, now);
         let Some(p) = s.peers.get(&id) else {
             return Some("worker_offline");
         };
@@ -983,7 +1103,10 @@ impl Home {
             return None;
         }
         let busy = match p.state {
-            "idle" => Self::has_active_direct(&s, p.owner),
+            "idle" => {
+                Self::has_active_direct(&s, p.owner)
+                    || s.blocked_by_waiter(id, generation, waiter)
+            }
             "unavailable" => false,
             "yielded" => matches!(p.reason, None | Some("local_priority" | "warming")),
             _ => true,
@@ -1000,7 +1123,19 @@ impl Home {
 
     /// Unlike status, a selector must only see live grants for this document.
     pub fn roster(&self, generation: Id) -> ba_protocol::farm::Roster {
-        let s = self.lock();
+        self.roster_for(generation, None)
+    }
+
+    /// Like [`Self::roster`], reporting an idle worker with a queued FIFO
+    /// waiter as `idle` only to the head-of-line `waiter` and `reserved` to
+    /// all other callers.
+    pub fn roster_for(&self, generation: Id, waiter: Option<Id>) -> ba_protocol::farm::Roster {
+        let now = self.now();
+        let mut s = self.lock();
+        let queued: Vec<EndpointId> = s.waiters.keys().copied().collect();
+        for worker in queued {
+            s.prune_waiters(worker, now);
+        }
         let workers = s
             .peers
             .iter()
@@ -1008,7 +1143,10 @@ impl Home {
                 p.cloud.is_none() && p.conn.open() && s.trust.allowed(**id, generation)
             })
             .map(|(id, p)| {
-                let state = if p.state == "idle" && Self::has_active_direct(&s, p.owner) {
+                let state = if p.state == "idle"
+                    && (Self::has_active_direct(&s, p.owner)
+                        || s.blocked_by_waiter(*id, generation, waiter))
+                {
                     "reserved"
                 } else {
                     p.state
@@ -1355,6 +1493,11 @@ impl Home {
             .collect();
         for id in stale_names {
             s.known_names.remove(&id);
+        }
+        let now = self.now();
+        let queued: Vec<EndpointId> = s.waiters.keys().copied().collect();
+        for worker in queued {
+            s.prune_waiters(worker, now);
         }
         self.0.changed.notify_waiters();
         Ok(true)
@@ -1817,6 +1960,22 @@ impl Home {
     /// A warming connection can become a candidate for an automatic
     /// sequence. Only Ready(credit=1) enables select() and calibration.
     pub fn can_start(&self, generation: Id, spec: &RunSpec) -> bool {
+        self.can_start_for(generation, spec, None)
+    }
+
+    /// Like [`Self::can_start`], enforcing FIFO head-of-line admission for
+    /// pinned `--worker` runs before the caller uploads its scene.
+    pub fn can_start_for(&self, generation: Id, spec: &RunSpec, waiter: Option<Id>) -> bool {
+        if let Some(target) = spec.worker.as_deref()
+            && let Ok(worker) = target.parse::<EndpointId>()
+        {
+            let now = self.now();
+            let mut s = self.lock();
+            s.prune_waiters(worker, now);
+            if s.blocked_by_waiter(worker, generation, waiter) {
+                return false;
+            }
+        }
         let sequence = spec.recipe.product == crate::Product::Sequence;
         self.can_offer(
             generation,
@@ -1855,7 +2014,20 @@ impl Home {
         size: u64,
         source: impl std::io::Read,
     ) -> Result<Option<RunHandle>> {
-        self.start(spec, generation, self.read_scene(size, source)?)
+        self.start_stream_as_waiter(spec, generation, size, source, None)
+    }
+
+    /// Like [`Self::start_stream`], presenting a pinned-worker FIFO `waiter`
+    /// ticket for atomic head-of-line admission.
+    pub fn start_stream_as_waiter(
+        &self,
+        spec: RunSpec,
+        generation: Id,
+        size: u64,
+        source: impl std::io::Read,
+        waiter: Option<Id>,
+    ) -> Result<Option<RunHandle>> {
+        self.start_as_waiter(spec, generation, self.read_scene(size, source)?, waiter)
     }
 
     fn read_scene(&self, size: u64, source: impl std::io::Read) -> Result<memmap2::Mmap> {
@@ -1880,7 +2052,20 @@ impl Home {
         generation: Id,
         scene: impl AsRef<[u8]> + Send + Sync + 'static,
     ) -> Result<Option<RunHandle>> {
-        self.start_scoped(
+        self.start_as_waiter(spec, generation, scene, None)
+    }
+
+    /// Like [`Self::start`], presenting a pinned-worker FIFO `waiter` ticket so
+    /// only the head-of-line waiter is admitted and its arrival position stays
+    /// pinned across mid-batch preemptions.
+    pub fn start_as_waiter(
+        &self,
+        spec: RunSpec,
+        generation: Id,
+        scene: impl AsRef<[u8]> + Send + Sync + 'static,
+        waiter: Option<Id>,
+    ) -> Result<Option<RunHandle>> {
+        self.start_payload(
             spec,
             Access {
                 lan: Some(generation),
@@ -1888,6 +2073,8 @@ impl Home {
                 skip_home: false,
             },
             scene,
+            None,
+            waiter,
         )
     }
 
@@ -1971,6 +2158,7 @@ impl Home {
             },
             packed,
             Some(ocio_hash),
+            None,
         )
     }
 
@@ -1980,7 +2168,7 @@ impl Home {
         access: Access,
         scene: impl AsRef<[u8]> + Send + Sync + 'static,
     ) -> Result<Option<RunHandle>> {
-        self.start_payload(spec, access, scene, None)
+        self.start_payload(spec, access, scene, None, None)
     }
 
     fn start_payload(
@@ -1989,6 +2177,7 @@ impl Home {
         access: Access,
         scene: impl AsRef<[u8]> + Send + Sync + 'static,
         ocio: Option<Hash>,
+        waiter: Option<Id>,
     ) -> Result<Option<RunHandle>> {
         ensure!(
             spec.recipe.dimensions().is_some()
@@ -2007,7 +2196,9 @@ impl Home {
             .or(access.lan)
             .context("missing run authority")?;
         if !access.current(self, &spec.session)
-            || (ocio.is_none() && access.cloud.is_none() && !self.can_start(generation, &spec))
+            || (ocio.is_none()
+                && access.cloud.is_none()
+                && !self.can_start_for(generation, &spec, waiter))
         {
             return Ok(None);
         }
@@ -2042,16 +2233,25 @@ impl Home {
             s.runs.len() < MAX_RUNS && !s.runs.contains_key(&id),
             "farm saturated"
         );
-        let (direct, local) = if let Some(target) = &spec.worker {
-            let id: EndpointId = target.parse().context("invalid worker ID")?;
-            let Some(peer) = s.peers.get(&id) else {
+        let now = self.now();
+        let lan_gen = access.lan;
+        let (direct, direct_worker, local) = if let Some(target) = &spec.worker {
+            let worker_ep: EndpointId = target.parse().context("invalid worker ID")?;
+            s.prune_waiters(worker_ep, now);
+            let Some(g) = lan_gen else {
+                return Ok(None);
+            };
+            if s.blocked_by_waiter(worker_ep, g, waiter) {
+                return Ok(None);
+            }
+            let Some(peer) = s.peers.get(&worker_ep) else {
                 return Ok(None);
             };
             if (spec.recipe.product != crate::Product::Sequence
                 && !self.exact(peer.cohort, spec.recipe.device))
                 || peer.cloud.is_some()
                 || peer.native.as_ref().map(|caps| caps.ocio_hash) != ocio
-                || !access.lan.is_some_and(|g| s.trust.allowed(id, g))
+                || !s.trust.allowed(worker_ep, g)
                 || !peer.conn.open()
                 || peer.state != "idle"
                 || Self::has_active_direct(&s, peer.owner)
@@ -2061,14 +2261,14 @@ impl Home {
             {
                 return Ok(None);
             }
-            (Some(peer.owner), VecDeque::new())
+            (Some(peer.owner), Some(worker_ep), VecDeque::new())
         } else if access.skip_home {
-            (None, VecDeque::new())
+            (None, None, VecDeque::new())
         } else {
             let first = scheduler
-                .pull(LOCAL, access.lanes(&s), self.now())
+                .pull(LOCAL, access.lanes(&s), now)
                 .context("empty run")?;
-            (None, queue(first))
+            (None, None, queue(first))
         };
         let ext_bundles = if ocio.is_none()
             && !spec.extensions.bake_actors
@@ -2107,6 +2307,9 @@ impl Home {
         } else {
             BTreeMap::new()
         };
+        if let (Some(worker_ep), Some(g), Some(w)) = (direct_worker, lan_gen, waiter) {
+            s.bind_waiter_run(worker_ep, g, w, id, now);
+        }
         s.runs.insert(
             id,
             Run {
@@ -3221,6 +3424,96 @@ impl RunHandle {
 }
 
 impl State {
+    pub(crate) fn prune_waiters(&mut self, worker: EndpointId, now: Instant) {
+        let Some(queue) = self.waiters.get_mut(&worker) else {
+            return;
+        };
+        let trust = &self.trust;
+        let runs = &self.runs;
+        queue.retain_mut(|w| {
+            if !trust.allowed(worker, w.generation) {
+                return false;
+            }
+            if let Some(run_id) = w.active_run {
+                if runs
+                    .get(&run_id)
+                    .is_some_and(|r| !r.cancel.is_cancelled() && !r.scheduler.complete())
+                {
+                    w.expires_at = now + WAITER_TTL;
+                    return true;
+                }
+                w.active_run = None;
+            }
+            now < w.expires_at
+        });
+        if queue.is_empty() {
+            self.waiters.remove(&worker);
+        }
+    }
+
+    pub(crate) fn has_waiters(&self, worker: EndpointId) -> bool {
+        self.waiters.get(&worker).is_some_and(|q| !q.is_empty())
+    }
+
+    fn blocked_by_waiter(&self, worker: EndpointId, generation: Id, waiter: Option<Id>) -> bool {
+        let Some(front) = self.waiters.get(&worker).and_then(VecDeque::front) else {
+            return false;
+        };
+        !(waiter == Some(front.id) && front.generation == generation)
+    }
+
+    fn bind_waiter_run(
+        &mut self,
+        worker: EndpointId,
+        generation: Id,
+        waiter: Id,
+        run_id: Id,
+        now: Instant,
+    ) {
+        if let Some(entry) = self
+            .waiters
+            .get_mut(&worker)
+            .and_then(|q| q.iter_mut().find(|w| w.id == waiter && w.generation == generation))
+        {
+            entry.active_run = Some(run_id);
+            entry.expires_at = now + WAITER_TTL;
+            return;
+        }
+        let seq = self.next_waiter_seq;
+        self.next_waiter_seq = self.next_waiter_seq.saturating_add(1);
+        self.waiters
+            .entry(worker)
+            .or_default()
+            .push_back(PinnedWaiter {
+                id: waiter,
+                generation,
+                seq,
+                active_run: Some(run_id),
+                expires_at: now + WAITER_TTL,
+            });
+    }
+
+    fn finish_waiter_run(&mut self, worker: EndpointId, run_id: Id, done: bool, now: Instant) {
+        let Some(queue) = self.waiters.get_mut(&worker) else {
+            return;
+        };
+        if done {
+            queue.retain(|w| w.active_run != Some(run_id));
+        } else {
+            for w in queue.iter_mut() {
+                if w.active_run == Some(run_id) {
+                    // Keep original arrival `seq` at the head of the line so a
+                    // preempted order is never starved behind newer arrivals.
+                    w.active_run = None;
+                    w.expires_at = now + WAITER_TTL;
+                }
+            }
+        }
+        if queue.is_empty() {
+            self.waiters.remove(&worker);
+        }
+    }
+
     pub(crate) fn prune_idle_reconnecting(&mut self) {
         let stale: Vec<EndpointId> = self
             .peers
@@ -3291,6 +3584,13 @@ impl Drop for RunHandle {
     fn drop(&mut self) {
         let mut s = self.home.lock();
         if let Some(mut r) = s.runs.remove(&self.id) {
+            let now = self.home.now();
+            let all_frames_done = r.scheduler.complete() && !r.cancel.is_cancelled();
+            if let Some(target) = r.direct
+                && let Ok(worker) = EndpointId::from_bytes(&target.peer)
+            {
+                s.finish_waiter_run(worker, self.id, all_frames_done, now);
+            }
             s.order.retain(|id| id != &self.id);
             r.swarm.revoke();
             if !r.cancel.is_cancelled() {
@@ -3505,5 +3805,92 @@ mod publication_tests {
         let snapshot = home.snapshot();
         let job = &snapshot["jobs"][0];
         assert_eq!(job["stage"], "cancelled");
+    }
+
+    #[tokio::test]
+    async fn fifo_waiter_queue_orders_preserves_preempted_and_evicts_dead() {
+        let dir = tempfile::tempdir().unwrap();
+        let cohort = Cohort {
+            abi: [1; 32],
+            profile: [2; 32],
+            device: Device::Cpu,
+        };
+        let mut home_trust = Trust::open(&dir.path().join("home"), Role::Home).unwrap();
+        let worker_trust = Trust::open(&dir.path().join("worker"), Role::Worker).unwrap();
+        let worker = worker_trust.id();
+        let worker_str = worker.to_string();
+        let gen_a = [0xA1; 16];
+        let gen_b = [0xB2; 16];
+        let addr = iroh::EndpointAddr::new(home_trust.id())
+            .with_ip_addr(([127, 0, 0, 1], 9100).into());
+        let invite = home_trust.host(worker, gen_a, addr.clone()).unwrap().unwrap();
+        let (invite_id, token) =
+            match crate::invite::pairing(&invite.encode(), worker).unwrap().message {
+                crate::wire::Message::Pair { invite_id, token, .. } => (invite_id, token),
+                _ => unreachable!(),
+            };
+        home_trust.redeem(worker, invite_id, token).unwrap();
+        assert!(home_trust.host(worker, gen_b, addr).unwrap().is_none());
+
+        let home = Home::new(home_trust, dir.path().join("runs"), vec![cohort]).unwrap();
+        let (w1, w2, w3) = ([1; 16], [2; 16], [3; 16]);
+
+        // Strict FIFO ordering across sessions; refresh preserves position.
+        assert_eq!(home.enqueue_waiter(gen_a, &worker_str, w1), Some(0));
+        assert_eq!(home.enqueue_waiter(gen_b, &worker_str, w2), Some(1));
+        assert_eq!(home.enqueue_waiter(gen_a, &worker_str, w3), Some(2));
+        assert_eq!(home.enqueue_waiter(gen_a, &worker_str, w1), Some(0));
+        assert_eq!(home.enqueue_waiter(gen_b, &worker_str, w2), Some(1));
+
+        // Cross-session collision and cross-session release are rejected.
+        assert_eq!(home.enqueue_waiter(gen_b, &worker_str, w1), None);
+        home.release_waiter(gen_b, &worker_str, w1);
+        assert_eq!(home.enqueue_waiter(gen_a, &worker_str, w1), Some(0));
+
+        // Unauthorized generation cannot enqueue.
+        assert_eq!(home.enqueue_waiter([0xFF; 16], &worker_str, [9; 16]), None);
+
+        // Preempted active run keeps w1 at head-of-line ahead of w2 and w3.
+        let run1 = [0x11; 16];
+        let now = home.now();
+        {
+            let mut s = home.lock();
+            s.bind_waiter_run(worker, gen_a, w1, run1, now);
+            s.finish_waiter_run(worker, run1, false, now);
+            assert!(!s.blocked_by_waiter(worker, gen_a, Some(w1)));
+            assert!(s.blocked_by_waiter(worker, gen_b, Some(w2)));
+            assert!(s.blocked_by_waiter(worker, gen_a, None));
+        }
+
+        // Completed active run removes w1 and promotes w2 to head-of-line.
+        let run1_retry = [0x12; 16];
+        {
+            let mut s = home.lock();
+            s.bind_waiter_run(worker, gen_a, w1, run1_retry, now);
+            s.finish_waiter_run(worker, run1_retry, true, now);
+            assert!(!s.blocked_by_waiter(worker, gen_b, Some(w2)));
+            assert!(s.blocked_by_waiter(worker, gen_a, Some(w3)));
+        }
+
+        // Dead/crashed waiter (w2) is evicted once WAITER_TTL passes while
+        // refreshed w3 advances to head-of-line.
+        {
+            let mut s = home.lock();
+            let future = now + WAITER_TTL + Duration::from_secs(1);
+            if let Some(entry) = s
+                .waiters
+                .get_mut(&worker)
+                .and_then(|q| q.iter_mut().find(|w| w.id == w3))
+            {
+                entry.expires_at = future + WAITER_TTL;
+            }
+            s.prune_waiters(worker, future);
+            assert!(!s.blocked_by_waiter(worker, gen_a, Some(w3)));
+            assert_eq!(s.waiters[&worker].len(), 1);
+        }
+
+        // Explicit release clears the queue immediately.
+        home.release_waiter(gen_a, &worker_str, w3);
+        assert!(!home.lock().has_waiters(worker));
     }
 }

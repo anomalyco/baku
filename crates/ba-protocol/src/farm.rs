@@ -300,6 +300,23 @@ pub trait FarmClient {
         Err("broker_unavailable")
     }
 
+    /// Like [`Self::roster`], scoped to a caller's FIFO `waiter` ticket so an
+    /// idle worker reserved for the head-of-line waiter appears `idle` only to
+    /// that waiter and `reserved` to everyone behind it.
+    fn roster_for(&self, _waiter: Option<[u8; 16]>) -> Result<Roster, &'static str> {
+        self.roster()
+    }
+
+    /// Register or refresh a FIFO admission ticket for a pinned `worker_id`,
+    /// returning the caller's 0-based position (`0` = head of line).
+    fn queue_worker(&self, _worker_id: &str, _waiter: [u8; 16]) -> Result<usize, &'static str> {
+        Ok(0)
+    }
+
+    /// Immediately withdraw a FIFO admission ticket on completion, error, or
+    /// cancellation so the next waiter is admitted without waiting for TTL.
+    fn release_worker_waiter(&self, _worker_id: &str, _waiter: [u8; 16]) {}
+
     /// True when the active invocation renders exclusively on remote/cloud workers.
     fn skip_home(&self) -> bool {
         false
@@ -327,6 +344,19 @@ pub trait FarmClient {
         scene: &[u8],
         lane: &mut dyn RenderLane,
     ) -> Result<Outcome, CommandError>;
+
+    /// Like [`Self::run`], presenting a pinned-worker FIFO `waiter` ticket so
+    /// Home enforces strict FIFO admission and keeps the caller's arrival
+    /// position across mid-batch preemptions.
+    fn run_as_waiter(
+        &self,
+        spec: &RunSpec,
+        scene: &[u8],
+        lane: &mut dyn RenderLane,
+        _waiter: Option<[u8; 16]>,
+    ) -> Result<Outcome, CommandError> {
+        self.run(spec, scene, lane)
+    }
 }
 
 #[test]

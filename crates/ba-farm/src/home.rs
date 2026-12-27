@@ -598,13 +598,19 @@ impl Home {
         if lane.state != "idle" {
             return Ok(None);
         }
+        // Do not let an unpinned hybrid run steal an idle worker ahead of a
+        // queued pinned `--worker` waiter at the head of its FIFO line.
+        let now = self.now();
+        s.prune_waiters(peer, now);
+        let has_pinned_waiter = s.has_waiters(peer);
         // Only indexed tracks reserve their physical slice during staging.
         // Ordinary cold workers don't hold back the local lane.
         for _ in 0..s.order.len() {
             let id = s.order.pop_front().context("missing run")?;
             s.order.push_back(id);
             let r = &s.runs[&id];
-            if !r.scheduler.can_delegate()
+            if (r.direct.is_none() && has_pinned_waiter)
+                || !r.scheduler.can_delegate()
                 || r.declined.contains(&owner.peer)
                 || !self.allowed(&s, peer, owner, r)
             {

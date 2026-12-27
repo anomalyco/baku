@@ -436,7 +436,26 @@ struct LoopbackClient {
 
 impl FarmClient for LoopbackClient {
     fn roster(&self) -> std::result::Result<Roster, &'static str> {
-        Ok(self.home.roster(self.generation))
+        self.roster_for(None)
+    }
+
+    fn roster_for(&self, waiter: Option<[u8; 16]>) -> std::result::Result<Roster, &'static str> {
+        Ok(self.home.roster_for(self.generation, waiter))
+    }
+
+    fn queue_worker(
+        &self,
+        worker_id: &str,
+        waiter: [u8; 16],
+    ) -> std::result::Result<usize, &'static str> {
+        self.home
+            .enqueue_waiter(self.generation, worker_id, waiter)
+            .ok_or("unknown_offline_or_unauthorized")
+    }
+
+    fn release_worker_waiter(&self, worker_id: &str, waiter: [u8; 16]) {
+        self.home
+            .release_waiter(self.generation, worker_id, waiter);
     }
 
     fn available(&self, _session: &str) -> bool {
@@ -451,16 +470,26 @@ impl FarmClient for LoopbackClient {
         scene: &[u8],
         lane: &mut dyn RenderLane,
     ) -> std::result::Result<Outcome, CommandError> {
+        self.run_as_waiter(spec, scene, lane, None)
+    }
+
+    fn run_as_waiter(
+        &self,
+        spec: &RunSpec,
+        scene: &[u8],
+        lane: &mut dyn RenderLane,
+        waiter: Option<[u8; 16]>,
+    ) -> std::result::Result<Outcome, CommandError> {
         let mut run = match self
             .home
-            .start(spec.clone(), self.generation, scene.to_vec())
+            .start_as_waiter(spec.clone(), self.generation, scene.to_vec(), waiter)
         {
             Ok(Some(run)) => run,
             Ok(None) => {
                 if let Some(worker_id) = &spec.worker
                     && let Some(reason) = self
                         .home
-                        .pinned_worker_transient_reason(self.generation, spec)
+                        .pinned_worker_transient_reason_for(self.generation, spec, waiter)
                 {
                     return Err(CommandError::new(ErrorCode::InvalidState, reason)
                         .with_details(serde_json::json!({
@@ -2140,6 +2169,333 @@ fn p_rs_2_render_sequence_worker_survives_disconnect_restart_and_rejects_unknown
         task3.abort();
         let _ = task3.await;
         worker3.shutdown().await?;
+        server.shutdown().await?;
+        Ok::<_, anyhow::Error>(())
+    })?;
+    Ok(())
+}
+
+/// P-RS-3: Strict FIFO admission for concurrent pinned `--worker <W>` orders on
+/// Home:
+/// - 3 concurrent orders arriving at t0 < t1 < t2 while `<W>` is busy are
+///   strictly admitted and completed in order 1 -> 2 -> 3, even when Order 1
+///   polls slowly (250 ms) and Orders 2 & 3 poll aggressively (5 ms).
+/// - `--no-wait` fails fast with `worker_busy` when a waiter is ahead of it on
+///   an otherwise-idle worker.
+/// - Mid-sequence `local_priority` preemption preserves Order 1's original
+///   head-of-line position ahead of a queued Order 2.
+/// - Cancelling/dropping Order 1 while waiting immediately admits Order 2
+///   without wedging.
+/// - Also exercises 3 concurrent `handle_frame` calls through `prepare_sequence`
+///   + `WaitTicket` + `SequenceFarm::dispatch` + `run_with_worker_retry`.
+#[test]
+fn p_rs_3_pinned_worker_strict_fifo_preemption_and_cancel() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()?;
+    let net = Network {
+        loopback: true,
+        ..Default::default()
+    };
+    let hold_first = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let first_started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let release_first = Arc::new(tokio::sync::Notify::new());
+    let yield_on_frame = Arc::new(Mutex::new(None));
+    let local_busy = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let finished_frames = Arc::new(Mutex::new(Vec::new()));
+    let generation = [0x77; 16];
+
+    let (home, server, worker, serve_task) = rt.block_on(async {
+        let home = Home::new(
+            Trust::open(&dir.path().join("home"), Role::Home)?,
+            dir.path().join("runs"),
+            vec![COHORT],
+        )?;
+        let server = home.listen(net).await?;
+        let worker = Arc::new(
+            Worker::bind(
+                Trust::open(&dir.path().join("worker"), Role::Worker)?,
+                net,
+                dir.path().join("cache"),
+                COHORT,
+                SequenceGatedRenderer {
+                    hold_first: hold_first.clone(),
+                    first_started: first_started.clone(),
+                    release_first: release_first.clone(),
+                    yield_on_frame: yield_on_frame.clone(),
+                    local_busy: local_busy.clone(),
+                    finished_frames: finished_frames.clone(),
+                },
+            )
+            .await?
+            .with_hostname("fifo-gpu".into()),
+        );
+        let ticket = home
+            .host(worker.id(), generation, server.address()?)?
+            .context("invite")?;
+        let session = worker.connect(Some(&ticket.encode())).await?;
+        let peer = worker.clone();
+        let task = tokio::spawn(async move { peer.serve(session).await });
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while !home.ready(generation, Device::Cpu) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        Ok::<_, anyhow::Error>((home, server, worker, task))
+    })?;
+    let worker_id = worker.id().to_string();
+
+    let make_seq_spec = |session: &str, frames: Vec<i32>| RunSpec {
+        worker: Some(worker_id.clone()),
+        calibration: Default::default(),
+        session: session.into(),
+        job: None,
+        frames,
+        chunk_size: 1,
+        recipe: Recipe {
+            product: Product::Sequence,
+            device: Device::Cpu,
+            width: 16,
+            height: 16,
+            percentage: 100,
+            samples: 2,
+        },
+        extensions: Default::default(),
+    };
+
+    let wait_idle = |home: &Home| -> Result<()> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while !home.ready(generation, Device::Cpu) {
+            ensure!(std::time::Instant::now() < deadline, "worker did not return idle");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Ok(())
+    };
+
+    // Part A: 3 concurrent multi-frame sequence orders with extreme poll skew
+    // (Order 1 polls every 250 ms; Orders 2 & 3 hammer every 5 ms).
+    hold_first.store(true, Ordering::SeqCst);
+    first_started.store(false, Ordering::SeqCst);
+    let mut blocker = home
+        .start(make_seq_spec("blocker-a", vec![1]), generation, b"BLENDER-v300".to_vec())?
+        .context("start blocker-a")?;
+    let blocker_task = rt.spawn(async move {
+        loop {
+            match blocker.next().await? {
+                Event::Verified { .. } => {}
+                Event::Complete => return Ok::<_, anyhow::Error>(()),
+                Event::Render { .. } => bail!("unexpected local render"),
+            }
+        }
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while !first_started.load(Ordering::SeqCst) {
+        ensure!(std::time::Instant::now() < deadline, "blocker-a did not start");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let (w1, w2, w3) = ([0x01; 16], [0x02; 16], [0x03; 16]);
+    ensure!(home.enqueue_waiter(generation, &worker_id, w1) == Some(0));
+    ensure!(home.enqueue_waiter(generation, &worker_id, w2) == Some(1));
+    ensure!(home.enqueue_waiter(generation, &worker_id, w3) == Some(2));
+
+    let spawn_seq_order = |name: &'static str,
+                           frames: Vec<i32>,
+                           waiter: [u8; 16],
+                           poll: Duration| {
+        let home = home.clone();
+        let wid = worker_id.clone();
+        let handle = rt.handle().clone();
+        let spec = make_seq_spec(name, frames);
+        std::thread::spawn(move || -> Result<()> {
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            let mut run = loop {
+                ensure!(std::time::Instant::now() < deadline, "{name} timed out waiting");
+                let _pos = home
+                    .enqueue_waiter(generation, &wid, waiter)
+                    .context("enqueue")?;
+                // Deliberately attempt `start_as_waiter` unconditionally (even
+                // when `_pos > 0`) to verify Home's atomic FIFO fence prevents
+                // an aggressive poller from jumping ahead of an older waiter.
+                if let Some(r) = home.start_as_waiter(
+                    spec.clone(),
+                    generation,
+                    b"BLENDER-v300".to_vec(),
+                    Some(waiter),
+                )? {
+                    break r;
+                }
+                std::thread::sleep(poll);
+            };
+            handle.block_on(async {
+                loop {
+                    match run.next().await? {
+                        Event::Verified { .. } => {}
+                        Event::Complete => return Ok::<_, anyhow::Error>(()),
+                        Event::Render { .. } => bail!("unexpected local render"),
+                    }
+                }
+            })?;
+            drop(run);
+            home.release_waiter(generation, &wid, waiter);
+            Ok(())
+        })
+    };
+
+    // Start aggressive Order 2 & Order 3 FIRST, and slow Order 1 (250 ms poll).
+    let o2 = spawn_seq_order("o2", vec![20, 21], w2, Duration::from_millis(5));
+    let o3 = spawn_seq_order("o3", vec![30, 31], w3, Duration::from_millis(5));
+    let o1 = spawn_seq_order("o1", vec![10, 11], w1, Duration::from_millis(250));
+
+    release_first.notify_waiters();
+    rt.block_on(blocker_task)??;
+    o1.join().expect("o1 join")?;
+    o2.join().expect("o2 join")?;
+    o3.join().expect("o3 join")?;
+    ensure!(
+        *finished_frames.lock().unwrap() == vec![1, 10, 11, 20, 21, 30, 31],
+        "expected strict FIFO [1, 10, 11, 20, 21, 30, 31], got {:?}",
+        *finished_frames.lock().unwrap()
+    );
+    wait_idle(&home)?;
+
+    // Part B: Preemption fairness — Order 1 starts [40, 41], yields on 41 with
+    // local_priority while Order 2 [50, 51] is queued behind it; Order 1 must
+    // keep head-of-line and finish 41 before Order 2 starts.
+    finished_frames.lock().unwrap().clear();
+    *yield_on_frame.lock().unwrap() = Some(41);
+    let (wp1, wp2) = ([0x11; 16], [0x12; 16]);
+    let mut r_p1 = home
+        .start_as_waiter(
+            make_seq_spec("p1", vec![40, 41]),
+            generation,
+            b"BLENDER-v300".to_vec(),
+            Some(wp1),
+        )?
+        .context("start p1")?;
+    ensure!(home.enqueue_waiter(generation, &worker_id, wp2) == Some(1));
+    let p2 = spawn_seq_order("p2", vec![50, 51], wp2, Duration::from_millis(5));
+
+    // Drive p1 until frame 40 verifies and frame 41 yields with local_priority.
+    let mut p1_verified = Vec::new();
+    let p1_err = rt.block_on(async {
+        loop {
+            match r_p1.next().await {
+                Ok(Event::Verified { unit, .. }) => p1_verified.push(unit.frame),
+                Ok(Event::Complete) => return Ok(()),
+                Ok(Event::Render { .. }) => panic!("unexpected local render"),
+                Err(e) => return Err(e),
+            }
+        }
+    });
+    ensure!(p1_err.is_err() && p1_verified == vec![40], "p1_verified={p1_verified:?}");
+    drop(r_p1);
+
+    // Clear local work; wait 200 ms while p2 hammers every 5 ms.
+    local_busy.store(false, Ordering::SeqCst);
+    wait_idle(&home)?;
+    std::thread::sleep(Duration::from_millis(200));
+    ensure!(home.enqueue_waiter(generation, &worker_id, wp1) == Some(0));
+    // --no-wait (waiter = None) must also fail fast with worker_busy while wp1 is head.
+    let probe_spec = make_seq_spec("nowait", vec![99]);
+    ensure!(home.start(probe_spec.clone(), generation, b"BLENDER-v300".to_vec())?.is_none());
+    ensure!(
+        home.pinned_worker_transient_reason(generation, &probe_spec) == Some("worker_busy")
+    );
+
+    let p1_retry = spawn_seq_order("p1-retry", vec![41], wp1, Duration::from_millis(10));
+    p1_retry.join().expect("p1-retry join")?;
+    p2.join().expect("p2 join")?;
+    ensure!(
+        *finished_frames.lock().unwrap() == vec![40, 41, 50, 51],
+        "preempted order must keep head-of-line, got {:?}",
+        *finished_frames.lock().unwrap()
+    );
+    wait_idle(&home)?;
+
+    // Part C: Cancel/drop eviction — releasing head waiter immediately admits Order 2.
+    finished_frames.lock().unwrap().clear();
+    let (wc1, wc2) = ([0x21; 16], [0x22; 16]);
+    ensure!(home.enqueue_waiter(generation, &worker_id, wc1) == Some(0));
+    ensure!(home.enqueue_waiter(generation, &worker_id, wc2) == Some(1));
+    let r_blocked = home.roster_for(generation, Some(wc2));
+    ensure!(r_blocked.workers[0].state == "reserved");
+    home.release_waiter(generation, &worker_id, wc1);
+    let r_free = home.roster_for(generation, Some(wc2));
+    ensure!(r_free.workers[0].state == "idle");
+    let c2 = spawn_seq_order("c2", vec![60, 61], wc2, Duration::from_millis(5));
+    c2.join().expect("c2 join")?;
+    ensure!(*finished_frames.lock().unwrap() == vec![60, 61]);
+    wait_idle(&home)?;
+
+    // Part D: 3 concurrent full-handler `handle_frame --worker fifo-gpu` calls
+    // (exercising `prepare_sequence` + `WaitTicket` + `SequenceFarm::dispatch`
+    // + `run_with_worker_retry` end-to-end; staggered so Order 1 enters a
+    // longer backoff than Orders 2 & 3).
+    finished_frames.lock().unwrap().clear();
+    hold_first.store(true, Ordering::SeqCst);
+    first_started.store(false, Ordering::SeqCst);
+    let mut blocker_d = home
+        .start(make_seq_spec("blocker-d", vec![100]), generation, b"BLENDER-v300".to_vec())?
+        .context("start blocker-d")?;
+    let blocker_d_task = rt.spawn(async move {
+        loop {
+            match blocker_d.next().await? {
+                Event::Verified { .. } => {}
+                Event::Complete => return Ok::<_, anyhow::Error>(()),
+                Event::Render { .. } => bail!("unexpected local render"),
+            }
+        }
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while !first_started.load(Ordering::SeqCst) {
+        ensure!(std::time::Instant::now() < deadline, "blocker-d did not start");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let spawn_frame = |frame: i32, name: &'static str| {
+        let handle = rt.handle().clone();
+        let home = home.clone();
+        let out = dir.path().join(format!("fifo-{frame}.png"));
+        let params = serde_json::json!({
+            "frame": frame,
+            "path": out,
+            "width": 16,
+            "height": 16,
+            "samples": 2,
+            "engine": "CYCLES",
+            "device": "CPU",
+            "worker": "fifo-gpu",
+            "attach": "none",
+            "view": {"location": [0, -5, 2], "target": [0, 0, 0]},
+        });
+        std::thread::spawn(move || run_frame_on_thread(handle, home, generation, name, params))
+    };
+    let f1 = spawn_frame(101, "ff1");
+    std::thread::sleep(Duration::from_millis(350));
+    let f2 = spawn_frame(102, "ff2");
+    std::thread::sleep(Duration::from_millis(150));
+    let f3 = spawn_frame(103, "ff3");
+    std::thread::sleep(Duration::from_millis(100));
+
+    release_first.notify_waiters();
+    rt.block_on(blocker_d_task)??;
+    f1.join().expect("f1 join").expect("f1 ok");
+    f2.join().expect("f2 join").expect("f2 ok");
+    f3.join().expect("f3 join").expect("f3 ok");
+    ensure!(
+        *finished_frames.lock().unwrap() == vec![100, 101, 102, 103],
+        "expected strict FIFO [100, 101, 102, 103], got {:?}",
+        *finished_frames.lock().unwrap()
+    );
+
+    rt.block_on(async {
+        serve_task.abort();
+        let _ = serve_task.await;
+        worker.shutdown().await?;
         server.shutdown().await?;
         Ok::<_, anyhow::Error>(())
     })?;
