@@ -267,6 +267,34 @@ impl Store {
         self.config.budget
     }
 
+    /// True when a shared-volume CAS (`BAKU_SHARED_CACHE_DIR`) is open.
+    pub(crate) fn has_shared(&self) -> bool {
+        self.shared.is_some()
+    }
+
+    /// Return the indices (into `chunks`) whose exact-length regular file is
+    /// currently visible in the shared-volume CAS, using `O(1)` anchored
+    /// `fstatat` checks without reading bytes. Callers still fetch and
+    /// dual-hash verify hits through [`Store::get_staged`].
+    pub(crate) async fn find_shared_ready(&self, chunks: Vec<Chunk>) -> Vec<usize> {
+        let Some(shared) = &self.shared else {
+            return Vec::new();
+        };
+        if chunks.is_empty() {
+            return Vec::new();
+        }
+        let shared = Arc::clone(shared);
+        tokio::task::spawn_blocking(move || {
+            chunks
+                .iter()
+                .enumerate()
+                .filter_map(|(i, c)| shared.exists(c).then_some(i))
+                .collect()
+        })
+        .await
+        .unwrap_or_default()
+    }
+
     pub(crate) fn export(&self, chunk: Chunk) -> iroh_blobs::api::blobs::ExportBaoProgress {
         self.inner.blobs().export_bao(
             BlobHash::from(chunk.blake3),
@@ -1100,6 +1128,45 @@ impl SharedCache {
         }
         // SAFETY: fd is a fresh open descriptor.
         Some(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
+    }
+
+    #[cfg(not(unix))]
+    fn exists(&self, _chunk: &Chunk) -> bool {
+        false
+    }
+
+    #[cfg(unix)]
+    fn exists(&self, chunk: &Chunk) -> bool {
+        use std::ffi::CString;
+        use std::os::fd::AsRawFd;
+
+        if chunk.len == 0 || chunk.len > CHUNK_SIZE {
+            return false;
+        }
+        let (bucket, file_name) = Self::names(chunk);
+        let Some(bucket_fd) = self.open_bucket(&bucket, false) else {
+            return false;
+        };
+        let Ok(c_name) = CString::new(file_name) else {
+            return false;
+        };
+        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: bucket_fd is live, c_name is NUL-terminated, AT_SYMLINK_NOFOLLOW
+        // inspects only the entry itself without following symlinks.
+        let rc = unsafe {
+            libc::fstatat(
+                bucket_fd.as_raw_fd(),
+                c_name.as_ptr(),
+                st.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc != 0 {
+            return false;
+        }
+        // SAFETY: fstatat succeeded and initialized `st`.
+        let st = unsafe { st.assume_init() };
+        (st.st_mode & libc::S_IFMT) == libc::S_IFREG && st.st_size == i64::from(chunk.len)
     }
 
     #[cfg(not(unix))]

@@ -567,3 +567,262 @@ fn generic_provider_body_mapper_supports_distinct_schemas_without_special_casing
     }
     Ok(())
 }
+
+struct UnblockPairs(Vec<(ba_farm::iroh::EndpointId, ba_farm::iroh::EndpointId)>);
+
+impl UnblockPairs {
+    fn block_all(peers: &[ba_farm::iroh::EndpointId]) -> Self {
+        let mut pairs = Vec::new();
+        for i in 0..peers.len() {
+            for j in (i + 1)..peers.len() {
+                ba_farm::endpoint::block_direct_link(peers[i], peers[j]);
+                pairs.push((peers[i], peers[j]));
+            }
+        }
+        Self(pairs)
+    }
+
+    fn unblock_all(&self) {
+        for &(a, b) in &self.0 {
+            ba_farm::endpoint::unblock_direct_link(a, b);
+        }
+    }
+}
+
+impl Drop for UnblockPairs {
+    fn drop(&mut self) {
+        self.unblock_all();
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn four_concurrent_pods_shared_cas_single_upload_with_p2p_blocked() -> Result<()> {
+    timeout(Duration::from_secs(90), async {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let shared_cas = root.join("shared-cas");
+        fs::create_dir(&shared_cas)?;
+
+        let home = Home::new(
+            Trust::fixture(&root.join("home"), Role::Home, ba_farm::random())?,
+            root.join("runs"),
+            vec![CPU],
+        )?
+        .with_document_check(|name, doc| name == "shot6" && doc == DOC);
+        let server = home.listen(loopback_net()).await?;
+
+        let mut ids = Vec::new();
+        let mut peer_ids = Vec::new();
+        let mut tasks = Vec::new();
+        let mut routers = Vec::new();
+        let mut pod_dirs = Vec::new();
+        for i in 0..4 {
+            let (id, ticket) = home.invite("shot6", DOC, server.address()?, 600)?;
+            ids.push(id);
+            let pdir = root.join(format!("pod{i}"));
+            fs::create_dir(&pdir)?;
+            pod_dirs.push(pdir.clone());
+            let worker = Arc::new(
+                Worker::bind_with_cache(
+                    Trust::fixture(&pdir.join("id"), Role::Worker, ba_farm::random())?,
+                    loopback_net(),
+                    pdir.join("cache"),
+                    CPU,
+                    ProofAndHold { dir: pdir },
+                    ba_farm::store::Config::default()
+                        .with_shared_cache_dir(Some(shared_cas.clone())),
+                )
+                .await?,
+            );
+            peer_ids.push(worker.id());
+            routers.push(worker.seed_router().spawn());
+            tasks.push(tokio::spawn(async move {
+                let session = worker.connect(Some(&ticket)).await?;
+                worker.serve(session).await
+            }));
+        }
+
+        while !ids.iter().all(|id| home.invite_state(id) == "idle") {
+            sleep(Duration::from_millis(10)).await;
+        }
+
+        // Completely block all pod-to-pod P2P dials while keeping Home<->pod open.
+        let _blocked = UnblockPairs::block_all(&peer_ids);
+
+        throttle(&home, 8 << 20);
+        let mut run_spec = spec((1..=16).collect());
+        run_spec.calibration = ba_protocol::farm::Calibration::Off;
+        let data = incompressible_scene((32 << 20) + 511, 0x5A17);
+        let size = data.len() as u64;
+        let expected = scene_proof(&data, run_spec.recipe)?;
+        let permit = home.permit_with_options("shot6", DOC, &ids, true)?;
+        let run = home
+            .start_cloud_stream(run_spec, None, &permit, size, data.as_slice())?
+            .context("start cloud run")?;
+
+        for (i, pdir) in pod_dirs.iter().enumerate() {
+            while !pdir.join("proof").exists() {
+                sleep(Duration::from_millis(15)).await;
+            }
+            ensure!(
+                fs::read(pdir.join("proof"))? == expected,
+                "pod {i} received corrupt scene"
+            );
+        }
+
+        let snap = home.snapshot();
+        let j = &snap["jobs"][0];
+        let tel = home.telemetry();
+        let job = &tel.jobs[0];
+        let multiplier = job.home_bytes_sent as f64 / size as f64;
+        eprintln!(
+            "shared-cas-4pod: raw={size} home={} mult={multiplier:.4}x hits={} peer={} fallbacks={}",
+            job.home_bytes_sent,
+            job.cache_hit_bytes,
+            job.peer_bytes_transferred,
+            j["p2p_fallback_reasons"]
+        );
+        ensure!(
+            multiplier <= 1.05,
+            "expected shared-CAS home_upload_multiplier <= 1.05x (not 4x), got {multiplier:.4}x (home={}, raw={size})",
+            job.home_bytes_sent
+        );
+        ensure!(
+            job.peer_bytes_transferred == 0,
+            "expected P2P to be fully blocked, got peer_bytes={}",
+            job.peer_bytes_transferred
+        );
+        ensure!(
+            job.cache_hit_bytes >= size * 2,
+            "expected siblings to hit shared CAS, got cache_hit_bytes={} (raw={size})",
+            job.cache_hit_bytes
+        );
+
+        drop(run);
+        for t in tasks {
+            t.abort();
+        }
+        for r in routers {
+            let _ = r.shutdown().await;
+        }
+        server.shutdown().await
+    })
+    .await?
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn five_concurrent_pods_recover_from_transient_p2p_dial_failures() -> Result<()> {
+    timeout(Duration::from_secs(90), async {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let home = Home::new(
+            Trust::fixture(&root.join("home"), Role::Home, ba_farm::random())?,
+            root.join("runs"),
+            vec![CPU],
+        )?
+        .with_document_check(|name, doc| name == "shot6" && doc == DOC);
+        let server = home.listen(loopback_net()).await?;
+
+        let mut ids = Vec::new();
+        let mut peer_ids = Vec::new();
+        let mut tasks = Vec::new();
+        let mut routers = Vec::new();
+        let mut pod_dirs = Vec::new();
+        for i in 0..5 {
+            let (id, ticket) = home.invite("shot6", DOC, server.address()?, 600)?;
+            ids.push(id);
+            let pdir = root.join(format!("pod{i}"));
+            fs::create_dir(&pdir)?;
+            pod_dirs.push(pdir.clone());
+            let worker = Arc::new(
+                Worker::bind_with_cache(
+                    Trust::fixture(&pdir.join("id"), Role::Worker, ba_farm::random())?,
+                    loopback_net(),
+                    pdir.join("cache"),
+                    CPU,
+                    ProofAndHold { dir: pdir },
+                    ba_farm::store::Config::default().with_shared_cache_dir(None),
+                )
+                .await?,
+            );
+            peer_ids.push(worker.id());
+            routers.push(worker.seed_router().spawn());
+            tasks.push(tokio::spawn(async move {
+                let session = worker.connect(Some(&ticket)).await?;
+                worker.serve(session).await
+            }));
+        }
+
+        while !ids.iter().all(|id| home.invite_state(id) == "idle") {
+            sleep(Duration::from_millis(10)).await;
+        }
+
+        // Block all 10 pod-to-pod pairs initially so every pod sees transient
+        // dial failures across all 4 siblings (previously triggering permanent
+        // per-peer quarantine AND the `failed.len() >= 4` global kill switch).
+        let blocked = UnblockPairs::block_all(&peer_ids);
+
+        // 40 MiB incompressible at 8 MiB/s -> ~5 s for disjoint primary stripes.
+        throttle(&home, 8 << 20);
+        let mut run_spec = spec((1..=20).collect());
+        run_spec.calibration = ba_protocol::farm::Calibration::Off;
+        let data = incompressible_scene((40 << 20) + 257, 0x9E37);
+        let size = data.len() as u64;
+        let expected = scene_proof(&data, run_spec.recipe)?;
+        let permit = home.permit_with_options("shot6", DOC, &ids, true)?;
+        let run = home
+            .start_cloud_stream(run_spec, None, &permit, size, data.as_slice())?
+            .context("start cloud run")?;
+
+        // Keep P2P partitioned long enough for initial dials across all 4
+        // siblings to fail and enter cooldown, then lift the partition.
+        sleep(Duration::from_millis(1200)).await;
+        blocked.unblock_all();
+
+        for (i, pdir) in pod_dirs.iter().enumerate() {
+            while !pdir.join("proof").exists() {
+                sleep(Duration::from_millis(15)).await;
+            }
+            ensure!(
+                fs::read(pdir.join("proof"))? == expected,
+                "pod {i} received corrupt scene"
+            );
+        }
+
+        let snap = home.snapshot();
+        let j = &snap["jobs"][0];
+        let tel = home.telemetry();
+        let job = &tel.jobs[0];
+        let multiplier = job.home_bytes_sent as f64 / size as f64;
+        eprintln!(
+            "p2p-recover-5pod: raw={size} home={} mult={multiplier:.4}x peer={} succeeded={} fallbacks={}",
+            job.home_bytes_sent,
+            job.peer_bytes_transferred,
+            j["p2p_succeeded"],
+            j["p2p_fallback_reasons"]
+        );
+        ensure!(
+            multiplier <= 1.1,
+            "expected recovered P2P home_upload_multiplier <= 1.1x (not 5x), got {multiplier:.4}x (home={}, raw={size})",
+            job.home_bytes_sent
+        );
+        ensure!(
+            job.peer_bytes_transferred >= size * 3
+                && j["p2p_succeeded"].as_u64().unwrap_or(0) > 0,
+            "expected real P2P transfer after recovery, got peer={} succeeded={}",
+            job.peer_bytes_transferred,
+            j["p2p_succeeded"]
+        );
+
+        drop(run);
+        for t in tasks {
+            t.abort();
+        }
+        for r in routers {
+            let _ = r.shutdown().await;
+        }
+        server.shutdown().await
+    })
+    .await?
+}
