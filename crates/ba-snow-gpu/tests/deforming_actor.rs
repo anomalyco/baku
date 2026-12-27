@@ -399,3 +399,160 @@ fn deforming_collider_gpu_update_benchmark() {
         );
     }
 }
+#[test]
+fn large_terrain_cover_and_clamped_sdf_plus_domain_culled_actor() {
+    use ba_snow_gpu::{
+        Cover, SnowMaterial, SnowSceneConfig, SnowSession, Surface,
+        cover::{CoverConfig, Receiver, sample_cover_with_skirt},
+        sdf::MeshSdf,
+    };
+
+    // 90m x 90m terrain mesh (~180k tris) like an outdoor forest floor.
+    let n = 301usize;
+    let mut tv = Vec::with_capacity(n * n);
+    for j in 0..n {
+        let y = -45.0 + 90.0 * (j as f32) / ((n - 1) as f32);
+        for i in 0..n {
+            let x = -45.0 + 90.0 * (i as f32) / ((n - 1) as f32);
+            let z = -0.08 + 0.02 * (x * 0.4).sin() * (y * 0.4).cos();
+            tv.push([x, y, z]);
+        }
+    }
+    let mut tt = Vec::with_capacity(2 * (n - 1) * (n - 1));
+    for j in 0..(n - 1) {
+        for i in 0..(n - 1) {
+            let c = (j * n + i) as u32;
+            let n32 = n as u32;
+            tt.push([c, c + 1, c + n32 + 1]);
+            tt.push([c, c + n32 + 1, c + n32]);
+        }
+    }
+
+    // 1. SnowCover.within(small window) on 90m terrain completes in well under a second.
+    let cover_cfg = CoverConfig {
+        depth_m: 0.14,
+        min: [-0.55, -0.80],
+        max: [0.55, 0.70],
+        max_slope_deg: 88.0,
+        feather_m: 0.20,
+        ..Default::default()
+    };
+    let t_cov = Instant::now();
+    let (parts, _skirt) = sample_cover_with_skirt(
+        &[Receiver {
+            vertices: &tv,
+            triangles: &tt,
+            holds_snow: true,
+        }],
+        &cover_cfg,
+        0.007,
+    )
+    .expect("cover on 90m terrain");
+    let cov_ms = t_cov.elapsed().as_secs_f64() * 1e3;
+    eprintln!("BENCH 90m_terrain_cover: {cov_ms:.1}ms, particles={}", parts.len());
+    assert!(!parts.is_empty());
+
+    // 2. Domain-clamped MeshSdf on 90m terrain stays compact and accurate (never 49B voxels!).
+    let dom_min = [-0.62, -0.90, -0.15];
+    let dom_max = [0.62, 0.80, 0.65];
+    let t_sdf = Instant::now();
+    let sdf = MeshSdf::build_in_bounds(&tv, &tt, 0.007, 0.021, 0.0035, Some((dom_min, dom_max)))
+        .expect("clamped 90m MeshSdf");
+    let sdf_ms = t_sdf.elapsed().as_secs_f64() * 1e3;
+    eprintln!(
+        "BENCH 90m_terrain_clamped_sdf: {sdf_ms:.1}ms, dims={:?} ({} voxels)",
+        sdf.dims,
+        sdf.phi.len()
+    );
+    assert!(sdf.phi.len() < 15_000_000, "unclamped SDF leaked: {:?}", sdf.dims);
+    let exact_z = -0.08 + 0.02 * (0.15f32 * 0.4).sin() * (-0.20f32 * 0.4).cos();
+    let d_above = sdf.sample([0.15, -0.20, exact_z + 0.04]);
+    assert!(
+        (d_above - (0.04 - 0.0035)).abs() < 0.003,
+        "clamped terrain SDF height error: got {d_above}"
+    );
+
+    // 3. Full SnowSession with 90m static terrain + 60k-tri deforming actor (mostly above domain).
+    let (mut boot_v, mut boot_t) = articulated_leg_boot(24, 32, 0.0, 0.02, 0.0, 0.0);
+    // Add 50k distant upper-body triangles above the snow domain (z in [0.9, 1.8]).
+    let base = boot_v.len() as u32;
+    let rings = 100u32;
+    let segs = 250u32;
+    boot_v.push([0.0, 0.0, 1.8]);
+    for r in 1..rings {
+        let th = std::f32::consts::PI * (r as f32) / (rings as f32);
+        for s in 0..segs {
+            let ph = std::f32::consts::TAU * (s as f32) / (segs as f32);
+            boot_v.push([0.2 * th.sin() * ph.cos(), 0.2 * th.sin() * ph.sin(), 1.35 + 0.45 * th.cos()]);
+        }
+    }
+    let bot = boot_v.len() as u32;
+    boot_v.push([0.0, 0.0, 0.9]);
+    for s in 0..segs {
+        let s1 = (s + 1) % segs;
+        boot_t.push([base, base + 1 + s, base + 1 + s1]);
+    }
+    for r in 0..(rings - 2) {
+        let r0 = base + 1 + r * segs;
+        let r1 = base + 1 + (r + 1) * segs;
+        for s in 0..segs {
+            let s1 = (s + 1) % segs;
+            boot_t.push([r0 + s, r1 + s, r1 + s1]);
+            boot_t.push([r0 + s, r1 + s1, r0 + s1]);
+        }
+    }
+    let last_r = base + 1 + (rings - 2) * segs;
+    for s in 0..segs {
+        let s1 = (s + 1) % segs;
+        boot_t.push([last_r + s, bot, last_r + s1]);
+    }
+    let frames: Vec<DeformingMeshFrame> = (0..5)
+        .map(|f| {
+            let dy = -0.02 * f as f32;
+            DeformingMeshFrame {
+                frame: f,
+                vertices: boot_v.iter().map(|&[x, y, z]| [x, y + dy, z]).collect(),
+            }
+        })
+        .collect();
+    let actor_mesh = DeformingMeshData::new(boot_t, frames);
+
+    let t_init = Instant::now();
+    let mut session = SnowSession::new(SnowSceneConfig {
+        solver: SnowConfig {
+            cell: 0.014,
+            fps: 24.0,
+            min: dom_min,
+            max: dom_max,
+            materials: vec![SnowMaterial::packed()],
+            colliders: vec![
+                SnowCollider::new(
+                    "terrain90m",
+                    ColliderShape::TriangleMesh(ba_fluid_gpu::collider::TriangleMeshData {
+                        vertices: tv.clone(),
+                        triangles: tt.clone(),
+                    }),
+                ),
+                SnowCollider::new("actor", ColliderShape::DeformingMesh(actor_mesh)),
+            ],
+            ..Default::default()
+        },
+        covers: vec![Cover {
+            surfaces: vec![Surface {
+                vertices: tv,
+                triangles: tt,
+                holds_snow: true,
+            }],
+            config: cover_cfg,
+        }],
+        ..Default::default()
+    })
+    .expect("SnowSession with 90m terrain + 50k-tri actor");
+    let init_ms = t_init.elapsed().as_secs_f64() * 1e3;
+    let t_run = Instant::now();
+    for _ in 0..3 {
+        session.step().expect("step");
+    }
+    let run_ms = t_run.elapsed().as_secs_f64() * 1e3;
+    eprintln!("BENCH snow_90m_terrain_plus_actor: init={init_ms:.1}ms, 3_steps={run_ms:.1}ms");
+}

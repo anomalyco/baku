@@ -766,7 +766,7 @@ impl FluidSession {
                                             .collect();
                                         let push_out = !emitter.id.starts_with("Prefill.");
                                         project_or_filter_births(
-                                            &mut batch, &posed, &domain, dx, push_out,
+                                            &mut batch, &posed, &domain, end, dx, push_out,
                                         );
                                     }
                                     if emitter.phase.is_some() {
@@ -810,6 +810,7 @@ impl FluidSession {
                             &mut batch,
                             &active_colliders,
                             &domain,
+                            f64::from(frame_idx),
                             dx,
                             push_out,
                         );
@@ -1176,12 +1177,14 @@ fn project_or_filter_births(
     batch: &mut Vec<GpuParticle>,
     colliders: &[(&ColliderShape, ColliderPose, &Clearance)],
     domain: &DomainConfig,
+    frame: f64,
     dx: f32,
     push_out: bool,
 ) {
     if colliders.is_empty() || batch.is_empty() {
         return;
     }
+    let frame_dt = domain.frame_dt();
     let skin = if push_out { 0.5 * dx } else { 0.15 * dx };
     let target = 0.55 * dx;
     let margin = 1e-4 * dx;
@@ -1191,7 +1194,7 @@ fn project_or_filter_births(
         let mut pos = Vec3::new(p.pos_mass[0], p.pos_mass[1], p.pos_mass[2]);
         if colliders
             .iter()
-            .all(|(shape, pose, clearance)| clearance.clear(shape, pose, pos, skin))
+            .all(|(shape, pose, clearance)| clearance.clear_at(shape, pose, frame, frame_dt, pos, skin))
         {
             return true;
         }
@@ -1202,10 +1205,10 @@ fn project_or_filter_births(
         for _ in 0..4 {
             let mut moved = false;
             for (shape, pose, clearance) in colliders {
-                if clearance.clear(shape, pose, pos, skin) {
+                if clearance.clear_at(shape, pose, frame, frame_dt, pos, skin) {
                     continue;
                 }
-                let (normal, dist) = pose.evaluate(shape, pos);
+                let (normal, dist) = clearance.evaluate_at(shape, pose, frame, frame_dt, pos);
                 if !dist.is_finite() {
                     return false;
                 }
@@ -1231,7 +1234,7 @@ fn project_or_filter_births(
         }
         if !colliders
             .iter()
-            .all(|(shape, pose, clearance)| clearance.clear(shape, pose, pos, skin))
+            .all(|(shape, pose, clearance)| clearance.clear_at(shape, pose, frame, frame_dt, pos, skin))
         {
             return false;
         }

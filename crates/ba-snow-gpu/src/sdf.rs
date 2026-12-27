@@ -35,6 +35,30 @@ impl MeshSdf {
             voxel,
             margin,
             shell,
+            None,
+            thread_count(),
+        )
+    }
+
+    /// Builds a mesh distance field clamped to `clamp = (min, max)` (plus `margin`).
+    /// For large static terrain meshes (e.g. 90 m ground with a 2 m snow domain),
+    /// avoids building billions of voxels outside the active simulation domain.
+    pub fn build_in_bounds(
+        vertices: &[[f32; 3]],
+        triangles: &[[u32; 3]],
+        voxel: f32,
+        margin: f32,
+        shell: f32,
+        clamp: Option<([f32; 3], [f32; 3])>,
+    ) -> SnowResult<Self> {
+        Self::build_inner(
+            vertices,
+            None,
+            triangles,
+            voxel,
+            margin,
+            shell,
+            clamp,
             thread_count(),
         )
     }
@@ -54,6 +78,7 @@ impl MeshSdf {
             voxel,
             margin,
             shell,
+            None,
             thread_count(),
         )
     }
@@ -125,6 +150,7 @@ impl MeshSdf {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_inner(
         vertices: &[[f32; 3]],
         velocities: Option<&[[f32; 3]]>,
@@ -132,6 +158,7 @@ impl MeshSdf {
         voxel: f32,
         margin: f32,
         shell: f32,
+        clamp: Option<([f32; 3], [f32; 3])>,
         threads: usize,
     ) -> SnowResult<Self> {
         validate(vertices, velocities, triangles, voxel, margin, shell)?;
@@ -147,6 +174,26 @@ impl MeshSdf {
             }
         }
         let margin64 = margin as f64;
+        if let Some((cmin, cmax)) = clamp {
+            let pad = margin64 + f64::from(BAND_VOXELS) * f64::from(voxel);
+            for c in 0..3 {
+                bmin[c] = bmin[c].max(f64::from(cmin[c]) - pad);
+                bmax[c] = bmax[c].min(f64::from(cmax[c]) + pad);
+            }
+            if bmin[0] > bmax[0] || bmin[1] > bmax[1] || bmin[2] > bmax[2] {
+                return Ok(Self {
+                    origin: cmin,
+                    voxel,
+                    dims: [1, 1, 1],
+                    phi: vec![1.0e6],
+                    velocity: if velocities.is_some() {
+                        vec![[0.0; 3]]
+                    } else {
+                        Vec::new()
+                    },
+                });
+            }
+        }
         let mut origin = [0.0f32; 3];
         for c in 0..3 {
             origin[c] = (bmin[c] - margin64) as f32;
@@ -188,6 +235,59 @@ impl MeshSdf {
         }
 
         let open = is_open_mesh(vertices, triangles);
+        // When clamped to a simulation domain, cull triangles outside the
+        // lattice narrow band so a 90 m terrain mesh only rasterizes local faces.
+        let culled_tris: Vec<[u32; 3]>;
+        let active_tris: &[[u32; 3]] = if clamp.is_some() {
+            let band_m = (BAND_VOXELS + 1.0) * voxel;
+            let tlo = [
+                origin[0] - band_m,
+                origin[1] - band_m,
+                origin[2] - band_m,
+            ];
+            let thi = [
+                origin[0] + (dims[0] as f32) * voxel + band_m,
+                origin[1] + (dims[1] as f32) * voxel + band_m,
+                origin[2] + (dims[2] as f32) * voxel + band_m,
+            ];
+            culled_tris = triangles
+                .iter()
+                .copied()
+                .filter(|t| {
+                    let a = vertices[t[0] as usize];
+                    let b = vertices[t[1] as usize];
+                    let c = vertices[t[2] as usize];
+                    let mx0 = a[0].max(b[0]).max(c[0]);
+                    let mn0 = a[0].min(b[0]).min(c[0]);
+                    let mx1 = a[1].max(b[1]).max(c[1]);
+                    let mn1 = a[1].min(b[1]).min(c[1]);
+                    let mx2 = a[2].max(b[2]).max(c[2]);
+                    let mn2 = a[2].min(b[2]).min(c[2]);
+                    mx0 >= tlo[0]
+                        && mn0 <= thi[0]
+                        && mx1 >= tlo[1]
+                        && mn1 <= thi[1]
+                        && mx2 >= tlo[2]
+                        && mn2 <= thi[2]
+                })
+                .collect();
+            if culled_tris.is_empty() {
+                return Ok(Self {
+                    origin,
+                    voxel,
+                    dims: [1, 1, 1],
+                    phi: vec![1.0e6],
+                    velocity: if velocities.is_some() {
+                        vec![[0.0; 3]]
+                    } else {
+                        Vec::new()
+                    },
+                });
+            }
+            &culled_tris
+        } else {
+            triangles
+        };
         let voxel64 = voxel as f64;
         let origin64 = [origin[0] as f64, origin[1] as f64, origin[2] as f64];
         let mut q64 = vec![[0.0f64; 3]; vertices.len()];
@@ -212,7 +312,7 @@ impl MeshSdf {
             let base_ref = &mut base;
             let band_ref = &mut band;
             let q32_ref = &q32;
-            let triangles_ref = triangles;
+            let triangles_ref = active_tris;
             std::thread::scope(|scope| {
                 for (ci, (base_chunk, band_chunk)) in base_ref
                     .chunks_mut(chunk_len)
@@ -306,7 +406,7 @@ impl MeshSdf {
                             base_ref,
                             votes_ref,
                             q32_ref,
-                            triangles,
+                            active_tris,
                             vels,
                             dims,
                             z0,
@@ -331,7 +431,7 @@ impl MeshSdf {
                             base_ref,
                             votes_ref,
                             q32_ref,
-                            triangles,
+                            active_tris,
                             &[],
                             dims,
                             z0,
@@ -439,28 +539,50 @@ fn validate(
 }
 
 fn is_open_mesh(vertices: &[[f32; 3]], triangles: &[[u32; 3]]) -> bool {
-    let mut ids: HashMap<[u32; 3], u32> = HashMap::with_capacity(vertices.len());
-    let mut welded = Vec::with_capacity(vertices.len());
-    for v in vertices {
-        let key = [canon_bits(v[0]), canon_bits(v[1]), canon_bits(v[2])];
-        let next = ids.len() as u32;
-        let id = *ids.entry(key).or_insert(next);
-        welded.push(id);
-    }
-    let mut edges: HashMap<(u32, u32), u32> = HashMap::with_capacity(triangles.len() * 3);
+    let mut raw: Vec<u64> = Vec::with_capacity(triangles.len() * 3);
     for t in triangles {
-        let w = [
-            welded[t[0] as usize],
-            welded[t[1] as usize],
-            welded[t[2] as usize],
-        ];
-        for (a, b) in [(w[0], w[1]), (w[1], w[2]), (w[2], w[0])] {
+        for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
             if a == b {
                 continue;
             }
-            let key = if a < b { (a, b) } else { (b, a) };
-            *edges.entry(key).or_insert(0) += 1;
+            let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+            raw.push((u64::from(lo) << 32) | u64::from(hi));
         }
+    }
+    raw.sort_unstable();
+    let mut unpaired: Vec<(u32, u32)> = Vec::new();
+    let mut i = 0usize;
+    while i < raw.len() {
+        let k = raw[i];
+        let mut j = i + 1;
+        while j < raw.len() && raw[j] == k {
+            j += 1;
+        }
+        if j - i == 1 {
+            unpaired.push(((k >> 32) as u32, k as u32));
+        }
+        i = j;
+    }
+    if unpaired.is_empty() {
+        return false;
+    }
+    // Only position-weld vertices on unpaired raw edges (e.g. UV seams).
+    let mut ids: HashMap<[u32; 3], u32> = HashMap::with_capacity(unpaired.len());
+    let mut edges: HashMap<(u32, u32), u32> = HashMap::with_capacity(unpaired.len());
+    let mut weld_of = |vi: u32| -> u32 {
+        let v = vertices[vi as usize];
+        let key = [canon_bits(v[0]), canon_bits(v[1]), canon_bits(v[2])];
+        let next = ids.len() as u32;
+        *ids.entry(key).or_insert(next)
+    };
+    for (a, b) in unpaired {
+        let wa = weld_of(a);
+        let wb = weld_of(b);
+        if wa == wb {
+            continue;
+        }
+        let key = if wa < wb { (wa, wb) } else { (wb, wa) };
+        *edges.entry(key).or_insert(0) += 1;
     }
     edges.values().any(|&count| count == 1)
 }
@@ -1325,9 +1447,9 @@ mod tests {
     #[test]
     fn deterministic_thread_counts() {
         let (v, t) = icosphere(2, 1.0);
-        let a = MeshSdf::build_inner(&v, None, &t, 0.1, 0.2, 0.0, 1).unwrap();
+        let a = MeshSdf::build_inner(&v, None, &t, 0.1, 0.2, 0.0, None, 1).unwrap();
         for threads in [2, 3, 8, 16] {
-            let b = MeshSdf::build_inner(&v, None, &t, 0.1, 0.2, 0.0, threads).unwrap();
+            let b = MeshSdf::build_inner(&v, None, &t, 0.1, 0.2, 0.0, None, threads).unwrap();
             assert_eq!(a.origin, b.origin);
             assert_eq!(a.dims, b.dims);
             assert_eq!(a.phi, b.phi);
@@ -1529,6 +1651,31 @@ impl DeformingSdfGpu {
                 continue;
             };
 
+            if slot.bvh.is_empty() {
+                if slot.last_cur_frame.is_none() {
+                    slot.bvh.pack_snow_slot(
+                        slot.shell,
+                        u32::MAX,
+                        [0; 3],
+                        slot.sdf_voxel,
+                        &mut slot.scratch,
+                    );
+                    ctx.queue.write_buffer(
+                        lattice,
+                        u64::from(slot.cur_offset) * 4,
+                        bytemuck::cast_slice(&slot.scratch),
+                    );
+                    ctx.queue.write_buffer(
+                        lattice,
+                        u64::from(slot.next_offset) * 4,
+                        bytemuck::cast_slice(&slot.scratch),
+                    );
+                }
+                slot.pending_sdf_voxels = 0;
+                slot.last_cur_frame = Some(cur_frame);
+                slot.last_next_frame = Some(next_frame);
+                continue;
+            }
             if slot.last_cur_frame != Some(cur_frame) {
                 slot.pending_sdf_voxels = 0;
                 let reused = slot.last_next_frame == Some(cur_frame) && !slot.next_scratch.is_empty();

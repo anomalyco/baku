@@ -1050,6 +1050,9 @@ fn deform_upper_bound(p: vec3<f32>, root: u32, alpha: f32) -> f32 {
 // angle-weighted pseudonormals, and barycentric surface velocity using inv_dt = prim.p0.y.
 fn deform_mesh_query(prim: GpuColliderPrim, p: vec3<f32>) -> DeformHit {
   let root = prim.kind_flags.z;
+  if (root == 0xffffffffu) {
+    return DeformHit(vec4<f32>(0.0, 0.0, 1.0, SDF_FAR), vec3<f32>(0.0));
+  }
   let alpha = clamp(prim.p0.x, 0.0, 1.0);
   let inv_dt = prim.p0.y;
   let first = prims[root];

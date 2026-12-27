@@ -414,15 +414,84 @@ fn position_key(p: [f32; 3]) -> [u32; 3] {
 
 type Geometry = (Vec<RawTri>, Vec<bool>, Vec<bool>, [f32; 2], [f32; 2]);
 
-fn build_geometry(receivers: &[Receiver<'_>]) -> SnowResult<Geometry> {
+fn receiver_is_closed_fast(vertices: &[[f32; 3]], triangles: &[[u32; 3]]) -> bool {
+    let mut raw: Vec<u64> = Vec::with_capacity(triangles.len() * 3);
+    for tri in triangles {
+        let p0 = vertices[tri[0] as usize];
+        let p1 = vertices[tri[1] as usize];
+        let p2 = vertices[tri[2] as usize];
+        let ab = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+        let ac = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+        let n = cross(ab, ac);
+        if n[0] * n[0] + n[1] * n[1] + n[2] * n[2] == 0.0 {
+            continue;
+        }
+        for k in 0..3 {
+            let a = tri[k];
+            let b = tri[(k + 1) % 3];
+            let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+            raw.push((u64::from(lo) << 32) | u64::from(hi));
+        }
+    }
+    if raw.is_empty() {
+        return false;
+    }
+    raw.sort_unstable();
+    let mut non_two: Vec<(u32, u32, u32)> = Vec::new();
+    let mut i = 0usize;
+    while i < raw.len() {
+        let k = raw[i];
+        let mut j = i + 1;
+        while j < raw.len() && raw[j] == k {
+            j += 1;
+        }
+        let count = (j - i) as u32;
+        if count != 2 {
+            non_two.push(((k >> 32) as u32, k as u32, count));
+        }
+        i = j;
+    }
+    if non_two.is_empty() {
+        return true;
+    }
+    let mut weld: HashMap<[u32; 3], u32> = HashMap::with_capacity(non_two.len());
+    let mut edges: HashMap<(u32, u32), u32> = HashMap::with_capacity(non_two.len());
+    let mut weld_of = |vi: u32| -> u32 {
+        let key = position_key(vertices[vi as usize]);
+        let next_id = weld.len() as u32;
+        *weld.entry(key).or_insert(next_id)
+    };
+    for (a, b, count) in non_two {
+        let wa = weld_of(a);
+        let wb = weld_of(b);
+        let edge = if wa < wb { (wa, wb) } else { (wb, wa) };
+        *edges.entry(edge).or_insert(0) += count;
+    }
+    edges.values().all(|&count| count == 2)
+}
+
+fn build_geometry(
+    receivers: &[Receiver<'_>],
+    cfg: &CoverConfig,
+    spacing: f32,
+) -> SnowResult<Geometry> {
     if receivers.is_empty() {
         return Err(SnowError::InvalidGeometry("receivers is empty".into()));
     }
+    let cull_x = cfg.min[0] < cfg.max[0];
+    let cull_y = cfg.min[1] < cfg.max[1];
+    let pad = 3.0 * spacing;
+    let x_lo = cfg.min[0] - pad;
+    let x_hi = cfg.max[0] + pad;
+    let y_lo = cfg.min[1] - pad;
+    let y_hi = cfg.max[1] + pad;
+
     let mut tris = Vec::new();
     let mut closed = vec![false; receivers.len()];
     let mut holds = vec![false; receivers.len()];
     let mut lo = [f32::INFINITY; 2];
     let mut hi = [f32::NEG_INFINITY; 2];
+    let mut total_valid_tris = 0usize;
     for (ri, recv) in receivers.iter().enumerate() {
         holds[ri] = recv.holds_snow;
         for (vi, v) in recv.vertices.iter().enumerate() {
@@ -432,12 +501,10 @@ fn build_geometry(receivers: &[Receiver<'_>]) -> SnowResult<Geometry> {
                 )));
             }
         }
-        let mut weld: HashMap<[u32; 3], u32> = HashMap::new();
-        let mut edges: HashMap<(u32, u32), u32> = HashMap::new();
-        let mut recv_tris = 0usize;
+        let mut recv_in_window = 0usize;
+        let mut any_downward = false;
         for (ti, tri) in recv.triangles.iter().enumerate() {
             let mut p = [[0.0f32; 3]; 3];
-            let mut ids = [0u32; 3];
             for (k, &idx) in tri.iter().enumerate() {
                 let Some(v) = recv.vertices.get(idx as usize) else {
                     return Err(SnowError::InvalidGeometry(format!(
@@ -446,9 +513,39 @@ fn build_geometry(receivers: &[Receiver<'_>]) -> SnowResult<Geometry> {
                     )));
                 };
                 p[k] = *v;
-                let key = position_key(*v);
-                let next_id = weld.len() as u32;
-                ids[k] = *weld.entry(key).or_insert(next_id);
+            }
+            let outside_x = cull_x
+                && (p[0][0].max(p[1][0]).max(p[2][0]) < x_lo
+                    || p[0][0].min(p[1][0]).min(p[2][0]) > x_hi);
+            let outside_y = cull_y
+                && (p[0][1].max(p[1][1]).max(p[2][1]) < y_lo
+                    || p[0][1].min(p[1][1]).min(p[2][1]) > y_hi);
+            if outside_x || outside_y {
+                let ab = [p[1][0] - p[0][0], p[1][1] - p[0][1], p[1][2] - p[0][2]];
+                let ac = [p[2][0] - p[0][0], p[2][1] - p[0][1], p[2][2] - p[0][2]];
+                let n = cross(ab, ac);
+                let l2 = n[0] * n[0] + n[1] * n[1] + n[2] * n[2];
+                if !l2.is_finite() {
+                    return Err(SnowError::InvalidGeometry(format!(
+                        "receiver {ri} triangle {ti} normal is not finite"
+                    )));
+                }
+                if l2 > 0.0 {
+                    total_valid_tris += 1;
+                    if !cull_x {
+                        for v in &p {
+                            lo[0] = lo[0].min(v[0]);
+                            hi[0] = hi[0].max(v[0]);
+                        }
+                    }
+                    if !cull_y {
+                        for v in &p {
+                            lo[1] = lo[1].min(v[1]);
+                            hi[1] = hi[1].max(v[1]);
+                        }
+                    }
+                }
+                continue;
             }
             let ab = [p[1][0] - p[0][0], p[1][1] - p[0][1], p[1][2] - p[0][2]];
             let ac = [p[2][0] - p[0][0], p[2][1] - p[0][1], p[2][2] - p[0][2]];
@@ -468,28 +565,34 @@ fn build_geometry(receivers: &[Receiver<'_>]) -> SnowResult<Geometry> {
                     "receiver {ri} triangle {ti} normal overflowed"
                 )));
             }
-            for k in 0..3 {
-                let a = ids[k];
-                let b = ids[(k + 1) % 3];
-                let edge = if a < b { (a, b) } else { (b, a) };
-                *edges.entry(edge).or_insert(0) += 1;
+            total_valid_tris += 1;
+            if !cull_x {
+                for v in &p {
+                    lo[0] = lo[0].min(v[0]);
+                    hi[0] = hi[0].max(v[0]);
+                }
             }
-            for v in &p {
-                lo[0] = lo[0].min(v[0]);
-                lo[1] = lo[1].min(v[1]);
-                hi[0] = hi[0].max(v[0]);
-                hi[1] = hi[1].max(v[1]);
+            if !cull_y {
+                for v in &p {
+                    lo[1] = lo[1].min(v[1]);
+                    hi[1] = hi[1].max(v[1]);
+                }
+            }
+            if normal[2] <= 0.0 {
+                any_downward = true;
             }
             tris.push(RawTri {
                 p,
                 n: normal,
                 recv: ri as u32,
             });
-            recv_tris += 1;
+            recv_in_window += 1;
         }
-        closed[ri] = recv_tris > 0 && edges.values().all(|&count| count == 2);
+        if recv_in_window > 0 && (any_downward || !cull_x || !cull_y) {
+            closed[ri] = receiver_is_closed_fast(recv.vertices, recv.triangles);
+        }
     }
-    if tris.is_empty() {
+    if total_valid_tris == 0 {
         return Err(SnowError::InvalidGeometry(
             "receivers contain no non-degenerate triangles".into(),
         ));
@@ -1639,7 +1742,7 @@ fn build(
     emit_skirt: bool,
 ) -> SnowResult<(Vec<SnowParticle>, CoverTop, Option<CoverSkirt>)> {
     let mut res = resolve_config(cfg, spacing_m)?;
-    let (raw_tris, closed, holds, geo_lo, geo_hi) = build_geometry(receivers)?;
+    let (raw_tris, closed, holds, geo_lo, geo_hi) = build_geometry(receivers, cfg, spacing_m)?;
     let (min, max) = resolve_bounds(cfg, geo_lo, geo_hi)?;
     res.min = min;
     res.max = max;

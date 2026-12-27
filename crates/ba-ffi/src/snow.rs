@@ -2193,6 +2193,7 @@ impl Source {
         &mut self,
         _hash: [u8; 32],
         frame: u32,
+        release_scratch: bool,
     ) -> anyhow::Result<()> {
         let session = self
             .session
@@ -2209,7 +2210,7 @@ impl Source {
         if self.cache_dir.is_some() && frame >= self.last_frame {
             self.flush_writer_only()?;
             self.release_gpu();
-        } else {
+        } else if release_scratch {
             self.release_scratch();
         }
         Ok(())

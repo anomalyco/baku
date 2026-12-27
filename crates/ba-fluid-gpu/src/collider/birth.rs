@@ -8,28 +8,64 @@
 //! no rim, and only the ray is left.
 
 use std::f64::consts::PI;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use glam::{DVec3, Vec3};
 
 use super::{
-    ColliderPose, ColliderShape, Node, SDF_FAR, TriangleMeshData, closest_point_on_triangle, cross,
-    len, len_sq, mesh_bvh, solid_angle, sub,
+    ColliderPose, ColliderShape, DeformingBvh, DeformingMeshData, Node, SDF_FAR, TriangleMeshData,
+    closest_point_on_triangle, cross, len, len_sq, mesh_bvh, solid_angle, sub,
 };
+
+#[derive(Debug)]
+struct DeformingClearance {
+    bvh: DeformingBvh,
+}
+
+impl DeformingClearance {
+    fn new(mesh: &DeformingMeshData) -> Option<Self> {
+        DeformingBvh::new(mesh).ok().map(|bvh| Self { bvh })
+    }
+
+    fn evaluate(&mut self, mesh: &DeformingMeshData, frame: f64, frame_dt: f32, p: Vec3) -> (Vec3, f32) {
+        let (i0, i1, alpha, span) = mesh.interval(frame);
+        let interval_dt = if span > 0.0 { span * frame_dt } else { frame_dt };
+        self.bvh.refit_interval(mesh, i0, i1, interval_dt);
+        let (n, d) = self.bvh.evaluate_sdf_at(p.to_array(), alpha);
+        (Vec3::from(n), d)
+    }
+}
 
 /// What the birth test keeps of one collider between frames.
 #[derive(Debug, Default)]
 pub(crate) struct Clearance {
     bounds: OnceLock<(Vec3, Vec3)>,
     mesh: OnceLock<MeshClearance>,
+    deforming: OnceLock<Option<Mutex<DeformingClearance>>>,
 }
 
 impl Clearance {
-    /// `pose.evaluate(shape, world).1 >= skin`, for a positive skin.
+    /// `pose.evaluate(shape, world).1 >= skin`, for a positive skin, evaluated
+    /// at the initial snapshot for deforming meshes (used by unit tests).
+    #[cfg(test)]
     pub(crate) fn clear(
         &self,
         shape: &ColliderShape,
         pose: &ColliderPose,
+        world: Vec3,
+        skin: f32,
+    ) -> bool {
+        self.clear_at(shape, pose, 0.0, 1.0 / 24.0, world, skin)
+    }
+
+    /// `signed_distance >= skin` at fractional `frame`, using a lazy BVH for
+    /// triangle and deforming meshes so per-particle birth tests run in `O(log T)`.
+    pub(crate) fn clear_at(
+        &self,
+        shape: &ColliderShape,
+        pose: &ColliderPose,
+        frame: f64,
+        frame_dt: f32,
         world: Vec3,
         skin: f32,
     ) -> bool {
@@ -40,6 +76,15 @@ impl Clearance {
             });
             if world.cmplt(lo - skin).any() || world.cmpgt(hi + skin).any() {
                 return true;
+            }
+            if let Some(mutex) = self
+                .deforming
+                .get_or_init(|| DeformingClearance::new(mesh).map(Mutex::new))
+                .as_ref()
+            {
+                let mut guard = mutex.lock().unwrap_or_else(|e| e.into_inner());
+                let (_, dist) = guard.evaluate(mesh, frame, frame_dt, world);
+                return dist >= skin;
             }
             return pose.evaluate(shape, world).1 >= skin;
         }
@@ -60,6 +105,28 @@ impl Clearance {
         self.mesh
             .get_or_init(|| MeshClearance::new(mesh))
             .clear(local, skin)
+    }
+
+    /// Outward unit normal and signed distance at fractional `frame`, using the
+    /// cached BVH for deforming meshes instead of an `O(T)` per-particle scan.
+    pub(crate) fn evaluate_at(
+        &self,
+        shape: &ColliderShape,
+        pose: &ColliderPose,
+        frame: f64,
+        frame_dt: f32,
+        world: Vec3,
+    ) -> (Vec3, f32) {
+        if let ColliderShape::DeformingMesh(mesh) = shape
+            && let Some(mutex) = self
+                .deforming
+                .get_or_init(|| DeformingClearance::new(mesh).map(Mutex::new))
+                .as_ref()
+        {
+            let mut guard = mutex.lock().unwrap_or_else(|e| e.into_inner());
+            return guard.evaluate(mesh, frame, frame_dt, world);
+        }
+        pose.evaluate(shape, world)
     }
 }
 

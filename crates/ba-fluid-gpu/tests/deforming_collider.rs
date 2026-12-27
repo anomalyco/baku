@@ -463,3 +463,179 @@ fn deforming_bending_flap_deflects_liquid_jet() {
         "{deep_inside} liquid particles tunneled deep inside the bending flap"
     );
 }
+#[test]
+fn deforming_collider_domain_cull_birth_clearance_and_high_substep_sweep() {
+    use ba_fluid_gpu::{
+        LiquidPreset, LiquidRecipe,
+        emitter::{LiquidEmitter, LiquidEmitterShape},
+        session::FluidSession,
+    };
+    use std::time::Instant;
+
+    // Build a 100k-tri humanoid-scale deforming mesh:
+    // - Lower legs/boots (~12k tris) inside fluid domain z in [0.0, 0.55]
+    // - Upper torso/arms/head (~90k tris) above domain z in [0.80, 1.85]
+    let mut base_verts: Vec<[f32; 3]> = Vec::new();
+    let mut tris: Vec<[u32; 3]> = Vec::new();
+    let mut add_part = |cx: f32, cy: f32, cz: f32, rx: f32, ry: f32, rz: f32, rings: u32, segs: u32| {
+        let base = base_verts.len() as u32;
+        base_verts.push([cx, cy, cz + rz]);
+        for r in 1..rings {
+            let theta = std::f32::consts::PI * (r as f32) / (rings as f32);
+            let (st, ct) = (theta.sin(), theta.cos());
+            for s in 0..segs {
+                let phi = std::f32::consts::TAU * (s as f32) / (segs as f32);
+                base_verts.push([
+                    cx + rx * st * phi.cos(),
+                    cy + ry * st * phi.sin(),
+                    cz + rz * ct,
+                ]);
+            }
+        }
+        let bot = base_verts.len() as u32;
+        base_verts.push([cx, cy, cz - rz]);
+        for s in 0..segs {
+            let s1 = (s + 1) % segs;
+            tris.push([base, base + 1 + s, base + 1 + s1]);
+        }
+        for r in 0..(rings - 2) {
+            let row0 = base + 1 + r * segs;
+            let row1 = base + 1 + (r + 1) * segs;
+            for s in 0..segs {
+                let s1 = (s + 1) % segs;
+                tris.push([row0 + s, row1 + s, row1 + s1]);
+                tris.push([row0 + s, row1 + s1, row0 + s1]);
+            }
+        }
+        let last_row = base + 1 + (rings - 2) * segs;
+        for s in 0..segs {
+            let s1 = (s + 1) % segs;
+            tris.push([last_row + s, bot, last_row + s1]);
+        }
+    };
+    add_part(-0.12, 0.0, 0.25, 0.06, 0.11, 0.23, 50, 60); // ~6k tris in domain
+    add_part(0.12, 0.0, 0.25, 0.06, 0.11, 0.23, 50, 60); // ~6k tris in domain
+    add_part(0.0, 0.0, 1.15, 0.22, 0.14, 0.35, 120, 180); // ~43k tris above domain
+    add_part(0.0, 0.0, 1.68, 0.11, 0.12, 0.14, 120, 180); // ~43k tris above domain
+
+    // Fast walking step inside the fluid domain: 0.12 m displacement in 1 frame
+    // on a dx = 0.012 m grid => wall_steps = ceil(0.12 / (0.25 * 0.012)) = 40 > max_substeps(32)!
+    let mut frames = Vec::with_capacity(6);
+    for f in 0..6 {
+        let t = f as f32;
+        let verts = base_verts
+            .iter()
+            .map(|&[x, y, z]| {
+                let dy = if z < 0.55 && x < 0.0 {
+                    -0.12 * t
+                } else {
+                    -0.02 * t
+                };
+                [x, y + dy, z]
+            })
+            .collect();
+        frames.push(DeformingMeshFrame {
+            frame: f,
+            vertices: verts,
+        });
+    }
+    let mesh = DeformingMeshData::new(tris, frames);
+    assert!(mesh.triangles.len() >= 95_000);
+
+    let dmin = [-0.38, -0.80, 0.0];
+    let dmax = [0.38, 0.40, 0.65];
+
+    // 1. Domain-culled BVH drops distant torso/head (>80% culled) while matching
+    //    exact brute-force SDF on probe points inside the domain.
+    let mut culled = DeformingBvh::new_in_domain(&mesh, Some((dmin, dmax, 0.05))).expect("cull");
+    assert!(
+        culled.node_count() * 5 < mesh.triangles.len(),
+        "expected >80% triangle culling, kept {} of {}",
+        culled.node_count(),
+        mesh.triangles.len()
+    );
+    culled.refit_step(&mesh, 1, 1.0 / 24.0);
+    for probe in [
+        [-0.12, -0.06, 0.25], // inside moving left boot
+        [0.0, -0.02, 0.25],   // gap between boots
+        [0.12, -0.01, 0.25],  // inside right boot
+        [0.0, 0.20, 0.40],    // outside in domain
+    ] {
+        let (n_bvh, d_bvh) = culled.evaluate_sdf_at(probe, 0.5);
+        let (n_ref, d_ref, _) = mesh.evaluate_sdf_and_velocity(probe, 0.5, 1.0 / 24.0);
+        assert!(
+            (d_bvh - d_ref).abs() < 1e-4,
+            "domain-culled BVH SDF mismatch at {probe:?}: bvh={d_bvh} ref={d_ref}"
+        );
+        assert!(
+            Vec3::from(n_bvh).dot(Vec3::from(n_ref)) > 0.99,
+            "normal mismatch at {probe:?}: bvh={n_bvh:?} ref={n_ref:?}"
+        );
+    }
+
+    // 2. 10,000 BVH SDF queries complete in milliseconds (was >5 minutes brute-force).
+    let t_q = Instant::now();
+    for k in 0..10_000 {
+        let p = [0.001 * ((k % 200) as f32) - 0.1, -0.05, 0.25];
+        let (_, d) = culled.evaluate_sdf_at(p, 0.5);
+        assert!(d.is_finite());
+    }
+    let q_ms = t_q.elapsed().as_secs_f64() * 1e3;
+    eprintln!("BENCH 10k_deforming_bvh_sdf_queries: {q_ms:.2}ms (nodes={})", culled.node_count());
+    assert!(q_ms < 2_000.0, "10k BVH queries took {q_ms:.1}ms");
+
+    // 3. FluidSession with fast walking boot (wall_steps >= 36 > default max_substeps=32)
+    //    and emitter inside the actor's total AABB succeeds cleanly via chunked GPU substeps.
+    let mut dom = DomainConfig {
+        resolution: [64, 96, 54],
+        domain_min: dmin,
+        domain_max: dmax,
+        fps: 24.0,
+        ..Default::default()
+    };
+    LiquidRecipe::from_preset(LiquidPreset::ArterialBlood).apply(&mut dom);
+    assert_eq!(dom.max_substeps, 32);
+
+    let mut session = FluidSession::new();
+    session.init_domain(dom).expect("init");
+    session
+        .add_emitter(LiquidEmitter {
+            id: "Drop".into(),
+            shape: LiquidEmitterShape::Sphere {
+                center: [0.0, 0.0, 0.55],
+                radius: 0.025,
+            },
+            initial_velocity: [0.0, 0.0, -0.7],
+            continuous: true,
+            particles_per_cell: 8,
+            start_frame: 0,
+            end_frame: Some(3),
+            jitter: 0.5,
+            enabled: true,
+            keyframes: vec![],
+            phase: None,
+        })
+        .expect("emitter");
+    session
+        .add_obstacle(make_collider("runner", ColliderShape::DeformingMesh(mesh)))
+        .expect("obstacle");
+    session.prepare_liquid_solver().expect("prepare");
+
+    let t_step = Instant::now();
+    let tel0 = session.step_frame().expect("frame 0 with wall_steps > 32 must not abort");
+    let tel1 = session.step_frame().expect("frame 1 with wall_steps > 32 must not abort");
+    let step_ms = t_step.elapsed().as_secs_f64() * 1e3;
+    let liq0 = tel0.liquid.expect("liquid stats 0");
+    let liq1 = tel1.liquid.expect("liquid stats 1");
+    eprintln!(
+        "BENCH fast_limb_fluid_2frames: {step_ms:.1}ms (substeps=[{}, {}], particles=[{}, {}])",
+        liq0.substeps, liq1.substeps, liq0.particle_count, liq1.particle_count
+    );
+    assert!(
+        liq0.substeps > 32 && liq1.substeps > 32,
+        "expected chunked substeps > 32 for fast boot sweep, got [{}, {}]",
+        liq0.substeps,
+        liq1.substeps
+    );
+    assert!(liq1.particle_count > 0);
+}

@@ -44,6 +44,11 @@ pub struct EngineOverlay {
     pub(crate) materialized_materials: HashMap<(u64, u32), String>,
     pub(crate) materialized_mat_indices: HashMap<String, usize>,
     pub(crate) materialized_mesh_materials: HashMap<String, Vec<String>>,
+    /// Derived cache of sampled deforming mesh/actor tracks keyed by
+    /// `(authored_rev, object_id, is_actor) -> (last_frame, track)` so coupled
+    /// `s.snow` + `s.liquid` calls share one timeline evaluation.
+    pub(crate) sampled_deforming_cache:
+        HashMap<(u64, u32, bool), (u32, Arc<crate::actor::SampledDeformingMesh>)>,
 }
 
 #[derive(Clone)]
@@ -247,6 +252,7 @@ impl EngineOverlay {
         self.materialized_materials = checkpoint.materialized_materials.clone();
         self.materialized_mat_indices = checkpoint.materialized_mat_indices.clone();
         self.materialized_mesh_materials = checkpoint.materialized_mesh_materials.clone();
+        self.sampled_deforming_cache.clear();
     }
 
     pub(crate) fn ensure_doc(&mut self) -> &mut Document {

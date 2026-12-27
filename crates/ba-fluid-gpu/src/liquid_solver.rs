@@ -1107,11 +1107,20 @@ impl GpuLiquidSolver {
             .filter_map(Collider::keyed_mesh)
             .map(|m| m.triangles.len() as u64)
             .sum();
-        let deform_count: u64 = colliders
-            .iter()
-            .filter_map(Collider::deforming_mesh)
-            .map(|m| (m.triangles.len() as u64).saturating_mul(2))
-            .sum();
+        let domain_cull = Some((
+            self.domain.domain_min,
+            self.domain.domain_max,
+            4.0 * self.dx,
+        ));
+        let mut built_deform: Vec<(usize, crate::collider::DeformingBvh)> = Vec::new();
+        let mut deform_count = 0u64;
+        for (collider_index, collider) in colliders.iter().enumerate() {
+            if let Some(mesh) = collider.deforming_mesh() {
+                let bvh = crate::collider::DeformingBvh::new_in_domain(mesh, domain_cull)?;
+                deform_count = deform_count.saturating_add((bvh.node_count() as u64).saturating_mul(2));
+                built_deform.push((collider_index, bvh));
+            }
+        }
         let count = keyed_count.saturating_add(deform_count);
         if count == 0 {
             self.mesh_roots.clear();
@@ -1197,7 +1206,15 @@ impl GpuLiquidSolver {
                 prims[slot].kind_flags[2] = base;
                 base += nodes.len() as u32;
             } else if let Some(mesh) = collider.deforming_mesh() {
-                let mut bvh = crate::collider::DeformingBvh::new(mesh)?;
+                let pos = built_deform
+                    .iter()
+                    .position(|(idx, _)| *idx == collider_index)
+                    .expect("deforming bvh prebuilt above");
+                let (_, mut bvh) = built_deform.swap_remove(pos);
+                if bvh.is_empty() {
+                    prims[slot].kind_flags[2] = u32::MAX;
+                    continue;
+                }
                 bvh.refit_step(mesh, 1, frame_dt);
                 let mut scratch = Vec::with_capacity(bvh.node_count() * 2);
                 bvh.pack_fluid_nodes(base, &mut scratch);
@@ -1379,18 +1396,19 @@ impl GpuLiquidSolver {
             .map(|c| c.sweep_distance(frame_index, &self.domain))
             .fold(0.0_f32, f32::max);
         let wall_steps = (sweep / (0.25 * self.dx)).ceil() as u32;
-        if wall_steps > self.max_substeps {
-            return Err(FluidError::InvalidConfig(format!(
-                "collider sweep requires {wall_steps} substeps at frame {} (limit {}); increase max_substeps or slow the keyframes",
-                frame_index + 1,
-                self.max_substeps
-            )));
-        }
         let inlet_steps = (jet_speed * frame_dt / (self.domain.cfl * self.dx)).ceil() as u32;
         let requested_substeps = self.cfl_substeps(frame_dt).max(wall_steps).max(inlet_steps);
-        let substeps = requested_substeps.min(self.max_substeps);
+        // Never abort on fast moving/deforming colliders: when wall_steps exceeds
+        // the per-submission uniform ring (`self.max_substeps`), chunk the frame
+        // across sequential GPU submissions sharing the same `dt = frame_dt / substeps`.
+        let substeps = self
+            .cfl_substeps(frame_dt)
+            .max(inlet_steps)
+            .min(self.max_substeps)
+            .max(wall_steps)
+            .max(1);
         let dt = frame_dt / substeps as f32;
-        let mut counts = [self.particle_count; 64];
+        let mut counts = vec![self.particle_count; substeps as usize];
         let mut births = Vec::new();
         if self.liquid.v6 && self.liquid.lip_inlet {
             for step in 0..substeps {
@@ -1401,19 +1419,13 @@ impl GpuLiquidSolver {
         }
         let padded = padded_particle_count(self.particle_count).min(self.padded_capacity);
 
-        // All uniform writes below land before the single submission, so every
-        // slot is fully specified for every pass of every substep.
-        self.write_sim_uniforms(substeps, frame_index, time_s, dt, &counts);
-        self.write_pressure_uniforms(dt);
-        // The Morton order is rebuilt only on re-sort frames, so those are the
-        // only frames whose bitonic uniform slots have to be rewritten.
+        // One-time frame-level preparations.
         if let Some(band) = &self.band {
             band.prepare(self, dt);
         }
         if self.padded_capacity > 1 && frame_index.is_multiple_of(SORT_INTERVAL_FRAMES) {
             self.write_sort_uniforms(self.particle_count, padded);
         }
-        self.write_collider_uniforms(colliders, frame_index, substeps, sweep)?;
         if let Some(ds) = &self.dynamic_solid {
             ds.prepare(
                 self.queue(),
@@ -1434,23 +1446,61 @@ impl GpuLiquidSolver {
                 .write_buffer(&self.grid.wet_charts, 0, cast_slice(&charts));
         }
 
-        let mut encoder = self
-            .ctx
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("ba-fluid-gpu liquid frame"),
-            });
-        self.encode_frame(&mut encoder, frame_index, substeps, padded, &counts);
-        self.queue().submit(Some(encoder.finish()));
+        let max_batch = if self.animated && self.collider_count > 0 {
+            let cap = (MAX_LIQUID_COLLIDERS as u32 / self.collider_count).max(1);
+            self.max_substeps.min(cap).max(1)
+        } else {
+            self.max_substeps.max(1)
+        };
+        let mut chunk_start = 0u32;
+        while chunk_start < substeps {
+            let chunk_len = (substeps - chunk_start).min(max_batch);
+            self.write_sim_uniforms(
+                chunk_start,
+                chunk_len,
+                substeps,
+                frame_index,
+                time_s,
+                dt,
+                &counts[chunk_start as usize..(chunk_start + chunk_len) as usize],
+            );
+            self.write_pressure_uniforms(dt);
+            self.write_collider_uniforms(
+                colliders,
+                frame_index,
+                chunk_start,
+                chunk_len,
+                substeps,
+                sweep,
+            )?;
 
-        self.colliders_dirty = false;
-        if self.liquid.pressure_iters > 0 {
-            self.pressure_initialized = true;
+            let mut encoder = self
+                .ctx
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("ba-fluid-gpu liquid frame"),
+                });
+            self.encode_frame(
+                &mut encoder,
+                frame_index,
+                chunk_start,
+                chunk_len,
+                substeps,
+                padded,
+                &counts[chunk_start as usize..(chunk_start + chunk_len) as usize],
+            );
+            self.queue().submit(Some(encoder.finish()));
+
+            self.colliders_dirty = false;
+            if self.liquid.pressure_iters > 0 {
+                self.pressure_initialized = true;
+            }
+            if let Some(t) = &self.timing {
+                t.report(&self.ctx)?;
+            }
+            chunk_start += chunk_len;
         }
         let (counters, summary) = self.read_counters()?;
-        if let Some(t) = &self.timing {
-            t.report(&self.ctx)?;
-        }
         let band = self.band.as_ref().map(|_| {
             let (n, stats) = BandStats::read(summary, self.dx);
             self.particle_count = n;
@@ -1765,24 +1815,28 @@ impl GpuLiquidSolver {
     ///   slot 0: exact substep (with bit 16 set on the final substep for distinct stuck count)
     ///   slot 1: Red-Black viscosity parity 0 (red)
     ///   slot 2: Red-Black viscosity parity 1 (black)
+    #[allow(clippy::too_many_arguments)]
     fn write_sim_uniforms(
         &self,
-        substeps: u32,
+        chunk_start: u32,
+        chunk_len: u32,
+        total_substeps: u32,
         frame_index: u32,
         time_s: f32,
         dt: f32,
         counts: &[u32],
     ) {
         let stride = self.uniform_stride as usize;
-        let mut data = vec![0u8; 3 * stride * substeps as usize];
+        let mut data = vec![0u8; 3 * stride * chunk_len as usize];
         let mut params = self.sim_params(0, frame_index, time_s, dt);
-        for substep in 0..substeps {
+        for substep in 0..chunk_len {
+            let global_step = chunk_start + substep;
             let base = substep as usize * 3 * stride;
             params.grid_dims[3] = counts[substep as usize];
-            params.extra[0] = time_s + dt * substep as f32;
-            let last = (u32::from(substep + 1 == substeps) << 16)
-                | (self.cluster_interval(substep, substeps) << 17);
-            for (slot, code) in [substep | last, 0, 1].into_iter().enumerate() {
+            params.extra[0] = time_s + dt * global_step as f32;
+            let last = (u32::from(global_step + 1 == total_substeps) << 16)
+                | (self.cluster_interval(global_step, total_substeps) << 17);
+            for (slot, code) in [global_step | last, 0, 1].into_iter().enumerate() {
                 params.bounds_flags[1] = code;
                 let start = base + slot * stride;
                 data[start..start + size_of::<GpuSimParams>()].copy_from_slice(bytes_of(&params));
@@ -2028,7 +2082,9 @@ impl GpuLiquidSolver {
         &mut self,
         colliders: &[Collider],
         frame: u32,
-        steps: u32,
+        chunk_start: u32,
+        chunk_len: u32,
+        total_steps: u32,
         sweep: f32,
     ) -> FluidResult<()> {
         let frame_dt = self.domain.frame_dt();
@@ -2053,7 +2109,7 @@ impl GpuLiquidSolver {
             }
         }
         let mut prims = Vec::new();
-        if self.animated && (self.collider_count * steps) as usize > MAX_LIQUID_COLLIDERS {
+        if self.animated && (self.collider_count * chunk_len) as usize > MAX_LIQUID_COLLIDERS {
             return Err(FluidError::InvalidConfig(
                 "too many animated collider substeps".into(),
             ));
@@ -2063,11 +2119,12 @@ impl GpuLiquidSolver {
         } else {
             0.0
         };
-        for substep in 0..steps {
+        for substep in 0..chunk_len {
+            let global_step = chunk_start + substep;
             let base = prims.len() as u32;
             if self.animated {
-                let alpha = (substep + 1) as f32 / steps as f32;
-                let end = f64::from(frame) + f64::from(substep + 1) / f64::from(steps);
+                let alpha = (global_step + 1) as f32 / total_steps as f32;
+                let end = f64::from(frame) + f64::from(global_step + 1) / f64::from(total_steps);
                 prims.extend(
                     colliders
                         .iter()
@@ -2101,7 +2158,7 @@ impl GpuLiquidSolver {
                         | (u32::from(!self.mesh_roots.is_empty()) << 1)
                         | (u32::from(self.dynamic_solid.is_some()) << 2),
                     base,
-                    (sweep / steps as f32).to_bits(),
+                    (sweep / total_steps as f32).to_bits(),
                     wetting::split(&self.charts),
                 ],
             };
@@ -2182,11 +2239,14 @@ impl GpuLiquidSolver {
     /// copies and restoring a static mesh band. The order is rebuilt at
     /// `substep == 0` of every [`SORT_INTERVAL_FRAMES`]-th frame instead of
     /// after every substep.
+    #[allow(clippy::too_many_arguments)]
     fn encode_frame(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         frame_index: u32,
-        substeps: u32,
+        chunk_start: u32,
+        chunk_len: u32,
+        total_substeps: u32,
         padded: u32,
         counts: &[u32],
     ) {
@@ -2215,26 +2275,27 @@ impl GpuLiquidSolver {
         };
         let whitewater = flat_groups(self.whitewater_capacity, WORKGROUP_SIZE);
 
-        if let Some(band) = &self.band {
-            encoder.clear_buffer(&band.stats, 0, None);
-        }
-        if let Some(ds) = &self.dynamic_solid {
-            encoder.clear_buffer(&ds.impact_accum, 0, None);
-            encoder.clear_buffer(&ds.infil_mass, 0, None);
-            encoder.clear_buffer(&ds.infil_heat, 0, None);
+        if chunk_start == 0 {
+            if let Some(band) = &self.band {
+                encoder.clear_buffer(&band.stats, 0, None);
+            }
+            if let Some(ds) = &self.dynamic_solid {
+                encoder.clear_buffer(&ds.impact_accum, 0, None);
+                encoder.clear_buffer(&ds.infil_mass, 0, None);
+                encoder.clear_buffer(&ds.infil_heat, 0, None);
+            }
+            encoder.clear_buffer(&self.counters, 0, Some(size_of::<GpuCounters>() as u64));
         }
         let sort_now = self.padded_capacity > 1
             && self.particle_count > 1
             && frame_index.is_multiple_of(SORT_INTERVAL_FRAMES);
-
-        encoder.clear_buffer(&self.counters, 0, Some(size_of::<GpuCounters>() as u64));
 
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("ba-fluid-gpu liquid substeps"),
             timestamp_writes: None,
         });
 
-        let dt = self.domain.frame_dt() / substeps as f32;
+        let dt = self.domain.frame_dt() / total_substeps as f32;
         let dual = self.viscous.is_some()
             && self.palette.recipes.iter().any(|p| {
                 let m = &p.physics;
@@ -2246,9 +2307,10 @@ impl GpuLiquidSolver {
             t.begin();
             t.stamp(&mut pass, "start");
         }
-        for substep in 0..substeps {
+        for substep in 0..chunk_len {
+            let global_step = chunk_start + substep;
             if let Some(band) = &self.mesh_band
-                && (substep == 0 || self.animated)
+                && (global_step == 0 || self.animated)
             {
                 drop(pass);
                 encoder.copy_buffer_to_buffer(&band[0], 0, &self.grid.obs_sdf, 0, band[0].size());
@@ -2259,7 +2321,7 @@ impl GpuLiquidSolver {
                 });
             }
             let refresh_static = self.animated
-                || (substep == 0
+                || (global_step == 0
                     && (self.colliders_dirty
                         || (self.dynamic_solid.is_some() && self.collider_count > 0)));
             if refresh_static {
@@ -2272,7 +2334,7 @@ impl GpuLiquidSolver {
                 );
             }
             if let Some(ds) = &self.dynamic_solid
-                && (substep == 0 || self.animated)
+                && (global_step == 0 || self.animated)
             {
                 ds.encode_merge(&mut pass);
             }
@@ -2343,7 +2405,7 @@ impl GpuLiquidSolver {
                         face_lattice,
                     );
                 }
-                if substep == 0
+                if global_step == 0
                     && !self.pressure_initialized
                     && self.last_max_speed < 1e-5
                     && self.liquid.pressure_iters > 0
@@ -2397,7 +2459,7 @@ impl GpuLiquidSolver {
             }
             self.project(&mut pass, usize::from(dual));
             if let Some(band) = &self.band {
-                band.advect(&mut pass, substep + 1 == substeps);
+                band.advect(&mut pass, global_step + 1 == total_substeps);
             }
 
             dispatch(
@@ -2427,7 +2489,9 @@ impl GpuLiquidSolver {
                 t.stamp(&mut pass, "g2p");
             }
             if let Some(secondary) = &self.pipelines.secondary {
-                if self.cellular.is_none() && self.cluster_interval(substep, substeps) != 0 {
+                if self.cellular.is_none()
+                    && self.cluster_interval(global_step, total_substeps) != 0
+                {
                     let bind = &self.binds.whitewater[sim_index];
                     dispatch(
                         &mut pass,
@@ -2452,7 +2516,7 @@ impl GpuLiquidSolver {
                     whitewater,
                 );
                 if let Some(cellular) = &self.cellular
-                    && self.cluster_interval(substep, substeps) != 0
+                    && self.cluster_interval(global_step, total_substeps) != 0
                 {
                     cellular.encode(&mut pass, sim_index);
                 }
@@ -2502,7 +2566,7 @@ impl GpuLiquidSolver {
             }
             // The final drift has finished. Grid scratch is dead until
             // rebalance. Advect history even on frames skipped by export.
-            if substep + 1 == substeps
+            if global_step + 1 == total_substeps
                 && self.liquid.uses_foam()
                 && let Some(sec) = &self.pipelines.secondary
             {
@@ -2534,11 +2598,11 @@ impl GpuLiquidSolver {
                 t.stamp(&mut pass, "drift_secondary");
             }
             let sort_step = if self.liquid.v6 && self.liquid.lip_inlet {
-                substeps - 1
+                total_substeps - 1
             } else {
                 0
             };
-            if sort_now && substep == sort_step {
+            if sort_now && global_step == sort_step {
                 // The sort ends in a buffer copy, so the fused pass has to be
                 // closed and reopened around it.
                 drop(pass);
@@ -4035,8 +4099,8 @@ mod sealed_links {
         };
         s.append_particles(&[p; 64]).unwrap();
         let dt = 0.01;
-        s.write_sim_uniforms(1, 0, 0., dt, &[64]);
-        s.write_collider_uniforms(&[], 0, 1, 0.).unwrap();
+        s.write_sim_uniforms(0, 1, 1, 0, 0., dt, &[64]);
+        s.write_collider_uniforms(&[], 0, 0, 1, 1, 0.).unwrap();
         let run = || {
             // Drift consumes the one-shot request bit. Replay from identical parents.
             ctx.queue
