@@ -41,6 +41,7 @@ pub const TAG_VERIFIED_FRAME: u8 = 103;
 pub const TAG_DIAGNOSTIC: u8 = 104;
 pub const TAG_COMPLETE: u8 = 105;
 pub const TAG_ERROR: u8 = 106;
+pub const TAG_PROGRESS: u8 = 107;
 
 /// Non-secret summary of one machine preset on a Home cloud provider.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -157,6 +158,51 @@ pub struct VerifiedFrameMeta {
     pub sha256: [u8; 32],
 }
 
+/// Lifecycle phase reported by a [`ProgressInfo`] liveness heartbeat.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum ProgressPhase {
+    /// LAN peer is hashing or uploading the scene/extension bundles to Home.
+    Uploading = 1,
+    /// Home is acquiring or warming cloud pods on its unified ledger.
+    Provisioning = 2,
+    /// Home is staging the uploaded scene into its blob store and starting the run.
+    Staging = 3,
+    /// Home is uploading the scene to cloud pods, swarming P2P chunks, or rendering.
+    Running = 4,
+    /// Home is settling, releasing, or keeping warm the cloud lease.
+    Finishing = 5,
+}
+
+impl ProgressPhase {
+    pub const fn code(self) -> u8 {
+        self as u8
+    }
+
+    pub fn from_code(code: u8) -> Option<Self> {
+        Some(match code {
+            1 => Self::Uploading,
+            2 => Self::Provisioning,
+            3 => Self::Staging,
+            4 => Self::Running,
+            5 => Self::Finishing,
+            _ => return None,
+        })
+    }
+}
+
+/// Periodic liveness and transfer/render progress heartbeat streamed across
+/// `BCB1` so long-running cloud-forwarded uploads, pod boots, and renders keep
+/// downstream idle watchdogs alive without any fixed wall-clock cap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProgressInfo {
+    pub phase: ProgressPhase,
+    pub uploaded_bytes: u64,
+    pub peer_bytes: u64,
+    pub done: u32,
+    pub total: u32,
+}
+
 /// Final completion summary for a forwarded cloud render job.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompleteInfo {
@@ -261,6 +307,7 @@ pub enum ResponseFrame {
     Accepted(AcceptedInfo),
     VerifiedFrame(VerifiedFrameMeta),
     Diagnostic(String),
+    Progress(ProgressInfo),
     Complete(CompleteInfo),
     Error(BrokerError),
 }
@@ -880,6 +927,15 @@ impl ResponseFrame {
                 w.str(msg)?;
                 wrap_frame(TAG_DIAGNOSTIC, &w.0)
             }
+            Self::Progress(info) => {
+                let mut w = Writer::new();
+                w.u8(info.phase.code());
+                w.u64(info.uploaded_bytes);
+                w.u64(info.peer_bytes);
+                w.u32(info.done);
+                w.u32(info.total);
+                wrap_frame(TAG_PROGRESS, &w.0)
+            }
             Self::Complete(info) => {
                 let mut w = Writer::new();
                 match info.mixed_device {
@@ -947,6 +1003,21 @@ impl ResponseFrame {
                 let msg = r.str()?;
                 r.finish()?;
                 Ok(Self::Diagnostic(msg))
+            }
+            TAG_PROGRESS => {
+                let mut r = Reader::new(body);
+                let code = r.u8()?;
+                let phase = ProgressPhase::from_code(code)
+                    .ok_or_else(|| format!("unknown BCB1 progress phase {code}"))?;
+                let info = ProgressInfo {
+                    phase,
+                    uploaded_bytes: r.u64()?,
+                    peer_bytes: r.u64()?,
+                    done: r.u32()?,
+                    total: r.u32()?,
+                };
+                r.finish()?;
+                Ok(Self::Progress(info))
             }
             TAG_COMPLETE => {
                 let mut r = Reader::new(body);
@@ -1048,5 +1119,39 @@ mod tests {
         let raw = sel.encode_le().unwrap();
         assert_eq!(CloudSelection::decode_le(&raw).unwrap(), sel);
         assert!(CloudSelection::decode_le(&raw[..raw.len() - 1]).is_err());
+
+        for phase in [
+            ProgressPhase::Uploading,
+            ProgressPhase::Provisioning,
+            ProgressPhase::Staging,
+            ProgressPhase::Running,
+            ProgressPhase::Finishing,
+        ] {
+            let info = ProgressInfo {
+                phase,
+                uploaded_bytes: 554_000_000,
+                peer_bytes: 12_345_678,
+                done: 3,
+                total: 24,
+            };
+            let pframe = ResponseFrame::Progress(info).encode().unwrap();
+            let mut phdr = [0u8; HEADER_LEN];
+            phdr.copy_from_slice(&pframe[..HEADER_LEN]);
+            let (ptag, plen) = decode_header(&phdr).unwrap();
+            assert_eq!(ptag, TAG_PROGRESS);
+            assert_eq!(plen, 25);
+            let pbody = &pframe[HEADER_LEN..];
+            assert_eq!(
+                ResponseFrame::decode_body(ptag, pbody).unwrap(),
+                ResponseFrame::Progress(info)
+            );
+            assert!(ResponseFrame::decode_body(ptag, &pbody[..pbody.len() - 1]).is_err());
+            let mut trailing = pbody.to_vec();
+            trailing.push(0);
+            assert!(ResponseFrame::decode_body(ptag, &trailing).is_err());
+            let mut bad_phase = pbody.to_vec();
+            bad_phase[0] = 99;
+            assert!(ResponseFrame::decode_body(ptag, &bad_phase).is_err());
+        }
     }
 }

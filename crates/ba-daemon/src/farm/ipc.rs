@@ -374,6 +374,67 @@ impl Listener {
     }
 }
 
+/// Forward one streaming `BCB1` [`ClientEvent`] onto the local actor's IPC
+/// socket. `Progress`, `Accepted`, and `Diagnostic` emit `Reply::Heartbeat` so
+/// `Client::run()`'s `read_reply_with_liveness` watchdog stays alive across
+/// arbitrarily long uploads, pod provisioning, staging, and remote renders —
+/// while a genuinely silent/dead Home stops producing heartbeats and still
+/// times out cleanly after `IDLE_TIMEOUT`.
+fn forward_client_event(
+    s: &mut Stream,
+    ev: ba_farm::cloud_broker::ClientEvent,
+    diagnostics: &mut Vec<String>,
+    delivered: &mut u32,
+) -> std::result::Result<(), ba_farm::cloud_broker::BrokerError> {
+    use ba_farm::cloud_broker::{BrokerError, BrokerErrorKind, ClientEvent};
+    let send_beat = |s: &mut Stream, uploaded_bytes: u64, peer_bytes: u64, done: u32| {
+        write(
+            s,
+            &Reply::Heartbeat {
+                uploaded_bytes,
+                peer_bytes,
+                done,
+            },
+        )
+        .map_err(|e| {
+            BrokerError::new(
+                BrokerErrorKind::Cancelled,
+                format!("local session disconnected while forwarding heartbeat: {e}"),
+            )
+        })
+    };
+    match ev {
+        ClientEvent::Accepted(_) => send_beat(s, 0, 0, *delivered),
+        ClientEvent::Progress(info) => {
+            send_beat(s, info.uploaded_bytes, info.peer_bytes, info.done)
+        }
+        ClientEvent::Diagnostic(msg) => {
+            diagnostics.push(msg);
+            send_beat(s, 0, 0, *delivered)
+        }
+        ClientEvent::VerifiedFrame { meta, data } => {
+            write(
+                s,
+                &Reply::Verified {
+                    unit: meta.unit,
+                    bytes: data.len() as u64,
+                    elapsed_ms: meta.elapsed_ms,
+                    done: meta.done,
+                },
+            )
+            .and_then(|()| s.write_all(&data).map_err(Into::into))
+            .map_err(|e| {
+                BrokerError::new(
+                    BrokerErrorKind::Cancelled,
+                    format!("local session disconnected while receiving frame: {e}"),
+                )
+            })?;
+            *delivered = meta.done;
+            Ok(())
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn worker_forward_session(
     mut s: Stream,
@@ -385,10 +446,7 @@ fn worker_forward_session(
     pending: &super::cloud_broker::PendingForwards,
     rt: &Handle,
 ) -> Result<()> {
-    use ba_farm::cloud_broker::{
-        BrokerError, BrokerErrorKind, ClientEvent, SceneSource, SubmitExtBundle, SubmitRequest,
-        submit_job,
-    };
+    use ba_farm::cloud_broker::{SceneSource, SubmitExtBundle, SubmitRequest, submit_job};
     let (spec, permit, size, scene_label) = match read::<Open>(&mut s)? {
         Open::Workers { .. } => return write(&mut s, &Reply::Workers(Roster::default())),
         Open::QueueWorker { .. } | Open::ReleaseWaiter { .. } => {
@@ -429,6 +487,8 @@ fn worker_forward_session(
     };
     fs::create_dir_all(stage_dir)?;
     let mut staged = tempfile::NamedTempFile::new_in(stage_dir)?;
+    s.set_read_timeout(Some(IDLE_TIMEOUT))?;
+    s.set_write_timeout(Some(IDLE_TIMEOUT))?;
     write(&mut s, &Reply::Upload)?;
     {
         let mut limited = (&mut s).take(size);
@@ -504,35 +564,14 @@ fn worker_forward_session(
     };
     let mut diagnostics = Vec::new();
     let mut delivered = 0u32;
-    let outcome = rt.block_on(submit_job(network, endpoint, addr, req, cancel.clone(), |ev| {
-        match ev {
-            ClientEvent::Accepted(_) => Ok(()),
-            ClientEvent::Diagnostic(msg) => {
-                diagnostics.push(msg);
-                Ok(())
-            }
-            ClientEvent::VerifiedFrame { meta, data } => {
-                write(
-                    &mut s,
-                    &Reply::Verified {
-                        unit: meta.unit,
-                        bytes: data.len() as u64,
-                        elapsed_ms: meta.elapsed_ms,
-                        done: meta.done,
-                    },
-                )
-                .and_then(|()| s.write_all(&data).map_err(Into::into))
-                .map_err(|e| {
-                    BrokerError::new(
-                        BrokerErrorKind::Cancelled,
-                        format!("local session disconnected while receiving frame: {e}"),
-                    )
-                })?;
-                delivered = meta.done;
-                Ok(())
-            }
-        }
-    }));
+    let outcome = rt.block_on(submit_job(
+        network,
+        endpoint,
+        addr,
+        req,
+        cancel.clone(),
+        |ev| forward_client_event(&mut s, ev, &mut diagnostics, &mut delivered),
+    ));
 
     let result = match outcome {
         Ok(done) => {
@@ -2252,4 +2291,153 @@ fn broker_failed_tags_socket_disconnects_as_broker_offline() {
     );
     let invalid = broker_failed(Error::new(ErrorKind::InvalidData, "bad frame"));
     assert!(invalid.details.is_none(), "got {invalid:?}");
+}
+
+#[test]
+fn cloud_forward_events_keep_ipc_client_alive_past_idle_timeout() {
+    use ba_farm::cloud_broker::{
+        AcceptedInfo, ClientEvent, ProgressInfo, ProgressPhase, VerifiedFrameMeta,
+    };
+    let idle = Duration::from_millis(120);
+    let step = Duration::from_millis(35);
+    let (mut broker, mut actor) = transport::pair().unwrap();
+    let payload = b"verified-frame-bytes".to_vec();
+    let expected_payload = payload.clone();
+    let unit = Unit {
+        ordinal: 0,
+        frame: 1,
+        recipe_index: 0,
+    };
+
+    let writer = thread::spawn(move || {
+        let mut diagnostics = Vec::new();
+        let mut delivered = 0u32;
+        let phases = [
+            (ProgressPhase::Uploading, 64 * 1024, 0),
+            (ProgressPhase::Uploading, 128 * 1024, 0),
+            (ProgressPhase::Provisioning, 0, 0),
+            (ProgressPhase::Provisioning, 0, 0),
+            (ProgressPhase::Staging, 0, 0),
+        ];
+        for (phase, uploaded_bytes, done) in phases {
+            thread::sleep(step);
+            forward_client_event(
+                &mut broker,
+                ClientEvent::Progress(ProgressInfo {
+                    phase,
+                    uploaded_bytes,
+                    peer_bytes: 0,
+                    done,
+                    total: 1,
+                }),
+                &mut diagnostics,
+                &mut delivered,
+            )
+            .unwrap();
+        }
+        thread::sleep(step);
+        forward_client_event(
+            &mut broker,
+            ClientEvent::Accepted(AcceptedInfo {
+                job_id: [7; 16],
+                image: "ghcr.io/anomalyco/baku-worker:test".into(),
+                pods: 1,
+                reused_pods: 0,
+            }),
+            &mut diagnostics,
+            &mut delivered,
+        )
+        .unwrap();
+        for i in 1..=5 {
+            thread::sleep(step);
+            forward_client_event(
+                &mut broker,
+                ClientEvent::Progress(ProgressInfo {
+                    phase: ProgressPhase::Running,
+                    uploaded_bytes: i * 100_000_000,
+                    peer_bytes: i * 1_000_000,
+                    done: 0,
+                    total: 1,
+                }),
+                &mut diagnostics,
+                &mut delivered,
+            )
+            .unwrap();
+        }
+        forward_client_event(
+            &mut broker,
+            ClientEvent::Diagnostic("placed in US-TX".into()),
+            &mut diagnostics,
+            &mut delivered,
+        )
+        .unwrap();
+        forward_client_event(
+            &mut broker,
+            ClientEvent::VerifiedFrame {
+                meta: VerifiedFrameMeta {
+                    unit,
+                    elapsed_ms: 420,
+                    done: 1,
+                    total: 1,
+                    len: payload.len() as u64,
+                    sha256: ba_farm::sha256(&payload),
+                },
+                data: payload,
+            },
+            &mut diagnostics,
+            &mut delivered,
+        )
+        .unwrap();
+        for _ in 0..4 {
+            thread::sleep(step);
+            forward_client_event(
+                &mut broker,
+                ClientEvent::Progress(ProgressInfo {
+                    phase: ProgressPhase::Finishing,
+                    uploaded_bytes: 500_000_000,
+                    peer_bytes: 5_000_000,
+                    done: 1,
+                    total: 1,
+                }),
+                &mut diagnostics,
+                &mut delivered,
+            )
+            .unwrap();
+        }
+        write(&mut broker, &Reply::Rendered(None, None)).unwrap();
+        write(&mut broker, &Reply::Complete(None, None)).unwrap();
+        assert_eq!(delivered, 1);
+        assert_eq!(diagnostics, vec!["placed in US-TX".to_owned()]);
+    });
+
+    let started = Instant::now();
+    match read_reply_with_liveness(&mut actor, idle).expect("must not hit EAGAIN during upload/boot/render") {
+        Reply::Verified {
+            unit: got_unit,
+            bytes,
+            elapsed_ms,
+            done,
+        } => {
+            assert_eq!(got_unit, unit);
+            assert_eq!(elapsed_ms, 420);
+            assert_eq!(done, 1);
+            let got = body(&mut actor, bytes).unwrap();
+            assert_eq!(got, expected_payload);
+        }
+        _ => panic!("expected Reply::Verified"),
+    }
+    assert!(
+        started.elapsed() >= idle * 3,
+        "test must span multiple idle_timeout windows, elapsed={:?}",
+        started.elapsed()
+    );
+    assert!(matches!(
+        read_reply_with_liveness(&mut actor, idle).expect("must not hit EAGAIN during lease finish"),
+        Reply::Rendered(None, None)
+    ));
+    assert!(matches!(
+        read_reply_with_liveness(&mut actor, idle).unwrap(),
+        Reply::Complete(None, None)
+    ));
+    writer.join().unwrap();
 }

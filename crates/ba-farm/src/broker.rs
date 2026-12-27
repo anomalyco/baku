@@ -3300,11 +3300,8 @@ impl RunHandle {
     /// Snapshot of `(home_bytes_sent, peer_bytes_transferred, done_units)` for
     /// progress-based IPC liveness heartbeats.
     pub fn progress(&self) -> (u64, u64, u32) {
-        let s = self.home.lock();
-        let Some(r) = s.runs.get(&self.id) else {
-            return (0, 0, self.delivered);
-        };
-        (r.input, r.peer_bytes, self.delivered)
+        let (uploaded, peer) = self.home.run_progress(self.id);
+        (uploaded, peer, self.delivered)
     }
 
     pub async fn rendered(
@@ -3615,6 +3612,15 @@ impl Home {
         drop(state);
         self.0.changed.notify_waiters();
         accepted
+    }
+
+    /// Current `(uploaded_bytes, peer_bytes)` counters for an active run.
+    /// Callable while a [`RunHandle::next`] future is pinned and awaiting.
+    pub fn run_progress(&self, id: Id) -> (u64, u64) {
+        let s = self.lock();
+        s.runs
+            .get(&id)
+            .map_or((0, 0), |r| (r.input, r.peer_bytes))
     }
 
     pub fn cancel(&self, id: Id) {

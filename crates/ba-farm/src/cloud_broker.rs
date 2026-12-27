@@ -97,6 +97,7 @@ pub struct CloudBrokerService {
     home: Home,
     backend: Arc<dyn CloudBrokerBackend>,
     stage_dir: PathBuf,
+    heartbeat: Duration,
 }
 
 impl std::fmt::Debug for CloudBrokerService {
@@ -111,12 +112,26 @@ impl CloudBrokerService {
             home,
             backend,
             stage_dir,
+            heartbeat: crate::link::BEAT,
         }
+    }
+
+    /// Override the `BCB1` `Progress` heartbeat cadence (defaults to [`crate::link::BEAT`]).
+    pub fn with_heartbeat(mut self, interval: Duration) -> Self {
+        // `tokio::time::interval_at` requires a non-zero period.
+        self.heartbeat = interval.max(Duration::from_millis(1));
+        self
     }
 
     pub fn register(self, router: RouterBuilder) -> RouterBuilder {
         router.accept(ALPN, self)
     }
+}
+
+fn heartbeat_interval(period: Duration) -> tokio::time::Interval {
+    let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    tick
 }
 
 fn close_for_auth(conn: &Connection, err: &BrokerError) {
@@ -577,11 +592,51 @@ impl CloudBrokerService {
             })
         };
 
-        let lease = match self
-            .backend
-            .acquire(peer, header.selection.clone(), cancel.clone())
-            .await
-        {
+        let total = spec.frames.len() as u32;
+        let heartbeat = self.heartbeat;
+
+        // Stream periodic `Progress(Provisioning)` heartbeats while acquiring or
+        // warming cloud pods; keep `acquire_fut` pinned so a tick never drops an
+        // in-flight lease, and settle any acquired lease if the peer disconnects.
+        let acquire_res = {
+            let mut acquire_fut = std::pin::pin!(self.backend.acquire(
+                peer,
+                header.selection.clone(),
+                cancel.clone(),
+            ));
+            let mut tick = heartbeat_interval(heartbeat);
+            let mut send_err = None;
+            let res = loop {
+                tokio::select! {
+                    biased;
+                    res = &mut acquire_fut => break res,
+                    _ = tick.tick() => {
+                        let beat = ResponseFrame::Progress(ProgressInfo {
+                            phase: ProgressPhase::Provisioning,
+                            uploaded_bytes: 0,
+                            peer_bytes: 0,
+                            done: 0,
+                            total,
+                        });
+                        if let Err(err) = send_response(send, &beat).await {
+                            cancel.cancel();
+                            send_err = Some(err);
+                            break acquire_fut.await;
+                        }
+                    }
+                }
+            };
+            if let Some(err) = send_err {
+                if let Ok(lease) = res {
+                    let _ = lease.guard.finish(false).await;
+                }
+                let _ = watcher.await;
+                return Err(err);
+            }
+            res
+        };
+
+        let lease = match acquire_res {
             Ok(lease) => lease,
             Err(err) => {
                 cancel.cancel();
@@ -610,6 +665,7 @@ impl CloudBrokerService {
             guard,
         } = lease;
 
+        let mut last_progress = (0u64, 0u64, 0u32);
         let run_result: std::result::Result<CompleteInfo, BrokerError> = async {
             self.home.lan_peer_auth(peer)?;
             // Forwarded jobs always run with skip_home = true because there is
@@ -627,19 +683,40 @@ impl CloudBrokerService {
             spec.session = session;
             spec.job = None;
             spec.worker = None;
-            let total = spec.frames.len() as u32;
             let scene_len = header.scene_len;
             let home_for_start = self.home.clone();
-            let started = tokio::task::spawn_blocking(move || {
+            let mut stage_fut = tokio::task::spawn_blocking(move || {
                 home_for_start.start_cloud_stream(spec, None, &permit, scene_len, scene_file)
-            })
-            .await
-            .map_err(|e| {
-                BrokerError::new(
-                    BrokerErrorKind::Unavailable,
-                    format!("Home scene staging task failed: {e}"),
-                )
-            })?;
+            });
+            let mut stage_tick = heartbeat_interval(heartbeat);
+            let started = loop {
+                tokio::select! {
+                    biased;
+                    joined = &mut stage_fut => {
+                        break joined.map_err(|e| {
+                            BrokerError::new(
+                                BrokerErrorKind::Unavailable,
+                                format!("Home scene staging task failed: {e}"),
+                            )
+                        })?;
+                    }
+                    _ = stage_tick.tick() => {
+                        let beat = ResponseFrame::Progress(ProgressInfo {
+                            phase: ProgressPhase::Staging,
+                            uploaded_bytes: 0,
+                            peer_bytes: 0,
+                            done: 0,
+                            total,
+                        });
+                        if let Err(err) = send_response(send, &beat).await {
+                            if let Ok(Ok(Some(run))) = stage_fut.await {
+                                self.home.cancel(run.id());
+                            }
+                            return Err(err);
+                        }
+                    }
+                }
+            };
 
             let mut run = match started {
                 Ok(Some(run)) => run,
@@ -687,60 +764,86 @@ impl CloudBrokerService {
 
             let mut delivered = 0u32;
             loop {
-                tokio::select! {
-                    _ = cancel.cancelled() => {
-                        self.home.cancel(run_id);
-                        return Err(cancel_reason());
-                    }
-                    ev = run.next() => {
-                        match ev {
-                            Ok(Event::Verified { unit, png, elapsed_ms, done }) => {
-                                let meta = VerifiedFrameMeta {
-                                    unit,
-                                    elapsed_ms,
-                                    done,
+                // Pin `run.next()` so heartbeat ticks never drop an in-flight
+                // event, and read live transfer counters from `self.home` while
+                // Home uploads the scene to cloud pods or renders long frames.
+                let ev = {
+                    let mut next = std::pin::pin!(run.next());
+                    let mut tick = heartbeat_interval(heartbeat);
+                    loop {
+                        tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => {
+                                self.home.cancel(run_id);
+                                return Err(cancel_reason());
+                            }
+                            ev = &mut next => break ev,
+                            _ = tick.tick() => {
+                                let (uploaded_bytes, peer_bytes) = self.home.run_progress(run_id);
+                                last_progress = (uploaded_bytes, peer_bytes, delivered);
+                                let beat = ResponseFrame::Progress(ProgressInfo {
+                                    phase: ProgressPhase::Running,
+                                    uploaded_bytes,
+                                    peer_bytes,
+                                    done: delivered,
                                     total,
-                                    len: png.len() as u64,
-                                    sha256: sha256(&png),
-                                };
-                                if let Err(err) = send_response(send, &ResponseFrame::VerifiedFrame(meta)).await {
-                                    self.home.cancel(run_id);
-                                    return Err(err);
-                                }
-                                if let Err(err) = write_frame(send, &png).await {
-                                    self.home.cancel(run_id);
-                                    return Err(err);
-                                }
-                                delivered = done;
-                            }
-                            Ok(Event::Complete) => {
-                                let mut out_diags = diagnostics.clone();
-                                if let Some(refusal) = run.refusal() {
-                                    out_diags.push(refusal.to_string());
-                                }
-                                return Ok(CompleteInfo {
-                                    mixed_device: run.mixed(),
-                                    verified_frames: delivered,
-                                    diagnostics: out_diags,
                                 });
-                            }
-                            Ok(Event::Render { .. }) => {
-                                self.home.cancel(run_id);
-                                return Err(BrokerError::new(
-                                    BrokerErrorKind::RenderFailed,
-                                    "unexpected local render request on forwarded cloud-only run",
-                                ));
-                            }
-                            Err(err) => {
-                                let refusal = run.refusal();
-                                self.home.cancel(run_id);
-                                let msg = match refusal {
-                                    Some(detail) => format!("{err:#} (detail: {detail})"),
-                                    None => format!("{err:#}"),
-                                };
-                                return Err(BrokerError::new(BrokerErrorKind::RenderFailed, msg));
+                                if let Err(err) = send_response(send, &beat).await {
+                                    self.home.cancel(run_id);
+                                    return Err(err);
+                                }
                             }
                         }
+                    }
+                };
+                match ev {
+                    Ok(Event::Verified { unit, png, elapsed_ms, done }) => {
+                        let meta = VerifiedFrameMeta {
+                            unit,
+                            elapsed_ms,
+                            done,
+                            total,
+                            len: png.len() as u64,
+                            sha256: sha256(&png),
+                        };
+                        if let Err(err) = send_response(send, &ResponseFrame::VerifiedFrame(meta)).await {
+                            self.home.cancel(run_id);
+                            return Err(err);
+                        }
+                        if let Err(err) = write_frame(send, &png).await {
+                            self.home.cancel(run_id);
+                            return Err(err);
+                        }
+                        delivered = done;
+                        let (uploaded_bytes, peer_bytes) = self.home.run_progress(run_id);
+                        last_progress = (uploaded_bytes, peer_bytes, delivered);
+                    }
+                    Ok(Event::Complete) => {
+                        let mut out_diags = diagnostics.clone();
+                        if let Some(refusal) = run.refusal() {
+                            out_diags.push(refusal.to_string());
+                        }
+                        return Ok(CompleteInfo {
+                            mixed_device: run.mixed(),
+                            verified_frames: delivered,
+                            diagnostics: out_diags,
+                        });
+                    }
+                    Ok(Event::Render { .. }) => {
+                        self.home.cancel(run_id);
+                        return Err(BrokerError::new(
+                            BrokerErrorKind::RenderFailed,
+                            "unexpected local render request on forwarded cloud-only run",
+                        ));
+                    }
+                    Err(err) => {
+                        let refusal = run.refusal();
+                        self.home.cancel(run_id);
+                        let msg = match refusal {
+                            Some(detail) => format!("{err:#} (detail: {detail})"),
+                            None => format!("{err:#}"),
+                        };
+                        return Err(BrokerError::new(BrokerErrorKind::RenderFailed, msg));
                     }
                 }
             }
@@ -750,7 +853,30 @@ impl CloudBrokerService {
         let committed = run_result.is_ok();
         cancel.cancel();
         let _ = watcher.await;
-        if let Err(cleanup_err) = guard.finish(committed).await {
+        let cleanup_res = {
+            let mut finish_fut = std::pin::pin!(guard.finish(committed));
+            let mut tick = heartbeat_interval(heartbeat);
+            let mut stream_open = true;
+            loop {
+                tokio::select! {
+                    biased;
+                    res = &mut finish_fut => break res,
+                    _ = tick.tick(), if stream_open => {
+                        let beat = ResponseFrame::Progress(ProgressInfo {
+                            phase: ProgressPhase::Finishing,
+                            uploaded_bytes: last_progress.0,
+                            peer_bytes: last_progress.1,
+                            done: last_progress.2,
+                            total,
+                        });
+                        if send_response(send, &beat).await.is_err() {
+                            stream_open = false;
+                        }
+                    }
+                }
+            }
+        };
+        if let Err(cleanup_err) = cleanup_res {
             eprintln!("ba-farm: cloud-broker lease cleanup failed: {cleanup_err:#}");
             if committed {
                 return Err(BrokerError::new(
@@ -871,6 +997,7 @@ pub struct SubmitRequest {
 #[derive(Debug)]
 pub enum ClientEvent {
     Accepted(AcceptedInfo),
+    Progress(ProgressInfo),
     VerifiedFrame {
         meta: VerifiedFrameMeta,
         data: Vec<u8>,
@@ -885,7 +1012,10 @@ pub struct SubmitOutcome {
     pub complete: CompleteInfo,
 }
 
-async fn hash_scene(scene: &SceneSource) -> std::result::Result<(u64, [u8; 32]), BrokerError> {
+async fn hash_scene(
+    scene: &SceneSource,
+    mut on_progress: impl FnMut() -> std::result::Result<(), BrokerError>,
+) -> std::result::Result<(u64, [u8; 32]), BrokerError> {
     match scene {
         SceneSource::Bytes(b) => Ok((b.len() as u64, sha256(b))),
         SceneSource::File(path) => {
@@ -898,6 +1028,7 @@ async fn hash_scene(scene: &SceneSource) -> std::result::Result<(u64, [u8; 32]),
             let mut hasher = Sha256::new();
             let mut buf = vec![0u8; IO_CHUNK];
             let mut total = 0u64;
+            let mut last_beat = std::time::Instant::now();
             loop {
                 let n = file.read(&mut buf).await.map_err(|e| {
                     BrokerError::new(
@@ -912,19 +1043,46 @@ async fn hash_scene(scene: &SceneSource) -> std::result::Result<(u64, [u8; 32]),
                 total = total.checked_add(n as u64).ok_or_else(|| {
                     BrokerError::new(BrokerErrorKind::InvalidRequest, "scene size overflow")
                 })?;
+                if last_beat.elapsed() >= crate::link::BEAT {
+                    on_progress()?;
+                    last_beat = std::time::Instant::now();
+                }
             }
             Ok((total, hasher.finalize().into()))
         }
     }
 }
 
+async fn write_bytes_with_progress(
+    send: &mut SendStream,
+    bytes: &[u8],
+    sent: &mut u64,
+    last_beat: &mut std::time::Instant,
+    on_progress: &mut impl FnMut(u64) -> std::result::Result<(), BrokerError>,
+) -> std::result::Result<(), BrokerError> {
+    for chunk in bytes.chunks(IO_CHUNK) {
+        write_frame(send, chunk).await?;
+        *sent += chunk.len() as u64;
+        if last_beat.elapsed() >= crate::link::BEAT {
+            on_progress(*sent)?;
+            *last_beat = std::time::Instant::now();
+        }
+    }
+    Ok(())
+}
+
 async fn write_scene(
     send: &mut SendStream,
     scene: &SceneSource,
     expected_len: u64,
+    sent: &mut u64,
+    last_beat: &mut std::time::Instant,
+    on_progress: &mut impl FnMut(u64) -> std::result::Result<(), BrokerError>,
 ) -> std::result::Result<(), BrokerError> {
     match scene {
-        SceneSource::Bytes(b) => write_frame(send, b).await,
+        SceneSource::Bytes(b) => {
+            write_bytes_with_progress(send, b, sent, last_beat, on_progress).await
+        }
         SceneSource::File(path) => {
             let mut file = tokio::fs::File::open(path).await.map_err(|e| {
                 BrokerError::new(
@@ -933,7 +1091,7 @@ async fn write_scene(
                 )
             })?;
             let mut buf = vec![0u8; IO_CHUNK];
-            let mut sent = 0u64;
+            let mut file_sent = 0u64;
             loop {
                 let n = file.read(&mut buf).await.map_err(|e| {
                     BrokerError::new(
@@ -945,13 +1103,18 @@ async fn write_scene(
                     break;
                 }
                 write_frame(send, &buf[..n]).await?;
-                sent += n as u64;
+                file_sent += n as u64;
+                *sent += n as u64;
+                if last_beat.elapsed() >= crate::link::BEAT {
+                    on_progress(*sent)?;
+                    *last_beat = std::time::Instant::now();
+                }
             }
-            if sent != expected_len {
+            if file_sent != expected_len {
                 return Err(BrokerError::new(
                     BrokerErrorKind::InvalidRequest,
                     format!(
-                        "scene file changed size during upload: expected {expected_len}, sent {sent}"
+                        "scene file changed size during upload: expected {expected_len}, sent {file_sent}"
                     ),
                 ));
             }
@@ -977,7 +1140,17 @@ pub async fn submit_job<F>(
 where
     F: FnMut(ClientEvent) -> std::result::Result<(), BrokerError>,
 {
-    let (scene_len, scene_sha256) = hash_scene(&req.scene).await?;
+    let total_frames = req.spec.frames.len() as u32;
+    let (scene_len, scene_sha256) = hash_scene(&req.scene, || {
+        on_event(ClientEvent::Progress(ProgressInfo {
+            phase: ProgressPhase::Uploading,
+            uploaded_bytes: 0,
+            peer_bytes: 0,
+            done: 0,
+            total: total_frames,
+        }))
+    })
+    .await?;
     let ext_meta: Vec<PackedExtMeta> = req
         .ext_bundles
         .iter()
@@ -1027,19 +1200,49 @@ where
     }
 
     // Stream scene bytes + extension bundles (keep `send` open for Cancel).
-    let upload = async {
-        write_scene(&mut send, &req.scene, scene_len).await?;
-        for ext in &req.ext_bundles {
-            write_frame(&mut send, &ext.bytes).await?;
+    // Emit `Progress(Uploading)` only as chunks actually complete so a truly
+    // wedged link never fabricates liveness.
+    {
+        let mut sent = 0u64;
+        let mut last_beat = std::time::Instant::now();
+        let mut emit_upload = |uploaded_bytes: u64| {
+            on_event(ClientEvent::Progress(ProgressInfo {
+                phase: ProgressPhase::Uploading,
+                uploaded_bytes,
+                peer_bytes: 0,
+                done: 0,
+                total: total_frames,
+            }))
+        };
+        let upload = async {
+            write_scene(
+                &mut send,
+                &req.scene,
+                scene_len,
+                &mut sent,
+                &mut last_beat,
+                &mut emit_upload,
+            )
+            .await?;
+            for ext in &req.ext_bundles {
+                write_bytes_with_progress(
+                    &mut send,
+                    &ext.bytes,
+                    &mut sent,
+                    &mut last_beat,
+                    &mut emit_upload,
+                )
+                .await?;
+            }
+            Ok::<(), BrokerError>(())
+        };
+        tokio::select! {
+            _ = cancel.cancelled() => {
+                conn.close(CLOSE_OK.into(), b"cancelled");
+                return Err(BrokerError::new(BrokerErrorKind::Cancelled, "forwarded cloud render cancelled during upload"));
+            }
+            res = upload => res?,
         }
-        Ok::<(), BrokerError>(())
-    };
-    tokio::select! {
-        _ = cancel.cancelled() => {
-            conn.close(CLOSE_OK.into(), b"cancelled");
-            return Err(BrokerError::new(BrokerErrorKind::Cancelled, "forwarded cloud render cancelled during upload"));
-        }
-        res = upload => res?,
     }
 
     let mut accepted: Option<AcceptedInfo> = None;
@@ -1058,10 +1261,25 @@ where
         match frame {
             ResponseFrame::Accepted(info) => {
                 accepted = Some(info.clone());
-                on_event(ClientEvent::Accepted(info))?;
+                if let Err(err) = on_event(ClientEvent::Accepted(info)) {
+                    let _ = send_request(&mut send, &RequestFrame::Cancel).await;
+                    conn.close(CLOSE_OK.into(), b"client error");
+                    return Err(err);
+                }
+            }
+            ResponseFrame::Progress(info) => {
+                if let Err(err) = on_event(ClientEvent::Progress(info)) {
+                    let _ = send_request(&mut send, &RequestFrame::Cancel).await;
+                    conn.close(CLOSE_OK.into(), b"client error");
+                    return Err(err);
+                }
             }
             ResponseFrame::Diagnostic(msg) => {
-                on_event(ClientEvent::Diagnostic(msg))?;
+                if let Err(err) = on_event(ClientEvent::Diagnostic(msg)) {
+                    let _ = send_request(&mut send, &RequestFrame::Cancel).await;
+                    conn.close(CLOSE_OK.into(), b"client error");
+                    return Err(err);
+                }
             }
             ResponseFrame::VerifiedFrame(meta) => {
                 let (data, actual_sha) = tokio::select! {

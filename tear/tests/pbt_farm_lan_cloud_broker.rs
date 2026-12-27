@@ -13,7 +13,8 @@ use ba_farm::{
     cloud_broker::{
         self, ALPN, AcquiredLease, BoxFuture, BrokerError, BrokerErrorKind, BudgetSummary,
         ClientEvent, CloudBrokerBackend, CloudBrokerService, CloudSelection, HEADER_LEN,
-        LeaseGuard, LimitsSummary, MAGIC, PresetSummary, ProviderCatalog, ProviderSummary,
+        LeaseGuard, LimitsSummary, MAGIC, PresetSummary, ProgressInfo, ProgressPhase,
+        ProviderCatalog, ProviderSummary,
         RequestFrame, ResponseFrame, SceneSource, SubmitHeader, SubmitRequest, VERSION,
         decode_header,
     },
@@ -266,6 +267,7 @@ struct MockCloudState {
     documents: BTreeMap<String, Id>,
     ready: bool,
     diagnostic: Option<String>,
+    acquire_delay: Option<Duration>,
     home_addr: Option<EndpointAddr>,
 }
 
@@ -293,6 +295,10 @@ impl MockCloudBackend {
 
     fn set_diagnostic(&self, diag: Option<String>) {
         self.state.lock().unwrap().diagnostic = diag;
+    }
+
+    fn set_acquire_delay(&self, delay: Option<Duration>) {
+        self.state.lock().unwrap().acquire_delay = delay;
     }
 
     fn live_pod_count(&self) -> usize {
@@ -458,14 +464,26 @@ impl CloudBrokerBackend for MockCloudBackend {
         let this = self.clone();
         Box::pin(async move {
             this.acquired_any.store(true, Ordering::SeqCst);
-            let (home_addr, diag) = {
+            let (home_addr, diag, acquire_delay) = {
                 let mut st = this.state.lock().unwrap();
                 st.acquire_calls += 1;
                 (
                     st.home_addr.clone().expect("home addr set"),
                     st.diagnostic.clone(),
+                    st.acquire_delay,
                 )
             };
+            if let Some(delay) = acquire_delay {
+                tokio::select! {
+                    _ = cancel.cancelled() => {
+                        return Err(BrokerError::new(
+                            BrokerErrorKind::Cancelled,
+                            "mock acquire cancelled during provisioning delay",
+                        ));
+                    }
+                    _ = sleep(delay) => {}
+                }
+            }
             let session = format!("peer-{}", &peer.to_string()[..16]);
             let (summary, preset) = this.check_preflight(&session, &selection)?;
             let image = selection
@@ -637,6 +655,23 @@ impl Cluster {
         max_total_usd: &str,
         max_lifetime_s: u64,
     ) -> Result<Self> {
+        Self::start_with_heartbeat(
+            max_instances,
+            max_usd_per_hour,
+            max_total_usd,
+            max_lifetime_s,
+            None,
+        )
+        .await
+    }
+
+    async fn start_with_heartbeat(
+        max_instances: u32,
+        max_usd_per_hour: &str,
+        max_total_usd: &str,
+        max_lifetime_s: u64,
+        heartbeat: Option<Duration>,
+    ) -> Result<Self> {
         let root = tempfile::tempdir()?;
         let home_config = root.path().join("home-cfg");
         let home_state = root.path().join("home-state");
@@ -665,6 +700,7 @@ impl Cluster {
             documents: BTreeMap::new(),
             ready: true,
             diagnostic: None,
+            acquire_delay: None,
             home_addr: None,
         }));
         let doc_state = state.clone();
@@ -694,11 +730,14 @@ impl Cluster {
             state,
             acquired_any: Arc::new(AtomicBool::new(false)),
         };
-        let service = CloudBrokerService::new(
+        let mut service = CloudBrokerService::new(
             home.clone(),
             Arc::new(backend.clone()),
             home_state.join("stage"),
         );
+        if let Some(interval) = heartbeat {
+            service = service.with_heartbeat(interval);
+        }
         let server = home
             .listen_with(LAN, 0, |router| service.register(router))
             .await?;
@@ -856,6 +895,28 @@ fn pbt_bcb1_codec_roundtrip_and_strict_rejection() {
             submit
         );
 
+        let prog = ResponseFrame::Progress(ProgressInfo {
+            phase: match fault {
+                0 => ProgressPhase::Uploading,
+                1 => ProgressPhase::Provisioning,
+                2 => ProgressPhase::Staging,
+                _ => ProgressPhase::Running,
+            },
+            uploaded_bytes: 554_000_000,
+            peer_bytes: 42_000,
+            done: 1,
+            total: 4,
+        });
+        let pframe = prog.encode().unwrap();
+        let mut phdr = [0u8; HEADER_LEN];
+        phdr.copy_from_slice(&pframe[..HEADER_LEN]);
+        let (ptag, plen) = decode_header(&phdr).unwrap();
+        assert_eq!(plen as usize, pframe.len() - HEADER_LEN);
+        assert_eq!(
+            ResponseFrame::decode_body(ptag, &pframe[HEADER_LEN..]).unwrap(),
+            prog
+        );
+
         // Strict rejection of corrupted headers/bodies.
         match fault {
             0 => {
@@ -968,6 +1029,7 @@ async fn peer_submits_multiframe_render_and_image_update_propagates() -> Result<
                         assert_eq!(info.image, "ghcr.io/anomalyco/baku-worker:v1");
                         assert_eq!(info.pods, 2);
                     }
+                    ClientEvent::Progress(_) => {}
                     ClientEvent::Diagnostic(d) => diags.push(d),
                     ClientEvent::VerifiedFrame { meta, data } => {
                         assert_eq!(sha256(&data), meta.sha256);
@@ -1501,5 +1563,156 @@ async fn cancel_disconnect_failure_and_midjob_revoke_leave_zero_leaks() -> Resul
     assert_eq!(err.kind, BrokerErrorKind::Revoked, "{err}");
     c.wait_clean().await?;
 
+    c.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn forwarded_job_streams_progress_heartbeats_across_slow_provision_and_render() -> Result<()> {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+
+    // Shortened heartbeat & SO_RCVTIMEO window mirroring `ipc.rs`'s
+    // `HEARTBEAT` / `IDLE_TIMEOUT` contract (without waiting 120 s in CI).
+    let beat = Duration::from_millis(40);
+    let read_timeout = Duration::from_millis(400);
+    let provision_delay = Duration::from_millis(900);
+    let render_hold = Duration::from_millis(900);
+
+    let c = Cluster::start_with_heartbeat(2, "20.0", "50.0", 600, Some(beat)).await?;
+    c.backend.set_acquire_delay(Some(provision_delay));
+    *c.renderer.mode.lock().unwrap() = RenderMode::Hold;
+
+    // Real blocking loopback socket with `SO_RCVTIMEO` = `read_timeout`.
+    // Every `ClientEvent` forwarded from `submit_job` writes a 1-byte tag;
+    // any gap longer than `read_timeout` fails immediately with EAGAIN/TimedOut.
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let sock_addr = listener.local_addr()?;
+    let mut tx = TcpStream::connect(sock_addr)?;
+    tx.set_nodelay(true)?;
+    let (mut rx, _) = listener.accept()?;
+    rx.set_read_timeout(Some(read_timeout))?;
+
+    let reader = std::thread::spawn(move || -> std::io::Result<Vec<u8>> {
+        let mut tags = Vec::new();
+        let mut buf = [0u8; 1];
+        loop {
+            rx.read_exact(&mut buf)?;
+            let tag = buf[0];
+            tags.push(tag);
+            if tag == 0xff {
+                break;
+            }
+        }
+        Ok(tags)
+    });
+
+    let frames = vec![1, 2];
+    let ep = c.peer.endpoint();
+    let addr = c.home_addr.clone();
+    let received = Arc::new(Mutex::new(BTreeMap::<i32, Vec<u8>>::new()));
+    let received_out = received.clone();
+    let phases = Arc::new(Mutex::new(Vec::<ProgressPhase>::new()));
+    let phases_out = phases.clone();
+    let frames_req = frames.clone();
+
+    let job = tokio::spawn(async move {
+        let res = cloud_broker::submit_job(
+            LAN,
+            &ep,
+            addr,
+            SubmitRequest {
+                selection: make_selection("studio", "rtx4090", 1),
+                scene_label: Some("shot3-heavy.blend".into()),
+                spec: make_spec(frames_req),
+                scene: SceneSource::Bytes(make_scene(64 * 1024, 0x33)),
+                ext_bundles: Vec::new(),
+            },
+            CancellationToken::new(),
+            |ev| {
+                let tag = match ev {
+                    ClientEvent::Progress(info) => {
+                        phases_out.lock().unwrap().push(info.phase);
+                        info.phase.code()
+                    }
+                    ClientEvent::Accepted(_) => 0x10,
+                    ClientEvent::Diagnostic(_) => 0x11,
+                    ClientEvent::VerifiedFrame { meta, data } => {
+                        assert_eq!(sha256(&data), meta.sha256);
+                        received_out.lock().unwrap().insert(meta.unit.frame, data);
+                        0x20
+                    }
+                };
+                tx.write_all(&[tag]).map_err(|e| {
+                    BrokerError::new(BrokerErrorKind::Cancelled, format!("ipc write failed: {e}"))
+                })
+            },
+        )
+        .await;
+        let _ = tx.write_all(&[0xff]);
+        res
+    });
+
+    // Wait until provisioning completes and the cloud pod begins rendering,
+    // then hold the render well past `read_timeout` before releasing.
+    timeout(WAIT, async {
+        while c.renderer.started_count.load(Ordering::SeqCst) == 0 {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await?;
+    sleep(render_hold).await;
+    *c.renderer.mode.lock().unwrap() = RenderMode::Fast;
+    c.renderer.release.notify_waiters();
+
+    let outcome = timeout(WAIT, job).await???;
+    let tags = reader
+        .join()
+        .expect("reader thread panicked")
+        .context("blocking SO_RCVTIMEO reader must never hit EAGAIN during active forwarded job")?;
+
+    assert_eq!(outcome.complete.verified_frames, 2);
+    let got_frames = received.lock().unwrap().clone();
+    assert_eq!(got_frames.keys().copied().collect::<Vec<_>>(), frames);
+    for &f in &frames {
+        let expected = image::load_from_memory(&make_png(f, 16, 16))?.into_rgba8();
+        let actual = image::load_from_memory(&got_frames[&f])?.into_rgba8();
+        assert_eq!(actual, expected, "frame {f} pixels mismatch");
+    }
+
+    let seen_phases = phases.lock().unwrap().clone();
+    let prov_count = seen_phases
+        .iter()
+        .filter(|&&p| p == ProgressPhase::Provisioning)
+        .count();
+    let run_count = seen_phases
+        .iter()
+        .filter(|&&p| p == ProgressPhase::Running)
+        .count();
+    ensure!(
+        prov_count >= 2,
+        "expected >= 2 Provisioning heartbeats over BCB1, saw {prov_count} ({seen_phases:?})"
+    );
+    ensure!(
+        run_count >= 2,
+        "expected >= 2 Running heartbeats over BCB1, saw {run_count} ({seen_phases:?})"
+    );
+    let accepted_pos = tags
+        .iter()
+        .position(|&t| t == 0x10)
+        .context("missing Accepted tag")?;
+    let first_frame_pos = tags
+        .iter()
+        .position(|&t| t == 0x20)
+        .context("missing VerifiedFrame tag")?;
+    ensure!(
+        tags[..accepted_pos].contains(&ProgressPhase::Provisioning.code()),
+        "Provisioning heartbeat must precede Accepted: {tags:?}"
+    );
+    ensure!(
+        tags[accepted_pos..first_frame_pos].contains(&ProgressPhase::Running.code()),
+        "Running heartbeat must arrive between Accepted and first VerifiedFrame: {tags:?}"
+    );
+
+    c.wait_clean().await?;
     c.shutdown().await
 }
