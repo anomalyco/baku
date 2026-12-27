@@ -206,7 +206,7 @@ fn shipped_eval_matrix_toml_parses_and_allows_custom_models() {
 
 #[test]
 fn all_tasks_have_clean_prompts_and_rubrics() {
-    assert_eq!(tasks::ALL_TASKS.len(), 13);
+    assert_eq!(tasks::ALL_TASKS.len(), 14);
     let dir = tempdir().unwrap();
     for spec in tasks::ALL_TASKS {
         let p = tasks::prompt(spec.id, "CPU");
@@ -987,4 +987,157 @@ fn farm_lan_render_task_registered_and_grader_strict() {
             .any(|c| c.name == "no_stray_farm_processes" && !c.passed),
         "{leak_checks:#?}"
     );
+}
+
+#[test]
+fn builtin_snow_fluid_task_registered_and_grader_strict() {
+    let spec = tasks::find_task("builtin-snow-fluid").expect("builtin-snow-fluid registered");
+    assert_eq!(spec.id, "builtin-snow-fluid");
+    let prompt = tasks::prompt("builtin-snow-fluid", "CPU");
+    assert!(prompt.contains("ba guide snow"));
+    assert!(prompt.contains("ba guide fluid"));
+    assert!(prompt.contains("snow-fluid coupling"));
+    // Prompt stays discovery-oriented and does not leak exact helper method names.
+    for hidden in ["s.snow_look(", "s.couple_snow_liquid(", "s.snow_liquid_coupling("] {
+        assert!(
+            !prompt.contains(hidden),
+            "builtin-snow-fluid prompt leaked helper {hidden:?}"
+        );
+    }
+
+    let tmp = tempdir().unwrap();
+    let ctx = tasks::TaskContext {
+        task_dir: tmp.path().join("task"),
+        work_dir: tmp.path().join("work"),
+        runtime_dir: tmp.path().join("rt"),
+        tmp_dir: tmp.path().join("tmp"),
+        ba_bin: PathBuf::from("ba"),
+        daemon_bin: PathBuf::from("ba-daemon"),
+        device: "CPU".to_string(),
+    };
+    fs::create_dir_all(&ctx.work_dir).unwrap();
+    fs::create_dir_all(&ctx.runtime_dir).unwrap();
+    fs::create_dir_all(&ctx.tmp_dir).unwrap();
+
+    let write_frame = |name: &str, splash: bool| {
+        let mut img = RgbImage::new(256, 192);
+        for y in 0u32..192 {
+            for x in 0u32..256 {
+                let px = if y < 60 {
+                    [90, 120, 175]
+                } else if splash && x.abs_diff(140) < 28 && y.abs_diff(120) < 22 {
+                    [165, 18, 22]
+                } else {
+                    let v = 215u8.saturating_sub((y - 60) as u8 / 4);
+                    [v, v.saturating_add(4), v.saturating_add(10)]
+                };
+                img.put_pixel(x, y, Rgb(px));
+            }
+        }
+        img.save(ctx.work_dir.join(name)).unwrap();
+    };
+    write_frame("frame_00.png", false);
+    write_frame("frame_06.png", true);
+
+    let valid_script = r#"use baku
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    // Note: comments mentioning subsurface_weight must not cause false rejections.
+    let snow_mat = s.snow_look()?
+    let ground = s.plane("Ground", 8.0, 8.0)?.mat(snow_mat)?
+    let block = s.box("Block", 0.2, 0.2, 0.2)?.key_loc(0u32, 0.0, 0.0, 0.4)?.key_loc(6u32, 0.0, 0.0, 0.1)?
+    let _ = s.snow(baku.Snow {
+        solids: [baku.SnowSolid.plane_z(0.0), baku.SnowSolid.mesh(block)],
+        covers: [baku.SnowCover.on([ground], 0.1)],
+        last_frame: 6u32,
+    })?
+    s.liquid(baku.Fluid { look: baku.liquid(.ArterialBlood) })?
+    s.snow_liquid_coupling(baku.SnowLiquidCoupling { liquid_temp_c: 37.0 })?
+    let film = baku.Film { width: 256u32, height: 192u32, samples: 8u32, device: "CPU" }
+    s.render(film, "frame_00.png", 0u32)?
+    s.render(film, "frame_06.png", 6u32)?
+    s.lint()?
+}
+"#;
+    let eff = EfficiencyMetrics::default();
+    let transcript = "$ ba run scene.blood\n";
+
+    // 1. Valid built-in script passes every oracle.
+    fs::write(ctx.work_dir.join("scene.blood"), valid_script).unwrap();
+    let ok = tasks::evaluate("builtin-snow-fluid", &ctx, transcript, &eff);
+    assert!(ok.iter().all(|c| c.passed), "expected pass, got: {ok:#?}");
+
+    // 2. Hand-rolled subsurface_weight snow shader is rejected.
+    let hand_sss = valid_script.replace(
+        "let snow_mat = s.snow_look()?",
+        "let g = s.graph(\"MySnow\")?\n    let _ = g.bsdf().float(\"subsurface_weight\", 1.0)?\n    let snow_mat = g.mat",
+    );
+    fs::write(ctx.work_dir.join("scene.blood"), hand_sss).unwrap();
+    let res = tasks::evaluate("builtin-snow-fluid", &ctx, transcript, &eff);
+    assert!(res.iter().any(|c| c.name == "uses_builtin_snow_look" && !c.passed));
+    assert!(res.iter().any(|c| c.name == "no_hand_rolled_snow_or_fake_stain" && !c.passed));
+
+    // 3. Disabled or missing snow-fluid coupling is rejected.
+    let no_couple = valid_script.replace(
+        "s.snow_liquid_coupling(baku.SnowLiquidCoupling { liquid_temp_c: 37.0 })?",
+        "s.couple_snow_liquid(false)?",
+    );
+    fs::write(ctx.work_dir.join("scene.blood"), no_couple).unwrap();
+    let res = tasks::evaluate("builtin-snow-fluid", &ctx, transcript, &eff);
+    assert!(res.iter().any(|c| c.name == "uses_builtin_snow_fluid_coupling" && !c.passed));
+
+    // 4. Hand-painted fake snow_stain mask is rejected.
+    let fake_stain = valid_script.replace(
+        "s.lint()?",
+        "let _ = ground.attribute(\"snow_stain\", .Point, 4u32, [0.8, 0.0, 0.0, 1.0])?\n    s.lint()?",
+    );
+    fs::write(ctx.work_dir.join("scene.blood"), fake_stain).unwrap();
+    let res = tasks::evaluate("builtin-snow-fluid", &ctx, transcript, &eff);
+    assert!(res.iter().any(|c| c.name == "no_hand_rolled_snow_or_fake_stain" && !c.passed));
+
+    // 5. Fake static primitive spheres instead of s.snow / s.liquid are rejected.
+    let fake_spheres = r#"use baku
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    let _ = s.sphere("droplet_0", 0.05, 12)?
+    let _ = s.sphere("snowflake_0", 0.02, 8)?
+    s.lint()?
+}
+"#;
+    fs::write(ctx.work_dir.join("scene.blood"), fake_spheres).unwrap();
+    let res = tasks::evaluate("builtin-snow-fluid", &ctx, transcript, &eff);
+    assert!(res.iter().any(|c| c.name == "uses_builtin_snow_sim" && !c.passed));
+    assert!(res.iter().any(|c| c.name == "uses_builtin_liquid_sim" && !c.passed));
+    assert!(res.iter().any(|c| c.name == "uses_builtin_snow_fluid_coupling" && !c.passed));
+    assert!(res.iter().any(|c| c.name == "no_hand_rolled_snow_or_fake_stain" && !c.passed));
+
+    // 5b. Custom fluid material override or preset constructor without s.liquid() is rejected.
+    let mat_override = valid_script.replace(
+        "look: baku.liquid(.ArterialBlood) })?",
+        "look: baku.liquid(.ArterialBlood), material: .Some { value: snow_mat } })?",
+    );
+    fs::write(ctx.work_dir.join("scene.blood"), mat_override).unwrap();
+    let res = tasks::evaluate("builtin-snow-fluid", &ctx, transcript, &eff);
+    assert!(res.iter().any(|c| c.name == "uses_builtin_liquid_sim" && !c.passed));
+
+    let preset_only = valid_script.replace(
+        "s.liquid(baku.Fluid { look: baku.liquid(.ArterialBlood) })?",
+        "let _ = baku.liquid(.ArterialBlood)",
+    );
+    fs::write(ctx.work_dir.join("scene.blood"), preset_only).unwrap();
+    let res = tasks::evaluate("builtin-snow-fluid", &ctx, transcript, &eff);
+    assert!(res.iter().any(|c| c.name == "uses_builtin_liquid_sim" && !c.passed));
+
+    // 6. Workbench preview engine for final deliverable is rejected.
+    let wb = valid_script.replace(
+        "device: \"CPU\" }",
+        "device: \"CPU\", engine: \"WORKBENCH\" }",
+    );
+    fs::write(ctx.work_dir.join("scene.blood"), wb).unwrap();
+    let res = tasks::evaluate("builtin-snow-fluid", &ctx, transcript, &eff);
+    assert!(res.iter().any(|c| c.name == "uses_cycles_engine" && !c.passed));
+
+    // 7. Static (identical) frames are rejected.
+    fs::write(ctx.work_dir.join("scene.blood"), valid_script).unwrap();
+    write_frame("frame_06.png", false);
+    let res = tasks::evaluate("builtin-snow-fluid", &ctx, transcript, &eff);
+    assert!(res.iter().any(|c| c.name == "motion_diff_0_to_6" && !c.passed));
 }

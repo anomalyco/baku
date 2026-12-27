@@ -17,6 +17,9 @@ pub struct BeerLambert {
     pub coat: f32 = 0.0
     pub coat_roughness: f32 = 0.03
 }
+/// Built-in calibrated Cycles Beer-Lambert liquid presets (leave `Fluid.material: .None`).
+/// Turbid presets (ArterialBlood, ThickBlood, Milk, Slime, Ooze) gate Random-Walk SSS to
+/// primary camera rays automatically for fast multi-bounce Cycles rendering.
 @derive(Copy) pub enum LiquidPreset { Water, ArterialBlood, ThickBlood, Honey, Oil, Milk, Slime, Ooze, Mercury }
 pub fn liquid(preset: LiquidPreset) -> LiquidLook {
     let name = match preset {

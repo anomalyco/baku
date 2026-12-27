@@ -1263,3 +1263,6 @@ BA_HIDDEN BaStatus ba_soft_skin_raw(float *points, size_t count, const uint32_t 
   BA_REQ_API(); return BA_TLS_HOST->soft_skin_raw(points, count, faces, triangles, constraints,
     capsules, obstacles);
 }
+BA_HIDDEN BaStatus ba_scene_snow_look(BaScene scene, uint32_t *out) {
+  BA_REQ_API(); return BA_TLS_HOST->scene_snow_look(scene, out);
+}

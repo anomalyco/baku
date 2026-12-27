@@ -388,10 +388,11 @@ pub fn Scene.snow_contact(s: Scene, index: u32, solid: u32) -> [f32; 6] needs { 
     out
 }
 
-/// Snow: near-white multiple scattering that turns blue in depth, soft grain
-/// relief, compacted snow darker, tighter and glossier, and ice facets that
-/// flash one by one.
-priv fn snow_look(s: Scene, name: str, grain: f32, sparkle: f32) -> Mat needs { Baku } fails { BaError } {
+/// Snow: near-white multiple scattering that turns blue in depth (camera-ray
+/// gated for fast Cycles bounces), soft grain relief, compacted snow darker,
+/// tighter and glossier, optional `snow_stain`/`snow_stain_fac`/`snow_wet`/
+/// `snow_grit` point attributes, and additive multi-scale ice-crystal glints.
+priv fn build_snow_look(s: Scene, name: str, grain: f32, sparkle: f32) -> Mat needs { Baku } fails { BaError } {
     let g = s.graph(name)?
     let state = g.attribute(".cycles.attr.snow_state")?.vec("missing", [0.0, 0.0, 0.0])?.float("missing_alpha", 0.0)?
     let rgb = g.node("separate_color")?.input("color", state, "color")?
@@ -421,13 +422,20 @@ priv fn snow_look(s: Scene, name: str, grain: f32, sparkle: f32) -> Mat needs { 
     // All missing attributes default to 0 (and stain alpha is gated by length(color))
     // so ordinary static meshes always render as bright crisp white dry snow.
     let stain = g.attribute(".cycles.attr.snow_stain")?.vec("missing", [0.0, 0.0, 0.0])?.float("missing_alpha", 0.0)?
+    let stain_fac_attr = g.attribute("snow_stain_fac")?.vec("missing", [0.0, 0.0, 0.0])?.float("missing_alpha", 0.0)?
+    let stain_fac = g.map_range(0.0, 1.0, 0.0, 1.0, true)?.input("value", stain_fac_attr, "fac")?
+    let wet_attr = g.attribute("snow_wet")?.vec("missing", [0.0, 0.0, 0.0])?.float("missing_alpha", 0.0)?
+    let wet_extra = g.map_range(0.0, 1.0, 0.0, 1.0, true)?.input("value", wet_attr, "fac")?
+    let grit_attr = g.attribute("snow_grit")?.vec("missing", [0.0, 0.0, 0.0])?.float("missing_alpha", 0.0)?
+    let grit = g.map_range(0.0, 1.0, 0.0, 1.0, true)?.input("value", grit_attr, "fac")?
     let glaze_attr = g.attribute(".cycles.attr.snow_glaze")?.vec("missing", [0.0, 0.0, 0.0])?.float("missing_alpha", 0.0)?
     let glaze_sep = g.node("separate_color")?.input("color", glaze_attr, "color")?
     let glaze_inv = g.map_range(0.0, 1.0, 1.0, 0.0, true)?.input("value", glaze_sep, "r")?
 
     let stain_len = g.vector_math("length")?.input("vector1", stain, "color")?
     let color_present = g.map_range(0.005, 0.03, 0.0, 1.0, true)?.input("value", stain_len, "value")?
-    let stain_safe = g.math("multiply")?.input("value1", stain, "alpha")?.input("value2", color_present, "result")?
+    let stain_amt = g.math("maximum")?.input("value1", stain, "alpha")?.input("value2", stain_fac, "result")?
+    let stain_safe = g.math("multiply")?.input("value1", stain_amt, "value")?.input("value2", color_present, "result")?
 
     let slush_noise = g.noise(145.0, 10.0, 0.82)?.input("vector", pos, "position")?
     let grain_vor = g.voronoi(900.0, "f1")?.input("vector", pos, "position")?
@@ -435,9 +443,10 @@ priv fn snow_look(s: Scene, name: str, grain: f32, sparkle: f32) -> Mat needs { 
     let slush_jitter = g.map_range(0.28, 0.72, -0.11, 0.11, true)?.input("value", slush_noise, "fac")?
     let total_jitter = g.math("add")?.input("value1", grain_jitter, "result")?.input("value2", slush_jitter, "result")?
 
-    let wet_base = g.map_range(0.06, 0.88, 0.0, 1.0, true)?.input("value", rgb, "b")?
-    let wet_raw = g.math("add")?.input("value1", wet_base, "result")?.input("value2", total_jitter, "value")?
-    let wet_gate = g.map_range(0.01, 0.10, 0.0, 1.0, true)?.input("value", wet_base, "result")?
+    let wet_state = g.map_range(0.06, 0.88, 0.0, 1.0, true)?.input("value", rgb, "b")?
+    let wet_base = g.math("maximum")?.input("value1", wet_state, "result")?.input("value2", wet_extra, "result")?
+    let wet_raw = g.math("add")?.input("value1", wet_base, "value")?.input("value2", total_jitter, "value")?
+    let wet_gate = g.map_range(0.01, 0.10, 0.0, 1.0, true)?.input("value", wet_base, "value")?
     let wet_eff = g.math("multiply")?.input("value1", wet_raw, "value")?.input("value2", wet_gate, "result")?
 
     let stain_raw = g.math("add")?.input("value1", stain_safe, "value")?.input("value2", total_jitter, "value")?
@@ -451,6 +460,8 @@ priv fn snow_look(s: Scene, name: str, grain: f32, sparkle: f32) -> Mat needs { 
     let pit_bump_raw = g.map_range(0.05, 0.60, 0.0, 1.15, true)?.input("value", wet_or_stain, "value")?
     let pit_bump_str = g.math("multiply")?.input("value1", pit_bump_raw, "result")?.input("value2", glaze_inv, "result")?
     let b4 = g.bump(1.0, 0.0075)?.input("strength", pit_bump_str, "value")?.input("height", slush_noise, "fac")?.input("normal", b3, "normal")?
+    let grit_bump_str = g.map_range(0.0, 1.0, 0.0, 0.95, true)?.input("value", grit, "result")?
+    let b5 = g.bump(1.0, 0.0045)?.input("strength", grit_bump_str, "result")?.input("height", grain_vor, "distance")?.input("normal", b4, "normal")?
     let coat_bump_str = g.map_range(0.0, 1.0, 0.90, 0.0, true)?.input("value", glaze_sep, "r")?
     let b_coat = g.bump(1.0, 0.0024)?.input("strength", coat_bump_str, "result")?.input("height", grain_vor, "distance")?
 
@@ -463,7 +474,11 @@ priv fn snow_look(s: Scene, name: str, grain: f32, sparkle: f32) -> Mat needs { 
     let grain_shade = g.map_range(0.28, 0.72, 0.58, 1.38, true)?.input("value", slush_noise, "fac")?
     let stain_grained = g.vector_math("scale")?.input("vector1", stain_albedo, "result")?.input("scale", grain_shade, "result")?
     let albedo_fac = g.map_range(0.02, 0.36, 0.0, 0.98, true)?.input("value", stain_eff, "value")?
-    let final_color = g.mix_color("mix", 0.0)?.input("fac", albedo_fac, "result")?.input("a", wet_color, "result")?.input("b", stain_grained, "vector")?
+    let stained_color = g.mix_color("mix", 0.0)?.input("fac", albedo_fac, "result")?.input("a", wet_color, "result")?.input("b", stain_grained, "vector")?
+    let grit_speck = g.map_range(0.25, 0.72, 0.45, 1.15, true)?.input("value", fine, "fac")?
+    let grit_raw = g.math("multiply")?.input("value1", grit, "result")?.input("value2", grit_speck, "result")?
+    let grit_dark_fac = g.map_range(0.0, 1.0, 0.0, 0.92, true)?.input("value", grit_raw, "value")?
+    let final_color = g.mix_color("mix", 0.0)?.input("fac", grit_dark_fac, "result")?.input("a", stained_color, "result")?.vec("b", [0.065, 0.058, 0.050])?
 
     let damp_rough = g.map_range(0.0, 0.68, 1.0, 0.86, true)?.input("value", wet_eff, "value")?
     let slush_rough = g.map_range(0.68, 0.96, 1.0, 0.52, true)?.input("value", wet_eff, "value")?
@@ -472,9 +487,11 @@ priv fn snow_look(s: Scene, name: str, grain: f32, sparkle: f32) -> Mat needs { 
     let grain_r_var = g.map_range(0.05, 0.65, -0.10, 0.14, true)?.input("value", grain_vor, "distance")?
     let grain_r_gated = g.math("multiply")?.input("value1", grain_r_var, "result")?.input("value2", wet_or_stain, "value")?
     let rough_grained = g.math("add")?.input("value1", rough_wet, "value")?.input("value2", grain_r_gated, "value")?
-    let final_rough = g.map_range(0.0, 1.0, 0.22, 0.92, true)?.input("value", rough_grained, "value")?
+    let grit_rough_add = g.map_range(0.0, 1.0, 0.0, 0.18, true)?.input("value", grit, "result")?
+    let rough_with_grit = g.math("add")?.input("value1", rough_grained, "value")?.input("value2", grit_rough_add, "result")?
+    let final_rough = g.map_range(0.0, 1.0, 0.22, 0.92, true)?.input("value", rough_with_grit, "value")?
 
-    let slush_coat_base = g.map_range(0.68, 0.95, 0.0, 0.28, true)?.input("value", wet_base, "result")?
+    let slush_coat_base = g.map_range(0.68, 0.95, 0.0, 0.28, true)?.input("value", wet_base, "value")?
     let grain_crest = g.map_range(0.05, 0.48, 1.0, 0.15, true)?.input("value", grain_vor, "distance")?
     let slush_coat = g.math("multiply")?.input("value1", slush_coat_base, "result")?.input("value2", grain_crest, "result")?
     let glaze_coat = g.map_range(0.02, 0.70, 0.0, 0.92, true)?.input("value", glaze_sep, "r")?
@@ -485,8 +502,11 @@ priv fn snow_look(s: Scene, name: str, grain: f32, sparkle: f32) -> Mat needs { 
     let stain_sss = g.vector_math("add")?.input("vector1", stain_sss_scaled, "vector")?.vec("vector2", [0.02, 0.02, 0.02])?
     let sss_fac = g.map_range(0.05, 0.50, 0.0, 1.0, true)?.input("value", stain_eff, "value")?
     let final_sss = g.mix_color("mix", 0.0)?.input("fac", sss_fac, "result")?.vec("a", [0.55, 0.76, 1.0])?.input("b", stain_sss, "vector")?
-    let sss_weight = g.map_range(0.0, 0.85, 1.0, 0.22, true)?.input("value", wet_or_stain, "value")?
-    let depth_scale = g.map_range(0.05, 0.65, 1.0, 0.14, true)?.input("value", wet_or_stain, "value")?
+    let surface_mask = g.math("maximum")?.input("value1", wet_or_stain, "value")?.input("value2", grit, "result")?
+    let lp = g.light_path()?
+    let sss_weight = g.map_range(0.0, 0.85, 1.0, 0.22, true)?.input("value", surface_mask, "value")?
+    let sss_gated = g.math("multiply")?.input("value1", sss_weight, "result")?.input("value2", lp, "is_camera_ray")?
+    let depth_scale = g.map_range(0.05, 0.65, 1.0, 0.14, true)?.input("value", surface_mask, "value")?
     let final_depth = g.math("multiply")?.input("value1", depth, "result")?.input("value2", depth_scale, "result")?
     let body = g.bsdf()
         .float("ior", 1.31)?
@@ -497,29 +517,50 @@ priv fn snow_look(s: Scene, name: str, grain: f32, sparkle: f32) -> Mat needs { 
         .input("coat", final_coat, "value")?
         .input("coat_roughness", coat_rough, "result")?
         .input("coat_normal", b_coat, "normal")?
-        .input("subsurface_weight", sss_weight, "result")?
+        .input("subsurface_weight", sss_gated, "value")?
         .input("subsurface_radius", final_sss, "result")?
         .input("subsurface_scale", final_depth, "value")?
-        .input("normal", b4, "normal")?
+        .input("normal", b5, "normal")?
 
-    // Facets: every cell is one crystal with its own mirror direction.
-    let cells = g.voronoi(1250.0, "f1")?.input("vector", pos, "position")?
-    let chance = g.node("separate_color")?.input("color", cells, "color")?
-    let tilt = g.vector_math("subtract")?.input("vector1", cells, "color")?.vec("vector2", [0.5, 0.5, 0.5])?
+    // Multi-scale distance-aware ice-crystal facets added via Add Shader so
+    // non-glinting facets never turn into dark specks and glints survive OIDN.
+    let cam = g.node("camera_info")?
+    let cells_near = g.voronoi(1250.0, "f1")?.input("vector", pos, "position")?
+    let cells_mid = g.voronoi(220.0, "f1")?.input("vector", pos, "position")?
+    let cells_far = g.voronoi(42.0, "f1")?.input("vector", pos, "position")?
+    let ch_near = g.node("separate_color")?.input("color", cells_near, "color")?
+    let ch_mid = g.node("separate_color")?.input("color", cells_mid, "color")?
+    let ch_far = g.node("separate_color")?.input("color", cells_far, "color")?
+    let lit_near = g.map_range(1.0 - sparkle, 1.0 - sparkle + 0.004, 0.0, 0.6, true)?.input("value", ch_near, "b")?
+    let lit_mid = g.map_range(1.0 - sparkle, 1.0 - sparkle + 0.004, 0.0, 0.6, true)?.input("value", ch_mid, "b")?
+    let lit_far = g.map_range(1.0 - sparkle, 1.0 - sparkle + 0.004, 0.0, 0.6, true)?.input("value", ch_far, "b")?
+    let near_w = g.map_range(1.5, 5.0, 1.0, 0.0, true)?.input("value", cam, "view_distance")?
+    let mid_in = g.map_range(1.5, 5.0, 0.0, 1.0, true)?.input("value", cam, "view_distance")?
+    let mid_out = g.map_range(8.0, 22.0, 1.0, 0.0, true)?.input("value", cam, "view_distance")?
+    let far_w = g.map_range(8.0, 22.0, 0.0, 1.0, true)?.input("value", cam, "view_distance")?
+    let mid_w = g.math("multiply")?.input("value1", mid_in, "result")?.input("value2", mid_out, "result")?
+    let lit_n = g.math("multiply")?.input("value1", lit_near, "result")?.input("value2", near_w, "result")?
+    let lit_m = g.math("multiply")?.input("value1", lit_mid, "result")?.input("value2", mid_w, "value")?
+    let lit_f = g.math("multiply")?.input("value1", lit_far, "result")?.input("value2", far_w, "result")?
+    let lit_nm = g.math("maximum")?.input("value1", lit_n, "value")?.input("value2", lit_m, "value")?
+    let lit = g.math("maximum")?.input("value1", lit_nm, "value")?.input("value2", lit_f, "value")?
+    let cell_nm = g.mix_color("mix", 0.0)?.input("fac", mid_in, "result")?.input("a", cells_near, "color")?.input("b", cells_mid, "color")?
+    let cell_color = g.mix_color("mix", 0.0)?.input("fac", far_w, "result")?.input("a", cell_nm, "result")?.input("b", cells_far, "color")?
+    let tilt = g.vector_math("subtract")?.input("vector1", cell_color, "result")?.vec("vector2", [0.5, 0.5, 0.5])?
     let wide = g.vector_math("scale")?.input("vector1", tilt, "vector")?.float("scale", 1.5)?
     let facing = g.vector_math("add")?.input("vector1", wide, "vector")?.input("vector2", pos, "normal")?
     let facet = g.vector_math("normalize")?.input("vector1", facing, "vector")?
-    let lit = g.map_range(1.0 - sparkle, 1.0 - sparkle + 0.004, 0.0, 0.6, true)?.input("value", chance, "b")?
-    let mirror = g.node("glossy_bsdf")?.vec("color", [0.95, 0.97, 1.0])?.float("roughness", 0.13)?.input("normal", facet, "vector")?
-    let dry_sparkle = g.map_range(0.0, 0.35, 1.0, 0.0, true)?.input("value", wet_or_stain, "value")?
-    let slush_glint = g.map_range(0.68, 0.95, 0.0, 0.65, true)?.input("value", wet_base, "result")?
+    let dry_sparkle = g.map_range(0.0, 0.35, 1.0, 0.0, true)?.input("value", surface_mask, "value")?
+    let slush_glint = g.map_range(0.68, 0.95, 0.0, 0.65, true)?.input("value", wet_base, "value")?
     let sparkle_mask = g.math("maximum")?.input("value1", dry_sparkle, "result")?.input("value2", slush_glint, "result")?
-    let final_lit = g.math("multiply")?.input("value1", lit, "result")?.input("value2", sparkle_mask, "value")?
-    let mix = g.mix_shader(0.0)?
-        .input("fac", final_lit, "value")?
+    let final_lit = g.math("multiply")?.input("value1", lit, "value")?.input("value2", sparkle_mask, "value")?
+    let final_lit_cam = g.math("multiply")?.input("value1", final_lit, "value")?.input("value2", lp, "is_camera_ray")?
+    let mirror_color = g.vector_math("scale")?.vec("vector1", [0.95, 0.97, 1.0])?.input("scale", final_lit_cam, "value")?
+    let mirror = g.node("glossy_bsdf")?.input("color", mirror_color, "vector")?.float("roughness", 0.13)?.input("normal", facet, "vector")?
+    let add = g.add_shader()?
         .input("closure1", body, "BSDF")?
         .input("closure2", mirror, "BSDF")?
-    g.surface(mix, "closure")?.mat
+    g.surface(add, "closure")?.mat
 }
 
 priv fn flake_look(s: Scene, name: str) -> Mat needs { Baku } fails { BaError } {
@@ -533,9 +574,23 @@ priv fn flake_look(s: Scene, name: str) -> Mat needs { Baku } fails { BaError } 
     g.mat
 }
 
-/// Built-in snow surface graph; start from it and edit the returned material.
+/// Return (or create) the shared built-in `Snow.Look` Cycles material used by
+/// `s.snow()`, reusing it if already present. Assign it to static terrain,
+/// snowbanks, and boughs so they match `ba-snow-gpu` seamlessly in one call.
+/// Supports optional zero-default point attributes: `snow_stain` (RGBA, or RGB
+/// with alpha 0 + `snow_stain_fac` 0..1), `snow_wet` (0..1), and `snow_grit` (0..1).
+pub fn Scene.snow_look(s: Scene) -> Mat needs { Baku } fails { BaError } {
+    let id = 0u32
+    expect_ok(Baku.snow_look(s.handle, mut id))?
+    Mat { scene: s, id }
+}
+/// Convenience alias for `s.snow_look()`.
+pub fn snow_material(s: Scene) -> Mat needs { Baku } fails { BaError } {
+    s.snow_look()?
+}
+/// Built-in snow surface graph with custom name/grain/sparkle; start from it and edit the returned material.
 pub fn Scene.snow_material(s: Scene, name: str, grain: f32, sparkle: f32) -> Mat needs { Baku } fails { BaError } {
-    snow_look(s, name, grain, sparkle)?
+    build_snow_look(s, name, grain, sparkle)?
 }
 /// Built-in airborne flake and powder graph.
 pub fn Scene.flake_material(s: Scene, name: str) -> Mat needs { Baku } fails { BaError } {
@@ -676,9 +731,12 @@ test "snow and flake material graphs build through MatGraph" {
     provide { Baku } {
         let s = Scene.new()?
         defer s.close()?
+        let shared_a = s.snow_look()?
+        let shared_b = snow_material(s)?
+        assert shared_a.id == shared_b.id
         let snow = s.snow_material("SnowLook", 1.0, 0.02)?
         let flake = s.flake_material("FlakeLook")?
-        assert snow.id != flake.id
+        assert snow.id != flake.id && shared_a.id != flake.id
         s.sky(0.65, 0.72, 0.85)?
         s.light(sun(4.0, 0.03).at(2.0, -2.0, 3.0).look_at(0.0, 0.0, 0.0))?
         s.shot(Shot { frame: 0, name: "StaticSnow", camera: camera(45.0).at(0.0, -2.2, 0.6).look_at(0.0, 0.0, 0.0) })?

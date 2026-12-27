@@ -319,7 +319,13 @@ fn ensure_engine_snow_material(ctx: &mut engine::EngineCtx<'_>) -> Result<Handle
                     let doc = ctx.overlay.ensure_doc();
                     snow::snow_material_graph(doc)?
                 };
-                engine::shader_ops::install_material_graph(ctx.engine, handle, &graph, None)?;
+                let meta = snow::snow_optics_meta();
+                engine::shader_ops::install_material_graph(
+                    ctx.engine,
+                    handle,
+                    &graph,
+                    Some(&meta),
+                )?;
             }
             Ok(handle)
         }
@@ -332,7 +338,8 @@ fn ensure_engine_snow_material(ctx: &mut engine::EngineCtx<'_>) -> Result<Handle
                 let doc = ctx.overlay.ensure_doc();
                 snow::snow_material_graph(doc)?
             };
-            engine::shader_ops::install_material_graph(ctx.engine, handle, &graph, None)?;
+            let meta = snow::snow_optics_meta();
+            engine::shader_ops::install_material_graph(ctx.engine, handle, &graph, Some(&meta))?;
             Ok(handle)
         }
     }
