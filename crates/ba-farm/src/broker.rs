@@ -30,6 +30,7 @@ use std::{
 use tokio::sync::{Notify, Semaphore};
 
 mod cloud;
+pub use cloud::CloudRefusal;
 pub mod telemetry;
 
 /// Raw binary peer entry without JSON serialization or 24-char label scrubbing.
@@ -775,6 +776,8 @@ pub(crate) struct Shared {
     disconnect_grace: Duration,
     health_probe: HealthProbe,
     pub ext_resolve_opts: Option<crate::ext::ResolveOptions>,
+    #[cfg(test)]
+    pub staging_idle: Option<Duration>,
     #[cfg(feature = "test-hooks")]
     pub clock: Option<Mutex<Instant>>,
     #[cfg(feature = "test-hooks")]
@@ -859,6 +862,8 @@ impl Home {
             disconnect_grace: Duration::from_secs(DEFAULT_DISCONNECT_GRACE_SECS),
             health_probe: health::default_probe(),
             ext_resolve_opts: None,
+            #[cfg(test)]
+            staging_idle: None,
             #[cfg(feature = "test-hooks")]
             clock: None,
             #[cfg(feature = "test-hooks")]
@@ -909,6 +914,14 @@ impl Home {
         Arc::get_mut(&mut self.0)
             .expect("before listening")
             .ext_resolve_opts = Some(opts);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_staging_idle(mut self, idle: Duration) -> Self {
+        Arc::get_mut(&mut self.0)
+            .expect("before listening")
+            .staging_idle = Some(idle);
         self
     }
 
@@ -1091,6 +1104,73 @@ impl Home {
                 && peer.device == Device::Cpu
                 && requested == Device::Cpu
                 && self.0.cohorts.iter().any(|home| home.abi == peer.abi))
+    }
+
+    /// Explain why `matches_for_run` rejected a connected cloud worker cohort.
+    pub(crate) fn explain_cohort_mismatch(&self, peer: Cohort, requested: Device) -> CloudRefusal {
+        if !peer.valid() {
+            return CloudRefusal {
+                reason: "no_compatible_worker",
+                detail: format!(
+                    "no compatible cloud worker (connected cloud worker advertised an invalid {} cohort)",
+                    peer.device.backend()
+                ),
+                hint: Some("Restart the cloud worker with a matching Baku release."),
+            };
+        }
+        let abi_matches = if peer.device != Device::Cpu {
+            match self.0.mixed_gpu_abi {
+                Some(abi) => peer.abi == abi,
+                None => self.0.cohorts.iter().any(|ours| ours.abi == peer.abi),
+            }
+        } else {
+            self.0.cohorts.iter().any(|ours| ours.abi == peer.abi)
+        };
+        let req = requested.backend();
+        let got = peer.device.backend();
+        if !abi_matches && (self.0.mixed_gpu || (requested == Device::Cpu) == (peer.device == Device::Cpu)) {
+            return CloudRefusal {
+                reason: "abi_mismatch",
+                detail: format!(
+                    "no compatible cloud worker (scene requested {req}, connected cloud worker offers {got} with an incompatible ABI)"
+                ),
+                hint: Some("Ensure Home and the cloud worker run matching Baku builds and OCIO configuration."),
+            };
+        }
+        if requested == Device::Cpu && peer.device != Device::Cpu {
+            return CloudRefusal {
+                reason: "no_compatible_worker",
+                detail: format!(
+                    "no compatible cloud worker (scene requested CPU, connected cloud worker offers {got}/GPU — pass --device GPU)"
+                ),
+                hint: Some("Pass --device GPU (or set scene.cycles.device = 'GPU') and ensure Home allows the cloud worker's GPU profile."),
+            };
+        }
+        if requested != Device::Cpu && peer.device == Device::Cpu {
+            return CloudRefusal {
+                reason: "no_compatible_worker",
+                detail: format!(
+                    "no compatible cloud worker (scene requested {req}/GPU, connected cloud worker offers CPU)"
+                ),
+                hint: Some("Choose a GPU cloud preset or pass --device CPU."),
+            };
+        }
+        if !abi_matches {
+            return CloudRefusal {
+                reason: "abi_mismatch",
+                detail: format!(
+                    "no compatible cloud worker (scene requested {req}, connected cloud worker offers {got} with an incompatible ABI)"
+                ),
+                hint: Some("Ensure Home and the cloud worker run matching Baku builds and OCIO configuration."),
+            };
+        }
+        CloudRefusal {
+            reason: "no_compatible_worker",
+            detail: format!(
+                "no compatible cloud worker (scene requested {req}, connected cloud worker offers {got} with an incompatible profile)"
+            ),
+            hint: Some("Enable mixed profiles on Home or use a cloud worker with a matching Cycles device and profile."),
+        }
     }
 
     /// Install the supervisor's generation lookup before registering the endpoint.

@@ -598,6 +598,11 @@ impl Admin {
             "BAKU_CYCLES_DEVICE",
             "BAKU_FARM_CACHE_GB",
             "BAKU_SHARED_CACHE_DIR",
+            "BA_CYCLES_WORKER",
+            "BLOOD",
+            "BLOOD_CACHE_DIR",
+            "LIBRARY_PATH",
+            "PATH",
             "XDG_CONFIG_HOME",
             "XDG_STATE_HOME",
             "XDG_CACHE_HOME",
@@ -618,8 +623,6 @@ impl Admin {
             "TEMP",
             #[cfg(windows)]
             "TMP",
-            #[cfg(windows)]
-            "PATH",
         ] {
             if let Some(value) = std::env::var_os(name) {
                 cmd.env(name, value);
@@ -1111,6 +1114,51 @@ exit 1"#,
             r#"test "$#" = 2 && test "$1" = --farm-worker && test "$2" = --ephemeral || exit 1
 test -z "${BAKU_JOIN_TOKEN+x}${BAKU_TOKEN+x}${BAKU_MOCK_API_KEY+x}${SSH_AUTH_SOCK+x}" || exit 2
 test -n "$BAKU_RUNTIME_DIR" || exit 3
+test -n "$PATH" || exit 4
+IFS= read -r ticket && test "$ticket" = bkt1_1234"#,
+        );
+        let admin = Admin {
+            program,
+            root: Some(dir.clone()),
+        };
+        assert_eq!(admin.foreground("bkt1_1234".into()).unwrap(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn disposable_worker_forwards_toolchain_env_and_strips_secrets() {
+        const SENTINEL: &str = "BA_TEST_DISPOSABLE_TOOLCHAIN_CHILD";
+        if std::env::var_os(SENTINEL).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "worker::tests::disposable_worker_forwards_toolchain_env_and_strips_secrets",
+                    "--nocapture",
+                ])
+                .env(SENTINEL, "1")
+                .env("PATH", "/opt/baku/bin:/opt/blood:/usr/bin:/bin")
+                .env("BLOOD", "/opt/blood/blood")
+                .env("BLOOD_CACHE_DIR", "/var/lib/baku/blood-cache")
+                .env("LIBRARY_PATH", "/opt/baku/lib")
+                .env("BA_CYCLES_WORKER", "/opt/baku/lib/cycles/ba-cycles-worker")
+                .env("BAKU_JOIN_TOKEN", "bkt1_secret")
+                .env("BAKU_TOKEN", "tok_secret")
+                .env("BAKU_MOCK_API_KEY", "key_secret")
+                .env("SSH_AUTH_SOCK", "/tmp/ssh.sock")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let (dir, program) = fake_daemon(
+            "disposable-toolchain",
+            r#"test "$PATH" = "/opt/baku/bin:/opt/blood:/usr/bin:/bin" || exit 10
+test "$BLOOD" = "/opt/blood/blood" || exit 11
+test "$BLOOD_CACHE_DIR" = "/var/lib/baku/blood-cache" || exit 12
+test "$LIBRARY_PATH" = "/opt/baku/lib" || exit 13
+test "$BA_CYCLES_WORKER" = "/opt/baku/lib/cycles/ba-cycles-worker" || exit 14
+test -z "${BAKU_JOIN_TOKEN+x}${BAKU_TOKEN+x}${BAKU_MOCK_API_KEY+x}${SSH_AUTH_SOCK+x}" || exit 15
 IFS= read -r ticket && test "$ticket" = bkt1_1234"#,
         );
         let admin = Admin {

@@ -619,11 +619,26 @@ fn session(mut s: Stream, root: &Path, home: &Home, rt: &Handle) -> Result<()> {
     if !skip_home && !compatible(home, actor, spec.recipe.device) {
         return write(&mut s, &Reply::Local);
     }
+    let cloud_refusal = match &admission {
+        Admission::Cloud(p) => home.explain_cloud_refusal(&spec.session, p.id(), &spec),
+        Admission::Lan(_) => None,
+    };
     let ready = match &admission {
-        Admission::Cloud(p) => home.can_start_cloud(&spec.session, p.id(), &spec),
+        Admission::Cloud(_) => cloud_refusal.is_none(),
         Admission::Lan(id) => home.can_start(*id, &spec),
     };
     if !ready {
+        if skip_home {
+            let detail = match cloud_refusal {
+                Some(r) => cloud_only_refusal(r.reason, &r.detail, r.hint),
+                None => cloud_only_refusal(
+                    "no_compatible_worker",
+                    "no compatible cloud worker accepted the run",
+                    Some("Check `ba status` and retry the cloud-only render."),
+                ),
+            };
+            return write(&mut s, &Reply::Refused(detail));
+        }
         if let Admission::Lan(id) = &admission
             && let Some(worker_id) = &spec.worker
             && home.pinned_worker_busy(*id, &spec)
@@ -646,6 +661,16 @@ fn session(mut s: Stream, root: &Path, home: &Home, rt: &Handle) -> Result<()> {
         );
     }
     let Some(upload) = home.reserve_upload() else {
+        if skip_home {
+            return write(
+                &mut s,
+                &Reply::Refused(cloud_only_refusal(
+                    "broker_busy",
+                    "Home broker upload slots are full",
+                    Some("Retry the cloud-only render once the active upload finishes."),
+                )),
+            );
+        }
         return write(&mut s, &Reply::Local);
     };
     s.set_read_timeout(Some(IDLE_TIMEOUT))?;
@@ -677,6 +702,16 @@ fn session(mut s: Stream, root: &Path, home: &Home, rt: &Handle) -> Result<()> {
         Err(err) => return Err(err),
     };
     let Some(mut run) = run else {
+        if skip_home {
+            return write(
+                &mut s,
+                &Reply::Refused(cloud_only_refusal(
+                    "worker_unavailable",
+                    "no compatible cloud worker remained ready to start the run",
+                    Some("Check `ba status` and retry the cloud-only render."),
+                )),
+            );
+        }
         if let Some((id, pinned_spec)) = pinned_check
             && let Some(worker_id) = &pinned_spec.worker
             && home.pinned_worker_busy(id, &pinned_spec)
@@ -946,8 +981,32 @@ fn failed(error: impl std::fmt::Display) -> CommandError {
     }
 }
 
+const CLOUD_ONLY_REFUSED_PREFIX: &str = "cloud-only render refused: ";
+
+fn cloud_only_refusal(reason: &str, detail: &str, hint: Option<&str>) -> serde_json::Value {
+    let message = if detail.starts_with(CLOUD_ONLY_REFUSED_PREFIX) {
+        detail.to_owned()
+    } else {
+        format!("{CLOUD_ONLY_REFUSED_PREFIX}{detail}")
+    };
+    let mut obj = serde_json::json!({
+        "reason": reason,
+        "detail": message,
+    });
+    if let Some(hint) = hint {
+        obj["hint"] = serde_json::Value::String(hint.to_owned());
+    }
+    obj
+}
+
 fn refused(detail: serde_json::Value) -> CommandError {
-    if detail.get("reason").and_then(serde_json::Value::as_str) == Some("missing_extension")
+    let is_missing_ext =
+        detail.get("reason").and_then(serde_json::Value::as_str) == Some("missing_extension");
+    let is_cloud_only = detail
+        .get("detail")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|msg| msg.starts_with(CLOUD_ONLY_REFUSED_PREFIX));
+    if (is_missing_ext || is_cloud_only)
         && let Some(msg) = detail.get("detail").and_then(serde_json::Value::as_str)
     {
         let mut err = CommandError::new(ErrorCode::InvalidState, msg.to_owned());
@@ -1096,10 +1155,21 @@ impl FarmClient for Client {
         if spec.job.as_deref() == Some("render") {
             spec.job = None;
         }
-        let Ok((generation, permit)) = self.admission(&spec) else {
-            return Ok(Outcome::Local("session_not_granted"));
+        let requested_skip_home = CloudPermit::current().is_some_and(|p| p.skip_home());
+        let (generation, permit) = match self.admission(&spec) {
+            Ok(pair) => pair,
+            Err(err) if requested_skip_home => {
+                return Err(refused(cloud_only_refusal(
+                    "session_not_granted",
+                    &format!("cloud permit admission failed: {err}"),
+                    Some("Check `ba status` and retry the cloud-only render."),
+                )));
+            }
+            Err(_) => return Ok(Outcome::Local("session_not_granted")),
         };
-        let skip_home = permit.as_ref().is_some_and(|p| p.operation.skip_home());
+        let skip_home =
+            requested_skip_home || permit.as_ref().is_some_and(|p| p.operation.skip_home());
+        let requested_device = spec.recipe.device;
         let actor = match Actor::current(spec.recipe.device) {
             Ok(actor) => Some(actor),
             Err(_) if skip_home => None,
@@ -1118,6 +1188,13 @@ impl FarmClient for Client {
                     "paired worker cloud-forward broker is unavailable: {err}"
                 )));
             }
+            Err(err) if skip_home => {
+                return Err(refused(cloud_only_refusal(
+                    "broker_offline",
+                    &format!("Home farm broker is unavailable: {err}"),
+                    Some("Start the Home farm broker and retry the cloud-only render."),
+                )));
+            }
             Err(_) => return Ok(Outcome::Local("broker_offline")),
         };
         let total = spec.frames.len() as i32;
@@ -1134,6 +1211,27 @@ impl FarmClient for Client {
         match broker_wait(|| read::<Reply>(&mut socket)).map_err(failed)? {
             Reply::Upload => (),
             Reply::Refused(detail) => return Err(refused(detail)),
+            Reply::Local if skip_home => {
+                let (detail, hint) = if requested_device == ba_farm::Device::Cpu {
+                    (
+                        "no compatible cloud worker (scene requested CPU; if targeting a GPU cloud worker, pass --device GPU)".to_owned(),
+                        Some("Pass --device GPU (or set scene.cycles.device = 'GPU'), or check `ba status`."),
+                    )
+                } else {
+                    (
+                        format!(
+                            "no compatible cloud worker for requested {} device",
+                            requested_device.backend()
+                        ),
+                        Some("Check `ba status` and ensure a compatible cloud worker is idle."),
+                    )
+                };
+                return Err(refused(cloud_only_refusal(
+                    "no_compatible_worker",
+                    &detail,
+                    hint,
+                )));
+            }
             Reply::Local => return Ok(Outcome::Local("no_compatible_worker")),
             Reply::DiskFull {
                 required,
@@ -1182,11 +1280,25 @@ impl FarmClient for Client {
                 match broker_wait(|| read_reply_with_liveness(&mut socket, IDLE_TIMEOUT))
                     .map_err(failed)?
                 {
+                    Reply::Local if skip_home => {
+                        return Err(refused(cloud_only_refusal(
+                            "worker_unavailable",
+                            "no compatible cloud worker remained available to start the run",
+                            Some("Check `ba status` and retry the cloud-only render."),
+                        )));
+                    }
                     Reply::Local if delivered == 0 => {
                         return Ok(Outcome::Local("worker_unavailable"));
                     }
                     Reply::Refused(detail) => {
                         return Err(refused(detail));
+                    }
+                    Reply::Render { .. } if skip_home => {
+                        return Err(refused(cloud_only_refusal(
+                            "local_render_forbidden",
+                            "broker requested a local Home render during a --cloud-only run",
+                            None,
+                        )));
                     }
                     Reply::Render { attempt, unit } if !direct => {
                         let start = Instant::now();
@@ -1607,4 +1719,152 @@ fn skip_home_and_direct_failures_emit_refused_reply_with_reason() {
         err.details,
         Some(serde_json::json!({"reason": "worker_unavailable"}))
     );
+}
+
+#[test]
+fn cloud_only_client_never_returns_local_or_renders_on_home() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingLane {
+        renders: AtomicUsize,
+    }
+    impl RenderLane for CountingLane {
+        fn render(&mut self, _: Unit) -> Result<Vec<u8>, CommandError> {
+            self.renders.fetch_add(1, Ordering::SeqCst);
+            panic!("Home lane must never render during --cloud-only");
+        }
+        fn verified(&mut self, _: Unit, _: &[u8], _: u64) -> Result<(), CommandError> {
+            Ok(())
+        }
+    }
+
+    let make_spec = || RunSpec {
+        session: "film".into(),
+        recipe: ba_protocol::farm::Recipe {
+            product: Product::Sequence,
+            device: ba_farm::Device::Cpu,
+            width: 256,
+            height: 256,
+            percentage: 100,
+            samples: 1,
+        },
+        worker: None,
+        job: None,
+        frames: vec![1, 2],
+        calibration: Default::default(),
+        chunk_size: 1,
+        extensions: Default::default(),
+    };
+    let permit_str = format!("cloud-only:{}", "abcdef0123456789".repeat(2));
+
+    // 1. Offline broker -> Err(InvalidState, broker_offline), never Outcome::Local.
+    let root = tempfile::tempdir().unwrap();
+    farm::private_dir(root.path()).unwrap();
+    let client = Client {
+        root: root.path().into(),
+        session: "film".into(),
+    };
+    let mut lane = CountingLane {
+        renders: AtomicUsize::new(0),
+    };
+    {
+        let _scope = CloudPermit::enter(Some(CloudPermit::try_from(permit_str.clone()).unwrap()));
+        let err = client.run(&make_spec(), b"BLENDER", &mut lane).err().expect("cloud-only run must return Err");
+        assert_eq!(err.code, ErrorCode::InvalidState);
+        assert_eq!(err.details.as_ref().unwrap()["reason"], "broker_offline");
+    }
+
+    // 2. Pre-upload Reply::Local, post-upload Reply::Local, and Reply::Render
+    //    must all fail closed with Err(InvalidState) and 0 local renders.
+    let cases = [
+        ("pre_local", "no_compatible_worker"),
+        ("post_local", "worker_unavailable"),
+        ("render", "local_render_forbidden"),
+    ];
+    let listener = Listener::bind(farm::session_path(root.path()), [7u8; 32]).unwrap();
+    let server = thread::spawn(move || {
+        for (mode, _) in cases {
+            let mut s = listener.accept().unwrap();
+            let Open::Start { bytes, .. } = read::<Open>(&mut s).unwrap() else {
+                panic!("expected Open::Start");
+            };
+            match mode {
+                "pre_local" => write(&mut s, &Reply::Local).unwrap(),
+                "post_local" => {
+                    write(&mut s, &Reply::Upload).unwrap();
+                    let _ = body(&mut s, bytes).unwrap();
+                    write(&mut s, &Reply::Local).unwrap();
+                }
+                "render" => {
+                    write(&mut s, &Reply::Upload).unwrap();
+                    let _ = body(&mut s, bytes).unwrap();
+                    write(
+                        &mut s,
+                        &Reply::Render {
+                            attempt: [1u8; 16],
+                            unit: Unit {
+                                ordinal: 0,
+                                frame: 1,
+                                recipe_index: 0,
+                            },
+                        },
+                    )
+                    .unwrap();
+                }
+                _ => unreachable!(),
+            }
+        }
+    });
+    for (_, expected_reason) in cases {
+        let _scope = CloudPermit::enter(Some(CloudPermit::try_from(permit_str.clone()).unwrap()));
+        let err = client.run(&make_spec(), b"BLENDER", &mut lane).err().expect("cloud-only run must return Err");
+        assert_eq!(err.code, ErrorCode::InvalidState, "{err:?}");
+        assert_eq!(
+            err.details.as_ref().unwrap()["reason"],
+            expected_reason,
+            "{err:?}"
+        );
+    }
+    server.join().unwrap();
+    assert_eq!(lane.renders.load(Ordering::SeqCst), 0);
+
+    // 3. Server-side session() with a cloud-only permit that cannot start emits
+    //    Reply::Refused (never Reply::Local) with exact diagnostic.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let trust = ba_farm::trust::Trust::open(&root.path().join("trust"), ba_farm::trust::Role::Home)
+        .unwrap();
+    let home = Home::new(
+        trust,
+        root.path().join("runs"),
+        vec![ba_farm::broker::Cohort {
+            abi: [1; 32],
+            profile: [2; 32],
+            device: ba_farm::Device::Cpu,
+        }],
+    )
+    .unwrap();
+    let (srv_sock, mut cli_sock) = transport::pair().unwrap();
+    let scope = super::names(root.path()).unwrap().scope();
+    let open = Open::Start {
+        actor: None,
+        scene_label: None,
+        spec: Box::new(make_spec()),
+        generation: None,
+        permit: Some(Box::new(ScopedPermit {
+            scope,
+            operation: CloudPermit::try_from(permit_str).unwrap(),
+        })),
+        bytes: 7,
+    };
+    write(&mut cli_sock, &open).unwrap();
+    session(srv_sock, root.path(), &home, rt.handle()).unwrap();
+    let Reply::Refused(detail) = read::<Reply>(&mut cli_sock).unwrap() else {
+        panic!("cloud-only session must return Reply::Refused, never Reply::Local");
+    };
+    assert_eq!(detail["reason"], "invalid_permit");
+    let err = refused(detail);
+    assert_eq!(err.code, ErrorCode::InvalidState);
 }

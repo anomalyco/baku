@@ -112,18 +112,81 @@ impl Members {
         }
     }
 
-    pub(super) fn ready(&self, home: &Home, s: &State, spec: &RunSpec, skip_home: bool) -> bool {
+    pub(super) fn refusal(
+        &self,
+        home: &Home,
+        s: &State,
+        spec: &RunSpec,
+        skip_home: bool,
+    ) -> Option<CloudRefusal> {
         let target_device = self.effective_device(s, spec.recipe.device, skip_home);
-        self.peers.iter().all(|(&peer, &id)| {
-            s.cloud.bound(home, peer, id)
-                && s.peers.get(&peer).is_some_and(|p| {
-                    p.cloud == Some(id)
-                        && p.conn.open()
-                        && p.state == "idle"
-                        && home.matches_for_run(p.cohort, target_device, skip_home)
-                })
-        })
+        for (&peer, &id) in &self.peers {
+            if !s.cloud.bound(home, peer, id) {
+                return Some(CloudRefusal {
+                    reason: "worker_unavailable",
+                    detail: "no compatible cloud worker (cloud worker grant is expired or revoked)"
+                        .to_owned(),
+                    hint: Some("Re-provision or re-invite the cloud worker and retry."),
+                });
+            }
+            let Some(p) = s.peers.get(&peer) else {
+                return Some(CloudRefusal {
+                    reason: "worker_offline",
+                    detail: "no compatible cloud worker (cloud worker is disconnected)".to_owned(),
+                    hint: Some("Check `ba status` and ensure the cloud worker is connected."),
+                });
+            };
+            if p.cloud != Some(id) {
+                return Some(CloudRefusal {
+                    reason: "worker_unavailable",
+                    detail:
+                        "no compatible cloud worker (cloud worker is no longer bound to this permit)"
+                            .to_owned(),
+                    hint: Some("Retry the cloud render to obtain a fresh permit."),
+                });
+            }
+            if !p.conn.open() {
+                return Some(CloudRefusal {
+                    reason: "worker_offline",
+                    detail: "no compatible cloud worker (cloud worker connection is closed)"
+                        .to_owned(),
+                    hint: Some("Check `ba status` and ensure the cloud worker is connected."),
+                });
+            }
+            if p.state != "idle" {
+                let reason = if matches!(p.state, "rendering" | "staging" | "warming" | "yielded") {
+                    "worker_busy"
+                } else {
+                    "worker_unavailable"
+                };
+                let extra = p.reason.map(|r| format!(", reason: {r}")).unwrap_or_default();
+                return Some(CloudRefusal {
+                    reason,
+                    detail: format!(
+                        "cloud worker is not idle (state: {}{extra})",
+                        p.state
+                    ),
+                    hint: Some("Wait for the cloud worker to return to idle and retry."),
+                });
+            }
+            if !home.matches_for_run(p.cohort, target_device, skip_home) {
+                return Some(home.explain_cohort_mismatch(p.cohort, spec.recipe.device));
+            }
+        }
+        None
     }
+
+    pub(super) fn ready(&self, home: &Home, s: &State, spec: &RunSpec, skip_home: bool) -> bool {
+        self.refusal(home, s, spec, skip_home).is_none()
+    }
+}
+
+/// Typed diagnostic explaining why a cloud permit cannot start a render run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CloudRefusal {
+    pub reason: &'static str,
+    pub detail: String,
+    pub hint: Option<&'static str>,
 }
 
 struct Permit {
@@ -134,17 +197,64 @@ struct Permit {
 }
 
 impl Permit {
+    fn refusal(&self, home: &Home, s: &State, spec: &RunSpec) -> Option<CloudRefusal> {
+        if (home.0.upgrading)() {
+            return Some(CloudRefusal {
+                reason: "broker_upgrading",
+                detail: "Home broker is draining for an upgrade".to_owned(),
+                hint: Some("Retry once the Home broker upgrade completes."),
+            });
+        }
+        if self.name != spec.session {
+            return Some(CloudRefusal {
+                reason: "invalid_permit",
+                detail: "cloud permit belongs to a different session".to_owned(),
+                hint: Some("Retry the cloud render from the matching session."),
+            });
+        }
+        if spec.recipe.product != Product::Sequence {
+            return Some(CloudRefusal {
+                reason: "invalid_operation",
+                detail: "cloud permits only support sequence/still farm runs".to_owned(),
+                hint: None,
+            });
+        }
+        if !self.skip_home && spec.calibration == ba_protocol::farm::Calibration::Off {
+            return Some(CloudRefusal {
+                reason: "invalid_calibration",
+                detail: "hybrid cloud renders require farm calibration".to_owned(),
+                hint: Some("Pass --cloud-only to disable calibration, or use default/strict."),
+            });
+        }
+        if self.skip_home
+            && spec.calibration == ba_protocol::farm::Calibration::Strict
+            && self.members.peers.len() < 2
+        {
+            return Some(CloudRefusal {
+                reason: "invalid_calibration",
+                detail: "strict calibration with --cloud-only requires at least 2 cloud workers for cross-checking".to_owned(),
+                hint: Some("Pass --count 2 (or more) or use default/off farm calibration."),
+            });
+        }
+        if spec.worker.is_some() {
+            return Some(CloudRefusal {
+                reason: "invalid_operation",
+                detail: "cloud renders cannot be pinned to a single --worker".to_owned(),
+                hint: Some("Omit --worker for cloud renders."),
+            });
+        }
+        if !self.window.live(home.now(), PERMIT_SECONDS) {
+            return Some(CloudRefusal {
+                reason: "invalid_permit",
+                detail: "cloud permit expired before the render started".to_owned(),
+                hint: Some("Retry the cloud render to obtain a fresh permit."),
+            });
+        }
+        self.members.refusal(home, s, spec, self.skip_home)
+    }
+
     fn valid(&self, home: &Home, s: &State, spec: &RunSpec) -> bool {
-        !(home.0.upgrading)()
-            && self.name == spec.session
-            && spec.recipe.product == Product::Sequence
-            && (self.skip_home || spec.calibration != ba_protocol::farm::Calibration::Off)
-            && !(self.skip_home
-                && spec.calibration == ba_protocol::farm::Calibration::Strict
-                && self.members.peers.len() < 2)
-            && spec.worker.is_none()
-            && self.window.live(home.now(), PERMIT_SECONDS)
-            && self.members.ready(home, s, spec, self.skip_home)
+        self.refusal(home, s, spec).is_none()
     }
 }
 
@@ -577,12 +687,33 @@ impl Home {
             .is_some_and(|p| p.skip_home)
     }
 
-    pub fn can_start_cloud(&self, name: &str, permit: &str, spec: &RunSpec) -> bool {
+    /// Return the exact reason a cloud permit cannot start `spec`, or `None` if ready.
+    pub fn explain_cloud_refusal(
+        &self,
+        name: &str,
+        permit: &str,
+        spec: &RunSpec,
+    ) -> Option<CloudRefusal> {
         let s = self.lock();
-        name == spec.session
-            && identifier(permit)
-                .and_then(|id| s.cloud.permits.get(&id))
-                .is_some_and(|p| p.valid(self, &s, spec))
+        if name != spec.session {
+            return Some(CloudRefusal {
+                reason: "invalid_permit",
+                detail: "cloud permit belongs to a different session".to_owned(),
+                hint: Some("Retry the cloud render from the matching session."),
+            });
+        }
+        let Some(p) = identifier(permit).and_then(|id| s.cloud.permits.get(&id)) else {
+            return Some(CloudRefusal {
+                reason: "invalid_permit",
+                detail: "cloud permit is missing, expired, or already consumed".to_owned(),
+                hint: Some("Retry the cloud render to obtain a fresh permit."),
+            });
+        };
+        p.refusal(self, &s, spec)
+    }
+
+    pub fn can_start_cloud(&self, name: &str, permit: &str, spec: &RunSpec) -> bool {
+        self.explain_cloud_refusal(name, permit, spec).is_none()
     }
 
     pub fn start_cloud_bytes(

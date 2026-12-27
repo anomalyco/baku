@@ -4659,6 +4659,15 @@ fn handle_frame_inner(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
     };
     #[cfg(not(feature = "farm"))]
     let farm_outcome: Option<()> = None;
+    #[cfg(feature = "farm")]
+    if wants_farm && farm_outcome.is_none() {
+        let reason = farm_report
+            .ineligibility
+            .as_ref()
+            .and_then(|d| d["reason"].as_str())
+            .unwrap_or("worker_unavailable");
+        return Err(farm::cloud_only_error(reason, None, None));
+    }
     let (image, render_ms, bytes, encoded) = if let Some(farm_res) = farm_outcome {
         #[cfg(feature = "farm")]
         {
@@ -5324,6 +5333,8 @@ fn handle_contact_sheet_scene(
     let mut warnings: Vec<String> = Vec::new();
     #[cfg(feature = "farm")]
     let mut farm_report = farm::Report::default();
+    #[cfg(feature = "farm")]
+    let sheet_skip_home = crate::render_plan::skip_home();
     let fallback_start = denoise::fallbacks();
     #[cfg(feature = "farm")]
     let farm_render = if ctx.config.farm
@@ -5380,6 +5391,23 @@ fn handle_contact_sheet_scene(
         }
         if render_frames.is_empty() {
             return Ok(());
+        }
+        #[cfg(feature = "farm")]
+        if sheet_skip_home {
+            let reason = if !ctx.config.farm {
+                "farm_disabled"
+            } else {
+                farm_report
+                    .ineligibility
+                    .as_ref()
+                    .and_then(|d| d["reason"].as_str())
+                    .unwrap_or("unsupported_sheet")
+            };
+            return Err(farm::cloud_only_error(
+                reason,
+                Some("contact sheet could not be dispatched to a cloud worker"),
+                None,
+            ));
         }
         let tiles = |eng: &mut NativeEngine, frames: &[i32]| {
             render_tiles(
@@ -8391,7 +8419,12 @@ fn render_sequence_inner(
     // Apply temporary overrides to the scene before sealing for the farm; for
     // purely local runs, freeze first so repeated calls hit DigestCache.
     #[cfg(feature = "farm")]
-    let wants_farm = ctx.config.farm || worker.is_some();
+    let remote_worker = worker.is_some_and(|w| !ba_protocol::farm::is_home(w));
+    #[cfg(feature = "farm")]
+    let seq_skip_home =
+        !worker.is_some_and(ba_protocol::farm::is_home) && crate::render_plan::skip_home();
+    #[cfg(feature = "farm")]
+    let wants_farm = ctx.config.farm || worker.is_some() || seq_skip_home;
     #[cfg(not(feature = "farm"))]
     let wants_farm = false;
     let mut pre_camera_guard: Option<CameraOverride> = None;
@@ -8572,6 +8605,24 @@ fn render_sequence_inner(
                 total_frames += run.len() as i32;
                 return Ok(farm.provenance);
             }
+        }
+        #[cfg(feature = "farm")]
+        if seq_skip_home {
+            let reason = farm_report
+                .ineligibility
+                .as_ref()
+                .and_then(|d| d["reason"].as_str())
+                .unwrap_or("no_compatible_worker");
+            return Err(farm::cloud_only_error(reason, None, None).into());
+        }
+        #[cfg(feature = "farm")]
+        if remote_worker {
+            return Err(CommandError::new(
+                ErrorCode::InvalidState,
+                "Cannot render on requested worker: remote worker did not supply the requested frames",
+            )
+            .with_hint("Check ba status and retry the render.")
+            .into());
         }
         let mut resumed_count = 0i32;
         let mut remaining_owned: Option<Vec<i32>> = None;
@@ -9128,6 +9179,16 @@ fn dispatch_render(
     use crate::render_executor::{self, Operation};
     views::validate(p)?;
     let _render = super::gpu::render_clock(Instant::now());
+    #[cfg(feature = "farm")]
+    if !ctx.config.farm
+        && crate::render_plan::skip_home()
+        && !p
+            .get("worker")
+            .and_then(Value::as_str)
+            .is_some_and(ba_protocol::farm::is_home)
+    {
+        return Err(farm::cloud_only_error("farm_disabled", None, None));
+    }
     #[cfg(feature = "farm")]
     let _demand = if ctx.config.farm && !is_remote_only_render(op, p) {
         ba_supervisor::farm::foreground().ok()
