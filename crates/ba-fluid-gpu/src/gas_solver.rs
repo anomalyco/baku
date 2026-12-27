@@ -121,8 +121,7 @@ const GAS_ACTIVE_THRESHOLD: f32 = 1.0e-4;
 const GAS_HOT_TEMP_K: f32 = 315.0;
 /// Hard temperature ceiling shared with `gas_advect.wgsl` (`MAX_TEMP_K`).
 const MAX_TEMP_K: f32 = 8_000.0;
-/// Upper bound on emitters packed into one step (guards the emitter buffer).
-const MAX_GAS_EMITTERS: usize = 2_048;
+
 /// Upper bound on collider primitives packed into one upload.
 const MAX_GAS_COLLIDERS: usize = 4_096;
 
@@ -1513,16 +1512,35 @@ impl GpuGasSolver {
     fn write_emitters(&mut self, packed: &[GpuGasEmitter]) -> FluidResult<()> {
         let needed = packed.len().max(1);
         if needed > self.emitter_capacity as usize {
-            let capacity = needed.next_power_of_two();
+            let limits = self.ctx.device.limits();
+            let max_bytes = limits
+                .max_buffer_size
+                .min(limits.max_storage_buffer_binding_size);
+            let stride = size_of::<GpuGasEmitter>() as u64;
+            let min_bytes = (needed as u64).checked_mul(stride).ok_or_else(|| {
+                FluidError::InvalidConfig("gas emitter buffer size overflow".into())
+            })?;
+            if min_bytes > max_bytes {
+                return Err(FluidError::MemoryBudgetExceeded {
+                    requested_bytes: min_bytes,
+                    budget_bytes: max_bytes,
+                    context: "gas emitter storage buffer exceeds GPU adapter limit".into(),
+                });
+            }
+            let max_count = (max_bytes / stride).min(u64::from(u32::MAX)) as usize;
+            let capacity = needed.checked_next_power_of_two().unwrap_or(needed).min(max_count);
+            let capacity_u32 = u32::try_from(capacity).map_err(|_| {
+                FluidError::InvalidConfig("gas emitter count exceeds u32::MAX".into())
+            })?;
             self.emitters = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("ba-fluid-gpu gas emitters"),
-                size: u64::try_from(capacity * size_of::<GpuGasEmitter>()).unwrap_or(u64::MAX),
+                size: (capacity as u64) * stride,
                 usage: wgpu::BufferUsages::STORAGE
                     | wgpu::BufferUsages::COPY_SRC
                     | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
-            self.emitter_capacity = capacity as u32;
+            self.emitter_capacity = capacity_u32;
             // The cached bind groups still name the previous buffer.
             self.binds = None;
         }
@@ -2040,9 +2058,9 @@ fn pack_emitters(
         let per_emitter = seed_base ^ (index as u32).wrapping_mul(0x9e37_79b9);
         packed.push(emitter.to_gpu(frame, per_emitter));
     }
-    if packed.len() > MAX_GAS_EMITTERS {
+    if u32::try_from(packed.len()).is_err() {
         return Err(FluidError::InvalidConfig(format!(
-            "{} active gas emitters exceed the {MAX_GAS_EMITTERS}-emitter capacity",
+            "{} active gas emitters exceed u32::MAX",
             packed.len()
         )));
     }

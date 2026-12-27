@@ -56,7 +56,10 @@ struct GpuSimParams {
 //   bits 19..20 spawn kind: 0 spray, 1 foam, 2 bubble, 3 spray stripped by the air
 //   bit 21     spawn edge flag (obstacle/closed-domain-wall edge birth)
 //   bit 22     live but isolated primary (V6)
+//   bits 23..31 quantized 9-bit particle temperature for snow-liquid thermal coupling
+//              (0 = uninitialized/source temp; 1..=511 = -60..+120 C; MUST be preserved!)
 const FLAG_ISOLATED: u32 = 1u << 22u;
+const FLAG_TEMP_BITS: u32 = 0x1ffu << 23u;
 const FLAG_ALIVE: u32 = 1u;
 const FLAG_STUCK: u32 = 2u;
 const FLAG_SPAWN: u32 = 4u;
@@ -665,7 +668,7 @@ fn g2p_advect(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgr
   let phase_prev = (flags >> FLAG_PHASE_SHIFT) & FLAG_PHASE_MASK;
   var phase = select(phase_prev, hash_u32(pid + params.bounds_flags.z * 2891336453u) & 65535u, p.c1_age.w == 0.0);
   // Mask the legacy accumulator explicitly along with spawn/metadata bits.
-  flags &= FLAG_ALIVE | FLAG_STUCK;
+  flags &= FLAG_ALIVE | FLAG_STUCK | FLAG_TEMP_BITS;
   if (isolated) { flags |= FLAG_ISOLATED; }
 
   let speed = length(v_new);

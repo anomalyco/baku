@@ -1,5 +1,7 @@
 //! Static studio renders. Preflight every option before starting a job;
 //! publication requires a complete frame from the requested revision.
+
+const ALL_BLACK_WARNING: &str = "all_black: rendered frame is completely black (max_luma == 0); check scene lights, world/sky illumination, camera aim/clipping, and occlusion.";
 use super::{fallback, warm::CameraMeta};
 use anyhow::{Context, Result, ensure};
 use ba_core::cycles_live::{LiveConfig, LiveFrame, StudioRenderer};
@@ -147,6 +149,7 @@ impl Renderer {
         self.studio.load_at(blend, Some(first), config)?;
         let mut frames = Vec::new();
         let mut blank_frames = Vec::new();
+        let mut all_black_count = 0usize;
         let mut timings = Vec::new();
         let mut mark = start;
         for frame in (first..=last).step_by(step) {
@@ -204,6 +207,10 @@ impl Renderer {
                     };
                     ba_core::cam_sidecar::write_cam_sidecar(&path, &sidecar);
                 }
+                let mut warnings = self.studio.warnings().to_vec();
+                if stats.width > 0 && stats.height > 0 && stats.max_luma == 0.0 {
+                    warnings.push(ALL_BLACK_WARNING.to_owned());
+                }
                 let mut result = json!({
                     "path": path,
                     "frame": frame,
@@ -221,7 +228,7 @@ impl Renderer {
                     "camera": cam_name,
                     "camera_source": cam_source,
                     "stats": serde_json::to_value(&stats)?,
-                    "warnings": self.studio.warnings(),
+                    "warnings": warnings,
                 });
                 if auto_cam {
                     result["auto_camera"] = json!(cam_name);
@@ -239,6 +246,9 @@ impl Renderer {
             }
             if stats.is_blank {
                 blank_frames.push(frame);
+            }
+            if stats.width > 0 && stats.height > 0 && stats.max_luma == 0.0 {
+                all_black_count += 1;
             }
             timings.push((frame, interval_ms));
             frames.push(json!({
@@ -264,7 +274,12 @@ impl Renderer {
         }
         let (first_frame_ms, steady_frame_ms, warmup_ms) = frame_timing(&chunk_intervals);
         let first_render_in_session = !std::mem::replace(&mut self.rendered, true);
-        let warnings = self.studio.warnings();
+        let mut warnings = self.studio.warnings().to_vec();
+        if !blank_frames.is_empty() && all_black_count > 0 {
+            warnings.push(format!(
+                "all_black: {all_black_count} rendered frame(s) are completely black (max_luma == 0); check scene lights, world/sky illumination, camera aim/clipping, and occlusion."
+            ));
+        }
         let mut result = json!({
             "out_dir": dir,
             "frames_rendered": frames.len(),
@@ -742,6 +757,33 @@ fn main() {
         );
 
         // 3. Blank sequence in compact mode surfaces blank_frames.
+        // 2b. Single all-black render.frame emits an actionable all_black warning.
+        let black_still = tmp.path().join("black_still.png");
+        let black = renderer
+            .run(
+                &worker,
+                &blend,
+                "render.frame",
+                &json!({
+                    "path": &black_still,
+                    "frame": 1,
+                    "width": 7,
+                    "height": 7,
+                    "samples": 1
+                }),
+                None,
+            )
+            .unwrap();
+        assert_matches_schemas("render.frame", &black);
+        assert_eq!(black["stats"]["max_luma"], 0.0);
+        let black_warns = black["warnings"].as_array().expect("warnings array");
+        assert!(
+            black_warns
+                .iter()
+                .any(|w| w.as_str().is_some_and(|s| s.starts_with("all_black:"))),
+            "expected all_black warning, got: {black_warns:?}"
+        );
+
         let blank_dir = tmp.path().join("seq_blank");
         let blank = renderer
             .run(
@@ -762,6 +804,12 @@ fn main() {
         assert_matches_schemas("render.sequence", &blank);
         assert_eq!(blank["resolution"], json!([7, 7, 100]));
         assert_eq!(blank["blank_frames"], json!([4, 5]));
+        assert!(
+            blank["warnings"]
+                .as_array()
+                .is_some_and(|ws| ws.iter().any(|w| w.as_str().is_some_and(|s| s.starts_with("all_black:")))),
+            "expected all_black warning on blank sequence: {blank}"
+        );
 
         drop(renderer);
     }

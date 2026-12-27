@@ -278,9 +278,16 @@ fn claim(
         });
     match known {
         Some(known) if known != kind as u32 => {
-            return Err(invalid(&format!("channel '{name}' has another kind")));
+            return Err(invalid(&format!(
+                "channel '{name}' on actor '{entity}' expects kind {}, got {}",
+                kind_name(known),
+                kind_name(kind as u32),
+            )));
         }
         Some(_) => {}
+        None if !actor.channels.is_empty() => {
+            return Err(unknown_channel_error(entity, &binding.eval_id, name, &actor));
+        }
         None => binding.channels.push((name.to_owned(), kind as u32)),
     }
     write_binding(ctx.engine, object, &binding).map_err(shim_err)?;
@@ -312,6 +319,30 @@ fn clear_keys(engine: &mut NativeEngine, object: Handle, name: &str, width: usiz
 
 fn kind_of(code: u32) -> Result<ChannelKind> {
     ChannelKind::from_code(code).ok_or_else(|| invalid("unknown channel kind"))
+}
+
+fn kind_name(code: u32) -> &'static str {
+    match ChannelKind::from_code(code) {
+        Some(ChannelKind::Float) => "float",
+        Some(ChannelKind::Vec3) => "vec3",
+        Some(ChannelKind::Quat) => "quat",
+        Some(ChannelKind::Int) => "int",
+        Some(ChannelKind::Clip) => "clip",
+        None => "unknown",
+    }
+}
+
+fn unknown_channel_error(
+    entity: &str,
+    eval_id: &str,
+    name: &str,
+    actor: &NativeActorInfo,
+) -> (BaStatus, String) {
+    let valid: Vec<&str> = actor.channels.iter().map(|c| c.name.as_str()).collect();
+    invalid(&format!(
+        "unknown channel '{name}' for actor '{entity}' (evaluator '{eval_id}'); valid channels: {}",
+        valid.join(", ")
+    ))
 }
 
 /// Hold a channel at one value and drop its keys.
@@ -530,7 +561,13 @@ pub unsafe extern "C" fn ba_actor_channel_get(
                 .map_err(shim_err)?
                 .into_iter()
                 .find(|c| c.name_hash == hash)
-                .ok_or_else(|| invalid(&format!("actor '{entity}' has no channel '{name}'")))
+                .ok_or_else(|| {
+                    if actor.channels.is_empty() {
+                        invalid(&format!("actor '{entity}' has no channel '{name}'"))
+                    } else {
+                        unknown_channel_error(&entity, &binding.eval_id, &name, &actor)
+                    }
+                })
         })?;
         unsafe {
             out.write(BaChannelValue {

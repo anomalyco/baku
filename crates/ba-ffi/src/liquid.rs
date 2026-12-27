@@ -2329,18 +2329,10 @@ pub unsafe extern "C" fn ba_scene_liquid(
                 .map_err(|e| invalid(&e.to_string()))?;
         }
 
-        // Strict overlap checks for continuous emitters, while allowing one-shot
-        // Prefill.* volumes to clip cleanly against curved basin colliders
-        // (step_frame strips any prefill particle inside a solid via MeshClearance).
-        let report = sim.validate_scene().map_err(|e| invalid(&e.to_string()))?;
-        for issue in report.issues {
-            let prefill_clip = issue.code == "EMITTER_INSIDE_COLLIDER"
-                && issue.message.contains("'Prefill.");
-            let multi_prefill = issue.code == "TOO_MANY_SIMULTANEOUS_EMITTERS" && has_prefill;
-            if !prefill_clip && !multi_prefill {
-                return Err(invalid(&format!("{}: {}", issue.code, issue.message)));
-            }
-        }
+        // Emitters overlapping colliders (e.g. a wound on a body or a nozzle touching
+        // a pipe) are projected cleanly outside the solid SDF with >= 0.5 * dx bias in
+        // FluidSession::step_frame, and one-shot Prefill.* volumes clip against solids.
+        // Invalid emitter/collider/domain inputs are already rejected above.
 
         config_hasher.update(&[u8::from(has_prefill)]);
         let sim_config_hash = *config_hasher.finalize().as_bytes();

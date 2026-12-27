@@ -721,7 +721,9 @@ fn run_solve(globals: &Globals, args: &[String]) -> Result<serde_json::Value, Cl
     if let Some(sw) = plan.shallow_water {
         session.attach_shallow_water(sw).map_err(fluid_to_cli)?;
     }
-    session.validate_scene_strict().map_err(fluid_to_cli)?;
+    // Overlapping emitters are projected outside solid collider SDFs during step_frame;
+    // surface any preflight overlap findings as warnings instead of aborting the solve.
+    let overlap_warnings = session.validate_scene().map_err(fluid_to_cli)?.issues;
     let mut sequence =
         Sequence::new(&session, options.frame_start, end, options.output).map_err(fluid_to_cli)?;
     let layers: Vec<_> = sequence.layers.keys().copied().collect();
@@ -839,6 +841,7 @@ fn run_solve(globals: &Globals, args: &[String]) -> Result<serde_json::Value, Cl
         "requested_surface_scale":requested_scale,"surface_scale":session.surface_scale(), "optics":sequence.optics,
         "warnings": warning
             .iter()
+            .chain(overlap_warnings.iter())
             .map(|issue| serde_json::json!(issue))
             .chain((session.surface_scale() < requested_scale).then(|| serde_json::json!({
                 "code": "SURFACE_SCALE_FALLBACK",

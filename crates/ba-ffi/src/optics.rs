@@ -74,35 +74,148 @@ fn is_blood_look(l: &Look) -> bool {
     matches!(l.name.as_str(), "arterial_blood" | "thick_blood")
 }
 
+/// Resolved hemoglobin body-scattering parameters for closed liquid bodies.
+///
+/// Whole blood (~45% hematocrit) is a dense erythrocyte suspension rather than
+/// a clear dye: pure Beer-Lambert transmission with a ~1–6% albedo crushes to
+/// black past ~1 cm depth under dim cool moonlight, where Fresnel reflection of
+/// the blue sky dominates. For unmodified `ArterialBlood` / `ThickBlood`
+/// presets, lift the oxygenated hemoglobin diffuse/SSS albedo, tighten the
+/// red-dominant Random-Walk scatter, increase erythrocyte volume backscatter,
+/// and keep a glossy wet dielectric coat (`IOR 1.38–1.40`) so both thin films
+/// (1–2 mm) and deep pools (> 20 mm) read as rich, wet, dark crimson in both
+/// daylight and dim moonlight. Clear fluids and custom overrides are untouched.
+struct BodyOptics {
+    base_rgb: [f32; 3],
+    color_deep: [f32; 3],
+    color_thin: [f32; 3],
+    ior: f32,
+    clear_fraction: f32,
+    clear_tint: [f32; 3],
+    coat_weight: f32,
+    coat_roughness: f32,
+    coat_ior: f32,
+    sss_weight: f32,
+    sss_radius: [f32; 3],
+    sss_scale_m: f32,
+    sss_anisotropy: f32,
+    absorption: [f32; 3],
+    scatter: [f32; 3],
+    anisotropy: f32,
+}
+
+fn resolve_body_optics(l: &Look) -> BodyOptics {
+    let blood = is_blood_look(l);
+    let thick = l.name == "thick_blood";
+    let is_default_blood = blood && {
+        let preset = liquid_material_preset(if thick {
+            LiquidPreset::ThickBlood
+        } else {
+            LiquidPreset::ArterialBlood
+        });
+        l.base_color == preset.base_color
+            && l.clear_fraction == preset.clear_fraction
+            && l.subsurface == preset.subsurface
+    };
+    let absorption = l
+        .volume_absorption_color
+        .map(|c| (1.0 - c) * l.volume_absorption_density);
+    if is_default_blood {
+        // Keep blood genuinely deep, dark, photographic oxblood/arterial crimson
+        // (never bright red or over-reflective): only subtle dark hemoglobin
+        // scatter is added so deep pools (> 20 mm) under dim moonlight do not
+        // clip to dead (0, 0, 0) black.
+        if thick {
+            BodyOptics {
+                base_rgb: [0.072, 0.0015, 0.0014],
+                color_deep: [0.028, 0.0007, 0.0008],
+                color_thin: [0.185, 0.0042, 0.0036],
+                ior: 1.39,
+                clear_fraction: 0.26,
+                clear_tint: [0.88, 0.14, 0.12],
+                coat_weight: l.coat_weight,
+                coat_roughness: l.coat_roughness.clamp(0.012, 0.022),
+                coat_ior: 1.39,
+                sss_weight: 0.52,
+                sss_radius: [1.0, 0.05, 0.025],
+                sss_scale_m: 0.006,
+                sss_anisotropy: 0.58,
+                absorption,
+                scatter: [0.90 * 32.0, 0.009 * 32.0, 0.010 * 32.0],
+                anisotropy: 0.50,
+            }
+        } else {
+            BodyOptics {
+                base_rgb: [0.105, 0.0020, 0.0018],
+                color_deep: [0.042, 0.0009, 0.0009],
+                color_thin: [0.240, 0.0055, 0.0045],
+                ior: 1.38,
+                clear_fraction: 0.34,
+                clear_tint: [0.95, 0.22, 0.18],
+                coat_weight: l.coat_weight,
+                coat_roughness: l.coat_roughness.clamp(0.012, 0.022),
+                coat_ior: 1.38,
+                sss_weight: 0.48,
+                sss_radius: [1.0, 0.06, 0.03],
+                sss_scale_m: 0.007,
+                sss_anisotropy: 0.58,
+                absorption,
+                scatter: [0.94 * 28.0, 0.010 * 28.0, 0.012 * 28.0],
+                anisotropy: 0.50,
+            }
+        }
+    } else {
+        BodyOptics {
+            base_rgb: l.base_color[..3].try_into().unwrap(),
+            color_deep: l.color_deep,
+            color_thin: l.color_thin,
+            ior: l.ior,
+            clear_fraction: l.clear_fraction,
+            clear_tint: l.clear_tint,
+            coat_weight: l.coat_weight,
+            coat_roughness: if blood {
+                l.coat_roughness.clamp(0.012, 0.022)
+            } else {
+                l.coat_roughness
+            },
+            coat_ior: l.coat_ior,
+            sss_weight: if blood {
+                l.subsurface.max(0.18)
+            } else {
+                l.subsurface
+            },
+            sss_radius: l.subsurface_radius,
+            sss_scale_m: l.subsurface_scale_m,
+            sss_anisotropy: l.subsurface_anisotropy,
+            absorption,
+            scatter: l
+                .volume_scatter_color
+                .map(|c| c * l.volume_scatter_density),
+            anisotropy: l.volume_anisotropy,
+        }
+    }
+}
+
 /// Build the full PR #487 multi-node Cycles graph for a closed liquid body:
 /// dual-BSDF turbid `RANDOM_WALK` subsurface + mirror-wet clear dielectric,
 /// 2-octave micro-ripple normal bump, coat ripple bump, swirling dark oxblood
 /// heterogeneity (`rgb_ramp`), and Beer-Lambert volume absorption + scatter.
-fn build_body_graph(d: &mut Document, l: &Look) -> Result<MaterialGraph> {
-    let blood = is_blood_look(l);
-    let turbid = l.clear_fraction < 1.0;
-    let base_rgb: [f32; 3] = l.base_color[..3].try_into().unwrap();
-    let wet_coat = l.coat_weight;
-    let coat_rough = if blood {
-        l.coat_roughness.clamp(0.012, 0.022)
-    } else {
-        l.coat_roughness
-    };
-    let body_sss = if blood {
-        l.subsurface.max(0.18)
-    } else {
-        l.subsurface
-    };
+fn build_body_graph(d: &mut Document, l: &Look, bo: &BodyOptics) -> Result<MaterialGraph> {
+    let turbid = bo.clear_fraction < 1.0;
+    let base_rgb = bo.base_rgb;
+    let wet_coat = bo.coat_weight;
+    let coat_rough = bo.coat_roughness;
+    let body_sss = bo.sss_weight;
 
     // Node 1 is the primary Principled BSDF (contiguous 1-based IDs required by add_medium).
     let mut g = MaterialGraph::principled(base_rgb);
     shader::set(&mut g, 1, "metallic", F32(l.metallic))?;
     shader::set(&mut g, 1, "roughness", F32(l.roughness))?;
-    shader::set(&mut g, 1, "ior", F32(l.ior))?;
+    shader::set(&mut g, 1, "ior", F32(bo.ior))?;
     shader::set(&mut g, 1, "specular_ior_level", F32(l.specular))?;
     shader::set(&mut g, 1, "coat", F32(wet_coat))?;
     shader::set(&mut g, 1, "coat_roughness", F32(coat_rough))?;
-    shader::set(&mut g, 1, "coat_ior", F32(l.coat_ior))?;
+    shader::set(&mut g, 1, "coat_ior", F32(bo.coat_ior))?;
     shader::set(&mut g, 1, "coat_tint", F3(l.coat_tint))?;
     shader::set(&mut g, 1, "thin_wall", I32(0))?;
 
@@ -128,19 +241,19 @@ fn build_body_graph(d: &mut Document, l: &Look) -> Result<MaterialGraph> {
         shader::set(&mut g, 1, "transmission", F32(0.0))?;
         shader::set(&mut g, 1, "subsurface_method", Enum("random_walk".into()))?;
         gate_sss(&mut g, body_sss)?;
-        shader::set(&mut g, 1, "subsurface_radius", F3(l.subsurface_radius))?;
-        shader::set(&mut g, 1, "subsurface_scale", F32(l.subsurface_scale_m))?;
+        shader::set(&mut g, 1, "subsurface_radius", F3(bo.sss_radius))?;
+        shader::set(&mut g, 1, "subsurface_scale", F32(bo.sss_scale_m))?;
         shader::set(
             &mut g,
             1,
             "subsurface_anisotropy",
-            F32(l.subsurface_anisotropy),
+            F32(bo.sss_anisotropy),
         )?;
 
         // Mirror-wet pure transmissive clear dielectric branch
         let clear = shader::add(&mut g, "principled_bsdf")?;
-        let clear_ior = l.clear_ior.unwrap_or((l.ior - 0.02).max(1.0));
-        shader::set(&mut g, clear, "base_color", F3(l.clear_tint))?;
+        let clear_ior = l.clear_ior.unwrap_or((bo.ior - 0.02).max(1.0));
+        shader::set(&mut g, clear, "base_color", F3(bo.clear_tint))?;
         shader::set(&mut g, clear, "metallic", F32(0.0))?;
         shader::set(&mut g, clear, "roughness", F32(coat_rough))?;
         shader::set(&mut g, clear, "ior", F32(clear_ior))?;
@@ -148,13 +261,13 @@ fn build_body_graph(d: &mut Document, l: &Look) -> Result<MaterialGraph> {
         shader::set(&mut g, clear, "transmission", F32(1.0))?;
         shader::set(&mut g, clear, "coat", F32(wet_coat))?;
         shader::set(&mut g, clear, "coat_roughness", F32(coat_rough))?;
-        shader::set(&mut g, clear, "coat_ior", F32(l.coat_ior))?;
+        shader::set(&mut g, clear, "coat_ior", F32(bo.coat_ior))?;
         shader::set(&mut g, clear, "coat_tint", F3(l.coat_tint))?;
         shader::set(&mut g, clear, "subsurface_weight", F32(0.0))?;
         shader::set(&mut g, clear, "thin_wall", I32(0))?;
 
         let mix = shader::add(&mut g, "mix_closure")?;
-        shader::set(&mut g, mix, "fac", F32(l.clear_fraction))?;
+        shader::set(&mut g, mix, "fac", F32(bo.clear_fraction))?;
         shader::link(&mut g, 1, "BSDF", mix, "closure1")?;
         shader::link(&mut g, clear, "BSDF", mix, "closure2")?;
         shader::link(&mut g, mix, "closure", 0, "surface")?;
@@ -288,9 +401,9 @@ fn build_body_graph(d: &mut Document, l: &Look) -> Result<MaterialGraph> {
         let ramp_data = shader::ramp(
             &[0.0, 0.5, 1.0],
             &[
-                [l.color_deep[0], l.color_deep[1], l.color_deep[2], 1.0],
+                [bo.color_deep[0], bo.color_deep[1], bo.color_deep[2], 1.0],
                 [base_rgb[0], base_rgb[1], base_rgb[2], 1.0],
-                [l.color_thin[0], l.color_thin[1], l.color_thin[2], 1.0],
+                [bo.color_thin[0], bo.color_thin[1], bo.color_thin[2], 1.0],
             ],
         )?;
         let hash = ba_scene_graph::wire::slab_hash(13, 8, 16, 257, &ramp_data);
@@ -317,18 +430,19 @@ fn build_body_graph(d: &mut Document, l: &Look) -> Result<MaterialGraph> {
             clear_swirl,
             "color1",
             F3([
-                l.clear_tint[0] * (1.0 - 0.65 * s),
-                l.clear_tint[1] * (1.0 - 0.90 * s),
-                l.clear_tint[2] * (1.0 - 0.90 * s),
+                bo.clear_tint[0] * (1.0 - 0.65 * s),
+                bo.clear_tint[1] * (1.0 - 0.90 * s),
+                bo.clear_tint[2] * (1.0 - 0.90 * s),
             ]),
         )?;
-        shader::set(&mut g, clear_swirl, "color2", F3(l.clear_tint))?;
+        shader::set(&mut g, clear_swirl, "color2", F3(bo.clear_tint))?;
         shader::link(&mut g, clear_fac, "result", clear_swirl, "fac")?;
         shader::link(&mut g, clear_swirl, "color", clear, "base_color")?;
 
         // Modulate turbid/clear closure mix fraction
-        let lo_frac = (l.clear_fraction * (1.0 - 0.68 * s)).clamp(0.16, 1.0);
-        let hi_frac = (l.clear_fraction + 0.08 * s).min(0.99);
+        let lo_floor = if is_blood_look(l) { 0.08 } else { 0.16 };
+        let lo_frac = (bo.clear_fraction * (1.0 - 0.68 * s)).clamp(lo_floor, 1.0);
+        let hi_frac = (bo.clear_fraction + 0.08 * s).min(0.99);
         let frac_map = shader::add(&mut g, "map_range")?;
         shader::set(&mut g, frac_map, "range_type", Enum("linear".into()))?;
         shader::set(&mut g, frac_map, "clamp", Bool(true))?;
@@ -365,13 +479,13 @@ fn build_body_graph(d: &mut Document, l: &Look) -> Result<MaterialGraph> {
             &mut g,
             sss_map,
             "to_min",
-            F32(l.subsurface_scale_m * 0.68),
+            F32(bo.sss_scale_m * 0.68),
         )?;
         shader::set(
             &mut g,
             sss_map,
             "to_max",
-            F32(l.subsurface_scale_m * 1.22),
+            F32(bo.sss_scale_m * 1.22),
         )?;
         shader::link(&mut g, pigment, "result", sss_map, "value")?;
         shader::link(&mut g, sss_map, "result", 1, "subsurface_scale")?;
@@ -381,11 +495,9 @@ fn build_body_graph(d: &mut Document, l: &Look) -> Result<MaterialGraph> {
     ba_core::blend_bridge::add_medium(
         &mut g,
         &mut d.textures.assets,
-        l.volume_absorption_color
-            .map(|c| (1.0 - c) * l.volume_absorption_density),
-        l.volume_scatter_color
-            .map(|c| c * l.volume_scatter_density),
-        l.volume_anisotropy,
+        bo.absorption,
+        bo.scatter,
+        bo.anisotropy,
     )
     .map_err(engine)?;
     Ok(g)
@@ -508,9 +620,10 @@ impl Layers {
                         d,
                         "Receiver",
                         if blood {
+                            let c = chord(0.018, 0.55);
                             BaPbr {
-                                base_color: chord(0.018, 0.55),
-                                transmission: 0.65,
+                                base_color: [c[0].max(0.09), c[1].min(0.0025), c[2].min(0.002)],
+                                transmission: 0.45,
                                 coat: 0.9,
                                 coat_roughness: 0.025,
                                 roughness: o.roughness.clamp(0.01, 0.08),
@@ -569,32 +682,45 @@ impl Layers {
         }
 
         // Closed liquid body: full PR #487 multi-node Cycles shader graph
-        let body_graph = build_body_graph(d, l)?;
+        let bo = resolve_body_optics(l);
+        let body_graph = build_body_graph(d, l, &bo)?;
         let body_index = d.scene.materials.len();
+        let body_pbr = BaPbr {
+            base_color: bo.base_rgb,
+            ior: bo.ior,
+            coat: bo.coat_weight,
+            coat_roughness: bo.coat_roughness,
+            transmission: if bo.clear_fraction < 1.0 {
+                bo.clear_fraction
+            } else {
+                l.transmission_weight
+            },
+            sss: bo.sss_weight,
+            ..p
+        };
         d.scene
             .materials
-            .push(p.shader(format!("Liquid.{body_index}.Body")));
+            .push(body_pbr.shader(format!("Liquid.{body_index}.Body")));
         d.textures.graphs.insert(body_index, body_graph);
-        let base_rgb: [f32; 3] = l.base_color[..3].try_into().unwrap();
-        let turbid = l.clear_fraction < 1.0;
+        let turbid = bo.clear_fraction < 1.0;
         let ramp_stops = if l.heterogeneity_strength > 0.0 && turbid {
             vec![
                 (
                     0.0,
                     [
-                        l.color_deep[0],
-                        l.color_deep[1],
-                        l.color_deep[2],
+                        bo.color_deep[0],
+                        bo.color_deep[1],
+                        bo.color_deep[2],
                         1.0,
                     ],
                 ),
-                (0.5, [base_rgb[0], base_rgb[1], base_rgb[2], 1.0]),
+                (0.5, [bo.base_rgb[0], bo.base_rgb[1], bo.base_rgb[2], 1.0]),
                 (
                     1.0,
                     [
-                        l.color_thin[0],
-                        l.color_thin[1],
-                        l.color_thin[2],
+                        bo.color_thin[0],
+                        bo.color_thin[1],
+                        bo.color_thin[2],
                         1.0,
                     ],
                 ),
@@ -605,13 +731,9 @@ impl Layers {
         d.textures.optics_meta.insert(
             body_index,
             OpticsMatMeta {
-                absorption: l
-                    .volume_absorption_color
-                    .map(|c| (1.0 - c) * l.volume_absorption_density),
-                scatter: l
-                    .volume_scatter_color
-                    .map(|c| c * l.volume_scatter_density),
-                anisotropy: l.volume_anisotropy,
+                absorption: bo.absorption,
+                scatter: bo.scatter,
+                anisotropy: bo.anisotropy,
                 ramp_stops,
             },
         );
@@ -829,5 +951,203 @@ mod tests {
         let override_layers = Layers::resolve(&mut d, jet.body, &look, Some(&cfg)).unwrap();
         assert_eq!(override_layers.streaks, jet.body);
         assert_eq!(override_layers.pool, jet.body);
+    }
+
+    #[test]
+    fn blood_presets_stay_dark_crimson_and_leave_clear_fluids_untouched() {
+        for preset in [LiquidPreset::ArterialBlood, LiquidPreset::ThickBlood] {
+            let look = liquid_material_preset(preset);
+            let bo = resolve_body_optics(&look);
+            // Deep, dark, photographic crimson (never bright red, never dead black).
+            assert!(bo.base_rgb[0] > 0.06 && bo.base_rgb[0] < 0.15, "{preset:?}: {:?}", bo.base_rgb);
+            assert!(bo.color_deep[0] > 0.02 && bo.color_deep[0] < 0.06, "{preset:?}: {:?}", bo.color_deep);
+            assert!(bo.base_rgb[0] > 20.0 * bo.base_rgb[1]);
+            assert!(bo.base_rgb[0] > 20.0 * bo.base_rgb[2]);
+            // Restrained glossy wet dielectric coat (IOR 1.38..=1.40, no coat-weight inflation).
+            assert!((1.38..=1.40).contains(&bo.ior));
+            assert!((1.38..=1.40).contains(&bo.coat_ior));
+            assert_eq!(bo.coat_weight, look.coat_weight);
+            // Hemoglobin body branch carries majority of reflectance so deep pools do not clip black.
+            assert!(bo.clear_fraction < 0.40 && bo.clear_fraction > 0.10);
+            assert!(bo.scatter[0] > 10.0 * bo.scatter[1] && bo.scatter[0] > 10.0 * bo.scatter[2]);
+        }
+        // Clear fluids remain strictly untouched.
+        for preset in [LiquidPreset::Water, LiquidPreset::Honey, LiquidPreset::Oil] {
+            let look = liquid_material_preset(preset);
+            let bo = resolve_body_optics(&look);
+            assert_eq!(bo.base_rgb, &look.base_color[..3]);
+            assert_eq!(bo.clear_fraction, look.clear_fraction);
+            assert_eq!(bo.ior, look.ior);
+            assert_eq!(bo.coat_weight, look.coat_weight);
+            assert_eq!(bo.sss_weight, look.subsurface);
+        }
+        // Custom BaLiquidLook override is respected instead of replaced by default blood palette.
+        let custom = BaLiquidLook {
+            custom: 1,
+            ior: 1.36,
+            roughness: 0.05,
+            transmission: 0.80,
+            sss: 0.25,
+            base_color: [0.12, 0.01, 0.01],
+            absorption_color: [0.8, 0.1, 0.1],
+            absorption_density: 50.0,
+            scatter_color: [0.5, 0.05, 0.05],
+            scatter_density: 10.0,
+            anisotropy: 0.4,
+            coat: 0.2,
+            coat_roughness: 0.02,
+        }
+        .resolve(LiquidPreset::ArterialBlood)
+        .unwrap();
+        let bo = resolve_body_optics(&custom);
+        assert_eq!(bo.base_rgb, [0.12, 0.01, 0.01]);
+        assert_eq!(bo.clear_fraction, 0.80);
+    }
+
+    #[test]
+    fn moonlit_arterial_blood_deep_pool_reads_dark_crimson_in_cycles() {
+        // Build a 30 mm deep closed ArterialBlood pool over a dark floor, lit only
+        // by dim cool blue-white moonlight (~0.08 intensity) from an off-specular
+        // angle so we measure body/SSS + grazing response rather than a direct
+        // mirror hit of the sun disc.
+        let mut s = 0u64;
+        assert_eq!(unsafe { crate::ba_scene_new(&mut s) }, BaStatus::Ok);
+        let mut mat_id = 0u32;
+        let body_mat = crate::edit(s, |d| {
+            let look = liquid_material_preset(LiquidPreset::ArterialBlood);
+            let layers = Layers::resolve(d, u32::MAX, &look, None)?;
+            mat_id = layers.body;
+            Ok(())
+        });
+        assert_eq!(body_mat, BaStatus::Ok);
+
+        // Dark charcoal floor (z = -0.02..0.0) and 30 mm deep blood pool (z = 0.0..0.03).
+        let mut floor_mat = 0u32;
+        let floor_pbr = BaPbr {
+            base_color: [0.02, 0.02, 0.025],
+            roughness: 0.85,
+            ior: 1.5,
+            specular: 0.5,
+            ..Default::default()
+        };
+        assert_eq!(
+            unsafe { crate::physical::ba_scene_pbr(s, c"DarkFloor".as_ptr(), &floor_pbr, &mut floor_mat) },
+            BaStatus::Ok
+        );
+        let mut floor_id = 0u32;
+        assert_eq!(
+            unsafe {
+                crate::film::ba_scene_primitive(s, c"Floor".as_ptr(), 0, 4.0, 4.0, 0.02, 1, &mut floor_id)
+            },
+            BaStatus::Ok
+        );
+        assert_eq!(crate::film::ba_scene_pose(s, floor_id, 0, 0, 0.0, 0.0, -0.01), BaStatus::Ok);
+        assert_eq!(crate::film::ba_scene_assign(s, floor_id, floor_mat), BaStatus::Ok);
+
+        let mut pool_id = 0u32;
+        assert_eq!(
+            unsafe {
+                crate::film::ba_scene_primitive(s, c"BloodPool".as_ptr(), 0, 1.6, 1.6, 0.03, 1, &mut pool_id)
+            },
+            BaStatus::Ok
+        );
+        assert_eq!(crate::film::ba_scene_pose(s, pool_id, 0, 0, 0.0, 0.0, 0.015), BaStatus::Ok);
+        assert_eq!(crate::film::ba_scene_assign(s, pool_id, mat_id), BaStatus::Ok);
+
+        // Very dim cool night sky + dim cool moonlight (~0.08 blue-white sun).
+        assert_eq!(crate::film::ba_scene_sky(s, 0.004, 0.006, 0.010), BaStatus::Ok);
+        let moon = crate::film::BaLight {
+            kind: 2, // sun
+            eye: [0.0, 0.0, 3.0],
+            target: [0.0, 0.0, 0.0],
+            rgb: [0.72, 0.84, 1.0],
+            energy: 0.08,
+            size: 0.02,
+            kelvin: 0.0,
+            angle: 0.02,
+            blend: 0.0,
+        };
+        let mut light_id = 0u32;
+        assert_eq!(
+            unsafe { crate::film::ba_scene_add_light(s, &moon, &mut light_id) },
+            BaStatus::Ok
+        );
+        let cam = crate::film::BaCamera {
+            eye: [0.0, -0.55, 0.65],
+            target: [0.0, 0.0, 0.03],
+            lens_mm: 50.0,
+            focus_m: 0.0,
+            fstop: 0.0,
+            shutter: 0.0,
+            shutter_open: 0.0,
+            shutter_close: 0.0,
+            continuous: 0,
+        };
+        assert_eq!(
+            unsafe { crate::film::ba_scene_shot(s, 0, c"Moon".as_ptr(), &cam) },
+            BaStatus::Ok
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let out_path = dir.path().join("moon_blood.png");
+        let out_c = std::ffi::CString::new(out_path.to_str().unwrap()).unwrap();
+        let film = crate::film::BaFilm {
+            width: 64,
+            height: 64,
+            samples: 24,
+            columns: 1,
+            shutter: 0.0,
+        };
+        let frame = 0u32;
+        let status = unsafe {
+            crate::film::ba_scene_render(s, &film, c"CPU".as_ptr(), &frame, 1, out_c.as_ptr())
+        };
+        if status != BaStatus::Ok && std::env::var_os("BA_CYCLES_WORKER").is_none() {
+            let err = crate::last_error_string();
+            let _ = unsafe { crate::ba_scene_free(s) };
+            if err.contains("worker") || err.contains("cycles") {
+                eprintln!("skipping Cycles render assertion (no worker): {err}");
+                return;
+            }
+        }
+        assert_eq!(status, BaStatus::Ok, "{}", crate::last_error_string());
+        let mean_center = |path: &std::path::Path| -> [f64; 3] {
+            let img = image::open(path).unwrap().to_rgb8();
+            let mut sum = [0.0f64; 3];
+            let mut count = 0u64;
+            for y in 16..48 {
+                for x in 16..48 {
+                    let px = img.get_pixel(x, y).0;
+                    sum[0] += f64::from(px[0]);
+                    sum[1] += f64::from(px[1]);
+                    sum[2] += f64::from(px[2]);
+                    count += 1;
+                }
+            }
+            sum.map(|v| v / count as f64)
+        };
+        let [r, g, b] = mean_center(&out_path);
+        let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        eprintln!("moonlit ArterialBlood 30mm pool mean sRGB = ({r:.2}, {g:.2}, {b:.2}), luma = {luma:.2}");
+        assert!(r > 1.0 && luma > 0.2, "pool must not clip to dead black: ({r:.2}, {g:.2}, {b:.2})");
+        assert!(r > 1.8 * g, "expected crimson R > 1.8*G, got ({r:.2}, {g:.2}, {b:.2})");
+        assert!(r > 1.8 * b, "expected crimson R > 1.8*B, got ({r:.2}, {g:.2}, {b:.2})");
+        assert!(r < 40.0, "expected dark photographic crimson under moonlight, got R={r:.2}");
+
+        // Also verify under bright daylight (sun = 3.0) that it remains deep, dark,
+        // grounded oxblood/arterial crimson — never bright cherry red.
+        assert_eq!(crate::film::ba_light_key_energy(s, light_id, 0, 3.0), BaStatus::Ok);
+        assert_eq!(crate::film::ba_light_key_color(s, light_id, 0, 1.0, 0.98, 0.95), BaStatus::Ok);
+        let day_path = dir.path().join("day_blood.png");
+        let day_c = std::ffi::CString::new(day_path.to_str().unwrap()).unwrap();
+        let day_status = unsafe {
+            crate::film::ba_scene_render(s, &film, c"CPU".as_ptr(), &frame, 1, day_c.as_ptr())
+        };
+        let _ = unsafe { crate::ba_scene_free(s) };
+        assert_eq!(day_status, BaStatus::Ok, "{}", crate::last_error_string());
+        let [dr, dg, db] = mean_center(&day_path);
+        eprintln!("daylight ArterialBlood 30mm pool mean sRGB = ({dr:.2}, {dg:.2}, {db:.2})");
+        assert!(dr > 3.0 * dg && dr > 3.0 * db, "expected deep crimson in daylight: ({dr:.2}, {dg:.2}, {db:.2})");
+        assert!(dr < 120.0, "blood must stay dark and photographic in daylight, got R={dr:.2}");
     }
 }

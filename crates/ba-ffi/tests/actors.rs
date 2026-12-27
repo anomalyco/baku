@@ -372,14 +372,40 @@ fn channels_key_every_kind_and_step_or_blend() {
     assert!((clip.v[2] - 0.5).abs() < 1e-5);
     assert_eq!(channel(&mut engine, c"wave", 36.).previous_id, u32::MAX);
 
-    // An undeclared channel is kept and reported too.
-    key(&mut engine, c"extra", 1, &[0., 4.], &[[0.; 4], [4., 8., 12., 0.]], &[], 2);
-    assert_eq!(channel(&mut engine, c"extra", 3.).v[..3], [0.; 3]);
+    // Unknown channels on an actor with declared channels fail loudly and list valid names.
     on(&mut engine, |s| unsafe {
+        let frames = [0.0f32];
+        let vals = [1.0f32, 0.0, 0.0, 0.0];
+        assert_eq!(
+            ba_actor_channel_keys(
+                s,
+                c"Leaner".as_ptr(),
+                c"look_at_x".as_ptr(),
+                0,
+                frames.as_ptr(),
+                vals.as_ptr(),
+                std::ptr::null(),
+                1,
+                1,
+            ),
+            BaStatus::InvalidArgument
+        );
+        let err = last_error_string();
+        assert!(err.contains("look_at_x"), "error should name bad channel: {err}");
+        for valid in ["sway", "turn", "wave", "mode"] {
+            assert!(err.contains(valid), "error should list valid channel '{valid}': {err}");
+        }
         assert_eq!(
             ba_actor_channel_set(s, c"Leaner".as_ptr(), c"extra".as_ptr(), 0, [0f32; 4].as_ptr(), 0),
             BaStatus::InvalidArgument
         );
+        // Wrong kind on a declared channel fails loudly with expected/actual kind.
+        assert_eq!(
+            ba_actor_channel_set(s, c"Leaner".as_ptr(), c"sway".as_ptr(), 1, [0f32; 4].as_ptr(), 0),
+            BaStatus::InvalidArgument
+        );
+        let kind_err = last_error_string();
+        assert!(kind_err.contains("float") && kind_err.contains("vec3"), "got: {kind_err}");
         ok(ba_actor_channel_set(s, c"Leaner".as_ptr(), c"sway".as_ptr(), 0, [0.7f32, 0., 0., 0.].as_ptr(), 0));
         ok(ba_actor_channel_clear(s, c"Leaner".as_ptr(), c"turn".as_ptr()));
     });
