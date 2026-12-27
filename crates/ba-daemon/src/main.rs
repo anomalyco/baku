@@ -57,6 +57,9 @@ fn main() {
         | "--farm-verify"),
     ) = first.as_deref().and_then(std::ffi::OsStr::to_str)
     {
+        if matches!(mode, "--farm-home" | "--farm-admin") {
+            ba_daemon::farm::capture_home_keys();
+        }
         let record_perf = ba_daemon::farm::records_perf(mode);
         if record_perf {
             ba_core::perf_ring::global().configure(

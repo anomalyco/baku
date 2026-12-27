@@ -782,6 +782,13 @@ fn suite(h: &mut Harness, r: &mut Report) -> Result<()> {
             scenarios::ext_reconcile::portable_ext_p2p(h),
         );
     }
+    if selected("G9") {
+        h.check()?;
+        r.record(
+            "G9-lan_peer_cloud_broker",
+            scenarios::swarm_cloud::lan_peer_cloud_broker(h),
+        );
+    }
     if selected("H1") {
         h.check()?;
         r.record("H1-warm_exr_chaos", scenarios::warm_exr::run(h));

@@ -62,6 +62,10 @@ pub(super) enum Admin {
     Revoke {
         id: String,
     },
+    /// Query paired Home's non-secret cloud provider catalog (`BCB1` bytes).
+    CloudProviders,
+    /// Register a one-shot `BCB1`-encoded `CloudSelection` for forwarding to paired Home.
+    CloudForwardPrepare(Vec<u8>),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -82,6 +86,7 @@ pub(super) enum Reply {
     },
     State(String),
     Permit(String),
+    CloudProviders(Vec<u8>),
     Ok,
     Rejected(String),
 }
@@ -211,6 +216,9 @@ fn launch(root: &Path, role: Role) -> Result<Stream> {
     .stdout(Stdio::piped())
     .stderr(diagnostic.try_clone()?);
     scrub(&mut cmd);
+    if role == Role::Home {
+        super::cloud_broker::apply_home_keys(&mut cmd);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -533,6 +541,43 @@ pub(super) fn run(args: &[String]) -> Result<()> {
                 "pairing failed"
             );
             provision(Role::Worker);
+        }
+        [action] if action == "cloud-providers" => {
+            ensure!(
+                output_pipe(),
+                "cloud-providers needs a private stdout pipe"
+            );
+            ensure!(
+                has_role(&trust_dir()?, Role::Worker)?,
+                "this machine is not a paired LAN worker; run `ba worker join` first"
+            );
+            let s = launch(&root, Role::Worker)?;
+            let Reply::CloudProviders(bytes) = call(s, Admin::CloudProviders)? else {
+                bail!("invalid cloud-providers reply")
+            };
+            let mut out = std::io::stdout().lock();
+            out.write_all(&bytes)?;
+            out.flush()?;
+        }
+        [action] if action == "cloud-forward-prepare" => {
+            ensure!(
+                output_pipe(),
+                "cloud-forward-prepare needs a private stdout pipe"
+            );
+            ensure!(
+                has_role(&trust_dir()?, Role::Worker)?,
+                "this machine is not a paired LAN worker; run `ba worker join` first"
+            );
+            let mut raw = Vec::new();
+            std::io::stdin().lock().read_to_end(&mut raw)?;
+            let _ = ba_farm::cloud_broker::CloudSelection::decode_le(&raw)
+                .map_err(anyhow::Error::msg)?;
+            let s = launch(&root, Role::Worker)?;
+            let Reply::Permit(operation) = call(s, Admin::CloudForwardPrepare(raw))? else {
+                bail!("invalid cloud-forward-prepare reply")
+            };
+            ensure!(cloud_id(&operation), "invalid cloud-forward permit");
+            println!("{operation}");
         }
         [action] if action == "resume" => {
             let s = launch(&root, Role::Worker)?;

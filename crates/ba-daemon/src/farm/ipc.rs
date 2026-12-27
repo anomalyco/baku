@@ -303,6 +303,246 @@ impl Listener {
             }
         });
     }
+
+    /// Accept local `render.sequence` streams on a paired LAN worker that carry
+    /// a one-shot cloud-forward permit, forwarding them over `baku/cloud-broker/1`
+    /// to the paired Home broker.
+    pub fn worker_sessions(
+        self,
+        root: PathBuf,
+        stage_dir: PathBuf,
+        network: ba_farm::endpoint::Network,
+        endpoint: ba_farm::iroh::Endpoint,
+        home_addr: Arc<std::sync::Mutex<Option<ba_farm::iroh::EndpointAddr>>>,
+        pending: super::cloud_broker::PendingForwards,
+    ) {
+        let rt = Handle::current();
+        let slots = Arc::new(Semaphore::new(16));
+        thread::spawn(move || {
+            loop {
+                let Ok(s) = self.accept() else { continue };
+                let Ok(slot) = slots.clone().try_acquire_owned() else {
+                    continue;
+                };
+                let (root, stage_dir, endpoint, home_addr, pending, rt) = (
+                    root.clone(),
+                    stage_dir.clone(),
+                    endpoint.clone(),
+                    home_addr.clone(),
+                    pending.clone(),
+                    rt.clone(),
+                );
+                thread::spawn(move || {
+                    let _slot = slot;
+                    let _ = worker_forward_session(
+                        s, &root, &stage_dir, network, &endpoint, &home_addr, &pending, &rt,
+                    );
+                });
+            }
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn worker_forward_session(
+    mut s: Stream,
+    root: &Path,
+    stage_dir: &Path,
+    network: ba_farm::endpoint::Network,
+    endpoint: &ba_farm::iroh::Endpoint,
+    home_addr: &std::sync::Mutex<Option<ba_farm::iroh::EndpointAddr>>,
+    pending: &super::cloud_broker::PendingForwards,
+    rt: &Handle,
+) -> Result<()> {
+    use ba_farm::cloud_broker::{
+        BrokerError, BrokerErrorKind, ClientEvent, SceneSource, SubmitExtBundle, SubmitRequest,
+        submit_job,
+    };
+    let (spec, permit, size, scene_label) = match read::<Open>(&mut s)? {
+        Open::Workers { .. } => return write(&mut s, &Reply::Workers(Roster::default())),
+        Open::LocalOnly { .. } => return Ok(()),
+        Open::Start {
+            spec,
+            permit,
+            bytes,
+            scene_label,
+            ..
+        } => (*spec, permit, bytes, scene_label),
+    };
+    let Some(permit) = permit else {
+        return write(&mut s, &Reply::Local);
+    };
+    let names = super::names(root)?;
+    ensure!(permit.scope == names.scope(), "foreign broker");
+    ensure!(cloud_sequence(&spec), "invalid cloud operation");
+    let Some(selection) = pending.take(permit.operation.id()) else {
+        return write(
+            &mut s,
+            &Reply::Refused(serde_json::json!({
+                "reason": "invalid_permit",
+                "detail": "cloud-forward permit is missing, expired, or already consumed",
+            })),
+        );
+    };
+    let Some(addr) = home_addr.lock().unwrap().clone() else {
+        return write(
+            &mut s,
+            &Reply::Refused(serde_json::json!({
+                "reason": "unauthorized",
+                "detail": "this machine is not paired with a Home broker; run `ba worker join` first",
+            })),
+        );
+    };
+    fs::create_dir_all(stage_dir)?;
+    let mut staged = tempfile::NamedTempFile::new_in(stage_dir)?;
+    write(&mut s, &Reply::Upload)?;
+    {
+        let mut limited = (&mut s).take(size);
+        let copied = std::io::copy(&mut limited, staged.as_file_mut())?;
+        ensure!(copied == size, "truncated forwarded scene upload");
+        staged.as_file_mut().flush()?;
+    }
+
+    // Pack any locally resolvable required native v2 extensions so Home can
+    // distribute them via single-upload + P2P even if Home lacks the peer's
+    // local extension directory.
+    let mut ext_bundles = Vec::new();
+    if !spec.extensions.required.is_empty() && !spec.extensions.bake_actors {
+        let target = std::env::var("BAKU_CLOUD_TARGET")
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "linux-x86_64".to_owned());
+        let caps = ba_protocol::farm::ext::ExtCaps {
+            target,
+            has_blood: true,
+            installed: Vec::new(),
+        };
+        let opts = ba_farm::ext::ResolveOptions {
+            extra_sources: spec.extensions.sources.clone(),
+            ..Default::default()
+        };
+        if let Ok(mut resolved) =
+            ba_farm::ext::resolve_for_targets(&spec.extensions.required, &[caps], &opts)
+            && let Some(list) = resolved.pop()
+        {
+            for bundle in list {
+                ext_bundles.push(SubmitExtBundle {
+                    id: bundle.id.clone(),
+                    target: bundle.target.clone(),
+                    bytes: bundle.bytes.clone(),
+                });
+            }
+        }
+    }
+
+    configure_delivery(&s)?;
+    let cancel = ba_farm::CancellationToken::new();
+    let (pub_tx, pub_rx) = mpsc::sync_channel::<bool>(1);
+    let input = Arc::new(s.try_clone()?);
+    let reader = input.clone();
+    let pump_cancel = cancel.clone();
+    let pump = thread::spawn(move || {
+        let mut reader = &*reader;
+        let mut acknowledged = false;
+        while let Ok(Some(message)) =
+            read_frame_with_limit::<_, ClientMessage>(&mut reader, REQUEST_LIMIT)
+        {
+            if let ClientMessage::Published { published } = message {
+                acknowledged = true;
+                let _ = pub_tx.try_send(published);
+                break;
+            }
+        }
+        if !acknowledged {
+            pump_cancel.cancel();
+        }
+    });
+
+    let publication = spec.recipe.product == Product::Sequence;
+    let total = spec.frames.len() as u32;
+    let req = SubmitRequest {
+        selection,
+        scene_label,
+        spec,
+        scene: SceneSource::File(staged.path().to_path_buf()),
+        ext_bundles,
+    };
+    let mut diagnostics = Vec::new();
+    let mut delivered = 0u32;
+    let outcome = rt.block_on(submit_job(network, endpoint, addr, req, cancel.clone(), |ev| {
+        match ev {
+            ClientEvent::Accepted(_) => Ok(()),
+            ClientEvent::Diagnostic(msg) => {
+                diagnostics.push(msg);
+                Ok(())
+            }
+            ClientEvent::VerifiedFrame { meta, data } => {
+                write(
+                    &mut s,
+                    &Reply::Verified {
+                        unit: meta.unit,
+                        bytes: data.len() as u64,
+                        elapsed_ms: meta.elapsed_ms,
+                        done: meta.done,
+                    },
+                )
+                .and_then(|()| s.write_all(&data).map_err(Into::into))
+                .map_err(|e| {
+                    BrokerError::new(
+                        BrokerErrorKind::Cancelled,
+                        format!("local session disconnected while receiving frame: {e}"),
+                    )
+                })?;
+                delivered = meta.done;
+                Ok(())
+            }
+        }
+    }));
+
+    let result = match outcome {
+        Ok(done) => {
+            if delivered != total {
+                write(
+                    &mut s,
+                    &Reply::Refused(serde_json::json!({
+                        "reason": "render_failed",
+                        "detail": format!("Home completed forwarded render with {delivered}/{total} frames"),
+                    })),
+                )
+            } else {
+                diagnostics.extend(done.complete.diagnostics);
+                let detail = (!diagnostics.is_empty()).then(|| {
+                    serde_json::json!({
+                        "diagnostics": diagnostics,
+                    })
+                });
+                if publication {
+                    write(&mut s, &Reply::Rendered(done.complete.mixed_device, None))?;
+                    let _ = pub_rx.recv_timeout(RENDER);
+                }
+                write(&mut s, &Reply::Complete(done.complete.mixed_device, detail))
+            }
+        }
+        Err(err) => {
+            let mut detail = err.message.clone();
+            if !diagnostics.is_empty() {
+                detail.push('\n');
+                detail.push_str(&diagnostics.join("\n"));
+            }
+            write(
+                &mut s,
+                &Reply::Refused(serde_json::json!({
+                    "reason": err.kind.as_str(),
+                    "detail": detail,
+                })),
+            )
+        }
+    };
+    drop(staged);
+    transport::interrupt(&input, Shutdown::Both);
+    let _ = pump.join();
+    result
 }
 
 impl Drop for Listener {
@@ -594,9 +834,19 @@ fn refused(detail: serde_json::Value) -> CommandError {
         }
         return err.with_details(detail);
     }
-    let error = match detail.get("reason").and_then(serde_json::Value::as_str) {
-        Some(reason) if !reason.is_empty() => failed(format!("worker refused: {reason}")),
-        _ => failed("worker refused"),
+    let reason = detail
+        .get("reason")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty());
+    let extra = detail
+        .get("detail")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty());
+    let error = match (reason, extra) {
+        (Some(r), Some(d)) => failed(format!("worker refused ({r}): {d}")),
+        (Some(r), None) => failed(format!("worker refused: {r}")),
+        (None, Some(d)) => failed(format!("worker refused: {d}")),
+        (None, None) => failed("worker refused"),
     };
     error.with_details(detail)
 }
@@ -727,17 +977,32 @@ impl FarmClient for Client {
         let Ok((generation, permit)) = self.admission(&spec) else {
             return Ok(Outcome::Local("session_not_granted"));
         };
-        let Ok(actor) = Actor::current(spec.recipe.device) else {
-            return Ok(Outcome::Local("no_compatible_worker"));
+        let skip_home = permit.as_ref().is_some_and(|p| p.operation.skip_home());
+        let actor = match Actor::current(spec.recipe.device) {
+            Ok(actor) => Some(actor),
+            Err(_) if skip_home => None,
+            Err(_) => return Ok(Outcome::Local("no_compatible_worker")),
         };
-        let Ok(mut socket) = connect(&farm::session_path(&self.root)) else {
-            return Ok(Outcome::Local("broker_offline"));
+        let is_forward = permit.as_ref().is_some_and(|p| p.operation.is_forward());
+        let socket_path = if is_forward {
+            farm::cloud_forward_path(&self.root)
+        } else {
+            farm::session_path(&self.root)
+        };
+        let mut socket = match connect(&socket_path) {
+            Ok(s) => s,
+            Err(err) if is_forward => {
+                return Err(failed(format!(
+                    "paired worker cloud-forward broker is unavailable: {err}"
+                )));
+            }
+            Err(_) => return Ok(Outcome::Local("broker_offline")),
         };
         let total = spec.frames.len() as i32;
         let publication = spec.recipe.product == Product::Sequence;
         let open = Open::Start {
             scene_label: lane.scene_label(),
-            actor: Some(actor),
+            actor,
             spec: Box::new(spec),
             generation,
             permit: permit.map(Box::new),

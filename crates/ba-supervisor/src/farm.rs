@@ -130,6 +130,13 @@ pub fn session_path(root: &Path) -> PathBuf {
     private_socket_path(root, "s")
 }
 
+/// Dedicated local socket owned by a paired worker broker for forwarding
+/// `render.sequence --provider` jobs to its paired Home broker. Kept separate
+/// from [`session_path`] so dual-role home+worker installs never collide.
+pub fn cloud_forward_path(root: &Path) -> PathBuf {
+    private_socket_path(root, "cf")
+}
+
 /// Foreground demand includes Cycles CPU renders that deliberately bypass
 /// GPU slots. A shared lock permits any number of local callers. A crashed
 /// client cannot strand a pressure flag.

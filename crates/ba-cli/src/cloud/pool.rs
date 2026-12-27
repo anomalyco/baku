@@ -113,22 +113,29 @@ fn installed() -> Result<std::path::PathBuf> {
     Ok(std::env::current_exe()?.canonicalize()?)
 }
 
-fn admin(g: &Globals, args: &[&str]) -> Result<String> {
-    let mut cmd = Command::new(installed()?.with_file_name(if cfg!(windows) {
+fn daemon_exe() -> Result<std::path::PathBuf> {
+    Ok(installed()?.with_file_name(if cfg!(windows) {
         "ba-daemon.exe"
     } else {
         "ba-daemon"
-    }));
-    let output = cmd
-        .arg("--farm-admin")
+    }))
+}
+
+fn admin(g: &Globals, args: &[&str]) -> Result<String> {
+    let mut cmd = Command::new(daemon_exe()?);
+    cmd.arg("--farm-admin")
         .args(args)
         .env("BAKU_RUNTIME_DIR", crate::session::runtime_root(g))
         .env_remove("BAKU_TOKEN")
         .env_remove("BAKU_JOIN_TOKEN")
         .stdin(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
-        .context("spawning ba-daemon --farm-admin")?;
+        .stderr(Stdio::piped());
+    // When `invite` launches a Home broker on this machine, forward Home's
+    // captured cloud keys so Home can also broker paired LAN-peer requests.
+    if args.first() == Some(&"invite") {
+        super::apply_captured_keys(&mut cmd);
+    }
+    let output = cmd.output().context("spawning ba-daemon --farm-admin")?;
     if !output.status.success() {
         let verb = args.first().copied().unwrap_or("request");
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -152,6 +159,74 @@ fn admin(g: &Globals, args: &[&str]) -> Result<String> {
         .map_err(|_| anyhow::anyhow!("invalid private broker reply"))?
         .trim()
         .to_owned())
+}
+
+/// Query paired Home's strictly non-secret cloud provider catalog over `BCB1`.
+pub(super) fn remote_catalog(
+    g: &Globals,
+) -> Result<ba_protocol::farm::cloud_broker::ProviderCatalog> {
+    let output = Command::new(daemon_exe()?)
+        .args(["--farm-admin", "cloud-providers"])
+        .env("BAKU_RUNTIME_DIR", crate::session::runtime_root(g))
+        .env_remove("BAKU_TOKEN")
+        .env_remove("BAKU_JOIN_TOKEN")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()?;
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        bail!(
+            "{}",
+            if err.is_empty() {
+                "failed to query paired Home cloud providers".to_owned()
+            } else {
+                err
+            }
+        );
+    }
+    ba_protocol::farm::cloud_broker::ProviderCatalog::decode_le(&output.stdout)
+        .map_err(anyhow::Error::msg)
+}
+
+/// Register a one-shot `BCB1`-encoded `CloudSelection` with the local paired
+/// worker broker and return its 32-hex operation permit ID.
+pub(super) fn prepare_remote_forward(
+    g: &Globals,
+    selection: &ba_protocol::farm::cloud_broker::CloudSelection,
+) -> Result<String> {
+    let encoded = selection.encode_le().map_err(anyhow::Error::msg)?;
+    let mut child = Command::new(daemon_exe()?)
+        .args(["--farm-admin", "cloud-forward-prepare"])
+        .env("BAKU_RUNTIME_DIR", crate::session::runtime_root(g))
+        .env_remove("BAKU_TOKEN")
+        .env_remove("BAKU_JOIN_TOKEN")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(&encoded)?;
+        stdin.flush()?;
+    }
+    let output = child.wait_with_output()?;
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        bail!(
+            "{}",
+            if err.is_empty() {
+                "failed to prepare forwarded cloud render on paired worker broker".to_owned()
+            } else {
+                err
+            }
+        );
+    }
+    let id = String::from_utf8(output.stdout)
+        .map_err(|_| anyhow::anyhow!("invalid cloud-forward permit"))?
+        .trim()
+        .to_owned();
+    ensure!(hex_id(&id), "invalid cloud-forward permit");
+    Ok(id)
 }
 fn hex_id(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|c| c.is_ascii_hexdigit())
@@ -1038,6 +1113,15 @@ impl Drop for Lease<'_> {
 }
 
 pub(super) fn acquire<'a>(g: &'a Globals, s: &'a Selection, render: bool) -> Result<Lease<'a>> {
+    acquire_inner(g, s, render, None)
+}
+
+fn acquire_inner<'a>(
+    g: &'a Globals,
+    s: &'a Selection,
+    render: bool,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<Lease<'a>> {
     let mut lease = Lease {
         globals: g,
         selection: s,
@@ -1209,14 +1293,68 @@ pub(super) fn acquire<'a>(g: &'a Globals, s: &'a Selection, render: bool) -> Res
             store.save()?;
         }
     }
-    await_ready(g, lease.ids.iter().map(String::as_str))?;
+    await_ready_cancellable(g, lease.ids.iter().map(String::as_str), cancel)?;
     lease.committed = true;
     Ok(lease)
 }
 
+/// Internal Home-broker helper (`ba farm __lease`): acquires or reuses pods on
+/// Home's single authoritative ledger, prints `READY <image> <reused> <ids>\n`,
+/// and holds the lease until stdin delivers `1` (commit / honour keep-warm) or
+/// `0`/EOF (abort and retire newly created pods).
+pub(super) fn hold_lease(g: &Globals, s: &Selection) -> Result<()> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    };
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = mpsc::sync_channel::<bool>(1);
+    let cancel_watch = cancel.clone();
+    thread::spawn(move || {
+        let mut byte = [0u8; 1];
+        let committed = match std::io::stdin().read_exact(&mut byte) {
+            Ok(()) => byte[0] == b'1',
+            Err(_) => false,
+        };
+        if !committed {
+            cancel_watch.store(true, Ordering::Release);
+        }
+        let _ = tx.send(committed);
+    });
+    let image = match &s.image {
+        Some(img) => img.clone(),
+        None => registry::open(&s.provider, false)?.0.image,
+    };
+    let mut lease = acquire_inner(g, s, true, Some(&cancel))?;
+    let reused = lease.ids.len().saturating_sub(lease.created.len());
+    {
+        let mut out = std::io::stdout().lock();
+        writeln!(out, "READY {image} {reused} {}", lease.ids.join(","))?;
+        out.flush()?;
+    }
+    let committed = rx.recv().unwrap_or(false);
+    lease.committed = committed;
+    let res = lease.finish();
+    // Prevent `Drop` from running `finish()` a second time.
+    lease.ids.clear();
+    res
+}
+
 fn await_ready<'a>(g: &Globals, ids: impl Iterator<Item = &'a str> + Clone) -> Result<()> {
+    await_ready_cancellable(g, ids, None)
+}
+
+fn await_ready_cancellable<'a>(
+    g: &Globals,
+    ids: impl Iterator<Item = &'a str> + Clone,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<()> {
     let started = Instant::now();
     loop {
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+            bail!("cloud lease cancelled while waiting for worker readiness");
+        }
         let mut ready = true;
         for id in ids.clone() {
             let state = inspect(g, id)?;

@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::OnceLock};
 
 const HELP: &str = "\
-ba farm provider list | show NAME | set-image NAME IMAGE | rm NAME
+ba farm provider list [--remote] | show NAME | set-image NAME IMAGE | rm NAME
 ba farm provider preset NAME PRESET [FILE] [--cloud-region REGION] [--cloud-volume ID[:MOUNT]] [--volume-id ID --volume-mount PATH]
 ba farm provider add NAME (--builtin runpod|shadeform|huggingface | --file FILE --origin HTTPS_ORIGIN)
   --api-key-env BAKU_NAME_API_KEY --image REPO/IMAGE(:TAG|@sha256:DIGEST)
@@ -63,6 +63,17 @@ pub(super) fn capture_keys() {
         }
     }
     let _ = KEYS.set(keys);
+}
+
+/// Pass captured `BAKU_*_API_KEY` variables to a local `Role::Home` broker
+/// launch (`worker host` / `invite`) so Home can broker paired LAN-peer cloud
+/// renders. Never call this for worker, ephemeral, or render-child processes.
+pub(crate) fn apply_captured_keys(cmd: &mut std::process::Command) {
+    if let Some(keys) = KEYS.get() {
+        for (k, v) in keys {
+            cmd.env(k, v);
+        }
+    }
 }
 
 fn key(name: &str) -> Result<&'static str> {
@@ -392,10 +403,14 @@ fn farm(g: &Globals, args: &[String]) -> Result<Option<Value>> {
             output::print_text(HELP);
             Ok(None)
         }
-        [verb, rest @ ..] if verb == "provider" => registry::manage(rest).map(Some),
+        [verb, rest @ ..] if verb == "provider" => registry::manage(g, rest).map(Some),
         [verb, rest @ ..] if verb == "ext" => ext::manage(rest).map(Some),
         [verb, rest @ ..] => {
             let (mut f, _) = Flags::split(rest, false)?;
+            if verb == "__lease" {
+                let selection = Selection::parse(f)?;
+                return pool::hold_lease(g, &selection).map(|()| None);
+            }
             if verb == "up" {
                 let _require_exts = f.take("--require-extensions").is_some();
                 let ext_specs = std::mem::take(&mut f.ext_sources);
@@ -489,11 +504,63 @@ fn render(g: &Globals, args: &[String]) -> Result<i32> {
             "strict calibration with --cloud-only requires at least 2 cloud workers for cross-checking"
         );
     }
+    // When `--provider NAME` is not configured locally on a paired LAN worker,
+    // forward the render through paired Home's cloud broker with zero local
+    // secrets or duplicated provider config.
+    let remote_provider = if let Some(s) = &selection
+        && !registry::is_installed(&s.provider)
+        && registry::is_worker_role()
+    {
+        let cat = pool::remote_catalog(g)?;
+        let home_hex: String = cat.home_id.iter().map(|b| format!("{b:02x}")).collect();
+        let summary = cat
+            .providers
+            .into_iter()
+            .find(|p| p.name == s.provider)
+            .with_context(|| {
+                format!(
+                    "provider '{}' is not configured locally or on paired Home {home_hex}; see ba farm provider list",
+                    s.provider
+                )
+            })?;
+        let preset = summary
+            .presets
+            .iter()
+            .find(|p| p.name == s.preset)
+            .cloned()
+            .with_context(|| {
+                format!(
+                    "unknown preset '{}' on paired Home provider '{}'",
+                    s.preset, s.provider
+                )
+            })?;
+        if params["farm_calibration"] == "strict" {
+            ensure!(
+                s.count >= 2,
+                "strict calibration on a forwarded cloud render requires at least 2 cloud workers for cross-checking"
+            );
+        }
+        Some((home_hex, summary, preset))
+    } else {
+        None
+    };
+    let effective_cloud_only = cloud_only || remote_provider.is_some();
     if let Some(s) = &selection
         && s.dry
     {
-        output::print_json(&pool::estimate(g, s)?, g.pretty);
+        if let Some((home_hex, summary, preset)) = &remote_provider {
+            output::print_json(&estimate_remote(home_hex, summary, preset, s)?, g.pretty);
+        } else {
+            output::print_json(&pool::estimate(g, s)?, g.pretty);
+        }
         return Ok(0);
+    }
+    if let Some((home_hex, summary, _)) = &remote_provider {
+        ensure!(
+            summary.ready,
+            "paired Home {home_hex} cloud provider '{}' has no API key loaded in the Home broker; start or restart Home's broker with its configured BAKU_*_API_KEY set",
+            summary.name
+        );
     }
     if std::env::var_os("BAKU_NO_AUTO_BAKE").is_some_and(|v| v == "1") {
         params["auto_bake"] = false.into();
@@ -518,7 +585,7 @@ fn render(g: &Globals, args: &[String]) -> Result<i32> {
     // Fail-fast farm eligibility preflight on the active session BEFORE renting
     // any cloud pods or consuming a one-shot permit.
     let mut preflight_params = params.clone();
-    if cloud_only && let Some(obj) = preflight_params.as_object_mut() {
+    if effective_cloud_only && let Some(obj) = preflight_params.as_object_mut() {
         obj.insert("_cloud_only".to_owned(), Value::Bool(true));
     }
     if let Some(obj) = preflight_params.as_object_mut()
@@ -534,9 +601,13 @@ fn render(g: &Globals, args: &[String]) -> Result<i32> {
     if let Some(s) = &selection {
         let mock_http =
             cfg!(feature = "test-hooks") && std::env::var_os("BAKU_FARM_MOCK_HTTP").is_some();
+        let is_gpu = match &remote_provider {
+            Some((_, _, preset)) => preset.vram_gb > 0,
+            None => pool::preset_is_gpu(s)?,
+        };
         // Mock fleets may use CPU-only fixtures with no device request.
         // Explicit device selections always exercise real GPU eligibility.
-        if pool::preset_is_gpu(s)?
+        if is_gpu
             && (params["device"].is_string() || !mock_http)
             && let Some(obj) = preflight_params.as_object_mut()
         {
@@ -566,7 +637,7 @@ fn render(g: &Globals, args: &[String]) -> Result<i32> {
     };
     let mut eta_warning: Option<String> = None;
     if let Some(s) = &selection
-        && !cloud_only
+        && !effective_cloud_only
         && let (Some(scene_bytes), Some(local_render_s)) = (
             preflight_info["estimated_scene_bytes"].as_u64(),
             preflight_info["estimated_local_render_s"].as_f64(),
@@ -608,20 +679,39 @@ fn render(g: &Globals, args: &[String]) -> Result<i32> {
             }
         }
     }
-    let lease = selection
-        .as_ref()
-        .map(|s| pool::acquire(g, s, true))
-        .transpose()?;
-    let ids = if let Some(l) = &lease {
-        l.ids.join(",")
+    let (lease, req_id) = if remote_provider.is_some() {
+        let s = selection.as_ref().context("missing cloud selection")?;
+        let wire_sel = ba_protocol::farm::cloud_broker::CloudSelection {
+            provider: s.provider.clone(),
+            preset: s.preset.clone(),
+            count: s.count,
+            image: s.image.clone(),
+            keep_warm_s: s.keep,
+            max_usd_micro: s.cap,
+            cloud_only: true,
+            region: s.region.clone(),
+            volume_id: s.volume_id.clone(),
+            volume_mount: s.volume_mount.clone(),
+        };
+        let permit = pool::prepare_remote_forward(g, &wire_sel)?;
+        (None, format!("cloud-forward:{permit}"))
     } else {
-        manual.context("missing invite")?
-    };
-    let permit = pool::permit(g, &ids, lease.is_none(), cloud_only)?;
-    let req_id = if cloud_only {
-        format!("cloud-only:{permit}")
-    } else {
-        format!("cloud:{permit}")
+        let lease = selection
+            .as_ref()
+            .map(|s| pool::acquire(g, s, true))
+            .transpose()?;
+        let ids = if let Some(l) = &lease {
+            l.ids.join(",")
+        } else {
+            manual.context("missing invite")?
+        };
+        let permit = pool::permit(g, &ids, lease.is_none(), cloud_only)?;
+        let req_id = if cloud_only {
+            format!("cloud-only:{permit}")
+        } else {
+            format!("cloud:{permit}")
+        };
+        (lease, req_id)
     };
     let req = ba_protocol::Request {
         id: Some(req_id),
@@ -662,6 +752,77 @@ fn render(g: &Globals, args: &[String]) -> Result<i32> {
             e.exit
         }
     })
+}
+
+fn estimate_remote(
+    home_hex: &str,
+    summary: &ba_protocol::farm::cloud_broker::ProviderSummary,
+    preset: &ba_protocol::farm::cloud_broker::PresetSummary,
+    s: &Selection,
+) -> Result<Value> {
+    use ba_protocol::farm::cloud_broker::format_usd_micro;
+    let existing = summary
+        .budget
+        .active_pods
+        .saturating_add(summary.budget.retiring_pods);
+    let total_instances = existing
+        .checked_add(s.count)
+        .context("cloud reservation arithmetic overflow")?;
+    ensure!(
+        total_instances <= summary.limits.max_instances,
+        "cloud instance limit exceeded: {total_instances} requested, {} allowed on paired Home {home_hex}",
+        summary.limits.max_instances
+    );
+    let minutes = summary.limits.max_lifetime_s.div_ceil(60) + 2;
+    let unit_micro = u64::try_from(
+        (u128::from(preset.max_usd_per_hour_micro) * u128::from(minutes)).div_ceil(60),
+    )
+    .context("cloud reservation arithmetic overflow")?;
+    let additional_micro = unit_micro
+        .checked_mul(u64::from(s.count))
+        .context("cloud reservation arithmetic overflow")?;
+    let add_hourly = preset
+        .max_usd_per_hour_micro
+        .checked_mul(u64::from(s.count))
+        .context("cloud reservation arithmetic overflow")?;
+    let hourly_micro = summary
+        .budget
+        .active_hourly_micro
+        .checked_add(add_hourly)
+        .context("cloud reservation arithmetic overflow")?;
+    ensure!(
+        hourly_micro <= summary.limits.max_hourly_micro,
+        "cloud hourly spend limit exceeded: ${} required, ${} available",
+        format_usd_micro(hourly_micro),
+        format_usd_micro(summary.limits.max_hourly_micro)
+    );
+    ensure!(
+        additional_micro <= summary.budget.remaining_total_micro,
+        "cloud cumulative spend limit exceeded: ${} required, ${} available",
+        format_usd_micro(additional_micro),
+        format_usd_micro(summary.budget.remaining_total_micro)
+    );
+    if let Some(cap) = s.cap {
+        ensure!(
+            additional_micro <= cap,
+            "cloud reservation exceeds --max-usd: ${} required, ${} available",
+            format_usd_micro(additional_micro),
+            format_usd_micro(cap)
+        );
+    }
+    Ok(json!({
+        "dry_run": true,
+        "source": "home",
+        "home": home_hex,
+        "provider": s.provider,
+        "preset": s.preset,
+        "image": s.image.as_deref().unwrap_or(&summary.image),
+        "ready": summary.ready,
+        "count": s.count,
+        "hourly_usd": format_usd_micro(hourly_micro),
+        "additional_usd": format_usd_micro(additional_micro),
+        "remaining_total_usd": format_usd_micro(summary.budget.remaining_total_micro),
+    }))
 }
 
 #[cfg(test)]

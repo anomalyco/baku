@@ -370,7 +370,154 @@ fn add(dir: &Path, state: &Path, name: &str, mut f: Flags) -> Result<Value> {
     Ok(json!({"installed": name}))
 }
 
-pub(super) fn manage(args: &[String]) -> Result<Value> {
+/// Whether `name` is registered in this machine's local provider directory.
+pub(super) fn is_installed(name: &str) -> bool {
+    if !valid_name(name) {
+        return false;
+    }
+    let base = platform::config_dir();
+    if check_base(&base).is_err() {
+        return false;
+    }
+    base.join("farm")
+        .join("providers")
+        .join(format!("{name}.json"))
+        .is_file()
+}
+
+/// Whether this machine's local farm trust store has a `worker` role (including
+/// dual-role home+worker installs where the worker store lives under `worker/`).
+pub(super) fn is_worker_role() -> bool {
+    #[derive(Deserialize)]
+    struct Header {
+        role: String,
+    }
+    let base = platform::config_dir();
+    for candidate in [
+        base.join("workers.json"),
+        base.join("worker").join("workers.json"),
+    ] {
+        if let Ok(file) = fs::File::open(candidate)
+            && serde_json::from_reader::<_, Header>(file.take(256 << 10))
+                .is_ok_and(|h| h.role == "worker")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub(super) fn format_remote_summary(
+    home_hex: &str,
+    p: &ba_protocol::farm::cloud_broker::ProviderSummary,
+) -> Value {
+    use ba_protocol::farm::cloud_broker::format_usd_micro;
+    let mut presets = serde_json::Map::new();
+    for pr in &p.presets {
+        presets.insert(
+            pr.name.clone(),
+            json!({
+                "gpu": pr.gpu,
+                "vram_gb": pr.vram_gb,
+                "disk_gb": pr.disk_gb,
+                "region": pr.region,
+                "cloud": pr.cloud,
+                "max_usd_per_hour": format_usd_micro(pr.max_usd_per_hour_micro),
+                "has_volume": pr.has_volume,
+            }),
+        );
+    }
+    json!({
+        "provider": p.name,
+        "source": "home",
+        "home": home_hex,
+        "ready": p.ready,
+        "image": p.image,
+        "presets": presets,
+        "limits": {
+            "max_instances": p.limits.max_instances,
+            "max_usd_per_hour": format_usd_micro(p.limits.max_hourly_micro),
+            "max_total_usd": format_usd_micro(p.limits.max_total_micro),
+            "idle_shutdown_s": p.limits.idle_shutdown_s,
+            "max_lifetime_s": p.limits.max_lifetime_s,
+        },
+        "budget": {
+            "active_pods": p.budget.active_pods,
+            "retiring_pods": p.budget.retiring_pods,
+            "active_usd_per_hour": format_usd_micro(p.budget.active_hourly_micro),
+            "spent_usd": format_usd_micro(p.budget.spent_micro),
+            "reserved_usd": format_usd_micro(p.budget.reserved_micro),
+            "remaining_total_usd": format_usd_micro(p.budget.remaining_total_micro),
+            "remaining_usd_per_hour": format_usd_micro(p.budget.remaining_hourly_micro),
+        },
+    })
+}
+
+fn hex32(bytes: &[u8; 32]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub(super) fn manage(g: &super::Globals, args: &[String]) -> Result<Value> {
+    if matches!(args, [op, flag] if op == "list" && flag == "--remote") {
+        let cat = super::pool::remote_catalog(g)?;
+        let home_hex = hex32(&cat.home_id);
+        let remote: Vec<Value> = cat
+            .providers
+            .iter()
+            .map(|p| format_remote_summary(&home_hex, p))
+            .collect();
+        return Ok(json!({
+            "home": home_hex,
+            "remote": remote,
+        }));
+    }
+    if let [op, name] = args
+        && op == "show"
+        && !is_installed(name)
+        && is_worker_role()
+    {
+        let cat = super::pool::remote_catalog(g)?;
+        let home_hex = hex32(&cat.home_id);
+        let summary = cat
+            .providers
+            .iter()
+            .find(|p| p.name == *name)
+            .with_context(|| {
+                format!(
+                    "provider '{name}' is not installed locally or on paired Home {home_hex}; see ba farm provider list"
+                )
+            })?;
+        return Ok(format_remote_summary(&home_hex, summary));
+    }
+    if matches!(args, [op] if op == "list") && is_worker_role() {
+        let base = platform::config_dir();
+        let providers_dir = base.join("farm").join("providers");
+        let installed = if providers_dir.is_dir() {
+            registrations(&providers_dir)?
+        } else {
+            Vec::new()
+        };
+        let mut out = json!({
+            "builtins": BUILTINS.iter().map(|(n, _)| n).collect::<Vec<_>>(),
+            "installed": installed,
+        });
+        match super::pool::remote_catalog(g) {
+            Ok(cat) => {
+                let home_hex = hex32(&cat.home_id);
+                out["remote_home"] = Value::String(home_hex.clone());
+                out["remote"] = Value::Array(
+                    cat.providers
+                        .iter()
+                        .map(|p| format_remote_summary(&home_hex, p))
+                        .collect(),
+                );
+            }
+            Err(err) => {
+                out["remote_error"] = Value::String(err.to_string());
+            }
+        }
+        return Ok(out);
+    }
     let dir = directory()?;
     let state = state_base()?;
     manage_in(&dir, &state, args)

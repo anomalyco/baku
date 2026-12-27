@@ -784,6 +784,11 @@ CLOUD & MIXED RENDERS (local CLI only)
     ba render.sequence --provider NAME --preset PRESET --count N [--cloud-image IMAGE] [--cloud-only] [--force-cloud] \
       [--cloud-region REGION] [--cloud-volume ID[:MOUNT]] [--ext-source ID=PATH|URL] \
       [--require-extensions | --bake-actors] [--keep-warm 10m] [--max-usd USD] [--dry-run] --out_dir DIR
+  Paired LAN peers (zero secret copying):
+    Configure providers and BAKU_*_API_KEY once on Home (before starting the Home broker).
+    Paired LAN peers hold no API keys or provider configs: `ba farm provider list [--remote]` discovers
+    Home's non-secret catalog, and `ba render.sequence --provider NAME ...` forwards through Home's
+    single unified ledger (so `ba farm provider set-image` on Home applies to every peer at once).
   Manual disposable worker:
     ba [--session NAME] worker invite [--lifetime SECONDS]   # ticket on private stdout pipe; 32-hex ID on stderr for --invite
     ba worker join --token --ephemeral                       # reads BAKU_JOIN_TOKEN or private stdin pipe

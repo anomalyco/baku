@@ -42,11 +42,14 @@ use std::time::{Duration, Instant};
 pub(crate) struct CloudPermit {
     id: String,
     skip_home: bool,
+    forward: bool,
 }
 
 impl From<CloudPermit> for String {
     fn from(p: CloudPermit) -> Self {
-        if p.skip_home {
+        if p.forward {
+            format!("cloud-forward:{}", p.id)
+        } else if p.skip_home {
             format!("cloud-only:{}", p.id)
         } else {
             p.id
@@ -59,14 +62,18 @@ impl TryFrom<String> for CloudPermit {
     type Error = &'static str;
 
     fn try_from(raw: String) -> Result<Self, Self::Error> {
-        let (skip_home, id) = match raw.strip_prefix("cloud-only:") {
-            Some(id) => (true, id),
-            None => (false, raw.as_str()),
+        let (skip_home, forward, id) = if let Some(id) = raw.strip_prefix("cloud-forward:") {
+            (true, true, id)
+        } else if let Some(id) = raw.strip_prefix("cloud-only:") {
+            (true, false, id)
+        } else {
+            (false, false, raw.as_str())
         };
         if id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
             Ok(Self {
                 id: id.to_owned(),
                 skip_home,
+                forward,
             })
         } else {
             Err("invalid cloud operation ID")
@@ -89,7 +96,12 @@ impl CloudPermit {
             return None;
         }
         let req_id = req.id.as_deref()?;
-        if let Some(id) = req_id.strip_prefix("cloud-only:") {
+        if let Some(id) = req_id.strip_prefix("cloud-forward:") {
+            let mut p = Self::try_from(id.to_owned()).ok()?;
+            p.skip_home = true;
+            p.forward = true;
+            Some(p)
+        } else if let Some(id) = req_id.strip_prefix("cloud-only:") {
             let mut p = Self::try_from(id.to_owned()).ok()?;
             p.skip_home = true;
             Some(p)
@@ -105,6 +117,10 @@ impl CloudPermit {
 
     pub(crate) fn skip_home(&self) -> bool {
         self.skip_home
+    }
+
+    pub(crate) fn is_forward(&self) -> bool {
+        self.forward
     }
 }
 

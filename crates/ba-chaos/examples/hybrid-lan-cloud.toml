@@ -3,7 +3,7 @@
 # read from the named environment.
 # Leaving `scenarios` empty runs all applicable checks:
 #   F1..F11 (LAN faults, cloud pod loss/reuse, watch storm, cancel, repair, crash, endurance, cleanup)
-#   G1..G6  (swarm P2P, cloud-only crosscheck, high-RTT BDP/TTL, status storm, ETA guard, placement)
+#   G1..G9  (swarm P2P, cloud-only crosscheck, high-RTT BDP/TTL, status storm, ETA guard, placement, portable ext, reconcile, LAN-peer cloud-broker forwarding)
 #   H1      (warm_exr_chaos: pure-Blood ba run + warm s.render_exr + image stats/diff + edit conform)
 #   H2      (preview_bku1_chaos: BKU1 engine 0/2/3 PNG+EXR + --preset + Film.engine under chaos)
 #   H3      (physics_farm_chaos: ba-links + SoftSolver + ba-cloth-gpu across LAN + cloud with SIGKILL)

@@ -7,6 +7,7 @@ pub mod broker;
 pub mod bsg;
 mod capabilities;
 pub mod channels;
+pub mod cloud_broker;
 pub mod cycles;
 pub mod diagnostic;
 pub mod endpoint;
