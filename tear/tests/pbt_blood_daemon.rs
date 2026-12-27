@@ -170,6 +170,7 @@ struct DaemonProc {
 }
 
 impl DaemonProc {
+    #[allow(clippy::too_many_arguments)]
     fn spawn_raw(
         bin: &Path,
         rt: &Path,
@@ -321,6 +322,7 @@ impl Drop for DaemonProc {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_ba(
     bins: &Bins,
     ba_bin: &Path,
@@ -1656,7 +1658,8 @@ fn p_bh_09_program_run_param_parity() {
     );
 
     // --json with inputs, args, post_render, denoise=false, include_qa=false.
-    for (flag, box_name) in [("--json", "FromJsonP9")] {
+    {
+        let (flag, box_name) = ("--json", "FromJsonP9");
         let payload = json!({
             "path": script_s,
             "inputs": [glb.to_string_lossy()],
@@ -1829,7 +1832,7 @@ fn p_bh_10_true_producer_generation() {
     );
     let gen1 = read_0f(&sock, session, 1);
     assert!(
-        !matches!(gen1, 0 | 1 | 2),
+        !matches!(gen1, 0..=2),
         "P-BH-10: producer_generation looks like scene_revision ({gen1})"
     );
     let info = rpc_ok("P-BH-10", &sock, Some(tok), "session.info", json!({}));
@@ -1894,7 +1897,7 @@ fn p_bh_10_true_producer_generation() {
     );
     let gen_fresh = read_0f(&sock2, "bh10b", 1);
     assert!(
-        !matches!(gen_fresh, 0 | 1 | 2),
+        !matches!(gen_fresh, 0..=2),
         "P-BH-10: fresh daemon producer_generation looks like scene_revision ({gen_fresh})"
     );
     assert_ne!(
@@ -4533,7 +4536,10 @@ fn p_bd_24_bku1_session_calls_sigterm_cancel_and_sock_dir_mode() {
         json!({"session": session, "frame": 7}),
     )
     .expect("P-BD-24b: framed scene.set_frame transport");
-    assert!(!bad_sf.ok, "P-BD-24b: expected scene.set_frame rejected: {bad_sf:?}");
+    assert!(
+        !bad_sf.ok,
+        "P-BD-24b: expected scene.set_frame rejected: {bad_sf:?}"
+    );
     assert_eq!(
         bad_sf.error.as_ref().map(|e| e.code),
         Some(ba_protocol::ErrorCode::UnknownCommand),
@@ -4548,7 +4554,10 @@ fn p_bd_24_bku1_session_calls_sigterm_cancel_and_sock_dir_mode() {
         json!({"session": session}),
     )
     .expect("P-BD-24b: framed anim.keys.list with session transport");
-    assert!(!bad_kl.ok, "P-BD-24b: expected anim.keys.list(session) rejected: {bad_kl:?}");
+    assert!(
+        !bad_kl.ok,
+        "P-BD-24b: expected anim.keys.list(session) rejected: {bad_kl:?}"
+    );
     assert_eq!(
         bad_kl.error.as_ref().map(|e| e.code),
         Some(ba_protocol::ErrorCode::ValidationError),
@@ -5456,16 +5465,29 @@ fn p_bd_28_anim_keys_list_command_and_watch_parity() {
             .iter()
             .find(|t| t["actor"] == "Camera")
             .unwrap_or_else(|| panic!("P-BD-28 ({tag}): missing Camera track in {v}"));
-        assert_eq!(cam["length"], 1, "P-BD-28 ({tag}): expected length=1 in {cam}");
+        assert_eq!(
+            cam["length"], 1,
+            "P-BD-28 ({tag}): expected length=1 in {cam}"
+        );
         let keys = cam["keys"]
             .as_array()
             .unwrap_or_else(|| panic!("P-BD-28 ({tag}): missing keys in {cam}"));
-        assert_eq!(keys.len(), 1, "P-BD-28 ({tag}): expected 1 keyframe in {cam}");
-        assert_eq!(keys[0]["frame"], 0, "P-BD-28 ({tag}): expected frame=0 in {cam}");
+        assert_eq!(
+            keys.len(),
+            1,
+            "P-BD-28 ({tag}): expected 1 keyframe in {cam}"
+        );
+        assert_eq!(
+            keys[0]["frame"], 0,
+            "P-BD-28 ({tag}): expected frame=0 in {cam}"
+        );
         let spark = cam["sparkline"]
             .as_array()
             .unwrap_or_else(|| panic!("P-BD-28 ({tag}): missing sparkline in {cam}"));
-        assert!(!spark.is_empty(), "P-BD-28 ({tag}): empty sparkline in {cam}");
+        assert!(
+            !spark.is_empty(),
+            "P-BD-28 ({tag}): empty sparkline in {cam}"
+        );
     };
 
     for (label, ba_bin, daemon_bin) in [
@@ -5536,8 +5558,12 @@ fn p_bd_28_anim_keys_list_command_and_watch_parity() {
 
         // (c) Standard Response-enveloped RPC keeps the socket open for a second request.
         let mut stream = UnixStream::connect(&sock).expect("P-BD-28: connect persistent");
-        stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-        stream.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
         let req1 = Request {
             id: Some("bd28-1".to_string()),
             cmd: "anim.keys.list".to_string(),
@@ -5550,7 +5576,11 @@ fn p_bd_28_anim_keys_list_command_and_watch_parity() {
         let resp1 = Response::read(&mut stream, &mut |_| {})
             .expect("P-BD-28: read anim.keys.list Response")
             .unwrap_or_else(|| panic!("P-BD-28 ({label}): EOF on anim.keys.list"));
-        assert!(resp1.ok, "P-BD-28 ({label}): anim.keys.list error: {:?}", resp1.error);
+        assert!(
+            resp1.ok,
+            "P-BD-28 ({label}): anim.keys.list error: {:?}",
+            resp1.error
+        );
         assert_eq!(resp1.id.as_deref(), Some("bd28-1"));
         assert_timeline(&format!("{label}/rpc"), resp1.result.as_ref().unwrap());
 
@@ -5566,14 +5596,21 @@ fn p_bd_28_anim_keys_list_command_and_watch_parity() {
         let resp2 = Response::read(&mut stream, &mut |_| {})
             .expect("P-BD-28: read follow-up ping")
             .unwrap_or_else(|| panic!("P-BD-28 ({label}): socket closed after anim.keys.list"));
-        assert!(resp2.ok, "P-BD-28 ({label}): follow-up ping error: {:?}", resp2.error);
+        assert!(
+            resp2.ok,
+            "P-BD-28 ({label}): follow-up ping error: {:?}",
+            resp2.error
+        );
         assert_eq!(resp2.result.as_ref().unwrap()["pong"], true);
         drop(stream);
 
         // (d) Unknown params return a proper VALIDATION_ERROR Response, not EOF.
         let bad = rpc_call(&sock, Some(tok), "anim.keys.list", json!({"bogus": 1}))
             .unwrap_or_else(|e| panic!("P-BD-28 ({label}): invalid-param transport error: {e}"));
-        assert!(!bad.ok, "P-BD-28 ({label}): expected validation error, got {bad:?}");
+        assert!(
+            !bad.ok,
+            "P-BD-28 ({label}): expected validation error, got {bad:?}"
+        );
         assert_eq!(
             bad.error.as_ref().map(|e| e.code),
             Some(ba_protocol::ErrorCode::ValidationError),
@@ -5584,8 +5621,13 @@ fn p_bd_28_anim_keys_list_command_and_watch_parity() {
         // (e) Removed unwrapped session_rpc params/commands are rejected with
         //     standard Response envelopes; BKU1 Call::AnimKeysList is the sole
         //     typed session-scoped timeline RPC.
-        let bad_sess = rpc_call(&sock, Some(tok), "anim.keys.list", json!({"session": session}))
-            .unwrap_or_else(|e| panic!("P-BD-28 ({label}): session-param transport error: {e}"));
+        let bad_sess = rpc_call(
+            &sock,
+            Some(tok),
+            "anim.keys.list",
+            json!({"session": session}),
+        )
+        .unwrap_or_else(|e| panic!("P-BD-28 ({label}): session-param transport error: {e}"));
         assert!(
             !bad_sess.ok,
             "P-BD-28 ({label}): expected validation error for params.session, got {bad_sess:?}"
@@ -5637,8 +5679,14 @@ fn p_bd_28_anim_keys_list_command_and_watch_parity() {
                         });
                     assert_eq!(cam.length, 1, "P-BD-28 ({label}/bku1): expected length=1");
                     assert_eq!(cam.keys.len(), 1, "P-BD-28 ({label}/bku1): expected 1 key");
-                    assert_eq!(cam.keys[0].frame, 0, "P-BD-28 ({label}/bku1): expected frame=0");
-                    assert!(!cam.sparkline.is_empty(), "P-BD-28 ({label}/bku1): empty sparkline");
+                    assert_eq!(
+                        cam.keys[0].frame, 0,
+                        "P-BD-28 ({label}/bku1): expected frame=0"
+                    );
+                    assert!(
+                        !cam.sparkline.is_empty(),
+                        "P-BD-28 ({label}/bku1): empty sparkline"
+                    );
                 }
                 other => panic!("P-BD-28 ({label}/bku1): expected AnimKeysList, got {other:?}"),
             }

@@ -45,7 +45,12 @@ fn curves<'a>(action: &'a (Action, i32), path: &str) -> Vec<&'a FCurve> {
         .filter(|c| c.rna_path == path)
         .collect();
     if found.is_empty() {
-        found = action.0.fcurves.iter().filter(|c| c.rna_path == path).collect();
+        found = action
+            .0
+            .fcurves
+            .iter()
+            .filter(|c| c.rna_path == path)
+            .collect();
     }
     found.sort_by_key(|c| c.array_index);
     found
@@ -146,7 +151,12 @@ fn sample_clip(
         && elapsed < blend
     {
         return (
-            [time, clip_time(previous, frame, fps), elapsed / blend, current.1[2]],
+            [
+                time,
+                clip_time(previous, frame, fps),
+                elapsed / blend,
+                current.1[2],
+            ],
             current.1[0] as u32,
             previous.1[0] as u32,
         );
@@ -162,7 +172,10 @@ pub(super) fn sample(
     frame: f32,
     fps: f32,
 ) -> DomResult<Vec<ChannelValue>> {
-    let declared = actor.channels.iter().map(|c| (c.name.as_str(), c.kind, c.value));
+    let declared = actor
+        .channels
+        .iter()
+        .map(|c| (c.name.as_str(), c.kind, c.value));
     let extra = binding.channels.iter().filter_map(|(name, kind)| {
         let known = actor.channels.iter().any(|c| &c.name == name);
         let kind = ChannelKind::from_code(*kind).filter(|_| !known)?;
@@ -286,7 +299,12 @@ fn claim(
         }
         Some(_) => {}
         None if !actor.channels.is_empty() => {
-            return Err(unknown_channel_error(entity, &binding.eval_id, name, &actor));
+            return Err(unknown_channel_error(
+                entity,
+                &binding.eval_id,
+                name,
+                &actor,
+            ));
         }
         None => binding.channels.push((name.to_owned(), kind as u32)),
     }
@@ -302,7 +320,12 @@ fn store(engine: &mut NativeEngine, object: Handle, name: &str, v: &[f32]) -> Do
     engine.idprop_set(object, name, json)
 }
 
-fn clear_keys(engine: &mut NativeEngine, object: Handle, name: &str, width: usize) -> DomResult<()> {
+fn clear_keys(
+    engine: &mut NativeEngine,
+    object: Handle,
+    name: &str,
+    width: usize,
+) -> DomResult<()> {
     let path = data_path(name);
     let frames: Vec<f32> = {
         let action = own_action(engine.document(), engine.value(object)?);
@@ -404,8 +427,12 @@ pub unsafe extern "C" fn ba_actor_channel_keys(
         engine_only(scene)?;
         let (entity, name) = unsafe { (text(entity)?, text(name)?) };
         let kind = kind_of(kind)?;
-        let (frames, values) =
-            unsafe { (slice(frames, count)?, slice(values.cast::<[f32; 4]>(), count)?) };
+        let (frames, values) = unsafe {
+            (
+                slice(frames, count)?,
+                slice(values.cast::<[f32; 4]>(), count)?,
+            )
+        };
         let ids = if ids.is_null() {
             None
         } else {
@@ -432,18 +459,25 @@ pub(super) fn key(
     rows: &[(f32, [f32; 4], u32)],
     interpolation: u32,
 ) -> Result {
-    let ipo: u8 = match interpolation {
-        _ if steps(kind) => 0,
-        0 => 1,
-        1 => 2,
-        2 => 0,
-        _ => return Err(invalid("channel interpolation is 0..2")),
+    if interpolation > 2 {
+        return Err(invalid("channel interpolation is 0..2"));
+    }
+    let ipo: u8 = if steps(kind) {
+        0
+    } else {
+        match interpolation {
+            0 => 1,
+            1 => 2,
+            _ => 0,
+        }
     };
     if rows.is_empty() {
         return Err(invalid("no channel keys"));
     }
     if !rows.iter().all(|row| row.0.is_finite()) || rows.windows(2).any(|w| w[0].0 >= w[1].0) {
-        return Err(invalid("channel key frames must be finite and rise strictly"));
+        return Err(invalid(
+            "channel key frames must be finite and rise strictly",
+        ));
     }
     let mut fresh = rows
         .iter()
@@ -501,7 +535,8 @@ fn interpolate(
     }
     let mut edits = engine.field_edits();
     let value = engine.value(object)?;
-    let data = ba_blend::rig::anim_data(value).ok_or_else(|| fail("keyed object lost its action"))?;
+    let data =
+        ba_blend::rig::anim_data(value).ok_or_else(|| fail("keyed object lost its action"))?;
     let action = engine
         .document()
         .get(data.action)
@@ -598,6 +633,19 @@ pub unsafe extern "C" fn ba_actor_channel_clear(
         let (entity, name) = unsafe { (text(entity)?, text(name)?) };
         engine::with_engine(scene, |ctx| {
             let (object, mut binding) = bound(ctx, &entity)?;
+            if name.is_empty() || name == BINDING_KEY || name.starts_with("ba_ext") {
+                return Err(invalid("reserved or empty channel name"));
+            }
+            let actor = describe(&binding.eval_id).map_err(shim_err)?;
+            let known = actor.channels.iter().any(|c| c.name == name)
+                || binding.channels.iter().any(|c| c.0 == name);
+            if !known {
+                return Err(if actor.channels.is_empty() {
+                    invalid(&format!("actor '{entity}' has no channel '{name}'"))
+                } else {
+                    unknown_channel_error(&entity, &binding.eval_id, &name, &actor)
+                });
+            }
             clear_keys(ctx.engine, object, &name, 4).map_err(shim_err)?;
             let present = ctx.engine.idprop_keys(object).map_err(shim_err)?;
             if present.contains(&name) {
@@ -617,10 +665,7 @@ mod tests {
 
     #[test]
     fn clips_hold_run_and_cross_fade() {
-        let keys = [
-            (10., [3., 0.5, 1., 0.], 0),
-            (34., [7., 0., 2., 0.5], 0),
-        ];
+        let keys = [(10., [3., 0.5, 1., 0.], 0), (34., [7., 0., 2., 0.5], 0)];
         let rest = [0., 0., 1., 0.];
         let (v, id, previous) = sample_clip(&keys, rest, 4., 24.);
         assert_eq!((v[0], id, previous), (0.5, 3, NO_CLIP));

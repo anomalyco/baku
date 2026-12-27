@@ -91,7 +91,10 @@ fn parse_bahair03(bytes: &[u8]) -> ParsedBahair03 {
         let uv_byte = bytes[at + 2];
         let pad = bytes[at + 3];
         at += 4;
-        assert!(per_strand_byte <= 1, "invalid per_strand flag {per_strand_byte}");
+        assert!(
+            per_strand_byte <= 1,
+            "invalid per_strand flag {per_strand_byte}"
+        );
         assert!((1..=4).contains(&width), "invalid width {width}");
         assert!(uv_byte <= 1, "invalid is_default_uv flag {uv_byte}");
         assert_eq!(pad, 0, "reserved BAHAIR03 padding byte must be 0");
@@ -122,7 +125,9 @@ fn parse_bahair03(bytes: &[u8]) -> ParsedBahair03 {
 
 fn snapshot_assets_with_prefix<'a>(snap: &'a Snapshot, prefix: &[u8]) -> Vec<&'a [u8]> {
     let root = snap.root_record();
-    let dir = snap.directory_hashes(root.assets).expect("assets directory");
+    let dir = snap
+        .directory_hashes(root.assets)
+        .expect("assets directory");
     let mut out = Vec::new();
     for &id in dir.keys() {
         if let Some(bytes) = snap.asset(id)
@@ -198,7 +203,9 @@ fn build_attr_material(
             .create_output_socket(uv_node, "NodeSocketVector", "UV", "UV")
             .unwrap();
         let alpha = engine.find_socket(bsdf, "Alpha").unwrap();
-        engine.create_link(tree, uv_node, uv_out, bsdf, alpha).unwrap();
+        engine
+            .create_link(tree, uv_node, uv_out, bsdf, alpha)
+            .unwrap();
     }
     mat
 }
@@ -228,7 +235,11 @@ fn p_hair_1_bahair03_named_attributes_widths_domains_and_surface_uv() {
         let with_uv = (rng.next_u64() & 1) == 1;
         let use_uv_in_mat = (rng.next_u64() & 1) == 1;
 
-        let elem_count = if per_strand { strand_count } else { point_count };
+        let elem_count = if per_strand {
+            strand_count
+        } else {
+            point_count
+        };
         let wanted_vals: Vec<f32> = (0..elem_count * width as usize)
             .map(|_| rng.f32_range(-5.0, 5.0))
             .collect();
@@ -452,13 +463,7 @@ fn p_hair_2_curves_update_inplace_and_shape_bounds() {
             // Update both positions and radii.
             ok(
                 unsafe {
-                    ba_curves_update(
-                        s,
-                        cid,
-                        moved.as_ptr().cast::<f32>(),
-                        new_radii.as_ptr(),
-                        n,
-                    )
+                    ba_curves_update(s, cid, moved.as_ptr().cast::<f32>(), new_radii.as_ptr(), n)
                 },
                 "update pos+rad",
             );
@@ -467,20 +472,16 @@ fn p_hair_2_curves_update_inplace_and_shape_bounds() {
             let shape = (seed % 3) as u32;
             let subdiv = (seed % 25) as u32;
             ok(ba_scene_curves_shape(s, shape, subdiv), "valid shape");
-            assert_eq!(
-                ba_scene_curves_shape(s, 3, 2),
-                BaStatus::InvalidArgument
-            );
-            assert_eq!(
-                ba_scene_curves_shape(s, 0, 25),
-                BaStatus::InvalidArgument
-            );
+            assert_eq!(ba_scene_curves_shape(s, 3, 2), BaStatus::InvalidArgument);
+            assert_eq!(ba_scene_curves_shape(s, 0, 25), BaStatus::InvalidArgument);
         });
         engine.flush_deferred().unwrap();
 
         let obj = engine.find(Kind::Object, "Groom").unwrap();
         let cv = engine.ptr(obj, "data").unwrap().unwrap();
-        let got_pos = engine.curves_attribute_get_floats(cv, "position", 3).unwrap();
+        let got_pos = engine
+            .curves_attribute_get_floats(cv, "position", 3)
+            .unwrap();
         let exp_pos: Vec<f32> = moved.iter().flatten().copied().collect();
         prop_assert_eq!(got_pos, exp_pos);
         let got_rad = engine.curves_attribute_get_floats(cv, "radius", 1).unwrap();
@@ -510,7 +511,12 @@ fn p_hair_3_hair_info_outputs_map_length_to_size_and_random_to_index() {
         ("Intercept", "NodeSocketFloat", "Roughness", "intercept"),
         ("Length", "NodeSocketFloat", "IOR", "size"),
         ("Thickness", "NodeSocketFloat", "Alpha", "thickness"),
-        ("Tangent Normal", "NodeSocketVector", "Normal", "tangent_normal"),
+        (
+            "Tangent Normal",
+            "NodeSocketVector",
+            "Normal",
+            "tangent_normal",
+        ),
         ("Random", "NodeSocketFloat", "Specular IOR Level", "index"),
     ];
     for (out_name, sock_ty, dst_name, _) in mappings {
@@ -540,8 +546,14 @@ fn p_hair_3_hair_info_outputs_map_length_to_size_and_random_to_index() {
             "expected hair_info output {expected_out:?} in {outs:?}"
         );
     }
-    assert!(!outs.contains(&"length"), "stale 'length' output leaked: {outs:?}");
-    assert!(!outs.contains(&"random"), "stale 'random' output leaked: {outs:?}");
+    assert!(
+        !outs.contains(&"length"),
+        "stale 'length' output leaked: {outs:?}"
+    );
+    assert!(
+        !outs.contains(&"random"),
+        "stale 'random' output leaked: {outs:?}"
+    );
 }
 
 #[tear_pbt::test]
@@ -570,7 +582,11 @@ fn p_hair_4_principled_hair_bsdf_all_inputs_linkable_and_coat_preserved() {
     let color_inputs = [
         ("Color", "NodeSocketColor", "color"),
         ("Tint", "NodeSocketColor", "tint"),
-        ("Absorption Coefficient", "NodeSocketVector", "absorption_coefficient"),
+        (
+            "Absorption Coefficient",
+            "NodeSocketVector",
+            "absorption_coefficient",
+        ),
     ];
 
     property(r#gen::u32_range(0..=u32::MAX), |_cx, bits| {
@@ -705,26 +721,31 @@ impl FrameEvaluator for LinearShiftEvaluator {
     fn apply(&self, _engine: &mut NativeEngine) -> ba_core::dom::Result<()> {
         Ok(())
     }
-    fn sample(&self, blend: &Blend<'_>, frame: f32) -> ba_core::dom::Result<DeformSample> {
-        let mut out = HashMap::new();
-        for ob in blend.ids("OB") {
-            let Some(tag) = frame_data::binding(ob) else {
-                continue;
-            };
-            if tag != b"linear-z" {
-                continue;
-            }
-            let data = ob.ptr("data");
-            if let Ok(mesh) = blend.mesh(data) {
-                let shifted: Vec<[f32; 3]> = mesh
-                    .positions
-                    .iter()
-                    .map(|&[x, y, z]| [x, y, z + frame * 0.5])
-                    .collect();
-                out.insert(ob.old(), Arc::new(shifted));
-            }
-        }
-        Ok(out)
+    fn sample(&self, blend: &Blend<'_>, frames: &[f32]) -> ba_core::dom::Result<Vec<DeformSample>> {
+        frames
+            .iter()
+            .map(|&frame| {
+                let mut out = HashMap::new();
+                for ob in blend.ids("OB") {
+                    let Some(tag) = frame_data::binding(ob) else {
+                        continue;
+                    };
+                    if tag != b"linear-z" {
+                        continue;
+                    }
+                    let data = ob.ptr("data");
+                    if let Ok(mesh) = blend.mesh(data) {
+                        let shifted: Vec<[f32; 3]> = mesh
+                            .positions
+                            .iter()
+                            .map(|&[x, y, z]| [x, y, z + frame * 0.5])
+                            .collect();
+                        out.insert(ob.old(), Arc::new(shifted));
+                    }
+                }
+                Ok(out)
+            })
+            .collect()
     }
 }
 
@@ -745,7 +766,9 @@ fn parse_bamot_header(bytes: &[u8]) -> (i32, f32, Vec<f32>, Vec<(String, u8)>) {
     if rec_count >= 1 {
         let nlen = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
         at += 4;
-        let name = std::str::from_utf8(&bytes[at..at + nlen]).unwrap().to_owned();
+        let name = std::str::from_utf8(&bytes[at..at + nlen])
+            .unwrap()
+            .to_owned();
         at += nlen;
         let flags = bytes[at];
         first.push((name, flags));
@@ -778,8 +801,8 @@ fn p_hair_5_curves_transform_and_frame_data_deform_motion_blur_samples() {
                 "POINT",
                 3,
                 &[
-                    0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 1.0, 0.2, 0.0, 0.0, 0.2, 0.0, 0.5,
-                    0.2, 0.0, 1.0,
+                    0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 1.0, 0.2, 0.0, 0.0, 0.2, 0.0, 0.5, 0.2,
+                    0.0, 1.0,
                 ],
             )
             .unwrap();
@@ -796,9 +819,13 @@ fn p_hair_5_curves_transform_and_frame_data_deform_motion_blur_samples() {
             )
             .unwrap();
         engine.set_vec(obj, "location", &[0.0, 0.0, 0.0]).unwrap();
-        engine.keyframe_insert(obj, "location", -1, Some(1.0)).unwrap();
+        engine
+            .keyframe_insert(obj, "location", -1, Some(1.0))
+            .unwrap();
         engine.set_vec(obj, "location", &[4.0, 0.0, 0.0]).unwrap();
-        engine.keyframe_insert(obj, "location", -1, Some(5.0)).unwrap();
+        engine
+            .keyframe_insert(obj, "location", -1, Some(5.0))
+            .unwrap();
         engine.frame_set(3).unwrap();
         engine.flush_deferred().unwrap();
 

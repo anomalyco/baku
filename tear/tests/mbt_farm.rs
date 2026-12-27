@@ -1076,3 +1076,349 @@ fn m_farm_sigkill() {
         assert_eq!(job["lanes"][0]["verified"], 1);
     });
 }
+
+/// An explicit remote --worker dispatch must never initialize or probe the
+/// coordinator's local renderer/GPU: the local RenderExecutor's reserve,
+/// configure, execute and direct-Cycles probe hooks all stay at zero for both
+/// render.frame and render.sequence, the author GPU/device state is restored,
+/// and no local GPU slot is touched. The same instrumentation is proven live
+/// by a local --worker home control that fails inside prepare_direct_cycles.
+#[test]
+fn m_farm_worker_flag_performs_zero_local_gpu_probes() {
+    use ba_commands::{
+        HandlerRegistry, NativeEngine, SessionState,
+        handlers::render::{
+            activate_cycles_device, cycles_device_reason, last_cycles_device, register,
+        },
+        render_executor::{self, Outcome as ExecOutcome, RenderExecutor, Task},
+        render_plan,
+    };
+    use ba_protocol::{
+        BaConfig, CommandError, ErrorCode,
+        farm::{
+            Device as PDevice, FarmClient, Outcome, RenderLane, Roster, RunSpec,
+            Worker as RosterWorker,
+        },
+    };
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    struct ForbiddenLocalExecutor {
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl RenderExecutor for ForbiddenLocalExecutor {
+        fn reserve(&mut self, _: &BaConfig) -> Result<bool, CommandError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Err(CommandError::new(
+                ErrorCode::InvalidState,
+                "CUDA: ba-cycles-worker: requested device unavailable: HIP",
+            ))
+        }
+        fn configure(&mut self, _: &str) -> Result<(), CommandError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Err(CommandError::new(
+                ErrorCode::InvalidState,
+                "unexpected local renderer configure",
+            ))
+        }
+        fn execute(&mut self, _: Task) -> Result<ExecOutcome, CommandError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Err(CommandError::new(
+                ErrorCode::InvalidState,
+                "unexpected local renderer execute",
+            ))
+        }
+        fn tick(&mut self) {}
+        fn supports_direct_cycles(&self) -> bool {
+            true
+        }
+        fn prepare_direct_cycles(
+            &mut self,
+            _: &mut NativeEngine,
+            _: &BaConfig,
+        ) -> Result<String, CommandError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Err(CommandError::new(
+                ErrorCode::InvalidState,
+                "CUDA: ba-cycles-worker: requested device unavailable: HIP",
+            ))
+        }
+        fn identity(&self) -> Option<Value> {
+            None
+        }
+    }
+
+    struct StubFarm {
+        worker_id: String,
+        device: PDevice,
+        specs: Arc<Mutex<Vec<RunSpec>>>,
+        local_only: Arc<AtomicUsize>,
+    }
+
+    fn frame_png(width: u32, height: u32, frame: i32) -> Vec<u8> {
+        let r = (frame.unsigned_abs() as u8)
+            .wrapping_mul(37)
+            .wrapping_add(23);
+        let rgba = [r, 140, 205, 255].repeat((width * height) as usize);
+        ba_imaging::encode_png_rgba8(width, height, &rgba, ba_imaging::PngChannels::Rgba).unwrap()
+    }
+
+    impl FarmClient for StubFarm {
+        fn roster(&self) -> Result<Roster, &'static str> {
+            Ok(Roster {
+                workers: vec![RosterWorker {
+                    id: self.worker_id.clone(),
+                    hostname: "studio-gpu".into(),
+                    label: "gpu-node".into(),
+                    state: "idle".into(),
+                    device: self.device,
+                    target: String::new(),
+                    has_blood: false,
+                    extensions: Vec::new(),
+                }],
+                aliases: Default::default(),
+                offline: Vec::new(),
+            })
+        }
+        fn roster_for(&self, _waiter: Option<[u8; 16]>) -> Result<Roster, &'static str> {
+            self.roster()
+        }
+        fn queue_worker(&self, _worker_id: &str, _waiter: [u8; 16]) -> Result<usize, &'static str> {
+            Ok(0)
+        }
+        fn release_worker_waiter(&self, _worker_id: &str, _waiter: [u8; 16]) {}
+        fn available(&self, _session: &str) -> bool {
+            true
+        }
+        fn local_only(&self, _session: &str, _reason: &'static str) {
+            self.local_only.fetch_add(1, Ordering::SeqCst);
+        }
+        fn run(
+            &self,
+            spec: &RunSpec,
+            _scene: &[u8],
+            lane: &mut dyn RenderLane,
+        ) -> Result<Outcome, CommandError> {
+            assert_eq!(spec.worker.as_deref(), Some(self.worker_id.as_str()));
+            assert_eq!(spec.recipe.device, self.device);
+            self.specs.lock().unwrap().push(spec.clone());
+            for (ordinal, &frame) in spec.frames.iter().enumerate() {
+                let png = frame_png(spec.recipe.width, spec.recipe.height, frame);
+                lane.verified(
+                    Unit {
+                        ordinal: ordinal as u32,
+                        frame,
+                        recipe_index: 0,
+                    },
+                    &png,
+                    11,
+                )?;
+            }
+            Ok(Outcome::Complete)
+        }
+    }
+
+    struct ResetHooks;
+    impl Drop for ResetHooks {
+        fn drop(&mut self) {
+            render_plan::install(None);
+            render_executor::install(None);
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let slot_dir = dir.path().join("gpu-slots");
+    std::fs::create_dir_all(&slot_dir).unwrap();
+    let gpu_backend = if cfg!(target_os = "macos") {
+        "METAL"
+    } else {
+        "OPTIX"
+    };
+    let expected_device = PDevice::from_backend(gpu_backend).unwrap();
+    let worker_id = "cd".repeat(32);
+    let specs = ba_spec::SpecRegistry::load_all();
+    let mut reg = HandlerRegistry::new();
+    register(&mut reg);
+    let _reset = ResetHooks;
+
+    let exec_calls = Arc::new(AtomicUsize::new(0));
+    render_executor::install(Some(Box::new(ForbiddenLocalExecutor {
+        calls: exec_calls.clone(),
+    })));
+
+    let make_ctx = |slot: &std::path::Path, name: &str| {
+        let mut engine = NativeEngine::new().unwrap();
+        engine.rna_set_str("scene.render.engine", "CYCLES").unwrap();
+        engine
+            .rna_set_str("scene.render.image_settings.file_format", "PNG")
+            .unwrap();
+        engine
+            .rna_set_str("scene.render.image_settings.color_mode", "RGBA")
+            .unwrap();
+        let state = SessionState::new(name);
+        let config = BaConfig {
+            farm: true,
+            cycles_device: gpu_backend.to_owned(),
+            gpu_slot_prefix: Some(slot.to_path_buf()),
+            ..BaConfig::default()
+        };
+        (engine, state, config)
+    };
+
+    // Control: the same instrumentation catches a real local GPU probe on the
+    // local lane, so zero below is not a vacuous disabled hook.
+    {
+        let local_only = Arc::new(AtomicUsize::new(0));
+        render_plan::install(Some(Box::new(StubFarm {
+            worker_id: worker_id.clone(),
+            device: expected_device,
+            specs: Arc::new(Mutex::new(Vec::new())),
+            local_only: local_only.clone(),
+        })));
+        let (mut engine, mut state, mut config) = make_ctx(&slot_dir, "local-control");
+        engine.set_gpu_enabled(false);
+        let _ = activate_cycles_device(&mut engine, "CPU").unwrap();
+        let out = dir.path().join("local-control.png");
+        let err = reg
+            .dispatch(
+                "render.frame",
+                &serde_json::json!({
+                    "frame": 1,
+                    "path": out,
+                    "width": 16,
+                    "height": 16,
+                    "samples": 1,
+                    "engine": "CYCLES",
+                    "device": "GPU",
+                    "worker": "home",
+                    "attach": "none",
+                    "view": {"location": [0, -5, 2], "target": [0, 0, 0]},
+                }),
+                &mut engine,
+                &mut state,
+                &mut config,
+                &specs,
+            )
+            .expect_err("control local GPU probe must fail through the stub executor");
+        assert_eq!(err.code, ErrorCode::InvalidState, "{err:?}");
+        assert!(
+            exec_calls.load(Ordering::SeqCst) > 0,
+            "control did not exercise the local GPU probe hook"
+        );
+        assert!(!out.exists());
+    }
+
+    for initial_gpu in [false, true] {
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let local_only = Arc::new(AtomicUsize::new(0));
+        render_plan::install(Some(Box::new(StubFarm {
+            worker_id: worker_id.clone(),
+            device: expected_device,
+            specs: recorded.clone(),
+            local_only: local_only.clone(),
+        })));
+        let (mut engine, mut state, mut config) =
+            make_ctx(&slot_dir, &format!("remote-zero-probe-{initial_gpu}"));
+        if initial_gpu {
+            engine.set_gpu_enabled(true);
+            let (chosen, _) = activate_cycles_device(&mut engine, gpu_backend).unwrap();
+            assert_eq!(chosen, gpu_backend);
+        } else {
+            engine.set_gpu_enabled(false);
+            let (chosen, _) = activate_cycles_device(&mut engine, "CPU").unwrap();
+            assert_eq!(chosen, "CPU");
+        }
+        let before_gpu = engine.gpu_enabled();
+        let before_device = last_cycles_device();
+        let before_reason = cycles_device_reason();
+        let calls_before = exec_calls.load(Ordering::SeqCst);
+
+        let out = dir.path().join(format!("remote-frame-{initial_gpu}.png"));
+        let res = reg
+            .dispatch(
+                "render.frame",
+                &serde_json::json!({
+                    "frame": 7,
+                    "path": out,
+                    "width": 16,
+                    "height": 16,
+                    "samples": 1,
+                    "engine": "CYCLES",
+                    "device": "GPU",
+                    "worker": "studio-gpu",
+                    "attach": "none",
+                    "view": {"location": [0, -5, 2], "target": [0, 0, 0]},
+                }),
+                &mut engine,
+                &mut state,
+                &mut config,
+                &specs,
+            )
+            .expect("remote render.frame");
+        assert_eq!(res["frame"], 7);
+        assert_eq!(res["width"], 16);
+        assert_eq!(res["height"], 16);
+        assert_eq!(std::fs::read(&out).unwrap(), frame_png(16, 16, 7));
+        assert_eq!(exec_calls.load(Ordering::SeqCst), calls_before);
+        assert_eq!(local_only.load(Ordering::SeqCst), 0);
+        assert_eq!(engine.gpu_enabled(), before_gpu);
+        assert_eq!(last_cycles_device(), before_device);
+        assert_eq!(cycles_device_reason(), before_reason);
+        assert_eq!(std::fs::read_dir(&slot_dir).unwrap().count(), 0);
+        {
+            let specs = recorded.lock().unwrap();
+            assert_eq!(specs.len(), 1);
+            assert_eq!(specs[0].worker.as_deref(), Some(worker_id.as_str()));
+            assert_eq!(specs[0].recipe.device, expected_device);
+            assert_eq!(specs[0].frames, vec![7]);
+        }
+
+        let out_dir = dir.path().join(format!("remote-seq-{initial_gpu}"));
+        let res = reg
+            .dispatch(
+                "render.sequence",
+                &serde_json::json!({
+                    "frames": [3, 4],
+                    "out_dir": out_dir,
+                    "width": 16,
+                    "height": 16,
+                    "samples": 1,
+                    "chunk_size": 1,
+                    "engine": "CYCLES",
+                    "device": "GPU",
+                    "worker": "studio-gpu",
+                }),
+                &mut engine,
+                &mut state,
+                &mut config,
+                &specs,
+            )
+            .expect("remote render.sequence");
+        assert_eq!(res["frame_count"], 2);
+        for frame in [3, 4] {
+            assert_eq!(
+                std::fs::read(out_dir.join(format!("frame_{frame:04}.png"))).unwrap(),
+                frame_png(16, 16, frame)
+            );
+        }
+        assert_eq!(exec_calls.load(Ordering::SeqCst), calls_before);
+        assert_eq!(local_only.load(Ordering::SeqCst), 0);
+        assert_eq!(engine.gpu_enabled(), before_gpu);
+        assert_eq!(last_cycles_device(), before_device);
+        assert_eq!(cycles_device_reason(), before_reason);
+        assert_eq!(std::fs::read_dir(&slot_dir).unwrap().count(), 0);
+        {
+            let specs = recorded.lock().unwrap();
+            assert_eq!(specs.len(), 2);
+            assert_eq!(specs[1].worker.as_deref(), Some(worker_id.as_str()));
+            assert_eq!(specs[1].recipe.device, expected_device);
+            assert_eq!(specs[1].frames, vec![3, 4]);
+        }
+    }
+
+    let mut reset = NativeEngine::new().unwrap();
+    let _ = activate_cycles_device(&mut reset, "CPU");
+}

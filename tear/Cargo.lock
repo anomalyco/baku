@@ -193,6 +193,7 @@ dependencies = [
  "ba-commands",
  "ba-core",
  "ba-edit",
+ "ba-ext",
  "ba-fluid-gpu",
  "ba-imaging",
  "ba-mcp",

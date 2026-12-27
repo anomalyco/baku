@@ -480,3 +480,726 @@ fn p_fbx_4_euler_continuity_equivalence() {
     })
     .check();
 }
+
+// ---------------------------------------------------------------------------
+// Adversarial FBX properties: multi-UV, skinned rig, unicode, mirroring and corruption
+// ---------------------------------------------------------------------------
+
+fn det3(m: &ufbx::Matrix) -> f64 {
+    m.m00 * (m.m11 * m.m22 - m.m12 * m.m21) - m.m01 * (m.m10 * m.m22 - m.m12 * m.m20)
+        + m.m02 * (m.m10 * m.m21 - m.m11 * m.m20)
+}
+
+#[tear_pbt::test]
+fn p_fbx_5_multi_uv_unicode_and_mirrored_scale() {
+    let input = r#gen::tuple((
+        r#gen::tuple((unit_f64(), unit_f64())),
+        r#gen::tuple((unit_f64(), unit_f64())),
+        r#gen::tuple((unit_f64(), unit_f64())),
+    ));
+    property(input, |_cx, (uv_a, uv_b, uv_c)| {
+        let verts = [
+            Vec3 {
+                x: -1.0,
+                y: -0.5,
+                z: 0.25,
+            },
+            Vec3 {
+                x: 1.0,
+                y: -0.5,
+                z: -0.25,
+            },
+            Vec3 {
+                x: 1.5,
+                y: 0.75,
+                z: 0.5,
+            },
+            Vec3 {
+                x: -0.75,
+                y: 1.25,
+                z: -0.5,
+            },
+            Vec3 {
+                x: 0.25,
+                y: 0.5,
+                z: 1.0,
+            },
+        ];
+        let indices = [0i32, 1, 2, 3, 0, 2, 4];
+        let offsets = [0i32, 4, 7];
+        let set_value = |set: usize, index: usize| -> (f64, f64) {
+            let base = [uv_a, uv_b, uv_c][set];
+            let jitter = ((set * 7 + index * 3) % 11) as f64 * 0.01;
+            ((base.0 + jitter) % 1.0, (base.1 + jitter * 0.5) % 1.0)
+        };
+        let mut uvs = [Vec::new(), Vec::new(), Vec::new()];
+        for (set, set_uvs) in uvs.iter_mut().enumerate() {
+            for index in 0..indices.len() {
+                let (u, v) = set_value(set, index);
+                set_uvs.push(Vec2 { x: u, y: v });
+            }
+        }
+        let mut s = Scene::new(true).unwrap();
+        s.set_coordinate_axes(CoordinateAxes {
+            right: CoordinateAxis::PositiveX,
+            up: CoordinateAxis::PositiveY,
+            front: CoordinateAxis::PositiveZ,
+        });
+        s.set_unit_scale_factor(1.0);
+        s.set_time_mode(TimeMode::Fps24);
+
+        let parent = s.create_node("Parent_ñ");
+        s.node_set_translation(
+            parent,
+            Vec3 {
+                x: 0.25,
+                y: -0.5,
+                z: 1.0,
+            },
+        );
+        let mirror = s.create_node("Mirror_片");
+        s.node_set_parent(mirror, parent);
+        s.node_set_scaling(
+            mirror,
+            Vec3 {
+                x: -2.0,
+                y: 1.5,
+                z: 0.5,
+            },
+        );
+        s.node_set_rotation(
+            mirror,
+            Vec3 {
+                x: 10.0,
+                y: -20.0,
+                z: 30.0,
+            },
+        );
+        let mesh = s.create_mesh("Mesh_片");
+        s.mesh_add_instance(mesh, mirror);
+        s.mesh_set_vertices(mesh, &verts);
+        s.mesh_set_polygons(mesh, &indices, &offsets).unwrap();
+        s.mesh_set_uvs(
+            mesh,
+            0,
+            "UVMap_ñ",
+            &uvs[0],
+            AttributeMapping::PolygonVertex,
+        );
+        s.mesh_set_uvs(
+            mesh,
+            1,
+            "UVMap_骨",
+            &uvs[1],
+            AttributeMapping::PolygonVertex,
+        );
+        s.mesh_set_uvs(
+            mesh,
+            2,
+            "UVMap_片",
+            &uvs[2],
+            AttributeMapping::PolygonVertex,
+        );
+        let dup_a = s.create_node("Dup_骨");
+        s.node_set_parent(dup_a, parent);
+        let dup_b = s.create_node("Dup_骨");
+        s.node_set_parent(dup_b, parent);
+        s.node_set_translation(
+            dup_b,
+            Vec3 {
+                x: 3.0,
+                y: 0.0,
+                z: 0.0,
+            },
+        );
+        s.prepare(false);
+        prop_assert!(s.take_errors().is_empty());
+        let bytes = s
+            .save_memory(FBX_VERSION_7400, false, Some(BLENDER_COMPAT_CREATOR))
+            .unwrap();
+        let loaded = load_fbx(&bytes);
+
+        let duplicates = loaded
+            .nodes
+            .iter()
+            .filter(|node| {
+                let name: &str = node.element.name.as_ref();
+                name == "Dup_骨"
+            })
+            .collect::<Vec<_>>();
+        prop_assert_eq!(duplicates.len(), 2);
+        prop_assert!(duplicates.iter().all(|node| {
+            node.parent
+                .as_ref()
+                .is_some_and(|parent| {
+                    let name: &str = parent.element.name.as_ref();
+                    name == "Parent_ñ"
+                })
+        }));
+        prop_assert!(loaded.find_node("Parent_ñ").is_some());
+        let mirror_node = loaded.find_node("Mirror_片").expect("mirror node missing");
+        let mirror_mesh_name: &str = mirror_node
+            .mesh
+            .as_ref()
+            .expect("mirror node carries its mesh")
+            .element
+            .name
+            .as_ref();
+        prop_assert_eq!(mirror_mesh_name, "Mesh_片");
+        prop_assert!(
+            det3(&mirror_node.node_to_world) < 0.0,
+            "mirrored node must keep a negative determinant: {:?}",
+            mirror_node.node_to_world
+        );
+        let scale = mirror_node.local_transform.scale;
+        prop_assert!((scale.x + 2.0).abs() < 1e-5, "scale {scale:?}");
+        prop_assert!((scale.y - 1.5).abs() < 1e-5, "scale {scale:?}");
+        prop_assert!((scale.z - 0.5).abs() < 1e-5, "scale {scale:?}");
+        prop_assert!((det3(&mirror_node.node_to_world) + 1.5).abs() < 1e-4);
+
+        prop_assert_eq!(loaded.meshes.len(), 1);
+        let lm = &loaded.meshes[0];
+        prop_assert_eq!(lm.num_vertices, verts.len());
+        prop_assert_eq!(lm.num_faces, 2);
+        prop_assert_eq!(lm.num_indices, indices.len());
+        for (i, v) in verts.iter().enumerate() {
+            let lv = lm.vertices[i];
+            prop_assert!(
+                (lv.x - v.x).abs() < 1e-5
+                    && (lv.y - v.y).abs() < 1e-5
+                    && (lv.z - v.z).abs() < 1e-5
+            );
+        }
+        prop_assert_eq!(lm.uv_sets.len(), 3);
+        let names: Vec<String> = lm
+            .uv_sets
+            .iter()
+            .map(|set| {
+                let name: &str = set.name.as_ref();
+                name.to_owned()
+            })
+            .collect();
+        prop_assert_eq!(names, vec!["UVMap_ñ", "UVMap_骨", "UVMap_片"]);
+        for set in 0..3 {
+            for (index, expected) in uvs[set].iter().enumerate() {
+                let got = lm.uv_sets[set].vertex_uv[index];
+                prop_assert!(
+                    (got.x - expected.x).abs() < 1e-5 && (got.y - expected.y).abs() < 1e-5,
+                    "UV set {set} corner {index}: got ({}, {}), expected ({}, {})",
+                    got.x,
+                    got.y,
+                    expected.x,
+                    expected.y
+                );
+            }
+        }
+
+        let model = ba_commands::native_assets_ops::fbx::read(&bytes).unwrap();
+        prop_assert_eq!(model.meshes.len(), 1);
+        let mesh_back = &model.meshes[0];
+        prop_assert_eq!(mesh_back.name.as_str(), "Mirror_片");
+        prop_assert_eq!(mesh_back.corners.len(), indices.len());
+        prop_assert_eq!(mesh_back.uvs.len(), indices.len());
+        for (index, expected) in uvs[0].iter().enumerate() {
+            let got = mesh_back.uvs[index];
+            prop_assert!(
+                (got[0] as f64 - expected.x).abs() < 1e-5
+                    && (got[1] as f64 - expected.y).abs() < 1e-5
+            );
+        }
+        prop_assert_eq!(mesh_back.extra_uvs.len(), 2);
+        prop_assert_eq!(mesh_back.extra_uvs[0].0.as_str(), "UVMap_骨");
+        prop_assert_eq!(mesh_back.extra_uvs[1].0.as_str(), "UVMap_片");
+        for (slot, set) in [(0usize, 1usize), (1usize, 2usize)] {
+            let values = &mesh_back.extra_uvs[slot].1;
+            prop_assert_eq!(values.len(), indices.len());
+            for (index, expected) in uvs[set].iter().enumerate() {
+                let got = values[index];
+                prop_assert!(
+                    (got[0] as f64 - expected.x).abs() < 1e-5
+                        && (got[1] as f64 - expected.y).abs() < 1e-5
+                );
+            }
+        }
+    })
+    .property_id("P-FBX-5")
+    .title("Three independent UV sets, unicode names, duplicate nodes and mirrored scale round-trip through FBX")
+    .seed(0xF8B5)
+    .runs(8)
+    .check();
+}
+
+#[tear_pbt::test]
+fn p_fbx_6_four_bone_skin_hierarchy_and_weights() {
+    let input = r#gen::tuple((
+        r#gen::tuple((coord(), coord(), coord())),
+        r#gen::tuple((coord(), coord(), coord())),
+        r#gen::tuple((coord(), coord(), coord())),
+        r#gen::tuple((coord(), coord(), coord())),
+        r#gen::i32_range(1..=9),
+        r#gen::i32_range(1..=9),
+    ));
+    property(
+        input,
+        |_cx, (d0, d1, d2, d3, a, b)| {
+            let displacements = [
+                Vec3 {
+                    x: d0.0,
+                    y: d0.1,
+                    z: d0.2,
+                },
+                Vec3 {
+                    x: d1.0,
+                    y: d1.1,
+                    z: d1.2,
+                },
+                Vec3 {
+                    x: d2.0,
+                    y: d2.1,
+                    z: d2.2,
+                },
+                Vec3 {
+                    x: d3.0,
+                    y: d3.1,
+                    z: d3.2,
+                },
+            ];
+            let verts = [
+                Vec3 {
+                    x: 0.0,
+                    y: 0.0,
+                    z: 0.0,
+                },
+                Vec3 {
+                    x: 1.0,
+                    y: 0.0,
+                    z: 0.0,
+                },
+                Vec3 {
+                    x: 1.0,
+                    y: 1.0,
+                    z: 0.0,
+                },
+                Vec3 {
+                    x: 0.0,
+                    y: 1.0,
+                    z: 0.0,
+                },
+            ];
+            let raw = [a as f32, b as f32, ((a + b) % 7 + 1) as f32, ((a * 2 + b) % 5 + 1) as f32];
+            let weights: Vec<Vec<f32>> = (0..4)
+                .map(|vertex| {
+                    let mut row: Vec<f32> = (0..4)
+                        .map(|bone| raw[(bone + vertex) % 4] + 0.1 * (bone as f32))
+                        .collect();
+                    let sum: f32 = row.iter().sum();
+                    for weight in &mut row {
+                        *weight /= sum;
+                    }
+                    row
+                })
+                .collect();
+            let bone_names = ["Root_ñ", "Mid_骨", "Tip_é", "Leaf_片"];
+
+            let mut s = Scene::new(true).unwrap();
+            s.set_coordinate_axes(CoordinateAxes {
+                right: CoordinateAxis::PositiveX,
+                up: CoordinateAxis::PositiveY,
+                front: CoordinateAxis::PositiveZ,
+            });
+            s.set_unit_scale_factor(1.0);
+            s.set_time_mode(TimeMode::Fps24);
+
+            let mesh_node = s.create_node("Skinned_片");
+            let mesh = s.create_mesh("Skinned_片");
+            s.mesh_add_instance(mesh, mesh_node);
+            s.mesh_set_vertices(mesh, &verts);
+            s.mesh_set_polygons(mesh, &[0, 1, 2, 3], &[0, 4]).unwrap();
+            let mut bone_nodes = Vec::new();
+            for (index, name) in bone_names.iter().enumerate() {
+                let node = s.create_node(name);
+                s.create_bone(BoneType::LimbNode, node, name);
+                if index > 0 {
+                    s.node_set_parent(node, bone_nodes[index - 1]);
+                }
+                bone_nodes.push(node);
+            }
+            let skin = s.create_skin_deformer(mesh, "Skin_ñ");
+            s.skin_deformer_set_skinning_type(skin, SkinningType::Linear);
+            for (bone, node) in bone_nodes.iter().enumerate() {
+                let cluster = s.create_skin_cluster(skin, *node, bone_names[bone]);
+                let indices: Vec<i32> = (0..4).collect();
+                let bone_weights: Vec<f64> = (0..4)
+                    .map(|vertex| f64::from(weights[vertex][bone]))
+                    .collect();
+                s.skin_cluster_set_weights(cluster, &indices, &bone_weights)
+                    .unwrap();
+                s.skin_cluster_set_transform(cluster, Matrix::IDENTITY);
+                s.skin_cluster_set_link_transform(cluster, Matrix::IDENTITY);
+            }
+            let stack = s.create_anim_stack("Anim");
+            let layer = s.create_anim_layer(stack, "Layer");
+            for (bone, node) in bone_nodes.iter().enumerate() {
+                let prop = s.node_animate_translation(*node, layer).unwrap();
+                s.anim_add_keyframe_vec3(prop, 0, Vec3::default(), KEYFRAME_LINEAR);
+                s.anim_add_keyframe_vec3(prop, KTIME_SECOND, displacements[bone], KEYFRAME_LINEAR);
+                s.anim_finish_keyframes(prop);
+            }
+            s.prepare(true);
+            prop_assert!(s.take_errors().is_empty());
+            let bytes = s
+                .save_memory(FBX_VERSION_7400, false, Some(BLENDER_COMPAT_CREATOR))
+                .unwrap();
+            let loaded = load_fbx(&bytes);
+            prop_assert_eq!(loaded.meshes.len(), 1);
+            let lm = &loaded.meshes[0];
+            prop_assert_eq!(lm.num_vertices, 4);
+            prop_assert_eq!(lm.num_faces, 1);
+            prop_assert_eq!(lm.num_indices, 4);
+            prop_assert_eq!(lm.skin_deformers.len(), 1);
+            let deformer = &lm.skin_deformers[0];
+            prop_assert_eq!(deformer.clusters.len(), 4);
+            for (parent, child) in [(0usize, 1usize), (1, 2), (2, 3)] {
+                let expected: &str = bone_names[parent];
+                let child_node = loaded.find_node(bone_names[child]).unwrap();
+                let parent_name: &str = child_node
+                    .parent
+                    .as_ref()
+                    .expect("child bone has no parent")
+                    .element
+                    .name
+                    .as_ref();
+                prop_assert_eq!(parent_name, expected);
+            }
+            for (bone, name) in bone_names.iter().enumerate() {
+                let cluster = deformer
+                    .clusters
+                    .iter()
+                    .find(|cluster| {
+                        cluster
+                            .bone_node
+                            .as_ref()
+                            .is_some_and(|node| {
+                                let cluster_bone: &str = node.element.name.as_ref();
+                                cluster_bone == *name
+                            })
+                    })
+                    .unwrap_or_else(|| panic!("cluster for {name} missing"));
+                prop_assert_eq!(cluster.vertices.len(), 4);
+                prop_assert_eq!(cluster.weights.len(), 4);
+                for vertex in 0..4 {
+                    prop_assert_eq!(cluster.vertices[vertex] as usize, vertex);
+                    let got = cluster.weights[vertex] as f32;
+                    prop_assert!(
+                        (got - weights[vertex][bone]).abs() < 1e-6,
+                        "cluster {name} vertex {vertex}: got {got}, expected {}",
+                        weights[vertex][bone]
+                    );
+                }
+            }
+            let eval_opts = ufbx::EvaluateOpts {
+                evaluate_skinning: true,
+                ..Default::default()
+            };
+            let eval = ufbx::evaluate_scene(&loaded, &loaded.anim_stacks[0].anim, 0.5, eval_opts)
+                .unwrap();
+            let em = &eval.meshes[0];
+            let parents = [None, Some(0usize), Some(1), Some(2)];
+            for (vertex, v) in verts.iter().enumerate() {
+                let p = em.skinned_position[vertex];
+                let mut expected = [v.x, v.y, v.z];
+                for (bone, _) in displacements.iter().enumerate() {
+                    let mut world_disp = [0.0f64; 3];
+                    let mut ancestor = Some(bone);
+                    while let Some(current) = ancestor {
+                        let disp = displacements[current];
+                        world_disp[0] += 0.5 * disp.x;
+                        world_disp[1] += 0.5 * disp.y;
+                        world_disp[2] += 0.5 * disp.z;
+                        ancestor = parents[current];
+                    }
+                    let w = f64::from(weights[vertex][bone]);
+                    expected[0] += w * world_disp[0];
+                    expected[1] += w * world_disp[1];
+                    expected[2] += w * world_disp[2];
+                }
+                prop_assert!(
+                    (p.x - expected[0]).abs() < 1e-3
+                        && (p.y - expected[1]).abs() < 1e-3
+                        && (p.z - expected[2]).abs() < 1e-3,
+                    "vertex {vertex}: got {p:?}, expected {expected:?}"
+                );
+            }
+
+            let model = ba_commands::native_assets_ops::fbx::read(&bytes).unwrap();
+            prop_assert_eq!(model.skins.len(), 1);
+            let skin_model = &model.skins[0];
+            prop_assert_eq!(skin_model.joints.len(), 4);
+            let joint_names: Vec<&str> = skin_model
+                .joints
+                .iter()
+                .map(|joint| joint.name.as_str())
+                .collect();
+            for (expected_index, name) in bone_names.iter().enumerate() {
+                let slot = joint_names
+                    .iter()
+                    .position(|candidate| *candidate == *name)
+                    .unwrap();
+                let expected_parent = if expected_index == 0 {
+                    None
+                } else {
+                    Some(joint_names.iter().position(|candidate| *candidate == bone_names[expected_index - 1]).unwrap())
+                };
+                prop_assert_eq!(skin_model.joints[slot].parent, expected_parent);
+                let _ = slot;
+            }
+            prop_assert_eq!(model.meshes.len(), 1);
+            let mesh_model = &model.meshes[0];
+            prop_assert_eq!(mesh_model.weights.len(), 4);
+            for (vertex, held) in mesh_model.weights.iter().enumerate() {
+                prop_assert_eq!(held.len(), 4, "vertex {vertex} influences: {held:?}");
+                let total: f32 = held.iter().map(|(_, weight)| *weight).sum();
+                prop_assert!((total - 1.0).abs() < 1e-4, "vertex {vertex} weight sum {total}");
+                for (joint, weight) in held {
+                    let name = skin_model.joints[*joint as usize].name.as_str();
+                    let bone = bone_names.iter().position(|candidate| *candidate == name).unwrap();
+                    prop_assert!(
+                        (weight - weights[vertex][bone]).abs() < 1e-4,
+                        "vertex {vertex} joint {name}: got {weight}, expected {}",
+                        weights[vertex][bone]
+                    );
+                }
+            }
+        },
+    )
+    .property_id("P-FBX-6")
+    .title("Four-bone FBX skin hierarchy preserves non-ASCII joint names, four cluster weights summing to one and analytic linear-blend evaluation")
+    .seed(0xF8B6)
+    .runs(6)
+    .check();
+}
+
+#[test]
+fn p_fbx_7_degenerate_empty_and_corrupt_files_are_rejected() {
+    let mut s = Scene::new(true).unwrap();
+    s.set_coordinate_axes(CoordinateAxes {
+        right: CoordinateAxis::PositiveX,
+        up: CoordinateAxis::PositiveY,
+        front: CoordinateAxis::PositiveZ,
+    });
+    s.set_unit_scale_factor(1.0);
+    let mesh = s.create_mesh("Bad");
+    let node = s.create_node("Bad");
+    s.mesh_add_instance(mesh, node);
+    s.mesh_set_vertices(
+        mesh,
+        &[
+            Vec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            },
+            Vec3 {
+                x: 1.0,
+                y: 0.0,
+                z: 0.0,
+            },
+            Vec3 {
+                x: 0.0,
+                y: 1.0,
+                z: 0.0,
+            },
+        ],
+    );
+    assert!(
+        s.mesh_set_polygons(mesh, &[0, 1, 2], &[])
+            .unwrap_err()
+            .contains("face_offsets")
+    );
+    assert!(
+        s.mesh_set_polygons(mesh, &[0, 1, 2], &[0, 2])
+            .unwrap_err()
+            .contains("face_offsets")
+    );
+    assert!(
+        s.mesh_set_polygons(mesh, &[0, 1, 2], &[0, 4])
+            .unwrap_err()
+            .contains("face_offsets")
+    );
+    assert!(
+        s.mesh_set_polygons(mesh, &[0, -1, 2], &[0, 3])
+            .unwrap_err()
+            .contains("non-negative")
+    );
+
+    // An empty mesh (no polygons) must not become a loadable polygon mesh.
+    let mut empty = Scene::new(true).unwrap();
+    empty.set_coordinate_axes(CoordinateAxes {
+        right: CoordinateAxis::PositiveX,
+        up: CoordinateAxis::PositiveY,
+        front: CoordinateAxis::PositiveZ,
+    });
+    empty.set_unit_scale_factor(1.0);
+    let empty_node = empty.create_node("Empty");
+    let empty_mesh = empty.create_mesh("Empty");
+    empty.mesh_add_instance(empty_mesh, empty_node);
+    empty.mesh_set_vertices(
+        empty_mesh,
+        &[
+            Vec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            },
+            Vec3 {
+                x: 1.0,
+                y: 0.0,
+                z: 0.0,
+            },
+            Vec3 {
+                x: 0.0,
+                y: 1.0,
+                z: 0.0,
+            },
+        ],
+    );
+    empty.prepare(false);
+    let empty_rejected =
+        match empty.save_memory(FBX_VERSION_7400, false, Some(BLENDER_COMPAT_CREATOR)) {
+            Ok(bytes) => {
+                ufbx::load_memory(&bytes, ufbx::LoadOpts::default()).is_err()
+                    || ba_commands::native_assets_ops::fbx::read(&bytes).is_err()
+            }
+            Err(_) => true,
+        };
+    assert!(
+        empty_rejected,
+        "an empty mesh was accepted as an FBX polygon mesh"
+    );
+
+    // A mesh whose only face repeats a vertex collapses to no polygon mesh.
+    let mut degenerate = Scene::new(true).unwrap();
+    degenerate.set_coordinate_axes(CoordinateAxes {
+        right: CoordinateAxis::PositiveX,
+        up: CoordinateAxis::PositiveY,
+        front: CoordinateAxis::PositiveZ,
+    });
+    degenerate.set_unit_scale_factor(1.0);
+    let degenerate_node = degenerate.create_node("Degenerate");
+    let degenerate_mesh = degenerate.create_mesh("Degenerate");
+    degenerate.mesh_add_instance(degenerate_mesh, degenerate_node);
+    degenerate.mesh_set_vertices(
+        degenerate_mesh,
+        &[
+            Vec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            },
+            Vec3 {
+                x: 1.0,
+                y: 0.0,
+                z: 0.0,
+            },
+            Vec3 {
+                x: 0.0,
+                y: 1.0,
+                z: 0.0,
+            },
+        ],
+    );
+    degenerate
+        .mesh_set_polygons(degenerate_mesh, &[0, 0, 1], &[0, 3])
+        .unwrap();
+    degenerate.prepare(false);
+    let degenerate_rejected =
+        match degenerate.save_memory(FBX_VERSION_7400, false, Some(BLENDER_COMPAT_CREATOR)) {
+            Ok(bytes) => ba_commands::native_assets_ops::fbx::read(&bytes).is_err(),
+            Err(_) => true,
+        };
+    assert!(
+        degenerate_rejected,
+        "a degenerate-only mesh was accepted as an FBX polygon mesh"
+    );
+
+    let mut valid = Scene::new(true).unwrap();
+    valid.set_coordinate_axes(CoordinateAxes {
+        right: CoordinateAxis::PositiveX,
+        up: CoordinateAxis::PositiveY,
+        front: CoordinateAxis::PositiveZ,
+    });
+    valid.set_unit_scale_factor(1.0);
+    let good_node = valid.create_node("Good");
+    let good_mesh = valid.create_mesh("Good");
+    valid.mesh_add_instance(good_mesh, good_node);
+    valid.mesh_set_vertices(
+        good_mesh,
+        &[
+            Vec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            },
+            Vec3 {
+                x: 1.0,
+                y: 0.0,
+                z: 0.0,
+            },
+            Vec3 {
+                x: 0.0,
+                y: 1.0,
+                z: 0.0,
+            },
+        ],
+    );
+    valid
+        .mesh_set_polygons(good_mesh, &[0, 1, 2], &[0, 3])
+        .unwrap();
+    valid.prepare(false);
+    let valid_bytes = valid
+        .save_memory(FBX_VERSION_7400, false, Some(BLENDER_COMPAT_CREATOR))
+        .unwrap();
+    assert!(
+        ba_commands::native_assets_ops::fbx::read(&valid_bytes).is_ok(),
+        "valid control fixture must load"
+    );
+
+    let mut corrupt = vec![("empty.fbx", Vec::new())];
+    corrupt.push((
+        "short.fbx",
+        valid_bytes[..20.min(valid_bytes.len())].to_vec(),
+    ));
+    corrupt.push(("half.fbx", valid_bytes[..valid_bytes.len() / 2].to_vec()));
+    corrupt.push(("magic.fbx", {
+        let mut bytes = valid_bytes.clone();
+        bytes[0] = b'X';
+        bytes
+    }));
+    corrupt.push(("version.fbx", {
+        let mut bytes = valid_bytes.clone();
+        if bytes.len() >= 27 {
+            bytes[23..27].copy_from_slice(&999_999u32.to_le_bytes());
+        }
+        bytes
+    }));
+    corrupt.push(("tail.fbx", {
+        let mut bytes = valid_bytes.clone();
+        let cut = bytes.len() * 3 / 4;
+        bytes.truncate(cut);
+        bytes
+    }));
+    for (name, bytes) in corrupt {
+        let opts = ufbx::LoadOpts {
+            index_error_handling: ufbx::IndexErrorHandling::AbortLoading,
+            ..Default::default()
+        };
+        assert!(
+            ufbx::load_memory(&bytes, opts).is_err(),
+            "{name} unexpectedly loaded through ufbx"
+        );
+        assert!(
+            ba_commands::native_assets_ops::fbx::read(&bytes).is_err(),
+            "{name} unexpectedly loaded through the Baku FBX reader"
+        );
+    }
+}

@@ -601,3 +601,605 @@ fn m_edit_project_history_and_presentation() {
     ])
     .check();
 }
+
+fn linear_to_code(value: f32) -> u8 {
+    let v = value.max(0.0);
+    let s = if v <= 0.003_130_8 {
+        12.92 * v
+    } else {
+        1.055 * v.powf(1. / 2.4) - 0.055
+    };
+    (s.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+fn sheet_palette(index: usize) -> [u8; 3] {
+    const PALETTE: [[u8; 3]; 13] = [
+        [220, 40, 40],
+        [40, 200, 80],
+        [50, 80, 230],
+        [230, 180, 30],
+        [180, 50, 210],
+        [30, 200, 210],
+        [240, 120, 40],
+        [120, 80, 40],
+        [80, 220, 160],
+        [200, 100, 160],
+        [90, 160, 240],
+        [210, 210, 90],
+        [150, 150, 150],
+    ];
+    PALETTE[index % PALETTE.len()]
+}
+
+fn sheet_tile(index: usize, width: u32, height: u32, label: Option<String>) -> ba_imaging::RgbTile {
+    let base = sheet_palette(index);
+    let accent = [base[0] / 2, base[1] / 2, base[2] / 2];
+    let mut rgb = Vec::with_capacity((width * height * 3) as usize);
+    for y in 0..height {
+        for x in 0..width {
+            let pixel = if x < 2 || y < 2 { accent } else { base };
+            rgb.extend_from_slice(&pixel);
+        }
+    }
+    ba_imaging::RgbTile {
+        width,
+        height,
+        rgb,
+        frame: index as i64 + 1,
+        label,
+        alpha: None,
+    }
+}
+
+/// A transparent-sky premultiplied EXR with AOV layers: alpha 0 must pass
+/// the background through, 0.5 edges must have no dark/bright fringe, HDR
+/// values above 1 must survive without clamping, and layers must be selectable.
+#[test]
+fn transparent_sky_exr_premultiplied_over_background_and_aovs() {
+    use ba_edit::Grade;
+    use ba_edit::compositor::{Blend, Frame, Layer, Plan};
+    use ba_imaging::{
+        ExrCodec, ExrDepth, ExrPass, ExrWindow, encode_exr_multilayer, exr_dimensions_from_bytes,
+        read_exr_rgba_from_bytes, verify_exr,
+    };
+    use std::sync::Arc;
+
+    let premult: Vec<[f32; 4]> = vec![
+        [0.0, 0.0, 0.0, 0.0],    // transparent sky
+        [0.4, 0.2, 0.1, 0.5],    // semi-transparent edge, associated RGB
+        [4.0, 2.0, 0.5, 1.0],    // opaque HDR highlight
+        [1.5, 0.75, 0.25, 0.25], // associated HDR edge
+    ];
+    let channel = |index: usize| -> Vec<f32> { premult.iter().map(|pixel| pixel[index]).collect() };
+    let passes = vec![
+        ExrPass {
+            name: "ViewLayer.Combined",
+            channels: vec![
+                ("R", channel(0)),
+                ("G", channel(1)),
+                ("B", channel(2)),
+                ("A", channel(3)),
+            ],
+        },
+        ExrPass {
+            name: "ViewLayer.Normal",
+            channels: vec![
+                ("R", vec![0.0, 1.0, 0.0, 0.0]),
+                ("G", vec![0.0, 0.0, 1.0, 0.0]),
+                ("B", vec![1.0, 0.0, 0.0, 1.0]),
+            ],
+        },
+        ExrPass {
+            name: "ViewLayer.Depth",
+            channels: vec![("Z", vec![1.0, 2.0, 3.0, 4.0])],
+        },
+    ];
+    let exr = encode_exr_multilayer(
+        &passes,
+        ExrDepth::Float,
+        ExrCodec::Zip,
+        ExrWindow::full(4, 1),
+    )
+    .unwrap();
+    assert_eq!(
+        exr_dimensions_from_bytes(&exr, Some("ViewLayer.Depth")).unwrap(),
+        [4, 1]
+    );
+    let verified = verify_exr(&exr, Some([4, 1]), |_| {}).unwrap();
+    assert_eq!(verified.display_size, [4, 1]);
+    assert!(verified.layers.iter().any(|l| l == "ViewLayer.Combined"));
+    assert!(verified.layers.iter().any(|l| l == "ViewLayer.Normal"));
+    let err = verify_exr(&exr, Some([4, 2]), |_| {}).unwrap_err();
+    assert!(err.contains("expected EXR dimensions"), "{err}");
+
+    let combined = read_exr_rgba_from_bytes(&exr, None).unwrap();
+    assert_eq!(combined.layer.as_deref(), Some("ViewLayer.Combined"));
+    assert!(combined.has_alpha);
+    assert_eq!(
+        combined.pixels, premult,
+        "HDR values preserved without clamping"
+    );
+    let normal = read_exr_rgba_from_bytes(&exr, Some("ViewLayer.Normal")).unwrap();
+    assert_eq!(normal.layer.as_deref(), Some("ViewLayer.Normal"));
+    assert!(!normal.has_alpha);
+    assert_eq!(normal.pixels[0], [0.0, 0.0, 1.0, 1.0]);
+    assert_eq!(normal.pixels[1], [1.0, 0.0, 0.0, 1.0]);
+    assert_eq!(normal.pixels[2], [0.0, 1.0, 0.0, 1.0]);
+    let depth = read_exr_rgba_from_bytes(&exr, Some("ViewLayer.Depth")).unwrap();
+    assert_eq!(
+        depth.pixels,
+        vec![
+            [1.0, 1.0, 1.0, 1.0],
+            [2.0, 2.0, 2.0, 1.0],
+            [3.0, 3.0, 3.0, 1.0],
+            [4.0, 4.0, 4.0, 1.0],
+        ]
+    );
+    let err = read_exr_rgba_from_bytes(&exr, Some("bogus")).unwrap_err();
+    assert!(
+        err.contains("bogus") && err.contains("ViewLayer.Normal"),
+        "{err}"
+    );
+
+    // Premultiplied RGBA over a non-black background.
+    let background = vec![[0.1f32, 0.25, 0.6, 1.0]; 4];
+    let plan = Plan::new([4, 1], [4, 1], Grade::default()).unwrap();
+    let frame = Frame {
+        a: &background,
+        b: &[],
+        blend: Blend::Single,
+    };
+    let base = plan.cpu(&frame).unwrap();
+    let layer = Layer {
+        pixels: Arc::new(combined.pixels.clone()),
+        size: [4, 1],
+        x: 0,
+        y: 0,
+        scale: 1.0,
+        opacity: 1.0,
+    };
+    let out = plan
+        .cpu_layers(&frame, std::slice::from_ref(&layer))
+        .unwrap();
+    for (i, pixel) in premult.iter().enumerate() {
+        let bg = background[i];
+        let alpha = pixel[3];
+        let expected = [
+            pixel[0] + bg[0] * (1.0 - alpha),
+            pixel[1] + bg[1] * (1.0 - alpha),
+            pixel[2] + bg[2] * (1.0 - alpha),
+        ];
+        let got = out.get_pixel(i as u32, 0).0;
+        for c in 0..3 {
+            let want = linear_to_code(expected[c]);
+            assert!(
+                got[c].abs_diff(want) <= 1,
+                "pixel {i} channel {c}: {} vs {want} (linear {expected:?})",
+                got[c]
+            );
+        }
+    }
+    assert_eq!(
+        out.get_pixel(0, 0),
+        base.get_pixel(0, 0),
+        "alpha=0 sky passes background"
+    );
+    // Semi-transparent edge stays in linear light: no double-darkened or
+    // un-premultiplied fringe.
+    let edge = out.get_pixel(1, 0).0;
+    assert!(edge[1] > linear_to_code(background[1][1]), "edge {edge:?}");
+    assert!(
+        edge[1] != linear_to_code(0.2 * 0.5 + 0.125),
+        "dark fringe {edge:?}"
+    );
+
+    // HDR emission must not be clamped before opacity is applied: 4.0 * 0.25
+    // stays above 1.0 instead of collapsing to 0.25 ("guard" only clamps at 65504).
+    let hdr = vec![[4.0f32, 2.0, 0.5, 1.0]];
+    let black = vec![[0.0f32; 4]];
+    let hdr_plan = Plan::new([1, 1], [1, 1], Grade::default()).unwrap();
+    let hdr_frame = Frame {
+        a: &black,
+        b: &[],
+        blend: Blend::Single,
+    };
+    let hdr_layer = Layer {
+        pixels: Arc::new(hdr),
+        size: [1, 1],
+        x: 0,
+        y: 0,
+        scale: 1.0,
+        opacity: 0.25,
+    };
+    let hdr_out = hdr_plan
+        .cpu_layers(&hdr_frame, std::slice::from_ref(&hdr_layer))
+        .unwrap();
+    let got = hdr_out.get_pixel(0, 0).0;
+    for (c, linear) in [1.0f32, 0.5, 0.125].into_iter().enumerate() {
+        assert!(
+            got[c].abs_diff(linear_to_code(linear)) <= 1,
+            "HDR channel {c}: {} vs {}",
+            got[c],
+            linear_to_code(linear)
+        );
+    }
+    assert!(got[0] > 200, "HDR highlight was clamped: {got:?}");
+}
+
+#[test]
+fn exr_nan_and_inf_pixels_are_rejected_not_composited() {
+    use ba_imaging::{
+        ExrChannels, ExrCodec, ExrDepth, ExrOptions, ExrWindow, encode_exr_single,
+        read_exr_rgba_from_bytes,
+    };
+    let init_project = |root: &Path, overlay: &str| {
+        let p = Project::open(root).unwrap().with_gpu(false);
+        p.init(
+            serde_json::from_value(json!({
+                "schema":"baku.edit/1","canvas":[4,4],"rate":[24,1],
+                "shots":{"s":{"pick":"v","takes":{"v":{"available":[0,1],"source":{"kind":"solid","rgb":[20,30,40]}}}}},
+                "clips":[{"id":"c","shot":"s","at":[0,1]}],
+                "overlays":[{"id":"bad","at":[0,1],"path":overlay}]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        p
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let bad = encode_exr_single(
+        &[[f32::NAN, 0.0, 0.0, 1.0], [0.0, f32::INFINITY, 0.0, 1.0]],
+        ExrOptions {
+            depth: ExrDepth::Float,
+            channels: ExrChannels::Rgba,
+            codec: ExrCodec::Zip,
+            window: ExrWindow::full(2, 1),
+        },
+    )
+    .unwrap();
+    let decoded = read_exr_rgba_from_bytes(&bad, None).unwrap();
+    assert!(!decoded.pixels[0][0].is_finite() && !decoded.pixels[1][1].is_finite());
+    fs::write(root.join("bad.exr"), &bad).unwrap();
+    let p = init_project(root, "bad.exr");
+    let err = p.export_take(&root.join("out"), None).unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(msg.contains("invalid EXR pixel"), "{msg}");
+
+    let dir2 = tempfile::tempdir().unwrap();
+    let root2 = dir2.path();
+    let bad_alpha = encode_exr_single(
+        &[[0.2, 0.3, 0.4, f32::INFINITY]],
+        ExrOptions {
+            depth: ExrDepth::Float,
+            channels: ExrChannels::Rgba,
+            codec: ExrCodec::Zip,
+            window: ExrWindow::full(1, 1),
+        },
+    )
+    .unwrap();
+    fs::write(root2.join("inf-alpha.exr"), &bad_alpha).unwrap();
+    let p2 = init_project(root2, "inf-alpha.exr");
+    let err = p2.export_take(&root2.join("out"), None).unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(msg.contains("invalid EXR pixel"), "{msg}");
+}
+
+#[test]
+fn exr_mismatched_layer_and_raster_dimensions_fail_loudly() {
+    use ba_edit::Grade;
+    use ba_edit::compositor::{Blend, Frame, Layer, Plan};
+    use ba_imaging::{ExrCodec, ExrDepth, ExrPass, ExrWindow, encode_exr_multilayer, verify_exr};
+
+    let err = encode_exr_multilayer(
+        &[
+            ExrPass {
+                name: "ViewLayer.Combined",
+                channels: vec![
+                    ("R", vec![1.0; 4]),
+                    ("G", vec![1.0; 4]),
+                    ("B", vec![1.0; 4]),
+                ],
+            },
+            ExrPass {
+                name: "ViewLayer.Depth",
+                channels: vec![("Z", vec![1.0; 3])],
+            },
+        ],
+        ExrDepth::Float,
+        ExrCodec::Zip,
+        ExrWindow::full(2, 2),
+    )
+    .unwrap_err();
+    assert!(err.contains("3 samples") && err.contains("2x2"), "{err}");
+
+    let good = encode_exr_multilayer(
+        &[ExrPass {
+            name: "ViewLayer.Combined",
+            channels: vec![
+                ("R", vec![1.0; 4]),
+                ("G", vec![1.0; 4]),
+                ("B", vec![1.0; 4]),
+            ],
+        }],
+        ExrDepth::Float,
+        ExrCodec::Zip,
+        ExrWindow::full(2, 2),
+    )
+    .unwrap();
+    let err = verify_exr(&good, Some([2, 3]), |_| {}).unwrap_err();
+    assert!(err.contains("expected EXR dimensions"), "{err}");
+
+    let a = vec![[0.1f32, 0.2, 0.3, 1.0]; 4];
+    let frame = Frame {
+        a: &a,
+        b: &[],
+        blend: Blend::Single,
+    };
+    let plan = Plan::new([2, 2], [2, 2], Grade::default()).unwrap();
+    let wrong_buffer = Layer {
+        pixels: vec![[1.0f32, 0.0, 0.0, 1.0]; 3].into(),
+        size: [2, 2],
+        x: 0,
+        y: 0,
+        scale: 1.0,
+        opacity: 1.0,
+    };
+    let err = plan.cpu_layers(&frame, &[wrong_buffer]).unwrap_err();
+    assert!(err.to_string().contains("wrong layer raster"), "{err:#}");
+    let wrong_size = Layer {
+        pixels: vec![[1.0f32, 0.0, 0.0, 1.0]; 4].into(),
+        size: [3, 2],
+        x: 0,
+        y: 0,
+        scale: 1.0,
+        opacity: 1.0,
+    };
+    let err = plan.cpu_layers(&frame, &[wrong_size]).unwrap_err();
+    assert!(err.to_string().contains("wrong layer raster"), "{err:#}");
+}
+
+#[test]
+fn contact_sheets_odd_counts_labels_and_mixed_aspects() {
+    use ba_imaging::{
+        ContactSheetOptions, DEFAULT_BACKGROUND, DEFAULT_LABEL_PLATE, LabelPosition, auto_cols,
+        compose_contact_sheet_image, compose_contact_sheet_rgb8, label_band_height,
+        title_strip_height,
+    };
+    let counts = [1usize, 2, 3, 5, 7, 13];
+    let cell = (48u32, 32u32);
+    let border = 2u32;
+    let scale = 1u32;
+    for count in counts {
+        for position in [
+            LabelPosition::Above,
+            LabelPosition::Over,
+            LabelPosition::None,
+        ] {
+            let title = (position == LabelPosition::Above)
+                .then(|| "Review — long title 30° 2× → …".to_string());
+            let options = ContactSheetOptions {
+                cols: 0,
+                border,
+                label_scale: scale,
+                cell: Some(cell),
+                title: title.clone(),
+                label_position: position,
+                ..Default::default()
+            };
+            let mut tiles = Vec::with_capacity(count);
+            for i in 0..count {
+                let (w, h) = if i.is_multiple_of(2) {
+                    (40, 16)
+                } else {
+                    (18, 30)
+                };
+                let label = match i % 5 {
+                    0 => Some(String::new()),
+                    1 => Some("very long label ".repeat(24)),
+                    2 => Some("café — 30° 2× → … \u{2603}".to_string()),
+                    3 => None,
+                    _ => Some(format!("shot {i}/{} — straight", i + 1)),
+                };
+                tiles.push(sheet_tile(i, w, h, label));
+            }
+            let distinct: std::collections::BTreeSet<_> = (0..count).map(sheet_palette).collect();
+            assert_eq!(distinct.len(), count);
+
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("sheet.png");
+            let info = compose_contact_sheet_rgb8(tiles.clone(), &options, &path).unwrap();
+            let cols = auto_cols(count);
+            let rows = count.div_ceil(cols);
+            let header = title_strip_height(title.as_deref(), scale);
+            let band = label_band_height(position, scale);
+            let expected_w = cols as u32 * cell.0 + (cols as u32 + 1) * border;
+            let expected_h = header + rows as u32 * (band + cell.1) + (rows as u32 + 1) * border;
+            assert_eq!(
+                (info.width, info.height),
+                (expected_w, expected_h),
+                "count {count} {position:?}"
+            );
+            assert_eq!((info.cols, info.rows), (cols as u32, rows as u32));
+            assert_eq!(info.tiles, count);
+            let png = image::open(&path).unwrap().to_rgb8();
+            assert_eq!(png.dimensions(), (expected_w, expected_h));
+            let in_memory = compose_contact_sheet_image(tiles.clone(), &options).unwrap();
+            assert_eq!(png.as_raw(), in_memory.as_raw());
+            if title.is_some() {
+                assert_eq!(png.get_pixel(0, 0).0, DEFAULT_LABEL_PLATE);
+            }
+            assert_eq!(info.cells.len(), count);
+            for (i, info_cell) in info.cells.iter().enumerate() {
+                let (w, h) = if i.is_multiple_of(2) {
+                    (40u32, 16u32)
+                } else {
+                    (18u32, 30u32)
+                };
+                let col = i % cols;
+                let row = i / cols;
+                let cell_x = border + col as u32 * (cell.0 + border);
+                let band_y = header + border + row as u32 * (band + cell.1 + border);
+                let cell_y = band_y + band;
+                let px = cell_x + (cell.0 - w) / 2;
+                let py = cell_y + (cell.1 - h) / 2;
+                assert_eq!(
+                    info_cell.rect,
+                    [px, py, w, h],
+                    "count {count} {position:?} cell {i}"
+                );
+                let base = sheet_palette(i);
+                let center = png.get_pixel(px + w / 2, py + h / 2).0;
+                assert_eq!(center, base, "tile {i} distinct non-blank center");
+                let corner = png.get_pixel(px + 1, py + h - 1).0;
+                assert_ne!(corner, center, "tile {i} structured pixels");
+                assert_ne!(center, DEFAULT_BACKGROUND);
+                if position == LabelPosition::Above {
+                    let mut changed = false;
+                    for y in band_y..band_y + band {
+                        for x in cell_x..cell_x + cell.0 {
+                            if png.get_pixel(x, y).0 != DEFAULT_BACKGROUND {
+                                changed = true;
+                            }
+                        }
+                    }
+                    assert!(changed, "missing label band count {count} cell {i}");
+                }
+                if position != LabelPosition::None {
+                    let gutter = cell_x - 1;
+                    let (y0, y1) = if band > 0 {
+                        (band_y, band_y + band)
+                    } else {
+                        (cell_y, cell_y + cell.1)
+                    };
+                    for y in y0..y1 {
+                        assert_eq!(
+                            png.get_pixel(gutter, y).0,
+                            DEFAULT_BACKGROUND,
+                            "label bleed count {count} {position:?} cell {i}"
+                        );
+                    }
+                }
+            }
+            let used_last = count - (rows - 1) * cols;
+            for col in used_last..cols {
+                let cell_x = border + col as u32 * (cell.0 + border);
+                let band_y = header + border + (rows - 1) as u32 * (band + cell.1 + border);
+                for y in band_y..band_y + band + cell.1 {
+                    for x in cell_x..cell_x + cell.0 {
+                        assert_eq!(
+                            png.get_pixel(x, y).0,
+                            DEFAULT_BACKGROUND,
+                            "empty cell count {count} {position:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let opts = ContactSheetOptions::default();
+    assert!(compose_contact_sheet_image(vec![], &opts).is_err());
+    let mut bad = sheet_tile(0, 8, 8, None);
+    bad.rgb.pop();
+    assert!(compose_contact_sheet_image(vec![bad], &opts).is_err());
+    let limited = ContactSheetOptions {
+        cell: Some((32, 32)),
+        ..Default::default()
+    };
+    assert!(compose_contact_sheet_image(vec![sheet_tile(0, 64, 64, None)], &limited).is_err());
+    let tiny = ContactSheetOptions {
+        max_pixels: 1,
+        ..Default::default()
+    };
+    assert!(compose_contact_sheet_image(vec![sheet_tile(0, 8, 8, None)], &tiny).is_err());
+    let alpha_opts = ContactSheetOptions {
+        alpha: true,
+        ..Default::default()
+    };
+    assert!(
+        compose_contact_sheet_rgb8(
+            vec![sheet_tile(0, 8, 8, None)],
+            &alpha_opts,
+            &dir.path().join("alpha.png")
+        )
+        .is_ok()
+    );
+    let mut bad_alpha = sheet_tile(0, 8, 8, None);
+    bad_alpha.alpha = Some(vec![255; 7]);
+    assert!(
+        compose_contact_sheet_rgb8(vec![bad_alpha], &alpha_opts, &dir.path().join("bad.png"))
+            .is_err()
+    );
+}
+
+#[test]
+fn evidence_sheets_handle_odd_frame_counts_and_mixed_frames() -> Result<()> {
+    use ba_imaging::{LabelPosition, label_band_height, title_strip_height};
+    use image::Rgb;
+    for frames in [1u32, 2, 3, 5, 7, 13] {
+        let dir = tempfile::tempdir()?;
+        let read = |frame: u32| -> Result<image::RgbImage> {
+            let (w, h) = if frame.is_multiple_of(2) {
+                (40, 20)
+            } else {
+                (20, 40)
+            };
+            let base = sheet_palette(frame as usize);
+            Ok(image::RgbImage::from_fn(w, h, |x, y| {
+                if x < 2 || y < 2 {
+                    Rgb([base[0] / 2, base[1] / 2, base[2] / 2])
+                } else {
+                    Rgb(base)
+                }
+            }))
+        };
+        let cuts = vec![0, frames / 2, frames - 1];
+        let beats = vec![0, frames - 1];
+        let evidence = ba_edit::evidence::sheets(dir.path(), frames, &cuts, &beats, read)?;
+        assert_eq!(evidence.frames, frames);
+        assert_eq!(evidence.contact.frames, (0..frames).collect::<Vec<u32>>());
+        let cols = usize::min(4, frames as usize);
+        let rows = (frames as usize).div_ceil(cols);
+        let header = title_strip_height(Some(&format!("contact 0-{}", frames - 1)), 2);
+        let band = label_band_height(LabelPosition::Above, 2);
+        let border = 2u32;
+        let cell = (320u32, 180u32);
+        let expected = (
+            cols as u32 * cell.0 + (cols as u32 + 1) * border,
+            header + rows as u32 * (band + cell.1) + (rows as u32 + 1) * border,
+        );
+        let png = image::open(dir.path().join(&evidence.contact.file))?.to_rgb8();
+        assert_eq!(png.dimensions(), expected, "frames {frames}");
+        for (i, &frame) in evidence.contact.frames.iter().enumerate() {
+            let (w, h) = if frame.is_multiple_of(2) {
+                (40u32, 20u32)
+            } else {
+                (20u32, 40u32)
+            };
+            let col = i % cols;
+            let row = i / cols;
+            let cell_x = border + col as u32 * (cell.0 + border);
+            let band_y = header + border + row as u32 * (band + cell.1 + border);
+            let cell_y = band_y + band;
+            let px = cell_x + (cell.0 - w) / 2;
+            let py = cell_y + (cell.1 - h) / 2;
+            let center = png.get_pixel(px + w / 2, py + h / 2).0;
+            assert_eq!(center, sheet_palette(frame as usize), "frame {frame}");
+        }
+        let unique_cuts: std::collections::BTreeSet<u32> = cuts.into_iter().collect();
+        assert_eq!(evidence.seams.len(), unique_cuts.len());
+        for page in evidence.seams.iter().chain(&evidence.beats) {
+            assert!(!page.frames.is_empty());
+            let metadata = fs::metadata(dir.path().join(&page.file))?;
+            assert!(metadata.len() > 0, "{}", page.file);
+            let page_png = image::open(dir.path().join(&page.file))?.to_rgb8();
+            assert!(page_png.width() > 0 && page_png.height() > 0);
+        }
+        assert_eq!(evidence.beats.len(), 1);
+        assert!(ba_edit::evidence::sheets(dir.path(), 0, &[], &[], read).is_err());
+        assert!(ba_edit::evidence::sheets(dir.path(), frames, &[frames], &[], read).is_err());
+        assert!(ba_edit::evidence::sheets(dir.path(), frames, &[], &[frames], read).is_err());
+    }
+    Ok(())
+}

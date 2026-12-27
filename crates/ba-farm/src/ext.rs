@@ -190,13 +190,19 @@ fn validate_rel_path(rel: &str) -> Result<PathBuf> {
         match comp {
             Component::Normal(seg) => {
                 let s = seg.to_str().context("non-UTF-8 bundle entry path")?;
-                ensure!(!s.is_empty() && s != "." && s != "..", "invalid path segment '{rel}'");
+                ensure!(
+                    !s.is_empty() && s != "." && s != "..",
+                    "invalid path segment '{rel}'"
+                );
                 out.push(seg);
             }
             _ => bail!("bundle entry path '{rel}' escapes extension root"),
         }
     }
-    ensure!(!out.as_os_str().is_empty(), "empty bundle entry path '{rel}'");
+    ensure!(
+        !out.as_os_str().is_empty(),
+        "empty bundle entry path '{rel}'"
+    );
     Ok(out)
 }
 
@@ -216,13 +222,51 @@ fn file_mode(path: &Path, is_lib: bool) -> u32 {
     0o644
 }
 
+fn canonical_bundle_root(root: &Path) -> Result<PathBuf> {
+    fs::canonicalize(root).with_context(|| format!("resolving extension root {}", root.display()))
+}
+
+fn ensure_manifest_confined(canonical_root: &Path, manifest_path: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(manifest_path)
+        .with_context(|| format!("stat {}", manifest_path.display()))?;
+    let target = match fs::canonicalize(manifest_path) {
+        Ok(target) => target,
+        Err(e) => bail!(
+            "symlink escape: dangling manifest symlink '{}' under extension root '{}': {e}",
+            manifest_path.display(),
+            canonical_root.display()
+        ),
+    };
+    if meta.file_type().is_symlink() {
+        ensure!(
+            target.starts_with(canonical_root),
+            "symlink escape: manifest symlink '{}' resolves to '{}' outside extension root '{}'",
+            manifest_path.display(),
+            target.display(),
+            canonical_root.display()
+        );
+    } else {
+        ensure!(
+            target.starts_with(canonical_root),
+            "extension manifest '{}' resolves to '{}' outside extension root '{}'",
+            manifest_path.display(),
+            target.display(),
+            canonical_root.display()
+        );
+    }
+    Ok(())
+}
+
 fn collect_tree(
     root: &Path,
     allowed_lib_ext: Option<&str>,
     files: &mut BTreeMap<String, (PathBuf, u32)>,
 ) -> Result<()> {
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
+    let canonical_root = canonical_bundle_root(root)?;
+    let mut visited_dirs = BTreeSet::new();
+    visited_dirs.insert(canonical_root.clone());
+    let mut stack = vec![(root.to_path_buf(), canonical_root.clone())];
+    while let Some((dir, _)) = stack.pop() {
         for entry in fs::read_dir(&dir).with_context(|| format!("reading {}", dir.display()))? {
             let entry = entry?;
             let name_os = entry.file_name();
@@ -233,9 +277,50 @@ fn collect_tree(
             let ft = entry.file_type()?;
             if ft.is_dir() {
                 if !is_skipped_dir(name) {
-                    stack.push(path);
+                    let canonical = fs::canonicalize(&path)
+                        .with_context(|| format!("resolving {}", path.display()))?;
+                    ensure!(
+                        canonical.starts_with(&canonical_root),
+                        "extension directory '{}' resolves to '{}' outside extension root '{}'",
+                        path.display(),
+                        canonical.display(),
+                        canonical_root.display()
+                    );
+                    if visited_dirs.insert(canonical.clone()) {
+                        stack.push((path, canonical));
+                    }
                 }
-            } else if ft.is_file() {
+                continue;
+            }
+            let is_file = if ft.is_symlink() {
+                let canonical = match fs::canonicalize(&path) {
+                    Ok(target) => target,
+                    Err(e) => bail!(
+                        "symlink escape: dangling symlink '{}' under extension root '{}': {e}",
+                        path.display(),
+                        canonical_root.display()
+                    ),
+                };
+                ensure!(
+                    canonical.starts_with(&canonical_root),
+                    "symlink escape: symlink '{}' resolves to '{}' outside extension root '{}'",
+                    path.display(),
+                    canonical.display(),
+                    canonical_root.display()
+                );
+                let target_meta = fs::metadata(&canonical)
+                    .with_context(|| format!("stat {}", canonical.display()))?;
+                if target_meta.is_dir() {
+                    if !is_skipped_dir(name) && visited_dirs.insert(canonical.clone()) {
+                        stack.push((path, canonical));
+                    }
+                    continue;
+                }
+                target_meta.is_file()
+            } else {
+                ft.is_file()
+            };
+            if is_file {
                 if name == ".ready" {
                     continue;
                 }
@@ -280,7 +365,8 @@ fn encode_bundle(
     out.extend_from_slice(&count.to_le_bytes());
     for (rel, (path, mode)) in files {
         validate_rel_path(rel)?;
-        let mut file = fs::File::open(path).with_context(|| format!("reading {}", path.display()))?;
+        let mut file =
+            fs::File::open(path).with_context(|| format!("reading {}", path.display()))?;
         let len = file
             .metadata()
             .with_context(|| format!("stat {}", path.display()))?
@@ -329,7 +415,8 @@ fn hash_bundle_files(
     let mut buf = [0u8; 64 * 1024];
     for (rel, (path, mode)) in files {
         validate_rel_path(rel)?;
-        let mut file = fs::File::open(path).with_context(|| format!("reading {}", path.display()))?;
+        let mut file =
+            fs::File::open(path).with_context(|| format!("reading {}", path.display()))?;
         let len = file
             .metadata()
             .with_context(|| format!("stat {}", path.display()))?
@@ -364,7 +451,9 @@ fn collect_binary_dir_files(
     target: &str,
     allow_generic: bool,
 ) -> Result<(NativeExtManifest, BundleFiles)> {
+    let canonical_root = canonical_bundle_root(root)?;
     let manifest_path = root.join("extension.toml");
+    ensure_manifest_confined(&canonical_root, &manifest_path)?;
     let manifest = parse_manifest_toml(&manifest_path)
         .with_context(|| format!("parsing {}", manifest_path.display()))?;
     let (_, lib_ext) =
@@ -382,6 +471,22 @@ fn collect_binary_dir_files(
             manifest.root_dir.display()
         )
     })?;
+    let raw_lib_path = lib_path;
+    let lib_path = match fs::canonicalize(&raw_lib_path) {
+        Ok(target) => target,
+        Err(e) => bail!(
+            "symlink escape: dangling library '{}' under extension root '{}': {e}",
+            raw_lib_path.display(),
+            canonical_root.display()
+        ),
+    };
+    ensure!(
+        lib_path.starts_with(&canonical_root),
+        "symlink escape: library '{}' resolves to '{}' outside extension root '{}'",
+        raw_lib_path.display(),
+        lib_path.display(),
+        canonical_root.display()
+    );
 
     let mut files = BTreeMap::new();
     files.insert(
@@ -446,7 +551,9 @@ pub fn pack_binary_dir(root: &Path, target: &str, allow_generic: bool) -> Result
 /// Pack a pure-Blood source extension directory into a deterministic,
 /// BLAKE3-hashed `BAEXTB01` source bundle.
 pub fn pack_source_dir(root: &Path) -> Result<PackedBundle> {
+    let canonical_root = canonical_bundle_root(root)?;
     let manifest_path = root.join("extension.toml");
+    ensure_manifest_confined(&canonical_root, &manifest_path)?;
     let manifest = parse_manifest_toml(&manifest_path)
         .with_context(|| format!("parsing {}", manifest_path.display()))?;
     ensure!(
@@ -474,7 +581,10 @@ pub fn parse_bundle(bytes: Vec<u8>) -> Result<PackedBundle> {
     let mut r = Reader(&bytes);
     ensure!(r.take(8)? == BUNDLE_MAGIC, "invalid BAEXTB01 magic");
     let version = r.u32()?;
-    ensure!(version == BUNDLE_VERSION, "unsupported BAEXTB01 version {version}");
+    ensure!(
+        version == BUNDLE_VERSION,
+        "unsupported BAEXTB01 version {version}"
+    );
     let kind = ExtBundleKind::from_u8(r.u8()?)?;
     let id = r.str()?;
     let ext_version = r.str()?;
@@ -513,7 +623,10 @@ pub fn safe_id_dir(id: &str) -> String {
         }
     }
     if out.is_empty() || out == "." || out == ".." {
-        format!("ext_{}", hex::encode(&blake3::hash(id.as_bytes()).as_bytes()[..8]))
+        format!(
+            "ext_{}",
+            hex::encode(&blake3::hash(id.as_bytes()).as_bytes()[..8])
+        )
     } else {
         out
     }
@@ -648,7 +761,10 @@ pub fn unpack_and_cache(
     let mut r = Reader(bytes);
     ensure!(r.take(8)? == BUNDLE_MAGIC, "invalid BAEXTB01 magic");
     let version = r.u32()?;
-    ensure!(version == BUNDLE_VERSION, "unsupported BAEXTB01 version {version}");
+    ensure!(
+        version == BUNDLE_VERSION,
+        "unsupported BAEXTB01 version {version}"
+    );
     let kind = ExtBundleKind::from_u8(r.u8()?)?;
     let id = r.str()?;
     let _ext_version = r.str()?;
@@ -659,8 +775,7 @@ pub fn unpack_and_cache(
     );
     let count = r.u32()? as usize;
 
-    fs::create_dir_all(cache_root)
-        .with_context(|| format!("creating {}", cache_root.display()))?;
+    fs::create_dir_all(cache_root).with_context(|| format!("creating {}", cache_root.display()))?;
     let nonce = hex::encode(crate::random::<8>());
     let tmp = cache_root.join(format!(
         ".tmp-ext-{}-{}-{nonce}",
@@ -875,7 +990,9 @@ fn compile_blood_source_in(ext_dir: &Path, cache_root: Option<&Path>) -> Result<
     })?;
     let target = host_target_triple();
     let out_lib = if manifest.library_name.contains('/') || manifest.library_name.contains('\\') {
-        ext_dir.join(validate_rel_path(&manifest.library_name.replace('\\', "/"))?)
+        ext_dir.join(validate_rel_path(
+            &manifest.library_name.replace('\\', "/"),
+        )?)
     } else {
         let fname = target_lib_filenames(&manifest.library_name, &target)
             .into_iter()
@@ -890,8 +1007,8 @@ fn compile_blood_source_in(ext_dir: &Path, cache_root: Option<&Path>) -> Result<
     cmd.args(["--no-color", "build"]);
     if entry.file_name().and_then(|n| n.to_str()) == Some("package.blood") {
         cmd.current_dir(entry.parent().unwrap_or(ext_dir));
-        let pkg_text = fs::read_to_string(&entry)
-            .with_context(|| format!("reading {}", entry.display()))?;
+        let pkg_text =
+            fs::read_to_string(&entry).with_context(|| format!("reading {}", entry.display()))?;
         let (has_entry, pkg_name) = parse_blood_package_header(&pkg_text);
         if !has_entry {
             if let Some(name) = pkg_name {
@@ -991,8 +1108,12 @@ impl ExtTail {
                 slices.push((bi, pos..pos + leaf.len()));
                 pos += leaf.len();
             }
-            offset = offset.checked_add(len).context("BAEXTE01 offset overflow")?;
-            total_len = total_len.checked_add(len).context("BAEXTE01 length overflow")?;
+            offset = offset
+                .checked_add(len)
+                .context("BAEXTE01 offset overflow")?;
+            total_len = total_len
+                .checked_add(len)
+                .context("BAEXTE01 length overflow")?;
         }
         let bundle_chunk_count = chunks.len();
         let index_len = u32::try_from(index.len()).context("BAEXTE01 index overflow")?;
@@ -1090,7 +1211,10 @@ pub fn strip_and_install_envelope(staged_path: &Path, cache_root: &Path) -> Resu
         cursor = end;
         entries.push((id, blake3, offset, len));
     }
-    ensure!(cursor == index_start, "unindexed bytes in BAEXTE01 envelope");
+    ensure!(
+        cursor == index_start,
+        "unindexed bytes in BAEXTE01 envelope"
+    );
     ensure!(r.0.is_empty(), "trailing bytes in BAEXTE01 index");
 
     let mut dirs = Vec::with_capacity(entries.len());
@@ -1368,7 +1492,11 @@ fn authoritative_local_binary_digest(
             .iter()
             .find(|s| s.target.as_deref() == Some(target))
             .or_else(|| matching.iter().find(|s| s.target.is_none()))
-            .or_else(|| matching.iter().find(|s| s.target.as_deref() == Some("source")))?;
+            .or_else(|| {
+                matching
+                    .iter()
+                    .find(|s| s.target.as_deref() == Some("source"))
+            })?;
         if first.target.as_deref() == Some("source") {
             return Some(None);
         }
@@ -1506,7 +1634,11 @@ fn resolve_one(
             prov.version.clone_from(&m.version);
         }
         if prov.source.is_empty() {
-            prov.source = m.source.clone().or_else(|| m.homepage.clone()).unwrap_or_default();
+            prov.source = m
+                .source
+                .clone()
+                .or_else(|| m.homepage.clone())
+                .unwrap_or_default();
         }
         if prov.repository.is_empty() {
             prov.repository = m.repository.clone().unwrap_or_default();
@@ -1602,10 +1734,19 @@ fn resolve_one(
     {
         let ver = version_opt.unwrap_or("latest");
         let candidates = [
-            (format!("{base}/{}/{ver}/{target}.baext", req.id), Some(target)),
-            (format!("{base}/{}/{ver}/{target}.tar.gz", req.id), Some(target)),
+            (
+                format!("{base}/{}/{ver}/{target}.baext", req.id),
+                Some(target),
+            ),
+            (
+                format!("{base}/{}/{ver}/{target}.tar.gz", req.id),
+                Some(target),
+            ),
             (format!("{base}/{}/{target}.baext", req.id), Some(target)),
-            (format!("{base}/{}/{ver}/source.baext", req.id), Some("source")),
+            (
+                format!("{base}/{}/{ver}/source.baext", req.id),
+                Some("source"),
+            ),
         ];
         for (url, hint) in candidates {
             if let Some(b) = try_source_spec(
@@ -1673,7 +1814,15 @@ fn try_source_spec(
     tried: &mut Vec<String>,
 ) -> Option<PackedBundle> {
     if let Some(file_path) = spec.strip_prefix("file://") {
-        return try_local_path(id, Path::new(file_path), hint, target, has_blood, opts, tried);
+        return try_local_path(
+            id,
+            Path::new(file_path),
+            hint,
+            target,
+            has_blood,
+            opts,
+            tried,
+        );
     }
     if spec.starts_with("http://") || spec.starts_with("https://") {
         if !opts.allow_network {
@@ -1789,9 +1938,7 @@ fn find_extension_root(dir: &Path, id: &str) -> Option<PathBuf> {
     children.sort();
     for child in &children {
         let m = child.join("extension.toml");
-        if m.is_file()
-            && parse_manifest_toml(&m).is_ok_and(|pm| pm.id == id)
-        {
+        if m.is_file() && parse_manifest_toml(&m).is_ok_and(|pm| pm.id == id) {
             return Some(child.clone());
         }
     }
@@ -1888,7 +2035,10 @@ fn fetch_url_cached(url: &str, cache_root: &Path) -> Result<PathBuf> {
         .timeout_connect(Some(Duration::from_secs(10)))
         .build();
     let agent: ureq::Agent = config.into();
-    let mut resp = agent.get(url).call().with_context(|| format!("GET {url}"))?;
+    let mut resp = agent
+        .get(url)
+        .call()
+        .with_context(|| format!("GET {url}"))?;
     let mut reader = resp.body_mut().as_reader();
     let tmp = cache_root.join(format!(".dl-{key}-{}.tmp", std::process::id()));
     let mut out = File::create(&tmp)?;
@@ -1949,7 +2099,10 @@ fn extract_tar_cached(archive_path: &Path, cache_root: &Path) -> Result<PathBuf>
     fs::write(tmp.join(".ready"), b"1")?;
     if fs::rename(&tmp, &dest).is_err() {
         let _ = fs::remove_dir_all(&tmp);
-        ensure!(dest.join(".ready").is_file(), "failed to stage extracted archive");
+        ensure!(
+            dest.join(".ready").is_file(),
+            "failed to stage extracted archive"
+        );
     }
     Ok(dest)
 }
@@ -1969,15 +2122,22 @@ fn try_git_source(
         tried.push(format!("git {repo}: skipped (offline mode)"));
         return None;
     }
-    let key_input = format!("{repo}\0{}\0{}", version.unwrap_or(""), commit.unwrap_or(""));
+    let key_input = format!(
+        "{repo}\0{}\0{}",
+        version.unwrap_or(""),
+        commit.unwrap_or("")
+    );
     let key = hex::encode(blake3::hash(key_input.as_bytes()).as_bytes());
     let dest = opts.fetch_cache.join(format!("git-{key}"));
     if !dest.join(".ready").is_file() {
         let _ = fs::create_dir_all(&opts.fetch_cache);
-        let tmp = opts.fetch_cache.join(format!(".git-{key}-{}", std::process::id()));
+        let tmp = opts
+            .fetch_cache
+            .join(format!(".git-{key}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         let mut cmd = Command::new("git");
-        cmd.env("GIT_TERMINAL_PROMPT", "0").args(["clone", "--depth", "1"]);
+        cmd.env("GIT_TERMINAL_PROMPT", "0")
+            .args(["clone", "--depth", "1"]);
         if commit.is_none()
             && let Some(v) = version
         {

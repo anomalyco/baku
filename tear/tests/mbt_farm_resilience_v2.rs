@@ -649,6 +649,7 @@ mod fanout {
             );
         }
         drop(job);
+
         for (worker, router, task) in lanes {
             task.abort();
             let _ = task.await;
@@ -656,5 +657,1041 @@ mod fanout {
             worker.shutdown().await?;
         }
         server.shutdown().await
+    }
+}
+
+mod resilience_extra {
+    use anyhow::{Context, Result, ensure};
+    use ba_farm::{
+        CancellationToken, Device, Product, Recipe, Unit,
+        broker::{Cohort, Event, Home, RawPeer, RunHandle},
+        endpoint::Network,
+        health::HealthStatus,
+        iroh::{EndpointAddr, EndpointId},
+        trust::{Role, Trust},
+        wire::Reason,
+        worker::{Renderer, Worker},
+    };
+    use ba_protocol::farm::RunSpec;
+    use std::{
+        collections::{BTreeMap, BTreeSet},
+        path::Path,
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
+    use tokio::{
+        sync::{Barrier, Notify},
+        task::JoinHandle,
+        time::{sleep, timeout},
+    };
+
+    const CPU_COHORT: Cohort = Cohort {
+        abi: [4; 32],
+        profile: [5; 32],
+        device: Device::Cpu,
+    };
+    const GEN: [u8; 16] = [0x5A; 16];
+    const NET: Network = Network {
+        relay: false,
+        mdns: false,
+        loopback: true,
+    };
+
+    fn render_png(frame: i32) -> Vec<u8> {
+        let shade = frame.rem_euclid(256) as u8;
+        let pixels = [shade, 7, 11, 255].repeat(16 * 16);
+        ba_imaging::encode_png_rgba8(16, 16, &pixels, ba_imaging::PngChannels::Rgba).unwrap()
+    }
+
+    fn check_png(frame: i32, png: &[u8]) -> Result<()> {
+        let image = image::load_from_memory(png)?.to_rgba8();
+        ensure!(
+            image.dimensions() == (16, 16),
+            "unexpected png dimensions for frame {frame}: {:?}",
+            image.dimensions()
+        );
+        let shade = frame.rem_euclid(256) as u8;
+        ensure!(
+            image.pixels().all(|p| p.0 == [shade, 7, 11, 255]),
+            "png pixels mismatch for frame {frame}"
+        );
+        Ok(())
+    }
+
+    fn spec(session: &str, worker: Option<&str>, frames: Vec<i32>) -> RunSpec {
+        RunSpec {
+            worker: worker.map(str::to_owned),
+            calibration: Default::default(),
+            session: session.into(),
+            job: None,
+            frames,
+            chunk_size: 1,
+            recipe: Recipe {
+                product: Product::Sequence,
+                device: Device::Cpu,
+                width: 16,
+                height: 16,
+                percentage: 100,
+                samples: 1,
+            },
+            extensions: Default::default(),
+        }
+    }
+
+    #[derive(Clone)]
+    struct RenderGate {
+        frame: i32,
+        started: Arc<AtomicBool>,
+        started_notify: Arc<Notify>,
+        release: Arc<Notify>,
+        consumed: Arc<AtomicBool>,
+    }
+
+    impl RenderGate {
+        fn new(frame: i32) -> Self {
+            Self {
+                frame,
+                started: Arc::new(AtomicBool::new(false)),
+                started_notify: Arc::new(Notify::new()),
+                release: Arc::new(Notify::new()),
+                consumed: Arc::new(AtomicBool::new(false)),
+            }
+        }
+
+        async fn wait_started(&self) -> Result<()> {
+            timeout(Duration::from_secs(15), async {
+                loop {
+                    let notified = self.started_notify.notified();
+                    if self.started.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    notified.await;
+                }
+            })
+            .await
+            .context("gated render did not start")?;
+            Ok(())
+        }
+
+        fn release(&self) {
+            self.release.notify_one();
+        }
+    }
+
+    #[derive(Clone)]
+    struct RecordingRenderer {
+        log: Arc<Mutex<Vec<i32>>>,
+        busy: Arc<AtomicBool>,
+        gate: Arc<Mutex<Option<RenderGate>>>,
+        renders: Arc<AtomicUsize>,
+    }
+
+    impl RecordingRenderer {
+        fn new() -> Self {
+            Self {
+                log: Arc::new(Mutex::new(Vec::new())),
+                busy: Arc::new(AtomicBool::new(false)),
+                gate: Arc::new(Mutex::new(None)),
+                renders: Arc::new(AtomicUsize::new(0)),
+            }
+        }
+
+        fn set_gate(&self, gate: RenderGate) {
+            *self.gate.lock().unwrap() = Some(gate);
+        }
+
+        fn log(&self) -> Vec<i32> {
+            self.log.lock().unwrap().clone()
+        }
+
+        fn renders(&self) -> usize {
+            self.renders.load(Ordering::SeqCst)
+        }
+
+        fn set_busy(&self, busy: bool) {
+            self.busy.store(busy, Ordering::SeqCst);
+        }
+    }
+
+    impl Renderer for RecordingRenderer {
+        fn busy(&self) -> bool {
+            self.busy.load(Ordering::SeqCst)
+        }
+
+        async fn render(
+            &self,
+            _scene: Arc<tempfile::TempPath>,
+            _recipe: Recipe,
+            unit: Unit,
+            stop: CancellationToken,
+        ) -> std::result::Result<Vec<u8>, Reason> {
+            self.renders.fetch_add(1, Ordering::SeqCst);
+            let gate = { self.gate.lock().unwrap().clone() };
+            if let Some(gate) = gate
+                && gate.frame == unit.frame
+                && !gate.consumed.swap(true, Ordering::SeqCst)
+            {
+                gate.started.store(true, Ordering::SeqCst);
+                gate.started_notify.notify_waiters();
+                tokio::select! {
+                    _ = stop.cancelled() => return Err(Reason::Cancelled),
+                    _ = gate.release.notified() => {}
+                }
+            }
+            self.log.lock().unwrap().push(unit.frame);
+            Ok(render_png(unit.frame))
+        }
+    }
+
+    async fn bind_worker<R: Renderer>(
+        root: &Path,
+        key_name: &str,
+        cache_name: &str,
+        renderer: R,
+    ) -> Result<Arc<Worker<R>>> {
+        Ok(Arc::new(
+            Worker::bind(
+                Trust::open(&root.join(key_name), Role::Worker)?,
+                NET,
+                root.join(cache_name),
+                CPU_COHORT,
+                renderer,
+            )
+            .await?,
+        ))
+    }
+
+    async fn attach_worker<R: Renderer>(
+        root: &Path,
+        key_name: &str,
+        home: &Home,
+        home_addr: EndpointAddr,
+        renderer: R,
+    ) -> Result<(Arc<Worker<R>>, JoinHandle<()>)> {
+        let worker = bind_worker(root, key_name, &format!("{key_name}-cache"), renderer).await?;
+        let invite = home
+            .host(worker.id(), GEN, home_addr)?
+            .context("expected pairing invite")?;
+        let session = worker.connect(Some(&invite.encode())).await?;
+        let handle = worker.clone();
+        let task = tokio::spawn(async move {
+            let _ = handle.serve(session).await;
+        });
+        Ok((worker, task))
+    }
+
+    async fn resume_worker<R: Renderer>(worker: &Arc<Worker<R>>) -> Result<JoinHandle<()>> {
+        let session = worker.connect(None).await?;
+        let handle = worker.clone();
+        Ok(tokio::spawn(async move {
+            let _ = handle.serve(session).await;
+        }))
+    }
+
+    async fn wait_until(what: &str, mut check: impl FnMut() -> bool) -> Result<()> {
+        timeout(Duration::from_secs(20), async {
+            loop {
+                if check() {
+                    break;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .with_context(|| format!("timed out waiting for {what}"))?;
+        Ok(())
+    }
+
+    fn peer_entry(home: &Home, id: EndpointId) -> Option<RawPeer> {
+        home.raw_peers()
+            .into_iter()
+            .find(|p| p.id == *id.as_bytes())
+    }
+
+    async fn wait_worker_idle(home: &Home, id: EndpointId) -> Result<()> {
+        timeout(Duration::from_secs(20), async {
+            loop {
+                if peer_entry(home, id).is_some_and(|p| p.state == "idle" && p.reason.is_none()) {
+                    break;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .with_context(|| {
+            format!(
+                "timed out waiting for worker {id} idle; last peer state: {:?}",
+                peer_entry(home, id)
+            )
+        })?;
+        Ok(())
+    }
+
+    async fn wait_peer_offline(home: &Home, id: EndpointId) -> Result<()> {
+        wait_until("peer offline", || {
+            peer_entry(home, id).is_none_or(|p| p.state == "offline")
+        })
+        .await
+    }
+
+    async fn drain_events(run: &mut RunHandle) -> Result<Vec<i32>> {
+        let mut frames = Vec::new();
+        let mut seen = BTreeSet::new();
+        loop {
+            match timeout(Duration::from_secs(25), run.next())
+                .await
+                .context("run stalled waiting for worker events")??
+            {
+                Event::Render { .. } => anyhow::bail!("unexpected local render request"),
+                Event::Verified { unit, png, .. } => {
+                    ensure!(
+                        seen.insert(unit.frame),
+                        "duplicate verified receipt for frame {}",
+                        unit.frame
+                    );
+                    check_png(unit.frame, &png)?;
+                    frames.push(unit.frame);
+                }
+                Event::Complete => break,
+            }
+        }
+        Ok(frames)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn pinned_worker_concurrent_fifo_admission_and_independent_progress() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let home = Home::new(
+            Trust::open(&root.join("fifo-home"), Role::Home)?,
+            root.join("fifo-runs"),
+            vec![CPU_COHORT],
+        )?;
+        let server = home.listen(NET).await?;
+        let addr = server.address()?;
+        let r1 = RecordingRenderer::new();
+        let r2 = RecordingRenderer::new();
+        let (w1, t1) = attach_worker(root, "fifo-w1", &home, addr.clone(), r1.clone()).await?;
+        let (w2, t2) = attach_worker(root, "fifo-w2", &home, addr, r2.clone()).await?;
+        let w1_id = w1.id();
+        let w2_id = w2.id();
+        let w1_str = w1_id.to_string();
+        let w2_str = w2_id.to_string();
+        wait_worker_idle(&home, w1_id).await?;
+        wait_worker_idle(&home, w2_id).await?;
+
+        let gate = RenderGate::new(100);
+        r1.set_gate(gate.clone());
+        let mut blocker = home
+            .start(
+                spec("fifo-blocker", Some(&w1_str), vec![100]),
+                GEN,
+                b"BLENDER-v300".to_vec(),
+            )?
+            .context("start blocker")?;
+        let blocker_task = tokio::spawn(async move {
+            let frames = drain_events(&mut blocker).await?;
+            Ok::<_, anyhow::Error>(frames)
+        });
+        gate.wait_started().await?;
+
+        let count = 8usize;
+        let waiter_id = |rank: usize| -> [u8; 16] {
+            let mut id = [0u8; 16];
+            id[0] = 0x21;
+            id[1] = rank as u8;
+            id
+        };
+        let barrier = Arc::new(Barrier::new(count));
+        let mut enqueue_tasks = Vec::with_capacity(count);
+        for rank in 0..count {
+            let home = home.clone();
+            let wid = w1_str.clone();
+            let barrier = barrier.clone();
+            let waiter = waiter_id(rank);
+            let session = format!("fifo-order-{rank}");
+            enqueue_tasks.push(tokio::spawn(async move {
+                barrier.wait().await;
+                let pos = home
+                    .enqueue_waiter_for_session(GEN, &session, &wid, waiter)
+                    .context("enqueue waiter")?;
+                Ok::<_, anyhow::Error>((rank, waiter, session, pos))
+            }));
+        }
+        let mut by_pos = BTreeMap::new();
+        for task in enqueue_tasks {
+            let (rank, waiter, session, pos) = task.await??;
+            ensure!(
+                by_pos.insert(pos, (rank, waiter, session)).is_none(),
+                "duplicate FIFO admission position {pos}"
+            );
+        }
+        ensure!(
+            by_pos.len() == count && (0..count).all(|p| by_pos.contains_key(&p)),
+            "FIFO positions were not contiguous 0..{count}: {:?}",
+            by_pos.keys().collect::<Vec<_>>()
+        );
+
+        let mut order_tasks = Vec::with_capacity(count);
+        for pos in (0..count).rev() {
+            let (rank, waiter, session) = by_pos[&pos].clone();
+            let home = home.clone();
+            let wid = w1_str.clone();
+            let poll = if pos == 0 {
+                Duration::from_millis(25)
+            } else {
+                Duration::from_millis(1)
+            };
+            let initial_delay = if pos == 0 {
+                Duration::from_millis(40)
+            } else {
+                Duration::ZERO
+            };
+            let frame = 1000 + rank as i32;
+            order_tasks.push(tokio::spawn(async move {
+                if !initial_delay.is_zero() {
+                    sleep(initial_delay).await;
+                }
+                let run_spec = spec(&session, Some(&wid), vec![frame]);
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+                let mut run = loop {
+                    ensure!(
+                        tokio::time::Instant::now() < deadline,
+                        "waiter rank {rank} starved"
+                    );
+                    home.enqueue_waiter_for_session(GEN, &session, &wid, waiter)
+                        .context("refresh waiter")?;
+                    if let Some(run) = home.start_as_waiter(
+                        run_spec.clone(),
+                        GEN,
+                        b"BLENDER-v300".to_vec(),
+                        Some(waiter),
+                    )? {
+                        break run;
+                    }
+                    sleep(poll).await;
+                };
+                let frames = drain_events(&mut run).await?;
+                drop(run);
+                home.release_waiter(GEN, &wid, waiter);
+                Ok::<_, anyhow::Error>((rank, frames))
+            }));
+        }
+
+        // Wait until the aggressive pollers have hammered the queue while the
+        // active blocker still owns W1.
+        sleep(Duration::from_millis(120)).await;
+        let mut w2_run = home
+            .start(
+                spec("independent-w2", Some(&w2_str), vec![200, 201]),
+                GEN,
+                b"BLENDER-v300".to_vec(),
+            )?
+            .context("start independent W2 job")?;
+        let w2_frames = timeout(Duration::from_secs(10), drain_events(&mut w2_run))
+            .await
+            .context("independent worker starved behind W1 queue")??;
+        ensure!(
+            w2_frames == vec![200, 201],
+            "independent worker frames: {w2_frames:?}"
+        );
+        ensure!(
+            r2.log() == vec![200, 201],
+            "independent renderer log: {:?}",
+            r2.log()
+        );
+        ensure!(
+            !blocker_task.is_finished(),
+            "blocker finished before its gate was released"
+        );
+        ensure!(
+            r1.log().is_empty(),
+            "queued waiters jumped ahead of the active blocker: {:?}",
+            r1.log()
+        );
+
+        gate.release();
+        let blocker_frames = timeout(Duration::from_secs(10), blocker_task)
+            .await
+            .context("blocker did not finish")???;
+        ensure!(
+            blocker_frames == vec![100],
+            "blocker frames: {blocker_frames:?}"
+        );
+
+        let mut admitted = Vec::new();
+        for task in order_tasks {
+            let (rank, frames) = timeout(Duration::from_secs(30), task)
+                .await
+                .context("FIFO waiter task stalled")???;
+            ensure!(
+                frames == vec![1000 + rank as i32],
+                "rank {rank} rendered {frames:?}"
+            );
+            admitted.push(rank);
+        }
+        ensure!(admitted.len() == count, "not every waiter was admitted");
+        let mut expected_log = vec![100];
+        expected_log.extend((0..count).map(|pos| 1000 + by_pos[&pos].0 as i32));
+        ensure!(
+            r1.log() == expected_log,
+            "strict per-worker FIFO admission violated: {:?} != {:?}",
+            r1.log(),
+            expected_log
+        );
+        ensure!(
+            r2.renders() == 2,
+            "independent worker rendered {} frames",
+            r2.renders()
+        );
+        wait_worker_idle(&home, w1_id).await?;
+        wait_worker_idle(&home, w2_id).await?;
+
+        t1.abort();
+        let _ = t1.await;
+        t2.abort();
+        let _ = t2.await;
+        let _ = w1.shutdown().await;
+        let _ = w2.shutdown().await;
+        server.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn local_priority_preemption_preserves_fifo_and_keepalive_survives_idle() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let home = Home::new(
+            Trust::open(&root.join("lp-home"), Role::Home)?,
+            root.join("lp-runs"),
+            vec![CPU_COHORT],
+        )?;
+        let server = home.listen(NET).await?;
+        let renderer = RecordingRenderer::new();
+        let (worker, serve_task) =
+            attach_worker(root, "lp-w1", &home, server.address()?, renderer.clone()).await?;
+        let worker_id = worker.id();
+        let worker_str = worker_id.to_string();
+        wait_worker_idle(&home, worker_id).await?;
+
+        let prior = [0x51; 16];
+        let next = [0x52; 16];
+        assert_eq!(
+            home.enqueue_waiter_for_session(GEN, "lp-order-1", &worker_str, prior),
+            Some(0)
+        );
+        assert_eq!(
+            home.enqueue_waiter_for_session(GEN, "lp-order-2", &worker_str, next),
+            Some(1)
+        );
+
+        let gate = RenderGate::new(2);
+        renderer.set_gate(gate.clone());
+        let mut first = home
+            .start_as_waiter(
+                spec("lp-order-1", Some(&worker_str), vec![1, 2]),
+                GEN,
+                b"BLENDER-v300".to_vec(),
+                Some(prior),
+            )?
+            .context("head order was not admitted")?;
+        let event = timeout(Duration::from_secs(10), first.next())
+            .await
+            .context("order 1 never verified its first frame")??;
+        let Event::Verified { unit, png, .. } = event else {
+            anyhow::bail!("expected Verified for order 1 frame 1");
+        };
+        ensure!(
+            unit.frame == 1,
+            "unexpected first verified frame {}",
+            unit.frame
+        );
+        check_png(1, &png)?;
+        gate.wait_started().await?;
+        ensure!(
+            renderer.renders() >= 2,
+            "order 1 did not enter its second render"
+        );
+
+        // Local foreground work preempts the in-flight frame.
+        renderer.set_busy(true);
+        wait_until("worker yields with local_priority", || {
+            peer_entry(&home, worker_id)
+                .is_some_and(|p| p.state == "yielded" && p.reason == Some("local_priority"))
+        })
+        .await?;
+        let interrupted = timeout(Duration::from_secs(10), first.next())
+            .await
+            .context("local_priority yield did not settle order 1")?;
+        let err = match interrupted {
+            Ok(_) => anyhow::bail!("local_priority must interrupt the direct run"),
+            Err(err) => err,
+        };
+        ensure!(
+            err.to_string().contains("worker unavailable"),
+            "unexpected local_priority error: {err:#}"
+        );
+        drop(first);
+        ensure!(
+            home.telemetry().stale_rejections == 0,
+            "local_priority must not look like a stale lease"
+        );
+        // The preempted head-of-line order keeps its original queue position.
+        assert_eq!(
+            home.enqueue_waiter_for_session(GEN, "lp-order-1", &worker_str, prior),
+            Some(0)
+        );
+        assert_eq!(
+            home.enqueue_waiter_for_session(GEN, "lp-order-2", &worker_str, next),
+            Some(1)
+        );
+        ensure!(
+            peer_entry(&home, worker_id).is_some_and(|p| p.state == "yielded"),
+            "local_priority preemption must keep the QUIC connection alive"
+        );
+
+        renderer.set_busy(false);
+        wait_worker_idle(&home, worker_id).await?;
+
+        // Order 2 hammers admission while Order 1 retries at the head.
+        let home_for_order2 = home.clone();
+        let wid2 = worker_str.clone();
+        let order2 = tokio::spawn(async move {
+            let run_spec = spec("lp-order-2", Some(&wid2), vec![3]);
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+            let mut run = loop {
+                ensure!(
+                    tokio::time::Instant::now() < deadline,
+                    "order 2 was starved behind local_priority retry"
+                );
+                home_for_order2
+                    .enqueue_waiter_for_session(GEN, "lp-order-2", &wid2, next)
+                    .context("refresh order 2 waiter")?;
+                if let Some(run) = home_for_order2.start_as_waiter(
+                    run_spec.clone(),
+                    GEN,
+                    b"BLENDER-v300".to_vec(),
+                    Some(next),
+                )? {
+                    break run;
+                }
+                sleep(Duration::from_millis(2)).await;
+            };
+            let frames = drain_events(&mut run).await?;
+            drop(run);
+            home_for_order2.release_waiter(GEN, &wid2, next);
+            Ok::<_, anyhow::Error>(frames)
+        });
+        sleep(Duration::from_millis(50)).await;
+
+        let mut retry = home
+            .start_as_waiter(
+                spec("lp-order-1", Some(&worker_str), vec![2]),
+                GEN,
+                b"BLENDER-v300".to_vec(),
+                Some(prior),
+            )?
+            .context("preempted head waiter was not re-admitted")?;
+        let retry_frames = drain_events(&mut retry).await?;
+        ensure!(
+            retry_frames == vec![2],
+            "order 1 retry frames: {retry_frames:?}"
+        );
+        drop(retry);
+        home.release_waiter(GEN, &worker_str, prior);
+        let order2_frames = timeout(Duration::from_secs(15), order2)
+            .await
+            .context("order 2 stalled after order 1 completed")???;
+        ensure!(
+            order2_frames == vec![3],
+            "order 2 frames: {order2_frames:?}"
+        );
+        ensure!(
+            renderer.log() == vec![1, 2, 3],
+            "local_priority ordering violated: {:?}",
+            renderer.log()
+        );
+        wait_worker_idle(&home, worker_id).await?;
+        ensure!(
+            home.telemetry().stale_rejections == 0,
+            "preemption cycle created stale rejections"
+        );
+
+        // Idle connection must stay alive across multiple 3-second QUIC
+        // keepalive intervals (link::BEAT) with no spurious eviction.
+        let idle_deadline = tokio::time::Instant::now() + Duration::from_secs(7);
+        while tokio::time::Instant::now() < idle_deadline {
+            sleep(Duration::from_millis(250)).await;
+            let peer = peer_entry(&home, worker_id).context("worker evicted while idle")?;
+            ensure!(
+                peer.state == "idle" && peer.reason.is_none(),
+                "spurious state change across keepalive interval: {peer:?}"
+            );
+            let node = home
+                .telemetry()
+                .nodes
+                .into_iter()
+                .find(|n| n.id == *worker_id.as_bytes())
+                .context("worker node disappeared while idle")?;
+            ensure!(
+                node.grace_remaining_s == 0,
+                "spurious reconnect grace during idle: {node:?}"
+            );
+        }
+        ensure!(
+            !serve_task.is_finished(),
+            "idle worker connection task exited across keepalive intervals"
+        );
+
+        let mut after_idle = home
+            .start(
+                spec("post-keepalive", Some(&worker_str), vec![4, 5]),
+                GEN,
+                b"BLENDER-v300".to_vec(),
+            )?
+            .context("post-idle job was not admitted on the same connection")?;
+        let after_frames = drain_events(&mut after_idle).await?;
+        ensure!(
+            after_frames == vec![4, 5],
+            "post-keepalive frames: {after_frames:?}"
+        );
+        drop(after_idle);
+        wait_worker_idle(&home, worker_id).await?;
+        ensure!(
+            !serve_task.is_finished(),
+            "worker connection was dropped after the idle window"
+        );
+        ensure!(
+            renderer.log() == vec![1, 2, 3, 4, 5],
+            "unexpected renderer history: {:?}",
+            renderer.log()
+        );
+
+        serve_task.abort();
+        let _ = serve_task.await;
+        let _ = worker.shutdown().await;
+        server.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn worker_drop_midflight_autoheals_same_session_and_accepts_new_session() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let home = Home::new(
+            Trust::open(&root.join("heal-home"), Role::Home)?,
+            root.join("heal-runs"),
+            vec![CPU_COHORT],
+        )?;
+        let server = home.listen(NET).await?;
+        let renderer = RecordingRenderer::new();
+        let (worker, serve_task) =
+            attach_worker(root, "heal-w1", &home, server.address()?, renderer.clone()).await?;
+        let worker_id = worker.id();
+        let worker_str = worker_id.to_string();
+        wait_worker_idle(&home, worker_id).await?;
+
+        let gate = RenderGate::new(2);
+        renderer.set_gate(gate.clone());
+        let mut run = home
+            .start(
+                spec("autoheal", Some(&worker_str), vec![1, 2, 3]),
+                GEN,
+                b"BLENDER-v300".to_vec(),
+            )?
+            .context("auto-heal run not admitted")?;
+        let run_id = run.id();
+        let first = timeout(Duration::from_secs(10), run.next())
+            .await
+            .context("auto-heal run never verified frame 1")??;
+        let Event::Verified { unit, png, .. } = first else {
+            anyhow::bail!("expected Verified for frame 1");
+        };
+        ensure!(
+            unit.frame == 1,
+            "unexpected first verified frame {}",
+            unit.frame
+        );
+        check_png(1, &png)?;
+        gate.wait_started().await?;
+
+        ensure!(
+            worker.drop_link_unclean(),
+            "worker connection was already gone"
+        );
+        wait_until("broker observes unclean disconnect", || {
+            peer_entry(&home, worker_id)
+                .is_some_and(|p| p.state == "reconnecting" && p.reason == Some("reconnecting"))
+        })
+        .await?;
+        let node = home
+            .telemetry()
+            .nodes
+            .into_iter()
+            .find(|n| n.id == *worker_id.as_bytes())
+            .context("reconnecting worker node missing")?;
+        ensure!(
+            node.leased_frames.contains(&2),
+            "in-flight frame 2 lease must be held across grace: {:?}",
+            node.leased_frames
+        );
+        ensure!(
+            node.grace_remaining_s > 0,
+            "grace deadline missing: {node:?}"
+        );
+        let before = home
+            .raw_run_status(run_id)
+            .context("auto-heal run disappeared")?;
+        ensure!(
+            !before.cancelled && !before.failed && before.in_flight_frames >= 1,
+            "run must wait on the held lease: {before:?}"
+        );
+
+        gate.release();
+        let rest = timeout(Duration::from_secs(30), drain_events(&mut run))
+            .await
+            .context("auto-healed run stalled")??;
+        ensure!(rest == vec![2, 3], "remaining verified frames: {rest:?}");
+        let after = home
+            .raw_run_status(run_id)
+            .context("auto-heal run closed too early")?;
+        ensure!(
+            after.verified_frames == 3
+                && after.in_flight_frames == 0
+                && after.retries == 0
+                && !after.failed
+                && !after.cancelled,
+            "unexpected auto-heal run status: {after:?}"
+        );
+        ensure!(
+            home.telemetry().stale_rejections == 0,
+            "auto-heal rebound a live lease as stale"
+        );
+        ensure!(
+            worker.stale_rejections() == 0,
+            "worker reported stale rejections during clean resume"
+        );
+        drop(run);
+        wait_worker_idle(&home, worker_id).await?;
+        ensure!(
+            !serve_task.is_finished(),
+            "worker serve task exited instead of healing the same session"
+        );
+
+        // Explicit fresh session after an idle unclean drop: broker removes the
+        // old peer and accepts the new Resume session cleanly.
+        ensure!(
+            worker.drop_link_unclean(),
+            "idle worker connection was already gone"
+        );
+        timeout(Duration::from_secs(5), serve_task)
+            .await
+            .context("idle worker serve task did not finish after drop")??;
+        wait_peer_offline(&home, worker_id).await?;
+        let restarted = resume_worker(&worker).await?;
+        wait_worker_idle(&home, worker_id).await?;
+        let mut second = home
+            .start(
+                spec("restarted-session", Some(&worker_str), vec![9, 10]),
+                GEN,
+                b"BLENDER-v300".to_vec(),
+            )?
+            .context("new-session run was not admitted after reconnect")?;
+        let frames = drain_events(&mut second).await?;
+        ensure!(frames == vec![9, 10], "new-session frames: {frames:?}");
+        drop(second);
+        wait_worker_idle(&home, worker_id).await?;
+        ensure!(
+            !restarted.is_finished(),
+            "new session connection task exited unexpectedly"
+        );
+
+        restarted.abort();
+        let _ = restarted.await;
+        let _ = worker.shutdown().await;
+        server.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn worker_evicted_midflight_requeues_lease_and_accepts_restarted_worker() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let home = Home::new(
+            Trust::open(&root.join("requeue-home"), Role::Home)?,
+            root.join("requeue-runs"),
+            vec![CPU_COHORT],
+        )?;
+        let server = home.listen(NET).await?;
+        let addr = server.address()?;
+        let r1 = RecordingRenderer::new();
+        let r2 = RecordingRenderer::new();
+        r2.set_busy(true);
+        let (w1, t1) = attach_worker(root, "requeue-w1", &home, addr.clone(), r1.clone()).await?;
+        let (w2, t2) = attach_worker(root, "requeue-w2", &home, addr, r2.clone()).await?;
+        let w1_id = w1.id();
+        let w2_id = w2.id();
+        let w1_str = w1_id.to_string();
+        wait_worker_idle(&home, w1_id).await?;
+        wait_until("second worker yields for local priority", || {
+            peer_entry(&home, w2_id)
+                .is_some_and(|p| p.state == "yielded" && p.reason == Some("local_priority"))
+        })
+        .await?;
+
+        // Unpinned LAN run: Home keeps one local reference lease while W1 is
+        // the only eligible remote lane. W2 stays yielded until W1 is evicted.
+        let gate = RenderGate::new(2);
+        r1.set_gate(gate.clone());
+        let run = home
+            .start(
+                spec("requeue", None, vec![1, 2, 3]),
+                GEN,
+                b"BLENDER-v300".to_vec(),
+            )?
+            .context("unpinned LAN run not admitted")?;
+        let run_id = run.id();
+        gate.wait_started().await?;
+        let node = home
+            .telemetry()
+            .nodes
+            .into_iter()
+            .find(|n| n.id == *w1_id.as_bytes())
+            .context("W1 node missing while rendering frame 2")?;
+        ensure!(
+            node.leased_frames.contains(&2),
+            "W1 must hold frame 2 lease: {:?}",
+            node.leased_frames
+        );
+
+        ensure!(w1.drop_link_unclean(), "W1 connection already dropped");
+        wait_until("broker observes W1 disconnect", || {
+            peer_entry(&home, w1_id)
+                .is_some_and(|p| p.state == "reconnecting" && p.reason == Some("reconnecting"))
+        })
+        .await?;
+        let before = home
+            .raw_run_status(run_id)
+            .context("run missing after W1 drop")?;
+        ensure!(
+            before.in_flight_frames >= 2,
+            "expected local + W1 in-flight leases: {before:?}"
+        );
+        ensure!(
+            home.report_health(w1_id, HealthStatus::Terminated),
+            "Terminated health verdict must evict reconnecting W1"
+        );
+        wait_peer_offline(&home, w1_id).await?;
+        let after_evict = home
+            .raw_run_status(run_id)
+            .context("run missing after W1 eviction")?;
+        ensure!(
+            !after_evict.failed
+                && !after_evict.cancelled
+                && after_evict.in_flight_frames < before.in_flight_frames,
+            "eviction did not release W1's in-flight lease: before={before:?} after={after_evict:?}"
+        );
+
+        // Wake W2: it must take the requeued frame instead of the dead lane.
+        let gate2 = RenderGate::new(2);
+        r2.set_gate(gate2.clone());
+        r2.set_busy(false);
+        gate2.wait_started().await?;
+
+        let driver = tokio::spawn(async move {
+            let mut run = run;
+            let mut verified = Vec::new();
+            let mut seen = BTreeSet::new();
+            loop {
+                match timeout(Duration::from_secs(30), run.next())
+                    .await
+                    .context("recovered unpinned run stalled")??
+                {
+                    Event::Render { attempt, unit } => {
+                        run.rendered(attempt, unit, render_png(unit.frame), 1)
+                            .await?;
+                    }
+                    Event::Verified { unit, png, .. } => {
+                        ensure!(
+                            seen.insert(unit.frame),
+                            "double completion of frame {}",
+                            unit.frame
+                        );
+                        check_png(unit.frame, &png)?;
+                        verified.push(unit.frame);
+                    }
+                    Event::Complete => break,
+                }
+            }
+            drop(run);
+            Ok::<_, anyhow::Error>(verified)
+        });
+        gate2.release();
+        let mut verified = timeout(Duration::from_secs(30), driver)
+            .await
+            .context("replacement worker did not complete the recovered job")???;
+        verified.sort_unstable();
+        ensure!(
+            verified == vec![1, 2, 3],
+            "recovered run verified frames: {verified:?}"
+        );
+        ensure!(
+            r1.log().is_empty(),
+            "evicted worker W1 completed a frame before healing: {:?}",
+            r1.log()
+        );
+        ensure!(
+            r2.log().contains(&2),
+            "replacement worker W2 did not render requeued frame 2: {:?}",
+            r2.log()
+        );
+        ensure!(
+            r2.log().iter().all(|f| *f == 2 || *f == 3),
+            "unexpected W2 render log: {:?}",
+            r2.log()
+        );
+        ensure!(
+            !t1.is_finished() && !t2.is_finished(),
+            "worker serve task exited unexpectedly"
+        );
+
+        // Release the evicted worker's stale render. Its resume/flush must be
+        // rejected as stale without producing any duplicate completion.
+        gate.release();
+        wait_worker_idle(&home, w1_id).await?;
+        let stale = home.telemetry().stale_rejections + w1.stale_rejections();
+        ensure!(
+            stale >= 1,
+            "evicted worker's late upload was not counted as stale"
+        );
+
+        // The restarted/reconnected W1 accepts a new pinned job under a new session.
+        let mut follow_up = home
+            .start(
+                spec("restarted-worker", Some(&w1_str), vec![4, 5]),
+                GEN,
+                b"BLENDER-v300".to_vec(),
+            )?
+            .context("restarted W1 did not accept a new pinned job")?;
+        let follow_frames = drain_events(&mut follow_up).await?;
+        ensure!(
+            follow_frames == vec![4, 5],
+            "restarted W1 frames: {follow_frames:?}"
+        );
+        drop(follow_up);
+        wait_worker_idle(&home, w1_id).await?;
+        wait_worker_idle(&home, w2_id).await?;
+
+        t1.abort();
+        let _ = t1.await;
+        t2.abort();
+        let _ = t2.await;
+        let _ = w1.shutdown().await;
+        let _ = w2.shutdown().await;
+        server.shutdown().await?;
+        Ok(())
     }
 }
