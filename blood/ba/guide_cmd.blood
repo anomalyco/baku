@@ -78,7 +78,8 @@ pub enum GuideRoute {
     Search,
     /// `--errors` forwarded to the registry error catalog.
     Errors { as_json: bool },
-    /// Live `ba-spec` command, subcommand help, `guide.md` core topic, installed extension guide, or `--json` lookup.
+    /// Live `ba-spec` command, subcommand help, `guide.md` core topic, installed extension guide
+    /// (including `ba guide <ext-id> <topic>` sub-topics), or `--json` lookup.
     Registry { name: str, as_json: bool, full: bool },
 }
 

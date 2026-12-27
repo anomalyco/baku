@@ -487,3 +487,154 @@ fn run_missing_extension_import_reports_clear_diagnostic_and_searched_dirs() {
         "Install the missing extension into ~/.local/share/baku/extensions/ or <project>/.baku/extensions/, or set BA_EXTENSIONS_DIR to its directory. Run `ba guide --list` to inspect installed extensions (or `ba farm ext add <id> --source <path|url>` for farm workers)."
     );
 }
+
+#[test]
+fn guide_extension_subtopics_files_all_traversal_and_search() {
+    let sb = Sandbox::new();
+    let ext_dir = sb.ext_dir.join("demo.ext");
+    let core = "# Demo Extension\n\nLean core overview.\n";
+    let poses = "# Poses\n\nUse `zqv712pose` for relaxed stance.\n";
+    let clothes = "# Clothes\n\nLayer jacket over shirt with `zqv712coat`.\n";
+    write_file(&ext_dir.join("GUIDE.md"), core.as_bytes());
+    write_file(&ext_dir.join("guides/poses.md"), poses.as_bytes());
+    write_file(&ext_dir.join("guides/clothes.md"), clothes.as_bytes());
+    // Decoy files outside `guides/` and outside `demo.ext/` for traversal checks.
+    write_file(&ext_dir.join("escape.md"), b"# Must never be read\n");
+    write_file(&sb.ext_dir.join("escape.md"), b"# Must never be read\n");
+    write_file(&ext_dir.join("guides/notes.txt"), b"ignored non-markdown\n");
+
+    #[cfg(unix)]
+    {
+        let outside = sb._root.path().join("outside-sub.md");
+        write_file(&outside, b"# Secret subguide\n");
+        std::os::unix::fs::symlink(&outside, ext_dir.join("guides/leak.md"))
+            .expect("symlink escaping subguide");
+    }
+
+    let canonical = fs::canonicalize(&ext_dir).expect("canonical ext dir");
+
+    // 1. `ba guide demo.ext` prints GUIDE.md + sorted 1-line topics footer.
+    let root_out = sb.run(&["guide", "demo.ext"]);
+    assert!(root_out.status.success(), "{root_out:?}");
+    assert!(root_out.stderr.is_empty());
+    assert_eq!(
+        String::from_utf8(root_out.stdout).expect("utf8"),
+        format!(
+            "Extension directory: {}\n\n{core}\nTopics (run: ba guide demo.ext <topic>): clothes, poses\n",
+            canonical.display()
+        )
+    );
+
+    // 2. `ba guide demo.ext all` prints GUIDE.md + sorted sub-guides.
+    let all_out = sb.run(&["guide", "demo.ext", "all"]);
+    assert!(all_out.status.success(), "{all_out:?}");
+    assert!(all_out.stderr.is_empty());
+    let all_text = String::from_utf8(all_out.stdout).expect("utf8");
+    assert_eq!(
+        all_text,
+        format!(
+            "Extension directory: {}\n\n{core}\n{clothes}\n{poses}",
+            canonical.display()
+        )
+    );
+
+    // 3. `ba guide demo.ext poses` (and uppercase) prints ONLY guides/poses.md.
+    for query in ["poses", "POSES"] {
+        let sub_out = sb.run(&["guide", "demo.ext", query]);
+        assert!(sub_out.status.success(), "query={query}: {sub_out:?}");
+        assert!(sub_out.stderr.is_empty());
+        let sub_text = String::from_utf8(sub_out.stdout).expect("utf8");
+        assert_eq!(sub_text, poses);
+        assert!(sub_text.len() < all_text.len());
+    }
+
+    // 4. Traversal, path separators, escaping symlink, and unknown topics fail loudly.
+    let mut bad_topics = vec!["../escape", "sub/poses", "..\\escape", "nope"];
+    #[cfg(unix)]
+    bad_topics.push("leak");
+    for bad in bad_topics {
+        let err_out = sb.run(&["guide", "demo.ext", bad]);
+        assert_eq!(err_out.status.code(), Some(2), "bad={bad}: {err_out:?}");
+        assert!(err_out.stdout.is_empty(), "bad={bad}");
+        let err: Value = serde_json::from_slice(&err_out.stderr).expect("stderr json");
+        assert_eq!(err["error"]["code"], "UNKNOWN_COMMAND");
+        assert_eq!(
+            err["error"]["message"],
+            format!("error[BA401]: Unknown topic '{bad}' for extension 'demo.ext'")
+        );
+        assert_eq!(
+            err["error"]["fix_hint"],
+            "Valid topics for demo.ext: clothes, poses (or all). Run: ba guide demo.ext <topic>."
+        );
+    }
+
+    // 5. `ba guide --search` matches inside guides/*.md and labels hits `<ext-id> <topic>`.
+    let search_out = sb.run(&["guide", "--search", "zqv712pose"]);
+    assert!(search_out.status.success(), "{search_out:?}");
+    assert!(search_out.stderr.is_empty());
+    assert_eq!(
+        String::from_utf8(search_out.stdout).expect("utf8"),
+        "ba guide demo.ext poses\textension-guide\tdemo.ext poses:3 [Poses] Use `zqv712pose` for relaxed stance.\n"
+    );
+}
+
+#[test]
+fn guide_extension_subtopic_falls_back_to_h2_sections() {
+    let sb = Sandbox::new();
+    let ext_dir = sb.ext_dir.join("demo2.ext");
+    let poses_section = concat!(
+        "## Poses\n",
+        "Stand, sit, and walk.\n",
+        "\n",
+        "### Hands\n",
+        "Relaxed grip.\n",
+        "```text\n",
+        "## NotAHeading\n",
+        "```\n",
+    );
+    let clothes_section = "## Clothes & Hair\nWool coat and scarf.\n";
+    let body = format!("# Demo Two\n\nIntro line.\n\n{poses_section}\n{clothes_section}");
+    write_file(&ext_dir.join("GUIDE.md"), body.as_bytes());
+
+    let canonical = fs::canonicalize(&ext_dir).expect("canonical ext dir");
+
+    // 1-arg prints GUIDE.md + sorted slugified `##` headings footer.
+    let root_out = sb.run(&["guide", "demo2.ext"]);
+    assert!(root_out.status.success(), "{root_out:?}");
+    assert_eq!(
+        String::from_utf8(root_out.stdout).expect("utf8"),
+        format!(
+            "Extension directory: {}\n\n{body}\nTopics (run: ba guide demo2.ext <topic>): clothes-hair, poses\n",
+            canonical.display()
+        )
+    );
+
+    // Exact and prefix match extract ONLY the `## Poses` section.
+    for query in ["poses", "Poses", "pose"] {
+        let out = sb.run(&["guide", "demo2.ext", query]);
+        assert!(out.status.success(), "query={query}: {out:?}");
+        assert!(out.stderr.is_empty());
+        assert_eq!(String::from_utf8(out.stdout).expect("utf8"), poses_section);
+    }
+
+    // Word match finds `## Clothes & Hair` via `hair` and `clothes`.
+    for query in ["clothes", "hair", "clothes-hair"] {
+        let out = sb.run(&["guide", "demo2.ext", query]);
+        assert!(out.status.success(), "query={query}: {out:?}");
+        assert_eq!(
+            String::from_utf8(out.stdout).expect("utf8"),
+            clothes_section
+        );
+    }
+
+    // Unknown topic and fenced pseudo-heading fail listing valid `##` slugs.
+    for bad in ["nope", "notaheading", "../escape"] {
+        let out = sb.run(&["guide", "demo2.ext", bad]);
+        assert_eq!(out.status.code(), Some(2), "bad={bad}: {out:?}");
+        let err: Value = serde_json::from_slice(&out.stderr).expect("stderr json");
+        assert_eq!(
+            err["error"]["fix_hint"],
+            "Valid topics for demo2.ext: clothes-hair, poses (or all). Run: ba guide demo2.ext <topic>."
+        );
+    }
+}

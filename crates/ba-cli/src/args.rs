@@ -910,9 +910,9 @@ pub fn subcommand_help(command: &str, first: Option<&String>) -> Option<&'static
         #[cfg(feature = "farm")]
         "worker" => WORKER_USAGE,
         "guide" | "help" => concat!(
-            "Usage: ba guide [TOPIC|CMD]\n       ba help [TOPIC|CMD]\n\n",
+            "Usage: ba guide [TOPIC|CMD]\n       ba guide <ext-id> [TOPIC|all]\n       ba help [TOPIC|CMD]\n\n",
             "Print the full reference, one topic (e.g. physics or \"The loop\"),\n",
-            "or a command description (e.g. render.sequence).\n"
+            "an installed extension guide or sub-topic, or a command description (e.g. render.sequence).\n"
         ),
         "commands" => {
             "Usage: ba commands [--full] [--json] [--category NAME]\n\nList each category with its commands; --full adds every summary (or every spec with --json).\n"
