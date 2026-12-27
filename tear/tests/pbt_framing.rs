@@ -929,3 +929,672 @@ fn p_fr_6_error_codes_roundtrip_and_have_hints() {
     )
     .check();
 }
+
+// ---------------------------------------------------------------------------
+// Adversarial camera framing: camera.fit and camera.project over extreme
+// scales, planar/degenerate bounds, focal lengths, aspect ratios and
+// off-origin objects. The wire-framing tests above stay independent of this
+// section; helpers are private to this file.
+// ---------------------------------------------------------------------------
+
+#[path = "support/scene.rs"]
+mod camera_scene;
+use camera_scene::{Scene, shared_engine};
+
+fn create_framing_target(
+    s: &mut Scene<'_>,
+    verts: &[[f64; 3]],
+    faces: &[[u32; 3]],
+    location: [f64; 3],
+) {
+    use ba_core::dom::{Kind, mesh::MeshGeometry};
+    let positions: Vec<[f32; 3]> = verts.iter().map(|p| p.map(|x| x as f32)).collect();
+    let mut face_offsets = Vec::with_capacity(faces.len() + 1);
+    let mut corner_verts = Vec::with_capacity(faces.len() * 3);
+    if !faces.is_empty() {
+        face_offsets.push(0);
+    }
+    for face in faces {
+        for &index in face {
+            let index = i32::try_from(index).expect("vertex index fits i32");
+            assert!(
+                index >= 0 && (index as usize) < positions.len(),
+                "Target: face index {index} out of range"
+            );
+            corner_verts.push(index);
+        }
+        face_offsets.push(i32::try_from(corner_verts.len()).expect("face offset fits i32"));
+    }
+    let geometry = MeshGeometry {
+        positions,
+        face_offsets,
+        corner_verts,
+        sharp_face: vec![true; faces.len()],
+        ..Default::default()
+    };
+    let mesh = s.engine.create(Kind::Mesh, "Target").expect("create mesh");
+    let target = s
+        .engine
+        .create_object("Target", Some(mesh))
+        .expect("create target object");
+    s.engine
+        .mesh_replace(mesh, &geometry)
+        .expect("replace target mesh");
+    s.engine
+        .set_json(target, "location", json!(location))
+        .expect("target location");
+}
+
+fn framing_box_mesh(min: [f64; 3], max: [f64; 3]) -> (Vec<[f64; 3]>, Vec<[u32; 3]>) {
+    let [x0, y0, z0] = min;
+    let [x1, y1, z1] = max;
+    let verts = vec![
+        [x0, y0, z0],
+        [x1, y0, z0],
+        [x1, y1, z0],
+        [x0, y1, z0],
+        [x0, y0, z1],
+        [x1, y0, z1],
+        [x1, y1, z1],
+        [x0, y1, z1],
+    ];
+    let faces = vec![
+        [0, 2, 1],
+        [0, 3, 2],
+        [4, 5, 6],
+        [4, 6, 7],
+        [0, 1, 5],
+        [0, 5, 4],
+        [3, 7, 6],
+        [3, 6, 2],
+        [0, 4, 7],
+        [0, 7, 3],
+        [1, 2, 6],
+        [1, 6, 5],
+    ];
+    (verts, faces)
+}
+
+/// A 10 km x 10 km terrain patch with a few hundred metres of relief.
+fn terrain_mesh() -> (Vec<[f64; 3]>, Vec<[u32; 3]>) {
+    let n = 8usize;
+    let mut verts = Vec::new();
+    for j in 0..=n {
+        for i in 0..=n {
+            let x = -5000.0 + 10_000.0 * i as f64 / n as f64;
+            let y = -5000.0 + 10_000.0 * j as f64 / n as f64;
+            let z = 120.0 * (x * 0.0009).sin() + 80.0 * (y * 0.0013).cos();
+            verts.push([x, y, z]);
+        }
+    }
+    let mut faces = Vec::new();
+    for j in 0..n {
+        for i in 0..n {
+            let a = (j * (n + 1) + i) as u32;
+            let b = a + 1;
+            let c = a + (n + 1) as u32;
+            let d = c + 1;
+            faces.push([a, c, b]);
+            faces.push([b, c, d]);
+        }
+    }
+    (verts, faces)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn setup_camera_target(
+    s: &mut Scene<'_>,
+    verts: &[[f64; 3]],
+    faces: &[[u32; 3]],
+    location: [f64; 3],
+    cam: [f64; 3],
+    lens: f64,
+    res: [i64; 2],
+    near: f64,
+    far: f64,
+) {
+    use ba_core::dom::Kind;
+    let scene = s.engine.active_scene().expect("active scene");
+    let cam_data = s
+        .engine
+        .create(Kind::Camera, "CameraData")
+        .expect("create camera data");
+    let camera = s
+        .engine
+        .create_object("Camera", Some(cam_data))
+        .expect("create camera object");
+    s.engine
+        .set_ptr(scene, "camera", Some(camera))
+        .expect("set active camera");
+    s.engine
+        .set_json(camera, "location", json!(cam))
+        .expect("camera location");
+    s.engine
+        .set_json(camera, "rotation_euler", json!([0.0, 0.0, 0.0]))
+        .expect("camera rotation");
+    for (path, value) in [
+        ("lens", json!(lens)),
+        ("sensor_width", json!(36.0)),
+        ("sensor_fit", json!("AUTO")),
+        ("clip_start", json!(near)),
+        ("clip_end", json!(far)),
+    ] {
+        s.engine
+            .set_json(cam_data, path, value)
+            .unwrap_or_else(|e| panic!("camera data {path}: {e}"));
+    }
+    for (path, value) in [
+        ("render.resolution_x", json!(res[0])),
+        ("render.resolution_y", json!(res[1])),
+        ("render.resolution_percentage", json!(100)),
+        ("render.pixel_aspect_x", json!(1.0)),
+        ("render.pixel_aspect_y", json!(1.0)),
+    ] {
+        s.engine
+            .set_json(scene, path, value)
+            .unwrap_or_else(|e| panic!("scene {path}: {e}"));
+    }
+    create_framing_target(s, verts, faces, location);
+    s.engine.flush_deferred().expect("flush deferred");
+}
+
+fn finite_vec(value: &Value, len: usize, what: &str) {
+    let array = value
+        .as_array()
+        .unwrap_or_else(|| panic!("{what}: expected array: {value}"));
+    assert_eq!(array.len(), len, "{what}: {value}");
+    for x in array {
+        assert!(
+            x.as_f64().is_some_and(f64::is_finite),
+            "{what}: non-finite component: {value}"
+        );
+    }
+}
+
+fn fit_camera(
+    s: &mut Scene<'_>,
+    fill: f64,
+    exact: bool,
+    mode: Option<&str>,
+    expect_converged: bool,
+) -> Value {
+    let mut params = json!({"objects": ["Target"], "fill": fill, "apply": true});
+    if exact {
+        params["exact"] = json!(true);
+    }
+    if let Some(mode) = mode {
+        params["mode"] = json!(mode);
+    }
+    let fit = s.ok("camera.fit", params);
+    assert_eq!(fit["applied"], true, "{fit}");
+    assert_eq!(
+        fit["converged"], expect_converged,
+        "fit convergence mismatch: {fit}"
+    );
+    assert_eq!(fit["camera"], "Camera", "{fit}");
+    finite_vec(&fit["after"]["location"], 3, "after.location");
+    let lens = fit["after"]["lens"].as_f64().unwrap();
+    assert!(lens.is_finite() && lens > 0.0, "after.lens: {fit}");
+    let ortho = fit["after"]["ortho_scale"].as_f64().unwrap();
+    assert!(ortho.is_finite() && ortho > 0.0, "after.ortho_scale: {fit}");
+    assert_eq!(fit["after"]["cropped"], json!([]), "{fit}");
+    assert_eq!(fit["after"]["near_clipped"], false, "{fit}");
+    if let Some(bounds) = fit["after"]["bounds"].as_array() {
+        assert_eq!(bounds.len(), 4, "{fit}");
+        for x in bounds {
+            assert!(
+                x.as_f64().is_some_and(f64::is_finite),
+                "after.bounds: {fit}"
+            );
+        }
+    }
+    fit
+}
+
+/// Check that the object's 8 AABB corners (whose aggregate is the reported
+/// bounds) are all inside the frame with the expected margin.
+fn assert_framed_margin(
+    s: &mut Scene<'_>,
+    fill: f64,
+    tol: f64,
+    expected_aspect_share: Option<f64>,
+    what: &str,
+) -> Value {
+    let projection = s.ok("camera.project", json!({"objects": ["Target"]}));
+    let resolution = projection["resolution"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{what}: resolution: {projection}"));
+    assert_eq!(resolution.len(), 2, "{what}: {projection}");
+    let row = &projection["objects"][0];
+    assert_eq!(row["name"], "Target", "{what}: {row}");
+    assert_eq!(row["in_frame"], true, "{what}: {row}");
+    assert_eq!(row["behind_camera"], false, "{what}: {row}");
+    assert_eq!(row["cropped"], json!([]), "{what}: {row}");
+    assert_eq!(row["clipped"], json!([]), "{what}: {row}");
+    let bounds = row["bounds"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{what}: bounds: {row}"));
+    assert_eq!(bounds.len(), 4, "{what}: {row}");
+    let mut b = [0.0; 4];
+    for (slot, x) in b.iter_mut().zip(bounds) {
+        *slot = x
+            .as_f64()
+            .unwrap_or_else(|| panic!("{what}: bounds: {row}"));
+        assert!(slot.is_finite(), "{what}: non-finite bounds: {row}");
+    }
+    let [u0, v0, u1, v1] = b;
+    assert!(u0 <= u1 && v0 <= v1, "{what}: reversed bounds: {b:?}");
+    let (w, h) = (u1 - u0, v1 - v0);
+    let margin = (1.0 - fill) / 2.0;
+    assert!(
+        u0 >= margin - tol && v0 >= margin - tol,
+        "{what}: near-edge margin violated (want >= {margin}, tol {tol}): bounds {b:?}, {row}"
+    );
+    assert!(
+        u1 <= 1.0 - margin + tol && v1 <= 1.0 - margin + tol,
+        "{what}: far-edge margin violated (want <= {}, tol {tol}): bounds {b:?}, {row}",
+        1.0 - margin
+    );
+    let largest = w.max(h);
+    assert!(
+        (largest - fill).abs() <= tol,
+        "{what}: fill {largest} vs {fill}, tol {tol}: bounds {b:?}, {row}"
+    );
+    assert!(
+        ((u0 + u1) / 2.0 - 0.5).abs() <= tol && ((v0 + v1) / 2.0 - 0.5).abs() <= tol,
+        "{what}: not centred: bounds {b:?}, {row}"
+    );
+    if let Some(aspect) = expected_aspect_share {
+        let share = w / h.max(f64::MIN_POSITIVE);
+        assert!(
+            (share - aspect).abs() <= 0.02 * aspect.max(1.0),
+            "{what}: width/height share ratio {share} vs {aspect}: bounds {b:?}"
+        );
+    }
+    let distance = row["distance"]
+        .as_f64()
+        .unwrap_or_else(|| panic!("{what}: distance: {row}"));
+    assert!(
+        distance.is_finite() && distance > 0.0,
+        "{what}: camera distance {distance}: {row}"
+    );
+    if let Some(pixels) = row["pixels"].as_array() {
+        let res_x = resolution[0].as_f64().unwrap();
+        let res_y = resolution[1].as_f64().unwrap();
+        let [x0, y0, x1, y1] = pixels
+            .iter()
+            .map(|v| v.as_f64().unwrap())
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        assert!(
+            x0 >= -0.5 && y0 >= -0.5 && x1 <= res_x + 0.5 && y1 <= res_y + 0.5,
+            "{what}: pixels outside resolution [{res_x}, {res_y}]: {pixels:?}"
+        );
+    }
+    projection
+}
+
+#[test]
+fn camera_fit_extreme_scales_millimetre_and_ten_kilometre() {
+    // 1 mm object.
+    shared_engine(|engine| {
+        let mut s = Scene::new(engine);
+        let (verts, faces) = framing_box_mesh([-0.0005; 3], [0.0005; 3]);
+        setup_camera_target(
+            &mut s,
+            &verts,
+            &faces,
+            [0.0; 3],
+            [0.0, 0.0, 10.0],
+            50.0,
+            [1920, 1080],
+            1e-6,
+            1e3,
+        );
+        let fit = fit_camera(&mut s, 0.8, false, None, true);
+        let distance =
+            s.ok("camera.project", json!({"objects": ["Target"]}))["objects"][0]["distance"]
+                .as_f64()
+                .unwrap();
+        assert!(
+            distance.is_finite() && distance > 0.0,
+            "1 mm camera distance: {distance}"
+        );
+        finite_vec(&fit["after"]["location"], 3, "1 mm after.location");
+        assert_framed_margin(&mut s, 0.8, 2e-3, Some(1080.0 / 1920.0), "1 mm");
+    });
+
+    // 10 km terrain.
+    shared_engine(|engine| {
+        let mut s = Scene::new(engine);
+        let (verts, faces) = terrain_mesh();
+        setup_camera_target(
+            &mut s,
+            &verts,
+            &faces,
+            [0.0; 3],
+            [0.0, 0.0, 200.0],
+            50.0,
+            [1920, 1080],
+            1.0,
+            1e7,
+        );
+        let fit = fit_camera(&mut s, 0.8, false, None, true);
+        let distance =
+            s.ok("camera.project", json!({"objects": ["Target"]}))["objects"][0]["distance"]
+                .as_f64()
+                .unwrap();
+        assert!(
+            distance.is_finite() && distance > 0.0,
+            "10 km camera distance: {distance}"
+        );
+        finite_vec(&fit["after"]["location"], 3, "10 km after.location");
+        assert_framed_margin(&mut s, 0.8, 5e-3, None, "10 km terrain");
+    });
+}
+
+#[test]
+fn camera_fit_planar_thin_single_vertex_and_empty_bounds() {
+    // Flat planar quad.
+    shared_engine(|engine| {
+        let mut s = Scene::new(engine);
+        let verts = vec![
+            [-1.0, -1.0, 0.0],
+            [1.0, -1.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [-1.0, 1.0, 0.0],
+        ];
+        let faces = vec![[0, 1, 2], [0, 2, 3]];
+        setup_camera_target(
+            &mut s,
+            &verts,
+            &faces,
+            [0.0; 3],
+            [0.0, 0.0, 10.0],
+            50.0,
+            [1920, 1080],
+            0.1,
+            1e3,
+        );
+        fit_camera(&mut s, 0.8, false, None, true);
+        assert_framed_margin(&mut s, 0.8, 2e-3, Some(1080.0 / 1920.0), "flat plane");
+    });
+
+    // Ultra-thin slab (1e-5 thick) through the exact mesh path.
+    shared_engine(|engine| {
+        let mut s = Scene::new(engine);
+        let (verts, faces) = framing_box_mesh([-1.0, -1.0, -5e-6], [1.0, 1.0, 5e-6]);
+        setup_camera_target(
+            &mut s,
+            &verts,
+            &faces,
+            [0.0; 3],
+            [0.0, 0.0, 10.0],
+            50.0,
+            [1920, 1080],
+            0.1,
+            1e3,
+        );
+        let fit = fit_camera(&mut s, 0.8, true, None, true);
+        assert_eq!(fit["source"], "mesh", "{fit}");
+        assert_framed_margin(&mut s, 0.8, 3e-3, Some(1080.0 / 1920.0), "thin slab");
+    });
+
+    // Single vertex and completely empty mesh: zero extent cannot fill the
+    // frame, but the result must stay finite, positive-distance and centred.
+    for (label, verts, faces) in [
+        ("single vertex", vec![[3.0, -4.0, -5.0]], vec![]),
+        ("empty mesh", vec![], vec![]),
+    ] {
+        shared_engine(|engine| {
+            let mut s = Scene::new(engine);
+            setup_camera_target(
+                &mut s,
+                &verts,
+                &faces,
+                [0.0; 3],
+                [0.0, 0.0, 10.0],
+                50.0,
+                [1920, 1080],
+                0.1,
+                1e3,
+            );
+            let result = s.call(
+                "camera.fit",
+                json!({"objects": ["Target"], "fill": 0.8, "apply": true}),
+            );
+            match result {
+                Ok(fit) => {
+                    finite_vec(&fit["after"]["location"], 3, label);
+                    let lens = fit["after"]["lens"].as_f64().unwrap();
+                    assert!(lens.is_finite() && lens > 0.0, "{label}: {fit}");
+                    if let Some(bounds) = fit["after"]["bounds"].as_array() {
+                        for x in bounds {
+                            assert!(
+                                x.as_f64().is_some_and(f64::is_finite),
+                                "{label}: after.bounds: {fit}"
+                            );
+                        }
+                    }
+                    let projection = s.ok("camera.project", json!({"objects": ["Target"]}));
+                    let row = &projection["objects"][0];
+                    let distance = row["distance"].as_f64().unwrap();
+                    assert!(
+                        distance.is_finite() && distance > 0.0,
+                        "{label}: distance {distance}: {row}"
+                    );
+                    if let Some(bounds) = row["bounds"].as_array() {
+                        let b: Vec<f64> = bounds.iter().map(|v| v.as_f64().unwrap()).collect();
+                        assert_eq!(b.len(), 4, "{label}: {row}");
+                        for x in &b {
+                            assert!(x.is_finite(), "{label}: non-finite bounds: {row}");
+                        }
+                        let [u0, v0, u1, v1] = [b[0], b[1], b[2], b[3]];
+                        assert!(u0 <= u1 && v0 <= v1, "{label}: {row}");
+                        assert!(
+                            (u0 - 0.5).abs() < 0.05
+                                && (v0 - 0.5).abs() < 0.05
+                                && (u1 - 0.5).abs() < 0.05
+                                && (v1 - 0.5).abs() < 0.05,
+                            "{label}: zero-extent bounds not centred at 0.5: {row}"
+                        );
+                    }
+                }
+                Err(error) => {
+                    assert!(
+                        !error.message.is_empty(),
+                        "{label}: error must explain why: {error:?}"
+                    );
+                    assert_eq!(
+                        error.code,
+                        ba_protocol::ErrorCode::InvalidState,
+                        "{label}: {error:?}"
+                    );
+                }
+            }
+        });
+    }
+}
+
+#[test]
+fn camera_fit_extreme_focal_lengths_wide_and_telephoto() {
+    let res = [1920, 1080];
+    let mut distances = Vec::new();
+    for lens in [12.0_f64, 400.0_f64] {
+        shared_engine(|engine| {
+            let mut s = Scene::new(engine);
+            let (verts, faces) = framing_box_mesh([-1.0; 3], [1.0; 3]);
+            setup_camera_target(
+                &mut s,
+                &verts,
+                &faces,
+                [0.0; 3],
+                [0.0, 0.0, 10.0],
+                lens,
+                res,
+                0.1,
+                1e6,
+            );
+            fit_camera(&mut s, 0.8, false, None, true);
+            let projection = assert_framed_margin(
+                &mut s,
+                0.8,
+                2e-3,
+                Some(res[1] as f64 / res[0] as f64),
+                &format!("{lens} mm distance fit"),
+            );
+            let seen_lens = projection["camera_info"]["lens"].as_f64().unwrap();
+            assert!(
+                (seen_lens - lens).abs() < 1e-3,
+                "{lens} mm lens changed: {projection}"
+            );
+            let distance = projection["objects"][0]["distance"].as_f64().unwrap();
+            assert!(distance.is_finite() && distance > 0.0);
+            distances.push((lens, distance));
+        });
+    }
+    assert!(
+        distances[1].1 > distances[0].1 * 5.0,
+        "telephoto should frame from much farther: {distances:?}"
+    );
+
+    // Lens mode also handles both extremes: it solves a finite positive focal
+    // length and puts all corners inside the same margin.
+    for lens in [12.0_f64, 400.0_f64] {
+        shared_engine(|engine| {
+            let mut s = Scene::new(engine);
+            let (verts, faces) = framing_box_mesh([-1.0; 3], [1.0; 3]);
+            setup_camera_target(
+                &mut s,
+                &verts,
+                &faces,
+                [0.0; 3],
+                [0.0, 0.0, 10.0],
+                lens,
+                res,
+                0.1,
+                1e6,
+            );
+            let fit = fit_camera(&mut s, 0.7, false, Some("lens"), true);
+            let solved = fit["after"]["lens"].as_f64().unwrap();
+            assert!(
+                solved.is_finite() && solved > 0.0,
+                "{lens} mm lens fit: {fit}"
+            );
+            let projection = assert_framed_margin(
+                &mut s,
+                0.7,
+                2e-3,
+                Some(res[1] as f64 / res[0] as f64),
+                &format!("{lens} mm lens-mode fit"),
+            );
+            assert!(
+                (projection["camera_info"]["lens"].as_f64().unwrap() - solved).abs() < 1e-3,
+                "{lens} mm applied lens mismatch: {projection}"
+            );
+        });
+    }
+}
+
+#[test]
+fn camera_fit_portrait_and_ultrawide_aspect_ratios() {
+    let (verts, faces) = framing_box_mesh([-1.0; 3], [1.0; 3]);
+    for (label, res) in [
+        ("portrait", [1080_i64, 1920_i64]),
+        ("ultrawide", [3440_i64, 1440_i64]),
+    ] {
+        shared_engine(|engine| {
+            let mut s = Scene::new(engine);
+            setup_camera_target(
+                &mut s,
+                &verts,
+                &faces,
+                [0.0; 3],
+                [0.0, 0.0, 10.0],
+                50.0,
+                res,
+                0.1,
+                1e3,
+            );
+            fit_camera(&mut s, 0.8, false, None, true);
+            let aspect = res[0] as f64 / res[1] as f64;
+            let projection = assert_framed_margin(
+                &mut s,
+                0.8,
+                2e-3,
+                Some(1.0 / aspect),
+                &format!("{label} {res:?}"),
+            );
+            assert_eq!(projection["resolution"], json!([res[0], res[1]]));
+        });
+    }
+}
+
+#[test]
+fn camera_fit_off_origin_objects() {
+    let (verts, faces) = framing_box_mesh([-1.0; 3], [1.0; 3]);
+
+    // Object 100 m off the view axis, near the origin.
+    shared_engine(|engine| {
+        let mut s = Scene::new(engine);
+        setup_camera_target(
+            &mut s,
+            &verts,
+            &faces,
+            [25.0, -40.0, -100.0],
+            [0.0, 0.0, 10.0],
+            50.0,
+            [1920, 1080],
+            0.1,
+            1e3,
+        );
+        let fit = fit_camera(&mut s, 0.8, false, None, true);
+        let location: Vec<f64> = fit["after"]["location"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_f64().unwrap())
+            .collect();
+        assert!((location[0] - 25.0).abs() < 0.1, "{fit}");
+        assert!((location[1] + 40.0).abs() < 0.1, "{fit}");
+        assert!(location[2] < 0.0 && location[2].is_finite(), "{fit}");
+        assert_framed_margin(&mut s, 0.8, 2e-3, Some(1080.0 / 1920.0), "off-origin");
+    });
+
+    // Object far from the world origin; the fit is computed in f64 and applied
+    // to f32 camera/camera.data coordinates, so allow f32 precision at 1e6.
+    shared_engine(|engine| {
+        let mut s = Scene::new(engine);
+        setup_camera_target(
+            &mut s,
+            &verts,
+            &faces,
+            [1_000_000.0, -1_000_000.0, 1_000_000.0],
+            [1_000_000.0, -1_000_000.0, 1_001_000.0],
+            50.0,
+            [1920, 1080],
+            0.1,
+            1e3,
+        );
+        let fit = fit_camera(&mut s, 0.8, false, None, true);
+        // The f64 fit itself reports the ideal bounds.
+        let after = &fit["after"]["bounds"];
+        let b: Vec<f64> = after
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_f64().unwrap())
+            .collect();
+        let margin = 0.1;
+        assert!(
+            b[0] >= margin - 2e-3 && b[1] >= margin - 2e-3,
+            "far-origin after bounds: {fit}"
+        );
+        assert!(
+            b[2] <= 1.0 - margin + 2e-3 && b[3] <= 1.0 - margin + 2e-3,
+            "far-origin after bounds: {fit}"
+        );
+        assert_framed_margin(&mut s, 0.8, 0.04, Some(1080.0 / 1920.0), "far-origin");
+    });
+}

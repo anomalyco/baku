@@ -341,6 +341,97 @@ fn dense_yielding_preroll() {
     .check();
 }
 
+#[test]
+fn cloth_fast_collider_and_degenerate_triangles() {
+    // Zero-area cloth triangles are rejected before any solver allocation.
+    let degenerate = [
+        [[0.0, 0.0, 0.0], [0.1, 0.0, 0.0], [0.2, 0.0, 0.0]],
+        [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.1, 0.0]],
+    ];
+    for rest in degenerate {
+        let err = Topology::new(&rest, &[[0, 1, 2]], &[], &[0.0; 3], PRESETS[0])
+            .err()
+            .unwrap();
+        assert!(err.contains("degenerate"), "{err}");
+    }
+    if !ba_fluid_gpu::gpu_context::gpu_available() {
+        return;
+    }
+    let _context = ba_fluid_gpu::gpu_context::GpuContext::acquire().unwrap();
+    property(r#gen::f64_range(1.0..=6.0), |_cx, speed_f64| {
+        let speed = speed_f64 as f32;
+        let rest = [
+            [0.0, 0.0, 0.04],
+            [0.1, 0.0, 0.04],
+            [0.0, 0.1, 0.04],
+            [0.1, 0.1, 0.04],
+        ];
+        let topology = Topology::new(
+            &rest,
+            &[[0, 1, 2], [1, 3, 2]],
+            &[],
+            &[1.0, 1.0, 0.0, 0.0],
+            PRESETS[2],
+        )
+        .unwrap();
+        let body_at = |z: f32| {
+            [
+                [-1.0, -1.0, z],
+                [1.0, -1.0, z],
+                [0.0, 1.0, z],
+                [-1.0, -1.0, z],
+            ]
+        };
+        // The second collider triangle repeats its first vertex, so it has zero area.
+        let faces = [[0, 1, 2], [0, 1, 3]];
+        let settings = Settings {
+            substeps: 20,
+            damping: 1.0,
+            ..Default::default()
+        };
+        let mut solver = Solver::new(topology, settings, &body_at(0.0), &faces).unwrap();
+        for frame in 1..=12 {
+            let z = (speed / 24.0 * frame as f32).min(0.035);
+            let out = solver.advance(&rest, &body_at(z)).unwrap();
+            for i in 0..2 {
+                prop_assert_eq!(out[i], rest[i]);
+            }
+            for (i, p) in out.iter().enumerate() {
+                prop_assert!(p.iter().all(|v| v.is_finite()), "frame {frame} v{i}: {p:?}");
+                prop_assert!(
+                    p[2] >= z + 0.00299,
+                    "frame {frame} v{i} through collider: {p:?} floor {z}"
+                );
+            }
+            for i in 0..2 {
+                let anchor = out[i];
+                let tip = out[i + 2];
+                let reach = (0..3)
+                    .map(|axis| (tip[axis] - anchor[axis]).powi(2))
+                    .sum::<f32>();
+                prop_assert!(reach < 0.03, "frame {frame} hem escaped: {out:?}");
+            }
+            for edge in [[0, 1], [0, 2], [1, 3], [2, 3]] {
+                let rest_len =
+                    glam::Vec3::from(rest[edge[0]]).distance(glam::Vec3::from(rest[edge[1]]));
+                let now = glam::Vec3::from(out[edge[0]]).distance(glam::Vec3::from(out[edge[1]]));
+                prop_assert!(
+                    (now / rest_len - 1.0).abs() < 0.35,
+                    "frame {frame} edge {edge:?} strain {}",
+                    now / rest_len - 1.0
+                );
+            }
+        }
+    })
+    .runs(4)
+    .slow_case_ms(Some(60_000))
+    .total_generation_timeout_ms(Some(180_000))
+    .property_id("P-CLOTH-GPU-16")
+    .title("Fast collider and zero-area collider triangles keep pins exact and cloth bounded")
+    .seed(0x7001_0016)
+    .check();
+}
+
 // --- Real `garment::Simulation` P0/P1 properties ---
 
 mod garment_props {
@@ -525,7 +616,8 @@ mod garment_props {
             self_collision: false,
             ..Default::default()
         };
-        let mut sim0 = Simulation::new(cfg.clone(), &[base.clone()], &[body.clone()]).unwrap();
+        let mut sim0 =
+            Simulation::new(cfg.clone(), &[base.clone()], std::slice::from_ref(&body)).unwrap();
         sim0.advance(&Frame::default()).unwrap();
         let expected = sim0.last_body_touches();
 
@@ -538,8 +630,12 @@ mod garment_props {
                 Material::cotton_poplin(),
             );
             far.pins = vec![1.; 3];
-            let mut sim =
-                Simulation::new(cfg.clone(), &[base.clone(), far], &[body.clone()]).unwrap();
+            let mut sim = Simulation::new(
+                cfg.clone(),
+                &[base.clone(), far],
+                std::slice::from_ref(&body),
+            )
+            .unwrap();
             sim.advance(&Frame::default()).unwrap();
             prop_assert_eq!(sim.last_body_touches(), expected);
         })
@@ -588,7 +684,7 @@ mod garment_props {
                 self_collision: true,
                 ..Default::default()
             };
-            let mut sim = Simulation::new(cfg, &[g], &[body.clone()]).unwrap();
+            let mut sim = Simulation::new(cfg, &[g], std::slice::from_ref(&body)).unwrap();
             let mut times = Vec::new();
             let mut peak_touches = 0u32;
             for _ in 0..3 {
@@ -929,7 +1025,7 @@ mod garment_props {
                 self_collision: false,
                 ..Default::default()
             };
-            let mut sim = Simulation::new(cfg, &[g], &[body.clone()]).unwrap();
+            let mut sim = Simulation::new(cfg, &[g], std::slice::from_ref(&body)).unwrap();
             let mut p = sp.clone();
             for _ in 0..24 {
                 p = sim.advance(&Frame::default()).unwrap();
@@ -1225,5 +1321,151 @@ mod garment_props {
         // Must have solved ONLY frames 4 and 5 (not restarted from frame 0!).
         assert_eq!(session.report().solved, 5);
         assert_eq!(*resumed, *expected);
+    }
+
+    #[test]
+    fn garment_multilayer_drape_over_moving_curved_body() {
+        use ba_cloth_gpu::garment::measure::Cloth;
+
+        if !ba_fluid_gpu::gpu_context::gpu_available() {
+            return;
+        }
+        let _ctx = ba_fluid_gpu::gpu_context::GpuContext::acquire().unwrap();
+        property(r#gen::f64_range(0.004..=0.012), |_cx, amp_f64| {
+            let amp = amp_f64 as f32;
+            let around = 36usize;
+            let rows = 18usize;
+            let (bp, bf) = lathe(|z| 0.082 + 0.010 * (z * 10.).cos(), -0.12, 0.42, 36, 28);
+            let mut inner = tube(0.105, 0.30, around, rows, 0.38, Material::cotton_poplin());
+            inner.layer = 0;
+            inner.pins = (0..inner.positions.len())
+                .map(|i| if i < around { 1.0 } else { 0.0 })
+                .collect();
+            let mut outer = tube(0.135, 0.30, around, rows, 0.38, Material::cotton_poplin());
+            outer.layer = 1;
+            outer.pins = (0..outer.positions.len())
+                .map(|i| if i < around { 1.0 } else { 0.0 })
+                .collect();
+            let n_inner = inner.positions.len();
+            let start: Vec<Point> = inner
+                .positions
+                .iter()
+                .chain(&outer.positions)
+                .copied()
+                .collect();
+            let cloth = Cloth::new(&[inner.clone(), outer.clone()]).unwrap();
+            let body = Body {
+                name: "curved".into(),
+                positions: bp.clone(),
+                triangles: bf.clone(),
+                friction: 1.0,
+                gap: 0.0008,
+            };
+            let cfg = Config {
+                substeps: Some(20),
+                damping: 4.0,
+                self_collision: true,
+                air_density: 0.0,
+                ..Default::default()
+            };
+            let mut sim =
+                Simulation::new(cfg, &[inner.clone(), outer.clone()], std::slice::from_ref(&body)).unwrap();
+            let mut last = start.clone();
+            let mut last_body = bp.clone();
+            for frame in 1..=16 {
+                let t = frame as f32 / 24.0;
+                let dx = amp * (TAU * t).sin();
+                let dy = 0.5 * amp * (2.0 * TAU * t).sin();
+                let b_at: Vec<Point> = bp
+                    .iter()
+                    .map(|p| [p[0] + dx, p[1] + dy, p[2]])
+                    .collect();
+                let targets: Vec<Point> = start
+                    .iter()
+                    .map(|p| [p[0] + dx, p[1] + dy, p[2]])
+                    .collect();
+                last = sim
+                    .advance(&Frame {
+                        targets: &targets,
+                        bodies: &b_at,
+                        wind: None,
+                    })
+                    .unwrap();
+                prop_assert_eq!(last.len(), start.len());
+                for (i, p) in last.iter().enumerate() {
+                    prop_assert!(
+                        p.iter().all(|v| v.is_finite()),
+                        "frame {frame} vertex {i} is not finite: {p:?}"
+                    );
+                }
+                for i in 0..2 * around {
+                    let d = Vec3::from(last[i]).distance(Vec3::from(targets[i]));
+                    prop_assert!(d < 5e-4, "frame {frame} pinned vertex {i} drifted {d}");
+                }
+                let mut min_gap = f32::INFINITY;
+                let mut sum_gap = 0.0f32;
+                for i in 0..n_inner {
+                    let r_in = ((last[i][0] - dx).powi(2) + (last[i][1] - dy).powi(2)).sqrt();
+                    let outer_p = last[n_inner + i];
+                    let r_out =
+                        ((outer_p[0] - dx).powi(2) + (outer_p[1] - dy).powi(2)).sqrt();
+                    let gap = r_out - r_in;
+                    min_gap = min_gap.min(gap);
+                    sum_gap += gap;
+                }
+                prop_assert!(
+                    min_gap > 0.0,
+                    "frame {frame}: outer layer crossed inside inner layer, min radial gap {min_gap}"
+                );
+                prop_assert!(
+                    sum_gap / n_inner as f32 > 0.01,
+                    "frame {frame}: layers collapsed, mean gap {}",
+                    sum_gap / n_inner as f32
+                );
+                last_body = b_at;
+            }
+            let posed = Body {
+                positions: last_body,
+                ..body
+            };
+            let q = cloth.quality(&last, &[posed]).unwrap();
+            prop_assert!(
+                q.strain.edge.max < 0.2,
+                "catastrophic edge stretch {}",
+                q.strain.edge.max
+            );
+            prop_assert!(
+                q.strain.edge.min > -0.6,
+                "catastrophic edge collapse {}",
+                q.strain.edge.min
+            );
+            prop_assert!(
+                q.strain.area.min > -0.75,
+                "catastrophic triangle inversion, area strain {:?}",
+                q.strain.area
+            );
+            prop_assert!(
+                q.strain.area.max < 0.5,
+                "catastrophic triangle expansion, area strain {:?}",
+                q.strain.area
+            );
+            prop_assert!(
+                q.crossings.is_empty(),
+                "layers or cloth self-cross after drape: {} pairs",
+                q.crossings.len()
+            );
+            prop_assert!(
+                q.bodies[0].vertices.is_empty() && q.bodies[0].edges.is_empty(),
+                "cloth penetrated moving body: {:?}",
+                q.bodies[0]
+            );
+        })
+        .runs(2)
+        .slow_case_ms(Some(120_000))
+        .total_generation_timeout_ms(Some(240_000))
+        .property_id("P-CLOTH-GPU-17")
+        .title("Two draped layers stay separated, strain-bounded and pinned on a moving curved body")
+        .seed(0x7001_0017)
+        .check();
     }
 }

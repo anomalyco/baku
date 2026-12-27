@@ -21,13 +21,17 @@ use std::{
     env,
     f32::consts::{PI, TAU},
     fs,
-    io::{BufReader, Write},
+    io::{BufReader, Cursor, Write},
     path::{Path, PathBuf},
     process::{Command, Output},
-    sync::{Arc, Mutex, PoisonError},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Instant,
 };
 
+use ba_commands::{HandlerRegistry, SessionState};
 use ba_core::{
     bmesh::{Face, Mesh},
     dom::{Kind, NativeEngine, ResetSpec},
@@ -38,10 +42,13 @@ use ba_core::{
 };
 use ba_fluid_gpu::gpu_context::gpu_instance_probe_count;
 use ba_imaging::{COLOR_INTEROP_ID_ATTR, LIN_REC709_SCENE};
+use ba_protocol::{BaConfig, CommandError, ErrorCode, GpuMode};
+use ba_spec::SpecRegistry;
 use ba_supervisor::{DaemonLauncher, SessionManager};
 use ba_ui_rpc::binary::{Call, Frame as BkuFrame, Response};
 use exr::prelude::{AttributeValue, Text, read_first_flat_layer_from_file};
 use glam::Vec3;
+use serde_json::{Map, Value};
 
 const LIB_EXT: &str = if cfg!(target_os = "macos") {
     "dylib"
@@ -1575,6 +1582,7 @@ fn bku1_preview_render_blood_daemon() {
 // Area 3: `ba run --preset` and Blood `Film.engine` (Rust + pure-Blood)
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 fn run_ba_no_cycles(
     ba: &Path,
     daemon: &Path,
@@ -2087,4 +2095,958 @@ fn preview_raster_orbit_speed_and_buffer_reuse() {
             "GPU orbit (no depth) median unexpectedly slow: {med_nd:.2} ms"
         );
     }
+}
+// ---------------------------------------------------------------------------
+// Area 5: Workbench 960px default / explicit overrides / true device reporting
+// and dense-mesh warm cache reuse with geometry mutation
+// ---------------------------------------------------------------------------
+
+static PREVIEW_SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct PreviewSession {
+    engine: NativeEngine,
+    state: SessionState,
+    config: BaConfig,
+    specs: SpecRegistry,
+    handlers: HandlerRegistry,
+}
+
+impl PreviewSession {
+    fn factory(width: i32, height: i32) -> Self {
+        let bytes = ResetSpec {
+            width,
+            height,
+            samples: 1,
+            fps: 24,
+            factory: true,
+        }
+        .encode()
+        .expect("encode factory blend");
+        let mut engine = NativeEngine::from_bytes(&bytes).expect("load factory blend");
+        engine
+            .rna_set_str("scene.render.engine", "BLENDER_WORKBENCH")
+            .expect("set scene engine");
+        let seq = PREVIEW_SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
+        Self {
+            engine,
+            state: SessionState::new(format!("tear-preview-raster-{}-{seq}", std::process::id())),
+            config: BaConfig {
+                gpu: GpuMode::Off,
+                cycles_device: "CPU".into(),
+                ..Default::default()
+            },
+            specs: SpecRegistry::load_all(),
+            handlers: HandlerRegistry::new(),
+        }
+    }
+
+    fn set_resolution(&mut self, width: i32, height: i32) {
+        let scene = self.engine.active_scene().expect("active scene");
+        self.engine
+            .set_i32(scene, "render.resolution_x", width)
+            .expect("set resolution_x");
+        self.engine
+            .set_i32(scene, "render.resolution_y", height)
+            .expect("set resolution_y");
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn dispatch(&mut self, command: &str, params: &Value) -> Result<Value, CommandError> {
+        self.handlers.dispatch(
+            command,
+            params,
+            &mut self.engine,
+            &mut self.state,
+            &mut self.config,
+            &self.specs,
+        )
+    }
+}
+
+fn text(value: &str) -> Value {
+    Value::String(value.to_owned())
+}
+
+fn frame_request(path: &Path, entries: &[(&str, Value)]) -> Value {
+    let mut map = Map::new();
+    map.insert(
+        "path".into(),
+        Value::String(path.to_string_lossy().into_owned()),
+    );
+    map.insert("attach".into(), text("none"));
+    for (key, value) in entries {
+        map.insert((*key).into(), value.clone());
+    }
+    Value::Object(map)
+}
+
+fn dense_sphere_upload_data(
+    center: Vec3,
+    radius: f32,
+    rings: usize,
+    sectors: usize,
+) -> (Vec<f32>, Vec<i32>, Vec<i32>, usize) {
+    let mut mesh = Mesh::default();
+    add_uv_sphere(&mut mesh, center, radius, rings, sectors, true);
+    let tri_count = 2 * (rings - 1) * sectors;
+    let positions = mesh
+        .positions
+        .iter()
+        .flat_map(|p| [p.x, p.y, p.z])
+        .collect::<Vec<f32>>();
+    let mut face_verts = Vec::new();
+    let mut face_sizes = Vec::new();
+    for face in &mesh.faces {
+        for corner in &face.corners {
+            face_verts.push(corner.vertex as i32);
+        }
+        face_sizes.push(face.corners.len() as i32);
+    }
+    (positions, face_verts, face_sizes, tri_count)
+}
+
+fn dense_sphere_scene(center: Vec3, radius: f32, rings: usize, sectors: usize) -> PreparedScene {
+    let mut mesh = Mesh::default();
+    add_uv_sphere(&mut mesh, center, radius, rings, sectors, true);
+    let prepared = Arc::new(PreparedMesh::from_bmesh(&mesh).expect("prepare dense sphere"));
+    let scene = PreparedScene::from_mesh(prepared);
+    let tris = scene.triangle_count();
+    assert!(
+        (20_000..=50_000).contains(&tris),
+        "dense test mesh must have 20k-50k triangles, got {tris}"
+    );
+    scene
+}
+
+type ExrChannelList = Vec<(String, Vec<f32>)>;
+type ExrLayerList = Vec<(String, ExrChannelList)>;
+type OverrideCase = (Option<i64>, Option<i64>, Option<i64>, u32, u32);
+
+fn read_exr_layers(path: &Path) -> ExrLayerList {
+    use exr::prelude::{ReadChannels, ReadLayers};
+    let bytes = fs::read(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    let image = exr::prelude::read()
+        .no_deep_data()
+        .largest_resolution_level()
+        .all_channels()
+        .all_layers()
+        .all_attributes()
+        .from_buffered(Cursor::new(&bytes))
+        .unwrap_or_else(|e| panic!("decode EXR {}: {e}", path.display()));
+    image
+        .layer_data
+        .iter()
+        .map(|layer| {
+            let name = layer
+                .attributes
+                .layer_name
+                .as_ref()
+                .map(ToString::to_string)
+                .unwrap_or_default();
+            let channels = layer
+                .channel_data
+                .list
+                .iter()
+                .map(|channel| {
+                    let values: Vec<f32> = channel.sample_data.values_as_f32().collect();
+                    (channel.name.to_string(), values)
+                })
+                .collect();
+            (name, channels)
+        })
+        .collect()
+}
+
+#[test]
+fn workbench_preset_defaults_to_960_long_edge_across_aspect_ratios() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mut session = PreviewSession::factory(1920, 1080);
+    let cases: [(i32, i32, u32, u32); 9] = [
+        (1920, 1080, 960, 540),
+        (1280, 720, 960, 540),
+        (1080, 1920, 540, 960),
+        (1024, 1024, 960, 960),
+        (2560, 1080, 960, 405),
+        (3840, 1080, 960, 270),
+        (1440, 900, 960, 600),
+        (1234, 567, 960, 441),
+        (640, 480, 640, 480),
+    ];
+    let mut workbench_960x540 = None;
+    for (index, (scene_w, scene_h, expected_w, expected_h)) in cases.into_iter().enumerate() {
+        session.set_resolution(scene_w, scene_h);
+        let path = tmp.path().join(format!("default_{index}.png"));
+        let params = frame_request(
+            &path,
+            &[("preset", text("workbench")), ("device", text("CPU"))],
+        );
+        let result = session
+            .dispatch("render.frame", &params)
+            .unwrap_or_else(|e| panic!("{scene_w}x{scene_h} workbench default: {e:?}"));
+        assert_eq!(
+            result["width"].as_u64(),
+            Some(u64::from(expected_w)),
+            "{scene_w}x{scene_h} width (result={result})"
+        );
+        assert_eq!(
+            result["height"].as_u64(),
+            Some(u64::from(expected_h)),
+            "{scene_w}x{scene_h} height (result={result})"
+        );
+        assert_ne!(
+            (expected_w, expected_h),
+            (320, 180),
+            "workbench default must not regress to the old 320x180 preview"
+        );
+        assert_eq!(
+            result["stats"]["is_blank"].as_bool(),
+            Some(false),
+            "{scene_w}x{scene_h} default render is blank"
+        );
+        let image = assert_png(&path, [expected_w, expected_h]);
+        if (scene_w, scene_h) == (1920, 1080) {
+            workbench_960x540 = Some(image.into_raw());
+        }
+    }
+
+    session.set_resolution(1920, 1080);
+    let wire_path = tmp.path().join("default_wire.png");
+    let wire_params = frame_request(
+        &wire_path,
+        &[("preset", text("wireframe")), ("device", text("CPU"))],
+    );
+    let wire = session
+        .dispatch("render.frame", &wire_params)
+        .expect("wireframe 16:9 default");
+    assert_eq!(wire["width"].as_u64(), Some(960));
+    assert_eq!(wire["height"].as_u64(), Some(540));
+    let wire_image = assert_png(&wire_path, [960, 540]);
+    assert_ne!(
+        wire_image.into_raw(),
+        workbench_960x540.expect("16:9 workbench frame"),
+        "wireframe default pixels must differ from workbench at 960x540"
+    );
+}
+
+#[test]
+fn workbench_explicit_size_and_percentage_override_default_and_reject_invalid() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mut session = PreviewSession::factory(1920, 1080);
+    let cases: [OverrideCase; 6] = [
+        (Some(160), Some(90), None, 160, 90),
+        (Some(1920), Some(1080), None, 1920, 1080),
+        (Some(160), Some(90), Some(50), 80, 45),
+        (Some(640), Some(360), Some(150), 960, 540),
+        (None, None, Some(50), 480, 270),
+        (None, None, Some(200), 1920, 1080),
+    ];
+    for (index, (width, height, percentage, expected_w, expected_h)) in
+        cases.into_iter().enumerate()
+    {
+        let path = tmp.path().join(format!("override_{index}.png"));
+        let mut entries = vec![("preset", text("workbench")), ("device", text("CPU"))];
+        if let Some(width) = width {
+            entries.push(("width", Value::from(width)));
+        }
+        if let Some(height) = height {
+            entries.push(("height", Value::from(height)));
+        }
+        if let Some(percentage) = percentage {
+            entries.push(("percentage", Value::from(percentage)));
+        }
+        let params = frame_request(&path, &entries);
+        let result = session
+            .dispatch("render.frame", &params)
+            .unwrap_or_else(|e| panic!("override case {index}: {e:?}"));
+        assert_eq!(
+            result["width"].as_u64(),
+            Some(u64::from(expected_w)),
+            "override case {index} width (result={result})"
+        );
+        assert_eq!(
+            result["height"].as_u64(),
+            Some(u64::from(expected_h)),
+            "override case {index} height (result={result})"
+        );
+        let _ = assert_png(&path, [expected_w, expected_h]);
+    }
+
+    for (index, (key, value)) in [
+        ("width", 0i64),
+        ("width", -1),
+        ("height", 0),
+        ("height", -4),
+        ("percentage", 0),
+        ("percentage", -10),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let path = tmp.path().join(format!("invalid_{index}.png"));
+        let params = frame_request(
+            &path,
+            &[
+                ("preset", text("workbench")),
+                ("device", text("CPU")),
+                (key, Value::from(value)),
+            ],
+        );
+        let error = session
+            .dispatch("render.frame", &params)
+            .expect_err("invalid dimension/percentage must be rejected");
+        assert_eq!(
+            error.code,
+            ErrorCode::ValidationError,
+            "{key}={value} rejected with wrong code: {error:?}"
+        );
+        assert!(
+            !path.exists(),
+            "{key}={value} must not publish an output image"
+        );
+    }
+}
+
+#[test]
+fn workbench_reported_device_matches_actual_raster_backend() {
+    let _guard = lock_gpu();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mut session = PreviewSession::factory(160, 90);
+    let settings = Settings {
+        width: 160,
+        height: 90,
+        preset: Preset::Workbench,
+        shading: Shading::Clay,
+        ..Default::default()
+    };
+
+    // Explicit CPU must report CPU, avoid GPU raster frames, and match direct CPU pixels.
+    let frames_before_cpu = preview_raster::gpu_stats().frames;
+    let cpu_path = tmp.path().join("device_cpu.png");
+    let cpu_params = frame_request(
+        &cpu_path,
+        &[("preset", text("workbench")), ("device", text("CPU"))],
+    );
+    let cpu = session
+        .dispatch("render.frame", &cpu_params)
+        .expect("explicit CPU render");
+    assert_eq!(cpu["device"].as_str(), Some("CPU"), "result={cpu}");
+    assert_eq!(
+        preview_raster::gpu_stats().frames,
+        frames_before_cpu,
+        "explicit CPU dispatch must not execute a GPU raster frame"
+    );
+    let cpu_image = assert_png(&cpu_path, [160, 90]);
+    let direct_cpu = session
+        .engine
+        .render_preview_output_opts(settings, Device::Cpu, true)
+        .expect("direct CPU preview");
+    assert_eq!(direct_cpu.preview_backend, Some(Backend::Cpu));
+    assert_eq!(
+        cpu_image.into_raw(),
+        direct_cpu.rgba,
+        "reported CPU pixels must equal the real CPU rasterizer"
+    );
+
+    // Explicit GPU on a GPU-disabled session is refused, never silently reported as CPU.
+    let refused_path = tmp.path().join("device_gpu_refused.png");
+    let refused_params = frame_request(
+        &refused_path,
+        &[("preset", text("workbench")), ("device", text("GPU"))],
+    );
+    let refused = session
+        .dispatch("render.frame", &refused_params)
+        .expect_err("GPU request on a GPU-disabled session must fail");
+    assert_eq!(refused.code, ErrorCode::InvalidState);
+    assert!(!refused_path.exists());
+
+    if preview_raster::gpu_available() {
+        session.engine.set_gpu_enabled(true);
+        session.config.gpu = GpuMode::On;
+
+        // Explicit GPU reports GPU and actually advances the GPU raster frame counter.
+        let frames_before_gpu = preview_raster::gpu_stats().frames;
+        let gpu_path = tmp.path().join("device_gpu.png");
+        let gpu_params = frame_request(
+            &gpu_path,
+            &[("preset", text("workbench")), ("device", text("GPU"))],
+        );
+        let gpu = session
+            .dispatch("render.frame", &gpu_params)
+            .expect("explicit GPU render");
+        assert_eq!(gpu["device"].as_str(), Some("GPU"), "result={gpu}");
+        assert!(
+            preview_raster::gpu_stats().frames > frames_before_gpu,
+            "reported GPU dispatch must execute a real GPU raster frame"
+        );
+        let gpu_image = assert_png(&gpu_path, [160, 90]);
+        let direct_gpu = session
+            .engine
+            .render_preview_output_opts(settings, Device::Gpu, true)
+            .expect("direct GPU preview");
+        assert_eq!(direct_gpu.preview_backend, Some(Backend::Gpu));
+        assert_eq!(
+            gpu_image.into_raw(),
+            direct_gpu.rgba,
+            "reported GPU pixels must equal the real GPU rasterizer"
+        );
+
+        // AUTO on a GPU-enabled session reports GPU and uses it.
+        let frames_before_auto = preview_raster::gpu_stats().frames;
+        let auto_path = tmp.path().join("device_auto.png");
+        let auto_params = frame_request(
+            &auto_path,
+            &[("preset", text("workbench")), ("device", text("AUTO"))],
+        );
+        let auto = session
+            .dispatch("render.frame", &auto_params)
+            .expect("AUTO GPU render");
+        assert_eq!(auto["device"].as_str(), Some("GPU"), "result={auto}");
+        assert!(
+            preview_raster::gpu_stats().frames > frames_before_auto,
+            "AUTO reported GPU must execute a real GPU raster frame"
+        );
+        let _ = assert_png(&auto_path, [160, 90]);
+
+        // Explicit CPU after GPU renders reports CPU and must not touch the GPU counter.
+        let frames_before_cpu2 = preview_raster::gpu_stats().frames;
+        let cpu2_path = tmp.path().join("device_cpu_after_gpu.png");
+        let cpu2_params = frame_request(
+            &cpu2_path,
+            &[("preset", text("workbench")), ("device", text("CPU"))],
+        );
+        let cpu2 = session
+            .dispatch("render.frame", &cpu2_params)
+            .expect("CPU override after GPU");
+        assert_eq!(cpu2["device"].as_str(), Some("CPU"), "result={cpu2}");
+        assert_eq!(
+            preview_raster::gpu_stats().frames,
+            frames_before_cpu2,
+            "CPU override after GPU must not execute a GPU raster frame"
+        );
+        let _ = assert_png(&cpu2_path, [160, 90]);
+
+        // With the engine's GPU disabled, AUTO must honestly report the CPU fallback.
+        session.engine.set_gpu_enabled(false);
+        let frames_before_fallback = preview_raster::gpu_stats().frames;
+        let fallback_path = tmp.path().join("device_auto_cpu_fallback.png");
+        let fallback_params = frame_request(
+            &fallback_path,
+            &[("preset", text("workbench")), ("device", text("AUTO"))],
+        );
+        let fallback = session
+            .dispatch("render.frame", &fallback_params)
+            .expect("AUTO CPU fallback render");
+        assert_eq!(
+            fallback["device"].as_str(),
+            Some("CPU"),
+            "AUTO with GPU disabled must report CPU, got {fallback}"
+        );
+        assert_eq!(
+            preview_raster::gpu_stats().frames,
+            frames_before_fallback,
+            "AUTO CPU fallback must not execute a GPU raster frame"
+        );
+        let fallback_image = assert_png(&fallback_path, [160, 90]);
+        let direct_fallback = session
+            .engine
+            .render_preview_output_opts(settings, Device::Cpu, true)
+            .expect("direct CPU fallback preview");
+        assert_eq!(direct_fallback.preview_backend, Some(Backend::Cpu));
+        assert_eq!(
+            fallback_image.into_raw(),
+            direct_fallback.rgba,
+            "fallback pixels must equal the real CPU rasterizer"
+        );
+    } else {
+        session.engine.set_gpu_enabled(true);
+        session.config.gpu = GpuMode::On;
+        let unavailable_path = tmp.path().join("device_gpu_unavailable.png");
+        let unavailable_params = frame_request(
+            &unavailable_path,
+            &[("preset", text("workbench")), ("device", text("GPU"))],
+        );
+        let error = session
+            .dispatch("render.frame", &unavailable_params)
+            .expect_err("GPU request without a hardware adapter must fail");
+        assert!(
+            !error.message.is_empty(),
+            "GPU-unavailable failure must explain itself"
+        );
+        assert!(!unavailable_path.exists());
+    }
+}
+
+#[test]
+fn native_engine_dense_mesh_preview_cache_reuses_on_camera_and_flushes_geometry_edits() {
+    let _guard = lock_gpu();
+    let (positions, face_verts, face_sizes, tris) =
+        dense_sphere_upload_data(Vec3::ZERO, 1.4, 96, 128);
+    assert!(
+        (20_000..=50_000).contains(&tris),
+        "dense sphere must have 20k-50k triangles, got {tris}"
+    );
+    let bytes = ResetSpec {
+        width: 160,
+        height: 90,
+        samples: 1,
+        fps: 24,
+        factory: true,
+    }
+    .encode()
+    .expect("encode factory blend");
+    let mut engine = NativeEngine::from_bytes(&bytes).expect("load factory blend");
+    engine
+        .mesh_upload("Cube", &positions, &face_verts, &face_sizes, true)
+        .expect("upload dense sphere");
+    let settings = Settings {
+        width: 160,
+        height: 90,
+        preset: Preset::Workbench,
+        shading: Shading::Clay,
+        ..Default::default()
+    };
+    let background = settings.background;
+    let center = 45 * 160 + 80;
+
+    let (hits0, misses0) = engine.preview_cache_stats();
+    let first = engine
+        .render_preview_output_opts(settings, Device::Cpu, true)
+        .expect("initial dense preview");
+    assert_eq!(
+        first.preview_backend,
+        Some(Backend::Cpu),
+        "dense CPU preview backend"
+    );
+    assert_eq!((first.width, first.height), (160, 90));
+    assert_ne!(
+        first.rgba.as_chunks::<4>().0[center],
+        background,
+        "dense sphere must cover the frame center initially"
+    );
+    let (hits1, misses1) = engine.preview_cache_stats();
+    assert_eq!(
+        misses1,
+        misses0 + 1,
+        "initial dense preview populates cache"
+    );
+    assert_eq!(hits1, hits0, "initial dense preview must not hit cache");
+
+    // Camera-only move: cache hit, no rebuild, changed pixels.
+    let camera = engine.find(Kind::Object, "Camera").expect("find Camera");
+    engine
+        .set_vec(camera, "location", &[0.9, 0.4, 5.2])
+        .expect("move Camera");
+    let moved = engine
+        .render_preview_output_opts(settings, Device::Cpu, true)
+        .expect("camera-moved dense preview");
+    let (hits2, misses2) = engine.preview_cache_stats();
+    assert_eq!(
+        misses2, misses1,
+        "camera-only move must not rebuild the dense preview mesh"
+    );
+    assert!(
+        hits2 > hits1,
+        "camera-only move must hit the preview mesh cache"
+    );
+    assert_ne!(
+        moved.rgba, first.rgba,
+        "camera-only move must change rendered dense pixels"
+    );
+
+    // Move back: warm cached render matches initial pixels exactly.
+    engine
+        .set_vec(camera, "location", &[0.0, 0.0, 6.0])
+        .expect("reset Camera");
+    let back = engine
+        .render_preview_output_opts(settings, Device::Cpu, true)
+        .expect("warm dense preview after moving back");
+    let (hits3, misses3) = engine.preview_cache_stats();
+    assert_eq!(misses3, misses2, "returning camera must reuse cached mesh");
+    assert!(
+        hits3 > hits2,
+        "returning camera must hit preview mesh cache"
+    );
+    assert_eq!(
+        back.rgba, first.rgba,
+        "warm cached dense render must match initial pixels exactly"
+    );
+
+    // Geometry mutation: new dense sphere off-axis and smaller; cache miss, updated pixels,
+    // and the old silhouette must be gone (center becomes background).
+    let (positions2, face_verts2, face_sizes2, tris2) =
+        dense_sphere_upload_data(Vec3::new(1.6, 0.6, 0.0), 0.5, 96, 128);
+    assert_eq!(tris2, tris);
+    engine
+        .mesh_upload("Cube", &positions2, &face_verts2, &face_sizes2, true)
+        .expect("upload mutated dense sphere");
+    let mutated = engine
+        .render_preview_output_opts(settings, Device::Cpu, true)
+        .expect("mutated dense preview");
+    let (hits4, misses4) = engine.preview_cache_stats();
+    assert_eq!(
+        misses4,
+        misses3 + 1,
+        "geometry mutation must miss and rebuild the preview mesh"
+    );
+    assert_eq!(hits4, hits3, "mutated geometry must not reuse stale mesh");
+    assert_ne!(
+        mutated.rgba, back.rgba,
+        "geometry mutation must change rendered pixels"
+    );
+    assert_eq!(
+        mutated.rgba.as_chunks::<4>().0[center],
+        background,
+        "old dense sphere silhouette is stale at frame center"
+    );
+
+    // Clear caches and re-render: uncached mutated output must match warm mutated output.
+    engine.gpu_release().expect("release preview cache");
+    let (hits5, misses5) = engine.preview_cache_stats();
+    let fresh = engine
+        .render_preview_output_opts(settings, Device::Cpu, true)
+        .expect("fresh mutated dense preview");
+    let (hits6, misses6) = engine.preview_cache_stats();
+    assert_eq!(
+        misses6,
+        misses5 + 1,
+        "cleared cache must rebuild mutated mesh"
+    );
+    assert_eq!(hits6, hits5, "cleared cache must not report stale hits");
+    assert_eq!(
+        fresh.rgba, mutated.rgba,
+        "uncached mutated render must match warm mutated pixels"
+    );
+    assert_eq!(
+        fresh.depth, mutated.depth,
+        "uncached mutated render must match warm mutated depth"
+    );
+}
+
+#[test]
+fn gpu_preview_dense_mesh_warm_cache_and_mutation_fresh_parity() {
+    let _guard = lock_gpu();
+    if !require_gpu_or_skip("GPU dense mutation") {
+        return;
+    }
+    let scene = dense_sphere_scene(Vec3::ZERO, 1.4, 96, 128);
+    let settings = Settings {
+        width: 160,
+        height: 90,
+        preset: Preset::Workbench,
+        shading: Shading::Clay,
+        ..Default::default()
+    };
+    let cam0 = Camera {
+        eye: Vec3::new(0.0, 0.0, 6.0),
+        target: Vec3::ZERO,
+        up: Vec3::Y,
+        projection: Projection::Perspective {
+            vertical_fov: 45f32.to_radians(),
+        },
+        near: 0.05,
+        far: 100.0,
+        ..Default::default()
+    };
+    let cam1 = Camera {
+        eye: Vec3::new(0.8, 0.3, 5.2),
+        ..cam0
+    };
+    let center = 45 * 160 + 80;
+
+    let before_warm = preview_raster::gpu_stats();
+    let (initial, backend) =
+        preview_raster::render_scene_opts(&scene, cam0, settings, Device::Gpu, true)
+            .expect("GPU warm dense render");
+    assert_eq!(backend, Backend::Gpu);
+    let after_warm = preview_raster::gpu_stats();
+    assert_eq!(
+        after_warm.uploads,
+        before_warm.uploads + 1,
+        "initial GPU dense render must upload one mesh"
+    );
+    assert_ne!(
+        initial.rgba[center], settings.background,
+        "dense sphere must cover frame center"
+    );
+
+    let (moved, backend) =
+        preview_raster::render_scene_opts(&scene, cam1, settings, Device::Gpu, true)
+            .expect("GPU camera-moved dense render");
+    assert_eq!(backend, Backend::Gpu);
+    let after_move = preview_raster::gpu_stats();
+    assert_eq!(
+        after_move.uploads, after_warm.uploads,
+        "camera-only GPU move must not re-upload the dense mesh"
+    );
+    assert!(
+        after_move.hits > after_warm.hits,
+        "camera-only GPU move must hit the persistent mesh cache"
+    );
+    assert_ne!(
+        moved.rgba, initial.rgba,
+        "camera-only GPU move must change rendered pixels"
+    );
+
+    let mutated_scene = dense_sphere_scene(Vec3::new(1.6, 0.6, 0.0), 0.5, 96, 128);
+    let before_mutation = preview_raster::gpu_stats();
+    let (mutated, backend) =
+        preview_raster::render_scene_opts(&mutated_scene, cam0, settings, Device::Gpu, true)
+            .expect("GPU mutated dense render");
+    assert_eq!(backend, Backend::Gpu);
+    let after_mutation = preview_raster::gpu_stats();
+    assert_eq!(
+        after_mutation.uploads,
+        before_mutation.uploads + 1,
+        "geometry mutation must upload a fresh GPU mesh"
+    );
+    assert_eq!(
+        after_mutation.hits, before_mutation.hits,
+        "geometry mutation must not reuse the stale GPU mesh"
+    );
+    assert_ne!(
+        mutated.rgba[center], initial.rgba[center],
+        "mutated GPU geometry must change the center pixel"
+    );
+    assert_eq!(
+        mutated.rgba[center], settings.background,
+        "mutated GPU geometry must remove the old center silhouette"
+    );
+
+    preview_raster::release_idle();
+    let (fresh, backend) =
+        preview_raster::render_scene_opts(&mutated_scene, cam0, settings, Device::Gpu, true)
+            .expect("GPU fresh mutated dense render");
+    assert_eq!(backend, Backend::Gpu);
+    assert_eq!(
+        fresh.rgba, mutated.rgba,
+        "fresh GPU upload of mutated geometry must match warm mutation pixels"
+    );
+    assert_eq!(
+        fresh.depth, mutated.depth,
+        "fresh GPU upload of mutated geometry must match warm mutation depth"
+    );
+    let after_fresh = preview_raster::gpu_stats();
+    assert_eq!(after_fresh.uploads, 1);
+    assert_eq!(after_fresh.frames, 1);
+    preview_raster::release_idle();
+}
+
+#[test]
+fn transparent_film_png_preserves_zero_alpha_background_and_foreground_alpha() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mut session = PreviewSession::factory(640, 480);
+    session
+        .engine
+        .rna_set_str("scene.render.image_settings.color_mode", "RGBA")
+        .expect("set RGBA color mode");
+
+    let transparent_path = tmp.path().join("transparent.png");
+    let transparent_params = frame_request(
+        &transparent_path,
+        &[
+            ("preset", text("workbench")),
+            ("device", text("CPU")),
+            ("width", Value::from(160)),
+            ("height", Value::from(90)),
+            ("film_transparent", Value::Bool(true)),
+        ],
+    );
+    let transparent = session
+        .dispatch("render.frame", &transparent_params)
+        .expect("transparent PNG render");
+    assert_eq!(transparent["width"].as_u64(), Some(160));
+    assert_eq!(transparent["height"].as_u64(), Some(90));
+    let image = assert_png(&transparent_path, [160, 90]);
+    let mut background = 0usize;
+    let mut foreground = 0usize;
+    for pixel in image.pixels() {
+        if pixel.0[3] == 0 {
+            background += 1;
+        } else {
+            assert!(
+                pixel.0[3] > 0,
+                "foreground pixel must have positive alpha: {:?}",
+                pixel.0
+            );
+            foreground += 1;
+        }
+    }
+    assert!(background > 0, "transparent PNG has no alpha=0 background");
+    assert!(foreground > 0, "transparent PNG has no foreground pixels");
+    assert_eq!(
+        image.get_pixel(0, 0).0[3],
+        0,
+        "uncovered corner must have alpha=0"
+    );
+
+    let opaque_path = tmp.path().join("opaque.png");
+    let opaque_params = frame_request(
+        &opaque_path,
+        &[
+            ("preset", text("workbench")),
+            ("device", text("CPU")),
+            ("width", Value::from(160)),
+            ("height", Value::from(90)),
+            ("film_transparent", Value::Bool(false)),
+        ],
+    );
+    let _ = session
+        .dispatch("render.frame", &opaque_params)
+        .expect("opaque PNG render");
+    let opaque = assert_png(&opaque_path, [160, 90]);
+    assert!(
+        opaque.pixels().all(|pixel| pixel.0[3] == 255),
+        "film_transparent=false must produce an opaque PNG"
+    );
+}
+
+#[test]
+fn exr_depth_pass_toggle_writes_ordered_finite_depth_and_omits_it_when_disabled() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mut session = PreviewSession::factory(640, 480);
+    session
+        .engine
+        .rna_set_str("scene.render.image_settings.color_mode", "RGBA")
+        .expect("set RGBA color mode");
+    // Two full-frame planes at different axial depths (z=1 -> distance 5, z=2 -> distance 4)
+    // from the default camera at z=6 looking down -Z.
+    let positions = [
+        -3.0, -3.0, 1.0, 0.0, -3.0, 1.0, 0.0, 3.0, 1.0, -3.0, 3.0, 1.0, // left plane
+        0.0, -3.0, 2.0, 3.0, -3.0, 2.0, 3.0, 3.0, 2.0, 0.0, 3.0, 2.0, // right plane
+    ];
+    session
+        .engine
+        .mesh_upload(
+            "Cube",
+            &positions,
+            &[0, 1, 2, 3, 4, 5, 6, 7],
+            &[4, 4],
+            false,
+        )
+        .expect("upload two-plane depth scene");
+
+    let depth_path = tmp.path().join("depth.exr");
+    let depth_params = frame_request(
+        &depth_path,
+        &[
+            ("file_format", text("OPEN_EXR_MULTILAYER")),
+            ("device", text("CPU")),
+            ("width", Value::from(160)),
+            ("height", Value::from(90)),
+            ("passes", Value::Array(vec![text("beauty"), text("depth")])),
+        ],
+    );
+    let depth_result = session
+        .dispatch("render.frame", &depth_params)
+        .expect("multilayer EXR with depth pass");
+    assert_eq!(depth_result["width"].as_u64(), Some(160));
+    assert_eq!(depth_result["height"].as_u64(), Some(90));
+
+    let depth_layers = read_exr_layers(&depth_path);
+    assert_eq!(
+        depth_layers.len(),
+        2,
+        "depth-enabled EXR layers: {:?}",
+        depth_layers
+            .iter()
+            .map(|(name, _)| name)
+            .collect::<Vec<_>>()
+    );
+    let combined = depth_layers
+        .iter()
+        .find(|(name, _)| name == "ViewLayer.Combined")
+        .unwrap_or_else(|| panic!("missing ViewLayer.Combined in {depth_layers:?}"));
+    assert!(
+        combined.1.iter().any(|(name, _)| name == "R"),
+        "Combined layer must carry color channels"
+    );
+    let depth_layer = depth_layers
+        .iter()
+        .find(|(name, _)| name.ends_with(".Depth"))
+        .unwrap_or_else(|| panic!("missing depth layer in {depth_layers:?}"));
+    assert_eq!(depth_layer.1.len(), 1, "depth layer must have one channel");
+    let (channel_name, z) = &depth_layer.1[0];
+    assert_eq!(channel_name, "Z");
+    assert_eq!(z.len(), 160 * 90);
+    assert!(
+        z.iter().all(|value| value.is_finite() && *value > 0.0),
+        "depth pass must contain finite positive axial depths"
+    );
+    let left = z[45 * 160 + 40];
+    let right = z[45 * 160 + 120];
+    assert!(
+        (left - 5.0).abs() < 0.3,
+        "left z=1 plane should be depth 5, got {left}"
+    );
+    assert!(
+        (right - 4.0).abs() < 0.3,
+        "right z=2 plane should be depth 4, got {right}"
+    );
+    assert!(
+        right < left,
+        "nearer plane depth {right} must be less than farther plane depth {left}"
+    );
+    let min = z.iter().copied().fold(f32::INFINITY, f32::min);
+    let max = z.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    assert!(min < max, "depth pass must span near and far planes");
+
+    let no_depth_path = tmp.path().join("no_depth.exr");
+    let no_depth_params = frame_request(
+        &no_depth_path,
+        &[
+            ("file_format", text("OPEN_EXR_MULTILAYER")),
+            ("device", text("CPU")),
+            ("width", Value::from(160)),
+            ("height", Value::from(90)),
+            ("passes", Value::Array(vec![text("beauty")])),
+        ],
+    );
+    let no_depth_result = session
+        .dispatch("render.frame", &no_depth_params)
+        .expect("multilayer EXR without depth pass");
+    assert_eq!(no_depth_result["width"].as_u64(), Some(160));
+    assert_eq!(no_depth_result["height"].as_u64(), Some(90));
+
+    let no_depth_layers = read_exr_layers(&no_depth_path);
+    assert_eq!(
+        no_depth_layers.len(),
+        1,
+        "depth-disabled EXR layers: {:?}",
+        no_depth_layers
+            .iter()
+            .map(|(name, _)| name)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(no_depth_layers[0].0, "ViewLayer.Combined");
+    assert!(
+        !no_depth_layers
+            .iter()
+            .any(|(name, channels)| name.contains("Depth")
+                || channels.iter().any(|(channel, _)| channel == "Z")),
+        "depth-disabled EXR must not contain a Depth layer or Z channel"
+    );
+    let no_depth_combined = &no_depth_layers[0].1;
+    for channel in ["R", "G", "B", "A"] {
+        assert!(
+            no_depth_combined.iter().any(|(name, _)| name == channel),
+            "Combined layer missing channel {channel}"
+        );
+    }
+    let depth_r = combined
+        .1
+        .iter()
+        .find(|(name, _)| name == "R")
+        .expect("depth-enabled R channel")
+        .1
+        .as_slice();
+    let no_depth_r = no_depth_combined
+        .iter()
+        .find(|(name, _)| name == "R")
+        .expect("depth-disabled R channel")
+        .1
+        .as_slice();
+    assert_eq!(
+        depth_r, no_depth_r,
+        "enabling the depth pass must not alter Combined beauty pixels"
+    );
 }

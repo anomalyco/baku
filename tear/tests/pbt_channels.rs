@@ -159,3 +159,778 @@ fn interleaved_quic_streams() {
     .suppress_health_check(HealthCheck::TooSlow)
     .check();
 }
+
+mod adversarial_channels {
+    use ba_core::dom::NativeEngine;
+    use ba_ffi::*;
+    use std::ffi::{CStr, CString};
+    use std::path::Path;
+    use std::process::Command;
+    use std::ptr;
+    use std::sync::OnceLock;
+
+    fn error() -> String {
+        unsafe { CStr::from_ptr(ba_last_error()) }
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    fn ok(status: BaStatus) {
+        assert_eq!(status, BaStatus::Ok, "{}", error());
+    }
+
+    fn rejected(status: BaStatus) -> String {
+        assert_eq!(status, BaStatus::InvalidArgument, "{}", error());
+        let message = error();
+        assert!(!message.is_empty(), "a rejection must explain why");
+        message
+    }
+
+    fn actor_extension_root() -> &'static Path {
+        static DIR: OnceLock<tempfile::TempDir> = OnceLock::new();
+        DIR.get_or_init(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+            let source = repo.join("crates/ba-ext/testdata/actor_ext");
+            std::fs::copy(
+                source.join("extension.toml"),
+                dir.path().join("extension.toml"),
+            )
+            .unwrap();
+            let (prefix, suffix) = (
+                std::env::consts::DLL_PREFIX,
+                std::env::consts::DLL_EXTENSION,
+            );
+            let library = dir.path().join(format!("{prefix}baku_test_actor.{suffix}"));
+            let status = Command::new("cc")
+                .args(["-std=c11", "-shared", "-fPIC", "-O1", "-I"])
+                .arg(repo.join("crates/ba-ext/include"))
+                .arg("-I")
+                .arg(repo.join("crates/ba-ffi/include"))
+                .arg(source.join("actor_ext.c"))
+                .arg("-o")
+                .arg(&library)
+                .arg("-lm")
+                .status()
+                .unwrap();
+            assert!(status.success(), "build the test actor extension");
+            let package = CString::new(dir.path().to_str().unwrap()).unwrap();
+            let (mut id, mut len) = ([0u8; 64], 0usize);
+            ok(unsafe { ba_ext_load(package.as_ptr(), id.as_mut_ptr(), id.len(), &mut len) });
+            assert!(len > 0);
+            dir
+        })
+        .path()
+    }
+
+    fn bind(engine: &mut NativeEngine, entity: &str) {
+        actor_extension_root();
+        let entity = CString::new(entity).unwrap();
+        let eval = CString::new("baku.test_actor.eval").unwrap();
+        let words = [0x314C_4146u32, 8, 3, 0.2f32.to_bits()];
+        let state: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        let ((), _) = with_engine_scene(engine, |scene| {
+            ok(unsafe {
+                ba_actor_bind(
+                    scene,
+                    entity.as_ptr(),
+                    eval.as_ptr(),
+                    state.as_ptr(),
+                    state.len(),
+                    ptr::null_mut(),
+                )
+            });
+        });
+    }
+
+    const SENTINEL_HASH: u64 = 0xA5A5_5A5A_DEAD_BEEF;
+
+    struct KeyRow {
+        name: &'static str,
+        kind: u32,
+        value: [f32; 4],
+        id: Option<u32>,
+    }
+
+    fn get(
+        engine: &mut NativeEngine,
+        entity: &str,
+        name: &str,
+        frame: f32,
+    ) -> (BaStatus, BaChannelValue) {
+        let entity = CString::new(entity).unwrap();
+        let name = CString::new(name).unwrap();
+        let mut out = BaChannelValue {
+            name_hash: SENTINEL_HASH,
+            kind: 99,
+            reserved: 77,
+            v: [9.0; 4],
+            id: 12345,
+            previous_id: 54321,
+        };
+        let (status, _) = with_engine_scene(engine, |scene| unsafe {
+            ba_actor_channel_get(scene, entity.as_ptr(), name.as_ptr(), frame, &mut out)
+        });
+        (status, out)
+    }
+
+    fn assert_untouched(out: &BaChannelValue) {
+        assert_eq!(out.name_hash, SENTINEL_HASH);
+        assert_eq!(out.kind, 99);
+        assert_eq!(out.reserved, 77);
+        assert_eq!(out.v, [9.0; 4]);
+        assert_eq!((out.id, out.previous_id), (12345, 54321));
+    }
+
+    fn set(
+        engine: &mut NativeEngine,
+        entity: &str,
+        name: &str,
+        kind: u32,
+        v: [f32; 4],
+        id: u32,
+    ) -> BaStatus {
+        let entity = CString::new(entity).unwrap();
+        let name = CString::new(name).unwrap();
+        let (status, _) = with_engine_scene(engine, |scene| unsafe {
+            ba_actor_channel_set(scene, entity.as_ptr(), name.as_ptr(), kind, v.as_ptr(), id)
+        });
+        status
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn keys(
+        engine: &mut NativeEngine,
+        entity: &str,
+        name: &str,
+        kind: u32,
+        frames: &[f32],
+        values: &[[f32; 4]],
+        ids: Option<&[u32]>,
+        interpolation: u32,
+    ) -> BaStatus {
+        let entity = CString::new(entity).unwrap();
+        let name = CString::new(name).unwrap();
+        let (status, _) = with_engine_scene(engine, |scene| unsafe {
+            ba_actor_channel_keys(
+                scene,
+                entity.as_ptr(),
+                name.as_ptr(),
+                kind,
+                frames.as_ptr(),
+                values.as_flattened().as_ptr(),
+                ids.map_or(ptr::null(), |ids| ids.as_ptr()),
+                frames.len(),
+                interpolation,
+            )
+        });
+        status
+    }
+
+    fn clear(engine: &mut NativeEngine, entity: &str, name: &str) -> BaStatus {
+        let entity = CString::new(entity).unwrap();
+        let name = CString::new(name).unwrap();
+        let (status, _) = with_engine_scene(engine, |scene| unsafe {
+            ba_actor_channel_clear(scene, entity.as_ptr(), name.as_ptr())
+        });
+        status
+    }
+
+    fn assert_baseline(engine: &mut NativeEngine) {
+        let (status, sway) = get(engine, "Leaner", "sway", 2.0);
+        assert_eq!(status, BaStatus::Ok, "{}", error());
+        assert_eq!(sway.v[0], 0.25);
+        let (status, mode) = get(engine, "Leaner", "mode", 2.0);
+        assert_eq!(status, BaStatus::Ok, "{}", error());
+        assert_eq!(mode.id, 3);
+        let (status, turn) = get(engine, "Leaner", "turn", 5.0);
+        assert_eq!(status, BaStatus::Ok, "{}", error());
+        assert_eq!(turn.v, [0., 0., 0., 1.]);
+        let (status, wave) = get(engine, "Leaner", "wave", 0.0);
+        assert_eq!(status, BaStatus::Ok, "{}", error());
+        assert_eq!(wave.v, [0., 0., 1., 1.]);
+        assert_eq!(wave.id, 0);
+    }
+
+    #[test]
+    fn unknown_channel_names_fail_loudly_without_mutation() {
+        let mut engine = NativeEngine::new().unwrap();
+        bind(&mut engine, "Leaner");
+        ok(set(
+            &mut engine,
+            "Leaner",
+            "sway",
+            0,
+            [0.25, 0.0, 0.0, 0.0],
+            0,
+        ));
+        ok(keys(
+            &mut engine,
+            "Leaner",
+            "mode",
+            3,
+            &[0.0, 4.0],
+            &[[0.0; 4], [0.0; 4]],
+            Some(&[3, 7]),
+            0,
+        ));
+        assert_baseline(&mut engine);
+
+        for bad in ["swayy", "Sway", "look_at_x", " sway", "sway "] {
+            let (status, out) = get(&mut engine, "Leaner", bad, 2.0);
+            let message = rejected(status);
+            assert!(
+                message.contains(bad),
+                "error should name {bad:?}: {message}"
+            );
+            for valid in ["sway", "turn", "wave", "mode"] {
+                assert!(
+                    message.contains(valid),
+                    "error should list valid channel {valid}: {message}"
+                );
+            }
+            assert_untouched(&out);
+
+            let message = rejected(set(&mut engine, "Leaner", bad, 0, [1.0, 0.0, 0.0, 0.0], 0));
+            assert!(
+                message.contains(bad) && message.contains("sway"),
+                "{message}"
+            );
+
+            let message = rejected(keys(
+                &mut engine,
+                "Leaner",
+                bad,
+                0,
+                &[1.0, 2.0],
+                &[[0.0; 4], [0.0; 4]],
+                None,
+                0,
+            ));
+            assert!(message.contains(bad), "{message}");
+            assert_baseline(&mut engine);
+        }
+
+        for bad in ["", "ba_ext", "ba_ext.hack"] {
+            let message = rejected(set(&mut engine, "Leaner", bad, 0, [1.0, 0.0, 0.0, 0.0], 0));
+            assert!(
+                message.contains("reserved") || message.contains("empty"),
+                "{bad:?}: {message}"
+            );
+            let message = rejected(keys(
+                &mut engine,
+                "Leaner",
+                bad,
+                0,
+                &[0.0],
+                &[[0.0; 4]],
+                None,
+                0,
+            ));
+            assert!(
+                message.contains("reserved") || message.contains("empty"),
+                "{bad:?}: {message}"
+            );
+            let (status, out) = get(&mut engine, "Leaner", bad, 2.0);
+            let message = rejected(status);
+            assert!(!message.is_empty());
+            assert_untouched(&out);
+            assert_baseline(&mut engine);
+        }
+
+        for (name, kind, expected) in [
+            ("sway", 1, ["float", "vec3"]),
+            ("turn", 0, ["quat", "float"]),
+            ("wave", 3, ["clip", "int"]),
+            ("mode", 0, ["int", "float"]),
+        ] {
+            let message = rejected(set(&mut engine, "Leaner", name, kind, [0.0; 4], 0));
+            assert!(
+                message.contains(name)
+                    && message.contains("expects kind")
+                    && expected.iter().all(|token| message.contains(token)),
+                "{message}"
+            );
+            let message = rejected(keys(
+                &mut engine,
+                "Leaner",
+                name,
+                kind,
+                &[0.0],
+                &[[0.0; 4]],
+                None,
+                0,
+            ));
+            assert!(
+                message.contains(name)
+                    && message.contains("expects kind")
+                    && expected.iter().all(|token| message.contains(token)),
+                "{message}"
+            );
+            assert_baseline(&mut engine);
+        }
+
+        let message = rejected(set(&mut engine, "Leaner", "sway", 99, [0.0; 4], 0));
+        assert!(message.contains("unknown channel kind"), "{message}");
+        let message = rejected(keys(
+            &mut engine,
+            "Leaner",
+            "sway",
+            99,
+            &[0.0],
+            &[[0.0; 4]],
+            None,
+            0,
+        ));
+        assert!(message.contains("unknown channel kind"), "{message}");
+        assert_baseline(&mut engine);
+    }
+
+    #[test]
+    fn channel_values_and_keys_reject_nonfinite_bad_values_and_bad_frames() {
+        let mut engine = NativeEngine::new().unwrap();
+        bind(&mut engine, "Leaner");
+        ok(set(
+            &mut engine,
+            "Leaner",
+            "sway",
+            0,
+            [0.25, 0.0, 0.0, 0.0],
+            0,
+        ));
+        ok(keys(
+            &mut engine,
+            "Leaner",
+            "mode",
+            3,
+            &[0.0, 4.0],
+            &[[0.0; 4], [0.0; 4]],
+            Some(&[3, 7]),
+            0,
+        ));
+
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let message = rejected(set(&mut engine, "Leaner", "sway", 0, [bad, 0., 0., 0.], 0));
+            assert!(message.contains("finite"), "{message}");
+            let message = rejected(keys(
+                &mut engine,
+                "Leaner",
+                "sway",
+                0,
+                &[0.0],
+                &[[bad, 0., 0., 0.]],
+                None,
+                0,
+            ));
+            assert!(message.contains("finite"), "{message}");
+            let message = rejected(keys(
+                &mut engine,
+                "Leaner",
+                "sway",
+                0,
+                &[bad],
+                &[[1., 0., 0., 0.]],
+                None,
+                0,
+            ));
+            assert!(message.contains("finite"), "{message}");
+            let (status, out) = get(&mut engine, "Leaner", "sway", bad);
+            let message = rejected(status);
+            assert!(
+                message.contains("finite") && message.contains("frame"),
+                "{message}"
+            );
+            assert_untouched(&out);
+            let message = rejected(set(&mut engine, "Leaner", "turn", 2, [0., bad, 0., 1.], 0));
+            assert!(message.contains("finite"), "{message}");
+            let message = rejected(set(&mut engine, "Leaner", "wave", 4, [0., 1., 0., bad], 0));
+            assert!(message.contains("finite"), "{message}");
+        }
+
+        let message = rejected(set(&mut engine, "Leaner", "turn", 2, [0.0; 4], 0));
+        assert!(
+            message.contains("quaternion") || message.contains("length"),
+            "{message}"
+        );
+        let message = rejected(keys(
+            &mut engine,
+            "Leaner",
+            "turn",
+            2,
+            &[0.0],
+            &[[0.0; 4]],
+            None,
+            0,
+        ));
+        assert!(
+            message.contains("quaternion") || message.contains("length"),
+            "{message}"
+        );
+
+        let message = rejected(set(&mut engine, "Leaner", "wave", 4, [0., 1., -0.5, 0.], 0));
+        assert!(message.contains("blend"), "{message}");
+        let message = rejected(keys(
+            &mut engine,
+            "Leaner",
+            "wave",
+            4,
+            &[0.0],
+            &[[0., 1., -0.5, 0.]],
+            Some(&[1]),
+            0,
+        ));
+        assert!(message.contains("blend"), "{message}");
+
+        let big = (1u32 << 24) + 1;
+        let message = rejected(set(&mut engine, "Leaner", "mode", 3, [0.0; 4], big));
+        assert!(
+            message.contains("2^24") || message.contains("keyed"),
+            "{message}"
+        );
+        let message = rejected(keys(
+            &mut engine,
+            "Leaner",
+            "mode",
+            3,
+            &[0.0],
+            &[[0.0; 4]],
+            Some(&[big]),
+            0,
+        ));
+        assert!(
+            message.contains("2^24") || message.contains("keyed"),
+            "{message}"
+        );
+
+        for frames in [[2.0, 2.0], [3.0, 1.0]] {
+            let message = rejected(keys(
+                &mut engine,
+                "Leaner",
+                "sway",
+                0,
+                &frames,
+                &[[1.0; 4], [2.0; 4]],
+                None,
+                0,
+            ));
+            assert!(
+                message.contains("rise") || message.contains("strict"),
+                "{message}"
+            );
+        }
+        let message = rejected(keys(&mut engine, "Leaner", "sway", 0, &[], &[], None, 0));
+        assert!(message.contains("key"), "{message}");
+
+        assert_baseline(&mut engine);
+    }
+
+    #[test]
+    fn clear_known_channel_removes_keys_and_returns_declared_default() {
+        let mut engine = NativeEngine::new().unwrap();
+        bind(&mut engine, "Leaner");
+        ok(set(
+            &mut engine,
+            "Leaner",
+            "sway",
+            0,
+            [0.7, 0.0, 0.0, 0.0],
+            0,
+        ));
+        ok(keys(
+            &mut engine,
+            "Leaner",
+            "sway",
+            0,
+            &[0.0, 4.0],
+            &[[2.0, 0., 0., 0.], [0.5, 0., 0., 0.]],
+            None,
+            0,
+        ));
+        let (status, value) = get(&mut engine, "Leaner", "sway", 2.0);
+        assert_eq!(status, BaStatus::Ok, "{}", error());
+        assert!((value.v[0] - 1.25).abs() < 1e-5, "{:?}", value.v);
+        ok(clear(&mut engine, "Leaner", "sway"));
+        let (status, value) = get(&mut engine, "Leaner", "sway", 2.0);
+        assert_eq!(status, BaStatus::Ok, "{}", error());
+        assert_eq!(value.v[0], 0.0);
+        ok(set(
+            &mut engine,
+            "Leaner",
+            "sway",
+            0,
+            [0.3, 0.0, 0.0, 0.0],
+            0,
+        ));
+        let (status, value) = get(&mut engine, "Leaner", "sway", 9.0);
+        assert_eq!(status, BaStatus::Ok, "{}", error());
+        assert_eq!(value.v[0], 0.3);
+
+        ok(keys(
+            &mut engine,
+            "Leaner",
+            "mode",
+            3,
+            &[0.0, 4.0],
+            &[[0.0; 4], [0.0; 4]],
+            Some(&[9, 12]),
+            0,
+        ));
+        let (status, value) = get(&mut engine, "Leaner", "mode", 2.0);
+        assert_eq!(status, BaStatus::Ok, "{}", error());
+        assert_eq!(value.id, 9);
+        ok(clear(&mut engine, "Leaner", "mode"));
+        let (status, value) = get(&mut engine, "Leaner", "mode", 0.0);
+        assert_eq!(status, BaStatus::Ok, "{}", error());
+        assert_eq!(value.id, 0);
+        assert_eq!(value.v[0], 0.0);
+    }
+
+    #[test]
+    fn clear_unknown_channel_name_fails_loudly() {
+        let mut engine = NativeEngine::new().unwrap();
+        bind(&mut engine, "Leaner");
+        ok(set(
+            &mut engine,
+            "Leaner",
+            "sway",
+            0,
+            [0.25, 0.0, 0.0, 0.0],
+            0,
+        ));
+        for bad in ["swayy", "missing", "", "ba_ext.hack"] {
+            let status = clear(&mut engine, "Leaner", bad);
+            assert_eq!(
+                status,
+                BaStatus::InvalidArgument,
+                "clearing unknown channel {bad:?} returned {status:?} without a descriptive error"
+            );
+            let message = rejected(status);
+            if !bad.is_empty() {
+                assert!(
+                    message.contains(bad)
+                        || message.contains("unknown")
+                        || message.contains("reserved"),
+                    "{bad:?}: {message}"
+                );
+            }
+            let (status, value) = get(&mut engine, "Leaner", "sway", 1.0);
+            assert_eq!(status, BaStatus::Ok, "{}", error());
+            assert_eq!(value.v[0], 0.25);
+        }
+    }
+
+    #[test]
+    fn keying_rejects_out_of_range_interpolation_on_every_channel_kind() {
+        let mut engine = NativeEngine::new().unwrap();
+        bind(&mut engine, "Leaner");
+        ok(set(
+            &mut engine,
+            "Leaner",
+            "sway",
+            0,
+            [0.25, 0.0, 0.0, 0.0],
+            0,
+        ));
+        ok(keys(
+            &mut engine,
+            "Leaner",
+            "mode",
+            3,
+            &[0.0, 4.0],
+            &[[0.0; 4], [0.0; 4]],
+            Some(&[3, 7]),
+            0,
+        ));
+        let mut failures = Vec::new();
+        for interpolation in [3u32, u32::MAX] {
+            let rows = [
+                KeyRow {
+                    name: "sway",
+                    kind: 0,
+                    value: [1., 0., 0., 0.],
+                    id: None,
+                },
+                KeyRow {
+                    name: "turn",
+                    kind: 2,
+                    value: [0., 0., 0., 1.],
+                    id: None,
+                },
+                KeyRow {
+                    name: "mode",
+                    kind: 3,
+                    value: [0.0; 4],
+                    id: Some(1),
+                },
+                KeyRow {
+                    name: "wave",
+                    kind: 4,
+                    value: [0., 1., 0., 0.],
+                    id: Some(1),
+                },
+            ];
+            for row in rows {
+                let ids = row.id.map(|id| [id]);
+                let status = keys(
+                    &mut engine,
+                    "Leaner",
+                    row.name,
+                    row.kind,
+                    &[0.0],
+                    &[row.value],
+                    ids.as_ref().map(|ids| ids.as_slice()),
+                    interpolation,
+                );
+                if status != BaStatus::InvalidArgument {
+                    failures.push(format!(
+                        "{} kind {} interpolation {interpolation} returned {status:?}",
+                        row.name, row.kind
+                    ));
+                    continue;
+                }
+                let message = error();
+                if !message.contains("interpolation") {
+                    failures.push(format!(
+                        "{} kind {} interpolation {interpolation} error: {message}",
+                        row.name, row.kind
+                    ));
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "out-of-range interpolation must be rejected for every kind: {failures:?}"
+        );
+        assert_baseline(&mut engine);
+    }
+
+    #[test]
+    fn animation_keyframes_reject_unknown_paths_wrong_arity_and_nonfinite_keys() {
+        let mut engine = NativeEngine::new().unwrap();
+        let object = engine.create_object("Animated", None).unwrap();
+        let before = engine.get_json(object, "location").unwrap();
+
+        let error = engine
+            .keyframes_insert(object, "location", &[(0.0, vec![1.0, 2.0])])
+            .unwrap_err()
+            .message;
+        assert!(
+            error.contains("location") && error.contains("3 component") && error.contains("2"),
+            "{error}"
+        );
+        let error = engine
+            .keyframes_insert(object, "location", &[(0.0, vec![f32::NAN, 0.0, 0.0])])
+            .unwrap_err()
+            .message;
+        assert!(
+            error.contains("non-finite") && error.contains("location"),
+            "{error}"
+        );
+        let error = engine
+            .keyframes_insert(object, "location", &[(f64::NAN, vec![0.0; 3])])
+            .unwrap_err()
+            .message;
+        assert!(
+            error.contains("non-finite") && error.contains("frame"),
+            "{error}"
+        );
+        for frames in [
+            [(1.0, vec![0.0; 3]), (1.0, vec![1.0; 3])],
+            [(3.0, vec![0.0; 3]), (1.0, vec![1.0; 3])],
+        ] {
+            let error = engine
+                .keyframes_insert(object, "location", &frames)
+                .unwrap_err()
+                .message;
+            assert!(
+                error.contains("rise") || error.contains("strict"),
+                "{error}"
+            );
+        }
+        let error = engine
+            .keyframes_insert(object, "", &[(0.0, vec![0.0; 3])])
+            .unwrap_err()
+            .message;
+        assert!(error.contains("path"), "{error}");
+        let error = engine
+            .keyframes_insert(object, "not_a_property", &[(0.0, vec![1.0])])
+            .unwrap_err()
+            .message;
+        assert!(
+            error.contains("not_a_property") || error.contains("property"),
+            "{error}"
+        );
+
+        let error = engine
+            .keyframe_insert(object, "location", 9, Some(1.0))
+            .unwrap_err()
+            .message;
+        assert!(
+            error.contains("9") || error.contains("index") || error.contains("range"),
+            "{error}"
+        );
+        let error = engine
+            .keyframe_insert(object, "location", 0, Some(f64::NAN))
+            .unwrap_err()
+            .message;
+        assert!(error.contains("finite"), "{error}");
+        let error = engine
+            .keyframe_insert(object, "not_a_property", 0, Some(1.0))
+            .unwrap_err()
+            .message;
+        assert!(
+            error.contains("not_a_property") || error.contains("property"),
+            "{error}"
+        );
+        assert_eq!(engine.get_json(object, "location").unwrap(), before);
+    }
+
+    fn check_pose_and_interpolation_rejections(scene: u64, id: u32) {
+        ok(ba_scene_pose(scene, id, 0, 0, 1.0, 2.0, 3.0));
+        for channel in [6, 99, u32::MAX] {
+            let message = rejected(ba_scene_pose(scene, id, channel, 0, 0., 0., 0.));
+            assert!(message.contains("unknown pose channel"), "{message}");
+        }
+        for channel in [2, 5] {
+            let message = rejected(ba_scene_pose(scene, id, channel, 0, 1.0, 0.0, 1.0));
+            assert!(
+                message.contains("zero") || message.contains("scale"),
+                "{message}"
+            );
+        }
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let message = rejected(ba_scene_pose(scene, id, 0, 0, bad, 0.0, 0.0));
+            assert!(message.contains("finite"), "{message}");
+            let message = rejected(ba_scene_pose(scene, id, 3, 0, 0.0, 0.0, bad));
+            assert!(message.contains("finite"), "{message}");
+        }
+        let message = rejected(ba_anim_set_interpolation(scene, id, 7, 0));
+        assert!(
+            message.contains("channel") && message.contains("range"),
+            "{message}"
+        );
+        let message = rejected(ba_anim_set_interpolation(scene, id, 0, 3));
+        assert!(
+            message.contains("mode") && message.contains("range"),
+            "{message}"
+        );
+        ok(ba_anim_set_interpolation(scene, id, 0, 0));
+    }
+
+    #[test]
+    fn ffi_pose_and_interpolation_channels_reject_bad_names_values_and_modes() {
+        let mut scene = 0u64;
+        ok(unsafe { ba_scene_new(&mut scene) });
+        let mut id = 0u32;
+        ok(unsafe { ba_scene_primitive(scene, c"Box".as_ptr(), 0, 1., 1., 1., 0, &mut id) });
+        check_pose_and_interpolation_rejections(scene, id);
+        ok(unsafe { ba_scene_free(scene) });
+
+        let mut engine = NativeEngine::new().unwrap();
+        let ((), _) = with_engine_scene(&mut engine, |scene| {
+            let mut id = 0u32;
+            ok(unsafe { ba_scene_primitive(scene, c"Box".as_ptr(), 0, 1., 1., 1., 0, &mut id) });
+            check_pose_and_interpolation_rejections(scene, id);
+        });
+    }
+}

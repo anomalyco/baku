@@ -588,4 +588,481 @@ mod live {
         let text = String::from_utf8(tree.stdout).unwrap();
         assert!(!text.contains("blender-sys") && !text.contains("libbaku"));
     }
+
+    fn expected_geometry(rev: u64) -> [u8; 16] {
+        if rev == 0 {
+            [0; 16]
+        } else if rev % 16 < 8 {
+            id(1)
+        } else {
+            id(2)
+        }
+    }
+
+    fn expected_transform(rev: u64) -> (f32, f32, f32) {
+        (rev as f32, (rev * 2) as f32, (rev * 3) as f32)
+    }
+
+    fn check_pinned_lease(pin: &ba_scene_graph::lease::ReadLease, session: &Session, rev: u64) {
+        assert_eq!(pin.revision(), rev);
+        let (x1, x2, x3) = expected_transform(rev);
+        let e1 = pin.entity(id(1)).expect("entity 1 in pinned lease");
+        let e2 = pin.entity(id(2)).expect("entity 2 in pinned lease");
+        let e3 = pin.entity(id(3)).expect("entity 3 in pinned lease");
+        let e4 = pin.entity(id(4)).expect("entity 4 in pinned lease");
+        assert_eq!(e1.transform[3], x1);
+        assert_eq!(e2.transform[3], x2);
+        assert_eq!(e3.transform[3], x3);
+        assert_eq!(e4.geometry, expected_geometry(rev));
+        assert_eq!(e1.geometry, id(1));
+        assert_eq!(e2.geometry, id(2));
+        let snapshot = session.pin(rev).expect("snapshot retained");
+        assert_eq!(snapshot.revision(), rev);
+        assert_eq!(snapshot.root(), pin.root());
+        assert_eq!(snapshot.entity(id(1)).unwrap(), e1);
+        assert_eq!(snapshot.entity(id(2)).unwrap(), e2);
+        assert_eq!(snapshot.entity(id(3)).unwrap(), e3);
+        assert_eq!(snapshot.entity(id(4)).unwrap(), e4);
+        for slab in snapshot.slabs() {
+            let mapped = pin.bytes(slab.entry.hash).expect("slab in lease");
+            assert_eq!(mapped, slab.bytes());
+            assert_eq!(
+                *blake3::hash(mapped).as_bytes(),
+                *blake3::hash(slab.bytes()).as_bytes()
+            );
+        }
+        assert!(pin.mesh_view(id(1)).is_some());
+        assert!(pin.mesh_view(id(2)).is_some());
+    }
+
+    #[test]
+    fn pinned_snapshots_across_concurrent_commits_and_rollbacks() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let broker = start();
+        let session = broker.session("live").unwrap();
+        let client = broker.client("live", true).unwrap();
+        let mut seed = client.writer().unwrap();
+        for rev in 1..=6u64 {
+            let ops = vec![
+                transform(1, rev as u32),
+                transform(2, (rev * 2) as u32),
+                transform(3, (rev * 3) as u32),
+                Edit::ReplaceMesh {
+                    id: id(4),
+                    geometry: expected_geometry(rev),
+                },
+            ];
+            let receipt = seed
+                .commit(&request(rev - 1, "seed", ops))
+                .unwrap()
+                .unwrap();
+            assert_eq!(receipt.revision, rev);
+        }
+        drop(seed);
+        assert_eq!(session.head().revision(), 6);
+
+        let reader_count = 4usize;
+        let held_revs = [0u64, 2, 4, 6];
+        let final_rev = 60u64;
+        let done = AtomicBool::new(false);
+        let barrier = Barrier::new(reader_count + 1);
+        let held = Barrier::new(reader_count + 1);
+        let pinned_total = reader_count * held_revs.len();
+        thread::scope(|scope| {
+            let mut readers = Vec::new();
+            for reader_index in 0..reader_count {
+                let session = session.clone();
+                let client = client.clone();
+                let done = &done;
+                let barrier = &barrier;
+                let held = &held;
+                readers.push(scope.spawn(move || {
+                    barrier.wait();
+                    let mut pins = Vec::with_capacity(held_revs.len());
+                    for &rev in &held_revs {
+                        // SAFETY: control client is from our private in-process broker.
+                        pins.push(unsafe { client.pin(rev) }.unwrap());
+                    }
+                    held.wait();
+                    for (index, pin) in pins.iter().enumerate() {
+                        check_pinned_lease(pin, &session, held_revs[index]);
+                    }
+                    while !done.load(Ordering::Acquire) {
+                        for (index, pin) in pins.iter().enumerate() {
+                            check_pinned_lease(pin, &session, held_revs[index]);
+                        }
+                        thread::sleep(Duration::from_micros(50));
+                    }
+                    for (index, pin) in pins.iter().enumerate() {
+                        check_pinned_lease(pin, &session, held_revs[index]);
+                    }
+                    drop(pins);
+                    let mut checked = 0usize;
+                    for step in 0..8usize {
+                        let max = session.head().revision();
+                        let rev = (step as u64 * 7 + reader_index as u64) % (max + 1);
+                        // SAFETY: control client is from our private in-process broker.
+                        let pin = unsafe { client.pin(rev) }.unwrap();
+                        check_pinned_lease(&pin, &session, rev);
+                        checked += 1;
+                    }
+                    checked
+                }));
+            }
+            barrier.wait();
+            held.wait();
+            assert_eq!(session.live_allocations(), (pinned_total, pinned_total));
+            let mut writer = client.writer().unwrap();
+            for rev in 7..=final_rev {
+                let ops = vec![
+                    transform(1, rev as u32),
+                    transform(2, (rev * 2) as u32),
+                    transform(3, (rev * 3) as u32),
+                    Edit::ReplaceMesh {
+                        id: id(4),
+                        geometry: expected_geometry(rev),
+                    },
+                ];
+                let receipt = writer
+                    .commit(&request(rev - 1, "writer", ops))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(receipt.revision, rev);
+                if rev % 6 == 0 {
+                    let rollback = writer
+                        .commit(&request(
+                            rev,
+                            "rollback",
+                            vec![
+                                transform(1, 99_999),
+                                Edit::ReplaceMesh {
+                                    id: id(2),
+                                    geometry: id(999),
+                                },
+                            ],
+                        ))
+                        .unwrap()
+                        .unwrap_err();
+                    assert!(matches!(rollback.cause, Cause::Invalid(_)));
+                    assert_eq!(rollback.head_revision, rev);
+                    let stale = writer
+                        .commit(&request(0, "stale", vec![transform(1, 77_777)]))
+                        .unwrap()
+                        .unwrap_err();
+                    assert_eq!(stale.cause, Cause::StaleBase);
+                    assert_eq!(stale.head_revision, rev);
+                    assert_eq!(session.head().revision(), rev);
+                    let (x1, x2, x3) = expected_transform(rev);
+                    let head = session.head();
+                    assert_eq!(head.entity(id(1)).unwrap().transform[3], x1);
+                    assert_eq!(head.entity(id(2)).unwrap().transform[3], x2);
+                    assert_eq!(head.entity(id(3)).unwrap().transform[3], x3);
+                    assert_eq!(head.entity(id(4)).unwrap().geometry, expected_geometry(rev));
+                }
+            }
+            assert_eq!(session.head().revision(), final_rev);
+            done.store(true, Ordering::Release);
+            let checked: Vec<usize> = readers
+                .into_iter()
+                .map(|reader| reader.join().unwrap())
+                .collect();
+            assert_eq!(checked, vec![8; reader_count]);
+        });
+
+        let head = session.head();
+        assert_eq!(head.revision(), final_rev);
+        let (x1, x2, x3) = expected_transform(final_rev);
+        assert_eq!(head.entity(id(1)).unwrap().transform[3], x1);
+        assert_eq!(head.entity(id(2)).unwrap().transform[3], x2);
+        assert_eq!(head.entity(id(3)).unwrap().transform[3], x3);
+        assert_eq!(
+            head.entity(id(4)).unwrap().geometry,
+            expected_geometry(final_rev)
+        );
+        for rev in [0u64, 1, 6, 7, 30, 59, 60] {
+            let snapshot = session.pin(rev).unwrap();
+            assert_eq!(snapshot.revision(), rev);
+            let (x1, x2, x3) = expected_transform(rev);
+            assert_eq!(snapshot.entity(id(1)).unwrap().transform[3], x1);
+            assert_eq!(snapshot.entity(id(2)).unwrap().transform[3], x2);
+            assert_eq!(snapshot.entity(id(3)).unwrap().transform[3], x3);
+            assert_eq!(
+                snapshot.entity(id(4)).unwrap().geometry,
+                expected_geometry(rev)
+            );
+        }
+        assert!(session.pin(final_rev + 1).is_none());
+        // SAFETY: control client is from our private in-process broker.
+        assert!(unsafe { client.pin(final_rev + 1) }.is_err());
+        // SAFETY: control client is from our private in-process broker.
+        assert!(unsafe { client.pin(u64::MAX) }.is_err());
+        reclaimed(&session);
+        assert_eq!(session.live_allocations(), (0, 0));
+    }
+
+    #[test]
+    fn interleaved_undo_redo_pins_and_lease_gc() {
+        use ba_scene_graph::{
+            CommitRequest as GraphCommitRequest, ConflictCause, H, SceneOp,
+            SceneStore as GraphStore,
+            lease::{Alignment, Epoch},
+        };
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let scene = fixture().build().unwrap();
+        let store = GraphStore::new(scene);
+        assert_eq!(store.head().revision(), 0);
+        let initial_commits = 24u64;
+        let mut values: Vec<u32> = vec![0];
+        let mut roots: Vec<H> = vec![store.head().root()];
+        for rev in 1..=initial_commits {
+            let mut entity = store.head().entity(id(1)).expect("entity 1");
+            entity.transform[3] = rev as f32;
+            let receipt = store
+                .commit(GraphCommitRequest {
+                    base_revision: rev - 1,
+                    actor_id: "committer".into(),
+                    ops: vec![SceneOp::Put(Box::new(entity))],
+                })
+                .unwrap();
+            assert_eq!(receipt.revision, rev);
+            values.push(rev as u32);
+            roots.push(receipt.root);
+        }
+        let mut sub = store.subscribe("mvcc-undo-cursor");
+        let reader_count = 3usize;
+        let reader_values = Arc::new(values.clone());
+        let reader_roots = Arc::new(roots.clone());
+        let done = AtomicBool::new(false);
+        let barrier = Barrier::new(reader_count + 1);
+
+        thread::scope(|scope| {
+            let mut readers = Vec::new();
+            for reader_index in 0..reader_count {
+                let store = store.clone();
+                let reader_values = Arc::clone(&reader_values);
+                let reader_roots = Arc::clone(&reader_roots);
+                let done = &done;
+                let barrier = &barrier;
+                readers.push(scope.spawn(move || {
+                    barrier.wait();
+                    let mut verified = 0usize;
+                    for round in 0..200usize {
+                        if done.load(Ordering::Acquire) && verified >= 4 {
+                            break;
+                        }
+                        let rev = ((round as u64 * 5 + reader_index as u64 * 3)
+                            % (initial_commits + 1)) as usize;
+                        let snapshot = store.pin(rev as u64).expect("history retained");
+                        assert_eq!(snapshot.revision(), rev as u64);
+                        assert_eq!(snapshot.root(), reader_roots[rev]);
+                        assert_eq!(
+                            snapshot.entity(id(1)).unwrap().transform[3],
+                            reader_values[rev] as f32
+                        );
+                        let epoch = Epoch::default();
+                        let guard = epoch.lease(&snapshot, Alignment::Cpu).unwrap();
+                        assert_eq!((epoch.live_leases(), epoch.live_regions()), (1, 1));
+                        let mapped = guard.map().unwrap();
+                        assert_eq!(mapped.revision(), snapshot.revision());
+                        assert_eq!(mapped.root(), snapshot.root());
+                        assert_eq!(
+                            mapped.entity(id(1)).unwrap().transform[3],
+                            reader_values[rev] as f32
+                        );
+                        let mut fingerprint = blake3::Hasher::new();
+                        for slab in snapshot.slabs() {
+                            let bytes = mapped.bytes(slab.entry.hash).unwrap();
+                            assert_eq!(bytes, slab.bytes());
+                            fingerprint.update(bytes);
+                        }
+                        let before = fingerprint.finalize();
+                        let observed = store.head().revision();
+                        while !done.load(Ordering::Acquire)
+                            && store.head().revision() <= observed + 1
+                        {
+                            thread::yield_now();
+                        }
+                        assert_eq!(snapshot.root(), reader_roots[rev]);
+                        assert_eq!(
+                            snapshot.entity(id(1)).unwrap().transform[3],
+                            reader_values[rev] as f32
+                        );
+                        assert_eq!(mapped.root(), reader_roots[rev]);
+                        assert_eq!(
+                            mapped.entity(id(1)).unwrap().transform[3],
+                            reader_values[rev] as f32
+                        );
+                        let mut after = blake3::Hasher::new();
+                        for slab in snapshot.slabs() {
+                            after.update(mapped.bytes(slab.entry.hash).unwrap());
+                        }
+                        assert_eq!(after.finalize(), before);
+                        drop(mapped);
+                        assert_eq!((epoch.live_leases(), epoch.live_regions()), (1, 1));
+                        drop(guard);
+                        assert_eq!((epoch.live_leases(), epoch.live_regions()), (0, 0));
+                        verified += 1;
+                    }
+                    assert!(verified >= 4, "reader verified only {verified} pins");
+                    verified
+                }));
+            }
+            barrier.wait();
+            let mut next_revision = initial_commits + 1;
+            let mut checkout_log = std::collections::BTreeMap::new();
+            for step in 0..40usize {
+                match step % 3 {
+                    0 => {
+                        let span = values.len() as u64 - 1;
+                        let mut target = ((step as u64 * 7 + 1) % span) as usize;
+                        if values[target] == *values.last().unwrap() {
+                            target = (target + 1) % span as usize;
+                        }
+                        let checked = store.checkout_revision(target as u64).unwrap();
+                        assert_eq!(checked.revision(), next_revision);
+                        assert_eq!(checked.root(), roots[target]);
+                        assert_eq!(
+                            checked.entity(id(1)).unwrap().transform[3],
+                            values[target] as f32
+                        );
+                        assert_eq!(store.head().revision(), next_revision);
+                        assert_eq!(store.head().root(), roots[target]);
+                        values.push(values[target]);
+                        roots.push(roots[target]);
+                        checkout_log.insert(next_revision, target as u64);
+                        let mut stale_entity = checked.entity(id(1)).unwrap();
+                        stale_entity.transform[3] = 12_345.0;
+                        let stale_base = next_revision - 1;
+                        let err = store
+                            .commit(GraphCommitRequest {
+                                base_revision: stale_base,
+                                actor_id: "stale".into(),
+                                ops: vec![SceneOp::Put(Box::new(stale_entity))],
+                            })
+                            .unwrap_err();
+                        assert_eq!(err.cause, ConflictCause::StaleBase);
+                        assert_eq!(store.head().revision(), next_revision);
+                        assert_eq!(store.head().root(), roots[target]);
+                        next_revision += 1;
+                    }
+                    1 => {
+                        let span = values.len() as u64 - 1;
+                        let target = ((step as u64 * 11 + 3) % span) as usize;
+                        let checked = store.checkout_revision(target as u64).unwrap();
+                        assert_eq!(checked.revision(), next_revision);
+                        assert_eq!(checked.root(), roots[target]);
+                        assert_eq!(
+                            checked.entity(id(1)).unwrap().transform[3],
+                            values[target] as f32
+                        );
+                        assert_eq!(store.head().revision(), next_revision);
+                        assert_eq!(store.head().root(), roots[target]);
+                        values.push(values[target]);
+                        roots.push(roots[target]);
+                        checkout_log.insert(next_revision, target as u64);
+                        assert!(store.checkout_revision(next_revision + 100).is_err());
+                        assert_eq!(store.head().revision(), next_revision);
+                        next_revision += 1;
+                    }
+                    _ => {
+                        let mut entity = store.head().entity(id(1)).unwrap();
+                        let value = 1000 + step as u32;
+                        entity.transform[3] = value as f32;
+                        let receipt = store
+                            .commit(GraphCommitRequest {
+                                base_revision: next_revision - 1,
+                                actor_id: "redo".into(),
+                                ops: vec![SceneOp::Put(Box::new(entity))],
+                            })
+                            .unwrap();
+                        assert_eq!(receipt.revision, next_revision);
+                        values.push(value);
+                        roots.push(receipt.root);
+                        assert_eq!(
+                            store.head().entity(id(1)).unwrap().transform[3],
+                            value as f32
+                        );
+                        next_revision += 1;
+                    }
+                }
+            }
+            done.store(true, Ordering::Release);
+            for reader in readers {
+                assert!(reader.join().unwrap() >= 4);
+            }
+            assert_eq!(store.head().revision(), next_revision - 1);
+            assert_eq!(store.head().root(), *roots.last().unwrap());
+            assert_eq!(
+                store.head().entity(id(1)).unwrap().transform[3],
+                *values.last().unwrap() as f32
+            );
+            let mut expected_rev = initial_commits + 1;
+            let mut delta_count = 0usize;
+            while let Some(delta) = sub.try_recv() {
+                assert_eq!(delta.revision, expected_rev);
+                assert_eq!(delta.parent_revision, expected_rev - 1);
+                assert_eq!(delta.root, roots[expected_rev as usize]);
+                if let Some(target) = checkout_log.get(&expected_rev) {
+                    assert_eq!(delta.checkout_from, Some(*target));
+                    assert!(delta.added_entities.is_empty());
+                    assert!(delta.modified_entities.is_empty());
+                    assert!(delta.removed_entities.is_empty());
+                    assert!(delta.changed_slabs.is_empty());
+                } else {
+                    assert_eq!(delta.checkout_from, None);
+                    assert_eq!(delta.modified_entities, vec![id(1)]);
+                }
+                expected_rev += 1;
+                delta_count += 1;
+            }
+            assert_eq!(delta_count, 40);
+            assert_eq!(expected_rev, next_revision);
+            for rev in 0..next_revision {
+                let snapshot = store.pin(rev).expect("retained revision");
+                assert_eq!(snapshot.revision(), rev);
+                assert_eq!(snapshot.root(), roots[rev as usize]);
+                assert_eq!(
+                    snapshot.entity(id(1)).unwrap().transform[3],
+                    values[rev as usize] as f32
+                );
+            }
+            assert!(store.pin(next_revision).is_none());
+            assert!(store.checkout_revision(next_revision).is_err());
+        });
+
+        let epoch = Epoch::default();
+        let pinned = store.pin(0).unwrap();
+        let head = store.head();
+        assert_ne!(pinned.revision(), head.revision());
+        let slab = pinned.slabs().next().unwrap().entry.hash;
+        let slab_bytes = pinned.slabs().next().unwrap().bytes().to_vec();
+        let guard = epoch.lease(&pinned, Alignment::Cpu).unwrap();
+        assert_eq!((epoch.live_leases(), epoch.live_regions()), (1, 1));
+        let cloned = guard.clone();
+        assert_eq!(epoch.live_leases(), 2);
+        assert_eq!(epoch.live_regions(), 1);
+        drop(cloned);
+        assert_eq!(epoch.live_leases(), 1);
+        let mapped = guard.map().unwrap();
+        assert_eq!(mapped.revision(), 0);
+        assert_eq!(mapped.root(), pinned.root());
+        assert_eq!(mapped.entity(id(1)).unwrap().transform[3], 0.0);
+        drop(pinned);
+        drop(guard);
+        assert_eq!((epoch.live_leases(), epoch.live_regions()), (0, 1));
+        let bytes = mapped.bytes(slab).unwrap();
+        assert_eq!(bytes, slab_bytes.as_slice());
+        assert_eq!(
+            *blake3::hash(bytes).as_bytes(),
+            *blake3::hash(&slab_bytes).as_bytes()
+        );
+        assert_eq!(mapped.entity(id(1)).unwrap().transform[3], 0.0);
+        assert_eq!(store.pin(0).unwrap().root(), mapped.root());
+        drop(mapped);
+        assert_eq!((epoch.live_leases(), epoch.live_regions()), (0, 0));
+    }
 }

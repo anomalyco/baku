@@ -1460,3 +1460,529 @@ fn m_fluid_v6_replay() {
     .seed(0xBAF6_0010)
     .check();
 }
+
+// ---------------------------------------------------------------------------
+// Adversarial expansion: playback topology, emitter SDF push-out, uncapped emitters
+// ---------------------------------------------------------------------------
+
+/// Write a liquid-only sequence cache with the given frames and a sealed manifest.
+fn write_liquid_sequence(dir: &std::path::Path, frames: &[(u32, FluidMesh)]) {
+    use ba_fluid_gpu::export::{BfluidFrame, write_bfluid_bytes};
+    use ba_fluid_gpu::sequence::{Layer, Sequence};
+
+    std::fs::create_dir_all(dir).unwrap();
+    let mut samples = Vec::with_capacity(frames.len());
+    for (frame, mesh) in frames {
+        let bytes = write_bfluid_bytes(&BfluidFrame {
+            frame: *frame,
+            mesh: mesh.clone(),
+            whitewater: Vec::new(),
+        })
+        .unwrap();
+        std::fs::write(dir.join(Layer::Liquid.file(*frame)), &bytes).unwrap();
+        samples.push(serde_json::json!({
+            "frame": frame,
+            "vertices": mesh.positions.len(),
+            "triangles": mesh.triangle_count(),
+            "bytes": bytes.len(),
+            "blake3": blake3::hash(&bytes).to_hex().to_string(),
+        }));
+    }
+    let start = frames.first().expect("sequence must have frames").0;
+    let end = frames.last().expect("sequence must have frames").0;
+    let manifest = serde_json::json!({
+        "version": 9,
+        "recipe": "adversarial-topology",
+        "frame_start": start,
+        "frame_end": end,
+        "output": {
+            "layers": null,
+            "preroll": 0,
+            "stride": 1,
+            "include_velocity": true,
+            "no_mesh": false,
+            "sidecar": null,
+        },
+        "fps": 24.0,
+        "resolution": [16, 16, 16],
+        "domain_min": [-1.0, -1.0, -3.0],
+        "domain_max": [7.0, 7.0, 1.0],
+        "thin_film": null,
+        "shallow_water": null,
+        "look": "water",
+        "auto_material": false,
+        "layers": {"liquid": samples},
+    });
+    let sequence: Sequence = serde_json::from_value(manifest).unwrap();
+    sequence.seal(dir).unwrap();
+}
+
+fn playback_mesh(positions: Vec<[f32; 3]>, normals: Vec<[f32; 3]>, indices: Vec<u32>) -> FluidMesh {
+    let vcount = positions.len();
+    FluidMesh {
+        positions,
+        normals,
+        velocities: vec![[0.25, 0.0, -1.0]; vcount],
+        indices,
+        active_cells: vcount as u32,
+        vertex_overflow: false,
+        triangle_overflow: false,
+        extract_ms: 0.5,
+    }
+}
+
+fn flattened(vectors: &[[f32; 3]]) -> Vec<f32> {
+    vectors.iter().flat_map(|v| *v).collect()
+}
+
+fn assert_fluid_point_attributes(
+    engine: &ba_core::dom::NativeEngine,
+    object: &str,
+    vertex_count: usize,
+) {
+    use ba_core::dom::Kind;
+
+    let handle = engine.find(Kind::Object, object).unwrap();
+    let attributes = engine.mesh_attributes(handle).unwrap();
+    for name in [
+        "custom_normal",
+        "velocity",
+        "flow_a",
+        "flow_b",
+        "flow_mix",
+        "ripple",
+        "foam",
+    ] {
+        let attr = attributes
+            .iter()
+            .find(|attribute| attribute.name == name)
+            .unwrap_or_else(|| panic!("{object} is missing {name}: {attributes:?}"));
+        assert_eq!(attr.domain, "POINT", "{object} {name}: {attr:?}");
+        assert_eq!(attr.len, vertex_count, "{object} {name}: {attr:?}");
+    }
+}
+
+/// Seeking one object through changing vertex/loop counts, an empty interval and a
+/// stale CORNER-domain `custom_normal` must never leave mismatched attributes, panic or
+/// lose valid normals.
+#[test]
+fn m_fluid_playback_custom_normal_topology_seeks() {
+    use ba_commands::native_physics_bake_ops::Kind;
+    use ba_commands::native_physics_bake_ops::testing::{self, Session};
+    use ba_core::dom::{MeshAttributeDomain, MeshAttributeType, MeshAttributeValues, NativeEngine};
+    use serde_json::json;
+
+    let root = tempfile::tempdir().unwrap();
+    let seq_dir = root.path().join("seq");
+    let frame_a = playback_mesh(
+        vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+        vec![[0.0, 0.0, 1.0]; 3],
+        vec![0, 1, 2],
+    );
+    let frame_b = playback_mesh(
+        vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+        ],
+        vec![[0.0, 1.0, 0.0]; 4],
+        vec![0, 1, 2, 0, 2, 3],
+    );
+    let frame_empty = FluidMesh::default();
+    let frame_c = playback_mesh(
+        vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.5, 1.5, 0.25],
+            [0.0, 1.0, 0.0],
+        ],
+        vec![[-1.0, 0.0, 0.0]; 5],
+        vec![0, 1, 4, 1, 2, 4, 2, 3, 4],
+    );
+    write_liquid_sequence(
+        &seq_dir,
+        &[
+            (1, frame_a.clone()),
+            (2, frame_b.clone()),
+            (3, frame_empty.clone()),
+            (4, frame_c.clone()),
+            (5, frame_empty),
+        ],
+    );
+
+    let mut session = Session::rooted(testing::factory(), root.path());
+    let cube = session.engine.find(Kind::Object, "Cube").unwrap();
+    let corner_count = session
+        .engine
+        .mesh_geometry(cube)
+        .unwrap()
+        .corner_verts
+        .len();
+    assert!(corner_count > 0);
+    session
+        .engine
+        .mesh_attribute_set(
+            cube,
+            "custom_normal",
+            MeshAttributeDomain::Corner,
+            MeshAttributeType::FloatVector,
+            MeshAttributeValues::Floats(&[-1.0, 0.0, 0.0].repeat(corner_count)),
+        )
+        .unwrap();
+    let meshes_before = session.engine.items(Kind::Mesh).len();
+
+    let seek = |session: &mut Session, frame: u32| {
+        session
+            .run(
+                "fluid.load_sequence_frame",
+                json!({"sequence_dir": "seq", "frame": frame, "object": "Cube"}),
+            )
+            .unwrap()
+    };
+    let check_mesh = |engine: &NativeEngine, expected: &FluidMesh| {
+        let cube = engine.find(Kind::Object, "Cube").unwrap();
+        let geometry = engine.mesh_geometry(cube).unwrap();
+        assert_eq!(geometry.positions, expected.positions);
+        assert_eq!(
+            geometry.corner_verts.len(),
+            expected.indices.len(),
+            "triangle loops must match the frame topology"
+        );
+        assert_fluid_point_attributes(engine, "Cube", expected.positions.len());
+        let attributes = engine.mesh_attributes(cube).unwrap();
+        assert!(
+            !attributes
+                .iter()
+                .any(|attribute| attribute.name == "custom_normal" && attribute.domain != "POINT"),
+            "stale CORNER custom_normal survived: {attributes:?}"
+        );
+        let mesh = engine.ptr(cube, "data").unwrap().unwrap();
+        let normals = engine
+            .foreach_get_floats(mesh, "attributes", "custom_normal", 3)
+            .unwrap();
+        assert_eq!(normals, flattened(&expected.normals));
+        assert_eq!(engine.value(mesh).unwrap().id_name(), "Cube");
+    };
+
+    // Frame 1 replaces the factory cube and its CORNER custom_normal cleanly.
+    let result = seek(&mut session, 1);
+    assert_eq!(result["vertices"], 3);
+    assert_eq!(result["triangles"], 1);
+    check_mesh(&session.engine, &frame_a);
+
+    // Frame 2 changes vertex and loop counts.
+    let result = seek(&mut session, 2);
+    assert_eq!(result["vertices"], 4);
+    assert_eq!(result["triangles"], 2);
+    check_mesh(&session.engine, &frame_b);
+
+    // Empty frame clears geometry and every stale fluid attribute.
+    let result = seek(&mut session, 3);
+    assert_eq!(result["vertices"], 0);
+    assert_eq!(result["triangles"], 0);
+    let cube = session.engine.find(Kind::Object, "Cube").unwrap();
+    let geometry = session.engine.mesh_geometry(cube).unwrap();
+    assert!(geometry.positions.is_empty());
+    assert!(geometry.corner_verts.is_empty());
+    let attributes = session.engine.mesh_attributes(cube).unwrap();
+    for attribute in &attributes {
+        if matches!(
+            attribute.name.as_str(),
+            "custom_normal" | "velocity" | "flow_a" | "flow_b" | "flow_mix" | "ripple" | "foam"
+        ) {
+            assert_eq!(attribute.len, 0, "empty frame kept {attribute:?}");
+        }
+    }
+
+    // Populated frame after an empty one restores geometry and attributes.
+    let result = seek(&mut session, 4);
+    assert_eq!(result["vertices"], 5);
+    assert_eq!(result["triangles"], 3);
+    check_mesh(&session.engine, &frame_c);
+
+    // A second empty frame must clear that topology too.
+    seek(&mut session, 5);
+    assert!(
+        session
+            .engine
+            .mesh_geometry(session.engine.find(Kind::Object, "Cube").unwrap())
+            .unwrap()
+            .positions
+            .is_empty()
+    );
+    let attributes = session.engine.mesh_attributes(cube).unwrap();
+    for attribute in &attributes {
+        if matches!(
+            attribute.name.as_str(),
+            "custom_normal" | "velocity" | "flow_a" | "flow_b" | "flow_mix" | "ripple" | "foam"
+        ) {
+            assert_eq!(attribute.len, 0, "second empty frame kept {attribute:?}");
+        }
+    }
+
+    // Backward seek to a populated frame also works after the empty interval.
+    seek(&mut session, 2);
+    check_mesh(&session.engine, &frame_b);
+    assert_eq!(
+        session.engine.items(Kind::Mesh).len(),
+        meshes_before,
+        "seeking leaked mesh datablocks"
+    );
+
+    // The exact saved document preserves the final topology and normals.
+    let reopened = NativeEngine::from_bytes(session.engine.exact_save()).unwrap();
+    check_mesh(&reopened, &frame_b);
+}
+
+fn pushout_collider(id: &str, shape: ColliderShape) -> Collider {
+    Collider {
+        id: id.into(),
+        shape,
+        linear_velocity: [0.0; 3],
+        angular_velocity: [0.0; 3],
+        keyframes: Vec::new(),
+        pivot: None,
+        sticky: false,
+        friction_override: None,
+        adhesion_override: None,
+        enabled: true,
+    }
+}
+
+/// Emitters that overlap or lie completely inside solid colliders must push births
+/// outside with finite velocities or reject them cleanly: never trap NaN particles,
+/// explode past `max_speed`, or exceed the particle budget.
+#[test]
+fn m_fluid_emitter_collider_sdf_pushout() {
+    if !gpu_available() {
+        return;
+    }
+    let box_collider = pushout_collider(
+        "box_wall",
+        ColliderShape::Box {
+            center: [-0.35, 0.0, 0.0],
+            half_extents: [0.20, 0.30, 0.30],
+        },
+    );
+    let sphere_collider = pushout_collider(
+        "sphere_wall",
+        ColliderShape::Sphere {
+            center: [0.40, 0.0, 0.0],
+            radius: 0.22,
+        },
+    );
+    let mut domain = valid_domain(SolverMode::Liquid);
+    domain.resolution = [32; 3];
+    domain.domain_min = [-1.0; 3];
+    domain.domain_max = [1.0; 3];
+    domain.gravity = [0.0; 3];
+    domain.max_speed = 20.0;
+    domain.liquid.max_particles = 50_000;
+    domain.liquid.whitewater.enabled = false;
+    let dx = domain.voxel_size();
+
+    let run = |label: &str, center: [f32; 3], radius: f32, velocity: [f32; 3]| {
+        let mut session = FluidSession::new();
+        session.init_domain(domain.clone()).unwrap();
+        session.add_obstacle(box_collider.clone()).unwrap();
+        session.add_obstacle(sphere_collider.clone()).unwrap();
+        let mut emitter = valid_liquid_emitter();
+        emitter.id = label.into();
+        emitter.shape = LiquidEmitterShape::Sphere { center, radius };
+        emitter.initial_velocity = velocity;
+        emitter.continuous = false;
+        emitter.start_frame = 0;
+        emitter.end_frame = Some(0);
+        emitter.particles_per_cell = 4;
+        emitter.jitter = 0.25;
+        session.add_emitter(emitter).unwrap();
+        let telemetry = session
+            .step_frame()
+            .unwrap_or_else(|error| panic!("{label} step failed: {error}"));
+        let liquid = telemetry.liquid.expect("liquid telemetry");
+        assert!(liquid.particle_count <= domain.liquid.max_particles);
+        assert!(liquid.max_speed.is_finite());
+        assert!(
+            liquid.max_speed <= domain.max_speed * 1.0001 + 1e-5,
+            "{label} exploded to {} m/s",
+            liquid.max_speed
+        );
+        let particles = session.read_particles().unwrap();
+        let mut active = 0usize;
+        let mut total_mass = 0.0f64;
+        let mut trapped = 0usize;
+        for particle in &particles {
+            if particle.c2_flags[3].to_bits() & 1 == 0 {
+                continue;
+            }
+            active += 1;
+            let position = [
+                particle.pos_mass[0],
+                particle.pos_mass[1],
+                particle.pos_mass[2],
+            ];
+            let speed = (particle.vel_vol[0] * particle.vel_vol[0]
+                + particle.vel_vol[1] * particle.vel_vol[1]
+                + particle.vel_vol[2] * particle.vel_vol[2])
+                .sqrt();
+            assert!(
+                position.iter().all(|v| v.is_finite())
+                    && particle.vel_vol[..3].iter().all(|v| v.is_finite()),
+                "{label} spawned non-finite particle {position:?} / {:?}",
+                &particle.vel_vol[..3]
+            );
+            assert!(
+                particle.pos_mass[3].is_finite() && particle.pos_mass[3] > 0.0,
+                "{label} spawned invalid mass {}",
+                particle.pos_mass[3]
+            );
+            assert!(
+                speed <= domain.max_speed * 1.0001 + 1e-5,
+                "{label} particle speed {speed} exceeds max_speed"
+            );
+            let (_, box_distance) = box_collider.evaluate_sdf(position);
+            let (_, sphere_distance) = sphere_collider.evaluate_sdf(position);
+            if box_distance < -1e-4 * dx || sphere_distance < -1e-4 * dx {
+                trapped += 1;
+            }
+            total_mass += f64::from(particle.pos_mass[3]);
+        }
+        assert_eq!(
+            trapped, 0,
+            "{label} trapped {trapped} particles in solid SDF"
+        );
+        assert!(
+            total_mass.is_finite() && total_mass >= 0.0,
+            "{label} produced invalid mass {total_mass}"
+        );
+        active
+    };
+
+    // Emitter straddling the box face, velocity pointing into the solid: most seeds
+    // are projected out and every surviving particle stays outside both solids.
+    let partial = run("wound_box", [-0.15, 0.0, 0.0], 0.14, [-1.0, 0.0, 0.0]);
+    assert!(
+        partial > 0,
+        "partially buried emitter produced no survivors"
+    );
+
+    // Fully buried inside the box: particles either escape outside or are rejected.
+    let buried_box = run("buried_box", [-0.35, 0.0, 0.0], 0.10, [0.0; 3]);
+    assert!(
+        buried_box <= domain.liquid.max_particles as usize,
+        "buried box emitted more than the particle budget"
+    );
+
+    // Fully buried inside the sphere, with zero velocity so the fallback normal must
+    // be finite and outward rather than leaving the seed at the sphere center.
+    let buried_sphere = run("buried_sphere", [0.40, 0.0, 0.0], 0.08, [0.0; 3]);
+    assert!(
+        buried_sphere <= domain.liquid.max_particles as usize,
+        "buried sphere emitted more than the particle budget"
+    );
+}
+
+/// More than 256 simultaneous one-shot emitters must all be stored and sampled on the
+/// GPU: no silent cap, no truncation, and every grid cell has a contributor nearby.
+#[test]
+fn m_fluid_emitter_count_above_256_has_no_cap() {
+    if !gpu_available() {
+        return;
+    }
+    let mut domain = valid_domain(SolverMode::Liquid);
+    domain.resolution = [32; 3];
+    domain.domain_min = [0.0; 3];
+    domain.domain_max = [8.0; 3];
+    domain.gravity = [0.0; 3];
+    domain.fps = 60.0;
+    domain.liquid.max_particles = 200_000;
+    domain.liquid.whitewater.enabled = false;
+    domain.max_speed = 20.0;
+
+    let mut session = FluidSession::new();
+    session.init_domain(domain.clone()).unwrap();
+    let mut centers = Vec::with_capacity(512);
+    for index in 0..512usize {
+        let ix = index % 8;
+        let iy = (index / 8) % 8;
+        let iz = index / 64;
+        let center = [ix as f32 + 0.5, iy as f32 + 0.5, iz as f32 + 0.5];
+        centers.push(center);
+        let mut emitter = valid_liquid_emitter();
+        emitter.id = format!("src_{index}");
+        emitter.shape = LiquidEmitterShape::Sphere {
+            center,
+            radius: 0.30,
+        };
+        emitter.initial_velocity = [0.0; 3];
+        emitter.continuous = false;
+        emitter.start_frame = 0;
+        emitter.end_frame = Some(0);
+        emitter.particles_per_cell = 1;
+        emitter.jitter = 0.05;
+        session
+            .add_emitter(emitter)
+            .unwrap_or_else(|error| panic!("emitter #{index} rejected: {error}"));
+    }
+    assert_eq!(session.liquid_emitters().len(), 512);
+    session
+        .validate_scene_strict()
+        .expect("512 disjoint emitters must validate strictly");
+
+    let telemetry = session.step_frame().expect("512-emitter GPU step failed");
+    let liquid = telemetry.liquid.expect("liquid telemetry");
+    assert!(
+        liquid.particle_count >= 512,
+        "512 emitters seeded only {} particles",
+        liquid.particle_count
+    );
+    assert!(liquid.particle_count <= domain.liquid.max_particles);
+
+    let particles = session.read_particles().unwrap();
+    let mut live = Vec::new();
+    for particle in &particles {
+        if particle.c2_flags[3].to_bits() & 1 == 0 {
+            continue;
+        }
+        let position = [
+            particle.pos_mass[0],
+            particle.pos_mass[1],
+            particle.pos_mass[2],
+        ];
+        assert!(
+            position.iter().all(|v| v.is_finite()),
+            "non-finite particle {position:?}"
+        );
+        live.push(position);
+    }
+    assert!(live.len() >= 512);
+    for probe in [0usize, 127, 255, 256, 383, 511] {
+        let center = glam::Vec3::from(centers[probe]);
+        let near = live
+            .iter()
+            .filter(|point| glam::Vec3::from(**point).distance(center) < 0.5)
+            .count();
+        assert!(
+            near > 0,
+            "emitter #{probe} at {center:?} contributed no particles"
+        );
+    }
+    let mut represented = vec![false; 512];
+    for point in &live {
+        let ix = ((point[0] - 0.5).round() as isize).clamp(0, 7) as usize;
+        let iy = ((point[1] - 0.5).round() as isize).clamp(0, 7) as usize;
+        let iz = ((point[2] - 0.5).round() as isize).clamp(0, 7) as usize;
+        let index = ix + iy * 8 + iz * 64;
+        let center = glam::Vec3::from(centers[index]);
+        if glam::Vec3::from(*point).distance(center) < 0.5 {
+            represented[index] = true;
+        }
+    }
+    let count = represented.iter().filter(|&&present| present).count();
+    assert_eq!(
+        count, 512,
+        "only {count} of 512 simultaneous emitters contributed particles (silent cap or truncation)"
+    );
+}

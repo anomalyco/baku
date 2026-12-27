@@ -4585,3 +4585,855 @@ fn optical_manifest_compatibility() {
     .seed(0xBAF1_0008)
     .check();
 }
+
+// ---------------------------------------------------------------------------
+// Adversarial expansion: BFLUID01 cache codec, Stefan cooling, porous wetting
+// ---------------------------------------------------------------------------
+
+fn track3_mesh(seed: u64, vertices: usize, offset: f32) -> FluidMesh {
+    let mut state = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut next = || -> u64 {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    };
+    let mut positions = Vec::with_capacity(vertices);
+    let mut normals = Vec::with_capacity(vertices);
+    let mut velocities = Vec::with_capacity(vertices);
+    for _ in 0..vertices {
+        let mut unit = || ((next() >> 40) as f32) / (1u64 << 24) as f32;
+        positions.push([
+            unit() * 4.0 - 2.0 + offset,
+            unit() * 4.0 - 2.0,
+            unit() * 4.0 - 2.0,
+        ]);
+        let normal = glam::Vec3::new(unit() * 2.0 - 1.0, unit() * 2.0 - 1.0, unit() * 2.0 - 1.0);
+        normals.push(normal.try_normalize().unwrap_or(glam::Vec3::Z).to_array());
+        velocities.push([unit() - 0.5, unit() - 0.5, unit() - 0.5]);
+    }
+    let mut indices = Vec::new();
+    if vertices >= 3 {
+        for vertex in 1..vertices - 1 {
+            indices.extend_from_slice(&[0, vertex as u32, (vertex + 1) as u32]);
+        }
+    }
+    FluidMesh {
+        positions,
+        normals,
+        velocities,
+        indices,
+        active_cells: vertices as u32,
+        vertex_overflow: vertices.is_multiple_of(3),
+        triangle_overflow: vertices.is_multiple_of(5),
+        extract_ms: 0.25 + f64::from(offset) * 0.5,
+    }
+}
+
+fn assert_quantized_vectors(expected: &[[f32; 3]], actual: &[[f32; 3]], label: &str) {
+    assert_eq!(actual.len(), expected.len(), "{label} length");
+    if expected.is_empty() {
+        return;
+    }
+    let mut low = [f32::INFINITY; 3];
+    let mut high = [f32::NEG_INFINITY; 3];
+    for value in expected {
+        for axis in 0..3 {
+            low[axis] = low[axis].min(value[axis]);
+            high[axis] = high[axis].max(value[axis]);
+        }
+    }
+    for (index, (want, got)) in expected.iter().zip(actual).enumerate() {
+        for axis in 0..3 {
+            assert!(got[axis].is_finite(), "{label}[{index}] non-finite");
+            let tolerance = (high[axis] - low[axis]) / 65535.0 + 1.0e-6;
+            assert!(
+                (got[axis] - want[axis]).abs() <= tolerance,
+                "{label}[{index}][{axis}] {} vs {} (tolerance {tolerance})",
+                got[axis],
+                want[axis]
+            );
+        }
+    }
+}
+
+fn assert_bfluid_mesh_parity(expected: &FluidMesh, actual: &FluidMesh, label: &str) {
+    assert_eq!(actual.indices, expected.indices, "{label} topology");
+    assert_eq!(
+        actual.active_cells, expected.active_cells,
+        "{label} active cells"
+    );
+    assert_eq!(
+        actual.vertex_overflow, expected.vertex_overflow,
+        "{label} vertex flag"
+    );
+    assert_eq!(
+        actual.triangle_overflow, expected.triangle_overflow,
+        "{label} triangle flag"
+    );
+    assert_eq!(
+        actual.extract_ms.to_bits(),
+        expected.extract_ms.to_bits(),
+        "{label} extract_ms"
+    );
+    assert_quantized_vectors(&expected.positions, &actual.positions, "position");
+    assert_quantized_vectors(&expected.velocities, &actual.velocities, "velocity");
+    assert_eq!(
+        actual.normals.len(),
+        expected.normals.len(),
+        "normal length"
+    );
+    for (index, (want, got)) in expected.normals.iter().zip(&actual.normals).enumerate() {
+        for axis in 0..3 {
+            assert!(got[axis].is_finite(), "normal[{index}] non-finite");
+            assert!(
+                (got[axis] - want[axis]).abs() <= 2.0e-3,
+                "normal[{index}][{axis}] {} vs {}",
+                got[axis],
+                want[axis]
+            );
+        }
+        let length = (got[0] * got[0] + got[1] * got[1] + got[2] * got[2]).sqrt();
+        assert!(
+            (length - 1.0).abs() <= 2.0e-3,
+            "normal[{index}] not unit length: {length}"
+        );
+    }
+}
+
+fn assert_bfluid_surface_parity(
+    expected: &ba_ffi::test_hooks::BfluidSurface,
+    actual: &ba_ffi::test_hooks::BfluidSurface,
+) {
+    assert_bfluid_mesh_parity(expected.liquid(), actual.liquid(), "liquid");
+    match (expected.spray(), actual.spray()) {
+        (Some(want), Some(got)) => assert_bfluid_mesh_parity(want, got, "spray"),
+        (None, None) => {}
+        (want, got) => panic!(
+            "spray presence mismatch: expected {} got {}",
+            want.is_some(),
+            got.is_some()
+        ),
+    }
+    match (expected.wetting(), actual.wetting()) {
+        (Some((want_mesh, want_mask)), Some((got_mesh, got_mask))) => {
+            assert_bfluid_mesh_parity(want_mesh, got_mesh, "wetting mesh");
+            assert_eq!(got_mask.len(), want_mask.len(), "wet mask length");
+            for (want, got) in want_mask.iter().zip(got_mask) {
+                assert!(got.is_finite() && *got >= 0.0 && *got <= 1.0);
+                assert!(
+                    (got - want).abs() <= 1.0 / 65535.0 + 1.0e-6,
+                    "wet mask {got} vs {want}"
+                );
+            }
+        }
+        (None, None) => {}
+        (want, got) => panic!(
+            "wetting presence mismatch: expected {} got {}",
+            want.is_some(),
+            got.is_some()
+        ),
+    }
+}
+
+#[tear_pbt::test]
+fn p_fluid_bfluid01_multiframe_roundtrip_and_corruption() {
+    use ba_ffi::sim_persist::BFLUID01_MAGIC;
+    use ba_ffi::test_hooks::{
+        BfluidSurface, decode_bfluid01, encode_bfluid01, read_bfluid_frame, write_bfluid_frame,
+    };
+    use std::fs;
+
+    let cases = r#gen::tuple((
+        r#gen::u32_range(2..=4),
+        r#gen::u32_range(0..=1_000_000),
+        r#gen::u32_range(0..=1_024),
+    ));
+    property(cases, |cx, (frame_count, seed, hash_seed)| {
+        cx.collect(format!("frames={frame_count} seed={seed}"));
+        let hash = *blake3::hash(&hash_seed.to_le_bytes()).as_bytes();
+        let tmp = tempfile::tempdir().unwrap();
+        let mut frames = Vec::new();
+        for index in 0..frame_count {
+            let frame = 1 + index * 2;
+            let state = u64::from(seed)
+                .wrapping_add(u64::from(index).wrapping_mul(0x9E37_79B9))
+                .wrapping_add(u64::from(hash_seed) << 7);
+            let vertices = match index % 4 {
+                0 => 0,
+                1 => 3 + (state % 5) as usize,
+                2 => 9 + (state % 13) as usize,
+                _ => 1 + (state % 2) as usize,
+            };
+            let mesh = track3_mesh(state, vertices, index as f32 * 0.4);
+            let spray = ((state >> 7) & 1 == 1).then(|| {
+                track3_mesh(
+                    state ^ 0xA5,
+                    4 + (state % 7) as usize,
+                    -(index as f32) * 0.2,
+                )
+            });
+            let wetting = ((state >> 9) & 1 == 1).then(|| {
+                let count = vertices.max(3);
+                let wet = track3_mesh(state ^ 0x5A, count, 0.15);
+                let mask: Vec<f32> = (0..count)
+                    .map(|i| (i as f32 + 0.25) / count as f32)
+                    .collect();
+                (wet, mask)
+            });
+            let surface = BfluidSurface::new(mesh, spray, wetting);
+            let encoded = encode_bfluid01(frame, &surface).unwrap();
+            prop_assert_eq!(&encoded[..8], &BFLUID01_MAGIC);
+            prop_assert!(encoded.len() > 48);
+            let decoded = decode_bfluid01(&encoded, frame).unwrap();
+            assert_bfluid_surface_parity(&surface, &decoded);
+
+            let disk_path = write_bfluid_frame(tmp.path(), hash, frame, &surface).unwrap();
+            let loaded = read_bfluid_frame(tmp.path(), hash, frame)
+                .unwrap()
+                .expect("written BFLUID01 frame must be readable");
+            assert_bfluid_surface_parity(&surface, &loaded);
+
+            let original = fs::read(&disk_path).unwrap();
+            let truncated = &original[..47.min(original.len())];
+            fs::write(&disk_path, truncated).unwrap();
+            prop_assert!(read_bfluid_frame(tmp.path(), hash, frame).is_err());
+            let mut bad_magic = original.clone();
+            bad_magic[0] ^= 0xFF;
+            fs::write(&disk_path, &bad_magic).unwrap();
+            prop_assert!(read_bfluid_frame(tmp.path(), hash, frame).is_err());
+            fs::write(&disk_path, &original).unwrap();
+            frames.push((frame, surface, encoded));
+        }
+        prop_assert!(
+            read_bfluid_frame(tmp.path(), hash, 999_999)
+                .unwrap()
+                .is_none()
+        );
+
+        let (frame, _surface, encoded) = frames.last().unwrap();
+        let frame = *frame;
+        for cut in 0..48usize.min(encoded.len()) {
+            prop_assert!(
+                decode_bfluid01(&encoded[..cut], frame).is_err(),
+                "truncated header {cut} accepted"
+            );
+        }
+        for cut in [encoded.len() / 2, encoded.len() - 1, 48] {
+            if cut >= 48 && cut < encoded.len() {
+                prop_assert!(
+                    decode_bfluid01(&encoded[..cut], frame).is_err(),
+                    "truncated payload {cut} accepted"
+                );
+                let mut with_digest = encoded[..cut].to_vec();
+                let digest = blake3::hash(&with_digest[48..]);
+                with_digest[32..48].copy_from_slice(&digest.as_bytes()[..16]);
+                prop_assert!(
+                    decode_bfluid01(&with_digest, frame).is_err(),
+                    "truncated payload with matching checksum accepted"
+                );
+            }
+        }
+        let mut bad_magic = encoded.clone();
+        bad_magic[0] ^= 0xFF;
+        prop_assert!(decode_bfluid01(&bad_magic, frame).is_err());
+        let mut flipped_version = encoded.clone();
+        let version = u32::from_le_bytes(flipped_version[8..12].try_into().unwrap());
+        flipped_version[8..12].copy_from_slice(&(version ^ 0xFFFF).to_le_bytes());
+        prop_assert!(decode_bfluid01(&flipped_version, frame).is_err());
+        let mut wrong_frame = encoded.clone();
+        wrong_frame[16..20].copy_from_slice(&(frame.wrapping_add(1)).to_le_bytes());
+        prop_assert!(decode_bfluid01(&wrong_frame, frame).is_err());
+        let mut bad_flags = encoded.clone();
+        bad_flags[12..16].copy_from_slice(&0u32.to_le_bytes());
+        prop_assert!(decode_bfluid01(&bad_flags, frame).is_err());
+        if encoded.len() > 48 {
+            let mut flipped_payload = encoded.clone();
+            let last = flipped_payload.len() - 1;
+            flipped_payload[last] ^= 0x01;
+            prop_assert!(decode_bfluid01(&flipped_payload, frame).is_err());
+            let flags = u32::from_le_bytes(encoded[12..16].try_into().unwrap());
+            if flags & 2 != 0 {
+                let mut corrupt_stream = encoded.clone();
+                corrupt_stream[48] ^= 0xFF;
+                let digest = blake3::hash(&corrupt_stream[48..]);
+                corrupt_stream[32..48].copy_from_slice(&digest.as_bytes()[..16]);
+                prop_assert!(
+                    decode_bfluid01(&corrupt_stream, frame).is_err(),
+                    "corrupt zstd payload with matching checksum accepted"
+                );
+            }
+        }
+    })
+    .property_id("P-FLUID-GPU-18")
+    .title("BFLUID01 multi-frame caches preserve topology and reject corruption")
+    .seed(0xBAF1_0018)
+    .runs(8)
+    .check();
+}
+
+fn track3_plane_collider(id: &str, offset: f32) -> Collider {
+    Collider {
+        id: id.into(),
+        shape: ColliderShape::Plane {
+            normal: [0.0, 0.0, 1.0],
+            offset,
+        },
+        linear_velocity: [0.0; 3],
+        angular_velocity: [0.0; 3],
+        keyframes: Vec::new(),
+        pivot: None,
+        sticky: false,
+        friction_override: None,
+        adhesion_override: None,
+        enabled: true,
+    }
+}
+
+fn track3_live_mass(fluid: &FluidSession) -> (usize, f64) {
+    let particles = fluid.read_particles().expect("read liquid particles");
+    let mut count = 0usize;
+    let mut mass = 0.0f64;
+    for particle in &particles {
+        if particle.c2_flags[3].to_bits() & 1 != 0 && particle.pos_mass[3] > 0.0 {
+            count += 1;
+            mass += f64::from(particle.pos_mass[3]);
+        }
+    }
+    (count, mass)
+}
+
+fn track3_mean_liquid_temp_c(fluid: &FluidSession, source_c: f32) -> f32 {
+    let particles = fluid.read_particles().expect("read liquid particles");
+    let mut weighted = 0.0f64;
+    let mut mass_sum = 0.0f64;
+    for particle in &particles {
+        if particle.c2_flags[3].to_bits() & 1 == 0 || particle.pos_mass[3] <= 0.0 {
+            continue;
+        }
+        let flags = particle.c2_flags[3].to_bits();
+        let q = (flags >> 23) & 0x1ff;
+        let temperature = if q == 0 {
+            source_c
+        } else {
+            -60.0 + ((q - 1) as f32 / 510.0) * 180.0
+        };
+        let mass = f64::from(particle.pos_mass[3]);
+        weighted += mass * f64::from(temperature);
+        mass_sum += mass;
+    }
+    if mass_sum > 1.0e-12 {
+        (weighted / mass_sum) as f32
+    } else {
+        source_c
+    }
+}
+
+fn track3_snow_ice_mass(snow: &ba_snow_gpu::SnowSession) -> f64 {
+    snow.solver()
+        .read_particles()
+        .expect("read snow particles")
+        .iter()
+        .map(|particle| f64::from(snow.solver().particle_mass(particle)))
+        .sum()
+}
+
+fn track3_snow_pad(
+    ctx: std::sync::Arc<ba_fluid_gpu::gpu_context::GpuContext>,
+) -> ba_snow_gpu::SnowSession {
+    use ba_snow_gpu::{
+        SnowCollider, SnowConfig, SnowMaterial, SnowSceneConfig, SnowSession, Volume, VolumeShape,
+    };
+
+    let floor = SnowCollider::new(
+        "floor",
+        ColliderShape::Plane {
+            normal: [0.0, 0.0, 1.0],
+            offset: 0.0,
+        },
+    )
+    .grip(0.5, 40.0);
+    let cfg = SnowSceneConfig {
+        solver: SnowConfig {
+            cell: 0.025,
+            fps: 24.0,
+            min: [-0.45, -0.45, -0.05],
+            max: [0.45, 0.45, 0.55],
+            materials: vec![SnowMaterial::packed()],
+            colliders: vec![floor],
+            ..SnowConfig::default()
+        },
+        volumes: vec![Volume {
+            shape: VolumeShape::Box {
+                min: [-0.32, -0.32, 0.0],
+                max: [0.32, 0.32, 0.14],
+            },
+            velocity: [0.0; 3],
+            material: 0,
+            at_rest: true,
+        }],
+        ..SnowSceneConfig::default()
+    };
+    SnowSession::with_context(ctx, cfg).expect("snow session")
+}
+
+/// Stefan enthalpy phase change must melt with warm liquid, refreeze sub-zero liquid into
+/// glaze without melting ice, conserve total water+ice+glaze mass and keep every porous
+/// wetting quantity finite, non-negative and bounded.
+#[test]
+fn p_fluid_snow_stefan_latent_heat_and_porous_wetting_conservation() {
+    use ba_snow_gpu::{CoupledStepper, SnowLiquidCoupling, derive_stain_color};
+
+    if !gpu_available() {
+        return;
+    }
+    let ctx = ba_fluid_gpu::gpu_context::GpuContext::acquire().expect("GPU required");
+
+    struct Outcome {
+        ice_start: f64,
+        ice_end: f64,
+        mass_start: f64,
+        mass_end: f64,
+        free_start: f64,
+        free_end: f64,
+        melted_kg: f64,
+        pore_kg: f64,
+        glaze_kg: f64,
+        max_saturation: f32,
+        max_glaze_frac: f32,
+        temp_start: f32,
+        temp_end: f32,
+    }
+
+    let run_case = |preset: LiquidPreset,
+                    temp_c: f32,
+                    snow_temp_c: f32,
+                    end_frame: u32,
+                    frames: u32|
+     -> Outcome {
+        let mut snow = track3_snow_pad(ctx.clone());
+        let mut domain = valid_domain(36, SolverMode::Liquid);
+        domain.domain_min = [-0.4, -0.4, 0.0];
+        domain.domain_max = [0.4, 0.4, 0.55];
+        domain.resolution = [36, 36, 26];
+        domain.fps = 24.0;
+        domain.liquid = LiquidConfig::from_preset(preset);
+        domain.liquid.max_particles = domain.liquid.max_particles.max(200_000);
+
+        let mut fluid = FluidSession::new();
+        fluid.init_domain(domain).expect("init domain");
+        fluid
+            .add_obstacle(track3_plane_collider("floor", 0.0))
+            .expect("floor");
+        fluid
+            .add_emitter(LiquidEmitter {
+                id: "pour".into(),
+                shape: LiquidEmitterShape::Jet {
+                    origin: [0.0, 0.0, 0.24],
+                    direction: [0.0, 0.0, -1.0],
+                    radius: 0.055,
+                },
+                initial_velocity: [0.0, 0.0, -1.8],
+                continuous: true,
+                particles_per_cell: 8,
+                start_frame: 0,
+                end_frame: Some(end_frame),
+                jitter: 0.5,
+                enabled: true,
+                keyframes: Vec::new(),
+                phase: None,
+            })
+            .expect("emitter");
+
+        let coupling = SnowLiquidCoupling {
+            liquid_temp_c: temp_c,
+            snow_temp_c,
+            melt_rate: 1.0,
+            thermal_conductance: 1.0,
+            momentum_transfer: 0.35,
+            stain_color: derive_stain_color(preset, None),
+            ..SnowLiquidCoupling::default()
+        };
+
+        let ice_initial = track3_snow_ice_mass(&snow);
+        let baseline_call = usize::try_from(end_frame).unwrap() + 2;
+        let mut temp_start = temp_c;
+        let mut baseline = None;
+        for call in 1..=usize::try_from(frames).unwrap() {
+            CoupledStepper::step_frame(&mut fluid, &mut snow, &coupling).expect("coupled step");
+            if call == 1 {
+                temp_start = track3_mean_liquid_temp_c(&fluid, temp_c);
+            }
+            if call == baseline_call {
+                let (_live, free) = track3_live_mass(&fluid);
+                let stats = snow.solver().read_coupling_stats().expect("stats baseline");
+                let ice = track3_snow_ice_mass(&snow);
+                let total = ice + free + stats.pore_liquid_mass_kg + stats.glaze_mass_kg;
+                baseline = Some((free, total));
+            }
+        }
+
+        let (free_start, mass_start) =
+            baseline.expect("frame count must exceed the emitter window");
+        let (_live_end, free_end) = track3_live_mass(&fluid);
+        let stats_end = snow.solver().read_coupling_stats().expect("stats end");
+        let ice_end = track3_snow_ice_mass(&snow);
+        let mass_end = ice_end + free_end + stats_end.pore_liquid_mass_kg + stats_end.glaze_mass_kg;
+        let temp_end = track3_mean_liquid_temp_c(&fluid, temp_c);
+        Outcome {
+            ice_start: ice_initial,
+            ice_end,
+            mass_start,
+            mass_end,
+            free_start,
+            free_end,
+            melted_kg: (ice_initial - ice_end).max(0.0),
+            pore_kg: stats_end.pore_liquid_mass_kg,
+            glaze_kg: stats_end.glaze_mass_kg,
+            max_saturation: stats_end.max_saturation,
+            max_glaze_frac: stats_end.max_glaze_frac,
+            temp_start,
+            temp_end,
+        }
+    };
+
+    let warm = run_case(LiquidPreset::ArterialBlood, 37.0, -4.0, 14, 18);
+    let freeze = run_case(LiquidPreset::Water, -2.0, -6.0, 8, 18);
+
+    for (label, outcome) in [("warm", &warm), ("freeze", &freeze)] {
+        for (name, value) in [
+            ("ice_start", outcome.ice_start),
+            ("ice_end", outcome.ice_end),
+            ("mass_start", outcome.mass_start),
+            ("mass_end", outcome.mass_end),
+            ("free_start", outcome.free_start),
+            ("free_end", outcome.free_end),
+            ("melted", outcome.melted_kg),
+            ("pore", outcome.pore_kg),
+            ("glaze", outcome.glaze_kg),
+        ] {
+            assert!(
+                value.is_finite() && value >= 0.0,
+                "{label} {name} is invalid: {value}"
+            );
+        }
+        assert!(
+            outcome.max_saturation.is_finite()
+                && (0.0..=1.0 + 1.0e-4).contains(&outcome.max_saturation),
+            "{label} saturation {} out of bounds",
+            outcome.max_saturation
+        );
+        assert!(
+            outcome.max_glaze_frac.is_finite()
+                && (0.0..=1.0 + 1.0e-3).contains(&outcome.max_glaze_frac),
+            "{label} glaze fraction {} out of bounds",
+            outcome.max_glaze_frac
+        );
+        assert!(
+            outcome.temp_start.is_finite()
+                && outcome.temp_end.is_finite()
+                && (-60.0..=120.0).contains(&outcome.temp_start)
+                && (-60.0..=120.0).contains(&outcome.temp_end),
+            "{label} particle temperatures {} -> {} out of range",
+            outcome.temp_start,
+            outcome.temp_end
+        );
+        let drift =
+            ((outcome.mass_end - outcome.mass_start) / outcome.mass_start.max(1.0e-12)).abs();
+        assert!(
+            drift < 0.01,
+            "{label} total water+ice+glaze mass drifted {:.3}% ({} -> {})",
+            drift * 100.0,
+            outcome.mass_start,
+            outcome.mass_end
+        );
+        assert!(
+            outcome.free_end <= outcome.free_start * 1.01 + 1.0e-4,
+            "{label} free liquid grew after emission stopped: {} -> {}",
+            outcome.free_start,
+            outcome.free_end
+        );
+        assert!(
+            outcome.pore_kg + outcome.glaze_kg <= outcome.mass_start * 1.01 + 1.0e-6,
+            "{label} absorbed mass {} exceeds available mass {}",
+            outcome.pore_kg + outcome.glaze_kg,
+            outcome.mass_start
+        );
+    }
+
+    assert!(
+        warm.temp_end < warm.temp_start,
+        "warm liquid must lose sensible heat toward the freezing point: {} -> {}",
+        warm.temp_start,
+        warm.temp_end
+    );
+    assert!(
+        freeze.temp_end <= 0.5 && freeze.temp_end >= freeze.temp_start - 0.5,
+        "sub-zero liquid must approach the 0 C phase threshold, not overshoot it: {} -> {}",
+        freeze.temp_start,
+        freeze.temp_end
+    );
+    assert!(
+        warm.melted_kg > 0.01 && warm.pore_kg > 0.01 && warm.max_saturation > 0.15,
+        "37 C blood must infiltrate and melt snow: melted={} pore={} max_Sw={}",
+        warm.melted_kg,
+        warm.pore_kg,
+        warm.max_saturation
+    );
+    assert!(
+        freeze.glaze_kg > 0.005 && freeze.max_glaze_frac > 0.005,
+        "-2 C water on cold snow must refreeze into glaze: glaze={} phi={}",
+        freeze.glaze_kg,
+        freeze.max_glaze_frac
+    );
+    assert!(
+        freeze.melted_kg < 0.001,
+        "-2 C water must not melt snow: melted={}",
+        freeze.melted_kg
+    );
+    assert!(
+        warm.melted_kg > freeze.melted_kg * 2.0 + 0.005,
+        "warm liquid must melt more latent ice than sub-zero liquid: warm={} freeze={}",
+        warm.melted_kg,
+        freeze.melted_kg
+    );
+}
+
+/// Stefan-Boltzmann radiative cooling must monotonically lower hot gas temperature toward
+/// the ambient floor without ever crossing it, and removing the radiative term must slow it.
+#[test]
+fn p_fluid_gas_stefan_radiative_cooling_monotonic_toward_ambient() {
+    use ba_fluid_gpu::config::{GasConfig, GasPreset};
+    use ba_fluid_gpu::emitter::{GasEmitter, GasEmitterShape};
+
+    if !gpu_available() {
+        return;
+    }
+    let ambient = 300.0f32;
+
+    let run = |radiative: f32| -> Vec<f32> {
+        let mut domain = valid_domain(16, SolverMode::Gas);
+        domain.resolution = [16; 3];
+        domain.domain_min = [-0.5; 3];
+        domain.domain_max = [0.5; 3];
+        domain.fps = 24.0;
+        domain.gas = GasConfig {
+            temp_cooling: 0.0,
+            radiative_cooling: radiative,
+            density_dissipation: 0.0,
+            fuel_dissipation: 0.0,
+            flame_dissipation: 0.0,
+            velocity_damping: 0.0,
+            buoyancy_alpha: 0.0,
+            buoyancy_beta: 0.0,
+            vorticity: 0.0,
+            burn_rate: 0.0,
+            heat_release_k: 0.0,
+            pressure_iters: 8,
+            ..GasConfig::from_preset(GasPreset::Fire)
+        };
+        domain.gas.ambient_temp_k = ambient;
+        domain.gas.ignition_temp_k = 5000.0;
+        domain.validate().expect("gas domain validate");
+
+        let mut session = FluidSession::new();
+        session.init_domain(domain).expect("init gas domain");
+        session
+            .add_gas_emitter(GasEmitter {
+                id: "hot_puff".into(),
+                shape: GasEmitterShape::Sphere {
+                    center: [0.0, 0.0, 0.0],
+                    radius: 0.15,
+                },
+                density: 1.0,
+                temperature_k: 4000.0,
+                fuel: 0.0,
+                speed: 0.0,
+                emission_rate: 2.0,
+                start_frame: 0,
+                end_frame: Some(0),
+                enabled: true,
+            })
+            .expect("emitter");
+
+        let mut readings = Vec::new();
+        for frame in 0..12 {
+            let telemetry = session.step_frame().expect("gas step");
+            let gas = telemetry.gas.expect("gas telemetry");
+            assert!(
+                gas.max_temp_k.is_finite() && gas.max_temp_k >= ambient - 1.0e-3,
+                "frame {frame}: max temperature {} crossed ambient {ambient}",
+                gas.max_temp_k
+            );
+            readings.push(gas.max_temp_k);
+            if frame < 11 {
+                continue;
+            }
+            let volume = session.extract_gas_frame(1.0e-4).expect("extract gas");
+            assert!(
+                volume.max_temp_k.is_finite() && volume.max_temp_k >= ambient - 1.0e-3,
+                "volume max temperature {} invalid",
+                volume.max_temp_k
+            );
+            assert!(volume.total_density.is_finite() && volume.total_density >= 0.0);
+            let mut saw_hot = false;
+            for brick in &volume.active_bricks {
+                for value in brick.temperature.iter() {
+                    assert!(
+                        value.is_finite() && *value >= ambient - 1.0e-3 && *value <= 8000.0,
+                        "voxel temperature {value} out of physical bounds"
+                    );
+                    saw_hot |= *value > ambient + 100.0;
+                }
+                for value in brick.density.iter().chain(&brick.flame) {
+                    assert!(value.is_finite() && *value >= 0.0);
+                }
+                for velocity in &brick.velocity {
+                    assert!(velocity.iter().all(|lane| lane.is_finite()));
+                }
+            }
+            assert!(saw_hot, "final gas volume lost its hot core");
+        }
+        readings
+    };
+
+    let radiated = run(1.0);
+    let control = run(0.0);
+    assert!(
+        radiated[0] > ambient + 500.0,
+        "hot emitter did not inject a hot gas puff: {}",
+        radiated[0]
+    );
+    for pair in radiated.windows(2) {
+        assert!(
+            pair[1] <= pair[0] + 1.0e-3,
+            "Stefan-Boltzmann cooling was not monotonic: {} -> {}",
+            pair[0],
+            pair[1]
+        );
+    }
+    let radiated_end = *radiated.last().unwrap();
+    let control_end = *control.last().unwrap();
+    assert!(
+        radiated_end < radiated[0] - 1.0,
+        "radiative term did not cool the gas core: {} -> {radiated_end}",
+        radiated[0]
+    );
+    assert!(
+        control_end <= control[0] + 1.0e-3,
+        "zero-cooling control gained heat: {} -> {control_end}",
+        control[0]
+    );
+    assert!(
+        radiated_end < control_end - 5.0,
+        "Stefan-Boltzmann term must cool faster than the zero-radiation control: {radiated_end} vs {control_end}"
+    );
+}
+
+/// Porous thin-film absorption must remove liquid monotonically without creating mass:
+/// remaining volume stays finite, non-negative and bounded by the seeded volume, while
+/// the zero-absorption control conserves it.
+#[test]
+fn p_fluid_thin_film_porous_absorption_conserves_mass() {
+    use ba_fluid_gpu::gpu_context::GpuContext;
+    use ba_fluid_gpu::thin_film::{ThinFilmConfig, ThinFilmSolver};
+
+    if !gpu_available() {
+        return;
+    }
+    let ctx = GpuContext::acquire().expect("GPU required");
+    let seed_volume = 1.0e-5f32;
+    let config = |absorption_rate: f32| ThinFilmConfig {
+        capillary: None,
+        resolution: [24, 24],
+        origin: [0.0; 3],
+        tangent_u: [1.0, 0.0, 0.0],
+        tangent_v: [0.0, 0.0, 1.0],
+        width_m: 0.24,
+        height_m: 0.24,
+        density: 1000.0,
+        viscosity: 0.001,
+        surface_tension: 0.072,
+        slip_length: 0.0,
+        contact_angle_deg: 45.0,
+        hysteresis_pa: 0.0,
+        yield_stress: 0.0,
+        heterogeneity: 0.0,
+        gravity: [0.0, 0.0, -9.81],
+        absorption_rate,
+        capture_band_m: 0.01,
+        open_bottom: false,
+        substeps_per_frame: 4,
+    };
+
+    let run = |rate: f32| -> Vec<f64> {
+        let mut film = ThinFilmSolver::new(ctx.clone(), config(rate)).expect("thin film");
+        film.deposit_splat(0.12, 0.16, 0.04, seed_volume)
+            .expect("deposit");
+        let mut volumes = Vec::new();
+        for _ in 0..16 {
+            let stats = film.step_frame(1.0 / 24.0, None).expect("thin film step");
+            assert!(
+                stats.total_volume_m3.is_finite()
+                    && stats.total_volume_m3 >= 0.0
+                    && stats.total_volume_m3 <= f64::from(seed_volume) * 1.01 + 1.0e-12,
+                "film volume {} escaped [0, {seed_volume}]",
+                stats.total_volume_m3
+            );
+            assert!(stats.max_thickness_m.is_finite() && stats.max_thickness_m >= 0.0);
+            assert!(stats.wetted_area_m2.is_finite() && stats.wetted_area_m2 >= 0.0);
+            assert!(stats.step_ms.is_finite());
+            volumes.push(stats.total_volume_m3);
+        }
+        let state = film.read_state().expect("read state");
+        for cell in state {
+            assert!(
+                cell.iter().all(|value| value.is_finite()),
+                "non-finite thin-film cell {cell:?}"
+            );
+            assert!(cell[0] >= 0.0, "negative film thickness {}", cell[0]);
+            assert!(
+                (0.0..=1.0 + 1.0e-5).contains(&cell[3]),
+                "wetness {} out of bounds",
+                cell[3]
+            );
+        }
+        volumes
+    };
+
+    let control = run(0.0);
+    let control_end = *control.last().unwrap();
+    let control_drift = ((control_end - f64::from(seed_volume)) / f64::from(seed_volume)).abs();
+    assert!(
+        control_drift < 0.005,
+        "zero-absorption film leaked {:.3}% of its mass",
+        control_drift * 100.0
+    );
+
+    let absorbed = run(8.0);
+    for pair in absorbed.windows(2) {
+        assert!(
+            pair[1] <= pair[0] + 1.0e-12,
+            "porous absorption created liquid: {} -> {}",
+            pair[0],
+            pair[1]
+        );
+    }
+    let absorbed_end = *absorbed.last().unwrap();
+    let absorbed_mass = f64::from(seed_volume) - absorbed_end;
+    assert!(
+        absorbed_end < f64::from(seed_volume) * 0.5,
+        "porous absorption barely removed liquid: {absorbed_end} of {seed_volume}"
+    );
+    assert!(
+        absorbed_mass.is_finite()
+            && absorbed_mass > 0.0
+            && absorbed_mass <= f64::from(seed_volume) * 1.01 + 1.0e-12,
+        "absorbed mass {absorbed_mass} out of bounds for seed {seed_volume}"
+    );
+    assert!(
+        absorbed_end + absorbed_mass <= f64::from(seed_volume) * 1.01 + 1.0e-12,
+        "remaining + absorbed mass exceeded the seeded mass"
+    );
+}

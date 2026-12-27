@@ -521,6 +521,241 @@ audit!(
     }
 );
 
+/// Rapidly translating and rotating scalp motion over a full second must keep
+/// pinned roots exact, strand arc length within 0.1%, and all dynamics finite.
+#[test]
+fn moving_scalp_hair_stability() {
+    use ba_fluid_gpu::gpu_context::{GpuContext, gpu_available};
+    use ba_hair_gpu::Solver;
+
+    if !gpu_available() {
+        return;
+    }
+    let gpu = GpuContext::acquire().unwrap();
+    property(r#gen::f64_range(0.04..=0.08), |_, orbit| {
+        let orbit = orbit as f32;
+        let length = 0.26f32;
+        let dirs = [
+            Vec3::X,
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(-1.0, 0.0, 0.0),
+            Vec3::new(0.35, -0.25, 0.9).normalize(),
+        ];
+        let rods: Vec<Rod> = dirs
+            .iter()
+            .enumerate()
+            .map(|(i, dir)| {
+                let root = Vec3::new(
+                    if i % 2 == 0 { 0.012 } else { -0.012 },
+                    if i < 2 { 0.008 } else { -0.008 },
+                    0.02,
+                );
+                Rod::straight(
+                    (0..=32)
+                        .map(|j| (root + *dir * (length * j as f32 / 32.0)).to_array())
+                        .collect(),
+                )
+            })
+            .collect();
+        let settings = Settings {
+            air_density: 0.15,
+            viscosity: 6.0,
+            iterations: 10,
+            substeps: 12,
+            ..Default::default()
+        };
+        let mut solver = Solver::new_rods(
+            &gpu.device,
+            &gpu.queue,
+            &rods,
+            &Pose::default(),
+            settings,
+            None,
+            None,
+        )
+        .unwrap();
+        for frame in 1..=24 {
+            let t = frame as f32 / 24.0;
+            let axis = Vec3::new(0.25, 0.4, 0.88).normalize();
+            let rotation = Quat::from_axis_angle(axis, 2.5 * t);
+            let pose = Pose {
+                origin: [
+                    orbit * (std::f32::consts::TAU * t).sin(),
+                    orbit * (std::f32::consts::TAU * t).cos(),
+                    0.02 * (2.0 * std::f32::consts::TAU * t).sin(),
+                ],
+                rotation: rotation.to_array(),
+                spheres: vec![],
+                wind: [0.3, 0.0, 0.0],
+            };
+            let out = solver.advance(&pose).unwrap();
+            assert_eq!(out.relative.len(), rods.len() * 33, "frame {frame}");
+            assert_eq!(out.vertices.len(), rods.len() * 33, "frame {frame}");
+            assert!(
+                out.vertices.iter().flatten().all(|v| v.is_finite()),
+                "frame {frame}: non-finite hair vertex"
+            );
+            assert!(
+                out.relative.iter().flatten().all(|v| v.is_finite()),
+                "frame {frame}: non-finite relative vertex"
+            );
+            assert!(
+                out.reactions.iter().flatten().all(|v| v.is_finite()),
+                "frame {frame}: non-finite root reaction"
+            );
+            let d = out.diagnostics;
+            assert!(
+                d.max_speed.is_finite() && d.max_speed < 30.0,
+                "frame {frame}: runaway hair speed {}",
+                d.max_speed
+            );
+            assert!(
+                d.peak_strain < 0.0012,
+                "frame {frame}: strain {}",
+                d.peak_strain
+            );
+            for (index, rod) in rods.iter().enumerate() {
+                let start = index * 33;
+                let rest_root = Vec3::from(rod.points[0]);
+                let expected_relative = (rotation * rest_root).to_array();
+                for axis in 0..3 {
+                    assert!(
+                        (out.relative[start][axis] - expected_relative[axis]).abs() < 1e-4,
+                        "frame {frame} rod {index}: root relative drift"
+                    );
+                }
+                let expected_root = pose.world_point(rod.points[0]);
+                let got = out.vertices[start];
+                let root_error =
+                    Vec3::new(got[0], got[1], got[2]).distance(Vec3::from(expected_root));
+                assert!(
+                    root_error < 1e-4,
+                    "frame {frame} rod {index}: root pin drift {root_error}"
+                );
+                let rest_length: f32 = rod.lengths().iter().map(|&l| l as f32).sum();
+                let mut arc = 0.0f32;
+                for j in 0..32 {
+                    let a = out.vertices[start + j];
+                    let b = out.vertices[start + j + 1];
+                    let seg = Vec3::new(a[0], a[1], a[2]).distance(Vec3::new(b[0], b[1], b[2]));
+                    arc += seg;
+                }
+                let rel = arc / rest_length - 1.0;
+                assert!(
+                    rel.abs() < 0.0015,
+                    "frame {frame} rod {index}: arc length error {rel}"
+                );
+            }
+        }
+    })
+    .runs(2)
+    .suppress_health_check(HealthCheck::TooSlow)
+    .property_id("P-HAIR-GPU-22")
+    .title("Moving and rotating scalp keeps roots pinned and strand length within tolerance")
+    .seed(0x102F_7A16)
+    .check();
+}
+
+/// Empty and single-segment strand boundaries fail closed or simulate without
+/// panics, preserving the single edge under a moving rigid root.
+#[test]
+fn hair_empty_and_single_segment_boundaries() {
+    use ba_hair_gpu::{Groom, GroomSettings};
+
+    let empty = Groom::from_strands(&[], 40e-6, 8e-6).unwrap_err();
+    assert!(
+        empty.to_string().contains("strand") || empty.to_string().contains("offsets"),
+        "unexpected empty-strand error: {empty}"
+    );
+    let one_point = Groom::from_strands(&[vec![[0.0, 0.0, 0.0]]], 40e-6, 8e-6).unwrap_err();
+    assert!(
+        one_point.to_string().contains("strand"),
+        "unexpected one-point error: {one_point}"
+    );
+    let collapsed =
+        Groom::from_strands(&[vec![[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]], 40e-6, 8e-6).unwrap_err();
+    assert!(
+        collapsed.to_string().contains("zero-length"),
+        "unexpected zero-length error: {collapsed}"
+    );
+    let two_point = Rod::straight(vec![[0.0, 0.0, 0.0], [0.0, 0.0, 0.05]]);
+    assert!(two_point.validate().is_err());
+    assert_eq!(two_point.lengths().len(), 1);
+
+    let single =
+        Groom::from_strands(&[vec![[0.0, 0.0, 0.0], [0.0, 0.0, 0.05]]], 40e-6, 8e-6).unwrap();
+    assert_eq!(single.strand_count(), 1);
+    assert_eq!(single.point_count(), 2);
+    assert_eq!(single.edge_count(), 1);
+    assert_eq!(single.max_strand_len(), 2);
+    assert_eq!(single.bindings.len(), 1);
+
+    let settings = GroomSettings {
+        gravity: [0.0; 3],
+        air_density: 0.0,
+        wind: [0.0; 3],
+        wind_turbulence: 0.0,
+        root_stiffness: 1.0,
+        bend_compliance: 1e-6,
+        twist_compliance: 1e-6,
+        damping: 8.0,
+        angular_damping: 8.0,
+        substeps: 8,
+        iterations: 8,
+        ..Default::default()
+    };
+    single_moving_edge_gpu(&single, settings);
+}
+
+fn single_moving_edge_gpu(single: &ba_hair_gpu::Groom, settings: ba_hair_gpu::GroomSettings) {
+    use ba_hair_gpu::{Colliders, GroomSolver, RigidFrame, StepInput};
+    if !ba_fluid_gpu::gpu_context::gpu_available() {
+        return;
+    }
+    let gpu = ba_fluid_gpu::gpu_context::GpuContext::acquire().unwrap();
+    let mut solver = GroomSolver::new(
+        &gpu.device,
+        &gpu.queue,
+        single,
+        settings,
+        RigidFrame::default(),
+        None,
+    )
+    .unwrap();
+    let colliders = Colliders::default();
+    for frame in 1..=10 {
+        let angle = 0.22 * frame as f32;
+        let rigid = RigidFrame {
+            origin: [0.01 * frame as f32, -0.006 * frame as f32, 0.02],
+            rotation: Quat::from_rotation_z(angle).to_array(),
+        };
+        let input = StepInput {
+            rigid,
+            ..StepInput::new(&colliders)
+        };
+        let out = solver.step(&input).unwrap();
+        assert_eq!(out.points.len(), 2);
+        assert_eq!(out.orientations.len(), 1);
+        assert!(
+            out.points.iter().flatten().all(|v| v.is_finite()),
+            "frame {frame}: non-finite single-segment state"
+        );
+        let expected_root = rigid.world_point([0.0, 0.0, 0.0]);
+        let root_error = Vec3::from(out.points[0]).distance(Vec3::from(expected_root));
+        assert!(root_error < 2e-5, "frame {frame}: root error {root_error}");
+        let length = Vec3::from(out.points[1]).distance(Vec3::from(out.points[0]));
+        assert!(
+            (length / 0.05 - 1.0).abs() < 1e-3,
+            "frame {frame}: single edge stretched to {length}"
+        );
+        assert!(
+            out.diagnostics.peak_strain < 1e-3,
+            "frame {frame}: peak strain {}",
+            out.diagnostics.peak_strain
+        );
+    }
+}
+
 /// Horizontal rods sharing an anchor model a tied tuft. In still air the
 /// first step must sag below rest, and a duplicate guide must not depend on
 /// which side of an unrelated guide it occupies in the batch.

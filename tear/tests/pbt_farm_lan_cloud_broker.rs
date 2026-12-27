@@ -14,9 +14,8 @@ use ba_farm::{
         self, ALPN, AcquiredLease, BoxFuture, BrokerError, BrokerErrorKind, BudgetSummary,
         ClientEvent, CloudBrokerBackend, CloudBrokerService, CloudSelection, HEADER_LEN,
         LeaseGuard, LimitsSummary, MAGIC, PresetSummary, ProgressInfo, ProgressPhase,
-        ProviderCatalog, ProviderSummary,
-        RequestFrame, ResponseFrame, SceneSource, SubmitHeader, SubmitRequest, VERSION,
-        decode_header,
+        ProviderCatalog, ProviderSummary, RequestFrame, ResponseFrame, SceneSource, SubmitHeader,
+        SubmitRequest, VERSION, decode_header,
     },
     endpoint::Network,
     home::Server,
@@ -27,10 +26,7 @@ use ba_farm::{
     worker::{Renderer, Worker},
 };
 use ba_protocol::farm::{Calibration, RunSpec, ext::ExtRequirement};
-use ba_supervisor::{
-    durable::now_secs,
-    farm::cloud as billing,
-};
+use ba_supervisor::{durable::now_secs, farm::cloud as billing};
 use image::{ImageFormat, Rgba, RgbaImage};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -72,9 +68,15 @@ const SENTINEL_HEADER_TOKEN: &str = "Bearer_PRIVATE_ADAPTER_TOKEN_77665544332211
 const SENTINEL_ORIGIN: &str = "https://private-secret-origin.invalid";
 
 fn make_png(frame: i32, w: u32, h: u32) -> Vec<u8> {
-    let r = (frame.unsigned_abs() as u8).wrapping_mul(37).wrapping_add(13);
-    let g = (frame.unsigned_abs() as u8).wrapping_mul(73).wrapping_add(29);
-    let b = (frame.unsigned_abs() as u8).wrapping_mul(19).wrapping_add(97);
+    let r = (frame.unsigned_abs() as u8)
+        .wrapping_mul(37)
+        .wrapping_add(13);
+    let g = (frame.unsigned_abs() as u8)
+        .wrapping_mul(73)
+        .wrapping_add(29);
+    let b = (frame.unsigned_abs() as u8)
+        .wrapping_mul(19)
+        .wrapping_add(97);
     let img = RgbaImage::from_pixel(w, h, Rgba([r, g, b, 255]));
     let mut out = Vec::new();
     img.write_to(&mut Cursor::new(&mut out), ImageFormat::Png)
@@ -268,6 +270,7 @@ struct MockCloudState {
     ready: bool,
     diagnostic: Option<String>,
     acquire_delay: Option<Duration>,
+    finish_delay: Option<Duration>,
     home_addr: Option<EndpointAddr>,
 }
 
@@ -299,6 +302,10 @@ impl MockCloudBackend {
 
     fn set_acquire_delay(&self, delay: Option<Duration>) {
         self.state.lock().unwrap().acquire_delay = delay;
+    }
+
+    fn set_finish_delay(&self, delay: Option<Duration>) {
+        self.state.lock().unwrap().finish_delay = delay;
     }
 
     fn live_pod_count(&self) -> usize {
@@ -366,7 +373,10 @@ impl MockCloudBackend {
         if !summary.ready {
             return Err(BrokerError::new(
                 BrokerErrorKind::Unavailable,
-                format!("provider '{}' has no API key loaded on Home", selection.provider),
+                format!(
+                    "provider '{}' has no API key loaded on Home",
+                    selection.provider
+                ),
             ));
         }
         let store = billing::Store::open(&self.state_dir, &selection.provider)
@@ -429,8 +439,14 @@ struct MockLeaseGuard {
 impl LeaseGuard for MockLeaseGuard {
     fn finish(self: Box<Self>, committed: bool) -> BoxFuture<'static, Result<()>> {
         Box::pin(async move {
+            let finish_delay = self.backend.state.lock().unwrap().finish_delay;
+            if let Some(delay) = finish_delay {
+                sleep(delay).await;
+            }
             if !committed || !self.keep_warm {
-                self.backend.release_tags(&self.provider, &self.tags).await?;
+                self.backend
+                    .release_tags(&self.provider, &self.tags)
+                    .await?;
             }
             Ok(())
         })
@@ -438,7 +454,9 @@ impl LeaseGuard for MockLeaseGuard {
 }
 
 impl CloudBrokerBackend for MockCloudBackend {
-    fn catalog(&self) -> BoxFuture<'static, std::result::Result<Vec<ProviderSummary>, BrokerError>> {
+    fn catalog(
+        &self,
+    ) -> BoxFuture<'static, std::result::Result<Vec<ProviderSummary>, BrokerError>> {
         let this = self.clone();
         Box::pin(async move { this.load_catalog() })
     }
@@ -550,15 +568,13 @@ impl CloudBrokerBackend for MockCloudBackend {
                 };
 
                 // Spawn a real ephemeral Worker connected to Home via `token`.
-                let pod_dir = tempfile::tempdir().map_err(|e| {
-                    BrokerError::new(BrokerErrorKind::Unavailable, e.to_string())
-                })?;
-                let trust = Trust::fixture(
-                    &pod_dir.path().join("id"),
-                    Role::Worker,
-                    ba_farm::random(),
-                )
-                .map_err(|e| BrokerError::new(BrokerErrorKind::Unavailable, e.to_string()))?;
+                let pod_dir = tempfile::tempdir()
+                    .map_err(|e| BrokerError::new(BrokerErrorKind::Unavailable, e.to_string()))?;
+                let trust =
+                    Trust::fixture(&pod_dir.path().join("id"), Role::Worker, ba_farm::random())
+                        .map_err(|e| {
+                            BrokerError::new(BrokerErrorKind::Unavailable, e.to_string())
+                        })?;
                 let worker = Arc::new(
                     Worker::bind_with_cache(
                         trust,
@@ -701,6 +717,7 @@ impl Cluster {
             ready: true,
             diagnostic: None,
             acquire_delay: None,
+            finish_delay: None,
             home_addr: None,
         }));
         let doc_state = state.clone();
@@ -817,132 +834,138 @@ fn pbt_bcb1_codec_roundtrip_and_strict_rejection() {
         r#gen::bool(),
         r#gen::u8_range(0..=3),
     ));
-    property(gen_case, |cx, (home_raw, count, hourly, total, ready, fault)| {
-        let home_id: [u8; 32] = home_raw.try_into().unwrap();
-        let cat = ProviderCatalog {
-            home_id,
-            providers: vec![ProviderSummary {
-                name: "studio".into(),
-                image: format!("ghcr.io/anomalyco/baku-worker:v{count}"),
-                ready,
-                presets: vec![PresetSummary {
-                    name: "rtx4090".into(),
-                    gpu: "RTX 4090".into(),
-                    vram_gb: 24,
-                    disk_gb: 50,
-                    region: "US-TX-3".into(),
-                    cloud: "SECURE".into(),
-                    max_usd_per_hour_micro: hourly,
-                    has_volume: ready,
+    property(
+        gen_case,
+        |cx, (home_raw, count, hourly, total, ready, fault)| {
+            let home_id: [u8; 32] = home_raw.try_into().unwrap();
+            let cat = ProviderCatalog {
+                home_id,
+                providers: vec![ProviderSummary {
+                    name: "studio".into(),
+                    image: format!("ghcr.io/anomalyco/baku-worker:v{count}"),
+                    ready,
+                    presets: vec![PresetSummary {
+                        name: "rtx4090".into(),
+                        gpu: "RTX 4090".into(),
+                        vram_gb: 24,
+                        disk_gb: 50,
+                        region: "US-TX-3".into(),
+                        cloud: "SECURE".into(),
+                        max_usd_per_hour_micro: hourly,
+                        has_volume: ready,
+                    }],
+                    limits: LimitsSummary {
+                        max_instances: count,
+                        max_hourly_micro: hourly,
+                        max_total_micro: total,
+                        idle_shutdown_s: 60,
+                        max_lifetime_s: 600,
+                    },
+                    budget: BudgetSummary {
+                        active_pods: 0,
+                        retiring_pods: 0,
+                        active_hourly_micro: 0,
+                        spent_micro: 0,
+                        reserved_micro: 0,
+                        remaining_total_micro: total,
+                        remaining_hourly_micro: hourly,
+                    },
                 }],
-                limits: LimitsSummary {
-                    max_instances: count,
-                    max_hourly_micro: hourly,
-                    max_total_micro: total,
-                    idle_shutdown_s: 60,
-                    max_lifetime_s: 600,
+            };
+            let frame = ResponseFrame::Catalog(cat.clone()).encode().unwrap();
+            assert_eq!(&frame[..4], &MAGIC);
+            assert_eq!(frame[4], VERSION);
+            let mut hdr = [0u8; HEADER_LEN];
+            hdr.copy_from_slice(&frame[..HEADER_LEN]);
+            let (tag, len) = decode_header(&hdr).unwrap();
+            assert_eq!(len as usize, frame.len() - HEADER_LEN);
+            assert_eq!(
+                ResponseFrame::decode_body(tag, &frame[HEADER_LEN..]).unwrap(),
+                ResponseFrame::Catalog(cat)
+            );
+
+            // Also round-trip SubmitJob header.
+            let submit = RequestFrame::SubmitJob(Box::new(SubmitHeader {
+                selection: CloudSelection {
+                    provider: "studio".into(),
+                    preset: "rtx4090".into(),
+                    count,
+                    image: ready.then(|| "repo/img:tag".into()),
+                    keep_warm_s: ready.then_some(120),
+                    max_usd_micro: Some(total),
+                    cloud_only: true,
+                    region: None,
+                    volume_id: None,
+                    volume_mount: None,
                 },
-                budget: BudgetSummary {
-                    active_pods: 0,
-                    retiring_pods: 0,
-                    active_hourly_micro: 0,
-                    spent_micro: 0,
-                    reserved_micro: 0,
-                    remaining_total_micro: total,
-                    remaining_hourly_micro: hourly,
+                scene_label: Some("shot.blend".into()),
+                spec: make_spec(vec![1, 2, 3]),
+                scene_len: 1024,
+                scene_sha256: home_id,
+                ext_bundles: Vec::new(),
+            }));
+            let sframe = submit.encode().unwrap();
+            let mut shdr = [0u8; HEADER_LEN];
+            shdr.copy_from_slice(&sframe[..HEADER_LEN]);
+            let (stag, slen) = decode_header(&shdr).unwrap();
+            assert_eq!(slen as usize, sframe.len() - HEADER_LEN);
+            assert_eq!(
+                RequestFrame::decode_body(stag, &sframe[HEADER_LEN..]).unwrap(),
+                submit
+            );
+
+            let prog = ResponseFrame::Progress(ProgressInfo {
+                phase: match fault {
+                    0 => ProgressPhase::Uploading,
+                    1 => ProgressPhase::Provisioning,
+                    2 => ProgressPhase::Staging,
+                    _ => ProgressPhase::Running,
                 },
-            }],
-        };
-        let frame = ResponseFrame::Catalog(cat.clone()).encode().unwrap();
-        assert_eq!(&frame[..4], &MAGIC);
-        assert_eq!(frame[4], VERSION);
-        let mut hdr = [0u8; HEADER_LEN];
-        hdr.copy_from_slice(&frame[..HEADER_LEN]);
-        let (tag, len) = decode_header(&hdr).unwrap();
-        assert_eq!(len as usize, frame.len() - HEADER_LEN);
-        assert_eq!(
-            ResponseFrame::decode_body(tag, &frame[HEADER_LEN..]).unwrap(),
-            ResponseFrame::Catalog(cat)
-        );
+                uploaded_bytes: 554_000_000,
+                peer_bytes: 42_000,
+                done: 1,
+                total: 4,
+            });
+            let pframe = prog.encode().unwrap();
+            let mut phdr = [0u8; HEADER_LEN];
+            phdr.copy_from_slice(&pframe[..HEADER_LEN]);
+            let (ptag, plen) = decode_header(&phdr).unwrap();
+            assert_eq!(plen as usize, pframe.len() - HEADER_LEN);
+            assert_eq!(
+                ResponseFrame::decode_body(ptag, &pframe[HEADER_LEN..]).unwrap(),
+                prog
+            );
 
-        // Also round-trip SubmitJob header.
-        let submit = RequestFrame::SubmitJob(Box::new(SubmitHeader {
-            selection: CloudSelection {
-                provider: "studio".into(),
-                preset: "rtx4090".into(),
-                count,
-                image: ready.then(|| "repo/img:tag".into()),
-                keep_warm_s: ready.then_some(120),
-                max_usd_micro: Some(total),
-                cloud_only: true,
-                region: None,
-                volume_id: None,
-                volume_mount: None,
-            },
-            scene_label: Some("shot.blend".into()),
-            spec: make_spec(vec![1, 2, 3]),
-            scene_len: 1024,
-            scene_sha256: home_id,
-            ext_bundles: Vec::new(),
-        }));
-        let sframe = submit.encode().unwrap();
-        let mut shdr = [0u8; HEADER_LEN];
-        shdr.copy_from_slice(&sframe[..HEADER_LEN]);
-        let (stag, slen) = decode_header(&shdr).unwrap();
-        assert_eq!(slen as usize, sframe.len() - HEADER_LEN);
-        assert_eq!(
-            RequestFrame::decode_body(stag, &sframe[HEADER_LEN..]).unwrap(),
-            submit
-        );
-
-        let prog = ResponseFrame::Progress(ProgressInfo {
-            phase: match fault {
-                0 => ProgressPhase::Uploading,
-                1 => ProgressPhase::Provisioning,
-                2 => ProgressPhase::Staging,
-                _ => ProgressPhase::Running,
-            },
-            uploaded_bytes: 554_000_000,
-            peer_bytes: 42_000,
-            done: 1,
-            total: 4,
-        });
-        let pframe = prog.encode().unwrap();
-        let mut phdr = [0u8; HEADER_LEN];
-        phdr.copy_from_slice(&pframe[..HEADER_LEN]);
-        let (ptag, plen) = decode_header(&phdr).unwrap();
-        assert_eq!(plen as usize, pframe.len() - HEADER_LEN);
-        assert_eq!(
-            ResponseFrame::decode_body(ptag, &pframe[HEADER_LEN..]).unwrap(),
-            prog
-        );
-
-        // Strict rejection of corrupted headers/bodies.
-        match fault {
-            0 => {
-                cx.collect("bad_magic");
-                let mut bad = hdr;
-                bad[0] ^= 0xff;
-                assert!(decode_header(&bad).is_err());
+            // Strict rejection of corrupted headers/bodies.
+            match fault {
+                0 => {
+                    cx.collect("bad_magic");
+                    let mut bad = hdr;
+                    bad[0] ^= 0xff;
+                    assert!(decode_header(&bad).is_err());
+                }
+                1 => {
+                    cx.collect("bad_version");
+                    let mut bad = hdr;
+                    bad[4] = VERSION.wrapping_add(1);
+                    assert!(decode_header(&bad).is_err());
+                }
+                2 => {
+                    cx.collect("truncated");
+                    assert!(
+                        ResponseFrame::decode_body(tag, &frame[HEADER_LEN..frame.len() - 1])
+                            .is_err()
+                    );
+                }
+                _ => {
+                    cx.collect("trailing");
+                    let mut body = frame[HEADER_LEN..].to_vec();
+                    body.push(0);
+                    assert!(ResponseFrame::decode_body(tag, &body).is_err());
+                }
             }
-            1 => {
-                cx.collect("bad_version");
-                let mut bad = hdr;
-                bad[4] = VERSION.wrapping_add(1);
-                assert!(decode_header(&bad).is_err());
-            }
-            2 => {
-                cx.collect("truncated");
-                assert!(ResponseFrame::decode_body(tag, &frame[HEADER_LEN..frame.len() - 1]).is_err());
-            }
-            _ => {
-                cx.collect("trailing");
-                let mut body = frame[HEADER_LEN..].to_vec();
-                body.push(0);
-                assert!(ResponseFrame::decode_body(tag, &body).is_err());
-            }
-        }
-    })
+        },
+    )
     .property_id("P-FARM-CB-1")
     .title("BCB1 binary frames round-trip and strictly reject malformed input")
     .check();
@@ -962,7 +985,11 @@ async fn secretless_peer_discovers_catalog_with_zero_secrets_on_wire_or_disk() -
     let raw_wire = recv.read_to_end(1024 * 1024).await?;
     conn.close(0u32.into(), b"end");
 
-    assert_eq!(&raw_wire[..4], b"BCB1", "wire must be BCB1 binary, not JSON");
+    assert_eq!(
+        &raw_wire[..4],
+        b"BCB1",
+        "wire must be BCB1 binary, not JSON"
+    );
     let forbidden = [
         SENTINEL_SECRET,
         SENTINEL_KEY_ENV,
@@ -1567,7 +1594,8 @@ async fn cancel_disconnect_failure_and_midjob_revoke_leave_zero_leaks() -> Resul
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn forwarded_job_streams_progress_heartbeats_across_slow_provision_and_render() -> Result<()> {
+async fn forwarded_job_streams_progress_heartbeats_across_slow_provision_and_render() -> Result<()>
+{
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
 
@@ -1708,6 +1736,7 @@ async fn forwarded_job_streams_progress_heartbeats_across_slow_provision_and_ren
         tags[..accepted_pos].contains(&ProgressPhase::Provisioning.code()),
         "Provisioning heartbeat must precede Accepted: {tags:?}"
     );
+
     ensure!(
         tags[accepted_pos..first_frame_pos].contains(&ProgressPhase::Running.code()),
         "Running heartbeat must arrive between Accepted and first VerifiedFrame: {tags:?}"
@@ -1715,4 +1744,466 @@ async fn forwarded_job_streams_progress_heartbeats_across_slow_provision_and_ren
 
     c.wait_clean().await?;
     c.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bcb1_progress_heartbeats_survive_so_rcvtimeo_across_provision_render_and_finish()
+-> Result<()> {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+
+    // Shortened heartbeat & SO_RCVTIMEO window mirroring the IPC watchdog.
+    let beat = Duration::from_millis(40);
+    let read_timeout = Duration::from_millis(400);
+    let provision_delay = Duration::from_millis(900);
+    let render_hold = Duration::from_millis(900);
+    let finish_delay = Duration::from_millis(900);
+
+    let c = Cluster::start_with_heartbeat(2, "20.0", "50.0", 600, Some(beat)).await?;
+    c.backend.set_acquire_delay(Some(provision_delay));
+    c.backend.set_finish_delay(Some(finish_delay));
+    *c.renderer.mode.lock().unwrap() = RenderMode::Hold;
+
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let sock_addr = listener.local_addr()?;
+    let mut tx = TcpStream::connect(sock_addr)?;
+    tx.set_nodelay(true)?;
+    let (mut rx, _) = listener.accept()?;
+    rx.set_read_timeout(Some(read_timeout))?;
+
+    let reader = std::thread::spawn(move || -> std::io::Result<Vec<u8>> {
+        let mut tags = Vec::new();
+        let mut buf = [0u8; 1];
+        loop {
+            rx.read_exact(&mut buf)?;
+            let tag = buf[0];
+            tags.push(tag);
+            if tag == 0xff {
+                break;
+            }
+        }
+        Ok(tags)
+    });
+
+    let frames = vec![1, 2];
+    let ep = c.peer.endpoint();
+    let addr = c.home_addr.clone();
+    let phases = Arc::new(Mutex::new(Vec::<ProgressPhase>::new()));
+    let phases_out = phases.clone();
+    let received = Arc::new(Mutex::new(BTreeMap::<i32, Vec<u8>>::new()));
+    let received_out = received.clone();
+    let frames_req = frames.clone();
+
+    let job = tokio::spawn(async move {
+        let res = cloud_broker::submit_job(
+            LAN,
+            &ep,
+            addr,
+            SubmitRequest {
+                selection: make_selection("studio", "rtx4090", 1),
+                scene_label: Some("slow-finish.blend".into()),
+                spec: make_spec(frames_req),
+                scene: SceneSource::Bytes(make_scene(32 * 1024, 0x44)),
+                ext_bundles: Vec::new(),
+            },
+            CancellationToken::new(),
+            |ev| {
+                let tag = match ev {
+                    ClientEvent::Progress(info) => {
+                        phases_out.lock().unwrap().push(info.phase);
+                        info.phase.code()
+                    }
+                    ClientEvent::Accepted(_) => 0x10,
+                    ClientEvent::Diagnostic(_) => 0x11,
+                    ClientEvent::VerifiedFrame { meta, data } => {
+                        assert_eq!(sha256(&data), meta.sha256);
+                        received_out.lock().unwrap().insert(meta.unit.frame, data);
+                        0x20
+                    }
+                };
+                tx.write_all(&[tag]).map_err(|e| {
+                    BrokerError::new(BrokerErrorKind::Cancelled, format!("ipc write failed: {e}"))
+                })
+            },
+        )
+        .await;
+        let _ = tx.write_all(&[0xff]);
+        res
+    });
+
+    timeout(WAIT, async {
+        while c.renderer.started_count.load(Ordering::SeqCst) == 0 {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await?;
+    sleep(render_hold).await;
+    *c.renderer.mode.lock().unwrap() = RenderMode::Fast;
+    c.renderer.release.notify_waiters();
+
+    let outcome = timeout(WAIT, job).await???;
+    let tags = reader
+        .join()
+        .expect("reader thread panicked")
+        .context("blocking SO_RCVTIMEO reader timed out because heartbeats stopped")?;
+
+    assert_eq!(outcome.complete.verified_frames, 2);
+    let got = received.lock().unwrap().clone();
+    assert_eq!(got.keys().copied().collect::<Vec<_>>(), frames);
+    for &f in &frames {
+        let expected = image::load_from_memory(&make_png(f, 16, 16))?.into_rgba8();
+        let actual = image::load_from_memory(&got[&f])?.into_rgba8();
+        assert_eq!(actual, expected, "frame {f} pixels mismatch");
+    }
+
+    let seen = phases.lock().unwrap().clone();
+    for (phase, label, min) in [
+        (ProgressPhase::Provisioning, "Provisioning", 2usize),
+        (ProgressPhase::Running, "Running", 2usize),
+        (ProgressPhase::Finishing, "Finishing", 2usize),
+    ] {
+        let count = seen.iter().filter(|&&p| p == phase).count();
+        ensure!(
+            count >= min,
+            "expected >= {min} {label} heartbeats past SO_RCVTIMEO, saw {count} ({seen:?})"
+        );
+    }
+    let finishing = ProgressPhase::Finishing.code();
+    let last_frame_pos = tags
+        .iter()
+        .rposition(|&t| t == 0x20)
+        .context("missing VerifiedFrame tag")?;
+    let first_finishing = tags
+        .iter()
+        .position(|&t| t == finishing)
+        .context("missing Finishing heartbeat tag")?;
+    ensure!(
+        first_finishing > last_frame_pos,
+        "Finishing heartbeat must follow the final verified frame: {tags:?}"
+    );
+    ensure!(tags.last() == Some(&0xff), "missing end sentinel: {tags:?}");
+
+    c.wait_clean().await?;
+    c.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn silent_bcb1_peer_without_heartbeats_times_out_cleanly() -> Result<()> {
+    use std::io::Read;
+    use std::net::{TcpListener, TcpStream};
+
+    let seen = Arc::new(AtomicBool::new(false));
+    let (router, addr) =
+        raw_bcb1::spawn(raw_bcb1::SilentPeer { seen: seen.clone() }, [0x71; 32]).await?;
+
+    // Blocking downstream socket mirroring the daemon IPC SO_RCVTIMEO watchdog.
+    let read_timeout = Duration::from_millis(150);
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let sock_addr = listener.local_addr()?;
+    let _tx = TcpStream::connect(sock_addr)?;
+    let (mut rx, _) = listener.accept()?;
+    rx.set_read_timeout(Some(read_timeout))?;
+    let reader = std::thread::spawn(move || -> std::io::Result<()> {
+        let mut byte = [0u8; 1];
+        rx.read_exact(&mut byte).map(|_| ())
+    });
+
+    let ep = LAN
+        .bind(ba_farm::iroh::SecretKey::from_bytes(&[0x72; 32]))
+        .await?;
+    let cancel = CancellationToken::new();
+    let cancel_job = cancel.clone();
+    let ep_clone = ep.clone();
+    let addr_clone = addr.clone();
+    let job = tokio::spawn(async move {
+        cloud_broker::submit_job(
+            LAN,
+            &ep_clone,
+            addr_clone,
+            SubmitRequest {
+                selection: make_selection("studio", "rtx4090", 1),
+                scene_label: None,
+                spec: make_spec(vec![1]),
+                scene: SceneSource::Bytes(make_scene(1024, 0x55)),
+                ext_bundles: Vec::new(),
+            },
+            cancel_job,
+            |_| Ok(()),
+        )
+        .await
+    });
+
+    timeout(WAIT, async {
+        while !seen.load(Ordering::SeqCst) {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    let started = std::time::Instant::now();
+    let timed_out = reader.join().expect("reader thread panicked");
+    let err = timed_out.expect_err("silent peer must cause a clean SO_RCVTIMEO timeout");
+    ensure!(
+        matches!(
+            err.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        ),
+        "unexpected blocking socket error: {err:?}"
+    );
+    ensure!(
+        started.elapsed() < Duration::from_secs(5),
+        "silent peer reader did not time out promptly: {:?}",
+        started.elapsed()
+    );
+
+    cancel.cancel();
+    let res = timeout(WAIT, job).await??;
+    let err = res.expect_err("cancelled silent-peer job must return an error");
+    assert_eq!(err.kind, BrokerErrorKind::Cancelled, "{err}");
+
+    ep.close().await;
+    router.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bcb1_malformed_truncated_and_unknown_requests_are_rejected_by_home() -> Result<()> {
+    let c = Cluster::start(2, "20.0", "50.0", 600).await?;
+    let ep = c.peer.endpoint();
+
+    let header = |magic: &[u8; 4], version: u8, tag: u8, len: u32| {
+        let mut raw = [0u8; HEADER_LEN];
+        raw[..4].copy_from_slice(magic);
+        raw[4] = version;
+        raw[5] = tag;
+        raw[6..10].copy_from_slice(&len.to_le_bytes());
+        raw
+    };
+
+    let mut malformed_body = header(&MAGIC, VERSION, cloud_broker::TAG_SUBMIT_JOB, 16).to_vec();
+    malformed_body.extend_from_slice(&[0xff; 16]);
+    let mut truncated_body = header(&MAGIC, VERSION, cloud_broker::TAG_SUBMIT_JOB, 128).to_vec();
+    truncated_body.extend_from_slice(&[0u8; 8]);
+    let mut trailing = header(&MAGIC, VERSION, cloud_broker::TAG_LIST_PROVIDERS, 1).to_vec();
+    trailing.push(0);
+    let cases: Vec<(&str, Vec<u8>, BrokerErrorKind, &str)> = vec![
+        (
+            "corrupted magic",
+            header(b"BCB0", VERSION, cloud_broker::TAG_LIST_PROVIDERS, 0).to_vec(),
+            BrokerErrorKind::InvalidRequest,
+            "magic",
+        ),
+        (
+            "unsupported version",
+            header(
+                &MAGIC,
+                VERSION.wrapping_add(1),
+                cloud_broker::TAG_LIST_PROVIDERS,
+                0,
+            )
+            .to_vec(),
+            BrokerErrorKind::InvalidRequest,
+            "version",
+        ),
+        (
+            "unknown request tag",
+            header(&MAGIC, VERSION, 241, 0).to_vec(),
+            BrokerErrorKind::InvalidRequest,
+            "unknown BCB1 request tag",
+        ),
+        (
+            "trailing ListProviders bytes",
+            trailing,
+            BrokerErrorKind::InvalidRequest,
+            "trailing",
+        ),
+        (
+            "malformed SubmitJob body",
+            malformed_body,
+            BrokerErrorKind::InvalidRequest,
+            "truncated",
+        ),
+        (
+            "truncated SubmitJob body",
+            truncated_body,
+            BrokerErrorKind::Unavailable,
+            "closed",
+        ),
+        (
+            "truncated header",
+            MAGIC.to_vec(),
+            BrokerErrorKind::Unavailable,
+            "closed",
+        ),
+    ];
+
+    let mut failures = Vec::new();
+    for (what, request, expected_kind, needle) in cases {
+        match raw_bcb1::malformed_request_error(&ep, c.home_addr.clone(), &request, true).await {
+            Ok(err) if err.kind == expected_kind && err.message.contains(needle) => {}
+            Ok(err) => failures.push(format!(
+                "{what}: expected {expected_kind:?} containing {needle:?}, got {err}"
+            )),
+            Err(err) => failures.push(format!("{what}: no BCB1 error frame: {err:#}")),
+        }
+    }
+
+    assert_eq!(
+        c.backend.acquire_calls(),
+        0,
+        "malformed requests must never acquire pods"
+    );
+    assert_eq!(c.backend.live_pod_count(), 0);
+    let store = billing::Store::open(&c.home_state, "studio")?;
+    ensure!(
+        store.ledger.instances.is_empty(),
+        "malformed requests leaked {} ledger rows",
+        store.ledger.instances.len()
+    );
+    drop(store);
+    c.wait_clean().await?;
+    ensure!(
+        failures.is_empty(),
+        "malformed BCB1 request handling failed:\n{}",
+        failures.join("\n")
+    );
+    c.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bcb1_malformed_truncated_and_unknown_responses_are_rejected_by_client() -> Result<()> {
+    let header = |magic: &[u8; 4], version: u8, tag: u8, len: u32| {
+        let mut raw = [0u8; HEADER_LEN];
+        raw[..4].copy_from_slice(magic);
+        raw[4] = version;
+        raw[5] = tag;
+        raw[6..10].copy_from_slice(&len.to_le_bytes());
+        raw
+    };
+    let client_ep = LAN
+        .bind(ba_farm::iroh::SecretKey::from_bytes(&[0x81; 32]))
+        .await?;
+    let cases: Vec<(&str, BrokerErrorKind, Vec<u8>, &str)> = {
+        let mut progress_body = vec![0u8; 25];
+        progress_body[0] = 99;
+        let mut progress = header(&MAGIC, VERSION, cloud_broker::TAG_PROGRESS, 25).to_vec();
+        progress.extend_from_slice(&progress_body);
+        let mut truncated = header(&MAGIC, VERSION, cloud_broker::TAG_CATALOG, 64).to_vec();
+        truncated.extend_from_slice(&[0u8; 4]);
+        vec![
+            (
+                "unknown response tag",
+                BrokerErrorKind::InvalidRequest,
+                header(&MAGIC, VERSION, 250, 0).to_vec(),
+                "unknown BCB1 response tag",
+            ),
+            (
+                "unknown progress phase",
+                BrokerErrorKind::InvalidRequest,
+                progress,
+                "progress phase",
+            ),
+            (
+                "truncated catalog response",
+                BrokerErrorKind::Unavailable,
+                truncated,
+                "closed",
+            ),
+        ]
+    };
+    for (index, (what, kind, reply, needle)) in cases.into_iter().enumerate() {
+        let (router, addr) =
+            raw_bcb1::spawn(raw_bcb1::RawResponder { reply }, [0x90 + index as u8; 32]).await?;
+        let err = cloud_broker::list_providers(LAN, &client_ep, addr)
+            .await
+            .expect_err(what);
+        assert_eq!(err.kind, kind, "{what}: {err}");
+        ensure!(err.message.contains(needle), "{what}: {err}");
+        router.shutdown().await?;
+    }
+    client_ep.close().await;
+    Ok(())
+}
+
+mod raw_bcb1 {
+    use super::*;
+    use ba_farm::iroh::{
+        SecretKey,
+        endpoint::Connection,
+        protocol::{AcceptError, ProtocolHandler, Router},
+    };
+
+    #[derive(Debug)]
+    pub(super) struct SilentPeer {
+        pub(super) seen: Arc<AtomicBool>,
+    }
+
+    impl ProtocolHandler for SilentPeer {
+        async fn accept(&self, conn: Connection) -> std::result::Result<(), AcceptError> {
+            let Ok((_send, mut recv)) = conn.accept_bi().await else {
+                return Ok(());
+            };
+            let mut hdr = [0u8; HEADER_LEN];
+            if recv.read_exact(&mut hdr).await.is_ok() {
+                self.seen.store(true, Ordering::SeqCst);
+            }
+            let _ = conn.closed().await;
+            Ok(())
+        }
+    }
+
+    #[derive(Debug)]
+    pub(super) struct RawResponder {
+        pub(super) reply: Vec<u8>,
+    }
+
+    impl ProtocolHandler for RawResponder {
+        async fn accept(&self, conn: Connection) -> std::result::Result<(), AcceptError> {
+            let Ok((mut send, mut recv)) = conn.accept_bi().await else {
+                return Ok(());
+            };
+            let mut req = [0u8; HEADER_LEN];
+            let _ = recv.read_exact(&mut req).await;
+            let _ = send.write_all(&self.reply).await;
+            let _ = send.finish();
+            let _ = tokio::time::timeout(Duration::from_millis(400), send.stopped()).await;
+            Ok(())
+        }
+    }
+
+    pub(super) async fn spawn<P: ProtocolHandler>(
+        handler: P,
+        seed: [u8; 32],
+    ) -> Result<(Router, EndpointAddr)> {
+        let ep = LAN.bind(SecretKey::from_bytes(&seed)).await?;
+        let router = Router::builder(ep.clone()).accept(ALPN, handler).spawn();
+        let addr = LAN.address(&ep)?;
+        Ok((router, addr))
+    }
+
+    pub(super) async fn malformed_request_error(
+        ep: &ba_farm::iroh::Endpoint,
+        home_addr: EndpointAddr,
+        request: &[u8],
+        finish: bool,
+    ) -> Result<BrokerError> {
+        let conn = cloud_broker::connect(LAN, ep, home_addr, WAIT).await?;
+        let (mut send, mut recv) = conn.open_bi().await?;
+        send.write_all(request).await?;
+        if finish {
+            send.finish()?;
+        }
+        let mut hdr = [0u8; HEADER_LEN];
+        recv.read_exact(&mut hdr).await?;
+        let (tag, len) = decode_header(&hdr).map_err(|e| anyhow::anyhow!(e))?;
+        let mut body = vec![0u8; len as usize];
+        if !body.is_empty() {
+            recv.read_exact(&mut body).await?;
+        }
+        let frame = ResponseFrame::decode_body(tag, &body).map_err(|e| anyhow::anyhow!(e))?;
+        conn.close(0u32.into(), b"done");
+        match frame {
+            ResponseFrame::Error(err) => Ok(err),
+            other => anyhow::bail!("expected BCB1 Error, got {other:?}"),
+        }
+    }
 }
