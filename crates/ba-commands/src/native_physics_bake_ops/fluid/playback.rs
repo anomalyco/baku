@@ -305,7 +305,9 @@ fn upload_with_options(
                                 || !expected_faces
                                 || faces.is_some_and(|values| values.len() != face_count)
                         }
-                        _ => false,
+                        // A fluid attribute on another domain (e.g. CORNER `custom_normal`
+                        // from a split-normal pass) must also be swapped cleanly.
+                        _ => true,
                     }
                 })
             })

@@ -377,9 +377,7 @@ fn materialize_engine(
             i32::try_from(index).map_err(|_| invalid("snow mesh index exceeds engine limits"))
         })
         .collect::<Result<Vec<_>>>()?;
-    let sizes = vec![3i32; mesh.indices.len() / 3];
-    ctx.engine
-        .mesh_upload(name, mesh.positions.as_flattened(), &corners, &sizes, true)
+    crate::sim_persist::upload_or_replace_tri_mesh(ctx.engine, name, &mesh.positions, &corners)
         .map_err(engine::shim_err)?;
     let object = ctx
         .engine
