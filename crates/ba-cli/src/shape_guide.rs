@@ -2,17 +2,17 @@
 //! Kept out of the MCP tool catalog so tools/list pays zero extra bytes.
 
 const MANIFEST: &str = r##"Baku guide sections (run: ba guide <section>)
-  run        `ba run` workflow, multi-file modules, `-- key=val` CLI args & flags
+  run        `ba run` workflow, `--preset workbench`, multi-file modules, `-- key=val` CLI args & flags
   edit       Native video assembly, contact sheets, multi-stem audio, BS.1770 mastering & inspect
   shape      Modeling, LODs, UVs, vertex colors & attributes (aliases: model, modeling, lod, uv)
   materials  PBR materials, slots, images, UDIMs & packed saves (aliases: mat, lookdev, studio)
   shaders    MatGraph Cycles shader node graphs & wiring (aliases: shader, graph, nodes)
   bake       Cycles bakes, lightmaps & ba bake / ba bake.maps / ba bake.snow (aliases: baking, lightmap, lightmaps)
-  assets     Game-asset import/export, animation & vertex-color modes (aliases: asset, export, import, gltf, pipeline)
-  snow       GPU MPM snow, porous snow-liquid coupling, materialize & snow bake maps
-  fluid      GPU APIC/FLIP fluids, smoke, rain & Beer-Lambert optics (aliases: liquid, smoke, rain)
+  assets     `s.link_asset` (linked masters, overrides, live reload), .blend/.glb/.fbx import/export (aliases: asset, export, import, gltf, pipeline)
+  snow       GPU MPM snow (`s.snow`), `s.snow_look()`, `SnowSolid.actor`, `SnowCoverSpec.feather()`, two-way snow-liquid coupling & BSNOW002 cache
+  fluid      GPU APIC/FLIP liquids (`s.liquid` presets), smoke, rain, Beer-Lambert optics & `FluidCollider.actor` (aliases: liquid, smoke, rain)
   rig        Skeletal rigging, humanoid staging, armature pose & IK
-  scene      Groups, animation, physics, cameras, lighting & rendering
+  scene      Continuous multi-camera `s.shot`, lights, animation, cloth/rigid/hair/soft-body physics & rendering
   qa         Inline spatial QA, clearance, contact sheets & BA1xx-BA5xx error codes
   farm       LAN & Cloud render farm, pairing, dispatch & P2P extensions (aliases: worker, cloud, lan)
   all        Concatenation of all sections

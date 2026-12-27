@@ -96,14 +96,17 @@ fn ba_mesh_verbs_route_to_registry_commands() {
         let text = String::from_utf8(out.stdout).unwrap();
         assert!(text.contains(name), "{name} help: {text}");
     }
-    let guide = std::process::Command::new(ba_bin())
-        .args(["guide"])
-        .output()
-        .unwrap();
-    assert!(guide.status.success(), "{guide:?}");
-    let text = String::from_utf8(guide.stdout).unwrap();
     for name in MESH_OPS {
-        assert!(text.contains(name), "guide misses {name}");
+        let guide = std::process::Command::new(ba_bin())
+            .args(["guide", name])
+            .output()
+            .unwrap();
+        let desc = std::process::Command::new(ba_bin())
+            .args(["describe", name])
+            .output()
+            .unwrap();
+        assert!(guide.status.success(), "guide {name}: {guide:?}");
+        assert_eq!(guide.stdout, desc.stdout, "guide {name} must match describe");
     }
 }
 
