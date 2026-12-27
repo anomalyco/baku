@@ -173,7 +173,8 @@ fn relax(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) 
         let w = f32((2u - u32(o.x != 1u)) * (2u - u32(o.y != 1u)) * (2u - u32(o.z != 1u))) / 64.0;
         sum += w * clamp(padded[at + o.x + 10u * o.y + 100u * o.z - 111u].x, -BAND, BAND);
       }
-      phi = mix(phi, sum - SETTLE, 0.9 * smoothstep(0.7, 2.2, own.y));
+      let band_w = 1.0 - smoothstep(0.38, BAND, abs(phi));
+      phi = mix(phi, sum - SETTLE, 0.9 * band_w * smoothstep(0.7, 2.2, own.y));
     }
     field[slot * 512u + i] = phi;
   }
@@ -283,6 +284,17 @@ fn octahedral(n: vec3<f32>) -> u32 {
   return pack2x16snorm(p);
 }
 
+// Isotropic C2 cubic B-spline kernel with compact support q = r * inv_h in [0, 2).
+fn cubic_bspline(r: f32, inv_h: f32) -> f32 {
+  let q = r * inv_h;
+  if (q >= 2.0) { return 0.0; }
+  if (q < 1.0) {
+    return (2.0 / 3.0) - q * q + 0.5 * q * q * q;
+  }
+  let t = 2.0 - q;
+  return (t * t * t) / 6.0;
+}
+
 @compute @workgroup_size(128)
 fn emit_vertices(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
   let slot = wg.x + wg.y * ROW;
@@ -322,26 +334,35 @@ fn emit_vertices(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation
     let normal = select(vec3(0.0, 0.0, 1.0), g / max(l, 1e-12), l > 1e-9);
     let local = (vec3<f32>(c) + f) * 0.5 + 0.5;
 
-    // Shading state and motion of the snow right below the surface.
-    let home = vec3<i32>(floor(local - 0.5));
+    // Shading state and motion of the snow right below the surface using an
+    // unclipped C2 cubic B-spline kernel weighted by particle fill.
+    let r_state = 1.5;
+    let inv_h_state = 2.0 / r_state;
+    let lo = max(vec3<i32>(floor(local - 0.5 - r_state)), vec3(-4));
+    let hi = min(vec3<i32>(floor(local - 0.5 + r_state)), vec3(7));
     var state = vec3(0.0); // compaction, damage, wetness
     var speed = vec3(0.0);
     var weight = 0.0;
     var near = 0.0;
-    for (var k = 0u; k < 27u; k++) {
-      let cell = home + vec3<i32>(vec3(k % 3u, (k / 3u) % 3u, k / 9u)) - 1;
-      if (any(cell < vec3(-4)) || any(cell > vec3(7))) { continue; }
-      let range = cell_range(b, cell);
-      for (var n = range.x; n < range.y; n++) {
-        let d = local_of(place[n].xyz, b) - local;
-        let s = 1.0 - dot(d, d) / 1.44;
-        if (s <= 0.0) { continue; }
-        let w = s * s;
-        let attr = bitcast<u32>(strain_b[n].w);
-        state += w * vec3(bitcast<f32>(place[n].w), strain_a[n].w, materials[attr & 255u].limits.y);
-        speed += w * motion[n].xyz;
-        weight += w;
-        near += 1.0;
+    for (var cz = lo.z; cz <= hi.z; cz++) {
+      for (var cy = lo.y; cy <= hi.y; cy++) {
+        for (var cx = lo.x; cx <= hi.x; cx++) {
+          let range = cell_range(b, vec3<i32>(cx, cy, cz));
+          for (var n = range.x; n < range.y; n++) {
+            let attr = bitcast<u32>(strain_b[n].w);
+            if (attr == DEAD) { continue; }
+            let d = local_of(place[n].xyz, b) - local;
+            let d2 = dot(d, d);
+            if (d2 >= r_state * r_state) { continue; }
+            if (d2 < 1.44) { near += 1.0; }
+            let fill = max(fill_of(attr), 0.05);
+            let w = cubic_bspline(sqrt(d2), inv_h_state) * fill;
+            if (w <= 0.0) { continue; }
+            state += w * vec3(bitcast<f32>(place[n].w), strain_a[n].w, materials[attr & 255u].limits.y);
+            speed += w * motion[n].xyz;
+            weight += w;
+          }
+        }
       }
     }
     let inv = 1.0 / max(weight, 1e-6);

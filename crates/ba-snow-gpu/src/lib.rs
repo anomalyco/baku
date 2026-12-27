@@ -28,7 +28,9 @@ pub use coupling::{
     AUTO_LIQUID_TEMP_C, CoupledStepper, CouplingStats, SnowLiquidCoupling, derive_liquid_temp_c,
     derive_specific_heat, derive_stain_color, overlap_bounds,
 };
+pub use cover::CoverSkirt;
 pub use error::{SnowError, SnowResult};
+pub use mesher::apply_boundary_skirt;
 pub use session::{Cover, SnowSceneConfig, SnowSession, Surface, Volume, VolumeShape};
 pub use solver::{ContactLoad, SnowSolver, SnowStats};
 pub use types::*;
@@ -52,6 +54,7 @@ pub fn revision() -> [u8; 32] {
         include_str!("../shaders/couple_step.wgsl"),
         include_str!("../shaders/couple_mesh.wgsl"),
         include_str!("cover.rs"),
+        include_str!("mesher.rs"),
         include_str!("coupling.rs"),
         include_str!("solver.rs"),
     ] {

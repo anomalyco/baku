@@ -239,6 +239,9 @@ pub struct BaSnowCover {
     pub seed: u32,
     pub first_receiver: u32,
     pub receiver_count: u32,
+    /// Outer perimeter taper width in metres onto the underlying receiver
+    /// surface (0 disables). Occupies the 4-byte alignment slot before `holds`.
+    pub feather_m: f32,
     /// `receiver_count` flags; null lets every receiver hold snow.
     pub holds: *const u32,
 }
@@ -263,6 +266,7 @@ impl Default for BaSnowCover {
             seed: c.seed,
             first_receiver: 0,
             receiver_count: 0,
+            feather_m: c.feather_m,
             holds: std::ptr::null(),
         }
     }
@@ -426,6 +430,8 @@ const _: () = {
     assert!(size_of::<BaSnowConfig>() == 68);
     assert!(size_of::<BaSnowSolid>() == 52);
     assert!(size_of::<BaSnowCover>() == 88);
+    assert!(std::mem::offset_of!(BaSnowCover, feather_m) == 76);
+    assert!(std::mem::offset_of!(BaSnowCover, holds) == 80);
     assert!(size_of::<BaSnowVolume>() == 68);
     assert!(size_of::<BaSnowWind>() == 32);
     assert!(size_of::<BaSnowFall>() == 40);
@@ -686,6 +692,7 @@ fn hash_scene_config(config: &SnowSceneConfig) -> anyhow::Result<ConfigHasher> {
         h.vec2(cc.wind);
         h.u32(cc.material);
         h.u32(cc.seed);
+        h.f32(cc.feather_m);
         h.u32(cover.surfaces.len() as u32);
         for s in &cover.surfaces {
             hash_surface(&mut h, s)?;
@@ -1007,6 +1014,7 @@ fn cover_config(c: &BaSnowCover) -> CoverConfig {
         wind: c.wind,
         material: c.material,
         seed: c.seed,
+        feather_m: c.feather_m,
     }
 }
 
@@ -1091,7 +1099,12 @@ fn built_snow_graph(d: &mut Document, grain: f32, sparkle: f32) -> Result<Materi
     }
     let mut g = MaterialGraph::principled([0.8; 3]);
     let state = shader::add(&mut g, "attribute")?;
-    shader::set(&mut g, state, "attribute", Str(".cycles.attr.snow_state".into()))?;
+    shader::set(
+        &mut g,
+        state,
+        "attribute",
+        Str(".cycles.attr.snow_state".into()),
+    )?;
     shader::set(&mut g, state, "missing", F3([0.0, 0.0, 0.0]))?;
     shader::set(&mut g, state, "missing_alpha", F32(0.0))?;
     let rgb = shader::add(&mut g, "separate_color")?;
@@ -1190,12 +1203,22 @@ fn built_snow_graph(d: &mut Document, grain: f32, sparkle: f32) -> Result<Materi
     //   - `snow_grit`      = optional scalar road grit/slush in [0, 1] (darkens + micro-bump)
     // All default to 0 on static meshes without attributes -> crisp bright white snow!
     let stain = shader::add(&mut g, "attribute")?;
-    shader::set(&mut g, stain, "attribute", Str(".cycles.attr.snow_stain".into()))?;
+    shader::set(
+        &mut g,
+        stain,
+        "attribute",
+        Str(".cycles.attr.snow_stain".into()),
+    )?;
     shader::set(&mut g, stain, "missing", F3([0.0, 0.0, 0.0]))?;
     shader::set(&mut g, stain, "missing_alpha", F32(0.0))?;
 
     let stain_fac_attr = shader::add(&mut g, "attribute")?;
-    shader::set(&mut g, stain_fac_attr, "attribute", Str("snow_stain_fac".into()))?;
+    shader::set(
+        &mut g,
+        stain_fac_attr,
+        "attribute",
+        Str("snow_stain_fac".into()),
+    )?;
     shader::set(&mut g, stain_fac_attr, "missing", F3([0.0, 0.0, 0.0]))?;
     shader::set(&mut g, stain_fac_attr, "missing_alpha", F32(0.0))?;
     let stain_fac = map_range(&mut g, [0.0, 1.0, 0.0, 1.0])?;
@@ -1216,7 +1239,12 @@ fn built_snow_graph(d: &mut Document, grain: f32, sparkle: f32) -> Result<Materi
     shader::link(&mut g, grit_attr, "fac", grit, "value")?;
 
     let glaze_attr = shader::add(&mut g, "attribute")?;
-    shader::set(&mut g, glaze_attr, "attribute", Str(".cycles.attr.snow_glaze".into()))?;
+    shader::set(
+        &mut g,
+        glaze_attr,
+        "attribute",
+        Str(".cycles.attr.snow_glaze".into()),
+    )?;
     shader::set(&mut g, glaze_attr, "missing", F3([0.0, 0.0, 0.0]))?;
     shader::set(&mut g, glaze_attr, "missing_alpha", F32(0.0))?;
     let glaze_sep = shader::add(&mut g, "separate_color")?;
@@ -1276,7 +1304,7 @@ fn built_snow_graph(d: &mut Document, grain: f32, sparkle: f32) -> Result<Materi
     let stain_raw = math2(&mut g, "add")?;
     shader::link(&mut g, stain_safe, "value", stain_raw, "value1")?;
     shader::link(&mut g, total_jitter, "value", stain_raw, "value2")?;
-    let stain_gate = map_range(&mut g, [0.01, 0.07, 0.0, 1.0])?;
+    let stain_gate = map_range(&mut g, [0.002, 0.04, 0.0, 1.0])?;
     shader::link(&mut g, stain_safe, "value", stain_gate, "value")?;
     let stain_eff = math2(&mut g, "multiply")?;
     shader::link(&mut g, stain_raw, "value", stain_eff, "value1")?;
@@ -1328,16 +1356,36 @@ fn built_snow_graph(d: &mut Document, grain: f32, sparkle: f32) -> Result<Materi
     shader::link(&mut g, grain_vor, "distance", b_coat, "height")?;
 
     // Stage 1: Clear-water refractive-index-matching darkening (n_ice=1.31,
-    // n_water=1.333 vs air 1.0 -> unmistakable cool slate-blue wet granular snow).
-    let wet_dark_fac = map_range(&mut g, [0.0, 0.62, 0.0, 0.88])?;
-    shader::link(&mut g, wet_eff, "value", wet_dark_fac, "value")?;
+    // n_water=1.333 vs air 1.0 -> cool slate-blue wet granular snow).
+    // Suppress cold slate-blue darkening wherever un-jittered pigment is
+    // present so warm/crimson capillary rims blend against bright white snow
+    // into a soft translucent tinted halo instead of cancelling into grey grains.
+    let wet_dark_raw = map_range(&mut g, [0.0, 0.62, 0.0, 0.88])?;
+    shader::link(&mut g, wet_eff, "value", wet_dark_raw, "value")?;
+    let clear_wet_mask = map_range(&mut g, [0.002, 0.06, 1.0, 0.0])?;
+    shader::link(&mut g, stain_safe, "value", clear_wet_mask, "value")?;
+    let wet_dark_fac = math2(&mut g, "multiply")?;
+    shader::link(&mut g, wet_dark_raw, "result", wet_dark_fac, "value1")?;
+    shader::link(&mut g, clear_wet_mask, "result", wet_dark_fac, "value2")?;
     let wet_color = mix_c(&mut g, "mix")?;
-    shader::link(&mut g, wet_dark_fac, "result", wet_color, "fac")?;
+    shader::link(&mut g, wet_dark_fac, "value", wet_color, "fac")?;
     shader::link(&mut g, color, "vector", wet_color, "color1")?;
     shader::set(&mut g, wet_color, "color2", F3([0.16, 0.21, 0.29]))?;
 
     // Stage 2: Beer-Lambert / Kubelka-Munk pigment staining:
-    // vivid crimson-scarlet capillary rim -> rich granular arterial red -> deep oxblood slush.
+    // bright translucent diluted capillary rim (2x, clamped in mix_c) ->
+    // saturated pigment body -> deep concentrated slush (0.24x).
+    let rim_stain = shader::add(&mut g, "vector_math")?;
+    shader::set(&mut g, rim_stain, "math_type", Enum("scale".into()))?;
+    shader::link(&mut g, stain, "color", rim_stain, "vector1")?;
+    shader::set(&mut g, rim_stain, "scale", F32(2.0))?;
+    let rim_fac = map_range(&mut g, [0.04, 0.32, 0.0, 1.0])?;
+    shader::link(&mut g, stain_eff, "value", rim_fac, "value")?;
+    let mid_stain = mix_c(&mut g, "mix")?;
+    shader::link(&mut g, rim_fac, "result", mid_stain, "fac")?;
+    shader::link(&mut g, rim_stain, "vector", mid_stain, "color1")?;
+    shader::link(&mut g, stain, "color", mid_stain, "color2")?;
+
     let deep_stain = shader::add(&mut g, "vector_math")?;
     shader::set(&mut g, deep_stain, "math_type", Enum("scale".into()))?;
     shader::link(&mut g, stain, "color", deep_stain, "vector1")?;
@@ -1346,7 +1394,7 @@ fn built_snow_graph(d: &mut Document, grain: f32, sparkle: f32) -> Result<Materi
     shader::link(&mut g, stain_eff, "value", sat_fac, "value")?;
     let stain_albedo = mix_c(&mut g, "mix")?;
     shader::link(&mut g, sat_fac, "result", stain_albedo, "fac")?;
-    shader::link(&mut g, stain, "color", stain_albedo, "color1")?;
+    shader::link(&mut g, mid_stain, "color", stain_albedo, "color1")?;
     shader::link(&mut g, deep_stain, "vector", stain_albedo, "color2")?;
 
     // Organic fractal grain-level shading (brighter ruby crystal crests, deeper
@@ -1358,8 +1406,8 @@ fn built_snow_graph(d: &mut Document, grain: f32, sparkle: f32) -> Result<Materi
     shader::link(&mut g, stain_albedo, "color", stain_grained, "vector1")?;
     shader::link(&mut g, grain_shade, "result", stain_grained, "scale")?;
 
-    // Blend smoothly from wet snow into vivid crimson stain with a clean tight rim.
-    let albedo_fac = map_range(&mut g, [0.02, 0.36, 0.0, 0.98])?;
+    // Blend smoothly from snow into translucent tinted rim and saturated stain.
+    let albedo_fac = map_range(&mut g, [0.004, 0.30, 0.0, 0.98])?;
     shader::link(&mut g, stain_eff, "value", albedo_fac, "value")?;
     let stained_color = mix_c(&mut g, "mix")?;
     shader::link(&mut g, albedo_fac, "result", stained_color, "fac")?;
@@ -1436,8 +1484,8 @@ fn built_snow_graph(d: &mut Document, grain: f32, sparkle: f32) -> Result<Materi
     shader::set(&mut g, stain_sss, "math_type", Enum("add".into()))?;
     shader::link(&mut g, stain_sss_scaled, "vector", stain_sss, "vector1")?;
     shader::set(&mut g, stain_sss, "vector2", F3([0.02, 0.02, 0.02]))?;
-    let sss_fac = map_range(&mut g, [0.05, 0.50, 0.0, 1.0])?;
-    shader::link(&mut g, stain_eff, "value", sss_fac, "value")?;
+    let sss_fac = map_range(&mut g, [0.01, 0.25, 0.0, 1.0])?;
+    shader::link(&mut g, stain_safe, "value", sss_fac, "value")?;
     let final_sss = mix_c(&mut g, "mix")?;
     shader::link(&mut g, sss_fac, "result", final_sss, "fac")?;
     shader::set(&mut g, final_sss, "color1", F3(r::SUBSURFACE_RADIUS))?;
@@ -1502,13 +1550,25 @@ fn built_snow_graph(d: &mut Document, grain: f32, sparkle: f32) -> Result<Materi
     let (cells_mid, lit_mid) = sparkle_band(&mut g, r::VORONOI_SCALE_MID)?;
     let (cells_far, lit_far) = sparkle_band(&mut g, r::VORONOI_SCALE_FAR)?;
 
-    let near_w = map_range(&mut g, [r::SPARKLE_MID_DIST[0], r::SPARKLE_MID_DIST[1], 1.0, 0.0])?;
+    let near_w = map_range(
+        &mut g,
+        [r::SPARKLE_MID_DIST[0], r::SPARKLE_MID_DIST[1], 1.0, 0.0],
+    )?;
     shader::link(&mut g, cam, "view_distance", near_w, "value")?;
-    let mid_in = map_range(&mut g, [r::SPARKLE_MID_DIST[0], r::SPARKLE_MID_DIST[1], 0.0, 1.0])?;
+    let mid_in = map_range(
+        &mut g,
+        [r::SPARKLE_MID_DIST[0], r::SPARKLE_MID_DIST[1], 0.0, 1.0],
+    )?;
     shader::link(&mut g, cam, "view_distance", mid_in, "value")?;
-    let mid_out = map_range(&mut g, [r::SPARKLE_FAR_DIST[0], r::SPARKLE_FAR_DIST[1], 1.0, 0.0])?;
+    let mid_out = map_range(
+        &mut g,
+        [r::SPARKLE_FAR_DIST[0], r::SPARKLE_FAR_DIST[1], 1.0, 0.0],
+    )?;
     shader::link(&mut g, cam, "view_distance", mid_out, "value")?;
-    let far_w = map_range(&mut g, [r::SPARKLE_FAR_DIST[0], r::SPARKLE_FAR_DIST[1], 0.0, 1.0])?;
+    let far_w = map_range(
+        &mut g,
+        [r::SPARKLE_FAR_DIST[0], r::SPARKLE_FAR_DIST[1], 0.0, 1.0],
+    )?;
     shader::link(&mut g, cam, "view_distance", far_w, "value")?;
     let mid_w = math2(&mut g, "multiply")?;
     shader::link(&mut g, mid_in, "result", mid_w, "value1")?;
@@ -1721,7 +1781,9 @@ pub(crate) fn sim_ram_budget_bytes() -> usize {
 
 fn snow_frame_heap_bytes(frame: &SnowFrame) -> usize {
     let m = &frame.mesh;
-    m.positions.len().saturating_mul(size_of::<[f32; 3]>())
+    m.positions
+        .len()
+        .saturating_mul(size_of::<[f32; 3]>())
         .saturating_add(m.normals.len().saturating_mul(size_of::<[f32; 3]>()))
         .saturating_add(m.indices.len().saturating_mul(size_of::<u32>()))
         .saturating_add(m.surface.len().saturating_mul(size_of::<[f32; 4]>()))
@@ -1800,7 +1862,9 @@ impl CoupledSnowCache {
 
     fn evict_keeping(&mut self, keep: u32) {
         while self.entries.len() > 1 {
-            let over_frames = self.max_frames.is_some_and(|max| self.entries.len() > max.max(1));
+            let over_frames = self
+                .max_frames
+                .is_some_and(|max| self.entries.len() > max.max(1));
             let over_bytes = self.total_bytes > self.budget_bytes;
             if !over_frames && !over_bytes {
                 break;
@@ -2599,9 +2663,7 @@ fn finish_snow_source(
     let hash = hash_scene_config(&scene_config).map_err(engine)?;
     let config_hash = hash.finish();
     for source in prev_snow {
-        let mut guard = source
-            .lock()
-            .map_err(|_| engine("snow source poisoned"))?;
+        let mut guard = source.lock().map_err(|_| engine("snow source poisoned"))?;
         if guard.config_hash == config_hash
             && guard.last_frame == c.last_frame
             && (guard.cache_dir == cache || (auto_cache && guard.auto_cache))
@@ -2645,8 +2707,8 @@ fn sample_engine_matrices(
         return Ok(sampled);
     }
     let last = if solid_ids.is_empty() { 0 } else { last_frame };
-    let _ = i32::try_from(last)
-        .map_err(|_| invalid("snow last_frame exceeds scene frame range"))?;
+    let _ =
+        i32::try_from(last).map_err(|_| invalid("snow last_frame exceeds scene frame range"))?;
     let mut solid_entries = Vec::new();
     let mut static_entries = Vec::new();
     for &(id, handle) in handles {
@@ -2989,8 +3051,7 @@ pub unsafe extern "C" fn ba_scene_snow(
                     Ok(index) => {
                         let doc = ctx.overlay.ensure_doc();
                         doc.edited = true;
-                        ctx.overlay.snow_sources_gen =
-                            ctx.overlay.snow_sources_gen.wrapping_add(1);
+                        ctx.overlay.snow_sources_gen = ctx.overlay.snow_sources_gen.wrapping_add(1);
                         ctx.mark_edited();
                         Ok(index)
                     }
@@ -3147,7 +3208,10 @@ pub unsafe extern "C" fn ba_scene_snow_look(scene: u64, out: *mut u32) -> BaStat
                         .ok_or_else(|| invalid("missing built-in Snow.Look graph"))?;
                     (doc_id, graph, snow_optics_meta())
                 };
-                let handle = match ctx.engine.find(ba_core::dom::Kind::Material, snow_recipe::SNOW_MATERIAL) {
+                let handle = match ctx
+                    .engine
+                    .find(ba_core::dom::Kind::Material, snow_recipe::SNOW_MATERIAL)
+                {
                     Ok(handle) => {
                         if ctx
                             .engine
@@ -3562,7 +3626,7 @@ mod tests {
         );
         assert_eq!(
             graph.nodes.values().filter(|n| n.ty == "map_range").count(),
-            47
+            49
         );
         assert_eq!(graph.nodes.values().filter(|n| n.ty == "bump").count(), 6);
         assert_eq!(
@@ -3637,7 +3701,7 @@ mod tests {
             n.ty == "attribute"
                 && n.params.get("attribute")
                     == Some(&ba_scene_graph::shader::Value::Str(
-                        ".cycles.attr.snow_state".to_owned()
+                        ".cycles.attr.snow_state".to_owned(),
                     ))
         }));
         assert!(graph.nodes.values().any(|n| {
@@ -3648,8 +3712,7 @@ mod tests {
                     ))
                 && n.params.get("missing")
                     == Some(&ba_scene_graph::shader::Value::F3([0.0, 0.0, 0.0]))
-                && n.params.get("missing_alpha")
-                    == Some(&ba_scene_graph::shader::Value::F32(0.0))
+                && n.params.get("missing_alpha") == Some(&ba_scene_graph::shader::Value::F32(0.0))
         }));
         // Color-length gate ensures static meshes without snow_stain stay bright dry white snow
         // even in renderers where missing attribute alpha defaults to 1.0.
@@ -3993,7 +4056,11 @@ mod tests {
         let mut surface = Vec::with_capacity(verts);
         let mut velocities = Vec::with_capacity(verts);
         for i in 0..verts {
-            positions.push([(i % 64) as f32 * 0.1, (i / 64) as f32 * 0.1, frame as f32 * 0.01]);
+            positions.push([
+                (i % 64) as f32 * 0.1,
+                (i / 64) as f32 * 0.1,
+                frame as f32 * 0.01,
+            ]);
             normals.push([0.0, 0.0, 1.0]);
             surface.push([0.4, 0.0, 0.1, 1.0]);
             velocities.push([0.0, 0.0, -0.05 * frame as f32]);
@@ -4047,7 +4114,10 @@ mod tests {
 
         // With cache_dir: RAM window capped at <= 2 frames while all 60 frames reload via BSNOW002.
         let dir = tempfile::tempdir().unwrap();
-        let mut disk_cache = CoupledSnowCache::with_limits(DEFAULT_SIM_RAM_BUDGET_BYTES, Some(DISK_BACKED_SNOW_RAM_WINDOW));
+        let mut disk_cache = CoupledSnowCache::with_limits(
+            DEFAULT_SIM_RAM_BUDGET_BYTES,
+            Some(DISK_BACKED_SNOW_RAM_WINDOW),
+        );
         for f in 0..60u32 {
             let solved = synthetic_snow_frame(f, 3_000);
             cache::write_frame(dir.path(), &solved).unwrap();
@@ -4060,7 +4130,8 @@ mod tests {
         assert!(cache::has_frame(dir.path(), 0));
         assert!(cache::has_frame(dir.path(), 17));
         for f in [0u32, 17, 42] {
-            let expected = cache::decode(&cache::encode_v2(&synthetic_snow_frame(f, 3_000)).unwrap()).unwrap();
+            let expected =
+                cache::decode(&cache::encode_v2(&synthetic_snow_frame(f, 3_000)).unwrap()).unwrap();
             let reloaded = cache::read_frame(dir.path(), f).unwrap();
             assert_eq!(reloaded, expected);
         }
@@ -4099,24 +4170,15 @@ mod tests {
                         &[
                             (
                                 "location".to_owned(),
-                                vec![
-                                    (0.0, vec![0.0, 0.0, 1.0]),
-                                    (120.0, vec![6.0, -3.0, 4.0]),
-                                ],
+                                vec![(0.0, vec![0.0, 0.0, 1.0]), (120.0, vec![6.0, -3.0, 4.0])],
                             ),
                             (
                                 "rotation_euler".to_owned(),
-                                vec![
-                                    (0.0, vec![0.0, 0.0, 0.0]),
-                                    (120.0, vec![0.0, 0.0, 1.0]),
-                                ],
+                                vec![(0.0, vec![0.0, 0.0, 0.0]), (120.0, vec![0.0, 0.0, 1.0])],
                             ),
                             (
                                 "scale".to_owned(),
-                                vec![
-                                    (0.0, vec![1.0, 1.0, 1.0]),
-                                    (120.0, vec![2.0, 2.0, 2.0]),
-                                ],
+                                vec![(0.0, vec![1.0, 1.0, 1.0]), (120.0, vec![2.0, 2.0, 2.0])],
                             ),
                         ],
                     )

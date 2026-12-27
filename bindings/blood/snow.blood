@@ -136,6 +136,7 @@ pub struct SnowCover {
     pub seed: u32 = 0u32
     pub first_receiver: u32 = 0u32
     pub receiver_count: u32 = 0u32
+    pub feather_m: f32 = 0.0
     pub holds: u64 = 0u64
 }
 pub struct SnowCoverSpec {
@@ -166,6 +167,11 @@ pub fn SnowCoverSpec.grain(c: SnowCoverSpec, grain: f32) -> SnowCoverSpec {
 }
 pub fn SnowCoverSpec.slope(c: SnowCoverSpec, max_slope_deg: f32) -> SnowCoverSpec {
     SnowCoverSpec { cover: SnowCover { max_slope_deg, ..c.cover.clone() }, ..c.clone() }
+}
+/// Smoothly tapers the outer perimeter over `width_m` metres down onto the
+/// underlying receiver surface, matching its height and normal with no seam.
+pub fn SnowCoverSpec.feather(c: SnowCoverSpec, width_m: f32) -> SnowCoverSpec {
+    SnowCoverSpec { cover: SnowCover { feather_m: width_m, ..c.cover.clone() }, ..c.clone() }
 }
 
 /// Mirrors `BaSnowVolume` in baku.h.
@@ -481,7 +487,7 @@ priv fn build_snow_look(s: Scene, opts: SnowLookOptions) -> Mat needs { Baku } f
     let wet_eff = g.math("multiply")?.input("value1", wet_raw, "value")?.input("value2", wet_gate, "result")?
 
     let stain_raw = g.math("add")?.input("value1", stain_safe, "value")?.input("value2", total_jitter, "value")?
-    let stain_gate = g.map_range(0.01, 0.07, 0.0, 1.0, true)?.input("value", stain_safe, "value")?
+    let stain_gate = g.map_range(0.002, 0.04, 0.0, 1.0, true)?.input("value", stain_safe, "value")?
     let stain_eff = g.math("multiply")?.input("value1", stain_raw, "value")?.input("value2", stain_gate, "result")?
     let wet_or_stain = g.math("maximum")?.input("value1", wet_eff, "value")?.input("value2", stain_eff, "value")?
 
@@ -496,15 +502,23 @@ priv fn build_snow_look(s: Scene, opts: SnowLookOptions) -> Mat needs { Baku } f
     let coat_bump_str = g.map_range(0.0, 1.0, 0.90, 0.0, true)?.input("value", glaze_sep, "r")?
     let b_coat = g.bump(1.0, 0.0024)?.input("strength", coat_bump_str, "result")?.input("height", grain_vor, "distance")?
 
-    let wet_dark_fac = g.map_range(0.0, 0.62, 0.0, 0.88, true)?.input("value", wet_eff, "value")?
-    let wet_color = g.mix_color("mix", 0.0)?.input("fac", wet_dark_fac, "result")?.input("a", color, "vector")?.vec("b", [0.16, 0.21, 0.29])?
+    // Suppress cold slate-blue clear-water darkening wherever un-jittered
+    // pigment is present so capillary rims stay a soft translucent tint
+    // instead of cancelling into grey grains against white snow.
+    let wet_dark_raw = g.map_range(0.0, 0.62, 0.0, 0.88, true)?.input("value", wet_eff, "value")?
+    let clear_wet_mask = g.map_range(0.002, 0.06, 1.0, 0.0, true)?.input("value", stain_safe, "value")?
+    let wet_dark_fac = g.math("multiply")?.input("value1", wet_dark_raw, "result")?.input("value2", clear_wet_mask, "result")?
+    let wet_color = g.mix_color("mix", 0.0)?.input("fac", wet_dark_fac, "value")?.input("a", color, "vector")?.vec("b", [0.16, 0.21, 0.29])?
 
+    let rim_stain = g.vector_math("scale")?.input("vector1", stain, "color")?.float("scale", 2.0)?
+    let rim_fac = g.map_range(0.04, 0.32, 0.0, 1.0, true)?.input("value", stain_eff, "value")?
+    let mid_stain = g.mix_color("mix", 0.0)?.input("fac", rim_fac, "result")?.input("a", rim_stain, "vector")?.input("b", stain, "color")?
     let deep_stain = g.vector_math("scale")?.input("vector1", stain, "color")?.float("scale", 0.24)?
     let sat_fac = g.map_range(0.32, 0.90, 0.0, 1.0, true)?.input("value", stain_eff, "value")?
-    let stain_albedo = g.mix_color("mix", 0.0)?.input("fac", sat_fac, "result")?.input("a", stain, "color")?.input("b", deep_stain, "vector")?
+    let stain_albedo = g.mix_color("mix", 0.0)?.input("fac", sat_fac, "result")?.input("a", mid_stain, "result")?.input("b", deep_stain, "vector")?
     let grain_shade = g.map_range(0.28, 0.72, 0.58, 1.38, true)?.input("value", slush_noise, "fac")?
     let stain_grained = g.vector_math("scale")?.input("vector1", stain_albedo, "result")?.input("scale", grain_shade, "result")?
-    let albedo_fac = g.map_range(0.02, 0.36, 0.0, 0.98, true)?.input("value", stain_eff, "value")?
+    let albedo_fac = g.map_range(0.004, 0.30, 0.0, 0.98, true)?.input("value", stain_eff, "value")?
     let stained_color = g.mix_color("mix", 0.0)?.input("fac", albedo_fac, "result")?.input("a", wet_color, "result")?.input("b", stain_grained, "vector")?
     let grit_speck = g.map_range(0.25, 0.72, 0.45, 1.15, true)?.input("value", fine, "fac")?
     let grit_raw = g.math("multiply")?.input("value1", grit, "result")?.input("value2", grit_speck, "result")?
@@ -531,7 +545,7 @@ priv fn build_snow_look(s: Scene, opts: SnowLookOptions) -> Mat needs { Baku } f
 
     let stain_sss_scaled = g.vector_math("scale")?.input("vector1", stain, "color")?.float("scale", 2.2)?
     let stain_sss = g.vector_math("add")?.input("vector1", stain_sss_scaled, "vector")?.vec("vector2", [0.02, 0.02, 0.02])?
-    let sss_fac = g.map_range(0.05, 0.50, 0.0, 1.0, true)?.input("value", stain_eff, "value")?
+    let sss_fac = g.map_range(0.01, 0.25, 0.0, 1.0, true)?.input("value", stain_safe, "value")?
     let final_sss = g.mix_color("mix", 0.0)?.input("fac", sss_fac, "result")?.vec("a", [0.55, 0.76, 1.0])?.input("b", stain_sss, "vector")?
     let surface_mask = g.math("maximum")?.input("value1", wet_or_stain, "value")?.input("value2", grit, "result")?
     let lp = g.light_path()?

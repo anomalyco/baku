@@ -1176,8 +1176,13 @@ fn liquid_to_snow_particles(
   let phi_g_self = clamp(max(ps_self.z, 0.0) / (RHO_ICE * v_c), 0.0, 1.0);
 
   if (wt_sum > 1e-4) {
+    // Smoothly taper the own-cell peak boost to zero at the cell faces so
+    // single-cell droplet dimples still register without stamping voxel boxes.
+    let d_self = (g - vec3<f32>(ov_lo)) - (vec3<f32>(lc) + vec3<f32>(0.5));
+    let peak_t = clamp(1.0 - 2.0 * length(d_self), 0.0, 1.0);
+    let peak_w = peak_t * peak_t * (3.0 - 2.0 * peak_t);
     let sw_tri = sw_sum / wt_sum;
-    let sw_pore = max(sw_tri, 0.75 * sw_self);
+    let sw_pore = max(sw_tri, 0.75 * peak_w * sw_self);
     // Wet-snow metamorphism: as bulk pore water drains, saturated slush
     // (S_w > 0.48) drains down to damp coarsened wet snow (~0.42-0.48) and
     // stays visibly damp rather than snapping back to dry white powder in 1 s.
@@ -1185,7 +1190,7 @@ fn liquid_to_snow_particles(
     let drained = max(mat.limits.y, damp_decay);
     s_w = clamp(max(sw_pore, drained), 0.0, 1.0);
 
-    let phi_g = max(gl_sum / wt_sum, 0.85 * phi_g_self);
+    let phi_g = max(gl_sum / wt_sum, 0.85 * peak_w * phi_g_self);
     // Normalize phi_glaze above microscopic ~1.5% cold-fringe refreezing so
     // warm/cold pours don't get a glossy rim while true freezing builds 1.0 crust.
     let g_new = smoothstep(0.015, 0.12, phi_g);
@@ -1194,7 +1199,7 @@ fn liquid_to_snow_particles(
     let dye_tri = dye_sum / wt_sum;
     let pd_self = dye_in[flat];
     let dye_self = clamp(unpack_dye_mass(pd_self) / max(cap_self, 1e-12), 0.0, 1.0);
-    let dye_eff = max(dye_tri, 0.70 * dye_self);
+    let dye_eff = max(dye_tri, 0.70 * peak_w * dye_self);
     if (dye_eff > 1e-4 && cparams.stain_cfg.w > 0.0) {
       let gain = 1.0 + 0.45 * cparams.stain_cfg.w;
       let target_amt = clamp(1.0 - exp(-dye_eff * gain), 0.0, 1.0);
@@ -1250,15 +1255,29 @@ fn liquid_to_snow_particles(
     let liq = sample_liquid_contact(world_p);
     if (liq.occ > 0.01) {
       let dt = cparams.extra.w;
-      // Only stain from free-surface liquid actually occupying this particle's
-      // own cell (prevents pre-staining snow beneath a still-airborne droplet!).
-      let own_liq = liq_cell_velocity(
-        cparams.overlap_min.x + u32(lc.x),
-        cparams.overlap_min.y + u32(lc.y),
-        cparams.overlap_min.z + u32(lc.z),
-      );
-      if (own_liq.w > 0.06 && cparams.phys.w > 0.0 && cparams.stain_cfg.w > 0.0 && glaze < 0.7) {
-        let add = cparams.stain_cfg.w * 0.45 * cparams.phys.w * own_liq.w * dt * (1.0 - glaze);
+      // Sample free-surface liquid bilinearly in XY at this particle's own Z
+      // slice: avoids blocky horizontal cell edges while still preventing
+      // pre-staining of snow beneath a still-airborne droplet above it.
+      let lz_u = cparams.overlap_min.z + u32(lc.z);
+      var own_occ = 0.0;
+      var own_wt = 0.0;
+      for (var k = 0u; k < 4u; k++) {
+        let ox_i = i32(k & 1u);
+        let oy_i = i32((k >> 1u) & 1u);
+        let cx_i = b0.x + ox_i;
+        let cy_i = b0.y + oy_i;
+        if (cx_i < 0 || cy_i < 0 || cx_i >= ov_sz.x || cy_i >= ov_sz.y) { continue; }
+        let wx = select(1.0 - fr.x, fr.x, ox_i == 1);
+        let wy = select(1.0 - fr.y, fr.y, oy_i == 1);
+        let w = wx * wy;
+        if (w <= 1e-4) { continue; }
+        let lv = liq_cell_velocity(cparams.overlap_min.x + u32(cx_i), cparams.overlap_min.y + u32(cy_i), lz_u);
+        own_occ += w * lv.w;
+        own_wt += w;
+      }
+      let own_liq_w = select(0.0, own_occ / own_wt, own_wt > 1e-4);
+      if (own_liq_w > 0.06 && cparams.phys.w > 0.0 && cparams.stain_cfg.w > 0.0 && glaze < 0.7) {
+        let add = cparams.stain_cfg.w * 0.45 * cparams.phys.w * own_liq_w * dt * (1.0 - glaze);
         let in_rgb = clamp(cparams.stain_cfg.xyz, vec3(0.0), vec3(1.0));
         let tot = stain_amt + add;
         if (tot > 1e-6) {
@@ -1528,20 +1547,21 @@ fn wick_stain(
     return;
   }
 
-  let sc = (world_p - frame.origin_dx.xyz) / s_dx;
-  let base = vec3<i32>(floor(sc));
+  let sc = vec3<f32>(s_place[i].xyz) / FX;
+  // s_cells bins are offset by HALF_CELL (0.5 cell) via block_of().
+  let base = vec3<i32>(floor(sc - 0.5));
   let pages = frame.pages.xyz;
   let max_cell = vec3<i32>(pages * 4u) - 1;
+  let r_wick_sq = 1.35 * 1.35;
 
   var max_wet = own_wg.x;
   var max_stain = own_stain;
   var rgb_sum = vec3<f32>(0.0);
   var rgb_w = 0.0;
-  var samples = 0u;
 
-  for (var dz = -1; dz <= 1 && samples < 24u; dz++) {
-    for (var dy = -1; dy <= 1 && samples < 24u; dy++) {
-      for (var dx_i = -1; dx_i <= 1 && samples < 24u; dx_i++) {
+  for (var dz = -1; dz <= 1; dz++) {
+    for (var dy = -1; dy <= 1; dy++) {
+      for (var dx_i = -1; dx_i <= 1; dx_i++) {
         let c = base + vec3<i32>(dx_i, dy, dz);
         if (any(c < vec3<i32>(0)) || any(c > max_cell)) { continue; }
         let b = vec3<u32>(c) >> vec3(2u);
@@ -1550,18 +1570,22 @@ fn wick_stain(
         let l = vec3<u32>(c) & vec3(3u);
         let bin = (slot - 1u) * 64u + l.x + 4u * l.y + 16u * l.z;
         let start = s_cells[bin];
-        let end = min(s_cells[bin + 1u], start + 2u);
-        for (var n = start; n < end && samples < 24u; n++) {
+        let end = s_cells[bin + 1u];
+        for (var n = start; n < end; n++) {
+          let dp = vec3<f32>(s_place[n].xyz) / FX - sc;
+          let d2 = dot(dp, dp);
+          if (d2 >= r_wick_sq) { continue; }
+          let s = 1.0 - d2 / r_wick_sq;
+          let fall = s * s;
           let nb = wet_in[n];
-          let nb_w = unpack_ws_wg(nb).x;
-          let nb_s = unpack_ws_stain_amt(nb);
+          let nb_w = unpack_ws_wg(nb).x * fall;
+          let nb_s = unpack_ws_stain_amt(nb) * fall;
           if (nb_w > max_wet) { max_wet = nb_w; }
           if (nb_s > max_stain) { max_stain = nb_s; }
-          if (nb_s > 0.25) {
+          if (nb_s > 0.05) {
             rgb_sum += nb_s * unpack_ws_rgb(nb);
             rgb_w += nb_s;
           }
-          samples += 1u;
         }
       }
     }
@@ -1569,7 +1593,7 @@ fn wick_stain(
 
   let rate = clamp(wick * cparams.extra.w * 4.0, 0.0, 0.30);
   let target_wet = max(max_wet - 0.28, 0.0) * 0.58;
-  let target_stain = max(max_stain - 0.30, 0.0) * 0.55;
+  let target_stain = max(max_stain - 0.24, 0.0) * 0.62;
   let new_wet = select(own_wg.x, mix(own_wg.x, target_wet, rate), target_wet > own_wg.x);
   var new_stain = own_stain;
   var new_rgb = own_rgb;
