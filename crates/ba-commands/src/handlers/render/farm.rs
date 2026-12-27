@@ -1051,6 +1051,123 @@ impl SequenceFarm {
         }
         Ok(Some(times))
     }
+
+    /// Copy the single verified frame at `frame` directly to `dest`.
+    fn supply_single(&self, frame: i32, dest: &Path) -> Result<Option<f64>, CommandError> {
+        let Some(batch) = &self.batch else {
+            return Ok(None);
+        };
+        let index = batch.frames.binary_search(&frame).map_err(|_| {
+            io_err(
+                format!("frame {frame} outside the pending farm plan"),
+                "Retry the farm render.",
+            )
+        })?;
+        let src = batch
+            .stage
+            .path()
+            .join(format!("{index:010}.{}", self.format.extension()));
+        std::fs::copy(&src, dest).map_err(|e| {
+            io_err(
+                format!("Could not stage the farm render to {}: {e}", dest.display()),
+                "Check that the output directory is writable and has free space.",
+            )
+        })?;
+        Ok(Some(batch.elapsed_ms[index] as f64))
+    }
+}
+
+/// Completed single-still farm dispatch for `render.frame`.
+pub(super) struct FrameFarmResult {
+    pub render_ms: f64,
+    pub device: Option<String>,
+    pub rendered_here: bool,
+}
+
+/// Dispatch one still frame through the exact same `prepare_sequence` +
+/// `SequenceFarm::dispatch` pipeline (single-upload + P2P scene & extension
+/// sharing) used by `render.sequence`.
+///
+/// Returns `Ok(None)` only when `selector` explicitly names `home`/`local`
+/// (or neither `selector` nor `use_farm` requested remote dispatch).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_frame(
+    ctx: &mut CommandContext<'_>,
+    frame: i32,
+    resolution: [i32; 3],
+    samples: Option<i32>,
+    selector: Option<&str>,
+    use_farm: bool,
+    calibration: Calibration,
+    ext_sources: &[ba_protocol::farm::ext::ExtSource],
+    bake_actors: bool,
+    dest: &Path,
+    report: &mut Report,
+) -> Result<Option<FrameFarmResult>, CommandError> {
+    let skip_home = render_plan::skip_home();
+    let chosen_id: Option<String>;
+    let effective_selector = match selector {
+        Some(sel) if ba_protocol::farm::is_home(sel) => return Ok(None),
+        Some(sel) => Some(sel),
+        None if !use_farm && !skip_home => return Ok(None),
+        None if skip_home => None,
+        None => {
+            let peers =
+                roster().map_err(|reason| Roster::default().error(json!({"reason": reason})))?;
+            if !ctx.config.farm {
+                return Err(peers.error(json!({"reason": "farm_disabled"})));
+            }
+            let preferred = effective_device(ctx.engine);
+            let idle: Vec<&Worker> = peers
+                .workers
+                .iter()
+                .filter(|w| w.state == "idle")
+                .collect();
+            let picked = idle
+                .iter()
+                .copied()
+                .find(|w| Some(w.device) == preferred)
+                .or_else(|| idle.iter().copied().find(|w| w.device != Device::Cpu))
+                .or_else(|| idle.first().copied())
+                .ok_or_else(|| peers.error(json!({"reason": "worker_unavailable"})))?;
+            chosen_id = Some(picked.id.clone());
+            chosen_id.as_deref()
+        }
+    };
+    let Some(mut farm) = prepare_sequence(
+        ctx,
+        &[frame],
+        resolution,
+        samples,
+        None,
+        effective_selector,
+        ext_sources,
+        bake_actors,
+        report,
+    )?
+    else {
+        return Err(worker_error(
+            report
+                .ineligibility
+                .clone()
+                .unwrap_or_else(|| json!({"reason": "worker_unavailable"})),
+        ));
+    };
+    farm.dispatch(ctx.engine, vec![frame], 1, calibration, report)?;
+    let Some(render_ms) = farm.supply_single(frame, dest)? else {
+        return Err(worker_error(
+            report
+                .ineligibility
+                .clone()
+                .unwrap_or_else(|| json!({"reason": "worker_unavailable"})),
+        ));
+    };
+    let device = farm.worker.as_ref().map(|w| w.device.backend().to_owned());
+    Ok(Some(FrameFarmResult {
+        render_ms,
+        device,
+        rendered_here: farm.rendered_here,
+    }))
 }
 
 fn roster() -> Result<Roster, &'static str> {

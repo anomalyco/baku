@@ -1,7 +1,10 @@
 //! `ba worker` talks to this administrative channel, never the session
 //! server or the public command registry. Invitations travel only in pipes
 //! and in the paired TLS handshake.
-use super::{ipc, trust_dir};
+use super::{
+    RoleEndpoints, ipc, other_role_active, peek_role, role_trust_dir, sanitize_ticket_error,
+    trust_dir,
+};
 use anyhow::{Context, Result, bail, ensure};
 use ba_commands::handlers::config;
 use ba_farm::{
@@ -80,7 +83,7 @@ pub(super) enum Reply {
     State(String),
     Permit(String),
     Ok,
-    Rejected,
+    Rejected(String),
 }
 
 pub(super) struct Request {
@@ -122,6 +125,21 @@ pub(super) fn enabled(on: bool) -> Result<()> {
     Ok(())
 }
 
+/// Clear the installation-wide `farm` flag only when the opposite role is
+/// neither running nor holding an active pairing/invitation.
+pub(super) fn disable_if_idle(root: &Path, base: &Path, self_role: Role) -> Result<()> {
+    if !other_role_active(root, base, self_role) {
+        enabled(false)?;
+    }
+    Ok(())
+}
+
+fn admin_path_for(root: &Path, role: Role) -> Result<std::path::PathBuf> {
+    let private = root.join("farm");
+    let base = trust_dir()?;
+    Ok(RoleEndpoints::resolve(root, &private, &base, role)?.admin)
+}
+
 /// A launching administrator supplies two independent fresh capabilities
 /// over an inherited pipe. A user service rotates both on every restart.
 pub(super) fn capabilities(activate: bool) -> Result<[Hash; 2]> {
@@ -152,7 +170,9 @@ pub(super) fn scrub(cmd: &mut Command) {
 fn launch(root: &Path, role: Role) -> Result<Stream> {
     let private = farm::private_dir(root)?;
     let _lock = FileLock::acquire(&private.join("start.lock"))?;
-    let admin = farm::admin_path(root);
+    let base = trust_dir()?;
+    let endpoints = RoleEndpoints::resolve(root, &private, &base, role)?;
+    let admin = endpoints.admin;
     // A just-revoked broker withdraws its admin endpoint before draining
     // iroh and releasing the identity and runtime locks. Do not race its
     // final cleanup, or wait indefinitely for a wedged service.
@@ -161,9 +181,7 @@ fn launch(root: &Path, role: Role) -> Result<Stream> {
         if let Ok(s) = ipc::connect(&admin) {
             return Ok(s);
         }
-        match fs::OpenOptions::new()
-            .write(true)
-            .open(private.join("broker.lock"))
+        match fs::OpenOptions::new().write(true).open(&endpoints.lock)
         {
             Ok(file) => match file.try_lock() {
                 Ok(()) => break,
@@ -237,21 +255,21 @@ fn call(mut s: Stream, action: Admin) -> Result<Reply> {
         &(super::names(&platform::runtime_dir())?.scope(), action),
     )?;
     match ipc::read(&mut s)? {
-        Reply::Rejected => {
-            bail!("worker request refused; check the identity, grant and invite expiry")
-        }
+        Reply::Rejected(reason) => bail!("{reason}"),
         result => Ok(result),
     }
 }
 
 fn worker_id(root: &Path) -> Result<(EndpointId, bool)> {
-    if let Ok(s) = ipc::connect(&farm::admin_path(root)) {
+    let base = trust_dir()?;
+    let endpoints = RoleEndpoints::resolve(root, &root.join("farm"), &base, Role::Worker)?;
+    if let Ok(s) = ipc::connect(&endpoints.admin) {
         let Reply::Who { id, paired } = call(s, Admin::Who)? else {
-            bail!("not a worker")
+            bail!("unexpected reply from worker broker")
         };
         return Ok((id.parse()?, paired));
     }
-    let trust = Trust::open(&trust_dir()?, Role::Worker)?;
+    let trust = Trust::open(&endpoints.trust, Role::Worker)?;
     Ok((trust.id(), trust.is_paired()))
 }
 
@@ -289,7 +307,7 @@ fn permit_ids(raw: &str) -> Result<Vec<String>> {
 /// scope or a malformed response is not evidence that a lease is gone.
 fn inspect(root: &Path, id: &str) -> Result<String> {
     ensure!(cloud_id(id), "invalid invitation ID");
-    let path = farm::admin_path(root);
+    let path = admin_path_for(root, Role::Home).unwrap_or_else(|_| farm::admin_path(root));
     let stream = match ipc::connect(&path) {
         Ok(s) => s,
         Err(e) => match e.downcast_ref::<std::io::Error>().map(std::io::Error::kind) {
@@ -329,13 +347,26 @@ fn output_pipe() -> bool {
     unsafe { GetFileType(std::io::stdout().as_raw_handle()) == FILE_TYPE_PIPE }
 }
 
-fn existing_role() -> Result<Role> {
-    #[derive(Deserialize)]
-    struct Header {
-        role: Role,
+fn has_role(base: &Path, role: Role) -> Result<bool> {
+    let dir = role_trust_dir(base, role)?;
+    Ok(peek_role(&dir)? == Some(role))
+}
+
+fn existing_roles(base: &Path) -> Result<Vec<Role>> {
+    let mut roles = Vec::new();
+    for role in [Role::Home, Role::Worker] {
+        if has_role(base, role)? {
+            roles.push(role);
+        }
     }
-    let file = fs::File::open(trust_dir()?.join("workers.json"))?;
-    Ok(serde_json::from_reader::<_, Header>(file.take(256 << 10))?.role)
+    Ok(roles)
+}
+
+fn default_service_env() -> bool {
+    std::env::var_os(platform::ENV_RUNTIME_DIR).is_none()
+        && std::env::var_os(platform::ENV_STATE_DIR).is_none()
+        && std::env::var_os("XDG_CONFIG_HOME").is_none()
+        && std::env::var_os("BAKU_CONFIG").is_none()
 }
 
 fn provision(role: Role) {
@@ -391,7 +422,9 @@ pub(super) fn run(args: &[String]) -> Result<()> {
             let reply = serde_json::json!({ "id": id, "token": token });
             let mut out = std::io::stdout().lock();
             if writeln!(out, "{reply}").and_then(|()| out.flush()).is_err() {
-                if let Ok(s) = ipc::connect(&farm::admin_path(&root)) {
+                if let Ok(path) = admin_path_for(&root, Role::Home)
+                    && let Ok(s) = ipc::connect(&path)
+                {
                     let _ = call(s, Admin::Revoke { id });
                 }
                 bail!("cannot deliver cloud invitation");
@@ -406,7 +439,9 @@ pub(super) fn run(args: &[String]) -> Result<()> {
                 ba_farm::health::HealthStatus::parse(status).is_some(),
                 "invalid health status"
             );
-            if let Ok(stream) = ipc::connect(&farm::admin_path(&root)) {
+            if let Ok(path) = admin_path_for(&root, Role::Home)
+                && let Ok(stream) = ipc::connect(&path)
+            {
                 let _ = call(
                     stream,
                     Admin::ReportHealth {
@@ -430,7 +465,8 @@ pub(super) fn run(args: &[String]) -> Result<()> {
                 invites: permit_ids(ids)?,
                 skip_home: !tail.is_empty(),
             };
-            let Reply::Permit(operation) = call(ipc::connect(&farm::admin_path(&root))?, request)?
+            let Reply::Permit(operation) =
+                call(ipc::connect(&admin_path_for(&root, Role::Home)?)?, request)?
             else {
                 bail!("invalid permit reply")
             };
@@ -466,7 +502,10 @@ pub(super) fn run(args: &[String]) -> Result<()> {
         [action, session, worker] if action == "unhost" => {
             ba_supervisor::paths::validate_session_id(session)?;
             let worker = worker.parse::<EndpointId>()?.to_string();
-            ensure!(existing_role()? == Role::Home, "not a home");
+            ensure!(
+                has_role(&trust_dir()?, Role::Home)?,
+                "this installation is not a farm home"
+            );
             let stream = launch(&root, Role::Home)?;
             ensure!(
                 matches!(
@@ -486,7 +525,7 @@ pub(super) fn run(args: &[String]) -> Result<()> {
             let ticket = read_ticket()?;
             let (id, _) = worker_id(&root)?;
             let invite = Invite::decode(&ticket, id)
-                .map_err(|_| anyhow::anyhow!("invalid, expired or incorrectly bound invitation"))?;
+                .map_err(|e| anyhow::anyhow!("{}", sanitize_ticket_error(&e, &ticket)))?;
             eprintln!("home {} (compare on your trusted channel)", invite.addr.id);
             let s = launch(&root, Role::Worker)?;
             ensure!(
@@ -503,32 +542,48 @@ pub(super) fn run(args: &[String]) -> Result<()> {
             );
         }
         [action, id] if action == "revoke" => {
-            let role = existing_role()?;
-            if let Ok(s) = ipc::connect(&farm::admin_path(&root)) {
-                ensure!(
-                    matches!(call(s, Admin::Revoke { id: id.clone() })?, Reply::Ok),
-                    "revocation failed"
-                );
-            } else {
-                let mut t = Trust::open(&trust_dir()?, role)?;
-                if role == Role::Home {
-                    t = t.with_names(super::names(&root)?)?;
-                }
-                ensure!(t.revoke(id)?, "unknown worker or invite");
-                if !t.active() {
-                    enabled(false)?;
-                    if role == Role::Worker {
-                        super::purge_cache()?;
+            let base = trust_dir()?;
+            let roles = existing_roles(&base)?;
+            ensure!(!roles.is_empty(), "no farm trust store found on this installation");
+            let private = root.join("farm");
+            let mut revoked_any = false;
+            let mut last_err: Option<anyhow::Error> = None;
+            for role in roles {
+                let endpoints = RoleEndpoints::resolve(&root, &private, &base, role)?;
+                let mut role_inactive = false;
+                if let Ok(s) = ipc::connect(&endpoints.admin) {
+                    match call(s, Admin::Revoke { id: id.clone() }) {
+                        Ok(Reply::Ok) => {
+                            revoked_any = true;
+                            // A retiring broker withdraws its admin socket before replying Ok.
+                            role_inactive = !endpoints.admin.exists();
+                        }
+                        Ok(_) => last_err = Some(anyhow::anyhow!("revocation failed")),
+                        Err(e) => last_err = Some(e),
+                    }
+                } else {
+                    let mut t = Trust::open(&endpoints.trust, role)?;
+                    if role == Role::Home {
+                        t = t.with_names(super::names(&root)?)?;
+                    }
+                    if t.revoke(id)? {
+                        revoked_any = true;
+                        if !t.active() {
+                            role_inactive = true;
+                            disable_if_idle(&root, &base, role)?;
+                            if role == Role::Worker {
+                                super::purge_cache()?;
+                            }
+                        }
                     }
                 }
+                if role_inactive && default_service_env() {
+                    let _ = farm::service::uninstall(role.as_str());
+                }
             }
-            if !BaConfig::load_file(BaConfig::config_path())?.farm
-                && std::env::var_os(platform::ENV_RUNTIME_DIR).is_none()
-                && std::env::var_os(platform::ENV_STATE_DIR).is_none()
-                && std::env::var_os("XDG_CONFIG_HOME").is_none()
-                && std::env::var_os("BAKU_CONFIG").is_none()
-            {
-                let _ = farm::service::uninstall(role.as_str());
+            if !revoked_any {
+                return Err(last_err
+                    .unwrap_or_else(|| anyhow::anyhow!("unknown worker, home or invitation '{id}'")));
             }
         }
         _ => bail!("invalid worker administration request"),
@@ -575,7 +630,7 @@ mod tests {
         drop(listener);
 
         for reply in [
-            Reply::Rejected,
+            Reply::Rejected("inspection refused".into()),
             Reply::State("invalid".into()),
             Reply::State("idle".into()),
         ] {
@@ -595,6 +650,29 @@ mod tests {
                 assert!(result.is_err());
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn rejected_reply_surfaces_exact_reason_without_opaque_message() -> Result<()> {
+        let dir = tempfile::tempdir_in(ba_test_support::test_root())?;
+        let root = dir.path();
+        farm::prepare_endpoints(root)?;
+        let path = farm::admin_path(root);
+        let listener = ipc::Listener::bind(path.clone(), random())?;
+        let reason = "this invitation admits a different worker identity";
+        let broker = std::thread::spawn(move || -> Result<()> {
+            let mut stream = listener.accept()?;
+            let (_, _): (Hash, Admin) = ipc::read(&mut stream)?;
+            ipc::write(&mut stream, &Reply::Rejected(reason.to_owned()))
+        });
+        let err = call(ipc::connect(&path)?, Admin::Who)
+            .err()
+            .context("expected rejection")?;
+        broker.join().unwrap()?;
+        let msg = format!("{err:#}");
+        assert!(msg.contains(reason), "got: {msg}");
+        assert!(!msg.contains("worker request refused"), "got: {msg}");
         Ok(())
     }
 

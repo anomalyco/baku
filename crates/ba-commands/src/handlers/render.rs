@@ -4457,6 +4457,59 @@ fn handle_frame_inner(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
             "Pass file_format: \"OPEN_EXR_MULTILAYER\" or omit 'passes'.",
         ));
     }
+    let worker = get_str(params, "worker")?;
+    let use_farm = get_bool(params, "farm")?.unwrap_or(false);
+    let remote_worker = worker.is_some_and(|w| !ba_protocol::farm::is_home(w));
+    #[cfg(feature = "farm")]
+    let wants_farm = !worker.is_some_and(ba_protocol::farm::is_home)
+        && (remote_worker || use_farm || crate::render_plan::skip_home());
+    #[cfg(not(feature = "farm"))]
+    if remote_worker || use_farm {
+        return Err(CommandError::new(
+            ErrorCode::InvalidState,
+            "Farm unavailable. Available workers: home",
+        )
+        .with_details(json!({"reason":"farm_unavailable","available_workers":["home"]})));
+    }
+    #[cfg(feature = "farm")]
+    let calibration = match get_str(params, "farm_calibration")?.unwrap_or("default") {
+        "default" => ba_protocol::farm::Calibration::Default,
+        "strict" => ba_protocol::farm::Calibration::Strict,
+        "off" => ba_protocol::farm::Calibration::Off,
+        _ => {
+            return Err(invalid(
+                "Unknown farm calibration",
+                "Choose default, strict or off.",
+            ));
+        }
+    };
+    #[cfg(feature = "farm")]
+    let (ext_sources, bake_actors) = farm::parse_ext_options(params)?;
+    #[cfg(feature = "farm")]
+    if wants_farm {
+        if preview.is_some() {
+            return Err(invalid(
+                format!("Farm rendering requires preset 'scene', not '{preset}'"),
+                "Pass preset 'scene' (the default) with CYCLES, or omit --worker/--farm.",
+            ));
+        }
+        if !matches!(format.as_str(), "PNG" | "OPEN_EXR" | "OPEN_EXR_MULTILAYER") {
+            return Err(invalid(
+                format!("Farm rendering supports PNG, OPEN_EXR and OPEN_EXR_MULTILAYER, not {format}"),
+                "Pass file_format PNG, OPEN_EXR or OPEN_EXR_MULTILAYER, or omit --worker/--farm.",
+            ));
+        }
+    }
+    #[cfg(feature = "farm")]
+    let _publication = wants_farm.then(crate::render_plan::PublicationScope::new);
+    #[cfg(feature = "farm")]
+    let mut farm_report = farm::Report::default();
+    #[cfg(feature = "farm")]
+    let mut farm_device: Option<String> = None;
+    #[cfg(feature = "farm")]
+    let mut farm_dispatched = false;
+    #[cfg_attr(not(feature = "farm"), allow(unused_mut))]
+    let mut rendered_here = true;
     stage_overlay(ctx, frame)?;
     ensure_live_snow_frames(ctx, &[frame])?;
     ensure_cycles_default_device(ctx, engine)?;
@@ -4535,7 +4588,11 @@ fn handle_frame_inner(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
     let color_depth = rna_str(ctx.engine, "scene.render.image_settings.color_depth")
         .unwrap_or_else(|| "8".into());
     #[cfg(feature = "farm")]
-    let local_fluid = super::source::local(ctx.engine, params)?;
+    let local_fluid = if wants_farm {
+        None
+    } else {
+        super::source::local(ctx.engine, params)?
+    };
     #[cfg(feature = "farm")]
     let fluid = local_fluid
         .as_ref()
@@ -4550,7 +4607,113 @@ fn handle_frame_inner(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
         && !ba_core::cam_sidecar::is_internal_staging_file(&out);
     let mut pre_cam_sidecar: Option<ba_core::cam_sidecar::CamSidecar> = None;
     let mut pre_model_image: Option<Result<ba_imaging::ModelImage, String>> = None;
-    let (image, render_ms, bytes, encoded) = if format == "PNG" && color_depth != "16" {
+    #[cfg(feature = "farm")]
+    let farm_outcome = if wants_farm {
+        if let Some(target_engine) = engine
+            && rna_str(ctx.engine, "scene.render.engine").as_deref() != Some(target_engine)
+        {
+            ctx.engine
+                .rna_set_str("scene.render.engine", target_engine)
+                .map_err(|e| {
+                    CommandError::new(
+                        ErrorCode::BlenderError,
+                        format!("Could not set render engine to {target_engine}: {e}"),
+                    )
+                })?;
+        }
+        if rna_str(ctx.engine, "scene.render.image_settings.file_format").as_deref()
+            != Some(format.as_str())
+        {
+            set_format(ctx.engine, &format)?;
+        }
+        if let Some((canonical, _)) = &parsed_passes {
+            set_scene_exr_passes_override(ctx.engine, canonical)?;
+        }
+        persist_live_sim_sources(ctx)?;
+        if ba_core::dom::frame_data::has_bindings(ctx.engine.document()) {
+            let _ = ba_ffi::actor::record_scene_extensions(ctx.engine);
+        }
+        let effective_samples = if samples != 0 {
+            Some(samples)
+        } else {
+            rna_i32(ctx.engine, "scene.cycles.samples")
+        };
+        farm::run_frame(
+            ctx,
+            frame,
+            [width, height, percentage],
+            effective_samples,
+            worker,
+            use_farm,
+            calibration,
+            &ext_sources,
+            bake_actors,
+            &temp.0,
+            &mut farm_report,
+        )?
+    } else {
+        None
+    };
+    #[cfg(not(feature = "farm"))]
+    let farm_outcome: Option<()> = None;
+    let (image, render_ms, bytes, encoded) = if let Some(farm_res) = farm_outcome {
+        #[cfg(feature = "farm")]
+        {
+            farm_dispatched = true;
+            farm_device = farm_res.device;
+            rendered_here = farm_res.rendered_here;
+            super::gpu::release_slot();
+            if matches!(format.as_str(), "OPEN_EXR" | "OPEN_EXR_MULTILAYER") {
+                let canvas = [width, height]
+                    .map(|x| (i64::from(x) * i64::from(percentage) / 100).max(1) as u32);
+                exr_receipt = Some(window::receipt(&temp.0, canvas, border, crop).map_err(|e| {
+                    io_err(format!("EXR receipt: {e}"), "Check the render border.")
+                })?);
+                let decoded = ba_imaging::read_exr_rgba_from_file(&temp.0, None)
+                    .map_err(|e| io_err(format!("Could not read the farm EXR: {e}"), ""))?;
+                let rgba = decoded.to_srgb8_rgba();
+                let (w, h) = (rgba.width(), rgba.height());
+                let len = std::fs::metadata(&temp.0)
+                    .map_err(|e| io_err(format!("Could not stat {}: {e}", out.display()), ""))?
+                    .len();
+                (
+                    RgbaImage {
+                        width: w,
+                        height: h,
+                        data: rgba.into_raw(),
+                    },
+                    farm_res.render_ms,
+                    len,
+                    None,
+                )
+            } else {
+                let png = std::fs::read(&temp.0).map_err(|e| {
+                    io_err(
+                        format!("Could not read the farm render {}: {e}", out.display()),
+                        "",
+                    )
+                })?;
+                let (w, h, data) = ba_imaging::decode_rgba8(&png)
+                    .map_err(|e| io_err(format!("Could not decode the farm PNG: {e}"), ""))?;
+                let len = png.len() as u64;
+                (
+                    RgbaImage {
+                        width: w,
+                        height: h,
+                        data,
+                    },
+                    farm_res.render_ms,
+                    len,
+                    Some(png),
+                )
+            }
+        }
+        #[cfg(not(feature = "farm"))]
+        {
+            let _ = farm_res;
+            unreachable!()
+        }
+    } else if format == "PNG" && color_depth != "16" {
         let mut draw = |eng: &mut NativeEngine| {
             ensure_render_device(eng, engine)?;
             let mut captured = None;
@@ -4786,8 +4949,18 @@ fn handle_frame_inner(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
     let engine_name = engine
         .map(str::to_string)
         .unwrap_or_else(|| rna_str(ctx.engine, "scene.render.engine").unwrap_or_default());
-    let (device_used, cpu_warning) =
-        render_device_report(ctx.engine, &engine_name, params["device"].as_str());
+    let (device_used, cpu_warning) = {
+        let (local_dev, local_warn) =
+            render_device_report(ctx.engine, &engine_name, params["device"].as_str());
+        #[cfg(feature = "farm")]
+        if let Some(remote_dev) = farm_device {
+            (remote_dev, None)
+        } else {
+            (local_dev, local_warn)
+        }
+        #[cfg(not(feature = "farm"))]
+        (local_dev, local_warn)
+    };
     let cam_sidecar = if pre_cam_sidecar.is_some() {
         pre_cam_sidecar
     } else if want_cam_sidecar {
@@ -4819,10 +4992,17 @@ fn handle_frame_inner(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
     if let Some(device) = device {
         device.restore(ctx.engine);
     }
-    let first_render_in_session = note_engine_render(&engine_name);
-    note_gpu_backend(ctx.engine);
+    let first_render_in_session = if rendered_here {
+        let first = note_engine_render(&engine_name);
+        note_gpu_backend(ctx.engine);
+        first
+    } else {
+        false
+    };
     let mut warnings: Vec<String> = Vec::new();
     extend_engine_warnings(ctx.engine, &mut warnings);
+    #[cfg(feature = "farm")]
+    warnings.extend(farm_report.warnings);
     if let Some(reason) = &cpu_warning
         && !warnings.iter().any(|seen| seen == reason)
     {
@@ -4895,6 +5075,10 @@ fn handle_frame_inner(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
         )
     })?;
     dirs.commit();
+    #[cfg(feature = "farm")]
+    if farm_dispatched {
+        let _ = crate::render_plan::published()?;
+    }
     if let Some(sidecar) = &cam_sidecar {
         ba_core::cam_sidecar::write_cam_sidecar(&out, sidecar);
     }
