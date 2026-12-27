@@ -512,8 +512,11 @@ More: ba guide snow | scene | bake | qa | all
 const RIG: &str = r##"rig — Blood skeletal rigging, humanoid staging, armature pose & IK
 
 STAGE REAL CHARACTERS (never build humans or tailored garments from primitives):
-  1. Author a staged .blend or .glb with visible meshes, active UVs, materials, skin weights and
-     the bound armature; keep props separate.
+  Check installed extensions first: run `ba guide --list` and `ba guide <extension-id>` for any
+  installed character or actor extension's own live workflow.
+  For a pre-authored rigged .blend or .glb asset:
+  1. Ensure visible meshes, active UVs, materials, skin weights and the bound armature; keep props
+     separate.
   2. Load it:
      let actor = s.humanoid("rigged/hero.glb")?.at(0.0, 0.2, 0.0)?.rot(0.0, 0.0, 0.0)?
      let boot = actor.asset.part("Boot.L")?
@@ -840,8 +843,63 @@ fn edit_section() -> String {
         .unwrap_or_else(|| EDIT.to_owned())
 }
 
+pub const SECTION_NAMES: &[&str] = &[
+    "run",
+    "edit",
+    "shape",
+    "materials",
+    "shaders",
+    "bake",
+    "assets",
+    "snow",
+    "fluid",
+    "rig",
+    "scene",
+    "qa",
+    "farm",
+    "all",
+];
+
 pub fn manifest() -> &'static str {
     MANIFEST
+}
+
+pub fn discover_extension_guides() -> Vec<ba_ext::native_v2::ExtensionGuide> {
+    let cwd = std::env::current_dir().ok();
+    ba_ext::native_v2::discover_guides(&[], cwd.as_deref())
+}
+
+pub fn format_extension_guides(guides: &[ba_ext::native_v2::ExtensionGuide]) -> String {
+    if guides.is_empty() {
+        return String::new();
+    }
+    let width = guides.iter().map(|g| g.id.len()).max().unwrap_or(0);
+    let mut out = String::from("Installed extension guides:\n");
+    for g in guides {
+        if g.summary.is_empty() {
+            out.push_str(&format!("  {:<width$}  (ba guide {})\n", g.id, g.id));
+        } else {
+            out.push_str(&format!(
+                "  {:<width$}  {} (ba guide {})\n",
+                g.id, g.summary, g.id
+            ));
+        }
+    }
+    out
+}
+
+pub fn extension_guides_section() -> String {
+    format_extension_guides(&discover_extension_guides())
+}
+
+pub fn manifest_with_extensions() -> String {
+    let base = manifest();
+    let ext_section = extension_guides_section();
+    if ext_section.is_empty() {
+        base.to_owned()
+    } else {
+        format!("{base}\n{ext_section}")
+    }
 }
 
 pub fn lookup(name: &str) -> Option<String> {
@@ -873,22 +931,7 @@ pub fn lookup(name: &str) -> Option<String> {
 mod tests {
     use super::*;
 
-    const TOPICS: &[&str] = &[
-        "run",
-        "edit",
-        "shape",
-        "materials",
-        "shaders",
-        "bake",
-        "assets",
-        "snow",
-        "fluid",
-        "rig",
-        "scene",
-        "qa",
-        "farm",
-        "all",
-    ];
+    const TOPICS: &[&str] = SECTION_NAMES;
 
     #[test]
     fn manifest_leads_with_blood_and_blood_guide_covers_sdk() {

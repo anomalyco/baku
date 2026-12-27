@@ -588,6 +588,198 @@ pub fn discover_manifests(
     (found, errors)
 }
 
+/// A guide file (`GUIDE.md` or `guide.md`) provided by an installed extension.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtensionGuide {
+    /// Canonical extension ID from `extension.toml` (`[extension].id`), or the
+    /// directory name when no `extension.toml` provides one.
+    pub id: String,
+    /// Directory name holding the extension (usable as an unambiguous alias).
+    pub dir_name: String,
+    /// First non-empty line of the guide (with leading Markdown `#` stripped),
+    /// falling back to `[extension].summary` when the guide has no text.
+    pub summary: String,
+    /// Canonical path to the guide file on disk.
+    pub path: PathBuf,
+}
+
+#[derive(Debug, Deserialize)]
+struct GuideManifestToml {
+    extension: GuideHeaderToml,
+}
+
+#[derive(Debug, Deserialize)]
+struct GuideHeaderToml {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    summary: Option<String>,
+}
+
+fn find_confined_guide_file(ext_dir: &Path) -> Option<PathBuf> {
+    let canonical_root = fs::canonicalize(ext_dir).ok()?;
+    for candidate in ["GUIDE.md", "guide.md"] {
+        let path = ext_dir.join(candidate);
+        if !path.is_file() {
+            continue;
+        }
+        let Ok(canonical) = fs::canonicalize(&path) else {
+            continue;
+        };
+        if canonical.starts_with(&canonical_root) && canonical.is_file() {
+            return Some(canonical);
+        }
+    }
+    None
+}
+
+fn read_guide_manifest_header(ext_dir: &Path) -> (Option<String>, String) {
+    let manifest_path = ext_dir.join("extension.toml");
+    let Ok(text) = fs::read_to_string(&manifest_path) else {
+        return (None, String::new());
+    };
+    let Ok(raw) = toml::from_str::<GuideManifestToml>(&text) else {
+        return (None, String::new());
+    };
+    let id = raw.extension.id.trim();
+    let id = (!id.is_empty()).then(|| id.to_owned());
+    let summary = raw
+        .extension
+        .summary
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_default();
+    (id, summary)
+}
+
+fn extract_guide_summary(text: &str, fallback: &str) -> String {
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let stripped = trimmed.trim_start_matches('#').trim();
+        if !stripped.is_empty() {
+            return stripped.to_owned();
+        }
+    }
+    fallback.trim().to_owned()
+}
+
+fn inspect_extension_guide_dir(ext_dir: &Path) -> Option<ExtensionGuide> {
+    let guide_path = find_confined_guide_file(ext_dir)?;
+    let text = fs::read_to_string(&guide_path).ok()?;
+    let dir_name = ext_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_owned)
+        .or_else(|| {
+            fs::canonicalize(ext_dir)
+                .ok()
+                .and_then(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_owned))
+        })
+        .unwrap_or_default();
+    let (manifest_id, manifest_summary) = read_guide_manifest_header(ext_dir);
+    let id = manifest_id.unwrap_or_else(|| dir_name.clone());
+    if id.is_empty() {
+        return None;
+    }
+    let summary = extract_guide_summary(&text, &manifest_summary);
+    Some(ExtensionGuide {
+        id,
+        dir_name,
+        summary,
+        path: guide_path,
+    })
+}
+
+/// Discover installed extension guides (`GUIDE.md` or `guide.md`) across the
+/// explicit `dirs` list in precedence order, deduplicated by canonical ID
+/// (ASCII case-insensitive) and sorted by ID.
+pub fn discover_guides_in_dirs(dirs: &[PathBuf]) -> Vec<ExtensionGuide> {
+    let mut by_id: BTreeMap<String, ExtensionGuide> = BTreeMap::new();
+    let mut record = |ext_dir: &Path| {
+        if let Some(guide) = inspect_extension_guide_dir(ext_dir) {
+            by_id.entry(guide.id.to_ascii_lowercase()).or_insert(guide);
+        }
+    };
+
+    for dir in dirs {
+        if !dir.is_dir() {
+            continue;
+        }
+        if dir.join("extension.toml").is_file() || find_confined_guide_file(dir).is_some() {
+            record(dir);
+            continue;
+        }
+        let Ok(rd) = fs::read_dir(dir) else {
+            continue;
+        };
+        let mut children: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|x| x.path())).collect();
+        children.sort();
+        for child in children {
+            if child.is_dir() {
+                record(&child);
+            }
+        }
+    }
+
+    by_id.into_values().collect()
+}
+
+/// Discover installed extension guides across [`default_search_dirs`].
+pub fn discover_guides(
+    extra_dirs: &[PathBuf],
+    project_dir: Option<&Path>,
+) -> Vec<ExtensionGuide> {
+    let dirs = default_search_dirs(extra_dirs, project_dir);
+    discover_guides_in_dirs(&dirs)
+}
+
+fn fold_guide_alias(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            '.' | '_' => '-',
+            other => other.to_ascii_lowercase(),
+        })
+        .collect()
+}
+
+/// Resolve an extension guide by canonical ID, directory name, separator-folded
+/// alias (`.`/`_`/`-`), or trailing dot-segment short name when unambiguous.
+pub fn find_guide<'a>(guides: &'a [ExtensionGuide], query: &str) -> Option<&'a ExtensionGuide> {
+    let q = query.trim();
+    if q.is_empty() {
+        return None;
+    }
+    if let Some(exact) = guides.iter().find(|g| g.id.eq_ignore_ascii_case(q)) {
+        return Some(exact);
+    }
+    let unique = |pred: &dyn Fn(&ExtensionGuide) -> bool| -> Option<&'a ExtensionGuide> {
+        let mut iter = guides.iter().filter(|g| pred(g));
+        let first = iter.next()?;
+        if iter.next().is_some() {
+            None
+        } else {
+            Some(first)
+        }
+    };
+    if let Some(by_dir) = unique(&|g| !g.dir_name.is_empty() && g.dir_name.eq_ignore_ascii_case(q))
+    {
+        return Some(by_dir);
+    }
+    let folded = fold_guide_alias(q);
+    if let Some(by_folded) = unique(&|g| {
+        fold_guide_alias(&g.id) == folded
+            || (!g.dir_name.is_empty() && fold_guide_alias(&g.dir_name) == folded)
+    }) {
+        return Some(by_folded);
+    }
+    unique(&|g| {
+        g.id.rsplit_once('.')
+            .is_some_and(|(_, tail)| !tail.is_empty() && fold_guide_alias(tail) == folded)
+    })
+}
+
 // =============================================================================
 // 2. C11 ABI Definitions (exact match with `crates/ba-ext/include/ba_ext_v2.h`)
 // =============================================================================
