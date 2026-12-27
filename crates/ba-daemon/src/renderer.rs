@@ -94,7 +94,8 @@ struct ExecuteContext {
 #[cfg(feature = "farm")]
 fn cloud_task(task: &Task) -> bool {
     task.config.farm
-        && matches!(task.op, Operation::Sequence)
+        && (matches!(task.op, Operation::Sequence)
+            || (matches!(task.op, Operation::Frame) && task.params["farm"] == true))
         && task.farm_job.is_none()
         && task.params["worker"].is_null()
 }

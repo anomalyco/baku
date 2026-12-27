@@ -138,12 +138,6 @@ impl Role {
         }
     }
 
-    fn other(self) -> Self {
-        match self {
-            Self::Home => Self::Worker,
-            Self::Worker => Self::Home,
-        }
-    }
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -250,8 +244,8 @@ impl CommandSpec {
 /// `role` is exactly `"home"` or `"worker"`; `exe` is the absolute path to the installed
 /// `ba-daemon`. The file is written owner-only and atomically, then login startup is enabled or
 /// registered for the next login; the broker is not started now. Reinstalling the same role
-/// replaces its definition and refreshes login startup; a different role in the same account is
-/// refused because one Baku installation has one persisted farm role.
+/// replaces its definition and refreshes login startup; both roles may coexist in the same
+/// account so one installation can serve as both home and worker simultaneously.
 pub fn install(exe: &Path, role: &str) -> io::Result<()> {
     let role = Role::parse(role)?;
     check_service_environment(|name| std::env::var_os(name))?;
@@ -769,27 +763,6 @@ fn is_network_path(path: &Path) -> bool {
 }
 
 fn install_at(layout: &Layout, exe: &Path, role: Role) -> io::Result<()> {
-    let other_path = layout.definition(role.other());
-    match fs::symlink_metadata(&other_path) {
-        Ok(_) => {
-            return Err(user_error(format!(
-                "cannot install the Baku farm {} service: this account already has the {} service \
-                 at {}. A Baku installation has one persisted farm role; uninstall that service \
-                 first.",
-                role.as_str(),
-                role.other().as_str(),
-                other_path.display()
-            )));
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(context(
-                "inspect the service definition",
-                &other_path,
-                error,
-            ));
-        }
-    }
     let exe = trusted_exe(exe)?;
     let exe = super::upgrade::service_path(&exe).unwrap_or(exe);
     let service = render_service(layout, &exe, role)?;
@@ -1380,10 +1353,15 @@ mod tests {
                 assert_eq!(mode, 0o600, "{kind:?}");
             }
             install_at(&layout, &exe, Role::Home).unwrap();
-            let error = install_at(&layout, &exe, Role::Worker).expect_err("second role");
-            assert!(error.to_string().contains("worker"), "{error}");
+            install_at(&layout, &exe, Role::Worker).unwrap();
+            let worker_path = layout.definition(Role::Worker);
+            assert!(worker_path.is_file(), "{kind:?}");
+            assert_ne!(path, worker_path, "{kind:?}");
             uninstall_at(&path).unwrap();
             assert!(!path.exists(), "{kind:?}");
+            assert!(worker_path.is_file(), "{kind:?}");
+            uninstall_at(&worker_path).unwrap();
+            assert!(!worker_path.exists(), "{kind:?}");
             uninstall_at(&path).unwrap();
         }
     }

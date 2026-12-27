@@ -76,7 +76,7 @@ pub fn coerce_params_with_stdin(
         };
         let key = if spec.name == "scene.lint" || spec.category == "spatial" {
             key.replace('-', "_")
-        } else if spec.name == "render.sequence"
+        } else if matches!(spec.name.as_str(), "render.frame" | "render.sequence")
             && matches!(
                 key.as_str(),
                 "farm-calibration" | "ext-source" | "ext-sources" | "require-extensions" | "bake-actors"
@@ -199,7 +199,7 @@ pub fn coerce_params_with_stdin(
         let value = match raw_opt {
             None => Value::Bool(true),
             Some(raw) => {
-                if spec.name == "render.sequence"
+                if matches!(spec.name.as_str(), "render.frame" | "render.sequence")
                     && key == "ext_sources"
                     && !raw.trim_start().starts_with('[')
                 {
@@ -1383,6 +1383,37 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn render_frame_accepts_worker_and_farm_flags() {
+        let spec = ba_spec::SpecRegistry::find_command("render.frame").unwrap();
+        assert!(spec.description.contains("--worker"));
+        let p = coerce_params(
+            &spec,
+            &tokens(&[
+                "--path",
+                "/tmp/still.png",
+                "--worker",
+                "linux",
+                "--farm-calibration",
+                "off",
+                "--ext-source",
+                "baku.a=/tmp/a",
+                "--ext-source",
+                "baku.b=/tmp/b",
+                "--bake-actors",
+            ]),
+        )
+        .unwrap();
+        assert_eq!(p["worker"], "linux");
+        assert_eq!(p["farm_calibration"], "off");
+        assert_eq!(p["ext_sources"], json!(["baku.a=/tmp/a", "baku.b=/tmp/b"]));
+        assert_eq!(p["bake_actors"], true);
+
+        let auto = coerce_params(&spec, &tokens(&["--path", "/tmp/still.png", "--farm"])).unwrap();
+        assert_eq!(auto["farm"], true);
+        assert!(auto.get("worker").is_none());
     }
 
     #[test]

@@ -80,7 +80,9 @@ impl CloudPermit {
         let Work::Command(admitted) = work else {
             return None;
         };
-        if req.cmd != "render.sequence"
+        let allowed_cmd = req.cmd == "render.sequence"
+            || (req.cmd == "render.frame" && admitted.params()["farm"] == true);
+        if !allowed_cmd
             || admitted.cmd() != req.cmd
             || !admitted.params()["worker"].is_null()
         {

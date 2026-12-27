@@ -25,6 +25,44 @@ mod windows_gpu;
 #[doc(hidden)]
 pub use watch::Service as WatchService;
 
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub struct ResolvedRoleEndpoints {
+    pub trust: PathBuf,
+    pub admin: PathBuf,
+    pub lock: PathBuf,
+    pub primary: bool,
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn resolve_role_endpoints(
+    root: &Path,
+    private: &Path,
+    base: &Path,
+    role: Role,
+) -> Result<ResolvedRoleEndpoints> {
+    let ep = RoleEndpoints::resolve(root, private, base, role)?;
+    Ok(ResolvedRoleEndpoints {
+        trust: ep.trust,
+        admin: ep.admin,
+        lock: ep.lock,
+        primary: ep.primary,
+    })
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn is_other_role_active(root: &Path, base: &Path, self_role: Role) -> bool {
+    other_role_active(root, base, self_role)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn redact_ticket_error(error: &anyhow::Error, ticket: &str) -> String {
+    sanitize_ticket_error(error, ticket)
+}
+
 use admin::{Admin, Reply};
 use anyhow::{Context, Result, bail, ensure};
 use ba_farm::{
@@ -325,6 +363,117 @@ fn trust_dir() -> Result<PathBuf> {
     Ok(dir)
 }
 
+/// Read the persisted role of an existing trust store in `dir`, if present.
+/// Returns `Ok(None)` when absent or unparseable so `Trust::open` remains the
+/// single fail-closed validator for corrupt stores.
+fn peek_role(dir: &Path) -> Result<Option<Role>> {
+    #[derive(Deserialize)]
+    struct Header {
+        role: Role,
+    }
+    let path = dir.join("workers.json");
+    match fs::File::open(&path) {
+        Ok(file) => Ok(serde_json::from_reader::<_, Header>(file.take(256 << 10))
+            .ok()
+            .map(|h| h.role)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("open {}", path.display())),
+    }
+}
+
+/// Resolve the private trust directory for `role` inside `base`.
+///
+/// The first role initialized on an installation stays directly in `base` for
+/// zero-migration compatibility with existing single-role installs. When `base`
+/// already holds the opposite role, the second role gets `base/<role>` with its
+/// own Ed25519 identity, lock and allowlist so one installation can run both
+/// Home and Worker simultaneously while sharing runtime GPU-slot admission.
+fn role_trust_dir(base: &Path, role: Role) -> Result<PathBuf> {
+    let sub = base.join(role.as_str());
+    ensure!(
+        !sub.is_symlink(),
+        "farm trust directory {} cannot be a symlink",
+        sub.display()
+    );
+    if sub.join("workers.json").try_exists()? {
+        return Ok(sub);
+    }
+    if let Some(primary) = peek_role(base)?
+        && primary != role
+    {
+        return Ok(sub);
+    }
+    Ok(base.to_path_buf())
+}
+
+/// Per-role trust store, lock file and admin socket for one installation.
+struct RoleEndpoints {
+    trust: PathBuf,
+    admin: PathBuf,
+    lock: PathBuf,
+    primary: bool,
+}
+
+impl RoleEndpoints {
+    fn resolve(root: &Path, private: &Path, base: &Path, role: Role) -> Result<Self> {
+        let trust = role_trust_dir(base, role)?;
+        let primary = trust == base;
+        let (admin, lock) = if primary {
+            (farm::admin_path(root), private.join("broker.lock"))
+        } else {
+            (
+                farm::role_admin_path(root, role.as_str()),
+                private.join(format!("{}-broker.lock", role.as_str())),
+            )
+        };
+        Ok(Self {
+            trust,
+            admin,
+            lock,
+            primary,
+        })
+    }
+}
+
+fn role_broker_live(root: &Path, base: &Path, role: Role) -> bool {
+    let private = root.join("farm");
+    let Ok(endpoints) = RoleEndpoints::resolve(root, &private, base, role) else {
+        return false;
+    };
+    if !matches!(peek_role(&endpoints.trust), Ok(Some(r)) if r == role) {
+        return false;
+    }
+    match fs::OpenOptions::new().write(true).open(&endpoints.lock) {
+        Ok(file) => matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock)),
+        Err(_) => false,
+    }
+}
+
+fn other_role_active(root: &Path, base: &Path, self_role: Role) -> bool {
+    let other = self_role.counterpart();
+    if role_broker_live(root, base, other) {
+        return true;
+    }
+    let Ok(dir) = role_trust_dir(base, other) else {
+        return false;
+    };
+    if !matches!(peek_role(&dir), Ok(Some(r)) if r == other) {
+        return false;
+    }
+    // Keep farm enabled if the other role's store is momentarily locked.
+    Trust::open(&dir, other).map_or(true, |t| t.active())
+}
+
+fn sanitize_ticket_error(error: &anyhow::Error, ticket: &str) -> String {
+    let message = format!("{error:#}");
+    let needle = ticket.trim();
+    if needle.is_empty() {
+        message
+    } else {
+        message.replace(needle, "<redacted>")
+    }
+}
+
 fn state_dir() -> Result<PathBuf> {
     let parent = platform::state_dir();
     ensure!(
@@ -508,6 +657,9 @@ async fn listen(
 struct Broker {
     upgrade: Arc<Upgrade>,
     root: PathBuf,
+    base: PathBuf,
+    admin_path: PathBuf,
+    primary: bool,
     state: PathBuf,
     policy: Policy,
     config: BaConfig,
@@ -565,11 +717,10 @@ async fn bind_worker(
 
 // Once the last grant is revoked, stop advertising the retiring broker
 // before acknowledging revocation. The runtime lock fences its successor.
-fn withdraw_admin(root: &Path, requests: &mut mpsc::Receiver<admin::Request>) {
+fn withdraw_admin(path: &Path, requests: &mut mpsc::Receiver<admin::Request>) {
     requests.close();
-    let path = farm::admin_path(root);
-    let _ = fs::remove_file(ipc::cap_path(&path));
-    let _ = transport::remove_endpoint(&path);
+    let _ = fs::remove_file(ipc::cap_path(path));
+    let _ = transport::remove_endpoint(path);
 }
 
 impl Broker {
@@ -599,10 +750,14 @@ impl Broker {
             .watch_service(self.root.clone(), ba_farm::watch::Peers::home(home.clone()))?;
         let network = self.policy.network();
         let server = listen(&home, network, &self.state.join("home.port"), reads.clone()).await?;
-        reads.proxy(server.endpoint(), self.policy.peer_names)?;
+        if self.primary {
+            reads.proxy(server.endpoint(), self.policy.peer_names)?;
+        }
         let sessions = ipc::Listener::bind(farm::session_path(&self.root), cap)?;
         sessions.sessions(self.root.clone(), home.clone());
-        self.upgrade.running.publish(&self.root, false)?;
+        if self.primary {
+            self.upgrade.running.publish(&self.root, false)?;
+        }
         respond_ready(self.activate)?;
         let mut draining = false;
         let mut clock = interval(Duration::from_secs(1));
@@ -632,7 +787,9 @@ impl Broker {
                 break;
             }
             if self.upgrade.pending() && !draining {
-                self.upgrade.running.publish(&self.root, true)?;
+                if self.primary {
+                    self.upgrade.running.publish(&self.root, true)?;
+                }
                 draining = true;
             }
             let mut stopping = false;
@@ -659,13 +816,17 @@ impl Broker {
                             Ok(reply)
                         })
                     }
+                    Admin::Invite { loopback, .. } => Ok(Reply::Rejected(format!(
+                        "home broker loopback policy mismatch (broker loopback={}, requested={loopback})",
+                        network.loopback
+                    ))),
                     Admin::Inspect { id } => Ok(Reply::State(home.invite_state(id).into())),
                     Admin::ReportHealth { id, status } => {
                         if let Some(parsed) = ba_farm::health::HealthStatus::parse(status) {
                             let _ = home.report_cloud_health(id, parsed);
                             Ok(Reply::Ok)
                         } else {
-                            Ok(Reply::Rejected)
+                            Ok(Reply::Rejected(format!("invalid health status '{status}'")))
                         }
                     }
                     Admin::Permit {
@@ -676,30 +837,45 @@ impl Broker {
                     Admin::Host { session, worker } => server
                         .address()
                         .and_then(|addr| host(&home, &self.root, addr, session, worker)),
-                    Admin::Unhost { session, worker }
-                        if worker
-                            .parse()
-                            .is_ok_and(|id| home.unhost(id, session).unwrap_or(false)) =>
-                    {
-                        stopping = !home.active();
-                        if stopping {
-                            admin::enabled(false)?;
+                    Admin::Unhost { session, worker } => {
+                        match worker.parse::<EndpointId>().context("invalid worker ID") {
+                            Err(e) => Err(e),
+                            Ok(id) => match home.unhost(id, session) {
+                                Err(e) => Err(e),
+                                Ok(true) => {
+                                    stopping = !home.active();
+                                    if stopping {
+                                        admin::disable_if_idle(&self.root, &self.base, Role::Home)?;
+                                    }
+                                    Ok(Reply::Ok)
+                                }
+                                Ok(false) => Ok(Reply::Rejected(format!(
+                                    "worker {worker} is not hosted for session '{session}'"
+                                ))),
+                            },
                         }
-                        Ok(Reply::Ok)
                     }
-                    Admin::Revoke { id } if home.revoke(id).unwrap_or(false) => {
-                        stopping = !home.active();
-                        if stopping {
-                            admin::enabled(false)?;
+                    Admin::Revoke { id } => match home.revoke(id) {
+                        Err(e) => Err(e),
+                        Ok(true) => {
+                            stopping = !home.active();
+                            if stopping {
+                                admin::disable_if_idle(&self.root, &self.base, Role::Home)?;
+                            }
+                            Ok(Reply::Ok)
                         }
-                        Ok(Reply::Ok)
-                    }
-                    _ => Ok(Reply::Rejected),
+                        Ok(false) => Ok(Reply::Rejected(format!(
+                            "unknown worker or invitation '{id}'"
+                        ))),
+                    },
+                    _ => Ok(Reply::Rejected(
+                        "request requires a farm worker broker, not a home broker".into(),
+                    )),
                 };
                 if stopping {
-                    withdraw_admin(&self.root, &mut self.requests);
+                    withdraw_admin(&self.admin_path, &mut self.requests);
                 }
-                request.respond(result.unwrap_or(Reply::Rejected));
+                request.respond(result.unwrap_or_else(|e| Reply::Rejected(format!("{e:#}"))));
             }
             farm::publish(&self.root, &home.snapshot())?;
             published = Instant::now();
@@ -707,12 +883,12 @@ impl Broker {
                 break;
             }
         }
-        withdraw_admin(&self.root, &mut self.requests);
+        withdraw_admin(&self.admin_path, &mut self.requests);
         reads.shutdown().await?;
         server.shutdown().await?;
         let _ = tokio::time::timeout(Duration::from_secs(620), home.drain()).await;
         if !home.active() {
-            admin::enabled(false)?;
+            admin::disable_if_idle(&self.root, &self.base, Role::Home)?;
         }
         Ok(home.active() && self.upgrade.pending())
     }
@@ -748,8 +924,10 @@ impl Broker {
             .watch_service(self.root.clone(), worker.session_peers())?;
         let endpoint = worker.endpoint();
         let router = reads.clone().register(worker.seed_router()).spawn();
-        reads.proxy(endpoint, self.policy.peer_names.clone())?;
-        self.upgrade.running.publish(&self.root, false)?;
+        if self.primary {
+            reads.proxy(endpoint, self.policy.peer_names.clone())?;
+            self.upgrade.running.publish(&self.root, false)?;
+        }
         respond_ready(self.activate)?;
         let mut draining = false;
         let mut attempts = JoinSet::new();
@@ -783,7 +961,7 @@ impl Broker {
                         continue;
                     }
                     if worker.home().is_none() {
-                        admin::enabled(false)?;
+                        admin::disable_if_idle(&self.root, &self.base, Role::Worker)?;
                         revoked = true;
                         break;
                     }
@@ -823,10 +1001,25 @@ impl Broker {
                         next = Instant::now();
                         Reply::Ok
                     }
+                    Admin::Resume => Reply::Rejected(
+                        "worker is not paired with a home; run 'ba worker join' with an invitation ticket"
+                            .into(),
+                    ),
                     Admin::Join { ticket }
-                        if ticket.trim().starts_with(ba_farm::invite::KIND)
-                            && (attempts.is_empty() || !worker.is_paired()) =>
+                        if !ticket.trim().starts_with(ba_farm::invite::KIND) =>
                     {
+                        Reply::Rejected(format!(
+                            "invalid invitation ticket: expected a '{}' ticket",
+                            ba_farm::invite::KIND
+                        ))
+                    }
+                    Admin::Join { .. } if !attempts.is_empty() && worker.is_paired() => {
+                        Reply::Rejected(
+                            "worker is already paired and connected to a home; revoke it before joining another"
+                                .into(),
+                        )
+                    }
+                    Admin::Join { ticket } => {
                         // A pending resume can only be dialing, never rendering.
                         if !attempts.is_empty() {
                             attempts.shutdown().await;
@@ -841,16 +1034,25 @@ impl Broker {
                                     .spawn(async move { peer.serve(session).await.map(|()| None) });
                                 Reply::Ok
                             }
-                            Err(_) => Reply::Rejected,
+                            Err(e) => Reply::Rejected(sanitize_ticket_error(&e, ticket)),
                         }
                     }
-                    Admin::Revoke { id } if worker.revoke(id).unwrap_or(false) => {
-                        revoked = true;
-                        admin::enabled(false)?;
-                        Reply::Ok
-                    }
-                    _ => Reply::Rejected,
+                    Admin::Revoke { id } => match worker.revoke(id) {
+                        Ok(true) => {
+                            revoked = true;
+                            admin::disable_if_idle(&self.root, &self.base, Role::Worker)?;
+                            Reply::Ok
+                        }
+                        Ok(false) => Reply::Rejected(format!("unknown home '{id}'")),
+                        Err(e) => Reply::Rejected(format!("{e:#}")),
+                    },
+                    _ => Reply::Rejected(
+                        "request requires a farm home broker, not a worker broker".into(),
+                    ),
                 };
+                if revoked {
+                    withdraw_admin(&self.admin_path, &mut self.requests);
+                }
                 request.respond(reply);
                 if revoked {
                     break;
@@ -863,25 +1065,29 @@ impl Broker {
                 break;
             }
             if self.upgrade.pending() && !draining {
-                self.upgrade.running.publish(&self.root, true)?;
+                if self.primary {
+                    self.upgrade.running.publish(&self.root, true)?;
+                }
                 draining = true;
             }
-            let snapshot = worker.snapshot();
-            #[cfg(target_os = "macos")]
-            let snapshot = {
-                let mut snapshot = snapshot;
-                snapshot["workers"][0]["timings"] = intervals
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .map(|r| {
-                        serde_json::json!({"frame":r.unit.frame,"ordinal":r.unit.ordinal,
-                        "started_us":r.started_us,"ended_us":r.ended_us})
-                    })
-                    .collect();
-                snapshot
-            };
-            farm::publish(&self.root, &snapshot)?;
+            if !role_broker_live(&self.root, &self.base, Role::Home) {
+                let snapshot = worker.snapshot();
+                #[cfg(target_os = "macos")]
+                let snapshot = {
+                    let mut snapshot = snapshot;
+                    snapshot["workers"][0]["timings"] = intervals
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .map(|r| {
+                            serde_json::json!({"frame":r.unit.frame,"ordinal":r.unit.ordinal,
+                            "started_us":r.started_us,"ended_us":r.ended_us})
+                        })
+                        .collect();
+                    snapshot
+                };
+                farm::publish(&self.root, &snapshot)?;
+            }
         }
         if revoked {
             // Let the control reader fence and reap any disposable child
@@ -908,13 +1114,13 @@ fn broker_runtime() -> std::io::Result<tokio::runtime::Runtime> {
         .build()
 }
 
-fn broker_lock(private: &Path) -> Result<fs::File> {
+fn broker_lock(path: &Path) -> Result<fs::File> {
     let lock = fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
         .owner_only()
-        .open(private.join("broker.lock"))?;
+        .open(path)?;
     lock.try_lock()
         .context(Permanent("broker already running"))?;
     Ok(lock)
@@ -950,12 +1156,12 @@ fn ephemeral() -> Result<()> {
     ensure!(ticket.starts_with("bkt1_"), "expected a cloud invitation");
     let mut parent = parent_closed(std::io::stdin()).context("missing parent pipe")?;
     let root = platform::runtime_dir();
-    let _lock =
-        broker_lock(&farm::private_dir(&root).context("worker runtime directory unavailable")?)
-            .context("worker runtime locked")?;
-    let mut policy =
-        Policy::load(&trust_dir().context("worker configuration directory unavailable")?)
-            .context("invalid farm policy")?;
+    let private = farm::private_dir(&root).context("worker runtime directory unavailable")?;
+    let base = trust_dir().context("worker configuration directory unavailable")?;
+    let endpoints = RoleEndpoints::resolve(&root, &private, &base, Role::Worker)
+        .context("worker configuration directory unavailable")?;
+    let _lock = broker_lock(&endpoints.lock).context("worker runtime locked")?;
+    let mut policy = Policy::load(&base).context("invalid farm policy")?;
     // The explicit disposable invocation opts in to dialing a relay. Never
     // publish discovery information or expand an isolated loopback domain.
     policy.mdns = false;
@@ -1047,14 +1253,16 @@ fn run(role: Role, activate: bool, options: BrokerOptions, upgrade: Arc<Upgrade>
     }
     let root = platform::runtime_dir();
     let private = farm::prepare_endpoints(&root)?;
-    let _lock = broker_lock(&private)?;
-    let dir = trust_dir().context(Permanent("invalid farm configuration directory"))?;
-    let policy = Policy::load(&dir)
+    let base = trust_dir().context(Permanent("invalid farm configuration directory"))?;
+    let endpoints = RoleEndpoints::resolve(&root, &private, &base, role)
+        .context(Permanent("invalid farm configuration directory"))?;
+    let _lock = broker_lock(&endpoints.lock)?;
+    let policy = Policy::load(&base)
         .context(Permanent("invalid farm-policy.json"))?
         .with_options(options);
-    let trust = Trust::open(&dir, role).context(Permanent("cannot open farm trust"))?;
+    let trust = Trust::open(&endpoints.trust, role).context(Permanent("cannot open farm trust"))?;
     if !activate && !trust.active() {
-        admin::enabled(false)?;
+        admin::disable_if_idle(&root, &base, role)?;
         return Ok(false);
     }
     // One key cannot acquire a second live broker by copying its files to
@@ -1072,10 +1280,13 @@ fn run(role: Role, activate: bool, options: BrokerOptions, upgrade: Arc<Upgrade>
             .context("farm identity already active")?
     };
     let state = state_dir()?;
-    let admin = ipc::Listener::bind(farm::admin_path(&root), admin_cap)?;
+    let admin = ipc::Listener::bind(endpoints.admin.clone(), admin_cap)?;
     let broker = Broker {
         upgrade,
         root: root.clone(),
+        base,
+        admin_path: endpoints.admin.clone(),
+        primary: endpoints.primary,
         state,
         policy,
         config,
@@ -1087,12 +1298,15 @@ fn run(role: Role, activate: bool, options: BrokerOptions, upgrade: Arc<Upgrade>
         Role::Home => rt.block_on(broker.home(trust, session_cap)),
         Role::Worker => rt.block_on(broker.worker(trust)),
     };
-    for path in [
-        farm::admin_path(&root),
-        farm::session_path(&root),
-        farm::watch_path(&root),
-        farm::control_path(&root),
-    ] {
+    let mut owned = vec![endpoints.admin];
+    if role == Role::Home {
+        owned.push(farm::session_path(&root));
+    }
+    if endpoints.primary {
+        owned.push(farm::watch_path(&root));
+        owned.push(farm::control_path(&root));
+    }
+    for path in owned {
         let _ = transport::remove_endpoint(&path);
         let _ = fs::remove_file(ipc::cap_path(&path));
     }
@@ -1608,5 +1822,475 @@ fn cpu_only_home_computes_deterministic_mixed_gpu_abi_without_local_gpu() -> Res
         ba_farm::iroh::EndpointAddr::new(home.id()).with_ip_addr(([127, 0, 0, 1], 9000).into());
     let (id, _) = home.invite("shot", [5; 16], addr, 60)?;
     assert_eq!(home.invite_state(&id), "pending");
+    Ok(())
+}
+
+#[test]
+fn dual_role_endpoints_and_ticket_redaction() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    // Home-first install: Home stays in base, Worker goes to base/worker.
+    let cfg_a = dir.path().join("a/cfg");
+    let rt_a = dir.path().join("a/rt");
+    let priv_a = farm::prepare_endpoints(&rt_a)?;
+    let home_a = RoleEndpoints::resolve(&rt_a, &priv_a, &cfg_a, Role::Home)?;
+    assert!(home_a.primary);
+    assert_eq!(home_a.trust, cfg_a);
+    assert_eq!(home_a.admin, farm::admin_path(&rt_a));
+    let _t_home = Trust::open(&home_a.trust, Role::Home)?;
+    let worker_a = RoleEndpoints::resolve(&rt_a, &priv_a, &cfg_a, Role::Worker)?;
+    assert!(!worker_a.primary);
+    assert_eq!(worker_a.trust, cfg_a.join("worker"));
+    assert_eq!(worker_a.admin, farm::role_admin_path(&rt_a, "worker"));
+    assert_ne!(home_a.lock, worker_a.lock);
+
+    // Worker-first install: Worker stays in base, Home goes to base/home.
+    let cfg_b = dir.path().join("b/cfg");
+    let rt_b = dir.path().join("b/rt");
+    let priv_b = farm::prepare_endpoints(&rt_b)?;
+    let worker_b = RoleEndpoints::resolve(&rt_b, &priv_b, &cfg_b, Role::Worker)?;
+    assert!(worker_b.primary);
+    assert_eq!(worker_b.trust, cfg_b);
+    let _t_worker = Trust::open(&worker_b.trust, Role::Worker)?;
+    let home_b = RoleEndpoints::resolve(&rt_b, &priv_b, &cfg_b, Role::Home)?;
+    assert!(!home_b.primary);
+    assert_eq!(home_b.trust, cfg_b.join("home"));
+    assert_eq!(home_b.admin, farm::role_admin_path(&rt_b, "home"));
+    assert_ne!(home_b.lock, worker_b.lock);
+
+    // Ticket redaction keeps root cause and strips bearer material.
+    let secret = "bakuwrk1_super_secret_token";
+    let err = anyhow::anyhow!("invalid ticket: {secret} expired");
+    let scrubbed = sanitize_ticket_error(&err, secret);
+    assert!(!scrubbed.contains(secret));
+    assert!(scrubbed.contains("expired"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn dual_role_home_pairs_as_worker_for_second_home_and_renders_frame() -> Result<()> {
+    use ba_farm::{
+        CancellationToken, Product, Recipe, Unit,
+        broker::{Cohort, Event},
+        wire::Reason,
+        worker::Renderer,
+    };
+    use ba_protocol::farm::RunSpec;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct StubRenderer {
+        png: Vec<u8>,
+        calls: Arc<AtomicUsize>,
+    }
+    impl Renderer for StubRenderer {
+        fn busy(&self) -> bool {
+            false
+        }
+        async fn render(
+            &self,
+            _: Arc<tempfile::TempPath>,
+            _: Recipe,
+            _: Unit,
+            _: CancellationToken,
+        ) -> std::result::Result<Vec<u8>, Reason> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self.png.clone())
+        }
+    }
+
+    let dir = tempfile::tempdir()?;
+    let net = Network {
+        loopback: true,
+        ..Default::default()
+    };
+    let cohort = Cohort {
+        abi: [9; 32],
+        profile: [10; 32],
+        device: Device::Cpu,
+    };
+
+    // Host A starts as an active Home with its own hosted worker.
+    let cfg_a = dir.path().join("host_a/baku");
+    let rt_a = dir.path().join("host_a/rt");
+    let state_a = dir.path().join("host_a/state");
+    fs::create_dir_all(&state_a)?;
+    let priv_a = farm::prepare_endpoints(&rt_a)?;
+    let home_a_ep = RoleEndpoints::resolve(&rt_a, &priv_a, &cfg_a, Role::Home)?;
+    let _home_a_lock = broker_lock(&home_a_ep.lock)?;
+    let home_a_trust = Trust::open(&home_a_ep.trust, Role::Home)?;
+    let home_a = Home::new(home_a_trust, state_a.join("runs"), vec![cohort])?;
+    let server_a = home_a.listen(net).await?;
+    let own_peer = Trust::open(&dir.path().join("host_a_peer"), Role::Worker)?;
+    let gen_a = [1; 16];
+    let own_ticket = home_a
+        .host(own_peer.id(), gen_a, server_a.address()?)?
+        .context("host A ticket")?;
+    assert!(home_a.active());
+    assert!(role_broker_live(&rt_a, &cfg_a, Role::Home));
+
+    // Host A ALSO opens its Worker role on the exact same config/runtime/state roots.
+    let worker_a_ep = RoleEndpoints::resolve(&rt_a, &priv_a, &cfg_a, Role::Worker)?;
+    assert!(!worker_a_ep.primary);
+    assert_eq!(worker_a_ep.trust, cfg_a.join("worker"));
+    let _worker_a_lock = broker_lock(&worker_a_ep.lock)?;
+    let worker_a_trust = Trust::open(&worker_a_ep.trust, Role::Worker)?;
+    assert_ne!(worker_a_trust.id(), home_a.id());
+    assert!(role_broker_live(&rt_a, &cfg_a, Role::Worker));
+    assert!(other_role_active(&rt_a, &cfg_a, Role::Worker));
+    assert!(other_role_active(&rt_a, &cfg_a, Role::Home));
+
+    let mut png_buf = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::from_pixel(16, 16, image::Rgba([42, 128, 200, 255]))
+        .write_to(&mut png_buf, image::ImageFormat::Png)?;
+    let expected_png = png_buf.into_inner();
+    let calls = Arc::new(AtomicUsize::new(0));
+
+    let worker_a = Arc::new(
+        Worker::bind(
+            worker_a_trust,
+            net,
+            state_a.join("cache"),
+            cohort,
+            StubRenderer {
+                png: expected_png.clone(),
+                calls: calls.clone(),
+            },
+        )
+        .await?
+        .with_hostname("host-a".into()),
+    );
+
+    // Host B is a separate Home; it pairs Host A's worker and dispatches a frame.
+    let cfg_b = dir.path().join("host_b/baku");
+    let home_b = Home::new(
+        Trust::open(&cfg_b, Role::Home)?,
+        dir.path().join("host_b/runs"),
+        vec![cohort],
+    )?;
+    let server_b = home_b.listen(net).await?;
+    let gen_b = [2; 16];
+    let ticket_b = home_b
+        .host(worker_a.id(), gen_b, server_b.address()?)?
+        .context("host B ticket")?;
+    let session = worker_a.connect(Some(&ticket_b.encode())).await?;
+    let peer = worker_a.clone();
+    let serve_task = tokio::spawn(async move { peer.serve(session).await });
+
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while !home_b.ready(gen_b, Device::Cpu) {
+            tokio::task::yield_now().await;
+        }
+        let spec = RunSpec {
+            worker: Some(worker_a.id().to_string()),
+            calibration: Default::default(),
+            session: "show".into(),
+            job: None,
+            frames: vec![7],
+            chunk_size: 1,
+            recipe: Recipe {
+                device: Device::Cpu,
+                product: Product::Sequence,
+                width: 16,
+                height: 16,
+                percentage: 100,
+                samples: 4,
+            },
+            extensions: Default::default(),
+        };
+        let mut run = home_b
+            .start(spec, gen_b, b"BLENDER scene")?
+            .context("pinned run did not start")?;
+        let mut got = Vec::new();
+        loop {
+            match run.next().await? {
+                Event::Render { .. } => bail!("pinned frame must not render on Host B"),
+                Event::Verified { unit, png, .. } => {
+                    assert_eq!(unit.frame, 7);
+                    got.push(png);
+                }
+                Event::Complete => break,
+            }
+        }
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0], expected_png);
+        assert!(calls.load(Ordering::SeqCst) >= 1);
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+
+    // Host A's own Home broker is completely intact and still active.
+    assert!(home_a.active());
+    assert!(role_broker_live(&rt_a, &cfg_a, Role::Home));
+    assert_eq!(server_a.address()?.id, home_a.id());
+    let own_ticket_hex: String = own_ticket.id.iter().map(|b| format!("{b:02x}")).collect();
+    assert!(home_a.revoke(&own_ticket_hex)?);
+
+    serve_task.abort();
+    let _ = serve_task.await;
+    worker_a.shutdown().await?;
+    server_b.shutdown().await?;
+    server_a.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn render_frame_dispatches_to_paired_loopback_worker_and_rejects_unknown() -> Result<()> {
+    use ba_commands::{
+        CommandContext, NativeEngine, SessionState, handlers::render::handle_frame, render_plan,
+    };
+    use ba_farm::{
+        CancellationToken, Recipe, Unit,
+        broker::{Cohort, Event},
+        wire::Reason,
+        worker::Renderer,
+    };
+    use ba_protocol::{
+        CommandError, ErrorCode,
+        farm::{FarmClient, Outcome, RenderLane, Roster, RunSpec},
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct StubRenderer {
+        png: Vec<u8>,
+        calls: Arc<AtomicUsize>,
+    }
+    impl Renderer for StubRenderer {
+        fn busy(&self) -> bool {
+            false
+        }
+        async fn render(
+            &self,
+            _: Arc<tempfile::TempPath>,
+            _: Recipe,
+            _: Unit,
+            _: CancellationToken,
+        ) -> std::result::Result<Vec<u8>, Reason> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self.png.clone())
+        }
+    }
+
+    struct LoopbackClient {
+        rt: tokio::runtime::Handle,
+        home: Home,
+        generation: ba_farm::Id,
+    }
+    impl FarmClient for LoopbackClient {
+        fn roster(&self) -> std::result::Result<Roster, &'static str> {
+            Ok(self.home.roster(self.generation))
+        }
+        fn available(&self, _session: &str) -> bool {
+            self.home.ready(self.generation, Device::Cpu)
+        }
+        fn local_only(&self, _session: &str, _reason: &'static str) {}
+        fn run(
+            &self,
+            spec: &RunSpec,
+            scene: &[u8],
+            lane: &mut dyn RenderLane,
+        ) -> std::result::Result<Outcome, CommandError> {
+            let scene = scene.to_vec();
+            let mut run = match self.home.start(spec.clone(), self.generation, scene) {
+                Ok(Some(run)) => run,
+                Ok(None) => return Ok(Outcome::Local("worker_unavailable")),
+                Err(e) => {
+                    return Err(CommandError::new(
+                        ErrorCode::InvalidState,
+                        format!("{e:#}"),
+                    ));
+                }
+            };
+            self.rt.block_on(async {
+                loop {
+                    match run.next().await {
+                        Ok(Event::Render { .. }) => {
+                            return Err(CommandError::new(
+                                ErrorCode::InvalidState,
+                                "unexpected local render for pinned worker",
+                            ));
+                        }
+                        Ok(Event::Verified {
+                            unit,
+                            png,
+                            elapsed_ms,
+                            ..
+                        }) => {
+                            lane.verified(unit, &png, elapsed_ms)?;
+                        }
+                        Ok(Event::Complete) => return Ok(Outcome::Complete),
+                        Err(e) => {
+                            return Err(CommandError::new(
+                                ErrorCode::InvalidState,
+                                format!("{e:#}"),
+                            ));
+                        }
+                    }
+                }
+            })
+        }
+    }
+
+    struct ResetClient;
+    impl Drop for ResetClient {
+        fn drop(&mut self) {
+            render_plan::install(None);
+        }
+    }
+
+    let dir = tempfile::tempdir()?;
+    let rt = broker_runtime()?;
+    let net = Network {
+        loopback: true,
+        ..Default::default()
+    };
+    let cohort = Cohort {
+        abi: [11; 32],
+        profile: [12; 32],
+        device: Device::Cpu,
+    };
+    let mut png_buf = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::from_pixel(16, 16, image::Rgba([17, 200, 99, 255]))
+        .write_to(&mut png_buf, image::ImageFormat::Png)?;
+    let expected_png = png_buf.into_inner();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let generation = [3; 16];
+
+    let (home, server, worker, serve_task) = rt.block_on(async {
+        let home = Home::new(
+            Trust::open(&dir.path().join("home"), Role::Home)?,
+            dir.path().join("runs"),
+            vec![cohort],
+        )?;
+        let server = home.listen(net).await?;
+        let worker = Arc::new(
+            Worker::bind(
+                Trust::open(&dir.path().join("worker"), Role::Worker)?,
+                net,
+                dir.path().join("cache"),
+                cohort,
+                StubRenderer {
+                    png: expected_png.clone(),
+                    calls: calls.clone(),
+                },
+            )
+            .await?
+            .with_hostname("linux-node".into()),
+        );
+        let ticket = home
+            .host(worker.id(), generation, server.address()?)?
+            .context("ticket")?;
+        let session = worker.connect(Some(&ticket.encode())).await?;
+        let peer = worker.clone();
+        let serve_task = tokio::spawn(async move { peer.serve(session).await });
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while !home.ready(generation, Device::Cpu) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        Ok::<_, anyhow::Error>((home, server, worker, serve_task))
+    })?;
+    let worker_id = worker.id().to_string();
+
+    render_plan::install(Some(Box::new(LoopbackClient {
+        rt: rt.handle().clone(),
+        home: home.clone(),
+        generation,
+    })));
+    let _reset = ResetClient;
+
+    let mut eng = NativeEngine::new()?;
+    eng.rna_set_str("scene.render.engine", "CYCLES")?;
+    eng.rna_set_str("scene.render.image_settings.color_mode", "RGBA")?;
+    let mut state = SessionState::new("show");
+    let mut cfg = BaConfig {
+        farm: true,
+        ..Default::default()
+    };
+    let specs = ba_spec::SpecRegistry::load_all();
+    let mut ctx = CommandContext {
+        engine: &mut eng,
+        state: &mut state,
+        config: &mut cfg,
+        registry: &specs,
+        registered_commands: &[],
+    };
+
+    // 1. Unknown worker is rejected with a clear error listing available workers.
+    let bad_out = dir.path().join("bad.png");
+    let err = handle_frame(
+        &mut ctx,
+        &serde_json::json!({
+            "frame": 1,
+            "path": bad_out,
+            "width": 16,
+            "height": 16,
+            "samples": 4,
+            "engine": "CYCLES",
+            "device": "CPU",
+            "worker": "does-not-exist",
+            "attach": "none",
+            "view": {"location": [0, -5, 2], "target": [0, 0, 0]},
+        }),
+    )
+    .expect_err("unknown worker must fail");
+    assert!(err.message.contains("Available workers:"), "{}", err.message);
+    assert!(err.message.contains(&worker_id), "{}", err.message);
+    assert!(!bad_out.exists());
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    // 2. Pinned --worker linux-node dispatches the single frame and writes verified PNG.
+    let out_png = dir.path().join("still.png");
+    let res = handle_frame(
+        &mut ctx,
+        &serde_json::json!({
+            "frame": 3,
+            "path": out_png,
+            "width": 16,
+            "height": 16,
+            "samples": 4,
+            "engine": "CYCLES",
+            "device": "CPU",
+            "worker": "linux-node",
+            "attach": "none",
+            "view": {"location": [0, -5, 2], "target": [0, 0, 0]},
+        }),
+    )
+    .expect("render.frame --worker linux-node");
+    assert_eq!(res["frame"], 3);
+    assert_eq!(res["width"], 16);
+    assert_eq!(res["height"], 16);
+    assert_eq!(res["device"], "CPU");
+    assert_eq!(fs::read(&out_png)?, expected_png);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // 3. --farm (no --worker) auto-selects the idle paired worker.
+    let auto_png = dir.path().join("auto.png");
+    let auto_res = handle_frame(
+        &mut ctx,
+        &serde_json::json!({
+            "frame": 5,
+            "path": auto_png,
+            "width": 16,
+            "height": 16,
+            "samples": 4,
+            "engine": "CYCLES",
+            "device": "CPU",
+            "farm": true,
+            "attach": "none",
+            "view": {"location": [0, -5, 2], "target": [0, 0, 0]},
+        }),
+    )
+    .expect("render.frame --farm");
+    assert_eq!(auto_res["frame"], 5);
+    assert_eq!(fs::read(&auto_png)?, expected_png);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    rt.block_on(async {
+        serve_task.abort();
+        let _ = serve_task.await;
+        worker.shutdown().await?;
+        server.shutdown().await?;
+        Ok::<_, anyhow::Error>(())
+    })?;
     Ok(())
 }

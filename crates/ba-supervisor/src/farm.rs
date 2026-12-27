@@ -81,6 +81,8 @@ pub fn prepare_endpoints(root: &Path) -> io::Result<PathBuf> {
     let dir = private_dir(root)?;
     for endpoint in [
         admin_path(root),
+        role_admin_path(root, "home"),
+        role_admin_path(root, "worker"),
         session_path(root),
         watch_path(root),
         control_path(root),
@@ -114,6 +116,12 @@ pub fn control_path(root: &Path) -> PathBuf {
 /// when the plain path would exceed the platform's socket path limit.
 pub fn admin_path(root: &Path) -> PathBuf {
     private_socket_path(root, "admin")
+}
+
+/// The admin socket for a secondary farm role on a dual-role installation
+/// (e.g. a worker running alongside an existing home broker).
+pub fn role_admin_path(root: &Path, role: &str) -> PathBuf {
+    private_socket_path(root, &format!("{role}-admin"))
 }
 
 /// The session channel's socket: a short path inside [`private_dir`], distinct from

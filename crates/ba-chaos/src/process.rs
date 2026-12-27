@@ -131,6 +131,10 @@ pub fn capture_diag(cmd: &mut Command, deadline: Instant) -> Result<String> {
     Ok(stdout)
 }
 
+pub fn is_locked(path: &Path) -> Result<bool> {
+    locked(path)
+}
+
 fn locked(path: &Path) -> Result<bool> {
     let file = match File::options().write(true).open(path) {
         Ok(f) => f,
@@ -143,8 +147,8 @@ fn locked(path: &Path) -> Result<bool> {
         Err(fs::TryLockError::Error(e)) => Err(e.into()),
     }
 }
-fn broker(rt: &Path) -> Result<Option<u32>> {
-    let lock = rt.join("farm/broker.lock");
+fn broker_for(rt: &Path, lock_name: &str, role_flag: &str) -> Result<Option<u32>> {
+    let lock = rt.join("farm").join(lock_name);
     // A just-forked child can briefly hold a duplicate descriptor. Only the
     // actual broker command is eligible, and only while the lock stays held.
     for _ in 0..4 {
@@ -165,8 +169,8 @@ fn broker(rt: &Path) -> Result<Option<u32>> {
                 .args(["-ww", "-p", &pid.to_string(), "-o", "command="])
                 .output()?;
             let text = String::from_utf8(desc.stdout)?;
-            if text.contains("ba-daemon") && text.contains("--farm-home") {
-                ensure!(owner.replace(pid).is_none(), "ambiguous Home lock owner");
+            if text.contains("ba-daemon") && text.contains(role_flag) {
+                ensure!(owner.replace(pid).is_none(), "ambiguous {lock_name} owner");
             }
         }
         if owner.is_some() && locked(&lock)? {
@@ -174,24 +178,28 @@ fn broker(rt: &Path) -> Result<Option<u32>> {
         }
         thread::sleep(Duration::from_millis(40));
     }
-    bail!("Home lock owner not identifiable")
+    bail!("{lock_name} owner not identifiable")
 }
 
-pub fn stop_broker(rt: &Path, signal: &str) -> Result<()> {
-    let Some(pid) = broker(rt)? else {
-        ensure!(signal == "TERM", "Home was not running");
+fn broker(rt: &Path) -> Result<Option<u32>> {
+    broker_for(rt, "broker.lock", "--farm-home")
+}
+
+pub fn stop_role_broker(rt: &Path, lock_name: &str, role_flag: &str, signal: &str) -> Result<()> {
+    let Some(pid) = broker_for(rt, lock_name, role_flag)? else {
+        ensure!(signal == "TERM", "{role_flag} was not running");
         return Ok(());
     };
-    let lock = rt.join("farm/broker.lock");
+    let lock = rt.join("farm").join(lock_name);
     for sig in [signal, "KILL"] {
-        let Some(current) = broker(rt)? else {
+        let Some(current) = broker_for(rt, lock_name, role_flag)? else {
             return Ok(());
         };
-        ensure!(current == pid, "Home lock changed owner");
+        ensure!(current == pid, "{lock_name} changed owner");
         let status = Command::new("kill")
             .args([&format!("-{sig}"), &pid.to_string()])
             .status()?;
-        ensure!(status.success() || !locked(&lock)?, "Home signal failed");
+        ensure!(status.success() || !locked(&lock)?, "{role_flag} signal failed");
         let end = Instant::now() + Duration::from_secs(4);
         while Instant::now() < end {
             if !locked(&lock)? {
@@ -203,7 +211,11 @@ pub fn stop_broker(rt: &Path, signal: &str) -> Result<()> {
             break;
         }
     }
-    bail!("Home lock was not released")
+    bail!("{lock_name} was not released")
+}
+
+pub fn stop_broker(rt: &Path, signal: &str) -> Result<()> {
+    stop_role_broker(rt, "broker.lock", "--farm-home", signal)
 }
 
 pub fn session_locked(rt: &Path, session: &str) -> Result<bool> {
