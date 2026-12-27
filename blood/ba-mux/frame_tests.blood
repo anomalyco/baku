@@ -1,0 +1,151 @@
+namespace ba.mux
+
+priv fn frame_test_encode_error(f: Frame) -> Option<Error> {
+    try {
+        let _ = Frame.encode(f)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+}
+
+priv fn frame_test_decode_error(bytes: [u8], max_frame_size: u32) -> Option<Error> {
+    try {
+        let _ = Frame.decode(bytes, max_frame_size)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+}
+
+test "frame encodes the exact big-endian header and round-trips every kind" {
+    let open: Frame = Frame {
+        version: 1,
+        kind: .Open,
+        flags: 0,
+        stream_id: 1,
+        length: 0,
+        payload: [],
+    }
+    let wire: Vec<u8> = open.encode()?
+    assert std.bytes.eq(wire.view_of(), [1u8, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0])
+    let decoded_open: Frame = Frame.decode(wire.view_of(), 1024)?
+    assert decoded_open == open
+
+    let data: Frame = Frame {
+        version: 1,
+        kind: .Data,
+        flags: 0,
+        stream_id: 3,
+        length: 5,
+        payload: std.slice.to_vec(b"hello"),
+    }
+    let dwire: Vec<u8> = data.encode()?
+    assert dwire.len() == 17
+    assert std.bytes.eq(dwire.view_of()[0..12], [1u8, 1, 0, 0, 0, 0, 0, 3, 0, 0, 0, 5])
+    assert std.bytes.eq(dwire.view_of()[12..17], b"hello")
+    let decoded_data: Frame = Frame.decode(dwire.view_of(), 1024)?
+    assert decoded_data == data
+
+    let frames: Vec<Frame> = [
+        Frame { version: 1, kind: .WindowUpdate, flags: 0, stream_id: 1, length: 1024, payload: [] },
+        Frame { version: 1, kind: .Finish, flags: 0, stream_id: 1, length: 0, payload: [] },
+        Frame { version: 1, kind: .Reset, flags: 0, stream_id: 1, length: 7, payload: [] },
+        Frame { version: 1, kind: .Ping, flags: 0, stream_id: 99, length: 0, payload: [] },
+        Frame { version: 1, kind: .Pong, flags: 0, stream_id: 42, length: 0, payload: [] },
+        Frame { version: 1, kind: .GoAway, flags: 0, stream_id: 5, length: 9, payload: [] },
+    ]
+    for f in frames {
+        let encoded: Vec<u8> = f.encode()?
+        assert encoded.len() == 12
+        let decoded: Frame = Frame.decode(encoded.view_of(), 1024)?
+        assert decoded == f
+    }
+}
+
+test "frame rejects wrong version, unknown kind, and nonzero flags" {
+    let bad_version: Frame = Frame { version: 2, kind: .Ping, flags: 0, stream_id: 1, length: 0, payload: [] }
+    assert frame_test_encode_error(bad_version) == .Some(Error.InvalidVersion { version: 2 })
+    let bad_flags: Frame = Frame { version: 1, kind: .Ping, flags: 1, stream_id: 1, length: 0, payload: [] }
+    assert frame_test_encode_error(bad_flags) == .Some(Error.InvalidFlags { flags: 1 })
+
+    let mut_v: [u8; 12] = [2u8, 5, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0]
+    assert frame_test_decode_error(mut_v, 1024) == .Some(Error.InvalidVersion { version: 2 })
+    let mut_k: [u8; 12] = [1u8, 9, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0]
+    assert frame_test_decode_error(mut_k, 1024) == .Some(Error.InvalidKind { kind: 9 })
+    let mut_f: [u8; 12] = [1u8, 5, 0, 3, 0, 0, 0, 1, 0, 0, 0, 0]
+    assert frame_test_decode_error(mut_f, 1024) == .Some(Error.InvalidFlags { flags: 3 })
+}
+
+test "frame rejects invalid control lengths and data length mismatches" {
+    let open_len: Frame = Frame { version: 1, kind: .Open, flags: 0, stream_id: 1, length: 1, payload: [] }
+    assert frame_test_encode_error(open_len) == .Some(Error.InvalidLength { length: 1 })
+    let open_payload: Frame = Frame { version: 1, kind: .Open, flags: 0, stream_id: 1, length: 0, payload: [7u8] }
+    assert frame_test_encode_error(open_payload) == .Some(Error.InvalidLength { length: 0 })
+    let finish_len: Frame = Frame { version: 1, kind: .Finish, flags: 0, stream_id: 1, length: 2, payload: [] }
+    assert frame_test_encode_error(finish_len) == .Some(Error.InvalidLength { length: 2 })
+    let win_zero: Frame = Frame { version: 1, kind: .WindowUpdate, flags: 0, stream_id: 1, length: 0, payload: [] }
+    assert frame_test_encode_error(win_zero) == .Some(Error.InvalidLength { length: 0 })
+    let win_payload: Frame = Frame { version: 1, kind: .WindowUpdate, flags: 0, stream_id: 1, length: 4, payload: [1u8] }
+    assert frame_test_encode_error(win_payload) == .Some(Error.InvalidLength { length: 4 })
+    let ping_len: Frame = Frame { version: 1, kind: .Ping, flags: 0, stream_id: 1, length: 1, payload: [] }
+    assert frame_test_encode_error(ping_len) == .Some(Error.InvalidLength { length: 1 })
+    let pong_len: Frame = Frame { version: 1, kind: .Pong, flags: 0, stream_id: 1, length: 1, payload: [] }
+    assert frame_test_encode_error(pong_len) == .Some(Error.InvalidLength { length: 1 })
+    let reset_payload: Frame = Frame { version: 1, kind: .Reset, flags: 0, stream_id: 1, length: 3, payload: [1u8] }
+    assert frame_test_encode_error(reset_payload) == .Some(Error.InvalidLength { length: 3 })
+    let goaway_payload: Frame = Frame { version: 1, kind: .GoAway, flags: 0, stream_id: 1, length: 0, payload: [1u8] }
+    assert frame_test_encode_error(goaway_payload) == .Some(Error.InvalidLength { length: 0 })
+    let data_mismatch: Frame = Frame {
+        version: 1,
+        kind: .Data,
+        flags: 0,
+        stream_id: 1,
+        length: 2,
+        payload: [1u8],
+    }
+    assert frame_test_encode_error(data_mismatch) == .Some(Error.InvalidLength { length: 2 })
+
+    let wire_win_zero: [u8; 12] = [1u8, 2, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0]
+    assert frame_test_decode_error(wire_win_zero, 1024) == .Some(Error.InvalidLength { length: 0 })
+    let wire_open_len: [u8; 12] = [1u8, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1]
+    assert frame_test_decode_error(wire_open_len, 1024) == .Some(Error.InvalidLength { length: 1 })
+    let wire_ping_len: [u8; 12] = [1u8, 5, 0, 0, 0, 0, 0, 1, 0, 0, 0, 4]
+    assert frame_test_decode_error(wire_ping_len, 1024) == .Some(Error.InvalidLength { length: 4 })
+}
+
+test "frame rejects truncated headers, truncated bodies, trailing bytes, and oversized data" {
+    assert frame_test_decode_error([1u8, 1, 0, 0, 0, 0, 0, 1], 1024) == .Some(Error.Truncated)
+    let short_body: [u8; 14] = [1u8, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 5, 65, 66]
+    assert frame_test_decode_error(short_body, 1024) == .Some(Error.Truncated)
+    let trailing: [u8; 13] = [1u8, 5, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0]
+    assert frame_test_decode_error(trailing, 1024) == .Some(Error.TrailingBytes)
+
+    let data: Frame = Frame {
+        version: 1,
+        kind: .Data,
+        flags: 0,
+        stream_id: 1,
+        length: 3,
+        payload: [1u8, 2, 3],
+    }
+    let encoded: Vec<u8> = data.encode()?
+    assert frame_test_decode_error(encoded.view_of(), 2) == .Some(Error.FrameTooLarge { length: 3, max: 2 })
+    let extra: Vec<u8> = encoded.clone()
+    extra.push(9u8)
+    assert frame_test_decode_error(extra.view_of(), 1024) == .Some(Error.TrailingBytes)
+
+    let huge: Vec<u8> = Vec.filled(MAX_FRAME_SIZE_LIMIT.to_u64() + 1, 0u8)
+    let oversized: Frame = Frame {
+        version: 1,
+        kind: .Data,
+        flags: 0,
+        stream_id: 1,
+        length: MAX_FRAME_SIZE_LIMIT + 1,
+        payload: move huge,
+    }
+    assert frame_test_encode_error(oversized) == .Some(Error.FrameTooLarge {
+        length: MAX_FRAME_SIZE_LIMIT + 1,
+        max: MAX_FRAME_SIZE_LIMIT,
+    })
+}

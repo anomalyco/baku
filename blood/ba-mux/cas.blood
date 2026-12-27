@@ -1,0 +1,224 @@
+/// Pure in-memory content-addressed store and blob-fetch wire codec.
+namespace ba.mux
+
+priv const BLOB_REQUEST_FIXED_LEN: u64 = 34
+priv const BLOB_REQUEST_SLICE_LEN: u64 = 50
+priv const BLOB_RESPONSE_HEADER_LEN: u64 = 10
+
+/// Wire tag for a blob request kind.
+priv fn blob_request_kind_code(kind: BlobRequestKind) -> u8 {
+    match kind {
+        .Get => 0
+        .Has => 1
+        .Outboard => 2
+        .Slice => 3
+    }
+}
+
+/// Decodes a blob request kind tag.
+priv fn blob_request_kind_from_code(code: u8) -> BlobRequestKind fails { Error } {
+    match code {
+        0 => .Get
+        1 => .Has
+        2 => .Outboard
+        3 => .Slice
+        _ => fail Error.InvalidKind { kind: code },
+    }
+}
+
+/// Wire tag for a blob response status.
+priv fn blob_status_code(status: BlobStatus) -> u8 {
+    match status {
+        .Found => 0
+        .NotFound => 1
+        .Invalid => 2
+    }
+}
+
+/// Decodes a blob response status tag.
+priv fn blob_status_from_code(code: u8) -> BlobStatus fails { Error } {
+    match code {
+        0 => .Found
+        1 => .NotFound
+        2 => .Invalid
+        _ => fail Error.InvalidKind { kind: code },
+    }
+}
+
+/// Encodes a blob request into its fixed wire format (34 bytes, or 50 for Slice).
+pub fn BlobRequest.encode(r: BlobRequest) -> Vec<u8> fails { Error } {
+    if r.kind != .Slice {
+        if r.offset != 0 || r.len != 0 { fail Error.InvalidRequest }
+    }
+    let capacity: u64 = if r.kind == .Slice { BLOB_REQUEST_SLICE_LEN } else { BLOB_REQUEST_FIXED_LEN }
+    let out: Vec<u8> = Vec.with_capacity(capacity)
+    out.push_byte(PROTOCOL_VERSION)
+    out.push_byte(blob_request_kind_code(r.kind))
+    out.push_bytes(r.hash.bytes)
+    match r.kind {
+        .Slice => {
+            out.push_u64_le(r.offset)
+            out.push_u64_le(r.len)
+        },
+        .Get | .Has | .Outboard => {}
+    }
+    out
+}
+
+/// Decodes a blob request, rejecting bad versions, kinds, lengths, and nonzero non-Slice fields.
+pub fn BlobRequest.decode(bytes: [u8]) -> BlobRequest fails { Error } {
+    if bytes.len() < 2 { fail Error.Truncated }
+    let version: u8 = bytes[0]
+    if version != PROTOCOL_VERSION { fail Error.InvalidVersion { version } }
+    let kind: BlobRequestKind = blob_request_kind_from_code(bytes[1])?
+    if bytes.len() < BLOB_REQUEST_FIXED_LEN { fail Error.Truncated }
+    let hash: Digest = Digest.from_bytes(bytes[2..34])?
+    match kind {
+        .Slice => {
+            if bytes.len() < BLOB_REQUEST_SLICE_LEN { fail Error.Truncated }
+            if bytes.len() > BLOB_REQUEST_SLICE_LEN { fail Error.TrailingBytes }
+            let offset: u64 = std.bytes.load_u64_le(bytes, 34)
+            let len: u64 = std.bytes.load_u64_le(bytes, 42)
+            BlobRequest { kind, hash, offset, len }
+        },
+        .Get | .Has | .Outboard => {
+            if bytes.len() > BLOB_REQUEST_FIXED_LEN { fail Error.TrailingBytes }
+            BlobRequest { kind, hash, offset: 0, len: 0 }
+        },
+    }
+}
+
+/// Encodes a blob response (version, status, body length, body); non-Found bodies must be empty.
+pub fn BlobResponse.encode(r: BlobResponse) -> Vec<u8> fails { Error } {
+    let body_len: u64 = r.body.len()
+    match r.status {
+        .Found => {},
+        .NotFound => if body_len != 0 { fail Error.InvalidRequest },
+        .Invalid => if body_len != 0 { fail Error.InvalidRequest },
+    }
+    let out: Vec<u8> = Vec.with_capacity(BLOB_RESPONSE_HEADER_LEN + body_len)
+    out.push_byte(PROTOCOL_VERSION)
+    out.push_byte(blob_status_code(r.status))
+    out.push_u64_le(body_len)
+    out.push_bytes(r.body.view_of())
+    out
+}
+
+/// Decodes a blob response, enforcing exact length and empty bodies for non-Found statuses.
+pub fn BlobResponse.decode(bytes: [u8]) -> BlobResponse fails { Error } {
+    if bytes.len() < 2 { fail Error.Truncated }
+    let version: u8 = bytes[0]
+    if version != PROTOCOL_VERSION { fail Error.InvalidVersion { version } }
+    let status: BlobStatus = blob_status_from_code(bytes[1])?
+    if bytes.len() < BLOB_RESPONSE_HEADER_LEN { fail Error.Truncated }
+    let body_len: u64 = std.bytes.load_u64_le(bytes, 2)
+    let available: u64 = bytes.len() - BLOB_RESPONSE_HEADER_LEN
+    if body_len > available { fail Error.Truncated }
+    if body_len < available { fail Error.TrailingBytes }
+    if status != .Found && body_len != 0 { fail Error.InvalidRequest }
+    let body: Vec<u8> = if body_len == 0 {
+        []
+    } else {
+        std.slice.to_vec(bytes[BLOB_RESPONSE_HEADER_LEN..BLOB_RESPONSE_HEADER_LEN + body_len])
+    }
+    BlobResponse { status, body }
+}
+
+/// Pure in-memory content-addressed store keyed by BLAKE3 digest.
+pub struct MemoryStore {
+    priv entries: Map<Digest, Vec<u8>>
+}
+
+/// Creates an empty content-addressed store.
+pub fn MemoryStore.new() -> MemoryStore {
+    MemoryStore { entries: Map.new<Digest, Vec<u8>>() }
+}
+
+/// Number of stored blobs.
+pub fn MemoryStore.len(s: MemoryStore) -> u64 {
+    s.entries.len()
+}
+
+/// Stores a copy of `data` under its BLAKE3 digest and returns the digest.
+pub fn MemoryStore.put(mut s: MemoryStore, data: [u8]) -> Digest {
+    let digest: Digest = Digest.from_blake3(data)
+    if !s.entries.contains(digest) {
+        s.entries.insert(digest, std.slice.to_vec(data))
+    }
+    digest
+}
+
+/// Stores `data` only if its BLAKE3 digest equals `expected`.
+pub fn MemoryStore.verify_and_put(mut s: MemoryStore, data: [u8], expected: Digest) fails { Error } {
+    let actual: Digest = Digest.from_blake3(data)
+    if actual != expected { fail Error.BadHash { expected, actual } }
+    let _ = s.put(data)
+}
+
+/// Returns a copy of the stored blob for `hash`, if present.
+pub fn MemoryStore.get(s: MemoryStore, hash: Digest) -> Option<Vec<u8>> {
+    s.entries.lookup(hash)
+}
+
+/// Whether `hash` is stored.
+pub fn MemoryStore.contains(s: MemoryStore, hash: Digest) -> bool {
+    s.entries.contains(hash)
+}
+
+/// Removes `hash` if present and reports whether it existed.
+pub fn MemoryStore.remove(mut s: MemoryStore, hash: Digest) -> bool {
+    match s.entries.remove(hash) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+/// Returns the outboard Bao encoding of the stored blob for `hash`.
+pub fn MemoryStore.outboard(s: MemoryStore, hash: Digest) -> Option<Vec<u8>> {
+    match s.entries.lookup(hash) {
+        .Some(data) => .Some(encode_outboard(data.view_of())),
+        .None => .None,
+    }
+}
+
+/// Extracts a Bao slice of the stored blob for `hash`.
+pub fn MemoryStore.extract_slice(
+    s: MemoryStore,
+    hash: Digest,
+    offset: u64,
+    len: u64,
+) -> Vec<u8> fails { Error } {
+    let .Some(data) = s.entries.lookup(hash) else { fail Error.BlobNotFound { hash } }
+    let tree: Vec<u8> = encode_outboard(data.view_of())
+    extract_slice(data.view_of(), tree.view_of(), offset, len)?
+}
+
+/// Answers a blob-fetch request from the in-memory store.
+pub fn MemoryStore.response(s: MemoryStore, request: BlobRequest) -> BlobResponse {
+    match request.kind {
+        .Get => match s.get(request.hash) {
+            .Some(body) => BlobResponse { status: .Found, body },
+            .None => BlobResponse { status: .NotFound, body: [] },
+        },
+        .Has => {
+            if s.contains(request.hash) {
+                BlobResponse { status: .Found, body: [] }
+            } else {
+                BlobResponse { status: .NotFound, body: [] }
+            }
+        },
+        .Outboard => match s.outboard(request.hash) {
+            .Some(body) => BlobResponse { status: .Found, body },
+            .None => BlobResponse { status: .NotFound, body: [] },
+        },
+        .Slice => {
+            if !s.contains(request.hash) {
+                return BlobResponse { status: .NotFound, body: [] }
+            }
+            match try { s.extract_slice(request.hash, request.offset, request.len)? } {
+                .Ok(body) => BlobResponse { status: .Found, body },
+                .Err(_) => BlobResponse { status: .Invalid, body: [] },
+            }
+        },
+    }
+}

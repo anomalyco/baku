@@ -1,0 +1,518 @@
+namespace ba.mux
+
+/// Official BLAKE3 input pattern: byte i is i % 251.
+priv fn bao_codec_pattern(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n { out.push_byte((i % 251u64).to_u8()) }
+    out
+}
+
+/// Whether a result is a failure equal to `want`.
+priv fn bao_codec_rejected<T>(r: Result<T, Error>, want: Error) -> bool {
+    match r {
+        .Err(e) => e == want,
+        .Ok(_) => false,
+    }
+}
+
+/// Whether a result is any failure.
+priv fn bao_codec_failed<T>(r: Result<T, Error>) -> bool {
+    match r {
+        .Err(_) => true,
+        .Ok(_) => false,
+    }
+}
+
+/// Copies `src` and flips the low bit of byte `at`.
+priv fn bao_codec_tampered(src: [u8], at: u64) -> Vec<u8> {
+    let out: Vec<u8> = std.slice.to_vec(src)
+    out[at] = out[at] ^ 1u8
+    out
+}
+
+/// Copies `src` and appends one garbage byte.
+priv fn bao_codec_with_extra(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = std.slice.to_vec(src)
+    out.push_byte(0xa5u8)
+    out
+}
+
+/// Copies `src` without its final `drop_bytes` bytes.
+priv fn bao_codec_truncated(src: [u8], drop_bytes: u64) -> Vec<u8> {
+    std.slice.to_vec(src[0..src.len() - drop_bytes])
+}
+
+/// Feeds `encoded` in `step`-byte pieces, collecting verified chunk bytes and checking order.
+priv fn bao_codec_feed_pieces(
+    mut d: Decoder,
+    encoded: [u8],
+    step: u64,
+    mut got: Vec<u8>,
+) fails { Error } {
+    let pos: u64 = 0
+    let want_index: u64 = 0
+    while pos < encoded.len() {
+        let take: u64 = if encoded.len() - pos < step { encoded.len() - pos } else { step }
+        d.feed(encoded[pos..pos + take])?
+        pos += take
+        loop () {
+            match d.poll_chunk() {
+                .Some(chunk) => {
+                    assert chunk.index == want_index
+                    want_index += 1
+                    got.push_bytes(chunk.data.view_of())
+                },
+                .None => break,
+            }
+        }
+    }
+}
+
+test "BLAKE3 official vectors match Bao combined and outboard roots" {
+    let sizes: [u64; 10] = [0, 1, 1023, 1024, 1025, 2048, 3072, 4096, 4097, 16384]
+    let vectors: [str; 10] = [
+        "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+        "2d3adedff11b61f14c886e35afa036736dcd87a74d27b5c1510225d0f592e213",
+        "10108970eeda3eb932baac1428c7a2163b0e924c9a9e25b35bba72b28f70bd11",
+        "42214739f095a406f3fc83deb889744ac00df831c10daa55189b5d121c855af7",
+        "d00278ae47eb27b34faecf67b4fe263f82d5412916c1ffd97c8cb7fb814b8444",
+        "e776b6028c7cd22a4d0ba182a8bf62205d2ef576467e838ed6f2529b85fba24a",
+        "b98cb0ff3623be03326b373de6b9095218513e64f1ee2edd2525c7ad1e5cffd2",
+        "015094013f57a5277b59d8475c0501042c0b642e531b0a1c8f58d2163229e969",
+        "9b4052b38f1c5fc8b1f9ff7ac7b27cd242487b3d890d15c96a1c25b8aa0fb995",
+        "f875d6646de28985646f34ee13be9a576fd515f76b5b0a26bb324735041ddde4",
+    ]
+    for i in 0..sizes.len() {
+        let data: Vec<u8> = bao_codec_pattern(sizes[i])
+        let expected: Digest = Digest.from_hex(vectors[i])?
+        assert Digest.from_blake3(data.view_of()) == expected
+        let combined: Vec<u8> = encode_combined(data.view_of())
+        let decoded: Vec<u8> = decode_combined(combined.view_of(), expected)?
+        assert decoded == data
+        let outboard: Vec<u8> = encode_outboard(data.view_of())
+        verify_outboard(outboard.view_of(), data.view_of(), expected)?
+    }
+}
+
+test "Bao handles 2049, 10000, and 65537 byte inputs with matching BLAKE3 roots" {
+    let sizes: [u64; 4] = [2049, 10_000, 65_536, 65_537]
+    for i in 0..sizes.len() {
+        let n: u64 = sizes[i]
+        let data: Vec<u8> = bao_codec_pattern(n)
+        let expected: Digest = Digest.from_blake3(data.view_of())
+        let combined: Vec<u8> = encode_combined(data.view_of())
+        assert combined.len() == combined_size(n)
+        let outboard: Vec<u8> = encode_outboard(data.view_of())
+        assert outboard.len() == outboard_size(n)
+        assert combined.len() == outboard.len() + n
+        let decoded: Vec<u8> = decode_combined(combined.view_of(), expected)?
+        assert decoded == data
+        verify_outboard(outboard.view_of(), data.view_of(), expected)?
+        let full_slice: Vec<u8> = extract_slice(data.view_of(), outboard.view_of(), 0, n)?
+        assert full_slice == combined
+        let sliced: Vec<u8> = decode_slice(full_slice.view_of(), expected, 0, n)?
+        assert sliced == data
+    }
+}
+
+test "Bao sizes include the header and one empty chunk for empty input" {
+    let empty: [u8; 0] = []
+    assert outboard_size(0) == BAO_HEADER_LEN
+    assert combined_size(0) == BAO_HEADER_LEN
+    let outboard: Vec<u8> = encode_outboard(empty)
+    assert outboard.len() == BAO_HEADER_LEN
+    let combined: Vec<u8> = encode_combined(empty)
+    assert combined.len() == BAO_HEADER_LEN
+    for b in 0..8 { assert combined[b] == 0u8 }
+    assert outboard_size(1024) == BAO_HEADER_LEN
+    assert combined_size(1024) == BAO_HEADER_LEN + 1024
+    assert outboard_size(1025) == BAO_HEADER_LEN + BAO_PARENT_LEN
+    assert combined_size(1025) == BAO_HEADER_LEN + BAO_PARENT_LEN + 1025
+}
+
+test "Bao incremental decoder consumes partial headers, parents, and chunks in order" {
+    let sizes: [u64; 4] = [0, 1, 1025, 3072]
+    let steps: [u64; 4] = [1, 2, 7, 13]
+    for i in 0..sizes.len() {
+        let data: Vec<u8> = bao_codec_pattern(sizes[i])
+        let expected: Digest = Digest.from_blake3(data.view_of())
+        let combined: Vec<u8> = encode_combined(data.view_of())
+        let d: Decoder = Decoder.new(expected)
+        let got: Vec<u8> = []
+        bao_codec_feed_pieces(mut d, combined.view_of(), steps[i], mut got)?
+        assert d.is_finished()
+        assert got == data
+        assert d.poll_chunk() is .None
+        assert bao_codec_rejected(try { d.feed([0xffu8])? }, Error.TrailingBytes)
+    }
+}
+
+test "Bao incremental decoder exposes verified chunks before the final chunk and rejects tampering" {
+    let data: Vec<u8> = bao_codec_pattern(2048)
+    let expected: Digest = Digest.from_blake3(data.view_of())
+    let combined: Vec<u8> = encode_combined(data.view_of())
+    let d: Decoder = Decoder.new(expected)
+    let header_and_tree: u64 = BAO_HEADER_LEN + BAO_PARENT_LEN + BAO_CHUNK_LEN
+    d.feed(combined.view_of()[0..header_and_tree])?
+    assert !d.is_finished()
+    let .Some(first) = d.poll_chunk() else {
+        assert false
+        return
+    }
+    assert first.index == 0
+    assert first.data == std.slice.to_vec(data.view_of()[0..1024])
+    let bad: Vec<u8> = bao_codec_tampered(combined.view_of(), header_and_tree + 3)
+    assert bao_codec_failed(try { d.feed(bad.view_of()[header_and_tree..bad.len()])? })
+    assert !d.is_finished()
+
+    let empty: [u8; 0] = []
+    let empty_digest: Digest = Digest.from_blake3(empty)
+    let empty_encoded: Vec<u8> = encode_combined(empty)
+    let ed: Decoder = Decoder.new(empty_digest)
+    ed.feed(empty_encoded.view_of()[0..3])?
+    assert !ed.is_finished()
+    assert ed.poll_chunk() is .None
+    ed.feed(empty_encoded.view_of()[3..8])?
+    assert ed.is_finished()
+    let .Some(zero) = ed.poll_chunk() else {
+        assert false
+        return
+    }
+    assert zero.index == 0
+    assert zero.data.len() == 0
+}
+
+test "Bao rejects truncated and trailing combined encodings" {
+    let data: Vec<u8> = bao_codec_pattern(2048)
+    let expected: Digest = Digest.from_blake3(data.view_of())
+    let combined: Vec<u8> = encode_combined(data.view_of())
+    assert bao_codec_rejected(try { decode_combined(combined.view_of()[0..combined.len() - 1], expected)? }, Error.Truncated)
+    assert bao_codec_rejected(try { decode_combined(combined.view_of()[0..8], expected)? }, Error.Truncated)
+    assert bao_codec_rejected(try { decode_combined(combined.view_of()[0..4], expected)? }, Error.Truncated)
+    let extra: Vec<u8> = bao_codec_with_extra(combined.view_of())
+    assert bao_codec_rejected(try { decode_combined(extra.view_of(), expected)? }, Error.TrailingBytes)
+    let empty: [u8; 0] = []
+    let expected_empty: Digest = Digest.from_blake3(empty)
+    let combined_empty: Vec<u8> = encode_combined(empty)
+    let extra_empty: Vec<u8> = bao_codec_with_extra(combined_empty.view_of())
+    assert bao_codec_rejected(try { decode_combined(extra_empty.view_of(), expected_empty)? }, Error.TrailingBytes)
+    assert bao_codec_rejected(try { decode_combined(combined_empty.view_of()[0..7], expected_empty)? }, Error.Truncated)
+}
+
+test "Bao bit-flip tamper rejection covers header lengths, parent CVs, and chunks" {
+    let data: Vec<u8> = bao_codec_pattern(2048)
+    let expected: Digest = Digest.from_blake3(data.view_of())
+    let combined: Vec<u8> = encode_combined(data.view_of())
+
+    // (a) header length low and high bytes
+    assert bao_codec_failed(try { decode_combined(bao_codec_tampered(combined.view_of(), 0).view_of(), expected)? })
+    assert bao_codec_failed(try { decode_combined(bao_codec_tampered(combined.view_of(), 7).view_of(), expected)? })
+
+    // (b) every root parent CV byte position in combined and outboard
+    for i in 0..64u64 {
+        let at: u64 = BAO_HEADER_LEN + i
+        let bad_combined: Vec<u8> = bao_codec_tampered(combined.view_of(), at)
+        assert bao_codec_failed(try { decode_combined(bad_combined.view_of(), expected)? })
+    }
+    // (c) payload byte in each chunk
+    let chunk0_at: u64 = BAO_HEADER_LEN + BAO_PARENT_LEN + 5
+    let chunk1_at: u64 = BAO_HEADER_LEN + BAO_PARENT_LEN + BAO_CHUNK_LEN + 900
+    assert bao_codec_failed(try { decode_combined(bao_codec_tampered(combined.view_of(), chunk0_at).view_of(), expected)? })
+    assert bao_codec_failed(try { decode_combined(bao_codec_tampered(combined.view_of(), chunk1_at).view_of(), expected)? })
+}
+
+test "Bao rejects every parent CV byte position in a multi-node tree" {
+    let data: Vec<u8> = bao_codec_pattern(3072)
+    let expected: Digest = Digest.from_blake3(data.view_of())
+    let combined: Vec<u8> = encode_combined(data.view_of())
+    let outboard: Vec<u8> = encode_outboard(data.view_of())
+    let parent_bytes: u64 = outboard.len() - BAO_HEADER_LEN
+    assert parent_bytes == 2 * BAO_PARENT_LEN
+    for i in 0..parent_bytes {
+        let at: u64 = BAO_HEADER_LEN + i
+        let bad_combined: Vec<u8> = bao_codec_tampered(combined.view_of(), at)
+        assert bao_codec_failed(try { decode_combined(bad_combined.view_of(), expected)? })
+        let bad_outboard: Vec<u8> = bao_codec_tampered(outboard.view_of(), at)
+        assert bao_codec_failed(try { verify_outboard(bad_outboard.view_of(), data.view_of(), expected)? })
+    }
+}
+
+test "Bao rejects wrong root digests and tampered data on every verification path" {
+    let data: Vec<u8> = bao_codec_pattern(1025)
+    let correct: Digest = Digest.from_blake3(data.view_of())
+    let wrong: Digest = Digest.from_hex("1111111111111111111111111111111111111111111111111111111111111111")?
+    let combined: Vec<u8> = encode_combined(data.view_of())
+    let outboard: Vec<u8> = encode_outboard(data.view_of())
+    assert bao_codec_rejected(
+        try { decode_combined(combined.view_of(), wrong)? },
+        Error.BadHash { expected: wrong, actual: correct },
+    )
+    assert bao_codec_rejected(
+        try { verify_outboard(outboard.view_of(), data.view_of(), wrong)? },
+        Error.BadHash { expected: wrong, actual: correct },
+    )
+    let slice: Vec<u8> = extract_slice(data.view_of(), outboard.view_of(), 0, 1024)?
+    assert bao_codec_rejected(
+        try { decode_slice(slice.view_of(), wrong, 0, 1024)? },
+        Error.BadHash { expected: wrong, actual: correct },
+    )
+    let bad_data: Vec<u8> = bao_codec_tampered(data.view_of(), 0)
+    assert bao_codec_failed(try { verify_outboard(outboard.view_of(), bad_data.view_of(), correct)? })
+    let bad_single: Vec<u8> = bao_codec_pattern(1024)
+    let single_digest: Digest = Digest.from_blake3(bad_single.view_of())
+    let single_combined: Vec<u8> = encode_combined(bad_single.view_of())
+    let single_bad: Vec<u8> = bao_codec_tampered(single_combined.view_of(), BAO_HEADER_LEN + 10)
+    assert bao_codec_rejected(
+        try { decode_combined(single_bad.view_of(), single_digest)? },
+        Error.BadHash { expected: single_digest, actual: Digest.from_blake3(single_bad.view_of()[BAO_HEADER_LEN..]) },
+    )
+}
+
+test "Bao outboard verification rejects truncation, trailing bytes, and mismatched lengths" {
+    let data: Vec<u8> = bao_codec_pattern(4096)
+    let expected: Digest = Digest.from_blake3(data.view_of())
+    let outboard: Vec<u8> = encode_outboard(data.view_of())
+    let short: Vec<u8> = bao_codec_truncated(outboard.view_of(), 1)
+    assert bao_codec_rejected(try { verify_outboard(short.view_of(), data.view_of(), expected)? }, Error.Truncated)
+    let extra: Vec<u8> = bao_codec_with_extra(outboard.view_of())
+    assert bao_codec_rejected(try { verify_outboard(extra.view_of(), data.view_of(), expected)? }, Error.TrailingBytes)
+    let other_data: Vec<u8> = bao_codec_pattern(4095)
+    assert bao_codec_rejected(
+        try { verify_outboard(outboard.view_of(), other_data.view_of(), expected)? },
+        Error.LengthMismatch { expected: 4096, actual: 4095 },
+    )
+    let bad_header: Vec<u8> = bao_codec_tampered(outboard.view_of(), 1)
+    assert bao_codec_failed(try { verify_outboard(bad_header.view_of(), data.view_of(), expected)? })
+}
+
+test "Bao slices cover boundaries, mid-chunk ranges, clamping, and zero-length requests" {
+    let data: Vec<u8> = bao_codec_pattern(4096)
+    let expected: Digest = Digest.from_blake3(data.view_of())
+    let outboard: Vec<u8> = encode_outboard(data.view_of())
+    let offsets: [u64; 12] = [0, 0, 0, 1024, 1024, 1023, 1500, 3000, 4096, 4096, 4095, 2048]
+    let lens: [u64; 12] = [0, 100, 4096, 0, 1024, 2, 700, 10_000, 0, 5, 1, 1024]
+    for i in 0..offsets.len() {
+        let offset: u64 = offsets[i]
+        let len: u64 = lens[i]
+        let remaining: u64 = 4096 - offset
+        let take: u64 = if len < remaining { len } else { remaining }
+        let slice: Vec<u8> = extract_slice(data.view_of(), outboard.view_of(), offset, len)?
+        let got: Vec<u8> = decode_slice(slice.view_of(), expected, offset, len)?
+        let want: Vec<u8> = if take == 0 {
+            []
+        } else {
+            std.slice.to_vec(data.view_of()[offset..offset + take])
+        }
+        assert got == want
+    }
+    let partial: Vec<u8> = bao_codec_pattern(2500)
+    let partial_digest: Digest = Digest.from_blake3(partial.view_of())
+    let partial_outboard: Vec<u8> = encode_outboard(partial.view_of())
+    let last: Vec<u8> = extract_slice(partial.view_of(), partial_outboard.view_of(), 2048, 452)?
+    let last_got: Vec<u8> = decode_slice(last.view_of(), partial_digest, 2048, 452)?
+    assert last_got == std.slice.to_vec(partial.view_of()[2048..2500])
+    let tail_zero: Vec<u8> = extract_slice(partial.view_of(), partial_outboard.view_of(), 2500, 0)?
+    let tail_got: Vec<u8> = decode_slice(tail_zero.view_of(), partial_digest, 2500, 0)?
+    assert tail_got.len() == 0
+}
+
+test "Bao slices reject out-of-range offsets and tampered nodes or chunks" {
+    let data: Vec<u8> = bao_codec_pattern(2048)
+    let expected: Digest = Digest.from_blake3(data.view_of())
+    let outboard: Vec<u8> = encode_outboard(data.view_of())
+    assert bao_codec_rejected(
+        try { extract_slice(data.view_of(), outboard.view_of(), 2049, 5)? },
+        Error.OffsetOutOfRange { offset: 2049, length: 5 },
+    )
+    let slice: Vec<u8> = extract_slice(data.view_of(), outboard.view_of(), 1024, 1024)?
+    assert bao_codec_rejected(
+        try { decode_slice(slice.view_of(), expected, 2049, 5)? },
+        Error.OffsetOutOfRange { offset: 2049, length: 5 },
+    )
+    assert bao_codec_rejected(
+        try { decode_slice(slice.view_of(), expected, 2049, 1)? },
+        Error.OffsetOutOfRange { offset: 2049, length: 1 },
+    )
+    // Slice layout for the right chunk: header, root parent, leaf chunk.
+    let bad_chunk: Vec<u8> = bao_codec_tampered(slice.view_of(), BAO_HEADER_LEN + BAO_PARENT_LEN + 7)
+    assert bao_codec_failed(try { decode_slice(bad_chunk.view_of(), expected, 1024, 1024)? })
+    let bad_parent: Vec<u8> = bao_codec_tampered(slice.view_of(), BAO_HEADER_LEN + 1)
+    assert bao_codec_failed(try { decode_slice(bad_parent.view_of(), expected, 1024, 1024)? })
+    let short: Vec<u8> = bao_codec_truncated(slice.view_of(), 1)
+    assert bao_codec_rejected(try { decode_slice(short.view_of(), expected, 1024, 1024)? }, Error.Truncated)
+    let extra: Vec<u8> = bao_codec_with_extra(slice.view_of())
+    assert bao_codec_rejected(try { decode_slice(extra.view_of(), expected, 1024, 1024)? }, Error.TrailingBytes)
+}
+
+test "Bao slice extraction propagates tampered outboard parent CVs to slice decode" {
+    let data: Vec<u8> = bao_codec_pattern(4096)
+    let expected: Digest = Digest.from_blake3(data.view_of())
+    let outboard: Vec<u8> = encode_outboard(data.view_of())
+    let bad_outboard: Vec<u8> = bao_codec_tampered(outboard.view_of(), BAO_HEADER_LEN + 2)
+    let slice: Vec<u8> = extract_slice(data.view_of(), bad_outboard.view_of(), 0, 1024)?
+    assert bao_codec_failed(try { decode_slice(slice.view_of(), expected, 0, 1024)? })
+}
+
+test "MemoryStore stores, deduplicates, verifies, and removes blobs" {
+    let s: MemoryStore = MemoryStore.new()
+    assert s.len() == 0
+    let data: Vec<u8> = bao_codec_pattern(3000)
+    let digest: Digest = s.put(data.view_of())
+    assert digest == Digest.from_blake3(data.view_of())
+    assert s.len() == 1
+    assert s.contains(digest)
+    assert s.put(data.view_of()) == digest
+    assert s.len() == 1
+    let .Some(got) = s.get(digest) else {
+        assert false
+        return
+    }
+    assert got == data
+    assert s.get(Digest.zero()) is .None
+    assert !s.remove(Digest.zero())
+    assert s.remove(digest)
+    assert !s.remove(digest)
+    assert !s.contains(digest)
+    assert s.len() == 0
+
+    let other: Vec<u8> = bao_codec_pattern(17)
+    let other_digest: Digest = Digest.from_blake3(other.view_of())
+    assert bao_codec_rejected(
+        try { s.verify_and_put(other.view_of(), digest)? },
+        Error.BadHash { expected: digest, actual: other_digest },
+    )
+    assert !s.contains(other_digest)
+    assert s.len() == 0
+    s.verify_and_put(other.view_of(), other_digest)?
+    assert s.contains(other_digest)
+    assert s.len() == 1
+}
+
+test "MemoryStore exposes Bao outboards, slices, and response statuses" {
+    let s: MemoryStore = MemoryStore.new()
+    let data: Vec<u8> = bao_codec_pattern(3000)
+    let digest: Digest = s.put(data.view_of())
+    let expected_outboard: Vec<u8> = encode_outboard(data.view_of())
+    let .Some(stored_outboard) = s.outboard(digest) else {
+        assert false
+        return
+    }
+    assert stored_outboard == expected_outboard
+    let slice: Vec<u8> = s.extract_slice(digest, 900, 1300)?
+    let decoded: Vec<u8> = decode_slice(slice.view_of(), digest, 900, 1300)?
+    assert decoded == std.slice.to_vec(data.view_of()[900..2200])
+    assert bao_codec_rejected(try { s.extract_slice(digest, 3001, 1)? }, Error.OffsetOutOfRange { offset: 3001, length: 1 })
+    assert bao_codec_rejected(
+        try { s.extract_slice(Digest.zero(), 0, 1)? },
+        Error.BlobNotFound { hash: Digest.zero() },
+    )
+    let missing: Digest = Digest.zero()
+    let get_ok: BlobResponse = s.response(BlobRequest { kind: .Get, hash: digest, offset: 0, len: 0 })
+    assert get_ok.status == .Found
+    assert get_ok.body == data
+    let has_ok: BlobResponse = s.response(BlobRequest { kind: .Has, hash: digest, offset: 0, len: 0 })
+    assert has_ok.status == .Found
+    assert has_ok.body.len() == 0
+    let out_ok: BlobResponse = s.response(BlobRequest { kind: .Outboard, hash: digest, offset: 0, len: 0 })
+    assert out_ok.status == .Found
+    assert out_ok.body == expected_outboard
+    let slice_ok: BlobResponse = s.response(BlobRequest { kind: .Slice, hash: digest, offset: 900, len: 1300 })
+    assert slice_ok.status == .Found
+    assert slice_ok.body == slice
+    let slice_bad: BlobResponse = s.response(BlobRequest { kind: .Slice, hash: digest, offset: 3001, len: 1 })
+    assert slice_bad.status == .Invalid
+    assert slice_bad.body.len() == 0
+    let get_missing: BlobResponse = s.response(BlobRequest { kind: .Get, hash: missing, offset: 0, len: 0 })
+    assert get_missing.status == .NotFound
+    assert get_missing.body.len() == 0
+    let has_missing: BlobResponse = s.response(BlobRequest { kind: .Has, hash: missing, offset: 0, len: 0 })
+    assert has_missing.status == .NotFound
+    let out_missing: BlobResponse = s.response(BlobRequest { kind: .Outboard, hash: missing, offset: 0, len: 0 })
+    assert out_missing.status == .NotFound
+    let slice_missing: BlobResponse = s.response(BlobRequest { kind: .Slice, hash: missing, offset: 0, len: 0 })
+    assert slice_missing.status == .NotFound
+}
+
+test "blob requests round-trip and reject malformed wire bytes" {
+    let hash: Digest = Digest.from_hex("abababababababababababababababababababababababababababababababab")?
+    let kinds: [BlobRequestKind; 4] = [.Get, .Has, .Outboard, .Slice]
+    for i in 0..kinds.len() {
+        let req: BlobRequest = if kinds[i] == .Slice {
+            BlobRequest { kind: .Slice, hash, offset: 1234567890123, len: 9876543210 }
+        } else {
+            BlobRequest { kind: kinds[i], hash, offset: 0, len: 0 }
+        }
+        let wire: Vec<u8> = req.encode()?
+        let want_len: u64 = if kinds[i] == .Slice { 50 } else { 34 }
+        assert wire.len() == want_len
+        assert wire[0] == 1u8
+        let back: BlobRequest = BlobRequest.decode(wire.view_of())?
+        assert back == req
+    }
+    let bad_non_slice: BlobRequest = BlobRequest { kind: .Get, hash, offset: 1, len: 0 }
+    assert bao_codec_rejected(try { let _ = bad_non_slice.encode()? }, Error.InvalidRequest)
+    let bad_non_slice_len: BlobRequest = BlobRequest { kind: .Has, hash, offset: 0, len: 1 }
+    assert bao_codec_rejected(try { let _ = bad_non_slice_len.encode()? }, Error.InvalidRequest)
+    let good: Vec<u8> = BlobRequest { kind: .Get, hash, offset: 0, len: 0 }.encode()?
+    assert bao_codec_rejected(try { BlobRequest.decode([])? }, Error.Truncated)
+    assert bao_codec_rejected(try { BlobRequest.decode(good.view_of()[0..1])? }, Error.Truncated)
+    assert bao_codec_rejected(try { BlobRequest.decode(good.view_of()[0..20])? }, Error.Truncated)
+    let bad_ver: Vec<u8> = bao_codec_tampered(good.view_of(), 0)
+    assert bao_codec_rejected(try { BlobRequest.decode(bad_ver.view_of())? }, Error.InvalidVersion { version: 0 })
+    let bad_kind: Vec<u8> = std.slice.to_vec(good.view_of())
+    bad_kind[1] = 4u8
+    assert bao_codec_rejected(try { BlobRequest.decode(bad_kind.view_of())? }, Error.InvalidKind { kind: 4 })
+    let extra: Vec<u8> = bao_codec_with_extra(good.view_of())
+    assert bao_codec_rejected(try { BlobRequest.decode(extra.view_of())? }, Error.TrailingBytes)
+    let slice_req: Vec<u8> = BlobRequest { kind: .Slice, hash, offset: 0, len: 0 }.encode()?
+    assert bao_codec_rejected(try { BlobRequest.decode(slice_req.view_of()[0..40])? }, Error.Truncated)
+    let slice_extra: Vec<u8> = bao_codec_with_extra(slice_req.view_of())
+    assert bao_codec_rejected(try { BlobRequest.decode(slice_extra.view_of())? }, Error.TrailingBytes)
+}
+
+test "blob responses round-trip and enforce status body rules" {
+    let found: BlobResponse = BlobResponse { status: .Found, body: bao_codec_pattern(300) }
+    let found_wire: Vec<u8> = found.encode()?
+    assert found_wire.len() == 10 + 300
+    let found_back: BlobResponse = BlobResponse.decode(found_wire.view_of())?
+    assert found_back.status == .Found
+    assert found_back.body == found.body
+    let empty_found: Vec<u8> = BlobResponse { status: .Found, body: [] }.encode()?
+    let empty_back: BlobResponse = BlobResponse.decode(empty_found.view_of())?
+    assert empty_back.status == .Found
+    assert empty_back.body.len() == 0
+    let not_found: BlobResponse = BlobResponse { status: .NotFound, body: [] }
+    let not_found_wire: Vec<u8> = not_found.encode()?
+    assert not_found_wire.len() == 10
+    assert BlobResponse.decode(not_found_wire.view_of())? == not_found
+    let invalid: BlobResponse = BlobResponse { status: .Invalid, body: [] }
+    let invalid_wire: Vec<u8> = invalid.encode()?
+    assert BlobResponse.decode(invalid_wire.view_of())? == invalid
+    assert bao_codec_rejected(
+        try { let _ = BlobResponse { status: .NotFound, body: [1u8] }.encode()? },
+        Error.InvalidRequest,
+    )
+    assert bao_codec_rejected(
+        try { let _ = BlobResponse { status: .Invalid, body: [1u8] }.encode()? },
+        Error.InvalidRequest,
+    )
+    assert bao_codec_rejected(try { BlobResponse.decode([])? }, Error.Truncated)
+    assert bao_codec_rejected(try { BlobResponse.decode(found_wire.view_of()[0..5])? }, Error.Truncated)
+    let bad_ver: Vec<u8> = bao_codec_tampered(found_wire.view_of(), 0)
+    assert bao_codec_rejected(try { BlobResponse.decode(bad_ver.view_of())? }, Error.InvalidVersion { version: 0 })
+    let bad_status: Vec<u8> = std.slice.to_vec(found_wire.view_of())
+    bad_status[1] = 3u8
+    assert bao_codec_rejected(try { BlobResponse.decode(bad_status.view_of())? }, Error.InvalidKind { kind: 3 })
+    let status_9: Vec<u8> = std.slice.to_vec(found_wire.view_of())
+    status_9[1] = 9u8
+    assert bao_codec_rejected(try { BlobResponse.decode(status_9.view_of())? }, Error.InvalidKind { kind: 9 })
+    let short_body: Vec<u8> = bao_codec_truncated(found_wire.view_of(), 1)
+    assert bao_codec_rejected(try { BlobResponse.decode(short_body.view_of())? }, Error.Truncated)
+    let extra: Vec<u8> = bao_codec_with_extra(found_wire.view_of())
+    assert bao_codec_rejected(try { BlobResponse.decode(extra.view_of())? }, Error.TrailingBytes)
+    // NotFound with a one-byte body is structurally complete but rejected as InvalidRequest.
+    let bad_nf: Vec<u8> = [1u8, 1u8, 1u8, 0, 0, 0, 0, 0, 0, 0, 0xaa]
+    assert bao_codec_rejected(try { BlobResponse.decode(bad_nf)? }, Error.InvalidRequest)
+    let bad_inv: Vec<u8> = [1u8, 2u8, 1, 0, 0, 0, 0, 0, 0, 0, 0xaa]
+    assert bao_codec_rejected(try { BlobResponse.decode(bad_inv)? }, Error.InvalidRequest)
+}

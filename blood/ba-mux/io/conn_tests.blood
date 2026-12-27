@@ -1,0 +1,1027 @@
+/// Loopback TLS/TCP transport, relay, and filesystem-store tests for ba.mux.io.
+namespace ba.mux.io
+
+priv fn tls_test_key(tag: u8) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    out[0] = tag
+    out[31] = tag
+    out
+}
+
+priv fn tls_test_serial(tag: u8) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    out[0] = 0x80u8
+    out[15] = tag
+    out
+}
+
+priv fn tls_test_validity() -> tls.CertValidity {
+    tls.CertValidity {
+        not_before: std.time.Timestamp { ns: 1_600_000_000i64 * 1_000_000_000i64 },
+        not_after: std.time.Timestamp { ns: 2_000_000_000i64 * 1_000_000_000i64 },
+    }
+}
+
+priv fn tls_test_now() -> std.time.Timestamp {
+    std.time.Timestamp { ns: 1_800_000_000i64 * 1_000_000_000i64 }
+}
+
+priv fn tls_test_seed(tag: u8) -> [u8; 32] { [tag; 32] }
+
+priv fn mux_test_config() -> ba.mux.Config {
+    ba.mux.Config {
+        max_frame_size: 1024,
+        initial_window: 65_536,
+        max_window: 1_048_576,
+        max_concurrent_streams: 16,
+    }
+}
+
+priv fn mux_test_peer(tag: u8) -> ba.mux.PeerId {
+    let bytes: [u8; 32] = [tag; 32]
+    ba.mux.PeerId { bytes }
+}
+
+priv fn flow_idle(move flow: ConnFlow) -> bool fails { Error } {
+    match move flow {
+        .Progress { .. } => false,
+        .Blocked => true,
+        .Ended => true,
+        .Failed { error } => fail error,
+    }
+}
+
+priv fn drain_tls_events(mut c: TlsConn) -> Vec<ba.mux.Event> {
+    let out: Vec<ba.mux.Event> = []
+    while c.poll_event() is .Some(ev) { out.push(move ev) }
+    out
+}
+
+priv fn drain_tcp_events(mut c: TcpConn) -> Vec<ba.mux.Event> {
+    let out: Vec<ba.mux.Event> = []
+    while c.poll_event() is .Some(ev) { out.push(move ev) }
+    out
+}
+
+priv fn events_has_opened(events: [ba.mux.Event], id: ba.mux.StreamId) -> bool {
+    for i in 0..events.len() {
+        match events[i] {
+            .StreamOpened { stream_id } => if stream_id == id { return true },
+            .Data { .. } | .WindowUpdated { .. } | .StreamFinished { .. } | .StreamReset { .. }
+            | .PingReceived { .. } | .PongReceived { .. } | .GoAway { .. } => (),
+        }
+    }
+    false
+}
+
+priv fn events_has_finished(events: [ba.mux.Event], id: ba.mux.StreamId) -> bool {
+    for i in 0..events.len() {
+        match events[i] {
+            .StreamFinished { stream_id } => if stream_id == id { return true },
+            .StreamOpened { .. } | .Data { .. } | .WindowUpdated { .. } | .StreamReset { .. }
+            | .PingReceived { .. } | .PongReceived { .. } | .GoAway { .. } => (),
+        }
+    }
+    false
+}
+
+priv fn events_data(events: [ba.mux.Event], id: ba.mux.StreamId) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..events.len() {
+        match events[i] {
+            .Data { stream_id, data } => {
+                if stream_id == id { out.push_bytes(data.view_of()) }
+            }
+            .StreamOpened { .. } | .WindowUpdated { .. } | .StreamFinished { .. } | .StreamReset { .. }
+            | .PingReceived { .. } | .PongReceived { .. } | .GoAway { .. } => (),
+        }
+    }
+    out
+}
+
+priv fn events_window_delta(events: [ba.mux.Event], id: ba.mux.StreamId) -> u64 {
+    let total: u64 = 0
+    for i in 0..events.len() {
+        match events[i] {
+            .WindowUpdated { stream_id, delta } => {
+                if stream_id == id { total += delta.to_u64() }
+            }
+            .StreamOpened { .. } | .Data { .. } | .StreamFinished { .. } | .StreamReset { .. }
+            | .PingReceived { .. } | .PongReceived { .. } | .GoAway { .. } => (),
+        }
+    }
+    total
+}
+
+priv fn events_goaway_last(events: [ba.mux.Event]) -> Option<ba.mux.StreamId> {
+    let out: Option<ba.mux.StreamId> = .None
+    for i in 0..events.len() {
+        match events[i] {
+            .GoAway { last_stream_id, .. } => out = .Some(last_stream_id),
+            .StreamOpened { .. } | .Data { .. } | .WindowUpdated { .. } | .StreamFinished { .. }
+            | .StreamReset { .. } | .PingReceived { .. } | .PongReceived { .. } => (),
+        }
+    }
+    out
+}
+
+priv fn tcp_pair() -> (std.os.Fd, std.os.Fd) needs { std.sys.Net } fails { Error } {
+    let listener: std.os.Fd = try {
+        std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+    } catch {
+        fault => fail Error.Io { fault },
+    }
+    let port: u16 = try {
+        std.sys.Net.local_port(listener)?
+    } catch {
+        fault => {
+            std.sys.Net.close_quiet(move listener)
+            fail Error.Io { fault }
+        }
+    }
+    let client: std.os.Fd = try {
+        std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    } catch {
+        fault => {
+            std.sys.Net.close_quiet(move listener)
+            fail Error.Io { fault }
+        }
+    }
+    let accepted: std.os.Fd = try {
+        std.sys.Net.accept(listener)?
+    } catch {
+        fault => {
+            std.sys.Net.close_quiet(move listener)
+            std.sys.Net.close_quiet(move client)
+            fail Error.Io { fault }
+        }
+    }
+    std.sys.Net.close_quiet(move listener)
+    let configured: Result<(), std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(client, true)?
+        std.sys.Net.set_nonblocking(accepted, true)?
+        .Ok(())
+    } catch {
+        fault => .Err(fault),
+    }
+    match configured {
+        .Ok(()) => (client, accepted),
+        .Err(fault) => {
+            std.sys.Net.close_quiet(move client)
+            std.sys.Net.close_quiet(move accepted)
+            fail Error.Io { fault }
+        }
+    }
+}
+
+priv fn tls_handshake_waiting(move hs: tls.io.Handshake) -> tls.io.Handshake needs { std.sys.Net } fails { Error } {
+    let drive = try {
+        hs.advance()?
+    } catch {
+        error => fail Error.Tls { error },
+    }
+    match move drive {
+        .Waiting { hs: next } => next,
+        .Open { stream } => {
+            stream.close()
+            fail Error.Mux { error: ba.mux.Error.Protocol }
+        }
+    }
+}
+
+priv fn tls_handshake_open(move hs: tls.io.Handshake) -> tls.io.Stream needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    loop (left: u64 = 4096, cur: tls.io.Handshake = hs) {
+        let drive = try {
+            cur.advance()?
+        } catch {
+            error => fail Error.Tls { error },
+        }
+        match move drive {
+            .Open { stream } => break stream,
+            .Waiting { hs: next } => {
+                if left == 0 {
+                    next.close()
+                    fail Error.Mux { error: ba.mux.Error.Protocol }
+                }
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue(left - 1, next)
+            }
+        }
+    }
+}
+
+priv fn open_tls_pair() -> (tls.io.Stream, tls.io.Stream)
+    needs { std.sys.Net, std.sys.Clock }
+    fails { Error, tls.CertWriteError, tls.ServerConfigError, tls.CertRejected } {
+    let ca_key: [u8; 32] = tls_test_key(1)
+    let leaf_key: [u8; 32] = tls_test_key(2)
+    let validity: tls.CertValidity = tls_test_validity()
+    let ca_der: Vec<u8> = tls.cert_ca_p256(tls.CertAuthority {
+        common_name: "mux io test root",
+        key: ca_key,
+        serial: tls_test_serial(1),
+        validity,
+    })?
+    let leaf_der: Vec<u8> = tls.cert_leaf_p256("example.test", validity, ca_der.view_of(), ca_key, leaf_key, tls_test_serial(2))?
+    let roots: tls.TrustStore = tls.TrustStore.new()
+    roots.insert_der(ca_der.view_of())?
+    let cfg: tls.ClientConfig = tls.ClientConfig {
+        server_name: tls.ServerName.Dns { name: "example.test" },
+        roots,
+        alpn: ["mux/1"],
+    }
+    let server: tls.TlsServer = tls.TlsServer.from_config(tls.ServerConfig {
+        identities: [tls.ServerIdentity {
+            chain: [leaf_der.clone()],
+            key: tls.ServerKey.p256(leaf_key)?,
+            names: ["example.test"],
+        }],
+        fallback: .Some(0),
+        alpn: ["mux/1"],
+    })?
+    defer server.close()
+    let (client_fd, server_fd) = tcp_pair()?
+    let client_hs: tls.io.Handshake = tls.io.Handshake.client_manual(move cfg, move client_fd, tls_test_seed(7), tls_test_now())
+    let server_hs: tls.io.Handshake = tls.io.Handshake.server_manual(server, move server_fd, tls_test_seed(9))
+    let client_wait: tls.io.Handshake = try {
+        tls_handshake_waiting(move client_hs)?
+    } catch {
+        error => {
+            server_hs.close()
+            fail error
+        }
+    }
+    std.sys.Clock.sleep(std.time.millis(1))
+    let server_wait: tls.io.Handshake = try {
+        tls_handshake_waiting(move server_hs)?
+    } catch {
+        error => {
+            client_wait.close()
+            fail error
+        }
+    }
+    let client_stream: tls.io.Stream = try {
+        tls_handshake_open(move client_wait)?
+    } catch {
+        error => {
+            server_wait.close()
+            fail error
+        }
+    }
+    let server_stream: tls.io.Stream = try {
+        tls_handshake_open(move server_wait)?
+    } catch {
+        error => {
+            client_stream.close()
+            fail error
+        }
+    }
+    (client_stream, server_stream)
+}
+
+priv fn pump_tls_pair(move a: TlsConn, move b: TlsConn) -> (TlsConn, TlsConn)
+    needs { std.sys.Net, std.sys.Clock }
+    fails { Error } {
+    loop (left: u64 = 128, ca: TlsConn = a, cb: TlsConn = b) {
+        if left == 0 { break (ca, cb) }
+        let (na, fa) = ca.drive()
+        let (nb, fb) = cb.drive()
+        let a_idle: bool = try {
+            flow_idle(move fa)?
+        } catch {
+            error => {
+                na.close()
+                nb.close()
+                fail error
+            }
+        }
+        let b_idle: bool = try {
+            flow_idle(move fb)?
+        } catch {
+            error => {
+                na.close()
+                nb.close()
+                fail error
+            }
+        }
+        if a_idle && b_idle { break (na, nb) }
+        std.sys.Clock.sleep(std.time.millis(1))
+        continue(left - 1, na, nb)
+    }
+}
+
+priv fn pump_tcp_pair(move a: TcpConn, move b: TcpConn) -> (TcpConn, TcpConn)
+    needs { std.sys.Net, std.sys.Clock }
+    fails { Error } {
+    loop (left: u64 = 128, ca: TcpConn = a, cb: TcpConn = b) {
+        if left == 0 { break (ca, cb) }
+        let (na, fa) = ca.drive()
+        let (nb, fb) = cb.drive()
+        let a_idle: bool = try {
+            flow_idle(move fa)?
+        } catch {
+            error => {
+                na.close()
+                nb.close()
+                fail error
+            }
+        }
+        let b_idle: bool = try {
+            flow_idle(move fb)?
+        } catch {
+            error => {
+                na.close()
+                nb.close()
+                fail error
+            }
+        }
+        if a_idle && b_idle { break (na, nb) }
+        std.sys.Clock.sleep(std.time.millis(1))
+        continue(left - 1, na, nb)
+    }
+}
+
+priv fn wrap_tls_pair(move client_stream: tls.io.Stream, move server_stream: tls.io.Stream, cfg: ba.mux.Config) -> (TlsConn, TlsConn)
+    needs { std.sys.Net }
+    fails { Error } {
+    let client: TlsConn = try {
+        TlsConn.new(move client_stream, .Client, cfg)?
+    } catch {
+        error => {
+            server_stream.close()
+            fail error
+        }
+    }
+    let server: TlsConn = try {
+        TlsConn.new(move server_stream, .Server, cfg)?
+    } catch {
+        error => {
+            client.close()
+            fail error
+        }
+    }
+    (client, server)
+}
+
+priv fn wrap_tcp_pair(move client_fd: std.os.Fd, move server_fd: std.os.Fd, cfg: ba.mux.Config) -> (TcpConn, TcpConn)
+    needs { std.sys.Net }
+    fails { Error } {
+    let client: TcpConn = try {
+        TcpConn.new(move client_fd, .Client, cfg)?
+    } catch {
+        error => {
+            std.sys.Net.close_quiet(move server_fd)
+            fail error
+        }
+    }
+    let server: TcpConn = try {
+        TcpConn.new(move server_fd, .Server, cfg)?
+    } catch {
+        error => {
+            client.close()
+            fail error
+        }
+    }
+    (client, server)
+}
+
+priv fn tls_open_from(move actor: TlsConn, move other: TlsConn) -> (TlsConn, TlsConn, ba.mux.StreamId)
+    needs { std.sys.Net }
+    fails { Error } {
+    let sid: ba.mux.StreamId = try {
+        actor.open_stream()?
+    } catch {
+        error => {
+            actor.close()
+            other.close()
+            fail error
+        }
+    }
+    (actor, other, sid)
+}
+
+priv fn tls_send_from(move actor: TlsConn, move other: TlsConn, sid: ba.mux.StreamId, data: [u8]) -> (TlsConn, TlsConn, u64)
+    needs { std.sys.Net }
+    fails { Error } {
+    let sent: u64 = try {
+        actor.send(sid, data)?
+    } catch {
+        error => {
+            actor.close()
+            other.close()
+            fail error
+        }
+    }
+    (actor, other, sent)
+}
+
+priv fn tls_finish_from(move actor: TlsConn, move other: TlsConn, sid: ba.mux.StreamId) -> (TlsConn, TlsConn)
+    needs { std.sys.Net }
+    fails { Error } {
+    try {
+        actor.finish_stream(sid)?
+    } catch {
+        error => {
+            actor.close()
+            other.close()
+            fail error
+        }
+    }
+    (actor, other)
+}
+
+priv fn tcp_open_from(move actor: TcpConn, move other: TcpConn) -> (TcpConn, TcpConn, ba.mux.StreamId)
+    needs { std.sys.Net }
+    fails { Error } {
+    let sid: ba.mux.StreamId = try {
+        actor.open_stream()?
+    } catch {
+        error => {
+            actor.close()
+            other.close()
+            fail error
+        }
+    }
+    (actor, other, sid)
+}
+
+priv fn tcp_send_from(move actor: TcpConn, move other: TcpConn, sid: ba.mux.StreamId, data: [u8]) -> (TcpConn, TcpConn, u64)
+    needs { std.sys.Net }
+    fails { Error } {
+    let sent: u64 = try {
+        actor.send(sid, data)?
+    } catch {
+        error => {
+            actor.close()
+            other.close()
+            fail error
+        }
+    }
+    (actor, other, sent)
+}
+
+priv fn tcp_grant_from(move actor: TcpConn, move other: TcpConn, sid: ba.mux.StreamId, delta: u32) -> (TcpConn, TcpConn)
+    needs { std.sys.Net }
+    fails { Error } {
+    try {
+        actor.grant_window(sid, delta)?
+    } catch {
+        error => {
+            actor.close()
+            other.close()
+            fail error
+        }
+    }
+    (actor, other)
+}
+
+priv fn tcp_finish_from(move actor: TcpConn, move other: TcpConn, sid: ba.mux.StreamId) -> (TcpConn, TcpConn)
+    needs { std.sys.Net }
+    fails { Error } {
+    try {
+        actor.finish_stream(sid)?
+    } catch {
+        error => {
+            actor.close()
+            other.close()
+            fail error
+        }
+    }
+    (actor, other)
+}
+
+priv fn tls_exchange(
+    move client_in: TlsConn,
+    move server_in: TlsConn,
+    store: ba.mux.MemoryStore,
+    request: ba.mux.BlobRequest,
+) -> (TlsConn, TlsConn, ba.mux.BlobResponse) needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    let (client, server, sid) = tls_open_from(move client_in, move server_in)?
+    let (nc, ns) = pump_tls_pair(move client, move server)?
+    client = nc
+    server = ns
+    let _ = drain_tls_events(mut server)
+    let request_wire: Vec<u8> = try {
+        request.encode()?
+    } catch {
+        error => {
+            client.close()
+            server.close()
+            fail Error.Mux { error }
+        }
+    }
+    let (nc_send, ns_send, sent) = tls_send_from(move client, move server, sid, request_wire.view_of())?
+    client = nc_send
+    server = ns_send
+    assert sent == request_wire.len()
+    let request_got: Vec<u8> = []
+    let tries: u64 = 0
+    while request_got.len() < request_wire.len() && tries < 64 {
+        let (nc2, ns2) = pump_tls_pair(move client, move server)?
+        client = nc2
+        server = ns2
+        let events = drain_tls_events(mut server)
+        request_got.push_bytes(events_data(events.view_of(), sid).view_of())
+        tries += 1
+    }
+    assert request_got.len() == request_wire.len()
+    let decoded_request: ba.mux.BlobRequest = try {
+        ba.mux.BlobRequest.decode(request_got.view_of())?
+    } catch {
+        error => {
+            client.close()
+            server.close()
+            fail Error.Mux { error }
+        }
+    }
+    let response: ba.mux.BlobResponse = store.response(decoded_request)
+    let response_wire: Vec<u8> = try {
+        response.encode()?
+    } catch {
+        error => {
+            client.close()
+            server.close()
+            fail Error.Mux { error }
+        }
+    }
+    let (ns_reply, nc_reply, sent_response) = tls_send_from(move server, move client, sid, response_wire.view_of())?
+    server = ns_reply
+    client = nc_reply
+    assert sent_response == response_wire.len()
+    let response_got: Vec<u8> = []
+    let tries2: u64 = 0
+    while response_got.len() < response_wire.len() && tries2 < 64 {
+        let (nc3, ns3) = pump_tls_pair(move client, move server)?
+        client = nc3
+        server = ns3
+        let events = drain_tls_events(mut client)
+        response_got.push_bytes(events_data(events.view_of(), sid).view_of())
+        tries2 += 1
+    }
+    assert response_got.len() == response_wire.len()
+    let decoded_response: ba.mux.BlobResponse = try {
+        ba.mux.BlobResponse.decode(response_got.view_of())?
+    } catch {
+        error => {
+            client.close()
+            server.close()
+            fail Error.Mux { error }
+        }
+    }
+    (client, server, decoded_response)
+}
+
+priv fn drive_tcp_to_end(move client: TcpConn) -> (TcpConn, bool)
+    needs { std.sys.Net, std.sys.Clock }
+    fails { Error } {
+    loop (left: u64 = 256, cur: TcpConn = client, ended: bool = false) {
+        if ended || left == 0 { break (cur, ended) }
+        let (next, flow) = cur.drive()
+        match move flow {
+            .Failed { .. } => {
+                next.close()
+                fail Error.Mux { error: ba.mux.Error.SessionFailed }
+            }
+            .Ended => break (next, true),
+            .Progress { .. } | .Blocked => {
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue(left - 1, next, false)
+            }
+        }
+    }
+}
+
+priv fn tls_finish_error(mut c: TlsConn, sid: ba.mux.StreamId) -> Option<Error> {
+    try {
+        c.finish_stream(sid)?
+        .None
+    } catch {
+        error => .Some(error),
+    }
+}
+
+test "TLS 1.3 loopback multiplexes concurrent bidirectional streams and half-closes" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+    let (client_stream, server_stream) = open_tls_pair()?
+    assert client_stream.alpn() == .Some("mux/1")
+    assert server_stream.alpn() == .Some("mux/1")
+    let cfg: ba.mux.Config = mux_test_config()
+    let (client, server) = wrap_tls_pair(move client_stream, move server_stream, cfg)?
+    assert client.role() is .Client && server.role() is .Server
+    assert !client.is_closed() && !client.is_failed() && !server.is_closed() && !server.is_failed()
+
+    let (nc_open1, ns_open1, c1) = tls_open_from(move client, move server)?
+    client = nc_open1
+    server = ns_open1
+    let (nc_open2, ns_open2, c2) = tls_open_from(move client, move server)?
+    client = nc_open2
+    server = ns_open2
+    let (ns_open3, nc_open3, s1) = tls_open_from(move server, move client)?
+    server = ns_open3
+    client = nc_open3
+    assert c1.raw == 1 && c2.raw == 3 && s1.raw == 2
+    let (nc, ns) = pump_tls_pair(move client, move server)?
+    client = nc
+    server = ns
+    let server_events = drain_tls_events(mut server)
+    assert events_has_opened(server_events.view_of(), c1)
+    assert events_has_opened(server_events.view_of(), c2)
+    let client_events = drain_tls_events(mut client)
+    assert events_has_opened(client_events.view_of(), s1)
+
+    let (nc_s1, ns_s1, n1) = tls_send_from(move client, move server, c1, b"hello-a")?
+    client = nc_s1
+    server = ns_s1
+    assert n1 == 7
+    let (ns_s2, nc_s2, n2) = tls_send_from(move server, move client, s1, b"hello-b")?
+    server = ns_s2
+    client = nc_s2
+    assert n2 == 7
+    let (nc_s3, ns_s3, n3) = tls_send_from(move client, move server, c2, b"stream-two")?
+    client = nc_s3
+    server = ns_s3
+    assert n3 == 10
+    let (ns_s4, nc_s4, n4) = tls_send_from(move server, move client, c1, b"reply-c1")?
+    server = ns_s4
+    client = nc_s4
+    assert n4 == 8
+    let (nc2, ns2) = pump_tls_pair(move client, move server)?
+    client = nc2
+    server = ns2
+    let se = drain_tls_events(mut server)
+    let ce = drain_tls_events(mut client)
+    assert std.bytes.eq(events_data(se.view_of(), c1).view_of(), b"hello-a")
+    assert std.bytes.eq(events_data(se.view_of(), c2).view_of(), b"stream-two")
+    assert std.bytes.eq(events_data(ce.view_of(), s1).view_of(), b"hello-b")
+    assert std.bytes.eq(events_data(ce.view_of(), c1).view_of(), b"reply-c1")
+
+    let (nc_f1, ns_f1) = tls_finish_from(move client, move server, c1)?
+    client = nc_f1
+    server = ns_f1
+    assert tls_finish_error(mut client, c1) == .Some(Error.Mux { error: ba.mux.Error.StreamClosed })
+    let (ns_f2, nc_f2) = tls_finish_from(move server, move client, c1)?
+    server = ns_f2
+    client = nc_f2
+    let (nc3, ns3) = pump_tls_pair(move client, move server)?
+    client = nc3
+    server = ns3
+    let se2 = drain_tls_events(mut server)
+    let ce2 = drain_tls_events(mut client)
+    assert events_has_finished(se2.view_of(), c1)
+    assert events_has_finished(ce2.view_of(), c1)
+
+    let (nc_f3, ns_f3) = tls_finish_from(move client, move server, s1)?
+    client = nc_f3
+    server = ns_f3
+    let (ns_f4, nc_f4) = tls_finish_from(move server, move client, s1)?
+    server = ns_f4
+    client = nc_f4
+    let (nc4, ns4) = pump_tls_pair(move client, move server)?
+    client = nc4
+    server = ns4
+    let se3 = drain_tls_events(mut server)
+    let ce3 = drain_tls_events(mut client)
+    assert events_has_finished(se3.view_of(), s1)
+    assert events_has_finished(ce3.view_of(), s1)
+
+    client.close()
+    server.close()
+    }
+}
+
+test "TLS 1.3 loopback transfers Bao-verified blobs, slices, outboards, and rejects bit flips" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+    let (client_stream, server_stream) = open_tls_pair()?
+    let cfg: ba.mux.Config = mux_test_config()
+    let (client, server) = wrap_tls_pair(move client_stream, move server_stream, cfg)?
+
+    let blob: Vec<u8> = Vec.with_capacity(5000)
+    for i in 0..5000 { blob.push_byte((i % 251).to_u8()) }
+    let server_store: ba.mux.MemoryStore = ba.mux.MemoryStore.new()
+    let hash: ba.mux.Digest = server_store.put(blob.view_of())
+    assert server_store.len() == 1
+
+    let (client_1, server_1, response) = tls_exchange(
+        move client,
+        move server,
+        server_store,
+        ba.mux.BlobRequest { kind: .Get, hash, offset: 0, len: 0 },
+    )?
+    assert response.status is .Found
+    assert std.bytes.eq(response.body.view_of(), blob.view_of())
+    let client_store: ba.mux.MemoryStore = ba.mux.MemoryStore.new()
+    let store_verify: Option<ba.mux.Error> = try {
+        client_store.verify_and_put(response.body.view_of(), hash)?
+        .None
+    } catch {
+        error => .Some(error),
+    }
+    match store_verify {
+        .Some(error) => {
+            client_1.close()
+            server_1.close()
+            fail Error.Mux { error }
+        }
+        .None => (),
+    }
+    assert client_store.contains(hash)
+    let fetched: Vec<u8> = match client_store.get(hash) {
+        .Some(data) => data,
+        .None => Vec.new<u8>(),
+    }
+    assert std.bytes.eq(fetched.view_of(), blob.view_of())
+
+    let (client_2, server_2, outboard_response) = tls_exchange(
+        move client_1,
+        move server_1,
+        server_store,
+        ba.mux.BlobRequest { kind: .Outboard, hash, offset: 0, len: 0 },
+    )?
+    assert outboard_response.status is .Found
+    assert std.bytes.eq(outboard_response.body.view_of(), ba.mux.encode_outboard(blob.view_of()).view_of())
+    let outboard_verify: Option<ba.mux.Error> = try {
+        ba.mux.verify_outboard(outboard_response.body.view_of(), blob.view_of(), hash)?
+        .None
+    } catch {
+        error => .Some(error),
+    }
+    match outboard_verify {
+        .Some(error) => {
+            client_2.close()
+            server_2.close()
+            fail Error.Mux { error }
+        }
+        .None => (),
+    }
+
+    let slice_request: ba.mux.BlobRequest = ba.mux.BlobRequest { kind: .Slice, hash, offset: 1500, len: 1250 }
+    let (mutating_client, mutating_server, slice_response) = tls_exchange(move client_2, move server_2, server_store, slice_request)?
+    assert slice_response.status is .Found
+    let decoded_slice: Vec<u8> = try {
+        ba.mux.decode_slice(slice_response.body.view_of(), hash, 1500, 1250)?
+    } catch {
+        error => {
+            mutating_client.close()
+            mutating_server.close()
+            fail Error.Mux { error }
+        }
+    }
+    assert std.bytes.eq(decoded_slice.view_of(), blob.view_of()[1500..2750])
+
+    let tampered: Vec<u8> = response.body.clone()
+    tampered[2000] ^= 1
+    let bad_put: Option<ba.mux.Error> = try {
+        client_store.verify_and_put(tampered.view_of(), hash)?
+        .None
+    } catch {
+        error => .Some(error),
+    }
+    match bad_put {
+        .Some(ba.mux.Error.BadHash { .. }) => assert true,
+        _ => assert false,
+    }
+    let mutating_tampered: Vec<u8> = outboard_response.body.clone()
+    mutating_tampered[12] ^= 1
+    let bad_outboard: Option<ba.mux.Error> = try {
+        ba.mux.verify_outboard(mutating_tampered.view_of(), blob.view_of(), hash)?
+        .None
+    } catch {
+        error => .Some(error),
+    }
+    match bad_outboard {
+        .Some(ba.mux.Error.BadHash { .. }) => assert true,
+        _ => assert false,
+    }
+    let combined: Vec<u8> = ba.mux.encode_combined(blob.view_of())
+    combined[3000] ^= 1
+    let bad_combined: Option<ba.mux.Error> = try {
+        let _ = ba.mux.decode_combined(combined.view_of(), hash)?
+        .None
+    } catch {
+        error => .Some(error),
+    }
+    match bad_combined {
+        .Some(ba.mux.Error.BadHash { .. }) => assert true,
+        _ => assert false,
+    }
+
+    mutating_client.close()
+    mutating_server.close()
+    }
+}
+
+test "raw TCP loopback multiplexes streams with flow control and clean GoAway EOF" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+    let (client_fd, server_fd) = tcp_pair()?
+    let cfg: ba.mux.Config = ba.mux.Config {
+        max_frame_size: 512,
+        initial_window: 1024,
+        max_window: 4096,
+        max_concurrent_streams: 8,
+    }
+    let (client, server) = wrap_tcp_pair(move client_fd, move server_fd, cfg)?
+    let (nc_open, ns_open, sid) = tcp_open_from(move client, move server)?
+    client = nc_open
+    server = ns_open
+    let (nc, ns) = pump_tcp_pair(move client, move server)?
+    client = nc
+    server = ns
+    let opened_events = drain_tcp_events(mut server)
+    assert events_has_opened(opened_events.view_of(), sid)
+
+    let data: Vec<u8> = Vec.with_capacity(1500)
+    for i in 0..1500 { data.push_byte((i % 251).to_u8()) }
+    let (nc_s1, ns_s1, first) = tcp_send_from(move client, move server, sid, data.view_of())?
+    client = nc_s1
+    server = ns_s1
+    assert first == 1024
+    let (nc2, ns2) = pump_tcp_pair(move client, move server)?
+    client = nc2
+    server = ns2
+    let first_events = drain_tcp_events(mut server)
+    let got_1 = events_data(first_events.view_of(), sid)
+    assert got_1.len() == 1024
+    assert std.bytes.eq(got_1.view_of(), data.view_of()[0..1024])
+
+    let (ns_g, nc_g) = tcp_grant_from(move server, move client, sid, 500)?
+    server = ns_g
+    client = nc_g
+    let reply: Vec<u8> = std.bytes.of_str("server-reply")
+    let (ns_r, nc_r, nreply) = tcp_send_from(move server, move client, sid, reply.view_of())?
+    server = ns_r
+    client = nc_r
+    assert nreply == reply.len()
+    let (nc3, ns3) = pump_tcp_pair(move client, move server)?
+    client = nc3
+    server = ns3
+    let client_events = drain_tcp_events(mut client)
+    assert events_window_delta(client_events.view_of(), sid) == 500
+    assert std.bytes.eq(events_data(client_events.view_of(), sid).view_of(), reply.view_of())
+
+    let (nc_s2, ns_s2, second) = tcp_send_from(move client, move server, sid, data.view_of()[1024..1500])?
+    client = nc_s2
+    server = ns_s2
+    assert second == 476
+    let (nc_f1, ns_f1) = tcp_finish_from(move client, move server, sid)?
+    client = nc_f1
+    server = ns_f1
+    let (nc4, ns4) = pump_tcp_pair(move client, move server)?
+    client = nc4
+    server = ns4
+    let second_events = drain_tcp_events(mut server)
+    let got_2 = events_data(second_events.view_of(), sid)
+    assert got_2.len() == 476
+    assert std.bytes.eq(got_2.view_of(), data.view_of()[1024..1500])
+    assert events_has_finished(second_events.view_of(), sid)
+    let (ns_f2, nc_f2) = tcp_finish_from(move server, move client, sid)?
+    server = ns_f2
+    client = nc_f2
+    let (nc5, ns5) = pump_tcp_pair(move client, move server)?
+    client = nc5
+    server = ns5
+    let finished_events = drain_tcp_events(mut client)
+    assert events_has_finished(finished_events.view_of(), sid)
+
+    server.close()
+    let (next_client, ended) = drive_tcp_to_end(move client)?
+    client = next_client
+    assert ended
+    let final_events = drain_tcp_events(mut client)
+    assert events_goaway_last(final_events.view_of()) == .Some(sid)
+    client.close()
+    }
+}
+
+test "relay_pump routes multi-frame batches between peers and rejects partial frames" {
+    let router: ba.mux.RelayRouter = ba.mux.RelayRouter.new(ba.mux.RelayConfig { max_frame_size: 4096, max_queue_frames: 8 })?
+    let a: ba.mux.PeerId = mux_test_peer(1)
+    let b: ba.mux.PeerId = mux_test_peer(2)
+    let register_a: Vec<u8> = ba.mux.RelayMessage.Register { peer_id: a }.encode()?
+    let register_b: Vec<u8> = ba.mux.RelayMessage.Register { peer_id: b }.encode()?
+    assert relay_pump(mut router, a, register_a.view_of())?.len() == 0
+    assert relay_pump(mut router, b, register_b.view_of())?.len() == 0
+    assert router.peer_count() == 2
+
+    let wire: Vec<u8> = []
+    let forward_1: Vec<u8> = ba.mux.RelayMessage.Forward { dst: b, payload: std.bytes.of_str("one") }.encode()?
+    let forward_2: Vec<u8> = ba.mux.RelayMessage.Forward { dst: b, payload: std.bytes.of_str("two") }.encode()?
+    let ping: Vec<u8> = ba.mux.RelayMessage.Ping { nonce: 77 }.encode()?
+    wire.push_bytes(forward_1.view_of())
+    wire.push_bytes(forward_2.view_of())
+    wire.push_bytes(ping.view_of())
+    let batches: Vec<RelayBatch> = relay_pump(mut router, a, wire.view_of())?
+    assert batches.len() == 2
+    let a_bytes: Vec<u8> = []
+    let b_bytes: Vec<u8> = []
+    for i in 0..batches.len() {
+        if batches[i].dst == a {
+            a_bytes.push_bytes(batches[i].bytes.view_of())
+        } else if batches[i].dst == b {
+            b_bytes.push_bytes(batches[i].bytes.view_of())
+        }
+    }
+    let (pong, pong_used) = ba.mux.RelayMessage.decode(a_bytes.view_of(), 4096)?
+    assert pong_used == a_bytes.len()
+    assert pong == ba.mux.RelayMessage.Pong { nonce: 77 }
+    let (deliver_1, used_1) = ba.mux.RelayMessage.decode(b_bytes.view_of(), 4096)?
+    let (deliver_2, used_2) = ba.mux.RelayMessage.decode(b_bytes.view_of()[used_1..b_bytes.len()], 4096)?
+    assert used_1 + used_2 == b_bytes.len()
+    assert deliver_1 == ba.mux.RelayMessage.Deliver { src: a, payload: std.bytes.of_str("one") }
+    assert deliver_2 == ba.mux.RelayMessage.Deliver { src: a, payload: std.bytes.of_str("two") }
+    assert router.pending(b) == .Some(0)
+
+    let partial: Vec<u8> = [1u8, 6, 0, 0, 0, 0, 0, 4]
+    let partial_error: Option<ba.mux.Error> = try {
+        let _ = relay_pump(mut router, a, partial.view_of())?
+        .None
+    } catch {
+        error => .Some(error),
+    }
+    assert partial_error == .Some(ba.mux.Error.Truncated)
+}
+
+test "FsStore stores, verifies, slices, serves, and removes blobs under MemFs" {
+    provide { std.sys.MemFs } {
+        let store: FsStore = FsStore.open("/mux-io-store")?
+        assert store.root() == "/mux-io-store"
+        let data: Vec<u8> = Vec.with_capacity(2500)
+        for i in 0..2500 { data.push_byte((i % 251).to_u8()) }
+        let digest: ba.mux.Digest = store.put(data.view_of())?
+        assert digest == ba.mux.Digest.from_blake3(data.view_of())
+        assert store.contains(digest)?
+        let fetched: Vec<u8> = match store.get(digest)? {
+            .Some(data) => data,
+            .None => Vec.new<u8>(),
+        }
+        assert std.bytes.eq(fetched.view_of(), data.view_of())
+        let path: str = std.path.join(store.root(), ba.mux.Digest.to_hex(digest))
+        assert std.sys.Fs.exists(path)?
+
+        let tampered: Vec<u8> = data.clone()
+        tampered[100] ^= 1
+        let bad: Option<Error> = try {
+            store.verify_and_put(tampered.view_of(), digest)?
+            .None
+        } catch {
+            error => .Some(error),
+        }
+        match bad {
+            .Some(Error.Mux { error: .BadHash { .. } }) => assert true,
+            _ => assert false,
+        }
+        assert !store.contains(ba.mux.Digest.from_blake3(tampered.view_of()))?
+
+        let second: Vec<u8> = std.bytes.of_str("second blob")
+        let second_digest: ba.mux.Digest = ba.mux.Digest.from_blake3(second.view_of())
+        store.verify_and_put(second.view_of(), second_digest)?
+        assert store.contains(second_digest)?
+        assert store.remove(second_digest)?
+        assert !store.contains(second_digest)?
+        assert !store.remove(second_digest)?
+
+        let outboard: Vec<u8> = match store.outboard(digest)? {
+            .Some(data) => data,
+            .None => Vec.new<u8>(),
+        }
+        assert std.bytes.eq(outboard.view_of(), ba.mux.encode_outboard(data.view_of()).view_of())
+        ba.mux.verify_outboard(outboard.view_of(), data.view_of(), digest)?
+        let missing_outboard: Option<Vec<u8>> = store.outboard(second_digest)?
+        assert missing_outboard.is_none()
+
+        let slice: Vec<u8> = store.extract_slice(digest, 1100, 700)?
+        let raw_slice: Vec<u8> = ba.mux.decode_slice(slice.view_of(), digest, 1100, 700)?
+        assert std.bytes.eq(raw_slice.view_of(), data.view_of()[1100..1800])
+        let missing: Option<Error> = try {
+            let _ = store.extract_slice(second_digest, 0, 1)?
+            .None
+        } catch {
+            error => .Some(error),
+        }
+        match missing {
+            .Some(Error.Mux { error: .BlobNotFound { .. } }) => assert true,
+            _ => assert false,
+        }
+
+        let get_resp: ba.mux.BlobResponse = store.response(ba.mux.BlobRequest { kind: .Get, hash: digest, offset: 0, len: 0 })?
+        assert get_resp.status is .Found && std.bytes.eq(get_resp.body.view_of(), data.view_of())
+        let missing_resp: ba.mux.BlobResponse = store.response(ba.mux.BlobRequest { kind: .Get, hash: second_digest, offset: 0, len: 0 })?
+        assert missing_resp.status is .NotFound && missing_resp.body.len() == 0
+        let has_resp: ba.mux.BlobResponse = store.response(ba.mux.BlobRequest { kind: .Has, hash: digest, offset: 0, len: 0 })?
+        assert has_resp.status is .Found && has_resp.body.len() == 0
+        let has_missing: ba.mux.BlobResponse = store.response(ba.mux.BlobRequest { kind: .Has, hash: second_digest, offset: 0, len: 0 })?
+        assert has_missing.status is .NotFound
+        let outboard_resp: ba.mux.BlobResponse = store.response(ba.mux.BlobRequest { kind: .Outboard, hash: digest, offset: 0, len: 0 })?
+        assert outboard_resp.status is .Found && std.bytes.eq(outboard_resp.body.view_of(), outboard.view_of())
+        let slice_resp: ba.mux.BlobResponse = store.response(ba.mux.BlobRequest { kind: .Slice, hash: digest, offset: 2048, len: 452 })?
+        assert slice_resp.status is .Found
+        let raw_resp_slice: Vec<u8> = ba.mux.decode_slice(slice_resp.body.view_of(), digest, 2048, 452)?
+        assert std.bytes.eq(raw_resp_slice.view_of(), data.view_of()[2048..2500])
+        let invalid_resp: ba.mux.BlobResponse = store.response(ba.mux.BlobRequest { kind: .Slice, hash: digest, offset: 2501, len: 10 })?
+        assert invalid_resp.status is .Invalid && invalid_resp.body.len() == 0
+        let slice_missing: ba.mux.BlobResponse = store.response(ba.mux.BlobRequest { kind: .Slice, hash: second_digest, offset: 0, len: 10 })?
+        assert slice_missing.status is .NotFound && slice_missing.body.len() == 0
+
+        assert store.remove(digest)?
+        assert store.get(digest)?.is_none() && !store.contains(digest)?
+    }
+}

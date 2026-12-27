@@ -1,0 +1,445 @@
+/// Sans-I/O stream-multiplexing session state machine.
+namespace ba.mux
+
+@derive(Copy, Eq, Show)
+priv struct StreamState {
+    priv send_window: u32
+    priv recv_window: u32
+    priv local_finished: bool
+    priv remote_finished: bool
+    priv reset: bool
+    priv active: bool
+}
+
+/// Incremental multiplexing endpoint with no transport or clock dependencies.
+pub struct Session {
+    priv role: Role
+    priv config: Config
+    priv closed: bool
+    priv failed: bool
+    priv read_buf: Vec<u8>
+    priv read_pos: u64
+    priv events: Vec<Event>
+    priv outgoing: Vec<u8>
+    priv streams: Map<u32, StreamState>
+    priv next_local_raw: u64
+    priv highest_peer_stream: u32
+    priv active_count: u64
+}
+
+/// Creates a session after validating its limits; both peers must share window settings.
+pub fn Session.new(role: Role, config: Config) -> Session fails { Error } {
+    config.validate()?
+    Session {
+        role,
+        config,
+        closed: false,
+        failed: false,
+        read_buf: [],
+        read_pos: 0,
+        events: [],
+        outgoing: [],
+        streams: Map.new<u32, StreamState>(),
+        next_local_raw: Role.first_stream_id(role).raw.to_u64(),
+        highest_peer_stream: 0,
+        active_count: 0,
+    }
+}
+
+/// The endpoint role that determines local stream-ID parity.
+pub fn Session.role(s: Session) -> Role { s.role }
+
+/// The validated limits and window defaults this session was created with.
+pub fn Session.config(s: Session) -> Config { s.config }
+
+/// Whether GoAway was sent or received and new streams are refused.
+pub fn Session.is_closed(s: Session) -> bool { s.closed }
+
+/// Whether a protocol or framing error put the session in its terminal failed state.
+pub fn Session.is_failed(s: Session) -> bool { s.failed }
+
+/// Bytes currently buffered as an incomplete frame.
+pub fn Session.buffered_read(s: Session) -> u64 { s.read_buf.len() - s.read_pos }
+
+/// Number of non-terminal, non-reset streams.
+pub fn Session.active_streams(s: Session) -> u64 { s.active_count }
+
+/// Returns the current send window of a known stream.
+pub fn Session.send_window(s: Session, stream_id: StreamId) -> Option<u32> {
+    match s.streams.get_view(stream_id.raw) {
+        .Some(st) => .Some(st.send_window),
+        .None => .None,
+    }
+}
+
+/// Returns the current receive window of a known stream.
+pub fn Session.recv_window(s: Session, stream_id: StreamId) -> Option<u32> {
+    match s.streams.get_view(stream_id.raw) {
+        .Some(st) => .Some(st.recv_window),
+        .None => .None,
+    }
+}
+
+/// Encodes and appends one frame to the outgoing queue.
+priv fn session_queue_frame(mut s: Session, f: Frame) fails { Error } {
+    let encoded: Vec<u8> = Frame.encode(f)?
+    s.outgoing.push_bytes(encoded.view_of())
+}
+
+/// Drains and returns all queued outgoing wire bytes in FIFO order.
+pub fn Session.take_outgoing(mut s: Session) -> Vec<u8> {
+    std.mem.take(mut s.outgoing)
+}
+
+/// Returns the oldest queued event, or `.None` when none are pending.
+pub fn Session.poll_event(mut s: Session) -> Option<Event> {
+    if s.events.is_empty() { return .None }
+    let ev: Event = s.events.remove(0) catch {
+        std.NotFound { .. } => return .None,
+    }
+    .Some(ev)
+}
+
+/// Queues an Open frame and allocates the next local-parity stream ID.
+pub fn Session.open_stream(mut s: Session) -> StreamId fails { Error } {
+    if s.failed { fail Error.SessionFailed }
+    if s.closed { fail Error.SessionClosed }
+    if s.active_count >= s.config.max_concurrent_streams.to_u64() {
+        fail Error.TooManyStreams { limit: s.config.max_concurrent_streams }
+    }
+    if s.next_local_raw > std.u32.MAX.to_u64() {
+        fail Error.InvalidStreamId { stream_id: 0 }
+    }
+    let raw: u32 = s.next_local_raw.to_u32()
+    s.next_local_raw += 2
+    let sid: StreamId = StreamId { raw }
+    let st: StreamState = StreamState {
+        send_window: s.config.initial_window,
+        recv_window: s.config.initial_window,
+        local_finished: false,
+        remote_finished: false,
+        reset: false,
+        active: true,
+    }
+    s.streams.insert(raw, st)
+    s.active_count += 1
+    session_queue_frame(mut s, Frame {
+        version: PROTOCOL_VERSION,
+        kind: .Open,
+        flags: 0,
+        stream_id: raw,
+        length: 0,
+        payload: [],
+    })?
+    sid
+}
+
+/// Accepts at most the send window and splits accepted bytes into Data frames.
+pub fn Session.send(mut s: Session, stream_id: StreamId, data: [u8]) -> u64 fails { Error } {
+    if s.failed { fail Error.SessionFailed }
+    let .Some(idx) = s.streams.index_of_opt(stream_id.raw) else {
+        fail Error.UnknownStream { stream_id }
+    }
+    let states: [StreamState] = s.streams.values_view_mut()
+    let st: StreamState = states[idx]
+    if st.reset { fail Error.StreamReset }
+    if st.local_finished { fail Error.StreamClosed }
+    if data.len() == 0 { return 0 }
+    if st.send_window == 0 { return 0 }
+    let n: u64 = std.num.min(data.len(), st.send_window.to_u64())
+    st.send_window = (st.send_window.to_u64() - n).to_u32()
+    states[idx] = st
+    let max_chunk: u64 = s.config.max_frame_size.to_u64()
+    let at: u64 = 0
+    while at < n {
+        let chunk: u64 = std.num.min(n - at, max_chunk)
+        let payload: Vec<u8> = std.slice.to_vec(data[at..at + chunk])
+        session_queue_frame(mut s, Frame {
+            version: PROTOCOL_VERSION,
+            kind: .Data,
+            flags: 0,
+            stream_id: stream_id.raw,
+            length: chunk.to_u32(),
+            payload: move payload,
+        })?
+        at += chunk
+    }
+    n
+}
+
+/// Queues Finish and half-closes the local write side.
+pub fn Session.finish_stream(mut s: Session, stream_id: StreamId) fails { Error } {
+    if s.failed { fail Error.SessionFailed }
+    let .Some(idx) = s.streams.index_of_opt(stream_id.raw) else {
+        fail Error.UnknownStream { stream_id }
+    }
+    let states: [StreamState] = s.streams.values_view_mut()
+    let st: StreamState = states[idx]
+    if st.reset { fail Error.StreamReset }
+    if st.local_finished { fail Error.StreamClosed }
+    st.local_finished = true
+    let terminal: bool = st.remote_finished
+    if terminal { st.active = false }
+    states[idx] = st
+    if terminal { s.active_count -= 1 }
+    session_queue_frame(mut s, Frame {
+        version: PROTOCOL_VERSION,
+        kind: .Finish,
+        flags: 0,
+        stream_id: stream_id.raw,
+        length: 0,
+        payload: [],
+    })?
+}
+
+/// Queues Reset with a 32-bit status code and marks the stream terminal.
+pub fn Session.reset_stream(mut s: Session, stream_id: StreamId, code: u32) fails { Error } {
+    if s.failed { fail Error.SessionFailed }
+    let .Some(idx) = s.streams.index_of_opt(stream_id.raw) else {
+        fail Error.UnknownStream { stream_id }
+    }
+    let states: [StreamState] = s.streams.values_view_mut()
+    let st: StreamState = states[idx]
+    if st.reset { fail Error.StreamReset }
+    let was_active: bool = st.active
+    st.reset = true
+    st.active = false
+    states[idx] = st
+    if was_active { s.active_count -= 1 }
+    session_queue_frame(mut s, Frame {
+        version: PROTOCOL_VERSION,
+        kind: .Reset,
+        flags: 0,
+        stream_id: stream_id.raw,
+        length: code,
+        payload: [],
+    })?
+}
+
+/// Adds receive-window credit and queues WindowUpdate.
+pub fn Session.grant_window(mut s: Session, stream_id: StreamId, delta: u32) fails { Error } {
+    if s.failed { fail Error.SessionFailed }
+    if delta == 0 { fail Error.InvalidLength { length: 0 } }
+    let .Some(idx) = s.streams.index_of_opt(stream_id.raw) else {
+        fail Error.UnknownStream { stream_id }
+    }
+    let max_window: u32 = s.config.max_window
+    let states: [StreamState] = s.streams.values_view_mut()
+    let st: StreamState = states[idx]
+    if st.reset { fail Error.StreamReset }
+    if !st.active { fail Error.StreamClosed }
+    let next: u64 = st.recv_window.to_u64() + delta.to_u64()
+    if next > max_window.to_u64() { fail Error.WindowExceeded }
+    st.recv_window = next.to_u32()
+    states[idx] = st
+    session_queue_frame(mut s, Frame {
+        version: PROTOCOL_VERSION,
+        kind: .WindowUpdate,
+        flags: 0,
+        stream_id: stream_id.raw,
+        length: delta,
+        payload: [],
+    })?
+}
+
+/// Queues a Ping whose nonce is carried in the stream_id field.
+pub fn Session.ping(mut s: Session, nonce: u32) fails { Error } {
+    if s.failed { fail Error.SessionFailed }
+    session_queue_frame(mut s, Frame {
+        version: PROTOCOL_VERSION,
+        kind: .Ping,
+        flags: 0,
+        stream_id: nonce,
+        length: 0,
+        payload: [],
+    })?
+}
+
+/// Queues GoAway with the highest accepted peer stream ID and stops new local streams.
+pub fn Session.close(mut s: Session) {
+    if s.closed || s.failed { return }
+    let frame: Frame = Frame {
+        version: PROTOCOL_VERSION,
+        kind: .GoAway,
+        flags: 0,
+        stream_id: s.highest_peer_stream,
+        length: 0,
+        payload: [],
+    }
+    let encoded: Vec<u8> = Frame.encode(frame) ?? []
+    s.outgoing.push_bytes(encoded.view_of())
+    s.closed = true
+}
+
+priv fn session_on_open(mut s: Session, raw: u32) fails { Error } {
+    let sid: StreamId = StreamId { raw }
+    if s.closed { fail Error.SessionClosed }
+    if raw == 0 || !Role.is_remote_stream(s.role, sid) {
+        fail Error.InvalidStreamId { stream_id: raw }
+    }
+    if s.streams.contains(raw) { fail Error.StreamExists { stream_id: sid } }
+    if raw <= s.highest_peer_stream { fail Error.InvalidStreamId { stream_id: raw } }
+    if s.active_count >= s.config.max_concurrent_streams.to_u64() {
+        fail Error.TooManyStreams { limit: s.config.max_concurrent_streams }
+    }
+    s.highest_peer_stream = raw
+    let st: StreamState = StreamState {
+        send_window: s.config.initial_window,
+        recv_window: s.config.initial_window,
+        local_finished: false,
+        remote_finished: false,
+        reset: false,
+        active: true,
+    }
+    s.streams.insert(raw, st)
+    s.active_count += 1
+    s.events.push(.StreamOpened { stream_id: sid })
+}
+
+priv fn session_on_data(mut s: Session, raw: u32, move data: Vec<u8>) fails { Error } {
+    let sid: StreamId = StreamId { raw }
+    let .Some(idx) = s.streams.index_of_opt(raw) else {
+        fail Error.UnknownStream { stream_id: sid }
+    }
+    let states: [StreamState] = s.streams.values_view_mut()
+    let st: StreamState = states[idx]
+    if st.reset { return }
+    if st.remote_finished || !st.active { fail Error.StreamClosed }
+    if data.len() > st.recv_window.to_u64() { fail Error.FlowControl }
+    st.recv_window = st.recv_window - data.len().to_u32()
+    states[idx] = st
+    s.events.push(.Data { stream_id: sid, data: move data })
+}
+
+priv fn session_on_window_update(mut s: Session, raw: u32, delta: u32) fails { Error } {
+    let sid: StreamId = StreamId { raw }
+    let .Some(idx) = s.streams.index_of_opt(raw) else {
+        fail Error.UnknownStream { stream_id: sid }
+    }
+    let max_window: u64 = s.config.max_window.to_u64()
+    let states: [StreamState] = s.streams.values_view_mut()
+    let st: StreamState = states[idx]
+    if st.reset { return }
+    if !st.active { fail Error.StreamClosed }
+    let next: u64 = st.send_window.to_u64() + delta.to_u64()
+    if next > max_window { fail Error.WindowExceeded }
+    st.send_window = next.to_u32()
+    states[idx] = st
+    s.events.push(.WindowUpdated { stream_id: sid, delta })
+}
+
+priv fn session_on_finish(mut s: Session, raw: u32) fails { Error } {
+    let sid: StreamId = StreamId { raw }
+    let .Some(idx) = s.streams.index_of_opt(raw) else {
+        fail Error.UnknownStream { stream_id: sid }
+    }
+    let states: [StreamState] = s.streams.values_view_mut()
+    let st: StreamState = states[idx]
+    if st.reset { return }
+    if st.remote_finished { fail Error.StreamClosed }
+    st.remote_finished = true
+    let terminal: bool = st.local_finished
+    if terminal { st.active = false }
+    states[idx] = st
+    if terminal { s.active_count -= 1 }
+    s.events.push(.StreamFinished { stream_id: sid })
+}
+
+priv fn session_on_reset(mut s: Session, raw: u32, code: u32) fails { Error } {
+    let sid: StreamId = StreamId { raw }
+    let .Some(idx) = s.streams.index_of_opt(raw) else {
+        fail Error.UnknownStream { stream_id: sid }
+    }
+    let states: [StreamState] = s.streams.values_view_mut()
+    let st: StreamState = states[idx]
+    if st.reset { return }
+    let was_active: bool = st.active
+    st.reset = true
+    st.active = false
+    states[idx] = st
+    if was_active { s.active_count -= 1 }
+    s.events.push(.StreamReset { stream_id: sid, code })
+}
+
+priv fn session_on_ping(mut s: Session, nonce: u32) fails { Error } {
+    session_queue_frame(mut s, Frame {
+        version: PROTOCOL_VERSION,
+        kind: .Pong,
+        flags: 0,
+        stream_id: nonce,
+        length: 0,
+        payload: [],
+    })?
+    s.events.push(.PingReceived { nonce })
+}
+
+priv fn session_on_pong(mut s: Session, nonce: u32) {
+    s.events.push(.PongReceived { nonce })
+}
+
+priv fn session_on_goaway(mut s: Session, last_raw: u32, code: u32) {
+    s.closed = true
+    s.events.push(.GoAway {
+        last_stream_id: StreamId { raw: last_raw },
+        code,
+    })
+}
+
+priv fn session_handle_frame(mut s: Session, move f: Frame) fails { Error } {
+    let Frame { kind, stream_id, length, payload, .. } = move f
+    match kind {
+        .Open => session_on_open(mut s, stream_id)?,
+        .Data => session_on_data(mut s, stream_id, move payload)?,
+        .WindowUpdate => session_on_window_update(mut s, stream_id, length)?,
+        .Finish => session_on_finish(mut s, stream_id)?,
+        .Reset => session_on_reset(mut s, stream_id, length)?,
+        .Ping => session_on_ping(mut s, stream_id)?,
+        .Pong => session_on_pong(mut s, stream_id),
+        .GoAway => session_on_goaway(mut s, stream_id, length),
+    }
+}
+
+priv fn session_feed_parse(mut s: Session, bytes: [u8]) fails { Error } {
+    if bytes.len() > 0 { s.read_buf.push_bytes(bytes) }
+    loop {
+        let available: u64 = s.read_buf.len() - s.read_pos
+        if available < HEADER_LEN { break }
+        let total: u64 = {
+            let view: [u8] = s.read_buf.view_of()
+            frame_wire_len(view[s.read_pos..], s.config.max_frame_size)?
+        }
+        if available < total { break }
+        let frame: Frame = {
+            let view: [u8] = s.read_buf.view_of()
+            Frame.decode(view[s.read_pos..s.read_pos + total], s.config.max_frame_size)?
+        }
+        s.read_pos += total
+        session_handle_frame(mut s, move frame)?
+    }
+    session_compact_read(mut s)
+}
+
+/// Drops consumed bytes from the read buffer while keeping any incomplete trailing frame.
+priv fn session_compact_read(mut s: Session) {
+    if s.read_pos == s.read_buf.len() {
+        s.read_buf.clear()
+        s.read_pos = 0
+    } else if s.read_pos > 0 {
+        s.read_buf.drop_front(s.read_pos)
+        s.read_pos = 0
+    }
+}
+
+/// Consumes complete frames from arbitrary byte fragments; buffers partial frames for later.
+pub fn Session.feed(mut s: Session, bytes: [u8]) fails { Error } {
+    if s.failed { fail Error.SessionFailed }
+    try {
+        session_feed_parse(mut s, bytes)?
+    } catch {
+        error => {
+            s.failed = true
+            session_compact_read(mut s)
+            fail error
+        }
+    }
+}
