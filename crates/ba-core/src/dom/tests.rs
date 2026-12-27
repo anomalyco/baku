@@ -535,3 +535,48 @@ fn lamp_spread_and_temperature_and_is_dirty_work() -> Result<()> {
     assert!(!engine.is_dirty());
     Ok(())
 }
+
+#[test]
+fn strip_fluid_trailer_accepts_basim001_v1_and_v2_with_actors() -> Result<()> {
+    fn wrap_basim(blend: &[u8], payload: &[u8], version: u32, declared_blend_len: u64) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&version.to_le_bytes());
+        body.extend_from_slice(&declared_blend_len.to_le_bytes());
+        // Minimal trailing index bytes (e.g. empty/actor track counts).
+        body.extend_from_slice(&[0u8; 16]);
+        let mut out = Vec::with_capacity(blend.len() + payload.len() + body.len() + 12);
+        out.extend_from_slice(blend);
+        out.extend_from_slice(payload);
+        out.extend_from_slice(&body);
+        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        out.extend_from_slice(b"BASIM001");
+        out
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let base_path = dir.path().join("base.blend");
+    let mut engine = NativeEngine::init_default(false)?;
+    engine.file_save(&base_path, false, false)?;
+    let blend = std::fs::read(&base_path).unwrap();
+    let actor_blob = b"FAKE_BAKED_ACTOR_EVAL_PAYLOAD";
+
+    let v1 = wrap_basim(&blend, actor_blob, 1, blend.len() as u64);
+    assert_eq!(super::strip_fluid_trailer(&v1), blend.as_slice());
+
+    let v2 = wrap_basim(&blend, actor_blob, 2, blend.len() as u64);
+    assert_eq!(super::strip_fluid_trailer(&v2), blend.as_slice());
+
+    // Unknown version and out-of-bounds blend prefix are left untouched.
+    let v3 = wrap_basim(&blend, actor_blob, 3, blend.len() as u64);
+    assert_eq!(super::strip_fluid_trailer(&v3).len(), v3.len());
+    let oob = wrap_basim(&blend, actor_blob, 2, (blend.len() + actor_blob.len() + 1) as u64);
+    assert_eq!(super::strip_fluid_trailer(&oob).len(), oob.len());
+
+    // Opening a real .blend carrying a BASIM001 v2 trailer must succeed
+    // instead of failing in ba-blend with `invalid blend: bad end block`.
+    let v2_path = dir.path().join("baked_actors.blend");
+    std::fs::write(&v2_path, &v2).unwrap();
+    let mut reopened = NativeEngine::init_default(false)?;
+    reopened.file_open_copy(&v2_path)?;
+    Ok(())
+}
