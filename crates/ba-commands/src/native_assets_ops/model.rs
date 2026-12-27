@@ -513,6 +513,15 @@ pub enum LightKind {
     Area,
 }
 
+/// A node with no mesh, camera or light: a glTF empty, kept so a skeleton
+/// or clip library can round-trip without a skinned mesh.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Empty {
+    pub name: String,
+    /// Object to world, three rows of four.
+    pub transform: [f32; 12],
+}
+
 /// A light shining down its local -Z.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Light {
@@ -554,6 +563,7 @@ pub enum Target {
     Mesh(usize),
     Camera(usize),
     Light(usize),
+    Empty(usize),
 }
 
 /// An object's world transform at each whole frame from `first_frame` on.
@@ -608,6 +618,7 @@ pub struct Model {
     pub meshes: Vec<Mesh>,
     pub cameras: Vec<Camera>,
     pub lights: Vec<Light>,
+    pub empties: Vec<Empty>,
     pub skins: Vec<Skin>,
     /// The name of each animation the motions belong to; the first is the
     /// one the objects play.

@@ -3018,6 +3018,103 @@ fn skinned_gltf() -> Vec<u8> {
 }
 
 #[test]
+fn gltf_skeleton_without_a_mesh_imports_empties_and_actions() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("moves.gltf");
+    std::fs::write(
+        &path,
+        json!({
+            "asset": {"version": "2.0"},
+            "scene": 0,
+            "scenes": [{"nodes": [0]}],
+            "nodes": [
+                {"name": "Root", "children": [1]},
+                {"name": "Bone", "translation": [0.0, 1.0, 0.0]}
+            ],
+            "animations": [{
+                "name": "Wave",
+                "samplers": [{
+                    "input": 0,
+                    "output": 1,
+                    "interpolation": "LINEAR"
+                }],
+                "channels": [{
+                    "sampler": 0,
+                    "target": {"node": 1, "path": "translation"}
+                }]
+            }],
+            "accessors": [
+                {"bufferView": 0, "componentType": 5126, "count": 2, "type": "SCALAR",
+                    "min": [0.0], "max": [1.0]},
+                {"bufferView": 1, "componentType": 5126, "count": 2, "type": "VEC3"}
+            ],
+            "bufferViews": [
+                {"buffer": 0, "byteOffset": 0, "byteLength": 8},
+                {"buffer": 0, "byteOffset": 8, "byteLength": 24}
+            ],
+            "buffers": [{
+                "byteLength": 32,
+                "uri": "data:application/octet-stream;base64,AAAAAAAAgD8AAAAAAACAPwAAAAAAAAAAAAAAQAAAAAA="
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut engine = NativeEngine::new().unwrap();
+    let imported = run(&mut engine, "asset.import", json!({"path": text(&path)})).unwrap();
+    assert_eq!(imported["datablocks"]["objects"], json!(["Root", "Bone"]));
+    assert!(
+        imported["datablocks"]["actions"]
+            .as_array()
+            .is_some_and(|actions| !actions.is_empty()),
+        "{imported}"
+    );
+    let bone = engine.find(Kind::Object, "Bone").unwrap();
+    assert_eq!(engine.value(bone).unwrap().int("type"), 0);
+    let root = engine.find(Kind::Object, "Root").unwrap();
+    assert_eq!(engine.value(root).unwrap().int("type"), 0);
+    let out = dir.path().join("out.glb");
+    run(
+        &mut engine,
+        "asset.export",
+        json!({"path": text(&out), "export_animations": true}),
+    )
+    .unwrap();
+    let again = gltf::read(&std::fs::read(&out).unwrap(), &|_| Err("no files".into())).unwrap();
+    assert_eq!(again.empties.len(), 2, "{again:?}");
+    assert!(
+        again.empties.iter().any(|empty| empty.name == "Bone"),
+        "{:?}",
+        again.empties
+    );
+    assert!(
+        again
+            .motions
+            .iter()
+            .any(|motion| matches!(motion.target, model::Target::Empty(_))),
+        "{:?}",
+        again.motions
+    );
+}
+
+#[test]
+fn gltf_skin_without_a_mesh_imports_as_an_armature() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut document: Value = serde_json::from_slice(&skinned_gltf()).unwrap();
+    document["scenes"][0]["nodes"] = json!([1]);
+    document["nodes"][0] = json!({"name": "Strip"});
+    document.as_object_mut().unwrap().remove("meshes");
+    let path = dir.path().join("rig.gltf");
+    std::fs::write(&path, document.to_string()).unwrap();
+    let mut engine = NativeEngine::new().unwrap();
+    let imported = run(&mut engine, "asset.import", json!({"path": text(&path)})).unwrap();
+    assert_eq!(imported["datablocks"]["armatures"], json!(["Rig"]));
+    let rig = engine.find(Kind::Object, "Rig").unwrap();
+    let armature = engine.ptr(rig, "data").unwrap().unwrap();
+    assert_eq!(engine.bones(armature).unwrap().len(), 2);
+}
+
+#[test]
 fn gltf_skin_is_imported_as_an_armature_with_weights() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("strip.gltf");
