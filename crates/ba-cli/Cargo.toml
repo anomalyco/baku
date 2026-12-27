@@ -20,6 +20,7 @@ path = "src/main.rs"
 [dependencies]
 ba-commands = { path = "../ba-commands", default-features = false }
 ba-core = { path = "../ba-core", default-features = false }
+ba-ext = { path = "../ba-ext" }
 log = { version = "0.4", features = ["max_level_info"], optional = true }
 time = { version = "0.3", features = ["formatting"], optional = true }
 url = { version = "2", optional = true }

@@ -133,11 +133,16 @@ pub fn help() -> i32 {
 pub fn guide(globals: &Globals, args: &[String]) -> i32 {
     if args.is_empty() {
         output::print_text(STUDIO);
+        let ext_section = crate::shape_guide::extension_guides_section();
+        if !ext_section.is_empty() {
+            output::print_text(&ext_section);
+            output::print_text("\n");
+        }
         output::print_text(&ba_spec::guide::guide());
         return 0;
     }
     if args.iter().any(|a| a == "--list" || a == "-l") {
-        output::print_text(crate::shape_guide::manifest());
+        output::print_text(&crate::shape_guide::manifest_with_extensions());
         return 0;
     }
     if args.len() == 1
@@ -177,16 +182,37 @@ fn topic(name: &str) -> Result<String, CliError> {
     if let Some((_, block)) = topics().find(|(title, _)| title.eq_ignore_ascii_case(key)) {
         return Ok(format!("{block}\n"));
     }
+    let ext_guides = crate::shape_guide::discover_extension_guides();
+    if let Some(guide) = ba_ext::native_v2::find_guide(&ext_guides, name) {
+        return std::fs::read_to_string(&guide.path).map_err(|err| {
+            CliError::internal(format!(
+                "Failed to read guide for extension '{}' at {}: {err}",
+                guide.id,
+                guide.path.display()
+            ))
+        });
+    }
     let names = topics()
         .map(|(title, _)| title)
         .chain(local)
         .chain(["Renders"])
         .collect::<Vec<_>>();
+    let mut hint = format!(
+        "Sections: {}. Topics: {}.",
+        crate::shape_guide::SECTION_NAMES.join(", "),
+        names.join("; ")
+    );
+    if !ext_guides.is_empty() {
+        let ext_ids: Vec<&str> = ext_guides.iter().map(|g| g.id.as_str()).collect();
+        hint.push_str(&format!(
+            " Installed extension guides: {}.",
+            ext_ids.join(", ")
+        ));
+    }
+    hint.push_str(" Try ba guide --list, ba commands or ba search <words>.");
     Err(
-        CliError::unknown_command(format!("Unknown topic or command '{name}'")).with_hint(format!(
-            "Topics: {}. Try ba commands or ba search <words>.",
-            names.join("; ")
-        )),
+        CliError::unknown_command(format!("error[BA401]: Unknown topic or command '{name}'"))
+            .with_hint(hint),
     )
 }
 

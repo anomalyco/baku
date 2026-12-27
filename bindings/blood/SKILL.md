@@ -27,6 +27,8 @@ ba commands | ba search <q>   # Full CLI/MCP command index
 ba describe <cmd> [--full]    # Command signature, schema & examples
 ```
 
+Installed extensions: run `ba guide --list` and `ba guide <extension-id>` to read any installed extension's own guide.
+
 ## Quick start (single-command loop)
 
 ```blood
