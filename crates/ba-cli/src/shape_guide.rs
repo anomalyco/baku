@@ -94,21 +94,32 @@ SHADER GRAPH (baku.MatGraph & baku.ShaderNode — 134 Cycles nodes):
   // Outputs: g.output("surface", node, "BSDF") / "volume" / "displacement"
   // In-place Principled tweaks: m.set_base_color(r,g,b), m.set_metallic(v), m.set_roughness(v), m.set_emission(...)
 
+BUILT-IN GPU PHYSICS & LOOKDEV RULE:
+  Always use Baku's built-in GPU solvers & optimized materials — never hand-write slow un-gated SSS
+  snow shaders, fake fluid meshes, or hand-rolled snow-fluid interaction/stain masks from scratch:
+  s.snow() + s.snow_look(), s.liquid() + baku.liquid(...), s.couple_snow_liquid() / s.snow_liquid_coupling(),
+  o.hair() / o.hair_groom() / o.fur_children(), o.cloth() / o.garment() / s.wardrobe(), o.soft_body().
+
 FLUID (baku.Fluid — native GPU APIC/FLIP + Beer-Lambert optics):
-  Leave `material: .None` for automatic multi-node Beer-Lambert blood/water shading.
+  Leave `material: .None` for automatic multi-node Beer-Lambert shading (camera-ray-gated SSS on turbid presets).
+  Presets: baku.liquid(.Water|.ArterialBlood|.ThickBlood|.Honey|.Oil|.Milk|.Slime|.Ooze|.Mercury).
   let burst = baku.Fluid {
+      look: baku.liquid(.ArterialBlood),
       min: [-1.0, -1.0, 0.0], max: [1.5, 1.0, 1.8], grid: [160, 144, 128],
       velocity: [0.85, 0.0, 4.2], radius: 0.055, first: 0, last: 6,
   }
-  s.blood_jet(burst.at(0.0, 0.0, 0.62).air_shear(140.0, 1.5, 0.30))?
-  // Also: s.liquid(fluid), s.jet(preset, fluid), s.blood_rain(rain), s.vdb_smoke(smoke), s.smoke_ex(smoke_ex)
+  s.liquid(burst.at(0.0, 0.0, 0.62).air_shear(140.0, 1.5, 0.30))?
+  // Also: s.jet(fluid), s.blood_jet(fluid), s.rain(rain), s.blood_rain(rain), s.vdb_smoke(smoke), s.smoke_ex(smoke_ex)
 
 SNOW (baku.Snow — native GPU MPM snow):
   Build and key all solid meshes first, then call `s.snow(baku.Snow { ... })?` last.
   Presets: baku.snow_powder(), baku.snow_packed(), baku.snow_slush(), baku.snow_crust().
   Solids:  baku.SnowSolid.mesh(obj).with_grip(0.35, 60.0) | .plane_z(0.0) | .box(...) | .sphere(...) | .capsule(...)
-  Stats:   s.snow_stats(idx), s.snow_contact(idx, solid_idx), s.snow_material("Snow", 1.0, 0.03)
-  Coupling: s.couple_snow_liquid(true), s.snow_liquid_coupling(baku.SnowLiquidCoupling { ... })
+  Look:    let snow_mat = s.snow_look()?  // shared camera-ray-SSS-gated Snow.Look for static terrain/banks/boughs
+           // alias: baku.snow_material(s); custom copy: s.snow_material("Snow", 1.0, 0.03)
+           // optional zero-default point attrs: snow_stain (RGBA), snow_stain_fac, snow_wet, snow_grit
+  Stats:   s.snow_stats(idx), s.snow_contact(idx, solid_idx)
+  Coupling: auto-enabled on overlapping s.snow + s.liquid; s.couple_snow_liquid(true), s.snow_liquid_coupling(baku.SnowLiquidCoupling { ... })
   Export:  s.snow_materialize(idx, frame, "SnowMesh"), s.snow_bake_maps(idx, frame, baku.SnowBakeOptions { ... })
   See `ba guide snow`.
 
@@ -415,7 +426,16 @@ BUILD (declare after all solids are keyed; frame n matches film frame n):
   Solids: baku.SnowSolid.mesh(o).with_grip(friction,adhesion) | .plane_z(z) | .plane(point,normal) |
           .box(center,half_extents) | .sphere(center,r) | .capsule(a,b,r) |
           .cylinder(center,r,half_height); .with_shell(shell) adds a bonded crust.
-  Stats & look: s.snow_stats(idx), s.snow_contact(idx, solid_idx), s.snow_material("Snow", 1.0, 0.03).
+  Stats: s.snow_stats(idx), s.snow_contact(idx, solid_idx).
+  Shared look (static terrain, banks & boughs):
+    let snow_mat = s.snow_look()?   // or baku.snow_material(s); creates/reuses built-in "Snow.Look"
+    let _ = ground.mat(snow_mat)?   // matches ba-snow-gpu seamlessly in one call
+    Snow.Look gates Random-Walk SSS to camera rays (fast diffuse bounces) and uses additive
+    multi-scale distance-aware sparkle (Add Shader, no dark specks, survives OIDN).
+    Optional zero-default point attributes on static meshes: snow_stain (RGBA, or RGB w/ alpha 0
+    + snow_stain_fac 0..1), snow_wet (0..1 darkening/roughness/coat), snow_grit (0..1 dirt + bump).
+    For a separate editable copy with custom grain/sparkle: s.snow_material("Snow", 1.0, 0.03).
+    Never hand-write slow un-gated SSS snow shaders from scratch.
   Solved snow renders directly in s.render, render.frame, render.contact_sheet, render.sequence, farm renders, and reopened .blend saves (no per-frame snow_materialize needed). Omit cache for an automatic session .bsnow cache (saved to blendcache_<name>/snow on session.save), or set cache: "path" for an explicit shared folder; leave look alone for the built-in snow shader.
 
 SNOW-LIQUID COUPLING (two-way GPU, auto-enabled when snow and liquid overlap):
@@ -425,7 +445,8 @@ SNOW-LIQUID COUPLING (two-way GPU, auto-enabled when snow and liquid overlap):
       liquid_temp_c: 37.0 })?
   Infiltration uses Darcy-Richards permeability; Stefan enthalpy melts warm liquid into 0 C
   meltwater, refreezes sub-zero liquid into snow_glaze, darkens wet snow (snow_state.b) and
-  stains pigmented liquid (snow_stain). Disable with s.couple_snow_liquid(false)?.
+  stains pigmented liquid (snow_stain) — all rendered automatically by Snow.Look with zero
+  custom shader hacks or fake stain masks. Disable with s.couple_snow_liquid(false)?.
 
 MATERIALIZE & BAKE MAPS:
   let mesh = s.snow_materialize(idx, frame, "SnowMesh")?
@@ -459,8 +480,12 @@ LIQUID JET / BLOOD JET (leave material: .None for automatic multi-node Beer-Lamb
   Multi-emitter: s.liquid(baku.Fluid { emitters: [baku.FluidEmitter.jet(origin, velocity, radius, first, last)],
       colliders: [baku.FluidCollider.mesh(obj, true).with_adhesion(24.0)] })?; emitters also offer
       .box, .sphere, .cylinder, .mesh, .mesh_surface, .crown_ring and .wall_splat.
-  Leave material: .None; ArterialBlood/ThickBlood build the complete blood shader graph.
-  Registry colliders explicitly; mesh colliders freeze their world pose. Frame 0 is initial state.
+  Leave material: .None; presets build the complete Beer-Lambert shader graph (with camera-ray-gated
+  Random-Walk SSS on turbid presets). Never fake fluids with static primitive spheres/meshes.
+  Snow interaction: overlapping s.liquid() and s.snow() auto-couple two-way on GPU (wetting, melting,
+  refreezing, and snow_stain wicking rendered directly by Snow.Look); tune via
+  s.couple_snow_liquid(true) / s.snow_liquid_coupling(baku.SnowLiquidCoupling { ... }) (ba guide snow).
+  Register colliders explicitly; mesh colliders freeze their world pose. Frame 0 is initial state.
 
 RAIN, RECEIVERS & GLASS (leave material: .None; receivers are native layers):
   s.blood_rain(baku.Rain {
@@ -928,6 +953,25 @@ mod tests {
         for alias in ["liquid", "smoke", "rain"] {
             assert!(lookup(alias).is_some(), "fluid alias {alias} missing");
         }
+        let snow_doc = lookup("snow").expect("ba guide snow must exist");
+        for needle in [
+            "s.snow_look()",
+            "baku.snow_material(s)",
+            "Snow.Look",
+            "snow_stain_fac",
+            "snow_wet",
+            "snow_grit",
+            "s.couple_snow_liquid(true)",
+            "s.snow_liquid_coupling(",
+        ] {
+            assert!(snow_doc.contains(needle), "ba guide snow missing {needle:?}");
+        }
+        let fluid_doc = lookup("fluid").expect("ba guide fluid must exist");
+        for needle in ["baku.liquid(", "s.couple_snow_liquid(true)", "s.snow_liquid_coupling("] {
+            assert!(fluid_doc.contains(needle), "ba guide fluid missing {needle:?}");
+        }
+        assert!(blood.contains("s.snow_look()"), "ba guide blood missing s.snow_look()");
+        assert!(blood.contains("baku.liquid("), "ba guide blood missing baku.liquid(");
         assert!(
             list.lines().any(|l| l.trim_start().starts_with("farm ")),
             "farm must be listed in ba guide --list: {list}"

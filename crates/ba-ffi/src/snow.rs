@@ -45,6 +45,15 @@ pub mod snow_recipe {
     pub const SUBSURFACE_RADIUS: [f32; 3] = [0.55, 0.76, 1.0];
     pub const SPECULAR: f32 = 0.32;
     pub const VORONOI_SCALE: f32 = 1250.0;
+    /// Medium- and far-distance sparkle crystal scales (m^-1) so glints stay
+    /// visible across camera distances without vanishing under OIDN.
+    pub const VORONOI_SCALE_MID: f32 = 220.0;
+    pub const VORONOI_SCALE_FAR: f32 = 42.0;
+    /// View-distance crossfade bands (metres) for near -> mid -> far sparkle.
+    pub const SPARKLE_MID_DIST: [f32; 2] = [1.5, 5.0];
+    pub const SPARKLE_FAR_DIST: [f32; 2] = [8.0, 22.0];
+    /// Dark road-grit / dirt albedo blended in by the optional `snow_grit` attribute.
+    pub const GRIT_COLOR: [f32; 3] = [0.065, 0.058, 0.050];
     pub const TILT_CENTER: [f32; 3] = [0.5, 0.5, 0.5];
     pub const FACET_SCALE: f32 = 1.5;
     pub const SPARKLE_WIDTH: f32 = 0.004;
@@ -1173,14 +1182,38 @@ fn built_snow_graph(d: &mut Document, grain: f32, sparkle: f32) -> Result<Materi
     };
 
     // Multi-phase porous snow / wet-snow / stained-slush / refrozen-glaze optics:
-    //   - `snow_state.b` = pore-water saturation S_w in [0, 1] (0.05 base for packed snow)
-    //   - `snow_stain`   = (linear pigment RGB, stain_amount A in [0, 1])
-    //   - `snow_glaze.r` = refrozen ice glaze G in [0, 1]
-    // All three default to 0 on static meshes without attributes -> crisp bright white snow!
+    //   - `snow_state.b`   = pore-water saturation S_w in [0, 1] (0.05 base for packed snow)
+    //   - `snow_stain`     = (linear pigment RGB, stain_amount A in [0, 1])
+    //   - `snow_stain_fac` = optional scalar stain factor in [0, 1] (for static terrain)
+    //   - `snow_glaze.r`   = refrozen ice glaze G in [0, 1]
+    //   - `snow_wet`       = optional scalar wetness in [0, 1] (darkens, lowers roughness, boosts coat)
+    //   - `snow_grit`      = optional scalar road grit/slush in [0, 1] (darkens + micro-bump)
+    // All default to 0 on static meshes without attributes -> crisp bright white snow!
     let stain = shader::add(&mut g, "attribute")?;
     shader::set(&mut g, stain, "attribute", Str(".cycles.attr.snow_stain".into()))?;
     shader::set(&mut g, stain, "missing", F3([0.0, 0.0, 0.0]))?;
     shader::set(&mut g, stain, "missing_alpha", F32(0.0))?;
+
+    let stain_fac_attr = shader::add(&mut g, "attribute")?;
+    shader::set(&mut g, stain_fac_attr, "attribute", Str("snow_stain_fac".into()))?;
+    shader::set(&mut g, stain_fac_attr, "missing", F3([0.0, 0.0, 0.0]))?;
+    shader::set(&mut g, stain_fac_attr, "missing_alpha", F32(0.0))?;
+    let stain_fac = map_range(&mut g, [0.0, 1.0, 0.0, 1.0])?;
+    shader::link(&mut g, stain_fac_attr, "fac", stain_fac, "value")?;
+
+    let wet_attr = shader::add(&mut g, "attribute")?;
+    shader::set(&mut g, wet_attr, "attribute", Str("snow_wet".into()))?;
+    shader::set(&mut g, wet_attr, "missing", F3([0.0, 0.0, 0.0]))?;
+    shader::set(&mut g, wet_attr, "missing_alpha", F32(0.0))?;
+    let wet_extra = map_range(&mut g, [0.0, 1.0, 0.0, 1.0])?;
+    shader::link(&mut g, wet_attr, "fac", wet_extra, "value")?;
+
+    let grit_attr = shader::add(&mut g, "attribute")?;
+    shader::set(&mut g, grit_attr, "attribute", Str("snow_grit".into()))?;
+    shader::set(&mut g, grit_attr, "missing", F3([0.0, 0.0, 0.0]))?;
+    shader::set(&mut g, grit_attr, "missing_alpha", F32(0.0))?;
+    let grit = map_range(&mut g, [0.0, 1.0, 0.0, 1.0])?;
+    shader::link(&mut g, grit_attr, "fac", grit, "value")?;
 
     let glaze_attr = shader::add(&mut g, "attribute")?;
     shader::set(&mut g, glaze_attr, "attribute", Str(".cycles.attr.snow_glaze".into()))?;
@@ -1198,8 +1231,11 @@ fn built_snow_graph(d: &mut Document, grain: f32, sparkle: f32) -> Result<Materi
     shader::link(&mut g, stain, "color", stain_len, "vector1")?;
     let color_present = map_range(&mut g, [0.005, 0.03, 0.0, 1.0])?;
     shader::link(&mut g, stain_len, "value", color_present, "value")?;
+    let stain_amt = math2(&mut g, "maximum")?;
+    shader::link(&mut g, stain, "alpha", stain_amt, "value1")?;
+    shader::link(&mut g, stain_fac, "result", stain_amt, "value2")?;
     let stain_safe = math2(&mut g, "multiply")?;
-    shader::link(&mut g, stain, "alpha", stain_safe, "value1")?;
+    shader::link(&mut g, stain_amt, "value", stain_safe, "value1")?;
     shader::link(&mut g, color_present, "result", stain_safe, "value2")?;
 
     // Organic multi-octave fractal crushed-ice noise (no circular polka dots!)
@@ -1220,14 +1256,18 @@ fn built_snow_graph(d: &mut Document, grain: f32, sparkle: f32) -> Result<Materi
     shader::link(&mut g, grain_jitter, "result", total_jitter, "value1")?;
     shader::link(&mut g, slush_jitter, "result", total_jitter, "value2")?;
 
-    // Effective pore saturation S_w above dry-packed baseline (0.06 -> 0.0).
-    let wet_base = map_range(&mut g, [0.06, 0.88, 0.0, 1.0])?;
-    shader::link(&mut g, rgb, "b", wet_base, "value")?;
+    // Effective pore saturation S_w above dry-packed baseline (0.06 -> 0.0),
+    // combined with optional static-mesh `snow_wet` point attribute.
+    let wet_state = map_range(&mut g, [0.06, 0.88, 0.0, 1.0])?;
+    shader::link(&mut g, rgb, "b", wet_state, "value")?;
+    let wet_base = math2(&mut g, "maximum")?;
+    shader::link(&mut g, wet_state, "result", wet_base, "value1")?;
+    shader::link(&mut g, wet_extra, "result", wet_base, "value2")?;
     let wet_raw = math2(&mut g, "add")?;
-    shader::link(&mut g, wet_base, "result", wet_raw, "value1")?;
+    shader::link(&mut g, wet_base, "value", wet_raw, "value1")?;
     shader::link(&mut g, total_jitter, "value", wet_raw, "value2")?;
     let wet_gate = map_range(&mut g, [0.01, 0.10, 0.0, 1.0])?;
-    shader::link(&mut g, wet_base, "result", wet_gate, "value")?;
+    shader::link(&mut g, wet_base, "value", wet_gate, "value")?;
     let wet_eff = math2(&mut g, "multiply")?;
     shader::link(&mut g, wet_raw, "value", wet_eff, "value1")?;
     shader::link(&mut g, wet_gate, "result", wet_eff, "value2")?;
@@ -1268,6 +1308,15 @@ fn built_snow_graph(d: &mut Document, grain: f32, sparkle: f32) -> Result<Materi
     shader::set(&mut g, b4, "distance", F32(0.0075))?;
     shader::link(&mut g, slush_noise, "fac", b4, "height")?;
     shader::link(&mut g, b3, "normal", b4, "normal")?;
+
+    // Optional road-grit micro-bump (strength 0 when `snow_grit` is absent).
+    let grit_bump_str = map_range(&mut g, [0.0, 1.0, 0.0, 0.95])?;
+    shader::link(&mut g, grit, "result", grit_bump_str, "value")?;
+    let b5 = shader::add(&mut g, "bump")?;
+    shader::link(&mut g, grit_bump_str, "result", b5, "strength")?;
+    shader::set(&mut g, b5, "distance", F32(0.0045))?;
+    shader::link(&mut g, grain_vor, "distance", b5, "height")?;
+    shader::link(&mut g, b4, "normal", b5, "normal")?;
 
     // Separate grain-broken Coat Normal so saturated slush glints on individual
     // ice grains (never a flat plastic sheet!), while glaze (G=1) is smooth ice.
@@ -1312,10 +1361,23 @@ fn built_snow_graph(d: &mut Document, grain: f32, sparkle: f32) -> Result<Materi
     // Blend smoothly from wet snow into vivid crimson stain with a clean tight rim.
     let albedo_fac = map_range(&mut g, [0.02, 0.36, 0.0, 0.98])?;
     shader::link(&mut g, stain_eff, "value", albedo_fac, "value")?;
+    let stained_color = mix_c(&mut g, "mix")?;
+    shader::link(&mut g, albedo_fac, "result", stained_color, "fac")?;
+    shader::link(&mut g, wet_color, "color", stained_color, "color1")?;
+    shader::link(&mut g, stain_grained, "vector", stained_color, "color2")?;
+
+    // Stage 3: Optional speckled road-grit / dirt darkening (`snow_grit`, 0 when absent).
+    let grit_speck = map_range(&mut g, [0.25, 0.72, 0.45, 1.15])?;
+    shader::link(&mut g, fine, "fac", grit_speck, "value")?;
+    let grit_raw = math2(&mut g, "multiply")?;
+    shader::link(&mut g, grit, "result", grit_raw, "value1")?;
+    shader::link(&mut g, grit_speck, "result", grit_raw, "value2")?;
+    let grit_dark_fac = map_range(&mut g, [0.0, 1.0, 0.0, 0.92])?;
+    shader::link(&mut g, grit_raw, "value", grit_dark_fac, "value")?;
     let final_color = mix_c(&mut g, "mix")?;
-    shader::link(&mut g, albedo_fac, "result", final_color, "fac")?;
-    shader::link(&mut g, wet_color, "color", final_color, "color1")?;
-    shader::link(&mut g, stain_grained, "vector", final_color, "color2")?;
+    shader::link(&mut g, grit_dark_fac, "result", final_color, "fac")?;
+    shader::link(&mut g, stained_color, "color", final_color, "color1")?;
+    shader::set(&mut g, final_color, "color2", F3(r::GRIT_COLOR))?;
 
     // Roughness: unsaturated wet/stained snow (S_w < 0.70) stays MATTE-TO-DAMP
     // (0.62..0.82); only saturated slush (S_w >= 0.70) drops to ~0.34 with
@@ -1338,14 +1400,19 @@ fn built_snow_graph(d: &mut Document, grain: f32, sparkle: f32) -> Result<Materi
     let rough_grained = math2(&mut g, "add")?;
     shader::link(&mut g, rough_wet, "value", rough_grained, "value1")?;
     shader::link(&mut g, grain_r_gated, "value", rough_grained, "value2")?;
+    let grit_rough_add = map_range(&mut g, [0.0, 1.0, 0.0, 0.18])?;
+    shader::link(&mut g, grit, "result", grit_rough_add, "value")?;
+    let rough_with_grit = math2(&mut g, "add")?;
+    shader::link(&mut g, rough_grained, "value", rough_with_grit, "value1")?;
+    shader::link(&mut g, grit_rough_add, "result", rough_with_grit, "value2")?;
     let final_rough = map_range(&mut g, [0.0, 1.0, 0.22, 0.92])?;
-    shader::link(&mut g, rough_grained, "value", final_rough, "value")?;
+    shader::link(&mut g, rough_with_grit, "value", final_rough, "value")?;
 
     // Coat Weight: STRICTLY 0.0 for all unsaturated snow (S_w < 0.68)!
     // Subtle grain-broken wet glint on saturated slush (S_w >= 0.68);
     // hard crisp clearcoat on refrozen ice glaze (G > 0).
     let slush_coat_base = map_range(&mut g, [0.68, 0.95, 0.0, 0.28])?;
-    shader::link(&mut g, wet_base, "result", slush_coat_base, "value")?;
+    shader::link(&mut g, wet_base, "value", slush_coat_base, "value")?;
     let grain_crest = map_range(&mut g, [0.05, 0.48, 1.0, 0.15])?;
     shader::link(&mut g, grain_vor, "distance", grain_crest, "value")?;
     let slush_coat = math2(&mut g, "multiply")?;
@@ -1376,10 +1443,21 @@ fn built_snow_graph(d: &mut Document, grain: f32, sparkle: f32) -> Result<Materi
     shader::set(&mut g, final_sss, "color1", F3(r::SUBSURFACE_RADIUS))?;
     shader::link(&mut g, stain_sss, "vector", final_sss, "color2")?;
 
+    let surface_mask = math2(&mut g, "maximum")?;
+    shader::link(&mut g, wet_or_stain, "value", surface_mask, "value1")?;
+    shader::link(&mut g, grit, "result", surface_mask, "value2")?;
+
+    // Gate Random-Walk SSS by Light Path -> Is Camera Ray: full translucent
+    // blue SSS on primary camera rays, fast 0.0 diffuse bounce on secondary rays
+    // so vast snow fields do not pay multi-bounce random-walk overhead.
+    let light_path = shader::add(&mut g, "light_path")?;
     let sss_weight = map_range(&mut g, [0.0, 0.85, r::SUBSURFACE_WEIGHT, 0.22])?;
-    shader::link(&mut g, wet_or_stain, "value", sss_weight, "value")?;
+    shader::link(&mut g, surface_mask, "value", sss_weight, "value")?;
+    let sss_gated = math2(&mut g, "multiply")?;
+    shader::link(&mut g, sss_weight, "result", sss_gated, "value1")?;
+    shader::link(&mut g, light_path, "is_camera_ray", sss_gated, "value2")?;
     let depth_scale = map_range(&mut g, [0.05, 0.65, 1.0, 0.14])?;
-    shader::link(&mut g, wet_or_stain, "value", depth_scale, "value")?;
+    shader::link(&mut g, surface_mask, "value", depth_scale, "value")?;
     let final_depth = math2(&mut g, "multiply")?;
     shader::link(&mut g, depth, "result", final_depth, "value1")?;
     shader::link(&mut g, depth_scale, "result", final_depth, "value2")?;
@@ -1387,7 +1465,7 @@ fn built_snow_graph(d: &mut Document, grain: f32, sparkle: f32) -> Result<Materi
     shader::set(&mut g, 1, "ior", F32(1.31))?;
     shader::set(&mut g, 1, "specular_ior_level", F32(0.50))?;
     shader::set(&mut g, 1, "coat_ior", F32(1.333))?;
-    shader::link(&mut g, sss_weight, "result", 1, "subsurface_weight")?;
+    shader::link(&mut g, sss_gated, "value", 1, "subsurface_weight")?;
     shader::link(&mut g, final_color, "color", 1, "base_color")?;
     shader::link(&mut g, final_rough, "result", 1, "roughness")?;
     shader::link(&mut g, final_coat, "value", 1, "coat")?;
@@ -1395,17 +1473,75 @@ fn built_snow_graph(d: &mut Document, grain: f32, sparkle: f32) -> Result<Materi
     shader::link(&mut g, b_coat, "normal", 1, "coat_normal")?;
     shader::link(&mut g, final_sss, "color", 1, "subsurface_radius")?;
     shader::link(&mut g, final_depth, "value", 1, "subsurface_scale")?;
-    shader::link(&mut g, b4, "normal", 1, "normal")?;
+    shader::link(&mut g, b5, "normal", 1, "normal")?;
 
-    let cells = shader::add(&mut g, "voronoi_texture")?;
-    shader::set(&mut g, cells, "scale", F32(r::VORONOI_SCALE))?;
-    shader::set(&mut g, cells, "feature", Enum("f1".into()))?;
-    shader::link(&mut g, pos, "position", cells, "vector")?;
-    let chance = shader::add(&mut g, "separate_color")?;
-    shader::link(&mut g, cells, "color", chance, "color")?;
+    // Multi-scale distance-aware ice-crystal sparkle (near / mid / far) driven
+    // by Camera Data -> View Distance so glints read cleanly at every range
+    // without vanishing under OIDN. Combined via Add Shader (never Mix Shader)
+    // so non-glinting tilted facets never turn into dark specks on the snow,
+    // and gated to camera rays to stay firefly-free and energy-safe on bounces.
+    let cam = shader::add(&mut g, "camera_info")?;
+    let lit_bounds = [
+        1.0 - sparkle,
+        1.0 - sparkle + r::SPARKLE_WIDTH,
+        r::SPARKLE_TO[0],
+        r::SPARKLE_TO[1],
+    ];
+    let sparkle_band = |g: &mut MaterialGraph, scale: f32| -> Result<(u32, u32)> {
+        let cells = shader::add(g, "voronoi_texture")?;
+        shader::set(g, cells, "scale", F32(scale))?;
+        shader::set(g, cells, "feature", Enum("f1".into()))?;
+        shader::link(g, pos, "position", cells, "vector")?;
+        let chance = shader::add(g, "separate_color")?;
+        shader::link(g, cells, "color", chance, "color")?;
+        let band_lit = map_range(g, lit_bounds)?;
+        shader::link(g, chance, "b", band_lit, "value")?;
+        Ok((cells, band_lit))
+    };
+    let (cells_near, lit_near) = sparkle_band(&mut g, r::VORONOI_SCALE)?;
+    let (cells_mid, lit_mid) = sparkle_band(&mut g, r::VORONOI_SCALE_MID)?;
+    let (cells_far, lit_far) = sparkle_band(&mut g, r::VORONOI_SCALE_FAR)?;
+
+    let near_w = map_range(&mut g, [r::SPARKLE_MID_DIST[0], r::SPARKLE_MID_DIST[1], 1.0, 0.0])?;
+    shader::link(&mut g, cam, "view_distance", near_w, "value")?;
+    let mid_in = map_range(&mut g, [r::SPARKLE_MID_DIST[0], r::SPARKLE_MID_DIST[1], 0.0, 1.0])?;
+    shader::link(&mut g, cam, "view_distance", mid_in, "value")?;
+    let mid_out = map_range(&mut g, [r::SPARKLE_FAR_DIST[0], r::SPARKLE_FAR_DIST[1], 1.0, 0.0])?;
+    shader::link(&mut g, cam, "view_distance", mid_out, "value")?;
+    let far_w = map_range(&mut g, [r::SPARKLE_FAR_DIST[0], r::SPARKLE_FAR_DIST[1], 0.0, 1.0])?;
+    shader::link(&mut g, cam, "view_distance", far_w, "value")?;
+    let mid_w = math2(&mut g, "multiply")?;
+    shader::link(&mut g, mid_in, "result", mid_w, "value1")?;
+    shader::link(&mut g, mid_out, "result", mid_w, "value2")?;
+
+    let lit_n = math2(&mut g, "multiply")?;
+    shader::link(&mut g, lit_near, "result", lit_n, "value1")?;
+    shader::link(&mut g, near_w, "result", lit_n, "value2")?;
+    let lit_m = math2(&mut g, "multiply")?;
+    shader::link(&mut g, lit_mid, "result", lit_m, "value1")?;
+    shader::link(&mut g, mid_w, "value", lit_m, "value2")?;
+    let lit_f = math2(&mut g, "multiply")?;
+    shader::link(&mut g, lit_far, "result", lit_f, "value1")?;
+    shader::link(&mut g, far_w, "result", lit_f, "value2")?;
+    let lit_nm = math2(&mut g, "maximum")?;
+    shader::link(&mut g, lit_n, "value", lit_nm, "value1")?;
+    shader::link(&mut g, lit_m, "value", lit_nm, "value2")?;
+    let lit = math2(&mut g, "maximum")?;
+    shader::link(&mut g, lit_nm, "value", lit, "value1")?;
+    shader::link(&mut g, lit_f, "value", lit, "value2")?;
+
+    let cell_nm = mix_c(&mut g, "mix")?;
+    shader::link(&mut g, mid_in, "result", cell_nm, "fac")?;
+    shader::link(&mut g, cells_near, "color", cell_nm, "color1")?;
+    shader::link(&mut g, cells_mid, "color", cell_nm, "color2")?;
+    let cell_color = mix_c(&mut g, "mix")?;
+    shader::link(&mut g, far_w, "result", cell_color, "fac")?;
+    shader::link(&mut g, cell_nm, "color", cell_color, "color1")?;
+    shader::link(&mut g, cells_far, "color", cell_color, "color2")?;
+
     let tilt = shader::add(&mut g, "vector_math")?;
     shader::set(&mut g, tilt, "math_type", Enum("subtract".into()))?;
-    shader::link(&mut g, cells, "color", tilt, "vector1")?;
+    shader::link(&mut g, cell_color, "color", tilt, "vector1")?;
     shader::set(&mut g, tilt, "vector2", F3(r::TILT_CENTER))?;
     let wide = shader::add(&mut g, "vector_math")?;
     shader::set(&mut g, wide, "math_type", Enum("scale".into()))?;
@@ -1418,35 +1554,33 @@ fn built_snow_graph(d: &mut Document, grain: f32, sparkle: f32) -> Result<Materi
     let facet = shader::add(&mut g, "vector_math")?;
     shader::set(&mut g, facet, "math_type", Enum("normalize".into()))?;
     shader::link(&mut g, facing, "vector", facet, "vector1")?;
-    let lit = map_range(
-        &mut g,
-        [
-            1.0 - sparkle,
-            1.0 - sparkle + r::SPARKLE_WIDTH,
-            r::SPARKLE_TO[0],
-            r::SPARKLE_TO[1],
-        ],
-    )?;
-    shader::link(&mut g, chance, "b", lit, "value")?;
-    let mirror = shader::add(&mut g, "glossy_bsdf")?;
-    shader::set(&mut g, mirror, "color", F3(r::MIRROR_COLOR))?;
-    shader::set(&mut g, mirror, "roughness", F32(r::MIRROR_ROUGHNESS))?;
-    shader::link(&mut g, facet, "vector", mirror, "normal")?;
+
     let dry_sparkle = map_range(&mut g, [0.0, 0.35, 1.0, 0.0])?;
-    shader::link(&mut g, wet_or_stain, "value", dry_sparkle, "value")?;
+    shader::link(&mut g, surface_mask, "value", dry_sparkle, "value")?;
     let slush_glint = map_range(&mut g, [0.68, 0.95, 0.0, 0.65])?;
-    shader::link(&mut g, wet_base, "result", slush_glint, "value")?;
+    shader::link(&mut g, wet_base, "value", slush_glint, "value")?;
     let sparkle_mask = math2(&mut g, "maximum")?;
     shader::link(&mut g, dry_sparkle, "result", sparkle_mask, "value1")?;
     shader::link(&mut g, slush_glint, "result", sparkle_mask, "value2")?;
     let final_lit = math2(&mut g, "multiply")?;
-    shader::link(&mut g, lit, "result", final_lit, "value1")?;
+    shader::link(&mut g, lit, "value", final_lit, "value1")?;
     shader::link(&mut g, sparkle_mask, "value", final_lit, "value2")?;
-    let mix = shader::add(&mut g, "mix_shader")?;
-    shader::link(&mut g, final_lit, "value", mix, "fac")?;
-    shader::link(&mut g, 1, "BSDF", mix, "closure1")?;
-    shader::link(&mut g, mirror, "BSDF", mix, "closure2")?;
-    shader::link(&mut g, mix, "closure", 0, "surface")?;
+    let final_lit_cam = math2(&mut g, "multiply")?;
+    shader::link(&mut g, final_lit, "value", final_lit_cam, "value1")?;
+    shader::link(&mut g, light_path, "is_camera_ray", final_lit_cam, "value2")?;
+
+    let mirror_color = shader::add(&mut g, "vector_math")?;
+    shader::set(&mut g, mirror_color, "math_type", Enum("scale".into()))?;
+    shader::set(&mut g, mirror_color, "vector1", F3(r::MIRROR_COLOR))?;
+    shader::link(&mut g, final_lit_cam, "value", mirror_color, "scale")?;
+    let mirror = shader::add(&mut g, "glossy_bsdf")?;
+    shader::link(&mut g, mirror_color, "vector", mirror, "color")?;
+    shader::set(&mut g, mirror, "roughness", F32(r::MIRROR_ROUGHNESS))?;
+    shader::link(&mut g, facet, "vector", mirror, "normal")?;
+    let add = shader::add(&mut g, "add_shader")?;
+    shader::link(&mut g, 1, "BSDF", add, "closure1")?;
+    shader::link(&mut g, mirror, "BSDF", add, "closure2")?;
+    shader::link(&mut g, add, "closure", 0, "surface")?;
     Ok(g)
 }
 
@@ -1466,6 +1600,17 @@ fn built_flake_graph() -> Result<MaterialGraph> {
     Ok(g)
 }
 
+pub(crate) fn snow_optics_meta() -> crate::optics::OpticsMatMeta {
+    crate::optics::OpticsMatMeta {
+        ramp_stops: snow_recipe::TINT_POS
+            .iter()
+            .copied()
+            .zip(snow_recipe::TINT_COLORS)
+            .collect(),
+        ..Default::default()
+    }
+}
+
 fn builtin_snow_material(d: &mut Document) -> Result<u32> {
     let id = install_material(d, snow_recipe::SNOW_MATERIAL, |d| {
         built_snow_graph(d, snow_recipe::GRAIN, snow_recipe::SPARKLE)
@@ -1473,14 +1618,7 @@ fn builtin_snow_material(d: &mut Document) -> Result<u32> {
     d.textures
         .optics_meta
         .entry(id as usize)
-        .or_insert_with(|| crate::optics::OpticsMatMeta {
-            ramp_stops: snow_recipe::TINT_POS
-                .iter()
-                .copied()
-                .zip(snow_recipe::TINT_COLORS)
-                .collect(),
-            ..Default::default()
-        });
+        .or_insert_with(snow_optics_meta);
     Ok(id)
 }
 
@@ -2986,6 +3124,77 @@ pub unsafe extern "C" fn ba_scene_snow_contact(
     })
 }
 
+/// Return (or create and install) the shared built-in `Snow.Look` Cycles material
+/// so static terrain, snowbanks, and boughs match `ba-snow-gpu` surfaces and
+/// coupled snow-liquid staining/wetting in one call. Reuses `Snow.Look` if present.
+///
+/// # Safety
+/// `out` points to one writable `u32` receiving the material handle id.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_scene_snow_look(scene: u64, out: *mut u32) -> BaStatus {
+    boundary(|| {
+        let out = pointer(out)?;
+        if engine::is_engine_scene(scene) {
+            let id = engine::with_engine(scene, |ctx| {
+                let (doc_id, graph, meta) = {
+                    let doc = ctx.overlay.ensure_doc();
+                    let doc_id = builtin_snow_material(doc)?;
+                    let graph = doc
+                        .textures
+                        .graphs
+                        .get(&(doc_id as usize))
+                        .cloned()
+                        .ok_or_else(|| invalid("missing built-in Snow.Look graph"))?;
+                    (doc_id, graph, snow_optics_meta())
+                };
+                let handle = match ctx.engine.find(ba_core::dom::Kind::Material, snow_recipe::SNOW_MATERIAL) {
+                    Ok(handle) => {
+                        if ctx
+                            .engine
+                            .node_tree(handle)
+                            .map_err(engine::shim_err)?
+                            .is_none()
+                        {
+                            engine::shader_ops::install_material_graph(
+                                ctx.engine,
+                                handle,
+                                &graph,
+                                Some(&meta),
+                            )?;
+                        }
+                        handle
+                    }
+                    Err(_) => {
+                        let handle = ctx
+                            .engine
+                            .create(ba_core::dom::Kind::Material, snow_recipe::SNOW_MATERIAL)
+                            .map_err(engine::shim_err)?;
+                        engine::shader_ops::install_material_graph(
+                            ctx.engine,
+                            handle,
+                            &graph,
+                            Some(&meta),
+                        )?;
+                        handle
+                    }
+                };
+                ctx.overlay
+                    .materialized_materials
+                    .insert((doc_id as u64, 0), snow_recipe::SNOW_MATERIAL.to_owned());
+                Ok(ctx.intern_material(handle))
+            })?;
+            unsafe { out.write(id) };
+            return Ok(());
+        }
+        with(&SCENES, scene, |d| {
+            let id = builtin_snow_material(d)?;
+            d.edited = true;
+            unsafe { out.write(id) };
+            Ok(())
+        })
+    })
+}
+
 /// # Safety
 /// name is a NUL-terminated UTF-8 preset; out receives the material.
 #[unsafe(no_mangle)]
@@ -3328,13 +3537,21 @@ mod tests {
             "principled_bsdf",
             "voronoi_texture",
             "glossy_bsdf",
-            "mix_closure",
+            "add_closure",
+            "light_path",
+            "camera_info",
         ] {
             assert!(
                 graph.nodes.values().any(|n| n.ty == ty),
                 "snow graph missing {ty}"
             );
         }
+        // Sparkle must use Add Shader (never Mix Shader) so non-glinting facets
+        // do not become dark specks.
+        assert!(
+            !graph.nodes.values().any(|n| n.ty == "mix_closure"),
+            "snow graph must not use mix_closure for sparkle"
+        );
         assert_eq!(
             graph
                 .nodes
@@ -3345,16 +3562,67 @@ mod tests {
         );
         assert_eq!(
             graph.nodes.values().filter(|n| n.ty == "map_range").count(),
-            34
+            47
         );
-        assert_eq!(graph.nodes.values().filter(|n| n.ty == "bump").count(), 5);
+        assert_eq!(graph.nodes.values().filter(|n| n.ty == "bump").count(), 6);
         assert_eq!(
             graph
                 .nodes
                 .values()
                 .filter(|n| n.ty == "voronoi_texture")
                 .count(),
-            2
+            4
+        );
+        for scale in [
+            snow_recipe::VORONOI_SCALE,
+            snow_recipe::VORONOI_SCALE_MID,
+            snow_recipe::VORONOI_SCALE_FAR,
+        ] {
+            assert!(
+                graph.nodes.values().any(|n| n.ty == "voronoi_texture"
+                    && n.params.get("scale") == Some(&ba_scene_graph::shader::Value::F32(scale))),
+                "snow graph missing sparkle voronoi scale {scale}"
+            );
+        }
+        for attr in ["snow_stain_fac", "snow_wet", "snow_grit"] {
+            assert!(
+                graph.nodes.values().any(|n| {
+                    n.ty == "attribute"
+                        && n.params.get("attribute")
+                            == Some(&ba_scene_graph::shader::Value::Str(attr.to_owned()))
+                        && n.params.get("missing")
+                            == Some(&ba_scene_graph::shader::Value::F3([0.0, 0.0, 0.0]))
+                        && n.params.get("missing_alpha")
+                            == Some(&ba_scene_graph::shader::Value::F32(0.0))
+                }),
+                "snow graph missing optional zero-default attribute {attr}"
+            );
+        }
+        // Subsurface weight must be gated by Light Path -> Is Camera Ray.
+        let sss_link = graph
+            .links
+            .iter()
+            .find(|l| l.dst == 1 && l.inlet == "subsurface_weight")
+            .expect("subsurface_weight must be linked");
+        let sss_gate = &graph.nodes[&sss_link.src];
+        assert_eq!(sss_gate.ty, "math");
+        assert_eq!(
+            sss_gate.params.get("math_type"),
+            Some(&ba_scene_graph::shader::Value::Enum("multiply".to_owned()))
+        );
+        assert!(
+            graph.links.iter().any(|l| l.dst == sss_link.src
+                && l.out == "is_camera_ray"
+                && graph.nodes[&l.src].ty == "light_path"),
+            "subsurface_weight must be multiplied by light_path.is_camera_ray"
+        );
+        // Multi-scale sparkle must read Camera Data -> View Distance.
+        assert!(
+            graph
+                .links
+                .iter()
+                .any(|l| l.out == "view_distance" && graph.nodes[&l.src].ty == "camera_info"),
+            "sparkle must be driven by camera_info.view_distance"
         );
         assert!(graph.nodes.values().any(|n| {
             n.ty == "attribute"
@@ -3399,7 +3667,7 @@ mod tests {
         }));
         assert!(graph.links.iter().any(|l| l.dst == 0
             && l.inlet == "surface"
-            && graph.nodes[&l.src].ty == "mix_closure"));
+            && graph.nodes[&l.src].ty == "add_closure"));
         assert_eq!(d.textures.arrays.len(), 1);
         let (bytes, strings) = graph.encode().unwrap();
         ba_scene_graph::shader::validate(&bytes, &strings).unwrap();
@@ -3457,6 +3725,55 @@ mod tests {
         assert_eq!(custom.flake_material, first.snow_material);
         assert_eq!(custom.powder_material, first.snow_material);
         assert_eq!(d.scene.materials.len(), 2);
+    }
+
+    #[test]
+    fn ba_scene_snow_look_reuses_shared_material_in_doc_and_engine() {
+        // Document-backed scene
+        let s = scene();
+        assert_eq!(
+            unsafe { ba_scene_snow_look(s, std::ptr::null_mut()) },
+            BaStatus::InvalidArgument
+        );
+        let mut first = u32::MAX;
+        let mut second = u32::MAX;
+        assert_eq!(unsafe { ba_scene_snow_look(s, &mut first) }, BaStatus::Ok);
+        assert_eq!(unsafe { ba_scene_snow_look(s, &mut second) }, BaStatus::Ok);
+        assert_eq!(first, second);
+        with(&SCENES, s, |d| {
+            assert_eq!(d.scene.materials.len(), 1);
+            assert_eq!(
+                d.scene.materials[first as usize].name,
+                snow_recipe::SNOW_MATERIAL
+            );
+            let look = ResolvedLook::new(d, BaSnowLook::default()).unwrap();
+            assert_eq!(look.snow_material, first);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(unsafe { ba_scene_free(s) }, BaStatus::Ok);
+
+        // NativeEngine-backed scene (direct-engine ba run path)
+        let mut eng = ba_core::dom::NativeEngine::new().unwrap();
+        let mut overlay = crate::engine::overlay::EngineOverlay::default();
+        crate::with_engine_scene_overlay(&mut eng, &mut overlay, |es| {
+            let mut a = u32::MAX;
+            let mut b = u32::MAX;
+            assert_eq!(unsafe { ba_scene_snow_look(es, &mut a) }, BaStatus::Ok);
+            assert_eq!(unsafe { ba_scene_snow_look(es, &mut b) }, BaStatus::Ok);
+            assert_eq!(a, b);
+        });
+        let mat_h = eng
+            .find(ba_core::dom::Kind::Material, snow_recipe::SNOW_MATERIAL)
+            .expect("Snow.Look installed in NativeEngine");
+        assert!(eng.node_tree(mat_h).unwrap().is_some());
+        assert_eq!(
+            eng.items(ba_core::dom::Kind::Material)
+                .into_iter()
+                .filter(|&h| h == mat_h)
+                .count(),
+            1
+        );
     }
 
     #[test]

@@ -106,11 +106,28 @@ fn build_body_graph(d: &mut Document, l: &Look) -> Result<MaterialGraph> {
     shader::set(&mut g, 1, "coat_tint", F3(l.coat_tint))?;
     shader::set(&mut g, 1, "thin_wall", I32(0))?;
 
+    // Gate Random-Walk SSS to primary camera rays so turbid liquids (blood,
+    // milk, slime, ooze) keep their full translucent look without paying
+    // expensive random-walk traversal on every secondary bounce ray.
+    let gate_sss = |g: &mut MaterialGraph, weight: f32| -> Result<()> {
+        if weight <= 0.0 {
+            shader::set(g, 1, "subsurface_weight", F32(0.0))?;
+            return Ok(());
+        }
+        let lp = shader::add(g, "light_path")?;
+        let mul = shader::add(g, "math")?;
+        shader::set(g, mul, "math_type", Enum("multiply".into()))?;
+        shader::set(g, mul, "value2", F32(weight))?;
+        shader::link(g, lp, "is_camera_ray", mul, "value1")?;
+        shader::link(g, mul, "value", 1, "subsurface_weight")?;
+        Ok(())
+    };
+
     let (clear_id, mix_id) = if turbid {
         // Opaque RANDOM_WALK hemoglobin subsurface body branch
         shader::set(&mut g, 1, "transmission", F32(0.0))?;
         shader::set(&mut g, 1, "subsurface_method", Enum("random_walk".into()))?;
-        shader::set(&mut g, 1, "subsurface_weight", F32(body_sss))?;
+        gate_sss(&mut g, body_sss)?;
         shader::set(&mut g, 1, "subsurface_radius", F3(l.subsurface_radius))?;
         shader::set(&mut g, 1, "subsurface_scale", F32(l.subsurface_scale_m))?;
         shader::set(
@@ -144,7 +161,7 @@ fn build_body_graph(d: &mut Document, l: &Look) -> Result<MaterialGraph> {
         (Some(clear), Some(mix))
     } else {
         shader::set(&mut g, 1, "transmission", F32(l.transmission_weight))?;
-        shader::set(&mut g, 1, "subsurface_weight", F32(l.subsurface))?;
+        gate_sss(&mut g, l.subsurface)?;
         if l.subsurface > 0.0 {
             shader::set(&mut g, 1, "subsurface_method", Enum("random_walk".into()))?;
             shader::set(&mut g, 1, "subsurface_radius", F3(l.subsurface_radius))?;
@@ -717,6 +734,36 @@ mod tests {
             body.nodes[&1].params.get("subsurface_method"),
             Some(&Enum("random_walk".into()))
         );
+        // Turbid liquid Random-Walk SSS is gated by Light Path -> Is Camera Ray.
+        let sss_link = body
+            .links
+            .iter()
+            .find(|l| l.dst == 1 && l.inlet == "subsurface_weight")
+            .expect("turbid liquid subsurface_weight must be camera-ray gated");
+        assert!(body.links.iter().any(|l| l.dst == sss_link.src
+            && l.out == "is_camera_ray"
+            && body.nodes[&l.src].ty == "light_path"));
+        // Clear presets (Water) stay free of SSS gating; Milk (SSS=1.0) is gated.
+        let milk = Layers::resolve(
+            &mut d,
+            u32::MAX,
+            &liquid_material_preset(LiquidPreset::Milk),
+            None,
+        )
+        .unwrap();
+        let milk_body = &d.textures.graphs[&(milk.body as usize)];
+        assert!(milk_body.nodes.values().any(|n| n.ty == "light_path"));
+        let water = Layers::resolve(
+            &mut d,
+            u32::MAX,
+            &liquid_material_preset(LiquidPreset::Water),
+            None,
+        )
+        .unwrap();
+        let water_body = &d.textures.graphs[&(water.body as usize)];
+        assert!(!water_body.nodes.values().any(|n| n.ty == "light_path"));
+        assert_eq!(water_body.nodes[&1].params.get("subsurface_weight"), Some(&F32(0.0)));
+        let body = &d.textures.graphs[&(jet.body as usize)];
         assert!(body.nodes.values().filter(|n| n.ty == "noise_texture").count() >= 4);
         assert!(body.nodes.values().filter(|n| n.ty == "bump").count() >= 2);
         assert!(body.nodes.values().any(|n| n.ty == "rgb_ramp"));

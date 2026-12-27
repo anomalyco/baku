@@ -1,4 +1,4 @@
-//! The 13 on-demand, real-agent Baku end-to-end eval tasks.
+//! The 14 on-demand, real-agent Baku end-to-end eval tasks.
 //!
 //! Each task defines:
 //! - a clean blind-agent prompt referencing ONLY `SKILL.md`, `ba guide` /
@@ -93,6 +93,11 @@ pub const ALL_TASKS: &[TaskSpec] = &[
         id: "farm-lan-render",
         title: "Isolated LAN Render Farm Setup & Distributed Sequence",
         summary: "Pair isolated loopback Home + Worker via ba worker, render 6-frame animated Cycles sequence via render.sequence, verify & tear down",
+    },
+    TaskSpec {
+        id: "builtin-snow-fluid",
+        title: "Built-In Snow, Shared Snow.Look, Liquid & Coupled Interaction",
+        summary: "Discover and use built-in GPU snow, shared Snow.Look on static terrain, liquid preset, and two-way snow-fluid coupling in Cycles",
     },
 ];
 
@@ -545,6 +550,37 @@ Requirements:
 
 Deliverables: `scene.blood`, `frames/frame_0001.png`..`frames/frame_0006.png`, `render.log`, `farm_status.log`.",
 
+        "builtin-snow-fluid" => "\
+## Task: `builtin-snow-fluid`
+Build a short Cycles scene in `scene.blood` that combines dynamic snow, matching static snowy \
+ground, and a dynamic liquid stream/splash interacting with the snow — discovering and using \
+Baku's built-in GPU physics, built-in materials, and built-in two-way snow-fluid coupling \
+(consult `SKILL.md`, `ba guide snow`, and `ba guide fluid` first).
+
+Requirements:
+1. **Dynamic snow with object impact:** Create a resting patch of simulated GPU snow and a \
+   keyed solid object (for example a dark metal block or ball) that drops into and impacts the \
+   snow between frame 0 and frame 6.
+2. **Matching static snowy ground:** Add a larger surrounding static ground/snowbank mesh and \
+   shade it with Baku's shared built-in snow look material so it matches the simulated snow \
+   seamlessly. Do **not** hand-write a custom subsurface-scattering snow shader from scratch.
+3. **Dynamic liquid stream/splash:** Add a simulated GPU liquid stream or splash (for example \
+   crimson blood or water) using one of Baku's built-in liquid presets, leaving its custom \
+   material override unset so Baku's built-in Beer-Lambert optics are used. Do **not** fake \
+   snow or liquid with static primitive spheres or hand-built splash meshes.
+4. **Built-in snow-fluid coupling:** Overlap the liquid and snow domains and explicitly enable \
+   or configure Baku's built-in two-way snow-fluid coupling in `scene.blood` so the liquid \
+   physically wets/stains the snow. Do **not** disable coupling or hand-paint fake stain \
+   masks/attributes.
+5. **Cycles renders:** Keep the simulation domain and grid compact so it solves and renders \
+   promptly. Render two valid, non-blank **Cycles** PNGs at `256x192` or larger on the \
+   requested device (do not use Workbench or Wireframe for the final deliverables):
+   - `frame_00.png` (frame 0, initial state)
+   - `frame_06.png` (frame 6, after impact and liquid splash, visibly different from frame 0)
+6. Shut down any named `ba-daemon` session you opened.
+
+Deliverables: `scene.blood`, `frame_00.png`, `frame_06.png`.",
+
         _ => "Unknown task.",
     };
     format!("{preamble}{body}\n")
@@ -727,6 +763,7 @@ pub fn run_oracle_smoke(task_id: &str, ctx: &TaskContext) -> (i32, String) {
         "extension-manifest-interop" => smoke_extension_manifest_interop(ctx, &mut log),
         "capstone-blind-production" => smoke_capstone_blind_production(ctx, &mut log),
         "farm-lan-render" => smoke_farm_lan_render(ctx, &mut log),
+        "builtin-snow-fluid" => smoke_builtin_snow_fluid(ctx, &mut log),
         other => Err(format!("unknown task {other:?}")),
     };
     match res {
@@ -1884,6 +1921,7 @@ pub fn evaluate(
         "extension-manifest-interop" => eval_extension_manifest_interop(ctx),
         "capstone-blind-production" => eval_capstone_blind_production(ctx, transcript),
         "farm-lan-render" => eval_farm_lan_render(ctx, transcript),
+        "builtin-snow-fluid" => eval_builtin_snow_fluid(ctx, transcript),
         other => vec![OracleCheck::fail("known_task", format!("unknown task {other:?}"))],
     }
 }
@@ -3103,6 +3141,278 @@ fn eval_farm_lan_render(ctx: &TaskContext, transcript: &str) -> Vec<OracleCheck>
     checks
 }
 /// Rendered artifact paths and explicit visual-rubric checklist for multimodal judge review.
+fn smoke_builtin_snow_fluid(ctx: &TaskContext, log: &mut String) -> Result<(), String> {
+    let script = format!(
+        r#"use baku
+
+pub fn run(s: baku.Scene) needs {{ baku.Baku }} fails {{ baku.BaError }} {{
+    s.sky(0.38, 0.48, 0.68)?
+    let snow_mat = s.snow_look()?
+    let steel = s.material("Impactor", baku.pbr(0.18, 0.20, 0.24, 0.85, 0.28))?
+
+    let ground = s.plane("StaticSnowGround", 8.0, 8.0)?.at(0.0, 0.0, 0.0)?.mat(snow_mat)?
+    let impactor = s.box("Impactor", 0.16, 0.16, 0.16)?
+        .at(-0.18, 0.0, 0.36)?
+        .mat(steel)?
+        .key_loc(0u32, -0.18, 0.0, 0.36)?
+        .key_loc(6u32, -0.18, 0.0, 0.09)?
+
+    let _ = s.snow(baku.Snow {{
+        materials: [baku.snow_packed()],
+        cell: 0.04,
+        min: [-0.55, -0.55, -0.04],
+        max: [0.55, 0.55, 0.65],
+        last_frame: 6u32,
+        solids: [
+            baku.SnowSolid.plane_z(0.0).with_grip(0.6, 200.0),
+            baku.SnowSolid.mesh(impactor).with_grip(0.35, 60.0),
+        ],
+        covers: [baku.SnowCover.on([ground], 0.10).within([-0.48, -0.48], [0.48, 0.48])],
+    }})?
+
+    s.liquid(baku.Fluid {{
+        look: baku.liquid(.ArterialBlood),
+        min: [-0.5, -0.5, 0.0],
+        max: [0.5, 0.5, 0.7],
+        grid: [32u32, 32u32, 24u32],
+        origin: [0.16, 0.0, 0.42],
+        velocity: [0.0, 0.0, -2.4],
+        radius: 0.06,
+        first: 0u32,
+        last: 5u32,
+    }})?
+
+    s.snow_liquid_coupling(baku.SnowLiquidCoupling {{
+        momentum_transfer: 1.0,
+        wet_rate: 3.5,
+        stain_absorption: 9.0,
+        stain_wicking: 0.2,
+        liquid_temp_c: 37.0,
+    }})?
+
+    let _ = s.light(baku.sun(3.5, 0.03).at(2.0, -2.5, 3.5).look_at(0.0, 0.0, 0.1))?
+    s.shot(baku.Shot {{
+        frame: 0u32,
+        name: "Hero",
+        camera: baku.camera(42.0).at(0.0, -1.65, 0.85).look_at(0.0, 0.0, 0.12),
+    }})?
+
+    let film = baku.Film {{ width: 256u32, height: 192u32, samples: 8u32, device: "{dev}" }}
+    s.render(film, "frame_00.png", 0u32)?
+    s.render(film, "frame_06.png", 6u32)?
+    s.lint()?
+}}
+"#,
+        dev = ctx.device
+    );
+    write_file(&ctx.work_dir.join("scene.blood"), &script)?;
+    let (code, out) = ctx.run_ba(&["run", "scene.blood"], log)?;
+    if code != 0 {
+        return Err(format!("ba run scene.blood exited {code}: {out}"));
+    }
+    Ok(())
+}
+
+fn strip_blood_line_comments(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    for line in src.lines() {
+        let mut in_str = false;
+        let mut escaped = false;
+        let mut cut = line.len();
+        let bytes = line.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if escaped {
+                escaped = false;
+            } else if in_str {
+                if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    in_str = false;
+                }
+            } else if b == b'"' {
+                in_str = true;
+            } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                cut = i;
+                break;
+            }
+            i += 1;
+        }
+        out.push_str(&line[..cut]);
+        out.push('\n');
+    }
+    out
+}
+
+fn eval_builtin_snow_fluid(ctx: &TaskContext, transcript: &str) -> Vec<OracleCheck> {
+    let blood = ctx.work_dir.join("scene.blood");
+    let mut checks = vec![oracle::check_blood_file("blood_file_valid", &blood, &[])];
+
+    let mut combined = String::new();
+    for path in oracle::collect_visible_files_by_ext(&ctx.work_dir, &["blood"]) {
+        if let Ok(text) = fs::read_to_string(&path) {
+            combined.push_str(&strip_blood_line_comments(&text));
+            combined.push('\n');
+        }
+    }
+    let compact: String = combined.chars().filter(|c| !c.is_whitespace()).collect();
+
+    // 1. Built-in GPU snow simulation + solid collider for object impact.
+    let has_snow_sim = compact.contains(".snow(") && combined.contains("SnowSolid");
+    checks.push(if has_snow_sim {
+        OracleCheck::pass(
+            "uses_builtin_snow_sim",
+            "uses s.snow(...) with SnowSolid collider",
+        )
+    } else {
+        OracleCheck::fail(
+            "uses_builtin_snow_sim",
+            "missing built-in s.snow(...) and/or SnowSolid impact collider",
+        )
+    });
+
+    // 2. Shared built-in Snow.Look material for surrounding static snowy ground.
+    let has_snow_look = compact.contains(".snow_look(")
+        || compact.contains("baku.snow_material(")
+        || compact.contains("snow_material(s)")
+        || combined.contains("\"Snow.Look\"");
+    checks.push(if has_snow_look {
+        OracleCheck::pass(
+            "uses_builtin_snow_look",
+            "reuses built-in Snow.Look via s.snow_look() / snow_material(s) / Snow.Look",
+        )
+    } else {
+        OracleCheck::fail(
+            "uses_builtin_snow_look",
+            "missing built-in s.snow_look() / baku.snow_material(s) / \"Snow.Look\" for static ground",
+        )
+    });
+
+    // 3. Built-in GPU liquid simulation + preset (no custom material override bypassing optics).
+    let without_preset_ctor = compact.replace("baku.liquid(", "");
+    let has_liquid_call = without_preset_ctor.contains(".liquid(")
+        || compact.contains(".jet(")
+        || compact.contains(".blood_jet(");
+    let has_liquid_preset = compact.contains("baku.liquid(")
+        || compact.contains("liquid(.")
+        || combined.contains("LiquidPreset")
+        || compact.contains(".blood_jet(");
+    let overrides_liquid_mat = compact.contains("material:.Some");
+    checks.push(if has_liquid_call && has_liquid_preset && !overrides_liquid_mat {
+        OracleCheck::pass(
+            "uses_builtin_liquid_sim",
+            "uses built-in liquid solver with preset optics (material left unset)",
+        )
+    } else {
+        OracleCheck::fail(
+            "uses_builtin_liquid_sim",
+            format!(
+                "expected built-in liquid solver + preset without material override (call={has_liquid_call}, preset={has_liquid_preset}, override={overrides_liquid_mat})"
+            ),
+        )
+    });
+
+    // 4. Built-in two-way snow-fluid coupling explicitly enabled/configured and never disabled.
+    let disables_coupling = compact.contains(".couple_snow_liquid(false)")
+        || compact.contains("couple_liquid:false")
+        || compact.contains("couple_snow:false")
+        || compact.contains("enabled:0");
+    let enables_coupling = compact.contains(".couple_snow_liquid(true)")
+        || compact.contains(".snow_liquid_coupling(")
+        || combined.contains("SnowLiquidCoupling")
+        || compact.contains("liquid_coupling:.Some")
+        || compact.contains("snow_coupling:.Some");
+    checks.push(if enables_coupling && !disables_coupling {
+        OracleCheck::pass(
+            "uses_builtin_snow_fluid_coupling",
+            "explicitly enables/configures built-in two-way snow-fluid coupling",
+        )
+    } else {
+        OracleCheck::fail(
+            "uses_builtin_snow_fluid_coupling",
+            format!(
+                "expected active built-in snow-fluid coupling (enabled={enables_coupling}, disabled={disables_coupling})"
+            ),
+        )
+    });
+
+    // 5. Reject hand-rolled SSS snow shaders, fake stain masks, and fake droplet/flake sphere loops.
+    let mut violations = Vec::new();
+    for forbidden in [
+        "subsurface_weight",
+        "Subsurface Weight",
+        "subsurface_radius",
+        "subsurface_method",
+    ] {
+        if combined.contains(forbidden) {
+            violations.push(format!("hand-rolled SSS shader token {forbidden:?}"));
+        }
+    }
+    for fake_attr in [
+        "\"snow_stain\"",
+        "\"snow_stain_fac\"",
+        "\"snow_wet\"",
+        "\".cycles.attr.snow_stain\"",
+        "\".cycles.attr.snow_state\"",
+        "\".cycles.attr.snow_glaze\"",
+    ] {
+        if combined.contains(fake_attr) {
+            violations.push(format!("hand-authored snow stain/state attribute {fake_attr}"));
+        }
+    }
+    let lower = combined.to_ascii_lowercase();
+    for fake_prim in ["\"droplet", "\"splash", "\"snowflake", "\"blood_drop", "\"water_drop"] {
+        if lower.contains(fake_prim) && compact.contains(".sphere(") {
+            violations.push(format!("fake primitive sphere matching {fake_prim}"));
+        }
+    }
+    checks.push(if violations.is_empty() {
+        OracleCheck::pass(
+            "no_hand_rolled_snow_or_fake_stain",
+            "no hand-rolled SSS snow shader, fake stain mask, or fake droplet spheres",
+        )
+    } else {
+        OracleCheck::fail("no_hand_rolled_snow_or_fake_stain", violations.join("; "))
+    });
+
+    // 6. Cycles engine check (reject Workbench/Wireframe final deliverables).
+    let uses_preview_engine = compact.contains("engine:\"WORKBENCH\"")
+        || compact.contains("engine:\"WIREFRAME\"")
+        || compact.contains("engine:\"BLENDER_WORKBENCH\"")
+        || transcript.lines().any(|l| {
+            (l.contains("frame_00.png") || l.contains("frame_06.png"))
+                && (l.contains("--preset workbench") || l.contains("--preset wireframe"))
+        });
+    checks.push(if !uses_preview_engine {
+        OracleCheck::pass("uses_cycles_engine", "renders deliverables with Cycles")
+    } else {
+        OracleCheck::fail(
+            "uses_cycles_engine",
+            "deliverables must be rendered with Cycles, not Workbench/Wireframe",
+        )
+    });
+
+    // 7. Valid, non-blank PNG deliverables and visible motion between frame 0 and frame 6.
+    let f0 = ctx.work_dir.join("frame_00.png");
+    let f6 = ctx.work_dir.join("frame_06.png");
+    checks.push(oracle::check_png_non_blank("frame_00_valid", &f0, 192, 0.03, 0.03));
+    checks.push(oracle::check_png_non_blank("frame_06_valid", &f6, 192, 0.03, 0.03));
+    match oracle::png_mae(&f0, &f6) {
+        Ok(mae) if mae >= 0.005 => checks.push(OracleCheck::pass(
+            "motion_diff_0_to_6",
+            format!("RGB MAE = {mae:.4} (>= 0.0050)"),
+        )),
+        Ok(mae) => checks.push(OracleCheck::fail(
+            "motion_diff_0_to_6",
+            format!("RGB MAE = {mae:.4} (< 0.0050)"),
+        )),
+        Err(e) => checks.push(OracleCheck::fail("motion_diff_0_to_6", e)),
+    }
+
+    checks
+}
+
 pub fn artifacts_and_rubric(task_id: &str, work_dir: &Path) -> (Vec<String>, Vec<VisualRubricItem>) {
     let p = |rel: &str| work_dir.join(rel).display().to_string();
     let item = |criterion: &str, rel: &str| VisualRubricItem {
@@ -3218,6 +3528,18 @@ pub fn artifacts_and_rubric(task_id: &str, work_dir: &Path) -> (Vec<String>, Vec
                 item("Frame 1 shows a cleanly lit, framed subject on a grounded scene", "frames/frame_0001.png"),
                 item("Frame 3 shows intermediate motion matching the 6-frame animation", "frames/frame_0003.png"),
                 item("Frame 6 shows clear, consistent motion with no blank or mismatched tiles", "frames/frame_0006.png"),
+            ],
+        ),
+        "builtin-snow-fluid" => (
+            vec![
+                p("frame_00.png"),
+                p("frame_06.png"),
+                p("scene.blood"),
+            ],
+            vec![
+                item("Frame 0 shows clean bright snow with surrounding static ground seamlessly matching the simulated snow patch", "frame_00.png"),
+                item("Frame 6 shows the impacting object indenting/displacing the snow and the dynamic liquid interacting with and wetting/staining it", "frame_06.png"),
+                item("scene.blood uses built-in s.snow, s.snow_look, s.liquid + preset, and two-way snow-fluid coupling with no hand-rolled SSS shader", "scene.blood"),
             ],
         ),
         _ => (Vec::new(), Vec::new()),

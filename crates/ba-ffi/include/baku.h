@@ -1470,6 +1470,8 @@ BaStatus ba_scene_snow(BaScene scene, const BaSnowConfig *cfg,
 BaStatus ba_scene_snow_stats(BaScene scene, uint32_t index, BaSnowStats *stats);
 /* Impulse and angular impulse on a solid over the last solved frame. Needs measure_contact. */
 BaStatus ba_scene_snow_contact(BaScene scene, uint32_t index, uint32_t solid, float out[6]);
+/* Return (or create) the shared built-in "Snow.Look" Cycles material for static terrain/props. */
+BaStatus ba_scene_snow_look(BaScene scene, uint32_t *out);
 BaStatus ba_snow_material(const char *name, BaSnowMaterial *out);
 /* Two-way GPU snow <-> liquid coupling. Auto-enabled when overlapping snow and liquid coexist;
  * pass null to restore smart defaults or set enabled = 0 to disable with zero overhead. */
@@ -2629,6 +2631,7 @@ typedef struct BaHostApi {
   BaStatus (*soft_skin_raw)(float *points, size_t count, const uint32_t *faces, size_t triangles,
                             const BaSoftConstraint *constraints, const BaSoftCapsule *capsules,
                             size_t obstacles);
+  BaStatus (*scene_snow_look)(BaScene scene, uint32_t *out);
 } BaHostApi;
 
 /* Generic Native Extension API (ba-ext v2) & Armature Pose / Full-Body IK */
