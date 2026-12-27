@@ -647,11 +647,11 @@ fn session(mut s: Stream, root: &Path, home: &Home, rt: &Handle) -> Result<()> {
         }
         if let Admission::Lan(id) = &admission
             && let Some(worker_id) = &spec.worker
-            && home.pinned_worker_busy(*id, &spec)
+            && let Some(reason) = home.pinned_worker_transient_reason(*id, &spec)
         {
             return write(
                 &mut s,
-                &Reply::Refused(serde_json::json!({"reason": "worker_busy", "worker": worker_id})),
+                &Reply::Refused(serde_json::json!({"reason": reason, "worker": worker_id})),
             );
         }
         if direct {
@@ -684,9 +684,14 @@ fn session(mut s: Stream, root: &Path, home: &Home, rt: &Handle) -> Result<()> {
             );
         }
         if direct {
+            let reason = if home.is_upgrading() {
+                "daemon_restarting"
+            } else {
+                "broker_busy"
+            };
             return write(
                 &mut s,
-                &Reply::Refused(serde_json::json!({"reason": "broker_busy"})),
+                &Reply::Refused(serde_json::json!({"reason": reason})),
             );
         }
         return write(&mut s, &Reply::Local);
@@ -732,11 +737,11 @@ fn session(mut s: Stream, root: &Path, home: &Home, rt: &Handle) -> Result<()> {
         }
         if let Some((id, pinned_spec)) = pinned_check
             && let Some(worker_id) = &pinned_spec.worker
-            && home.pinned_worker_busy(id, &pinned_spec)
+            && let Some(reason) = home.pinned_worker_transient_reason(id, &pinned_spec)
         {
             return write(
                 &mut s,
-                &Reply::Refused(serde_json::json!({"reason": "worker_busy", "worker": worker_id})),
+                &Reply::Refused(serde_json::json!({"reason": reason, "worker": worker_id})),
             );
         }
         if direct {
@@ -1005,6 +1010,37 @@ fn failed(error: impl std::fmt::Display) -> CommandError {
     }
 }
 
+fn is_broker_disconnect(error: &anyhow::Error) -> bool {
+    use std::io::ErrorKind;
+    if error.to_string() == "broker closed" {
+        return true;
+    }
+    error.chain().any(|cause| {
+        cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
+            matches!(
+                io.kind(),
+                ErrorKind::UnexpectedEof
+                    | ErrorKind::ConnectionReset
+                    | ErrorKind::BrokenPipe
+                    | ErrorKind::ConnectionAborted
+                    | ErrorKind::ConnectionRefused
+                    | ErrorKind::NotFound
+            )
+        })
+    })
+}
+
+fn broker_failed(error: impl Into<anyhow::Error>) -> CommandError {
+    let error = error.into();
+    let disconnected = is_broker_disconnect(&error);
+    let err = failed(&error);
+    if disconnected && err.code != ErrorCode::JobCancelled {
+        err.with_details(serde_json::json!({"reason": "broker_offline"}))
+    } else {
+        err
+    }
+}
+
 const CLOUD_ONLY_REFUSED_PREFIX: &str = "cloud-only render refused: ";
 
 fn cloud_only_refusal(reason: &str, detail: &str, hint: Option<&str>) -> serde_json::Value {
@@ -1240,8 +1276,8 @@ impl FarmClient for Client {
             permit: permit.map(Box::new),
             bytes: scene.len() as u64,
         };
-        write(&mut socket, &open).map_err(failed)?;
-        match broker_wait(|| read::<Reply>(&mut socket)).map_err(failed)? {
+        write(&mut socket, &open).map_err(broker_failed)?;
+        match broker_wait(|| read::<Reply>(&mut socket)).map_err(broker_failed)? {
             Reply::Upload => (),
             Reply::Refused(detail) => return Err(refused(detail)),
             Reply::Local if skip_home => {
@@ -1307,14 +1343,14 @@ impl FarmClient for Client {
         });
         let mut rendered = false;
         let result = (|| {
-            broker_wait(|| std::io::copy(&mut &scene[..], &mut socket)).map_err(failed)?;
+            broker_wait(|| std::io::copy(&mut &scene[..], &mut socket)).map_err(broker_failed)?;
             let mut delivered = 0;
             loop {
                 if jobs::is_cancelled() {
                     return Err(failed("cancelled"));
                 }
                 match broker_wait(|| read_reply_with_liveness(&mut socket, IDLE_TIMEOUT))
-                    .map_err(failed)?
+                    .map_err(broker_failed)?
                 {
                     Reply::Local if skip_home => {
                         return Err(refused(cloud_only_refusal(
@@ -1385,7 +1421,8 @@ impl FarmClient for Client {
                         elapsed_ms,
                         done,
                     } if done == delivered + 1 && done <= total as u32 => {
-                        let png = broker_wait(|| body(&mut socket, bytes)).map_err(failed)?;
+                        let png =
+                            broker_wait(|| body(&mut socket, bytes)).map_err(broker_failed)?;
                         lane.verified(unit, &png, elapsed_ms)?;
                         delivered = done;
                     }
@@ -2069,4 +2106,31 @@ fn direct_worker_session_refuses_instead_of_local_sentinel() {
         };
         assert_eq!(detail["reason"], "no_compatible_worker");
     }
+}
+
+#[test]
+fn broker_failed_tags_socket_disconnects_as_broker_offline() {
+    use std::io::{Error, ErrorKind};
+    for kind in [
+        ErrorKind::BrokenPipe,
+        ErrorKind::ConnectionReset,
+        ErrorKind::UnexpectedEof,
+        ErrorKind::ConnectionAborted,
+        ErrorKind::ConnectionRefused,
+        ErrorKind::NotFound,
+    ] {
+        let err = broker_failed(Error::new(kind, "socket dropped"));
+        assert_eq!(
+            err.details.as_ref().and_then(|d| d["reason"].as_str()),
+            Some("broker_offline"),
+            "kind={kind:?}"
+        );
+    }
+    let closed = broker_failed(anyhow::anyhow!("broker closed"));
+    assert_eq!(
+        closed.details.as_ref().and_then(|d| d["reason"].as_str()),
+        Some("broker_offline")
+    );
+    let invalid = broker_failed(Error::new(ErrorKind::InvalidData, "bad frame"));
+    assert!(invalid.details.is_none(), "got {invalid:?}");
 }

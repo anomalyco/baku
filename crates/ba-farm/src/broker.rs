@@ -610,6 +610,9 @@ pub(crate) struct State {
     pub trust: Trust,
     cloud: cloud::Pool,
     pub peers: BTreeMap<EndpointId, Peer>,
+    /// Last authenticated `(hostname, label)` seen for each admitted LAN peer
+    /// so `roster()` can still recognize a briefly disconnected peer by name.
+    pub known_names: BTreeMap<EndpointId, (String, String)>,
     pub handshakes: BTreeSet<EndpointId>,
     uploads: usize,
     pub runs: BTreeMap<Id, Run>,
@@ -834,6 +837,7 @@ impl Home {
                 trust,
                 cloud: cloud::Pool::default(),
                 peers: BTreeMap::new(),
+                known_names: BTreeMap::new(),
                 handshakes: BTreeSet::new(),
                 uploads: 0,
                 runs: BTreeMap::new(),
@@ -952,41 +956,55 @@ impl Home {
             .any(|r| !r.cancel.is_cancelled() && !r.scheduler.complete() && r.direct == Some(owner))
     }
 
-    /// True when `spec` pins a connected, authorized, compatible LAN worker
-    /// that is currently busy or transiently yielded (e.g. `local_priority` or
-    /// `warming`) rather than offline, revoked, incompatible, or unavailable.
-    pub fn pinned_worker_busy(&self, generation: Id, spec: &RunSpec) -> bool {
-        let Some(target) = spec.worker.as_deref() else {
-            return false;
-        };
-        let Ok(id) = target.parse::<EndpointId>() else {
-            return false;
-        };
-        if (self.0.upgrading)() {
-            return false;
-        }
+    /// Classify why a pinned, session-authorized LAN worker cannot immediately
+    /// start `spec` when the condition is transient (`daemon_restarting`,
+    /// `worker_offline`, or `worker_busy`). Returns `None` for unknown,
+    /// revoked, unauthorized, incompatible, or permanently unavailable peers.
+    pub fn pinned_worker_transient_reason(
+        &self,
+        generation: Id,
+        spec: &RunSpec,
+    ) -> Option<&'static str> {
+        let target = spec.worker.as_deref()?;
+        let id = target.parse::<EndpointId>().ok()?;
         let s = self.lock();
+        if !s.trust.allowed(id, generation) {
+            return None;
+        }
+        if (self.0.upgrading)() {
+            return Some("daemon_restarting");
+        }
         let Some(p) = s.peers.get(&id) else {
-            return false;
+            return Some("worker_offline");
         };
-        if p.cloud.is_some()
-            || p.native.is_some()
-            || !p.conn.open()
-            || !s.trust.allowed(id, generation)
-            || !self.matches(p.cohort, spec.recipe.device)
+        if p.cloud.is_some() || p.native.is_some() {
+            return None;
+        }
+        if !p.conn.open() {
+            return Some("worker_offline");
+        }
+        if !self.matches(p.cohort, spec.recipe.device)
             || (spec.recipe.product != crate::Product::Sequence
                 && !self.exact(p.cohort, spec.recipe.device))
             || (spec.calibration == ba_protocol::farm::Calibration::Strict
                 && !self.exact(p.cohort, spec.recipe.device))
         {
-            return false;
+            return None;
         }
-        match p.state {
+        let busy = match p.state {
             "idle" => Self::has_active_direct(&s, p.owner),
             "unavailable" => false,
             "yielded" => matches!(p.reason, None | Some("local_priority" | "warming")),
             _ => true,
-        }
+        };
+        busy.then_some("worker_busy")
+    }
+
+    /// True when `spec` pins a connected, authorized, compatible LAN worker
+    /// that is currently busy or transiently yielded (e.g. `local_priority` or
+    /// `warming`) rather than offline, revoked, incompatible, or unavailable.
+    pub fn pinned_worker_busy(&self, generation: Id, spec: &RunSpec) -> bool {
+        self.pinned_worker_transient_reason(generation, spec) == Some("worker_busy")
     }
 
     /// Unlike status, a selector must only see live grants for this document.
@@ -1016,9 +1034,35 @@ impl Home {
                 }
             })
             .collect();
+        let offline = s
+            .trust
+            .peers()
+            .into_iter()
+            .filter(|id| {
+                s.trust.allowed(*id, generation)
+                    && !s
+                        .peers
+                        .get(id)
+                        .is_some_and(|p| p.cloud.is_none() && p.conn.open())
+            })
+            .map(|id| {
+                let (hostname, label) = s
+                    .peers
+                    .get(&id)
+                    .map(|p| (p.hostname.clone(), p.label.clone()))
+                    .or_else(|| s.known_names.get(&id).cloned())
+                    .unwrap_or_default();
+                ba_protocol::farm::OfflineWorker {
+                    id: id.to_string(),
+                    hostname,
+                    label,
+                }
+            })
+            .collect();
         ba_protocol::farm::Roster {
             workers,
             aliases: self.0.aliases.clone(),
+            offline,
         }
     }
 
@@ -1219,7 +1263,7 @@ impl Home {
         Some(Upload(self))
     }
 
-    pub(crate) fn is_upgrading(&self) -> bool {
+    pub fn is_upgrading(&self) -> bool {
         (self.0.upgrading)()
     }
 
@@ -1311,6 +1355,15 @@ impl Home {
             .collect();
         for id in removed {
             s.fence(id, 2, b"revoked");
+        }
+        let stale_names: Vec<_> = s
+            .known_names
+            .keys()
+            .copied()
+            .filter(|id| !s.trust.admitted(*id))
+            .collect();
+        for id in stale_names {
+            s.known_names.remove(&id);
         }
         self.0.changed.notify_waiters();
         Ok(true)
@@ -3049,11 +3102,18 @@ impl RunHandle {
                             || (self.home.allowed(&s, id, target, r)
                                 && !matches!(s.peers[&id].state, "yielded" | "unavailable")));
                     if !viable {
-                        let peer_reason = s.peers.get(&id).and_then(|p| match p.state {
-                            "yielded" => p.reason.or(Some("worker_busy")),
-                            "unavailable" => p.reason,
-                            _ => None,
-                        });
+                        let peer_reason = match s.peers.get(&id) {
+                            None if s.trust.admitted(id) => Some("worker_offline"),
+                            Some(p) if p.owner != target && s.trust.admitted(id) => {
+                                Some("worker_offline")
+                            }
+                            Some(p) => match p.state {
+                                "yielded" => p.reason.or(Some("worker_busy")),
+                                "unavailable" => p.reason,
+                                _ => None,
+                            },
+                            None => None,
+                        };
                         if let Some(reason) = peer_reason
                             && let Some(r) = s.runs.get_mut(&self.id)
                         {

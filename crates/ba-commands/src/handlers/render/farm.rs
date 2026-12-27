@@ -1300,7 +1300,13 @@ fn is_transient_worker_state(state: &str) -> bool {
 fn is_retryable_worker_reason(reason: &str) -> bool {
     matches!(
         reason,
-        "worker_busy" | "local_priority" | "warming" | "broker_busy"
+        "worker_busy"
+            | "local_priority"
+            | "warming"
+            | "broker_busy"
+            | "worker_offline"
+            | "broker_offline"
+            | "daemon_restarting"
     )
 }
 
@@ -1360,19 +1366,21 @@ fn pinned_retry_or_error(
     waiter: &mut WorkerWaiter,
 ) -> Result<bool, CommandError> {
     let reason = detail["reason"].as_str().unwrap_or("worker_unavailable");
-    let busy_race = matches!(reason, "no_compatible_worker" | "worker_unavailable")
-        && pinned_worker_is_transiently_busy(worker_id);
-    if wait_for_worker && (is_retryable_worker_reason(reason) || busy_race) {
+    let transient_race = matches!(reason, "no_compatible_worker" | "worker_unavailable")
+        .then(|| pinned_worker_transient_status(worker_id))
+        .flatten();
+    if wait_for_worker && (is_retryable_worker_reason(reason) || transient_race.is_some()) {
         if all_done {
             return Ok(true);
         }
         waiter.step()?;
         wait_for_pinned_worker_idle(worker_id, waiter)?;
+        waiter.reset();
         return Ok(false);
     }
-    if busy_race {
+    if let Some(transient_reason) = transient_race {
         return Err(worker_error(
-            json!({"reason": "worker_busy", "worker": worker_id}),
+            json!({"reason": transient_reason, "worker": worker_id}),
         ));
     }
     Err(worker_error(detail))
@@ -1577,19 +1585,25 @@ fn error_reason(err: &CommandError) -> Option<&str> {
     err.details.as_ref()?.get("reason")?.as_str()
 }
 
-fn pinned_worker_is_transiently_busy(worker_id: &str) -> bool {
-    roster().ok().is_some_and(|peers| {
-        peers
-            .workers
-            .iter()
-            .find(|w| w.id == worker_id)
-            .is_some_and(|w| is_transient_worker_state(&w.state))
-    })
+fn pinned_worker_transient_status(worker_id: &str) -> Option<&'static str> {
+    match roster() {
+        Err("broker_offline" | "broker_unavailable") => Some("broker_offline"),
+        Err(_) => None,
+        Ok(peers) => {
+            if let Some(w) = peers.workers.iter().find(|w| w.id == worker_id) {
+                return is_transient_worker_state(&w.state).then_some("worker_busy");
+            }
+            if peers.offline.iter().any(|w| w.id == worker_id) {
+                return Some("worker_offline");
+            }
+            None
+        }
+    }
 }
 
 /// Polite, cancel-responsive backoff helper that emits periodic
-/// `waiting_for_worker` job stage heartbeats while queued behind a busy or
-/// locally-preempted farm worker.
+/// `waiting_for_worker` job stage heartbeats while queued behind a busy,
+/// locally-preempted, or briefly disconnected/restarting farm worker.
 struct WorkerWaiter {
     delay: std::time::Duration,
     last_stage: Option<std::time::Instant>,
@@ -1597,7 +1611,7 @@ struct WorkerWaiter {
 
 impl WorkerWaiter {
     const MIN_DELAY: std::time::Duration = std::time::Duration::from_millis(50);
-    const MAX_DELAY: std::time::Duration = std::time::Duration::from_millis(250);
+    const MAX_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
     const CANCEL_SLICE: std::time::Duration = std::time::Duration::from_millis(25);
     const HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -1606,6 +1620,10 @@ impl WorkerWaiter {
             delay: Self::MIN_DELAY,
             last_stage: None,
         }
+    }
+
+    fn reset(&mut self) {
+        self.delay = Self::MIN_DELAY;
     }
 
     fn step(&mut self) -> Result<(), CommandError> {
@@ -1644,8 +1662,16 @@ fn resolve_worker_waiting(
         if jobs::is_cancelled() {
             return Err(cancelled_render());
         }
-        let peers =
-            roster().map_err(|reason| Roster::default().error(json!({"reason": reason})))?;
+        let peers = match roster() {
+            Ok(peers) => peers,
+            Err("broker_offline") if wait && farm_enabled => {
+                waiter.step()?;
+                continue;
+            }
+            Err(reason) => {
+                return Err(Roster::default().error(json!({"reason": reason})));
+            }
+        };
         match peers.resolve(selector) {
             Ok(worker) => {
                 if !farm_enabled {
@@ -1657,7 +1683,8 @@ fn resolve_worker_waiting(
                 if !farm_enabled {
                     return Err(peers.error(json!({"reason": "farm_disabled"})));
                 }
-                if !wait || !error_reason(&err).is_some_and(is_retryable_worker_reason) {
+                let reason = error_reason(&err);
+                if !wait || !reason.is_some_and(is_retryable_worker_reason) {
                     return Err(err);
                 }
                 let matched_id = err
@@ -1666,11 +1693,15 @@ fn resolve_worker_waiting(
                     .and_then(|d| d.get("worker"))
                     .and_then(serde_json::Value::as_str);
                 let transient = matched_id.is_some_and(|id| {
-                    peers
-                        .workers
-                        .iter()
-                        .find(|w| w.id == id)
-                        .is_some_and(|w| is_transient_worker_state(&w.state))
+                    if reason == Some("worker_offline") {
+                        peers.offline.iter().any(|w| w.id == id)
+                    } else {
+                        peers
+                            .workers
+                            .iter()
+                            .find(|w| w.id == id)
+                            .is_some_and(|w| is_transient_worker_state(&w.state))
+                    }
                 });
                 if !transient {
                     return Err(err);
@@ -1689,20 +1720,33 @@ fn wait_for_pinned_worker_idle(
         if jobs::is_cancelled() {
             return Err(cancelled_render());
         }
-        let peers =
-            roster().map_err(|reason| Roster::default().error(json!({"reason": reason})))?;
+        let peers = match roster() {
+            Ok(peers) => peers,
+            Err("broker_offline" | "broker_unavailable") => {
+                waiter.step()?;
+                continue;
+            }
+            Err(reason) => {
+                return Err(Roster::default().error(json!({"reason": reason})));
+            }
+        };
         match peers.resolve(worker_id) {
             Ok(Some(_)) => return Ok(()),
             Ok(None) => return Err(peers.error(json!({"reason": "worker_unavailable"}))),
             Err(err) => {
-                if !error_reason(&err).is_some_and(is_retryable_worker_reason) {
+                let reason = error_reason(&err);
+                if !reason.is_some_and(is_retryable_worker_reason) {
                     return Err(err);
                 }
-                let transient = peers
-                    .workers
-                    .iter()
-                    .find(|w| w.id == worker_id)
-                    .is_some_and(|w| is_transient_worker_state(&w.state));
+                let transient = if reason == Some("worker_offline") {
+                    peers.offline.iter().any(|w| w.id == worker_id)
+                } else {
+                    peers
+                        .workers
+                        .iter()
+                        .find(|w| w.id == worker_id)
+                        .is_some_and(|w| is_transient_worker_state(&w.state))
+                };
                 if !transient {
                     return Err(err);
                 }
@@ -3095,6 +3139,7 @@ fn pinned_worker_sequence_and_sheet_never_fall_back_and_reuse_verified() {
                     extensions: Vec::new(),
                 }],
                 aliases: Default::default(),
+                offline: Vec::new(),
             })
         }
         fn available(&self, _: &str) -> bool {
@@ -3402,5 +3447,345 @@ fn pinned_worker_sequence_and_sheet_never_fall_back_and_reuse_verified() {
         );
         assert!(!views_path.exists());
         assert_eq!(exec_calls.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[test]
+fn pinned_worker_survives_broker_restart_and_offline_but_rejects_unknown_and_revoked() {
+    use ba_protocol::farm::OfflineWorker;
+    use std::collections::VecDeque;
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    #[derive(Clone, Copy)]
+    enum RosterState {
+        Idle,
+        Offline,
+        BrokerOffline,
+        Revoked,
+    }
+
+    #[derive(Clone, Copy)]
+    enum RunStep {
+        VerifyFirstThen(&'static str),
+        Fail(&'static str),
+        CompleteAll,
+    }
+
+    struct ReconnectStub {
+        worker_id: String,
+        rosters: Arc<Mutex<VecDeque<RosterState>>>,
+        runs: Arc<Mutex<VecDeque<RunStep>>>,
+        seen_frames: Arc<Mutex<Vec<Vec<i32>>>>,
+        local_only_calls: Arc<AtomicUsize>,
+    }
+
+    fn png_for(frame: i32) -> Vec<u8> {
+        let r = (frame.unsigned_abs() as u8).wrapping_mul(19).wrapping_add(5);
+        let rgba = [r, 90, 180, 255].repeat(16 * 16);
+        ba_imaging::encode_png_rgba8(16, 16, &rgba, ba_imaging::PngChannels::Rgba).unwrap()
+    }
+
+    impl ba_protocol::farm::FarmClient for ReconnectStub {
+        fn roster(&self) -> Result<Roster, &'static str> {
+            let state = {
+                let mut q = self.rosters.lock().unwrap();
+                if q.len() > 1 {
+                    q.pop_front().unwrap()
+                } else {
+                    q.front().copied().unwrap_or(RosterState::Idle)
+                }
+            };
+            match state {
+                RosterState::Idle => Ok(Roster {
+                    workers: vec![Worker {
+                        id: self.worker_id.clone(),
+                        hostname: "studio-node".into(),
+                        label: "linux".into(),
+                        state: "idle".into(),
+                        device: Device::Cpu,
+                        target: String::new(),
+                        has_blood: false,
+                        extensions: Vec::new(),
+                    }],
+                    aliases: Default::default(),
+                    offline: Vec::new(),
+                }),
+                RosterState::Offline => Ok(Roster {
+                    workers: Vec::new(),
+                    aliases: Default::default(),
+                    offline: vec![OfflineWorker {
+                        id: self.worker_id.clone(),
+                        hostname: "studio-node".into(),
+                        label: "linux".into(),
+                    }],
+                }),
+                RosterState::BrokerOffline => Err("broker_offline"),
+                RosterState::Revoked => Ok(Roster::default()),
+            }
+        }
+        fn available(&self, _: &str) -> bool {
+            true
+        }
+        fn local_only(&self, _: &str, _: &'static str) {
+            self.local_only_calls.fetch_add(1, Ordering::SeqCst);
+        }
+        fn run(
+            &self,
+            spec: &RunSpec,
+            _: &[u8],
+            lane: &mut dyn RenderLane,
+        ) -> Result<Outcome, CommandError> {
+            self.seen_frames.lock().unwrap().push(spec.frames.clone());
+            let step = self
+                .runs
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(RunStep::CompleteAll);
+            match step {
+                RunStep::VerifyFirstThen(reason) => {
+                    let first = spec.frames[0];
+                    lane.verified(
+                        Unit {
+                            ordinal: 0,
+                            frame: first,
+                            recipe_index: 0,
+                        },
+                        &png_for(first),
+                        30,
+                    )?;
+                    Err(CommandError::new(ErrorCode::BlenderError, reason)
+                        .with_details(json!({"reason": reason, "worker": self.worker_id})))
+                }
+                RunStep::Fail(reason) => Err(CommandError::new(ErrorCode::BlenderError, reason)
+                    .with_details(json!({"reason": reason, "worker": self.worker_id}))),
+                RunStep::CompleteAll => {
+                    for (ord, &frame) in spec.frames.iter().enumerate() {
+                        lane.verified(
+                            Unit {
+                                ordinal: ord as u32,
+                                frame,
+                                recipe_index: 0,
+                            },
+                            &png_for(frame),
+                            40,
+                        )?;
+                    }
+                    Ok(Outcome::Complete)
+                }
+            }
+        }
+    }
+
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            render_plan::install(None);
+        }
+    }
+    let _reset = Reset;
+
+    let make_ctx = || {
+        let bytes = ba_core::dom::ResetSpec {
+            width: 16,
+            height: 16,
+            samples: 1,
+            fps: 24,
+            factory: true,
+        }
+        .encode()
+        .unwrap();
+        let mut engine = NativeEngine::from_bytes(&bytes).unwrap();
+        engine.rna_set_str("scene.render.engine", "CYCLES").unwrap();
+        engine
+            .rna_set_str("scene.render.image_settings.file_format", "PNG")
+            .unwrap();
+        engine
+            .rna_set_str("scene.render.image_settings.color_mode", "RGBA")
+            .unwrap();
+        let state = crate::SessionState::new("reconnect-guard");
+        let config = ba_protocol::BaConfig {
+            farm: true,
+            ..Default::default()
+        };
+        (engine, state, config)
+    };
+
+    let worker_id = "ef".repeat(32);
+    let specs = ba_spec::SpecRegistry::load_all();
+    let mut reg = crate::HandlerRegistry::new();
+    super::register(&mut reg);
+
+    // 1. Survives daemon_restarting -> broker_offline -> worker_offline while
+    //    reusing verified frame 10 and never falling back to Home.
+    {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let local_only = Arc::new(AtomicUsize::new(0));
+        render_plan::install(Some(Box::new(ReconnectStub {
+            worker_id: worker_id.clone(),
+            rosters: Arc::new(Mutex::new(
+                [
+                    RosterState::Idle,
+                    RosterState::BrokerOffline,
+                    RosterState::Offline,
+                    RosterState::Idle,
+                ]
+                .into(),
+            )),
+            runs: Arc::new(Mutex::new(
+                [
+                    RunStep::VerifyFirstThen("daemon_restarting"),
+                    RunStep::Fail("broker_offline"),
+                    RunStep::Fail("worker_offline"),
+                    RunStep::CompleteAll,
+                ]
+                .into(),
+            )),
+            seen_frames: seen.clone(),
+            local_only_calls: local_only.clone(),
+        })));
+        let (mut engine, mut state, mut config) = make_ctx();
+        let out_dir = tempfile::tempdir().unwrap();
+        let res = reg
+            .dispatch(
+                "render.sequence",
+                &json!({
+                    "out_dir": out_dir.path().to_string_lossy(),
+                    "frames": [10, 11, 12],
+                    "width": 16,
+                    "height": 16,
+                    "samples": 1,
+                    "engine": "CYCLES",
+                    "device": "CPU",
+                    "worker": "linux",
+                }),
+                &mut engine,
+                &mut state,
+                &mut config,
+                &specs,
+            )
+            .expect("pinned sequence must survive transient restart/offline");
+        assert_eq!(res["frame_count"], 3);
+        assert_eq!(local_only.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![vec![10, 11, 12], vec![11, 12], vec![11, 12], vec![11, 12]]
+        );
+        for f in [10, 11, 12] {
+            let p = ba_frames::path_for(out_dir.path(), f, ba_frames::FrameFormat::Png);
+            assert_eq!(std::fs::read(&p).unwrap(), png_for(f));
+        }
+    }
+
+    // 2. --no-wait fails immediately with exact worker_offline / broker_offline / daemon_restarting.
+    for reason in ["worker_offline", "broker_offline", "daemon_restarting"] {
+        render_plan::install(Some(Box::new(ReconnectStub {
+            worker_id: worker_id.clone(),
+            rosters: Arc::new(Mutex::new([RosterState::Idle].into())),
+            runs: Arc::new(Mutex::new([RunStep::Fail(reason)].into())),
+            seen_frames: Arc::new(Mutex::new(Vec::new())),
+            local_only_calls: Arc::new(AtomicUsize::new(0)),
+        })));
+        let (mut engine, mut state, mut config) = make_ctx();
+        let out_dir = tempfile::tempdir().unwrap();
+        let err = reg
+            .dispatch(
+                "render.sequence",
+                &json!({
+                    "out_dir": out_dir.path().to_string_lossy(),
+                    "frames": [1, 2],
+                    "width": 16,
+                    "height": 16,
+                    "samples": 1,
+                    "engine": "CYCLES",
+                    "device": "CPU",
+                    "worker": "linux",
+                    "no_wait": true,
+                }),
+                &mut engine,
+                &mut state,
+                &mut config,
+                &specs,
+            )
+            .expect_err("--no-wait must fail fast");
+        assert_eq!(err.details.as_ref().unwrap()["reason"], reason, "{err:?}");
+        assert!(std::fs::read_dir(out_dir.path()).unwrap().next().is_none());
+    }
+
+    // 3. Unknown/typo worker fails immediately even when wait is enabled.
+    {
+        render_plan::install(Some(Box::new(ReconnectStub {
+            worker_id: worker_id.clone(),
+            rosters: Arc::new(Mutex::new([RosterState::Offline].into())),
+            runs: Arc::new(Mutex::new(VecDeque::new())),
+            seen_frames: Arc::new(Mutex::new(Vec::new())),
+            local_only_calls: Arc::new(AtomicUsize::new(0)),
+        })));
+        let (mut engine, mut state, mut config) = make_ctx();
+        let out_dir = tempfile::tempdir().unwrap();
+        let err = reg
+            .dispatch(
+                "render.sequence",
+                &json!({
+                    "out_dir": out_dir.path().to_string_lossy(),
+                    "frames": [1],
+                    "width": 16,
+                    "height": 16,
+                    "samples": 1,
+                    "engine": "CYCLES",
+                    "device": "CPU",
+                    "worker": "linxu-typo",
+                }),
+                &mut engine,
+                &mut state,
+                &mut config,
+                &specs,
+            )
+            .expect_err("unknown worker must fail immediately");
+        assert_eq!(
+            err.details.as_ref().unwrap()["reason"],
+            "unknown_offline_or_unauthorized"
+        );
+    }
+
+    // 4. A worker revoked while offline stops waiting immediately.
+    {
+        render_plan::install(Some(Box::new(ReconnectStub {
+            worker_id: worker_id.clone(),
+            rosters: Arc::new(Mutex::new(
+                [RosterState::Idle, RosterState::Offline, RosterState::Revoked].into(),
+            )),
+            runs: Arc::new(Mutex::new([RunStep::Fail("worker_offline")].into())),
+            seen_frames: Arc::new(Mutex::new(Vec::new())),
+            local_only_calls: Arc::new(AtomicUsize::new(0)),
+        })));
+        let (mut engine, mut state, mut config) = make_ctx();
+        let out_dir = tempfile::tempdir().unwrap();
+        let err = reg
+            .dispatch(
+                "render.sequence",
+                &json!({
+                    "out_dir": out_dir.path().to_string_lossy(),
+                    "frames": [1, 2],
+                    "width": 16,
+                    "height": 16,
+                    "samples": 1,
+                    "engine": "CYCLES",
+                    "device": "CPU",
+                    "worker": "linux",
+                }),
+                &mut engine,
+                &mut state,
+                &mut config,
+                &specs,
+            )
+            .expect_err("revoked worker must stop waiting immediately");
+        assert_eq!(
+            err.details.as_ref().unwrap()["reason"],
+            "unknown_offline_or_unauthorized"
+        );
     }
 }

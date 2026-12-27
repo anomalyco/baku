@@ -161,10 +161,22 @@ pub struct Worker {
     pub extensions: Vec<ext::InstalledExt>,
 }
 
+/// Paired, generation-authorized LAN worker that is currently disconnected.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OfflineWorker {
+    pub id: String,
+    #[serde(default)]
+    pub hostname: String,
+    #[serde(default)]
+    pub label: String,
+}
+
 #[derive(Default, Debug, Serialize, Deserialize)]
 pub struct Roster {
     pub workers: Vec<Worker>,
     pub aliases: std::collections::BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub offline: Vec<OfflineWorker>,
 }
 
 pub fn is_home(selector: &str) -> bool {
@@ -205,7 +217,40 @@ impl Roster {
             })
             .collect();
         match matches.as_slice() {
-            [] => Err(self.error(serde_json::json!({"reason":"unknown_offline_or_unauthorized"}))),
+            [] => {
+                // Distinguish a paired, session-authorized worker that is
+                // momentarily disconnected/restarting from an unknown, unpaired,
+                // or revoked selector so callers can wait on the former without
+                // ever waiting on a typo.
+                let offline_matches: Vec<_> = self
+                    .offline
+                    .iter()
+                    .filter(|w| {
+                        if prefix {
+                            return w
+                                .id
+                                .get(..selector.len())
+                                .is_some_and(|p| p.eq_ignore_ascii_case(selector));
+                        }
+                        if !aliases.is_empty() {
+                            return aliases.iter().any(|id| id.eq_ignore_ascii_case(&w.id));
+                        }
+                        !selector.is_empty()
+                            && (w.hostname.eq_ignore_ascii_case(selector)
+                                || w.label.eq_ignore_ascii_case(selector))
+                    })
+                    .collect();
+                match offline_matches.as_slice() {
+                    [w] => Err(self.error(
+                        serde_json::json!({"reason":"worker_offline","worker":w.id}),
+                    )),
+                    [] => Err(self.error(
+                        serde_json::json!({"reason":"unknown_offline_or_unauthorized"}),
+                    )),
+                    _ => Err(self.error(serde_json::json!({"reason":"ambiguous_worker",
+                        "matches":offline_matches.iter().map(|w|&w.id).collect::<Vec<_>>()}))),
+                }
+            }
             [w] if w.state == "idle" => Ok(Some(w)),
             [w] => Err(self.error(serde_json::json!({"reason":"worker_busy","worker":w.id}))),
             _ => Err(self.error(serde_json::json!({"reason":"ambiguous_worker",
@@ -327,6 +372,7 @@ fn configured_and_hex_selectors_cannot_be_redirected_by_advertised_names() {
             ("Studio".into(), id.clone()),
         ]
         .into(),
+        offline: Vec::new(),
     };
     assert_eq!(roster.resolve("STUDIO").unwrap().unwrap().id, id);
     for input in ["linux", "DEADBEEF", "/private/path", "bakuwrk-secret"] {

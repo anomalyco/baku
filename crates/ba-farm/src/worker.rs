@@ -1726,6 +1726,7 @@ impl<R: Renderer> Worker<R> {
             let idle_deadline = tokio::time::Instant::now() + idle_wait;
             let mut pressure = tokio::time::interval(Duration::from_millis(250));
             pressure.tick().await;
+            let mut retired_for_pressure = false;
             let msg = loop {
                 tokio::select! {
                     biased;
@@ -1734,9 +1735,18 @@ impl<R: Renderer> Worker<R> {
                         bail!("idle offer deadline exceeded");
                     }
                     _ = pressure.tick() => {
-                        if self.renderer.busy() || self.is_revoked_local() {
+                        if self.is_revoked_local() {
                             self.renderer.retire().await;
-                            bail!("local priority during idle offer wait");
+                            bail!("revoked during idle offer wait");
+                        }
+                        if self.renderer.busy() && !retired_for_pressure {
+                            // Release the warm child and GPU residency immediately
+                            // without dropping the QUIC link (dropping sends
+                            // CONNECTION_CLOSE(0, "end"), which Home records as
+                            // `worker_offline` instead of `local_priority`). Any
+                            // arriving Lease yields cleanly with `LocalPriority`.
+                            self.renderer.retire().await;
+                            retired_for_pressure = true;
                         }
                     }
                     m = link.recv() => break m?.1,
@@ -1753,7 +1763,9 @@ impl<R: Renderer> Worker<R> {
             else {
                 match msg {
                     Message::Release { offer } if offer == work.scope.offer => {
-                        return Ok(LeasesOutcome::clean_release(had_lease));
+                        return Ok(LeasesOutcome::clean_release(
+                            had_lease && !retired_for_pressure,
+                        ));
                     }
                     Message::Cancel { run, attempt } if run == work.scope.run => {
                         self.outbox.clear_run(run);
@@ -1961,6 +1973,7 @@ impl<R: Renderer> Worker<R> {
                 let mut idle_deadline: Option<tokio::time::Instant> = None;
                 let mut idle_pressure = tokio::time::interval(Duration::from_millis(250));
                 idle_pressure.tick().await;
+                let mut retired_for_pressure = false;
                 loop {
                     try_start_ready!();
                     if let Some(upload) = pending_upload.as_mut() {
@@ -1989,9 +2002,16 @@ impl<R: Renderer> Worker<R> {
                             bail!("deadline exceeded while awaiting next lease");
                         }
                         _ = idle_pressure.tick(), if pending_upload.is_none() => {
-                            if self.renderer.busy() || self.is_revoked_local() {
+                            if self.is_revoked_local() {
                                 self.renderer.retire().await;
-                                bail!("local priority during idle offer wait");
+                                bail!("revoked during idle offer wait");
+                            }
+                            if self.renderer.busy() && !retired_for_pressure {
+                                // Release the warm child and GPU residency immediately
+                                // without tearing down the QUIC link as `worker_offline`;
+                                // an arriving Lease yields cleanly with `LocalPriority`.
+                                self.renderer.retire().await;
+                                retired_for_pressure = true;
                             }
                             continue;
                         }
@@ -2096,7 +2116,9 @@ impl<R: Renderer> Worker<R> {
                                 pending_upload.is_none() && ready_to_submit.is_none(),
                                 "released with uncommitted upload"
                             );
-                            return Ok(LeasesOutcome::clean_release(had_lease));
+                            return Ok(LeasesOutcome::clean_release(
+                                had_lease && !retired_for_pressure,
+                            ));
                         }
                         Ok((_, Message::Cancel { run, attempt: ca })) if run == work_run => {
                             drop(pending_upload.take());

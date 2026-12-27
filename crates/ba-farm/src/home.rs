@@ -452,6 +452,15 @@ impl Home {
         ext_caps: crate::ext::ExtCaps,
     ) -> Result<bool> {
         ensure!(self.resume(s, peer)? == cloud, "revoked");
+        if cloud.is_none() && (!hostname.is_empty() || !label.is_empty()) {
+            let entry = s.known_names.entry(peer).or_default();
+            if !hostname.is_empty() {
+                entry.0.clone_from(&hostname);
+            }
+            if !label.is_empty() {
+                entry.1.clone_from(&label);
+            }
+        }
         if !self.can_register_cohort(cohort, cloud.is_some()) {
             s.reason = Some("abi_mismatch");
             if let Some(id) = cloud {
