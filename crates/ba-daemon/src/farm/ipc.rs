@@ -95,6 +95,20 @@ enum Open {
     Workers {
         scope: Hash,
         session: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        waiter: Option<Id>,
+    },
+    QueueWorker {
+        scope: Hash,
+        session: String,
+        worker: String,
+        waiter: Id,
+    },
+    ReleaseWaiter {
+        scope: Hash,
+        session: String,
+        worker: String,
+        waiter: Id,
     },
     Start {
         #[serde(default)]
@@ -105,6 +119,8 @@ enum Open {
         generation: Option<Id>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         permit: Option<Box<ScopedPermit>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        waiter: Option<Id>,
         bytes: u64,
     },
     LocalOnly {
@@ -147,6 +163,7 @@ fn compatible(home: &Home, actor: Option<Actor>, device: ba_farm::Device) -> boo
 #[derive(Serialize, Deserialize)]
 enum Reply {
     Workers(Roster),
+    Queued(Option<u64>),
     Refused(serde_json::Value),
     Local,
     DiskFull {
@@ -374,6 +391,9 @@ fn worker_forward_session(
     };
     let (spec, permit, size, scene_label) = match read::<Open>(&mut s)? {
         Open::Workers { .. } => return write(&mut s, &Reply::Workers(Roster::default())),
+        Open::QueueWorker { .. } | Open::ReleaseWaiter { .. } => {
+            return write(&mut s, &Reply::Queued(None));
+        }
         Open::LocalOnly { .. } => return Ok(()),
         Open::Start {
             spec,
@@ -567,15 +587,46 @@ impl Drop for Listener {
 }
 
 fn session(mut s: Stream, root: &Path, home: &Home, rt: &Handle) -> Result<()> {
-    let (actor, spec, generation, permit, size, scene_label) = match read::<Open>(&mut s)? {
-        Open::Workers { session, scope } => {
+    let (actor, spec, generation, permit, waiter, size, scene_label) = match read::<Open>(&mut s)? {
+        Open::Workers {
+            session,
+            scope,
+            waiter,
+        } => {
             let names = super::names(root)?;
             ensure!(names.scope() == scope, "foreign broker");
             let roster = names
                 .lookup(&session)?
-                .map(|g| home.roster(g))
+                .map(|g| home.roster_for(g, waiter))
                 .unwrap_or_default();
             return write(&mut s, &Reply::Workers(roster));
+        }
+        Open::QueueWorker {
+            scope,
+            session,
+            worker,
+            waiter,
+        } => {
+            let names = super::names(root)?;
+            ensure!(names.scope() == scope, "foreign broker");
+            let pos = names
+                .lookup(&session)?
+                .and_then(|g| home.enqueue_waiter(g, &worker, waiter))
+                .map(|p| p as u64);
+            return write(&mut s, &Reply::Queued(pos));
+        }
+        Open::ReleaseWaiter {
+            scope,
+            session,
+            worker,
+            waiter,
+        } => {
+            let names = super::names(root)?;
+            ensure!(names.scope() == scope, "foreign broker");
+            if let Some(g) = names.lookup(&session)? {
+                home.release_waiter(g, &worker, waiter);
+            }
+            return write(&mut s, &Reply::Queued(None));
         }
         Open::LocalOnly { reason } => {
             home.local_only(&reason);
@@ -586,9 +637,10 @@ fn session(mut s: Stream, root: &Path, home: &Home, rt: &Handle) -> Result<()> {
             spec,
             generation,
             permit,
+            waiter,
             bytes,
             scene_label,
-        } => (actor, *spec, generation, permit, bytes, scene_label),
+        } => (actor, *spec, generation, permit, waiter, bytes, scene_label),
     };
     let names = super::names(root)?;
     ensure!(
@@ -631,7 +683,7 @@ fn session(mut s: Stream, root: &Path, home: &Home, rt: &Handle) -> Result<()> {
     };
     let ready = match &admission {
         Admission::Cloud(_) => cloud_refusal.is_none(),
-        Admission::Lan(id) => home.can_start(*id, &spec),
+        Admission::Lan(id) => home.can_start_for(*id, &spec, waiter),
     };
     if !ready {
         if skip_home {
@@ -647,7 +699,7 @@ fn session(mut s: Stream, root: &Path, home: &Home, rt: &Handle) -> Result<()> {
         }
         if let Admission::Lan(id) = &admission
             && let Some(worker_id) = &spec.worker
-            && let Some(reason) = home.pinned_worker_transient_reason(*id, &spec)
+            && let Some(reason) = home.pinned_worker_transient_reason_for(*id, &spec, waiter)
         {
             return write(
                 &mut s,
@@ -698,6 +750,10 @@ fn session(mut s: Stream, root: &Path, home: &Home, rt: &Handle) -> Result<()> {
     };
     s.set_read_timeout(Some(IDLE_TIMEOUT))?;
     s.set_write_timeout(Some(IDLE_TIMEOUT))?;
+    if let (Admission::Lan(id), Some(worker_id), Some(w)) = (&admission, &spec.worker, waiter) {
+        // Refresh the head-of-line claim across the local scene upload.
+        let _ = home.enqueue_waiter(*id, worker_id, w);
+    }
     write(&mut s, &Reply::Upload)?;
     let total = spec.frames.len() as u32;
     let publication = spec.recipe.product == Product::Sequence;
@@ -707,7 +763,7 @@ fn session(mut s: Stream, root: &Path, home: &Home, rt: &Handle) -> Result<()> {
     };
     let started = match admission {
         Admission::Cloud(p) => home.start_cloud_stream(spec, generation, p.id(), size, &mut s),
-        Admission::Lan(id) => home.start_stream(spec, id, size, &mut s),
+        Admission::Lan(id) => home.start_stream_as_waiter(spec, id, size, &mut s, waiter),
     };
     let run = match started {
         Ok(run) => run,
@@ -737,7 +793,7 @@ fn session(mut s: Stream, root: &Path, home: &Home, rt: &Handle) -> Result<()> {
         }
         if let Some((id, pinned_spec)) = pinned_check
             && let Some(worker_id) = &pinned_spec.worker
-            && let Some(reason) = home.pinned_worker_transient_reason(id, &pinned_spec)
+            && let Some(reason) = home.pinned_worker_transient_reason_for(id, &pinned_spec, waiter)
         {
             return write(
                 &mut s,
@@ -1148,6 +1204,10 @@ impl FarmClient for Client {
     }
 
     fn roster(&self) -> Result<Roster, &'static str> {
+        self.roster_for(None)
+    }
+
+    fn roster_for(&self, waiter: Option<[u8; 16]>) -> Result<Roster, &'static str> {
         if !matches!(
             super::names(&self.root).and_then(|n| n.lookup(&self.session)),
             Ok(Some(_))
@@ -1162,12 +1222,58 @@ impl FarmClient for Client {
                     .map_err(|_| "broker_unavailable")?
                     .scope(),
                 session: self.session.clone(),
+                waiter,
             },
         )
         .map_err(|_| "broker_offline")?;
         match read(&mut s) {
             Ok(Reply::Workers(workers)) => Ok(workers),
             _ => Err("broker_unavailable"),
+        }
+    }
+
+    fn queue_worker(&self, worker_id: &str, waiter: [u8; 16]) -> Result<usize, &'static str> {
+        let names = super::names(&self.root).map_err(|_| "broker_unavailable")?;
+        if !matches!(names.lookup(&self.session), Ok(Some(_))) {
+            return Err("session_not_granted");
+        }
+        let mut s = connect(&farm::session_path(&self.root)).map_err(|_| "broker_offline")?;
+        write(
+            &mut s,
+            &Open::QueueWorker {
+                scope: names.scope(),
+                session: self.session.clone(),
+                worker: worker_id.to_owned(),
+                waiter,
+            },
+        )
+        .map_err(|_| "broker_offline")?;
+        match read(&mut s) {
+            Ok(Reply::Queued(Some(pos))) => Ok(pos as usize),
+            Ok(Reply::Queued(None)) => Err("unknown_offline_or_unauthorized"),
+            _ => Err("broker_unavailable"),
+        }
+    }
+
+    fn release_worker_waiter(&self, worker_id: &str, waiter: [u8; 16]) {
+        let Ok(names) = super::names(&self.root) else {
+            return;
+        };
+        let Ok(mut s) = connect(&farm::session_path(&self.root)) else {
+            return;
+        };
+        if write(
+            &mut s,
+            &Open::ReleaseWaiter {
+                scope: names.scope(),
+                session: self.session.clone(),
+                worker: worker_id.to_owned(),
+                waiter,
+            },
+        )
+        .is_ok()
+        {
+            let _ = read::<Reply>(&mut s);
         }
     }
 
@@ -1206,6 +1312,16 @@ impl FarmClient for Client {
         spec: &RunSpec,
         scene: &[u8],
         lane: &mut dyn RenderLane,
+    ) -> Result<Outcome, CommandError> {
+        self.run_as_waiter(spec, scene, lane, None)
+    }
+
+    fn run_as_waiter(
+        &self,
+        spec: &RunSpec,
+        scene: &[u8],
+        lane: &mut dyn RenderLane,
+        waiter: Option<[u8; 16]>,
     ) -> Result<Outcome, CommandError> {
         let direct = spec.worker.is_some();
         let mut spec = spec.clone();
@@ -1274,6 +1390,7 @@ impl FarmClient for Client {
             spec: Box::new(spec),
             generation,
             permit: permit.map(Box::new),
+            waiter,
             bytes: scene.len() as u64,
         };
         write(&mut socket, &open).map_err(broker_failed)?;
@@ -1939,6 +2056,7 @@ fn cloud_only_client_never_returns_local_or_renders_on_home() {
             scope,
             operation: CloudPermit::try_from(permit_str).unwrap(),
         })),
+        waiter: None,
         bytes: 7,
     };
     write(&mut cli_sock, &open).unwrap();
@@ -2097,6 +2215,7 @@ fn direct_worker_session_refuses_instead_of_local_sentinel() {
             spec: Box::new(make_spec()),
             generation: Some(generation),
             permit: None,
+            waiter: None,
             bytes: 7,
         };
         write(&mut cli_sock, &open).unwrap();

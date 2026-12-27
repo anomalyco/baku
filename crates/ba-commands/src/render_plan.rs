@@ -132,6 +132,16 @@ pub fn run(
     scene: &[u8],
     lane: &mut dyn RenderLane,
 ) -> Result<Outcome, CommandError> {
+    run_as_waiter(spec, scene, lane, None)
+}
+
+/// Like [`run`], carrying an optional pinned-worker FIFO `waiter` ticket.
+pub fn run_as_waiter(
+    spec: &RunSpec,
+    scene: &[u8],
+    lane: &mut dyn RenderLane,
+    waiter: Option<[u8; 16]>,
+) -> Result<Outcome, CommandError> {
     let Some(client) = client() else {
         return Err(CommandError::new(
             ErrorCode::InternalError,
@@ -140,7 +150,7 @@ pub fn run(
         .with_hint("Render locally, or start the daemon with the farm role enabled."));
     };
     let start = std::time::Instant::now();
-    let outcome = client.run(spec, scene, lane)?;
+    let outcome = client.run_as_waiter(spec, scene, lane, waiter)?;
     if !matches!(outcome, Outcome::Local(_)) {
         // Remote-only work never enters the local render device path.
         crate::phases::start_at(start);
