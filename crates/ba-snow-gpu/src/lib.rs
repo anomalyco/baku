@@ -53,6 +53,8 @@ pub fn revision() -> [u8; 32] {
         include_str!("../shaders/couple.wgsl"),
         include_str!("../shaders/couple_step.wgsl"),
         include_str!("../shaders/couple_mesh.wgsl"),
+        include_str!("../shaders/deform_sdf.wgsl"),
+        include_str!("../shaders/contact_feedback.wgsl"),
         include_str!("cover.rs"),
         include_str!("mesher.rs"),
         include_str!("coupling.rs"),

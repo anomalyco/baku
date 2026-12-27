@@ -1271,3 +1271,10 @@ BA_HIDDEN void ba_set_last_error(const uint8_t *msg, size_t len) {
     BA_TLS_HOST->set_last_error(msg, len);
   }
 }
+BA_HIDDEN BaStatus ba_scene_snow_vertex_contact(BaScene scene, uint32_t index, uint32_t solid,
+                                                float *out, size_t cap, size_t *out_len) {
+  BA_REQ_API(); return BA_TLS_HOST->scene_snow_vertex_contact(scene, index, solid, out, cap, out_len);
+}
+BA_HIDDEN BaStatus ba_scene_snow_apply_contact(BaScene scene, uint32_t index, uint32_t frame) {
+  BA_REQ_API(); return BA_TLS_HOST->scene_snow_apply_contact(scene, index, frame);
+}

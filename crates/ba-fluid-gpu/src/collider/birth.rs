@@ -33,6 +33,16 @@ impl Clearance {
         world: Vec3,
         skin: f32,
     ) -> bool {
+        if let ColliderShape::DeformingMesh(mesh) = shape {
+            let (lo, hi) = *self.bounds.get_or_init(|| {
+                let (a, b) = mesh.total_bounds();
+                (Vec3::from(a), Vec3::from(b))
+            });
+            if world.cmplt(lo - skin).any() || world.cmpgt(hi + skin).any() {
+                return true;
+            }
+            return pose.evaluate(shape, world).1 >= skin;
+        }
         let ColliderShape::TriangleMesh(mesh) = shape else {
             return pose.evaluate(shape, world).1 >= skin;
         };

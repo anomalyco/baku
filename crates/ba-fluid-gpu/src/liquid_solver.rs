@@ -321,8 +321,10 @@ pub struct GpuLiquidSolver {
     whitewater_capacity: u32,
     counters: wgpu::Buffer,
     collider_prims: wgpu::Buffer,
-    // Descriptor slot -> root in the immutable tail of collider_prims.
+    // Descriptor slot -> root in the tail of collider_prims.
     mesh_roots: Vec<(usize, u32)>,
+    // Reusable per-frame refitted BVHs for deforming triangle-mesh colliders.
+    deforming_meshes: Vec<DeformingMeshSlot>,
     collider_count: u32,
     collider_signature: u64,
     colliders_dirty: bool,
@@ -847,6 +849,7 @@ impl GpuLiquidSolver {
             counters,
             collider_prims,
             mesh_roots: Vec::new(),
+            deforming_meshes: Vec::new(),
             collider_count: 0,
             collider_signature: FNV_OFFSET,
             colliders_dirty: true,
@@ -1099,13 +1102,20 @@ impl GpuLiquidSolver {
         colliders: &[Collider],
         prims: &mut [GpuColliderPrim],
     ) -> FluidResult<()> {
-        let count: u64 = colliders
+        let keyed_count: u64 = colliders
             .iter()
             .filter_map(Collider::keyed_mesh)
             .map(|m| m.triangles.len() as u64)
             .sum();
+        let deform_count: u64 = colliders
+            .iter()
+            .filter_map(Collider::deforming_mesh)
+            .map(|m| (m.triangles.len() as u64).saturating_mul(2))
+            .sum();
+        let count = keyed_count.saturating_add(deform_count);
         if count == 0 {
             self.mesh_roots.clear();
+            self.deforming_meshes.clear();
             return Ok(());
         }
         let stride = size_of::<GpuColliderPrim>() as u64;
@@ -1132,7 +1142,7 @@ impl GpuLiquidSolver {
                     .min(limits.max_storage_buffer_binding_size),
             )?;
             let layout = self.pipelines.advect.get_bind_group_layout(0);
-            if self.collider_prims.size() == MAX_LIQUID_COLLIDERS as u64 * stride {
+            if self.pipelines.mesh_contacts.is_none() {
                 let module = compile_module(&self.ctx, "keyed mesh", crate::shaders::COLLIDER_SDF)?;
                 let pl = pipeline_layout(device, "moving mesh", &layout);
                 self.pipelines.mesh_contacts = Some(build_pipeline(
@@ -1165,7 +1175,14 @@ impl GpuLiquidSolver {
         }
         let mut base = MAX_LIQUID_COLLIDERS as u32;
         self.mesh_roots.clear();
-        for (slot, collider) in colliders.iter().filter(|c| c.has_descriptor()).enumerate() {
+        self.deforming_meshes.clear();
+        let frame_dt = self.domain.frame_dt();
+        for (slot, (collider_index, collider)) in colliders
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.has_descriptor())
+            .enumerate()
+        {
             if let Some(mesh) = collider.keyed_mesh() {
                 let nodes = crate::collider::collision_nodes(mesh, base);
                 if nodes.is_empty() {
@@ -1179,6 +1196,32 @@ impl GpuLiquidSolver {
                 self.mesh_roots.push((slot, base));
                 prims[slot].kind_flags[2] = base;
                 base += nodes.len() as u32;
+            } else if let Some(mesh) = collider.deforming_mesh() {
+                let mut bvh = crate::collider::DeformingBvh::new(mesh)?;
+                bvh.refit_step(mesh, 1, frame_dt);
+                let mut scratch = Vec::with_capacity(bvh.node_count() * 2);
+                bvh.pack_fluid_nodes(base, &mut scratch);
+                let used = u32::try_from(scratch.len()).map_err(|_| {
+                    FluidError::InvalidGeometry("deforming mesh BVH exceeds 32-bit index".into())
+                })?;
+                self.ctx.queue.write_buffer(
+                    &self.collider_prims,
+                    u64::from(base) * stride,
+                    cast_slice(&scratch),
+                );
+                self.mesh_roots.push((slot, base));
+                prims[slot].kind_flags[2] = base;
+                self.deforming_meshes.push(DeformingMeshSlot {
+                    collider_index,
+                    prim_slot: slot,
+                    base,
+                    bvh,
+                    scratch,
+                    last_end_frame: Some(1),
+                });
+                base = base.checked_add(used).ok_or_else(|| {
+                    FluidError::InvalidGeometry("deforming mesh BVH offset overflow".into())
+                })?;
             }
         }
         Ok(())
@@ -1222,7 +1265,9 @@ impl GpuLiquidSolver {
             }
         }
         self.cpu_band = band_valid;
-        self.animated = colliders.iter().any(|c| c.enabled && c.keyframes.len() > 1);
+        self.animated = colliders
+            .iter()
+            .any(|c| c.enabled && (c.keyframes.len() > 1 || c.is_deforming_animated()));
         if self.cpu_band && (self.animated || self.dynamic_solid.is_some()) {
             self.snapshot_mesh_band()?;
         } else {
@@ -1499,6 +1544,8 @@ impl GpuLiquidSolver {
         self.colliders_dirty = true;
         self.cpu_band = false;
         self.animated = false;
+        self.mesh_roots.clear();
+        self.deforming_meshes.clear();
         self.mesh_band = None;
         self.pressure_initialized = false;
         self.last_max_speed = 0.0;
@@ -1978,29 +2025,61 @@ impl GpuLiquidSolver {
     /// Fill non-overlapping slots: queue writes all precede the command
     /// buffer, so reusing slot zero would freeze the whole frame at its end.
     fn write_collider_uniforms(
-        &self,
+        &mut self,
         colliders: &[Collider],
         frame: u32,
         steps: u32,
         sweep: f32,
     ) -> FluidResult<()> {
+        let frame_dt = self.domain.frame_dt();
+        let end_frame = frame.saturating_add(1);
+        let stride = size_of::<GpuColliderPrim>() as u64;
+        for entry in &mut self.deforming_meshes {
+            if entry.last_end_frame == Some(end_frame) {
+                continue;
+            }
+            if let Some(mesh) = colliders
+                .get(entry.collider_index)
+                .and_then(Collider::deforming_mesh)
+            {
+                entry.bvh.refit_step(mesh, end_frame, frame_dt);
+                entry.bvh.pack_fluid_nodes(entry.base, &mut entry.scratch);
+                self.ctx.queue.write_buffer(
+                    &self.collider_prims,
+                    u64::from(entry.base) * stride,
+                    cast_slice(&entry.scratch),
+                );
+                entry.last_end_frame = Some(end_frame);
+            }
+        }
         let mut prims = Vec::new();
         if self.animated && (self.collider_count * steps) as usize > MAX_LIQUID_COLLIDERS {
             return Err(FluidError::InvalidConfig(
                 "too many animated collider substeps".into(),
             ));
         }
+        let inv_dt = if frame_dt.is_finite() && frame_dt > 0.0 {
+            1.0 / frame_dt
+        } else {
+            0.0
+        };
         for substep in 0..steps {
             let base = prims.len() as u32;
             if self.animated {
+                let alpha = (substep + 1) as f32 / steps as f32;
                 let end = f64::from(frame) + f64::from(substep + 1) / f64::from(steps);
                 prims.extend(
                     colliders
                         .iter()
-                        .filter_map(|c| c.primitive_at(end, self.domain.frame_dt())),
+                        .filter_map(|c| c.primitive_at(end, frame_dt)),
                 );
                 for &(slot, root) in &self.mesh_roots {
                     prims[base as usize + slot].kind_flags[2] = root;
+                }
+                for entry in &self.deforming_meshes {
+                    let p = &mut prims[base as usize + entry.prim_slot];
+                    p.p0[0] = alpha;
+                    p.p0[1] = inv_dt;
                 }
                 wetting::assign_ranges(&self.charts, &mut prims[base as usize..]);
             }
@@ -2959,9 +3038,23 @@ fn collider_signature(colliders: &[Collider]) -> u64 {
                     hash = fnv_bytes(hash, &index.to_le_bytes());
                 }
             }
+        } else if let crate::collider::ColliderShape::DeformingMesh(mesh) = &collider.shape {
+            let mut h = blake3::Hasher::new();
+            h.update(b"deform-mesh-v1");
+            mesh.hash_into(&mut h);
+            hash = fnv_bytes(hash, h.finalize().as_bytes());
         }
     }
     hash
+}
+
+struct DeformingMeshSlot {
+    collider_index: usize,
+    prim_slot: usize,
+    base: u32,
+    bvh: crate::collider::DeformingBvh,
+    scratch: Vec<GpuColliderPrim>,
+    last_end_frame: Option<u32>,
 }
 
 /// Validates `colliders` and packs rigid descriptors into their GPU layout.

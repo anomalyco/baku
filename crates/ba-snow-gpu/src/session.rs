@@ -219,6 +219,11 @@ impl SnowSession {
         self.solver.release_scratch();
     }
 
+    /// Reads accumulated per-vertex snow contact feedback for collider `index`.
+    pub fn vertex_contact(&self, index: usize) -> SnowResult<Vec<crate::SolidVertexContact>> {
+        self.solver.vertex_contact(index)
+    }
+
     pub fn step(&mut self) -> SnowResult<SnowStats> {
         let stats = self.solver.step_frame()?;
         if let Some(air) = &mut self.air {

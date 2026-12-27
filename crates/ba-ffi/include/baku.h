@@ -290,9 +290,16 @@ typedef struct {
 BaStatus ba_scene_fluid(BaScene, const char *preset, uint32_t material,
                         const BaJet *, const BaLiquidLook *, const BaCollider *obstacles,
                         size_t count, uint32_t particles_per_cell, float jitter);
+enum {
+  BA_OBSTACLE_STICKY = 1,
+  BA_OBSTACLE_KIND_MASK = 0xff << 8,
+  BA_OBSTACLE_STATIC = 0,
+  BA_OBSTACLE_DEFORMING_MESH = 1 << 8,
+  BA_OBSTACLE_ACTOR = 2 << 8
+};
 typedef struct {
   BaScene scene;
-  uint32_t id, sticky;
+  uint32_t id, sticky; /* bit 0: sticky; bits 8..15: BA_OBSTACLE_* kind */
   float center[3], half_extents[3];
   float adhesion, friction; /* negative inherits domain default */
 } BaObstacle;
@@ -1405,7 +1412,8 @@ BaStatus ba_camera_frame_object(BaScene scene, uint32_t cam_id, uint32_t obj_id,
  * a directory named by the first 16 hex digits of the configuration's BLAKE3. */
 enum {
   BA_SNOW_SOLID_MESH = 0, BA_SNOW_SOLID_PLANE = 1, BA_SNOW_SOLID_BOX = 2,
-  BA_SNOW_SOLID_SPHERE = 3, BA_SNOW_SOLID_CAPSULE = 4, BA_SNOW_SOLID_CYLINDER = 5
+  BA_SNOW_SOLID_SPHERE = 3, BA_SNOW_SOLID_CAPSULE = 4, BA_SNOW_SOLID_CYLINDER = 5,
+  BA_SNOW_SOLID_DEFORMING_MESH = 6, BA_SNOW_SOLID_ACTOR = 7
 };
 typedef struct {
   float density, youngs, poisson, stiffening, crush, crush_hardening;
@@ -1472,6 +1480,11 @@ BaStatus ba_scene_snow(BaScene scene, const BaSnowConfig *cfg,
 BaStatus ba_scene_snow_stats(BaScene scene, uint32_t index, BaSnowStats *stats);
 /* Impulse and angular impulse on a solid over the last solved frame. Needs measure_contact. */
 BaStatus ba_scene_snow_contact(BaScene scene, uint32_t index, uint32_t solid, float out[6]);
+/* Per-vertex [snow_pack, snow_wet, stain_r, stain_g, stain_b, stain_a] (length-query, out may be NULL). */
+BaStatus ba_scene_snow_vertex_contact(BaScene scene, uint32_t index, uint32_t solid,
+                                      float *out, size_t cap, size_t *out_len);
+/* Solve through frame and write snow_pack, snow_wet, snow_stain point attributes onto tracked solids. */
+BaStatus ba_scene_snow_apply_contact(BaScene scene, uint32_t index, uint32_t frame);
 /* Return (or create) the shared built-in "Snow.Look" Cycles material for static terrain/props. */
 BaStatus ba_scene_snow_look(BaScene scene, uint32_t *out);
 BaStatus ba_snow_material(const char *name, BaSnowMaterial *out);
@@ -2635,6 +2648,9 @@ typedef struct BaHostApi {
                             size_t obstacles);
   BaStatus (*scene_snow_look)(BaScene scene, uint32_t *out);
   void (*set_last_error)(const uint8_t *msg, size_t len);
+  BaStatus (*scene_snow_vertex_contact)(BaScene scene, uint32_t index, uint32_t solid,
+                                        float *out, size_t cap, size_t *out_len);
+  BaStatus (*scene_snow_apply_contact)(BaScene scene, uint32_t index, uint32_t frame);
 } BaHostApi;
 
 /* Generic Native Extension API (ba-ext v2) & Armature Pose / Full-Body IK */

@@ -190,6 +190,8 @@ pub const BA_SNOW_SOLID_BOX: u32 = 2;
 pub const BA_SNOW_SOLID_SPHERE: u32 = 3;
 pub const BA_SNOW_SOLID_CAPSULE: u32 = 4;
 pub const BA_SNOW_SOLID_CYLINDER: u32 = 5;
+pub const BA_SNOW_SOLID_DEFORMING_MESH: u32 = 6;
+pub const BA_SNOW_SOLID_ACTOR: u32 = 7;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -671,7 +673,12 @@ fn hash_scene_config(config: &SnowSceneConfig) -> anyhow::Result<ConfigHasher> {
                     }
                 }
             }
+            ColliderShape::DeformingMesh(mesh) => {
+                h.u32(6);
+                mesh.hash_into(&mut h.0);
+            }
         }
+        h.bool(col.track_contact);
         h.f32(col.friction);
         h.f32(col.adhesion);
         h.f32(col.shell);
@@ -935,6 +942,19 @@ fn solid_from_c(
     last_frame: u32,
 ) -> Result<SnowCollider> {
     validate_solid(&solid)?;
+    if solid.kind == BA_SNOW_SOLID_ACTOR {
+        return Err(invalid("actor snow solids require an engine-backed scene"));
+    }
+    if solid.kind == BA_SNOW_SOLID_DEFORMING_MESH {
+        let mesh = crate::actor::sample_doc_deforming_mesh(d, solid.id, last_frame)?;
+        return Ok(finish_collider(
+            &solid,
+            index,
+            ColliderShape::DeformingMesh(mesh),
+            Vec::new(),
+            false,
+        ));
+    }
     if solid.kind != BA_SNOW_SOLID_MESH {
         return Ok(finish_collider(
             &solid,
@@ -1948,11 +1968,13 @@ pub(super) struct Source {
     fps: f32,
     last_frame: u32,
     solid_count: usize,
+    feedback_targets: Vec<Vec<crate::actor::SampledDeformingPart>>,
     session: Option<SnowSession>,
     /// Stores solved frames while the next one is being solved.
     writer: Option<cache::Writer>,
     stats: BaSnowStats,
     last_contact: Option<Vec<ContactLoad>>,
+    last_vertex_contact: Vec<Option<Vec<ba_snow_gpu::SolidVertexContact>>>,
     sim_steps: u64,
 }
 
@@ -1979,10 +2001,12 @@ impl Source {
             fps,
             last_frame,
             solid_count,
+            feedback_targets: Vec::new(),
             session: None,
             writer: None,
             stats: BaSnowStats::default(),
             last_contact: None,
+            last_vertex_contact: Vec::new(),
             sim_steps: 0,
         }
     }
@@ -1990,6 +2014,23 @@ impl Source {
     /// Immediately drops the live GPU `SnowSession`, destroying all solver and
     /// mesher buffers and releasing this source's `GpuContext` reference.
     pub(crate) fn release_gpu(&mut self) {
+        if let Some(session) = &self.session {
+            let mut saved = Vec::new();
+            let mut any = false;
+            for i in 0..self.solid_count {
+                if session.solver().has_vertex_contact(i)
+                    && let Ok(v) = session.vertex_contact(i)
+                {
+                    any = true;
+                    saved.push(Some(v));
+                } else {
+                    saved.push(None);
+                }
+            }
+            if any {
+                self.last_vertex_contact = saved;
+            }
+        }
         self.session = None;
     }
 
@@ -2022,6 +2063,34 @@ impl Source {
 
     pub(crate) fn last_frame(&self) -> u32 {
         self.last_frame
+    }
+
+    pub(crate) fn collect_feedback(
+        &self,
+    ) -> anyhow::Result<Vec<(crate::actor::SampledDeformingPart, Vec<ba_snow_gpu::SolidVertexContact>)>> {
+        let mut out = Vec::new();
+        for (solid_idx, parts) in self.feedback_targets.iter().enumerate() {
+            if parts.is_empty() {
+                continue;
+            }
+            let all = if let Some(session) = &self.session {
+                if !session.solver().has_vertex_contact(solid_idx) {
+                    continue;
+                }
+                session.vertex_contact(solid_idx)?
+            } else if let Some(Some(saved)) = self.last_vertex_contact.get(solid_idx) {
+                saved.clone()
+            } else {
+                continue;
+            };
+            for part in parts {
+                let end = part.vertex_offset.saturating_add(part.vertex_count);
+                if end <= all.len() {
+                    out.push((part.clone(), all[part.vertex_offset..end].to_vec()));
+                }
+            }
+        }
+        Ok(out)
     }
 
     pub(crate) fn domain_bounds(&self) -> ([f32; 3], [f32; 3]) {
@@ -2467,6 +2536,26 @@ impl Source {
                 }
             }
         }
+        for (part, contacts) in self.collect_feedback()? {
+            let idx = part.object_id as usize;
+            if let Some(target) = sample.scene.meshes.get(idx)
+                && target.name == part.object_name
+                && target.geometry.positions.len() == contacts.len()
+            {
+                let pack: Vec<[f32; 4]> = contacts
+                    .iter()
+                    .map(|c| [c.snow_pack, c.snow_pack, c.snow_pack, 1.0])
+                    .collect();
+                let wet: Vec<[f32; 4]> = contacts
+                    .iter()
+                    .map(|c| [c.snow_wet, c.snow_wet, c.snow_wet, 1.0])
+                    .collect();
+                let stain: Vec<[f32; 4]> = contacts.iter().map(|c| c.snow_stain).collect();
+                sample.rain.push((idx, ".cycles.attr.snow_pack", pack));
+                sample.rain.push((idx, ".cycles.attr.snow_wet", wet));
+                sample.rain.push((idx, ".cycles.attr.snow_stain", stain));
+            }
+        }
         Ok(())
     }
 }
@@ -2477,6 +2566,7 @@ pub(super) struct OverlaySnowSample {
     pub rain: Vec<(usize, &'static str, Vec<[f32; 4]>)>,
     pub velocity: HashMap<usize, (f32, Vec<[f32; 3]>)>,
     pub snow_mist: Vec<MistVolume>,
+    pub solid_feedback: Vec<(String, Vec<ba_snow_gpu::SolidVertexContact>)>,
 }
 
 pub(super) fn sample_overlay_snow(
@@ -2495,11 +2585,15 @@ pub(super) fn sample_overlay_snow(
         velocity: HashMap::new(),
         snow_mist: Vec::new(),
     };
+    let mut solid_feedback = Vec::new();
     for (index, source) in sources.iter().enumerate() {
         let mut guard = source
             .lock()
             .map_err(|_| anyhow::anyhow!("snow source poisoned"))?;
         guard.append(frame, index, &mut sample)?;
+        for (part, contacts) in guard.collect_feedback()? {
+            solid_feedback.push((part.object_name, contacts));
+        }
     }
     let film::Sample {
         scene,
@@ -2514,6 +2608,7 @@ pub(super) fn sample_overlay_snow(
         rain,
         velocity,
         snow_mist,
+        solid_feedback,
     })
 }
 
@@ -2680,6 +2775,7 @@ fn finish_snow_source(
     cache: Option<PathBuf>,
     auto_cache: bool,
     prev_snow: &[Arc<Mutex<Source>>],
+    feedback_targets: Vec<Vec<crate::actor::SampledDeformingPart>>,
 ) -> Result<u32> {
     let resolved_look = ResolvedLook::new(d, look)?;
     let scene_config = SnowSceneConfig {
@@ -2717,6 +2813,7 @@ fn finish_snow_source(
             && (guard.cache_dir == cache || (auto_cache && guard.auto_cache))
         {
             guard.look = resolved_look;
+            guard.feedback_targets = feedback_targets;
             let index = u32::try_from(d.film.snow.len()).map_err(|_| invalid("snow count"))?;
             d.film.snow.push(Arc::clone(source));
             return Ok(index);
@@ -2737,7 +2834,7 @@ fn finish_snow_source(
     }
     let index = u32::try_from(d.film.snow.len()).map_err(|_| invalid("snow count"))?;
     let solid_count = scene_config.solver.colliders.len();
-    d.film.snow.push(Arc::new(Mutex::new(Source::new(
+    let mut src = Source::new(
         scene_config,
         config_hash,
         cache,
@@ -2745,7 +2842,9 @@ fn finish_snow_source(
         resolved_look,
         c.last_frame,
         solid_count,
-    ))));
+    );
+    src.feedback_targets = feedback_targets;
+    d.film.snow.push(Arc::new(Mutex::new(src)));
     Ok(index)
 }
 
@@ -3012,6 +3111,25 @@ pub unsafe extern "C" fn ba_scene_snow(
                         .collect();
                     let sampled =
                         sample_engine_matrices(ctx, &handles, &solid_ids, args.c.last_frame)?;
+                    let deform_mesh_ids: Vec<u32> = args
+                        .solids
+                        .iter()
+                        .filter(|s| s.kind == BA_SNOW_SOLID_DEFORMING_MESH)
+                        .map(|s| s.id)
+                        .collect();
+                    let deform_actor_ids: Vec<u32> = args
+                        .solids
+                        .iter()
+                        .filter(|s| s.kind == BA_SNOW_SOLID_ACTOR)
+                        .map(|s| s.id)
+                        .collect();
+                    let (sampled_deform_meshes, sampled_deform_actors) =
+                        crate::actor::sample_engine_deforming_batch(
+                            ctx,
+                            &deform_mesh_ids,
+                            &deform_actor_ids,
+                            args.c.last_frame,
+                        )?;
                     let mut local_map = HashMap::with_capacity(refs.len());
                     for &id in &refs {
                         let local = dynamics::ensure_overlay_mesh(ctx, id)?;
@@ -3075,6 +3193,7 @@ pub unsafe extern "C" fn ba_scene_snow(
                     };
                     let doc = ctx.overlay.ensure_doc();
                     let mut colliders = Vec::with_capacity(mapped_solids.len());
+                    let mut feedback_targets = Vec::with_capacity(mapped_solids.len());
                     for (i, solid) in mapped_solids.iter().enumerate() {
                         if solid.kind == BA_SNOW_SOLID_MESH {
                             let engine_id = args.solids[i].id;
@@ -3082,8 +3201,36 @@ pub unsafe extern "C" fn ba_scene_snow(
                                 .get(&engine_id)
                                 .ok_or_else(|| invalid("missing snow solid poses"))?;
                             colliders.push(solid_from_engine(doc, *solid, i, poses)?);
+                            feedback_targets.push(Vec::new());
+                        } else if solid.kind == BA_SNOW_SOLID_DEFORMING_MESH {
+                            validate_solid(solid)?;
+                            let entry = sampled_deform_meshes
+                                .get(&args.solids[i].id)
+                                .ok_or_else(|| invalid("missing deforming snow solid mesh"))?;
+                            colliders.push(finish_collider(
+                                solid,
+                                i,
+                                ColliderShape::DeformingMesh(entry.mesh.clone()),
+                                Vec::new(),
+                                false,
+                            ));
+                            feedback_targets.push(entry.parts.clone());
+                        } else if solid.kind == BA_SNOW_SOLID_ACTOR {
+                            validate_solid(solid)?;
+                            let entry = sampled_deform_actors
+                                .get(&args.solids[i].id)
+                                .ok_or_else(|| invalid("missing deforming snow actor"))?;
+                            colliders.push(finish_collider(
+                                solid,
+                                i,
+                                ColliderShape::DeformingMesh(entry.mesh.clone()),
+                                Vec::new(),
+                                false,
+                            ));
+                            feedback_targets.push(entry.parts.clone());
                         } else {
                             colliders.push(solid_from_engine(doc, *solid, i, &[])?);
+                            feedback_targets.push(Vec::new());
                         }
                     }
                     let (snow_covers, snow_volumes) = build_covers_and_volumes(
@@ -3106,6 +3253,7 @@ pub unsafe extern "C" fn ba_scene_snow(
                         effective_cache,
                         auto_cache,
                         &prev_snow,
+                        feedback_targets,
                     )
                 })();
                 match outcome {
@@ -3132,8 +3280,22 @@ pub unsafe extern "C" fn ba_scene_snow(
         }
         with(&SCENES, scene, |d| {
             let mut colliders = Vec::with_capacity(args.solids.len());
+            let mut feedback_targets = Vec::with_capacity(args.solids.len());
             for (i, solid) in args.solids.iter().enumerate() {
-                colliders.push(solid_from_c(d, *solid, i, args.c.last_frame)?);
+                let col = solid_from_c(d, *solid, i, args.c.last_frame)?;
+                if solid.kind == BA_SNOW_SOLID_DEFORMING_MESH
+                    && let Some(obj) = d.scene.meshes.get(solid.id as usize)
+                {
+                    feedback_targets.push(vec![crate::actor::SampledDeformingPart {
+                        object_id: solid.id,
+                        object_name: obj.name.clone(),
+                        vertex_offset: 0,
+                        vertex_count: obj.geometry.positions.len(),
+                    }]);
+                } else {
+                    feedback_targets.push(Vec::new());
+                }
+                colliders.push(col);
             }
             let (snow_covers, snow_volumes) =
                 build_covers_and_volumes(d, &args.covers, &args.receivers, &args.volumes)?;
@@ -3151,6 +3313,7 @@ pub unsafe extern "C" fn ba_scene_snow(
                 args.cache,
                 false,
                 &[],
+                feedback_targets,
             )?;
             unsafe { out.write(index) };
             d.edited = true;
@@ -3252,6 +3415,186 @@ pub unsafe extern "C" fn ba_scene_snow_contact(
     })
 }
 
+/// Read accumulated per-vertex snow contact feedback (`snow_pack`, `snow_wet`,
+/// `snow_stain` RGBA — 6 floats per vertex) for a tracked deforming/actor solid.
+///
+/// Uses the length-query protocol: `out` may be null to query `out_len` (in `f32`
+/// elements, i.e. `6 * vertex_count`).
+///
+/// # Safety
+/// `out_len` must be writable; when non-null, `out` must hold at least `cap` floats.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_scene_snow_vertex_contact(
+    scene: u64,
+    index: u32,
+    solid: u32,
+    out: *mut f32,
+    cap: usize,
+    out_len: *mut usize,
+) -> BaStatus {
+    boundary(|| {
+        let out_len = pointer(out_len)?;
+        let flat = with_snow_source_ref(scene, index, |source| {
+            if solid as usize >= source.solid_count {
+                return Err(invalid("snow solid index"));
+            }
+            let contacts = if let Some(session) = &source.session {
+                session
+                    .vertex_contact(solid as usize)
+                    .map_err(|e| engine(e.to_string()))?
+            } else if let Some(Some(saved)) = source.last_vertex_contact.get(solid as usize) {
+                saved.clone()
+            } else {
+                return Ok(Vec::new());
+            };
+            let mut buf = Vec::with_capacity(contacts.len() * 6);
+            for c in contacts {
+                buf.extend_from_slice(&[
+                    c.snow_pack,
+                    c.snow_wet,
+                    c.snow_stain[0],
+                    c.snow_stain[1],
+                    c.snow_stain[2],
+                    c.snow_stain[3],
+                ]);
+            }
+            Ok(buf)
+        })?;
+        unsafe { out_len.write(flat.len()) };
+        if flat.is_empty() {
+            return Ok(());
+        }
+        if out.is_null() || cap < flat.len() {
+            return Err((
+                BaStatus::BufferTooSmall,
+                format!(
+                    "output buffer too small: need {} floats, have {cap}",
+                    flat.len()
+                ),
+            ));
+        }
+        let out = pointer(out)?;
+        unsafe { std::ptr::copy_nonoverlapping(flat.as_ptr(), out.as_ptr(), flat.len()) };
+        Ok(())
+    })
+}
+
+/// Solve snow source `index` up to `frame` (if not already solved) and write
+/// accumulated `snow_pack` (float), `snow_wet` (float), and `snow_stain` (RGBA)
+/// point attributes directly onto every registered deforming/actor solid mesh.
+///
+/// # Safety
+/// `scene` must be a valid scene handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_scene_snow_apply_contact(
+    scene: u64,
+    index: u32,
+    frame: u32,
+) -> BaStatus {
+    boundary(|| {
+        if engine::is_engine_scene(scene) {
+            return engine::with_engine(scene, |ctx| {
+                let source_arc = {
+                    let doc = ctx
+                        .overlay
+                        .doc
+                        .as_ref()
+                        .ok_or_else(|| invalid("snow index"))?;
+                    doc.film
+                        .snow
+                        .get(index as usize)
+                        .cloned()
+                        .ok_or_else(|| invalid("snow index"))?
+                };
+                let items = {
+                    let mut guard = source_arc
+                        .lock()
+                        .map_err(|_| engine("snow source poisoned"))?;
+                    guard
+                        .frame_for_export(frame)
+                        .map_err(|e| engine(format!("{e:#}")))?;
+                    guard.collect_feedback().map_err(|e| engine(format!("{e:#}")))?
+                };
+                for (part, contacts) in items {
+                    let Ok((_, mesh_h)) = ctx.resolve_mesh_object(part.object_id) else {
+                        continue;
+                    };
+                    let Ok(geo) = ctx.engine.mesh_geometry(mesh_h) else {
+                        continue;
+                    };
+                    if geo.positions.len() != contacts.len() {
+                        continue;
+                    }
+                    let pack: Vec<f32> = contacts.iter().map(|c| c.snow_pack).collect();
+                    let wet: Vec<f32> = contacts.iter().map(|c| c.snow_wet).collect();
+                    let mut stain = Vec::with_capacity(contacts.len() * 4);
+                    for c in &contacts {
+                        stain.extend_from_slice(&c.snow_stain);
+                    }
+                    engine::mesh_ops::set_attribute(ctx, part.object_id, "snow_pack", 0, 1, &pack)?;
+                    engine::mesh_ops::set_attribute(ctx, part.object_id, "snow_wet", 0, 1, &wet)?;
+                    engine::mesh_ops::set_attribute(
+                        ctx,
+                        part.object_id,
+                        "snow_stain",
+                        0,
+                        4,
+                        &stain,
+                    )?;
+                }
+                Ok(())
+            });
+        }
+        with(&SCENES, scene, |d| {
+            let source_arc = d
+                .film
+                .snow
+                .get(index as usize)
+                .cloned()
+                .ok_or_else(|| invalid("snow index"))?;
+            let items = {
+                let mut guard = source_arc
+                    .lock()
+                    .map_err(|_| engine("snow source poisoned"))?;
+                guard
+                    .frame_for_export(frame)
+                    .map_err(|e| engine(format!("{e:#}")))?;
+                guard.collect_feedback().map_err(|e| engine(format!("{e:#}")))?
+            };
+            for (part, contacts) in items {
+                let Some(mesh) = d.scene.meshes.get(part.object_id as usize) else {
+                    continue;
+                };
+                if mesh.geometry.positions.len() != contacts.len() {
+                    continue;
+                }
+                let pack: Vec<[f32; 4]> = contacts
+                    .iter()
+                    .map(|c| [c.snow_pack, c.snow_pack, c.snow_pack, 1.0])
+                    .collect();
+                let wet: Vec<[f32; 4]> = contacts
+                    .iter()
+                    .map(|c| [c.snow_wet, c.snow_wet, c.snow_wet, 1.0])
+                    .collect();
+                let stain: Vec<[f32; 4]> = contacts.iter().map(|c| c.snow_stain).collect();
+                d.film
+                    .objects
+                    .attrs
+                    .insert((part.object_id, "snow_pack".to_owned()), (false, pack));
+                d.film
+                    .objects
+                    .attrs
+                    .insert((part.object_id, "snow_wet".to_owned()), (false, wet));
+                d.film
+                    .objects
+                    .attrs
+                    .insert((part.object_id, "snow_stain".to_owned()), (false, stain));
+                d.edited = true;
+            }
+            Ok(())
+        })
+    })
+}
 /// Return (or create and install) the shared built-in `Snow.Look` Cycles material
 /// so static terrain, snowbanks, and boughs match `ba-snow-gpu` surfaces and
 /// coupled snow-liquid staining/wetting in one call. Reuses `Snow.Look` if present.

@@ -1328,6 +1328,344 @@ pub unsafe extern "C" fn ba_actor_eval(
     })
 }
 
+
+/// One mesh object slice inside a concatenated [`SampledDeformingMesh`].
+#[derive(Debug, Clone)]
+pub(crate) struct SampledDeformingPart {
+    pub object_id: u32,
+    pub object_name: String,
+    pub vertex_offset: usize,
+    pub vertex_count: usize,
+}
+
+/// Fixed-topology deforming mesh sampled across `0..=last_frame` in world space.
+#[derive(Debug, Clone)]
+pub(crate) struct SampledDeformingMesh {
+    pub mesh: ba_fluid_gpu::collider::DeformingMeshData,
+    pub parts: Vec<SampledDeformingPart>,
+}
+
+type WorldTriMesh = (Vec<[f32; 3]>, Vec<[u32; 3]>);
+
+fn eval_world_mesh_now(
+    ctx: &mut EngineCtx<'_>,
+    obj: Handle,
+    mesh_h: Handle,
+    need_triangles: bool,
+) -> Result<WorldTriMesh> {
+    let dom_geo = crate::dynamics::evaluated_geometry(ctx, obj, mesh_h)?;
+    let matrix = ctx.evaluated_world_matrix(obj)?;
+    let positions: Vec<[f32; 3]> = dom_geo
+        .positions
+        .iter()
+        .map(|&p| matrix.transform_point3(glam::Vec3::from(p)).to_array())
+        .collect();
+    let mut triangles = Vec::new();
+    if need_triangles {
+        let writer_geo = engine::mesh_ops::dom_to_writer_geo(&dom_geo);
+        let unpacked = crate::model::unpack(&writer_geo);
+        triangles = unpacked.indices;
+        if matrix.determinant() < 0.0 {
+            for tri in &mut triangles {
+                tri.swap(0, 1);
+            }
+        }
+    }
+    Ok((positions, triangles))
+}
+
+/// Samples deforming mesh objects and bound extension actors across
+/// `0..=last_frame` in a single timeline sweep, restoring the original scene
+/// frame on exit (including on error).
+#[allow(clippy::type_complexity)]
+pub(crate) fn sample_engine_deforming_batch(
+    ctx: &mut EngineCtx<'_>,
+    mesh_ids: &[u32],
+    actor_ids: &[u32],
+    last_frame: u32,
+) -> Result<(
+    HashMap<u32, SampledDeformingMesh>,
+    HashMap<u32, SampledDeformingMesh>,
+)> {
+    use ba_fluid_gpu::collider::{DeformingMeshData, DeformingMeshFrame};
+
+    if mesh_ids.is_empty() && actor_ids.is_empty() {
+        return Ok((HashMap::new(), HashMap::new()));
+    }
+    let _ = i32::try_from(last_frame)
+        .map_err(|_| invalid("deforming collider last_frame exceeds scene frame range"))?;
+
+    struct MeshAcc {
+        id: u32,
+        obj: Handle,
+        name: String,
+        triangles: Vec<[u32; 3]>,
+        vertex_count: usize,
+        frames: Vec<DeformingMeshFrame>,
+    }
+    struct ActorAcc {
+        id: u32,
+        obj: Handle,
+        name: String,
+        part_names: Vec<String>,
+        parts: Vec<SampledDeformingPart>,
+        triangles: Vec<[u32; 3]>,
+        vertex_count: usize,
+        frames: Vec<DeformingMeshFrame>,
+    }
+
+    let frame_cap = last_frame as usize + 1;
+    let mut meshes = Vec::with_capacity(mesh_ids.len());
+    let mut seen_m = HashSet::new();
+    for &id in mesh_ids {
+        if !seen_m.insert(id) {
+            continue;
+        }
+        let (obj, _) = ctx.resolve_mesh_object(id)?;
+        let name = ctx.object_name_str(obj);
+        meshes.push(MeshAcc {
+            id,
+            obj,
+            name,
+            triangles: Vec::new(),
+            vertex_count: 0,
+            frames: Vec::with_capacity(frame_cap),
+        });
+    }
+
+    let mut actors = Vec::with_capacity(actor_ids.len());
+    let mut seen_a = HashSet::new();
+    for &id in actor_ids {
+        if !seen_a.insert(id) {
+            continue;
+        }
+        let obj = ctx.resolve_object(id)?;
+        let name = ctx.object_name_str(obj);
+        if read_binding(ctx.engine, obj).map_err(shim_err)?.is_none() {
+            return Err(invalid(&format!("object '{name}' is not a bound actor")));
+        }
+        actors.push(ActorAcc {
+            id,
+            obj,
+            name,
+            part_names: Vec::new(),
+            parts: Vec::new(),
+            triangles: Vec::new(),
+            vertex_count: 0,
+            frames: Vec::with_capacity(frame_cap),
+        });
+    }
+
+    let saved_frame = ctx.engine.frame();
+    let outcome = (|| -> Result<()> {
+        for frame in 0..=last_frame {
+            let fi = frame as i32;
+            ctx.engine.frame_set(fi).map_err(shim_err)?;
+            ctx.engine.refresh_frame_data().map_err(shim_err)?;
+
+            for acc in &mut meshes {
+                let (_, mesh_h) = ctx.resolve_mesh_object(acc.id)?;
+                let (positions, tris) = eval_world_mesh_now(ctx, acc.obj, mesh_h, frame == 0)?;
+                if frame == 0 {
+                    if positions.is_empty() || tris.is_empty() {
+                        return Err(invalid(&format!(
+                            "deforming collider mesh '{}' is empty at frame 0",
+                            acc.name
+                        )));
+                    }
+                    acc.vertex_count = positions.len();
+                    acc.triangles = tris;
+                } else if positions.len() != acc.vertex_count {
+                    return Err(invalid(&format!(
+                        "deforming collider mesh '{}' changed vertex count at frame {frame} ({} != {})",
+                        acc.name,
+                        positions.len(),
+                        acc.vertex_count
+                    )));
+                }
+                acc.frames.push(DeformingMeshFrame {
+                    frame: fi,
+                    vertices: positions,
+                });
+            }
+
+            for acc in &mut actors {
+                let binding = read_binding(ctx.engine, acc.obj)
+                    .map_err(shim_err)?
+                    .ok_or_else(|| {
+                        invalid(&format!("actor '{}' lost its binding at frame {frame}", acc.name))
+                    })?;
+                let held = parts::find(ctx.engine, acc.obj, &binding);
+                if frame == 0 {
+                    let mut verts = Vec::new();
+                    for (part, slot) in binding.parts.iter().zip(held) {
+                        if part.kind != PartKind::Mesh || part.hidden == Some(true) {
+                            continue;
+                        }
+                        let Some((part_obj, mesh_h)) = slot else {
+                            continue;
+                        };
+                        let (positions, tris) = eval_world_mesh_now(ctx, part_obj, mesh_h, true)?;
+                        if positions.is_empty() || tris.is_empty() {
+                            continue;
+                        }
+                        let offset = verts.len();
+                        let offset_u32 = u32::try_from(offset).map_err(|_| {
+                            invalid(&format!("actor '{}' exceeds 32-bit vertex count", acc.name))
+                        })?;
+                        let count = positions.len();
+                        verts.extend_from_slice(&positions);
+                        for tri in tris {
+                            acc.triangles.push([
+                                tri[0] + offset_u32,
+                                tri[1] + offset_u32,
+                                tri[2] + offset_u32,
+                            ]);
+                        }
+                        let object_id = ctx.intern_object(part_obj);
+                        let object_name = ctx.object_name_str(part_obj);
+                        acc.part_names.push(part.name.clone());
+                        acc.parts.push(SampledDeformingPart {
+                            object_id,
+                            object_name,
+                            vertex_offset: offset,
+                            vertex_count: count,
+                        });
+                    }
+                    if verts.is_empty() || acc.triangles.is_empty() {
+                        return Err(invalid(&format!(
+                            "actor '{}' has no visible mesh parts at frame 0",
+                            acc.name
+                        )));
+                    }
+                    acc.vertex_count = verts.len();
+                    acc.frames.push(DeformingMeshFrame {
+                        frame: fi,
+                        vertices: verts,
+                    });
+                } else {
+                    let mut verts = Vec::with_capacity(acc.vertex_count);
+                    for (pname, pinfo) in acc.part_names.iter().zip(&acc.parts) {
+                        let (part_obj, mesh_h) = binding
+                            .parts
+                            .iter()
+                            .zip(&held)
+                            .find(|(p, _)| p.kind == PartKind::Mesh && &p.name == pname)
+                            .and_then(|(_, s)| *s)
+                            .ok_or_else(|| {
+                                invalid(&format!(
+                                    "actor '{}' is missing mesh part '{pname}' at frame {frame}",
+                                    acc.name
+                                ))
+                            })?;
+                        let (positions, _) = eval_world_mesh_now(ctx, part_obj, mesh_h, false)?;
+                        if positions.len() != pinfo.vertex_count {
+                            return Err(invalid(&format!(
+                                "actor '{}' part '{pname}' changed vertex count at frame {frame} ({} != {})",
+                                acc.name,
+                                positions.len(),
+                                pinfo.vertex_count
+                            )));
+                        }
+                        verts.extend_from_slice(&positions);
+                    }
+                    acc.frames.push(DeformingMeshFrame {
+                        frame: fi,
+                        vertices: verts,
+                    });
+                }
+            }
+        }
+        Ok(())
+    })();
+
+    let restore = ctx.engine.frame_set(saved_frame);
+    let _ = ctx.engine.refresh_frame_data();
+    outcome?;
+    restore.map_err(shim_err)?;
+
+    let mut mesh_out = HashMap::with_capacity(meshes.len());
+    for acc in meshes {
+        let part = SampledDeformingPart {
+            object_id: acc.id,
+            object_name: acc.name,
+            vertex_offset: 0,
+            vertex_count: acc.vertex_count,
+        };
+        mesh_out.insert(
+            acc.id,
+            SampledDeformingMesh {
+                mesh: DeformingMeshData::new(acc.triangles, acc.frames),
+                parts: vec![part],
+            },
+        );
+    }
+    let mut actor_out = HashMap::with_capacity(actors.len());
+    for acc in actors {
+        actor_out.insert(
+            acc.id,
+            SampledDeformingMesh {
+                mesh: DeformingMeshData::new(acc.triangles, acc.frames),
+                parts: acc.parts,
+            },
+        );
+    }
+    Ok((mesh_out, actor_out))
+}
+
+/// Samples a `Document`-mode mesh across `0..=last_frame` (including shape keys,
+/// per-frame film deformation, and animated location/rotation/scale).
+pub(crate) fn sample_doc_deforming_mesh(
+    d: &mut Document,
+    id: u32,
+    last_frame: u32,
+) -> Result<ba_fluid_gpu::collider::DeformingMeshData> {
+    use ba_fluid_gpu::collider::{DeformingMeshData, DeformingMeshFrame};
+    let _ = i32::try_from(last_frame)
+        .map_err(|_| invalid("deforming collider last_frame exceeds keyframe range"))?;
+    if d.scene.meshes.get(id as usize).is_none() {
+        return Err(invalid("deforming collider mesh index"));
+    }
+    let mut triangles = Vec::new();
+    let mut vertex_count = 0usize;
+    let mut frames = Vec::with_capacity(last_frame as usize + 1);
+    for frame in 0..=last_frame {
+        let s = d.film.geometry(&d.scene, frame)?;
+        let obj = s
+            .meshes
+            .get(id as usize)
+            .ok_or_else(|| invalid("deforming collider mesh index"))?;
+        let matrix = crate::scene::mat4_from_transform(&obj.transform).map_err(crate::engine)?;
+        let local = crate::model::unpack(&obj.geometry);
+        let vertices: Vec<[f32; 3]> = local
+            .positions
+            .iter()
+            .map(|&p| matrix.transform_point3(glam::Vec3::from(p)).to_array())
+            .collect();
+        if frame == 0 {
+            if vertices.is_empty() || local.indices.is_empty() {
+                return Err(invalid("deforming collider mesh is empty at frame 0"));
+            }
+            vertex_count = vertices.len();
+            triangles = local.indices;
+            if matrix.determinant() < 0.0 {
+                for tri in &mut triangles {
+                    tri.swap(0, 1);
+                }
+            }
+        } else if vertices.len() != vertex_count {
+            return Err(invalid(&format!(
+                "deforming collider mesh changed vertex count at frame {frame} ({} != {vertex_count})",
+                vertices.len()
+            )));
+        }
+        frames.push(DeformingMeshFrame {
+            frame: frame as i32,
+            vertices,
+        });
+    }
+    Ok(DeformingMeshData::new(triangles, frames))
+}
 /// Names of the objects an actor owns, for callers that must not edit them.
 pub fn actor_part_objects(engine: &NativeEngine) -> std::result::Result<HashSet<String>, String> {
     let mut names = HashSet::new();

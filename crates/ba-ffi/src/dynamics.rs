@@ -32,7 +32,7 @@ pub struct BaColliderConfig {
 }
 
 /// The mesh of an object with its modifiers applied, as the document has it.
-fn evaluated_geometry(
+pub(super) fn evaluated_geometry(
     ctx: &mut engine::EngineCtx<'_>,
     obj: Handle,
     mesh_h: Handle,

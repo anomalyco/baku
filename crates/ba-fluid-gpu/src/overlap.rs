@@ -240,6 +240,22 @@ pub(super) fn obstacle(
                     })
             });
         }
+        S::DeformingMesh(ref mesh) => {
+            let f = f64::from(frame);
+            let mut verts = Vec::new();
+            mesh.sample_positions_into(f, &mut verts);
+            return any_part(source, domain, |shape| {
+                let p = shape.support(V::X);
+                mesh.evaluate_sdf_and_velocity(p.as_vec3().to_array(), f, domain.frame_dt())
+                    .1
+                    < -1e-6
+                    || mesh.triangles.iter().any(|t| {
+                        shape.intersects(Convex::Triangle(
+                            t.map(|i| vec(verts[i as usize])),
+                        ))
+                    })
+            });
+        }
     };
     any_part(source, domain, |shape| shape.intersects(solid))
 }
