@@ -1,4 +1,7 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Quat, Vec3};
@@ -8,7 +11,7 @@ use crate::{
     SnowConfig, SnowError, SnowParticle, SnowResult,
     gpu::{
         Access::{self, Read as R, Uniform as U, Write as W},
-        Clock, Kernel, Staging, dynamic_layout, shader, storage,
+        Clock, Kernel, Staging, dynamic_layout, poll_wait, shader, storage, write_chunked,
     },
     sdf::MeshSdf,
 };
@@ -16,12 +19,116 @@ use ba_fluid_gpu::{collider::ColliderShape, gpu_context::GpuContext};
 
 pub(crate) const COMMON: &str = include_str!("../shaders/common.wgsl");
 pub(crate) const COLLIDER: &str = include_str!("../shaders/collider.wgsl");
-const FIXED: f32 = 262_144.0;
+pub(crate) const FIXED: f32 = 262_144.0;
 /// Cells kept free around the requested bounds: two blocks for the stencil
 /// and two in which leaving snow is caught.
 const PAD: u32 = 16;
 const UNIFORM_STRIDE: u64 = 256;
-const COUNTERS: u64 = 16;
+pub(crate) const COUNTERS: u64 = 16;
+/// Macro-tile edge in `4^3` MPM blocks (`4` blocks = `16` cells per axis).
+/// Strictly encloses the 3-block Surface Nets meshing halo while keeping the
+/// GPU-resident window tightly fitted around narrow tracks and footprints.
+pub(crate) const TILE_SHIFT: u32 = 2;
+pub(crate) const TILE_BLOCKS: u32 = 1 << TILE_SHIFT;
+/// Double-buffered GPU particle footprint (`Place`, `StrainA`, `StrainB`, `Motion` x 2 + `Spot`).
+pub(crate) const PARTICLE_GPU_BYTES: u64 = 136;
+/// Bit flag in `StrainB.w` marking a frozen 1-ring ghost-boundary particle.
+const FROZEN_BIT: u32 = 1 << 27;
+/// Threshold above which buffer replacements wait for the GPU before allocating
+/// the next buffer, avoiding transient 2x VRAM spikes.
+const SYNC_FREE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Lossless 48-byte host-resident representation of a sleeping snow particle
+/// (sleeping particles always have zero velocity).
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub(crate) struct PackedParticle {
+    pub place: [u32; 4],
+    pub strain_a: [f32; 4],
+    pub strain_b: [f32; 4],
+}
+
+/// One sleeping `4^3`-block (`16^3`-cell) macro-tile parked in host RAM.
+pub(crate) struct ParkedTile {
+    pub particles: Vec<PackedParticle>,
+    pub block_min: [u32; 3],
+    pub block_max: [u32; 3],
+    /// Exact occupancy bitset over the `4 * 4 * 4 = 64` blocks in this tile.
+    block_mask: u64,
+    pub blocks: u32,
+    pub max_compaction: f32,
+}
+
+impl Default for ParkedTile {
+    fn default() -> Self {
+        Self {
+            particles: Vec::new(),
+            block_min: [u32::MAX; 3],
+            block_max: [0; 3],
+            block_mask: 0,
+            blocks: 0,
+            max_compaction: 0.0,
+        }
+    }
+}
+
+impl ParkedTile {
+    /// Appends a particle belonging to block `b` inside this tile.
+    /// Returns `true` if `b` was newly occupied in this tile.
+    #[inline]
+    pub(crate) fn push(&mut self, p: PackedParticle, b: [u32; 3]) -> bool {
+        let comp = f32::from_bits(p.place[3]);
+        if comp > self.max_compaction {
+            self.max_compaction = comp;
+        }
+        for k in 0..3 {
+            self.block_min[k] = self.block_min[k].min(b[k]);
+            self.block_max[k] = self.block_max[k].max(b[k]);
+        }
+        let local = (b[0] & 3) + 4 * ((b[1] & 3) + 4 * (b[2] & 3));
+        let bit = 1u64 << local;
+        let is_new = (self.block_mask & bit) == 0;
+        if is_new {
+            self.block_mask |= bit;
+            self.blocks += 1;
+        }
+        self.particles.push(p);
+        is_new
+    }
+}
+
+#[inline]
+pub(crate) fn block_of_fixed(place: [u32; 4]) -> [u32; 3] {
+    [
+        (place[0] - 131_072) >> 20,
+        (place[1] - 131_072) >> 20,
+        (place[2] - 131_072) >> 20,
+    ]
+}
+
+#[inline]
+pub(crate) fn tile_of_block(b: [u32; 3]) -> [u32; 3] {
+    [b[0] >> TILE_SHIFT, b[1] >> TILE_SHIFT, b[2] >> TILE_SHIFT]
+}
+
+/// Exact GPU and host-parked memory accounting for a [`SnowSolver`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SnowVramStats {
+    pub particles: u64,
+    pub grid: u64,
+    pub full: u64,
+    pub pages: u64,
+    pub mesh: u64,
+    pub colliders: u64,
+    pub staging: u64,
+    pub other: u64,
+    pub total: u64,
+    pub peak: u64,
+    pub host_parked_bytes: u64,
+    pub parked_particles: u64,
+    pub parked_tiles: u32,
+    pub resident_particles: u32,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -128,6 +235,16 @@ pub struct SnowStats {
     /// Particle or node steps held back by the per-step travel limit this frame.
     pub limited: u32,
     pub max_speed: f32,
+    /// Particles currently resident in GPU VRAM.
+    pub resident_particles: u32,
+    /// Sleeping particles parked losslessly in host RAM.
+    pub parked_particles: u64,
+    /// Sleeping `16^3`-cell macro-tiles parked in host RAM.
+    pub parked_tiles: u32,
+    /// Current GPU buffer bytes owned by this solver.
+    pub vram_bytes: u64,
+    /// Peak GPU buffer bytes owned by this solver since creation.
+    pub peak_vram_bytes: u64,
     /// GPU milliseconds by pass, when `BA_SNOW_TIMINGS` is set.
     pub timings: Vec<(&'static str, f64)>,
 }
@@ -169,6 +286,7 @@ pub(crate) enum Slot {
     CellChunks,
     Stir,
     Busy,
+    TileWake,
     Bricks,
     BrickKeys,
     BrickInfo,
@@ -206,9 +324,11 @@ pub struct SnowSolver {
     layout_side: u8,
     pub(crate) particles: u32,
     pub(crate) particle_capacity: u32,
+    pub(crate) gpu_blocks: u32,
+    active_halo: u32,
     grid_capacity: u32,
-    full_capacity: u32,
-    frame: u32,
+    pub(crate) full_capacity: u32,
+    pub(crate) frame: u32,
     pub(crate) sorted: bool,
     max_speed: f32,
     /// Highest log compaction anywhere; sets how stiff the snow really is.
@@ -219,6 +339,38 @@ pub struct SnowSolver {
     contact: Vec<ContactLoad>,
     pub(crate) mesh_capacity: crate::mesher::MeshCapacity,
     pub(crate) staging: Staging,
+    /// Monotonic count of authored particles added (keeps crumb-noise seeds
+    /// identical whether particles are added in one call or streamed/parked).
+    added_total: u64,
+    /// Sleeping macro-tiles parked losslessly in host RAM.
+    pub(crate) parked: HashMap<[u32; 3], ParkedTile>,
+    pub(crate) parked_particles: u64,
+    pub(crate) parked_blocks: u32,
+    parked_densest: f32,
+    /// Macro-tile bounds around newly added awake particles waiting for the
+    /// next `sync_active_window`.
+    pending_awake_tiles: Vec<([u32; 3], [u32; 3])>,
+    /// Cached per-macro-tile extracted surface meshes (used when `parked` is non-empty).
+    pub(crate) tile_mesh_cache: HashMap<[u32; 3], crate::mesher::CachedTileMesh>,
+    /// False when an `AirField` is attached (airborne snow reads the full domain).
+    paging_allowed: bool,
+    air_active: bool,
+    /// Peak GPU buffer bytes observed on this solver.
+    pub(crate) peak_vram_bytes: u64,
+}
+
+impl Drop for SnowSolver {
+    fn drop(&mut self) {
+        self.groups.clear();
+        self.substeps_group = None;
+        for (_, buffer) in self.buffers.drain() {
+            buffer.destroy();
+        }
+        self.substeps_uniform.destroy();
+        self.staging.release();
+        self.coupling = None;
+        poll_wait(&self.ctx);
+    }
 }
 
 fn other(slot: Slot, p: u8, l: u8) -> Slot {
@@ -303,6 +455,8 @@ impl SnowSolver {
             layout_side: 0,
             particles: 0,
             particle_capacity: 0,
+            gpu_blocks: 0,
+            active_halo: 0,
             grid_capacity: 0,
             full_capacity: 0,
             frame: 0,
@@ -314,23 +468,61 @@ impl SnowSolver {
             contact: vec![ContactLoad::default(); config.colliders.len()],
             mesh_capacity: Default::default(),
             staging: Default::default(),
+            added_total: 0,
+            parked: HashMap::new(),
+            parked_particles: 0,
+            parked_blocks: 0,
+            parked_densest: 0.0,
+            pending_awake_tiles: Vec::new(),
+            tile_mesh_cache: HashMap::new(),
+            paging_allowed: true,
+            air_active: false,
+            peak_vram_bytes: 0,
             ctx,
             config,
             pages,
             origin,
         };
         solver.create_static()?;
-        solver.grow_grid(256)?;
+        solver.resize_grid(256, false)?;
         solver.grow_full(256)?;
-        solver.grow_particles(1)?;
+        solver.resize_particles(1)?;
+        solver.refresh_stats_memory();
         Ok(solver)
     }
 
     pub(crate) fn page_count(&self) -> SnowResult<u64> {
         let [x, y, z] = self.pages.map(u64::from);
-        Ok(x * y * z)
+        x.checked_mul(y)
+            .and_then(|xy| xy.checked_mul(z))
+            .ok_or(SnowError::Overflow {
+                kind: "snow pages",
+                needed: u64::MAX,
+                capacity: u64::from(u32::MAX),
+            })
     }
 
+    #[inline]
+    pub(crate) fn unpage(&self, key: u32) -> [u32; 3] {
+        let px = self.pages[0];
+        let py = self.pages[1];
+        [key % px, (key / px) % py, key / (px * py)]
+    }
+
+    /// Removes and immediately destroys a buffer slot, returning its byte size.
+    pub(crate) fn remove_slot(&mut self, slot: Slot) -> u64 {
+        if let Some(old) = self.buffers.remove(&slot) {
+            let size = old.size();
+            self.groups.clear();
+            old.destroy();
+            size
+        } else {
+            0
+        }
+    }
+
+    /// Allocates `slot`, destroying any previous buffer in that slot *before*
+    /// requesting the new allocation to avoid transient 2x VRAM spikes.
     pub(crate) fn put(
         &mut self,
         slot: Slot,
@@ -338,10 +530,101 @@ impl SnowSolver {
         bytes: u64,
         extra: Usage,
     ) -> SnowResult<()> {
+        let freed = self.remove_slot(slot);
+        if freed >= SYNC_FREE_BYTES {
+            poll_wait(&self.ctx);
+        }
         let buffer = storage(&self.ctx, label, bytes, extra)?;
         self.buffers.insert(slot, buffer);
         self.groups.clear();
+        self.record_peak_vram();
         Ok(())
+    }
+
+    /// Current GPU buffer bytes owned by this solver.
+    pub fn vram_bytes(&self) -> u64 {
+        let bufs: u64 = self.buffers.values().map(Buffer::size).sum();
+        bufs + self.substeps_uniform.size() + self.staging.bytes()
+    }
+
+    /// Detailed GPU and host-parked memory breakdown for this solver.
+    pub fn vram_stats(&self) -> SnowVramStats {
+        let mut s = SnowVramStats::default();
+        for (slot, buf) in &self.buffers {
+            let n = buf.size();
+            match slot {
+                Place(_) | StrainA(_) | StrainB(_) | Motion(_) | WetStain(_) | Spot => {
+                    s.particles += n;
+                }
+                Grid(_) | Keys(_) | Sums | Blocks | NearIn | NearOut | Tally | Bins | Touch
+                | Chunks => s.grid += n,
+                FullKeys | Found | Cells | CellChunks => s.full += n,
+                Pages(_) | FullPages | Stir | Busy | TileWake => s.pages += n,
+                Bricks | BrickKeys | BrickInfo | BrickChunks | Field | RoughField | Totals
+                | MeshArgs | Vertices | Triangles => s.mesh += n,
+                Shapes | Poses | PosesNext | Lattice | Load => s.colliders += n,
+                Now | Sort | Materials | Counters | Args => s.other += n,
+            }
+        }
+        s.other += self.substeps_uniform.size();
+        s.staging = self.staging.bytes();
+        s.total = s.particles
+            + s.grid
+            + s.full
+            + s.pages
+            + s.mesh
+            + s.colliders
+            + s.staging
+            + s.other;
+        s.peak = self.peak_vram_bytes.max(s.total);
+        s.host_parked_bytes = self
+            .parked_particles
+            .saturating_mul(size_of::<PackedParticle>() as u64);
+        s.parked_particles = self.parked_particles;
+        s.parked_tiles = self.parked.len() as u32;
+        s.resident_particles = self.particles;
+        s
+    }
+
+    pub(crate) fn record_peak_vram(&mut self) {
+        let cur = self.vram_bytes();
+        if cur > self.peak_vram_bytes {
+            self.peak_vram_bytes = cur;
+        }
+    }
+
+    pub(crate) fn refresh_stats_memory(&mut self) {
+        self.record_peak_vram();
+        self.stats.resident_particles = self.particles;
+        self.stats.parked_particles = self.parked_particles;
+        self.stats.parked_tiles = self.parked.len() as u32;
+        self.stats.particles =
+            (u64::from(self.particles) + self.parked_particles).min(u64::from(u32::MAX)) as u32;
+        self.stats.blocks = self.gpu_blocks.saturating_add(self.parked_blocks);
+        self.stats.vram_bytes = self.vram_bytes();
+        self.stats.peak_vram_bytes = self.peak_vram_bytes;
+    }
+
+    /// Immediately destroys transient mesher and staging GPU buffers (and
+    /// shrinks the active grid when no snow is active). Safe to call between
+    /// frames; the next `mesh()` or `step_frame()` recreates only what it needs.
+    pub fn release_scratch(&mut self) {
+        self.release_mesh_scratch();
+        self.staging.release();
+        if self.stats.active == 0 && self.grid_capacity > 256 {
+            let _ = self.resize_grid(256, false);
+        }
+        self.groups.clear();
+        poll_wait(&self.ctx);
+        self.refresh_stats_memory();
+    }
+
+    /// Disables host-side sleeping-tile paging and brings any parked tiles back
+    /// onto the GPU (used when `AirField` requires full-domain GPU residency).
+    pub(crate) fn disable_tile_paging(&mut self) -> SnowResult<()> {
+        self.air_active = true;
+        self.paging_allowed = false;
+        self.page_in_all()
     }
 
     fn upload<T: Pod>(&mut self, slot: Slot, label: &'static str, data: &[T]) -> SnowResult<()> {
@@ -353,7 +636,7 @@ impl SnowSolver {
         {
             self.put(slot, label, bytes.len() as u64, Usage::empty())?;
         }
-        self.ctx.queue.write_buffer(&self.buffers[&slot], 0, bytes);
+        write_chunked(&self.ctx, &self.buffers[&slot], 0, bytes);
         Ok(())
     }
 
@@ -373,6 +656,9 @@ impl SnowSolver {
         self.put(FullPages, "snow pages", pages, Usage::empty())?;
         self.put(Stir, "snow stir", pages, Usage::empty())?;
         self.put(Busy, "snow busy", pages, Usage::empty())?;
+        let td = self.tile_dims();
+        let tile_bytes = u64::from(td[0]) * u64::from(td[1]) * u64::from(td[2]) * 4;
+        self.put(TileWake, "snow tile wake", tile_bytes, Usage::empty())?;
         self.put(Counters, "snow counters", COUNTERS * 4, Usage::empty())?;
         self.put(Args, "snow args", 16 * 16, Usage::INDIRECT)?;
         self.put(
@@ -468,15 +754,80 @@ impl SnowSolver {
         (self.config.colliders.len() as u32).div_ceil(32)
     }
 
-    fn grow_grid(&mut self, blocks: u32) -> SnowResult<()> {
+    fn resize_grid(&mut self, blocks: u32, keep_live: bool) -> SnowResult<()> {
+        let blocks = blocks.max(1);
         let old_capacity = self.grid_capacity;
         let n = u64::from(blocks);
-        let live = [Grid(self.layout_side), Keys(self.layout_side)]
-            .map(|s| (s, self.buffers.get(&s).cloned()));
-        for side in 0..2 {
-            self.put(Grid(side), "snow grid", n * 64 * 16, Usage::empty())?;
-            self.put(Keys(side), "snow keys", (n + 1) * 4, Usage::empty())?;
+        let l = self.layout_side;
+        // Free all non-live scratch slots before allocating replacements.
+        let mut freed = 0u64;
+        for slot in [
+            Grid(l ^ 1),
+            Keys(l ^ 1),
+            Sums,
+            Blocks,
+            NearIn,
+            NearOut,
+            Tally,
+            Bins,
+            Touch,
+            Chunks,
+        ] {
+            freed += self.remove_slot(slot);
         }
+        if !keep_live || old_capacity == 0 {
+            freed += self.remove_slot(Grid(l));
+            freed += self.remove_slot(Keys(l));
+        }
+        if freed >= SYNC_FREE_BYTES {
+            poll_wait(&self.ctx);
+        }
+        if keep_live && old_capacity > 0 {
+            let copy_blocks = u64::from(old_capacity.min(blocks));
+            let old_grid = self.buffers.remove(&Grid(l));
+            let old_keys = self.buffers.remove(&Keys(l));
+            let new_grid = storage(&self.ctx, "snow grid", n * 64 * 16, Usage::empty())?;
+            let new_keys = storage(&self.ctx, "snow keys", (n + 1) * 4, Usage::empty())?;
+            let mut encoder = self.ctx.device.create_command_encoder(&Default::default());
+            if let Some(ref old) = old_grid {
+                encoder.copy_buffer_to_buffer(old, 0, &new_grid, 0, copy_blocks * 1024);
+            }
+            if let Some(ref old) = old_keys {
+                encoder.copy_buffer_to_buffer(old, 0, &new_keys, 0, copy_blocks * 4);
+                encoder.copy_buffer_to_buffer(
+                    old,
+                    u64::from(old_capacity) * 4,
+                    &new_keys,
+                    n * 4,
+                    4,
+                );
+            }
+            encoder.clear_buffer(&self.buffers[&Pages(l ^ 1)], 0, None);
+            self.ctx.queue.submit([encoder.finish()]);
+            let mut old_bytes = 0u64;
+            if let Some(old) = old_grid {
+                old_bytes += old.size();
+                old.destroy();
+            }
+            if let Some(old) = old_keys {
+                old_bytes += old.size();
+                old.destroy();
+            }
+            if old_bytes >= SYNC_FREE_BYTES {
+                poll_wait(&self.ctx);
+            }
+            self.buffers.insert(Grid(l), new_grid);
+            self.buffers.insert(Keys(l), new_keys);
+        } else {
+            self.put(Grid(l), "snow grid", n * 64 * 16, Usage::empty())?;
+            self.put(Keys(l), "snow keys", (n + 1) * 4, Usage::empty())?;
+            let mut encoder = self.ctx.device.create_command_encoder(&Default::default());
+            encoder.clear_buffer(&self.buffers[&Pages(0)], 0, None);
+            encoder.clear_buffer(&self.buffers[&Pages(1)], 0, None);
+            self.ctx.queue.submit([encoder.finish()]);
+        }
+        self.put(Grid(l ^ 1), "snow grid", n * 64 * 16, Usage::empty())?;
+        self.put(Keys(l ^ 1), "snow keys", (n + 1) * 4, Usage::empty())?;
         self.put(Sums, "snow sums", n * 64 * 16, Usage::empty())?;
         self.put(Blocks, "snow blocks", n * 16, Usage::empty())?;
         self.put(NearIn, "snow near", n * 27 * 4, Usage::empty())?;
@@ -490,27 +841,22 @@ impl SnowSolver {
             Usage::empty(),
         )?;
         self.put(Chunks, "snow chunks", (n / 256 + 2) * 4, Usage::empty())?;
-        let mut encoder = self.ctx.device.create_command_encoder(&Default::default());
-        for (slot, buffer) in live {
-            if let Some(old) = buffer {
-                let bytes = match slot {
-                    Grid(_) => u64::from(old_capacity) * 1024,
-                    _ => u64::from(old_capacity) * 4,
-                };
-                encoder.copy_buffer_to_buffer(&old, 0, &self.buffers[&slot], 0, bytes);
-                if let Keys(_) = slot {
-                    encoder.copy_buffer_to_buffer(&old, bytes, &self.buffers[&slot], n * 4, 4);
-                }
-            }
-        }
-        encoder.clear_buffer(&self.buffers[&Pages(self.layout_side ^ 1)], 0, None);
-        self.ctx.queue.submit([encoder.finish()]);
+        self.groups.clear();
         self.grid_capacity = blocks;
+        self.record_peak_vram();
         Ok(())
     }
 
-    fn grow_full(&mut self, blocks: u32) -> SnowResult<()> {
+    pub(crate) fn grow_full(&mut self, blocks: u32) -> SnowResult<()> {
+        let blocks = blocks.max(1);
         let n = u64::from(blocks);
+        let mut freed = 0u64;
+        for slot in [FullKeys, Found, Cells, CellChunks] {
+            freed += self.remove_slot(slot);
+        }
+        if freed >= SYNC_FREE_BYTES {
+            poll_wait(&self.ctx);
+        }
         self.put(FullKeys, "snow full keys", (n + 1) * 4, Usage::empty())?;
         self.put(Found, "snow found", n * 4, Usage::empty())?;
         self.put(Cells, "snow cells", (n + 5) * 256, Usage::empty())?;
@@ -524,55 +870,78 @@ impl SnowSolver {
         encoder.clear_buffer(&self.buffers[&FullPages], 0, None);
         self.ctx.queue.submit([encoder.finish()]);
         self.full_capacity = blocks;
+        self.record_peak_vram();
         Ok(())
     }
 
-    fn grow_particles(&mut self, count: u32) -> SnowResult<()> {
+    pub(crate) fn resize_particles(&mut self, count: u32) -> SnowResult<()> {
+        let count = count.max(1);
         let n = u64::from(count);
-        let old = [
-            Place(self.particle_side),
-            StrainA(self.particle_side),
-            StrainB(self.particle_side),
-            Motion(self.particle_side),
-        ]
-        .map(|s| (s, self.buffers.get(&s).cloned()));
-        let old_wet = self
-            .coupling
-            .as_ref()
-            .and_then(|_| self.buffers.get(&WetStain(self.particle_side)).cloned());
-        for side in 0..2 {
-            self.put(Place(side), "snow place", n * 16, Usage::empty())?;
-            self.put(StrainA(side), "snow strain", n * 16, Usage::empty())?;
-            self.put(StrainB(side), "snow strain", n * 16, Usage::empty())?;
-            self.put(Motion(side), "snow motion", n * 16, Usage::empty())?;
-            if self.coupling.is_some() {
-                self.put(WetStain(side), "snow wet stain", n * 16, Usage::empty())?;
+        let p = self.particle_side;
+        let copy_n = u64::from(self.particles.min(count));
+        let coupled = self.coupling.is_some();
+
+        // Destroy the inactive ping-pong side and Spot first so resizing never
+        // holds two full double-buffered particle sets in VRAM simultaneously.
+        let mut freed = self.remove_slot(Spot);
+        for slot in [Place(p ^ 1), StrainA(p ^ 1), StrainB(p ^ 1), Motion(p ^ 1)] {
+            freed += self.remove_slot(slot);
+        }
+        if coupled {
+            freed += self.remove_slot(WetStain(p ^ 1));
+        }
+        if freed >= SYNC_FREE_BYTES {
+            poll_wait(&self.ctx);
+        }
+
+        let mut live_slots = vec![
+            (Place(p), "snow place"),
+            (StrainA(p), "snow strain"),
+            (StrainB(p), "snow strain"),
+            (Motion(p), "snow motion"),
+        ];
+        if coupled {
+            live_slots.push((WetStain(p), "snow wet stain"));
+        }
+        for (slot, label) in live_slots {
+            let old = self.buffers.remove(&slot);
+            if copy_n == 0
+                && let Some(old) = old
+            {
+                let sz = old.size();
+                old.destroy();
+                if sz >= SYNC_FREE_BYTES {
+                    poll_wait(&self.ctx);
+                }
+                let buf = storage(&self.ctx, label, n * 16, Usage::empty())?;
+                self.buffers.insert(slot, buf);
+                continue;
             }
+            let buf = storage(&self.ctx, label, n * 16, Usage::empty())?;
+            if let Some(old) = old {
+                let mut encoder = self.ctx.device.create_command_encoder(&Default::default());
+                encoder.copy_buffer_to_buffer(&old, 0, &buf, 0, copy_n * 16);
+                self.ctx.queue.submit([encoder.finish()]);
+                let sz = old.size();
+                old.destroy();
+                if sz >= SYNC_FREE_BYTES {
+                    poll_wait(&self.ctx);
+                }
+            }
+            self.buffers.insert(slot, buf);
+        }
+
+        self.put(Place(p ^ 1), "snow place", n * 16, Usage::empty())?;
+        self.put(StrainA(p ^ 1), "snow strain", n * 16, Usage::empty())?;
+        self.put(StrainB(p ^ 1), "snow strain", n * 16, Usage::empty())?;
+        self.put(Motion(p ^ 1), "snow motion", n * 16, Usage::empty())?;
+        if coupled {
+            self.put(WetStain(p ^ 1), "snow wet stain", n * 16, Usage::empty())?;
         }
         self.put(Spot, "snow spot", n * 8, Usage::empty())?;
-        let mut encoder = self.ctx.device.create_command_encoder(&Default::default());
-        for (slot, buffer) in old {
-            if let Some(buffer) = buffer.filter(|_| self.particles > 0) {
-                encoder.copy_buffer_to_buffer(
-                    &buffer,
-                    0,
-                    &self.buffers[&slot],
-                    0,
-                    u64::from(self.particles) * 16,
-                );
-            }
-        }
-        if let Some(buffer) = old_wet.filter(|_| self.particles > 0) {
-            encoder.copy_buffer_to_buffer(
-                &buffer,
-                0,
-                &self.buffers[&WetStain(self.particle_side)],
-                0,
-                u64::from(self.particles) * 16,
-            );
-        }
-        self.ctx.queue.submit([encoder.finish()]);
+        self.groups.clear();
         self.particle_capacity = count;
+        self.record_peak_vram();
         Ok(())
     }
 
@@ -582,6 +951,9 @@ impl SnowSolver {
 
     /// Brings solids and room for `settling` new points up to date.
     pub(crate) fn prepare_air(&mut self, settling: u32) -> SnowResult<()> {
+        if self.paging_allowed || !self.parked.is_empty() {
+            self.disable_tile_paging()?;
+        }
         if !self.buffers.contains_key(&Poses) || !self.buffers.contains_key(&Materials) {
             let now = self.uniform(self.frame.max(1), 1.0);
             self.ctx
@@ -594,7 +966,7 @@ impl SnowSolver {
         }
         let needed = self.particles.saturating_add(settling);
         if needed > self.particle_capacity {
-            self.grow_particles(needed.saturating_add(needed / 4))?;
+            self.resize_particles(needed.saturating_add(needed / 4))?;
         }
         Ok(())
     }
@@ -628,6 +1000,82 @@ impl SnowSolver {
         if points.is_empty() {
             return Ok(());
         }
+        let cell = self.config.cell;
+        let up = -Vec3::from(self.config.gravity);
+        let limit = Vec3::from(self.pages.map(|n| (n * 4) as f32)) - Vec3::splat(8.6);
+        let target = self.effective_tile_vram_target();
+        let projected_gpu_bytes = (u64::from(self.particles) + points.len() as u64)
+            .saturating_mul(PARTICLE_GPU_BYTES);
+        let park_directly = at_rest
+            && target < u64::MAX
+            && (!self.parked.is_empty() || projected_gpu_bytes > target);
+
+        if park_directly {
+            // Validate upfront so a bad point never partially mutates `parked`.
+            for (i, p) in points.iter().enumerate() {
+                if (p.material as usize) >= self.config.materials.len() {
+                    return Err(SnowError::InvalidConfig(format!(
+                        "particle {i} uses missing material {}",
+                        p.material
+                    )));
+                }
+                let x = (Vec3::from(p.position) - self.origin) / cell;
+                if !x.is_finite() || x.min_element() < 8.6 || (limit - x).min_element() < 0.0 {
+                    return Err(SnowError::InvalidConfig(format!(
+                        "snow at {:?} lies outside the bounds",
+                        p.position
+                    )));
+                }
+                if !(p.fill > 0.0 && p.fill <= 1.0) || !Vec3::from(p.velocity).is_finite() {
+                    return Err(SnowError::InvalidConfig(format!(
+                        "particle {i} has invalid fill or velocity"
+                    )));
+                }
+            }
+            let up_len = up.length();
+            let base_id = self.added_total;
+            let mut touched_tiles = HashSet::new();
+            let has_mesh_cache = !self.tile_mesh_cache.is_empty();
+            for (i, p) in points.iter().enumerate() {
+                let m = &self.config.materials[p.material as usize];
+                let x = (Vec3::from(p.position) - self.origin) / cell;
+                let fixed = (x * FIXED).round().to_array().map(|v| v as u32);
+                let place = [fixed[0], fixed[1], fixed[2], p.compaction.to_bits()];
+                let noise = (strength_noise(x) * 255.0) as u32;
+                let attr = p.material
+                    | (((p.fill * 1023.0).round() as u32).max(1) << 8)
+                    | (noise << 18)
+                    | ((hash((base_id + i as u64) as u32) >> 28) << 28);
+                let stiff = (m.stiffening * p.compaction.clamp(-0.7, m.stiff_limit())).exp();
+                let load = -m.density * up_len * p.overburden.max(0.0)
+                    / ((m.bulk() + 4.0 / 3.0 * m.shear()) * stiff);
+                let packed = PackedParticle {
+                    place,
+                    strain_a: [0.0, 0.0, load, p.damage],
+                    strain_b: [0.0, 0.0, 0.0, f32::from_bits(attr)],
+                };
+                let blk = block_of_fixed(place);
+                let tile_key = tile_of_block(blk);
+                if self.parked.entry(tile_key).or_default().push(packed, blk) {
+                    self.parked_blocks = self.parked_blocks.saturating_add(1);
+                }
+                if p.compaction > self.parked_densest {
+                    self.parked_densest = p.compaction;
+                }
+                if has_mesh_cache {
+                    touched_tiles.insert(tile_key);
+                }
+            }
+            for t in touched_tiles {
+                self.invalidate_tile_mesh(t);
+            }
+            self.parked_particles += points.len() as u64;
+            self.added_total += points.len() as u64;
+            self.densest = self.densest.max(self.parked_densest);
+            self.refresh_stats_memory();
+            return Ok(());
+        }
+
         let total =
             u32::try_from(u64::from(self.particles) + points.len() as u64).map_err(|_| {
                 SnowError::Overflow {
@@ -636,13 +1084,17 @@ impl SnowSolver {
                     capacity: u32::MAX.into(),
                 }
             })?;
-        let cell = self.config.cell;
         let mut place = Vec::with_capacity(points.len());
         let mut a = Vec::with_capacity(points.len());
         let mut b = Vec::with_capacity(points.len());
-        let up = -Vec3::from(self.config.gravity);
         let mut keys = Vec::with_capacity(points.len());
-        let limit = Vec3::from(self.pages.map(|n| (n * 4) as f32)) - Vec3::splat(8.6);
+        let base_id = self.added_total;
+        let up_len = up.length();
+        let mut awake_lo = Vec3::splat(f32::MAX);
+        let mut awake_hi = Vec3::splat(f32::MIN);
+        let mut awake_speed = 0.0f32;
+        let mut touched_tiles = HashSet::new();
+        let has_mesh_cache = !self.tile_mesh_cache.is_empty();
         for (i, p) in points.iter().enumerate() {
             let m = self
                 .config
@@ -667,29 +1119,50 @@ impl SnowSolver {
                 )));
             }
             let fixed = (x * FIXED).round().to_array().map(|v| v as u32);
-            place.push([fixed[0], fixed[1], fixed[2], p.compaction.to_bits()]);
+            let pl = [fixed[0], fixed[1], fixed[2], p.compaction.to_bits()];
+            place.push(pl);
             let noise = (strength_noise(x) * 255.0) as u32;
             let mut attr = p.material
                 | (((p.fill * 1023.0).round() as u32).max(1) << 8)
                 | (noise << 18)
-                | ((hash(self.particles + i as u32) >> 28) << 28);
+                | ((hash((base_id + i as u64) as u32) >> 28) << 28);
             if at_rest {
                 let stiff = (m.stiffening * p.compaction.clamp(-0.7, m.stiff_limit())).exp();
-                let load = -m.density * up.length() * p.overburden.max(0.0)
+                let load = -m.density * up_len * p.overburden.max(0.0)
                     / ((m.bulk() + 4.0 / 3.0 * m.shear()) * stiff);
                 a.push([0.0, 0.0, load, p.damage]);
             } else {
                 attr |= 1 << 26;
                 let v = Vec3::from(p.velocity);
                 a.push([v.x, v.y, v.z, p.damage]);
+                let pos = Vec3::from(p.position);
+                awake_lo = awake_lo.min(pos);
+                awake_hi = awake_hi.max(pos);
+                awake_speed = awake_speed.max(v.length());
             }
             b.push([0.0, 0.0, 0.0, f32::from_bits(attr)]);
-            let block = fixed.map(|v| ((v - 131_072) >> 20) as u64);
-            let key = block[0]
-                + u64::from(self.pages[0]) * (block[1] + u64::from(self.pages[1]) * block[2]);
+            let blk = block_of_fixed(pl);
+            if has_mesh_cache {
+                touched_tiles.insert(tile_of_block(blk));
+            }
+            let key = u64::from(blk[0])
+                + u64::from(self.pages[0])
+                    * (u64::from(blk[1]) + u64::from(self.pages[1]) * u64::from(blk[2]));
             if keys.last() != Some(&key) {
                 keys.push(key);
             }
+        }
+        if !at_rest && !self.parked.is_empty() {
+            let frame_dt = 1.0 / self.config.fps;
+            let reach = (awake_speed + up_len * frame_dt) * frame_dt * 2.0 + 16.0 * cell;
+            if let Some(range) =
+                self.world_aabb_to_tile_range(awake_lo - Vec3::splat(reach), awake_hi + Vec3::splat(reach))
+            {
+                self.pending_awake_tiles.push(range);
+            }
+        }
+        for t in touched_tiles {
+            self.invalidate_tile_mesh(t);
         }
         if total > self.particle_capacity {
             let grown = if self.particles == 0 {
@@ -697,32 +1170,26 @@ impl SnowSolver {
             } else {
                 total.saturating_add(total / 4)
             };
-            self.grow_particles(grown)?;
+            self.resize_particles(grown)?;
         }
         keys.sort_unstable();
         keys.dedup();
         let blocks = keys.len() as u32;
-        let needed = self.stats.blocks + blocks;
+        let needed = self.gpu_blocks.saturating_add(blocks);
         if needed + needed / 4 > self.full_capacity {
             self.grow_full(needed + needed / 2 + 256)?;
         }
         let at = u64::from(self.particles) * 16;
-        let q = &self.ctx.queue;
-        q.write_buffer(
-            &self.buffers[&Place(self.particle_side)],
-            at,
-            bytemuck::cast_slice(&place),
-        );
-        q.write_buffer(
-            &self.buffers[&StrainA(self.particle_side)],
-            at,
-            bytemuck::cast_slice(&a),
-        );
-        q.write_buffer(
-            &self.buffers[&StrainB(self.particle_side)],
-            at,
-            bytemuck::cast_slice(&b),
-        );
+        let byte_len = (points.len() as u64) * 16;
+        let side = self.particle_side;
+        write_chunked(&self.ctx, &self.buffers[&Place(side)], at, bytemuck::cast_slice(&place));
+        write_chunked(&self.ctx, &self.buffers[&StrainA(side)], at, bytemuck::cast_slice(&a));
+        write_chunked(&self.ctx, &self.buffers[&StrainB(side)], at, bytemuck::cast_slice(&b));
+        {
+            let mut encoder = self.ctx.device.create_command_encoder(&Default::default());
+            encoder.clear_buffer(&self.buffers[&Motion(side)], at, Some(byte_len));
+            self.ctx.queue.submit([encoder.finish()]);
+        }
         if self.coupling.is_some() {
             let wet: Vec<[f32; 4]> = points
                 .iter()
@@ -735,20 +1202,25 @@ impl SnowSolver {
                     crate::coupling::pack_wet_stain_init(w)
                 })
                 .collect();
-            q.write_buffer(
-                &self.buffers[&WetStain(self.particle_side)],
+            write_chunked(
+                &self.ctx,
+                &self.buffers[&WetStain(side)],
                 at,
                 bytemuck::cast_slice(&wet),
             );
         }
         self.particles = total;
+        self.added_total += points.len() as u64;
         self.densest = points
             .iter()
             .map(|p| p.compaction)
             .fold(self.densest, f32::max);
-        q.write_buffer(&self.buffers[&Counters], 0, bytemuck::bytes_of(&total));
+        self.ctx
+            .queue
+            .write_buffer(&self.buffers[&Counters], 0, bytemuck::bytes_of(&total));
         self.sorted = false;
-        self.stats.blocks = needed;
+        self.gpu_blocks = needed;
+        self.refresh_stats_memory();
         Ok(())
     }
 
@@ -802,7 +1274,7 @@ impl SnowSolver {
                 },
                 c.rest_speed * 1.6,
                 c.collider_speed(frame) / (c.fps * c.cell),
-                0.0,
+                f32::from_bits(u32::from(!c.active_tiles)),
             ],
         }
     }
@@ -953,6 +1425,7 @@ impl SnowSolver {
     ) {
         // A second sort in one frame must not take its own marks for motion.
         encoder.clear_buffer(&self.buffers[&Stir], 0, None);
+        encoder.clear_buffer(&self.buffers[&TileWake], 0, None);
         use At::*;
         if self.coupling.is_none() {
             self.record(
@@ -975,6 +1448,7 @@ impl SnowSolver {
                     ("full.scan_top", Once),
                     ("full.scan_finish", Row(8)),
                     ("full.move_particles", Row(0)),
+                    ("full.count_halo", Row(7)),
                     ("full.finish", Once),
                 ],
                 0,
@@ -1016,11 +1490,63 @@ impl SnowSolver {
             self.record(
                 encoder,
                 "rest",
-                &[("full.move_particles", Row(0)), ("full.finish", Once)],
+                &[
+                    ("full.move_particles", Row(0)),
+                    ("full.count_halo", Row(7)),
+                    ("full.finish", Once),
+                ],
                 0,
             );
         }
         self.particle_side ^= 1;
+    }
+
+    /// Bins the currently uploaded GPU particles into `FullPages`/`FullKeys`/`Cells`
+    /// for slabbed meshing without touching `Busy`, `PosesNext`, or active
+    /// particle velocities.
+    pub(crate) fn bin_only_for_mesh(&mut self) -> SnowResult<u32> {
+        let mut u = self.uniform(self.frame + 1, 1.0);
+        // Bit 1 (`2u`): keep `motion_in` even though `Stir` is zeroed.
+        u.carry[3] = f32::from_bits(2u32);
+        self.ctx
+            .queue
+            .write_buffer(&self.buffers[&Sort], 0, bytemuck::bytes_of(&u));
+        let table = self.material_table();
+        self.upload(Materials, "snow materials", &table)?;
+        loop {
+            self.write_forget_rows();
+            let mut encoder = self.ctx.device.create_command_encoder(&Default::default());
+            encoder.clear_buffer(&self.buffers[&Stir], 0, None);
+            use At::*;
+            self.record(
+                &mut encoder,
+                "rest",
+                &[
+                    ("full.begin", Once),
+                    ("full.forget", Row(10)),
+                    ("full.claim", Row(0)),
+                    ("full.plan", Once),
+                    ("full.order", Row(7)),
+                    ("full.zero_cells", Row(8)),
+                    ("full.count", Row(0)),
+                    ("full.scan_cells", Row(8)),
+                    ("full.scan_chunks", Row(9)),
+                    ("full.scan_top", Once),
+                    ("full.scan_finish", Row(8)),
+                    ("full.move_particles", Row(0)),
+                    ("full.finish", Once),
+                ],
+                0,
+            );
+            self.particle_side ^= 1;
+            let c = self.submit(encoder)?;
+            if self.outgrown(&c)? {
+                continue;
+            }
+            self.particles = c[0];
+            self.gpu_blocks = c[4];
+            return Ok(c[4]);
+        }
     }
 
     /// Rebuilds the block lists of the moving snow. Flips both parities.
@@ -1160,15 +1686,16 @@ impl SnowSolver {
             });
         }
         self.particles = c[0];
+        self.gpu_blocks = c[4];
+        self.active_halo = c[11];
         let s = &mut self.stats;
-        s.particles = c[0];
         s.active = c[1];
-        s.blocks = c[4];
         s.active_blocks = c[5];
         s.escaped = c[8];
         s.max_speed = f32::from_bits(c[10]);
         self.max_speed = s.max_speed;
-        self.densest = f32::from_bits(c[15]);
+        self.densest = f32::from_bits(c[15]).max(self.parked_densest);
+        self.refresh_stats_memory();
         Ok(())
     }
 
@@ -1180,19 +1707,74 @@ impl SnowSolver {
         &mut self,
         coupled: Option<(&ba_fluid_gpu::LiquidCouplingView<'_>, &crate::SnowLiquidCoupling)>,
     ) -> SnowResult<SnowStats> {
+        if coupled.is_some() && !self.parked.is_empty() {
+            self.page_in_all()?;
+        } else {
+            self.sync_active_window(self.frame + 1)?;
+        }
         if !self.sorted {
             self.sort_all()?;
         }
-        // The stencil halo of thin, scattered snow is several times its own
-        // block count, so leave generous headroom and grow before stepping.
-        let want =
-            u64::from(self.stats.active_blocks) * 8 + u64::from(self.stats.grid_blocks) + 1024;
-        let want = want.min(self.page_count()?) as u32;
-        if want > self.grid_capacity {
-            self.grow_grid(want.saturating_add(want / 4))?;
+        if !self.tile_mesh_cache.is_empty() && self.stats.active_blocks > 0 {
+            self.invalidate_active_mesh_tiles()?;
         }
-        if self.stats.blocks + self.stats.blocks / 2 > self.full_capacity {
-            self.grow_full(self.stats.blocks * 2 + 256)?;
+
+        // Zero-active fast path: skip all P2G/grid/G2P substeps and layout
+        // sorts when every block is asleep.
+        if self.stats.active == 0 && coupled.is_none() {
+            self.frame += 1;
+            let steps = self.substeps();
+            if self.grid_capacity > 1024 {
+                self.resize_grid(256, false)?;
+            }
+            // Keep `Slot::Now` populated so coupled meshing or downstream
+            // readers that inspect `Now` after an idle frame see valid bounds.
+            let now = self.uniform(self.frame, 1.0);
+            self.ctx
+                .queue
+                .write_buffer(&self.buffers[&Now], 0, bytemuck::bytes_of(&now));
+            if self.air_active {
+                let table = self.material_table();
+                self.upload(Materials, "snow materials", &table)?;
+                let poses = self.pose_table(self.frame);
+                self.upload(Poses, "snow poses", &poses)?;
+            }
+            if self.config.collider_speed(self.frame + 1) > 0.0 || !self.config.active_tiles {
+                self.sort_all()?;
+            }
+            if self.config.measure_contact {
+                self.contact.fill(ContactLoad::default());
+            }
+            let s = &mut self.stats;
+            s.frame = self.frame;
+            s.substeps = steps;
+            s.sorts = 0;
+            s.grid_blocks = 0;
+            s.limited = 0;
+            s.timings.clear();
+            self.evict_sleeping_tiles()?;
+            self.refresh_stats_memory();
+            return Ok(self.stats.clone());
+        }
+
+        // Size the active sparse grid from the exact 1-ring halo counted by
+        // `full.count_halo` (tight for dense slabs, generous for sparse spray),
+        // and shrink it back down once blocks settle and re-sleep.
+        let page_limit = self.page_count()?.min(u64::from(u32::MAX)) as u32;
+        let halo = u64::from(self.active_halo).max(u64::from(self.stats.active_blocks));
+        let want = (halo * 2 + u64::from(self.stats.grid_blocks) / 2 + 1024)
+            .min(u64::from(page_limit)) as u32;
+        if want > self.grid_capacity {
+            let grown = want.saturating_add(want / 4).min(page_limit);
+            self.resize_grid(grown, true)?;
+        } else if self.grid_capacity > want.saturating_mul(2)
+            && self.grid_capacity > 1024
+            && self.stats.grid_blocks <= want
+        {
+            self.resize_grid(want, self.stats.grid_blocks > 0)?;
+        }
+        if self.gpu_blocks + self.gpu_blocks / 2 > self.full_capacity {
+            self.grow_full(self.gpu_blocks.saturating_mul(2).saturating_add(256))?;
         }
 
         self.frame += 1;
@@ -1300,7 +1882,565 @@ impl SnowSolver {
         if self.config.measure_contact {
             self.read_contact()?;
         }
+        if !self.tile_mesh_cache.is_empty() && self.stats.active_blocks > 0 {
+            self.invalidate_active_mesh_tiles()?;
+        }
+        if coupled.is_none() {
+            self.evict_sleeping_tiles()?;
+        }
+        self.refresh_stats_memory();
         Ok(self.stats.clone())
+    }
+
+    /// Soft GPU-residency target in bytes for double-buffered particle storage.
+    pub(crate) fn effective_tile_vram_target(&self) -> u64 {
+        if !self.config.active_tiles || !self.paging_allowed || self.coupling.is_some() {
+            return u64::MAX;
+        }
+        if self.config.tile_vram_target != 0 {
+            return self.config.tile_vram_target;
+        }
+        let binding = self
+            .ctx
+            .summary
+            .max_storage_buffer_binding_size
+            .min(self.ctx.summary.max_buffer_size);
+        let vram = self.ctx.summary.device_local_vram_bytes;
+        let from_vram = if vram > 0 {
+            vram / 32
+        } else {
+            1024 * 1024 * 1024
+        };
+        from_vram.min(binding / 2).max(128 * 1024 * 1024)
+    }
+
+    pub(crate) fn invalidate_tile_mesh(&mut self, t: [u32; 3]) {
+        if self.tile_mesh_cache.is_empty() {
+            return;
+        }
+        for dz in -1i32..=1 {
+            let Some(z) = t[2].checked_add_signed(dz) else {
+                continue;
+            };
+            for dy in -1i32..=1 {
+                let Some(y) = t[1].checked_add_signed(dy) else {
+                    continue;
+                };
+                for dx in -1i32..=1 {
+                    let Some(x) = t[0].checked_add_signed(dx) else {
+                        continue;
+                    };
+                    self.tile_mesh_cache.remove(&[x, y, z]);
+                }
+            }
+        }
+    }
+
+    fn invalidate_active_mesh_tiles(&mut self) -> SnowResult<()> {
+        let n = self.stats.active_blocks as usize;
+        if n == 0 || self.tile_mesh_cache.is_empty() {
+            return Ok(());
+        }
+        let keys = self
+            .ctx
+            .read_buffer_typed::<u32>(&self.buffers[&FullKeys], n)?;
+        let mut tiles = HashSet::new();
+        for key in keys {
+            tiles.insert(tile_of_block(self.unpage(key)));
+        }
+        for t in tiles {
+            self.invalidate_tile_mesh(t);
+        }
+        Ok(())
+    }
+
+    fn tile_dims(&self) -> [u32; 3] {
+        self.pages.map(|p| p.div_ceil(TILE_BLOCKS).max(1))
+    }
+
+    fn world_aabb_to_tile_range(&self, lo: Vec3, hi: Vec3) -> Option<([u32; 3], [u32; 3])> {
+        let tile_world = self.config.cell * (4 * TILE_BLOCKS) as f32;
+        let dims = self.tile_dims();
+        let mut tlo = [0u32; 3];
+        let mut thi = [0u32; 3];
+        for k in 0..3 {
+            let a = ((lo[k] - self.origin[k]) / tile_world).floor();
+            let b = ((hi[k] - self.origin[k]) / tile_world).floor();
+            if b < 0.0 || a >= dims[k] as f32 {
+                return None;
+            }
+            tlo[k] = a.max(0.0) as u32;
+            thi[k] = (b.max(0.0) as u32).min(dims[k] - 1);
+        }
+        Some((tlo, thi))
+    }
+
+    fn read_tile_wake(&self) -> SnowResult<Vec<u32>> {
+        let dims = self.tile_dims();
+        let count = (dims[0] as usize) * (dims[1] as usize) * (dims[2] as usize);
+        Ok(self
+            .ctx
+            .read_buffer_typed::<u32>(&self.buffers[&TileWake], count)?)
+    }
+
+    /// Computes the exact set of macro-tiles that can contain a `level >= 1`
+    /// block on `frames`. Only `level >= 1` blocks participate in `layout` and
+    /// `step`; fast-particle ballistic lookahead is recorded directly per
+    /// macro-tile in `TileWake` by `full.measure`, avoiding global-`max_speed`
+    /// over-expansion around slow settling blocks.
+    ///
+    /// Returns `None` when the entire domain is required (e.g. a moving plane).
+    fn needed_tiles(
+        &self,
+        frames: &[u32],
+        active_keys: &[u32],
+        tile_wake: &[u32],
+    ) -> Option<HashSet<[u32; 3]>> {
+        let dims = self.tile_dims();
+        let total_tiles = u64::from(dims[0]) * u64::from(dims[1]) * u64::from(dims[2]);
+        let mut set = HashSet::new();
+        let insert_range = |set: &mut HashSet<[u32; 3]>, lo: [u32; 3], hi: [u32; 3]| -> bool {
+            let span = u64::from(hi[0] - lo[0] + 1)
+                * u64::from(hi[1] - lo[1] + 1)
+                * u64::from(hi[2] - lo[2] + 1);
+            if span >= total_tiles {
+                return false;
+            }
+            for z in lo[2]..=hi[2] {
+                for y in lo[1]..=hi[1] {
+                    for x in lo[0]..=hi[0] {
+                        set.insert([x, y, z]);
+                    }
+                }
+            }
+            true
+        };
+
+        for &(lo, hi) in &self.pending_awake_tiles {
+            if !insert_range(&mut set, lo, hi) {
+                return None;
+            }
+        }
+
+        // Exact ballistic-path + 2-block wake/hold-ring marks from `full.measure`.
+        let (dx_t, dy_t) = (dims[0], dims[1]);
+        for (i, &w) in tile_wake.iter().enumerate() {
+            if w != 0 {
+                let i = i as u32;
+                set.insert([i % dx_t, (i / dx_t) % dy_t, i / (dx_t * dy_t)]);
+            }
+        }
+
+        let cell = self.config.cell;
+        let frame_dt = 1.0 / self.config.fps;
+        let span = Vec3::from(self.config.max).distance(self.config.min.into());
+        // (wake.z + 4.4) cells for level-3 contact + 2 blocks (8 cells) for
+        // wake_near/hold_ring + 2.1 cells margin (swept AABB already covers
+        // the collider's motion over the whole frame).
+        let pad = Vec3::splat(16.5 * cell);
+        for &f in frames {
+            for c in &self.config.colliders {
+                match c.moving_swept_aabb(f, frame_dt, span) {
+                    None => {}
+                    Some(None) => return None,
+                    Some(Some((lo, hi))) => {
+                        if let Some((tlo, thi)) = self.world_aabb_to_tile_range(lo - pad, hi + pad)
+                            && !insert_range(&mut set, tlo, thi)
+                        {
+                            return None;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Keep every tile that currently owns an active (level >= 1) block.
+        // Level-3 (±2) and level-2 (±1) halos are already marked in `TileWake`,
+        // so level-1 frozen ghost blocks do not expand into an extra tile ring.
+        for &key in active_keys {
+            set.insert(tile_of_block(self.unpage(key)));
+        }
+        Some(set)
+    }
+
+    /// Saves the 2-block-expanded tile ranges of currently active blocks into
+    /// `pending_awake_tiles` before an operation sets `self.sorted = false`.
+    /// (`TileWake` is preserved on the GPU until the next `encode_full_sort`.)
+    pub(crate) fn remember_active_tile_ranges(&mut self, active_keys: &[u32]) {
+        if active_keys.is_empty() {
+            return;
+        }
+        let mut tiles = HashSet::new();
+        for &key in active_keys {
+            tiles.insert(tile_of_block(self.unpage(key)));
+        }
+        for t in tiles {
+            self.pending_awake_tiles.push((t, t));
+        }
+    }
+
+    fn sync_active_window(&mut self, frame: u32) -> SnowResult<bool> {
+        if self.parked.is_empty() {
+            self.pending_awake_tiles.clear();
+            return Ok(false);
+        }
+        if self.effective_tile_vram_target() == u64::MAX {
+            self.pending_awake_tiles.clear();
+            self.page_in_all()?;
+            return Ok(true);
+        }
+        let active_keys = if self.sorted && self.stats.active_blocks > 0 {
+            self.ctx.read_buffer_typed::<u32>(
+                &self.buffers[&FullKeys],
+                self.stats.active_blocks as usize,
+            )?
+        } else {
+            Vec::new()
+        };
+        let tile_wake = if self.stats.active_blocks > 0 || self.frame > 0 {
+            self.read_tile_wake()?
+        } else {
+            Vec::new()
+        };
+        let needed = self.needed_tiles(&[frame], &active_keys, &tile_wake);
+        self.pending_awake_tiles.clear();
+        let Some(needed) = needed else {
+            self.page_in_all()?;
+            return Ok(true);
+        };
+        let mut to_load: Vec<[u32; 3]> = needed
+            .into_iter()
+            .filter(|t| self.parked.contains_key(t))
+            .collect();
+        if to_load.is_empty() {
+            return Ok(false);
+        }
+        to_load.sort_unstable();
+        self.page_in_tiles(&to_load)?;
+        Ok(true)
+    }
+
+    pub(crate) fn page_in_all(&mut self) -> SnowResult<()> {
+        if self.parked.is_empty() {
+            return Ok(());
+        }
+        let mut keys: Vec<[u32; 3]> = self.parked.keys().copied().collect();
+        keys.sort_unstable();
+        self.page_in_tiles(&keys)
+    }
+
+    fn page_in_tiles(&mut self, tiles: &[[u32; 3]]) -> SnowResult<()> {
+        let mut add_count = 0u64;
+        let mut add_blocks = 0u32;
+        for t in tiles {
+            if let Some(tile) = self.parked.get(t) {
+                add_count += tile.particles.len() as u64;
+                add_blocks = add_blocks.saturating_add(tile.blocks);
+            }
+        }
+        if add_count == 0 {
+            return Ok(());
+        }
+        let total = u32::try_from(u64::from(self.particles) + add_count).map_err(|_| {
+            SnowError::Overflow {
+                kind: "snow particles",
+                needed: u64::from(self.particles) + add_count,
+                capacity: u32::MAX.into(),
+            }
+        })?;
+        if total > self.particle_capacity {
+            let grown = if total > 8_000_000 {
+                total.saturating_add(total / 16)
+            } else if total > 4_000_000 {
+                total.saturating_add(total / 8)
+            } else {
+                total.saturating_add(total / 4)
+            };
+            self.resize_particles(grown)?;
+        }
+        let needed_blocks = self.gpu_blocks.saturating_add(add_blocks);
+        if needed_blocks + needed_blocks / 4 > self.full_capacity {
+            self.grow_full(needed_blocks + needed_blocks / 2 + 256)?;
+        }
+
+        const BATCH: usize = 1_000_000;
+        let mut place = Vec::with_capacity((add_count as usize).min(BATCH));
+        let mut sa = Vec::with_capacity((add_count as usize).min(BATCH));
+        let mut sb = Vec::with_capacity((add_count as usize).min(BATCH));
+        let side = self.particle_side;
+        let start_at = u64::from(self.particles) * 16;
+        let mut cursor = self.particles;
+        let mut recompute_densest = false;
+
+        let flush = |ctx: &GpuContext,
+                     buffers: &HashMap<Slot, Buffer>,
+                     cursor: &mut u32,
+                     place: &mut Vec<[u32; 4]>,
+                     sa: &mut Vec<[f32; 4]>,
+                     sb: &mut Vec<[f32; 4]>| {
+            if place.is_empty() {
+                return;
+            }
+            let at = u64::from(*cursor) * 16;
+            write_chunked(ctx, &buffers[&Place(side)], at, bytemuck::cast_slice(place));
+            write_chunked(ctx, &buffers[&StrainA(side)], at, bytemuck::cast_slice(sa));
+            write_chunked(ctx, &buffers[&StrainB(side)], at, bytemuck::cast_slice(sb));
+            *cursor += place.len() as u32;
+            place.clear();
+            sa.clear();
+            sb.clear();
+        };
+
+        for t in tiles {
+            let Some(tile) = self.parked.remove(t) else {
+                continue;
+            };
+            self.parked_particles -= tile.particles.len() as u64;
+            self.parked_blocks = self.parked_blocks.saturating_sub(tile.blocks);
+            if tile.max_compaction >= self.parked_densest {
+                recompute_densest = true;
+            }
+            for p in tile.particles {
+                place.push(p.place);
+                sa.push(p.strain_a);
+                sb.push(p.strain_b);
+                if place.len() >= BATCH {
+                    flush(&self.ctx, &self.buffers, &mut cursor, &mut place, &mut sa, &mut sb);
+                }
+            }
+        }
+        flush(&self.ctx, &self.buffers, &mut cursor, &mut place, &mut sa, &mut sb);
+
+        // Zero Motion for newly paged-in sleeping particles so no stale velocity
+        // is ever seen by `full.measure`.
+        let mut encoder = self.ctx.device.create_command_encoder(&Default::default());
+        encoder.clear_buffer(&self.buffers[&Motion(side)], start_at, Some(add_count * 16));
+        self.ctx.queue.submit([encoder.finish()]);
+
+        if recompute_densest {
+            self.parked_densest = self
+                .parked
+                .values()
+                .map(|t| t.max_compaction)
+                .fold(0.0, f32::max);
+        }
+        self.particles = total;
+        self.gpu_blocks = needed_blocks;
+        self.ctx
+            .queue
+            .write_buffer(&self.buffers[&Counters], 0, bytemuck::bytes_of(&total));
+        self.sorted = false;
+        self.refresh_stats_memory();
+        Ok(())
+    }
+
+    /// Parks settled sleeping macro-tiles outside the upcoming active window
+    /// back to host RAM and shrinks GPU particle/full buffers when idle.
+    fn evict_sleeping_tiles(&mut self) -> SnowResult<()> {
+        let target = self.effective_tile_vram_target();
+        if target == u64::MAX || !self.sorted {
+            return Ok(());
+        }
+        let active_blocks = self.stats.active_blocks;
+        let active_count = self.stats.active;
+        if self.gpu_blocks <= active_blocks || self.particles <= active_count {
+            return Ok(());
+        }
+        let cur_bytes = u64::from(self.particles).saturating_mul(PARTICLE_GPU_BYTES);
+        if cur_bytes <= target {
+            return Ok(());
+        }
+        let full_keys = self
+            .ctx
+            .read_buffer_typed::<u32>(&self.buffers[&FullKeys], self.gpu_blocks as usize)?;
+        let active_keys = &full_keys[..active_blocks as usize];
+        let tile_wake = self.read_tile_wake()?;
+        let lookahead: &[u32] = if cur_bytes > target.saturating_mul(2) {
+            &[self.frame + 1]
+        } else {
+            &[self.frame + 1, self.frame + 2]
+        };
+        let Some(needed) = self.needed_tiles(lookahead, active_keys, &tile_wake) else {
+            return Ok(());
+        };
+        let sleep_blocks = (self.gpu_blocks - active_blocks) as usize;
+        let mut evict_flags = Vec::with_capacity(sleep_blocks);
+        let mut evict_blocks = 0u32;
+        for &key in &full_keys[active_blocks as usize..] {
+            let t = tile_of_block(self.unpage(key));
+            let ev = !needed.contains(&t);
+            if ev {
+                evict_blocks += 1;
+            }
+            evict_flags.push(ev);
+        }
+        if evict_blocks == 0 {
+            return Ok(());
+        }
+        // Hysteresis prevents thrashing when only a tiny fringe just fell asleep.
+        if target > 1
+            && evict_blocks.saturating_mul(4) < self.gpu_blocks
+            && cur_bytes < target.saturating_mul(2)
+        {
+            return Ok(());
+        }
+
+        // Read cell-start offsets for the sleeping blocks (`64` cells/block + 1 sentinel).
+        let cell_offset = u64::from(active_blocks) * 64 * 4;
+        let cell_words = sleep_blocks * 64 + 1;
+        let cell_starts: Vec<u32> = self.staging.read_ranges(
+            &self.ctx,
+            &[(&self.buffers[&Cells], cell_offset, (cell_words * 4) as u64)],
+            |bytes| {
+                let words: &[u32] = bytemuck::cast_slice(bytes);
+                (0..=sleep_blocks).map(|i| words[i * 64]).collect()
+            },
+        )?;
+
+        let mut evict_runs: Vec<(u32, u32)> = Vec::new();
+        let mut keep_runs: Vec<(u32, u32)> = Vec::new();
+        for (i, &ev) in evict_flags.iter().enumerate() {
+            let (s, e) = (cell_starts[i], cell_starts[i + 1]);
+            if s >= e {
+                continue;
+            }
+            let runs = if ev { &mut evict_runs } else { &mut keep_runs };
+            if let Some(last) = runs.last_mut().filter(|r| r.1 == s) {
+                last.1 = e;
+            } else {
+                runs.push((s, e));
+            }
+        }
+
+        // Read evicted sleeping particles back in bounded chunks so `Staging`
+        // never balloons.
+        const READ_CHUNK: u32 = 1_500_000;
+        let p = self.particle_side;
+        let mut batch_runs: Vec<(u32, u32)> = Vec::new();
+        let mut evicted_total = 0u64;
+        let mut run_idx = 0usize;
+        let mut run_pos = evict_runs.first().map_or(0, |r| r.0);
+        while run_idx < evict_runs.len() {
+            batch_runs.clear();
+            let mut batch_count = 0u32;
+            while run_idx < evict_runs.len() && batch_count < READ_CHUNK {
+                let (_, end) = evict_runs[run_idx];
+                let take = (end - run_pos).min(READ_CHUNK - batch_count);
+                batch_runs.push((run_pos, run_pos + take));
+                batch_count += take;
+                run_pos += take;
+                if run_pos >= end {
+                    run_idx += 1;
+                    run_pos = evict_runs.get(run_idx).map_or(0, |r| r.0);
+                }
+            }
+            if batch_count == 0 {
+                break;
+            }
+            let mut sources = Vec::with_capacity(batch_runs.len() * 3);
+            let buf_pl = &self.buffers[&Place(p)];
+            let buf_sa = &self.buffers[&StrainA(p)];
+            let buf_sb = &self.buffers[&StrainB(p)];
+            for &(s, e) in &batch_runs {
+                sources.push((buf_pl, u64::from(s) * 16, u64::from(e - s) * 16));
+            }
+            for &(s, e) in &batch_runs {
+                sources.push((buf_sa, u64::from(s) * 16, u64::from(e - s) * 16));
+            }
+            for &(s, e) in &batch_runs {
+                sources.push((buf_sb, u64::from(s) * 16, u64::from(e - s) * 16));
+            }
+            let plane = (batch_count as usize) * 16;
+            let parked = &mut self.parked;
+            let parked_blocks = &mut self.parked_blocks;
+            let parked_densest = &mut self.parked_densest;
+            self.staging.read_ranges(&self.ctx, &sources, |bytes| {
+                let (pl_b, rest) = bytes.split_at(plane);
+                let (sa_b, sb_b) = rest.split_at(plane);
+                let pls: &[[u32; 4]] = bytemuck::cast_slice(pl_b);
+                let sas: &[[f32; 4]] = bytemuck::cast_slice(sa_b);
+                let sbs: &[[f32; 4]] = bytemuck::cast_slice(sb_b);
+                for i in 0..pls.len() {
+                    let mut sb = sbs[i];
+                    sb[3] = f32::from_bits(sb[3].to_bits() & !FROZEN_BIT);
+                    let packed = PackedParticle {
+                        place: pls[i],
+                        strain_a: sas[i],
+                        strain_b: sb,
+                    };
+                    let blk = block_of_fixed(packed.place);
+                    let t = tile_of_block(blk);
+                    if parked.entry(t).or_default().push(packed, blk) {
+                        *parked_blocks = parked_blocks.saturating_add(1);
+                    }
+                    let comp = f32::from_bits(packed.place[3]);
+                    if comp > *parked_densest {
+                        *parked_densest = comp;
+                    }
+                }
+            })?;
+            evicted_total += u64::from(batch_count);
+        }
+        self.parked_particles += evicted_total;
+
+        // Compact kept particles (`0..active_count` + `keep_runs`).
+        let mut new_count = active_count;
+        if !keep_runs.is_empty() {
+            let dst = p ^ 1;
+            let mut encoder = self.ctx.device.create_command_encoder(&Default::default());
+            let copy_all = |enc: &mut wgpu::CommandEncoder, src_off: u32, dst_off: u32, len: u32| {
+                if len == 0 {
+                    return;
+                }
+                let (so, doff, bytes) = (
+                    u64::from(src_off) * 16,
+                    u64::from(dst_off) * 16,
+                    u64::from(len) * 16,
+                );
+                for (a, b) in [
+                    (Place(p), Place(dst)),
+                    (StrainA(p), StrainA(dst)),
+                    (StrainB(p), StrainB(dst)),
+                    (Motion(p), Motion(dst)),
+                ] {
+                    enc.copy_buffer_to_buffer(&self.buffers[&a], so, &self.buffers[&b], doff, bytes);
+                }
+            };
+            copy_all(&mut encoder, 0, 0, active_count);
+            for &(s, e) in &keep_runs {
+                let len = e - s;
+                copy_all(&mut encoder, s, new_count, len);
+                new_count += len;
+            }
+            self.ctx.queue.submit([encoder.finish()]);
+            self.particle_side = dst;
+        }
+
+        self.remember_active_tile_ranges(active_keys);
+        self.particles = new_count;
+        self.gpu_blocks = self.gpu_blocks.saturating_sub(evict_blocks);
+        self.ctx
+            .queue
+            .write_buffer(&self.buffers[&Counters], 0, bytemuck::bytes_of(&new_count));
+        self.sorted = false;
+
+        // Shrink GPU particle/full buffers when the resident working set drops sharply.
+        if self.particle_capacity
+            > self
+                .particles
+                .saturating_add(self.particles / 2)
+                .max(4096)
+            && u64::from(self.particle_capacity).saturating_mul(PARTICLE_GPU_BYTES) > target
+        {
+            let shrunk = self.particles.saturating_add(self.particles / 8).max(256);
+            self.resize_particles(shrunk)?;
+        }
+        if self.full_capacity > self.gpu_blocks.saturating_mul(3).max(4096) {
+            let shrunk = self.gpu_blocks.saturating_mul(2).max(256);
+            self.grow_full(shrunk)?;
+        }
+        self.refresh_stats_memory();
+        Ok(())
     }
 
     fn encode_steps(&mut self, encoder: &mut wgpu::CommandEncoder, from: u32, to: u32) {
@@ -1760,44 +2900,135 @@ impl SnowSolver {
         }
     }
 
-    /// Reads every particle back, in solver order.
+    #[inline]
+    fn unpack_particle(
+        &self,
+        x: &[u32; 4],
+        a: &[f32; 4],
+        b: &[f32; 4],
+        vel: [f32; 3],
+    ) -> SnowParticle {
+        let attr = b[3].to_bits();
+        let cells = Vec3::new(x[0] as f32, x[1] as f32, x[2] as f32) / FIXED;
+        SnowParticle {
+            position: (self.origin + cells * self.config.cell).to_array(),
+            fill: ((attr >> 8) & 1023) as f32 / 1023.0,
+            velocity: vel,
+            material: attr & 255,
+            compaction: f32::from_bits(x[3]),
+            damage: a[3],
+            overburden: a[0] + a[1] + a[2],
+            reserved: 0,
+        }
+    }
+
+    /// Reads every particle back (GPU-resident followed by host-parked sleeping
+    /// tiles in deterministic tile order).
     pub fn read_particles(&self) -> SnowResult<Vec<SnowParticle>> {
         let n = self.particles as usize;
-        if n == 0 {
+        let total = n + self.parked_particles as usize;
+        if total == 0 {
             return Ok(Vec::new());
         }
-        let p = self.particle_side;
-        let place = self
-            .ctx
-            .read_buffer_typed::<[u32; 4]>(&self.buffers[&Place(p)], n)?;
-        let a = self
-            .ctx
-            .read_buffer_typed::<[f32; 4]>(&self.buffers[&StrainA(p)], n)?;
-        let b = self
-            .ctx
-            .read_buffer_typed::<[f32; 4]>(&self.buffers[&StrainB(p)], n)?;
-        let motion = self
-            .ctx
-            .read_buffer_typed::<[f32; 4]>(&self.buffers[&Motion(p)], n)?;
-        Ok(place
-            .iter()
-            .zip(&a)
-            .zip(b.iter().zip(&motion))
-            .map(|((x, a), (b, v))| {
-                let attr = b[3].to_bits();
-                let cells = Vec3::new(x[0] as f32, x[1] as f32, x[2] as f32) / FIXED;
-                SnowParticle {
-                    position: (self.origin + cells * self.config.cell).to_array(),
-                    fill: ((attr >> 8) & 1023) as f32 / 1023.0,
-                    velocity: [v[0], v[1], v[2]],
-                    material: attr & 255,
-                    compaction: f32::from_bits(x[3]),
-                    damage: a[3],
-                    overburden: a[0] + a[1] + a[2],
-                    reserved: 0,
+        let mut out = Vec::with_capacity(total);
+        if n > 0 {
+            let p = self.particle_side;
+            let place = self
+                .ctx
+                .read_buffer_typed::<[u32; 4]>(&self.buffers[&Place(p)], n)?;
+            let a = self
+                .ctx
+                .read_buffer_typed::<[f32; 4]>(&self.buffers[&StrainA(p)], n)?;
+            let b = self
+                .ctx
+                .read_buffer_typed::<[f32; 4]>(&self.buffers[&StrainB(p)], n)?;
+            let motion = self
+                .ctx
+                .read_buffer_typed::<[f32; 4]>(&self.buffers[&Motion(p)], n)?;
+            for ((x, a), (b, v)) in place.iter().zip(&a).zip(b.iter().zip(&motion)) {
+                out.push(self.unpack_particle(x, a, b, [v[0], v[1], v[2]]));
+            }
+        }
+        if !self.parked.is_empty() {
+            let mut keys: Vec<[u32; 3]> = self.parked.keys().copied().collect();
+            keys.sort_unstable();
+            for key in keys {
+                for pk in &self.parked[&key].particles {
+                    out.push(self.unpack_particle(&pk.place, &pk.strain_a, &pk.strain_b, [0.0; 3]));
                 }
-            })
-            .collect())
+            }
+        }
+        Ok(out)
+    }
+
+    /// Reads only particles whose world position lies inside `[min, max]`,
+    /// inspecting only overlapping host-parked macro-tiles plus GPU-resident
+    /// particles.
+    pub fn read_particles_in_bounds(
+        &self,
+        min: [f32; 3],
+        max: [f32; 3],
+    ) -> SnowResult<Vec<SnowParticle>> {
+        let lo = Vec3::from(min);
+        let hi = Vec3::from(max);
+        let inside = |pos: [f32; 3]| {
+            pos[0] >= lo.x
+                && pos[0] <= hi.x
+                && pos[1] >= lo.y
+                && pos[1] <= hi.y
+                && pos[2] >= lo.z
+                && pos[2] <= hi.z
+        };
+        let mut out = Vec::new();
+        let n = self.particles as usize;
+        if n > 0 {
+            let p = self.particle_side;
+            let place = self
+                .ctx
+                .read_buffer_typed::<[u32; 4]>(&self.buffers[&Place(p)], n)?;
+            let a = self
+                .ctx
+                .read_buffer_typed::<[f32; 4]>(&self.buffers[&StrainA(p)], n)?;
+            let b = self
+                .ctx
+                .read_buffer_typed::<[f32; 4]>(&self.buffers[&StrainB(p)], n)?;
+            let motion = self
+                .ctx
+                .read_buffer_typed::<[f32; 4]>(&self.buffers[&Motion(p)], n)?;
+            for ((x, a), (b, v)) in place.iter().zip(&a).zip(b.iter().zip(&motion)) {
+                let sp = self.unpack_particle(x, a, b, [v[0], v[1], v[2]]);
+                if inside(sp.position) {
+                    out.push(sp);
+                }
+            }
+        }
+        if !self.parked.is_empty()
+            && let Some((tlo, thi)) = self.world_aabb_to_tile_range(
+                lo - Vec3::splat(self.config.cell),
+                hi + Vec3::splat(self.config.cell),
+            )
+        {
+            for z in tlo[2]..=thi[2] {
+                for y in tlo[1]..=thi[1] {
+                    for x in tlo[0]..=thi[0] {
+                        if let Some(tile) = self.parked.get(&[x, y, z]) {
+                            for pk in &tile.particles {
+                                let sp = self.unpack_particle(
+                                    &pk.place,
+                                    &pk.strain_a,
+                                    &pk.strain_b,
+                                    [0.0; 3],
+                                );
+                                if inside(sp.position) {
+                                    out.push(sp);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Kilograms carried by one particle.
@@ -2067,10 +3298,11 @@ fn passes(ctx: &GpuContext, substep: &wgpu::BindGroupLayout) -> HashMap<&'static
             counters,
             (13, Motion(0), R),
             stir,
+            (22, TileWake, W),
         ],
         false,
     );
-    let mut slots = vec![f, keys, found, counters, stir, (16, Busy, W)];
+    let mut slots = vec![f, keys, found, counters, stir, (16, Busy, W), (22, TileWake, W)];
     slots.extend(solids(17, PosesNext));
     add("full.classify", &full, "classify", &slots, false);
     add(
@@ -2170,6 +3402,16 @@ fn passes(ctx: &GpuContext, substep: &wgpu::BindGroupLayout) -> HashMap<&'static
     mesh_pass("mesh.forget", "forget", &[bricks, brick_keys]);
     mesh_pass("mesh.begin", "begin", &[totals]);
     mesh_pass(
+        "mesh.mark_full",
+        "mark_full",
+        &[full_pages, bins, bricks, (9, FullKeys, R)],
+    );
+    mesh_pass(
+        "mesh.mark_interior",
+        "mark_interior",
+        &[f, bricks, (9, FullKeys, R)],
+    );
+    mesh_pass(
         "mesh.claim",
         "claim",
         &[f, bricks, brick_keys, (9, FullKeys, R), totals],
@@ -2252,6 +3494,13 @@ fn passes(ctx: &GpuContext, substep: &wgpu::BindGroupLayout) -> HashMap<&'static
             totals,
             (14, Triangles, W),
         ],
+    );
+    add(
+        "full.count_halo",
+        &full,
+        "count_halo",
+        &[f, keys, counters, stir],
+        false,
     );
     add(
         "full.finish",

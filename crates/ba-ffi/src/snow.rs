@@ -8,7 +8,8 @@ use ba_fluid_gpu::{
 };
 use ba_scene_graph::MaterialGraph;
 use ba_snow_gpu::{
-    AirKind, AirborneSnow, Cover, PowderConfig, SnowCollider, SnowConfig, SnowFrame, SnowMaterial,
+    AirKind, AirborneSnow, ContactLoad, Cover, PowderConfig, SnowCollider, SnowConfig, SnowFrame,
+    SnowMaterial,
     SnowSceneConfig, SnowSession, SnowStats as CoreStats, SnowfallConfig, Surface, Volume,
     VolumeShape, WindConfig, cache,
     cover::CoverConfig,
@@ -1951,6 +1952,7 @@ pub(super) struct Source {
     /// Stores solved frames while the next one is being solved.
     writer: Option<cache::Writer>,
     stats: BaSnowStats,
+    last_contact: Option<Vec<ContactLoad>>,
     sim_steps: u64,
 }
 
@@ -1980,7 +1982,37 @@ impl Source {
             session: None,
             writer: None,
             stats: BaSnowStats::default(),
+            last_contact: None,
             sim_steps: 0,
+        }
+    }
+
+    /// Immediately drops the live GPU `SnowSession`, destroying all solver and
+    /// mesher buffers and releasing this source's `GpuContext` reference.
+    pub(crate) fn release_gpu(&mut self) {
+        self.session = None;
+    }
+
+    /// Immediately destroys transient mesher and staging GPU buffers while
+    /// keeping the live solver state for subsequent frames.
+    pub(crate) fn release_scratch(&mut self) {
+        if let Some(session) = &mut self.session {
+            session.release_scratch();
+        }
+    }
+
+    fn flush_writer_only(&mut self) -> anyhow::Result<()> {
+        if let Some(writer) = self.writer.take() {
+            writer.finish().map_err(|e| anyhow::anyhow!(e))?;
+        }
+        Ok(())
+    }
+
+    fn record_contact(&mut self) {
+        if let Some(session) = &self.session
+            && session.solver().config().measure_contact
+        {
+            self.last_contact = Some(session.solver().contact().to_vec());
         }
     }
 
@@ -2013,7 +2045,7 @@ impl Source {
             self.auto_cache = true;
             return Ok(());
         }
-        self.flush_writer()?;
+        self.flush_writer_only()?;
         self.cache_dir = Some(dir);
         self.auto_cache = true;
         Ok(())
@@ -2057,12 +2089,7 @@ impl Source {
             return Ok(true);
         }
         // The wanted frame may still be queued in the background writer thread.
-        if self
-            .session
-            .as_ref()
-            .is_some_and(|s| s.current_frame() >= frame)
-            && let Some(writer) = self.writer.take()
-        {
+        if let Some(writer) = self.writer.take() {
             writer.finish().map_err(|e| anyhow::anyhow!(e))?;
             if cache::has_frame(&dir, frame) {
                 return Ok(true);
@@ -2104,11 +2131,18 @@ impl Source {
             .ok_or_else(|| anyhow::anyhow!("snow session is missing"))?;
         let solved = session.frame().map_err(|e| anyhow::anyhow!(e))?;
         self.stats = BaSnowStats::from(session.solver().stats());
+        self.record_contact();
         anyhow::ensure!(solved.frame == frame, "coupled snow frame mismatch");
         if self.cache_dir.is_some() {
             self.store(solved.clone())?;
         }
         self.coupled_cache.insert(frame, solved);
+        if self.cache_dir.is_some() && frame >= self.last_frame {
+            self.flush_writer_only()?;
+            self.release_gpu();
+        } else {
+            self.release_scratch();
+        }
         Ok(())
     }
 
@@ -2137,12 +2171,7 @@ impl Source {
         if cache::has_frame(&dir, frame) {
             return Ok(());
         }
-        if self
-            .session
-            .as_ref()
-            .is_some_and(|s| s.current_frame() >= frame)
-            && let Some(writer) = self.writer.take()
-        {
+        if let Some(writer) = self.writer.take() {
             writer.finish().map_err(|e| anyhow::anyhow!(e))?;
             if cache::has_frame(&dir, frame) {
                 return Ok(());
@@ -2159,8 +2188,14 @@ impl Source {
     }
 
     pub(crate) fn flush_writer(&mut self) -> anyhow::Result<()> {
-        if let Some(writer) = self.writer.take() {
-            writer.finish().map_err(|e| anyhow::anyhow!(e))?;
+        self.flush_writer_only()?;
+        // Once `.bsnow` frames are flushed to disk for persistence/rendering,
+        // release the live GPU session immediately so Cycles or another sim
+        // has the full VRAM budget.
+        if self.cache_dir.is_some() {
+            self.release_gpu();
+        } else {
+            self.release_scratch();
         }
         Ok(())
     }
@@ -2205,6 +2240,9 @@ impl Source {
     }
 
     fn restart(&mut self) -> anyhow::Result<()> {
+        // Drop any previous GPU session before allocating the replacement so
+        // two full solver allocations never overlap in VRAM.
+        self.release_gpu();
         self.session =
             Some(SnowSession::new(self.scene_config.clone()).map_err(|e| anyhow::anyhow!(e))?);
         Ok(())
@@ -2218,7 +2256,8 @@ impl Source {
         {
             self.restart()?;
         }
-        let cached = self.cache_dir.is_some();
+        let cache_key_dir = self.cache_key_dir();
+        let cached = cache_key_dir.is_some();
         let mut first = true;
         loop {
             let session = self
@@ -2232,16 +2271,29 @@ impl Source {
                 self.sim_steps += 1;
             }
             let current = session.current_frame();
-            // Without a cache nobody ever sees the frames on the way.
-            if current < target && !cached {
+            // Without a cache nobody ever sees the frames on the way; with a
+            // cache, skip re-meshing intermediate frames already on disk.
+            if current < target
+                && (!cached
+                    || cache_key_dir
+                        .as_deref()
+                        .is_some_and(|dir| cache::has_frame(dir, current)))
+            {
                 continue;
             }
             let frame = session.frame().map_err(|e| anyhow::anyhow!(e))?;
             self.stats = BaSnowStats::from(session.solver().stats());
+            self.record_contact();
             anyhow::ensure!(frame.frame == current, "snow session frame mismatch");
             if current == target {
                 if cached {
                     self.store(frame.clone())?;
+                }
+                if cached && current >= self.last_frame {
+                    self.flush_writer_only()?;
+                    self.release_gpu();
+                } else {
+                    self.release_scratch();
                 }
                 return Ok(frame);
             }
@@ -2259,12 +2311,7 @@ impl Source {
             return Ok(frame);
         }
         // The wanted frame may still be on its way to disk.
-        if self
-            .session
-            .as_ref()
-            .is_some_and(|s| s.current_frame() >= target)
-            && let Some(writer) = self.writer.take()
-        {
+        if let Some(writer) = self.writer.take() {
             writer.finish().map_err(|e| anyhow::anyhow!(e))?;
             if let Some(frame) = self.read_cached(target)? {
                 return Ok(frame);
@@ -2649,6 +2696,7 @@ fn finish_snow_source(
             rest_speed: c.rest_speed,
             rest_frames: c.rest_frames,
             measure_contact: c.measure_contact != 0,
+            ..Default::default()
         },
         covers,
         volumes,
@@ -2672,6 +2720,19 @@ fn finish_snow_source(
             let index = u32::try_from(d.film.snow.len()).map_err(|_| invalid("snow count"))?;
             d.film.snow.push(Arc::clone(source));
             return Ok(index);
+        }
+    }
+    // Release GPU memory from prior cached snow sources (and transient scratch
+    // from uncached ones) before registering a new simulation so multiple
+    // `s.snow()` calls do not accumulate idle VRAM in the same scene.
+    for existing in d.film.snow.iter().chain(prev_snow.iter()) {
+        if let Ok(mut guard) = existing.lock() {
+            if guard.cache_dir.is_some() {
+                let _ = guard.flush_writer_only();
+                guard.release_gpu();
+            } else {
+                guard.release_scratch();
+            }
         }
     }
     let index = u32::try_from(d.film.snow.len()).map_err(|_| invalid("snow count"))?;
@@ -3168,6 +3229,12 @@ pub unsafe extern "C" fn ba_scene_snow_contact(
                 .as_ref()
                 .filter(|s| s.solver().config().measure_contact)
                 .and_then(|s| s.solver().contact().get(solid as usize).copied())
+                .or_else(|| {
+                    source
+                        .last_contact
+                        .as_ref()
+                        .and_then(|c| c.get(solid as usize).copied())
+                })
                 .ok_or_else(|| {
                     invalid("no contact load: set measure_contact and solve this frame uncached")
                 })?;
@@ -4044,6 +4111,21 @@ mod tests {
         assert_ne!(back0, pos2);
         assert_eq!(steps_back, steps_forward);
         assert_eq!(cur_back, 0, "backward seek without cache rebuilds session");
+
+        // Solving through `last_frame` with a cache flushes `.bsnow` and drops
+        // the live GPU session immediately, while keeping stats and cached reads.
+        let (pos3, _, _, steps3, cur3) = surface_frame(s, 3);
+        assert!(!pos3.is_empty());
+        assert_eq!(steps3, 3);
+        assert_eq!(
+            cur3,
+            u32::MAX,
+            "cached snow source must release its GPU session once last_frame completes"
+        );
+        let (pos3_cached, _, _, steps3_cached, cur3_cached) = surface_frame(s, 3);
+        assert_eq!(pos3_cached.len(), pos3.len());
+        assert_eq!(steps3_cached, 3, "re-reading last_frame must hit .bsnow cache");
+        assert_eq!(cur3_cached, u32::MAX, "cache hit must not recreate GPU session");
 
         assert_eq!(unsafe { ba_scene_free(s3) }, BaStatus::Ok);
         assert_eq!(unsafe { ba_scene_free(s2) }, BaStatus::Ok);

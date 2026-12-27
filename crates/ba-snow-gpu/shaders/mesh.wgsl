@@ -34,6 +34,8 @@ struct Vertex {
 };
 
 const CLAIM: u32 = 0x80000000u;
+const FULL_BIT: u32 = 0x40000000u;
+const INSIDE_BIT: u32 = 0x20000000u;
 const RADIUS: f32 = 0.3;   // cells: snow reaches this far beyond a point
 const SUPPORT: f32 = 1.05; // cells
 const AIR: f32 = 1.0;
@@ -51,13 +53,45 @@ fn begin() {
   for (var i = 0u; i < 4u; i++) { atomicStore(&totals[i], 0u); }
 }
 
+// Marks 4^3 blocks whose every cell holds a full 8+ particle pack.
+@compute @workgroup_size(64)
+fn mark_full(@builtin(global_invocation_id) id: vec3<u32>) {
+  if (id.x >= full_keys[arrayLength(&full_keys) - 1u]) { return; }
+  let key = full_keys[id.x];
+  let slot = pages[key];
+  if (slot == 0u) { return; }
+  let base = (slot - 1u) * 64u;
+  if (cells[base + 64u] - cells[base] < 512u) { return; }
+  for (var c = 0u; c < 64u; c++) {
+    if (cells[base + c + 1u] - cells[base + c] < 8u) { return; }
+  }
+  atomicStore(&bricks[key], FULL_BIT);
+}
+
+// A full block surrounded by 26 full neighbours is strictly buried (> 4 cells
+// from any surface crossing), so it needs no 8^3 field/rough brick allocation.
+@compute @workgroup_size(64)
+fn mark_interior(@builtin(global_invocation_id) id: vec3<u32>) {
+  if (id.x >= full_keys[arrayLength(&full_keys) - 1u]) { return; }
+  let key = full_keys[id.x];
+  if ((atomicLoad(&bricks[key]) & FULL_BIT) == 0u) { return; }
+  let b = unpage(key, frame.pages.xyz);
+  for (var k = 0u; k < 27u; k++) {
+    if (k == 13u) { continue; }
+    let n = page_of(b + vec3(k % 3u, (k / 3u) % 3u, k / 9u) - 1u, frame.pages.xyz);
+    if ((atomicLoad(&bricks[n]) & FULL_BIT) == 0u) { return; }
+  }
+  atomicOr(&bricks[key], INSIDE_BIT);
+}
+
 @compute @workgroup_size(64)
 fn claim(@builtin(global_invocation_id) id: vec3<u32>) {
   if (id.x >= full_keys[arrayLength(&full_keys) - 1u]) { return; }
   let b = unpage(full_keys[id.x], frame.pages.xyz);
   for (var k = 0u; k < 27u; k++) {
     let key = page_of(b + vec3(k % 3u, (k / 3u) % 3u, k / 9u) - 1u, frame.pages.xyz);
-    if (atomicLoad(&bricks[key]) == 0u && atomicOr(&bricks[key], CLAIM) == 0u) {
+    let cur = atomicLoad(&bricks[key]);
+    if ((cur & (CLAIM | INSIDE_BIT)) == 0u && (atomicOr(&bricks[key], CLAIM) & (CLAIM | INSIDE_BIT)) == 0u) {
       let n = atomicAdd(&totals[0], 1u);
       if (n < brick_capacity()) { keys[n] = key; }
     }
@@ -155,7 +189,9 @@ fn relax(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) 
     let n = vec3(i % 10u, (i / 10u) % 10u, i / 100u) + 7u;
     let near = atomicLoad(&bricks[page_of(b + (n >> vec3(3u)) - 1u, frame.pages.xyz)]);
     var v = vec2(AIR, 0.0);
-    if (near != 0u && near <= brick_capacity()) {
+    if ((near & INSIDE_BIT) != 0u) {
+      v = vec2(-RADIUS, 8.0);
+    } else if (near != 0u && near <= brick_capacity()) {
       let l = n & vec3(7u);
       v = rough[(near - 1u) * 512u + l.x + 8u * (l.y + 8u * l.z)];
     }
@@ -183,6 +219,7 @@ fn relax(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) 
 fn sample_at(b: vec3<u32>, s: vec3<i32>) -> f32 {
   let n = vec3<u32>(s + 8);
   let slot = atomicLoad(&bricks[page_of(b + (n >> vec3(3u)) - 1u, frame.pages.xyz)]);
+  if ((slot & INSIDE_BIT) != 0u) { return -RADIUS; }
   if (slot == 0u || slot > brick_capacity()) { return AIR; }
   let l = n & vec3(7u);
   return field[(slot - 1u) * 512u + l.x + 8u * (l.y + 8u * l.z)];
@@ -375,6 +412,10 @@ fn emit_vertices(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation
     out.surface = pack4x8unorm(vec4(clamp(state.x * inv, 0.0, 1.0), clamp(state.yz * inv, vec2(0.0), vec2(1.0)), clamp(1.0 - near / 24.0, 0.0, 1.0)));
     let vel = speed * inv;
     out.velocity = array<u32, 2>(pack2x16float(vel.xy), pack2x16float(vec2(vel.z, 0.0)));
+    // Exact cube offset and low 7 bits of the owning block coordinate for
+    // rounding-free stitching across paged mesh slabs (unused when unpaged).
+    out.spare = c.x | (c.y << 3u) | (c.z << 6u)
+      | ((b.x & 127u) << 9u) | ((b.y & 127u) << 16u) | ((b.z & 127u) << 23u);
     vertices[at_v] = out;
   }
 }

@@ -32,7 +32,7 @@ pub use cover::CoverSkirt;
 pub use error::{SnowError, SnowResult};
 pub use mesher::apply_boundary_skirt;
 pub use session::{Cover, SnowSceneConfig, SnowSession, Surface, Volume, VolumeShape};
-pub use solver::{ContactLoad, SnowSolver, SnowStats};
+pub use solver::{ContactLoad, SnowSolver, SnowStats, SnowVramStats};
 pub use types::*;
 
 /// Fingerprint of the solver. Frames cached under another one are stale.

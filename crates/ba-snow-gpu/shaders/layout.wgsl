@@ -87,14 +87,16 @@ var<workgroup> lane: array<u32, 256>;
 @compute @workgroup_size(64)
 fn scan_bins(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
   let slot = wg.x + wg.y * ROW;
-  let own = atomicLoad(&bins[slot * 64u + li]);
+  if (slot >= grid_capacity()) { return; }
+  let live = slot < min(atomicLoad(&counters[2]), grid_capacity());
+  let own = select(0u, atomicLoad(&bins[slot * 64u + li]), live);
   lane[li] = own;
   workgroupBarrier();
   for (var s = 1u; s < 64u; s = s << 1u) {
     if ((li & s) != 0u) { lane[li] += lane[(li & ~(2u * s - 1u)) + s - 1u]; }
     workgroupBarrier();
   }
-  if (slot >= min(atomicLoad(&counters[2]), grid_capacity())) { return; }
+  if (!live) { return; }
   atomicStore(&bins[slot * 64u + li], lane[li] - own);
   if (li == 63u) { atomicStore(&tally[slot * 3u], lane[63]); }
 }

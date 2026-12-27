@@ -22,8 +22,26 @@
 @group(0) @binding(19) var<storage, read> lattice: array<f32>;
 @group(0) @binding(20) var<storage, read_write> chunks: array<u32>;
 @group(0) @binding(21) var<storage, read_write> args: array<vec4<u32>>;
+@group(0) @binding(22) var<storage, read_write> tile_wake: array<atomic<u32>>; // per 8^3-block macro-tile
 
 const CLAIM: u32 = 0x80000000u;
+
+// Marks every 4^3-block (16^3-cell) macro-tile within an `r`-block halo of `b`.
+// Used with `r = 2` for level-3 (wake_near + hold_ring) and `r = 1` for level-2
+// (hold_ring only), so level-1 frozen ghost blocks never pull in an extra ring.
+fn mark_tile_wake(b: vec3<u32>, r: u32) {
+  let td = (frame.pages.xyz + vec3(3u)) >> vec3(2u);
+  let lo = (b - min(b, vec3(r))) >> vec3(2u);
+  let hi = min((b + vec3(r)) >> vec3(2u), td - vec3(1u));
+  for (var z = lo.z; z <= hi.z; z++) {
+    for (var y = lo.y; y <= hi.y; y++) {
+      for (var x = lo.x; x <= hi.x; x++) {
+        let ti = x + td.x * (y + td.y * z);
+        if (atomicLoad(&tile_wake[ti]) == 0u) { atomicStore(&tile_wake[ti], 1u); }
+      }
+    }
+  }
+}
 fn capacity() -> u32 { return arrayLength(&keys) - 1u; }
 fn stamp(level: u32) -> u32 { return frame.control.x * 4u + level; }
 fn level_of(key: u32) -> u32 {
@@ -77,15 +95,20 @@ fn measure(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index
     if (atomicLoad(&stir[key]) < stamp(2u)) { atomicMax(&stir[key], stamp(2u)); }
     return;
   }
-  if (atomicLoad(&stir[key]) < stamp(3u)) { atomicMax(&stir[key], stamp(3u)); }
+  if (atomicLoad(&stir[key]) < stamp(3u) && atomicMax(&stir[key], stamp(3u)) < stamp(3u)) {
+    mark_tile_wake(unpage(key, frame.pages.xyz), 2u);
+  }
   let path = v * frame.wake.y / frame.origin_dx.w + 0.5 * frame.gravity.xyz * frame.wake.w * frame.wake.w;
   let steps = u32(ceil(length(path) / 3.0));
   let at = vec3<f32>(place_in[i].xyz) / FX;
   for (var s = 1u; s <= steps; s++) {
     let q = at + path * (f32(s) / f32(steps)) - 0.5;
     if (any(q < vec3(8.0)) || any(q >= vec3<f32>(frame.pages.xyz * 4u) - 8.0)) { break; }
-    let k = page_of(vec3<u32>(q) >> vec3(2u), frame.pages.xyz);
-    if (atomicLoad(&stir[k]) < stamp(3u)) { atomicMax(&stir[k], stamp(3u)); }
+    let kb = vec3<u32>(q) >> vec3(2u);
+    let k = page_of(kb, frame.pages.xyz);
+    if (atomicLoad(&stir[k]) < stamp(3u) && atomicMax(&stir[k], stamp(3u)) < stamp(3u)) {
+      mark_tile_wake(kb, 2u);
+    }
   }
 }
 
@@ -95,7 +118,8 @@ fn classify(@builtin(global_invocation_id) id: vec3<u32>) {
   if (i >= min(atomicLoad(&counters[4]), capacity())) { return; }
   let key = found[i];
   let dx = frame.origin_dx.w;
-  var moving = level_of(key) == 3u;
+  let flags = bitcast<u32>(frame.carry.w);
+  var moving = level_of(key) == 3u || (flags & 1u) != 0u;
   if (!moving) {
     let x = frame.origin_dx.xyz + (vec3<f32>(unpage(key, frame.pages.xyz)) * 4.0 + 2.5) * dx;
     let last = u32(frame.wake.w) - 1u;
@@ -112,11 +136,16 @@ fn classify(@builtin(global_invocation_id) id: vec3<u32>) {
   if (moving) {
     atomicStore(&busy[key], frame.control.x);
     atomicMax(&stir[key], stamp(3u));
+    mark_tile_wake(unpage(key, frame.pages.xyz), 2u);
   } else if (level_of(key) == 2u) {
     atomicStore(&busy[key], frame.control.x);
+    mark_tile_wake(unpage(key, frame.pages.xyz), 1u);
   } else {
     let seen = atomicLoad(&busy[key]);
-    if (seen != 0u && frame.control.x - seen < frame.control.y) { atomicMax(&stir[key], stamp(2u)); }
+    if (seen != 0u && frame.control.x - seen < frame.control.y) {
+      atomicMax(&stir[key], stamp(2u));
+      mark_tile_wake(unpage(key, frame.pages.xyz), 1u);
+    }
   }
 }
 
@@ -153,7 +182,9 @@ fn order(@builtin(global_invocation_id) id: vec3<u32>) {
 
 @compute @workgroup_size(256)
 fn zero_cells(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
-  atomicStore(&cells[(wg.x + wg.y * ROW) * 256u + li], 0u);
+  let g = wg.x + wg.y * ROW;
+  if (g >= arrayLength(&cells) / 256u) { return; }
+  atomicStore(&cells[g * 256u + li], 0u);
 }
 
 @compute @workgroup_size(256)
@@ -180,6 +211,7 @@ fn top_base() -> u32 { return arrayLength(&chunks) - 65536u; }
 @compute @workgroup_size(256)
 fn scan_cells(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
   let g = wg.x + wg.y * ROW;
+  if (g >= arrayLength(&cells) / 256u) { return; }
   let i = g * 256u + li;
   let own = atomicLoad(&cells[i]);
   lane[li] = own;
@@ -212,6 +244,7 @@ fn scan_top() {
 @compute @workgroup_size(256)
 fn scan_finish(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
   let g = wg.x + wg.y * ROW;
+  if (g >= arrayLength(&cells) / 256u) { return; }
   atomicAdd(&cells[g * 256u + li], chunks[g] + chunks[top_base() + g / 256u]);
 }
 
@@ -227,7 +260,25 @@ fn move_particles(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocatio
   place_out[to] = place_in[i];
   strain_a_out[to] = strain_a_in[i];
   strain_b_out[to] = vec4(sb.xyz, bitcast<f32>(attr));
-  motion_out[to] = select(vec4(0.0, 0.0, 0.0, motion_in[i].w), motion_in[i], level >= 2u);
+  let keep_motion = (bitcast<u32>(frame.carry.w) & 2u) != 0u;
+  motion_out[to] = select(vec4(0.0, 0.0, 0.0, motion_in[i].w), motion_in[i], level >= 2u || keep_motion);
+}
+
+// Counts exact 1-ring halo blocks around all active + ghost (level >= 1) blocks
+// after move_particles finishes reading `stir`, so the active grid is sized
+// tightly without over-allocating dense slabs or under-allocating sparse spray.
+const HALO_BIT: u32 = 0x80000000u;
+@compute @workgroup_size(64)
+fn count_halo(@builtin(global_invocation_id) id: vec3<u32>) {
+  let live_count = min(atomicLoad(&counters[5]), capacity());
+  if (id.x >= live_count) { return; }
+  let b = unpage(keys[id.x], frame.pages.xyz);
+  for (var k = 0u; k < 27u; k++) {
+    let n = page_of(b + vec3(k % 3u, (k / 3u) % 3u, k / 9u) - 1u, frame.pages.xyz);
+    if ((atomicLoad(&stir[n]) & HALO_BIT) == 0u && (atomicOr(&stir[n], HALO_BIT) & HALO_BIT) == 0u) {
+      atomicAdd(&counters[11], 1u);
+    }
+  }
 }
 
 @compute @workgroup_size(1)
