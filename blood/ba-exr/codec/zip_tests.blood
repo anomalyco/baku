@@ -1,0 +1,305 @@
+/// Runtime tests for OpenEXR RLE, ZIP/ZIPS, and PXR24 block codecs.
+namespace ba.exr
+
+priv fn assert_bytes(got: Vec<u8>, want: [u8]) {
+    assert got.len() == want.len()
+    let i: u64 = 0u64
+    while i < want.len() {
+        assert got[i] == want[i]
+        i += 1u64
+    }
+}
+
+priv fn pattern_bytes(seed: u32, n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let state: u32 = seed
+    let i: u64 = 0u64
+    while i < n {
+        state = ((state.to_u64() * 1_103_515_245u64 + 12_345u64) & 4_294_967_295u64).to_u32()
+        let v: u8 = if (i / 23u64) % 4u64 == 0u64 {
+            0x5au8
+        } else if (i / 7u64) % 5u64 == 0u64 {
+            0x00u8
+        } else {
+            ((state >> 16u32) & 0xffu32).to_u8()
+        }
+        out.push(v)
+        i += 1u64
+    }
+    out
+}
+
+priv fn synthetic_block(channels: [Channel], width: u32, height: u32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    let rows: u64 = height.to_u64()
+    let cols: u64 = width.to_u64()
+    let y: u64 = 0u64
+    while y < rows {
+        for c in channels {
+            let x: u64 = 0u64
+            while x < cols {
+                let idx: u64 = y * cols + x
+                match c.pixel_type {
+                    .Uint => {
+                        let v: u32 = ((idx * 2_654_435_761u64 + y * 97u64 + x * 13u64) & 4_294_967_295u64).to_u32()
+                        write_u32_le(mut out, v)
+                    },
+                    .Half => {
+                        let v: u16 = ((idx * 40_503u64 + y * 31u64 + x * 7u64) & 65_535u64).to_u16()
+                        write_u16_le(mut out, v)
+                    },
+                    .Float => {
+                        let v: u32 = ((idx * 2_246_822_519u64 + 0x3f80_0000u64 + y * 19u64) & 4_294_967_295u64).to_u32()
+                        write_u32_le(mut out, v)
+                    },
+                }
+                x += 1u64
+            }
+        }
+        y += 1u64
+    }
+    out
+}
+
+priv fn rle_error_of(input: [u8], raw_size: u64) -> Option<Error> {
+    try {
+        let _ = rle_decompress(input, raw_size)?
+        .None
+    } catch {
+        err => .Some(err)
+    }
+}
+
+priv fn zip_error_of(input: [u8], raw_size: u64) -> Option<Error> {
+    try {
+        let _ = zip_decompress(input, raw_size)?
+        .None
+    } catch {
+        err => .Some(err)
+    }
+}
+
+priv fn pxr24_compress_error_of(
+    input: [u8], channels: [Channel], width: u32, height: u32,
+) -> Option<Error> {
+    try {
+        let _ = pxr24_compress(input, channels, width, height)?
+        .None
+    } catch {
+        err => .Some(err)
+    }
+}
+
+priv fn pxr24_decompress_error_of(
+    input: [u8], channels: [Channel], width: u32, height: u32,
+) -> Option<Error> {
+    try {
+        let _ = pxr24_decompress(input, channels, width, height)?
+        .None
+    } catch {
+        err => .Some(err)
+    }
+}
+
+test "openexr zip reorder and predictor match the wire byte layout" {
+    let src: [u8] = b"\x01\x02\x03\x04\x05"
+    let want: [u8] = b"\x01\x82\x82\x7d\x82"
+    let reordered: Vec<u8> = zip_reorder_predict(src)?
+    assert_bytes(reordered, want)
+    let restored: Vec<u8> = zip_unpredict_unreorder(reordered.view_of())?
+    assert_bytes(restored, src)
+    let zeros: [u8] = [0u8, 0u8, 0u8, 0u8]
+    assert_bytes(zip_reorder_predict(zeros)?, b"\x00\x80\x80\x80")
+    assert_bytes(zip_unpredict_unreorder(b"\x00\x80\x80\x80")?, zeros)
+}
+
+test "rle golden output and round-trips over tiny, run, and noisy blocks" {
+    let zeros: [u8] = [0u8, 0u8, 0u8, 0u8]
+    let packed_zero: Vec<u8> = rle_compress(zeros)?
+    assert_bytes(packed_zero, b"\xff\x00\x02\x80")
+    assert_bytes(rle_decompress(packed_zero.view_of(), 4u64)?, zeros)
+
+    let sizes: [u64; 11] = [0u64, 1u64, 2u64, 3u64, 5u64, 126u64, 127u64, 128u64, 129u64, 255u64, 4096u64]
+    for n in sizes {
+        let raw: Vec<u8> = pattern_bytes(0x1234u32 + n.to_u32(), n)
+        let packed: Vec<u8> = rle_compress(raw.view_of())?
+        assert_bytes(rle_decompress(packed.view_of(), n)?, raw.view_of())
+    }
+    let runs: Vec<u8> = Vec.filled<u8>(1000u64, 0x7eu8)
+    let packed_runs: Vec<u8> = rle_compress(runs.view_of())?
+    assert packed_runs.len() < 32u64
+    assert_bytes(rle_decompress(packed_runs.view_of(), 1000u64)?, runs.view_of())
+
+    let noisy: Vec<u8> = pattern_bytes(0x9e37u32, 2048u64)
+    let packed_noisy: Vec<u8> = rle_compress(noisy.view_of())?
+    assert_bytes(rle_decompress(packed_noisy.view_of(), noisy.len())?, noisy.view_of())
+}
+
+test "zip round-trips multi-channel blocks and decodes a reference zlib stream" {
+    let src: [u8] = b"\x01\x02\x03\x04\x05"
+    let want_pre: [u8] = b"\x01\x82\x82\x7d\x82"
+    let wire: Vec<u8> = zlib_compress(want_pre)
+    assert_bytes(zip_decompress(wire.view_of(), 5u64)?, src)
+    let compressed: Vec<u8> = zip_compress(src)?
+    let inflated: Vec<u8> = zlib_decompress(compressed.view_of(), 5u64)?
+    assert_bytes(inflated, want_pre)
+
+    let channels: [Channel; 3] = [
+        Channel { name: "A", pixel_type: .Half },
+        Channel { name: "B", pixel_type: .Float },
+        Channel { name: "C", pixel_type: .Uint },
+    ]
+    let block: Vec<u8> = synthetic_block(channels, 19u32, 16u32)
+    let zip16: Vec<u8> = zip_compress(block.view_of())?
+    assert_bytes(zip_decompress(zip16.view_of(), block.len())?, block.view_of())
+
+    let line: Vec<u8> = synthetic_block(channels, 37u32, 1u32)
+    let zips1: Vec<u8> = zip_compress(line.view_of())?
+    assert_bytes(zip_decompress(zips1.view_of(), line.len())?, line.view_of())
+
+    let empty: [u8] = []
+    let packed_empty: Vec<u8> = zip_compress(empty)?
+    assert zip_decompress(packed_empty.view_of(), 0u64)?.is_empty()
+}
+
+test "pxr24 preserves half and uint blocks losslessly across rows and channels" {
+    let channels: [Channel; 3] = [
+        Channel { name: "A", pixel_type: .Half },
+        Channel { name: "B", pixel_type: .Uint },
+        Channel { name: "C", pixel_type: .Half },
+    ]
+    let block: Vec<u8> = synthetic_block(channels, 23u32, 5u32)
+    let compressed: Vec<u8> = pxr24_compress(block.view_of(), channels, 23u32, 5u32)?
+    assert pxr24_decompress(compressed.view_of(), channels, 23u32, 5u32)?.len() == block.len()
+    assert_bytes(pxr24_decompress(compressed.view_of(), channels, 23u32, 5u32)?, block.view_of())
+
+    let empty: [u8] = []
+    let packed_empty: Vec<u8> = pxr24_compress(empty, channels, 0u32, 0u32)?
+    assert pxr24_decompress(packed_empty.view_of(), channels, 0u32, 0u32)?.is_empty()
+}
+
+test "pxr24 writes msb-first delta byte planes and resets deltas per row and channel" {
+    let channels: [Channel; 2] = [
+        Channel { name: "A", pixel_type: .Half },
+        Channel { name: "B", pixel_type: .Uint },
+    ]
+    let row: [u8] = [
+        0x01, 0x00, 0x02, 0x00, 0x00, 0x00,
+        0x01, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00,
+    ]
+    let expected_row: [u8] = [
+        0x00, 0x00, 0xff, 0x01, 0x01, 0xfe,
+        0x00, 0x00, 0xff, 0x00, 0x00, 0xff, 0x00, 0x00, 0xff, 0x01, 0x02, 0xff,
+    ]
+    let block: Vec<u8> = Vec.new<u8>()
+    block.push_bytes(row)
+    block.push_bytes(row)
+    let expected: Vec<u8> = Vec.new<u8>()
+    expected.push_bytes(expected_row)
+    expected.push_bytes(expected_row)
+    let compressed: Vec<u8> = pxr24_compress(block.view_of(), channels, 3u32, 2u32)?
+    let inflated: Vec<u8> = zlib_decompress(compressed.view_of(), 36u64)?
+    assert_bytes(inflated, expected.view_of())
+    let reference_wire: Vec<u8> = zlib_compress(expected.view_of())
+    assert_bytes(pxr24_decompress(reference_wire.view_of(), channels, 3u32, 2u32)?, block.view_of())
+
+    let float_channel: [Channel; 1] = [Channel { name: "F", pixel_type: .Float }]
+    let float_raw: Vec<u8> = Vec.new<u8>()
+    write_u32_le(mut float_raw, 0x3f80_0000u32)
+    write_u32_le(mut float_raw, 0x4000_0000u32)
+    let float_expected: [u8] = [0x3f, 0x00, 0x80, 0x80, 0x00, 0x00]
+    let float_compressed: Vec<u8> = pxr24_compress(float_raw.view_of(), float_channel, 2u32, 1u32)?
+    let float_inflated: Vec<u8> = zlib_decompress(float_compressed.view_of(), 6u64)?
+    assert_bytes(float_inflated, float_expected)
+}
+
+test "pxr24 float reduction rounds to nearest even and preserves specials" {
+    let bits_cases: [u32; 20] = [
+        0x0000_0000u32, 0x8000_0000u32, 0x3f80_0000u32, 0x3f80_0080u32,
+        0x3f80_0180u32, 0x3fc0_0080u32, 0xbf80_0080u32, 0x7f7f_ffffu32,
+        0xff7f_ffffu32, 0x7f80_0000u32, 0xff80_0000u32, 0x7f80_0080u32,
+        0x7fc0_1234u32, 0xffc0_1234u32, 0x0000_0100u32, 0x0000_0180u32,
+        0x0000_0001u32, 0x0000_8000u32, 0x0080_0000u32, 0x8080_0000u32,
+    ]
+    let want_bits: [u32; 20] = [
+        0x0000_0000u32, 0x8000_0000u32, 0x3f80_0000u32, 0x3f80_0000u32,
+        0x3f80_0200u32, 0x3fc0_0000u32, 0xbf80_0000u32, 0x7f7f_ff00u32,
+        0xff7f_ff00u32, 0x7f80_0000u32, 0xff80_0000u32, 0x7f80_0100u32,
+        0x7fc0_1200u32, 0xffc0_1200u32, 0x0000_0100u32, 0x0000_0200u32,
+        0x0000_0000u32, 0x0000_8000u32, 0x0080_0000u32, 0x8080_0000u32,
+    ]
+    let raw: Vec<u8> = Vec.new<u8>()
+    for b in bits_cases {
+        write_u32_le(mut raw, b)
+    }
+    let channels: [Channel; 1] = [Channel { name: "F", pixel_type: .Float }]
+    let compressed: Vec<u8> = pxr24_compress(raw.view_of(), channels, 20u32, 1u32)?
+    let decoded: Vec<u8> = pxr24_decompress(compressed.view_of(), channels, 20u32, 1u32)?
+    let i: u64 = 0u64
+    while i < 20u64 {
+        let got: u32 = std.bytes.load_u32_le(decoded.view_of(), i * 4u64)
+        assert got == want_bits[i]
+        i += 1u64
+    }
+
+    let range_raw: Vec<u8> = Vec.new<u8>()
+    let originals: Vec<u32> = Vec.with_capacity<u32>(24u64)
+    let j: u64 = 0u64
+    while j < 24u64 {
+        let exp: u32 = 1u32 + ((j.to_u32() * 37u32 + 13u32) % 254u32)
+        let mant: u32 = ((j * 2_654_435_761u64 + 0x1234_5678u64) & 0x007f_ffffu64).to_u32()
+        let bits: u32 = (exp << 23u32) | mant
+        originals.push(bits)
+        write_u32_le(mut range_raw, bits)
+        j += 1u64
+    }
+    let range_wire: Vec<u8> = pxr24_compress(range_raw.view_of(), channels, 24u32, 1u32)?
+    let range_decoded: Vec<u8> = pxr24_decompress(range_wire.view_of(), channels, 24u32, 1u32)?
+    let k: u64 = 0u64
+    while k < 24u64 {
+        let original_bits: u32 = originals[k]
+        let decoded_bits: u32 = std.bytes.load_u32_le(range_decoded.view_of(), k * 4u64)
+        let original: f32 = std.f32.from_bits(original_bits)
+        let rounded: f32 = std.f32.from_bits(decoded_bits)
+        let diff: f32 = if rounded >= original { rounded - original } else { original - rounded }
+        let magnitude: f32 = if original < 0.0f32 { -original } else { original }
+        assert diff <= magnitude * 0.00004f32
+        k += 1u64
+    }
+}
+
+test "codecs reject truncated, corrupt, wrong-size, and subsampled inputs" {
+    assert rle_error_of(b"", 1u64) == .Some(Error.Truncated)
+    assert rle_error_of(b"\xff", 1u64) == .Some(Error.Truncated)
+    assert rle_error_of(b"\x03", 1u64) == .Some(Error.Truncated)
+    assert rle_error_of(b"\x05\x00", 1u64) == .Some(Error.CompressedSize)
+    assert rle_error_of(b"\xff\x00", 2u64) == .Some(Error.Truncated)
+    assert rle_error_of(b"\x02\x00", 1u64) == .Some(Error.CompressedSize)
+
+    let raw: [u8] = b"exr codec corruption checksum fixture data"
+    let compressed: Vec<u8> = zip_compress(raw)?
+    let cut: [u8] = compressed.view_of()[0..compressed.len() - 1u64]
+    assert zip_error_of(cut, raw.len()).is_some()
+    let flipped: Vec<u8> = compressed.clone()
+    let last: u64 = flipped.len() - 1u64
+    flipped[last] = flipped[last] ^ 0xffu8
+    assert zip_error_of(flipped.view_of(), raw.len()).is_some()
+    assert zip_error_of(compressed.view_of(), raw.len() + 1u64).is_some()
+    assert zip_error_of(compressed.view_of(), raw.len() - 1u64).is_some()
+
+    let channels: [Channel; 1] = [Channel { name: "A", pixel_type: .Half }]
+    let block: Vec<u8> = synthetic_block(channels, 8u32, 2u32)
+    let packed: Vec<u8> = pxr24_compress(block.view_of(), channels, 8u32, 2u32)?
+    let short: [u8] = packed.view_of()[0..packed.len() - 1u64]
+    assert pxr24_decompress_error_of(short, channels, 8u32, 2u32).is_some()
+    let bad: Vec<u8> = packed.clone()
+    bad[bad.len() - 1u64] = bad[bad.len() - 1u64] ^ 0xffu8
+    assert pxr24_decompress_error_of(bad.view_of(), channels, 8u32, 2u32).is_some()
+    let too_short_wire: Vec<u8> = zlib_compress(b"\x00\x00")
+    assert pxr24_decompress_error_of(too_short_wire.view_of(), channels, 8u32, 2u32).is_some()
+    assert pxr24_compress_error_of(b"\x00\x00", channels, 8u32, 2u32) == .Some(Error.Malformed)
+
+    let subsampled: [Channel; 1] = [Channel { name: "A", pixel_type: .Half, x_sampling: 2 }]
+    assert pxr24_compress_error_of(block.view_of(), subsampled, 8u32, 2u32) == .Some(Error.Unsupported)
+    assert pxr24_decompress_error_of(packed.view_of(), subsampled, 8u32, 2u32) == .Some(Error.Unsupported)
+}

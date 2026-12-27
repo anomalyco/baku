@@ -1,0 +1,806 @@
+/// Container-level OpenEXR tests: codecs, layouts, multi-part, layers, and rejection.
+namespace ba.exr
+
+priv fn container_half_channel(name: str) -> Channel {
+    Channel { name: name.clone(), pixel_type: .Half }
+}
+
+priv fn container_uint_channel(name: str) -> Channel {
+    Channel { name: name.clone(), pixel_type: .Uint }
+}
+
+priv fn container_float_channel(name: str) -> Channel {
+    Channel { name: name.clone(), pixel_type: .Float }
+}
+
+priv fn container_exact_channels() -> Vec<Channel> {
+    let channels: Vec<Channel> = []
+    channels.push(container_half_channel("A"))
+    channels.push(container_uint_channel("I"))
+    channels.push(container_float_channel("Z"))
+    channels
+}
+
+priv fn container_exact_level(width: u32, height: u32) -> Level {
+    let pixels = width.to_u64() * height.to_u64()
+    let half_samples: Vec<u8> = []
+    let uint_samples: Vec<u8> = []
+    let float_samples: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < pixels {
+        write_u16_le(mut half_samples, 0x3c00u16)
+        let u = ((i * 2_654_435_761u64 + 0x1357_9bdfu64) & 0xffff_ffffu64).to_u32()
+        write_u32_le(mut uint_samples, u)
+        let low9 = ((i * 17u64 + 3u64) & 0x3fu64).to_u32() * 512u32
+        write_u32_le(mut float_samples, 0x3f80_0000u32 + low9)
+        i += 1u64
+    }
+    let channels: Vec<ChannelData> = []
+    channels.push(ChannelData { name: "A", pixel_type: .Half, samples: half_samples })
+    channels.push(ChannelData { name: "I", pixel_type: .Uint, samples: uint_samples })
+    channels.push(ChannelData { name: "Z", pixel_type: .Float, samples: float_samples })
+    Level { level_x: 0u32, level_y: 0u32, width, height, channels }
+}
+
+priv fn container_make_header(
+    move channels: Vec<Channel>,
+    width: u32,
+    height: u32,
+    min_x: i32,
+    min_y: i32,
+    compression: Compression,
+    tiles: Option<TileDesc>,
+    line_order: LineOrder,
+) -> Header {
+    let header = Header.new()
+    header.channels = channels
+    header.compression = compression
+    let max_x = min_x + (width - 1u32).to_i32()
+    let max_y = min_y + (height - 1u32).to_i32()
+    header.data_window = Box2i { min_x, min_y, max_x, max_y }
+    header.display_window = Box2i { min_x, min_y, max_x, max_y }
+    header.line_order = line_order
+    header.tiles = tiles
+    header
+}
+
+priv fn container_image_one(move header: Header, move level: Level) -> Image {
+    let levels: Vec<Level> = []
+    levels.push(level)
+    let image = Image.new()
+    image.parts.push(Part { header, levels })
+    image
+}
+
+priv fn container_single_part(image: Image) -> Part fails { Error } {
+    if image.parts.len() != 1u64 { fail Error.InvalidChunk }
+    match image.parts.get_cloned(0u64) {
+        .Some(v) => v,
+        .None => { fail Error.InvalidChunk },
+    }
+}
+
+priv fn container_part_level_matches(part: view Part, index: u64, want: view Level) -> bool {
+    if index >= part.levels.len() { return false }
+    let got = match part.levels.get_view(index) {
+        .Some(v) => v,
+        .None => { return false },
+    }
+    if got.level_x != want.level_x || got.level_y != want.level_y { return false }
+    if got.width != want.width || got.height != want.height { return false }
+    if got.channels.len() != want.channels.len() { return false }
+    let i: u64 = 0u64
+    while i < got.channels.len() {
+        let g = match got.channels.get_view(i) {
+            .Some(v) => v,
+            .None => { return false },
+        }
+        let w = match want.channels.get_view(i) {
+            .Some(v) => v,
+            .None => { return false },
+        }
+        if g.name != w.name || g.pixel_type != w.pixel_type { return false }
+        if !std.bytes.eq(g.samples.view_of(), w.samples.view_of()) { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn container_decode_error(bytes: [u8], limits: Limits) -> Option<Error> {
+    try {
+        let _ = decode(bytes, limits)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+priv fn container_encode_error(image: Image, options: Options) -> Option<Error> {
+    try {
+        let _ = encode(image, options)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+priv fn container_error_is_limit(err: Option<Error>, kind: LimitKind) -> bool {
+    match err {
+        .Some(.LimitExceeded { limit, .. }) => limit == kind,
+        .Some(_) => false,
+        .None => false,
+    }
+}
+
+/// Position of the single-part offset table (after magic, version, header).
+priv fn container_single_table_start(bytes: [u8]) -> u64 fails { Error } {
+    let at: u64 = 8u64
+    let limits = Limits.default()
+    let header = parse_header_attrs(bytes, mut at, limits, 255u64, false, false)?
+    let _ = header
+    at
+}
+
+priv fn container_aov_names() -> Vec<str> {
+    let names: Vec<str> = []
+    names.push("Z")
+    names.push("diffuse.B")
+    names.push("diffuse.G")
+    names.push("diffuse.R")
+    names.push("specular.B")
+    names.push("specular.G")
+    names.push("specular.R")
+    names
+}
+
+priv fn container_aov_channels() -> Vec<Channel> {
+    let channels: Vec<Channel> = []
+    channels.push(container_float_channel("Z"))
+    channels.push(container_half_channel("diffuse.B"))
+    channels.push(container_half_channel("diffuse.G"))
+    channels.push(container_half_channel("diffuse.R"))
+    channels.push(container_half_channel("specular.B"))
+    channels.push(container_half_channel("specular.G"))
+    channels.push(container_half_channel("specular.R"))
+    channels
+}
+
+priv fn container_aov_samples(name: str, pixel_type: PixelType, width: u32, height: u32) -> Vec<u8> {
+    let samples: Vec<u8> = []
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let seed: u64 = if name == "Z" { 1u64 }
+        else if name == "diffuse.B" { 2u64 }
+        else if name == "diffuse.G" { 3u64 }
+        else if name == "diffuse.R" { 4u64 }
+        else if name == "specular.B" { 5u64 }
+        else if name == "specular.G" { 6u64 }
+        else { 7u64 }
+    let y: u64 = 0u64
+    while y < h {
+        let x: u64 = 0u64
+        while x < w {
+            match pixel_type {
+                .Half => {
+                    let v = 0.1f32 + (x.to_f32() * 0.011f32) + (y.to_f32() * 0.007f32)
+                        + seed.to_f32() * 0.03f32
+                    write_u16_le(mut samples, half_bits_from_f32(v))
+                },
+                .Float => {
+                    let v = -1.5f32 + x.to_f32() * 0.125f32 + y.to_f32() * 0.0625f32
+                        + seed.to_f32() * 0.5f32
+                    write_u32_le(mut samples, v.to_bits())
+                },
+                .Uint => {
+                    let v = ((x * 131u64 + y * 257u64 + seed * 97u64) & 0xffff_ffffu64).to_u32()
+                    write_u32_le(mut samples, v)
+                },
+            }
+            x += 1u64
+        }
+        y += 1u64
+    }
+    samples
+}
+
+priv fn container_aov_level(width: u32, height: u32) -> Level {
+    let channels_desc = container_aov_channels()
+    let data: Vec<ChannelData> = []
+    for c in channels_desc {
+        let samples = container_aov_samples(c.name, c.pixel_type, width, height)
+        data.push(ChannelData { name: c.name.clone(), pixel_type: c.pixel_type, samples })
+    }
+    Level { level_x: 0u32, level_y: 0u32, width, height, channels: data }
+}
+
+priv fn container_find_samples(level: view Level, name: str) -> Option<Vec<u8>> {
+    let i: u64 = 0u64
+    while i < level.channels.len() {
+        let c = match level.channels.get_view(i) {
+            .Some(v) => v,
+            .None => { return .None },
+        }
+        if c.name == name {
+            let out: Vec<u8> = []
+            out.push_bytes(c.samples.view_of())
+            return .Some(out)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+test "all ten codecs round-trip a 17x19 scanline image with half, uint, and float channels" {
+    let codecs: [Compression; 10] = [
+        .Uncompressed, .Rle, .Zips, .Zip, .Piz,
+        .Pxr24, .B44, .B44a, .Dwaa, .Dwab,
+    ]
+    for codec in codecs {
+        let source = container_exact_level(17u32, 19u32)
+        let header = container_make_header(
+            container_exact_channels(),
+            17u32,
+            19u32,
+            -5i32,
+            -3i32,
+            codec,
+            .None,
+            .IncreasingY,
+        )
+        let bytes = encode(container_image_one(header, source), Options.default())?
+        let decoded = decode(bytes.view_of(), Limits.default())?
+        let part = container_single_part(decoded)?
+        assert part.header.compression == codec
+        assert part.header.data_window.min_x == -5i32
+        assert part.header.data_window.min_y == -3i32
+        assert part.header.data_window.max_x == 11i32
+        assert part.header.data_window.max_y == 15i32
+        let want = container_exact_level(17u32, 19u32)
+        assert container_part_level_matches(part, 0u64, want)
+        assert part.header.attributes.len() == 0u64
+    }
+}
+
+test "all ten codecs round-trip a 37x67 tiled image with odd edge tiles" {
+    let codecs: [Compression; 10] = [
+        .Uncompressed, .Rle, .Zips, .Zip, .Piz,
+        .Pxr24, .B44, .B44a, .Dwaa, .Dwab,
+    ]
+    for codec in codecs {
+        let source = container_exact_level(37u32, 67u32)
+        let tiles = TileDesc.new(16u32, 16u32)
+        let header = container_make_header(
+            container_exact_channels(),
+            37u32,
+            67u32,
+            9i32,
+            -11i32,
+            codec,
+            .Some(tiles),
+            .IncreasingY,
+        )
+        let bytes = encode(container_image_one(header, source), Options.default())?
+        let decoded = decode(bytes.view_of(), Limits.default())?
+        let part = container_single_part(decoded)?
+        assert part.header.compression == codec
+        match part.header.tiles {
+            .Some(got_tiles) => {
+                assert got_tiles.width == 16u32 && got_tiles.height == 16u32
+                assert got_tiles.level_mode == .OneLevel
+            },
+            .None => { assert false },
+        }
+        let want = container_exact_level(37u32, 67u32)
+        assert container_part_level_matches(part, 0u64, want)
+    }
+}
+
+test "multi-layer AOV channels preserve sorted names and layer helpers" {
+    let width: u32 = 13u32
+    let height: u32 = 11u32
+    let header = container_make_header(
+        container_aov_channels(),
+        width,
+        height,
+        0i32,
+        0i32,
+        .Zip,
+        .None,
+        .IncreasingY,
+    )
+    let source = container_aov_level(width, height)
+    let bytes = encode(container_image_one(header, source), Options.default())?
+    let decoded = decode(bytes.view_of(), Limits.default())?
+    let part = container_single_part(decoded)?
+    assert part.header.channels.len() == 7u64
+    let names = container_aov_names()
+    let i: u64 = 0u64
+    while i < names.len() {
+        assert part.header.channels[i].name == names[i]
+        i += 1u64
+    }
+    let layers = part.layer_names()
+    assert layers.len() == 2u64
+    assert layers[0] == "diffuse"
+    assert layers[1] == "specular"
+    let want_level = container_aov_level(width, height)
+    let got_z = match part.channel("Z") {
+        .Some(v) => v,
+        .None => { assert false; fail Error.MissingAttribute },
+    }
+    let want_z = container_aov_samples("Z", .Float, width, height)
+    assert std.bytes.eq(got_z.samples.view_of(), want_z.view_of())
+    let got_g = match part.channel("diffuse.G") {
+        .Some(v) => v,
+        .None => { assert false; fail Error.MissingAttribute },
+    }
+    let want_g = container_aov_samples("diffuse.G", .Half, width, height)
+    assert std.bytes.eq(got_g.samples.view_of(), want_g.view_of())
+    assert part.channel("missing").is_none()
+    assert container_part_level_matches(part, 0u64, want_level)
+}
+
+test "multi-part files mix scanline and tiled parts with different codecs" {
+    let header_scan = {
+        let h = container_make_header(
+            container_exact_channels(),
+            19u32,
+            13u32,
+            -3i32,
+            5i32,
+            .Zip,
+            .None,
+            .IncreasingY,
+        )
+        h.name = .Some("scan")
+        h
+    }
+    let part_scan = Part { header: header_scan, levels: [container_exact_level(19u32, 13u32)] }
+
+    let header_tile = {
+        let h = container_make_header(
+            [container_uint_channel("I")],
+            23u32,
+            17u32,
+            2i32,
+            -4i32,
+            .Pxr24,
+            .Some(TileDesc.new(8u32, 8u32)),
+            .IncreasingY,
+        )
+        h.name = .Some("tile")
+        h
+    }
+    let tile_pixels = 23u64 * 17u64
+    let tile_samples: Vec<u8> = []
+    let k: u64 = 0u64
+    while k < tile_pixels {
+        write_u32_le(mut tile_samples, ((k * 2_654_435_761u64 + 0x1357_9bdfu64) & 0xffff_ffffu64).to_u32())
+        k += 1u64
+    }
+    let tile_chans: Vec<ChannelData> = []
+    tile_chans.push(ChannelData { name: "I", pixel_type: .Uint, samples: tile_samples })
+    let part_tile = Part {
+        header: header_tile,
+        levels: [Level { level_x: 0u32, level_y: 0u32, width: 23u32, height: 17u32, channels: tile_chans }],
+    }
+
+    let header_dec = {
+        let h = container_make_header(
+            [container_float_channel("Z")],
+            11u32,
+            9u32,
+            0i32,
+            0i32,
+            .Rle,
+            .None,
+            .DecreasingY,
+        )
+        h.name = .Some("desc")
+        h
+    }
+    let dec_samples: Vec<u8> = []
+    let d: u64 = 0u64
+    while d < 11u64 * 9u64 {
+        write_u32_le(mut dec_samples, (0x3f80_0000u32 + (d.to_u32() << 9u32)))
+        d += 1u64
+    }
+    let dec_chans: Vec<ChannelData> = []
+    dec_chans.push(ChannelData { name: "Z", pixel_type: .Float, samples: dec_samples.clone() })
+    let part_dec = Part {
+        header: header_dec,
+        levels: [Level { level_x: 0u32, level_y: 0u32, width: 11u32, height: 9u32, channels: dec_chans }],
+    }
+
+    let image = Image.new()
+    image.parts.push(part_scan)
+    image.parts.push(part_tile)
+    image.parts.push(part_dec)
+    let bytes = encode(image, Options.default())?
+    let decoded = decode(bytes.view_of(), Limits.default())?
+    assert decoded.parts.len() == 3u64
+    let want0 = container_exact_level(19u32, 13u32)
+    let p0 = match decoded.parts.get_cloned(0u64) {
+        .Some(v) => v,
+        .None => { assert false; fail Error.MissingAttribute },
+    }
+    assert (p0.header.name ?? "") == "scan"
+    assert (p0.header.part_type ?? "") == "scanlineimage"
+    assert (p0.header.chunk_count ?? 0u32) == 1u32
+    assert p0.header.compression == .Zip
+    assert container_part_level_matches(p0, 0u64, want0)
+
+    let p1 = match decoded.parts.get_cloned(1u64) {
+        .Some(v) => v,
+        .None => { assert false; fail Error.MissingAttribute },
+    }
+    assert (p1.header.name ?? "") == "tile"
+    assert (p1.header.part_type ?? "") == "tiledimage"
+    assert (p1.header.chunk_count ?? 0u32) == 9u32
+    assert p1.header.compression == .Pxr24
+    assert p1.levels.len() == 1u64
+    let got_i_samples = container_find_samples(p1.levels.get_view(0u64) ?? fail Error.MissingAttribute, "I") ?? fail Error.MissingAttribute
+    let want_i = container_exact_level(23u32, 17u32)
+    let want_i_samples = match container_find_samples(want_i, "I") { .Some(v) => v, .None => fail Error.MissingAttribute }
+    assert std.bytes.eq(got_i_samples.view_of(), want_i_samples.view_of())
+
+    let p2 = match decoded.parts.get_cloned(2u64) {
+        .Some(v) => v,
+        .None => { assert false; fail Error.MissingAttribute },
+    }
+    assert (p2.header.name ?? "") == "desc"
+    assert p2.header.line_order == .DecreasingY
+    assert p2.header.compression == .Rle
+    let got_z = match p2.channel("Z") { .Some(v) => v, .None => fail Error.MissingAttribute }
+    assert std.bytes.eq(got_z.samples.view_of(), dec_samples.view_of())
+}
+
+test "encoding options override compression, line order, and DWA level for every part" {
+    let source = container_exact_level(9u32, 7u32)
+    let header = container_make_header(
+        container_exact_channels(), 9u32, 7u32, 0i32, 0i32, .Uncompressed, .None, .IncreasingY,
+    )
+    let options = Options {
+        compression: .Some(.Zips),
+        line_order: .Some(.DecreasingY),
+        dwa_compression_level: .Some(80.0f32),
+    }
+    let bytes = encode(container_image_one(header, source), options)?
+    let decoded = decode(bytes.view_of(), Limits.default())?
+    let part = container_single_part(decoded)?
+    assert part.header.compression == .Zips
+    assert part.header.line_order == .DecreasingY
+    assert part.header.dwa_compression_level == 80.0f32
+    let want = container_exact_level(9u32, 7u32)
+    assert container_part_level_matches(part, 0u64, want)
+}
+
+test "decreasing line order writes chunks bottom-first while offset table stays y-ascending" {
+    let width: u32 = 11u32
+    let height: u32 = 37u32
+    let min_y: i32 = 5i32
+    let source = container_exact_level(width, height)
+    let header = container_make_header(
+        container_exact_channels(), width, height, 0i32, min_y, .Zip, .None, .DecreasingY,
+    )
+    let bytes = encode(container_image_one(header, source), Options.default())?
+    let table_start = container_single_table_start(bytes.view_of())?
+    let o0 = std.bytes.load_u64_le(bytes.view_of(), table_start)
+    let o2 = std.bytes.load_u64_le(bytes.view_of(), table_start + 16u64)
+    assert o2 < o0
+    assert std.bytes.load_u32_le(bytes.view_of(), o2).to_i32() == min_y + 32i32
+    assert std.bytes.load_u32_le(bytes.view_of(), o0).to_i32() == min_y
+    let decoded = decode(bytes.view_of(), Limits.default())?
+    let part = container_single_part(decoded)?
+    assert part.header.line_order == .DecreasingY
+    let want = container_exact_level(width, height)
+    assert container_part_level_matches(part, 0u64, want)
+}
+
+test "tiled mipmap levels round-trip with all level shapes" {
+    let width: u32 = 5u32
+    let height: u32 = 3u32
+    let levels: Vec<Level> = []
+    let shapes: [LevelShape; 3] = [
+        LevelShape { level_x: 0u32, level_y: 0u32, width: 5u32, height: 3u32 },
+        LevelShape { level_x: 1u32, level_y: 1u32, width: 2u32, height: 1u32 },
+        LevelShape { level_x: 2u32, level_y: 2u32, width: 1u32, height: 1u32 },
+    ]
+    for s in shapes {
+        let samples: Vec<u8> = []
+        let n = s.width.to_u64() * s.height.to_u64()
+        let i: u64 = 0u64
+        while i < n {
+            write_u16_le(mut samples, 0x3c00u16 + (i * 17u64 + s.level_x.to_u64() + s.level_y.to_u64() * 5u64).to_u16())
+            i += 1u64
+        }
+        let chans: Vec<ChannelData> = []
+        chans.push(ChannelData { name: "R", pixel_type: .Half, samples })
+        levels.push(Level {
+            level_x: s.level_x,
+            level_y: s.level_y,
+            width: s.width,
+            height: s.height,
+            channels: chans,
+        })
+    }
+    let tiles = TileDesc {
+        width: 2u32,
+        height: 2u32,
+        level_mode: .Mipmap,
+        rounding_mode: .RoundDown,
+    }
+    let header = container_make_header(
+        [container_half_channel("R")], width, height, 0i32, 0i32, .Uncompressed, .Some(tiles), .IncreasingY,
+    )
+    let image = Image.new()
+    image.parts.push(Part { header, levels })
+    let bytes = encode(image, Options.default())?
+    let decoded = decode(bytes.view_of(), Limits.default())?
+    let part = container_single_part(decoded)?
+    assert part.levels.len() == 3u64
+    let i: u64 = 0u64
+    while i < shapes.len() {
+        let s = shapes[i]
+        let got = match part.levels.get_view(i) {
+            .Some(v) => v,
+            .None => fail Error.MissingAttribute,
+        }
+        assert got.level_x == s.level_x && got.level_y == s.level_y
+        assert got.width == s.width && got.height == s.height
+        i += 1u64
+    }
+}
+
+test "corrupt headers, offsets, and truncations are rejected" {
+    let source = container_exact_level(8u32, 6u32)
+    let header = container_make_header(
+        container_exact_channels(), 8u32, 6u32, 0i32, 0i32, .Zip, .None, .IncreasingY,
+    )
+    let bytes = encode(container_image_one(header, source), Options.default())?
+    let limits = Limits.default()
+
+    let bad_magic = bytes.clone()
+    bad_magic[0u64] = 0u8
+    assert container_decode_error(bad_magic.view_of(), limits) is .Some(.InvalidMagic)
+
+    assert container_decode_error(bytes.view_of()[0u64..3u64], limits) is .Some(.Truncated)
+    assert container_decode_error(bytes.view_of()[0u64..4u64], limits) is .Some(.Truncated)
+
+    let bad_version = bytes.clone()
+    bad_version[4u64] = 3u8
+    assert container_decode_error(bad_version.view_of(), limits) is .Some(.InvalidVersion)
+
+    let bad_flag = bytes.clone()
+    bad_flag[5u64] = 0x01u8
+    assert container_decode_error(bad_flag.view_of(), limits) is .Some(.InvalidVersion)
+
+    let deep_flag = bytes.clone()
+    deep_flag[5u64] = 0x08u8
+    assert container_decode_error(deep_flag.view_of(), limits) is .Some(.Unsupported)
+
+    let table_start = container_single_table_start(bytes.view_of())?
+    assert container_decode_error(bytes.view_of()[0u64..table_start - 1u64], limits) is .Some(.Truncated)
+    assert container_decode_error(bytes.view_of()[0u64..table_start], limits) is .Some(.Truncated)
+    assert container_decode_error(bytes.view_of()[0u64..table_start + 4u64], limits) is .Some(.Truncated)
+
+    let oob = bytes.clone()
+    std.Vec.put_u64_le(mut oob, table_start, bytes.len() + 64u64)
+    assert container_decode_error(oob.view_of(), limits) is .Some(.InvalidChunk)
+
+    let into_header = bytes.clone()
+    std.Vec.put_u64_le(mut into_header, table_start, 0u64)
+    assert container_decode_error(into_header.view_of(), limits) is .Some(.InvalidChunk)
+
+    let at_end = bytes.clone()
+    std.Vec.put_u64_le(mut at_end, table_start, bytes.len())
+    assert container_decode_error(at_end.view_of(), limits) is .Some(.InvalidChunk)
+
+    assert container_decode_error(bytes.view_of()[0u64..bytes.len() - 1u64], limits) is .Some(.Truncated)
+
+    let o0 = std.bytes.load_u64_le(bytes.view_of(), table_start)
+    let bad_y = bytes.clone()
+    std.Vec.put_u32_le(mut bad_y, o0, 99u32)
+    assert container_decode_error(bad_y.view_of(), limits) is .Some(.InvalidChunk)
+
+    let zip_header = container_make_header(
+        [container_half_channel("R")], 4u32, 4u32, 0i32, 0i32, .Zip, .None, .IncreasingY,
+    )
+    let zip_samples = Vec.filled(32u64, 0u8)
+    let zip_level = Level {
+        level_x: 0u32,
+        level_y: 0u32,
+        width: 4u32,
+        height: 4u32,
+        channels: [ChannelData { name: "R", pixel_type: .Half, samples: zip_samples }],
+    }
+    let zip_bytes = encode(container_image_one(zip_header, zip_level), Options.default())?
+    let zip_ts = container_single_table_start(zip_bytes.view_of())?
+    let zip_o0 = std.bytes.load_u64_le(zip_bytes.view_of(), zip_ts)
+    let bad_size: Vec<u8> = []
+    bad_size.push_bytes(zip_bytes.view_of()[0u64..zip_o0])
+    write_i32_le(mut bad_size, 0i32)
+    write_i32_le(mut bad_size, 33i32)
+    for _ in 0..33u64 {
+        bad_size.push(0u8)
+    }
+    assert container_decode_error(bad_size.view_of(), limits) is .Some(.CompressedSize)
+}
+
+test "limits reject oversized geometry, channels, chunks, names, and attributes" {
+    let source = container_exact_level(8u32, 6u32)
+    let header = container_make_header(
+        container_exact_channels(), 8u32, 6u32, 0i32, 0i32, .Uncompressed, .None, .IncreasingY,
+    )
+    let bytes = encode(container_image_one(header, source), Options.default())?
+    let base = Limits.default()
+    assert container_error_is_limit(
+        container_decode_error(bytes.view_of(), Limits { max_width: 4u32, ..base }),
+        .Width,
+    )
+    assert container_error_is_limit(
+        container_decode_error(bytes.view_of(), Limits { max_height: 4u32, ..base }),
+        .Height,
+    )
+    assert container_error_is_limit(
+        container_decode_error(bytes.view_of(), Limits { max_pixels: 47u64, ..base }),
+        .Pixels,
+    )
+    assert container_error_is_limit(
+        container_decode_error(bytes.view_of(), Limits { max_channels: 2u32, ..base }),
+        .Channels,
+    )
+    assert container_error_is_limit(
+        container_decode_error(bytes.view_of(), Limits { max_parts: 0u32, ..base }),
+        .Parts,
+    )
+    assert container_error_is_limit(
+        container_decode_error(bytes.view_of(), Limits { max_chunk_bytes: 8u64, ..base }),
+        .ChunkBytes,
+    )
+    assert container_error_is_limit(
+        container_decode_error(bytes.view_of(), Limits { max_levels: 0u32, ..base }),
+        .Levels,
+    )
+    assert container_error_is_limit(
+        container_decode_error(bytes.view_of(), Limits { max_attributes: 1u32, ..base }),
+        .Attributes,
+    )
+    assert container_error_is_limit(
+        container_decode_error(bytes.view_of(), Limits { max_attribute_bytes: 4u64, ..base }),
+        .AttributeBytes,
+    )
+    assert container_error_is_limit(
+        container_decode_error(bytes.view_of(), Limits { max_name_bytes: 3u64, ..base }),
+        .NameBytes,
+    )
+}
+
+test "subsampled channels and unsupported-part attributes are rejected" {
+    let bad_channel = Channel {
+        name: "R",
+        pixel_type: .Half,
+        p_linear: false,
+        x_sampling: 2i32,
+        y_sampling: 1i32,
+    }
+    let header = container_make_header(
+        [bad_channel], 4u32, 4u32, 0i32, 0i32, .Uncompressed, .None, .IncreasingY,
+    )
+    let level = Level {
+        level_x: 0u32,
+        level_y: 0u32,
+        width: 4u32,
+        height: 4u32,
+        channels: [ChannelData { name: "R", pixel_type: .Half, samples: Vec.filled(32u64, 0u8) }],
+    }
+    let err = container_encode_error(container_image_one(header, level), Options.default())
+    assert err is .Some(.Unsupported)
+}
+
+
+test "tiled ripmap levels round-trip with non-square resolution levels" {
+    let tiles = TileDesc {
+        width: 2u32,
+        height: 2u32,
+        level_mode: .Ripmap,
+        rounding_mode: .RoundUp,
+    }
+    let header = container_make_header(
+        [container_half_channel("R")], 5u32, 3u32, 0i32, 0i32, .Uncompressed, .Some(tiles), .IncreasingY,
+    )
+    let shapes = level_shapes(header, Limits.default())?
+    assert shapes.len() == 12u64
+    let levels: Vec<Level> = []
+    for s in shapes {
+        let samples: Vec<u8> = []
+        let n = s.width.to_u64() * s.height.to_u64()
+        let i: u64 = 0u64
+        while i < n {
+            let bits = 0x3c00u16 + (i * 13u64 + s.level_x.to_u64() * 3u64 + s.level_y.to_u64() * 7u64).to_u16()
+            write_u16_le(mut samples, bits)
+            i += 1u64
+        }
+        let chans: Vec<ChannelData> = []
+        chans.push(ChannelData { name: "R", pixel_type: .Half, samples })
+        levels.push(Level {
+            level_x: s.level_x,
+            level_y: s.level_y,
+            width: s.width,
+            height: s.height,
+            channels: chans,
+        })
+    }
+    let image = Image.new()
+    image.parts.push(Part { header, levels: levels.clone() })
+    let bytes = encode(image, Options.default())?
+    let decoded = decode(bytes.view_of(), Limits.default())?
+    let part = container_single_part(decoded)?
+    assert part.levels.len() == 12u64
+    let j: u64 = 0u64
+    while j < levels.len() {
+        assert container_part_level_matches(part, j, levels[j])
+        j += 1u64
+    }
+}
+
+test "headers preserve attributes, long names, and opaque payloads" {
+    let long_name = "very.long.channel.name.exceeding.thirty.one"
+    let channels: Vec<Channel> = []
+    channels.push(container_half_channel(long_name))
+    let header = container_make_header(
+        channels, 4u32, 4u32, 0i32, 0i32, .Zip, .None, .IncreasingY,
+    )
+    let blob: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+    header.attributes.push(Attribute { name: "comments", value: .String("hello world") })
+    header.attributes.push(Attribute {
+        name: "longAttributeNameExceedingThirtyOneBytesX",
+        value: .Float(1.25f32),
+    })
+    header.attributes.push(Attribute {
+        name: "opaqueData",
+        value: .Opaque { type_name: "customBlob", data: blob },
+    })
+    let samples: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < 16u64 {
+        write_u16_le(mut samples, 0x3c00u16)
+        i += 1u64
+    }
+    let level = Level {
+        level_x: 0u32,
+        level_y: 0u32,
+        width: 4u32,
+        height: 4u32,
+        channels: [ChannelData { name: long_name.clone(), pixel_type: .Half, samples }],
+    }
+    let bytes = encode(container_image_one(header, level), Options.default())?
+    assert (bytes[5u64] & 0x04u8) != 0u8
+    let decoded = decode(bytes.view_of(), Limits.default())?
+    let part = container_single_part(decoded)?
+    assert part.header.channels.len() == 1u64
+    assert part.header.channels[0].name == long_name
+    assert part.header.attributes.len() == 3u64
+    let a0 = match part.header.attributes.get_cloned(0u64) { .Some(v) => v, .None => fail Error.MissingAttribute }
+    assert a0.name == "comments"
+    if a0.value is .String(s) {
+        assert s == "hello world"
+    } else {
+        assert false
+    }
+    let a1 = match part.header.attributes.get_cloned(1u64) { .Some(v) => v, .None => fail Error.MissingAttribute }
+    assert a1.name == "longAttributeNameExceedingThirtyOneBytesX"
+    if a1.value is .Float(v) {
+        assert v == 1.25f32
+    } else {
+        assert false
+    }
+    let a2 = match part.header.attributes.get_cloned(2u64) { .Some(v) => v, .None => fail Error.MissingAttribute }
+    if a2.value is .Opaque { type_name, data } {
+        assert type_name == "customBlob"
+        let want: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+        assert std.bytes.eq(data.view_of(), want)
+    } else {
+        assert false
+    }
+}

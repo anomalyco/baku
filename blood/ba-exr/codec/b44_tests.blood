@@ -1,0 +1,329 @@
+/// Unit tests for the OpenEXR B44 and B44a block codecs.
+namespace ba.exr
+
+priv fn b44_put_u16_le(mut raw: Vec<u8>, off: u64, v: u16) {
+    raw[off] = (v & 0xffu16).to_u8()
+    raw[off + 1u64] = (v >> 8u16).to_u8()
+}
+
+priv fn b44_put_u32_le(mut raw: Vec<u8>, off: u64, v: u32) {
+    raw[off] = (v & 0xffu32).to_u8()
+    raw[off + 1u64] = ((v >> 8u32) & 0xffu32).to_u8()
+    raw[off + 2u64] = ((v >> 16u32) & 0xffu32).to_u8()
+    raw[off + 3u64] = ((v >> 24u32) & 0xffu32).to_u8()
+}
+
+priv fn b44_half_channel(name: str, p_linear: bool) -> Channel {
+    Channel { name: name.clone(), pixel_type: .Half, p_linear: p_linear, x_sampling: 1, y_sampling: 1 }
+}
+
+priv fn b44_compress_error(
+    input: [u8], channels: [Channel], width: u32, height: u32, mode: B44Mode,
+) -> Option<Error> {
+    let result: Result<Vec<u8>, Error> = try {
+        .Ok(b44_compress(input, channels, width, height, mode)?)
+    } catch {
+        e => .Err(e)
+    }
+    match result {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e),
+    }
+}
+
+priv fn b44_decompress_error(
+    input: [u8], channels: [Channel], width: u32, height: u32,
+) -> Option<Error> {
+    let result: Result<Vec<u8>, Error> = try {
+        .Ok(b44_decompress(input, channels, width, height)?)
+    } catch {
+        e => .Err(e)
+    }
+    match result {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e),
+    }
+}
+
+priv fn b44_half_f32(raw: [u8], off: u64) -> f64 {
+    f32_from_half_bits(std.bytes.load_u16_le(raw, off)).to_f64()
+}
+
+test "B44A stores constant half blocks in three flat bytes and both modes round-trip" {
+    let channels: [Channel; 1] = [Channel { name: "Y", pixel_type: .Half }]
+    let raw: Vec<u8> = Vec.filled<u8>(32, 0u8)
+    for i in 0..16u64 {
+        b44_put_u16_le(mut raw, i * 2u64, 0x3c00u16)
+    }
+    let b44a: Vec<u8> = b44_compress(raw.view_of(), channels, 4, 4, .Flat)?
+    assert b44a.len() == 3u64
+    assert b44a[0] == 0xbcu8 && b44a[1] == 0x00u8 && b44a[2] == 0xfcu8
+    let got_a: Vec<u8> = b44_decompress(b44a.view_of(), channels, 4, 4)?
+    assert std.bytes.eq(got_a.view_of(), raw.view_of())
+
+    let b44: Vec<u8> = b44_compress(raw.view_of(), channels, 4, 4, .Standard)?
+    assert b44.len() == 14u64
+    assert b44[0] == 0xbcu8 && b44[1] == 0x00u8 && b44[2] == 0x02u8
+    let got_s: Vec<u8> = b44_decompress(b44.view_of(), channels, 4, 4)?
+    assert std.bytes.eq(got_s.view_of(), raw.view_of())
+}
+
+test "B44 replaces infinities and NaNs with zero and preserves signed zero and negative values" {
+    let channels: [Channel; 1] = [Channel { name: "Y", pixel_type: .Half }]
+    let cases: [(u16, u16); 9] = [
+        (0x3c00u16, 0x3c00u16),
+        (0xbc00u16, 0xbc00u16),
+        (0x0000u16, 0x0000u16),
+        (0x8000u16, 0x8000u16),
+        (0x7c00u16, 0x0000u16),
+        (0xfc00u16, 0x0000u16),
+        (0x7e00u16, 0x0000u16),
+        (0xffffu16, 0x0000u16),
+        (0xfbffu16, 0xfbffu16),
+    ]
+    for (bits, want) in cases {
+        let raw: Vec<u8> = Vec.filled<u8>(32, 0u8)
+        for i in 0..16u64 {
+            b44_put_u16_le(mut raw, i * 2u64, bits)
+        }
+        let comp: Vec<u8> = b44_compress(raw.view_of(), channels, 4, 4, .Flat)?
+        assert comp.len() == 3u64
+        let out: Vec<u8> = b44_decompress(comp.view_of(), channels, 4, 4)?
+        for i in 0..16u64 {
+            assert std.bytes.load_u16_le(out, i * 2u64) == want
+        }
+    }
+
+    let raw: Vec<u8> = Vec.filled<u8>(32, 0u8)
+    for i in 0..16u64 {
+        let v: f32 = -2.0f32 + i.to_f32() * 0.0625f32
+        b44_put_u16_le(mut raw, i * 2u64, half_bits_from_f32(v))
+    }
+    let comp: Vec<u8> = b44_compress(raw.view_of(), channels, 4, 4, .Standard)?
+    assert comp.len() == 14u64
+    let out: Vec<u8> = b44_decompress(comp.view_of(), channels, 4, 4)?
+    for i in 0..16u64 {
+        let a: f64 = b44_half_f32(raw.view_of(), i * 2u64)
+        let b: f64 = b44_half_f32(out.view_of(), i * 2u64)
+        assert std.f64.is_finite(b)
+        assert std.f64.abs(a - b) < 0.02f64
+        assert b < 0.0f64
+    }
+}
+
+test "B44 compresses a smooth half gradient with bounded error and PSNR" {
+    let width: u32 = 37u32
+    let height: u32 = 29u32
+    let w: u64 = width.to_u64()
+    let h: u64 = height.to_u64()
+    let raw: Vec<u8> = Vec.filled<u8>(w * h * 2u64, 0u8)
+    for y in 0..h {
+        for x in 0..w {
+            let v: f32 = 0.25f32 + x.to_f32() * 0.04f32 + y.to_f32() * 0.03f32
+            b44_put_u16_le(mut raw, (y * w + x) * 2u64, half_bits_from_f32(v))
+        }
+    }
+    let channels: [Channel; 1] = [Channel { name: "Y", pixel_type: .Half }]
+    let comp: Vec<u8> = b44_compress(raw.view_of(), channels, width, height, .Standard)?
+    assert comp.len() < raw.len()
+    let out: Vec<u8> = b44_decompress(comp.view_of(), channels, width, height)?
+    assert out.len() == raw.len()
+
+    let sse: f64 = 0.0f64
+    let max_err: f64 = 0.0f64
+    let peak: f64 = 1.0f64
+    let n: u64 = w * h
+    for i in 0..n {
+        let a: f64 = b44_half_f32(raw.view_of(), i * 2u64)
+        let b: f64 = b44_half_f32(out.view_of(), i * 2u64)
+        let d: f64 = std.f64.abs(a - b)
+        if d > max_err { max_err = d }
+        let mag: f64 = std.f64.abs(a)
+        if mag > peak { peak = mag }
+        sse += d * d
+    }
+    let mse: f64 = sse / n.to_f64()
+    assert max_err < 0.02f64
+    if mse > 0.0f64 {
+        let psnr: f64 = 10.0f64 * std.f64.log10(peak * peak / mse)
+        assert psnr > 40.0f64
+    }
+
+    let comp_a: Vec<u8> = b44_compress(raw.view_of(), channels, width, height, .Flat)?
+    assert comp_a.len() <= comp.len()
+    let out_a: Vec<u8> = b44_decompress(comp_a.view_of(), channels, width, height)?
+    assert std.bytes.eq(out_a.view_of(), out.view_of())
+}
+
+test "B44 pads partial edge blocks by repeating the last row and column" {
+    let channels: [Channel; 1] = [Channel { name: "Y", pixel_type: .Half }]
+    let raw: Vec<u8> = Vec.filled<u8>(30, 0u8)
+    for y in 0..3u64 {
+        for x in 0..5u64 {
+            let v: f32 = x.to_f32() * 0.5f32 - y.to_f32() * 0.25f32 - 0.5f32
+            b44_put_u16_le(mut raw, (y * 5u64 + x) * 2u64, half_bits_from_f32(v))
+        }
+    }
+    let padded: Vec<u8> = Vec.filled<u8>(64, 0u8)
+    for y in 0..4u64 {
+        for x in 0..8u64 {
+            let sy: u64 = if y < 3u64 { y } else { 2u64 }
+            let sx: u64 = if x < 5u64 { x } else { 4u64 }
+            let bits: u16 = std.bytes.load_u16_le(raw, (sy * 5u64 + sx) * 2u64)
+            b44_put_u16_le(mut padded, (y * 8u64 + x) * 2u64, bits)
+        }
+    }
+    let small: Vec<u8> = b44_compress(raw.view_of(), channels, 5, 3, .Standard)?
+    let big: Vec<u8> = b44_compress(padded.view_of(), channels, 8, 4, .Standard)?
+    assert std.bytes.eq(small.view_of(), big.view_of())
+    let dec_small: Vec<u8> = b44_decompress(small.view_of(), channels, 5, 3)?
+    let dec_big: Vec<u8> = b44_decompress(big.view_of(), channels, 8, 4)?
+    for y in 0..3u64 {
+        for x in 0..5u64 {
+            assert std.bytes.load_u16_le(dec_small, (y * 5u64 + x) * 2u64)
+                == std.bytes.load_u16_le(dec_big, (y * 8u64 + x) * 2u64)
+        }
+    }
+
+    let tiny: Vec<u8> = Vec.filled<u8>(2, 0u8)
+    b44_put_u16_le(mut tiny, 0u64, 0xc000u16)
+    let tiny_flat: Vec<u8> = b44_compress(tiny.view_of(), channels, 1, 1, .Flat)?
+    assert tiny_flat.len() == 3u64
+    let tiny_out: Vec<u8> = b44_decompress(tiny_flat.view_of(), channels, 1, 1)?
+    assert std.bytes.eq(tiny_out.view_of(), tiny.view_of())
+}
+
+test "B44 passes Float and Uint channels through verbatim in planar channel order" {
+    let width: u32 = 6u32
+    let height: u32 = 5u32
+    let w: u64 = width.to_u64()
+    let h: u64 = height.to_u64()
+    let channels: [Channel; 3] = [
+        Channel { name: "A", pixel_type: .Float },
+        Channel { name: "B", pixel_type: .Half },
+        Channel { name: "C", pixel_type: .Uint },
+    ]
+    let line: u64 = w * 10u64
+    let raw: Vec<u8> = Vec.filled<u8>(h * line, 0u8)
+    for y in 0..h {
+        for x in 0..w {
+            let row: u64 = y * line
+            let off_a: u64 = row + x * 4u64
+            let off_b: u64 = row + w * 4u64 + x * 2u64
+            let off_c: u64 = row + w * 6u64 + x * 4u64
+            let fa: u32 = 0x3f00_0000u32 + (x * 17u64 + y * 31u64).to_u32()
+            b44_put_u32_le(mut raw, off_a, fa)
+            let v: f32 = (x.to_f32() - y.to_f32()) * 0.25f32
+            b44_put_u16_le(mut raw, off_b, half_bits_from_f32(v))
+            let uc: u32 = 0x1234_5678u32 ^ (x.to_u32() * 0x0101u32) ^ (y.to_u32() << 16u32)
+            b44_put_u32_le(mut raw, off_c, uc)
+        }
+    }
+    let comp: Vec<u8> = b44_compress(raw.view_of(), channels, width, height, .Standard)?
+    let plane: u64 = w * h * 4u64
+    let half_bytes: u64 = 4u64 * 14u64
+    assert comp.len() == plane * 2u64 + half_bytes
+    for y in 0..h {
+        for x in 0..w {
+            let row: u64 = y * line
+            let src_a: u64 = row + x * 4u64
+            let dst_a: u64 = y * w * 4u64 + x * 4u64
+            for k in 0..4u64 {
+                assert comp[dst_a + k] == raw[src_a + k]
+            }
+            let src_c: u64 = row + w * 6u64 + x * 4u64
+            let dst_c: u64 = plane + half_bytes + y * w * 4u64 + x * 4u64
+            for k in 0..4u64 {
+                assert comp[dst_c + k] == raw[src_c + k]
+            }
+        }
+    }
+    let out: Vec<u8> = b44_decompress(comp.view_of(), channels, width, height)?
+    assert out.len() == raw.len()
+    for y in 0..h {
+        for x in 0..w {
+            let row: u64 = y * line
+            let off_a: u64 = row + x * 4u64
+            let off_b: u64 = row + w * 4u64 + x * 2u64
+            let off_c: u64 = row + w * 6u64 + x * 4u64
+            for k in 0..4u64 {
+                assert out[off_a + k] == raw[off_a + k]
+                assert out[off_c + k] == raw[off_c + k]
+            }
+            let a: f64 = b44_half_f32(raw.view_of(), off_b)
+            let b: f64 = b44_half_f32(out.view_of(), off_b)
+            assert std.f64.abs(a - b) < 0.02f64
+        }
+    }
+}
+
+test "B44 rejects truncated, corrupt, trailing, and subsampled inputs" {
+    let channels: [Channel; 1] = [Channel { name: "Y", pixel_type: .Half }]
+    let raw: Vec<u8> = Vec.filled<u8>(32, 0u8)
+    for i in 0..16u64 {
+        b44_put_u16_le(mut raw, i * 2u64, 0x3c00u16)
+    }
+    let flat: Vec<u8> = b44_compress(raw.view_of(), channels, 4, 4, .Flat)?
+    let standard: Vec<u8> = b44_compress(raw.view_of(), channels, 4, 4, .Standard)?
+
+    assert b44_compress_error(raw[0..31], channels, 4, 4, .Flat) is .Some(.Malformed)
+    let too_long: Vec<u8> = Vec.filled<u8>(33, 0u8)
+    assert b44_compress_error(too_long.view_of(), channels, 4, 4, .Flat) is .Some(.Malformed)
+    assert b44_decompress_error(flat[0..2], channels, 4, 4) is .Some(.Truncated)
+    assert b44_decompress_error(standard[0..13], channels, 4, 4) is .Some(.Truncated)
+    assert b44_decompress_error(b"", channels, 4, 4) is .Some(.Truncated)
+
+    let trailing: Vec<u8> = Vec.filled<u8>(15, 0u8)
+    for i in 0..14u64 {
+        trailing[i] = standard[i]
+    }
+    trailing[14] = 0x55u8
+    assert b44_decompress_error(trailing.view_of(), channels, 4, 4) is .Some(.Malformed)
+    let corrupt: Vec<u8> = standard.clone()
+    corrupt[2] = 0x34u8
+    assert b44_decompress_error(corrupt.view_of(), channels, 4, 4) is .Some(.Malformed)
+
+    let sub: [Channel; 1] = [Channel { name: "Y", pixel_type: .Half, x_sampling: 2, y_sampling: 1 }]
+    assert b44_compress_error(raw.view_of(), sub, 4, 4, .Flat) is .Some(.Unsupported)
+    assert b44_decompress_error(flat.view_of(), sub, 4, 4) is .Some(.Unsupported)
+
+    let empty: Vec<u8> = []
+    assert b44_compress(empty.view_of(), channels, 0, 0, .Flat)?.len() == 0u64
+    assert b44_decompress(empty.view_of(), channels, 0, 0)?.len() == 0u64
+    let one: [u8; 1] = [1u8]
+    assert b44_compress_error(one, channels, 0, 0, .Flat) is .Some(.Malformed)
+    assert b44_decompress_error(one, channels, 0, 0) is .Some(.Malformed)
+}
+
+test "B44 pLinear lookup maps exp and log like OpenEXR and round-trips positive gradients" {
+    assert b44_exp_lookup(0x3c00u16) == 0x3c88u16
+    assert b44_exp_lookup(0x0000u16) == 0x3c00u16
+    assert b44_exp_lookup(0xfc00u16) == 0x0000u16
+    assert b44_exp_lookup(0x558cu16) == 0x7bffu16
+    assert b44_log_lookup(0x3c00u16) == 0x0000u16
+    assert b44_log_lookup(0x0000u16) == 0xfc00u16
+    assert b44_log_lookup(0xbc00u16) == 0x0000u16
+    assert b44_log_lookup(0x7c00u16) == 0x0000u16
+
+    let width: u32 = 9u32
+    let height: u32 = 7u32
+    let w: u64 = width.to_u64()
+    let h: u64 = height.to_u64()
+    let raw: Vec<u8> = Vec.filled<u8>(w * h * 2u64, 0u8)
+    for y in 0..h {
+        for x in 0..w {
+            let v: f32 = 0.25f32 + x.to_f32() * 0.4f32 + y.to_f32() * 0.3f32
+            b44_put_u16_le(mut raw, (y * w + x) * 2u64, half_bits_from_f32(v))
+        }
+    }
+    let channels: [Channel; 1] = [b44_half_channel("Y", true)]
+    let comp: Vec<u8> = b44_compress(raw.view_of(), channels, width, height, .Standard)?
+    assert comp.len() == 3u64 * 2u64 * 14u64
+    let out: Vec<u8> = b44_decompress(comp.view_of(), channels, width, height)?
+    for i in 0..w * h {
+        let a: f64 = b44_half_f32(raw.view_of(), i * 2u64)
+        let b: f64 = b44_half_f32(out.view_of(), i * 2u64)
+        assert std.f64.is_finite(b)
+        assert std.f64.abs(a - b) < 0.1f64
+    }
+}
