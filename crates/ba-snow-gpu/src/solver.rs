@@ -319,6 +319,8 @@ pub struct SnowSolver {
     substeps_group: Option<wgpu::BindGroup>,
     pub(crate) substeps_layout: wgpu::BindGroupLayout,
     pub(crate) coupling: Option<crate::coupling::CouplingGpu>,
+    deforming: Option<crate::sdf::DeformingSdfGpu>,
+    feedback: Option<crate::sdf::ContactFeedbackGpu>,
     pub(crate) clock: Option<Clock>,
     pub(crate) particle_side: u8,
     layout_side: u8,
@@ -451,6 +453,8 @@ impl SnowSolver {
             substeps_group: None,
             substeps_layout,
             coupling: None,
+            deforming: None,
+            feedback: None,
             particle_side: 0,
             layout_side: 0,
             particles: 0,
@@ -670,7 +674,15 @@ impl SnowSolver {
 
         let mut shapes = Vec::new();
         let mut lattice: Vec<f32> = Vec::new();
-        for c in &self.config.colliders {
+        let mut deform_slots = Vec::new();
+        let buf_limit_floats = (self
+            .ctx
+            .summary
+            .max_storage_buffer_binding_size
+            .min(self.ctx.summary.max_buffer_size)
+            / 4)
+        .min(u64::from(u32::MAX - 1));
+        for (ci, c) in self.config.colliders.iter().enumerate() {
             let mut s = Shape::zeroed();
             s.kind[2] = u32::MAX;
             match &c.solid.shape {
@@ -737,6 +749,68 @@ impl SnowSolver {
                     s.origin = [sdf.origin[0], sdf.origin[1], sdf.origin[2], sdf.voxel];
                     lattice.extend_from_slice(&sdf.phi);
                 }
+                ColliderShape::DeformingMesh(mesh) => {
+                    let cell = self.config.cell;
+                    let shell = if c.shell > 0.0 { c.shell } else { 0.5 * cell };
+                    let bvh = ba_fluid_gpu::collider::DeformingBvh::new(mesh)?;
+                    let slot_floats = bvh.snow_slot_floats();
+                    let cur_offset = u32::try_from(lattice.len()).map_err(|_| {
+                        SnowError::InvalidGeometry(
+                            "collider lattices exceed 32-bit addressing".into(),
+                        )
+                    })?;
+                    lattice.resize(lattice.len() + slot_floats, 0.0);
+                    let next_offset = u32::try_from(lattice.len()).map_err(|_| {
+                        SnowError::InvalidGeometry(
+                            "collider lattices exceed 32-bit addressing".into(),
+                        )
+                    })?;
+                    lattice.resize(lattice.len() + slot_floats, 0.0);
+
+                    let sdf_voxel = 2.0 * cell;
+                    let max_vox = crate::sdf::max_deforming_sdf_voxels(
+                        mesh,
+                        self.config.min,
+                        self.config.max,
+                        2.0 * cell,
+                        sdf_voxel,
+                    );
+                    let (sdf_offset, sdf_capacity) = if max_vox > 0
+                        && (lattice.len() as u64)
+                            .saturating_add(4)
+                            .saturating_add(max_vox)
+                            <= buf_limit_floats
+                    {
+                        let off = lattice.len() as u32;
+                        let cap = max_vox as u32;
+                        lattice.resize(lattice.len() + 4 + cap as usize, 0.0);
+                        (off, cap)
+                    } else {
+                        (u32::MAX, 0)
+                    };
+
+                    s.kind[0] = 6;
+                    s.kind[1] = cur_offset;
+                    s.kind[2] = next_offset;
+                    s.kind[3] = u32::from(bvh.is_open());
+                    deform_slots.push(crate::sdf::DeformingSlot {
+                        collider_index: ci,
+                        cur_offset,
+                        next_offset,
+                        sdf_offset,
+                        sdf_capacity,
+                        sdf_voxel,
+                        shell,
+                        bvh,
+                        scratch: Vec::with_capacity(slot_floats),
+                        next_scratch: Vec::with_capacity(slot_floats),
+                        next_bounds: ([0.0; 3], [0.0; 3], 0.0),
+                        params_buf: crate::sdf::DeformingSdfGpu::make_params_buffer(&self.ctx),
+                        last_cur_frame: None,
+                        last_next_frame: None,
+                        pending_sdf_voxels: 0,
+                    });
+                }
             }
             shapes.push(s);
         }
@@ -747,7 +821,17 @@ impl SnowSolver {
             lattice.push(0.0);
         }
         self.upload(Shapes, "snow solids", &shapes)?;
-        self.upload(Lattice, "snow lattice", &lattice)
+        self.upload(Lattice, "snow lattice", &lattice)?;
+        if !deform_slots.is_empty() {
+            let mut gpu = crate::sdf::DeformingSdfGpu::new(&self.ctx, deform_slots);
+            gpu.prepare(&self.ctx, &self.config, &self.buffers[&Lattice], 1, 1);
+            let mut enc = self.ctx.device.create_command_encoder(&Default::default());
+            gpu.encode(&self.ctx, &mut enc, &self.buffers[&Lattice]);
+            self.ctx.queue.submit([enc.finish()]);
+            self.deforming = Some(gpu);
+        }
+        self.feedback = crate::sdf::ContactFeedbackGpu::new(&self.ctx, &self.config)?;
+        Ok(())
     }
 
     fn mask_words(&self) -> u32 {
@@ -959,7 +1043,14 @@ impl SnowSolver {
             self.ctx
                 .queue
                 .write_buffer(&self.buffers[&Now], 0, bytemuck::bytes_of(&now));
-            let poses = self.pose_table(self.frame.max(1));
+            let f = self.frame.max(1);
+            self.prepare_deforming(f, f + 1);
+            if self.deforming.is_some() {
+                let mut enc = self.ctx.device.create_command_encoder(&Default::default());
+                self.encode_deforming_sdf(&mut enc);
+                self.ctx.queue.submit([enc.finish()]);
+            }
+            let poses = self.pose_table(f, false);
             self.upload(Poses, "snow poses", &poses)?;
             let table = self.material_table();
             self.upload(Materials, "snow materials", &table)?;
@@ -992,6 +1083,26 @@ impl SnowSolver {
     /// [`SnowConfig::measure_contact`] is set.
     pub fn contact(&self) -> &[ContactLoad] {
         &self.contact
+    }
+
+    /// True if per-vertex snow contact feedback is tracked for `collider_index`.
+    pub fn has_vertex_contact(&self, collider_index: usize) -> bool {
+        self.feedback
+            .as_ref()
+            .is_some_and(|fb| fb.has_collider(collider_index))
+    }
+
+    /// Reads accumulated per-vertex `snow_pack`, `snow_wet`, and `snow_stain`
+    /// feedback for `collider_index`. Returns an empty `Vec` when tracking is
+    /// disabled for that collider.
+    pub fn vertex_contact(
+        &self,
+        collider_index: usize,
+    ) -> SnowResult<Vec<crate::SolidVertexContact>> {
+        match &self.feedback {
+            Some(fb) => fb.read(&self.ctx, collider_index),
+            None => Ok(Vec::new()),
+        }
     }
 
     /// Adds snow between frames. Points with zero velocity start at rest
@@ -1315,18 +1426,28 @@ impl SnowSolver {
             .collect()
     }
 
-    fn pose_table(&self, frame: u32) -> Vec<Pose> {
+    fn pose_table(&self, frame: u32, use_next_slot: bool) -> Vec<Pose> {
         let n = self.substeps();
         let frame_dt = 1.0 / self.config.fps;
+        let slot_bias = if use_next_slot { 2.0 } else { 0.0 };
         let mut out = Vec::with_capacity(n as usize * self.config.colliders.len().max(1));
         for s in 0..n {
+            let alpha = (s + 1) as f32 / n as f32;
             let t = f64::from(frame) - 1.0 + f64::from(s + 1) / f64::from(n);
             for c in &self.config.colliders {
                 let mut pose = Pose::zeroed();
                 if !c.solid.enabled {
                     // Park it where nothing can touch it.
                     pose.rotation = Quat::IDENTITY.to_array();
-                    pose.origin = [1.0e9, 1.0e9, 1.0e9, 0.0];
+                    pose.origin = [1.0e9, 1.0e9, 1.0e9, -1.0];
+                    out.push(pose);
+                    continue;
+                }
+                if matches!(&c.solid.shape, ColliderShape::DeformingMesh(_)) {
+                    pose.rotation = Quat::IDENTITY.to_array();
+                    pose.origin = [0.0, 0.0, 0.0, slot_bias + alpha];
+                    pose.linear = [0.0, 0.0, 0.0, c.friction];
+                    pose.angular = [0.0, 0.0, 0.0, c.adhesion];
                     out.push(pose);
                     continue;
                 }
@@ -1345,6 +1466,59 @@ impl SnowSolver {
             out.push(Pose::zeroed());
         }
         out
+    }
+
+    /// Refits and updates all deforming mesh collider BVHs and GPU narrow-band
+    /// midpoint SDFs in-place for `frame` (and `frame + 1` for wake queries),
+    /// then waits for the GPU update to finish.
+    pub fn update_deforming_colliders(&mut self, frame: u32) -> SnowResult<()> {
+        let Some(deform) = &mut self.deforming else {
+            return Ok(());
+        };
+        let lattice = &self.buffers[&Lattice];
+        deform.prepare(&self.ctx, &self.config, lattice, frame.max(1), frame.max(1) + 1);
+        let mut encoder = self.ctx.device.create_command_encoder(&Default::default());
+        deform.encode(&self.ctx, &mut encoder, lattice);
+        self.ctx.queue.submit([encoder.finish()]);
+        let _ = self.ctx.device.poll(wgpu::PollType::wait_indefinitely());
+        Ok(())
+    }
+
+    fn prepare_deforming(&mut self, cur_frame: u32, next_frame: u32) {
+        if let Some(deform) = &mut self.deforming {
+            let lattice = &self.buffers[&Lattice];
+            deform.prepare(&self.ctx, &self.config, lattice, cur_frame, next_frame);
+        }
+    }
+
+    fn encode_deforming_sdf(&mut self, encoder: &mut wgpu::CommandEncoder) {
+        if let Some(deform) = &mut self.deforming {
+            let lattice = &self.buffers[&Lattice];
+            deform.encode(&self.ctx, encoder, lattice);
+        }
+    }
+
+    fn encode_contact_feedback(&self, encoder: &mut wgpu::CommandEncoder) {
+        let Some(fb) = &self.feedback else {
+            return;
+        };
+        let p = self.particle_side;
+        let ws = self
+            .coupling
+            .as_ref()
+            .and_then(|_| self.buffers.get(&WetStain(p)));
+        fb.encode(
+            &self.ctx,
+            encoder,
+            &self.buffers[&Now],
+            &self.buffers[&Place(p)],
+            &self.buffers[&StrainB(p)],
+            &self.buffers[&FullPages],
+            &self.buffers[&Cells],
+            &self.buffers[&Materials],
+            &self.buffers[&Counters],
+            ws,
+        );
     }
 
     fn bind(&mut self, name: &'static str) {
@@ -1626,7 +1800,8 @@ impl SnowSolver {
         self.ctx
             .queue
             .write_buffer(&self.buffers[&Sort], 0, bytemuck::bytes_of(&u));
-        let poses = self.pose_table(self.frame + 1);
+        self.prepare_deforming(self.frame.max(1), self.frame + 1);
+        let poses = self.pose_table(self.frame + 1, true);
         self.upload(PosesNext, "snow poses", &poses)?;
         let table = self.material_table();
         self.upload(Materials, "snow materials", &table)?;
@@ -1736,7 +1911,13 @@ impl SnowSolver {
             if self.air_active {
                 let table = self.material_table();
                 self.upload(Materials, "snow materials", &table)?;
-                let poses = self.pose_table(self.frame);
+                self.prepare_deforming(self.frame, self.frame + 1);
+                if self.deforming.is_some() {
+                    let mut enc = self.ctx.device.create_command_encoder(&Default::default());
+                    self.encode_deforming_sdf(&mut enc);
+                    self.ctx.queue.submit([enc.finish()]);
+                }
+                let poses = self.pose_table(self.frame, false);
                 self.upload(Poses, "snow poses", &poses)?;
             }
             if self.config.collider_speed(self.frame + 1) > 0.0 || !self.config.active_tiles {
@@ -1799,9 +1980,14 @@ impl SnowSolver {
             .write_buffer(&self.buffers[&Sort], 0, bytemuck::bytes_of(&next));
         let table = self.material_table();
         self.upload(Materials, "snow materials", &table)?;
-        let poses = self.pose_table(self.frame);
+        self.prepare_deforming(self.frame, self.frame + 1);
+        let has_ws = self.coupling.is_some();
+        if let Some(fb) = &mut self.feedback {
+            fb.prepare(&self.ctx, &self.config, self.frame, has_ws);
+        }
+        let poses = self.pose_table(self.frame, false);
         self.upload(Poses, "snow poses", &poses)?;
-        let poses = self.pose_table(self.frame + 1);
+        let poses = self.pose_table(self.frame + 1, true);
         self.upload(PosesNext, "snow poses", &poses)?;
         self.write_substeps(steps, every);
         self.write_forget_rows();
@@ -1816,6 +2002,7 @@ impl SnowSolver {
         }
         let mut encoder = self.ctx.device.create_command_encoder(&Default::default());
         encoder.clear_buffer(&self.buffers[&Load], 0, None);
+        self.encode_deforming_sdf(&mut encoder);
         if let Some((liq, cfg)) = coupled {
             self.encode_liquid_to_snow_particles(&mut encoder, liq, cfg);
         }
@@ -1858,6 +2045,7 @@ impl SnowSolver {
         {
             self.encode_wick_stain(&mut encoder);
         }
+        self.encode_contact_feedback(&mut encoder);
         if let Some(clock) = &self.clock {
             clock.resolve(&mut encoder);
         }
@@ -1865,6 +2053,11 @@ impl SnowSolver {
         self.grid_dt = dt;
         if self.outgrown(&c)? {
             self.sort_all()?;
+            if self.feedback.is_some() {
+                let mut fb_enc = self.ctx.device.create_command_encoder(&Default::default());
+                self.encode_contact_feedback(&mut fb_enc);
+                self.ctx.queue.submit([fb_enc.finish()]);
+            }
         } else {
             self.absorb(&c)?;
         }
@@ -2801,7 +2994,8 @@ impl SnowSolver {
         self.ctx
             .queue
             .write_buffer(&self.buffers[&Sort], 0, bytemuck::bytes_of(&u));
-        let poses = self.pose_table(self.frame + 1);
+        self.prepare_deforming(self.frame.max(1), self.frame + 1);
+        let poses = self.pose_table(self.frame + 1, true);
         self.upload(PosesNext, "snow poses", &poses)?;
         let table = self.material_table();
         self.upload(Materials, "snow materials", &table)?;

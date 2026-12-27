@@ -52,6 +52,11 @@ use glam::{Quat, Vec3};
 
 mod birth;
 pub(crate) use birth::Clearance;
+pub mod deforming;
+pub use deforming::{
+    DeformingBvh, DeformingMeshData, DeformingMeshFrame, SNOW_DEFORM_HEADER_FLOATS,
+    SNOW_DEFORM_NODE_FLOATS,
+};
 
 /// Far-field signed distance written to every cell outside the narrow band.
 ///
@@ -401,6 +406,10 @@ pub enum ColliderShape {
     /// Static meshes use the frozen CPU band; keyed meshes use a GPU
     /// bind-space BVH and rotate around the supplied pivot (default origin).
     TriangleMesh(TriangleMeshData),
+    /// Fixed-topology triangle mesh with per-frame world-space vertex positions.
+    /// Uses a reusable swept-AABB GPU BVH with exact substep interpolation,
+    /// angle-weighted pseudonormals, and barycentric surface velocity.
+    DeformingMesh(DeformingMeshData),
 }
 
 impl ColliderShape {
@@ -413,7 +422,7 @@ impl ColliderShape {
             Self::Sphere { .. } => Some(2),
             Self::Capsule { .. } => Some(3),
             Self::Cylinder { .. } => Some(4),
-            Self::TriangleMesh(_) => None,
+            Self::TriangleMesh(_) | Self::DeformingMesh(_) => None,
         }
     }
 
@@ -473,6 +482,7 @@ impl ColliderShape {
                 )
             }
             Self::TriangleMesh(mesh) => mesh.validate(),
+            Self::DeformingMesh(mesh) => mesh.validate(),
         }
     }
 
@@ -499,6 +509,11 @@ impl ColliderShape {
                 half_height,
             } => sdf_cylinder(p, *center, *radius, *half_height),
             Self::TriangleMesh(mesh) => mesh_sdf_point(mesh, p),
+            Self::DeformingMesh(mesh) => {
+                let f0 = mesh.frames.first().map_or(0.0, |f| f64::from(f.frame));
+                let (n, d, _) = mesh.evaluate_sdf_and_velocity(p, f0, 1.0);
+                (n, d)
+            }
         }
     }
 }
@@ -570,7 +585,7 @@ impl Collider {
             ColliderShape::Plane { normal, offset } => {
                 Vec3::from(*normal).normalize_or_zero() * *offset
             }
-            ColliderShape::TriangleMesh(_) => Vec3::ZERO,
+            ColliderShape::TriangleMesh(_) | ColliderShape::DeformingMesh(_) => Vec3::ZERO,
         }
     }
 
@@ -613,7 +628,13 @@ impl Collider {
 
     /// Bound |v| + |omega| r over the moving solid for the CFL test.
     pub(crate) fn sweep_distance(&self, frame: u32, domain: &DomainConfig) -> f32 {
-        if !self.enabled || self.keyframes.len() < 2 {
+        if !self.enabled {
+            return 0.0;
+        }
+        if let ColliderShape::DeformingMesh(mesh) = &self.shape {
+            return mesh.max_displacement_in_step(frame);
+        }
+        if self.keyframes.len() < 2 {
             return 0.0;
         }
         let pose = self.pose(f64::from(frame) + 1.0, domain.frame_dt());
@@ -650,6 +671,21 @@ impl Collider {
     fn validate_motion(&self) -> FluidResult<()> {
         if let Some(p) = self.pivot {
             check_vec3("collider.pivot", p, MAX_WORLD_COORD)?;
+        }
+        if matches!(&self.shape, ColliderShape::DeformingMesh(_)) {
+            if !self.keyframes.is_empty() {
+                return Err(FluidError::InvalidGeometry(format!(
+                    "{}: deforming mesh vertices are already in world space; omit rigid keyframes",
+                    self.id
+                )));
+            }
+            if self.linear_velocity != [0.0; 3] || self.angular_velocity != [0.0; 3] {
+                return Err(FluidError::InvalidGeometry(format!(
+                    "{}: deforming mesh derives surface velocities from vertex snapshots; omit linear_velocity and angular_velocity",
+                    self.id
+                )));
+            }
+            return Ok(());
         }
         if self.keyframes.is_empty() {
             return Ok(());
@@ -754,8 +790,14 @@ impl Collider {
     /// GPU flag word).
     pub fn is_moving(&self) -> bool {
         !self.keyframes.is_empty()
+            || self.is_deforming_animated()
             || self.linear_velocity.iter().any(|v| *v != 0.0)
             || self.angular_velocity.iter().any(|w| *w != 0.0)
+    }
+
+    /// True when this collider is a deforming mesh with multiple frame snapshots.
+    pub fn is_deforming_animated(&self) -> bool {
+        matches!(&self.shape, ColliderShape::DeformingMesh(m) if m.is_animated())
     }
 
     pub(crate) fn keyed_mesh(&self) -> Option<&TriangleMeshData> {
@@ -765,8 +807,18 @@ impl Collider {
         }
     }
 
+    pub(crate) fn deforming_mesh(&self) -> Option<&DeformingMeshData> {
+        match &self.shape {
+            ColliderShape::DeformingMesh(m) if self.enabled => Some(m),
+            _ => None,
+        }
+    }
+
     pub(crate) fn has_descriptor(&self) -> bool {
-        self.enabled && (self.shape.is_analytic() || !self.keyframes.is_empty())
+        self.enabled
+            && (self.shape.is_analytic()
+                || !self.keyframes.is_empty()
+                || matches!(&self.shape, ColliderShape::DeformingMesh(_)))
     }
 
     /// Packs an analytic collider into the 128-byte [`GpuColliderPrim`] layout.
@@ -795,6 +847,7 @@ impl Collider {
         }
         let kind = match self.shape.kind_code() {
             Some(kind) => kind,
+            None if matches!(&self.shape, ColliderShape::DeformingMesh(_)) => 6,
             None if !self.keyframes.is_empty() => 5,
             None => return None,
         };
@@ -841,6 +894,14 @@ impl Collider {
                 [0.0, 0.0, 0.0, half_height.max(RADIUS_EPS)],
             ),
             ColliderShape::TriangleMesh(_) => ([0.; 4], [0.; 4]),
+            ColliderShape::DeformingMesh(_) => {
+                let inv_dt = if frame_dt.is_finite() && frame_dt > 0.0 {
+                    1.0 / frame_dt
+                } else {
+                    0.0
+                };
+                ([1.0, inv_dt, 0.0, 0.0], [0.0; 4])
+            }
         };
 
         Some(GpuColliderPrim {

@@ -803,6 +803,7 @@ fn append_overlay_snow(
         rain,
         velocity,
         snow_mist,
+        solid_feedback,
     } = sample;
     for (id, bytes) in &doc.textures.assets.0 {
         scene
@@ -1024,6 +1025,58 @@ fn append_overlay_snow(
     }
     crate::snow::apply_overlay_motion(scene, &motion_entries)
         .map_err(|error| (BaStatus::Engine, format!("{error:#}")))?;
+    if !solid_feedback.is_empty() {
+        for (target_name, contacts) in &solid_feedback {
+            if contacts.is_empty() {
+                continue;
+            }
+            let mut matched = Vec::new();
+            for (&eid, entity) in &scene.entities {
+                if scene.resources.bytes(entity.name) == Some(target_name.as_bytes()) {
+                    matched.push((eid, entity.geometry));
+                }
+            }
+            for (eid, gid) in matched {
+                let Some(mesh) = scene.meshes.get(&gid) else {
+                    continue;
+                };
+                if mesh.positions.len() != contacts.len() {
+                    continue;
+                }
+                let hashes = crate::scene::compute_mesh_hashes(mesh);
+                let pack: Vec<[f32; 4]> = contacts
+                    .iter()
+                    .map(|c| [c.snow_pack, c.snow_pack, c.snow_pack, 1.0])
+                    .collect();
+                let wet: Vec<[f32; 4]> = contacts
+                    .iter()
+                    .map(|c| [c.snow_wet, c.snow_wet, c.snow_wet, 1.0])
+                    .collect();
+                let stain: Vec<[f32; 4]> = contacts.iter().map(|c| c.snow_stain).collect();
+                for (label, values) in [
+                    (".cycles.attr.snow_pack", &pack),
+                    (".cycles.attr.snow_wet", &wet),
+                    (".cycles.attr.snow_stain", &stain),
+                ] {
+                    crate::scene::mesh_attribute_for_entity(
+                        &mut scene.assets,
+                        mesh,
+                        eid,
+                        Some(&hashes),
+                        4 + label.len() + 1 + values.len() * 16,
+                        |data| {
+                            data.extend((label.len() as u32).to_le_bytes());
+                            data.extend(label.as_bytes());
+                            data.push(0);
+                            crate::scene::append_f32_array_bytes(data, values);
+                        },
+                    )
+                    .map_err(|error| (BaStatus::Engine, format!("{error:#}")))?;
+                }
+                added = true;
+            }
+        }
+    }
     let mist_base = doc.film.smoke.len();
     for mist in &snow_mist {
         crate::snow::emit_mist(scene, mist_base + mist.index, mist)

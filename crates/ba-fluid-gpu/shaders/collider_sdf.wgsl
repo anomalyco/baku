@@ -273,8 +273,13 @@ fn voxelize_colliders(@builtin(global_invocation_id) gid: vec3<u32>) {
     let kind = prim.kind_flags.x;
 
     var sd: vec4<f32>;
+    var deform_vel = vec3<f32>(0.0);
     if (kind == 5u) {
       sd = mesh_sdf(prim, p);
+    } else if (kind == 6u) {
+      let dh = deform_mesh_query(prim, p);
+      sd = dh.sdf;
+      deform_vel = dh.vel;
     } else {
       sd = rigid_sdf(prim, p, 0.0);
     }
@@ -299,7 +304,12 @@ fn voxelize_colliders(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     if (d < best_sdf.w) {
-      let v = surface_velocity(prim, p - n * d, 0.0);
+      var v: vec3<f32>;
+      if (kind == 6u) {
+        v = deform_vel;
+      } else {
+        v = surface_velocity(prim, p - n * d, 0.0);
+      }
       let mat_packed = pack_wall_material(prim);
       best_sdf = vec4<f32>(n, d);
       best_vel = vec4<f32>(v, mat_packed);
@@ -949,6 +959,187 @@ fn mesh_sdf(prim: GpuColliderPrim, p: vec3<f32>) -> vec4<f32> {
   return vec4<f32>(rotate(q, sd.xyz), sd.w);
 }
 
+struct DeformClosest {
+  delta: vec3<f32>,
+  bary: vec3<f32>,
+  feature: u32, // 0=face, 1..3=vertex 0..2, 4..6=edge ab,bc,ca
+}
+
+struct DeformHit {
+  sdf: vec4<f32>,
+  vel: vec3<f32>,
+}
+
+fn deform_triangle_point(p: vec3<f32>, a: vec3<f32>, b: vec3<f32>, c: vec3<f32>) -> DeformClosest {
+  let ab = b - a;
+  let ac = c - a;
+  let ap = p - a;
+  let d1 = dot(ab, ap);
+  let d2 = dot(ac, ap);
+  if (d1 <= 0.0 && d2 <= 0.0) {
+    return DeformClosest(ap, vec3<f32>(1.0, 0.0, 0.0), 1u);
+  }
+  let bp = p - b;
+  let d3 = dot(ab, bp);
+  let d4 = dot(ac, bp);
+  if (d3 >= 0.0 && d4 <= d3) {
+    return DeformClosest(bp, vec3<f32>(0.0, 1.0, 0.0), 2u);
+  }
+  let vc = d1 * d4 - d3 * d2;
+  if (vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0) {
+    let denom = d1 - d3;
+    let v = select(0.0, d1 / denom, denom > 0.0);
+    return DeformClosest(p - (a + v * ab), vec3<f32>(1.0 - v, v, 0.0), 4u);
+  }
+  let cp = p - c;
+  let d5 = dot(ab, cp);
+  let d6 = dot(ac, cp);
+  if (d6 >= 0.0 && d5 <= d6) {
+    return DeformClosest(cp, vec3<f32>(0.0, 0.0, 1.0), 3u);
+  }
+  let vb = d5 * d2 - d1 * d6;
+  if (vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0) {
+    let denom = d2 - d6;
+    let w = select(0.0, d2 / denom, denom > 0.0);
+    return DeformClosest(p - (a + w * ac), vec3<f32>(1.0 - w, 0.0, w), 6u);
+  }
+  let va = d3 * d6 - d5 * d4;
+  if (va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0) {
+    let denom = (d4 - d3) + (d5 - d6);
+    let w = select(0.0, (d4 - d3) / denom, denom > 0.0);
+    return DeformClosest(p - (b + w * (c - b)), vec3<f32>(0.0, 1.0 - w, w), 5u);
+  }
+  let sum = va + vb + vc;
+  let inv = select(0.0, 1.0 / sum, sum > 0.0);
+  let v = vb * inv;
+  let w = vc * inv;
+  let u = 1.0 - v - w;
+  let n = cross(ab, ac);
+  let nl2 = dot(n, n);
+  var delta = p - (a + ab * v + ac * w);
+  if (nl2 > 1e-24) {
+    let unit = n * inverseSqrt(nl2);
+    delta = unit * dot(unit, ap);
+  }
+  return DeformClosest(delta, vec3<f32>(u, v, w), 0u);
+}
+
+fn deform_upper_bound(p: vec3<f32>, root: u32, alpha: f32) -> f32 {
+  var k = root;
+  loop {
+    let end = prims[k].kind_flags.x;
+    if (k + 2u >= end) { break; }
+    k += 2u;
+    let right = prims[k].kind_flags.x;
+    if (right < end) {
+      let a = box_delta(p, prims[k]);
+      let b = box_delta(p, prims[right]);
+      if (dot(b, b) < dot(a, a)) { k = right; }
+    }
+  }
+  if ((prims[k + 1u].kind_flags.x & 1u) != 0u) {
+    return 1e30;
+  }
+  let a = mix(prims[k].vel_lin.xyz, prims[k + 1u].vel_lin.xyz, alpha);
+  let v = p - a;
+  return dot(v, v) * 1.0001 + 1e-12;
+}
+
+// Deforming mesh (kind == 6u): 2 GpuColliderPrim records per preorder BVH node,
+// swept AABB over [0, 1], exact linear vertex interpolation at alpha = prim.p0.x,
+// angle-weighted pseudonormals, and barycentric surface velocity using inv_dt = prim.p0.y.
+fn deform_mesh_query(prim: GpuColliderPrim, p: vec3<f32>) -> DeformHit {
+  let root = prim.kind_flags.z;
+  let alpha = clamp(prim.p0.x, 0.0, 1.0);
+  let inv_dt = prim.p0.y;
+  let first = prims[root];
+  let outside = box_delta(p, first);
+  let band = 4.0 * params.domain_min_dx.w;
+  if (dot(outside, outside) > band * band) {
+    return DeformHit(vec4<f32>(normalize(outside), length(outside)), vec3<f32>(0.0));
+  }
+  var best2 = deform_upper_bound(p, root, alpha);
+  var best_k = 0xffffffffu;
+  var closest = DeformClosest(vec3<f32>(0.0), vec3<f32>(1.0, 0.0, 0.0), 0u);
+  var k = root;
+  let root_end = first.kind_flags.x;
+  while (k < root_end) {
+    let n0 = prims[k];
+    let lower = box_delta(p, n0);
+    if (dot(lower, lower) >= best2) {
+      k = n0.kind_flags.x;
+      continue;
+    }
+    let n1 = prims[k + 1u];
+    let cur = k;
+    k += 2u;
+    if ((n1.kind_flags.x & 1u) != 0u) { continue; }
+    let a = mix(n0.vel_lin.xyz, n1.vel_lin.xyz, alpha);
+    let b = mix(n0.vel_ang_adh.xyz, n1.vel_ang_adh.xyz, alpha);
+    let c = mix(n0.rotation.xyz, n1.rotation.xyz, alpha);
+    let cand = deform_triangle_point(p, a, b, c);
+    let d2 = dot(cand.delta, cand.delta);
+    if (d2 < best2) {
+      best2 = d2;
+      best_k = cur;
+      closest = cand;
+    }
+  }
+  if (best_k == 0xffffffffu) {
+    return DeformHit(vec4<f32>(0.0, 0.0, 1.0, SDF_FAR), vec3<f32>(0.0));
+  }
+  let n0 = prims[best_k];
+  let n1 = prims[best_k + 1u];
+  let a0 = n0.vel_lin.xyz;
+  let b0 = n0.vel_ang_adh.xyz;
+  let c0 = n0.rotation.xyz;
+  let a1 = n1.vel_lin.xyz;
+  let b1 = n1.vel_ang_adh.xyz;
+  let c1 = n1.rotation.xyz;
+  let a = mix(a0, a1, alpha);
+  let b = mix(b0, b1, alpha);
+  let c = mix(c0, c1, alpha);
+  let face_n = safe_normalize(cross(b - a, c - a), vec3<f32>(0.0, 0.0, 1.0));
+  var pseudo = face_n;
+  switch (closest.feature) {
+    case 1u: {
+      let p0 = safe_normalize(vertex_pseudo(n0.kind_flags.y), face_n);
+      let p1 = safe_normalize(vertex_pseudo(n1.kind_flags.y), face_n);
+      pseudo = safe_normalize(mix(p0, p1, alpha), face_n);
+    }
+    case 2u: {
+      let p0 = safe_normalize(vertex_pseudo(n0.kind_flags.z), face_n);
+      let p1 = safe_normalize(vertex_pseudo(n1.kind_flags.z), face_n);
+      pseudo = safe_normalize(mix(p0, p1, alpha), face_n);
+    }
+    case 3u: {
+      let p0 = safe_normalize(vertex_pseudo(n0.kind_flags.w), face_n);
+      let p1 = safe_normalize(vertex_pseudo(n1.kind_flags.w), face_n);
+      pseudo = safe_normalize(mix(p0, p1, alpha), face_n);
+    }
+    case 4u: {
+      pseudo = safe_normalize(mix(n0.pivot.xyz, n1.p0.xyz, alpha), face_n);
+    }
+    case 5u: {
+      pseudo = safe_normalize(mix(n0.translation.xyz, n1.p1.xyz, alpha), face_n);
+    }
+    case 6u: {
+      let e0 = vec3<f32>(n0.p0.w, n0.p1.w, n0.rotation.w);
+      let e1 = vec3<f32>(n1.p0.w, n1.p1.w, n1.rotation.w);
+      pseudo = safe_normalize(mix(e0, e1, alpha), face_n);
+    }
+    default: {}
+  }
+  let dist = sqrt(best2);
+  let side = select(1.0, -1.0, dot(closest.delta, pseudo) < 0.0);
+  let normal = safe_normalize(side * closest.delta, pseudo);
+  let va = (a1 - a0) * inv_dt;
+  let vb = (b1 - b0) * inv_dt;
+  let vc = (c1 - c0) * inv_dt;
+  let vel = closest.bary.x * va + closest.bary.y * vb + closest.bary.z * vc;
+  return DeformHit(vec4<f32>(normal, side * dist), vel);
+}
+
 // The existing half-cell grid march handles travel through the moving
 // band. Correct contacts against the actual substep geometry before the
 // next transfer. Keep this traversal out of the analytic bounce loops:
@@ -979,10 +1170,20 @@ fn mesh_contacts(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_wor
   var changed = false;
   for (var j = 0u; j < params.grid_dims.w; j++) {
     let prim = prims[params.flags.y + j];
-    if (prim.kind_flags.x != 5u) { continue; }
-    let sd = mesh_sdf(prim, p);
-    if (sd.w > radius + 0.001*dx) { continue; }
-    let wall = surface_velocity(prim, p - sd.w * sd.xyz, 0.0);
+    let kind = prim.kind_flags.x;
+    if (kind != 5u && kind != 6u) { continue; }
+    var sd: vec4<f32>;
+    var wall: vec3<f32>;
+    if (kind == 6u) {
+      let dh = deform_mesh_query(prim, p);
+      sd = dh.sdf;
+      if (sd.w > radius + 0.001*dx) { continue; }
+      wall = dh.vel;
+    } else {
+      sd = mesh_sdf(prim, p);
+      if (sd.w > radius + 0.001*dx) { continue; }
+      wall = surface_velocity(prim, p - sd.w * sd.xyz, 0.0);
+    }
     p += sd.xyz * max(0.0, radius - sd.w);
     let rel = v - wall;
     let vn = dot(rel, sd.xyz);

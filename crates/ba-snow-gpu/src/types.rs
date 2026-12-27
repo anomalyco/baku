@@ -68,6 +68,20 @@ pub enum AirKind {
     Powder = 4,
 }
 
+/// Accumulated per-vertex snow contact feedback on a tracked solid or actor mesh.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Pod, Zeroable)]
+#[repr(C)]
+pub struct SolidVertexContact {
+    /// Packed snow adherence in `[0, 1]`.
+    pub snow_pack: f32,
+    /// Surface wetness / moisture darkening in `[0, 1]`.
+    pub snow_wet: f32,
+    /// Alignment padding (always zero).
+    pub _pad: [f32; 2],
+    /// Accumulated pigment stain `[r, g, b, a]` in `[0, 1]`.
+    pub snow_stain: [f32; 4],
+}
+
 /// Everything one frame hands to a renderer.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SnowFrame {

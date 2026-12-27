@@ -304,7 +304,7 @@ pub(super) fn automatic(
                     push(face);
                 }
             }
-            S::TriangleMesh(_) => {}
+            S::TriangleMesh(_) | S::DeformingMesh(_) => {}
             S::Cylinder { .. } => {
                 push(Layout::Mantle);
                 push(Layout::Disk { top: true });

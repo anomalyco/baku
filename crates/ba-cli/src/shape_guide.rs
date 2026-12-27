@@ -114,11 +114,11 @@ FLUID (baku.Fluid — native GPU APIC/FLIP + Beer-Lambert optics):
 SNOW (baku.Snow — native GPU MPM snow):
   Build and key all solid meshes first, then call `s.snow(baku.Snow { ... })?` last.
   Presets: baku.snow_powder(), baku.snow_packed(), baku.snow_slush(), baku.snow_crust().
-  Solids:  baku.SnowSolid.mesh(obj).with_grip(0.35, 60.0) | .plane_z(0.0) | .box(...) | .sphere(...) | .capsule(...)
+  Solids:  baku.SnowSolid.mesh(obj).with_grip(0.35, 60.0) | .deforming_mesh(obj) | .actor(actor) | .plane_z(0.0) | .box(...) | .sphere(...) | .capsule(...)
   Look:    let snow_mat = s.snow_look()?  // shared camera-ray-SSS-gated Snow.Look for static terrain/banks/boughs
            // alias: baku.snow_material(s); custom copy: s.snow_material("Snow", 1.0, 0.03)
            // optional zero-default point attrs: snow_stain (RGBA), snow_stain_fac, snow_wet, snow_grit
-  Stats:   s.snow_stats(idx), s.snow_contact(idx, solid_idx)
+  Stats:   s.snow_stats(idx), s.snow_contact(idx, solid_idx), s.snow_vertex_contact(idx, solid_idx), s.snow_apply_contact(idx, frame)
   Coupling: auto-enabled on overlapping s.snow + s.liquid; s.couple_snow_liquid(true), s.snow_liquid_coupling(baku.SnowLiquidCoupling { ... })
   Export:  s.snow_materialize(idx, frame, "SnowMesh"), s.snow_bake_maps(idx, frame, baku.SnowBakeOptions { ... })
   See `ba guide snow`.
@@ -423,10 +423,10 @@ BUILD (declare after all solids are keyed; frame n matches film frame n):
       fall: .Some { value: baku.SnowFall { flakes: 6000u32, accumulation: 1.0 } },
   })?
   Presets: baku.snow_powder(), baku.snow_packed(), baku.snow_slush(), baku.snow_crust().
-  Solids: baku.SnowSolid.mesh(o).with_grip(friction,adhesion) | .plane_z(z) | .plane(point,normal) |
+  Solids: baku.SnowSolid.mesh(o).with_grip(friction,adhesion) | .deforming_mesh(o) | .actor(actor) | .plane_z(z) | .plane(point,normal) |
           .box(center,half_extents) | .sphere(center,r) | .capsule(a,b,r) |
           .cylinder(center,r,half_height); .with_shell(shell) adds a bonded crust.
-  Stats: s.snow_stats(idx), s.snow_contact(idx, solid_idx).
+  Stats: s.snow_stats(idx), s.snow_contact(idx, solid_idx), s.snow_vertex_contact(idx, solid_idx), s.snow_apply_contact(idx, frame) (writes snow_pack, snow_wet, snow_stain point attrs onto deforming/actor solids).
   Shared look (static terrain, banks & boughs):
     let snow_mat = s.snow_look()?   // or baku.snow_material(s); creates/reuses built-in "Snow.Look"
     let _ = ground.mat(snow_mat)?   // matches ba-snow-gpu seamlessly in one call
@@ -485,7 +485,7 @@ LIQUID JET / BLOOD JET (leave material: .None for automatic multi-node Beer-Lamb
   Snow interaction: overlapping s.liquid() and s.snow() auto-couple two-way on GPU (wetting, melting,
   refreezing, and snow_stain wicking rendered directly by Snow.Look); tune via
   s.couple_snow_liquid(true) / s.snow_liquid_coupling(baku.SnowLiquidCoupling { ... }) (ba guide snow).
-  Register colliders explicitly; mesh colliders freeze their world pose. Frame 0 is initial state.
+  Register colliders explicitly; .mesh(obj, sticky) freezes its world pose, while .deforming_mesh(obj) and .actor(actor) (with .with_sticky/.with_adhesion/.with_last_frame) follow per-frame deformation with exact substep surface velocity. Frame 0 is initial state.
 
 RAIN, RECEIVERS & GLASS (leave material: .None; receivers are native layers):
   s.blood_rain(baku.Rain {

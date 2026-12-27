@@ -626,6 +626,8 @@ pub extern service Baku {
             @ptr look: [SnowLook], cache: Option<std.ffi.CStr>, mut out: u32) -> i32 = "ba_scene_snow";
     fn snow_stats(scene: u64, index: u32, @ptr mut stats: [SnowStats]) -> i32 = "ba_scene_snow_stats";
     fn snow_contact(scene: u64, index: u32, solid: u32, @ptr mut out: [f32]) -> i32 = "ba_scene_snow_contact";
+    fn snow_vertex_contact(scene: u64, index: u32, solid: u32, mut out: [f32], mut out_len: u64) -> i32 = "ba_scene_snow_vertex_contact";
+    fn snow_apply_contact(scene: u64, index: u32, frame: u32) -> i32 = "ba_scene_snow_apply_contact";
     fn snow_look(scene: u64, mut out: u32) -> i32 = "ba_scene_snow_look";
     fn snow_material(name: std.ffi.CStr, @ptr mut out: [SnowMaterial]) -> i32 = "ba_snow_material";
     fn couple_snow_liquid(scene: u64, @ptr cfg: Option<[SnowLiquidCoupling]>) -> i32 = "ba_scene_couple_snow_liquid";

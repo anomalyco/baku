@@ -61,14 +61,37 @@ pub struct FluidCollider {
     pub adhesion: f32 = -1.0
     pub friction: f32 = -1.0
 }
+pub const BA_OBSTACLE_STICKY: u32 = 1u32
+pub const BA_OBSTACLE_DEFORMING_MESH: u32 = 256u32
+pub const BA_OBSTACLE_ACTOR: u32 = 512u32
+
 pub fn FluidCollider.box(center: [f32; 3], half_extents: [f32; 3], sticky: bool) -> FluidCollider {
     FluidCollider { center, half_extents, sticky: if sticky { 1 } else { 0 } }
 }
 pub fn FluidCollider.mesh(o: Obj, sticky: bool) -> FluidCollider {
     FluidCollider { scene: o.scene.handle, id: o.id, sticky: if sticky { 1 } else { 0 } }
 }
+/// Fixed-topology deforming mesh sampled per frame with exact substep vertex
+/// interpolation and barycentric surface velocity.
+pub fn FluidCollider.deforming_mesh(o: Obj) -> FluidCollider {
+    FluidCollider { scene: o.scene.handle, id: o.id, sticky: BA_OBSTACLE_DEFORMING_MESH }
+}
+/// Bound extension actor whose visible mesh parts are sampled per frame as a
+/// single deforming collider with exact substep surface velocity.
+pub fn FluidCollider.actor(a: Actor) -> FluidCollider {
+    FluidCollider { scene: a.scene.handle, id: a.id, sticky: BA_OBSTACLE_ACTOR }
+}
+pub fn FluidCollider.with_sticky(c: FluidCollider, sticky: bool) -> FluidCollider {
+    let flags = if sticky { c.sticky | BA_OBSTACLE_STICKY } else { c.sticky & 4294967294u32 }
+    FluidCollider { sticky: flags, ..c }
+}
+/// Overrides the final frame sampled for a deforming mesh or actor collider
+/// (default 0 uses the scene frame_end / emitter end_frame).
+pub fn FluidCollider.with_last_frame(c: FluidCollider, last_frame: u32) -> FluidCollider {
+    FluidCollider { center: [last_frame.to_f32(), c.center[1], c.center[2]], ..c }
+}
 pub fn FluidCollider.with_adhesion(c: FluidCollider, adhesion: f32) -> FluidCollider {
-    FluidCollider { sticky: 1, adhesion, ..c }
+    FluidCollider { sticky: c.sticky | BA_OBSTACLE_STICKY, adhesion, ..c }
 }
 pub fn FluidCollider.with_friction(c: FluidCollider, friction: f32) -> FluidCollider {
     FluidCollider { friction, ..c }

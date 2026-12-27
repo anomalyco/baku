@@ -6,6 +6,8 @@ pub const BA_SNOW_SOLID_BOX: u32 = 2u32
 pub const BA_SNOW_SOLID_SPHERE: u32 = 3u32
 pub const BA_SNOW_SOLID_CAPSULE: u32 = 4u32
 pub const BA_SNOW_SOLID_CYLINDER: u32 = 5u32
+pub const BA_SNOW_SOLID_DEFORMING_MESH: u32 = 6u32
+pub const BA_SNOW_SOLID_ACTOR: u32 = 7u32
 
 /// Mechanical state of one kind of snow. Mirrors `BaSnowMaterial` in baku.h.
 @repr(C)
@@ -91,6 +93,16 @@ pub struct SnowSolid {
 }
 pub fn SnowSolid.mesh(o: Obj) -> SnowSolid {
     SnowSolid { id: o.id, kind: BA_SNOW_SOLID_MESH }
+}
+/// Fixed-topology deforming mesh sampled per frame with exact substep vertex
+/// interpolation, barycentric surface velocity, and automatic snow contact feedback.
+pub fn SnowSolid.deforming_mesh(o: Obj) -> SnowSolid {
+    SnowSolid { id: o.id, kind: BA_SNOW_SOLID_DEFORMING_MESH }
+}
+/// Bound extension actor whose visible mesh parts collide as a deforming solid
+/// and receive automatic per-vertex snow_pack, snow_wet, and snow_stain feedback.
+pub fn SnowSolid.actor(a: Actor) -> SnowSolid {
+    SnowSolid { id: a.id, kind: BA_SNOW_SOLID_ACTOR }
 }
 pub fn SnowSolid.plane_z(z: f32) -> SnowSolid {
     SnowSolid { kind: BA_SNOW_SOLID_PLANE, p0: [0.0, 0.0, z], p1: [0.0, 0.0, 1.0] }
@@ -392,6 +404,47 @@ pub fn Scene.snow_contact(s: Scene, index: u32, solid: u32) -> [f32; 6] needs { 
     let out: [f32; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
     expect_ok(Baku.snow_contact(s.handle, index, solid, mut out))?
     out
+}
+
+/// Accumulated per-vertex snow contact feedback on a deforming or actor solid.
+@derive(Copy)
+pub struct SnowVertexContact {
+    pub snow_pack: f32 = 0.0
+    pub snow_wet: f32 = 0.0
+    pub snow_stain: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+}
+
+/// Reads accumulated per-vertex `snow_pack`, `snow_wet`, and `snow_stain` (RGBA)
+/// for a registered deforming mesh or actor solid.
+pub fn Scene.snow_vertex_contact(s: Scene, index: u32, solid: u32) -> Vec<SnowVertexContact> needs { Baku } fails { BaError } {
+    let raw: Vec<f32> = Vec.filled(6u64, 0.0)
+    let n = 0u64
+    let st = Baku.snow_vertex_contact(s.handle, index, solid, mut std.Vec.view_of_mut(mut raw), mut n)
+    if st == BA_BUFFER_TOO_SMALL {
+        raw = Vec.filled(n, 0.0)
+        expect_ok(Baku.snow_vertex_contact(s.handle, index, solid, mut std.Vec.view_of_mut(mut raw), mut n))?
+    } else {
+        expect_ok(st)?
+    }
+    raw.truncate(n)
+    let count = n / 6u64
+    let out: Vec<SnowVertexContact> = []
+    for i in 0u64..count {
+        let b = i * 6u64
+        out.push(SnowVertexContact {
+            snow_pack: raw[b],
+            snow_wet: raw[b + 1u64],
+            snow_stain: [raw[b + 2u64], raw[b + 3u64], raw[b + 4u64], raw[b + 5u64]],
+        })
+    }
+    out
+}
+
+/// Solves snow source `index` through `frame` and writes `snow_pack`, `snow_wet`,
+/// and `snow_stain` point attributes directly onto every registered deforming
+/// mesh and actor part mesh.
+pub fn Scene.snow_apply_contact(s: Scene, index: u32, frame: u32) needs { Baku } fails { BaError } {
+    expect_ok(Baku.snow_apply_contact(s.handle, index, frame))?
 }
 
 /// Snow: near-white multiple scattering that turns blue in depth (camera-ray

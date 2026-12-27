@@ -43,6 +43,13 @@ pub struct BaObstacle {
     pub friction: f32,
 }
 
+/// Flag bits packed into [`BaObstacle::sticky`] (preserving the 48-byte C ABI).
+pub const BA_OBSTACLE_STICKY: u32 = 1;
+pub const BA_OBSTACLE_KIND_MASK: u32 = 0xff << 8;
+pub const BA_OBSTACLE_STATIC: u32 = 0;
+pub const BA_OBSTACLE_DEFORMING_MESH: u32 = 1 << 8;
+pub const BA_OBSTACLE_ACTOR: u32 = 2 << 8;
+
 /// Emitter shape codes for [`BaEmitter::kind`].
 pub const BA_EMITTER_JET: u32 = 0;
 pub const BA_EMITTER_BOX: u32 = 1;
@@ -2029,14 +2036,87 @@ pub unsafe extern "C" fn ba_scene_liquid(
                 refs.push(em.id);
             }
         }
+        let mut deform_mesh_ids = Vec::new();
+        let mut deform_actor_ids = Vec::new();
+        let mut explicit_last_frame = 0u32;
         for collider in obstacles {
+            let kind = collider.sticky & BA_OBSTACLE_KIND_MASK;
+            if !matches!(
+                kind,
+                BA_OBSTACLE_STATIC | BA_OBSTACLE_DEFORMING_MESH | BA_OBSTACLE_ACTOR
+            ) {
+                return Err(invalid("unknown fluid collider kind"));
+            }
             if collider.scene != 0 {
                 if collider.scene != scene {
                     return Err(bad_handle());
                 }
-                refs.push(collider.id);
+                match kind {
+                    BA_OBSTACLE_STATIC => refs.push(collider.id),
+                    BA_OBSTACLE_DEFORMING_MESH => {
+                        deform_mesh_ids.push(collider.id);
+                        if collider.center[0].is_finite() && collider.center[0] > 0.0 {
+                            explicit_last_frame =
+                                explicit_last_frame.max(collider.center[0].round() as u32);
+                        }
+                    }
+                    BA_OBSTACLE_ACTOR => {
+                        deform_actor_ids.push(collider.id);
+                        if collider.center[0].is_finite() && collider.center[0] > 0.0 {
+                            explicit_last_frame =
+                                explicit_last_frame.max(collider.center[0].round() as u32);
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+            } else if kind != BA_OBSTACLE_STATIC {
+                return Err(invalid("deforming/actor fluid collider requires a scene handle"));
             }
         }
+        let max_emitter_end = emitters
+            .iter()
+            .filter(|e| e.end_frame != u32::MAX)
+            .map(|e| e.end_frame)
+            .max()
+            .unwrap_or(0);
+        let (sampled_deform_meshes, sampled_deform_actors) =
+            if (!deform_mesh_ids.is_empty() || !deform_actor_ids.is_empty())
+                && engine::is_engine_scene(scene)
+            {
+                engine::with_engine(scene, |ctx| {
+                    let last_frame = if explicit_last_frame > 0 {
+                        explicit_last_frame
+                    } else {
+                        let sc = ctx.engine.active_scene().map_err(engine::shim_err)?;
+                        let efra = ctx
+                            .engine
+                            .value(sc)
+                            .map_err(engine::shim_err)?
+                            .int("r.efra")
+                            .max(0);
+                        let efra_u32 = u32::try_from(efra).unwrap_or(i32::MAX as u32);
+                        efra_u32.max(max_emitter_end)
+                    };
+                    crate::actor::sample_engine_deforming_batch(
+                        ctx,
+                        &deform_mesh_ids,
+                        &deform_actor_ids,
+                        last_frame,
+                    )
+                })?
+            } else {
+                if !deform_actor_ids.is_empty() {
+                    return Err(invalid(
+                        "actor fluid colliders require an engine-backed scene",
+                    ));
+                }
+                (HashMap::new(), HashMap::new())
+            };
+        let doc_deform_last = if explicit_last_frame > 0 {
+            explicit_last_frame
+        } else {
+            max_emitter_end.max(24)
+        };
         dynamics::edit_liquid_document(scene, &refs, material, |d, map, material, prev_liquids| {
         let mut domain = DomainConfig {
             resolution: cfg.grid,
@@ -2293,6 +2373,7 @@ pub unsafe extern "C" fn ba_scene_liquid(
         }
 
         for (i, c) in obstacles.iter().enumerate() {
+            let kind = c.sticky & BA_OBSTACLE_KIND_MASK;
             let shape = if c.scene == 0 {
                 ColliderShape::Box {
                     center: c.center,
@@ -2302,18 +2383,38 @@ pub unsafe extern "C" fn ba_scene_liquid(
                 if c.scene != scene {
                     return Err(bad_handle());
                 }
-                let (g, _) = model::world(d, map.get(&c.id).copied().unwrap_or(c.id))?;
-                ColliderShape::TriangleMesh(TriangleMeshData {
-                    vertices: g.positions,
-                    triangles: g.indices,
-                })
+                match kind {
+                    BA_OBSTACLE_DEFORMING_MESH => {
+                        let mesh = if let Some(entry) = sampled_deform_meshes.get(&c.id) {
+                            entry.mesh.clone()
+                        } else {
+                            crate::actor::sample_doc_deforming_mesh(d, c.id, doc_deform_last)?
+                        };
+                        ColliderShape::DeformingMesh(mesh)
+                    }
+                    BA_OBSTACLE_ACTOR => {
+                        let entry = sampled_deform_actors
+                            .get(&c.id)
+                            .ok_or_else(|| invalid("missing deforming fluid actor"))?;
+                        ColliderShape::DeformingMesh(entry.mesh.clone())
+                    }
+                    _ => {
+                        let (g, _) = model::world(d, map.get(&c.id).copied().unwrap_or(c.id))?;
+                        ColliderShape::TriangleMesh(TriangleMeshData {
+                            vertices: g.positions,
+                            triangles: g.indices,
+                        })
+                    }
+                }
             };
             let adhesion_override = (c.adhesion >= 0.0).then_some(c.adhesion);
             let friction_override = (c.friction >= 0.0).then_some(c.friction);
+            let is_sticky =
+                (c.sticky & BA_OBSTACLE_STICKY) != 0 || adhesion_override.is_some_and(|a| a > 0.0);
             let collider = Collider {
                 id: format!("Collider.{i}"),
                 shape,
-                sticky: c.sticky != 0 || adhesion_override.is_some_and(|a| a > 0.0),
+                sticky: is_sticky,
                 enabled: true,
                 linear_velocity: [0.; 3],
                 angular_velocity: [0.; 3],
@@ -2322,9 +2423,18 @@ pub unsafe extern "C" fn ba_scene_liquid(
                 friction_override,
                 adhesion_override,
             };
-            config_hasher.update(
-                &serde_json::to_vec(&collider).map_err(|e| invalid(&e.to_string()))?,
-            );
+            if let ColliderShape::DeformingMesh(mesh) = &collider.shape {
+                config_hasher.update(b"deform-collider-v1");
+                config_hasher.update(collider.id.as_bytes());
+                config_hasher.update(&[u8::from(collider.sticky), u8::from(collider.enabled)]);
+                config_hasher.update(&adhesion_override.unwrap_or(-1.0).to_le_bytes());
+                config_hasher.update(&friction_override.unwrap_or(-1.0).to_le_bytes());
+                mesh.hash_into(&mut config_hasher);
+            } else {
+                config_hasher.update(
+                    &serde_json::to_vec(&collider).map_err(|e| invalid(&e.to_string()))?,
+                );
+            }
             sim.add_obstacle(collider)
                 .map_err(|e| invalid(&e.to_string()))?;
         }

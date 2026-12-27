@@ -263,10 +263,15 @@ pub struct SnowCollider {
     pub adhesion: f32,
     /// Half thickness given to open sheets, metres. Zero picks half a cell.
     pub shell: f32,
+    /// Accumulate per-vertex `snow_pack`, `snow_wet`, and `snow_stain` contact
+    /// feedback on mesh/deforming-mesh solids. Enabled automatically for
+    /// [`ColliderShape::DeformingMesh`]; off by default for static/rigid solids.
+    pub track_contact: bool,
 }
 
 impl SnowCollider {
     pub fn new(id: impl Into<String>, shape: ColliderShape) -> Self {
+        let track_contact = matches!(&shape, ColliderShape::DeformingMesh(_));
         Self {
             solid: Collider {
                 id: id.into(),
@@ -283,6 +288,7 @@ impl SnowCollider {
             friction: 0.35,
             adhesion: 60.0,
             shell: 0.0,
+            track_contact,
         }
     }
 
@@ -299,6 +305,11 @@ impl SnowCollider {
     pub fn grip(mut self, friction: f32, adhesion: f32) -> Self {
         self.friction = friction;
         self.adhesion = adhesion;
+        self
+    }
+
+    pub fn track_contact(mut self, enabled: bool) -> Self {
+        self.track_contact = enabled;
         self
     }
 
@@ -382,6 +393,10 @@ impl SnowCollider {
             ColliderShape::TriangleMesh(mesh) => {
                 mesh.vertices.iter().map(|v| far(*v, 0.0)).reduce(f32::max)
             }
+            ColliderShape::DeformingMesh(mesh) => {
+                let (lo, hi) = mesh.total_bounds();
+                Some(far(lo, 0.0).max(far(hi, 0.0)))
+            }
         }
     }
 
@@ -424,6 +439,11 @@ impl SnowCollider {
                 let pad = Vec3::splat(self.shell.max(0.0));
                 Some((lo - pad, hi + pad))
             }
+            ColliderShape::DeformingMesh(mesh) => {
+                let (lo, hi) = mesh.total_bounds();
+                let pad = Vec3::splat(self.shell.max(0.0));
+                Some((Vec3::from(lo) - pad, Vec3::from(hi) + pad))
+            }
         }
     }
 
@@ -440,6 +460,22 @@ impl SnowCollider {
     ) -> Option<Option<(Vec3, Vec3)>> {
         if !self.solid.enabled {
             return None;
+        }
+        if let ColliderShape::DeformingMesh(mesh) = &self.solid.shape {
+            let f1 = f64::from(frame);
+            let f0 = if frame == 0 { 0.0 } else { f1 - 1.0 };
+            let speed = mesh
+                .max_speed(f0 + 1e-4, frame_dt)
+                .max(mesh.max_speed(f1, frame_dt));
+            if speed <= 1e-6 {
+                return None;
+            }
+            let (lo0, hi0) = mesh.bounds_at(f0);
+            let (lo1, hi1) = mesh.bounds_at(f1);
+            let pad = Vec3::splat(self.shell.max(0.0));
+            let lo = Vec3::from(lo0).min(Vec3::from(lo1)) - pad;
+            let hi = Vec3::from(hi0).max(Vec3::from(hi1)) + pad;
+            return Some(Some((lo, hi)));
         }
         const SAMPLES: usize = 8;
         let start = f64::from(frame.saturating_sub(1));
@@ -600,6 +636,12 @@ impl SnowConfig {
             .iter()
             .filter(|c| c.solid.enabled)
             .map(|c| {
+                if let ColliderShape::DeformingMesh(mesh) = &c.solid.shape {
+                    return samples
+                        .iter()
+                        .map(|&u| mesh.max_speed(start + u, frame_dt))
+                        .fold(0.0, f32::max);
+                }
                 let r = c.radius().unwrap_or(span).min(span);
                 samples
                     .iter()
