@@ -456,7 +456,18 @@ impl FarmClient for LoopbackClient {
             .start(spec.clone(), self.generation, scene.to_vec())
         {
             Ok(Some(run)) => run,
-            Ok(None) => return Ok(Outcome::Local("worker_unavailable")),
+            Ok(None) => {
+                if let Some(worker_id) = &spec.worker
+                    && self.home.pinned_worker_busy(self.generation, spec)
+                {
+                    return Err(CommandError::new(ErrorCode::InvalidState, "worker_busy")
+                        .with_details(serde_json::json!({
+                            "reason": "worker_busy",
+                            "worker": worker_id,
+                        })));
+                }
+                return Ok(Outcome::Local("worker_unavailable"));
+            }
             Err(e) => {
                 return Err(CommandError::new(
                     ErrorCode::InvalidState,
@@ -481,10 +492,11 @@ impl FarmClient for LoopbackClient {
                     }) => lane.verified(unit, &png, elapsed_ms)?,
                     Ok(Event::Complete) => return Ok(Outcome::Complete),
                     Err(e) => {
-                        return Err(CommandError::new(
-                            ErrorCode::InvalidState,
-                            format!("{e:#}"),
-                        ));
+                        let mut err = CommandError::new(ErrorCode::InvalidState, format!("{e:#}"));
+                        if let Some(refusal) = run.refusal() {
+                            err = err.with_details(refusal);
+                        }
+                        return Err(err);
                     }
                 }
             }
@@ -1129,5 +1141,287 @@ fn p_dr_3_local_foreground_yields_worker_sentinel() -> Result<()> {
         let _ = task.await;
         drop(server);
     });
+    Ok(())
+}
+
+struct GatedRenderer {
+    payload: Vec<u8>,
+    hold_first: Arc<std::sync::atomic::AtomicBool>,
+    first_started: Arc<std::sync::atomic::AtomicBool>,
+    release_first: Arc<tokio::sync::Notify>,
+    yield_next: Arc<std::sync::atomic::AtomicBool>,
+    local_busy: Arc<std::sync::atomic::AtomicBool>,
+    started_frames: Arc<Mutex<Vec<i32>>>,
+    finished_frames: Arc<Mutex<Vec<i32>>>,
+    in_flight: Arc<AtomicUsize>,
+    peak: Arc<AtomicUsize>,
+}
+
+impl Renderer for GatedRenderer {
+    fn busy(&self) -> bool {
+        self.local_busy.load(Ordering::SeqCst)
+    }
+
+    async fn render(
+        &self,
+        _: Arc<tempfile::TempPath>,
+        _: Recipe,
+        unit: Unit,
+        _: CancellationToken,
+    ) -> std::result::Result<Vec<u8>, Reason> {
+        if self.yield_next.swap(false, Ordering::SeqCst) {
+            self.local_busy.store(true, Ordering::SeqCst);
+            return Err(Reason::LocalPriority);
+        }
+        let cur = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        self.peak.fetch_max(cur, Ordering::SeqCst);
+        self.started_frames.lock().unwrap().push(unit.frame);
+        if self.hold_first.swap(false, Ordering::SeqCst) {
+            let notified = self.release_first.notified();
+            self.first_started.store(true, Ordering::SeqCst);
+            notified.await;
+        }
+        self.finished_frames.lock().unwrap().push(unit.frame);
+        self.in_flight.fetch_sub(1, Ordering::SeqCst);
+        Ok(self.payload.clone())
+    }
+}
+
+fn run_frame_on_thread(
+    rt_handle: tokio::runtime::Handle,
+    home: Home,
+    generation: ba_farm::Id,
+    session_name: &str,
+    params: serde_json::Value,
+) -> std::result::Result<serde_json::Value, CommandError> {
+    render_plan::install(Some(Box::new(LoopbackClient {
+        rt: rt_handle,
+        home,
+        generation,
+    })));
+    let _reset = ResetFarmClient;
+    let mut eng = NativeEngine::new().expect("engine");
+    eng.rna_set_str("scene.render.engine", "CYCLES").unwrap();
+    eng.rna_set_str("scene.render.image_settings.color_mode", "RGBA")
+        .unwrap();
+    let mut state = SessionState::new(session_name);
+    let mut cfg = BaConfig {
+        farm: true,
+        ..Default::default()
+    };
+    let specs = ba_spec::SpecRegistry::load_all();
+    let mut ctx = CommandContext {
+        engine: &mut eng,
+        state: &mut state,
+        config: &mut cfg,
+        registry: &specs,
+        registered_commands: &[],
+    };
+    handle_frame(&mut ctx, &params)
+}
+
+/// P-RF-3: Two concurrent `render.frame --worker <W>` calls against a
+/// single-slot loopback worker both succeed in order (second queues until the
+/// first completes), `--no-wait` fails fast with `worker_busy`, and a
+/// mid-render `local_priority` preemption waits and retries cleanly by default
+/// (while `--no-wait` fails fast with `local_priority`).
+#[test]
+fn p_rf_3_render_frame_queues_on_busy_worker_retries_local_priority_and_honors_no_wait()
+-> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()?;
+    let net = Network {
+        loopback: true,
+        ..Default::default()
+    };
+    let expected_png = solid_png(16, 16, [44, 130, 220, 255]);
+    let hold_first = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let first_started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let release_first = Arc::new(tokio::sync::Notify::new());
+    let yield_next = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let local_busy = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let started_frames = Arc::new(Mutex::new(Vec::new()));
+    let finished_frames = Arc::new(Mutex::new(Vec::new()));
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let generation = [0xD4; 16];
+
+    let (home, server, worker, serve_task) = rt.block_on(async {
+        let home = Home::new(
+            Trust::open(&dir.path().join("home"), Role::Home)?,
+            dir.path().join("runs"),
+            vec![COHORT],
+        )?;
+        let server = home.listen(net).await?;
+        let worker = Arc::new(
+            Worker::bind(
+                Trust::open(&dir.path().join("worker"), Role::Worker)?,
+                net,
+                dir.path().join("cache"),
+                COHORT,
+                GatedRenderer {
+                    payload: expected_png.clone(),
+                    hold_first: hold_first.clone(),
+                    first_started: first_started.clone(),
+                    release_first: release_first.clone(),
+                    yield_next: yield_next.clone(),
+                    local_busy: local_busy.clone(),
+                    started_frames: started_frames.clone(),
+                    finished_frames: finished_frames.clone(),
+                    in_flight: in_flight.clone(),
+                    peak: peak.clone(),
+                },
+            )
+            .await?
+            .with_hostname("queue-gpu".into()),
+        );
+        let ticket = home
+            .host(worker.id(), generation, server.address()?)?
+            .context("invite")?;
+        let session = worker.connect(Some(&ticket.encode())).await?;
+        let peer = worker.clone();
+        let task = tokio::spawn(async move { peer.serve(session).await });
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while !home.ready(generation, Device::Cpu) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        Ok::<_, anyhow::Error>((home, server, worker, task))
+    })?;
+
+    let frame_params = |frame: i32, path: &Path, no_wait: bool| {
+        serde_json::json!({
+            "frame": frame,
+            "path": path,
+            "width": 16,
+            "height": 16,
+            "samples": 4,
+            "engine": "CYCLES",
+            "device": "CPU",
+            "worker": "queue-gpu",
+            "no_wait": no_wait,
+            "attach": "none",
+            "view": {"location": [0, -5, 2], "target": [0, 0, 0]},
+        })
+    };
+
+    // 1. Start frame 1 and wait until the worker is actively holding it.
+    let out1 = dir.path().join("f1.png");
+    let h1 = {
+        let handle = rt.handle().clone();
+        let home = home.clone();
+        let params = frame_params(1, &out1, false);
+        std::thread::spawn(move || run_frame_on_thread(handle, home, generation, "q1", params))
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while !first_started.load(Ordering::SeqCst) {
+        ensure!(std::time::Instant::now() < deadline, "frame 1 did not start");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // 2. While frame 1 is running, --no-wait fails fast with worker_busy.
+    let out_nowait = dir.path().join("nowait.png");
+    let err = run_frame_on_thread(
+        rt.handle().clone(),
+        home.clone(),
+        generation,
+        "q-nowait",
+        frame_params(99, &out_nowait, true),
+    )
+    .expect_err("--no-wait must fail fast on busy worker");
+    ensure!(
+        err.details.as_ref().and_then(|d| d["reason"].as_str()) == Some("worker_busy"),
+        "expected worker_busy, got {err:?}"
+    );
+    ensure!(!out_nowait.exists());
+
+    // 3. Start frame 2 concurrently (default wait = true); it queues behind frame 1.
+    let out2 = dir.path().join("f2.png");
+    let h2 = {
+        let handle = rt.handle().clone();
+        let home = home.clone();
+        let params = frame_params(2, &out2, false);
+        std::thread::spawn(move || run_frame_on_thread(handle, home, generation, "q2", params))
+    };
+    std::thread::sleep(Duration::from_millis(120));
+    ensure!(!h2.is_finished(), "frame 2 should still be queued while frame 1 runs");
+    ensure!(*started_frames.lock().unwrap() == vec![1]);
+
+    // Release frame 1; both frame 1 and frame 2 must complete cleanly in order.
+    release_first.notify_waiters();
+    let r1 = h1.join().expect("h1 join").expect("frame 1 ok");
+    let r2 = h2.join().expect("h2 join").expect("frame 2 ok");
+    ensure!(r1["frame"] == 1 && r2["frame"] == 2);
+    ensure!(fs::read(&out1)? == expected_png);
+    ensure!(fs::read(&out2)? == expected_png);
+    ensure!(*started_frames.lock().unwrap() == vec![1, 2]);
+    ensure!(*finished_frames.lock().unwrap() == vec![1, 2]);
+    ensure!(peak.load(Ordering::SeqCst) == 1);
+
+    // Wait for worker to return to idle before the local_priority tests.
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while !home.ready(generation, Device::Cpu) {
+        ensure!(std::time::Instant::now() < deadline, "worker did not return idle");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // 4. Mid-render local_priority preemption waits for local work to clear and retries.
+    yield_next.store(true, Ordering::SeqCst);
+    let busy_flag = local_busy.clone();
+    let clearer = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !busy_flag.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(150));
+        busy_flag.store(false, Ordering::SeqCst);
+    });
+    let out3 = dir.path().join("f3.png");
+    let r3 = run_frame_on_thread(
+        rt.handle().clone(),
+        home.clone(),
+        generation,
+        "q3",
+        frame_params(3, &out3, false),
+    )
+    .expect("frame 3 should retry and succeed after local_priority");
+    clearer.join().expect("clearer join");
+    ensure!(r3["frame"] == 3);
+    ensure!(fs::read(&out3)? == expected_png);
+
+    // Wait for worker to return to idle, then confirm --no-wait fails fast on local_priority.
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while !home.ready(generation, Device::Cpu) {
+        ensure!(std::time::Instant::now() < deadline, "worker did not return idle");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    yield_next.store(true, Ordering::SeqCst);
+    let out4 = dir.path().join("f4.png");
+    let err4 = run_frame_on_thread(
+        rt.handle().clone(),
+        home.clone(),
+        generation,
+        "q4",
+        frame_params(4, &out4, true),
+    )
+    .expect_err("--no-wait must fail fast on local_priority");
+    local_busy.store(false, Ordering::SeqCst);
+    ensure!(
+        err4.details.as_ref().and_then(|d| d["reason"].as_str()) == Some("local_priority"),
+        "expected local_priority, got {err4:?}"
+    );
+    ensure!(!out4.exists());
+
+    rt.block_on(async {
+        serve_task.abort();
+        let _ = serve_task.await;
+        worker.shutdown().await?;
+        server.shutdown().await?;
+        Ok::<_, anyhow::Error>(())
+    })?;
     Ok(())
 }

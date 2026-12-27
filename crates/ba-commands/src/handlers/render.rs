@@ -4486,6 +4486,8 @@ fn handle_frame_inner(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
     #[cfg(feature = "farm")]
     let (ext_sources, bake_actors) = farm::parse_ext_options(params)?;
     #[cfg(feature = "farm")]
+    let wait_for_worker = !get_bool(params, "no_wait")?.unwrap_or(false);
+    #[cfg(feature = "farm")]
     if wants_farm {
         if preview.is_some() {
             return Err(invalid(
@@ -4645,6 +4647,7 @@ fn handle_frame_inner(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
             effective_samples,
             worker,
             use_farm,
+            wait_for_worker,
             calibration,
             &ext_sources,
             bake_actors,
@@ -8408,6 +8411,8 @@ fn render_sequence_inner(
     #[cfg(feature = "farm")]
     let (ext_sources, bake_actors) = farm::parse_ext_options(params)?;
     #[cfg(feature = "farm")]
+    let wait_for_worker = !get_bool(params, "no_wait")?.unwrap_or(false);
+    #[cfg(feature = "farm")]
     if ba_core::dom::frame_data::has_bindings(ctx.engine.document()) {
         let _ = ba_ffi::actor::record_scene_extensions(ctx.engine);
     }
@@ -8419,6 +8424,7 @@ fn render_sequence_inner(
         effective_samples,
         audio.as_deref(),
         worker,
+        wait_for_worker,
         &ext_sources,
         bake_actors,
         &mut farm_report,

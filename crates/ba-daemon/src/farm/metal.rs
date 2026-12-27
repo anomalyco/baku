@@ -97,11 +97,20 @@ impl Lane {
             budget > 0,
         )?;
         sandbox::prepend_ext_dirs(&mut command, &ext_dirs);
-        let cache_key = if budget > 0 {
+        let persistent_cache = super::shader::apply_worker_kernel_cache(
+            &mut command,
+            cfg,
+            &launcher.state,
+            Device::Metal,
+        );
+        let cache_key = if let Some(root) = persistent_cache {
+            let cache =
+                ba_supervisor::ShaderCache::resolve(cfg, &ba_protocol::platform::runtime_dir());
+            let _ = super::shader::repair_metal(&root.join("cycles"), &cache.root, budget);
+            None
+        } else if budget > 0 {
             let key = super::launcher::metal_cache_key()?;
-            // A restored snapshot still gets refreshed after the trusted
-            // probe: background specialization may have completed expensive
-            // pipelines that an older persisted generation did not contain.
+            // Fallback when the persistent kernel cache directory is unavailable.
             super::shader::restore(
                 &launcher.state,
                 &dir.path().join("out/cache/cycles"),

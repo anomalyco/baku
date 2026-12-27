@@ -145,15 +145,7 @@ impl Lane {
             linked,
         )?;
         sandbox::prepend_ext_dirs(&mut cmd, &ctx.ext_dirs);
-        if recipe.device == Device::Optix {
-            super::shader::restore(
-                &ctx.state,
-                &dir.path().join("jobs/cache/optix"),
-                super::shader::OPTIX,
-                ba_supervisor::ShaderCache::kernel_budget(cfg.shader_cache_size),
-                env!("BA_FARM_COMMIT").as_bytes(),
-            );
-        }
+        super::shader::apply_worker_kernel_cache(&mut cmd, cfg, &ctx.state, recipe.device);
         let mut command = Command::from(cmd);
         command
             .kill_on_drop(true)

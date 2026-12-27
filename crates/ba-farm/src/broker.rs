@@ -933,6 +933,47 @@ impl Home {
         self
     }
 
+    fn has_active_direct(s: &State, owner: Owner) -> bool {
+        s.runs
+            .values()
+            .any(|r| !r.cancel.is_cancelled() && !r.scheduler.complete() && r.direct == Some(owner))
+    }
+
+    /// True when `spec` pins a connected, authorized, compatible LAN worker
+    /// that is currently busy or transiently yielded (e.g. `local_priority` or
+    /// `warming`) rather than offline, revoked, incompatible, or unavailable.
+    pub fn pinned_worker_busy(&self, generation: Id, spec: &RunSpec) -> bool {
+        let Some(target) = spec.worker.as_deref() else {
+            return false;
+        };
+        let Ok(id) = target.parse::<EndpointId>() else {
+            return false;
+        };
+        if (self.0.upgrading)() || spec.recipe.product != crate::Product::Sequence {
+            return false;
+        }
+        let s = self.lock();
+        let Some(p) = s.peers.get(&id) else {
+            return false;
+        };
+        if p.cloud.is_some()
+            || p.native.is_some()
+            || !p.conn.open()
+            || !s.trust.allowed(id, generation)
+            || !self.matches(p.cohort, spec.recipe.device)
+            || (spec.calibration == ba_protocol::farm::Calibration::Strict
+                && !self.exact(p.cohort, spec.recipe.device))
+        {
+            return false;
+        }
+        match p.state {
+            "idle" => Self::has_active_direct(&s, p.owner),
+            "unavailable" => false,
+            "yielded" => matches!(p.reason, None | Some("local_priority" | "warming")),
+            _ => true,
+        }
+    }
+
     /// Unlike status, a selector must only see live grants for this document.
     pub fn roster(&self, generation: Id) -> ba_protocol::farm::Roster {
         let s = self.lock();
@@ -942,15 +983,22 @@ impl Home {
             .filter(|(id, p)| {
                 p.cloud.is_none() && p.conn.open() && s.trust.allowed(**id, generation)
             })
-            .map(|(id, p)| ba_protocol::farm::Worker {
-                id: id.to_string(),
-                hostname: p.hostname.clone(),
-                label: p.label.clone(),
-                state: p.state.into(),
-                device: p.cohort.device,
-                target: p.ext_caps.target.clone(),
-                has_blood: p.ext_caps.has_blood,
-                extensions: p.ext_caps.installed.clone(),
+            .map(|(id, p)| {
+                let state = if p.state == "idle" && Self::has_active_direct(&s, p.owner) {
+                    "reserved"
+                } else {
+                    p.state
+                };
+                ba_protocol::farm::Worker {
+                    id: id.to_string(),
+                    hostname: p.hostname.clone(),
+                    label: p.label.clone(),
+                    state: state.into(),
+                    device: p.cohort.device,
+                    target: p.ext_caps.target.clone(),
+                    has_blood: p.ext_caps.has_blood,
+                    extensions: p.ext_caps.installed.clone(),
+                }
             })
             .collect();
         ba_protocol::farm::Roster {
@@ -1879,6 +1927,7 @@ impl Home {
                 || !access.lan.is_some_and(|g| s.trust.allowed(id, g))
                 || !peer.conn.open()
                 || peer.state != "idle"
+                || Self::has_active_direct(&s, peer.owner)
                 || !self.matches(peer.cohort, spec.recipe.device)
                 || (spec.calibration == ba_protocol::farm::Calibration::Strict
                     && !self.exact(peer.cohort, spec.recipe.device))
@@ -2911,13 +2960,25 @@ impl RunHandle {
                             && !p.health_status.is_dead()
                             && p.grace_deadline.is_some_and(|d| now < d)
                     });
-                    ensure!(
-                        r.refusal.is_none()
-                            && (reconnecting_ok
-                                || (self.home.allowed(&s, id, target, r)
-                                    && !matches!(s.peers[&id].state, "yielded" | "unavailable"))),
-                        "worker unavailable"
-                    );
+                    let viable = r.refusal.is_none()
+                        && (reconnecting_ok
+                            || (self.home.allowed(&s, id, target, r)
+                                && !matches!(s.peers[&id].state, "yielded" | "unavailable")));
+                    if !viable {
+                        let peer_reason = s
+                            .peers
+                            .get(&id)
+                            .filter(|p| matches!(p.state, "yielded" | "unavailable"))
+                            .and_then(|p| p.reason);
+                        if let Some(reason) = peer_reason
+                            && let Some(r) = s.runs.get_mut(&self.id)
+                        {
+                            r.refusal.get_or_insert_with(
+                                || json!({"reason": reason, "worker": id.to_string()}),
+                            );
+                        }
+                        bail!("worker unavailable");
+                    }
                 }
                 if r.access.skip_home && !r.scheduler.complete() {
                     let any_viable = s.peers.iter().any(|(&id, p)| {

@@ -851,6 +851,7 @@ pub(super) struct SequenceFarm {
     pub mixed: bool,
     pub provenance: ba_frames::Provenance,
     pub rendered_here: bool,
+    wait_for_worker: bool,
     extensions: ba_protocol::farm::ext::ExtRunSpec,
 }
 
@@ -943,82 +944,127 @@ impl SequenceFarm {
             self.rendered_here = true;
             return Ok(());
         }
-        let stage = TempDir(unique_path(self.directory(), "pending"));
-        let mut lane = FarmLane::new(eng, self.recipe, missing, stage.path().to_owned())?;
-        lane.bundle = Some(&self.scene);
-        let spec = RunSpec {
-            worker: self.worker.as_ref().map(|w| w.id.clone()),
-            calibration,
-            session: self.session.clone(),
-            job: jobs::current_job_id(),
-            recipe: self.recipe,
-            frames: lane.frames.clone(),
-            chunk_size: chunk_size as u32,
-            extensions: self.extensions.clone(),
-        };
-        let outcome = render_plan::run(&spec, &self.scene.bytes, &mut lane).map_err(|e| {
-            if self.worker.is_none() || e.code == ErrorCode::JobCancelled {
-                return e;
+        let mut waiter = WorkerWaiter::new();
+        loop {
+            if jobs::is_cancelled() {
+                return Err(cancelled_render());
             }
-            worker_error(
-                e.details
-                    .unwrap_or_else(|| json!({"reason":"worker_unavailable"})),
-            )
-        })?;
-        if self.worker.is_none() && matches!(outcome, Outcome::Mixed(_)) {
-            self.provenance = ba_frames::Provenance::Mixed;
-        }
-        match outcome {
-            Outcome::Local(reason) if self.worker.is_some() => {
-                return Err(worker_error(json!({"reason":reason})));
+            let stage = TempDir(unique_path(self.directory(), "pending"));
+            let mut lane =
+                FarmLane::new(eng, self.recipe, missing.clone(), stage.path().to_owned())?;
+            lane.bundle = Some(&self.scene);
+            let pinned_id = self.worker.as_ref().map(|w| w.id.clone());
+            let spec = RunSpec {
+                worker: pinned_id.clone(),
+                calibration,
+                session: self.session.clone(),
+                job: jobs::current_job_id(),
+                recipe: self.recipe,
+                frames: lane.frames.clone(),
+                chunk_size: chunk_size as u32,
+                extensions: self.extensions.clone(),
+            };
+            let outcome = match render_plan::run(&spec, &self.scene.bytes, &mut lane) {
+                Ok(outcome) => outcome,
+                Err(e) => {
+                    let Some(worker_id) = pinned_id.as_deref() else {
+                        return Err(e);
+                    };
+                    if e.code == ErrorCode::JobCancelled {
+                        return Err(e);
+                    }
+                    let detail = e
+                        .details
+                        .unwrap_or_else(|| json!({"reason":"worker_unavailable"}));
+                    let reason = detail["reason"].as_str().unwrap_or("worker_unavailable");
+                    if self.wait_for_worker && is_retryable_worker_reason(reason) {
+                        waiter.step()?;
+                        wait_for_pinned_worker_idle(worker_id, &mut waiter)?;
+                        continue;
+                    }
+                    return Err(worker_error(detail));
+                }
+            };
+            if self.worker.is_none() && matches!(outcome, Outcome::Mixed(_)) {
+                self.provenance = ba_frames::Provenance::Mixed;
             }
-            Outcome::HomeOnly(detail) if self.worker.is_some() => return Err(worker_error(detail)),
-            Outcome::Local(reason) => {
-                render_plan::local_only(&self.session, reason);
-                report.local(reason, render_plan::local_warning(reason));
-                self.rendered_here = true;
-                return Ok(());
-            }
-            Outcome::Complete => {}
-            Outcome::Mixed(device) if self.worker.is_some() => {
-                // A different native profile rendered the entire take. Report
-                // the verified backend even if it changed after preflight.
-                if let Some(worker) = &mut self.worker {
-                    worker.device = device;
+            match outcome {
+                Outcome::Local(reason) if pinned_id.is_some() => {
+                    let worker_id = pinned_id.as_deref().unwrap_or_default();
+                    let busy_race = matches!(reason, "no_compatible_worker" | "worker_unavailable")
+                        && pinned_worker_is_transiently_busy(worker_id);
+                    if self.wait_for_worker && (is_retryable_worker_reason(reason) || busy_race) {
+                        waiter.step()?;
+                        wait_for_pinned_worker_idle(worker_id, &mut waiter)?;
+                        continue;
+                    }
+                    if busy_race {
+                        return Err(worker_error(
+                            json!({"reason":"worker_busy","worker":worker_id}),
+                        ));
+                    }
+                    return Err(worker_error(json!({"reason":reason})));
+                }
+                Outcome::HomeOnly(detail) if pinned_id.is_some() => {
+                    let worker_id = pinned_id.as_deref().unwrap_or_default();
+                    if self.wait_for_worker
+                        && detail["reason"]
+                            .as_str()
+                            .is_some_and(is_retryable_worker_reason)
+                    {
+                        waiter.step()?;
+                        wait_for_pinned_worker_idle(worker_id, &mut waiter)?;
+                        continue;
+                    }
+                    return Err(worker_error(detail));
+                }
+                Outcome::Local(reason) => {
+                    render_plan::local_only(&self.session, reason);
+                    report.local(reason, render_plan::local_warning(reason));
+                    self.rendered_here = true;
+                    return Ok(());
+                }
+                Outcome::Complete => {}
+                Outcome::Mixed(device) if self.worker.is_some() => {
+                    // A different native profile rendered the entire take. Report
+                    // the verified backend even if it changed after preflight.
+                    if let Some(worker) = &mut self.worker {
+                        worker.device = device;
+                    }
+                }
+                Outcome::HomeOnly(detail) => report.home_only(detail),
+                Outcome::Mixed(other) if calibration == Calibration::Off => {
+                    self.mixed = self.recipe.device != other;
+                    report.warnings.push(format!(
+                        "{} contributed frames with farm calibration off. Pixels may differ.",
+                        other.backend()
+                    ));
+                }
+                Outcome::Mixed(other) if self.recipe.device == other => {
+                    report.warnings.push(format!(
+                        "Mixed Cycles preview: different {} profiles passed a common frame comparison. Pixels can vary across machines.",
+                        other.backend()
+                    ));
+                }
+                Outcome::Mixed(other) => {
+                    report.warnings.push(format!(
+                        "Mixed Cycles preview: {} and {} passed a common frame comparison. Pixels can vary across devices.",
+                        self.recipe.device.backend(),other.backend()));
+                    self.mixed = true;
                 }
             }
-            Outcome::HomeOnly(detail) => report.home_only(detail),
-            Outcome::Mixed(other) if calibration == Calibration::Off => {
-                self.mixed = self.recipe.device != other;
-                report.warnings.push(format!(
-                    "{} contributed frames with farm calibration off. Pixels may differ.",
-                    other.backend()
-                ));
+            lane.verify_all()?;
+            if jobs::is_cancelled() {
+                return Err(cancelled_render());
             }
-            Outcome::Mixed(other) if self.recipe.device == other => {
-                report.warnings.push(format!(
-                    "Mixed Cycles preview: different {} profiles passed a common frame comparison. Pixels can vary across machines.",
-                    other.backend()
-                ));
-            }
-            Outcome::Mixed(other) => {
-                report.warnings.push(format!(
-                    "Mixed Cycles preview: {} and {} passed a common frame comparison. Pixels can vary across devices.",
-                    self.recipe.device.backend(),other.backend()));
-                self.mixed = true;
-            }
+            self.rendered_here |= lane.rendered_here;
+            self.batch = Some(Batch {
+                stage,
+                frames: lane.frames,
+                elapsed_ms: lane.elapsed_ms,
+            });
+            return Ok(());
         }
-        lane.verify_all()?;
-        if jobs::is_cancelled() {
-            return Err(cancelled_render());
-        }
-        self.rendered_here |= lane.rendered_here;
-        self.batch = Some(Batch {
-            stage,
-            frames: lane.frames,
-            elapsed_ms: lane.elapsed_ms,
-        });
-        Ok(())
     }
 
     /// Transfer only the requested run into ba_frames' fresh stage. It
@@ -1091,6 +1137,7 @@ pub(super) fn run_frame(
     samples: Option<i32>,
     selector: Option<&str>,
     use_farm: bool,
+    wait_for_worker: bool,
     calibration: Calibration,
     ext_sources: &[ba_protocol::farm::ext::ExtSource],
     bake_actors: bool,
@@ -1105,25 +1152,44 @@ pub(super) fn run_frame(
         None if !use_farm && !skip_home => return Ok(None),
         None if skip_home => None,
         None => {
-            let peers =
-                roster().map_err(|reason| Roster::default().error(json!({"reason": reason})))?;
-            if !ctx.config.farm {
-                return Err(peers.error(json!({"reason": "farm_disabled"})));
-            }
             let preferred = effective_device(ctx.engine);
-            let idle: Vec<&Worker> = peers
-                .workers
-                .iter()
-                .filter(|w| w.state == "idle")
-                .collect();
-            let picked = idle
-                .iter()
-                .copied()
-                .find(|w| Some(w.device) == preferred)
-                .or_else(|| idle.iter().copied().find(|w| w.device != Device::Cpu))
-                .or_else(|| idle.first().copied())
-                .ok_or_else(|| peers.error(json!({"reason": "worker_unavailable"})))?;
-            chosen_id = Some(picked.id.clone());
+            let mut waiter = WorkerWaiter::new();
+            let picked_id = loop {
+                if jobs::is_cancelled() {
+                    return Err(cancelled_render());
+                }
+                let peers = roster()
+                    .map_err(|reason| Roster::default().error(json!({"reason": reason})))?;
+                if !ctx.config.farm {
+                    return Err(peers.error(json!({"reason": "farm_disabled"})));
+                }
+                let idle: Vec<&Worker> = peers
+                    .workers
+                    .iter()
+                    .filter(|w| w.state == "idle")
+                    .collect();
+                if let Some(picked) = idle
+                    .iter()
+                    .copied()
+                    .find(|w| Some(w.device) == preferred)
+                    .or_else(|| idle.iter().copied().find(|w| w.device != Device::Cpu))
+                    .or_else(|| idle.first().copied())
+                {
+                    break picked.id.clone();
+                }
+                let any_busy = peers
+                    .workers
+                    .iter()
+                    .any(|w| is_transient_worker_state(&w.state));
+                if !any_busy {
+                    return Err(peers.error(json!({"reason": "worker_unavailable"})));
+                }
+                if !wait_for_worker {
+                    return Err(peers.error(json!({"reason": "worker_busy"})));
+                }
+                waiter.step()?;
+            };
+            chosen_id = Some(picked_id);
             chosen_id.as_deref()
         }
     };
@@ -1134,6 +1200,7 @@ pub(super) fn run_frame(
         samples,
         None,
         effective_selector,
+        wait_for_worker,
         ext_sources,
         bake_actors,
         report,
@@ -1169,6 +1236,199 @@ fn roster() -> Result<Roster, &'static str> {
 
 fn worker_error(detail: serde_json::Value) -> CommandError {
     roster().unwrap_or_default().error(detail)
+}
+
+fn is_transient_worker_state(state: &str) -> bool {
+    matches!(
+        state,
+        "rendering" | "staging" | "reserved" | "yielded" | "warming" | "calibrating" | "reconnecting"
+    )
+}
+
+fn is_retryable_worker_reason(reason: &str) -> bool {
+    matches!(reason, "worker_busy" | "local_priority" | "warming")
+}
+
+fn error_reason(err: &CommandError) -> Option<&str> {
+    err.details.as_ref()?.get("reason")?.as_str()
+}
+
+fn pinned_worker_is_transiently_busy(worker_id: &str) -> bool {
+    roster().ok().is_some_and(|peers| {
+        peers
+            .workers
+            .iter()
+            .find(|w| w.id == worker_id)
+            .is_some_and(|w| is_transient_worker_state(&w.state))
+    })
+}
+
+/// Polite, cancel-responsive backoff helper that emits periodic
+/// `waiting_for_worker` job stage heartbeats while queued behind a busy or
+/// locally-preempted farm worker.
+struct WorkerWaiter {
+    delay: std::time::Duration,
+    last_stage: Option<std::time::Instant>,
+}
+
+impl WorkerWaiter {
+    const MIN_DELAY: std::time::Duration = std::time::Duration::from_millis(50);
+    const MAX_DELAY: std::time::Duration = std::time::Duration::from_millis(250);
+    const CANCEL_SLICE: std::time::Duration = std::time::Duration::from_millis(25);
+    const HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(2);
+
+    fn new() -> Self {
+        Self {
+            delay: Self::MIN_DELAY,
+            last_stage: None,
+        }
+    }
+
+    fn step(&mut self) -> Result<(), CommandError> {
+        if jobs::is_cancelled() {
+            return Err(cancelled_render());
+        }
+        let now = std::time::Instant::now();
+        if self
+            .last_stage
+            .is_none_or(|prev| now.duration_since(prev) >= Self::HEARTBEAT)
+        {
+            jobs::stage("waiting_for_worker");
+            self.last_stage = Some(now);
+        }
+        let mut remaining = self.delay;
+        while !remaining.is_zero() {
+            let slice = remaining.min(Self::CANCEL_SLICE);
+            std::thread::sleep(slice);
+            if jobs::is_cancelled() {
+                return Err(cancelled_render());
+            }
+            remaining = remaining.saturating_sub(slice);
+        }
+        self.delay = (self.delay * 2).min(Self::MAX_DELAY);
+        Ok(())
+    }
+}
+
+fn resolve_worker_waiting(
+    selector: &str,
+    farm_enabled: bool,
+    wait: bool,
+) -> Result<Option<Worker>, CommandError> {
+    let mut waiter = WorkerWaiter::new();
+    loop {
+        if jobs::is_cancelled() {
+            return Err(cancelled_render());
+        }
+        let peers =
+            roster().map_err(|reason| Roster::default().error(json!({"reason": reason})))?;
+        match peers.resolve(selector) {
+            Ok(worker) => {
+                if !farm_enabled {
+                    return Err(peers.error(json!({"reason": "farm_disabled"})));
+                }
+                return Ok(worker.cloned());
+            }
+            Err(err) => {
+                if !farm_enabled {
+                    return Err(peers.error(json!({"reason": "farm_disabled"})));
+                }
+                if !wait || error_reason(&err) != Some("worker_busy") {
+                    return Err(err);
+                }
+                let matched_id = err
+                    .details
+                    .as_ref()
+                    .and_then(|d| d.get("worker"))
+                    .and_then(serde_json::Value::as_str);
+                let transient = matched_id.is_some_and(|id| {
+                    peers
+                        .workers
+                        .iter()
+                        .find(|w| w.id == id)
+                        .is_some_and(|w| is_transient_worker_state(&w.state))
+                });
+                if !transient {
+                    return Err(err);
+                }
+                waiter.step()?;
+            }
+        }
+    }
+}
+
+fn wait_for_pinned_worker_idle(
+    worker_id: &str,
+    waiter: &mut WorkerWaiter,
+) -> Result<(), CommandError> {
+    loop {
+        if jobs::is_cancelled() {
+            return Err(cancelled_render());
+        }
+        let peers =
+            roster().map_err(|reason| Roster::default().error(json!({"reason": reason})))?;
+        match peers.resolve(worker_id) {
+            Ok(Some(_)) => return Ok(()),
+            Ok(None) => return Err(peers.error(json!({"reason": "worker_unavailable"}))),
+            Err(err) => {
+                if error_reason(&err) != Some("worker_busy") {
+                    return Err(err);
+                }
+                let transient = peers
+                    .workers
+                    .iter()
+                    .find(|w| w.id == worker_id)
+                    .is_some_and(|w| is_transient_worker_state(&w.state));
+                if !transient {
+                    return Err(err);
+                }
+                waiter.step()?;
+            }
+        }
+    }
+}
+
+/// Append absolute local `ExtSource` entries discovered from this session's
+/// standard `ba_ext` search directories (`BA_EXTENSIONS_DIR`, `BAKU_EXTENSIONS`,
+/// `BAKU_SESSION_EXTENSIONS`, `<cwd>/.baku/extensions`, and the user data dir)
+/// plus `extensions_project`.
+///
+/// The home farm broker runs as a separate daemon process and does not inherit
+/// a session's `BA_EXTENSIONS_DIR` or working directory; forwarding discovered
+/// paths as `ExtSource` entries lets each session ship its own loaded extension
+/// build without requiring a redundant `--ext-source` flag. Explicit
+/// `--ext-source` overrides stay first and always win.
+pub(super) fn augment_ext_sources_from_session(
+    required: &[ba_protocol::farm::ext::ExtRequirement],
+    explicit: &[ba_protocol::farm::ext::ExtSource],
+    extensions_project: Option<&Path>,
+) -> Vec<ba_protocol::farm::ext::ExtSource> {
+    let mut out = explicit.to_vec();
+    if required.is_empty() {
+        return out;
+    }
+    let mut extra_dirs = Vec::new();
+    if let Some(proj) = extensions_project {
+        extra_dirs.push(proj.to_path_buf());
+        extra_dirs.push(proj.join(".baku").join("extensions"));
+    }
+    let cwd = std::env::current_dir().ok();
+    let (discovered, _) = ba_ext::native_v2::discover_manifests(&extra_dirs, cwd.as_deref());
+    for req in required {
+        if out.iter().any(|s| s.id == req.id && s.target.is_none()) {
+            continue;
+        }
+        if let Some(manifest) = discovered.iter().find(|m| m.id == req.id) {
+            let abs = std::path::absolute(&manifest.root_dir)
+                .unwrap_or_else(|_| manifest.root_dir.clone());
+            out.push(ba_protocol::farm::ext::ExtSource {
+                id: manifest.id.clone(),
+                source: abs.to_string_lossy().into_owned(),
+                target: None,
+            });
+        }
+    }
+    out
 }
 
 pub(super) fn parse_ext_options(
@@ -1231,6 +1491,7 @@ pub(super) fn prepare_sequence(
     samples: Option<i32>,
     audio: Option<&Path>,
     selector: Option<&str>,
+    wait_for_worker: bool,
     ext_sources: &[ba_protocol::farm::ext::ExtSource],
     bake_actors: bool,
     report: &mut Report,
@@ -1240,12 +1501,7 @@ pub(super) fn prepare_sequence(
         if ba_protocol::farm::is_home(selector) {
             return Ok(None);
         }
-        let peers = roster().map_err(|reason| Roster::default().error(json!({"reason":reason})))?;
-        let worker = peers.resolve(selector)?.cloned();
-        if !ctx.config.farm {
-            return Err(peers.error(json!({"reason":"farm_disabled"})));
-        }
-        worker
+        resolve_worker_waiting(selector, ctx.config.farm, wait_for_worker)?
     } else {
         if !ctx.config.farm || !report.ready(session, Product::Sequence) {
             return Ok(None);
@@ -1298,6 +1554,11 @@ pub(super) fn prepare_sequence(
     } else {
         ba_ffi::actor::required_extensions(ctx.engine)
     };
+    let resolved_ext_sources = augment_ext_sources_from_session(
+        &required,
+        ext_sources,
+        ctx.state.extensions_project.as_deref(),
+    );
     if !required.is_empty() {
         let targets: Vec<ba_protocol::farm::ext::ExtCaps> = if let Some(w) = &worker {
             vec![ba_protocol::farm::ext::ExtCaps {
@@ -1319,11 +1580,11 @@ pub(super) fn prepare_sequence(
                 })
                 .unwrap_or_default()
         };
-        check_extensions_for_targets(&required, ext_sources, &targets)?;
+        check_extensions_for_targets(&required, &resolved_ext_sources, &targets)?;
     }
     let extensions = ba_protocol::farm::ext::ExtRunSpec {
         required,
-        sources: ext_sources.to_vec(),
+        sources: resolved_ext_sources,
         bake_actors,
     };
     let scene = match Bundle::capture_reporting_with_actors(
@@ -1387,6 +1648,7 @@ pub(super) fn prepare_sequence(
         mixed: false,
         provenance: ba_frames::Provenance::Exact,
         rendered_here: false,
+        wait_for_worker,
         extensions,
     }))
 }
@@ -1707,7 +1969,12 @@ pub(super) fn preflight_sequence(
                     });
                 }
             }
-            check_extensions_for_targets(&required, ext_sources, &targets)?;
+            let resolved_ext_sources = augment_ext_sources_from_session(
+                &required,
+                ext_sources,
+                ctx.state.extensions_project.as_deref(),
+            );
+            check_extensions_for_targets(&required, &resolved_ext_sources, &targets)?;
         }
     }
     Ok((warnings, local_device, dims, recipe.samples))
@@ -1791,6 +2058,67 @@ fn worker_failure_is_valid_in_both_render_receipts() {
 }
 
 #[test]
+fn augment_ext_sources_discovers_ba_extensions_dir_and_keeps_explicit_first() {
+    const CHILD_ENV: &str = "BA_TEST_CMD_EXT_ENV_CHILD";
+    if std::env::var_os(CHILD_ENV).is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let ext_root = dir.path().join("exts");
+        let ext_dir = ext_root.join("demo");
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        std::fs::write(
+            ext_dir.join("extension.toml"),
+            "[extension]\nid = \"baku.env_demo\"\nversion = \"1.0.0\"\n\n[native]\nabi_version = 2\nlibrary = \"env_demo\"\n",
+        )
+        .unwrap();
+        let empty = dir.path().join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("handlers::render::farm::augment_ext_sources_discovers_ba_extensions_dir_and_keeps_explicit_first")
+            .arg("--nocapture")
+            .current_dir(dir.path())
+            .env(CHILD_ENV, &ext_dir)
+            // Use a relative BA_EXTENSIONS_DIR to verify we absolutize before sending to the broker.
+            .env("BA_EXTENSIONS_DIR", "exts")
+            .env("HOME", &empty)
+            .env("XDG_DATA_HOME", &empty)
+            .env_remove("BAKU_EXTENSIONS")
+            .env_remove("BAKU_SESSION_EXTENSIONS")
+            .status()
+            .unwrap();
+        assert!(status.success(), "child test failed: {status}");
+        return;
+    }
+
+    let expected_dir = PathBuf::from(std::env::var_os(CHILD_ENV).unwrap());
+    let req = vec![ba_protocol::farm::ext::ExtRequirement {
+        id: "baku.env_demo".into(),
+        eval_ids: vec!["baku.env_demo.eval".into()],
+        provenance: None,
+    }];
+    let discovered = augment_ext_sources_from_session(&req, &[], None);
+    assert_eq!(discovered.len(), 1);
+    assert_eq!(discovered[0].id, "baku.env_demo");
+    assert_eq!(discovered[0].target, None);
+    let src_path = PathBuf::from(&discovered[0].source);
+    assert!(src_path.is_absolute());
+    assert_eq!(
+        std::fs::canonicalize(&src_path).unwrap(),
+        std::fs::canonicalize(&expected_dir).unwrap()
+    );
+
+    // Explicit untargeted --ext-source wins and is not duplicated.
+    let explicit = vec![ba_protocol::farm::ext::ExtSource {
+        id: "baku.env_demo".into(),
+        source: "/custom/override".into(),
+        target: None,
+    }];
+    let kept = augment_ext_sources_from_session(&req, &explicit, None);
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].source, "/custom/override");
+}
+
+#[test]
 fn unsupported_png_settings_stay_local_before_export() {
     with_farm_plan(|ctx| {
         for (depth, mode) in [("8", "BW"), ("16", "BW")] {
@@ -1808,6 +2136,7 @@ fn unsupported_png_settings_stay_local_before_export() {
                 Some(1),
                 None,
                 None,
+                true,
                 &[],
                 false,
                 &mut report,

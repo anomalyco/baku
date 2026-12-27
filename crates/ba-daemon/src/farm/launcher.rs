@@ -540,18 +540,8 @@ async fn render(
         sandbox::command_with_tree(exe, &lib, &input, &output, task.recipe.device, linked)?;
     #[cfg(unix)]
     sandbox::prepend_ext_dirs(&mut command, &ext_dirs);
-    #[cfg(target_os = "linux")]
-    let cold_optix = (task.recipe.device == Device::Optix)
-        .then(|| scratch.path().join("jobs/cache/optix"))
-        .filter(|path| {
-            !super::shader::restore(
-                state,
-                path,
-                super::shader::OPTIX,
-                ba_supervisor::ShaderCache::kernel_budget(cfg.shader_cache_size),
-                env!("BA_FARM_COMMIT").as_bytes(),
-            )
-        });
+    #[cfg(unix)]
+    super::shader::apply_worker_kernel_cache(&mut command, cfg, state, task.recipe.device);
     let gpu = task.recipe.device != Device::Cpu;
     let permit = if gpu {
         let prefix = ba_supervisor::gpu_slot_prefix(cfg);
@@ -689,19 +679,6 @@ async fn render(
         drop(permit);
         ensure!(success, "render child refused unit");
         let png = sandbox::read_output(&output)?;
-        #[cfg(target_os = "linux")]
-        if task.probe
-            && let Some(path) = cold_optix
-            && ba_farm::png::validate(&png, [64, 64]).is_ok()
-        {
-            super::shader::save_probe(
-                state,
-                &path,
-                super::shader::OPTIX,
-                ba_supervisor::ShaderCache::kernel_budget(cfg.shader_cache_size),
-                env!("BA_FARM_COMMIT").as_bytes(),
-            );
-        }
         Ok(Some(png))
     }
 }

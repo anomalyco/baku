@@ -79,7 +79,7 @@ pub fn coerce_params_with_stdin(
         } else if matches!(spec.name.as_str(), "render.frame" | "render.sequence")
             && matches!(
                 key.as_str(),
-                "farm-calibration" | "ext-source" | "ext-sources" | "require-extensions" | "bake-actors"
+                "farm-calibration" | "ext-source" | "ext-sources" | "require-extensions" | "bake-actors" | "no-wait"
             )
         {
             match key.as_str() {
@@ -1403,6 +1403,7 @@ mod tests {
                 "--ext-source",
                 "baku.b=/tmp/b",
                 "--bake-actors",
+                "--no-wait",
             ]),
         )
         .unwrap();
@@ -1410,6 +1411,15 @@ mod tests {
         assert_eq!(p["farm_calibration"], "off");
         assert_eq!(p["ext_sources"], json!(["baku.a=/tmp/a", "baku.b=/tmp/b"]));
         assert_eq!(p["bake_actors"], true);
+        assert_eq!(p["no_wait"], true);
+
+        let seq_spec = ba_spec::SpecRegistry::find_command("render.sequence").unwrap();
+        let seq_p = coerce_params(
+            &seq_spec,
+            &tokens(&["--out_dir", "/tmp/seq", "--worker", "linux", "--no-wait"]),
+        )
+        .unwrap();
+        assert_eq!(seq_p["no_wait"], true);
 
         let auto = coerce_params(&spec, &tokens(&["--path", "/tmp/still.png", "--farm"])).unwrap();
         assert_eq!(auto["farm"], true);
