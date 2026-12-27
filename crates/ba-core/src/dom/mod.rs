@@ -1316,7 +1316,9 @@ fn strip_fluid_trailer(bytes: &[u8]) -> &[u8] {
         else {
             return bytes;
         };
-        if version == 1 && blend <= end - len {
+        // BASIM001 version 1 = sim tracks only; version 2 = VERSION_WITH_ACTORS
+        // (emitted by `--bake-actors` when `actor_tracks` is non-empty).
+        if matches!(version, 1 | 2) && blend <= end - len {
             return &bytes[..blend];
         }
         return bytes;
