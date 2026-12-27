@@ -6,6 +6,12 @@ mod http;
 mod pool;
 mod registry;
 
+#[cfg(feature = "test-hooks")]
+pub mod testing {
+    pub use super::adapter::{Health, Presence};
+    pub use super::pool::{BrokerOps, ProviderOps, reconcile_with};
+}
+
 use crate::{client, error::CliError, output, params, session};
 use adapter::Adapter;
 use anyhow::{Context, Result, bail, ensure};

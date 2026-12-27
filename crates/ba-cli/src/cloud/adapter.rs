@@ -135,7 +135,7 @@ pub(super) fn is_transient_capacity_refusal(code: u16, detail: Option<&str>) -> 
 /// A missing response can be a delayed index. A terminal response has
 /// positively identified both the instance and our launch marker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Presence {
+pub enum Presence {
     Live,
     Terminal,
     Missing,
@@ -144,7 +144,7 @@ pub(super) enum Presence {
 /// Generic machine health verdict derived purely from declarative provider JSON
 /// (`status` endpoint + `resource.terminal` + `resource.unhealthy`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Health {
+pub enum Health {
     Healthy,
     Unhealthy,
     Terminated,

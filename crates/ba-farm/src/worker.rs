@@ -1618,10 +1618,17 @@ impl<R: Renderer> Worker<R> {
         let ext_dirs = if native.is_none() {
             let staged_path = path.to_path_buf();
             let cache_root = self.spool.clone();
-            tokio::task::spawn_blocking(move || {
+            match tokio::task::spawn_blocking(move || {
                 crate::ext::strip_and_install_envelope(&staged_path, &cache_root)
             })
-            .await??
+            .await?
+            {
+                Ok(dirs) => dirs,
+                Err(err) => {
+                    tracing::error!("worker failed to install offer extensions: {err:#}");
+                    return Err(err);
+                }
+            }
         } else {
             Vec::new()
         };

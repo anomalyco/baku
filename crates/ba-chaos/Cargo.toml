@@ -7,7 +7,11 @@ description = "Out-of-process fault and recovery checks for Baku render farms"
 
 [dependencies]
 anyhow.workspace = true
+ba-farm = { path = "../ba-farm" }
+ba-protocol = { path = "../ba-protocol", features = ["farm"] }
+ba-supervisor = { path = "../ba-supervisor", features = ["farm"] }
 ba-ui-rpc = { path = "../ba-ui-rpc" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
 ctrlc = { version = "3", features = ["termination"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 serde.workspace = true

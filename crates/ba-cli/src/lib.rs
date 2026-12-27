@@ -26,7 +26,9 @@ pub mod changelog;
 mod changelog;
 #[allow(dead_code)]
 mod client;
-#[cfg(feature = "farm")]
+#[cfg(all(feature = "farm", feature = "test-hooks"))]
+pub mod cloud;
+#[cfg(all(feature = "farm", not(feature = "test-hooks")))]
 mod cloud;
 mod diag_cmd;
 mod diff_cmd;

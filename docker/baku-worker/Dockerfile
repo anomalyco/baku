@@ -7,6 +7,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /verify
 COPY .github/release/signing.pub ./
+COPY tools/ci-install-blood.sh tools/blood-toolchain.toml ./tools/
 ARG BAKU_CHANNEL=stable
 ARG BAKU_VERSION
 RUN <<'VERIFY'
@@ -64,11 +65,14 @@ tar --zstd --extract --file="$archive" --directory=/opt/baku \
     --strip-components=1 --no-same-owner "baku-$BAKU_VERSION-linux-x64"
 chmod -R a+rX,go-w /opt/baku
 VERIFY
+# Install the repo-pinned, SHA-256-verified Blood compiler so workers can
+# natively compile portable/cross-ABI P2P extension bundles on demand.
+RUN bash ./tools/ci-install-blood.sh /opt/blood && chmod -R a+rX,go-w /opt/blood
 
 FROM debian:trixie-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        ca-certificates fonts-dejavu-core libatomic1 libdrm2 libegl1 \
-        libfontconfig1 libglvnd0 libgomp1 libstdc++6 libvulkan1 libxext6 zlib1g \
+        ca-certificates clang fonts-dejavu-core libatomic1 libc6-dev libdrm2 libegl1 \
+        libfontconfig1 libglvnd0 libgomp1 libstdc++6 libvulkan1 libxext6 lld zlib1g \
     && rm -rf /var/lib/apt/lists/*
 # Split /opt/baku into parallel layers so cloud hosts pull concurrently and cache the Cycles worker/kernels across Rust/Blood-only updates.
 COPY --from=verify /opt/baku/lib/cycles /opt/baku/lib/cycles
@@ -79,6 +83,7 @@ COPY --from=verify /opt/baku/LICENSE /opt/baku/LICENSE
 COPY --from=verify /opt/baku/skills /opt/baku/skills
 COPY --from=verify /opt/baku/bindings /opt/baku/bindings
 COPY --from=verify /opt/baku/bin /opt/baku/bin
+COPY --from=verify /opt/blood /opt/blood
 COPY --chmod=0555 docker/baku-worker/entrypoint.sh /usr/local/bin/baku-worker
 
 # Pin a GPU backend, including on hosts where the assigned minor isn't 0.
@@ -96,14 +101,14 @@ case "$(printf '%s' "$BAKU_CYCLES_WORKER" | tr '[:upper:]' '[:lower:]')" in
     *) echo "BAKU_CYCLES_WORKER must be cycles or blood" >&2; exit 1 ;;
 esac
 install -d -m 0755 /home/baku/.config/baku
-install -d -m 0700 -o 10001 -g 10001 /home/baku/run /var/lib/baku
+install -d -m 0700 -o 10001 -g 10001 /home/baku/run /home/baku/.cache /var/lib/baku /var/lib/baku/blood-cache
 printf '{"relay":true,"mdns":false,"device":"%s"}\n' "$BAKU_DEVICE" \
     > /home/baku/.config/baku/farm-policy.json
 POLICY
 
 ARG BAKU_VERSION
 LABEL org.opencontainers.image.version="${BAKU_VERSION}"
-ENV HOME=/home/baku PATH=/opt/baku/bin:/usr/bin:/bin \
+ENV HOME=/home/baku PATH=/opt/baku/bin:/opt/blood:/usr/bin:/bin \
     NVIDIA_DRIVER_CAPABILITIES=compute,graphics,utility \
     BAKU_CYCLES_WORKER="${BAKU_CYCLES_WORKER}"
 USER 10001:10001
@@ -111,6 +116,11 @@ WORKDIR /home/baku
 RUN <<'CHECK'
 set -eu
 test -s /opt/baku/lib/libba_ffi.so
+test -x /opt/blood/blood
+blood --version >/dev/null
+command -v clang >/dev/null
+command -v lld >/dev/null
+command -v cc >/dev/null
 test -s /opt/baku/bindings/blood/baku.blood
 test -x /opt/baku/lib/cycles/ba-cycles-worker
 if [ -e /opt/baku/lib/cycles/ba-blood-cycles-worker ]; then
@@ -121,6 +131,7 @@ missing=$(env -u LD_LIBRARY_PATH ldd \
     /opt/baku/bin/ba-daemon \
     /opt/baku/lib/libba_ffi.so \
     /opt/baku/lib/cycles/ba-cycles-worker \
+    /opt/blood/blood \
     | awk '/not found/ { print $1 }' | sort -u | tr '\n' ' ')
 if [ -n "$missing" ]; then
     echo "Missing shared libraries in worker image: $missing" >&2

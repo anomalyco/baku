@@ -213,6 +213,9 @@ name = "ba-chaos"
 version = "0.7.5"
 dependencies = [
  "anyhow",
+ "ba-farm",
+ "ba-protocol",
+ "ba-supervisor",
  "ba-ui-rpc",
  "ctrlc",
  "image",
@@ -221,6 +224,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
+ "tokio",
  "toml",
  "ureq",
 ]
