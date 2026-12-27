@@ -8950,11 +8950,31 @@ fn dispatch_render(
                         || cycles_device_state(ctx.engine).scene_device != "GPU"
                 }
             };
-        if !cpu
-            || (matches!(op, Operation::Sheet)
-                && p["preset"].is_null()
-                && sheet_preview(ctx.engine, p)?)
-        {
+        let is_sheet_preview = matches!(op, Operation::Sheet)
+            && p["preset"].is_null()
+            && sheet_preview(ctx.engine, p)?;
+        if !cpu || is_sheet_preview {
+            let is_farm_sequence =
+                cfg!(feature = "farm") && ctx.config.farm && matches!(op, Operation::Sequence);
+            let direct_cycles = cycles
+                && !cpu
+                && !is_sheet_preview
+                && !is_farm_sequence
+                && render_executor::supports_direct_cycles();
+            let run_direct = |ctx: &mut CommandContext<'_>, p: &Value| {
+                render_executor::dispatch_direct_cycles(ctx, op, p, |ctx, p| {
+                    preserve_subframe(ctx.engine, |eng| {
+                        let mut inner = CommandContext {
+                            engine: eng,
+                            state: ctx.state,
+                            config: ctx.config,
+                            registry: ctx.registry,
+                            registered_commands: ctx.registered_commands,
+                        };
+                        local(&mut inner, p)
+                    })
+                })
+            };
             let overlay_active = overlay_active(ctx);
             if matches!(op, Operation::Frame)
                 && (p["reference"].is_string()
@@ -9006,7 +9026,11 @@ fn dispatch_render(
                     .map(|bs| bs.overlay.save_materialized_state());
                 let res = (|| {
                     stage_overlay(ctx, target_f)?;
-                    render_executor::dispatch(ctx, op, p)
+                    if direct_cycles {
+                        run_direct(ctx, p)
+                    } else {
+                        render_executor::dispatch(ctx, op, p)
+                    }
                 })();
                 let _ = ctx.engine.restore(&cp);
                 if let Some(state) = prev_state
@@ -9017,7 +9041,11 @@ fn dispatch_render(
                 return res;
             }
             if !overlay_active {
-                return render_executor::dispatch(ctx, op, p);
+                return if direct_cycles {
+                    run_direct(ctx, p)
+                } else {
+                    render_executor::dispatch(ctx, op, p)
+                };
             }
         }
     }

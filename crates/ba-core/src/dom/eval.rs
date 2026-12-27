@@ -85,7 +85,11 @@ pub(super) fn lower_existing_sidecar_rev(
         authored_rev,
     )?;
     Ok((
-        Arc::new(sidecar.with_original_and_polygons(Arc::clone(&snapshot), warnings, polygons)),
+        Arc::new(
+            sidecar
+                .with_original_and_polygons(Arc::clone(&snapshot), warnings, polygons)
+                .with_dir(dir),
+        ),
         snapshot,
     ))
 }

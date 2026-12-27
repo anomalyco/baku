@@ -135,6 +135,34 @@ pub trait RenderExecutor {
     fn configure(&mut self, device: &str) -> Result<(), CommandError>;
     fn execute(&mut self, task: Task) -> Result<Outcome, CommandError>;
     fn tick(&mut self);
+    /// Like [`Self::tick`], with access to the author's `NativeEngine` so an
+    /// evicted direct Cycles lane can stop its idle `ba-cycles-worker` child.
+    fn tick_with_engine(&mut self, _engine: &mut NativeEngine) {
+        self.tick();
+    }
+    /// Whether local `CYCLES` renders should execute directly against the
+    /// author's `NativeEngine` (driving the already-isolated `ba-cycles-worker`
+    /// child process) instead of saving `.render.blend` into a second
+    /// `ba-daemon --render-worker` `NativeEngine` replica.
+    fn supports_direct_cycles(&self) -> bool {
+        false
+    }
+    /// Acquire residency, probe/select the Cycles GPU backend, and update
+    /// `gpu::renderer_state` before a direct local Cycles render. Called with
+    /// `engine.gpu_enabled() == true`.
+    fn prepare_direct_cycles(
+        &mut self,
+        _engine: &mut NativeEngine,
+        _config: &BaConfig,
+    ) -> Result<String, CommandError> {
+        Err(CommandError::new(
+            ErrorCode::InternalError,
+            "executor does not support direct Cycles rendering",
+        ))
+    }
+    /// Record completion (or Metal watchdog failure) of a direct local Cycles
+    /// render, updating `identity` and `gpu::renderer_state`.
+    fn finish_direct_cycles(&mut self, _engine: &mut NativeEngine, _metal_watchdog: bool) {}
     /// The identity of the renderer that last ran a task for this session (GPU, driver, compute
     /// runtimes, Cycles devices), as that renderer reported it; None before the first. Never
     /// reserves or starts a renderer.
@@ -159,6 +187,129 @@ pub fn tick() {
             e.tick();
         }
     });
+}
+
+pub fn tick_with_engine(engine: &mut NativeEngine) {
+    EXECUTOR.with_borrow_mut(|e| {
+        if let Some(e) = e {
+            e.tick_with_engine(engine);
+        }
+    });
+}
+
+pub fn supports_direct_cycles() -> bool {
+    EXECUTOR.with_borrow(|e| e.as_ref().is_some_and(|e| e.supports_direct_cycles()))
+}
+
+/// Execute a local `CYCLES` render directly from the author's `NativeEngine`
+/// through its isolated `ba-cycles-worker` child process, without staging
+/// `.render.blend` or spawning a duplicate `ba-daemon --render-worker`
+/// `NativeEngine` replica. Preserves `gpu_slot` admission, cancellation,
+/// Metal watchdog retry, renderer identity, and warm `ba-cycles-worker` reuse.
+pub fn dispatch_direct_cycles(
+    ctx: &mut CommandContext<'_>,
+    op: Operation,
+    params: &Value,
+    run_local: impl Fn(&mut CommandContext<'_>, &Value) -> Result<Value, CommandError>,
+) -> Result<Value, CommandError> {
+    let started = Instant::now();
+    crate::render_flush::prepare(ctx.engine)?;
+    ctx.state.inputs.refresh(ctx.engine)?;
+    ctx.state.inputs.verify_render()?;
+    let inputs_ms = since(started);
+
+    let renderer_before = identity().flatten();
+    let initial_tile_cap = ctx.state.metal_tile_cap;
+    let mut active_tile_cap = initial_tile_cap;
+    let scratch_for_cleanup = ctx.state.scratch_dir.clone();
+    crate::handlers::render::metal_watchdog::cleanup_resume(&scratch_for_cleanup);
+
+    let mut reserve_ms = 0.0f64;
+    let mut worker_ms = 0.0f64;
+    let mut retry_index = 0usize;
+    let prev_gpu = ctx.engine.gpu_enabled();
+    let result = loop {
+        ctx.engine.set_gpu_enabled(true);
+        let prep_started = Instant::now();
+        let prep = EXECUTOR.with_borrow_mut(|slot| {
+            let executor = slot.as_deref_mut().ok_or_else(|| {
+                CommandError::new(ErrorCode::InternalError, "renderer not installed")
+            })?;
+            executor.prepare_direct_cycles(ctx.engine, ctx.config)
+        });
+        reserve_ms += since(prep_started);
+        if let Err(err) = prep {
+            ctx.engine.set_gpu_enabled(prev_gpu);
+            break Err(err);
+        }
+
+        let run_started = Instant::now();
+        let gpu_settings = crate::handlers::gpu::settings(ctx.config, true);
+        let outcome = crate::handlers::render::metal_watchdog::with_tile_cap(active_tile_cap, || {
+            crate::handlers::gpu::run_with_gpu_settings(gpu_settings, || run_local(ctx, params))
+        });
+        worker_ms += since(run_started);
+
+        let is_watchdog = outcome
+            .as_ref()
+            .err()
+            .is_some_and(crate::handlers::render::metal_watchdog::is_metal_watchdog_error);
+        EXECUTOR.with_borrow_mut(|slot| {
+            if let Some(executor) = slot.as_deref_mut() {
+                executor.finish_direct_cycles(ctx.engine, is_watchdog);
+            }
+        });
+        ctx.engine.set_gpu_enabled(prev_gpu);
+
+        match outcome {
+            Ok(value) => break Ok(value),
+            Err(err) => {
+                if is_watchdog
+                    && !crate::handlers::jobs::is_cancelled()
+                    && let Some(cap) = crate::handlers::render::metal_watchdog::retry_tile_cap(
+                        initial_tile_cap,
+                        retry_index,
+                    )
+                {
+                    eprintln!(
+                        "[baku] macOS Metal watchdog reset detected; respawning fresh \
+                         Cycles worker with tile_size={cap} (retry {})",
+                        retry_index + 1
+                    );
+                    active_tile_cap = Some(cap);
+                    retry_index += 1;
+                    continue;
+                }
+                break Err(err);
+            }
+        }
+    };
+
+    crate::handlers::render::metal_watchdog::cleanup_resume(&scratch_for_cleanup);
+    if renderer_before.is_some() && identity().flatten() != renderer_before {
+        ctx.state.producer_generation = ctx.state.producer_generation.wrapping_add(1);
+    }
+    eprintln!(
+        "[baku] render {op:?} {}: inputs {inputs_ms:.2} reserve {reserve_ms:.2} stage - worker {worker_ms:.2} ms",
+        if result.is_ok() { "direct" } else { "failed" },
+    );
+    match result {
+        Ok(value) => {
+            ctx.state.metal_tile_cap = active_tile_cap;
+            Ok(value)
+        }
+        Err(err) => {
+            if matches!(op, Operation::Sequence) {
+                if let Some(dir) = params["out_dir"].as_str().filter(|s| !s.is_empty()) {
+                    ba_frames::sweep(std::path::Path::new(dir));
+                }
+                if let Some(store) = ba_frames::Store::from_env() {
+                    store.sweep();
+                }
+            }
+            Err(err)
+        }
+    }
 }
 
 pub(crate) fn reset() {
@@ -698,6 +849,122 @@ mod metal_watchdog_tests {
         }
         install(None);
         assert_eq!(*events.lock().unwrap(), vec!["reserve#1", "exec:None"]);
+    }
+
+    #[test]
+    fn direct_cycles_skips_render_blend_acquires_gpu_slot_and_retries_watchdog() {
+        struct DirectMock {
+            events: Arc<Mutex<Vec<String>>>,
+        }
+        impl RenderExecutor for DirectMock {
+            fn supports_direct_cycles(&self) -> bool {
+                true
+            }
+            fn prepare_direct_cycles(
+                &mut self,
+                engine: &mut NativeEngine,
+                _config: &BaConfig,
+            ) -> Result<String, CommandError> {
+                assert!(engine.gpu_enabled(), "engine must have gpu enabled in prepare");
+                self.events.lock().unwrap().push("prepare".into());
+                Ok("OPTIX".into())
+            }
+            fn finish_direct_cycles(&mut self, _engine: &mut NativeEngine, watchdog: bool) {
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push(format!("finish:{watchdog}"));
+            }
+            fn reserve(&mut self, _config: &BaConfig) -> Result<bool, CommandError> {
+                panic!("direct Cycles must never spawn/reserve a --render-worker replica");
+            }
+            fn configure(&mut self, _device: &str) -> Result<(), CommandError> {
+                Ok(())
+            }
+            fn execute(&mut self, _task: Task) -> Result<Outcome, CommandError> {
+                panic!("direct Cycles must never execute a staged .render.blend task");
+            }
+            fn tick(&mut self) {}
+            fn identity(&self) -> Option<Value> {
+                Some(serde_json::json!({"backend": "OPTIX"}))
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut eng = NativeEngine::init_default(false).unwrap();
+        let mut state = crate::SessionState::new("direct-cycles-test");
+        state.scratch_dir = tmp.path().join("scratch");
+        let mut config = BaConfig {
+            gpu_slots: 1,
+            gpu_min_free_mib: 0,
+            gpu_slot_prefix: Some(tmp.path().join("slot")),
+            ..Default::default()
+        };
+        let specs = ba_spec::SpecRegistry::load_all();
+        let registered: Vec<String> = Vec::new();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let _clear = ClearExecutor;
+        install(Some(Box::new(DirectMock {
+            events: events.clone(),
+        })));
+        assert!(supports_direct_cycles());
+
+        let attempts = std::cell::Cell::new(0usize);
+        // Wrap in an outer CPU-author run_command(None, ...) just like HandlerRegistry::dispatch.
+        let out = crate::handlers::gpu::run_command(None, || {
+            let mut ctx = CommandContext {
+                engine: &mut eng,
+                state: &mut state,
+                config: &mut config,
+                registry: &specs,
+                registered_commands: &registered,
+            };
+            dispatch_direct_cycles(&mut ctx, Operation::Frame, &serde_json::json!({}), |ctx, _| {
+                assert!(ctx.engine.gpu_enabled());
+                assert!(enabled(), "EXECUTOR RefCell must not be borrowed during render");
+                crate::handlers::gpu::acquire()?;
+                let n = attempts.get();
+                attempts.set(n + 1);
+                if n == 0 {
+                    Err(CommandError::new(ErrorCode::BlenderError, IMPACTING))
+                } else {
+                    Ok(serde_json::json!({"ok": true}))
+                }
+            })
+        })
+        .unwrap();
+        assert_eq!(out["ok"], true);
+        assert!(out.get("gpu_slot").is_some(), "gpu_slot must be reported: {out}");
+        assert!(out.get("gpu_wait_ms").is_some(), "gpu_wait_ms must be reported: {out}");
+        assert!(!eng.gpu_enabled(), "author engine must remain CPU-only after render");
+        assert!(!state.scratch_dir.join(".render.blend").exists());
+        assert_eq!(state.metal_tile_cap, Some(512));
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["prepare", "finish:true", "prepare", "finish:false"]
+        );
+
+        // Cancellation stops immediately without retrying.
+        let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let cancel_attempts = std::cell::Cell::new(0usize);
+        let err = crate::handlers::jobs::with_request_cancel(cancel_flag, || {
+            let mut ctx = CommandContext {
+                engine: &mut eng,
+                state: &mut state,
+                config: &mut config,
+                registry: &specs,
+                registered_commands: &registered,
+            };
+            dispatch_direct_cycles(&mut ctx, Operation::Frame, &serde_json::json!({}), |_, _| {
+                cancel_attempts.set(cancel_attempts.get() + 1);
+                Err(CommandError::new(ErrorCode::BlenderError, IMPACTING))
+            })
+        })
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::BlenderError);
+        assert_eq!(cancel_attempts.get(), 1);
+        assert!(!eng.gpu_enabled());
+        install(None);
     }
 
     #[test]

@@ -512,12 +512,13 @@ ba-cycles-worker --dump-node-registry | --version [--features] | --features | --
   // A lease supplies local-space positions. Keep transforms on the TLAS.
   scene_params.bvh_type = (live || leased) ? BVH_TYPE_DYNAMIC : BVH_TYPE_STATIC;
   scene_params.use_texture_cache = false;
-  std::vector<uint8_t> pre_descriptor, pre_arena;
+  std::vector<uint8_t> pre_descriptor;
+  MappedArena pre_arena;
   std::unique_ptr<Store> pre_store;
   if (!live) {
     pre_descriptor = load(options.at("--scene"));
-    pre_arena = load(options.at("--arena"));
-    pre_store = std::make_unique<Store>(pre_descriptor, pre_arena);
+    pre_arena = MappedArena::open(options.at("--arena"));
+    pre_store = std::make_unique<Store>(pre_descriptor, pre_arena.bytes());
     if (pre_store->has_osl_asset()) {
 #ifdef WITH_OSL
       scene_params.shadingsystem = SHADINGSYSTEM_OSL;
@@ -553,8 +554,7 @@ ba-cycles-worker --dump-node-registry | --version [--features] | --features | --
     pre_store.reset();
     pre_descriptor.clear();
     pre_descriptor.shrink_to_fit();
-    pre_arena.clear();
-    pre_arena.shrink_to_fit();
+    pre_arena = MappedArena{};
   }
   if (validate)
     return 0;

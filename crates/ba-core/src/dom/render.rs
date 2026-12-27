@@ -617,6 +617,27 @@ impl NativeEngine {
     pub fn cancel_token(&self) -> RenderCancel {
         self.cancel.clone()
     }
+    /// Whether `PreviewPolygons` have been lazily materialized for the current
+    /// document sidecar.
+    pub fn has_preview_polygons_loaded(&self) -> bool {
+        self.doc.file.has_polygons_loaded()
+            || self
+                .doc
+                .evaluated
+                .as_ref()
+                .is_some_and(|s| s.has_polygons_loaded())
+            || self.doc.eval_cache.has_polygons_loaded()
+    }
+    /// `(retained_graph_meshes, cached_mesh_metadata_entries)` in this engine's
+    /// lowering cache. `retained_graph_meshes` is always 0.
+    pub fn eval_cache_mesh_counts(&self) -> (usize, usize) {
+        self.doc.eval_cache.cached_mesh_counts()
+    }
+    /// Metadata bytes retained per mesh in this engine's lowering cache
+    /// (excluding BSG1 `Snapshot` slabs).
+    pub fn eval_cache_mesh_metadata_bytes(&self) -> usize {
+        self.doc.eval_cache.cached_mesh_metadata_bytes()
+    }
     pub fn schema_describe(
         &self,
         params: &Value,
@@ -1665,6 +1686,112 @@ mod tests {
         engine.set_bool(scene, "render.use_simplify", false)?;
         let restored_poly = engine.preview_mesh_polygons()?;
         assert_eq!(restored_poly.faces.len(), 96, "simplify off restores level 2");
+        Ok(())
+    }
+
+    #[test]
+    fn cached_lower_retains_no_graph_meshes_and_preserves_bsg1_parity() -> Result<()> {
+        use crate::dom::Kind;
+        let bytes = ResetSpec {
+            factory: true,
+            ..Default::default()
+        }
+        .encode()?;
+        let mut engine = NativeEngine::from_bytes(&bytes)?;
+        // Upload a second distinct mesh so one stays reused while the other edits.
+        let mut xyz = Vec::new();
+        let mut fv = Vec::new();
+        let mut fs = Vec::new();
+        let n = 32usize;
+        for y in 0..=n {
+            for x in 0..=n {
+                xyz.extend_from_slice(&[x as f32 * 0.1, y as f32 * 0.1, 0.0]);
+            }
+        }
+        let row = (n + 1) as i32;
+        for y in 0..n as i32 {
+            for x in 0..n as i32 {
+                let a = y * row + x;
+                fv.extend_from_slice(&[a, a + 1, a + row + 1, a + row]);
+                fs.push(4);
+            }
+        }
+        engine.mesh_upload("Grid", &xyz, &fv, &fs, true)?;
+        let snap1 = engine.snapshot();
+        let (retained, meta_count) = engine.eval_cache_mesh_counts();
+        assert_eq!(retained, 0, "CachedLower must not retain graph::Mesh");
+        assert!(meta_count >= 2, "expected metadata for Cube and Grid");
+        assert!(
+            engine.eval_cache_mesh_metadata_bytes() < 1024,
+            "metadata must stay tiny regardless of mesh vertex/triangle count"
+        );
+        // Standard BSG1 lowering must NOT materialize PreviewPolygons.
+        assert!(!engine.has_preview_polygons_loaded());
+
+        let geom1 = snap1
+            .directory_hashes(snap1.root_record().geometry)
+            .unwrap();
+
+        // Edit an unrelated object transform and seek frame; Grid's slab hash
+        // must be reused identically and match a fresh uncached lower.
+        let cube = engine.find(Kind::Object, "Cube")?;
+        engine.set_json(cube, "location", serde_json::json!([3.0, 1.0, -2.0]))?;
+        engine.frame_set(5)?;
+        let snap2 = engine.snapshot();
+        assert_eq!(engine.eval_cache_mesh_counts().0, 0);
+        assert!(!engine.has_preview_polygons_loaded());
+        let geom2 = snap2
+            .directory_hashes(snap2.root_record().geometry)
+            .unwrap();
+        assert_eq!(geom1, geom2, "unchanged mesh slab hashes must match exactly");
+
+        // Save via streaming write_to and verify materialized_bytes stays cold.
+        let tmp = tempfile::tempdir()?;
+        let saved = tmp.path().join("scene.blend");
+        let written = engine.file_save_exact(&saved)?;
+        assert_eq!(written as usize, engine.document().serialized_len());
+        assert!(
+            !engine.document().has_materialized_bytes(),
+            "file_save_exact must stream without populating materialized_bytes"
+        );
+
+        // Completely uncached lower with the same (namespace, document_id) must
+        // produce the exact same BSG1 root hash and geometry directory hashes.
+        let (uncached_snap, _) = crate::blend_bridge::lower_existing_blend_cached(
+            engine.document(),
+            std::path::Path::new("."),
+            engine.doc.file.namespace(),
+            engine.doc.file.document_id(),
+            None,
+        )
+        .map_err(|e| ShimError::value(e.to_string()))?;
+        assert_eq!(
+            snap2.directory_hashes(snap2.root_record().geometry).unwrap(),
+            uncached_snap
+                .directory_hashes(uncached_snap.root_record().geometry)
+                .unwrap(),
+            "cached reuse geometry directory must match uncached lower"
+        );
+        assert_eq!(
+            snap2.root(),
+            uncached_snap.root(),
+            "cached reuse BSG1 root must match uncached lower"
+        );
+
+        // Single-parse file_open_copy_with_home on a fresh engine sharing the
+        // same factory identity must also match exact BSG1 root hash.
+        let mut fresh = NativeEngine::from_bytes(&bytes)?;
+        let count = fresh.file_open_copy_with_home(&saved, None)?;
+        assert!(count >= 2);
+        assert!(!fresh.has_preview_polygons_loaded());
+        assert_eq!(fresh.eval_cache_mesh_counts().0, 0);
+        assert_eq!(fresh.snapshot().root(), snap2.root());
+
+        // Requesting preview polygons builds them lazily on demand (quads kept).
+        let poly = engine.preview_mesh_polygons()?;
+        assert!(engine.has_preview_polygons_loaded());
+        assert_eq!(poly.faces.len(), 6 + n * n);
+        assert!(poly.faces.iter().all(|f| f.corners.len() == 4));
         Ok(())
     }
 }
