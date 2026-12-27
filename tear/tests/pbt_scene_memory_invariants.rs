@@ -332,7 +332,7 @@ fn p_mem_3_lazy_preview_polygons_workbench_and_wireframe_parity() {
         ..Default::default()
     };
     let wire_live = engine
-        .render_preview_with_device(wire_settings.clone(), preview_raster::Device::Cpu)
+        .render_preview_with_device(wire_settings, preview_raster::Device::Cpu)
         .unwrap();
 
     // Freshly reopened engine (single-parse open) must match pixel-for-pixel.
@@ -555,7 +555,10 @@ fn p_mem_5_mmap_open_slab_spill_and_zero_materialization_parity() {
         .slabs()
         .filter(|s| s.is_heap() && s.bytes().len() >= (1 << 20))
         .count();
-    assert_eq!(large_heap, 0, "large BSG1 slabs must be mmap-backed, not heap");
+    assert_eq!(
+        large_heap, 0,
+        "large BSG1 slabs must be mmap-backed, not heap"
+    );
     let total_slab_bytes: usize = snap.slabs().map(|s| s.bytes().len()).sum();
     assert!(snap.heap_slab_bytes() < total_slab_bytes / 2);
 
@@ -674,7 +677,11 @@ fn p_mem_6_two_hundred_instance_shared_mesh_is_o1() {
                 )?;
                 if obj_linked {
                     eng.set_material_slot_link(ob, 0, "OBJECT")?;
-                    let chosen = if split_two && i % 2 == 1 { mat_b } else { mat_a };
+                    let chosen = if split_two && i % 2 == 1 {
+                        mat_b
+                    } else {
+                        mat_a
+                    };
                     eng.set_material_slot(ob, 0, Some(chosen))?;
                 }
             }

@@ -71,9 +71,7 @@ use ba_imaging::{
 };
 use ba_protocol::{
     BaConfig, ErrorCode, GpuMode,
-    farm::sim_bundle::{
-        Liquid01Sample, Liquid01Track, SimIndex, SnowChunk, SnowSample, SnowTrack,
-    },
+    farm::sim_bundle::{Liquid01Sample, Liquid01Track, SimIndex, SnowChunk, SnowSample, SnowTrack},
 };
 use ba_snow_gpu::{
     AirKind, AirborneSnow, SnowCollider, SnowConfig, SnowError, SnowFrame, SnowMaterial, SnowMesh,
@@ -411,7 +409,10 @@ fn pbt_snow_mid_frame_reversing_collider_speed() {
         };
         let mean_speed = amp * fps;
         let reported = cfg.collider_speed(peak);
-        prop_assert!(reported.is_finite() && reported > 0.0, "P-SFR-2: {reported}");
+        prop_assert!(
+            reported.is_finite() && reported > 0.0,
+            "P-SFR-2: {reported}"
+        );
         prop_assert!(
             reported >= mean_speed * 0.99,
             "P-SFR-2: reversing shake missed mid-frame peak: got {reported}, mean {mean_speed}"
@@ -744,7 +745,10 @@ fn pbt_frames_exr_multilayer_binary_roundtrip_and_prune() {
                 .with_passes(dedup_passes);
             prop_assert_eq!(proof.passes_digest(), proof_canon.passes_digest());
             for &f in &frames {
-                prop_assert_eq!(proof.frame_key(f).unwrap(), proof_canon.frame_key(f).unwrap());
+                prop_assert_eq!(
+                    proof.frame_key(f).unwrap(),
+                    proof_canon.frame_key(f).unwrap()
+                );
             }
 
             let tmp = tempfile::tempdir().unwrap();
@@ -901,71 +905,74 @@ fn pbt_per_camera_sequence_digest_isolation() {
         r#gen::u32_range(18..=120),
         r#gen::bool(),
     ));
-    property(cases, |_, (cam_count, ax, ay, delta, lens_mm, mutate_lens)| {
-        let mut eng = factory_engine("CYCLES");
-        let names = ["Cam_A", "Cam_B", "Cam_C", "Cam_D"];
-        let active_names = &names[..usize::from(cam_count)];
-        for (i, &name) in active_names.iter().enumerate() {
-            let data = eng.create(Kind::Camera, &format!("{name}_Data")).unwrap();
-            eng.create_object(name, Some(data)).unwrap();
-            eng.rna_set_f32_array(
-                &format!("D.objects[\"{name}\"].location"),
-                &[ax as f32 + i as f32 * 3.0, ay as f32 - 5.0, 2.0 + i as f32],
+    property(
+        cases,
+        |_, (cam_count, ax, ay, delta, lens_mm, mutate_lens)| {
+            let mut eng = factory_engine("CYCLES");
+            let names = ["Cam_A", "Cam_B", "Cam_C", "Cam_D"];
+            let active_names = &names[..usize::from(cam_count)];
+            for (i, &name) in active_names.iter().enumerate() {
+                let data = eng.create(Kind::Camera, &format!("{name}_Data")).unwrap();
+                eng.create_object(name, Some(data)).unwrap();
+                eng.rna_set_f32_array(
+                    &format!("D.objects[\"{name}\"].location"),
+                    &[ax as f32 + i as f32 * 3.0, ay as f32 - 5.0, 2.0 + i as f32],
+                )
+                .unwrap();
+                eng.rna_set_f64(&format!("D.cameras[\"{name}_Data\"].lens"), 35.0)
+                    .unwrap();
+            }
+            eng.flush_deferred().unwrap();
+            let before = sequence_camera_digests(eng.exact_save()).unwrap();
+            for &name in active_names {
+                prop_assert!(
+                    before.cameras.contains_key(name),
+                    "P-SFR-5: {name} should be isolated"
+                );
+            }
+
+            if mutate_lens && lens_mm != 35 {
+                eng.rna_set_f64("D.cameras[\"Cam_A_Data\"].lens", f64::from(lens_mm))
+                    .unwrap();
+            } else {
+                eng.rna_set_f32_array(
+                    "D.objects[\"Cam_A\"].location",
+                    &[ax as f32 + delta as f32, ay as f32 - 5.0, 2.0],
+                )
+                .unwrap();
+            }
+            eng.flush_deferred().unwrap();
+            let after = sequence_camera_digests(eng.exact_save()).unwrap();
+
+            prop_assert_ne!(before.cameras["Cam_A"], after.cameras["Cam_A"]);
+            prop_assert_ne!(before.for_camera("Cam_A"), after.for_camera("Cam_A"));
+            prop_assert_eq!(before.global, after.global);
+            for &other in &active_names[1..] {
+                prop_assert_eq!(
+                    before.cameras[other],
+                    after.cameras[other],
+                    "P-SFR-5: mutating Cam_A changed {other}"
+                );
+                prop_assert_eq!(before.for_camera(other), after.for_camera(other));
+            }
+
+            // Mutating a shared scene object invalidates global and every camera.
+            eng.mesh_upload(
+                "SharedProp",
+                &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+                &[0, 1, 2],
+                &[3],
+                false,
             )
             .unwrap();
-            eng.rna_set_f64(&format!("D.cameras[\"{name}_Data\"].lens"), 35.0)
-                .unwrap();
-        }
-        eng.flush_deferred().unwrap();
-        let before = sequence_camera_digests(eng.exact_save()).unwrap();
-        for &name in active_names {
-            prop_assert!(
-                before.cameras.contains_key(name),
-                "P-SFR-5: {name} should be isolated"
-            );
-        }
-
-        if mutate_lens && lens_mm != 35 {
-            eng.rna_set_f64("D.cameras[\"Cam_A_Data\"].lens", f64::from(lens_mm))
-                .unwrap();
-        } else {
-            eng.rna_set_f32_array(
-                "D.objects[\"Cam_A\"].location",
-                &[ax as f32 + delta as f32, ay as f32 - 5.0, 2.0],
-            )
-            .unwrap();
-        }
-        eng.flush_deferred().unwrap();
-        let after = sequence_camera_digests(eng.exact_save()).unwrap();
-
-        prop_assert_ne!(before.cameras["Cam_A"], after.cameras["Cam_A"]);
-        prop_assert_ne!(before.for_camera("Cam_A"), after.for_camera("Cam_A"));
-        prop_assert_eq!(before.global, after.global);
-        for &other in &active_names[1..] {
-            prop_assert_eq!(
-                before.cameras[other],
-                after.cameras[other],
-                "P-SFR-5: mutating Cam_A changed {other}"
-            );
-            prop_assert_eq!(before.for_camera(other), after.for_camera(other));
-        }
-
-        // Mutating a shared scene object invalidates global and every camera.
-        eng.mesh_upload(
-            "SharedProp",
-            &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
-            &[0, 1, 2],
-            &[3],
-            false,
-        )
-        .unwrap();
-        eng.flush_deferred().unwrap();
-        let shared = sequence_camera_digests(eng.exact_save()).unwrap();
-        prop_assert_ne!(after.global, shared.global);
-        for &name in active_names {
-            prop_assert_ne!(after.for_camera(name), shared.for_camera(name));
-        }
-    })
+            eng.flush_deferred().unwrap();
+            let shared = sequence_camera_digests(eng.exact_save()).unwrap();
+            prop_assert_ne!(after.global, shared.global);
+            for &name in active_names {
+                prop_assert_ne!(after.for_camera(name), shared.for_camera(name));
+            }
+        },
+    )
     .seed(0x5480_0005)
     .runs(16)
     .property_id("P-SFR-5")
@@ -991,8 +998,16 @@ fn pbt_bku1_render_opcodes_codec_and_validation() {
         } else {
             4 + u32::from(b[7]) * 16
         };
-        let percentage = if b[8] & 1 == 0 { 0 } else { 1 + u32::from(b[8]) };
-        let samples = if b[9] & 1 == 0 { 0 } else { 1 + u32::from(b[9]) };
+        let percentage = if b[8] & 1 == 0 {
+            0
+        } else {
+            1 + u32::from(b[8])
+        };
+        let samples = if b[9] & 1 == 0 {
+            0
+        } else {
+            1 + u32::from(b[9])
+        };
         let engine = b[10] % 2;
         let device = b[11] % 5;
         let file_format = b[12] % 3;
@@ -1001,7 +1016,11 @@ fn pbt_bku1_render_opcodes_codec_and_validation() {
         let passes: Vec<String> = (0..usize::from(b[15] % 5))
             .map(|i| format!("pass_{i}"))
             .collect();
-        let frames: Vec<i32> = b[16..].iter().take(6).map(|&x| i32::from(x) - 100).collect();
+        let frames: Vec<i32> = b[16..]
+            .iter()
+            .take(6)
+            .map(|&x| i32::from(x) - 100)
+            .collect();
         // BKU1 routing headers carry either a token or a peer, never both.
         let (token, peer) = match flags & 3 {
             1 => (Some("tok"), None),
@@ -1169,10 +1188,26 @@ fn pbt_bku1_render_opcodes_codec_and_validation() {
             path: None,
             use_cache: false,
         };
-        prop_assert!(base_rf(bad_engine, 0, 0, 0, None, vec![]).request(1, None, None).is_err());
-        prop_assert!(base_rf(0, bad_device, 0, 0, None, vec![]).request(1, None, None).is_err());
-        prop_assert!(base_rf(0, 0, bad_fmt, 0, None, vec![]).request(1, None, None).is_err());
-        prop_assert!(base_rf(0, 0, 0, 2, None, vec![]).request(1, None, None).is_err());
+        prop_assert!(
+            base_rf(bad_engine, 0, 0, 0, None, vec![])
+                .request(1, None, None)
+                .is_err()
+        );
+        prop_assert!(
+            base_rf(0, bad_device, 0, 0, None, vec![])
+                .request(1, None, None)
+                .is_err()
+        );
+        prop_assert!(
+            base_rf(0, 0, bad_fmt, 0, None, vec![])
+                .request(1, None, None)
+                .is_err()
+        );
+        prop_assert!(
+            base_rf(0, 0, 0, 2, None, vec![])
+                .request(1, None, None)
+                .is_err()
+        );
         prop_assert!(
             base_rf(0, 0, 0, 0, Some("Cam\0A".into()), vec![])
                 .request(1, None, None)
@@ -1376,7 +1411,12 @@ fn pbt_bfluid01_roundtrip_and_bounded_ram_lru() {
             prop_assert_eq!(dec.liquid().indices, sample.liquid().indices);
             prop_assert_eq!(dec.spray().is_some(), with_spray);
             prop_assert_eq!(dec.wetting().is_some(), with_wet);
-            for (a, b) in sample.liquid().positions.iter().zip(&dec.liquid().positions) {
+            for (a, b) in sample
+                .liquid()
+                .positions
+                .iter()
+                .zip(&dec.liquid().positions)
+            {
                 for k in 0..3 {
                     prop_assert!((a[k] - b[k]).abs() < 1e-2);
                 }
@@ -1416,11 +1456,8 @@ fn pbt_bfluid01_roundtrip_and_bounded_ram_lru() {
                     }
                 }
 
-                let surf = BfluidSurface::new(
-                    make_fluid_mesh(tris + (f as usize % 3), z),
-                    None,
-                    None,
-                );
+                let surf =
+                    BfluidSurface::new(make_fluid_mesh(tris + (f as usize % 3), z), None, None);
                 // No cache_dir => 0 bytes written to disk.
                 nodisk_lru.cache_surface(None, hash_b, f, &surf).unwrap();
                 if f < 3 {
@@ -1661,7 +1698,10 @@ fn pbt_ba_run_cli_args_hash_invariance_and_module_invalidation() {
     let cases = r#gen::tuple((
         r#gen::u8_range(1..=4),
         r#gen::u8_range(0..=3),
-        r#gen::vec(r#gen::tuple((r#gen::u8_range(0..=3), r#gen::u32_range(0..=999))), 1..=8),
+        r#gen::vec(
+            r#gen::tuple((r#gen::u8_range(0..=3), r#gen::u32_range(0..=999))),
+            1..=8,
+        ),
         r#gen::u32_range(1..=9999),
     ));
     let sdk = sdk_hash_hex();
@@ -1813,7 +1853,9 @@ fn pbt_typed_zero_json_ba_edit_and_unified_guide() {
             ]))
             .unwrap();
             match conform {
-                ParsedEditSummary::Request { input, copy_out, .. } => {
+                ParsedEditSummary::Request {
+                    input, copy_out, ..
+                } => {
                     prop_assert_eq!(&input["action"], "build");
                     prop_assert_eq!(input["args"]["conform"]["rate"][0], fps);
                     prop_assert_eq!(input["args"]["conform"]["clips"][0]["hold_frames"], hold);
@@ -1856,14 +1898,28 @@ fn pbt_typed_zero_json_ba_edit_and_unified_guide() {
                 (
                     "stem.set",
                     vec![
-                        "stem", "set", "--id", "bed", "--role", "music", "--source", "m.wav",
-                        "--gain-db", "-3",
+                        "stem",
+                        "set",
+                        "--id",
+                        "bed",
+                        "--role",
+                        "music",
+                        "--source",
+                        "m.wav",
+                        "--gain-db",
+                        "-3",
                     ],
                 ),
                 ("stem.remove", vec!["stem", "remove", "--id", "bed"]),
-                ("mastering.set", vec!["master", "--lufs", "-16", "--true-peak", "-1.5"]),
+                (
+                    "mastering.set",
+                    vec!["master", "--lufs", "-16", "--true-peak", "-1.5"],
+                ),
                 ("overlay.remove", vec!["overlay", "remove", "--id", "card"]),
-                ("take.pick", vec!["take", "pick", "--shot", "s1", "--take", "t2"]),
+                (
+                    "take.pick",
+                    vec!["take", "pick", "--shot", "s1", "--take", "t2"],
+                ),
             ];
             for (expected_op, raw) in cmds {
                 let toks: Vec<String> = raw.into_iter().map(String::from).collect();
@@ -2082,13 +2138,8 @@ fn pbt_basim001_bundle_trailer_and_shared_chunk_projection() {
         let mut all_hashes = BTreeSet::new();
 
         for f in 1..=n_frames {
-            let sf = make_chunked_snow_frame(
-                f,
-                extra_verts as usize,
-                0.0,
-                1.0 + f as f32 * 0.4,
-                false,
-            );
+            let sf =
+                make_chunked_snow_frame(f, extra_verts as usize, 0.0, 1.0 + f as f32 * 0.4, false);
             let p = cache::write_frame(&snow_dir, &sf).unwrap();
             let bytes = fs::read(p).unwrap();
             let refs = cache::referenced_chunks(&bytes).unwrap();
@@ -2108,8 +2159,12 @@ fn pbt_basim001_bundle_trailer_and_shared_chunk_projection() {
         let mut snow_chunks = Vec::new();
         let mut hash_to_idx = BTreeMap::new();
         for (i, hash) in all_hashes.into_iter().enumerate() {
-            let blob = fs::read(snow_dir.join(cache::CHUNK_DIR).join(cache::chunk_file_name(&hash)))
-                .unwrap();
+            let blob = fs::read(
+                snow_dir
+                    .join(cache::CHUNK_DIR)
+                    .join(cache::chunk_file_name(&hash)),
+            )
+            .unwrap();
             let span = push(&blob);
             snow_chunks.push(SnowChunk { hash, span });
             hash_to_idx.insert(hash, i as u32);
@@ -2120,8 +2175,7 @@ fn pbt_basim001_bundle_trailer_and_shared_chunk_projection() {
         let mut expected_liq = BTreeMap::new();
         for (idx, f) in (1..=n_frames).enumerate() {
             let span = push(&frame_blobs[idx]);
-            let mut chunk_refs: Vec<u32> =
-                frame_refs[idx].iter().map(|h| hash_to_idx[h]).collect();
+            let mut chunk_refs: Vec<u32> = frame_refs[idx].iter().map(|h| hash_to_idx[h]).collect();
             chunk_refs.sort_unstable();
             chunk_refs.dedup();
             snow_frames.insert(
@@ -2132,8 +2186,8 @@ fn pbt_basim001_bundle_trailer_and_shared_chunk_projection() {
                     chunk_refs,
                 },
             );
-            let lb = encode_bfluid01_bytes(f, make_fluid_mesh(2, f as f32 * 0.3), None, None)
-                .unwrap();
+            let lb =
+                encode_bfluid01_bytes(f, make_fluid_mesh(2, f as f32 * 0.3), None, None).unwrap();
             let lspan = push(&lb);
             expected_liq.insert(f as i32, lb);
             liq_frames.insert(
@@ -2170,6 +2224,7 @@ fn pbt_basim001_bundle_trailer_and_shared_chunk_projection() {
                 pool_material: String::new(),
                 frames: liq_frames,
             }],
+            actor_tracks: Vec::new(),
         };
         sim.validate_extents(payload_end, true).unwrap();
 
@@ -2255,7 +2310,10 @@ fn verify_standalone_reopen_binds_frames(
     assert_eq!(persisted.snow.len(), 1);
     let src = &persisted.snow[0];
     let key_dir = Path::new(&src.cache_dir);
-    assert!(key_dir.is_absolute(), "P-SFR-14: cache_dir not absolute: {key_dir:?}");
+    assert!(
+        key_dir.is_absolute(),
+        "P-SFR-14: cache_dir not absolute: {key_dir:?}"
+    );
     assert!(key_dir.starts_with(expected_root));
     if expect_flushed_f0 {
         let flushed = fs::read(key_dir.join(cache::frame_name(0)))
@@ -2313,84 +2371,108 @@ fn pbt_basimsrc_roundtrip_session_save_park_and_standalone_local() {
         let z0 = z0_d as f32 * 0.1;
         let z1 = z1_d as f32 * 0.1;
         for use_park in [false, true] {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().canonicalize().unwrap();
-        let cache_root = root.join("snow_cache");
-        fs::create_dir_all(&cache_root).unwrap();
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().canonicalize().unwrap();
+            let cache_root = root.join("snow_cache");
+            fs::create_dir_all(&cache_root).unwrap();
 
-        let mut engine = factory_engine("CYCLES");
-        let mut state = SessionState::new("pbt-basimsrc");
-        if has_gpu {
-            let overlay = register_snow_overlay(&mut engine, Some(&cache_root), true);
-            prop_assert!(read_persisted_sim_sources(&engine).unwrap().is_none());
-            state.blood_scene = Some(BloodSceneState { overlay });
-        } else {
-            let mat = engine.create(Kind::Material, "Snow.0.Mat").unwrap();
-            let _ = mat;
-            write_persisted_sim_sources(
-                &mut engine,
-                &PersistedSimSources {
-                    snow: vec![PersistedSnowSource {
-                        index: 0,
-                        cache_dir: cache_root.to_string_lossy().into_owned(),
-                        fps: 24.0,
-                        last_frame: 1,
-                        show_powder_mesh: false,
-                        mist_density: 0.0,
-                        mist_cell: 0.0,
-                        snow_material: "Snow.0.Mat".into(),
-                        flake_material: String::new(),
-                        powder_material: String::new(),
-                    }],
-                    liquids: Vec::new(),
-                },
-            )
-            .unwrap();
-        }
-
-        if use_park {
-            let park_dir = root.join("park");
-            fs::create_dir_all(&park_dir).unwrap();
-            let meta = ba_commands::checkpoint::save(&park_dir, &mut engine, &mut state).unwrap();
-            drop(state);
-            drop(engine);
-            let mut restored = NativeEngine::init_default(false).unwrap();
-            let mut restored_state = SessionState::new("pbt-basimsrc");
-            ba_commands::checkpoint::restore(&park_dir, &meta, &mut restored, &mut restored_state)
-                .unwrap();
-            prop_assert!(restored_state.blood_scene.is_none());
-            verify_standalone_reopen_binds_frames(&mut restored, &cache_root, z0, z1, with_air, has_gpu);
-        } else {
-            let mut cfg = BaConfig::default();
-            let saved = root.join("shot.blend");
-            handlers
-                .dispatch(
-                    "session.save",
-                    &json!({"path": saved.to_str().unwrap()}),
+            let mut engine = factory_engine("CYCLES");
+            let mut state = SessionState::new("pbt-basimsrc");
+            if has_gpu {
+                let overlay = register_snow_overlay(&mut engine, Some(&cache_root), true);
+                prop_assert!(read_persisted_sim_sources(&engine).unwrap().is_none());
+                state.blood_scene = Some(BloodSceneState { overlay });
+            } else {
+                let mat = engine.create(Kind::Material, "Snow.0.Mat").unwrap();
+                let _ = mat;
+                write_persisted_sim_sources(
                     &mut engine,
-                    &mut state,
-                    &mut cfg,
-                    &specs,
+                    &PersistedSimSources {
+                        snow: vec![PersistedSnowSource {
+                            index: 0,
+                            cache_dir: cache_root.to_string_lossy().into_owned(),
+                            fps: 24.0,
+                            last_frame: 1,
+                            show_powder_mesh: false,
+                            mist_density: 0.0,
+                            mist_cell: 0.0,
+                            snow_material: "Snow.0.Mat".into(),
+                            flake_material: String::new(),
+                            powder_material: String::new(),
+                        }],
+                        liquids: Vec::new(),
+                    },
                 )
                 .unwrap();
-            let copy = root.join("sub").join("copy.blend");
-            handlers
-                .dispatch(
-                    "session.save",
-                    &json!({"path": copy.to_str().unwrap(), "copy": true}),
-                    &mut engine,
-                    &mut state,
-                    &mut cfg,
-                    &specs,
+            }
+
+            if use_park {
+                let park_dir = root.join("park");
+                fs::create_dir_all(&park_dir).unwrap();
+                let meta =
+                    ba_commands::checkpoint::save(&park_dir, &mut engine, &mut state).unwrap();
+                drop(state);
+                drop(engine);
+                let mut restored = NativeEngine::init_default(false).unwrap();
+                let mut restored_state = SessionState::new("pbt-basimsrc");
+                ba_commands::checkpoint::restore(
+                    &park_dir,
+                    &meta,
+                    &mut restored,
+                    &mut restored_state,
                 )
                 .unwrap();
-            let mut reopened = NativeEngine::init_default(false).unwrap();
-            reopened.file_open(&saved).unwrap();
-            verify_standalone_reopen_binds_frames(&mut reopened, &cache_root, z0, z1, with_air, has_gpu);
-            let mut reopened_copy = NativeEngine::init_default(false).unwrap();
-            reopened_copy.file_open(&copy).unwrap();
-            prop_assert!(read_persisted_sim_sources(&reopened_copy).unwrap().is_some());
-        }
+                prop_assert!(restored_state.blood_scene.is_none());
+                verify_standalone_reopen_binds_frames(
+                    &mut restored,
+                    &cache_root,
+                    z0,
+                    z1,
+                    with_air,
+                    has_gpu,
+                );
+            } else {
+                let mut cfg = BaConfig::default();
+                let saved = root.join("shot.blend");
+                handlers
+                    .dispatch(
+                        "session.save",
+                        &json!({"path": saved.to_str().unwrap()}),
+                        &mut engine,
+                        &mut state,
+                        &mut cfg,
+                        &specs,
+                    )
+                    .unwrap();
+                let copy = root.join("sub").join("copy.blend");
+                handlers
+                    .dispatch(
+                        "session.save",
+                        &json!({"path": copy.to_str().unwrap(), "copy": true}),
+                        &mut engine,
+                        &mut state,
+                        &mut cfg,
+                        &specs,
+                    )
+                    .unwrap();
+                let mut reopened = NativeEngine::init_default(false).unwrap();
+                reopened.file_open(&saved).unwrap();
+                verify_standalone_reopen_binds_frames(
+                    &mut reopened,
+                    &cache_root,
+                    z0,
+                    z1,
+                    with_air,
+                    has_gpu,
+                );
+                let mut reopened_copy = NativeEngine::init_default(false).unwrap();
+                reopened_copy.file_open(&copy).unwrap();
+                prop_assert!(
+                    read_persisted_sim_sources(&reopened_copy)
+                        .unwrap()
+                        .is_some()
+                );
+            }
         }
     })
     .seed(0x5550_000e)
@@ -2454,7 +2536,10 @@ fn pbt_cycles_default_and_render_sequence_engine_override() {
         }
         let mut chk = NativeEngine::init_default(false).unwrap();
         chk.file_open(&p).unwrap();
-        prop_assert_eq!(chk.rna_get_json("scene.render.engine").unwrap(), expected_json);
+        prop_assert_eq!(
+            chk.rna_get_json("scene.render.engine").unwrap(),
+            expected_json
+        );
 
         // Scene.render_engine on engine-backed scene.
         let mut ov = EngineOverlay::default();
@@ -2464,7 +2549,10 @@ fn pbt_cycles_default_and_render_sequence_engine_override() {
                 BaStatus::Ok
             );
         });
-        prop_assert_eq!(chk.rna_get_json("scene.render.engine").unwrap(), "\"CYCLES\"");
+        prop_assert_eq!(
+            chk.rna_get_json("scene.render.engine").unwrap(),
+            "\"CYCLES\""
+        );
 
         // render.sequence farm preflight: EEVEE refused without --engine, accepted with CYCLES.
         let mut eevee = factory_engine("BLENDER_EEVEE");
