@@ -434,14 +434,8 @@ impl Context<'_> {
                     }
                 }
                 if !lk_targets.is_empty() {
-                    let assigned = self.import(
-                        out,
-                        &nested,
-                        &resolved,
-                        &resolved,
-                        &lk_targets,
-                        Mode::Link,
-                    )?;
+                    let assigned =
+                        self.import(out, &nested, &resolved, &resolved, &lk_targets, Mode::Link)?;
                     for ((i, name), address) in lk_missing.into_iter().zip(assigned) {
                         self.imported.insert((resolved.clone(), name), address);
                         linked.insert(i, address);
@@ -1417,6 +1411,60 @@ fn collect_pointer_array_blocks(
     arrays
 }
 
+/// Canonical linked identity for an address in a raw pointer table: local override IDs
+/// resolve to their `IDOverrideLibrary.reference` so they compare equal to the linked
+/// snapshot's pointer to the same datablock.
+fn canonical_id_address(file: &Blend<'_>, addr: u64) -> Option<u64> {
+    if addr == 0 {
+        return None;
+    }
+    let value = file.get(addr)?;
+    let id = if value.ty() == "ID" {
+        value
+    } else {
+        value.field("id").filter(|id| id.ty() == "ID")?
+    };
+    let reference = id
+        .follow("override_library")
+        .map(|over| over.ptr("reference"))
+        .unwrap_or(0);
+    Some(if reference != 0 { reference } else { addr })
+}
+
+/// Compare two raw pointer-table blocks (e.g. `Mesh.mat`, `Curves.mat`, `Object.mat`)
+/// by resolved target ID identity rather than relocated local vs linked addresses.
+fn pointer_arrays_match(file: &Blend<'_>, ov_idx: usize, ref_idx: usize) -> bool {
+    let h = file.header();
+    let ov_payload = file.payload(&file.blocks()[ov_idx]);
+    let ref_payload = file.payload(&file.blocks()[ref_idx]);
+    if ov_payload.len() != ref_payload.len() || !ov_payload.len().is_multiple_of(h.pointer_size) {
+        return false;
+    }
+    for (a, b) in ov_payload
+        .chunks_exact(h.pointer_size)
+        .zip(ref_payload.chunks_exact(h.pointer_size))
+    {
+        let va = read_ptr(a, h.pointer_size, h.endian);
+        let vb = read_ptr(b, h.pointer_size, h.endian);
+        if va == vb {
+            continue;
+        }
+        if (va == 0) != (vb == 0) {
+            return false;
+        }
+        match (
+            canonical_id_address(file, va),
+            canonical_id_address(file, vb),
+        ) {
+            (Some(ca), Some(cb)) if ca == cb => {}
+            // Non-ID DATA targets are relocated per copy; preserve prior opaque handling.
+            (None, None) => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
 /// Check whether a local override data ID (`ME`, `MA`, `NT`, `CA`, `LA`, etc.) was
 /// locally modified compared to its stored linked reference snapshot `ref_owner`.
 fn is_override_locally_modified(
@@ -1469,8 +1517,11 @@ fn is_override_locally_modified(
             return true;
         }
         // Raw pointer tables (e.g. `Mesh.mat`) store relocated local vs linked ID addresses;
-        // matching length with no explicit override property means unmodified slots.
+        // compare their resolved target identity so material-slot edits are preserved.
         if ov_ptr_arrays.contains(&ia) && ref_ptr_arrays.contains(&ib) {
+            if !pointer_arrays_match(file, ia, ib) {
+                return true;
+            }
             continue;
         }
         let na = normalize_block_for_diff(dna, ba, file.payload(ba), layouts);
@@ -1603,12 +1654,15 @@ pub fn reload_libraries_with(
         }
         let hier = over.ptr("hierarchy_root");
         let root_key = if hier != 0 { hier } else { b.old };
-        overrides_by_hierarchy.entry((lib_old, root_key)).or_default().push((
-            i,
-            ref_idx,
-            ref_full[..2].to_owned(),
-            ref_full[2..].to_owned(),
-        ));
+        overrides_by_hierarchy
+            .entry((lib_old, root_key))
+            .or_default()
+            .push((
+                i,
+                ref_idx,
+                ref_full[..2].to_owned(),
+                ref_full[2..].to_owned(),
+            ));
     }
 
     let mut used: HashSet<u64> = target.blocks().iter().map(|b| b.old).collect();
@@ -1738,7 +1792,14 @@ pub fn reload_libraries_with(
                     write_text_field(dna, sdna, &mut payload, "id.name", src_name)?;
                     write_ptr_field(dna, sdna, &mut payload, "id.lib", *lib_old, h)?;
                 }
-                emit_block(&mut linked_blocks_out, b.code, linked_map[&i], sdna, b.count, &payload)?;
+                emit_block(
+                    &mut linked_blocks_out,
+                    b.code,
+                    linked_map[&i],
+                    sdna,
+                    b.count,
+                    &payload,
+                )?;
             }
         }
 
@@ -1776,7 +1837,10 @@ pub fn reload_libraries_with(
             let mut ref_to_ov_addr: HashMap<u64, u64> = HashMap::new();
             for &(t_ov_idx, t_ref_idx, ref code, ref name) in entries {
                 ov_by_name.insert((code.clone(), name.clone()), (t_ov_idx, t_ref_idx));
-                ref_to_ov_addr.insert(target.blocks()[t_ref_idx].old, target.blocks()[t_ov_idx].old);
+                ref_to_ov_addr.insert(
+                    target.blocks()[t_ref_idx].old,
+                    target.blocks()[t_ov_idx].old,
+                );
             }
 
             // Collect only `src_owner`s belonging to this hierarchy plus any newly-added
@@ -1836,7 +1900,12 @@ pub fn reload_libraries_with(
                 // keep the local override untouched (updating only IDOverrideLibrary.reference).
                 if let Some((t_ov_idx, t_ref_idx)) = existing
                     && !matches!(code, "OB" | "GR")
-                    && is_override_locally_modified(target, t_ov_idx, t_ref_idx, &mut target_layouts)
+                    && is_override_locally_modified(
+                        target,
+                        t_ov_idx,
+                        t_ref_idx,
+                        &mut target_layouts,
+                    )
                 {
                     continue;
                 }
@@ -1847,7 +1916,8 @@ pub fn reload_libraries_with(
 
                 // Prepare fresh source owner block + fresh DATA blocks relocated via `local_map`.
                 let owner_block = &source.blocks()[src_owner];
-                let owner_sdna = compatible_type(source.dna(), dna, owner_block.sdna, &mut checked)?;
+                let owner_sdna =
+                    compatible_type(source.dna(), dna, owner_block.sdna, &mut checked)?;
                 let mut owner_payload = source.payload(owner_block).to_vec();
                 if let Some(reloc) = plan.reloc.get(&src_owner) {
                     for &(offset, dest) in reloc {
@@ -1918,7 +1988,8 @@ pub fn reload_libraries_with(
                             field_slice(dna, old_ov_b.sdna, old_ov_payload, field_path),
                             field_slice(dna, old_ref_b.sdna, old_ref_payload, field_path),
                         ) && ov_bytes != ref_bytes
-                            && let Ok(dst) = field_mut(dna, owner_sdna, &mut owner_payload, field_path)
+                            && let Ok(dst) =
+                                field_mut(dna, owner_sdna, &mut owner_payload, field_path)
                             && dst.len() == ov_bytes.len()
                         {
                             dst.copy_from_slice(ov_bytes);
@@ -1932,18 +2003,59 @@ pub fn reload_libraries_with(
                         // Local parent override.
                         let ov_parent = old_ov_val.ptr("parent");
                         let ref_parent = old_ref_val.ptr("parent");
-                        let expected_parent = ref_to_ov_addr.get(&ref_parent).copied().unwrap_or(ref_parent);
+                        let expected_parent = ref_to_ov_addr
+                            .get(&ref_parent)
+                            .copied()
+                            .unwrap_or(ref_parent);
                         if ov_parent != expected_parent {
-                            let _ = write_ptr_field(dna, owner_sdna, &mut owner_payload, "parent", ov_parent, h);
+                            let _ = write_ptr_field(
+                                dna,
+                                owner_sdna,
+                                &mut owner_payload,
+                                "parent",
+                                ov_parent,
+                                h,
+                            );
+                        }
+
+                        // Local data replacement: keep a local object's pointer to locally
+                        // authored data (or a different local override) instead of reverting
+                        // it to the master's data-block on reload.
+                        let ov_data = old_ov_val.ptr("data");
+                        let ref_data = old_ref_val.ptr("data");
+                        let local_data = target.get(ov_data).and_then(|value| {
+                            let id = if value.ty() == "ID" {
+                                Some(value)
+                            } else {
+                                value.field("id")
+                            };
+                            id.filter(|id| id.ty() == "ID")
+                        });
+                        if ov_data != 0
+                            && let Some(local_id) = local_data
+                            && local_id.ptr("lib") == 0
+                        {
+                            let over_ref = local_id
+                                .follow("override_library")
+                                .map(|over| over.ptr("reference"))
+                                .unwrap_or(0);
+                            if over_ref == 0 || over_ref != ref_data {
+                                let _ = write_ptr_field(
+                                    dna,
+                                    owner_sdna,
+                                    &mut owner_payload,
+                                    "data",
+                                    ov_data,
+                                    h,
+                                );
+                            }
                         }
 
                         let empty_remap = HashMap::new();
                         // Local AnimData (`adt`, pointing to local `bAction` / NLA / drivers).
                         let ov_adt = old_ov_val.ptr("adt");
                         let ref_adt = old_ref_val.ptr("adt");
-                        let adt_action_changed = old_ov_val
-                            .follow("adt")
-                            .map(|a| a.ptr("action"))
+                        let adt_action_changed = old_ov_val.follow("adt").map(|a| a.ptr("action"))
                             != old_ref_val.follow("adt").map(|a| {
                                 let act = a.ptr("action");
                                 ref_to_ov_addr.get(&act).copied().unwrap_or(act)
@@ -1968,7 +2080,14 @@ pub fn reload_libraries_with(
                                 &mut target_layouts,
                             )?
                         {
-                            let _ = write_ptr_field(dna, owner_sdna, &mut owner_payload, "adt", new_adt, h);
+                            let _ = write_ptr_field(
+                                dna,
+                                owner_sdna,
+                                &mut owner_payload,
+                                "adt",
+                                new_adt,
+                                h,
+                            );
                             extra_data.extend(blocks);
                         }
 
@@ -2025,7 +2144,14 @@ pub fn reload_libraries_with(
                                 &mut target_layouts,
                             )?
                         {
-                            let _ = write_ptr_field(dna, owner_sdna, &mut owner_payload, "pose", new_pose, h);
+                            let _ = write_ptr_field(
+                                dna,
+                                owner_sdna,
+                                &mut owner_payload,
+                                "pose",
+                                new_pose,
+                                h,
+                            );
                             extra_data.extend(blocks);
                         }
 
@@ -2051,7 +2177,14 @@ pub fn reload_libraries_with(
                                 &empty_remap,
                                 &mut target_layouts,
                             )? {
-                                let _ = write_ptr_field(dna, owner_sdna, &mut owner_payload, "mat", new_mat, h);
+                                let _ = write_ptr_field(
+                                    dna,
+                                    owner_sdna,
+                                    &mut owner_payload,
+                                    "mat",
+                                    new_mat,
+                                    h,
+                                );
                                 extra_data.extend(blocks);
                             }
                             if let Some((new_mb, blocks)) = clone_data_subgraph(
@@ -2062,7 +2195,14 @@ pub fn reload_libraries_with(
                                 &empty_remap,
                                 &mut target_layouts,
                             )? {
-                                let _ = write_ptr_field(dna, owner_sdna, &mut owner_payload, "matbits", new_mb, h);
+                                let _ = write_ptr_field(
+                                    dna,
+                                    owner_sdna,
+                                    &mut owner_payload,
+                                    "matbits",
+                                    new_mb,
+                                    h,
+                                );
                                 extra_data.extend(blocks);
                             }
                         }
@@ -2084,7 +2224,14 @@ pub fn reload_libraries_with(
                         &id_remap,
                         &mut target_layouts,
                     )? {
-                        write_ptr_field(dna, owner_sdna, &mut owner_payload, "id.override_library", new_ov, h)?;
+                        write_ptr_field(
+                            dna,
+                            owner_sdna,
+                            &mut owner_payload,
+                            "id.override_library",
+                            new_ov,
+                            h,
+                        )?;
                         extra_data.extend(blocks);
                         true
                     } else {
@@ -2095,7 +2242,14 @@ pub fn reload_libraries_with(
                 };
                 if !override_attached {
                     let ov_addr = alloc()?;
-                    write_ptr_field(dna, owner_sdna, &mut owner_payload, "id.override_library", ov_addr, h)?;
+                    write_ptr_field(
+                        dna,
+                        owner_sdna,
+                        &mut owner_payload,
+                        "id.override_library",
+                        ov_addr,
+                        h,
+                    )?;
                     let ov_sdna = dna
                         .find("IDOverrideLibrary")
                         .ok_or(Error::Invalid("missing IDOverrideLibrary"))?;
@@ -2138,10 +2292,24 @@ pub fn reload_libraries_with(
                             );
                         }
                     }
-                    emit_block(&mut override_blocks_out, b.code, local_map[&d], sdna, b.count, &payload)?;
+                    emit_block(
+                        &mut override_blocks_out,
+                        b.code,
+                        local_map[&d],
+                        sdna,
+                        b.count,
+                        &payload,
+                    )?;
                 }
                 for (addr, sdna, count, payload) in extra_data {
-                    emit_block(&mut override_blocks_out, *b"DATA", addr, sdna, count, &payload)?;
+                    emit_block(
+                        &mut override_blocks_out,
+                        *b"DATA",
+                        addr,
+                        sdna,
+                        count,
+                        &payload,
+                    )?;
                 }
             }
         }
@@ -2163,9 +2331,8 @@ pub fn reload_libraries_with(
         .map_or(0, |b| b.start.saturating_sub(h.block_size()));
     let dna_start = blocks[dna_idx].start - h.block_size();
     let raw = target.as_bytes();
-    let mut result = Vec::with_capacity(
-        raw.len() + override_blocks_out.len() + linked_blocks_out.len(),
-    );
+    let mut result =
+        Vec::with_capacity(raw.len() + override_blocks_out.len() + linked_blocks_out.len());
     result.extend_from_slice(&raw[..header_len]);
 
     let mut idx = 0;
@@ -2497,7 +2664,13 @@ mod review5_checks {
 
         let base_bytes = default_bytes()?;
         let base = Blend::parse(&base_bytes)?;
-        let merged = merge(&base, &v1, "//assets/hero.blend", &[v1_hero], Mode::Override)?;
+        let merged = merge(
+            &base,
+            &v1,
+            "//assets/hero.blend",
+            &[v1_hero],
+            Mode::Override,
+        )?;
         let mut shot = Blend::parse(&merged.bytes)?;
 
         // Locally move the override OB Hero to [3.0, 4.0, 5.0].

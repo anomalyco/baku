@@ -10,11 +10,11 @@
 //! 4. Any non-`BA_OK` status, Blood runtime trap (`blood_cdylib_last_trap() != 0`), or panic
 //!    atomically restores both the engine overlay and `ctx.engine` and surfaces `ba_last_error()`.
 
+use crate::CommandContext;
 use crate::native_assets_ops::{NativeContext as AssetContext, files::DirectFiles};
 use crate::native_physics_bake_ops::{
     DirectHost, GpuHooks, Host as BakeHost, NativeContext as BakeContext, cycles_bake,
 };
-use crate::CommandContext;
 use ba_core::{
     SceneStore,
     cycles_live::{LiveConfig, LiveRenderer},
@@ -92,7 +92,8 @@ pub unsafe fn with_preloaded_plugin<T>(
             PRELOADED_PLUGIN.with(|slot| *slot.borrow_mut() = self.0.take());
         }
     }
-    let _restore = Restore(PRELOADED_PLUGIN.with(|slot| slot.borrow_mut().replace((plugin_path, plugin))));
+    let _restore =
+        Restore(PRELOADED_PLUGIN.with(|slot| slot.borrow_mut().replace((plugin_path, plugin))));
     f()
 }
 
@@ -1375,13 +1376,12 @@ fn run_inner(
                                 // Optional `--in` asset imports execute inside the checkpointed transaction.
                                 for inp in inputs {
                                     let lower = inp.to_ascii_lowercase();
-                                    let kind = if lower.ends_with(".glb")
-                                        || lower.ends_with(".gltf")
-                                    {
-                                        1u32
-                                    } else {
-                                        0u32
-                                    };
+                                    let kind =
+                                        if lower.ends_with(".glb") || lower.ends_with(".gltf") {
+                                            1u32
+                                        } else {
+                                            0u32
+                                        };
                                     let Ok(c_inp) = CString::new(inp.as_str()) else {
                                         return Err(CommandError::new(
                                             ErrorCode::ValidationError,
@@ -1667,167 +1667,126 @@ fn run_inner(
                 elapsed_ms: frame.elapsed_ms,
             })
         };
-        let mut run_post = || ba_ffi::with_host_context_full(
-            cwd.clone(),
-            Some(&mut hook),
-            || -> Result<(), CommandError> {
-                if let Some(views) = post.get("views").and_then(Value::as_object) {
-                    let preset = views
-                        .get("preset")
-                        .and_then(Value::as_str)
-                        .unwrap_or("four_angles");
-                    let out_path = PathBuf::from(
-                        views
-                            .get("path")
+        let mut run_post = || {
+            ba_ffi::with_host_context_full(
+                cwd.clone(),
+                Some(&mut hook),
+                || -> Result<(), CommandError> {
+                    if let Some(views) = post.get("views").and_then(Value::as_object) {
+                        let preset = views
+                            .get("preset")
                             .and_then(Value::as_str)
-                            .unwrap_or("contact_sheet.png"),
-                    );
-                    let width = views.get("width").and_then(Value::as_u64).unwrap_or(480) as u32;
-                    let height = views.get("height").and_then(Value::as_u64).unwrap_or(480) as u32;
-                    let samples = views.get("samples").and_then(Value::as_u64).unwrap_or(32) as u32;
-                    let columns = views.get("columns").and_then(Value::as_u64).unwrap_or(0) as u32;
-                    let frame = views
-                        .get("frame")
-                        .and_then(Value::as_u64)
-                        .map_or(default_frame, |f| f as u32);
-                    let rulers = views
-                        .get("rulers")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-                    let steps = views.get("steps").and_then(Value::as_u64).unwrap_or(12) as u32;
-                    let targets: Vec<String> = views
-                        .get("targets")
-                        .and_then(Value::as_array)
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(Value::as_str)
-                                .map(str::to_owned)
-                                .collect()
-                        })
-                        .unwrap_or_default();
+                            .unwrap_or("four_angles");
+                        let out_path = PathBuf::from(
+                            views
+                                .get("path")
+                                .and_then(Value::as_str)
+                                .unwrap_or("contact_sheet.png"),
+                        );
+                        let width =
+                            views.get("width").and_then(Value::as_u64).unwrap_or(480) as u32;
+                        let height =
+                            views.get("height").and_then(Value::as_u64).unwrap_or(480) as u32;
+                        let samples =
+                            views.get("samples").and_then(Value::as_u64).unwrap_or(32) as u32;
+                        let columns =
+                            views.get("columns").and_then(Value::as_u64).unwrap_or(0) as u32;
+                        let frame = views
+                            .get("frame")
+                            .and_then(Value::as_u64)
+                            .map_or(default_frame, |f| f as u32);
+                        let rulers = views
+                            .get("rulers")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let steps = views.get("steps").and_then(Value::as_u64).unwrap_or(12) as u32;
+                        let targets: Vec<String> = views
+                            .get("targets")
+                            .and_then(Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(Value::as_str)
+                                    .map(str::to_owned)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
 
-                    ba_ffi::engine_render_views(
-                        engine,
-                        overlay,
-                        preset,
-                        width,
-                        height,
-                        samples,
-                        columns,
-                        &resolved_device,
-                        frame,
-                        rulers,
-                        steps,
-                        &targets,
-                        &out_path,
-                    )
-                    .map_err(|m| CommandError::new(ErrorCode::BlenderError, m))?;
-
-                    let stats = ba_imaging::compute_image_stats(&out_path).ok();
-                    let (cw, ch) = stats
-                        .as_ref()
-                        .map_or((width * 2, height * 2), |s| (s.width, s.height));
-                    let tiles = match preset {
-                        "four_angles" => 4,
-                        "six_angles" => 6,
-                        "turntable" => steps,
-                        _ => 4,
-                    };
-                    artifacts.insert(
-                        "contact_sheet".into(),
-                        json!({
-                            "path": out_path,
-                            "width": cw,
-                            "height": ch,
-                            "views": preset,
-                            "rulers": rulers,
-                            "frame": frame,
-                            "tiles": tiles,
-                            "spp": samples,
-                            "device": resolved_device,
-                            "denoise": denoise,
-                            "is_blank": stats.as_ref().map(|s| s.is_blank),
-                            "mean_luma": stats.as_ref().map(|s| s.mean_luma),
-                            "clipped_pct": stats.as_ref().map(|s| s.clipped_pct),
-                        }),
-                    );
-                    if stats.as_ref().is_some_and(|s| s.width > 0 && s.height > 0 && s.max_luma == 0.0)
-                        && let Some(obj) = artifacts.get_mut("contact_sheet").and_then(Value::as_object_mut)
-                    {
-                        obj.insert("warning".into(), json!(super::render::ALL_BLACK_WARNING));
-                    }
-                } else if let Some(still) = post.get("still").and_then(Value::as_object) {
-                    let out_path = PathBuf::from(
-                        still
-                            .get("path")
-                            .and_then(Value::as_str)
-                            .unwrap_or("render.png"),
-                    );
-                    let width = still.get("width").and_then(Value::as_u64).unwrap_or(960) as u32;
-                    let height = still.get("height").and_then(Value::as_u64).unwrap_or(960) as u32;
-                    let samples = still.get("samples").and_then(Value::as_u64).unwrap_or(32) as u32;
-                    let frame = still
-                        .get("frame")
-                        .and_then(Value::as_u64)
-                        .map_or(default_frame, |f| f as u32);
-                    let t_still = Instant::now();
-                    ba_ffi::engine_render_still(
-                        engine,
-                        overlay,
-                        width,
-                        height,
-                        samples,
-                        &resolved_device,
-                        frame,
-                        &out_path,
-                    )
-                    .map_err(|m| CommandError::new(ErrorCode::BlenderError, m))?;
-                    let still_ms =
-                        (t_still.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
-                    let stats = ba_imaging::compute_image_stats(&out_path).ok();
-                    artifacts.insert(
-                        "render".into(),
-                        json!({
-                            "path": out_path,
-                            "width": width,
-                            "height": height,
-                            "samples": samples,
-                            "frame": frame,
-                            "device": resolved_device,
-                            "denoise": denoise,
-                            "render_ms": still_ms,
-                            "is_blank": stats.as_ref().map(|s| s.is_blank),
-                            "mean_luma": stats.as_ref().map(|s| s.mean_luma),
-                            "clipped_pct": stats.as_ref().map(|s| s.clipped_pct),
-                        }),
-                    );
-                    if stats.as_ref().is_some_and(|s| s.width > 0 && s.height > 0 && s.max_luma == 0.0)
-                        && let Some(obj) = artifacts.get_mut("render").and_then(Value::as_object_mut)
-                    {
-                        obj.insert("warning".into(), json!(super::render::ALL_BLACK_WARNING));
-                    }
-                }
-
-                if let Some(seq) = post.get("sequence").and_then(Value::as_object) {
-                    let out_dir = PathBuf::from(
-                        seq.get("out_dir")
-                            .and_then(Value::as_str)
-                            .unwrap_or("frames"),
-                    );
-                    fs::create_dir_all(&out_dir).map_err(|e| {
-                        CommandError::new(
-                            ErrorCode::InternalError,
-                            format!("creating '{}': {e}", out_dir.display()),
+                        ba_ffi::engine_render_views(
+                            engine,
+                            overlay,
+                            preset,
+                            width,
+                            height,
+                            samples,
+                            columns,
+                            &resolved_device,
+                            frame,
+                            rulers,
+                            steps,
+                            &targets,
+                            &out_path,
                         )
-                    })?;
-                    let count = seq.get("frames").and_then(Value::as_u64).unwrap_or(1) as u32;
-                    let width = seq.get("width").and_then(Value::as_u64).unwrap_or(960) as u32;
-                    let height = seq.get("height").and_then(Value::as_u64).unwrap_or(960) as u32;
-                    let samples = seq.get("samples").and_then(Value::as_u64).unwrap_or(32) as u32;
-                    let mut files = Vec::with_capacity(count as usize);
-                    // A file is named after the scene frame it shows.
-                    for f in 1..=count {
-                        let fp = out_dir.join(format!("frame_{f:04}.png"));
+                        .map_err(|m| CommandError::new(ErrorCode::BlenderError, m))?;
+
+                        let stats = ba_imaging::compute_image_stats(&out_path).ok();
+                        let (cw, ch) = stats
+                            .as_ref()
+                            .map_or((width * 2, height * 2), |s| (s.width, s.height));
+                        let tiles = match preset {
+                            "four_angles" => 4,
+                            "six_angles" => 6,
+                            "turntable" => steps,
+                            _ => 4,
+                        };
+                        artifacts.insert(
+                            "contact_sheet".into(),
+                            json!({
+                                "path": out_path,
+                                "width": cw,
+                                "height": ch,
+                                "views": preset,
+                                "rulers": rulers,
+                                "frame": frame,
+                                "tiles": tiles,
+                                "spp": samples,
+                                "device": resolved_device,
+                                "denoise": denoise,
+                                "is_blank": stats.as_ref().map(|s| s.is_blank),
+                                "mean_luma": stats.as_ref().map(|s| s.mean_luma),
+                                "clipped_pct": stats.as_ref().map(|s| s.clipped_pct),
+                            }),
+                        );
+                        if stats.as_ref().is_some_and(|s| {
+                            s.width > 0
+                                && s.height > 0
+                                && super::render::is_all_black_luma(
+                                    f64::from(s.max_luma),
+                                    f64::from(s.mean_luma),
+                                )
+                        }) && let Some(obj) = artifacts
+                            .get_mut("contact_sheet")
+                            .and_then(Value::as_object_mut)
+                        {
+                            obj.insert("warning".into(), json!(super::render::ALL_BLACK_WARNING));
+                        }
+                    } else if let Some(still) = post.get("still").and_then(Value::as_object) {
+                        let out_path = PathBuf::from(
+                            still
+                                .get("path")
+                                .and_then(Value::as_str)
+                                .unwrap_or("render.png"),
+                        );
+                        let width =
+                            still.get("width").and_then(Value::as_u64).unwrap_or(960) as u32;
+                        let height =
+                            still.get("height").and_then(Value::as_u64).unwrap_or(960) as u32;
+                        let samples =
+                            still.get("samples").and_then(Value::as_u64).unwrap_or(32) as u32;
+                        let frame = still
+                            .get("frame")
+                            .and_then(Value::as_u64)
+                            .map_or(default_frame, |f| f as u32);
+                        let t_still = Instant::now();
                         ba_ffi::engine_render_still(
                             engine,
                             overlay,
@@ -1835,24 +1794,91 @@ fn run_inner(
                             height,
                             samples,
                             &resolved_device,
-                            f,
-                            &fp,
+                            frame,
+                            &out_path,
                         )
                         .map_err(|m| CommandError::new(ErrorCode::BlenderError, m))?;
-                        files.push(fp);
+                        let still_ms =
+                            (t_still.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
+                        let stats = ba_imaging::compute_image_stats(&out_path).ok();
+                        artifacts.insert(
+                            "render".into(),
+                            json!({
+                                "path": out_path,
+                                "width": width,
+                                "height": height,
+                                "samples": samples,
+                                "frame": frame,
+                                "device": resolved_device,
+                                "denoise": denoise,
+                                "render_ms": still_ms,
+                                "is_blank": stats.as_ref().map(|s| s.is_blank),
+                                "mean_luma": stats.as_ref().map(|s| s.mean_luma),
+                                "clipped_pct": stats.as_ref().map(|s| s.clipped_pct),
+                            }),
+                        );
+                        if stats.as_ref().is_some_and(|s| {
+                            s.width > 0
+                                && s.height > 0
+                                && super::render::is_all_black_luma(
+                                    f64::from(s.max_luma),
+                                    f64::from(s.mean_luma),
+                                )
+                        }) && let Some(obj) =
+                            artifacts.get_mut("render").and_then(Value::as_object_mut)
+                        {
+                            obj.insert("warning".into(), json!(super::render::ALL_BLACK_WARNING));
+                        }
                     }
-                    artifacts.insert(
-                        "sequence".into(),
-                        json!({
-                            "out_dir": out_dir,
-                            "frames": count,
-                            "files": files,
-                        }),
-                    );
-                }
-                Ok(())
-            },
-        );
+
+                    if let Some(seq) = post.get("sequence").and_then(Value::as_object) {
+                        let out_dir = PathBuf::from(
+                            seq.get("out_dir")
+                                .and_then(Value::as_str)
+                                .unwrap_or("frames"),
+                        );
+                        fs::create_dir_all(&out_dir).map_err(|e| {
+                            CommandError::new(
+                                ErrorCode::InternalError,
+                                format!("creating '{}': {e}", out_dir.display()),
+                            )
+                        })?;
+                        let count = seq.get("frames").and_then(Value::as_u64).unwrap_or(1) as u32;
+                        let width = seq.get("width").and_then(Value::as_u64).unwrap_or(960) as u32;
+                        let height =
+                            seq.get("height").and_then(Value::as_u64).unwrap_or(960) as u32;
+                        let samples =
+                            seq.get("samples").and_then(Value::as_u64).unwrap_or(32) as u32;
+                        let mut files = Vec::with_capacity(count as usize);
+                        // A file is named after the scene frame it shows.
+                        for f in 1..=count {
+                            let fp = out_dir.join(format!("frame_{f:04}.png"));
+                            ba_ffi::engine_render_still(
+                                engine,
+                                overlay,
+                                width,
+                                height,
+                                samples,
+                                &resolved_device,
+                                f,
+                                &fp,
+                            )
+                            .map_err(|m| CommandError::new(ErrorCode::BlenderError, m))?;
+                            files.push(fp);
+                        }
+                        artifacts.insert(
+                            "sequence".into(),
+                            json!({
+                                "out_dir": out_dir,
+                                "frames": count,
+                                "files": files,
+                            }),
+                        );
+                    }
+                    Ok(())
+                },
+            )
+        };
         if preview_preset.is_some() {
             ba_ffi::with_preview_preset(preview_preset, run_post)?;
         } else {
@@ -1863,14 +1889,13 @@ fn run_inner(
         if let Some(bs) = ctx.state.blood_scene.as_mut()
             && (bs.overlay.has_snow() || bs.overlay.has_liquids())
         {
-            let _ = ba_ffi::engine_persist_sim_sources(ctx.engine, &mut bs.overlay).map_err(
-                |err| {
+            let _ =
+                ba_ffi::engine_persist_sim_sources(ctx.engine, &mut bs.overlay).map_err(|err| {
                     CommandError::new(
                         ErrorCode::InternalError,
                         format!("failed to flush Blood simulation caches after render: {err}"),
                     )
-                },
-            )?;
+                })?;
         }
     }
     let render_ms = in_script_render_wall_ms + post_render_ms;
@@ -1950,9 +1975,11 @@ mod tests {
         let rt = tmp.path().join("rt");
         let cache = rt.join(BLOOD_CACHE_SUBDIR);
         fs::create_dir_all(&cache).unwrap();
-        let outside = tmp
-            .path()
-            .join(format!("{}.{}", "a".repeat(64), std::env::consts::DLL_EXTENSION));
+        let outside = tmp.path().join(format!(
+            "{}.{}",
+            "a".repeat(64),
+            std::env::consts::DLL_EXTENSION
+        ));
         fs::write(&outside, b"not-a-dll").unwrap();
         let err = run_with(&rt, &json!({ "plugin": outside })).unwrap_err();
         assert_eq!(err.code, ErrorCode::ValidationError);
@@ -2042,7 +2069,9 @@ mod tests {
         let expected = "there is no light \"sotf\"; there are: soft, editorial, dark";
         assert_eq!(err.code, ErrorCode::ScriptError);
         assert_eq!(
-            err.details.as_ref().and_then(|d| d["ba_last_error"].as_str()),
+            err.details
+                .as_ref()
+                .and_then(|d| d["ba_last_error"].as_str()),
             Some(expected),
             "{err:?}"
         );
@@ -2060,7 +2089,10 @@ mod tests {
         let ctrl_err = run_with(&rt, &json!({ "code": ctrl_src, "include_qa": false }))
             .expect_err("BaError with control chars must fail");
         assert_eq!(
-            ctrl_err.details.as_ref().and_then(|d| d["ba_last_error"].as_str()),
+            ctrl_err
+                .details
+                .as_ref()
+                .and_then(|d| d["ba_last_error"].as_str()),
             Some("bad[31mvalue"),
             "{ctrl_err:?}"
         );
@@ -2120,7 +2152,9 @@ mod tests {
             Some("before fail\n")
         );
         assert_eq!(
-            err.details.as_ref().and_then(|d| d["ba_last_error"].as_str()),
+            err.details
+                .as_ref()
+                .and_then(|d| d["ba_last_error"].as_str()),
             Some("stopped")
         );
     }
@@ -2206,9 +2240,16 @@ pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
 
         // Linked library receipt must be stamped and normalized (no `..` segment).
         let receipts = state.inputs.library_receipts();
-        assert_eq!(receipts.len(), 1, "expected 1 library receipt, got {receipts:?}");
+        assert_eq!(
+            receipts.len(),
+            1,
+            "expected 1 library receipt, got {receipts:?}"
+        );
         assert!(
-            receipts.get(&master_path).and_then(Option::as_ref).is_some(),
+            receipts
+                .get(&master_path)
+                .and_then(Option::as_ref)
+                .is_some(),
             "expected verified receipt for {}, got {receipts:?}",
             master_path.display()
         );
@@ -2240,7 +2281,10 @@ pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
         assert!(engine.file_path().is_empty(), "shot must still be unsaved");
         let stats = ba_imaging::compute_image_stats(&out_png).expect("read rendered PNG");
         assert_eq!((stats.width, stats.height), (128, 96));
-        assert!(!stats.is_blank && stats.mean_luma > 0.02, "blank render: {stats:?}");
+        assert!(
+            !stats.is_blank && stats.mean_luma > 0.02,
+            "blank render: {stats:?}"
+        );
 
         // 4. Modifying master.blend on disk after linking must still fail closed
         //    (and a subsequent program.run must not silently re-bless the changed file).

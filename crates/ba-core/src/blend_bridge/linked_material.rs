@@ -71,6 +71,29 @@ fn placeholder<'a>(file: &'a Blend<'_>, old: u64, code: &str) -> Option<Value<'a
         .filter(|v| v.ty() == "ID" && v.string("name").starts_with(code))
 }
 
+fn record_path(v: Value<'_>) -> String {
+    if v.field("filepath").is_some() {
+        let path = v.string("filepath");
+        if !path.is_empty() {
+            return path.to_owned();
+        }
+    }
+    v.string("name").to_owned()
+}
+
+// A local override keeps its master's `//`-relative filepath until edited
+// locally; resolve it against the owning library, matching the input scanner.
+fn override_library(file: &Blend<'_>, old: u64) -> Option<u64> {
+    let rec = file.get(old)?;
+    if rec.ptr("id.lib") != 0 {
+        return None;
+    }
+    let over = rec.follow("id.override_library")?;
+    let reference = over.follow("reference")?;
+    let lib = reference.ptr("id.lib");
+    (lib != 0 && record_path(rec) == record_path(reference)).then_some(lib)
+}
+
 #[derive(Default)]
 pub(super) struct Sources {
     libs: BTreeMap<u64, Library>,
@@ -87,13 +110,19 @@ impl Sources {
                 "ShaderNodeTexImage" | "ShaderNodeTexEnvironment" => "IM",
                 _ => continue,
             };
-            if let Some(id) = placeholder(file, node.id, code) {
-                let lib = id.ptr("lib");
-                if seen.insert(lib)
-                    && let Some(source) = Library::open(file, base, lib)
-                {
-                    sources.libs.insert(lib, source);
-                }
+            let lib = if let Some(id) = placeholder(file, node.id, code) {
+                id.ptr("lib")
+            } else if code == "IM"
+                && let Some(lib) = override_library(file, node.id)
+            {
+                lib
+            } else {
+                continue;
+            };
+            if seen.insert(lib)
+                && let Some(source) = Library::open(file, base, lib)
+            {
+                sources.libs.insert(lib, source);
             }
         }
         sources
@@ -107,6 +136,11 @@ impl Sources {
         let v = placeholder(file, old, "IM")?;
         let lib = self.libs.get(&v.ptr("lib"))?;
         Some((&lib.file, &lib.base, lib.resolve("IM", v.id_name())?.old()))
+    }
+
+    pub(super) fn override_base(&self, file: &Blend<'_>, old: u64) -> Option<&Path> {
+        let lib = override_library(file, old)?;
+        Some(&self.libs.get(&lib)?.base)
     }
 
     // Inline each library's instances in its own address space. Protect

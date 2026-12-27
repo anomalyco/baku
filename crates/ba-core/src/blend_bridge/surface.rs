@@ -366,7 +366,10 @@ fn describe_with_sources(
         }
         "ShaderNodeTexImage" | "ShaderNodeTexEnvironment" => {
             let old = n.image().map_or(n.id, |i| i.image_old);
-            let (source, base, old) = libraries.image(file, old).unwrap_or((file, dir, old));
+            let (source, base, old) = match libraries.image(file, old) {
+                Some(found) => found,
+                None => (file, libraries.override_base(file, old).unwrap_or(dir), old),
+            };
             let hash = match super::image::texture(source, base, old, &mut scene.assets) {
                 Ok(hash) => hash,
                 Err(_) => super::image::missing(&mut scene.assets)?,
@@ -736,15 +739,29 @@ fn graph_with_context(
     if let Some((node, _)) = surface_root
         && is_volume(node)
     {
-        warn_unsupported(warnings, &mut warned_nodes, context, node, &active.name, "Surface");
+        warn_unsupported(
+            warnings,
+            &mut warned_nodes,
+            context,
+            node,
+            &active.name,
+            "Surface",
+        );
     }
     if let Some((node, _)) = volume_root
         && !volume_tree(node)
     {
-        warn_unsupported(warnings, &mut warned_nodes, context, node, &active.name, "Volume");
+        warn_unsupported(
+            warnings,
+            &mut warned_nodes,
+            context,
+            node,
+            &active.name,
+            "Volume",
+        );
     }
-    let force_osl_runtime = std::env::var_os("BAKU_FORCE_OSL")
-        .is_some_and(|v| v == "1" || v == "true" || v == "TRUE");
+    let force_osl_runtime =
+        std::env::var_os("BAKU_FORCE_OSL").is_some_and(|v| v == "1" || v == "true" || v == "TRUE");
     let expand_script = |node: &BlenderNode,
                          graph: &mut MaterialGraph,
                          next_id: &mut u32,
@@ -1317,8 +1334,6 @@ fn graph_with_context(
     Ok(Some(result))
 }
 
-
-
 #[cfg(test)]
 pub(super) fn light_graph(
     file: &Blend<'_>,
@@ -1540,18 +1555,7 @@ pub fn add_smoke(
     anisotropy: f32,
 ) -> Result<()> {
     add_smoke_ex(
-        scene,
-        id,
-        name,
-        bytes,
-        color,
-        density,
-        anisotropy,
-        0.0,
-        [1.0; 3],
-        0.0,
-        [1.0; 3],
-        1000.0,
+        scene, id, name, bytes, color, density, anisotropy, 0.0, [1.0; 3], 0.0, [1.0; 3], 1000.0,
     )
 }
 
@@ -1575,7 +1579,12 @@ pub fn add_smoke_ex(
     bbytes.extend(3u32.to_le_bytes());
     for x in color
         .into_iter()
-        .chain([anisotropy, emission_strength, blackbody_intensity, temperature])
+        .chain([
+            anisotropy,
+            emission_strength,
+            blackbody_intensity,
+            temperature,
+        ])
         .chain([0.0f32; 3])
         .chain(emission_color)
         .chain(blackbody_tint)

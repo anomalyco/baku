@@ -71,7 +71,8 @@ pub struct AcquiredLease {
 /// registry, local credentials, and single authoritative cloud ledger.
 pub trait CloudBrokerBackend: Send + Sync + 'static {
     /// Return strictly non-secret summaries of all locally configured providers.
-    fn catalog(&self) -> BoxFuture<'static, std::result::Result<Vec<ProviderSummary>, BrokerError>>;
+    fn catalog(&self)
+    -> BoxFuture<'static, std::result::Result<Vec<ProviderSummary>, BrokerError>>;
 
     /// Fast pre-upload validation (provider, preset, credential readiness, and
     /// ledger headroom). Must NOT allocate pods.
@@ -208,22 +209,17 @@ fn map_write_error(err: WriteError) -> BrokerError {
     }
 }
 
-async fn write_frame(
-    send: &mut SendStream,
-    bytes: &[u8],
-) -> std::result::Result<(), BrokerError> {
+async fn write_frame(send: &mut SendStream, bytes: &[u8]) -> std::result::Result<(), BrokerError> {
     send.write_all(bytes).await.map_err(map_write_error)
 }
 
-async fn read_raw_frame(
-    recv: &mut RecvStream,
-) -> std::result::Result<(u8, Vec<u8>), BrokerError> {
+async fn read_raw_frame(recv: &mut RecvStream) -> std::result::Result<(u8, Vec<u8>), BrokerError> {
     let mut hdr = [0u8; HEADER_LEN];
     recv.read_exact(&mut hdr)
         .await
         .map_err(map_read_exact_error)?;
-    let (tag, len) = decode_header(&hdr)
-        .map_err(|e| BrokerError::new(BrokerErrorKind::InvalidRequest, e))?;
+    let (tag, len) =
+        decode_header(&hdr).map_err(|e| BrokerError::new(BrokerErrorKind::InvalidRequest, e))?;
     let n = usize::try_from(len)
         .map_err(|_| BrokerError::new(BrokerErrorKind::InvalidRequest, "BCB1 frame overflow"))?;
     let mut body = vec![0u8; n];
@@ -262,7 +258,8 @@ impl ProtocolHandler for CloudBrokerService {
             close_for_auth(&conn, &err);
             return Ok(());
         }
-        let Ok(Ok((mut send, mut recv))) = tokio::time::timeout(OPEN_TIMEOUT, conn.accept_bi()).await
+        let Ok(Ok((mut send, mut recv))) =
+            tokio::time::timeout(OPEN_TIMEOUT, conn.accept_bi()).await
         else {
             conn.close(CLOSE_OK.into(), b"end");
             return Ok(());
@@ -275,6 +272,7 @@ impl ProtocolHandler for CloudBrokerService {
             Err(err) => {
                 let _ = send_response(&mut send, &ResponseFrame::Error(err)).await;
                 let _ = send.finish();
+                let _ = tokio::time::timeout(Duration::from_secs(5), send.stopped()).await;
                 return Ok(());
             }
         };
@@ -320,9 +318,7 @@ fn validate_submit(header: &SubmitHeader) -> std::result::Result<(), BrokerError
     if header.selection.provider.is_empty() || header.selection.preset.is_empty() {
         return Err(bad("provider and preset are required"));
     }
-    if header.selection.count == 0
-        || header.selection.count > ba_protocol::farm::MAX_PEERS as u32
-    {
+    if header.selection.count == 0 || header.selection.count > ba_protocol::farm::MAX_PEERS as u32 {
         return Err(BrokerError::new(
             BrokerErrorKind::InvalidRequest,
             format!(

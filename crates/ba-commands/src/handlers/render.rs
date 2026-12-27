@@ -539,9 +539,9 @@ pub fn metal_kernels_compiled_in(cache_home: &Path) -> bool {
             let path = entry.path();
             if entry.file_name() == "PSO_GENERIC" {
                 if let Ok(inner) = std::fs::read_dir(&path)
-                    && inner.flatten().any(|file| {
-                        file.file_type().is_ok_and(|kind| kind.is_file())
-                    })
+                    && inner
+                        .flatten()
+                        .any(|file| file.file_type().is_ok_and(|kind| kind.is_file()))
                 {
                     return true;
                 }
@@ -748,11 +748,8 @@ pub fn renderer_identity(eng: &NativeEngine) -> Result<Value, String> {
     let info: Value = serde_json::from_str(&eng.gpu_info_json().map_err(|e| e.to_string())?)
         .map_err(|e| format!("GPU info: {e}"))?;
     let last = last_cycles_device();
-    let backend = resolve_identity_backend(
-        eng.gpu_enabled(),
-        last.as_deref(),
-        info["backend"].as_str(),
-    );
+    let backend =
+        resolve_identity_backend(eng.gpu_enabled(), last.as_deref(), info["backend"].as_str());
     Ok(json!({
         "gpu": [backend, info["vendor"], info["renderer"], info["version"]],
         "cycles": enabled_cycles_devices().map_err(|e| e.message)?,
@@ -1210,8 +1207,6 @@ impl Drop for CameraOverride {
     }
 }
 
-
-
 struct DeviceOverride {
     previous: Option<String>,
     previous_reason: Option<String>,
@@ -1349,7 +1344,9 @@ impl DeviceOverride {
                     .map_err(|e| {
                         CommandError::new(
                             ErrorCode::InvalidState,
-                            format!("device {requested}: no usable Cycles {requested} device here ({e})"),
+                            format!(
+                                "device {requested}: no usable Cycles {requested} device here ({e})"
+                            ),
                         )
                         .with_hint("Render with device GPU, AUTO, or CPU.")
                     })
@@ -1709,7 +1706,8 @@ fn native_render_one_with(
     } else {
         None
     };
-    let needs_cp = restore_frame && (changed_frame || simplify_subdiv != -1 || shot_camera.is_some());
+    let needs_cp =
+        restore_frame && (changed_frame || simplify_subdiv != -1 || shot_camera.is_some());
     let frame_cp = needs_cp.then(|| eng.checkpoint());
     // Batch frame seek, simplify override, shot camera switch, and any deferred
     // GPU denoise override into a single evaluation pass at `target_frame`.
@@ -2005,11 +2003,7 @@ struct EncodeSettings<'a> {
     extra_exr_passes: &'a [ExrLayerPass],
 }
 
-fn slice_linear_rect(
-    linear: &[[f32; 4]],
-    full_w: u32,
-    [x, y, cw, ch]: [u32; 4],
-) -> Vec<[f32; 4]> {
+fn slice_linear_rect(linear: &[[f32; 4]], full_w: u32, [x, y, cw, ch]: [u32; 4]) -> Vec<[f32; 4]> {
     let fw = full_w as usize;
     let mut out = Vec::with_capacity((cw as usize) * (ch as usize));
     for row in y as usize..(y + ch) as usize {
@@ -2298,8 +2292,7 @@ fn active_view_layer_aov_passes(eng: &NativeEngine) -> (String, Vec<(&'static st
 /// carry explicit `passes` overrides into sealed `ba-farm` `.blend` bundles.
 pub(super) const BAKU_EXR_PASSES_PROP: &str = "baku_exr_passes";
 
-const SUPPORTED_EXR_PASSES: &str =
-    "beauty, alpha, depth, normal, albedo, emission, diffuse_direct, glossy_direct, transmittance, holdout";
+const SUPPORTED_EXR_PASSES: &str = "beauty, alpha, depth, normal, albedo, emission, diffuse_direct, glossy_direct, transmittance, holdout";
 
 /// Map one user-facing AOV pass name to `(cycles_aov_name, exr_layer_label)`.
 /// Returns `Ok(None)` for `"beauty"` / `"combined"` (always emitted as `ViewLayer.Combined`).
@@ -2411,8 +2404,12 @@ fn set_scene_exr_passes_override(
         return Ok(());
     }
     let scene = eng.active_scene().map_err(map_err)?;
-    eng.idprop_set(scene, BAKU_EXR_PASSES_PROP, Value::String(canonical.join(",")))
-        .map_err(map_err)
+    eng.idprop_set(
+        scene,
+        BAKU_EXR_PASSES_PROP,
+        Value::String(canonical.join(",")),
+    )
+    .map_err(map_err)
 }
 
 /// Fail fast when a caller specifies an expected active scene name that differs
@@ -2866,15 +2863,7 @@ fn render_frame_raw(
         })?;
         let extra = if is_exr {
             collect_extra_exr_passes(
-                eng,
-                &out,
-                w,
-                h,
-                samples,
-                crop_rect,
-                &vl_name,
-                &requested,
-                None,
+                eng, &out, w, h, samples, crop_rect, &vl_name, &requested, None,
             )?
         } else {
             Vec::new()
@@ -2979,8 +2968,7 @@ fn render_sequence_run_with(
     COMPLETED_FRAMES.with(|f| f.borrow_mut().clear());
     let start = Instant::now();
     let total = frames.len() as i32;
-    let effective_engine =
-        rna_str(eng, "scene.render.engine").unwrap_or_else(|| "CYCLES".into());
+    let effective_engine = rna_str(eng, "scene.render.engine").unwrap_or_else(|| "CYCLES".into());
     let (full_w, full_h) = scale_dims(eng, width, height, percentage);
     let crop = rna_bool(eng, "scene.render.use_crop_to_border") == Some(true);
     let use_crop = crop && window::border(eng).is_some();
@@ -3035,7 +3023,9 @@ fn render_sequence_run_with(
                 .with_denoise(denoise)
                 .with_linear(need_linear);
             let prepare_frame =
-                |eng: &mut NativeEngine, target: i32| -> Result<std::sync::Arc<ba_scene_graph::Snapshot>, CommandError> {
+                |eng: &mut NativeEngine,
+                 target: i32|
+                 -> Result<std::sync::Arc<ba_scene_graph::Snapshot>, CommandError> {
                     let shot_cam = if CAMERA_OVERRIDE_DEPTH.get() == 0 {
                         crate::shots::scene_shots(eng, target, target)
                             .0
@@ -3071,7 +3061,9 @@ fn render_sequence_run_with(
                     return Err(cancelled_render());
                 }
                 let next_frame = frames.get(idx + 1).copied();
-                let mut next_snap_res: Option<Result<std::sync::Arc<ba_scene_graph::Snapshot>, CommandError>> = None;
+                let mut next_snap_res: Option<
+                    Result<std::sync::Arc<ba_scene_graph::Snapshot>, CommandError>,
+                > = None;
                 let token = eng.cancel_token();
                 super::jobs::install_render_cancel(move || token.cancel());
                 let cancel_check = super::jobs::cancel_check();
@@ -3204,9 +3196,7 @@ fn render_sequence_run_with(
         Some(size) => {
             let cancel_tok = eng.cancel_token();
             let cancel = move || cancel_tok.cancel();
-            pipeline::run(stage, size, &cancel, |notify| {
-                render_loop(eng, notify, 0)
-            })??
+            pipeline::run(stage, size, &cancel, |notify| render_loop(eng, notify, 0))??
         }
         None => render_loop(eng, &mut |_| {}, compression)?,
     };
@@ -3980,11 +3970,25 @@ fn find_anim_file(dir: &Path, prefix: &str, frame: i32) -> Option<PathBuf> {
 
 pub(crate) const ALL_BLACK_WARNING: &str = "all_black: rendered frame is completely black (max_luma == 0); check scene lights, world/sky illumination, camera aim/clipping, and occlusion.";
 
+// Default display dither (intensity 1.0) adds at most 0.0033 before 8-bit rounding, so a
+// zero-light black frame can lift a fraction of pixels by one 8-bit step (1/255) while its
+// mean luma stays well below half a step. A genuinely lit frame is not this dark on average.
+const DITHER_BLACK_MAX_LUMA: f64 = 1.0 / 255.0;
+const DITHER_BLACK_MAX_MEAN_LUMA: f64 = 0.5 / 255.0;
+
+pub(crate) fn is_all_black_luma(max_luma: f64, mean_luma: f64) -> bool {
+    max_luma <= DITHER_BLACK_MAX_LUMA && mean_luma <= DITHER_BLACK_MAX_MEAN_LUMA
+}
+
 pub(crate) fn all_black_warning_from_stats(stats: &Value) -> Option<&'static str> {
     let w = stats.get("width").and_then(Value::as_u64).unwrap_or(0);
     let h = stats.get("height").and_then(Value::as_u64).unwrap_or(0);
     let max_luma = stats.get("max_luma").and_then(Value::as_f64)?;
-    (w > 0 && h > 0 && max_luma == 0.0).then_some(ALL_BLACK_WARNING)
+    let mean_luma = stats
+        .get("mean_luma")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    (w > 0 && h > 0 && is_all_black_luma(max_luma, mean_luma)).then_some(ALL_BLACK_WARNING)
 }
 
 fn image_stats_json(path: &Path) -> Result<Value, CommandError> {
@@ -4350,24 +4354,20 @@ pub(crate) fn ensure_live_snow_frames(
     let Some(bs) = ctx.state.blood_scene.as_mut() else {
         return Ok(());
     };
-    let changed = ba_ffi::engine_ensure_snow_frames(ctx.engine, &mut bs.overlay, frames).map_err(
-        |err| {
+    let changed =
+        ba_ffi::engine_ensure_snow_frames(ctx.engine, &mut bs.overlay, frames).map_err(|err| {
             CommandError::new(
                 ErrorCode::BlenderError,
                 format!("Could not solve/cache Blood snow frames: {err}"),
             )
-        },
-    )?;
+        })?;
     if changed {
         ctx.engine.flush_deferred().map_err(render_err)?;
     }
     Ok(())
 }
 
-fn requested_sheet_frames(
-    eng: &NativeEngine,
-    params: &Value,
-) -> Result<Vec<i32>, CommandError> {
+fn requested_sheet_frames(eng: &NativeEngine, params: &Value) -> Result<Vec<i32>, CommandError> {
     let scene_start = rna_i32(eng, "scene.frame_start").unwrap_or(1);
     let scene_end = rna_i32(eng, "scene.frame_end").unwrap_or(250);
     let (chosen, _, _) = sheet_source(eng, params, scene_start, scene_end)?;
@@ -4389,8 +4389,8 @@ fn stage_overlay(ctx: &mut CommandContext<'_>, frame: i32) -> Result<(), Command
     };
     let frame = frame.max(0) as u32;
     let failed = |m| CommandError::new(ErrorCode::BlenderError, m);
-    let mut changed = ba_ffi::engine_materialize_overlay(ctx.engine, &mut bs.overlay, frame)
-        .map_err(failed)?;
+    let mut changed =
+        ba_ffi::engine_materialize_overlay(ctx.engine, &mut bs.overlay, frame).map_err(failed)?;
     changed |= ba_ffi::engine_dress_garments(ctx.engine, &bs.overlay, frame).map_err(failed)?;
     if changed {
         ctx.engine.flush_deferred().map_err(render_err)?;
@@ -4515,9 +4515,7 @@ fn handle_frame_inner(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
         reference,
     } = frame_files(ctx, params, preview.is_some())?;
     let parsed_passes = get_passes_param(params)?;
-    if parsed_passes.is_some()
-        && !matches!(format.as_str(), "OPEN_EXR" | "OPEN_EXR_MULTILAYER")
-    {
+    if parsed_passes.is_some() && !matches!(format.as_str(), "OPEN_EXR" | "OPEN_EXR_MULTILAYER") {
         return Err(invalid(
             "'passes' requires file_format OPEN_EXR or OPEN_EXR_MULTILAYER",
             "Pass file_format: \"OPEN_EXR_MULTILAYER\" or omit 'passes'.",
@@ -4563,7 +4561,9 @@ fn handle_frame_inner(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
         }
         if !matches!(format.as_str(), "PNG" | "OPEN_EXR" | "OPEN_EXR_MULTILAYER") {
             return Err(invalid(
-                format!("Farm rendering supports PNG, OPEN_EXR and OPEN_EXR_MULTILAYER, not {format}"),
+                format!(
+                    "Farm rendering supports PNG, OPEN_EXR and OPEN_EXR_MULTILAYER, not {format}"
+                ),
                 "Pass file_format PNG, OPEN_EXR or OPEN_EXR_MULTILAYER, or omit --worker/--farm.",
             ));
         }
@@ -4665,9 +4665,7 @@ fn handle_frame_inner(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
     #[cfg(feature = "farm")]
     let fluid = local_fluid
         .as_ref()
-        .filter(|_| {
-            format != "PNG" || color_depth == "16" || engine.is_some_and(|e| e != "CYCLES")
-        })
+        .filter(|_| format != "PNG" || color_depth == "16" || engine.is_some_and(|e| e != "CYCLES"))
         .map(|f| f.bind(ctx.engine, frame))
         .transpose()
         .map_err(super::source::error)?;
@@ -4745,9 +4743,10 @@ fn handle_frame_inner(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
             if matches!(format.as_str(), "OPEN_EXR" | "OPEN_EXR_MULTILAYER") {
                 let canvas = [width, height]
                     .map(|x| (i64::from(x) * i64::from(percentage) / 100).max(1) as u32);
-                exr_receipt = Some(window::receipt(&temp.0, canvas, border, crop).map_err(|e| {
-                    io_err(format!("EXR receipt: {e}"), "Check the render border.")
-                })?);
+                exr_receipt =
+                    Some(window::receipt(&temp.0, canvas, border, crop).map_err(|e| {
+                        io_err(format!("EXR receipt: {e}"), "Check the render border.")
+                    })?);
                 let decoded = ba_imaging::read_exr_rgba_from_file(&temp.0, None)
                     .map_err(|e| io_err(format!("Could not read the farm EXR: {e}"), ""))?;
                 let rgba = decoded.to_srgb8_rgba();
@@ -5692,7 +5691,10 @@ fn handle_contact_sheet_scene(
             ctx.engine,
             &out,
             (sheet_w_out, sheet_h_out),
-            frames.first().copied().unwrap_or_else(|| current_frame(ctx.engine)),
+            frames
+                .first()
+                .copied()
+                .unwrap_or_else(|| current_frame(ctx.engine)),
             views.is_some(),
             &cells,
             &sheet_cells,
@@ -7403,14 +7405,12 @@ fn freeze_sequence_with(
         .str(std::env::consts::OS)
         .str(std::env::consts::ARCH)
         .i32(PNG_COMPRESSION);
-    Ok(ba_frames::Frozen::from_digests(
-        size,
-        sh.finish_hex(),
-        rh.finish_hex(),
+    Ok(
+        ba_frames::Frozen::from_digests(size, sh.finish_hex(), rh.finish_hex())
+            .with_format(opts.format)
+            .with_camera(opts.camera.map(str::to_owned))
+            .with_passes(opts.passes.iter().cloned()),
     )
-    .with_format(opts.format)
-    .with_camera(opts.camera.map(str::to_owned))
-    .with_passes(opts.passes.iter().cloned()))
 }
 
 /// Blender sets OCIO to the installed profile at initialization. Fingerprint
@@ -7536,8 +7536,7 @@ pub fn preflight_farm_sequence_with_targets(
         .blood_scene
         .as_ref()
         .map(|bs| bs.overlay.save_materialized_state());
-    let result =
-        preflight_farm_sequence_inner(ctx, params, require_gpu, cloud_only, extra_targets);
+    let result = preflight_farm_sequence_inner(ctx, params, require_gpu, cloud_only, extra_targets);
     let _ = ctx.engine.restore(&checkpoint);
     if let Some(state) = prev_overlay
         && let Some(bs) = ctx.state.blood_scene.as_mut()
@@ -7800,7 +7799,10 @@ fn preflight_requested_device(params: &Value) -> Result<String, CommandError> {
         return Ok("AUTO".to_owned());
     };
     let requested = raw.to_uppercase();
-    if !matches!(requested.as_str(), "AUTO" | "CPU" | "GPU" | "OPTIX" | "METAL") {
+    if !matches!(
+        requested.as_str(),
+        "AUTO" | "CPU" | "GPU" | "OPTIX" | "METAL"
+    ) {
         return Err(invalid(
             format!("Unknown device '{requested}'"),
             "Use AUTO (the scene's device), CPU, GPU, OPTIX, or METAL.",
@@ -8058,12 +8060,21 @@ pub fn render_sequence_binary(
         None => unique_path(&ctx.state.scratch_dir, "bin-seq"),
     };
     let mut map = serde_json::Map::new();
-    map.insert("out_dir".into(), Value::String(out_dir.to_string_lossy().into_owned()));
-    map.insert("file_format".into(), Value::String(format.as_str().to_owned()));
+    map.insert(
+        "out_dir".into(),
+        Value::String(out_dir.to_string_lossy().into_owned()),
+    );
+    map.insert(
+        "file_format".into(),
+        Value::String(format.as_str().to_owned()),
+    );
     map.insert("device".into(), Value::String(device_name.to_owned()));
     map.insert("film_transparent".into(), Value::Bool(req.film_transparent));
     if !req.frames.is_empty() {
-        map.insert("frames".into(), Value::Array(req.frames.iter().map(|&f| json!(f)).collect()));
+        map.insert(
+            "frames".into(),
+            Value::Array(req.frames.iter().map(|&f| json!(f)).collect()),
+        );
     } else {
         if let Some(s) = req.start {
             map.insert("frame_start".into(), json!(s));
@@ -8116,9 +8127,8 @@ pub fn render_sequence_binary(
     });
     let _ = ctx.engine.restore(&checkpoint);
     res?;
-    let outcome = outcome_slot.ok_or_else(|| {
-        CommandError::new(ErrorCode::InternalError, "missing sequence outcome")
-    })?;
+    let outcome = outcome_slot
+        .ok_or_else(|| CommandError::new(ErrorCode::InternalError, "missing sequence outcome"))?;
     Ok(BinaryRenderSequenceReply {
         sequence_digest: outcome.sequence_digest,
         producer_generation: ctx.state.producer_generation,
@@ -8179,9 +8189,10 @@ pub fn render_frame_binary(
             use_cache: true,
         };
         let seq = render_sequence_binary(ctx, &seq_req)?;
-        let entry = seq.frames.into_iter().next().ok_or_else(|| {
-            CommandError::new(ErrorCode::InternalError, "missing rendered frame")
-        })?;
+        let entry =
+            seq.frames.into_iter().next().ok_or_else(|| {
+                CommandError::new(ErrorCode::InternalError, "missing rendered frame")
+            })?;
         let mut final_path = PathBuf::from(&entry.path);
         if let Some(ref requested) = req.path {
             let dst = abs_path(requested);
@@ -8218,7 +8229,10 @@ pub fn render_frame_binary(
     map.insert("frame".into(), json!(req.frame));
     map.insert("engine".into(), Value::String(engine_name.to_owned()));
     map.insert("device".into(), Value::String(device_name.to_owned()));
-    map.insert("file_format".into(), Value::String(format.as_str().to_owned()));
+    map.insert(
+        "file_format".into(),
+        Value::String(format.as_str().to_owned()),
+    );
     map.insert("film_transparent".into(), Value::Bool(req.film_transparent));
     map.insert("attach".into(), Value::String("none".to_owned()));
     if req.width > 0 {
@@ -8695,7 +8709,8 @@ fn render_sequence_inner(
     let uncached = cache.is_none();
     let scratch_dir = ctx.state.scratch_dir.clone();
     let is_replica = ctx.state.render_replica;
-    let resume_active = format.is_png() && is_replica && metal_watchdog::active_tile_cap().is_some();
+    let resume_active =
+        format.is_png() && is_replica && metal_watchdog::active_tile_cap().is_some();
     let mut completed_in_stage = BTreeSet::new();
     let mut render = |run: &[i32], stage: &Path| -> anyhow::Result<ba_frames::Provenance> {
         let eng: &mut NativeEngine = ctx.engine;
@@ -9277,8 +9292,13 @@ fn is_remote_only_render(op: crate::render_executor::Operation, p: &Value) -> bo
         return false;
     }
     let remote_worker = worker.is_some();
-    let cloud_only = p.get("cloud_only").and_then(Value::as_bool).unwrap_or(false)
-        || p.get("_cloud_only").and_then(Value::as_bool).unwrap_or(false);
+    let cloud_only = p
+        .get("cloud_only")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || p.get("_cloud_only")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
     let skip_home = crate::render_plan::skip_home();
     match op {
         Operation::Frame => {
@@ -10407,14 +10427,10 @@ mod tests {
                 registered_commands: &[],
             };
             // Explicit --no-gpu / GpuMode::Off must still reject GPU.
-            let err = DeviceOverride::apply(
-                &mut ctx,
-                &json!({"device": "GPU"}),
-                Some("CYCLES"),
-                "test",
-            )
-            .err()
-            .expect("GpuMode::Off must reject device GPU");
+            let err =
+                DeviceOverride::apply(&mut ctx, &json!({"device": "GPU"}), Some("CYCLES"), "test")
+                    .err()
+                    .expect("GpuMode::Off must reject device GPU");
             assert_eq!(err.code, ErrorCode::InvalidState);
             assert!(err.message.contains("gpu = false"), "{}", err.message);
         }
@@ -10438,14 +10454,10 @@ mod tests {
                 registry: &specs,
                 registered_commands: &[],
             };
-            let guard = DeviceOverride::apply(
-                &mut ctx,
-                &json!({"device": req}),
-                Some("CYCLES"),
-                "test",
-            )
-            .unwrap_or_else(|e| panic!("lazy GPU must accept device {req}: {}", e.message))
-            .expect("guard");
+            let guard =
+                DeviceOverride::apply(&mut ctx, &json!({"device": req}), Some("CYCLES"), "test")
+                    .unwrap_or_else(|e| panic!("lazy GPU must accept device {req}: {}", e.message))
+                    .expect("guard");
             assert!(ctx.engine.gpu_enabled());
             assert_eq!(
                 rna_str(ctx.engine, "scene.cycles.device").as_deref(),
@@ -10563,11 +10575,21 @@ mod tests {
         let disp = hdr.shared_attributes.display_window;
         let data = hdr.data_window();
         assert_eq!(
-            [disp.position.x(), disp.position.y(), disp.max().x(), disp.max().y()],
+            [
+                disp.position.x(),
+                disp.position.y(),
+                disp.max().x(),
+                disp.max().y()
+            ],
             [0, 0, 511, 1]
         );
         assert_eq!(
-            [data.position.x(), data.position.y(), data.max().x(), data.max().y()],
+            [
+                data.position.x(),
+                data.position.y(),
+                data.max().x(),
+                data.max().y()
+            ],
             [10, 0, 109, 1]
         );
     }
@@ -11148,13 +11170,34 @@ mod tests {
 
     #[test]
     fn renderer_identity_never_hashes_lazy_and_matches_cold_to_warm() {
-        assert_eq!(resolve_identity_backend(false, Some("OPTIX"), Some("NONE")), "NONE");
-        assert_eq!(resolve_identity_backend(true, Some("OPTIX"), Some("lazy")), "OPTIX");
-        assert_eq!(resolve_identity_backend(true, Some("OPTIX"), Some("OPTIX")), "OPTIX");
-        assert_eq!(resolve_identity_backend(true, Some("OPTIX"), Some("CPU")), "OPTIX");
-        assert_eq!(resolve_identity_backend(true, Some("CUDA"), Some("OPTIX")), "CUDA");
-        assert_eq!(resolve_identity_backend(true, Some("CPU"), Some("OPTIX")), "CPU");
-        assert_eq!(resolve_identity_backend(true, Some("NONE"), Some("lazy")), "CPU");
+        assert_eq!(
+            resolve_identity_backend(false, Some("OPTIX"), Some("NONE")),
+            "NONE"
+        );
+        assert_eq!(
+            resolve_identity_backend(true, Some("OPTIX"), Some("lazy")),
+            "OPTIX"
+        );
+        assert_eq!(
+            resolve_identity_backend(true, Some("OPTIX"), Some("OPTIX")),
+            "OPTIX"
+        );
+        assert_eq!(
+            resolve_identity_backend(true, Some("OPTIX"), Some("CPU")),
+            "OPTIX"
+        );
+        assert_eq!(
+            resolve_identity_backend(true, Some("CUDA"), Some("OPTIX")),
+            "CUDA"
+        );
+        assert_eq!(
+            resolve_identity_backend(true, Some("CPU"), Some("OPTIX")),
+            "CPU"
+        );
+        assert_eq!(
+            resolve_identity_backend(true, Some("NONE"), Some("lazy")),
+            "CPU"
+        );
         assert_eq!(resolve_identity_backend(true, None, Some("lazy")), "CPU");
         assert_eq!(resolve_identity_backend(true, None, Some("METAL")), "METAL");
 
@@ -11261,7 +11304,10 @@ mod tests {
             registered_commands: no_cmds,
         };
 
-        let freeze_cam = |ctx: &mut CommandContext<'_>, cam: &str, fmt: ba_frames::FrameFormat, passes: &[String]| {
+        let freeze_cam = |ctx: &mut CommandContext<'_>,
+                          cam: &str,
+                          fmt: ba_frames::FrameFormat,
+                          passes: &[String]| {
             freeze_sequence_with(
                 ctx,
                 [32, 24],
@@ -11286,24 +11332,28 @@ mod tests {
         let proof_b1 = freeze_cam(&mut ctx, "Cam_B", ba_frames::FrameFormat::OpenExr, &[]);
         // Second camera reuses the cached SequenceCameraDigests without re-hashing the .blend.
         assert_eq!(ctx.state.digest_cache.hits, hits_before + 1);
-        assert_ne!(proof_a1.frame_key(1).unwrap(), proof_b1.frame_key(1).unwrap());
+        assert_ne!(
+            proof_a1.frame_key(1).unwrap(),
+            proof_b1.frame_key(1).unwrap()
+        );
 
-        let render_exr = |eng: &mut NativeEngine, run: &[i32], stage: &Path, fmt: ba_frames::FrameFormat| {
-            render_sequence_run_with(
-                eng,
-                run,
-                1,
-                [32, 24, 100, 0],
-                stage,
-                on_timed_frame,
-                false,
-                true,
-                fmt,
-                None,
-            )
-            .map(|_| ())
-            .map_err(|e| anyhow::anyhow!(e.message))
-        };
+        let render_exr =
+            |eng: &mut NativeEngine, run: &[i32], stage: &Path, fmt: ba_frames::FrameFormat| {
+                render_sequence_run_with(
+                    eng,
+                    run,
+                    1,
+                    [32, 24, 100, 0],
+                    stage,
+                    on_timed_frame,
+                    false,
+                    true,
+                    fmt,
+                    None,
+                )
+                .map(|_| ())
+                .map_err(|e| anyhow::anyhow!(e.message))
+            };
 
         // Sparse frames [1, 4] for Cam_A and Cam_B.
         let (_, ra1) = store
@@ -11322,11 +11372,9 @@ mod tests {
 
         // Verify emitted EXR carries colorInteropID and Rec.709/D65 chromaticities.
         let exr_bytes = std::fs::read(out_a.join("frame_0001.exr")).unwrap();
-        let meta = exr::prelude::MetaData::read_from_buffered(
-            std::io::Cursor::new(&exr_bytes),
-            true,
-        )
-        .unwrap();
+        let meta =
+            exr::prelude::MetaData::read_from_buffered(std::io::Cursor::new(&exr_bytes), true)
+                .unwrap();
         assert_eq!(
             meta.headers[0].shared_attributes.chromaticities,
             Some(ba_imaging::rec709_chromaticities())
@@ -11336,9 +11384,9 @@ mod tests {
                 .own_attributes
                 .other
                 .get(&exr::prelude::Text::from(ba_imaging::COLOR_INTEROP_ID_ATTR)),
-            Some(&exr::prelude::AttributeValue::Text(exr::prelude::Text::from(
-                ba_imaging::LIN_REC709_SCENE
-            )))
+            Some(&exr::prelude::AttributeValue::Text(
+                exr::prelude::Text::from(ba_imaging::LIN_REC709_SCENE)
+            ))
         );
 
         // Expand Cam_B sparse set to [1, 2, 4]: only frame 2 renders.
@@ -11358,8 +11406,14 @@ mod tests {
 
         let proof_a2 = freeze_cam(&mut ctx, "Cam_A", ba_frames::FrameFormat::OpenExr, &[]);
         let proof_b2 = freeze_cam(&mut ctx, "Cam_B", ba_frames::FrameFormat::OpenExr, &[]);
-        assert_ne!(proof_a2.frame_key(1).unwrap(), proof_a1.frame_key(1).unwrap());
-        assert_eq!(proof_b2.frame_key(1).unwrap(), proof_b1.frame_key(1).unwrap());
+        assert_ne!(
+            proof_a2.frame_key(1).unwrap(),
+            proof_a1.frame_key(1).unwrap()
+        );
+        assert_eq!(
+            proof_b2.frame_key(1).unwrap(),
+            proof_b1.frame_key(1).unwrap()
+        );
 
         let (_, rb_hit) = store
             .resolve(&proof_b2, &[1, 2, 4], 1, 10, Some(&out_b), |_, _| {
@@ -11487,8 +11541,8 @@ mod tests {
         .unwrap();
         assert_eq!(res["file_format"], "OPEN_EXR_MULTILAYER");
         assert!(out.is_file());
-        let info = ba_imaging::verify_exr(&std::fs::read(&out).unwrap(), Some([16, 16]), |_| {})
-            .unwrap();
+        let info =
+            ba_imaging::verify_exr(&std::fs::read(&out).unwrap(), Some([16, 16]), |_| {}).unwrap();
         assert!(info.has_named_layers);
         assert!(info.layers.iter().any(|l| l.ends_with("Combined")));
         assert_eq!(ctx.state.producer_generation(), gen0);
@@ -11825,12 +11879,7 @@ mod tests {
                 true,
                 "frame pinned to local",
             ),
-            (
-                Operation::Sequence,
-                json!({}),
-                true,
-                "hybrid farm sequence",
-            ),
+            (Operation::Sequence, json!({}), true, "hybrid farm sequence"),
             (Operation::Sheet, json!({}), true, "hybrid contact sheet"),
             (Operation::Preview, json!({}), true, "local preview"),
             (
@@ -11894,7 +11943,10 @@ mod tests {
             probe_local_priority,
         )
         .unwrap();
-        assert_eq!(home_res["locked"], true, "skip_home overridden by worker=home");
+        assert_eq!(
+            home_res["locked"], true,
+            "skip_home overridden by worker=home"
+        );
         crate::render_plan::install(None);
     }
 
@@ -11907,7 +11959,10 @@ mod tests {
             .unwrap();
         let black_stats = image_stats_json(&black_path).unwrap();
         assert_eq!(black_stats["max_luma"], 0.0);
-        assert_eq!(all_black_warning_from_stats(&black_stats), Some(ALL_BLACK_WARNING));
+        assert_eq!(
+            all_black_warning_from_stats(&black_stats),
+            Some(ALL_BLACK_WARNING)
+        );
 
         let dim_path = dir.path().join("dim.png");
         image::RgbaImage::from_pixel(8, 8, image::Rgba([4, 0, 0, 255]))
@@ -11918,7 +11973,10 @@ mod tests {
         assert_eq!(all_black_warning_from_stats(&dim_stats), None);
 
         // Missing or zero-sized stats must not falsely warn.
-        assert_eq!(all_black_warning_from_stats(&json!({"width": 0, "height": 0, "max_luma": 0.0})), None);
+        assert_eq!(
+            all_black_warning_from_stats(&json!({"width": 0, "height": 0, "max_luma": 0.0})),
+            None
+        );
         assert_eq!(all_black_warning_from_stats(&json!({})), None);
     }
 }
