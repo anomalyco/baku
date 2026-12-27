@@ -194,25 +194,28 @@ pub unsafe extern "C" fn ba_scene_views(
         }
         let ids = slice(ids, count)?;
         let dims = Vec2::new(f.width as f32, f.height as f32);
+        let is_orbit = matches!(preset.as_str(), "turntable" | "orbit");
         let views = match preset.as_str() {
             "four_angles" => 4,
             "six_angles" => 6,
             "turntable" if steps > 0 => steps,
+            "orbit" => steps.max(8),
+            "ortho3" => 3,
             _ => {
                 return Err(invalid(
-                    "expected four_angles, six_angles or turntable with steps",
+                    "expected four_angles, six_angles, turntable with steps, orbit or ortho3",
                 ));
             }
         };
         if engine::is_engine_scene(scene) {
             let targets = ids.to_vec();
-            let (frames, glare, transparent) = engine::with_engine(scene, |ctx| {
+            let (prepared, glare, transparent) = engine::with_engine(scene, |ctx| {
                 let glare = ctx
                     .map
                     .glare
                     .or_else(|| ctx.overlay.doc.as_ref().and_then(|doc| doc.film.glare));
                 let transparent = engine::spatial_render::engine_film_transparent(ctx.engine);
-                let (frames, _views) = engine::spatial_render::prepare_views_frames(
+                let prepared = engine::spatial_render::prepare_views_impl(
                     ctx,
                     &preset,
                     f.width,
@@ -221,23 +224,37 @@ pub unsafe extern "C" fn ba_scene_views(
                     frame,
                     &targets,
                     steps,
+                    rulers == 1,
                 )?;
-                Ok((frames, glare, transparent))
+                Ok((prepared, glare, transparent))
             })?;
             let columns = if f.columns == 0 {
-                u32::try_from(ba_imaging::auto_cols(frames.len()))
+                u32::try_from(ba_imaging::auto_cols(prepared.frames.len()))
                     .map_err(|_| invalid("view count overflow"))?
             } else {
                 f.columns
             };
+            let device_str = cycles_device.as_deref().unwrap_or(&raw_device);
+            if rulers == 1 {
+                return engine::spatial_render::render_ruler_views(
+                    prepared,
+                    f.width,
+                    f.height,
+                    f.samples,
+                    columns,
+                    device_str,
+                    Path::new(&path),
+                )
+                .map_err(engine);
+            }
             return engine::spatial_render::render_frames_to_png_opts(
-                frames,
+                prepared.frames,
                 glare,
                 f.width,
                 f.height,
                 f.samples,
                 columns,
-                cycles_device.as_deref().unwrap_or(&raw_device),
+                device_str,
                 false,
                 transparent,
                 &path,
@@ -259,7 +276,7 @@ pub unsafe extern "C" fn ba_scene_views(
                 ids.iter().map(|&id| scene::id(3, id as usize)).collect();
             // Use one radius for the entire orbit so the framing doesn't
             // breathe as a long prop rotates through its narrow side.
-            let orbit_radius = if preset == "turntable" {
+            let orbit_radius = if is_orbit {
                 let mut radius = 0f32;
                 for i in 0..views {
                     let az = std::f32::consts::TAU * i as f32 / views as f32;
@@ -271,7 +288,7 @@ pub unsafe extern "C" fn ba_scene_views(
                 None
             };
             for i in 0..views {
-                let (back, title, ortho) = if preset == "turntable" {
+                let (back, title, ortho) = if is_orbit {
                     let az = std::f32::consts::TAU * i as f32 / views as f32;
                     (
                         spatial::orbit(az, 0.32),
