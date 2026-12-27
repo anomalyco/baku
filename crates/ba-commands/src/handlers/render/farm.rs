@@ -500,6 +500,8 @@ pub(crate) struct FarmLane<'a> {
     /// Whether this actor's lane rendered at least one unit here (the home GPU is only "warm"
     /// if it did).
     rendered_here: bool,
+    /// Hard guard preventing any local Home render on remote-only / `--cloud-only` runs.
+    forbid_local: bool,
 }
 
 impl<'a> FarmLane<'a> {
@@ -548,6 +550,7 @@ impl<'a> FarmLane<'a> {
             staged: vec![false; count],
             committed: 0,
             rendered_here: false,
+            forbid_local: false,
         })
     }
 
@@ -704,6 +707,13 @@ impl RenderLane for FarmLane<'_> {
     /// Render one unit here. The unit's scratch directory is freshly created under the run's
     /// private staging directory, so a stale file can never count as this unit's output.
     fn render(&mut self, unit: Unit) -> Result<Vec<u8>, CommandError> {
+        if self.forbid_local {
+            return Err(cloud_only_error(
+                "local_render_forbidden",
+                Some("local Home rendering is forbidden for remote-only/cloud-only runs"),
+                Some(self.recipe.device),
+            ));
+        }
         let ordinal = self.index(&unit)?;
         if jobs::is_cancelled() {
             return Err(cancelled_render());
@@ -851,6 +861,8 @@ pub(super) struct SequenceFarm {
     pub mixed: bool,
     pub provenance: ba_frames::Provenance,
     pub rendered_here: bool,
+    /// Captured before `Client::run` consumes the one-shot thread-local cloud permit.
+    pub skip_home: bool,
     wait_for_worker: bool,
     extensions: ba_protocol::farm::ext::ExtRunSpec,
 }
@@ -938,7 +950,8 @@ impl SequenceFarm {
         report: &mut Report,
     ) -> Result<(), CommandError> {
         self.batch = None;
-        let skip_home = render_plan::skip_home();
+        let skip_home = self.skip_home || render_plan::skip_home();
+        self.skip_home = skip_home;
         if self.worker.is_none() && !skip_home && missing.len() < 2 {
             stay_local(&self.session, "single_frame", report);
             self.rendered_here = true;
@@ -953,6 +966,7 @@ impl SequenceFarm {
             let mut lane =
                 FarmLane::new(eng, self.recipe, missing.clone(), stage.path().to_owned())?;
             lane.bundle = Some(&self.scene);
+            lane.forbid_local = skip_home || self.worker.is_some();
             let pinned_id = self.worker.as_ref().map(|w| w.id.clone());
             let spec = RunSpec {
                 worker: pinned_id.clone(),
@@ -1018,6 +1032,14 @@ impl SequenceFarm {
                     }
                     return Err(worker_error(detail));
                 }
+                Outcome::Local(reason) if skip_home => {
+                    return Err(cloud_only_error(reason, None, Some(self.recipe.device)));
+                }
+                Outcome::HomeOnly(detail) if skip_home => {
+                    let reason = detail["reason"].as_str().unwrap_or("worker_unavailable");
+                    let extra = detail["detail"].as_str();
+                    return Err(cloud_only_error(reason, extra, Some(self.recipe.device)));
+                }
                 Outcome::Local(reason) => {
                     render_plan::local_only(&self.session, reason);
                     report.local(reason, render_plan::local_warning(reason));
@@ -1054,6 +1076,13 @@ impl SequenceFarm {
                 }
             }
             lane.verify_all()?;
+            if skip_home && lane.rendered_here {
+                return Err(cloud_only_error(
+                    "local_render_forbidden",
+                    Some("local Home frame was produced during a --cloud-only run"),
+                    Some(self.recipe.device),
+                ));
+            }
             if jobs::is_cancelled() {
                 return Err(cancelled_render());
             }
@@ -1206,6 +1235,14 @@ pub(super) fn run_frame(
         report,
     )?
     else {
+        if skip_home {
+            let reason = report
+                .ineligibility
+                .as_ref()
+                .and_then(|d| d["reason"].as_str())
+                .unwrap_or("worker_unavailable");
+            return Err(cloud_only_error(reason, None, effective_device(ctx.engine)));
+        }
         return Err(worker_error(
             report
                 .ineligibility
@@ -1215,6 +1252,14 @@ pub(super) fn run_frame(
     };
     farm.dispatch(ctx.engine, vec![frame], 1, calibration, report)?;
     let Some(render_ms) = farm.supply_single(frame, dest)? else {
+        if skip_home {
+            let reason = report
+                .ineligibility
+                .as_ref()
+                .and_then(|d| d["reason"].as_str())
+                .unwrap_or("worker_unavailable");
+            return Err(cloud_only_error(reason, None, Some(farm.recipe.device)));
+        }
         return Err(worker_error(
             report
                 .ineligibility
@@ -1236,6 +1281,86 @@ fn roster() -> Result<Roster, &'static str> {
 
 fn worker_error(detail: serde_json::Value) -> CommandError {
     roster().unwrap_or_default().error(detail)
+}
+
+/// Fail-fast, actionable refusal for `--cloud-only` (`skip_home`) runs whenever
+/// no compatible cloud worker can execute the render. Never falls back to Home.
+pub(super) fn cloud_only_error(
+    reason: &str,
+    detail: Option<&str>,
+    requested: Option<Device>,
+) -> CommandError {
+    const PREFIX: &str = "cloud-only render refused: ";
+    let message = if let Some(d) = detail.filter(|s| !s.is_empty()) {
+        if d.starts_with(PREFIX) {
+            d.to_owned()
+        } else {
+            format!("{PREFIX}{d}")
+        }
+    } else {
+        match reason {
+            "no_compatible_worker" => match requested {
+                Some(Device::Cpu) => {
+                    format!(
+                        "{PREFIX}no compatible cloud worker (scene requested CPU; if targeting a GPU cloud worker, pass --device GPU)"
+                    )
+                }
+                Some(dev) => {
+                    format!(
+                        "{PREFIX}no compatible cloud worker for requested {} device",
+                        dev.backend()
+                    )
+                }
+                None => format!("{PREFIX}no compatible cloud worker"),
+            },
+            "farm_disabled" => format!("{PREFIX}farm rendering is disabled in session config"),
+            "broker_offline" | "broker_unavailable" => {
+                format!("{PREFIX}Home farm broker is unavailable ({reason})")
+            }
+            "session_not_granted" => {
+                format!("{PREFIX}no active cloud permit or session grant ({reason})")
+            }
+            "worker_unavailable" | "worker_offline" | "worker_busy" => {
+                format!("{PREFIX}no compatible cloud worker is available ({reason})")
+            }
+            "scene_unavailable" => {
+                format!("{PREFIX}scene could not be sealed for cloud rendering")
+            }
+            "not_cycles" => {
+                format!("{PREFIX}only Cycles renders can run on cloud workers (not_cycles)")
+            }
+            "unknown_device" => {
+                format!("{PREFIX}the Cycles compute backend could not be identified (unknown_device)")
+            }
+            "local_render_forbidden" => {
+                format!("{PREFIX}local Home rendering is forbidden when --cloud-only is set")
+            }
+            _ => {
+                let raw = render_plan::skip_warning(reason);
+                let stripped = raw.strip_prefix("Rendered locally: ").unwrap_or(&raw);
+                format!("{PREFIX}{stripped} ({reason})")
+            }
+        }
+    };
+    let hint = match reason {
+        "no_compatible_worker" if requested == Some(Device::Cpu) => {
+            "Pass --device GPU (or set scene.cycles.device = 'GPU') for GPU cloud workers, or check `ba status` for worker compatibility."
+        }
+        "not_cycles" => {
+            "Set scene.render.engine = 'CYCLES' or pass --engine CYCLES for cloud-only renders."
+        }
+        "farm_disabled" => "Enable farm rendering in config before running with --cloud-only.",
+        _ => {
+            "Local fallback is disabled by --cloud-only. Check `ba status` and fix the reported issue, or omit --cloud-only to allow local rendering."
+        }
+    };
+    let mut details = json!({ "reason": reason });
+    if let Some(d) = detail.filter(|s| !s.is_empty()) {
+        details["detail"] = json!(d);
+    }
+    CommandError::new(ErrorCode::InvalidState, message)
+        .with_hint(hint)
+        .with_details(details)
 }
 
 fn is_transient_worker_state(state: &str) -> bool {
@@ -1497,18 +1622,32 @@ pub(super) fn prepare_sequence(
     report: &mut Report,
 ) -> Result<Option<SequenceFarm>, CommandError> {
     let session = &ctx.state.session_id;
+    let skip_home = render_plan::skip_home();
     let worker = if let Some(selector) = selector {
         if ba_protocol::farm::is_home(selector) {
             return Ok(None);
         }
         resolve_worker_waiting(selector, ctx.config.farm, wait_for_worker)?
     } else {
-        if !ctx.config.farm || !report.ready(session, Product::Sequence) {
+        if !ctx.config.farm {
+            if skip_home {
+                return Err(cloud_only_error("farm_disabled", None, None));
+            }
+            return Ok(None);
+        }
+        if !report.ready(session, Product::Sequence) {
+            if skip_home {
+                let reason = report
+                    .ineligibility
+                    .as_ref()
+                    .and_then(|d| d["reason"].as_str())
+                    .unwrap_or("broker_unavailable");
+                return Err(cloud_only_error(reason, None, None));
+            }
             return Ok(None);
         }
         None
     };
-    let skip_home = render_plan::skip_home();
     let recipe = (|| {
         let eng: &NativeEngine = ctx.engine;
         if worker.is_none() && !skip_home && frames.len() < 2 {
@@ -1540,6 +1679,9 @@ pub(super) fn prepare_sequence(
     let recipe = match recipe {
         Ok(recipe) => recipe,
         Err(reason) if worker.is_some() => return Err(worker_error(json!({"reason":reason}))),
+        Err(reason) if skip_home => {
+            return Err(cloud_only_error(reason, None, effective_device(ctx.engine)));
+        }
         Err(reason) => {
             stay_local(session, reason, report);
             return Ok(None);
@@ -1599,12 +1741,26 @@ pub(super) fn prepare_sequence(
         Ok(None) if worker.is_some() => {
             return Err(worker_error(json!({"reason":"scene_unavailable"})));
         }
+        Ok(None) if skip_home => {
+            return Err(cloud_only_error(
+                "scene_unavailable",
+                None,
+                Some(recipe.device),
+            ));
+        }
         Err(err) if worker.is_some() => {
             let mut detail = json!({"reason": err.reason});
             if let Some(path) = err.local_detail() {
                 detail["detail"] = json!(path);
             }
             return Err(worker_error(detail));
+        }
+        Err(err) if skip_home => {
+            return Err(cloud_only_error(
+                err.reason,
+                err.local_detail().as_deref(),
+                Some(recipe.device),
+            ));
         }
         Ok(None) => return Ok(None),
         Err(err) => {
@@ -1648,6 +1804,7 @@ pub(super) fn prepare_sequence(
         mixed: false,
         provenance: ba_frames::Provenance::Exact,
         rendered_here: false,
+        skip_home,
         wait_for_worker,
         extensions,
     }))
@@ -1689,10 +1846,33 @@ pub(crate) fn run_sheet(
     report: &mut Report,
 ) -> Result<Option<SheetFarm>, CommandError> {
     // A sheet with only cache hits never probes the broker.
-    if frames.is_empty() || !report.ready(&ctx.state.session_id, Product::Tile) {
+    if frames.is_empty() {
+        return Ok(None);
+    }
+    let skip_home = render_plan::skip_home();
+    if !report.ready(&ctx.state.session_id, Product::Tile) {
+        if skip_home {
+            let reason = report
+                .ineligibility
+                .as_ref()
+                .and_then(|d| d["reason"].as_str())
+                .unwrap_or("broker_unavailable");
+            return Err(cloud_only_error(reason, None, None));
+        }
         return Ok(None);
     }
     let session = ctx.state.session_id.clone();
+    let refuse_or_local = |reason: &'static str,
+                           requested: Option<Device>,
+                           report: &mut Report|
+     -> Result<Option<SheetFarm>, CommandError> {
+        if skip_home {
+            Err(cloud_only_error(reason, None, requested))
+        } else {
+            stay_local(&session, reason, report);
+            Ok(None)
+        }
+    };
     let eng: &NativeEngine = ctx.engine;
     let unsupported = if mode != "scene" {
         Some("preview")
@@ -1704,20 +1884,17 @@ pub(crate) fn run_sheet(
         None
     };
     if let Some(reason) = unsupported {
-        stay_local(&session, reason, report);
-        return Ok(None);
+        return refuse_or_local(reason, None, report);
     }
     let effective = engine
         .map(str::to_string)
         .or_else(|| rna_str(eng, "scene.render.engine"))
         .unwrap_or_default();
     if effective != "CYCLES" {
-        stay_local(&session, "not_cycles", report);
-        return Ok(None);
+        return refuse_or_local("not_cycles", None, report);
     }
     if let Some(reason) = unsupported_scene(eng) {
-        stay_local(&session, reason, report);
-        return Ok(None);
+        return refuse_or_local(reason, None, report);
     }
     let samples = if samples != 0 {
         samples
@@ -1725,8 +1902,7 @@ pub(crate) fn run_sheet(
         rna_i32(eng, "scene.cycles.samples").unwrap_or(0)
     };
     let Some(device) = effective_device(eng) else {
-        stay_local(&session, "unknown_device", report);
-        return Ok(None);
+        return refuse_or_local("unknown_device", None, report);
     };
     let Some(recipe) = render_plan::recipe(
         Product::Tile,
@@ -1736,13 +1912,12 @@ pub(crate) fn run_sheet(
         100,
         samples,
     ) else {
-        stay_local(&session, "settings", report);
-        return Ok(None);
+        return refuse_or_local("settings", Some(device), report);
     };
     let Some([w, h]) = recipe.dimensions() else {
-        return Ok(None);
+        return refuse_or_local("settings", Some(device), report);
     };
-    if u64::from(w) * u64::from(h) < MIN_FARM_UNIT_PIXELS {
+    if !skip_home && u64::from(w) * u64::from(h) < MIN_FARM_UNIT_PIXELS {
         stay_local(&session, "small", report);
         return Ok(None);
     }
@@ -1753,6 +1928,13 @@ pub(crate) fn run_sheet(
     let required_exts = ba_ffi::actor::required_extensions(ctx.engine);
     let scene = match seal(ctx.engine, &ctx.state.scratch_dir) {
         Ok(bytes) => bytes,
+        Err(err) if skip_home => {
+            return Err(cloud_only_error(
+                err.reason,
+                err.local_detail().as_deref(),
+                Some(device),
+            ));
+        }
         Err(err) => {
             render_plan::local_only(&session, err.reason);
             report.local_export(&err);
@@ -1761,6 +1943,7 @@ pub(crate) fn run_sheet(
     };
     let stage = TempDir(unique_path(&ctx.state.scratch_dir, "ba-farm-sheet"));
     let mut lane = FarmLane::new(ctx.engine, recipe, frames.to_vec(), stage.path().to_path_buf())?;
+    lane.forbid_local = skip_home;
     let spec = RunSpec {
         worker: None,
         calibration: Calibration::Default,
@@ -1777,6 +1960,14 @@ pub(crate) fn run_sheet(
     };
     let outcome = render_plan::run(&spec, &scene, &mut lane)?;
     match outcome {
+        Outcome::Local(reason) if skip_home => {
+            return Err(cloud_only_error(reason, None, Some(device)));
+        }
+        Outcome::HomeOnly(detail) if skip_home => {
+            let reason = detail["reason"].as_str().unwrap_or("worker_unavailable");
+            let extra = detail["detail"].as_str();
+            return Err(cloud_only_error(reason, extra, Some(device)));
+        }
         Outcome::Local(reason) => {
             render_plan::local_only(&session, reason);
             report.local(reason, render_plan::local_warning(reason));
@@ -2362,4 +2553,206 @@ fn sequence_farm_unit_keeps_the_scene_png_bit_depth_and_mode() {
             );
         }
     });
+}
+
+#[test]
+fn cloud_only_renders_never_fall_back_to_local_home() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    #[derive(Clone, Copy)]
+    enum Mode {
+        LocalNoCompat,
+        HomeOnly,
+        TryLocalLaneRender,
+        Ineligible,
+    }
+
+    struct CloudOnlyStub {
+        mode: Mode,
+        local_only_calls: Arc<AtomicUsize>,
+        run_calls: Arc<AtomicUsize>,
+    }
+
+    impl ba_protocol::farm::FarmClient for CloudOnlyStub {
+        fn skip_home(&self) -> bool {
+            true
+        }
+        fn available(&self, _: &str) -> bool {
+            !matches!(self.mode, Mode::Ineligible)
+        }
+        fn ineligible(&self, _: &str, _: Product) -> Option<&'static str> {
+            matches!(self.mode, Mode::Ineligible).then_some("broker_offline")
+        }
+        fn local_only(&self, _: &str, _: &'static str) {
+            self.local_only_calls.fetch_add(1, Ordering::SeqCst);
+        }
+        fn run(
+            &self,
+            spec: &RunSpec,
+            _: &[u8],
+            lane: &mut dyn RenderLane,
+        ) -> Result<Outcome, CommandError> {
+            self.run_calls.fetch_add(1, Ordering::SeqCst);
+            match self.mode {
+                Mode::LocalNoCompat => Ok(Outcome::Local("no_compatible_worker")),
+                Mode::HomeOnly => Ok(Outcome::HomeOnly(json!({
+                    "reason": "no_compatible_worker",
+                    "detail": "no compatible cloud worker (scene requested CPU, connected cloud worker offers OPTIX/GPU — pass --device GPU)",
+                }))),
+                Mode::TryLocalLaneRender => {
+                    let _ = lane.render(Unit {
+                        ordinal: 0,
+                        frame: spec.frames[0],
+                        recipe_index: 0,
+                    })?;
+                    Ok(Outcome::Complete)
+                }
+                Mode::Ineligible => unreachable!("ineligible must fail before run()"),
+            }
+        }
+    }
+
+    let make_ctx = |farm_enabled: bool| {
+        let bytes = ba_core::dom::ResetSpec {
+            width: 256,
+            height: 256,
+            samples: 1,
+            fps: 24,
+            factory: true,
+        }
+        .encode()
+        .unwrap();
+        let mut engine = NativeEngine::from_bytes(&bytes).unwrap();
+        engine.rna_set_str("scene.render.engine", "CYCLES").unwrap();
+        engine.rna_set_str("scene.cycles.device", "CPU").unwrap();
+        engine
+            .rna_set_str("scene.render.image_settings.file_format", "PNG")
+            .unwrap();
+        let state = crate::SessionState::new("cloud-only-guard");
+        let config = ba_protocol::BaConfig {
+            farm: farm_enabled,
+            ..Default::default()
+        };
+        (engine, state, config)
+    };
+
+    let specs = ba_spec::SpecRegistry::load_all();
+    for (mode, farm_enabled, expected_reason) in [
+        (Mode::LocalNoCompat, true, "no_compatible_worker"),
+        (Mode::HomeOnly, true, "no_compatible_worker"),
+        (Mode::TryLocalLaneRender, true, "local_render_forbidden"),
+        (Mode::Ineligible, true, "broker_offline"),
+        (Mode::LocalNoCompat, false, "farm_disabled"),
+    ] {
+        let (mut engine, mut state, mut config) = make_ctx(farm_enabled);
+        let mut ctx = CommandContext {
+            engine: &mut engine,
+            state: &mut state,
+            config: &mut config,
+            registry: &specs,
+            registered_commands: &[],
+        };
+        let local_only_calls = Arc::new(AtomicUsize::new(0));
+        let run_calls = Arc::new(AtomicUsize::new(0));
+        render_plan::install(Some(Box::new(CloudOnlyStub {
+            mode,
+            local_only_calls: local_only_calls.clone(),
+            run_calls: run_calls.clone(),
+        })));
+        let out_dir = tempfile::tempdir().unwrap();
+        let params = json!({
+            "out_dir": out_dir.path().to_string_lossy(),
+            "frames": [1, 2, 3, 4],
+            "width": 256,
+            "height": 256,
+            "samples": 1,
+        });
+        let err = super::handle_sequence(&mut ctx, &params)
+            .expect_err("cloud-only render.sequence must fail instead of rendering locally");
+        render_plan::install(None);
+
+        assert_eq!(err.code, ErrorCode::InvalidState, "{err:?}");
+        assert_eq!(
+            err.details.as_ref().unwrap()["reason"],
+            expected_reason,
+            "{err:?}"
+        );
+        assert_eq!(
+            local_only_calls.load(Ordering::SeqCst),
+            0,
+            "cloud-only must never record a local-only fallback"
+        );
+        let written: Vec<_> = std::fs::read_dir(out_dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert!(
+            written.is_empty(),
+            "cloud-only refusal must write 0 local frames, found: {written:?}"
+        );
+        if matches!(mode, Mode::LocalNoCompat) && farm_enabled {
+            assert_eq!(run_calls.load(Ordering::SeqCst), 1);
+            assert!(
+                err.message.contains("CPU") && err.message.contains("--device GPU"),
+                "expected actionable CPU/--device GPU message, got: {}",
+                err.message
+            );
+        }
+    }
+
+    // Also verify run_frame and run_sheet refuse Outcome::Local under skip_home.
+    let (mut engine, mut state, mut config) = make_ctx(true);
+    let mut ctx = CommandContext {
+        engine: &mut engine,
+        state: &mut state,
+        config: &mut config,
+        registry: &specs,
+        registered_commands: &[],
+    };
+    let local_only_calls = Arc::new(AtomicUsize::new(0));
+    render_plan::install(Some(Box::new(CloudOnlyStub {
+        mode: Mode::LocalNoCompat,
+        local_only_calls: local_only_calls.clone(),
+        run_calls: Arc::new(AtomicUsize::new(0)),
+    })));
+    let tmp = tempfile::tempdir().unwrap();
+    let dest = tmp.path().join("still.png");
+    let mut report = Report::default();
+    let frame_err = run_frame(
+        &mut ctx,
+        1,
+        [256, 256, 100],
+        Some(1),
+        None,
+        true,
+        false,
+        Calibration::Default,
+        &[],
+        false,
+        &dest,
+        &mut report,
+    )
+    .err().expect("cloud-only run_frame must refuse local fallback");
+    assert_eq!(frame_err.code, ErrorCode::InvalidState);
+    assert!(!dest.exists(), "cloud-only run_frame must write 0 files");
+
+    let mut sheet_report = Report::default();
+    let sheet_err = run_sheet(
+        &mut ctx,
+        "scene",
+        Some("CYCLES"),
+        &[],
+        false,
+        &[1, 2],
+        (256, 256),
+        1,
+        &mut sheet_report,
+    )
+    .err().expect("cloud-only run_sheet must refuse local fallback");
+    assert_eq!(sheet_err.code, ErrorCode::InvalidState);
+    assert_eq!(local_only_calls.load(Ordering::SeqCst), 0);
+    render_plan::install(None);
 }

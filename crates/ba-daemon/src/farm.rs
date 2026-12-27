@@ -1298,6 +1298,9 @@ fn ephemeral() -> Result<()> {
                         }
                     };
                     let result = worker.serve(session).await;
+                    if let Err(ref err) = result {
+                        eprintln!("ba-daemon: cloud worker session ended: {err:#}");
+                    }
                     match worker.snapshot()["workers"][0]["reason"].as_str() {
                         Some("backend_failed") => bail!("Cycles {} GPU probe failed", device.backend()),
                         Some("no_sandbox") => bail!("contained {} reference render failed", device.backend()),

@@ -904,3 +904,245 @@ async fn cpu_only_home_admits_mixed_gpu_cloud_cohorts_and_fails_fast_on_abi_mism
     server.shutdown().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn cloud_only_refuses_incompatible_worker_with_exact_device_diagnostic() -> Result<()> {
+    const OPTIX: Cohort = Cohort {
+        abi: [1; 32],
+        profile: [9; 32],
+        device: Device::Optix,
+    };
+    const BAD_ABI_OPTIX: Cohort = Cohort {
+        abi: [42; 32],
+        profile: [9; 32],
+        device: Device::Optix,
+    };
+
+    let tmp = tempfile::tempdir()?;
+    // 1. CPU-only Home without mixed-GPU explains CPU vs OPTIX/GPU mismatch and ABI mismatch.
+    let home_strict = broker(tmp.path())?.with_document_check(|name, id| name == "film" && id == DOC);
+    let cpu_vs_gpu = home_strict.explain_cohort_mismatch(OPTIX, Device::Cpu);
+    assert_eq!(cpu_vs_gpu.reason, "no_compatible_worker");
+    assert_eq!(
+        cpu_vs_gpu.detail,
+        "no compatible cloud worker (scene requested CPU, connected cloud worker offers OPTIX/GPU — pass --device GPU)"
+    );
+    assert!(cpu_vs_gpu.hint.is_some());
+
+    let home_mixed = Home::new(
+        Trust::open(&tmp.path().join("home-mixed"), Role::Home)?,
+        tmp.path().join("runs-mixed"),
+        vec![CPU],
+    )?
+    .with_mixed_gpu_profiles(true)
+    .with_mixed_gpu_abi(Some([1; 32]))
+    .with_document_check(|name, id| name == "film" && id == DOC);
+    let abi_err = home_mixed.explain_cohort_mismatch(BAD_ABI_OPTIX, Device::Cpu);
+    assert_eq!(abi_err.reason, "abi_mismatch");
+
+    // 2. Live loopback: CPU cloud pod paired, scene requests OPTIX/GPU -> refused cleanly with
+    //    exact diagnostic and start_cloud_bytes returns Ok(None) (0 local frames).
+    let server = home_mixed.listen(NET).await?;
+    let addr = server.address()?;
+    let (id, tok) = home_mixed.invite("film", DOC, addr, 600)?;
+    let pod = Arc::new(
+        Worker::bind(
+            Trust::open(&tmp.path().join("cpu-pod"), Role::Worker)?,
+            NET,
+            tmp.path().join("cpu-pod-cas"),
+            CPU,
+            CloudGpuLane {
+                pixel_val: 77,
+                rendered: std::sync::atomic::AtomicUsize::new(0),
+            },
+        )
+        .await?,
+    );
+    let session = pod.connect(Some(&tok)).await?;
+    let peer = pod.clone();
+    let task = tokio::spawn(async move { peer.serve(session).await });
+    wait(|| home_mixed.invite_state(&id) == "idle").await?;
+
+    let permit = home_mixed.permit_with_options("film", DOC, std::slice::from_ref(&id), true)?;
+    let mut gpu_spec = spec();
+    gpu_spec.recipe.device = Device::Optix;
+    gpu_spec.frames = vec![1, 2];
+    let refusal = home_mixed
+        .explain_cloud_refusal("film", &permit, &gpu_spec)
+        .expect("OPTIX request against CPU cloud pod must be refused");
+    assert_eq!(refusal.reason, "no_compatible_worker");
+    assert_eq!(
+        refusal.detail,
+        "no compatible cloud worker (scene requested OPTIX/GPU, connected cloud worker offers CPU)"
+    );
+    assert!(!home_mixed.can_start_cloud("film", &permit, &gpu_spec));
+    assert!(
+        home_mixed
+            .start_cloud_bytes(gpu_spec, None, &permit, SCENE)?
+            .is_none()
+    );
+
+    let _ = home_mixed.revoke(&id);
+    let _ = timeout(Duration::from_secs(5), task).await;
+    pod.shutdown().await?;
+    server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn cloud_only_slow_post_staging_finalization_stays_alive_via_heartbeats() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    // Set Home's staging idle watchdog to 200 ms, while the worker's
+    // post-receive extension-install step sleeps 650 ms (> 3x idle window)
+    // and emits Message::Progress every 40 ms.
+    let home = broker(tmp.path())?
+        .with_document_check(|name, id| name == "film" && id == DOC)
+        .with_staging_idle(Duration::from_millis(200));
+    let server = home.listen(NET).await?;
+    let addr = server.address()?;
+    let (id, tok) = home.invite("film", DOC, addr, 600)?;
+    let pod = Arc::new(
+        Worker::bind(
+            Trust::open(&tmp.path().join("slow-pod"), Role::Worker)?,
+            NET,
+            tmp.path().join("slow-pod-cas"),
+            CPU,
+            CloudGpuLane {
+                pixel_val: 99,
+                rendered: std::sync::atomic::AtomicUsize::new(0),
+            },
+        )
+        .await?
+        .with_staging_test_timing(Duration::from_millis(40), Duration::from_millis(650)),
+    );
+    let session = pod.connect(Some(&tok)).await?;
+    let peer = pod.clone();
+    let task = tokio::spawn(async move { peer.serve(session).await });
+    wait(|| home.invite_state(&id) == "idle").await?;
+
+    let permit = home.permit_with_options("film", DOC, std::slice::from_ref(&id), true)?;
+    let mut run_spec = spec();
+    run_spec.frames = vec![1, 2];
+    let mut run = home
+        .start_cloud_bytes(run_spec, None, &permit, SCENE)?
+        .context("start slow-staging cloud-only run")?;
+    let mut verified = 0;
+    loop {
+        match timeout(Duration::from_secs(10), run.next()).await?? {
+            Event::Render { .. } => panic!("Home must render 0 frames in --cloud-only"),
+            Event::Verified { .. } => verified += 1,
+            Event::Complete => break,
+        }
+    }
+    assert_eq!(verified, 2);
+    drop(run);
+    let job = &home.snapshot()["jobs"][0];
+    assert_eq!(job["home_frames"], 0);
+    assert!(job["ineligibility"].is_null());
+
+    let _ = home.revoke(&id);
+    let _ = timeout(Duration::from_secs(5), task).await;
+    pod.shutdown().await?;
+    server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn cloud_only_extension_install_failure_surfaces_diagnostic_not_worker_offline() -> Result<()>
+{
+    let tmp = tempfile::tempdir()?;
+    // Build a BAEXTB01 extension directory with an unloadable shared library
+    // and no Blood source, so the worker's post-receive dlopen probe fails.
+    let ext_dir = tmp.path().join("broken-ext");
+    std::fs::create_dir_all(&ext_dir)?;
+    std::fs::write(
+        ext_dir.join("extension.toml"),
+        "[extension]\nschema = \"baku.extension/2\"\nid = \"test.broken\"\nversion = \"1.0.0\"\nname = \"Broken\"\n\n[native]\nabi_version = 2\nlibrary = \"test_broken\"\n",
+    )?;
+    let lib_name = if cfg!(target_os = "macos") {
+        "libtest_broken.dylib"
+    } else if cfg!(windows) {
+        "test_broken.dll"
+    } else {
+        "libtest_broken.so"
+    };
+    std::fs::write(ext_dir.join(lib_name), b"not a valid shared library")?;
+
+    let opts = crate::ext::ResolveOptions {
+        extra_search_dirs: Vec::new(),
+        use_default_search_dirs: false,
+        extra_sources: Vec::new(),
+        config_path: None,
+        fetch_cache: tmp.path().join("fetch-cache"),
+        allow_network: false,
+    };
+    let home = broker(tmp.path())?
+        .with_document_check(|name, id| name == "film" && id == DOC)
+        .with_ext_resolve_options(opts);
+    let server = home.listen(NET).await?;
+    let addr = server.address()?;
+    let (id, tok) = home.invite("film", DOC, addr, 600)?;
+    let pod = Arc::new(
+        Worker::bind(
+            Trust::open(&tmp.path().join("ext-pod"), Role::Worker)?,
+            NET,
+            tmp.path().join("ext-pod-cas"),
+            CPU,
+            CloudGpuLane {
+                pixel_val: 55,
+                rendered: std::sync::atomic::AtomicUsize::new(0),
+            },
+        )
+        .await?,
+    );
+    let session = pod.connect(Some(&tok)).await?;
+    let peer = pod.clone();
+    let task = tokio::spawn(async move { peer.serve(session).await });
+    wait(|| home.invite_state(&id) == "idle").await?;
+
+    let permit = home.permit_with_options("film", DOC, std::slice::from_ref(&id), true)?;
+    let mut run_spec = spec();
+    run_spec.frames = vec![1, 2];
+    run_spec.extensions = ba_protocol::farm::ext::ExtRunSpec {
+        required: vec![ba_protocol::farm::ext::ExtRequirement {
+            id: "test.broken".to_owned(),
+            eval_ids: Vec::new(),
+            provenance: None,
+        }],
+        sources: vec![ba_protocol::farm::ext::ExtSource {
+            id: "test.broken".to_owned(),
+            source: ext_dir.to_string_lossy().into_owned(),
+            target: None,
+        }],
+        bake_actors: false,
+    };
+    let mut run = home
+        .start_cloud_bytes(run_spec, None, &permit, SCENE)?
+        .context("start cloud-only run with broken extension")?;
+    let outcome = timeout(Duration::from_secs(10), run.next()).await?;
+    assert!(outcome.is_err(), "broken extension must fail the run");
+    let refusal = run
+        .refusal()
+        .expect("worker must report structured extension failure refusal");
+    assert_eq!(
+        refusal["reason"], "worker_render_failed",
+        "must not collapse extension install failure into worker_offline: {refusal}"
+    );
+    let detail = refusal["detail"].as_str().unwrap_or_default();
+    assert!(
+        detail.contains("worker failed to install offer extensions")
+            && detail.contains("test.broken"),
+        "expected unredacted extension failure detail, got: {detail}"
+    );
+    drop(run);
+
+    // Worker must stay connected and return cleanly to idle after Release.
+    wait(|| home.invite_state(&id) == "idle").await?;
+    assert!(!task.is_finished(), "worker serve loop must not have dropped");
+
+    let _ = home.revoke(&id);
+    let _ = timeout(Duration::from_secs(5), task).await;
+    pod.shutdown().await?;
+    server.shutdown().await?;
+    Ok(())
+}

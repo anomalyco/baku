@@ -143,6 +143,10 @@ pub struct Worker<R> {
     hold_input: std::sync::atomic::AtomicBool,
     #[cfg(feature = "test-hooks")]
     advertised_routes: Option<EndpointAddr>,
+    #[cfg(test)]
+    staging_beat: Option<Duration>,
+    #[cfg(test)]
+    ext_install_delay: Duration,
     hostname: String,
     ext_caps_override: Option<crate::ext::ExtCaps>,
     net: Network,
@@ -290,6 +294,10 @@ impl<R: Renderer> Worker<R> {
             hold_input: Default::default(),
             #[cfg(feature = "test-hooks")]
             advertised_routes: None,
+            #[cfg(test)]
+            staging_beat: None,
+            #[cfg(test)]
+            ext_install_delay: Duration::ZERO,
             hostname: String::new(),
             ext_caps_override: None,
             net,
@@ -417,6 +425,21 @@ impl<R: Renderer> Worker<R> {
     /// Extension cache root (`<worker_cache>/ext/<id>/<blake3>/`).
     pub fn ext_cache_root(&self) -> &std::path::Path {
         &self.spool
+    }
+
+    fn staging_heartbeat_interval(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(beat) = self.staging_beat {
+            return beat;
+        }
+        crate::link::BEAT
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_staging_test_timing(mut self, beat: Duration, install_delay: Duration) -> Self {
+        self.staging_beat = Some(beat);
+        self.ext_install_delay = install_delay;
+        self
     }
 
     pub fn with_hostname(mut self, name: String) -> Self {
@@ -1575,34 +1598,47 @@ impl<R: Renderer> Worker<R> {
         if let Some(handle) = p2p_guard.1.take() {
             let _ = handle.await;
         }
+        let staging_beat = self.staging_heartbeat_interval();
         // Single durable end-of-stage CAS sync (journal + blob DB).
-        self.cache.sync().await?;
+        await_staging_step(link, offer, 0, staging_beat, self.cache.sync()).await??;
 
         // Verify the assembled scene end-to-end (length, whole-file SHA-256,
         // and linked-scene framing magic) before advertising Prepared.
         let verify_writer = writer;
         let expected_sha256 = manifest.sha256;
-        let tail = tokio::task::spawn_blocking(
-            move || -> Result<[u8; ba_protocol::farm::linked::MAGIC.len()]> {
-                verify_writer.verify_and_tail(logical, expected_sha256)
-            },
+        let tail = await_staging_step(
+            link,
+            offer,
+            0,
+            staging_beat,
+            tokio::task::spawn_blocking(
+                move || -> Result<[u8; ba_protocol::farm::linked::MAGIC.len()]> {
+                    verify_writer.verify_and_tail(logical, expected_sha256)
+                },
+            ),
         )
-        .await??;
+        .await???;
         manifest.verify_framing(&tail)?;
         if native.is_some() {
             let staged = std::fs::File::open(&path)?;
             let leaves = manifest.chunks;
-            tokio::task::spawn_blocking(move || -> Result<()> {
-                // SAFETY: the private spool has no remaining writers after the
-                // verified stage above and stays open throughout validation.
-                let bytes = unsafe { memmap2::Mmap::map(&staged)? };
-                ensure!(
-                    crate::bsg::chunks(&bytes)? == leaves,
-                    "invalid BSG1 framing"
-                );
-                Ok(())
-            })
-            .await??;
+            await_staging_step(
+                link,
+                offer,
+                0,
+                staging_beat,
+                tokio::task::spawn_blocking(move || -> Result<()> {
+                    // SAFETY: the private spool has no remaining writers after the
+                    // verified stage above and stays open throughout validation.
+                    let bytes = unsafe { memmap2::Mmap::map(&staged)? };
+                    ensure!(
+                        crate::bsg::chunks(&bytes)? == leaves,
+                        "invalid BSG1 framing"
+                    );
+                    Ok(())
+                }),
+            )
+            .await???;
         }
         if crate::wire::metered(link.conn.alpn()) {
             let stats = self.cache.stats().await;
@@ -1623,15 +1659,40 @@ impl<R: Renderer> Worker<R> {
         let ext_dirs = if native.is_none() {
             let staged_path = path.to_path_buf();
             let cache_root = self.spool.clone();
-            match tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            let delay = self.ext_install_delay;
+            let install = tokio::task::spawn_blocking(move || {
+                #[cfg(test)]
+                if !delay.is_zero() {
+                    std::thread::sleep(delay);
+                }
                 crate::ext::strip_and_install_envelope(&staged_path, &cache_root)
-            })
-            .await?
-            {
+            });
+            match await_staging_step(link, offer, 0, staging_beat, install).await?? {
                 Ok(dirs) => dirs,
                 Err(err) => {
-                    tracing::error!("worker failed to install offer extensions: {err:#}");
-                    return Err(err);
+                    let detail = format!("worker failed to install offer extensions: {err:#}");
+                    tracing::error!("{detail}");
+                    eprintln!("[ba-worker] {detail}");
+                    let max_bytes = crate::wire::MAX_CONTROL_FRAME.saturating_sub(1024);
+                    let bounded = if detail.len() > max_bytes {
+                        let mut end = max_bytes;
+                        while end > 0 && !detail.is_char_boundary(end) {
+                            end -= 1;
+                        }
+                        &detail[..end]
+                    } else {
+                        detail.as_str()
+                    };
+                    let diagnostic =
+                        RenderChildDiagnostic::new(None, None, bounded.as_bytes());
+                    link.send(Message::FailedDiagnostic {
+                        attempt: offer,
+                        reason: Reason::Failed,
+                        diagnostic,
+                    })
+                    .await?;
+                    return Ok(None);
                 }
             }
         } else {
@@ -4273,6 +4334,40 @@ impl LeasesOutcome {
 enum MeshRenderResult {
     Rendered(Vec<u8>),
     Yielded,
+}
+
+/// Await a post-receive staging step while periodically sending
+/// `Message::Progress` so Home's `STAGING_IDLE` watchdog stays alive during
+/// large CAS syncs, whole-file SHA-256 checks, and native `BAEXTB01` unpack /
+/// `blood build` compilation (with zero arbitrary wall-clock cap).
+async fn await_staging_step<T>(
+    link: &Link,
+    offer: Id,
+    stage: u8,
+    interval: Duration,
+    work: impl Future<Output = T>,
+) -> Result<T> {
+    let started = tokio::time::Instant::now();
+    let mut beat = tokio::time::interval(interval);
+    beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    beat.tick().await;
+    tokio::pin!(work);
+    loop {
+        tokio::select! {
+            biased;
+            out = &mut work => return Ok(out),
+            _ = link.conn.closed() => bail!("home closed during staging"),
+            _ = beat.tick() => {
+                link.send(Message::Progress {
+                    attempt: offer,
+                    stage,
+                    ordinal: 0,
+                    elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                })
+                .await?;
+            }
+        }
+    }
 }
 
 fn is_revoked(conn: &Connection) -> bool {

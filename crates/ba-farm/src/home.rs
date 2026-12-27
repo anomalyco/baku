@@ -362,6 +362,9 @@ impl Home {
             reason: Reason::AbiMismatch,
         })
         .await?;
+        // Give the peer a brief window to read `AbiMismatch` and close before
+        // dropping `link` sends `CONNECTION_CLOSE` ahead of the STREAM frame.
+        let _ = timeout(Duration::from_millis(500), link.conn.closed()).await;
         bail!("abi_mismatch")
     }
 
@@ -1828,6 +1831,10 @@ impl Home {
         // staging control message (Need/Seeded/SeedFallback/Cache) resets the
         // idle window (generous enough to survive 10–30 s network hiccups).
         let progress = traffic.progress.clone();
+        #[cfg(test)]
+        let staging_idle = self.0.staging_idle.unwrap_or(STAGING_IDLE);
+        #[cfg(not(test))]
+        let staging_idle = STAGING_IDLE;
         let prepare = self.prepare(link, o, &mut traffic, swarm);
         let prepared = if let Some(lease) = &reserved {
             transfer_with_progress(
@@ -1840,11 +1847,11 @@ impl Home {
                         self.renew(o, lease.attempt)
                     }
                 },
-                STAGING_IDLE,
+                staging_idle,
             )
             .await?
         } else {
-            transfer_with_progress(prepare, &progress, |_| Ok(()), STAGING_IDLE).await?
+            transfer_with_progress(prepare, &progress, |_| Ok(()), staging_idle).await?
         };
         if !prepared {
             return Ok(());
@@ -2355,6 +2362,21 @@ impl Home {
                         r.refusal = Some(refusal);
                     }
                     self.release(o, Reason::CacheFull, None);
+                    return Ok(false);
+                }
+                // Post-receive staging heartbeat (CAS sync, whole-file SHA-256,
+                // BAEXTB01 unpack / native Blood compile). `traffic.progress`
+                // was already bumped above, resetting `STAGING_IDLE`.
+                Message::Progress { attempt, .. }
+                    if descriptor && attempt == o.scope.offer => {}
+                // Clean, unredacted staging/extension-install failure reported
+                // by the worker instead of dropping the QUIC link as offline.
+                Message::FailedDiagnostic {
+                    attempt,
+                    reason,
+                    diagnostic,
+                } if descriptor && attempt == o.scope.offer => {
+                    self.release(o, reason, Some(&diagnostic));
                     return Ok(false);
                 }
                 Message::Decline { offer, reason } if offer == o.scope.offer => {
