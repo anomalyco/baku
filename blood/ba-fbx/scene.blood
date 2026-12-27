@@ -1,0 +1,2113 @@
+/// High-level FBX scene conversion, mapping-aware layer lookup, and scene codec helpers.
+namespace ba.fbx
+
+priv struct ConnectionRecord {
+    priv kind: str
+    priv child: i64
+    priv parent: i64
+    priv property: str
+}
+
+priv struct TextureRecord {
+    priv id: i64
+    priv filename: str
+}
+
+priv struct SkinRecord {
+    priv id: i64
+    priv name: str
+}
+
+priv struct ClusterRecord {
+    priv id: i64
+    priv indexes: Vec<i32>
+    priv weights: Vec<f64>
+    priv transform: [f64; 16]
+    priv transform_link: [f64; 16]
+}
+
+priv struct NodeAttributeRecord {
+    priv id: i64
+    priv tag: str
+}
+
+priv struct AnimLayerRecord {
+    priv id: i64
+    priv name: str
+}
+
+priv struct AnimCurveNodeRecord {
+    priv id: i64
+    priv name: str
+}
+
+/// Decodes one binary or ASCII FBX 7.x document and converts it into a high-level scene.
+pub fn decode_scene(bytes: [u8], limits: Limits) -> Scene fails { Error } {
+    let doc: Document = decode(bytes, limits)?
+    Scene.from_document(doc)?
+}
+
+/// Converts `scene` to a DOM document and encodes it as binary FBX with `options`.
+pub fn encode_scene_binary(scene: Scene, options: Options) -> Vec<u8> fails { Error } {
+    let doc: Document = Scene.to_document(scene)
+    doc.version = options.version
+    encode_binary(doc, options)?
+}
+
+/// Converts `scene` to a DOM document and formats it as FBX 7.x ASCII text.
+pub fn format_scene_ascii(scene: Scene) -> str {
+    let doc: Document = Scene.to_document(scene)
+    format_ascii(doc)
+}
+
+/// Converts a DOM document into a high-level scene, validating connections, indices, and animation data.
+pub fn Scene.from_document(doc: Document) -> Scene fails { Error } {
+    let connections: Vec<ConnectionRecord> = parse_connections(doc)?
+    let objects_opt: Option<Node> = doc.find_node("Objects")
+    let scene: Scene = Scene.new()
+    let all_ids: Vec<i64> = []
+    let texture_records: Vec<TextureRecord> = []
+    let skin_records: Vec<SkinRecord> = []
+    let cluster_records: Vec<ClusterRecord> = []
+    let node_attributes: Vec<NodeAttributeRecord> = []
+    let anim_layer_records: Vec<AnimLayerRecord> = []
+    let anim_node_records: Vec<AnimCurveNodeRecord> = []
+    let curve_defs: Vec<AnimationCurve> = []
+    let animations: Vec<Animation> = []
+
+    if objects_opt is .Some(objects) {
+        for child in objects.children {
+            if child.properties.len() > 0 {
+                if Property.as_i64(child.properties[0]) is .Some(id) {
+                    all_ids.push(id)
+                }
+            }
+            if child.name == "Model" {
+                scene.models.push(parse_model(child)?)
+            } else if child.name == "Geometry" {
+                scene.meshes.push(parse_geometry(child)?)
+            } else if child.name == "Material" {
+                scene.materials.push(parse_material(child)?)
+            } else if child.name == "Texture" {
+                texture_records.push(parse_texture_record(child)?)
+            } else if child.name == "Deformer" {
+                let tag: str = object_type_tag(child)
+                if tag == "Skin" {
+                    skin_records.push(parse_skin_record(child)?)
+                } else if tag == "Cluster" {
+                    cluster_records.push(parse_cluster_record(child)?)
+                }
+            } else if child.name == "NodeAttribute" {
+                node_attributes.push(parse_node_attribute_record(child)?)
+            } else if child.name == "AnimationStack" {
+                animations.push(parse_animation_stack(child)?)
+            } else if child.name == "AnimationLayer" {
+                anim_layer_records.push(parse_animation_layer(child)?)
+            } else if child.name == "AnimationCurveNode" {
+                anim_node_records.push(parse_animation_curve_node_record(child)?)
+            } else if child.name == "AnimationCurve" {
+                curve_defs.push(parse_animation_curve(child)?)
+            }
+        }
+    }
+
+    for conn in connections {
+        if conn.child != 0 && !contains_id(all_ids, conn.child) {
+            fail Error { kind: .InvalidConnection }
+        }
+        if conn.parent != 0 && !contains_id(all_ids, conn.parent) {
+            fail Error { kind: .InvalidConnection }
+        }
+    }
+
+    for attr in node_attributes {
+        if attr.tag == "LimbNode" || attr.tag == "Root" {
+            for i in 0..scene.models.len() {
+                if scene.models[i].kind is .Null && connection_links(connections, attr.id, scene.models[i].id) {
+                    scene.models[i].kind = if attr.tag == "Root" { .Root } else { .LimbNode }
+                }
+            }
+        }
+    }
+
+    resolve_model_links(mut scene, connections)?
+    resolve_material_textures(mut scene, texture_records, connections)
+    resolve_mesh_materials(mut scene, connections)?
+    resolve_skins(mut scene, move skin_records, move cluster_records, connections)?
+    scene.skeletons = build_skeletons(scene.models)
+    resolve_animations(scene, mut animations, move anim_layer_records, move anim_node_records, curve_defs, connections)?
+    scene.animations = animations
+    scene
+}
+
+/// Converts a high-level scene into a canonical FBX 7.4 DOM document.
+pub fn Scene.to_document(scene: Scene) -> Document {
+    let doc: Document = Document.new(VERSION_7_4)
+
+    let header: Node = Node.new("FBXHeaderExtension")
+    header.push_child(move value_node("FBXHeaderVersion", .I32(1003)))
+    header.push_child(move value_node("FBXVersion", .I32(doc.version.to_i32())))
+    header.push_child(move value_node("Creator", .String("Blood fbx")))
+    Document.push_node(mut doc, move header)
+
+    let global: Node = Node.new("GlobalSettings")
+    global.push_child(move value_node("Version", .I32(1000)))
+    let global_props: Vec<Node> = []
+    global_props.push(property_i32_node("UpAxis", "int", 1))
+    global_props.push(property_i32_node("UpAxisSign", "int", 1))
+    global_props.push(property_i32_node("FrontAxis", "int", 2))
+    global_props.push(property_i32_node("FrontAxisSign", "int", 1))
+    global_props.push(property_i32_node("CoordAxis", "int", 0))
+    global_props.push(property_i32_node("CoordAxisSign", "int", 1))
+    global_props.push(property_scalar_node("UnitScaleFactor", "double", 1.0))
+    global_props.push(property_scalar_node("OriginalUnitScaleFactor", "double", 1.0))
+    global.push_child(move properties70(move global_props))
+    Document.push_node(mut doc, move global)
+
+    let objects: Node = Node.new("Objects")
+    let connections: Node = Node.new("Connections")
+    let next_id: i64 = max_scene_id(scene) + 1
+
+    for model in scene.models {
+        objects.push_child(move build_model_node(model))
+        if model.parent is .Some(parent_id) {
+            if parent_id != 0 {
+                connections.push_connection("OO", model.id, parent_id, "")
+            }
+        }
+        if model.mesh_id is .Some(mesh_id) {
+            connections.push_connection("OO", mesh_id, model.id, "")
+        }
+    }
+
+    for mesh in scene.meshes {
+        objects.push_child(move build_geometry_node(mesh))
+    }
+
+    for model in scene.models {
+        if model.mesh_id is .Some(mesh_id) {
+            for mesh in scene.meshes {
+                if mesh.id == mesh_id {
+                    for material_id in mesh.materials_for_connection() {
+                        connections.push_connection("OO", material_id, model.id, "")
+                    }
+                }
+            }
+        }
+    }
+
+    for mesh in scene.meshes {
+        if !model_references_mesh(scene.models, mesh.id) {
+            for material_id in mesh.materials_for_connection() {
+                connections.push_connection("OO", material_id, mesh.id, "")
+            }
+        }
+    }
+
+    let next_texture_id: i64 = next_id
+    for material in scene.materials {
+        objects.push_child(move build_material_node(material))
+        if material.texture is .Some(filename) {
+            let tex_id: i64 = next_texture_id
+            next_texture_id += 1
+            objects.push_child(move build_texture_node(tex_id, filename))
+            connections.push_connection("OP", tex_id, material.id, "DiffuseColor")
+        }
+    }
+
+    let next_cluster_id: i64 = next_texture_id
+    for skin in scene.skins {
+        objects.push_child(move build_skin_node(skin))
+        connections.push_connection("OO", skin.id, skin.mesh_id, "")
+        for cluster in skin.clusters {
+            let cluster_id: i64 = next_cluster_id
+            next_cluster_id += 1
+            objects.push_child(move build_cluster_node(cluster_id, cluster))
+            connections.push_connection("OO", cluster_id, skin.id, "")
+            connections.push_connection("OO", cluster_id, cluster.bone_id, "")
+        }
+    }
+
+    for anim in scene.animations {
+        objects.push_child(move build_animation_stack_node(anim))
+    }
+
+    for anim in scene.animations {
+        for layer in anim.layers {
+            objects.push_child(move build_animation_layer_node(layer))
+            connections.push_connection("OO", layer.id, anim.id, "")
+            for node_id in layer.curve_node_ids {
+                connections.push_connection("OO", node_id, layer.id, "")
+            }
+        }
+    }
+
+    for anim in scene.animations {
+        for node in anim.curve_nodes {
+            objects.push_child(move build_animation_curve_node(node))
+            if node.target_id != 0 {
+                connections.push_connection("OP", node.id, node.target_id, channel_property(node.channel))
+            }
+        }
+    }
+
+    for anim in scene.animations {
+        for curve in anim.curves {
+            objects.push_child(move build_animation_curve_node_value(curve))
+        }
+    }
+
+    for anim in scene.animations {
+        for node in anim.curve_nodes {
+            let axis: u64 = 0
+            while axis < 3u64 {
+                if node.curves[axis] is .Some(curve_id) {
+                    connections.push_connection("OP", curve_id, node.id, axis_property(axis))
+                }
+                axis += 1u64
+            }
+        }
+    }
+
+    Document.push_node(mut doc, move objects)
+    Document.push_node(mut doc, move connections)
+    doc
+}
+
+/// Resolves the corner normal from the mesh normal layer across every mapping and reference mode.
+pub fn Mesh.normal_at(mesh: Mesh, polygon: u64, corner: u64) -> Option<[f64; 3]> {
+    if polygon >= mesh.polygons.len() {
+        return .None
+    }
+    if corner >= mesh.polygons[polygon].len() {
+        return .None
+    }
+    if mesh.normals is .Some(layer) {
+        let slot_opt: Option<u64> = layer_slot(mesh, layer.mapping, polygon, corner)
+        let .Some(slot) = slot_opt else { return .None }
+        let index_opt: Option<u64> = resolve_layer_index(layer.values.len(), layer.indices, layer.reference, slot)
+        let .Some(index) = index_opt else { return .None }
+        return .Some(layer.values[index])
+    }
+    .None
+}
+
+/// Resolves the corner UV from the mesh UV layer across every mapping and reference mode.
+pub fn Mesh.uv_at(mesh: Mesh, polygon: u64, corner: u64) -> Option<[f64; 2]> {
+    if polygon >= mesh.polygons.len() {
+        return .None
+    }
+    if corner >= mesh.polygons[polygon].len() {
+        return .None
+    }
+    if mesh.uvs is .Some(layer) {
+        let slot_opt: Option<u64> = layer_slot(mesh, layer.mapping, polygon, corner)
+        let .Some(slot) = slot_opt else { return .None }
+        let index_opt: Option<u64> = resolve_layer_index(layer.values.len(), layer.indices, layer.reference, slot)
+        let .Some(index) = index_opt else { return .None }
+        return .Some(layer.values[index])
+    }
+    .None
+}
+
+priv fn layer_slot(mesh: Mesh, mapping: MappingMode, polygon: u64, corner: u64) -> Option<u64> {
+    match mapping {
+        .ByPolygonVertex => {
+            let offset: u64 = 0
+            for i in 0..polygon {
+                offset += mesh.polygons[i].len()
+            }
+            .Some(offset + corner)
+        },
+        .ByVertice => .Some(mesh.polygons[polygon][corner].to_u64()),
+        .ByPolygon => .Some(polygon),
+        .AllSame => .Some(0),
+    }
+}
+
+priv fn resolve_layer_index(values_len: u64, indices: [i32], reference: ReferenceMode, slot: u64) -> Option<u64> {
+    match reference {
+        .Direct => if slot < values_len { .Some(slot) } else { .None },
+        .IndexToDirect => {
+            if slot >= indices.len() {
+                return .None
+            }
+            let raw: i64 = indices[slot].to_i64()
+            if raw < 0 || raw.to_u64() >= values_len {
+                return .None
+            }
+            .Some(raw.to_u64())
+        },
+    }
+}
+
+priv fn parse_connections(doc: Document) -> Vec<ConnectionRecord> fails { Error } {
+    let out: Vec<ConnectionRecord> = []
+    let connections_opt: Option<Node> = doc.find_node("Connections")
+    let .Some(connections) = connections_opt else { return out }
+    for child in connections.children {
+        if child.name != "C" {
+            continue
+        }
+        if child.properties.len() < 3 {
+            fail Error { kind: .InvalidConnection }
+        }
+        let kind_opt: Option<str> = prop_string(child.properties[0])
+        let child_opt: Option<i64> = Property.as_i64(child.properties[1])
+        let parent_opt: Option<i64> = Property.as_i64(child.properties[2])
+        let .Some(kind) = kind_opt else { fail Error { kind: .InvalidConnection } }
+        let .Some(child_id) = child_opt else { fail Error { kind: .InvalidConnection } }
+        let .Some(parent_id) = parent_opt else { fail Error { kind: .InvalidConnection } }
+        if !(kind == "OO" || kind == "OP" || kind == "PP") {
+            fail Error { kind: .InvalidConnection }
+        }
+        let property: str = ""
+        if child.properties.len() >= 4 {
+            if prop_string(child.properties[3]) is .Some(text) {
+                property = text
+            }
+        }
+        if kind == "OP" && property.is_empty() {
+            fail Error { kind: .InvalidConnection }
+        }
+        out.push(ConnectionRecord { kind, child: child_id, parent: parent_id, property })
+    }
+    out
+}
+
+priv fn prop_string(p: Property) -> Option<str> {
+    match Property.as_str_view(p) {
+        .Some(v) => .Some(v.to_owned()),
+        .None => .None,
+    }
+}
+
+priv fn numeric_f64(p: Property) -> Option<f64> {
+    if Property.as_f64(p) is .Some(v) {
+        return .Some(v)
+    }
+    if Property.as_i64(p) is .Some(v) {
+        return .Some(v.to_f64())
+    }
+    .None
+}
+
+priv fn property_f64_values(p: Property) -> Option<Vec<f64>> {
+    let out: Vec<f64> = []
+    if Property.as_f64_array(p) is .Some(values) {
+        for value in values {
+            out.push(value)
+        }
+        return .Some(out)
+    }
+    if Property.as_f32_array(p) is .Some(values) {
+        for value in values {
+            out.push(value.to_f64())
+        }
+        return .Some(out)
+    }
+    if Property.as_i32_array(p) is .Some(values) {
+        for value in values {
+            out.push(value.to_f64())
+        }
+        return .Some(out)
+    }
+    if Property.as_i64_array(p) is .Some(values) {
+        for value in values {
+            out.push(value.to_f64())
+        }
+        return .Some(out)
+    }
+    .None
+}
+
+priv fn property_i32_values(p: Property) -> Option<Vec<i32>> {
+    let out: Vec<i32> = []
+    if Property.as_i32_array(p) is .Some(values) {
+        for value in values {
+            out.push(value)
+        }
+        return .Some(out)
+    }
+    if Property.as_i64_array(p) is .Some(values) {
+        for value in values {
+            if value < std.i32.MIN.to_i64() || value > std.i32.MAX.to_i64() {
+                return .None
+            }
+            out.push(value.to_i32())
+        }
+        return .Some(out)
+    }
+    .None
+}
+
+priv fn property_i64_values(p: Property) -> Option<Vec<i64>> {
+    let out: Vec<i64> = []
+    if Property.as_i64_array(p) is .Some(values) {
+        for value in values {
+            out.push(value)
+        }
+        return .Some(out)
+    }
+    if Property.as_i32_array(p) is .Some(values) {
+        for value in values {
+            out.push(value.to_i64())
+        }
+        return .Some(out)
+    }
+    .None
+}
+
+priv fn child_first_property(n: Node, name: str) -> Option<Property> {
+    let child_opt: Option<Node> = n.find_child(name)
+    let .Some(child) = child_opt else { return .None }
+    if child.properties.len() == 0 {
+        return .None
+    }
+    .Some(child.properties[0].clone())
+}
+
+priv fn child_string(n: Node, name: str) -> Option<str> {
+    let prop_opt: Option<Property> = child_first_property(n, name)
+    let .Some(prop) = prop_opt else { return .None }
+    prop_string(prop)
+}
+
+priv fn child_f64_vec(n: Node, name: str) -> Option<Vec<f64>> {
+    let prop_opt: Option<Property> = child_first_property(n, name)
+    let .Some(prop) = prop_opt else { return .None }
+    property_f64_values(prop)
+}
+
+priv fn child_i32_vec(n: Node, name: str) -> Option<Vec<i32>> {
+    let prop_opt: Option<Property> = child_first_property(n, name)
+    let .Some(prop) = prop_opt else { return .None }
+    property_i32_values(prop)
+}
+
+priv fn child_i64_vec(n: Node, name: str) -> Option<Vec<i64>> {
+    let prop_opt: Option<Property> = child_first_property(n, name)
+    let .Some(prop) = prop_opt else { return .None }
+    property_i64_values(prop)
+}
+
+priv fn node_id(n: Node) -> Option<i64> {
+    if n.properties.len() == 0 {
+        return .None
+    }
+    Property.as_i64(n.properties[0])
+}
+
+priv fn object_type_tag(n: Node) -> str {
+    if n.properties.len() > 2 {
+        if Property.as_str_view(n.properties[2]) is .Some(tag) {
+            return tag.to_owned()
+        }
+    }
+    ""
+}
+
+priv fn is_known_object_class(text: view str) -> bool {
+    text == "Model" || text == "Geometry" || text == "Material" || text == "Texture"
+        || text == "Deformer" || text == "SubDeformer" || text == "NodeAttribute"
+        || text == "AnimationStack" || text == "AnimStack" || text == "AnimationLayer"
+        || text == "AnimLayer" || text == "AnimationCurveNode" || text == "AnimCurveNode"
+        || text == "AnimationCurve" || text == "AnimCurve" || text == "Video" || text == "Pose"
+}
+
+priv fn object_display_name(raw: str, node_name: str) -> str {
+    let at: u64 = 0
+    let sep: Option<u64> = {
+        let found: Option<u64> = .None
+        while at + 1u64 < raw.len() {
+            let first: u8 = raw.byte(at)
+            let second: u8 = raw.byte(at + 1u64)
+            if (first == ':' && second == ':') || (first == 0u8 && second == 1u8) {
+                found = .Some(at)
+                break
+            }
+            at += 1u64
+        }
+        found
+    }
+    let .Some(pos) = sep else { return raw.clone() }
+    let before: view str = raw[0..pos]
+    let after: view str = raw[pos + 2u64..raw.len()]
+    let selected: view str = if before == node_name || is_known_object_class(before) {
+        after
+    } else if after == node_name || is_known_object_class(after) {
+        before
+    } else {
+        after
+    }
+    object_name_to_ascii(selected.to_owned())
+}
+
+priv fn make_object_name(class_name: str, display_name: str) -> str {
+    object_name_to_binary("${class_name}::${display_name}")
+}
+
+priv fn contains_id(ids: Vec<i64>, id: i64) -> bool {
+    for item in ids {
+        if item == id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn connection_links(connections: Vec<ConnectionRecord>, a: i64, b: i64) -> bool {
+    for conn in connections {
+        if (conn.child == a && conn.parent == b) || (conn.child == b && conn.parent == a) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_model_id(models: Vec<Model>, id: i64) -> bool {
+    for model in models {
+        if model.id == id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_mesh_id(meshes: Vec<Mesh>, id: i64) -> bool {
+    for mesh in meshes {
+        if mesh.id == id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_material_id(materials: Vec<Material>, id: i64) -> bool {
+    for material in materials {
+        if material.id == id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_texture_id(textures: Vec<TextureRecord>, id: i64) -> bool {
+    for texture in textures {
+        if texture.id == id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_skin_id(skins: Vec<Skin>, id: i64) -> bool {
+    for skin in skins {
+        if skin.id == id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_curve_id(curves: Vec<AnimationCurve>, id: i64) -> bool {
+    for curve in curves {
+        if curve.id == id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn find_mesh_index(meshes: Vec<Mesh>, id: i64) -> Option<u64> {
+    for i in 0..meshes.len() {
+        if meshes[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_skin_index(skins: Vec<Skin>, id: i64) -> Option<u64> {
+    for i in 0..skins.len() {
+        if skins[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_animation_index(animations: Vec<Animation>, id: i64) -> Option<u64> {
+    for i in 0..animations.len() {
+        if animations[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn locate_layer(animations: Vec<Animation>, id: i64) -> Option<(u64, u64)> {
+    for ai in 0..animations.len() {
+        for li in 0..animations[ai].layers.len() {
+            if animations[ai].layers[li].id == id {
+                return .Some((ai, li))
+            }
+        }
+    }
+    .None
+}
+
+priv fn find_curve(curves: Vec<AnimationCurve>, id: i64) -> Option<AnimationCurve> {
+    for curve in curves {
+        if curve.id == id {
+            return .Some(curve.clone())
+        }
+    }
+    .None
+}
+
+priv fn parse_mapping_mode(text: str) -> Option<MappingMode> {
+    match text {
+        "ByPolygonVertex" => .Some(.ByPolygonVertex),
+        "ByVertice" | "ByVertex" | "ByControlPoint" => .Some(.ByVertice),
+        "ByPolygon" => .Some(.ByPolygon),
+        "AllSame" => .Some(.AllSame),
+        _ => .None,
+    }
+}
+
+priv fn parse_reference_mode(text: str) -> Option<ReferenceMode> {
+    match text {
+        "Direct" => .Some(.Direct),
+        "IndexToDirect" => .Some(.IndexToDirect),
+        _ => .None,
+    }
+}
+
+priv fn mapping_slots(mapping: MappingMode, positions_len: u64, polygon_count: u64, corner_count: u64) -> u64 {
+    match mapping {
+        .ByPolygonVertex => corner_count,
+        .ByVertice => positions_len,
+        .ByPolygon => polygon_count,
+        .AllSame => 1,
+    }
+}
+
+priv fn parse_model(n: Node) -> Model fails { Error } {
+    let id_opt: Option<i64> = node_id(n)
+    let .Some(id) = id_opt else { fail Error { kind: .InvalidScene } }
+    let name: str = object_display_name_from_node(n)
+    let kind: NodeKind = model_kind_from_node(n)
+    let model: Model = Model { id, name, kind }
+    let props_opt: Option<Node> = n.find_child("Properties70")
+    let seen_translation: bool = false
+    let seen_rotation: bool = false
+    let seen_scaling: bool = false
+    if props_opt is .Some(props) {
+        for p in props.children {
+            if p.name != "P" || p.properties.len() < 7 {
+                continue
+            }
+            if property_vec3_matches(p, "Lcl Translation") is .Some(value) {
+                model.translation = value
+                seen_translation = true
+            } else if property_vec3_matches(p, "Lcl Rotation") is .Some(value) {
+                model.rotation = value
+                seen_rotation = true
+            } else if property_vec3_matches(p, "Lcl Scaling") is .Some(value) {
+                model.scaling = value
+                seen_scaling = true
+            }
+        }
+    }
+    if !seen_translation {
+        if direct_vec3_child(n, "Lcl Translation") is .Some(value) { model.translation = value }
+    }
+    if !seen_rotation {
+        if direct_vec3_child(n, "Lcl Rotation") is .Some(value) { model.rotation = value }
+    }
+    if !seen_scaling {
+        if direct_vec3_child(n, "Lcl Scaling") is .Some(value) { model.scaling = value }
+    }
+    model
+}
+
+priv fn object_display_name_from_node(n: Node) -> str {
+    if n.properties.len() < 2 {
+        return ""
+    }
+    if Property.as_str_view(n.properties[1]) is .Some(raw) {
+        let owned: str = raw.to_owned()
+        return object_display_name(owned, n.name)
+    }
+    ""
+}
+
+priv fn model_kind_from_node(n: Node) -> NodeKind {
+    if n.properties.len() > 2 {
+        if Property.as_str_view(n.properties[2]) is .Some(tag) {
+            if tag == "Mesh" { return .Mesh }
+            if tag == "LimbNode" { return .LimbNode }
+            if tag == "Root" { return .Root }
+            if tag == "Null" { return .Null }
+        }
+    }
+    .Null
+}
+
+priv fn property_vec3_matches(p: Node, wanted: str) -> Option<[f64; 3]> {
+    if p.properties.len() < 7 {
+        return .None
+    }
+    if Property.as_str_view(p.properties[0]) is .Some(name) {
+        if name != wanted {
+            return .None
+        }
+    } else {
+        return .None
+    }
+    let x_opt: Option<f64> = numeric_f64(p.properties[4])
+    let y_opt: Option<f64> = numeric_f64(p.properties[5])
+    let z_opt: Option<f64> = numeric_f64(p.properties[6])
+    let .Some(x) = x_opt else { return .None }
+    let .Some(y) = y_opt else { return .None }
+    let .Some(z) = z_opt else { return .None }
+    .Some([x, y, z])
+}
+
+priv fn direct_vec3_child(n: Node, name: str) -> Option<[f64; 3]> {
+    let child_opt: Option<Node> = n.find_child(name)
+    let .Some(child) = child_opt else { return .None }
+    if child.properties.len() < 3 {
+        return .None
+    }
+    let x_opt: Option<f64> = numeric_f64(child.properties[0])
+    let y_opt: Option<f64> = numeric_f64(child.properties[1])
+    let z_opt: Option<f64> = numeric_f64(child.properties[2])
+    let .Some(x) = x_opt else { return .None }
+    let .Some(y) = y_opt else { return .None }
+    let .Some(z) = z_opt else { return .None }
+    .Some([x, y, z])
+}
+
+priv fn parse_geometry(n: Node) -> Mesh fails { Error } {
+    let id_opt: Option<i64> = node_id(n)
+    let .Some(id) = id_opt else { fail Error { kind: .InvalidScene } }
+    let name: str = object_display_name_from_node(n)
+    let verts_prop_opt: Option<Property> = child_first_property(n, "Vertices")
+    let .Some(verts_prop) = verts_prop_opt else { fail Error { kind: .InvalidGeometry } }
+    let verts_opt: Option<Vec<f64>> = property_f64_values(verts_prop)
+    let .Some(vertices) = verts_opt else { fail Error { kind: .InvalidGeometry } }
+    if vertices.len() % 3 != 0 {
+        fail Error { kind: .InvalidGeometry }
+    }
+    let positions: Vec<[f64; 3]> = []
+    let at: u64 = 0
+    while at < vertices.len() {
+        let point: [f64; 3] = [vertices[at], vertices[at + 1u64], vertices[at + 2u64]]
+        positions.push(point)
+        at += 3u64
+    }
+
+    let pvi_prop_opt: Option<Property> = child_first_property(n, "PolygonVertexIndex")
+    let .Some(pvi_prop) = pvi_prop_opt else { fail Error { kind: .InvalidGeometry } }
+    let pvi_opt: Option<Vec<i32>> = property_i32_values(pvi_prop)
+    let .Some(raw_indices) = pvi_opt else { fail Error { kind: .InvalidGeometry } }
+
+    let polygons: Vec<Vec<u32>> = []
+    let current: Vec<u32> = []
+    let corner_count: u64 = 0
+    for raw in move raw_indices {
+        let signed: i64 = raw.to_i64()
+        if signed < 0 {
+            if current.len() == 0 {
+                fail Error { kind: .InvalidGeometry }
+            }
+            let vertex: i64 = -signed - 1
+            if vertex < 0 || vertex.to_u64() >= positions.len() {
+                fail Error { kind: .InvalidGeometry }
+            }
+            current.push(vertex.to_u32())
+            if current.len() < 3 {
+                fail Error { kind: .InvalidGeometry }
+            }
+            let corners: u64 = current.len()
+            corner_count += corners
+            polygons.push(move current)
+            current = []
+        } else {
+            if signed.to_u64() >= positions.len() {
+                fail Error { kind: .InvalidGeometry }
+            }
+            current.push(signed.to_u32())
+        }
+    }
+    if current.len() != 0 {
+        fail Error { kind: .InvalidGeometry }
+    }
+
+    let normals: Option<NormalLayer> = if n.find_child("LayerElementNormal") is .Some(layer_node) {
+        .Some(parse_normal_layer(layer_node, positions.len(), polygons.len(), corner_count)?)
+    } else {
+        .None
+    }
+    let uvs: Option<UvLayer> = if n.find_child("LayerElementUV") is .Some(layer_node) {
+        .Some(parse_uv_layer(layer_node, positions.len(), polygons.len(), corner_count)?)
+    } else {
+        .None
+    }
+    let material_indices: Vec<i32> = if n.find_child("LayerElementMaterial") is .Some(layer_node) {
+        parse_material_layer(layer_node, positions.len(), polygons, corner_count)?
+    } else {
+        []
+    }
+    Mesh { id, name, positions, polygons, normals, uvs, material_indices, material_ids: [] }
+}
+
+priv fn parse_normal_layer(n: Node, positions_len: u64, polygon_count: u64, corner_count: u64) -> NormalLayer fails { Error } {
+    let mapping_text_opt: Option<str> = child_string(n, "MappingInformationType")
+    let .Some(mapping_text) = mapping_text_opt else { fail Error { kind: .InvalidGeometry } }
+    let mapping_opt: Option<MappingMode> = parse_mapping_mode(mapping_text)
+    let .Some(mapping) = mapping_opt else { fail Error { kind: .InvalidGeometry } }
+    let ref_text_opt: Option<str> = child_string(n, "ReferenceInformationType")
+    let .Some(ref_text) = ref_text_opt else { fail Error { kind: .InvalidGeometry } }
+    let reference_opt: Option<ReferenceMode> = parse_reference_mode(ref_text)
+    let .Some(reference) = reference_opt else { fail Error { kind: .InvalidGeometry } }
+    let values_flat_opt: Option<Vec<f64>> = child_f64_vec(n, "Normals")
+    let .Some(values_flat) = values_flat_opt else { fail Error { kind: .InvalidGeometry } }
+    if values_flat.len() % 3 != 0 {
+        fail Error { kind: .InvalidGeometry }
+    }
+    let values: Vec<[f64; 3]> = []
+    let at: u64 = 0
+    while at < values_flat.len() {
+        let v: [f64; 3] = [values_flat[at], values_flat[at + 1u64], values_flat[at + 2u64]]
+        values.push(v)
+        at += 3u64
+    }
+    let expected: u64 = mapping_slots(mapping, positions_len, polygon_count, corner_count)
+    let indices: Vec<i32> = match reference {
+        .Direct => {
+            if values.len() != expected {
+                fail Error { kind: .InvalidGeometry }
+            }
+            []
+        },
+        .IndexToDirect => {
+            let idx_opt: Option<Vec<i32>> = child_i32_vec(n, "NormalsIndex")
+            let .Some(index_values) = idx_opt else { fail Error { kind: .InvalidGeometry } }
+            if index_values.len() != expected {
+                fail Error { kind: .InvalidGeometry }
+            }
+            for raw in index_values {
+                if raw < 0 || raw.to_u64() >= values.len() {
+                    fail Error { kind: .InvalidGeometry }
+                }
+            }
+            index_values
+        },
+    }
+    NormalLayer { mapping, reference, values, indices }
+}
+
+priv fn parse_uv_layer(n: Node, positions_len: u64, polygon_count: u64, corner_count: u64) -> UvLayer fails { Error } {
+    let mapping_text_opt: Option<str> = child_string(n, "MappingInformationType")
+    let .Some(mapping_text) = mapping_text_opt else { fail Error { kind: .InvalidGeometry } }
+    let mapping_opt: Option<MappingMode> = parse_mapping_mode(mapping_text)
+    let .Some(mapping) = mapping_opt else { fail Error { kind: .InvalidGeometry } }
+    let ref_text_opt: Option<str> = child_string(n, "ReferenceInformationType")
+    let .Some(ref_text) = ref_text_opt else { fail Error { kind: .InvalidGeometry } }
+    let reference_opt: Option<ReferenceMode> = parse_reference_mode(ref_text)
+    let .Some(reference) = reference_opt else { fail Error { kind: .InvalidGeometry } }
+    let values_flat_opt: Option<Vec<f64>> = child_f64_vec(n, "UV")
+    let .Some(values_flat) = values_flat_opt else { fail Error { kind: .InvalidGeometry } }
+    if values_flat.len() % 2 != 0 {
+        fail Error { kind: .InvalidGeometry }
+    }
+    let values: Vec<[f64; 2]> = []
+    let at: u64 = 0
+    while at < values_flat.len() {
+        let v: [f64; 2] = [values_flat[at], values_flat[at + 1u64]]
+        values.push(v)
+        at += 2u64
+    }
+    let expected: u64 = mapping_slots(mapping, positions_len, polygon_count, corner_count)
+    let indices: Vec<i32> = match reference {
+        .Direct => {
+            if values.len() != expected {
+                fail Error { kind: .InvalidGeometry }
+            }
+            []
+        },
+        .IndexToDirect => {
+            let idx_opt: Option<Vec<i32>> = child_i32_vec(n, "UVIndex")
+            let .Some(index_values) = idx_opt else { fail Error { kind: .InvalidGeometry } }
+            if index_values.len() != expected {
+                fail Error { kind: .InvalidGeometry }
+            }
+            for raw in index_values {
+                if raw < 0 || raw.to_u64() >= values.len() {
+                    fail Error { kind: .InvalidGeometry }
+                }
+            }
+            index_values
+        },
+    }
+    UvLayer { mapping, reference, values, indices }
+}
+
+priv fn parse_material_layer(n: Node, positions_len: u64, polygons: Vec<Vec<u32>>, corner_count: u64) -> Vec<i32> fails { Error } {
+    let mapping_text_opt: Option<str> = child_string(n, "MappingInformationType")
+    let .Some(mapping_text) = mapping_text_opt else { fail Error { kind: .InvalidGeometry } }
+    let mapping_opt: Option<MappingMode> = parse_mapping_mode(mapping_text)
+    let .Some(mapping) = mapping_opt else { fail Error { kind: .InvalidGeometry } }
+    let ref_text_opt: Option<str> = child_string(n, "ReferenceInformationType")
+    let .Some(ref_text) = ref_text_opt else { fail Error { kind: .InvalidGeometry } }
+    if parse_reference_mode(ref_text) is .None {
+        fail Error { kind: .InvalidGeometry }
+    }
+    let materials_prop_opt: Option<Property> = child_first_property(n, "Materials")
+    let .Some(materials_prop) = materials_prop_opt else { fail Error { kind: .InvalidGeometry } }
+    let values_opt: Option<Vec<i32>> = property_i32_values(materials_prop)
+    let .Some(values) = values_opt else { fail Error { kind: .InvalidGeometry } }
+    for slot in values {
+        if slot < 0 {
+            fail Error { kind: .InvalidGeometry }
+        }
+    }
+    match mapping {
+        .ByPolygon => {
+            if values.len() != polygons.len() {
+                fail Error { kind: .InvalidGeometry }
+            }
+            values
+        },
+        .ByPolygonVertex => {
+            if values.len() != corner_count {
+                fail Error { kind: .InvalidGeometry }
+            }
+            let out: Vec<i32> = []
+            let offset: u64 = 0
+            for poly in polygons {
+                let corners: u64 = poly.len()
+                if corners > 0 {
+                    out.push(values[offset])
+                }
+                offset += corners
+            }
+            out
+        },
+        .AllSame => {
+            if polygons.len() == 0 {
+                []
+            } else {
+                if values.len() != 1 {
+                    fail Error { kind: .InvalidGeometry }
+                }
+                let slot: i32 = values[0]
+                let out: Vec<i32> = []
+                for _i in 0..polygons.len() {
+                    out.push(slot)
+                }
+                out
+            }
+        },
+        .ByVertice => {
+            if values.len() != positions_len {
+                fail Error { kind: .InvalidGeometry }
+            }
+            let out: Vec<i32> = []
+            for poly in polygons {
+                let vertex: u64 = poly[0].to_u64()
+                if vertex >= values.len() {
+                    fail Error { kind: .InvalidGeometry }
+                }
+                out.push(values[vertex])
+            }
+            out
+        },
+    }
+}
+
+priv fn parse_material(n: Node) -> Material fails { Error } {
+    let id_opt: Option<i64> = node_id(n)
+    let .Some(id) = id_opt else { fail Error { kind: .InvalidScene } }
+    let name: str = object_display_name_from_node(n)
+    let material: Material = Material { id, name }
+    let has_opacity: bool = false
+    let opacity_factor: Option<f64> = .None
+    if n.find_child("Properties70") is .Some(props) {
+        for p in props.children {
+            if p.name != "P" || p.properties.len() < 5 {
+                continue
+            }
+            if Property.as_str_view(p.properties[0]) is .Some(field) {
+                if field == "ShadingModel" {
+                    if prop_string(p.properties[4]) is .Some(text) {
+                        if text == "Lambert" || text == "lambert" {
+                            material.shading = .Lambert
+                        } else {
+                            material.shading = .Phong
+                        }
+                    }
+                } else if field == "DiffuseColor" || field == "Diffuse" {
+                    if property_vec3_tail(p) is .Some(value) { material.diffuse = value }
+                } else if field == "SpecularColor" || field == "Specular" {
+                    if property_vec3_tail(p) is .Some(value) { material.specular = value }
+                } else if field == "EmissiveColor" || field == "Emissive" {
+                    if property_vec3_tail(p) is .Some(value) { material.emissive = value }
+                } else if field == "Shininess" || field == "ShininessExponent" {
+                    if numeric_f64(p.properties[4]) is .Some(value) { material.shininess = value }
+                } else if field == "Opacity" {
+                    if numeric_f64(p.properties[4]) is .Some(value) {
+                        material.opacity = value
+                        has_opacity = true
+                    }
+                } else if field == "TransparencyFactor" {
+                    if numeric_f64(p.properties[4]) is .Some(value) {
+                        opacity_factor = .Some(value)
+                    }
+                }
+            }
+        }
+    }
+    if !has_opacity {
+        if opacity_factor is .Some(value) {
+            material.opacity = 1.0 - value
+        }
+    }
+    material
+}
+
+priv fn property_vec3_tail(p: Node) -> Option<[f64; 3]> {
+    if p.properties.len() < 7 {
+        return .None
+    }
+    let x_opt: Option<f64> = numeric_f64(p.properties[4])
+    let y_opt: Option<f64> = numeric_f64(p.properties[5])
+    let z_opt: Option<f64> = numeric_f64(p.properties[6])
+    let .Some(x) = x_opt else { return .None }
+    let .Some(y) = y_opt else { return .None }
+    let .Some(z) = z_opt else { return .None }
+    .Some([x, y, z])
+}
+
+priv fn parse_texture_record(n: Node) -> TextureRecord fails { Error } {
+    let id_opt: Option<i64> = node_id(n)
+    let .Some(id) = id_opt else { fail Error { kind: .InvalidScene } }
+    let filename: Option<str> = child_string(n, "FileName")
+    if filename is .Some(text) {
+        if text.is_empty() {
+            filename = child_string(n, "RelativeFilename")
+        }
+    } else {
+        filename = child_string(n, "RelativeFilename")
+    }
+    if filename is .None {
+        if n.find_child("Properties70") is .Some(props) {
+            for p in props.children {
+                if p.name != "P" || p.properties.len() < 5 {
+                    continue
+                }
+                if Property.as_str_view(p.properties[0]) is .Some(field) {
+                    if field == "FileName" || field == "RelativeFilename" {
+                        if prop_string(p.properties[4]) is .Some(text) {
+                            if !text.is_empty() {
+                                filename = .Some(text)
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let final_name: str = match filename {
+        .Some(text) => text,
+        .None => object_display_name_from_node(n),
+    }
+    TextureRecord { id, filename: final_name }
+}
+
+priv fn parse_skin_record(n: Node) -> SkinRecord fails { Error } {
+    let id_opt: Option<i64> = node_id(n)
+    let .Some(id) = id_opt else { fail Error { kind: .InvalidScene } }
+    SkinRecord { id, name: object_display_name_from_node(n) }
+}
+
+priv fn parse_cluster_record(n: Node) -> ClusterRecord fails { Error } {
+    let id_opt: Option<i64> = node_id(n)
+    let .Some(id) = id_opt else { fail Error { kind: .InvalidScene } }
+    let idx_prop_opt: Option<Property> = child_first_property(n, "Indexes")
+    let .Some(idx_prop) = idx_prop_opt else { fail Error { kind: .InvalidScene } }
+    let indexes_opt: Option<Vec<i32>> = property_i32_values(idx_prop)
+    let .Some(indexes) = indexes_opt else { fail Error { kind: .InvalidScene } }
+    let weights_opt: Option<Vec<f64>> = child_f64_vec(n, "Weights")
+    let .Some(weights) = weights_opt else { fail Error { kind: .InvalidScene } }
+    if indexes.len() != weights.len() {
+        fail Error { kind: .InvalidGeometry }
+    }
+    let transform: [f64; 16] = match parse_matrix4(n, "Transform")? {
+        .Some(value) => value,
+        .None => IDENTITY_4X4,
+    }
+    let transform_link: [f64; 16] = match parse_matrix4(n, "TransformLink")? {
+        .Some(value) => value,
+        .None => IDENTITY_4X4,
+    }
+    ClusterRecord { id, indexes, weights, transform, transform_link }
+}
+
+priv fn parse_matrix4(n: Node, name: str) -> Option<[f64; 16]> fails { Error } {
+    let values_opt: Option<Vec<f64>> = child_f64_vec(n, name)
+    let .Some(values) = values_opt else { return .None }
+    if values.len() != 16 {
+        fail Error { kind: .InvalidScene }
+    }
+    let out: [f64; 16] = IDENTITY_4X4
+    let i: u64 = 0
+    while i < 16u64 {
+        out[i] = values[i]
+        i += 1u64
+    }
+    .Some(out)
+}
+
+priv fn parse_node_attribute_record(n: Node) -> NodeAttributeRecord fails { Error } {
+    let id_opt: Option<i64> = node_id(n)
+    let .Some(id) = id_opt else { fail Error { kind: .InvalidScene } }
+    let tag: str = object_type_tag(n)
+    if tag.is_empty() {
+        if child_string(n, "TypeFlags") is .Some(text) {
+            tag = text
+        }
+    }
+    NodeAttributeRecord { id, tag }
+}
+
+priv fn parse_animation_stack(n: Node) -> Animation fails { Error } {
+    let id_opt: Option<i64> = node_id(n)
+    let .Some(id) = id_opt else { fail Error { kind: .InvalidScene } }
+    Animation { id, name: object_display_name_from_node(n) }
+}
+
+priv fn parse_animation_layer(n: Node) -> AnimLayerRecord fails { Error } {
+    let id_opt: Option<i64> = node_id(n)
+    let .Some(id) = id_opt else { fail Error { kind: .InvalidScene } }
+    AnimLayerRecord { id, name: object_display_name_from_node(n) }
+}
+
+priv fn parse_animation_curve_node_record(n: Node) -> AnimCurveNodeRecord fails { Error } {
+    let id_opt: Option<i64> = node_id(n)
+    let .Some(id) = id_opt else { fail Error { kind: .InvalidScene } }
+    AnimCurveNodeRecord { id, name: object_display_name_from_node(n) }
+}
+
+priv fn parse_animation_curve(n: Node) -> AnimationCurve fails { Error } {
+    let id_opt: Option<i64> = node_id(n)
+    let .Some(id) = id_opt else { fail Error { kind: .InvalidScene } }
+    let time_child_opt: Option<Node> = n.find_child("KeyTime")
+    let value_child_opt: Option<Node> = n.find_child("KeyValueFloat")
+    let .Some(time_child) = time_child_opt else { fail Error { kind: .InvalidAnimation } }
+    let .Some(value_child) = value_child_opt else { fail Error { kind: .InvalidAnimation } }
+    if time_child.properties.len() == 0 || value_child.properties.len() == 0 {
+        fail Error { kind: .InvalidAnimation }
+    }
+    let times_opt: Option<Vec<i64>> = property_i64_values(time_child.properties[0])
+    let values_opt: Option<Vec<f64>> = property_f64_values(value_child.properties[0])
+    let .Some(key_times) = times_opt else { fail Error { kind: .InvalidAnimation } }
+    let .Some(key_values) = values_opt else { fail Error { kind: .InvalidAnimation } }
+    if key_times.len() != key_values.len() {
+        fail Error { kind: .InvalidAnimation }
+    }
+    let key_attr_flags: Vec<i32> = if n.find_child("KeyAttrFlags") is .Some(flag_child) {
+        if flag_child.properties.len() == 0 {
+            fail Error { kind: .InvalidAnimation }
+        }
+        let flags_opt: Option<Vec<i32>> = property_i32_values(flag_child.properties[0])
+        let .Some(flags) = flags_opt else { fail Error { kind: .InvalidAnimation } }
+        if flags.len() != 0 && flags.len() != key_times.len() {
+            fail Error { kind: .InvalidAnimation }
+        }
+        flags
+    } else {
+        []
+    }
+    AnimationCurve { id, name: object_display_name_from_node(n), key_times, key_values, key_attr_flags }
+}
+
+priv fn texture_filename(textures: Vec<TextureRecord>, id: i64) -> str {
+    for texture in textures {
+        if texture.id == id {
+            return texture.filename.clone()
+        }
+    }
+    ""
+}
+
+priv fn resolve_model_links(mut scene: Scene, connections: Vec<ConnectionRecord>) fails { Error } {
+    for i in 0..scene.models.len() {
+        let model_id: i64 = scene.models[i].id
+        let parent: Option<i64> = .None
+        for conn in connections {
+            if conn.child == model_id && conn.parent != 0 && is_model_id(scene.models, conn.parent) {
+                if conn.parent == model_id {
+                    fail Error { kind: .InvalidConnection }
+                }
+                parent = .Some(conn.parent)
+                break
+            }
+        }
+        scene.models[i].parent = parent
+        let mesh_id: Option<i64> = .None
+        for conn in connections {
+            if conn.child == model_id && is_mesh_id(scene.meshes, conn.parent) {
+                mesh_id = .Some(conn.parent)
+                break
+            }
+            if conn.parent == model_id && is_mesh_id(scene.meshes, conn.child) {
+                mesh_id = .Some(conn.child)
+                break
+            }
+        }
+        scene.models[i].mesh_id = mesh_id
+    }
+}
+
+priv fn resolve_material_textures(mut scene: Scene, textures: Vec<TextureRecord>, connections: Vec<ConnectionRecord>) {
+    for i in 0..scene.materials.len() {
+        let material_id: i64 = scene.materials[i].id
+        let chosen: Option<str> = .None
+        let fallback: Option<str> = .None
+        for conn in connections {
+            let texture_id: Option<i64> = if conn.child == material_id && is_texture_id(textures, conn.parent) {
+                .Some(conn.parent)
+            } else if conn.parent == material_id && is_texture_id(textures, conn.child) {
+                .Some(conn.child)
+            } else {
+                .None
+            }
+            let .Some(tex_id) = texture_id else { continue }
+            let filename: str = texture_filename(textures, tex_id)
+            if filename.is_empty() {
+                continue
+            }
+            if conn.kind == "OP" && conn.property == "DiffuseColor" {
+                chosen = .Some(filename)
+                break
+            } else if fallback is .None {
+                fallback = .Some(filename)
+            }
+        }
+        if chosen is .None {
+            chosen = fallback
+        }
+        scene.materials[i].texture = chosen
+    }
+}
+
+priv fn resolve_mesh_materials(mut scene: Scene, connections: Vec<ConnectionRecord>) fails { Error } {
+    for i in 0..scene.models.len() {
+        let model_id: i64 = scene.models[i].id
+        if scene.models[i].mesh_id is .Some(mesh_id) {
+            let mats: Vec<i64> = []
+            for conn in connections {
+                let other_opt: Option<i64> = if conn.child == model_id {
+                    .Some(conn.parent)
+                } else if conn.parent == model_id {
+                    .Some(conn.child)
+                } else {
+                    .None
+                }
+                let .Some(other) = other_opt else { continue }
+                if is_material_id(scene.materials, other) {
+                    mats.push(other)
+                }
+            }
+            if mats.len() > 0 {
+                let mesh_index_opt: Option<u64> = find_mesh_index(scene.meshes, mesh_id)
+                let .Some(mesh_index) = mesh_index_opt else { fail Error { kind: .InvalidConnection } }
+                scene.meshes[mesh_index].material_ids = move mats
+            }
+        }
+    }
+    for mi in 0..scene.meshes.len() {
+        if scene.meshes[mi].material_ids.len() == 0 {
+            let mesh_id: i64 = scene.meshes[mi].id
+            let mats: Vec<i64> = []
+            for conn in connections {
+                let other_opt: Option<i64> = if conn.child == mesh_id {
+                    .Some(conn.parent)
+                } else if conn.parent == mesh_id {
+                    .Some(conn.child)
+                } else {
+                    .None
+                }
+                let .Some(other) = other_opt else { continue }
+                if is_material_id(scene.materials, other) {
+                    mats.push(other)
+                }
+            }
+            if mats.len() > 0 {
+                scene.meshes[mi].material_ids = move mats
+            }
+        }
+    }
+    for mi in 0..scene.meshes.len() {
+        let material_count: u64 = scene.meshes[mi].material_ids.len()
+        for slot in scene.meshes[mi].material_indices {
+            if slot < 0 || slot.to_u64() >= material_count {
+                fail Error { kind: .InvalidGeometry }
+            }
+        }
+    }
+}
+
+priv fn resolve_skins(mut scene: Scene, move skin_records: Vec<SkinRecord>, move cluster_records: Vec<ClusterRecord>, connections: Vec<ConnectionRecord>) fails { Error } {
+    for rec in move skin_records {
+        let mesh_id: i64 = 0
+        let found_mesh: bool = for conn in connections {
+            if conn.child == rec.id && is_mesh_id(scene.meshes, conn.parent) {
+                mesh_id = conn.parent
+                break true
+            }
+            if conn.parent == rec.id && is_mesh_id(scene.meshes, conn.child) {
+                mesh_id = conn.child
+                break true
+            }
+        } else {
+            false
+        }
+        if !found_mesh {
+            fail Error { kind: .InvalidConnection }
+        }
+        scene.skins.push(Skin { id: rec.id, name: rec.name, mesh_id, clusters: [] })
+    }
+    for rec in move cluster_records {
+        let skin_id: i64 = 0
+        let bone_id: i64 = 0
+        let found_skin: bool = false
+        let found_bone: bool = false
+        for conn in connections {
+            let other_opt: Option<i64> = if conn.child == rec.id {
+                .Some(conn.parent)
+            } else if conn.parent == rec.id {
+                .Some(conn.child)
+            } else {
+                .None
+            }
+            let .Some(other) = other_opt else { continue }
+            if is_skin_id(scene.skins, other) {
+                skin_id = other
+                found_skin = true
+            }
+            if is_model_id(scene.models, other) {
+                bone_id = other
+                found_bone = true
+            }
+        }
+        if !found_skin || !found_bone {
+            fail Error { kind: .InvalidConnection }
+        }
+        let skin_index_opt: Option<u64> = find_skin_index(scene.skins, skin_id)
+        let .Some(skin_index) = skin_index_opt else { fail Error { kind: .InvalidConnection } }
+        let mesh_id: i64 = scene.skins[skin_index].mesh_id
+        let mesh_index_opt: Option<u64> = find_mesh_index(scene.meshes, mesh_id)
+        let .Some(mesh_index) = mesh_index_opt else { fail Error { kind: .InvalidConnection } }
+        let vertex_count: u64 = scene.meshes[mesh_index].positions.len()
+        for index in rec.indexes {
+            if index < 0 || index.to_u64() >= vertex_count {
+                fail Error { kind: .InvalidGeometry }
+            }
+        }
+        scene.skins[skin_index].clusters.push(SkinCluster {
+            bone_id,
+            indexes: rec.indexes,
+            weights: rec.weights,
+            transform: rec.transform,
+            transform_link: rec.transform_link,
+        })
+    }
+}
+
+priv fn is_bone_kind(kind: NodeKind) -> bool {
+    match kind {
+        .Null => false,
+        .Mesh => false,
+        .LimbNode => true,
+        .Root => true,
+    }
+}
+
+priv fn is_bone_model_id(models: Vec<Model>, id: i64) -> bool {
+    for model in models {
+        if model.id == id {
+            return is_bone_kind(model.kind)
+        }
+    }
+    false
+}
+
+priv fn bone_subtree(models: Vec<Model>, root: i64) -> Vec<i64> {
+    let bones: Vec<i64> = []
+    let stack: Vec<i64> = []
+    stack.push(root)
+    while stack.len() > 0 {
+        let last: u64 = stack.len() - 1u64
+        let id: i64 = stack[last]
+        stack = stack.slice(0u64, last)
+        if contains_id(bones, id) {
+            continue
+        }
+        bones.push(id)
+        let i: u64 = models.len()
+        while i > 0u64 {
+            i -= 1u64
+            if is_bone_kind(models[i].kind) {
+                if models[i].parent is .Some(parent_id) {
+                    let child_id: i64 = models[i].id
+                    if parent_id == id && !contains_id(bones, child_id) {
+                        stack.push(child_id)
+                    }
+                }
+            }
+        }
+    }
+    bones
+}
+
+priv fn build_skeletons(models: Vec<Model>) -> Vec<Skeleton> {
+    let out: Vec<Skeleton> = []
+    let covered: Vec<i64> = []
+    for i in 0..models.len() {
+        if !is_bone_kind(models[i].kind) {
+            continue
+        }
+        let id: i64 = models[i].id
+        let has_bone_parent: bool = false
+        if models[i].parent is .Some(parent_id) {
+            if is_bone_model_id(models, parent_id) {
+                has_bone_parent = true
+            }
+        }
+        if !has_bone_parent && !contains_id(covered, id) {
+            let bones: Vec<i64> = bone_subtree(models, id)
+            for bone in bones {
+                covered.push(bone)
+            }
+            out.push(Skeleton { name: models[i].name.clone(), root: id, bones })
+        }
+    }
+    for i in 0..models.len() {
+        if is_bone_kind(models[i].kind) && !contains_id(covered, models[i].id) {
+            let id: i64 = models[i].id
+            let bones: Vec<i64> = bone_subtree(models, id)
+            for bone in bones {
+                covered.push(bone)
+            }
+            out.push(Skeleton { name: models[i].name.clone(), root: id, bones })
+        }
+    }
+    out
+}
+
+priv fn channel_from_property(property: str) -> Option<Channel> {
+    match property {
+        "Lcl Translation" | "Translation" => .Some(.Translation),
+        "Lcl Rotation" | "Rotation" => .Some(.Rotation),
+        "Lcl Scaling" | "Scaling" => .Some(.Scaling),
+        _ => .None,
+    }
+}
+
+priv fn curve_axis(property: str) -> Option<u64> {
+    match property {
+        "d|X" => .Some(0u64),
+        "d|Y" => .Some(1u64),
+        "d|Z" => .Some(2u64),
+        _ => .None,
+    }
+}
+
+priv fn resolve_animations(
+    scene: Scene,
+    mut animations: Vec<Animation>,
+    move layer_records: Vec<AnimLayerRecord>,
+    move node_records: Vec<AnimCurveNodeRecord>,
+    curve_defs: Vec<AnimationCurve>,
+    connections: Vec<ConnectionRecord>,
+) fails { Error } {
+    for rec in move layer_records {
+        let stack_id: i64 = 0
+        let found_stack: bool = for conn in connections {
+            if conn.child == rec.id && find_animation_index(animations, conn.parent) is .Some(_) {
+                stack_id = conn.parent
+                break true
+            }
+            if conn.parent == rec.id && find_animation_index(animations, conn.child) is .Some(_) {
+                stack_id = conn.child
+                break true
+            }
+        } else {
+            false
+        }
+        if !found_stack {
+            fail Error { kind: .InvalidConnection }
+        }
+        let anim_index_opt: Option<u64> = find_animation_index(animations, stack_id)
+        let .Some(anim_index) = anim_index_opt else { fail Error { kind: .InvalidConnection } }
+        animations[anim_index].layers.push(AnimationLayer { id: rec.id, name: rec.name, curve_node_ids: [] })
+    }
+
+    for rec in move node_records {
+        let layer_id: i64 = 0
+        let found_layer: bool = for conn in connections {
+            if conn.child == rec.id && locate_layer(animations, conn.parent) is .Some(_) {
+                layer_id = conn.parent
+                break true
+            }
+            if conn.parent == rec.id && locate_layer(animations, conn.child) is .Some(_) {
+                layer_id = conn.child
+                break true
+            }
+        } else {
+            false
+        }
+        if !found_layer {
+            fail Error { kind: .InvalidConnection }
+        }
+        let location_opt: Option<(u64, u64)> = locate_layer(animations, layer_id)
+        let .Some((anim_index, layer_index)) = location_opt else { fail Error { kind: .InvalidConnection } }
+
+        let channel: Option<Channel> = .None
+        let target_id: i64 = 0
+        for conn in connections {
+            let other_opt: Option<i64> = if conn.child == rec.id {
+                .Some(conn.parent)
+            } else if conn.parent == rec.id {
+                .Some(conn.child)
+            } else {
+                .None
+            }
+            let .Some(other) = other_opt else { continue }
+            if is_model_id(scene.models, other) {
+                if conn.kind == "OP" {
+                    let chan_opt: Option<Channel> = channel_from_property(conn.property)
+                    let .Some(chan) = chan_opt else { fail Error { kind: .InvalidConnection } }
+                    target_id = other
+                    channel = .Some(chan)
+                    break
+                } else if conn.kind == "OO" {
+                    if target_id == 0 {
+                        target_id = other
+                    }
+                }
+            }
+        }
+        let channel_value: Channel = match channel {
+            .Some(explicit) => explicit,
+            .None => match Channel.from_code(rec.name) {
+                .Some(code_channel) => code_channel,
+                .None => .Translation,
+            },
+        }
+
+        let curves: [Option<i64>; 3] = [.None, .None, .None]
+        for conn in connections {
+            let other_opt: Option<i64> = if conn.child == rec.id {
+                .Some(conn.parent)
+            } else if conn.parent == rec.id {
+                .Some(conn.child)
+            } else {
+                .None
+            }
+            let .Some(other) = other_opt else { continue }
+            if !is_curve_id(curve_defs, other) {
+                continue
+            }
+            if conn.kind == "OP" {
+                let axis_opt: Option<u64> = curve_axis(conn.property)
+                let .Some(axis) = axis_opt else { fail Error { kind: .InvalidConnection } }
+                curves[axis] = .Some(other)
+            } else if conn.kind == "OO" {
+                if curves[0] is .None {
+                    curves[0] = .Some(other)
+                } else if curves[1] is .None {
+                    curves[1] = .Some(other)
+                } else if curves[2] is .None {
+                    curves[2] = .Some(other)
+                }
+            }
+        }
+        let node: AnimationCurveNode = AnimationCurveNode {
+            id: rec.id,
+            name: rec.name,
+            channel: channel_value,
+            target_id,
+            curves,
+        }
+        animations[anim_index].curve_nodes.push(node)
+    }
+
+    for ai in 0..animations.len() {
+        for li in 0..animations[ai].layers.len() {
+            let layer_id: i64 = animations[ai].layers[li].id
+            let node_ids: Vec<i64> = []
+            for conn in connections {
+                let other_opt: Option<i64> = if conn.child == layer_id {
+                    .Some(conn.parent)
+                } else if conn.parent == layer_id {
+                    .Some(conn.child)
+                } else {
+                    .None
+                }
+                let .Some(other) = other_opt else { continue }
+                if is_curve_node_in_animation(animations[ai], other) && !contains_id(node_ids, other) {
+                    node_ids.push(other)
+                }
+            }
+            if node_ids.len() > 0 {
+                animations[ai].layers[li].curve_node_ids = move node_ids
+            }
+        }
+    }
+
+    for ai in 0..animations.len() {
+        let needed: Vec<i64> = []
+        for ni in 0..animations[ai].curve_nodes.len() {
+            let axis: u64 = 0
+            while axis < 3u64 {
+                if animations[ai].curve_nodes[ni].curves[axis] is .Some(curve_id) {
+                    if !contains_id(needed, curve_id) {
+                        needed.push(curve_id)
+                    }
+                }
+                axis += 1u64
+            }
+        }
+        let curves_out: Vec<AnimationCurve> = []
+        for curve in curve_defs {
+            if contains_id(needed, curve.id) {
+                curves_out.push(curve.clone())
+            }
+        }
+        if curves_out.len() != needed.len() {
+            fail Error { kind: .InvalidConnection }
+        }
+        animations[ai].curves = move curves_out
+    }
+}
+
+priv fn is_curve_node_in_animation(animation: Animation, id: i64) -> bool {
+    for node in animation.curve_nodes {
+        if node.id == id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn node_kind_tag(kind: NodeKind) -> str {
+    match kind {
+        .Null => "Null",
+        .Mesh => "Mesh",
+        .LimbNode => "LimbNode",
+        .Root => "Root",
+    }
+}
+
+priv fn channel_property(channel: Channel) -> str {
+    match channel {
+        .Translation => "Lcl Translation",
+        .Rotation => "Lcl Rotation",
+        .Scaling => "Lcl Scaling",
+    }
+}
+
+priv fn axis_property(axis: u64) -> str {
+    if axis == 0u64 {
+        return "d|X"
+    }
+    if axis == 1u64 {
+        return "d|Y"
+    }
+    "d|Z"
+}
+
+priv fn max_scene_id(scene: Scene) -> i64 {
+    let top: i64 = 0
+    for model in scene.models {
+        if model.id > top { top = model.id }
+    }
+    for mesh in scene.meshes {
+        if mesh.id > top { top = mesh.id }
+    }
+    for material in scene.materials {
+        if material.id > top { top = material.id }
+    }
+    for skin in scene.skins {
+        if skin.id > top { top = skin.id }
+    }
+    for anim in scene.animations {
+        if anim.id > top { top = anim.id }
+        for layer in anim.layers {
+            if layer.id > top { top = layer.id }
+        }
+        for node in anim.curve_nodes {
+            if node.id > top { top = node.id }
+        }
+        for curve in anim.curves {
+            if curve.id > top { top = curve.id }
+        }
+    }
+    top
+}
+
+priv fn model_references_mesh(models: Vec<Model>, mesh_id: i64) -> bool {
+    for model in models {
+        if model.mesh_id is .Some(id) {
+            if id == mesh_id {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn Mesh.materials_for_connection(mesh: Mesh) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for id in mesh.material_ids {
+        out.push(id)
+    }
+    out
+}
+
+priv fn value_node(name: str, move prop: Property) -> Node {
+    let n: Node = Node.new(name)
+    n.push_property(move prop)
+    n
+}
+
+priv fn property_i32_node(name: str, type_name: str, value: i32) -> Node {
+    let n: Node = Node.new("P")
+    n.push_property(.String(name.clone()))
+    n.push_property(.String(type_name.clone()))
+    n.push_property(.String(""))
+    n.push_property(.String("A"))
+    n.push_property(.I32(value))
+    n
+}
+
+priv fn property_scalar_node(name: str, type_name: str, value: f64) -> Node {
+    let n: Node = Node.new("P")
+    n.push_property(.String(name.clone()))
+    n.push_property(.String(type_name.clone()))
+    n.push_property(.String(""))
+    n.push_property(.String("A"))
+    n.push_property(.F64(value))
+    n
+}
+
+priv fn property_vec3_node(name: str, type_name: str, value: [f64; 3]) -> Node {
+    let n: Node = Node.new("P")
+    n.push_property(.String(name.clone()))
+    n.push_property(.String(type_name.clone()))
+    n.push_property(.String(""))
+    n.push_property(.String("A"))
+    n.push_property(.F64(value[0]))
+    n.push_property(.F64(value[1]))
+    n.push_property(.F64(value[2]))
+    n
+}
+
+priv fn property_string_node(name: str, type_name: str, value: str) -> Node {
+    let n: Node = Node.new("P")
+    n.push_property(.String(name.clone()))
+    n.push_property(.String(type_name.clone()))
+    n.push_property(.String(""))
+    n.push_property(.String("A"))
+    n.push_property(.String(value.clone()))
+    n
+}
+
+priv fn properties70(move items: Vec<Node>) -> Node {
+    let n: Node = Node.new("Properties70")
+    for item in move items {
+        n.push_child(move item)
+    }
+    n
+}
+
+priv fn Node.push_connection(mut n: Node, kind: str, child: i64, parent: i64, property: str) {
+    let c: Node = Node.new("C")
+    c.push_property(.String(kind.clone()))
+    c.push_property(.I64(child))
+    c.push_property(.I64(parent))
+    if !property.is_empty() {
+        c.push_property(.String(property.clone()))
+    }
+    n.push_child(move c)
+}
+
+priv fn build_model_node(model: Model) -> Node {
+    let n: Node = Node.new("Model")
+    n.push_property(.I64(model.id))
+    n.push_property(.String(make_object_name("Model", model.name)))
+    n.push_property(.String(node_kind_tag(model.kind)))
+    let items: Vec<Node> = []
+    items.push(property_vec3_node("Lcl Translation", "Lcl Translation", model.translation))
+    items.push(property_vec3_node("Lcl Rotation", "Lcl Rotation", model.rotation))
+    items.push(property_vec3_node("Lcl Scaling", "Lcl Scaling", model.scaling))
+    n.push_child(move properties70(move items))
+    n
+}
+
+priv fn build_geometry_node(mesh: Mesh) -> Node {
+    let n: Node = Node.new("Geometry")
+    n.push_property(.I64(mesh.id))
+    n.push_property(.String(make_object_name("Geometry", mesh.name)))
+    n.push_property(.String("Mesh"))
+
+    let flat_positions: Vec<f64> = []
+    for point in mesh.positions {
+        flat_positions.push(point[0])
+        flat_positions.push(point[1])
+        flat_positions.push(point[2])
+    }
+    n.push_child(move value_node("Vertices", .F64Array(move flat_positions)))
+
+    let flat_indices: Vec<i32> = []
+    for polygon in mesh.polygons {
+        let corners: u64 = polygon.len()
+        let ci: u64 = 0
+        while ci < corners {
+            let value: i32 = polygon[ci].to_i32()
+            if ci + 1u64 == corners {
+                flat_indices.push(-value - 1)
+            } else {
+                flat_indices.push(value)
+            }
+            ci += 1u64
+        }
+    }
+    n.push_child(move value_node("PolygonVertexIndex", .I32Array(move flat_indices)))
+
+    if mesh.normals is .Some(layer) {
+        n.push_child(move build_normal_layer_node(layer))
+    }
+    if mesh.uvs is .Some(layer) {
+        n.push_child(move build_uv_layer_node(layer))
+    }
+    if mesh.material_indices.len() > 0 {
+        n.push_child(move build_material_layer_node(mesh.material_indices))
+    }
+    n
+}
+
+priv fn mapping_mode_text(mapping: MappingMode) -> str {
+    match mapping {
+        .ByPolygonVertex => "ByPolygonVertex",
+        .ByVertice => "ByVertice",
+        .ByPolygon => "ByPolygon",
+        .AllSame => "AllSame",
+    }
+}
+
+priv fn reference_mode_text(reference: ReferenceMode) -> str {
+    match reference {
+        .Direct => "Direct",
+        .IndexToDirect => "IndexToDirect",
+    }
+}
+
+priv fn build_normal_layer_node(layer: NormalLayer) -> Node {
+    let n: Node = Node.new("LayerElementNormal")
+    n.push_child(move value_node("Version", .I32(101)))
+    n.push_child(move value_node("Name", .String("")))
+    n.push_child(move value_node("MappingInformationType", .String(mapping_mode_text(layer.mapping))))
+    n.push_child(move value_node("ReferenceInformationType", .String(reference_mode_text(layer.reference))))
+    let flat: Vec<f64> = []
+    for value in layer.values {
+        flat.push(value[0])
+        flat.push(value[1])
+        flat.push(value[2])
+    }
+    n.push_child(move value_node("Normals", .F64Array(move flat)))
+    if layer.reference is .IndexToDirect {
+        let indices: Vec<i32> = []
+        for index in layer.indices {
+            indices.push(index)
+        }
+        n.push_child(move value_node("NormalsIndex", .I32Array(move indices)))
+    }
+    n
+}
+
+priv fn build_uv_layer_node(layer: UvLayer) -> Node {
+    let n: Node = Node.new("LayerElementUV")
+    n.push_child(move value_node("Version", .I32(101)))
+    n.push_child(move value_node("Name", .String("")))
+    n.push_child(move value_node("MappingInformationType", .String(mapping_mode_text(layer.mapping))))
+    n.push_child(move value_node("ReferenceInformationType", .String(reference_mode_text(layer.reference))))
+    let flat: Vec<f64> = []
+    for value in layer.values {
+        flat.push(value[0])
+        flat.push(value[1])
+    }
+    n.push_child(move value_node("UV", .F64Array(move flat)))
+    if layer.reference is .IndexToDirect {
+        let indices: Vec<i32> = []
+        for index in layer.indices {
+            indices.push(index)
+        }
+        n.push_child(move value_node("UVIndex", .I32Array(move indices)))
+    }
+    n
+}
+
+priv fn build_material_layer_node(material_indices: Vec<i32>) -> Node {
+    let n: Node = Node.new("LayerElementMaterial")
+    n.push_child(move value_node("Version", .I32(101)))
+    n.push_child(move value_node("Name", .String("")))
+    n.push_child(move value_node("MappingInformationType", .String("ByPolygon")))
+    n.push_child(move value_node("ReferenceInformationType", .String("IndexToDirect")))
+    let values: Vec<i32> = []
+    for index in material_indices {
+        values.push(index)
+    }
+    n.push_child(move value_node("Materials", .I32Array(move values)))
+    n
+}
+
+priv fn build_material_node(material: Material) -> Node {
+    let n: Node = Node.new("Material")
+    n.push_property(.I64(material.id))
+    n.push_property(.String(make_object_name("Material", material.name)))
+    n.push_property(.String(""))
+    let items: Vec<Node> = []
+    let shading: str = match material.shading {
+        .Lambert => "Lambert",
+        .Phong => "Phong",
+    }
+    items.push(property_string_node("ShadingModel", "KString", shading))
+    items.push(property_vec3_node("DiffuseColor", "Color", material.diffuse))
+    items.push(property_vec3_node("SpecularColor", "Color", material.specular))
+    items.push(property_vec3_node("EmissiveColor", "Color", material.emissive))
+    items.push(property_scalar_node("Shininess", "Number", material.shininess))
+    items.push(property_scalar_node("Opacity", "Number", material.opacity))
+    n.push_child(move properties70(move items))
+    n
+}
+
+priv fn build_texture_node(id: i64, filename: str) -> Node {
+    let n: Node = Node.new("Texture")
+    n.push_property(.I64(id))
+    n.push_property(.String(make_object_name("Texture", filename)))
+    n.push_property(.String(""))
+    n.push_child(move value_node("Type", .String("TextureVideoClip")))
+    n.push_child(move value_node("Version", .I32(202)))
+    n.push_child(move value_node("TextureName", .String(make_object_name("Texture", filename))))
+    let items: Vec<Node> = []
+    items.push(property_string_node("FileName", "KString", filename))
+    items.push(property_string_node("RelativeFilename", "KString", filename))
+    n.push_child(move properties70(move items))
+    n.push_child(move value_node("FileName", .String(filename.clone())))
+    n.push_child(move value_node("RelativeFilename", .String(filename.clone())))
+    n
+}
+
+priv fn build_skin_node(skin: Skin) -> Node {
+    let n: Node = Node.new("Deformer")
+    n.push_property(.I64(skin.id))
+    n.push_property(.String(make_object_name("Deformer", skin.name)))
+    n.push_property(.String("Skin"))
+    n.push_child(move value_node("Version", .I32(101)))
+    n
+}
+
+priv fn build_cluster_node(id: i64, cluster: SkinCluster) -> Node {
+    let n: Node = Node.new("Deformer")
+    n.push_property(.I64(id))
+    n.push_property(.String(make_object_name("SubDeformer", "Cluster")))
+    n.push_property(.String("Cluster"))
+    n.push_child(move value_node("Version", .I32(100)))
+    let indexes: Vec<i32> = []
+    for index in cluster.indexes {
+        indexes.push(index)
+    }
+    n.push_child(move value_node("Indexes", .I32Array(move indexes)))
+    let weights: Vec<f64> = []
+    for weight in cluster.weights {
+        weights.push(weight)
+    }
+    n.push_child(move value_node("Weights", .F64Array(move weights)))
+    let transform: Vec<f64> = []
+    let ti: u64 = 0
+    while ti < 16u64 {
+        transform.push(cluster.transform[ti])
+        ti += 1u64
+    }
+    n.push_child(move value_node("Transform", .F64Array(move transform)))
+    let transform_link: Vec<f64> = []
+    let li: u64 = 0
+    while li < 16u64 {
+        transform_link.push(cluster.transform_link[li])
+        li += 1u64
+    }
+    n.push_child(move value_node("TransformLink", .F64Array(move transform_link)))
+    n
+}
+
+priv fn build_animation_stack_node(anim: Animation) -> Node {
+    let n: Node = Node.new("AnimationStack")
+    n.push_property(.I64(anim.id))
+    n.push_property(.String(make_object_name("AnimStack", anim.name)))
+    n.push_property(.String(""))
+    n
+}
+
+priv fn build_animation_layer_node(layer: AnimationLayer) -> Node {
+    let n: Node = Node.new("AnimationLayer")
+    n.push_property(.I64(layer.id))
+    n.push_property(.String(make_object_name("AnimLayer", layer.name)))
+    n.push_property(.String(""))
+    n
+}
+
+priv fn build_animation_curve_node(node: AnimationCurveNode) -> Node {
+    let n: Node = Node.new("AnimationCurveNode")
+    n.push_property(.I64(node.id))
+    n.push_property(.String(make_object_name("AnimCurveNode", node.name)))
+    n.push_property(.String(""))
+    let items: Vec<Node> = []
+    items.push(property_scalar_node("d|X", "Number", 0.0))
+    items.push(property_scalar_node("d|Y", "Number", 0.0))
+    items.push(property_scalar_node("d|Z", "Number", 0.0))
+    n.push_child(move properties70(move items))
+    n
+}
+
+priv fn build_animation_curve_node_value(curve: AnimationCurve) -> Node {
+    let n: Node = Node.new("AnimationCurve")
+    n.push_property(.I64(curve.id))
+    n.push_property(.String(make_object_name("AnimCurve", curve.name)))
+    n.push_property(.String(""))
+    n.push_child(move value_node("Default", .F64(0.0)))
+    n.push_child(move value_node("KeyVer", .I32(4008)))
+    let times: Vec<i64> = []
+    for tick in curve.key_times {
+        times.push(tick)
+    }
+    n.push_child(move value_node("KeyTime", .I64Array(move times)))
+    let values: Vec<f64> = []
+    for value in curve.key_values {
+        values.push(value)
+    }
+    n.push_child(move value_node("KeyValueFloat", .F64Array(move values)))
+    let flags: Vec<i32> = []
+    for flag in curve.key_attr_flags {
+        flags.push(flag)
+    }
+    n.push_child(move value_node("KeyAttrFlags", .I32Array(move flags)))
+    n
+}

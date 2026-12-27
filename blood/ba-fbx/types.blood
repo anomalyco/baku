@@ -1,0 +1,623 @@
+/// Shared FBX 7.x DOM, scene, error, limit, option, and zlib types for `blood/ba-fbx`.
+namespace ba.fbx
+
+/// 21-byte FBX binary file magic (without the following `0x1A 0x00` terminator).
+pub const BINARY_MAGIC: str = "Kaydara FBX Binary  \0"
+/// Byte length of [[BINARY_MAGIC]].
+pub const BINARY_MAGIC_LEN: u64 = 21
+/// Byte length of the binary header: magic, `0x1A 0x00`, and the `u32` version.
+pub const BINARY_HEADER_LEN: u64 = 27
+/// Lowest accepted FBX 7.x version (7.1).
+pub const MIN_VERSION: u32 = 7100
+/// Highest accepted FBX 7.x version (7.7).
+pub const MAX_VERSION: u32 = 7700
+/// FBX 7.4 version number (7400), the default for encoding.
+pub const VERSION_7_4: u32 = 7400
+/// FBX 7.5 version number (7500), the first version with 64-bit node records.
+pub const VERSION_7_5: u32 = 7500
+/// FBX KTime ticks per second used by animation key times.
+pub const KTIME_TICKS_PER_SECOND: i64 = 46_186_158_000
+/// Row-major 4x4 identity matrix.
+pub const IDENTITY_4X4: [f64; 16] = [
+    1.0, 0.0, 0.0, 0.0,
+    0.0, 1.0, 0.0, 0.0,
+    0.0, 0.0, 1.0, 0.0,
+    0.0, 0.0, 0.0, 1.0,
+]
+
+/// Failure category for binary and ASCII decode/encode and scene conversion.
+@derive(Copy, Eq, Show)
+pub enum Error.Kind {
+    InvalidMagic
+    UnsupportedVersion { version: u32 }
+    Truncated
+    TrailingData
+    InvalidPropertyType { code: u8 }
+    InvalidNodeRecord
+    BackwardOffset { offset: u64 }
+    OffsetOutOfRange { offset: u64 }
+    InvalidFooter
+    DepthLimit { max: u64 }
+    NodeLimit { max: u64 }
+    ArrayLimit { len: u64, max: u64 }
+    StringLimit { len: u64, max: u64 }
+    InputTooLarge { size: u64, max: u64 }
+    DecompressedTooLarge { max: u64 }
+    InvalidCompression { encoding: u32 }
+    InvalidZlib
+    InvalidUtf8
+    InvalidSyntax
+    InvalidNumber
+    UnterminatedString
+    InvalidScene
+    InvalidConnection
+    InvalidGeometry
+    InvalidAnimation
+}
+
+/// FBX 7.x error with byte offset for binary decoding or one-based line/column for ASCII.
+@derive(Copy, Eq, Show)
+pub struct Error {
+    pub kind: Error.Kind
+    pub at: u64 = 0
+    pub line: u64 = 0
+    pub column: u64 = 0
+}
+
+/// Builds a binary decoding/encoding error at byte offset `at`.
+@inline
+pub fn Error.binary(kind: Error.Kind, at: u64) -> Error {
+    Error { kind, at, line: 0, column: 0 }
+}
+
+/// Builds an ASCII parsing error at one-based `line` and `column`.
+@inline
+pub fn Error.ascii(kind: Error.Kind, line: u64, column: u64) -> Error {
+    Error { kind, line, column, at: 0 }
+}
+
+/// Defensive decode limits shared by binary and ASCII readers.
+@derive(Copy, Eq, Show)
+pub struct Limits {
+    /// Largest accepted input byte length.
+    pub max_bytes: u64 = 268_435_456
+    /// Maximum node-tree nesting depth; top-level nodes have depth 1.
+    pub max_depth: u64 = 64
+    /// Maximum total node records across the document.
+    pub max_nodes: u64 = 1_000_000
+    /// Maximum element count of any single array property.
+    pub max_array_len: u64 = 16_777_216
+    /// Maximum byte length of any single string or raw property.
+    pub max_string_bytes: u64 = 16_777_216
+    /// Maximum decompressed bytes of any single zlib-compressed array.
+    pub max_decompressed_bytes: u64 = 67_108_864
+}
+
+/// Default defensive limits.
+@inline
+pub fn Limits.default() -> Limits {
+    Limits {}
+}
+
+/// How binary array properties are encoded on disk.
+@derive(Copy, Eq, Show)
+pub enum ArrayEncoding {
+    Uncompressed
+    Zlib
+}
+
+/// Binary encode options. The version selects 32-bit records (`< 7500`) or 64-bit records (`>= 7500`).
+@derive(Copy, Eq, Show)
+pub struct Options {
+    pub version: u32 = VERSION_7_4
+    pub arrays: ArrayEncoding = .Uncompressed
+}
+
+/// Default binary encode options (FBX 7.4, uncompressed arrays).
+@inline
+pub fn Options.default() -> Options {
+    Options {}
+}
+
+/// One FBX property value, covering every scalar and array type in binary and ASCII FBX 7.x.
+pub enum Property {
+    Bool(bool)
+    I16(i16)
+    I32(i32)
+    I64(i64)
+    F32(f32)
+    F64(f64)
+    String(str)
+    Raw(Vec<u8>)
+    BoolArray(Vec<bool>)
+    I32Array(Vec<i32>)
+    I64Array(Vec<i64>)
+    F32Array(Vec<f32>)
+    F64Array(Vec<f64>)
+}
+
+/// Payload-free tag for [[Property]].
+@derive(Copy, Eq, Show)
+pub enum PropertyKind {
+    Bool
+    I16
+    I32
+    I64
+    F32
+    F64
+    String
+    Raw
+    BoolArray
+    I32Array
+    I64Array
+    F32Array
+    F64Array
+}
+
+/// Returns the kind tag of `p`.
+pub fn Property.kind(p: Property) -> PropertyKind {
+    match p {
+        .Bool(_) => .Bool,
+        .I16(_) => .I16,
+        .I32(_) => .I32,
+        .I64(_) => .I64,
+        .F32(_) => .F32,
+        .F64(_) => .F64,
+        .String(_) => .String,
+        .Raw(_) => .Raw,
+        .BoolArray(_) => .BoolArray,
+        .I32Array(_) => .I32Array,
+        .I64Array(_) => .I64Array,
+        .F32Array(_) => .F32Array,
+        .F64Array(_) => .F64Array,
+    }
+}
+
+/// Binary type-code byte for `k`.
+pub fn PropertyKind.binary_code(k: PropertyKind) -> u8 {
+    match k {
+        .Bool => 'C',
+        .I16 => 'Y',
+        .I32 => 'I',
+        .I64 => 'L',
+        .F32 => 'F',
+        .F64 => 'D',
+        .String => 'S',
+        .Raw => 'R',
+        .BoolArray => 'b',
+        .I32Array => 'i',
+        .I64Array => 'l',
+        .F32Array => 'f',
+        .F64Array => 'd',
+    }
+}
+
+/// Decodes a binary property type code, returning `.None` for unknown bytes.
+pub fn PropertyKind.from_binary_code(code: u8) -> Option<PropertyKind> {
+    match code {
+        'C' => .Some(.Bool),
+        'Y' => .Some(.I16),
+        'I' => .Some(.I32),
+        'L' => .Some(.I64),
+        'F' => .Some(.F32),
+        'D' => .Some(.F64),
+        'S' => .Some(.String),
+        'R' => .Some(.Raw),
+        'b' => .Some(.BoolArray),
+        'i' => .Some(.I32Array),
+        'l' => .Some(.I64Array),
+        'f' => .Some(.F32Array),
+        'd' => .Some(.F64Array),
+        _ => .None,
+    }
+}
+
+/// Extracts a bool from `Property.Bool`.
+pub fn Property.as_bool(p: Property) -> Option<bool> {
+    match p {
+        .Bool(v) => .Some(v),
+        _ => .None,
+    }
+}
+
+/// Extracts an `i32` from I16, I32, or an in-range I64 property.
+pub fn Property.as_i32(p: Property) -> Option<i32> {
+    match p {
+        .I16(v) => .Some(v.to_i32()),
+        .I32(v) => .Some(v),
+        .I64(v) => if v >= std.i32.MIN.to_i64() && v <= std.i32.MAX.to_i64() { .Some(v.to_i32()) } else { .None },
+        _ => .None,
+    }
+}
+
+/// Extracts an `i64` from I16, I32, or I64.
+pub fn Property.as_i64(p: Property) -> Option<i64> {
+    match p {
+        .I16(v) => .Some(v.to_i64()),
+        .I32(v) => .Some(v.to_i64()),
+        .I64(v) => .Some(v),
+        _ => .None,
+    }
+}
+
+/// Extracts an `f64` from F32 or F64, widening F32 losslessly.
+pub fn Property.as_f64(p: Property) -> Option<f64> {
+    match p {
+        .F32(v) => .Some(v.to_f64()),
+        .F64(v) => .Some(v),
+        _ => .None,
+    }
+}
+
+/// Borrows a `Property.String` payload.
+pub fn Property.as_str_view(p: Property) -> Option<view str> {
+    match p {
+        .String(v) => .Some(v),
+        _ => .None,
+    }
+}
+
+/// Borrows a `Property.Raw` payload.
+pub fn Property.as_bytes(p: Property) -> Option<[u8]> {
+    match p {
+        .Raw(v) => .Some(v.view_of()),
+        _ => .None,
+    }
+}
+
+/// Borrows a `Property.BoolArray` payload.
+pub fn Property.as_bool_array(p: Property) -> Option<[bool]> {
+    match p {
+        .BoolArray(v) => .Some(v.view_of()),
+        _ => .None,
+    }
+}
+
+/// Borrows a `Property.I32Array` payload.
+pub fn Property.as_i32_array(p: Property) -> Option<[i32]> {
+    match p {
+        .I32Array(v) => .Some(v.view_of()),
+        _ => .None,
+    }
+}
+
+/// Borrows a `Property.I64Array` payload.
+pub fn Property.as_i64_array(p: Property) -> Option<[i64]> {
+    match p {
+        .I64Array(v) => .Some(v.view_of()),
+        _ => .None,
+    }
+}
+
+/// Borrows a `Property.F32Array` payload.
+pub fn Property.as_f32_array(p: Property) -> Option<[f32]> {
+    match p {
+        .F32Array(v) => .Some(v.view_of()),
+        _ => .None,
+    }
+}
+
+/// Borrows a `Property.F64Array` payload.
+pub fn Property.as_f64_array(p: Property) -> Option<[f64]> {
+    match p {
+        .F64Array(v) => .Some(v.view_of()),
+        _ => .None,
+    }
+}
+
+/// One FBX node record: a name, ordered properties, and ordered child nodes.
+pub struct Node {
+    pub name: str = ""
+    pub properties: Vec<Property> = []
+    pub children: Vec<Node> = []
+}
+
+/// Constructs an empty named node.
+pub fn Node.new(name: str) -> Node {
+    Node { name: name.clone() }
+}
+
+/// Appends `property` to `n`.
+pub fn Node.push_property(mut n: Node, move property: Property) {
+    n.properties.push(move property)
+}
+
+/// Appends `child` to `n`.
+pub fn Node.push_child(mut n: Node, move child: Node) {
+    n.children.push(move child)
+}
+
+/// Returns the first direct child named `name`, cloned out of `n`.
+pub fn Node.find_child(n: Node, name: str) -> Option<Node> {
+    for child in n.children {
+        if child.name == name { return .Some(child.clone()) }
+    }
+    .None
+}
+
+/// One FBX 7.x document: file version and ordered top-level nodes.
+pub struct Document {
+    pub version: u32 = VERSION_7_4
+    pub nodes: Vec<Node> = []
+}
+
+/// Constructs an empty document with the given FBX version.
+pub fn Document.new(version: u32) -> Document {
+    Document { version }
+}
+
+/// Appends `node` to the top level of `d`.
+pub fn Document.push_node(mut d: Document, move node: Node) {
+    d.nodes.push(move node)
+}
+
+/// Returns the first top-level node named `name`, cloned out of `d`.
+pub fn Document.find_node(d: Document, name: str) -> Option<Node> {
+    for node in d.nodes {
+        if node.name == name { return .Some(node.clone()) }
+    }
+    .None
+}
+
+/// Model node kind in a high-level scene.
+@derive(Copy, Eq, Show)
+pub enum NodeKind {
+    Null
+    Mesh
+    LimbNode
+    Root
+}
+
+/// Layer element mapping mode.
+@derive(Copy, Eq, Show)
+pub enum MappingMode {
+    ByPolygonVertex
+    ByVertice
+    ByPolygon
+    AllSame
+}
+
+/// Layer element reference mode.
+@derive(Copy, Eq, Show)
+pub enum ReferenceMode {
+    Direct
+    IndexToDirect
+}
+
+/// Resolved normal layer: values are 3D vectors; `indices` is empty for `Direct`.
+pub struct NormalLayer {
+    pub mapping: MappingMode = .ByPolygonVertex
+    pub reference: ReferenceMode = .Direct
+    pub values: Vec<[f64; 3]> = []
+    pub indices: Vec<i32> = []
+}
+
+/// Resolved UV layer: values are 2D vectors; `indices` is empty for `Direct`.
+pub struct UvLayer {
+    pub mapping: MappingMode = .ByPolygonVertex
+    pub reference: ReferenceMode = .Direct
+    pub values: Vec<[f64; 2]> = []
+    pub indices: Vec<i32> = []
+}
+
+/// High-level mesh geometry.
+pub struct Mesh {
+    pub id: i64 = 0
+    pub name: str = ""
+    /// Control-point positions from `Vertices` (flat xyz triples split into vectors).
+    pub positions: Vec<[f64; 3]> = []
+    /// Polygons from `PolygonVertexIndex` with the negative-XOR end marker decoded and stripped.
+    pub polygons: Vec<Vec<u32>> = []
+    pub normals: Option<NormalLayer> = .None
+    pub uvs: Option<UvLayer> = .None
+    /// Per-polygon material slot index from `LayerElementMaterial`; empty when absent.
+    pub material_indices: Vec<i32> = []
+    /// Connected material IDs in slot order (indexed by `material_indices`).
+    pub material_ids: Vec<i64> = []
+}
+
+/// Material shading model.
+@derive(Copy, Eq, Show)
+pub enum ShadingModel {
+    Lambert
+    Phong
+}
+
+/// High-level Lambert or Phong material.
+pub struct Material {
+    pub id: i64 = 0
+    pub name: str = ""
+    pub shading: ShadingModel = .Phong
+    pub diffuse: [f64; 3] = [0.8, 0.8, 0.8]
+    pub specular: [f64; 3] = [0.0, 0.0, 0.0]
+    pub emissive: [f64; 3] = [0.0, 0.0, 0.0]
+    pub shininess: f64 = 0.0
+    pub opacity: f64 = 1.0
+    /// Optional texture file name linked through a `Texture` node.
+    pub texture: Option<str> = .None
+}
+
+/// High-level model node with hierarchy and local transform.
+pub struct Model {
+    pub id: i64 = 0
+    pub name: str = ""
+    pub kind: NodeKind = .Null
+    pub parent: Option<i64> = .None
+    pub mesh_id: Option<i64> = .None
+    pub translation: [f64; 3] = [0.0, 0.0, 0.0]
+    pub rotation: [f64; 3] = [0.0, 0.0, 0.0]
+    pub scaling: [f64; 3] = [1.0, 1.0, 1.0]
+}
+
+/// Skeleton group of limb-node model IDs.
+pub struct Skeleton {
+    pub name: str = ""
+    pub root: i64 = 0
+    pub bones: Vec<i64> = []
+}
+
+/// One skin cluster binding a bone to weighted mesh vertices.
+pub struct SkinCluster {
+    pub bone_id: i64 = 0
+    pub indexes: Vec<i32> = []
+    pub weights: Vec<f64> = []
+    /// Row-major 4x4 bone-local transform.
+    pub transform: [f64; 16] = IDENTITY_4X4
+    /// Row-major 4x4 transform linking the bone to the mesh at bind time.
+    pub transform_link: [f64; 16] = IDENTITY_4X4
+}
+
+/// High-level skin deformer and its clusters.
+pub struct Skin {
+    pub id: i64 = 0
+    pub name: str = ""
+    pub mesh_id: i64 = 0
+    pub clusters: Vec<SkinCluster> = []
+}
+
+/// Animation curve target channel (translation, rotation, or scaling).
+@derive(Copy, Eq, Show)
+pub enum Channel {
+    Translation
+    Rotation
+    Scaling
+}
+
+/// FBX channel code: `"T"`, `"R"`, or `"S"`.
+pub fn Channel.code(c: Channel) -> str {
+    match c {
+        .Translation => "T",
+        .Rotation => "R",
+        .Scaling => "S",
+    }
+}
+
+/// Decodes an FBX channel code; returns `.None` for any other string.
+pub fn Channel.from_code(code: str) -> Option<Channel> {
+    match code {
+        "T" => .Some(.Translation),
+        "R" => .Some(.Rotation),
+        "S" => .Some(.Scaling),
+        _ => .None,
+    }
+}
+
+/// One animation layer under an animation stack.
+pub struct AnimationLayer {
+    pub id: i64 = 0
+    pub name: str = ""
+    pub curve_node_ids: Vec<i64> = []
+}
+
+/// One animation curve node targeting a model channel; `curves` holds X, Y, Z curve IDs.
+pub struct AnimationCurveNode {
+    pub id: i64 = 0
+    pub name: str = ""
+    pub channel: Channel = .Translation
+    pub target_id: i64 = 0
+    pub curves: [Option<i64>; 3] = [.None, .None, .None]
+}
+
+/// One animation curve: key times in KTime ticks, key values, and flags.
+pub struct AnimationCurve {
+    pub id: i64 = 0
+    pub name: str = ""
+    pub key_times: Vec<i64> = []
+    pub key_values: Vec<f64> = []
+    pub key_attr_flags: Vec<i32> = []
+}
+
+/// One animation stack with its layers, curve nodes, and curves.
+pub struct Animation {
+    pub id: i64 = 0
+    pub name: str = ""
+    pub layers: Vec<AnimationLayer> = []
+    pub curve_nodes: Vec<AnimationCurveNode> = []
+    pub curves: Vec<AnimationCurve> = []
+}
+
+/// High-level FBX scene assembled from DOM nodes and connections.
+pub struct Scene {
+    pub models: Vec<Model> = []
+    pub meshes: Vec<Mesh> = []
+    pub materials: Vec<Material> = []
+    pub skeletons: Vec<Skeleton> = []
+    pub skins: Vec<Skin> = []
+    pub animations: Vec<Animation> = []
+}
+
+/// Constructs an empty scene.
+pub fn Scene.new() -> Scene {
+    Scene {}
+}
+
+/// Converts FBX KTime ticks to seconds.
+pub fn ktime_to_seconds(ticks: i64) -> f64 {
+    ticks.to_f64() / 46_186_158_000.0
+}
+
+/// Converts seconds to FBX KTime ticks, rounding to the nearest tick.
+pub fn seconds_to_ktime(seconds: f64) -> i64 {
+    (seconds * 46_186_158_000.0).round().to_i64()
+}
+
+/// Converts an ASCII object name (`A::B`) into binary FBX form (`A\0\1B`).
+pub fn object_name_to_binary(name: str) -> str {
+    let out: str = ""
+    let at: u64 = 0
+    let run: u64 = 0
+    while at < name.len() {
+        if name.byte(at) == ':' && at + 1u64 < name.len() && name.byte(at + 1u64) == ':' {
+            if at > run { out.push(name[run..at]) }
+            out.push("\0\x01")
+            at += 2u64
+            run = at
+            continue
+        }
+        at += 1u64
+    }
+    if run < name.len() { out.push(name[run..name.len()]) }
+    out
+}
+
+/// Converts a binary object name (`A\0\1B`) into ASCII FBX form (`A::B`).
+pub fn object_name_to_ascii(name: str) -> str {
+    let out: str = ""
+    let at: u64 = 0
+    let run: u64 = 0
+    while at + 1u64 < name.len() {
+        if name.byte(at) == 0 && name.byte(at + 1u64) == 1 {
+            if at > run { out.push(name[run..at]) }
+            out.push("::")
+            at += 2u64
+            run = at
+            continue
+        }
+        at += 1u64
+    }
+    if run < name.len() { out.push(name[run..name.len()]) }
+    out
+}
+
+/// Compresses `bytes` into an RFC 1950 zlib stream for an FBX compressed array.
+priv fn compress_zlib(bytes: [u8]) -> Vec<u8> {
+    std.compress.deflate.deflate_zlib(bytes)
+}
+
+/// Decompresses an RFC 1950 zlib stream with a hard `max_out` byte bound, mapping deflate failures.
+priv fn decompress_zlib(input: [u8], max_out: u64, at: u64) -> Vec<u8> fails { Error } {
+    let opts: std.compress.deflate.Options = std.compress.deflate.Options {
+        max_out
+        size_hint: 0u64
+    }
+    try {
+        std.compress.deflate.inflate_zlib(input, opts)?
+    } catch {
+        std.compress.deflate.Error.OutputTooLarge => fail Error.binary(.DecompressedTooLarge { max: max_out }, at),
+        std.compress.deflate.Error.Malformed => fail Error.binary(.InvalidZlib, at),
+        std.compress.deflate.Error.Truncated => fail Error.binary(.InvalidZlib, at),
+        std.compress.deflate.Error.ChecksumMismatch => fail Error.binary(.InvalidZlib, at),
+        std.compress.deflate.Error.BlockLimit => fail Error.binary(.InvalidZlib, at),
+        std.compress.deflate.Error.UnsupportedDictionary => fail Error.binary(.InvalidZlib, at),
+    }
+}

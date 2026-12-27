@@ -1,0 +1,732 @@
+/// FBX 7.x ASCII parser and formatter for `blood/ba-fbx`.
+namespace ba.fbx
+
+priv const HEX_DIGITS: str = "0123456789abcdef"
+
+@derive(Copy)
+priv struct ParseState {
+    priv pos: u64 = 0
+    priv line: u64 = 1
+    priv column: u64 = 1
+    priv nodes: u64 = 0
+}
+
+@inline
+priv fn is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == 0x0bu8 || b == 0x0cu8
+}
+
+@inline
+priv fn is_name_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+@inline
+priv fn is_name_char(b: u8) -> bool {
+    is_name_start(b) || (b >= '0' && b <= '9') || b == '-'
+}
+
+@inline
+priv fn is_token_delim(b: u8) -> bool {
+    is_ws(b) || b == ',' || b == '{' || b == '}' || b == ';' || b == ':' || b == '"' || b == '*'
+}
+
+priv fn advance(data: [u8], mut st: ParseState) {
+    let at = st.pos
+    if at >= data.len { return }
+    let b = data[at]
+    if b == '\r' {
+        st.line += 1u64
+        st.column = 1u64
+    } else if b == '\n' {
+        if at > 0u64 && data[at - 1u64] == '\r' {
+            st.column = 1u64
+        } else {
+            st.line += 1u64
+            st.column = 1u64
+        }
+    } else {
+        st.column += 1u64
+    }
+    st.pos = at + 1u64
+}
+
+priv fn skip_trivia(data: [u8], mut st: ParseState) {
+    while st.pos < data.len {
+        let b = data[st.pos]
+        if is_ws(b) {
+            advance(data, mut st)
+        } else if b == ';' {
+            while st.pos < data.len {
+                let c = data[st.pos]
+                if c == '\r' || c == '\n' { break }
+                advance(data, mut st)
+            }
+        } else {
+            break
+        }
+    }
+}
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10u8) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10u8) }
+    .None
+}
+
+priv fn parse_quoted(data: [u8], mut st: ParseState, limits: Limits) -> Vec<u8> fails { Error } {
+    let open_line = st.line
+    let open_col = st.column
+    advance(data, mut st)
+    let out = std.bytes.Bytes.new()
+    while true {
+        if st.pos >= data.len {
+            fail Error.ascii(.UnterminatedString, open_line, open_col)
+        }
+        let b = data[st.pos]
+        if b == '"' {
+            advance(data, mut st)
+            break
+        }
+        if b == '\r' || b == '\n' {
+            fail Error.ascii(.UnterminatedString, open_line, open_col)
+        }
+        if b == '\\' {
+            advance(data, mut st)
+            if st.pos >= data.len {
+                fail Error.ascii(.UnterminatedString, open_line, open_col)
+            }
+            let e = data[st.pos]
+            if e == 'n' {
+                out.push_byte(10u8)
+                advance(data, mut st)
+            } else if e == 'r' {
+                out.push_byte(13u8)
+                advance(data, mut st)
+            } else if e == 't' {
+                out.push_byte(9u8)
+                advance(data, mut st)
+            } else if e == '0' {
+                out.push_byte(0u8)
+                advance(data, mut st)
+            } else if e == 'b' {
+                out.push_byte(8u8)
+                advance(data, mut st)
+            } else if e == 'f' {
+                out.push_byte(12u8)
+                advance(data, mut st)
+            } else if e == 'x' {
+                advance(data, mut st)
+                if st.pos + 1u64 >= data.len {
+                    fail Error.ascii(.InvalidSyntax, st.line, st.column)
+                }
+                let .Some(hi) = hex_nibble(data[st.pos]) else {
+                    fail Error.ascii(.InvalidSyntax, st.line, st.column)
+                }
+                let .Some(lo) = hex_nibble(data[st.pos + 1u64]) else {
+                    fail Error.ascii(.InvalidSyntax, st.line, st.column)
+                }
+                out.push_byte((hi << 4u8) | lo)
+                advance(data, mut st)
+                advance(data, mut st)
+            } else if e == '\r' || e == '\n' {
+                fail Error.ascii(.UnterminatedString, open_line, open_col)
+            } else {
+                out.push_byte(e)
+                advance(data, mut st)
+            }
+        } else {
+            out.push_byte(b)
+            advance(data, mut st)
+        }
+    }
+    let n = out.len()
+    if n > limits.max_string_bytes {
+        fail Error.ascii(.StringLimit { len: n, max: limits.max_string_bytes }, open_line, open_col)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn parse_integer_property(data: [u8], mut st: ParseState) -> Property fails { Error } {
+    let start = st.pos
+    let line = st.line
+    let col = st.column
+    while st.pos < data.len && !is_token_delim(data[st.pos]) {
+        advance(data, mut st)
+    }
+    let tok = data[start..st.pos]
+    if tok.len() == 0u64 {
+        fail Error.ascii(.InvalidSyntax, line, col)
+    }
+    if tok.len() == 1u64 {
+        let c = tok[0]
+        if c == 'T' || c == 'Y' { return Property.Bool(true) }
+        if c == 'F' || c == 'N' { return Property.Bool(false) }
+    }
+    let is_float = false
+    let i = 0u64
+    while i < tok.len() {
+        let b = tok[i]
+        if b == '.' || b == 'e' || b == 'E' { is_float = true }
+        i += 1u64
+    }
+    if is_float {
+        let v = std.num.parse_f64_bytes(tok) catch {
+            std.Malformed { .. } => fail Error.ascii(.InvalidNumber, line, col),
+        }
+        if !v.is_finite() {
+            fail Error.ascii(.InvalidNumber, line, col)
+        }
+        return Property.F64(v)
+    }
+    let v = std.num.parse_i64_bytes(tok) catch {
+        std.Malformed { .. } => fail Error.ascii(.InvalidNumber, line, col),
+        std.Overflow { .. } => fail Error.ascii(.InvalidNumber, line, col),
+    }
+    if v >= std.i32.MIN.to_i64() && v <= std.i32.MAX.to_i64() {
+        Property.I32(v.to_i32())
+    } else {
+        Property.I64(v)
+    }
+}
+
+priv fn parse_array(data: [u8], mut st: ParseState, limits: Limits) -> Property fails { Error } {
+    let line = st.line
+    let col = st.column
+    advance(data, mut st)
+    let count_start = st.pos
+    while st.pos < data.len {
+        let b = data[st.pos]
+        if b >= '0' && b <= '9' { advance(data, mut st) } else { break }
+    }
+    if st.pos == count_start {
+        fail Error.ascii(.InvalidNumber, line, col)
+    }
+    let count_tok = data[count_start..st.pos]
+    let count_str = std.text.from_utf8_slice(count_tok) catch {
+        std.Malformed { .. } => fail Error.ascii(.InvalidNumber, line, col),
+    }
+    let count = std.num.parse_u64(count_str) catch {
+        std.Malformed { .. } => fail Error.ascii(.InvalidNumber, line, col),
+        std.Overflow { .. } => fail Error.ascii(.ArrayLimit { len: std.u64.MAX, max: limits.max_array_len }, line, col),
+    }
+    if count > limits.max_array_len {
+        fail Error.ascii(.ArrayLimit { len: count, max: limits.max_array_len }, line, col)
+    }
+    skip_trivia(data, mut st)
+    if st.pos >= data.len || data[st.pos] != '{' {
+        fail Error.ascii(.InvalidSyntax, st.line, st.column)
+    }
+    advance(data, mut st)
+    skip_trivia(data, mut st)
+    if st.pos >= data.len || data[st.pos] != 'a' {
+        fail Error.ascii(.InvalidSyntax, st.line, st.column)
+    }
+    advance(data, mut st)
+    skip_trivia(data, mut st)
+    if st.pos >= data.len || data[st.pos] != ':' {
+        fail Error.ascii(.InvalidSyntax, st.line, st.column)
+    }
+    advance(data, mut st)
+    let elems: Vec<Property> = []
+    let need_comma = false
+    loop {
+        skip_trivia(data, mut st)
+        if st.pos >= data.len {
+            fail Error.ascii(.InvalidSyntax, st.line, st.column)
+        }
+        if data[st.pos] == '}' {
+            advance(data, mut st)
+            break
+        }
+        if need_comma {
+            if data[st.pos] != ',' {
+                fail Error.ascii(.InvalidSyntax, st.line, st.column)
+            }
+            advance(data, mut st)
+            skip_trivia(data, mut st)
+            if st.pos >= data.len {
+                fail Error.ascii(.InvalidSyntax, st.line, st.column)
+            }
+            if data[st.pos] == '}' {
+                fail Error.ascii(.InvalidSyntax, st.line, st.column)
+            }
+        }
+        if data[st.pos] == '"' {
+            fail Error.ascii(.InvalidSyntax, st.line, st.column)
+        }
+        let elem = parse_integer_property(data, mut st)?
+        elems.push(move elem)
+        let n = elems.len()
+        if n > limits.max_array_len {
+            fail Error.ascii(.ArrayLimit { len: n, max: limits.max_array_len }, line, col)
+        }
+        if n > count {
+            fail Error.ascii(.InvalidSyntax, st.line, st.column)
+        }
+        need_comma = true
+    }
+    if elems.len() != count {
+        fail Error.ascii(.InvalidSyntax, st.line, st.column)
+    }
+    let any_bool = false
+    let any_int = false
+    let any_float = false
+    let any_i64 = false
+    for p in elems {
+        let k = Property.kind(p)
+        if k is .Bool {
+            any_bool = true
+        } else if k is .I32 {
+            any_int = true
+        } else if k is .I64 {
+            any_int = true
+            any_i64 = true
+        } else if k is .F64 {
+            any_float = true
+        } else {
+            fail Error.ascii(.InvalidSyntax, line, col)
+        }
+    }
+    if any_bool && (any_int || any_float) {
+        fail Error.ascii(.InvalidSyntax, line, col)
+    }
+    if any_float {
+        let out: Vec<f64> = []
+        for p in elems {
+            let k = Property.kind(p)
+            if k is .I32 {
+                let .Some(v) = Property.as_i32(p) else { fail Error.ascii(.InvalidSyntax, line, col) }
+                out.push(v.to_f64())
+            } else if k is .I64 {
+                let .Some(v) = Property.as_i64(p) else { fail Error.ascii(.InvalidSyntax, line, col) }
+                out.push(v.to_f64())
+            } else if k is .F64 {
+                let .Some(v) = Property.as_f64(p) else { fail Error.ascii(.InvalidSyntax, line, col) }
+                out.push(v)
+            } else {
+                fail Error.ascii(.InvalidSyntax, line, col)
+            }
+        }
+        return Property.F64Array(move out)
+    }
+    if any_bool {
+        let out: Vec<bool> = []
+        for p in elems {
+            let .Some(v) = Property.as_bool(p) else { fail Error.ascii(.InvalidSyntax, line, col) }
+            out.push(v)
+        }
+        return Property.BoolArray(move out)
+    }
+    if any_i64 {
+        let out: Vec<i64> = []
+        for p in elems {
+            let .Some(v) = Property.as_i64(p) else { fail Error.ascii(.InvalidSyntax, line, col) }
+            out.push(v)
+        }
+        return Property.I64Array(move out)
+    }
+    let out: Vec<i32> = []
+    for p in elems {
+        let .Some(v) = Property.as_i32(p) else { fail Error.ascii(.InvalidSyntax, line, col) }
+        out.push(v)
+    }
+    Property.I32Array(move out)
+}
+
+priv fn parse_property(data: [u8], mut st: ParseState, limits: Limits) -> Property fails { Error } {
+    let line = st.line
+    let col = st.column
+    let b = data[st.pos]
+    if b == '"' {
+        let raw = parse_quoted(data, mut st, limits)?
+        let text = std.text.from_utf8(raw) catch {
+            std.Malformed { .. } => fail Error.ascii(.InvalidUtf8, line, col),
+        }
+        return Property.String(object_name_to_binary(text))
+    }
+    if b == 'R' && st.pos + 1u64 < data.len && data[st.pos + 1u64] == '"' {
+        advance(data, mut st)
+        let raw = parse_quoted(data, mut st, limits)?
+        return Property.Raw(move raw)
+    }
+    if b == '*' {
+        return parse_array(data, mut st, limits)?
+    }
+    parse_integer_property(data, mut st)?
+}
+
+priv fn looks_like_property(data: [u8], st: ParseState) -> bool {
+    if st.pos >= data.len { return false }
+    let b = data[st.pos]
+    if b == '"' || b == '*' { return true }
+    if b == 'R' && st.pos + 1u64 < data.len && data[st.pos + 1u64] == '"' { return true }
+    if b == '-' || b == '+' || b == '.' || (b >= '0' && b <= '9') { return true }
+    if b == 'T' || b == 'F' || b == 'Y' || b == 'N' {
+        let next = st.pos + 1u64
+        if next < data.len && is_name_char(data[next]) { return false }
+        let j = next
+        while j < data.len && (data[j] == ' ' || data[j] == '\t') { j += 1u64 }
+        if j < data.len && data[j] == ':' { return false }
+        return true
+    }
+    false
+}
+
+priv fn parse_node(data: [u8], mut st: ParseState, depth: u64, limits: Limits) -> Node fails { Error } {
+    skip_trivia(data, mut st)
+    if depth > limits.max_depth {
+        fail Error.ascii(.DepthLimit { max: limits.max_depth }, st.line, st.column)
+    }
+    if st.nodes >= limits.max_nodes {
+        fail Error.ascii(.NodeLimit { max: limits.max_nodes }, st.line, st.column)
+    }
+    st.nodes += 1u64
+    if st.pos >= data.len || !is_name_start(data[st.pos]) {
+        fail Error.ascii(.InvalidSyntax, st.line, st.column)
+    }
+    let name_start = st.pos
+    let line = st.line
+    let col = st.column
+    while st.pos < data.len && is_name_char(data[st.pos]) {
+        advance(data, mut st)
+    }
+    let name_bytes = data[name_start..st.pos]
+    let name = std.text.from_utf8_slice(name_bytes) catch {
+        std.Malformed { .. } => fail Error.ascii(.InvalidUtf8, line, col),
+    }
+    skip_trivia(data, mut st)
+    if st.pos >= data.len || data[st.pos] != ':' {
+        fail Error.ascii(.InvalidSyntax, st.line, st.column)
+    }
+    advance(data, mut st)
+    let node = Node.new(name)
+    let first = true
+    loop {
+        skip_trivia(data, mut st)
+        if st.pos >= data.len { break }
+        let b = data[st.pos]
+        if b == '{' || b == '}' { break }
+        if !first {
+            if b != ',' { break }
+            advance(data, mut st)
+            skip_trivia(data, mut st)
+            if st.pos >= data.len {
+                fail Error.ascii(.InvalidSyntax, st.line, st.column)
+            }
+            if !looks_like_property(data, st) {
+                fail Error.ascii(.InvalidSyntax, st.line, st.column)
+            }
+        }
+        if !looks_like_property(data, st) { break }
+        let prop = parse_property(data, mut st, limits)?
+        node.push_property(move prop)
+        first = false
+    }
+    if st.pos < data.len && data[st.pos] == '{' {
+        advance(data, mut st)
+        loop {
+            skip_trivia(data, mut st)
+            if st.pos >= data.len {
+                fail Error.ascii(.InvalidSyntax, st.line, st.column)
+            }
+            if data[st.pos] == '}' {
+                advance(data, mut st)
+                break
+            }
+            let child = parse_node(data, mut st, depth + 1u64, limits)?
+            node.push_child(move child)
+        }
+    }
+    node
+}
+
+priv fn node_first_i64(node: Node) -> Option<i64> {
+    for p in node.properties {
+        return Property.as_i64(p)
+    }
+    .None
+}
+
+priv fn find_version(doc: Document) -> Option<i64> {
+    for node in doc.nodes {
+        if node.name == "FBXVersion" {
+            return node_first_i64(node)
+        }
+        if node.name == "FBXHeaderExtension" {
+            for child in node.children {
+                if child.name == "FBXVersion" {
+                    return node_first_i64(child)
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Parses FBX 7.x ASCII text into a [[Document]], enforcing `limits` on input bytes, depth,
+/// node count, arrays, and strings. Fails `Error.InvalidUtf8` on non-UTF-8 input.
+pub fn parse_ascii(bytes: [u8], limits: Limits) -> Document fails { Error } {
+    if bytes.len() > limits.max_bytes {
+        fail Error.ascii(.InputTooLarge { size: bytes.len(), max: limits.max_bytes }, 1u64, 1u64)
+    }
+    std.bytes.validate_utf8(bytes) catch {
+        std.Malformed { .. } => fail Error.ascii(.InvalidUtf8, 1u64, 1u64),
+    }
+    let st = ParseState {}
+    let doc = Document.new(VERSION_7_4)
+    while true {
+        skip_trivia(bytes, mut st)
+        if st.pos >= bytes.len { break }
+        if bytes[st.pos] == '}' {
+            fail Error.ascii(.InvalidSyntax, st.line, st.column)
+        }
+        let node = parse_node(bytes, mut st, 1u64, limits)?
+        doc.push_node(move node)
+    }
+    if find_version(doc) is .Some(v) {
+        if v < 0i64 || v > std.u32.MAX.to_i64() {
+            fail Error.ascii(.InvalidSyntax, 1u64, 1u64)
+        }
+        let version = v.to_u32()
+        if version < MIN_VERSION || version > MAX_VERSION {
+            fail Error.ascii(.UnsupportedVersion { version }, 1u64, 1u64)
+        }
+        doc.version = version
+    }
+    doc
+}
+
+priv fn push_indent(mut out: str, depth: u64) {
+    let i = 0u64
+    while i < depth {
+        out.push("\t")
+        i += 1u64
+    }
+}
+
+priv fn push_hex_byte(mut out: str, b: u8) {
+    out.push("\\x")
+    let hi = (b >> 4u8) & 15u8
+    let lo = b & 15u8
+    let hi_idx = hi.to_u64()
+    let lo_idx = lo.to_u64()
+    out.push(HEX_DIGITS[hi_idx..hi_idx + 1u64])
+    out.push(HEX_DIGITS[lo_idx..lo_idx + 1u64])
+}
+
+priv fn format_string(mut out: str, s: str) {
+    let mapped = object_name_to_ascii(s)
+    out.push("\"")
+    let run = 0u64
+    let i = 0u64
+    while i < mapped.len() {
+        let b = mapped.byte(i)
+        let special = b == '"' || b == '\\' || b == '\n' || b == '\r' || b == '\t' || b == 0u8 || b < 0x20u8 || b == 0x7fu8
+        if special {
+            if i > run { out.push(mapped[run..i]) }
+            if b == '"' {
+                out.push("\\\"")
+            } else if b == '\\' {
+                out.push("\\\\")
+            } else if b == '\n' {
+                out.push("\\n")
+            } else if b == '\r' {
+                out.push("\\r")
+            } else if b == '\t' {
+                out.push("\\t")
+            } else if b == 0u8 {
+                out.push("\\0")
+            } else {
+                push_hex_byte(mut out, b)
+            }
+            run = i + 1u64
+        }
+        i += 1u64
+    }
+    if run < mapped.len() { out.push(mapped[run..mapped.len()]) }
+    out.push("\"")
+}
+
+priv fn format_raw(mut out: str, bytes: [u8]) {
+    out.push("R\"")
+    let i = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == '"' {
+            out.push("\\\"")
+        } else if b == '\\' {
+            out.push("\\\\")
+        } else if b >= 0x20u8 && b < 0x7fu8 {
+            std.text.push_byte(mut out, b)
+        } else {
+            push_hex_byte(mut out, b)
+        }
+        i += 1u64
+    }
+    out.push("\"")
+}
+
+priv fn format_float(mut out: str, v: f64) {
+    out.push(std.text.show(v))
+}
+
+priv fn format_float32(mut out: str, v: f32) {
+    out.push(std.text.show(v))
+}
+
+priv fn format_property(mut out: str, p: Property, depth: u64) {
+    let k = Property.kind(p)
+    match k {
+        .Bool => {
+            let .Some(v) = Property.as_bool(p) else { return }
+            out.push(if v { "T" } else { "F" })
+        },
+        .I16 => {
+            let .Some(v) = Property.as_i64(p) else { return }
+            out.push_i64(v)
+        },
+        .I32 => {
+            let .Some(v) = Property.as_i64(p) else { return }
+            out.push_i64(v)
+        },
+        .I64 => {
+            let .Some(v) = Property.as_i64(p) else { return }
+            out.push_i64(v)
+        },
+        .F32 => {
+            let .Some(v) = Property.as_f64(p) else { return }
+            format_float32(mut out, v.to_f32())
+        },
+        .F64 => {
+            let .Some(v) = Property.as_f64(p) else { return }
+            format_float(mut out, v)
+        },
+        .String => {
+            let .Some(s) = Property.as_str_view(p) else { return }
+            format_string(mut out, s)
+        },
+        .Raw => {
+            let .Some(b) = Property.as_bytes(p) else { return }
+            format_raw(mut out, b)
+        },
+        .BoolArray => {
+            let .Some(b) = Property.as_bool_array(p) else { return }
+            out.push("*")
+            out.push_u64(b.len())
+            out.push(" {\n")
+            push_indent(mut out, depth + 1u64)
+            out.push("a: ")
+            let i = 0u64
+            while i < b.len() {
+                if i > 0u64 { out.push(",") }
+                out.push(if b[i] { "T" } else { "F" })
+                i += 1u64
+            }
+            out.push("\n")
+            push_indent(mut out, depth)
+            out.push("}")
+        },
+        .I32Array => {
+            let .Some(a) = Property.as_i32_array(p) else { return }
+            out.push("*")
+            out.push_u64(a.len())
+            out.push(" {\n")
+            push_indent(mut out, depth + 1u64)
+            out.push("a: ")
+            let i = 0u64
+            while i < a.len() {
+                if i > 0u64 { out.push(",") }
+                out.push_i64(a[i].to_i64())
+                i += 1u64
+            }
+            out.push("\n")
+            push_indent(mut out, depth)
+            out.push("}")
+        },
+        .I64Array => {
+            let .Some(a) = Property.as_i64_array(p) else { return }
+            out.push("*")
+            out.push_u64(a.len())
+            out.push(" {\n")
+            push_indent(mut out, depth + 1u64)
+            out.push("a: ")
+            let i = 0u64
+            while i < a.len() {
+                if i > 0u64 { out.push(",") }
+                out.push_i64(a[i])
+                i += 1u64
+            }
+            out.push("\n")
+            push_indent(mut out, depth)
+            out.push("}")
+        },
+        .F32Array => {
+            let .Some(a) = Property.as_f32_array(p) else { return }
+            out.push("*")
+            out.push_u64(a.len())
+            out.push(" {\n")
+            push_indent(mut out, depth + 1u64)
+            out.push("a: ")
+            let i = 0u64
+            while i < a.len() {
+                if i > 0u64 { out.push(",") }
+                format_float32(mut out, a[i])
+                i += 1u64
+            }
+            out.push("\n")
+            push_indent(mut out, depth)
+            out.push("}")
+        },
+        .F64Array => {
+            let .Some(a) = Property.as_f64_array(p) else { return }
+            out.push("*")
+            out.push_u64(a.len())
+            out.push(" {\n")
+            push_indent(mut out, depth + 1u64)
+            out.push("a: ")
+            let i = 0u64
+            while i < a.len() {
+                if i > 0u64 { out.push(",") }
+                format_float(mut out, a[i])
+                i += 1u64
+            }
+            out.push("\n")
+            push_indent(mut out, depth)
+            out.push("}")
+        },
+    }
+}
+
+priv fn format_node(mut out: str, node: Node, depth: u64) {
+    push_indent(mut out, depth)
+    out.push(node.name)
+    out.push(":")
+    let i = 0u64
+    while i < node.properties.len() {
+        if i == 0u64 { out.push(" ") } else { out.push(", ") }
+        format_property(mut out, node.properties[i], depth)
+        i += 1u64
+    }
+    if node.children.len() > 0u64 {
+        out.push(" {\n")
+        for child in node.children {
+            format_node(mut out, child, depth + 1u64)
+        }
+        push_indent(mut out, depth)
+        out.push("}\n")
+    } else {
+        out.push("\n")
+    }
+}
+
+/// Formats `doc` as FBX 7.x ASCII text; arrays and nested nodes use tab indentation, and
+/// binary object names (`\0\x01`) are written as `::`.
+pub fn format_ascii(doc: Document) -> str {
+    let out: str = ""
+    for node in doc.nodes {
+        format_node(mut out, node, 0u64)
+    }
+    out
+}

@@ -1,0 +1,664 @@
+/// FBX 7.x binary reader and writer: 32-bit records below version 7500, 64-bit records from
+/// 7500, all 13 property types, uncompressed and zlib-compressed arrays, footer validation, and
+/// magic auto-detection for [[decode]].
+namespace ba.fbx
+
+priv const FOOTER_ID: [u8; 16] = [
+    0xFAu8, 0xBCu8, 0xABu8, 0x09u8, 0xD0u8, 0xC8u8, 0xD4u8, 0x66u8,
+    0xB1u8, 0x76u8, 0xFBu8, 0x83u8, 0x1Cu8, 0xF7u8, 0x26u8, 0x7Eu8,
+]
+
+priv const FOOTER_MAGIC: [u8; 16] = [
+    0xF8u8, 0x5Au8, 0x8Cu8, 0x6Au8, 0xDEu8, 0xF5u8, 0xD9u8, 0x7Eu8,
+    0xECu8, 0xE9u8, 0x0Cu8, 0xE3u8, 0x75u8, 0x8Fu8, 0x29u8, 0x0Bu8,
+]
+
+priv struct Decoder {
+    priv bytes: [u8]
+    priv version: u32
+    priv limits: Limits
+    priv nodes: u64
+}
+
+@derive(Copy)
+priv struct Header {
+    priv end_offset: u64
+    priv num_props: u64
+    priv props_len: u64
+    priv name_len: u8
+}
+
+priv struct ArrayData {
+    priv count: u64
+    priv data: Vec<u8>
+}
+
+@inline
+priv fn header_len(version: u32) -> u64 {
+    if version >= VERSION_7_5 { 25u64 } else { 13u64 }
+}
+
+@inline
+priv fn field_len(version: u32) -> u64 {
+    if version >= VERSION_7_5 { 8u64 } else { 4u64 }
+}
+
+@inline
+priv fn need_bytes(d: Decoder, at: u64, count: u64) fails { Error } {
+    if at > d.bytes.len() || count > d.bytes.len() - at {
+        fail Error.binary(.Truncated, at)
+    }
+}
+
+@inline
+priv fn need_region(d: Decoder, at: u64, count: u64, region_end: u64) fails { Error } {
+    need_bytes(d, at, count)?
+    if at > region_end || count > region_end - at {
+        fail Error.binary(.InvalidNodeRecord, at)
+    }
+}
+
+priv fn utf8_file(d: Decoder, at: u64, len: u64) -> str fails { Error } {
+    need_bytes(d, at, len)?
+    let slice: [u8] = d.bytes[at..at + len]
+    try {
+        std.text.from_utf8_slice(slice)?
+    } catch {
+        std.Malformed { .. } => fail Error.binary(.InvalidUtf8, at),
+    }
+}
+
+priv fn utf8_region(d: Decoder, at: u64, len: u64, region_end: u64) -> str fails { Error } {
+    need_region(d, at, len, region_end)?
+    let slice: [u8] = d.bytes[at..at + len]
+    try {
+        std.text.from_utf8_slice(slice)?
+    } catch {
+        std.Malformed { .. } => fail Error.binary(.InvalidUtf8, at),
+    }
+}
+
+priv fn read_u8_in(d: Decoder, mut pos: u64, region_end: u64) -> u8 fails { Error } {
+    need_region(d, pos, 1u64, region_end)?
+    let v: u8 = d.bytes[pos]
+    pos += 1u64
+    v
+}
+
+priv fn read_u16_le_in(d: Decoder, mut pos: u64, region_end: u64) -> u16 fails { Error } {
+    need_region(d, pos, 2u64, region_end)?
+    let v: u16 = std.bytes.load_u16_le(d.bytes, pos)
+    pos += 2u64
+    v
+}
+
+priv fn read_u32_le_in(d: Decoder, mut pos: u64, region_end: u64) -> u32 fails { Error } {
+    need_region(d, pos, 4u64, region_end)?
+    let v: u32 = std.bytes.load_u32_le(d.bytes, pos)
+    pos += 4u64
+    v
+}
+
+priv fn read_u64_le_in(d: Decoder, mut pos: u64, region_end: u64) -> u64 fails { Error } {
+    need_region(d, pos, 8u64, region_end)?
+    let v: u64 = std.bytes.load_u64_le(d.bytes, pos)
+    pos += 8u64
+    v
+}
+
+priv fn read_header(d: Decoder, mut pos: u64) -> Header fails { Error } {
+    let start: u64 = pos
+    let wide: bool = d.version >= VERSION_7_5
+    let field: u64 = field_len(d.version)
+    let size: u64 = header_len(d.version)
+    need_bytes(d, start, size)?
+    let end_offset: u64 = if wide {
+        std.bytes.load_u64_le(d.bytes, start)
+    } else {
+        std.bytes.load_u32_le(d.bytes, start).to_u64()
+    }
+    let num_props: u64 = if wide {
+        std.bytes.load_u64_le(d.bytes, start + 8u64)
+    } else {
+        std.bytes.load_u32_le(d.bytes, start + 4u64).to_u64()
+    }
+    let props_len: u64 = if wide {
+        std.bytes.load_u64_le(d.bytes, start + 16u64)
+    } else {
+        std.bytes.load_u32_le(d.bytes, start + 8u64).to_u64()
+    }
+    let name_len: u8 = d.bytes[start + (field * 3u64)]
+    pos = start + size
+    if end_offset == 0u64 {
+        if num_props != 0u64 || props_len != 0u64 || name_len != 0u8 {
+            fail Error.binary(.InvalidNodeRecord, start)
+        }
+    }
+    Header { end_offset, num_props, props_len, name_len }
+}
+
+priv fn parse_array_data(d: Decoder, mut pos: u64, region_end: u64, elem_size: u64, prop_at: u64) -> ArrayData fails { Error } {
+    let len: u64 = read_u32_le_in(d, mut pos, region_end)?.to_u64()
+    if len > d.limits.max_array_len {
+        fail Error.binary(.ArrayLimit { len, max: d.limits.max_array_len }, prop_at)
+    }
+    let enc_at: u64 = pos
+    let encoding: u32 = read_u32_le_in(d, mut pos, region_end)?
+    let comp_len: u64 = read_u32_le_in(d, mut pos, region_end)?.to_u64()
+    let expected: u64 = len * elem_size
+    if encoding == 0u32 {
+        if comp_len != expected {
+            fail Error.binary(.InvalidNodeRecord, enc_at)
+        }
+        need_region(d, pos, comp_len, region_end)?
+        let data: Vec<u8> = d.bytes[pos..pos + comp_len].to_vec()
+        pos += comp_len
+        return ArrayData { count: len, data }
+    }
+    if encoding == 1u32 {
+        if expected > d.limits.max_decompressed_bytes {
+            fail Error.binary(.DecompressedTooLarge { max: d.limits.max_decompressed_bytes }, enc_at)
+        }
+        need_region(d, pos, comp_len, region_end)?
+        let input: [u8] = d.bytes[pos..pos + comp_len]
+        let data: Vec<u8> = decompress_zlib(input, d.limits.max_decompressed_bytes, pos)?
+        pos += comp_len
+        if data.len() != expected {
+            fail Error.binary(.InvalidZlib, enc_at)
+        }
+        return ArrayData { count: len, data }
+    }
+    fail Error.binary(.InvalidCompression { encoding }, enc_at)
+}
+
+priv fn parse_binary_property(d: Decoder, mut pos: u64, region_end: u64) -> Property fails { Error } {
+    let prop_at: u64 = pos
+    let code: u8 = read_u8_in(d, mut pos, region_end)?
+    let .Some(kind) = PropertyKind.from_binary_code(code) else {
+        fail Error.binary(.InvalidPropertyType { code }, prop_at)
+    }
+    match kind {
+        .Bool => .Bool(read_u8_in(d, mut pos, region_end)? != 0u8),
+        .I16 => .I16(read_u16_le_in(d, mut pos, region_end)?.to_i16()),
+        .I32 => .I32(read_u32_le_in(d, mut pos, region_end)?.to_i32()),
+        .I64 => .I64(read_u64_le_in(d, mut pos, region_end)?.to_i64()),
+        .F32 => .F32(std.f32.from_bits(read_u32_le_in(d, mut pos, region_end)?)),
+        .F64 => .F64(std.f64.from_bits(read_u64_le_in(d, mut pos, region_end)?)),
+        .String => {
+            let len: u64 = read_u32_le_in(d, mut pos, region_end)?.to_u64()
+            if len > d.limits.max_string_bytes {
+                fail Error.binary(.StringLimit { len, max: d.limits.max_string_bytes }, pos)
+            }
+            let s: str = utf8_region(d, pos, len, region_end)?
+            pos += len
+            .String(s)
+        },
+        .Raw => {
+            let len: u64 = read_u32_le_in(d, mut pos, region_end)?.to_u64()
+            if len > d.limits.max_string_bytes {
+                fail Error.binary(.StringLimit { len, max: d.limits.max_string_bytes }, pos)
+            }
+            need_region(d, pos, len, region_end)?
+            let b: Vec<u8> = d.bytes[pos..pos + len].to_vec()
+            pos += len
+            .Raw(b)
+        },
+        .BoolArray => {
+            let ad: ArrayData = parse_array_data(d, mut pos, region_end, 1u64, prop_at)?
+            let v: Vec<bool> = Vec.with_capacity<bool>(ad.count)
+            let i: u64 = 0u64
+            while i < ad.count {
+                v.push(ad.data[i] != 0u8)
+                i += 1u64
+            }
+            .BoolArray(v)
+        },
+        .I32Array => {
+            let ad: ArrayData = parse_array_data(d, mut pos, region_end, 4u64, prop_at)?
+            let v: Vec<i32> = Vec.with_capacity<i32>(ad.count)
+            let src: [u8] = ad.data.view_of()
+            let i: u64 = 0u64
+            while i < ad.count {
+                v.push(std.bytes.load_i32_le(src, i * 4u64))
+                i += 1u64
+            }
+            .I32Array(v)
+        },
+        .I64Array => {
+            let ad: ArrayData = parse_array_data(d, mut pos, region_end, 8u64, prop_at)?
+            let v: Vec<i64> = Vec.with_capacity<i64>(ad.count)
+            let src: [u8] = ad.data.view_of()
+            let i: u64 = 0u64
+            while i < ad.count {
+                v.push(std.bytes.load_i64_le(src, i * 8u64))
+                i += 1u64
+            }
+            .I64Array(v)
+        },
+        .F32Array => {
+            let ad: ArrayData = parse_array_data(d, mut pos, region_end, 4u64, prop_at)?
+            let v: Vec<f32> = Vec.with_capacity<f32>(ad.count)
+            let src: [u8] = ad.data.view_of()
+            let i: u64 = 0u64
+            while i < ad.count {
+                v.push(std.f32.from_bits(std.bytes.load_u32_le(src, i * 4u64)))
+                i += 1u64
+            }
+            .F32Array(v)
+        },
+        .F64Array => {
+            let ad: ArrayData = parse_array_data(d, mut pos, region_end, 8u64, prop_at)?
+            let v: Vec<f64> = Vec.with_capacity<f64>(ad.count)
+            let src: [u8] = ad.data.view_of()
+            let i: u64 = 0u64
+            while i < ad.count {
+                v.push(std.f64.from_bits(std.bytes.load_u64_le(src, i * 8u64)))
+                i += 1u64
+            }
+            .F64Array(v)
+        },
+    }
+}
+
+priv fn parse_body(mut d: Decoder, mut pos: u64, record_start: u64, h: Header, depth: u64) -> Node fails { Error } {
+    if depth > d.limits.max_depth {
+        fail Error.binary(.DepthLimit { max: d.limits.max_depth }, record_start)
+    }
+    d.nodes += 1u64
+    if d.nodes > d.limits.max_nodes {
+        fail Error.binary(.NodeLimit { max: d.limits.max_nodes }, record_start)
+    }
+    if h.name_len == 0u8 {
+        fail Error.binary(.InvalidNodeRecord, record_start)
+    }
+    let name_len: u64 = h.name_len.to_u64()
+    if name_len > d.limits.max_string_bytes {
+        fail Error.binary(.StringLimit { len: name_len, max: d.limits.max_string_bytes }, record_start)
+    }
+    let name: str = utf8_file(d, pos, name_len)?
+    pos += name_len
+    if h.end_offset < pos {
+        fail Error.binary(.BackwardOffset { offset: h.end_offset }, record_start)
+    }
+    if h.end_offset > d.bytes.len() {
+        fail Error.binary(.OffsetOutOfRange { offset: h.end_offset }, record_start)
+    }
+    if h.props_len > h.end_offset - pos {
+        fail Error.binary(.InvalidNodeRecord, record_start)
+    }
+    let props_end: u64 = pos + h.props_len
+    let props: Vec<Property> = Vec.new()
+    let i: u64 = 0u64
+    while i < h.num_props {
+        let p: Property = parse_binary_property(d, mut pos, props_end)?
+        props.push(move p)
+        i += 1u64
+    }
+    if pos != props_end {
+        fail Error.binary(.InvalidNodeRecord, pos)
+    }
+    let children: Vec<Node> = Vec.new()
+    let child_header: u64 = header_len(d.version)
+    while pos < h.end_offset {
+        if h.end_offset - pos < child_header {
+            fail Error.binary(.InvalidNodeRecord, pos)
+        }
+        let child_start: u64 = pos
+        let ch: Header = read_header(d, mut pos)?
+        if ch.end_offset == 0u64 {
+            if pos != h.end_offset {
+                fail Error.binary(.InvalidNodeRecord, child_start)
+            }
+            return Node { name, properties: props, children }
+        }
+        if ch.end_offset > h.end_offset {
+            fail Error.binary(.InvalidNodeRecord, child_start)
+        }
+        let child: Node = parse_body(mut d, mut pos, child_start, ch, depth + 1u64)?
+        children.push(move child)
+    }
+    Node { name, properties: props, children }
+}
+
+priv fn parse_top(mut d: Decoder, mut pos: u64) -> Vec<Node> fails { Error } {
+    let out: Vec<Node> = Vec.new()
+    loop {
+        if pos >= d.bytes.len() {
+            fail Error.binary(.Truncated, pos)
+        }
+        let start: u64 = pos
+        let h: Header = read_header(d, mut pos)?
+        if h.end_offset == 0u64 {
+            return out
+        }
+        let node: Node = parse_body(mut d, mut pos, start, h, 1u64)?
+        out.push(move node)
+    }
+}
+
+priv fn bytes_eq_at(bytes: [u8], at: u64, want: [u8]) -> bool {
+    if at > bytes.len() || want.len() > bytes.len() - at {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < want.len() {
+        if bytes[at + i] != want[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn zeros_at(bytes: [u8], at: u64, count: u64) -> bool {
+    if at > bytes.len() || count > bytes.len() - at {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < count {
+        if bytes[at + i] != 0u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn parse_footer(d: Decoder, pos: u64) -> () fails { Error } {
+    let bytes: [u8] = d.bytes
+    let n: u64 = bytes.len()
+    if pos > n || n - pos < 161u64 {
+        fail Error.binary(.InvalidFooter, pos)
+    }
+    if !bytes_eq_at(bytes, pos, FOOTER_ID) {
+        fail Error.binary(.InvalidFooter, pos)
+    }
+    let at: u64 = pos + 16u64
+    if !zeros_at(bytes, at, 4u64) {
+        fail Error.binary(.InvalidFooter, at)
+    }
+    at += 4u64
+    let rem: u64 = at % 16u64
+    let pad: u64 = if rem == 0u64 { 16u64 } else { 16u64 - rem }
+    if !zeros_at(bytes, at, pad) {
+        fail Error.binary(.InvalidFooter, at)
+    }
+    at += pad
+    if at > n || n - at < 4u64 + 120u64 + 16u64 {
+        fail Error.binary(.InvalidFooter, at)
+    }
+    let footer_version: u32 = std.bytes.load_u32_le(bytes, at)
+    if footer_version != d.version {
+        fail Error.binary(.InvalidFooter, at)
+    }
+    at += 4u64
+    if !zeros_at(bytes, at, 120u64) {
+        fail Error.binary(.InvalidFooter, at)
+    }
+    at += 120u64
+    if !bytes_eq_at(bytes, at, FOOTER_MAGIC) {
+        fail Error.binary(.InvalidFooter, at)
+    }
+    at += 16u64
+    if at != n {
+        fail Error.binary(.TrailingData, at)
+    }
+}
+
+priv fn validate_magic(bytes: [u8]) fails { Error } {
+    let n: u64 = bytes.len()
+    let check_len: u64 = std.num.min(n, BINARY_MAGIC_LEN)
+    let i: u64 = 0u64
+    while i < check_len {
+        if bytes[i] != BINARY_MAGIC.byte(i) {
+            fail Error.binary(.InvalidMagic, i)
+        }
+        i += 1u64
+    }
+    if n < BINARY_MAGIC_LEN {
+        fail Error.binary(.Truncated, n)
+    }
+    if n < 23u64 {
+        fail Error.binary(.Truncated, n)
+    }
+    if bytes[21] != 0x1Au8 || bytes[22] != 0x00u8 {
+        fail Error.binary(.InvalidMagic, 21u64)
+    }
+    if n < BINARY_HEADER_LEN {
+        fail Error.binary(.Truncated, n)
+    }
+}
+
+/// Decodes a binary FBX 7.x file into its DOM, enforcing `limits`.
+pub fn decode_binary(bytes: [u8], limits: Limits) -> Document fails { Error } {
+    if bytes.len() > limits.max_bytes {
+        fail Error.binary(.InputTooLarge { size: bytes.len(), max: limits.max_bytes }, 0u64)
+    }
+    validate_magic(bytes)?
+    let version: u32 = std.bytes.load_u32_le(bytes, 23u64)
+    if version < MIN_VERSION || version > MAX_VERSION {
+        fail Error.binary(.UnsupportedVersion { version }, 23u64)
+    }
+    let dec: Decoder = Decoder { bytes, version, limits, nodes: 0u64 }
+    let pos: u64 = BINARY_HEADER_LEN
+    let nodes: Vec<Node> = parse_top(mut dec, mut pos)?
+    parse_footer(dec, pos)?
+    Document { version, nodes }
+}
+
+priv fn append_zeros(mut out: Vec<u8>, count: u64) {
+    let i: u64 = 0u64
+    while i < count {
+        out.push_byte(0u8)
+        i += 1u64
+    }
+}
+
+priv fn encode_array(mut out: Vec<u8>, code: u8, len: u64, raw: Vec<u8>, arrays: ArrayEncoding) fails { Error } {
+    if len > std.u32.MAX.to_u64() {
+        fail Error.binary(.ArrayLimit { len, max: std.u32.MAX.to_u64() }, out.len())
+    }
+    let compressed: bool = arrays == .Zlib
+    let data: Vec<u8> = if compressed {
+        compress_zlib(raw.view_of())
+    } else {
+        raw
+    }
+    if data.len() > std.u32.MAX.to_u64() {
+        fail Error.binary(.ArrayLimit { len: data.len(), max: std.u32.MAX.to_u64() }, out.len())
+    }
+    out.push_byte(code)
+    out.push_u32_le(len.to_u32())
+    out.push_u32_le(if compressed { 1u32 } else { 0u32 })
+    out.push_u32_le(data.len().to_u32())
+    out.push_bytes(data.view_of())
+}
+
+priv fn encode_property(mut out: Vec<u8>, p: Property, arrays: ArrayEncoding) fails { Error } {
+    match p {
+        .Bool(v) => {
+            out.push_byte('C')
+            out.push_byte(if v { 1u8 } else { 0u8 })
+        },
+        .I16(v) => {
+            out.push_byte('Y')
+            out.push_u16_le(v.to_u16())
+        },
+        .I32(v) => {
+            out.push_byte('I')
+            out.push_u32_le(v.to_u32())
+        },
+        .I64(v) => {
+            out.push_byte('L')
+            out.push_u64_le(v.to_u64())
+        },
+        .F32(v) => {
+            out.push_byte('F')
+            out.push_u32_le(v.to_bits())
+        },
+        .F64(v) => {
+            out.push_byte('D')
+            out.push_u64_le(v.to_bits())
+        },
+        .String(s) => {
+            let len: u64 = s.len()
+            if len > std.u32.MAX.to_u64() {
+                fail Error.binary(.StringLimit { len, max: std.u32.MAX.to_u64() }, out.len())
+            }
+            out.push_byte('S')
+            out.push_u32_le(len.to_u32())
+            out.push_str(s)
+        },
+        .Raw(b) => {
+            let len: u64 = b.len()
+            if len > std.u32.MAX.to_u64() {
+                fail Error.binary(.StringLimit { len, max: std.u32.MAX.to_u64() }, out.len())
+            }
+            out.push_byte('R')
+            out.push_u32_le(len.to_u32())
+            out.push_bytes(b.view_of())
+        },
+        .BoolArray(v) => {
+            let len: u64 = v.len()
+            let raw: Vec<u8> = Vec.with_capacity<u8>(len)
+            for x in v {
+                raw.push_byte(if x { 1u8 } else { 0u8 })
+            }
+            encode_array(mut out, 'b', len, raw, arrays)?
+        },
+        .I32Array(v) => {
+            let len: u64 = v.len()
+            let raw: Vec<u8> = Vec.with_capacity<u8>(len * 4u64)
+            for x in v {
+                raw.push_u32_le(x.to_u32())
+            }
+            encode_array(mut out, 'i', len, raw, arrays)?
+        },
+        .I64Array(v) => {
+            let len: u64 = v.len()
+            let raw: Vec<u8> = Vec.with_capacity<u8>(len * 8u64)
+            for x in v {
+                raw.push_u64_le(x.to_u64())
+            }
+            encode_array(mut out, 'l', len, raw, arrays)?
+        },
+        .F32Array(v) => {
+            let len: u64 = v.len()
+            let raw: Vec<u8> = Vec.with_capacity<u8>(len * 4u64)
+            for x in v {
+                raw.push_u32_le(x.to_bits())
+            }
+            encode_array(mut out, 'f', len, raw, arrays)?
+        },
+        .F64Array(v) => {
+            let len: u64 = v.len()
+            let raw: Vec<u8> = Vec.with_capacity<u8>(len * 8u64)
+            for x in v {
+                raw.push_u64_le(x.to_bits())
+            }
+            encode_array(mut out, 'd', len, raw, arrays)?
+        },
+    }
+}
+
+priv fn encode_node(mut out: Vec<u8>, node: Node, version: u32, arrays: ArrayEncoding) fails { Error } {
+    let start: u64 = out.len()
+    let size: u64 = header_len(version)
+    out.resize_u8(start + size, 0u8)
+    let name_len: u64 = node.name.len()
+    if name_len == 0u64 || name_len > 255u64 {
+        fail Error.binary(.InvalidNodeRecord, start)
+    }
+    out.push_str(node.name)
+    let props_start: u64 = out.len()
+    for p in node.properties {
+        encode_property(mut out, p, arrays)?
+    }
+    let props_len: u64 = out.len() - props_start
+    let num_props: u64 = node.properties.len()
+    if node.children.len() > 0u64 {
+        for child in node.children {
+            encode_node(mut out, child, version, arrays)?
+        }
+        append_zeros(mut out, size)
+    }
+    let end_offset: u64 = out.len()
+    if version < VERSION_7_5 {
+        if end_offset > std.u32.MAX.to_u64() {
+            fail Error.binary(.OffsetOutOfRange { offset: end_offset }, start)
+        }
+        if num_props > std.u32.MAX.to_u64() {
+            fail Error.binary(.NodeLimit { max: std.u32.MAX.to_u64() }, start)
+        }
+        if props_len > std.u32.MAX.to_u64() {
+            fail Error.binary(.ArrayLimit { len: props_len, max: std.u32.MAX.to_u64() }, start)
+        }
+        out.put_u32_le(start, end_offset.to_u32())
+        out.put_u32_le(start + 4u64, num_props.to_u32())
+        out.put_u32_le(start + 8u64, props_len.to_u32())
+        out[start + 12u64] = name_len.to_u8()
+    } else {
+        out.put_u64_le(start, end_offset)
+        out.put_u64_le(start + 8u64, num_props)
+        out.put_u64_le(start + 16u64, props_len)
+        out[start + 24u64] = name_len.to_u8()
+    }
+}
+
+/// Encodes `doc` as binary FBX with the record width and array encoding selected by `options`.
+pub fn encode_binary(doc: Document, options: Options) -> Vec<u8> fails { Error } {
+    if options.version < MIN_VERSION || options.version > MAX_VERSION {
+        fail Error.binary(.UnsupportedVersion { version: options.version }, 0u64)
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(4096u64)
+    let i: u64 = 0u64
+    while i < BINARY_MAGIC_LEN {
+        out.push_byte(BINARY_MAGIC.byte(i))
+        i += 1u64
+    }
+    out.push_byte(0x1Au8)
+    out.push_byte(0x00u8)
+    out.push_u32_le(options.version)
+    for node in doc.nodes {
+        encode_node(mut out, node, options.version, options.arrays)?
+    }
+    append_zeros(mut out, header_len(options.version))
+    out.push_bytes(FOOTER_ID)
+    out.push_u32_le(0u32)
+    let ofs: u64 = out.len()
+    let rem: u64 = ofs % 16u64
+    let pad: u64 = if rem == 0u64 { 16u64 } else { 16u64 - rem }
+    append_zeros(mut out, pad)
+    out.push_u32_le(options.version)
+    append_zeros(mut out, 120u64)
+    out.push_bytes(FOOTER_MAGIC)
+    out
+}
+
+priv fn looks_binary(bytes: [u8]) -> bool {
+    let n: u64 = bytes.len()
+    if n == 0u64 {
+        return false
+    }
+    let check_len: u64 = std.num.min(n, BINARY_MAGIC_LEN)
+    let i: u64 = 0u64
+    while i < check_len {
+        if bytes[i] != BINARY_MAGIC.byte(i) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Decodes an FBX 7.x file, detecting the binary magic and otherwise delegating to [[parse_ascii]].
+pub fn decode(bytes: [u8], limits: Limits) -> Document fails { Error } {
+    if bytes.len() > limits.max_bytes {
+        fail Error.binary(.InputTooLarge { size: bytes.len(), max: limits.max_bytes }, 0u64)
+    }
+    if looks_binary(bytes) {
+        decode_binary(bytes, limits)?
+    } else {
+        parse_ascii(bytes, limits)?
+    }
+}

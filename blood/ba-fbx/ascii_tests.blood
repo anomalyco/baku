@@ -1,0 +1,271 @@
+/// Parser, formatter, escape, limit, and round-trip tests for `blood/ba-fbx/ascii.blood`.
+namespace ba.fbx
+
+priv fn parse_error(text: str, limits: Limits) -> Option<Error> {
+    let bytes: [u8] = text
+    try {
+        let _ = parse_ascii(bytes, limits)?
+        .None
+    } catch {
+        Error { kind, at, line, column } => .Some(Error { kind, at, line, column }),
+    }
+}
+
+priv fn parse_kind(text: str, limits: Limits) -> Option<Error.Kind> {
+    match parse_error(text, limits) {
+        .Some(e) => .Some(e.kind),
+        .None => .None,
+    }
+}
+
+priv fn f80(a: f64, b: f64) -> bool {
+    let d = a - b
+    let abs = if d < 0.0 { -d } else { d }
+    abs <= 1e-9
+}
+
+priv fn prop_i64(p: Property) -> i64 {
+    let .Some(v) = Property.as_i64(p) else { assert false; 0i64 }
+    v
+}
+
+priv fn prop_f64(p: Property) -> f64 {
+    let .Some(v) = Property.as_f64(p) else { assert false; 0.0 }
+    v
+}
+
+test "parses nested ASCII nodes with comments, CRLF, arrays, and FBXVersion" {
+    let text = "; FBX 7.5 project\r\n"
+    text.push("FBXHeaderExtension: {\r\n")
+    text.push("\t; header comment\r\n")
+    text.push("\tFBXHeaderVersion: 1003\r\n")
+    text.push("\tFBXVersion: 7500\r\n")
+    text.push("}\r\n")
+    text.push("Root: 1, \"Root::Name\" {\r\n")
+    text.push("\tChild: T, -3 {\r\n")
+    text.push("\t\t; nested comment\r\n")
+    text.push("\t\tLeaf: 2.5e-3\r\n")
+    text.push("\t}\r\n")
+    text.push("\tArr: *3 {\r\n")
+    text.push("\t\ta: 1,2,\r\n")
+    text.push("\t\t3\r\n")
+    text.push("\t}\r\n")
+    text.push("}\r\n")
+    text.push("Connections: { C: \"OO\", 1, 2 }\r\n")
+    let bytes: [u8] = text
+    let doc = parse_ascii(bytes, Limits.default())?
+    assert doc.version == 7500u32
+    assert doc.nodes.len() == 3u64
+    let .Some(root) = Document.find_node(doc, "Root") else { assert false; return }
+    assert root.name == "Root"
+    assert root.properties.len() == 2u64
+    assert prop_i64(root.properties[0]) == 1i64
+    let .Some(root_name) = Property.as_str_view(root.properties[1]) else { assert false; return }
+    assert root_name == "Root\0\x01Name"
+    assert root.children.len() == 2u64
+    assert root.children[0].name == "Child"
+    assert root.children[0].children.len() == 1u64
+    assert root.children[0].children[0].name == "Leaf"
+    assert f80(prop_f64(root.children[0].children[0].properties[0]), 0.0025)
+    let .Some(arr) = Property.as_i32_array(root.children[1].properties[0]) else { assert false; return }
+    assert arr.len() == 3u64
+    assert arr[0] == 1i32 && arr[1] == 2i32 && arr[2] == 3i32
+    let .Some(connections) = Document.find_node(doc, "Connections") else { assert false; return }
+    let .Some(c) = Node.find_child(connections, "C") else { assert false; return }
+    assert c.properties.len() == 3u64
+    let .Some(oo) = Property.as_str_view(c.properties[0]) else { assert false; return }
+    assert oo == "OO"
+    assert prop_i64(c.properties[1]) == 1i64 && prop_i64(c.properties[2]) == 2i64
+}
+
+test "formats and re-parses nested documents idempotently" {
+    let first = parse_ascii("A: 1, \"x::y\" { B: T, 2.25 { C: 3 } }\nD: *2 { a: 4,5 }\n", Limits.default())?
+    let text1 = format_ascii(first)
+    let second = parse_ascii(text1, Limits.default())?
+    let text2 = format_ascii(second)
+    assert text1 == text2
+    assert second.nodes.len() == 2u64
+    let .Some(a) = Document.find_node(second, "A") else { assert false; return }
+    assert a.name == "A"
+    assert a.properties.len() == 2u64
+    let .Some(s) = Property.as_str_view(a.properties[1]) else { assert false; return }
+    assert s == "x\0\x01y"
+    assert a.children.len() == 1u64
+    assert a.children[0].name == "B"
+    assert a.children[0].children.len() == 1u64
+    assert a.children[0].children[0].name == "C"
+    let .Some(d) = Document.find_node(second, "D") else { assert false; return }
+    let .Some(arr) = Property.as_i32_array(d.properties[0]) else { assert false; return }
+    assert arr.len() == 2u64 && arr[0] == 4i32 && arr[1] == 5i32
+    assert text1.contains("A: 1, \"x::y\" {")
+    assert text1.contains("a: 4,5")
+}
+
+test "parses and formats scalars, booleans, scientific notation, and quoted escapes" {
+    let text = "Scalars: T, F, Y, N, 42, -7, 3000000000, -1.25e-3, 3E+2, .5, 5.\n"
+    text.push("Quoted: \"a\\tb\\n\\\"q\\\"\\\\z\", \"Geometry::Cube\"\n")
+    let bytes: [u8] = text
+    let doc = parse_ascii(bytes, Limits.default())?
+    let .Some(scalars) = Document.find_node(doc, "Scalars") else { assert false; return }
+    assert scalars.properties.len() == 11u64
+    assert Property.as_bool(scalars.properties[0]) == .Some(true)
+    assert Property.as_bool(scalars.properties[1]) == .Some(false)
+    assert Property.as_bool(scalars.properties[2]) == .Some(true)
+    assert Property.as_bool(scalars.properties[3]) == .Some(false)
+    assert prop_i64(scalars.properties[4]) == 42i64
+    assert prop_i64(scalars.properties[5]) == -7i64
+    assert Property.kind(scalars.properties[6]) is .I64
+    assert prop_i64(scalars.properties[6]) == 3_000_000_000i64
+    assert f80(prop_f64(scalars.properties[7]), -0.00125)
+    assert f80(prop_f64(scalars.properties[8]), 300.0)
+    assert f80(prop_f64(scalars.properties[9]), 0.5)
+    assert f80(prop_f64(scalars.properties[10]), 5.0)
+    let .Some(quoted) = Document.find_node(doc, "Quoted") else { assert false; return }
+    let .Some(escaped) = Property.as_str_view(quoted.properties[0]) else { assert false; return }
+    assert escaped == "a\tb\n\"q\"\\z"
+    let .Some(name) = Property.as_str_view(quoted.properties[1]) else { assert false; return }
+    assert name == "Geometry\0\x01Cube"
+    let out = format_ascii(doc)
+    assert out.contains("\"Geometry::Cube\"")
+    let reparsed = parse_ascii(out, Limits.default())?
+    let .Some(q2) = Document.find_node(reparsed, "Quoted") else { assert false; return }
+    let .Some(escaped2) = Property.as_str_view(q2.properties[0]) else { assert false; return }
+    assert escaped2 == "a\tb\n\"q\"\\z"
+    let .Some(name2) = Property.as_str_view(q2.properties[1]) else { assert false; return }
+    assert name2 == "Geometry\0\x01Cube"
+}
+
+test "formats and re-parses every property and array variant" {
+    let n = Node.new("All")
+    n.push_property(.Bool(true))
+    n.push_property(.I16(-12i16))
+    n.push_property(.I32(34i32))
+    n.push_property(.I64(5_000_000_000i64))
+    n.push_property(.F32(0.5f32))
+    n.push_property(.F64(2.5))
+    n.push_property(.String("hi::there"))
+    n.push_property(.Raw([0u8, 255u8, 34u8, 92u8]))
+    let ba: Vec<bool> = [true, false, true]
+    n.push_property(.BoolArray(move ba))
+    let ia: Vec<i32> = [1, -2, 3]
+    n.push_property(.I32Array(move ia))
+    let la: Vec<i64> = [4_000_000_000, 5]
+    n.push_property(.I64Array(move la))
+    let fa: Vec<f32> = [0.25f32, -1.5f32]
+    n.push_property(.F32Array(move fa))
+    let da: Vec<f64> = [1.25, -3.5e2]
+    n.push_property(.F64Array(move da))
+    let doc = Document.new(VERSION_7_4)
+    doc.push_node(move n)
+    let text = format_ascii(doc)
+    let parsed = parse_ascii(text, Limits.default())?
+    let .Some(all) = Document.find_node(parsed, "All") else { assert false; return }
+    assert all.properties.len() == 13u64
+    assert Property.as_bool(all.properties[0]) == .Some(true)
+    assert prop_i64(all.properties[1]) == -12i64
+    assert prop_i64(all.properties[2]) == 34i64
+    assert prop_i64(all.properties[3]) == 5_000_000_000i64
+    assert f80(prop_f64(all.properties[4]), 0.5)
+    assert f80(prop_f64(all.properties[5]), 2.5)
+    let .Some(s) = Property.as_str_view(all.properties[6]) else { assert false; return }
+    assert s == "hi\0\x01there"
+    let .Some(raw) = Property.as_bytes(all.properties[7]) else { assert false; return }
+    assert raw.len() == 4u64 && raw[0] == 0u8 && raw[1] == 255u8 && raw[2] == 34u8 && raw[3] == 92u8
+    let .Some(bools) = Property.as_bool_array(all.properties[8]) else { assert false; return }
+    assert bools.len() == 3u64 && bools[0] && !bools[1] && bools[2]
+    let .Some(i32s) = Property.as_i32_array(all.properties[9]) else { assert false; return }
+    assert i32s.len() == 3u64 && i32s[0] == 1i32 && i32s[1] == -2i32 && i32s[2] == 3i32
+    let .Some(i64s) = Property.as_i64_array(all.properties[10]) else { assert false; return }
+    assert i64s.len() == 2u64 && i64s[0] == 4_000_000_000i64 && i64s[1] == 5i64
+    let .Some(f32s) = Property.as_f64_array(all.properties[11]) else { assert false; return }
+    assert f32s.len() == 2u64 && f80(f32s[0], 0.25) && f80(f32s[1], -1.5)
+    let .Some(f64s) = Property.as_f64_array(all.properties[12]) else { assert false; return }
+    assert f64s.len() == 2u64 && f80(f64s[0], 1.25) && f80(f64s[1], -350.0)
+    let text2 = format_ascii(parsed)
+    let parsed2 = parse_ascii(text2, Limits.default())?
+    assert format_ascii(parsed2) == text2
+}
+
+test "raw and string escapes round-trip arbitrary bytes and controls" {
+    let n = Node.new("Bin")
+    n.push_property(.Raw([0u8, 1u8, 0x7fu8, 0x80u8, 255u8, 34u8, 92u8, 65u8]))
+    n.push_property(.String("line1\nline2\r\ttab\0end"))
+    let doc = Document.new(VERSION_7_4)
+    doc.push_node(move n)
+    let text = format_ascii(doc)
+    assert text.contains("R\"")
+    let parsed = parse_ascii(text, Limits.default())?
+    let .Some(bin) = Document.find_node(parsed, "Bin") else { assert false; return }
+    let .Some(raw) = Property.as_bytes(bin.properties[0]) else { assert false; return }
+    assert raw.len() == 8u64
+    assert raw[0] == 0u8 && raw[1] == 1u8 && raw[2] == 0x7fu8 && raw[3] == 0x80u8
+    assert raw[4] == 255u8 && raw[5] == 34u8 && raw[6] == 92u8 && raw[7] == 65u8
+    let .Some(s) = Property.as_str_view(bin.properties[1]) else { assert false; return }
+    assert s == "line1\nline2\r\ttab\0end"
+    let text2 = format_ascii(parsed)
+    assert format_ascii(parse_ascii(text2, Limits.default())?) == text2
+}
+
+test "rejects array count mismatches and enforces array limits" {
+    assert parse_kind("A: *2 { a: 1,2,3 }", Limits.default()) == .Some(.InvalidSyntax)
+    assert parse_kind("A: *3 { a: 1,2 }", Limits.default()) == .Some(.InvalidSyntax)
+    assert parse_kind("A: *1 { a: }", Limits.default()) == .Some(.InvalidSyntax)
+    let lim = Limits { max_array_len: 2u64 }
+    assert parse_kind("A: *3 { a: 1,2,3 }", lim) == .Some(.ArrayLimit { len: 3u64, max: 2u64 })
+    assert parse_kind("A: *2 { a: 1,2 }", lim) == .None
+    assert parse_kind("A: *0 { a: }", Limits.default()) == .None
+}
+
+test "rejects unterminated strings, braces, and invalid syntax with line and column" {
+    assert parse_kind("A: \"abc", Limits.default()) == .Some(.UnterminatedString)
+    assert parse_kind("A: \"abc\nB: 1", Limits.default()) == .Some(.UnterminatedString)
+    assert parse_kind("A: { B: 1", Limits.default()) == .Some(.InvalidSyntax)
+    assert parse_kind("A: { B: 1 } }", Limits.default()) == .Some(.InvalidSyntax)
+    assert parse_kind("A: 1,", Limits.default()) == .Some(.InvalidSyntax)
+    assert parse_kind("A: 12x", Limits.default()) == .Some(.InvalidNumber)
+    assert parse_kind("A: 1e9999", Limits.default()) == .Some(.InvalidNumber)
+    assert parse_kind("A: 1 { B: }", Limits.default()) == .None
+    assert parse_kind("A: \"\\x0g\"", Limits.default()) == .Some(.InvalidSyntax)
+    let .Some(err) = parse_error("A: \"ok\"\r\nB: \"bad\r\n", Limits.default()) else { assert false; return }
+    assert err.kind is .UnterminatedString
+    assert err.line == 2u64
+    assert err.column == 4u64
+}
+
+test "enforces depth, node, string, input, and UTF-8 limits" {
+    let d2 = Limits { max_depth: 2u64 }
+    assert parse_kind("A: { B: 1 }", d2) == .None
+    assert parse_kind("A: { B: { C: 1 } }", d2) == .Some(.DepthLimit { max: 2u64 })
+    let n2 = Limits { max_nodes: 2u64 }
+    assert parse_kind("A: 1\nB: 2", n2) == .None
+    assert parse_kind("A: 1\nB: 2\nC: 3", n2) == .Some(.NodeLimit { max: 2u64 })
+    let s3 = Limits { max_string_bytes: 3u64 }
+    assert parse_kind("A: \"abc\"", s3) == .None
+    assert parse_kind("A: \"abcd\"", s3) == .Some(.StringLimit { len: 4u64, max: 3u64 })
+    let b4 = Limits { max_bytes: 4u64 }
+    assert parse_kind("A: 1", b4) == .None
+    assert parse_kind("A: 12", b4) == .Some(.InputTooLarge { size: 5u64, max: 4u64 })
+    let bad_utf8: [u8] = [65u8, 58u8, 32u8, 34u8, 0xffu8, 34u8]
+    assert parse_error_bytes(bad_utf8) == .Some(.InvalidUtf8)
+}
+
+priv fn parse_error_bytes(bytes: [u8]) -> Option<Error.Kind> {
+    try {
+        let _ = parse_ascii(bytes, Limits.default())?
+        .None
+    } catch {
+        Error { kind, .. } => .Some(kind),
+    }
+}
+
+test "reads and validates FBXVersion from header and top-level nodes" {
+    let head = parse_ascii("FBXHeaderExtension: { FBXVersion: 7400 }", Limits.default())?
+    assert head.version == 7400u32
+    let top = parse_ascii("FBXVersion: 7500", Limits.default())?
+    assert top.version == 7500u32
+    let missing = parse_ascii("A: 1", Limits.default())?
+    assert missing.version == VERSION_7_4
+    assert parse_kind("FBXHeaderExtension: { FBXVersion: 7000 }", Limits.default()) == .Some(.UnsupportedVersion { version: 7000u32 })
+    assert parse_kind("FBXHeaderExtension: { FBXVersion: 7800 }", Limits.default()) == .Some(.UnsupportedVersion { version: 7800u32 })
+    assert parse_kind("FBXVersion: -1", Limits.default()) == .Some(.InvalidSyntax)
+}
