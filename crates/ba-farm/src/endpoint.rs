@@ -93,6 +93,24 @@ pub(crate) fn seed_routes(addr: &mut EndpointAddr, observed: Option<TransportAdd
         .collect();
 }
 
+/// Merge the live QUIC connection's selected IP mapping and any observed relay
+/// rendezvous URLs into a peer's advertised seed route. Preserves relay
+/// reachability for NAT'd/containerized workers whose initial `Message::Routes`
+/// was sent before relay discovery settled.
+pub(crate) fn merge_observed_paths(addr: &mut EndpointAddr, conn: &Connection) {
+    let paths = conn.paths();
+    let mut observed_ip = None;
+    for p in paths.iter() {
+        let remote = p.remote_addr();
+        if matches!(remote, TransportAddr::Relay(_)) {
+            addr.addrs.insert(remote.clone());
+        } else if observed_ip.is_none() && p.is_selected() && p.is_ip() {
+            observed_ip = Some(remote.clone());
+        }
+    }
+    seed_routes(addr, observed_ip);
+}
+
 // Tear can run the same invite protocol against an isolated iroh-relay
 // process with all IP transports removed. Never accept an arbitrary URL.
 #[cfg(feature = "test-hooks")]

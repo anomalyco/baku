@@ -712,12 +712,7 @@ impl Home {
             // necessarily settles. Include the authenticated socket Home
             // observes now, even for ephemeral workers with private NICs.
             if let (Some(addr), PeerLink::Quic(conn)) = (&mut route, &lane.conn) {
-                let observed = conn
-                    .paths()
-                    .iter()
-                    .find(|p| p.is_selected() && p.is_ip())
-                    .map(|p| p.remote_addr().clone());
-                crate::endpoint::seed_routes(addr, observed);
+                crate::endpoint::merge_observed_paths(addr, conn);
             }
             if offer.slices.is_some() {
                 let lanes = r.lanes(&s);

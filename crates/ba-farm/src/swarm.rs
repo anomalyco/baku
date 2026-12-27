@@ -44,6 +44,16 @@ pub(crate) const TTL: u64 = 86_400;
 /// primary uplink or 10–30 s network hiccup never triggers false quarantine.
 const FETCH: Duration = Duration::from_secs(90);
 const PUNCH: Duration = Duration::from_secs(5);
+/// Cold WAN/relay-assisted P2P dial budget (relay rendezvous + hole-punch +
+/// TLS handshake under concurrent staging load). Non-relay LAN/loopback keeps
+/// the tighter `link::HELLO` (5 s).
+const DIAL_RELAY: Duration = Duration::from_secs(15);
+/// Initial per-peer cooldown after a transient P2P dial/transfer/timeout
+/// failure; doubles on consecutive failures up to `QUARANTINE_MAX` so a peer
+/// is never permanently quarantined for an entire multi-GB job (only corrupt
+/// Bao proofs quarantine permanently for the grant).
+const QUARANTINE_BASE: Duration = Duration::from_secs(1);
+const QUARANTINE_MAX: Duration = Duration::from_secs(15);
 type Selection = (u32, u32, u32);
 
 fn punch_budget(conn: &Connection) -> Duration {
@@ -1310,23 +1320,53 @@ impl Service {
             routes: Default::default(),
             state: Mutex::new(SessionState {
                 failed: Default::default(),
-                // Only failed probes spend this allowance. Charging successful
-                // transfers here silently turned a slow swarm into N home copies.
-                wait_left: FETCH,
-                deducted_until: None,
             }),
         })
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct PeerFailure {
+    count: u8,
+    last_conn_id: Option<usize>,
+    /// `None` = permanently quarantined for this grant (corrupt Bao proof).
+    /// `Some(until)` = transiently cooled down until `until`, after which a
+    /// fresh probe dial is permitted.
+    retry_at: Option<Instant>,
+}
+
+impl PeerFailure {
+    fn is_quarantined(&self, now: Instant) -> bool {
+        match self.retry_at {
+            None => true,
+            Some(until) => now < until,
+        }
+    }
+
+    fn cooldown(count: u8) -> Duration {
+        let shift = u32::from(count.saturating_sub(1)).min(4);
+        QUARANTINE_BASE
+            .saturating_mul(1u32 << shift)
+            .min(QUARANTINE_MAX)
+    }
+}
+
 struct SessionState {
-    /// Per-peer `(failure_count, last_failed_conn_stable_id)` so N concurrent
-    /// streams failing on one dropped connection only count as 1 transient drop.
-    failed: BTreeMap<EndpointId, (u8, Option<usize>)>,
-    wait_left: Duration,
-    /// Watermark preventing concurrent stalled tasks from deducting overlapping
-    /// wall-clock intervals multiple times from `wait_left`.
-    deducted_until: Option<Instant>,
+    /// Independent per-peer failure tracking so one dropped connection only
+    /// counts once across concurrent streams, and transient failures on some
+    /// peers never permanently poison healthy peers or a long-running swarm.
+    failed: BTreeMap<EndpointId, PeerFailure>,
+}
+
+enum PullError {
+    Quarantined,
+    Other(anyhow::Error),
+}
+
+impl<E: Into<anyhow::Error>> From<E> for PullError {
+    fn from(err: E) -> Self {
+        Self::Other(err.into())
+    }
 }
 
 struct Route {
@@ -1413,6 +1453,46 @@ impl Session {
         let idx = *self.active.primary.get(&chunk.blake3)?;
         Some(self.active.grant.peers[idx].0.id)
     }
+    /// Remaining cooldown before `chunk`'s primary peer may be probed again,
+    /// or `None` if the grant is dead or the peer is permanently quarantined
+    /// (corrupt Bao proof).
+    pub(crate) fn can_retry_peer(&self, chunk: &Chunk) -> Option<Duration> {
+        if !self.active.live() {
+            return None;
+        }
+        let peer = self.primary_peer(chunk)?;
+        if peer == self.active.local {
+            return None;
+        }
+        let now = Instant::now();
+        let state = self.state.lock().unwrap();
+        match state.failed.get(&peer) {
+            None => Some(Duration::ZERO),
+            Some(f) => f.retry_at.map(|until| until.saturating_duration_since(now)),
+        }
+    }
+    /// True when `chunk`'s primary peer has no recorded failure in this session.
+    pub(crate) fn is_peer_healthy(&self, chunk: &Chunk) -> bool {
+        if !self.active.live() {
+            return false;
+        }
+        let Some(peer) = self.primary_peer(chunk) else {
+            return false;
+        };
+        peer != self.active.local && !self.state.lock().unwrap().failed.contains_key(&peer)
+    }
+    /// Consecutive failure count recorded for `chunk`'s primary peer.
+    pub(crate) fn peer_failure_count(&self, chunk: &Chunk) -> u8 {
+        let Some(peer) = self.primary_peer(chunk) else {
+            return 0;
+        };
+        self.state
+            .lock()
+            .unwrap()
+            .failed
+            .get(&peer)
+            .map_or(0, |f| f.count)
+    }
     pub async fn fetch(
         &self,
         ep: &Endpoint,
@@ -1431,6 +1511,7 @@ impl Session {
         // A secondary never waits for a primary. Probe once, then return
         // the primary failure for a credited, non-recursive Home retry.
         let other = {
+            let now = Instant::now();
             let state = self.state.lock().unwrap();
             let links = self.links.lock().unwrap();
             self.active
@@ -1439,7 +1520,12 @@ impl Session {
                 .iter()
                 .enumerate()
                 .filter(|(i, (a, _))| {
-                    *i != idx && a.id != self.active.local && !state.failed.contains_key(&a.id)
+                    *i != idx
+                        && a.id != self.active.local
+                        && !state
+                            .failed
+                            .get(&a.id)
+                            .is_some_and(|f| f.is_quarantined(now))
                 })
                 .min_by_key(|(_, (a, _))| !links.contains_key(&a.id))
                 .map(|(i, _)| i)
@@ -1486,24 +1572,38 @@ impl Session {
             _ = self.active.stopped() => return Err(SeedFailure::Revoked),
             p = route.slots.acquire() => p.map_err(|_| SeedFailure::Revoked)?,
         };
-        let wait_left = {
+        if !self.active.live() {
+            return Err(SeedFailure::Revoked);
+        }
+        {
+            let now = Instant::now();
             let state = self.state.lock().unwrap();
             if state
                 .failed
                 .get(&peer)
-                .is_some_and(|&(count, _)| count >= 2)
-                || state.failed.len() >= 4
-                || state.wait_left.is_zero()
-                || !self.active.live()
+                .is_some_and(|f| f.is_quarantined(now))
             {
                 return Err(SeedFailure::Quarantined);
             }
-            state.wait_left
-        };
+        }
         addr.addrs.retain(|a| net.permitted(a));
         if addr.is_empty() && !net.mdns {
+            let now = Instant::now();
+            let mut state = self.state.lock().unwrap();
+            let entry = state.failed.entry(peer).or_insert(PeerFailure {
+                count: 0,
+                last_conn_id: None,
+                retry_at: Some(now),
+            });
+            entry.count = entry.count.saturating_add(1);
+            entry.retry_at = Some(now + QUARANTINE_MAX);
             return Err(SeedFailure::Unreachable);
         }
+        let dial_budget = if net.relay {
+            DIAL_RELAY
+        } else {
+            crate::link::HELLO
+        };
         let used_conn_id: Arc<Mutex<Option<usize>>> = Default::default();
         let conn_tracker = used_conn_id.clone();
         let attempt = async {
@@ -1528,59 +1628,55 @@ impl Session {
                 if let Some(c) = recheck {
                     c
                 } else {
-                    ensure!(
-                        !self
-                            .state
-                            .lock()
-                            .unwrap()
-                            .failed
-                            .get(&peer)
-                            .is_some_and(|(n, _)| *n >= 2),
-                        "peer quarantined"
-                    );
-                    let c = timeout(crate::link::HELLO, ep.connect(addr, ALPN)).await??;
-                    ensure!(c.remote_id() == peer && c.alpn() == ALPN, "wrong seeder");
+                    let now = Instant::now();
+                    if self
+                        .state
+                        .lock()
+                        .unwrap()
+                        .failed
+                        .get(&peer)
+                        .is_some_and(|f| f.is_quarantined(now))
+                    {
+                        return Err(PullError::Quarantined);
+                    }
+                    #[cfg(feature = "test-hooks")]
+                    if crate::endpoint::is_direct_blocked(ep.id(), peer) {
+                        return Err(PullError::Other(anyhow::anyhow!("direct link partitioned")));
+                    }
+                    let c = timeout(dial_budget, ep.connect(addr, ALPN)).await??;
+                    if c.remote_id() != peer || c.alpn() != ALPN {
+                        return Err(PullError::Other(anyhow::anyhow!("wrong seeder")));
+                    }
                     self.links.lock().unwrap().insert(peer, c.clone());
                     c
                 }
             };
             *conn_tracker.lock().unwrap() = Some(conn.stable_id());
             let bytes = receive(&conn, self.active.signature, chunk).await?;
-            Ok::<_, anyhow::Error>((bytes, conn))
+            Ok::<_, PullError>((bytes, conn))
         };
-        let start = Instant::now();
         let budget = if primary {
             FETCH
         } else if net.relay {
             // A cold backup may need a dial, hole punching, a credit RTT
-            // and a full 4 MiB body. Still bounded by the shared wait budget.
-            crate::link::HELLO + PUNCH + Duration::from_secs(4)
+            // and a full 4 MiB body.
+            dial_budget + PUNCH + Duration::from_secs(4)
         } else {
             PUNCH
         };
-        let result: Result<Result<(Vec<u8>, Connection)>, ()> = if primary {
-            probe_with_progress(
-                self.active.stopped(),
-                &route.progress,
-                budget.min(wait_left),
-                attempt,
-            )
-            .await?
+        let result: std::result::Result<
+            std::result::Result<(Vec<u8>, Connection), PullError>,
+            (),
+        > = if primary {
+            probe_with_progress(self.active.stopped(), &route.progress, budget, attempt).await?
         } else {
-            probe(self.active.stopped(), budget.min(wait_left), attempt)
+            probe(self.active.stopped(), budget, attempt)
                 .await?
                 .map_err(|_| ())
         };
         match result {
             Ok(Ok((bytes, conn))) => {
-                {
-                    let mut state = self.state.lock().unwrap();
-                    state.failed.remove(&peer);
-                    // Replenish the idle budget on verified progress so an
-                    // earlier transient hiccup never permanently disables P2P.
-                    state.wait_left = FETCH;
-                    state.deducted_until = None;
-                }
+                self.state.lock().unwrap().failed.remove(&peer);
                 route.progress.notify_waiters();
                 let rtt = crate::endpoint::path(&conn).1.unwrap_or_default();
                 Ok((
@@ -1589,44 +1685,46 @@ impl Session {
                     rtt.as_micros().min(u32::MAX as u128) as u32,
                 ))
             }
-            Ok(Err(e)) if !primary && e.is::<fsm::AtBlobHeaderNextError>() => {
+            Ok(Err(PullError::Quarantined)) => Err(SeedFailure::Quarantined),
+            Ok(Err(PullError::Other(e))) if !primary && e.is::<fsm::AtBlobHeaderNextError>() => {
                 Err(SeedFailure::Transfer)
             }
             failure => {
                 let failed_id = *used_conn_id.lock().unwrap();
                 let now = Instant::now();
-                let mut state = self.state.lock().unwrap();
-                // Deduct only non-overlapping wall-clock interval so parallel
-                // failures never multiply wait_left consumption by concurrency.
-                let effective_start = match state.deducted_until {
-                    Some(prev) => start.max(prev),
-                    None => start,
-                };
-                if now > effective_start {
-                    state.wait_left = state
-                        .wait_left
-                        .saturating_sub(now.duration_since(effective_start));
-                    state.deducted_until = Some(now);
-                }
                 // A speculative deadline is not evidence that this peer
                 // cannot serve its primary stripe. Keep the link and do
                 // not quarantine the peer or abort concurrent primaries.
                 if !primary && failure.is_err() {
                     return Err(SeedFailure::Timeout);
                 }
-                // Quarantine a bad Bao proof or a stall immediately. A
-                // transient disconnect gets one new dial on a later leaf;
-                // multiple concurrent streams failing on the same dropped
-                // connection ID count as only one transient drop.
-                let (count, last_id) = state.failed.entry(peer).or_insert((0, None));
-                if matches!(failure, Ok(Err(ref e)) if !e.is::<fsm::DecodeError>()) {
-                    if failed_id.is_none() || *last_id != failed_id {
-                        *count = count.saturating_add(1);
-                        *last_id = failed_id;
+                let is_decode = matches!(
+                    failure,
+                    Ok(Err(PullError::Other(ref e))) if e.is::<fsm::DecodeError>()
+                );
+                let mut state = self.state.lock().unwrap();
+                let entry = state.failed.entry(peer).or_insert(PeerFailure {
+                    count: 0,
+                    last_conn_id: None,
+                    retry_at: Some(now),
+                });
+                if is_decode {
+                    // Corrupt Bao proof: permanently quarantine for this grant.
+                    entry.count = entry.count.saturating_add(1).max(2);
+                    entry.last_conn_id = failed_id;
+                    entry.retry_at = None;
+                } else if entry.retry_at.is_some()
+                    && (failed_id.is_none() || entry.last_conn_id != failed_id)
+                {
+                    entry.count = entry.count.saturating_add(1);
+                    entry.last_conn_id = failed_id;
+                    if entry.count == 1 && failed_id.is_some() && failure.is_ok() {
+                        // First transient drop of an established connection
+                        // gets one immediate redial on a later leaf.
+                        entry.retry_at = Some(now);
+                    } else {
+                        entry.retry_at = Some(now + PeerFailure::cooldown(entry.count));
                     }
-                } else {
-                    *count = 2;
-                    *last_id = failed_id;
                 }
                 // ABA-safe eviction: only remove `peer` if it still points to
                 // the exact connection that failed.
@@ -1640,7 +1738,7 @@ impl Session {
                 }
                 Err(match failure {
                     Err(_) => SeedFailure::Timeout,
-                    Ok(Err(e)) if e.is::<fsm::DecodeError>() => SeedFailure::Verification,
+                    _ if is_decode => SeedFailure::Verification,
                     _ if failed_id.is_none() => SeedFailure::Unreachable,
                     _ => SeedFailure::Transfer,
                 })

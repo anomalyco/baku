@@ -686,6 +686,21 @@ impl<R: Renderer> Worker<R> {
         };
         let pairing = ticket.is_some();
         let peer = addr.id;
+        // Wait for a freshly-booted disposable WAN worker's relay rendezvous
+        // BEFORE dialing Home (outside Home's 5 s handshake deadline) so
+        // `Message::Routes` carries a relay URL for NAT'd P2P siblings.
+        if ephemeral
+            && self.net.relay
+            && !self.net.loopback
+            && !self
+                .endpoint
+                .addr()
+                .addrs
+                .iter()
+                .any(|a| matches!(a, iroh::TransportAddr::Relay(_)))
+        {
+            let _ = timeout(Duration::from_secs(10), self.endpoint.online()).await;
+        }
         let conn = match self
             .net
             .connect_timeout(
@@ -1298,6 +1313,7 @@ impl<R: Renderer> Worker<R> {
         // simultaneously while Pipeline A pulls our disjoint primary stripe
         // from Home and immediately publishes each chunk upon arrival.
         enum P2pEvent {
+            CacheHit,
             Seeded {
                 index: u32,
                 source: Hash,
@@ -1355,35 +1371,65 @@ impl<R: Renderer> Worker<R> {
                         if task_cancel.is_cancelled() {
                             return;
                         }
-                        let event = match session.fetch(&ep, net, chunk).await {
-                            Ok((bytes, source, rtt_us)) => {
-                                if task_cancel.is_cancelled() {
-                                    return;
-                                }
-                                if cache.put_staged(&chunk, &bytes).await.is_err() {
-                                    P2pEvent::CacheFull
-                                } else {
-                                    swarm_service.publish_chunk(stage_run, chunk);
-                                    session.publish(chunk);
-                                    let w = writer.clone();
-                                    let o = offsets.clone();
-                                    match tokio::task::spawn_blocking(move || {
-                                        w.write_offsets(&o, &bytes)
-                                    })
-                                    .await
-                                    {
-                                        Ok(Ok(())) => P2pEvent::Seeded {
-                                            index,
-                                            source,
-                                            rtt_us,
-                                            len: chunk.len,
-                                        },
-                                        Ok(Err(e)) => P2pEvent::IoError(e.to_string()),
-                                        Err(e) => P2pEvent::IoError(e.to_string()),
+                        let try_shared = || async {
+                            if !cache.has_shared() {
+                                return None;
+                            }
+                            let (bytes, seedable) = cache.get_staged(&chunk).await.ok()??;
+                            if seedable {
+                                swarm_service.publish_chunk(stage_run, chunk);
+                                session.publish(chunk);
+                            }
+                            let w = writer.clone();
+                            let o = offsets.clone();
+                            Some(
+                                match tokio::task::spawn_blocking(move || {
+                                    w.write_offsets(&o, &bytes)
+                                })
+                                .await
+                                {
+                                    Ok(Ok(())) => P2pEvent::CacheHit,
+                                    Ok(Err(e)) => P2pEvent::IoError(e.to_string()),
+                                    Err(e) => P2pEvent::IoError(e.to_string()),
+                                },
+                            )
+                        };
+                        let event = if let Some(hit) = try_shared().await {
+                            hit
+                        } else {
+                            match session.fetch(&ep, net, chunk).await {
+                                Ok((bytes, source, rtt_us)) => {
+                                    if task_cancel.is_cancelled() {
+                                        return;
+                                    }
+                                    if cache.put_staged(&chunk, &bytes).await.is_err() {
+                                        P2pEvent::CacheFull
+                                    } else {
+                                        swarm_service.publish_chunk(stage_run, chunk);
+                                        session.publish(chunk);
+                                        let w = writer.clone();
+                                        let o = offsets.clone();
+                                        match tokio::task::spawn_blocking(move || {
+                                            w.write_offsets(&o, &bytes)
+                                        })
+                                        .await
+                                        {
+                                            Ok(Ok(())) => P2pEvent::Seeded {
+                                                index,
+                                                source,
+                                                rtt_us,
+                                                len: chunk.len,
+                                            },
+                                            Ok(Err(e)) => P2pEvent::IoError(e.to_string()),
+                                            Err(e) => P2pEvent::IoError(e.to_string()),
+                                        }
                                     }
                                 }
+                                Err(reason) => match try_shared().await {
+                                    Some(hit) => hit,
+                                    None => P2pEvent::Fallback(index, chunk, offsets, reason),
+                                },
                             }
-                            Err(reason) => P2pEvent::Fallback(index, chunk, offsets, reason),
                         };
                         tokio::select! {
                             biased;
@@ -1410,12 +1456,32 @@ impl<R: Renderer> Worker<R> {
         }
         let mut p2p_guard = AbortOnDrop(p2p_cancel, p2p_task);
 
+        // Silence window while waiting for sibling primaries to commit their
+        // disjoint stripes into a shared-volume CAS before falling back to a
+        // duplicate Home upload. Reset on every chunk of progress; once it
+        // expires with no hits, it stays disarmed until a shared-CAS hit occurs
+        // so a dead sibling or mismatched volume pauses at most once.
+        const SHARED_CAS_IDLE: Duration = Duration::from_secs(15);
+        const SHARED_CAS_POLL: Duration = Duration::from_millis(50);
+
         let metered = crate::wire::metered(link.conn.alpn());
-        let mut home_queue: std::collections::VecDeque<(
+        let has_shared = self.cache.has_shared();
+        let staging_beat = self.staging_heartbeat_interval();
+        let stage_started = tokio::time::Instant::now();
+        let mut last_beat = stage_started;
+        let mut shared_idle_since = stage_started;
+        let mut saw_shared_hit = false;
+        let mut primary_queue: std::collections::VecDeque<StageItem> = my_primaries.into();
+        // Deferred P2P fallbacks: `Message::SeedFallback` is sent ONLY when a
+        // chunk is actually requested from Home, so chunks later satisfied by
+        // shared CAS or a recovered P2P peer remain protocol-valid and never
+        // duplicate Home's uplink.
+        let mut fallback_queue: std::collections::VecDeque<(
             u32,
             crate::manifest::Chunk,
             Arc<Vec<u64>>,
-        )> = my_primaries.into();
+            crate::wire::SeedFailure,
+        )> = Default::default();
         let mut cache_full = false;
         let mut p2p_done = p2p_guard.1.is_none();
 
@@ -1424,6 +1490,10 @@ impl<R: Renderer> Worker<R> {
             // Message::Seeded never interleaves with an active Need/DataAck exchange.
             while !p2p_done {
                 match p2p_rx.try_recv() {
+                    Ok(P2pEvent::CacheHit) => {
+                        shared_idle_since = tokio::time::Instant::now();
+                        saw_shared_hit = true;
+                    }
                     Ok(P2pEvent::Seeded {
                         index,
                         source,
@@ -1441,17 +1511,10 @@ impl<R: Renderer> Worker<R> {
                         }
                         hits -= u64::from(len);
                         peer_bytes += u64::from(len);
+                        shared_idle_since = tokio::time::Instant::now();
                     }
                     Ok(P2pEvent::Fallback(index, chunk, offsets, reason)) => {
-                        if diagnostics {
-                            link.send(Message::SeedFallback {
-                                offer,
-                                index,
-                                reason,
-                            })
-                            .await?;
-                        }
-                        home_queue.push_back((index, chunk, offsets));
+                        fallback_queue.push_back((index, chunk, offsets, reason));
                     }
                     Ok(P2pEvent::CacheFull) => {
                         cache_full = true;
@@ -1493,15 +1556,315 @@ impl<R: Renderer> Worker<R> {
                 return Ok(None);
             }
 
-            if !home_queue.is_empty() {
-                let take = home_queue.len().min(window);
-                let mut batch = Vec::with_capacity(take);
-                let mut indices = Vec::with_capacity(take);
-                for _ in 0..take {
-                    let item = home_queue.pop_front().unwrap();
-                    indices.push(item.0);
-                    batch.push(item);
+            // Priority 1: drain our own disjoint primary stripe first so
+            // siblings can immediately consume it from shared CAS or P2P.
+            let mut home_batch: Vec<StageItem> = Vec::new();
+            let mut home_fallbacks: Vec<(u32, crate::wire::SeedFailure)> = Vec::new();
+            if !primary_queue.is_empty() {
+                let mut hit_any = false;
+                while home_batch.len() < window {
+                    let Some((index, chunk, offsets)) = primary_queue.pop_front() else {
+                        break;
+                    };
+                    if has_shared
+                        && let Some((bytes, seedable)) = self.cache.get_staged(&chunk).await?
+                    {
+                        let w = writer.clone();
+                        tokio::task::spawn_blocking(move || w.write_offsets(&offsets, &bytes))
+                            .await??;
+                        if seedable {
+                            self.swarm.publish_chunk(scope.run, chunk);
+                            if let Some(session) = &swarm {
+                                session.publish(chunk);
+                            }
+                        }
+                        shared_idle_since = tokio::time::Instant::now();
+                        saw_shared_hit = true;
+                        hit_any = true;
+                    } else {
+                        home_batch.push((index, chunk, offsets));
+                    }
                 }
+                if home_batch.is_empty() && hit_any {
+                    continue;
+                }
+            } else if !fallback_queue.is_empty() {
+                // Step 2a: O(1) shared-volume CAS sweep before touching P2P
+                // retries or Home. Any chunk a sibling already committed is an
+                // instant zero-network cache hit.
+                if has_shared {
+                    let probe: Vec<_> = fallback_queue.iter().map(|(_, c, _, _)| *c).collect();
+                    let ready = self.cache.find_shared_ready(probe).await;
+                    if !ready.is_empty() {
+                        let ready_set: std::collections::BTreeSet<usize> =
+                            ready.into_iter().collect();
+                        let mut kept = std::collections::VecDeque::with_capacity(
+                            fallback_queue.len().saturating_sub(ready_set.len()),
+                        );
+                        let mut hit_any = false;
+                        for (pos, (index, chunk, offsets, reason)) in
+                            fallback_queue.into_iter().enumerate()
+                        {
+                            if ready_set.contains(&pos)
+                                && let Some((bytes, seedable)) =
+                                    self.cache.get_staged(&chunk).await?
+                            {
+                                let w = writer.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    w.write_offsets(&offsets, &bytes)
+                                })
+                                .await??;
+                                if seedable {
+                                    self.swarm.publish_chunk(scope.run, chunk);
+                                    if let Some(session) = &swarm {
+                                        session.publish(chunk);
+                                    }
+                                }
+                                hit_any = true;
+                                if last_beat.elapsed() >= staging_beat {
+                                    link.send(Message::Progress {
+                                        attempt: offer,
+                                        stage: 0,
+                                        ordinal: 0,
+                                        elapsed_ms: u64::try_from(
+                                            stage_started.elapsed().as_millis(),
+                                        )
+                                        .unwrap_or(u64::MAX),
+                                    })
+                                    .await?;
+                                    last_beat = tokio::time::Instant::now();
+                                }
+                            } else {
+                                kept.push_back((index, chunk, offsets, reason));
+                            }
+                        }
+                        fallback_queue = kept;
+                        if hit_any {
+                            shared_idle_since = tokio::time::Instant::now();
+                            saw_shared_hit = true;
+                            continue;
+                        }
+                    }
+                }
+
+                // Step 2b: re-probe P2P for peers whose transient quarantine
+                // cooldown has expired (1 probe per recovering peer; up to
+                // MAX_P2P_IN_FLIGHT once a peer is healthy again).
+                if let Some(session) = &swarm {
+                    let mut retry_batch = Vec::new();
+                    let mut probed_peers = std::collections::BTreeSet::new();
+                    let mut kept = std::collections::VecDeque::with_capacity(fallback_queue.len());
+                    for item in fallback_queue.drain(..) {
+                        let retryable = !matches!(
+                            item.3,
+                            crate::wire::SeedFailure::Verification
+                                | crate::wire::SeedFailure::Revoked
+                                | crate::wire::SeedFailure::Grant
+                        );
+                        let take = if retryable && retry_batch.len() < MAX_P2P_IN_FLIGHT {
+                            if session.is_peer_healthy(&item.1) {
+                                true
+                            } else if session.can_retry_peer(&item.1) == Some(Duration::ZERO) {
+                                session
+                                    .primary_peer(&item.1)
+                                    .is_some_and(|p| probed_peers.insert(p))
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if take {
+                            retry_batch.push(item);
+                        } else {
+                            kept.push_back(item);
+                        }
+                    }
+                    fallback_queue = kept;
+                    if !retry_batch.is_empty() {
+                        let mut retries = tokio::task::JoinSet::new();
+                        for (index, chunk, offsets, _) in retry_batch {
+                            let session = session.clone();
+                            let ep = self.endpoint.clone();
+                            let net = self.net;
+                            let cache = self.cache.clone();
+                            let swarm_service = self.swarm.clone();
+                            let stage_run = scope.run;
+                            let w = writer.clone();
+                            retries.spawn(async move {
+                                if cache.has_shared()
+                                    && let Ok(Some((bytes, seedable))) =
+                                        cache.get_staged(&chunk).await
+                                {
+                                    if seedable {
+                                        swarm_service.publish_chunk(stage_run, chunk);
+                                        session.publish(chunk);
+                                    }
+                                    return match tokio::task::spawn_blocking(move || {
+                                        w.write_offsets(&offsets, &bytes)
+                                    })
+                                    .await
+                                    {
+                                        Ok(Ok(())) => P2pEvent::CacheHit,
+                                        Ok(Err(e)) => P2pEvent::IoError(e.to_string()),
+                                        Err(e) => P2pEvent::IoError(e.to_string()),
+                                    };
+                                }
+                                match session.fetch(&ep, net, chunk).await {
+                                    Ok((bytes, source, rtt_us)) => {
+                                        if cache.put_staged(&chunk, &bytes).await.is_err() {
+                                            return P2pEvent::CacheFull;
+                                        }
+                                        swarm_service.publish_chunk(stage_run, chunk);
+                                        session.publish(chunk);
+                                        match tokio::task::spawn_blocking(move || {
+                                            w.write_offsets(&offsets, &bytes)
+                                        })
+                                        .await
+                                        {
+                                            Ok(Ok(())) => P2pEvent::Seeded {
+                                                index,
+                                                source,
+                                                rtt_us,
+                                                len: chunk.len,
+                                            },
+                                            Ok(Err(e)) => P2pEvent::IoError(e.to_string()),
+                                            Err(e) => P2pEvent::IoError(e.to_string()),
+                                        }
+                                    }
+                                    Err(reason) => {
+                                        P2pEvent::Fallback(index, chunk, offsets, reason)
+                                    }
+                                }
+                            });
+                        }
+                        let mut progressed = false;
+                        while let Some(res) = retries.join_next().await {
+                            match res? {
+                                P2pEvent::CacheHit => {
+                                    shared_idle_since = tokio::time::Instant::now();
+                                    saw_shared_hit = true;
+                                    progressed = true;
+                                }
+                                P2pEvent::Seeded {
+                                    index,
+                                    source,
+                                    rtt_us,
+                                    len,
+                                } => {
+                                    if metered {
+                                        link.send(Message::Seeded {
+                                            offer,
+                                            source,
+                                            index,
+                                            rtt_us,
+                                        })
+                                        .await?;
+                                    }
+                                    hits -= u64::from(len);
+                                    peer_bytes += u64::from(len);
+                                    shared_idle_since = tokio::time::Instant::now();
+                                    progressed = true;
+                                }
+                                P2pEvent::Fallback(index, chunk, offsets, reason) => {
+                                    fallback_queue.push_back((index, chunk, offsets, reason));
+                                }
+                                P2pEvent::CacheFull => {
+                                    cache_full = true;
+                                    progressed = true;
+                                }
+                                P2pEvent::IoError(msg) => {
+                                    bail!("staging write failed: {msg}");
+                                }
+                            }
+                        }
+                        if progressed {
+                            continue;
+                        }
+                    }
+                }
+
+                // Step 2c: on a shared network volume, wait politely (with a
+                // progress-reset idle watchdog and Home liveness heartbeats)
+                // for sibling primaries to commit their in-flight stripes
+                // instead of duplicating Home's uplink N×.
+                let wait_shared = has_shared
+                    && swarm.is_some()
+                    && shared_idle_since.elapsed() < SHARED_CAS_IDLE
+                    && fallback_queue
+                        .iter()
+                        .any(|(_, _, _, r)| *r != crate::wire::SeedFailure::Revoked);
+                if wait_shared {
+                    if last_beat.elapsed() >= staging_beat {
+                        link.send(Message::Progress {
+                            attempt: offer,
+                            stage: 0,
+                            ordinal: 0,
+                            elapsed_ms: u64::try_from(stage_started.elapsed().as_millis())
+                                .unwrap_or(u64::MAX),
+                        })
+                        .await?;
+                        last_beat = tokio::time::Instant::now();
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = link.conn.closed() => bail!("home closed during staging"),
+                        _ = tokio::time::sleep(SHARED_CAS_POLL) => {}
+                        event = p2p_rx.recv(), if !p2p_done => match event {
+                            Some(P2pEvent::CacheHit) => {
+                                shared_idle_since = tokio::time::Instant::now();
+                                saw_shared_hit = true;
+                            }
+                            Some(P2pEvent::Seeded { index, source, rtt_us, len }) => {
+                                if metered {
+                                    link.send(Message::Seeded { offer, source, index, rtt_us }).await?;
+                                }
+                                hits -= u64::from(len);
+                                peer_bytes += u64::from(len);
+                                shared_idle_since = tokio::time::Instant::now();
+                            }
+                            Some(P2pEvent::Fallback(index, chunk, offsets, reason)) => {
+                                fallback_queue.push_back((index, chunk, offsets, reason));
+                            }
+                            Some(P2pEvent::CacheFull) => cache_full = true,
+                            Some(P2pEvent::IoError(msg)) => bail!("staging write failed: {msg}"),
+                            None => p2p_done = true,
+                        }
+                    }
+                    continue;
+                }
+
+                // Step 2d: fall back to Home. Pull one chunk at a time while a
+                // shared volume is active or a peer is still in early transient
+                // cooldown so we re-check shared CAS / P2P recovery after each
+                // leaf; otherwise use the full BDP window.
+                let cautious = (has_shared && saw_shared_hit)
+                    || fallback_queue.front().is_some_and(|(_, c, _, _)| {
+                        swarm.as_ref().is_some_and(|s| {
+                            s.can_retry_peer(c).is_some() && s.peer_failure_count(c) <= 2
+                        })
+                    });
+                let take = fallback_queue.len().min(if cautious { 1 } else { window });
+                for _ in 0..take {
+                    let (index, chunk, offsets, reason) = fallback_queue.pop_front().unwrap();
+                    home_fallbacks.push((index, reason));
+                    home_batch.push((index, chunk, offsets));
+                }
+            }
+
+            if !home_batch.is_empty() {
+                let was_primary = home_fallbacks.is_empty();
+                if diagnostics {
+                    for (index, reason) in home_fallbacks {
+                        link.send(Message::SeedFallback {
+                            offer,
+                            index,
+                            reason,
+                        })
+                        .await?;
+                    }
+                }
+                let indices: Vec<u32> = home_batch.iter().map(|item| item.0).collect();
                 let seq = link
                     .send(Message::Need {
                         offer,
@@ -1520,7 +1883,7 @@ impl<R: Renderer> Worker<R> {
                 // enter the durable CAS and become seedable. Bound the writers
                 // to this one window and join before requesting more credits.
                 let mut imports = tokio::task::JoinSet::new();
-                for (index, chunk, offsets) in batch {
+                for (index, chunk, offsets) in home_batch {
                     let bytes = traffic
                         .receive(
                             link,
@@ -1550,10 +1913,15 @@ impl<R: Renderer> Worker<R> {
                 while let Some(import) = imports.join_next().await {
                     cache_full |= !import??;
                 }
+                let now = tokio::time::Instant::now();
+                last_beat = now;
+                if was_primary {
+                    shared_idle_since = now;
+                }
                 continue;
             }
 
-            if p2p_done {
+            if p2p_done && fallback_queue.is_empty() {
                 break;
             }
 
@@ -1563,6 +1931,10 @@ impl<R: Renderer> Worker<R> {
                 _ = link.conn.closed() => bail!("home closed during staging"),
                 _ = tokio::time::sleep(Duration::from_millis(250)) => {}
                 event = p2p_rx.recv() => match event {
+                    Some(P2pEvent::CacheHit) => {
+                        shared_idle_since = tokio::time::Instant::now();
+                        saw_shared_hit = true;
+                    }
                     Some(P2pEvent::Seeded { index, source, rtt_us, len }) => {
                         if metered {
                             link.send(Message::Seeded {
@@ -1575,12 +1947,10 @@ impl<R: Renderer> Worker<R> {
                         }
                         hits -= u64::from(len);
                         peer_bytes += u64::from(len);
+                        shared_idle_since = tokio::time::Instant::now();
                     }
-                    Some(P2pEvent::Fallback(index, chunk, offsets,reason)) => {
-                        if diagnostics {
-                            link.send(Message::SeedFallback {offer,index,reason}).await?;
-                        }
-                        home_queue.push_back((index, chunk, offsets));
+                    Some(P2pEvent::Fallback(index, chunk, offsets, reason)) => {
+                        fallback_queue.push_back((index, chunk, offsets, reason));
                     }
                     Some(P2pEvent::CacheFull) => {
                         cache_full = true;

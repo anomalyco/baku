@@ -803,24 +803,15 @@ impl Drop for Upload<'_> {
 fn peer_endpoint_addr(id: EndpointId, p: &Peer) -> Option<EndpointAddr> {
     if let Some(mut route) = p.route.clone() {
         if let PeerLink::Quic(conn) = &p.conn {
-            let observed = conn
-                .paths()
-                .iter()
-                .find(|path| path.is_selected() && path.is_ip())
-                .map(|path| path.remote_addr().clone());
-            crate::endpoint::seed_routes(&mut route, observed);
+            crate::endpoint::merge_observed_paths(&mut route, conn);
         }
         return Some(route);
     }
     if let PeerLink::Quic(conn) = &p.conn {
-        let addrs: Vec<_> = conn
-            .paths()
-            .iter()
-            .filter(|path| path.is_ip())
-            .map(|path| path.remote_addr().clone())
-            .collect();
-        if !addrs.is_empty() {
-            return Some(EndpointAddr::from_parts(id, addrs));
+        let mut addr = EndpointAddr::new(id);
+        crate::endpoint::merge_observed_paths(&mut addr, conn);
+        if !addr.is_empty() {
+            return Some(addr);
         }
     }
     None
