@@ -392,32 +392,63 @@ pub fn Scene.snow_contact(s: Scene, index: u32, solid: u32) -> [f32; 6] needs { 
 /// gated for fast Cycles bounces), soft grain relief, compacted snow darker,
 /// tighter and glossier, optional `snow_stain`/`snow_stain_fac`/`snow_wet`/
 /// `snow_grit` point attributes, and additive multi-scale ice-crystal glints.
-priv fn build_snow_look(s: Scene, name: str, grain: f32, sparkle: f32) -> Mat needs { Baku } fails { BaError } {
-    let g = s.graph(name)?
+/// Optional overrides for `s.snow_look_ex(opts)`. Defaults match the shared
+/// built-in `Snow.Look` shader so callers can tweak tint, grain relief/scale,
+/// sparkle density/intensity, roughness, or subsurface depth without rewriting
+/// the 50-node snow shader graph.
+pub struct SnowLookOptions {
+    pub name: str = "Snow.Look.Custom"
+    /// Linear RGB multiplier applied to the dry/packed snow albedo ramp.
+    pub tint: [f32; 3] = [1.0, 1.0, 1.0]
+    /// Bump relief strength multiplier for clods and fine snow grain.
+    pub grain: f32 = 1.0
+    /// Spatial frequency multiplier for clod, fine-grain, and crystal noise (> 0).
+    pub grain_scale: f32 = 1.0
+    /// Fraction of ice-crystal facets that can glint (0..1, default 0.018).
+    pub sparkle: f32 = 0.018
+    /// Additive glint brightness multiplier (0 disables sparkle, 1 matches Snow.Look).
+    pub sparkle_intensity: f32 = 1.0
+    /// Multiplier on the dry-to-packed base roughness range.
+    pub roughness_scale: f32 = 1.0
+    /// Multiplier on the camera-ray-gated Random-Walk subsurface depth (metres).
+    pub sss_scale: f32 = 1.0
+}
+
+priv fn build_snow_look(s: Scene, opts: SnowLookOptions) -> Mat needs { Baku } fails { BaError } {
+    let grain = if opts.grain < 0.0 { 0.0 } else { opts.grain }
+    let gscale = if opts.grain_scale <= 0.001 { 0.001 } else { opts.grain_scale }
+    let sparkle = if opts.sparkle < 0.0 { 0.0 } else if opts.sparkle > 0.99 { 0.99 } else { opts.sparkle }
+    let glint_peak = if opts.sparkle_intensity < 0.0 { 0.0 } else { 0.6 * opts.sparkle_intensity }
+    let rscale = if opts.roughness_scale < 0.0 { 0.0 } else { opts.roughness_scale }
+    let dscale = if opts.sss_scale < 0.0 { 0.0 } else { opts.sss_scale }
+    let tr = opts.tint[0]
+    let tg = opts.tint[1]
+    let tb = opts.tint[2]
+    let g = s.graph(opts.name)?
     let state = g.attribute(".cycles.attr.snow_state")?.vec("missing", [0.0, 0.0, 0.0])?.float("missing_alpha", 0.0)?
     let rgb = g.node("separate_color")?.input("color", state, "color")?
     let pos = g.geometry()?
     let packed = g.map_range(0.04, 0.5, 0.0, 1.0, true)?.input("value", rgb, "r")?
 
     let tint = g.color_ramp([
-        RampStop { pos: 0.0, color: [0.96, 0.98, 1.0, 1.0] },
-        RampStop { pos: 0.45, color: [0.88, 0.93, 0.98, 1.0] },
-        RampStop { pos: 1.0, color: [0.72, 0.81, 0.92, 1.0] },
+        RampStop { pos: 0.0, color: [0.96 * tr, 0.98 * tg, 1.0 * tb, 1.0] },
+        RampStop { pos: 0.45, color: [0.88 * tr, 0.93 * tg, 0.98 * tb, 1.0] },
+        RampStop { pos: 1.0, color: [0.72 * tr, 0.81 * tg, 0.92 * tb, 1.0] },
     ])?.input("fac", packed, "result")?
     let patch = g.noise(3.0, 4.0, 0.55)?.input("vector", pos, "position")?
     let mottled = g.map_range(0.3, 0.7, 0.95, 1.0, true)?.input("value", patch, "fac")?
     let color = g.vector_math("scale")?.input("vector1", tint, "color")?.input("scale", mottled, "result")?
 
     // Clods, grain, crystals.
-    let clod = g.noise(55.0, 3.0, 0.5)?.input("vector", pos, "position")?
-    let fine = g.noise(420.0, 5.0, 0.7)?.input("vector", pos, "position")?
+    let clod = g.noise(55.0 * gscale, 3.0, 0.5)?.input("vector", pos, "position")?
+    let fine = g.noise(420.0 * gscale, 5.0, 0.7)?.input("vector", pos, "position")?
     let torn = g.map_range(0.15, 0.85, 0.55 * grain, 1.35 * grain, true)?.input("value", rgb, "g")?
     let rasp = g.map_range(0.15, 0.85, 0.75 * grain, 1.15 * grain, true)?.input("value", rgb, "g")?
     let b1 = g.bump(1.0, 0.0075)?.input("strength", torn, "result")?.input("height", clod, "fac")?
     let b2 = g.bump(1.0, 0.0024)?.input("strength", rasp, "result")?.input("height", fine, "fac")?.input("normal", b1, "normal")?
 
-    let rough = g.map_range(0.0, 1.0, 0.82, 0.42, true)?.input("value", packed, "result")?
-    let depth = g.map_range(0.0, 1.0, 0.016, 0.0015, true)?.input("value", packed, "result")?
+    let rough = g.map_range(0.0, 1.0, 0.82 * rscale, 0.42 * rscale, true)?.input("value", packed, "result")?
+    let depth = g.map_range(0.0, 1.0, 0.016 * dscale, 0.0015 * dscale, true)?.input("value", packed, "result")?
     // Multi-phase porous snow / wet-snow / stained-slush / refrozen-glaze optics.
     // All missing attributes default to 0 (and stain alpha is gated by length(color))
     // so ordinary static meshes always render as bright crisp white dry snow.
@@ -437,8 +468,8 @@ priv fn build_snow_look(s: Scene, name: str, grain: f32, sparkle: f32) -> Mat ne
     let stain_amt = g.math("maximum")?.input("value1", stain, "alpha")?.input("value2", stain_fac, "result")?
     let stain_safe = g.math("multiply")?.input("value1", stain_amt, "value")?.input("value2", color_present, "result")?
 
-    let slush_noise = g.noise(145.0, 10.0, 0.82)?.input("vector", pos, "position")?
-    let grain_vor = g.voronoi(900.0, "f1")?.input("vector", pos, "position")?
+    let slush_noise = g.noise(145.0 * gscale, 10.0, 0.82)?.input("vector", pos, "position")?
+    let grain_vor = g.voronoi(900.0 * gscale, "f1")?.input("vector", pos, "position")?
     let grain_jitter = g.map_range(0.28, 0.72, -0.10, 0.10, true)?.input("value", fine, "fac")?
     let slush_jitter = g.map_range(0.28, 0.72, -0.11, 0.11, true)?.input("value", slush_noise, "fac")?
     let total_jitter = g.math("add")?.input("value1", grain_jitter, "result")?.input("value2", slush_jitter, "result")?
@@ -531,9 +562,9 @@ priv fn build_snow_look(s: Scene, name: str, grain: f32, sparkle: f32) -> Mat ne
     let ch_near = g.node("separate_color")?.input("color", cells_near, "color")?
     let ch_mid = g.node("separate_color")?.input("color", cells_mid, "color")?
     let ch_far = g.node("separate_color")?.input("color", cells_far, "color")?
-    let lit_near = g.map_range(1.0 - sparkle, 1.0 - sparkle + 0.004, 0.0, 0.6, true)?.input("value", ch_near, "b")?
-    let lit_mid = g.map_range(1.0 - sparkle, 1.0 - sparkle + 0.004, 0.0, 0.6, true)?.input("value", ch_mid, "b")?
-    let lit_far = g.map_range(1.0 - sparkle, 1.0 - sparkle + 0.004, 0.0, 0.6, true)?.input("value", ch_far, "b")?
+    let lit_near = g.map_range(1.0 - sparkle, 1.0 - sparkle + 0.004, 0.0, glint_peak, true)?.input("value", ch_near, "b")?
+    let lit_mid = g.map_range(1.0 - sparkle, 1.0 - sparkle + 0.004, 0.0, glint_peak, true)?.input("value", ch_mid, "b")?
+    let lit_far = g.map_range(1.0 - sparkle, 1.0 - sparkle + 0.004, 0.0, glint_peak, true)?.input("value", ch_far, "b")?
     let near_w = g.map_range(1.5, 5.0, 1.0, 0.0, true)?.input("value", cam, "view_distance")?
     let mid_in = g.map_range(1.5, 5.0, 0.0, 1.0, true)?.input("value", cam, "view_distance")?
     let mid_out = g.map_range(8.0, 22.0, 1.0, 0.0, true)?.input("value", cam, "view_distance")?
@@ -588,9 +619,16 @@ pub fn Scene.snow_look(s: Scene) -> Mat needs { Baku } fails { BaError } {
 pub fn snow_material(s: Scene) -> Mat needs { Baku } fails { BaError } {
     s.snow_look()?
 }
+/// Build a customized copy of the built-in `Snow.Look` shader graph (tint,
+/// grain relief/scale, sparkle density/intensity, roughness, SSS depth) while
+/// preserving camera-ray-gated Random-Walk SSS, additive multi-scale sparkle,
+/// and all optional `snow_stain`/`snow_stain_fac`/`snow_wet`/`snow_grit`/`snow_glaze` attributes.
+pub fn Scene.snow_look_ex(s: Scene, opts: SnowLookOptions) -> Mat needs { Baku } fails { BaError } {
+    build_snow_look(s, opts)?
+}
 /// Built-in snow surface graph with custom name/grain/sparkle; start from it and edit the returned material.
 pub fn Scene.snow_material(s: Scene, name: str, grain: f32, sparkle: f32) -> Mat needs { Baku } fails { BaError } {
-    build_snow_look(s, name, grain, sparkle)?
+    build_snow_look(s, SnowLookOptions { name: name.clone(), grain, sparkle })?
 }
 /// Built-in airborne flake and powder graph.
 pub fn Scene.flake_material(s: Scene, name: str) -> Mat needs { Baku } fails { BaError } {
@@ -735,6 +773,15 @@ test "snow and flake material graphs build through MatGraph" {
         let shared_b = snow_material(s)?
         assert shared_a.id == shared_b.id
         let snow = s.snow_material("SnowLook", 1.0, 0.02)?
+        let custom_snow = s.snow_look_ex(SnowLookOptions {
+            name: "SnowLookNight",
+            tint: [0.92, 0.96, 1.0],
+            grain: 1.25,
+            grain_scale: 1.5,
+            sparkle: 0.03,
+            sparkle_intensity: 1.4,
+        })?
+        assert custom_snow.id != shared_a.id && custom_snow.id != snow.id
         let flake = s.flake_material("FlakeLook")?
         assert snow.id != flake.id && shared_a.id != flake.id
         s.sky(0.65, 0.72, 0.85)?

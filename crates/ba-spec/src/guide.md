@@ -358,7 +358,7 @@ physics
     (rms lateral share of the speed, 0.04-0.08) is frozen into the column and works lumps and
     ligaments out of it downstream; spread is the half-angle of its cone (rad). A straight jet has no
     crest, so add whitewater:{air_shear:{rate:120,weber:40,eject:0.12}}: the air strips drops off any
-    free surface that moves fast through it, and air_drag sorts them by radius. Up to 256 emitters.
+    free surface that moves fast through it, and air_drag sorts them by radius. No fixed emitter count cap.
   Narrow-Band FLIP keeps a 3–4-cell collar at ≥1M slots (default 4M, up to 10M for
   large shots); set narrow_band:true|false or surface_particles_per_cell:12. Check
   liquid.narrow_band, liquid.reserved_bytes and surface_scale (2 by default; 1 on tight budgets).

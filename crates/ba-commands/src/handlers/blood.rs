@@ -1725,6 +1725,11 @@ fn run_inner(
                             "clipped_pct": stats.as_ref().map(|s| s.clipped_pct),
                         }),
                     );
+                    if stats.as_ref().is_some_and(|s| s.width > 0 && s.height > 0 && s.max_luma == 0.0)
+                        && let Some(obj) = artifacts.get_mut("contact_sheet").and_then(Value::as_object_mut)
+                    {
+                        obj.insert("warning".into(), json!(super::render::ALL_BLACK_WARNING));
+                    }
                 } else if let Some(still) = post.get("still").and_then(Value::as_object) {
                     let out_path = PathBuf::from(
                         still
@@ -1770,6 +1775,11 @@ fn run_inner(
                             "clipped_pct": stats.as_ref().map(|s| s.clipped_pct),
                         }),
                     );
+                    if stats.as_ref().is_some_and(|s| s.width > 0 && s.height > 0 && s.max_luma == 0.0)
+                        && let Some(obj) = artifacts.get_mut("render").and_then(Value::as_object_mut)
+                    {
+                        obj.insert("warning".into(), json!(super::render::ALL_BLACK_WARNING));
+                    }
                 }
 
                 if let Some(seq) = post.get("sequence").and_then(Value::as_object) {

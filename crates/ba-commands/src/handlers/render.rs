@@ -3927,6 +3927,15 @@ fn find_anim_file(dir: &Path, prefix: &str, frame: i32) -> Option<PathBuf> {
     None
 }
 
+pub(crate) const ALL_BLACK_WARNING: &str = "all_black: rendered frame is completely black (max_luma == 0); check scene lights, world/sky illumination, camera aim/clipping, and occlusion.";
+
+pub(crate) fn all_black_warning_from_stats(stats: &Value) -> Option<&'static str> {
+    let w = stats.get("width").and_then(Value::as_u64).unwrap_or(0);
+    let h = stats.get("height").and_then(Value::as_u64).unwrap_or(0);
+    let max_luma = stats.get("max_luma").and_then(Value::as_f64)?;
+    (w > 0 && h > 0 && max_luma == 0.0).then_some(ALL_BLACK_WARNING)
+}
+
 fn image_stats_json(path: &Path) -> Result<Value, CommandError> {
     let stats = ba_imaging::compute_image_stats(path).map_err(|e| {
         CommandError::new(
@@ -5019,6 +5028,9 @@ fn handle_frame_inner(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
         && !warnings.iter().any(|seen| seen == reason)
     {
         warnings.push(reason.clone());
+    }
+    if let Some(warn) = all_black_warning_from_stats(&stats) {
+        warnings.push(warn.to_owned());
     }
 
     let mut result = json!({
@@ -11658,5 +11670,29 @@ mod tests {
         .unwrap();
         assert_eq!(home_res["locked"], true, "skip_home overridden by worker=home");
         crate::render_plan::install(None);
+    }
+
+    #[test]
+    fn all_black_warning_fires_only_for_zero_max_luma_images() {
+        let dir = tempfile::tempdir().unwrap();
+        let black_path = dir.path().join("black.png");
+        image::RgbaImage::from_pixel(8, 8, image::Rgba([0, 0, 0, 255]))
+            .save(&black_path)
+            .unwrap();
+        let black_stats = image_stats_json(&black_path).unwrap();
+        assert_eq!(black_stats["max_luma"], 0.0);
+        assert_eq!(all_black_warning_from_stats(&black_stats), Some(ALL_BLACK_WARNING));
+
+        let dim_path = dir.path().join("dim.png");
+        image::RgbaImage::from_pixel(8, 8, image::Rgba([4, 0, 0, 255]))
+            .save(&dim_path)
+            .unwrap();
+        let dim_stats = image_stats_json(&dim_path).unwrap();
+        assert!(dim_stats["max_luma"].as_f64().unwrap() > 0.0);
+        assert_eq!(all_black_warning_from_stats(&dim_stats), None);
+
+        // Missing or zero-sized stats must not falsely warn.
+        assert_eq!(all_black_warning_from_stats(&json!({"width": 0, "height": 0, "max_luma": 0.0})), None);
+        assert_eq!(all_black_warning_from_stats(&json!({})), None);
     }
 }
