@@ -239,7 +239,6 @@ impl Lane {
             return Ok(None);
         };
         let request = ba_protocol::encode_frame(task)?;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(600);
         let pressure = async {
             loop {
                 tokio::time::sleep(Duration::from_millis(250)).await;
@@ -292,7 +291,6 @@ impl Lane {
             biased;
             _ = stop.cancelled() => Ok(None),
             _ = pressure => Ok(None),
-            _ = tokio::time::sleep_until(deadline) => Err(anyhow::anyhow!(super::child::Failure(Reason::RenderTimeout))),
             result = exchange => result.map(Some),
         };
         if !matches!(result, Ok(Some(_))) {

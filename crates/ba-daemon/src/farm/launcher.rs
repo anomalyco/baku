@@ -596,7 +596,6 @@ async fn render(
             job.kill()?;
             return Err(error);
         }
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(600);
         loop {
             if let Some(success) = job.try_wait()? {
                 if !success {
@@ -606,10 +605,6 @@ async fn render(
                     return Err(child::exit_error(code, task.probe));
                 }
                 break;
-            }
-            if tokio::time::Instant::now() >= deadline {
-                job.kill()?;
-                return Err(anyhow::anyhow!(child::Failure(Reason::RenderTimeout)));
             }
             if stop.is_cancelled()
                 || permit
@@ -680,7 +675,6 @@ async fn render(
             biased;
             _ = stop.cancelled() => { kill_process_tree(&mut process).await; group.disarm(); false }
             _ = pressure, if gpu => { kill_process_tree(&mut process).await; group.disarm(); return Ok(None); }
-            _ = tokio::time::sleep(Duration::from_secs(600)) => { kill_process_tree(&mut process).await; group.disarm(); return Err(anyhow::anyhow!(child::Failure(Reason::RenderTimeout))); }
             result = process.wait() => {
                 group.disarm();
                 let status = result?;

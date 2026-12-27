@@ -30,6 +30,12 @@ pub(crate) fn metered(alpn: &[u8]) -> bool {
     alpn == METERED_ALPN
 }
 
+/// Whether bulk stream bodies on `alpn` carry the 1-byte raw/zstd codec prefix.
+/// Legacy `ALPN` (`baku/render/1`) keeps exact unprefixed raw bodies.
+pub(crate) fn compressed_bulk(alpn: &[u8]) -> bool {
+    alpn == METERED_ALPN || alpn == BSG1_ALPN
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SeedFailure {
     Grant,

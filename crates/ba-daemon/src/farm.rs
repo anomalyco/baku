@@ -901,7 +901,7 @@ impl Broker {
         withdraw_admin(&self.admin_path, &mut self.requests);
         reads.shutdown().await?;
         server.shutdown().await?;
-        let _ = tokio::time::timeout(Duration::from_secs(620), home.drain()).await;
+        home.drain().await;
         if !home.active() {
             admin::disable_if_idle(&self.root, &self.base, Role::Home)?;
         }

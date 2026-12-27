@@ -1,6 +1,8 @@
 //! Local-only capacity management. Provider options never enter a render request or the
 //! MCP schema. Only the broker can turn live invitations into an operation permit.
 mod adapter;
+#[cfg(feature = "test-hooks")]
+pub use adapter::render_create_body_for_test;
 mod ext;
 mod http;
 mod pool;

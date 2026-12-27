@@ -104,14 +104,25 @@ impl ProtocolHandler for Handler {
         };
         // Failure in one untrusted conversation fences that peer's attempts.
         // No peer-supplied error string reaches an operator or the task log.
-        let _ = self.home.conversation(&mut link, owner, cohort).await;
+        let conv_res = self.home.conversation(&mut link, owner, cohort).await;
         let proto_err = link.protocol_error();
-        // Only an actual transport/unexpected link drop earns the >= 60 s grace
-        // window. Home-initiated protocol/corruption rejections, clean shutdowns
-        // (code 0 "end"), and revocations (code 2 "revoked") evict immediately.
+        // Only an actual transport/unexpected link drop (including a transient
+        // QUIC stream reset or idle timeout before CONNECTION_CLOSE arrives)
+        // earns the >= 60 s grace window. Home-initiated protocol/corruption
+        // rejections, clean shutdowns (code 0 "end"), and revocations (code 2
+        // "revoked") evict immediately.
+        let transient_stream_err = conv_res.as_ref().err().is_some_and(|e| {
+            e.chain().any(|cause| {
+                cause.is::<iroh::endpoint::ConnectionError>()
+                    || cause.is::<iroh::endpoint::WriteError>()
+                    || cause.is::<iroh::endpoint::ReadError>()
+                    || cause.is::<iroh::endpoint::ReadExactError>()
+                    || cause.is::<tokio::time::error::Elapsed>()
+            })
+        });
         let transport_drop = !proto_err
             && match conn.close_reason() {
-                None => false,
+                None => transient_stream_err,
                 Some(iroh::endpoint::ConnectionError::ApplicationClosed(c))
                     if (c.error_code == 0u32.into() && &c.reason[..] == b"end")
                         || (c.error_code == 2u32.into() && &c.reason[..] == b"revoked") =>
@@ -959,8 +970,7 @@ impl Home {
                     f.format == 1
                         && unit.frame == f.frame
                         && recipe.dimensions() == Some([f.w, f.h])
-                        && (1..=crate::wire::MAX_RESULT_BYTES).contains(&f.len)
-                        && f.timing_ms <= 600_000,
+                        && (1..=crate::wire::MAX_RESULT_BYTES).contains(&f.len),
                     "invalid flush receipt"
                 );
                 let (relay_counter, run_cancel) = {
@@ -981,6 +991,7 @@ impl Home {
                     ordinal: Some(f.ordinal),
                 };
                 let before = traffic.output;
+                let flush_progress = traffic.progress.clone();
                 let transfer = async {
                     let table = traffic
                         .receive_result(
@@ -1024,16 +1035,21 @@ impl Home {
                         .await?;
                         return Ok(());
                     }
-                    res = transfer_with_renewal(
+                    res = transfer_with_progress(
                         transfer,
-                        || {
+                        &flush_progress,
+                        |progressed| {
                             let mut s = self.lock();
                             if let Some(r) = s.runs.get_mut(&f.run) {
-                                r.scheduler.renew_owner(owner, self.now());
+                                let now = self.now();
+                                if progressed {
+                                    let _ = r.scheduler.note_progress(owner, f.attempt, now);
+                                }
+                                r.scheduler.renew_owner(owner, now);
                             }
                             Ok(())
                         },
-                        Duration::from_secs(600),
+                        STAGING_IDLE,
                     ) => res?,
                 };
                 let outcome = self
@@ -1373,8 +1389,8 @@ impl Home {
                             let mut image = Vec::with_capacity(len.min(1 << 20) as usize);
                             let max_chunks = len.div_ceil(crate::mesh::MESH_CHUNK_BYTES as u64) + 1;
                             let mut chunks_seen = 0u64;
-                            let transfer_deadline =
-                                tokio::time::Instant::now() + Duration::from_secs(600);
+                            let mut transfer_deadline =
+                                tokio::time::Instant::now() + STAGING_IDLE;
                             while (image.len() as u64) < len {
                                 let chunk_msg = tokio::select! {
                                     biased;
@@ -1426,6 +1442,8 @@ impl Home {
                                             "invalid mesh chunk offset/length"
                                         );
                                         image.extend_from_slice(&data);
+                                        transfer_deadline =
+                                            tokio::time::Instant::now() + STAGING_IDLE;
                                     }
                                     other => bail!("expected mesh chunk, got {other:?}"),
                                 }
@@ -1805,12 +1823,28 @@ impl Home {
             uplink: self.0.uplink.lock().unwrap().clone(),
             ..Default::default()
         };
-        let budget = Duration::from_millis(crate::transfer::staging_ms(logical_bytes).into());
+        // Progress-based staging watchdog: never cap an active multi-GB upload
+        // by a fixed wall-clock ceiling. Every 64 KiB block, DataAck, or
+        // staging control message (Need/Seeded/SeedFallback/Cache) resets the
+        // idle window (generous enough to survive 10–30 s network hiccups).
+        let progress = traffic.progress.clone();
         let prepare = self.prepare(link, o, &mut traffic, swarm);
         let prepared = if let Some(lease) = &reserved {
-            transfer_with_renewal(prepare, || self.renew(o, lease.attempt), budget).await?
+            transfer_with_progress(
+                prepare,
+                &progress,
+                |progressed| {
+                    if progressed {
+                        self.note_progress(o, lease.attempt)
+                    } else {
+                        self.renew(o, lease.attempt)
+                    }
+                },
+                STAGING_IDLE,
+            )
+            .await?
         } else {
-            timeout(budget, prepare).await??
+            transfer_with_progress(prepare, &progress, |_| Ok(()), STAGING_IDLE).await?
         };
         if !prepared {
             return Ok(());
@@ -2157,6 +2191,9 @@ impl Home {
         let mut misses = 0;
         loop {
             let (seq, msg) = link.recv().await?;
+            traffic
+                .progress
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             match msg {
                 Message::Need {
                     offer,
@@ -2329,6 +2366,18 @@ impl Home {
         }
     }
 
+    fn note_progress(&self, o: &Offer, attempt: Id) -> Result<()> {
+        let mut s = self.lock();
+        self.authorize(&s, o)?;
+        let now = self.now();
+        let r = s.runs.get_mut(&o.scope.run).context("closed")?;
+        if r.authority_mut(o.owner).note_progress(o.owner, attempt, now) {
+            return Ok(());
+        }
+        drop(s);
+        self.renew(o, attempt)
+    }
+
     fn renew(&self, o: &Offer, attempt: Id) -> Result<()> {
         let mut s = self.lock();
         self.authorize(&s, o)?;
@@ -2370,7 +2419,9 @@ impl Home {
         traffic: &mut Traffic,
         prefetched_attempt: Option<Id>,
     ) -> Result<bool> {
-        let until = tokio::time::Instant::now() + Duration::from_secs(600);
+        // Idle watchdog (reset whenever the worker reports `Message::Progress`),
+        // not a fixed wall-clock cap on long-running Cycles frames.
+        let mut until = tokio::time::Instant::now() + RENDER_IDLE;
         let mut beat = tokio::time::interval(BEAT);
         let message = loop {
             tokio::select! {
@@ -2396,7 +2447,14 @@ impl Home {
                         self.release(o,reason,Some(&diagnostic));
                         return Ok(false);
                     }
-                    Message::Progress{attempt:a,ordinal,..} if a==attempt && ordinal==unit.ordinal=>continue,
+                    Message::Progress{attempt:a,ordinal,..} if a==attempt && ordinal==unit.ordinal=>{
+                        until = tokio::time::Instant::now() + RENDER_IDLE;
+                        let _ = self.note_progress(o, attempt);
+                        if let Some(pa) = prefetched_attempt {
+                            let _ = self.note_progress(o, pa);
+                        }
+                        continue;
+                    }
                     other=>break other,
                 },
             }
@@ -2426,7 +2484,6 @@ impl Home {
                 && profile == o.profile
                 && recipe.dimensions() == Some([w, h])
                 && (1..=crate::wire::MAX_RESULT_BYTES).contains(&len)
-                && timing_ms <= 600_000
                 && warning_codes.is_empty(),
             "invalid frame receipt"
         );
@@ -2480,9 +2537,9 @@ impl Home {
         }
         let scope = o.scope.result(attempt, ordinal);
         let before = traffic.output;
-        // One wall-clock budget for the descriptor and all output chunks,
-        // independent of each stream's own timeout. Renew during reads too:
-        // a single valid stream may outlast the entire lease.
+        let recv_progress = traffic.progress.clone();
+        // Progress-based idle watchdog for the descriptor and all output chunks.
+        // Renew during reads too: a single valid stream may outlast one lease TTL.
         let transfer = async {
             let table = traffic
                 .receive_result(link, scope, 0, Expected::Descriptor(chunk_table_root, None))
@@ -2543,22 +2600,31 @@ impl Home {
             .await?
         };
         let send_wire_renew = crate::wire::metered(link.conn.alpn());
-        let image = transfer_with_renewal(
+        let image = transfer_with_progress(
             transfer,
-            || {
-                self.renew(o, attempt)?;
+            &recv_progress,
+            |progressed| {
+                if progressed {
+                    self.note_progress(o, attempt)?;
+                } else {
+                    self.renew(o, attempt)?;
+                }
                 if send_wire_renew {
                     link.try_renew(attempt);
                 }
                 if let Some(pa) = prefetched_attempt {
-                    let _ = self.renew(o, pa);
+                    let _ = if progressed {
+                        self.note_progress(o, pa)
+                    } else {
+                        self.renew(o, pa)
+                    };
                     if send_wire_renew {
                         link.try_renew(pa);
                     }
                 }
                 Ok(())
             },
-            Duration::from_secs(600),
+            STAGING_IDLE,
         )
         .await?;
         let digest = transfer_with_renewal(
@@ -2592,7 +2658,54 @@ impl Home {
     }
 }
 
-/// Only home extends the lease; traffic cannot reset the overall deadline.
+/// Idle silence watchdog for active staging and bulk result transfers.
+/// Reset on every 64 KiB block, `DataAck`, or staging control message.
+const STAGING_IDLE: Duration = Duration::from_secs(180);
+/// Idle silence watchdog for a remote worker rendering a frame with zero
+/// `Message::Progress` heartbeats.
+const RENDER_IDLE: Duration = Duration::from_secs(600);
+
+/// Run `work` while renewing leases on `BEAT`, failing only when `progress`
+/// stops advancing for a full `idle` window (zero wall-clock cap on active
+/// transfers; a genuinely stalled transfer still times out at `idle`).
+async fn transfer_with_progress<T>(
+    work: impl Future<Output = Result<T>>,
+    progress: &std::sync::atomic::AtomicU64,
+    mut renew: impl FnMut(bool) -> Result<()>,
+    idle: Duration,
+) -> Result<T> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut beat = tokio::time::interval(BEAT);
+    let mut seen = progress.load(Relaxed);
+    let mut deadline = tokio::time::Instant::now() + idle;
+    tokio::pin!(work);
+    loop {
+        tokio::select! {
+            biased;
+            result = &mut work => return result,
+            _ = tokio::time::sleep_until(deadline) => {
+                let now_seen = progress.load(Relaxed);
+                if now_seen != seen {
+                    seen = now_seen;
+                    deadline = tokio::time::Instant::now() + idle;
+                    continue;
+                }
+                bail!("transfer timeout");
+            }
+            _ = beat.tick() => {
+                let now_seen = progress.load(Relaxed);
+                let progressed = now_seen != seen;
+                if progressed {
+                    seen = now_seen;
+                    deadline = tokio::time::Instant::now() + idle;
+                }
+                renew(progressed)?;
+            }
+        }
+    }
+}
+
+/// Fixed-idle renewal helper for non-streamed steps (e.g. local commit/projection).
 async fn transfer_with_renewal<T>(
     work: impl Future<Output = Result<T>>,
     mut renew: impl FnMut() -> Result<()>,
@@ -2609,6 +2722,36 @@ async fn transfer_with_renewal<T>(
             result=&mut work=>return result,
         }
     }
+}
+
+#[tokio::test]
+async fn active_progress_extends_transfer_past_idle_window_while_stall_times_out() {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    let idle = Duration::from_millis(80);
+    let progress = std::sync::Arc::new(AtomicU64::new(0));
+    let p = progress.clone();
+    let work = async move {
+        for _ in 0..8 {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            p.fetch_add(1, Relaxed);
+        }
+        Ok::<_, anyhow::Error>(42u32)
+    };
+    let val = transfer_with_progress(work, &progress, |_| Ok(()), idle)
+        .await
+        .expect("actively progressing transfer must not hit idle timeout");
+    assert_eq!(val, 42);
+
+    let silent = AtomicU64::new(0);
+    let err = transfer_with_progress(
+        std::future::pending::<Result<()>>(),
+        &silent,
+        |_| Ok(()),
+        idle,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("transfer timeout"), "{err}");
 }
 
 #[tokio::test]

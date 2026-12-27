@@ -1221,11 +1221,16 @@ impl<'a> InFlight<'a> {
 
 impl Drop for InFlight<'_> {
     fn drop(&mut self) {
-        if self.registered
-            && self.shared.in_flight.fetch_sub(1, Ordering::SeqCst) == 1
-            && let Some(tx) = self.shared.actor_wake.get()
-        {
-            let _ = tx.send(ActorMsg::Wake);
+        if self.registered {
+            // Always restart the idle grace window when an admitted request
+            // completes (including after a long-running or failed farm render)
+            // so the author session is never immediately reaped.
+            handlers::session::mark_work();
+            if self.shared.in_flight.fetch_sub(1, Ordering::SeqCst) == 1
+                && let Some(tx) = self.shared.actor_wake.get()
+            {
+                let _ = tx.send(ActorMsg::Wake);
+            }
         }
     }
 }

@@ -8,13 +8,11 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::Arc,
-    time::Duration,
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::{ChildStdin, ChildStdout},
     sync::Mutex,
-    time::timeout,
 };
 
 pub struct CyclesRenderer {
@@ -294,8 +292,6 @@ impl Renderer for CyclesRenderer {
         _unit: Unit,
         stop: CancellationToken,
     ) -> Result<Vec<u8>, Reason> {
-        timeout(Duration::from_secs(600), self.frame(scene, recipe, stop))
-            .await
-            .unwrap_or(Err(Reason::RenderTimeout))
+        self.frame(scene, recipe, stop).await
     }
 }

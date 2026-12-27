@@ -295,10 +295,13 @@ pub fn projected_leaves(
 pub(crate) struct Uplink {
     next: std::sync::Arc<std::sync::Mutex<tokio::time::Instant>>,
     bytes_per_second: u32,
+    wire_bytes: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Uplink {
     pub(crate) async fn pace(&self, bytes: usize) {
+        self.wire_bytes
+            .fetch_add(bytes as u64, std::sync::atomic::Ordering::Relaxed);
         let due = {
             let mut next = self.next.lock().unwrap();
             *next = (*next).max(tokio::time::Instant::now())
@@ -316,7 +319,19 @@ pub fn throttle(home: &Home, bytes_per_second: u32) {
     *home.0.uplink.lock().unwrap() = Some(Uplink {
         next: std::sync::Arc::new(std::sync::Mutex::new(tokio::time::Instant::now())),
         bytes_per_second,
+        wire_bytes: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
     });
+}
+
+/// Exact payload wire bytes (post-compression) paced out through Home's
+/// throttled uplink since the last [`throttle`] call.
+pub fn uplink_bytes(home: &Home) -> u64 {
+    home.0
+        .uplink
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map_or(0, |u| u.wire_bytes.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 impl Driver {
