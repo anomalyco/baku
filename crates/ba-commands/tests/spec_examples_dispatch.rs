@@ -33,6 +33,7 @@ const SIDE_EFFECTING: &[&str] = &[
     "image.save",
     "image.stats",
     "image.diff",
+    "image.resize",
     "export.glb",
     "job.cancel",
     "job.list",

@@ -611,7 +611,7 @@ fn session(mut s: Stream, root: &Path, home: &Home, rt: &Handle) -> Result<()> {
             ensure!(names.scope() == scope, "foreign broker");
             let pos = names
                 .lookup(&session)?
-                .and_then(|g| home.enqueue_waiter(g, &worker, waiter))
+                .and_then(|g| home.enqueue_waiter_for_session(g, &session, &worker, waiter))
                 .map(|p| p as u64);
             return write(&mut s, &Reply::Queued(pos));
         }
@@ -752,7 +752,7 @@ fn session(mut s: Stream, root: &Path, home: &Home, rt: &Handle) -> Result<()> {
     s.set_write_timeout(Some(IDLE_TIMEOUT))?;
     if let (Admission::Lan(id), Some(worker_id), Some(w)) = (&admission, &spec.worker, waiter) {
         // Refresh the head-of-line claim across the local scene upload.
-        let _ = home.enqueue_waiter(*id, worker_id, w);
+        let _ = home.enqueue_waiter_for_session(*id, &spec.session, worker_id, w);
     }
     write(&mut s, &Reply::Upload)?;
     let total = spec.frames.len() as u32;

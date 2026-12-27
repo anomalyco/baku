@@ -42,7 +42,55 @@ pub fn specs() -> Vec<CommandSpec> {
         scene_write: crate::schema::SceneWrite::Never,
         returns_image: false,
         plane: CommandPlane::Scene,
-    }, measurement(false), measurement(true)]
+    }, measurement(false), measurement(true), resize_spec()]
+}
+
+fn resize_spec() -> CommandSpec {
+    CommandSpec {
+        name: "image.resize".into(),
+        category: "image".into(),
+        summary: "Resize a PNG, JPEG, WebP, TIFF or OpenEXR file to a PNG or JPEG (including --model <= 1568 px).".into(),
+        description: "Reuses Baku's model-image scaler (Lanczos3; linear OpenEXR converted to clipped sRGB8). Pass exactly one of model:true (fits longest edge <= 1568 px within the 5 MiB base64 budget, never upscales), max_edge (fits longest edge, never upscales), or width + height (exact size). Output format follows out's extension (.png, .jpg, .jpeg).".into(),
+        side_effects: "Reads path and writes or overwrites out; the scene is unchanged.".into(),
+        cost_hint: "Linear in input and output pixels.".into(),
+        params_schema: json!({
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "minLength": 1, "description": "Input image file path (PNG, JPEG, WebP, TIFF, or OpenEXR)."},
+                "out": {"type": "string", "minLength": 1, "description": "Output image file path (.png, .jpg, or .jpeg)."},
+                "model": {"type": "boolean", "description": "Fit longest edge <= 1568 px within the 5 MiB base64 budget (never upscales)."},
+                "max_edge": {"type": "integer", "minimum": 1, "description": "Fit longest edge to at most N pixels, preserving aspect ratio (never upscales)."},
+                "width": {"type": "integer", "minimum": 1, "description": "Exact output width in pixels (requires height)."},
+                "height": {"type": "integer", "minimum": 1, "description": "Exact output height in pixels (requires width)."},
+                "layer": {"type": "string", "minLength": 1, "description": "OpenEXR layer name or channel prefix (e.g. beauty, normal)."}
+            },
+            "required": ["path", "out"],
+            "additionalProperties": false
+        }),
+        result_schema: json!({
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "width": {"type": "integer"},
+                "height": {"type": "integer"},
+                "source_width": {"type": "integer"},
+                "source_height": {"type": "integer"},
+                "mime": {"type": "string"},
+                "bytes": {"type": "integer"},
+                "quality": {"type": ["integer", "null"]}
+            },
+            "required": ["path", "width", "height", "source_width", "source_height", "mime", "bytes", "quality"],
+            "additionalProperties": false
+        }),
+        examples: vec![CommandExample {
+            params: json!({"path": "render.png", "out": "render_small.jpg", "model": true}),
+            note: "Downscale a render to model-ready size (<= 1568 px long edge)".into(),
+        }],
+        mutating: false,
+        scene_write: crate::schema::SceneWrite::Never,
+        returns_image: false,
+        plane: CommandPlane::Scene,
+    }
 }
 fn measurement(diff: bool) -> CommandSpec {
     let path = json!({"type":"string","minLength":1,"description":"Image file path."});

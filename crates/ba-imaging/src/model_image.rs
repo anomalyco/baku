@@ -299,3 +299,203 @@ fn encode_jpeg(img: &RgbImage, quality: u8) -> Result<ModelImage, String> {
         quality: Some(quality),
     })
 }
+
+/// Target sizing mode for [`resize_image_file`] and [`resize_image_bytes`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResizeTarget {
+    /// Model-optimized downscale (longest edge at most [`MODEL_IMAGE_MAX_EDGE`],
+    /// never upscaled, encoded within [`MODEL_IMAGE_MAX_BASE64_BYTES`]).
+    Model,
+    /// Downscale so the longest edge is at most `edge` (preserving aspect ratio,
+    /// never upscaled).
+    MaxEdge(u32),
+    /// Resize to exact `width` x `height` pixels.
+    Exact { width: u32, height: u32 },
+}
+
+/// Encoded output metadata returned by [`resize_image_bytes`] / [`resize_image_file`].
+#[derive(Debug, Clone)]
+pub struct ResizedImage {
+    pub bytes: Vec<u8>,
+    pub mime: &'static str,
+    pub width: u32,
+    pub height: u32,
+    pub source_width: u32,
+    pub source_height: u32,
+    pub quality: Option<u8>,
+}
+
+fn output_is_png(output: &Path) -> Result<bool, String> {
+    match output
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("png") => Ok(true),
+        Some("jpg" | "jpeg") => Ok(false),
+        _ => Err(format!(
+            "unsupported output extension for {}: use .png, .jpg, or .jpeg",
+            output.display()
+        )),
+    }
+}
+
+fn rgba_over_black(img: &RgbaImage) -> RgbImage {
+    let mut rgb = Vec::with_capacity((img.width() as usize) * (img.height() as usize) * 3);
+    for &[r, g, b, a] in img.as_raw().as_chunks::<4>().0 {
+        if a == 255 {
+            rgb.extend_from_slice(&[r, g, b]);
+        } else {
+            let a16 = u16::from(a);
+            rgb.push(((u16::from(r) * a16 + 127) / 255) as u8);
+            rgb.push(((u16::from(g) * a16 + 127) / 255) as u8);
+            rgb.push(((u16::from(b) * a16 + 127) / 255) as u8);
+        }
+    }
+    RgbImage::from_raw(img.width(), img.height(), rgb).expect("validated RGB pixels")
+}
+
+fn encode_resized(
+    img: image::DynamicImage,
+    output: &Path,
+    target: ResizeTarget,
+) -> Result<ResizedImage, String> {
+    let want_png = output_is_png(output)?;
+    let source_width = img.width();
+    let source_height = img.height();
+    if source_width == 0 || source_height == 0 {
+        return Err("cannot resize a zero-sized image".into());
+    }
+    let has_alpha = img.color().has_alpha();
+    let encoded = match target {
+        ResizeTarget::Model => {
+            if want_png {
+                let rgba = capped(img.to_rgba8());
+                png_fitted(rgba)?
+            } else if has_alpha {
+                let rgba = capped(img.to_rgba8());
+                jpeg_fitted(rgba_over_black(&rgba))?
+            } else {
+                model_image_rgb8(&img.to_rgb8())?
+            }
+        }
+        ResizeTarget::MaxEdge(edge) => {
+            if edge == 0 {
+                return Err("max_edge must be at least 1".into());
+            }
+            let (w, h) = fitted(source_width, source_height, edge);
+            encode_to_size(img, has_alpha, w, h, want_png)?
+        }
+        ResizeTarget::Exact { width, height } => {
+            if width == 0 || height == 0 {
+                return Err("width and height must be at least 1".into());
+            }
+            encode_to_size(img, has_alpha, width, height, want_png)?
+        }
+    };
+    Ok(ResizedImage {
+        bytes: encoded.bytes,
+        mime: encoded.mime,
+        width: encoded.width,
+        height: encoded.height,
+        source_width,
+        source_height,
+        quality: encoded.quality,
+    })
+}
+
+fn encode_to_size(
+    img: image::DynamicImage,
+    has_alpha: bool,
+    w: u32,
+    h: u32,
+    want_png: bool,
+) -> Result<ModelImage, String> {
+    let same = (w, h) == (img.width(), img.height());
+    if want_png {
+        if has_alpha {
+            let src = img.to_rgba8();
+            let dst = if same {
+                src
+            } else {
+                image::imageops::resize(&src, w, h, image::imageops::FilterType::Lanczos3)
+            };
+            let bytes = crate::encode_png_rgba8(w, h, dst.as_raw(), crate::PngChannels::Rgba)?;
+            Ok(ModelImage {
+                bytes,
+                mime: "image/png",
+                width: w,
+                height: h,
+                quality: None,
+            })
+        } else {
+            let src = img.to_rgb8();
+            let dst = if same {
+                src
+            } else {
+                image::imageops::resize(&src, w, h, image::imageops::FilterType::Lanczos3)
+            };
+            let bytes = crate::encode_png_rgb8(&dst)?;
+            Ok(ModelImage {
+                bytes,
+                mime: "image/png",
+                width: w,
+                height: h,
+                quality: None,
+            })
+        }
+    } else {
+        let rgb = if has_alpha {
+            let src = img.to_rgba8();
+            let dst = if same {
+                src
+            } else {
+                image::imageops::resize(&src, w, h, image::imageops::FilterType::Lanczos3)
+            };
+            rgba_over_black(&dst)
+        } else {
+            let src = img.to_rgb8();
+            if same {
+                src
+            } else {
+                image::imageops::resize(&src, w, h, image::imageops::FilterType::Lanczos3)
+            }
+        };
+        encode_jpeg(&rgb, 92)
+    }
+}
+
+/// Decode an image (PNG, JPEG, WebP, TIFF, or OpenEXR with optional `layer`,
+/// converting linear EXR to clipped sRGB8) from `bytes` and encode it resized
+/// for `output`'s extension (`.png`, `.jpg`, `.jpeg`).
+pub fn resize_image_bytes(
+    input_label: &Path,
+    bytes: &[u8],
+    output: &Path,
+    target: ResizeTarget,
+    layer: Option<&str>,
+) -> Result<ResizedImage, String> {
+    let img = crate::stats::input::decode_bytes(input_label, bytes, layer)?;
+    encode_resized(img, output, target)
+}
+
+/// Decode `input` (PNG, JPEG, WebP, TIFF, or OpenEXR with optional `layer`),
+/// resize according to `target`, and write the encoded image to `output`
+/// (creating missing parent directories).
+pub fn resize_image_file(
+    input: &Path,
+    output: &Path,
+    target: ResizeTarget,
+    layer: Option<&str>,
+) -> Result<ResizedImage, String> {
+    let img = crate::stats::input::decode(input, layer)?;
+    let resized = encode_resized(img, output, target)?;
+    if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    }
+    std::fs::write(output, &resized.bytes)
+        .map_err(|e| format!("cannot write {}: {e}", output.display()))?;
+    Ok(resized)
+}

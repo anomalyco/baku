@@ -119,6 +119,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "cache_hit": {"type": "boolean"},
                 "artifacts": {"type": "object", "additionalProperties": true},
                 "previews": {"type": "array", "items": {"type": "string"}},
+                "stdout": {"type": "string", "description": "Captured stdout written by the Blood program during execution (omitted when empty)."},
                 "qa": {}
             },
             "required": ["ok"],

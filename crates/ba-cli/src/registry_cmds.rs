@@ -70,7 +70,7 @@ Capabilities
   Bake        ba bake | ba bake.maps | ba bake.physics
   Render      ba render.frame | ba render.contact_sheet | ba render.sequence
   Spatial     ba spatial.clearance | ba spatial.section | ba camera.fit
-  Checks      ba lint | ba image stats | ba image diff
+  Checks      ba lint | ba image stats | ba image diff | ba image resize
   Assets      ba asset.import | ba asset.export | ba export.glb
   Edit        ba edit (conform MP4, sheet, stem mix, master, inspect, verify)
   Physics     ba fluid | ba rigid | ba cloth | ba softbody

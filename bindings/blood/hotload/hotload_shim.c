@@ -1266,3 +1266,8 @@ BA_HIDDEN BaStatus ba_soft_skin_raw(float *points, size_t count, const uint32_t 
 BA_HIDDEN BaStatus ba_scene_snow_look(BaScene scene, uint32_t *out) {
   BA_REQ_API(); return BA_TLS_HOST->scene_snow_look(scene, out);
 }
+BA_HIDDEN void ba_set_last_error(const uint8_t *msg, size_t len) {
+  if (BA_TLS_HOST && BA_TLS_HOST->set_last_error) {
+    BA_TLS_HOST->set_last_error(msg, len);
+  }
+}

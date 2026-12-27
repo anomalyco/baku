@@ -157,6 +157,7 @@ const COMMANDS: &[(&str, HandlerFn)] = &[
     command!("asset.load"),
     command!("export.glb"),
     command!("image.diff"),
+    command!("image.resize"),
     command!("image.save"),
     command!("image.stats"),
     command!("texture.delight"),

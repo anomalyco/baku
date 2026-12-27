@@ -136,10 +136,11 @@ pub struct BaRenderOptions {
     pub holdout_object_id: u64
 }
 
-/// Non-OK C ABI status. Read `last_error()` for the borrowed message.
-@derive(Copy)
+/// Non-OK C ABI status with an optional plain-text diagnostic.
+/// When `said` is empty, read `last_error()` for the host's borrowed message.
 pub struct BaError {
     pub status: i32
+    pub said: str = ""
 }
 
 @derive(Copy) @repr(C) pub struct BaMaterial {
@@ -660,6 +661,7 @@ pub extern service Baku {
                   @ptr mut poses: Option<[f32]>, pose_count: std.ffi.CSize) -> i32 = "ba_links_read";
     fn links_free(links: u64) -> i32 = "ba_links_free";
     fn ba_last_error() -> std.ffi.CStr = "ba_last_error";
+    fn ba_set_last_error(@ptr msg: [u8], len: std.ffi.CSize) = "ba_set_last_error";
     fn ba_scene_new(mut out: u64) -> i32 = "ba_scene_new";
     fn ba_scene_open_blend(path: std.ffi.CStr, mut out: u64) -> i32 = "ba_scene_open_blend";
     fn ba_scene_save_blend(scene: u64, path: std.ffi.CStr) -> i32 = "ba_scene_save_blend";
@@ -1087,6 +1089,15 @@ pub fn arg_bool(key: str, default: bool) -> bool needs { Baku } {
 /// Borrowed error text for the last status call on this thread.
 pub fn last_error() -> std.ffi.CStr needs { Baku } {
     Baku.ba_last_error()
+}
+
+/// Record a UTF-8 diagnostic (sanitized by the host) as this thread's last error.
+/// Called automatically by the `ba run` entry trampoline when `BaError.said` is non-empty.
+pub fn set_last_error(msg: str) needs { Baku } {
+    if !msg.is_empty() {
+        let bytes = std.bytes.of_str(msg)
+        Baku.ba_set_last_error(bytes, std.ffi.CSize.from_u64(bytes.len()))
+    }
 }
 
 /// Create an empty scene with a camera and light.

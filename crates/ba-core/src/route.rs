@@ -100,6 +100,7 @@ const COMMANDS: &[(&str, Requirement)] = &[
     ("export.glb", AssetWriter),
     ("image.stats", FilePixels),
     ("image.diff", FilePixels),
+    ("image.resize", FilePixels),
     ("image.save", FilePixels),
     ("texture.extract", FilePixels),
     ("texture.delight", FilePixels),

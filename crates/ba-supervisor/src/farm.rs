@@ -965,4 +965,36 @@ mod tests {
         assert!(admin.starts_with(root.join("farm")));
         assert!(path_bytes(admin) < path_bytes(root) + 24);
     }
+
+    #[test]
+    fn snapshot_preserves_worker_waiting_and_ordered_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let worker_id = "a".repeat(64);
+        let value = json!({
+            "role": "home",
+            "workers": [
+                {"id": "home", "state": "idle", "leased": []},
+                {
+                    "id": worker_id,
+                    "state": "rendering",
+                    "leased": [1],
+                    "waiting": 2,
+                    "queue": [
+                        {"position": 1, "session": "show-handto"},
+                        {"position": 2, "session": "face-asleep"},
+                    ],
+                },
+            ],
+        });
+        publish(dir.path(), &value).unwrap();
+        let read = snapshot(dir.path(), true).unwrap();
+        assert_eq!(read["workers"][1]["waiting"], 2);
+        assert_eq!(
+            read["workers"][1]["queue"],
+            json!([
+                {"position": 1, "session": "show-handto"},
+                {"position": 2, "session": "face-asleep"},
+            ])
+        );
+    }
 }

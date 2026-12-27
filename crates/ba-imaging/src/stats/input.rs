@@ -14,7 +14,7 @@ pub fn load_rgb8_layer(path: &Path, layer: Option<&str>) -> Result<RgbImage, Str
     decode(path, layer).map(DynamicImage::into_rgb8)
 }
 
-pub(super) fn decode(path: &Path, layer: Option<&str>) -> Result<DynamicImage, String> {
+pub(crate) fn decode(path: &Path, layer: Option<&str>) -> Result<DynamicImage, String> {
     let error = |e: std::io::Error| format!("{}: {e}", path.display());
     let reader = ImageReader::open(path)
         .and_then(|r| r.with_guessed_format())
@@ -22,7 +22,7 @@ pub(super) fn decode(path: &Path, layer: Option<&str>) -> Result<DynamicImage, S
     decode_reader(path, reader, layer)
 }
 
-pub(super) fn decode_bytes(
+pub(crate) fn decode_bytes(
     path: &Path,
     bytes: &[u8],
     layer: Option<&str>,

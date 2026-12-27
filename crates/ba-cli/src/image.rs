@@ -7,9 +7,11 @@ use std::{path::PathBuf, thread};
 const HELP: &str = "\
 ba image stats PATH|GLOB... [--box BOX] [--layer NAME] [--luma-above N] [--luma-below N] [--mask 'r>80,g<25,b<40']
 ba image diff (A B | --sequence 'frame_*.png') [--box BOX] [--layer NAME] [--threshold N]
+ba image resize IN OUT (--model | --max-edge N | --width W --height H) [--layer NAME]
 BOX: x0,y0,x1,y1 inclusive, clamped pixels from top left; decimals or norm: use 0..1.
 JSON lines: RGB8 (EXR linear → clipped sRGB8; default R/G/B, beauty, Combined), alpha ignored; Rec.709 luma, nearest-rank percentiles.
 0..255: strict luma bounds; changed if any RGB delta > N (default 0); identical is exact, infinite PSNR is null.
+resize: reads PNG/JPEG/WebP/TIFF/EXR and writes .png or .jpg/.jpeg; --model fits longest edge <= 1568 px within the 5 MiB base64 budget (never upscales).
 ";
 
 pub fn run(globals: &Globals, args: &[String]) -> i32 {
@@ -42,14 +44,160 @@ pub fn run_command(globals: &Globals, command: &str, params: &Value) -> i32 {
         }
         Err(message) => {
             let error = CliError::validation(message)
-                .with_hint("See ba describe image.stats or image.diff.");
+                .with_hint("See ba describe image.stats, image.diff, or image.resize.");
             out::print_error(&error, globals.pretty);
             error.exit
         }
     }
 }
 
+fn resize_result_json(out_path: &std::path::Path, r: &ba_imaging::ResizedImage) -> Value {
+    serde_json::json!({
+        "path": out_path.to_string_lossy(),
+        "width": r.width,
+        "height": r.height,
+        "source_width": r.source_width,
+        "source_height": r.source_height,
+        "mime": r.mime,
+        "bytes": r.bytes.len(),
+        "quality": r.quality,
+    })
+}
+
+fn resolve_local_path(raw: &str) -> Result<PathBuf, String> {
+    if raw.starts_with("//") {
+        return Err(format!(
+            "{raw}: scene-relative paths are not supported here; pass a path relative to the working directory, or an absolute one"
+        ));
+    }
+    Ok(if raw.starts_with('~') {
+        ba_protocol::platform::expand_home(raw)
+    } else {
+        PathBuf::from(raw)
+    })
+}
+
+fn resize_target(
+    model: bool,
+    max_edge: Option<u32>,
+    width: Option<u32>,
+    height: Option<u32>,
+) -> Result<ba_imaging::ResizeTarget, String> {
+    let modes = usize::from(model)
+        + usize::from(max_edge.is_some())
+        + usize::from(width.is_some() || height.is_some());
+    if modes != 1 {
+        return Err(
+            "resize requires exactly one of --model, --max-edge N, or --width W --height H".into(),
+        );
+    }
+    if model {
+        Ok(ba_imaging::ResizeTarget::Model)
+    } else if let Some(edge) = max_edge {
+        if edge == 0 {
+            return Err("max_edge must be at least 1".into());
+        }
+        Ok(ba_imaging::ResizeTarget::MaxEdge(edge))
+    } else {
+        match (width, height) {
+            (Some(w), Some(h)) if w >= 1 && h >= 1 => {
+                Ok(ba_imaging::ResizeTarget::Exact { width: w, height: h })
+            }
+            (Some(_), Some(_)) => Err("width and height must be at least 1".into()),
+            _ => Err("pass both --width and --height together".into()),
+        }
+    }
+}
+
+fn resize_command(p: &Value) -> Result<Value, String> {
+    let input = resolve_local_path(p["path"].as_str().ok_or("Expected input path")?)?;
+    let output = resolve_local_path(p["out"].as_str().ok_or("Expected output path 'out'")?)?;
+    let layer = match &p["layer"] {
+        Value::Null => None,
+        Value::String(s) if !s.is_empty() => Some(s.as_str()),
+        _ => return Err("layer expects a non-empty string".into()),
+    };
+    let u32_opt = |key: &str| -> Result<Option<u32>, String> {
+        match &p[key] {
+            Value::Null => Ok(None),
+            v => v
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .map(Some)
+                .ok_or_else(|| format!("{key} expects a positive integer")),
+        }
+    };
+    let model = p["model"].as_bool().unwrap_or(false);
+    let target = resize_target(model, u32_opt("max_edge")?, u32_opt("width")?, u32_opt("height")?)?;
+    let resized = ba_imaging::resize_image_file(&input, &output, target, layer)?;
+    Ok(resize_result_json(&output, &resized))
+}
+
+fn execute_resize(args: &[String], mut emit: impl FnMut(Value)) -> Result<(), String> {
+    let mut iter = args.iter().map(String::as_str);
+    let mut paths = Vec::new();
+    let mut model = false;
+    let mut max_edge = None;
+    let mut width = None;
+    let mut height = None;
+    let mut layer = None;
+    let mut flags = Vec::new();
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            paths.extend(iter);
+            break;
+        }
+        if !arg.starts_with('-') {
+            paths.push(arg);
+            continue;
+        }
+        let (flag, inline) = arg
+            .split_once('=')
+            .map_or((arg, None), |(f, v)| (f, Some(v)));
+        if flags.contains(&flag) {
+            return Err(format!("duplicate {flag}"));
+        }
+        flags.push(flag);
+        if flag == "--model" {
+            if inline.is_some() {
+                return Err("--model does not take a value".into());
+            }
+            model = true;
+            continue;
+        }
+        let value = inline
+            .or_else(|| iter.next())
+            .filter(|v| !v.is_empty() && !v.starts_with("--"))
+            .ok_or_else(|| format!("expected a value for {flag}"))?;
+        let parse_pos = |name: &str, raw: &str| -> Result<u32, String> {
+            raw.parse::<u32>()
+                .ok()
+                .filter(|&n| n >= 1)
+                .ok_or_else(|| format!("{name} expects a positive integer"))
+        };
+        match flag {
+            "--max-edge" => max_edge = Some(parse_pos("--max-edge", value)?),
+            "--width" => width = Some(parse_pos("--width", value)?),
+            "--height" => height = Some(parse_pos("--height", value)?),
+            "--layer" => layer = Some(value.to_owned()),
+            _ => return Err(format!("unknown image resize option: {flag}")),
+        }
+    }
+    if paths.len() != 2 {
+        return Err("resize needs exactly two paths: IN OUT".into());
+    }
+    let input = resolve_local_path(paths[0])?;
+    let output = resolve_local_path(paths[1])?;
+    let target = resize_target(model, max_edge, width, height)?;
+    let resized = ba_imaging::resize_image_file(&input, &output, target, layer.as_deref())?;
+    emit(resize_result_json(&output, &resized));
+    Ok(())
+}
+
 fn measure_command(command: &str, p: &Value) -> Result<Value, String> {
+    if command == "image.resize" {
+        return resize_command(p);
+    }
     let diff = command == "image.diff";
     let crop = match &p["box"] {
         Value::Null => Crop::default(),
@@ -135,10 +283,13 @@ fn measure_command(command: &str, p: &Value) -> Result<Value, String> {
     }
 }
 fn execute(args: &[String], emit: impl FnMut(Value)) -> Result<(), String> {
+    if args.first().map(String::as_str) == Some("resize") {
+        return execute_resize(&args[1..], emit);
+    }
     let mut args = args.iter().map(String::as_str);
     let action = match args.next() {
         Some(cmd @ ("stats" | "diff")) => cmd,
-        _ => return Err("expected image stats or image diff".into()),
+        _ => return Err("expected image stats, image diff, or image resize".into()),
     };
     let mut options = StatsOptions::default();
     let mut threshold = 0;
@@ -384,7 +535,7 @@ mod tests {
 
     #[test]
     fn mixed_inputs_and_bad_arguments() {
-        assert_eq!(HELP.lines().count(), 5);
+        assert_eq!(HELP.lines().count(), 7);
         let dir = tempfile::tempdir().unwrap();
         let img = RgbImage::from_pixel(3, 3, Rgb([127; 3]));
         let files = ["a.jpg", "b.webp", "c.png"].map(|name| {
@@ -540,5 +691,89 @@ mod tests {
 
         let err = invoke(&["stats", &a, "--layer", "bogus"]).unwrap_err();
         assert!(err.contains("beauty") && err.contains("normal") && err.contains("depth"), "{err}");
+    }
+
+    #[test]
+    fn resize_model_max_edge_exact_and_exr_preserve_aspect_and_pixels() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("big.png");
+        let (sw, sh) = (2400u32, 1600u32);
+        // Left half warm red-orange, right half cool blue so pixel content is verified.
+        let mut rgba = Vec::with_capacity((sw * sh * 4) as usize);
+        for _y in 0..sh {
+            for x in 0..sw {
+                if x < sw / 2 {
+                    rgba.extend_from_slice(&[220, 60, 30, 255]);
+                } else {
+                    rgba.extend_from_slice(&[30, 90, 210, 255]);
+                }
+            }
+        }
+        ba_imaging::write_png_rgba8(&src, sw, sh, &rgba, ba_imaging::PngChannels::Rgba).unwrap();
+        let src_s = src.to_string_lossy().into_owned();
+
+        // --model: 2400x1600 -> 1568x1045 (JPEG)
+        let model_out = dir.path().join("model.jpg");
+        let model_s = model_out.to_string_lossy().into_owned();
+        let r_model = invoke(&["resize", &src_s, &model_s, "--model"]).unwrap();
+        assert_eq!(r_model[0]["width"], 1568);
+        assert_eq!(r_model[0]["height"], 1045);
+        assert_eq!(r_model[0]["source_width"], 2400);
+        assert_eq!(r_model[0]["source_height"], 1600);
+        assert_eq!(r_model[0]["mime"], "image/jpeg");
+        assert_eq!(ba_imaging::image_dimensions(&model_out).unwrap(), (1568, 1045));
+        let (mw, mh, mpx) =
+            ba_imaging::decode_rgba8(&std::fs::read(&model_out).unwrap()).unwrap();
+        assert_eq!((mw, mh), (1568, 1045));
+        let left = ((500 * mw + 200) * 4) as usize;
+        let right = ((500 * mw + 1300) * 4) as usize;
+        assert!(mpx[left] > 200 && mpx[left + 2] < 50, "left={:?}", &mpx[left..left + 4]);
+        assert!(mpx[right + 2] > 190 && mpx[right] < 50, "right={:?}", &mpx[right..right + 4]);
+
+        // --max-edge 640: 2400x1600 -> 640x427 (PNG)
+        let edge_out = dir.path().join("edge.png");
+        let edge_s = edge_out.to_string_lossy().into_owned();
+        let r_edge = invoke(&["resize", &src_s, &edge_s, "--max-edge", "640"]).unwrap();
+        assert_eq!(r_edge[0]["width"], 640);
+        assert_eq!(r_edge[0]["height"], 427);
+        assert_eq!(r_edge[0]["mime"], "image/png");
+        let (ew, eh, epx) = ba_imaging::decode_rgba8(&std::fs::read(&edge_out).unwrap()).unwrap();
+        assert_eq!((ew, eh), (640, 427));
+        let el = ((200 * ew + 100) * 4) as usize;
+        let er = ((200 * ew + 500) * 4) as usize;
+        assert_eq!(&epx[el..el + 4], &[220, 60, 30, 255]);
+        assert_eq!(&epx[er..er + 4], &[30, 90, 210, 255]);
+
+        // --width / --height via image.resize command entry point
+        let exact_out = dir.path().join("exact.png");
+        let r_exact = measure_command(
+            "image.resize",
+            &json!({
+                "path": src_s,
+                "out": exact_out.to_string_lossy(),
+                "width": 320,
+                "height": 200,
+            }),
+        )
+        .unwrap();
+        assert_eq!(r_exact["width"], 320);
+        assert_eq!(r_exact["height"], 200);
+        assert_eq!(ba_imaging::image_dimensions(&exact_out).unwrap(), (320, 200));
+
+        // --max-edge never upscales.
+        let no_up = dir.path().join("noup.png");
+        let r_noup = invoke(&[
+            "resize",
+            &edge_s,
+            &no_up.to_string_lossy(),
+            "--max-edge=2000",
+        ])
+        .unwrap();
+        assert_eq!((r_noup[0]["width"].as_u64(), r_noup[0]["height"].as_u64()), (Some(640), Some(427)));
+
+        // Invalid mode combinations are rejected.
+        assert!(invoke(&["resize", &src_s, &edge_s]).is_err());
+        assert!(invoke(&["resize", &src_s, &edge_s, "--model", "--max-edge", "640"]).is_err());
+        assert!(invoke(&["resize", &src_s, &edge_s, "--width", "320"]).is_err());
     }
 }

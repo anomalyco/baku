@@ -532,12 +532,20 @@ fn scratch_file() -> std::io::Result<File> {
 #[cfg(unix)]
 impl Capture {
     fn start() -> Option<Self> {
+        Self::start_fds(&[(0, 1), (1, 2)])
+    }
+
+    fn start_stdout() -> Option<Self> {
+        Self::start_fds(&[(0, 1)])
+    }
+
+    fn start_fds(targets: &[(usize, libc::c_int)]) -> Option<Self> {
         flush_all();
         let mut capture = Self {
             file: scratch_file().ok()?,
             saved: [-1, -1],
         };
-        for (slot, target) in [1, 2].into_iter().enumerate() {
+        for &(slot, target) in targets {
             let saved = unsafe { libc::dup(target) };
             if saved < 0 {
                 return None;
@@ -564,6 +572,14 @@ impl Capture {
 #[cfg(windows)]
 impl Capture {
     fn start() -> Option<Self> {
+        Self::start_fds(&[(0, 1), (1, 2)])
+    }
+
+    fn start_stdout() -> Option<Self> {
+        Self::start_fds(&[(0, 1)])
+    }
+
+    fn start_fds(targets: &[(usize, libc::c_int)]) -> Option<Self> {
         use std::os::windows::io::{FromRawHandle, IntoRawHandle};
         flush_all();
         let raw = scratch_file().ok()?.into_raw_handle();
@@ -579,7 +595,7 @@ impl Capture {
             fd,
             saved: [-1, -1],
         };
-        for (slot, target) in [1, 2].into_iter().enumerate() {
+        for &(slot, target) in targets {
             let saved = unsafe { libc::dup(target) };
             if saved < 0 {
                 return None;
@@ -623,6 +639,17 @@ pub(super) fn attempt<T>(draw: impl FnOnce() -> T) -> (T, Vec<u8>) {
     let capture = Capture::start();
     let result = draw();
     (result, capture.map(Capture::take).unwrap_or_default())
+}
+
+/// Capture only stdout (fd 1) while `f` executes, leaving stderr untouched for
+/// daemon logging. Shares the reentrant [`CaptureLock`] with render capture so
+/// concurrent `dup2` restores never interleave.
+pub(super) fn capture_stdout<T>(f: impl FnOnce() -> T) -> (T, String) {
+    let _lock = CaptureLock::acquire();
+    let capture = Capture::start_stdout();
+    let result = f();
+    let bytes = capture.map(Capture::take).unwrap_or_default();
+    (result, String::from_utf8_lossy(&bytes).into_owned())
 }
 
 impl Capture {

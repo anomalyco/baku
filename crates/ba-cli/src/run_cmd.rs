@@ -756,6 +756,13 @@ fn exec_blood_inner(
     {
         env["previews"] = Value::Array(previews);
     }
+    if let Some(stdout) = daemon_res
+        .get("stdout")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        env["stdout"] = json!(stdout);
+    }
     Ok(env)
 }
 

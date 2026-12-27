@@ -272,6 +272,34 @@ pub extern "C" fn ba_last_error() -> *const c_char {
     .unwrap_or(c"error unavailable".as_ptr())
 }
 
+/// Sanitize and record a caller-supplied UTF-8 diagnostic as this thread's
+/// `ba_last_error()`. Strips a trailing NUL, replaces invalid UTF-8 sequences,
+/// and drops control characters other than `\t`, `\r`, and `\n`. Empty or
+/// whitespace-only inputs leave the existing error untouched.
+///
+/// # Safety
+/// When `len > 0`, `msg` must be non-null and readable for `len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_set_last_error(msg: *const u8, len: usize) {
+    let _ = catch_unwind(|| {
+        if msg.is_null() || len == 0 || len > isize::MAX as usize {
+            return;
+        }
+        // SAFETY: caller guarantees `msg` is readable for `len` bytes.
+        let bytes = unsafe { std::slice::from_raw_parts(msg, len) };
+        let bytes = bytes.strip_suffix(&[0]).unwrap_or(bytes);
+        let text = String::from_utf8_lossy(bytes);
+        let cleaned: String = text
+            .chars()
+            .filter(|&c| !c.is_control() || matches!(c, '\t' | '\r' | '\n'))
+            .collect();
+        let trimmed = cleaned.trim();
+        if !trimmed.is_empty() {
+            set_thread_error(trimmed);
+        }
+    });
+}
+
 type Table<T> = LazyLock<Mutex<HashMap<u64, Arc<Mutex<T>>>>>;
 const fn table<T>() -> Table<T> {
     LazyLock::new(|| Mutex::new(HashMap::new()))
