@@ -213,3 +213,137 @@ fn damped_ringdown_and_minute_at_rest() {
     assert!((zeta - 0.32).abs() < 0.01);
     assert!(trajectory[120].abs() < trajectory[0] * 0.01);
 }
+
+#[test]
+fn directional_recruitment_and_envelope_stiffening() {
+    // Symmetric material is odd in shear. With an additional fibre family
+    // only negative y changes; tangent compliance must fall with extension.
+    let mut c = sample();
+    c.reference = [0.; 4];
+    let response = |p: Layer, a: f32| solve(&[p], &[[0., a, 0., 0.]], true).unwrap()[0].motion[1];
+    let mut isotropic = c;
+    isotropic.envelope[3] = 0.;
+    for force in [0.1, 1., 4., 9.81, 20.] {
+        assert_eq!(response(isotropic, force), -response(isotropic, -force));
+        assert_eq!(response(c, force), response(isotropic, force));
+        assert!(response(c, -force) > response(isotropic, -force));
+    }
+    let compliance =
+        |p: Layer, force: f32| (response(p, force + 0.1) - response(p, force - 0.1)) / 0.2;
+    assert!(compliance(c, -20.) < compliance(c, -5.));
+    assert!(compliance(c, -5.) < compliance(c, 5.));
+    assert!(compliance(c, 20.) < compliance(c, 5.));
+    let mut no_shell = isotropic;
+    no_shell.envelope[2] = 0.;
+    assert!(compliance(isotropic, 20.) < compliance(no_shell, 20.));
+}
+
+#[test]
+fn thick_and_thin_layers_follow_the_same_step() {
+    // One smooth 100 ms impulse followed by one second of rest. Each
+    // layer is independently sampled from the same history. Compare the
+    // time of maximum strain to the input peak, and count resolved waves.
+    let hz = 240;
+    let mut history = vec![[0.; 4]];
+    for tick in 1..=hz * 11 / 10 {
+        let a = if tick < hz / 10 {
+            6. * (std::f32::consts::PI * tick as f32 * 10. / hz as f32).sin()
+        } else {
+            0.
+        };
+        history.push([a, 0., 0., 1. / hz as f32]);
+    }
+    let trace = |depth| {
+        let cell = Layer {
+            material: [depth, 750., 920., 0.26],
+            envelope: [0., 0., 1.5, 0.],
+            reference: [0.; 4],
+            ..sample()
+        };
+        (1..=history.len())
+            .map(|i| solve(&[cell], &history[..i], true).unwrap()[0].motion[0])
+            .collect::<Vec<_>>()
+    };
+    let mut prior = 0;
+    for depth in [0.012, 0.028, 0.038, 0.056] {
+        let signal = trace(depth);
+        let (tick, peak) = signal
+            .iter()
+            .enumerate()
+            .max_by(|(_, x), (_, y)| x.total_cmp(y))
+            .unwrap();
+        let swings = signal
+            .windows(3)
+            .filter(|w| w[1] > w[0] && w[1] > w[2] && w[1] > peak * 0.05)
+            .count();
+        let remaining = signal.last().unwrap().abs();
+        println!(
+            "depth {depth} m: peak {peak:.6} m, lag {:.4} s, {swings} resolved positive peaks, final {remaining:.6} m",
+            (tick as f32 - 12.) / hz as f32
+        );
+        assert!(tick > hz / 20 && tick > prior);
+        assert!((1..=3).contains(&swings));
+        assert!(remaining < 0.0005);
+        if depth == 0.012 {
+            assert!(signal.iter().all(|x| x.abs() < 0.005));
+        }
+        prior = tick;
+    }
+}
+
+#[test]
+fn local_gravity_reversal_uses_one_unloaded_state() {
+    let c = sample();
+    let at = |a| solve(&[c], &[a], true).unwrap()[0];
+    let upright = at([0., -9.81, 0., 0.]);
+    let prone = at([0., 0., 9.81, 0.]);
+    let supine = at([0., 0., -9.81, 0.]);
+    let side = at([9.81, 0., 0., 0.]);
+    let tilt = at([0., -9.81 * 0.5, 9.81 * 3f32.sqrt() * 0.5, 0.]);
+    for r in [prone, supine, side, tilt] {
+        assert_eq!(r.unload, upright.unload);
+        assert!((r.motion[3] * r.motion[3] * r.velocity[3] - 1.).abs() < 1e-5);
+        assert!(r.motion[1] > 0.);
+    }
+    assert_eq!(upright.motion, [0., 0., 0., 1.]);
+    assert!(supine.motion[2] < 0. && supine.motion[3] > 1.);
+    assert!(prone.motion[2] > 0. && prone.motion[3] < 1.);
+    assert!(side.motion[0] > 0. && side.motion[2] == 0.);
+    assert!(tilt.motion[1] < prone.motion[1] && tilt.motion[2] < prone.motion[2]);
+    let excursion = prone.motion[2] - supine.motion[2];
+    println!("normal gravity reversal {excursion:.6} m");
+    assert!((0.040..0.128).contains(&excursion));
+}
+
+#[test]
+fn opposed_contacts_and_capsule_are_stationary() {
+    use ba_cloth_gpu::softbody::skin::{Capsule, Constraint, project};
+    // Opposed surfaces start 36 mm across their common contact plane.
+    let source = [
+        [-0.018, 0., 0.],
+        [0.018, 0., 0.],
+        [0., 0.1, 0.],
+        [0., 0.08, 0.],
+    ];
+    let mut c = [Constraint {
+        delta: [0., 0., 0., 1.],
+        plane: [0.; 4],
+        region: 1,
+    }; 4];
+    c[0].plane = [1., 0., 0., 0.];
+    c[1].plane = [-1., 0., 0., 0.];
+    c[1].region = 2;
+    c[2].region = 3;
+    c[3].delta[3] = 0.;
+    let cap = Capsule {
+        a: [-0.1, 0.08, 0.],
+        b: [0.1, 0.08, 0.],
+        radius: 0.032,
+        region: 3,
+    };
+    let x = project(&source, &[], &c, &[cap]).unwrap();
+    assert!(x[0][0] >= x[1][0]);
+    assert!((x[2][1] - 0.112).abs() < 1e-6);
+    assert_eq!(x[3], source[3]);
+    assert_eq!(project(&x, &[], &c, &[cap]).unwrap(), x);
+}

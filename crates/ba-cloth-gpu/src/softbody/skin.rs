@@ -178,9 +178,9 @@ pub fn project(
             g.0 = if g.1 > 0. { g.0 / g.1 } else { 0. };
             largest = largest.max(g.0.abs());
         }
-        // Pressure displacement below ten micrometres is less than one
-        // thousandth of a centimetre-thick layer.
-        if largest <= 1e-5 {
+        // Require both ten-micrometre pressure resolution and less than
+        // one cubic centimetre of residual across the active regions.
+        if largest == 0. || (largest <= 1e-5 && residual < 1e-6) {
             break;
         }
         best.clear();
