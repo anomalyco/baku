@@ -5330,14 +5330,28 @@ fn handle_contact_sheet_scene(
     // A preview preset, a warm-up render or a per-cell camera override stays local; the
     // composition, labels and cells.json never leave this actor.
     let overlay_active = overlay_active(ctx);
+    let worker = get_str(params, "worker")?;
+    #[cfg(not(feature = "farm"))]
+    if worker.is_some_and(|w| !w.eq_ignore_ascii_case("local") && !w.eq_ignore_ascii_case("home")) {
+        return Err(CommandError::new(
+            ErrorCode::InvalidState,
+            "Farm unavailable. Available workers: home",
+        )
+        .with_details(json!({"reason":"farm_unavailable","available_workers":["home"]})));
+    }
     let mut warnings: Vec<String> = Vec::new();
     #[cfg(feature = "farm")]
     let mut farm_report = farm::Report::default();
     #[cfg(feature = "farm")]
-    let sheet_skip_home = crate::render_plan::skip_home();
+    let sheet_remote_worker = worker.is_some_and(|w| !ba_protocol::farm::is_home(w));
+    #[cfg(feature = "farm")]
+    let sheet_wait_for_worker = !get_bool(params, "no_wait")?.unwrap_or(false);
+    #[cfg(feature = "farm")]
+    let sheet_skip_home =
+        !worker.is_some_and(ba_protocol::farm::is_home) && crate::render_plan::skip_home();
     let fallback_start = denoise::fallbacks();
     #[cfg(feature = "farm")]
-    let farm_render = if ctx.config.farm
+    let farm_render = if (ctx.config.farm || sheet_remote_worker)
         && !external
         && views.is_none()
         && isolation.is_none()
@@ -5352,6 +5366,8 @@ fn handle_contact_sheet_scene(
             &render_frames,
             (tile_width, tile_height),
             samples,
+            worker,
+            sheet_wait_for_worker,
             &mut farm_report,
         )?
     } else {
@@ -5408,6 +5424,22 @@ fn handle_contact_sheet_scene(
                 Some("contact sheet could not be dispatched to a cloud worker"),
                 None,
             ));
+        }
+        #[cfg(feature = "farm")]
+        if sheet_remote_worker {
+            let reason = if !ctx.config.farm {
+                "farm_disabled"
+            } else {
+                farm_report
+                    .ineligibility
+                    .as_ref()
+                    .and_then(|d| d["reason"].as_str())
+                    .unwrap_or("unsupported_sheet")
+            };
+            return Err(farm::worker_error(json!({
+                "reason": reason,
+                "detail": "contact sheet could not be dispatched to the requested worker",
+            })));
         }
         let tiles = |eng: &mut NativeEngine, frames: &[i32]| {
             render_tiles(
@@ -8617,12 +8649,11 @@ fn render_sequence_inner(
         }
         #[cfg(feature = "farm")]
         if remote_worker {
-            return Err(CommandError::new(
-                ErrorCode::InvalidState,
-                "Cannot render on requested worker: remote worker did not supply the requested frames",
-            )
-            .with_hint("Check ba status and retry the render.")
-            .into());
+            let detail = farm_report
+                .ineligibility
+                .clone()
+                .unwrap_or_else(|| json!({"reason": "worker_unavailable"}));
+            return Err(farm::worker_error(detail).into());
         }
         let mut resumed_count = 0i32;
         let mut remaining_owned: Option<Vec<i32>> = None;
@@ -9190,7 +9221,11 @@ fn dispatch_render(
         return Err(farm::cloud_only_error("farm_disabled", None, None));
     }
     #[cfg(feature = "farm")]
-    let _demand = if ctx.config.farm && !is_remote_only_render(op, p) {
+    let remote_only = is_remote_only_render(op, p);
+    #[cfg(not(feature = "farm"))]
+    let remote_only = false;
+    #[cfg(feature = "farm")]
+    let _demand = if ctx.config.farm && !remote_only {
         ba_supervisor::farm::foreground().ok()
     } else {
         None
@@ -9216,6 +9251,40 @@ fn dispatch_render(
                             || cycles_device_state(ctx.engine).scene_device != "GPU"
                     }
                 });
+        // Remote-only renders (--worker <remote>, --farm, --cloud-only) must
+        // never spawn a local render-worker replica, acquire a local GPU slot,
+        // or probe Home's GPU hardware. Resolve the logical Cycles backend in
+        // memory on the author so GPU scenes seal with the right recipe device,
+        // then always restore the author's prior GPU state on exit.
+        if remote_only {
+            let prev_gpu = ctx.engine.gpu_enabled();
+            let prev_dev = last_cycles_device();
+            let prev_reason = cycles_device_reason();
+            if cycles && !cpu {
+                ctx.engine.set_gpu_enabled(true);
+                if prev_dev.as_deref().is_none_or(|d| d == "CPU")
+                    && !ctx.config.cycles_device.eq_ignore_ascii_case("CPU")
+                {
+                    let _ = activate_cycles_device(ctx.engine, &ctx.config.cycles_device);
+                }
+            }
+            let result = preserve_subframe(ctx.engine, |eng| {
+                let mut inner = CommandContext {
+                    engine: eng,
+                    state: ctx.state,
+                    config: ctx.config,
+                    registry: ctx.registry,
+                    registered_commands: ctx.registered_commands,
+                };
+                local(&mut inner, p)
+            });
+            match prev_dev {
+                Some(device) => record_cycles_device(&device, prev_reason),
+                None => clear_last_cycles_device(),
+            }
+            ctx.engine.set_gpu_enabled(prev_gpu);
+            return result;
+        }
         let is_sheet_preview = matches!(op, Operation::Sheet)
             && p["preset"].is_null()
             && sheet_preview(ctx.engine, p)?;

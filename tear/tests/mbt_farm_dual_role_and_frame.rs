@@ -1425,3 +1425,405 @@ fn p_rf_3_render_frame_queues_on_busy_worker_retries_local_priority_and_honors_n
     })?;
     Ok(())
 }
+
+struct ForbiddenLocalExecutor {
+    calls: Arc<AtomicUsize>,
+}
+
+impl ba_commands::render_executor::RenderExecutor for ForbiddenLocalExecutor {
+    fn reserve(&mut self, _: &BaConfig) -> std::result::Result<bool, CommandError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Err(CommandError::new(
+            ErrorCode::InvalidState,
+            "CUDA: ba-cycles-worker: requested device unavailable: HIP",
+        ))
+    }
+    fn configure(&mut self, _: &str) -> std::result::Result<(), CommandError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Err(CommandError::new(
+            ErrorCode::InvalidState,
+            "unexpected local renderer configure",
+        ))
+    }
+    fn execute(
+        &mut self,
+        _: ba_commands::render_executor::Task,
+    ) -> std::result::Result<ba_commands::render_executor::Outcome, CommandError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Err(CommandError::new(
+            ErrorCode::InvalidState,
+            "unexpected local renderer execute",
+        ))
+    }
+    fn tick(&mut self) {}
+    fn supports_direct_cycles(&self) -> bool {
+        true
+    }
+    fn prepare_direct_cycles(
+        &mut self,
+        _: &mut NativeEngine,
+        _: &BaConfig,
+    ) -> std::result::Result<String, CommandError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Err(CommandError::new(
+            ErrorCode::InvalidState,
+            "CUDA: ba-cycles-worker: requested device unavailable: HIP",
+        ))
+    }
+    fn identity(&self) -> Option<serde_json::Value> {
+        None
+    }
+}
+
+struct ResetRenderExecutor;
+impl Drop for ResetRenderExecutor {
+    fn drop(&mut self) {
+        ba_commands::render_executor::install(None);
+    }
+}
+
+fn seq_frame_png(frame: i32) -> Vec<u8> {
+    let r = (frame.unsigned_abs() as u8).wrapping_mul(29).wrapping_add(17);
+    let g = (frame.unsigned_abs() as u8).wrapping_mul(53).wrapping_add(71);
+    solid_png(16, 16, [r, g, 190, 255])
+}
+
+struct SequenceGatedRenderer {
+    hold_first: Arc<std::sync::atomic::AtomicBool>,
+    first_started: Arc<std::sync::atomic::AtomicBool>,
+    release_first: Arc<tokio::sync::Notify>,
+    yield_on_frame: Arc<Mutex<Option<i32>>>,
+    local_busy: Arc<std::sync::atomic::AtomicBool>,
+    finished_frames: Arc<Mutex<Vec<i32>>>,
+}
+
+impl Renderer for SequenceGatedRenderer {
+    fn busy(&self) -> bool {
+        self.local_busy.load(Ordering::SeqCst)
+    }
+
+    async fn render(
+        &self,
+        _: Arc<tempfile::TempPath>,
+        _: Recipe,
+        unit: Unit,
+        _: CancellationToken,
+    ) -> std::result::Result<Vec<u8>, Reason> {
+        let should_yield = {
+            let mut slot = self.yield_on_frame.lock().unwrap();
+            if *slot == Some(unit.frame) {
+                *slot = None;
+                true
+            } else {
+                false
+            }
+        };
+        if should_yield {
+            self.local_busy.store(true, Ordering::SeqCst);
+            return Err(Reason::LocalPriority);
+        }
+        if self.hold_first.swap(false, Ordering::SeqCst) {
+            let notified = self.release_first.notified();
+            self.first_started.store(true, Ordering::SeqCst);
+            notified.await;
+        }
+        self.finished_frames.lock().unwrap().push(unit.frame);
+        Ok(seq_frame_png(unit.frame))
+    }
+}
+
+fn run_sequence_on_thread(
+    rt_handle: tokio::runtime::Handle,
+    home: Home,
+    generation: ba_farm::Id,
+    session_name: &str,
+    local_exec_calls: Arc<AtomicUsize>,
+    params: serde_json::Value,
+) -> std::result::Result<serde_json::Value, CommandError> {
+    render_plan::install(Some(Box::new(LoopbackClient {
+        rt: rt_handle,
+        home,
+        generation,
+    })));
+    let _reset_farm = ResetFarmClient;
+    ba_commands::render_executor::install(Some(Box::new(ForbiddenLocalExecutor {
+        calls: local_exec_calls,
+    })));
+    let _reset_exec = ResetRenderExecutor;
+
+    let mut reg = ba_commands::HandlerRegistry::new();
+    ba_commands::handlers::render::register(&mut reg);
+    let mut eng = NativeEngine::new().expect("engine");
+    eng.rna_set_str("scene.render.engine", "CYCLES").unwrap();
+    eng.rna_set_str("scene.render.image_settings.file_format", "PNG")
+        .unwrap();
+    eng.rna_set_str("scene.render.image_settings.color_mode", "RGBA")
+        .unwrap();
+    eng.set_gpu_enabled(false);
+    let mut state = SessionState::new(session_name);
+    let mut cfg = BaConfig {
+        farm: true,
+        ..Default::default()
+    };
+    let specs = ba_spec::SpecRegistry::load_all();
+    let res = reg.dispatch("render.sequence", &params, &mut eng, &mut state, &mut cfg, &specs);
+    assert!(
+        !eng.gpu_enabled(),
+        "remote-only render.sequence must restore author gpu_enabled"
+    );
+    res
+}
+
+/// P-RS-1: `render.sequence --worker <W>` (including `--device GPU` with a
+/// local `RenderExecutor` installed) never spawns a local renderer or renders
+/// any frame on Home, waits cleanly on `worker_busy`, retries cleanly on
+/// mid-sequence `local_priority` while reusing already-verified frames, and
+/// honors `--no-wait` with exact `worker_busy` / `local_priority` errors (never
+/// a misleading missing-GPU error).
+#[test]
+fn p_rs_1_render_sequence_worker_waits_retries_reuses_verified_and_never_spawns_local()
+-> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()?;
+    let net = Network {
+        loopback: true,
+        ..Default::default()
+    };
+    let gpu_device = if cfg!(target_os = "macos") {
+        Device::Metal
+    } else {
+        Device::Optix
+    };
+    let gpu_cohort = Cohort {
+        abi: [31; 32],
+        profile: [32; 32],
+        device: gpu_device,
+    };
+    let hold_first = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let first_started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let release_first = Arc::new(tokio::sync::Notify::new());
+    let yield_on_frame = Arc::new(Mutex::new(None));
+    let local_busy = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let finished_frames = Arc::new(Mutex::new(Vec::new()));
+    let local_exec_calls = Arc::new(AtomicUsize::new(0));
+    let generation = [0xE5; 16];
+
+    let (home, server, worker, serve_task) = rt.block_on(async {
+        let home = Home::new(
+            Trust::open(&dir.path().join("home"), Role::Home)?,
+            dir.path().join("runs"),
+            vec![gpu_cohort],
+        )?;
+        let server = home.listen(net).await?;
+        let worker = Arc::new(
+            Worker::bind(
+                Trust::open(&dir.path().join("worker"), Role::Worker)?,
+                net,
+                dir.path().join("cache"),
+                gpu_cohort,
+                SequenceGatedRenderer {
+                    hold_first: hold_first.clone(),
+                    first_started: first_started.clone(),
+                    release_first: release_first.clone(),
+                    yield_on_frame: yield_on_frame.clone(),
+                    local_busy: local_busy.clone(),
+                    finished_frames: finished_frames.clone(),
+                },
+            )
+            .await?
+            .with_hostname("seq-gpu".into()),
+        );
+        let ticket = home
+            .host(worker.id(), generation, server.address()?)?
+            .context("invite")?;
+        let session = worker.connect(Some(&ticket.encode())).await?;
+        let peer = worker.clone();
+        let task = tokio::spawn(async move { peer.serve(session).await });
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while !home.ready(generation, gpu_device) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        Ok::<_, anyhow::Error>((home, server, worker, task))
+    })?;
+
+    let seq_params = |frames: &[i32], out_dir: &Path, no_wait: bool| {
+        serde_json::json!({
+            "frames": frames,
+            "out_dir": out_dir,
+            "width": 16,
+            "height": 16,
+            "samples": 2,
+            "chunk_size": 1,
+            "engine": "CYCLES",
+            "device": "GPU",
+            "worker": "seq-gpu",
+            "no_wait": no_wait,
+        })
+    };
+
+    // 1. Hold the remote worker busy with a separate broker run (representing a
+    //    second session daemon; avoids sharing the process-global stdout/stderr
+    //    CaptureLock inside `handle_sequence` within a single test process).
+    let blocker_spec = RunSpec {
+        worker: Some(worker.id().to_string()),
+        calibration: Default::default(),
+        session: "s1".into(),
+        job: None,
+        frames: vec![1, 2],
+        chunk_size: 1,
+        recipe: Recipe {
+            product: Product::Sequence,
+            device: gpu_device,
+            width: 16,
+            height: 16,
+            percentage: 100,
+            samples: 2,
+        },
+        extensions: Default::default(),
+    };
+    let mut blocker_run = home
+        .start(blocker_spec, generation, b"BLENDER-v300".to_vec())?
+        .context("blocker run must start on idle worker")?;
+    let h1 = rt.spawn(async move {
+        let mut verified = Vec::new();
+        loop {
+            match blocker_run.next().await? {
+                Event::Verified { unit, .. } => verified.push(unit.frame),
+                Event::Complete => return Ok::<_, anyhow::Error>(verified),
+                Event::Render { .. } => bail!("unexpected local render in blocker run"),
+            }
+        }
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while !first_started.load(Ordering::SeqCst) {
+        ensure!(std::time::Instant::now() < deadline, "blocker frame 1 did not start");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // 2. While busy, --no-wait fails fast with exact worker_busy (not a GPU error) and 0 files.
+    let out_nowait_busy = dir.path().join("seq-nowait-busy");
+    let err_busy = run_sequence_on_thread(
+        rt.handle().clone(),
+        home.clone(),
+        generation,
+        "s-nowait-busy",
+        local_exec_calls.clone(),
+        seq_params(&[5, 6], &out_nowait_busy, true),
+    )
+    .expect_err("--no-wait must fail fast on busy worker");
+    ensure!(
+        err_busy.details.as_ref().and_then(|d| d["reason"].as_str()) == Some("worker_busy"),
+        "expected worker_busy, got {err_busy:?}"
+    );
+    ensure!(fs::read_dir(&out_nowait_busy)?.next().is_none());
+
+    // 3. Concurrent sequence [3, 4] waits politely until blocker [1, 2] completes.
+    let out2 = dir.path().join("seq2");
+    let h2 = {
+        let handle = rt.handle().clone();
+        let home = home.clone();
+        let exec_calls = local_exec_calls.clone();
+        let params = seq_params(&[3, 4], &out2, false);
+        std::thread::spawn(move || {
+            run_sequence_on_thread(handle, home, generation, "s2", exec_calls, params)
+        })
+    };
+    std::thread::sleep(Duration::from_millis(120));
+    ensure!(!h2.is_finished(), "seq2 should remain queued while blocker holds worker");
+    release_first.notify_waiters();
+    let blocker_frames = rt.block_on(h1)??;
+    ensure!(blocker_frames == vec![1, 2], "got {blocker_frames:?}");
+    let r2 = h2.join().expect("h2 join").expect("seq2 ok");
+    ensure!(r2["frame_count"] == 2);
+    for f in [3, 4] {
+        ensure!(fs::read(out2.join(format!("frame_{f:04}.png")))? == seq_frame_png(f));
+    }
+
+    // Wait for worker to return idle.
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while !home.ready(generation, gpu_device) {
+        ensure!(std::time::Instant::now() < deadline, "worker did not return idle");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // 4. Mid-sequence local_priority preemption on frame 11 (after frame 10 is
+    //    verified): waits for local work to clear, retries only [11, 12], and
+    //    delivers all 3 verified frames without re-rendering frame 10.
+    finished_frames.lock().unwrap().clear();
+    *yield_on_frame.lock().unwrap() = Some(11);
+    let busy_flag = local_busy.clone();
+    let clearer = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !busy_flag.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(150));
+        busy_flag.store(false, Ordering::SeqCst);
+    });
+    let out3 = dir.path().join("seq3");
+    let r3 = run_sequence_on_thread(
+        rt.handle().clone(),
+        home.clone(),
+        generation,
+        "s3",
+        local_exec_calls.clone(),
+        seq_params(&[10, 11, 12], &out3, false),
+    )
+    .expect("seq3 must wait and retry after mid-sequence local_priority");
+    clearer.join().expect("clearer join");
+    ensure!(r3["frame_count"] == 3);
+    for f in [10, 11, 12] {
+        ensure!(fs::read(out3.join(format!("frame_{f:04}.png")))? == seq_frame_png(f));
+    }
+    let rendered = finished_frames.lock().unwrap().clone();
+    ensure!(
+        rendered == vec![10, 11, 12],
+        "expected verified frame 10 to be reused (each frame rendered once), got {rendered:?}"
+    );
+
+    // 5. Wait for idle, then confirm --no-wait fails fast with exact local_priority
+    //    (not a missing-GPU error) and writes 0 output files.
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while !home.ready(generation, gpu_device) {
+        ensure!(std::time::Instant::now() < deadline, "worker did not return idle");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    *yield_on_frame.lock().unwrap() = Some(20);
+    let out4 = dir.path().join("seq4-nowait");
+    let err_lp = run_sequence_on_thread(
+        rt.handle().clone(),
+        home.clone(),
+        generation,
+        "s4",
+        local_exec_calls.clone(),
+        seq_params(&[20, 21], &out4, true),
+    )
+    .expect_err("--no-wait must fail fast on local_priority");
+    local_busy.store(false, Ordering::SeqCst);
+    ensure!(
+        err_lp.details.as_ref().and_then(|d| d["reason"].as_str()) == Some("local_priority"),
+        "expected local_priority, got {err_lp:?}"
+    );
+    ensure!(fs::read_dir(&out4)?.next().is_none());
+
+    // Zero local renderer reservations, probes, or executions across every run.
+    ensure!(
+        local_exec_calls.load(Ordering::SeqCst) == 0,
+        "local RenderExecutor must never be invoked for render.sequence --worker (calls={})",
+        local_exec_calls.load(Ordering::SeqCst)
+    );
+
+    rt.block_on(async {
+        serve_task.abort();
+        let _ = serve_task.await;
+        worker.shutdown().await?;
+        server.shutdown().await?;
+        Ok::<_, anyhow::Error>(())
+    })?;
+    Ok(())
+}

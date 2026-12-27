@@ -76,11 +76,12 @@ pub fn coerce_params_with_stdin(
         };
         let key = if spec.name == "scene.lint" || spec.category == "spatial" {
             key.replace('-', "_")
-        } else if matches!(spec.name.as_str(), "render.frame" | "render.sequence")
+        } else if (matches!(spec.name.as_str(), "render.frame" | "render.sequence")
             && matches!(
                 key.as_str(),
                 "farm-calibration" | "ext-source" | "ext-sources" | "require-extensions" | "bake-actors" | "no-wait"
-            )
+            ))
+            || (spec.name == "render.contact_sheet" && key == "no-wait")
         {
             match key.as_str() {
                 "ext-source" | "ext-sources" => "ext_sources".to_owned(),

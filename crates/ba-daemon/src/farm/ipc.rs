@@ -617,6 +617,12 @@ fn session(mut s: Stream, root: &Path, home: &Home, rt: &Handle) -> Result<()> {
         Admission::Lan(_) => false,
     };
     if !skip_home && !compatible(home, actor, spec.recipe.device) {
+        if direct {
+            return write(
+                &mut s,
+                &Reply::Refused(serde_json::json!({"reason": "no_compatible_worker"})),
+            );
+        }
         return write(&mut s, &Reply::Local);
     }
     let cloud_refusal = match &admission {
@@ -648,6 +654,12 @@ fn session(mut s: Stream, root: &Path, home: &Home, rt: &Handle) -> Result<()> {
                 &Reply::Refused(serde_json::json!({"reason": "worker_busy", "worker": worker_id})),
             );
         }
+        if direct {
+            return write(
+                &mut s,
+                &Reply::Refused(serde_json::json!({"reason": "no_compatible_worker"})),
+            );
+        }
         return write(&mut s, &Reply::Local);
     }
     let available = home.available_bytes()?;
@@ -669,6 +681,12 @@ fn session(mut s: Stream, root: &Path, home: &Home, rt: &Handle) -> Result<()> {
                     "Home broker upload slots are full",
                     Some("Retry the cloud-only render once the active upload finishes."),
                 )),
+            );
+        }
+        if direct {
+            return write(
+                &mut s,
+                &Reply::Refused(serde_json::json!({"reason": "broker_busy"})),
             );
         }
         return write(&mut s, &Reply::Local);
@@ -719,6 +737,12 @@ fn session(mut s: Stream, root: &Path, home: &Home, rt: &Handle) -> Result<()> {
             return write(
                 &mut s,
                 &Reply::Refused(serde_json::json!({"reason": "worker_busy", "worker": worker_id})),
+            );
+        }
+        if direct {
+            return write(
+                &mut s,
+                &Reply::Refused(serde_json::json!({"reason": "worker_unavailable"})),
             );
         }
         return write(&mut s, &Reply::Local);
@@ -1165,6 +1189,9 @@ impl FarmClient for Client {
                     Some("Check `ba status` and retry the cloud-only render."),
                 )));
             }
+            Err(_) if direct => {
+                return Err(refused(serde_json::json!({"reason": "session_not_granted"})));
+            }
             Err(_) => return Ok(Outcome::Local("session_not_granted")),
         };
         let skip_home =
@@ -1173,6 +1200,9 @@ impl FarmClient for Client {
         let actor = match Actor::current(spec.recipe.device) {
             Ok(actor) => Some(actor),
             Err(_) if skip_home => None,
+            Err(_) if direct => {
+                return Err(refused(serde_json::json!({"reason": "no_compatible_worker"})));
+            }
             Err(_) => return Ok(Outcome::Local("no_compatible_worker")),
         };
         let is_forward = permit.as_ref().is_some_and(|p| p.operation.is_forward());
@@ -1194,6 +1224,9 @@ impl FarmClient for Client {
                     &format!("Home farm broker is unavailable: {err}"),
                     Some("Start the Home farm broker and retry the cloud-only render."),
                 )));
+            }
+            Err(_) if direct => {
+                return Err(refused(serde_json::json!({"reason": "broker_offline"})));
             }
             Err(_) => return Ok(Outcome::Local("broker_offline")),
         };
@@ -1231,6 +1264,9 @@ impl FarmClient for Client {
                     &detail,
                     hint,
                 )));
+            }
+            Reply::Local if direct => {
+                return Err(refused(serde_json::json!({"reason": "no_compatible_worker"})));
             }
             Reply::Local => return Ok(Outcome::Local("no_compatible_worker")),
             Reply::DiskFull {
@@ -1287,6 +1323,9 @@ impl FarmClient for Client {
                             Some("Check `ba status` and retry the cloud-only render."),
                         )));
                     }
+                    Reply::Local if direct => {
+                        return Err(refused(serde_json::json!({"reason": "worker_unavailable"})));
+                    }
                     Reply::Local if delivered == 0 => {
                         return Ok(Outcome::Local("worker_unavailable"));
                     }
@@ -1300,7 +1339,13 @@ impl FarmClient for Client {
                             None,
                         )));
                     }
-                    Reply::Render { attempt, unit } if !direct => {
+                    Reply::Render { .. } if direct => {
+                        return Err(refused(serde_json::json!({
+                            "reason": "local_render_forbidden",
+                            "detail": "broker requested a local Home render during a pinned --worker run",
+                        })));
+                    }
+                    Reply::Render { attempt, unit } => {
                         let start = Instant::now();
                         let started_us = super::timestamp_us();
                         // Keep the broker's idle watchdog alive during long
@@ -1867,4 +1912,161 @@ fn cloud_only_client_never_returns_local_or_renders_on_home() {
     assert_eq!(detail["reason"], "invalid_permit");
     let err = refused(detail);
     assert_eq!(err.code, ErrorCode::InvalidState);
+}
+
+#[test]
+fn direct_worker_session_and_client_never_return_local_or_render_on_home() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingLane {
+        renders: AtomicUsize,
+    }
+    impl RenderLane for CountingLane {
+        fn render(&mut self, _: Unit) -> Result<Vec<u8>, CommandError> {
+            self.renders.fetch_add(1, Ordering::SeqCst);
+            panic!("Home lane must never render during pinned --worker run");
+        }
+        fn verified(&mut self, _: Unit, _: &[u8], _: u64) -> Result<(), CommandError> {
+            Ok(())
+        }
+    }
+
+    let worker_id = "ab".repeat(32);
+    let make_spec = || RunSpec {
+        session: "film".into(),
+        recipe: ba_protocol::farm::Recipe {
+            product: Product::Sequence,
+            device: ba_farm::Device::Cpu,
+            width: 256,
+            height: 256,
+            percentage: 100,
+            samples: 1,
+        },
+        worker: Some(worker_id.clone()),
+        job: None,
+        frames: vec![1, 2],
+        calibration: Default::default(),
+        chunk_size: 1,
+        extensions: Default::default(),
+    };
+
+    // 1. Ungranted session -> Err(session_not_granted), never Outcome::Local.
+    let root = tempfile::tempdir().unwrap();
+    farm::private_dir(root.path()).unwrap();
+    let client = Client {
+        root: root.path().into(),
+        session: "film".into(),
+    };
+    let mut lane = CountingLane {
+        renders: AtomicUsize::new(0),
+    };
+    let err = client
+        .run(&make_spec(), b"BLENDER", &mut lane)
+        .err()
+        .expect("ungranted pinned --worker run must return Err");
+    assert_eq!(err.details.as_ref().unwrap()["reason"], "session_not_granted");
+
+    assert_eq!(lane.renders.load(Ordering::SeqCst), 0);
+
+    // 2. Server-side session() with a pinned worker and no compatible/ready peer
+    //    emits Reply::Refused (never Reply::Local), tested in an isolated child
+    //    process so BAKU_STATE_DIR and XDG_CONFIG_HOME never touch host state.
+    let state_dir = root.path().join("state");
+    let cfg_dir = root.path().join("cfg");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "farm::ipc::direct_worker_session_refuses_instead_of_local_sentinel",
+            "--test-threads=1",
+        ])
+        .env(ba_protocol::platform::ENV_STATE_DIR, &state_dir)
+        .env("XDG_CONFIG_HOME", &cfg_dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "sentinel failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+#[ignore = "sentinel: only run by direct_worker_session_and_client_never_return_local_or_render_on_home"]
+fn direct_worker_session_refuses_instead_of_local_sentinel() {
+    let root = tempfile::tempdir().unwrap();
+    farm::private_dir(root.path()).unwrap();
+    let doc = farm::grant(root.path(), "film").unwrap();
+    let names = super::names(root.path()).unwrap();
+    let worker_trust =
+        ba_farm::trust::Trust::open(&root.path().join("worker"), ba_farm::trust::Role::Worker)
+            .unwrap();
+    let worker_id = worker_trust.id();
+    let mut trust =
+        ba_farm::trust::Trust::open(&root.path().join("trust"), ba_farm::trust::Role::Home)
+            .unwrap()
+            .with_names(names.clone())
+            .unwrap();
+    let addr =
+        ba_farm::iroh::EndpointAddr::new(trust.id()).with_ip_addr(([127, 0, 0, 1], 9001).into());
+    trust.host_named(worker_id, "film", doc, addr).unwrap();
+    let generation = names.lookup("film").unwrap().expect("named grant");
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let home = Home::new(
+        trust,
+        root.path().join("runs"),
+        vec![ba_farm::broker::Cohort {
+            abi: [1; 32],
+            profile: [2; 32],
+            device: ba_farm::Device::Cpu,
+        }],
+    )
+    .unwrap();
+    let make_spec = || RunSpec {
+        session: "film".into(),
+        recipe: ba_protocol::farm::Recipe {
+            product: Product::Sequence,
+            device: ba_farm::Device::Cpu,
+            width: 256,
+            height: 256,
+            percentage: 100,
+            samples: 1,
+        },
+        worker: Some(worker_id.to_string()),
+        job: None,
+        frames: vec![1, 2],
+        calibration: Default::default(),
+        chunk_size: 1,
+        extensions: Default::default(),
+    };
+    for actor in [
+        None,
+        Some(Actor {
+            abi: [1; 32],
+            profile: [2; 32],
+        }),
+    ] {
+        let (srv_sock, mut cli_sock) = transport::pair().unwrap();
+        let open = Open::Start {
+            actor,
+            scene_label: None,
+            spec: Box::new(make_spec()),
+            generation: Some(generation),
+            permit: None,
+            bytes: 7,
+        };
+        write(&mut cli_sock, &open).unwrap();
+        session(srv_sock, root.path(), &home, rt.handle()).unwrap();
+        let Reply::Refused(detail) = read::<Reply>(&mut cli_sock).unwrap() else {
+            panic!("pinned --worker session must return Reply::Refused, never Reply::Local");
+        };
+        assert_eq!(detail["reason"], "no_compatible_worker");
+    }
 }

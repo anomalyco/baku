@@ -962,7 +962,7 @@ impl Home {
         let Ok(id) = target.parse::<EndpointId>() else {
             return false;
         };
-        if (self.0.upgrading)() || spec.recipe.product != crate::Product::Sequence {
+        if (self.0.upgrading)() {
             return false;
         }
         let s = self.lock();
@@ -974,6 +974,8 @@ impl Home {
             || !p.conn.open()
             || !s.trust.allowed(id, generation)
             || !self.matches(p.cohort, spec.recipe.device)
+            || (spec.recipe.product != crate::Product::Sequence
+                && !self.exact(p.cohort, spec.recipe.device))
             || (spec.calibration == ba_protocol::farm::Calibration::Strict
                 && !self.exact(p.cohort, spec.recipe.device))
         {
@@ -2001,7 +2003,8 @@ impl Home {
             let Some(peer) = s.peers.get(&id) else {
                 return Ok(None);
             };
-            if spec.recipe.product != crate::Product::Sequence
+            if (spec.recipe.product != crate::Product::Sequence
+                && !self.exact(peer.cohort, spec.recipe.device))
                 || peer.cloud.is_some()
                 || peer.native.as_ref().map(|caps| caps.ocio_hash) != ocio
                 || !access.lan.is_some_and(|g| s.trust.allowed(id, g))
@@ -3033,6 +3036,7 @@ impl RunHandle {
                 let ready = r.lanes(&s);
                 if let Some(target) = r.direct
                     && !r.scheduler.complete()
+                    && r.receipts.is_empty()
                 {
                     let id = EndpointId::from_bytes(&target.peer)?;
                     let reconnecting_ok = s.peers.get(&id).is_some_and(|p| {
@@ -3045,11 +3049,11 @@ impl RunHandle {
                             || (self.home.allowed(&s, id, target, r)
                                 && !matches!(s.peers[&id].state, "yielded" | "unavailable")));
                     if !viable {
-                        let peer_reason = s
-                            .peers
-                            .get(&id)
-                            .filter(|p| matches!(p.state, "yielded" | "unavailable"))
-                            .and_then(|p| p.reason);
+                        let peer_reason = s.peers.get(&id).and_then(|p| match p.state {
+                            "yielded" => p.reason.or(Some("worker_busy")),
+                            "unavailable" => p.reason,
+                            _ => None,
+                        });
                         if let Some(reason) = peer_reason
                             && let Some(r) = s.runs.get_mut(&self.id)
                         {
