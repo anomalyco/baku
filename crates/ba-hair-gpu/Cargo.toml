@@ -10,6 +10,7 @@ publish = false
 [dependencies]
 bytemuck = { version = "1", features = ["derive"] }
 glam = "0.30"
+rayon = "1"
 thiserror.workspace = true
 sha2.workspace = true
 wgpu = "30"

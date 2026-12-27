@@ -19,14 +19,18 @@ use crate::collider::{
     safe_unit,
 };
 use crate::groom::{
-    CLUMP_BINS, CONTACT_DELTA_SCALE, CONTACT_ITERS, ForceField, GRID_MASS_SCALE, GRID_POS_SCALE,
-    GRID_VEL_SCALE, GpuParticle, GpuRest, GpuRoot, GpuStrand, Groom, GroomDiagnostics, GroomFrame,
-    GroomSettings, RigidFrame, RootBinding, SettleParams, SettleReport, SkinMesh, StepInput,
-    compile_groom, curl_noise_3d, eval_roots, hash_cell, recompute_rest_stiff,
+    CLUMP_BINS, CONTACT_DELTA_SCALE, CONTACT_ITERS, CONTACT_WEIGHT_SCALE, ForceField,
+    GRID_MASS_SCALE, GRID_POS_SCALE, GRID_VEL_SCALE, GpuParticle, GpuRest, GpuRoot, GpuStrand,
+    Groom, GroomDiagnostics, GroomFrame, GroomSettings, RigidFrame, RootBinding, SettleParams,
+    SettleReport, SkinMesh, StepInput, compile_groom, curl_noise_3d, eval_roots, hash_cell,
+    recompute_rest_stiff,
 };
 use glam::{Mat3, Quat, Vec3};
+use rayon::prelude::*;
 use std::f32::consts::PI;
 use std::time::Instant;
+
+const PAR_STRAND_THRESHOLD: usize = 16;
 
 #[inline]
 fn slip_delta(u: Vec3, beta: f32, h: f32) -> Vec3 {
@@ -247,12 +251,838 @@ pub struct CpuGroomSolver {
     seg_head: Vec<i32>,
     seg_next: Vec<i32>,
     seg_acc: Vec<i32>,
-    aba_buf: Vec<AbaJoint>,
-    x_cur_buf: Vec<Vec3>,
+    scratch: StrandScratch,
+    max_strand_len: usize,
     center: Vec3,
     max_edge_len: f32,
     max_radius: f32,
     time: f32,
+}
+
+#[derive(Clone, Copy, Default)]
+struct CachedSegPlane {
+    active: bool,
+    s: f32,
+    plane_d: f32,
+    normal: Vec3,
+    velocity: Vec3,
+}
+
+#[derive(Clone, Default)]
+struct StrandScratch {
+    aba: Vec<AbaJoint>,
+    x_cur: Vec<Vec3>,
+    cert_gap: Vec<f32>,
+    seg_planes: Vec<[CachedSegPlane; 2]>,
+    before: Vec<Vec3>,
+}
+
+impl StrandScratch {
+    fn new(max_len: usize) -> Self {
+        Self {
+            aba: vec![AbaJoint::default(); max_len],
+            x_cur: vec![Vec3::ZERO; max_len],
+            cert_gap: vec![0.0; max_len],
+            seg_planes: vec![[CachedSegPlane::default(); 2]; max_len],
+            before: vec![Vec3::ZERO; max_len],
+        }
+    }
+}
+
+struct SubstepCtx<'a> {
+    settings: GroomSettings,
+    colliders: &'a Colliders,
+    fields: &'a [ForceField],
+    grid: &'a [i32],
+    wind: Vec3,
+    center: Vec3,
+    h: f32,
+    inv_frame_dt: f32,
+    grid_buckets: u32,
+    clump_count: u32,
+    clump_off: usize,
+    mesh_max_depth: f32,
+    has_colliders: bool,
+}
+
+#[inline]
+fn merge_diag(a: &mut GroomDiagnostics, b: GroomDiagnostics) {
+    a.peak_strain = a.peak_strain.max(b.peak_strain);
+    a.max_penetration = a.max_penetration.max(b.max_penetration);
+    a.max_disp = a.max_disp.max(b.max_disp);
+    a.max_speed = a.max_speed.max(b.max_speed);
+    a.contacts = a.contacts.saturating_add(b.contacts);
+}
+
+#[inline]
+fn split_strand_slices<'a>(
+    state: &'a mut [GpuParticle],
+    strands: &[GpuStrand],
+) -> Vec<&'a mut [GpuParticle]> {
+    let mut out = Vec::with_capacity(strands.len());
+    let mut rem = state;
+    for st in strands {
+        let (head, tail) = rem.split_at_mut(st.len as usize);
+        out.push(head);
+        rem = tail;
+    }
+    out
+}
+
+#[inline]
+fn project_edge_slice(state: &mut [GpuParticle], rest: &[GpuRest], i0: usize) {
+    let i1 = i0 + 1;
+    let l = rest[i1].rest_len;
+    let w0 = rest[i0].inv_mass;
+    let w1 = rest[i1].inv_mass;
+    let wsum = w0 + w1;
+    if wsum <= 0.0 {
+        return;
+    }
+    let x0 = Vec3::from_slice(&state[i0].pos[..3]);
+    let x1 = Vec3::from_slice(&state[i1].pos[..3]);
+    let d = x1 - x0;
+    let dist = d.length();
+    if dist <= 1e-12 {
+        return;
+    }
+    let corr = d * ((dist - l) / (dist * wsum));
+    let nx0 = x0 + corr * w0;
+    let nx1 = x1 - corr * w1;
+    state[i0].pos[0] = nx0.x;
+    state[i0].pos[1] = nx0.y;
+    state[i0].pos[2] = nx0.z;
+    state[i1].pos[0] = nx1.x;
+    state[i1].pos[1] = nx1.y;
+    state[i1].pos[2] = nx1.z;
+}
+
+/// Exact O(N) Implicit Articulated-Body Algorithm (ABA) for one strand slice.
+fn solve_aba_slice(
+    state: &mut [GpuParticle],
+    rest: &[GpuRest],
+    scratch: &mut StrandScratch,
+    l_ref: f32,
+    pin: Vec3,
+    q_root: [f32; 4],
+    h2: f32,
+) {
+    let len = state.len();
+    let n_edges = len - 1;
+    let inv_l = 1.0 / l_ref.max(1e-9);
+
+    scratch.x_cur[0] = pin;
+    for e in 0..n_edges {
+        let q = state[e].prev_quat;
+        state[e].quat = q;
+        let l = rest[e + 1].rest_len;
+        scratch.x_cur[e + 1] = scratch.x_cur[e] + qrot_z(q) * l;
+    }
+
+    for _ in 0..2 {
+        let mut i_plus = Mat3::ZERO;
+        let mut s_plus = Mat3::ZERO;
+        let mut m_plus = Mat3::ZERO;
+        let mut pw_plus = Vec3::ZERO;
+        let mut pu_plus = Vec3::ZERO;
+        let mut f_cum = Vec3::ZERO;
+
+        for e in (0..n_edges).rev() {
+            let re = rest[e];
+            let rn = rest[e + 1];
+            let alpha = rn.stiff[2];
+            let x_star = Vec3::from_slice(&state[e + 1].pos[..3]);
+            let d_i = (x_star - scratch.x_cur[e + 1]) * inv_l;
+
+            m_plus += Mat3::from_diagonal(Vec3::splat(alpha));
+            let fd = d_i * alpha;
+            pu_plus += fd;
+            f_cum += fd;
+
+            let r = (scratch.x_cur[e + 1] - scratch.x_cur[e]) * inv_l;
+            let r_mat = skew(r);
+            let s_e = s_plus + r_mat * m_plus;
+            let mut i_e = sym3(
+                i_plus + r_mat * s_plus.transpose() - s_plus * r_mat - r_mat * m_plus * r_mat,
+            );
+            let pw_e = pw_plus + r.cross(pu_plus);
+            let pu_e = pu_plus;
+
+            let i_rot = re.stiff[3].max(1e-6);
+            i_e += Mat3::from_diagonal(Vec3::splat(i_rot));
+
+            let g_stiff = r.dot(f_cum);
+            if g_stiff > 0.0 {
+                let t_e = safe_unit(r, Vec3::Z);
+                i_e += (Mat3::IDENTITY - outer(t_e, t_e)) * g_stiff;
+            }
+
+            let q_prev = if e == 0 { q_root } else { state[e - 1].quat };
+            let q_cur = state[e].quat;
+            let theta = qlog(qmul_raw(qconj_raw(q_prev), q_cur));
+            let theta0 = Vec3::new(re.omega0[0], re.omega0[1], re.omega0[2]);
+            let dth = theta - theta0;
+            let kb = re.stiff[0] * h2;
+            let kt = re.stiff[1] * h2;
+            let tau_loc = Vec3::new(kb * dth.x, kb * dth.y, kt * dth.z);
+            let tau = qrot(q_prev, tau_loc);
+            let axis = qrot_z(q_prev);
+            let k_mat = Mat3::from_diagonal(Vec3::splat(kb)) + outer(axis, axis) * (kt - kb);
+
+            let d_mat = inv_spd3(i_e + k_mat);
+            let b = pw_e - tau;
+            scratch.aba[e] = AbaJoint {
+                d: d_mat,
+                i_mat: i_e,
+                s_mat: s_e,
+                b,
+                w: Vec3::ZERO,
+            };
+
+            let kd = k_mat * d_mat;
+            let id = i_e * d_mat;
+            i_plus = sym3(kd * i_e);
+            s_plus = kd * s_e;
+            let st = s_e.transpose();
+            m_plus = sym3(m_plus - st * (d_mat * s_e));
+            m_plus.x_axis.x = m_plus.x_axis.x.max(0.0);
+            m_plus.y_axis.y = m_plus.y_axis.y.max(0.0);
+            m_plus.z_axis.z = m_plus.z_axis.z.max(0.0);
+            pw_plus = kd * pw_e + id * tau;
+            pu_plus = pu_e - st * (d_mat * b);
+        }
+
+        let mut w_prev = Vec3::ZERO;
+        let mut u_cur = Vec3::ZERO;
+        let mut max_w = 0.0f32;
+        for e in 0..n_edges {
+            let j = scratch.aba[e];
+            let dtheta = j.d * (j.b - j.i_mat * w_prev - j.s_mat * u_cur);
+            let w = w_prev + dtheta;
+            let r = (scratch.x_cur[e + 1] - scratch.x_cur[e]) * inv_l;
+            u_cur += w.cross(r);
+            w_prev = w;
+            scratch.aba[e].w = w;
+            max_w = max_w.max(w.length());
+        }
+
+        if !max_w.is_finite() {
+            break;
+        }
+        let step_scale = if max_w > 0.75 { 0.75 / max_w } else { 1.0 };
+        for e in 0..n_edges {
+            let w = scratch.aba[e].w * step_scale;
+            let q = qnorm_raw(qmul_raw(qexp(w), state[e].quat));
+            state[e].quat = q;
+            let l = rest[e + 1].rest_len;
+            scratch.x_cur[e + 1] = scratch.x_cur[e] + qrot_z(q) * l;
+        }
+        if max_w < 1e-6 {
+            break;
+        }
+    }
+
+    for i in 1..len {
+        let p = scratch.x_cur[i];
+        state[i].pos[0] = p.x;
+        state[i].pos[1] = p.y;
+        state[i].pos[2] = p.z;
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn apply_seg_plane(
+    state: &mut [GpuParticle],
+    rest: &[GpuRest],
+    e: usize,
+    a: Vec3,
+    b: Vec3,
+    seg_s: f32,
+    normal: Vec3,
+    velocity: Vec3,
+    pen: f32,
+) -> bool {
+    let i0 = e;
+    let i1 = e + 1;
+    let w0 = rest[i0].inv_mass;
+    let w1 = rest[i1].inv_mass;
+    let c1 = if w0 == 0.0 { seg_s.max(0.05) } else { seg_s };
+    let c0 = 1.0 - c1;
+    let denom = w0 * c0 * c0 + w1 * c1 * c1;
+    if denom <= 1e-12 {
+        return false;
+    }
+    let delta = normal * (pen / denom);
+    if w0 > 0.0 {
+        let na = a + delta * (w0 * c0);
+        state[i0].pos[0] = na.x;
+        state[i0].pos[1] = na.y;
+        state[i0].pos[2] = na.z;
+        state[i0].prev_pos[3] += pen * c0;
+        if state[i0].ang_vel[3] < 0.5 {
+            state[i0].vel = [normal.x, normal.y, normal.z, na.dot(normal)];
+            state[i0].ang_vel = [velocity.x, velocity.y, velocity.z, 2.0];
+        } else if c0 > 0.1 {
+            state[i0].ang_vel[3] = 2.0;
+        }
+    }
+    if w1 > 0.0 {
+        let nb = b + delta * (w1 * c1);
+        state[i1].pos[0] = nb.x;
+        state[i1].pos[1] = nb.y;
+        state[i1].pos[2] = nb.z;
+        state[i1].prev_pos[3] += pen * c1;
+        if state[i1].ang_vel[3] < 0.5 {
+            state[i1].vel = [normal.x, normal.y, normal.z, nb.dot(normal)];
+            state[i1].ang_vel = [velocity.x, velocity.y, velocity.z, 2.0];
+        } else if c1 > 0.1 {
+            state[i1].ang_vel[3] = 2.0;
+        }
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_one_strand_substep(
+    st: GpuStrand,
+    rt: &GpuRoot,
+    rest: &[GpuRest],
+    state: &mut [GpuParticle],
+    ctx: &SubstepCtx<'_>,
+    scratch: &mut StrandScratch,
+    sim_time: f32,
+    t0: f32,
+    t1: f32,
+    vel_reset: bool,
+    exact_pen: bool,
+) -> GroomDiagnostics {
+    let s = ctx.settings;
+    let h = ctx.h;
+    let h2 = h * h;
+    let inv_frame_dt = ctx.inv_frame_dt;
+    let gravity = Vec3::from(s.gravity);
+    let lin_damp = (-h * s.damping).exp();
+    let drag_base = s.air_density / (s.density * PI);
+    let drag_n = drag_base * s.normal_drag;
+    let drag_t = drag_base * s.tangent_drag;
+    let eulerian = s.interaction.has_eulerian();
+    let cell_size = s.interaction.cell_size;
+    let inv_cell = 1.0 / cell_size;
+    let mask = ctx.grid_buckets - 1;
+    let fric_blend = 1.0 - (-s.interaction.friction * h).exp();
+    let has_colliders = ctx.has_colliders;
+    let colliders = ctx.colliders;
+
+    let len = state.len();
+    let n_edges = len - 1;
+    let p0 = Vec3::new(rt.prev_pos[0], rt.prev_pos[1], rt.prev_pos[2]);
+    let p1 = Vec3::new(rt.curr_pos[0], rt.curr_pos[1], rt.curr_pos[2]);
+    let pin = p0.lerp(p1, t1);
+    let q_root = qnorm_raw([
+        rt.prev_q[0] + (rt.curr_q[0] - rt.prev_q[0]) * t1,
+        rt.prev_q[1] + (rt.curr_q[1] - rt.prev_q[1]) * t1,
+        rt.prev_q[2] + (rt.curr_q[2] - rt.prev_q[2]) * t1,
+        rt.prev_q[3] + (rt.curr_q[3] - rt.prev_q[3]) * t1,
+    ]);
+
+    // 1. Save root & predict unconstrained positions x_star.
+    state[0].prev_pos = state[0].pos;
+    state[0].pos[0] = pin.x;
+    state[0].pos[1] = pin.y;
+    state[0].pos[2] = pin.z;
+
+    for i in 1..len {
+        let r = rest[i];
+        let old_pos = Vec3::from_slice(&state[i].pos[..3]);
+        let prev_parent = Vec3::from_slice(&state[i - 1].prev_pos[..3]);
+        state[i].prev_pos = [old_pos.x, old_pos.y, old_pos.z, 0.0];
+
+        let mut v = if vel_reset {
+            Vec3::ZERO
+        } else {
+            Vec3::from_slice(&state[i].vel[..3])
+        };
+        let mut acc = gravity;
+        for f in ctx.fields {
+            acc += f.eval(old_pos);
+        }
+
+        if eulerian {
+            let ix = (old_pos.x * inv_cell).floor() as i32;
+            let iy = (old_pos.y * inv_cell).floor() as i32;
+            let iz = (old_pos.z * inv_cell).floor() as i32;
+            let base = hash_cell(ix, iy, iz, mask) * 8;
+            let rho = ctx.grid[base] as f32 / GRID_MASS_SCALE;
+            if rho > 1e-4 {
+                let cell_center = Vec3::new(
+                    (ix as f32 + 0.5) * cell_size,
+                    (iy as f32 + 0.5) * cell_size,
+                    (iz as f32 + 0.5) * cell_size,
+                );
+                let com = cell_center
+                    + Vec3::new(
+                        ctx.grid[base + 4] as f32,
+                        ctx.grid[base + 5] as f32,
+                        ctx.grid[base + 6] as f32,
+                    ) / (rho * GRID_POS_SCALE);
+                if s.interaction.friction > 0.0 {
+                    let v_mean = Vec3::new(
+                        ctx.grid[base + 1] as f32,
+                        ctx.grid[base + 2] as f32,
+                        ctx.grid[base + 3] as f32,
+                    ) / (rho * GRID_VEL_SCALE);
+                    v += (v_mean - v) * fric_blend;
+                }
+                if s.interaction.repulsion > 0.0 && rho > s.interaction.target_density {
+                    let sample_rho = |dx: i32, dy: i32, dz: i32| -> f32 {
+                        ctx.grid[hash_cell(ix + dx, iy + dy, iz + dz, mask) * 8] as f32
+                            / GRID_MASS_SCALE
+                    };
+                    let grad = Vec3::new(
+                        sample_rho(1, 0, 0) - sample_rho(-1, 0, 0),
+                        sample_rho(0, 1, 0) - sample_rho(0, -1, 0),
+                        sample_rho(0, 0, 1) - sample_rho(0, 0, -1),
+                    ) * 0.5;
+                    let away = safe_unit(old_pos - com, Vec3::ZERO);
+                    let mut push = -grad + away * 0.5;
+                    let plen = push.length();
+                    if plen > 4.0 {
+                        push *= 4.0 / plen;
+                    }
+                    let excess = rho - s.interaction.target_density;
+                    acc += push * (s.interaction.repulsion * excess);
+                }
+                if s.interaction.cohesion > 0.0 && rho > 1.0 {
+                    acc += (com - old_pos) * s.interaction.cohesion;
+                }
+            }
+            if s.interaction.clump > 0.0 && st.clump_id < ctx.clump_count {
+                let bin = ((r.u * CLUMP_BINS as f32) as usize).min(CLUMP_BINS - 1);
+                let cb = ctx.clump_off + (st.clump_id as usize * CLUMP_BINS + bin) * 4;
+                let cm = ctx.grid[cb] as f32 / GRID_MASS_SCALE;
+                if cm > 1e-4 {
+                    let cpos = ctx.center
+                        + Vec3::new(
+                            ctx.grid[cb + 1] as f32,
+                            ctx.grid[cb + 2] as f32,
+                            ctx.grid[cb + 3] as f32,
+                        ) / (cm * GRID_POS_SCALE);
+                    acc += (cpos - old_pos) * (s.interaction.clump * r.u);
+                }
+            }
+        }
+
+        // Anisotropic aerodynamic drag + 3D curl-noise wind.
+        if s.air_density > 0.0 {
+            let mut air = ctx.wind;
+            if s.wind_turbulence > 0.0 {
+                air += curl_noise_3d(old_pos * s.wind_frequency, sim_time * s.wind_speed)
+                    * s.wind_turbulence;
+            }
+            let tang = safe_unit(old_pos - prev_parent, Vec3::NEG_Z);
+            let rel = air - v;
+            let rel_t = tang * rel.dot(tang);
+            let rel_n = rel - rel_t;
+            let rad = r.radius.max(1e-5);
+            let dv = slip_delta(rel_t, drag_t / rad, h) + slip_delta(rel_n, drag_n / rad, h);
+            v += dv;
+        }
+        v = v * lin_damp + acc * h;
+
+        let pred = old_pos + v * h;
+        state[i].pos[0] = pred.x;
+        state[i].pos[1] = pred.y;
+        state[i].pos[2] = pred.z;
+        state[i].vel = [0.0; 4];
+        state[i].ang_vel = [0.0; 4];
+    }
+    for p in state.iter_mut().take(n_edges) {
+        p.prev_quat = p.quat;
+    }
+    state[0].ang_vel = [0.0; 4];
+
+    // 2. Exact O(N) coupled Implicit ABA Cosserat-rod solve.
+    solve_aba_slice(state, rest, scratch, st.l_ref, pin, q_root, h2);
+
+    // 3. Vertex + continuous segment-vs-triangle/edge collision + inextensible polish.
+    let mut touched_any = false;
+    if has_colliders {
+        let has_mesh = colliders.mesh.as_ref().is_some_and(|m| !m.is_empty());
+        scratch.cert_gap[0] = 0.0;
+        for i in 1..len {
+            let clearance = rest[i].radius + s.margin;
+            let prev_p = Vec3::from_slice(&state[i].prev_pos[..3]);
+            let cur_p = Vec3::from_slice(&state[i].pos[..3]);
+            let hit = query_contact(colliders, prev_p, cur_p, clearance, t0, t1, inv_frame_dt);
+            let cap = if has_mesh {
+                (clearance.max(ctx.mesh_max_depth) - clearance).max(0.0)
+            } else {
+                f32::INFINITY
+            };
+            scratch.cert_gap[i] = hit.gap.min(cap);
+            if hit.gap < 0.025 {
+                let plane_d = cur_p.dot(hit.normal) - hit.gap;
+                state[i].vel = [hit.normal.x, hit.normal.y, hit.normal.z, plane_d];
+                state[i].ang_vel = [hit.velocity.x, hit.velocity.y, hit.velocity.z, 1.0];
+            }
+        }
+        for sp in scratch.seg_planes.iter_mut().take(n_edges) {
+            sp[0].active = false;
+            sp[1].active = false;
+        }
+
+        for it in 0..s.iterations {
+            let mut iter_hit = false;
+
+            // a) Cached vertex contact planes.
+            for p_state in state.iter_mut().take(len).skip(1) {
+                if p_state.ang_vel[3] > 0.5 {
+                    let cn = Vec3::from_slice(&p_state.vel[..3]);
+                    let plane_d = p_state.vel[3];
+                    let mut p = Vec3::from_slice(&p_state.pos[..3]);
+                    let gap = p.dot(cn) - plane_d;
+                    if gap < 0.0 {
+                        let pen = -gap;
+                        p += cn * pen;
+                        p_state.pos[0] = p.x;
+                        p_state.pos[1] = p.y;
+                        p_state.pos[2] = p.z;
+                        p_state.prev_pos[3] += pen;
+                        p_state.ang_vel[3] = 2.0;
+                        iter_hit = true;
+                    }
+                }
+            }
+
+            // b) Continuous segment-vs-triangle/edge collision (red-black, barycentric (1-s, s)).
+            //    Query BVH once on `it == 0` (pruned by triangle inequality from certified
+            //    endpoint gaps) and reuse the linearized segment plane on `it > 0`; FTL polish
+            //    below performs exact BVH verification after coupling.
+            for parity in [0usize, 1usize] {
+                for e in (parity..n_edges).step_by(2) {
+                    let a = Vec3::from_slice(&state[e].pos[..3]);
+                    let b = Vec3::from_slice(&state[e + 1].pos[..3]);
+                    if it == 0 {
+                        let l = rest[e + 1].rest_len;
+                        let prev_a = Vec3::from_slice(&state[e].prev_pos[..3]);
+                        let prev_b = Vec3::from_slice(&state[e + 1].prev_pos[..3]);
+                        let half_l = 0.5 * l + 1e-3;
+                        let moved = a.distance(prev_a).max(b.distance(prev_b));
+                        let cert_clear = if e > 0 {
+                            scratch.cert_gap[e] > half_l + moved
+                                && scratch.cert_gap[e + 1] > half_l + moved
+                        } else {
+                            scratch.cert_gap[1] > l + 1e-3 + moved
+                        };
+                        if cert_clear {
+                            continue;
+                        }
+                        let ca = rest[e].radius + s.margin;
+                        let cb = rest[e + 1].radius + s.margin;
+                        let sh = query_segment_contact(
+                            colliders,
+                            prev_a,
+                            prev_b,
+                            a,
+                            b,
+                            ca,
+                            cb,
+                            t0,
+                            t1,
+                            inv_frame_dt,
+                        );
+                        if sh.gap < 0.0 {
+                            let cp = a.lerp(b, sh.s);
+                            scratch.seg_planes[e][0] = CachedSegPlane {
+                                active: true,
+                                s: sh.s,
+                                plane_d: cp.dot(sh.normal) - sh.gap,
+                                normal: sh.normal,
+                                velocity: sh.velocity,
+                            };
+                            if apply_seg_plane(
+                                state,
+                                rest,
+                                e,
+                                a,
+                                b,
+                                sh.s,
+                                sh.normal,
+                                sh.velocity,
+                                -sh.gap,
+                            ) {
+                                iter_hit = true;
+                            }
+                        }
+                    } else {
+                        let mut ca_p = a;
+                        let mut cb_p = b;
+                        // On it == 1, capture a second distinct mesh-edge contact on active
+                        // segments so a segment spanning two dense-mesh edges settles uniquely
+                        // instead of seesawing between them across substeps.
+                        if it == 1 && scratch.seg_planes[e][0].active {
+                            let prev_a = Vec3::from_slice(&state[e].prev_pos[..3]);
+                            let prev_b = Vec3::from_slice(&state[e + 1].prev_pos[..3]);
+                            let ca = rest[e].radius + s.margin;
+                            let cb = rest[e + 1].radius + s.margin;
+                            let sh = query_segment_contact(
+                                colliders,
+                                prev_a,
+                                prev_b,
+                                ca_p,
+                                cb_p,
+                                ca,
+                                cb,
+                                t0,
+                                t1,
+                                inv_frame_dt,
+                            );
+                            if sh.gap < 0.0 {
+                                let cp = ca_p.lerp(cb_p, sh.s);
+                                scratch.seg_planes[e][1] = CachedSegPlane {
+                                    active: true,
+                                    s: sh.s,
+                                    plane_d: cp.dot(sh.normal) - sh.gap,
+                                    normal: sh.normal,
+                                    velocity: sh.velocity,
+                                };
+                            }
+                        }
+                        for sp in scratch.seg_planes[e] {
+                            if sp.active {
+                                let cp = ca_p.lerp(cb_p, sp.s);
+                                let gap = cp.dot(sp.normal) - sp.plane_d;
+                                if gap < 0.0
+                                    && apply_seg_plane(
+                                        state,
+                                        rest,
+                                        e,
+                                        ca_p,
+                                        cb_p,
+                                        sp.s,
+                                        sp.normal,
+                                        sp.velocity,
+                                        -gap,
+                                    )
+                                {
+                                    iter_hit = true;
+                                    ca_p = Vec3::from_slice(&state[e].pos[..3]);
+                                    cb_p = Vec3::from_slice(&state[e + 1].pos[..3]);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !iter_hit {
+                break;
+            }
+            touched_any = true;
+
+            // c) Red-black inextensible distance projection (2 sweeps).
+            for _ in 0..2 {
+                for e in (0..n_edges).step_by(2) {
+                    project_edge_slice(state, rest, e);
+                }
+                for e in (1..n_edges).step_by(2) {
+                    project_edge_slice(state, rest, e);
+                }
+            }
+        }
+
+        // d) Apply Coulomb friction using the accumulated normal impulse,
+        //    then exact closed-form sphere-plane FTL polish (vertex + segment).
+        if touched_any {
+            for p_state in state.iter_mut().take(len).skip(1) {
+                let pen_acc = p_state.prev_pos[3];
+                if pen_acc > 0.0 && p_state.ang_vel[3] > 0.5 {
+                    let cn = Vec3::from_slice(&p_state.vel[..3]);
+                    let cv = Vec3::from_slice(&p_state.ang_vel[..3]);
+                    let prev_p = Vec3::from_slice(&p_state.prev_pos[..3]);
+                    let p = Vec3::from_slice(&p_state.pos[..3]);
+                    let pf = apply_coulomb(
+                        p,
+                        prev_p,
+                        cv,
+                        cn,
+                        pen_acc,
+                        h,
+                        s.static_friction,
+                        s.kinetic_friction,
+                    );
+                    p_state.pos[0] = pf.x;
+                    p_state.pos[1] = pf.y;
+                    p_state.pos[2] = pf.z;
+                }
+            }
+            for i in 1..len {
+                let l = rest[i].rest_len;
+                let a = Vec3::from_slice(&state[i - 1].pos[..3]);
+                let prev_a = Vec3::from_slice(&state[i - 1].prev_pos[..3]);
+                let p = Vec3::from_slice(&state[i].pos[..3]);
+                let prev_p = Vec3::from_slice(&state[i].prev_pos[..3]);
+                let fallback = qrot_z(state[i - 1].quat);
+                let mut p_ftl = a + safe_unit(p - a, fallback) * l;
+
+                let clear_a = rest[i - 1].radius + s.margin;
+                let clear_b = rest[i].radius + s.margin;
+                let moved = p_ftl.distance(prev_p).max(a.distance(prev_a));
+                let half_l = 0.5 * l + 1e-3;
+                let cert_clear = if i > 1 {
+                    scratch.cert_gap[i - 1] > half_l + moved
+                        && scratch.cert_gap[i] > half_l + moved
+                } else {
+                    scratch.cert_gap[1] > l + 1e-3 + moved
+                };
+                let near = !cert_clear
+                    || state[i].ang_vel[3] > 0.5
+                    || state[i - 1].ang_vel[3] > 0.5;
+                let n_pol = if near { 3 } else { 0 };
+                for _ in 0..n_pol {
+                    let mut moved_pol = false;
+                    let hit =
+                        query_contact(colliders, prev_p, p_ftl, clear_b, t0, t1, inv_frame_dt);
+                    if hit.gap < 0.0 {
+                        p_ftl = project_sphere_plane(
+                            a,
+                            p_ftl,
+                            prev_p,
+                            l,
+                            hit.normal,
+                            -hit.gap,
+                            hit.velocity,
+                            h,
+                            s.static_friction,
+                            s.kinetic_friction,
+                        );
+                        state[i].vel = [
+                            hit.normal.x,
+                            hit.normal.y,
+                            hit.normal.z,
+                            p_ftl.dot(hit.normal),
+                        ];
+                        state[i].ang_vel = [hit.velocity.x, hit.velocity.y, hit.velocity.z, 2.0];
+                        moved_pol = true;
+                    }
+                    let sh = query_segment_contact(
+                        colliders,
+                        prev_a,
+                        prev_p,
+                        a,
+                        p_ftl,
+                        clear_a,
+                        clear_b,
+                        t0,
+                        t1,
+                        inv_frame_dt,
+                    );
+                    if sh.gap < -1e-6 && sh.s > 0.1 {
+                        let req_pen = ((-sh.gap) / sh.s).min(l * 0.5);
+                        p_ftl = project_sphere_plane(
+                            a,
+                            p_ftl,
+                            prev_p,
+                            l,
+                            sh.normal,
+                            req_pen,
+                            sh.velocity,
+                            h,
+                            s.static_friction,
+                            s.kinetic_friction,
+                        );
+                        state[i].vel = [
+                            sh.normal.x,
+                            sh.normal.y,
+                            sh.normal.z,
+                            p_ftl.dot(sh.normal),
+                        ];
+                        state[i].ang_vel = [sh.velocity.x, sh.velocity.y, sh.velocity.z, 2.0];
+                        moved_pol = true;
+                    }
+                    if !moved_pol {
+                        break;
+                    }
+                }
+                state[i].pos[0] = p_ftl.x;
+                state[i].pos[1] = p_ftl.y;
+                state[i].pos[2] = p_ftl.z;
+            }
+        }
+    }
+
+    // 4. Velocity update (strictly inelastic e = 0 normal projection on active contacts),
+    //    twist-preserving swing alignment, & honest diagnostics.
+    let mut diag = GroomDiagnostics::default();
+    let r_prev = Vec3::from_slice(&state[0].prev_pos[..3]);
+    let rv = (pin - r_prev) / h;
+    state[0].vel = [rv.x, rv.y, rv.z, 0.0];
+
+    for i in 1..len {
+        let prev_p = Vec3::from_slice(&state[i].prev_pos[..3]);
+        let p = Vec3::from_slice(&state[i].pos[..3]);
+        let parent = Vec3::from_slice(&state[i - 1].pos[..3]);
+        let prev_parent = Vec3::from_slice(&state[i - 1].prev_pos[..3]);
+        let mut new_v = (p - prev_p) / h;
+        let cflag = state[i].ang_vel[3];
+        if cflag > 1.5 {
+            let cn = Vec3::from_slice(&state[i].vel[..3]);
+            let cv = Vec3::from_slice(&state[i].ang_vel[..3]);
+            let un = (new_v - cv).dot(cn);
+            new_v -= cn * un;
+            diag.contacts += 1;
+        }
+        state[i].vel = [new_v.x, new_v.y, new_v.z, 0.0];
+
+        let l = rest[i].rest_len;
+        let strain = (p.distance(parent) / l - 1.0).abs();
+        let disp = p.distance(prev_p);
+        diag.peak_strain = diag.peak_strain.max(strain);
+        diag.max_disp = diag.max_disp.max(disp);
+        diag.max_speed = diag.max_speed.max(new_v.length());
+
+        if exact_pen && has_colliders {
+            let clear_a = rest[i - 1].radius + s.margin;
+            let clear_b = rest[i].radius + s.margin;
+            let hit = query_contact(colliders, prev_p, p, clear_b, t0, t1, inv_frame_dt);
+            if hit.gap < 0.0 {
+                diag.max_penetration = diag.max_penetration.max(-hit.gap);
+            }
+            let sh = query_segment_contact(
+                colliders,
+                prev_parent,
+                prev_p,
+                parent,
+                p,
+                clear_a,
+                clear_b,
+                t0,
+                t1,
+                inv_frame_dt,
+            );
+            if sh.gap < 0.0 {
+                diag.max_penetration = diag.max_penetration.max(-sh.gap);
+            }
+        }
+    }
+
+    if touched_any {
+        for e in 0..n_edges {
+            let a = Vec3::from_slice(&state[e].pos[..3]);
+            let b = Vec3::from_slice(&state[e + 1].pos[..3]);
+            let q_raw = state[e].quat;
+            state[e].quat = qswing_z(q_raw, safe_unit(b - a, qrot_z(q_raw)));
+        }
+    }
+    for p_state in state.iter_mut().take(n_edges) {
+        let q = p_state.quat;
+        let pq = p_state.prev_quat;
+        let w = qlog(qmul_raw(qconj_raw(pq), q)) / h;
+        p_state.ang_vel = [w.x, w.y, w.z, 0.0];
+    }
+
+    diag
 }
 
 impl CpuGroomSolver {
@@ -299,8 +1129,8 @@ impl CpuGroomSolver {
             seg_head,
             seg_next,
             seg_acc,
-            aba_buf: vec![AbaJoint::default(); max_len],
-            x_cur_buf: vec![Vec3::ZERO; max_len],
+            scratch: StrandScratch::new(max_len),
+            max_strand_len: max_len,
             center: compiled.center,
             max_edge_len: compiled.max_edge_len,
             max_radius: compiled.max_radius,
@@ -363,6 +1193,19 @@ impl CpuGroomSolver {
         points: &[[f32; 3]],
         velocities: Option<&[[f32; 3]]>,
     ) -> Result<(), Error> {
+        self.set_state_with_orientations(points, velocities, None)
+    }
+
+    /// Overwrite current particle positions, optional world-space velocities, and
+    /// optional per-edge material-frame orientations (`[qx, qy, qz, qw]`, length
+    /// `edge_count`) so axial twist is preserved drift-free across restarts and
+    /// frame-by-frame raw calls.
+    pub fn set_state_with_orientations(
+        &mut self,
+        points: &[[f32; 3]],
+        velocities: Option<&[[f32; 3]]>,
+        orientations: Option<&[[f32; 4]]>,
+    ) -> Result<(), Error> {
         if points.len() != self.state.len() || points.iter().flatten().any(|v| !v.is_finite()) {
             return Err(Error::Invalid("invalid solver position override"));
         }
@@ -370,6 +1213,16 @@ impl CpuGroomSolver {
             && (vels.len() != self.state.len() || vels.iter().flatten().any(|v| !v.is_finite()))
         {
             return Err(Error::Invalid("invalid solver velocity override"));
+        }
+        let edge_count = self.state.len().saturating_sub(self.strands.len());
+        if let Some(qs) = orientations
+            && (qs.len() != edge_count
+                || qs.iter().any(|&q| {
+                    let v = Quat::from_array(q);
+                    !v.is_finite() || v.length_squared() <= 1e-12
+                }))
+        {
+            return Err(Error::Invalid("invalid solver orientation override"));
         }
         for (i, (p, &xyz)) in self.state.iter_mut().zip(points).enumerate() {
             p.pos[0] = xyz[0];
@@ -382,19 +1235,32 @@ impl CpuGroomSolver {
             };
             p.ang_vel = [0.0; 4];
         }
+        let mut e_cursor = 0usize;
         for (s, st) in self.strands.iter().enumerate() {
             let start = st.offset as usize;
             let len = st.len as usize;
             let mut prev_q = self.prev_roots[s].1;
             for e in 0..len - 1 {
-                let a = Vec3::from_slice(&self.state[start + e].pos[..3]);
-                let b = Vec3::from_slice(&self.state[start + e + 1].pos[..3]);
-                let t = safe_unit(b - a, prev_q * Vec3::Z);
-                let q = crate::transport(prev_q, t);
+                let q = if let Some(qs) = orientations {
+                    let raw = Quat::from_array(qs[e_cursor + e]);
+                    if (raw.length_squared() - 1.0).abs() > 1e-6 {
+                        raw.normalize()
+                    } else {
+                        raw
+                    }
+                } else {
+                    let a = Vec3::from_slice(&self.state[start + e].pos[..3]);
+                    let b = Vec3::from_slice(&self.state[start + e + 1].pos[..3]);
+                    let t = safe_unit(b - a, prev_q * Vec3::Z);
+                    crate::transport(prev_q, t)
+                };
                 self.state[start + e].quat = q.to_array();
                 self.state[start + e].prev_quat = q.to_array();
                 prev_q = q;
             }
+            self.state[start + len - 1].quat = prev_q.to_array();
+            self.state[start + len - 1].prev_quat = prev_q.to_array();
+            e_cursor += len - 1;
         }
         Ok(())
     }
@@ -598,152 +1464,6 @@ impl CpuGroomSolver {
         }
     }
 
-    /// Exact O(N) Implicit Articulated-Body Algorithm (ABA) for one strand.
-    /// Reads predicted unconstrained positions `x_star` from `state[start..start+len].pos`,
-    /// starts from `prev_quat` anchored at `pin`, and writes exact inextensible,
-    /// implicitly-bent `(pos, quat)` back to `state`.
-    fn solve_aba_strand(
-        &mut self,
-        start: usize,
-        len: usize,
-        l_ref: f32,
-        pin: Vec3,
-        q_root: [f32; 4],
-        h2: f32,
-    ) {
-        let n_edges = len - 1;
-        let inv_l = 1.0 / l_ref.max(1e-9);
-
-        // Initialize current inextensible pose from prev_quat anchored at pin.
-        self.x_cur_buf[0] = pin;
-        for e in 0..n_edges {
-            let q = self.state[start + e].prev_quat;
-            self.state[start + e].quat = q;
-            let l = self.rest[start + e + 1].rest_len;
-            self.x_cur_buf[e + 1] = self.x_cur_buf[e] + qrot_z(q) * l;
-        }
-
-        for _ in 0..2 {
-            // Backward Riccati / ABA sweep: e = n_edges - 1 down to 0.
-            let mut i_plus = Mat3::ZERO;
-            let mut s_plus = Mat3::ZERO;
-            let mut m_plus = Mat3::ZERO;
-            let mut pw_plus = Vec3::ZERO;
-            let mut pu_plus = Vec3::ZERO;
-            let mut f_cum = Vec3::ZERO;
-
-            for e in (0..n_edges).rev() {
-                let re = self.rest[start + e];
-                let rn = self.rest[start + e + 1];
-                let alpha = rn.stiff[2]; // m_{e+1} / m_ref
-                let x_star = Vec3::from_slice(&self.state[start + e + 1].pos[..3]);
-                let d_i = (x_star - self.x_cur_buf[e + 1]) * inv_l;
-
-                m_plus += Mat3::from_diagonal(Vec3::splat(alpha));
-                let fd = d_i * alpha;
-                pu_plus += fd;
-                f_cum += fd;
-
-                let r = (self.x_cur_buf[e + 1] - self.x_cur_buf[e]) * inv_l;
-                let r_mat = skew(r);
-                let s_e = s_plus + r_mat * m_plus;
-                let mut i_e = sym3(
-                    i_plus + r_mat * s_plus.transpose() - s_plus * r_mat - r_mat * m_plus * r_mat,
-                );
-                let pw_e = pw_plus + r.cross(pu_plus);
-                let pu_e = pu_plus;
-
-                // Small rotational inertia keeps twist SPD even when k_t == 0.
-                let i_rot = re.stiff[3].max(1e-6);
-                i_e += Mat3::from_diagonal(Vec3::splat(i_rot));
-
-                // Positive-definite geometric stiffness from downstream tension.
-                let g_stiff = r.dot(f_cum);
-                if g_stiff > 0.0 {
-                    let t_e = safe_unit(r, Vec3::Z);
-                    i_e += (Mat3::IDENTITY - outer(t_e, t_e)) * g_stiff;
-                }
-
-                // Joint bending + twist spring in world frame.
-                let q_prev = if e == 0 {
-                    q_root
-                } else {
-                    self.state[start + e - 1].quat
-                };
-                let q_cur = self.state[start + e].quat;
-                let theta = qlog(qmul_raw(qconj_raw(q_prev), q_cur));
-                let theta0 = Vec3::new(re.omega0[0], re.omega0[1], re.omega0[2]);
-                let dth = theta - theta0;
-                let kb = re.stiff[0] * h2;
-                let kt = re.stiff[1] * h2;
-                let tau_loc = Vec3::new(kb * dth.x, kb * dth.y, kt * dth.z);
-                let tau = qrot(q_prev, tau_loc);
-                let axis = qrot_z(q_prev);
-                let k_mat = Mat3::from_diagonal(Vec3::splat(kb)) + outer(axis, axis) * (kt - kb);
-
-                let d_mat = inv_spd3(i_e + k_mat);
-                let b = pw_e - tau;
-                self.aba_buf[e] = AbaJoint {
-                    d: d_mat,
-                    i_mat: i_e,
-                    s_mat: s_e,
-                    b,
-                    w: Vec3::ZERO,
-                };
-
-                // Cancellation-free Schur elimination (exact as K -> 0 and K -> inf).
-                let kd = k_mat * d_mat;
-                let id = i_e * d_mat;
-                i_plus = sym3(kd * i_e);
-                s_plus = kd * s_e;
-                let st = s_e.transpose();
-                m_plus = sym3(m_plus - st * (d_mat * s_e));
-                m_plus.x_axis.x = m_plus.x_axis.x.max(0.0);
-                m_plus.y_axis.y = m_plus.y_axis.y.max(0.0);
-                m_plus.z_axis.z = m_plus.z_axis.z.max(0.0);
-                pw_plus = kd * pw_e + id * tau;
-                pu_plus = pu_e - st * (d_mat * b);
-            }
-
-            // Forward sweep: e = 0 to n_edges - 1.
-            let mut w_prev = Vec3::ZERO;
-            let mut u_cur = Vec3::ZERO;
-            let mut max_w = 0.0f32;
-            for e in 0..n_edges {
-                let j = self.aba_buf[e];
-                let dtheta = j.d * (j.b - j.i_mat * w_prev - j.s_mat * u_cur);
-                let w = w_prev + dtheta;
-                let r = (self.x_cur_buf[e + 1] - self.x_cur_buf[e]) * inv_l;
-                u_cur += w.cross(r);
-                w_prev = w;
-                self.aba_buf[e].w = w;
-                max_w = max_w.max(w.length());
-            }
-
-            if !max_w.is_finite() {
-                break;
-            }
-            let step_scale = if max_w > 0.75 { 0.75 / max_w } else { 1.0 };
-            for e in 0..n_edges {
-                let w = self.aba_buf[e].w * step_scale;
-                let q = qnorm_raw(qmul_raw(qexp(w), self.state[start + e].quat));
-                self.state[start + e].quat = q;
-                let l = self.rest[start + e + 1].rest_len;
-                self.x_cur_buf[e + 1] = self.x_cur_buf[e] + qrot_z(q) * l;
-            }
-            if max_w < 1e-6 {
-                break;
-            }
-        }
-
-        for i in 1..len {
-            let p = self.x_cur_buf[i];
-            self.state[start + i].pos[0] = p.x;
-            self.state[start + i].pos[1] = p.y;
-            self.state[start + i].pos[2] = p.z;
-        }
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn solve_substep(
         &mut self,
@@ -757,480 +1477,92 @@ impl CpuGroomSolver {
         t1: f32,
         clump_off: usize,
         vel_reset: bool,
-        is_last: bool,
+        exact_pen: bool,
     ) -> GroomDiagnostics {
-        let s = self.settings;
-        let gravity = Vec3::from(s.gravity);
-        let lin_damp = (-h * s.damping).exp();
-        let drag_base = s.air_density / (s.density * PI);
-        let drag_n = drag_base * s.normal_drag;
-        let drag_t = drag_base * s.tangent_drag;
-        let eulerian = s.interaction.has_eulerian();
-        let cell_size = s.interaction.cell_size;
-        let inv_cell = 1.0 / cell_size;
-        let mask = self.grid_buckets - 1;
-        let fric_blend = 1.0 - (-s.interaction.friction * h).exp();
-        let has_colliders = !colliders.is_empty();
+        let mesh_max_depth = colliders
+            .mesh
+            .as_ref()
+            .map_or(0.025, |m| m.max_penetration_depth);
+        let ctx = SubstepCtx {
+            settings: self.settings,
+            colliders,
+            fields,
+            grid: &self.grid,
+            wind,
+            center: self.center,
+            h,
+            inv_frame_dt,
+            grid_buckets: self.grid_buckets,
+            clump_count: self.clump_count,
+            clump_off,
+            mesh_max_depth,
+            has_colliders: !colliders.is_empty(),
+        };
         let sim_time = self.time;
-        let h2 = h * h;
+        let strands = &self.strands;
+        let rest = &self.rest;
+        let max_len = self.max_strand_len;
 
-        let mut diag = GroomDiagnostics::default();
-
-        for sid in 0..self.strands.len() {
-            let st = self.strands[sid];
-            let start = st.offset as usize;
-            let len = st.len as usize;
-            let n_edges = len - 1;
-            let rt = &roots[sid];
-            let p0 = Vec3::new(rt.prev_pos[0], rt.prev_pos[1], rt.prev_pos[2]);
-            let p1 = Vec3::new(rt.curr_pos[0], rt.curr_pos[1], rt.curr_pos[2]);
-            let pin = p0.lerp(p1, t1);
-            let q_root = qnorm_raw([
-                rt.prev_q[0] + (rt.curr_q[0] - rt.prev_q[0]) * t1,
-                rt.prev_q[1] + (rt.curr_q[1] - rt.prev_q[1]) * t1,
-                rt.prev_q[2] + (rt.curr_q[2] - rt.prev_q[2]) * t1,
-                rt.prev_q[3] + (rt.curr_q[3] - rt.prev_q[3]) * t1,
-            ]);
-
-            // 1. Save root & predict unconstrained positions x_star.
-            self.state[start].prev_pos = self.state[start].pos;
-            self.state[start].pos[0] = pin.x;
-            self.state[start].pos[1] = pin.y;
-            self.state[start].pos[2] = pin.z;
-
-            for i in 1..len {
-                let idx = start + i;
-                let r = self.rest[idx];
-                let old_pos = Vec3::from_slice(&self.state[idx].pos[..3]);
-                let prev_parent = Vec3::from_slice(&self.state[idx - 1].prev_pos[..3]);
-                self.state[idx].prev_pos = [old_pos.x, old_pos.y, old_pos.z, 0.0];
-
-                let mut v = if vel_reset {
-                    Vec3::ZERO
-                } else {
-                    Vec3::from_slice(&self.state[idx].vel[..3])
-                };
-                let mut acc = gravity;
-                for f in fields {
-                    acc += f.eval(old_pos);
-                }
-
-                if eulerian {
-                    let ix = (old_pos.x * inv_cell).floor() as i32;
-                    let iy = (old_pos.y * inv_cell).floor() as i32;
-                    let iz = (old_pos.z * inv_cell).floor() as i32;
-                    let base = hash_cell(ix, iy, iz, mask) * 8;
-                    let rho = self.grid[base] as f32 / GRID_MASS_SCALE;
-                    if rho > 1e-4 {
-                        let cell_center = Vec3::new(
-                            (ix as f32 + 0.5) * cell_size,
-                            (iy as f32 + 0.5) * cell_size,
-                            (iz as f32 + 0.5) * cell_size,
-                        );
-                        let com = cell_center
-                            + Vec3::new(
-                                self.grid[base + 4] as f32,
-                                self.grid[base + 5] as f32,
-                                self.grid[base + 6] as f32,
-                            ) / (rho * GRID_POS_SCALE);
-                        if s.interaction.friction > 0.0 {
-                            let v_mean = Vec3::new(
-                                self.grid[base + 1] as f32,
-                                self.grid[base + 2] as f32,
-                                self.grid[base + 3] as f32,
-                            ) / (rho * GRID_VEL_SCALE);
-                            v += (v_mean - v) * fric_blend;
-                        }
-                        if s.interaction.repulsion > 0.0 && rho > s.interaction.target_density {
-                            let sample_rho = |dx: i32, dy: i32, dz: i32| -> f32 {
-                                self.grid[hash_cell(ix + dx, iy + dy, iz + dz, mask) * 8] as f32
-                                    / GRID_MASS_SCALE
-                            };
-                            let grad = Vec3::new(
-                                sample_rho(1, 0, 0) - sample_rho(-1, 0, 0),
-                                sample_rho(0, 1, 0) - sample_rho(0, -1, 0),
-                                sample_rho(0, 0, 1) - sample_rho(0, 0, -1),
-                            ) * 0.5;
-                            let away = safe_unit(old_pos - com, Vec3::ZERO);
-                            let mut push = -grad + away * 0.5;
-                            let plen = push.length();
-                            if plen > 4.0 {
-                                push *= 4.0 / plen;
-                            }
-                            let excess = rho - s.interaction.target_density;
-                            acc += push * (s.interaction.repulsion * excess);
-                        }
-                        if s.interaction.cohesion > 0.0 && rho > 1.0 {
-                            acc += (com - old_pos) * s.interaction.cohesion;
-                        }
-                    }
-                    if s.interaction.clump > 0.0 && st.clump_id < self.clump_count {
-                        let bin = ((r.u * CLUMP_BINS as f32) as usize).min(CLUMP_BINS - 1);
-                        let cb = clump_off + (st.clump_id as usize * CLUMP_BINS + bin) * 4;
-                        let cm = self.grid[cb] as f32 / GRID_MASS_SCALE;
-                        if cm > 1e-4 {
-                            let cpos = self.center
-                                + Vec3::new(
-                                    self.grid[cb + 1] as f32,
-                                    self.grid[cb + 2] as f32,
-                                    self.grid[cb + 3] as f32,
-                                ) / (cm * GRID_POS_SCALE);
-                            acc += (cpos - old_pos) * (s.interaction.clump * r.u);
-                        }
-                    }
-                }
-
-                // Anisotropic aerodynamic drag + 3D curl-noise wind.
-                let mut air = wind;
-                if s.wind_turbulence > 0.0 {
-                    air += curl_noise_3d(old_pos * s.wind_frequency, sim_time * s.wind_speed)
-                        * s.wind_turbulence;
-                }
-                let tang = safe_unit(old_pos - prev_parent, Vec3::NEG_Z);
-                let rel = air - v;
-                let rel_t = tang * rel.dot(tang);
-                let rel_n = rel - rel_t;
-                let rad = r.radius.max(1e-5);
-                let dv = slip_delta(rel_t, drag_t / rad, h) + slip_delta(rel_n, drag_n / rad, h);
-                v = (v + dv) * lin_damp + acc * h;
-
-                let pred = old_pos + v * h;
-                self.state[idx].pos[0] = pred.x;
-                self.state[idx].pos[1] = pred.y;
-                self.state[idx].pos[2] = pred.z;
-                self.state[idx].vel = [0.0; 4];
-                self.state[idx].ang_vel = [0.0; 4];
-            }
-            for e in 0..n_edges {
-                self.state[start + e].prev_quat = self.state[start + e].quat;
-            }
-            self.state[start].ang_vel = [0.0; 4];
-
-            // 2. Exact O(N) coupled Implicit ABA Cosserat-rod solve.
-            self.solve_aba_strand(start, len, st.l_ref, pin, q_root, h2);
-
-            // 3. Vertex + continuous segment-vs-triangle/edge collision + inextensible polish.
-            let mut touched_any = false;
-            if has_colliders {
-                for i in 1..len {
-                    let idx = start + i;
-                    let clearance = self.rest[idx].radius + s.margin;
-                    let prev_p = Vec3::from_slice(&self.state[idx].prev_pos[..3]);
-                    let cur_p = Vec3::from_slice(&self.state[idx].pos[..3]);
-                    let hit =
-                        query_contact(colliders, prev_p, cur_p, clearance, t0, t1, inv_frame_dt);
-                    if hit.gap < 0.025 {
-                        let plane_d = cur_p.dot(hit.normal) - hit.gap;
-                        self.state[idx].vel = [hit.normal.x, hit.normal.y, hit.normal.z, plane_d];
-                        self.state[idx].ang_vel =
-                            [hit.velocity.x, hit.velocity.y, hit.velocity.z, 1.0];
-                    }
-                }
-
-                for _ in 0..s.iterations {
-                    let mut iter_hit = false;
-
-                    // a) Cached vertex contact planes + Coulomb friction.
-                    for i in 1..len {
-                        let idx = start + i;
-                        if self.state[idx].ang_vel[3] > 0.5 {
-                            let cn = Vec3::from_slice(&self.state[idx].vel[..3]);
-                            let plane_d = self.state[idx].vel[3];
-                            let mut p = Vec3::from_slice(&self.state[idx].pos[..3]);
-                            let gap = p.dot(cn) - plane_d;
-                            if gap < 0.0 {
-                                let pen = -gap;
-                                p += cn * pen;
-                                self.state[idx].pos[0] = p.x;
-                                self.state[idx].pos[1] = p.y;
-                                self.state[idx].pos[2] = p.z;
-                                self.state[idx].prev_pos[3] += pen;
-                                self.state[idx].ang_vel[3] = 2.0;
-                                iter_hit = true;
-                            }
-                        }
-                    }
-
-                    // b) Continuous segment-vs-triangle/edge collision (red-black, barycentric (1-s, s)).
-                    for parity in [0usize, 1usize] {
-                    for e in (parity..n_edges).step_by(2) {
-                        let i0 = start + e;
-                        let i1 = i0 + 1;
-                        let a = Vec3::from_slice(&self.state[i0].pos[..3]);
-                        let b = Vec3::from_slice(&self.state[i1].pos[..3]);
-                        let prev_a = Vec3::from_slice(&self.state[i0].prev_pos[..3]);
-                        let prev_b = Vec3::from_slice(&self.state[i1].prev_pos[..3]);
-                        let ca = self.rest[i0].radius + s.margin;
-                        let cb = self.rest[i1].radius + s.margin;
-                        let sh = query_segment_contact(
-                            colliders,
-                            prev_a,
-                            prev_b,
-                            a,
-                            b,
-                            ca,
-                            cb,
+        if strands.len() >= PAR_STRAND_THRESHOLD {
+            let mut slices = split_strand_slices(&mut self.state, strands);
+            slices
+                .par_iter_mut()
+                .enumerate()
+                .fold_with(
+                    (StrandScratch::new(max_len), GroomDiagnostics::default()),
+                    |(mut sc, mut acc), (sid, st_state)| {
+                        let st = strands[sid];
+                        let start = st.offset as usize;
+                        let end = start + st.len as usize;
+                        let d = solve_one_strand_substep(
+                            st,
+                            &roots[sid],
+                            &rest[start..end],
+                            st_state,
+                            &ctx,
+                            &mut sc,
+                            sim_time,
                             t0,
                             t1,
-                            inv_frame_dt,
+                            vel_reset,
+                            exact_pen,
                         );
-                        if sh.gap < 0.0 {
-                            let pen = -sh.gap;
-                            let w0 = self.rest[i0].inv_mass;
-                            let w1 = self.rest[i1].inv_mass;
-                            let c1 = if w0 == 0.0 { sh.s.max(0.05) } else { sh.s };
-                            let c0 = 1.0 - c1;
-                            let denom = w0 * c0 * c0 + w1 * c1 * c1;
-                            if denom > 1e-12 {
-                                let delta = sh.normal * (pen / denom);
-                                if w0 > 0.0 {
-                                    let na = a + delta * (w0 * c0);
-                                    self.state[i0].pos[0] = na.x;
-                                    self.state[i0].pos[1] = na.y;
-                                    self.state[i0].pos[2] = na.z;
-                                    self.state[i0].prev_pos[3] += pen * c0;
-                                    if self.state[i0].ang_vel[3] < 0.5 {
-                                        self.state[i0].vel = [sh.normal.x, sh.normal.y, sh.normal.z, na.dot(sh.normal)];
-                                        self.state[i0].ang_vel = [sh.velocity.x, sh.velocity.y, sh.velocity.z, 1.0];
-                                    }
-                                }
-                                if w1 > 0.0 {
-                                    let nb = b + delta * (w1 * c1);
-                                    self.state[i1].pos[0] = nb.x;
-                                    self.state[i1].pos[1] = nb.y;
-                                    self.state[i1].pos[2] = nb.z;
-                                    self.state[i1].prev_pos[3] += pen * c1;
-                                    if self.state[i1].ang_vel[3] < 0.5 {
-                                        self.state[i1].vel = [sh.normal.x, sh.normal.y, sh.normal.z, nb.dot(sh.normal)];
-                                        self.state[i1].ang_vel = [sh.velocity.x, sh.velocity.y, sh.velocity.z, 1.0];
-                                    }
-                                }
-                                iter_hit = true;
-                            }
-                        }
-                    }
-                    }
-
-                    if !iter_hit {
-                        break;
-                    }
-                    touched_any = true;
-
-                    // c) Red-black inextensible distance projection (2 sweeps).
-                    for _ in 0..2 {
-                        for e in (0..n_edges).step_by(2) {
-                            self.project_edge(start + e);
-                        }
-                        for e in (1..n_edges).step_by(2) {
-                            self.project_edge(start + e);
-                        }
-                    }
-                }
-
-                // d) Apply Coulomb friction using the true accumulated normal impulse
-                //    (after normal + inextensibility have coupled, avoiding fake slip),
-                //    then exact closed-form sphere-plane FTL polish (vertex + segment!).
-                if touched_any {
-                    for i in 1..len {
-                        let idx = start + i;
-                        let pen_acc = self.state[idx].prev_pos[3];
-                        if pen_acc > 0.0 && self.state[idx].ang_vel[3] > 0.5 {
-                            let cn = Vec3::from_slice(&self.state[idx].vel[..3]);
-                            let cv = Vec3::from_slice(&self.state[idx].ang_vel[..3]);
-                            let prev_p = Vec3::from_slice(&self.state[idx].prev_pos[..3]);
-                            let p = Vec3::from_slice(&self.state[idx].pos[..3]);
-                            let pf = apply_coulomb(
-                                p,
-                                prev_p,
-                                cv,
-                                cn,
-                                pen_acc,
-                                h,
-                                s.static_friction,
-                                s.kinetic_friction,
-                            );
-                            self.state[idx].pos[0] = pf.x;
-                            self.state[idx].pos[1] = pf.y;
-                            self.state[idx].pos[2] = pf.z;
-                        }
-                    }
-                    for i in 1..len {
-                        let idx = start + i;
-                        let l = self.rest[idx].rest_len;
-                        let a = Vec3::from_slice(&self.state[idx - 1].pos[..3]);
-                        let prev_a = Vec3::from_slice(&self.state[idx - 1].prev_pos[..3]);
-                        let p = Vec3::from_slice(&self.state[idx].pos[..3]);
-                        let prev_p = Vec3::from_slice(&self.state[idx].prev_pos[..3]);
-                        let fallback = qrot_z(self.state[idx - 1].quat);
-                        let mut p_ftl = a + safe_unit(p - a, fallback) * l;
-
-                        let clear_a = self.rest[idx - 1].radius + s.margin;
-                        let clear_b = self.rest[idx].radius + s.margin;
-                        let near = self.state[idx].ang_vel[3] > 0.5
-                            || self.state[idx - 1].ang_vel[3] > 0.5
-                            || l > 0.02
-                            || p_ftl.distance_squared(prev_p) > 0.01 * 0.01;
-                        let n_pol = if near { 3 } else { 0 };
-                        for _ in 0..n_pol {
-                            let mut moved = false;
-                            let hit = query_contact(
-                                colliders,
-                                prev_p,
-                                p_ftl,
-                                clear_b,
-                                t0,
-                                t1,
-                                inv_frame_dt,
-                            );
-                            if hit.gap < 0.0 {
-                                p_ftl = project_sphere_plane(
-                                    a,
-                                    p_ftl,
-                                    prev_p,
-                                    l,
-                                    hit.normal,
-                                    -hit.gap,
-                                    hit.velocity,
-                                    h,
-                                    s.static_friction,
-                                    s.kinetic_friction,
-                                );
-                                self.state[idx].vel = [
-                                    hit.normal.x,
-                                    hit.normal.y,
-                                    hit.normal.z,
-                                    p_ftl.dot(hit.normal),
-                                ];
-                                self.state[idx].ang_vel =
-                                    [hit.velocity.x, hit.velocity.y, hit.velocity.z, 2.0];
-                                moved = true;
-                            }
-                            let sh = query_segment_contact(
-                                colliders,
-                                prev_a,
-                                prev_p,
-                                a,
-                                p_ftl,
-                                clear_a,
-                                clear_b,
-                                t0,
-                                t1,
-                                inv_frame_dt,
-                            );
-                            if sh.gap < -1e-6 && sh.s > 0.1 {
-                                let req_pen = ((-sh.gap) / sh.s).min(l * 0.5);
-                                p_ftl = project_sphere_plane(
-                                    a,
-                                    p_ftl,
-                                    prev_p,
-                                    l,
-                                    sh.normal,
-                                    req_pen,
-                                    sh.velocity,
-                                    h,
-                                    s.static_friction,
-                                    s.kinetic_friction,
-                                );
-                                self.state[idx].vel = [
-                                    sh.normal.x,
-                                    sh.normal.y,
-                                    sh.normal.z,
-                                    p_ftl.dot(sh.normal),
-                                ];
-                                self.state[idx].ang_vel =
-                                    [sh.velocity.x, sh.velocity.y, sh.velocity.z, 2.0];
-                                moved = true;
-                            }
-                            if !moved {
-                                break;
-                            }
-                        }
-                        self.state[idx].pos[0] = p_ftl.x;
-                        self.state[idx].pos[1] = p_ftl.y;
-                        self.state[idx].pos[2] = p_ftl.z;
-                    }
-                }
+                        merge_diag(&mut acc, d);
+                        (sc, acc)
+                    },
+                )
+                .map(|(_, d)| d)
+                .reduce(GroomDiagnostics::default, |mut a, b| {
+                    merge_diag(&mut a, b);
+                    a
+                })
+        } else {
+            let mut diag = GroomDiagnostics::default();
+            for (sid, &st) in strands.iter().enumerate() {
+                let start = st.offset as usize;
+                let end = start + st.len as usize;
+                let d = solve_one_strand_substep(
+                    st,
+                    &roots[sid],
+                    &rest[start..end],
+                    &mut self.state[start..end],
+                    &ctx,
+                    &mut self.scratch,
+                    sim_time,
+                    t0,
+                    t1,
+                    vel_reset,
+                    exact_pen,
+                );
+                merge_diag(&mut diag, d);
             }
-
-            // 4. Velocity update, twist-preserving swing alignment, & honest diagnostics.
-            let r_prev = Vec3::from_slice(&self.state[start].prev_pos[..3]);
-            let rv = (pin - r_prev) / h;
-            self.state[start].vel = [rv.x, rv.y, rv.z, 0.0];
-
-            for i in 1..len {
-                let idx = start + i;
-                let prev_p = Vec3::from_slice(&self.state[idx].prev_pos[..3]);
-                let p = Vec3::from_slice(&self.state[idx].pos[..3]);
-                let parent = Vec3::from_slice(&self.state[idx - 1].pos[..3]);
-                let prev_parent = Vec3::from_slice(&self.state[idx - 1].prev_pos[..3]);
-                let mut new_v = (p - prev_p) / h;
-                let cflag = self.state[idx].ang_vel[3];
-                if cflag > 1.5 {
-                    let cn = Vec3::from_slice(&self.state[idx].vel[..3]);
-                    let cv = Vec3::from_slice(&self.state[idx].ang_vel[..3]);
-                    let un = (new_v - cv).dot(cn);
-                    if un < 0.0 {
-                        new_v -= cn * un;
-                    }
-                    diag.contacts += 1;
-                }
-                self.state[idx].vel = [new_v.x, new_v.y, new_v.z, 0.0];
-
-                let l = self.rest[idx].rest_len;
-                let strain = (p.distance(parent) / l - 1.0).abs();
-                let disp = p.distance(prev_p);
-                diag.peak_strain = diag.peak_strain.max(strain);
-                diag.max_disp = diag.max_disp.max(disp);
-                diag.max_speed = diag.max_speed.max(new_v.length());
-
-                if is_last && has_colliders {
-                    let clear_a = self.rest[idx - 1].radius + s.margin;
-                    let clear_b = self.rest[idx].radius + s.margin;
-                    let hit = query_contact(colliders, prev_p, p, clear_b, t0, t1, inv_frame_dt);
-                    if hit.gap < 0.0 {
-                        diag.max_penetration = diag.max_penetration.max(-hit.gap);
-                    }
-                    let sh = query_segment_contact(
-                        colliders,
-                        prev_parent,
-                        prev_p,
-                        parent,
-                        p,
-                        clear_a,
-                        clear_b,
-                        t0,
-                        t1,
-                        inv_frame_dt,
-                    );
-                    if sh.gap < 0.0 {
-                        diag.max_penetration = diag.max_penetration.max(-sh.gap);
-                    }
-                }
-            }
-
-            if touched_any {
-                for e in 0..n_edges {
-                    let idx = start + e;
-                    let a = Vec3::from_slice(&self.state[idx].pos[..3]);
-                    let b = Vec3::from_slice(&self.state[idx + 1].pos[..3]);
-                    let q_raw = self.state[idx].quat;
-                    self.state[idx].quat = qswing_z(q_raw, safe_unit(b - a, qrot_z(q_raw)));
-                }
-            }
-            for e in 0..n_edges {
-                let idx = start + e;
-                let q = self.state[idx].quat;
-                let pq = self.state[idx].prev_quat;
-                let w = qlog(qmul_raw(qconj_raw(pq), q)) / h;
-                self.state[idx].ang_vel = [w.x, w.y, w.z, 0.0];
-            }
+            diag
         }
-
-        diag
     }
 
     /// Deterministic spatial-hash Jacobi capsule-capsule strand-strand contact
-    /// with swept crossing prevention, Coulomb friction, and collider re-clamping.
+    /// with implicit-step effective-mass weighting, swept skew/parallel crossing CCD,
+    /// barycentric-weighted Jacobi averaging, Coulomb friction, and collider re-clamping.
     #[allow(clippy::too_many_arguments)]
     fn solve_self_contact(
         &mut self,
@@ -1251,13 +1583,23 @@ impl CpuGroomSolver {
         let mu_k = s.kinetic_friction;
         let has_colliders = !colliders.is_empty();
         let np = self.state.len();
+        let h2 = h * h;
         let mut total_contacts = 0u32;
 
-        for _ in 0..CONTACT_ITERS {
+        let eff_inv_mass = |rest: &[GpuRest], idx: usize, m_scale: f32| -> f32 {
+            let r = rest[idx];
+            if r.inv_mass == 0.0 {
+                return 0.0;
+            }
+            let m_eff = (r.stiff[2] * m_scale).max(1e-20) * (1.0 + h2 * r.omega0[3]);
+            1.0 / m_eff
+        };
+
+        for ci in 0..CONTACT_ITERS {
             self.seg_head.fill(0);
             self.seg_acc.fill(0);
 
-            // 1. Insert each edge midpoint into the intrusive linked-list spatial hash.
+            // 1. Insert each edge's swept midpoint into the intrusive linked-list spatial hash.
             for idx in 0..np {
                 let sid = self.state[idx].pos[3].to_bits() as usize;
                 let st = self.strands[sid];
@@ -1267,7 +1609,9 @@ impl CpuGroomSolver {
                 }
                 let a = Vec3::from_slice(&self.state[idx].pos[..3]);
                 let b = Vec3::from_slice(&self.state[idx + 1].pos[..3]);
-                let mid = (a + b) * 0.5;
+                let pa = Vec3::from_slice(&self.state[idx].prev_pos[..3]);
+                let pb = Vec3::from_slice(&self.state[idx + 1].prev_pos[..3]);
+                let mid = (a + b + pa + pb) * 0.25;
                 let ix = (mid.x * inv_cell).floor() as i32;
                 let iy = (mid.y * inv_cell).floor() as i32;
                 let iz = (mid.z * inv_cell).floor() as i32;
@@ -1276,7 +1620,7 @@ impl CpuGroomSolver {
                 self.seg_head[bucket] = (idx + 1) as i32;
             }
 
-            // 2. Accumulate fixed-point Jacobi XPBD capsule-capsule corrections.
+            // 2. Accumulate fixed-point barycentric-weighted Jacobi XPBD corrections.
             let mut pass_hits = 0u32;
             for ia in 0..np {
                 let sid_a = self.state[ia].pos[3].to_bits() as usize;
@@ -1290,10 +1634,13 @@ impl CpuGroomSolver {
                 let pa1 = Vec3::from_slice(&self.state[ia + 1].prev_pos[..3]);
                 let ra0 = self.rest[ia].radius.max(cr);
                 let ra1 = self.rest[ia + 1].radius.max(cr);
-                let wa0 = self.rest[ia].inv_mass;
-                let wa1 = self.rest[ia + 1].inv_mass;
+                let max_ra = ra0.max(ra1);
+                let a_lo = a0.min(a1).min(pa0).min(pa1) - Vec3::splat(max_ra + 1e-5);
+                let a_hi = a0.max(a1).max(pa0).max(pa1) + Vec3::splat(max_ra + 1e-5);
+                let wa0_raw = eff_inv_mass(&self.rest, ia, st_a.pad1);
+                let wa1_raw = eff_inv_mass(&self.rest, ia + 1, st_a.pad1);
 
-                let mid = (a0 + a1) * 0.5;
+                let mid = (a0 + a1 + pa0 + pa1) * 0.25;
                 let ix = (mid.x * inv_cell).floor() as i32;
                 let iy = (mid.y * inv_cell).floor() as i32;
                 let iz = (mid.z * inv_cell).floor() as i32;
@@ -1315,59 +1662,162 @@ impl CpuGroomSolver {
                                 }
                                 let b0 = Vec3::from_slice(&self.state[ib].pos[..3]);
                                 let b1 = Vec3::from_slice(&self.state[ib + 1].pos[..3]);
-                                let mid_b = (b0 + b1) * 0.5;
+                                let pb0 = Vec3::from_slice(&self.state[ib].prev_pos[..3]);
+                                let pb1 = Vec3::from_slice(&self.state[ib + 1].prev_pos[..3]);
+                                let mid_b = (b0 + b1 + pb0 + pb1) * 0.25;
                                 if (mid_b.x * inv_cell).floor() as i32 != ix + dx
                                     || (mid_b.y * inv_cell).floor() as i32 != iy + dy
                                     || (mid_b.z * inv_cell).floor() as i32 != iz + dz
                                 {
                                     continue;
                                 }
-                                let pb0 = Vec3::from_slice(&self.state[ib].prev_pos[..3]);
-                                let pb1 = Vec3::from_slice(&self.state[ib + 1].prev_pos[..3]);
                                 let rb0 = self.rest[ib].radius.max(cr);
                                 let rb1 = self.rest[ib + 1].radius.max(cr);
+                                let max_rb = rb0.max(rb1);
+                                let b_lo = b0.min(b1).min(pb0).min(pb1) - Vec3::splat(max_rb);
+                                let b_hi = b0.max(b1).max(pb0).max(pb1) + Vec3::splat(max_rb);
+                                if a_hi.x < b_lo.x
+                                    || a_lo.x > b_hi.x
+                                    || a_hi.y < b_lo.y
+                                    || a_lo.y > b_hi.y
+                                    || a_hi.z < b_lo.z
+                                    || a_lo.z > b_hi.z
+                                {
+                                    continue;
+                                }
 
                                 let (sa, tb, ca, cb) = closest_points_segments(a0, a1, b0, b1);
+                                let (_, _, pca0, pcb0) =
+                                    closest_points_segments(pa0, pa1, pb0, pb1);
                                 let min_d = (ra0 + (ra1 - ra0) * sa) + (rb0 + (rb1 - rb0) * tb);
                                 let d_curr = ca - cb;
-                                let prev_ca = pa0.lerp(pa1, sa);
-                                let prev_cb = pb0.lerp(pb1, tb);
-                                let d_prev = prev_ca - prev_cb;
+                                let d_prev0 = pca0 - pcb0;
 
-                                // Check swept crossing between prev and curr (prevents tunneling).
+                                // Swept skew/parallel segment-segment crossing CCD.
                                 let mut pen = 0.0f32;
                                 let mut n = Vec3::Z;
                                 let mut hit = false;
-                                if d_prev.dot(d_curr) < 0.0 {
-                                    let dd = d_curr - d_prev;
-                                    let tau = (-d_prev.dot(dd) / dd.length_squared().max(1e-20))
-                                        .clamp(0.0, 1.0);
-                                    let d_min = d_prev + dd * tau;
-                                    if d_min.length_squared() <= min_d * min_d {
-                                        n = safe_unit(d_prev, Vec3::Z);
-                                        pen = min_d - d_curr.dot(n);
-                                        hit = pen > 0.0;
+                                let da0 = pa1 - pa0;
+                                let db0 = pb1 - pb0;
+                                let da1 = a1 - a0;
+                                let db1 = b1 - b0;
+                                let m0 = da0.cross(db0);
+                                let m1 = da1.cross(db1);
+                                let lp0 = da0.length_squared() * db0.length_squared();
+                                let lp1 = da1.length_squared() * db1.length_squared();
+                                if m0.length_squared() > 1e-8 * lp0
+                                    && m1.length_squared() > 1e-8 * lp1
+                                {
+                                    let mut u0 = m0.normalize();
+                                    let mut u1 = m1.normalize();
+                                    if u0.dot(u1) < 0.0 {
+                                        u1 = -u1;
+                                    }
+                                    let mut h0 = d_prev0.dot(u0);
+                                    if h0 < 0.0 {
+                                        u0 = -u0;
+                                        u1 = -u1;
+                                        h0 = -h0;
+                                    }
+                                    let h1 = d_curr.dot(u1);
+                                    if h0 > 1e-9 && h1 < 0.0 {
+                                        let tau = (h0 / (h0 - h1)).clamp(0.0, 1.0);
+                                        let (sm, tm, cpm, cqm) = closest_points_segments(
+                                            pa0.lerp(a0, tau),
+                                            pa1.lerp(a1, tau),
+                                            pb0.lerp(b0, tau),
+                                            pb1.lerp(b1, tau),
+                                        );
+                                        let pad_m = (ra0 + (ra1 - ra0) * sm)
+                                            + (rb0 + (rb1 - rb0) * tm)
+                                            + 1e-5;
+                                        let mut crossed =
+                                            (cpm - cqm).length_squared() <= pad_m * pad_m;
+                                        if !crossed {
+                                            let um = safe_unit(u0.lerp(u1, tau), u1);
+                                            let hm = (cpm - cqm).dot(um);
+                                            let tau2 = if hm > 0.0 {
+                                                tau + (1.0 - tau) * hm / (hm - h1).max(1e-12)
+                                            } else {
+                                                tau * h0 / (h0 - hm).max(1e-12)
+                                            }
+                                            .clamp(0.0, 1.0);
+                                            let (sm2, tm2, cpm2, cqm2) = closest_points_segments(
+                                                pa0.lerp(a0, tau2),
+                                                pa1.lerp(a1, tau2),
+                                                pb0.lerp(b0, tau2),
+                                                pb1.lerp(b1, tau2),
+                                            );
+                                            let pad_m2 = (ra0 + (ra1 - ra0) * sm2)
+                                                + (rb0 + (rb1 - rb0) * tm2)
+                                                + 1e-5;
+                                            crossed =
+                                                (cpm2 - cqm2).length_squared() <= pad_m2 * pad_m2;
+                                        }
+                                        if crossed {
+                                            n = u1;
+                                            pen = min_d - h1;
+                                            hit = pen > 0.0;
+                                        }
+                                    }
+                                } else if d_prev0.dot(d_curr) < 0.0 {
+                                    let np_dir = safe_unit(d_prev0, Vec3::Z);
+                                    let h0 = d_prev0.dot(np_dir);
+                                    let h1 = d_curr.dot(np_dir);
+                                    if h0 > 1e-9 && h1 < 0.0 {
+                                        let tau = (h0 / (h0 - h1)).clamp(0.0, 1.0);
+                                        let (sm, tm, cpm, cqm) = closest_points_segments(
+                                            pa0.lerp(a0, tau),
+                                            pa1.lerp(a1, tau),
+                                            pb0.lerp(b0, tau),
+                                            pb1.lerp(b1, tau),
+                                        );
+                                        let pad_m = (ra0 + (ra1 - ra0) * sm)
+                                            + (rb0 + (rb1 - rb0) * tm)
+                                            + 1e-5;
+                                        if (cpm - cqm).length_squared() <= pad_m * pad_m {
+                                            n = np_dir;
+                                            pen = min_d - h1;
+                                            hit = pen > 0.0;
+                                        }
                                     }
                                 }
                                 if !hit {
                                     let dist2 = d_curr.length_squared();
                                     if dist2 < min_d * min_d {
-                                        let dist = dist2.sqrt();
-                                        n = if dist > 1e-8 {
-                                            d_curr / dist
+                                        if d_prev0.length_squared() > 1e-16
+                                            && d_prev0.dot(d_curr) < 0.0
+                                        {
+                                            n = safe_unit(d_prev0, Vec3::Z);
+                                            pen = min_d - d_curr.dot(n);
                                         } else {
-                                            safe_unit(d_prev, Vec3::Z)
-                                        };
-                                        pen = min_d - dist;
-                                        hit = true;
+                                            let dist = dist2.sqrt();
+                                            n = if dist > 1e-8 {
+                                                d_curr / dist
+                                            } else {
+                                                safe_unit(d_prev0, Vec3::Z)
+                                            };
+                                            pen = min_d - dist;
+                                        }
+                                        hit = pen > 0.0;
                                     }
                                 }
                                 if !hit {
                                     continue;
                                 }
 
-                                let wb0 = self.rest[ib].inv_mass;
-                                let wb1 = self.rest[ib + 1].inv_mass;
+                                let st_b = self.strands[sid_b];
+                                let wb0_raw = eff_inv_mass(&self.rest, ib, st_b.pad1);
+                                let wb1_raw = eff_inv_mass(&self.rest, ib + 1, st_b.pad1);
+                                let w_max = wa0_raw.max(wa1_raw).max(wb0_raw).max(wb1_raw);
+                                if w_max <= 0.0 {
+                                    continue;
+                                }
+                                let inv_wm = 1.0 / w_max;
+                                let wa0 = wa0_raw * inv_wm;
+                                let wa1 = wa1_raw * inv_wm;
+                                let wb0 = wb0_raw * inv_wm;
+                                let wb1 = wb1_raw * inv_wm;
                                 let ca0 = 1.0 - sa;
                                 let ca1 = sa;
                                 let cb0 = 1.0 - tb;
@@ -1379,6 +1829,7 @@ impl CpuGroomSolver {
                                 if denom <= 1e-12 {
                                     continue;
                                 }
+                                let d_prev = pa0.lerp(pa1, sa) - pb0.lerp(pb1, tb);
                                 let rel = d_curr - d_prev;
                                 let rel_t = rel - n * rel.dot(n);
                                 let rt_len = rel_t.length();
@@ -1390,28 +1841,30 @@ impl CpuGroomSolver {
                                     -rel_t * (mu_k * pen / rt_len).min(1.0)
                                 };
                                 let dp = (n * pen + fric) / denom;
-                                let add = |acc: &mut [i32], v: usize, dv: Vec3| {
+                                let add = |acc: &mut [i32], v: usize, dv: Vec3, weight: f32| {
+                                    let wi = (weight * CONTACT_WEIGHT_SCALE).round().max(1.0) as i32;
+                                    let wf = wi as f32 / CONTACT_WEIGHT_SCALE;
                                     let base = v * 4;
-                                    let c = dv.clamp(Vec3::splat(-10.0), Vec3::splat(10.0));
+                                    let c = (dv * wf).clamp(Vec3::splat(-1.0), Vec3::splat(1.0));
                                     acc[base] = acc[base]
                                         .saturating_add((c.x * CONTACT_DELTA_SCALE).round() as i32);
                                     acc[base + 1] = acc[base + 1]
                                         .saturating_add((c.y * CONTACT_DELTA_SCALE).round() as i32);
                                     acc[base + 2] = acc[base + 2]
                                         .saturating_add((c.z * CONTACT_DELTA_SCALE).round() as i32);
-                                    acc[base + 3] = acc[base + 3].saturating_add(1);
+                                    acc[base + 3] = acc[base + 3].saturating_add(wi);
                                 };
                                 if wa0 > 0.0 && ca0 > 1e-5 {
-                                    add(&mut self.seg_acc, ia, dp * (wa0 * ca0));
+                                    add(&mut self.seg_acc, ia, dp * (wa0 * ca0), ca0);
                                 }
                                 if wa1 > 0.0 && ca1 > 1e-5 {
-                                    add(&mut self.seg_acc, ia + 1, dp * (wa1 * ca1));
+                                    add(&mut self.seg_acc, ia + 1, dp * (wa1 * ca1), ca1);
                                 }
                                 if wb0 > 0.0 && cb0 > 1e-5 {
-                                    add(&mut self.seg_acc, ib, -dp * (wb0 * cb0));
+                                    add(&mut self.seg_acc, ib, -dp * (wb0 * cb0), cb0);
                                 }
                                 if wb1 > 0.0 && cb1 > 1e-5 {
-                                    add(&mut self.seg_acc, ib + 1, -dp * (wb1 * cb1));
+                                    add(&mut self.seg_acc, ib + 1, -dp * (wb1 * cb1), cb1);
                                 }
                                 pass_hits += 1;
                             }
@@ -1425,34 +1878,86 @@ impl CpuGroomSolver {
             }
             total_contacts = total_contacts.saturating_add(pass_hits);
 
-            // 3. Apply Jacobi-averaged deltas and re-clamp against scene colliders.
+            // 3. Apply barycentric-weighted Jacobi deltas and re-clamp against scene colliders.
             for idx in 0..np {
                 let base = idx * 4;
-                let cnt = self.seg_acc[base + 3];
-                if cnt <= 0 || self.rest[idx].inv_mass == 0.0 {
+                let wsum = self.seg_acc[base + 3];
+                if wsum <= 0 || self.rest[idx].inv_mass == 0.0 {
                     continue;
                 }
-                let inv = 1.0 / (CONTACT_DELTA_SCALE * cnt as f32);
+                let inv = CONTACT_WEIGHT_SCALE / (CONTACT_DELTA_SCALE * wsum as f32);
                 let delta = Vec3::new(
                     self.seg_acc[base] as f32 * inv,
                     self.seg_acc[base + 1] as f32 * inv,
                     self.seg_acc[base + 2] as f32 * inv,
                 );
                 let mut p = Vec3::from_slice(&self.state[idx].pos[..3]) + delta;
+                let prev_p = Vec3::from_slice(&self.state[idx].prev_pos[..3]);
+                let mut clamped_hit = None;
                 if has_colliders {
-                    let prev_p = Vec3::from_slice(&self.state[idx].prev_pos[..3]);
                     let clear = self.rest[idx].radius + s.margin;
                     let hit = query_contact(colliders, prev_p, p, clear, t0, t1, inv_frame_dt);
                     if hit.gap < 0.0 {
                         p += hit.normal * (-hit.gap);
+                        clamped_hit = Some((hit.normal, hit.velocity));
                     }
                 }
                 self.state[idx].pos[0] = p.x;
                 self.state[idx].pos[1] = p.y;
                 self.state[idx].pos[2] = p.z;
-                let prev_p = Vec3::from_slice(&self.state[idx].prev_pos[..3]);
-                let nv = (p - prev_p) / h;
+                let mut nv = (p - prev_p) / h;
+                if let Some((cn, cv)) = clamped_hit {
+                    let un = (nv - cv).dot(cn);
+                    nv -= cn * un;
+                }
                 self.state[idx].vel = [nv.x, nv.y, nv.z, 0.0];
+            }
+
+            // 4. Interleave inextensible FTL projection so strand-strand contact
+            //    cannot stretch a segment and trigger ABA snap-back on the next substep.
+            //    Leave the final pass as pure contact so clearance holds strictly.
+            if ci + 1 < CONTACT_ITERS {
+                for st in &self.strands {
+                    let start = st.offset as usize;
+                    let len = st.len as usize;
+                    let mut touched = false;
+                    for i in 1..len {
+                        if self.seg_acc[(start + i) * 4 + 3] > 0 {
+                            touched = true;
+                            break;
+                        }
+                    }
+                    if !touched {
+                        continue;
+                    }
+                    for i in 1..len {
+                        let idx = start + i;
+                        let l = self.rest[idx].rest_len;
+                        let a = Vec3::from_slice(&self.state[idx - 1].pos[..3]);
+                        let p = Vec3::from_slice(&self.state[idx].pos[..3]);
+                        let fb = qrot_z(self.state[idx - 1].quat);
+                        let mut pf = a + safe_unit(p - a, fb) * l;
+                        let prev_p = Vec3::from_slice(&self.state[idx].prev_pos[..3]);
+                        let mut clamped_hit = None;
+                        if has_colliders {
+                            let clear = self.rest[idx].radius + s.margin;
+                            let hit =
+                                query_contact(colliders, prev_p, pf, clear, t0, t1, inv_frame_dt);
+                            if hit.gap < 0.0 {
+                                pf += hit.normal * (-hit.gap);
+                                clamped_hit = Some((hit.normal, hit.velocity));
+                            }
+                        }
+                        self.state[idx].pos[0] = pf.x;
+                        self.state[idx].pos[1] = pf.y;
+                        self.state[idx].pos[2] = pf.z;
+                        let mut nv = (pf - prev_p) / h;
+                        if let Some((cn, cv)) = clamped_hit {
+                            nv -= cn * (nv - cv).dot(cn);
+                        }
+                        self.state[idx].vel = [nv.x, nv.y, nv.z, 0.0];
+                    }
+                }
             }
         }
 
@@ -1472,8 +1977,9 @@ impl CpuGroomSolver {
                     self.state[idx].quat = qswing_z(q_raw, safe_unit(b - a, qrot_z(q_raw)));
                     let prev_b = Vec3::from_slice(&self.state[idx + 1].prev_pos[..3]);
                     let disp = b.distance(prev_b);
+                    let spd = Vec3::from_slice(&self.state[idx + 1].vel[..3]).length();
                     max_disp = max_disp.max(disp);
-                    max_speed = max_speed.max(disp / h);
+                    max_speed = max_speed.max(spd);
                     if is_last && has_colliders {
                         let clear_b = self.rest[idx + 1].radius + s.margin;
                         let hit = query_contact(colliders, prev_b, b, clear_b, t0, t1, inv_frame_dt);
@@ -1491,41 +1997,22 @@ impl CpuGroomSolver {
         total_contacts
     }
 
-    #[inline]
-    fn project_edge(&mut self, i0: usize) {
-        let i1 = i0 + 1;
-        let l = self.rest[i1].rest_len;
-        let w0 = self.rest[i0].inv_mass;
-        let w1 = self.rest[i1].inv_mass;
-        let wsum = w0 + w1;
-        if wsum <= 0.0 {
-            return;
-        }
-        let x0 = Vec3::from_slice(&self.state[i0].pos[..3]);
-        let x1 = Vec3::from_slice(&self.state[i1].pos[..3]);
-        let d = x1 - x0;
-        let dist = d.length();
-        if dist <= 1e-12 {
-            return;
-        }
-        let corr = d * ((dist - l) / (dist * wsum));
-        let nx0 = x0 + corr * w0;
-        let nx1 = x1 - corr * w1;
-        self.state[i0].pos[0] = nx0.x;
-        self.state[i0].pos[1] = nx0.y;
-        self.state[i0].pos[2] = nx0.z;
-        self.state[i1].pos[0] = nx1.x;
-        self.state[i1].pos[1] = nx1.y;
-        self.state[i1].pos[2] = nx1.z;
-    }
-
     /// One-shot heavily-damped quasi-static equilibrium settle with convergence detection.
+    /// Uncoupled grooms run in parallel across CPU cores with per-strand early exit once
+    /// each strand is quiet for 3 consecutive steps (matching `settle_wg` on GPU).
     pub fn settle(
         &mut self,
         input: &StepInput<'_>,
         params: SettleParams,
     ) -> Result<SettleReport, Error> {
         params.validate()?;
+        input.colliders.validate()?;
+        for f in input.force_fields {
+            f.validate()?;
+        }
+        if let Some(skin) = input.skin {
+            skin.validate()?;
+        }
         let t_start = Instant::now();
         let saved = self.settings;
         let mut settle_cfg = saved;
@@ -1536,44 +2023,316 @@ impl CpuGroomSolver {
         settle_cfg.angular_damping = params.damping.max(200.0);
         settle_cfg.wind_turbulence = 0.0;
         let eff_wind = input.wind.unwrap_or(saved.wind);
+        if eff_wind.iter().any(|v| !v.is_finite()) {
+            return Err(Error::Invalid("non-finite wind"));
+        }
         if eff_wind == [0.0; 3] {
             settle_cfg.air_density = 0.0;
         }
         self.set_settings(settle_cfg)?;
 
-        let mut energy_history = Vec::with_capacity(params.max_steps as usize + 1);
+        let mut energy_history = Vec::with_capacity((params.max_steps as usize).min(1024) + 1);
         energy_history.push(self.potential_energy());
         let mut steps = 0u32;
-        let mut quiet = 0u32;
         let mut converged = false;
         let mut last_disp = 0.0f32;
         let mut last_strain = 0.0f32;
         let mut last_pen = 0.0f32;
 
         let res = (|| -> Result<(), Error> {
-            for _ in 0..params.max_steps {
-                let before: Vec<[f32; 3]> = self.points();
-                let d = self.step_internal(input, params.velocity_reset)?;
-                steps += 1;
-                let mut step_disp = 0.0f32;
-                for (a, p) in before.iter().zip(&self.state) {
-                    let b = Vec3::new(p.pos[0], p.pos[1], p.pos[2]);
-                    step_disp = step_disp.max(Vec3::from(*a).distance(b));
-                }
-                last_disp = step_disp;
-                last_strain = d.peak_strain;
-                last_pen = d.max_penetration;
-                energy_history.push(self.potential_energy());
-                let speed_ok =
-                    params.velocity_reset || d.max_speed * params.dt < params.tolerance * 6.0;
-                if step_disp < params.tolerance && speed_ok {
-                    quiet += 1;
-                    if steps >= 8 && quiet >= 3 {
+            if !settle_cfg.interaction.is_active() {
+                let (roots_first, next_roots) = eval_roots(
+                    &self.bindings,
+                    input.rigid,
+                    input.skin,
+                    input.root_frames,
+                    &self.prev_roots,
+                )?;
+                let roots_static: Vec<GpuRoot> = next_roots
+                    .iter()
+                    .map(|&(p, q)| GpuRoot {
+                        prev_pos: [p.x, p.y, p.z, 0.0],
+                        curr_pos: [p.x, p.y, p.z, 0.0],
+                        prev_q: q.to_array(),
+                        curr_q: q.to_array(),
+                    })
+                    .collect();
+
+                let ns = self.strands.len();
+                let h = params.dt / params.substeps as f32;
+                let inv_frame_dt = settle_cfg.fps;
+                let mesh_max_depth = input
+                    .colliders
+                    .mesh
+                    .as_ref()
+                    .map_or(0.025, |m| m.max_penetration_depth);
+                let has_colliders = !input.colliders.is_empty();
+                let ctx = SubstepCtx {
+                    settings: settle_cfg,
+                    colliders: input.colliders,
+                    fields: input.force_fields,
+                    grid: &self.grid,
+                    wind: Vec3::from(eff_wind),
+                    center: self.center,
+                    h,
+                    inv_frame_dt,
+                    grid_buckets: self.grid_buckets,
+                    clump_count: self.clump_count,
+                    clump_off: self.grid_buckets as usize * 8,
+                    mesh_max_depth,
+                    has_colliders,
+                };
+                let g = settle_cfg.gravity;
+                let (gx, gy, gz) = (f64::from(g[0]), f64::from(g[1]), f64::from(g[2]));
+                let strands = &self.strands;
+                let rest = &self.rest;
+                let masses = &self.point_masses;
+                let max_len = self.max_strand_len;
+                let tol = params.tolerance;
+                let dt = params.dt;
+                let substeps = params.substeps;
+                let vel_reset = params.velocity_reset;
+
+                let mut quiet = vec![0u32; ns];
+                let mut done = vec![false; ns];
+                let mut strand_pe: Vec<f64> = strands
+                    .iter()
+                    .map(|st| {
+                        let s0 = st.offset as usize;
+                        let s1 = s0 + st.len as usize;
+                        let mut e = 0.0f64;
+                        for (p, &m) in self.state[s0..s1].iter().zip(&masses[s0..s1]) {
+                            e -= m
+                                * (gx * f64::from(p.pos[0])
+                                    + gy * f64::from(p.pos[1])
+                                    + gz * f64::from(p.pos[2]));
+                        }
+                        e
+                    })
+                    .collect();
+
+                let mut slices = split_strand_slices(&mut self.state, strands);
+                let run_one = |sid: usize,
+                               step_idx: u32,
+                               sim_t0: f32,
+                               rt: &GpuRoot,
+                               st_state: &mut [GpuParticle],
+                               sc: &mut StrandScratch,
+                               q_cnt: &mut u32,
+                               is_done: &mut bool,
+                               pe: &mut f64|
+                 -> (f32, f32, bool) {
+                    if *is_done {
+                        return (0.0, 0.0, true);
+                    }
+                    let st = strands[sid];
+                    let s0 = st.offset as usize;
+                    let len = st.len as usize;
+                    for (dst, p) in sc.before[..len].iter_mut().zip(st_state.iter()) {
+                        *dst = Vec3::new(p.pos[0], p.pos[1], p.pos[2]);
+                    }
+                    let mut step_strain = 0.0f32;
+                    let mut step_speed = 0.0f32;
+                    for k in 0..substeps {
+                        let t0 = k as f32 / substeps as f32;
+                        let t1 = (k + 1) as f32 / substeps as f32;
+                        let d = solve_one_strand_substep(
+                            st,
+                            rt,
+                            &rest[s0..s0 + len],
+                            st_state,
+                            &ctx,
+                            sc,
+                            sim_t0 + k as f32 * h,
+                            t0,
+                            t1,
+                            vel_reset && k == 0,
+                            false,
+                        );
+                        step_strain = step_strain.max(d.peak_strain);
+                        step_speed = step_speed.max(d.max_speed);
+                    }
+                    let mut disp = 0.0f32;
+                    let mut e = 0.0f64;
+                    for ((&b, p), &m) in sc.before[..len]
+                        .iter()
+                        .zip(st_state.iter())
+                        .zip(&masses[s0..s0 + len])
+                    {
+                        let cur = Vec3::new(p.pos[0], p.pos[1], p.pos[2]);
+                        disp = disp.max(b.distance(cur));
+                        e -= m
+                            * (gx * f64::from(cur.x)
+                                + gy * f64::from(cur.y)
+                                + gz * f64::from(cur.z));
+                    }
+                    *pe = e;
+                    let speed_ok = vel_reset || step_speed * dt < tol * 6.0;
+                    if disp < tol && speed_ok {
+                        *q_cnt += 1;
+                        if step_idx + 1 >= 8 && *q_cnt >= 3 {
+                            *is_done = true;
+                        }
+                    } else {
+                        *q_cnt = 0;
+                    }
+                    (disp, step_strain, *is_done)
+                };
+
+                let mut sim_t = self.time;
+                for step_idx in 0..params.max_steps {
+                    let rts = if step_idx == 0 {
+                        &roots_first
+                    } else {
+                        &roots_static
+                    };
+                    let (step_disp, step_strain, all_done) = if ns >= PAR_STRAND_THRESHOLD {
+                        slices
+                            .par_iter_mut()
+                            .zip(quiet.par_iter_mut())
+                            .zip(done.par_iter_mut())
+                            .zip(strand_pe.par_iter_mut())
+                            .enumerate()
+                            .fold_with(
+                                (StrandScratch::new(max_len), 0.0f32, 0.0f32, true),
+                                |(mut sc, md, ms, ad), (sid, (((st_state, q), dn), pe))| {
+                                    let (d, sr, ok) = run_one(
+                                        sid, step_idx, sim_t, &rts[sid], st_state, &mut sc, q, dn,
+                                        pe,
+                                    );
+                                    (sc, md.max(d), ms.max(sr), ad && ok)
+                                },
+                            )
+                            .map(|(_, md, ms, ad)| (md, ms, ad))
+                            .reduce(
+                                || (0.0f32, 0.0f32, true),
+                                |(d0, s0, a0), (d1, s1, a1)| (d0.max(d1), s0.max(s1), a0 && a1),
+                            )
+                    } else {
+                        let mut md = 0.0f32;
+                        let mut ms = 0.0f32;
+                        let mut ad = true;
+                        for sid in 0..ns {
+                            let (d, sr, ok) = run_one(
+                                sid,
+                                step_idx,
+                                sim_t,
+                                &rts[sid],
+                                slices[sid],
+                                &mut self.scratch,
+                                &mut quiet[sid],
+                                &mut done[sid],
+                                &mut strand_pe[sid],
+                            );
+                            md = md.max(d);
+                            ms = ms.max(sr);
+                            ad &= ok;
+                        }
+                        (md, ms, ad)
+                    };
+                    steps = step_idx + 1;
+                    sim_t += dt;
+                    last_disp = step_disp;
+                    last_strain = step_strain;
+                    energy_history.push(strand_pe.iter().sum());
+                    if all_done {
                         converged = true;
                         break;
                     }
+                }
+
+                // Final honest vertex + segment penetration and strain measurement (once).
+                let measure_strand = |sid: usize, st_state: &[GpuParticle]| -> (f32, f32) {
+                    let st = strands[sid];
+                    let s0 = st.offset as usize;
+                    let len = st.len as usize;
+                    let mut sr = 0.0f32;
+                    let mut pen = 0.0f32;
+                    for i in 1..len {
+                        let p = Vec3::from_slice(&st_state[i].pos[..3]);
+                        let parent = Vec3::from_slice(&st_state[i - 1].pos[..3]);
+                        let l = rest[s0 + i].rest_len;
+                        sr = sr.max((p.distance(parent) / l - 1.0).abs());
+                        if has_colliders {
+                            let ca = rest[s0 + i - 1].radius + settle_cfg.margin;
+                            let cb = rest[s0 + i].radius + settle_cfg.margin;
+                            let hit = query_contact(
+                                input.colliders,
+                                p,
+                                p,
+                                cb,
+                                1.0,
+                                1.0,
+                                inv_frame_dt,
+                            );
+                            if hit.gap < 0.0 {
+                                pen = pen.max(-hit.gap);
+                            }
+                            let sh = query_segment_contact(
+                                input.colliders,
+                                parent,
+                                p,
+                                parent,
+                                p,
+                                ca,
+                                cb,
+                                1.0,
+                                1.0,
+                                inv_frame_dt,
+                            );
+                            if sh.gap < 0.0 {
+                                pen = pen.max(-sh.gap);
+                            }
+                        }
+                    }
+                    (sr, pen)
+                };
+                let (final_sr, final_pen) = if ns >= PAR_STRAND_THRESHOLD {
+                    slices
+                        .par_iter()
+                        .enumerate()
+                        .map(|(sid, st_state)| measure_strand(sid, st_state))
+                        .reduce(|| (0.0, 0.0), |(a0, b0), (a1, b1)| (a0.max(a1), b0.max(b1)))
                 } else {
-                    quiet = 0;
+                    slices
+                        .iter()
+                        .enumerate()
+                        .map(|(sid, st_state)| measure_strand(sid, st_state))
+                        .fold((0.0f32, 0.0f32), |(a0, b0), (a1, b1)| (a0.max(a1), b0.max(b1)))
+                };
+                last_strain = last_strain.max(final_sr);
+                last_pen = final_pen;
+                self.time = sim_t;
+                self.prev_roots = next_roots;
+            } else {
+                let mut quiet = 0u32;
+                let mut before = vec![Vec3::ZERO; self.state.len()];
+                for _ in 0..params.max_steps {
+                    for (dst, p) in before.iter_mut().zip(&self.state) {
+                        *dst = Vec3::new(p.pos[0], p.pos[1], p.pos[2]);
+                    }
+                    let d = self.step_internal(input, params.velocity_reset)?;
+                    steps += 1;
+                    let mut step_disp = 0.0f32;
+                    for (&a, p) in before.iter().zip(&self.state) {
+                        let b = Vec3::new(p.pos[0], p.pos[1], p.pos[2]);
+                        step_disp = step_disp.max(a.distance(b));
+                    }
+                    last_disp = step_disp;
+                    last_strain = d.peak_strain;
+                    last_pen = d.max_penetration;
+                    energy_history.push(self.potential_energy());
+                    let speed_ok =
+                        params.velocity_reset || d.max_speed * params.dt < params.tolerance * 6.0;
+                    if step_disp < params.tolerance && speed_ok {
+                        quiet += 1;
+                        if steps >= 8 && quiet >= 3 {
+                            converged = true;
+                            break;
+                        }
+                    } else {
+                        quiet = 0;
+                    }
                 }
             }
             Ok(())

@@ -28,7 +28,7 @@ const GROUPS_APART: f32 = 100.;
 const GROUP_ATTRIBUTE: &str = "sim_group";
 const GRAVITY: Vec3 = Vec3::new(0., 0., -9.81);
 /// Changes whenever equal inputs would give a different bake.
-const SOLVER_VERSION: u32 = 4;
+const SOLVER_VERSION: u32 = 5;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Bake {
@@ -369,11 +369,22 @@ struct StrandPart {
     guides: Vec<u32>,
     keys: usize,
     offsets: Vec<u32>,
-    /// Last-frame parallel-transported root orientation per guide strand.
+    /// Per-guide-key pin weight in `[0, 1]` (length `guides.len() * keys`).
+    /// `>= 0.999` hard-pins the key to the evaluated pose (buns, hair ties, ponytails);
+    /// `(0, 0.999)` applies a smooth exponential hold toward the evaluated pose.
+    pin_weights: Vec<f32>,
+    has_pins: bool,
+    /// Rest edge lengths per guide (length `guides.len() * (keys - 1)`).
+    rest_lens: Vec<f32>,
+    /// Optional per-guide scalp/body triangle binding so root roll turns with the skin.
+    root_skin: Vec<Option<ba_hair_gpu::SurfaceBinding>>,
+    skin_mesh: Option<ba_hair_gpu::SkinMesh>,
+    /// Last-frame root orientation per guide strand.
     root_quats: Vec<Quat>,
     prev_centres: Vec<Vec3>,
     last_points: Vec<[f32; 3]>,
     last_vels: Vec<[f32; 3]>,
+    last_quats: Vec<[f32; 4]>,
     fps: f32,
     launch: bool,
     colliders: ba_hair_gpu::Colliders,
@@ -431,13 +442,25 @@ impl StrandPart {
         let mut g_offsets = Vec::with_capacity(guides.len() + 1);
         let mut g_points = Vec::with_capacity(centres.len());
         let mut g_radii = Vec::with_capacity(centres.len());
+        let mut pin_weights = Vec::with_capacity(centres.len());
+        let mut rest_lens = Vec::with_capacity(guides.len() * (keys - 1));
+        let mut last_quats = Vec::with_capacity(guides.len() * (keys - 1));
         let mut root_quats = Vec::with_capacity(guides.len());
         let mut root_pin_sum = 0.0f32;
+        let mut has_pins = false;
         g_offsets.push(0);
         for (&g, line) in guides.iter().zip(centres.chunks_exact(keys)) {
             let own = offsets[g as usize] as usize..offsets[g as usize + 1] as usize;
             let t0 = (line[1] - line[0]).normalize_or(Vec3::NEG_Z);
-            root_quats.push(ba_hair_gpu::transport(Quat::IDENTITY, t0));
+            let q0 = ba_hair_gpu::transport(Quat::IDENTITY, t0);
+            root_quats.push(q0);
+            let mut pq = q0;
+            for k in 0..keys - 1 {
+                rest_lens.push(line[k].distance(line[k + 1]).max(1e-7));
+                let tk = (line[k + 1] - line[k]).normalize_or(pq * Vec3::Z);
+                pq = ba_hair_gpu::transport(pq, tk);
+                last_quats.push(pq.to_array());
+            }
             if let Some(vals) = held {
                 let s = &vals[own.clone()];
                 root_pin_sum += s.get(1).copied().unwrap_or(s[0]);
@@ -446,10 +469,28 @@ impl StrandPart {
             }
             for (k, &p) in line.iter().enumerate() {
                 g_points.push(p.to_array());
+                let u = k as f32 / (keys - 1) as f32;
+                let pin = match held {
+                    Some(vals) => {
+                        let s = &vals[own.clone()];
+                        let x = u * (s.len() - 1) as f32;
+                        let i = (x as usize).min(s.len().saturating_sub(2));
+                        let v = if s.len() >= 2 {
+                            s[i] + (s[i + 1] - s[i]) * (x - i as f32)
+                        } else {
+                            s[0]
+                        };
+                        if k == 0 { 1.0 } else { v.clamp(0.0, 1.0) }
+                    }
+                    None => f32::from(k == 0),
+                };
+                if k > 0 && pin > 0.0 {
+                    has_pins = true;
+                }
+                pin_weights.push(pin);
                 let r = match &curves.radii {
                     Some(rs) if rs.len() == curves.positions.len() => {
                         let s = &rs[own.clone()];
-                        let u = k as f32 / (keys - 1) as f32;
                         let x = u * (s.len() - 1) as f32;
                         let i = (x as usize).min(s.len().saturating_sub(2));
                         let v = if s.len() >= 2 {
@@ -466,7 +507,7 @@ impl StrandPart {
             g_offsets.push(g_points.len() as u32);
         }
 
-        let groom = ba_hair_gpu::Groom::new(g_offsets, g_points, g_radii)
+        let mut groom = ba_hair_gpu::Groom::new(g_offsets, g_points, g_radii)
             .map_err(|e| named(e.to_string()))?;
         let thickness = if sim.thickness > 0. {
             sim.thickness
@@ -520,6 +561,50 @@ impl StrandPart {
             mesh,
             ..Default::default()
         };
+        // Bind each guide root to its closest obstacle/scalp triangle so root roll
+        // rotates with the head even when turning about the strand's own tangent axis.
+        let (skin_mesh, root_skin) = if !obstacles.faces.is_empty()
+            && let Ok(sm) =
+                ba_hair_gpu::SkinMesh::new(obstacles.points.clone(), obstacles.faces.clone())
+        {
+            let mut probe = groom.clone();
+            if probe.bind_to_mesh(&sm).is_ok() {
+                let mut binds = Vec::with_capacity(guides.len());
+                for (gi, b) in probe.bindings.into_iter().enumerate() {
+                    if let ba_hair_gpu::RootBinding::Surface(sb) = b {
+                        let (_, q_skin_root) = sb.eval_in(&sm, &sm.positions);
+                        // Align initial root_quat & groom binding with the skin-derived frame.
+                        root_quats[gi] = q_skin_root;
+                        if let ba_hair_gpu::RootBinding::Rigid { local_pos, .. } =
+                            groom.bindings[gi]
+                        {
+                            groom.bindings[gi] = ba_hair_gpu::RootBinding::Rigid {
+                                local_pos,
+                                rest_frame: q_skin_root.to_array(),
+                            };
+                        }
+                        binds.push(Some(sb));
+                    } else {
+                        binds.push(None);
+                    }
+                }
+                (Some(sm), binds)
+            } else {
+                (None, vec![None; guides.len()])
+            }
+        } else {
+            (None, vec![None; guides.len()])
+        };
+        if settings.gravity_compensation && !colliders.is_empty() {
+            groom
+                .rest_shape_from_styled_supported(
+                    &settings,
+                    ba_hair_gpu::RigidFrame::default(),
+                    None,
+                    &colliders,
+                )
+                .map_err(|e| named(e.to_string()))?;
+        }
         let solver = crate::dynamics::AnyGroomSolver::new(
             &groom,
             settings,
@@ -539,9 +624,15 @@ impl StrandPart {
             guides,
             keys,
             offsets: offsets.clone(),
+            pin_weights,
+            has_pins,
+            rest_lens,
+            root_skin,
+            skin_mesh,
             root_quats,
             last_points: arrays(&centres),
             last_vels: vec![[0.0; 3]; centres.len()],
+            last_quats,
             prev_centres: centres,
             fps: clock.fps,
             launch: false,
@@ -568,13 +659,29 @@ impl StrandPart {
                 .map(|(&v, (&c, &pc))| (Vec3::from(v) + (c - pc) * self.fps).to_array())
                 .collect();
             self.solver
-                .set_state(&self.last_points, Some(&vels))
+                .set_state_with_orientations(
+                    &self.last_points,
+                    Some(&vels),
+                    Some(&self.last_quats),
+                )
                 .map_err(|e| named(format!("{e:?}")))?;
         }
+        let skin_ok = self
+            .skin_mesh
+            .as_ref()
+            .filter(|sm| sm.positions.len() == obstacles.points.len());
         let mut root_frames = Vec::with_capacity(self.guides.len());
-        for (line, prev_q) in centres.chunks_exact(self.keys).zip(&mut self.root_quats) {
+        for ((line, prev_q), bind) in centres
+            .chunks_exact(self.keys)
+            .zip(&mut self.root_quats)
+            .zip(&self.root_skin)
+        {
             let t0 = (line[1] - line[0]).normalize_or(*prev_q * Vec3::Z);
-            let q = ba_hair_gpu::transport(*prev_q, t0);
+            let ref_q = match (skin_ok, bind) {
+                (Some(sm), Some(sb)) => sb.eval_in(sm, &obstacles.points).1,
+                _ => *prev_q,
+            };
+            let q = ba_hair_gpu::transport(ref_q, t0);
             *prev_q = q;
             root_frames.push(ba_hair_gpu::RigidFrame {
                 origin: line[0].to_array(),
@@ -592,14 +699,97 @@ impl StrandPart {
             ..ba_hair_gpu::StepInput::new(&self.colliders)
         };
         let frame = self.solver.step(&input).map_err(|e| named(format!("{e:?}")))?;
-        let disp = frame
-            .points
+        let mut pts = frame.points;
+        let mut vels = frame.velocities;
+        let mut quats = frame.orientations;
+        if self.has_pins {
+            let dt = 1.0 / self.fps.max(1e-3);
+            let keys = self.keys;
+            let n_edges = keys - 1;
+            for gi in 0..self.guides.len() {
+                let p0 = gi * keys;
+                let e0 = gi * n_edges;
+                let pins = &self.pin_weights[p0..p0 + keys];
+                let targets = &centres[p0..p0 + keys];
+                let lens = &self.rest_lens[e0..e0 + n_edges];
+                let mut last_hard = 0usize;
+                let mut touched = false;
+                for k in 0..keys {
+                    let w = pins[k];
+                    if w >= 0.999 {
+                        pts[p0 + k] = targets[k].to_array();
+                        last_hard = k;
+                        if k > 0 {
+                            touched = true;
+                        }
+                    } else if w > 0.0 {
+                        let alpha = 1.0 - (-TAU * 10.0 * w * dt).exp();
+                        let cur = Vec3::from(pts[p0 + k]);
+                        pts[p0 + k] = cur.lerp(targets[k], alpha).to_array();
+                        touched = true;
+                    }
+                }
+                if !touched {
+                    continue;
+                }
+                // Keep spans between pinned anchors (e.g. root to hair tie / bun) inextensible.
+                for _ in 0..4 {
+                    for e in 0..last_hard {
+                        let wa = if pins[e] >= 0.999 { 0.0 } else { 1.0 - pins[e] };
+                        let wb = if pins[e + 1] >= 0.999 {
+                            0.0
+                        } else {
+                            1.0 - pins[e + 1]
+                        };
+                        let ws = wa + wb;
+                        if ws <= 0.0 {
+                            continue;
+                        }
+                        let a = Vec3::from(pts[p0 + e]);
+                        let b = Vec3::from(pts[p0 + e + 1]);
+                        let d = b - a;
+                        let dist = d.length();
+                        if dist > 1e-9 {
+                            let corr = d * ((dist - lens[e]) / (dist * ws));
+                            pts[p0 + e] = (a + corr * wa).to_array();
+                            pts[p0 + e + 1] = (b - corr * wb).to_array();
+                        }
+                    }
+                }
+                // Forward FTL from the last hard-pinned key so free ponytail/braid tails stay inextensible.
+                for e in last_hard..n_edges {
+                    let a = Vec3::from(pts[p0 + e]);
+                    let b = Vec3::from(pts[p0 + e + 1]);
+                    let fb = Quat::from_array(quats[e0 + e]) * Vec3::Z;
+                    let dir = (b - a).try_normalize().unwrap_or(fb);
+                    pts[p0 + e + 1] = (a + dir * lens[e]).to_array();
+                }
+                // Preserve axial twist while aligning edge frames to the pinned geometry.
+                for e in 0..n_edges {
+                    let a = Vec3::from(pts[p0 + e]);
+                    let b = Vec3::from(pts[p0 + e + 1]);
+                    let q = Quat::from_array(quats[e0 + e]);
+                    let dir = (b - a).try_normalize().unwrap_or(q * Vec3::Z);
+                    quats[e0 + e] = ba_hair_gpu::transport(q, dir).to_array();
+                }
+                for k in 0..keys {
+                    let prev = Vec3::from(self.last_points[p0 + k]);
+                    let cur = Vec3::from(pts[p0 + k]);
+                    vels[p0 + k] = ((cur - prev) * self.fps).to_array();
+                }
+            }
+            self.solver
+                .set_state_with_orientations(&pts, Some(&vels), Some(&quats))
+                .map_err(|e| named(format!("{e:?}")))?;
+        }
+        let disp = pts
             .iter()
             .zip(&centres)
             .map(|(&p, &b)| Vec3::from(p) - b)
             .collect();
-        self.last_points = frame.points;
-        self.last_vels = frame.velocities;
+        self.last_points = pts;
+        self.last_vels = vels;
+        self.last_quats = quats;
         self.prev_centres = centres;
         Ok(disp)
     }

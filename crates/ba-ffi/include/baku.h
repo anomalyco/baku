@@ -1744,9 +1744,12 @@ typedef struct BaHairGroom {
   uint32_t gravity_compensation; /* 1 = exact inverse-gravity rest shape from styled pose */
   uint32_t self_contact;         /* 1 = solid segment-segment capsule-capsule contact */
   float contact_radius;          /* m; 0 = strand radius, >0 = max(radius, contact_radius) */
+  /* Appended in v3 (v1 and v2 struct_size prefixes stay accepted). */
+  float styled_gravity[3];       /* m/s^2 in rest-pose styling frame; [0,0,0] = -Z with |gravity| (or 9.80665) */
 } BaHairGroom;
 
 #define BA_HAIR_RAW_FORCE_CPU (1u << 0)
+#define BA_HAIR_RAW_REST_ONLY (1u << 1) /* ba_hair_settle_raw: only compute out_rest_darboux */
 
 /* Scene-free raw buffer input for ba_hair_settle_raw / ba_hair_step_raw /
  * ba_fur_children_raw. Callable from native v2 extensions inside eval()
@@ -1781,6 +1784,12 @@ typedef struct BaHairRawInput {
   const uint32_t *collider_tris;      /* optional; 3 * collider_tri_count */
   size_t collider_tri_count;
   const uint32_t *collider_tri_flags; /* optional; collider_tri_count (bit 0 = double-sided) */
+  /* Appended in v2 (v1 struct_size = offsetof(BaHairRawInput, rest_darboux) stays accepted).
+   * edge_count = point_count - strand_count. */
+  const float *rest_darboux;          /* optional; 3 * edge_count precomputed zero-gravity Darboux vectors */
+  const float *initial_orientations;  /* optional; 4 * edge_count [qx,qy,qz,qw] edge material frames (twist) */
+  float *out_orientations;            /* optional; 4 * edge_count [qx,qy,qz,qw] written on settle/step */
+  float *out_rest_darboux;            /* optional; 3 * edge_count written with (contact-aware) rest_darboux */
 } BaHairRawInput;
 
 /* Host-allocated output of ba_fur_children_raw; release with ba_fur_children_raw_free. */
