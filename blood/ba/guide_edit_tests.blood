@@ -103,7 +103,7 @@ test "guide embedded text parity invariants" {
     assert farm_doc.contains("2-MACHINE LAN SETUP")
     assert farm_doc.contains("ba worker join -")
     assert farm_doc.contains("ba farm ext add")
-    assert farm_doc.contains("LOCAL ONLY")
+    assert farm_doc.contains("render.frame --frame N --worker")
     assert GUIDE_MANIFEST.contains("farm       ")
 
     let all_doc = guide_section_text(GuideSection.All)

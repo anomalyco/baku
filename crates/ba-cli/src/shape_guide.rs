@@ -739,9 +739,10 @@ Always use Baku's farm to render on another machine. Never copy scenes over SSH 
   3. Verify pairing and lanes (idle = ready) on home:
        ba status                   # or: ba --session NAME status (inspects farm.workers and farm.jobs)
   Roles & grants:
-  - One config directory is EITHER home OR worker, never both. To run a worker on a machine that is
-    already a home (or isolate both on one host), give the worker its own BAKU_RUNTIME_DIR,
-    BAKU_STATE_DIR, and XDG_CONFIG_HOME (share BAKU_GPU_SLOT_PREFIX if both use the same GPU).
+  - One installation can be BOTH home AND worker simultaneously (the second role lives in
+    <config>/<role> with its own identity, lock, and admin socket, sharing GPU-slot admission).
+    To isolate separate test installs on one host, set BAKU_RUNTIME_DIR, BAKU_STATE_DIR, and
+    XDG_CONFIG_HOME (share BAKU_GPU_SLOT_PREFIX if both use the same GPU).
   - Grants are per session and survive session shutdown: run `ba --session NAME worker host <worker-id>`
     for each session name.
   - Remove access (revoking the last grant stops the broker; on a worker, revoke the 64-hex home ID):
@@ -752,8 +753,9 @@ WHICH RENDER COMMANDS USE THE FARM
   - `ba render.sequence`      Dispatches Cycles frames across LAN, Cloud, or Mixed automatically
                               (paired LAN workers need no extra flags).
   - `ba render.contact_sheet` Dispatches missing tiles across paired LAN workers.
-  - `ba render.frame`         LOCAL ONLY — never dispatches to the farm.
+  - `ba render.frame`         Local by default; pass --worker <NAME|ID> or --farm for a remote Cycles PNG/OPEN_EXR still.
   Single frame on a remote LAN worker:
+    ba --session NAME render.frame --frame N --worker <NAME|ID> --path out.png --engine CYCLES --device GPU
     ba --session NAME render.sequence --frames N --worker <NAME|ID> --out_dir DIR --engine CYCLES --device GPU
   Distributed LAN sequence (pass --device GPU; scenes default to CPU when scene.cycles.device is CPU):
     ba --session NAME render.sequence --frame_start 1 --frame_end 48 --chunk_size 2 --out_dir frames --engine CYCLES --device GPU
@@ -948,7 +950,7 @@ mod tests {
             "--cloud-only",
             "--keep-warm",
             "render.frame",
-            "LOCAL ONLY",
+            "render.frame --frame N --worker",
             "--frames N --worker",
             "BA_EXTENSIONS_DIR",
             "BAKU_STATE_DIR",

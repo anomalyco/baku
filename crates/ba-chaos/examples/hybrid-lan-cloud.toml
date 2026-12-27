@@ -7,6 +7,7 @@
 #   H1      (warm_exr_chaos: pure-Blood ba run + warm s.render_exr + image stats/diff + edit conform)
 #   H2      (preview_bku1_chaos: BKU1 engine 0/2/3 PNG+EXR + --preset + Film.engine under chaos)
 #   H3      (physics_farm_chaos: ba-links + SoftSolver + ba-cloth-gpu across LAN + cloud with SIGKILL)
+#   H4      (dual_role_frame_chaos: dual-role Home+Worker peers + render.frame --worker/--farm + SIGKILL/resume)
 [run]
 profile = "nightmare"
 output_dir = "ba-chaos-out"

@@ -787,6 +787,10 @@ fn suite(h: &mut Harness, r: &mut Report) -> Result<()> {
             scenarios::physics::run(h, w, "local", &[]),
         );
     }
+    if selected("H4") {
+        h.check()?;
+        r.record("H4-dual_role_frame_chaos", scenarios::dual_role::run(h));
+    }
     if !selected("F8") {
         return Ok(());
     }

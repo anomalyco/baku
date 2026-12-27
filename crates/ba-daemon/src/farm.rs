@@ -25,6 +25,44 @@ mod windows_gpu;
 #[doc(hidden)]
 pub use watch::Service as WatchService;
 
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub struct ResolvedRoleEndpoints {
+    pub trust: PathBuf,
+    pub admin: PathBuf,
+    pub lock: PathBuf,
+    pub primary: bool,
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn resolve_role_endpoints(
+    root: &Path,
+    private: &Path,
+    base: &Path,
+    role: Role,
+) -> Result<ResolvedRoleEndpoints> {
+    let ep = RoleEndpoints::resolve(root, private, base, role)?;
+    Ok(ResolvedRoleEndpoints {
+        trust: ep.trust,
+        admin: ep.admin,
+        lock: ep.lock,
+        primary: ep.primary,
+    })
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn is_other_role_active(root: &Path, base: &Path, self_role: Role) -> bool {
+    other_role_active(root, base, self_role)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn redact_ticket_error(error: &anyhow::Error, ticket: &str) -> String {
+    sanitize_ticket_error(error, ticket)
+}
+
 use admin::{Admin, Reply};
 use anyhow::{Context, Result, bail, ensure};
 use ba_farm::{

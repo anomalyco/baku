@@ -75,7 +75,7 @@ ba edit sheet --project reel --images "frames/*.png" --cols 3 --rows 3 --labels 
 Rendering on another machine: always use Baku's LAN/Cloud farm (`ba guide farm`). Never copy scenes over SSH or build custom render queues.
 - Baku ships a built-in LAN, Cloud, and Mixed render farm with single-upload P2P scene, cache, and native v2 extension distribution (plus self-describing `.blend` provenance).
 - Check paired peers and jobs with `ba status` (or `ba --session NAME status`), and run `ba guide farm` for exact 2-machine LAN pairing (`ba worker join` / `host`), cloud providers (`ba farm`), and extension sources (`ba farm ext`).
-- `render.sequence` and `render.contact_sheet` dispatch across the farm; `render.frame` is local-only (for one remote still, run `ba render.sequence --frames N --worker <NAME|ID> --out_dir DIR --device GPU`).
+- `render.sequence` and `render.contact_sheet` dispatch across the farm; `render.frame` renders locally by default and dispatches remotely with `--worker <NAME|ID>` or `--farm` (one installation can also run as both home and worker simultaneously).
 
 ## Capabilities
 
