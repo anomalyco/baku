@@ -7,7 +7,7 @@ use glam::Vec3;
 use crate::{
     SnowConfig, SnowError, SnowFrame, SnowParticle, SnowResult, SnowSolver, SnowStats,
     air::{AirField, PowderConfig, SnowfallConfig, WindConfig},
-    cover::{CoverConfig, Receiver, sample_cover},
+    cover::{CoverConfig, CoverSkirt, Receiver, sample_cover_with_skirt},
 };
 use ba_fluid_gpu::gpu_context::GpuContext;
 
@@ -127,6 +127,7 @@ pub struct SnowSession {
     config: SnowSceneConfig,
     solver: SnowSolver,
     air: Option<AirField>,
+    skirts: Vec<CoverSkirt>,
 }
 
 impl SnowSession {
@@ -137,6 +138,7 @@ impl SnowSession {
     pub fn with_context(ctx: Arc<GpuContext>, config: SnowSceneConfig) -> SnowResult<Self> {
         let mut solver = SnowSolver::with_context(ctx, config.solver.clone())?;
         let spacing = config.solver.spacing();
+        let mut skirts = Vec::new();
         for cover in &config.covers {
             let receivers: Vec<_> = cover
                 .surfaces
@@ -147,7 +149,11 @@ impl SnowSession {
                     holds_snow: s.holds_snow,
                 })
                 .collect();
-            solver.add(&sample_cover(&receivers, &cover.config, spacing)?, true)?;
+            let (particles, skirt) = sample_cover_with_skirt(&receivers, &cover.config, spacing)?;
+            solver.add(&particles, true)?;
+            if let Some(skirt) = skirt {
+                skirts.push(skirt);
+            }
         }
         for volume in &config.volumes {
             solver.add(&volume.sample(spacing)?, volume.at_rest)?;
@@ -157,6 +163,7 @@ impl SnowSession {
             config,
             solver,
             air,
+            skirts,
         })
     }
 
@@ -200,9 +207,13 @@ impl SnowSession {
 
     /// Everything a renderer needs for the current frame.
     pub fn frame(&mut self) -> SnowResult<SnowFrame> {
+        let mut mesh = self.solver.mesh()?;
+        for skirt in &self.skirts {
+            crate::mesher::apply_boundary_skirt(&mut mesh, skirt, self.config.solver.cell);
+        }
         Ok(SnowFrame {
             frame: self.solver.frame(),
-            mesh: self.solver.mesh()?,
+            mesh,
             air: match &self.air {
                 Some(air) => air.read(&self.solver)?,
                 None => Vec::new(),

@@ -83,6 +83,17 @@ fn unpack_rgb(ws: vec4<f32>) -> vec3<f32> {
   return vec3(rg.x, rg.y, bm.x);
 }
 
+// Isotropic C2 cubic B-spline kernel with compact support q = r * inv_h in [0, 2).
+fn cubic_bspline(r: f32, inv_h: f32) -> f32 {
+  let q = r * inv_h;
+  if (q >= 2.0) { return 0.0; }
+  if (q < 1.0) {
+    return (2.0 / 3.0) - q * q + 0.5 * q * q * q;
+  }
+  let t = 2.0 - q;
+  return (t * t * t) / 6.0;
+}
+
 @compute @workgroup_size(128)
 fn emit_vertices_coupled(
   @builtin(workgroup_id) wg: vec3<u32>,
@@ -125,40 +136,70 @@ fn emit_vertices_coupled(
     let normal = select(vec3(0.0, 0.0, 1.0), g / max(l, 1e-12), l > 1e-9);
     let local = (vec3<f32>(c) + f) * 0.5 + 0.5;
 
-    let home = vec3<i32>(floor(local - 0.5));
-    var state = vec3(0.0);
+    // Unclipped C2 cubic B-spline particle-to-vertex transfer weighted by fill.
+    // Stain, wetness, and glaze use a wider tangent-aligned kernel (1.9 cells
+    // tangentially, compressed along the surface normal) so thin surface pools
+    // reconstruct smooth sub-cell perimeters without being diluted by dry snow
+    // deep underneath or clipped at cell boundaries.
+    let r_state = 1.5;
+    let inv_h_state = 2.0 / r_state;
+    let r_stain = 1.9;
+    let inv_h_stain = 2.0 / r_stain;
+    let lo = max(vec3<i32>(floor(local - 0.5 - r_stain)), vec3(-4));
+    let hi = min(vec3<i32>(floor(local - 0.5 + r_stain)), vec3(7));
+    var state_cd = vec2(0.0);
     var speed = vec3(0.0);
+    var weight = 0.0;
+    var wet_sum = 0.0;
     var stain_amt_sum = 0.0;
     var stain_rgb_sum = vec3(0.0);
     var glaze_sum = 0.0;
-    var weight = 0.0;
+    var stain_w_sum = 0.0;
     var near = 0.0;
-    for (var k = 0u; k < 27u; k++) {
-      let cell = home + vec3<i32>(vec3(k % 3u, (k / 3u) % 3u, k / 9u)) - 1;
-      if (any(cell < vec3(-4)) || any(cell > vec3(7))) { continue; }
-      let range = cell_range(b, cell);
-      for (var n = range.x; n < range.y; n++) {
-        let d = local_of(place[n].xyz, b) - local;
-        let s = 1.0 - dot(d, d) / 1.44;
-        if (s <= 0.0) { continue; }
-        let w = s * s;
-        let attr = bitcast<u32>(strain_b[n].w);
-        if (attr == DEAD) { continue; }
-        let ws = wet_stain[n];
-        let wg_u = unpack2x16unorm(bitcast<u32>(ws.x));
-        let sc_u = unpack2x16unorm(bitcast<u32>(ws.y));
-        let melt_v = unpack2x16unorm(bitcast<u32>(ws.w)).y;
-        let wet = max(materials[attr & 255u].limits.y, wg_u.x);
-        state += w * vec3(bitcast<f32>(place[n].w), max(strain_a[n].w, melt_v), wet);
-        speed += w * motion[n].xyz;
-        stain_amt_sum += w * sc_u.x;
-        stain_rgb_sum += (w * sc_u.x) * unpack_rgb(ws);
-        glaze_sum += w * wg_u.y;
-        weight += w;
-        near += 1.0;
+    for (var cz = lo.z; cz <= hi.z; cz++) {
+      for (var cy = lo.y; cy <= hi.y; cy++) {
+        for (var cx = lo.x; cx <= hi.x; cx++) {
+          let range = cell_range(b, vec3<i32>(cx, cy, cz));
+          for (var n = range.x; n < range.y; n++) {
+            let attr = bitcast<u32>(strain_b[n].w);
+            if (attr == DEAD) { continue; }
+            let d = local_of(place[n].xyz, b) - local;
+            let d2 = dot(d, d);
+            if (d2 >= r_stain * r_stain) { continue; }
+            if (d2 < 1.44) { near += 1.0; }
+            let fill = max(fill_of(attr), 0.05);
+            let ws = wet_stain[n];
+            let wg_u = unpack2x16unorm(bitcast<u32>(ws.x));
+            let sc_u = unpack2x16unorm(bitcast<u32>(ws.y));
+            let melt_v = unpack2x16unorm(bitcast<u32>(ws.w)).y;
+            if (d2 < r_state * r_state) {
+              let w = cubic_bspline(sqrt(d2), inv_h_state) * fill;
+              if (w > 0.0) {
+                state_cd += w * vec2(bitcast<f32>(place[n].w), max(strain_a[n].w, melt_v));
+                speed += w * motion[n].xyz;
+                weight += w;
+              }
+            }
+            let dn = dot(d, normal);
+            let dt2 = max(d2 - dn * dn, 0.0);
+            let rs2 = dt2 + (dn * 1.45) * (dn * 1.45);
+            if (rs2 < r_stain * r_stain) {
+              let w_s = cubic_bspline(sqrt(rs2), inv_h_stain) * fill;
+              if (w_s > 0.0) {
+                let wet = max(materials[attr & 255u].limits.y, wg_u.x);
+                wet_sum += w_s * wet;
+                stain_amt_sum += w_s * sc_u.x;
+                stain_rgb_sum += (w_s * sc_u.x) * unpack_rgb(ws);
+                glaze_sum += w_s * wg_u.y;
+                stain_w_sum += w_s;
+              }
+            }
+          }
+        }
       }
     }
     let inv = 1.0 / max(weight, 1e-6);
+    let inv_s = 1.0 / max(stain_w_sum, 1e-6);
     let at_v = vertex_of(b, vec3<i32>(c));
     if (at_v >= arrayLength(&vertices)) { atomicOr(&totals[3], 1u); continue; }
     let world = frame.origin_dx.xyz + (vec3<f32>(b) * 4.0 + local) * frame.origin_dx.w;
@@ -166,16 +207,17 @@ fn emit_vertices_coupled(
     out.position = array<f32, 3>(world.x, world.y, world.z);
     out.normal = octahedral(normal);
     out.surface = pack4x8unorm(vec4(
-      clamp(state.x * inv, 0.0, 1.0),
-      clamp(state.yz * inv, vec2(0.0), vec2(1.0)),
+      clamp(state_cd.x * inv, 0.0, 1.0),
+      clamp(state_cd.y * inv, 0.0, 1.0),
+      clamp(wet_sum * inv_s, 0.0, 1.0),
       clamp(1.0 - near / 24.0, 0.0, 1.0),
     ));
     let vel = speed * inv;
-    let glaze_v = clamp(glaze_sum * inv, 0.0, 1.0);
+    let glaze_v = clamp(glaze_sum * inv_s, 0.0, 1.0);
     // Pack refrozen ice glaze in the unused high f16 of velocity[1] (0 extra bytes).
     out.velocity = array<u32, 2>(pack2x16float(vel.xy), pack2x16float(vec2(vel.z, glaze_v)));
-    let amt = clamp(stain_amt_sum * inv, 0.0, 1.0);
-    let rgb = select(vec3(0.0), clamp(stain_rgb_sum / max(stain_amt_sum, 1e-6), vec3(0.0), vec3(1.0)), stain_amt_sum > 1e-6);
+    let amt = clamp(stain_amt_sum * inv_s, 0.0, 1.0);
+    let rgb = select(vec3(0.0), clamp(stain_rgb_sum / max(stain_amt_sum, 1e-8), vec3(0.0), vec3(1.0)), stain_amt_sum > 1e-8);
     out.spare = pack4x8unorm(vec4(rgb, amt));
     vertices[at_v] = out;
   }

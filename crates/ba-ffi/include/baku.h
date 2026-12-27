@@ -1428,6 +1428,7 @@ typedef struct {
   float undulation, undulation_scale_m, grain, clearance_m, sky_exposure;
   float wind[2];
   uint32_t material, seed, first_receiver, receiver_count;
+  float feather_m; /* outer perimeter taper width in metres; 0 disables */
   const uint32_t *holds; /* receiver_count flags; null holds on all receivers */
 } BaSnowCover;
 typedef struct {

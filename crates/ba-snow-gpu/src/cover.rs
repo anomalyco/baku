@@ -41,6 +41,10 @@ pub struct CoverConfig {
     pub wind: [f32; 2],
     pub material: u32,
     pub seed: u32,
+    /// Width in metres over which the outer `[min, max]` perimeter tapers and
+    /// conforms smoothly (height and normal) onto the underlying receiver
+    /// surface. `0.0` (default) keeps the rounded free-edge profile.
+    pub feather_m: f32,
 }
 
 impl Default for CoverConfig {
@@ -60,6 +64,7 @@ impl Default for CoverConfig {
             wind: [0.0, 0.0],
             material: 0,
             seed: 0,
+            feather_m: 0.0,
         }
     }
 }
@@ -83,6 +88,94 @@ pub struct CoverTop {
     pub heights: Vec<f32>,
 }
 
+/// Receiver ground height and upward normal field used to smoothly conform a
+/// feathered snow cover's outer perimeter onto surrounding static terrain.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CoverSkirt {
+    pub min: [f32; 2],
+    pub max: [f32; 2],
+    pub feather_m: f32,
+    pub depth_m: f32,
+    pub spacing_m: f32,
+    pub cols: usize,
+    pub rows: usize,
+    /// Lowest snow-holding receiver surface `z` per lattice column (`NEG_INFINITY` where absent).
+    pub ground_z: Vec<f32>,
+    /// Unit upward receiver normal per lattice column (`[0, 0, 1]` where absent).
+    pub ground_n: Vec<[f32; 3]>,
+}
+
+impl CoverSkirt {
+    /// Samples `(ground_z, unit_upward_normal)` at world `(x, y)` using
+    /// bilinear interpolation inside the lattice and tangent-plane linear
+    /// extrapolation outside (so the slightly inflated mesher rim matches
+    /// sloped terrain accurately).
+    pub fn sample(&self, x: f32, y: f32) -> Option<(f32, [f32; 3])> {
+        if self.cols == 0 || self.rows == 0 || self.spacing_m <= 0.0 {
+            return None;
+        }
+        let fx = (x - self.min[0]) / self.spacing_m - 0.5;
+        let fy = (y - self.min[1]) / self.spacing_m - 0.5;
+        let max_x = (self.cols - 1) as f32;
+        let max_y = (self.rows - 1) as f32;
+        let cx = fx.clamp(0.0, max_x);
+        let cy = fy.clamp(0.0, max_y);
+        let ix0 = cx.floor() as usize;
+        let iy0 = cy.floor() as usize;
+        let ix1 = (ix0 + 1).min(self.cols - 1);
+        let iy1 = (iy0 + 1).min(self.rows - 1);
+        let tx = cx - ix0 as f32;
+        let ty = cy - iy0 as f32;
+
+        let mut z_sum = 0.0f32;
+        let mut n_sum = [0.0f32; 3];
+        let mut w_sum = 0.0f32;
+        for (ix, wx) in [(ix0, 1.0 - tx), (ix1, tx)] {
+            for (iy, wy) in [(iy0, 1.0 - ty), (iy1, ty)] {
+                let w = wx * wy;
+                if w <= 0.0 {
+                    continue;
+                }
+                let idx = iy * self.cols + ix;
+                let z = self.ground_z[idx];
+                if !z.is_finite() {
+                    continue;
+                }
+                let n = self.ground_n[idx];
+                z_sum += w * z;
+                n_sum[0] += w * n[0];
+                n_sum[1] += w * n[1];
+                n_sum[2] += w * n[2];
+                w_sum += w;
+            }
+        }
+        if w_sum <= 1e-6 {
+            return None;
+        }
+        let mut z = z_sum / w_sum;
+        let nl = (n_sum[0] * n_sum[0] + n_sum[1] * n_sum[1] + n_sum[2] * n_sum[2]).sqrt();
+        let n = if nl > 1e-6 {
+            [n_sum[0] / nl, n_sum[1] / nl, n_sum[2] / nl]
+        } else {
+            [0.0, 0.0, 1.0]
+        };
+        // Extrapolate along the local ground tangent plane when (x, y) lies
+        // past the outermost column centers.
+        let ex = (fx - cx) * self.spacing_m;
+        let ey = (fy - cy) * self.spacing_m;
+        if (ex != 0.0 || ey != 0.0) && n[2] > 0.1 {
+            z -= (n[0] * ex + n[1] * ey) / n[2];
+        }
+        Some((z, n))
+    }
+}
+
+#[inline]
+pub(crate) fn smootherstep(t: f32) -> f32 {
+    let u = t.clamp(0.0, 1.0);
+    u * u * u * (u * (u * 6.0 - 15.0) + 10.0)
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Resolved {
     depth_m: f32,
@@ -96,6 +189,7 @@ struct Resolved {
     wind_speed: f32,
     material: u32,
     seed: u32,
+    feather_m: f32,
     min: [f32; 2],
     max: [f32; 2],
     max_slope_rad: f32,
@@ -109,7 +203,7 @@ struct Resolved {
 
 struct RawTri {
     p: [[f32; 3]; 3],
-    nz: f32,
+    n: [f32; 3],
     recv: u32,
 }
 
@@ -125,7 +219,7 @@ struct RasterTri {
     y2: f32,
     z2: f32,
     area: f32,
-    nz: f32,
+    n: [f32; 3],
     recv: u32,
     ix0: u32,
     ix1: u32,
@@ -137,14 +231,14 @@ struct RasterTri {
 struct RowHit {
     col: u32,
     z: f32,
-    nz: f32,
+    n: [f32; 3],
     recv: u32,
 }
 
 #[derive(Clone, Copy)]
 struct MergedHit {
     z: f32,
-    nz: f32,
+    n: [f32; 3],
     recv: u32,
 }
 
@@ -153,6 +247,7 @@ struct Support {
     col: u32,
     layer: u32,
     z: f32,
+    n: [f32; 3],
     base_depth: f32,
     d: f32,
     sky_d: f32,
@@ -260,6 +355,11 @@ fn resolve_config(cfg: &CoverConfig, spacing: f32) -> SnowResult<Resolved> {
             "wind components must be finite".into(),
         ));
     }
+    if !cfg.feather_m.is_finite() || cfg.feather_m < 0.0 {
+        return Err(SnowError::InvalidConfig(
+            "feather_m must be finite and non-negative".into(),
+        ));
+    }
     let max_slope_rad = cfg.max_slope_deg.to_radians();
     let cos_slope = max_slope_rad.cos().max(1e-6);
     let max_tan = max_slope_rad.sin() / cos_slope;
@@ -290,6 +390,7 @@ fn resolve_config(cfg: &CoverConfig, spacing: f32) -> SnowResult<Resolved> {
         wind_speed,
         material: cfg.material,
         seed: cfg.seed,
+        feather_m: cfg.feather_m,
         min: cfg.min,
         max: cfg.max,
         max_slope_rad,
@@ -381,7 +482,7 @@ fn build_geometry(receivers: &[Receiver<'_>]) -> SnowResult<Geometry> {
             }
             tris.push(RawTri {
                 p,
-                nz: normal[2],
+                n: normal,
                 recv: ri as u32,
             });
             recv_tris += 1;
@@ -489,7 +590,7 @@ fn build_raster_tris(raw: &[RawTri], res: &Resolved) -> SnowResult<Vec<RasterTri
             y2: p2[1],
             z2: p2[2],
             area,
-            nz: tri.nz,
+            n: tri.n,
             recv: tri.recv,
             ix0,
             ix1,
@@ -556,7 +657,7 @@ fn raster_rows(ctx: &RasterCtx<'_>, r0: usize, row_hits: &mut [Vec<RowHit>]) {
                     row_buf.push(RowHit {
                         col: i,
                         z,
-                        nz: tri.nz,
+                        n: tri.n,
                         recv: tri.recv,
                     });
                 }
@@ -608,10 +709,10 @@ impl<'a> SupportBuilder<'a> {
             if let Some(last) = merged.last_mut()
                 && h.z - last.z < MERGE_EPS
             {
-                if h.nz.abs() > last.nz.abs() {
+                if h.n[2].abs() > last.n[2].abs() {
                     *last = MergedHit {
                         z: h.z,
-                        nz: h.nz,
+                        n: h.n,
                         recv: h.recv,
                     };
                 }
@@ -619,7 +720,7 @@ impl<'a> SupportBuilder<'a> {
             }
             merged.push(MergedHit {
                 z: h.z,
-                nz: h.nz,
+                n: h.n,
                 recv: h.recv,
             });
         }
@@ -666,19 +767,19 @@ impl<'a> SupportBuilder<'a> {
             if !self.holds[r] {
                 continue;
             }
-            let nz_up = if self.closed[r] {
-                if m.nz <= 0.0 {
+            let n_up = if self.closed[r] {
+                if m.n[2] <= 0.0 {
                     continue;
                 }
-                m.nz
-            } else if m.nz < 0.0 {
-                -m.nz
-            } else if m.nz > 0.0 {
-                m.nz
+                m.n
+            } else if m.n[2] < 0.0 {
+                [-m.n[0], -m.n[1], -m.n[2]]
+            } else if m.n[2] > 0.0 {
+                m.n
             } else {
                 continue;
             };
-            let nz = nz_up.abs();
+            let nz = n_up[2].abs();
             let slope = nz.clamp(-1.0, 1.0).acos();
             if slope > self.res.max_slope_rad + 1e-6 {
                 continue;
@@ -686,10 +787,9 @@ impl<'a> SupportBuilder<'a> {
             let fade = if slope <= self.res.fade_start_rad {
                 1.0
             } else {
-                let t = ((slope - self.res.fade_start_rad)
-                    / (self.res.max_slope_rad - self.res.fade_start_rad))
-                    .clamp(0.0, 1.0);
-                1.0 - t * t * (3.0 - 2.0 * t)
+                let t = (slope - self.res.fade_start_rad)
+                    / (self.res.max_slope_rad - self.res.fade_start_rad);
+                1.0 - smootherstep(t)
             };
             if fade <= 0.0 {
                 continue;
@@ -725,6 +825,7 @@ impl<'a> SupportBuilder<'a> {
                 col: col as u32,
                 layer: 0,
                 z: m.z,
+                n: n_up,
                 base_depth,
                 d: 0.0,
                 sky_d: 0.0,
@@ -889,17 +990,28 @@ fn compute_free_dirs(
         let cx = c % res.cols;
         let ry = c / res.cols;
         let mut dirs = 0u8;
-        if cx == 0 || free_side(supports, col_start, col_max_hit, c - 1, s.layer, s.z) {
+        // When feathering onto surrounding terrain, the outer [min, max] border
+        // is tapered smoothly by `feather_m` rather than rounded into a cliff/lip.
+        let border_free = res.feather_m <= 0.0;
+        if (cx == 0 && border_free)
+            || (cx > 0 && free_side(supports, col_start, col_max_hit, c - 1, s.layer, s.z))
+        {
             dirs |= 1;
         }
-        if cx + 1 >= res.cols || free_side(supports, col_start, col_max_hit, c + 1, s.layer, s.z) {
+        if (cx + 1 >= res.cols && border_free)
+            || (cx + 1 < res.cols
+                && free_side(supports, col_start, col_max_hit, c + 1, s.layer, s.z))
+        {
             dirs |= 2;
         }
-        if ry == 0 || free_side(supports, col_start, col_max_hit, c - res.cols, s.layer, s.z) {
+        if (ry == 0 && border_free)
+            || (ry > 0 && free_side(supports, col_start, col_max_hit, c - res.cols, s.layer, s.z))
+        {
             dirs |= 4;
         }
-        if ry + 1 >= res.rows
-            || free_side(supports, col_start, col_max_hit, c + res.cols, s.layer, s.z)
+        if (ry + 1 >= res.rows && border_free)
+            || (ry + 1 < res.rows
+                && free_side(supports, col_start, col_max_hit, c + res.cols, s.layer, s.z))
         {
             dirs |= 8;
         }
@@ -1047,7 +1159,22 @@ fn compute_support_thickness(supports: &mut [Support], res: &Resolved) -> SnowRe
         } else {
             1.0
         };
-        let h = depth_local * profile;
+        let mut h = depth_local * profile;
+        if res.feather_m > 0.0 && h > 0.0 {
+            let c = s.col as usize;
+            let cx = c % res.cols;
+            let ry = c / res.cols;
+            let x = res.min[0] + (cx as f32 + 0.5) * res.spacing;
+            let y = res.min[1] + (ry as f32 + 0.5) * res.spacing;
+            let dx = (x - res.min[0]).min(res.max[0] - x).max(0.0);
+            let dy = (y - res.min[1]).min(res.max[1] - y).max(0.0);
+            let w = smootherstep(dx / res.feather_m) * smootherstep(dy / res.feather_m);
+            // Keep at least one particle pitch of thickness at the outer rim so
+            // the resting MPM sheet stays continuous (zero holes/crumbs); the
+            // mesher's `apply_boundary_skirt` finishes the exact C2 blend to z_g.
+            let min_sheet = (2.0 * res.spacing).min(h);
+            h = min_sheet + (h - min_sheet) * w;
+        }
         if !h.is_finite() {
             return Err(SnowError::InvalidConfig("snow thickness overflowed".into()));
         }
@@ -1448,15 +1575,37 @@ fn emit_row(ctx: &EmitCtx<'_>, row: usize, slice: &mut [SnowParticle]) {
                 }
                 let n = particle_count(h, ctx.spacing)
                     .expect("particle count validated before emission");
-                let nf = n as f32;
-                let pitch = h / nf;
-                let fill = (h / (nf * ctx.spacing)).min(1.0);
                 let top = base + h;
+                // Anchor the uppermost 1-2 layers strictly to `top` at full
+                // `spacing` pitch and `fill = 1.0`, absorbing the fractional
+                // remainder across the lower layers. This keeps total column
+                // mass exact (`sum(fill) * spacing == h`), keeps every lower
+                // `fill > 0.5`, and prevents any step jump in the top surface
+                // when `h` crosses an integer multiple of `spacing`.
+                let anchored = if n >= 4 {
+                    2usize
+                } else if n == 3 {
+                    1usize
+                } else {
+                    0usize
+                };
+                let lower = n - anchored;
+                let h_lower = h - anchored as f32 * ctx.spacing;
+                let pitch_lo = h_lower / lower as f32;
+                let fill_lo = (h_lower / (lower as f32 * ctx.spacing)).clamp(0.0, 1.0);
                 for k in 0..n {
                     let mut x = x0;
                     let mut y = y0;
-                    let mut z = base + (k as f32 + 0.5) * pitch;
-                    if amp > 0.0 && k >= 1 && k + 2 < n {
+                    let (mut z, fill) = if k < lower {
+                        (base + (k as f32 + 0.5) * pitch_lo, fill_lo)
+                    } else {
+                        let from_top = (n - 1 - k) as f32;
+                        (top - (from_top + 0.5) * ctx.spacing, 1.0)
+                    };
+                    // Leave the bottom layer and the top 3 layers (within the
+                    // mesher's surface kernel support) unjittered so untouched
+                    // slopes represent a mathematically smooth surface.
+                    if amp > 0.0 && k >= 1 && k + 3 < n {
                         let col_id = c as u32;
                         let ku = k as u32;
                         x += hash_particle(res.seed, col_id, ku, 0) * amp;
@@ -1487,7 +1636,8 @@ fn build(
     cfg: &CoverConfig,
     spacing_m: f32,
     emit_particles: bool,
-) -> SnowResult<(Vec<SnowParticle>, CoverTop)> {
+    emit_skirt: bool,
+) -> SnowResult<(Vec<SnowParticle>, CoverTop, Option<CoverSkirt>)> {
     let mut res = resolve_config(cfg, spacing_m)?;
     let (raw_tris, closed, holds, geo_lo, geo_hi) = build_geometry(receivers)?;
     let (min, max) = resolve_bounds(cfg, geo_lo, geo_hi)?;
@@ -1752,7 +1902,7 @@ fn build(
             rows: res.rows,
             heights,
         };
-        return Ok((Vec::new(), top));
+        return Ok((Vec::new(), top, None));
     }
 
     let blank = SnowParticle {
@@ -1809,6 +1959,34 @@ fn build(
             }
         });
     }
+    let skirt = if emit_skirt && res.feather_m > 0.0 {
+        let mut ground_z = vec![f32::NEG_INFINITY; ncols];
+        let mut ground_n = vec![[0.0, 0.0, 1.0]; ncols];
+        for c in 0..ncols {
+            let a = col_start[c] as usize;
+            let b = col_start[c + 1] as usize;
+            if a < b {
+                // Supports within a column are sorted by ascending z; index `a`
+                // is the underlying ground surface (below any elevated props).
+                let s = supports[a];
+                ground_z[c] = s.z;
+                ground_n[c] = s.n;
+            }
+        }
+        Some(CoverSkirt {
+            min: res.min,
+            max: res.max,
+            feather_m: res.feather_m,
+            depth_m: res.depth_m,
+            spacing_m,
+            cols: res.cols,
+            rows: res.rows,
+            ground_z,
+            ground_n,
+        })
+    } else {
+        None
+    };
     let top = CoverTop {
         min: res.min,
         max: [
@@ -1820,7 +1998,7 @@ fn build(
         rows: res.rows,
         heights,
     };
-    Ok((particles, top))
+    Ok((particles, top, skirt))
 }
 
 /// Sample resting snow cover on the receivers as MPM particles.
@@ -1829,7 +2007,18 @@ pub fn sample_cover(
     cfg: &CoverConfig,
     spacing_m: f32,
 ) -> SnowResult<Vec<SnowParticle>> {
-    build(receivers, cfg, spacing_m, true).map(|(particles, _)| particles)
+    build(receivers, cfg, spacing_m, true, false).map(|(particles, _, _)| particles)
+}
+
+/// Sample resting snow cover and, when `cfg.feather_m > 0.0`, return the
+/// receiver [`CoverSkirt`] used to blend the meshed outer perimeter seamlessly
+/// onto surrounding static terrain.
+pub fn sample_cover_with_skirt(
+    receivers: &[Receiver<'_>],
+    cfg: &CoverConfig,
+    spacing_m: f32,
+) -> SnowResult<(Vec<SnowParticle>, Option<CoverSkirt>)> {
+    build(receivers, cfg, spacing_m, true, true).map(|(particles, _, skirt)| (particles, skirt))
 }
 
 /// Debug heightfield of the highest snow surface per lattice column.
@@ -1838,7 +2027,7 @@ pub fn cover_top(
     cfg: &CoverConfig,
     spacing_m: f32,
 ) -> SnowResult<CoverTop> {
-    build(receivers, cfg, spacing_m, false).map(|(_, top)| top)
+    build(receivers, cfg, spacing_m, false, false).map(|(_, top, _)| top)
 }
 #[cfg(test)]
 mod tests {
