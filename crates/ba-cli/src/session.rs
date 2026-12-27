@@ -850,6 +850,69 @@ pub fn parked_status(
     crate::tasks_cmd::augment_status(globals, &mut value)?;
     Ok(Some(value))
 }
+
+/// Build a read-only `ba status` payload when `name` is not currently running:
+/// - parked sessions (delegates to [`parked_status`], never restores or deletes)
+/// - evicted sessions (`state: "evicted"`, keeps `expired.json` intact)
+/// - absent `default` on plain `ba status` without `--session` / `$BAKU_SESSION`
+///   (`state: "absent"`, never spawns a daemon)
+///
+/// Returns `Ok(None)` when `name` is live, invalid, pending materialization, or
+/// an explicitly selected `--session` that does not exist (so explicit lookups
+/// still report `NOT_FOUND`).
+pub fn offline_status(
+    globals: &Globals,
+    root: &Path,
+    name: &str,
+) -> Result<Option<Value>, CliError> {
+    if ba_supervisor::validate_session_id(name).is_err() || logical::is_running(root, name) {
+        return Ok(None);
+    }
+    if let Some(value) = parked_status(globals, root, name)? {
+        return Ok(Some(value));
+    }
+    if let Some(reason) = ba_supervisor::parking::expiry(root, name).map_err(logical_error)? {
+        return build_inactive_status(globals, root, name, "evicted", reason, true).map(Some);
+    }
+    if !globals.has_explicit_session() && !has_pending(root, name)? {
+        let note = format!(
+            "Session '{name}' is not running. Start one with `ba run` or `ba --session {name} daemon start`, or pass `--session NAME` to inspect another live session."
+        );
+        return build_inactive_status(globals, root, name, "absent", note, false).map(Some);
+    }
+    Ok(None)
+}
+
+fn build_inactive_status(
+    globals: &Globals,
+    root: &Path,
+    name: &str,
+    state: &str,
+    note: String,
+    warn: bool,
+) -> Result<Value, CliError> {
+    let mut value = json!({
+        "session_id": name,
+        "state": state,
+        "running": false,
+        "engine": "ba-daemon",
+        "build": {
+            "commit": env!("BA_BUILD_COMMIT"),
+            "version": env!("BA_BUILD_VERSION"),
+        },
+        "cycles_worker": crate::native::worker_status(),
+        "note": note,
+    });
+    if warn {
+        value["warnings"] = json!([note]);
+    }
+    if let Ok(list) = logical::list(root) {
+        value["sessions"] = list["entries"].clone();
+    }
+    crate::tasks_cmd::augment_status(globals, &mut value)?;
+    Ok(value)
+}
+
 /// `ba session.list`: this runtime root's logical view (running, starting and pending),
 /// without starting or pinging any session. `ba daemon list` stays the physical view.
 pub fn list_logical(globals: &Globals) -> Result<Value, CliError> {

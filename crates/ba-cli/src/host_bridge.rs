@@ -1237,11 +1237,13 @@ fn daemon_command(
         Ok(())
     };
     // Read-only `ba status` must never wake or restore a parked checkpoint (for example
-    // an older build's checkpoint left behind after an upgrade).
+    // an older build's checkpoint left behind after an upgrade), and must still report
+    // live farm, task, and GPU status when the session is evicted or (for plain
+    // `ba status`) when `default` is absent.
     if status && globals.socket.is_none() {
         let root = session::runtime_root(globals);
         let name = globals.session_name();
-        match session::parked_status(globals, &root, &name) {
+        match session::offline_status(globals, &root, &name) {
             Ok(Some(value)) => {
                 out::print_json(&value, globals.pretty);
                 return 0;
@@ -1365,7 +1367,7 @@ fn daemon_command(
         if status && globals.socket.is_none() {
             match ba_supervisor::parking::after_park(&root, name)
                 .map_err(CliError::internal)
-                .and_then(|_| session::parked_status(globals, &root, name))
+                .and_then(|_| session::offline_status(globals, &root, name))
             {
                 Ok(Some(value)) => {
                     out::print_json(&value, globals.pretty);

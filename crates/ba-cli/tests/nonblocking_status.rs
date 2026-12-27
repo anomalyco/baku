@@ -560,3 +560,146 @@ fn short_job_upload_eta_preflight_guards_before_paid_cloud_post() {
     stop_spy.store(true, Ordering::Relaxed);
     let _ = spy.join();
 }
+
+#[test]
+fn plain_status_reports_farm_tasks_and_gpu_when_default_is_absent_or_evicted() {
+    let tmp = tempfile::Builder::new()
+        .prefix("ba-st-off-")
+        .tempdir()
+        .unwrap();
+    let rt = tmp.path().join("rt");
+    let state_dir = tmp.path().join("state");
+    let cfg_dir = tmp.path().join("cfg");
+    fs::create_dir_all(&rt).unwrap();
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::create_dir_all(&cfg_dir).unwrap();
+    let cfg_path = cfg_dir.join("config.json");
+    fs::write(&cfg_path, r#"{"tasks":true,"farm":true,"gpu_slots":2}"#).unwrap();
+
+    #[cfg(feature = "farm")]
+    let worker_id = "a".repeat(64);
+    #[cfg(feature = "farm")]
+    ba_supervisor::farm::publish(
+        &rt,
+        &serde_json::json!({
+            "role": "home",
+            "epoch": 2,
+            "workers": [
+                {"id": "home", "role": "home", "state": "idle", "cycles": "GPU", "leased": []},
+                {"id": worker_id, "role": "lan", "state": "idle", "cycles": "GPU", "leased": []}
+            ],
+            "jobs": []
+        }),
+    )
+    .unwrap();
+
+    let mk_ba = || {
+        let mut cmd = Command::new(ba_bin());
+        cmd.env("BAKU_RUNTIME_DIR", &rt)
+            .env("BAKU_STATE_DIR", &state_dir)
+            .env("BAKU_CONFIG", &cfg_path)
+            .env("XDG_CONFIG_HOME", &cfg_dir)
+            .env_remove("BAKU_SESSION")
+            .env_remove("BAKU_TASKS");
+        cmd
+    };
+
+    // Seed one open task on the runtime board so we verify live task output.
+    let added = parse_ok(
+        mk_ba()
+            .args(["task", "add", "render-shot", "--as", "lead"])
+            .output()
+            .unwrap(),
+    );
+    assert!(added.get("id").is_some(), "{added}");
+
+    // 1. Plain `ba status` with no `default` session returns `state: "absent"` plus live
+    //    farm, tasks, and gpu fields without spawning a daemon.
+    let absent = parse_ok(mk_ba().arg("status").output().unwrap());
+    assert_eq!(absent["session_id"], "default", "{absent}");
+    assert_eq!(absent["state"], "absent", "{absent}");
+    assert_eq!(absent["running"], false, "{absent}");
+    assert!(
+        absent["note"].as_str().is_some_and(|s| !s.is_empty()),
+        "{absent}"
+    );
+    assert_eq!(absent["tasks"].as_array().map(Vec::len), Some(1), "{absent}");
+    assert_eq!(
+        absent["gpu"]["slots"].as_array().map(Vec::len),
+        Some(2),
+        "{absent}"
+    );
+    assert_eq!(absent["gpu"]["queued"], 0, "{absent}");
+    #[cfg(feature = "farm")]
+    {
+        assert_eq!(absent["farm"]["role"], "home", "{absent}");
+        assert_eq!(absent["farm"]["workers"][1]["id"], worker_id, "{absent}");
+    }
+    assert!(!ba_supervisor::logical::is_running(&rt, "default"));
+
+    // 2. Evicted `default` session (retention expired) returns `state: "evicted"` with the
+    //    exact expiry note and live farm/tasks/gpu fields, without clearing the tombstone.
+    let logical_default = rt.join("sessions").join("logical").join("default");
+    fs::create_dir_all(&logical_default).unwrap();
+    let expired_path = logical_default.join("expired.json");
+    fs::write(
+        &expired_path,
+        r#"{"reason":"retention expired","generation":1,"at":1}"#,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&logical_default, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&expired_path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let expected_note = ba_supervisor::parking::expiry(&rt, "default")
+        .unwrap()
+        .expect("expiry tombstone present");
+
+    let evicted = parse_ok(mk_ba().arg("status").output().unwrap());
+    assert_eq!(evicted["session_id"], "default", "{evicted}");
+    assert_eq!(evicted["state"], "evicted", "{evicted}");
+    assert_eq!(evicted["running"], false, "{evicted}");
+    assert_eq!(evicted["note"], expected_note, "{evicted}");
+    assert_eq!(evicted["warnings"], serde_json::json!([expected_note]), "{evicted}");
+    assert_eq!(evicted["tasks"].as_array().map(Vec::len), Some(1), "{evicted}");
+    assert_eq!(
+        evicted["gpu"]["slots"].as_array().map(Vec::len),
+        Some(2),
+        "{evicted}"
+    );
+    #[cfg(feature = "farm")]
+    assert_eq!(evicted["farm"]["workers"][1]["id"], worker_id, "{evicted}");
+    assert_eq!(
+        ba_supervisor::parking::expiry(&rt, "default").unwrap().as_deref(),
+        Some(expected_note.as_str()),
+        "read-only status must not acknowledge or delete expired.json"
+    );
+    assert!(!ba_supervisor::logical::is_running(&rt, "default"));
+
+    // Explicit `--session default status` on an evicted session is also read-only.
+    let evicted_explicit = parse_ok(
+        mk_ba()
+            .args(["--session", "default", "status"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(evicted_explicit["state"], "evicted", "{evicted_explicit}");
+
+    // 3. Explicit `--session` for a nonexistent (never parked, never evicted) session
+    //    still fails with NOT_FOUND without starting a daemon.
+    let missing = mk_ba()
+        .args(["--session", "does-not-exist", "status"])
+        .output()
+        .unwrap();
+    assert!(!missing.status.success());
+    let err_bytes = if missing.stdout.is_empty() {
+        &missing.stderr
+    } else {
+        &missing.stdout
+    };
+    let err: Value = serde_json::from_slice(err_bytes).expect("structured error");
+    assert_eq!(err["error"]["code"], "NOT_FOUND", "{err}");
+    assert!(!ba_supervisor::logical::is_running(&rt, "does-not-exist"));
+}
