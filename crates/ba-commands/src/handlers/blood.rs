@@ -1576,6 +1576,15 @@ fn run_inner(
         ctx.state.dirty = true;
         ctx.state.producer_generation = ctx.state.producer_generation.wrapping_add(1);
         ctx.state.script_touch_epoch = ctx.state.script_touch_epoch.wrapping_add(1);
+        // Stamp newly linked libraries and imported external files (e.g. from
+        // `s.link_asset`, `s.import_asset`, or `--in`) at the load boundary,
+        // matching `asset.load` / `asset.import` and `session.open`, so
+        // rendering immediately in the same session (local, GPU worker, or
+        // farm) succeeds without requiring save + reopen. Existing receipts
+        // are preserved untouched so edits to an already-loaded master on disk
+        // still fail closed; any scan error is stored in `inspection_error()`
+        // to block the next render rather than authoring.
+        let _ = ctx.state.inputs.imported(ctx.engine);
     }
     let sync_ms = t_sync.elapsed().as_secs_f64() * 1000.0;
     crate::set_dirty_override(Some(ctx.state.dirty));
@@ -2111,6 +2120,155 @@ mod tests {
         assert_eq!(
             err.details.as_ref().and_then(|d| d["ba_last_error"].as_str()),
             Some("stopped")
+        );
+    }
+
+    #[test]
+    fn program_run_link_asset_renders_live_without_save_or_reopen() {
+        if crate::blood_compile::discover_blood().is_err() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = tmp.path().join("rt");
+        let work = tmp.path().join("work");
+        let assets = work.join("assets");
+        let shots = work.join("shots");
+        std::fs::create_dir_all(&assets).unwrap();
+        std::fs::create_dir_all(&shots).unwrap();
+        let master_path = assets.join("master.blend");
+
+        // 1. Author master.blend with a parented Hero hierarchy.
+        let master_src = r#"use baku;
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    let blue = s.material("HeroBlue", baku.pbr(0.08, 0.25, 0.9, 0.0, 0.4))?
+    let hero = s.box("Hero", 1.0, 1.0, 1.0)?.at(0.0, 0.0, 0.5)?.mat(blue)?
+    let _ = s.box("HeroHead", 0.5, 0.5, 0.5)?.at(0.0, 0.0, 0.75)?.mat(blue)?.parent(hero)?
+    s.save_blend_current("master.blend")?
+}
+"#;
+        run_with(
+            &rt,
+            &json!({
+                "code": master_src,
+                "cwd": assets.to_str().unwrap(),
+                "include_qa": false,
+            }),
+        )
+        .expect("build master.blend");
+        assert!(master_path.is_file());
+
+        // 2. Open a fresh in-memory session (never saved or reopened!), link master.blend
+        //    via a relative `../assets/master.blend` path, move the override, and render.
+        let mut engine = NativeEngine::new().expect("engine");
+        let mut state = SessionState::new("blood-link-live-render");
+        let mut config = BaConfig::default();
+        let specs = SpecRegistry::load_all();
+        let reg = HandlerRegistry::new();
+        let names = reg.names();
+
+        let shot_src = r#"use baku;
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    s.sky(0.2, 0.22, 0.26)?
+    let parts = s.link_asset("../assets/master.blend", "Hero", true)?
+    let _ = parts[0].at(0.4, 0.0, 0.5)?
+    let _ = s.light(baku.sun(3.0, 0.05).at(2.0, -3.0, 4.0).look_at(0.4, 0.0, 0.6))?
+    s.shot(baku.Shot {
+        frame: 0u32,
+        name: "Main",
+        camera: baku.camera(40.0).at(0.4, -4.0, 1.5).look_at(0.4, 0.0, 0.6),
+    })?
+}
+"#;
+        {
+            let mut ctx = CommandContext {
+                engine: &mut engine,
+                state: &mut state,
+                config: &mut config,
+                registry: &specs,
+                registered_commands: &names,
+            };
+            handle_with_runtime(
+                &mut ctx,
+                &json!({
+                    "code": shot_src,
+                    "cwd": shots.to_str().unwrap(),
+                    "include_qa": false,
+                }),
+                Some(&rt),
+            )
+            .expect("link_asset in fresh session");
+        }
+
+        // Session is still strictly unsaved in memory.
+        assert!(engine.file_path().is_empty(), "shot must remain unsaved");
+
+        // Linked library receipt must be stamped and normalized (no `..` segment).
+        let receipts = state.inputs.library_receipts();
+        assert_eq!(receipts.len(), 1, "expected 1 library receipt, got {receipts:?}");
+        assert!(
+            receipts.get(&master_path).and_then(Option::as_ref).is_some(),
+            "expected verified receipt for {}, got {receipts:?}",
+            master_path.display()
+        );
+        state.inputs.verify_libraries().expect("verify_libraries");
+        state.inputs.verify_render().expect("verify_render");
+
+        // 3. Immediately dispatch `render.frame` in the SAME session (hits
+        //    `render::dispatch` -> `refresh_libraries` -> `verify_libraries`).
+        let out_png = shots.join("live.png");
+        let render_res = reg.dispatch(
+            "render.frame",
+            &json!({
+                "path": out_png.to_str().unwrap(),
+                "preset": "workbench",
+                "width": 128,
+                "height": 96,
+                "frame": 0,
+            }),
+            &mut engine,
+            &mut state,
+            &mut config,
+            &specs,
+        );
+        assert!(
+            render_res.is_ok(),
+            "live render.frame after s.link_asset failed: {:?}",
+            render_res.err()
+        );
+        assert!(engine.file_path().is_empty(), "shot must still be unsaved");
+        let stats = ba_imaging::compute_image_stats(&out_png).expect("read rendered PNG");
+        assert_eq!((stats.width, stats.height), (128, 96));
+        assert!(!stats.is_blank && stats.mean_luma > 0.02, "blank render: {stats:?}");
+
+        // 4. Modifying master.blend on disk after linking must still fail closed
+        //    (and a subsequent program.run must not silently re-bless the changed file).
+        let mut bytes = std::fs::read(&master_path).unwrap();
+        bytes.push(0);
+        std::fs::write(&master_path, &bytes).unwrap();
+        {
+            let mut ctx = CommandContext {
+                engine: &mut engine,
+                state: &mut state,
+                config: &mut config,
+                registry: &specs,
+                registered_commands: &names,
+            };
+            let noop = "use baku;\npub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } { s.sky(0.25, 0.25, 0.25)? }\n";
+            handle_with_runtime(
+                &mut ctx,
+                &json!({ "code": noop, "cwd": shots.to_str().unwrap(), "include_qa": false }),
+                Some(&rt),
+            )
+            .expect("subsequent edit");
+        }
+        let err = state
+            .inputs
+            .verify_libraries()
+            .expect_err("modified master must fail closed");
+        assert!(
+            err.message.contains("linked library changed or missing"),
+            "unexpected error: {}",
+            err.message
         );
     }
 }

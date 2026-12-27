@@ -318,9 +318,14 @@ impl HandlerRegistry {
                 registry: specs,
                 registered_commands: &self.names,
             };
-            let val = handlers::gpu::run_command(gpu, || {
+            let mut val = handlers::gpu::run_command(gpu, || {
                 crate::handlers::blood::handle(&mut ctx, &clean_params)
             })?;
+            if let Some(err) = ctx.state.inputs.inspection_error()
+                && render_executor::enabled()
+            {
+                val["render_input_error"] = Value::String(err.to_owned());
+            }
             let _ = take_dirty_override();
             ctx.state.command_count += 1;
             return Ok(val);
@@ -400,7 +405,6 @@ impl HandlerRegistry {
                     }
                     "asset.load" | "asset.import" => ctx.state.inputs.imported(ctx.engine),
                     "session.save"
-                    | "program.run"
                     | "bake.physics"
                     | "bake.maps"
                     | "bake.cycles"

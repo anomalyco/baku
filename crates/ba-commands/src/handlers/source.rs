@@ -66,7 +66,7 @@ fn inputs(engine: &NativeEngine, path: &Path, requested: Option<&[i32]>) -> Resu
         let resolved = if let Some(rel) = raw.strip_prefix("//") {
             crate::normalize_path(&owner_base.join(rel))
         } else {
-            PathBuf::from(raw)
+            crate::normalize_path(Path::new(raw))
         };
         inputs.libraries.push(resolved);
     }

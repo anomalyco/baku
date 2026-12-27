@@ -1999,6 +1999,12 @@ pub(crate) fn link_asset(
     let stored_path = if blend_path.starts_with("//") || std::path::Path::new(blend_path).is_absolute()
     {
         blend_path.to_owned()
+    } else if ctx.engine.file_path().is_empty() {
+        // An unsaved session has no `.blend` directory for `//` to resolve against;
+        // store the canonical absolute path (matching `library_load`'s `storage_path`).
+        std::fs::canonicalize(blend_path)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| blend_path.to_owned())
     } else {
         let normalized = blend_path.replace('\\', "/");
         let trimmed = normalized.strip_prefix("./").unwrap_or(&normalized);
