@@ -7,7 +7,7 @@ namespace ba_cli
 // Empty `ba guide` (which includes discovered extension guides and the live
 // `ba-spec`-expanded CLI reference with registry signatures, command groups,
 // config keys and exit codes), `--list`/`-l` (which appends discovered installed
-// extension guides), `--search`, `--errors`, `--json`, CLI subcommand help,
+// extension guides), `--search` (including installed extension guides), `--errors`, `--json`, CLI subcommand help,
 // `ba-spec` command descriptions, `guide.md` core topics, and installed extension
 // guides delegate to `cli_registry(REG_GUIDE, ...)`.
 
@@ -74,7 +74,7 @@ pub enum GuideRoute {
     List,
     /// Pure-Blood tiered section from `shape_guide.rs`.
     Section(GuideSection),
-    /// `--search` forwarded to the registry search handler.
+    /// `--search` forwarded to the registry search handler (commands, guide cues, and installed extension guides).
     Search,
     /// `--errors` forwarded to the registry error catalog.
     Errors { as_json: bool },

@@ -27,7 +27,7 @@ Sessions
   Save first: temporary checkpoints expire. Close only your own sessions with session.shutdown (there is no close subcommand).
 
 The loop
-  1. Reuse first: ba extension list --query "<task>", asset libraries, Blender Cloth
+  1. Reuse first: ba guide --list and ba ext native-list, asset libraries, Blender Cloth
      (bake.physics {kind:"CLOTH"}) and ba fluid presets. Never hand-build complex anatomy,
      footwear, tailored garments or fluids with hand-written vertex math.
   2. Open once: session.open {path} or session.reset {width,height,fps}. Old references go stale.
@@ -242,7 +242,7 @@ extensions
     The v2 bridge receives params with module and input and returns the extension result;
     the Code Mode entry is ba.extensions.use(params).
   Optional deep help (selected hit only): ba_describe {command: hit.module, full: true}.
-  CLI: ba extension install <dir|archive>, list --query <q> --limit 3, verify, remove <id>.
+  CLI: ba ext <native-list|call|state-get|state-set>. Place extensions in ~/.local/share/baku/extensions/ (or <project>/.baku/extensions/), or set BA_EXTENSIONS_DIR; register farm sources with ba farm ext add <id> --source <path|url>; read guides with ba guide --list.
 
 edit
   Use ba edit for all PNG/EXR cuts, holds, contact sheets, multi-stem audio mixing, BS.1770-4 mastering, MP4 output and media inspection (no external tools or raw JSON needed):

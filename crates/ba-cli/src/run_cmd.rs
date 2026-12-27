@@ -358,20 +358,21 @@ fn exec_blood(globals: &Globals, opts: Opts) -> std::result::Result<Value, CliEr
     let cwd = std::env::current_dir().map_err(|e| CliError::internal(e.to_string()))?;
 
     let mut req_params = Map::new();
-    let source_for_gpu_hint = if opts.script.is_empty() {
+    let (source_for_gpu_hint, display_name, entry_for_modules) = if opts.script.is_empty() {
         let code = "use baku\npub fn run(s: baku.Scene) {\n    let _ = s\n}\n".to_owned();
         req_params.insert("code".into(), json!(code));
-        code
+        (code, "<inline>".to_owned(), None)
     } else if opts.script == "-" {
         let mut buf = String::new();
         std::io::stdin()
             .read_to_string(&mut buf)
             .map_err(|e| CliError::validation(format!("cannot read stdin: {e}")))?;
         req_params.insert("code".into(), json!(buf));
-        buf
+        (buf, "<stdin>".to_owned(), None)
     } else {
         let raw_path = abs_path(&cwd, Path::new(&opts.script));
-        let entry = if raw_path.is_dir() {
+        let is_dir = raw_path.is_dir();
+        let entry = if is_dir {
             raw_path.join("main.blood")
         } else {
             raw_path.clone()
@@ -382,9 +383,37 @@ fn exec_blood(globals: &Globals, opts: Opts) -> std::result::Result<Value, CliEr
                 entry.display()
             ))
         })?;
+        let display = entry.display().to_string();
         req_params.insert("path".into(), json!(raw_path));
-        text
+        (text, display, Some((entry, is_dir)))
     };
+
+    // When spawning an ephemeral daemon (which inherits this process's extension
+    // environment), fail fast on uninstalled `use <ext>;` imports before starting
+    // a daemon or acquiring a GPU slot.
+    let use_existing_daemon =
+        globals.has_explicit_session() || globals.socket.is_some() || globals.daemon;
+    if !use_existing_daemon {
+        let work_cwd = opts
+            .root
+            .as_deref()
+            .map(|r| abs_path(&cwd, r))
+            .unwrap_or_else(|| cwd.clone());
+        let modules = match &entry_for_modules {
+            Some((entry, is_dir)) => {
+                blood_compile::collect_local_modules(entry, *is_dir).unwrap_or_default()
+            }
+            None => Vec::new(),
+        };
+        if let Some(ce) = blood_compile::check_missing_extension_imports_in(
+            &source_for_gpu_hint,
+            &display_name,
+            &modules,
+            Some(&work_cwd),
+        ) {
+            return Err(CliError::new("BLOOD_COMPILE_ERROR", ce.diagnostics).with_hint(ce.fix_hint));
+        }
+    }
 
     let needs_gpu = opts.device_needs_gpu_slot() || source_needs_gpu("CPU", &source_for_gpu_hint);
     exec_blood_inner(globals, &cwd, opts, req_params, None, None, None, needs_gpu, t_all)

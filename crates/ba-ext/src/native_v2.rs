@@ -599,6 +599,8 @@ pub struct ExtensionGuide {
     /// First non-empty line of the guide (with leading Markdown `#` stripped),
     /// falling back to `[extension].summary` when the guide has no text.
     pub summary: String,
+    /// Canonical path to the extension's root directory on disk.
+    pub root_dir: PathBuf,
     /// Canonical path to the guide file on disk.
     pub path: PathBuf,
 }
@@ -616,7 +618,7 @@ struct GuideHeaderToml {
     summary: Option<String>,
 }
 
-fn find_confined_guide_file(ext_dir: &Path) -> Option<PathBuf> {
+fn find_confined_guide_file(ext_dir: &Path) -> Option<(PathBuf, PathBuf)> {
     let canonical_root = fs::canonicalize(ext_dir).ok()?;
     for candidate in ["GUIDE.md", "guide.md"] {
         let path = ext_dir.join(candidate);
@@ -627,7 +629,7 @@ fn find_confined_guide_file(ext_dir: &Path) -> Option<PathBuf> {
             continue;
         };
         if canonical.starts_with(&canonical_root) && canonical.is_file() {
-            return Some(canonical);
+            return Some((canonical_root, canonical));
         }
     }
     None
@@ -666,16 +668,17 @@ fn extract_guide_summary(text: &str, fallback: &str) -> String {
 }
 
 fn inspect_extension_guide_dir(ext_dir: &Path) -> Option<ExtensionGuide> {
-    let guide_path = find_confined_guide_file(ext_dir)?;
+    let (root_dir, guide_path) = find_confined_guide_file(ext_dir)?;
     let text = fs::read_to_string(&guide_path).ok()?;
     let dir_name = ext_dir
         .file_name()
         .and_then(|n| n.to_str())
         .map(str::to_owned)
         .or_else(|| {
-            fs::canonicalize(ext_dir)
-                .ok()
-                .and_then(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_owned))
+            root_dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_owned)
         })
         .unwrap_or_default();
     let (manifest_id, manifest_summary) = read_guide_manifest_header(ext_dir);
@@ -688,6 +691,7 @@ fn inspect_extension_guide_dir(ext_dir: &Path) -> Option<ExtensionGuide> {
         id,
         dir_name,
         summary,
+        root_dir,
         path: guide_path,
     })
 }

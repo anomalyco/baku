@@ -894,6 +894,75 @@ pub fn extension_guides_section() -> String {
     format_extension_guides(&discover_extension_guides())
 }
 
+/// Search installed extension guides for `query` (ASCII case-insensitive).
+/// Returns tab-separated match lines matching `ba search`'s text layout, or
+/// `None` when no installed extension guide matches.
+pub fn search_extension_guides(query: &str) -> Option<String> {
+    let words: Vec<String> = query
+        .split_whitespace()
+        .map(str::to_ascii_lowercase)
+        .collect();
+    if words.is_empty() {
+        return None;
+    }
+    let guides = discover_extension_guides();
+    let mut hits: Vec<String> = Vec::new();
+    for guide in &guides {
+        let Ok(text) = std::fs::read_to_string(&guide.path) else {
+            continue;
+        };
+        let id_lower = guide.id.to_ascii_lowercase();
+        let mut section = String::new();
+        let mut section_lower = String::new();
+        let mut matched_line = false;
+        for (idx, raw_line) in text.lines().enumerate() {
+            let trimmed = raw_line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let is_heading = trimmed.starts_with('#');
+            if is_heading {
+                let heading = trimmed.trim_start_matches('#').trim();
+                if !heading.is_empty() {
+                    section = heading.to_owned();
+                    section_lower = section.to_ascii_lowercase();
+                }
+            }
+            let line_lower = trimmed.to_ascii_lowercase();
+            let line_has_any = words.iter().any(|w| line_lower.contains(w.as_str()));
+            let all_match = words.iter().all(|w| {
+                line_lower.contains(w.as_str())
+                    || section_lower.contains(w.as_str())
+                    || id_lower.contains(w.as_str())
+            });
+            if line_has_any && all_match {
+                matched_line = true;
+                let line_no = idx + 1;
+                if !is_heading && !section.is_empty() {
+                    hits.push(format!(
+                        "ba guide {}\textension-guide\t{}:{line_no} [{section}] {trimmed}",
+                        guide.id, guide.id
+                    ));
+                } else {
+                    hits.push(format!(
+                        "ba guide {}\textension-guide\t{}:{line_no} {trimmed}",
+                        guide.id, guide.id
+                    ));
+                }
+            }
+        }
+        if !matched_line && words.iter().all(|w| id_lower.contains(w.as_str())) {
+            let desc = if guide.summary.is_empty() {
+                guide.id.as_str()
+            } else {
+                guide.summary.as_str()
+            };
+            hits.push(format!("ba guide {}\textension-guide\t{desc}", guide.id));
+        }
+    }
+    (!hits.is_empty()).then(|| hits.join("\n"))
+}
+
 pub fn manifest_with_extensions() -> String {
     let base = manifest();
     let ext_section = extension_guides_section();

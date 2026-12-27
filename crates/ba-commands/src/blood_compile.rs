@@ -98,9 +98,14 @@ pub fn ensure_private_blood_cache_dir(runtime_root: &Path) -> Option<PathBuf> {
     Some(dir)
 }
 
+const MISSING_EXT_FIX_HINT: &str = "Install the missing extension into ~/.local/share/baku/extensions/ or <project>/.baku/extensions/, or set BA_EXTENSIONS_DIR to its directory. Run `ba guide --list` to inspect installed extensions (or `ba farm ext add <id> --source <path|url>` for farm workers).";
+
 /// Produce a concise, actionable `fix_hint` for a Blood 0.0.23 compile diagnostic.
 pub fn compile_error_fix_hint(diagnostics: &str) -> String {
     let lower = diagnostics.to_ascii_lowercase();
+    if lower.contains("is not installed") && lower.contains("extension") {
+        return MISSING_EXT_FIX_HINT.to_string();
+    }
     if lower.contains("let mut")
         || (lower.contains("unexpected") && lower.contains("mut"))
         || (lower.contains("expected pattern") && lower.contains("mut"))
@@ -450,6 +455,173 @@ fn generate_entry_trampoline(namespace: &str) -> String {
              }}\n\
          }}\n"
     )
+}
+
+fn is_ident_segment(seg: &str) -> bool {
+    let mut chars = seg.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return false;
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn parse_use_package_name(trimmed: &str) -> Option<&str> {
+    let rest = trimmed.strip_prefix("use ")?;
+    let without_comment = rest.split_once("//").map_or(rest, |(before, _)| before);
+    let stmt = without_comment.trim();
+    let name = stmt.strip_suffix(';').unwrap_or(stmt).trim();
+    if name.is_empty() || !name.split('.').all(is_ident_segment) {
+        return None;
+    }
+    Some(name)
+}
+
+fn collect_missing_use_imports(
+    source: &str,
+    file_label: &str,
+    ext_pkg_names: &[String],
+    local_mod_names: &[String],
+    out: &mut Vec<(String, String, usize)>,
+) {
+    let mut in_block_comment = false;
+    let mut in_string = false;
+    let mut brace_depth: usize = 0;
+
+    for (idx, raw) in source.split('\n').enumerate() {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        if !in_block_comment && !in_string && brace_depth == 0 {
+            let trimmed = line.trim();
+            if let Some(pkg) = parse_use_package_name(trimmed) {
+                let root = pkg.split_once('.').map_or(pkg, |(head, _)| head);
+                let is_known = root == "baku"
+                    || root == "std"
+                    || ext_pkg_names.iter().any(|p| p == pkg || p == root)
+                    || local_mod_names.iter().any(|m| m == pkg || m == root);
+                if !is_known {
+                    out.push((pkg.to_owned(), file_label.to_owned(), idx + 1));
+                }
+            }
+        }
+
+        let bytes = line.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if in_block_comment {
+                if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    in_block_comment = false;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            } else if in_string {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                } else if bytes[i] == b'"' {
+                    in_string = false;
+                    i += 1;
+                } else {
+                    i += 1;
+                }
+            } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+                break;
+            } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                in_block_comment = true;
+                i += 2;
+            } else if bytes[i] == b'"' {
+                in_string = true;
+                i += 1;
+            } else if bytes[i] == b'{' {
+                brace_depth += 1;
+                i += 1;
+            } else if bytes[i] == b'}' {
+                brace_depth = brace_depth.saturating_sub(1);
+                i += 1;
+            } else {
+                i += 1;
+            }
+        }
+    }
+}
+
+/// Check `source` and sibling `modules` for top-level `use <pkg>;` imports
+/// referencing an extension Blood package that is not installed in the active
+/// extension search directories. Returns a clear [`BloodCompileError`] instead
+/// of letting the Blood compiler reject the unstripped directive with
+/// `Blood has no \`use\``.
+pub fn check_missing_extension_imports(
+    source: &str,
+    display_name: &str,
+    modules: &[(String, String)],
+    ext_pkg_names: &[String],
+    project_cwd: Option<&Path>,
+) -> Option<BloodCompileError> {
+    let local_mod_names: Vec<String> = modules
+        .iter()
+        .filter_map(|(rel, _)| {
+            Path::new(rel)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(str::to_owned)
+        })
+        .collect();
+    let mut missing = Vec::new();
+    collect_missing_use_imports(source, display_name, ext_pkg_names, &local_mod_names, &mut missing);
+    for (rel, content) in modules {
+        collect_missing_use_imports(content, rel, ext_pkg_names, &local_mod_names, &mut missing);
+    }
+    if missing.is_empty() {
+        return None;
+    }
+
+    let fallback_cwd = if project_cwd.is_none() {
+        std::env::current_dir().ok()
+    } else {
+        None
+    };
+    let cwd = project_cwd.or(fallback_cwd.as_deref());
+    let searched = ba_ext::native_v2::default_search_dirs(&[], cwd);
+
+    let mut msg = String::new();
+    for (pkg, file, line_no) in &missing {
+        if !msg.is_empty() {
+            msg.push('\n');
+        }
+        msg.push_str(&format!(
+            "error: module/extension package '{pkg}' is not installed (imported at {file}:{line_no})"
+        ));
+    }
+    if searched.is_empty() {
+        msg.push_str("\nSearched extension directories: (none)");
+    } else {
+        msg.push_str("\nSearched extension directories:");
+        for dir in &searched {
+            msg.push_str(&format!("\n  - {}", dir.display()));
+        }
+    }
+    msg.push_str("\nRun `ba guide --list` to list installed extension guides, or set BA_EXTENSIONS_DIR to the directory containing the extension.");
+
+    Some(BloodCompileError {
+        diagnostics: msg,
+        fix_hint: MISSING_EXT_FIX_HINT.to_owned(),
+    })
+}
+
+/// Discover installed extension Blood packages for `project_cwd` and run
+/// [`check_missing_extension_imports`].
+pub fn check_missing_extension_imports_in(
+    source: &str,
+    display_name: &str,
+    modules: &[(String, String)],
+    project_cwd: Option<&Path>,
+) -> Option<BloodCompileError> {
+    let ext_pkg_names: Vec<String> = discover_blood_ext_packages(project_cwd)
+        .into_iter()
+        .map(|p| p.package_name)
+        .collect();
+    check_missing_extension_imports(source, display_name, modules, &ext_pkg_names, project_cwd)
 }
 
 fn discover_blood_ext_packages(project_cwd: Option<&Path>) -> Vec<ba_ext::native_v2::BloodPackageSpec> {
@@ -975,6 +1147,15 @@ fn compile_or_cached_with_bin_and_modules(
         .map(|pkg| read_blood_package(&pkg.package_name, &pkg.package_dir))
         .collect::<Result<Vec<_>>>()?;
     let ext_pkg_names: Vec<String> = ext_pkgs.iter().map(|p| p.name.clone()).collect();
+    if let Some(err) = check_missing_extension_imports(
+        source,
+        display_name,
+        modules,
+        &ext_pkg_names,
+        project_cwd,
+    ) {
+        return Err(err.into());
+    }
     let combined_sdk_hex = combined_hash(base_sdk_hex, &ext_pkgs);
 
     let (prepared_source, entry_source, prepared_modules, artifact_hash) =
