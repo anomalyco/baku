@@ -520,12 +520,17 @@ fn cool_free_liquid_particles(
   if (abs(dt_p) < 0.05) { return; }
 
   let t_new = clamp(t_p - dt_p, -60.0, 120.0);
-  let actual_dt = t_p - t_new;
+  // Deposit only the exact temperature delta preserved by the 9-bit encoding so
+  // sub-LSB rounding can never inject phantom heat on repeated frames.
+  let encoded = encode_liq_temp(flags, t_new);
+  let t_quant = decode_liq_temp(encoded, cparams.thermal.x);
+  let actual_dt = t_p - t_quant;
+  if (encoded == flags || abs(actual_dt) <= 0.0) { return; }
   let m_q = p.pos_mass.w * cparams.phys.y;
   let heat_q = i32(round(m_q * 0.01 * actual_dt));
   if (heat_q != 0) {
     atomicAdd(&infil_heat[dst_idx], heat_q);
-    liq_particles[pid].c2_flags.w = bitcast<f32>(encode_liq_temp(flags, t_new));
+    liq_particles[pid].c2_flags.w = bitcast<f32>(encoded);
   }
 }
 

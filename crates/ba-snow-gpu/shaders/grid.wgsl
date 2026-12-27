@@ -23,6 +23,7 @@ fn add_wide(at: u32, value: f32) {
 @compute @workgroup_size(64)
 fn settle(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
   let slot = wg.x + wg.y * ROW;
+  if (slot >= min(atomicLoad(&counters[3]), frame.control.w)) { return; }
   let at = slot * 64u + li;
   let s = sums[at];
   if (s.w <= 0) {

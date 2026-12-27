@@ -2,11 +2,26 @@
 use bytemuck::{Pod, Zeroable};
 use wgpu::BufferUsages as Usage;
 
+use std::collections::{HashMap, HashSet};
+
+use glam::Vec3;
+
 use crate::{
     SnowMesh, SnowResult, SnowSolver,
     cover::{CoverSkirt, smootherstep},
-    solver::{At, Slot},
+    gpu::{poll_wait, write_chunked},
+    solver::{
+        At, COUNTERS, PARTICLE_GPU_BYTES, PackedParticle, Slot, TILE_BLOCKS, block_of_fixed,
+        tile_of_block,
+    },
 };
+
+/// Exact block halo needed around a macro-tile for bit-identical Surface Nets:
+/// `emit_triangles` (-1) + `classify`/`emit_vertices` (+1) + `relax` (±1) + `splat` (±1).
+const MESH_HALO_BLOCKS: u32 = 3;
+/// Soft batch size for slabbed meshing of host-paged scenes (at least one
+/// macro-tile is always meshed per batch, so this is never a hard ceiling).
+const SLAB_PARTICLE_TARGET: usize = 4_000_000;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -20,9 +35,56 @@ pub(crate) struct PackedVertex {
 
 #[derive(Default)]
 pub(crate) struct MeshCapacity {
+    brick_keys: u32,
     bricks: u32,
     vertices: u32,
     quads: u32,
+}
+
+/// Cached Surface Nets output for one `4^3`-block (`16^3`-cell) macro-tile.
+#[derive(Clone, Default)]
+pub(crate) struct CachedTileMesh {
+    /// Unique vertices referenced by `quads`, paired with their exact 45-bit global cube key.
+    vertices: Vec<(u64, PackedVertex)>,
+    /// Local 4-vertex quad indices `[q0, q1, q2, q3]`.
+    quads: Vec<[u32; 4]>,
+}
+
+/// Recovers the exact owning block coordinate and 45-bit global half-cell cube
+/// key from `PackedVertex::position` and the low-bit tag stored in `spare`.
+#[inline]
+fn decode_cube_key(v: &PackedVertex, origin: Vec3, dx: f32) -> ([u32; 3], u64) {
+    let cube = v.spare & 511;
+    let b_low = [
+        (v.spare >> 9) & 127,
+        (v.spare >> 16) & 127,
+        (v.spare >> 23) & 127,
+    ];
+    let inv = 0.25 / f64::from(dx);
+    let mut b = [0u32; 3];
+    for k in 0..3 {
+        let approx = ((f64::from(v.position[k]) - f64::from(origin[k])) * inv).floor() as i64;
+        let diff = (i64::from(b_low[k]) - approx).rem_euclid(128);
+        let adj = if diff > 64 { diff - 128 } else { diff };
+        b[k] = (approx + adj).max(0) as u32;
+    }
+    let key = (u64::from(b[0]) << 33)
+        | (u64::from(b[1]) << 21)
+        | (u64::from(b[2]) << 9)
+        | u64::from(cube);
+    (b, key)
+}
+
+/// True when a global cube can be referenced across a macro-tile boundary
+/// (`emit_triangles` only reaches into `b - 1`, so only the `+7` face of a
+/// macro-tile is ever shared with a neighbouring tile).
+#[inline]
+fn is_shared_tile_cube(key: u64) -> bool {
+    let mask = u64::from(TILE_BLOCKS - 1);
+    let bz = (key >> 9) & mask;
+    let by = (key >> 21) & mask;
+    let bx = (key >> 33) & mask;
+    bx == mask || by == mask || bz == mask
 }
 
 fn octahedral(bits: u32) -> [f32; 3] {
@@ -831,45 +893,38 @@ pub fn apply_boundary_skirt(mesh: &mut SnowMesh, skirt: &CoverSkirt, cell: f32) 
 }
 
 impl SnowSolver {
-    fn grow_mesh(&mut self, bricks: u32, vertices: u32, quads: u32) -> SnowResult<()> {
-        let c = &mut self.mesh_capacity;
-        let (had_bricks, had_vertices, had_quads) = (c.bricks, c.vertices, c.quads);
-        c.bricks = c.bricks.max(bricks);
-        c.vertices = c.vertices.max(vertices);
-        c.quads = c.quads.max(quads);
-        let (b, v, q) = (
-            u64::from(c.bricks),
-            u64::from(c.vertices),
-            u64::from(c.quads),
-        );
-        if b > u64::from(had_bricks) {
-            self.put(Slot::BrickKeys, "snow bricks", (b + 1) * 4, Usage::empty())?;
-            self.put(Slot::Field, "snow field", b * 2048, Usage::empty())?;
-            self.put(
-                Slot::RoughField,
-                "snow rough field",
-                b * 4096,
-                Usage::empty(),
-            )?;
-            self.put(Slot::BrickInfo, "snow brick info", b * 72, Usage::empty())?;
-            self.put(
-                Slot::BrickChunks,
-                "snow brick chunks",
-                (b / 256 + 2) * 8,
-                Usage::empty(),
-            )?;
-            let pages = self.page_count()? * 4;
-            self.put(Slot::Bricks, "snow brick pages", pages, Usage::empty())?;
+    /// Destroys all transient GPU mesher buffers immediately.
+    pub(crate) fn release_mesh_scratch(&mut self) {
+        for slot in [
+            Slot::Bricks,
+            Slot::BrickKeys,
+            Slot::BrickInfo,
+            Slot::BrickChunks,
+            Slot::Field,
+            Slot::RoughField,
+            Slot::Totals,
+            Slot::MeshArgs,
+            Slot::Vertices,
+            Slot::Triangles,
+        ] {
+            self.remove_slot(slot);
         }
-        if v > u64::from(had_vertices) {
-            self.put(Slot::Vertices, "snow vertices", v * 32, Usage::empty())?;
-        }
-        if q > u64::from(had_quads) {
-            self.put(Slot::Triangles, "snow triangles", q * 24, Usage::empty())?;
-        }
+        self.mesh_capacity = MeshCapacity::default();
+    }
+
+    fn ensure_mesh_claim_buffers(&mut self, min_keys: u32) -> SnowResult<()> {
         if !self.buffers.contains_key(&Slot::Totals) {
             self.put(Slot::Totals, "snow mesh totals", 16, Usage::empty())?;
             self.put(Slot::MeshArgs, "snow mesh args", 64, Usage::INDIRECT)?;
+        }
+        if !self.buffers.contains_key(&Slot::Bricks) {
+            let pages = self.page_count()? * 4;
+            self.put(Slot::Bricks, "snow brick pages", pages, Usage::empty())?;
+        }
+        if min_keys > self.mesh_capacity.brick_keys {
+            let k = u64::from(min_keys);
+            self.put(Slot::BrickKeys, "snow bricks", (k + 1) * 4, Usage::empty())?;
+            self.mesh_capacity.brick_keys = min_keys;
         }
         Ok(())
     }
@@ -877,6 +932,7 @@ impl SnowSolver {
     /// Writes per-particle `[wetness, stain_amount, stain_r, stain_g, stain_b]`
     /// (enabling coupling buffers if needed) for deterministic seeding and tests.
     pub fn write_wet_stain(&mut self, values: &[[f32; 5]]) -> SnowResult<()> {
+        self.page_in_all()?;
         if values.len() != self.particles as usize {
             return Err(crate::SnowError::InvalidConfig(format!(
                 "wet_stain length {} does not match particle count {}",
@@ -905,10 +961,191 @@ impl SnowSolver {
         Ok(())
     }
 
+    fn ensure_mesh_field_buffers(&mut self, need_bricks: u32) -> SnowResult<()> {
+        if need_bricks <= self.mesh_capacity.bricks {
+            return Ok(());
+        }
+        let target = need_bricks.saturating_add(need_bricks / 8).saturating_add(64);
+        let b = u64::from(target);
+        // Free all old field scratch together before allocating larger buffers.
+        let mut freed = 0u64;
+        for slot in [
+            Slot::Field,
+            Slot::RoughField,
+            Slot::BrickInfo,
+            Slot::BrickChunks,
+        ] {
+            freed += self.remove_slot(slot);
+        }
+        if freed >= 64 * 1024 * 1024 {
+            poll_wait(&self.ctx);
+        }
+        self.put(Slot::Field, "snow field", b * 2048, Usage::empty())?;
+        self.put(
+            Slot::RoughField,
+            "snow rough field",
+            b * 4096,
+            Usage::empty(),
+        )?;
+        self.put(Slot::BrickInfo, "snow brick info", b * 72, Usage::empty())?;
+        self.put(
+            Slot::BrickChunks,
+            "snow brick chunks",
+            (b / 256 + 2) * 8,
+            Usage::empty(),
+        )?;
+        self.mesh_capacity.bricks = target;
+        Ok(())
+    }
+
+    fn ensure_mesh_output_buffers(&mut self, need_verts: u32, need_quads: u32) -> SnowResult<()> {
+        if need_verts > self.mesh_capacity.vertices {
+            let target = need_verts.saturating_add(need_verts / 8).saturating_add(64);
+            self.put(
+                Slot::Vertices,
+                "snow vertices",
+                u64::from(target) * 32,
+                Usage::empty(),
+            )?;
+            self.mesh_capacity.vertices = target;
+        }
+        if need_quads > self.mesh_capacity.quads {
+            let target = need_quads.saturating_add(need_quads / 8).saturating_add(64);
+            self.put(
+                Slot::Triangles,
+                "snow triangles",
+                u64::from(target) * 24,
+                Usage::empty(),
+            )?;
+            self.mesh_capacity.quads = target;
+        }
+        Ok(())
+    }
+
+    /// Runs Surface Nets on the currently binned GPU-resident particles using
+    /// exact-count allocation and interior-brick culling. Returns `(vertices,
+    /// quads)` byte counts written into `Slot::Vertices` / `Slot::Triangles`.
+    fn run_mesh_resident(&mut self, blocks: u32) -> SnowResult<(u32, u32)> {
+        if blocks == 0 {
+            return Ok((0, 0));
+        }
+        let initial_keys = if self.mesh_capacity.brick_keys == 0 {
+            blocks.saturating_add(512)
+        } else {
+            self.mesh_capacity.brick_keys
+        };
+        self.ensure_mesh_claim_buffers(initial_keys)?;
+
+        let block_groups = blocks.div_ceil(64).max(1);
+        use At::*;
+        let need_bricks = loop {
+            let mut encoder = self.ctx.device.create_command_encoder(&Default::default());
+            encoder.clear_buffer(&self.buffers[&Slot::Bricks], 0, None);
+            self.record(
+                &mut encoder,
+                "bricks",
+                &[
+                    ("mesh.begin", Once),
+                    ("mesh.mark_full", Groups(block_groups)),
+                    ("mesh.mark_interior", Groups(block_groups)),
+                    ("mesh.claim", Groups(block_groups)),
+                ],
+                0,
+            );
+            self.ctx.queue.submit([encoder.finish()]);
+            let t = self
+                .ctx
+                .read_buffer_typed::<u32>(&self.buffers[&Slot::Totals], 4)?;
+            if t[0] > self.mesh_capacity.brick_keys {
+                let grown = t[0].saturating_add(t[0] / 8).saturating_add(64);
+                self.ensure_mesh_claim_buffers(grown)?;
+                continue;
+            }
+            break t[0];
+        };
+        if need_bricks == 0 {
+            return Ok((0, 0));
+        }
+        self.ensure_mesh_field_buffers(need_bricks)?;
+
+        if let Some(clock) = &self.clock {
+            clock.begin();
+        }
+        let mut encoder = self.ctx.device.create_command_encoder(&Default::default());
+        self.record(
+            &mut encoder,
+            "bricks",
+            &[("mesh.plan", Once), ("mesh.number", Mesh(1))],
+            0,
+        );
+        self.record(
+            &mut encoder,
+            "splat",
+            &[("mesh.splat", Mesh(0)), ("mesh.relax", Mesh(0))],
+            0,
+        );
+        self.record(
+            &mut encoder,
+            "surface",
+            &[
+                ("mesh.classify", Mesh(0)),
+                ("mesh.scan_chunk", Mesh(2)),
+                ("mesh.scan_top", Once),
+                ("mesh.scan_finish", Mesh(1)),
+            ],
+            0,
+        );
+        if let Some(clock) = &self.clock {
+            clock.resolve(&mut encoder);
+        }
+        self.ctx.queue.submit([encoder.finish()]);
+        let t = self
+            .ctx
+            .read_buffer_typed::<u32>(&self.buffers[&Slot::Totals], 4)?;
+        let (need_verts, need_quads) = (t[1], t[2]);
+        if need_verts == 0 || need_quads == 0 {
+            return Ok((0, 0));
+        }
+        self.ensure_mesh_output_buffers(need_verts, need_quads)?;
+
+        let mut encoder = self.ctx.device.create_command_encoder(&Default::default());
+        if self.coupling.is_some() {
+            self.encode_emit_vertices_coupled(&mut encoder);
+            self.record(
+                &mut encoder,
+                "surface",
+                &[("mesh.emit_triangles", Mesh(0))],
+                0,
+            );
+        } else {
+            self.record(
+                &mut encoder,
+                "surface",
+                &[
+                    ("mesh.emit_vertices", Mesh(0)),
+                    ("mesh.emit_triangles", Mesh(0)),
+                ],
+                0,
+            );
+        }
+        self.ctx.queue.submit([encoder.finish()]);
+        if let Some(clock) = &self.clock {
+            self.stats
+                .timings
+                .retain(|(l, _)| !matches!(*l, "bricks" | "splat" | "surface"));
+            self.stats.timings.extend(clock.read(&self.ctx)?);
+        }
+        self.record_peak_vram();
+        Ok((need_verts, need_quads))
+    }
+
     /// Extracts the snow surface of the current frame.
     pub fn mesh(&mut self) -> SnowResult<SnowMesh> {
-        if self.particles == 0 {
+        if self.particles == 0 && self.parked.is_empty() {
             return Ok(SnowMesh::default());
+        }
+        if !self.parked.is_empty() {
+            return self.mesh_paged();
         }
         if !self.sorted {
             self.sort_all()?;
@@ -918,113 +1155,428 @@ impl SnowSolver {
             // otherwise only written on `step_frame()`; populate it on frame 0.
             self.prepare_air(0)?;
         }
-        let blocks = self.stats.blocks;
-        if self.mesh_capacity.bricks == 0 {
-            self.grow_mesh(blocks * 5 + 512, blocks * 90 + 4096, blocks * 90 + 4096)?;
+        let blocks = self.gpu_blocks;
+        let (verts, quads) = self.run_mesh_resident(blocks)?;
+        if verts == 0 || quads == 0 {
+            return Ok(SnowMesh::default());
         }
-        loop {
-            if let Some(clock) = &self.clock {
-                clock.begin();
-            }
-            let mut encoder = self.ctx.device.create_command_encoder(&Default::default());
-            let forget = [
-                self.mesh_capacity.bricks.div_ceil(64),
-                1,
-                1,
-                0,
-                blocks.div_ceil(64),
-                1,
-                1,
-                0,
-            ];
-            use At::*;
-            self.record(
-                &mut encoder,
-                "bricks",
-                &[
-                    ("mesh.forget", Groups(forget[0])),
-                    ("mesh.begin", Once),
-                    ("mesh.claim", Groups(forget[4])),
-                    ("mesh.plan", Once),
-                    ("mesh.number", Mesh(1)),
-                ],
-                0,
-            );
-            self.record(
-                &mut encoder,
-                "splat",
-                &[("mesh.splat", Mesh(0)), ("mesh.relax", Mesh(0))],
-                0,
-            );
-            if self.coupling.is_some() {
-                self.record(
-                    &mut encoder,
-                    "surface",
-                    &[
-                        ("mesh.classify", Mesh(0)),
-                        ("mesh.scan_chunk", Mesh(2)),
-                        ("mesh.scan_top", Once),
-                        ("mesh.scan_finish", Mesh(1)),
-                    ],
-                    0,
-                );
-                self.encode_emit_vertices_coupled(&mut encoder);
-                self.record(
-                    &mut encoder,
-                    "surface",
-                    &[("mesh.emit_triangles", Mesh(0))],
-                    0,
-                );
-            } else {
-                self.record(
-                    &mut encoder,
-                    "surface",
-                    &[
-                        ("mesh.classify", Mesh(0)),
-                        ("mesh.scan_chunk", Mesh(2)),
-                        ("mesh.scan_top", Once),
-                        ("mesh.scan_finish", Mesh(1)),
-                        ("mesh.emit_vertices", Mesh(0)),
-                        ("mesh.emit_triangles", Mesh(0)),
-                    ],
-                    0,
-                );
-            }
-            if let Some(clock) = &self.clock {
-                clock.resolve(&mut encoder);
-            }
-            self.ctx.queue.submit([encoder.finish()]);
-            let t = self
+        let (v, i) = (u64::from(verts) * 32, u64::from(quads) * 24);
+        let sources = [
+            (&self.buffers[&Slot::Vertices], v),
+            (&self.buffers[&Slot::Triangles], i),
+        ];
+        let with_stain = self.coupling.is_some();
+        let cell = self.config.cell;
+        let mut mesh = self.staging.read(&self.ctx, &sources, |bytes| {
+            let (vertices, indices) = bytes.split_at(v as usize);
+            unpack(bytemuck::cast_slice(vertices), indices, with_stain)
+        })?;
+        refine_mesh(&mut mesh, cell, with_stain);
+        self.refresh_stats_memory();
+        Ok(mesh)
+    }
+
+    /// Extracts a watertight full-domain surface when sleeping macro-tiles are
+    /// parked in host RAM, meshing only dirty tiles (with an exact 3-block
+    /// particle halo) in bounded-VRAM batches and stitching shared boundary
+    /// cubes by their exact 45-bit global cube key.
+    fn mesh_paged(&mut self) -> SnowResult<SnowMesh> {
+        let saved_particles = self.particles;
+        let saved_gpu_blocks = self.gpu_blocks;
+        let saved_sorted = self.sorted;
+        let saved_counters = self
+            .ctx
+            .read_buffer_typed::<u32>(&self.buffers[&Slot::Counters], COUNTERS as usize)?;
+        let saved_active_keys = if saved_sorted && self.stats.active_blocks > 0 {
+            self.ctx.read_buffer_typed::<u32>(
+                &self.buffers[&Slot::FullKeys],
+                self.stats.active_blocks as usize,
+            )?
+        } else {
+            Vec::new()
+        };
+
+        // Read back the compact GPU-resident active window and group by tile.
+        let mut resident_raw: Vec<(PackedParticle, [f32; 4])> =
+            Vec::with_capacity(saved_particles as usize);
+        let mut resident_by_tile: HashMap<[u32; 3], Vec<usize>> = HashMap::new();
+        let mut resident_bounds: HashMap<[u32; 3], ([u32; 3], [u32; 3])> = HashMap::new();
+        if saved_particles > 0 {
+            let n = saved_particles as usize;
+            let p = self.particle_side;
+            let pl = self
                 .ctx
-                .read_buffer_typed::<u32>(&self.buffers[&Slot::Totals], 4)?;
-            if t[0] > self.mesh_capacity.bricks
-                || t[1] > self.mesh_capacity.vertices
-                || t[2] > self.mesh_capacity.quads
+                .read_buffer_typed::<[u32; 4]>(&self.buffers[&Slot::Place(p)], n)?;
+            let sa = self
+                .ctx
+                .read_buffer_typed::<[f32; 4]>(&self.buffers[&Slot::StrainA(p)], n)?;
+            let sb = self
+                .ctx
+                .read_buffer_typed::<[f32; 4]>(&self.buffers[&Slot::StrainB(p)], n)?;
+            let mo = self
+                .ctx
+                .read_buffer_typed::<[f32; 4]>(&self.buffers[&Slot::Motion(p)], n)?;
+            for i in 0..n {
+                let pk = PackedParticle {
+                    place: pl[i],
+                    strain_a: sa[i],
+                    strain_b: sb[i],
+                };
+                let blk = block_of_fixed(pk.place);
+                let t = tile_of_block(blk);
+                resident_by_tile.entry(t).or_default().push(i);
+                let e = resident_bounds.entry(t).or_insert((blk, blk));
+                for k in 0..3 {
+                    e.0[k] = e.0[k].min(blk[k]);
+                    e.1[k] = e.1[k].max(blk[k]);
+                }
+                resident_raw.push((pk, mo[i]));
+            }
+        }
+
+        // Candidate mesh tiles: every tile within 1 block of any occupied block.
+        let mut candidates: HashSet<[u32; 3]> = HashSet::new();
+        let pages = self.pages;
+        let mut add_candidates = |blo: [u32; 3], bhi: [u32; 3]| {
+            let tlo = [0, 1, 2].map(|k| blo[k].saturating_sub(1) / TILE_BLOCKS);
+            let thi = [0, 1, 2].map(|k| (bhi[k] + 1).min(pages[k] - 1) / TILE_BLOCKS);
+            for z in tlo[2]..=thi[2] {
+                for y in tlo[1]..=thi[1] {
+                    for x in tlo[0]..=thi[0] {
+                        candidates.insert([x, y, z]);
+                    }
+                }
+            }
+        };
+        for tile in self.parked.values() {
+            if !tile.particles.is_empty() {
+                add_candidates(tile.block_min, tile.block_max);
+            }
+        }
+        for &(blo, bhi) in resident_bounds.values() {
+            add_candidates(blo, bhi);
+        }
+        self.tile_mesh_cache.retain(|t, _| candidates.contains(t));
+
+        let mut dirty: Vec<[u32; 3]> = candidates
+            .iter()
+            .copied()
+            .filter(|t| !self.tile_mesh_cache.contains_key(t))
+            .collect();
+        dirty.sort_unstable();
+
+        if !dirty.is_empty() {
+            let tile_count = |t: &[u32; 3],
+                              parked: &HashMap<[u32; 3], crate::solver::ParkedTile>|
+             -> usize {
+                parked.get(t).map_or(0, |p| p.particles.len())
+                    + resident_by_tile.get(t).map_or(0, Vec::len)
+            };
+
+            let mut idx = 0usize;
+            while idx < dirty.len() {
+                let mut batch: Vec<[u32; 3]> = Vec::new();
+                let mut batch_set: HashSet<[u32; 3]> = HashSet::new();
+                let mut est = 0usize;
+                let mut batch_blo = [u32::MAX; 3];
+                let mut batch_bhi = [0u32; 3];
+                while idx < dirty.len() {
+                    let t = dirty[idx];
+                    let c = tile_count(&t, &self.parked);
+                    if !batch.is_empty() && est + c > SLAB_PARTICLE_TARGET {
+                        break;
+                    }
+                    // Keep batches spatially compact along X so the 3-block halo stays small.
+                    if let Some(first) = batch.first()
+                        && t[0] > first[0] + 2
+                        && est > SLAB_PARTICLE_TARGET / 4
+                    {
+                        break;
+                    }
+                    batch.push(t);
+                    batch_set.insert(t);
+                    for k in 0..3 {
+                        batch_blo[k] = batch_blo[k].min(t[k] * TILE_BLOCKS);
+                        batch_bhi[k] = batch_bhi[k].max(t[k] * TILE_BLOCKS + TILE_BLOCKS - 1);
+                    }
+                    est += c;
+                    idx += 1;
+                }
+
+                // Collect all tiles in `batch` plus their 1-ring neighbours.
+                let mut halo_tiles: HashSet<[u32; 3]> = HashSet::new();
+                for &t in &batch {
+                    for dz in -1i32..=1 {
+                        let Some(z) = t[2].checked_add_signed(dz) else {
+                            continue;
+                        };
+                        for dy in -1i32..=1 {
+                            let Some(y) = t[1].checked_add_signed(dy) else {
+                                continue;
+                            };
+                            for dx in -1i32..=1 {
+                                let Some(x) = t[0].checked_add_signed(dx) else {
+                                    continue;
+                                };
+                                halo_tiles.insert([x, y, z]);
+                            }
+                        }
+                    }
+                }
+                let hlo = batch_blo.map(|v| v.saturating_sub(MESH_HALO_BLOCKS));
+                let hhi = batch_bhi.map(|v| v.saturating_add(MESH_HALO_BLOCKS));
+                let in_halo = |b: [u32; 3]| {
+                    b[0] >= hlo[0]
+                        && b[0] <= hhi[0]
+                        && b[1] >= hlo[1]
+                        && b[1] <= hhi[1]
+                        && b[2] >= hlo[2]
+                        && b[2] <= hhi[2]
+                };
+
+                let mut pl = Vec::new();
+                let mut sa = Vec::new();
+                let mut sb = Vec::new();
+                let mut mo = Vec::new();
+                let mut sorted_halo: Vec<[u32; 3]> = halo_tiles.into_iter().collect();
+                sorted_halo.sort_unstable();
+                for t in sorted_halo {
+                    let is_core = batch_set.contains(&t);
+                    if let Some(pt) = self.parked.get(&t) {
+                        for pk in &pt.particles {
+                            if is_core || in_halo(block_of_fixed(pk.place)) {
+                                pl.push(pk.place);
+                                sa.push(pk.strain_a);
+                                sb.push(pk.strain_b);
+                                mo.push([0.0f32; 4]);
+                            }
+                        }
+                    }
+                    if let Some(indices) = resident_by_tile.get(&t) {
+                        for &ri in indices {
+                            let (ref pk, vel) = resident_raw[ri];
+                            if is_core || in_halo(block_of_fixed(pk.place)) {
+                                pl.push(pk.place);
+                                sa.push(pk.strain_a);
+                                sb.push(pk.strain_b);
+                                mo.push(vel);
+                            }
+                        }
+                    }
+                }
+
+                for &t in &batch {
+                    self.tile_mesh_cache.insert(t, CachedTileMesh::default());
+                }
+                if pl.is_empty() {
+                    continue;
+                }
+
+                let count = pl.len() as u32;
+                self.particles = 0;
+                if count > self.particle_capacity {
+                    self.resize_particles(count.saturating_add(count / 8))?;
+                }
+                let side = self.particle_side;
+                write_chunked(
+                    &self.ctx,
+                    &self.buffers[&Slot::Place(side)],
+                    0,
+                    bytemuck::cast_slice(&pl),
+                );
+                write_chunked(
+                    &self.ctx,
+                    &self.buffers[&Slot::StrainA(side)],
+                    0,
+                    bytemuck::cast_slice(&sa),
+                );
+                write_chunked(
+                    &self.ctx,
+                    &self.buffers[&Slot::StrainB(side)],
+                    0,
+                    bytemuck::cast_slice(&sb),
+                );
+                write_chunked(
+                    &self.ctx,
+                    &self.buffers[&Slot::Motion(side)],
+                    0,
+                    bytemuck::cast_slice(&mo),
+                );
+                drop((pl, sa, sb, mo));
+                let mut zero_c = [0u32; COUNTERS as usize];
+                zero_c[0] = count;
+                self.ctx.queue.write_buffer(
+                    &self.buffers[&Slot::Counters],
+                    0,
+                    bytemuck::cast_slice(&zero_c),
+                );
+                self.particles = count;
+                let slab_blocks = self.bin_only_for_mesh()?;
+                let (verts, quads) = self.run_mesh_resident(slab_blocks)?;
+                if verts == 0 || quads == 0 {
+                    continue;
+                }
+                let (vb, ib) = (u64::from(verts) * 32, u64::from(quads) * 24);
+                let sources = [
+                    (&self.buffers[&Slot::Vertices], vb),
+                    (&self.buffers[&Slot::Triangles], ib),
+                ];
+                let (packed_verts, raw_indices): (Vec<PackedVertex>, Vec<u32>) =
+                    self.staging.read(&self.ctx, &sources, |bytes| {
+                        let (vs, is) = bytes.split_at(vb as usize);
+                        (
+                            bytemuck::cast_slice::<u8, PackedVertex>(vs).to_vec(),
+                            bytemuck::cast_slice::<u8, u32>(is).to_vec(),
+                        )
+                    })?;
+
+                let origin = self.origin;
+                let dx = self.config.cell;
+                let decoded: Vec<([u32; 3], u64)> = packed_verts
+                    .iter()
+                    .map(|v| decode_cube_key(v, origin, dx))
+                    .collect();
+
+                let mut local_maps: HashMap<[u32; 3], HashMap<u32, u32>> = HashMap::new();
+                for &[q0, q1, q2, _, _, q3] in raw_indices.as_chunks::<6>().0 {
+                    let owner = tile_of_block(decoded[q0 as usize].0);
+                    if !batch_set.contains(&owner) {
+                        continue;
+                    }
+                    let entry = self.tile_mesh_cache.entry(owner).or_default();
+                    let lmap = local_maps.entry(owner).or_default();
+                    let mut quad = [0u32; 4];
+                    for (slot, vi) in [q0, q1, q2, q3].into_iter().enumerate() {
+                        let li = *lmap.entry(vi).or_insert_with(|| {
+                            let id = entry.vertices.len() as u32;
+                            entry
+                                .vertices
+                                .push((decoded[vi as usize].1, packed_verts[vi as usize]));
+                            id
+                        });
+                        quad[slot] = li;
+                    }
+                    entry.quads.push(quad);
+                }
+            }
+
+            // Restore the GPU-resident active window and counters intact.
+            self.particles = 0;
+            let target = self.effective_tile_vram_target();
+            if saved_particles > self.particle_capacity {
+                self.resize_particles(saved_particles)?;
+            } else if self.particle_capacity > saved_particles.saturating_mul(2).max(4096)
+                && u64::from(self.particle_capacity).saturating_mul(PARTICLE_GPU_BYTES) > target
             {
-                let more = |n: u32| n.saturating_add(n / 3);
-                self.grow_mesh(more(t[0]), more(t[1]), more(t[2]))?;
+                self.resize_particles(
+                    saved_particles
+                        .saturating_add(saved_particles / 4)
+                        .max(256),
+                )?;
+            }
+            if saved_particles > 0 {
+                let n = resident_raw.len();
+                let mut pl = Vec::with_capacity(n);
+                let mut sa = Vec::with_capacity(n);
+                let mut sb = Vec::with_capacity(n);
+                let mut mo = Vec::with_capacity(n);
+                for (pk, vel) in &resident_raw {
+                    pl.push(pk.place);
+                    sa.push(pk.strain_a);
+                    sb.push(pk.strain_b);
+                    mo.push(*vel);
+                }
+                let side = self.particle_side;
+                write_chunked(
+                    &self.ctx,
+                    &self.buffers[&Slot::Place(side)],
+                    0,
+                    bytemuck::cast_slice(&pl),
+                );
+                write_chunked(
+                    &self.ctx,
+                    &self.buffers[&Slot::StrainA(side)],
+                    0,
+                    bytemuck::cast_slice(&sa),
+                );
+                write_chunked(
+                    &self.ctx,
+                    &self.buffers[&Slot::StrainB(side)],
+                    0,
+                    bytemuck::cast_slice(&sb),
+                );
+                write_chunked(
+                    &self.ctx,
+                    &self.buffers[&Slot::Motion(side)],
+                    0,
+                    bytemuck::cast_slice(&mo),
+                );
+            }
+            self.ctx.queue.write_buffer(
+                &self.buffers[&Slot::Counters],
+                0,
+                bytemuck::cast_slice(&saved_counters),
+            );
+            self.particles = saved_particles;
+            self.gpu_blocks = saved_gpu_blocks;
+            if saved_sorted {
+                self.remember_active_tile_ranges(&saved_active_keys);
+            }
+            self.sorted = false;
+            self.refresh_stats_memory();
+        }
+
+        // Stitch all cached macro-tile meshes in deterministic tile order.
+        let mut tile_keys: Vec<[u32; 3]> = self.tile_mesh_cache.keys().copied().collect();
+        tile_keys.sort_unstable();
+        let mut est_verts = 0usize;
+        let mut est_quads = 0usize;
+        for t in &tile_keys {
+            let cm = &self.tile_mesh_cache[t];
+            est_verts += cm.vertices.len();
+            est_quads += cm.quads.len();
+        }
+        if est_quads == 0 {
+            return Ok(SnowMesh::default());
+        }
+        let mut all_verts: Vec<PackedVertex> = Vec::with_capacity(est_verts);
+        let mut all_indices: Vec<u32> = Vec::with_capacity(est_quads * 6);
+        let mut shared: HashMap<u64, u32> = HashMap::new();
+        let mut remap: Vec<u32> = Vec::new();
+        for t in tile_keys {
+            let cm = &self.tile_mesh_cache[&t];
+            if cm.quads.is_empty() {
                 continue;
             }
-            if let Some(clock) = &self.clock {
-                self.stats
-                    .timings
-                    .retain(|(l, _)| !matches!(*l, "bricks" | "splat" | "surface"));
-                self.stats.timings.extend(clock.read(&self.ctx)?);
+            remap.clear();
+            remap.reserve(cm.vertices.len());
+            for &(cube_key, pv) in &cm.vertices {
+                let gi = if is_shared_tile_cube(cube_key) {
+                    *shared.entry(cube_key).or_insert_with(|| {
+                        let id = all_verts.len() as u32;
+                        all_verts.push(pv);
+                        id
+                    })
+                } else {
+                    let id = all_verts.len() as u32;
+                    all_verts.push(pv);
+                    id
+                };
+                remap.push(gi);
             }
-            let (v, i) = (u64::from(t[1]) * 32, u64::from(t[2]) * 24);
-            let sources = [
-                (&self.buffers[&Slot::Vertices], v),
-                (&self.buffers[&Slot::Triangles], i),
-            ];
-            let with_stain = self.coupling.is_some();
-            let cell = self.config.cell;
-            let mut mesh = self.staging.read(&self.ctx, &sources, |bytes| {
-                let (vertices, indices) = bytes.split_at(v as usize);
-                unpack(bytemuck::cast_slice(vertices), indices, with_stain)
-            })?;
-            refine_mesh(&mut mesh, cell, with_stain);
-            return Ok(mesh);
+            for &[q0, q1, q2, q3] in &cm.quads {
+                let (a, b, c, d) = (
+                    remap[q0 as usize],
+                    remap[q1 as usize],
+                    remap[q2 as usize],
+                    remap[q3 as usize],
+                );
+                all_indices.extend_from_slice(&[a, b, c, a, c, d]);
+            }
         }
+        let mut mesh = unpack(&all_verts, bytemuck::cast_slice(&all_indices), false);
+        refine_mesh(&mut mesh, self.config.cell, false);
+        Ok(mesh)
     }
 }
 

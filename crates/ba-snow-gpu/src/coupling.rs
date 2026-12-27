@@ -883,6 +883,7 @@ impl SnowSolver {
         if self.coupling.is_some() {
             return Ok(());
         }
+        self.page_in_all()?;
         let gpu = CouplingGpu::new(&self.ctx, &self.substeps_layout)?;
         let cap = self.particle_capacity.max(1);
         let bytes = u64::from(cap) * 16;

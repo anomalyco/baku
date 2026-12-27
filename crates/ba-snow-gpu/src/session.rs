@@ -6,6 +6,7 @@ use glam::Vec3;
 
 use crate::{
     SnowConfig, SnowError, SnowFrame, SnowParticle, SnowResult, SnowSolver, SnowStats,
+    SnowVramStats,
     air::{AirField, PowderConfig, SnowfallConfig, WindConfig},
     cover::{CoverConfig, CoverSkirt, Receiver, sample_cover_with_skirt},
 };
@@ -54,7 +55,12 @@ pub struct SnowSceneConfig {
 }
 
 impl Volume {
-    fn sample(&self, spacing: f32) -> SnowResult<Vec<SnowParticle>> {
+    fn sample_chunked(
+        &self,
+        spacing: f32,
+        mut emit: impl FnMut(&[SnowParticle]) -> SnowResult<()>,
+    ) -> SnowResult<()> {
+        const BATCH: usize = 2_000_000;
         let (min, max) = match &self.shape {
             VolumeShape::Box { min, max } => (Vec3::from(*min), Vec3::from(*max)),
             VolumeShape::Ball { center, radius } => (
@@ -83,7 +89,9 @@ impl Volume {
             _ => None,
         };
         let n = (extent / spacing).ceil().as_uvec3();
-        let mut out = Vec::new();
+        let est = (u64::from(n.x) * u64::from(n.y) * u64::from(n.z)).min(BATCH as u64) as usize;
+        let mut out = Vec::with_capacity(est);
+        let mut total = 0u64;
         for z in 0..n.z {
             for y in 0..n.y {
                 for x in 0..n.x {
@@ -110,16 +118,24 @@ impl Volume {
                             },
                             ..Zeroable::zeroed()
                         });
+                        total += 1;
+                        if out.len() >= BATCH {
+                            emit(&out)?;
+                            out.clear();
+                        }
                     }
                 }
             }
         }
-        if out.is_empty() {
+        if total == 0 {
             return Err(SnowError::InvalidGeometry(format!(
                 "snow volume is thinner than the {spacing} m particle pitch"
             )));
         }
-        Ok(out)
+        if !out.is_empty() {
+            emit(&out)?;
+        }
+        Ok(())
     }
 }
 
@@ -137,6 +153,9 @@ impl SnowSession {
 
     pub fn with_context(ctx: Arc<GpuContext>, config: SnowSceneConfig) -> SnowResult<Self> {
         let mut solver = SnowSolver::with_context(ctx, config.solver.clone())?;
+        if config.wind.is_some() || config.fall.is_some() || config.powder.is_some() {
+            solver.disable_tile_paging()?;
+        }
         let spacing = config.solver.spacing();
         let mut skirts = Vec::new();
         for cover in &config.covers {
@@ -156,7 +175,7 @@ impl SnowSession {
             }
         }
         for volume in &config.volumes {
-            solver.add(&volume.sample(spacing)?, volume.at_rest)?;
+            volume.sample_chunked(spacing, |chunk| solver.add(chunk, volume.at_rest))?;
         }
         let air = AirField::new(&mut solver, config.wind, config.fall, config.powder)?;
         Ok(Self {
@@ -182,6 +201,22 @@ impl SnowSession {
 
     pub fn solver_mut(&mut self) -> &mut SnowSolver {
         &mut self.solver
+    }
+
+    /// Current GPU buffer bytes owned by the solver.
+    pub fn vram_bytes(&self) -> u64 {
+        self.solver.vram_bytes()
+    }
+
+    /// Detailed GPU/host memory breakdown of the solver.
+    pub fn vram_stats(&self) -> SnowVramStats {
+        self.solver.vram_stats()
+    }
+
+    /// Immediately destroys transient mesher and staging GPU buffers (and
+    /// shrinks the active grid when all snow is asleep).
+    pub fn release_scratch(&mut self) {
+        self.solver.release_scratch();
     }
 
     pub fn step(&mut self) -> SnowResult<SnowStats> {

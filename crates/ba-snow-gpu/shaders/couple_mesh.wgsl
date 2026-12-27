@@ -31,6 +31,8 @@ struct Vertex {
   spare: u32,
 };
 
+const INSIDE_BIT: u32 = 0x20000000u;
+const RADIUS: f32 = 0.3;
 const AIR: f32 = 1.0;
 const WG: u32 = 128u;
 
@@ -49,6 +51,7 @@ fn cell_range(b: vec3<u32>, c: vec3<i32>) -> vec2<u32> {
 fn sample_at(b: vec3<u32>, s: vec3<i32>) -> f32 {
   let n = vec3<u32>(s + 8);
   let slot = atomicLoad(&bricks[page_of(b + (n >> vec3(3u)) - 1u, frame.pages.xyz)]);
+  if ((slot & INSIDE_BIT) != 0u) { return -RADIUS; }
   if (slot == 0u || slot > brick_capacity()) { return AIR; }
   let l = n & vec3(7u);
   return field[(slot - 1u) * 512u + l.x + 8u * (l.y + 8u * l.z)];

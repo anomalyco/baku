@@ -86,6 +86,7 @@ fn advance_coupled(
   @builtin(local_invocation_index) li: u32,
 ) {
   let slot = wg.x + wg.y * ROW;
+  if (slot >= frame.control.w) { return; }
   let block = blocks[slot];
   load_tile(slot, li);
   workgroupBarrier();
@@ -117,7 +118,8 @@ fn advance_coupled(
     let extra_wet = clamp(wg_cur.x - m.limits.y, 0.0, 1.0);
     let glaze_cur = wg_cur.y;
     let melt_cur = unpack2x16unorm(bitcast<u32>(ws_cur.w)).y;
-    if (awake) {
+    let p_awake = awake && (attr & FROZEN) == 0u;
+    if (p_awake) {
       if ((attr & FRESH) != 0u) {
         v = sa.xyz / frame.unit.y;
         e = Sym(vec3(0.0), vec3(0.0));
@@ -148,7 +150,7 @@ fn advance_coupled(
       p = clamp(p, vec3(7.0) - first, vec3<f32>(frame.pages.xyz * 4u) - 7.0 - first);
     }
     let flow = snow_flow_wet(m, noise_of(attr), e, compaction, damage, extra_wet, melt_cur, glaze_cur);
-    if (awake) {
+    if (p_awake) {
       place[id] = vec4(corner + bitcast<vec3<u32>>(vec3<i32>(round(p * FX))), bitcast<u32>(flow.compaction));
       strain_a[id] = vec4(flow.strain.d, flow.damage);
       strain_b[id] = vec4(flow.strain.o, bitcast<f32>(attr & ~FRESH));

@@ -148,7 +148,48 @@ pub(crate) fn storage(
 #[derive(Default)]
 pub(crate) struct Staging(Option<Buffer>);
 
+/// Waits for all queued GPU work on `ctx` to complete so destroyed buffers are
+/// reclaimed promptly by the backend allocator.
+pub(crate) fn poll_wait(ctx: &GpuContext) {
+    let _ = ctx.device.poll(wgpu::PollType::Wait {
+        submission_index: None,
+        timeout: Some(std::time::Duration::from_secs(60)),
+    });
+}
+
+/// Uploads `bytes` at `offset`, flushing in 64 MiB slices for large transfers so
+/// `wgpu`'s internal staging belt does not retain a multi-gigabyte spike.
+pub(crate) fn write_chunked(ctx: &GpuContext, buffer: &Buffer, offset: u64, bytes: &[u8]) {
+    const CHUNK: usize = 64 * 1024 * 1024;
+    if bytes.is_empty() {
+        return;
+    }
+    if bytes.len() <= CHUNK {
+        ctx.queue.write_buffer(buffer, offset, bytes);
+        return;
+    }
+    let mut at = 0usize;
+    while at < bytes.len() {
+        let end = (at + CHUNK).min(bytes.len());
+        ctx.queue
+            .write_buffer(buffer, offset + at as u64, &bytes[at..end]);
+        ctx.queue.submit([]);
+        poll_wait(ctx);
+        at = end;
+    }
+}
+
 impl Staging {
+    pub fn bytes(&self) -> u64 {
+        self.0.as_ref().map_or(0, Buffer::size)
+    }
+
+    pub fn release(&mut self) {
+        if let Some(buffer) = self.0.take() {
+            buffer.destroy();
+        }
+    }
+
     /// Copies the leading bytes of each source, back to back, and hands the
     /// mapped memory to `f`.
     pub fn read<T>(
@@ -157,12 +198,25 @@ impl Staging {
         sources: &[(&Buffer, u64)],
         f: impl FnOnce(&[u8]) -> T,
     ) -> SnowResult<T> {
-        let total: u64 = sources.iter().map(|(_, n)| n.next_multiple_of(4)).sum();
+        let ranges: Vec<_> = sources.iter().map(|&(b, n)| (b, 0u64, n)).collect();
+        self.read_ranges(ctx, &ranges, f)
+    }
+
+    /// Copies `(buffer, offset, len)` slices back to back and hands the mapped
+    /// memory to `f`.
+    pub fn read_ranges<T>(
+        &mut self,
+        ctx: &GpuContext,
+        sources: &[(&Buffer, u64, u64)],
+        f: impl FnOnce(&[u8]) -> T,
+    ) -> SnowResult<T> {
+        let total: u64 = sources.iter().map(|(_, _, n)| n.next_multiple_of(4)).sum();
         let size = total.max(4);
         if self.0.as_ref().is_none_or(|b| b.size() < size) {
+            self.release();
             self.0 = Some(ctx.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("snow staging"),
-                size: (size + size / 4).next_multiple_of(4),
+                size: (size + size / 8).next_multiple_of(4),
                 usage: Usage::MAP_READ | Usage::COPY_DST,
                 mapped_at_creation: false,
             }));
@@ -172,10 +226,10 @@ impl Staging {
         };
         let mut encoder = ctx.device.create_command_encoder(&Default::default());
         let mut at = 0;
-        for (source, bytes) in sources {
+        for &(source, offset, bytes) in sources {
             let bytes = bytes.next_multiple_of(4);
             if bytes > 0 {
-                encoder.copy_buffer_to_buffer(source, 0, buffer, at, bytes);
+                encoder.copy_buffer_to_buffer(source, offset, buffer, at, bytes);
             }
             at += bytes;
         }

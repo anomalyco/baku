@@ -82,6 +82,7 @@ fn gather(p: vec3<f32>) -> Gather {
 @compute @workgroup_size(64)
 fn advance(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
   let slot = wg.x + wg.y * ROW;
+  if (slot >= frame.control.w) { return; }
   let block = blocks[slot];
   load_tile(slot, li);
   workgroupBarrier();
@@ -109,7 +110,8 @@ fn advance(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index
     var compaction = bitcast<f32>(raw.w);
     var damage = sa.w;
     let m = materials[attr & 255u];
-    if (awake) {
+    let p_awake = awake && (attr & FROZEN) == 0u;
+    if (p_awake) {
       if ((attr & FRESH) != 0u) {
         v = sa.xyz / frame.unit.y;
         e = Sym(vec3(0.0), vec3(0.0));
@@ -143,7 +145,7 @@ fn advance(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index
       p = clamp(p, vec3(7.0) - first, vec3<f32>(frame.pages.xyz * 4u) - 7.0 - first);
     }
     let flow = snow_flow(m, noise_of(attr), e, compaction, damage);
-    if (awake) {
+    if (p_awake) {
       place[id] = vec4(corner + bitcast<vec3<u32>>(vec3<i32>(round(p * FX))), bitcast<u32>(flow.compaction));
       strain_a[id] = vec4(flow.strain.d, flow.damage);
       strain_b[id] = vec4(flow.strain.o, bitcast<f32>(attr & ~FRESH));
@@ -205,6 +207,7 @@ fn advance(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index
 @compute @workgroup_size(64)
 fn observe(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
   let slot = wg.x + wg.y * ROW;
+  if (slot >= frame.control.w) { return; }
   let block = blocks[slot];
   load_tile(slot, li);
   workgroupBarrier();
