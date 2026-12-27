@@ -1250,3 +1250,16 @@ BA_HIDDEN BaStatus ba_fur_children_raw(const BaHairRawInput *input, const float 
 BA_HIDDEN BaStatus ba_fur_children_raw_free(BaFurChildrenRaw *out) {
   BA_REQ_API(); return BA_TLS_HOST->fur_children_raw_free(out);
 }
+BA_HIDDEN BaStatus ba_soft_step_raw(const BaSoftRawInput *input, float *out) {
+  BA_REQ_API(); return BA_TLS_HOST->soft_step_raw(input, out);
+}
+BA_HIDDEN BaStatus ba_soft_layer_raw(const BaSoftLayer *cells, size_t count, const float *loads,
+                                     size_t samples, uint32_t force_cpu, BaSoftResponse *out) {
+  BA_REQ_API(); return BA_TLS_HOST->soft_layer_raw(cells, count, loads, samples, force_cpu, out);
+}
+BA_HIDDEN BaStatus ba_soft_skin_raw(float *points, size_t count, const uint32_t *faces,
+                                    size_t triangles, const BaSoftConstraint *constraints,
+                                    const BaSoftCapsule *capsules, size_t obstacles) {
+  BA_REQ_API(); return BA_TLS_HOST->soft_skin_raw(points, count, faces, triangles, constraints,
+    capsules, obstacles);
+}
