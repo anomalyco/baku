@@ -458,11 +458,13 @@ impl FarmClient for LoopbackClient {
             Ok(Some(run)) => run,
             Ok(None) => {
                 if let Some(worker_id) = &spec.worker
-                    && self.home.pinned_worker_busy(self.generation, spec)
+                    && let Some(reason) = self
+                        .home
+                        .pinned_worker_transient_reason(self.generation, spec)
                 {
-                    return Err(CommandError::new(ErrorCode::InvalidState, "worker_busy")
+                    return Err(CommandError::new(ErrorCode::InvalidState, reason)
                         .with_details(serde_json::json!({
-                            "reason": "worker_busy",
+                            "reason": reason,
                             "worker": worker_id,
                         })));
                 }
@@ -795,6 +797,7 @@ fn p_rf_2_unknown_worker_selectors_list_available_without_echoing() {
             extensions: Vec::new(),
         }],
         aliases: Default::default(),
+        offline: Vec::new(),
     };
     property(r#gen::bytes_len(8), |_cx, bytes| {
         let suffix: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
@@ -1822,6 +1825,321 @@ fn p_rs_1_render_sequence_worker_waits_retries_reuses_verified_and_never_spawns_
         serve_task.abort();
         let _ = serve_task.await;
         worker.shutdown().await?;
+        server.shutdown().await?;
+        Ok::<_, anyhow::Error>(())
+    })?;
+    Ok(())
+}
+
+struct RestartingRenderer {
+    hold_frame: Arc<Mutex<Option<i32>>>,
+    held_started: Arc<std::sync::atomic::AtomicBool>,
+    finished_frames: Arc<Mutex<Vec<i32>>>,
+}
+
+impl Renderer for RestartingRenderer {
+    fn busy(&self) -> bool {
+        false
+    }
+
+    async fn render(
+        &self,
+        _: Arc<tempfile::TempPath>,
+        _: Recipe,
+        unit: Unit,
+        cancel: CancellationToken,
+    ) -> std::result::Result<Vec<u8>, Reason> {
+        let should_hold = {
+            let mut slot = self.hold_frame.lock().unwrap();
+            if *slot == Some(unit.frame) {
+                *slot = None;
+                true
+            } else {
+                false
+            }
+        };
+        if should_hold {
+            self.held_started.store(true, Ordering::SeqCst);
+            cancel.cancelled().await;
+            return Err(Reason::Cancelled);
+        }
+        self.finished_frames.lock().unwrap().push(unit.frame);
+        Ok(seq_frame_png(unit.frame))
+    }
+}
+
+/// P-RS-2: When a paired pinned worker `<W>` disconnects / restarts cleanly
+/// mid-sequence (after completing frame 10 of `[10, 11, 12]`),
+/// `render.sequence --worker <W>` waits politely for `<W>` to reconnect using
+/// its persisted trust identity, reuses verified frame 10, renders frames 11–12
+/// on the reconnected `<W>`, renders 0 local frames on Home, waits when a new
+/// call targets a known offline paired worker by hostname, and fails fast for
+/// unknown/unpaired worker names or with `--no-wait`.
+#[test]
+fn p_rs_2_render_sequence_worker_survives_disconnect_restart_and_rejects_unknown() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()?;
+    let net = Network {
+        loopback: true,
+        ..Default::default()
+    };
+    let gpu_device = if cfg!(target_os = "macos") {
+        Device::Metal
+    } else {
+        Device::Optix
+    };
+    let gpu_cohort = Cohort {
+        abi: [41; 32],
+        profile: [42; 32],
+        device: gpu_device,
+    };
+    let worker_trust_dir = dir.path().join("worker");
+    let worker_cache_dir = dir.path().join("cache");
+    let hold_frame = Arc::new(Mutex::new(None));
+    let held_started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let finished_frames = Arc::new(Mutex::new(Vec::new()));
+    let local_exec_calls = Arc::new(AtomicUsize::new(0));
+    let generation = [0xF6; 16];
+
+    let spawn_worker = |ticket: Option<String>,
+                        home: &Home|
+     -> Result<(Arc<Worker<RestartingRenderer>>, tokio::task::JoinHandle<Result<()>>)> {
+        let trust_dir = worker_trust_dir.clone();
+        let cache_dir = worker_cache_dir.clone();
+        let hold_frame = hold_frame.clone();
+        let held_started = held_started.clone();
+        let finished_frames = finished_frames.clone();
+        let home = home.clone();
+        rt.block_on(async move {
+            let worker = Arc::new(
+                Worker::bind(
+                    Trust::open(&trust_dir, Role::Worker)?,
+                    net,
+                    cache_dir,
+                    gpu_cohort,
+                    RestartingRenderer {
+                        hold_frame,
+                        held_started,
+                        finished_frames,
+                    },
+                )
+                .await?
+                .with_hostname("restart-gpu".into()),
+            );
+            let session = worker.connect(ticket.as_deref()).await?;
+            let peer = worker.clone();
+            let task = tokio::spawn(async move { peer.serve(session).await });
+            tokio::time::timeout(Duration::from_secs(15), async {
+                while !home.ready(generation, gpu_device) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await?;
+            Ok((worker, task))
+        })
+    };
+
+    let (home, server, worker_id, ticket_str) = rt.block_on(async {
+        let home = Home::new(
+            Trust::open(&dir.path().join("home"), Role::Home)?,
+            dir.path().join("runs"),
+            vec![gpu_cohort],
+        )?;
+        let server = home.listen(net).await?;
+        let wt = Trust::open(&worker_trust_dir, Role::Worker)?;
+        let wid = wt.id();
+        drop(wt);
+        let ticket = home
+            .host(wid, generation, server.address()?)?
+            .context("invite")?;
+        Ok::<_, anyhow::Error>((home, server, wid.to_string(), ticket.encode()))
+    })?;
+
+    let (worker1, task1) = spawn_worker(Some(ticket_str), &home)?;
+
+    let seq_params = |worker_sel: &str, frames: &[i32], out_dir: &Path, no_wait: bool| {
+        serde_json::json!({
+            "frames": frames,
+            "out_dir": out_dir,
+            "width": 16,
+            "height": 16,
+            "samples": 2,
+            "chunk_size": 1,
+            "engine": "CYCLES",
+            "device": "GPU",
+            "worker": worker_sel,
+            "no_wait": no_wait,
+        })
+    };
+
+    // 1. Unknown/unpaired worker names fail immediately even with no_wait = false.
+    for bad in ["no-such-worker", "deadbeef"] {
+        let bad_out = dir.path().join(format!("bad-{bad}"));
+        let err = run_sequence_on_thread(
+            rt.handle().clone(),
+            home.clone(),
+            generation,
+            "s-unknown",
+            local_exec_calls.clone(),
+            seq_params(bad, &[1, 2], &bad_out, false),
+        )
+        .expect_err("unknown worker must fail immediately");
+        ensure!(
+            err.details.as_ref().and_then(|d| d["reason"].as_str())
+                == Some("unknown_offline_or_unauthorized"),
+            "expected unknown_offline_or_unauthorized for {bad}, got {err:?}"
+        );
+        ensure!(fs::read_dir(&bad_out)?.next().is_none());
+    }
+
+    // 2. Start [10, 11, 12]; once frame 10 finishes and frame 11 is in flight,
+    //    shut down worker1 cleanly (daemon restart / disconnect).
+    *hold_frame.lock().unwrap() = Some(11);
+    let out1 = dir.path().join("seq-restart");
+    let h1 = {
+        let handle = rt.handle().clone();
+        let home = home.clone();
+        let exec_calls = local_exec_calls.clone();
+        let params = seq_params("restart-gpu", &[10, 11, 12], &out1, false);
+        std::thread::spawn(move || {
+            run_sequence_on_thread(handle, home, generation, "s-restart", exec_calls, params)
+        })
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while !held_started.load(Ordering::SeqCst)
+        || home.snapshot()["jobs"]
+            .as_array()
+            .and_then(|jobs| jobs.first())
+            .and_then(|j| j["verified"].as_u64())
+            != Some(1)
+    {
+        ensure!(
+            std::time::Instant::now() < deadline,
+            "frame 10 did not verify and frame 11 did not start in time"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    ensure!(*finished_frames.lock().unwrap() == vec![10]);
+
+    rt.block_on(async {
+        task1.abort();
+        let _ = task1.await;
+        worker1.shutdown().await?;
+        Ok::<_, anyhow::Error>(())
+    })?;
+    drop(worker1);
+
+    // Wait until Home observes the worker disconnected and lists it in `offline`.
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let roster = home.roster(generation);
+        if roster.workers.is_empty() && roster.offline.iter().any(|w| w.id == worker_id) {
+            let err = roster
+                .resolve("restart-gpu")
+                .expect_err("offline worker must not resolve as idle");
+            ensure!(
+                err.details.as_ref().and_then(|d| d["reason"].as_str()) == Some("worker_offline"),
+                "expected worker_offline, got {err:?}"
+            );
+            break;
+        }
+        ensure!(
+            std::time::Instant::now() < deadline,
+            "home did not move disconnected worker to offline roster"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::sleep(Duration::from_millis(150));
+    ensure!(
+        !h1.is_finished(),
+        "render.sequence must keep waiting while paired worker restarts"
+    );
+
+    // 3. Bring a fresh Worker instance back from the same persisted trust store.
+    let (worker2, task2) = spawn_worker(None, &home)?;
+    let r1 = h1
+        .join()
+        .expect("h1 join")
+        .expect("render.sequence must resume and finish after worker reconnect");
+    ensure!(r1["frame_count"] == 3);
+    for f in [10, 11, 12] {
+        ensure!(fs::read(out1.join(format!("frame_{f:04}.png")))? == seq_frame_png(f));
+    }
+    let rendered = finished_frames.lock().unwrap().clone();
+    ensure!(
+        rendered == vec![10, 11, 12],
+        "verified frame 10 must be reused across worker restart, got {rendered:?}"
+    );
+
+    // 4. Shut down worker2 again: --no-wait fails immediately with worker_offline,
+    //    while a fresh call with default wait=true waits by hostname until worker3 returns.
+    rt.block_on(async {
+        task2.abort();
+        let _ = task2.await;
+        worker2.shutdown().await?;
+        Ok::<_, anyhow::Error>(())
+    })?;
+    drop(worker2);
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while !home.roster(generation).workers.is_empty() {
+        ensure!(std::time::Instant::now() < deadline, "worker2 did not disconnect");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let out_nowait = dir.path().join("seq-offline-nowait");
+    let err_off = run_sequence_on_thread(
+        rt.handle().clone(),
+        home.clone(),
+        generation,
+        "s-off-nowait",
+        local_exec_calls.clone(),
+        seq_params("restart-gpu", &[20, 21], &out_nowait, true),
+    )
+    .expect_err("--no-wait must fail fast on offline paired worker");
+    ensure!(
+        err_off.details.as_ref().and_then(|d| d["reason"].as_str()) == Some("worker_offline"),
+        "expected worker_offline, got {err_off:?}"
+    );
+    ensure!(fs::read_dir(&out_nowait)?.next().is_none());
+
+    let out2 = dir.path().join("seq-wait-offline");
+    let h2 = {
+        let handle = rt.handle().clone();
+        let home = home.clone();
+        let exec_calls = local_exec_calls.clone();
+        let params = seq_params("restart-gpu", &[30, 31], &out2, false);
+        std::thread::spawn(move || {
+            run_sequence_on_thread(handle, home, generation, "s-wait-off", exec_calls, params)
+        })
+    };
+    std::thread::sleep(Duration::from_millis(150));
+    ensure!(
+        !h2.is_finished(),
+        "new render.sequence targeting known offline worker must wait"
+    );
+    let (worker3, task3) = spawn_worker(None, &home)?;
+    let r2 = h2
+        .join()
+        .expect("h2 join")
+        .expect("queued sequence must complete once worker3 reconnects");
+    ensure!(r2["frame_count"] == 2);
+    for f in [30, 31] {
+        ensure!(fs::read(out2.join(format!("frame_{f:04}.png")))? == seq_frame_png(f));
+    }
+
+    ensure!(
+        local_exec_calls.load(Ordering::SeqCst) == 0,
+        "local RenderExecutor must never be invoked (calls={})",
+        local_exec_calls.load(Ordering::SeqCst)
+    );
+
+    rt.block_on(async {
+        task3.abort();
+        let _ = task3.await;
+        worker3.shutdown().await?;
         server.shutdown().await?;
         Ok::<_, anyhow::Error>(())
     })?;

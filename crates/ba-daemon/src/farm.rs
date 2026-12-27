@@ -987,10 +987,19 @@ impl Broker {
                     None
                 }
                 result = attempts.join_next(), if !attempts.is_empty() => {
-                    if let Some(Ok(Ok(Some(session))))=result {
-                        let peer=worker.clone();
-                        attempts.spawn(async move {peer.serve(session).await.map(|()|None)});
-                        continue;
+                    match result {
+                        Some(Ok(Ok(Some(session)))) => {
+                            let peer = worker.clone();
+                            attempts.spawn(async move { peer.serve(session).await.map(|()| None) });
+                            continue;
+                        }
+                        Some(Ok(Err(err))) => {
+                            eprintln!("ba-daemon: farm worker session ended: {err:#}");
+                        }
+                        Some(Err(err)) if !err.is_cancelled() => {
+                            eprintln!("ba-daemon: farm worker task failed: {err}");
+                        }
+                        _ => {}
                     }
                     if worker.home().is_none() {
                         admin::disable_if_idle(&self.root, &self.base, Role::Worker)?;
