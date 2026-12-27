@@ -557,6 +557,8 @@ pub fn specs() -> Vec<CommandSpec> {
                     "warmup": {"type": "boolean", "default": false, "description": "Render the first frame once as a throwaway before the tiles, reporting its cost in warmup_render_ms instead of in frame_times_ms / frame_ms."},
                     "alpha": {"type": "boolean", "default": false, "description": "RGBA sheet: tiles keep their alpha (renders with film_transparent, PNG images), gutters and empty cells are transparent, label and title plates stay opaque."},
                     "device": device_schema(),
+                    "worker": {"type":"string","description":"Render every tile on this worker only: hostname, label, unique ID prefix (8+ hex), home or local. No fallback. Requires preset scene and CYCLES without views, isolate, warmup or per-cell cameras."},
+                    "no_wait": {"type":"boolean","default":false,"description":"Fail immediately with worker_busy (or local_priority if preempted) instead of waiting for a busy or yielded --worker to become idle."},
                     "path": {
                         "type": "string",
                         "minLength": 1,

@@ -717,6 +717,7 @@ Usage: ba run <program.blood | dir/ | -> [options] [-- key=val ...]
 
   Flags:
     --session NAME           Use a persistent warm session (default: ephemeral in-process run)
+    --reset                  Reset the warm session's scene before running (one session, many scenes)
     --arg KEY=VAL            Pass a runtime argument to the script (repeatable; or after `--`)
     --in FILE                Import .blend/.glb/.gltf asset inside the transaction (repeatable)
     --root DIR               Working directory for relative asset/output paths (default: .)

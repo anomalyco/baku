@@ -656,6 +656,7 @@ impl<'a> FarmLane<'a> {
         Ok(())
     }
 
+    #[cfg(test)]
     fn read(&self, ordinal: usize) -> Result<Vec<u8>, CommandError> {
         let path = self.dir.join(format!("{ordinal:010}.{}", self.ext()));
         std::fs::read(&path).map_err(|e| {
@@ -668,10 +669,6 @@ impl<'a> FarmLane<'a> {
                 "Check free space in the session scratch directory.",
             )
         })
-    }
-
-    fn elapsed(&self) -> &[u64] {
-        &self.elapsed_ms
     }
 
     /// Every unit of the run was staged and checked; nothing else may be published.
@@ -957,143 +954,73 @@ impl SequenceFarm {
             self.rendered_here = true;
             return Ok(());
         }
-        let mut waiter = WorkerWaiter::new();
-        loop {
-            if jobs::is_cancelled() {
-                return Err(cancelled_render());
+        let pinned_id = self.worker.as_ref().map(|w| w.id.clone());
+        let completed = match run_with_worker_retry(
+            eng,
+            self.directory(),
+            self.recipe,
+            &missing,
+            chunk_size as u32,
+            calibration,
+            &self.session,
+            pinned_id.as_deref(),
+            skip_home,
+            self.wait_for_worker,
+            &self.extensions,
+            &self.scene.bytes,
+            Some(&self.scene),
+        )? {
+            DispatchResult::Local(reason) => {
+                render_plan::local_only(&self.session, reason);
+                report.local(reason, render_plan::local_warning(reason));
+                self.rendered_here = true;
+                return Ok(());
             }
-            let stage = TempDir(unique_path(self.directory(), "pending"));
-            let mut lane =
-                FarmLane::new(eng, self.recipe, missing.clone(), stage.path().to_owned())?;
-            lane.bundle = Some(&self.scene);
-            lane.forbid_local = skip_home || self.worker.is_some();
-            let pinned_id = self.worker.as_ref().map(|w| w.id.clone());
-            let spec = RunSpec {
-                worker: pinned_id.clone(),
-                calibration,
-                session: self.session.clone(),
-                job: jobs::current_job_id(),
-                recipe: self.recipe,
-                frames: lane.frames.clone(),
-                chunk_size: chunk_size as u32,
-                extensions: self.extensions.clone(),
-            };
-            let outcome = match render_plan::run(&spec, &self.scene.bytes, &mut lane) {
-                Ok(outcome) => outcome,
-                Err(e) => {
-                    let Some(worker_id) = pinned_id.as_deref() else {
-                        return Err(e);
-                    };
-                    if e.code == ErrorCode::JobCancelled {
-                        return Err(e);
-                    }
-                    let detail = e
-                        .details
-                        .unwrap_or_else(|| json!({"reason":"worker_unavailable"}));
-                    let reason = detail["reason"].as_str().unwrap_or("worker_unavailable");
-                    if self.wait_for_worker && is_retryable_worker_reason(reason) {
-                        waiter.step()?;
-                        wait_for_pinned_worker_idle(worker_id, &mut waiter)?;
-                        continue;
-                    }
-                    return Err(worker_error(detail));
-                }
-            };
-            if self.worker.is_none() && matches!(outcome, Outcome::Mixed(_)) {
-                self.provenance = ba_frames::Provenance::Mixed;
-            }
-            match outcome {
-                Outcome::Local(reason) if pinned_id.is_some() => {
-                    let worker_id = pinned_id.as_deref().unwrap_or_default();
-                    let busy_race = matches!(reason, "no_compatible_worker" | "worker_unavailable")
-                        && pinned_worker_is_transiently_busy(worker_id);
-                    if self.wait_for_worker && (is_retryable_worker_reason(reason) || busy_race) {
-                        waiter.step()?;
-                        wait_for_pinned_worker_idle(worker_id, &mut waiter)?;
-                        continue;
-                    }
-                    if busy_race {
-                        return Err(worker_error(
-                            json!({"reason":"worker_busy","worker":worker_id}),
-                        ));
-                    }
-                    return Err(worker_error(json!({"reason":reason})));
-                }
-                Outcome::HomeOnly(detail) if pinned_id.is_some() => {
-                    let worker_id = pinned_id.as_deref().unwrap_or_default();
-                    if self.wait_for_worker
-                        && detail["reason"]
-                            .as_str()
-                            .is_some_and(is_retryable_worker_reason)
-                    {
-                        waiter.step()?;
-                        wait_for_pinned_worker_idle(worker_id, &mut waiter)?;
-                        continue;
-                    }
-                    return Err(worker_error(detail));
-                }
-                Outcome::Local(reason) if skip_home => {
-                    return Err(cloud_only_error(reason, None, Some(self.recipe.device)));
-                }
-                Outcome::HomeOnly(detail) if skip_home => {
-                    let reason = detail["reason"].as_str().unwrap_or("worker_unavailable");
-                    let extra = detail["detail"].as_str();
-                    return Err(cloud_only_error(reason, extra, Some(self.recipe.device)));
-                }
-                Outcome::Local(reason) => {
-                    render_plan::local_only(&self.session, reason);
-                    report.local(reason, render_plan::local_warning(reason));
-                    self.rendered_here = true;
-                    return Ok(());
-                }
-                Outcome::Complete => {}
-                Outcome::Mixed(device) if self.worker.is_some() => {
-                    // A different native profile rendered the entire take. Report
-                    // the verified backend even if it changed after preflight.
-                    if let Some(worker) = &mut self.worker {
-                        worker.device = device;
-                    }
-                }
-                Outcome::HomeOnly(detail) => report.home_only(detail),
-                Outcome::Mixed(other) if calibration == Calibration::Off => {
-                    self.mixed = self.recipe.device != other;
-                    report.warnings.push(format!(
-                        "{} contributed frames with farm calibration off. Pixels may differ.",
-                        other.backend()
-                    ));
-                }
-                Outcome::Mixed(other) if self.recipe.device == other => {
-                    report.warnings.push(format!(
-                        "Mixed Cycles preview: different {} profiles passed a common frame comparison. Pixels can vary across machines.",
-                        other.backend()
-                    ));
-                }
-                Outcome::Mixed(other) => {
-                    report.warnings.push(format!(
-                        "Mixed Cycles preview: {} and {} passed a common frame comparison. Pixels can vary across devices.",
-                        self.recipe.device.backend(),other.backend()));
-                    self.mixed = true;
+            DispatchResult::Completed(done) => done,
+        };
+        if self.worker.is_none() && matches!(completed.outcome, Outcome::Mixed(_)) {
+            self.provenance = ba_frames::Provenance::Mixed;
+        }
+        match completed.outcome {
+            Outcome::Complete => {}
+            Outcome::Mixed(device) if self.worker.is_some() => {
+                // A different native profile rendered the entire take. Report
+                // the verified backend even if it changed after preflight.
+                if let Some(worker) = &mut self.worker {
+                    worker.device = device;
                 }
             }
-            lane.verify_all()?;
-            if skip_home && lane.rendered_here {
-                return Err(cloud_only_error(
-                    "local_render_forbidden",
-                    Some("local Home frame was produced during a --cloud-only run"),
-                    Some(self.recipe.device),
+            Outcome::HomeOnly(detail) => report.home_only(detail),
+            Outcome::Mixed(other) if calibration == Calibration::Off => {
+                self.mixed = self.recipe.device != other;
+                report.warnings.push(format!(
+                    "{} contributed frames with farm calibration off. Pixels may differ.",
+                    other.backend()
                 ));
             }
-            if jobs::is_cancelled() {
-                return Err(cancelled_render());
+            Outcome::Mixed(other) if self.recipe.device == other => {
+                report.warnings.push(format!(
+                    "Mixed Cycles preview: different {} profiles passed a common frame comparison. Pixels can vary across machines.",
+                    other.backend()
+                ));
             }
-            self.rendered_here |= lane.rendered_here;
-            self.batch = Some(Batch {
-                stage,
-                frames: lane.frames,
-                elapsed_ms: lane.elapsed_ms,
-            });
-            return Ok(());
+            Outcome::Mixed(other) => {
+                report.warnings.push(format!(
+                    "Mixed Cycles preview: {} and {} passed a common frame comparison. Pixels can vary across devices.",
+                    self.recipe.device.backend(),
+                    other.backend()
+                ));
+                self.mixed = true;
+            }
+            Outcome::Local(_) => unreachable!("handled by DispatchResult::Local"),
         }
+        self.rendered_here |= completed.rendered_here;
+        self.batch = Some(Batch {
+            stage: completed.stage,
+            frames: missing,
+            elapsed_ms: completed.elapsed_ms,
+        });
+        Ok(())
     }
 
     /// Transfer only the requested run into ba_frames' fresh stage. It
@@ -1279,7 +1206,7 @@ fn roster() -> Result<Roster, &'static str> {
     render_plan::with_client(|c| c.roster()).unwrap_or(Err("broker_unavailable"))
 }
 
-fn worker_error(detail: serde_json::Value) -> CommandError {
+pub(super) fn worker_error(detail: serde_json::Value) -> CommandError {
     roster().unwrap_or_default().error(detail)
 }
 
@@ -1371,7 +1298,279 @@ fn is_transient_worker_state(state: &str) -> bool {
 }
 
 fn is_retryable_worker_reason(reason: &str) -> bool {
-    matches!(reason, "worker_busy" | "local_priority" | "warming")
+    matches!(
+        reason,
+        "worker_busy" | "local_priority" | "warming" | "broker_busy"
+    )
+}
+
+struct VerifiedBatch {
+    stage: TempDir,
+    elapsed_ms: Vec<u64>,
+    rendered_here: bool,
+    outcome: Outcome,
+}
+
+enum DispatchResult {
+    Completed(VerifiedBatch),
+    Local(&'static str),
+}
+
+/// Move every verified unit staged during one attempt into the persistent
+/// `batch_dir` at its original index so subsequent retries after `worker_busy`
+/// or `local_priority` only request the still-missing frames.
+fn harvest_verified_frames(
+    lane: &FarmLane<'_>,
+    remaining_indices: &[usize],
+    batch_dir: &Path,
+    done: &mut [bool],
+    elapsed_ms: &mut [u64],
+) -> Result<(), CommandError> {
+    let ext = lane.ext();
+    for (attempt_ord, &orig_idx) in remaining_indices.iter().enumerate() {
+        if !lane.staged[attempt_ord] || done[orig_idx] {
+            continue;
+        }
+        let src = lane.dir.join(format!("{attempt_ord:010}.{ext}"));
+        let dst = batch_dir.join(format!("{orig_idx:010}.{ext}"));
+        if std::fs::rename(&src, &dst).is_err() {
+            std::fs::copy(&src, &dst).map_err(|e| {
+                io_err(
+                    format!(
+                        "Could not preserve verified farm frame {}: {e}",
+                        dst.display()
+                    ),
+                    "Check free space in the session scratch directory.",
+                )
+            })?;
+        }
+        done[orig_idx] = true;
+        elapsed_ms[orig_idx] = lane.elapsed_ms[attempt_ord];
+    }
+    Ok(())
+}
+
+/// Decide whether a pinned-worker refusal should wait & retry or fail fast with
+/// its exact unredacted reason (`worker_busy`, `local_priority`, etc.).
+fn pinned_retry_or_error(
+    worker_id: &str,
+    detail: serde_json::Value,
+    wait_for_worker: bool,
+    all_done: bool,
+    waiter: &mut WorkerWaiter,
+) -> Result<bool, CommandError> {
+    let reason = detail["reason"].as_str().unwrap_or("worker_unavailable");
+    let busy_race = matches!(reason, "no_compatible_worker" | "worker_unavailable")
+        && pinned_worker_is_transiently_busy(worker_id);
+    if wait_for_worker && (is_retryable_worker_reason(reason) || busy_race) {
+        if all_done {
+            return Ok(true);
+        }
+        waiter.step()?;
+        wait_for_pinned_worker_idle(worker_id, waiter)?;
+        return Ok(false);
+    }
+    if busy_race {
+        return Err(worker_error(
+            json!({"reason": "worker_busy", "worker": worker_id}),
+        ));
+    }
+    Err(worker_error(detail))
+}
+
+/// Shared farm dispatch loop for `render.sequence`, `render.frame`, and
+/// `render.contact_sheet`. Enforces strict zero-local-fallback for pinned
+/// `--worker <remote>` and `--cloud-only` (`skip_home`) runs, waits politely
+/// and retries on transient `worker_busy` / `local_priority` / `warming` /
+/// `broker_busy` (unless `wait_for_worker` is false), and preserves any
+/// already-verified frames across retries.
+#[allow(clippy::too_many_arguments)]
+fn run_with_worker_retry(
+    eng: &mut NativeEngine,
+    parent_dir: &Path,
+    recipe: Recipe,
+    frames: &[i32],
+    chunk_size: u32,
+    calibration: Calibration,
+    session: &str,
+    pinned_id: Option<&str>,
+    skip_home: bool,
+    wait_for_worker: bool,
+    extensions: &ba_protocol::farm::ext::ExtRunSpec,
+    scene_bytes: &[u8],
+    bundle: Option<&Bundle>,
+) -> Result<DispatchResult, CommandError> {
+    let forbid_local = skip_home || pinned_id.is_some();
+    let batch_stage = TempDir(unique_path(parent_dir, "pending"));
+    std::fs::create_dir_all(batch_stage.path()).map_err(|e| {
+        io_err(
+            format!("Cannot stage farm frames: {e}"),
+            "Check the session scratch directory.",
+        )
+    })?;
+    let mut done = vec![false; frames.len()];
+    let mut elapsed_ms = vec![0u64; frames.len()];
+    let mut rendered_here = false;
+    let mut waiter = WorkerWaiter::new();
+    loop {
+        if jobs::is_cancelled() {
+            return Err(cancelled_render());
+        }
+        let remaining_indices: Vec<usize> = (0..frames.len()).filter(|&i| !done[i]).collect();
+        if remaining_indices.is_empty() {
+            return Ok(DispatchResult::Completed(VerifiedBatch {
+                stage: batch_stage,
+                elapsed_ms,
+                rendered_here,
+                outcome: Outcome::Complete,
+            }));
+        }
+        let remaining_frames: Vec<i32> = remaining_indices.iter().map(|&i| frames[i]).collect();
+        let attempt_stage = TempDir(unique_path(parent_dir, "attempt"));
+        let mut lane = FarmLane::new(
+            eng,
+            recipe,
+            remaining_frames,
+            attempt_stage.path().to_owned(),
+        )?;
+        lane.bundle = bundle;
+        lane.forbid_local = forbid_local;
+        let spec = RunSpec {
+            worker: pinned_id.map(str::to_owned),
+            calibration,
+            session: session.to_owned(),
+            job: jobs::current_job_id(),
+            recipe,
+            frames: lane.frames.clone(),
+            chunk_size,
+            extensions: extensions.clone(),
+        };
+        let run_res = render_plan::run(&spec, scene_bytes, &mut lane);
+        if forbid_local && lane.rendered_here {
+            return Err(if skip_home {
+                cloud_only_error(
+                    "local_render_forbidden",
+                    Some("local Home frame was produced during a --cloud-only run"),
+                    Some(recipe.device),
+                )
+            } else {
+                worker_error(json!({
+                    "reason": "local_render_forbidden",
+                    "detail": "local Home frame was produced during a pinned --worker run",
+                }))
+            });
+        }
+        let outcome = match run_res {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                let Some(worker_id) = pinned_id else {
+                    return Err(e);
+                };
+                if e.code == ErrorCode::JobCancelled {
+                    return Err(e);
+                }
+                harvest_verified_frames(
+                    &lane,
+                    &remaining_indices,
+                    batch_stage.path(),
+                    &mut done,
+                    &mut elapsed_ms,
+                )?;
+                let detail = e
+                    .details
+                    .unwrap_or_else(|| json!({"reason": "worker_unavailable"}));
+                let all_done = done.iter().all(|&d| d);
+                if pinned_retry_or_error(worker_id, detail, wait_for_worker, all_done, &mut waiter)?
+                {
+                    return Ok(DispatchResult::Completed(VerifiedBatch {
+                        stage: batch_stage,
+                        elapsed_ms,
+                        rendered_here,
+                        outcome: Outcome::Complete,
+                    }));
+                }
+                continue;
+            }
+        };
+        match outcome {
+            Outcome::Local(reason) if pinned_id.is_some() => {
+                let worker_id = pinned_id.unwrap_or_default();
+                harvest_verified_frames(
+                    &lane,
+                    &remaining_indices,
+                    batch_stage.path(),
+                    &mut done,
+                    &mut elapsed_ms,
+                )?;
+                let all_done = done.iter().all(|&d| d);
+                if pinned_retry_or_error(
+                    worker_id,
+                    json!({"reason": reason}),
+                    wait_for_worker,
+                    all_done,
+                    &mut waiter,
+                )? {
+                    return Ok(DispatchResult::Completed(VerifiedBatch {
+                        stage: batch_stage,
+                        elapsed_ms,
+                        rendered_here,
+                        outcome: Outcome::Complete,
+                    }));
+                }
+                continue;
+            }
+            Outcome::HomeOnly(detail) if pinned_id.is_some() => {
+                let worker_id = pinned_id.unwrap_or_default();
+                harvest_verified_frames(
+                    &lane,
+                    &remaining_indices,
+                    batch_stage.path(),
+                    &mut done,
+                    &mut elapsed_ms,
+                )?;
+                let all_done = done.iter().all(|&d| d);
+                if pinned_retry_or_error(worker_id, detail, wait_for_worker, all_done, &mut waiter)?
+                {
+                    return Ok(DispatchResult::Completed(VerifiedBatch {
+                        stage: batch_stage,
+                        elapsed_ms,
+                        rendered_here,
+                        outcome: Outcome::Complete,
+                    }));
+                }
+                continue;
+            }
+            Outcome::Local(reason) if skip_home => {
+                return Err(cloud_only_error(reason, None, Some(recipe.device)));
+            }
+            Outcome::HomeOnly(detail) if skip_home => {
+                let reason = detail["reason"].as_str().unwrap_or("worker_unavailable");
+                let extra = detail["detail"].as_str();
+                return Err(cloud_only_error(reason, extra, Some(recipe.device)));
+            }
+            Outcome::Local(reason) => return Ok(DispatchResult::Local(reason)),
+            other => {
+                lane.verify_all()?;
+                harvest_verified_frames(
+                    &lane,
+                    &remaining_indices,
+                    batch_stage.path(),
+                    &mut done,
+                    &mut elapsed_ms,
+                )?;
+                if jobs::is_cancelled() {
+                    return Err(cancelled_render());
+                }
+                rendered_here |= lane.rendered_here;
+                return Ok(DispatchResult::Completed(VerifiedBatch {
+                    stage: batch_stage,
+                    elapsed_ms,
+                    rendered_here,
+                    outcome: other,
+                }));
+            }
+        }
+    }
 }
 
 fn error_reason(err: &CommandError) -> Option<&str> {
@@ -1458,7 +1657,7 @@ fn resolve_worker_waiting(
                 if !farm_enabled {
                     return Err(peers.error(json!({"reason": "farm_disabled"})));
                 }
-                if !wait || error_reason(&err) != Some("worker_busy") {
+                if !wait || !error_reason(&err).is_some_and(is_retryable_worker_reason) {
                     return Err(err);
                 }
                 let matched_id = err
@@ -1496,7 +1695,7 @@ fn wait_for_pinned_worker_idle(
             Ok(Some(_)) => return Ok(()),
             Ok(None) => return Err(peers.error(json!({"reason": "worker_unavailable"}))),
             Err(err) => {
-                if error_reason(&err) != Some("worker_busy") {
+                if !error_reason(&err).is_some_and(is_retryable_worker_reason) {
                     return Err(err);
                 }
                 let transient = peers
@@ -1843,6 +2042,8 @@ pub(crate) fn run_sheet(
     frames: &[i32],
     (tile_width, tile_height): (u32, u32),
     samples: i32,
+    selector: Option<&str>,
+    wait_for_worker: bool,
     report: &mut Report,
 ) -> Result<Option<SheetFarm>, CommandError> {
     // A sheet with only cache hits never probes the broker.
@@ -1850,23 +2051,40 @@ pub(crate) fn run_sheet(
         return Ok(None);
     }
     let skip_home = render_plan::skip_home();
-    if !report.ready(&ctx.state.session_id, Product::Tile) {
-        if skip_home {
-            let reason = report
-                .ineligibility
-                .as_ref()
-                .and_then(|d| d["reason"].as_str())
-                .unwrap_or("broker_unavailable");
-            return Err(cloud_only_error(reason, None, None));
+    let worker = if let Some(selector) = selector {
+        if ba_protocol::farm::is_home(selector) {
+            return Ok(None);
         }
-        return Ok(None);
-    }
+        resolve_worker_waiting(selector, ctx.config.farm, wait_for_worker)?
+    } else {
+        if !ctx.config.farm {
+            if skip_home {
+                return Err(cloud_only_error("farm_disabled", None, None));
+            }
+            return Ok(None);
+        }
+        if !report.ready(&ctx.state.session_id, Product::Tile) {
+            if skip_home {
+                let reason = report
+                    .ineligibility
+                    .as_ref()
+                    .and_then(|d| d["reason"].as_str())
+                    .unwrap_or("broker_unavailable");
+                return Err(cloud_only_error(reason, None, None));
+            }
+            return Ok(None);
+        }
+        None
+    };
+    let pinned = worker.is_some();
     let session = ctx.state.session_id.clone();
     let refuse_or_local = |reason: &'static str,
                            requested: Option<Device>,
                            report: &mut Report|
      -> Result<Option<SheetFarm>, CommandError> {
-        if skip_home {
+        if pinned {
+            Err(worker_error(json!({"reason": reason})))
+        } else if skip_home {
             Err(cloud_only_error(reason, None, requested))
         } else {
             stay_local(&session, reason, report);
@@ -1917,7 +2135,7 @@ pub(crate) fn run_sheet(
     let Some([w, h]) = recipe.dimensions() else {
         return refuse_or_local("settings", Some(device), report);
     };
-    if !skip_home && u64::from(w) * u64::from(h) < MIN_FARM_UNIT_PIXELS {
+    if !pinned && !skip_home && u64::from(w) * u64::from(h) < MIN_FARM_UNIT_PIXELS {
         stay_local(&session, "small", report);
         return Ok(None);
     }
@@ -1926,8 +2144,20 @@ pub(crate) fn run_sheet(
         .extend(crate::render_export::metal_texture_warnings(ctx.engine));
     prepare_export(ctx)?;
     let required_exts = ba_ffi::actor::required_extensions(ctx.engine);
+    let ext_sources = augment_ext_sources_from_session(
+        &required_exts,
+        &[],
+        ctx.state.extensions_project.as_deref(),
+    );
     let scene = match seal(ctx.engine, &ctx.state.scratch_dir) {
         Ok(bytes) => bytes,
+        Err(err) if pinned => {
+            let mut detail = json!({"reason": err.reason});
+            if let Some(path) = err.local_detail() {
+                detail["detail"] = json!(path);
+            }
+            return Err(worker_error(detail));
+        }
         Err(err) if skip_home => {
             return Err(cloud_only_error(
                 err.reason,
@@ -1941,54 +2171,62 @@ pub(crate) fn run_sheet(
             return Ok(None);
         }
     };
-    let stage = TempDir(unique_path(&ctx.state.scratch_dir, "ba-farm-sheet"));
-    let mut lane = FarmLane::new(ctx.engine, recipe, frames.to_vec(), stage.path().to_path_buf())?;
-    lane.forbid_local = skip_home;
-    let spec = RunSpec {
-        worker: None,
-        calibration: Calibration::Default,
-        session: session.clone(),
-        job: jobs::current_job_id(),
-        recipe,
-        frames: frames.to_vec(),
-        chunk_size: TILE_CHUNK,
-        extensions: ba_protocol::farm::ext::ExtRunSpec {
-            required: required_exts,
-            sources: Vec::new(),
-            bake_actors: false,
-        },
+    let sheet_root = TempDir(unique_path(&ctx.state.scratch_dir, "ba-farm-sheet"));
+    std::fs::create_dir_all(sheet_root.path()).map_err(|e| {
+        io_err(
+            format!("Cannot stage farm sheet: {e}"),
+            "Check the session scratch directory.",
+        )
+    })?;
+    let extensions = ba_protocol::farm::ext::ExtRunSpec {
+        required: required_exts,
+        sources: ext_sources,
+        bake_actors: false,
     };
-    let outcome = render_plan::run(&spec, &scene, &mut lane)?;
-    match outcome {
-        Outcome::Local(reason) if skip_home => {
-            return Err(cloud_only_error(reason, None, Some(device)));
-        }
-        Outcome::HomeOnly(detail) if skip_home => {
-            let reason = detail["reason"].as_str().unwrap_or("worker_unavailable");
-            let extra = detail["detail"].as_str();
-            return Err(cloud_only_error(reason, extra, Some(device)));
-        }
-        Outcome::Local(reason) => {
+    let pinned_id = worker.as_ref().map(|w| w.id.as_str());
+    let completed = match run_with_worker_retry(
+        ctx.engine,
+        sheet_root.path(),
+        recipe,
+        frames,
+        TILE_CHUNK,
+        Calibration::Default,
+        &session,
+        pinned_id,
+        skip_home,
+        wait_for_worker,
+        &extensions,
+        &scene,
+        None,
+    )? {
+        DispatchResult::Local(reason) => {
             render_plan::local_only(&session, reason);
             report.local(reason, render_plan::local_warning(reason));
             return Ok(None);
         }
+        DispatchResult::Completed(done) => done,
+    };
+    match completed.outcome {
         Outcome::Complete => {}
         Outcome::HomeOnly(detail) => report.home_only(detail),
+        Outcome::Mixed(_) if pinned => {}
         Outcome::Mixed(_) => {
             return Err(CommandError::new(
                 ErrorCode::InvalidState,
                 "Unapproved mixed sheet",
             ));
         }
-    }
-    lane.verify_all()?;
-    if jobs::is_cancelled() {
-        return Err(cancelled_render());
+        Outcome::Local(_) => unreachable!("handled by DispatchResult::Local"),
     }
     let mut images = Vec::with_capacity(frames.len());
     for (ordinal, frame) in frames.iter().enumerate() {
-        let png = lane.read(ordinal)?;
+        let path = completed.stage.path().join(format!("{ordinal:010}.png"));
+        let png = std::fs::read(&path).map_err(|e| {
+            io_err(
+                format!("Could not read the staged farm frame {}: {e}", path.display()),
+                "Check free space in the session scratch directory.",
+            )
+        })?;
         let (width, height, data) = ba_imaging::decode_rgba8(&png).map_err(|e| {
             CommandError::new(
                 ErrorCode::BlenderError,
@@ -2011,8 +2249,8 @@ pub(crate) fn run_sheet(
     }
     Ok(Some(SheetFarm {
         images,
-        elapsed_ms: lane.elapsed().iter().map(|ms| *ms as f64).collect(),
-        rendered_here: lane.rendered_here,
+        elapsed_ms: completed.elapsed_ms.iter().map(|ms| *ms as f64).collect(),
+        rendered_here: completed.rendered_here,
     }))
 }
 
@@ -2749,10 +2987,420 @@ fn cloud_only_renders_never_fall_back_to_local_home() {
         &[1, 2],
         (256, 256),
         1,
+        None,
+        false,
         &mut sheet_report,
     )
     .err().expect("cloud-only run_sheet must refuse local fallback");
     assert_eq!(sheet_err.code, ErrorCode::InvalidState);
     assert_eq!(local_only_calls.load(Ordering::SeqCst), 0);
     render_plan::install(None);
+}
+
+#[test]
+fn pinned_worker_sequence_and_sheet_never_fall_back_and_reuse_verified() {
+    use crate::render_executor::{self, Outcome as ExecOutcome, RenderExecutor, Task};
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    struct ForbiddenExecutor {
+        calls: Arc<AtomicUsize>,
+    }
+    impl RenderExecutor for ForbiddenExecutor {
+        fn reserve(&mut self, _: &ba_protocol::BaConfig) -> Result<bool, CommandError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Err(CommandError::new(
+                ErrorCode::InvalidState,
+                "CUDA: ba-cycles-worker: requested device unavailable: HIP",
+            ))
+        }
+        fn configure(&mut self, _: &str) -> Result<(), CommandError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Err(CommandError::new(
+                ErrorCode::InvalidState,
+                "unexpected local configure",
+            ))
+        }
+        fn execute(&mut self, _: Task) -> Result<ExecOutcome, CommandError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Err(CommandError::new(
+                ErrorCode::InvalidState,
+                "unexpected local execute",
+            ))
+        }
+        fn tick(&mut self) {}
+        fn supports_direct_cycles(&self) -> bool {
+            true
+        }
+        fn prepare_direct_cycles(
+            &mut self,
+            _: &mut NativeEngine,
+            _: &ba_protocol::BaConfig,
+        ) -> Result<String, CommandError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Err(CommandError::new(
+                ErrorCode::InvalidState,
+                "CUDA: ba-cycles-worker: requested device unavailable: HIP",
+            ))
+        }
+        fn identity(&self) -> Option<serde_json::Value> {
+            None
+        }
+    }
+
+    struct ResetGuards;
+    impl Drop for ResetGuards {
+        fn drop(&mut self) {
+            render_plan::install(None);
+            render_executor::install(None);
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum Step {
+        BusyLocal,
+        YieldAfterFirst,
+        TryLocalLaneRender,
+        CompleteAll,
+    }
+
+    struct PinnedStub {
+        worker_id: String,
+        device: Device,
+        steps: Arc<Mutex<std::collections::VecDeque<Step>>>,
+        seen_frames: Arc<Mutex<Vec<Vec<i32>>>>,
+        seen_devices: Arc<Mutex<Vec<Device>>>,
+        local_only_calls: Arc<AtomicUsize>,
+    }
+
+    fn frame_png(frame: i32) -> Vec<u8> {
+        let r = (frame.unsigned_abs() as u8).wrapping_mul(37).wrapping_add(11);
+        let rgba = [r, 120, 200, 255].repeat(16 * 16);
+        ba_imaging::encode_png_rgba8(16, 16, &rgba, ba_imaging::PngChannels::Rgba).unwrap()
+    }
+
+    impl ba_protocol::farm::FarmClient for PinnedStub {
+        fn roster(&self) -> Result<Roster, &'static str> {
+            Ok(Roster {
+                workers: vec![Worker {
+                    id: self.worker_id.clone(),
+                    hostname: "linux".into(),
+                    label: "gpu-node".into(),
+                    state: "idle".into(),
+                    device: self.device,
+                    target: String::new(),
+                    has_blood: false,
+                    extensions: Vec::new(),
+                }],
+                aliases: Default::default(),
+            })
+        }
+        fn available(&self, _: &str) -> bool {
+            true
+        }
+        fn local_only(&self, _: &str, _: &'static str) {
+            self.local_only_calls.fetch_add(1, Ordering::SeqCst);
+        }
+        fn run(
+            &self,
+            spec: &RunSpec,
+            _: &[u8],
+            lane: &mut dyn RenderLane,
+        ) -> Result<Outcome, CommandError> {
+            assert_eq!(spec.worker.as_deref(), Some(self.worker_id.as_str()));
+            self.seen_frames.lock().unwrap().push(spec.frames.clone());
+            self.seen_devices.lock().unwrap().push(spec.recipe.device);
+            let step = self
+                .steps
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(Step::CompleteAll);
+            match step {
+                Step::BusyLocal => Ok(Outcome::Local("worker_busy")),
+                Step::YieldAfterFirst => {
+                    let first = spec.frames[0];
+                    lane.verified(
+                        Unit {
+                            ordinal: 0,
+                            frame: first,
+                            recipe_index: 0,
+                        },
+                        &frame_png(first),
+                        42,
+                    )?;
+                    Err(
+                        CommandError::new(ErrorCode::BlenderError, "worker refused: local_priority")
+                            .with_details(json!({
+                                "reason": "local_priority",
+                                "worker": self.worker_id,
+                            })),
+                    )
+                }
+                Step::TryLocalLaneRender => {
+                    let _ = lane.render(Unit {
+                        ordinal: 0,
+                        frame: spec.frames[0],
+                        recipe_index: 0,
+                    })?;
+                    Ok(Outcome::Complete)
+                }
+                Step::CompleteAll => {
+                    for (ord, &frame) in spec.frames.iter().enumerate() {
+                        lane.verified(
+                            Unit {
+                                ordinal: ord as u32,
+                                frame,
+                                recipe_index: 0,
+                            },
+                            &frame_png(frame),
+                            55,
+                        )?;
+                    }
+                    Ok(Outcome::Complete)
+                }
+            }
+        }
+    }
+
+    let make_ctx = || {
+        let bytes = ba_core::dom::ResetSpec {
+            width: 16,
+            height: 16,
+            samples: 1,
+            fps: 24,
+            factory: true,
+        }
+        .encode()
+        .unwrap();
+        let mut engine = NativeEngine::from_bytes(&bytes).unwrap();
+        engine.rna_set_str("scene.render.engine", "CYCLES").unwrap();
+        engine
+            .rna_set_str("scene.render.image_settings.file_format", "PNG")
+            .unwrap();
+        engine
+            .rna_set_str("scene.render.image_settings.color_mode", "RGBA")
+            .unwrap();
+        engine.set_gpu_enabled(false);
+        let state = crate::SessionState::new("pinned-worker-guard");
+        let config = ba_protocol::BaConfig {
+            farm: true,
+            ..Default::default()
+        };
+        (engine, state, config)
+    };
+
+    let expected_gpu = if cfg!(target_os = "macos") {
+        Device::Metal
+    } else {
+        Device::Optix
+    };
+    let worker_id = "cd".repeat(32);
+    let specs = ba_spec::SpecRegistry::load_all();
+    let mut reg = crate::HandlerRegistry::new();
+    super::register(&mut reg);
+    let _guards = ResetGuards;
+
+    // 1. render.sequence --worker linux --device GPU:
+    //    worker_busy -> partial frame 1 + local_priority -> completes only [2, 3],
+    //    never calls the local RenderExecutor, restores gpu_enabled() == false.
+    {
+        let exec_calls = Arc::new(AtomicUsize::new(0));
+        let local_only = Arc::new(AtomicUsize::new(0));
+        let seen_frames = Arc::new(Mutex::new(Vec::new()));
+        let seen_devices = Arc::new(Mutex::new(Vec::new()));
+        render_executor::install(Some(Box::new(ForbiddenExecutor {
+            calls: exec_calls.clone(),
+        })));
+        render_plan::install(Some(Box::new(PinnedStub {
+            worker_id: worker_id.clone(),
+            device: expected_gpu,
+            steps: Arc::new(Mutex::new(
+                [Step::BusyLocal, Step::YieldAfterFirst, Step::CompleteAll].into(),
+            )),
+            seen_frames: seen_frames.clone(),
+            seen_devices: seen_devices.clone(),
+            local_only_calls: local_only.clone(),
+        })));
+        let (mut engine, mut state, mut config) = make_ctx();
+        let out_dir = tempfile::tempdir().unwrap();
+        let params = json!({
+            "out_dir": out_dir.path().to_string_lossy(),
+            "frames": [1, 2, 3],
+            "width": 16,
+            "height": 16,
+            "samples": 1,
+            "engine": "CYCLES",
+            "device": "GPU",
+            "worker": "linux",
+        });
+        let res = reg
+            .dispatch("render.sequence", &params, &mut engine, &mut state, &mut config, &specs)
+            .expect("pinned render.sequence must wait, retry, and complete");
+        assert_eq!(res["frame_count"], 3);
+        assert_eq!(exec_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(local_only.load(Ordering::SeqCst), 0);
+        assert!(!engine.gpu_enabled(), "author gpu_enabled must be restored");
+        assert_eq!(
+            *seen_frames.lock().unwrap(),
+            vec![vec![1, 2, 3], vec![1, 2, 3], vec![2, 3]],
+            "already-verified frame 1 must be reused and not re-requested"
+        );
+        assert!(seen_devices.lock().unwrap().iter().all(|&d| d == expected_gpu));
+        for f in [1, 2, 3] {
+            let p = ba_frames::path_for(out_dir.path(), f, ba_frames::FrameFormat::Png);
+            assert_eq!(std::fs::read(&p).unwrap(), frame_png(f));
+        }
+    }
+
+    // 2. render.sequence --worker linux --device GPU --no-wait fails fast with exact
+    //    worker_busy / local_priority / local_render_forbidden (never missing-GPU error).
+    for (step, expected_reason) in [
+        (Step::BusyLocal, "worker_busy"),
+        (Step::YieldAfterFirst, "local_priority"),
+        (Step::TryLocalLaneRender, "local_render_forbidden"),
+    ] {
+        let exec_calls = Arc::new(AtomicUsize::new(0));
+        render_executor::install(Some(Box::new(ForbiddenExecutor {
+            calls: exec_calls.clone(),
+        })));
+        render_plan::install(Some(Box::new(PinnedStub {
+            worker_id: worker_id.clone(),
+            device: expected_gpu,
+            steps: Arc::new(Mutex::new([step].into())),
+            seen_frames: Arc::new(Mutex::new(Vec::new())),
+            seen_devices: Arc::new(Mutex::new(Vec::new())),
+            local_only_calls: Arc::new(AtomicUsize::new(0)),
+        })));
+        let (mut engine, mut state, mut config) = make_ctx();
+        let out_dir = tempfile::tempdir().unwrap();
+        let params = json!({
+            "out_dir": out_dir.path().to_string_lossy(),
+            "frames": [1, 2],
+            "width": 16,
+            "height": 16,
+            "samples": 1,
+            "engine": "CYCLES",
+            "device": "GPU",
+            "worker": "linux",
+            "no_wait": true,
+        });
+        let err = reg
+            .dispatch("render.sequence", &params, &mut engine, &mut state, &mut config, &specs)
+            .expect_err("pinned --no-wait must fail fast");
+        assert_eq!(err.code, ErrorCode::InvalidState, "{err:?}");
+        assert_eq!(err.details.as_ref().unwrap()["reason"], expected_reason, "{err:?}");
+        assert_eq!(exec_calls.load(Ordering::SeqCst), 0);
+        assert!(!engine.gpu_enabled(), "author gpu_enabled must be restored on error");
+        let written: Vec<_> = std::fs::read_dir(out_dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert!(written.is_empty(), "failed pinned sequence must write 0 files: {written:?}");
+    }
+
+    // 3. render.contact_sheet --worker linux --device GPU retries on local_priority,
+    //    reuses verified tile 1, honors --no-wait, and refuses unsupported views
+    //    without spawning a local renderer or falling back to Home.
+    {
+        let exec_calls = Arc::new(AtomicUsize::new(0));
+        let seen_frames = Arc::new(Mutex::new(Vec::new()));
+        render_executor::install(Some(Box::new(ForbiddenExecutor {
+            calls: exec_calls.clone(),
+        })));
+        render_plan::install(Some(Box::new(PinnedStub {
+            worker_id: worker_id.clone(),
+            device: expected_gpu,
+            steps: Arc::new(Mutex::new(
+                [Step::YieldAfterFirst, Step::CompleteAll].into(),
+            )),
+            seen_frames: seen_frames.clone(),
+            seen_devices: Arc::new(Mutex::new(Vec::new())),
+            local_only_calls: Arc::new(AtomicUsize::new(0)),
+        })));
+        let (mut engine, mut state, mut config) = make_ctx();
+        let tmp = tempfile::tempdir().unwrap();
+        let sheet_path = tmp.path().join("sheet.png");
+        let params = json!({
+            "path": sheet_path.to_string_lossy(),
+            "frames": [1, 2],
+            "tile_width": 16,
+            "tile_height": 16,
+            "samples": 1,
+            "device": "GPU",
+            "worker": "linux",
+        });
+        let res = reg
+            .dispatch("render.contact_sheet", &params, &mut engine, &mut state, &mut config, &specs)
+            .expect("pinned contact_sheet must retry and succeed");
+        assert!(sheet_path.is_file() && res["path"].is_string());
+        assert_eq!(exec_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(*seen_frames.lock().unwrap(), vec![vec![1, 2], vec![2]]);
+        assert!(!engine.gpu_enabled());
+
+        // --no-wait returns exact local_priority.
+        render_plan::install(Some(Box::new(PinnedStub {
+            worker_id: worker_id.clone(),
+            device: expected_gpu,
+            steps: Arc::new(Mutex::new([Step::YieldAfterFirst].into())),
+            seen_frames: Arc::new(Mutex::new(Vec::new())),
+            seen_devices: Arc::new(Mutex::new(Vec::new())),
+            local_only_calls: Arc::new(AtomicUsize::new(0)),
+        })));
+        let fail_path = tmp.path().join("fail.png");
+        let err = reg
+            .dispatch(
+                "render.contact_sheet",
+                &json!({
+                    "path": fail_path.to_string_lossy(),
+                    "frames": [1, 2],
+                    "tile_width": 16,
+                    "tile_height": 16,
+                    "samples": 1,
+                    "device": "GPU",
+                    "worker": "linux",
+                    "no_wait": true,
+                }),
+                &mut engine,
+                &mut state,
+                &mut config,
+                &specs,
+            )
+            .expect_err("pinned contact_sheet --no-wait must fail fast");
+        assert_eq!(err.code, ErrorCode::InvalidState, "{err:?}");
+        assert_eq!(err.details.as_ref().unwrap()["reason"], "local_priority", "{err:?}");
+        assert!(!fail_path.exists());
+        assert_eq!(exec_calls.load(Ordering::SeqCst), 0);
+
+        // Unsupported views with --worker fails closed instead of rendering locally.
+        let views_path = tmp.path().join("views.png");
+        let views_err = reg
+            .dispatch(
+                "render.contact_sheet",
+                &json!({
+                    "path": views_path.to_string_lossy(),
+                    "views": [{"label": "Front", "location": [0, -5, 2], "target": [0, 0, 0]}],
+                    "tile_width": 16,
+                    "tile_height": 16,
+                    "samples": 1,
+                    "device": "GPU",
+                    "worker": "linux",
+                }),
+                &mut engine,
+                &mut state,
+                &mut config,
+                &specs,
+            )
+            .expect_err("pinned contact_sheet with views must refuse local fallback");
+        assert_eq!(views_err.code, ErrorCode::InvalidState, "{views_err:?}");
+        assert_eq!(
+            views_err.details.as_ref().unwrap()["reason"],
+            "unsupported_sheet",
+            "{views_err:?}"
+        );
+        assert!(!views_path.exists());
+        assert_eq!(exec_calls.load(Ordering::SeqCst), 0);
+    }
 }
