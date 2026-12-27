@@ -720,15 +720,23 @@ impl SnowSolver {
                 ColliderShape::TriangleMesh(mesh) => {
                     let cell = self.config.cell;
                     // Small tools get a lattice finer than the grid; it moves with them.
+                    let is_static_world = c.solid.keyframes.is_empty()
+                        && c.solid.linear_velocity == [0.0; 3]
+                        && c.solid.angular_velocity == [0.0; 3];
+                    let clamp = is_static_world.then_some((self.config.min, self.config.max));
                     let extent = (0..3)
                         .map(|k| {
-                            let (lo, hi) = mesh
+                            let (mut lo, mut hi) = mesh
                                 .vertices
                                 .iter()
                                 .fold((f32::MAX, f32::MIN), |(lo, hi), v| {
                                     (lo.min(v[k]), hi.max(v[k]))
                                 });
-                            hi - lo
+                            if let Some((cmin, cmax)) = clamp {
+                                lo = lo.max(cmin[k] - 6.0 * cell);
+                                hi = hi.min(cmax[k] + 6.0 * cell);
+                            }
+                            (hi - lo).max(0.0)
                         })
                         .fold(0.0, f32::max);
                     let voxel = if extent < 128.0 * cell {
@@ -737,8 +745,14 @@ impl SnowSolver {
                         cell
                     };
                     let shell = if c.shell > 0.0 { c.shell } else { 0.5 * cell };
-                    let sdf =
-                        MeshSdf::build(&mesh.vertices, &mesh.triangles, voxel, 3.0 * cell, shell)?;
+                    let sdf = MeshSdf::build_in_bounds(
+                        &mesh.vertices,
+                        &mesh.triangles,
+                        voxel,
+                        3.0 * cell,
+                        shell,
+                        clamp,
+                    )?;
                     s.kind[0] = 5;
                     s.kind[1] = u32::try_from(lattice.len()).map_err(|_| {
                         SnowError::InvalidGeometry(
@@ -752,7 +766,10 @@ impl SnowSolver {
                 ColliderShape::DeformingMesh(mesh) => {
                     let cell = self.config.cell;
                     let shell = if c.shell > 0.0 { c.shell } else { 0.5 * cell };
-                    let bvh = ba_fluid_gpu::collider::DeformingBvh::new(mesh)?;
+                    let bvh = ba_fluid_gpu::collider::DeformingBvh::new_in_domain(
+                        mesh,
+                        Some((self.config.min, self.config.max, 4.0 * cell + shell)),
+                    )?;
                     let slot_floats = bvh.snow_slot_floats();
                     let cur_offset = u32::try_from(lattice.len()).map_err(|_| {
                         SnowError::InvalidGeometry(
@@ -768,13 +785,17 @@ impl SnowSolver {
                     lattice.resize(lattice.len() + slot_floats, 0.0);
 
                     let sdf_voxel = 2.0 * cell;
-                    let max_vox = crate::sdf::max_deforming_sdf_voxels(
-                        mesh,
-                        self.config.min,
-                        self.config.max,
-                        2.0 * cell,
-                        sdf_voxel,
-                    );
+                    let max_vox = if bvh.is_empty() {
+                        0
+                    } else {
+                        crate::sdf::max_deforming_sdf_voxels(
+                            mesh,
+                            self.config.min,
+                            self.config.max,
+                            2.0 * cell,
+                            sdf_voxel,
+                        )
+                    };
                     let (sdf_offset, sdf_capacity) = if max_vox > 0
                         && (lattice.len() as u64)
                             .saturating_add(4)

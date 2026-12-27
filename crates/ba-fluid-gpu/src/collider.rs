@@ -632,7 +632,12 @@ impl Collider {
             return 0.0;
         }
         if let ColliderShape::DeformingMesh(mesh) = &self.shape {
-            return mesh.max_displacement_in_step(frame);
+            return mesh.max_displacement_in_domain(
+                frame,
+                domain.domain_min,
+                domain.domain_max,
+                4.0 * domain.voxel_size(),
+            );
         }
         if self.keyframes.len() < 2 {
             return 0.0;
@@ -904,8 +909,13 @@ impl Collider {
             }
         };
 
+        let root_default = if matches!(&self.shape, ColliderShape::DeformingMesh(_)) {
+            u32::MAX
+        } else {
+            u32::from(!self.keyframes.is_empty())
+        };
         Some(GpuColliderPrim {
-            kind_flags: [kind, flag_bits, u32::from(!self.keyframes.is_empty()), 0],
+            kind_flags: [kind, flag_bits, root_default, 0],
             rotation: pose.rotation.to_array(),
             pivot: pose.pivot.extend(0.0).to_array(),
             translation: pose.translation.extend(0.0).to_array(),
@@ -1198,9 +1208,17 @@ fn index(nodes: &mut [Node], base: usize) {
         (a.lo[axis] + a.hi[axis]).total_cmp(&(b.lo[axis] + b.hi[axis]))
     });
     nodes.swap(0, middle);
+    let total = nodes.len();
     let (left, right) = nodes[1..].split_at_mut(middle);
-    index(left, base + 1);
-    index(right, base + 1 + middle);
+    if total >= 16_384 {
+        std::thread::scope(|s| {
+            s.spawn(|| index(left, base + 1));
+            index(right, base + 1 + middle);
+        });
+    } else {
+        index(left, base + 1);
+        index(right, base + 1 + middle);
+    }
     nodes[0].lo = lo;
     nodes[0].hi = hi;
     nodes[0].end = (base + nodes.len()) as u32;

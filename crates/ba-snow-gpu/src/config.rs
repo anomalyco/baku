@@ -637,10 +637,16 @@ impl SnowConfig {
             .filter(|c| c.solid.enabled)
             .map(|c| {
                 if let ColliderShape::DeformingMesh(mesh) = &c.solid.shape {
-                    return samples
-                        .iter()
-                        .map(|&u| mesh.max_speed(start + u, frame_dt))
-                        .fold(0.0, f32::max);
+                    if frame == 0 {
+                        return 0.0;
+                    }
+                    let pad = 4.0 * self.cell + c.shell.max(0.0);
+                    return mesh.max_displacement_in_domain(
+                        frame - 1,
+                        self.min,
+                        self.max,
+                        pad,
+                    ) / frame_dt;
                 }
                 let r = c.radius().unwrap_or(span).min(span);
                 samples

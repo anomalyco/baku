@@ -328,6 +328,64 @@ impl DeformingMeshData {
             .sqrt()
     }
 
+    /// Maximum vertex displacement (metres) across `[start_frame, start_frame + 1]`
+    /// restricted to triangles whose swept AABB intersects `[dom_min - pad, dom_max + pad]`.
+    pub fn max_displacement_in_domain(
+        &self,
+        start_frame: u32,
+        dom_min: [f32; 3],
+        dom_max: [f32; 3],
+        pad: f32,
+    ) -> f32 {
+        if self.frames.len() < 2 || self.triangles.is_empty() {
+            return 0.0;
+        }
+        let dlo = Vec3::from(dom_min) - Vec3::splat(pad.max(0.0));
+        let dhi = Vec3::from(dom_max) + Vec3::splat(pad.max(0.0));
+        let f0 = f64::from(start_frame);
+        let f1 = f0 + 1.0;
+        let (a0, a1, alpha0, _) = self.interval(f0);
+        let (b0, b1, alpha1, _) = self.interval(f1);
+        let fast = a0 == b0 && a1 == b1;
+        if fast && a0 == a1 {
+            return 0.0;
+        }
+        let (x0_slice, x1_slice, scale_alpha);
+        let mut x0_buf = Vec::new();
+        let mut x1_buf = Vec::new();
+        if fast {
+            x0_slice = self.frames[a0].vertices.as_slice();
+            x1_slice = self.frames[a1].vertices.as_slice();
+            scale_alpha = (alpha1 - alpha0).abs();
+        } else {
+            self.sample_positions_into(f0, &mut x0_buf);
+            self.sample_positions_into(f1, &mut x1_buf);
+            x0_slice = x0_buf.as_slice();
+            x1_slice = x1_buf.as_slice();
+            scale_alpha = 1.0;
+        }
+        let mut max_d2 = 0.0_f32;
+        for tri in &self.triangles {
+            let (ia, ib, ic) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+            let va0 = Vec3::from(x0_slice[ia]);
+            let vb0 = Vec3::from(x0_slice[ib]);
+            let vc0 = Vec3::from(x0_slice[ic]);
+            let va1 = Vec3::from(x1_slice[ia]);
+            let vb1 = Vec3::from(x1_slice[ib]);
+            let vc1 = Vec3::from(x1_slice[ic]);
+            let lo = va0.min(vb0).min(vc0).min(va1).min(vb1).min(vc1);
+            let hi = va0.max(vb0).max(vc0).max(va1).max(vb1).max(vc1);
+            if hi.cmplt(dlo).any() || lo.cmpgt(dhi).any() {
+                continue;
+            }
+            max_d2 = max_d2
+                .max((va1 - va0).length_squared())
+                .max((vb1 - vb0).length_squared())
+                .max((vc1 - vc0).length_squared());
+        }
+        max_d2.sqrt() * scale_alpha
+    }
+
     /// Axis-aligned bounding box at `frame`.
     pub fn bounds_at(&self, frame: f64) -> ([f32; 3], [f32; 3]) {
         if self.frames.is_empty() {
@@ -608,7 +666,8 @@ pub fn pack_normal_10(n: [f32; 3]) -> u32 {
 /// heap allocations.
 #[derive(Debug, Clone)]
 pub struct DeformingBvh {
-    /// Kept triangles (no repeated vertex indices), in preorder BVH order.
+    /// Kept triangles (no repeated vertex indices), in preorder BVH order,
+    /// indexed into the compact active vertex set (`0..x0.len()`).
     tri_verts: Vec<[u32; 3]>,
     /// Original triangle index for each BVH node.
     tri_orig: Vec<u32>,
@@ -616,6 +675,10 @@ pub struct DeformingBvh {
     node_end: Vec<u32>,
     /// Unique undirected edge index for each of the 3 edges `(ab, bc, ca)` of each node.
     tri_edges: Vec<[u32; 3]>,
+    /// When domain culling reduced the active vertex set, maps compact vertex
+    /// index `0..k` to original `DeformingMeshData` vertex index. `None` means
+    /// identity (`0..vcount`).
+    active_verts: Option<Vec<u32>>,
     edge_count: usize,
     is_open: bool,
     // Reusable per-frame scratch buffers (never reallocated after `new`).
@@ -625,13 +688,17 @@ pub struct DeformingBvh {
     hi: Vec<Vec3>,
     face_n0: Vec<[f32; 3]>,
     face_n1: Vec<[f32; 3]>,
+    tri_ang0: Vec<[f32; 3]>,
+    tri_ang1: Vec<[f32; 3]>,
     vert_n0: Vec<[f32; 3]>,
     vert_n1: Vec<[f32; 3]>,
     edge_n0: Vec<[f32; 3]>,
     edge_n1: Vec<[f32; 3]>,
     degen: Vec<bool>,
+    ok0: Vec<bool>,
     ok1: Vec<bool>,
     last_end_frame: Option<u32>,
+    last_interval: Option<(usize, usize)>,
     inv_frame_dt: f32,
     max_disp: f32,
     max_speed: f32,
@@ -639,57 +706,183 @@ pub struct DeformingBvh {
     swept_hi: [f32; 3],
 }
 
+fn mesh_is_open_fast(triangles: &[[u32; 3]]) -> bool {
+    let mut keys: Vec<u64> = Vec::with_capacity(triangles.len() * 3);
+    for tri in triangles {
+        if tri[0] == tri[1] || tri[1] == tri[2] || tri[0] == tri[2] {
+            continue;
+        }
+        keys.push(edge_key(tri[0], tri[1]));
+        keys.push(edge_key(tri[1], tri[2]));
+        keys.push(edge_key(tri[2], tri[0]));
+    }
+    if keys.is_empty() {
+        return true;
+    }
+    keys.sort_unstable();
+    let mut i = 0usize;
+    while i < keys.len() {
+        let k = keys[i];
+        let mut j = i + 1;
+        while j < keys.len() && keys[j] == k {
+            j += 1;
+        }
+        if j - i != 2 {
+            return true;
+        }
+        i = j;
+    }
+    false
+}
+
 impl DeformingBvh {
     /// Builds the fixed-topology BVH skeleton and edge adjacency from `mesh`.
     pub fn new(mesh: &DeformingMeshData) -> FluidResult<Self> {
+        Self::new_in_domain(mesh, None)
+    }
+
+    /// Builds a fixed-topology BVH skeleton from `mesh`, optionally culling
+    /// triangles whose swept AABB across all snapshots never intersects
+    /// `[domain_min - pad, domain_max + pad]`.
+    ///
+    /// Keeps the 1-ring vertex neighbors of every intersecting triangle so
+    /// angle-weighted vertex and edge pseudonormals inside the domain remain
+    /// exact, and computes `is_open` from the full unculled topology.
+    pub fn new_in_domain(
+        mesh: &DeformingMeshData,
+        domain: Option<([f32; 3], [f32; 3], f32)>,
+    ) -> FluidResult<Self> {
         mesh.validate()?;
         let vcount = mesh.vertex_count();
-        let mut kept_tris = Vec::with_capacity(mesh.triangles.len());
-        let mut kept_orig = Vec::with_capacity(mesh.triangles.len());
-        for (i, &tri) in mesh.triangles.iter().enumerate() {
-            if tri[0] == tri[1] || tri[1] == tri[2] || tri[0] == tri[2] {
-                continue;
-            }
-            kept_tris.push(tri);
-            kept_orig.push(i as u32);
-        }
-        if kept_tris.is_empty() {
-            return Err(FluidError::InvalidGeometry(
-                "deforming mesh has no valid triangles".to_string(),
-            ));
-        }
+        let is_open = mesh_is_open_fast(&mesh.triangles);
 
-        let nodes = mesh_bvh(&mesh.frames[0].vertices, &kept_tris);
+        let (kept_tris, kept_orig, active_verts, bvh_verts) =
+            if let Some((dmin, dmax, pad)) = domain {
+            let dlo = Vec3::from(dmin) - Vec3::splat(pad.max(0.0));
+            let dhi = Vec3::from(dmax) + Vec3::splat(pad.max(0.0));
+            let mut v_lo = vec![Vec3::splat(f32::INFINITY); vcount];
+            let mut v_hi = vec![Vec3::splat(f32::NEG_INFINITY); vcount];
+            for snap in &mesh.frames {
+                for (vi, v) in snap.vertices.iter().enumerate() {
+                    let p = Vec3::from(*v);
+                    v_lo[vi] = v_lo[vi].min(p);
+                    v_hi[vi] = v_hi[vi].max(p);
+                }
+            }
+            let mut primary_vert = vec![false; vcount];
+            let mut tri_primary = vec![false; mesh.triangles.len()];
+            let mut any_primary = false;
+            for (i, &tri) in mesh.triangles.iter().enumerate() {
+                if tri[0] == tri[1] || tri[1] == tri[2] || tri[0] == tri[2] {
+                    continue;
+                }
+                let (ia, ib, ic) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+                let tlo = v_lo[ia].min(v_lo[ib]).min(v_lo[ic]);
+                let thi = v_hi[ia].max(v_hi[ib]).max(v_hi[ic]);
+                if thi.cmplt(dlo).any() || tlo.cmpgt(dhi).any() {
+                    continue;
+                }
+                tri_primary[i] = true;
+                primary_vert[ia] = true;
+                primary_vert[ib] = true;
+                primary_vert[ic] = true;
+                any_primary = true;
+            }
+            if !any_primary {
+                return Ok(Self::empty(is_open));
+            }
+            // Include 1-ring vertex-adjacent triangles so boundary pseudonormals are exact.
+            let mut remap = vec![u32::MAX; vcount];
+            let mut active = Vec::new();
+            let mut ktris = Vec::new();
+            let mut korig = Vec::new();
+            for (i, &tri) in mesh.triangles.iter().enumerate() {
+                if tri[0] == tri[1] || tri[1] == tri[2] || tri[0] == tri[2] {
+                    continue;
+                }
+                let (ia, ib, ic) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+                if !(tri_primary[i] || primary_vert[ia] || primary_vert[ib] || primary_vert[ic]) {
+                    continue;
+                }
+                let mut rtri = [0u32; 3];
+                for (k, &vi) in tri.iter().enumerate() {
+                    let slot = &mut remap[vi as usize];
+                    if *slot == u32::MAX {
+                        *slot = active.len() as u32;
+                        active.push(vi);
+                    }
+                    rtri[k] = *slot;
+                }
+                ktris.push(rtri);
+                korig.push(i as u32);
+            }
+            if active.len() == vcount && ktris.len() == mesh.triangles.len() {
+                // Nothing culled: keep identity mapping with zero indirection.
+                let mut orig_tris = Vec::with_capacity(ktris.len());
+                for &ti in &korig {
+                    orig_tris.push(mesh.triangles[ti as usize]);
+                }
+                (orig_tris, korig, None, Vec::new())
+            } else {
+                let f0 = &mesh.frames[0].vertices;
+                let bv: Vec<[f32; 3]> = active.iter().map(|&vi| f0[vi as usize]).collect();
+                (ktris, korig, Some(active), bv)
+            }
+        } else {
+            let mut ktris = Vec::with_capacity(mesh.triangles.len());
+            let mut korig = Vec::with_capacity(mesh.triangles.len());
+            for (i, &tri) in mesh.triangles.iter().enumerate() {
+                if tri[0] == tri[1] || tri[1] == tri[2] || tri[0] == tri[2] {
+                    continue;
+                }
+                ktris.push(tri);
+                korig.push(i as u32);
+            }
+            if ktris.is_empty() {
+                return Err(FluidError::InvalidGeometry(
+                    "deforming mesh has no valid triangles".to_string(),
+                ));
+            }
+            (ktris, korig, None, Vec::new())
+        };
+
+        let init_verts = if bvh_verts.is_empty() {
+            mesh.frames[0].vertices.as_slice()
+        } else {
+            bvh_verts.as_slice()
+        };
+        let active_vcount = init_verts.len();
+        let nodes = mesh_bvh(init_verts, &kept_tris);
         let n = nodes.len();
         let mut tri_verts = Vec::with_capacity(n);
         let mut tri_orig = Vec::with_capacity(n);
         let mut node_end = Vec::with_capacity(n);
-        let mut tri_edges = Vec::with_capacity(n);
-        let mut edge_map: HashMap<u64, (u32, u32)> = HashMap::with_capacity(n * 2);
-        let mut next_edge = 0u32;
+        let mut raw_edges: Vec<(u64, u32, u8)> = Vec::with_capacity(n * 3);
 
-        for node in &nodes {
+        for (ni, node) in nodes.iter().enumerate() {
             let k = node.tri as usize;
             let tri = kept_tris[k];
             tri_verts.push(tri);
             tri_orig.push(kept_orig[k]);
             node_end.push(node.end);
-            let mut eids = [0u32; 3];
-            for (ei, (u, v)) in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])]
-                .into_iter()
-                .enumerate()
-            {
-                let entry = edge_map.entry(edge_key(u, v)).or_insert_with(|| {
-                    let id = next_edge;
-                    next_edge += 1;
-                    (id, 0)
-                });
-                entry.1 += 1;
-                eids[ei] = entry.0;
-            }
-            tri_edges.push(eids);
+            raw_edges.push((edge_key(tri[0], tri[1]), ni as u32, 0));
+            raw_edges.push((edge_key(tri[1], tri[2]), ni as u32, 1));
+            raw_edges.push((edge_key(tri[2], tri[0]), ni as u32, 2));
         }
-        let is_open = edge_map.values().any(|&(_, count)| count != 2);
+        raw_edges.sort_unstable_by_key(|&(key, _, _)| key);
+        let mut tri_edges = vec![[0u32; 3]; n];
+        let mut next_edge = 0u32;
+        let mut idx = 0usize;
+        while idx < raw_edges.len() {
+            let key = raw_edges[idx].0;
+            let eid = next_edge;
+            next_edge += 1;
+            while idx < raw_edges.len() && raw_edges[idx].0 == key {
+                let (_, ni, slot) = raw_edges[idx];
+                tri_edges[ni as usize][slot as usize] = eid;
+                idx += 1;
+            }
+        }
         let edge_count = next_edge as usize;
 
         Ok(Self {
@@ -697,21 +890,26 @@ impl DeformingBvh {
             tri_orig,
             node_end,
             tri_edges,
+            active_verts,
             edge_count,
             is_open,
-            x0: Vec::with_capacity(vcount),
-            x1: Vec::with_capacity(vcount),
+            x0: Vec::with_capacity(active_vcount),
+            x1: Vec::with_capacity(active_vcount),
             lo: vec![Vec3::ZERO; n],
             hi: vec![Vec3::ZERO; n],
             face_n0: vec![[0.0; 3]; n],
             face_n1: vec![[0.0; 3]; n],
-            vert_n0: vec![[0.0; 3]; vcount],
-            vert_n1: vec![[0.0; 3]; vcount],
+            tri_ang0: vec![[0.0; 3]; n],
+            tri_ang1: vec![[0.0; 3]; n],
+            vert_n0: vec![[0.0; 3]; active_vcount],
+            vert_n1: vec![[0.0; 3]; active_vcount],
             edge_n0: vec![[0.0; 3]; edge_count],
             edge_n1: vec![[0.0; 3]; edge_count],
             degen: vec![false; n],
+            ok0: vec![false; n],
             ok1: vec![false; n],
             last_end_frame: None,
+            last_interval: None,
             inv_frame_dt: 0.0,
             max_disp: 0.0,
             max_speed: 0.0,
@@ -720,7 +918,47 @@ impl DeformingBvh {
         })
     }
 
-    /// Number of BVH nodes (one per non-collapsed-index triangle).
+    fn empty(is_open: bool) -> Self {
+        Self {
+            tri_verts: Vec::new(),
+            tri_orig: Vec::new(),
+            node_end: Vec::new(),
+            tri_edges: Vec::new(),
+            active_verts: Some(Vec::new()),
+            edge_count: 0,
+            is_open,
+            x0: Vec::new(),
+            x1: Vec::new(),
+            lo: Vec::new(),
+            hi: Vec::new(),
+            face_n0: Vec::new(),
+            face_n1: Vec::new(),
+            tri_ang0: Vec::new(),
+            tri_ang1: Vec::new(),
+            vert_n0: Vec::new(),
+            vert_n1: Vec::new(),
+            edge_n0: Vec::new(),
+            edge_n1: Vec::new(),
+            degen: Vec::new(),
+            ok0: Vec::new(),
+            ok1: Vec::new(),
+            last_end_frame: None,
+            last_interval: None,
+            inv_frame_dt: 0.0,
+            max_disp: 0.0,
+            max_speed: 0.0,
+            swept_lo: [0.0; 3],
+            swept_hi: [0.0; 3],
+        }
+    }
+
+    /// True when domain culling left no triangles inside the active region.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.tri_verts.is_empty()
+    }
+
+    /// Number of BVH nodes (one per kept non-collapsed-index triangle).
     #[inline]
     pub fn node_count(&self) -> usize {
         self.tri_verts.len()
@@ -762,20 +1000,132 @@ impl DeformingBvh {
         &self.x1
     }
 
+    fn gather_positions_at(
+        active_verts: Option<&[u32]>,
+        mesh: &DeformingMeshData,
+        frame: f64,
+        out: &mut Vec<[f32; 3]>,
+    ) {
+        let Some(active) = active_verts else {
+            mesh.sample_positions_into(frame, out);
+            return;
+        };
+        out.clear();
+        if mesh.frames.is_empty() || active.is_empty() {
+            return;
+        }
+        let (i0, i1, alpha, _) = mesh.interval(frame);
+        let v0 = &mesh.frames[i0].vertices;
+        if i0 == i1 || alpha <= 0.0 {
+            for &vi in active {
+                out.push(v0[vi as usize]);
+            }
+            return;
+        }
+        let v1 = &mesh.frames[i1].vertices;
+        if alpha >= 1.0 {
+            for &vi in active {
+                out.push(v1[vi as usize]);
+            }
+            return;
+        }
+        let w0 = 1.0 - alpha;
+        for &vi in active {
+            let a = v0[vi as usize];
+            let b = v1[vi as usize];
+            out.push([
+                w0 * a[0] + alpha * b[0],
+                w0 * a[1] + alpha * b[1],
+                w0 * a[2] + alpha * b[2],
+            ]);
+        }
+    }
+
+    fn gather_snapshot(
+        active_verts: Option<&[u32]>,
+        mesh: &DeformingMeshData,
+        snap_idx: usize,
+        out: &mut Vec<[f32; 3]>,
+    ) {
+        let src = &mesh.frames[snap_idx].vertices;
+        out.clear();
+        match active_verts {
+            None => out.extend_from_slice(src),
+            Some(active) => {
+                for &vi in active {
+                    out.push(src[vi as usize]);
+                }
+            }
+        }
+    }
+
+    /// Refits swept AABBs and angle-weighted pseudonormals in-place for the
+    /// exact snapshot interval `[i0, i1]` (matching [`DeformingMeshData::interval`]).
+    pub fn refit_interval(
+        &mut self,
+        mesh: &DeformingMeshData,
+        i0: usize,
+        i1: usize,
+        interval_dt: f32,
+    ) {
+        if self.tri_verts.is_empty() {
+            self.last_interval = Some((i0, i1));
+            self.last_end_frame = None;
+            return;
+        }
+        if self.last_interval == Some((i0, i1)) {
+            return;
+        }
+        let sequential = self.last_interval.is_some_and(|(_, prev_i1)| prev_i1 == i0);
+        if sequential {
+            std::mem::swap(&mut self.x0, &mut self.x1);
+            std::mem::swap(&mut self.face_n0, &mut self.face_n1);
+            std::mem::swap(&mut self.vert_n0, &mut self.vert_n1);
+            std::mem::swap(&mut self.edge_n0, &mut self.edge_n1);
+            std::mem::swap(&mut self.ok0, &mut self.ok1);
+            Self::gather_snapshot(self.active_verts.as_deref(), mesh, i1, &mut self.x1);
+        } else {
+            Self::gather_snapshot(self.active_verts.as_deref(), mesh, i0, &mut self.x0);
+            Self::gather_snapshot(self.active_verts.as_deref(), mesh, i1, &mut self.x1);
+        }
+        self.last_interval = Some((i0, i1));
+        self.last_end_frame = None;
+        self.refit_loaded(sequential, interval_dt);
+    }
+
     /// Refits swept AABBs and angle-weighted pseudonormals in-place for the
     /// frame step `[end_frame - 1, end_frame]` with zero heap allocations.
     pub fn refit_step(&mut self, mesh: &DeformingMeshData, end_frame: u32, frame_dt: f32) {
+        if self.tri_verts.is_empty() {
+            self.last_end_frame = Some(end_frame);
+            self.last_interval = None;
+            return;
+        }
         let sequential = end_frame > 0 && self.last_end_frame == Some(end_frame - 1);
         if sequential {
             std::mem::swap(&mut self.x0, &mut self.x1);
             std::mem::swap(&mut self.face_n0, &mut self.face_n1);
             std::mem::swap(&mut self.vert_n0, &mut self.vert_n1);
             std::mem::swap(&mut self.edge_n0, &mut self.edge_n1);
-            mesh.sample_positions_into(f64::from(end_frame), &mut self.x1);
+            std::mem::swap(&mut self.ok0, &mut self.ok1);
+            Self::gather_positions_at(
+                self.active_verts.as_deref(),
+                mesh,
+                f64::from(end_frame),
+                &mut self.x1,
+            );
         } else {
-            mesh.step_endpoints(end_frame, &mut self.x0, &mut self.x1);
+            let f1 = f64::from(end_frame);
+            let f0 = if end_frame == 0 { 0.0 } else { f1 - 1.0 };
+            Self::gather_positions_at(self.active_verts.as_deref(), mesh, f0, &mut self.x0);
+            Self::gather_positions_at(self.active_verts.as_deref(), mesh, f1, &mut self.x1);
         }
         self.last_end_frame = Some(end_frame);
+        self.last_interval = None;
+        self.refit_loaded(sequential, frame_dt);
+    }
+
+    fn refit_loaded(&mut self, sequential: bool, frame_dt: f32) {
         let inv_dt = if frame_dt.is_finite() && frame_dt > 0.0 {
             1.0 / frame_dt
         } else {
@@ -802,54 +1152,173 @@ impl DeformingBvh {
         debug_assert_eq!(self.edge_n0.len(), self.edge_count);
 
         let n = self.tri_verts.len();
-        for i in 0..n {
-            let tri = self.tri_verts[i];
-            let eids = self.tri_edges[i];
-            let (ia, ib, ic) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        const PAR_MIN: usize = 24_576;
+        if n >= PAR_MIN {
+            let threads = std::thread::available_parallelism()
+                .map(|t| t.get().min(8))
+                .unwrap_or(1)
+                .min(n / 8192)
+                .max(1);
+            let chunk = n.div_ceil(threads);
+            let tri_verts = &self.tri_verts;
+            let x0 = &self.x0;
+            let x1 = &self.x1;
+            std::thread::scope(|scope| {
+                let mut lo_rest = self.lo.as_mut_slice();
+                let mut hi_rest = self.hi.as_mut_slice();
+                let mut fn0_rest = self.face_n0.as_mut_slice();
+                let mut fn1_rest = self.face_n1.as_mut_slice();
+                let mut ang0_rest = self.tri_ang0.as_mut_slice();
+                let mut ang1_rest = self.tri_ang1.as_mut_slice();
+                let mut ok0_rest = self.ok0.as_mut_slice();
+                let mut ok1_rest = self.ok1.as_mut_slice();
+                let mut degen_rest = self.degen.as_mut_slice();
+                let mut start = 0usize;
+                while start < n {
+                    let len = (n - start).min(chunk);
+                    let tris = &tri_verts[start..start + len];
+                    let (lo_c, lo_r) = lo_rest.split_at_mut(len);
+                    let (hi_c, hi_r) = hi_rest.split_at_mut(len);
+                    let (fn0_c, fn0_r) = fn0_rest.split_at_mut(len);
+                    let (fn1_c, fn1_r) = fn1_rest.split_at_mut(len);
+                    let (ang0_c, ang0_r) = ang0_rest.split_at_mut(len);
+                    let (ang1_c, ang1_r) = ang1_rest.split_at_mut(len);
+                    let (ok0_c, ok0_r) = ok0_rest.split_at_mut(len);
+                    let (ok1_c, ok1_r) = ok1_rest.split_at_mut(len);
+                    let (degen_c, degen_r) = degen_rest.split_at_mut(len);
+                    lo_rest = lo_r;
+                    hi_rest = hi_r;
+                    fn0_rest = fn0_r;
+                    fn1_rest = fn1_r;
+                    ang0_rest = ang0_r;
+                    ang1_rest = ang1_r;
+                    ok0_rest = ok0_r;
+                    ok1_rest = ok1_r;
+                    degen_rest = degen_r;
+                    scope.spawn(move || {
+                        for i in 0..len {
+                            let tri = tris[i];
+                            let (ia, ib, ic) =
+                                (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+                            let (a0, b0, c0) = (x0[ia], x0[ib], x0[ic]);
+                            let (a1, b1, c1) = (x1[ia], x1[ib], x1[ic]);
+                            let va0 = Vec3::from(a0);
+                            let vb0 = Vec3::from(b0);
+                            let vc0 = Vec3::from(c0);
+                            let va1 = Vec3::from(a1);
+                            let vb1 = Vec3::from(b1);
+                            let vc1 = Vec3::from(c1);
+                            lo_c[i] = va0.min(vb0).min(vc0).min(va1).min(vb1).min(vc1);
+                            hi_c[i] = va0.max(vb0).max(vc0).max(va1).max(vb1).max(vc1);
+                            if !sequential {
+                                let (ok, n0, angs) = compute_face_and_angles(a0, b0, c0);
+                                ok0_c[i] = ok;
+                                fn0_c[i] = n0;
+                                ang0_c[i] = angs;
+                            }
+                            let (ok1, n1, angs1) = compute_face_and_angles(a1, b1, c1);
+                            ok1_c[i] = ok1;
+                            fn1_c[i] = n1;
+                            ang1_c[i] = angs1;
+                            let ok0 = ok0_c[i];
+                            if !ok0 && ok1 {
+                                fn0_c[i] = fn1_c[i];
+                            } else if ok0 && !ok1 {
+                                fn1_c[i] = fn0_c[i];
+                            }
+                            degen_c[i] = !ok0 && !ok1;
+                        }
+                    });
+                    start += len;
+                }
+            });
+            // Scatter-add precomputed angle-weighted normals sequentially (L1-hot, deterministic).
+            if !sequential {
+                for i in 0..n {
+                    if self.ok0[i] {
+                        let tri = self.tri_verts[i];
+                        let eids = self.tri_edges[i];
+                        let n0 = self.face_n0[i];
+                        let ang = self.tri_ang0[i];
+                        let (ia, ib, ic) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+                        self.vert_n0[ia] = add(self.vert_n0[ia], scale(n0, ang[0]));
+                        self.vert_n0[ib] = add(self.vert_n0[ib], scale(n0, ang[1]));
+                        self.vert_n0[ic] = add(self.vert_n0[ic], scale(n0, ang[2]));
+                        for &eid in &eids {
+                            let e = &mut self.edge_n0[eid as usize];
+                            *e = add(*e, n0);
+                        }
+                    }
+                }
+            }
+            for i in 0..n {
+                if self.ok1[i] {
+                    let tri = self.tri_verts[i];
+                    let eids = self.tri_edges[i];
+                    let n1 = self.face_n1[i];
+                    let ang = self.tri_ang1[i];
+                    let (ia, ib, ic) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+                    self.vert_n1[ia] = add(self.vert_n1[ia], scale(n1, ang[0]));
+                    self.vert_n1[ib] = add(self.vert_n1[ib], scale(n1, ang[1]));
+                    self.vert_n1[ic] = add(self.vert_n1[ic], scale(n1, ang[2]));
+                    for &eid in &eids {
+                        let e = &mut self.edge_n1[eid as usize];
+                        *e = add(*e, n1);
+                    }
+                }
+            }
+        } else {
+            for i in 0..n {
+                let tri = self.tri_verts[i];
+                let eids = self.tri_edges[i];
+                let (ia, ib, ic) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
 
-            let (a0, b0, c0) = (self.x0[ia], self.x0[ib], self.x0[ic]);
-            let (a1, b1, c1) = (self.x1[ia], self.x1[ib], self.x1[ic]);
+                let (a0, b0, c0) = (self.x0[ia], self.x0[ib], self.x0[ic]);
+                let (a1, b1, c1) = (self.x1[ia], self.x1[ib], self.x1[ic]);
 
-            let va0 = Vec3::from(a0);
-            let vb0 = Vec3::from(b0);
-            let vc0 = Vec3::from(c0);
-            let va1 = Vec3::from(a1);
-            let vb1 = Vec3::from(b1);
-            let vc1 = Vec3::from(c1);
-            self.lo[i] = va0.min(vb0).min(vc0).min(va1).min(vb1).min(vc1);
-            self.hi[i] = va0.max(vb0).max(vc0).max(va1).max(vb1).max(vc1);
+                let va0 = Vec3::from(a0);
+                let vb0 = Vec3::from(b0);
+                let vc0 = Vec3::from(c0);
+                let va1 = Vec3::from(a1);
+                let vb1 = Vec3::from(b1);
+                let vc1 = Vec3::from(c1);
+                self.lo[i] = va0.min(vb0).min(vc0).min(va1).min(vb1).min(vc1);
+                self.hi[i] = va0.max(vb0).max(vc0).max(va1).max(vb1).max(vc1);
 
-            let ok0 = if sequential {
-                self.ok1[i]
-            } else {
-                accum_pseudo(
-                    a0,
-                    b0,
-                    c0,
+                let ok0 = if sequential {
+                    self.ok0[i]
+                } else {
+                    let ok = accum_pseudo(
+                        a0,
+                        b0,
+                        c0,
+                        [ia, ib, ic],
+                        eids,
+                        &mut self.face_n0[i],
+                        &mut self.vert_n0,
+                        &mut self.edge_n0,
+                    );
+                    self.ok0[i] = ok;
+                    ok
+                };
+                let ok1 = accum_pseudo(
+                    a1,
+                    b1,
+                    c1,
                     [ia, ib, ic],
                     eids,
-                    &mut self.face_n0[i],
-                    &mut self.vert_n0,
-                    &mut self.edge_n0,
-                )
-            };
-            let ok1 = accum_pseudo(
-                a1,
-                b1,
-                c1,
-                [ia, ib, ic],
-                eids,
-                &mut self.face_n1[i],
-                &mut self.vert_n1,
-                &mut self.edge_n1,
-            );
-            self.ok1[i] = ok1;
-            if !ok0 && ok1 {
-                self.face_n0[i] = self.face_n1[i];
-            } else if ok0 && !ok1 {
-                self.face_n1[i] = self.face_n0[i];
+                    &mut self.face_n1[i],
+                    &mut self.vert_n1,
+                    &mut self.edge_n1,
+                );
+                self.ok1[i] = ok1;
+                if !ok0 && ok1 {
+                    self.face_n0[i] = self.face_n1[i];
+                } else if ok0 && !ok1 {
+                    self.face_n1[i] = self.face_n0[i];
+                }
+                self.degen[i] = !ok0 && !ok1;
             }
-            self.degen[i] = !ok0 && !ok1;
         }
 
         // Bottom-up refit in reverse preorder: each node's left child is `i + 1`
@@ -871,58 +1340,201 @@ impl DeformingBvh {
         self.swept_hi = self.hi[0].to_array();
     }
 
+    /// Exact `O(log T)` BVH-accelerated signed distance and outward normal query
+    /// at interpolated fraction `alpha in [0, 1]` of the currently refitted
+    /// interval, with zero heap allocations.
+    pub fn evaluate_sdf_at(&self, p: [f32; 3], alpha: f32) -> ([f32; 3], f32) {
+        let n = self.tri_verts.len();
+        if n == 0 {
+            return ([0.0, 0.0, 1.0], SDF_FAR);
+        }
+        let a_clamped = alpha.clamp(0.0, 1.0);
+        let w0 = 1.0 - a_clamped;
+        let pv = Vec3::from(p);
+
+        // Seed tight upper bound by descending greedily toward the nearer child.
+        let mut uk = 0usize;
+        loop {
+            let uend = self.node_end[uk] as usize;
+            let left = uk + 1;
+            if left >= uend {
+                break;
+            }
+            uk = left;
+            let right = self.node_end[left] as usize;
+            if right < uend {
+                let da = pv - pv.clamp(self.lo[left], self.hi[left]);
+                let db = pv - pv.clamp(self.lo[right], self.hi[right]);
+                if db.length_squared() < da.length_squared() {
+                    uk = right;
+                }
+            }
+        }
+        let mut best2 = f32::INFINITY;
+        if !self.degen[uk] {
+            let ia = self.tri_verts[uk][0] as usize;
+            let va0 = self.x0[ia];
+            let va1 = self.x1[ia];
+            let ua = [
+                w0 * va0[0] + a_clamped * va1[0],
+                w0 * va0[1] + a_clamped * va1[1],
+                w0 * va0[2] + a_clamped * va1[2],
+            ];
+            best2 = len_sq(sub(p, ua)) * 1.0001 + 1e-12;
+        }
+
+        let mut best_i = usize::MAX;
+        let mut best_delta = [0.0f32; 3];
+        let mut best_feat = Feature::Face;
+        let mut k = 0usize;
+        while k < n {
+            let dbox = pv - pv.clamp(self.lo[k], self.hi[k]);
+            if dbox.length_squared() >= best2 {
+                k = self.node_end[k] as usize;
+                continue;
+            }
+            let cur = k;
+            k += 1;
+            if self.degen[cur] {
+                continue;
+            }
+            let tri = self.tri_verts[cur];
+            let (ia, ib, ic) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+            let a = lerp3(self.x0[ia], self.x1[ia], w0, a_clamped);
+            let b = lerp3(self.x0[ib], self.x1[ib], w0, a_clamped);
+            let c = lerp3(self.x0[ic], self.x1[ic], w0, a_clamped);
+            let (q, _, feat) = closest_point_barycentric(p, a, b, c);
+            let d = sub(p, q);
+            let d2 = len_sq(d);
+            if d2 < best2 {
+                best2 = d2;
+                best_i = cur;
+                best_delta = d;
+                best_feat = feat;
+            }
+        }
+        if best_i == usize::MAX {
+            return ([0.0, 0.0, 1.0], SDF_FAR);
+        }
+        let tri = self.tri_verts[best_i];
+        let (ia, ib, ic) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        let a = lerp3(self.x0[ia], self.x1[ia], w0, a_clamped);
+        let b = lerp3(self.x0[ib], self.x1[ib], w0, a_clamped);
+        let c = lerp3(self.x0[ic], self.x1[ic], w0, a_clamped);
+        let face_n = normalize_or(cross(sub(b, a), sub(c, a)), [0.0, 0.0, 1.0]);
+        let fn0 = self.face_n0[best_i];
+        let fn1 = self.face_n1[best_i];
+        let pseudo = match best_feat {
+            Feature::Face => face_n,
+            Feature::Vertex(slot) => {
+                let vi = tri[slot.min(2)] as usize;
+                let p0 = normalize_or(self.vert_n0[vi], fn0);
+                let p1 = normalize_or(self.vert_n1[vi], fn1);
+                normalize_or(lerp3(p0, p1, w0, a_clamped), face_n)
+            }
+            Feature::Edge(slot) => {
+                let eid = self.tri_edges[best_i][slot.min(2)] as usize;
+                let e0 = normalize_or(self.edge_n0[eid], fn0);
+                let e1 = normalize_or(self.edge_n1[eid], fn1);
+                normalize_or(lerp3(e0, e1, w0, a_clamped), face_n)
+            }
+        };
+        let dist = best2.sqrt();
+        let side = if dot(best_delta, pseudo) < 0.0 {
+            -1.0
+        } else {
+            1.0
+        };
+        let normal = if dist > 1.0e-7 {
+            normalize_or(scale(best_delta, side), pseudo)
+        } else {
+            normalize_or(pseudo, [0.0, 0.0, 1.0])
+        };
+        (normal, side * dist)
+    }
+
+    #[inline]
+    fn write_fluid_node(&self, i: usize, base: u32, dst: &mut [GpuColliderPrim]) {
+        let tri = self.tri_verts[i];
+        let eids = self.tri_edges[i];
+        let (ia, ib, ic) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        let fn0 = self.face_n0[i];
+        let fn1 = self.face_n1[i];
+
+        let vp0_0 = pack_normal_10(normalize_or(self.vert_n0[ia], fn0));
+        let vp1_0 = pack_normal_10(normalize_or(self.vert_n0[ib], fn0));
+        let vp2_0 = pack_normal_10(normalize_or(self.vert_n0[ic], fn0));
+        let vp0_1 = pack_normal_10(normalize_or(self.vert_n1[ia], fn1));
+        let vp1_1 = pack_normal_10(normalize_or(self.vert_n1[ib], fn1));
+        let vp2_1 = pack_normal_10(normalize_or(self.vert_n1[ic], fn1));
+
+        let e0_0 = normalize_or(self.edge_n0[eids[0] as usize], fn0);
+        let e1_0 = normalize_or(self.edge_n0[eids[1] as usize], fn0);
+        let e2_0 = normalize_or(self.edge_n0[eids[2] as usize], fn0);
+        let e0_1 = normalize_or(self.edge_n1[eids[0] as usize], fn1);
+        let e1_1 = normalize_or(self.edge_n1[eids[1] as usize], fn1);
+        let e2_1 = normalize_or(self.edge_n1[eids[2] as usize], fn1);
+
+        let (a0, b0, c0) = (self.x0[ia], self.x0[ib], self.x0[ic]);
+        let (a1, b1, c1) = (self.x1[ia], self.x1[ib], self.x1[ic]);
+        let end_slot = base + self.node_end[i] * 2;
+        let flags = u32::from(self.degen[i]);
+
+        dst[0] = GpuColliderPrim {
+            kind_flags: [end_slot, vp0_0, vp1_0, vp2_0],
+            p0: self.lo[i].extend(e2_0[0]).to_array(),
+            p1: self.hi[i].extend(e2_0[1]).to_array(),
+            vel_lin: [a0[0], a0[1], a0[2], 0.0],
+            vel_ang_adh: [b0[0], b0[1], b0[2], 0.0],
+            rotation: [c0[0], c0[1], c0[2], e2_0[2]],
+            pivot: [e0_0[0], e0_0[1], e0_0[2], 0.0],
+            translation: [e1_0[0], e1_0[1], e1_0[2], 0.0],
+        };
+        dst[1] = GpuColliderPrim {
+            kind_flags: [flags, vp0_1, vp1_1, vp2_1],
+            p0: [e0_1[0], e0_1[1], e0_1[2], e2_1[0]],
+            p1: [e1_1[0], e1_1[1], e1_1[2], e2_1[1]],
+            vel_lin: [a1[0], a1[1], a1[2], 0.0],
+            vel_ang_adh: [b1[0], b1[1], b1[2], 0.0],
+            rotation: [c1[0], c1[1], c1[2], e2_1[2]],
+            pivot: [0.0; 4],
+            translation: [0.0; 4],
+        };
+    }
+
     /// Packs `2 * node_count` [`GpuColliderPrim`] records for `collider_sdf.wgsl`
     /// (`kind == 6u`) starting at primitive slot `base`.
     pub fn pack_fluid_nodes(&self, base: u32, out: &mut Vec<GpuColliderPrim>) {
         let n = self.tri_verts.len();
         out.clear();
-        out.reserve(n * 2);
-        for i in 0..n {
-            let tri = self.tri_verts[i];
-            let eids = self.tri_edges[i];
-            let (ia, ib, ic) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
-            let fn0 = self.face_n0[i];
-            let fn1 = self.face_n1[i];
-
-            let vp0_0 = pack_normal_10(normalize_or(self.vert_n0[ia], fn0));
-            let vp1_0 = pack_normal_10(normalize_or(self.vert_n0[ib], fn0));
-            let vp2_0 = pack_normal_10(normalize_or(self.vert_n0[ic], fn0));
-            let vp0_1 = pack_normal_10(normalize_or(self.vert_n1[ia], fn1));
-            let vp1_1 = pack_normal_10(normalize_or(self.vert_n1[ib], fn1));
-            let vp2_1 = pack_normal_10(normalize_or(self.vert_n1[ic], fn1));
-
-            let e0_0 = normalize_or(self.edge_n0[eids[0] as usize], fn0);
-            let e1_0 = normalize_or(self.edge_n0[eids[1] as usize], fn0);
-            let e2_0 = normalize_or(self.edge_n0[eids[2] as usize], fn0);
-            let e0_1 = normalize_or(self.edge_n1[eids[0] as usize], fn1);
-            let e1_1 = normalize_or(self.edge_n1[eids[1] as usize], fn1);
-            let e2_1 = normalize_or(self.edge_n1[eids[2] as usize], fn1);
-
-            let (a0, b0, c0) = (self.x0[ia], self.x0[ib], self.x0[ic]);
-            let (a1, b1, c1) = (self.x1[ia], self.x1[ib], self.x1[ic]);
-            let end_slot = base + self.node_end[i] * 2;
-            let flags = u32::from(self.degen[i]);
-
-            out.push(GpuColliderPrim {
-                kind_flags: [end_slot, vp0_0, vp1_0, vp2_0],
-                p0: self.lo[i].extend(e2_0[0]).to_array(),
-                p1: self.hi[i].extend(e2_0[1]).to_array(),
-                vel_lin: [a0[0], a0[1], a0[2], 0.0],
-                vel_ang_adh: [b0[0], b0[1], b0[2], 0.0],
-                rotation: [c0[0], c0[1], c0[2], e2_0[2]],
-                pivot: [e0_0[0], e0_0[1], e0_0[2], 0.0],
-                translation: [e1_0[0], e1_0[1], e1_0[2], 0.0],
+        if n == 0 {
+            return;
+        }
+        out.resize(n * 2, GpuColliderPrim::default());
+        const PAR_MIN: usize = 24_576;
+        if n >= PAR_MIN {
+            let threads = std::thread::available_parallelism()
+                .map(|t| t.get().min(8))
+                .unwrap_or(1)
+                .min(n / 8192)
+                .max(1);
+            let nodes_per = n.div_ceil(threads);
+            std::thread::scope(|scope| {
+                for (ci, chunk) in out.chunks_mut(nodes_per * 2).enumerate() {
+                    let start = ci * nodes_per;
+                    let me = &*self;
+                    scope.spawn(move || {
+                        let count = chunk.len() / 2;
+                        for j in 0..count {
+                            me.write_fluid_node(start + j, base, &mut chunk[j * 2..j * 2 + 2]);
+                        }
+                    });
+                }
             });
-            out.push(GpuColliderPrim {
-                kind_flags: [flags, vp0_1, vp1_1, vp2_1],
-                p0: [e0_1[0], e0_1[1], e0_1[2], e2_1[0]],
-                p1: [e1_1[0], e1_1[1], e1_1[2], e2_1[1]],
-                vel_lin: [a1[0], a1[1], a1[2], 0.0],
-                vel_ang_adh: [b1[0], b1[1], b1[2], 0.0],
-                rotation: [c1[0], c1[1], c1[2], e2_1[2]],
-                pivot: [0.0; 4],
-                translation: [0.0; 4],
-            });
+        } else {
+            for i in 0..n {
+                self.write_fluid_node(i, base, &mut out[i * 2..i * 2 + 2]);
+            }
         }
     }
 
@@ -931,6 +1543,75 @@ impl DeformingBvh {
     #[inline]
     pub fn snow_slot_floats(&self) -> usize {
         SNOW_DEFORM_HEADER_FLOATS + self.tri_verts.len() * SNOW_DEFORM_NODE_FLOATS
+    }
+
+    #[inline]
+    fn write_snow_node(&self, i: usize, dst: &mut [f32]) {
+        let bits = f32::from_bits;
+        let tri = self.tri_verts[i];
+        let eids = self.tri_edges[i];
+        let (ia, ib, ic) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        let fn0 = self.face_n0[i];
+        let fn1 = self.face_n1[i];
+        let (a0, b0, c0) = (self.x0[ia], self.x0[ib], self.x0[ic]);
+        let (a1, b1, c1) = (self.x1[ia], self.x1[ib], self.x1[ic]);
+        let lo = self.lo[i];
+        let hi = self.hi[i];
+        let vp0_0 = pack_normal_10(normalize_or(self.vert_n0[ia], fn0));
+        let vp1_0 = pack_normal_10(normalize_or(self.vert_n0[ib], fn0));
+        let vp2_0 = pack_normal_10(normalize_or(self.vert_n0[ic], fn0));
+        let vp0_1 = pack_normal_10(normalize_or(self.vert_n1[ia], fn1));
+        let vp1_1 = pack_normal_10(normalize_or(self.vert_n1[ib], fn1));
+        let vp2_1 = pack_normal_10(normalize_or(self.vert_n1[ic], fn1));
+        let ep0_0 = pack_normal_10(normalize_or(self.edge_n0[eids[0] as usize], fn0));
+        let ep1_0 = pack_normal_10(normalize_or(self.edge_n0[eids[1] as usize], fn0));
+        let ep2_0 = pack_normal_10(normalize_or(self.edge_n0[eids[2] as usize], fn0));
+        let ep0_1 = pack_normal_10(normalize_or(self.edge_n1[eids[0] as usize], fn1));
+        let ep1_1 = pack_normal_10(normalize_or(self.edge_n1[eids[1] as usize], fn1));
+        let ep2_1 = pack_normal_10(normalize_or(self.edge_n1[eids[2] as usize], fn1));
+        let record = [
+            lo.x,
+            lo.y,
+            lo.z,
+            bits(self.node_end[i]),
+            hi.x,
+            hi.y,
+            hi.z,
+            bits(u32::from(self.degen[i])),
+            a0[0],
+            a0[1],
+            a0[2],
+            bits(vp0_0),
+            b0[0],
+            b0[1],
+            b0[2],
+            bits(vp1_0),
+            c0[0],
+            c0[1],
+            c0[2],
+            bits(vp2_0),
+            a1[0],
+            a1[1],
+            a1[2],
+            bits(vp0_1),
+            b1[0],
+            b1[1],
+            b1[2],
+            bits(vp1_1),
+            c1[0],
+            c1[1],
+            c1[2],
+            bits(vp2_1),
+            bits(ep0_0),
+            bits(ep1_0),
+            bits(ep2_0),
+            bits(ep0_1),
+            bits(ep1_1),
+            bits(ep2_1),
+            bits(self.tri_orig[i]),
+            self.max_disp,
+        ];
+        dst.copy_from_slice(&record);
     }
 
     /// Packs the 16-float header and `40 * node_count` floats for
@@ -945,10 +1626,10 @@ impl DeformingBvh {
     ) {
         let n = self.tri_verts.len();
         out.clear();
-        out.reserve(self.snow_slot_floats());
+        out.resize(self.snow_slot_floats(), 0.0);
         let bits = f32::from_bits;
         let flags = u32::from(self.is_open);
-        out.extend_from_slice(&[
+        out[..SNOW_DEFORM_HEADER_FLOATS].copy_from_slice(&[
             self.swept_lo[0],
             self.swept_lo[1],
             self.swept_lo[2],
@@ -966,72 +1647,67 @@ impl DeformingBvh {
             bits(sdf_dims[2]),
             sdf_voxel,
         ]);
-        for i in 0..n {
-            let tri = self.tri_verts[i];
-            let eids = self.tri_edges[i];
-            let (ia, ib, ic) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
-            let fn0 = self.face_n0[i];
-            let fn1 = self.face_n1[i];
-            let (a0, b0, c0) = (self.x0[ia], self.x0[ib], self.x0[ic]);
-            let (a1, b1, c1) = (self.x1[ia], self.x1[ib], self.x1[ic]);
-            let lo = self.lo[i];
-            let hi = self.hi[i];
-            let vp0_0 = pack_normal_10(normalize_or(self.vert_n0[ia], fn0));
-            let vp1_0 = pack_normal_10(normalize_or(self.vert_n0[ib], fn0));
-            let vp2_0 = pack_normal_10(normalize_or(self.vert_n0[ic], fn0));
-            let vp0_1 = pack_normal_10(normalize_or(self.vert_n1[ia], fn1));
-            let vp1_1 = pack_normal_10(normalize_or(self.vert_n1[ib], fn1));
-            let vp2_1 = pack_normal_10(normalize_or(self.vert_n1[ic], fn1));
-            let ep0_0 = pack_normal_10(normalize_or(self.edge_n0[eids[0] as usize], fn0));
-            let ep1_0 = pack_normal_10(normalize_or(self.edge_n0[eids[1] as usize], fn0));
-            let ep2_0 = pack_normal_10(normalize_or(self.edge_n0[eids[2] as usize], fn0));
-            let ep0_1 = pack_normal_10(normalize_or(self.edge_n1[eids[0] as usize], fn1));
-            let ep1_1 = pack_normal_10(normalize_or(self.edge_n1[eids[1] as usize], fn1));
-            let ep2_1 = pack_normal_10(normalize_or(self.edge_n1[eids[2] as usize], fn1));
-            out.extend_from_slice(&[
-                lo.x,
-                lo.y,
-                lo.z,
-                bits(self.node_end[i]),
-                hi.x,
-                hi.y,
-                hi.z,
-                bits(u32::from(self.degen[i])),
-                a0[0],
-                a0[1],
-                a0[2],
-                bits(vp0_0),
-                b0[0],
-                b0[1],
-                b0[2],
-                bits(vp1_0),
-                c0[0],
-                c0[1],
-                c0[2],
-                bits(vp2_0),
-                a1[0],
-                a1[1],
-                a1[2],
-                bits(vp0_1),
-                b1[0],
-                b1[1],
-                b1[2],
-                bits(vp1_1),
-                c1[0],
-                c1[1],
-                c1[2],
-                bits(vp2_1),
-                bits(ep0_0),
-                bits(ep1_0),
-                bits(ep2_0),
-                bits(ep0_1),
-                bits(ep1_1),
-                bits(ep2_1),
-                bits(self.tri_orig[i]),
-                self.max_disp,
-            ]);
+        let body = &mut out[SNOW_DEFORM_HEADER_FLOATS..];
+        const PAR_MIN: usize = 24_576;
+        if n >= PAR_MIN {
+            let threads = std::thread::available_parallelism()
+                .map(|t| t.get().min(8))
+                .unwrap_or(1)
+                .min(n / 8192)
+                .max(1);
+            let nodes_per = n.div_ceil(threads);
+            std::thread::scope(|scope| {
+                for (ci, chunk) in body
+                    .chunks_mut(nodes_per * SNOW_DEFORM_NODE_FLOATS)
+                    .enumerate()
+                {
+                    let start = ci * nodes_per;
+                    let me = &*self;
+                    scope.spawn(move || {
+                        let count = chunk.len() / SNOW_DEFORM_NODE_FLOATS;
+                        for j in 0..count {
+                            let off = j * SNOW_DEFORM_NODE_FLOATS;
+                            me.write_snow_node(
+                                start + j,
+                                &mut chunk[off..off + SNOW_DEFORM_NODE_FLOATS],
+                            );
+                        }
+                    });
+                }
+            });
+        } else {
+            for i in 0..n {
+                let off = i * SNOW_DEFORM_NODE_FLOATS;
+                self.write_snow_node(i, &mut body[off..off + SNOW_DEFORM_NODE_FLOATS]);
+            }
         }
     }
+}
+
+#[inline]
+fn lerp3(a: [f32; 3], b: [f32; 3], w0: f32, w1: f32) -> [f32; 3] {
+    [
+        w0 * a[0] + w1 * b[0],
+        w0 * a[1] + w1 * b[1],
+        w0 * a[2] + w1 * b[2],
+    ]
+}
+
+#[inline]
+fn compute_face_and_angles(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> (bool, [f32; 3], [f32; 3]) {
+    let ab = sub(b, a);
+    let ac = sub(c, a);
+    let raw = cross(ab, ac);
+    let area2 = len(raw);
+    let scale2 = len_sq(ab).max(len_sq(ac)).max(len_sq(sub(c, b)));
+    if !area2.is_finite() || area2 <= MIN_TRI_AREA2_REL * scale2 {
+        return (false, [0.0; 3], [0.0; 3]);
+    }
+    let n = scale(raw, 1.0 / area2);
+    let ang_a = angle_between(ab, ac);
+    let ang_b = angle_between(sub(a, b), sub(c, b));
+    let ang_c = angle_between(sub(a, c), sub(b, c));
+    (true, n, [ang_a, ang_b, ang_c])
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -1823,3 +1823,184 @@ fn actor_hide_show_delete_and_part_delete_with_snapshot_undo() {
     assert!(reopened.find(Kind::Object, "Ada.Strands").is_err());
     assert!(reopened.find(Kind::Object, "Ada.Body").is_ok());
 }
+
+#[test]
+fn deforming_actor_snow_and_liquid_skip_unrelated_actors_reuse_cache_and_snow_look_missing_attr() {
+    use ba_core::dom::frame_data::BINDING_KEY;
+    use std::time::Instant;
+
+    extensions();
+    let mut engine = NativeEngine::new().unwrap();
+    let mut overlay = EngineOverlay::default();
+    let mut actor_id = 0u32;
+    let mut floor_id = 0u32;
+    let mut snow_mat = 0u32;
+
+    // Bind a real extension actor, add a Subsurf modifier to its mesh part,
+    // and add an UNRELATED object carrying a broken actor binding. Any call to
+    // global `refresh_frame_data()` or `frame_set()` during collider sampling
+    // would immediately fail on the broken unrelated actor!
+    with_engine_scene_overlay(&mut engine, &mut overlay, |s| unsafe {
+        let st = state(6);
+        ok(ba_actor_bind(
+            s,
+            c"Runner".as_ptr(),
+            EVAL,
+            st.as_ptr(),
+            st.len(),
+            &mut actor_id,
+        ));
+        let floor_v: [f32; 12] = [
+            -1.0, -1.0, -0.1, 1.0, -1.0, -0.1, 1.0, 1.0, -0.1, -1.0, 1.0, -0.1,
+        ];
+        let floor_i: [u32; 6] = [0, 1, 2, 0, 2, 3];
+        ok(ba_scene_add_mesh(
+            s,
+            c"Floor".as_ptr(),
+            floor_v.as_ptr(),
+            4,
+            floor_i.as_ptr(),
+            2,
+            &mut floor_id,
+        ));
+        // Verify snow_look_ex's Attribute `.vec("missing", ...)` and `.float("missing_alpha", ...)`
+        // succeed on engine scenes (regression test for "Attribute has no input 'missing'").
+        let m = BaMaterial {
+            rgb: [0.95, 0.97, 1.0],
+            metallic: 0.0,
+            roughness: 0.6,
+            emission: [0.0; 3],
+            strength: 0.0,
+            transmission: 0.0,
+            bump: 0.0,
+            noise_scale: 0.0,
+        };
+        ok(ba_scene_material(s, c"CustomSnowLook".as_ptr(), &m, &mut snow_mat));
+        let mut attr_node = 0u32;
+        ok(ba_shader_node_add(s, snow_mat, c"attribute".as_ptr(), &mut attr_node));
+        ok(ba_shader_set_str(s, snow_mat, attr_node, c"attribute".as_ptr(), c"snow_wet".as_ptr()));
+        let zero = [0.0f32, 0.0, 0.0];
+        ok(ba_shader_set_vec(s, snow_mat, attr_node, c"missing".as_ptr(), zero.as_ptr()));
+        ok(ba_shader_set_float(s, snow_mat, attr_node, c"missing_alpha".as_ptr(), 0.0));
+    });
+
+    // Attach a SUBSURF modifier to Runner.Body (like real humanoid parts) and
+    // plant an unrelated broken actor binding to prove zero global refresh_frame_data().
+    let body = engine.find(Kind::Object, "Runner.Body").unwrap();
+    engine.create_modifier(body, "SUBSURF", "Subdivision").unwrap();
+    let broken = engine.create_object("BrokenUnrelatedActor", None).unwrap();
+    // Minimal valid BACT v2 binding naming a nonexistent evaluator.
+    let mut bad_binding = Vec::new();
+    bad_binding.extend(0x5443_4142u32.to_le_bytes());
+    bad_binding.extend(2u32.to_le_bytes());
+    bad_binding.extend(0u64.to_le_bytes());
+    let eval_name = b"nonexistent.unrelated.eval";
+    bad_binding.extend((eval_name.len() as u32).to_le_bytes());
+    bad_binding.extend(eval_name);
+    bad_binding.extend(0u32.to_le_bytes()); // slot_id
+    bad_binding.extend(0u32.to_le_bytes()); // channels
+    bad_binding.extend(0u32.to_le_bytes()); // parts
+    bad_binding.extend(0u32.to_le_bytes()); // no bake
+    engine.idprop_set_bytes(broken, BINDING_KEY, &bad_binding).unwrap();
+
+    // Sample the same actor across 60 frames in BOTH s.snow() and s.liquid().
+    let saved_frame = engine.frame();
+    let last_frame = 60u32;
+    let mut snow_ms = 0.0;
+    let mut liq_ms = 0.0;
+    with_engine_scene_overlay(&mut engine, &mut overlay, |s| unsafe {
+        ok(ba_scene_find_object(s, c"Runner".as_ptr(), &mut actor_id));
+        ok(ba_scene_find_object(s, c"Floor".as_ptr(), &mut floor_id));
+        let cfg = BaSnowConfig {
+            cell: 0.05,
+            fps: 24.0,
+            min: [-1.0, -1.0, -0.2],
+            max: [1.0, 1.0, 1.2],
+            last_frame,
+            ..Default::default()
+        };
+        let mat = BaSnowMaterial::default();
+        let solids = [
+            BaSnowSolid {
+                id: floor_id,
+                kind: BA_SNOW_SOLID_MESH,
+                ..Default::default()
+            },
+            BaSnowSolid {
+                id: actor_id,
+                kind: BA_SNOW_SOLID_ACTOR,
+                ..Default::default()
+            },
+        ];
+        let snow_look = BaSnowLook::default();
+        let mut snow_idx = 0u32;
+        let t0 = Instant::now();
+        ok(ba_scene_snow(
+            s,
+            &cfg,
+            &mat,
+            1,
+            solids.as_ptr(),
+            solids.len(),
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            &snow_look,
+            std::ptr::null(),
+            &mut snow_idx,
+        ));
+        snow_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+        let dom = BaLiquidDomain {
+            min: [-0.8, -0.8, -0.1],
+            max: [0.8, 0.8, 1.0],
+            grid: [24, 24, 24],
+            fps: 24.0,
+            ..Default::default()
+        };
+        let emitter = BaEmitter {
+            kind: BA_EMITTER_SPHERE,
+            start_frame: 0,
+            end_frame: 2,
+            p0: [0.0, 0.0, 0.8],
+            r0: 0.04,
+            ..Default::default()
+        };
+        let obstacle = BaObstacle {
+            scene: s,
+            id: actor_id,
+            sticky: BA_OBSTACLE_ACTOR,
+            center: [last_frame as f32, 0.0, 0.0],
+            half_extents: [0.0; 3],
+            adhesion: -1.0,
+            friction: -1.0,
+        };
+        let look = BaLiquidLook::default();
+        let t1 = Instant::now();
+        ok(ba_scene_liquid(
+            s,
+            c"blood".as_ptr(),
+            u32::MAX,
+            &dom,
+            &look,
+            &emitter,
+            1,
+            &obstacle,
+            1,
+        ));
+        liq_ms = t1.elapsed().as_secs_f64() * 1e3;
+    });
+
+    eprintln!("BENCH ffi_actor_60f: s.snow={snow_ms:.2}ms, s.liquid(cached)={liq_ms:.2}ms");
+    assert_eq!(engine.frame(), saved_frame, "sampling must not mutate the scene frame");
+    assert!(
+        liq_ms < snow_ms.max(20.0) * 1.5,
+        "s.liquid should reuse cached actor sample: snow={snow_ms:.2}ms liq={liq_ms:.2}ms"
+    );
+}

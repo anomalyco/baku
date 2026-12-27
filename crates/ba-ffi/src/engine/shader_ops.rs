@@ -6133,6 +6133,9 @@ pub(crate) fn shader_set_float(
                 .set_socket_float(socket, value)
                 .map_err(shim_err)?;
         }
+    } else if idname == "ShaderNodeAttribute" && key == "missing_alpha" {
+        // Cycles Attribute nodes default missing attributes to 0 in engine scenes
+        // (matching install_material_graph); accept cleanly for snow_look_ex parity.
     } else if let Some(path) = property_path(&idname, key) {
         set_node_property(ctx.engine, node, path, json!(value))?;
     } else {
@@ -6291,6 +6294,9 @@ pub(crate) fn shader_set_vec(
         } else {
             return Err(invalid(&format!("input {key:?} is not a vector or color")));
         }
+    } else if idname == "ShaderNodeAttribute" && key == "missing" {
+        // Cycles Attribute nodes default missing attributes to [0, 0, 0] in engine
+        // scenes (matching install_material_graph); accept cleanly for snow_look_ex parity.
     } else if let Some(path) = property_path(&idname, key) {
         set_node_property(
             ctx.engine,

@@ -300,10 +300,18 @@ pub(crate) fn prepare_coupled_frame(doc: &Document, frame: u32) -> anyhow::Resul
                 }
                 fluid_sim.step_frame()?;
             }
-            liq.capture_and_cache_frame(coupled_hash, 0)?;
-            sn.capture_and_cache_frame(coupled_hash, 0)?;
+            let has_disk_cache = sn.cache_dir().is_some();
+            if frame == 0 || has_disk_cache || frame <= 8 {
+                if !liq.has_cached_frame(coupled_hash, 0) {
+                    liq.capture_and_cache_frame(coupled_hash, 0)?;
+                }
+                if !sn.has_cached_frame(coupled_hash, 0)? {
+                    sn.capture_and_cache_frame(coupled_hash, 0, frame == 0)?;
+                }
+            }
         }
 
+        let has_disk_cache = sn.cache_dir().is_some();
         let mut cur = sn.live_frame().unwrap_or(0);
         while cur < frame {
             let next = cur + 1;
@@ -315,8 +323,18 @@ pub(crate) fn prepare_coupled_frame(doc: &Document, frame: u32) -> anyhow::Resul
             }
             liq.record_coupled_step();
             sn.record_coupled_step();
-            liq.capture_and_cache_frame(coupled_hash, next)?;
-            sn.capture_and_cache_frame(coupled_hash, next)?;
+            let is_target = next == frame;
+            // Without a disk cache, skip meshing frames far behind the target
+            // (retaining a small recent window for short backward seeks).
+            let should_capture = is_target || has_disk_cache || frame.saturating_sub(next) <= 8;
+            if should_capture {
+                if is_target || !liq.has_cached_frame(coupled_hash, next) {
+                    liq.capture_and_cache_frame(coupled_hash, next)?;
+                }
+                if is_target || !sn.has_cached_frame(coupled_hash, next)? {
+                    sn.capture_and_cache_frame(coupled_hash, next, is_target)?;
+                }
+            }
             cur = next;
         }
     }

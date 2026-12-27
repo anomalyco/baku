@@ -148,6 +148,9 @@ fn deform_collide(s: Shape, pose: Pose, x: vec3<f32>) -> Hit {
   let shi = deform_vec3(base + 4u);
   let max_speed = lattice[base + 7u];
   let count = bitcast<u32>(lattice[base + 8u]);
+  if (count == 0u) {
+    return Hit(vec3(0.0, 0.0, 1.0), 1.0e9, vec3(0.0));
+  }
   let is_open = (bitcast<u32>(lattice[base + 9u]) & 1u) != 0u;
   let shell = select(0.0, lattice[base + 10u], is_open);
   let dx = frame.origin_dx.w;

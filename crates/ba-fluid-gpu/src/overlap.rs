@@ -242,13 +242,28 @@ pub(super) fn obstacle(
         }
         S::DeformingMesh(ref mesh) => {
             let f = f64::from(frame);
+            let (i0, i1, alpha, span) = mesh.interval(f);
+            let mut bvh = match crate::collider::DeformingBvh::new_in_domain(
+                mesh,
+                Some((domain.domain_min, domain.domain_max, 4.0 * domain.voxel_size())),
+            ) {
+                Ok(bvh) => bvh,
+                Err(_) => return false,
+            };
+            if bvh.is_empty() {
+                return false;
+            }
+            let interval_dt = if span > 0.0 {
+                span * domain.frame_dt()
+            } else {
+                domain.frame_dt()
+            };
+            bvh.refit_interval(mesh, i0, i1, interval_dt);
             let mut verts = Vec::new();
             mesh.sample_positions_into(f, &mut verts);
             return any_part(source, domain, |shape| {
                 let p = shape.support(V::X);
-                mesh.evaluate_sdf_and_velocity(p.as_vec3().to_array(), f, domain.frame_dt())
-                    .1
-                    < -1e-6
+                bvh.evaluate_sdf_at(p.as_vec3().to_array(), alpha).1 < -1e-6
                     || mesh.triangles.iter().any(|t| {
                         shape.intersects(Convex::Triangle(
                             t.map(|i| vec(verts[i as usize])),
