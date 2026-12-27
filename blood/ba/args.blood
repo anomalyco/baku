@@ -1075,7 +1075,7 @@ pub fn subcommand_help(command: str, first: Option<str>) -> Option<str> {
         return .Some(WORKER_USAGE)
     }
     if command == "guide" || command == "help" {
-        return .Some("Usage: ba guide [TOPIC|CMD]\n       ba help [TOPIC|CMD]\n\nPrint the full reference, one topic (e.g. physics or \"The loop\"),\nor a command description (e.g. render.sequence).\n")
+        return .Some("Usage: ba guide [TOPIC|CMD]\n       ba guide <ext-id> [TOPIC|all]\n       ba help [TOPIC|CMD]\n\nPrint the full reference, one topic (e.g. physics or \"The loop\"),\nan installed extension guide or sub-topic, or a command description (e.g. render.sequence).\n")
     }
     if command == "commands" {
         return .Some("Usage: ba commands [--full] [--json] [--category NAME]\n\nList each category with its commands; --full adds every summary (or every spec with --json).\n")

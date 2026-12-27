@@ -588,6 +588,15 @@ pub fn discover_manifests(
     (found, errors)
 }
 
+/// A confined sub-topic guide file (`guides/<topic>.md`) inside an installed extension.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtensionSubGuide {
+    /// Lowercase ASCII topic slug derived from the `.md` file stem.
+    pub topic: String,
+    /// Canonical path to the sub-guide file on disk (confined within the extension root).
+    pub path: PathBuf,
+}
+
 /// A guide file (`GUIDE.md` or `guide.md`) provided by an installed extension.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExtensionGuide {
@@ -603,6 +612,8 @@ pub struct ExtensionGuide {
     pub root_dir: PathBuf,
     /// Canonical path to the guide file on disk.
     pub path: PathBuf,
+    /// Sorted, root-confined `guides/*.md` sub-topic files (empty when absent).
+    pub subguides: Vec<ExtensionSubGuide>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -687,13 +698,208 @@ fn inspect_extension_guide_dir(ext_dir: &Path) -> Option<ExtensionGuide> {
         return None;
     }
     let summary = extract_guide_summary(&text, &manifest_summary);
+    let subguides = discover_confined_subguides(ext_dir, &root_dir);
     Some(ExtensionGuide {
         id,
         dir_name,
         summary,
         root_dir,
         path: guide_path,
+        subguides,
     })
+}
+
+/// Return `true` when `raw` is a safe single-segment topic slug (no `..`,
+/// leading `.`, path separators, whitespace, or control characters).
+pub fn is_safe_guide_topic_slug(raw: &str) -> bool {
+    let s = raw.trim();
+    !s.is_empty()
+        && !s.starts_with('.')
+        && !s.contains("..")
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn has_unsafe_topic_chars(raw: &str) -> bool {
+    raw.contains("..") || raw.contains('/') || raw.contains('\\') || raw.contains('\0')
+}
+
+fn discover_confined_subguides(ext_dir: &Path, canonical_root: &Path) -> Vec<ExtensionSubGuide> {
+    let guides_dir = ext_dir.join("guides");
+    if !guides_dir.is_dir() {
+        return Vec::new();
+    }
+    let Ok(canonical_guides) = fs::canonicalize(&guides_dir) else {
+        return Vec::new();
+    };
+    if !canonical_guides.starts_with(canonical_root) || !canonical_guides.is_dir() {
+        return Vec::new();
+    }
+    let Ok(rd) = fs::read_dir(&guides_dir) else {
+        return Vec::new();
+    };
+    let mut entries: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|x| x.path())).collect();
+    entries.sort();
+    let mut by_topic: BTreeMap<String, ExtensionSubGuide> = BTreeMap::new();
+    for path in entries {
+        let is_md = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("md"));
+        if !is_md {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !is_safe_guide_topic_slug(stem) {
+            continue;
+        }
+        let Ok(canonical) = fs::canonicalize(&path) else {
+            continue;
+        };
+        if !canonical.starts_with(canonical_root) || !canonical.is_file() {
+            continue;
+        }
+        let topic = stem.to_ascii_lowercase();
+        by_topic
+            .entry(topic.clone())
+            .or_insert(ExtensionSubGuide {
+                topic,
+                path: canonical,
+            });
+    }
+    by_topic.into_values().collect()
+}
+
+/// Convert a Markdown heading into a lowercase ASCII hyphen-separated slug.
+pub fn guide_heading_slug(heading: &str) -> String {
+    let mut out = String::new();
+    let mut need_dash = false;
+    for ch in heading.chars() {
+        if ch.is_ascii_alphanumeric() {
+            if need_dash && !out.is_empty() {
+                out.push('-');
+            }
+            out.push(ch.to_ascii_lowercase());
+            need_dash = false;
+        } else if !out.is_empty() {
+            need_dash = true;
+        }
+    }
+    out
+}
+
+fn parse_h2_heading(line: &str) -> Option<&str> {
+    let rest = line.strip_prefix("## ").or_else(|| line.strip_prefix("##\t"))?;
+    let trimmed = rest.trim();
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+/// Extract top-level `## <Heading>` sections from a Markdown guide in document
+/// order (ignoring lines inside fenced code blocks). Each section runs from its
+/// `##` heading line up to the next `##` heading (or EOF), normalized to end
+/// with a single `\n`.
+pub fn extract_guide_sections(text: &str) -> Vec<(String, String)> {
+    let mut sections: Vec<(String, String)> = Vec::new();
+    let mut in_fence = false;
+    let mut current_heading: Option<String> = None;
+    let mut current_lines: Vec<&str> = Vec::new();
+
+    let flush = |heading: &mut Option<String>,
+                 lines: &mut Vec<&str>,
+                 out: &mut Vec<(String, String)>| {
+        if let Some(h) = heading.take() {
+            while lines.last().is_some_and(|l| l.trim().is_empty()) {
+                lines.pop();
+            }
+            let mut body = lines.join("\n");
+            body.push('\n');
+            out.push((h, body));
+            lines.clear();
+        }
+    };
+
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+        }
+        if !in_fence && let Some(heading) = parse_h2_heading(line) {
+            flush(&mut current_heading, &mut current_lines, &mut sections);
+            current_heading = Some(heading.to_owned());
+            current_lines.push(line);
+        } else if current_heading.is_some() {
+            current_lines.push(line);
+        }
+    }
+    flush(&mut current_heading, &mut current_lines, &mut sections);
+    sections
+}
+
+/// Find a `## <Heading>` section in `text` using ASCII case-insensitive exact,
+/// prefix, or word matching. Rejects empty queries and path-traversal tokens.
+pub fn find_guide_section(text: &str, query: &str) -> Option<String> {
+    let q = query.trim();
+    if q.is_empty() || has_unsafe_topic_chars(q) {
+        return None;
+    }
+    let q_lower = q.to_ascii_lowercase();
+    let q_slug = guide_heading_slug(q);
+    if q_slug.is_empty() {
+        return None;
+    }
+    let sections = extract_guide_sections(text);
+    if let Some((_, body)) = sections.iter().find(|(h, _)| {
+        h.to_ascii_lowercase() == q_lower || guide_heading_slug(h) == q_slug
+    }) {
+        return Some(body.clone());
+    }
+    if let Some((_, body)) = sections.iter().find(|(h, _)| {
+        h.to_ascii_lowercase().starts_with(&q_lower)
+            || guide_heading_slug(h).starts_with(&q_slug)
+    }) {
+        return Some(body.clone());
+    }
+    sections
+        .into_iter()
+        .find(|(h, _)| {
+            guide_heading_slug(h)
+                .split('-')
+                .any(|word| word == q_slug || word.starts_with(&q_slug))
+        })
+        .map(|(_, body)| body)
+}
+
+/// List sorted, deduplicated sub-topic names for `guide`: `guides/*.md` stems
+/// when present, otherwise slugified `##` headings from `body`.
+pub fn guide_topic_names(guide: &ExtensionGuide, body: &str) -> Vec<String> {
+    if !guide.subguides.is_empty() {
+        return guide.subguides.iter().map(|s| s.topic.clone()).collect();
+    }
+    let mut names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for (heading, _) in extract_guide_sections(body) {
+        let slug = guide_heading_slug(&heading);
+        if !slug.is_empty() {
+            names.insert(slug);
+        }
+    }
+    names.into_iter().collect()
+}
+
+/// Find a confined `guides/<topic>.md` sub-guide by safe, ASCII case-insensitive slug.
+pub fn find_subguide<'a>(
+    guide: &'a ExtensionGuide,
+    topic: &str,
+) -> Option<&'a ExtensionSubGuide> {
+    if !is_safe_guide_topic_slug(topic) {
+        return None;
+    }
+    let q = topic.trim();
+    guide
+        .subguides
+        .iter()
+        .find(|s| s.topic.eq_ignore_ascii_case(q))
 }
 
 /// Discover installed extension guides (`GUIDE.md` or `guide.md`) across the

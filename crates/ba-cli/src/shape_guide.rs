@@ -899,9 +899,125 @@ pub fn extension_guides_section() -> String {
     format_extension_guides(&discover_extension_guides())
 }
 
-/// Search installed extension guides for `query` (ASCII case-insensitive).
-/// Returns tab-separated match lines matching `ba search`'s text layout, or
-/// `None` when no installed extension guide matches.
+/// Render an installed extension's root `GUIDE.md`, appending a 1-line footer
+/// listing available sub-topics when `guides/*.md` (or `##` sections) exist.
+pub fn render_extension_guide(
+    guide: &ba_ext::native_v2::ExtensionGuide,
+) -> Result<String, std::io::Error> {
+    let body = std::fs::read_to_string(&guide.path)?;
+    let mut out = format!("Extension directory: {}\n\n{body}", guide.root_dir.display());
+    let topics = ba_ext::native_v2::guide_topic_names(guide, &body);
+    if !topics.is_empty() {
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(&format!(
+            "\nTopics (run: ba guide {} <topic>): {}\n",
+            guide.id,
+            topics.join(", ")
+        ));
+    }
+    Ok(out)
+}
+
+/// Outcome of resolving `ba guide <ext-id> <topic>`.
+pub enum ExtensionTopicError {
+    /// I/O error reading the guide or sub-guide file.
+    Io(std::path::PathBuf, std::io::Error),
+    /// Unknown or unsafe topic; carries the sorted list of valid topic names.
+    Unknown { valid: Vec<String> },
+}
+
+/// Resolve and render `ba guide <ext-id> <topic>`:
+/// - `all` prints `GUIDE.md` plus every sorted `guides/*.md` file.
+/// - Otherwise checks confined `guides/<topic>.md` (case-insensitive safe slug).
+/// - Falls back to extracting a matching `## <Heading>` section from `GUIDE.md`.
+pub fn render_extension_guide_topic(
+    guide: &ba_ext::native_v2::ExtensionGuide,
+    topic: &str,
+) -> Result<String, ExtensionTopicError> {
+    let trimmed = topic.trim();
+    if trimmed.eq_ignore_ascii_case("all") {
+        let body = std::fs::read_to_string(&guide.path)
+            .map_err(|e| ExtensionTopicError::Io(guide.path.clone(), e))?;
+        let mut out = format!("Extension directory: {}\n\n{body}", guide.root_dir.display());
+        for sub in &guide.subguides {
+            let sub_body = std::fs::read_to_string(&sub.path)
+                .map_err(|e| ExtensionTopicError::Io(sub.path.clone(), e))?;
+            if !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push('\n');
+            out.push_str(&sub_body);
+        }
+        return Ok(out);
+    }
+    if let Some(sub) = ba_ext::native_v2::find_subguide(guide, trimmed) {
+        return std::fs::read_to_string(&sub.path)
+            .map_err(|e| ExtensionTopicError::Io(sub.path.clone(), e));
+    }
+    let body = std::fs::read_to_string(&guide.path)
+        .map_err(|e| ExtensionTopicError::Io(guide.path.clone(), e))?;
+    if let Some(section) = ba_ext::native_v2::find_guide_section(&body, trimmed) {
+        return Ok(section);
+    }
+    Err(ExtensionTopicError::Unknown {
+        valid: ba_ext::native_v2::guide_topic_names(guide, &body),
+    })
+}
+
+fn search_guide_text(
+    label: &str,
+    id_lower: &str,
+    topic_lower: Option<&str>,
+    text: &str,
+    words: &[String],
+    hits: &mut Vec<String>,
+) -> bool {
+    let mut section = String::new();
+    let mut section_lower = String::new();
+    let mut matched_line = false;
+    for (idx, raw_line) in text.lines().enumerate() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let is_heading = trimmed.starts_with('#');
+        if is_heading {
+            let heading = trimmed.trim_start_matches('#').trim();
+            if !heading.is_empty() {
+                section = heading.to_owned();
+                section_lower = section.to_ascii_lowercase();
+            }
+        }
+        let line_lower = trimmed.to_ascii_lowercase();
+        let line_has_any = words.iter().any(|w| line_lower.contains(w.as_str()));
+        let all_match = words.iter().all(|w| {
+            line_lower.contains(w.as_str())
+                || section_lower.contains(w.as_str())
+                || id_lower.contains(w.as_str())
+                || topic_lower.is_some_and(|t| t.contains(w.as_str()))
+        });
+        if line_has_any && all_match {
+            matched_line = true;
+            let line_no = idx + 1;
+            if !is_heading && !section.is_empty() {
+                hits.push(format!(
+                    "ba guide {label}\textension-guide\t{label}:{line_no} [{section}] {trimmed}"
+                ));
+            } else {
+                hits.push(format!(
+                    "ba guide {label}\textension-guide\t{label}:{line_no} {trimmed}"
+                ));
+            }
+        }
+    }
+    matched_line
+}
+
+/// Search installed extension guides (`GUIDE.md` and `guides/*.md`) for `query`
+/// (ASCII case-insensitive). Returns tab-separated match lines matching
+/// `ba search`'s text layout, or `None` when no installed extension guide matches.
 pub fn search_extension_guides(query: &str) -> Option<String> {
     let words: Vec<String> = query
         .split_whitespace()
@@ -917,46 +1033,33 @@ pub fn search_extension_guides(query: &str) -> Option<String> {
             continue;
         };
         let id_lower = guide.id.to_ascii_lowercase();
-        let mut section = String::new();
-        let mut section_lower = String::new();
-        let mut matched_line = false;
-        for (idx, raw_line) in text.lines().enumerate() {
-            let trimmed = raw_line.trim();
-            if trimmed.is_empty() {
+        let mut matched_any =
+            search_guide_text(&guide.id, &id_lower, None, &text, &words, &mut hits);
+        for sub in &guide.subguides {
+            let Ok(sub_text) = std::fs::read_to_string(&sub.path) else {
                 continue;
-            }
-            let is_heading = trimmed.starts_with('#');
-            if is_heading {
-                let heading = trimmed.trim_start_matches('#').trim();
-                if !heading.is_empty() {
-                    section = heading.to_owned();
-                    section_lower = section.to_ascii_lowercase();
-                }
-            }
-            let line_lower = trimmed.to_ascii_lowercase();
-            let line_has_any = words.iter().any(|w| line_lower.contains(w.as_str()));
-            let all_match = words.iter().all(|w| {
-                line_lower.contains(w.as_str())
-                    || section_lower.contains(w.as_str())
-                    || id_lower.contains(w.as_str())
-            });
-            if line_has_any && all_match {
-                matched_line = true;
-                let line_no = idx + 1;
-                if !is_heading && !section.is_empty() {
-                    hits.push(format!(
-                        "ba guide {}\textension-guide\t{}:{line_no} [{section}] {trimmed}",
-                        guide.id, guide.id
-                    ));
-                } else {
-                    hits.push(format!(
-                        "ba guide {}\textension-guide\t{}:{line_no} {trimmed}",
-                        guide.id, guide.id
-                    ));
-                }
+            };
+            let label = format!("{} {}", guide.id, sub.topic);
+            let sub_matched = search_guide_text(
+                &label,
+                &id_lower,
+                Some(sub.topic.as_str()),
+                &sub_text,
+                &words,
+                &mut hits,
+            );
+            if sub_matched {
+                matched_any = true;
+            } else if words.iter().any(|w| sub.topic.contains(w.as_str()))
+                && words
+                    .iter()
+                    .all(|w| sub.topic.contains(w.as_str()) || id_lower.contains(w.as_str()))
+            {
+                matched_any = true;
+                hits.push(format!("ba guide {label}\textension-guide\t{label}"));
             }
         }
-        if !matched_line && words.iter().all(|w| id_lower.contains(w.as_str())) {
+        if !matched_any && words.iter().all(|w| id_lower.contains(w.as_str())) {
             let desc = if guide.summary.is_empty() {
                 guide.id.as_str()
             } else {

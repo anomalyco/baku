@@ -184,17 +184,49 @@ fn topic(name: &str) -> Result<String, CliError> {
     }
     let ext_guides = crate::shape_guide::discover_extension_guides();
     if let Some(guide) = ba_ext::native_v2::find_guide(&ext_guides, name) {
-        let body = std::fs::read_to_string(&guide.path).map_err(|err| {
+        return crate::shape_guide::render_extension_guide(guide).map_err(|err| {
             CliError::internal(format!(
                 "Failed to read guide for extension '{}' at {}: {err}",
                 guide.id,
                 guide.path.display()
             ))
-        })?;
-        return Ok(format!(
-            "Extension directory: {}\n\n{body}",
-            guide.root_dir.display()
-        ));
+        });
+    }
+    if let Some((ext_query, sub_query)) = name.split_once(' ')
+        && let Some(guide) = ba_ext::native_v2::find_guide(&ext_guides, ext_query)
+    {
+        return crate::shape_guide::render_extension_guide_topic(guide, sub_query).map_err(
+            |err| match err {
+                crate::shape_guide::ExtensionTopicError::Io(path, io_err) => CliError::internal(
+                    format!(
+                        "Failed to read guide for extension '{}' at {}: {io_err}",
+                        guide.id,
+                        path.display()
+                    ),
+                ),
+                crate::shape_guide::ExtensionTopicError::Unknown { valid } => {
+                    let hint = if valid.is_empty() {
+                        format!(
+                            "Extension '{}' has no sub-topics. Run: ba guide {}.",
+                            guide.id, guide.id
+                        )
+                    } else {
+                        format!(
+                            "Valid topics for {}: {} (or all). Run: ba guide {} <topic>.",
+                            guide.id,
+                            valid.join(", "),
+                            guide.id
+                        )
+                    };
+                    CliError::unknown_command(format!(
+                        "error[BA401]: Unknown topic '{}' for extension '{}'",
+                        sub_query.trim(),
+                        guide.id
+                    ))
+                    .with_hint(hint)
+                }
+            },
+        );
     }
     let names = topics()
         .map(|(title, _)| title)

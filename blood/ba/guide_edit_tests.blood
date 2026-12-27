@@ -166,6 +166,16 @@ test "guide arg parsing and routing" {
         as_json: false,
         full: false,
     })
+    assert parse_guide_args(["acme.widget", "poses"]) == .Ok(GuideRoute.Registry {
+        name: "acme.widget poses",
+        as_json: false,
+        full: false,
+    })
+    assert parse_guide_args(["acme.widget", "all"]) == .Ok(GuideRoute.Registry {
+        name: "acme.widget all",
+        as_json: false,
+        full: false,
+    })
     assert parse_guide_args(["snow"]) == .Ok(GuideRoute.Section(GuideSection.Snow))
 
     ge_assert_guide_err(parse_guide_args(["--bogus"]), "unknown flag '--bogus' for describe")
