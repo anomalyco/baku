@@ -765,7 +765,7 @@ Always use Baku's farm to render on another machine. Never copy scenes over SSH 
      Paste or pipe that ticket into the worker's `ba worker join` / `ba worker join -`.
      If the worker is already trusted, stdout is empty (no new ticket needed).
   3. Verify pairing and lanes (idle = ready) on home:
-       ba status                   # or: ba --session NAME status (inspects farm.workers and farm.jobs)
+       ba status                   # works without a running session; or: ba --session NAME status (once NAME is started)
   Roles & grants:
   - One installation can be BOTH home AND worker simultaneously (the second role lives in
     <config>/<role> with its own identity, lock, and admin socket, sharing GPU-slot admission).
@@ -773,7 +773,8 @@ Always use Baku's farm to render on another machine. Never copy scenes over SSH 
     XDG_CONFIG_HOME (share BAKU_GPU_SLOT_PREFIX if both use the same GPU).
   - Grants are per session and survive session shutdown: run `ba --session NAME worker host <worker-id>`
     for each session name.
-  - Remove access (revoking the last grant stops the broker; on a worker, revoke the 64-hex home ID):
+  - Remove access (revoking the last grant stops the broker and automatically revokes/stops a connected
+    worker; run revoke on the worker with the 64-hex `home <id>` from pairing stderr only if disconnected):
        ba --session NAME worker unhost <worker-id>
        ba worker revoke <id>       # 64-hex worker/home ID or 32-hex invite ID
 

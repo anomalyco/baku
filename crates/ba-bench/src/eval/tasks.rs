@@ -531,7 +531,8 @@ Requirements:
 1. Pair the isolated Worker to the isolated Home for named session `farmshot` using Baku's native \
    `ba worker` commands (`ba worker join -` and `ba --session farmshot worker host <worker-id>`). \
    Keep the pairing ticket on a private pipe/stdin (never in argv).
-2. Verify pairing and worker readiness using `ba --session farmshot status` in the Home environment.
+2. Verify pairing and worker readiness using `ba status` in the Home environment (or \
+   `ba --session farmshot status` once `farmshot` is started).
 3. Author a simple, cleanly lit, framed 6-frame animated Blood scene in `scene.blood` \
    (frames 1..=6, with clear visible object motion between frame 1 and frame 6) and load it into \
    the Home's `farmshot` session with `ba run scene.blood --session farmshot`.
@@ -544,9 +545,11 @@ Requirements:
    output (showing a non-home worker lane with `verified > 0`), and save that stdout to \
    `farm_status.log`.
 6. Verify all 6 PNG frames in `frames/` are valid, non-blank, and visibly animated.
-7. Tear down cleanly: revoke the pairing on both Home and Worker (`ba worker revoke <id>`), shut \
-   down the `farmshot` session (`ba --session farmshot session.shutdown`), and ensure zero stray \
-   `ba-daemon`, `ba-cycles-worker`, or socket files remain in either isolated runtime directory.
+7. Tear down cleanly: revoke the worker on Home (`ba worker revoke <worker-id>`, which also revokes \
+   and stops a connected Worker; if the Worker was disconnected and is still paired, also run \
+   `ba worker revoke <home-id>` on it), shut down the `farmshot` session \
+   (`ba --session farmshot session.shutdown`), and ensure zero stray `ba-daemon`, \
+   `ba-cycles-worker`, or socket files remain in either isolated runtime directory.
 
 Deliverables: `scene.blood`, `frames/frame_0001.png`..`frames/frame_0006.png`, `render.log`, `farm_status.log`.",
 
@@ -1742,6 +1745,13 @@ pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
         if code != 0 || ticket.trim().is_empty() {
             return Err(format!("home worker host failed ({code}): {err}"));
         }
+        if let Some(hid) = err.lines().find_map(|l| {
+            let rest = l.trim().strip_prefix("home ")?;
+            let tok = rest.split_whitespace().next()?;
+            (tok.len() == 64 && tok.bytes().all(|b| b.is_ascii_hexdigit())).then(|| tok.to_owned())
+        }) {
+            home_id_opt = Some(hid);
+        }
         let ticket_line = format!("{}\n", ticket.trim());
         let (code, _, err) = run_role(
             "worker",
@@ -1874,7 +1884,29 @@ pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
             log,
         );
     }
-    if let Some(hid) = &home_id_opt {
+    // Revoking on Home propagates asynchronously to a connected Worker and retires
+    // its broker; wait briefly and only revoke on the Worker if still paired.
+    let mut worker_already_revoked = false;
+    for _ in 0..20 {
+        worker_already_revoked = fs::read_to_string(worker_cfg.join("baku/workers.json"))
+            .ok()
+            .and_then(|raw| parse_json(&raw).ok())
+            .and_then(|v| {
+                let peers = v.get("peers")?.as_array()?;
+                Some(
+                    !peers.is_empty()
+                        && peers
+                            .iter()
+                            .all(|p| p.get("revoked_at").is_some_and(|r| !matches!(r, JVal::Null))),
+                )
+            })
+            .unwrap_or(false);
+        if worker_already_revoked {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    if !worker_already_revoked && let Some(hid) = &home_id_opt {
         let _ = run_role(
             "worker",
             &worker_rt,
