@@ -1587,3 +1587,239 @@ fn hair_raw_c_abi_scene_free_and_warm_start() {
         .fold(0.0f32, f32::max);
     assert!(max_diff < 1e-6, "frame-by-frame raw step drift {max_diff:.3e} m");
 }
+
+/// A2: a linked actor with override evaluates cleanly across multiple frames, two links
+/// of the same master play different channels independently, the library file stays
+/// untouched, and without `make_override` evaluating another frame still errors loudly.
+#[test]
+fn linked_actor_with_override_evaluates_independently_and_preserves_library() {
+    let dir = tempfile::tempdir().unwrap();
+    let master_path = dir.path().join("ada_master.blend");
+    let master_c = c(master_path.to_str().unwrap());
+
+    // Build and save master.blend with actor "Ada" at frame 1.
+    {
+        let mut master = NativeEngine::new().unwrap();
+        bind(&mut master, "Ada", 12);
+        master.save(&master_path).unwrap();
+    }
+    let master_bytes_before = std::fs::read(&master_path).unwrap();
+
+    // Without make_override: frame 1 matches the saved file, advancing fails loudly.
+    {
+        let mut shot = NativeEngine::new().unwrap();
+        on(&mut shot, |s| unsafe {
+            let mut ids = [0u32; 16];
+            let mut count = 0usize;
+            ok(ba_scene_link_asset(
+                s,
+                master_c.as_ptr(),
+                c"Ada".as_ptr(),
+                0,
+                ids.as_mut_ptr(),
+                ids.len(),
+                &mut count,
+            ));
+            assert!(count >= 1);
+        });
+        let err = shot.frame_set(2).unwrap_err();
+        assert!(
+            err.message.contains("linked datablock"),
+            "expected linked datablock error without override, got: {}",
+            err.message
+        );
+    }
+
+    // With make_override: link the same master twice, drive different channels, step 3 frames.
+    let mut shot = NativeEngine::new().unwrap();
+    let (ada1_name, ada2_name) = on(&mut shot, |s| unsafe {
+        let mut ids1 = [0u32; 16];
+        let mut count1 = 0usize;
+        ok(ba_scene_link_asset(
+            s,
+            master_c.as_ptr(),
+            c"Ada".as_ptr(),
+            1,
+            ids1.as_mut_ptr(),
+            ids1.len(),
+            &mut count1,
+        ));
+        assert!(count1 >= 1);
+        let mut ids2 = [0u32; 16];
+        let mut count2 = 0usize;
+        ok(ba_scene_link_asset(
+            s,
+            master_c.as_ptr(),
+            c"Ada".as_ptr(),
+            1,
+            ids2.as_mut_ptr(),
+            ids2.len(),
+            &mut count2,
+        ));
+        assert!(count2 >= 1);
+        let mut buf1 = [0u8; 64];
+        let mut len1 = 0usize;
+        ok(ba_object_name(s, ids1[0], buf1.as_mut_ptr(), buf1.len(), &mut len1));
+        let mut buf2 = [0u8; 64];
+        let mut len2 = 0usize;
+        ok(ba_object_name(s, ids2[0], buf2.as_mut_ptr(), buf2.len(), &mut len2));
+        (
+            String::from_utf8(buf1[..len1].to_vec()).unwrap(),
+            String::from_utf8(buf2[..len2].to_vec()).unwrap(),
+        )
+    });
+    assert_ne!(ada1_name, ada2_name);
+    let ada1_c = c(&ada1_name);
+    let ada2_c = c(&ada2_name);
+
+    // Key opposing sway ramps on the two linked override instances.
+    on(&mut shot, |s| unsafe {
+        let frames = [1.0f32, 3.0];
+        let pos = [0.2f32, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0];
+        let neg = [-0.2f32, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0];
+        ok(ba_actor_channel_keys(
+            s,
+            ada1_c.as_ptr(),
+            c"sway".as_ptr(),
+            0,
+            frames.as_ptr(),
+            pos.as_ptr(),
+            std::ptr::null(),
+            2,
+            0,
+        ));
+        ok(ba_actor_channel_keys(
+            s,
+            ada2_c.as_ptr(),
+            c"sway".as_ptr(),
+            0,
+            frames.as_ptr(),
+            neg.as_ptr(),
+            std::ptr::null(),
+            2,
+            0,
+        ));
+    });
+
+    let part_name = |engine: &mut NativeEngine, actor: &CString| -> String {
+        on(engine, |s| unsafe {
+            let mut id = 0u32;
+            ok(ba_actor_part(s, actor.as_ptr(), c"Body".as_ptr(), &mut id));
+            let mut buf = [0u8; 64];
+            let mut len = 0usize;
+            ok(ba_object_name(s, id, buf.as_mut_ptr(), buf.len(), &mut len));
+            String::from_utf8(buf[..len].to_vec()).unwrap()
+        })
+    };
+    let body1 = part_name(&mut shot, &ada1_c);
+    let body2 = part_name(&mut shot, &ada2_c);
+    assert_ne!(body1, body2);
+
+    let mut prev1 = f32::NEG_INFINITY;
+    let mut prev2 = f32::INFINITY;
+    for frame in 1..=3 {
+        shot.frame_set(frame).unwrap();
+        let w1 = widest(&vertices(&shot, &body1));
+        let w2 = widest(&vertices(&shot, &body2));
+        assert!(w1 > prev1, "frame {frame}: ada1 did not advance ({w1} <= {prev1})");
+        assert!(w2 < prev2, "frame {frame}: ada2 did not advance in opposite direction ({w2} >= {prev2})");
+        assert!((w1 - w2).abs() > 0.1, "frame {frame}: instances collapsed ({w1} vs {w2})");
+        prev1 = w1;
+        prev2 = w2;
+    }
+
+    // Library file on disk is completely untouched.
+    assert_eq!(std::fs::read(&master_path).unwrap(), master_bytes_before);
+}
+
+/// A3 & A4: deleting a part keeps it deleted across frames and reopen; hiding, showing,
+/// and deleting an actor takes its parts along (preserving user-hidden parts), and undo
+/// by snapshot restores all of it.
+#[test]
+fn actor_hide_show_delete_and_part_delete_with_snapshot_undo() {
+    let mut engine = NativeEngine::new().unwrap();
+    bind(&mut engine, "Ada", 12);
+
+    let hidden_of = |engine: &mut NativeEngine, name: &str| -> bool {
+        let name_c = c(name);
+        on(engine, |s| unsafe {
+            let mut id = 0u32;
+            ok(ba_scene_find_object(s, name_c.as_ptr(), &mut id));
+            let mut h = 0u32;
+            ok(ba_object_is_hidden(s, id, &mut h));
+            h != 0
+        })
+    };
+
+    // Hide Strands by hand before hiding the actor.
+    on(&mut engine, |s| unsafe {
+        let mut strands_id = 0u32;
+        ok(ba_actor_part(s, c"Ada".as_ptr(), c"Strands".as_ptr(), &mut strands_id));
+        ok(ba_object_set_hidden(s, strands_id, 1));
+    });
+    assert!(!hidden_of(&mut engine, "Ada"));
+    assert!(!hidden_of(&mut engine, "Ada.Body"));
+    assert!(hidden_of(&mut engine, "Ada.Strands"));
+
+    let before = engine.checkpoint();
+    let saved = engine.exact_save().to_vec();
+
+    // Hide the actor: Body becomes hidden too; Strands stays hidden.
+    on(&mut engine, |s| unsafe {
+        let mut ada_id = 0u32;
+        ok(ba_scene_find_object(s, c"Ada".as_ptr(), &mut ada_id));
+        ok(ba_object_set_hidden(s, ada_id, 1));
+    });
+    assert!(hidden_of(&mut engine, "Ada"));
+    assert!(hidden_of(&mut engine, "Ada.Body"));
+    assert!(hidden_of(&mut engine, "Ada.Strands"));
+
+    // Advancing a frame while hidden keeps parts hidden.
+    engine.frame_set(2).unwrap();
+    assert!(hidden_of(&mut engine, "Ada"));
+    assert!(hidden_of(&mut engine, "Ada.Body"));
+    assert!(hidden_of(&mut engine, "Ada.Strands"));
+
+    // Show the actor: Body comes back, Strands (hidden by hand before) stays hidden!
+    on(&mut engine, |s| unsafe {
+        let mut ada_id = 0u32;
+        ok(ba_scene_find_object(s, c"Ada".as_ptr(), &mut ada_id));
+        ok(ba_object_set_hidden(s, ada_id, 0));
+    });
+    assert!(!hidden_of(&mut engine, "Ada"));
+    assert!(!hidden_of(&mut engine, "Ada.Body"));
+    assert!(hidden_of(&mut engine, "Ada.Strands"));
+
+    // Delete the actor: actor and all its parts are removed.
+    on(&mut engine, |s| unsafe {
+        let mut ada_id = 0u32;
+        ok(ba_scene_find_object(s, c"Ada".as_ptr(), &mut ada_id));
+        ok(ba_object_delete(s, ada_id));
+    });
+    assert!(engine.find(Kind::Object, "Ada").is_err());
+    assert!(engine.find(Kind::Object, "Ada.Body").is_err());
+    assert!(engine.find(Kind::Object, "Ada.Strands").is_err());
+
+    // Undo by snapshot brings all of it back exactly.
+    engine.restore(&before).unwrap();
+    assert_eq!(engine.exact_save(), saved);
+    assert!(!hidden_of(&mut engine, "Ada"));
+    assert!(!hidden_of(&mut engine, "Ada.Body"));
+    assert!(hidden_of(&mut engine, "Ada.Strands"));
+
+    // A3 via FFI: deleting a part keeps it gone for 10 frames and after save & reopen.
+    on(&mut engine, |s| {
+        let mut sid = 0u32;
+        ok(unsafe { ba_actor_part(s, c"Ada".as_ptr(), c"Strands".as_ptr(), &mut sid) });
+        ok(ba_object_delete(s, sid));
+    });
+    for frame in 1..=10 {
+        engine.frame_set(frame).unwrap();
+        assert!(engine.find(Kind::Object, "Ada.Strands").is_err(), "frame {frame}");
+        assert!(engine.find(Kind::Object, "Ada.Body").is_ok(), "frame {frame}");
+    }
+    let mut reopened = NativeEngine::from_bytes(engine.exact_save()).unwrap();
+    reopened.frame_set(12).unwrap();
+    assert!(reopened.find(Kind::Object, "Ada.Strands").is_err());
+    assert!(reopened.find(Kind::Object, "Ada.Body").is_ok());
+}
