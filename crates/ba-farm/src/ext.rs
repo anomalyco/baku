@@ -142,15 +142,17 @@ impl std::fmt::Display for MissingExtensionsError {
 impl std::error::Error for MissingExtensionsError {}
 
 /// Discover this host's advertised [`ExtCaps`] (target triple, `blood` compiler
-/// availability, and installed native v2 extensions with BLAKE3 digests).
+/// availability, and installed native v2 extensions with full-bundle `BAEXTB01`
+/// BLAKE3 content digests matching [`pack_binary_dir`]).
 pub fn discover_host_caps(extra_dirs: &[PathBuf]) -> ExtCaps {
+    let host_target = host_target_triple();
     let (manifests, _) = discover_manifests(extra_dirs, None);
     let mut installed = Vec::new();
     for m in manifests {
-        let Some(lib_path) = &m.library_path else {
+        if m.library_path.is_none() {
             continue;
-        };
-        let Ok(digest) = hash_installed_manifest(&m.manifest_path, lib_path) else {
+        }
+        let Ok(digest) = hash_binary_dir(&m.root_dir, &host_target, true) else {
             continue;
         };
         installed.push(InstalledExt {
@@ -161,26 +163,10 @@ pub fn discover_host_caps(extra_dirs: &[PathBuf]) -> ExtCaps {
     }
     installed.sort_by(|a, b| a.id.cmp(&b.id));
     ExtCaps {
-        target: host_target_triple(),
+        target: host_target,
         has_blood: is_blood_available(),
         installed,
     }
-}
-
-fn hash_installed_manifest(manifest_path: &Path, lib_path: &Path) -> Result<Hash> {
-    let mut h = blake3::Hasher::new();
-    for path in [manifest_path, lib_path] {
-        let mut f = File::open(path)?;
-        let mut buf = [0u8; 64 * 1024];
-        loop {
-            let n = f.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            h.update(&buf[..n]);
-        }
-    }
-    Ok(*h.finalize().as_bytes())
 }
 
 fn is_skipped_dir(name: &str) -> bool {
@@ -320,23 +306,82 @@ fn encode_bundle(
     })
 }
 
-/// Pack a prebuilt native v2 extension directory for `target` into a
-/// deterministic, BLAKE3-hashed `BAEXTB01` binary bundle.
-pub fn pack_binary_dir(root: &Path, target: &str, allow_generic: bool) -> Result<PackedBundle> {
+fn hash_bundle_files(
+    id: &str,
+    version: &str,
+    target: &str,
+    kind: ExtBundleKind,
+    files: &BTreeMap<String, (PathBuf, u32)>,
+) -> Result<Hash> {
+    let mut h = blake3::Hasher::new();
+    let put = |h: &mut blake3::Hasher, s: &str| {
+        h.update(&(s.len() as u32).to_le_bytes());
+        h.update(s.as_bytes());
+    };
+    h.update(BUNDLE_MAGIC);
+    h.update(&BUNDLE_VERSION.to_le_bytes());
+    h.update(&[kind as u8]);
+    put(&mut h, id);
+    put(&mut h, version);
+    put(&mut h, target);
+    let count = u32::try_from(files.len()).context("bundle file count overflow")?;
+    h.update(&count.to_le_bytes());
+    let mut buf = [0u8; 64 * 1024];
+    for (rel, (path, mode)) in files {
+        validate_rel_path(rel)?;
+        let mut file = fs::File::open(path).with_context(|| format!("reading {}", path.display()))?;
+        let len = file
+            .metadata()
+            .with_context(|| format!("stat {}", path.display()))?
+            .len();
+        put(&mut h, rel);
+        h.update(&mode.to_le_bytes());
+        h.update(&len.to_le_bytes());
+        let mut copied = 0u64;
+        loop {
+            let n = file
+                .read(&mut buf)
+                .with_context(|| format!("reading {}", path.display()))?;
+            if n == 0 {
+                break;
+            }
+            h.update(&buf[..n]);
+            copied += n as u64;
+        }
+        ensure!(
+            copied == len,
+            "extension file {} changed size while hashing (expected {len}, read {copied})",
+            path.display()
+        );
+    }
+    Ok(*h.finalize().as_bytes())
+}
+
+type BundleFiles = BTreeMap<String, (PathBuf, u32)>;
+
+fn collect_binary_dir_files(
+    root: &Path,
+    target: &str,
+    allow_generic: bool,
+) -> Result<(NativeExtManifest, BundleFiles)> {
     let manifest_path = root.join("extension.toml");
     let manifest = parse_manifest_toml(&manifest_path)
         .with_context(|| format!("parsing {}", manifest_path.display()))?;
     let (_, lib_ext) =
         target_dll_affixes(target).with_context(|| format!("unsupported target '{target}'"))?;
-    let lib_path =
-        resolve_library_path_for_target(&manifest.root_dir, &manifest.library_name, target, allow_generic)?
-            .with_context(|| {
-                format!(
-                    "no compiled library '{}' for target '{target}' under {}",
-                    manifest.library_name,
-                    manifest.root_dir.display()
-                )
-            })?;
+    let lib_path = resolve_library_path_for_target(
+        &manifest.root_dir,
+        &manifest.library_name,
+        target,
+        allow_generic,
+    )?
+    .with_context(|| {
+        format!(
+            "no compiled library '{}' for target '{target}' under {}",
+            manifest.library_name,
+            manifest.root_dir.display()
+        )
+    })?;
 
     let mut files = BTreeMap::new();
     files.insert(
@@ -368,6 +413,27 @@ pub fn pack_binary_dir(root: &Path, target: &str, allow_generic: bool) -> Result
     };
     files.insert(lib_rel, (lib_path, 0o755));
     collect_tree(&manifest.root_dir, Some(lib_ext), &mut files)?;
+    Ok((manifest, files))
+}
+
+/// Compute the exact `BAEXTB01` BLAKE3 content digest that [`pack_binary_dir`]
+/// produces for `root` and `target` (covering `extension.toml`, the shared
+/// library, and all bundled files/assets) without buffering the bundle in RAM.
+pub fn hash_binary_dir(root: &Path, target: &str, allow_generic: bool) -> Result<Hash> {
+    let (manifest, files) = collect_binary_dir_files(root, target, allow_generic)?;
+    hash_bundle_files(
+        &manifest.id,
+        &manifest.version,
+        target,
+        ExtBundleKind::Binary,
+        &files,
+    )
+}
+
+/// Pack a prebuilt native v2 extension directory for `target` into a
+/// deterministic, BLAKE3-hashed `BAEXTB01` binary bundle.
+pub fn pack_binary_dir(root: &Path, target: &str, allow_generic: bool) -> Result<PackedBundle> {
+    let (manifest, files) = collect_binary_dir_files(root, target, allow_generic)?;
     encode_bundle(
         &manifest.id,
         &manifest.version,
@@ -1127,7 +1193,10 @@ pub fn preflight_targets(
 
 /// Resolve every required extension for every worker in `targets` using the
 /// 5-step automatic resolution chain:
-/// 1. Already installed on the worker → use directly (nothing shipped).
+/// 1. Already installed on the worker with the exact matching `(id, blake3)`
+///    `BAEXTB01` content digest (or when Home/session has no authoritative
+///    source for `id`) → use directly (nothing shipped). Never skips solely on
+///    `id` or `(id, version)` when Home/session holds a different build.
 /// 2. Matching-target binary installed locally on Home → pack `BAEXTB01` binary.
 /// 3. Configured `--ext-source` / `ba farm ext` (`farm-extensions.toml`) or
 ///    local Blood source on Home → pack matching binary, or Blood source when
@@ -1156,18 +1225,25 @@ pub fn resolve_for_targets(
     }
 
     // Memoize resolved bundles by (id, target, has_blood) so a 32-worker fleet
-    // packs/fetches each bundle once.
+    // packs/fetches each bundle once, and memoize streaming local digests by
+    // (id, target) so matching workers avoid buffering whole bundles in RAM.
     let mut memo: BTreeMap<(String, String, bool), Arc<PackedBundle>> = BTreeMap::new();
+    let mut digest_memo: BTreeMap<(String, String), Option<Hash>> = BTreeMap::new();
     let mut missing: Vec<MissingExt> = Vec::new();
+    let host_target = host_target_triple();
 
     for req in required {
         let mut failed_targets = BTreeSet::new();
         let mut failed_tried = Vec::new();
         let local_manifest = local_manifests.iter().find(|m| m.id == req.id);
+        let has_authoritative = local_manifest.is_some()
+            || opts.extra_sources.iter().any(|s| s.id == req.id)
+            || configured.iter().any(|s| s.id == req.id);
 
         for (wi, caps) in targets.iter().enumerate() {
-            // Step 1: already installed on worker.
-            if caps.has_extension(&req.id) {
+            let worker_installed = caps.installed.iter().find(|e| e.id == req.id);
+            // Step 1a: worker-only preinstalled extension (no session/Home source to compare).
+            if !has_authoritative && worker_installed.is_some() {
                 continue;
             }
             let target = if caps.target.trim().is_empty() {
@@ -1175,13 +1251,46 @@ pub fn resolve_for_targets(
             } else {
                 caps.target.trim()
             };
+            // Step 1b: streaming `(id, blake3)` check against the winning local
+            // directory before allocating/packing the full `BAEXTB01` bundle.
+            if worker_installed.is_some() && target != "unknown" {
+                let dkey = (req.id.clone(), target.to_owned());
+                let expected = *digest_memo.entry(dkey).or_insert_with(|| {
+                    authoritative_local_binary_digest(
+                        &req.id,
+                        target,
+                        &host_target,
+                        local_manifest,
+                        &configured,
+                        opts,
+                    )
+                });
+                if let Some(digest) = expected
+                    && caps.has_extension_digest(&req.id, &digest)
+                {
+                    continue;
+                }
+            }
             let key = (req.id.clone(), target.to_owned(), caps.has_blood);
             if let Some(bundle) = memo.get(&key) {
+                if bundle.kind == ExtBundleKind::Binary
+                    && caps.has_extension_digest(&req.id, &bundle.blake3)
+                {
+                    continue;
+                }
                 per_worker[wi].push(bundle.clone());
                 continue;
             }
             let mut tried = Vec::new();
-            tried.push(format!("worker ({target}): not installed"));
+            if let Some(inst) = worker_installed {
+                tried.push(format!(
+                    "worker ({target}): installed v{} (blake3 {}) does not match or could not be verified against Home/session build",
+                    inst.version,
+                    &hex::encode(inst.blake3)[..12]
+                ));
+            } else {
+                tried.push(format!("worker ({target}): not installed"));
+            }
             if target == "unknown" {
                 tried.push("worker did not advertise a target triple".to_owned());
                 failed_targets.insert(target.to_owned());
@@ -1205,8 +1314,12 @@ pub fn resolve_for_targets(
             match resolved {
                 Some(bundle) => {
                     let bundle = Arc::new(bundle);
+                    let already_exact = bundle.kind == ExtBundleKind::Binary
+                        && caps.has_extension_digest(&req.id, &bundle.blake3);
                     memo.insert(key, bundle.clone());
-                    per_worker[wi].push(bundle);
+                    if !already_exact {
+                        per_worker[wi].push(bundle);
+                    }
                 }
                 None => {
                     failed_targets.insert(target.to_owned());
@@ -1232,6 +1345,69 @@ pub fn resolve_for_targets(
         return Err(MissingExtensionsError { missing });
     }
     Ok(per_worker)
+}
+
+/// Streaming fast-path returning the `BAEXTB01` digest of the highest-precedence
+/// local directory source for `(id, target)` when unambiguous. Returns `None`
+/// for URLs, archives, source-only overrides, or errors so callers fall through
+/// to [`resolve_one`] and compare `PackedBundle::blake3`.
+fn authoritative_local_binary_digest(
+    id: &str,
+    target: &str,
+    host_target: &str,
+    local_manifest: Option<&NativeExtManifest>,
+    configured: &[ExtSource],
+    opts: &ResolveOptions,
+) -> Option<Hash> {
+    let first_dir_digest = |sources: &[ExtSource]| -> Option<Option<Hash>> {
+        let matching: Vec<&ExtSource> = sources.iter().filter(|s| s.id == id).collect();
+        if matching.is_empty() {
+            return None;
+        }
+        let first = matching
+            .iter()
+            .find(|s| s.target.as_deref() == Some(target))
+            .or_else(|| matching.iter().find(|s| s.target.is_none()))
+            .or_else(|| matching.iter().find(|s| s.target.as_deref() == Some("source")))?;
+        if first.target.as_deref() == Some("source") {
+            return Some(None);
+        }
+        let path = Path::new(&first.source);
+        let dir = if path.is_dir() {
+            path
+        } else if path.is_file()
+            && path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("extension.toml"))
+        {
+            path.parent().unwrap_or(Path::new("."))
+        } else {
+            return Some(None);
+        };
+        let Some(root) = find_extension_root(dir, id) else {
+            return Some(None);
+        };
+        let Ok(m) = parse_manifest_toml(&root.join("extension.toml")) else {
+            return Some(None);
+        };
+        if m.id != id {
+            return Some(None);
+        }
+        let allow_generic = first.target.as_deref() == Some(target) || target == host_target;
+        Some(hash_binary_dir(&root, target, allow_generic).ok())
+    };
+
+    if let Some(res) = first_dir_digest(&opts.extra_sources) {
+        return res;
+    }
+    if let Some(m) = local_manifest {
+        return hash_binary_dir(&m.root_dir, target, target == host_target).ok();
+    }
+    if let Some(res) = first_dir_digest(configured) {
+        return res;
+    }
+    None
 }
 
 fn resolve_one(

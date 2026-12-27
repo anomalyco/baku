@@ -76,6 +76,7 @@ struct Lane {
     _permit_flag: Option<PermitFlag>,
     scene: Arc<tempfile::TempPath>,
     recipe: Recipe,
+    ext_dirs: Vec<PathBuf>,
     frames: u32,
     stderr: Option<child::StderrCapture>,
 }
@@ -186,14 +187,21 @@ impl Lane {
             _permit_flag: permit_flag,
             scene,
             recipe,
+            ext_dirs: ctx.ext_dirs.clone(),
             frames: 0,
             stderr,
         }))
     }
 
-    fn matches(&mut self, scene: &Arc<tempfile::TempPath>, recipe: Recipe) -> bool {
+    fn matches(
+        &mut self,
+        scene: &Arc<tempfile::TempPath>,
+        recipe: Recipe,
+        ext_dirs: &[PathBuf],
+    ) -> bool {
         Arc::ptr_eq(&self.scene, scene)
             && self.recipe == recipe
+            && self.ext_dirs == ext_dirs
             && self.child.try_wait().ok().flatten().is_none()
     }
 
@@ -355,7 +363,7 @@ impl Pool {
             let existing = { pool_lane.lock().await.take() };
             let mut lane = match existing {
                 Some(mut prev) => {
-                    if prev.matches(&scene, task.recipe) {
+                    if prev.matches(&scene, task.recipe, &ctx.ext_dirs) {
                         prev
                     } else {
                         prev.stop().await;
@@ -483,5 +491,50 @@ async fn parent_death_fence_tracks_lane_not_request_thread() -> Result<()> {
     drop(guard);
     let status = tokio::time::timeout(Duration::from_secs(3), child.wait()).await??;
     assert_eq!(status.signal(), Some(libc::SIGKILL));
+    Ok(())
+}
+
+#[tokio::test]
+async fn lane_matches_rejects_changed_ext_dirs() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let scene_file = tempfile::NamedTempFile::new_in(dir.path())?;
+    let scene = Arc::new(scene_file.into_temp_path());
+    let mut cmd = Command::new("/bin/cat");
+    cmd.kill_on_drop(true)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped());
+    let (mut child, parent) = spawn(cmd).await?;
+    let pid = child.id().context("pid")?;
+    let input = child.stdin.take().context("stdin")?;
+    let output = BufReader::new(child.stdout.take().context("stdout")?);
+    let recipe = Recipe {
+        product: ba_farm::Product::Sequence,
+        device: Device::Cpu,
+        width: 16,
+        height: 16,
+        percentage: 100,
+        samples: 1,
+    };
+    let ext_v1 = vec![PathBuf::from("/cache/ext/baku.demo/aaaa")];
+    let ext_v2 = vec![PathBuf::from("/cache/ext/baku.demo/bbbb")];
+    let mut lane = Lane {
+        child,
+        _parent: parent,
+        pid,
+        input,
+        output,
+        dir: tempfile::tempdir()?,
+        permit: None,
+        _permit_flag: None,
+        scene: scene.clone(),
+        recipe,
+        ext_dirs: ext_v1.clone(),
+        frames: 1,
+        stderr: None,
+    };
+    assert!(lane.matches(&scene, recipe, &ext_v1));
+    assert!(!lane.matches(&scene, recipe, &ext_v2));
+    assert!(!lane.matches(&scene, recipe, &[]));
+    lane.stop().await;
     Ok(())
 }
