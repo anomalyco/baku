@@ -533,7 +533,7 @@ fn worker_forward_session(
                 });
                 if publication {
                     write(&mut s, &Reply::Rendered(done.complete.mixed_device, None))?;
-                    let _ = pub_rx.recv_timeout(RENDER);
+                    let _ = pub_rx.recv_timeout(IDLE_TIMEOUT);
                 }
                 write(&mut s, &Reply::Complete(done.complete.mixed_device, detail))
             }
