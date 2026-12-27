@@ -359,6 +359,35 @@ pub fn blood_entry_for_dir(root: &Path, manifest: &NativeExtManifest) -> Option<
     candidates.into_iter().find(|p| p.is_file())
 }
 
+/// Probe whether a shared library can be dynamically loaded on this host without
+/// invoking `ba_ext_init`. Returns the full, unredacted loader error on failure.
+///
+/// On Unix this opens with `RTLD_NOW | RTLD_LOCAL` so missing `GLIBC_*` symbol
+/// versions, missing dependencies, and wrong-architecture or corrupt headers
+/// fail immediately. The handle is intentionally kept pinned because Blood
+/// cdylibs register thread-local destructors that must not be unmapped on
+/// `dlclose`.
+pub fn probe_library_loadable(lib_path: &Path) -> Result<(), String> {
+    let canonical = fs::canonicalize(lib_path).unwrap_or_else(|_| lib_path.to_path_buf());
+    #[cfg(unix)]
+    {
+        use libloading::os::unix::{Library as UnixLibrary, RTLD_LOCAL, RTLD_NOW};
+        // SAFETY: probes dynamic-linker loadability and eager symbol/version
+        // resolution without calling `ba_ext_init`; kept mapped for TLS dtors.
+        let lib = unsafe { UnixLibrary::open(Some(&canonical), RTLD_NOW | RTLD_LOCAL) }
+            .map_err(|e| e.to_string())?;
+        std::mem::forget(lib);
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        // SAFETY: probes dynamic-linker loadability without calling `ba_ext_init`.
+        let lib = unsafe { Library::new(&canonical) }.map_err(|e| e.to_string())?;
+        drop(lib);
+        Ok(())
+    }
+}
+
 fn resolve_library_path(root: &Path, lib_name: &str) -> NativeExtResult<Option<PathBuf>> {
     resolve_library_path_for_target(root, lib_name, &host_target_triple(), true)
 }

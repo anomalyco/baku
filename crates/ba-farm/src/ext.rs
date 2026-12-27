@@ -12,7 +12,8 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use ba_ext::native_v2::{
     NativeExtManifest, blood_entry_for_dir, discover_manifests, parse_manifest_toml,
-    resolve_library_path_for_target, target_dll_affixes, target_lib_filenames,
+    probe_library_loadable, resolve_library_path_for_target, target_dll_affixes,
+    target_lib_filenames,
 };
 pub use ba_protocol::farm::ext::{
     ExtCaps, ExtProvenance, ExtRequirement, ExtRunSpec, ExtSource, ExtSourcesConfig, InstalledExt,
@@ -68,6 +69,61 @@ pub struct PackedBundle {
     pub kind: ExtBundleKind,
     pub blake3: Hash,
     pub bytes: Arc<Vec<u8>>,
+}
+
+impl PackedBundle {
+    /// Whether this bundle carries a Blood source entry point (`package.blood`
+    /// or a `.blood` source file) that a worker with `blood` can compile
+    /// natively when the prebuilt binary is for another OS/arch or libc ABI.
+    pub fn has_blood_source(&self) -> bool {
+        if self.kind == ExtBundleKind::Source {
+            return true;
+        }
+        bundle_contains_blood_source(&self.bytes)
+    }
+}
+
+fn bundle_contains_blood_source(bytes: &[u8]) -> bool {
+    let mut r = Reader(bytes);
+    if r.take(8).ok() != Some(BUNDLE_MAGIC) {
+        return false;
+    }
+    if r.u32().ok() != Some(BUNDLE_VERSION) {
+        return false;
+    }
+    if r.u8().is_err() || r.str().is_err() || r.str().is_err() || r.str().is_err() {
+        return false;
+    }
+    let Ok(count) = r.u32() else {
+        return false;
+    };
+    for _ in 0..count {
+        let Ok(rel) = r.str() else {
+            return false;
+        };
+        if r.u32().is_err() {
+            return false;
+        }
+        let Ok(len) = r.u64().and_then(|n| usize::try_from(n).map_err(Into::into)) else {
+            return false;
+        };
+        if r.take(len).is_err() {
+            return false;
+        }
+        if matches!(
+            rel.as_str(),
+            "package.blood"
+                | "src/lib.blood"
+                | "lib.blood"
+                | "src/main.blood"
+                | "main.blood"
+                | "blood/package.blood"
+        ) || rel.ends_with(".blood")
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Error returned when one or more required extensions cannot be resolved for
@@ -388,7 +444,38 @@ pub fn safe_id_dir(id: &str) -> String {
     }
 }
 
-/// Cache directory for a given `(id, blake3)` under `cache_root`.
+/// Host target ABI key used to isolate worker-native extension builds across
+/// OS, architecture, and (on glibc Linux) the runtime glibc version, e.g.
+/// `linux-x86_64-glibc2.41`, `macos-aarch64`, `windows-x86_64`.
+pub fn host_target_abi() -> String {
+    let base = host_target_triple();
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            fn gnu_get_libc_version() -> *const libc::c_char;
+        }
+        // SAFETY: glibc guarantees a static, NUL-terminated ASCII version string.
+        let ptr = unsafe { gnu_get_libc_version() };
+        if !ptr.is_null() {
+            // SAFETY: checked non-null above; points to static NUL-terminated string.
+            let ver = unsafe { std::ffi::CStr::from_ptr(ptr) }.to_string_lossy();
+            let clean: String = ver
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '.')
+                .collect();
+            if !clean.is_empty() {
+                return format!("{base}-glibc{clean}");
+            }
+        }
+    }
+    #[cfg(all(target_os = "linux", target_env = "musl"))]
+    {
+        return format!("{base}-musl");
+    }
+    base
+}
+
+/// Cache directory for a prebuilt `(id, blake3)` bundle under `cache_root`.
 pub fn cached_ext_dir(cache_root: &Path, id: &str, blake3: &Hash) -> PathBuf {
     cache_root
         .join("ext")
@@ -396,17 +483,85 @@ pub fn cached_ext_dir(cache_root: &Path, id: &str, blake3: &Hash) -> PathBuf {
         .join(hex::encode(blake3))
 }
 
-/// Unpack (and for `Source` bundles, compile once with `blood`) a verified
-/// `BAEXTB01` bundle into `<cache_root>/ext/<id>/<blake3>/`.
+/// Cache directory for a worker-natively compiled extension bundle:
+/// `<cache_root>/ext-builds/<bundle_hash>-<target_abi>/`.
+pub fn cached_ext_build_dir(cache_root: &Path, blake3: &Hash) -> PathBuf {
+    cache_root
+        .join("ext-builds")
+        .join(format!("{}-{}", hex::encode(blake3), host_target_abi()))
+}
+
+fn is_ready_ext_dir(dir: &Path) -> bool {
+    dir.join(".ready").is_file() && dir.join("extension.toml").is_file()
+}
+
+/// Return an already-materialized cache directory for `(id, blake3)` if present
+/// (checking the worker-native `ext-builds/` cache first, then the prebuilt
+/// `ext/` cache).
+pub fn find_cached_ext_dir(cache_root: &Path, id: &str, blake3: &Hash) -> Option<PathBuf> {
+    let built = cached_ext_build_dir(cache_root, blake3);
+    if is_ready_ext_dir(&built) {
+        return Some(built);
+    }
+    let prebuilt = cached_ext_dir(cache_root, id, blake3);
+    if is_ready_ext_dir(&prebuilt) {
+        return Some(prebuilt);
+    }
+    None
+}
+
+/// Remove any prebuilt shared libraries matching `manifest.library_name` inside
+/// `ext_dir` so a freshly compiled native library cannot be shadowed by an
+/// incompatible host-built binary (for example a root-level `libfoo.so`).
+fn remove_prebuilt_libraries(ext_dir: &Path, manifest: &NativeExtManifest, host_target: &str) {
+    if manifest.library_name.contains('/') || manifest.library_name.contains('\\') {
+        if let Ok(rel) = validate_rel_path(&manifest.library_name.replace('\\', "/")) {
+            let _ = fs::remove_file(ext_dir.join(rel));
+        }
+        return;
+    }
+    let names = target_lib_filenames(&manifest.library_name, host_target);
+    let subdirs = [
+        PathBuf::from("lib").join(host_target),
+        PathBuf::from("bin").join(host_target),
+        PathBuf::from(host_target),
+        PathBuf::new(),
+        PathBuf::from("lib"),
+        PathBuf::from("bin"),
+    ];
+    for sub in &subdirs {
+        for fname in &names {
+            let cand = if sub.as_os_str().is_empty() {
+                ext_dir.join(fname)
+            } else {
+                ext_dir.join(sub).join(fname)
+            };
+            if cand.is_file() {
+                let _ = fs::remove_file(cand);
+            }
+        }
+    }
+}
+
+/// Unpack and materialize a verified `BAEXTB01` bundle on this worker:
+/// - **Fast path:** if the bundle carries a prebuilt shared library matching
+///   this worker's OS/arch and a `dlopen` loadability probe succeeds, install
+///   it directly into `<cache_root>/ext/<id>/<blake3>/` at zero compile cost.
+/// - **Portable build path:** if the bundle is `Source`, targets another
+///   OS/arch, or its prebuilt library fails the `dlopen` probe (for example a
+///   `GLIBC_*` or ABI/format mismatch) and the bundle includes Blood source,
+///   compile it natively into `<cache_root>/ext-builds/<blake3>-<target_abi>/`
+///   and verify the freshly compiled library loads cleanly.
+/// - **Fail fast & loud:** otherwise return an error containing the full,
+///   unredacted `dlopen` and compiler stdout/stderr.
 pub fn unpack_and_cache(
     cache_root: &Path,
     expected_id: &str,
     expected_blake3: Hash,
     bytes: &[u8],
 ) -> Result<PathBuf> {
-    let dest = cached_ext_dir(cache_root, expected_id, &expected_blake3);
-    if dest.join(".ready").is_file() && dest.join("extension.toml").is_file() {
-        return Ok(dest);
+    if let Some(hit) = find_cached_ext_dir(cache_root, expected_id, &expected_blake3) {
+        return Ok(hit);
     }
     let actual = *blake3::hash(bytes).as_bytes();
     ensure!(
@@ -422,22 +577,22 @@ pub fn unpack_and_cache(
     let kind = ExtBundleKind::from_u8(r.u8()?)?;
     let id = r.str()?;
     let _ext_version = r.str()?;
-    let _target = r.str()?;
+    let bundle_target = r.str()?;
     ensure!(
         id == expected_id,
         "extension bundle ID mismatch: expected '{expected_id}', got '{id}'"
     );
     let count = r.u32()? as usize;
 
-    let parent = dest.parent().context("extension cache parent")?;
-    fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    fs::create_dir_all(cache_root)
+        .with_context(|| format!("creating {}", cache_root.display()))?;
     let nonce = hex::encode(crate::random::<8>());
-    let tmp = parent.join(format!(
-        ".tmp-{}-{}-{nonce}",
+    let tmp = cache_root.join(format!(
+        ".tmp-ext-{}-{}-{nonce}",
         &hex::encode(expected_blake3)[..12],
         std::process::id()
     ));
-    let unpack_res = (|| -> Result<()> {
+    let unpack_res = (|| -> Result<PathBuf> {
         fs::create_dir_all(&tmp)?;
         let mut seen = BTreeSet::new();
         for _ in 0..count {
@@ -463,25 +618,101 @@ pub fn unpack_and_cache(
             let _ = mode;
         }
         ensure!(r.0.is_empty(), "trailing bytes in BAEXTB01 bundle");
+        let manifest_path = tmp.join("extension.toml");
         ensure!(
-            tmp.join("extension.toml").is_file(),
+            manifest_path.is_file(),
             "extension '{id}' bundle is missing extension.toml"
         );
-        if kind == ExtBundleKind::Source {
-            compile_blood_source(&tmp)?;
-        }
+        let manifest = parse_manifest_toml(&manifest_path)
+            .with_context(|| format!("parsing {}", manifest_path.display()))?;
+        let host_target = host_target_triple();
+        let host_abi = host_target_abi();
+
+        let dest = match kind {
+            ExtBundleKind::Binary => {
+                let fallback_reason = if bundle_target == host_target {
+                    match resolve_library_path_for_target(
+                        &tmp,
+                        &manifest.library_name,
+                        &host_target,
+                        true,
+                    )? {
+                        Some(lib_path) => match probe_shared_library(&lib_path) {
+                            Ok(()) => None,
+                            Err(dl_err) => Some(format!(
+                                "prebuilt library {} (target '{bundle_target}') failed dlopen probe on '{host_abi}': {dl_err}",
+                                lib_path.display()
+                            )),
+                        },
+                        None => Some(format!(
+                            "prebuilt bundle (target '{bundle_target}') contains no library '{}' for host '{host_target}'",
+                            manifest.library_name
+                        )),
+                    }
+                } else {
+                    Some(format!(
+                        "prebuilt bundle target '{bundle_target}' does not match worker target '{host_target}' ('{host_abi}')"
+                    ))
+                };
+
+                match fallback_reason {
+                    None => cached_ext_dir(cache_root, expected_id, &expected_blake3),
+                    Some(reason) => {
+                        if blood_entry_for_dir(&tmp, &manifest).is_none() {
+                            bail!(
+                                "extension '{id}' cannot be loaded on '{host_abi}' and bundle contains no Blood source to compile natively: {reason}"
+                            );
+                        }
+                        tracing::warn!(
+                            "extension '{id}': {reason}; compiling bundled Blood source natively for '{host_abi}'"
+                        );
+                        remove_prebuilt_libraries(&tmp, &manifest, &host_target);
+                        let built = compile_blood_source_in(&tmp, Some(cache_root)).map_err(|build_err| {
+                            anyhow::anyhow!(
+                                "extension '{id}' failed both prebuilt load and native Blood build on '{host_abi}':\nprebuilt: {reason}\nbuild: {build_err:#}"
+                            )
+                        })?;
+                        if let Err(dl_err) = probe_shared_library(&built) {
+                            bail!(
+                                "extension '{id}' natively compiled library {} failed dlopen probe on '{host_abi}': {dl_err}\n(original prebuilt error: {reason})",
+                                built.display()
+                            );
+                        }
+                        cached_ext_build_dir(cache_root, &expected_blake3)
+                    }
+                }
+            }
+            ExtBundleKind::Source => {
+                let built = compile_blood_source_in(&tmp, Some(cache_root))?;
+                if let Err(dl_err) = probe_shared_library(&built) {
+                    bail!(
+                        "extension '{id}' natively compiled library {} failed dlopen probe on '{host_abi}': {dl_err}",
+                        built.display()
+                    );
+                }
+                cached_ext_build_dir(cache_root, &expected_blake3)
+            }
+        };
         fs::write(tmp.join(".ready"), b"1")?;
-        Ok(())
+        Ok(dest)
     })();
-    if let Err(err) = unpack_res {
+    let dest = match unpack_res {
+        Ok(dest) => dest,
+        Err(err) => {
+            let _ = fs::remove_dir_all(&tmp);
+            return Err(err);
+        }
+    };
+    let parent = dest.parent().context("extension cache parent")?;
+    if let Err(err) = fs::create_dir_all(parent) {
         let _ = fs::remove_dir_all(&tmp);
-        return Err(err);
+        return Err(err).with_context(|| format!("creating {}", parent.display()));
     }
     match fs::rename(&tmp, &dest) {
         Ok(()) => Ok(dest),
         Err(err) => {
             let _ = fs::remove_dir_all(&tmp);
-            if dest.join(".ready").is_file() && dest.join("extension.toml").is_file() {
+            if is_ready_ext_dir(&dest) {
                 Ok(dest)
             } else {
                 Err(err).with_context(|| format!("installing cached extension {}", dest.display()))
@@ -490,13 +721,73 @@ pub fn unpack_and_cache(
     }
 }
 
+/// Probe whether a shared library can be loaded on this host without calling
+/// `ba_ext_init`, returning the full unredacted dynamic-linker error on failure.
+pub fn probe_shared_library(path: &Path) -> std::result::Result<(), String> {
+    probe_library_loadable(path)
+}
+
+/// Extract `(has_entry, package_name)` from a `package.blood` manifest at
+/// top-level `Package { ... }` brace depth. Blood 0.0.23 requires passing the
+/// package name as `blood build <name>` when `package.blood` omits `entry:`.
+fn parse_blood_package_header(text: &str) -> (bool, Option<String>) {
+    let mut depth = 0usize;
+    let mut has_entry = false;
+    let mut name: Option<String> = None;
+    for raw_line in text.lines() {
+        let line = raw_line.split("//").next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if depth == 1 {
+            if let Some(rest) = line.strip_prefix("entry").map(str::trim_start)
+                && rest.starts_with(':')
+            {
+                has_entry = true;
+            } else if name.is_none()
+                && let Some(rest) = line.strip_prefix("name").map(str::trim_start)
+                && let Some(after_colon) = rest.strip_prefix(':').map(str::trim_start)
+                && let Some(after_quote) = after_colon.strip_prefix('"')
+                && let Some(end) = after_quote.find('"')
+                && end > 0
+            {
+                name = Some(after_quote[..end].to_owned());
+            }
+        }
+        let mut in_str = false;
+        let mut escaped = false;
+        for ch in line.chars() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if ch == '\\' && in_str {
+                escaped = true;
+            } else if ch == '"' {
+                in_str = !in_str;
+            } else if !in_str {
+                if ch == '{' {
+                    depth += 1;
+                } else if ch == '}' {
+                    depth = depth.saturating_sub(1);
+                }
+            }
+        }
+    }
+    (has_entry, name)
+}
+
 /// Compile a Blood source extension directory in place into a native cdylib.
 pub fn compile_blood_source(ext_dir: &Path) -> Result<PathBuf> {
+    compile_blood_source_in(ext_dir, None)
+}
+
+fn compile_blood_source_in(ext_dir: &Path, cache_root: Option<&Path>) -> Result<PathBuf> {
     let blood = find_blood_binary().with_context(|| {
         format!(
             "cannot compile Blood source extension at {}: `blood` compiler is not installed on {}",
             ext_dir.display(),
-            host_target_triple()
+            host_target_abi()
         )
     })?;
     let manifest = parse_manifest_toml(&ext_dir.join("extension.toml"))?;
@@ -515,20 +806,44 @@ pub fn compile_blood_source(ext_dir: &Path) -> Result<PathBuf> {
             .into_iter()
             .next()
             .with_context(|| format!("unsupported host target '{target}'"))?;
-        ext_dir.join("lib").join(fname)
+        ext_dir.join("lib").join(&target).join(fname)
     };
     if let Some(parent) = out_lib.parent() {
         fs::create_dir_all(parent)?;
     }
     let mut cmd = Command::new(&blood);
-    cmd.arg("build");
+    cmd.args(["--no-color", "build"]);
     if entry.file_name().and_then(|n| n.to_str()) == Some("package.blood") {
         cmd.current_dir(entry.parent().unwrap_or(ext_dir));
+        let pkg_text = fs::read_to_string(&entry)
+            .with_context(|| format!("reading {}", entry.display()))?;
+        let (has_entry, pkg_name) = parse_blood_package_header(&pkg_text);
+        if !has_entry {
+            if let Some(name) = pkg_name {
+                cmd.arg(name);
+            } else if let Some(spec) = &manifest.blood_package {
+                cmd.arg(&spec.package_name);
+            }
+        }
     } else {
         cmd.current_dir(ext_dir).arg(&entry);
     }
     cmd.args(["--release", "--emit", "cdylib", "-o"])
         .arg(&out_lib);
+    if std::env::var_os("BLOOD_CACHE_DIR").is_none()
+        && let Some(root) = cache_root
+    {
+        let blood_cache = root.join("blood-cache");
+        if fs::create_dir_all(&blood_cache).is_ok() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                // Blood refuses cache directories writable by group or others.
+                let _ = fs::set_permissions(&blood_cache, fs::Permissions::from_mode(0o700));
+            }
+            cmd.env("BLOOD_CACHE_DIR", blood_cache);
+        }
+    }
     let output = cmd.output().with_context(|| {
         format!(
             "spawning `{}` to build extension '{}'",
@@ -543,8 +858,8 @@ pub fn compile_blood_source(ext_dir: &Path) -> Result<PathBuf> {
             "blood build failed for extension '{}' (status {}):\nstdout:\n{}\nstderr:\n{}",
             manifest.id,
             output.status,
-            stdout.trim(),
-            stderr.trim()
+            stdout,
+            stderr
         );
     }
     ensure!(
@@ -705,8 +1020,7 @@ pub fn strip_and_install_envelope(staged_path: &Path, cache_root: &Path) -> Resu
 
     let mut dirs = Vec::with_capacity(entries.len());
     for (id, blake3, offset, len) in entries {
-        let dest = cached_ext_dir(cache_root, &id, &blake3);
-        if dest.join(".ready").is_file() && dest.join("extension.toml").is_file() {
+        if let Some(dest) = find_cached_ext_dir(cache_root, &id, &blake3) {
             dirs.push(dest);
             continue;
         }
@@ -1223,11 +1537,19 @@ fn try_local_path(
                     }
                     match b.kind {
                         ExtBundleKind::Binary if b.target == target => return Some(b),
+                        ExtBundleKind::Binary if has_blood && b.has_blood_source() => {
+                            return Some(b);
+                        }
                         ExtBundleKind::Binary => {
                             tried.push(format!(
-                                "bundle {}: built for '{}', need '{target}'",
+                                "bundle {}: built for '{}', need '{target}'{}",
                                 path.display(),
-                                b.target
+                                b.target,
+                                if b.has_blood_source() {
+                                    " (bundled Blood source requires `blood` compiler on worker)"
+                                } else {
+                                    ""
+                                }
                             ));
                             return None;
                         }

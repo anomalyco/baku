@@ -108,8 +108,10 @@ if [ "${BAKU_FARM_CACHE_GB+x}" = x ] && [ -n "$BAKU_FARM_CACHE_GB" ]; then
     esac
 fi
 test -r /home/baku/.config/baku/farm-policy.json
-exec /usr/bin/env -i PATH=/opt/baku/bin:/usr/bin:/bin HOME=/home/baku \
-    XDG_CONFIG_HOME=/home/baku/.config BAKU_RUNTIME_DIR=/home/baku/run \
+exec /usr/bin/env -i PATH=/opt/baku/bin:/opt/blood:/usr/bin:/bin HOME=/home/baku \
+    XDG_CONFIG_HOME=/home/baku/.config XDG_CACHE_HOME=/home/baku/.cache \
+    BLOOD_CACHE_DIR=/var/lib/baku/blood-cache LIBRARY_PATH=/opt/baku/lib \
+    BAKU_RUNTIME_DIR=/home/baku/run \
     BAKU_STATE_DIR=/var/lib/baku TMPDIR=/tmp \
     ${cycles_worker_bin:+BA_CYCLES_WORKER="$cycles_worker_bin"} \
     ${shared_cache:+BAKU_SHARED_CACHE_DIR="$shared_cache"} \

@@ -1,5 +1,6 @@
 pub mod cloud;
 pub mod dual_role;
+pub mod ext_reconcile;
 pub mod jobs;
 pub mod lan;
 pub mod physics;

@@ -161,9 +161,9 @@ impl Config {
                     .iter()
                     .any(|l| l.faults.iter().any(|f| fault_id(f) == canon)),
                 "F4" => self.providers.iter().any(|p| p.count >= 3),
-                "F6" => !self.providers.is_empty(),
+                "F6" | "G8" => !self.providers.is_empty(),
                 "F5" | "F7" | "F8" | "F9" | "F10" | "F11" | "G1" | "G2" | "G3" | "G4" | "G5"
-                | "G6" | "H1" | "H2" | "H3" | "H4" => true,
+                | "G6" | "G7" | "H1" | "H2" | "H3" | "H4" => true,
                 _ => false,
             };
             ensure!(eligible, "unknown or inapplicable scenario {scenario}");
@@ -381,6 +381,8 @@ pub fn canonical_scenario(raw: &str) -> Option<&'static str> {
         "G4" | "nonblocking_status_storm" => Some("G4"),
         "G5" | "short_job_upload_eta_guard" => Some("G5"),
         "G6" | "runpod_region_and_volume_wiring" => Some("G6"),
+        "G7" | "portable_ext_p2p_chaos" => Some("G7"),
+        "G8" | "reconcile_null_id_wedge_chaos" => Some("G8"),
         "H1" | "warm_exr_chaos" => Some("H1"),
         "H2" | "preview_bku1_chaos" => Some("H2"),
         "H3" | "physics_farm_chaos" => Some("H3"),
@@ -457,6 +459,8 @@ mod tests {
             "nonblocking_status_storm".into(),
             "short_job_upload_eta_guard".into(),
             "runpod_region_and_volume_wiring".into(),
+            "G7".into(),
+            "portable_ext_p2p_chaos".into(),
         ];
         cfg.validate().unwrap();
 
@@ -491,7 +495,15 @@ mod tests {
         assert_eq!(canonical_scenario("preview_bku1_chaos"), Some("H2"));
         assert_eq!(canonical_scenario("physics_farm_chaos"), Some("H3"));
         assert_eq!(canonical_scenario("dual_role_frame_chaos"), Some("H4"));
+        assert_eq!(canonical_scenario("portable_ext_p2p_chaos"), Some("G7"));
+        assert_eq!(canonical_scenario("reconcile_null_id_wedge_chaos"), Some("G8"));
         assert_eq!(canonical_scenario("H99"), None);
+        let mut g8_local = Config::local_only();
+        g8_local.run.scenarios = vec!["G8".into()];
+        assert!(g8_local.validate().is_err());
+        let mut g8_cloud = Config::parse(include_str!("../examples/cloud-only.toml")).unwrap();
+        g8_cloud.run.scenarios = vec!["G8".into(), "reconcile_null_id_wedge_chaos".into()];
+        g8_cloud.validate().unwrap();
 
         cfg.workloads[0].scene = "physics".into();
         cfg.validate().unwrap();

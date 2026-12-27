@@ -12,9 +12,10 @@ use ba_farm::{
     endpoint::Network,
     ext::{
         ExtBundleKind, ExtCaps, ExtProvenance, ExtRequirement, ExtRunSpec, ExtSource,
-        ExtSourcesConfig, InstalledExt, MissingExtensionsError, ResolveOptions, cached_ext_dir,
-        discover_host_caps, host_target_triple, pack_binary_dir, resolve_for_targets,
-        unpack_and_cache,
+        ExtSourcesConfig, InstalledExt, MissingExtensionsError, ResolveOptions,
+        cached_ext_build_dir, cached_ext_dir, discover_host_caps, find_cached_ext_dir,
+        host_target_abi, host_target_triple, is_blood_available, pack_binary_dir, pack_source_dir,
+        probe_shared_library, resolve_for_targets, unpack_and_cache,
     },
     sandbox,
     trust::{Role, Trust},
@@ -640,7 +641,16 @@ abi_version = 2
 library = "public_demo"
 "#,
     )?;
-    std::fs::write(src_dir.join("libpublic_demo.so"), b"elf-payload-demo")?;
+    let demo_c = dir.path().join("public_demo.c");
+    std::fs::write(&demo_c, "int public_demo_ping(void) { return 7; }\n")?;
+    let cc_status = Command::new("cc")
+        .args(["-shared", "-fPIC"])
+        .arg(&demo_c)
+        .arg("-o")
+        .arg(src_dir.join("libpublic_demo.so"))
+        .status()
+        .expect("invoke cc for public_demo");
+    assert!(cc_status.success(), "failed to compile public_demo.c");
     std::fs::write(src_dir.join("assets/lut.bin"), b"lut-data")?;
     let bundle = pack_binary_dir(&src_dir, "linux-x86_64", true)?;
     let payload = (*bundle.bytes).clone();
@@ -799,5 +809,288 @@ library = "blood_demo"
     .expect("source bundle resolves when worker has blood");
     assert_eq!(ok[0][0].kind, ExtBundleKind::Source);
     assert_eq!(ok[0][0].target, "source");
+    Ok(())
+}
+
+fn write_minimal_blood_ext(dir: &Path, id: &str, lib_name: &str, pkg_name: &str, body: &str) {
+    std::fs::create_dir_all(dir.join("assets")).unwrap();
+    std::fs::write(
+        dir.join("extension.toml"),
+        format!(
+            "[extension]\nid = \"{id}\"\nversion = \"1.0.0\"\n\n[native]\nabi_version = 2\nlibrary = \"{lib_name}\"\n"
+        ),
+    )
+    .unwrap();
+    // Intentionally omit `entry:` to match real Blood extensions (e.g. package.blood
+    // declaring only `name:` and `ffi:`).
+    std::fs::write(
+        dir.join("package.blood"),
+        format!(
+            "Package {{\n    name: \"{pkg_name}\"\n    version: \"1.0.0\"\n    ffi: .Some {{ value: Ffi {{\n        symbols: [\"{pkg_name}_ping\"]\n    }} }}\n}}\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(dir.join("lib.blood"), body).unwrap();
+    std::fs::write(dir.join("assets/marker.bin"), b"PORTABLE_ASSET_OK").unwrap();
+}
+
+#[test]
+fn source_only_blood_bundle_compiles_natively_and_caches_by_content_hash() -> Result<()> {
+    if !is_blood_available() {
+        eprintln!("skipping: blood compiler not installed on PATH");
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let src_dir = dir.path().join("src_ext");
+    write_minimal_blood_ext(
+        &src_dir,
+        "baku.portable_src",
+        "portable_src",
+        "portable_src",
+        "@export(\"portable_src_ping\")\npub fn portable_src_ping() -> i32 { 42 }\n",
+    );
+    // Build caches and VCS directories must be excluded from the bundle.
+    std::fs::create_dir_all(src_dir.join("target/debug"))?;
+    std::fs::write(src_dir.join("target/debug/junk.bin"), b"skip-me")?;
+    std::fs::create_dir_all(src_dir.join(".git/objects"))?;
+    std::fs::write(src_dir.join(".git/objects/junk"), b"skip-me")?;
+    std::fs::create_dir_all(src_dir.join(".blood/cache"))?;
+    std::fs::write(src_dir.join(".blood/cache/junk"), b"skip-me")?;
+
+    let bundle = pack_source_dir(&src_dir)?;
+    assert_eq!(bundle.kind, ExtBundleKind::Source);
+    assert!(bundle.has_blood_source());
+
+    let cache = dir.path().join("worker-cache");
+    let installed = unpack_and_cache(&cache, "baku.portable_src", bundle.blake3, &bundle.bytes)?;
+    let expected = cached_ext_build_dir(&cache, &bundle.blake3);
+    assert_eq!(installed, expected);
+    assert!(
+        installed
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .ends_with(&host_target_abi())
+    );
+    assert!(!installed.join("target").exists());
+    assert!(!installed.join(".git").exists());
+    assert_eq!(
+        std::fs::read(installed.join("assets/marker.bin"))?,
+        b"PORTABLE_ASSET_OK"
+    );
+
+    let host_target = host_target_triple();
+    let built_lib = ba_ext::native_v2::resolve_library_path_for_target(
+        &installed,
+        "portable_src",
+        &host_target,
+        true,
+    )?
+    .context("expected compiled native library")?;
+    probe_shared_library(&built_lib).expect("compiled library must load cleanly");
+
+    // Second call hits the content-addressed ext-builds cache with zero bytes and no rebuild.
+    assert_eq!(
+        find_cached_ext_dir(&cache, "baku.portable_src", &bundle.blake3),
+        Some(expected.clone())
+    );
+    let mtime_before = std::fs::metadata(&built_lib)?.modified()?;
+    let hit = unpack_and_cache(&cache, "baku.portable_src", bundle.blake3, &[])?;
+    assert_eq!(hit, expected);
+    assert_eq!(std::fs::metadata(&built_lib)?.modified()?, mtime_before);
+    Ok(())
+}
+
+#[test]
+fn incompatible_prebuilt_and_cross_os_binary_with_source_rebuild_natively_and_cache() -> Result<()> {
+    if !is_blood_available() {
+        eprintln!("skipping: blood compiler not installed on PATH");
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let host_target = host_target_triple();
+
+    // Case 1: same-OS/arch bundle whose root-level prebuilt .so fails dlopen
+    // (simulating a GLIBC_2.42+ or wrong-arch/corrupt binary), with Blood source bundled.
+    let ext_dir = dir.path().join("abi_mismatch_ext");
+    write_minimal_blood_ext(
+        &ext_dir,
+        "baku.abi_fallback",
+        "abi_fallback",
+        "abi_fallback",
+        "@export(\"abi_fallback_ping\")\npub fn abi_fallback_ping() -> i32 { 99 }\n",
+    );
+    let root_lib_name = format!(
+        "{}abi_fallback.{}",
+        std::env::consts::DLL_PREFIX,
+        std::env::consts::DLL_EXTENSION
+    );
+    std::fs::write(ext_dir.join(&root_lib_name), b"NOT_A_VALID_ELF_GLIBC_2_99")?;
+
+    let bundle = pack_binary_dir(&ext_dir, &host_target, true)?;
+    assert_eq!(bundle.kind, ExtBundleKind::Binary);
+    assert_eq!(bundle.target, host_target);
+    assert!(bundle.has_blood_source());
+
+    let cache = dir.path().join("worker-cache");
+    let installed = unpack_and_cache(&cache, "baku.abi_fallback", bundle.blake3, &bundle.bytes)?;
+    assert_eq!(installed, cached_ext_build_dir(&cache, &bundle.blake3));
+    // Incompatible root-level prebuilt must be removed so it cannot shadow the new build.
+    assert!(!installed.join(&root_lib_name).exists());
+    // Prebuilt fast-path dir must NOT be populated.
+    assert!(!cached_ext_dir(&cache, "baku.abi_fallback", &bundle.blake3).exists());
+
+    let built_lib = ba_ext::native_v2::resolve_library_path_for_target(
+        &installed,
+        "abi_fallback",
+        &host_target,
+        true,
+    )?
+    .context("expected natively rebuilt library")?;
+    probe_shared_library(&built_lib).expect("rebuilt library must load cleanly");
+    assert_eq!(
+        unpack_and_cache(&cache, "baku.abi_fallback", bundle.blake3, &[])?,
+        installed
+    );
+
+    // Case 2: cross-OS prebuilt bundle (e.g. macos-aarch64 .dylib -> linux-x86_64)
+    // carrying Blood source resolves for a worker with `blood` and compiles natively.
+    let foreign_target = if host_target == "macos-aarch64" {
+        "linux-x86_64"
+    } else {
+        "macos-aarch64"
+    };
+    let foreign_lib = if foreign_target == "macos-aarch64" {
+        "libcross_os.dylib"
+    } else {
+        "libcross_os.so"
+    };
+    let cross_dir = dir.path().join("cross_os_ext");
+    write_minimal_blood_ext(
+        &cross_dir,
+        "baku.cross_os",
+        "cross_os",
+        "cross_os",
+        "@export(\"cross_os_ping\")\npub fn cross_os_ping() -> i32 { 123 }\n",
+    );
+    std::fs::write(cross_dir.join(foreign_lib), b"FOREIGN_OS_DYLIB_BYTES")?;
+    let cross_bundle = pack_binary_dir(&cross_dir, foreign_target, true)?;
+    let cross_file = dir.path().join("cross_os.baext");
+    std::fs::write(&cross_file, cross_bundle.bytes.as_slice())?;
+
+    let opts = ResolveOptions {
+        extra_search_dirs: Vec::new(),
+        use_default_search_dirs: false,
+        extra_sources: vec![ExtSource {
+            id: "baku.cross_os".into(),
+            source: cross_file.display().to_string(),
+            target: None,
+        }],
+        config_path: None,
+        fetch_cache: dir.path().join("fetch"),
+        allow_network: false,
+    };
+    let resolved = resolve_for_targets(
+        &[ExtRequirement {
+            id: "baku.cross_os".into(),
+            eval_ids: vec![],
+            provenance: None,
+        }],
+        &[ExtCaps {
+            target: host_target.clone(),
+            has_blood: true,
+            installed: vec![],
+        }],
+        &opts,
+    )
+    .expect("cross-OS bundle with Blood source resolves when worker has blood");
+    assert_eq!(resolved[0][0].blake3, cross_bundle.blake3);
+
+    let cross_installed = unpack_and_cache(
+        &cache,
+        "baku.cross_os",
+        cross_bundle.blake3,
+        &resolved[0][0].bytes,
+    )?;
+    assert_eq!(
+        cross_installed,
+        cached_ext_build_dir(&cache, &cross_bundle.blake3)
+    );
+    let cross_lib = ba_ext::native_v2::resolve_library_path_for_target(
+        &cross_installed,
+        "cross_os",
+        &host_target,
+        true,
+    )?
+    .context("expected cross-OS natively compiled library")?;
+    probe_shared_library(&cross_lib).expect("cross-OS compiled library must load cleanly");
+    Ok(())
+}
+
+#[test]
+fn corrupt_binary_without_source_fails_loudly_with_raw_dlopen_error() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let host_target = host_target_triple();
+    let ext_dir = dir.path().join("corrupt_only");
+    std::fs::create_dir_all(&ext_dir)?;
+    std::fs::write(
+        ext_dir.join("extension.toml"),
+        "[extension]\nid = \"baku.corrupt_only\"\nversion = \"1.0.0\"\n\n[native]\nabi_version = 2\nlibrary = \"corrupt_only\"\n",
+    )?;
+    let lib_name = format!(
+        "{}corrupt_only.{}",
+        std::env::consts::DLL_PREFIX,
+        std::env::consts::DLL_EXTENSION
+    );
+    std::fs::write(ext_dir.join(&lib_name), b"corrupt-not-an-elf")?;
+
+    let bundle = pack_binary_dir(&ext_dir, &host_target, true)?;
+    assert!(!bundle.has_blood_source());
+
+    let cache = dir.path().join("worker-cache");
+    let err = unpack_and_cache(&cache, "baku.corrupt_only", bundle.blake3, &bundle.bytes)
+        .expect_err("corrupt binary without source must fail loudly");
+    let msg = format!("{err:#}");
+    assert!(msg.contains("baku.corrupt_only"), "missing ext id: {msg}");
+    assert!(msg.contains("no Blood source"), "missing reason: {msg}");
+    assert!(msg.contains("dlopen probe"), "missing probe label: {msg}");
+    assert!(msg.contains(&lib_name), "missing raw library path/error: {msg}");
+    assert!(find_cached_ext_dir(&cache, "baku.corrupt_only", &bundle.blake3).is_none());
+    Ok(())
+}
+
+#[test]
+fn incompatible_binary_with_broken_blood_source_reports_both_dlopen_and_compiler_output()
+-> Result<()> {
+    if !is_blood_available() {
+        eprintln!("skipping: blood compiler not installed on PATH");
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let host_target = host_target_triple();
+    let ext_dir = dir.path().join("broken_src");
+    write_minimal_blood_ext(
+        &ext_dir,
+        "baku.broken_src",
+        "broken_src",
+        "broken_src",
+        "pub fn broken_src_ping( -> i32 { NOT_VALID_BLOOD_SYNTAX }\n",
+    );
+    let lib_name = format!(
+        "{}broken_src.{}",
+        std::env::consts::DLL_PREFIX,
+        std::env::consts::DLL_EXTENSION
+    );
+    std::fs::write(ext_dir.join(&lib_name), b"corrupt-elf")?;
+
+    let bundle = pack_binary_dir(&ext_dir, &host_target, true)?;
+    let cache = dir.path().join("worker-cache");
+    let err = unpack_and_cache(&cache, "baku.broken_src", bundle.blake3, &bundle.bytes)
+        .expect_err("broken source fallback must fail loudly");
+    let msg = format!("{err:#}");
+    assert!(msg.contains("dlopen probe"), "missing dlopen error: {msg}");
+    assert!(msg.contains("blood build failed"), "missing compiler failure: {msg}");
+    assert!(msg.contains("stderr:"), "missing raw stderr section: {msg}");
+    assert!(find_cached_ext_dir(&cache, "baku.broken_src", &bundle.blake3).is_none());
     Ok(())
 }

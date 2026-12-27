@@ -626,6 +626,7 @@ fn suite(h: &mut Harness, r: &mut Report) -> Result<()> {
     for p in h.cfg.providers.iter().filter(|p| {
         selected("F9")
             || selected("F6")
+            || selected("G8")
             || selected("H3")
             || (selected("F4") && p.count >= 3)
             || (cloud_only && (selected("F7") || selected("F10")))
@@ -643,6 +644,13 @@ fn suite(h: &mut Harness, r: &mut Report) -> Result<()> {
                 &format!("F6-{}", p.name),
                 h.ensure_home_broker_alive()
                     .and_then(|()| scenarios::cloud::reuse(h, w, p, &mut cloud)),
+            );
+        }
+        if selected("G8") {
+            r.record(
+                &format!("G8-reconcile_null_id_wedge_chaos-{}", p.name),
+                h.ensure_home_broker_alive()
+                    .and_then(|()| scenarios::ext_reconcile::reconcile_null_id_wedge(h, w, p, &cloud)),
             );
         }
         if selected("H3") {
@@ -765,6 +773,13 @@ fn suite(h: &mut Harness, r: &mut Report) -> Result<()> {
         r.record(
             "G6-runpod_region_and_volume_wiring",
             scenarios::swarm_cloud::runpod_region_and_volume_wiring(h),
+        );
+    }
+    if selected("G7") {
+        h.check()?;
+        r.record(
+            "G7-portable_ext_p2p_chaos",
+            scenarios::ext_reconcile::portable_ext_p2p(h),
         );
     }
     if selected("H1") {
