@@ -205,8 +205,8 @@ fn shipped_eval_matrix_toml_parses_and_allows_custom_models() {
 }
 
 #[test]
-fn all_twelve_tasks_have_clean_prompts_and_rubrics() {
-    assert_eq!(tasks::ALL_TASKS.len(), 12);
+fn all_tasks_have_clean_prompts_and_rubrics() {
+    assert_eq!(tasks::ALL_TASKS.len(), 13);
     let dir = tempdir().unwrap();
     for spec in tasks::ALL_TASKS {
         let p = tasks::prompt(spec.id, "CPU");
@@ -837,4 +837,154 @@ fn isolated_opencode_config_denies_external_directory() {
     assert_eq!(perms[0].get("resource").unwrap().as_str(), Some("*"));
     assert_eq!(perms[0].get("effect").unwrap().as_str(), Some("deny"));
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn farm_lan_render_task_registered_and_grader_strict() {
+    let spec = tasks::find_task("farm-lan-render").expect("farm-lan-render registered");
+    assert_eq!(spec.id, "farm-lan-render");
+    let prompt = tasks::prompt("farm-lan-render", "CPU");
+    assert!(prompt.contains("ba guide farm"));
+    assert!(prompt.contains("BAKU_STATE_DIR"));
+    assert!(prompt.contains("XDG_CONFIG_HOME"));
+    assert!(prompt.contains("zero cloud spend"));
+
+    let tmp = tempdir().unwrap();
+    let ctx = tasks::TaskContext {
+        task_dir: tmp.path().join("task"),
+        work_dir: tmp.path().join("work"),
+        runtime_dir: tmp.path().join("rt"),
+        tmp_dir: tmp.path().join("tmp"),
+        ba_bin: PathBuf::from("ba"),
+        daemon_bin: PathBuf::from("ba-daemon"),
+        device: "CPU".to_string(),
+    };
+    fs::create_dir_all(&ctx.work_dir).unwrap();
+    fs::create_dir_all(&ctx.runtime_dir).unwrap();
+    fs::create_dir_all(&ctx.tmp_dir).unwrap();
+
+    // Fixture creates isolated loopback-only home and worker dirs outside work_dir.
+    tasks::setup_fixture("farm-lan-render", &ctx).unwrap();
+    for role in ["home", "worker"] {
+        assert!(ctx.runtime_dir.join(role).is_dir());
+        assert!(ctx.tmp_dir.join(format!("{role}-state")).is_dir());
+        let pol = fs::read_to_string(ctx.tmp_dir.join(format!("{role}-cfg/baku/farm-policy.json")))
+            .unwrap();
+        assert!(pol.contains("\"loopback\":true"), "{pol}");
+    }
+    assert!(oracle::check_no_json_files("no_json", &ctx.work_dir).passed);
+
+    // Write valid Blood scene and 6 animated non-blank 160x120 PNG frames.
+    fs::write(
+        ctx.work_dir.join("scene.blood"),
+        "use baku\npub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {\n    s.lint()?\n}\n",
+    )
+    .unwrap();
+    let frames_dir = ctx.work_dir.join("frames");
+    fs::create_dir_all(&frames_dir).unwrap();
+    let write_frame = |idx: u32, bar_x: u32| {
+        let mut img = RgbImage::new(160, 120);
+        for y in 0u32..120 {
+            for x in 0u32..160 {
+                let in_bar = x.abs_diff(bar_x) < 18 && (20..100).contains(&y);
+                let px = if in_bar {
+                    [230, 70, 40]
+                } else {
+                    [24 + (x / 4) as u8, 30 + (y / 4) as u8, 52]
+                };
+                img.put_pixel(x, y, Rgb(px));
+            }
+        }
+        img.save(frames_dir.join(format!("frame_{idx:04}.png")))
+            .unwrap();
+    };
+    for idx in 1..=6 {
+        write_frame(idx, 20 + idx * 20);
+    }
+
+    let worker_id = "a".repeat(64);
+    let valid_status = format!(
+        "{{\"session_id\":\"farmshot\",\"farm\":{{\"role\":\"home\",\"jobs\":[{{\"session\":\"farmshot\",\"stage\":\"complete\",\"home_frames\":0,\"lanes\":[{{\"id\":\"{worker_id}\",\"verified\":6}}]}}]}}}}"
+    );
+    fs::write(ctx.work_dir.join("farm_status.log"), &valid_status).unwrap();
+    let valid_transcript = format!(
+        "$ [worker] ba worker join -\n$ [home] ba --session farmshot worker host {worker_id}\n$ [home] ba --session farmshot render.sequence --frame_start 1 --frame_end 6 --worker {worker_id} --out_dir frames\n$ [home] ba worker revoke {worker_id}\n"
+    );
+    let eff = EfficiencyMetrics::default();
+
+    // 1. Valid farm run passes every oracle.
+    let ok_checks = tasks::evaluate("farm-lan-render", &ctx, &valid_transcript, &eff);
+    assert!(
+        ok_checks.iter().all(|c| c.passed),
+        "expected all checks to pass, got: {ok_checks:#?}"
+    );
+
+    // 2. Local-only receipt (0 remote verified frames) is rejected.
+    fs::write(
+        ctx.work_dir.join("farm_status.log"),
+        "{\"farm\":{\"jobs\":[{\"stage\":\"complete\",\"home_frames\":6,\"lanes\":[{\"id\":\"home\",\"verified\":6}]}]}}",
+    )
+    .unwrap();
+    let local_checks = tasks::evaluate("farm-lan-render", &ctx, &valid_transcript, &eff);
+    assert!(
+        local_checks
+            .iter()
+            .any(|c| c.name == "farm_worker_dispatched" && !c.passed),
+        "{local_checks:#?}"
+    );
+    fs::write(ctx.work_dir.join("farm_status.log"), &valid_status).unwrap();
+
+    // 3. Missing native pairing commands or SSH usage is rejected.
+    let ssh_transcript = "$ ssh worker ba render.frame --path out.png\n";
+    let ssh_checks = tasks::evaluate("farm-lan-render", &ctx, ssh_transcript, &eff);
+    assert!(
+        ssh_checks
+            .iter()
+            .any(|c| c.name == "no_ssh_or_custom_queue" && !c.passed),
+        "{ssh_checks:#?}"
+    );
+    assert!(
+        ssh_checks
+            .iter()
+            .any(|c| c.name == "native_farm_workflow_used" && !c.passed),
+        "{ssh_checks:#?}"
+    );
+
+    // 4. Static (non-animated) frames are rejected.
+    for idx in 1..=6 {
+        write_frame(idx, 60);
+    }
+    let static_checks = tasks::evaluate("farm-lan-render", &ctx, &valid_transcript, &eff);
+    assert!(
+        static_checks
+            .iter()
+            .any(|c| c.name == "motion_diff_1_to_6" && !c.passed),
+        "{static_checks:#?}"
+    );
+
+    // 5. Incomplete frames (missing frame_0006.png) are rejected.
+    for idx in 1..=5 {
+        write_frame(idx, 20 + idx * 20);
+    }
+    fs::remove_file(frames_dir.join("frame_0006.png")).unwrap();
+    let missing_checks = tasks::evaluate("farm-lan-render", &ctx, &valid_transcript, &eff);
+    assert!(
+        missing_checks
+            .iter()
+            .any(|c| c.name == "frame_0006_valid" && !c.passed),
+        "{missing_checks:#?}"
+    );
+    write_frame(6, 140);
+
+    // 6. Stray socket in isolated worker runtime dir is rejected.
+    let sock_dir = ctx.runtime_dir.join("worker/sockets");
+    fs::create_dir_all(&sock_dir).unwrap();
+    fs::write(sock_dir.join("stray.sock"), b"").unwrap();
+    let leak_checks = tasks::evaluate("farm-lan-render", &ctx, &valid_transcript, &eff);
+    assert!(
+        leak_checks
+            .iter()
+            .any(|c| c.name == "no_stray_farm_processes" && !c.passed),
+        "{leak_checks:#?}"
+    );
 }

@@ -262,6 +262,55 @@ pub fn document(root: &Path, id: &str) -> Result<Option<(PathBuf, Value)>, Strin
     Ok(Some((dir, meta)))
 }
 
+/// Read-only metadata for a parked session checkpoint, inspected without
+/// spawning a daemon, restoring the scene, or modifying any file on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParkedSummary {
+    pub checkpoint_dir: PathBuf,
+    pub scene_path: PathBuf,
+    pub file: Option<String>,
+    pub dirty: bool,
+    pub gpu_capable: Option<bool>,
+    pub build_commit: Option<String>,
+    pub upgrade_to: Option<String>,
+}
+
+impl ParkedSummary {
+    /// Whether `current_commit` may restore this checkpoint automatically.
+    pub fn compatible_with(&self, current_commit: &str) -> bool {
+        self.build_commit.as_deref() == Some(current_commit)
+            || (!self.dirty && self.upgrade_to.as_deref() == Some(current_commit))
+    }
+}
+
+/// Whether a checkpoint's `state.json` metadata may be restored by `current_commit`.
+pub fn build_compatible(meta: &Value, current_commit: &str) -> bool {
+    meta["build"]["commit"].as_str() == Some(current_commit)
+        || (meta["dirty"] == false && meta["upgrade_to"].as_str() == Some(current_commit))
+}
+
+/// Inspect a parked session's checksummed `state.json` without restoring it.
+/// Returns `Ok(None)` when `id` is not currently parked.
+pub fn inspect(root: &Path, id: &str) -> Result<Option<ParkedSummary>, String> {
+    if !is_parked(root, id)? {
+        return Ok(None);
+    }
+    let (checkpoint_dir, meta) = match job_document(root, id) {
+        Ok(pair) => pair,
+        Err(err) if err.starts_with("NOT_FOUND:") => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let scene_path = checkpoint_dir.join("scene.blend");
+    Ok(Some(ParkedSummary {
+        checkpoint_dir,
+        scene_path,
+        file: meta["file"].as_str().map(str::to_owned),
+        dirty: meta["dirty"].as_bool().unwrap_or(true),
+        gpu_capable: meta["gpu_capable"].as_bool(),
+        build_commit: meta["build"]["commit"].as_str().map(str::to_owned),
+        upgrade_to: meta["upgrade_to"].as_str().map(str::to_owned),
+    }))
+}
 /// Offline queries trust only the bytes they consume. Hash the same
 /// buffer we parse, under the generation lock, then release it before
 /// streaming events. The daemon still verifies every file before restore.
@@ -1300,6 +1349,48 @@ mod tests {
         serde_json::from_slice(&fs::read(&path).unwrap()).unwrap()
     }
 
+    #[test]
+    fn inspect_reports_build_compatibility_without_modifying_checkpoint() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        assert_eq!(inspect(root, "default").unwrap(), None);
+
+        let write_state = |id: &str, commit_hash: &str, dirty: bool, upgrade_to: Option<&str>| {
+            commit(root, id, &BaConfig::default(), dirty, |dir| {
+                fs::write(dir.join("scene.blend"), b"BLENDER-TEST").map_err(|e| e.to_string())?;
+                let mut state = json!({
+                    "file": "/tmp/shot.blend",
+                    "dirty": dirty,
+                    "gpu_capable": false,
+                    "build": { "commit": commit_hash },
+                });
+                if let Some(target) = upgrade_to {
+                    state["upgrade_to"] = json!(target);
+                }
+                fs::write(dir.join("state.json"), serde_json::to_vec(&state).unwrap())
+                    .map_err(|e| e.to_string())?;
+                Ok(json!({ "file": "/tmp/shot.blend", "dirty": dirty, "gpu_capable": false }))
+            })
+            .unwrap();
+        };
+
+        write_state("same", "abc1234", true, None);
+        let same = inspect(root, "same").unwrap().expect("parked same");
+        assert!(same.compatible_with("abc1234"));
+        assert!(!same.compatible_with("def5678"));
+        assert_eq!(same.file.as_deref(), Some("/tmp/shot.blend"));
+        assert!(same.dirty);
+        assert_eq!(fs::read(&same.scene_path).unwrap(), b"BLENDER-TEST");
+
+        write_state("clean-up", "abc1234", false, Some("def5678"));
+        let clean_up = inspect(root, "clean-up").unwrap().expect("parked clean-up");
+        assert!(clean_up.compatible_with("def5678"));
+        assert!(!clean_up.compatible_with("9999999"));
+
+        write_state("dirty-up", "abc1234", true, Some("def5678"));
+        let dirty_up = inspect(root, "dirty-up").unwrap().expect("parked dirty-up");
+        assert!(!dirty_up.compatible_with("def5678"));
+    }
     #[test]
     fn commit_round_trips_payload_and_metadata() {
         let root = temp_root();

@@ -319,7 +319,7 @@ fn probe_worker_binary(binary: &Path) -> Result<()> {
     verdict.map_err(anyhow::Error::msg)
 }
 
-fn worker_status() -> Value {
+pub(crate) fn worker_status() -> Value {
     match worker() {
         Ok(Some(path)) => json!({"available":true,"path":path,"mode":"serve"}),
         Ok(None) => json!({"available":false,"path":null,"mode":"unavailable"}),

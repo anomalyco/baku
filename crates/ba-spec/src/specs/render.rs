@@ -371,8 +371,8 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "render.frame".into(),
             category: "render".into(),
-            summary: "Render a still or preview. Compare to a reference for alignment and lighting cues.".into(),
-            description: "For a custom viewpoint without scene edits, pass view:{location:[0,-5,2],target:[0,0,0],lens:50} instead of camera.\nOverrides (width, height, percentage, samples, engine, camera, file_format, film_transparent) and the rendered frame are restored after the call; persistent scene settings are unchanged.\nIn a GPU session the call takes a machine-wide GPU slot itself; call it directly, not inside a GPU lock script.\nGPU allocation failure fails the call with BLENDER_ERROR, details.gpu_out_of_memory=true, details.gpu_messages and the would-be result in details.result.".into(),
+            summary: "Render a local still or preview (remote farm: render.sequence --frames N --worker ID). Compare to a reference for alignment and lighting cues.".into(),
+            description: "Renders on this machine only and never dispatches to the farm; for a single still on a remote worker, run ba render.sequence --frames N --worker <NAME|ID> --out_dir DIR (see ba guide farm).\nFor a custom viewpoint without scene edits, pass view:{location:[0,-5,2],target:[0,0,0],lens:50} instead of camera.\nOverrides (width, height, percentage, samples, engine, camera, file_format, film_transparent) and the rendered frame are restored after the call; persistent scene settings are unchanged.\nIn a GPU session the call takes a machine-wide GPU slot itself; call it directly, not inside a GPU lock script.\nGPU allocation failure fails the call with BLENDER_ERROR, details.gpu_out_of_memory=true, details.gpu_messages and the would-be result in details.result.".into(),
             side_effects: "Writes one image file to disk.".into(),
             cost_hint: "Grows with resolution, samples and scene complexity; preview presets are cheap.".into(),
             params_schema: json!({

@@ -165,6 +165,8 @@ pub fn apply_isolated_env(
     }
     cmd.env("PATH", build_path(&ctx.ba_bin, extra_bin));
     cmd.env("BAKU_RUNTIME_DIR", &ctx.runtime_dir);
+    cmd.env("BAKU_STATE_DIR", ctx.tmp_dir.join("baku-state"));
+    cmd.env("XDG_CONFIG_HOME", ctx.tmp_dir.join("xdg-config"));
     cmd.env("BAKU_BIN", &ctx.ba_bin);
     cmd.env("BAKU_DAEMON_BIN", &ctx.daemon_bin);
     cmd.env("BA_OFFLINE", "1");

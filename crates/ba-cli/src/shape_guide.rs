@@ -14,6 +14,7 @@ const MANIFEST: &str = r##"Baku guide sections (run: ba guide <section>)
   rig        Skeletal rigging, humanoid staging, armature pose & IK
   scene      Groups, animation, physics, cameras, lighting & rendering
   qa         Inline spatial QA, clearance, contact sheets & BA1xx-BA5xx error codes
+  farm       LAN & Cloud render farm, pairing, dispatch & P2P extensions (aliases: worker, cloud, lan)
   all        Concatenation of all sections
 "##;
 
@@ -722,6 +723,82 @@ Examples:
   ba asset.export --path hero.glb --export_animations true --export_animation_mode ACTIONS
 "##;
 
+const FARM: &str = r##"farm — built-in LAN & Cloud render farm (single-upload P2P scenes & extensions)
+
+Always use Baku's farm to render on another machine. Never copy scenes over SSH or build custom render queues.
+
+2-MACHINE LAN SETUP (pair & verify)
+  1. On the worker machine, print its 64-hex public ID (stderr) and wait for a ticket:
+       ba worker join              # hidden TTY prompt; re-running when paired resumes the pinned home
+       ba worker join -            # non-interactive: reads one ticket line from a private stdin pipe
+     Never put a ticket in argv or logs. (To read only the ID non-interactively, pipe empty stdin and read stderr.)
+  2. On the home machine, authorize a session (starts the home broker if needed; prints one ticket line to stdout):
+       ba --session NAME worker host <worker-id>
+     Paste or pipe that ticket into the worker's `ba worker join` / `ba worker join -`.
+     If the worker is already trusted, stdout is empty (no new ticket needed).
+  3. Verify pairing and lanes (idle = ready) on home:
+       ba status                   # or: ba --session NAME status (inspects farm.workers and farm.jobs)
+  Roles & grants:
+  - One config directory is EITHER home OR worker, never both. To run a worker on a machine that is
+    already a home (or isolate both on one host), give the worker its own BAKU_RUNTIME_DIR,
+    BAKU_STATE_DIR, and XDG_CONFIG_HOME (share BAKU_GPU_SLOT_PREFIX if both use the same GPU).
+  - Grants are per session and survive session shutdown: run `ba --session NAME worker host <worker-id>`
+    for each session name.
+  - Remove access (revoking the last grant stops the broker; on a worker, revoke the 64-hex home ID):
+       ba --session NAME worker unhost <worker-id>
+       ba worker revoke <id>       # 64-hex worker/home ID or 32-hex invite ID
+
+WHICH RENDER COMMANDS USE THE FARM
+  - `ba render.sequence`      Dispatches Cycles frames across LAN, Cloud, or Mixed automatically
+                              (paired LAN workers need no extra flags).
+  - `ba render.contact_sheet` Dispatches missing tiles across paired LAN workers.
+  - `ba render.frame`         LOCAL ONLY — never dispatches to the farm.
+  Single frame on a remote LAN worker:
+    ba --session NAME render.sequence --frames N --worker <NAME|ID> --out_dir DIR --engine CYCLES --device GPU
+  Distributed LAN sequence (pass --device GPU; scenes default to CPU when scene.cycles.device is CPU):
+    ba --session NAME render.sequence --frame_start 1 --frame_end 48 --chunk_size 2 --out_dir frames --engine CYCLES --device GPU
+  Pinning & calibration:
+    --worker <hostname|label|8+hex-id|home|local>   pin every frame to one worker (no fallback)
+    --farm-calibration default|strict|off           mixed-profile check on first frame (default: mean<=2, p99.99<=32; strict: max<=32; off: skip)
+  Linked assets: set BAKU_FARM_ASSET_ROOT to the project directory before starting ba to share // libraries.
+
+CLOUD & MIXED RENDERS (local CLI only)
+  Enable {"relay":true} in XDG_CONFIG_HOME/baku/farm-policy.json (default ~/.config/baku/farm-policy.json)
+  before starting the home broker (isolated single-host tests: {"loopback":true}).
+  Providers:
+    ba farm provider list | show NAME | set-image NAME IMAGE | rm NAME
+    ba farm provider preset NAME PRESET [FILE] [--cloud-region REGION] [--cloud-volume ID[:MOUNT]] [--volume-id ID --volume-mount PATH]
+    ba farm provider add NAME (--builtin runpod|shadeform|huggingface | --file FILE --origin HTTPS_ORIGIN) \
+      --api-key-env BAKU_NAME_API_KEY --image REPO/IMAGE(:TAG|@sha256:DIGEST) \
+      [--funding-project PROJECT] [--funding-cap-usd USD] [--namespace NAME] \
+      [--cloud-region REGION] [--cloud-volume ID[:MOUNT]] [--volume-id ID --volume-mount PATH] \
+      [--max-instances N --max-usd-per-hour USD --max-total-usd USD --idle-shutdown-s S --max-lifetime-s S]
+  Pool lifecycle & status:
+    ba farm up --provider NAME --preset PRESET --count N [--image IMAGE] [--cloud-region REGION] [--cloud-volume ID[:MOUNT]] [--ext-source ID=PATH|URL] [--require-extensions] [--keep-warm 10m] [--max-usd USD] [--dry-run]
+    ba farm status --provider NAME
+    ba farm reconcile --provider NAME
+    ba farm down --provider NAME
+  Render (mixed LAN + cloud by default; --cloud-only skips home/LAN; foreground only, no --worker):
+    ba render.sequence --provider NAME --preset PRESET --count N [--cloud-image IMAGE] [--cloud-only] [--force-cloud] \
+      [--cloud-region REGION] [--cloud-volume ID[:MOUNT]] [--ext-source ID=PATH|URL] \
+      [--require-extensions | --bake-actors] [--keep-warm 10m] [--max-usd USD] [--dry-run] --out_dir DIR
+  Manual disposable worker:
+    ba [--session NAME] worker invite [--lifetime SECONDS]   # ticket on private stdout pipe; 32-hex ID on stderr for --invite
+    ba worker join --token --ephemeral                       # reads BAKU_JOIN_TOKEN or private stdin pipe
+
+AUTOMATIC SINGLE-UPLOAD + P2P EXTENSION SHARING
+  Scenes, caches, and required native v2 extensions upload once and distribute P2P across workers.
+  Saved .blend files carry self-describing extension provenance verified at farm preflight.
+    ba farm ext add ID --source PATH|URL [--target TRIPLE|source]
+    ba farm ext list
+    ba farm ext rm ID [--target TRIPLE|source]
+  Per-run override: repeatable --ext-source ID=PATH|URL (or ID@TARGET=PATH|URL) on `ba farm up` / `ba render.sequence`.
+  --require-extensions (default) requires live native v2 extensions on workers; --bake-actors opts into baking evaluated actor geometry instead.
+  BA_EXTENSIONS_DIR is read only when a session starts; start or restart a named session to load a different extension build.
+
+More: ba farm --help | ba worker --help | ba describe render.sequence --full | ba guide scene | all
+"##;
+
 fn edit_section() -> String {
     ba_spec::guide::core()
         .trim()
@@ -751,8 +828,9 @@ pub fn lookup(name: &str) -> Option<String> {
         "rig" | "rigging" | "armature" | "skin" | "ik" | "pose" => Some(RIG.to_owned()),
         "scene" | "anim" | "doc" | "groups" => Some(SCENE.to_owned()),
         "qa" | "errors" | "diagnostics" => Some(QA.to_owned()),
+        "farm" | "worker" | "cloud" | "lan" => Some(FARM.to_owned()),
         "all" => Some(format!(
-            "{BLOOD}\n{RUN}\n{}\n{CORE}\n{MATERIALS}\n{SHADERS}\n{BAKE}\n{ASSETS}\n{SNOW}\n{FLUID}\n{RIG}\n{SCENE}\n{QA}",
+            "{BLOOD}\n{RUN}\n{}\n{CORE}\n{MATERIALS}\n{SHADERS}\n{BAKE}\n{ASSETS}\n{SNOW}\n{FLUID}\n{RIG}\n{SCENE}\n{QA}\n{FARM}",
             edit_section()
         )),
         _ => None,
@@ -776,6 +854,7 @@ mod tests {
         "rig",
         "scene",
         "qa",
+        "farm",
         "all",
     ];
 
@@ -842,6 +921,46 @@ mod tests {
         for alias in ["liquid", "smoke", "rain"] {
             assert!(lookup(alias).is_some(), "fluid alias {alias} missing");
         }
+        assert!(
+            list.lines().any(|l| l.trim_start().starts_with("farm ")),
+            "farm must be listed in ba guide --list: {list}"
+        );
+        let farm_doc = lookup("farm").expect("ba guide farm must exist");
+        let lan_pos = farm_doc.find("2-MACHINE LAN SETUP").expect("LAN setup heading");
+        let cloud_pos = farm_doc.find("CLOUD & MIXED RENDERS").expect("cloud heading");
+        assert!(lan_pos < cloud_pos, "ba guide farm must lead with 2-machine LAN setup");
+        for needle in [
+            "ba worker join",
+            "ba worker join -",
+            "worker host <worker-id>",
+            "worker unhost <worker-id>",
+            "ba worker revoke <id>",
+            "ba status",
+            "ba farm status --provider NAME",
+            "ba farm provider list",
+            "ba farm up --provider NAME",
+            "ba farm down --provider NAME",
+            "ba farm reconcile --provider NAME",
+            "ba farm ext add",
+            "ba farm ext list",
+            "ba farm ext rm",
+            "--ext-source",
+            "--cloud-only",
+            "--keep-warm",
+            "render.frame",
+            "LOCAL ONLY",
+            "--frames N --worker",
+            "BA_EXTENSIONS_DIR",
+            "BAKU_STATE_DIR",
+            "XDG_CONFIG_HOME",
+        ] {
+            assert!(farm_doc.contains(needle), "ba guide farm missing {needle:?}");
+        }
+        for alias in ["worker", "cloud", "lan"] {
+            assert_eq!(lookup(alias).as_deref(), Some(farm_doc.as_str()), "farm alias {alias} mismatch");
+        }
+        let all_doc = lookup("all").expect("ba guide all must exist");
+        assert!(all_doc.contains(&farm_doc), "ba guide all must include farm");
         let all = lookup("all").expect("ba guide all must exist");
         for topic in TOPICS {
             if *topic != "all" {
