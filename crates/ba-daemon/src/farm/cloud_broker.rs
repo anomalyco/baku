@@ -589,4 +589,132 @@ mod tests {
         assert_eq!(table.take(&id), Some(sel));
         assert_eq!(table.take(&id), None);
     }
+
+    fn write_test_provider(config_dir: &Path, name: &str, api_key_env: &str) -> Result<()> {
+        use ba_protocol::platform::OwnerOnly;
+        use std::io::Write;
+        let dir = config_dir.join("farm").join("providers");
+        std::fs::create_dir_all(&dir)?;
+        let body = serde_json::json!({
+            "config": {
+                "image": "ghcr.io/anomalyco/baku-worker:test",
+                "api_key_env": api_key_env,
+                "limits": {
+                    "max_instances": 2,
+                    "max_usd_per_hour": "5.00",
+                    "max_total_usd": "20.00",
+                    "idle_shutdown_s": 300,
+                    "max_lifetime_s": 3600
+                },
+                "presets": {
+                    "rtx4090": {
+                        "gpu": "RTX 4090",
+                        "vram_gb": 24,
+                        "disk_gb": 50,
+                        "max_usd_per_hour": "1.00"
+                    }
+                }
+            }
+        });
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .owner_only()
+            .open(dir.join(format!("{name}.json")))?;
+        file.write_all(&serde_json::to_vec(&body)?)?;
+        Ok(())
+    }
+
+    #[test]
+    fn farm_run_captures_home_keys_and_marks_provider_ready() -> Result<()> {
+        for (mode, expect_captured) in [
+            ("--farm-home", "1"),
+            ("--farm-admin", "1"),
+            ("--farm-worker", "0"),
+        ] {
+            let dir = tempfile::tempdir_in(ba_test_support::test_root())?;
+            let out = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--ignored",
+                    "farm_run_captures_home_keys_sentinel",
+                    "--test-threads=1",
+                ])
+                .env(platform::ENV_RUNTIME_DIR, dir.path())
+                .env("BAKU_TEST_FARM_MODE", mode)
+                .env("BAKU_TEST_EXPECT_CAPTURED", expect_captured)
+                .env("BAKU_STUDIO_API_KEY", "test-secret-key-9876")
+                .env_remove("BAKU_MISSING_API_KEY")
+                .output()?;
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            anyhow::ensure!(
+                out.status.success() && stdout.contains("1 passed"),
+                "sentinel failed for {mode}: status={:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+                out.status
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "sentinel: only run by farm_run_captures_home_keys_and_marks_provider_ready"]
+    fn farm_run_captures_home_keys_sentinel() {
+        let mode = std::env::var("BAKU_TEST_FARM_MODE").expect("BAKU_TEST_FARM_MODE");
+        let expect_captured =
+            std::env::var("BAKU_TEST_EXPECT_CAPTURED").expect("BAKU_TEST_EXPECT_CAPTURED") == "1";
+        let dir = tempfile::tempdir_in(ba_test_support::test_root()).expect("tempdir");
+        let config_dir = dir.path().join("config");
+        let state_dir = dir.path().join("state");
+        write_test_provider(&config_dir, "studio", "BAKU_STUDIO_API_KEY").expect("studio");
+        write_test_provider(&config_dir, "other", "BAKU_MISSING_API_KEY").expect("other");
+
+        // Trigger the pure-Blood `ba_farm_run` -> `engine_ops::farm_run` entrypoint
+        // with an unknown trailing option so it returns immediately after startup capture.
+        let args = vec![mode.clone(), "--no-such-farm-flag".to_owned()];
+        assert!(
+            crate::engine_ops::farm_run(&args).is_err(),
+            "unexpected success for {mode}"
+        );
+
+        assert_eq!(has_home_key("BAKU_STUDIO_API_KEY"), expect_captured, "{mode}");
+        assert!(!has_home_key("BAKU_MISSING_API_KEY"), "{mode}");
+        if expect_captured {
+            assert!(
+                std::env::var_os("BAKU_STUDIO_API_KEY").is_none(),
+                "{mode} must scrub captured API key from process env"
+            );
+            assert_eq!(home_key("BAKU_STUDIO_API_KEY"), Some("test-secret-key-9876"));
+        } else {
+            assert_eq!(
+                std::env::var("BAKU_STUDIO_API_KEY").as_deref(),
+                Ok("test-secret-key-9876"),
+                "{mode} must not capture home API keys"
+            );
+        }
+
+        let mut child_cmd = std::process::Command::new("true");
+        apply_home_keys(&mut child_cmd);
+        let injected = child_cmd
+            .get_envs()
+            .find(|(k, _)| *k == "BAKU_STUDIO_API_KEY")
+            .and_then(|(_, v)| v);
+        assert_eq!(
+            injected.and_then(|v| v.to_str()),
+            expect_captured.then_some("test-secret-key-9876"),
+            "{mode}"
+        );
+
+        let backend = HomeCloudBackend {
+            root: dir.path().to_path_buf(),
+            config_dir,
+            state_dir,
+        };
+        let catalog = backend.load_catalog().expect("load_catalog");
+        assert_eq!(catalog.len(), 2);
+        let other = catalog.iter().find(|p| p.name == "other").expect("other");
+        let studio = catalog.iter().find(|p| p.name == "studio").expect("studio");
+        assert!(!other.ready, "{mode}");
+        assert_eq!(studio.ready, expect_captured, "{mode}");
+    }
 }

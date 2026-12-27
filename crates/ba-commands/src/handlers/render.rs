@@ -9087,6 +9087,30 @@ fn dispatch(
     Ok(result)
 }
 
+/// True when a render invocation executes exclusively on remote/cloud farm
+/// workers and must not hold the local `foreground` demand lock (which would
+/// otherwise cause a co-located inbound worker to yield with `local_priority`).
+#[cfg(feature = "farm")]
+fn is_remote_only_render(op: crate::render_executor::Operation, p: &Value) -> bool {
+    use crate::render_executor::Operation;
+    let worker = p.get("worker").and_then(Value::as_str);
+    if worker.is_some_and(ba_protocol::farm::is_home) {
+        return false;
+    }
+    let remote_worker = worker.is_some();
+    let cloud_only = p.get("cloud_only").and_then(Value::as_bool).unwrap_or(false)
+        || p.get("_cloud_only").and_then(Value::as_bool).unwrap_or(false);
+    let skip_home = crate::render_plan::skip_home();
+    match op {
+        Operation::Frame => {
+            let use_farm = p.get("farm").and_then(Value::as_bool).unwrap_or(false);
+            remote_worker || use_farm || cloud_only || skip_home
+        }
+        Operation::Sequence | Operation::Sheet => remote_worker || cloud_only || skip_home,
+        Operation::Preview | Operation::Bake | Operation::BakeImage => false,
+    }
+}
+
 /// Choose a process without enumerating devices in the editor. Explicit
 /// CPU and a CPU Cycles scene stay local. File-only sheets need no engine.
 fn dispatch_render(
@@ -9099,7 +9123,7 @@ fn dispatch_render(
     views::validate(p)?;
     let _render = super::gpu::render_clock(Instant::now());
     #[cfg(feature = "farm")]
-    let _demand = if ctx.config.farm {
+    let _demand = if ctx.config.farm && !is_remote_only_render(op, p) {
         ba_supervisor::farm::foreground().ok()
     } else {
         None
@@ -11335,5 +11359,168 @@ mod tests {
         assert!(!cold_metal_kernel(
             "live Cycles worker: Metal kernel  was not compiled for this scene"
         ));
+    }
+
+    #[cfg(feature = "farm")]
+    #[test]
+    fn dispatch_render_skips_foreground_lock_for_remote_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "dispatch_render_foreground_lock_sentinel",
+                "--test-threads=1",
+            ])
+            .env(ba_protocol::platform::ENV_RUNTIME_DIR, dir.path())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "sentinel failed: status={:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            out.status
+        );
+    }
+
+    #[cfg(feature = "farm")]
+    #[test]
+    #[ignore = "sentinel: only run by dispatch_render_skips_foreground_lock_for_remote_only"]
+    fn dispatch_render_foreground_lock_sentinel() {
+        use crate::render_executor::Operation;
+        use ba_protocol::farm::{FarmClient, Outcome, RenderLane, RunSpec};
+
+        struct SkipHomeClient(bool);
+        impl FarmClient for SkipHomeClient {
+            fn skip_home(&self) -> bool {
+                self.0
+            }
+            fn available(&self, _session: &str) -> bool {
+                true
+            }
+            fn local_only(&self, _session: &str, _reason: &'static str) {}
+            fn run(
+                &self,
+                _spec: &RunSpec,
+                _scene: &[u8],
+                _lane: &mut dyn RenderLane,
+            ) -> Result<Outcome, CommandError> {
+                Ok(Outcome::Local("unused"))
+            }
+        }
+
+        fn probe_local_priority(
+            _ctx: &mut CommandContext<'_>,
+            _p: &Value,
+        ) -> Result<Value, CommandError> {
+            let root = ba_protocol::platform::runtime_dir();
+            let monitor = ba_supervisor::farm::demand_file(&root).expect("demand_file");
+            Ok(json!({ "locked": ba_supervisor::farm::local_priority(&monitor) }))
+        }
+
+        let root = ba_protocol::platform::runtime_dir();
+        let monitor = ba_supervisor::farm::demand_file(&root).expect("demand_file");
+        assert!(!ba_supervisor::farm::local_priority(&monitor));
+
+        let mut eng = NativeEngine::new().unwrap();
+        let mut state = crate::SessionState::new("fg-lock-test");
+        let mut cfg = ba_protocol::BaConfig {
+            farm: true,
+            ..Default::default()
+        };
+        let specs = ba_spec::SpecRegistry::load_all();
+        let mut ctx = CommandContext {
+            engine: &mut eng,
+            state: &mut state,
+            config: &mut cfg,
+            registry: &specs,
+            registered_commands: &[],
+        };
+
+        let cases: &[(Operation, Value, bool, &str)] = &[
+            (Operation::Frame, json!({}), true, "local frame"),
+            (
+                Operation::Frame,
+                json!({"worker": "home"}),
+                true,
+                "frame pinned to home",
+            ),
+            (
+                Operation::Frame,
+                json!({"worker": "local"}),
+                true,
+                "frame pinned to local",
+            ),
+            (
+                Operation::Sequence,
+                json!({}),
+                true,
+                "hybrid farm sequence",
+            ),
+            (Operation::Sheet, json!({}), true, "hybrid contact sheet"),
+            (Operation::Preview, json!({}), true, "local preview"),
+            (
+                Operation::Frame,
+                json!({"worker": "peer-a"}),
+                false,
+                "frame pinned to remote worker",
+            ),
+            (
+                Operation::Frame,
+                json!({"farm": true}),
+                false,
+                "frame auto-selected remote farm",
+            ),
+            (
+                Operation::Sequence,
+                json!({"worker": "peer-a"}),
+                false,
+                "sequence pinned to remote worker",
+            ),
+            (
+                Operation::Sequence,
+                json!({"cloud_only": true}),
+                false,
+                "sequence cloud_only",
+            ),
+            (
+                Operation::Sequence,
+                json!({"_cloud_only": true}),
+                false,
+                "sequence _cloud_only",
+            ),
+            (
+                Operation::Sheet,
+                json!({"worker": "peer-a"}),
+                false,
+                "sheet pinned to remote worker",
+            ),
+        ];
+
+        for (op, params, expected_locked, label) in cases {
+            let res = dispatch_render(&mut ctx, params, *op, probe_local_priority).expect(label);
+            assert_eq!(res["locked"], *expected_locked, "{label}");
+            assert!(
+                !ba_supervisor::farm::local_priority(&monitor),
+                "{label} must release foreground lock on return"
+            );
+        }
+
+        // Active `skip_home` permit (e.g. `--cloud-only`) skips local foreground demand
+        // unless explicitly pinned to `home`.
+        crate::render_plan::install(Some(Box::new(SkipHomeClient(true))));
+        for op in [Operation::Frame, Operation::Sequence, Operation::Sheet] {
+            let res = dispatch_render(&mut ctx, &json!({}), op, probe_local_priority).unwrap();
+            assert_eq!(res["locked"], false, "skip_home {op:?}");
+        }
+        let home_res = dispatch_render(
+            &mut ctx,
+            &json!({"worker": "home"}),
+            Operation::Frame,
+            probe_local_priority,
+        )
+        .unwrap();
+        assert_eq!(home_res["locked"], true, "skip_home overridden by worker=home");
+        crate::render_plan::install(None);
     }
 }
