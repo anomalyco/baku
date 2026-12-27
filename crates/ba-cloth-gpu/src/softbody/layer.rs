@@ -265,17 +265,47 @@ fn validate_all(cells: &[Layer], loads: &[[f32; 4]], stride: usize) -> bool {
     })
 }
 
-fn solve_cpu(cells: &[Layer], loads: &[[f32; 4]], stride: usize) -> Result<Vec<Response>> {
+/// Typed failure for [`solve_checked`], distinguishing caller input errors from
+/// GPU or runtime failures so FFI callers can report accurate status codes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LayerError {
+    /// Empty or non-rectangular history, invalid material/load values, or a
+    /// load that collapses the layer outside numeric range.
+    InvalidInput(&'static str),
+    /// GPU device acquisition, allocation/OOM, read-back, or worker failure.
+    Runtime(String),
+}
+
+impl std::fmt::Display for LayerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidInput(msg) => f.write_str(msg),
+            Self::Runtime(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for LayerError {}
+
+fn solve_cpu(
+    cells: &[Layer],
+    loads: &[[f32; 4]],
+    stride: usize,
+) -> std::result::Result<Vec<Response>, LayerError> {
     let threads = worker_count(cells.len(), loads.len(), 16_384);
     if threads == 1 {
         let mut out = Vec::with_capacity(cells.len());
         for (&c, row) in cells.iter().zip(loads.chunks_exact(stride)) {
             if !valid_cell(&c, row) {
-                return Err("invalid layer material or load history".into());
+                return Err(LayerError::InvalidInput(
+                    "invalid layer material or load history",
+                ));
             }
             let r = cpu(c, row);
             if !valid_response(&r) {
-                return Err("layer collapsed or load outside numeric range".into());
+                return Err(LayerError::InvalidInput(
+                    "layer collapsed or load outside numeric range",
+                ));
             }
             out.push(r);
         }
@@ -283,7 +313,7 @@ fn solve_cpu(cells: &[Layer], loads: &[[f32; 4]], stride: usize) -> Result<Vec<R
     }
     let mut out = vec![Response::zeroed(); cells.len()];
     let chunk = cells.len().div_ceil(threads);
-    let results: Vec<std::result::Result<(), &'static str>> = std::thread::scope(|scope| {
+    let results: Vec<std::result::Result<(), LayerError>> = std::thread::scope(|scope| {
         let handles: Vec<_> = cells
             .chunks(chunk)
             .zip(loads.chunks(chunk * stride))
@@ -292,11 +322,15 @@ fn solve_cpu(cells: &[Layer], loads: &[[f32; 4]], stride: usize) -> Result<Vec<R
                 scope.spawn(move || {
                     for ((&c, row), slot) in cs.iter().zip(ls.chunks_exact(stride)).zip(dst) {
                         if !valid_cell(&c, row) {
-                            return Err("invalid layer material or load history");
+                            return Err(LayerError::InvalidInput(
+                                "invalid layer material or load history",
+                            ));
                         }
                         let r = cpu(c, row);
                         if !valid_response(&r) {
-                            return Err("layer collapsed or load outside numeric range");
+                            return Err(LayerError::InvalidInput(
+                                "layer collapsed or load outside numeric range",
+                            ));
                         }
                         *slot = r;
                     }
@@ -306,7 +340,10 @@ fn solve_cpu(cells: &[Layer], loads: &[[f32; 4]], stride: usize) -> Result<Vec<R
             .collect();
         handles
             .into_iter()
-            .map(|h| h.join().unwrap_or(Err("layer worker panicked")))
+            .map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| Err(LayerError::Runtime("layer worker panicked".into())))
+            })
             .collect()
     });
     for res in results {
@@ -319,19 +356,49 @@ fn solve_cpu(cells: &[Layer], loads: &[[f32; 4]], stride: usize) -> Result<Vec<R
 /// (gravity minus carrier acceleration, xyz m/s², elapsed seconds w).
 /// Cell-major. The first sample has zero dt. No scene or previous call needed.
 pub fn solve(cells: &[Layer], loads: &[[f32; 4]], force_cpu: bool) -> Result<Vec<Response>> {
+    solve_checked(cells, loads, force_cpu).map_err(|e| e.to_string())
+}
+
+/// Like [`solve`], returning a typed [`LayerError`] separating invalid inputs
+/// from GPU/runtime failures. In auto mode (`!force_cpu`), GPU acquisition,
+/// allocation/OOM, adapter-limit, and read-back errors fall back to CPU after
+/// inputs have been validated.
+pub fn solve_checked(
+    cells: &[Layer],
+    loads: &[[f32; 4]],
+    force_cpu: bool,
+) -> std::result::Result<Vec<Response>, LayerError> {
+    solve_with_gpu(cells, loads, force_cpu, gpu_available, gpu)
+}
+
+fn solve_with_gpu(
+    cells: &[Layer],
+    loads: &[[f32; 4]],
+    force_cpu: bool,
+    has_gpu: impl FnOnce() -> bool,
+    run_gpu: impl FnOnce(&[Layer], &[[f32; 4]], usize) -> Result<Vec<Response>>,
+) -> std::result::Result<Vec<Response>, LayerError> {
     if cells.is_empty() || loads.is_empty() || !loads.len().is_multiple_of(cells.len()) {
-        return Err("expected a nonempty rectangular layer history".into());
+        return Err(LayerError::InvalidInput(
+            "expected a nonempty rectangular layer history",
+        ));
     }
     let stride = loads.len() / cells.len();
-    if force_cpu || !gpu_available() {
+    if force_cpu || !has_gpu() {
         return solve_cpu(cells, loads, stride);
     }
     if !validate_all(cells, loads, stride) {
-        return Err("invalid layer material or load history".into());
+        return Err(LayerError::InvalidInput(
+            "invalid layer material or load history",
+        ));
     }
-    let output = gpu(cells, loads, stride)?;
+    let Ok(output) = run_gpu(cells, loads, stride) else {
+        return solve_cpu(cells, loads, stride);
+    };
     if !output.iter().all(valid_response) {
-        return Err("layer collapsed or load outside numeric range".into());
+        return Err(LayerError::InvalidInput(
+            "layer collapsed or load outside numeric range",
+        ));
     }
     Ok(output)
 }
@@ -525,6 +592,7 @@ fn gpu(cells: &[Layer], loads: &[[f32; 4]], stride: usize) -> Result<Vec<Respons
         let params_bytes = size_of_val(cs) as u64;
         let input_bytes = size_of_val(ls) as u64;
         let output_bytes = size_of_val(dst) as u64;
+        let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let s = LayerScratch::ensure(
             scratch.take(),
             device,
@@ -534,6 +602,9 @@ fn gpu(cells: &[Layer], loads: &[[f32; 4]], stride: usize) -> Result<Vec<Respons
             output_bytes,
             max_binding,
         );
+        if let Some(err) = pop_error_scope_now(device, oom_scope) {
+            return Err(format!("layer GPU out of memory: {err}"));
+        }
         let groups = cs.len().div_ceil(64);
         let gx = groups.min(max_wg);
         let gy = groups.div_ceil(gx);
@@ -591,4 +662,157 @@ fn gpu(cells: &[Layer], loads: &[[f32; 4]], stride: usize) -> Result<Vec<Respons
         }
     }
     Ok(result)
+}
+
+fn pop_error_scope_now(
+    device: &wgpu::Device,
+    scope: wgpu::ErrorScopeGuard,
+) -> Option<wgpu::Error> {
+    let mut fut = std::pin::pin!(scope.pop());
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    match fut.as_mut().poll(&mut cx) {
+        std::task::Poll::Ready(err) => err,
+        std::task::Poll::Pending => {
+            let _ = device.poll(wgpu::PollType::Poll);
+            match fut.as_mut().poll(&mut cx) {
+                std::task::Poll::Ready(err) => err,
+                std::task::Poll::Pending => None,
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    fn sample_cell() -> Layer {
+        Layer {
+            material: [0.096, 750., 960., 0.32],
+            envelope: [0.8, 1.1, 1.5, 8.],
+            reference: [0., -9.81, 0., 0.],
+            support: [0., 0., 0., f32::MAX],
+        }
+    }
+
+    fn sample_loads(cells: usize, stride: usize) -> Vec<[f32; 4]> {
+        (0..cells * stride)
+            .map(|i| {
+                let step = i % stride;
+                let t = step as f32 * 0.1;
+                [
+                    3.0 * t.cos(),
+                    -9.81 + 5.0 * t.sin(),
+                    -1.5 * t.sin(),
+                    if step == 0 { 0.0 } else { 1.0 / 120.0 },
+                ]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn auto_mode_falls_back_to_cpu_on_gpu_oom_and_unavailable() {
+        let cells = [sample_cell(), sample_cell()];
+        let loads = sample_loads(cells.len(), 16);
+        let expected = solve_checked(&cells, &loads, true).expect("cpu solve");
+
+        for reason in [
+            "Vulkan ERROR_OUT_OF_DEVICE_MEMORY",
+            "layer GPU out of memory: allocation failed",
+            "no usable GPU device",
+        ] {
+            let gpu_calls = Cell::new(0usize);
+            let actual = solve_with_gpu(
+                &cells,
+                &loads,
+                false,
+                || true,
+                |_, _, _| {
+                    gpu_calls.set(gpu_calls.get() + 1);
+                    Err(reason.to_owned())
+                },
+            )
+            .expect("auto mode must fall back to CPU on GPU failure");
+            assert_eq!(gpu_calls.get(), 1, "reason={reason}");
+            assert_eq!(actual.len(), expected.len());
+            for (a, e) in actual.iter().zip(&expected) {
+                assert_eq!(a.motion, e.motion);
+                assert_eq!(a.unload, e.unload);
+                assert_eq!(a.velocity, e.velocity);
+            }
+        }
+    }
+
+    #[test]
+    fn force_cpu_skips_gpu_probe_and_execution() {
+        let cells = [sample_cell()];
+        let loads = sample_loads(1, 8);
+        let probes = Cell::new(0usize);
+        let gpu_calls = Cell::new(0usize);
+        let out = solve_with_gpu(
+            &cells,
+            &loads,
+            true,
+            || {
+                probes.set(probes.get() + 1);
+                true
+            },
+            |_, _, _| {
+                gpu_calls.set(gpu_calls.get() + 1);
+                Err("must not run".into())
+            },
+        )
+        .expect("force_cpu solve");
+        assert_eq!(probes.get(), 0);
+        assert_eq!(gpu_calls.get(), 0);
+        assert_eq!(out.len(), 1);
+        assert!(valid_response(&out[0]));
+    }
+
+    #[test]
+    fn invalid_inputs_return_invalid_input_without_calling_gpu() {
+        let ok_cell = sample_cell();
+        let mut bad_mu = ok_cell;
+        bad_mu.material[1] = -10.0;
+        let mut nan_env = ok_cell;
+        nan_env.envelope[0] = f32::NAN;
+
+        let cases: Vec<(Vec<Layer>, Vec<[f32; 4]>)> = vec![
+            (vec![], vec![[0.; 4]]),
+            (vec![ok_cell], vec![]),
+            (vec![ok_cell, ok_cell], vec![[0.; 4], [0., 0., 0., 0.01], [0.; 4]]),
+            (vec![bad_mu], vec![[0., -9.81, 0., 0.]]),
+            (vec![nan_env], vec![[0., -9.81, 0., 0.]]),
+            (vec![ok_cell], vec![[0., -9.81, 0., 0.01]]),
+            (vec![ok_cell], vec![[0., -9.81, 0., 0.], [0., -9.81, 0., 0.]]),
+        ];
+        for (cells, loads) in cases {
+            let gpu_calls = Cell::new(0usize);
+            let err = solve_with_gpu(
+                &cells,
+                &loads,
+                false,
+                || true,
+                |_, _, _| {
+                    gpu_calls.set(gpu_calls.get() + 1);
+                    Err("must not run".into())
+                },
+            )
+            .expect_err("invalid input must fail");
+            assert!(matches!(err, LayerError::InvalidInput(_)), "got {err:?}");
+            assert_eq!(gpu_calls.get(), 0);
+        }
+
+        // Non-finite/collapsed GPU response on valid-shape input still fails as InvalidInput.
+        let err = solve_with_gpu(
+            &[ok_cell],
+            &[[0., -9.81, 0., 0.]],
+            false,
+            || true,
+            |_, _, _| Ok(vec![Response::zeroed()]),
+        )
+        .expect_err("collapsed response must fail");
+        assert!(matches!(err, LayerError::InvalidInput(_)), "got {err:?}");
+    }
 }
