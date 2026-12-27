@@ -5189,6 +5189,12 @@ pub fn render_worker() -> Result<(), String> {
 pub fn farm_run(args: &[String]) -> Result<(), String> {
     #[cfg(feature = "farm")]
     {
+        if matches!(
+            args.first().map(String::as_str),
+            Some("--farm-home" | "--farm-admin")
+        ) {
+            crate::farm::capture_home_keys();
+        }
         let record_perf = args
             .first()
             .is_some_and(|mode| crate::farm::records_perf(mode));

@@ -801,3 +801,333 @@ fn p_rf_2_unknown_worker_selectors_list_available_without_echoing() {
     .title("unknown worker selectors list available workers without echoing the selector")
     .check();
 }
+
+struct DemandCheckingRenderer {
+    demand: fs::File,
+    payload: Vec<u8>,
+    self_marker: std::path::PathBuf,
+    peer_marker: std::path::PathBuf,
+    overlapped: Arc<AtomicUsize>,
+    local_priority_rejects: Arc<AtomicUsize>,
+    calls: Arc<AtomicUsize>,
+}
+
+impl Renderer for DemandCheckingRenderer {
+    fn busy(&self) -> bool {
+        farm::local_priority(&self.demand)
+    }
+
+    async fn render(
+        &self,
+        _: Arc<tempfile::TempPath>,
+        _: Recipe,
+        _: Unit,
+        _: CancellationToken,
+    ) -> std::result::Result<Vec<u8>, Reason> {
+        if farm::local_priority(&self.demand) {
+            self.local_priority_rejects.fetch_add(1, Ordering::SeqCst);
+            return Err(Reason::LocalPriority);
+        }
+        let _ = fs::write(&self.self_marker, b"1");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !self.peer_marker.exists() && tokio::time::Instant::now() < deadline {
+            if farm::local_priority(&self.demand) {
+                self.local_priority_rejects.fetch_add(1, Ordering::SeqCst);
+                return Err(Reason::LocalPriority);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        if self.peer_marker.exists() {
+            self.overlapped.store(1, Ordering::SeqCst);
+        }
+        // Hold briefly so the peer also observes us still inside `dispatch_render`.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if farm::local_priority(&self.demand) {
+            self.local_priority_rejects.fetch_add(1, Ordering::SeqCst);
+            return Err(Reason::LocalPriority);
+        }
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(self.payload.clone())
+    }
+}
+
+/// P-DR-3: Concurrent bidirectional `render.frame --worker` (`A->B` and `B->A`)
+/// across two separate host processes with distinct `BAKU_RUNTIME_DIR`s through
+/// the full `HandlerRegistry` (`dispatch` -> `dispatch_render`) does not acquire
+/// the local `foreground` demand lock, so neither co-located inbound worker
+/// falsely yields with `local_priority`, while a true local foreground lock on
+/// the peer's runtime root still asserts `local_priority`.
+#[test]
+fn p_dr_3_bidirectional_render_frame_worker_skips_local_foreground_lock() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let rt_a = dir.path().join("rt-a");
+    let rt_b = dir.path().join("rt-b");
+    fs::create_dir_all(&rt_a)?;
+    fs::create_dir_all(&rt_b)?;
+    // Pre-create both demand files so either peer can probe immediately.
+    let _ = farm::demand_file(&rt_a)?;
+    let _ = farm::demand_file(&rt_b)?;
+    let marker_a = dir.path().join("a-in-flight");
+    let marker_b = dir.path().join("b-in-flight");
+    let out_ab = dir.path().join("a_to_b.png");
+    let out_ba = dir.path().join("b_to_a.png");
+
+    let exe = std::env::current_exe()?;
+    let spawn_peer = |own_rt: &Path,
+                      peer_rt: &Path,
+                      self_marker: &Path,
+                      peer_marker: &Path,
+                      out_path: &Path,
+                      role: &str| {
+        std::process::Command::new(&exe)
+            .args([
+                "--ignored",
+                "p_dr_3_bidirectional_render_frame_sentinel",
+                "--test-threads=1",
+            ])
+            .env(ba_protocol::platform::ENV_RUNTIME_DIR, own_rt)
+            .env("BAKU_TEST_PEER_RT", peer_rt)
+            .env("BAKU_TEST_SELF_MARKER", self_marker)
+            .env("BAKU_TEST_PEER_MARKER", peer_marker)
+            .env("BAKU_TEST_OUT_PNG", out_path)
+            .env("BAKU_TEST_PEER_ROLE", role)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+    };
+
+    let child_a = spawn_peer(&rt_a, &rt_b, &marker_a, &marker_b, &out_ab, "a")?;
+    let child_b = spawn_peer(&rt_b, &rt_a, &marker_b, &marker_a, &out_ba, "b")?;
+    let res_a = child_a.wait_with_output()?;
+    let res_b = child_b.wait_with_output()?;
+    for (label, res) in [("A->B", &res_a), ("B->A", &res_b)] {
+        let stdout = String::from_utf8_lossy(&res.stdout);
+        let stderr = String::from_utf8_lossy(&res.stderr);
+        ensure!(
+            res.status.success() && stdout.contains("1 passed"),
+            "{label} sentinel failed: status={:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            res.status
+        );
+    }
+    ensure!(fs::read(&out_ab)? == solid_png(16, 16, [200, 40, 60, 255]));
+    ensure!(fs::read(&out_ba)? == solid_png(16, 16, [40, 120, 220, 255]));
+
+    // Verify a true local foreground lock on B still makes B's inbound worker
+    // report `local_priority` to A's Home.
+    let res_local = std::process::Command::new(&exe)
+        .args([
+            "--ignored",
+            "p_dr_3_local_foreground_yields_worker_sentinel",
+            "--test-threads=1",
+        ])
+        .env(ba_protocol::platform::ENV_RUNTIME_DIR, &rt_b)
+        .output()?;
+    let stdout = String::from_utf8_lossy(&res_local.stdout);
+    let stderr = String::from_utf8_lossy(&res_local.stderr);
+    ensure!(
+        res_local.status.success() && stdout.contains("1 passed"),
+        "local foreground sentinel failed: status={:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        res_local.status
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "sentinel: only run by p_dr_3_bidirectional_render_frame_worker_skips_local_foreground_lock"]
+fn p_dr_3_bidirectional_render_frame_sentinel() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let peer_rt = std::path::PathBuf::from(std::env::var("BAKU_TEST_PEER_RT")?);
+    let self_marker = std::path::PathBuf::from(std::env::var("BAKU_TEST_SELF_MARKER")?);
+    let peer_marker = std::path::PathBuf::from(std::env::var("BAKU_TEST_PEER_MARKER")?);
+    let out_path = std::path::PathBuf::from(std::env::var("BAKU_TEST_OUT_PNG")?);
+    let role = std::env::var("BAKU_TEST_PEER_ROLE")?;
+    let (rgba, generation, frame) = if role == "a" {
+        ([200, 40, 60, 255], [0xD1; 16], 1)
+    } else {
+        ([40, 120, 220, 255], [0xD2; 16], 2)
+    };
+    let expected_png = solid_png(16, 16, rgba);
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(3)
+        .enable_all()
+        .build()?;
+    let net = Network {
+        loopback: true,
+        ..Default::default()
+    };
+    let overlapped = Arc::new(AtomicUsize::new(0));
+    let rejects = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::new(AtomicUsize::new(0));
+
+    let (home, server, peer_worker, serve_task) = rt.block_on(async {
+        let home = Home::new(
+            Trust::open(&dir.path().join("home"), Role::Home)?,
+            dir.path().join("runs"),
+            vec![COHORT],
+        )?;
+        let server = home.listen(net).await?;
+        let peer_worker = Arc::new(
+            Worker::bind(
+                Trust::open(&dir.path().join("peer-worker"), Role::Worker)?,
+                net,
+                dir.path().join("cache"),
+                COHORT,
+                DemandCheckingRenderer {
+                    demand: farm::demand_file(&peer_rt)?,
+                    payload: expected_png.clone(),
+                    self_marker,
+                    peer_marker,
+                    overlapped: overlapped.clone(),
+                    local_priority_rejects: rejects.clone(),
+                    calls: calls.clone(),
+                },
+            )
+            .await?
+            .with_hostname("remote-peer".into()),
+        );
+        let ticket = home
+            .host(peer_worker.id(), generation, server.address()?)?
+            .context("ticket for peer worker")?;
+        let sess = peer_worker.connect(Some(&ticket.encode())).await?;
+        let pw = peer_worker.clone();
+        let task = tokio::spawn(async move { pw.serve(sess).await });
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while !home.ready(generation, Device::Cpu) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        Ok::<_, anyhow::Error>((home, server, peer_worker, task))
+    })?;
+
+    render_plan::install(Some(Box::new(LoopbackClient {
+        rt: rt.handle().clone(),
+        home: home.clone(),
+        generation,
+    })));
+    let _reset = ResetFarmClient;
+    let mut reg = ba_commands::HandlerRegistry::new();
+    ba_commands::handlers::render::register(&mut reg);
+    let specs = ba_spec::SpecRegistry::load_all();
+    let mut eng = NativeEngine::new()?;
+    eng.rna_set_str("scene.render.engine", "CYCLES")?;
+    eng.rna_set_str("scene.render.image_settings.color_mode", "RGBA")?;
+    let mut state = SessionState::new(format!("dual-{role}"));
+    let mut cfg = BaConfig {
+        farm: true,
+        ..Default::default()
+    };
+    let params = serde_json::json!({
+        "frame": frame,
+        "path": out_path,
+        "width": 16,
+        "height": 16,
+        "samples": 4,
+        "engine": "CYCLES",
+        "device": "CPU",
+        "worker": peer_worker.id().to_string(),
+        "attach": "none",
+        "view": {"location": [0, -5, 2], "target": [0, 0, 0]},
+    });
+    let res = reg
+        .dispatch("render.frame", &params, &mut eng, &mut state, &mut cfg, &specs)
+        .map_err(|e| anyhow::anyhow!("{}: {}", e.code.as_str(), e.message))?;
+    ensure!(res["path"].as_str().is_some());
+    ensure!(
+        rejects.load(Ordering::SeqCst) == 0,
+        "unexpected local_priority rejections on {role}: {}",
+        rejects.load(Ordering::SeqCst)
+    );
+    ensure!(calls.load(Ordering::SeqCst) == 1);
+    ensure!(
+        overlapped.load(Ordering::SeqCst) == 1,
+        "expected {role} render to overlap concurrently with peer render"
+    );
+
+    rt.block_on(async {
+        let _ = peer_worker.shutdown().await;
+        let _ = serve_task.await;
+        drop(server);
+    });
+    Ok(())
+}
+
+#[test]
+#[ignore = "sentinel: only run by p_dr_3_bidirectional_render_frame_worker_skips_local_foreground_lock"]
+fn p_dr_3_local_foreground_yields_worker_sentinel() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let rt_root = ba_protocol::platform::runtime_dir();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let net = Network {
+        loopback: true,
+        ..Default::default()
+    };
+    let generation = [0xD3; 16];
+    let (home, server, worker, task) = rt.block_on(async {
+        let home = Home::new(
+            Trust::open(&dir.path().join("home"), Role::Home)?,
+            dir.path().join("runs"),
+            vec![COHORT],
+        )?;
+        let server = home.listen(net).await?;
+        let worker = Arc::new(
+            Worker::bind(
+                Trust::open(&dir.path().join("worker"), Role::Worker)?,
+                net,
+                dir.path().join("cache"),
+                COHORT,
+                DemandCheckingRenderer {
+                    demand: farm::demand_file(&rt_root)?,
+                    payload: solid_png(16, 16, [1, 2, 3, 255]),
+                    self_marker: dir.path().join("unused-self"),
+                    peer_marker: dir.path().join("unused-peer"),
+                    overlapped: Arc::new(AtomicUsize::new(0)),
+                    local_priority_rejects: Arc::new(AtomicUsize::new(0)),
+                    calls: Arc::new(AtomicUsize::new(0)),
+                },
+            )
+            .await?,
+        );
+        let ticket = home
+            .host(worker.id(), generation, server.address()?)?
+            .context("ticket")?;
+        let sess = worker.connect(Some(&ticket.encode())).await?;
+        let w = worker.clone();
+        let task = tokio::spawn(async move { w.serve(sess).await });
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while !home.ready(generation, Device::Cpu) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        Ok::<_, anyhow::Error>((home, server, worker, task))
+    })?;
+
+    let probe = farm::demand_file(&rt_root)?;
+    ensure!(!farm::local_priority(&probe));
+    let local_guard = farm::foreground()?;
+    ensure!(farm::local_priority(&probe));
+    rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while home.snapshot()["workers"][1]["reason"] != "local_priority" {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .context("worker must report local_priority while local foreground lock is held")?;
+        Ok::<_, anyhow::Error>(())
+    })?;
+    drop(local_guard);
+    ensure!(!farm::local_priority(&probe));
+
+    rt.block_on(async {
+        let _ = worker.shutdown().await;
+        let _ = task.await;
+        drop(server);
+    });
+    Ok(())
+}
