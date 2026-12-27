@@ -212,9 +212,22 @@ pub(crate) fn find_mesh(ctx: &mut EngineCtx<'_>, name: &str) -> Result<u32> {
 }
 
 pub(crate) fn objects(ctx: &mut EngineCtx<'_>, pattern: &str) -> Result<Vec<u32>> {
+    let in_scene: Option<std::collections::HashSet<Handle>> = ctx
+        .engine
+        .active_scene()
+        .ok()
+        .and_then(|sc| ctx.engine.ptr(sc, "master_collection").ok().flatten())
+        .and_then(|master| ctx.engine.collection_items(master, "all_objects").ok())
+        .map(|items| items.into_iter().collect());
     let handles = ctx.engine.items(Kind::Object);
     let mut ids = Vec::new();
     for object in handles {
+        // Hide unlinked library reference shadows (id.lib != 0 and not in master_collection)
+        // that exist only as IDOverrideLibrary.reference targets.
+        let is_linked = ctx.engine.value(object).is_ok_and(|v| v.ptr("id.lib") != 0);
+        if is_linked && in_scene.as_ref().is_some_and(|set| !set.contains(&object)) {
+            continue;
+        }
         if !glob_match(pattern, &ctx.object_name_str(object)) {
             continue;
         }
@@ -333,6 +346,8 @@ pub(crate) fn save_blend(ctx: &mut EngineCtx<'_>, path: &str) -> Result {
         )
         .map_err(crate::engine)?;
     }
+    dom(ctx.engine.flush_deferred_eval())?;
+    dom(ctx.engine.flush_deferred())?;
     dom(ctx.engine.file_save_exact(path))?;
     Ok(())
 }

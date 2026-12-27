@@ -1362,6 +1362,7 @@ impl NativeEngine {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         let (authored, original) = read_and_parse_blend(path)?;
+        let (authored, original) = reload_linked_libraries(authored, original, path)?;
         let doc = Document::from_parsed_blend(
             authored,
             original,
@@ -1382,6 +1383,7 @@ impl NativeEngine {
             return Err(ShimError::range("frame outside scene limits"));
         }
         let (blend, original) = read_and_parse_blend(path)?;
+        let (blend, original) = reload_linked_libraries(blend, original, path)?;
         let current = scene(&blend).map_or(1, |v| v.int("r.cfra") as i32);
         let (authored, original) = if current != frame {
             let target = scene(&blend).ok_or_else(|| ShimError::missing("no scene"))?;
@@ -2236,6 +2238,12 @@ impl NativeEngine {
         {
             home = PathBuf::from(global.string("filename"));
         }
+        let reload_base = if home.as_os_str().is_empty() {
+            path.as_ref()
+        } else {
+            home.as_path()
+        };
+        let (authored, original) = reload_linked_libraries(authored, original, reload_base)?;
         let doc = Document::from_parsed_blend(
             authored,
             original,
@@ -2332,6 +2340,19 @@ impl NativeEngine {
         }
         Ok(self.temp.get().unwrap().path().to_owned())
     }
+}
+
+fn reload_linked_libraries(
+    authored: Blend<'static>,
+    original: Option<Arc<[u8]>>,
+    doc_path: &Path,
+) -> Result<(Blend<'static>, Option<Arc<[u8]>>)> {
+    if authored.libraries().next().is_some()
+        && let Some(reloaded) = ba_blend::linker::reload_libraries(&authored, doc_path)?
+    {
+        return Ok((Blend::from_owned_bytes(reloaded, usize::MAX)?, None));
+    }
+    Ok((authored, original))
 }
 
 fn read_and_parse_blend(path: &Path) -> Result<(Blend<'static>, Option<Arc<[u8]>>)> {

@@ -99,6 +99,11 @@ pub const ALL_TASKS: &[TaskSpec] = &[
         title: "Built-In Snow, Shared Snow.Look, Liquid & Coupled Interaction",
         summary: "Discover and use built-in GPU snow, shared Snow.Look on static terrain, liquid preset, and two-way snow-fluid coupling in Cycles",
     },
+    TaskSpec {
+        id: "linked-masters-continuity",
+        title: "Linked Master Hierarchy, Live Propagation & Multi-Camera Continuity",
+        summary: "Author reusable parented master assets/hero.blend, link with editable override into continuous 2-cut shot.blend, verify live master propagation and zero-teleport camera cut",
+    },
 ];
 
 pub fn find_task(id: &str) -> Option<&'static TaskSpec> {
@@ -584,6 +589,37 @@ Requirements:
 
 Deliverables: `scene.blood`, `frame_00.png`, `frame_06.png`.",
 
+        "linked-masters-continuity" => "\
+## Task: `linked-masters-continuity`
+Build a reusable master asset and a continuous two-cut animated scene that links it by reference \
+(consult `SKILL.md`, `ba guide assets`, `ba guide scene`, and `ba guide run` first).
+
+Requirements:
+1. **Reusable master asset (`assets/hero.blend`):** Author a master `.blend` containing a root \
+   object named `Hero` with a clearly blue-dominant PBR material and a parent/child hierarchy \
+   (at least one child object parented to `Hero`, e.g. a head, visor, or turret, also shaded \
+   blue). Put any separate master-authoring script in a subdirectory (such as `master/main.blood`) \
+   so `shot.blood` remains the sole entrypoint in the workspace root.
+2. **Linked override in `shot.blood` -> `shot.blend`:** Create `shot.blood` and save `shot.blend` \
+   with `Hero` (and its full child hierarchy) linked from `assets/hero.blend` as an editable \
+   local library override — not copied, duplicated, or appended — so later edits to \
+   `assets/hero.blend` propagate automatically when `shot.blend` is reopened. Use a neutral \
+   grey floor/backdrop and clean lighting so `Hero`'s color reads clearly.
+3. **Smooth continuous animation (frames `0..24`):** Animate `Hero` moving smoothly across \
+   frames `0` through `24` (at least `0.5 m` of travel, steady continuous motion with no jump \
+   or teleport across frames `10, 11, 12, 13`).
+4. **Two-camera cut on one timeline:** Keep both cuts in the single `shot.blend` timeline with \
+   two distinct cameras clearly framing `Hero`:
+   - Camera A (wide shot) active for frames `0..11`
+   - Camera B (close shot, `Hero` large in frame) active for frames `12..24`
+5. **Renders (`256x192` or larger, non-blank PNGs):**
+   - `workbench.png` — fast blocking preview render
+   - `cut_a.png` — frame 11 render (Camera A, wide)
+   - `cut_b.png` — frame 12 render (Camera B, close, visibly different from `cut_a.png`)
+6. Shut down any named `ba-daemon` session you opened.
+
+Deliverables: `assets/hero.blend`, `shot.blood`, `shot.blend`, `workbench.png`, `cut_a.png`, `cut_b.png`.",
+
         _ => "Unknown task.",
     };
     format!("{preamble}{body}\n")
@@ -767,6 +803,7 @@ pub fn run_oracle_smoke(task_id: &str, ctx: &TaskContext) -> (i32, String) {
         "capstone-blind-production" => smoke_capstone_blind_production(ctx, &mut log),
         "farm-lan-render" => smoke_farm_lan_render(ctx, &mut log),
         "builtin-snow-fluid" => smoke_builtin_snow_fluid(ctx, &mut log),
+        "linked-masters-continuity" => smoke_linked_masters_continuity(ctx, &mut log),
         other => Err(format!("unknown task {other:?}")),
     };
     match res {
@@ -1954,6 +1991,7 @@ pub fn evaluate(
         "capstone-blind-production" => eval_capstone_blind_production(ctx, transcript),
         "farm-lan-render" => eval_farm_lan_render(ctx, transcript),
         "builtin-snow-fluid" => eval_builtin_snow_fluid(ctx, transcript),
+        "linked-masters-continuity" => eval_linked_masters_continuity(ctx),
         other => vec![OracleCheck::fail("known_task", format!("unknown task {other:?}"))],
     }
 }
@@ -3445,6 +3483,144 @@ fn eval_builtin_snow_fluid(ctx: &TaskContext, transcript: &str) -> Vec<OracleChe
     checks
 }
 
+fn smoke_linked_masters_continuity(ctx: &TaskContext, log: &mut String) -> Result<(), String> {
+    fs::create_dir_all(ctx.work_dir.join("assets"))
+        .map_err(|e| format!("mkdir assets: {e}"))?;
+
+    let master_script = r#"use baku;
+
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    let blue = s.material("HeroBlue", baku.pbr(0.04, 0.14, 0.92, 0.05, 0.45))?
+    let hero = s.box("Hero", 0.9, 0.7, 1.0)?.at(0.0, 0.0, 0.5)?.mat(blue)?
+    let head = s.box("HeroHead", 0.55, 0.5, 0.45)?.at(0.0, 0.0, 0.72)?.mat(blue)?.parent(hero)?
+    let _ = s.box("HeroCrest", 0.18, 0.42, 0.2)?.at(0.0, 0.0, 0.32)?.mat(blue)?.parent(head)?
+    s.save_blend_current("assets/hero.blend")?
+    s.lint()?
+}
+"#;
+    write_file(&ctx.work_dir.join("master/main.blood"), master_script)?;
+    let (code, out) = ctx.run_ba(&["run", "master/main.blood"], log)?;
+    if code != 0 {
+        return Err(format!("ba run master/main.blood exited {code}: {out}"));
+    }
+
+    let shot_script = format!(
+        r#"use baku;
+
+pub fn run(s: baku.Scene) needs {{ baku.Baku }} fails {{ baku.BaError }} {{
+    s.sky(0.18, 0.18, 0.18)?
+    s.frame_range(0, 24)?
+    let floor_mat = s.material("Floor", baku.pbr(0.32, 0.32, 0.32, 0.0, 0.7))?
+    let _ = s.plane("Floor", 16.0, 16.0)?.at(0.0, 0.0, 0.0)?.mat(floor_mat)?
+
+    let parts = s.link_asset("assets/hero.blend", "Hero", true)?
+    let hero = parts[0]
+    let _ = hero
+        .at(-1.2, 0.0, 0.5)?
+        .key_loc(0u32, -1.2, 0.0, 0.5)?
+        .key_loc(24u32, 1.2, 0.0, 0.5)?
+
+    let _ = s.light(baku.sun(3.2, 0.04).at(2.5, -3.5, 4.5).look_at(0.0, 0.0, 0.6))?
+    let _ = s.light(baku.area(180.0, 2.0).at(-2.0, -2.5, 2.8).look_at(0.0, 0.0, 0.6))?.hide_from_camera()?
+
+    s.shot(baku.Shot {{
+        frame: 0u32,
+        name: "Wide",
+        camera: baku.camera(32.0).at(0.0, -5.8, 2.0).look_at(0.0, 0.0, 0.7),
+    }})?
+    s.shot(baku.Shot {{
+        frame: 12u32,
+        name: "Close",
+        camera: baku.camera(65.0).at(0.9, -2.5, 1.15).look_at(0.0, 0.0, 0.75),
+    }})?
+
+    s.save_blend_current("shot.blend")?
+
+    let block = baku.Film {{ width: 256u32, height: 192u32, samples: 1u32, engine: "WORKBENCH", device: "{dev}" }}
+    s.render(block, "workbench.png", 11u32)?
+
+    let film = baku.Film {{ width: 256u32, height: 192u32, samples: 8u32, device: "{dev}" }}
+    s.render(film, "cut_a.png", 11u32)?
+    s.render(film, "cut_b.png", 12u32)?
+    s.lint()?
+}}
+"#,
+        dev = ctx.device
+    );
+    write_file(&ctx.work_dir.join("shot.blood"), &shot_script)?;
+    let (code, out) = ctx.run_ba(&["run", "shot.blood"], log)?;
+    if code != 0 {
+        return Err(format!("ba run shot.blood exited {code}: {out}"));
+    }
+    Ok(())
+}
+
+fn eval_linked_masters_continuity(ctx: &TaskContext) -> Vec<OracleCheck> {
+    let mut checks = Vec::new();
+    let master = ctx.work_dir.join("assets/hero.blend");
+    let shot_blood = ctx.work_dir.join("shot.blood");
+    let shot_blend = ctx.work_dir.join("shot.blend");
+    let workbench = ctx.work_dir.join("workbench.png");
+    let cut_a = ctx.work_dir.join("cut_a.png");
+    let cut_b = ctx.work_dir.join("cut_b.png");
+
+    // 1. `shot.blood` exists and is non-empty (zero source-string pattern matching).
+    match fs::metadata(&shot_blood) {
+        Ok(m) if m.is_file() && m.len() > 0 => checks.push(OracleCheck::pass(
+            "shot_blood_exists",
+            format!("{} ({} bytes)", shot_blood.display(), m.len()),
+        )),
+        Ok(_) => checks.push(OracleCheck::fail("shot_blood_exists", "shot.blood is empty")),
+        Err(e) => checks.push(OracleCheck::fail("shot_blood_exists", format!("missing shot.blood: {e}"))),
+    }
+
+    // 2. Real Library link + local IDOverrideLibrary hierarchy (not copied/appended).
+    checks.push(oracle::check_linked_master_override(
+        "linked_master_override",
+        &master,
+        &shot_blend,
+        "Hero",
+    ));
+
+    // 3. Zero-teleport continuity across frames 10..13 (< 1 cm) & distinct camera cut 11 -> 12.
+    let (continuity, cam_cut) =
+        oracle::check_continuity_and_camera_cut(&shot_blend, "Hero", 12, 0.01);
+    checks.push(continuity);
+    checks.push(cam_cut);
+
+    // 4. Valid, non-blank renders and distinct cut_a vs cut_b.
+    checks.push(oracle::check_png_non_blank("workbench_png_valid", &workbench, 192, 0.02, 0.01));
+    checks.push(oracle::check_png_non_blank("cut_a_png_valid", &cut_a, 192, 0.02, 0.01));
+    checks.push(oracle::check_png_non_blank("cut_b_png_valid", &cut_b, 192, 0.02, 0.01));
+    match oracle::png_mae(&cut_a, &cut_b) {
+        Ok(mae) if mae >= 0.01 => checks.push(OracleCheck::pass(
+            "cut_a_differs_from_cut_b",
+            format!("RGB MAE = {mae:.4} (>= 0.0100)"),
+        )),
+        Ok(mae) => checks.push(OracleCheck::fail(
+            "cut_a_differs_from_cut_b",
+            format!("RGB MAE = {mae:.4} (< 0.0100)"),
+        )),
+        Err(e) => checks.push(OracleCheck::fail("cut_a_differs_from_cut_b", e)),
+    }
+
+    // 5. Live master propagation: mutate assets/hero.blend blue -> red without touching shot.blend.
+    checks.push(oracle::check_live_master_propagation(
+        "live_master_propagation",
+        &ctx.work_dir,
+        &ctx.tmp_dir,
+        &ctx.runtime_dir,
+        &ctx.ba_bin,
+        &ctx.daemon_bin,
+        &ctx.device,
+        &master,
+        &shot_blend,
+        12,
+    ));
+
+    checks
+}
+
 pub fn artifacts_and_rubric(task_id: &str, work_dir: &Path) -> (Vec<String>, Vec<VisualRubricItem>) {
     let p = |rel: &str| work_dir.join(rel).display().to_string();
     let item = |criterion: &str, rel: &str| VisualRubricItem {
@@ -3572,6 +3748,19 @@ pub fn artifacts_and_rubric(task_id: &str, work_dir: &Path) -> (Vec<String>, Vec
                 item("Frame 0 shows clean bright snow with surrounding static ground seamlessly matching the simulated snow patch", "frame_00.png"),
                 item("Frame 6 shows the impacting object indenting/displacing the snow and the dynamic liquid interacting with and wetting/staining it", "frame_06.png"),
                 item("scene.blood uses built-in s.snow, s.snow_look, s.liquid + preset, and two-way snow-fluid coupling with no hand-rolled SSS shader", "scene.blood"),
+            ],
+        ),
+        "linked-masters-continuity" => (
+            vec![
+                p("workbench.png"),
+                p("cut_a.png"),
+                p("cut_b.png"),
+                p("shot.blood"),
+            ],
+            vec![
+                item("workbench.png shows a clear fast blocking preview of the linked Hero hierarchy", "workbench.png"),
+                item("cut_a.png (frame 11) shows the wide Camera A framing the blue Hero with its parented child parts", "cut_a.png"),
+                item("cut_b.png (frame 12) cuts cleanly to the closer Camera B with consistent Hero position and blue shading", "cut_b.png"),
             ],
         ),
         _ => (Vec::new(), Vec::new()),

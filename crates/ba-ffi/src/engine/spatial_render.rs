@@ -1480,9 +1480,10 @@ fn append_blend_objects(ctx: &mut EngineCtx<'_>, path: &Path) -> Result<crate::H
         return Err(invalid("no visible mesh"));
     }
     let mode = ba_blend::linker::Mode::Append;
+    let path_str = path.to_string_lossy();
     let mut handles = dom(ctx
         .engine
-        .load_ids(&source, &path.to_string_lossy(), &roots, mode))?;
+        .load_ids_with_source_path(&source, &path_str, &path_str, &roots, mode))?;
     let scene = dom(ctx.engine.active_scene())?;
     let master = dom(ctx.engine.ptr(scene, "master_collection"))?
         .ok_or_else(|| invalid("scene has no master collection"))?;
@@ -1868,22 +1869,114 @@ pub(crate) fn link_asset(
     let bytes = std::fs::read(blend_path).map_err(io_err)?;
     let source = ba_blend::Blend::parse(&bytes).map_err(engine_err)?;
     let entries = ba_blend::linker::inspect(&source, false);
-    let mut objects = Vec::new();
-    let mut collections = Vec::new();
+    let mut local_objects = Vec::new();
+    let mut linked_objects = Vec::new();
+    let mut local_collections = Vec::new();
+    let mut linked_collections = Vec::new();
     for entry in &entries {
         if entry.name != name {
             continue;
         }
         match entry.code.trim_end_matches('\0') {
-            "OB" => objects.push(entry.old),
-            "GR" => collections.push(entry.old),
+            "OB" if !entry.linked => local_objects.push(entry.old),
+            "OB" => linked_objects.push(entry.old),
+            "GR" if !entry.linked => local_collections.push(entry.old),
+            "GR" => linked_collections.push(entry.old),
             _ => {}
         }
     }
+    let objects = if !local_objects.is_empty() {
+        local_objects
+    } else {
+        linked_objects
+    };
+    let collections = if !local_collections.is_empty() {
+        local_collections
+    } else {
+        linked_collections
+    };
+
+    // Build parent -> children map from all Object datablocks in `source` so linking a
+    // parented root object (character, vehicle, prop assembly) brings its entire child
+    // hierarchy intact while keeping the requested root(s) first.
+    let mut children_by_parent: std::collections::HashMap<u64, Vec<u64>> =
+        std::collections::HashMap::new();
+    for ob in source.ids("OB") {
+        let parent = ob.ptr("parent");
+        if parent != 0 {
+            children_by_parent.entry(parent).or_default().push(ob.old());
+        }
+    }
+    let collect_descendants = |seeds: &[u64]| -> Vec<u64> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        let mut queue = std::collections::VecDeque::new();
+        for &seed in seeds {
+            if seen.insert(seed) {
+                out.push(seed);
+                queue.push_back(seed);
+            }
+        }
+        while let Some(parent) = queue.pop_front() {
+            if let Some(children) = children_by_parent.get(&parent) {
+                for &child in children {
+                    if seen.insert(child) {
+                        out.push(child);
+                        queue.push_back(child);
+                    }
+                }
+            }
+        }
+        out
+    };
+
+    let collect_collection_tree = |cols: &[u64]| -> (Vec<u64>, Vec<u64>) {
+        let mut col_objs = Vec::new();
+        let mut visited_cols = HashSet::new();
+        let mut col_queue: std::collections::VecDeque<u64> = cols.iter().copied().collect();
+        while let Some(col_old) = col_queue.pop_front() {
+            if !visited_cols.insert(col_old) {
+                continue;
+            }
+            if let Some(col_val) = source.get(col_old) {
+                for gobj in col_val.list("gobject") {
+                    let ob = gobj.ptr("ob");
+                    if ob != 0 && !col_objs.contains(&ob) {
+                        col_objs.push(ob);
+                    }
+                }
+                for child_col in col_val.list("children") {
+                    let sub = child_col.ptr("collection");
+                    if sub != 0 {
+                        col_queue.push_back(sub);
+                    }
+                }
+            }
+        }
+        let col_obj_set: HashSet<u64> = col_objs.iter().copied().collect();
+        let mut all_roots = cols.to_vec();
+        for desc in collect_descendants(&col_objs) {
+            if !col_obj_set.contains(&desc) && !all_roots.contains(&desc) {
+                all_roots.push(desc);
+            }
+        }
+        (all_roots, col_objs)
+    };
+
     let roots: Vec<u64> = if !objects.is_empty() {
-        objects
+        let ob_tree = collect_descendants(&objects);
+        if !collections.is_empty() {
+            let (col_roots, col_objs) = collect_collection_tree(&collections);
+            if col_objs.len() > ob_tree.len() {
+                col_roots
+            } else {
+                ob_tree
+            }
+        } else {
+            ob_tree
+        }
     } else if !collections.is_empty() {
-        collections
+        collect_collection_tree(&collections).0
     } else {
         return Err(invalid("asset name not found in library"));
     };
@@ -1903,7 +1996,17 @@ pub(crate) fn link_asset(
     } else {
         ba_blend::linker::Mode::Link
     };
-    let handles = dom(ctx.engine.load_ids(&source, blend_path, &roots, mode))?;
+    let stored_path = if blend_path.starts_with("//") || std::path::Path::new(blend_path).is_absolute()
+    {
+        blend_path.to_owned()
+    } else {
+        let normalized = blend_path.replace('\\', "/");
+        let trimmed = normalized.strip_prefix("./").unwrap_or(&normalized);
+        format!("//{trimmed}")
+    };
+    let handles = dom(ctx
+        .engine
+        .load_ids_with_source_path(&source, blend_path, &stored_path, &roots, mode))?;
     let scene_h = dom(ctx.engine.active_scene())?;
     let master = dom(ctx.engine.ptr(scene_h, "master_collection"))?
         .ok_or_else(|| invalid("scene has no master collection"))?;
@@ -1911,6 +2014,17 @@ pub(crate) fn link_asset(
     for handle in handles {
         match dom(ctx.engine.kind(handle))? {
             Kind::Object => {
+                if make_override
+                    && ctx
+                        .engine
+                        .value(handle)
+                        .is_ok_and(|v| v.ptr("id.lib") != 0)
+                {
+                    return Err(engine_err(format!(
+                        "link_asset override returned read-only linked object {:?}",
+                        ctx.object_name_str(handle)
+                    )));
+                }
                 let linked = dom(ctx.engine.collection_items(master, "objects"))?.contains(&handle);
                 if !linked {
                     dom(ctx.engine.link_object(master, handle))?;
@@ -1924,12 +2038,32 @@ pub(crate) fn link_asset(
                 }
                 for child in dom(ctx.engine.collection_items(handle, "all_objects"))? {
                     if dom(ctx.engine.kind(child))? == Kind::Object {
+                        if make_override
+                            && ctx
+                                .engine
+                                .value(child)
+                                .is_ok_and(|v| v.ptr("id.lib") != 0)
+                        {
+                            return Err(engine_err(format!(
+                                "link_asset override returned read-only linked collection object {:?}",
+                                ctx.object_name_str(child)
+                            )));
+                        }
                         out_objects.push(child);
                     }
                 }
             }
             _ => {}
         }
+    }
+    // Keep any object matching the requested root name first in the returned list.
+    if let Some(pos) = out_objects
+        .iter()
+        .position(|&h| ctx.object_name_str(h) == name)
+        && pos > 0
+    {
+        let root_h = out_objects.remove(pos);
+        out_objects.insert(0, root_h);
     }
     let mut ids = Vec::new();
     for handle in out_objects {

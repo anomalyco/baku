@@ -1329,6 +1329,33 @@ impl NativeEngine {
         })
     }
 
+    pub fn load_ids_with_source_path(
+        &mut self,
+        source: &Blend<'_>,
+        source_path: &str,
+        stored_path: &str,
+        roots: &[u64],
+        mode: Mode,
+    ) -> Result<Vec<super::Handle>> {
+        let merged = linker::merge_with(
+            self.document(),
+            source,
+            source_path,
+            stored_path,
+            roots,
+            mode,
+            |nested| std::fs::read(nested).map_err(ba_blend::Error::Io),
+        )?;
+        self.transaction(|engine| {
+            engine.replace_bytes(merged.bytes)?;
+            merged
+                .roots
+                .into_iter()
+                .map(|old| engine.handle(Key::id(old)))
+                .collect()
+        })
+    }
+
     pub fn library_read_action_names(&self, filepath: &str) -> Result<Json> {
         let path = absolute_path(&self.file_path(), filepath);
         let bytes = read_library(&path)?;

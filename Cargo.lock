@@ -179,6 +179,7 @@ dependencies = [
 name = "ba-bench"
 version = "0.7.5"
 dependencies = [
+ "ba-blend",
  "ba-commands",
  "ba-core",
  "ba-ext",

@@ -558,7 +558,15 @@ pub unsafe extern "C" fn ba_scene_open_blend(path: *const c_char, out: *mut u64)
     boundary(|| {
         let out = pointer(out)?;
         let path = unsafe { path_text(path) }?;
-        let bytes = fs::read(&path).map_err(io)?;
+        let raw = fs::read(&path).map_err(io)?;
+        let bytes = match ba_blend::Blend::parse(&raw) {
+            Ok(parsed) if parsed.libraries().next().is_some() => {
+                ba_blend::linker::reload_libraries(&parsed, std::path::Path::new(&path))
+                    .map_err(|err| engine(err.to_string()))?
+                    .unwrap_or(raw)
+            }
+            _ => raw,
+        };
         let mut textures = scene::Textures::default();
         let base = std::path::Path::new(&path)
             .parent()
