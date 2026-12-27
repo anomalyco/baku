@@ -85,10 +85,6 @@ fn guide_list_and_overview_discover_installed_extensions_and_skip_guideless() {
     assert!(base_full_out.status.success());
     assert!(base_full_out.stderr.is_empty());
     let base_full = String::from_utf8(base_full_out.stdout).expect("utf8");
-    let spec_guide = ba_spec::guide::guide();
-    let base_prefix = base_full
-        .strip_suffix(&spec_guide)
-        .expect("baseline guide ends with ba_spec::guide::guide()");
 
     // An extension without GUIDE.md/guide.md must not alter --list or overview output.
     write_file(
@@ -144,10 +140,53 @@ fn guide_list_and_overview_discover_installed_extensions_and_skip_guideless() {
     assert!(full_out.status.success());
     assert!(full_out.stderr.is_empty());
     let full = String::from_utf8(full_out.stdout).expect("utf8");
-    let full_prefix = full
-        .strip_suffix(&spec_guide)
-        .expect("guide overview must still end with ba_spec::guide::guide()");
-    assert_eq!(full_prefix, format!("{base_prefix}{expected_section}\n"));
+    assert_eq!(full, format!("{base_full}\n{expected_section}"));
+}
+
+#[test]
+fn bare_guide_is_compact_and_all_indexed_sections_succeed() {
+    let sb = Sandbox::new();
+
+    let bare_out = sb.run(&["guide"]);
+    assert!(bare_out.status.success());
+    assert!(bare_out.stderr.is_empty());
+    let bare_len = bare_out.stdout.len();
+    assert!(bare_len > 0 && bare_len <= 4096, "bare ba guide is {bare_len} bytes (limit 4096)");
+
+    let all_out = sb.run(&["guide", "all"]);
+    assert!(all_out.status.success());
+    assert!(all_out.stderr.is_empty());
+    let all_len = all_out.stdout.len();
+    assert!(
+        all_len > bare_len * 5,
+        "expected ba guide all ({all_len} bytes) > 5x bare ba guide ({bare_len} bytes)"
+    );
+
+    let sections = [
+        "run",
+        "edit",
+        "shape",
+        "materials",
+        "shaders",
+        "bake",
+        "assets",
+        "snow",
+        "fluid",
+        "rig",
+        "scene",
+        "qa",
+        "farm",
+        "all",
+    ];
+    for section in sections {
+        let out = sb.run(&["guide", section]);
+        assert!(out.status.success(), "ba guide {section} failed: {out:?}");
+        assert!(out.stderr.is_empty(), "ba guide {section} wrote stderr: {:?}", out.stderr);
+        assert!(
+            !out.stdout.trim_ascii().is_empty(),
+            "ba guide {section} returned empty output"
+        );
+    }
 }
 
 #[test]

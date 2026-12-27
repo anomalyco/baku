@@ -911,7 +911,7 @@ pub fn subcommand_help(command: &str, first: Option<&String>) -> Option<&'static
         "worker" => WORKER_USAGE,
         "guide" | "help" => concat!(
             "Usage: ba guide [TOPIC|CMD]\n       ba guide <ext-id> [TOPIC|all]\n       ba help [TOPIC|CMD]\n\n",
-            "Print the full reference, one topic (e.g. physics or \"The loop\"),\n",
+            "Print the compact quickstart & index, one topic (e.g. snow, scene, or all),\n",
             "an installed extension guide or sub-topic, or a command description (e.g. render.sequence).\n"
         ),
         "commands" => {

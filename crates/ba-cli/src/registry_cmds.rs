@@ -8,43 +8,46 @@ use serde_json::{Value, json};
 
 const STUDIO: &str = r#"Baku — Blood 0.0.23 3D, simulation, rendering & media engine
 
-Quick start (`ba run` — cached compile, atomic rollback, inline QA, zero env vars needed):
+Quick start (`ba run` — cached compile, atomic rollback, inline QA, OIDN on):
 cat <<'EOF' > scene.blood
 use baku;
 
 pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
-    let beat = baku.arg_u32("beat", 1u32)
+    let end_x = baku.arg_f32("end_x", 1.4)
     s.sky(0.08, 0.11, 0.16)?
-    let clay = s.material("Clay", baku.pbr(0.6, 0.25, 0.1, 0.0, 0.5))?
-    let _ = s.box("Box", 2.0, 2.0, 2.0)?.at(0.0, 0.0, beat.to_f32())?.mat(clay)?
-    let _ = s.light(baku.area(180.0, 1.6).at(-2.0, -3.0, 3.0).look_at(0.0, 0.0, 1.0))?.hide_from_camera()?
-    s.shot(baku.Shot { frame: 0, name: "Hero", camera: baku.camera(45.0).at(0.0, -6.0, 2.2).look_at(0.0, 0.0, 1.0) })?
+    let hero = s.link_asset("assets/hero.blend", "Hero", true)?
+    let _ = hero[0].key_loc(0u32, -1.0, 0.0, 0.5)?.key_loc(24u32, end_x, 0.0, 0.5)?
+    let _ = s.light(baku.area(180.0, 1.6).at(-2.0, -3.0, 3.0).look_at(0.0, 0.0, 0.5))?.hide_from_camera()?
+    s.shot(baku.Shot { frame: 0u32, name: "Wide", camera: baku.camera(35.0).at(0.0, -5.0, 1.8).look_at(0.0, 0.0, 0.5) })?
+    s.shot(baku.Shot { frame: 12u32, name: "Close", camera: baku.camera(75.0).at(1.2, -2.6, 1.0).look_at(0.2, 0.0, 0.5) })?
     s.lint()?
 }
 EOF
-ba run scene.blood --render studio.png --spp 16 --device GPU -- beat=1
-ba run ./shot_dir/ --session s01 -- beat=2 spp=64     # multi-file modules; args never recompile
+ba run scene.blood --preset workbench --render block.png -- end_x=1.4   # fast blocking; zero-recompile args
 ba run scene.blood --session s01 --views four_angles --rulers --render sheet.png --device GPU
-ba edit conform --project reel --images "frames/*.png" --fps 24 --audio mix.wav --lufs -16 --out shot.mp4
-ba edit sheet --project reel --images "frames/*.png" --cols 3 --rows 3 --labels --out contact.png
+ba run scene.blood --render final.png --spp 32 --device GPU
+ba --session s01 session.shutdown
+ba edit conform --project . --images "frames/*.png" --fps 24 --audio mix.wav --lufs -16 --out shot.mp4
+ba edit sheet --project . --images "frames/*.png" --cols 3 --rows 3 --labels --out contact.png
 
-Guide sections (`ba guide <section>` or `ba guide --list`):
-  run        ba run flags, multi-file local modules, -- key=val CLI args
-  edit       ba edit video/MP4, contact sheets, multi-stem audio, BS.1770 mastering, verify/inspect
+Guide sections (`ba guide <section>` | `ba guide --list` | `ba guide <ext-id> [topic]`):
+  run        ba run flags, --preset workbench, multi-file modules, -- key=val CLI args, warm sessions
+  edit       ba edit video/MP4, contact sheets, multi-stem audio, BS.1770 mastering, inspect/verify
   shape      modeling, LODs, UVs, vertex colors, attributes
   materials  PBR materials, slots, images, UDIMs, packed saves
   shaders    MatGraph Cycles shader node graphs (134 nodes)
   bake       ba bake, ba bake.maps, ba bake.snow, lightmaps
-  assets     glTF/FBX/blend import & export, animation modes
-  snow       GPU MPM snow, snow-liquid coupling, BSNOW002 cache, snow bake maps
-  fluid      GPU APIC/FLIP liquids, smoke, rain, Beer-Lambert optics
-  rig        skeletal rigging, armature pose, IK
-  scene      groups, animation, cloth/rigid physics, cameras, lighting, rendering
+  assets     s.link_asset (linked masters, overrides, live reload), .blend/.glb/.fbx import & export
+  snow       GPU MPM snow (s.snow), s.snow_look() shared shader, SnowSolid.actor, SnowCoverSpec.feather(), two-way snow-liquid coupling, BSNOW002 cache
+  fluid      GPU APIC/FLIP liquids (s.liquid presets: Water/ArterialBlood/Honey/...), smoke, rain, Beer-Lambert optics, FluidCollider.actor
+  rig        skeletal rigging, humanoid staging, armature pose, IK
+  scene      continuous multi-camera s.shot, lights, animation, cloth/rigid/hair/soft-body physics, rendering
   qa         spatial QA, clearance, contact sheets, BA1xx-BA5xx errors
-  farm       LAN & Cloud render farm, pairing, dispatch, P2P extensions (ba guide farm)
-  Farm/jobs: ba farm | ba worker | ba status | ba job.wait
-  SDK files: ~/.local/share/baku/current/bindings/blood/*.blood (or bindings/blood/*.blood)
+  farm       LAN & Cloud render farm, pairing, dispatch, P2P extensions
+  all        full concatenation of all guide sections
 
+Discovery: ba commands | ba search <words> | ba describe <cmd> [--full] | ba guide --errors
+SDK files: ~/.local/share/baku/current/bindings/blood/*.blood (or bindings/blood/*.blood)
 "#;
 
 pub(crate) fn help_text() -> String {
@@ -86,7 +89,7 @@ Capabilities
   Updates     ba update | ba changelog
 
 Discovery
-  ba guide [SECTION]           Full reference or one section (run, edit, ...)
+  ba guide [SECTION]           Quickstart & index, or one section (run, edit, ...)
   ba help [TOPIC|CMD]          Same as ba guide; both accept commands
   ba describe <CMD> [--full]   Signature and example or full specification
   ba search <WORDS>            Find matching commands
@@ -135,10 +138,9 @@ pub fn guide(globals: &Globals, args: &[String]) -> i32 {
         output::print_text(STUDIO);
         let ext_section = crate::shape_guide::extension_guides_section();
         if !ext_section.is_empty() {
-            output::print_text(&ext_section);
             output::print_text("\n");
+            output::print_text(&ext_section);
         }
-        output::print_text(&ba_spec::guide::guide());
         return 0;
     }
     if args.iter().any(|a| a == "--list" || a == "-l") {
