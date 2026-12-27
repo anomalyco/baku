@@ -330,7 +330,16 @@ impl Actor {
         self.state.extensions_project = prev_ext;
         if matches!(
             admitted.cmd(),
-            "session.reset" | "session.open" | "snapshot.restore"
+            "session.reset"
+                | "session.open"
+                | "session.save"
+                | "snapshot.save"
+                | "snapshot.restore"
+                | "program.run"
+                | "camera.fit"
+                | "render.frame"
+                | "render.sequence"
+                | "render.contact_sheet"
         ) {
             trim_heap();
         }

@@ -984,8 +984,8 @@ fn inspect_blend(
         if !collected.visited_libraries.insert(visit_key.clone()) {
             continue;
         }
-        let bytes = match std::fs::read(&visit_key) {
-            Ok(b) => b,
+        let lib_file = match std::fs::File::open(&visit_key) {
+            Ok(f) => f,
             Err(_) => {
                 // In Contained mode on tests that validate lexical paths without
                 // writing dummy linked files on disk, allow skipping unreadable
@@ -996,6 +996,17 @@ fn inspect_blend(
                 return Err(ExportError::reason(MISSING_DATA));
             }
         };
+        let lib_len = lib_file
+            .metadata()
+            .map_err(|_| ExportError::reason(MISSING_DATA))?
+            .len();
+        if lib_len < 7 {
+            return Err(ExportError::reason(LOCAL_ONLY));
+        }
+        // SAFETY: read-only inspection of a linked `.blend` library; avoids
+        // allocating a multi-gigabyte anonymous heap copy during farm export.
+        let bytes = unsafe { memmap2::Mmap::map(&lib_file) }
+            .map_err(|_| ExportError::reason(MISSING_DATA))?;
         if !bytes.starts_with(b"BLENDER") {
             return Err(ExportError::reason(LOCAL_ONLY));
         }

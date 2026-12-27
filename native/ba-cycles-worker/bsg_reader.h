@@ -111,9 +111,10 @@ struct Store {
   Store(Bytes descriptor, std::shared_ptr<const MappedArena> arena_owner,
         ResidentCache *resident, bool delta_arena);
 
-  /// Repack surviving slabs out of mostly-dead `MappedArena` mappings (>50%
-  /// obsolete and larger than one OS page) into a compact read-only mapped file
-  /// inside `scratch_dir`, so stale multi-GB arenas are unmapped immediately.
+  /// Repack surviving slabs out of stale `MappedArena` mappings (>50% obsolete,
+  /// >=1 MiB dead in a single arena, or >=1 MiB dead accumulated across arenas)
+  /// into a compact read-only mapped file inside `scratch_dir`, so dead
+  /// previous-frame slabs are unmapped immediately across animated sequences.
   static void compact_resident(ResidentCache &resident, const std::string &scratch_dir);
   /// Release clean resident pages from every distinct arena in `resident`.
   static void release_resident_pages(const ResidentCache &resident) noexcept;

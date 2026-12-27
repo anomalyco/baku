@@ -59,10 +59,21 @@ pub fn ocio_hash(executable: &Path) -> Result<Hash> {
         }
     }
     files.sort_unstable();
+    let mut buf = [0u8; 64 * 1024];
     for (name, path) in files {
+        use std::io::Read;
         hash.update((name.len() as u64).to_le_bytes());
         hash.update(name.as_bytes());
-        hash.update(crate::sha256(&std::fs::read(path)?));
+        let mut file = std::fs::File::open(path)?;
+        let mut file_hash = sha2::Sha256::new();
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            file_hash.update(&buf[..n]);
+        }
+        hash.update(file_hash.finalize());
     }
     Ok(hash.finalize().into())
 }

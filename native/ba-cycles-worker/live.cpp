@@ -19,6 +19,9 @@
 #include <mutex>
 #include <optional>
 #include <thread>
+#if defined(__GLIBC__)
+#  include <malloc.h>
+#endif
 
 namespace ba
 {
@@ -92,6 +95,10 @@ struct Stream final : OutputDriver {
       }
       Store::compact_resident(resident_slabs, scratch.string());
       Store::release_resident_pages(resident_slabs);
+#if defined(__GLIBC__)
+      if (sync.changes.meshes || sync.changes.structural)
+        (void)malloc_trim(0);
+#endif
     } else {
       sync.changes = {};
     }
@@ -309,6 +316,10 @@ void render(Session &session, SessionParams params, Stream &out, const fs::path 
       std::lock_guard lock(mail.lifecycle);
       mail.running = false;
     }
+#if defined(__GLIBC__)
+    if (out.sync.changes.meshes || out.sync.changes.structural)
+      (void)malloc_trim(0);
+#endif
     if (out.error)
       std::rethrow_exception(out.error);
     if (session.progress.get_error())

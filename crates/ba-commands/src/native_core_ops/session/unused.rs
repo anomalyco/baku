@@ -399,9 +399,14 @@ fn mark(flags: &mut [bool], index: usize) {
     }
 }
 
-/// The document's stream as a save writes it. Borrowed when nothing is left out and the user
-/// counts it stores for linked data are already the stream's own.
-pub(super) fn written_stream<'a>(file: &'a Blend<'_>) -> Cow<'a, [u8]> {
+struct SavePlan {
+    /// Sorted, disjoint 4-byte `id.us` overrides at serialized stream offsets.
+    patches: Vec<(usize, [u8; 4])>,
+    /// Sorted, disjoint `[start, end)` byte ranges of left-out datablock groups.
+    skips: Vec<(usize, usize)>,
+}
+
+fn plan_save(file: &Blend<'_>) -> SavePlan {
     let blocks = file.blocks();
     let groups = groups(blocks);
     let ids: HashMap<u64, usize> = groups
@@ -430,28 +435,27 @@ pub(super) fn written_stream<'a>(file: &'a Blend<'_>) -> Cow<'a, [u8]> {
         .collect();
     let written = decide(blocks, &groups, &ids, &info, &targets);
 
-    let bytes = file.as_bytes();
     let endian = file.header().endian;
-    let mut out: Option<Vec<u8>> = None;
+    let mut patches = Vec::new();
     // Linked data stores the users the stream shows for it, so whoever reads the file next
     // finds counts that are true of it.
     for (&group, datablock) in &info {
         if marked(&written.left_out, group) {
             continue;
         }
-        let Some((at, end)) = datablock
-            .users_at
-            .and_then(|at| Some((at, at.checked_add(4)?)))
-        else {
+        let Some(at) = datablock.users_at else {
             continue;
         };
-        let Some(old) = groups
-            .get(group)
-            .and_then(|group| blocks.get(group.head))
-            .map(|head| head.old)
-        else {
+        let Some(head) = groups.get(group).and_then(|group| blocks.get(group.head)) else {
             continue;
         };
+        let Some(rel) = at.checked_sub(head.start) else {
+            continue;
+        };
+        let Some(rel_end) = rel.checked_add(4) else {
+            continue;
+        };
+        let old = head.old;
         let mut users =
             written.users.get(&old).copied().unwrap_or(0) + usize::from(datablock.fake_user);
         if datablock.is_library {
@@ -465,48 +469,189 @@ pub(super) fn written_stream<'a>(file: &'a Blend<'_>) -> Cow<'a, [u8]> {
             Endian::Little => users.to_le_bytes(),
             Endian::Big => users.to_be_bytes(),
         };
-        if bytes.get(at..end) != Some(&stored[..])
-            && let Some(slot) = out.get_or_insert_with(|| bytes.to_vec()).get_mut(at..end)
+        if file.payload(head).get(rel..rel_end) != Some(&stored[..])
+            && rel_end <= head.len
         {
-            slot.copy_from_slice(&stored);
+            patches.push((at, stored));
         }
     }
-    if !written.left_out.contains(&true) {
-        return out.map_or(Cow::Borrowed(bytes), Cow::Owned);
+    patches.sort_unstable_by_key(|&(at, _)| at);
+
+    let mut skips = Vec::new();
+    if written.left_out.contains(&true) {
+        let total_len = file.serialized_len();
+        let block_size = file.header().block_size();
+        let mut read = 0usize;
+        for group in groups
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| marked(&written.left_out, *index))
+            .map(|(_, group)| group)
+        {
+            let ends = blocks
+                .get(group.head)
+                .zip(group.end.checked_sub(1).and_then(|last| blocks.get(last)));
+            let Some((start, end)) = ends.map(|(first, last)| {
+                (
+                    first.start.saturating_sub(block_size),
+                    last.start.saturating_add(last.len),
+                )
+            }) else {
+                return SavePlan {
+                    patches: Vec::new(),
+                    skips: Vec::new(),
+                };
+            };
+            if start < read || end < start || end > total_len {
+                // Blocks that are not where their headers say: write the document as it is.
+                return SavePlan {
+                    patches: Vec::new(),
+                    skips: Vec::new(),
+                };
+            }
+            skips.push((start, end));
+            read = end;
+        }
+    }
+    SavePlan { patches, skips }
+}
+
+/// Streaming `Write` adapter that applies sorted 4-byte patches and omits
+/// sorted disjoint `[start, end)` skip ranges over `Blend::write_to` with O(1)
+/// memory and zero `materialized_bytes` allocation.
+struct PatchSkipWriter<'a, W> {
+    inner: &'a mut W,
+    pos: usize,
+    patches: &'a [(usize, [u8; 4])],
+    patch_idx: usize,
+    skips: &'a [(usize, usize)],
+    skip_idx: usize,
+    written: u64,
+}
+
+impl<W: std::io::Write> PatchSkipWriter<'_, W> {
+    fn emit_kept(&mut self, mut stream_pos: usize, mut slice: &[u8]) -> std::io::Result<()> {
+        while !slice.is_empty() {
+            while let Some(&(pat, _)) = self.patches.get(self.patch_idx) {
+                if pat + 4 <= stream_pos {
+                    self.patch_idx += 1;
+                } else {
+                    break;
+                }
+            }
+            if let Some(&(pat, ref bytes)) = self.patches.get(self.patch_idx)
+                && pat < stream_pos + slice.len()
+            {
+                if pat > stream_pos {
+                    let prefix = pat - stream_pos;
+                    self.inner.write_all(&slice[..prefix])?;
+                    self.written += prefix as u64;
+                    stream_pos += prefix;
+                    slice = &slice[prefix..];
+                }
+                let p_off = stream_pos - pat;
+                let take = (4 - p_off).min(slice.len());
+                self.inner.write_all(&bytes[p_off..p_off + take])?;
+                self.written += take as u64;
+                stream_pos += take;
+                slice = &slice[take..];
+                if p_off + take == 4 {
+                    self.patch_idx += 1;
+                }
+            } else {
+                self.inner.write_all(slice)?;
+                self.written += slice.len() as u64;
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<W: std::io::Write> std::io::Write for PatchSkipWriter<'_, W> {
+    fn write(&mut self, mut buf: &[u8]) -> std::io::Result<usize> {
+        let total = buf.len();
+        let mut cur = self.pos;
+        while !buf.is_empty() {
+            while let Some(&(_, end)) = self.skips.get(self.skip_idx) {
+                if end <= cur {
+                    self.skip_idx += 1;
+                } else {
+                    break;
+                }
+            }
+            if let Some(&(start, end)) = self.skips.get(self.skip_idx)
+                && start < cur + buf.len()
+            {
+                if start > cur {
+                    let keep = start - cur;
+                    self.emit_kept(cur, &buf[..keep])?;
+                    cur += keep;
+                    buf = &buf[keep..];
+                }
+                let drop_len = (end - cur).min(buf.len());
+                cur += drop_len;
+                buf = &buf[drop_len..];
+                if cur >= end {
+                    self.skip_idx += 1;
+                }
+            } else {
+                self.emit_kept(cur, buf)?;
+                cur += buf.len();
+                break;
+            }
+        }
+        self.pos = cur;
+        Ok(total)
     }
 
-    // Close the gaps the left-out datablocks leave, front to back.
-    let mut out = out.unwrap_or_else(|| bytes.to_vec());
-    let block_size = file.header().block_size();
-    let (mut read, mut write) = (0, 0);
-    for group in groups
-        .iter()
-        .enumerate()
-        .filter(|(index, _)| marked(&written.left_out, *index))
-        .map(|(_, group)| group)
-    {
-        let ends = blocks
-            .get(group.head)
-            .zip(group.end.checked_sub(1).and_then(|last| blocks.get(last)));
-        let Some((start, end)) = ends.map(|(first, last)| {
-            (
-                first.start.saturating_sub(block_size),
-                last.start.saturating_add(last.len),
-            )
-        }) else {
-            return Cow::Borrowed(bytes);
-        };
-        if start < read || end < start || end > out.len() {
-            // Blocks that are not where their headers say: write the document as it is.
-            return Cow::Borrowed(bytes);
-        }
-        out.copy_within(read..start, write);
-        write += start - read;
-        read = end;
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
     }
-    let tail = out.len() - read;
-    out.copy_within(read.., write);
-    out.truncate(write + tail);
+}
+
+/// Stream the document as a save writes it (omitting unused datablocks and
+/// updating linked user counts) directly into `out` without calling
+/// `Blend::as_bytes()` or allocating a full-file `Vec<u8>`.
+pub(super) fn write_stream(
+    file: &Blend<'_>,
+    out: &mut impl std::io::Write,
+) -> Result<u64, ba_blend::Error> {
+    let plan = plan_save(file);
+    let mut writer = PatchSkipWriter {
+        inner: out,
+        pos: 0,
+        patches: &plan.patches,
+        patch_idx: 0,
+        skips: &plan.skips,
+        skip_idx: 0,
+        written: 0,
+    };
+    file.write_to(&mut writer)?;
+    Ok(writer.written)
+}
+
+/// The document's stream as a save writes it. Borrowed when nothing is left out and the user
+/// counts it stores for linked data are already the stream's own.
+pub(super) fn written_stream<'a>(file: &'a Blend<'_>) -> Cow<'a, [u8]> {
+    let plan = plan_save(file);
+    if plan.patches.is_empty() && plan.skips.is_empty() {
+        return Cow::Borrowed(file.as_bytes());
+    }
+    let skipped: usize = plan.skips.iter().map(|(s, e)| e - s).sum();
+    let mut out = Vec::with_capacity(file.serialized_len().saturating_sub(skipped));
+    let mut writer = PatchSkipWriter {
+        inner: &mut out,
+        pos: 0,
+        patches: &plan.patches,
+        patch_idx: 0,
+        skips: &plan.skips,
+        skip_idx: 0,
+        written: 0,
+    };
+    if file.write_to(&mut writer).is_err() {
+        return Cow::Borrowed(file.as_bytes());
+    }
     Cow::Owned(out)
 }
 #[cfg(test)]

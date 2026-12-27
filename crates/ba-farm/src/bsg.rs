@@ -287,28 +287,60 @@ fn parse_frame(bytes: &[u8]) -> Result<Frame<'_>> {
 /// The descriptor and arena bytes are preserved verbatim; only the fixed
 /// length header is prepended.
 pub fn pack(descriptor: &[u8], arena: &[u8]) -> Result<Vec<u8>> {
-    let entries = parse_descriptor(descriptor)?;
-    parse_arena(arena, &entries)?;
     let total = FRAME_HEADER
         .checked_add(descriptor.len())
         .and_then(|n| n.checked_add(arena.len()))
         .context("BSG1 frame size overflow")?;
+    let mut out = Vec::new();
+    let entries = parse_descriptor(descriptor)?;
+    parse_arena(arena, &entries)?;
     ensure!(
         u64::try_from(total).context("BSG1 frame size overflow")? <= crate::manifest::MAX_DATA,
         "BSG1 frame exceeds payload limit"
     );
+    out.reserve_exact(total);
+    write_frame_unchecked(descriptor, arena, &mut out)?;
+    Ok(out)
+}
+
+/// Validate and stream a framed BSG1 descriptor and slab arena directly into
+/// `out` with O(1) memory (no full-arena heap `Vec<u8>`). Returns bytes written.
+pub fn pack_to_writer(
+    descriptor: &[u8],
+    arena: &[u8],
+    out: &mut impl std::io::Write,
+) -> Result<u64> {
+    let entries = parse_descriptor(descriptor)?;
+    parse_arena(arena, &entries)?;
+    let total = (FRAME_HEADER as u64)
+        .checked_add(u64::try_from(descriptor.len()).context("BSG1 descriptor too large")?)
+        .and_then(|n| n.checked_add(u64::try_from(arena.len()).ok()?))
+        .context("BSG1 frame size overflow")?;
+    ensure!(
+        total <= crate::manifest::MAX_DATA,
+        "BSG1 frame exceeds payload limit"
+    );
+    write_frame_unchecked(descriptor, arena, out)?;
+    Ok(total)
+}
+
+fn write_frame_unchecked(
+    descriptor: &[u8],
+    arena: &[u8],
+    out: &mut impl std::io::Write,
+) -> Result<()> {
     let descriptor_len = u64::try_from(descriptor.len()).context("BSG1 descriptor too large")?;
     let arena_len = u64::try_from(arena.len()).context("BSG1 arena too large")?;
-    let mut out = Vec::with_capacity(total);
-    out.extend_from_slice(FRAME_MAGIC);
-    out.extend_from_slice(&FRAME_VERSION.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes());
-    out.extend_from_slice(&descriptor_len.to_le_bytes());
-    out.extend_from_slice(&arena_len.to_le_bytes());
-    debug_assert_eq!(out.len(), FRAME_HEADER);
-    out.extend_from_slice(descriptor);
-    out.extend_from_slice(arena);
-    Ok(out)
+    let mut header = [0u8; FRAME_HEADER];
+    header[..4].copy_from_slice(FRAME_MAGIC);
+    header[4..6].copy_from_slice(&FRAME_VERSION.to_le_bytes());
+    header[6..8].copy_from_slice(&0u16.to_le_bytes());
+    header[8..16].copy_from_slice(&descriptor_len.to_le_bytes());
+    header[16..24].copy_from_slice(&arena_len.to_le_bytes());
+    out.write_all(&header)?;
+    out.write_all(descriptor)?;
+    out.write_all(arena)?;
+    Ok(())
 }
 
 /// Validate a frame and borrow its exact descriptor and arena byte ranges.

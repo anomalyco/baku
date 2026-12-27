@@ -8,7 +8,7 @@
 //! with a camera bound that is not hidden for render take part. Marker frames compare with
 //! the scene time, so time remapping (frame_map_old/new) is applied as Blender does.
 
-use crate::blend_digest::{SceneDigest, digest_blend};
+use crate::blend_digest::{SceneDigest, digest_blend_doc};
 use ba_core::dom::NativeEngine;
 use ba_protocol::{CommandError, ErrorCode};
 use serde_json::{Value, json};
@@ -282,7 +282,7 @@ pub fn external_files_stamp(eng: &NativeEngine) -> u64 {
 
 /// Digest the scene's document as it is now.
 pub fn scene_digest(eng: &NativeEngine, cameras: &[String]) -> Result<SceneDigest, String> {
-    digest_blend(eng.exact_save(), cameras)
+    digest_blend_doc(eng.document(), cameras)
 }
 
 // --------------------------------------------------------------------------- //

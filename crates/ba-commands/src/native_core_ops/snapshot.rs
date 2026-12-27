@@ -9,7 +9,7 @@
 use super::support::{elapsed_ms, i64_param, invalid_state, not_found, shim, validation};
 use super::{NativeCommandContext, NativeRegistry};
 use crate::SessionState;
-use crate::blend_digest::{IdDigestCategory, diff_id_digests, digest_blend_ids};
+use crate::blend_digest::{IdDigestCategory, diff_id_digests, digest_blend_ids_doc};
 use crate::state::{SceneAccess, SnapshotMeta};
 use ba_blend::{Blend, Endian};
 use ba_core::dom::NativeEngine;
@@ -292,7 +292,7 @@ fn save(
 
     let started = Instant::now();
     require_digestible(engine)?;
-    let id_digest = digest_blend_ids(engine.document().as_bytes()).map_err(|message| {
+    let id_digest = digest_blend_ids_doc(engine.document()).map_err(|message| {
         CommandError::new(
             ErrorCode::BlenderError,
             format!("Could not digest the scene for snapshot '{name}': {message}"),
@@ -541,7 +541,7 @@ fn diff(
     let meta = require_snapshot(state, &name)?;
     require_digestible(engine)?;
     // The stream a snapshot of the live scene would hold, hashed as snapshot.save hashed its own.
-    let after = digest_blend_ids(engine.document().as_bytes()).map_err(|message| {
+    let after = digest_blend_ids_doc(engine.document()).map_err(|message| {
         CommandError::new(
             ErrorCode::InternalError,
             format!("Could not digest the live scene: {message}"),
