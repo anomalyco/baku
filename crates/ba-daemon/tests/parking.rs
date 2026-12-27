@@ -175,7 +175,7 @@ fn init_renderer(client: &SessionClient) -> (Value, u32) {
     let pid =
         worker_pid(&pong).unwrap_or_else(|| panic!("init_gpu returned no gpu.worker_pid: {pong}"));
     assert!(
-        ba_supervisor::vram::process_vram_mib().is_none() || pong["gpu"]["vram_mib"].is_u64(),
+        ba_supervisor::vram::pid_vram_mib(pid).is_none() || pong["gpu"]["vram_mib"].is_u64(),
         "init_gpu returned no vram_mib: {pong}"
     );
     (pong, pid)
