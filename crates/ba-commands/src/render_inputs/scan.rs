@@ -102,14 +102,21 @@ pub(crate) fn library_chain(file: &Blend<'_>, lib_old: u64) -> Result<Vec<String
             return Err("dangling library pointer".into());
         };
         let raw = record_path(rec);
-        let parent = {
-            let p = rec.ptr("parent");
-            if p != 0 {
-                p
-            } else {
-                rec.ptr("archive_parent_library")
+        // An archive library stores its own complete filepath, so validate
+        // its owner without nesting the path under it.
+        let owner = rec.ptr("archive_parent_library");
+        if owner != 0 {
+            let Some(owner_rec) = file.get(owner).filter(|r| r.ty() == "Library") else {
+                return Err("dangling library pointer".into());
+            };
+            if owner_rec.ptr("archive_parent_library") != 0
+                || (owner_rec.int("flag") & i64::from(ba_blend::linked::LIBRARY_FLAG_IS_ARCHIVE))
+                    != 0
+            {
+                return Err(format!("circular or nested archive library at {raw}"));
             }
-        };
+        }
+        let parent = rec.ptr("parent");
         Ok((addr as i64, raw, (parent != 0).then_some(parent)))
     })
 }
@@ -569,5 +576,171 @@ mod tests {
         inputs.verify_render().unwrap();
         let tracked: Vec<&Path> = inputs.paths().collect();
         assert_eq!(tracked, vec![normalize(tex_path).as_path()]);
+    }
+
+    fn insert_library_blocks(
+        raw: &mut Vec<u8>,
+        entries: &[(&str, u64, &str, u16, u64)],
+    ) {
+        let base = Blend::parse(raw).unwrap();
+        let (dna, header) = (base.dna(), base.header());
+        let ptr_sz = header.pointer_size;
+        let lib_sdna = dna.find("Library").unwrap();
+        let lib_size = dna.structure(lib_sdna).unwrap().size;
+        let id_name = dna.field(dna.find("ID").unwrap(), "name").unwrap();
+        let path_field = dna
+            .field(lib_sdna, "filepath")
+            .or_else(|| dna.field(lib_sdna, "name"))
+            .unwrap();
+        let flag_field = dna.field(lib_sdna, "flag");
+        let archive_parent = dna.field(lib_sdna, "archive_parent_library").unwrap();
+
+        let mut inserted = Vec::new();
+        for &(id, old, path, flag, up) in entries {
+            let mut payload = vec![0u8; lib_size];
+            write_cstr(&mut payload[id_name.offset..id_name.offset + id_name.size], id);
+            write_cstr(
+                &mut payload[path_field.offset..path_field.offset + path_field.size],
+                path,
+            );
+            if let Some(f) = flag_field {
+                payload[f.offset..f.offset + f.size]
+                    .copy_from_slice(&flag.to_le_bytes()[..f.size]);
+            }
+            payload[archive_parent.offset..archive_parent.offset + ptr_sz]
+                .copy_from_slice(&up.to_le_bytes()[..ptr_sz]);
+            let block = Block {
+                code: *b"LI\0\0",
+                old,
+                sdna: lib_sdna,
+                count: 1,
+                len: lib_size,
+                start: 0,
+            };
+            inserted.extend(block.encode(header).unwrap());
+            inserted.extend(payload);
+        }
+        let at = base
+            .blocks()
+            .iter()
+            .find(|b| b.code == *b"DNA1")
+            .unwrap()
+            .start
+            - header.block_size();
+        raw.splice(at..at, inserted);
+    }
+
+    #[test]
+    fn archive_library_resolves_to_owner_and_linked_image_base() {
+        let dir = tempfile::tempdir().unwrap();
+        let shot = dir.path().join("shot.blend");
+        let lib = dir.path().join("lib").join("mat.blend");
+        let tex = dir.path().join("lib").join("tex").join("albedo.png");
+        std::fs::create_dir_all(tex.parent().unwrap()).unwrap();
+        std::fs::write(&lib, b"BLENDER").unwrap();
+        std::fs::write(&tex, b"png").unwrap();
+
+        let mut eng = NativeEngine::new().unwrap();
+        let img = eng.create(ba_core::dom::Kind::Image, "Albedo").unwrap();
+        eng.set_image_filepath(img, "//tex/albedo.png").unwrap();
+        let mut raw = eng.document().as_bytes().to_vec();
+        let (owner, archive, im_start, id_lib_off, ptr_sz) = {
+            let base = Blend::parse(&raw).unwrap();
+            let owner = base.blocks().iter().map(|b| b.old).max().unwrap_or(0) + 0x2000;
+            let im = base.ids("IM").find(|v| v.id_name() == "Albedo").unwrap();
+            let im_start = base.block(im.old()).unwrap().start;
+            let id_lib = base
+                .dna()
+                .field(base.dna().find("ID").unwrap(), "lib")
+                .unwrap();
+            (
+                owner,
+                owner + 0x2000,
+                im_start,
+                id_lib.offset,
+                base.header().pointer_size,
+            )
+        };
+        raw[im_start + id_lib_off..im_start + id_lib_off + ptr_sz]
+            .copy_from_slice(&archive.to_le_bytes()[..ptr_sz]);
+        insert_library_blocks(
+            &mut raw,
+            &[
+                ("LImat.blend", owner, "//lib/mat.blend", 0, 0),
+                ("LImat.blend.001", archive, "//lib/mat.blend", 1, owner),
+            ],
+        );
+
+        let mut patched = NativeEngine::from_bytes(&raw).unwrap();
+        patched
+            .file_set_filepath(Some(shot.to_str().unwrap()))
+            .unwrap();
+        assert_eq!(
+            library_chain(patched.document(), archive).unwrap(),
+            vec!["//lib/mat.blend".to_owned()]
+        );
+        assert_eq!(
+            scan_libraries(&patched, &shot).unwrap(),
+            BTreeSet::from([normalize(lib)])
+        );
+        let found = scan(&patched, &shot, None).unwrap();
+        let paths: Vec<&Path> = found.files.iter().map(|(_, p)| p.as_path()).collect();
+        assert_eq!(paths, vec![normalize(tex).as_path()]);
+
+        let mut inputs = Inputs::default();
+        inputs.rebase(&patched).unwrap();
+        inputs.verify_libraries().unwrap();
+        inputs.verify_render().unwrap();
+    }
+
+    #[test]
+    fn archive_library_rejects_dangling_cyclic_and_nested_owners() {
+        let base = NativeEngine::new().unwrap();
+        let max_old = base
+            .document()
+            .blocks()
+            .iter()
+            .map(|b| b.old)
+            .max()
+            .unwrap_or(0);
+        let a = max_old + 0x2000;
+        let b = a + 0x2000;
+
+        let mut dangling = base.document().as_bytes().to_vec();
+        insert_library_blocks(
+            &mut dangling,
+            &[("LImat.blend.001", a, "//lib/mat.blend", 1, b)],
+        );
+        let dangling_file = Blend::parse(&dangling).unwrap();
+        assert_eq!(
+            library_chain(&dangling_file, a).unwrap_err(),
+            "dangling library pointer"
+        );
+
+        let mut cyclic = base.document().as_bytes().to_vec();
+        insert_library_blocks(
+            &mut cyclic,
+            &[
+                ("LImat.blend", a, "//lib/mat.blend", 1, b),
+                ("LImat.blend.001", b, "//lib/mat.blend", 1, a),
+            ],
+        );
+        let cyclic_file = Blend::parse(&cyclic).unwrap();
+        assert!(library_chain(&cyclic_file, a).unwrap_err().contains("circular"));
+
+        let mut nested_archive = base.document().as_bytes().to_vec();
+        insert_library_blocks(
+            &mut nested_archive,
+            &[
+                ("LImat.blend", a, "//lib/mat.blend", 1, 0),
+                ("LImat.blend.001", b, "//lib/mat.blend", 1, a),
+            ],
+        );
+        let nested_file = Blend::parse(&nested_archive).unwrap();
+        assert!(
+            library_chain(&nested_file, b)
+                .unwrap_err()
+                .contains("nested archive")
+        );
     }
 }

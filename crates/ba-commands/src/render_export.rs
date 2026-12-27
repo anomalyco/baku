@@ -1879,4 +1879,70 @@ mod tests {
         assert_eq!(offset, table_start);
         assert_eq!(decoded, big);
     }
+
+    #[test]
+    fn archive_library_passes_farm_export_and_seals_owner_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let lib_dir = root.join("lib");
+        let scratch = root.join("scratch");
+        let fake_ssh = root.join(".ssh");
+        std::fs::create_dir_all(&lib_dir).unwrap();
+        std::fs::create_dir_all(&scratch).unwrap();
+        std::fs::create_dir_all(&fake_ssh).unwrap();
+        let lib_blend = lib_dir.join("mat.blend");
+        let shot_blend = root.join("shot.blend");
+        let secret = fake_ssh.join("id_ed25519");
+
+        let lib_eng = cycles_engine();
+        std::fs::write(&lib_blend, lib_eng.exact_save()).unwrap();
+        std::fs::write(&secret, b"key").unwrap();
+
+        let build_with_archive_path = |archive_path: &str| {
+            let eng = cycles_engine();
+            let mut raw = eng.document().as_bytes().to_vec();
+            let owner_old = insert_block(&mut raw, [b'L', b'I', 0, 0], "Library", |dna, sdna, p| {
+                set_id_name(dna, p, "LImat.blend");
+                set_id_path(dna, sdna, p, "//lib/mat.blend");
+            });
+            let ptr_sz = Blend::parse(&raw).unwrap().header().pointer_size;
+            insert_block(&mut raw, [b'L', b'I', 0, 0], "Library", |dna, sdna, p| {
+                set_id_name(dna, p, "LImat.blend.001");
+                set_id_path(dna, sdna, p, archive_path);
+                if let Some(flag_f) = dna.field(sdna, "flag") {
+                    p[flag_f.offset..flag_f.offset + flag_f.size]
+                        .copy_from_slice(&1u16.to_le_bytes()[..flag_f.size]);
+                }
+                let up_f = dna.field(sdna, "archive_parent_library").unwrap();
+                p[up_f.offset..up_f.offset + ptr_sz]
+                    .copy_from_slice(&owner_old.to_le_bytes()[..ptr_sz]);
+            });
+            let mut patched = NativeEngine::from_bytes(&raw).unwrap();
+            patched
+                .file_set_filepath(Some(shot_blend.to_str().unwrap()))
+                .unwrap();
+            patched
+        };
+
+        let patched = build_with_archive_path("//lib/mat.blend");
+        eligible_in_root(&patched, &root).unwrap();
+        let collected = eligible_with_mode(&patched, Mode::Home, &[]).unwrap();
+        assert_eq!(collected.assets, BTreeSet::from([lib_blend.clone()]));
+        let sealed = seal_detailed(&patched, &scratch).unwrap();
+        let index = ba_protocol::farm::linked::Index::parse(&sealed)
+            .unwrap()
+            .expect("sealed linked bundle");
+        assert_eq!(index.files.len(), 1);
+        let (slot, _) = &index.files[0];
+        let sealed_scene = Blend::parse(&sealed[..index.scene_len]).unwrap();
+        let lib_paths: Vec<String> = sealed_scene.ids("LI").map(record_path).collect();
+        assert_eq!(lib_paths, vec![format!("//{slot}"), format!("//{slot}")]);
+
+        // An archive whose own filepath diverges from its owner is still
+        // validated against its own path rather than inherited from the owner.
+        let diverged = build_with_archive_path(secret.to_str().unwrap());
+        assert_eq!(eligible_in_root(&diverged, &root), Err(ASSET_OUTSIDE_ROOT));
+        let err = seal_detailed(&diverged, &scratch).unwrap_err();
+        assert_eq!(err.reason, ASSET_OUTSIDE_ROOT, "{err:?}");
+    }
 }
