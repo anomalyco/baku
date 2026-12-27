@@ -133,9 +133,13 @@ pub(super) fn release(engine: &mut NativeEngine, object: Handle) -> DomResult<()
     Ok(())
 }
 
-/// Data that another object uses as well, such as that of a linked copy, stays theirs.
+fn is_linked(engine: &NativeEngine, handle: Handle) -> DomResult<bool> {
+    Ok(engine.value(handle)?.ptr("id.lib") != 0)
+}
+
+/// Data that another object uses as well, or that comes from a linked library, stays theirs.
 fn own_data(engine: &mut NativeEngine, object: Handle, data: Handle) -> DomResult<Handle> {
-    if engine.get_json(data, "users")?.as_i64() <= Some(1) {
+    if engine.get_json(data, "users")?.as_i64() <= Some(1) && !is_linked(engine, data)? {
         return Ok(data);
     }
     let copy = engine.copy_id(data)?;
@@ -145,11 +149,14 @@ fn own_data(engine: &mut NativeEngine, object: Handle, data: Handle) -> DomResul
 
 /// The part's own plain material, if it still has one that nothing else uses.
 fn own_material(engine: &NativeEngine, object: Handle, data: Handle) -> DomResult<Option<Handle>> {
-    if engine.get_json(data, "users")?.as_i64() > Some(1) {
+    if engine.get_json(data, "users")?.as_i64() > Some(1) || is_linked(engine, data)? {
         return Ok(None);
     }
     let name = engine.value(object)?.id_name().to_owned();
     for material in engine.material_slots(data)?.into_iter().flatten() {
+        if is_linked(engine, material)? {
+            continue;
+        }
         let own = engine.value(material)?.id_name() == name
             || engine.idprop_keys(material)?.iter().any(|key| key == PART_KEY);
         if own && engine.get_json(material, "users")?.as_i64() <= Some(1) {
@@ -160,7 +167,7 @@ fn own_material(engine: &NativeEngine, object: Handle, data: Handle) -> DomResul
 }
 
 fn remove_unused(engine: &mut NativeEngine, data: Handle) -> DomResult<()> {
-    if engine.get_json(data, "users")? == 0 {
+    if !is_linked(engine, data)? && engine.get_json(data, "users")? == 0 {
         engine.remove(data)?;
     }
     Ok(())
@@ -176,9 +183,18 @@ fn replace_data(engine: &mut NativeEngine, object: Handle, old: Handle, new: Han
 }
 
 /// Pass on whether the evaluator hides a part, but only when that changes: in between it is
-/// up to the scene.
-fn hide(engine: &mut NativeEngine, object: Handle, held: Option<&Part>, hidden: bool) -> DomResult<()> {
+/// up to the scene. When the actor itself is hiding this part, keep it hidden.
+fn hide(
+    engine: &mut NativeEngine,
+    object: Handle,
+    held: Option<&Part>,
+    hidden: bool,
+    suppressed_by_actor: bool,
+) -> DomResult<()> {
     if held.and_then(|part| part.hidden) == Some(hidden) {
+        return Ok(());
+    }
+    if suppressed_by_actor && !hidden {
         return Ok(());
     }
     engine.set_json(object, "hide_render", json!(hidden))
@@ -225,6 +241,7 @@ fn drop_looks(engine: &mut NativeEngine, worn: Vec<Handle>) -> DomResult<()> {
     for material in worn {
         // Several parts may have worn it.
         if engine.kind(material).is_err()
+            || is_linked(engine, material)?
             || engine.get_json(material, "users")? != 0
             || !made(engine, material)?
         {
@@ -243,7 +260,10 @@ fn drop_looks(engine: &mut NativeEngine, worn: Vec<Handle>) -> DomResult<()> {
         }
         engine.remove(material)?;
         for image in images {
-            if engine.get_json(image, "users")? == 0 && made(engine, image)? {
+            if !is_linked(engine, image)?
+                && engine.get_json(image, "users")? == 0
+                && made(engine, image)?
+            {
                 engine.remove(image)?;
             }
         }
@@ -475,12 +495,23 @@ fn bind_mesh_materials(
     bind_materials(engine, data, &materials)
 }
 
+fn look_changed(held: Option<&Part>, look: u64, settings: u64) -> bool {
+    match held {
+        None => true,
+        Some(part) => match part.look {
+            Some(prev) => prev != look,
+            None => part.extras != settings,
+        },
+    }
+}
+
 fn apply_mesh(
     engine: &mut NativeEngine,
     entity: Handle,
     prefix: &str,
     held: Option<(&Part, (Handle, Handle))>,
     mesh: &EvalMesh,
+    suppressed_by_actor: bool,
 ) -> DomResult<(Part, Handle)> {
     let points = u32::try_from(mesh.positions.len())
         .map_err(|_| fail(format!("mesh '{}' is too large", mesh.name)))?;
@@ -504,17 +535,21 @@ fn apply_mesh(
     let resident = resident.and(held);
     let name = label(engine, held.map(|(_, (object, _))| object), prefix, &mesh.name)?;
     let slots = mesh.materials.join("\0");
+    let look = digest(&[
+        slots.as_bytes(),
+        &mesh.color_rgba,
+        &float_bytes(&[mesh.roughness, mesh.metallic]),
+    ])
+    .max(1);
     let settings = extras(
         &[
-            slots.as_bytes(),
-            &mesh.color_rgba,
-            &float_bytes(&[mesh.roughness, mesh.metallic]),
             &[u8::from(mesh.hidden)],
             &mesh.subdiv_viewport.to_le_bytes(),
             &mesh.subdiv_render.to_le_bytes(),
         ],
         &mesh.attributes,
     );
+    let rebind_look = look_changed(held.map(|(part, _)| part), look, settings);
     let (object, data) = match (resident, held) {
         (Some((_, (object, data))), _) => {
             engine.foreach_set_floats(data, "vertices", "co", mesh.positions.as_flattened())?;
@@ -526,9 +561,15 @@ fn apply_mesh(
                 None => engine.create(Kind::Mesh, &name)?,
             };
             // Faces may only name slots that exist.
-            bind_mesh_materials(engine, data, &name, own, mesh)?;
-            engine.mesh_replace_dropping_attrs(data, &mesh_geometry(mesh)?)?;
             let topology = mesh.topology.as_ref().expect("checked above");
+            let max_slot = topology.face_slots.iter().copied().max().map(|s| s as usize);
+            let slots_ok = !rebind_look
+                && held.is_some()
+                && max_slot.is_none_or(|m| engine.material_slots(data).is_ok_and(|s| m < s.len()));
+            if !slots_ok {
+                bind_mesh_materials(engine, data, &name, own, mesh)?;
+            }
+            engine.mesh_replace_dropping_attrs(data, &mesh_geometry(mesh)?)?;
             for (layer, uv) in &topology.uv_layers {
                 engine.mesh_attribute_set(
                     data,
@@ -551,11 +592,17 @@ fn apply_mesh(
         for attribute in &mesh.attributes {
             write_mesh_attribute(engine, data, attribute)?;
         }
-        if resident.is_some() {
-            bind_mesh_materials(engine, data, &object_name, own, mesh)?;
-        }
-        hide(engine, object, held.map(|(part, _)| part), mesh.hidden)?;
+        hide(
+            engine,
+            object,
+            held.map(|(part, _)| part),
+            mesh.hidden,
+            suppressed_by_actor,
+        )?;
         subdivide(engine, object, mesh.subdiv_viewport, mesh.subdiv_render)?;
+    }
+    if resident.is_some() && rebind_look {
+        bind_mesh_materials(engine, data, &object_name, own, mesh)?;
     }
     let part = Part {
         name: mesh.name.clone(),
@@ -565,6 +612,7 @@ fn apply_mesh(
         topology: mesh.topology_hash,
         extras: settings,
         hidden: Some(mesh.hidden),
+        look: Some(look),
     };
     Ok((part, object))
 }
@@ -575,6 +623,7 @@ fn apply_curves(
     prefix: &str,
     held: Option<(&Part, (Handle, Handle))>,
     curves: &EvalCurves,
+    suppressed_by_actor: bool,
 ) -> DomResult<(Part, Handle)> {
     let points = u32::try_from(curves.positions.len())
         .map_err(|_| fail(format!("curves '{}' are too large", curves.name)))?;
@@ -590,15 +639,27 @@ fn apply_curves(
         None => None,
     };
     let name = label(engine, held.map(|(_, (object, _))| object), prefix, &curves.name)?;
-    let settings = extras(
-        &[
-            curves.material.as_bytes(),
-            &curves.color_rgba,
-            &float_bytes(&[curves.roughness]),
-            &[u8::from(curves.hidden)],
-        ],
-        &curves.attributes,
-    );
+    let look = digest(&[
+        curves.material.as_bytes(),
+        &curves.color_rgba,
+        &float_bytes(&[curves.roughness]),
+    ])
+    .max(1);
+    let settings = extras(&[&[u8::from(curves.hidden)]], &curves.attributes);
+    let rebind_look = look_changed(held.map(|(part, _)| part), look, settings);
+    let inherited_materials: Option<Vec<Handle>> = if resident.is_none()
+        && !rebind_look
+        && let Some((_, (_, old))) = held
+    {
+        let existing: Vec<Handle> = engine
+            .material_slots(old)?
+            .into_iter()
+            .flatten()
+            .collect();
+        (!existing.is_empty()).then_some(existing)
+    } else {
+        None
+    };
     let (object, data) = if let Some((_, (object, data))) = resident {
         engine::curve_ops::write_points(engine, data, &curves.positions, curves.radii.as_deref())
             .map_err(failure)?;
@@ -621,6 +682,9 @@ fn apply_curves(
         .map_err(failure)?;
         let data = engine.create(Kind::Curves, &name)?;
         engine::curve_ops::write_geometry(engine, data, &geometry).map_err(failure)?;
+        if let Some(existing) = &inherited_materials {
+            bind_materials(engine, data, existing)?;
+        }
         let object = match held {
             Some((_, (object, old))) => {
                 replace_data(engine, object, old, data)?;
@@ -650,6 +714,15 @@ fn apply_curves(
                 &a.values,
             )?;
         }
+        hide(
+            engine,
+            object,
+            held.map(|(part, _)| part),
+            curves.hidden,
+            suppressed_by_actor,
+        )?;
+    }
+    if rebind_look || (resident.is_none() && inherited_materials.is_none()) {
         let bound = material(
             engine,
             &object_name,
@@ -660,7 +733,6 @@ fn apply_curves(
             0.,
         )?;
         bind_materials(engine, data, &[bound])?;
-        hide(engine, object, held.map(|(part, _)| part), curves.hidden)?;
     }
     let part = Part {
         name: curves.name.clone(),
@@ -670,6 +742,7 @@ fn apply_curves(
         topology: curves.topology_hash,
         extras: settings,
         hidden: Some(curves.hidden),
+        look: Some(look),
     };
     Ok((part, object))
 }
@@ -681,6 +754,12 @@ pub(super) fn apply(
     binding: &mut Binding,
     output: &EvalOutput,
 ) -> DomResult<()> {
+    // Drop deletion notes once the evaluator stops sending a part of that name.
+    binding.deleted.retain(|(name, kind)| match kind {
+        PartKind::Mesh => output.meshes.iter().any(|m| &m.name == name),
+        PartKind::Curves => output.curves.iter().any(|c| &c.name == name),
+    });
+    let actor_hidden_now = object_is_hidden(engine, entity)?;
     let objects = find(engine, entity, binding);
     let mut worn = Vec::new();
     for &(_, data) in objects.iter().flatten() {
@@ -696,20 +775,63 @@ pub(super) fn apply(
     };
     let mut parts = Vec::with_capacity(output.meshes.len() + output.curves.len());
     for mesh in &output.meshes {
+        if binding
+            .deleted
+            .iter()
+            .any(|(name, kind)| name == &mesh.name && *kind == PartKind::Mesh)
+        {
+            continue;
+        }
         let held = take(&mesh.name, PartKind::Mesh);
-        let (part, object) = apply_mesh(engine, entity, prefix, held, mesh)?;
+        let is_new = held.is_none();
+        let suppressed = actor_hidden_now
+            && binding
+                .actor_hidden
+                .iter()
+                .any(|(name, kind)| name == &mesh.name && *kind == PartKind::Mesh);
+        let (part, object) = apply_mesh(engine, entity, prefix, held, mesh, suppressed)?;
+        if is_new && actor_hidden_now && !mesh.hidden {
+            set_hide_flags(engine, object, true)?;
+            let key = (part.name.clone(), part.kind);
+            if !binding.actor_hidden.contains(&key) {
+                binding.actor_hidden.push(key);
+            }
+        }
         set_mark(engine, object, &part)?;
         parts.push(part);
     }
     for curves in &output.curves {
+        if binding
+            .deleted
+            .iter()
+            .any(|(name, kind)| name == &curves.name && *kind == PartKind::Curves)
+        {
+            continue;
+        }
         let held = take(&curves.name, PartKind::Curves);
-        let (part, object) = apply_curves(engine, entity, prefix, held, curves)?;
+        let is_new = held.is_none();
+        let suppressed = actor_hidden_now
+            && binding
+                .actor_hidden
+                .iter()
+                .any(|(name, kind)| name == &curves.name && *kind == PartKind::Curves);
+        let (part, object) = apply_curves(engine, entity, prefix, held, curves, suppressed)?;
+        if is_new && actor_hidden_now && !curves.hidden {
+            set_hide_flags(engine, object, true)?;
+            let key = (part.name.clone(), part.kind);
+            if !binding.actor_hidden.contains(&key) {
+                binding.actor_hidden.push(key);
+            }
+        }
         set_mark(engine, object, &part)?;
         parts.push(part);
     }
     for (_, object) in held {
         remove(engine, object)?;
     }
+    binding.actor_hidden.retain(|(name, kind)| {
+        parts.iter().any(|p| &p.name == name && p.kind == *kind)
+    });
     binding.parts = parts;
     drop_looks(engine, worn)
 }
@@ -916,6 +1038,180 @@ mod tests {
         let empty = EvalOutput::default();
         apply(&mut engine, entity, "Actor", &mut binding, &empty)?;
         assert_eq!(names(&engine, Kind::Material)?, ["Lent", "Mine"]);
+        Ok(())
+    }
+
+    /// A1: a part whose attributes change every frame keeps a foreign material across frames
+    /// and save/reopen, while an actor look change still takes effect and persists.
+    #[test]
+    fn foreign_material_survives_changing_attributes_and_reopen() -> DomResult<()> {
+        let mut engine = NativeEngine::new()?;
+        let entity = engine.create_object("Actor", None)?;
+        let foreign = engine.create(Kind::Material, "ForeignRed")?;
+        let actor_a = engine.create(Kind::Material, "ActorA")?;
+        let actor_b = engine.create(Kind::Material, "ActorB")?;
+        let mut binding = Binding::default();
+
+        let frame_output = |frame: u32, mesh_mat: &str, curve_mat: &str| -> EvalOutput {
+            let mut out = output(3, false, 0.5);
+            out.meshes[0].materials = vec![mesh_mat.to_owned()];
+            out.meshes[0].attributes = vec![EvalAttribute {
+                name: "weight".into(),
+                domain: EvalDomain::Point,
+                components: 1,
+                values: vec![frame as f32; out.meshes[0].positions.len()],
+            }];
+            out.curves[0].material = curve_mat.to_owned();
+            out.curves[0].attributes = vec![EvalAttribute {
+                name: "along".into(),
+                domain: EvalDomain::Point,
+                components: 1,
+                values: vec![frame as f32 * 0.1; out.curves[0].positions.len()],
+            }];
+            out
+        };
+
+        apply(&mut engine, entity, "Actor", &mut binding, &frame_output(1, "ActorA", "ActorA"))?;
+        write_binding(&mut engine, entity, &binding)?;
+        let skin = engine.find(Kind::Object, "Actor.Skin")?;
+        let fibre = engine.find(Kind::Object, "Actor.Fibre")?;
+        let skin_data = engine.ptr(skin, "data")?.unwrap();
+        let fibre_data = engine.ptr(fibre, "data")?.unwrap();
+        assert_eq!(engine.material_slots(skin_data)?, vec![Some(actor_a)]);
+        assert_eq!(engine.material_slots(fibre_data)?, vec![Some(actor_a)]);
+
+        // User assigns a foreign material to both mesh and curves parts.
+        engine.clear_materials(skin_data)?;
+        engine.append_material(skin_data, foreign)?;
+        engine.clear_materials(fibre_data)?;
+        engine.append_material(fibre_data, foreign)?;
+
+        // Ten frames with per-frame changing attributes: foreign material stays on both.
+        for frame in 2..=11 {
+            apply(
+                &mut engine,
+                entity,
+                "Actor",
+                &mut binding,
+                &frame_output(frame, "ActorA", "ActorA"),
+            )?;
+            let skin_data = engine.ptr(skin, "data")?.unwrap();
+            let fibre_data = engine.ptr(fibre, "data")?.unwrap();
+            assert_eq!(engine.material_slots(skin_data)?, vec![Some(foreign)], "mesh frame {frame}");
+            assert_eq!(engine.material_slots(fibre_data)?, vec![Some(foreign)], "curves frame {frame}");
+        }
+        write_binding(&mut engine, entity, &binding)?;
+
+        // Survives saving and reopening.
+        let mut reopened = NativeEngine::from_bytes(engine.exact_save())?;
+        let entity2 = reopened.find(Kind::Object, "Actor")?;
+        let mut binding2 = read_binding(&reopened, entity2)?.unwrap();
+        let foreign2 = reopened.find(Kind::Material, "ForeignRed")?;
+        let actor_b2 = reopened.find(Kind::Material, "ActorB")?;
+        apply(
+            &mut reopened,
+            entity2,
+            "Actor",
+            &mut binding2,
+            &frame_output(12, "ActorA", "ActorA"),
+        )?;
+        let skin2 = reopened.find(Kind::Object, "Actor.Skin")?;
+        let fibre2 = reopened.find(Kind::Object, "Actor.Fibre")?;
+        assert_eq!(
+            reopened.material_slots(reopened.ptr(skin2, "data")?.unwrap())?,
+            vec![Some(foreign2)]
+        );
+        assert_eq!(
+            reopened.material_slots(reopened.ptr(fibre2, "data")?.unwrap())?,
+            vec![Some(foreign2)]
+        );
+
+        // When the actor names another material, the actor gets its own way.
+        apply(
+            &mut reopened,
+            entity2,
+            "Actor",
+            &mut binding2,
+            &frame_output(13, "ActorB", "ActorB"),
+        )?;
+        write_binding(&mut reopened, entity2, &binding2)?;
+        assert_eq!(
+            reopened.material_slots(reopened.ptr(skin2, "data")?.unwrap())?,
+            vec![Some(actor_b2)]
+        );
+        assert_eq!(
+            reopened.material_slots(reopened.ptr(fibre2, "data")?.unwrap())?,
+            vec![Some(actor_b2)]
+        );
+
+        // And the actor's new material also survives saving and reopening.
+        let mut reopened2 = NativeEngine::from_bytes(reopened.exact_save())?;
+        let entity3 = reopened2.find(Kind::Object, "Actor")?;
+        let mut binding3 = read_binding(&reopened2, entity3)?.unwrap();
+        let actor_b3 = reopened2.find(Kind::Material, "ActorB")?;
+        apply(
+            &mut reopened2,
+            entity3,
+            "Actor",
+            &mut binding3,
+            &frame_output(14, "ActorB", "ActorB"),
+        )?;
+        let skin3 = reopened2.find(Kind::Object, "Actor.Skin")?;
+        let fibre3 = reopened2.find(Kind::Object, "Actor.Fibre")?;
+        assert_eq!(
+            reopened2.material_slots(reopened2.ptr(skin3, "data")?.unwrap())?,
+            vec![Some(actor_b3)]
+        );
+        assert_eq!(
+            reopened2.material_slots(reopened2.ptr(fibre3, "data")?.unwrap())?,
+            vec![Some(actor_b3)]
+        );
+        let _ = actor_b;
+        Ok(())
+    }
+
+    /// A3: deleting a part keeps it gone across frames and save/reopen, and brings it back
+    /// once the evaluator omits it and later sends it again.
+    #[test]
+    fn deleted_part_stays_deleted_and_returns_after_omission() -> DomResult<()> {
+        let mut engine = NativeEngine::new()?;
+        let entity = engine.create_object("Actor", None)?;
+        let mut binding = Binding::default();
+        apply(&mut engine, entity, "Actor", &mut binding, &output(3, false, 0.5))?;
+        write_binding(&mut engine, entity, &binding)?;
+
+        let fibre = engine.find(Kind::Object, "Actor.Fibre")?;
+        assert!(delete_object(&mut engine, fibre)?);
+        assert!(engine.find(Kind::Object, "Actor.Fibre").is_err());
+
+        // Stays deleted for ten frames while the evaluator keeps emitting it.
+        let mut binding = read_binding(&engine, entity)?.unwrap();
+        for frame in 1..=10 {
+            let mut out = output(3, false, 0.5);
+            out.meshes[0].positions[0][0] = frame as f32 * 0.1;
+            apply(&mut engine, entity, "Actor", &mut binding, &out)?;
+            assert!(engine.find(Kind::Object, "Actor.Fibre").is_err(), "frame {frame}");
+            assert!(engine.find(Kind::Object, "Actor.Skin").is_ok(), "frame {frame}");
+        }
+        write_binding(&mut engine, entity, &binding)?;
+
+        // Stays deleted after saving and reopening.
+        let mut reopened = NativeEngine::from_bytes(engine.exact_save())?;
+        let entity2 = reopened.find(Kind::Object, "Actor")?;
+        let mut binding2 = read_binding(&reopened, entity2)?.unwrap();
+        apply(&mut reopened, entity2, "Actor", &mut binding2, &output(3, false, 0.5))?;
+        assert!(reopened.find(Kind::Object, "Actor.Fibre").is_err());
+
+        // Evaluator omits Fibre once: deletion note is cleared.
+        let mut omitted = output(3, false, 0.5);
+        omitted.curves.clear();
+        apply(&mut reopened, entity2, "Actor", &mut binding2, &omitted)?;
+        assert!(reopened.find(Kind::Object, "Actor.Fibre").is_err());
+        assert!(binding2.deleted.is_empty());
+
+        // Evaluator sends Fibre again: it comes back.
+        apply(&mut reopened, entity2, "Actor", &mut binding2, &output(3, false, 0.5))?;
+        assert!(reopened.find(Kind::Object, "Actor.Fibre").is_ok());
         Ok(())
     }
 }

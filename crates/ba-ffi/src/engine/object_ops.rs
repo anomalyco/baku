@@ -356,21 +356,18 @@ pub(crate) fn duplicate(
 
 pub(crate) fn delete(ctx: &mut EngineCtx<'_>, id: u32) -> Result {
     let object = ctx.resolve_object(id)?;
-    ctx.engine
-        .remove_object_unlinking(object)
-        .map_err(shim_err)?;
+    if !crate::actor::delete_object(ctx.engine, object).map_err(shim_err)? {
+        ctx.engine
+            .remove_object_unlinking(object)
+            .map_err(shim_err)?;
+    }
     ctx.mark_edited();
     Ok(())
 }
 
 pub(crate) fn set_hidden(ctx: &mut EngineCtx<'_>, id: u32, hidden: bool) -> Result {
     let object = ctx.resolve_object(id)?;
-    ctx.engine
-        .set_json(object, "hide_viewport", serde_json::Value::Bool(hidden))
-        .map_err(shim_err)?;
-    ctx.engine
-        .set_json(object, "hide_render", serde_json::Value::Bool(hidden))
-        .map_err(shim_err)?;
+    crate::actor::set_object_hidden(ctx.engine, object, hidden).map_err(shim_err)?;
     ctx.mark_edited();
     Ok(())
 }

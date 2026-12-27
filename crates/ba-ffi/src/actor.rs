@@ -49,10 +49,13 @@ pub(crate) struct Part {
     pub kind: PartKind,
     pub points: u32,
     pub topology: u64,
-    /// Digest of materials, attributes and settings, to skip equal writes.
+    /// Digest of attributes and non-look settings, to skip equal writes.
     pub extras: u64,
     /// Whether the evaluator last hid the part; None in a binding that does not say.
     pub hidden: Option<bool>,
+    /// Digest of what decides the look (material names, colour, roughness, metallic);
+    /// None in an older binding that did not store it separately.
+    pub look: Option<u64>,
 }
 
 /// The document side of a bound actor.
@@ -66,6 +69,10 @@ pub(crate) struct Binding {
     pub channels: Vec<(String, u32)>,
     pub parts: Vec<Part>,
     pub(crate) bake: Option<bake::Bake>,
+    /// Parts the scene deleted; omitted until the evaluator stops sending them.
+    pub deleted: Vec<(String, PartKind)>,
+    /// Parts hidden because the actor itself was hidden (not already hidden by the scene).
+    pub actor_hidden: Vec<(String, PartKind)>,
 }
 
 fn fail(message: impl Into<String>) -> ShimError {
@@ -111,9 +118,23 @@ impl Binding {
             out.extend(bake.first.to_le_bytes());
             out.extend(bake.last.to_le_bytes());
         }
-        // Last, where readers that do not know it stop.
+        // Trailing sections, where older readers stop.
         u32s(&mut out, self.parts.len());
         out.extend(self.parts.iter().map(|p| p.hidden.map_or(2, u8::from)));
+        u32s(&mut out, self.parts.len());
+        for p in &self.parts {
+            out.extend(p.look.unwrap_or(0).to_le_bytes());
+        }
+        u32s(&mut out, self.deleted.len());
+        for (name, kind) in &self.deleted {
+            text(&mut out, name);
+            u32s(&mut out, usize::from(*kind == PartKind::Curves));
+        }
+        u32s(&mut out, self.actor_hidden.len());
+        for (name, kind) in &self.actor_hidden {
+            text(&mut out, name);
+            u32s(&mut out, usize::from(*kind == PartKind::Curves));
+        }
         out
     }
 
@@ -167,6 +188,7 @@ impl Binding {
                 topology: r.u64()?,
                 extras: r.u64()?,
                 hidden: None,
+                look: None,
             });
         }
         if version >= 2 && r.u32()? != 0 {
@@ -182,6 +204,37 @@ impl Binding {
             let n = r.u32()? as usize;
             for (part, &hidden) in out.parts.iter_mut().zip(r.take(n)?) {
                 part.hidden = (hidden < 2).then_some(hidden == 1);
+            }
+        }
+        if !r.0.is_empty() {
+            let n = r.u32()? as usize;
+            for i in 0..n {
+                let look = r.u64()?;
+                if let Some(part) = out.parts.get_mut(i) {
+                    part.look = (look != 0).then_some(look);
+                }
+            }
+        }
+        if !r.0.is_empty() {
+            for _ in 0..r.u32()? {
+                let name = r.text()?;
+                let kind = if r.u32()? == 0 {
+                    PartKind::Mesh
+                } else {
+                    PartKind::Curves
+                };
+                out.deleted.push((name, kind));
+            }
+        }
+        if !r.0.is_empty() {
+            for _ in 0..r.u32()? {
+                let name = r.text()?;
+                let kind = if r.u32()? == 0 {
+                    PartKind::Mesh
+                } else {
+                    PartKind::Curves
+                };
+                out.actor_hidden.push((name, kind));
             }
         }
         Ok(out)
@@ -479,16 +532,61 @@ fn refresh_object(engine: &mut NativeEngine, object: Handle, round: &Round) -> D
 /// The process-wide evaluator installed into `ba-core`.
 pub struct ActorHost;
 
+/// `OB` addresses linked into any scene's collection hierarchy (or legacy base list).
+pub(super) fn scene_object_olds(blend: &ba_blend::Blend<'_>) -> HashSet<u64> {
+    let mut objects = HashSet::new();
+    for scene in blend.ids("SC") {
+        if let Some(root) = scene.follow("master_collection") {
+            let mut pending = vec![root];
+            let mut visited = HashSet::new();
+            while let Some(collection) = pending.pop() {
+                if !visited.insert(collection.old()) {
+                    continue;
+                }
+                for link in collection.list("gobject") {
+                    let ob = link.ptr("ob");
+                    if ob != 0 {
+                        objects.insert(ob);
+                    }
+                }
+                for child in collection.list("children") {
+                    if let Some(sub) = child
+                        .follow("collection")
+                        .or_else(|| blend.get(child.ptr("collection")))
+                    {
+                        pending.push(sub);
+                    }
+                }
+            }
+        } else if scene.field("base").is_some() {
+            for base in scene.list("base") {
+                let ob = base.ptr("object");
+                if ob != 0 {
+                    objects.insert(ob);
+                }
+            }
+        }
+    }
+    objects
+}
+
+/// Unlinked library reference shadows (`id.lib != 0` and not in any scene collection)
+/// exist only as `IDOverrideLibrary.reference` targets and must not be evaluated.
+pub(super) fn is_library_shadow(object: ba_blend::Value<'_>, in_scene: &HashSet<u64>) -> bool {
+    object.ptr("id.lib") != 0 && !in_scene.contains(&object.old())
+}
+
 impl FrameEvaluator for ActorHost {
     fn apply(&self, engine: &mut NativeEngine) -> DomResult<()> {
+        let in_scene = scene_object_olds(engine.document());
         // Refreshing one actor may add and remove part objects.
         let bound: Vec<_> = engine
             .items(Kind::Object)
             .into_iter()
             .filter(|&object| {
-                engine
-                    .value(object)
-                    .is_ok_and(|value| frame_data::binding(value).is_some())
+                engine.value(object).is_ok_and(|value| {
+                    !is_library_shadow(value, &in_scene) && frame_data::binding(value).is_some()
+                })
             })
             .collect();
         let round = Round::new(Need::Scene);
@@ -530,8 +628,12 @@ fn sample_at(
     round: &Round,
     only: Option<&[u64]>,
 ) -> DomResult<DeformSample> {
+    let in_scene = scene_object_olds(blend);
     let mut out = DeformSample::new();
     for object in blend.ids("OB") {
+        if is_library_shadow(object, &in_scene) {
+            continue;
+        }
         let Some(bytes) = frame_data::binding(object) else {
             continue;
         };
@@ -594,11 +696,15 @@ const CAPTURED_BAKE_MAGIC: &[u8; 8] = b"BAAF0001";
 
 /// Names of all scene objects carrying a `ba_actor` binding, in document order.
 pub fn bound_entities(engine: &NativeEngine) -> Vec<String> {
+    let in_scene = scene_object_olds(engine.document());
     engine
         .items(Kind::Object)
         .into_iter()
         .filter_map(|object| {
             let value = engine.value(object).ok()?;
+            if is_library_shadow(value, &in_scene) {
+                return None;
+            }
             frame_data::binding(value)?;
             Some(value.id_name().to_owned())
         })
@@ -876,8 +982,15 @@ pub fn write_scene_extensions(
 /// loaded extensions, discovered local `extension.toml` manifests, and the
 /// `.blend`'s stored `ba_extensions` `Scene` IDProperty.
 pub fn required_extensions(engine: &NativeEngine) -> Vec<ExtRequirement> {
+    let in_scene = scene_object_olds(engine.document());
     let mut eval_ids = std::collections::BTreeSet::new();
     for object in engine.items(Kind::Object) {
+        if engine
+            .value(object)
+            .is_ok_and(|value| is_library_shadow(value, &in_scene))
+        {
+            continue;
+        }
         if let Ok(Some(binding)) = read_binding(engine, object)
             && !binding.eval_id.is_empty()
         {
@@ -970,9 +1083,13 @@ pub fn record_scene_extensions(engine: &mut NativeEngine) -> DomResult<()> {
 /// skips a missing extension — fails loudly with the exact entity, evaluator,
 /// extension ID, target triple, and remediation command.
 pub fn verify_bound_evaluators(engine: &NativeEngine) -> DomResult<()> {
+    let in_scene = scene_object_olds(engine.document());
     let stored = read_scene_extensions(engine);
     let mut missing = Vec::new();
     for object in engine.items(Kind::Object) {
+        if is_library_shadow(engine.value(object)?, &in_scene) {
+            continue;
+        }
         let Some(binding) = read_binding(engine, object)? else {
             continue;
         };
@@ -1666,10 +1783,154 @@ pub(crate) fn sample_doc_deforming_mesh(
     }
     Ok(DeformingMeshData::new(triangles, frames))
 }
+pub(super) fn object_is_hidden(engine: &NativeEngine, object: Handle) -> DomResult<bool> {
+    let render = engine
+        .get_json(object, "hide_render")?
+        .as_bool()
+        .unwrap_or(false);
+    if render {
+        return Ok(true);
+    }
+    Ok(engine
+        .get_json(object, "hide_viewport")?
+        .as_bool()
+        .unwrap_or(false))
+}
+
+pub(super) fn set_hide_flags(engine: &mut NativeEngine, object: Handle, hidden: bool) -> DomResult<()> {
+    engine.set_json(object, "hide_viewport", serde_json::Value::Bool(hidden))?;
+    engine.set_json(object, "hide_render", serde_json::Value::Bool(hidden))
+}
+
+/// Find the bound actor that owns `object` as one of its parts, if any.
+fn find_owning_actor(
+    engine: &NativeEngine,
+    object: Handle,
+) -> DomResult<Option<(Handle, Binding, usize)>> {
+    let target = object.old();
+    if let Some(parent) = engine.ptr(object, "parent")?
+        && let Some(binding) = read_binding(engine, parent)?
+    {
+        let resolved = parts::resolve(engine.document(), parent.old(), &binding);
+        if let Some(index) = resolved.iter().position(|&o| o == Some(target)) {
+            return Ok(Some((parent, binding, index)));
+        }
+    }
+    let in_scene = scene_object_olds(engine.document());
+    for candidate in engine.items(Kind::Object) {
+        if is_library_shadow(engine.value(candidate)?, &in_scene) {
+            continue;
+        }
+        let Some(binding) = read_binding(engine, candidate)? else {
+            continue;
+        };
+        let resolved = parts::resolve(engine.document(), candidate.old(), &binding);
+        if let Some(index) = resolved.iter().position(|&o| o == Some(target)) {
+            return Ok(Some((candidate, binding, index)));
+        }
+    }
+    Ok(None)
+}
+
+/// Actor-aware object deletion:
+/// - Deleting a bound actor removes its parts along with it (like `ba_actor_unbind(..., keep_parts=0)`).
+/// - Deleting an actor part records it in the actor's binding so later frames leave it out until
+///   the evaluator stops sending it.
+///
+/// Returns `Ok(true)` if handled, `Ok(false)` for an ordinary non-actor object.
+pub(crate) fn delete_object(engine: &mut NativeEngine, object: Handle) -> DomResult<bool> {
+    if let Some(binding) = read_binding(engine, object)? {
+        let held = parts::find(engine, object, &binding);
+        for part in held.into_iter().flatten() {
+            parts::remove(engine, part)?;
+        }
+        engine.remove_object_unlinking(object)?;
+        return Ok(true);
+    }
+    if let Some((actor, mut binding, index)) = find_owning_actor(engine, object)? {
+        let part = binding.parts.remove(index);
+        let key = (part.name, part.kind);
+        if !binding.deleted.contains(&key) {
+            binding.deleted.push(key.clone());
+        }
+        binding.actor_hidden.retain(|item| item != &key);
+        write_binding(engine, actor, &binding)?;
+        if let Some(data) = engine.ptr(object, "data")? {
+            parts::remove(engine, (object, data))?;
+        } else {
+            engine.remove_object_unlinking(object)?;
+        }
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Actor-aware visibility change:
+/// - Hiding a bound actor hides its currently visible parts and remembers which ones it hid.
+/// - Showing a bound actor shows only the parts it hid (preserving parts hidden by the scene or evaluator).
+/// - Explicitly hiding or showing an individual part takes it out of `actor_hidden`.
+pub(crate) fn set_object_hidden(
+    engine: &mut NativeEngine,
+    object: Handle,
+    hidden: bool,
+) -> DomResult<()> {
+    set_hide_flags(engine, object, hidden)?;
+    if let Some(mut binding) = read_binding(engine, object)? {
+        let held = parts::find(engine, object, &binding);
+        if hidden {
+            for (part, slot) in binding.parts.iter().zip(held) {
+                let Some((part_obj, _)) = slot else {
+                    continue;
+                };
+                if !object_is_hidden(engine, part_obj)? {
+                    set_hide_flags(engine, part_obj, true)?;
+                    let key = (part.name.clone(), part.kind);
+                    if !binding.actor_hidden.contains(&key) {
+                        binding.actor_hidden.push(key);
+                    }
+                }
+            }
+            write_binding(engine, object, &binding)?;
+        } else {
+            for (part, slot) in binding.parts.iter().zip(held) {
+                let Some((part_obj, _)) = slot else {
+                    continue;
+                };
+                let key = (part.name.clone(), part.kind);
+                if binding.actor_hidden.contains(&key) {
+                    if part.hidden == Some(true) {
+                        engine.set_json(part_obj, "hide_viewport", serde_json::Value::Bool(false))?;
+                        engine.set_json(part_obj, "hide_render", serde_json::Value::Bool(true))?;
+                    } else {
+                        set_hide_flags(engine, part_obj, false)?;
+                    }
+                }
+            }
+            binding.actor_hidden.clear();
+            write_binding(engine, object, &binding)?;
+        }
+    } else if let Some((actor, mut binding, index)) = find_owning_actor(engine, object)? {
+        let key = (binding.parts[index].name.clone(), binding.parts[index].kind);
+        let before = binding.actor_hidden.len();
+        binding.actor_hidden.retain(|item| item != &key);
+        if binding.actor_hidden.len() != before {
+            write_binding(engine, actor, &binding)?;
+        }
+    }
+    Ok(())
+}
+
 /// Names of the objects an actor owns, for callers that must not edit them.
 pub fn actor_part_objects(engine: &NativeEngine) -> std::result::Result<HashSet<String>, String> {
+    let in_scene = scene_object_olds(engine.document());
     let mut names = HashSet::new();
     for object in engine.items(Kind::Object) {
+        if engine
+            .value(object)
+            .is_ok_and(|value| is_library_shadow(value, &in_scene))
+        {
+            continue;
+        }
         if let Some(binding) = read_binding(engine, object).map_err(|e| e.message)? {
             for (object, _) in parts::find(engine, object, &binding).into_iter().flatten() {
                 names.insert(engine.value(object).map_err(|e| e.message)?.id_name().to_owned());
@@ -1698,6 +1959,7 @@ mod tests {
                 topology: 3,
                 extras: 4,
                 hidden: Some(true),
+                look: Some(11),
             }],
             bake: Some(bake::Bake {
                 path: "/tmp/a.bsc".into(),
@@ -1706,14 +1968,36 @@ mod tests {
                 first: -3,
                 last: 9,
             }),
+            deleted: vec![("Hat".into(), PartKind::Mesh)],
+            actor_hidden: vec![("Body".into(), PartKind::Curves)],
         };
         let bytes = binding.encode();
         assert_eq!(Binding::decode(&bytes).unwrap(), binding);
         assert!(Binding::decode(&bytes[..bytes.len() - 1]).is_err());
-        // Bindings from before parts told whether they are hidden end five bytes earlier.
-        let mut old = binding;
-        old.parts[0].hidden = None;
-        assert_eq!(Binding::decode(&bytes[..bytes.len() - 5]).unwrap(), old);
+
+        // Old format without deleted/actor_hidden/look/hidden still decodes cleanly.
+        let empty_lists = Binding {
+            deleted: Vec::new(),
+            actor_hidden: Vec::new(),
+            ..binding.clone()
+        };
+        let empty_bytes = empty_lists.encode();
+        assert_eq!(
+            Binding::decode(&empty_bytes[..empty_bytes.len() - 8]).unwrap(),
+            empty_lists
+        );
+        let mut pre_look = empty_lists.clone();
+        pre_look.parts[0].look = None;
+        assert_eq!(
+            Binding::decode(&empty_bytes[..empty_bytes.len() - 20]).unwrap(),
+            pre_look
+        );
+        let mut pre_hidden = pre_look;
+        pre_hidden.parts[0].hidden = None;
+        assert_eq!(
+            Binding::decode(&empty_bytes[..empty_bytes.len() - 25]).unwrap(),
+            pre_hidden
+        );
     }
 
     /// Runs a round that needs `wanted` and says how many of them were not there any more.
