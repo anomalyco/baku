@@ -13,7 +13,8 @@ const CLUMP_BINS: u32 = 8u;
 const GRID_MASS_SCALE: f32 = 1024.0;
 const GRID_POS_SCALE: f32 = 1024.0;
 const GRID_VEL_SCALE: f32 = 256.0;
-const CONTACT_DELTA_SCALE: f32 = 4000000.0;
+const CONTACT_DELTA_SCALE: f32 = 64000000.0;
+const CONTACT_WEIGHT_SCALE: f32 = 1024.0;
 
 struct Params {
     gravity_h: vec4f,    // xyz = gravity, w = h
@@ -1349,7 +1350,9 @@ fn solve_strand_substep(sid: u32, t0: f32, t1: f32, vel_reset: bool, is_last: bo
                                 state[i0].prev_pos.w += pen * c0;
                                 if state[i0].ang_vel.w < 0.5 {
                                     state[i0].vel = vec4f(sh.normal, dot(na, sh.normal));
-                                    state[i0].ang_vel = vec4f(sh.velocity, 1.0);
+                                    state[i0].ang_vel = vec4f(sh.velocity, 2.0);
+                                } else if c0 > 0.1 {
+                                    state[i0].ang_vel.w = 2.0;
                                 }
                             }
                             if w1 > 0.0 {
@@ -1358,7 +1361,9 @@ fn solve_strand_substep(sid: u32, t0: f32, t1: f32, vel_reset: bool, is_last: bo
                                 state[i1].prev_pos.w += pen * c1;
                                 if state[i1].ang_vel.w < 0.5 {
                                     state[i1].vel = vec4f(sh.normal, dot(nb, sh.normal));
-                                    state[i1].ang_vel = vec4f(sh.velocity, 1.0);
+                                    state[i1].ang_vel = vec4f(sh.velocity, 2.0);
+                                } else if c1 > 0.1 {
+                                    state[i1].ang_vel.w = 2.0;
                                 }
                             }
                             iter_hit = true;
@@ -1448,9 +1453,7 @@ fn solve_strand_substep(sid: u32, t0: f32, t1: f32, vel_reset: bool, is_last: bo
             let cn = state[idx].vel.xyz;
             let cv = state[idx].ang_vel.xyz;
             let un = dot(nv - cv, cn);
-            if un < 0.0 {
-                nv -= cn * un;
-            }
+            nv -= cn * un;
             contacts += 1i;
         }
         state[idx].vel = vec4f(nv, 0.0);
@@ -1616,7 +1619,7 @@ fn seg_hash_build(@builtin(global_invocation_id) id: vec3u) {
     }
     let inv_cell = 1.0 / params.self_col.x;
     let mask = params.prim_counts.w - 1u;
-    let mid = (state[idx].pos.xyz + state[idx + 1u].pos.xyz) * 0.5;
+    let mid = (state[idx].pos.xyz + state[idx + 1u].pos.xyz + state[idx].prev_pos.xyz + state[idx + 1u].prev_pos.xyz) * 0.25;
     let ix = i32(floor(mid.x * inv_cell));
     let iy = i32(floor(mid.y * inv_cell));
     let iz = i32(floor(mid.z * inv_cell));
@@ -1625,13 +1628,24 @@ fn seg_hash_build(@builtin(global_invocation_id) id: vec3u) {
     atomicStore(&grid[next_off + idx], prev);
 }
 
-fn acc_contact_delta(acc_off: u32, v: u32, dv: vec3f) {
+fn eff_inv_mass(idx: u32, m_scale: f32, h2: f32) -> f32 {
+    let r = rest[idx];
+    if r.inv_mass == 0.0 {
+        return 0.0;
+    }
+    let m_eff = max(r.stiff.z * m_scale, 1e-20) * (1.0 + h2 * r.omega0.w);
+    return 1.0 / m_eff;
+}
+
+fn acc_contact_delta(acc_off: u32, v: u32, dv: vec3f, weight: f32) {
+    let wi = i32(max(round(weight * CONTACT_WEIGHT_SCALE), 1.0));
+    let wf = f32(wi) / CONTACT_WEIGHT_SCALE;
     let base = acc_off + v * 4u;
-    let c = clamp(dv, vec3f(-10.0), vec3f(10.0));
+    let c = clamp(dv * wf, vec3f(-1.0), vec3f(1.0));
     atomicAdd(&grid[base], i32(round(c.x * CONTACT_DELTA_SCALE)));
     atomicAdd(&grid[base + 1u], i32(round(c.y * CONTACT_DELTA_SCALE)));
     atomicAdd(&grid[base + 2u], i32(round(c.z * CONTACT_DELTA_SCALE)));
-    atomicAdd(&grid[base + 3u], 1i);
+    atomicAdd(&grid[base + 3u], wi);
 }
 
 @compute @workgroup_size(128)
@@ -1657,6 +1671,8 @@ fn seg_contact_solve(@builtin(global_invocation_id) id: vec3u) {
     let acc_off = params.self_layout.z;
     let mu_s = params.contact.y;
     let mu_k = params.contact.z;
+    let h = params.gravity_h.w;
+    let h2 = h * h;
 
     let a0 = state[ia].pos.xyz;
     let a1 = state[ia + 1u].pos.xyz;
@@ -1664,10 +1680,13 @@ fn seg_contact_solve(@builtin(global_invocation_id) id: vec3u) {
     let pa1 = state[ia + 1u].prev_pos.xyz;
     let ra0 = max(rest[ia].radius, cr);
     let ra1 = max(rest[ia + 1u].radius, cr);
-    let wa0 = rest[ia].inv_mass;
-    let wa1 = rest[ia + 1u].inv_mass;
+    let max_ra = max(ra0, ra1);
+    let a_lo = min(min(a0, a1), min(pa0, pa1)) - vec3f(max_ra + 1e-5);
+    let a_hi = max(max(a0, a1), max(pa0, pa1)) + vec3f(max_ra + 1e-5);
+    let wa0_raw = eff_inv_mass(ia, st_a.pad1, h2);
+    let wa1_raw = eff_inv_mass(ia + 1u, st_a.pad1, h2);
 
-    let mid = (a0 + a1) * 0.5;
+    let mid = (a0 + a1 + pa0 + pa1) * 0.25;
     let ix = i32(floor(mid.x * inv_cell));
     let iy = i32(floor(mid.y * inv_cell));
     let iz = i32(floor(mid.z * inv_cell));
@@ -1693,50 +1712,130 @@ fn seg_contact_solve(@builtin(global_invocation_id) id: vec3u) {
                     }
                     let b0 = state[ib].pos.xyz;
                     let b1 = state[ib + 1u].pos.xyz;
-                    let mid_b = (b0 + b1) * 0.5;
+                    let pb0 = state[ib].prev_pos.xyz;
+                    let pb1 = state[ib + 1u].prev_pos.xyz;
+                    let mid_b = (b0 + b1 + pb0 + pb1) * 0.25;
                     if i32(floor(mid_b.x * inv_cell)) != cx ||
                        i32(floor(mid_b.y * inv_cell)) != cy ||
                        i32(floor(mid_b.z * inv_cell)) != cz {
                         continue;
                     }
-                    let pb0 = state[ib].prev_pos.xyz;
-                    let pb1 = state[ib + 1u].prev_pos.xyz;
                     let rb0 = max(rest[ib].radius, cr);
                     let rb1 = max(rest[ib + 1u].radius, cr);
+                    let max_rb = max(rb0, rb1);
+                    let b_lo = min(min(b0, b1), min(pb0, pb1)) - vec3f(max_rb);
+                    let b_hi = max(max(b0, b1), max(pb0, pb1)) + vec3f(max_rb);
+                    if a_hi.x < b_lo.x || a_lo.x > b_hi.x ||
+                       a_hi.y < b_lo.y || a_lo.y > b_hi.y ||
+                       a_hi.z < b_lo.z || a_lo.z > b_hi.z {
+                        continue;
+                    }
 
                     let sp = closest_points_segments(a0, a1, b0, b1);
+                    let sp0 = closest_points_segments(pa0, pa1, pb0, pb1);
                     let min_d = mix(ra0, ra1, sp.s) + mix(rb0, rb1, sp.t);
                     let d_curr = sp.cp - sp.cq;
-                    let d_prev = mix(pa0, pa1, sp.s) - mix(pb0, pb1, sp.t);
+                    let d_prev0 = sp0.cp - sp0.cq;
 
                     var pen = 0.0;
                     var n = vec3f(0.0, 0.0, 1.0);
                     var hit = false;
-                    if dot(d_prev, d_curr) < 0.0 {
-                        let dd = d_curr - d_prev;
-                        let tau = clamp(-dot(d_prev, dd) / max(dot(dd, dd), 1e-20), 0.0, 1.0);
-                        let d_min = d_prev + dd * tau;
-                        if dot(d_min, d_min) <= min_d * min_d {
-                            n = safe_unit(d_prev, vec3f(0.0, 0.0, 1.0));
-                            pen = min_d - dot(d_curr, n);
-                            hit = pen > 0.0;
+                    let da0 = pa1 - pa0;
+                    let db0 = pb1 - pb0;
+                    let da1 = a1 - a0;
+                    let db1 = b1 - b0;
+                    let m0 = cross(da0, db0);
+                    let m1 = cross(da1, db1);
+                    let lp0 = dot(da0, da0) * dot(db0, db0);
+                    let lp1 = dot(da1, da1) * dot(db1, db1);
+                    if dot(m0, m0) > 1e-8 * lp0 && dot(m1, m1) > 1e-8 * lp1 {
+                        var u0 = normalize(m0);
+                        var u1 = normalize(m1);
+                        if dot(u0, u1) < 0.0 {
+                            u1 = -u1;
+                        }
+                        var h0 = dot(d_prev0, u0);
+                        if h0 < 0.0 {
+                            u0 = -u0;
+                            u1 = -u1;
+                            h0 = -h0;
+                        }
+                        let h1 = dot(d_curr, u1);
+                        if h0 > 1e-9 && h1 < 0.0 {
+                            let tau = clamp(h0 / (h0 - h1), 0.0, 1.0);
+                            let spm = closest_points_segments(mix(pa0, a0, tau), mix(pa1, a1, tau), mix(pb0, b0, tau), mix(pb1, b1, tau));
+                            let pad_m = mix(ra0, ra1, spm.s) + mix(rb0, rb1, spm.t) + 1e-5;
+                            let dm = spm.cp - spm.cq;
+                            var crossed = dot(dm, dm) <= pad_m * pad_m;
+                            if !crossed {
+                                let um = safe_unit(mix(u0, u1, tau), u1);
+                                let hm = dot(dm, um);
+                                let tau2 = clamp(
+                                    select(
+                                        tau * h0 / max(h0 - hm, 1e-12),
+                                        tau + (1.0 - tau) * hm / max(hm - h1, 1e-12),
+                                        hm > 0.0,
+                                    ),
+                                    0.0,
+                                    1.0,
+                                );
+                                let spm2 = closest_points_segments(mix(pa0, a0, tau2), mix(pa1, a1, tau2), mix(pb0, b0, tau2), mix(pb1, b1, tau2));
+                                let pad_m2 = mix(ra0, ra1, spm2.s) + mix(rb0, rb1, spm2.t) + 1e-5;
+                                let dm2 = spm2.cp - spm2.cq;
+                                crossed = dot(dm2, dm2) <= pad_m2 * pad_m2;
+                            }
+                            if crossed {
+                                n = u1;
+                                pen = min_d - h1;
+                                hit = pen > 0.0;
+                            }
+                        }
+                    } else if dot(d_prev0, d_curr) < 0.0 {
+                        let np_dir = safe_unit(d_prev0, vec3f(0.0, 0.0, 1.0));
+                        let h0 = dot(d_prev0, np_dir);
+                        let h1 = dot(d_curr, np_dir);
+                        if h0 > 1e-9 && h1 < 0.0 {
+                            let tau = clamp(h0 / (h0 - h1), 0.0, 1.0);
+                            let spm = closest_points_segments(mix(pa0, a0, tau), mix(pa1, a1, tau), mix(pb0, b0, tau), mix(pb1, b1, tau));
+                            let pad_m = mix(ra0, ra1, spm.s) + mix(rb0, rb1, spm.t) + 1e-5;
+                            let dm = spm.cp - spm.cq;
+                            if dot(dm, dm) <= pad_m * pad_m {
+                                n = np_dir;
+                                pen = min_d - h1;
+                                hit = pen > 0.0;
+                            }
                         }
                     }
                     if !hit {
                         let dist2 = dot(d_curr, d_curr);
                         if dist2 < min_d * min_d {
-                            let dist = sqrt(dist2);
-                            n = select(safe_unit(d_prev, vec3f(0.0, 0.0, 1.0)), d_curr / dist, dist > 1e-8);
-                            pen = min_d - dist;
-                            hit = true;
+                            if dot(d_prev0, d_prev0) > 1e-16 && dot(d_prev0, d_curr) < 0.0 {
+                                n = safe_unit(d_prev0, vec3f(0.0, 0.0, 1.0));
+                                pen = min_d - dot(d_curr, n);
+                            } else {
+                                let dist = sqrt(dist2);
+                                n = select(safe_unit(d_prev0, vec3f(0.0, 0.0, 1.0)), d_curr / dist, dist > 1e-8);
+                                pen = min_d - dist;
+                            }
+                            hit = pen > 0.0;
                         }
                     }
                     if !hit {
                         continue;
                     }
 
-                    let wb0 = rest[ib].inv_mass;
-                    let wb1 = rest[ib + 1u].inv_mass;
+                    let st_b = strands[sid_b];
+                    let wb0_raw = eff_inv_mass(ib, st_b.pad1, h2);
+                    let wb1_raw = eff_inv_mass(ib + 1u, st_b.pad1, h2);
+                    let w_max = max(max(wa0_raw, wa1_raw), max(wb0_raw, wb1_raw));
+                    if w_max <= 0.0 {
+                        continue;
+                    }
+                    let inv_wm = 1.0 / w_max;
+                    let wa0 = wa0_raw * inv_wm;
+                    let wa1 = wa1_raw * inv_wm;
+                    let wb0 = wb0_raw * inv_wm;
+                    let wb1 = wb1_raw * inv_wm;
                     let ca0 = 1.0 - sp.s;
                     let ca1 = sp.s;
                     let cb0 = 1.0 - sp.t;
@@ -1745,6 +1844,7 @@ fn seg_contact_solve(@builtin(global_invocation_id) id: vec3u) {
                     if denom <= 1e-12 {
                         continue;
                     }
+                    let d_prev = mix(pa0, pa1, sp.s) - mix(pb0, pb1, sp.t);
                     let rel = d_curr - d_prev;
                     let rel_t = rel - n * dot(rel, n);
                     let rt_len = length(rel_t);
@@ -1758,16 +1858,16 @@ fn seg_contact_solve(@builtin(global_invocation_id) id: vec3u) {
                     }
                     let dp = (n * pen + fric) / denom;
                     if wa0 > 0.0 && ca0 > 1e-5 {
-                        acc_contact_delta(acc_off, ia, dp * (wa0 * ca0));
+                        acc_contact_delta(acc_off, ia, dp * (wa0 * ca0), ca0);
                     }
                     if wa1 > 0.0 && ca1 > 1e-5 {
-                        acc_contact_delta(acc_off, ia + 1u, dp * (wa1 * ca1));
+                        acc_contact_delta(acc_off, ia + 1u, dp * (wa1 * ca1), ca1);
                     }
                     if wb0 > 0.0 && cb0 > 1e-5 {
-                        acc_contact_delta(acc_off, ib, -dp * (wb0 * cb0));
+                        acc_contact_delta(acc_off, ib, -dp * (wb0 * cb0), cb0);
                     }
                     if wb1 > 0.0 && cb1 > 1e-5 {
-                        acc_contact_delta(acc_off, ib + 1u, -dp * (wb1 * cb1));
+                        acc_contact_delta(acc_off, ib + 1u, -dp * (wb1 * cb1), cb1);
                     }
                     hits += 1i;
                 }
@@ -1789,11 +1889,11 @@ fn seg_contact_apply(@builtin(global_invocation_id) id: vec3u) {
         return;
     }
     let base = params.self_layout.z + idx * 4u;
-    let cnt = atomicLoad(&grid[base + 3u]);
-    if cnt <= 0i || rest[idx].inv_mass == 0.0 {
+    let wsum = atomicLoad(&grid[base + 3u]);
+    if wsum <= 0i || rest[idx].inv_mass == 0.0 {
         return;
     }
-    let inv = 1.0 / (CONTACT_DELTA_SCALE * f32(cnt));
+    let inv = CONTACT_WEIGHT_SCALE / (CONTACT_DELTA_SCALE * f32(wsum));
     let delta = vec3f(
         f32(atomicLoad(&grid[base])) * inv,
         f32(atomicLoad(&grid[base + 1u])) * inv,
@@ -1802,15 +1902,82 @@ fn seg_contact_apply(@builtin(global_invocation_id) id: vec3u) {
     var p = state[idx].pos.xyz + delta;
     let prev_p = state[idx].prev_pos.xyz;
     let has_colliders = params.prim_counts.x > 0u || params.prim_counts.y > 0u || (params.counts.w & 4u) != 0u;
+    var clamped = false;
+    var cn = vec3f(0.0);
+    var cv = vec3f(0.0);
     if has_colliders {
         let clear = rest[idx].radius + params.contact.x;
         let hit = query_contact(prev_p, p, clear, params.interact1.z, params.interact1.w);
         if hit.gap < 0.0 {
             p += hit.normal * (-hit.gap);
+            clamped = true;
+            cn = hit.normal;
+            cv = hit.velocity;
         }
     }
     state[idx].pos = vec4f(p, state[idx].pos.w);
-    state[idx].vel = vec4f((p - prev_p) / params.gravity_h.w, 0.0);
+    var nv = (p - prev_p) / params.gravity_h.w;
+    if clamped {
+        nv -= cn * dot(nv - cv, cn);
+    }
+    state[idx].vel = vec4f(nv, 0.0);
+}
+
+@compute @workgroup_size(64)
+fn seg_contact_ftl(@builtin(global_invocation_id) id: vec3u) {
+    let sid = id.y * (params.self_layout.w * 64u) + id.x;
+    if sid >= params.counts.x {
+        return;
+    }
+    if (params.counts.w & 8u) != 0u && atomicLoad(&grid[params.grid_layout.z + 6u]) != 0i {
+        return;
+    }
+    let st = strands[sid];
+    let start = st.offset;
+    let len = st.len;
+    let acc_off = params.self_layout.z;
+    var touched = false;
+    for (var i = 1u; i < len; i++) {
+        if atomicLoad(&grid[acc_off + (start + i) * 4u + 3u]) > 0i {
+            touched = true;
+            break;
+        }
+    }
+    if !touched {
+        return;
+    }
+    let h = params.gravity_h.w;
+    let has_colliders = params.prim_counts.x > 0u || params.prim_counts.y > 0u || (params.counts.w & 4u) != 0u;
+    let t0 = params.interact1.z;
+    let t1 = params.interact1.w;
+    for (var i = 1u; i < len; i++) {
+        let idx = start + i;
+        let l = rest[idx].rest_len;
+        let a = state[idx - 1u].pos.xyz;
+        let p = state[idx].pos.xyz;
+        let fb = qrot_z(state[idx - 1u].quat);
+        var pf = a + safe_unit(p - a, fb) * l;
+        let prev_p = state[idx].prev_pos.xyz;
+        var clamped = false;
+        var cn = vec3f(0.0);
+        var cv = vec3f(0.0);
+        if has_colliders {
+            let clear = rest[idx].radius + params.contact.x;
+            let hit = query_contact(prev_p, pf, clear, t0, t1);
+            if hit.gap < 0.0 {
+                pf += hit.normal * (-hit.gap);
+                clamped = true;
+                cn = hit.normal;
+                cv = hit.velocity;
+            }
+        }
+        state[idx].pos = vec4f(pf, state[idx].pos.w);
+        var nv = (pf - prev_p) / h;
+        if clamped {
+            nv -= cn * dot(nv - cv, cn);
+        }
+        state[idx].vel = vec4f(nv, 0.0);
+    }
 }
 
 @compute @workgroup_size(128)
@@ -1834,7 +2001,7 @@ fn seg_contact_align(@builtin(global_invocation_id) id: vec3u) {
     state[idx].quat = qswing_z(q_raw, safe_unit(b - a, qrot_z(q_raw)));
     let prev_b = state[idx + 1u].prev_pos.xyz;
     let disp = length(b - prev_b);
-    let speed = disp / params.gravity_h.w;
+    let speed = length(state[idx + 1u].vel.xyz);
     atomicMax(&grid[doff + 2u], bitcast<i32>(max(disp, 0.0)));
     atomicMax(&grid[doff + 3u], bitcast<i32>(max(speed, 0.0)));
 
@@ -2073,32 +2240,25 @@ fn wg_project_edge(e: u32) {
     wg_pos[e + 1u] = vec4f(x1 - corr * w1, wg_pos[e + 1u].w);
 }
 
-fn wg_seg_collide_edge(e: u32, t0: f32, t1: f32, h: f32, margin: f32, mu_s: f32, mu_k: f32) -> bool {
-    let a = wg_pos[e].xyz;
-    let b = wg_pos[e + 1u].xyz;
-    let pa = wg_prev_pos[e].xyz;
-    let pb = wg_prev_pos[e + 1u].xyz;
-    let sh = query_segment_contact(pa, pb, a, b, wg_rest[e].y + margin, wg_rest[e + 1u].y + margin, t0, t1);
-    if sh.gap >= 0.0 {
-        return false;
-    }
-    let pen = -sh.gap;
+fn wg_apply_seg_plane(e: u32, a: vec3f, b: vec3f, seg_s: f32, normal: vec3f, velocity: vec3f, pen: f32) -> bool {
     let w0 = wg_rest[e].z;
     let w1 = wg_rest[e + 1u].z;
-    let c1 = select(sh.s, max(sh.s, 0.05), w0 == 0.0);
+    let c1 = select(seg_s, max(seg_s, 0.05), w0 == 0.0);
     let c0 = 1.0 - c1;
     let denom = w0 * c0 * c0 + w1 * c1 * c1;
     if denom <= 1e-12 {
         return false;
     }
-    let delta = sh.normal * (pen / denom);
+    let delta = normal * (pen / denom);
     if w0 > 0.0 {
         let na = a + delta * (w0 * c0);
         wg_pos[e] = vec4f(na, wg_pos[e].w);
         wg_prev_pos[e].w += pen * c0;
         if wg_ang_vel[e].w < 0.5 {
-            wg_vel[e] = vec4f(sh.normal, dot(na, sh.normal));
-            wg_ang_vel[e] = vec4f(sh.velocity, 1.0);
+            wg_vel[e] = vec4f(normal, dot(na, normal));
+            wg_ang_vel[e] = vec4f(velocity, 2.0);
+        } else if c0 > 0.1 {
+            wg_ang_vel[e].w = 2.0;
         }
     }
     if w1 > 0.0 {
@@ -2106,8 +2266,10 @@ fn wg_seg_collide_edge(e: u32, t0: f32, t1: f32, h: f32, margin: f32, mu_s: f32,
         wg_pos[e + 1u] = vec4f(nb, wg_pos[e + 1u].w);
         wg_prev_pos[e + 1u].w += pen * c1;
         if wg_ang_vel[e + 1u].w < 0.5 {
-            wg_vel[e + 1u] = vec4f(sh.normal, dot(nb, sh.normal));
-            wg_ang_vel[e + 1u] = vec4f(sh.velocity, 1.0);
+            wg_vel[e + 1u] = vec4f(normal, dot(nb, normal));
+            wg_ang_vel[e + 1u] = vec4f(velocity, 2.0);
+        } else if c1 > 0.1 {
+            wg_ang_vel[e + 1u].w = 2.0;
         }
     }
     return true;
@@ -2183,6 +2345,16 @@ fn wg_substep(
         }
         workgroupBarrier();
 
+        var seg_active = false;
+        var seg_n = vec3f(0.0);
+        var seg_v = vec3f(0.0);
+        var seg_d = 0.0;
+        var seg_s = 0.5;
+        var seg2_active = false;
+        var seg2_n = vec3f(0.0);
+        var seg2_v = vec3f(0.0);
+        var seg2_d = 0.0;
+        var seg2_s = 0.5;
         for (var it = 0u; it < params.counts.z; it++) {
             if i == 0u {
                 atomicStore(&wg_hit, 0u);
@@ -2205,16 +2377,51 @@ fn wg_substep(
             }
             workgroupBarrier();
 
-            if i < n_edges && (i & 1u) == 0u {
-                if wg_seg_collide_edge(i, t0, t1, h, margin, mu_s, mu_k) {
-                    local_hit = true;
+            for (var par = 0u; par < 2u; par++) {
+                if i < n_edges && (i & 1u) == par {
+                    let a = wg_pos[i].xyz;
+                    let b = wg_pos[i + 1u].xyz;
+                    if it == 0u {
+                        let sh = query_segment_contact(wg_prev_pos[i].xyz, wg_prev_pos[i + 1u].xyz, a, b, wg_rest[i].y + margin, wg_rest[i + 1u].y + margin, t0, t1);
+                        if sh.gap < 0.0 {
+                            seg_active = true;
+                            seg_n = sh.normal;
+                            seg_v = sh.velocity;
+                            seg_s = sh.s;
+                            seg_d = dot(mix(a, b, sh.s), sh.normal) - sh.gap;
+                            if wg_apply_seg_plane(i, a, b, sh.s, sh.normal, sh.velocity, -sh.gap) {
+                                local_hit = true;
+                            }
+                        }
+                    } else if seg_active {
+                        var ca_p = a;
+                        var cb_p = b;
+                        if it == 1u {
+                            let sh2 = query_segment_contact(wg_prev_pos[i].xyz, wg_prev_pos[i + 1u].xyz, ca_p, cb_p, wg_rest[i].y + margin, wg_rest[i + 1u].y + margin, t0, t1);
+                            if sh2.gap < 0.0 {
+                                seg2_active = true;
+                                seg2_n = sh2.normal;
+                                seg2_v = sh2.velocity;
+                                seg2_s = sh2.s;
+                                seg2_d = dot(mix(ca_p, cb_p, sh2.s), sh2.normal) - sh2.gap;
+                            }
+                        }
+                        let gap = dot(mix(ca_p, cb_p, seg_s), seg_n) - seg_d;
+                        if gap < 0.0 && wg_apply_seg_plane(i, ca_p, cb_p, seg_s, seg_n, seg_v, -gap) {
+                            local_hit = true;
+                            ca_p = wg_pos[i].xyz;
+                            cb_p = wg_pos[i + 1u].xyz;
+                        }
+                        if seg2_active {
+                            let gap2 = dot(mix(ca_p, cb_p, seg2_s), seg2_n) - seg2_d;
+                            if gap2 < 0.0 && wg_apply_seg_plane(i, ca_p, cb_p, seg2_s, seg2_n, seg2_v, -gap2) {
+                                local_hit = true;
+                            }
+                        }
+                    }
                 }
-            }
-            workgroupBarrier();
-
-            if i < n_edges && (i & 1u) == 1u {
-                if wg_seg_collide_edge(i, t0, t1, h, margin, mu_s, mu_k) {
-                    local_hit = true;
+                if par == 0u {
+                    workgroupBarrier();
                 }
             }
             if local_hit {
@@ -2306,9 +2513,7 @@ fn wg_substep(
             let cn = wg_vel[i].xyz;
             let cv = wg_ang_vel[i].xyz;
             let un = dot(nv - cv, cn);
-            if un < 0.0 {
-                nv -= cn * un;
-            }
+            nv -= cn * un;
             atomicAdd(&wg_contacts, 1i);
         }
         wg_vel[i] = vec4f(nv, 0.0);
@@ -2446,17 +2651,27 @@ fn settle_wg(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) 
     var last_disp = 0.0;
 
     for (var step = 0u; step < max_steps; step++) {
+        let step_start_p = select(vec3f(0.0), wg_pos[i].xyz, i < st.len);
         var step_strain = 0.0;
-        var step_disp = 0.0;
         var step_speed = 0.0;
         for (var k = 0u; k < substeps; k++) {
             let t0 = f32(k) / f32(substeps);
             let t1 = f32(k + 1u) / f32(substeps);
             let m = wg_substep(i, st.len, st, rt, t0, t1, do_reset && k == 0u, false);
             step_strain = max(step_strain, m.x);
-            step_disp += m.z;
             step_speed = max(step_speed, m.w);
         }
+        // Net per-step displacement matching CpuGroomSolver::settle (0 extra workgroup bytes).
+        let my_disp = select(0.0, length(wg_pos[i].xyz - step_start_p), i < st.len);
+        wg_red[i] = vec4f(my_disp, 0.0, 0.0, 0.0);
+        workgroupBarrier();
+        for (var s = 32u; s > 0u; s >>= 1u) {
+            if i < s {
+                wg_red[i].x = max(wg_red[i].x, wg_red[i + s].x);
+            }
+            workgroupBarrier();
+        }
+        let step_disp = wg_red[0].x;
         steps_used = step + 1u;
         last_strain = step_strain;
         last_disp = step_disp;

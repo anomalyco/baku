@@ -783,31 +783,165 @@ fn sample_rod(
     (p, q)
 }
 
-/// Add interpolated guide displacements, then restore each segment's length.
+fn sample_polyline_arc(pts: &[[f32; 3]], keys: usize, out: &mut [Vec3]) {
+    let n = pts.len();
+    if n == 0 {
+        return;
+    }
+    if n == 1 {
+        out.fill(Vec3::from(pts[0]));
+        return;
+    }
+    let mut arc = Vec::with_capacity(n);
+    arc.push(0.0f32);
+    for w in pts.windows(2) {
+        let d = Vec3::from(w[0]).distance(Vec3::from(w[1]));
+        arc.push(arc.last().unwrap() + d);
+    }
+    let total = *arc.last().unwrap();
+    let mut seg = 0usize;
+    for (k, dst) in out.iter_mut().enumerate().take(keys) {
+        let s = if keys > 1 {
+            total * (k as f32 / (keys - 1) as f32)
+        } else {
+            0.0
+        };
+        while seg + 2 < n && arc[seg + 1] < s {
+            seg += 1;
+        }
+        let span = arc[seg + 1] - arc[seg];
+        let t = if span > 1e-12 {
+            ((s - arc[seg]) / span).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        *dst = Vec3::from(pts[seg]).lerp(Vec3::from(pts[seg + 1]), t);
+    }
+}
+
+/// Transport follower strands in each guide's parallel-transported (Bishop) frame,
+/// rotating cross-section offsets `base - guide_base` by `q_cur * q_rest^*` so round
+/// locks and braids never squash flat when swinging sideways, then restore each
+/// segment's exact length.
 fn bend_strands(points: &mut [[f32; 3]], map: &StrandMap, displacement: &[Vec3]) {
     let keys = map.keys as usize;
+    let n_guides = map.guides as usize;
+    if keys < 2 || n_guides == 0 {
+        return;
+    }
+
+    // Reconstruct each guide's evaluated rest polyline as the weight-averaged
+    // centre of its bound strands (preferring the exact weight-1 guide strand
+    // when present) so the BSC1 v2 on-disk layout stays unchanged.
+    let mut guide_base = vec![Vec3::ZERO; n_guides * keys];
+    let mut guide_w = vec![0.0f32; n_guides];
+    let mut tmp = vec![Vec3::ZERO; keys];
+    for (range, weights) in map.offsets.windows(2).zip(&map.weights) {
+        let strand = &points[range[0] as usize..range[1] as usize];
+        if strand.is_empty() {
+            continue;
+        }
+        let mut sampled = false;
+        for &(g, w) in weights {
+            let gi = g as usize;
+            if w <= 0.0 || gi >= n_guides {
+                continue;
+            }
+            if !sampled {
+                sample_polyline_arc(strand, keys, &mut tmp);
+                sampled = true;
+            }
+            let dst = &mut guide_base[gi * keys..(gi + 1) * keys];
+            for (d, &p) in dst.iter_mut().zip(&tmp) {
+                *d += p * w;
+            }
+            guide_w[gi] += w;
+        }
+    }
+    let mut guide_rot = vec![Quat::IDENTITY; n_guides * keys];
+    for gi in 0..n_guides {
+        let gw = guide_w[gi];
+        if gw <= 1e-12 {
+            continue;
+        }
+        let gb = &mut guide_base[gi * keys..(gi + 1) * keys];
+        let inv = 1.0 / gw;
+        for p in gb.iter_mut() {
+            *p *= inv;
+        }
+        let gd = &displacement[gi * keys..(gi + 1) * keys];
+        let gr = &mut guide_rot[gi * keys..(gi + 1) * keys];
+        let mut q_rest = Quat::IDENTITY;
+        let mut q_cur = Quat::IDENTITY;
+        for k in 0..keys - 1 {
+            let tr = (gb[k + 1] - gb[k]).try_normalize().unwrap_or(q_rest * Vec3::Z);
+            let tc = ((gb[k + 1] + gd[k + 1]) - (gb[k] + gd[k]))
+                .try_normalize()
+                .unwrap_or(tr);
+            q_rest = ba_hair_gpu::transport(q_rest, tr);
+            if k == 0 {
+                q_cur = (Quat::from_rotation_arc(tr, tc) * q_rest).normalize();
+            } else {
+                q_cur = ba_hair_gpu::transport(q_cur, tc);
+            }
+            gr[k] = (q_cur * q_rest.conjugate()).normalize();
+        }
+        gr[keys - 1] = gr[keys - 2];
+    }
+
     for (range, weights) in map.offsets.windows(2).zip(&map.weights) {
         let strand = &mut points[range[0] as usize..range[1] as usize];
+        if strand.is_empty() {
+            continue;
+        }
         let base: Vec<Vec3> = strand.iter().map(|&p| p.into()).collect();
         let lengths: Vec<f32> = base.windows(2).map(|w| w[0].distance(w[1])).collect();
         let total: f32 = lengths.iter().sum();
-        let at = |fraction: f32| {
+        let disp_at = |fraction: f32| {
             let x = fraction.clamp(0., 1.) * (keys - 1) as f32;
             let k = (x as usize).min(keys - 2);
+            let f = x - k as f32;
             weights
                 .iter()
                 .map(|&(guide, weight)| {
                     let own = &displacement[guide as usize * keys..][..keys];
-                    own[k].lerp(own[k + 1], x - k as f32) * weight
+                    own[k].lerp(own[k + 1], f) * weight
                 })
                 .sum::<Vec3>()
         };
+        let goal_at = |p_base: Vec3, fraction: f32| {
+            let x = fraction.clamp(0., 1.) * (keys - 1) as f32;
+            let k = (x as usize).min(keys - 2);
+            let f = x - k as f32;
+            let mut acc = Vec3::ZERO;
+            let mut wsum = 0.0f32;
+            for &(guide, weight) in weights {
+                if weight <= 0.0 {
+                    continue;
+                }
+                let gi = guide as usize;
+                let gb = &guide_base[gi * keys..][..keys];
+                let gd = &displacement[gi * keys..][..keys];
+                let gr = &guide_rot[gi * keys..][..keys];
+                let b_g = gb[k].lerp(gb[k + 1], f);
+                let c_g = b_g + gd[k].lerp(gd[k + 1], f);
+                let dq = gr[k].slerp(gr[k + 1], f);
+                acc += (c_g + dq * (p_base - b_g)) * weight;
+                wsum += weight;
+            }
+            if wsum > 1e-12 {
+                acc + p_base * (1.0 - wsum)
+            } else {
+                p_base
+            }
+        };
         let mut travelled = 0.;
-        let mut previous = base[0] + at(0.);
+        let mut previous = base[0] + disp_at(0.);
         strand[0] = previous.to_array();
         for (i, &length) in lengths.iter().enumerate() {
             travelled += length;
-            let goal = base[i + 1] + at(if total > 0. { travelled / total } else { 0. });
+            let frac = if total > 0. { travelled / total } else { 0. };
+            let goal = goal_at(base[i + 1], frac);
             let direction = (goal - previous)
                 .try_normalize()
                 .unwrap_or_else(|| (base[i + 1] - base[i]).normalize_or_zero());
@@ -897,5 +1031,44 @@ mod tests {
         assert!((p[0].distance(p[1]) - 1.).abs() < 1e-6);
         assert!((p[1].distance(p[2]) - 2.).abs() < 1e-6);
         assert!(p[2].x > 1.);
+    }
+
+    #[test]
+    fn round_lock_keeps_cross_section_when_swung_sideways() {
+        // 4 follower strands forming an 8 mm diameter vertical lock around (0, 0, -z),
+        // swung 90 degrees to lie horizontally along +X.
+        let r = 0.004f32;
+        let segs = 10usize;
+        let len = 0.20f32;
+        let ring = [[r, 0.0], [-r, 0.0], [0.0, r], [0.0, -r]];
+        let mut points = Vec::new();
+        let mut offsets = vec![0u32];
+        for [ox, oy] in ring {
+            for k in 0..=segs {
+                let z = -len * (k as f32 / segs as f32);
+                points.push([ox, oy, z]);
+            }
+            offsets.push(points.len() as u32);
+        }
+        let map = StrandMap {
+            offsets,
+            guides: 1,
+            keys: (segs + 1) as u32,
+            weights: vec![[(0, 1.0), (0, 0.0), (0, 0.0)]; 4],
+        };
+        let disp: Vec<Vec3> = (0..=segs)
+            .map(|k| {
+                let u = len * (k as f32 / segs as f32);
+                Vec3::new(u, 0.0, u) // (0, 0, -u) -> (u, 0, 0)
+            })
+            .collect();
+        bend_strands(&mut points, &map, &disp);
+        let tip = |s: usize| Vec3::from(points[s * (segs + 1) + segs]);
+        let width_z = (tip(0).z - tip(1).z).abs() * 1000.0;
+        let width_y = (tip(2).y - tip(3).y).abs() * 1000.0;
+        assert!(
+            (width_z - 8.0).abs() < 0.5 && (width_y - 8.0).abs() < 0.5,
+            "expected ~8x8 mm round lock, got {width_z:.2} x {width_y:.2} mm"
+        );
     }
 }

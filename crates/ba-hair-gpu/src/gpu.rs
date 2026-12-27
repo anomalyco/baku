@@ -49,6 +49,7 @@ pub struct GroomSolver {
     seg_hash_pipe: wgpu::ComputePipeline,
     seg_solve_pipe: wgpu::ComputePipeline,
     seg_apply_pipe: wgpu::ComputePipeline,
+    seg_ftl_pipe: wgpu::ComputePipeline,
     seg_align_pipe: wgpu::ComputePipeline,
     settle_check_pipe: wgpu::ComputePipeline,
     zero_vel_pipe: wgpu::ComputePipeline,
@@ -260,6 +261,7 @@ impl GroomSolver {
             seg_hash_pipe: mk("seg_hash_build"),
             seg_solve_pipe: mk("seg_contact_solve"),
             seg_apply_pipe: mk("seg_contact_apply"),
+            seg_ftl_pipe: mk("seg_contact_ftl"),
             seg_align_pipe: mk("seg_contact_align"),
             settle_check_pipe: mk("settle_check"),
             zero_vel_pipe: mk("zero_vel"),
@@ -389,6 +391,19 @@ impl GroomSolver {
         points: &[[f32; 3]],
         velocities: Option<&[[f32; 3]]>,
     ) -> Result<(), Error> {
+        self.set_state_with_orientations(points, velocities, None)
+    }
+
+    /// Overwrite current particle positions, optional world-space velocities, and
+    /// optional per-edge material-frame orientations (`[qx, qy, qz, qw]`, length
+    /// `edge_count`) on the GPU so axial twist is preserved drift-free across
+    /// restarts and frame-by-frame raw calls.
+    pub fn set_state_with_orientations(
+        &mut self,
+        points: &[[f32; 3]],
+        velocities: Option<&[[f32; 3]]>,
+        orientations: Option<&[[f32; 4]]>,
+    ) -> Result<(), Error> {
         if points.len() != self.point_count || points.iter().flatten().any(|v| !v.is_finite()) {
             return Err(Error::Invalid("invalid solver position override"));
         }
@@ -397,7 +412,18 @@ impl GroomSolver {
         {
             return Err(Error::Invalid("invalid solver velocity override"));
         }
+        let edge_count = self.point_count.saturating_sub(self.strands.len());
+        if let Some(qs) = orientations
+            && (qs.len() != edge_count
+                || qs.iter().any(|&q| {
+                    let v = Quat::from_array(q);
+                    !v.is_finite() || v.length_squared() <= 1e-12
+                }))
+        {
+            return Err(Error::Invalid("invalid solver orientation override"));
+        }
         let mut particles = vec![bytemuck::Zeroable::zeroed(); self.point_count];
+        let mut e_cursor = 0usize;
         for (s, st) in self.strands.iter().enumerate() {
             let start = st.offset as usize;
             let len = st.len as usize;
@@ -411,10 +437,19 @@ impl GroomSolver {
                     None => [0.0; 4],
                 };
                 let q = if i + 1 < len {
-                    let a = Vec3::from(xyz);
-                    let b = Vec3::from(points[idx + 1]);
-                    let t = crate::collider::safe_unit(b - a, prev_q * Vec3::Z);
-                    let nq = crate::transport(prev_q, t);
+                    let nq = if let Some(qs) = orientations {
+                        let raw = Quat::from_array(qs[e_cursor + i]);
+                        if (raw.length_squared() - 1.0).abs() > 1e-6 {
+                            raw.normalize()
+                        } else {
+                            raw
+                        }
+                    } else {
+                        let a = Vec3::from(xyz);
+                        let b = Vec3::from(points[idx + 1]);
+                        let t = crate::collider::safe_unit(b - a, prev_q * Vec3::Z);
+                        crate::transport(prev_q, t)
+                    };
                     prev_q = nq;
                     nq
                 } else {
@@ -430,6 +465,7 @@ impl GroomSolver {
                     ang_vel: [0.0; 4],
                 };
             }
+            e_cursor += len - 1;
         }
         self.queue
             .write_buffer(&self.state_buf, 0, bytemuck::cast_slice(&particles));
@@ -534,6 +570,7 @@ impl GroomSolver {
         };
         let (solve_gx, solve_gy) = dispatch_2d(solve_groups, max_dim);
         let (scat_gx, scat_gy) = dispatch_2d((self.point_count as u32).div_ceil(128), max_dim);
+        let (ftl_gx, _) = dispatch_2d((self.strands.len() as u32).div_ceil(64), max_dim);
 
         let mut buf = vec![0u8; (self.uniform_stride * s.substeps) as usize];
         for k in 0..s.substeps {
@@ -618,7 +655,7 @@ impl GroomSolver {
                     self.gl.seg_head_off,
                     self.gl.seg_next_off,
                     self.gl.seg_acc_off,
-                    0,
+                    ftl_gx,
                 ],
             };
             let base = (k * self.uniform_stride) as usize;
@@ -668,7 +705,9 @@ impl GroomSolver {
         if self_contact {
             let seg_off = u64::from(self.gl.seg_head_off) * 4;
             let seg_bytes = u64::from(self.gl.diag_off - self.gl.seg_head_off) * 4;
-            for _ in 0..CONTACT_ITERS {
+            let max_dim = self.device.limits().max_compute_workgroups_per_dimension;
+            let (ftl_gx, ftl_gy) = dispatch_2d((self.strands.len() as u32).div_ceil(64), max_dim);
+            for ci in 0..CONTACT_ITERS {
                 encoder.clear_buffer(&self.grid_buf, seg_off, Some(seg_bytes));
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("groom self-contact"),
@@ -681,6 +720,10 @@ impl GroomSolver {
                 pass.dispatch_workgroups(scat_gx, scat_gy, 1);
                 pass.set_pipeline(&self.seg_apply_pipe);
                 pass.dispatch_workgroups(scat_gx, scat_gy, 1);
+                if ci + 1 < CONTACT_ITERS {
+                    pass.set_pipeline(&self.seg_ftl_pipe);
+                    pass.dispatch_workgroups(ftl_gx, ftl_gy, 1);
+                }
             }
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("groom self-contact align"),
@@ -925,17 +968,68 @@ impl GroomSolver {
                 } else {
                     &self.solve_pipe
                 };
-                for _ in 0..params.max_steps {
-                    for k in 0..cfg.substeps {
-                        self.encode_coupled_substep(&mut encoder, spipe, k, sgx, sgy, cgx, cgy);
+                // Submit coupled settle in bounded batches so arbitrarily large
+                // `max_steps` never bloat a single command buffer and stop as soon
+                // as `settle_check` sets the on-device converged flag.
+                const BATCH_STEPS: u32 = 32;
+                let mut done_steps = 0u32;
+                while done_steps < params.max_steps {
+                    let take = (params.max_steps - done_steps).min(BATCH_STEPS);
+                    for _ in 0..take {
+                        for k in 0..cfg.substeps {
+                            self.encode_coupled_substep(&mut encoder, spipe, k, sgx, sgy, cgx, cgy);
+                        }
+                        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                            label: Some("groom settle_check"),
+                            timestamp_writes: None,
+                        });
+                        pass.set_bind_group(0, &self.bind_group, &[0]);
+                        pass.set_pipeline(&self.settle_check_pipe);
+                        pass.dispatch_workgroups(1, 1, 1);
                     }
-                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                        label: Some("groom settle_check"),
-                        timestamp_writes: None,
-                    });
-                    pass.set_bind_group(0, &self.bind_group, &[0]);
-                    pass.set_pipeline(&self.settle_check_pipe);
-                    pass.dispatch_workgroups(1, 1, 1);
+                    done_steps += take;
+                    if done_steps < params.max_steps {
+                        encoder.copy_buffer_to_buffer(
+                            &self.grid_buf,
+                            diag_byte_off,
+                            &self.diag_staging,
+                            0,
+                            diag_bytes,
+                        );
+                        let sub = self.queue.submit([encoder.finish()]);
+                        let (tx, rx) = mpsc::channel();
+                        self.diag_staging
+                            .slice(..)
+                            .map_async(wgpu::MapMode::Read, move |r| {
+                                let _ = tx.send(r);
+                            });
+                        self.device
+                            .poll(wgpu::PollType::Wait {
+                                submission_index: Some(sub),
+                                timeout: Some(Duration::from_secs(60)),
+                            })
+                            .map_err(|e| Error::Gpu(e.to_string()))?;
+                        rx.recv_timeout(Duration::from_secs(10))
+                            .map_err(|e| Error::Gpu(e.to_string()))?
+                            .map_err(|e| Error::Gpu(e.to_string()))?;
+                        let dview = self
+                            .diag_staging
+                            .slice(..)
+                            .get_mapped_range()
+                            .map_err(|e| Error::Gpu(e.to_string()))?;
+                        let words: &[i32] = bytemuck::cast_slice(&dview);
+                        let stop = words[6] != 0 || words[5] != 0;
+                        drop(dview);
+                        self.diag_staging.unmap();
+                        encoder = self.device.create_command_encoder(
+                            &wgpu::CommandEncoderDescriptor {
+                                label: Some("groom settle batch"),
+                            },
+                        );
+                        if stop {
+                            break;
+                        }
+                    }
                 }
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("groom zero_vel"),

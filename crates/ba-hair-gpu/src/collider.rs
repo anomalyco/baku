@@ -598,29 +598,67 @@ pub fn query_contact(
         let mut mesh_hit: Option<ContactHit> = None;
         let mut swept_hit: Option<ContactHit> = None;
 
-        let mut idx = 0u32;
-        while idx != BVH_NONE {
-            let node = &mesh.nodes[idx as usize];
+        #[inline]
+        fn node_dist2(node: &BvhNode, p: Vec3) -> f32 {
             let dx = (node.lo[0] - p.x).max(0.0).max(p.x - node.hi[0]);
             let dy = (node.lo[1] - p.y).max(0.0).max(p.y - node.hi[1]);
             let dz = (node.lo[2] - p.z).max(0.0).max(p.z - node.hi[2]);
-            let near_p = dx * dx + dy * dy + dz * dz < best_mesh_dist2;
-            let in_sweep = node.lo[0] <= s_hi.x
-                && node.lo[1] <= s_hi.y
-                && node.lo[2] <= s_hi.z
-                && node.hi[0] >= s_lo.x
-                && node.hi[1] >= s_lo.y
-                && node.hi[2] >= s_lo.z;
+            dx * dx + dy * dy + dz * dz
+        }
+        #[inline]
+        fn node_in_box(node: &BvhNode, lo: Vec3, hi: Vec3) -> bool {
+            node.lo[0] <= hi.x
+                && node.lo[1] <= hi.y
+                && node.lo[2] <= hi.z
+                && node.hi[0] >= lo.x
+                && node.hi[1] >= lo.y
+                && node.hi[2] >= lo.z
+        }
+
+        // Closer-child-first traversal shrinks `best_mesh_dist2` immediately on dense meshes.
+        // Median-split BVH depth is <= ceil(log2(u32::MAX)) = 32; 64 slots never overflow.
+        let mut stack = [0u32; 64];
+        let mut sp = 1usize;
+        let p_moved = prev_p != p;
+        let sweep_r2 = sweep_pad * sweep_pad;
+        while sp > 0 {
+            sp -= 1;
+            let idx = stack[sp] as usize;
+            let node = &mesh.nodes[idx];
+            let near_p = node_dist2(node, p) < best_mesh_dist2;
+            let in_sweep = node_in_box(node, s_lo, s_hi);
             if !near_p && !in_sweep {
-                idx = node.escape;
                 continue;
             }
             if node.tri == BVH_NONE {
-                idx += 1;
+                let left = idx + 1;
+                let right = mesh.nodes[left].escape as usize;
+                let dl = node_dist2(&mesh.nodes[left], p);
+                let dr = node_dist2(&mesh.nodes[right], p);
+                let vl = dl < best_mesh_dist2 || (in_sweep && node_in_box(&mesh.nodes[left], s_lo, s_hi));
+                let vr = dr < best_mesh_dist2 || (in_sweep && node_in_box(&mesh.nodes[right], s_lo, s_hi));
+                if vl && vr {
+                    if dl <= dr {
+                        if sp + 2 <= stack.len() {
+                            stack[sp] = right as u32;
+                            stack[sp + 1] = left as u32;
+                            sp += 2;
+                        }
+                    } else if sp + 2 <= stack.len() {
+                        stack[sp] = left as u32;
+                        stack[sp + 1] = right as u32;
+                        sp += 2;
+                    }
+                } else if vl && sp < stack.len() {
+                    stack[sp] = left as u32;
+                    sp += 1;
+                } else if vr && sp < stack.len() {
+                    stack[sp] = right as u32;
+                    sp += 1;
+                }
                 continue;
             }
             let ti = node.tri as usize;
-            idx = node.escape;
 
             let [i0, i1, i2] = mesh.triangles[ti];
             let flags = mesh.tri_flags[ti];
@@ -632,62 +670,87 @@ pub fn query_contact(
             let pa1 = Vec3::from(mesh.positions[i0 as usize]);
             let pb1 = Vec3::from(mesh.positions[i1 as usize]);
             let pc1 = Vec3::from(mesh.positions[i2 as usize]);
+            let tri_static = pa0 == pa1 && pb0 == pb1 && pc0 == pc1;
 
-            let a = pa0.lerp(pa1, t1);
-            let b = pb0.lerp(pb1, t1);
-            let c = pc0.lerp(pc1, t1);
+            let (a, b, c) = if tri_static {
+                (pa1, pb1, pc1)
+            } else {
+                (pa0.lerp(pa1, t1), pb0.lerp(pb1, t1), pc0.lerp(pc1, t1))
+            };
             let raw_n = (b - a).cross(c - a);
-            if raw_n.length_squared() < 1e-24 {
+            let raw_n2 = raw_n.length_squared();
+            if raw_n2 < 1e-24 {
                 continue;
             }
-            let fn_cur = raw_n.normalize();
+            let fn_cur = raw_n * raw_n2.sqrt().recip();
 
             // Swept plane-crossing check against the moving triangle (prevents tunneling through
             // thin cloth and fast-moving shoulders/limbs).
-            let a_prev = pa0.lerp(pa1, t0);
-            let b_prev = pb0.lerp(pb1, t0);
-            let c_prev = pc0.lerp(pc1, t0);
-            let fn_prev = safe_unit((b_prev - a_prev).cross(c_prev - a_prev), fn_cur);
-            let d0 = (prev_p - a_prev).dot(fn_prev);
-            let d1 = (p - a).dot(fn_cur);
-            let crossed = if double_sided {
-                (d0 > 0.0 && d1 < 0.0) || (d0 < 0.0 && d1 > 0.0)
-            } else {
-                d0 >= -1e-5 && d1 < 0.0
-            };
-            if crossed {
-                let denom = d0 - d1;
-                if denom.abs() > 1e-12 {
-                    let frac = (d0 / denom).clamp(0.0, 1.0);
-                    let pm = prev_p.lerp(p, frac);
-                    let am = a_prev.lerp(a, frac);
-                    let bm = b_prev.lerp(b, frac);
-                    let cm = c_prev.lerp(c, frac);
-                    let (qm, bw, bu, bv) = closest_point_triangle(pm, am, bm, cm);
-                    if pm.distance_squared(qm) <= (clearance + 1e-4) * (clearance + 1e-4) {
-                        let side = if double_sided && d0 < 0.0 { -1.0 } else { 1.0 };
-                        let interior = bw > 1e-4 && bu > 1e-4 && bv > 1e-4;
-                        let n = if double_sided || interior {
-                            fn_cur * side
-                        } else {
-                            let vn = Vec3::from(mesh.normals[i0 as usize]) * bw
-                                + Vec3::from(mesh.normals[i1 as usize]) * bu
-                                + Vec3::from(mesh.normals[i2 as usize]) * bv;
-                            safe_unit(vn, fn_cur)
-                        };
-                        let q_cur = a * bw + b * bu + c * bv;
-                        let gap = (p - q_cur).dot(n) - clearance;
-                        let vel = ((pa1 - pa0) * bw + (pb1 - pb0) * bu + (pc1 - pc0) * bv)
-                            * inv_frame_dt;
-                        if swept_hit.is_none_or(|h| gap < h.gap) {
-                            swept_hit = Some(ContactHit {
-                                gap,
-                                normal: n,
-                                velocity: vel,
-                            });
+            let mut d0_cached = 0.0f32;
+            let need_sweep = in_sweep && (p_moved || !tri_static);
+            if need_sweep || double_sided {
+                let (a_prev, b_prev, c_prev, fn_prev) = if tri_static {
+                    (a, b, c, fn_cur)
+                } else {
+                    let ap = pa0.lerp(pa1, t0);
+                    let bp = pb0.lerp(pb1, t0);
+                    let cp = pc0.lerp(pc1, t0);
+                    (ap, bp, cp, safe_unit((bp - ap).cross(cp - ap), fn_cur))
+                };
+                let d0 = (prev_p - a_prev).dot(fn_prev);
+                d0_cached = d0;
+                if need_sweep {
+                    let d1 = (p - a).dot(fn_cur);
+                    let crossed = if double_sided {
+                        (d0 > 0.0 && d1 < 0.0) || (d0 < 0.0 && d1 > 0.0)
+                    } else {
+                        d0 >= -1e-5 && d1 < 0.0
+                    };
+                    if crossed {
+                        let denom = d0 - d1;
+                        if denom.abs() > 1e-12 {
+                            let frac = (d0 / denom).clamp(0.0, 1.0);
+                            let pm = prev_p.lerp(p, frac);
+                            let (am, bm, cm) = if tri_static {
+                                (a, b, c)
+                            } else {
+                                (a_prev.lerp(a, frac), b_prev.lerp(b, frac), c_prev.lerp(c, frac))
+                            };
+                            let (qm, bw, bu, bv) = closest_point_triangle(pm, am, bm, cm);
+                            if pm.distance_squared(qm) <= sweep_r2 {
+                                let side = if double_sided && d0 < 0.0 { -1.0 } else { 1.0 };
+                                let interior = bw > 1e-4 && bu > 1e-4 && bv > 1e-4;
+                                let n = if double_sided || interior {
+                                    fn_cur * side
+                                } else {
+                                    let vn = Vec3::from(mesh.normals[i0 as usize]) * bw
+                                        + Vec3::from(mesh.normals[i1 as usize]) * bu
+                                        + Vec3::from(mesh.normals[i2 as usize]) * bv;
+                                    safe_unit(vn, fn_cur)
+                                };
+                                let q_cur = a * bw + b * bu + c * bv;
+                                let gap = (p - q_cur).dot(n) - clearance;
+                                let vel = if tri_static {
+                                    Vec3::ZERO
+                                } else {
+                                    ((pa1 - pa0) * bw + (pb1 - pb0) * bu + (pc1 - pc0) * bv)
+                                        * inv_frame_dt
+                                };
+                                if swept_hit.is_none_or(|h| gap < h.gap) {
+                                    swept_hit = Some(ContactHit {
+                                        gap,
+                                        normal: n,
+                                        velocity: vel,
+                                    });
+                                }
+                            }
                         }
                     }
                 }
+            }
+
+            if !near_p {
+                continue;
             }
 
             // Closest-point proximity / signed-distance check.
@@ -696,11 +759,14 @@ pub fn query_contact(
             let dist2 = diff.length_squared();
             if dist2 < best_mesh_dist2 {
                 let dist = dist2.sqrt();
-                let vel =
-                    ((pa1 - pa0) * bw + (pb1 - pb0) * bu + (pc1 - pc0) * bv) * inv_frame_dt;
+                let vel = if tri_static {
+                    Vec3::ZERO
+                } else {
+                    ((pa1 - pa0) * bw + (pb1 - pb0) * bu + (pc1 - pc0) * bv) * inv_frame_dt
+                };
                 if double_sided {
                     if dist < clearance {
-                        let side = if d0 < 0.0 { -1.0 } else { 1.0 };
+                        let side = if d0_cached < 0.0 { -1.0 } else { 1.0 };
                         let n = if dist > 1e-7 {
                             let s = if diff.dot(fn_cur) * side >= 0.0 {
                                 1.0
@@ -937,9 +1003,12 @@ pub fn query_segment_contact(
     {
         let max_clear = clear_a.max(clear_b);
         let search = max_clear.max(mesh.max_penetration_depth);
+        let search2 = search * search;
         let pad = max_clear + 1e-4;
         let q_lo = a.min(b).min(prev_a).min(prev_b) - Vec3::splat(pad);
         let q_hi = a.max(b).max(prev_a).max(prev_b) + Vec3::splat(pad);
+        let seg_moved = prev_a != a || prev_b != b;
+        let max_seg_disp = prev_a.distance(a).max(prev_b.distance(b));
 
         // Track closest proximity edge-edge hit (dist < clear), swept edge-edge crossing,
         // and deepest interior sharp-edge cut when the segment pierces a triangle.
@@ -984,18 +1053,24 @@ pub fn query_segment_contact(
             let pb1 = Vec3::from(mesh.positions[i1 as usize]);
             let pc1 = Vec3::from(mesh.positions[i2 as usize]);
 
-            let v0 = pa0.lerp(pa1, t1);
-            let v1 = pb0.lerp(pb1, t1);
-            let v2 = pc0.lerp(pc1, t1);
+            let tri_static = pa0 == pa1 && pb0 == pb1 && pc0 == pc1;
+            let (v0, v1, v2) = if tri_static {
+                (pa1, pb1, pc1)
+            } else {
+                (pa0.lerp(pa1, t1), pb0.lerp(pb1, t1), pc0.lerp(pc1, t1))
+            };
             let raw_n = (v1 - v0).cross(v2 - v0);
-            if raw_n.length_squared() < 1e-24 {
+            let raw_n2 = raw_n.length_squared();
+            if raw_n2 < 1e-24 {
                 continue;
             }
-            let fn_cur = raw_n.normalize();
+            let fn_cur = raw_n * raw_n2.sqrt().recip();
 
-            let v0_p = pa0.lerp(pa1, t0);
-            let v1_p = pb0.lerp(pb1, t0);
-            let v2_p = pc0.lerp(pc1, t0);
+            let (v0_p, v1_p, v2_p) = if tri_static {
+                (v0, v1, v2)
+            } else {
+                (pa0.lerp(pa1, t0), pb0.lerp(pb1, t0), pc0.lerp(pc1, t0))
+            };
 
             if let Some(sh) = segment_intersects_triangle(a, b, v0, v1, v2) {
                 pierced = true;
@@ -1003,12 +1078,23 @@ pub fn query_segment_contact(
                 pierce_max = pierce_max.max(sh);
                 best_face_s = sh;
                 best_face_n = fn_cur;
-                best_face_v = ((pa1 - pa0) + (pb1 - pb0) + (pc1 - pc0)) * (inv_frame_dt / 3.0);
+                best_face_v = if tri_static {
+                    Vec3::ZERO
+                } else {
+                    ((pa1 - pa0) + (pb1 - pb0) + (pc1 - pc0)) * (inv_frame_dt / 3.0)
+                };
             }
 
             let n0 = Vec3::from(mesh.normals[i0 as usize]);
             let n1 = Vec3::from(mesh.normals[i1 as usize]);
             let n2 = Vec3::from(mesh.normals[i2 as usize]);
+            let any_motion = seg_moved || !tri_static;
+            let sweep_lim = if tri_static {
+                (max_seg_disp + pad).min(search)
+            } else {
+                search
+            };
+            let sweep_lim2 = sweep_lim * sweep_lim;
 
             let edges = [
                 (v0, v1, v0_p, v1_p, pa0, pa1, pb0, pb1, n0, n1),
@@ -1019,17 +1105,32 @@ pub fn query_segment_contact(
                 let (s, t, cp, cq) = closest_points_segments(a, b, e0, e1);
                 let diff = cp - cq;
                 let dist2 = diff.length_squared();
-                if dist2 >= search * search {
+                if dist2 >= search2 {
+                    continue;
+                }
+                let clear = clear_a + (clear_b - clear_a) * s;
+                let in_prox = dist2 < clear * clear;
+                let interior_s = s > 1e-3 && s < 1.0 - 1e-3;
+                let can_sweep = interior_s && any_motion && dist2 <= sweep_lim2;
+                let can_cut = interior_s
+                    && dist2 < best_cut_dist2
+                    && (double_sided || diff.dot(fn_cur) < 0.0);
+                if !in_prox && !can_sweep && !can_cut {
                     continue;
                 }
                 let dist = dist2.sqrt();
-                let clear = clear_a + (clear_b - clear_a) * s;
                 let en = safe_unit(ne0.lerp(ne1, t), fn_cur);
-                let vel = ((ea1 - ea0) * (1.0 - t) + (eb1 - eb0) * t) * inv_frame_dt;
+                let vel = if tri_static {
+                    Vec3::ZERO
+                } else {
+                    ((ea1 - ea0) * (1.0 - t) + (eb1 - eb0) * t) * inv_frame_dt
+                };
 
-                let prev_cp = prev_a.lerp(prev_b, s);
-                let prev_cq = e0_p.lerp(e1_p, t);
-                let prev_diff = prev_cp - prev_cq;
+                let prev_diff = if any_motion {
+                    prev_a.lerp(prev_b, s) - e0_p.lerp(e1_p, t)
+                } else {
+                    diff
+                };
 
                 // 1. Direct capsule-vs-edge proximity (within clearance).
                 if dist < clear {

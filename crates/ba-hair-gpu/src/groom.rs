@@ -1,7 +1,9 @@
 //! Variable-length CSR groom representation, deforming-mesh root binding,
 //! XPBD-Cosserat simulation settings, and shared CPU/GPU packed layouts.
 
-use crate::collider::{BVH_NONE, Colliders, MeshCollider, closest_point_triangle, safe_unit};
+use crate::collider::{
+    BVH_NONE, Colliders, MeshCollider, closest_point_triangle, query_contact, safe_unit,
+};
 use crate::{Error, transport};
 use bytemuck::{Pod, Zeroable};
 use glam::{DQuat, DVec3, Mat3, Quat, Vec3};
@@ -13,9 +15,11 @@ pub(crate) const GRID_MASS_SCALE: f32 = 1024.0;
 pub(crate) const GRID_POS_SCALE: f32 = 1024.0;
 pub(crate) const GRID_VEL_SCALE: f32 = 256.0;
 /// Fixed-point scale for deterministic `atomic<i32>` Jacobi capsule-capsule contact deltas.
-pub(crate) const CONTACT_DELTA_SCALE: f32 = 4_000_000.0;
+pub(crate) const CONTACT_DELTA_SCALE: f32 = 64_000_000.0;
+/// Fixed-point scale for barycentric-weighted Jacobi contact accumulation.
+pub(crate) const CONTACT_WEIGHT_SCALE: f32 = 1024.0;
 /// Number of Jacobi segment-segment contact passes per substep when `self_contact` is enabled.
-pub(crate) const CONTACT_ITERS: u32 = 4;
+pub(crate) const CONTACT_ITERS: u32 = 12;
 pub(crate) const DIAG_WORDS: usize = 12;
 
 /// Rigid-body attachment frame (fast special case for head/prop-mounted hair).
@@ -474,10 +478,42 @@ impl Groom {
         initial_rigid: RigidFrame,
         initial_skin: Option<&SkinMesh>,
     ) -> Result<(), Error> {
+        self.rest_shape_from_styled_inner(settings, initial_rigid, initial_skin, None)
+    }
+
+    /// Contact-aware inverse-gravity rest shape: solves for unilateral (pushing-only,
+    /// `lambda_i >= 0`) support forces at styled nodes resting on `colliders` (e.g.
+    /// shoulders, collar, scalp) that minimize the complementary bending+twist energy
+    /// `0.5 * sum_e M_e^T C_e^{-1} M_e`, keeping the styled pose in exact static
+    /// equilibrium without inventing huge rest-bend spikes where a surface carried the hair.
+    pub fn rest_shape_from_styled_supported(
+        &mut self,
+        settings: &GroomSettings,
+        initial_rigid: RigidFrame,
+        initial_skin: Option<&SkinMesh>,
+        colliders: &Colliders,
+    ) -> Result<(), Error> {
+        colliders.validate()?;
+        let col = if colliders.is_empty() {
+            None
+        } else {
+            Some(colliders)
+        };
+        self.rest_shape_from_styled_inner(settings, initial_rigid, initial_skin, col)
+    }
+
+    fn rest_shape_from_styled_inner(
+        &mut self,
+        settings: &GroomSettings,
+        initial_rigid: RigidFrame,
+        initial_skin: Option<&SkinMesh>,
+        colliders: Option<&Colliders>,
+    ) -> Result<(), Error> {
         let mut cfg = *settings;
         cfg.gravity_compensation = true;
         self.rest_darboux.clear();
-        let (compiled, _) = compile_groom(self, &cfg, initial_rigid, initial_skin)?;
+        let (compiled, _) =
+            compile_groom_with_colliders(self, &cfg, initial_rigid, initial_skin, colliders)?;
         let mut out = Vec::with_capacity(self.edge_count());
         for st in &compiled.strands {
             let start = st.offset as usize;
@@ -748,8 +784,18 @@ pub struct GroomSettings {
     /// Fibre Poisson's ratio in `[0, 0.5)` (`GJ = EI / (1 + poisson)`).
     pub poisson: f32,
     /// When `true`, compute exact inverse-gravity intrinsic Darboux curvature from the
-    /// styled rest pose so curls and haircuts hold equilibrium under `gravity`.
+    /// styled rest pose so curls and haircuts hold equilibrium under `styled_gravity`.
     pub gravity_compensation: bool,
+    /// Gravity vector (m/s²) in the **rest-pose styling frame** (the frame of
+    /// [`Groom::points`]: rigid-local for [`RootBinding::Rigid`], or bind-pose world for
+    /// [`RootBinding::Surface`]) used when `gravity_compensation` is `true`.
+    ///
+    /// `[0.0, 0.0, 0.0]` (default) uses standard rest-pose `-Z` gravity with magnitude
+    /// `|gravity|` (or `9.80665` m/s² when `gravity == [0, 0, 0]`), so inverse-gravity
+    /// curvature is computed once in the styling frame and never re-zeroed when the
+    /// head/body rotates. If [`Groom::points`] are already pre-rotated into a tilted
+    /// world pose with an identity rigid frame, pass `R_head * [0, 0, -g]`.
+    pub styled_gravity: [f32; 3],
     /// Strand-strand Eulerian + capsule-capsule contact interaction parameters.
     pub interaction: InteractionParams,
 }
@@ -781,6 +827,7 @@ impl Default for GroomSettings {
             young_modulus: 0.0,
             poisson: 0.35,
             gravity_compensation: false,
+            styled_gravity: [0.0; 3],
             interaction: InteractionParams::default(),
         }
     }
@@ -818,12 +865,29 @@ impl GroomSettings {
         }
     }
 
+    /// Resolved gravity vector (m/s²) in the rest-pose styling frame used by
+    /// inverse-gravity compensation.
+    #[inline]
+    pub fn effective_styled_gravity(&self) -> [f32; 3] {
+        if self.styled_gravity != [0.0, 0.0, 0.0] {
+            self.styled_gravity
+        } else {
+            let g_mag = Vec3::from(self.gravity).length();
+            [0.0, 0.0, if g_mag > 0.0 { -g_mag } else { -9.80665 }]
+        }
+    }
+
     pub fn validate(&self) -> Result<(), Error> {
         if !self.fps.is_finite()
             || self.fps <= 0.0
             || self.substeps == 0
             || self.iterations == 0
-            || self.gravity.iter().chain(&self.wind).any(|v| !v.is_finite())
+            || self
+                .gravity
+                .iter()
+                .chain(&self.styled_gravity)
+                .chain(&self.wind)
+                .any(|v| !v.is_finite())
             || !self.wind_turbulence.is_finite()
             || self.wind_turbulence < 0.0
             || !self.wind_frequency.is_finite()
@@ -918,7 +982,7 @@ pub struct SettleParams {
 impl Default for SettleParams {
     fn default() -> Self {
         Self {
-            max_steps: 400,
+            max_steps: 1000,
             substeps: 4,
             iterations: 8,
             dt: 1.0 / 30.0,
@@ -1158,7 +1222,185 @@ pub(crate) fn compute_strand_mechanics(
     (masses, joints, m_ref, l_ref)
 }
 
-/// Recompute `GpuRest::stiff` in place when `GroomSettings` stiffness parameters change.
+/// Compute per-node Castigliano cantilever bending stiffness divided by nodal mass
+/// (`k_cant_i / m_i`, in `s^-2`) for implicit-step effective-mass weighting in
+/// strand-strand contact (`m_eff = m_i * (1 + h^2 * k_cant_i / m_i)`).
+fn compute_cantilever_k_over_m(lens: &[f32], masses: &[f64], joints: &[(f64, f64)]) -> Vec<f32> {
+    let len = masses.len();
+    let mut out = vec![0.0f32; len];
+    let mut s_cur = 0.0f64;
+    let mut sum0 = 0.0f64;
+    let mut sum1 = 0.0f64;
+    let mut sum2 = 0.0f64;
+    let mut free = false;
+    for e in 0..len - 1 {
+        let kb = joints[e].0;
+        if kb <= 1e-30 {
+            free = true;
+        } else if !free {
+            let inv_k = 1.0 / kb;
+            sum0 += inv_k;
+            sum1 += s_cur * inv_k;
+            sum2 += s_cur * s_cur * inv_k;
+        }
+        s_cur += f64::from(lens[e]);
+        if !free {
+            let c = (s_cur * s_cur * sum0 - 2.0 * s_cur * sum1 + sum2).max(1e-30);
+            let k_over_m = (1.0 / (c * masses[e + 1])).clamp(0.0, 1e20);
+            out[e + 1] = k_over_m as f32;
+        }
+    }
+    out
+}
+
+/// Solve for unilateral (`lambda_c >= 0`) support forces at styled nodes resting on
+/// `colliders` that minimize `0.5 * sum_e M_e(lambda)^T C_e^{-1} M_e(lambda)`, and
+/// add their reaction moments into `grav_moments`.
+#[allow(clippy::too_many_arguments)]
+fn apply_support_reactions(
+    wpts: &[Vec3],
+    radii: &[f32],
+    margin: f32,
+    root_q: Quat,
+    quats: &[Quat],
+    joints: &[(f64, f64)],
+    colliders: &Colliders,
+    styled_grav: DVec3,
+    grav_moments: &mut [DVec3],
+) {
+    let n_edges = joints.len();
+    let up = (-styled_grav).normalize_or_zero();
+    // Collect styled nodes touching a collider (<= 3 mm) or lying in a layered groom
+    // above an upward-facing supporting surface such as a shoulder/collar (<= 20 mm).
+    let mut contacts: Vec<(usize, DVec3)> = Vec::new();
+    for i in 1..=n_edges {
+        let clear = radii[i] + margin;
+        let p = wpts[i];
+        let hit = query_contact(colliders, p, p, clear, 1.0, 1.0, 0.0);
+        if hit.normal.length_squared() > 0.5 {
+            let n = hit.normal.as_dvec3().normalize();
+            if hit.gap <= 0.003 || (hit.gap <= 0.020 && n.dot(up) > 0.15) {
+                contacts.push((i, n));
+            }
+        }
+    }
+    let nc = contacts.len();
+    if nc == 0 {
+        return;
+    }
+
+    // Build weighted Jacobian rows: for each joint e, J_{e, c} = C_e^{-1/2} (q_{e-1}^* ((x_i - x_e) x n_i))
+    // and rhs r_e = C_e^{-1/2} (q_{e-1}^* M_grav,e).
+    let mut h_mat = vec![0.0f64; nc * nc];
+    let mut c_vec = vec![0.0f64; nc];
+    let mut col_j = vec![DVec3::ZERO; nc];
+    for e in 0..n_edges {
+        let (kb, kt) = joints[e];
+        let wb = if kb > 1e-30 { 1.0 / kb } else { 0.0 };
+        let wt = if kt > 1e-30 { 1.0 / kt } else { 0.0 };
+        if wb == 0.0 && wt == 0.0 {
+            continue;
+        }
+        let qp = if e == 0 { root_q } else { quats[e - 1] };
+        let qp_inv = DQuat::from_xyzw(
+            f64::from(qp.x),
+            f64::from(qp.y),
+            f64::from(qp.z),
+            f64::from(qp.w),
+        )
+        .normalize()
+        .conjugate();
+        let xe = wpts[e].as_dvec3();
+        let mg = qp_inv * grav_moments[e];
+        let swb = wb.sqrt();
+        let swt = wt.sqrt();
+        let re = DVec3::new(mg.x * swb, mg.y * swb, mg.z * swt);
+        for (ci, &(ni, nrm)) in contacts.iter().enumerate() {
+            if ni > e {
+                let m = qp_inv * (wpts[ni].as_dvec3() - xe).cross(nrm);
+                let j = DVec3::new(m.x * swb, m.y * swb, m.z * swt);
+                col_j[ci] = j;
+                c_vec[ci] += j.dot(re);
+            } else {
+                col_j[ci] = DVec3::ZERO;
+            }
+        }
+        for a in 0..nc {
+            let ja = col_j[a];
+            if ja == DVec3::ZERO {
+                continue;
+            }
+            let row = a * nc;
+            for b in a..nc {
+                let v = ja.dot(col_j[b]);
+                h_mat[row + b] += v;
+                if b != a {
+                    h_mat[b * nc + a] += v;
+                }
+            }
+        }
+    }
+
+    // Tiny Tikhonov regularization for strict convexity when contacts are redundant,
+    // scaled by the trace so it is completely unit-invariant.
+    let mut max_diag = 0.0f64;
+    for i in 0..nc {
+        max_diag = max_diag.max(h_mat[i * nc + i]);
+    }
+    if max_diag <= 0.0 {
+        return;
+    }
+    let reg = max_diag * 1e-10;
+    for i in 0..nc {
+        h_mat[i * nc + i] += reg;
+    }
+
+    // Projected Gauss-Seidel for min_{lambda >= 0} 0.5 lambda^T H lambda + c^T lambda.
+    let mut lambda = vec![0.0f64; nc];
+    for _ in 0..400 {
+        let mut max_delta = 0.0f64;
+        let mut max_val = 0.0f64;
+        for i in 0..nc {
+            let row = &h_mat[i * nc..(i + 1) * nc];
+            let diag = row[i];
+            if diag <= 0.0 {
+                continue;
+            }
+            let mut sum = c_vec[i];
+            for (j, &lj) in lambda.iter().enumerate() {
+                if j != i {
+                    sum += row[j] * lj;
+                }
+            }
+            let next = (-sum / diag).max(0.0);
+            max_delta = max_delta.max((next - lambda[i]).abs());
+            max_val = max_val.max(next);
+            lambda[i] = next;
+        }
+        if max_delta <= 1e-10 * max_val.max(1e-30) {
+            break;
+        }
+    }
+
+    // Add the unilateral support reaction moments in O(N) via backward sweep.
+    let mut node_f = vec![DVec3::ZERO; n_edges + 1];
+    for (ci, &(ni, nrm)) in contacts.iter().enumerate() {
+        if lambda[ci] > 0.0 {
+            node_f[ni] += nrm * lambda[ci];
+        }
+    }
+    let mut cum_f = DVec3::ZERO;
+    let mut cum_m = DVec3::ZERO;
+    for e in (0..n_edges).rev() {
+        cum_f += node_f[e + 1];
+        let edge_vec = wpts[e + 1].as_dvec3() - wpts[e].as_dvec3();
+        cum_m += edge_vec.cross(cum_f);
+        grav_moments[e] += cum_m;
+    }
+}
+
+/// Recompute `GpuRest::stiff` and `omega0[3]` (`k_cant / m`) in place when
+/// `GroomSettings` stiffness parameters change.
 pub(crate) fn recompute_rest_stiff(
     strands: &[GpuStrand],
     rest: &mut [GpuRest],
@@ -1171,6 +1413,7 @@ pub(crate) fn recompute_rest_stiff(
         let lens: Vec<f32> = (1..len).map(|i| rest[start + i].rest_len).collect();
         let (masses, joints, m_ref, l_ref) =
             compute_strand_mechanics(&radii, &lens, st.stiffness_scale, settings);
+        let k_over_m = compute_cantilever_k_over_m(&lens, &masses, &joints);
         let denom = m_ref * l_ref * l_ref;
         for i in 0..len {
             let m_norm = if i == 0 { 0.0 } else { masses[i] / m_ref };
@@ -1184,6 +1427,7 @@ pub(crate) fn recompute_rest_stiff(
                 (0.0, 0.0, 1e-6)
             };
             rest[start + i].stiff = [kb_n as f32, kt_n as f32, m_norm as f32, i_rot_n as f32];
+            rest[start + i].omega0[3] = k_over_m[i];
         }
     }
 }
@@ -1193,6 +1437,16 @@ pub(crate) fn compile_groom(
     settings: &GroomSettings,
     initial_rigid: RigidFrame,
     initial_skin: Option<&SkinMesh>,
+) -> Result<(CompiledGroom, Vec<(Vec3, Quat)>), Error> {
+    compile_groom_with_colliders(groom, settings, initial_rigid, initial_skin, None)
+}
+
+pub(crate) fn compile_groom_with_colliders(
+    groom: &Groom,
+    settings: &GroomSettings,
+    initial_rigid: RigidFrame,
+    initial_skin: Option<&SkinMesh>,
+    support_colliders: Option<&Colliders>,
 ) -> Result<(CompiledGroom, Vec<(Vec3, Quat)>), Error> {
     groom.validate()?;
     settings.validate()?;
@@ -1223,13 +1477,18 @@ pub(crate) fn compile_groom(
     let mut sum_pos = Vec3::ZERO;
     let mut max_edge_len = 0.0f32;
     let mut max_radius = 0.0f32;
-    let grav_d = DVec3::new(
-        f64::from(settings.gravity[0]),
-        f64::from(settings.gravity[1]),
-        f64::from(settings.gravity[2]),
-    );
+    let mut global_m_ref = 0.0f64;
+    let sg = settings.effective_styled_gravity();
+    let styled_grav_d = DVec3::new(f64::from(sg[0]), f64::from(sg[1]), f64::from(sg[2]));
 
     let q_rigid = initial_rigid.quat();
+    let q_rigid_d = DQuat::from_xyzw(
+        f64::from(q_rigid.x),
+        f64::from(q_rigid.y),
+        f64::from(q_rigid.z),
+        f64::from(q_rigid.w),
+    )
+    .normalize();
     let o_rigid = Vec3::from(initial_rigid.origin);
 
     for s in 0..ns {
@@ -1313,19 +1572,44 @@ pub(crate) fn compile_groom(
         }
         let (masses, joints, m_ref, l_ref) =
             compute_strand_mechanics(strand_radii, &lens, stiff, settings);
+        let k_over_m = compute_cantilever_k_over_m(&lens, &masses, &joints);
+        if global_m_ref == 0.0 {
+            global_m_ref = m_ref;
+        }
         strands[strand_slot].l_ref = l_ref as f32;
+        strands[strand_slot].pad1 = ((m_ref / global_m_ref) as f32).max(1e-20);
         let denom = m_ref * l_ref * l_ref;
 
-        // Exact backward moment integration for inverse-gravity rest shape (in f64).
+        // Exact backward moment integration for inverse-gravity rest shape (in f64),
+        // evaluated in the rest-pose styling frame so tilting initial_rigid never
+        // re-zeros the intrinsic zero-gravity Darboux curvature.
         let mut grav_moments = vec![DVec3::ZERO; n_edges];
         if settings.gravity_compensation && groom.rest_darboux.is_empty() {
+            let strand_grav_d = if is_rigid {
+                q_rigid_d * styled_grav_d
+            } else {
+                styled_grav_d
+            };
             let mut cum_force = DVec3::ZERO;
             let mut cum_moment = DVec3::ZERO;
             for e in (0..n_edges).rev() {
-                cum_force += grav_d * masses[e + 1];
+                cum_force += strand_grav_d * masses[e + 1];
                 let edge_vec = wpts[e + 1].as_dvec3() - wpts[e].as_dvec3();
                 cum_moment += edge_vec.cross(cum_force);
                 grav_moments[e] = cum_moment;
+            }
+            if let Some(col) = support_colliders {
+                apply_support_reactions(
+                    &wpts,
+                    strand_radii,
+                    settings.margin,
+                    root_q,
+                    &quats,
+                    &joints,
+                    col,
+                    strand_grav_d,
+                    &mut grav_moments,
+                );
             }
         }
 
@@ -1383,7 +1667,7 @@ pub(crate) fn compile_groom(
                 let m_edge = masses[i + 1] / m_ref;
                 let ir = (0.5 * (rd / l_ref) * (rd / l_ref) * m_edge).max(1e-6);
                 (
-                    [theta0[0], theta0[1], theta0[2], 0.0],
+                    [theta0[0], theta0[1], theta0[2], k_over_m[i]],
                     [
                         (kb / denom) as f32,
                         (kt / denom) as f32,
@@ -1392,7 +1676,7 @@ pub(crate) fn compile_groom(
                     ],
                 )
             } else {
-                ([0.0; 4], [0.0, 0.0, m_norm as f32, 1e-6])
+                ([0.0, 0.0, 0.0, k_over_m[i]], [0.0, 0.0, m_norm as f32, 1e-6])
             };
 
             rest.push(GpuRest {

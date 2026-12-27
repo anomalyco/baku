@@ -1499,9 +1499,65 @@ fn hair_raw_c_abi_scene_free_and_warm_start() {
     ok(unsafe { (api.fur_children_raw_free)(&mut children) });
     assert!(children.points.is_null() && children.strand_count == 0);
 
-    // 6. Legacy v1 BaHairGroom struct_size remains accepted.
+    // 6. Legacy v1 & v2 BaHairGroom and v1 BaHairRawInput struct_size prefixes stay accepted.
     let mut v1_cfg = cfg;
     v1_cfg.struct_size = std::mem::offset_of!(BaHairGroom, young_modulus) as u32;
     let mut v1_out = vec![0.0f32; np * 3];
     ok(unsafe { (api.hair_settle_raw)(&v1_cfg, &cold_in, v1_out.as_mut_ptr(), std::ptr::null_mut()) });
+
+    let mut v2_cfg = cfg;
+    v2_cfg.struct_size = std::mem::offset_of!(BaHairGroom, styled_gravity) as u32;
+    let mut v1_in = cold_in;
+    v1_in.struct_size = std::mem::offset_of!(BaHairRawInput, rest_darboux) as u32;
+    ok(unsafe { (api.hair_settle_raw)(&v2_cfg, &v1_in, v1_out.as_mut_ptr(), std::ptr::null_mut()) });
+
+    // 7. BA_HAIR_RAW_REST_ONLY + out_rest_darboux + initial/out_orientations round-trip.
+    let ne = np - 1;
+    let mut darboux = vec![0.0f32; ne * 3];
+    let rest_in = BaHairRawInput {
+        flags: BA_HAIR_RAW_FORCE_CPU | BA_HAIR_RAW_REST_ONLY,
+        out_rest_darboux: darboux.as_mut_ptr(),
+        ..cold_in
+    };
+    ok(unsafe {
+        (api.hair_settle_raw)(&cfg, &rest_in, std::ptr::null_mut(), std::ptr::null_mut())
+    });
+    assert!(darboux.iter().all(|v| v.is_finite()));
+    assert!(darboux.iter().any(|&v| v.abs() > 1e-4));
+
+    let mut q_out = vec![0.0f32; ne * 4];
+    let mut p_a = vec![0.0f32; np * 3];
+    let mut v_a = vec![0.0f32; np * 3];
+    let step1_cfg = BaHairGroom { frames: 1, ..step_cfg };
+    let step1_in = BaHairRawInput {
+        out_orientations: q_out.as_mut_ptr(),
+        ..cold_in
+    };
+    ok(unsafe {
+        (api.hair_step_raw)(&step1_cfg, &step1_in, p_a.as_mut_ptr(), v_a.as_mut_ptr(), std::ptr::null_mut())
+    });
+    let mut p_b = vec![0.0f32; np * 3];
+    let mut v_b = vec![0.0f32; np * 3];
+    let mut q_b = vec![0.0f32; ne * 4];
+    let step2_in = BaHairRawInput {
+        initial_positions: p_a.as_ptr(),
+        initial_velocities: v_a.as_ptr(),
+        initial_orientations: q_out.as_ptr(),
+        out_orientations: q_b.as_mut_ptr(),
+        ..cold_in
+    };
+    ok(unsafe {
+        (api.hair_step_raw)(&step1_cfg, &step2_in, p_b.as_mut_ptr(), v_b.as_mut_ptr(), std::ptr::null_mut())
+    });
+    let mut p_cont = vec![0.0f32; np * 3];
+    let step2_cfg = BaHairGroom { frames: 2, ..step_cfg };
+    ok(unsafe {
+        (api.hair_step_raw)(&step2_cfg, &cold_in, p_cont.as_mut_ptr(), std::ptr::null_mut(), std::ptr::null_mut())
+    });
+    let max_diff = p_b
+        .iter()
+        .zip(&p_cont)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(max_diff < 1e-6, "frame-by-frame raw step drift {max_diff:.3e} m");
 }

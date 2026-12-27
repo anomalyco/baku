@@ -332,6 +332,7 @@ pub const FUR_HAIR: u32 = 3u32
     pub gravity_compensation: u32 = 0
     pub self_contact: u32 = 0
     pub contact_radius: f32 = 0.0
+    pub styled_gravity: [f32; 3] = [0.0,0.0,0.0]
 }
 
 @repr(C) pub struct HairSettleStats {

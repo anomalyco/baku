@@ -711,3 +711,454 @@ fn bench_full_head_2600_guides() {
         assert!(sr.peak_strain < 1e-3);
     }
 }
+
+/// Fix 1: Head-tilt gravity compensation uses the rest-pose styling frame
+/// (`styled_gravity`), never re-zeroing curvature when the head tilts 69°.
+#[test]
+fn fix1_head_tilt_69deg_styled_gravity() {
+    use glam::Quat;
+    let r = 38e-6f32;
+    // Exact curved 20 cm strand from Strands' `tilt` case (plus a 36 cm vertical strand).
+    let styled: Vec<[f32; 3]> = (0..=30)
+        .map(|k| {
+            let a = k as f32 / 30.0;
+            [0.05 * (1.0 - (-6.0 * a).exp()), 0.0, -0.2 * a]
+        })
+        .collect();
+    let groom = Groom::from_strands(std::slice::from_ref(&styled), r, r).unwrap();
+    let no_col = Colliders::default();
+    let cfg = GroomSettings {
+        young_modulus: 3.0e9,
+        root_stiffness: 1.0,
+        stiffness_taper: 1.0,
+        gravity: [0.0, 0.0, -9.80665],
+        gravity_compensation: true,
+        ..Default::default()
+    };
+    let sp = SettleParams {
+        max_steps: 2000,
+        tolerance: 1e-6,
+        ..Default::default()
+    };
+    let max_mm = |a: &[[f32; 3]], b: &[[f32; 3]]| -> f32 {
+        a.iter()
+            .zip(b)
+            .map(|(p, q)| Vec3::from(*p).distance(Vec3::from(*q)))
+            .fold(0.0f32, f32::max)
+            * 1000.0
+    };
+
+    // 0° upright: holds < 0.01 mm droop.
+    let up_cpu = settle_cpu(&groom, cfg, &StepInput::new(&no_col), sp).unwrap();
+    let up_mm = max_mm(&up_cpu.points, &styled);
+    eprintln!("[Fix 1 CPU 0deg] droop = {up_mm:.6} mm (steps={})", up_cpu.steps);
+    assert!(up_cpu.converged && up_mm < 0.01, "upright droop {up_mm:.5} mm >= 0.01 mm");
+
+    // 69° (1.2 rad) tilt via RigidFrame (exact `ba_hair_settle_raw` path).
+    let q_tilt = Quat::from_rotation_y(1.2);
+    let turned = RigidFrame {
+        origin: [0.0; 3],
+        rotation: q_tilt.to_array(),
+    };
+    let stiff: Vec<[f32; 3]> = styled.iter().map(|&x| turned.world_point(x)).collect();
+    let mut tilt_in = StepInput::new(&no_col);
+    tilt_in.rigid = turned;
+
+    let mut baked = groom.clone();
+    baked
+        .rest_shape_from_styled(&cfg, RigidFrame::default(), None)
+        .unwrap();
+    let ref_cfg = GroomSettings {
+        gravity_compensation: false,
+        ..cfg
+    };
+    let ref_cpu = settle_cpu(&baked, ref_cfg, &tilt_in, sp).unwrap();
+    let raw_cpu = settle_cpu(&groom, cfg, &tilt_in, sp).unwrap();
+    let swing_mm = max_mm(&raw_cpu.points, &stiff);
+    let err_mm = max_mm(&raw_cpu.points, &ref_cpu.points);
+    eprintln!("[Fix 1 CPU 69deg] swing={swing_mm:.2} mm, diff_vs_upright_baked={err_mm:.4} mm");
+    assert!(swing_mm > 200.0, "expected > 200 mm swing, got {swing_mm:.3} mm");
+    assert!(err_mm < 0.1, "tilted raw differs from upright-baked by {err_mm:.4} mm");
+
+    // Pre-rotated world-space points with identity RigidFrame + explicit `styled_gravity`.
+    let pre_groom = Groom::from_strands(std::slice::from_ref(&stiff), r, r).unwrap();
+    let pre_cfg = GroomSettings {
+        styled_gravity: (q_tilt * Vec3::new(0.0, 0.0, -9.80665)).to_array(),
+        ..cfg
+    };
+    let pre_cpu = settle_cpu(&pre_groom, pre_cfg, &StepInput::new(&no_col), sp).unwrap();
+    let pre_err = max_mm(&pre_cpu.points, &ref_cpu.points);
+    assert!(pre_err < 0.2, "explicit styled_gravity err {pre_err:.4} mm");
+
+    if let Some((device, queue)) = try_gpu() {
+        let up_gpu = settle_gpu(&device, &queue, &groom, cfg, &StepInput::new(&no_col), sp).unwrap();
+        let up_g_mm = max_mm(&up_gpu.points, &styled);
+        assert!(up_gpu.converged && up_g_mm < 0.01, "GPU upright droop {up_g_mm:.5} mm");
+        let raw_gpu = settle_gpu(&device, &queue, &groom, cfg, &tilt_in, sp).unwrap();
+        let g_swing = max_mm(&raw_gpu.points, &stiff);
+        let g_err = max_mm(&raw_gpu.points, &ref_cpu.points);
+        eprintln!("[Fix 1 GPU 69deg] swing={g_swing:.2} mm, diff_vs_ref={g_err:.4} mm");
+        assert!(g_swing > 200.0 && g_err < 0.5);
+    }
+}
+
+/// Fix 2: Hair-on-hair contact across 4, 8, 16, and 32 substeps (CPU + GPU).
+/// Covers both Strands' `crossing` case (40 cm hair on an 8 mm stiff bar, no floor,
+/// `r_a + r_b = 1.0 mm`) and crossed strands on a floor (`1.0 mm` and `4.0 mm`).
+#[test]
+fn fix2_hair_on_hair_crossing_4_8_16_32_substeps() {
+    let gpu = try_gpu();
+
+    // A. Strands' exact `crossing` case: 40 cm hair falling onto an 8 mm stiff bar (no floor).
+    let r_f = 38e-6f32;
+    let cross_groom = Groom::from_strands(
+        &[
+            straight(Vec3::ZERO, Vec3::X, 0.4, 40),
+            straight(Vec3::new(0.03, -0.004, -0.01), Vec3::Y, 0.008, 8),
+        ],
+        r_f,
+        r_f,
+    )
+    .unwrap();
+    let no_col = Colliders::default();
+    let cross_cfg = GroomSettings {
+        young_modulus: 3.0e9,
+        root_stiffness: 1.0,
+        stiffness_taper: 1.0,
+        interaction: InteractionParams {
+            self_contact: true,
+            contact_radius: 0.0005, // r_a + r_b = 1.0 mm
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let check_crossing = |label: &str, sub: u32, rep: &ba_hair_gpu::SettleReport| {
+        let q = &rep.points;
+        let mut d = f32::MAX;
+        for i in 0..40 {
+            for j in 41..49 {
+                let (_, _, ca, cb) =
+                    closest_points_segments(q[i].into(), q[i + 1].into(), q[j].into(), q[j + 1].into());
+                d = d.min(ca.distance(cb));
+            }
+        }
+        let bar = q[41..]
+            .iter()
+            .min_by(|a, b| a[1].abs().total_cmp(&b[1].abs()))
+            .unwrap();
+        let z = q[..41]
+            .windows(2)
+            .find(|w| w[0][0] <= bar[0] && w[1][0] > bar[0])
+            .map(|w| w[0][2] + (w[1][2] - w[0][2]) * (bar[0] - w[0][0]) / (w[1][0] - w[0][0]));
+        let on_top = z.is_some_and(|z| z > bar[2]);
+        eprintln!(
+            "[Fix 2 crossing {label} sub={sub:2}] on_top={on_top} d={:.4} mm conv={} steps={} disp={:.2e}",
+            d * 1000.0,
+            rep.converged,
+            rep.steps,
+            rep.max_disp
+        );
+        assert!(on_top, "{label} sub={sub}: hair passed through/past stiff bar");
+        assert!(
+            d >= 0.00095,
+            "{label} sub={sub}: clearance {:.4} mm < 0.95 mm",
+            d * 1000.0
+        );
+    };
+    for sub in [4u32, 8, 16, 32] {
+        let sp = SettleParams {
+            max_steps: 400,
+            substeps: sub,
+            tolerance: 3e-5,
+            ..Default::default()
+        };
+        let cr = settle_cpu(&cross_groom, cross_cfg, &StepInput::new(&no_col), sp).unwrap();
+        check_crossing("CPU", sub, &cr);
+        if let Some((device, queue)) = &gpu {
+            let gr =
+                settle_gpu(device, queue, &cross_groom, cross_cfg, &StepInput::new(&no_col), sp)
+                    .unwrap();
+            check_crossing("GPU", sub, &gr);
+        }
+    }
+
+    // B. Two perpendicular strands dropped onto a floor at r_a + r_b = 1.0 mm and 4.0 mm.
+    let phys_r = 35e-6f32;
+    let floor = Colliders {
+        mesh: Some(make_floor(0.0, 0.3)),
+        ..Default::default()
+    };
+    let fi = StepInput::new(&floor);
+    let segs = 10usize;
+    for &cr in &[0.0005f32, 0.002f32] {
+        let target_mm = cr * 2000.0;
+        let z_bot = phys_r + cr + 0.00002;
+        let g = Groom::from_strands(
+            &[
+                straight(Vec3::new(0.0, 0.0, z_bot), Vec3::X, 0.10, segs),
+                straight(Vec3::new(0.05, -0.05, z_bot + 0.015), Vec3::Y, 0.10, segs),
+            ],
+            phys_r,
+            phys_r,
+        )
+        .unwrap();
+        let cfg = GroomSettings {
+            young_modulus: 0.5e9,
+            root_stiffness: 0.0,
+            stiffness_taper: 1.0,
+            margin: cr,
+            static_friction: 0.4,
+            kinetic_friction: 0.25,
+            interaction: InteractionParams {
+                cell_size: 0.015,
+                self_contact: true,
+                contact_radius: cr,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let min_dz_mm = |pts: &[[f32; 3]]| -> f32 {
+            let n = segs + 1;
+            let mut best = f32::INFINITY;
+            for ea in n..(2 * n - 1) {
+                let (a0, a1) = (Vec3::from(pts[ea]), Vec3::from(pts[ea + 1]));
+                for eb in 0..(n - 1) {
+                    let (b0, b1) = (Vec3::from(pts[eb]), Vec3::from(pts[eb + 1]));
+                    let (s, t, ca, cb) = closest_points_segments(
+                        Vec3::new(a0.x, a0.y, 0.0),
+                        Vec3::new(a1.x, a1.y, 0.0),
+                        Vec3::new(b0.x, b0.y, 0.0),
+                        Vec3::new(b1.x, b1.y, 0.0),
+                    );
+                    if ca.distance(cb) < 0.0005 {
+                        best = best.min(a0.lerp(a1, s).z - b0.lerp(b1, t).z);
+                    }
+                }
+            }
+            best * 1000.0
+        };
+        for sub in [4u32, 8, 16, 32] {
+            let sp = SettleParams {
+                max_steps: 200,
+                substeps: sub,
+                iterations: 6,
+                tolerance: 3e-5,
+                ..Default::default()
+            };
+            let rc = settle_cpu(&g, cfg, &fi, sp).unwrap();
+            let dz_c = min_dz_mm(&rc.points);
+            eprintln!(
+                "[Fix 2 floor CPU target={target_mm:.1}mm sub={sub:2}] dz={dz_c:.4} mm conv={} steps={}",
+                rc.converged, rc.steps
+            );
+            assert!(rc.converged, "CPU floor target={target_mm} sub={sub} did not converge");
+            assert!(dz_c >= target_mm * 0.95, "CPU floor dz={dz_c:.4} < {:.3}", target_mm * 0.95);
+            if let Some((device, queue)) = &gpu {
+                let rg = settle_gpu(device, queue, &g, cfg, &fi, sp).unwrap();
+                let dz_g = min_dz_mm(&rg.points);
+                eprintln!(
+                    "[Fix 2 floor GPU target={target_mm:.1}mm sub={sub:2}] dz={dz_g:.4} mm conv={} steps={}",
+                    rg.converged, rg.steps
+                );
+                assert!(rg.converged, "GPU floor target={target_mm} sub={sub} did not converge");
+                assert!(dz_g >= target_mm * 0.95, "GPU floor dz={dz_g:.4} < {:.3}", target_mm * 0.95);
+            }
+        }
+    }
+}
+
+/// Fix 3: Contact-aware inverse-gravity rest shape accounts for unilateral (pushing-only)
+/// collider support reactions instead of inventing huge rest-bend spikes on resting hair.
+#[test]
+fn fix3_contact_aware_rest_shape_from_styled() {
+    let r = 38e-6f32;
+    let margin = 0.001f32;
+    let z = r + margin;
+    let styled = straight(Vec3::new(0.0, 0.0, z), Vec3::X, 0.20, 20);
+    let floor = Colliders {
+        mesh: Some(make_floor(0.0, 0.5)),
+        ..Default::default()
+    };
+    let cfg = GroomSettings {
+        young_modulus: 3.0e9,
+        root_stiffness: 1.0,
+        stiffness_taper: 1.0,
+        margin,
+        gravity_compensation: true,
+        ..Default::default()
+    };
+    let max_deg = |g: &Groom| -> f32 {
+        g.rest_darboux
+            .iter()
+            .map(|d| Vec3::from(*d).length().to_degrees())
+            .fold(0.0f32, f32::max)
+    };
+
+    let mut unsup = Groom::from_strands(std::slice::from_ref(&styled), r, r).unwrap();
+    unsup
+        .rest_shape_from_styled(&cfg, RigidFrame::default(), None)
+        .unwrap();
+    let unsup_deg = max_deg(&unsup);
+
+    let mut sup = Groom::from_strands(std::slice::from_ref(&styled), r, r).unwrap();
+    sup.rest_shape_from_styled_supported(&cfg, RigidFrame::default(), None, &floor)
+        .unwrap();
+    let sup_deg = max_deg(&sup);
+    eprintln!("[Fix 3] horizontal 20cm hair on floor: unsup max={unsup_deg:.2} deg, sup max={sup_deg:.4} deg");
+    assert!(unsup_deg > 90.0, "expected huge unsupported spike, got {unsup_deg:.2} deg");
+    assert!(sup_deg < 0.5, "expected near-zero supported rest bend, got {sup_deg:.4} deg");
+
+    // Stays cleanly at rest on the floor and drops naturally when the floor is removed.
+    let on_floor = settle_cpu(&sup, cfg, &StepInput::new(&floor), SettleParams::default()).unwrap();
+    assert!(on_floor.converged);
+    let no_col = Colliders::default();
+    let free = settle_cpu(&sup, cfg, &StepInput::new(&no_col), SettleParams::default()).unwrap();
+    assert!(free.points.last().unwrap()[2] < -0.10, "supported hair should fall when floor is removed");
+}
+
+/// Fix 4: Carrying per-edge orientations (axial twist) across solver restarts and
+/// frame-by-frame steps eliminates twist-reset drift on both CPU and GPU.
+#[test]
+fn fix4_orientation_twist_carryover_drift_free() {
+    let r = 38e-6f32;
+    let styled = helix(Vec3::ZERO, 0.015, 0.04, 2.0, 24);
+    let groom = Groom::from_strands(std::slice::from_ref(&styled), r, r).unwrap();
+    let cfg = GroomSettings {
+        fps: 30.0,
+        substeps: 4,
+        iterations: 4,
+        young_modulus: 3.0e9,
+        root_stiffness: 1.0,
+        stiffness_taper: 1.0,
+        ..Default::default()
+    };
+    let no_col = Colliders::default();
+    let inp = StepInput::new(&no_col);
+    let max_mm = |a: &[[f32; 3]], b: &[[f32; 3]]| -> f32 {
+        a.iter()
+            .zip(b)
+            .map(|(p, q)| Vec3::from(*p).distance(Vec3::from(*q)))
+            .fold(0.0f32, f32::max)
+            * 1000.0
+    };
+
+    // CPU: 10 continuous steps vs 10 fresh-solver steps passing (pos, vel, orientations).
+    let mut cont = CpuGroomSolver::new(&groom, cfg, RigidFrame::default(), None).unwrap();
+    let mut last_c = cont.step(&inp).unwrap();
+    let mut pts = last_c.points.clone();
+    let mut vels = last_c.velocities.clone();
+    let mut quats = last_c.orientations.clone();
+    for _ in 1..10 {
+        last_c = cont.step(&inp).unwrap();
+        let mut fresh = CpuGroomSolver::new(&groom, cfg, RigidFrame::default(), None).unwrap();
+        fresh
+            .set_state_with_orientations(&pts, Some(&vels), Some(&quats))
+            .unwrap();
+        let f = fresh.step(&inp).unwrap();
+        pts = f.points;
+        vels = f.velocities;
+        quats = f.orientations;
+    }
+    let cpu_drift = max_mm(&last_c.points, &pts);
+    eprintln!("[Fix 4 CPU] 10-frame restart drift with orientations = {cpu_drift:.6} mm");
+    assert!(cpu_drift < 1e-4, "CPU twist carry-over drift {cpu_drift:.6} mm");
+
+    if let Some((device, queue)) = try_gpu() {
+        let mut gcont =
+            GroomSolver::new(&device, &queue, &groom, cfg, RigidFrame::default(), None).unwrap();
+        let mut gfresh =
+            GroomSolver::new(&device, &queue, &groom, cfg, RigidFrame::default(), None).unwrap();
+        let mut lc = gcont.step(&inp).unwrap();
+        let (mut gp, mut gv, mut gq) = (lc.points.clone(), lc.velocities.clone(), lc.orientations.clone());
+        for _ in 1..10 {
+            lc = gcont.step(&inp).unwrap();
+            gfresh
+                .set_state_with_orientations(&gp, Some(&gv), Some(&gq))
+                .unwrap();
+            let f = gfresh.step(&inp).unwrap();
+            gp = f.points;
+            gv = f.velocities;
+            gq = f.orientations;
+        }
+        let gpu_drift = max_mm(&lc.points, &gp);
+        eprintln!("[Fix 4 GPU] 10-frame restart drift with orientations = {gpu_drift:.6} mm");
+        assert!(gpu_drift < 1e-4, "GPU twist carry-over drift {gpu_drift:.6} mm");
+    }
+}
+
+/// Fix 6: 2,600 16-segment guide hairs (44,200 pts) settling over a head sphere +
+/// ~10k-triangle curved shoulder/torso mesh on BOTH multi-core CPU and GPU.
+#[test]
+fn fix6_bench_2600_guides_10k_tri_cpu_and_gpu() {
+    let n_guides = 2600usize;
+    let segs = 16usize;
+    let head_r = 0.095f32;
+    let golden = PI * (3.0 - 5.0f32.sqrt());
+    let strands: Vec<_> = (0..n_guides)
+        .map(|i| {
+            let z = 0.99 - (i as f32 / (n_guides - 1) as f32) * 0.89;
+            let rad = (1.0 - z * z).max(0.0).sqrt();
+            let theta = golden * i as f32;
+            let n = Vec3::new(rad * theta.cos(), rad * theta.sin(), z).normalize();
+            let root = n * (head_r + 0.002);
+            let out = Vec3::new(n.x, n.y, -0.35).normalize();
+            straight(root, out, 0.32, segs)
+        })
+        .collect();
+    let groom = Groom::from_strands(&strands, 35e-6, 15e-6).unwrap();
+    let mesh = make_uv_sphere(Vec3::new(0.0, 0.0, -0.26), 0.16, 70, 72); // 9,936 tris
+    let n_tris = mesh.triangles.len();
+    let colliders = Colliders {
+        spheres: vec![SphereCollider::stationary([0.0, 0.0, 0.0], head_r)],
+        mesh: Some(mesh),
+        ..Default::default()
+    };
+    let cfg = GroomSettings {
+        fps: 30.0,
+        substeps: 4,
+        iterations: 8,
+        young_modulus: 3.0e9,
+        root_stiffness: 0.5,
+        stiffness_taper: 0.5,
+        margin: 0.001,
+        ..Default::default()
+    };
+    let sp = SettleParams {
+        max_steps: 200,
+        substeps: 4,
+        iterations: 8,
+        dt: 1.0 / 30.0,
+        damping: 10.0,
+        tolerance: 2e-4,
+        velocity_reset: false,
+    };
+    let input = StepInput::new(&colliders);
+
+    let cpu_rep = settle_cpu(&groom, cfg, &input, sp).unwrap();
+    eprintln!(
+        "[Fix 6 CPU 2600x16 on {n_tris} tris] {:.1} ms, steps={}, conv={}, disp={:.2e}, pen={:.4} mm",
+        cpu_rep.elapsed_ms,
+        cpu_rep.steps,
+        cpu_rep.converged,
+        cpu_rep.max_disp,
+        cpu_rep.max_penetration * 1000.0
+    );
+    assert!(cpu_rep.converged, "CPU 2600-guide 10k-tri settle did not converge");
+    assert!(cpu_rep.peak_strain < 1e-3);
+
+    if let Some((device, queue)) = try_gpu() {
+        let mut gs =
+            GroomSolver::new(&device, &queue, &groom, cfg, RigidFrame::default(), None).unwrap();
+        let gpu_rep = gs.settle(&input, sp).unwrap();
+        eprintln!(
+            "[Fix 6 GPU 2600x16 on {n_tris} tris] {:.1} ms, steps={}, conv={}, disp={:.2e}, pen={:.4} mm",
+            gpu_rep.elapsed_ms,
+            gpu_rep.steps,
+            gpu_rep.converged,
+            gpu_rep.max_disp,
+            gpu_rep.max_penetration * 1000.0
+        );
+        assert!(gpu_rep.converged, "GPU 2600-guide 10k-tri settle did not converge");
+        assert!(gpu_rep.peak_strain < 1e-3);
+    }
+}
