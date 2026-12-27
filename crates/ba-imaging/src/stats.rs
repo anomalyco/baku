@@ -270,7 +270,7 @@ pub fn compute_image_stats_from_rgba8(width: u32, height: u32, rgba: &[u8]) -> I
     }
 }
 
-mod input;
+pub(crate) mod input;
 pub use input::{Crop, Mask, load_rgb8, load_rgb8_layer};
 
 /// Display-referred RGB8 statistics. Unlike render blank detection these

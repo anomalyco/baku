@@ -484,6 +484,8 @@ pub const PATH_PARAMS: &[(&str, &str)] = &[
     ("image.diff", "a"),
     ("image.diff", "b"),
     ("image.diff", "sequence"),
+    ("image.resize", "path"),
+    ("image.resize", "out"),
     ("image.save", "path"),
     ("render.contact_sheet", "images"),
     ("render.contact_sheet", "path"),

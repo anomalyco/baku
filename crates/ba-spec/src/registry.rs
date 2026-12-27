@@ -60,6 +60,7 @@ impl SpecRegistry {
                 | "texture.delight"
                 | "image.stats"
                 | "image.diff"
+                | "image.resize"
                 | "export.glb"
                 | "mesh.sculpt_strokes"
                 | "mesh.remesh"

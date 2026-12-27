@@ -639,10 +639,11 @@ pub const WAITER_TTL: Duration = Duration::from_secs(10);
 /// onto an idle worker between `resolve` and `start_payload`.
 pub const WAITER_CLAIM_TTL: Duration = Duration::from_secs(30);
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct PinnedWaiter {
     id: Id,
     generation: Id,
+    session: String,
     #[allow(dead_code)]
     seq: u64,
     /// Set while this waiter owns an active `Run` on the worker so its ticket
@@ -985,52 +986,73 @@ impl Home {
     /// line), or `None` if `worker_id` is invalid, unauthorized for
     /// `generation`, or collides with another session's ticket.
     pub fn enqueue_waiter(&self, generation: Id, worker_id: &str, waiter: Id) -> Option<usize> {
+        self.enqueue_waiter_for_session(generation, "", worker_id, waiter)
+    }
+
+    /// Like [`Self::enqueue_waiter`], recording the waiting `session` name so
+    /// [`Self::snapshot`] (`ba status`) can report ordered 1-based queue
+    /// positions per worker.
+    pub fn enqueue_waiter_for_session(
+        &self,
+        generation: Id,
+        session: &str,
+        worker_id: &str,
+        waiter: Id,
+    ) -> Option<usize> {
         let worker = worker_id.parse::<EndpointId>().ok()?;
         let now = self.now();
-        let mut s = self.lock();
-        if !s.trust.allowed(worker, generation) {
-            return None;
-        }
-        s.prune_waiters(worker, now);
-        let peer_idle = s.peers.get(&worker).is_some_and(|p| {
-            p.cloud.is_none()
-                && p.conn.open()
-                && p.state == "idle"
-                && !Self::has_active_direct(&s, p.owner)
-        });
-        if let Some(pos) = s
-            .waiters
-            .get(&worker)
-            .and_then(|q| q.iter().position(|w| w.id == waiter))
-        {
-            let entry = &mut s.waiters.get_mut(&worker).unwrap()[pos];
-            if entry.generation != generation {
+        let pos = {
+            let mut s = self.lock();
+            if !s.trust.allowed(worker, generation) {
                 return None;
             }
+            s.prune_waiters(worker, now);
+            let peer_idle = s.peers.get(&worker).is_some_and(|p| {
+                p.cloud.is_none()
+                    && p.conn.open()
+                    && p.state == "idle"
+                    && !Self::has_active_direct(&s, p.owner)
+            });
+            if let Some(pos) = s
+                .waiters
+                .get(&worker)
+                .and_then(|q| q.iter().position(|w| w.id == waiter))
+            {
+                let entry = &mut s.waiters.get_mut(&worker).unwrap()[pos];
+                if entry.generation != generation {
+                    return None;
+                }
+                if !session.is_empty() && entry.session.is_empty() {
+                    entry.session = session.to_owned();
+                }
+                let ttl = if pos == 0 && peer_idle {
+                    WAITER_CLAIM_TTL
+                } else {
+                    WAITER_TTL
+                };
+                entry.expires_at = now + ttl;
+                return Some(pos);
+            }
+            let seq = s.next_waiter_seq;
+            s.next_waiter_seq = s.next_waiter_seq.saturating_add(1);
+            let queue = s.waiters.entry(worker).or_default();
+            let pos = queue.len();
             let ttl = if pos == 0 && peer_idle {
                 WAITER_CLAIM_TTL
             } else {
                 WAITER_TTL
             };
-            entry.expires_at = now + ttl;
-            return Some(pos);
-        }
-        let seq = s.next_waiter_seq;
-        s.next_waiter_seq = s.next_waiter_seq.saturating_add(1);
-        let queue = s.waiters.entry(worker).or_default();
-        let pos = queue.len();
-        let ttl = if pos == 0 && peer_idle {
-            WAITER_CLAIM_TTL
-        } else {
-            WAITER_TTL
+            queue.push_back(PinnedWaiter {
+                id: waiter,
+                generation,
+                session: session.to_owned(),
+                seq,
+                active_run: None,
+                expires_at: now + ttl,
+            });
+            pos
         };
-        queue.push_back(PinnedWaiter {
-            id: waiter,
-            generation,
-            seq,
-            active_run: None,
-            expires_at: now + ttl,
-        });
+        self.0.changed.notify_waiters();
         Some(pos)
     }
 
@@ -1808,7 +1830,30 @@ impl Home {
     }
 
     pub fn snapshot(&self) -> Value {
+        let now_snap = self.now();
         let mut s = self.lock();
+        let queued_workers: Vec<EndpointId> = s.waiters.keys().copied().collect();
+        for worker in queued_workers {
+            s.prune_waiters(worker, now_snap);
+        }
+        let waiting_queues: BTreeMap<EndpointId, Vec<Value>> = s
+            .waiters
+            .iter()
+            .map(|(&worker, q)| {
+                let rows: Vec<Value> = q
+                    .iter()
+                    .filter(|w| w.active_run.is_none())
+                    .enumerate()
+                    .map(|(idx, w)| {
+                        json!({
+                            "position": idx + 1,
+                            "session": w.session,
+                        })
+                    })
+                    .collect();
+                (worker, rows)
+            })
+            .collect();
         let rates = s.live.rates();
         let home_rate = rates.get(&[0; 32]).copied().unwrap_or_default();
         let mut assignments = s.assignments();
@@ -1852,7 +1897,9 @@ impl Home {
                 "relay_peer_id":p.relay_peer.map(hex::encode),
                 "outbox_frames":p.outbox_frames,
                 "health_status":p.health_status.as_str(),
-                "grace_remaining_s":grace_remaining_s
+                "grace_remaining_s":grace_remaining_s,
+                "waiting": waiting_queues.get(id).map_or(0, Vec::len),
+                "queue": waiting_queues.get(id).cloned().unwrap_or_default()
             });
             if let Some(caps) = &p.native {
                 worker["bsg1"] = json!(caps);
@@ -1864,8 +1911,10 @@ impl Home {
         }
         for id in s.trust.peers() {
             if !s.peers.contains_key(&id) {
+                let queue = waiting_queues.get(&id).cloned().unwrap_or_default();
                 workers.push(json!({
-                    "id":id.to_string(),"state":"offline","reason":"worker_offline","leased":[]
+                    "id":id.to_string(),"state":"offline","reason":"worker_offline","leased":[],
+                    "waiting": queue.len(), "queue": queue
                 }));
             }
         }
@@ -2308,7 +2357,7 @@ impl Home {
             BTreeMap::new()
         };
         if let (Some(worker_ep), Some(g), Some(w)) = (direct_worker, lan_gen, waiter) {
-            s.bind_waiter_run(worker_ep, g, w, id, now);
+            s.bind_waiter_run(worker_ep, g, &spec.session, w, id, now);
         }
         s.runs.insert(
             id,
@@ -3466,6 +3515,7 @@ impl State {
         &mut self,
         worker: EndpointId,
         generation: Id,
+        session: &str,
         waiter: Id,
         run_id: Id,
         now: Instant,
@@ -3475,6 +3525,9 @@ impl State {
             .get_mut(&worker)
             .and_then(|q| q.iter_mut().find(|w| w.id == waiter && w.generation == generation))
         {
+            if !session.is_empty() && entry.session.is_empty() {
+                entry.session = session.to_owned();
+            }
             entry.active_run = Some(run_id);
             entry.expires_at = now + WAITER_TTL;
             return;
@@ -3487,6 +3540,7 @@ impl State {
             .push_back(PinnedWaiter {
                 id: waiter,
                 generation,
+                session: session.to_owned(),
                 seq,
                 active_run: Some(run_id),
                 expires_at: now + WAITER_TTL,
@@ -3855,7 +3909,7 @@ mod publication_tests {
         let now = home.now();
         {
             let mut s = home.lock();
-            s.bind_waiter_run(worker, gen_a, w1, run1, now);
+            s.bind_waiter_run(worker, gen_a, "sess-a", w1, run1, now);
             s.finish_waiter_run(worker, run1, false, now);
             assert!(!s.blocked_by_waiter(worker, gen_a, Some(w1)));
             assert!(s.blocked_by_waiter(worker, gen_b, Some(w2)));
@@ -3866,7 +3920,7 @@ mod publication_tests {
         let run1_retry = [0x12; 16];
         {
             let mut s = home.lock();
-            s.bind_waiter_run(worker, gen_a, w1, run1_retry, now);
+            s.bind_waiter_run(worker, gen_a, "sess-a", w1, run1_retry, now);
             s.finish_waiter_run(worker, run1_retry, true, now);
             assert!(!s.blocked_by_waiter(worker, gen_b, Some(w2)));
             assert!(s.blocked_by_waiter(worker, gen_a, Some(w3)));
@@ -3892,5 +3946,86 @@ mod publication_tests {
         // Explicit release clears the queue immediately.
         home.release_waiter(gen_a, &worker_str, w3);
         assert!(!home.lock().has_waiters(worker));
+    }
+
+    #[tokio::test]
+    async fn snapshot_reports_waiting_count_and_ordered_queue_positions() {
+        let (_dir, home, active_run) = run();
+        let worker_dir = tempfile::tempdir().unwrap();
+        let worker_trust = Trust::open(worker_dir.path(), Role::Worker).unwrap();
+        let worker = worker_trust.id();
+        let worker_str = worker.to_string();
+        let gen_a = [0xC1; 16];
+        let gen_b = [0xC2; 16];
+        let gen_c = [0xC3; 16];
+        {
+            let mut s = home.lock();
+            let addr = iroh::EndpointAddr::new(s.trust.id())
+                .with_ip_addr(([127, 0, 0, 1], 9101).into());
+            let invite = s.trust.host(worker, gen_a, addr.clone()).unwrap().unwrap();
+            let (invite_id, token) =
+                match crate::invite::pairing(&invite.encode(), worker).unwrap().message {
+                    crate::wire::Message::Pair {
+                        invite_id, token, ..
+                    } => (invite_id, token),
+                    _ => unreachable!(),
+                };
+            s.trust.redeem(worker, invite_id, token).unwrap();
+            assert!(s.trust.host(worker, gen_b, addr.clone()).unwrap().is_none());
+            assert!(s.trust.host(worker, gen_c, addr).unwrap().is_none());
+        }
+
+        // One active (currently rendering) waiter + 2 queued waiters behind it.
+        let (w_active, w1, w2) = ([0x10; 16], [0x11; 16], [0x12; 16]);
+        assert_eq!(
+            home.enqueue_waiter_for_session(gen_a, "show-active", &worker_str, w_active),
+            Some(0)
+        );
+        {
+            let now = home.now();
+            home.lock()
+                .bind_waiter_run(worker, gen_a, "show-active", w_active, active_run.id(), now);
+        }
+        assert_eq!(
+            home.enqueue_waiter_for_session(gen_b, "show-handto", &worker_str, w1),
+            Some(1)
+        );
+        assert_eq!(
+            home.enqueue_waiter_for_session(gen_c, "face-asleep", &worker_str, w2),
+            Some(2)
+        );
+
+        let snap = home.snapshot();
+        let row = snap["workers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["id"] == worker_str)
+            .expect("worker row in snapshot");
+        assert_eq!(row["waiting"], 2);
+        assert_eq!(
+            row["queue"],
+            json!([
+                {"position": 1, "session": "show-handto"},
+                {"position": 2, "session": "face-asleep"},
+            ])
+        );
+
+
+        // Releasing w1 promotes w2 to position 1 and drops waiting to 1.
+        home.release_waiter(gen_b, &worker_str, w1);
+        let snap2 = home.snapshot();
+        let row2 = snap2["workers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["id"] == worker_str)
+            .unwrap();
+        assert_eq!(row2["waiting"], 1);
+        assert_eq!(
+            row2["queue"],
+            json!([{"position": 1, "session": "face-asleep"}])
+        );
+        drop(active_run);
     }
 }

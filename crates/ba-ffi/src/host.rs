@@ -1218,6 +1218,7 @@ pub struct BaHostApi {
         *const crate::BaSoftCapsule, usize,
     ) -> BaStatus,
     pub scene_snow_look: unsafe extern "C" fn(u64, *mut u32) -> BaStatus,
+    pub set_last_error: unsafe extern "C" fn(*const u8, usize),
 }
 
 pub static BA_HOST_API: BaHostApi = BaHostApi {
@@ -1550,6 +1551,7 @@ pub static BA_HOST_API: BaHostApi = BaHostApi {
     soft_layer_raw: crate::ba_soft_layer_raw,
     soft_skin_raw: crate::ba_soft_skin_raw,
     scene_snow_look: ba_scene_snow_look,
+    set_last_error: crate::ba_set_last_error,
 };
 
 #[unsafe(no_mangle)]
@@ -2825,10 +2827,10 @@ mod tests {
         let api = unsafe { &*ba_host_api() };
         assert_eq!(api.abi_version, BA_HOST_ABI_VERSION);
         assert_eq!(api.struct_size as usize, size_of::<BaHostApi>());
-        // 8-byte header (abi_version + struct_size) + 327 function pointers.
+        // 8-byte header (abi_version + struct_size) + 328 function pointers.
         assert_eq!(
             size_of::<BaHostApi>(),
-            8 + 327 * size_of::<usize>(),
+            8 + 328 * size_of::<usize>(),
             "BaHostApi field count drifted from baku.h"
         );
 

@@ -30,6 +30,7 @@ enum {
  * Outputs must be writable and must not overlap inputs or other outputs. */
 /* Borrowed error text, valid until next Baku status call on this thread. */
 const char *ba_last_error(void);
+void ba_set_last_error(const uint8_t *msg, size_t len);
 
 /* Owned binary buffer allocated by Baku. Release with ba_bytes_free.
  * Zero-initialized {NULL, 0, 0} is valid and freeing it is a no-op. */
@@ -2632,6 +2633,7 @@ typedef struct BaHostApi {
                             const BaSoftConstraint *constraints, const BaSoftCapsule *capsules,
                             size_t obstacles);
   BaStatus (*scene_snow_look)(BaScene scene, uint32_t *out);
+  void (*set_last_error)(const uint8_t *msg, size_t len);
 } BaHostApi;
 
 /* Generic Native Extension API (ba-ext v2) & Armature Pose / Full-Body IK */

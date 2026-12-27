@@ -611,6 +611,8 @@ RENDERING & OUTPUT
       preset: baku.BA_VIDEO_PREVIEW, denoise: true })?
   s.beats(film, "out_beats/", [baku.BeatMark { label: "impact", frame: 6 }], baku.BeatsOptions { ... })?
   s.render_aovs(film, frame, "beauty,normal,depth,albedo", "check.exr")?  // AO/clay overrides too
+  // Render receipts already include a model-sized preview.path (<= 1568 px); resize any file with:
+  //   ba image resize in.png out.jpg --model   # or --max-edge N | --width W --height H
   s.save_blend_current("shot.blend")?, s.save_blend("frame.blend", frame)?, s.open_native("scene.blend")
 
 More: ba guide shape | materials | shaders | bake | assets | snow | fluid | rig | qa | all
@@ -641,6 +643,8 @@ CLI & MCP CHECKS (same params/results as commands):
   ba render.contact_sheet --path check.png --cols 2 --preset workbench --views '[...]'
   ba image stats frame.png --box 0,0,399,299 --luma-above 200
   ba image diff A.png B.png ; ba image diff --sequence 'frame_*.exr'
+  ba image resize in.png out.jpg --model   # or --max-edge 640 | --width W --height H (PNG/JPEG/EXR)
+  Note: render receipts already include a model-sized preview.path (<= 1568 px long edge).
   MCP: ba_describe {command:"spatial.clearance", full:true}; ba_exec {command, params}.
   Advisory JSON only: no render depends on lint; --fail-on error|warning makes findings exit 6.
   Contact thresholds: < -0.0005 intersecting | <= 0.0005 contact | <= 0.005 near | else clear.
@@ -988,8 +992,8 @@ pub fn lookup(name: &str) -> Option<String> {
         "snow" => Some(SNOW.to_owned()),
         "fluid" | "liquid" | "smoke" | "rain" => Some(FLUID.to_owned()),
         "rig" | "rigging" | "armature" | "skin" | "ik" | "pose" => Some(RIG.to_owned()),
-        "scene" | "anim" | "doc" | "groups" => Some(SCENE.to_owned()),
-        "qa" | "errors" | "diagnostics" => Some(QA.to_owned()),
+        "scene" | "anim" | "doc" | "groups" | "render" => Some(SCENE.to_owned()),
+        "qa" | "errors" | "diagnostics" | "image" => Some(QA.to_owned()),
         "farm" | "worker" | "cloud" | "lan" => Some(FARM.to_owned()),
         "all" => Some(format!(
             "{BLOOD}\n{RUN}\n{}\n{CORE}\n{MATERIALS}\n{SHADERS}\n{BAKE}\n{ASSETS}\n{SNOW}\n{FLUID}\n{RIG}\n{SCENE}\n{QA}\n{FARM}",

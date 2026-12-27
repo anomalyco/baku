@@ -560,6 +560,71 @@ pub fn diff(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value, Comman
     measure(ctx, params, true)
 }
 
+pub fn resize(ctx: &mut NativeContext<'_>, p: &Value) -> Result<Value, CommandError> {
+    let fail = |s: String| invalid(s, "See ba describe image.resize.");
+    let raw_in = p["path"]
+        .as_str()
+        .ok_or_else(|| fail("Expected input path".into()))?;
+    let raw_out = p["out"]
+        .as_str()
+        .ok_or_else(|| fail("Expected output path 'out'".into()))?;
+    let layer = match &p["layer"] {
+        Value::Null => None,
+        Value::String(s) if !s.is_empty() => Some(s.as_str()),
+        _ => return Err(fail("layer expects a non-empty string".into())),
+    };
+    let u32_opt = |key: &str| -> Result<Option<u32>, CommandError> {
+        match &p[key] {
+            Value::Null => Ok(None),
+            v => v
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .map(Some)
+                .ok_or_else(|| fail(format!("{key} expects a positive integer"))),
+        }
+    };
+    let model = p["model"].as_bool().unwrap_or(false);
+    let max_edge = u32_opt("max_edge")?;
+    let width = u32_opt("width")?;
+    let height = u32_opt("height")?;
+    let modes = usize::from(model)
+        + usize::from(max_edge.is_some())
+        + usize::from(width.is_some() || height.is_some());
+    if modes != 1 {
+        return Err(fail(
+            "Pass exactly one of model:true, max_edge, or width + height".into(),
+        ));
+    }
+    let target = if model {
+        ba_imaging::ResizeTarget::Model
+    } else if let Some(edge) = max_edge {
+        ba_imaging::ResizeTarget::MaxEdge(edge)
+    } else {
+        match (width, height) {
+            (Some(w), Some(h)) => ba_imaging::ResizeTarget::Exact { width: w, height: h },
+            _ => return Err(fail("Pass both width and height together".into())),
+        }
+    };
+    let src = ctx.files.source(Path::new(raw_in))?;
+    let dst = ctx.files.destination(Path::new(raw_out))?;
+    let input_bytes = ctx.files.read(&src)?;
+    let resized = ba_imaging::resize_image_bytes(&src, &input_bytes, &dst, target, layer)
+        .map_err(fail)?;
+    let len = resized.bytes.len();
+    ctx.files
+        .publish(vec![Output::bytes(dst.clone(), resized.bytes)])?;
+    Ok(json!({
+        "path": dst.to_string_lossy(),
+        "width": resized.width,
+        "height": resized.height,
+        "source_width": resized.source_width,
+        "source_height": resized.source_height,
+        "mime": resized.mime,
+        "bytes": len,
+        "quality": resized.quality,
+    }))
+}
+
 /// Every directory is resolved before a glob expands, and each match is read
 /// through the host's file authority.
 fn measure(ctx: &mut NativeContext<'_>, p: &Value, diff: bool) -> Result<Value, CommandError> {

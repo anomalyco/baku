@@ -1186,7 +1186,7 @@ pub fn run_command(globals: &Globals, command: &str, tokens: &[String]) -> i32 {
         }
     }
     // Files are measured here, like `ba image stats|diff`: no session is involved.
-    if matches!(command, "image.stats" | "image.diff") {
+    if matches!(command, "image.stats" | "image.diff" | "image.resize") {
         return image::run_command(globals, command, &params);
     }
     if command == "program.run" {

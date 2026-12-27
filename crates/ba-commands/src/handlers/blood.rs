@@ -582,6 +582,7 @@ struct InvokeOutcome {
     trap_code: i32,
     trap_msg: String,
     ffi_error: String,
+    stdout: String,
     panicked: bool,
     entry_invoked: bool,
 }
@@ -767,6 +768,7 @@ fn dlopen_and_invoke(plugin: &Path, scene_handle: u64) -> Result<InvokeOutcome, 
                 trap_code: 0,
                 trap_msg: String::new(),
                 ffi_error: "direct Blood plugin requires a shared libba_ffi host".to_owned(),
+                stdout: String::new(),
                 panicked: false,
                 entry_invoked: false,
             });
@@ -784,6 +786,7 @@ fn dlopen_and_invoke(plugin: &Path, scene_handle: u64) -> Result<InvokeOutcome, 
                 trap_msg: String::new(),
                 ffi_error: "direct Blood plugin was compiled for a different Baku build/ABI"
                     .to_owned(),
+                stdout: String::new(),
                 panicked: false,
                 entry_invoked: false,
             });
@@ -885,42 +888,44 @@ unsafe fn invoke_preloaded(
     }
     let _tls_guard = BloodThreadGuard(thread_leave);
 
-    let call = catch_unwind(AssertUnwindSafe(|| {
-        // SAFETY: `scene_handle` is a valid borrowed engine scene handle while the host context
-        // is active. Direct plugins resolve `ba_*` symbols against the already-loaded
-        // `libba_ffi`; legacy plugins receive the static `@repr(C)`-matched `BA_HOST_API`.
-        let status = if plugin.is_direct {
-            let entry_direct: BaBloodEntryDirectFn =
-                unsafe { cast_fn(plugin.entry_fn) }.expect("checked non-zero");
-            unsafe { entry_direct(scene_handle) }
-        } else {
-            let entry_legacy: BaBloodEntryFn =
-                unsafe { cast_fn(plugin.entry_fn) }.expect("checked non-zero");
-            unsafe { entry_legacy(&BA_HOST_API, scene_handle) }
-        };
-        let trapped = cdylib_trap.map_or(0, |f| unsafe { f() });
-        let trap_code = if trapped != 0 {
-            last_trap_code.map_or(trapped, |f| unsafe { f() })
-        } else {
-            0
-        };
-        let trap_msg = if trapped != 0 {
-            last_trap_msg
-                .map(|f| unsafe {
-                    let p = f();
-                    if p.is_null() {
-                        String::new()
-                    } else {
-                        CStr::from_ptr(p).to_string_lossy().into_owned()
-                    }
-                })
-                .unwrap_or_default()
-        } else {
-            String::new()
-        };
-        let ffi_error = ba_ffi::last_error_string();
-        (status, trapped, trap_code, trap_msg, ffi_error)
-    }));
+    let (call, stdout) = super::render_console::capture_stdout(|| {
+        catch_unwind(AssertUnwindSafe(|| {
+            // SAFETY: `scene_handle` is a valid borrowed engine scene handle while the host context
+            // is active. Direct plugins resolve `ba_*` symbols against the already-loaded
+            // `libba_ffi`; legacy plugins receive the static `@repr(C)`-matched `BA_HOST_API`.
+            let status = if plugin.is_direct {
+                let entry_direct: BaBloodEntryDirectFn =
+                    unsafe { cast_fn(plugin.entry_fn) }.expect("checked non-zero");
+                unsafe { entry_direct(scene_handle) }
+            } else {
+                let entry_legacy: BaBloodEntryFn =
+                    unsafe { cast_fn(plugin.entry_fn) }.expect("checked non-zero");
+                unsafe { entry_legacy(&BA_HOST_API, scene_handle) }
+            };
+            let trapped = cdylib_trap.map_or(0, |f| unsafe { f() });
+            let trap_code = if trapped != 0 {
+                last_trap_code.map_or(trapped, |f| unsafe { f() })
+            } else {
+                0
+            };
+            let trap_msg = if trapped != 0 {
+                last_trap_msg
+                    .map(|f| unsafe {
+                        let p = f();
+                        if p.is_null() {
+                            String::new()
+                        } else {
+                            CStr::from_ptr(p).to_string_lossy().into_owned()
+                        }
+                    })
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let ffi_error = ba_ffi::last_error_string();
+            (status, trapped, trap_code, trap_msg, ffi_error)
+        }))
+    });
 
     match call {
         Ok((status, trapped, trap_code, trap_msg, ffi_error)) => Ok(InvokeOutcome {
@@ -929,6 +934,7 @@ unsafe fn invoke_preloaded(
             trap_code,
             trap_msg,
             ffi_error,
+            stdout,
             panicked: false,
             entry_invoked: true,
         }),
@@ -938,6 +944,7 @@ unsafe fn invoke_preloaded(
             trap_code: 0,
             trap_msg: String::new(),
             ffi_error: "panic caught across ba_blood_entry FFI boundary".to_owned(),
+            stdout,
             panicked: true,
             entry_invoked: true,
         }),
@@ -1025,6 +1032,7 @@ struct ProgramRunOutput {
     artifacts: Map<String, Value>,
     previews: Vec<String>,
     qa: Value,
+    stdout: String,
 }
 
 /// Execute `BKU1` `0x1b` `ProgramRun` on the actor thread without JSON on the wire.
@@ -1164,7 +1172,7 @@ pub fn handle_with_runtime(
         explicit_runtime,
     )?;
 
-    Ok(json!({
+    let mut res = json!({
         "ok": true,
         "backend": "direct-engine",
         "cache_hit": out.resolved.cache_hit,
@@ -1180,7 +1188,11 @@ pub fn handle_with_runtime(
         "artifacts": out.artifacts,
         "previews": out.previews,
         "qa": out.qa,
-    }))
+    });
+    if !out.stdout.is_empty() {
+        res["stdout"] = json!(out.stdout);
+    }
+    Ok(res)
 }
 
 fn run_inner(
@@ -1470,6 +1482,9 @@ fn run_inner(
         details["trapped"] = json!(outcome.trapped != 0);
         details["trap_code"] = json!(outcome.trap_code);
         details["ba_last_error"] = json!(outcome.ffi_error);
+        if !outcome.stdout.is_empty() {
+            details["stdout"] = json!(outcome.stdout);
+        }
         let mut err = CommandError::new(ErrorCode::ScriptError, msg).with_details(details);
         if outcome.ffi_error.contains("duplicate material name") {
             err = err.with_hint(
@@ -1860,6 +1875,7 @@ fn run_inner(
         artifacts,
         previews,
         qa,
+        stdout: outcome.stdout,
     })
 }
 
@@ -1983,6 +1999,108 @@ mod tests {
         assert_eq!(
             err.details.as_ref().and_then(|d| d.get("blood_code")),
             Some(&json!(BLOOD_COMPILE_ERROR_CODE))
+        );
+    }
+
+    #[test]
+    fn program_run_surfaces_ba_error_said_and_keeps_status_only_compat() {
+        if crate::blood_compile::discover_blood().is_err() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = tmp.path().join("rt");
+
+        // 1. BaError { status, said } with NO `needs { baku.Baku }` or `Stdio`!
+        let src = "use baku\n\
+            pub fn run(s: baku.Scene) fails { baku.BaError } {\n\
+                let _ = s\n\
+                fail baku.BaError { status: baku.BA_INVALID_ARGUMENT, said: \"there is no light \\\"sotf\\\"; there are: soft, editorial, dark\" }\n\
+            }\n";
+        let err = run_with(&rt, &json!({ "code": src, "include_qa": false }))
+            .expect_err("BaError with said must fail");
+        let expected = "there is no light \"sotf\"; there are: soft, editorial, dark";
+        assert_eq!(err.code, ErrorCode::ScriptError);
+        assert_eq!(
+            err.details.as_ref().and_then(|d| d["ba_last_error"].as_str()),
+            Some(expected),
+            "{err:?}"
+        );
+        assert_eq!(
+            err.message,
+            format!("Blood script failed with BA_INVALID_ARGUMENT (1): {expected}")
+        );
+
+        // 2. Control characters (e.g. ESC/BEL) are stripped by ba_set_last_error.
+        let ctrl_src = "use baku\n\
+            pub fn run(s: baku.Scene) fails { baku.BaError } {\n\
+                let _ = s\n\
+                fail baku.BaError { status: baku.BA_INVALID_ARGUMENT, said: \"  bad\\x1b[31m\\x07value  \" }\n\
+            }\n";
+        let ctrl_err = run_with(&rt, &json!({ "code": ctrl_src, "include_qa": false }))
+            .expect_err("BaError with control chars must fail");
+        assert_eq!(
+            ctrl_err.details.as_ref().and_then(|d| d["ba_last_error"].as_str()),
+            Some("bad[31mvalue"),
+            "{ctrl_err:?}"
+        );
+
+        // 3. Existing BaError { status } construction and catch pattern still compile.
+        let compat_src = "use baku\n\
+            fn boom() fails { baku.BaError } {\n\
+                fail baku.BaError { status: baku.BA_INVALID_ARGUMENT }\n\
+            }\n\
+            pub fn run(s: baku.Scene) fails { baku.BaError } {\n\
+                let _ = s\n\
+                let code = try { boom()?; 0 } catch { baku.BaError { status } => status }\n\
+                if code != baku.BA_INVALID_ARGUMENT {\n\
+                    fail baku.BaError { status: baku.BA_ENGINE }\n\
+                }\n\
+            }\n";
+        let ok = run_with(&rt, &json!({ "code": compat_src, "include_qa": false }))
+            .expect("legacy BaError { status } script must compile and pass");
+        assert_eq!(ok["ok"], true);
+    }
+
+    #[test]
+    fn program_run_captures_blood_stdout_on_success_and_failure() {
+        if crate::blood_compile::discover_blood().is_err() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = tmp.path().join("rt");
+
+        let src = "use baku\n\
+            pub fn run(s: baku.Scene) needs { std.sys.Stdio } fails { baku.BaError } {\n\
+                let _ = s\n\
+                std.sys.Stdio.write_out(std.bytes.of_str(\"hello from blood\\n\")) ?? ()\n\
+            }\n";
+        let res = run_with(&rt, &json!({ "code": src, "include_qa": false }))
+            .expect("stdout script must succeed");
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["stdout"], "hello from blood\n");
+
+        // Silent script omits `stdout`.
+        let quiet = "use baku\npub fn run(s: baku.Scene) fails { baku.BaError } { let _ = s }\n";
+        let qres = run_with(&rt, &json!({ "code": quiet, "include_qa": false }))
+            .expect("quiet script must succeed");
+        assert!(qres.get("stdout").is_none(), "got {qres}");
+
+        // Stdout written before a failure is preserved in details.stdout.
+        let fail_src = "use baku\n\
+            pub fn run(s: baku.Scene) needs { std.sys.Stdio } fails { baku.BaError } {\n\
+                let _ = s\n\
+                std.sys.Stdio.write_out(std.bytes.of_str(\"before fail\\n\")) ?? ()\n\
+                fail baku.BaError { status: baku.BA_INVALID_ARGUMENT, said: \"stopped\" }\n\
+            }\n";
+        let err = run_with(&rt, &json!({ "code": fail_src, "include_qa": false }))
+            .expect_err("failing script must error");
+        assert_eq!(
+            err.details.as_ref().and_then(|d| d["stdout"].as_str()),
+            Some("before fail\n")
+        );
+        assert_eq!(
+            err.details.as_ref().and_then(|d| d["ba_last_error"].as_str()),
+            Some("stopped")
         );
     }
 }
