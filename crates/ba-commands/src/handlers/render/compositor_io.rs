@@ -511,6 +511,7 @@ mod tests {
             render_ms: 1.0,
             elapsed_ms: 1.0,
             engine: "CYCLES".into(),
+            preview_backend: None,
         };
         let view = DisplayView::new("AgX", "None", 0.0, 1.0).unwrap();
         let (replaced, warnings) = apply_to_output(

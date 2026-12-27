@@ -732,10 +732,14 @@ const RUN: &str = r##"run — single-command Blood 0.0.23 workflow
 Usage: ba run <program.blood | dir/ | -> [options] [-- key=val ...]
   Compiles Blood 0.0.23 source into a cached plugin, executes `pub fn run(s: baku.Scene)`
   atomically (with rollback on error), appends inline QA, and optionally renders/exports.
-  Pass `--session NAME` to reuse a warm `ba-daemon` + warm Cycles worker; stop it with
-  `ba --session NAME session.shutdown`.
+  Pass `--session NAME` to keep the scene and Cycles worker warm; save with
+  `ba --session NAME session.save --path shot.blend` and stop with `ba --session NAME session.shutdown`.
   For Blood language and stdlib syntax, load the `blood` skill (or run `blood guide`).
-  Block framing, clearances, and multi-camera cuts fast with `--preset workbench` before Cycles.
+
+  Stdin (`-`) & warm in-place edits:
+    Pass `-` to read a Blood snippet from stdin and mutate the open `--session NAME` scene
+    in place (e.g. `ba run - --session s01 --preset workbench --render check.png <<'EOF' ... EOF`).
+    Existing objects, materials, lights, cameras, and live sims stay intact unless `--reset` is passed.
 
   Multi-file local modules:
     Pass `ba run shot/main.blood` or `ba run ./shot/` to compile sibling `.blood` files

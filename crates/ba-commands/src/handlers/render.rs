@@ -1044,6 +1044,7 @@ thread_local! {
     static ALLOW_CPU_PREVIEW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static PREVIEW_BEAUTY_EXR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static PREVIEW_DEVICE: std::cell::Cell<Option<preview_raster::Device>> = const { std::cell::Cell::new(None) };
+    static LAST_PREVIEW_BACKEND: std::cell::Cell<Option<preview_raster::Backend>> = const { std::cell::Cell::new(None) };
     static DENOISE_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static CAMERA_OVERRIDE_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static LAST_DISPLAY_RGBA: RefCell<Option<(Vec<u8>, u32, u32)>> = const { RefCell::new(None) };
@@ -1226,23 +1227,44 @@ impl DeviceOverride {
         engine: Option<&str>,
         engine_source: &str,
     ) -> Result<Option<Self>, CommandError> {
-        let Some(requested) = get_str(params, "device")? else {
-            return Ok(None);
-        };
-        let requested = requested.to_uppercase();
-        if requested == "AUTO" {
+        let effective = engine
+            .map(str::to_string)
+            .or_else(|| rna_str(ctx.engine, "scene.render.engine"))
+            .unwrap_or_default();
+        let requested = get_str(params, "device")?.map(str::to_uppercase);
+        if requested.as_deref().is_none_or(|r| r == "AUTO") {
+            // On a lazy-GPU session (`engine.gpu_enabled() == false` while the
+            // daemon permits GPU), enable GPU for the duration of a workbench /
+            // wireframe render so `Device::Auto` uses `wgpu` instead of
+            // silently dropping to CPU.
+            if effective == "BLENDER_WORKBENCH"
+                && !ctx.engine.gpu_enabled()
+                && std::env::var("BAKU_GPU").as_deref() != Ok("0")
+                && (crate::render_executor::enabled()
+                    || (!matches!(ctx.config.gpu, ba_protocol::GpuMode::Off)
+                        && super::gpu::state(false, true)["enabled"] == true))
+            {
+                ctx.engine.set_gpu_enabled(true);
+                return Ok(Some(Self {
+                    previous: None,
+                    previous_reason: None,
+                    previous_gpu: Some(false),
+                    scene_checkpoint: None,
+                    _preview_device: Some(PreviewDeviceGuard::apply(Some(
+                        preview_raster::Device::Auto,
+                    ))),
+                    active: false,
+                }));
+            }
             return Ok(None);
         }
+        let requested = requested.expect("checked above");
         if !matches!(requested.as_str(), "CPU" | "GPU" | "OPTIX" | "METAL") {
             return Err(invalid(
                 format!("Unknown device '{requested}'"),
                 "Use AUTO (the scene's device), CPU, GPU, OPTIX, or METAL.",
             ));
         }
-        let effective = engine
-            .map(str::to_string)
-            .or_else(|| rna_str(ctx.engine, "scene.render.engine"))
-            .unwrap_or_default();
         if effective == "BLENDER_WORKBENCH" {
             let preview_dev = match requested.as_str() {
                 "CPU" => preview_raster::Device::Cpu,
@@ -1760,8 +1782,17 @@ fn native_render_one_with(
         if !eng.gpu_enabled() && dev == preview_raster::Device::Auto {
             dev = preview_raster::Device::Cpu;
         }
-        eng.render_preview_output_with_device(settings, dev)
-            .map_err(render_err)
+        // Only read back the depth buffer when an EXR output may consume it.
+        let need_depth = rna_str(eng, "scene.render.image_settings.file_format")
+            .is_some_and(|f| f.starts_with("OPEN_EXR"));
+        LAST_PREVIEW_BACKEND.set(None);
+        let res = eng
+            .render_preview_output_opts(settings, dev, need_depth)
+            .map_err(render_err);
+        if let Ok(ref out) = res {
+            LAST_PREVIEW_BACKEND.set(out.preview_backend);
+        }
+        res
     } else {
         let worker = discover_cycles_worker()?;
         let spp = if samples > 0 {
@@ -2657,6 +2688,7 @@ pub(super) fn render_cycles_exr_single_pass(
         render_ms,
         elapsed_ms: render_ms,
         engine: "CYCLES".to_owned(),
+        preview_backend: None,
     };
     Ok((out, extra))
 }
@@ -3726,6 +3758,25 @@ fn plan_tiles(frames: &[i32]) -> TilePlan {
 // Engine / preview-mode selection
 // --------------------------------------------------------------------------- //
 
+const PREVIEW_MAX_EDGE: i32 = 960;
+
+/// Default blocking resolution for `workbench` / `wireframe` presets when
+/// explicit `width`/`height` are omitted: preserves the scene's aspect ratio
+/// with the longest edge scaled down to `PREVIEW_MAX_EDGE` (e.g. `1920x1080`
+/// and `1280x720` both become `960x540`). Smaller scenes keep their own size.
+fn preview_default_size(scene_w: i32, scene_h: i32) -> (i32, i32) {
+    let w = scene_w.max(RES_MIN);
+    let h = scene_h.max(RES_MIN);
+    let max_edge = w.max(h);
+    if max_edge <= PREVIEW_MAX_EDGE {
+        return (w, h);
+    }
+    let scale = f64::from(PREVIEW_MAX_EDGE) / f64::from(max_edge);
+    let out_w = (f64::from(w) * scale).round() as i32;
+    let out_h = (f64::from(h) * scale).round() as i32;
+    (out_w.max(RES_MIN), out_h.max(RES_MIN))
+}
+
 fn mode_engine(mode: &str, simplify_override: Option<i32>) -> Result<(String, i32), CommandError> {
     let (engine, simplify) = match mode {
         "workbench" | "wireframe" => ("BLENDER_WORKBENCH", 0),
@@ -4434,11 +4485,17 @@ fn handle_frame_inner(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
         check_range("samples", samples, 1, SAMPLES_MAX)?;
     }
 
+    let raw_scene_w = rna_i32(eng, "scene.render.resolution_x").unwrap_or(1920);
+    let raw_scene_h = rna_i32(eng, "scene.render.resolution_y").unwrap_or(1080);
     let (scene_w, scene_h, scene_pct) = match preview {
+        Some(_) if matches!(preset, "workbench" | "wireframe") => {
+            let (pw, ph) = preview_default_size(raw_scene_w, raw_scene_h);
+            (pw, ph, 100)
+        }
         Some(_) => (320, 180, 100),
         None => (
-            rna_i32(eng, "scene.render.resolution_x").unwrap_or(1920),
-            rna_i32(eng, "scene.render.resolution_y").unwrap_or(1080),
+            raw_scene_w,
+            raw_scene_h,
             rna_i32(eng, "scene.render.resolution_percentage").unwrap_or(100),
         ),
     };
@@ -4531,6 +4588,7 @@ fn handle_frame_inner(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
     } else {
         "the scene's engine".to_string()
     };
+    LAST_PREVIEW_BACKEND.set(None);
     let device = DeviceOverride::apply(ctx, params, engine, &engine_source)?;
     let _denoise_param = DenoiseParamGuard::apply(get_bool(params, "denoise")?);
     let isolate = isolate::IsolateGuard::apply(ctx.engine, params)?;
@@ -7391,7 +7449,17 @@ fn render_device_report(
     requested: Option<&str>,
 ) -> (String, Option<String>) {
     if engine == "BLENDER_WORKBENCH" {
-        return ("CPU".into(), None);
+        if let Some(backend) = LAST_PREVIEW_BACKEND.get() {
+            return match backend {
+                preview_raster::Backend::Gpu => ("GPU".into(), None),
+                preview_raster::Backend::Cpu => ("CPU".into(), None),
+            };
+        }
+        if requested.is_some_and(|d| d.eq_ignore_ascii_case("CPU")) {
+            return ("CPU".into(), None);
+        }
+        let gpu_ok = eng.gpu_enabled() && preview_raster::gpu_available();
+        return (if gpu_ok { "GPU" } else { "CPU" }.into(), None);
     }
     if engine != "CYCLES" && engine != "BLENDER_EEVEE" {
         return ("CPU".into(), None);
@@ -8392,6 +8460,7 @@ fn render_sequence_inner(
     ensure_cycles_default_device(ctx, None)?;
     // Held until the call ends: every chunk, and every worker's slice, renders on the
     // requested device (the result's device says which).
+    LAST_PREVIEW_BACKEND.set(None);
     let device_guard = DeviceOverride::apply(ctx, params, None, "the scene's engine")?;
     let _denoise_param = DenoiseParamGuard::apply(get_bool(params, "denoise")?);
     let _bloom = bloom::Bloom::apply(params)?;
@@ -8974,6 +9043,16 @@ fn render_sequence_inner(
         }
     };
 
+    let device = if engine_name == "BLENDER_WORKBENCH"
+        && let Some(backend) = LAST_PREVIEW_BACKEND.get()
+    {
+        match backend {
+            preview_raster::Backend::Gpu => "GPU".to_owned(),
+            preview_raster::Backend::Cpu => "CPU".to_owned(),
+        }
+    } else {
+        device
+    };
     #[cfg(feature = "farm")]
     let device = match farm {
         Some(f) => {
@@ -10412,6 +10491,7 @@ mod tests {
             render_ms: 0.0,
             elapsed_ms: 0.0,
             engine: "CYCLES".into(),
+            preview_backend: None,
         };
 
         // True 16-bit PNG encodes directly from float linear pixels (> 256 levels).
@@ -11488,6 +11568,152 @@ mod tests {
         assert_eq!(eevee["engine"], "CYCLES");
         assert_eq!(eevee["fallback_engine"], "CYCLES");
         assert!(eevee_path.is_file());
+    }
+
+    #[test]
+    fn workbench_preset_defaults_to_readable_aspect_preserving_resolution_and_reports_device() {
+        assert_eq!(preview_default_size(1920, 1080), (960, 540));
+        assert_eq!(preview_default_size(1280, 720), (960, 540));
+        assert_eq!(preview_default_size(1080, 1920), (540, 960));
+        assert_eq!(preview_default_size(1024, 1024), (960, 960));
+        assert_eq!(preview_default_size(640, 480), (640, 480));
+
+        let (mut eng, mut state, mut cfg, specs, reg, dir) = factory_render_session();
+        let scene = eng.active_scene().unwrap();
+        eng.set_i32(scene, "render.resolution_x", 1280).unwrap();
+        eng.set_i32(scene, "render.resolution_y", 720).unwrap();
+
+        // 1. Default resolution on 1280x720 scene (no width/height) is 960x540, not 320x180.
+        let wb_cpu_path = dir.path().join("wb_cpu.png");
+        let wb_cpu = reg
+            .dispatch(
+                "render.frame",
+                &json!({
+                    "path": wb_cpu_path,
+                    "preset": "workbench",
+                    "device": "CPU",
+                    "attach": "none"
+                }),
+                &mut eng,
+                &mut state,
+                &mut cfg,
+                &specs,
+            )
+            .expect("workbench CPU render");
+        assert_eq!(wb_cpu["width"], 960);
+        assert_eq!(wb_cpu["height"], 540);
+        assert_eq!(wb_cpu["device"], "CPU");
+
+        // 2. Wireframe also defaults to 960x540 on a 1920x1080 scene.
+        eng.set_i32(scene, "render.resolution_x", 1920).unwrap();
+        eng.set_i32(scene, "render.resolution_y", 1080).unwrap();
+        let wf_path = dir.path().join("wf.png");
+        let wf = reg
+            .dispatch(
+                "render.frame",
+                &json!({
+                    "path": wf_path,
+                    "preset": "wireframe",
+                    "device": "CPU",
+                    "attach": "none"
+                }),
+                &mut eng,
+                &mut state,
+                &mut cfg,
+                &specs,
+            )
+            .expect("wireframe CPU render");
+        assert_eq!(wf["width"], 960);
+        assert_eq!(wf["height"], 540);
+        assert_eq!(wf["device"], "CPU");
+
+        // 3. Explicit width/height override is respected.
+        let wb_custom_path = dir.path().join("wb_custom.png");
+        let wb_custom = reg
+            .dispatch(
+                "render.frame",
+                &json!({
+                    "path": wb_custom_path,
+                    "preset": "workbench",
+                    "device": "CPU",
+                    "width": 256,
+                    "height": 144,
+                    "attach": "none"
+                }),
+                &mut eng,
+                &mut state,
+                &mut cfg,
+                &specs,
+            )
+            .expect("workbench explicit size");
+        assert_eq!(wb_custom["width"], 256);
+        assert_eq!(wb_custom["height"], 144);
+
+        // 4. When a real wgpu GPU adapter is available, workbench uses it and reports "GPU"
+        //    (both with explicit `--device GPU` and with omitted `device` on a GPU-enabled session).
+        if preview_raster::gpu_available() {
+            eng.set_gpu_enabled(true);
+            cfg.gpu = ba_protocol::GpuMode::On;
+            let wb_gpu_path = dir.path().join("wb_gpu.png");
+            let wb_gpu = reg
+                .dispatch(
+                    "render.frame",
+                    &json!({
+                        "path": wb_gpu_path,
+                        "preset": "workbench",
+                        "device": "GPU",
+                        "width": 128,
+                        "height": 72,
+                        "attach": "none"
+                    }),
+                    &mut eng,
+                    &mut state,
+                    &mut cfg,
+                    &specs,
+                )
+                .expect("workbench GPU render");
+            assert_eq!(wb_gpu["device"], "GPU");
+
+            let wb_auto_path = dir.path().join("wb_auto.png");
+            let wb_auto = reg
+                .dispatch(
+                    "render.frame",
+                    &json!({
+                        "path": wb_auto_path,
+                        "preset": "workbench",
+                        "width": 128,
+                        "height": 72,
+                        "attach": "none"
+                    }),
+                    &mut eng,
+                    &mut state,
+                    &mut cfg,
+                    &specs,
+                )
+                .expect("workbench AUTO render");
+            assert_eq!(wb_auto["device"], "GPU");
+
+            // Explicit CPU on a GPU-enabled session still reports "CPU" (no stale "GPU").
+            let wb_cpu2_path = dir.path().join("wb_cpu2.png");
+            let wb_cpu2 = reg
+                .dispatch(
+                    "render.frame",
+                    &json!({
+                        "path": wb_cpu2_path,
+                        "preset": "workbench",
+                        "device": "CPU",
+                        "width": 128,
+                        "height": 72,
+                        "attach": "none"
+                    }),
+                    &mut eng,
+                    &mut state,
+                    &mut cfg,
+                    &specs,
+                )
+                .expect("workbench CPU after GPU");
+            assert_eq!(wb_cpu2["device"], "CPU");
+        }
     }
 
     #[test]

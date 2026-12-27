@@ -1615,9 +1615,11 @@ fn run_inner(
             let upper = req_device.trim().to_ascii_uppercase();
             match upper.as_str() {
                 "" | "AUTO" => {
-                    if !ctx.engine.gpu_enabled()
-                        || std::env::var("BAKU_GPU").as_deref() == Ok("0")
-                    {
+                    let gpu_allowed = ctx.engine.gpu_enabled()
+                        || crate::render_executor::enabled()
+                        || (!matches!(ctx.config.gpu, GpuMode::Off)
+                            && super::gpu::state(false, true)["enabled"] == true);
+                    if !gpu_allowed || std::env::var("BAKU_GPU").as_deref() == Ok("0") {
                         "CPU".to_owned()
                     } else {
                         "AUTO".to_owned()
