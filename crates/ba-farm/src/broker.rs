@@ -1778,6 +1778,16 @@ impl Home {
             return Ok(None);
         }
         spec.recipe.dimensions().context("invalid recipe")?;
+        std::fs::create_dir_all(&self.0.dir)?;
+        let mut file = tempfile::tempfile_in(&self.0.dir)?;
+        {
+            use std::io::Write;
+            let mut buffered = std::io::BufWriter::with_capacity(1 << 20, &mut file);
+            crate::bsg::pack_to_writer(descriptor, arena, &mut buffered)?;
+            buffered.flush()?;
+        }
+        // SAFETY: anonymous private file, never shared or modified after framing.
+        let packed = unsafe { memmap2::Mmap::map(&file)? };
         self.start_payload(
             spec,
             Access {
@@ -1785,7 +1795,7 @@ impl Home {
                 cloud: None,
                 skip_home: false,
             },
-            crate::bsg::pack(descriptor, arena)?,
+            packed,
             Some(ocio_hash),
         )
     }

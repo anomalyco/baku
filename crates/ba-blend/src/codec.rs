@@ -231,9 +231,12 @@ impl IdIndex {
     }
 }
 
+type SharedBacking = Arc<dyn AsRef<[u8]> + Send + Sync>;
+
 enum BlendBytes<'a> {
     Borrowed(&'a [u8]),
     Shared(Arc<Vec<u8>>),
+    External(SharedBacking),
 }
 
 impl<'a> BlendBytes<'a> {
@@ -248,23 +251,27 @@ impl<'a> BlendBytes<'a> {
         match self {
             Self::Borrowed(b) => b,
             Self::Shared(v) => v.as_slice(),
+            Self::External(e) => e.as_ref().as_ref(),
         }
     }
 
-    fn to_shared(&self) -> Arc<Vec<u8>> {
+    fn to_owned_backing(&self) -> BlendBytes<'static> {
         match self {
-            Self::Borrowed(b) => Arc::new(b.to_vec()),
-            Self::Shared(v) => Arc::clone(v),
+            Self::Borrowed(b) => BlendBytes::Shared(Arc::new(b.to_vec())),
+            Self::Shared(v) => BlendBytes::Shared(Arc::clone(v)),
+            Self::External(e) => BlendBytes::External(Arc::clone(e)),
         }
     }
 
     fn make_mut(&mut self) -> &mut Vec<u8> {
-        if let Self::Borrowed(b) = *self {
-            *self = Self::Shared(Arc::new(b.to_vec()));
+        match self {
+            Self::Shared(_) => {}
+            Self::Borrowed(b) => *self = Self::Shared(Arc::new(b.to_vec())),
+            Self::External(e) => *self = Self::Shared(Arc::new(e.as_ref().as_ref().to_vec())),
         }
         match self {
             Self::Shared(v) => Arc::make_mut(v),
-            Self::Borrowed(_) => unreachable!(),
+            Self::Borrowed(_) | Self::External(_) => unreachable!(),
         }
     }
 }
@@ -462,7 +469,7 @@ impl<'a> Blend<'a> {
     pub fn clone_shared(&self) -> Blend<'static> {
         Blend {
             header: self.header,
-            bytes: BlendBytes::Shared(self.bytes.to_shared()),
+            bytes: self.bytes.to_owned_backing(),
             overlay: self.overlay.clone(),
             materialized_layout: OnceLock::new(),
             materialized_bytes: OnceLock::new(),
@@ -877,19 +884,39 @@ impl<'a> Blend<'a> {
     }
 
     fn index(bytes: Cow<'a, [u8]>, pre_dna: Option<Arc<Dna>>) -> Result<Self> {
-        Self::from_indexed(bytes, pre_dna, None, None, false, 16)
+        Self::from_indexed_backing(BlendBytes::from_cow(bytes), pre_dna, None, None, false, 16)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn from_indexed(
         bytes: Cow<'a, [u8]>,
+        pre_dna: Option<Arc<Dna>>,
+        names: Option<Arc<NameIndex>>,
+        ids: Option<Arc<IdIndex>>,
+        trusted: bool,
+        reserve_hint: usize,
+    ) -> Result<Self> {
+        Self::from_indexed_backing(
+            BlendBytes::from_cow(bytes),
+            pre_dna,
+            names,
+            ids,
+            trusted,
+            reserve_hint,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_indexed_backing(
+        backing: BlendBytes<'a>,
         mut pre_dna: Option<Arc<Dna>>,
         names: Option<Arc<NameIndex>>,
         ids: Option<Arc<IdIndex>>,
         trusted: bool,
         reserve_hint: usize,
     ) -> Result<Self> {
-        let header = Header::parse(&bytes)?;
+        let bytes = backing.as_slice();
+        let header = Header::parse(bytes)?;
         let mut offset = header.len_bytes();
         let mut blocks = Vec::with_capacity(reserve_hint);
         let mut dna: Option<Arc<Dna>> = None;
@@ -898,7 +925,7 @@ impl<'a> Blend<'a> {
         let mut owner_olds = Vec::with_capacity(reserve_hint);
         let mut unique_data = HashMap::new();
         loop {
-            let block = Block::parse(&bytes, offset, header)?;
+            let block = Block::parse(bytes, offset, header)?;
             offset = block.start + block.len;
             let last = block.code == *b"ENDB";
             if last && (block.len != 0 || offset != bytes.len()) {
@@ -985,7 +1012,7 @@ impl<'a> Blend<'a> {
         }
         Ok(Self {
             header,
-            bytes: BlendBytes::from_cow(bytes),
+            bytes: backing,
             overlay: None,
             materialized_layout: OnceLock::new(),
             materialized_bytes: OnceLock::new(),
@@ -1824,6 +1851,32 @@ impl Blend<'static> {
         }
         let decoded = compression::decode(&bytes, limit)?.into_owned();
         drop(bytes);
+        Self::index(Cow::Owned(decoded), None)
+    }
+
+    /// Parse from a caller-owned shared byte backing (such as a read-only
+    /// memory map), retaining the `Arc` with zero heap copy when the input is
+    /// an uncompressed `BLENDER` stream.
+    pub fn from_shared_bytes(
+        backing: Arc<dyn AsRef<[u8]> + Send + Sync>,
+        limit: usize,
+    ) -> Result<Self> {
+        let raw = backing.as_ref().as_ref();
+        if raw.starts_with(b"BLENDER") {
+            if raw.len() > limit {
+                return Err(Error::Invalid("decompression limit exceeded"));
+            }
+            return Self::from_indexed_backing(
+                BlendBytes::External(backing),
+                None,
+                None,
+                None,
+                false,
+                16,
+            );
+        }
+        let decoded = compression::decode(raw, limit)?.into_owned();
+        drop(backing);
         Self::index(Cow::Owned(decoded), None)
     }
 }

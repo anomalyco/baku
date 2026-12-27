@@ -496,11 +496,18 @@ impl Plan {
                 }
                 copied as usize
             } else {
-                let mut buf = Vec::with_capacity(expected as usize);
-                file.take(remaining.saturating_add(1))
-                    .read_to_end(&mut buf)
+                if expected == 0 || expected > remaining {
+                    return Err(ExportError::reason(MISSING_DATA));
+                }
+                // SAFETY: read-only mapping of a verified regular file to
+                // stream path-rewritten linked libraries without buffering the
+                // entire `.blend` into anonymous heap RAM.
+                let mapped = unsafe { Mmap::map(&file) }
                     .map_err(|_| ExportError::reason(MISSING_DATA))?;
-                if buf.is_empty() || buf.len() as u64 != expected || buf.len() as u64 > remaining {
+                if mapped.is_empty()
+                    || mapped.len() as u64 != expected
+                    || mapped.len() as u64 > remaining
+                {
                     return Err(ExportError::reason(MISSING_DATA));
                 }
                 let entry_lib_ctx = crate::blend_digest::LibraryRewriteContext {
@@ -508,14 +515,18 @@ impl Plan {
                     owner_slot: &entry.slot,
                     library_slots: &plan.library_slots,
                 };
+                let mut buffered = std::io::BufWriter::with_capacity(1 << 20, &mut out);
                 crate::blend_digest::copy_with_rewritten_paths(
-                    &buf,
+                    &mapped,
                     &entry.rewrites,
                     entry.is_library.then_some(&entry_lib_ctx),
-                    &mut out,
+                    &mut buffered,
                 )
                 .map_err(|_| ExportError::reason("export_open_failed"))?;
-                buf.len()
+                buffered
+                    .flush()
+                    .map_err(|_| ExportError::reason("export_open_failed"))?;
+                mapped.len()
             };
             total = total
                 .checked_add(written)

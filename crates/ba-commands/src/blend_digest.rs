@@ -250,6 +250,27 @@ impl Sdna {
 }
 
 fn parse_blocks<'a>(bytes: &'a ExactSave<'_>) -> Result<Vec<Block<'a>>, String> {
+    if let Some(blend) = bytes.as_blend() {
+        let header = blend.header();
+        if header.pointer_size != 8 || header.endian != ba_blend::Endian::Little {
+            return Err("unsupported .blend header (needs 64-bit little endian)".into());
+        }
+        let raw_blocks = blend.blocks();
+        let mut blocks = Vec::with_capacity(raw_blocks.len());
+        for b in raw_blocks {
+            if &b.code == b"ENDB" {
+                break;
+            }
+            blocks.push(Block {
+                code: b.code,
+                sdna: b.sdna,
+                old: b.old,
+                nr: b.count,
+                data: Cow::Borrowed(blend.payload(b)),
+            });
+        }
+        return Ok(blocks);
+    }
     let file = bytes.get(0..17).ok_or("not a .blend file")?;
     if &file[..7] != b"BLENDER" {
         return Err("not a .blend file".into());
@@ -1287,9 +1308,27 @@ pub fn digest_blend(bytes: &[u8], cameras: &[String]) -> Result<SceneDigest, Str
     digest_scene(bytes, cameras, false)
 }
 
+/// Digest a parsed `Blend` without materializing its copy-on-write overlay.
+pub fn digest_blend_doc(
+    blend: &ba_blend::Blend<'_>,
+    cameras: &[String],
+) -> Result<SceneDigest, String> {
+    digest_exact(&ExactSave::from_blend(blend), cameras, false)
+}
+
 /// Unlike shot tiles, a general derivative has no separate frame/camera key.
 pub(crate) fn producer_digest(bytes: &[u8]) -> Result<u64, String> {
-    let scene = digest_scene(bytes, &[], true)?;
+    producer_digest_exact(&ExactSave::from(bytes))
+}
+
+/// Compute [`producer_digest`] directly from a parsed `Blend` without
+/// populating `materialized_bytes`.
+pub(crate) fn producer_digest_doc(blend: &ba_blend::Blend<'_>) -> Result<u64, String> {
+    producer_digest_exact(&ExactSave::from_blend(blend))
+}
+
+fn producer_digest_exact(save: &ExactSave<'_>) -> Result<u64, String> {
+    let scene = digest_exact(save, &[], true)?;
     match scene.uncacheable {
         Some(why) => Err(format!("Cannot cache a derivative: {why}")),
         None => Ok(scene.global),
@@ -1629,8 +1668,19 @@ fn all_camera_names(scene: &Parsed<'_>) -> Vec<String> {
 
 /// Compute persistent SHA-256 global + per-isolated-camera sequence digests.
 pub fn sequence_camera_digests(bytes: &[u8]) -> Result<SequenceCameraDigests, String> {
-    let save = ExactSave::from(bytes);
-    let scene = parse_scene(&save)?;
+    sequence_camera_digests_exact(&ExactSave::from(bytes))
+}
+
+/// Compute [`sequence_camera_digests`] directly from a parsed `Blend` without
+/// populating `materialized_bytes`.
+pub fn sequence_camera_digests_doc(
+    blend: &ba_blend::Blend<'_>,
+) -> Result<SequenceCameraDigests, String> {
+    sequence_camera_digests_exact(&ExactSave::from_blend(blend))
+}
+
+fn sequence_camera_digests_exact(save: &ExactSave<'_>) -> Result<SequenceCameraDigests, String> {
+    let scene = parse_scene(save)?;
     if let Some(why) = uncacheable(&scene.blocks, &scene.dna) {
         return Err(format!("Cannot identify a take: {why}"));
     }
@@ -1702,8 +1752,17 @@ pub(crate) fn hex32(bytes: &[u8; 32]) -> String {
 }
 
 pub(crate) fn sequence_digest(bytes: &[u8]) -> Result<[u8; 32], String> {
-    let save = ExactSave::from(bytes);
-    let scene = parse_scene(&save)?;
+    sequence_digest_exact(&ExactSave::from(bytes))
+}
+
+/// Compute [`sequence_digest`] directly from a parsed `Blend` without
+/// populating `materialized_bytes`.
+pub(crate) fn sequence_digest_doc(blend: &ba_blend::Blend<'_>) -> Result<[u8; 32], String> {
+    sequence_digest_exact(&ExactSave::from_blend(blend))
+}
+
+fn sequence_digest_exact(save: &ExactSave<'_>) -> Result<[u8; 32], String> {
+    let scene = parse_scene(save)?;
     if let Some(why) = uncacheable(&scene.blocks, &scene.dna) {
         return Err(format!("Cannot identify a take: {why}"));
     }
@@ -1831,6 +1890,15 @@ fn id_category(code: &str) -> &'static str {
 /// screens, workspaces) are still left out: they never reach a render.
 pub fn digest_blend_ids(bytes: &[u8]) -> Result<BTreeMap<(String, String), u64>, String> {
     let save = ExactSave::from(bytes);
+    Ok(id_digests(&parse_scene(&save)?, &[]))
+}
+
+/// Compute [`digest_blend_ids`] directly from a parsed `Blend` without
+/// populating `materialized_bytes`.
+pub fn digest_blend_ids_doc(
+    blend: &ba_blend::Blend<'_>,
+) -> Result<BTreeMap<(String, String), u64>, String> {
+    let save = ExactSave::from_blend(blend);
     Ok(id_digests(&parse_scene(&save)?, &[]))
 }
 

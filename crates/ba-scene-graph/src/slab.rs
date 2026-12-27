@@ -10,20 +10,51 @@ pub struct Slab {
     bytes: Payload,
 }
 
+/// Immutable shared backing (for example a read-only `mmap`) holding one or
+/// more spilled BSG1 slab payloads outside the anonymous process heap.
+pub type SharedSlabBacking = Arc<dyn AsRef<[u8]> + Send + Sync>;
+
 // Keep the original allocation (including its alignment and destructor) when
 // taking ownership of a numeric mesh stream. Only expose a shared byte view.
-#[derive(Debug)]
 enum Payload {
     Bytes(Vec<u8>),
     Words(Vec<u32>),
     Floats(Vec<f32>),
+    Shared {
+        backing: SharedSlabBacking,
+        offset: usize,
+        len: usize,
+    },
+}
+impl std::fmt::Debug for Payload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Bytes(b) => f.debug_tuple("Bytes").field(&b.len()).finish(),
+            Self::Words(v) => f.debug_tuple("Words").field(&v.len()).finish(),
+            Self::Floats(v) => f.debug_tuple("Floats").field(&v.len()).finish(),
+            Self::Shared { offset, len, .. } => f
+                .debug_struct("Shared")
+                .field("offset", offset)
+                .field("len", len)
+                .finish(),
+        }
+    }
 }
 impl Payload {
+    fn is_heap(&self) -> bool {
+        !matches!(self, Self::Shared { .. })
+    }
+
     fn bytes(&self) -> &[u8] {
         let (ptr, len) = match self {
             Self::Bytes(b) => return b,
             Self::Words(v) => (v.as_ptr().cast::<u8>(), size_of_val(v.as_slice())),
             Self::Floats(v) => (v.as_ptr().cast::<u8>(), size_of_val(v.as_slice())),
+            Self::Shared {
+                backing,
+                offset,
+                len,
+            } => return &backing.as_ref().as_ref()[*offset..*offset + *len],
         };
         // SAFETY: u32 and f32 contain no padding. The initialized range above
         // is borrowed immutably for at most the lifetime of the owning Vec.
@@ -52,6 +83,12 @@ impl Payload {
 impl Slab {
     pub fn bytes(&self) -> &[u8] {
         self.bytes.bytes()
+    }
+
+    /// True when this slab's payload lives in an owned anonymous heap `Vec`
+    /// rather than a shared external backing (such as a read-only `mmap`).
+    pub fn is_heap(&self) -> bool {
+        self.bytes.is_heap()
     }
 }
 
@@ -118,6 +155,25 @@ impl Resources {
         let slab = source.slabs.0.get(&hash).ok_or(Error::Reference)?;
         self.0.entry(hash).or_insert_with(|| Arc::clone(slab));
         Ok(())
+    }
+
+    /// Replace any heap-backed slab present in `source` with `source`'s
+    /// `Arc<Slab>` (for example after `source` has been spilled to a read-only
+    /// `mmap`), preventing cached `Resources` maps from pinning heap copies.
+    pub fn adopt_backing(&mut self, source: &Snapshot) {
+        let keys: Vec<H> = self
+            .0
+            .iter()
+            .filter(|(h, slab)| {
+                slab.is_heap() && source.slabs.0.get(*h).is_some_and(|s| !s.is_heap())
+            })
+            .map(|(h, _)| *h)
+            .collect();
+        for h in keys {
+            if let Some(replacement) = source.slabs.0.get(&h) {
+                self.0.insert(h, Arc::clone(replacement));
+            }
+        }
     }
     pub fn raw(&mut self, format: u16, bytes: Vec<u8>) -> Result<H, Error> {
         let stride = wire::RAW_STRIDES
@@ -577,6 +633,67 @@ impl Snapshot {
     }
     pub fn bytes(&self, hash: H) -> Option<&[u8]> {
         self.slab(hash).map(Slab::bytes)
+    }
+
+    /// Total payload bytes currently stored in anonymous heap `Vec`s rather
+    /// than a shared external backing (such as a read-only `mmap`).
+    pub fn heap_slab_bytes(&self) -> usize {
+        self.slabs()
+            .filter(|s| s.is_heap())
+            .map(|s| s.bytes().len())
+            .sum()
+    }
+
+    /// Replace heap-backed slabs of at least `min_slab_bytes` with slices into
+    /// a single immutable shared backing produced by `pack`. Returns the number
+    /// of heap payload bytes moved off the anonymous heap.
+    ///
+    /// Every slab's `Entry`, hash, descriptor order, and exact byte contents
+    /// remain unchanged; the caller guarantees each returned `(hash, offset, len)`
+    /// holds the verbatim bytes of the corresponding slab.
+    pub fn reback_heap_slabs<F>(&mut self, min_slab_bytes: usize, pack: F) -> std::io::Result<usize>
+    where
+        F: FnOnce(&[&Slab]) -> std::io::Result<Option<(SharedSlabBacking, Vec<(H, usize, usize)>)>>,
+    {
+        let candidates: Vec<&Slab> = self
+            .slabs()
+            .filter(|s| s.is_heap() && s.bytes().len() >= min_slab_bytes)
+            .collect();
+        if candidates.is_empty() {
+            return Ok(0);
+        }
+        let Some((backing, spans)) = pack(&candidates)? else {
+            return Ok(0);
+        };
+        let total_len = backing.as_ref().as_ref().len();
+        let mut moved = 0usize;
+        for (hash, offset, len) in spans {
+            let Some(existing) = self.slabs.0.get(&hash) else {
+                continue;
+            };
+            if existing.entry.byte_len != len as u64
+                || offset.checked_add(len).is_none_or(|end| end > total_len)
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "rebacked slab span out of bounds",
+                ));
+            }
+            let entry = existing.entry;
+            self.slabs.0.insert(
+                hash,
+                Arc::new(Slab {
+                    entry,
+                    bytes: Payload::Shared {
+                        backing: Arc::clone(&backing),
+                        offset,
+                        len,
+                    },
+                }),
+            );
+            moved += len;
+        }
+        Ok(moved)
     }
     pub fn diff<'a>(&'a self, old: &'a Snapshot) -> impl Iterator<Item = H> + 'a {
         self.slabs

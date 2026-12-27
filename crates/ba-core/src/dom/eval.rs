@@ -1284,18 +1284,18 @@ impl super::Document {
     pub(super) fn reevaluated(&self) -> Result<Self> {
         let mut doc = self.clone();
         self.eval_cache.clear();
-        let bytes = self.file.blend().as_bytes();
-        let authored = ba_blend::Blend::from_reader(bytes, usize::MAX)?;
+        let authored = self.file.blend().clone_shared();
         let namespace = self.file.namespace();
         let document_id = self.file.document_id();
-        match compute_channel_patches(&authored)? {
+        match compute_channel_patches_blend(&authored, None, None)? {
             Some(patched) => {
-                let (sampled, graph) = lower_in_memory(
-                    &patched,
+                let (sampled, graph) = lower_blend_rev(
+                    patched,
                     &self.path,
                     Some(namespace),
                     Some(document_id),
                     Some(&self.eval_cache),
+                    None,
                 )?;
                 let original = Arc::clone(sampled.original());
                 doc.file = Arc::new(BlendSidecar::unlowered(

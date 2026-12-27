@@ -343,6 +343,102 @@ fn key(namespace: Id, domain: &[u8], address: u64) -> Id {
     h.finalize().as_bytes()[..16].try_into().unwrap()
 }
 
+/// Deterministic geometry ID for an unmodified mesh instance whose material
+/// slots are object-linked. Keyed by `(mesh_old, slots)` rather than `ob.old`
+/// so N instances sharing one `Mesh` datablock and the same resolved slot list
+/// share a single lowered BSG1 mesh record and a single `ccl::Mesh` / BVH.
+pub(super) fn override_geometry_key(namespace: Id, mesh_old: u64, slots: &[Id]) -> Id {
+    let mut h = blake3::Hasher::new();
+    h.update(&namespace)
+        .update(b"override-slots")
+        .update(&mesh_old.to_le_bytes())
+        .update(&(slots.len() as u64).to_le_bytes());
+    for slot in slots {
+        h.update(slot);
+    }
+    h.finalize().as_bytes()[..16].try_into().unwrap()
+}
+
+/// Read-only memory-mapped prefix of an uncompressed `.blend` file on disk.
+struct MappedPrefix {
+    map: memmap2::Mmap,
+    len: usize,
+}
+
+impl AsRef<[u8]> for MappedPrefix {
+    fn as_ref(&self) -> &[u8] {
+        &self.map[..self.len]
+    }
+}
+
+/// Map an uncompressed `BLENDER` file read-only so `Blend` reads directly from
+/// clean OS page-cache pages instead of copying the entire file into anonymous
+/// heap RAM. Returns `Ok(None)` for empty, compressed, or non-regular files so
+/// the caller can fall back to `std::fs::read`.
+pub(crate) fn open_mapped_blend(
+    path: &Path,
+    strip_len: impl FnOnce(&[u8]) -> usize,
+) -> std::io::Result<Option<Arc<dyn AsRef<[u8]> + Send + Sync>>> {
+    let file = std::fs::File::open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() < 7 {
+        return Ok(None);
+    }
+    // SAFETY: Baku saves `.blend` files atomically via `NamedTempFile` +
+    // `persist` (rename), never truncating an open inode in place. The mapping
+    // is strictly read-only.
+    let map = unsafe { memmap2::Mmap::map(&file)? };
+    let len = strip_len(&map).min(map.len());
+    if !map[..len].starts_with(b"BLENDER") {
+        return Ok(None);
+    }
+    Ok(Some(Arc::new(MappedPrefix { map, len })))
+}
+
+/// Storage-tiering threshold for moving large immutable BSG1 slab payloads off
+/// the anonymous heap into a private, unlinked, read-only `mmap` arena.
+/// Matches the 1 MiB parallel-hash threshold in `ba-cycles-worker`; not a cap.
+const SPILL_SLAB_MIN_BYTES: usize = 1 << 20;
+
+/// Stream heap-backed BSG1 slabs `>= 1 MiB` into a single 64-byte-aligned
+/// anonymous temporary file and re-back them via a read-only `mmap`, freeing
+/// their anonymous heap `Vec`s immediately while keeping every slab hash,
+/// descriptor, and byte identical.
+pub(crate) fn spill_snapshot_to_mmap(snap: &mut Snapshot) {
+    use std::io::Write;
+    let _ = snap.reback_heap_slabs(SPILL_SLAB_MIN_BYTES, |slabs| {
+        let mut file = tempfile::tempfile()?;
+        let mut spans = Vec::with_capacity(slabs.len());
+        let mut cursor = 0usize;
+        {
+            let mut writer = std::io::BufWriter::with_capacity(1 << 20, &mut file);
+            let zeros = [0u8; 64];
+            for slab in slabs {
+                let bytes = slab.bytes();
+                let len = bytes.len();
+                writer.write_all(bytes)?;
+                spans.push((slab.entry.hash, cursor, len));
+                cursor += len;
+                let pad = (64 - (cursor % 64)) % 64;
+                if pad > 0 {
+                    writer.write_all(&zeros[..pad])?;
+                    cursor += pad;
+                }
+            }
+            writer.flush()?;
+        }
+        if cursor == 0 {
+            return Ok(None);
+        }
+        // SAFETY: `file` is an anonymous private temporary file with no
+        // remaining writable aliases after `writer` flushed and `file` drops.
+        let map = unsafe { memmap2::Mmap::map(&file)? };
+        drop(file);
+        let backing: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::new(map);
+        Ok(Some((backing, spans)))
+    });
+}
+
 pub(crate) fn derive_identity(
     blend: &Blend<'_>,
     namespace: Option<Id>,
@@ -661,6 +757,21 @@ impl EvalCache {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .last = None;
+    }
+    /// If the cached snapshot has the same BSG1 root as `canonical`, replace
+    /// the cached `Arc<Snapshot>` with `canonical` so a no-op re-evaluation
+    /// never pins two separate slab allocations of identical content.
+    pub(crate) fn adopt_snapshot_if_same_root(&self, canonical: &Arc<Snapshot>) {
+        let mut guard = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(cached) = guard.last.as_mut().and_then(Arc::get_mut)
+            && cached
+                .snapshot
+                .as_ref()
+                .is_some_and(|s| s.root() == canonical.root() && !Arc::ptr_eq(s, canonical))
+        {
+            cached.snapshot = Some(Arc::clone(canonical));
+            cached.base_scene.resources.adopt_backing(canonical);
+        }
     }
     pub(crate) fn adt_owners_for_rev(&self, authored_rev: u64) -> Option<Vec<([u8; 2], u64)>> {
         let guard = self.0.lock().unwrap_or_else(|error| error.into_inner());
@@ -2189,7 +2300,7 @@ fn lower_impl(
                     evaluated.insert(id, o);
                     id
                 } else if o.material_slots.iter().any(|s| s.linked_to_object) {
-                    key(b"override", o.old)
+                    override_geometry_key(namespace, o.data, &slots)
                 } else {
                     key(b"ME", o.data)
                 };
@@ -2815,15 +2926,19 @@ fn build_snapshot_reusing(
             }
         }
         if !reused_meshes.is_empty() {
-            return Ok(Arc::new(scene.build_incremental(
+            let mut snap = scene.build_incremental(
                 prev,
                 &reused_meshes,
                 &BTreeMap::new(),
                 &BTreeMap::new(),
-            )?));
+            )?;
+            spill_snapshot_to_mmap(&mut snap);
+            return Ok(Arc::new(snap));
         }
     }
-    Ok(Arc::new(scene.build()?))
+    let mut snap = scene.build()?;
+    spill_snapshot_to_mmap(&mut snap);
+    Ok(Arc::new(snap))
 }
 
 fn lower_cached_snapshot(
@@ -2847,7 +2962,11 @@ fn lower_cached_snapshot(
             false,
         )?;
         return Ok((
-            Arc::new(lowered.scene.build()?),
+            {
+                let mut snap = lowered.scene.build()?;
+                spill_snapshot_to_mmap(&mut snap);
+                Arc::new(snap)
+            },
             lowered.warnings,
             empty_lazy_polygons(),
         ));
@@ -2983,6 +3102,7 @@ fn lower_cached_snapshot(
             prev_snapshot.as_deref(),
             &reused_mesh_ids,
         )?;
+        cached.base_scene.resources.adopt_backing(&snap);
         cached.snapshot = Some(Arc::clone(&snap));
         guard.last = Some(Arc::new(cached));
         guard.misses += 1;
@@ -3171,6 +3291,7 @@ fn lower_cached_snapshot(
     let mut scene_for_build = cached.base_scene.clone();
     scene_for_build.meshes = new_meshes;
     let snap = build_snapshot_reusing(scene_for_build, prev_snapshot.as_deref(), &reused_mesh_ids)?;
+    cached.base_scene.resources.adopt_backing(&snap);
     cached.snapshot = Some(Arc::clone(&snap));
     let polygons = Arc::clone(&cached.polygons);
     guard.hits += 1;

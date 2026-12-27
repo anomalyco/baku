@@ -266,8 +266,7 @@ impl NativeRegistry {
                 let changed = |engine: &NativeEngine| {
                     engine.snapshot().revision() != before.snapshot().revision()
                         || engine.file_path() != path_before
-                        || !(std::ptr::eq(engine.exact_save(), before.exact_save())
-                            || engine.exact_save() == before.exact_save())
+                        || !engine.exact_save_eq(&before)
                         || engine.animated_writes() != pending_before
                 };
                 if dirty.is_none()

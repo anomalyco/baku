@@ -238,11 +238,20 @@ fn encode_bundle(
     out.extend_from_slice(&count.to_le_bytes());
     for (rel, (path, mode)) in files {
         validate_rel_path(rel)?;
-        let data = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+        let mut file = fs::File::open(path).with_context(|| format!("reading {}", path.display()))?;
+        let len = file
+            .metadata()
+            .with_context(|| format!("stat {}", path.display()))?
+            .len();
         put_str(&mut out, rel);
         out.extend_from_slice(&mode.to_le_bytes());
-        out.extend_from_slice(&(data.len() as u64).to_le_bytes());
-        out.extend_from_slice(&data);
+        let len_pos = out.len();
+        out.extend_from_slice(&len.to_le_bytes());
+        let copied = std::io::copy(&mut file, &mut out)
+            .with_context(|| format!("reading {}", path.display()))?;
+        if copied != len {
+            out[len_pos..len_pos + 8].copy_from_slice(&copied.to_le_bytes());
+        }
     }
     let blake3 = *blake3::hash(&out).as_bytes();
     Ok(PackedBundle {
@@ -1385,8 +1394,30 @@ fn fetch_url_cached(url: &str, cache_root: &Path) -> Result<PathBuf> {
 }
 
 fn extract_tar_cached(archive_path: &Path, cache_root: &Path) -> Result<PathBuf> {
-    let bytes = fs::read(archive_path)?;
-    let key = hex::encode(blake3::hash(&bytes).as_bytes());
+    let (key, is_gzip) = {
+        use std::io::Read;
+        let mut file = fs::File::open(archive_path)?;
+        let mut hasher = blake3::Hasher::new();
+        let mut buf = [0u8; 64 * 1024];
+        let mut magic = [0u8; 2];
+        let mut magic_len = 0usize;
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            if magic_len < 2 {
+                let take = (2 - magic_len).min(n);
+                magic[magic_len..magic_len + take].copy_from_slice(&buf[..take]);
+                magic_len += take;
+            }
+            hasher.update(&buf[..n]);
+        }
+        (
+            hex::encode(hasher.finalize().as_bytes()),
+            magic_len == 2 && magic == [0x1f, 0x8b],
+        )
+    };
     let dest = cache_root.join(format!("unpacked-{key}"));
     if dest.join(".ready").is_file() {
         return Ok(dest);
@@ -1395,12 +1426,12 @@ fn extract_tar_cached(archive_path: &Path, cache_root: &Path) -> Result<PathBuf>
     let tmp = cache_root.join(format!(".unpack-{key}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(&tmp)?;
-    let is_gzip = bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b;
+    let reader = std::io::BufReader::with_capacity(64 * 1024, fs::File::open(archive_path)?);
     let res = if is_gzip {
-        let dec = flate2::read::GzDecoder::new(bytes.as_slice());
+        let dec = flate2::read::GzDecoder::new(reader);
         tar::Archive::new(dec).unpack(&tmp)
     } else {
-        tar::Archive::new(bytes.as_slice()).unpack(&tmp)
+        tar::Archive::new(reader).unpack(&tmp)
     };
     if let Err(e) = res {
         let _ = fs::remove_dir_all(&tmp);

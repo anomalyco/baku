@@ -511,7 +511,7 @@ fn handle_fit(ctx: &mut NativeCommandContext<'_>, params: &Value) -> Result<Valu
             };
             own.set_optics(ctx.engine, property, value)?;
         }
-        ctx.engine.depsgraph_update().map_err(shim)?;
+        ctx.engine.flush_deferred_eval().map_err(shim)?;
     }
     let mut out = json!({
         "camera": camera,

@@ -116,6 +116,60 @@ int main()
   c = std::move(b);
   assert(b.empty() && c.size() == 5 && c.data()[0] == 1);
 
+  // 5. Mostly-live (>50%) arena with >= 1 MiB of dead previous-frame deforming
+  //    slab bytes (3 MiB static live + 1 MiB dead = 75% live) must compact and
+  //    unmap immediately instead of waiting for <50% live across a sequence.
+  {
+    const fs::path mixed_path = dir / "mixed.bin";
+    write_file(mixed_path, big); // 4 MiB
+    auto mixed = std::make_shared<const ba::MappedArena>(ba::MappedArena::open(mixed_path.string()));
+    std::weak_ptr<const ba::MappedArena> mixed_weak = mixed;
+    fs::remove(mixed_path, ec);
+    ba::Store::ResidentCache seq_cache;
+    ba::Hash hs{};
+    hs[0] = 0x51;
+    const size_t static_len = 3u << 20; // 75% live, 1 MiB dead
+    seq_cache.emplace(hs, ba::Store::ResidentSlab{13, 1, 1, static_len, 0, static_len, mixed});
+    mixed.reset();
+    assert(!mixed_weak.expired());
+    ba::Store::compact_resident(seq_cache, dir.string());
+    assert(mixed_weak.expired() && "75%-live arena with 1 MiB dead must be compacted immediately");
+    const auto &kept = seq_cache.at(hs);
+    assert(kept.owner && kept.owner->size() == static_len);
+    assert(std::memcmp(kept.owner->data() + kept.offset, big.data(), static_len) == 0);
+  }
+
+  // 6. Multi-frame accumulated dead bytes: 4 arenas each 600 KiB (320 KiB live
+  //    = 53% live, 280 KiB dead; total dead = 1120 KiB >= 1 MiB) must all be
+  //    compacted into one tightly packed mapping and unmapped immediately.
+  {
+    ba::Store::ResidentCache acc_cache;
+    std::vector<std::weak_ptr<const ba::MappedArena>> weaks;
+    const size_t arena_sz = 600u * 1024u;
+    const size_t live_sz = 320u * 1024u;
+    for (uint8_t f = 0; f < 4; ++f) {
+      std::vector<uint8_t> buf(arena_sz, static_cast<uint8_t>(0xA0 + f));
+      const fs::path fp = dir / ("frame-" + std::to_string(f) + ".bin");
+      write_file(fp, buf);
+      auto owner = std::make_shared<const ba::MappedArena>(ba::MappedArena::open(fp.string()));
+      weaks.push_back(owner);
+      fs::remove(fp, ec);
+      ba::Hash hf{};
+      hf[0] = static_cast<uint8_t>(0x80 + f);
+      acc_cache.emplace(hf, ba::Store::ResidentSlab{13, 1, 1, live_sz, 0, live_sz, owner});
+    }
+    ba::Store::compact_resident(acc_cache, dir.string());
+    for (const auto &w : weaks)
+      assert(w.expired() && "accumulated dead arenas must be unmapped");
+    for (uint8_t f = 0; f < 4; ++f) {
+      ba::Hash hf{};
+      hf[0] = static_cast<uint8_t>(0x80 + f);
+      const auto &s = acc_cache.at(hf);
+      assert(s.owner && s.owner->size() == 4 * live_sz);
+      assert(s.owner->data()[s.offset] == static_cast<uint8_t>(0xA0 + f));
+    }
+  }
+
   cache.clear();
   fs::remove_all(dir, ec);
   std::cout << "mapped_arena: ok\n";

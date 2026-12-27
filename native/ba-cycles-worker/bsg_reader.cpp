@@ -232,17 +232,37 @@ void Store::compact_resident(ResidentCache &resident, const std::string &scratch
 {
   if (resident.empty() || scratch_dir.empty())
     return;
-  std::map<const MappedArena *, size_t> live_bytes;
+  constexpr size_t kPageBytes = 4096;
+  constexpr size_t kDeadReclaimBytes = 1u << 20;
+  std::map<const MappedArena *, std::pair<size_t, size_t>> live_bytes;
   for (const auto &[_, slab] : resident) {
-    if (slab.owner)
-      live_bytes[slab.owner.get()] += slab.size;
+    if (slab.owner) {
+      auto &[raw_live, aligned_live] = live_bytes[slab.owner.get()];
+      raw_live += slab.size;
+      aligned_live += slab.size ? ((slab.size + 63) & ~size_t(63)) : 64;
+    }
   }
+  size_t total_dead = 0;
+  for (const auto &[owner, counts] : live_bytes) {
+    if (owner->size() > kPageBytes) {
+      const size_t aligned = std::min(counts.second, owner->size());
+      const size_t dead = owner->size() - aligned;
+      if (dead > kPageBytes)
+        total_dead += dead;
+    }
+  }
+  const bool reclaim_all_dead = total_dead >= kDeadReclaimBytes;
   std::set<const MappedArena *> stale;
   size_t total_repack = 0;
-  for (const auto &[owner, live] : live_bytes) {
-    if (owner->size() > 4096 && live < owner->size() / 2) {
+  for (const auto &[owner, counts] : live_bytes) {
+    if (owner->size() <= kPageBytes)
+      continue;
+    const size_t aligned = std::min(counts.second, owner->size());
+    const size_t dead = owner->size() - aligned;
+    if (dead > kPageBytes &&
+        (aligned < owner->size() / 2 || dead >= kDeadReclaimBytes || reclaim_all_dead)) {
       stale.insert(owner);
-      total_repack += live;
+      total_repack += counts.first;
     }
   }
   if (stale.empty())

@@ -759,7 +759,15 @@ impl DependencyPlan {
             let geom_id = if has_render_mods {
                 key(namespace, b"evaluated", o.old)
             } else if o.material_slots.iter().any(|s| s.linked_to_object) {
-                key(namespace, b"override", o.old)
+                let mut slots: Vec<Id> = o
+                    .material_slots
+                    .iter()
+                    .map(|slot| key(namespace, b"MA", slot.material))
+                    .collect();
+                if slots.is_empty() {
+                    slots.push(key(namespace, b"MA", 0));
+                }
+                super::override_geometry_key(namespace, o.data, &slots)
             } else {
                 key(namespace, b"ME", o.data)
             };
@@ -1415,7 +1423,9 @@ pub(super) fn lower_frame_incremental(
                 patch.assets_put.push((*new_id, new_bytes.clone()));
             }
         }
-        let next = Arc::new(prev_snap.patch_incremental(patch)?);
+        let mut patched = prev_snap.patch_incremental(patch)?;
+        super::spill_snapshot_to_mmap(&mut patched);
+        let next = Arc::new(patched);
         let warnings = cached.warnings.clone();
         cached.snapshot = Some(Arc::clone(&next));
         cached.base_scene.frame = frame_i32;
@@ -1542,7 +1552,7 @@ pub(super) fn lower_frame_incremental(
                     }
                     gid
                 } else if o.material_slots.iter().any(|s| s.linked_to_object) {
-                    key(b"override", o.old)
+                    super::override_geometry_key(namespace, o.data, &slots)
                 } else {
                     key(b"ME", o.data)
                 };
@@ -2389,7 +2399,10 @@ pub(super) fn lower_frame_incremental(
     }
 
     // 8) Patch the previous validated snapshot incrementally!
-    let next = Arc::new(prev_snap.patch_incremental(patch)?);
+    let mut patched = prev_snap.patch_incremental(patch)?;
+    super::spill_snapshot_to_mmap(&mut patched);
+    let next = Arc::new(patched);
+    cached.base_scene.resources.adopt_backing(&next);
     cached.snapshot = Some(Arc::clone(&next));
     cached.base_scene.frame = frame_i32;
     cached.base_scene.subframe = subframe;

@@ -8,7 +8,6 @@ use ba_blend::{Blend, Compression};
 use ba_core::dom::{NativeEngine, ShimError};
 use ba_protocol::CommandError;
 use serde_json::{Value, json};
-use std::borrow::Cow;
 use std::io::Write;
 use std::path::Path;
 
@@ -93,8 +92,7 @@ pub(super) fn handle_save(
         let _ = ctx.engine.transaction(|scratch| -> Result<(), ShimError> {
             let res = scratch
                 .remap_relative_paths(&from, &to)
-                .and_then(|_| encode_scene(scratch, compress).map(Cow::into_owned))
-                .and_then(|stream| write_file(&dest, &stream))
+                .and_then(|_| write_scene(scratch, &dest, compress))
                 .map_err(shim);
             copy_bytes = Some(res);
             Err(ShimError::invalid("read-only copy"))
@@ -118,9 +116,7 @@ pub(super) fn handle_save(
         } else {
             None
         };
-        let written = encode_scene(ctx.engine, compress)
-            .and_then(|stream| write_file(&dest, &stream))
-            .map_err(shim);
+        let written = write_scene(ctx.engine, &dest, compress).map_err(shim);
         match written {
             Ok(bytes) => bytes,
             Err(err) => {
@@ -156,19 +152,40 @@ pub(super) fn handle_save(
     Ok(result)
 }
 
-/// The scene as a save writes it: without the datablocks nothing uses, which stay in the
-/// session.
-fn encode_scene(engine: &NativeEngine, compress: bool) -> Result<Cow<'_, [u8]>, ShimError> {
-    let stream = unused::written_stream(engine.document());
-    if !compress && matches!(stream, Cow::Borrowed(_)) {
-        return Ok(stream);
-    }
-    // Read back first: a stream that is not a scene never replaces a file.
-    let file = Blend::parse(&stream)?;
+/// Write the scene as a save writes it (without unused datablocks, which stay
+/// in the session) to `dest`. Uncompressed saves stream directly from
+/// `Blend::write_to` with O(1) memory and never populate `materialized_bytes`.
+fn write_scene(engine: &NativeEngine, dest: &Path, compress: bool) -> Result<u64, ShimError> {
     if compress {
-        return Ok(Cow::Owned(file.to_bytes(Compression::Zstd)?));
+        let stream = unused::written_stream(engine.document());
+        let file = Blend::parse(&stream)?;
+        let encoded = file.to_bytes(Compression::Zstd)?;
+        return write_file(dest, &encoded);
     }
-    Ok(stream)
+    let folder = dest
+        .parent()
+        .filter(|folder| !folder.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let made = crate::file_rollback::missing_dirs(Some(folder));
+    let written: Result<u64, ShimError> = (|| {
+        std::fs::create_dir_all(folder)?;
+        let mut pending = tempfile::NamedTempFile::new_in(folder)?;
+        let len = {
+            let mut buffered = std::io::BufWriter::with_capacity(1 << 20, &mut pending);
+            let len = unused::write_stream(engine.document(), &mut buffered)?;
+            buffered.flush()?;
+            len
+        };
+        pending.as_file().sync_all()?;
+        pending.persist(dest).map_err(|e| e.error)?;
+        Ok(len)
+    })();
+    if written.is_err() {
+        for folder in made.iter().rev() {
+            let _ = std::fs::remove_dir(folder);
+        }
+    }
+    written
 }
 
 /// Write `bytes` to `dest`, making the folders it lacks. The file is replaced only once the

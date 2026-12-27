@@ -6995,12 +6995,9 @@ fn freeze_sequence_with(
                     ctx.state.digest_cache.hits += 1;
                     digests.for_camera(cam)
                 } else {
-                    let local = ctx
-                        .engine
-                        .file_save_exact_bytes(ctx.state.scratch_dir.join("sequence.blend"))
-                        .map_err(map_err)?;
-                    let digests = crate::blend_digest::sequence_camera_digests(&local)
-                        .map_err(anyhow::Error::msg)?;
+                    let digests =
+                        crate::blend_digest::sequence_camera_digests_doc(ctx.engine.document())
+                            .map_err(anyhow::Error::msg)?;
                     let out = digests.for_camera(cam);
                     ctx.state.digest_cache.sequence_cameras = Some((stamp, digests));
                     ctx.state.digest_cache.misses += 1;
@@ -7012,12 +7009,8 @@ fn freeze_sequence_with(
                 ctx.state.digest_cache.hits += 1;
                 digest
             } else {
-                let local = ctx
-                    .engine
-                    .file_save_exact_bytes(ctx.state.scratch_dir.join("sequence.blend"))
-                    .map_err(map_err)?;
-                let digest =
-                    crate::blend_digest::sequence_digest(&local).map_err(anyhow::Error::msg)?;
+                let digest = crate::blend_digest::sequence_digest_doc(ctx.engine.document())
+                    .map_err(anyhow::Error::msg)?;
                 ctx.state.digest_cache.sequence = Some((stamp, digest));
                 ctx.state.digest_cache.misses += 1;
                 digest
@@ -7229,7 +7222,7 @@ pub fn preflight_farm_sequence_with_targets(
 
 #[cfg(feature = "farm")]
 fn estimate_scene_upload_bytes(eng: &NativeEngine) -> u64 {
-    let mut total = eng.document().as_bytes().len() as u64;
+    let mut total = eng.document().serialized_len() as u64;
     let open_path = eng.file_path();
     if !open_path.is_empty()
         && let Ok(meta) = std::fs::metadata(&open_path)
@@ -8928,28 +8921,26 @@ fn dispatch_render(
         None
     };
     if render_executor::enabled() && !(matches!(op, Operation::Sheet) && !p["images"].is_null()) {
-        let preview = p["preset"].as_str().is_some_and(|v| v != "scene");
-        let cycles = !preview
-            && p["engine"]
-                .as_str()
-                .map(str::to_owned)
-                .or_else(|| rna_str(ctx.engine, "scene.render.engine"))
-                .as_deref()
-                == Some("CYCLES");
-        let cpu = cycles
-            && match p["device"]
-                .as_str()
-                .unwrap_or("AUTO")
-                .to_uppercase()
-                .as_str()
-            {
-                "CPU" => true,
-                "GPU" | "OPTIX" | "METAL" => false,
-                _ => {
-                    ctx.config.cycles_device == "CPU"
-                        || cycles_device_state(ctx.engine).scene_device != "GPU"
-                }
-            };
+        let preset = p["preset"].as_str();
+        let preview = preset.is_some_and(|v| v != "scene");
+        let effective_engine = p["engine"]
+            .as_str()
+            .map(str::to_owned)
+            .or_else(|| rna_str(ctx.engine, "scene.render.engine"));
+        let cycles = !preview && effective_engine.as_deref() == Some("CYCLES");
+        let requested_device = p["device"].as_str().unwrap_or("AUTO").to_uppercase();
+        let workbench_or_wire = matches!(preset, Some("workbench" | "wireframe"))
+            || (!preview && effective_engine.as_deref() == Some("BLENDER_WORKBENCH"));
+        let cpu = (workbench_or_wire && requested_device == "CPU")
+            || (cycles
+                && match requested_device.as_str() {
+                    "CPU" => true,
+                    "GPU" | "OPTIX" | "METAL" => false,
+                    _ => {
+                        ctx.config.cycles_device == "CPU"
+                            || cycles_device_state(ctx.engine).scene_device != "GPU"
+                    }
+                });
         let is_sheet_preview = matches!(op, Operation::Sheet)
             && p["preset"].is_null()
             && sheet_preview(ctx.engine, p)?;

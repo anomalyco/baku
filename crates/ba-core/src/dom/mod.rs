@@ -1199,6 +1199,26 @@ impl Document {
             .as_deref()
             .unwrap_or_else(|| self.file.blend().as_bytes())
     }
+    fn exact_save_eq(&self, other: &Self) -> bool {
+        let a_orig = self.authored.is_none().then_some(self.original.as_ref()).flatten();
+        let b_orig = other.authored.is_none().then_some(other.original.as_ref()).flatten();
+        match (a_orig, b_orig) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a.as_ref() == b.as_ref(),
+            (Some(a), None) => {
+                let b = other.authored.as_deref().unwrap_or_else(|| other.file.blend());
+                b.bytes_eq(a)
+            }
+            (None, Some(b)) => {
+                let a = self.authored.as_deref().unwrap_or_else(|| self.file.blend());
+                a.bytes_eq(b)
+            }
+            (None, None) => {
+                let a = self.authored.as_deref().unwrap_or_else(|| self.file.blend());
+                let b = other.authored.as_deref().unwrap_or_else(|| other.file.blend());
+                blends_equal(a, b)
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -1353,23 +1373,27 @@ impl NativeEngine {
     }
     pub fn open_at(path: impl AsRef<Path>, frame: Option<i32>) -> Result<Self> {
         let path = path.as_ref();
-        let raw = std::fs::read(path)?;
-        let bytes = strip_fluid_trailer(&raw);
-        if let Some(frame) = frame {
-            if !(-1_048_574..=1_048_574).contains(&frame) {
-                return Err(ShimError::range("frame outside scene limits"));
-            }
-            let blend = Blend::from_reader(bytes, usize::MAX)?;
-            let current = scene(&blend).map_or(1, |v| v.int("r.cfra") as i32);
-            if current != frame {
-                let target = scene(&blend).ok_or_else(|| ShimError::missing("no scene"))?;
-                let mut edit = Edit::new(&blend);
-                edit.int(Key::id(target.old()), "r.cfra", frame.into())?;
-                let patched = edit.finish()?;
-                return Self::load(&patched, path.to_owned());
-            }
+        let Some(frame) = frame else {
+            return Self::open(path);
+        };
+        if !(-1_048_574..=1_048_574).contains(&frame) {
+            return Err(ShimError::range("frame outside scene limits"));
         }
-        Self::load(bytes, path.to_owned())
+        let (blend, original) = read_and_parse_blend(path)?;
+        let current = scene(&blend).map_or(1, |v| v.int("r.cfra") as i32);
+        let (authored, original) = if current != frame {
+            let target = scene(&blend).ok_or_else(|| ShimError::missing("no scene"))?;
+            let mut edit = Edit::new(&blend);
+            edit.int(Key::id(target.old()), "r.cfra", frame.into())?;
+            let finished = edit.finish_meta()?;
+            let patched = blend.with_delta(finished.delta)?;
+            (patched, None)
+        } else {
+            (blend, original)
+        };
+        let doc =
+            Document::from_parsed_blend(authored, original, path.to_owned(), None, None, None, None)?;
+        Ok(Self::from_document(doc))
     }
     fn load(bytes: &[u8], path: PathBuf) -> Result<Self> {
         let doc = Document::parse(bytes, path, None)?;
@@ -1537,7 +1561,16 @@ impl NativeEngine {
         }
         self.refresh_frame_data()?;
         if let Some(authored) = self.doc.authored.take() {
-            let doc = Document::parse(authored.as_bytes(), self.doc.path.clone(), Some(&self.doc))?;
+            let owned = Arc::try_unwrap(authored).unwrap_or_else(|a| a.clone_shared());
+            let doc = Document::from_parsed_blend(
+                owned,
+                None,
+                self.doc.path.clone(),
+                Some(&self.doc),
+                Some(self.doc.file.namespace()),
+                Some(self.doc.file.document_id()),
+                None,
+            )?;
             let graph = (*doc.graph).clone();
             return self.publish(doc, graph);
         }
@@ -1620,16 +1653,20 @@ impl NativeEngine {
             evaluated,
         }
     }
+    /// Compare the serialized `exact_save()` byte stream against `checkpoint`
+    /// without populating `materialized_bytes` on either `Blend`.
+    pub fn exact_save_eq(&self, checkpoint: &Checkpoint) -> bool {
+        self.doc.exact_save_eq(&checkpoint.document)
+    }
     pub fn diff(&self, checkpoint: &Checkpoint) -> Diff {
         let now = self.snapshot();
         let before = checkpoint.snapshot_arc();
         let authored_changed = if !self.has_deferred_eval()
-            && (self.doc.doc_generation == checkpoint.document.doc_generation
-                || std::ptr::eq(self.exact_save(), checkpoint.exact_save()))
+            && self.doc.doc_generation == checkpoint.document.doc_generation
         {
             false
         } else {
-            self.exact_save() != checkpoint.exact_save()
+            !self.exact_save_eq(checkpoint)
         };
         Diff {
             authored_changed,
@@ -2032,9 +2069,12 @@ impl NativeEngine {
             return Ok(());
         }
         let doc = self.doc.reevaluated()?;
-        if doc.graph.root() != self.snapshot().root() {
+        let head = self.snapshot();
+        if doc.graph.root() != head.root() {
             let graph = (*doc.graph).clone();
             self.publish(doc, graph)?;
+        } else {
+            self.doc.eval_cache.adopt_snapshot_if_same_root(&head);
         }
         Ok(())
     }
@@ -2224,17 +2264,24 @@ impl NativeEngine {
         // Relative textures and libraries follow the document. A location
         // that lacks them keeps the last evaluated graph, as a save-as does.
         if moved
-            && let Ok(mut doc) = Document::parse_from(
-                self.document().as_bytes(),
+            && let Ok(mut doc) = Document::from_parsed_blend(
+                self.document().clone_shared(),
+                None,
                 self.doc.path.clone(),
                 Some(&self.doc),
-                false,
+                Some(self.doc.file.namespace()),
+                Some(self.doc.file.document_id()),
+                None,
             )
-            && doc.graph.root() != self.snapshot().root()
         {
-            doc.original = self.doc.original.clone();
-            let graph = (*doc.graph).clone();
-            self.publish(doc, graph)?;
+            let head = self.snapshot();
+            if doc.graph.root() != head.root() {
+                doc.original = self.doc.original.clone();
+                let graph = (*doc.graph).clone();
+                self.publish(doc, graph)?;
+            } else {
+                self.doc.eval_cache.adopt_snapshot_if_same_root(&head);
+            }
         }
         Ok(())
     }
@@ -2286,6 +2333,11 @@ impl NativeEngine {
 }
 
 fn read_and_parse_blend(path: &Path) -> Result<(Blend<'static>, Option<Arc<[u8]>>)> {
+    if let Some(mapped) =
+        crate::blend_bridge::open_mapped_blend(path, |bytes| strip_fluid_trailer(bytes).len())?
+    {
+        return Ok((Blend::from_shared_bytes(mapped, usize::MAX)?, None));
+    }
     let mut raw = std::fs::read(path)?;
     let stripped_len = strip_fluid_trailer(&raw).len();
     raw.truncate(stripped_len);

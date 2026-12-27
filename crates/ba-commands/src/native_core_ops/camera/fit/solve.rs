@@ -622,7 +622,7 @@ fn solved_camera(
         if solves_lens {
             own.set_optics(ctx.engine, "lens", solution.camera.lens)?;
         }
-        ctx.engine.depsgraph_update().map_err(shim)?;
+        ctx.engine.flush_deferred_eval().map_err(shim)?;
     }
     let matrix: Vec<Value> = solution
         .camera
