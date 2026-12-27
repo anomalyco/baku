@@ -473,6 +473,7 @@ mod tests {
             render_ms: 0.0,
             elapsed_ms: 0.0,
             engine: "CYCLES".to_owned(),
+            preview_backend: None,
         }
     }
 

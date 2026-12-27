@@ -113,6 +113,7 @@ fn large_dimensions_keep_exact_bounds_and_crop_checks_limits() {
         render_ms: 0.0,
         elapsed_ms: 0.0,
         engine: "CYCLES".into(),
+        preview_backend: None,
     };
     for bad in [
         [0, 0, 5, 4],

@@ -202,7 +202,7 @@ fn preset_schema() -> Value {
         "type": "string",
         "enum": ["scene", "workbench", "wireframe", "eevee_fast", "eevee_full"],
         "default": "scene",
-        "description": "scene: the scene's own engine, samples, Simplify and size with any per-call overrides. Preview presets render 320x180 at 4 samples unless width/height/samples override, always PNG, and need a GPU session (without a GPU use preset scene with engine CYCLES): workbench (solid shading, no materials, lights or shadows, samples ignored), wireframe (workbench clay with every edge drawn black by Freestyle, hidden lines removed: topology and silhouette; slower than workbench), eevee_fast (simplify on, simplify_subdiv=0, materials and lighting intact, no shader recompile), eevee_full (production fidelity, simplify off)."
+        "description": "scene: the scene's own engine, samples, Simplify and size with any per-call overrides. workbench and wireframe default to the scene's aspect ratio up to 960 px on the longest edge (e.g. 960x540 for 16:9); eevee presets default to 320x180 at 4 samples unless width/height/samples override, always PNG, and need a GPU session (without a GPU use preset scene with engine CYCLES): workbench (solid shading, no materials, lights or shadows, samples ignored), wireframe (workbench clay with every edge drawn black by Freestyle, hidden lines removed: topology and silhouette; slower than workbench), eevee_fast (simplify on, simplify_subdiv=0, materials and lighting intact, no shader recompile), eevee_full (production fidelity, simplify off)."
     })
 }
 

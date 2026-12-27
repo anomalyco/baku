@@ -51,11 +51,15 @@ pub struct RenderOutput {
     pub render_ms: f64,
     pub elapsed_ms: f64,
     pub engine: String,
+    /// Actual backend (`Cpu` or `Gpu`) that produced a preview raster frame;
+    /// `None` for non-preview engines (e.g. Cycles).
+    pub preview_backend: Option<preview_raster::Backend>,
 }
 
 impl RenderOutput {
     fn from_preview(
         frame: preview_raster::Frame,
+        backend: preview_raster::Backend,
         snapshot: &Snapshot,
         preset: preview_raster::Preset,
         elapsed_ms: f64,
@@ -77,6 +81,7 @@ impl RenderOutput {
                 preview_raster::Preset::Wireframe => "wireframe",
             }
             .to_owned(),
+            preview_backend: Some(backend),
         }
     }
 
@@ -98,6 +103,7 @@ impl RenderOutput {
             render_ms,
             elapsed_ms,
             engine: "CYCLES".to_owned(),
+            preview_backend: None,
         }
     }
 
@@ -499,12 +505,12 @@ fn preview_frame_with_sidecar(
     settings: preview_raster::Settings,
     device: preview_raster::Device,
     need_depth: bool,
-) -> Result<preview_raster::Frame> {
+) -> Result<(preview_raster::Frame, preview_raster::Backend)> {
     let camera = snapshot_camera(snapshot, settings.width as u32, settings.height as u32)?;
     let scene = preview_scene_with_sidecar(snapshot, sidecar, cache)?;
-    let (frame, _) =
+    let (frame, backend) =
         preview_raster::render_scene_opts(&scene, camera, settings, device, need_depth)?;
-    Ok(frame)
+    Ok((frame, backend))
 }
 
 fn parse_preview_mode(mode: &str) -> Result<preview_raster::Preset> {
@@ -527,7 +533,7 @@ pub fn render_preview_raster_with_options(
 ) -> Result<RenderOutput> {
     let started = Instant::now();
     let preset = settings.preset;
-    let frame = preview_frame_with_sidecar(
+    let (frame, backend) = preview_frame_with_sidecar(
         snapshot,
         None,
         standalone_preview_cache(),
@@ -537,7 +543,7 @@ pub fn render_preview_raster_with_options(
     )?;
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
     Ok(RenderOutput::from_preview(
-        frame, snapshot, preset, elapsed_ms,
+        frame, backend, snapshot, preset, elapsed_ms,
     ))
 }
 
@@ -747,6 +753,7 @@ impl NativeEngine {
             device,
             true,
         )
+        .map(|(frame, _)| frame)
     }
 
     /// Preview with the output metadata and helpers needed by render.frame.
@@ -774,7 +781,7 @@ impl NativeEngine {
         let started = Instant::now();
         let (snapshot, sidecar) = self.preview_snapshot_and_sidecar();
         let preset = settings.preset;
-        let frame = preview_frame_with_sidecar(
+        let (frame, backend) = preview_frame_with_sidecar(
             &snapshot,
             Some(&sidecar),
             &self.preview_cache,
@@ -784,7 +791,7 @@ impl NativeEngine {
         )?;
         let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
         Ok(RenderOutput::from_preview(
-            frame, &snapshot, preset, elapsed_ms,
+            frame, backend, &snapshot, preset, elapsed_ms,
         ))
     }
     pub fn render_preview_named(
@@ -1462,6 +1469,7 @@ mod tests {
             render_ms: 1.5,
             elapsed_ms: 2.5,
             engine: "CYCLES".to_owned(),
+            preview_backend: None,
         };
         let png = output.to_png()?;
         assert_eq!(&png[..8], &[137u8, 80, 78, 71, 13, 10, 26, 10][..]);
@@ -1792,6 +1800,31 @@ mod tests {
         assert!(engine.has_preview_polygons_loaded());
         assert_eq!(poly.faces.len(), 6 + n * n);
         assert!(poly.faces.iter().all(|f| f.corners.len() == 4));
+        Ok(())
+    }
+
+    #[test]
+    fn preview_output_records_actual_backend() -> Result<()> {
+        let bytes = crate::dom::ResetSpec {
+            factory: true,
+            ..Default::default()
+        }
+        .encode()?;
+        let engine = NativeEngine::from_bytes(&bytes)?;
+        let settings = preview_raster::Settings {
+            width: 64,
+            height: 48,
+            ..Default::default()
+        };
+        let cpu = engine.render_preview_output_opts(settings, preview_raster::Device::Cpu, false)?;
+        assert_eq!(cpu.preview_backend, Some(preview_raster::Backend::Cpu));
+        assert!(cpu.depth.is_empty(), "need_depth=false must skip depth buffer");
+        if preview_raster::gpu_available() {
+            let gpu =
+                engine.render_preview_output_opts(settings, preview_raster::Device::Gpu, false)?;
+            assert_eq!(gpu.preview_backend, Some(preview_raster::Backend::Gpu));
+            assert!(gpu.depth.is_empty(), "need_depth=false must skip GPU depth readback");
+        }
         Ok(())
     }
 }

@@ -6,39 +6,18 @@ use crate::output;
 use ba_spec::{CommandSpec, SpecRegistry, describe};
 use serde_json::{Value, json};
 
-const STUDIO: &str = r#"Baku — Blood 0.0.23 3D, simulation, rendering & media engine
+const STUDIO: &str = r#"Baku — Blood 0.0.23 (`use baku;`) 3D, simulation, rendering & media engine
+Usage: ba run scene.blood --session s01 --preset workbench --render block.png  (stdin: `ba run -`)
 
-Quick start (`ba run` — cached compile, atomic rollback, inline QA, OIDN on):
-cat <<'EOF' > scene.blood
-use baku;
-
-pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
-    let end_x = baku.arg_f32("end_x", 1.4)
-    s.sky(0.08, 0.11, 0.16)?
-    let hero = s.link_asset("assets/hero.blend", "Hero", true)?
-    let _ = hero[0].key_loc(0u32, -1.0, 0.0, 0.5)?.key_loc(24u32, end_x, 0.0, 0.5)?
-    let _ = s.light(baku.area(180.0, 1.6).at(-2.0, -3.0, 3.0).look_at(0.0, 0.0, 0.5))?.hide_from_camera()?
-    s.shot(baku.Shot { frame: 0u32, name: "Wide", camera: baku.camera(35.0).at(0.0, -5.0, 1.8).look_at(0.0, 0.0, 0.5) })?
-    s.shot(baku.Shot { frame: 12u32, name: "Close", camera: baku.camera(75.0).at(1.2, -2.6, 1.0).look_at(0.2, 0.0, 0.5) })?
-    s.lint()?
-}
-EOF
-ba run scene.blood --preset workbench --render block.png -- end_x=1.4   # fast blocking; zero-recompile args
-ba run scene.blood --session s01 --views four_angles --rulers --render sheet.png --device GPU
-ba run scene.blood --render final.png --spp 32 --device GPU
-ba --session s01 session.shutdown
-ba edit conform --project . --images "frames/*.png" --fps 24 --audio mix.wav --lufs -16 --out shot.mp4
-ba edit sheet --project . --images "frames/*.png" --cols 3 --rows 3 --labels --out contact.png
-
-Guide sections (`ba guide <section>` | `ba guide --list` | `ba guide <ext-id> [topic]`):
-  run        ba run flags, --preset workbench, multi-file modules, -- key=val CLI args, warm sessions
+Guide sections (`ba guide <section>` | `ba guide <ext-id> [topic]`):
+  run        ba run flags, stdin (`-`), warm sessions, multi-file modules, -- key=val args
   edit       ba edit video/MP4, contact sheets, multi-stem audio, BS.1770 mastering, inspect/verify
   shape      modeling, LODs, UVs, vertex colors, attributes
   materials  PBR materials, slots, images, UDIMs, packed saves
   shaders    MatGraph Cycles shader node graphs (134 nodes)
   bake       ba bake, ba bake.maps, ba bake.snow, lightmaps
   assets     s.link_asset (linked masters, overrides, live reload), .blend/.glb/.fbx import & export
-  snow       GPU MPM snow (s.snow), s.snow_look() shared shader, SnowSolid.actor, SnowCoverSpec.feather(), two-way snow-liquid coupling, BSNOW002 cache
+  snow       GPU MPM snow (s.snow), s.snow_look(), SnowSolid.actor, SnowCoverSpec.feather(), snow-liquid coupling, BSNOW002 cache
   fluid      GPU APIC/FLIP liquids (s.liquid presets: Water/ArterialBlood/Honey/...), smoke, rain, Beer-Lambert optics, FluidCollider.actor
   rig        skeletal rigging, humanoid staging, armature pose, IK
   scene      continuous multi-camera s.shot, lights, animation, cloth/rigid/hair/soft-body physics, rendering

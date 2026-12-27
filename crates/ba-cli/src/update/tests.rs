@@ -399,3 +399,49 @@ fn packages_validate_require_the_cycles_worker() -> Result<()> {
     assert!(validate(linked.path(), "9.9.9").is_err());
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn user_skill_links_create_update_and_preserve_real_dirs() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let prefix = dir.path().join("prefix");
+    let home = dir.path().join("home");
+    let config = home.join(".config");
+    let skill_target = prefix.join("current/skills/baku");
+    fs::create_dir_all(&skill_target)?;
+    fs::write(skill_target.join("SKILL.md"), "v1")?;
+    fs::create_dir_all(&home)?;
+
+    let oc_link = config.join("opencode/skills/baku");
+    let alt_root = home.join(".claude");
+    let alt_link = alt_root.join("skills/baku");
+
+    // 1. Creates opencode symlink; skips optional dot-dir when absent.
+    link_user_skills(&prefix, &config, &home)?;
+    assert_eq!(fs::read_link(&oc_link)?, skill_target);
+    assert_eq!(fs::read_to_string(oc_link.join("SKILL.md"))?, "v1");
+    assert!(!alt_root.exists());
+
+    // 2. Creates optional dot-dir symlink once the dot-dir exists, and updates stale symlinks.
+    fs::create_dir_all(&alt_root)?;
+    let stale = dir.path().join("stale-skill");
+    fs::create_dir_all(&stale)?;
+    fs::remove_file(&oc_link)?;
+    std::os::unix::fs::symlink(&stale, &oc_link)?;
+    fs::create_dir_all(alt_link.parent().unwrap())?;
+    std::os::unix::fs::symlink(&stale, &alt_link)?;
+
+    link_user_skills(&prefix, &config, &home)?;
+    assert_eq!(fs::read_link(&oc_link)?, skill_target);
+    assert_eq!(fs::read_link(&alt_link)?, skill_target);
+
+    // 3. Leaves a real non-symlink user directory completely untouched.
+    fs::remove_file(&oc_link)?;
+    fs::create_dir_all(&oc_link)?;
+    fs::write(oc_link.join("SKILL.md"), "user-custom")?;
+    link_user_skills(&prefix, &config, &home)?;
+    let meta = oc_link.symlink_metadata()?;
+    assert!(meta.is_dir() && !meta.is_symlink());
+    assert_eq!(fs::read_to_string(oc_link.join("SKILL.md"))?, "user-custom");
+    Ok(())
+}
