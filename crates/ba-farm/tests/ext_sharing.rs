@@ -1094,3 +1094,129 @@ fn incompatible_binary_with_broken_blood_source_reports_both_dlopen_and_compiler
     assert!(find_cached_ext_dir(&cache, "baku.broken_src", &bundle.blake3).is_none());
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn ba_extensions_dir_auto_discovered_in_preflight_and_shipped_without_ext_source() -> Result<()> {
+    const CHILD_ENV: &str = "BA_TEST_EXT_ENV_CHILD";
+    if std::env::var_os(CHILD_ENV).is_none() {
+        let dir = tempfile::tempdir()?;
+        let ext_root = dir.path().join("env-only-exts");
+        let _ = compile_real_test_ext(&ext_root, 1024);
+        let empty_home = dir.path().join("empty-home");
+        let empty_data = dir.path().join("empty-data");
+        let empty_cwd = dir.path().join("empty-cwd");
+        std::fs::create_dir_all(&empty_home)?;
+        std::fs::create_dir_all(&empty_data)?;
+        std::fs::create_dir_all(&empty_cwd)?;
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .arg("--exact")
+            .arg("ba_extensions_dir_auto_discovered_in_preflight_and_shipped_without_ext_source")
+            .arg("--nocapture")
+            .current_dir(&empty_cwd)
+            .env(CHILD_ENV, dir.path())
+            .env("BA_EXTENSIONS_DIR", &ext_root)
+            .env("HOME", &empty_home)
+            .env("XDG_DATA_HOME", &empty_data)
+            .env("BAKU_FARM_EXT_CONFIG", dir.path().join("nonexistent-farm-ext.toml"))
+            .env("BAKU_OFFLINE", "1")
+            .env_remove("BAKU_EXTENSIONS")
+            .env_remove("BAKU_SESSION_EXTENSIONS")
+            .status()?;
+        assert!(status.success(), "child test process failed: {status}");
+        return Ok(());
+    }
+
+    let root = PathBuf::from(std::env::var_os(CHILD_ENV).unwrap());
+    let host_target = host_target_triple();
+    let required = vec![ExtRequirement {
+        id: "baku.test_ext".into(),
+        eval_ids: vec!["baku.test_ext.eval".into()],
+        provenance: None,
+    }];
+    let worker_caps = ExtCaps {
+        target: host_target,
+        has_blood: false,
+        installed: Vec::new(),
+    };
+
+    // 1. Default preflight (zero --ext-source, zero farm-extensions.toml) succeeds via BA_EXTENSIONS_DIR.
+    ba_farm::ext::preflight_targets(&required, &[], std::slice::from_ref(&worker_caps))?;
+
+    // 2. Default Home (no with_ext_resolve_options override, empty spec.extensions.sources)
+    //    packs and ships the extension to a paired worker, which loads and executes it.
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    rt.block_on(async {
+        let home = Home::new(
+            Trust::open(&root.join("home"), Role::Home)?,
+            root.join("jobs"),
+            vec![CPU],
+        )?;
+        let server = home.listen(LAN).await?;
+        let scene = make_scene(0x55);
+        let state = Arc::new(ExtCheckingState {
+            require_test_ext: true,
+            expected_scene: Mutex::new(scene.clone()),
+            ..Default::default()
+        });
+        let worker = Arc::new(
+            Worker::bind(
+                Trust::open(&root.join("w0"), Role::Worker)?,
+                LAN,
+                root.join("w0-cas"),
+                CPU,
+                ExtCheckingRenderer(state.clone()),
+            )
+            .await?
+            .with_ext_caps(worker_caps),
+        );
+        let ticket = home
+            .host(worker.id(), GENERATION, server.address()?)?
+            .context("ticket")?;
+        let session = worker.connect(Some(&ticket.encode())).await?;
+        let w = worker.clone();
+        let task = tokio::spawn(async move { w.serve(session).await });
+        wait(|| home.ready(GENERATION, Device::Cpu)).await?;
+
+        let mut spec = make_spec(
+            vec![1],
+            ExtRunSpec {
+                required,
+                sources: Vec::new(),
+                bake_actors: false,
+            },
+        );
+        spec.worker = Some(worker.id().to_string());
+        let mut run = home
+            .start(spec, GENERATION, scene)?
+            .context("pinned run started")?;
+        let mut done = false;
+        timeout(WAIT, async {
+            loop {
+                match run.next().await? {
+                    Event::Render { .. } => anyhow::bail!("unexpected local render"),
+                    Event::Verified { unit, .. } => {
+                        assert_eq!(unit.frame, 1);
+                        done = true;
+                    }
+                    Event::Complete => break,
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        assert!(done);
+        assert_eq!(state.calls.load(SeqCst), 1);
+        assert!(state.errors.lock().unwrap().is_empty(), "{:?}", state.errors.lock().unwrap());
+        assert_eq!(state.eval_verts.load(SeqCst), 8);
+
+        task.abort();
+        let _ = task.await;
+        worker.shutdown().await?;
+        server.shutdown().await?;
+        Ok::<_, anyhow::Error>(())
+    })
+}

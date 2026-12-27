@@ -1,23 +1,140 @@
-//! Only the broker owns the persistent snapshot. Each child gets a private
-//! copy, never a writable mount of the host cache. Publish only the trusted
-//! factory probe's output, before the first remote scene reaches the child.
+//! Persistent, version-keyed worker GPU kernel cache (`farm-kernels/<version>`)
+//! plus the legacy snapshot helpers retained for fallback and probe tests.
 use std::{
     fs, io,
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+};
+#[cfg(any(target_os = "macos", feature = "test-hooks", test))]
+use std::{
     io::{Read, Write},
     os::fd::AsRawFd,
-    os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt},
-    path::Path,
+    os::unix::fs::{FileExt, MetadataExt},
 };
 
 pub const METAL: &str = "cycles-metal-cache";
 pub const OPTIX: &str = "cycles-optix-cache";
+pub const KERNELS: &str = "farm-kernels";
+
+fn sanitize_key_part(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        "dev".to_owned()
+    } else {
+        cleaned
+    }
+}
+
+/// Version-keyed directory name for this Baku build's persistent worker kernel cache.
+pub(super) fn kernel_cache_key() -> String {
+    let version = sanitize_key_part(env!("CARGO_PKG_VERSION"));
+    let commit_raw = env!("BA_FARM_COMMIT").trim();
+    let short = commit_raw.get(..16).unwrap_or(commit_raw);
+    let commit = sanitize_key_part(short);
+    format!("{version}-{commit}")
+}
+
+/// Resolve the persistent, version-keyed worker kernel cache directory.
+///
+/// Uses `cfg.cache_dir` when explicitly configured (`BAKU_CACHE_DIR`), and
+/// otherwise lives inside the worker's private `state` directory so `purge`
+/// cleans it up and separate worker instances remain isolated.
+pub(super) fn kernel_cache_dir(
+    cfg: &ba_protocol::BaConfig,
+    state: &Path,
+    key: &str,
+) -> PathBuf {
+    let has_explicit = cfg
+        .cache_dir
+        .as_deref()
+        .is_some_and(|dir| !dir.as_os_str().as_encoded_bytes().trim_ascii().is_empty());
+    let base = if has_explicit {
+        ba_supervisor::ShaderCache::resolve(cfg, state).root
+    } else {
+        state.to_path_buf()
+    };
+    base.join(KERNELS).join(sanitize_key_part(key))
+}
+
+/// Point a GPU render child at the worker's persistent, version-keyed kernel
+/// cache (`XDG_CACHE_HOME`, `OPTIX_CACHE_PATH`, `CUDA_CACHE_PATH`, and driver
+/// shader caches) while leaving all per-job scratch, input, and output paths
+/// strictly isolated.
+///
+/// Returns `Some(root)` when the persistent cache was attached, or `None` when
+/// the child stays on its per-job scratch cache (CPU device, zero budget, or
+/// an unusable cache directory).
+pub(super) fn apply_worker_kernel_cache(
+    cmd: &mut std::process::Command,
+    cfg: &ba_protocol::BaConfig,
+    state: &Path,
+    device: ba_farm::Device,
+) -> Option<PathBuf> {
+    apply_worker_kernel_cache_with_key(cmd, cfg, state, device, &kernel_cache_key())
+}
+
+pub(super) fn apply_worker_kernel_cache_with_key(
+    cmd: &mut std::process::Command,
+    cfg: &ba_protocol::BaConfig,
+    state: &Path,
+    device: ba_farm::Device,
+    key: &str,
+) -> Option<PathBuf> {
+    if device == ba_farm::Device::Cpu {
+        return None;
+    }
+    let nvidia = matches!(device, ba_farm::Device::Optix | ba_farm::Device::Cuda);
+    if cfg.shader_cache_size == 0 {
+        cmd.env("MESA_SHADER_CACHE_DISABLE", "true");
+        if nvidia {
+            cmd.env("__GL_SHADER_DISK_CACHE", "0")
+                .env("OPTIX_CACHE_MAXSIZE", "0")
+                .env("CUDA_CACHE_DISABLE", "1");
+        }
+        #[cfg(target_os = "macos")]
+        cmd.env("CYCLES_METAL_DISABLE_BINARY_ARCHIVES", "1");
+        return None;
+    }
+    let root = kernel_cache_dir(cfg, state, key);
+    let cache = ba_supervisor::ShaderCache { root: root.clone() };
+    if let Err(err) = cache.ensure() {
+        eprintln!("ba-daemon: worker kernel cache unavailable ({err}); using per-job scratch");
+        return None;
+    }
+    let cycles_kernels = root.join("cycles").join("kernels");
+    if let Err(err) = fs::DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(&cycles_kernels)
+    {
+        eprintln!("ba-daemon: worker Cycles kernel dir unavailable ({err}); using per-job scratch");
+        return None;
+    }
+    for (name, value) in crate::shader_cache_env(&root, cfg.shader_cache_size, nvidia) {
+        cmd.env(name, value);
+    }
+    Some(root)
+}
 
 // Serialized MTLBinaryArchive files begin with this header and terminate
 // with ENDT followed by zero padding. A specialized pipeline written in the
 // background may not have reached ENDT yet; never publish that fragment.
+#[cfg(any(target_os = "macos", feature = "test-hooks", test))]
 const METAL_ARCHIVE_MAGIC: [u8; 4] = [0xcb, 0xfe, 0xba, 0xbe];
+#[cfg(any(target_os = "macos", feature = "test-hooks", test))]
 const METAL_ARCHIVE_END: &[u8] = b"ENDT";
 
+#[cfg(any(target_os = "macos", feature = "test-hooks", test))]
 fn read_at_exact(file: &fs::File, mut buf: &mut [u8], mut offset: u64) -> io::Result<()> {
     while !buf.is_empty() {
         let read = file.read_at(buf, offset)?;
@@ -30,6 +147,7 @@ fn read_at_exact(file: &fs::File, mut buf: &mut [u8], mut offset: u64) -> io::Re
     Ok(())
 }
 
+#[cfg(any(target_os = "macos", feature = "test-hooks", test))]
 fn metal_archive_complete(file: &fs::File, len: u64) -> io::Result<bool> {
     if len < 12 {
         return Ok(false);
@@ -53,12 +171,14 @@ fn metal_archive_complete(file: &fs::File, len: u64) -> io::Result<bool> {
         .all(|byte| *byte == 0))
 }
 
+#[cfg(any(target_os = "macos", feature = "test-hooks", test))]
 struct CopyBudget {
     bytes: u64,
     entries: usize,
     metal: bool,
 }
 
+#[cfg(any(target_os = "macos", feature = "test-hooks", test))]
 impl CopyBudget {
     fn tree(&mut self, from: &Path, to: &Path, depth: u8) -> io::Result<bool> {
         if depth == 0 || !from.symlink_metadata()?.is_dir() {
@@ -247,13 +367,14 @@ fn discard(path: &Path) -> io::Result<()> {
 
 pub(super) fn purge(state: &Path) -> io::Result<()> {
     locked(state, || {
-        for bucket in [METAL, OPTIX, STAGING] {
+        for bucket in [METAL, OPTIX, KERNELS, STAGING] {
             discard(&state.join(bucket))?;
         }
         Ok(())
     })
 }
 
+#[cfg(any(target_os = "macos", feature = "test-hooks", test))]
 fn snapshot(
     state: &Path,
     scratch: &Path,
@@ -341,6 +462,7 @@ fn snapshot(
     result
 }
 
+#[cfg(any(target_os = "macos", feature = "test-hooks", test))]
 pub fn restore(state: &Path, scratch: &Path, bucket: &str, budget: u64, key: &[u8]) -> bool {
     budget > 0
         && locked(state, || {
@@ -349,6 +471,7 @@ pub fn restore(state: &Path, scratch: &Path, bucket: &str, budget: u64, key: &[u
         .is_ok()
 }
 
+#[cfg(any(target_os = "macos", feature = "test-hooks", test))]
 pub(super) fn try_save_probe(
     state: &Path,
     scratch: &Path,
@@ -363,7 +486,7 @@ pub(super) fn try_save_probe(
         .is_ok()
 }
 
-#[cfg(any(target_os = "linux", feature = "test-hooks", test))]
+#[cfg(feature = "test-hooks")]
 pub fn save_probe(state: &Path, scratch: &Path, bucket: &str, budget: u64, key: &[u8]) {
     let _ = try_save_probe(state, scratch, bucket, budget, key);
 }
@@ -620,5 +743,188 @@ mod tests {
             b"second"
         );
         assert!(!restore(&state, &restored, METAL, 4096, b"key-3"));
+    }
+
+    #[test]
+    fn sequential_worker_jobs_share_persistent_kernel_cache_and_isolate_scratch() {
+        use ba_farm::{Device, sandbox};
+        use std::collections::HashMap;
+        use std::ffi::OsStr;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("state");
+        fs::create_dir_all(&state).unwrap();
+
+        let runtime = tmp.path().join("cycles");
+        fs::create_dir_all(runtime.join("colormanagement")).unwrap();
+        let worker_bin = runtime.join("ba-cycles-worker");
+        fs::write(&worker_bin, b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&worker_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(
+            runtime.join("colormanagement/config.ocio"),
+            b"ocio_profile_version: 2\n",
+        )
+        .unwrap();
+
+        // Fake render-child binary that records its runtime env, writes kernel
+        // cache blobs on job 1, and verifies they survive into job 2 while
+        // scratch/output/tmp remain empty and distinct.
+        let exe = tmp.path().join("ba-daemon");
+        fs::write(
+            &exe,
+            r#"#!/bin/sh
+set -eu
+mkdir -p "$BA_RENDER_SCRATCH" "$OPTIX_CACHE_PATH" "$CUDA_CACHE_PATH" "$XDG_CACHE_HOME/cycles/kernels"
+if [ "${TEST_JOB_STEP}" = "1" ]; then
+    printf 'optix-hair-sss-v1' > "$OPTIX_CACHE_PATH/optixcache.db"
+    printf 'cuda-kernel-v1' > "$CUDA_CACHE_PATH/kernel.cubin"
+    printf 'cycles-kernel-v1' > "$XDG_CACHE_HOME/cycles/kernels/kernel.bin"
+    printf 'job1-scratch' > "$BA_RENDER_SCRATCH/marker"
+    printf 'job1-tmp' > "$TMPDIR/marker"
+    printf 'job1-home' > "$HOME/marker"
+    printf 'job1-out' > "$BA_RENDER_OUTPUT/extra"
+else
+    test "$(cat "$OPTIX_CACHE_PATH/optixcache.db")" = "optix-hair-sss-v1"
+    test "$(cat "$CUDA_CACHE_PATH/kernel.cubin")" = "cuda-kernel-v1"
+    test "$(cat "$XDG_CACHE_HOME/cycles/kernels/kernel.bin")" = "cycles-kernel-v1"
+    test ! -e "$BA_RENDER_SCRATCH/marker"
+    test ! -e "$TMPDIR/marker"
+    test ! -e "$HOME/marker"
+    test ! -e "$BA_RENDER_OUTPUT/extra"
+fi
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cfg = ba_protocol::BaConfig::default();
+        let launch_device = if sandbox::available(Device::Optix) {
+            Device::Optix
+        } else {
+            Device::Cpu
+        };
+
+        // Job 1
+        let scratch1 = super::super::scratch::create(&state).unwrap();
+        let scene1 = scratch1.path().join("scene.blend");
+        fs::write(&scene1, b"BLENDER-1").unwrap();
+        let out1 = scratch1.path().join("out");
+        let mut cmd1 =
+            sandbox::command_with_tree(&exe, &runtime, &scene1, &out1, launch_device, false)
+                .unwrap();
+        let root1 = apply_worker_kernel_cache_with_key(
+            &mut cmd1,
+            &cfg,
+            &state,
+            Device::Optix,
+            "0.0.0-build-a",
+        )
+        .expect("persistent kernel cache attached for job 1");
+        let env1: HashMap<_, _> = cmd1
+            .get_envs()
+            .filter_map(|(k, v)| v.map(|val| (k.to_os_string(), val.to_os_string())))
+            .collect();
+        assert_eq!(env1[OsStr::new("OPTIX_CACHE_PATH")], root1.join("optix"));
+        assert_eq!(env1[OsStr::new("CUDA_CACHE_PATH")], root1.join("cuda"));
+        assert_eq!(env1[OsStr::new("XDG_CACHE_HOME")], root1);
+        assert!(!root1.starts_with(scratch1.path()));
+        cmd1.env("TEST_JOB_STEP", "1");
+        assert!(cmd1.status().unwrap().success());
+        let scratch1_path = scratch1.path().to_path_buf();
+        drop(scratch1);
+        assert!(!scratch1_path.exists());
+
+        // Job 2 (fresh per-job scratch dir, same worker state and build key)
+        let scratch2 = super::super::scratch::create(&state).unwrap();
+        let scene2 = scratch2.path().join("scene.blend");
+        fs::write(&scene2, b"BLENDER-2").unwrap();
+        let out2 = scratch2.path().join("out");
+        let mut cmd2 =
+            sandbox::command_with_tree(&exe, &runtime, &scene2, &out2, launch_device, false)
+                .unwrap();
+        let root2 = apply_worker_kernel_cache_with_key(
+            &mut cmd2,
+            &cfg,
+            &state,
+            Device::Optix,
+            "0.0.0-build-a",
+        )
+        .expect("persistent kernel cache attached for job 2");
+        let env2: HashMap<_, _> = cmd2
+            .get_envs()
+            .filter_map(|(k, v)| v.map(|val| (k.to_os_string(), val.to_os_string())))
+            .collect();
+        assert_eq!(root1, root2);
+        for shared in ["OPTIX_CACHE_PATH", "CUDA_CACHE_PATH", "XDG_CACHE_HOME"] {
+            assert_eq!(env1[OsStr::new(shared)], env2[OsStr::new(shared)]);
+        }
+        for isolated in [
+            "BA_RENDER_INPUT",
+            "BA_RENDER_OUTPUT",
+            "BA_RENDER_SCRATCH",
+            "TMPDIR",
+            "HOME",
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "XDG_RUNTIME_DIR",
+        ] {
+            assert_ne!(env1[OsStr::new(isolated)], env2[OsStr::new(isolated)]);
+        }
+        cmd2.env("TEST_JOB_STEP", "2");
+        assert!(cmd2.status().unwrap().success());
+
+        // A different build key gets a separate directory without stale kernels.
+        let mut cmd3 = std::process::Command::new(&exe);
+        let root3 = apply_worker_kernel_cache_with_key(
+            &mut cmd3,
+            &cfg,
+            &state,
+            Device::Optix,
+            "0.0.0-build-b",
+        )
+        .expect("persistent kernel cache attached for build b");
+        assert_ne!(root1, root3);
+        assert!(!root3.join("optix/optixcache.db").exists());
+
+        // Zero budget disables persistent caching and keeps per-job scratch.
+        let zero_cfg = ba_protocol::BaConfig {
+            shader_cache_size: 0,
+            ..Default::default()
+        };
+        let mut cmd_off = std::process::Command::new(&exe);
+        assert!(
+            apply_worker_kernel_cache_with_key(
+                &mut cmd_off,
+                &zero_cfg,
+                &state,
+                Device::Optix,
+                "0.0.0-build-a",
+            )
+            .is_none()
+        );
+        let env_off: HashMap<_, _> = cmd_off
+            .get_envs()
+            .filter_map(|(k, v)| v.map(|val| (k.to_os_string(), val.to_os_string())))
+            .collect();
+        assert_eq!(env_off[OsStr::new("OPTIX_CACHE_MAXSIZE")], "0");
+        assert_eq!(env_off[OsStr::new("CUDA_CACHE_DISABLE")], "1");
+
+        // CPU jobs do not attach the GPU kernel cache.
+        let mut cmd_cpu = std::process::Command::new(&exe);
+        assert!(
+            apply_worker_kernel_cache_with_key(
+                &mut cmd_cpu,
+                &cfg,
+                &state,
+                Device::Cpu,
+                "0.0.0-build-a",
+            )
+            .is_none()
+        );
+
+        // Purging worker shader state removes farm-kernels cleanly.
+        assert!(state.join(KERNELS).is_dir());
+        purge(&state).unwrap();
+        assert!(!state.join(KERNELS).exists());
     }
 }

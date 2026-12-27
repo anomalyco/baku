@@ -624,6 +624,15 @@ fn session(mut s: Stream, root: &Path, home: &Home, rt: &Handle) -> Result<()> {
         Admission::Lan(id) => home.can_start(*id, &spec),
     };
     if !ready {
+        if let Admission::Lan(id) = &admission
+            && let Some(worker_id) = &spec.worker
+            && home.pinned_worker_busy(*id, &spec)
+        {
+            return write(
+                &mut s,
+                &Reply::Refused(serde_json::json!({"reason": "worker_busy", "worker": worker_id})),
+            );
+        }
         return write(&mut s, &Reply::Local);
     }
     let available = home.available_bytes()?;
@@ -644,6 +653,10 @@ fn session(mut s: Stream, root: &Path, home: &Home, rt: &Handle) -> Result<()> {
     write(&mut s, &Reply::Upload)?;
     let total = spec.frames.len() as u32;
     let publication = spec.recipe.product == Product::Sequence;
+    let pinned_check = match &admission {
+        Admission::Lan(id) if spec.worker.is_some() => Some((*id, spec.clone())),
+        _ => None,
+    };
     let started = match admission {
         Admission::Cloud(p) => home.start_cloud_stream(spec, generation, p.id(), size, &mut s),
         Admission::Lan(id) => home.start_stream(spec, id, size, &mut s),
@@ -664,6 +677,15 @@ fn session(mut s: Stream, root: &Path, home: &Home, rt: &Handle) -> Result<()> {
         Err(err) => return Err(err),
     };
     let Some(mut run) = run else {
+        if let Some((id, pinned_spec)) = pinned_check
+            && let Some(worker_id) = &pinned_spec.worker
+            && home.pinned_worker_busy(id, &pinned_spec)
+        {
+            return write(
+                &mut s,
+                &Reply::Refused(serde_json::json!({"reason": "worker_busy", "worker": worker_id})),
+            );
+        }
         return write(&mut s, &Reply::Local);
     };
     if publication {

@@ -1078,7 +1078,8 @@ impl Default for ResolveOptions {
 
 fn discover_local_manifests(opts: &ResolveOptions) -> Vec<NativeExtManifest> {
     if opts.use_default_search_dirs {
-        return discover_manifests(&opts.extra_search_dirs, None).0;
+        let cwd = std::env::current_dir().ok();
+        return discover_manifests(&opts.extra_search_dirs, cwd.as_deref()).0;
     }
     let mut found = Vec::new();
     let mut seen = BTreeSet::new();
@@ -1147,7 +1148,7 @@ pub fn resolve_for_targets(
     }
 
     let local_manifests = discover_local_manifests(opts);
-    let mut configured = opts.extra_sources.clone();
+    let mut configured = Vec::new();
     if let Some(cfg_path) = &opts.config_path
         && let Ok(cfg) = ExtSourcesConfig::load_from(cfg_path)
     {
@@ -1244,7 +1245,43 @@ fn resolve_one(
 ) -> Option<PackedBundle> {
     let host_target = host_target_triple();
 
-    // Step 2: matching-target binary installed locally on Home.
+    let try_sources = |sources: &[ExtSource], tried: &mut Vec<String>| -> Option<PackedBundle> {
+        let matching: Vec<&ExtSource> = sources.iter().filter(|s| s.id == req.id).collect();
+        let ordered = matching
+            .iter()
+            .filter(|s| s.target.as_deref() == Some(target))
+            .chain(matching.iter().filter(|s| s.target.is_none()))
+            .chain(
+                matching
+                    .iter()
+                    .filter(|s| s.target.as_deref() == Some("source")),
+            );
+        for src in ordered {
+            if let Some(b) = try_source_spec(
+                &req.id,
+                &src.source,
+                src.target.as_deref(),
+                target,
+                has_blood,
+                None,
+                None,
+                opts,
+                tried,
+            ) {
+                return Some(b);
+            }
+        }
+        None
+    };
+
+    // Step 2a: per-run `--ext-source` overrides and the calling session's
+    // discovered extension directories (e.g. from its own `BA_EXTENSIONS_DIR`)
+    // take precedence over the broker's ambient default install.
+    if let Some(b) = try_sources(&opts.extra_sources, tried) {
+        return Some(b);
+    }
+
+    // Step 2b: matching-target binary installed locally on Home.
     if let Some(m) = local_manifest {
         let allow_generic = target == host_target;
         match pack_binary_dir(&m.root_dir, target, allow_generic) {
@@ -1258,35 +1295,9 @@ fn resolve_one(
         tried.push(format!("home local extensions: '{}' not found", req.id));
     }
 
-    // Step 3a: configured `--ext-source` and `ba farm ext` sources.
-    // Prefer exact target matches first, then auto (None), then explicit "source".
-    let matching_sources: Vec<&ExtSource> = configured
-        .iter()
-        .filter(|s| s.id == req.id)
-        .collect();
-    let ordered = matching_sources
-        .iter()
-        .filter(|s| s.target.as_deref() == Some(target))
-        .chain(matching_sources.iter().filter(|s| s.target.is_none()))
-        .chain(
-            matching_sources
-                .iter()
-                .filter(|s| s.target.as_deref() == Some("source")),
-        );
-    for src in ordered {
-        if let Some(b) = try_source_spec(
-            &req.id,
-            &src.source,
-            src.target.as_deref(),
-            target,
-            has_blood,
-            None,
-            None,
-            opts,
-            tried,
-        ) {
-            return Some(b);
-        }
+    // Step 3a: configured `ba farm ext` (`farm-extensions.toml`) sources.
+    if let Some(b) = try_sources(configured, tried) {
+        return Some(b);
     }
 
     // Step 3b: local Blood source installed on Home (cross-platform build on worker).

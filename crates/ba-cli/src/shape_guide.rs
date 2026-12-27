@@ -789,7 +789,8 @@ WHICH RENDER COMMANDS USE THE FARM
   Distributed LAN sequence (pass --device GPU; scenes default to CPU when scene.cycles.device is CPU):
     ba --session NAME render.sequence --frame_start 1 --frame_end 48 --chunk_size 2 --out_dir frames --engine CYCLES --device GPU
   Pinning & calibration:
-    --worker <hostname|label|8+hex-id|home|local>   pin every frame to one worker (no fallback)
+    --worker <hostname|label|8+hex-id|home|local>   pin every frame to one worker (no fallback; waits if busy and retries on local_priority)
+    --no-wait                                       fail immediately with worker_busy / local_priority instead of waiting in line
     --farm-calibration default|strict|off           mixed-profile check on first frame (default: mean<=2, p99.99<=32; strict: max<=32; off: skip)
   Linked assets: set BAKU_FARM_ASSET_ROOT to the project directory before starting ba to share // libraries.
 
