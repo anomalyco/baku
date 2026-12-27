@@ -1748,6 +1748,53 @@ typedef struct BaHairGroom {
 
 #define BA_HAIR_RAW_FORCE_CPU (1u << 0)
 
+#define BA_SOFT_LAYER_API 1
+/* Scene-free tetrahedra. All positions are xyz metres. Supply nodes rest
+ * points, optional initial positions, node pins [0,1], four indices per tet,
+ * and optionally two material directions (xyz, effective axial modulus Pa)
+ * per tet. Goals: frames x nodes. Collider: (frames+1) x collider_points,
+ * starting with the initial body. Output: final nodes. force_cpu: 0 auto,
+ * 1 deterministic CPU. Input and output buffers must be disjoint. */
+typedef struct {
+  uint32_t struct_size, force_cpu;
+  size_t nodes, tetrahedra, frames, collider_points, collider_faces;
+  const float *rest, *initial, *pins;
+  const uint32_t *tets;
+  const float *reinforcement, *goals, *collider;
+  const uint32_t *triangles;
+  float gravity[3], fps, density, young, poisson, damping, friction, thickness;
+  uint32_t substeps, iterations;
+} BaSoftRawInput;
+BaStatus ba_soft_step_raw(const BaSoftRawInput *input, float *out);
+
+/* Reduced incompressible cells. xyz = two surface tangents and outward
+ * normal. Each row of loads has samples float4s (gravity minus carrier
+ * acceleration m/s^2 in that frame, elapsed seconds; first dt=0 settles).
+ * Output: count records, disjoint from input. */
+typedef struct {
+  float material[4];  /* effective depth m, shear Pa, density kg/m^3, damping ratio */
+  float envelope[4];  /* x/y extra restraint, cubic skin and -y fibre, relative to shear */
+  float reference[4]; /* modelled acceleration xyz, support/tangent stiffness */
+  float support[4];   /* garment target offset xyz m, normal contact limit m or FLT_MAX */
+} BaSoftLayer;
+typedef struct {
+  float motion[4];   /* surface offset m, relative in-plane stretch */
+  float unload[4];   /* offset to unloaded m, relative in-plane stretch */
+  float velocity[4]; /* relative speed m/s, absolute thickness stretch */
+} BaSoftResponse;
+BaStatus ba_soft_layer_raw(const BaSoftLayer *cells, size_t count, const float *loads,
+                           size_t samples, uint32_t force_cpu, BaSoftResponse *out);
+/* In-place skin transfer. points = count xyz triples; faces = triangles index triples.
+ * delta = desired motion xyz m and pressure mobility [0,1]; plane: n.x >= w
+ * (zero normal disables). region 1..count conserves flux; 0 or zero mobility
+ * leaves a point untouched. Capsules act on the given region or all if 0.
+ * Arrays must not overlap. Returns the least residual reached under contact. */
+typedef struct { float delta[4], plane[4]; uint32_t region; } BaSoftConstraint;
+typedef struct { float a[3], radius, b[3]; uint32_t region; } BaSoftCapsule;
+BaStatus ba_soft_skin_raw(float *points, size_t count, const uint32_t *faces, size_t triangles,
+                          const BaSoftConstraint *constraints, const BaSoftCapsule *capsules,
+                          size_t obstacles);
+
 /* Scene-free raw buffer input for ba_hair_settle_raw / ba_hair_step_raw /
  * ba_fur_children_raw. Callable from native v2 extensions inside eval()
  * with zero BaScene handle required. */
@@ -2567,6 +2614,12 @@ typedef struct BaHostApi {
                                const uint32_t *part_ids, size_t part_count,
                                BaFurChildrenRaw *out);
   BaStatus (*fur_children_raw_free)(BaFurChildrenRaw *out);
+  BaStatus (*soft_step_raw)(const BaSoftRawInput *input, float *out);
+  BaStatus (*soft_layer_raw)(const BaSoftLayer *cells, size_t count, const float *loads,
+                             size_t samples, uint32_t force_cpu, BaSoftResponse *out);
+  BaStatus (*soft_skin_raw)(float *points, size_t count, const uint32_t *faces, size_t triangles,
+                            const BaSoftConstraint *constraints, const BaSoftCapsule *capsules,
+                            size_t obstacles);
 } BaHostApi;
 
 /* Generic Native Extension API (ba-ext v2) & Armature Pose / Full-Body IK */

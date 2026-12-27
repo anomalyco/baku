@@ -32,6 +32,8 @@ pub use sim_persist::{
     engine_ensure_snow_frames, engine_persist_sim_sources, engine_persist_sim_sources_for_save,
 };
 mod smoke;
+mod soft;
+pub use soft::*;
 pub mod snow_export;
 mod coupling;
 mod snow;

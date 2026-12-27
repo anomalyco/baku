@@ -1,6 +1,8 @@
 //! Volumetric XPBD. Positions are world-space metres, stiffness in pascals.
 mod cage;
 mod cpu;
+pub mod layer;
+pub mod skin;
 use crate::{
     BindVertex, Face, PaletteMatrix, Point, Result, Settings, Solver,
     gpu::{Input, Model},
@@ -52,17 +54,27 @@ impl Material {
     /// determinant term, preserving the linearized moduli even at ν = 0.
     pub fn lame(self) -> Result<(f32, f32)> {
         let nu = self.poisson_ratio;
-        if !(0.0..=0.495).contains(&nu)
+        if !(0.0..0.5).contains(&nu)
             || !(1.0..=1e10).contains(&self.youngs_modulus)
             || !(0.001..=1e6).contains(&self.density)
             || !(0.0..=1e4).contains(&self.damping)
             || !(0.0..=10.).contains(&self.friction)
         {
-            return Err("invalid soft-body material (Poisson ratio 0..0.495)".into());
+            return Err("invalid soft-body material (Poisson ratio must be in [0, 0.5))".into());
         }
         let mu = self.youngs_modulus / (2. * (1. + nu));
         Ok((2. * mu * nu / (1. - 2. * nu), mu))
     }
+}
+
+/// Two in-plane fibre families on a boundary element give a membrane.
+/// Interior directions can instead describe fascicles. Each xyz is a
+/// unit direction in material space; w is effective axial modulus in Pa
+/// (for a shell: Et * tributary area / tet volume). Zero disables it.
+#[repr(C)]
+#[derive(Clone, Copy, Default, Pod, Zeroable)]
+pub struct Reinforcement {
+    pub fibres: [[f32; 4]; 2],
 }
 
 #[repr(C)]
@@ -71,6 +83,7 @@ struct Tet {
     ids: [u32; 4],
     inverse: [[f32; 4]; 3],
     lambda: [f32; 4],
+    fibres: [[f32; 4]; 2],
 }
 
 fn edges(nodes: &[Point], ids: [u32; 4]) -> Mat3 {
@@ -106,15 +119,24 @@ impl Cage {
             })
             .sum::<f64>() as f32
     }
-    fn prepare(&self, pins: &[f32], material: Material, s: Settings) -> Result<(Model, Vec<Tet>)> {
+    fn prepare(
+        &self,
+        pins: &[f32],
+        material: Material,
+        s: Settings,
+        layers: &[Reinforcement],
+    ) -> Result<(Model, Vec<Tet>)> {
+        if !layers.is_empty() && layers.len() != self.tets.len() {
+            return Err("one reinforcement per tetrahedron required".into());
+        }
         let (lambda, mu) = material.lame()?;
         let bulk = lambda + mu;
         let n = self.nodes.len();
         let mut mass = vec![0.; n];
-        let mut masks = vec![0u128; n];
+        let mut masks = vec![Vec::<u64>::new(); n];
         let mut colors = Vec::<Vec<Tet>>::new();
         let rate = s.fps * s.substeps as f32;
-        for &ids in &self.tets {
+        for (index, &ids) in self.tets.iter().enumerate() {
             if ids.iter().any(|&i| i as usize >= n) {
                 return Err("tetrahedron index out of bounds".into());
             }
@@ -133,21 +155,42 @@ impl Cage {
             {
                 return Err("degenerate rest tetrahedron".into());
             }
-            let color = ids
-                .iter()
-                .fold(0u128, |m, &i| m | masks[i as usize])
-                .trailing_ones() as usize;
-            if color >= 128 {
-                return Err("tetrahedral valence exceeds 128 colors".into());
-            }
+            let mut word = 0;
+            let color = loop {
+                let used = ids.iter().fold(0u64, |m, &i| {
+                    m | masks[i as usize].get(word).copied().unwrap_or(0)
+                });
+                if used != u64::MAX {
+                    break word * 64 + used.trailing_ones() as usize;
+                }
+                word += 1;
+            };
             for id in ids {
-                masks[id as usize] |= 1 << color;
+                let mask = &mut masks[id as usize];
+                if mask.len() <= word {
+                    mask.resize(word + 1, 0);
+                }
+                mask[word] |= 1 << (color % 64);
                 mass[id as usize] += 0.25 * volume * material.density;
             }
             if color == colors.len() {
                 colors.push(vec![]);
             }
             let alpha = rate * rate / volume;
+            let mut fibres = layers.get(index).copied().unwrap_or_default().fibres;
+            for fibre in &mut fibres {
+                let axis = Vec3::from_slice(fibre);
+                if !axis.is_finite() || !fibre[3].is_finite() || fibre[3] < 0. {
+                    return Err("invalid fibre".into());
+                }
+                if fibre[3] > 0. {
+                    let dir = axis.try_normalize().ok_or("zero fibre direction")?;
+                    *fibre = (inv * dir).extend(alpha / fibre[3]).to_array();
+                    if !fibre.iter().all(|v| v.is_finite()) || fibre[3] == 0. {
+                        return Err("fibre compliance outside numeric range".into());
+                    }
+                }
+            }
             let inverse = [
                 inv.x_axis.extend(alpha / bulk).to_array(),
                 inv.y_axis.extend(alpha / mu).to_array(),
@@ -157,6 +200,7 @@ impl Cage {
                 ids,
                 inverse,
                 lambda: [0.; 4],
+                fibres,
             });
         }
         if mass.iter().any(|&m| m <= 0. || !m.is_finite()) {
@@ -305,7 +349,17 @@ impl SoftSolver {
     ) -> Result<Self> {
         let initial = cage.nodes.clone();
         Self::build(
-            cage, &initial, rest, pins, material, settings, core_depth, false, body, faces,
+            cage,
+            &initial,
+            rest,
+            pins,
+            material,
+            settings,
+            core_depth,
+            false,
+            body,
+            faces,
+            &[],
         )
     }
     /// Construct explicitly on the deterministic CPU XPBD backend (no GPU required).
@@ -322,7 +376,17 @@ impl SoftSolver {
     ) -> Result<Self> {
         let initial = cage.nodes.clone();
         Self::build(
-            cage, &initial, rest, pins, material, settings, core_depth, true, body, faces,
+            cage,
+            &initial,
+            rest,
+            pins,
+            material,
+            settings,
+            core_depth,
+            true,
+            body,
+            faces,
+            &[],
         )
     }
     /// The initial pose is separate from Dm so a simulation can start
@@ -339,7 +403,35 @@ impl SoftSolver {
         faces: &[Face],
     ) -> Result<Self> {
         Self::build(
-            cage, initial, rest, pins, material, settings, 0.0, false, body, faces,
+            cage,
+            initial,
+            rest,
+            pins,
+            material,
+            settings,
+            0.0,
+            false,
+            body,
+            faces,
+            &[],
+        )
+    }
+    /// Explicitly oriented fibre families, in original (pre-colouring) tet order.
+    #[allow(clippy::too_many_arguments)]
+    pub fn reinforced(
+        cage: Cage,
+        initial: &[Point],
+        rest: &[Point],
+        pins: &[f32],
+        material: Material,
+        settings: Settings,
+        body: &[Point],
+        faces: &[Face],
+        layers: &[Reinforcement],
+        force_cpu: bool,
+    ) -> Result<Self> {
+        Self::build(
+            cage, initial, rest, pins, material, settings, 0., force_cpu, body, faces, layers,
         )
     }
     #[allow(clippy::too_many_arguments)]
@@ -354,11 +446,15 @@ impl SoftSolver {
         force_cpu: bool,
         body: &[Point],
         faces: &[Face],
+        layers: &[Reinforcement],
     ) -> Result<Self> {
         let n = cage.nodes.len();
-        if !(4..=1_000_000).contains(&n)
-            || !(1..=1_000_000).contains(&rest.len())
-            || !(1..=2_000_000).contains(&cage.tets.len())
+        if n < 4
+            || u32::try_from(n).is_err()
+            || rest.is_empty()
+            || u32::try_from(rest.len()).is_err()
+            || cage.tets.is_empty()
+            || u32::try_from(cage.tets.len()).is_err()
             || pins.len() != rest.len()
             || pins.iter().any(|w| !(0.0..=1.).contains(w))
             || !core_depth.is_finite()
@@ -490,7 +586,7 @@ impl SoftSolver {
             }
         }
 
-        let (model, rules) = cage.prepare(&weights, material, settings)?;
+        let (model, rules) = cage.prepare(&weights, material, settings, layers)?;
         let use_gpu = !force_cpu && ba_fluid_gpu::gpu_context::gpu_available();
         let (backend, bytes) = if use_gpu {
             let gpu = Solver::build(
@@ -619,7 +715,11 @@ impl SoftSolver {
                     cnt += 1;
                 }
             }
-            let mean = if cnt > 0 { sum / cnt as f32 } else { Vec3::ZERO };
+            let mean = if cnt > 0 {
+                sum / cnt as f32
+            } else {
+                Vec3::ZERO
+            };
             for &(i, _) in &self.interior {
                 disp[i] = mean;
             }

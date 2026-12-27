@@ -317,6 +317,22 @@ impl CpuSoft {
                             self.pos[ids[m]] += ws[m] * dx;
                         }
                     }
+                    // Tension-only Green strain: E/2 * max(0,(|Fa|²-1)/2)².
+                    // Use the updated positions for each family, as in tet.wgsl.
+                    for (k, fibre) in tet.fibres.iter().enumerate() {
+                        let alpha = fibre[3];
+                        if alpha == 0. { continue; }
+                        let [a,b,c,d] = ids.map(|id| self.pos[id]);
+                        let v = (b-a)*fibre[0] + (c-a)*fibre[1] + (d-a)*fibre[2];
+                        let strain = 0.5 * (v.length_squared() - 1.);
+                        let grad = gradients(Mat3::from_cols(v*fibre[0], v*fibre[1], v*fibre[2]));
+                        let last = if sweep == 0 { 0. } else { tet.lambda[k+2] };
+                        let delta = ((-strain - alpha * last) / (weighted(grad,grad,w)+alpha)).min(-last);
+                        tet.lambda[k+2] = last + delta;
+                        for m in 0..4 {
+                            if ws[m] > 0. { self.pos[ids[m]] += grad[m] * (ws[m] * delta); }
+                        }
+                    }
                 }
             }
 

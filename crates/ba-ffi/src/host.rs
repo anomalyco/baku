@@ -1209,6 +1209,14 @@ pub struct BaHostApi {
         *mut crate::BaFurChildrenRaw,
     ) -> BaStatus,
     pub fur_children_raw_free: unsafe extern "C" fn(*mut crate::BaFurChildrenRaw) -> BaStatus,
+    pub soft_step_raw: unsafe extern "C" fn(*const crate::BaSoftRawInput, *mut [f32; 3]) -> BaStatus,
+    pub soft_layer_raw: unsafe extern "C" fn(
+        *const crate::BaSoftLayer, usize, *const [f32; 4], usize, u32, *mut crate::BaSoftResponse,
+    ) -> BaStatus,
+    pub soft_skin_raw: unsafe extern "C" fn(
+        *mut [f32; 3], usize, *const [u32; 3], usize, *const crate::BaSoftConstraint,
+        *const crate::BaSoftCapsule, usize,
+    ) -> BaStatus,
 }
 
 pub static BA_HOST_API: BaHostApi = BaHostApi {
@@ -1537,6 +1545,9 @@ pub static BA_HOST_API: BaHostApi = BaHostApi {
     hair_step_raw: crate::ba_hair_step_raw,
     fur_children_raw: crate::ba_fur_children_raw,
     fur_children_raw_free: crate::ba_fur_children_raw_free,
+    soft_step_raw: crate::ba_soft_step_raw,
+    soft_layer_raw: crate::ba_soft_layer_raw,
+    soft_skin_raw: crate::ba_soft_skin_raw,
 };
 
 #[unsafe(no_mangle)]
@@ -2812,10 +2823,10 @@ mod tests {
         let api = unsafe { &*ba_host_api() };
         assert_eq!(api.abi_version, BA_HOST_ABI_VERSION);
         assert_eq!(api.struct_size as usize, size_of::<BaHostApi>());
-        // 8-byte header (abi_version + struct_size) + 323 function pointers.
+        // 8-byte header (abi_version + struct_size) + 326 function pointers.
         assert_eq!(
             size_of::<BaHostApi>(),
-            8 + 323 * size_of::<usize>(),
+            8 + 326 * size_of::<usize>(),
             "BaHostApi field count drifted from baku.h"
         );
 

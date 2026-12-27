@@ -175,63 +175,96 @@ fn buffer_budget() {
 
 #[test]
 fn keyed_playback_after_reopen() {
-    use ba_commands::{HandlerRegistry, SessionState};
-    use ba_protocol::{BaConfig, GpuMode};
-    use ba_spec::SpecRegistry;
-    use serde_json::json;
+    use ba_core::dom::{Kind, NativeEngine};
+    use ba_ffi::{
+        BaStatus, ba_mesh_add_shape_key, ba_mesh_key_shape_key, ba_scene_add_mesh,
+        with_engine_scene,
+    };
 
     if !ba_fluid_gpu::gpu_context::gpu_available() {
         return;
     }
     property(r#gen::f64_range(0.04..=0.25), |_cx, side| {
         let (before, after) = {
-            let mut engine = ba_commands::NativeEngine::new().unwrap();
+            let mut engine = NativeEngine::new().unwrap();
             let root = tempfile::tempdir().unwrap();
             let path = root.path().join("body.blend");
             engine.file_reset(64, 64, 1, 24).unwrap();
-            let handlers = HandlerRegistry::new();
-            let specs = SpecRegistry::load_all();
-            let mut state = SessionState::new("tear-softbody");
-            let mut config = BaConfig {
-                gpu: GpuMode::On,
-                ..Default::default()
+            // Use the native solver and key API directly. script.run was removed.
+            let points = REST.map(|p| p.map(|x| x * side as f32 / 0.1));
+            let faces = [[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]];
+            let cage = Cage::generate(&points, &faces, 2).unwrap();
+            let mut solver = SoftSolver::new(
+                cage,
+                &points,
+                &[0.; 4],
+                PRESETS[1],
+                Settings {
+                    iterations: 2,
+                    ..Default::default()
+                },
+                &[],
+                &[],
+            )
+            .unwrap();
+            assert_ne!(solver.adapter(), "cpu");
+            let samples: Vec<_> = (1..=6)
+                .map(|_| solver.advance(&points, &[]).unwrap())
+                .collect();
+            with_engine_scene(&mut engine, |scene| {
+                let mut id = 0;
+                assert_eq!(
+                    unsafe {
+                        ba_scene_add_mesh(
+                            scene,
+                            c"Tet".as_ptr(),
+                            points.as_ptr().cast(),
+                            4,
+                            faces.as_ptr().cast(),
+                            4,
+                            &mut id,
+                        )
+                    },
+                    BaStatus::Ok
+                );
+                for (index, sample) in samples.iter().enumerate() {
+                    let frame = index as u32 + 1;
+                    let mut key = 0;
+                    let name = std::ffi::CString::new(format!("Frame {frame}")).unwrap();
+                    assert_eq!(
+                        unsafe {
+                            ba_mesh_add_shape_key(
+                                scene,
+                                id,
+                                name.as_ptr(),
+                                sample.as_ptr().cast(),
+                                sample.len(),
+                                &mut key,
+                            )
+                        },
+                        BaStatus::Ok
+                    );
+                    for (f, v) in [(frame - 1, 0.), (frame, 1.), (frame + 1, 0.)] {
+                        assert_eq!(ba_mesh_key_shape_key(scene, id, key, f, v), BaStatus::Ok);
+                    }
+                }
+            });
+            let probe = |engine: &mut NativeEngine| {
+                let obj = engine.find(Kind::Object, "Tet").unwrap();
+                [6, 1, 4, 2, 5, 3].map(|f| {
+                    engine.frame_set(f).unwrap();
+                    let positions = engine.require_polygon_mesh(obj).unwrap().positions;
+                    for (x, y) in positions.iter().zip(&samples[f as usize - 1]) {
+                        assert!(Vec3::from(*x).distance(Vec3::from(*y)) < 1e-5);
+                    }
+                    positions
+                })
             };
-            ba_commands::handlers::gpu::renderer_state(
-                json!({"enabled":true,"backend":"lazy"}),
-                None,
-            );
-            let mut js = |eng: &mut ba_commands::NativeEngine, code: &str| {
-                handlers
-                    .dispatch(
-                        "script.run",
-                        &json!({"code":code,"params":{"side":side},"atomic":false}),
-                        eng,
-                        &mut state,
-                        &mut config,
-                        &specs,
-                    )
-                    .unwrap()["result"]
-                    .take()
-            };
-            js(&mut engine, r#"
-                const h=params.side,d=D.meshes.new("Tet");
-                d.from_pydata([[0,0,0],[h,0,0],[0,h,0],[0,0,h]],[],
-                              [[0,2,1],[0,1,3],[1,2,3],[2,0,3]]);
-                d.update();
-                const o=D.objects.new("Tet",d); C.scene.collection.objects.link(o);
-                o.modifiers.new("Soft","SOFT_BODY").settings.use_goal=false;
-                return ba.softbody.solve({objects:["Tet"],frames:6,preset:"muscle",
-                                          resolution:2,solver:"GPU",iterations:2});
-            "#);
-            let probe = r#"return [6,1,4,2,5,3].map(f=>{
-                C.scene.frame_set(f);
-                return Array.from(bulk.mesh_read({object:"Tet"}).positions);
-            })"#;
-            let before = js(&mut engine, probe);
+            let before = probe(&mut engine);
             engine.file_save(&path, false, false).unwrap();
             engine.file_reset(64, 64, 1, 24).unwrap();
             engine.file_open(&path).unwrap();
-            (before, js(&mut engine, probe))
+            (before, probe(&mut engine))
         };
         prop_assert!(before[0] != before[1]);
         prop_assert_eq!(before, after);

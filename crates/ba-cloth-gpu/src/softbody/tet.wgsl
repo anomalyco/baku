@@ -4,6 +4,7 @@ struct Tet {
     ids: vec4u,
     b0: vec4f, b1: vec4f, b2: vec4f,
     lambda: vec4f,
+    fibres: array<vec4f,2>,
 }
 @group(0) @binding(2) var<storage,read_write> tets: array<Tet>;
 
@@ -103,6 +104,26 @@ fn tetra(@builtin(global_invocation_id) gid:vec3u){
     put(t.ids.y,project(t.ids.y,b.xyz+w.y*dx[1]));
     put(t.ids.z,project(t.ids.z,c.xyz+w.z*dx[2]));
     put(t.ids.w,project(t.ids.w,d.xyz+w.w*dx[3]));
+    // Tension-only Green strain. Project in the same order as CpuSoft.
+    for (var k=0u;k<2u;k++) {
+        let q=t.fibres[k];
+        if q.w==0. {continue;}
+        let origin=particles[t.ids.x].p.xyz;
+        let v=(particles[t.ids.y].p.xyz-origin)*q.x+
+              (particles[t.ids.z].p.xyz-origin)*q.y+
+              (particles[t.ids.w].p.xyz-origin)*q.z;
+        let strain=0.5*(dot(v,v)-1.);
+        let dg=gradients(mat3x3f(v*q.x,v*q.y,v*q.z));
+        let last=select(t.lambda[k+2u],0.,u.counts.w==0u);
+        let delta=min((-strain-q.w*last)/(weighted(dg,dg,w)+q.w),-last);
+        tets[i].lambda[k+2u]=last+delta;
+        for(var m=0u;m<4u;m++) {
+            if w[m]>0. {
+                let id=t.ids[m];
+                put(id,project(id,particles[id].p.xyz+dg[m]*(w[m]*delta)));
+            }
+        }
+    }
 }
 
 // The cloth one-ring binding holds pairs of vec4 (ids, weights) instead.
