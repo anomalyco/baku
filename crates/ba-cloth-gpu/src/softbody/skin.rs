@@ -3,6 +3,7 @@
 //! The reference and moving surfaces have identical winding and topology.
 use crate::{Face, Point, Result};
 use glam::Vec3A as Vec3;
+use std::cell::RefCell;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -25,128 +26,307 @@ pub struct Capsule {
     pub region: u32,
 }
 
-fn contact(mut p: Vec3, c: Constraint, obstacles: &[Capsule]) -> Vec3 {
-    let n = Vec3::from_slice(&c.plane);
-    if n.length_squared() > 0. {
-        p += n * ((c.plane[3] - n.dot(p)).max(0.) / n.length_squared());
+#[derive(Clone, Copy)]
+struct PreparedCapsule {
+    a: Vec3,
+    ab: Vec3,
+    min: Vec3,
+    max: Vec3,
+    ab_len2: f32,
+    radius: f32,
+    r2: f32,
+}
+
+#[derive(Clone, Copy)]
+struct ActiveFace {
+    x: Vec3,
+    y: Vec3,
+    xy: Vec3,
+    i: u32,
+    j: u32,
+    k: u32,
+    /// Shared region id when all three corners belong to the same region,
+    /// otherwise `u32::MAX` (look up per-corner regions in `regions`).
+    region: u32,
+}
+
+#[derive(Clone, Copy)]
+struct FreeVert {
+    plane_n: Vec3,
+    plane_w: f32,
+    plane_len2: f32,
+    mobility: f32,
+    idx: u32,
+    region: u32,
+}
+
+#[derive(Default)]
+struct Scratch {
+    rest: Vec<Vec3>,
+    moved: Vec<Vec3>,
+    disp: Vec<Vec3>,
+    grad: Vec<Vec3>,
+    regions: Vec<u32>,
+    active: Vec<ActiveFace>,
+    free: Vec<FreeVert>,
+    best: Vec<Vec3>,
+    groups: Vec<(f64, f64)>,
+    caps: Vec<PreparedCapsule>,
+    cap_offsets: Vec<u32>,
+    cap_indices: Vec<u32>,
+}
+
+thread_local! {
+    static SCRATCH: RefCell<Scratch> = RefCell::new(Scratch::default());
+}
+
+#[inline]
+fn contact(
+    mut p: Vec3,
+    plane_n: Vec3,
+    plane_w: f32,
+    plane_len2: f32,
+    cap_ids: &[u32],
+    caps: &[PreparedCapsule],
+) -> Vec3 {
+    if plane_len2 > 0. && plane_len2.is_finite() {
+        p += plane_n * ((plane_w - plane_n.dot(p)).max(0.) / plane_len2);
     }
-    for cap in obstacles {
-        if cap.region != 0 && cap.region != c.region {
+    for &ci in cap_ids {
+        let cap = &caps[ci as usize];
+        if p.cmplt(cap.min).any() || p.cmpgt(cap.max).any() {
             continue;
         }
-        let a = Vec3::from(cap.a);
-        let ab = Vec3::from(cap.b) - a;
-        let t = if ab.length_squared() > 0. {
-            ((p - a).dot(ab) / ab.length_squared()).clamp(0., 1.)
+        let t = if cap.ab_len2 > 0. {
+            ((p - cap.a).dot(cap.ab) / cap.ab_len2).clamp(0., 1.)
         } else {
             0.
         };
-        let origin = a + t * ab;
+        let origin = cap.a + t * cap.ab;
         let d = p - origin;
-        if d.length_squared() < cap.radius * cap.radius {
-            let fallback = ab
-                .try_normalize()
-                .map_or(Vec3::X, |u| u.any_orthonormal_vector());
-            p = origin + cap.radius * d.try_normalize().unwrap_or(fallback);
+        if d.length_squared() < cap.r2 {
+            let dir = d.try_normalize().unwrap_or_else(|| {
+                cap.ab
+                    .try_normalize()
+                    .map_or(Vec3::X, |u| u.any_orthonormal_vector())
+            });
+            p = origin + cap.radius * dir;
         }
     }
     p
 }
 
-/// Exact signed swept volume per triangle from Simpson integration of
-/// its quadratic area vector. Assign each corner its own share of flux;
-/// unlike origin-based wedge volumes this works on an open, fixed rim.
-fn flux(a: [Vec3; 3], b: [Vec3; 3]) -> Vec3 {
-    let (x, y) = (a[1] - a[0], a[2] - a[0]);
-    let (u, v) = (b[1] - b[0], b[2] - b[0]);
-    (x.cross(y) + (x + u).cross(y + v) + u.cross(v)) * (1. / 36.)
-}
-
-pub fn project(
+fn run(
+    s: &mut Scratch,
     points: &[Point],
     faces: &[Face],
     constraints: &[Constraint],
     capsules: &[Capsule],
-) -> Result<Vec<Point>> {
+) -> Result<()> {
     let count = points.len();
     if count != constraints.len()
-        || points.iter().flatten().any(|x| !x.is_finite())
-        || constraints.iter().any(|c| {
-            !c.delta.iter().chain(&c.plane).all(|x| x.is_finite())
-                || !(0.0..=1.0).contains(&c.delta[3])
-                || c.region as usize > count
-        })
-        || capsules.iter().any(|c| {
-            !c.a.iter().chain(&c.b).all(|x| x.is_finite()) || !c.radius.is_finite() || c.radius < 0.
-        })
+        || count >= u32::MAX as usize
+        || u32::try_from(capsules.len()).is_err()
     {
         return Err("invalid embedded skin".into());
     }
+    s.caps.clear();
+    s.caps.reserve(capsules.len());
+    for c in capsules {
+        if !c.a.iter().chain(&c.b).all(|x| x.is_finite()) || !c.radius.is_finite() || c.radius < 0. {
+            return Err("invalid embedded skin".into());
+        }
+        let a = Vec3::from(c.a);
+        let b = Vec3::from(c.b);
+        let ab = b - a;
+        // Conservative AABB pad so rounding never rejects a point with |d|² < r².
+        let pad = Vec3::splat(c.radius * (1. + 8. * f32::EPSILON) + 1e-6);
+        s.caps.push(PreparedCapsule {
+            a,
+            ab,
+            min: a.min(b) - pad,
+            max: a.max(b) + pad,
+            ab_len2: ab.length_squared(),
+            radius: c.radius,
+            r2: c.radius * c.radius,
+        });
+    }
+
+    s.rest.clear();
+    s.rest.reserve(count);
+    s.moved.clear();
+    s.moved.reserve(count);
+    s.disp.clear();
+    s.disp.resize(count, Vec3::ZERO);
+    s.grad.clear();
+    s.grad.resize(count, Vec3::ZERO);
+    s.regions.clear();
+    s.regions.reserve(count);
+    s.free.clear();
+
+    let mut max_region = 0usize;
+    for (i, (&pt, c)) in points.iter().zip(constraints).enumerate() {
+        if !(pt[0].is_finite()
+            && pt[1].is_finite()
+            && pt[2].is_finite()
+            && c.delta[0].is_finite()
+            && c.delta[1].is_finite()
+            && c.delta[2].is_finite()
+            && (0.0..=1.0).contains(&c.delta[3])
+            && c.plane[0].is_finite()
+            && c.plane[1].is_finite()
+            && c.plane[2].is_finite()
+            && c.plane[3].is_finite()
+            && (c.region as usize) <= count)
+        {
+            return Err("invalid embedded skin".into());
+        }
+        let r = Vec3::from(pt);
+        s.rest.push(r);
+        s.moved.push(r);
+        s.regions.push(c.region);
+        let reg = c.region as usize;
+        if reg > max_region {
+            max_region = reg;
+        }
+        if c.region != 0 && c.delta[3] > 0. {
+            let plane_n = Vec3::from_slice(&c.plane);
+            s.free.push(FreeVert {
+                plane_n,
+                plane_w: c.plane[3],
+                plane_len2: plane_n.length_squared(),
+                mobility: c.delta[3],
+                idx: i as u32,
+                region: c.region,
+            });
+        }
+    }
+
+    let num_groups = max_region + 1;
+    // Build per-region capsule index lists (CSR), preserving the caller's exact
+    // capsule order for every region (including wildcard region == 0 capsules).
+    s.cap_offsets.clear();
+    s.cap_offsets.resize(num_groups + 1, 0);
+    s.cap_indices.clear();
+    if !capsules.is_empty() {
+        let mut wild = 0u32;
+        for c in capsules {
+            if c.region == 0 {
+                wild += 1;
+            } else if (c.region as usize) < num_groups {
+                s.cap_offsets[c.region as usize + 1] += 1;
+            }
+        }
+        for r in 1..num_groups {
+            s.cap_offsets[r + 1] += s.cap_offsets[r] + wild;
+        }
+        let total = s.cap_offsets[num_groups] as usize;
+        s.cap_indices.resize(total, 0);
+        // Advance `cap_offsets[r]` as the write cursor, then shift back below.
+        for (ci, c) in capsules.iter().enumerate() {
+            let ci = ci as u32;
+            if c.region == 0 {
+                for r in 1..num_groups {
+                    let at = s.cap_offsets[r] as usize;
+                    s.cap_indices[at] = ci;
+                    s.cap_offsets[r] += 1;
+                }
+            } else {
+                let r = c.region as usize;
+                if r < num_groups {
+                    let at = s.cap_offsets[r] as usize;
+                    s.cap_indices[at] = ci;
+                    s.cap_offsets[r] += 1;
+                }
+            }
+        }
+        for r in (1..num_groups).rev() {
+            s.cap_offsets[r] = s.cap_offsets[r - 1];
+        }
+        s.cap_offsets[0] = 0;
+    }
+
     let mobile = |i: usize| constraints[i].region != 0 && constraints[i].delta[3] > 0.;
-    let mut active = Vec::with_capacity(faces.len());
-    for &face in faces {
-        let ids = face.map(|v| v as usize);
-        if ids.iter().any(|&i| i >= count) {
+    s.active.clear();
+    s.active.reserve(faces.len());
+    for &[i, j, k] in faces {
+        let (iu, ju, ku) = (i as usize, j as usize, k as usize);
+        if iu >= count || ju >= count || ku >= count {
             return Err("skin face index".into());
         }
-        if ids.into_iter().any(mobile) {
-            active.push(ids);
+        if mobile(iu) || mobile(ju) || mobile(ku) {
+            let a0 = s.rest[iu];
+            let x = s.rest[ju] - a0;
+            let y = s.rest[ku] - a0;
+            let ri = s.regions[iu];
+            let region = if ri == s.regions[ju] && ri == s.regions[ku] {
+                ri
+            } else {
+                u32::MAX
+            };
+            s.active.push(ActiveFace {
+                x,
+                y,
+                xy: x.cross(y),
+                i,
+                j,
+                k,
+                region,
+            });
         }
     }
-    let mut moved = points.to_vec();
-    let mut grad = vec![Vec3::ZERO; count];
-    let mut groups = vec![
-        (0f64, 0f64);
-        constraints
-            .iter()
-            .map(|c| c.region as usize)
-            .max()
-            .unwrap_or(0)
-            + 1
-    ];
-    let mut free = Vec::with_capacity(count);
-    for (i, &c) in constraints.iter().enumerate() {
-        if !mobile(i) {
-            continue;
-        }
-        let p = Vec3::from(points[i]) + Vec3::from_slice(&c.delta);
-        moved[i] = contact(p, c, capsules).to_array();
-        free.push(i);
+
+    for fv in &s.free {
+        let i = fv.idx as usize;
+        let r = fv.region as usize;
+        let cap_ids = &s.cap_indices[s.cap_offsets[r] as usize..s.cap_offsets[r + 1] as usize];
+        let p = s.rest[i] + Vec3::from_slice(&constraints[i].delta);
+        let m = contact(p, fv.plane_n, fv.plane_w, fv.plane_len2, cap_ids, &s.caps);
+        s.moved[i] = m;
+        s.disp[i] = m - s.rest[i];
     }
+
+    s.groups.clear();
+    s.groups.resize(num_groups, (0., 0.));
+    s.best.clear();
+    s.best.reserve(s.free.len());
+
     // Project volume in the space of admissible pressure displacements.
     // Stop at the spatial resolution of the skin or when blocked contact
     // prevents any further reduction. Keep the best feasible iterate.
     let mut previous = f64::INFINITY;
-    let mut best = Vec::with_capacity(free.len());
     loop {
-        groups.fill((0., 0.));
-        for &face in &active {
-            let a = face.map(|i| Vec3::from(points[i]));
-            let b = face.map(|i| Vec3::from(moved[i]));
-            let area = flux(a, b);
-            let normal = (b[1] - b[0]).cross(b[2] - b[0]) * (1. / 6.);
-            let [i, j, k] = face;
-            let group = constraints[i].region;
-            if group == constraints[j].region && group == constraints[k].region {
-                let sum = (b[0] - a[0]) + (b[1] - a[1]) + (b[2] - a[2]);
-                groups[group as usize].0 += f64::from(area.dot(sum));
+        s.groups.fill((0., 0.));
+        // Exact signed swept volume per triangle from Simpson integration of
+        // its quadratic area vector. Assign each corner its own share of flux;
+        // unlike origin-based wedge volumes this works on an open, fixed rim.
+        for f in &s.active {
+            let (i, j, k) = (f.i as usize, f.j as usize, f.k as usize);
+            let b0 = s.moved[i];
+            let u = s.moved[j] - b0;
+            let v = s.moved[k] - b0;
+            let uv = u.cross(v);
+            let area = (f.xy + (f.x + u).cross(f.y + v) + uv) * (1. / 36.);
+            let normal = uv * (1. / 6.);
+            if f.region != u32::MAX {
+                let sum = s.disp[i] + s.disp[j] + s.disp[k];
+                s.groups[f.region as usize].0 += f64::from(area.dot(sum));
             } else {
-                for (corner, v) in face.into_iter().enumerate() {
-                    groups[constraints[v].region as usize].0 +=
-                        f64::from(area.dot(b[corner] - a[corner]));
-                }
+                s.groups[s.regions[i] as usize].0 += f64::from(area.dot(s.disp[i]));
+                s.groups[s.regions[j] as usize].0 += f64::from(area.dot(s.disp[j]));
+                s.groups[s.regions[k] as usize].0 += f64::from(area.dot(s.disp[k]));
             }
-            grad[i] += normal;
-            grad[j] += normal;
-            grad[k] += normal;
+            s.grad[i] += normal;
+            s.grad[j] += normal;
+            s.grad[k] += normal;
         }
-        let residual: f64 = groups.iter().map(|g| g.0.abs()).sum();
+        let residual: f64 = s.groups.iter().map(|g| g.0.abs()).sum();
         if !residual.is_finite() {
             return Err("nonfinite surface flux".into());
         }
         if residual >= previous {
-            for (&i, p) in free.iter().zip(best) {
-                moved[i] = p;
+            for (fv, &p) in s.free.iter().zip(&s.best) {
+                s.moved[fv.idx as usize] = p;
             }
             break;
         }
@@ -155,27 +335,31 @@ pub fn project(
         }
         previous = residual;
         let mut largest = 0f64;
-        for &i in &free {
-            let c = constraints[i];
-            let g = &mut groups[c.region as usize];
+        for fv in &s.free {
+            let i = fv.idx as usize;
+            let g = &mut s.groups[fv.region as usize];
             // Use a unit length pressure direction, so refinement does not
             // change how much the region spreads under compression.
-            let n = Vec3::from_slice(&c.plane);
-            let length = grad[i].length();
+            let gi = s.grad[i];
+            let length = gi.length();
             let mut area = length;
             // Active half-space: only the tangential pressure response
             // contributes to the volume derivative on a platen.
-            let dot = grad[i].dot(n);
-            if length > 0.
-                && dot * g.0.signum() as f32 > 0.
-                && n.dot(Vec3::from(moved[i])) <= c.plane[3] + f32::EPSILON
-            {
-                area = (length - dot * dot / (n.length_squared() * length)).max(0.);
+            if length > 0. && fv.plane_len2 > 0. {
+                let dot = gi.dot(fv.plane_n);
+                if dot * g.0.signum() as f32 > 0.
+                    && fv.plane_n.dot(s.moved[i]) <= fv.plane_w + f32::EPSILON
+                {
+                    area = (length - dot * dot / (fv.plane_len2 * length)).max(0.);
+                }
             }
-            g.1 += f64::from(c.delta[3] * area);
+            g.1 += f64::from(fv.mobility * area);
         }
-        for g in &mut groups {
+        for g in &mut s.groups {
             g.0 = if g.1 > 0. { g.0 / g.1 } else { 0. };
+            if !(g.0 as f32).is_finite() {
+                return Err("nonfinite surface flux".into());
+            }
             largest = largest.max(g.0.abs());
         }
         // Require both ten-micrometre pressure resolution and less than
@@ -183,15 +367,50 @@ pub fn project(
         if largest == 0. || (largest <= 1e-5 && residual < 1e-6) {
             break;
         }
-        best.clear();
-        for &i in &free {
-            best.push(moved[i]);
-            let c = constraints[i];
-            let offset = c.delta[3] * groups[c.region as usize].0 as f32;
-            let p = Vec3::from(moved[i]) - grad[i].normalize_or_zero() * offset;
-            moved[i] = contact(p, c, capsules).to_array();
-            grad[i] = Vec3::ZERO;
+        s.best.clear();
+        for fv in &s.free {
+            let i = fv.idx as usize;
+            let cur = s.moved[i];
+            s.best.push(cur);
+            let r = fv.region as usize;
+            let offset = fv.mobility * s.groups[r].0 as f32;
+            let p = cur - s.grad[i].normalize_or_zero() * offset;
+            let cap_ids = &s.cap_indices[s.cap_offsets[r] as usize..s.cap_offsets[r + 1] as usize];
+            let m = contact(p, fv.plane_n, fv.plane_w, fv.plane_len2, cap_ids, &s.caps);
+            s.moved[i] = m;
+            s.disp[i] = m - s.rest[i];
+            s.grad[i] = Vec3::ZERO;
         }
     }
-    Ok(moved)
+    Ok(())
+}
+
+/// Project `points` in place using thread-local scratch storage.
+/// On error, `points` is left unmodified.
+pub fn project_in_place(
+    points: &mut [Point],
+    faces: &[Face],
+    constraints: &[Constraint],
+    capsules: &[Capsule],
+) -> Result<()> {
+    SCRATCH.with(|cell| {
+        let mut s = cell.borrow_mut();
+        run(&mut s, points, faces, constraints, capsules)?;
+        for fv in &s.free {
+            let i = fv.idx as usize;
+            points[i] = s.moved[i].to_array();
+        }
+        Ok(())
+    })
+}
+
+pub fn project(
+    points: &[Point],
+    faces: &[Face],
+    constraints: &[Constraint],
+    capsules: &[Capsule],
+) -> Result<Vec<Point>> {
+    let mut out = points.to_vec();
+    project_in_place(&mut out, faces, constraints, capsules)?;
+    Ok(out)
 }

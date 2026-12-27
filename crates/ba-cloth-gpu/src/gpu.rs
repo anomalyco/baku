@@ -8,7 +8,7 @@ use ba_fluid_gpu::gpu_context::GpuContext;
 use bytemuck::{Pod, Zeroable, cast_slice};
 use glam::Vec3;
 pub use skin::{BindVertex, PaletteMatrix};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use wgpu::{BufferUsages as Usage, util::DeviceExt};
 
 type V = [f32; 4];
@@ -38,6 +38,7 @@ pub(crate) struct Model {
     pub batches: Vec<crate::topology::Batch>,
     pub air: Point,
     pub embedded: usize,
+    pub reinforced: bool,
 }
 impl Model {
     fn output_len(&self) -> usize {
@@ -96,9 +97,10 @@ pub struct Solver {
     incident: wgpu::Buffer,
     animation: wgpu::Buffer,
     uniform: wgpu::Buffer,
+    uniform_scratch: Vec<u8>,
     grid: wgpu::Buffer,
     bindings: wgpu::BindGroup,
-    pipelines: Kernels,
+    pipelines: Arc<Kernels>,
     first_frame: bool,
     launch: bool,
     buckets: u32,
@@ -183,6 +185,7 @@ impl Solver {
                     batches: topology.batches,
                     air: [f.drag, f.lift, f.friction],
                     embedded: 0,
+                    reinforced: false,
                 },
                 initial: &topology.rest,
                 pins: &topology.pins,
@@ -246,6 +249,7 @@ impl Solver {
         if required(256) > budget {
             return Err("XPBD VRAM budget exceeded".into());
         }
+        let shared_context = context.is_none();
         let context = match context {
             Some(ctx) => ctx,
             None => GpuContext::acquire().map_err(|e| e.to_string())?,
@@ -310,26 +314,82 @@ impl Solver {
         let buffers = [
             &uniform, &particles, &rules, &animation, &incident, &collider, &grid, &snap, &planes,
         ];
-        let layout_entries: [_; 9] = std::array::from_fn(|i| wgpu::BindGroupLayoutEntry {
-            binding: i as u32,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty: wgpu::BindingType::Buffer {
-                ty: if i == 0 {
-                    wgpu::BufferBindingType::Uniform
-                } else {
-                    wgpu::BufferBindingType::Storage {
-                        read_only: (3..=5).contains(&i),
-                    }
+        let compile = |ctx: &GpuContext| {
+            let dev = &ctx.device;
+            let layout_entries: [_; 9] = std::array::from_fn(|i| wgpu::BindGroupLayoutEntry {
+                binding: i as u32,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: if i == 0 {
+                        wgpu::BufferBindingType::Uniform
+                    } else {
+                        wgpu::BufferBindingType::Storage {
+                            read_only: (3..=5).contains(&i),
+                        }
+                    },
+                    has_dynamic_offset: i == 0,
+                    min_binding_size: None,
                 },
-                has_dynamic_offset: i == 0,
-                min_binding_size: None,
-            },
-            count: None,
-        });
-        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("cloth"),
-            entries: &layout_entries,
-        });
+                count: None,
+            });
+            let bgl = dev.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("cloth"),
+                entries: &layout_entries,
+            });
+            let layout = dev.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("cloth"),
+                bind_group_layouts: &[Some(&bgl)],
+                immediate_size: 0,
+            });
+            let shader = ctx.create_shader("XPBD", if solid { SOLID } else { FABRIC });
+            let kernel = |name| {
+                dev.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some(name),
+                    layout: Some(&layout),
+                    module: &shader,
+                    entry_point: Some(name),
+                    compilation_options: Default::default(),
+                    cache: None,
+                })
+            };
+            let kernels = Arc::new(Kernels {
+                predict: kernel("predict"),
+                project: kernel(if solid { "tetra" } else { "distance_rule" }),
+                scatter: kernel("scatter"),
+                finish: kernel("finish"),
+                transfer: solid.then(|| kernel("embed")),
+                cloth: (!solid).then(|| ClothKernels {
+                    resolve: kernel("resolve"),
+                    freeze: kernel("freeze"),
+                    hinge: kernel("hinge"),
+                    polish: kernel("polish"),
+                    residual: kernel("residual"),
+                    recover: kernel("recover"),
+                    strain: kernel("strain"),
+                    accelerate: kernel("accelerate"),
+                    refresh: kernel("refresh"),
+                    curvature: kernel("curvature"),
+                }),
+            });
+            (bgl, kernels)
+        };
+        // Cache compiled solid pipelines on the shared GPU context so repeated
+        // scene-free SoftSolver builds do not recompile WGSL every call.
+        static SOLID_CACHE: OnceLock<(Arc<GpuContext>, wgpu::BindGroupLayout, Arc<Kernels>)> =
+            OnceLock::new();
+        let (bgl, pipelines) = if solid && shared_context {
+            let cached = SOLID_CACHE.get_or_init(|| {
+                let (bgl, kernels) = compile(&context);
+                (context.clone(), bgl, kernels)
+            });
+            if Arc::ptr_eq(&cached.0, &context) {
+                (cached.1.clone(), cached.2.clone())
+            } else {
+                compile(&context)
+            }
+        } else {
+            compile(&context)
+        };
         let entries: [_; 9] = std::array::from_fn(|i| wgpu::BindGroupEntry {
             binding: i as u32,
             resource: if i == 0 {
@@ -347,42 +407,6 @@ impl Solver {
             layout: &bgl,
             entries: &entries,
         });
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("cloth"),
-            bind_group_layouts: &[Some(&bgl)],
-            immediate_size: 0,
-        });
-        let shader = context.create_shader("XPBD", if solid { SOLID } else { FABRIC });
-        let kernel = |name| {
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(name),
-                layout: Some(&layout),
-                module: &shader,
-                entry_point: Some(name),
-                compilation_options: Default::default(),
-                cache: None,
-            })
-        };
-        let pipelines = Kernels {
-            predict: kernel("predict"),
-            project: kernel(if solid { "tetra" } else { "distance_rule" }),
-            scatter: kernel("scatter"),
-
-            finish: kernel("finish"),
-            transfer: solid.then(|| kernel("embed")),
-            cloth: (!solid).then(|| ClothKernels {
-                resolve: kernel("resolve"),
-                freeze: kernel("freeze"),
-                hinge: kernel("hinge"),
-                polish: kernel("polish"),
-                residual: kernel("residual"),
-                recover: kernel("recover"),
-                strain: kernel("strain"),
-                accelerate: kernel("accelerate"),
-                refresh: kernel("refresh"),
-                curvature: kernel("curvature"),
-            }),
-        };
         Ok(Self {
             capture,
             capacity,
@@ -401,6 +425,7 @@ impl Solver {
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             incident,
             animation,
+            uniform_scratch: vec![0u8; steps * stride],
             uniform,
             grid,
             bindings,
@@ -537,17 +562,24 @@ impl Solver {
             q.write_buffer(&self.animation, 0, cast_slice(&self.motion));
         }
         self.upload_ms += now.elapsed().as_secs_f64() * 1000.;
-        let mut params = vec![0u8; self.uniform.size() as usize];
+        let params = &mut self.uniform_scratch;
+        let stride = self.stride;
         let mut cursor = 0;
         let mut push = |step: &Step| {
             let offset = cursor;
             params[offset..offset + size_of::<Step>()].copy_from_slice(bytemuck::bytes_of(step));
-            cursor += self.stride;
+            cursor += stride;
             offset as u32
         };
         let count = n as u32;
         let bodies = self.faces.len() as u32;
-        for k in 0..s.substeps {
+        let reinforced = u32::from(self.model.reinforced);
+        let bindings = &self.bindings;
+        let pipelines = &self.pipelines;
+        let batches = &self.model.batches;
+        let buckets = self.buckets;
+        let first_frame = self.first_frame;
+        let mut encode_substep = |pass: &mut wgpu::ComputePass<'_>, k: u32| {
             let mut step = Step {
                 gravity: pack(s.gravity, dt),
                 wind: pack(s.wind, (-dt * s.damping).exp()),
@@ -561,49 +593,44 @@ impl Solver {
                 ],
                 // The first targets may lie off the rest shape, which is no motion.
                 follow: [
-                    if self.first_frame && !launch { 0. } else { s.follow },
+                    if first_frame && !launch { 0. } else { s.follow },
                     f32::from(u8::from(k == 0 && launch)),
                     0.,
                     0.,
                 ],
-                counts: [count, bodies, self.buckets - 1, 0],
-                batch: [0, 0, embedded, 0],
+                counts: [count, bodies, buckets - 1, 0],
+                batch: [0, 0, embedded, reinforced],
             };
-            encoder.clear_buffer(&self.grid, 0, Some(12 * u64::from(self.buckets)));
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("XPBD substep"),
-                timestamp_writes: None,
-            });
             let base = push(&step);
-            pass.set_bind_group(0, &self.bindings, &[base]);
-            if let Some(c) = &self.pipelines.cloth {
+            pass.set_bind_group(0, bindings, &[base]);
+            if let Some(c) = &pipelines.cloth {
                 pass.set_pipeline(&c.freeze);
                 pass.dispatch_workgroups(count.div_ceil(128), 1, 1);
             }
-            pass.set_pipeline(&self.pipelines.predict);
+            pass.set_pipeline(&pipelines.predict);
             pass.dispatch_workgroups(count.div_ceil(128), 1, 1);
-            let first_batch = base + self.stride as u32;
+            let first_batch = base + stride as u32;
+            let mut current = None;
             for sweep in 0..s.iterations {
                 step.counts[3] = sweep;
-                let mut current = None;
-                for (index, b) in self.model.batches.iter().enumerate() {
+                for (index, b) in batches.iter().enumerate() {
                     if current != Some(b.bend) {
-                        let kernel = match (&self.pipelines.cloth, b.bend, s.relax_pins) {
+                        let kernel = match (&pipelines.cloth, b.bend, s.relax_pins) {
                             (Some(c), true, true) => &c.curvature,
                             (Some(c), true, false) => &c.hinge,
-                            _ => &self.pipelines.project,
+                            _ => &pipelines.project,
                         };
                         pass.set_pipeline(kernel);
                         current = Some(b.bend);
                     }
-                    step.batch = [b.start, b.count, embedded, 0];
+                    step.batch = [b.start, b.count, embedded, reinforced];
                     // All sweeps after multiplier reset share uniforms.
                     let offset = if sweep < 2 {
                         push(&step)
                     } else {
-                        first_batch + ((self.model.batches.len() + index) * self.stride) as u32
+                        first_batch + ((batches.len() + index) * stride) as u32
                     };
-                    pass.set_bind_group(0, &self.bindings, &[offset]);
+                    pass.set_bind_group(0, bindings, &[offset]);
                     pass.dispatch_workgroups(b.count.div_ceil(128), 1, 1);
                 }
             }
@@ -615,14 +642,14 @@ impl Solver {
                 count.max(bodies)
             };
             if grid_count != 0 {
-                pass.set_pipeline(&self.pipelines.scatter);
+                pass.set_pipeline(&pipelines.scatter);
                 pass.dispatch_workgroups(grid_count.div_ceil(128), 1, 1);
             }
-            if let Some(c) = &self.pipelines.cloth {
+            if let Some(c) = &pipelines.cloth {
                 pass.set_pipeline(&c.resolve);
                 pass.dispatch_workgroups(count.div_ceil(128), 1, 1);
             }
-            if let Some(c) = &self.pipelines.cloth
+            if let Some(c) = &pipelines.cloth
                 && s.relax_pins
             {
                 pass.set_pipeline(&c.strain);
@@ -649,17 +676,11 @@ impl Solver {
                         pass.dispatch_workgroups(count.div_ceil(128), 1, 1);
                         pass.set_pipeline(&c.strain);
                     }
-                    for (idx, b) in self
-                        .model
-                        .batches
-                        .iter()
-                        .take_while(|b| !b.bend)
-                        .enumerate()
-                    {
+                    for (idx, b) in batches.iter().take_while(|b| !b.bend).enumerate() {
                         pass.set_bind_group(
                             0,
-                            &self.bindings,
-                            &[first_batch + idx as u32 * self.stride as u32],
+                            bindings,
+                            &[first_batch + idx as u32 * stride as u32],
                         );
                         pass.dispatch_workgroups(b.count.div_ceil(128), 1, 1);
                     }
@@ -671,13 +692,34 @@ impl Solver {
                     pass.dispatch_workgroups(count.div_ceil(128), 1, 1);
                 }
             }
-            pass.set_pipeline(&self.pipelines.finish);
+            pass.set_pipeline(&pipelines.finish);
             pass.dispatch_workgroups(count.div_ceil(128), 1, 1);
             if k + 1 == s.substeps
-                && let Some(kernel) = &self.pipelines.transfer
+                && let Some(kernel) = &pipelines.transfer
             {
                 pass.set_pipeline(kernel);
                 pass.dispatch_workgroups(embedded.div_ceil(128), 1, 1);
+            }
+        };
+        // Solids without colliders only use grid[0] as a sticky validity flag;
+        // clear those 4 bytes once and keep every substep in one compute pass.
+        if embedded != 0 && bodies == 0 {
+            encoder.clear_buffer(&self.grid, 0, Some(4));
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("XPBD solid frame"),
+                timestamp_writes: None,
+            });
+            for k in 0..s.substeps {
+                encode_substep(&mut pass, k);
+            }
+        } else {
+            for k in 0..s.substeps {
+                encoder.clear_buffer(&self.grid, 0, Some(12 * u64::from(buckets)));
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("XPBD substep"),
+                    timestamp_writes: None,
+                });
+                encode_substep(&mut pass, k);
             }
         }
         let size = (self.model.output_len() * 16) as u64;
@@ -689,7 +731,7 @@ impl Solver {
             size,
         );
         let now = std::time::Instant::now();
-        q.write_buffer(&self.uniform, 0, &params);
+        q.write_buffer(&self.uniform, 0, &self.uniform_scratch[..cursor]);
         self.upload_ms += now.elapsed().as_secs_f64() * 1000.;
         q.submit([encoder.finish()]);
         self.first_frame = false;

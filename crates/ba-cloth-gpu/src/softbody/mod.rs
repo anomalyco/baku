@@ -1,4 +1,5 @@
 //! Volumetric XPBD. Positions are world-space metres, stiffness in pascals.
+#![forbid(unsafe_code)]
 mod cage;
 mod cpu;
 pub mod layer;
@@ -63,7 +64,11 @@ impl Material {
             return Err("invalid soft-body material (Poisson ratio must be in [0, 0.5))".into());
         }
         let mu = self.youngs_modulus / (2. * (1. + nu));
-        Ok((2. * mu * nu / (1. - 2. * nu), mu))
+        let lambda = 2. * mu * nu / (1. - 2. * nu);
+        if !mu.is_finite() || !lambda.is_finite() || !(lambda + mu).is_finite() {
+            return Err("invalid soft-body material (Lamé modulus overflow)".into());
+        }
+        Ok((lambda, mu))
     }
 }
 
@@ -133,8 +138,12 @@ impl Cage {
         let bulk = lambda + mu;
         let n = self.nodes.len();
         let mut mass = vec![0.; n];
-        let mut masks = vec![Vec::<u64>::new(); n];
+        // Inline 128-color bitset avoids per-vertex heap allocations in the
+        // common case; higher-valence meshes spill lazily with no color cap.
+        let mut masks = vec![0u128; n];
+        let mut overflow: Vec<Vec<u64>> = Vec::new();
         let mut colors = Vec::<Vec<Tet>>::new();
+        let mut reinforced = false;
         let rate = s.fps * s.substeps as f32;
         for (index, &ids) in self.tets.iter().enumerate() {
             if ids.iter().any(|&i| i as usize >= n) {
@@ -155,23 +164,41 @@ impl Cage {
             {
                 return Err("degenerate rest tetrahedron".into());
             }
-            let mut word = 0;
-            let color = loop {
-                let used = ids.iter().fold(0u64, |m, &i| {
-                    m | masks[i as usize].get(word).copied().unwrap_or(0)
-                });
-                if used != u64::MAX {
-                    break word * 64 + used.trailing_ones() as usize;
+            let used_lo = ids.iter().fold(0u128, |m, &i| m | masks[i as usize]);
+            let color = if used_lo != u128::MAX {
+                used_lo.trailing_ones() as usize
+            } else {
+                if overflow.is_empty() {
+                    overflow.resize_with(n, Vec::new);
                 }
-                word += 1;
+                let mut word = 0;
+                loop {
+                    let used = ids.iter().fold(0u64, |m, &i| {
+                        m | overflow[i as usize].get(word).copied().unwrap_or(0)
+                    });
+                    if used != u64::MAX {
+                        break 128 + word * 64 + used.trailing_ones() as usize;
+                    }
+                    word += 1;
+                }
             };
-            for id in ids {
-                let mask = &mut masks[id as usize];
-                if mask.len() <= word {
-                    mask.resize(word + 1, 0);
+            if color < 128 {
+                let bit = 1u128 << color;
+                for id in ids {
+                    masks[id as usize] |= bit;
+                    mass[id as usize] += 0.25 * volume * material.density;
                 }
-                mask[word] |= 1 << (color % 64);
-                mass[id as usize] += 0.25 * volume * material.density;
+            } else {
+                let word = (color - 128) / 64;
+                let bit = 1u64 << ((color - 128) % 64);
+                for id in ids {
+                    let mask = &mut overflow[id as usize];
+                    if mask.len() <= word {
+                        mask.resize(word + 1, 0);
+                    }
+                    mask[word] |= bit;
+                    mass[id as usize] += 0.25 * volume * material.density;
+                }
             }
             if color == colors.len() {
                 colors.push(vec![]);
@@ -189,6 +216,7 @@ impl Cage {
                     if !fibre.iter().all(|v| v.is_finite()) || fibre[3] == 0. {
                         return Err("fibre compliance outside numeric range".into());
                     }
+                    reinforced = true;
                 }
             }
             let inverse = [
@@ -230,6 +258,7 @@ impl Cage {
                 batches,
                 air: [0., 0., material.friction],
                 embedded: self.embedding.len(),
+                reinforced,
             },
             rules,
         ))
@@ -609,6 +638,7 @@ impl SoftSolver {
                 model.inv,
                 &weights,
                 rules,
+                model.reinforced,
                 cage.embedding,
                 material.friction,
                 settings,

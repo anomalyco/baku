@@ -1788,7 +1788,7 @@ BaStatus ba_soft_layer_raw(const BaSoftLayer *cells, size_t count, const float *
  * delta = desired motion xyz m and pressure mobility [0,1]; plane: n.x >= w
  * (zero normal disables). region 1..count conserves flux; 0 or zero mobility
  * leaves a point untouched. Capsules act on the given region or all if 0.
- * Arrays must not overlap. Returns the least residual reached under contact. */
+ * Arrays must not overlap. Keeps the iterate with the least residual reached under contact. */
 typedef struct { float delta[4], plane[4]; uint32_t region; } BaSoftConstraint;
 typedef struct { float a[3], radius, b[3]; uint32_t region; } BaSoftCapsule;
 BaStatus ba_soft_skin_raw(float *points, size_t count, const uint32_t *faces, size_t triangles,

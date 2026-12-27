@@ -1,10 +1,17 @@
 //! Scene-free soft solids. Borrow caller storage for this invocation only.
 
-pub use ba_cloth_gpu::softbody::skin::{Capsule as BaSoftCapsule, Constraint as BaSoftConstraint};
+use super::*;
+use ba_cloth_gpu::{
+    Point, Settings,
+    softbody::{Cage, Material, Reinforcement, SoftSolver, layer, skin},
+};
+pub use layer::{Layer as BaSoftLayer, Response as BaSoftResponse};
+pub use skin::{Capsule as BaSoftCapsule, Constraint as BaSoftConstraint};
 
 /// # Safety
-/// `points` holds `count` writable xyz triples. All other arrays are
-/// read-only for their indicated record counts and disjoint from points.
+/// `points` holds `count` writable xyz triples (may be null when `count == 0`).
+/// All other arrays are read-only for their indicated record counts and
+/// disjoint from `points`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ba_soft_skin_raw(
     points: *mut [f32; 3],
@@ -16,24 +23,20 @@ pub unsafe extern "C" fn ba_soft_skin_raw(
     obstacles: usize,
 ) -> BaStatus {
     boundary(|| unsafe {
-        let dst = pointer(points)?;
-        let moved = ba_cloth_gpu::softbody::skin::project(
-            slice(points, count)?,
-            slice(faces, triangles)?,
-            slice(constraints, count)?,
-            slice(capsules, obstacles)?,
-        )
-        .map_err(|e| invalid(&e))?;
-        dst.as_ptr().copy_from_nonoverlapping(moved.as_ptr(), count);
-        Ok(())
+        let faces = slice(faces, triangles)?;
+        let constraints = slice(constraints, count)?;
+        let capsules = slice(capsules, obstacles)?;
+        let pts: &mut [Point] = if count == 0 {
+            &mut []
+        } else {
+            if count > isize::MAX as usize / size_of::<Point>() {
+                return Err(invalid("slice size overflow"));
+            }
+            std::slice::from_raw_parts_mut(pointer(points)?.as_ptr(), count)
+        };
+        skin::project_in_place(pts, faces, constraints, capsules).map_err(|e| invalid(&e))
     })
 }
-use super::*;
-use ba_cloth_gpu::{
-    Point, Settings,
-    softbody::{Cage, Material, Reinforcement, SoftSolver, layer},
-};
-pub use layer::{Layer as BaSoftLayer, Response as BaSoftResponse};
 
 #[repr(C)]
 pub struct BaSoftRawInput {
@@ -141,12 +144,24 @@ pub unsafe extern "C" fn ba_soft_step_raw(
             c.force_cpu != 0,
         )
         .map_err(|e| invalid(&e))?;
+        // Batch frames up to the solver's capture window so the GPU stays
+        // resident across frames instead of stalling on a readback per frame.
+        let window = solver.capacity().max(1);
+        let mut pending = 0usize;
         let mut last = Vec::new();
         for (i, goal) in goals.chunks_exact(c.nodes).enumerate() {
             let start = (i + 1) * c.collider_points;
-            last = solver
-                .advance(goal, &body[start..start + c.collider_points])
+            solver
+                .enqueue(goal, &body[start..start + c.collider_points])
                 .map_err(|e| engine(&e))?;
+            pending += 1;
+            if pending == window || i + 1 == c.frames {
+                let mut drained = solver.drain().map_err(|e| engine(&e))?;
+                if let Some(frame) = drained.pop() {
+                    last = frame;
+                }
+                pending = 0;
+            }
         }
         if last.len() != c.nodes || !last.iter().flatten().all(|x| x.is_finite()) {
             return Err(engine("invalid solid response"));

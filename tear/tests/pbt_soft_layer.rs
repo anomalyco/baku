@@ -347,3 +347,104 @@ fn opposed_contacts_and_capsule_are_stationary() {
     assert_eq!(x[3], source[3]);
     assert_eq!(project(&x, &[], &c, &[cap]).unwrap(), x);
 }
+#[test]
+fn edge_cases_shear_pole_empty_skin_and_batched_step() {
+    use ba_cloth_gpu::softbody::Reinforcement;
+    use ba_ffi::{BaSoftRawInput, BaStatus, host::ba_host_api};
+
+    // Tangential strain x == -1 is physically valid and must not divide by zero
+    // in WGSL (where 1 + x == 0), nor overflow when support[3] == f32::MAX.
+    let mut c = sample();
+    c.envelope = [0., 0., 0., 0.];
+    c.reference = [0.; 4];
+    let g = c.material[1] / (c.material[2] * c.material[0] * c.material[0]);
+    let unit_neg_shear = -g * c.material[0];
+    let loads = [
+        [unit_neg_shear, unit_neg_shear, 0., 0.],
+        [unit_neg_shear * 1.5, -unit_neg_shear, -50., 1. / 120.],
+    ];
+    let cpu = solve(&[c], &loads, true).unwrap()[0];
+    assert!(cpu.motion.iter().all(|v| v.is_finite()));
+    if ba_fluid_gpu::gpu_context::gpu_available() {
+        let gpu = solve(&[c], &loads, false).unwrap()[0];
+        for (a, b) in cpu.motion.iter().zip(gpu.motion) {
+            assert!((a - b).abs() < 1e-5, "cpu={a} gpu={b}");
+        }
+    }
+
+    // Extreme effective depth causing g = mu / (rho * h^2) overflow or underflow
+    // must be rejected cleanly instead of producing NaN or looping.
+    for bad_h in [1e-25f32, 1e25f32] {
+        let mut bad = sample();
+        bad.material[0] = bad_h;
+        assert!(solve(&[bad], &[[0.; 4]], true).is_err());
+    }
+
+    // Empty skin call with null pointers succeeds when there are no faces.
+    let api = unsafe { &*ba_host_api() };
+    assert_eq!(
+        unsafe {
+            (api.soft_skin_raw)(
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+            )
+        },
+        BaStatus::Ok
+    );
+
+    // Multi-frame ba_soft_step_raw crossing the 16-frame GPU capture window.
+    let rest = [[0., 0., 0.], [0.1, 0., 0.], [0., 0.1, 0.], [0., 0., 0.1]];
+    let tet = [0, 1, 2, 3];
+    let pins = [1., 1., 1., 0.];
+    let frames = 20usize;
+    let goals: Vec<[f32; 3]> = (0..frames).flat_map(|_| rest).collect();
+    let layer = Reinforcement {
+        fibres: [[1., 0., 1., 15000.], [0., 1., 1., 10000.]],
+    };
+    let run = |force_cpu| {
+        let input = BaSoftRawInput {
+            struct_size: size_of::<BaSoftRawInput>() as u32,
+            force_cpu,
+            nodes: 4,
+            tetrahedra: 1,
+            frames,
+            collider_points: 0,
+            collider_faces: 0,
+            rest: rest.as_ptr(),
+            initial: std::ptr::null(),
+            pins: pins.as_ptr(),
+            tets: &tet,
+            reinforcement: &layer,
+            goals: goals.as_ptr(),
+            collider: std::ptr::null(),
+            triangles: std::ptr::null(),
+            gravity: [5., -3., -9.81],
+            fps: 24.,
+            density: 960.,
+            young: 2400.,
+            poisson: 0.49,
+            damping: 7.,
+            friction: 0.,
+            thickness: 0.002,
+            substeps: 12,
+            iterations: 4,
+        };
+        let mut out = [[0.; 3]; 4];
+        assert_eq!(
+            unsafe { (api.soft_step_raw)(&input, out.as_mut_ptr()) },
+            BaStatus::Ok
+        );
+        assert_eq!(&out[..3], &rest[..3]);
+        out[3]
+    };
+    let cpu_tip = run(1);
+    let auto_tip = run(0);
+    for (a, b) in cpu_tip.into_iter().zip(auto_tip) {
+        assert!((a - b).abs() < 1e-4, "cpu={a} auto={b}");
+    }
+}
