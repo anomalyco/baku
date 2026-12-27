@@ -269,16 +269,13 @@ impl From<MeshUnit> for Unit {
 impl MeshMsg {
     pub fn validate(&self) -> Result<()> {
         match self {
-            Self::FlushFrame {
-                w, h, len, timing_ms, ..
-            } => {
+            Self::FlushFrame { w, h, len, .. } => {
                 ensure!(
                     *w > 0
                         && *h > 0
                         && *w <= ba_protocol::farm::MAX_SIDE
                         && *h <= ba_protocol::farm::MAX_SIDE
-                        && (1..=MAX_RESULT_BYTES).contains(len)
-                        && *timing_ms <= 600_000,
+                        && (1..=MAX_RESULT_BYTES).contains(len),
                     "invalid mesh flush frame metadata"
                 );
             }

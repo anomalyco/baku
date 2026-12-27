@@ -31,7 +31,13 @@ use tokio::{runtime::Handle, sync::Semaphore};
 
 const REQUEST_LIMIT: usize = 1 << 20;
 const INITIAL: Duration = Duration::from_secs(10);
-const RENDER: Duration = Duration::from_secs(620);
+/// Cadence for bidirectional IPC liveness/progress heartbeats while a run is
+/// actively uploading, swarming P2P chunks, or rendering a long frame.
+const HEARTBEAT: Duration = Duration::from_secs(5);
+/// Idle-silence watchdog on the local broker IPC socket. Reset by every
+/// received frame or heartbeat (never a wall-clock cap on active uploads or
+/// renders), while still failing cleanly if the peer is genuinely wedged.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 
 thread_local! {
     static CLOUD: RefCell<Option<CloudPermit>> = const { RefCell::new(None) };
@@ -158,6 +164,13 @@ enum Reply {
         elapsed_ms: u64,
         done: u32,
     },
+    /// Periodic liveness/progress tick emitted while `RunHandle::next` waits
+    /// on scene upload, P2P sync, or remote rendering.
+    Heartbeat {
+        uploaded_bytes: u64,
+        peer_bytes: u64,
+        done: u32,
+    },
     Complete(Option<ba_farm::Device>, Option<serde_json::Value>),
     /// Every verified frame was delivered; the invocation may publish and then confirm completion.
     Rendered(Option<ba_farm::Device>, Option<serde_json::Value>),
@@ -179,6 +192,7 @@ struct Pixels {
 enum ClientMessage {
     Pixels(Pixels),
     Published { published: bool },
+    Heartbeat { alive: bool },
 }
 
 pub(super) fn read<T: DeserializeOwned>(s: &mut Stream) -> Result<T> {
@@ -385,6 +399,8 @@ fn session(mut s: Stream, root: &Path, home: &Home, rt: &Handle) -> Result<()> {
     let Some(upload) = home.reserve_upload() else {
         return write(&mut s, &Reply::Local);
     };
+    s.set_read_timeout(Some(IDLE_TIMEOUT))?;
+    s.set_write_timeout(Some(IDLE_TIMEOUT))?;
     write(&mut s, &Reply::Upload)?;
     let total = spec.frames.len() as u32;
     let publication = spec.recipe.product == Product::Sequence;
@@ -419,6 +435,8 @@ fn session(mut s: Stream, root: &Path, home: &Home, rt: &Handle) -> Result<()> {
     drop(upload);
     configure_delivery(&s)?;
     let (send, rx) = mpsc::sync_channel(1);
+    let actor_beat = Arc::new(std::sync::Mutex::new(Instant::now()));
+    let pump_beat = actor_beat.clone();
     let input = Arc::new(s.try_clone()?);
     let reader = input.clone();
     let (id, owner) = (run.id(), home.clone());
@@ -430,15 +448,19 @@ fn session(mut s: Stream, root: &Path, home: &Home, rt: &Handle) -> Result<()> {
         while let Ok(Some(message)) =
             read_frame_with_limit::<_, ClientMessage>(&mut reader, REQUEST_LIMIT)
         {
+            *pump_beat.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
             match message {
                 ClientMessage::Pixels(p) => {
                     let Ok(bytes) = body(&mut reader, p.bytes) else {
                         break;
                     };
+                    *pump_beat.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
                     if send.try_send((p, bytes)).is_err() {
                         break;
                     }
                 }
+                ClientMessage::Heartbeat { alive: true } => {}
+                ClientMessage::Heartbeat { alive: false } => break,
                 ClientMessage::Published { published } => {
                     acknowledged = true;
                     owner.finish_publication(id, published);
@@ -450,7 +472,7 @@ fn session(mut s: Stream, root: &Path, home: &Home, rt: &Handle) -> Result<()> {
             owner.cancel(id);
         }
     });
-    let mut result = drive(&mut run, &mut s, &rx, rt, publication, total);
+    let mut result = drive(&mut run, &mut s, &rx, &actor_beat, rt, publication, total);
     if result.is_err()
         && let Some(detail) = refusal_reply(direct, skip_home, run.refusal())
     {
@@ -476,40 +498,118 @@ fn refusal_reply(
 
 fn configure_delivery(s: &Stream) -> std::io::Result<()> {
     // EOF still cancels a remote-only tail. Only drive's outstanding
-    // Render request has a Pixels deadline, including its bulk body.
+    // Render request has a heartbeat-reset idle watchdog.
     s.set_read_timeout(None)?;
-    s.set_write_timeout(Some(RENDER))
+    s.set_write_timeout(Some(IDLE_TIMEOUT))
+}
+
+/// Wait for the next `RunHandle` event without ever dropping an in-flight
+/// `next()` future (cancel-safe via pinning), emitting periodic
+/// `Reply::Heartbeat` frames so the actor's idle watchdog stays alive across
+/// arbitrarily long uploads, P2P syncs, and remote renders.
+fn next_event_with_heartbeat(
+    run: &mut RunHandle,
+    s: &mut Stream,
+    rt: &Handle,
+    heartbeat: Duration,
+) -> Result<Event> {
+    let (uploaded_bytes, peer_bytes, done) = run.progress();
+    rt.block_on(async {
+        let mut next = std::pin::pin!(run.next());
+        let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + heartbeat, heartbeat);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                biased;
+                ev = &mut next => return ev,
+                _ = tick.tick() => {
+                    write(
+                        s,
+                        &Reply::Heartbeat {
+                            uploaded_bytes,
+                            peer_bytes,
+                            done,
+                        },
+                    )?;
+                }
+            }
+        }
+    })
+}
+
+/// Wait for the local actor's `Pixels` reply using a heartbeat-reset idle
+/// watchdog (zero wall-clock cap on long local renders).
+fn wait_for_pixels(
+    rx: &mpsc::Receiver<(Pixels, Vec<u8>)>,
+    actor_beat: &std::sync::Mutex<Instant>,
+    poll: Duration,
+    idle_timeout: Duration,
+    mut renew: impl FnMut() -> bool,
+) -> Result<(Pixels, Vec<u8>)> {
+    *actor_beat.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+    loop {
+        match rx.recv_timeout(poll) {
+            Ok(item) => return Ok(item),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let silent = actor_beat
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .elapsed();
+                if silent < idle_timeout && renew() {
+                    continue;
+                }
+                bail!("actor lost");
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => bail!("actor lost"),
+        }
+    }
+}
+
+/// Read the next non-heartbeat `Reply` from the broker socket. Each received
+/// `Reply::Heartbeat` resets the socket's `idle_timeout` read watchdog and
+/// keeps the author session's idle clock fresh; a genuinely silent broker
+/// times out cleanly after `idle_timeout`.
+fn read_reply_with_liveness(s: &mut Stream, idle_timeout: Duration) -> Result<Reply> {
+    s.set_read_timeout(Some(idle_timeout))?;
+    loop {
+        match read::<Reply>(s)? {
+            Reply::Heartbeat { .. } => {
+                ba_commands::handlers::session::mark_work();
+                if jobs::is_cancelled() {
+                    bail!("cancelled");
+                }
+            }
+            other => {
+                ba_commands::handlers::session::mark_work();
+                return Ok(other);
+            }
+        }
+    }
 }
 
 fn drive(
     run: &mut RunHandle,
     s: &mut Stream,
     rx: &mpsc::Receiver<(Pixels, Vec<u8>)>,
+    actor_beat: &std::sync::Mutex<Instant>,
     rt: &Handle,
     publication: bool,
     total: u32,
 ) -> Result<()> {
     loop {
-        match rt.block_on(run.next())? {
+        match next_event_with_heartbeat(run, s, rt, HEARTBEAT)? {
             Event::Render { attempt, unit } => {
                 write(s, &Reply::Render { attempt, unit })?;
-                let start = Instant::now();
-                loop {
-                    match rx.recv_timeout(Duration::from_secs(3)) {
-                        Ok((p, data)) => {
-                            ensure!(p.attempt == attempt && p.unit == unit, "wrong local unit");
-                            rt.block_on(run.rendered(attempt, unit, data, p.elapsed_ms))?;
-                            run.local_interval(unit, p.started_us, p.ended_us);
-                            break;
-                        }
-                        Err(mpsc::RecvTimeoutError::Timeout)
-                            if start.elapsed() < RENDER && run.renew(attempt) =>
-                        {
-                            continue;
-                        }
-                        _ => bail!("actor lost"),
-                    }
-                }
+                let (p, data) = wait_for_pixels(
+                    rx,
+                    actor_beat,
+                    Duration::from_secs(3),
+                    IDLE_TIMEOUT,
+                    || run.renew(attempt),
+                )?;
+                ensure!(p.attempt == attempt && p.unit == unit, "wrong local unit");
+                rt.block_on(run.rendered(attempt, unit, data, p.elapsed_ms))?;
+                run.local_interval(unit, p.started_us, p.ended_us);
             }
             Event::Verified {
                 unit,
@@ -764,8 +864,12 @@ impl FarmClient for Client {
             .with_hint("Free disk space in the farm state directory and retry.")),
             _ => return Err(failed("invalid upload response")),
         }
-        socket.set_read_timeout(Some(RENDER)).map_err(failed)?;
-        socket.set_write_timeout(Some(RENDER)).map_err(failed)?;
+        socket
+            .set_read_timeout(Some(IDLE_TIMEOUT))
+            .map_err(failed)?;
+        socket
+            .set_write_timeout(Some(IDLE_TIMEOUT))
+            .map_err(failed)?;
         let interrupt = socket.try_clone().map_err(failed)?;
         let cancel = jobs::cancel_check();
         let (guard, signal) = mpsc::channel::<()>();
@@ -788,7 +892,9 @@ impl FarmClient for Client {
                 if jobs::is_cancelled() {
                     return Err(failed("cancelled"));
                 }
-                match broker_wait(|| read(&mut socket)).map_err(failed)? {
+                match broker_wait(|| read_reply_with_liveness(&mut socket, IDLE_TIMEOUT))
+                    .map_err(failed)?
+                {
                     Reply::Local if delivered == 0 => {
                         return Ok(Outcome::Local("worker_unavailable"));
                     }
@@ -798,7 +904,26 @@ impl FarmClient for Client {
                     Reply::Render { attempt, unit } if !direct => {
                         let start = Instant::now();
                         let started_us = super::timestamp_us();
-                        let data = lane.render(unit)?;
+                        // Keep the broker's idle watchdog alive during long
+                        // local renders; join before writing Pixels so frames
+                        // never interleave on `socket`.
+                        let mut beat_sock = socket.try_clone().map_err(failed)?;
+                        let (stop_tx, stop_rx) = mpsc::channel::<()>();
+                        let beat_thread = thread::spawn(move || {
+                            while let Err(mpsc::RecvTimeoutError::Timeout) =
+                                stop_rx.recv_timeout(HEARTBEAT)
+                            {
+                                if write(&mut beat_sock, &ClientMessage::Heartbeat { alive: true })
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        });
+                        let render_res = lane.render(unit);
+                        drop(stop_tx);
+                        let _ = beat_thread.join();
+                        let data = render_res?;
                         let frame = Pixels {
                             started_us,
                             ended_us: super::timestamp_us(),
@@ -849,7 +974,9 @@ impl FarmClient for Client {
                     return Err(publication_failed("publication aborted"));
                 }
                 sent.map_err(publication_failed)?;
-                match read::<Reply>(&mut socket).map_err(publication_failed)? {
+                match read_reply_with_liveness(&mut socket, IDLE_TIMEOUT)
+                    .map_err(publication_failed)?
+                {
                     Reply::Complete(_, refusal) => Ok(refusal),
                     _ => Err(publication_failed("invalid publication receipt")),
                 }
@@ -1064,6 +1191,90 @@ fn publication_control_frame_is_distinct_from_pixels() {
         serde_json::from_slice::<ClientMessage>(&bytes).unwrap(),
         ClientMessage::Published { published: true }
     ));
+    let bytes = serde_json::to_vec(&ClientMessage::Heartbeat { alive: true }).unwrap();
+    assert!(matches!(
+        serde_json::from_slice::<ClientMessage>(&bytes).unwrap(),
+        ClientMessage::Heartbeat { alive: true }
+    ));
+}
+
+#[test]
+fn heartbeat_keeps_active_ipc_wait_alive_past_idle_timeout_and_silent_peer_times_out() {
+    let idle = Duration::from_millis(120);
+    let (mut broker, mut actor) = transport::pair().unwrap();
+    let writer = thread::spawn(move || {
+        // Stream heartbeats for ~360 ms (3x the idle timeout window) before
+        // completing — proves there is no fixed wall-clock kill.
+        for step in 1..=9 {
+            thread::sleep(Duration::from_millis(40));
+            write(
+                &mut broker,
+                &Reply::Heartbeat {
+                    uploaded_bytes: step * 1024,
+                    peer_bytes: 0,
+                    done: 0,
+                },
+            )
+            .unwrap();
+        }
+        write(&mut broker, &Reply::Complete(None, None)).unwrap();
+    });
+    let started = Instant::now();
+    let reply = read_reply_with_liveness(&mut actor, idle).unwrap();
+    assert!(matches!(reply, Reply::Complete(None, None)));
+    assert!(started.elapsed() >= idle * 2);
+    writer.join().unwrap();
+
+    // A genuinely hung silent broker (socket still open, zero frames) times out cleanly.
+    let (_silent_broker, mut waiting_actor) = transport::pair().unwrap();
+    let Err(err) = read_reply_with_liveness(&mut waiting_actor, idle) else {
+        panic!("expected silent broker to time out");
+    };
+    let io_kind = err.downcast_ref::<std::io::Error>().map(|e| e.kind());
+    assert!(
+        matches!(
+            io_kind,
+            Some(std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)
+        ),
+        "expected timeout error, got: {err:#}"
+    );
+}
+
+#[test]
+fn local_render_heartbeat_keeps_broker_wait_alive_past_idle_timeout() {
+    let idle = Duration::from_millis(120);
+    let poll = Duration::from_millis(20);
+    let (tx, rx) = mpsc::sync_channel(1);
+    let beat = Arc::new(std::sync::Mutex::new(Instant::now()));
+    let beat_writer = beat.clone();
+    let worker = thread::spawn(move || {
+        for _ in 0..8 {
+            thread::sleep(Duration::from_millis(35));
+            *beat_writer.lock().unwrap() = Instant::now();
+        }
+        let p = Pixels {
+            started_us: 1,
+            ended_us: 2,
+            attempt: [9; 16],
+            unit: Unit {
+                ordinal: 0,
+                frame: 1,
+                recipe_index: 0,
+            },
+            bytes: 3,
+            elapsed_ms: 280,
+        };
+        tx.send((p, vec![1, 2, 3])).unwrap();
+    });
+    let (p, data) = wait_for_pixels(&rx, &beat, poll, idle, || true).unwrap();
+    assert_eq!(p.attempt, [9; 16]);
+    assert_eq!(data, [1, 2, 3]);
+    worker.join().unwrap();
+
+    // Silent actor (no heartbeats, channel still open) fails cleanly.
+    let (_silent_tx, silent_rx) = mpsc::sync_channel::<(Pixels, Vec<u8>)>(1);
+    let silent_beat = std::sync::Mutex::new(Instant::now());
+    assert!(wait_for_pixels(&silent_rx, &silent_beat, poll, idle, || true).is_err());
 }
 
 #[test]

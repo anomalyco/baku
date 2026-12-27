@@ -2011,13 +2011,31 @@ impl Home {
                 let now = self.now();
                 let candidate_deadline = now + self.0.disconnect_grace;
                 let mut effective_deadline: Option<Instant> = None;
+                let was_staging = s
+                    .peers
+                    .get(&id)
+                    .is_some_and(|p| matches!(p.state, "staging" | "reserved"));
                 if !graceful && still_admitted {
                     for run in s.runs.values_mut() {
-                        if !run.cancel.is_cancelled()
-                            && !run.scheduler.complete()
-                            && let Some(d) =
-                                run.scheduler.suspend_owner(owner, candidate_deadline, now)
+                        if run.cancel.is_cancelled() || run.scheduler.complete() {
+                            continue;
+                        }
+                        let mut d = run.scheduler.suspend_owner(owner, candidate_deadline, now);
+                        // A transient network hiccup mid-upload (before the
+                        // worker holds a frame lease) must also enter the
+                        // reconnect grace window instead of immediately killing
+                        // a cloud-only/direct run or revoking the P2P swarm.
+                        if d.is_none()
+                            && run.access.includes(id, cloud)
+                            && !run.declined.contains(&owner.peer)
+                            && (was_staging
+                                || run.swarm.participants.contains_key(&owner)
+                                || run.access.skip_home
+                                || run.direct == Some(owner))
                         {
+                            d = Some(candidate_deadline);
+                        }
+                        if let Some(d) = d {
                             effective_deadline = Some(match effective_deadline {
                                 Some(prev) => prev.max(d),
                                 None => d,
@@ -2837,8 +2855,18 @@ impl RunHandle {
     pub fn renew(&self, attempt: Id) -> bool {
         self.home.lock().runs.get_mut(&self.id).is_some_and(|r| {
             r.access.current(&self.home, &r.spec.session)
-                && r.scheduler.renew(LOCAL, attempt, self.home.now())
+                && r.scheduler.note_progress(LOCAL, attempt, self.home.now())
         })
+    }
+
+    /// Snapshot of `(home_bytes_sent, peer_bytes_transferred, done_units)` for
+    /// progress-based IPC liveness heartbeats.
+    pub fn progress(&self) -> (u64, u64, u32) {
+        let s = self.home.lock();
+        let Some(r) = s.runs.get(&self.id) else {
+            return (0, 0, self.delivered);
+        };
+        (r.input, r.peer_bytes, self.delivered)
     }
 
     pub async fn rendered(

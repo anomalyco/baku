@@ -2347,7 +2347,7 @@ pub fn runpod_region_and_volume_wiring(h: &Harness) -> Result<Value> {
     );
 
     // Inspect persisted RunPod adapter descriptor to verify `/dataCenterIds`,
-    // `/networkVolumeId`, and `/volumeMountPath` request body wiring.
+    // `/mounts/network/0/volumeId`, and `/mounts/network/0/path` request body wiring.
     let reg_path = find_file_recursive(&env.base, "g6rp.json", 6)
         .context("locate registered g6rp.json under isolated root")?;
     let reg_doc: Value =
@@ -2356,8 +2356,8 @@ pub fn runpod_region_and_volume_wiring(h: &Harness) -> Result<Value> {
     ensure!(
         reg_doc["config"]["adapter"]["create"]["path"] == "/v2/pods"
             && create_body["data_centers"] == "/dataCenterIds"
-            && create_body["volume_id"] == "/networkVolumeId"
-            && create_body["volume_mount"] == "/volumeMountPath"
+            && create_body["volume_id"] == "/mounts/network/0/volumeId"
+            && create_body["volume_mount"] == "/mounts/network/0/path"
             && create_body["private_env"]["map"] == "/env",
         "unexpected RunPod create body mapping: {create_body}"
     );
@@ -2592,8 +2592,8 @@ pub fn runpod_region_and_volume_wiring(h: &Harness) -> Result<Value> {
     Ok(json!({
         "create_path": "/v2/pods",
         "data_centers_pointer": "/dataCenterIds",
-        "volume_id_pointer": "/networkVolumeId",
-        "volume_mount_pointer": "/volumeMountPath",
+        "volume_id_pointer": "/mounts/network/0/volumeId",
+        "volume_mount_pointer": "/mounts/network/0/path",
         "regions_verified": ["EU", "US", "auto", "EU-RO-1,EU-NL-1", "AP"],
         "volumes_verified": ["vol_eu_default:/runpod-volume", "vol_us_99:/workspace/shared-cas", "vol_ca_7:/mnt/baku-cas"],
         "negative_cases_rejected": bad_cases.len(),

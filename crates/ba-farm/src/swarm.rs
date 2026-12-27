@@ -34,8 +34,15 @@ use tokio::{
 
 const ALPN: &[u8] = b"baku/seed/1";
 const DOMAIN: &[u8] = b"baku/swarm-grant/v1\0";
-pub(crate) const TTL: u64 = 600;
-const FETCH: Duration = Duration::from_secs(30);
+/// Run-scoped swarm grant lifetime (24 h, matching `mesh_deadline`). Active
+/// grants are still revoked immediately on run completion, cancel, or peer
+/// eviction via `RevokeSwarm` / `grant_cancel` / `fence`; this only prevents
+/// multi-gigabyte uploads over slow home uplinks from expiring mid-staging.
+pub(crate) const TTL: u64 = 86_400;
+/// Idle silence watchdog between peer chunk deliveries / publications. Reset
+/// whenever the peer publishes or delivers any chunk, so a slow 25 Mbit/s
+/// primary uplink or 10–30 s network hiccup never triggers false quarantine.
+const FETCH: Duration = Duration::from_secs(90);
 const PUNCH: Duration = Duration::from_secs(5);
 type Selection = (u32, u32, u32);
 
@@ -263,11 +270,18 @@ impl Plan {
             return;
         }
         self.senders.remove(&old);
+        self.active.remove(&old);
         if self.solo_stagers.remove(&old) {
             self.solo_stagers.insert(new);
         }
         if let Some(old_addr) = self.participants.remove(&old) {
             self.participants.insert(new, route.unwrap_or(old_addr));
+            // The signed grant embeds each participant's connection epoch;
+            // re-sign on the next offer so the reconnected peer verifies cleanly.
+            if old.epoch != new.epoch && self.signed.is_some() {
+                self.signed = None;
+                self.needs_upgrade_push = true;
+            }
         }
     }
 
@@ -560,14 +574,21 @@ impl Active {
                 tx.finish()?;
                 return Ok(());
             }
-            ready.await;
+            // Progress-based wait: every newly published leaf wakes `ready`
+            // and resets the idle timer while this primary streams from Home.
+            timeout(FETCH, ready)
+                .await
+                .context("primary seed idle timeout")?;
         };
         ensure!(self.live(), "revoked");
         // Meter the full leaf once, including direct -> relay migration.
         // Legacy links cannot reserve credit and remain direct-only.
         let mut charged = false;
         let mut parts = cache.export(chunk).into_byte_stream();
-        while let Some(bytes) = parts.next().await {
+        while let Some(bytes) = timeout(FETCH, parts.next())
+            .await
+            .context("seed export idle timeout")?
+        {
             if !charged && crate::endpoint::path(conn).0 != "direct" {
                 if self
                     .fence
@@ -583,7 +604,10 @@ impl Active {
                 charged = true;
             }
             ensure!(self.live(), "revoked");
-            match tx.write_all(&bytes?).await {
+            match timeout(FETCH, tx.write_all(&bytes?))
+                .await
+                .context("seed write idle timeout")?
+            {
                 // The recipient abandoned a speculative backup. Preserve
                 // unrelated primary streams sharing this connection.
                 Err(iroh::endpoint::WriteError::Stopped(_)) => return Ok(()),
@@ -914,8 +938,11 @@ impl ProtocolHandler for Handler {
                     // request() owns a stream once accept_bi returns. A sibling
                     // finishing during a fragmented signature must not drop it
                     // and make the requester quarantine a healthy seeder.
-                    let incoming = timeout(FETCH * 2, request(&conn));
+                    // Only enforce the idle accept timeout when no stream is
+                    // actively serving, so slow active transfers are never killed.
+                    let incoming = request(&conn);
                     tokio::pin!(incoming);
+                    let mut idle_until = Instant::now() + FETCH * 2;
                     loop {
                         tokio::select! {
                             biased;
@@ -924,10 +951,14 @@ impl ProtocolHandler for Handler {
                                 if !matches!(joined, Some(Ok(Ok(())))) {
                                     break 'serving;
                                 }
+                                idle_until = Instant::now() + FETCH * 2;
+                            }
+                            _ = tokio::time::sleep_until(idle_until), if tasks.is_empty() => {
+                                break 'serving;
                             }
                             req = &mut incoming => match req {
-                                Ok(Ok(item)) => break item,
-                                _ => break 'serving,
+                                Ok(item) => break item,
+                                Err(_) => break 'serving,
                             }
                         }
                     }
@@ -955,12 +986,7 @@ impl ProtocolHandler for Handler {
                 tokio::select! {
                     biased;
                     _ = active.stopped() => Ok(()),
-                    res = timeout(FETCH * 2, active.serve(&conn, &cache, tx, rx, signature)) => {
-                        match res {
-                            Ok(inner) => inner,
-                            Err(_) => anyhow::bail!("seed stream timeout"),
-                        }
-                    }
+                    res = active.serve(&conn, &cache, tx, rx, signature) => res,
                 }
             });
         }
@@ -1306,6 +1332,10 @@ struct SessionState {
 struct Route {
     slots: Semaphore,
     dial: tokio::sync::Mutex<()>,
+    /// Fired whenever any stream from this peer delivers a verified leaf,
+    /// resetting the idle watchdog for sibling streams queued behind it on a
+    /// slow Home-to-primary uplink.
+    progress: Notify,
 }
 
 pub(crate) struct Session {
@@ -1333,6 +1363,32 @@ pub(crate) async fn probe<T>(
         biased;
         _ = stopped => Err(SeedFailure::Revoked),
         result = timeout(budget, attempt) => Ok(result),
+    }
+}
+
+/// Progress-aware primary probe: resets the `idle` watchdog whenever `progress`
+/// fires (another concurrent leaf from the same primary completed), while still
+/// timing out cleanly if the primary goes completely silent for `idle`.
+async fn probe_with_progress<T>(
+    stopped: impl Future<Output = ()>,
+    progress: &Notify,
+    idle: Duration,
+    attempt: impl Future<Output = T>,
+) -> Result<Result<T, ()>, SeedFailure> {
+    tokio::pin!(stopped);
+    tokio::pin!(attempt);
+    let mut deadline = Instant::now() + idle;
+    loop {
+        let tick = progress.notified();
+        tokio::select! {
+            biased;
+            _ = &mut stopped => return Err(SeedFailure::Revoked),
+            result = &mut attempt => return Ok(Ok(result)),
+            _ = tick => {
+                deadline = Instant::now() + idle;
+            }
+            _ = tokio::time::sleep_until(deadline) => return Ok(Err(())),
+        }
     }
 }
 
@@ -1420,6 +1476,7 @@ impl Session {
                     Arc::new(Route {
                         slots: Semaphore::new(MAX_PEER_STREAMS),
                         dial: Default::default(),
+                        progress: Notify::new(),
                     })
                 })
                 .clone()
@@ -1501,10 +1558,30 @@ impl Session {
         } else {
             PUNCH
         };
-        let result = probe(self.active.stopped(), budget.min(wait_left), attempt).await?;
+        let result: Result<Result<(Vec<u8>, Connection)>, ()> = if primary {
+            probe_with_progress(
+                self.active.stopped(),
+                &route.progress,
+                budget.min(wait_left),
+                attempt,
+            )
+            .await?
+        } else {
+            probe(self.active.stopped(), budget.min(wait_left), attempt)
+                .await?
+                .map_err(|_| ())
+        };
         match result {
             Ok(Ok((bytes, conn))) => {
-                self.state.lock().unwrap().failed.remove(&peer);
+                {
+                    let mut state = self.state.lock().unwrap();
+                    state.failed.remove(&peer);
+                    // Replenish the idle budget on verified progress so an
+                    // earlier transient hiccup never permanently disables P2P.
+                    state.wait_left = FETCH;
+                    state.deducted_until = None;
+                }
+                route.progress.notify_waiters();
                 let rtt = crate::endpoint::path(&conn).1.unwrap_or_default();
                 Ok((
                     bytes,

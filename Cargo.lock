@@ -505,6 +505,7 @@ dependencies = [
  "memmap2",
  "png",
  "postcard",
+ "ruzstd 0.9.1",
  "serde",
  "serde_json",
  "sha2 0.10.9",

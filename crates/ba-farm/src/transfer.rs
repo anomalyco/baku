@@ -25,8 +25,56 @@ pub(crate) fn staging_ms(bytes: u64) -> u32 {
         .saturating_add(bytes.div_ceil(1 << 20).saturating_mul(2500))
         .min(u32::MAX as u64) as u32
 }
-const IDLE: Duration = Duration::from_secs(30);
+/// Per-block / per-ACK idle silence watchdog. Generous enough to survive a
+/// transient 10–30 s network hiccup or router blip without aborting an active
+/// transfer, while still expiring a genuinely dead or wedged peer.
+const IDLE: Duration = Duration::from_secs(90);
 const BLOCK: usize = 64 << 10;
+const CODEC_RAW: u8 = 0;
+const CODEC_ZSTD: u8 = 1;
+const MIN_COMPRESS_BYTES: usize = 256;
+const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
+/// Maximum zstd window size accepted for a single bulk leaf (`MAX_BULK_LEAF` is 4 MiB).
+const MAX_ZSTD_WINDOW: u64 = 8 << 20;
+
+/// Compress a bulk payload with fast zstd when it strictly shrinks the wire
+/// representation (including the 5-byte `[CODEC_ZSTD, wire_len: u32 LE]` prefix).
+/// Returns `Some(compressed)` when zstd is worthwhile, or `None` to send raw.
+fn maybe_compress_zstd(data: &[u8]) -> Option<Vec<u8>> {
+    if data.len() < MIN_COMPRESS_BYTES || data.starts_with(&ZSTD_MAGIC) {
+        return None;
+    }
+    let compressed = std::panic::catch_unwind(|| {
+        ruzstd::encoding::compress_to_vec(data, ruzstd::encoding::CompressionLevel::Fastest)
+    })
+    .ok()?;
+    if !compressed.is_empty() && compressed.len().saturating_add(5) < data.len() {
+        Some(compressed)
+    } else {
+        None
+    }
+}
+
+/// Decompress a zstd-framed bulk payload, strictly bounded to `expected_len`.
+fn decompress_zstd(compressed: &[u8], expected_len: usize) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let decoder = ruzstd::decoding::StreamingDecoder::new_with_max_window_size(
+        compressed,
+        MAX_ZSTD_WINDOW,
+    )
+    .map_err(|e| anyhow::anyhow!("invalid zstd bulk payload: {e}"))?;
+    let mut out = Vec::with_capacity(expected_len);
+    decoder
+        .take(expected_len as u64 + 1)
+        .read_to_end(&mut out)
+        .context("zstd bulk decode failed")?;
+    ensure!(
+        out.len() == expected_len,
+        "zstd bulk decoded {} bytes, expected {expected_len}",
+        out.len()
+    );
+    Ok(out)
+}
 
 /// Up to sixteen leaves (up to 64 MiB) per Need control round-trip so high-RTT
 /// links keep the 4-stream bulk concurrency limit full without per-batch stalls.
@@ -119,8 +167,13 @@ impl Credit {
 #[derive(Default)]
 pub(crate) struct Traffic {
     pub relay_bytes: Arc<AtomicU64>,
+    /// Monotonic counter bumped on every payload block, header, or ACK so
+    /// callers can enforce progress-based liveness with no wall-clock cap.
+    pub progress: Arc<AtomicU64>,
     pub input: u64,
     pub output: u64,
+    pub wire_input: u64,
+    pub wire_output: u64,
     #[cfg(feature = "test-hooks")]
     pub uplink: Option<crate::home::testing::Uplink>,
 }
@@ -163,21 +216,44 @@ impl Traffic {
         }
     }
 
+    fn bump_progress(&self) {
+        self.progress.fetch_add(1, Relaxed);
+    }
+
+    #[cfg(test)]
     fn charge(&mut self, path: &str, kind: Kind, len: u32, reserved: u32) -> Result<()> {
+        self.charge_wire(path, kind, len, len, reserved)
+    }
+
+    fn charge_wire(
+        &mut self,
+        path: &str,
+        kind: Kind,
+        logical_len: u32,
+        wire_len: u32,
+        reserved: u32,
+    ) -> Result<()> {
         if reserved == 0 {
             // Also catches a direct connection switching to relay after Receive.
-            self.reserve(path, len)?;
-        } else if reserved != len {
-            // Only a validated header can release excess table credit. Failed
-            // transfers still consume the bytes authorized for this stream.
-            ensure!(len <= reserved, "transfer exceeds reservation");
+            self.reserve(path, wire_len)?;
+        } else if reserved != wire_len {
+            // Only a validated header/codec prefix can release excess credit.
+            // Failed transfers still consume the bytes authorized for this stream.
+            ensure!(wire_len <= reserved, "transfer exceeds reservation");
             self.relay_bytes
-                .fetch_sub(u64::from(reserved - len), Relaxed);
+                .fetch_sub(u64::from(reserved - wire_len), Relaxed);
         }
-        let len = u64::from(len);
+        let logical = u64::from(logical_len);
+        let wire = u64::from(wire_len);
         match kind {
-            Kind::Manifest | Kind::Input => self.input = self.input.saturating_add(len),
-            Kind::Table | Kind::Output => self.output = self.output.saturating_add(len),
+            Kind::Manifest | Kind::Input => {
+                self.input = self.input.saturating_add(logical);
+                self.wire_input = self.wire_input.saturating_add(wire);
+            }
+            Kind::Table | Kind::Output => {
+                self.output = self.output.saturating_add(logical);
+                self.wire_output = self.wire_output.saturating_add(wire);
+            }
         }
         Ok(())
     }
@@ -225,16 +301,36 @@ impl Traffic {
                 // Recheck offer authority after any wait for capacity.
                 let (data, transfer) = payload(index)?;
                 let chunk = Chunk::new(data);
-                self.charge(endpoint::path(&link.conn).0, kind, chunk.len, 0)?;
+                let framed = wire::compressed_bulk(link.conn.alpn());
+                let compressed = if framed {
+                    maybe_compress_zstd(data)
+                } else {
+                    None
+                };
+                let wire_body: &[u8] = compressed.as_deref().unwrap_or(data);
+                let wire_len = u32::try_from(wire_body.len())?;
+                self.charge_wire(endpoint::path(&link.conn).0, kind, chunk.len, wire_len, 0)?;
                 let header = scope.at(kind, index, request).header(link.epoch, chunk);
                 timeout(IDLE, wire::write_bulk_header(&mut stream, &header)).await??;
+                if framed {
+                    if compressed.is_some() {
+                        let mut prefix = [0u8; 5];
+                        prefix[0] = CODEC_ZSTD;
+                        prefix[1..].copy_from_slice(&wire_len.to_le_bytes());
+                        timeout(IDLE, stream.write_all(&prefix)).await??;
+                    } else {
+                        timeout(IDLE, stream.write_all(&[CODEC_RAW])).await??;
+                    }
+                }
+                self.bump_progress();
                 // Renew only for payload progress, never for heartbeats.
-                for block in data.chunks(BLOCK) {
+                for block in wire_body.chunks(BLOCK) {
                     #[cfg(feature = "test-hooks")]
                     if let Some(limit) = &self.uplink {
                         limit.pace(block.len()).await;
                     }
                     timeout(IDLE, stream.write_all(block)).await??;
+                    self.bump_progress();
                 }
                 stream.finish()?;
                 pending.push((slot, header.transfer_id, chunk.sha256, transfer));
@@ -249,6 +345,7 @@ impl Traffic {
                     ),
                     "missing transfer acknowledgement"
                 );
+                self.bump_progress();
                 if let Some(mut meter) = transfer {
                     meter.complete();
                 }
@@ -297,8 +394,10 @@ impl Traffic {
             plan.push((header, range.clone(), ack_rx));
         }
         let conn = link.conn.clone();
+        let framed = wire::compressed_bulk(conn.alpn());
         let limiter = link.peer_limiter.clone();
         let relay_bytes = self.relay_bytes.clone();
+        let progress = self.progress.clone();
         #[cfg(feature = "test-hooks")]
         let uplink = self.uplink.clone();
         let handle = tokio::spawn(async move {
@@ -331,20 +430,38 @@ impl Traffic {
                 };
                 let mut stream = timeout(IDLE, conn.open_uni()).await??;
                 kind.class().apply(&stream)?;
+                let slice = &data[range];
+                let compressed = if framed {
+                    maybe_compress_zstd(slice)
+                } else {
+                    None
+                };
+                let wire_body: &[u8] = compressed.as_deref().unwrap_or(slice);
+                let wire_len = u32::try_from(wire_body.len())?;
                 // Charge relay budget at actual send time (after permit wait).
                 let mut relay_charged = if endpoint::path(&conn).0 != "direct" {
-                    charge_relay(u64::from(header.len))?;
+                    charge_relay(u64::from(wire_len))?;
                     true
                 } else {
                     false
                 };
                 timeout(IDLE, wire::write_bulk_header(&mut stream, &header)).await??;
-                let slice = &data[range];
+                if framed {
+                    if compressed.is_some() {
+                        let mut prefix = [0u8; 5];
+                        prefix[0] = CODEC_ZSTD;
+                        prefix[1..].copy_from_slice(&wire_len.to_le_bytes());
+                        timeout(IDLE, stream.write_all(&prefix)).await??;
+                    } else {
+                        timeout(IDLE, stream.write_all(&[CODEC_RAW])).await??;
+                    }
+                }
+                progress.fetch_add(1, Relaxed);
                 let mut sent_bytes = 0usize;
-                for block in slice.chunks(BLOCK) {
+                for block in wire_body.chunks(BLOCK) {
                     // Recheck direct->relay migration before each block.
                     if !relay_charged && endpoint::path(&conn).0 != "direct" {
-                        let remaining = (slice.len().saturating_sub(sent_bytes)) as u64;
+                        let remaining = (wire_body.len().saturating_sub(sent_bytes)) as u64;
                         charge_relay(remaining)?;
                         relay_charged = true;
                     }
@@ -353,6 +470,7 @@ impl Traffic {
                         limit.pace(block.len()).await;
                     }
                     timeout(IDLE, stream.write_all(block)).await??;
+                    progress.fetch_add(1, Relaxed);
                     sent_bytes += block.len();
                 }
                 stream.finish()?;
@@ -360,6 +478,7 @@ impl Traffic {
             }
             for (_slot, rx) in held {
                 timeout(IDLE, rx).await.context("transfer ack timeout")??;
+                progress.fetch_add(1, Relaxed);
             }
             Ok(())
         });
@@ -456,7 +575,8 @@ impl Traffic {
         expected: Expected,
         reserved: u32,
     ) -> Result<Vec<u8>> {
-        let (mut stream, chunk, _slot) = timeout(IDLE, async {
+        let framed = wire::compressed_bulk(link.conn.alpn());
+        let (mut stream, chunk, zstd_len, _slot) = timeout(IDLE, async {
             let _slot = link.peer_limiter.credited(credit.kind).await?;
             let mut stream = link.conn.accept_uni().await?;
             let header = wire::read_bulk_header(&mut stream).await?;
@@ -480,23 +600,54 @@ impl Traffic {
                 header == credit.header(link.epoch, chunk),
                 "unsolicited transfer"
             );
-            self.charge(
+            let zstd_len = if framed {
+                let mut tag = [0u8; 1];
+                stream.read_exact(&mut tag).await?;
+                match tag[0] {
+                    CODEC_RAW => None,
+                    CODEC_ZSTD => {
+                        let mut lenb = [0u8; 4];
+                        stream.read_exact(&mut lenb).await?;
+                        let wire_len = u32::from_le_bytes(lenb);
+                        ensure!(
+                            wire_len > 0 && wire_len < chunk.len,
+                            "invalid compressed bulk length {wire_len} for {}",
+                            chunk.len
+                        );
+                        Some(wire_len)
+                    }
+                    other => anyhow::bail!("unknown bulk codec {other}"),
+                }
+            } else {
+                None
+            };
+            let wire_len = zstd_len.unwrap_or(chunk.len);
+            self.charge_wire(
                 endpoint::path(&link.conn).0,
                 credit.kind,
                 chunk.len,
+                wire_len,
                 reserved,
             )?;
-            Ok::<_, anyhow::Error>((stream, chunk, _slot))
+            Ok::<_, anyhow::Error>((stream, chunk, zstd_len, _slot))
         })
         .await??;
-        let mut data = vec![0; chunk.len as usize];
-        for block in data.chunks_mut(BLOCK) {
+        self.bump_progress();
+        let read_len = zstd_len.unwrap_or(chunk.len) as usize;
+        let mut raw = vec![0; read_len];
+        for block in raw.chunks_mut(BLOCK) {
             timeout(IDLE, stream.read_exact(block)).await??;
+            self.bump_progress();
         }
         ensure!(
             timeout(IDLE, stream.read(&mut [0])).await??.is_none(),
             "trailing bulk data"
         );
+        let data = if zstd_len.is_some() {
+            decompress_zstd(&raw, chunk.len as usize)?
+        } else {
+            raw
+        };
         chunk.check(&data)?;
         link.send(Message::DataAck {
             transfer: credit.id(),
@@ -504,6 +655,7 @@ impl Traffic {
             status: 0,
         })
         .await?;
+        self.bump_progress();
         Ok(data)
     }
 }
@@ -721,6 +873,59 @@ mod tests {
                 assert!(sent.is_err());
             }
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn metered_bulk_compresses_compressible_payloads_and_keeps_random_raw() -> Result<()> {
+        let (_a, _b, mut tx, rx) = links_with(crate::wire::METERED_ALPN).await?;
+        let mut sender = Traffic::default();
+        let mut receiver = Traffic::default();
+        let scope = Scope {
+            run: [4; 16],
+            offer: [5; 16],
+            attempt: None,
+            ordinal: None,
+        };
+        // 512 KiB highly compressible `.blend`-like block.
+        let mut compressible = vec![0u8; 512 << 10];
+        compressible[..7].copy_from_slice(b"BLENDER");
+        for (i, slot) in compressible.chunks_mut(64).enumerate() {
+            slot[..8].copy_from_slice(&(i as u64 % 17).to_le_bytes());
+        }
+        let chunk = Chunk::new(&compressible);
+        let credit = scope.at(Kind::Input, 0, 1);
+        let (sent, got) = tokio::join!(
+            sender.send(&mut tx, credit, &compressible),
+            receiver.receive(&rx, credit, Expected::Chunk(chunk)),
+        );
+        sent?;
+        assert_eq!(got?, compressible);
+        assert_eq!(sender.input, compressible.len() as u64);
+        assert!(
+            sender.wire_input < (compressible.len() as u64) / 8,
+            "expected >8x zstd shrink, got {} -> {}",
+            sender.input,
+            sender.wire_input
+        );
+        assert_eq!(receiver.wire_input, sender.wire_input);
+
+        // 64 KiB incompressible pseudorandom block stays raw.
+        let mut random = vec![0u8; 64 << 10];
+        blake3::Hasher::new()
+            .update(b"incompressible")
+            .finalize_xof()
+            .fill(&mut random);
+        let rchunk = Chunk::new(&random);
+        let rcredit = scope.at(Kind::Input, 1, 2);
+        let before_wire = sender.wire_input;
+        let (sent, got) = tokio::join!(
+            sender.send(&mut tx, rcredit, &random),
+            receiver.receive(&rx, rcredit, Expected::Chunk(rchunk)),
+        );
+        sent?;
+        assert_eq!(got?, random);
+        assert_eq!(sender.wire_input - before_wire, random.len() as u64);
         Ok(())
     }
 

@@ -31,8 +31,6 @@ use std::time::Instant;
 /// Smallest unit (in pixels) worth distributing: below it, staging and transfer cost more than
 /// the render.
 const MIN_FARM_UNIT_PIXELS: u64 = 16_384;
-/// Upper bound on one returned image, as the worker side allows.
-const MAX_RETURNED_BYTES: usize = 256 * 1024 * 1024;
 /// Native name of a sequence frame: render.sequence's `frame_####`.
 #[allow(dead_code)]
 const FRAME_STEM: &str = "frame_";
@@ -580,16 +578,11 @@ impl<'a> FarmLane<'a> {
 
     /// Check `bytes` and stage it as the unit's image. Only checked bytes are staged.
     fn stage(&mut self, ordinal: usize, bytes: &[u8]) -> Result<(), CommandError> {
-        if bytes.len() > MAX_RETURNED_BYTES {
+        if bytes.is_empty() {
             return Err(CommandError::new(
                 ErrorCode::ValidationError,
-                format!(
-                    "A farm result is {} bytes, above the {} byte cap",
-                    bytes.len(),
-                    MAX_RETURNED_BYTES
-                ),
-            )
-            .with_hint("Lower the resolution or render the frames locally."));
+                "A farm result is empty (0 bytes)",
+            ));
         }
         match self.expected {
             Some(SequenceProfile::Exr { format, .. }) => {

@@ -21,8 +21,8 @@
         "cloud": "/cloud",
         "data_centers": "/dataCenterIds",
         "disk_gb": "/disk",
-        "volume_id": "/networkVolumeId",
-        "volume_mount": "/volumeMountPath",
+        "volume_id": "/mounts/network/0/volumeId",
+        "volume_mount": "/mounts/network/0/path",
         "private_env": { "map": "/env" },
         "expiry": { "rfc3339": "/stopAt" },
         "constants": {

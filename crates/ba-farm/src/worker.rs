@@ -987,18 +987,19 @@ impl<R: Renderer> Worker<R> {
                 expect_release(link, offer).await?;
             } else {
                 self.status.lock().unwrap().state = "staging";
-                let work = timeout(
-                    Duration::from_millis(expires_ms.into()),
-                    self.stage(
+                // No fixed wall-clock cap on staging: every bulk block, ACK,
+                // and P2P stream inside `stage` carries its own progress-based
+                // idle watchdog, so multi-GB uploads over slow uplinks finish.
+                let work = self
+                    .stage(
                         link,
                         scope,
                         manifest_sha256,
                         (manifest_len, grant),
                         recipe_sha256,
                         logical_bytes,
-                    ),
-                )
-                .await??;
+                    )
+                    .await?;
                 if let Some(mut work) = work {
                     self.renderer.set_offer_extensions(work.ext_dirs.clone());
                     let result = async {
@@ -2345,6 +2346,16 @@ impl<R: Renderer> Worker<R> {
                             Ok((_, Message::Renew { attempt: a, ttl_ms: LEASE_MS })) => {
                                 if a == attempt {
                                     deadline = tokio::time::Instant::now() + ttl;
+                                    if pending_upload.is_none() {
+                                        let _ = link
+                                            .send(Message::Progress {
+                                                attempt,
+                                                stage: 1,
+                                                ordinal: unit.ordinal,
+                                                elapsed_ms: render_start.elapsed().as_millis() as u64,
+                                            })
+                                            .await;
+                                    }
                                 } else if let Some(p) = prefetched.as_mut()
                                     && p.attempt == a
                                 {
@@ -3010,6 +3021,7 @@ impl<R: Renderer> Worker<R> {
             .await?;
             return Ok(ComputeOutcome::YieldedOrFailed);
         }
+        let start = Instant::now();
         let stop = CancellationToken::new();
         let _abort = stop.clone().drop_guard();
         let mut render = std::pin::pin!(self.renderer.render(
@@ -3065,6 +3077,14 @@ impl<R: Renderer> Worker<R> {
                 msg = link.recv() => match msg {
                     Ok((_, Message::Renew { attempt: a, ttl_ms: LEASE_MS })) if a == attempt => {
                         deadline = tokio::time::Instant::now() + ttl;
+                        let _ = link
+                            .send(Message::Progress {
+                                attempt,
+                                stage: 1,
+                                ordinal: unit.ordinal,
+                                elapsed_ms: start.elapsed().as_millis() as u64,
+                            })
+                            .await;
                     }
                     Ok((_, Message::Cancel { run, attempt: a })) if run == work.scope.run && a.is_none_or(|id| id == attempt) => {
                         break Reason::Cancelled;
@@ -3949,8 +3969,12 @@ impl Drop for PendingUpload {
 }
 
 impl PendingUpload {
-    const STEP_IDLE: Duration = Duration::from_secs(35);
-    const MAX_TOTAL: Duration = Duration::from_secs(600);
+    /// Idle silence watchdog between `Receive` / `DataAck` progress steps.
+    /// Generous enough to survive 10–30 s network hiccups; never reset by
+    /// bare `Renew` frames, and never clamped by a fixed wall-clock total.
+    const STEP_IDLE: Duration = Duration::from_secs(120);
+    /// Idle watchdog once all chunks are ACKed and Home is decoding/committing.
+    const COMMIT_IDLE: Duration = Duration::from_secs(600);
 
     /// Start hashing and manifest preparation on a blocking thread immediately
     /// so the GPU launches Frame K+1 in < 1 ms without waiting for SHA-256/BLAKE3.
@@ -3987,7 +4011,7 @@ impl PendingUpload {
             ms,
             profile,
             scope: work.scope.result(attempt, unit.ordinal),
-            deadline: now + Self::MAX_TOTAL,
+            deadline: now + Self::COMMIT_IDLE,
             step_deadline: now + Self::STEP_IDLE,
             state: UploadState::Preparing(prep),
             stream_tasks: Vec::new(),
@@ -4062,7 +4086,9 @@ impl PendingUpload {
             warning_codes: vec![],
         })
         .await?;
-        self.step_deadline = (tokio::time::Instant::now() + Self::STEP_IDLE).min(self.deadline);
+        let now = tokio::time::Instant::now();
+        self.step_deadline = now + Self::STEP_IDLE;
+        self.deadline = now + Self::COMMIT_IDLE;
         self.state = UploadState::Active {
             manifest: prepared.manifest,
             table: prepared.table,
@@ -4159,7 +4185,9 @@ impl PendingUpload {
             }
             _ => bail!("unsolicited request"),
         }
-        self.step_deadline = (tokio::time::Instant::now() + Self::STEP_IDLE).min(self.deadline);
+        let now = tokio::time::Instant::now();
+        self.step_deadline = now + Self::STEP_IDLE;
+        self.deadline = now + Self::COMMIT_IDLE;
         Ok(())
     }
 
@@ -4174,7 +4202,9 @@ impl PendingUpload {
             "missing transfer acknowledgement"
         );
         let _ = ack_tx.send(());
-        self.step_deadline = (tokio::time::Instant::now() + Self::STEP_IDLE).min(self.deadline);
+        let now = tokio::time::Instant::now();
+        self.step_deadline = now + Self::STEP_IDLE;
+        self.deadline = now + Self::COMMIT_IDLE;
         Ok(())
     }
 

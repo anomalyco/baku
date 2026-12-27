@@ -477,6 +477,25 @@ impl Scheduler {
         true
     }
 
+    /// Record verified liveness/progress (e.g. a worker `Message::Progress`,
+    /// active transfer bytes, or a live local-actor heartbeat) for `attempt`,
+    /// extending its idle `progress_deadline` without imposing an arbitrary
+    /// wall-clock cap on long renders or large uploads.
+    pub fn note_progress(&mut self, owner: Owner, attempt: Id, now: Instant) -> bool {
+        if self.cancelled {
+            return false;
+        }
+        let Some(live) = self.live.get_mut(&attempt) else {
+            return false;
+        };
+        if live.owner != owner || live.deadline <= now || live.progress_deadline <= now {
+            return false;
+        }
+        live.progress_deadline = now + MAX_PROGRESS_TTL;
+        live.deadline = now + LEASE_TTL;
+        true
+    }
+
     /// Accept one verified result.
     ///
     /// Returns `Ok(true)` for a new commit, `Ok(false)` for an identical
