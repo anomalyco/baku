@@ -20,6 +20,18 @@ const MANIFEST: &str = r##"Baku guide sections (run: ba guide <section>)
 
 const BLOOD: &str = r##"blood — Baku Blood 0.0.23 direct-engine SDK (`ba run *.blood` & `ba program.run`)
 
+CORE PRODUCTION WORKFLOWS:
+  1. Reusable Masters: author shared characters/props/sets once in `assets/<name>.blend`, link
+     them with `s.link_asset("assets/hero.blend", "Hero", true)?` (full parent/child hierarchy or
+     collection as editable overrides; master mesh/material edits propagate automatically on reopen).
+  2. Continuous Multi-Camera Shots: keep connected cuts on one timeline and switch angles with
+     `s.shot(baku.Shot { frame, name, camera })?` (dedicated camera per cut; `.glide()` for smooth moves).
+  3. Fast Blocking First: check framing, clearances, and cuts in seconds with `--preset workbench`
+     (or `--preview --views four_angles --rulers`, or `baku.Film { engine: "WORKBENCH", device: "AUTO", ... }`),
+     then switch to `"CYCLES"` for final renders.
+  4. Built-in GPU Physics, `ba edit` & Farm: use native `s.snow()` + `s.snow_look()`, `s.liquid(...)`,
+     `s.couple_snow_liquid(true)`, `o.hair`/`o.cloth`/`o.soft_body`, `ba edit` (`--project .`), and `ba guide farm`.
+
 WORKFLOW (cached compile, atomic rollback on error, multi-file modules & zero-recompile CLI args):
   ba run scene.blood --preset workbench --render out.png   # or --preset wireframe (auto wgpu, CPU fallback)
   ba run scene.blood --render hero.png --spp 32 --device GPU
@@ -29,8 +41,8 @@ WORKFLOW (cached compile, atomic rollback on error, multi-file modules & zero-re
   ba program.run --path scene.blood --render hero.png --device GPU
   CLI args in Blood: baku.arg(k), arg_str(k,d), arg_u32(k,d), arg_i32(k,d), arg_f32(k,d), arg_bool(k,d).
   For Blood language and stdlib syntax, load the `blood` skill (or run `blood guide`).
-  Sibling `.blood` files in a folder share one module scope — call sibling functions directly (do not write `use sibling;`).
-  Stop named sessions with `ba --session NAME session.shutdown` (never `session.close`).
+  Sibling `.blood` files in a folder share one module scope — call sibling functions directly.
+  Stop named sessions with `ba --session NAME session.shutdown`.
   For `ba edit conform`, paths are relative to `--project` (pass `--project .` for cwd-relative paths).
   (Override compiler path via BLOOD=... or BA_BLOOD_BIN=...; expects blood 0.0.23.)
 
@@ -39,7 +51,7 @@ ENTRYPOINT & RETURN-TYPE RULE:
 
   pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
       // Builders (s.box, o.at, m.set_roughness, l.energy) return their handle for chaining.
-      // Bind unused handles with `let _ = ...` or end `run` with `s.lint()?` (returns ()).
+      // Bind unused handles with `let _ = ...` and end `run` with `s.lint()?` (returns ()).
       s.sky(0.08, 0.11, 0.16)?
       let steel = s.material("Steel", baku.pbr(0.76, 0.79, 0.84, 0.94, 0.22))?
       let _ = s.rounded_box("Pedestal", 0.7, 0.7, 0.55, 0.04, 4)?.at(0.0, 0.0, 0.275)?.mat(steel)?
@@ -57,6 +69,7 @@ SCENE (baku.Scene):
   Inventory:   s.scene_info(), s.scene_objects(), s.object(name), s.find_object(name), s.objects(pattern),
                s.find_material(name), s.find_light(name), s.camera(name), s.active_camera(),
                s.materials(), s.lights(), s.cameras(), s.collections(), s.collection(name)
+  Masters:     s.link_asset("assets/hero.blend", "Hero", true)  // editable library override + hierarchy
   Cleanup:     s.object_remove(obj), s.purge_orphans()
   Timeline:    s.frame(f), s.current_frame(), s.frame_range(start, end), s.fps(24)
   Cameras:     s.shot(baku.Shot { frame, name, camera }), s.add_camera(name, cam), s.camera_ex(...),
@@ -94,9 +107,8 @@ SHADER GRAPH (baku.MatGraph & baku.ShaderNode — 134 Cycles nodes):
   // Outputs: g.output("surface", node, "BSDF") / "volume" / "displacement"
   // In-place Principled tweaks: m.set_base_color(r,g,b), m.set_metallic(v), m.set_roughness(v), m.set_emission(...)
 
-BUILT-IN GPU PHYSICS & LOOKDEV RULE:
-  Always use Baku's built-in GPU solvers & optimized materials — never hand-write slow un-gated SSS
-  snow shaders, fake fluid meshes, or hand-rolled snow-fluid interaction/stain masks from scratch:
+BUILT-IN GPU PHYSICS & LOOKDEV:
+  Use Baku's built-in GPU solvers and camera-ray-SSS-gated materials directly:
   s.snow() + s.snow_look(), s.liquid() + baku.liquid(...), s.couple_snow_liquid() / s.snow_liquid_coupling(),
   o.hair() / o.hair_groom() / o.fur_children(), o.cloth() / o.garment() / s.wardrobe(), o.soft_body().
 
@@ -127,11 +139,10 @@ FILM, BEATS, SEQUENCE & RENDER_VIDEO (baku.Film):
   let film = baku.Film { width: 960, height: 540, samples: 32, device: "GPU", shutter: 0.0, denoise: true }
   s.render(film, "hero.png", 0)?
   s.render_exr(film, 0, baku.ExrOptions { denoise: true }, "out.exr")?
-  // Fast preview: engine: "WORKBENCH" | "WIREFRAME" (default "CYCLES") on s.render, s.render_exr
+  // Fast blocking: engine: "WORKBENCH" | "WIREFRAME" (default "CYCLES") on s.render, s.render_exr
   // (scene-linear beauty.{R,G,B,A}), s.contact_sheet, s.render_sequence, s.views; pass device: "AUTO"
-  // (or "GPU") for auto GPU wgpu with parallel CPU fallback, flip to "CYCLES" for final production.
-  // BKU1 0x10 RenderFrame / 0x1a RenderSequence: engine 2 = BLENDER_WORKBENCH, 3 = WIREFRAME
-  // (PNG & scene-linear OPEN_EXR beauty.{R,G,B,A}, isolated ba-frames cache keys).
+  // (or "GPU") for auto GPU wgpu with parallel CPU fallback, switch to "CYCLES" for final production.
+  // BKU1 0x10 RenderFrame / 0x1a RenderSequence: engine 2 = BLENDER_WORKBENCH, 3 = WIREFRAME.
   Film.settings: baku.RenderSettings { glossy_bounces: 48, max_bounces: 64, ... } // this render only
   s.render_settings(baku.RenderSettings { ... })?   // part of the scene: --render and exports too
   s.contact_sheet(film, "sheet.png", baku.ContactSheet { frames: [0, 6, 12], columns: 3 })?
@@ -144,7 +155,7 @@ BUNDLED BLOOD SDK FILES (inspect exact signatures, structs and defaults):
   Installed release: ~/.local/share/baku/current/skills/baku/SKILL.md
                      ~/.local/share/baku/current/bindings/blood/{film,objects,shader,fluid,snow,model,assets,texture,vision,baku}.blood
   Source checkout:   bindings/blood/SKILL.md and bindings/blood/*.blood
-  CLI help:          ba guide shape | materials | shaders | bake | assets | snow | fluid | rig | scene | qa
+  CLI help:          ba guide shape | materials | shaders | bake | assets | snow | fluid | rig | scene | qa | farm
                      ba describe program.run --full
 "##;
 
@@ -374,14 +385,24 @@ CLI:
 More: ba guide materials | snow | assets | shape | all
 "##;
 
-const ASSETS: &str = r##"assets — Blood game-asset import/export, animation & vertex-color modes
+const ASSETS: &str = r##"assets — Linked master assets, game-asset import/export, animation & vertex-color modes
+
+REUSABLE LINKED MASTERS (single source of truth across shots):
+  // Author shared characters, vehicles, props, or sets once in assets/<name>.blend, then link:
+  let parts = s.link_asset("assets/hero.blend", "Hero", true)?
+  let root = parts[0]
+  let _ = root.at(0.0, 0.0, 0.5)?.key_loc(0u32, -1.0, 0.0, 0.5)?.key_loc(24u32, 1.4, 0.0, 0.5)?
+  // `make_override: true` links the full parent/child object hierarchy or collection as editable
+  // local overrides (ready for `.at()`, `.rot()`, `.scale()`, `.key_loc()`, posing) while master
+  // mesh and material edits in `assets/hero.blend` propagate automatically when `shot.blend` reopens.
+  // Pass `make_override: false` for read-only linked set dressing.
 
 IMPORT:
   let prop = s.import_asset("props/crate.glb")?
   let body = prop.part("Body")?
   let _ = prop.at(0.0, 0.2, 0.0)?.rot(0.0, 0.0, 0.0)?.scale(1.0, 1.0, 1.0)?
   s.import_asset auto-detects .blend, .glb/.gltf, .fbx, .obj, .stl, .ply, .usd/.usda and .bvh.
-  Also: s.import_blend(path), s.import_glb(path), s.humanoid(path), s.link_asset(blend_path,name,override).
+  Also: s.import_blend(path), s.import_glb(path), s.humanoid(path), s.link_asset(blend_path, name, make_override).
   Asset parts return ordinary Obj handles usable with materials, clearance, decals and colliders.
 
 EXPORT:
@@ -546,7 +567,15 @@ ASSET INTEROP:
 More: ba guide assets | scene | qa | all
 "##;
 
-const SCENE: &str = r##"scene — Blood scene hierarchy, animation, physics, cameras, lighting & rendering
+const SCENE: &str = r##"scene — Blood scene hierarchy, continuous multi-camera shots, animation, physics, lighting & rendering
+
+ONE CONTINUOUS SCENE PER BEAT (multi-camera cuts & spatial continuity):
+  // Keep connected cuts on one shared scene & timeline; switch angles cleanly with `s.shot`:
+  s.shot(baku.Shot { frame: 0u32, name: "Wide", camera: baku.camera(35.0).at(0.0, -5.0, 1.8).look_at(0.0, 0.0, 0.5) })?
+  s.shot(baku.Shot { frame: 12u32, name: "Close", camera: baku.camera(75.0).at(1.2, -2.6, 1.0).look_at(0.2, 0.0, 0.5) })?
+  // Each cut gets its own dedicated camera bound to its timeline marker (frames 0..11 render Wide,
+  // frames 12+ render Close); chain `.glide()` on the next shot for smooth camera movement.
+  // Link shared heroes/sets via `s.link_asset("assets/hero.blend", "Hero", true)?` (`ba guide assets`).
 
 HIERARCHY & COLLECTIONS
   s.collection(name), s.collections(), s.find_collection(name), c.objects(), c.all_objects()
@@ -594,14 +623,14 @@ GPU PHYSICS (native in ba run / program.run):
   fields: s.force_field(baku.ForceField { ... })?; s.clear_force_fields()?
   Fluid, rain, smoke and snow: ba guide fluid | snow.
 
-RENDERING & OUTPUT
+RENDERING & FAST BLOCKING
+  // Block framing & cuts in seconds with WORKBENCH, then switch engine to "CYCLES" for final:
+  let block = baku.Film { width: 640, height: 360, samples: 1, engine: "WORKBENCH", device: "AUTO" }
+  s.render(block, "workbench.png", 11)?
   let film = baku.Film { width: 960, height: 540, samples: 32, device: "GPU", shutter: 0.0, denoise: true }
   s.render(film, "hero.png", frame)?
   s.render_exr(film, frame, baku.ExrOptions { denoise: true }, "out.exr")?
-  // Fast preview: baku.Film { engine: "WORKBENCH", device: "AUTO", ... } or "WIREFRAME" (default
-  // "CYCLES"; or device: "GPU") on s.render, s.render_exr (scene-linear beauty.{R,G,B,A}),
-  // s.contact_sheet, s.render_sequence, s.views — flip to "CYCLES" for final. BKU1 0x10 RenderFrame /
-  // 0x1a RenderSequence: engine 2 = BLENDER_WORKBENCH, 3 = WIREFRAME (PNG & OPEN_EXR, isolated ba-frames keys).
+  // BKU1 0x10 RenderFrame / 0x1a RenderSequence: engine 2 = BLENDER_WORKBENCH, 3 = WIREFRAME.
   s.render_settings(baku.RenderSettings { glossy_bounces: 48, max_bounces: 64 })?  // bounces, clamps,
       // adaptive threshold, denoise prefilter; part of the scene. Film.settings: one render only
   s.contact_sheet(film, "sheet.png", baku.ContactSheet { frames: [0, 6, 12], columns: 3 })?
@@ -704,13 +733,14 @@ Usage: ba run <program.blood | dir/ | -> [options] [-- key=val ...]
   Compiles Blood 0.0.23 source into a cached plugin, executes `pub fn run(s: baku.Scene)`
   atomically (with rollback on error), appends inline QA, and optionally renders/exports.
   Pass `--session NAME` to reuse a warm `ba-daemon` + warm Cycles worker; stop it with
-  `ba --session NAME session.shutdown` (never `session.close`).
+  `ba --session NAME session.shutdown`.
   For Blood language and stdlib syntax, load the `blood` skill (or run `blood guide`).
+  Block framing, clearances, and multi-camera cuts fast with `--preset workbench` before Cycles.
 
   Multi-file local modules:
     Pass `ba run shot/main.blood` or `ba run ./shot/` to compile sibling `.blood` files
     (e.g. `lib.blood`, `robot.blood`, `scene.blood`) together automatically into one
-    shared module scope — call sibling functions directly (do not write `use sibling;`).
+    shared module scope — call sibling functions directly.
     All local `.blood` files are hashed so editing any module recompiles cleanly.
 
   Typed CLI arguments (zero recompile on parameter tweaks):

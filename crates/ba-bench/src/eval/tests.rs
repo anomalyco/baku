@@ -206,7 +206,7 @@ fn shipped_eval_matrix_toml_parses_and_allows_custom_models() {
 
 #[test]
 fn all_tasks_have_clean_prompts_and_rubrics() {
-    assert_eq!(tasks::ALL_TASKS.len(), 14);
+    assert_eq!(tasks::ALL_TASKS.len(), 15);
     let dir = tempdir().unwrap();
     for spec in tasks::ALL_TASKS {
         let p = tasks::prompt(spec.id, "CPU");
@@ -1140,4 +1140,189 @@ pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
     write_frame("frame_06.png", false);
     let res = tasks::evaluate("builtin-snow-fluid", &ctx, transcript, &eff);
     assert!(res.iter().any(|c| c.name == "motion_diff_0_to_6" && !c.passed));
+}
+
+#[test]
+fn linked_masters_continuity_oracle_is_strict() {
+    use ba_commands::NativeEngine;
+    use ba_core::dom::Kind;
+    use serde_json::json;
+
+    let spec = tasks::find_task("linked-masters-continuity")
+        .expect("linked-masters-continuity registered");
+    assert_eq!(spec.id, "linked-masters-continuity");
+
+    // Blind prompt must not leak internal SDK API names.
+    let prompt = tasks::prompt("linked-masters-continuity", "CPU");
+    for hidden in [
+        "link_asset",
+        "make_override",
+        "s.shot",
+        "baku.Shot",
+        "save_blend_current",
+        "key_loc",
+        "--preset workbench",
+        "IDOverrideLibrary",
+    ] {
+        assert!(
+            !prompt.contains(hidden),
+            "linked-masters-continuity prompt leaked API {hidden:?}"
+        );
+    }
+
+    let dir = tempdir().unwrap();
+    let assets_dir = dir.path().join("assets");
+    fs::create_dir_all(&assets_dir).unwrap();
+    let master_path = assets_dir.join("hero.blend");
+    let master_no_child = assets_dir.join("solo.blend");
+
+    // Build master with Hero -> HeroHead hierarchy.
+    {
+        let mut eng = NativeEngine::new().unwrap();
+        let hero_mesh = eng.create(Kind::Mesh, "HeroMesh").unwrap();
+        let hero = eng.create_object("Hero", Some(hero_mesh)).unwrap();
+        let head_mesh = eng.create(Kind::Mesh, "HeadMesh").unwrap();
+        let head = eng.create_object("HeroHead", Some(head_mesh)).unwrap();
+        eng.set_ptr(head, "parent", Some(hero)).unwrap();
+        eng.file_save_exact(&master_path).unwrap();
+    }
+    // Build master without any child object.
+    {
+        let mut eng = NativeEngine::new().unwrap();
+        let hero_mesh = eng.create(Kind::Mesh, "HeroMesh").unwrap();
+        let _ = eng.create_object("Hero", Some(hero_mesh)).unwrap();
+        eng.file_save_exact(&master_no_child).unwrap();
+    }
+
+    let master_bytes = fs::read(&master_path).unwrap();
+    let master_blend = ba_blend::Blend::parse(&master_bytes).unwrap();
+    let hero_old = master_blend
+        .ids("OB")
+        .find(|v| v.id_name() == "Hero")
+        .unwrap()
+        .old();
+    let head_old = master_blend
+        .ids("OB")
+        .find(|v| v.id_name() == "HeroHead")
+        .unwrap()
+        .old();
+
+    // 1. Real linked+overridden shot passes; appended (copied) shot fails; childless master fails.
+    let shot_linked = dir.path().join("shot_linked.blend");
+    {
+        let mut eng = NativeEngine::new().unwrap();
+        let handles = eng
+            .load_ids_with_source_path(
+                &master_blend,
+                master_path.to_str().unwrap(),
+                "//assets/hero.blend",
+                &[hero_old, head_old],
+                ba_blend::linker::Mode::Override,
+            )
+            .unwrap();
+        let hero = handles[0];
+        let scene = eng.active_scene().unwrap();
+        let master_col = eng.ptr(scene, "master_collection").unwrap().unwrap();
+        for h in &handles {
+            eng.link_object(master_col, *h).unwrap();
+        }
+        // Smooth motion across 0..24 (0.1 m/frame).
+        eng.keyframes_insert(
+            hero,
+            "location",
+            &[(0.0, vec![-1.2, 0.0, 0.5]), (24.0, vec![1.2, 0.0, 0.5])],
+        )
+        .unwrap();
+        // Two distinct marker cameras at frames 0 and 12.
+        let cam_a_d = eng.create(Kind::Camera, "Wide").unwrap();
+        eng.set_json(cam_a_d, "lens", json!(32.0)).unwrap();
+        let cam_a = eng.create_object("Wide", Some(cam_a_d)).unwrap();
+        eng.set_json(cam_a, "location", json!([0.0, -6.0, 2.0])).unwrap();
+        let cam_b_d = eng.create(Kind::Camera, "Close").unwrap();
+        eng.set_json(cam_b_d, "lens", json!(65.0)).unwrap();
+        let cam_b = eng.create_object("Close", Some(cam_b_d)).unwrap();
+        eng.set_json(cam_b, "location", json!([1.0, -2.5, 1.1])).unwrap();
+        let m0 = eng.timeline_marker_new(scene, "Wide", 0).unwrap();
+        eng.set_ptr(m0, "camera", Some(cam_a)).unwrap();
+        let m12 = eng.timeline_marker_new(scene, "Close", 12).unwrap();
+        eng.set_ptr(m12, "camera", Some(cam_b)).unwrap();
+        eng.file_save_exact(&shot_linked).unwrap();
+    }
+
+    let chk = oracle::check_linked_master_override("link", &master_path, &shot_linked, "Hero");
+    assert!(chk.passed, "expected linked override pass: {}", chk.detail);
+
+    let chk_solo =
+        oracle::check_linked_master_override("link", &master_no_child, &shot_linked, "Hero");
+    assert!(!chk_solo.passed, "childless master must fail");
+
+    let shot_copied = dir.path().join("shot_copied.blend");
+    {
+        let mut eng = NativeEngine::new().unwrap();
+        let _ = eng
+            .load_ids_with_source_path(
+                &master_blend,
+                master_path.to_str().unwrap(),
+                "//assets/hero.blend",
+                &[hero_old, head_old],
+                ba_blend::linker::Mode::Append,
+            )
+            .unwrap();
+        eng.file_save_exact(&shot_copied).unwrap();
+    }
+    let chk_copy =
+        oracle::check_linked_master_override("link", &master_path, &shot_copied, "Hero");
+    assert!(!chk_copy.passed, "appended/copied Hero must fail");
+
+    // 2. Continuity & camera cut: smooth passes, teleport fails, same-camera fails.
+    let (cont, cam) = oracle::check_continuity_and_camera_cut(&shot_linked, "Hero", 12, 0.01);
+    assert!(cont.passed, "expected smooth continuity pass: {}", cont.detail);
+    assert!(cam.passed, "expected camera cut pass: {}", cam.detail);
+
+    let shot_teleport = dir.path().join("shot_teleport.blend");
+    {
+        let mut eng = NativeEngine::open(&shot_linked).unwrap();
+        let hero = eng.find(Kind::Object, "Hero").unwrap();
+        eng.keyframes_insert(
+            hero,
+            "location",
+            &[
+                (10.0, vec![-0.2, 0.0, 0.5]),
+                (11.0, vec![-0.1, 0.0, 0.5]),
+                (12.0, vec![0.6, 0.0, 0.5]),
+                (13.0, vec![0.7, 0.0, 0.5]),
+            ],
+        )
+        .unwrap();
+        // Also point frame-12 marker to the same camera as frame 0.
+        let scene = eng.active_scene().unwrap();
+        let cam_a = eng.find(Kind::Object, "Wide").unwrap();
+        for m in eng.collection_items(scene, "timeline_markers").unwrap() {
+            eng.set_ptr(m, "camera", Some(cam_a)).unwrap();
+        }
+        eng.file_save_exact(&shot_teleport).unwrap();
+    }
+    let (cont_bad, cam_bad) =
+        oracle::check_continuity_and_camera_cut(&shot_teleport, "Hero", 12, 0.01);
+    assert!(!cont_bad.passed, "teleport across cut must fail: {}", cont_bad.detail);
+    assert!(!cam_bad.passed, "same camera across cut must fail: {}", cam_bad.detail);
+
+    // 3. Blue -> red pixel shift check (even against a static blue sky background).
+    let write_box = |path: &std::path::Path, fg: [u8; 3]| {
+        let mut img = image::RgbImage::from_pixel(64, 64, image::Rgb([40, 80, 200]));
+        for y in 20..44 {
+            for x in 20..44 {
+                img.put_pixel(x, y, image::Rgb(fg));
+            }
+        }
+        img.save(path).unwrap();
+    };
+    let p_blue = dir.path().join("blue.png");
+    let p_red = dir.path().join("red.png");
+    write_box(&p_blue, [20, 40, 220]);
+    write_box(&p_red, [220, 30, 30]);
+    let shift_ok = oracle::check_png_blue_to_red_shift("shift", &p_blue, &p_red);
+    assert!(shift_ok.passed, "expected blue->red pass: {}", shift_ok.detail);
+    assert!(!oracle::check_png_blue_to_red_shift("shift", &p_blue, &p_blue).passed);
+    assert!(!oracle::check_png_blue_to_red_shift("shift", &p_red, &p_blue).passed);
 }

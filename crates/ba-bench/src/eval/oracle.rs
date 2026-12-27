@@ -1437,3 +1437,627 @@ pub fn cleanup_runtime_daemons_with_tmp(
     #[cfg(not(unix))]
     let _ = tmp_dir;
 }
+
+/// Parse `master_path` and `shot_path` with `ba_blend::Blend::parse` and prove
+/// `root_name` (with at least one parented descendant child in `master_path`) is
+/// linked into `shot_path` via a real `Library` (`LI`) datablock and local
+/// `IDOverrideLibrary` overrides — never copied or appended.
+pub fn check_linked_master_override(
+    name: &str,
+    master_path: &Path,
+    shot_path: &Path,
+    root_name: &str,
+) -> OracleCheck {
+    use std::collections::{HashMap, HashSet, VecDeque};
+
+    let master_bytes = match fs::read(master_path) {
+        Ok(b) => b,
+        Err(e) => return OracleCheck::fail(name, format!("read {}: {e}", master_path.display())),
+    };
+    let shot_bytes = match fs::read(shot_path) {
+        Ok(b) => b,
+        Err(e) => return OracleCheck::fail(name, format!("read {}: {e}", shot_path.display())),
+    };
+    let master = match ba_blend::Blend::parse(&master_bytes) {
+        Ok(b) => b,
+        Err(e) => return OracleCheck::fail(name, format!("parse {}: {e}", master_path.display())),
+    };
+    let shot = match ba_blend::Blend::parse(&shot_bytes) {
+        Ok(b) => b,
+        Err(e) => return OracleCheck::fail(name, format!("parse {}: {e}", shot_path.display())),
+    };
+
+    let Some(master_root) = master
+        .ids("OB")
+        .find(|v| v.ptr("id.lib") == 0 && v.id_name() == root_name)
+    else {
+        return OracleCheck::fail(
+            name,
+            format!("master {} has no local object {root_name:?}", master_path.display()),
+        );
+    };
+
+    // Collect transitive parent -> child hierarchy under `root_name` in the master.
+    let mut children_by_parent: HashMap<u64, Vec<(u64, String)>> = HashMap::new();
+    let mut master_name_by_old: HashMap<u64, String> = HashMap::new();
+    for ob in master.ids("OB") {
+        if ob.ptr("id.lib") != 0 {
+            continue;
+        }
+        master_name_by_old.insert(ob.old(), ob.id_name().to_owned());
+        let parent = ob.ptr("parent");
+        if parent != 0 {
+            children_by_parent
+                .entry(parent)
+                .or_default()
+                .push((ob.old(), ob.id_name().to_owned()));
+        }
+    }
+    let mut expected_parent_name: HashMap<String, String> = HashMap::new();
+    let mut descendants: Vec<String> = Vec::new();
+    let mut seen = HashSet::new();
+    let mut queue = VecDeque::new();
+    seen.insert(master_root.old());
+    queue.push_back(master_root.old());
+    while let Some(p) = queue.pop_front() {
+        let p_name = master_name_by_old.get(&p).cloned().unwrap_or_default();
+        if let Some(kids) = children_by_parent.get(&p) {
+            for (kid_old, kid_name) in kids {
+                if seen.insert(*kid_old) {
+                    expected_parent_name.insert(kid_name.clone(), p_name.clone());
+                    descendants.push(kid_name.clone());
+                    queue.push_back(*kid_old);
+                }
+            }
+        }
+    }
+    if descendants.is_empty() {
+        return OracleCheck::fail(
+            name,
+            format!(
+                "master {} object {root_name:?} has no parented child objects",
+                master_path.display()
+            ),
+        );
+    }
+
+    // Match a `Library` (`LI`) datablock in `shot.blend` resolving to `master_path`.
+    let master_canon = match fs::canonicalize(master_path) {
+        Ok(p) => p,
+        Err(e) => {
+            return OracleCheck::fail(name, format!("canonicalize {}: {e}", master_path.display()));
+        }
+    };
+    let shot_str = shot_path.to_str();
+    let libs: Vec<_> = shot.libraries().collect();
+    let Some(lib) = libs.iter().find(|lib| {
+        let resolved = ba_blend::linked::resolve_library_path(shot_str, &lib.path);
+        fs::canonicalize(&resolved).is_ok_and(|c| c == master_canon)
+    }) else {
+        let found: Vec<&str> = libs.iter().map(|l| l.path.as_str()).collect();
+        return OracleCheck::fail(
+            name,
+            format!(
+                "shot {} has no Library (LI) resolving to {} (found: {found:?})",
+                shot_path.display(),
+                master_path.display()
+            ),
+        );
+    };
+
+    // Index linked reference OB datablocks from `lib` and local override OB datablocks.
+    let mut linked_by_name: HashMap<String, u64> = HashMap::new();
+    let mut override_by_ref: HashMap<u64, (u64, u64)> = HashMap::new(); // ref_old -> (ov_old, parent_old)
+    for ob in shot.ids("OB") {
+        let lib_ptr = ob.ptr("id.lib");
+        if lib_ptr == lib.old {
+            linked_by_name.insert(ob.id_name().to_owned(), ob.old());
+        } else if lib_ptr == 0
+            && let Some(ov) = ob.follow("id.override_library")
+        {
+            let ref_old = ov.ptr("reference");
+            if ref_old != 0 {
+                override_by_ref.insert(ref_old, (ob.old(), ob.ptr("parent")));
+            }
+        }
+    }
+
+    let Some(&linked_root) = linked_by_name.get(root_name) else {
+        return OracleCheck::fail(
+            name,
+            format!("shot {} has no linked reference OB {root_name:?} from {:?}", shot_path.display(), lib.path),
+        );
+    };
+    if !override_by_ref.contains_key(&linked_root) {
+        return OracleCheck::fail(
+            name,
+            format!(
+                "shot {} has linked OB {root_name:?} without a local IDOverrideLibrary override",
+                shot_path.display()
+            ),
+        );
+    }
+
+    for child_name in &descendants {
+        let Some(&linked_child) = linked_by_name.get(child_name) else {
+            return OracleCheck::fail(
+                name,
+                format!("missing linked descendant OB {child_name:?} in {}", shot_path.display()),
+            );
+        };
+        let Some(&(_, ov_parent)) = override_by_ref.get(&linked_child) else {
+            return OracleCheck::fail(
+                name,
+                format!(
+                    "descendant OB {child_name:?} in {} is missing a local IDOverrideLibrary override",
+                    shot_path.display()
+                ),
+            );
+        };
+        if let Some(parent_name) = expected_parent_name.get(child_name)
+            && let Some(&linked_parent) = linked_by_name.get(parent_name)
+            && let Some(&(expected_ov_parent, _)) = override_by_ref.get(&linked_parent)
+            && ov_parent != expected_ov_parent
+        {
+            return OracleCheck::fail(
+                name,
+                format!(
+                    "descendant override {child_name:?} is not parented to override {parent_name:?}"
+                ),
+            );
+        }
+    }
+
+    OracleCheck::pass(
+        name,
+        format!(
+            "real Library link {:?} + local overrides for {root_name:?} and {} descendant(s) {descendants:?}",
+            lib.path,
+            descendants.len()
+        ),
+    )
+}
+
+fn object_world_pos(eng: &mut NativeEngine, obj: ba_core::dom::Handle, frame: i32) -> Result<[f64; 3], String> {
+    eng.frame_set(frame)
+        .map_err(|e| format!("frame_set({frame}): {e}"))?;
+    let mw = eng
+        .get_json(obj, "matrix_world")
+        .map_err(|e| format!("matrix_world at frame {frame}: {e}"))?;
+    let arr = mw
+        .as_array()
+        .ok_or_else(|| format!("matrix_world at frame {frame} is not an array"))?;
+    if arr.len() < 16 {
+        return Err(format!("matrix_world at frame {frame} has {} elements", arr.len()));
+    }
+    Ok([
+        arr[12].as_f64().unwrap_or(0.0),
+        arr[13].as_f64().unwrap_or(0.0),
+        arr[14].as_f64().unwrap_or(0.0),
+    ])
+}
+
+fn vec3_sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn vec3_len(v: [f64; 3]) -> f64 {
+    (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
+}
+
+fn active_marker_camera(eng: &NativeEngine, frame: i32) -> Result<Option<ba_core::dom::Handle>, String> {
+    let scene = eng.active_scene().map_err(|e| format!("active_scene: {e}"))?;
+    let markers = eng
+        .collection_items(scene, "timeline_markers")
+        .map_err(|e| format!("timeline_markers: {e}"))?;
+    let mut eligible: Vec<(i32, usize, ba_core::dom::Handle)> = Vec::new();
+    for (idx, marker) in markers.into_iter().enumerate() {
+        let Ok(Some(cam)) = eng.ptr(marker, "camera") else {
+            continue;
+        };
+        let is_cam = eng
+            .ptr(cam, "data")
+            .ok()
+            .flatten()
+            .is_some_and(|d| eng.kind(d).is_ok_and(|k| k == Kind::Camera));
+        if !is_cam {
+            continue;
+        }
+        let hidden = eng
+            .get_json(cam, "hide_render")
+            .ok()
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if hidden {
+            continue;
+        }
+        let mf = eng
+            .value(marker)
+            .map_err(|e| format!("marker value: {e}"))?
+            .int("frame") as i32;
+        eligible.push((mf, idx, cam));
+    }
+    if eligible.is_empty() {
+        return Ok(None);
+    }
+    eligible.sort_by_key(|&(f, idx, _)| (f, idx));
+    let mut dedup: Vec<(i32, ba_core::dom::Handle)> = Vec::with_capacity(eligible.len());
+    for (f, _, cam) in eligible {
+        if dedup.last().is_some_and(|&(pf, _)| pf == f) {
+            continue;
+        }
+        dedup.push((f, cam));
+    }
+    let pos = dedup.partition_point(|&(f, _)| f <= frame);
+    Ok(Some(if pos == 0 { dedup[0].1 } else { dedup[pos - 1].1 }))
+}
+
+fn read_vec3_prop(eng: &NativeEngine, h: ba_core::dom::Handle, prop: &str) -> [f64; 3] {
+    eng.get_json(h, prop)
+        .ok()
+        .and_then(|v| {
+            let a = v.as_array()?;
+            Some([
+                a.first()?.as_f64()?,
+                a.get(1)?.as_f64()?,
+                a.get(2)?.as_f64()?,
+            ])
+        })
+        .unwrap_or([0.0; 3])
+}
+
+/// Verify smooth, zero-teleport motion of `root_name` across `cut_frame - 2..=cut_frame + 1`
+/// (and non-trivial motion across `0..=24`), plus a real camera switch between
+/// `cut_frame - 1` and `cut_frame`.
+pub fn check_continuity_and_camera_cut(
+    shot_path: &Path,
+    root_name: &str,
+    cut_frame: i32,
+    max_jump_m: f64,
+) -> (OracleCheck, OracleCheck) {
+    let mut eng = match NativeEngine::open(shot_path) {
+        Ok(e) => e,
+        Err(e) => {
+            let msg = format!("open {}: {e}", shot_path.display());
+            return (
+                OracleCheck::fail("continuity_across_cut", msg.clone()),
+                OracleCheck::fail("camera_cut_switch", msg),
+            );
+        }
+    };
+
+    let continuity = (|| -> Result<String, String> {
+        let hero = eng
+            .find(Kind::Object, root_name)
+            .map_err(|e| format!("find {root_name:?}: {e}"))?;
+        let p0 = object_world_pos(&mut eng, hero, 0)?;
+        let p24 = object_world_pos(&mut eng, hero, 24)?;
+        let pm2 = object_world_pos(&mut eng, hero, cut_frame - 2)?;
+        let pm1 = object_world_pos(&mut eng, hero, cut_frame - 1)?;
+        let pc = object_world_pos(&mut eng, hero, cut_frame)?;
+        let pp1 = object_world_pos(&mut eng, hero, cut_frame + 1)?;
+
+        let total = vec3_len(vec3_sub(p24, p0));
+        if total < 0.1 {
+            return Err(format!(
+                "{root_name:?} barely moved across frames 0..24: displacement = {total:.4} m (need >= 0.10 m)"
+            ));
+        }
+        let v_before = vec3_sub(pm1, pm2);
+        let v_cut = vec3_sub(pc, pm1);
+        let v_after = vec3_sub(pp1, pc);
+        let step_cut = vec3_len(v_cut);
+        if step_cut <= 1e-4 {
+            return Err(format!(
+                "{root_name:?} is stationary across cut {}->{}: step = {step_cut:.6} m",
+                cut_frame - 1,
+                cut_frame
+            ));
+        }
+        let v_expected = [
+            0.5 * (v_before[0] + v_after[0]),
+            0.5 * (v_before[1] + v_after[1]),
+            0.5 * (v_before[2] + v_after[2]),
+        ];
+        let jump = vec3_len(vec3_sub(v_cut, v_expected));
+        if jump >= max_jump_m {
+            return Err(format!(
+                "discontinuity across cut {}->{}: {jump:.4} m (>= {max_jump_m:.4} m); p{}={pm2:?} p{}={pm1:?} p{}={pc:?} p{}={pp1:?}",
+                cut_frame - 1,
+                cut_frame,
+                cut_frame - 2,
+                cut_frame - 1,
+                cut_frame,
+                cut_frame + 1,
+            ));
+        }
+        Ok(format!(
+            "smooth motion across {}..{}: total={total:.3} m, cut_step={step_cut:.4} m, discontinuity={jump:.5} m (< {max_jump_m:.4} m)",
+            cut_frame - 2,
+            cut_frame + 1
+        ))
+    })();
+
+    let cam_check = (|| -> Result<String, String> {
+        let f_a = cut_frame - 1;
+        let f_b = cut_frame;
+        let cam_a = active_marker_camera(&eng, f_a)?
+            .ok_or_else(|| format!("no camera-bound timeline marker active at frame {f_a}"))?;
+        let cam_b = active_marker_camera(&eng, f_b)?
+            .ok_or_else(|| format!("no camera-bound timeline marker active at frame {f_b}"))?;
+        let name_a = eng.value(cam_a).map(|v| v.id_name().to_owned()).unwrap_or_default();
+        let name_b = eng.value(cam_b).map(|v| v.id_name().to_owned()).unwrap_or_default();
+        if cam_a == cam_b {
+            return Err(format!(
+                "frames {f_a} and {f_b} resolve to the same camera {name_a:?}"
+            ));
+        }
+        let loc_diff = vec3_len(vec3_sub(
+            read_vec3_prop(&eng, cam_a, "location"),
+            read_vec3_prop(&eng, cam_b, "location"),
+        ));
+        let rot_diff = vec3_len(vec3_sub(
+            read_vec3_prop(&eng, cam_a, "rotation_euler"),
+            read_vec3_prop(&eng, cam_b, "rotation_euler"),
+        ));
+        let lens_of = |c: ba_core::dom::Handle| -> f64 {
+            eng.ptr(c, "data")
+                .ok()
+                .flatten()
+                .and_then(|d| eng.get_json(d, "lens").ok())
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0)
+        };
+        let lens_a = lens_of(cam_a);
+        let lens_b = lens_of(cam_b);
+        let lens_diff = (lens_a - lens_b).abs();
+        if loc_diff <= 0.05 && rot_diff <= 0.02 && lens_diff <= 1.0 {
+            return Err(format!(
+                "cameras {name_a:?} and {name_b:?} have nearly identical pose/lens (dloc={loc_diff:.3}m, drot={rot_diff:.3}rad, dlens={lens_diff:.2}mm)"
+            ));
+        }
+        Ok(format!(
+            "frame {f_a} ({name_a:?}, {lens_a:.1}mm) -> frame {f_b} ({name_b:?}, {lens_b:.1}mm), dloc={loc_diff:.2}m, drot={rot_diff:.2}rad"
+        ))
+    })();
+
+    (
+        match continuity {
+            Ok(msg) => OracleCheck::pass("continuity_across_cut", msg),
+            Err(msg) => OracleCheck::fail("continuity_across_cut", msg),
+        },
+        match cam_check {
+            Ok(msg) => OracleCheck::pass("camera_cut_switch", msg),
+            Err(msg) => OracleCheck::fail("camera_cut_switch", msg),
+        },
+    )
+}
+
+/// Verify that pixels changed between `before_path` and `after_path` shifted from
+/// blue-dominant to red-dominant (immune to static background color such as sky).
+pub fn check_png_blue_to_red_shift(name: &str, before_path: &Path, after_path: &Path) -> OracleCheck {
+    let before = match image::open(before_path) {
+        Ok(img) => img.to_rgb8(),
+        Err(e) => return OracleCheck::fail(name, format!("open {}: {e}", before_path.display())),
+    };
+    let after = match image::open(after_path) {
+        Ok(img) => img.to_rgb8(),
+        Err(e) => return OracleCheck::fail(name, format!("open {}: {e}", after_path.display())),
+    };
+    if before.dimensions() != after.dimensions() {
+        return OracleCheck::fail(
+            name,
+            format!(
+                "dimension mismatch: {:?} vs {:?}",
+                before.dimensions(),
+                after.dimensions()
+            ),
+        );
+    }
+
+    let mut changed = 0usize;
+    let mut sum_rb_before = 0.0f64;
+    let mut sum_rb_after = 0.0f64;
+    let mut blue_before = 0usize;
+    let mut red_before = 0usize;
+    let mut blue_after = 0usize;
+    let mut red_after = 0usize;
+
+    for (pb, pa) in before.pixels().zip(after.pixels()) {
+        let rb = pb[0] as f64 / 255.0;
+        let gb = pb[1] as f64 / 255.0;
+        let bb = pb[2] as f64 / 255.0;
+        let ra = pa[0] as f64 / 255.0;
+        let ga = pa[1] as f64 / 255.0;
+        let ba = pa[2] as f64 / 255.0;
+        let delta = (ra - rb).abs() + (ga - gb).abs() + (ba - bb).abs();
+        if delta > 0.12 {
+            changed += 1;
+            sum_rb_before += rb - bb;
+            sum_rb_after += ra - ba;
+            if bb > rb + 0.08 && bb > gb + 0.03 {
+                blue_before += 1;
+            }
+            if rb > bb + 0.08 && rb > gb + 0.03 {
+                red_before += 1;
+            }
+            if ba > ra + 0.08 && ba > ga + 0.03 {
+                blue_after += 1;
+            }
+            if ra > ba + 0.08 && ra > ga + 0.03 {
+                red_after += 1;
+            }
+        }
+    }
+
+    if changed < 50 {
+        return OracleCheck::fail(
+            name,
+            format!("only {changed} pixels changed after mutating master material (need >= 50)"),
+        );
+    }
+    let mean_rb_before = sum_rb_before / changed as f64;
+    let mean_rb_after = sum_rb_after / changed as f64;
+    if mean_rb_before < -0.08
+        && mean_rb_after > 0.08
+        && blue_before > red_before
+        && red_after > blue_after
+    {
+        OracleCheck::pass(
+            name,
+            format!(
+                "{changed} changed px shifted blue->red: mean(R-B) {mean_rb_before:+.3} -> {mean_rb_after:+.3} (blue {blue_before}->{blue_after}, red {red_before}->{red_after})"
+            ),
+        )
+    } else {
+        OracleCheck::fail(
+            name,
+            format!(
+                "{changed} changed px did not shift blue->red: mean(R-B) {mean_rb_before:+.3} -> {mean_rb_after:+.3} (blue {blue_before}->{blue_after}, red {red_before}->{red_after})"
+            ),
+        )
+    }
+}
+
+/// Mutate `master_path` blue materials to red (restoring the original bytes on drop),
+/// re-render `shot_path` at `frame` via `ba` without touching `shot_path`, and prove
+/// the rendered pixels shifted from blue-dominant to red-dominant.
+#[allow(clippy::too_many_arguments)]
+pub fn check_live_master_propagation(
+    name: &str,
+    work_dir: &Path,
+    tmp_dir: &Path,
+    runtime_dir: &Path,
+    ba_bin: &Path,
+    daemon_bin: &Path,
+    device: &str,
+    master_path: &Path,
+    shot_path: &Path,
+    frame: u32,
+) -> OracleCheck {
+    struct RestoreGuard<'a> {
+        path: &'a Path,
+        bytes: Vec<u8>,
+    }
+    impl Drop for RestoreGuard<'_> {
+        fn drop(&mut self) {
+            let _ = fs::write(self.path, &self.bytes);
+        }
+    }
+
+    let master_bytes = match fs::read(master_path) {
+        Ok(b) => b,
+        Err(e) => return OracleCheck::fail(name, format!("read {}: {e}", master_path.display())),
+    };
+    let shot_bytes = match fs::read(shot_path) {
+        Ok(b) => b,
+        Err(e) => return OracleCheck::fail(name, format!("read {}: {e}", shot_path.display())),
+    };
+    let _restore = RestoreGuard {
+        path: master_path,
+        bytes: master_bytes,
+    };
+
+    let render_dir = tmp_dir.join("oracle_prop_render");
+    let mutate_dir = tmp_dir.join("oracle_prop_mutate");
+    if let Err(e) = fs::create_dir_all(&render_dir).and_then(|_| fs::create_dir_all(&mutate_dir)) {
+        return OracleCheck::fail(name, format!("create oracle temp dirs: {e}"));
+    }
+    let render_script = render_dir.join("main.blood");
+    let mutate_script = mutate_dir.join("main.blood");
+    let before_png = tmp_dir.join("oracle_prop_before.png");
+    let after_png = tmp_dir.join("oracle_prop_after.png");
+
+    let render_src = format!(
+        r#"use baku;
+
+pub fn run(s: baku.Scene) needs {{ baku.Baku }} fails {{ baku.BaError }} {{
+    let out = baku.arg_str("out", "prop.png")
+    let film = baku.Film {{ width: 256u32, height: 192u32, samples: 8u32, device: "{device}" }}
+    s.render(film, out, {frame}u32)?
+}}
+"#
+    );
+    let mutate_src = r#"use baku;
+
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    let out = baku.arg_str("out", "hero.blend")
+    let mats = s.materials()?
+    for m in mats {
+        let c = m.get_base_color()?
+        if c[2] > c[0] {
+            let _ = m.set_base_color(0.95, 0.03, 0.03)?
+        }
+    }
+    s.save_blend_current(out)?
+}
+"#;
+    if let Err(e) = fs::write(&render_script, render_src).and_then(|_| fs::write(&mutate_script, mutate_src)) {
+        return OracleCheck::fail(name, format!("write oracle scripts: {e}"));
+    }
+
+    let run_ba = |args: &[&str]| -> Result<(), String> {
+        let mut cmd = Command::new(ba_bin);
+        cmd.args(args)
+            .current_dir(work_dir)
+            .env("BAKU_RUNTIME_DIR", runtime_dir)
+            .env("BAKU_DAEMON_BIN", daemon_bin)
+            .env("BA_OFFLINE", "1")
+            .env("TMPDIR", tmp_dir)
+            .env("TMP", tmp_dir)
+            .env("TEMP", tmp_dir);
+        if device == "CPU" {
+            cmd.env("BAKU_GPU", "0");
+        }
+        let out = cmd
+            .output()
+            .map_err(|e| format!("spawn {}: {e}", ba_bin.display()))?;
+        if !out.status.success() {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(format!(
+                "ba {} exited {:?}: {stdout}{stderr}",
+                args.join(" "),
+                out.status.code()
+            ));
+        }
+        Ok(())
+    };
+
+    let shot_s = shot_path.to_string_lossy();
+    let master_s = master_path.to_string_lossy();
+    let render_s = render_script.to_string_lossy();
+    let mutate_s = mutate_script.to_string_lossy();
+    let before_arg = format!("out={}", before_png.display());
+    let after_arg = format!("out={}", after_png.display());
+    let master_arg = format!("out={}", master_path.display());
+    let session = "oracle-prop";
+
+    let step_res = (|| -> Result<(), String> {
+        run_ba(&["--session", session, "session.open", "--path", &shot_s])
+            .map_err(|e| format!("open shot (before): {e}"))?;
+        run_ba(&["run", "--session", session, &render_s, "--", &before_arg])
+            .map_err(|e| format!("pre-mutation render: {e}"))?;
+        run_ba(&["--session", session, "session.open", "--path", &master_s])
+            .map_err(|e| format!("open master: {e}"))?;
+        run_ba(&["run", "--session", session, &mutate_s, "--", &master_arg])
+            .map_err(|e| format!("master mutation: {e}"))?;
+        run_ba(&["--session", session, "session.open", "--path", &shot_s])
+            .map_err(|e| format!("reopen shot (after): {e}"))?;
+        run_ba(&["run", "--session", session, &render_s, "--", &after_arg])
+            .map_err(|e| format!("post-mutation render: {e}"))?;
+        Ok(())
+    })();
+    let _ = run_ba(&["--session", session, "session.shutdown"]);
+    if let Err(e) = step_res {
+        return OracleCheck::fail(name, e);
+    }
+
+    match fs::read(shot_path) {
+        Ok(after_shot) if after_shot == shot_bytes => {}
+        Ok(_) => return OracleCheck::fail(name, "shot.blend was unexpectedly modified during propagation check"),
+        Err(e) => return OracleCheck::fail(name, format!("re-read {}: {e}", shot_path.display())),
+    }
+
+    check_png_blue_to_red_shift(name, &before_png, &after_png)
+}

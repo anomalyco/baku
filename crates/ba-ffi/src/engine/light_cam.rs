@@ -1248,13 +1248,86 @@ pub(crate) fn camera_set_ex(ctx: &mut EngineCtx<'_>, cfg: &BaCameraEx) -> Result
     Ok(())
 }
 
-pub(crate) fn shot(ctx: &mut EngineCtx<'_>, frame: u32, name: &str, cam: &BaCamera) -> Result {
-    validate_camera(cam)?;
-    let frame_i = i32::try_from(frame).map_err(|_| crate::invalid("frame outside scene range"))?;
-    let (obj, data) = camera_view(ctx)?;
-    apply_camera_spec(ctx, obj, data, cam)?;
-    let pose = aim(cam.eye, cam.target)?;
-    key_camera_object_transform(ctx, obj, frame, pose.location, pose.rotation)?;
+/// Resolve the active timeline marker camera at `frame` following Blender's
+/// `BKE_scene_camera_switch_find` rule: highest marker frame `<= frame` with a
+/// non-hidden bound camera (ties broken by timeline order), or the earliest
+/// camera-bound marker before the first marker.
+pub(crate) fn marker_camera_for_frame(engine: &NativeEngine, frame: i32) -> Option<Handle> {
+    let scene = engine.active_scene().ok()?;
+    let markers = engine.collection_items(scene, "timeline_markers").ok()?;
+    let mut eligible: Vec<(i32, usize, Handle)> = Vec::new();
+    for (index, marker) in markers.into_iter().enumerate() {
+        let Ok(Some(cam)) = engine.ptr(marker, "camera") else {
+            continue;
+        };
+        if !is_camera_object(engine, cam) {
+            continue;
+        }
+        let hidden = engine
+            .get_json(cam, "hide_render")
+            .ok()
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if hidden {
+            continue;
+        }
+        let marker_frame = engine
+            .value(marker)
+            .ok()
+            .map(|v| v.int("frame") as i32)?;
+        eligible.push((marker_frame, index, cam));
+    }
+    if eligible.is_empty() {
+        return None;
+    }
+    eligible.sort_by_key(|&(f, idx, _)| (f, idx));
+    let mut dedup: Vec<(i32, Handle)> = Vec::with_capacity(eligible.len());
+    for (f, _, cam) in eligible {
+        if dedup.last().is_some_and(|&(prev_f, _)| prev_f == f) {
+            continue;
+        }
+        dedup.push((f, cam));
+    }
+    let idx = dedup.partition_point(|&(f, _)| f <= frame);
+    Some(if idx == 0 {
+        dedup[0].1
+    } else {
+        dedup[idx - 1].1
+    })
+}
+
+fn camera_data_of(ctx: &EngineCtx<'_>, obj: Handle) -> Result<Handle> {
+    ctx.engine
+        .ptr(obj, "data")
+        .map_err(shim_err)?
+        .ok_or_else(|| crate::invalid("camera object has no data"))
+}
+
+fn create_shot_camera(
+    ctx: &mut EngineCtx<'_>,
+    frame: u32,
+    name: &str,
+) -> Result<(Handle, Handle)> {
+    let base_name = if name.is_empty() {
+        format!("ShotCamera_{frame}")
+    } else if ctx.engine.find(Kind::Object, name).is_ok() {
+        format!("Camera_{name}")
+    } else {
+        name.to_owned()
+    };
+    let data = ctx
+        .engine
+        .create(Kind::Camera, &base_name)
+        .map_err(shim_err)?;
+    let cam_name = read_id_name(ctx.engine, data);
+    let obj = ctx
+        .engine
+        .create_object(&cam_name, Some(data))
+        .map_err(shim_err)?;
+    Ok((obj, data))
+}
+
+fn key_camera_optics(ctx: &mut EngineCtx<'_>, data: Handle, frame: u32, cam: &BaCamera) -> Result {
     let f = f64::from(frame);
     ctx.engine
         .keyframes_insert(data, "lens", &[(f, vec![cam.lens_mm])])
@@ -1265,6 +1338,103 @@ pub(crate) fn shot(ctx: &mut EngineCtx<'_>, frame: u32, name: &str, cam: &BaCame
     ctx.engine
         .keyframes_insert(data, "dof.aperture_fstop", &[(f, vec![cam.fstop])])
         .map_err(shim_err)?;
+    Ok(())
+}
+
+fn seed_camera_keys_at_current_pose(
+    ctx: &mut EngineCtx<'_>,
+    obj: Handle,
+    data: Handle,
+    frame: u32,
+) -> Result {
+    let loc = get_vec3(ctx.engine, obj, "location")?;
+    let rot = get_vec3(ctx.engine, obj, "rotation_euler")?;
+    let lens = get_f32(ctx.engine, data, "lens")?;
+    let focus_m = get_f32(ctx.engine, data, "dof.focus_distance").unwrap_or(0.0);
+    let fstop = get_f32(ctx.engine, data, "dof.aperture_fstop").unwrap_or(0.0);
+    key_camera_object_transform(ctx, obj, frame, loc, rot)?;
+    let f = f64::from(frame);
+    ctx.engine
+        .keyframes_insert(data, "lens", &[(f, vec![lens])])
+        .map_err(shim_err)?;
+    ctx.engine
+        .keyframes_insert(data, "dof.focus_distance", &[(f, vec![focus_m])])
+        .map_err(shim_err)?;
+    ctx.engine
+        .keyframes_insert(data, "dof.aperture_fstop", &[(f, vec![fstop])])
+        .map_err(shim_err)?;
+    Ok(())
+}
+
+pub(crate) fn shot(ctx: &mut EngineCtx<'_>, frame: u32, name: &str, cam: &BaCamera) -> Result {
+    validate_camera(cam)?;
+    let frame_i = i32::try_from(frame).map_err(|_| crate::invalid("frame outside scene range"))?;
+    let scene = ctx.engine.active_scene().map_err(shim_err)?;
+    let existing_markers = ctx
+        .engine
+        .collection_items(scene, "timeline_markers")
+        .map_err(shim_err)?;
+    let mut same_frame_markers: Vec<(Handle, Option<Handle>)> = Vec::new();
+    let mut other_camera_markers: Vec<(i32, Handle)> = Vec::new();
+    for marker in existing_markers {
+        let marker_frame = ctx.engine.value(marker).map_err(shim_err)?.int("frame") as i32;
+        let bound_cam = ctx
+            .engine
+            .ptr(marker, "camera")
+            .map_err(shim_err)?
+            .filter(|&h| is_camera_object(ctx.engine, h));
+        if marker_frame == frame_i {
+            same_frame_markers.push((marker, bound_cam));
+        } else if let Some(cam_h) = bound_cam {
+            other_camera_markers.push((marker_frame, cam_h));
+        }
+    }
+
+    let (obj, data) = if cam.continuous == 1 {
+        // Glide: animate the preceding shot's camera smoothly into this frame.
+        let prev = other_camera_markers
+            .iter()
+            .filter(|&&(f, _)| f < frame_i)
+            .max_by_key(|&&(f, _)| f)
+            .or_else(|| other_camera_markers.iter().min_by_key(|&&(f, _)| f))
+            .copied();
+        let (obj, data) = if let Some((prev_f, prev_cam)) = prev {
+            let prev_data = camera_data_of(ctx, prev_cam)?;
+            // Ensure the preceding cut has a keyframe anchor at `prev_f` so the glide
+            // interpolates cleanly from the previous shot's pose.
+            if prev_f >= 0 {
+                let has_adt = ctx.engine.ptr(prev_cam, "adt").map_err(shim_err)?.is_some();
+                if !has_adt {
+                    seed_camera_keys_at_current_pose(ctx, prev_cam, prev_data, prev_f as u32)?;
+                }
+            }
+            (prev_cam, prev_data)
+        } else {
+            camera_view(ctx)?
+        };
+        apply_camera_spec(ctx, obj, data, cam)?;
+        let pose = aim(cam.eye, cam.target)?;
+        key_camera_object_transform(ctx, obj, frame, pose.location, pose.rotation)?;
+        key_camera_optics(ctx, data, frame, cam)?;
+        (obj, data)
+    } else {
+        // Hard cut: dedicate a crisp camera to each cut so adjacent shots never drift
+        // or interpolate across the cut boundary.
+        let same_cam_exclusive = same_frame_markers.iter().find_map(|&(_, bound)| {
+            bound.filter(|&c| !other_camera_markers.iter().any(|&(_, oc)| oc == c))
+        });
+        let (obj, data) = if let Some(existing_cam) = same_cam_exclusive {
+            (existing_cam, camera_data_of(ctx, existing_cam)?)
+        } else if other_camera_markers.is_empty() {
+            camera_view(ctx)?
+        } else {
+            create_shot_camera(ctx, frame, name)?
+        };
+        apply_camera_spec(ctx, obj, data, cam)?;
+        (obj, data)
+    };
+    let _ = data;
+
     let effective = if cam.shutter_open != 0.0 || cam.shutter_close != 0.0 {
         cam.shutter_close - cam.shutter_open
     } else {
@@ -1273,18 +1443,11 @@ pub(crate) fn shot(ctx: &mut EngineCtx<'_>, frame: u32, name: &str, cam: &BaCame
     if effective > 0.0 {
         camera_set_shutter(ctx, effective)?;
     }
-    let scene = ctx.engine.active_scene().map_err(shim_err)?;
-    let markers = ctx
-        .engine
-        .collection_items(scene, "timeline_markers")
-        .map_err(shim_err)?;
-    for marker in markers {
-        let marker_frame = ctx.engine.value(marker).map_err(shim_err)?.int("frame");
-        if marker_frame == i64::from(frame_i) {
-            ctx.engine
-                .timeline_marker_remove(scene, marker)
-                .map_err(shim_err)?;
-        }
+
+    for (marker, _) in same_frame_markers {
+        ctx.engine
+            .timeline_marker_remove(scene, marker)
+            .map_err(shim_err)?;
     }
     let marker = ctx
         .engine
@@ -1293,6 +1456,13 @@ pub(crate) fn shot(ctx: &mut EngineCtx<'_>, frame: u32, name: &str, cam: &BaCame
     ctx.engine
         .set_ptr(marker, "camera", Some(obj))
         .map_err(shim_err)?;
+
+    // Keep `scene.camera` aligned with the marker active at the current scene frame.
+    let current_frame = ctx.engine.frame();
+    if let Some(active_cam) = marker_camera_for_frame(ctx.engine, current_frame) {
+        let _ = ctx.engine.set_ptr(scene, "camera", Some(active_cam));
+    }
+
     ctx.mark_edited();
     Ok(())
 }

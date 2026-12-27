@@ -1522,6 +1522,467 @@ fn direct_engine_link_asset_with_override() {
 }
 
 #[test]
+fn direct_engine_link_asset_master_propagation_and_multi_camera_cuts() {
+    let temp = tempfile::tempdir().unwrap();
+    let assets_dir = temp.path().join("assets");
+    std::fs::create_dir_all(&assets_dir).unwrap();
+    let hero_path = assets_dir.join("hero.blend");
+    let shot_path = temp.path().join("shot.blend");
+
+    let build_master = |color: [f32; 3], dims: [f32; 3], mat_name: &str| {
+        let mut eng = NativeEngine::new().unwrap();
+        let mut overlay = EngineOverlay::default();
+        let c_hero = CString::new(hero_path.to_str().unwrap()).unwrap();
+        let c_mat = CString::new(mat_name).unwrap();
+        eng.defer_edit_no_flush(|engine| {
+            let _ = ba_ffi::with_engine_scene_overlay(engine, &mut overlay, |s| unsafe {
+                let mut mat_id = 0u32;
+                let mut pbr: BaPbr = std::mem::zeroed();
+                pbr.base_color = color;
+                pbr.roughness = 0.35;
+                pbr.ior = 1.45;
+                pbr.specular = 0.5;
+                ok(ba_scene_pbr(s, c_mat.as_ptr(), &pbr, &mut mat_id), "master pbr");
+
+                let mut hero_id = 0u32;
+                ok(
+                    ba_scene_primitive(
+                        s,
+                        c"Hero".as_ptr(),
+                        0,
+                        dims[0],
+                        dims[1],
+                        dims[2],
+                        0,
+                        &mut hero_id,
+                    ),
+                    "master hero primitive",
+                );
+                ok(ba_scene_assign(s, hero_id, mat_id), "assign master material");
+                ok(ba_scene_save_blend(s, c_hero.as_ptr()), "save hero.blend");
+            });
+            Ok(())
+        })
+        .unwrap();
+    };
+
+    // 1. Author initial master: blue 1x1x1 Hero.
+    build_master([0.05, 0.15, 0.92], [1.0, 1.0, 1.0], "HeroBlue");
+
+    // 2. Author shot.blend linking Hero with override, animating across frames 0..24,
+    //    and defining two distinct camera cuts via ba_scene_shot (frame 0 Wide, frame 12 Close).
+    {
+        let mut eng = NativeEngine::new().unwrap();
+        let mut overlay = EngineOverlay::default();
+        let c_hero = CString::new(hero_path.to_str().unwrap()).unwrap();
+        let c_shot = CString::new(shot_path.to_str().unwrap()).unwrap();
+        eng.defer_edit_no_flush(|engine| {
+            let _ = ba_ffi::with_engine_scene_overlay(engine, &mut overlay, |s| unsafe {
+                ok(ba_scene_sky(s, 0.12, 0.14, 0.18), "sky");
+                let mut linked_ids = [0u32; 8];
+                let mut linked_len = 0usize;
+                ok(
+                    ba_scene_link_asset(
+                        s,
+                        c_hero.as_ptr(),
+                        c"Hero".as_ptr(),
+                        1,
+                        linked_ids.as_mut_ptr(),
+                        linked_ids.len(),
+                        &mut linked_len,
+                    ),
+                    "link Hero override",
+                );
+                assert_eq!(linked_len, 1);
+                let hero_id = linked_ids[0];
+                // Animate Hero smoothly from x = -1.0 (frame 0) to x = 1.4 (frame 24).
+                ok(ba_scene_pose(s, hero_id, 3, 0, -1.0, 0.0, 0.5), "key f0");
+                ok(ba_scene_pose(s, hero_id, 3, 24, 1.4, 0.0, 0.5), "key f24");
+
+                let cam_wide = BaCamera {
+                    eye: [0.0, -5.5, 2.0],
+                    target: [0.0, 0.0, 0.5],
+                    lens_mm: 35.0,
+                    focus_m: 0.0,
+                    fstop: 0.0,
+                    shutter: 0.0,
+                    shutter_open: 0.0,
+                    shutter_close: 0.0,
+                    continuous: 0,
+                };
+                let cam_close = BaCamera {
+                    eye: [0.4, -2.6, 0.9],
+                    target: [0.2, 0.0, 0.5],
+                    lens_mm: 75.0,
+                    focus_m: 0.0,
+                    fstop: 0.0,
+                    shutter: 0.0,
+                    shutter_open: 0.0,
+                    shutter_close: 0.0,
+                    continuous: 0,
+                };
+                ok(ba_scene_shot(s, 0, c"Wide".as_ptr(), &cam_wide), "shot Wide");
+                ok(ba_scene_shot(s, 12, c"Close".as_ptr(), &cam_close), "shot Close");
+                ok(ba_scene_save_blend(s, c_shot.as_ptr()), "save shot.blend");
+            });
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    let render_workbench = |scene: u64, frame: u32, out_png: &std::path::Path| -> image::RgbImage {
+        let c_png = CString::new(out_png.to_str().unwrap()).unwrap();
+        let film = BaFilm {
+            width: 96,
+            height: 72,
+            samples: 1,
+            columns: 0,
+            shutter: 0.0,
+        };
+        unsafe {
+            ok(
+                ba_scene_set_render_engine(scene, c"WORKBENCH".as_ptr()),
+                "set workbench",
+            );
+            ok(
+                ba_scene_render_ex(
+                    scene,
+                    &film,
+                    c"CPU".as_ptr(),
+                    [frame].as_ptr(),
+                    1,
+                    0,
+                    c_png.as_ptr(),
+                ),
+                "render workbench",
+            );
+        }
+        image::open(out_png).unwrap().to_rgb8()
+    };
+
+    let dominant_rgb = |img: &image::RgbImage| -> (f64, f64, f64) {
+        let (mut r_sum, mut g_sum, mut b_sum, mut count) = (0.0, 0.0, 0.0, 0usize);
+        for px in img.pixels() {
+            // Focus on strongly saturated hero pixels (excluding neutral grey/dark background).
+            let r = px[0] as f64 / 255.0;
+            let g = px[1] as f64 / 255.0;
+            let b = px[2] as f64 / 255.0;
+            let sat = r.max(g).max(b) - r.min(g).min(b);
+            if sat > 0.18 {
+                r_sum += r;
+                g_sum += g;
+                b_sum += b;
+                count += 1;
+            }
+        }
+        assert!(count > 20, "expected visible saturated Hero pixels, got {count}");
+        (r_sum / count as f64, g_sum / count as f64, b_sum / count as f64)
+    };
+
+    // 3. Reopen shot.blend before editing master: verify blue pixels + multi-camera cut.
+    let c_shot = CString::new(shot_path.to_str().unwrap()).unwrap();
+    {
+        let mut s = 0u64;
+        unsafe { ok(ba_scene_open_native(c_shot.as_ptr(), &mut s), "open shot before") };
+        let img11 = render_workbench(s, 11, &temp.path().join("before_f11.png"));
+        let img12 = render_workbench(s, 12, &temp.path().join("before_f12.png"));
+        let (r, _, b) = dominant_rgb(&img12);
+        assert!(b > r + 0.15, "before master edit expected blue Hero, got r={r:.3} b={b:.3}");
+        assert_ne!(
+            img11.as_raw(),
+            img12.as_raw(),
+            "camera cut between frame 11 and frame 12 must produce distinct renders"
+        );
+        unsafe { ok(ba_scene_free(s), "free shot before") };
+    }
+
+    // 4. Edit & re-save assets/hero.blend ONLY (red material + 2.2x1.0x1.6 geometry)
+    //    WITHOUT touching shot.blend!
+    build_master([0.95, 0.05, 0.05], [2.2, 1.0, 1.6], "HeroRed");
+
+    // 5. Reopen shot.blend and verify material propagation, mesh geometry propagation,
+    //    local override animation preservation, and multi-camera cut preservation.
+    {
+        let mut engine = NativeEngine::open(&shot_path).unwrap();
+        let mut overlay = EngineOverlay::default();
+
+        // Check mesh geometry updated to 2.2 x 1.0 x 1.6!
+        let hero_h = engine.find(Kind::Object, "Hero").unwrap();
+        let mesh_h = engine.ptr(hero_h, "data").unwrap().unwrap();
+        let geom = engine.mesh_geometry(mesh_h).unwrap();
+        let mut min = [f32::INFINITY; 3];
+        let mut max = [f32::NEG_INFINITY; 3];
+        for p in &geom.positions {
+            for a in 0..3 {
+                min[a] = min[a].min(p[a]);
+                max[a] = max[a].max(p[a]);
+            }
+        }
+        assert!(
+            ((max[0] - min[0]) - 2.2).abs() < 1e-3
+                && ((max[1] - min[1]) - 1.0).abs() < 1e-3
+                && ((max[2] - min[2]) - 1.6).abs() < 1e-3,
+            "mesh geometry did not propagate from updated master: extent = {:?}",
+            [max[0] - min[0], max[1] - min[1], max[2] - min[2]]
+        );
+
+        // Check local override animation preserved across frames 0, 11, 12, 24!
+        let pos_at = |eng: &mut NativeEngine, ov: &mut EngineOverlay, frame: u32| -> [f32; 3] {
+            let snap = export_scene_snapshot(eng, ov, frame);
+            let e = snapshot_entity_named(&snap, "Hero").expect("Hero entity in snapshot");
+            [e.transform[3], e.transform[7], e.transform[11]]
+        };
+        let p0 = pos_at(&mut engine, &mut overlay, 0);
+        let p11 = pos_at(&mut engine, &mut overlay, 11);
+        let p12 = pos_at(&mut engine, &mut overlay, 12);
+        let p24 = pos_at(&mut engine, &mut overlay, 24);
+        assert!(
+            (p0[0] - (-1.0)).abs() < 1e-2 && (p24[0] - 1.4).abs() < 1e-2,
+            "local override animation lost on master reload: p0={p0:?} p24={p24:?}"
+        );
+        assert!(
+            p11[0] > p0[0] && p12[0] > p11[0] && p24[0] > p12[0],
+            "expected smooth monotonic Hero motion across cut: p0={p0:?} p11={p11:?} p12={p12:?} p24={p24:?}"
+        );
+
+        // Check multi-camera cut between frame 11 (Wide) and frame 12 (Close)!
+        let snap11 = export_scene_snapshot(&mut engine, &mut overlay, 11);
+        let snap12 = export_scene_snapshot(&mut engine, &mut overlay, 12);
+        let cam11 = snap11.render_settings().camera;
+        let cam12 = snap12.render_settings().camera;
+        assert_ne!(
+            cam11, cam12,
+            "expected distinct active cameras at frame 11 vs frame 12"
+        );
+        let c11 = snap11.camera(cam11).unwrap();
+        let c12 = snap12.camera(cam12).unwrap();
+        assert!(
+            (c11.lens_mm - 35.0).abs() < 1e-2 && (c12.lens_mm - 75.0).abs() < 1e-2,
+            "expected Wide (35mm) at f11 and Close (75mm) at f12, got {} vs {}",
+            c11.lens_mm,
+            c12.lens_mm
+        );
+    }
+
+    // Check rendered pixels shifted from blue-dominant to red-dominant!
+    {
+        let mut s = 0u64;
+        unsafe { ok(ba_scene_open_native(c_shot.as_ptr(), &mut s), "open shot after") };
+        let img11 = render_workbench(s, 11, &temp.path().join("after_f11.png"));
+        let img12 = render_workbench(s, 12, &temp.path().join("after_f12.png"));
+        let (r, _, b) = dominant_rgb(&img12);
+        assert!(
+            r > b + 0.15,
+            "after master edit expected red Hero without editing shot.blend, got r={r:.3} b={b:.3}"
+        );
+        assert_ne!(img11.as_raw(), img12.as_raw());
+        unsafe { ok(ba_scene_free(s), "free shot after") };
+    }
+}
+
+#[test]
+fn direct_engine_link_asset_parent_hierarchy_and_editable_overrides() {
+    let temp = tempfile::tempdir().unwrap();
+    let truck_path = temp.path().join("truck.blend");
+    let shot_path = temp.path().join("truck_shot.blend");
+
+    // 1. Build a multi-level parented master assembly: Truck -> Cab -> Headlight, Truck -> Wheel_FL.
+    let build_truck = |cab_color: [f32; 3], wheel_scale: f32| {
+        let mut eng = NativeEngine::new().unwrap();
+        let mut overlay = EngineOverlay::default();
+        let c_truck = CString::new(truck_path.to_str().unwrap()).unwrap();
+        eng.defer_edit_no_flush(|engine| {
+            let _ = ba_ffi::with_engine_scene_overlay(engine, &mut overlay, |s| unsafe {
+                let mut cab_mat = 0u32;
+                let mut pbr: BaPbr = std::mem::zeroed();
+                pbr.base_color = cab_color;
+                pbr.roughness = 0.3;
+                pbr.ior = 1.45;
+                pbr.specular = 0.5;
+                ok(ba_scene_pbr(s, c"CabPaint".as_ptr(), &pbr, &mut cab_mat), "cab pbr");
+
+                let (mut truck, mut cab, mut headlight, mut wheel) = (0u32, 0u32, 0u32, 0u32);
+                ok(
+                    ba_scene_primitive(s, c"Truck".as_ptr(), 0, 2.0, 4.0, 0.5, 0, &mut truck),
+                    "Truck root",
+                );
+                ok(
+                    ba_scene_primitive(s, c"Cab".as_ptr(), 0, 1.8, 1.6, 1.2, 0, &mut cab),
+                    "Cab child",
+                );
+                ok(ba_scene_assign(s, cab, cab_mat), "assign cab mat");
+                ok(ba_scene_parent(s, cab, truck), "parent Cab -> Truck");
+                ok(ba_scene_pose(s, cab, 0, 0, 0.0, 1.0, 0.85), "position Cab");
+
+                ok(
+                    ba_scene_primitive(s, c"Headlight".as_ptr(), 0, 0.2, 0.2, 0.2, 0, &mut headlight),
+                    "Headlight grandchild",
+                );
+                ok(ba_scene_parent(s, headlight, cab), "parent Headlight -> Cab");
+                ok(ba_scene_pose(s, headlight, 0, 0, 0.7, 0.85, 0.0), "position Headlight");
+
+                ok(
+                    ba_scene_primitive(
+                        s,
+                        c"Wheel_FL".as_ptr(),
+                        0,
+                        0.4 * wheel_scale,
+                        0.8 * wheel_scale,
+                        0.8 * wheel_scale,
+                        0,
+                        &mut wheel,
+                    ),
+                    "Wheel_FL child",
+                );
+                ok(ba_scene_parent(s, wheel, truck), "parent Wheel_FL -> Truck");
+                ok(ba_scene_pose(s, wheel, 0, 0, -1.0, 1.2, -0.2), "position Wheel_FL");
+
+                ok(ba_scene_save_blend(s, c_truck.as_ptr()), "save truck.blend");
+            });
+            Ok(())
+        })
+        .unwrap();
+    };
+    build_truck([0.08, 0.22, 0.85], 1.0);
+
+    // 2. Link "Truck" with make_override = true: must bring in ALL 4 hierarchy objects,
+    //    keep "Truck" at index 0, and allow moving/rotating/keyframing every returned handle
+    //    and every object from s.objects("*") with ZERO "linked datablock" errors!
+    {
+        let mut eng = NativeEngine::new().unwrap();
+        let mut overlay = EngineOverlay::default();
+        let c_truck = CString::new(truck_path.to_str().unwrap()).unwrap();
+        let c_shot = CString::new(shot_path.to_str().unwrap()).unwrap();
+        eng.defer_edit_no_flush(|engine| {
+            let _ = ba_ffi::with_engine_scene_overlay(engine, &mut overlay, |s| unsafe {
+                let mut linked_ids = [0u32; 16];
+                let mut linked_len = 0usize;
+                ok(
+                    ba_scene_link_asset(
+                        s,
+                        c_truck.as_ptr(),
+                        c"Truck".as_ptr(),
+                        1,
+                        linked_ids.as_mut_ptr(),
+                        linked_ids.len(),
+                        &mut linked_len,
+                    ),
+                    "link Truck hierarchy override",
+                );
+                assert_eq!(
+                    linked_len, 4,
+                    "linking parent OB Truck must include Truck + Cab + Headlight + Wheel_FL"
+                );
+                let names: Vec<String> = (0..linked_len)
+                    .map(|i| object_name(s, linked_ids[i]))
+                    .collect();
+                assert_eq!(names[0], "Truck", "requested root Truck must be first: {names:?}");
+                for expected in ["Cab", "Headlight", "Wheel_FL"] {
+                    assert!(
+                        names.iter().any(|n| n == expected),
+                        "missing descendant {expected} in linked hierarchy: {names:?}"
+                    );
+                }
+
+                // Move & animate Truck root AND spin Wheel_FL: zero "linked datablock" errors!
+                let truck_id = linked_ids[0];
+                let wheel_id = linked_ids
+                    .iter()
+                    .copied()
+                    .take(linked_len)
+                    .find(|&id| object_name(s, id) == "Wheel_FL")
+                    .unwrap();
+                ok(ba_scene_pose(s, truck_id, 0, 0, 10.0, 2.0, 0.0), "move Truck .at");
+                ok(ba_scene_pose(s, truck_id, 3, 0, 10.0, 2.0, 0.0), "key_loc Truck f0");
+                ok(ba_scene_pose(s, truck_id, 3, 24, 22.0, 2.0, 0.0), "key_loc Truck f24");
+                ok(ba_scene_pose(s, wheel_id, 4, 0, 0.0, 0.0, 0.0), "key_rot Wheel f0");
+                ok(ba_scene_pose(s, wheel_id, 4, 24, std::f32::consts::TAU, 0.0, 0.0), "key_rot Wheel f24");
+
+                // Also verify ba_scene_objects("*") returns ONLY editable scene objects (no hidden linked shadows).
+                let mut all_ids = [0u32; 32];
+                let mut all_len = 0usize;
+                ok(
+                    ba_scene_objects(s, c"*".as_ptr(), all_ids.as_mut_ptr(), all_ids.len(), &mut all_len),
+                    "scene_objects *",
+                );
+                let truck_matches: Vec<u32> = all_ids[..all_len]
+                    .iter()
+                    .copied()
+                    .filter(|&id| object_name(s, id) == "Truck")
+                    .collect();
+                assert_eq!(
+                    truck_matches.len(),
+                    1,
+                    "scene_objects must not expose duplicate read-only linked shadow of Truck"
+                );
+                ok(ba_scene_pose(s, truck_matches[0], 1, 0, 0.0, 0.0, 0.1), "rot Truck from scene_objects");
+
+                ok(ba_scene_save_blend(s, c_shot.as_ptr()), "save truck_shot.blend");
+            });
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    // 3. Edit truck.blend ONLY (resize Wheel_FL to 2x and change Cab paint to red),
+    //    reopen truck_shot.blend, and verify child geometry updated AND hierarchy moved together!
+    build_truck([0.92, 0.06, 0.06], 2.0);
+    {
+        let mut engine = NativeEngine::open(&shot_path).unwrap();
+        let mut overlay = EngineOverlay::default();
+
+        // Verify reopening did not duplicate local override objects across the hierarchy.
+        for expected in ["Truck", "Cab", "Headlight", "Wheel_FL"] {
+            let local_count = engine
+                .items(Kind::Object)
+                .into_iter()
+                .filter(|&h| {
+                    engine
+                        .value(h)
+                        .is_ok_and(|v| v.ptr("id.lib") == 0 && v.id_name() == expected)
+                })
+                .count();
+            assert_eq!(
+                local_count, 1,
+                "expected exactly 1 local override for {expected} after reopen, got {local_count}"
+            );
+        }
+
+        // Check grandchild Headlight world position follows animated Truck root at frame 0 & frame 24!
+        let snap0 = export_scene_snapshot(&mut engine, &mut overlay, 0);
+        let snap24 = export_scene_snapshot(&mut engine, &mut overlay, 24);
+        let truck0 = snapshot_entity_named(&snap0, "Truck").expect("Truck f0");
+        let truck24 = snapshot_entity_named(&snap24, "Truck").expect("Truck f24");
+        let hl0 = snapshot_entity_named(&snap0, "Headlight").expect("Headlight f0");
+        let hl24 = snapshot_entity_named(&snap24, "Headlight").expect("Headlight f24");
+        assert!((truck0.transform[3] - 10.0).abs() < 1e-2, "Truck f0 x={}", truck0.transform[3]);
+        assert!((truck24.transform[3] - 22.0).abs() < 1e-2, "Truck f24 x={}", truck24.transform[3]);
+        assert!(
+            ((hl24.transform[3] - hl0.transform[3]) - 12.0).abs() < 1e-2,
+            "Headlight must travel +12m with parent Truck: f0={} f24={}",
+            hl0.transform[3],
+            hl24.transform[3]
+        );
+
+        // Check Wheel_FL mesh updated to 2x size from edited master without editing truck_shot.blend!
+        let wheel_h = engine.find(Kind::Object, "Wheel_FL").unwrap();
+        let wheel_mesh = engine.ptr(wheel_h, "data").unwrap().unwrap();
+        let geom = engine.mesh_geometry(wheel_mesh).unwrap();
+        let mut min_x = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        for p in &geom.positions {
+            min_x = min_x.min(p[0]);
+            max_x = max_x.max(p[0]);
+        }
+        assert!(
+            ((max_x - min_x) - 0.8).abs() < 1e-3,
+            "expected updated 2x Wheel_FL width 0.8, got {}",
+            max_x - min_x
+        );
+    }
+}
+
+#[test]
 fn direct_engine_atomic_rollback_is_byte_identical() {
     let mut engine = NativeEngine::new().unwrap();
     let cube = cube_geometry();
