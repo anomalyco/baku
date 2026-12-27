@@ -284,16 +284,91 @@ pub(super) fn skills_link(prefix: &Path) -> Result<()> {
             "Refusing to replace unrelated {}",
             path.display()
         );
-        return Ok(());
+    } else {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, path)?;
+        #[cfg(windows)]
+        {
+            let stage = tempfile::tempdir_in(prefix)?;
+            let link = stage.path().join("skills");
+            junction::create(target, &link)?;
+            fs::rename(link, path)?;
+        }
     }
     #[cfg(unix)]
-    std::os::unix::fs::symlink(target, path)?;
-    #[cfg(windows)]
-    {
-        let stage = tempfile::tempdir_in(prefix)?;
-        let link = stage.path().join("skills");
-        junction::create(target, &link)?;
-        fs::rename(link, path)?;
+    if let Some((config_dir, home_dir)) = default_user_skill_roots(prefix) {
+        link_user_skills(prefix, &config_dir, &home_dir)?;
+    }
+    Ok(())
+}
+
+/// Return `(config_dir, home_dir)` only when `prefix` is the user's default
+/// Baku data directory (`$XDG_DATA_HOME/baku` or `$HOME/.local/share/baku`),
+/// keeping custom or isolated `--prefix` installs from touching `$HOME`.
+#[cfg(unix)]
+fn default_user_skill_roots(prefix: &Path) -> Option<(PathBuf, PathBuf)> {
+    let home = super::home_dir()?;
+    let data = match super::variable("XDG_DATA_HOME") {
+        Some(dir) => PathBuf::from(dir),
+        None => home.join(".local/share"),
+    };
+    let expected = data.join("baku");
+    let matches = prefix == expected
+        || (prefix.canonicalize().ok().is_some_and(|p| {
+            expected.canonicalize().ok().is_some_and(|e| p == e)
+        }));
+    if !matches {
+        return None;
+    }
+    let config = match super::variable("XDG_CONFIG_HOME") {
+        Some(dir) => PathBuf::from(dir),
+        None => home.join(".config"),
+    };
+    Some((config, home))
+}
+
+#[cfg(unix)]
+fn ensure_skill_symlink(link: &Path, target: &Path) -> Result<()> {
+    match link.symlink_metadata() {
+        Ok(meta) if meta.is_symlink() => {
+            if fs::read_link(link).is_ok_and(|cur| cur == target) {
+                return Ok(());
+            }
+            let parent = link.parent().context("skill link has no parent")?;
+            let stage = tempfile::tempdir_in(parent)?;
+            let staged = stage.path().join("baku");
+            std::os::unix::fs::symlink(target, &staged)?;
+            fs::rename(&staged, link)?;
+            Ok(())
+        }
+        // Preserve any real non-symlink file or directory owned by the user.
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            if let Some(parent) = link.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            std::os::unix::fs::symlink(target, link)?;
+            Ok(())
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// Link `<config_dir>/opencode/skills/baku` (and `<home_dir>/.claude/skills/baku`
+/// when `<home_dir>/.claude` already exists) to `<prefix>/current/skills/baku`.
+/// Replaces stale symlinks atomically and leaves real directories untouched.
+#[cfg(unix)]
+pub(super) fn link_user_skills(prefix: &Path, config_dir: &Path, home_dir: &Path) -> Result<()> {
+    let base = if prefix.is_absolute() {
+        prefix.to_owned()
+    } else {
+        prefix.canonicalize()?
+    };
+    let target = base.join("current/skills/baku");
+    ensure_skill_symlink(&config_dir.join("opencode/skills/baku"), &target)?;
+    let dot_dir = home_dir.join(".claude");
+    if dot_dir.is_dir() {
+        ensure_skill_symlink(&dot_dir.join("skills/baku"), &target)?;
     }
     Ok(())
 }
