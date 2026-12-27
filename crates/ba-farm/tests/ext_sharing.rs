@@ -14,7 +14,8 @@ use ba_farm::{
         ExtBundleKind, ExtCaps, ExtProvenance, ExtRequirement, ExtRunSpec, ExtSource,
         ExtSourcesConfig, InstalledExt, MissingExtensionsError, ResolveOptions,
         cached_ext_build_dir, cached_ext_dir, discover_host_caps, find_cached_ext_dir,
-        host_target_abi, host_target_triple, is_blood_available, pack_binary_dir, pack_source_dir,
+        hash_binary_dir, host_target_abi, host_target_triple, is_blood_available, pack_binary_dir,
+        pack_source_dir,
         probe_shared_library, resolve_for_targets, unpack_and_cache,
     },
     sandbox,
@@ -1219,4 +1220,339 @@ fn ba_extensions_dir_auto_discovered_in_preflight_and_shipped_without_ext_source
         server.shutdown().await?;
         Ok::<_, anyhow::Error>(())
     })
+}
+
+#[cfg(unix)]
+fn compile_offset_ext(ext_dir: &Path, offset_cm: i32, marker: &[u8]) {
+    std::fs::create_dir_all(ext_dir.join("assets")).unwrap();
+    std::fs::write(
+        ext_dir.join("extension.toml"),
+        concat!(
+            "[extension]\n",
+            "schema = \"baku.extension/2\"\n",
+            "id = \"baku.offset_test\"\n",
+            "version = \"4.0.0\"\n",
+            "name = \"Offset Regression Extension\"\n",
+            "\n",
+            "[native]\n",
+            "abi_version = 2\n",
+            "library = \"baku_offset_test\"\n",
+        ),
+    )
+    .unwrap();
+    std::fs::write(ext_dir.join("assets/marker.bin"), marker).unwrap();
+    let src_dir = tempfile::tempdir().unwrap();
+    let c_path = src_dir.path().join("offset.c");
+    std::fs::write(
+        &c_path,
+        format!("int ba_test_offset_cm(void) {{ return {offset_cm}; }}\n"),
+    )
+    .unwrap();
+    let out_lib = ext_dir.join(format!(
+        "{}baku_offset_test.{}",
+        std::env::consts::DLL_PREFIX,
+        std::env::consts::DLL_EXTENSION
+    ));
+    let status = Command::new("cc")
+        .args(["-shared", "-fPIC", "-O2"])
+        .arg(&c_path)
+        .arg("-o")
+        .arg(&out_lib)
+        .status()
+        .expect("invoke cc");
+    assert!(status.success(), "failed to compile offset.c");
+}
+
+#[cfg(unix)]
+fn call_offset_cm(lib_path: &Path) -> i32 {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = CString::new(lib_path.as_os_str().as_bytes()).unwrap();
+    // SAFETY: loading a tiny C shared library compiled by this test from a
+    // distinct content-addressed path with RTLD_LOCAL so symbols never collide.
+    unsafe {
+        let handle = libc::dlopen(c_path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
+        assert!(!handle.is_null(), "dlopen failed for {}", lib_path.display());
+        let sym = libc::dlsym(handle, c"ba_test_offset_cm".as_ptr());
+        assert!(!sym.is_null(), "missing ba_test_offset_cm");
+        let f: extern "C" fn() -> i32 = std::mem::transmute(sym);
+        let val = f();
+        libc::dlclose(handle);
+        val
+    }
+}
+
+#[cfg(unix)]
+type ObservedJob = (Vec<PathBuf>, PathBuf, i32, Vec<u8>);
+
+#[cfg(unix)]
+#[derive(Default)]
+struct OffsetRecorder {
+    offer_dirs: Mutex<Vec<PathBuf>>,
+    /// Recorded `(offer_dirs, resolved_root, offset_cm, marker)` per rendered job.
+    observed: Mutex<Vec<ObservedJob>>,
+}
+
+#[cfg(unix)]
+struct OffsetRenderer {
+    local_ext_root: PathBuf,
+    rec: Arc<OffsetRecorder>,
+}
+
+#[cfg(unix)]
+impl Renderer for OffsetRenderer {
+    fn set_offer_extensions(&self, dirs: Vec<PathBuf>) {
+        *self.rec.offer_dirs.lock().unwrap() = dirs;
+    }
+
+    fn busy(&self) -> bool {
+        false
+    }
+
+    async fn render(
+        &self,
+        _scene: Arc<tempfile::TempPath>,
+        _recipe: Recipe,
+        unit: Unit,
+        _stop: CancellationToken,
+    ) -> Result<Vec<u8>, Reason> {
+        let offer_dirs = self.rec.offer_dirs.lock().unwrap().clone();
+        // Mirror `sandbox::command_with_tree` + `sandbox::prepend_ext_dirs`:
+        // worker's preinstalled extension dir is present, and offer ext_dirs
+        // are prepended ahead of it in `BA_EXTENSIONS_DIR`.
+        let mut cmd = Command::new("true");
+        cmd.env("BA_EXTENSIONS_DIR", &self.local_ext_root);
+        sandbox::prepend_ext_dirs(&mut cmd, &offer_dirs);
+        let search_dirs: Vec<PathBuf> = cmd
+            .get_envs()
+            .find(|(k, _)| *k == "BA_EXTENSIONS_DIR")
+            .and_then(|(_, v)| v)
+            .map(|v| std::env::split_paths(v).collect())
+            .unwrap_or_default();
+        let (manifests, _) = ba_ext::native_v2::discover_manifests(&search_dirs, None);
+        let m = manifests
+            .into_iter()
+            .find(|m| m.id == "baku.offset_test")
+            .ok_or(Reason::Failed)?;
+        let lib_path = m.library_path.ok_or(Reason::Failed)?;
+        let offset = call_offset_cm(&lib_path);
+        let marker = std::fs::read(m.root_dir.join("assets/marker.bin")).map_err(|_| Reason::Failed)?;
+        self.rec
+            .observed
+            .lock()
+            .unwrap()
+            .push((offer_dirs, m.root_dir, offset, marker));
+        Ok(pixels(unit.ordinal))
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn rebuilt_same_version_extension_ships_new_content_to_persistent_worker() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let host_target = host_target_triple();
+
+    // Worker has Build 1 (version = "4.0.0", offset = 0) preinstalled locally.
+    let worker_exts = dir.path().join("worker-exts");
+    let worker_ext_v1 = worker_exts.join("baku.offset_test");
+    compile_offset_ext(&worker_ext_v1, 0, b"marker-v1");
+
+    // Home starts with an identical copy of Build 1 (same bytes, version = "4.0.0").
+    let home_exts = dir.path().join("home-exts");
+    let home_ext = home_exts.join("baku.offset_test");
+    std::fs::create_dir_all(home_ext.join("assets"))?;
+    for rel in [
+        "extension.toml".to_owned(),
+        "assets/marker.bin".to_owned(),
+        format!(
+            "{}baku_offset_test.{}",
+            std::env::consts::DLL_PREFIX,
+            std::env::consts::DLL_EXTENSION
+        ),
+    ] {
+        std::fs::copy(worker_ext_v1.join(&rel), home_ext.join(&rel))?;
+    }
+
+    let v1_packed = pack_binary_dir(&home_ext, &host_target, true)?;
+    let v1_hashed = hash_binary_dir(&home_ext, &host_target, true)?;
+    assert_eq!(v1_hashed, v1_packed.blake3, "streaming hash must equal packed BAEXTB01 hash");
+
+    let discovered = discover_host_caps(std::slice::from_ref(&worker_exts));
+    let advertised_v1 = discovered
+        .installed
+        .iter()
+        .find(|e| e.id == "baku.offset_test")
+        .context("worker discovers preinstalled extension")?
+        .clone();
+    assert_eq!(advertised_v1.version, "4.0.0");
+    assert_eq!(
+        advertised_v1.blake3, v1_packed.blake3,
+        "advertised InstalledExt.blake3 must match full BAEXTB01 bundle digest"
+    );
+
+    let worker_caps = ExtCaps {
+        target: host_target.clone(),
+        has_blood: false,
+        installed: vec![advertised_v1],
+    };
+
+    let opts = ResolveOptions {
+        extra_search_dirs: vec![home_exts.clone()],
+        use_default_search_dirs: false,
+        extra_sources: Vec::new(),
+        config_path: None,
+        fetch_cache: dir.path().join("fetch"),
+        allow_network: false,
+    };
+    let home = Home::new(
+        Trust::open(&dir.path().join("home"), Role::Home)?,
+        dir.path().join("jobs"),
+        vec![CPU],
+    )?
+    .with_ext_resolve_options(opts.clone());
+    let server = home.listen(LAN).await?;
+
+    let worker_cas = dir.path().join("w0-cas");
+    let rec = Arc::new(OffsetRecorder::default());
+    let worker = Arc::new(
+        Worker::bind(
+            Trust::open(&dir.path().join("w0"), Role::Worker)?,
+            LAN,
+            worker_cas.clone(),
+            CPU,
+            OffsetRenderer {
+                local_ext_root: worker_exts.clone(),
+                rec: rec.clone(),
+            },
+        )
+        .await?
+        .with_ext_caps(worker_caps.clone()),
+    );
+    let ticket = home
+        .host(worker.id(), GENERATION, server.address()?)?
+        .context("ticket")?;
+    let session = worker.connect(Some(&ticket.encode())).await?;
+    let w = worker.clone();
+    let task = tokio::spawn(async move { w.serve(session).await });
+    wait(|| home.ready(GENERATION, Device::Cpu)).await?;
+
+    let required = vec![ExtRequirement {
+        id: "baku.offset_test".into(),
+        eval_ids: vec!["baku.offset_test.eval".into()],
+        provenance: None,
+    }];
+    let run_one = |scene_tag: u8| {
+        let home = home.clone();
+        let worker_id = worker.id().to_string();
+        let required = required.clone();
+        async move {
+            let mut spec = make_spec(
+                vec![1],
+                ExtRunSpec {
+                    required,
+                    sources: Vec::new(),
+                    bake_actors: false,
+                },
+            );
+            spec.worker = Some(worker_id);
+            let mut run = timeout(WAIT, async {
+                loop {
+                    if let Some(run) = home.start(spec.clone(), GENERATION, make_scene(scene_tag))? {
+                        return Ok::<_, anyhow::Error>(run);
+                    }
+                    sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .context("timed out waiting for persistent worker to return idle")??;
+            timeout(WAIT, async {
+                loop {
+                    match run.next().await? {
+                        Event::Render { .. } => anyhow::bail!("unexpected local render"),
+                        Event::Verified { .. } => {}
+                        Event::Complete => break,
+                    }
+                }
+                Ok::<_, anyhow::Error>(())
+            })
+            .await??;
+            Ok::<_, anyhow::Error>(())
+        }
+    };
+
+    // Job 1: exact (id, blake3) match -> nothing shipped, uses worker's local Build 1 (offset 0).
+    run_one(0x77).await?;
+    {
+        let obs = rec.observed.lock().unwrap();
+        assert_eq!(obs.len(), 1);
+        assert!(obs[0].0.is_empty(), "exact digest match must skip shipping: {:?}", obs[0].0);
+        assert_eq!(obs[0].2, 0);
+        assert_eq!(obs[0].3, b"marker-v1");
+    }
+
+    // Rebuild in place on Home: EXACT SAME id and version = "4.0.0", new .so (offset = 10) + asset.
+    compile_offset_ext(&home_ext, 10, b"marker-v2");
+    let v2_packed = pack_binary_dir(&home_ext, &host_target, true)?;
+    assert_eq!(v2_packed.version, "4.0.0");
+    assert_ne!(v2_packed.blake3, v1_packed.blake3);
+
+    // Job 2 on the SAME persistent worker (and identical scene bytes): MUST ship & execute Build 2!
+    run_one(0x77).await?;
+    let expected_v2_dir = cached_ext_dir(&worker_cas, "baku.offset_test", &v2_packed.blake3);
+    {
+        let obs = rec.observed.lock().unwrap();
+        assert_eq!(obs.len(), 2);
+        assert_eq!(obs[1].0, vec![expected_v2_dir.clone()]);
+        assert_eq!(obs[1].1, std::fs::canonicalize(&expected_v2_dir)?);
+        assert_eq!(obs[1].2, 10, "worker must execute rebuilt .so (10 cm), not stale v1 (0 cm)");
+        assert_eq!(obs[1].3, b"marker-v2");
+    }
+
+    // Asset-only change on Home: EXACT SAME id, version = "4.0.0", and .so bytes!
+    std::fs::write(home_ext.join("assets/marker.bin"), b"marker-v3")?;
+    let v3_hash = hash_binary_dir(&home_ext, &host_target, true)?;
+    assert_ne!(v3_hash, v2_packed.blake3, "asset change must change bundle BLAKE3");
+    assert_ne!(v3_hash, v1_packed.blake3);
+
+    // Job 3 on the SAME persistent worker: MUST unpack into a distinct path and never overwrite v2.
+    run_one(0x77).await?;
+    let expected_v3_dir = cached_ext_dir(&worker_cas, "baku.offset_test", &v3_hash);
+    assert_ne!(expected_v3_dir, expected_v2_dir);
+    {
+        let obs = rec.observed.lock().unwrap();
+        assert_eq!(obs.len(), 3);
+        assert_eq!(obs[2].0, vec![expected_v3_dir.clone()]);
+        assert_eq!(obs[2].2, 10);
+        assert_eq!(obs[2].3, b"marker-v3");
+    }
+    assert_eq!(
+        std::fs::read(expected_v2_dir.join("assets/marker.bin"))?,
+        b"marker-v2",
+        "v2 cached bundle must not be overwritten by v3"
+    );
+
+    // Zero silent fallback: a broken explicit --ext-source (with no local copy)
+    // must fail loudly even though the worker has `baku.offset_test` installed.
+    let broken_opts = ResolveOptions {
+        extra_search_dirs: Vec::new(),
+        use_default_search_dirs: false,
+        extra_sources: vec![ExtSource {
+            id: "baku.offset_test".into(),
+            source: dir.path().join("does-not-exist").to_string_lossy().into_owned(),
+            target: None,
+        }],
+        config_path: None,
+        fetch_cache: dir.path().join("fetch"),
+        allow_network: false,
+    };
+    let err = resolve_for_targets(&required, &[worker_caps], &broken_opts)
+        .expect_err("broken --ext-source must not silently fall back to worker's stale copy");
+    assert_eq!(err.missing.len(), 1);
+    assert_eq!(err.missing[0].id, "baku.offset_test");
+
+    task.abort();
+    let _ = task.await;
+    worker.shutdown().await?;
+    server.shutdown().await?;
+    Ok(())
 }

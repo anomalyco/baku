@@ -144,9 +144,17 @@ impl ExtCaps {
         })
     }
 
-    /// Whether `id` is already installed on this worker.
+    /// Whether `id` is already installed on this worker (regardless of content digest).
     pub fn has_extension(&self, id: &str) -> bool {
         self.installed.iter().any(|e| e.id == id)
+    }
+
+    /// Whether `id` is already installed on this worker with the exact
+    /// matching `BAEXTB01` content BLAKE3 digest.
+    pub fn has_extension_digest(&self, id: &str, blake3: &[u8; 32]) -> bool {
+        self.installed
+            .iter()
+            .any(|e| e.id == id && e.blake3 == *blake3)
     }
 }
 
