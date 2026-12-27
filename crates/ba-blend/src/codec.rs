@@ -1139,15 +1139,19 @@ impl<'a> Blend<'a> {
             return;
         };
         if ov.structural {
-            let _ = self.as_bytes();
-            let bytes = self
-                .materialized_bytes
-                .take()
-                .expect("as_bytes populated materialized_bytes");
+            let bytes = if let Some(bytes) = self.materialized_bytes.take() {
+                bytes
+            } else {
+                let mut out = Vec::with_capacity(self.serialized_len());
+                self.write_to(&mut out)
+                    .expect("validated overlay block serialization");
+                out
+            };
+            let _ = self.materialize_layout();
             let ml = self
                 .materialized_layout
                 .take()
-                .expect("as_bytes populated materialized_layout");
+                .expect("materialize_layout populated materialized_layout");
             self.bytes = BlendBytes::Shared(Arc::new(bytes));
             self.layout = Arc::new(ml.layout);
             self.overlay = None;
@@ -1582,6 +1586,186 @@ impl<'a> Blend<'a> {
             .filter(|b| b.sdna != 0)
             .flat_map(move |b| (0..b.count).filter_map(move |i| Value::from_raw(self, b, i)))
     }
+    /// Exact uncompressed serialized byte length, computed without copying
+    /// block payloads or populating `materialized_bytes`.
+    pub fn serialized_len(&self) -> usize {
+        if let Some(ov) = self.overlay.as_deref()
+            && ov.structural
+        {
+            return self
+                .materialize_layout()
+                .layout
+                .blocks
+                .last()
+                .map_or(self.header.len_bytes(), |b| b.start + b.len);
+        }
+        self.bytes.as_slice().len()
+    }
+
+    /// True when `self` and `other` point to the exact same base byte buffer
+    /// and copy-on-write overlay allocation.
+    pub fn same_backing(&self, other: &Blend<'_>) -> bool {
+        let a = self.bytes.as_slice();
+        let b = other.bytes.as_slice();
+        if !std::ptr::eq(a.as_ptr(), b.as_ptr()) || a.len() != b.len() {
+            return false;
+        }
+        match (&self.overlay, &other.overlay) {
+            (None, None) => true,
+            (Some(oa), Some(ob)) => Arc::ptr_eq(oa, ob),
+            _ => false,
+        }
+    }
+
+    /// Whether the contiguous `materialized_bytes` cache has been populated.
+    pub fn has_materialized_bytes(&self) -> bool {
+        self.materialized_bytes.get().is_some()
+    }
+
+    /// Stream the exact uncompressed `.blend` byte sequence (base byte runs
+    /// plus any `BlockOverlay` overrides and structural blocks) directly into
+    /// `writer` without populating `materialized_bytes`.
+    pub fn write_to(&self, writer: &mut impl Write) -> Result<()> {
+        if let Some(cached) = self.materialized_bytes.get() {
+            writer.write_all(cached)?;
+            return Ok(());
+        }
+        let raw = self.bytes.as_slice();
+        let Some(ov) = self.overlay.as_deref() else {
+            writer.write_all(raw)?;
+            return Ok(());
+        };
+        if !ov.structural {
+            if ov.base_overrides.is_empty() {
+                writer.write_all(raw)?;
+                return Ok(());
+            }
+            let mut overrides: Vec<(usize, &[u8])> = ov
+                .base_overrides
+                .iter()
+                .filter_map(|(&start, data)| {
+                    start
+                        .checked_add(data.len())
+                        .filter(|&end| end <= raw.len())
+                        .map(|_| (start, data.as_ref()))
+                })
+                .collect();
+            overrides.sort_unstable_by_key(|&(start, _)| start);
+            let mut cursor = 0usize;
+            for (start, data) in overrides {
+                if start > cursor {
+                    writer.write_all(&raw[cursor..start])?;
+                    cursor = start;
+                }
+                let skip = cursor.saturating_sub(start);
+                if skip < data.len() {
+                    writer.write_all(&data[skip..])?;
+                    cursor = start + data.len();
+                }
+            }
+            if cursor < raw.len() {
+                writer.write_all(&raw[cursor..])?;
+            }
+            return Ok(());
+        }
+        let h = self.header;
+        let head_size = h.block_size();
+        let ml = self.materialize_layout();
+        let mut head_buf = Vec::with_capacity(head_size);
+        let mut run_start = 0usize;
+        let mut run_end = h.len_bytes();
+        let flush_run =
+            |writer: &mut dyn Write, start: &mut usize, end: &mut usize| -> std::io::Result<()> {
+                if *start < *end {
+                    writer.write_all(&raw[*start..*end])?;
+                }
+                *start = 0;
+                *end = 0;
+                Ok(())
+            };
+        for (block, &raw_start) in ml.layout.blocks.iter().zip(&ml.raw_starts) {
+            if raw_start & OVERLAY_START_BIT != 0 {
+                flush_run(writer, &mut run_start, &mut run_end)?;
+                let slot = raw_start & !OVERLAY_START_BIT;
+                let entry = ov.added[slot]
+                    .as_ref()
+                    .expect("materialized overlay slot is live");
+                head_buf.clear();
+                block.encode_into(h, &mut head_buf)?;
+                writer.write_all(&head_buf)?;
+                writer.write_all(&entry.payload)?;
+            } else if let Some(ov_data) = ov.base_overrides.get(&raw_start) {
+                let old_head = raw_start - head_size;
+                if run_start < run_end && run_end == old_head {
+                    run_end = raw_start;
+                    flush_run(writer, &mut run_start, &mut run_end)?;
+                } else {
+                    flush_run(writer, &mut run_start, &mut run_end)?;
+                    writer.write_all(&raw[old_head..raw_start])?;
+                }
+                writer.write_all(ov_data)?;
+            } else {
+                let old_head = raw_start - head_size;
+                let old_end = raw_start + block.len;
+                if run_start < run_end && run_end == old_head {
+                    run_end = old_end;
+                } else {
+                    flush_run(writer, &mut run_start, &mut run_end)?;
+                    run_start = old_head;
+                    run_end = old_end;
+                }
+            }
+        }
+        flush_run(writer, &mut run_start, &mut run_end)?;
+        Ok(())
+    }
+
+    /// Compare the serialized uncompressed byte stream against `other`
+    /// without populating `materialized_bytes`.
+    pub fn bytes_eq(&self, other: &[u8]) -> bool {
+        if self.serialized_len() != other.len() {
+            return false;
+        }
+        if let Some(cached) = self.materialized_bytes.get() {
+            return cached.as_slice() == other;
+        }
+        let has_overlay = self
+            .overlay
+            .as_deref()
+            .is_some_and(|ov| ov.structural || !ov.base_overrides.is_empty());
+        if !has_overlay {
+            return self.bytes.as_slice() == other;
+        }
+        struct EqWriter<'b> {
+            expected: &'b [u8],
+            pos: usize,
+        }
+        impl Write for EqWriter<'_> {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                let Some(slice) = self
+                    .pos
+                    .checked_add(buf.len())
+                    .and_then(|end| self.expected.get(self.pos..end))
+                else {
+                    return Err(std::io::Error::other("length mismatch"));
+                };
+                if slice != buf {
+                    return Err(std::io::Error::other("byte mismatch"));
+                }
+                self.pos += buf.len();
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut cmp = EqWriter {
+            expected: other,
+            pos: 0,
+        };
+        self.write_to(&mut cmp).is_ok() && cmp.pos == other.len()
+    }
+
     pub fn as_bytes(&self) -> &[u8] {
         let Some(ov) = self.overlay.as_deref() else {
             return self.bytes.as_slice();
@@ -1591,78 +1775,31 @@ impl<'a> Blend<'a> {
         }
         self.materialized_bytes
             .get_or_init(|| {
-                let raw = self.bytes.as_slice();
-                if !ov.structural {
-                    let mut v = raw.to_vec();
-                    for (&start, data) in &ov.base_overrides {
-                        if let Some(dst) = v.get_mut(start..start + data.len()) {
-                            dst.copy_from_slice(data);
-                        }
-                    }
-                    return v;
-                }
-                let h = self.header;
-                let head_size = h.block_size();
-                let ml = self.materialize_layout();
-                let total = ml
-                    .layout
-                    .blocks
-                    .last()
-                    .map_or(h.len_bytes(), |b| b.start + b.len);
-                let mut out = Vec::with_capacity(total);
-                let mut run_start = 0usize;
-                let mut run_end = h.len_bytes();
-                let flush_run = |out: &mut Vec<u8>, start: &mut usize, end: &mut usize| {
-                    if *start < *end {
-                        out.extend_from_slice(&raw[*start..*end]);
-                    }
-                    *start = 0;
-                    *end = 0;
-                };
-                for (block, &raw_start) in ml.layout.blocks.iter().zip(&ml.raw_starts) {
-                    if raw_start & OVERLAY_START_BIT != 0 {
-                        flush_run(&mut out, &mut run_start, &mut run_end);
-                        let slot = raw_start & !OVERLAY_START_BIT;
-                        let entry = ov.added[slot]
-                            .as_ref()
-                            .expect("materialized overlay slot is live");
-                        block
-                            .encode_into(h, &mut out)
-                            .expect("validated overlay block header");
-                        out.extend_from_slice(&entry.payload);
-                    } else if let Some(ov_data) = ov.base_overrides.get(&raw_start) {
-                        let old_head = raw_start - head_size;
-                        if run_start < run_end && run_end == old_head {
-                            run_end = raw_start;
-                            flush_run(&mut out, &mut run_start, &mut run_end);
-                        } else {
-                            flush_run(&mut out, &mut run_start, &mut run_end);
-                            out.extend_from_slice(&raw[old_head..raw_start]);
-                        }
-                        out.extend_from_slice(ov_data);
-                    } else {
-                        let old_head = raw_start - head_size;
-                        let old_end = raw_start + block.len;
-                        if run_start < run_end && run_end == old_head {
-                            run_end = old_end;
-                        } else {
-                            flush_run(&mut out, &mut run_start, &mut run_end);
-                            run_start = old_head;
-                            run_end = old_end;
-                        }
-                    }
-                }
-                flush_run(&mut out, &mut run_start, &mut run_end);
+                let mut out = Vec::with_capacity(self.serialized_len());
+                self.write_to(&mut out)
+                    .expect("validated overlay block serialization");
                 out
             })
             .as_slice()
     }
     pub fn to_bytes(&self, mode: Compression) -> Result<Vec<u8>> {
-        compression::encode(self.as_bytes(), mode)
+        let has_overlay = self
+            .overlay
+            .as_deref()
+            .is_some_and(|ov| ov.structural || !ov.base_overrides.is_empty());
+        if !has_overlay || self.materialized_bytes.get().is_some() {
+            return compression::encode(self.as_bytes(), mode);
+        }
+        let mut raw = Vec::with_capacity(self.serialized_len());
+        self.write_to(&mut raw)?;
+        match mode {
+            Compression::Raw => Ok(raw),
+            Compression::Zstd => compression::encode(&raw, mode),
+        }
     }
     pub fn write(&self, mut out: impl Write, mode: Compression) -> Result<()> {
         match mode {
-            Compression::Raw => out.write_all(self.as_bytes())?,
+            Compression::Raw => self.write_to(&mut out)?,
             Compression::Zstd => out.write_all(&self.to_bytes(mode)?)?,
         }
         Ok(())
@@ -1674,6 +1811,20 @@ impl Blend<'static> {
     /// backing store. The byte budget here applies to raw streams too.
     pub fn from_reader(source: impl std::io::Read, limit: usize) -> Result<Self> {
         Self::index(Cow::Owned(compression::read(source, limit)?), None)
+    }
+
+    /// Parse from an owned byte buffer, taking ownership directly with zero
+    /// copy when the input is an uncompressed `BLENDER` stream.
+    pub fn from_owned_bytes(bytes: Vec<u8>, limit: usize) -> Result<Self> {
+        if bytes.starts_with(b"BLENDER") {
+            if bytes.len() > limit {
+                return Err(Error::Invalid("decompression limit exceeded"));
+            }
+            return Self::index(Cow::Owned(bytes), None);
+        }
+        let decoded = compression::decode(&bytes, limit)?.into_owned();
+        drop(bytes);
+        Self::index(Cow::Owned(decoded), None)
     }
 }
 
@@ -1707,4 +1858,107 @@ fn pbt_no_arbitrary_caps_compressed_blend() {
     let file = Blend::parse(&bytes).unwrap();
     assert!(file.as_bytes().len() > 512 << 20);
     assert_eq!(file.blocks()[0].len, 512 << 20);
+}
+
+#[cfg(test)]
+#[test]
+fn write_to_matches_as_bytes_without_materializing() {
+    let header = Header::parse(b"BLENDER17-01v0503").unwrap();
+    let dna = compression::decode(include_bytes!("dna.bin.gz"), usize::MAX).unwrap();
+    let mut raw = Vec::new();
+    raw.extend_from_slice(&header.encode().unwrap());
+    let blocks: [([u8; 4], u64, Vec<u8>); 5] = [
+        (*b"TX\0\0", 0x1000, vec![0x11; 32]),
+        (*b"TX\0\0", 0x2000, vec![0x22; 48]),
+        (*b"TX\0\0", 0x3000, vec![0x33; 16]),
+        (*b"DNA1", 0, dna.into_owned()),
+        (*b"ENDB", 0, Vec::new()),
+    ];
+    for (code, old, payload) in &blocks {
+        let block = Block {
+            code: *code,
+            old: *old,
+            len: payload.len(),
+            sdna: 0,
+            count: usize::from(!payload.is_empty()),
+            start: 0,
+        };
+        raw.extend_from_slice(&block.encode(header).unwrap());
+        raw.extend_from_slice(payload);
+    }
+
+    // Owned raw parse avoids copying and keeps the exact byte pointer.
+    let owned_copy = raw.clone();
+    let ptr = owned_copy.as_ptr();
+    let base = Blend::from_owned_bytes(owned_copy, usize::MAX).unwrap();
+    assert_eq!(base.as_bytes().as_ptr(), ptr);
+    assert!(!base.has_materialized_bytes());
+    assert_eq!(base.serialized_len(), raw.len());
+    assert!(base.bytes_eq(&raw));
+    assert!(base.same_backing(&base.clone_shared()));
+
+    // Non-structural overlay (multiple out-of-order base overrides).
+    let b0 = base.blocks()[0].start;
+    let b2 = base.blocks()[2].start;
+    let patched = base
+        .with_block_overrides([(b2, vec![0xCC; 16]), (b0, vec![0xAA; 32])])
+        .unwrap();
+    assert!(!patched.has_materialized_bytes());
+    assert!(!patched.same_backing(&base));
+    let mut streamed = Vec::new();
+    patched.write_to(&mut streamed).unwrap();
+    assert!(!patched.has_materialized_bytes());
+    assert_eq!(streamed.len(), patched.serialized_len());
+    assert!(patched.bytes_eq(&streamed));
+    assert!(!patched.bytes_eq(&raw));
+    let mut flipped = streamed.clone();
+    flipped[b2 + 3] ^= 0x01;
+    assert!(!patched.bytes_eq(&flipped));
+    assert!(!patched.has_materialized_bytes());
+    // to_bytes(Raw) and write(Raw) must not populate materialized_bytes either.
+    assert_eq!(patched.to_bytes(Compression::Raw).unwrap(), streamed);
+    assert!(!patched.has_materialized_bytes());
+    // Compare against as_bytes() and an independent reference copy.
+    let mut expected = raw.clone();
+    expected[b0..b0 + 32].fill(0xAA);
+    expected[b2..b2 + 16].fill(0xCC);
+    assert_eq!(streamed, expected);
+    assert_eq!(streamed.as_slice(), patched.as_bytes());
+    assert!(patched.has_materialized_bytes());
+
+    // Structural overlay: override + delete + add.
+    let structural = base
+        .with_delta(BlockDelta {
+            added: vec![AddedBlockSpec {
+                owner: None,
+                code: *b"TX\0\0",
+                old: 0x4000,
+                sdna: 0,
+                count: 1,
+                payload: vec![0x44; 24],
+            }],
+            deleted_ids: vec![0x2000],
+            changed_ids: vec![(0x1000, vec![0x55; 32])],
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(!structural.has_materialized_bytes());
+    let mut s_out = Vec::new();
+    structural.write_to(&mut s_out).unwrap();
+    assert!(!structural.has_materialized_bytes());
+    assert_eq!(s_out.len(), structural.serialized_len());
+    assert!(structural.bytes_eq(&s_out));
+    assert!(!structural.bytes_eq(&raw));
+    assert!(!structural.has_materialized_bytes());
+    assert_eq!(s_out.as_slice(), structural.as_bytes());
+    assert!(structural.has_materialized_bytes());
+    // Re-parse the streamed structural output to verify valid block framing.
+    let reparsed = Blend::from_owned_bytes(s_out, usize::MAX).unwrap();
+    let test_olds: Vec<u64> = reparsed
+        .blocks()
+        .iter()
+        .filter(|b| &b.code == b"TX\0\0")
+        .map(|b| b.old)
+        .collect();
+    assert_eq!(test_olds, vec![0x1000, 0x3000, 0x4000]);
 }

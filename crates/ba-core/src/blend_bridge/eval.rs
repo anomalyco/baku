@@ -1441,6 +1441,7 @@ pub(super) fn particle_instances(
     remaining: &mut usize,
     nodes: &nodes_mesh::NodesContext,
     dupli_order: &mut std::collections::HashMap<u64, Vec<Id>>,
+    reused_nonempty: &std::collections::HashSet<Id>,
 ) -> Result<()> {
     particle_geometry::instances(
         file,
@@ -1452,6 +1453,7 @@ pub(super) fn particle_instances(
         remaining,
         nodes,
         dupli_order,
+        reused_nonempty,
     )
 }
 

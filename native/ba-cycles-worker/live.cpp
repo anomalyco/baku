@@ -83,11 +83,15 @@ struct Stream final : OutputDriver {
                           request.height == sync.height && request.lease.empty() &&
                           !last_had_lease;
     if (!reusable) {
-      auto descriptor = load(request.scene);
-      auto arena = std::make_shared<const std::vector<uint8_t>>(load(request.arena));
-      Store store(descriptor, arena, &resident_slabs, request.delta_arena);
-      require(request.revision == store.revision, "control/BSG1 revision mismatch");
-      settings = populate(scene, store, scratch, sync, request.width, request.height, false);
+      {
+        auto descriptor = load(request.scene);
+        auto arena = std::make_shared<const MappedArena>(MappedArena::open(request.arena));
+        Store store(descriptor, std::move(arena), &resident_slabs, request.delta_arena);
+        require(request.revision == store.revision, "control/BSG1 revision mismatch");
+        settings = populate(scene, store, scratch, sync, request.width, request.height, false);
+      }
+      Store::compact_resident(resident_slabs, scratch.string());
+      Store::release_resident_pages(resident_slabs);
     } else {
       sync.changes = {};
     }
@@ -214,13 +218,13 @@ struct Stream final : OutputDriver {
 void bake_request(const Request &job, SessionParams params, const fs::path &scratch)
 {
   auto descriptor = load(job.scene);
-  auto arena = load(job.arena);
-  Store store(descriptor, arena);
-  require(job.revision == store.revision, "control/BSG1 revision mismatch");
+  auto arena = MappedArena::open(job.arena);
+  auto store = std::make_unique<Store>(descriptor, arena.bytes());
+  require(job.revision == store->revision, "control/BSG1 revision mismatch");
   SceneParams scene_params;
   scene_params.use_texture_cache = false;
   scene_params.bvh_type = BVH_TYPE_STATIC;
-  if (store.has_osl_asset()) {
+  if (store->has_osl_asset()) {
 #ifdef WITH_OSL
     scene_params.shadingsystem = SHADINGSYSTEM_OSL;
 #else
@@ -231,7 +235,11 @@ void bake_request(const Request &job, SessionParams params, const fs::path &scra
   Session session(params, scene_params);
   require(!session.device->have_error(), "Cycles bake device initialization failed");
   Sync sync;
-  auto settings = populate(*session.scene, store, scratch, sync, job.width, job.height);
+  auto settings = populate(*session.scene, *store, scratch, sync, job.width, job.height);
+  store.reset();
+  arena = MappedArena{};
+  descriptor.clear();
+  descriptor.shrink_to_fit();
   configure(*session.scene, settings);
   auto *target = sync.target(job.bake_object).node;
   BakeOptions bake_opts;

@@ -377,10 +377,249 @@ struct Logs {
     session: String,
 }
 
+/// Residency permit and cached `ba-cycles-worker` probe for direct local
+/// `CYCLES` renders driven straight from the author's `NativeEngine` without
+/// spawning a redundant `ba-daemon --render-worker` `NativeEngine` replica.
+struct DirectCycles {
+    permit: ba_supervisor::Permit,
+    worker: std::path::PathBuf,
+    probe: WorkerProbe,
+    info: Value,
+    requested_device: String,
+    active_device: String,
+    max_gpu_sessions: usize,
+    idle_shutdown_secs: u64,
+    last_work: Instant,
+    advertised: bool,
+    working: bool,
+}
+
+impl DirectCycles {
+    fn status(&self) -> Value {
+        let mut map = serde_json::Map::new();
+        map.insert("enabled".into(), json!(true));
+        map.insert("cycles_device".into(), json!(self.active_device));
+        let kernels = render::cycles_kernels_state();
+        if kernels != "none" {
+            map.insert("cycles_kernels".into(), json!(kernels));
+        }
+        if let Value::Object(info) = &self.info {
+            for (k, v) in info {
+                map.insert(k.clone(), v.clone());
+            }
+        }
+        Value::Object(map)
+    }
+
+    fn prepare(
+        slot: &mut Option<Self>,
+        cycles: &mut String,
+        engine: &mut NativeEngine,
+        config: &BaConfig,
+    ) -> Result<String, CommandError> {
+        *cycles = config.cycles_device.clone();
+        if let Some(d) = slot.as_ref()
+            && d.advertised
+            && d.permit.requested()
+        {
+            engine.stop_renderer();
+            *slot = None;
+        }
+        let result: Result<(), CommandError> = (|| {
+            if slot.is_none() {
+                // No second NativeEngine replica is allocated for direct Cycles,
+                // so pass 0 for duplicate author RSS.
+                let permit = ba_supervisor::Permit::acquire_renderer(
+                    config.max_gpu_sessions,
+                    &ba_supervisor::gpu_slot_prefix(config),
+                    0,
+                )
+                .map_err(admission_error)?;
+                let runtime = crate::cycles_runtime().map_err(gpu_unavailable)?;
+                let worker = runtime.worker;
+                let probe = probe_worker_for_device(&worker, &config.cycles_device)?;
+                let active_device = if config.cycles_device.trim().eq_ignore_ascii_case("CPU") {
+                    "CPU".to_owned()
+                } else {
+                    probe.device.clone()
+                };
+                render::activate_cycles_device(engine, &active_device).map_err(|err| {
+                    gpu_unavailable(format!(
+                        "Cycles device '{active_device}' was rejected: {err}"
+                    ))
+                })?;
+                let info = build_gpu_info(engine, &probe)?;
+                gpu::remember_info(&info);
+                *slot = Some(Self {
+                    permit,
+                    worker,
+                    probe,
+                    info,
+                    requested_device: config.cycles_device.clone(),
+                    active_device,
+                    max_gpu_sessions: config.max_gpu_sessions,
+                    idle_shutdown_secs: config.idle_shutdown_secs,
+                    last_work: Instant::now(),
+                    advertised: false,
+                    working: true,
+                });
+                return Ok(());
+            }
+            let d = slot.as_mut().unwrap();
+            if d.advertised {
+                d.permit.idle(false);
+                d.advertised = false;
+            }
+            if d.requested_device != config.cycles_device {
+                let target = if config.cycles_device.trim().eq_ignore_ascii_case("CPU") {
+                    "CPU".to_owned()
+                } else {
+                    let probe = probe_worker_for_device(&d.worker, &config.cycles_device)?;
+                    let dev = probe.device.clone();
+                    d.probe = probe;
+                    dev
+                };
+                render::activate_cycles_device(engine, &target).map_err(|err| {
+                    gpu_unavailable(format!(
+                        "Cycles device '{}' was rejected: {err}",
+                        config.cycles_device
+                    ))
+                })?;
+                d.info = build_gpu_info(engine, &d.probe)?;
+                d.requested_device = config.cycles_device.clone();
+                d.active_device = target;
+            } else {
+                render::activate_cycles_device(engine, &d.active_device).map_err(|err| {
+                    gpu_unavailable(format!(
+                        "Cycles device '{}' was rejected: {err}",
+                        d.active_device
+                    ))
+                })?;
+            }
+            d.max_gpu_sessions = config.max_gpu_sessions;
+            d.idle_shutdown_secs = config.idle_shutdown_secs;
+            d.working = true;
+            Ok(())
+        })();
+        if let Err(err) = result {
+            if err.code == ErrorCode::InvalidState {
+                gpu::renderer_state(
+                    json!({"enabled":false,"backend":"NONE","cycles_device":"CPU","reason":err.message}),
+                    None,
+                );
+            }
+            return Err(err);
+        }
+        let d = slot.as_ref().unwrap();
+        gpu::renderer_state(d.status(), engine.renderer_pid());
+        Ok(d.active_device.clone())
+    }
+
+    fn finish(
+        slot: &mut Option<Self>,
+        identity: &mut Option<Value>,
+        cycles: &str,
+        engine: &mut NativeEngine,
+        metal_watchdog: bool,
+    ) {
+        if metal_watchdog {
+            engine.stop_renderer();
+            *slot = None;
+            gpu::renderer_state(
+                json!({"enabled":true,"backend":"lazy","cycles_device":cycles}),
+                None,
+            );
+            return;
+        }
+        if let Some(d) = slot.as_mut() {
+            d.working = false;
+            d.last_work = Instant::now();
+            *identity = Some(identity_of(engine));
+            gpu::renderer_state(d.status(), engine.renderer_pid());
+        }
+        crate::actor::trim_heap();
+    }
+
+    fn configure(&mut self, device: &str) -> Result<(), CommandError> {
+        let target = if device.trim().eq_ignore_ascii_case("CPU") {
+            "CPU".to_owned()
+        } else {
+            let probe = probe_worker_for_device(&self.worker, device)?;
+            let dev = probe.device.clone();
+            if let Some(map) = self.info.as_object_mut() {
+                map.insert("backend".into(), json!(probe.device));
+                map.insert("device".into(), json!(probe.device));
+                map.insert("version".into(), json!(probe.version));
+                if let Some(renderer) = &probe.renderer {
+                    map.insert("renderer".into(), json!(renderer));
+                }
+                if let Some(vendor) = &probe.vendor {
+                    map.insert("vendor".into(), json!(vendor));
+                }
+            }
+            self.probe = probe;
+            dev
+        };
+        self.requested_device = device.to_owned();
+        self.active_device = target;
+        let pid = gpu::state(true, true)["worker_pid"]
+            .as_u64()
+            .and_then(|p| u32::try_from(p).ok());
+        gpu::renderer_state(self.status(), pid);
+        Ok(())
+    }
+
+    fn tick(
+        slot: &mut Option<Self>,
+        needs_stop: &mut bool,
+        owner_idle: Option<Duration>,
+        cycles: &str,
+        engine: &mut NativeEngine,
+    ) {
+        if std::mem::take(needs_stop) {
+            engine.stop_renderer();
+        }
+        let Some(d) = slot.as_mut() else {
+            return;
+        };
+        if d.working {
+            return;
+        }
+        let elapsed = d.last_work.elapsed();
+        if !d.advertised
+            && (elapsed >= Duration::from_millis(IDLE_POLL_MS as u64) || d.permit.contended())
+        {
+            d.permit.idle(true);
+            d.advertised = true;
+        }
+        let idle = owner_idle.unwrap_or_else(|| Duration::from_secs(d.idle_shutdown_secs));
+        let max_sessions = d.max_gpu_sessions;
+        if d.permit.requested()
+            || (!idle.is_zero() && elapsed >= idle)
+            || memory::retire(|| {
+                if !d.advertised {
+                    d.permit.idle(true);
+                    d.advertised = true;
+                }
+                d.permit.oldest_idle(max_sessions)
+            })
+        {
+            engine.stop_renderer();
+            *slot = None;
+            gpu::renderer_state(
+                json!({"enabled":true,"backend":"lazy","cycles_device":cycles}),
+                None,
+            );
+        }
+    }
+}
+
 pub struct Local {
     runtime: std::path::PathBuf,
     owner: Owner,
     lane: Option<Lane>,
+    direct: Option<DirectCycles>,
+    direct_needs_stop: bool,
     cycles: String,
     working: bool,
     /// The identity the last renderer that ran a task reported; kept when its lane retires.
@@ -401,6 +640,8 @@ impl Local {
                 idle: opts.idle_shutdown,
             },
             lane: None,
+            direct: None,
+            direct_needs_stop: false,
             cycles: String::new(),
             working: false,
             identity: None,
@@ -459,12 +700,61 @@ impl Local {
 
 impl RenderExecutor for Local {
     fn reset(&mut self) {
+        if self.direct.take().is_some() {
+            self.direct_needs_stop = true;
+            gpu::renderer_state(
+                json!({"enabled":true,"backend":"lazy","cycles_device":self.cycles}),
+                None,
+            );
+        }
         if self.lane.is_some() {
             self.retire();
         }
     }
 
+    fn supports_direct_cycles(&self) -> bool {
+        true
+    }
+
+    fn prepare_direct_cycles(
+        &mut self,
+        engine: &mut NativeEngine,
+        config: &BaConfig,
+    ) -> Result<String, CommandError> {
+        if self.lane.is_some() {
+            self.retire();
+        }
+        if std::mem::take(&mut self.direct_needs_stop) {
+            engine.stop_renderer();
+        }
+        DirectCycles::prepare(&mut self.direct, &mut self.cycles, engine, config)
+    }
+
+    fn finish_direct_cycles(&mut self, engine: &mut NativeEngine, metal_watchdog: bool) {
+        DirectCycles::finish(
+            &mut self.direct,
+            &mut self.identity,
+            &self.cycles,
+            engine,
+            metal_watchdog,
+        );
+    }
+
+    fn tick_with_engine(&mut self, engine: &mut NativeEngine) {
+        self.tick();
+        DirectCycles::tick(
+            &mut self.direct,
+            &mut self.direct_needs_stop,
+            self.owner.idle,
+            &self.cycles,
+            engine,
+        );
+    }
+
     fn reserve(&mut self, config: &BaConfig) -> Result<bool, CommandError> {
+        if self.direct.take().is_some() {
+            self.direct_needs_stop = true;
+        }
         self.cycles = config.cycles_device.clone();
         if !self.working {
             self.tick()
@@ -522,6 +812,11 @@ impl RenderExecutor for Local {
             self.tick();
         }
         if self.lane.is_none() {
+            if let Some(direct) = self.direct.as_mut() {
+                direct.configure(device)?;
+                self.cycles = device.to_owned();
+                return Ok(());
+            }
             if !matches!(device, "AUTO" | "CPU") {
                 return Err(CommandError::new(ErrorCode::InvalidState,format!("No running renderer to verify Cycles backend '{device}'"))
                     .with_hint("Warm it with session.ping init_gpu:true first, or use apply_engine:false without persist to store only a session preference."));
@@ -654,6 +949,8 @@ pub(crate) struct CallbackExecutor {
     ctx: u64,
     runtime: std::path::PathBuf,
     owner: Owner,
+    direct: Option<DirectCycles>,
+    direct_needs_stop: bool,
     cycles: String,
     working: bool,
     alive_pid: Option<u32>,
@@ -678,6 +975,8 @@ impl CallbackExecutor {
                 lock: ba_supervisor::life_lock_path(&opts.runtime_root, &opts.session_id),
                 idle: opts.idle_shutdown,
             },
+            direct: None,
+            direct_needs_stop: false,
             cycles: String::new(),
             working: false,
             alive_pid: None,
@@ -939,12 +1238,61 @@ impl Drop for CallbackExecutor {
 
 impl RenderExecutor for CallbackExecutor {
     fn reset(&mut self) {
+        if self.direct.take().is_some() {
+            self.direct_needs_stop = true;
+            gpu::renderer_state(
+                json!({"enabled":true,"backend":"lazy","cycles_device":self.cycles}),
+                None,
+            );
+        }
         if self.alive_pid.is_some() || self.is_alive() {
             self.retire();
         }
     }
 
+    fn supports_direct_cycles(&self) -> bool {
+        true
+    }
+
+    fn prepare_direct_cycles(
+        &mut self,
+        engine: &mut NativeEngine,
+        config: &BaConfig,
+    ) -> Result<String, CommandError> {
+        if self.alive_pid.is_some() || self.is_alive() {
+            self.retire();
+        }
+        if std::mem::take(&mut self.direct_needs_stop) {
+            engine.stop_renderer();
+        }
+        DirectCycles::prepare(&mut self.direct, &mut self.cycles, engine, config)
+    }
+
+    fn finish_direct_cycles(&mut self, engine: &mut NativeEngine, metal_watchdog: bool) {
+        DirectCycles::finish(
+            &mut self.direct,
+            &mut self.identity,
+            &self.cycles,
+            engine,
+            metal_watchdog,
+        );
+    }
+
+    fn tick_with_engine(&mut self, engine: &mut NativeEngine) {
+        self.tick();
+        DirectCycles::tick(
+            &mut self.direct,
+            &mut self.direct_needs_stop,
+            self.owner.idle,
+            &self.cycles,
+            engine,
+        );
+    }
+
     fn reserve(&mut self, config: &BaConfig) -> Result<bool, CommandError> {
+        if self.direct.take().is_some() {
+            self.direct_needs_stop = true;
+        }
         self.cycles = config.cycles_device.clone();
         if !self.working {
             self.tick();
@@ -1020,6 +1368,11 @@ impl RenderExecutor for CallbackExecutor {
             self.tick();
         }
         if !self.is_alive() {
+            if let Some(direct) = self.direct.as_mut() {
+                direct.configure(device)?;
+                self.cycles = device.to_owned();
+                return Ok(());
+            }
             if !matches!(device, "AUTO" | "CPU") {
                 return Err(CommandError::new(
                     ErrorCode::InvalidState,

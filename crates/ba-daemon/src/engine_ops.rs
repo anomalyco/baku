@@ -3302,7 +3302,7 @@ pub unsafe fn eng_run_blood(handle: u64, plugin_bin: &[u8]) -> Result<Vec<u8>, S
 pub unsafe fn eng_tick(handle: u64) -> Result<Vec<u8>, String> {
     let eng = unsafe { borrow_eng(handle) }?;
     eng.with_rt(|eng| {
-        ba_commands::render_executor::tick();
+        ba_commands::render_executor::tick_with_engine(&mut eng.engine);
         let config_changed = eng.refresh_config();
         let mut flags = eng.base_flags() | FLAG_OK;
         let (config_blob, status_blob) = if config_changed {

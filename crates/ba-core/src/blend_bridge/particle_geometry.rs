@@ -1286,6 +1286,7 @@ fn affine(m: Mat4) -> [f32; 12] {
     std::array::from_fn(|i| c[(i % 4) * 4 + i / 4])
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_proto(
     file: &Blend<'_>,
     scene: &mut Scene,
@@ -1294,6 +1295,7 @@ fn load_proto(
     worlds: &HashMap<u64, Mat4>,
     old: u64,
     remaining: &mut usize,
+    reused_nonempty: &std::collections::HashSet<Id>,
 ) -> Option<InstanceProto> {
     let owned;
     let object = match objects.get(&old) {
@@ -1310,10 +1312,11 @@ fn load_proto(
     // (also handles objects whose data pointer was remapped during nonmesh::prepare).
     if let Some(existing) = scene.entities.get(&key(b"OB", old))
         && existing.geometry != [0; 16]
-        && scene
-            .meshes
-            .get(&existing.geometry)
-            .is_some_and(|m| !m.indices.is_empty())
+        && (reused_nonempty.contains(&existing.geometry)
+            || scene
+                .meshes
+                .get(&existing.geometry)
+                .is_some_and(|m| !m.indices.is_empty()))
     {
         let t = existing.transform;
         let ent_world = Mat4::from_cols_array(&[
@@ -1625,6 +1628,7 @@ pub(super) fn instances(
     remaining: &mut usize,
     nodes: &super::nodes_mesh::NodesContext,
     dupli_order: &mut HashMap<u64, Vec<Id>>,
+    reused_nonempty: &std::collections::HashSet<Id>,
 ) -> Result<()> {
     if file.evaluation() != ba_blend::scene::InstanceMode::Render {
         return Ok(());
@@ -1939,7 +1943,16 @@ pub(super) fn instances(
             let mut protos: HashMap<u64, Option<InstanceProto>> = HashMap::new();
             for &old in &oblist {
                 protos.entry(old).or_insert_with(|| {
-                    load_proto(file, scene, key, &by_old, nodes.worlds, old, remaining)
+                    load_proto(
+                        file,
+                        scene,
+                        key,
+                        &by_old,
+                        nodes.worlds,
+                        old,
+                        remaining,
+                        reused_nonempty,
+                    )
                 });
             }
             if protos.values().all(Option::is_none) {

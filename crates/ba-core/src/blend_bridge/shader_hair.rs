@@ -261,6 +261,7 @@ pub(in crate::blend_bridge) fn stage_attributes(
     scene: &mut Scene,
     objects: &[ba_blend::scene::Object],
     object_id: &impl Fn(u64) -> Id,
+    reused_slots: &std::collections::HashMap<Id, &[Id]>,
 ) -> Result<()> {
     let mut staged = HashSet::new();
     for object in objects {
@@ -274,7 +275,12 @@ pub(in crate::blend_bridge) fn stage_attributes(
         else {
             continue;
         };
-        let Some(mesh) = scene.meshes.get(&geometry) else {
+        let Some(slots) = scene
+            .meshes
+            .get(&geometry)
+            .map(|m| m.slots.as_slice())
+            .or_else(|| reused_slots.get(&geometry).copied())
+        else {
             continue;
         };
         if !staged.insert(geometry) {
@@ -282,8 +288,7 @@ pub(in crate::blend_bridge) fn stage_attributes(
         }
         let mut wanted = HashSet::new();
         let mut uses_uv = false;
-        for node in mesh
-            .slots
+        for node in slots
             .iter()
             .filter_map(|slot| scene.materials.get(slot))
             .flat_map(|material| material.nodes.values())

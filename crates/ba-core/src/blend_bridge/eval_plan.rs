@@ -10,7 +10,7 @@
 //! re-evaluating, cloning, or re-hashing.
 
 use super::{
-    CachedLower, PreviewPolygonMap, PreviewPolygons, animation, background, camera, constraints,
+    CachedLower, LazyPreviewPolygons, PreviewPolygons, animation, background, camera, constraints,
     eval, generated, geometry, key, lower_light_with_context, matrix, mesh_key_animated,
     modifier_targets, object_color_property, rigs, shapes, source_scene, surface, time_modifier,
     tri_to_quat, visibility, world_transform,
@@ -312,6 +312,7 @@ impl DependencyPlan {
         objects: &[Object],
         worlds: &HashMap<u64, Mat4>,
         scene: &Scene,
+        prev_snapshot: Option<&Snapshot>,
         membership: Option<HashSet<u64>>,
         namespace: Id,
     ) -> Self {
@@ -799,6 +800,19 @@ impl DependencyPlan {
                             &base_mesh,
                             base_scene_mesh.indices.clone(),
                         )
+                    };
+                    (topo, ih)
+                } else if let Some(view) = prev_snapshot.and_then(|s| s.mesh_view(geom_id)) {
+                    let ih = view.record.indices;
+                    let corner_normals = (view.record.flags & 1) != 0;
+                    let topo = if corner_normals {
+                        None
+                    } else {
+                        let indices: Option<Vec<[u32; 3]>> =
+                            (0..view.indices.len()).map(|i| view.triangle(i)).collect();
+                        indices.and_then(|idx| {
+                            geometry::DeformTopologyCache::build(&base_mesh, idx)
+                        })
                     };
                     (topo, ih)
                 } else {
@@ -1332,7 +1346,7 @@ fn canonical_indices_hash(indices: &[[u32; 3]]) -> H {
 /// Evaluate ONLY the frame-dependent subset of the scene and patch it directly
 /// onto the cached validated `Snapshot`, leaving all frame-invariant objects,
 /// meshes, materials, lights, cameras, and assets completely untouched.
-pub(super) type IncrementalFrameOutput = (Arc<Snapshot>, Vec<String>, PreviewPolygonMap);
+pub(super) type IncrementalFrameOutput = (Arc<Snapshot>, Vec<String>, LazyPreviewPolygons);
 
 pub(super) fn lower_frame_incremental(
     blend: &Blend<'_>,
@@ -2012,30 +2026,45 @@ pub(super) fn lower_frame_incremental(
                         (lowered.positions.clone(), lowered.normals.clone()),
                     );
                 }
-                if color_source.positions.len() == lowered.positions.len()
-                    && color_source.face_offsets.len() >= 2
-                {
-                    // Skip cloning PreviewPolygons if topology is unchanged.
-                    let poly_unchanged = cached.polygons.get(&id).is_some_and(|p| {
-                        p.vertex_count == color_source.positions.len()
-                            && p.face_offsets.len() == color_source.face_offsets.len()
-                            && p.corner_verts.len() == color_source.corner_verts.len()
-                            && !dyn_evaluated.contains_key(&id)
-                    });
-                    if !poly_unchanged {
-                        Arc::make_mut(&mut cached.polygons).insert(
-                            id,
-                            Arc::new(PreviewPolygons {
-                                vertex_count: color_source.positions.len(),
-                                face_offsets: color_source.face_offsets.clone(),
-                                corner_verts: color_source.corner_verts.clone(),
-                                sharp_face: color_source.sharp_face.clone(),
-                                material_indices: color_source.material_indices.clone(),
-                            }),
-                        );
+                // Only maintain PreviewPolygons when a preview rasterizer has
+                // already requested them; Cycles/headless renders allocate none.
+                if let Some(existing_map) = cached.polygons.get() {
+                    if color_source.positions.len() == lowered.positions.len()
+                        && color_source.face_offsets.len() >= 2
+                    {
+                        let poly_unchanged = existing_map.get(&id).is_some_and(|p| {
+                            p.vertex_count == color_source.positions.len()
+                                && p.face_offsets.len() == color_source.face_offsets.len()
+                                && p.corner_verts.len() == color_source.corner_verts.len()
+                                && !dyn_evaluated.contains_key(&id)
+                        });
+                        if !poly_unchanged {
+                            let mut next_map = Arc::clone(existing_map);
+                            Arc::make_mut(&mut next_map).insert(
+                                id,
+                                Arc::new(PreviewPolygons {
+                                    vertex_count: color_source.positions.len(),
+                                    face_offsets: color_source.face_offsets.clone(),
+                                    corner_verts: color_source.corner_verts.clone(),
+                                    sharp_face: color_source.sharp_face.clone(),
+                                    material_indices: color_source.material_indices.clone(),
+                                }),
+                            );
+                            let cell = std::sync::OnceLock::new();
+                            let _ = cell.set(next_map);
+                            cached.polygons = Arc::new(cell);
+                        }
+                    } else if existing_map.contains_key(&id) {
+                        let mut next_map = Arc::clone(existing_map);
+                        Arc::make_mut(&mut next_map).remove(&id);
+                        let cell = std::sync::OnceLock::new();
+                        let _ = cell.set(next_map);
+                        cached.polygons = Arc::new(cell);
                     }
                 } else {
-                    Arc::make_mut(&mut cached.polygons).remove(&id);
+                    // Detach from any prior frame's uninitialized sidecar cell
+                    // so a later lazy build on an older frame cannot leak here.
+                    cached.polygons = Arc::new(std::sync::OnceLock::new());
                 }
                 patch.meshes_put.push((id, lowered));
             }

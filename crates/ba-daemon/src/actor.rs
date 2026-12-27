@@ -981,7 +981,7 @@ pub(crate) fn run(
         if actor.state.shutdown_requested || shared.stop_requested.load(Ordering::SeqCst) {
             break "session.shutdown";
         }
-        ba_commands::render_executor::tick();
+        ba_commands::render_executor::tick_with_engine(&mut actor.engine);
         let pending = shared.observers.lock().unwrap().pop_front();
         if let Some(request) = pending
             && !request.gone.load(Ordering::Acquire)

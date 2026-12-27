@@ -268,10 +268,25 @@ pub fn expected_peak_mib() -> u64 {
     }
 }
 
-/// This process's VRAM on every GPU (MiB): 0 when NVML lists it nowhere, None without NVML.
+/// This process's VRAM on every GPU (MiB), including a directly managed
+/// `ba-cycles-worker` child when recorded in `RENDERER`: 0 when NVML lists it
+/// nowhere, None without NVML.
 fn own_vram_mib() -> Option<u64> {
-    ba_supervisor::vram::process_vram_mib()
-        .map(|by_pid| by_pid.get(&std::process::id()).copied().unwrap_or(0))
+    let self_pid = std::process::id();
+    let worker_pid = RENDERER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|s| s["worker_pid"].as_u64())
+        .and_then(|p| u32::try_from(p).ok())
+        .filter(|&p| p != self_pid);
+    ba_supervisor::vram::process_vram_mib().map(|by_pid| {
+        let own = by_pid.get(&self_pid).copied().unwrap_or(0);
+        let child = worker_pid
+            .and_then(|pid| by_pid.get(&pid).copied())
+            .unwrap_or(0);
+        own.saturating_add(child)
+    })
 }
 
 /// While the slot is held, read this process's VRAM every [`SAMPLE_EVERY`]: raise the stored
@@ -657,6 +672,46 @@ pub fn run_command(
         }
     }
     result
+}
+
+/// Ensure GPU slot admission settings are active for `f`, including when an
+/// outer `run_command` scope was opened on a CPU-author `NativeEngine`
+/// (`settings: None`) before routing a local Cycles render directly to its
+/// isolated `ba-cycles-worker` child. Restores the outer scope's prior
+/// `settings` on exit while keeping any acquired slot report so the outer
+/// `run_command` emits `gpu_wait_ms` and `gpu_slot`.
+pub fn run_with_gpu_settings(
+    settings: Option<Settings>,
+    f: impl FnOnce() -> Result<Value, CommandError>,
+) -> Result<Value, CommandError> {
+    let installed = SCOPE.with(|s| {
+        let mut borrow = s.borrow_mut();
+        let scope = borrow.as_mut()?;
+        if scope.settings.is_none() {
+            scope.settings = settings.clone();
+            Some(true)
+        } else {
+            Some(false)
+        }
+    });
+    match installed {
+        None => run_command(settings, f),
+        Some(false) => f(),
+        Some(true) => {
+            struct Restore;
+            impl Drop for Restore {
+                fn drop(&mut self) {
+                    SCOPE.with(|s| {
+                        if let Some(scope) = s.borrow_mut().as_mut() {
+                            scope.settings = None;
+                        }
+                    });
+                }
+            }
+            let _restore = Restore;
+            f()
+        }
+    }
 }
 
 /// This command's renders do not use the GPU, so they take no slot and never queue for
