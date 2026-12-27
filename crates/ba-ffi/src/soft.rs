@@ -196,9 +196,101 @@ pub unsafe extern "C" fn ba_soft_layer_raw(
                 .checked_mul(samples)
                 .ok_or_else(|| invalid("soft loads overflow"))?,
         )?;
-        let result = layer::solve(params, input, force_cpu != 0).map_err(|e| invalid(&e))?;
+        let result =
+            layer::solve_checked(params, input, force_cpu != 0).map_err(map_layer_error)?;
         dst.as_ptr()
             .copy_from_nonoverlapping(result.as_ptr(), count);
         Ok(())
     })
+}
+
+fn map_layer_error(err: layer::LayerError) -> Failure {
+    match err {
+        layer::LayerError::InvalidInput(msg) => invalid(msg),
+        layer::LayerError::Runtime(msg) => engine(msg),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_layer() -> BaSoftLayer {
+        BaSoftLayer {
+            material: [0.096, 750., 960., 0.32],
+            envelope: [0.8, 1.1, 1.5, 8.],
+            reference: [0., -9.81, 0., 0.],
+            support: [0., 0., 0., f32::MAX],
+        }
+    }
+
+    fn zero_response() -> BaSoftResponse {
+        BaSoftResponse {
+            motion: [0.; 4],
+            unload: [0.; 4],
+            velocity: [0.; 4],
+        }
+    }
+
+    #[test]
+    fn soft_layer_raw_distinguishes_invalid_input_from_runtime_error() {
+        assert_eq!(
+            map_layer_error(layer::LayerError::InvalidInput("bad input")).0,
+            BaStatus::InvalidArgument
+        );
+        assert_eq!(
+            map_layer_error(layer::LayerError::Runtime("Vulkan out of memory".into())).0,
+            BaStatus::Engine
+        );
+
+        let ok = sample_layer();
+        let mut bad = ok;
+        bad.material[1] = -1.0;
+        let loads = [[0., -9.81, 0., 0.], [2.0, -9.81, 0.5, 1.0 / 120.0]];
+        let bad_loads = [[0., -9.81, 0., 0.01]];
+        let mut out = zero_response();
+
+        unsafe {
+            assert_eq!(
+                ba_soft_layer_raw(&ok, 1, loads.as_ptr(), loads.len(), 2, &mut out),
+                BaStatus::InvalidArgument
+            );
+            assert_eq!(
+                ba_soft_layer_raw(&ok, 0, loads.as_ptr(), 0, 0, &mut out),
+                BaStatus::InvalidArgument
+            );
+            assert_eq!(
+                ba_soft_layer_raw(&ok, 1, loads.as_ptr(), 0, 0, &mut out),
+                BaStatus::InvalidArgument
+            );
+            assert_eq!(
+                ba_soft_layer_raw(&bad, 1, loads.as_ptr(), loads.len(), 0, &mut out),
+                BaStatus::InvalidArgument
+            );
+            assert_eq!(
+                ba_soft_layer_raw(&ok, 1, bad_loads.as_ptr(), 1, 0, &mut out),
+                BaStatus::InvalidArgument
+            );
+
+            let mut cpu_out = zero_response();
+            let mut auto_out = zero_response();
+            assert_eq!(
+                ba_soft_layer_raw(&ok, 1, loads.as_ptr(), loads.len(), 1, &mut cpu_out),
+                BaStatus::Ok
+            );
+            assert_eq!(
+                ba_soft_layer_raw(&ok, 1, loads.as_ptr(), loads.len(), 0, &mut auto_out),
+                BaStatus::Ok
+            );
+            for (a, c) in auto_out.motion.iter().zip(cpu_out.motion) {
+                assert!((a - c).abs() < 1e-5, "auto={auto_out:?} cpu={cpu_out:?}");
+            }
+            for (a, c) in auto_out.unload.iter().zip(cpu_out.unload) {
+                assert!((a - c).abs() < 1e-5, "auto={auto_out:?} cpu={cpu_out:?}");
+            }
+            for (a, c) in auto_out.velocity.iter().zip(cpu_out.velocity) {
+                assert!((a - c).abs() < 1e-5, "auto={auto_out:?} cpu={cpu_out:?}");
+            }
+        }
+    }
 }
