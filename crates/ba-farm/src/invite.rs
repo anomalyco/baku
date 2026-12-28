@@ -57,7 +57,7 @@ pub const TTL_SECS: u64 = 300;
 /// Clock slack allowed when a worker checks a home-issued expiry: a machine whose clock runs
 /// behind by up to two minutes must still accept a fresh five-minute ticket. The home's own
 /// clock remains authoritative when it redeems.
-const CLOCK_SLACK_SECS: u64 = 120;
+pub(crate) const CLOCK_SLACK_SECS: u64 = 120;
 /// Most routing hints one ticket may carry, checked before dialling.
 pub const MAX_ADDRS: usize = 16;
 /// Largest accepted ticket in bytes, checked before parsing.

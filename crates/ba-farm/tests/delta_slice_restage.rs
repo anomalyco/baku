@@ -569,6 +569,7 @@ async fn remote_backing_basim_multi_chunk_stages_once_and_zero_home_bake_bytes()
         input_cache_hit_bytes: 0,
         cas_new_bytes: manifest.len,
         cas_reused_bytes: 0,
+        sim_slices: None,
     };
 
     let spec = RunSpec {

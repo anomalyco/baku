@@ -424,6 +424,18 @@ struct EphemeralDaemonGuard {
 
 impl EphemeralDaemonGuard {
     fn prepare(globals: &Globals) -> (Globals, Self) {
+        Self::prepare_with_default_idle(globals, EPHEMERAL_IDLE_SHUTDOWN_SECS)
+    }
+
+    /// Prepare an ephemeral local session daemon for remote/cloud `ba run`,
+    /// disabling idle auto-shutdown by default (`0`) so slow cloud pod
+    /// provisioning / preset fallback (>60 s) never races the local daemon.
+    /// `Drop` always stops and cleans up the daemon when `ba run` finishes.
+    fn prepare_remote(globals: &Globals) -> (Globals, Self) {
+        Self::prepare_with_default_idle(globals, 0)
+    }
+
+    fn prepare_with_default_idle(globals: &Globals, default_idle_secs: u64) -> (Globals, Self) {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.subsec_nanos());
@@ -434,7 +446,7 @@ impl EphemeralDaemonGuard {
         scoped.idle_shutdown_secs = Some(
             globals
                 .idle_shutdown_secs
-                .unwrap_or(EPHEMERAL_IDLE_SHUTDOWN_SECS),
+                .unwrap_or(default_idle_secs),
         );
         scoped.no_start = false;
         let paths = session::Paths::from_globals(&scoped);
@@ -1261,7 +1273,7 @@ fn exec_remote_blood(
     let (scoped_globals, _ephemeral_guard) = if explicit_session {
         (globals.clone(), None)
     } else {
-        let (sg, guard) = EphemeralDaemonGuard::prepare(globals);
+        let (sg, guard) = EphemeralDaemonGuard::prepare_remote(globals);
         (sg, Some(guard))
     };
 
@@ -1782,5 +1794,40 @@ pub fn run(globals: &Globals, args: &[String]) -> i32 {
             output::print_error(&e, globals.pretty);
             e.exit
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_ephemeral_daemon_disables_idle_shutdown_while_local_defaults_to_60s() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut globals = Globals {
+            runtime_dir: Some(tmp.path().to_path_buf()),
+            ..Globals::default()
+        };
+
+        let (local_scoped, local_guard) = EphemeralDaemonGuard::prepare(&globals);
+        assert_eq!(
+            local_scoped.idle_shutdown_secs,
+            Some(EPHEMERAL_IDLE_SHUTDOWN_SECS)
+        );
+        drop(local_guard);
+
+        let (remote_scoped, remote_guard) = EphemeralDaemonGuard::prepare_remote(&globals);
+        assert_eq!(
+            remote_scoped.idle_shutdown_secs,
+            Some(0),
+            "remote/cloud ephemeral daemon must disable 60s idle auto-exit during pod provisioning"
+        );
+        drop(remote_guard);
+
+        // Explicit user --idle-shutdown override is still respected.
+        globals.idle_shutdown_secs = Some(900);
+        let (override_scoped, override_guard) = EphemeralDaemonGuard::prepare_remote(&globals);
+        assert_eq!(override_scoped.idle_shutdown_secs, Some(900));
+        drop(override_guard);
     }
 }

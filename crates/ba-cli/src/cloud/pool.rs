@@ -756,7 +756,8 @@ fn destroy_with(
             ));
         }
         let age = now.saturating_sub(row.started_at);
-        let past_grace = age >= BOOT_S || now >= row.expires_at.saturating_add(120);
+        let past_grace =
+            age >= BOOT_S || (row.expires_at != 0 && now >= row.expires_at.saturating_add(120));
         if explicit || past_grace {
             return Ok(DestroyOutcome::Confirmed);
         }
@@ -2135,5 +2136,143 @@ mod tests {
         .expect("reaper must clear dead id=null reservation after BOOT_S");
         assert!(store.ledger.instances.is_empty());
         assert!(!use_path.exists());
+    }
+
+    #[test]
+    fn reconcile_keeps_unbounded_active_pod_alive_past_3600s_and_retires_when_idle() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let root = tempfile::tempdir().unwrap();
+        let mut store = Store::open(root.path(), "runpod").unwrap();
+        let limits = super::super::billing::Limits {
+            max_instances: 2,
+            max_hourly_micro: 10_000_000,
+            max_total_micro: 50_000_000,
+            idle_shutdown_s: 600,
+            max_lifetime_s: 0,
+        };
+        let started = 1_800_000_000u64;
+        let invite = "0123456789abcdef0123456789abcdef";
+        let tag = store
+            .ledger
+            .reserve(
+                limits,
+                Request {
+                    session: "fargo",
+                    preset: "rtx5090",
+                    rate_micro: 2_500_000,
+                    count: 1,
+                    keep_warm_s: 600,
+                    now: started,
+                    max_usd_micro: None,
+                },
+                invite,
+            )
+            .unwrap();
+        store.ledger.instances[0].id = Some("pod-live-1".into());
+        store.ledger.instances[0].observed_live = true;
+        store.save().unwrap();
+
+        struct BusyThenIdleBroker {
+            busy: AtomicBool,
+            revoked: AtomicUsize,
+        }
+        impl BrokerOps for BusyThenIdleBroker {
+            fn inspect(&self, _invite: &str) -> Result<String> {
+                Ok(if self.busy.load(Ordering::SeqCst) {
+                    "busy".into()
+                } else {
+                    "idle".into()
+                })
+            }
+            fn revoke(&self, _invite: &str) -> Result<()> {
+                self.revoked.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            fn report_health(&self, _invite: &str, _verdict: &str) {}
+        }
+
+        struct LiveThenGoneProvider {
+            terminated: AtomicBool,
+        }
+        impl ProviderOps for LiveThenGoneProvider {
+            fn list(&self, _ns: &str, _tag: &str) -> Result<Vec<String>> {
+                Ok(if self.terminated.load(Ordering::SeqCst) {
+                    Vec::new()
+                } else {
+                    vec!["pod-live-1".into()]
+                })
+            }
+            fn status(&self, _ns: &str, _id: &str, _tag: &str) -> Result<Presence> {
+                Ok(if self.terminated.load(Ordering::SeqCst) {
+                    Presence::Terminal
+                } else {
+                    Presence::Live
+                })
+            }
+            fn terminate(&self, _ns: &str, _id: &str) -> Result<()> {
+                self.terminated.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+            fn health(&self, _ns: &str, _id: &str, _tag: &str) -> Option<super::super::adapter::Health> {
+                Some(super::super::adapter::Health::Healthy)
+            }
+            fn validate_recovered_id(&self, _id: &str) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let broker = BusyThenIdleBroker {
+            busy: AtomicBool::new(true),
+            revoked: AtomicUsize::new(0),
+        };
+        let provider = LiveThenGoneProvider {
+            terminated: AtomicBool::new(false),
+        };
+        // Actively rendering at 3,604 s and 10,800 s: never retired!
+        for elapsed in [3_604u64, 7_200, 10_800] {
+            reconcile_with(
+                &broker,
+                &provider,
+                "",
+                &mut store,
+                false,
+                true,
+                false,
+                &|| started + elapsed,
+            )
+            .unwrap();
+            assert_eq!(store.ledger.instances.len(), 1);
+            assert_eq!(store.ledger.instances[0].tag, tag);
+            assert!(!provider.terminated.load(Ordering::SeqCst));
+            assert_eq!(broker.revoked.load(Ordering::SeqCst), 0);
+        }
+        // Transitions to idle: stays warm until idle_shutdown_s elapses, then retires.
+        broker.busy.store(false, Ordering::SeqCst);
+        reconcile_with(
+            &broker,
+            &provider,
+            "",
+            &mut store,
+            false,
+            true,
+            false,
+            &|| started + 10_800 + 599,
+        )
+        .unwrap();
+        assert_eq!(store.ledger.instances.len(), 1);
+        reconcile_with(
+            &broker,
+            &provider,
+            "",
+            &mut store,
+            false,
+            true,
+            false,
+            &|| started + 10_800 + 600,
+        )
+        .unwrap();
+        assert!(store.ledger.instances.is_empty());
+        assert!(provider.terminated.load(Ordering::SeqCst));
+        assert_eq!(broker.revoked.load(Ordering::SeqCst), 1);
     }
 }

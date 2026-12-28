@@ -224,6 +224,7 @@ struct DirectFlush {
 struct Offer {
     reserved: Option<Lease>,
     slices: Option<Arc<crate::slices::Index>>,
+    remote_slices: Option<Arc<crate::broker::RemoteSlices>>,
     /// Original unprojected full source bundle (retained when delta-slicing a
     /// BASIM001/BAFLUID1 run so each subsequent lease projects only its own
     /// delta sim-slice without re-staging the base .blend).
@@ -583,6 +584,7 @@ impl Home {
                 input: preserved_input,
                 last_scene: preserved_last_scene,
                 route: preserved_route,
+                grant_sender: None,
                 peer_bytes: preserved_peer_bytes,
                 relay_peer,
                 outbox_frames: 0,
@@ -627,27 +629,42 @@ impl Home {
                 if !crate::broker::peer_metered(&s.peers[&peer].conn) {
                     continue;
                 }
-                if !r.bundle.remote_shared_volume()
-                    && !r.bundle.remote_seeders().contains(&peer)
-                {
-                    let seeder_in_swarm = r
-                        .swarm
-                        .participants
-                        .values()
-                        .any(|a| r.bundle.remote_seeders().contains(&a.id));
-                    if !seeder_in_swarm
-                        && r.bundle.remote_seeders().iter().any(|seeder| {
-                            s.peers.get(seeder).is_some_and(|p| {
-                                p.conn.open()
-                                    && self.allowed(&s, *seeder, p.owner, r)
-                                    && !r.declined.contains(seeder.as_bytes())
-                            })
-                        })
-                    {
-                        continue;
+                // Eagerly register any live pinned seeder's route + grant sender
+                // into `r.swarm` so siblings never sit idle waiting for the seeder
+                // to take its own OfferRemote first.
+                let seeder_entries: Vec<_> = r
+                    .bundle
+                    .remote_seeders()
+                    .iter()
+                    .filter_map(|seeder| {
+                        let p = s.peers.get(seeder)?;
+                        if !p.conn.open()
+                            || !self.allowed(&s, *seeder, p.owner, r)
+                            || r.declined.contains(seeder.as_bytes())
+                        {
+                            return None;
+                        }
+                        let route = effective_peer_route(*seeder, &p.route, &p.conn)?;
+                        Some((*seeder, p.owner, route, p.grant_sender.clone(), r.relay.clone()))
+                    })
+                    .collect();
+                if !seeder_entries.is_empty() {
+                    for (seeder_id, _, route, _, _) in &seeder_entries {
+                        if let Some(p) = s.peers.get_mut(seeder_id) {
+                            p.route = Some(route.clone());
+                        }
+                    }
+                    if let Some(run_mut) = s.runs.get_mut(&id) {
+                        for (_, seeder_owner, route, sender, relay) in seeder_entries {
+                            run_mut.swarm.join(seeder_owner, route);
+                            if let Some(gs) = sender {
+                                run_mut.swarm.register_sender(id, seeder_owner, gs, relay);
+                            }
+                        }
                     }
                 }
             }
+            let r = &s.runs[&id];
             // Conservative cold estimate. No global inventory exchange:
             // only a peer that proved the previous bundle prepared gets
             // a warm allowance. Keep relay overhead out of direct rates.
@@ -731,6 +748,7 @@ impl Home {
             let mut offer = Offer {
                 reserved: None,
                 slices: r.slices.clone(),
+                remote_slices: r.remote_slices.clone(),
                 slice_source: None,
                 calibrate,
                 source: r.bundle.digest,
@@ -748,13 +766,7 @@ impl Home {
                 peer,
                 profile: cohort.profile,
             };
-            let mut route = lane.route.clone();
-            // Routes is sent immediately after Pair, before hole punching
-            // necessarily settles. Include the authenticated socket Home
-            // observes now, even for ephemeral workers with private NICs.
-            if let (Some(addr), PeerLink::Quic(conn)) = (&mut route, &lane.conn) {
-                crate::endpoint::merge_observed_paths(addr, conn);
-            }
+            let route = effective_peer_route(peer, &lane.route, &lane.conn);
             if offer.slices.is_some() {
                 let lanes = r.lanes(&s);
                 let run = s.runs.get_mut(&id).context("missing run")?;
@@ -774,6 +786,9 @@ impl Home {
                 offer.reserved = Some(lease);
             }
             if let Some(route) = route {
+                if let Some(p) = s.peers.get_mut(&peer) {
+                    p.route = Some(route.clone());
+                }
                 s.runs.get_mut(&id).unwrap().swarm.join(owner, route);
             }
             s.remember_lane(id, peer);
@@ -794,6 +809,12 @@ impl Home {
 
     async fn conversation(&self, link: &mut Link, owner: Owner, cohort: Cohort) -> Result<()> {
         let peer = link.conn.remote_id();
+        {
+            let mut s = self.lock();
+            if let Some(p) = s.peers.get_mut(&peer).filter(|p| p.owner == owner) {
+                p.grant_sender = Some(link.grant_sender());
+            }
+        }
         let mut ready = None;
         loop {
             let changed = self.0.changed.notified();
@@ -1820,12 +1841,14 @@ impl Home {
                 break;
             }
         }
-        // For a remote-seeded scene without a shared volume, wait for the
-        // pinned seeder to join the swarm on its own select() notification.
-        if !o.bundle.is_remote() {
-        } else if !o.bundle.remote_shared_volume()
+        // For a remote-seeded scene without a shared volume, give a bounded
+        // wait for the pinned seeder to appear in the swarm (never hang
+        // indefinitely in state="staging" if the seeder's route is unavailable).
+        if o.bundle.is_remote()
+            && !o.bundle.remote_shared_volume()
             && !o.bundle.remote_seeders().contains(&o.peer)
         {
+            let seeder_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
             loop {
                 let changed = self.0.changed.notified();
                 let (seeder_in_swarm, seeder_alive) = {
@@ -1850,14 +1873,42 @@ impl Home {
                 }
                 tokio::select! {
                     _ = changed => {}
+                    _ = tokio::time::sleep_until(seeder_deadline) => break,
                     _ = link.conn.closed() => bail!("disconnected"),
                 }
             }
         }
         let mut s = self.lock();
         self.authorize(&s, o)?;
+        // Refresh every swarm participant's live route (observed NAT IP +
+        // relay URL) from its active QUIC connection right before signing the
+        // SwarmGrant so late relay discovery or NAT rebinding is never stale.
+        let refreshed: Vec<(Owner, EndpointAddr)> = s
+            .runs
+            .get(&o.scope.run)
+            .map(|run| {
+                run.swarm
+                    .participants
+                    .iter()
+                    .filter_map(|(&owner, addr)| {
+                        let p = s.peers.get(&addr.id)?;
+                        effective_peer_route(addr.id, &p.route, &p.conn).map(|r| (owner, r))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (_, addr) in &refreshed {
+            if let Some(p) = s.peers.get_mut(&addr.id) {
+                p.route = Some(addr.clone());
+            }
+        }
+        if let Some(run_mut) = s.runs.get_mut(&o.scope.run) {
+            for (owner, addr) in refreshed {
+                run_mut.swarm.refresh_route(owner, addr);
+            }
+        }
         let run = &s.runs[&o.scope.run];
-        let skip = if s.peers[&o.peer].route.is_none() {
+        let skip = if !run.swarm.participants.contains_key(&o.owner) {
             Some("no_route")
         } else if run.swarm.participants.len() < 2 {
             Some("no_sibling")
@@ -2051,6 +2102,7 @@ impl Home {
                                     && state.peers.values().any(|p| {
                                         let peer_key = p.reconnecting_owner.unwrap_or(p.owner).peer;
                                         peer_key == leader
+                                            && !matches!(p.state, "yielded" | "unavailable" | "idle")
                                             && (p.conn.open()
                                                 || (p.state == "reconnecting"
                                                     && !p.health_status.is_dead()))
@@ -2083,11 +2135,20 @@ impl Home {
             }
         }
         let delta_slices = o.slice_source.is_some() && o.slices.is_some();
-        let can_pipeline = crate::wire::metered(link.conn.alpn()) && o.slices.is_none();
+        let remote_delta = o.remote_slices.is_some() && link.conn.alpn() == crate::wire::METERED_ALPN;
+        let can_pipeline = crate::wire::metered(link.conn.alpn())
+            && o.slices.is_none()
+            && !remote_delta;
         let mut prefetched: Option<Lease> = None;
         loop {
             let (lease, already_sent) = match reserved.take() {
-                Some(lease) => (lease, false),
+                Some(lease) => {
+                    if let Some(p) = self.lock().peers.get_mut(&o.peer) {
+                        p.state = "reserved";
+                    }
+                    self.0.changed.notify_waiters();
+                    (lease, false)
+                }
                 None => match prefetched.take() {
                     Some(lease) => (lease, true),
                     None => match self.take(o)? {
@@ -2099,6 +2160,13 @@ impl Home {
             if delta_slices {
                 let ok = self
                     .send_sim_slice(link, o, &lease, &mut traffic, staging_idle)
+                    .await?;
+                if !ok {
+                    return Ok(());
+                }
+            } else if remote_delta {
+                let ok = self
+                    .send_remote_sim_slices(link, o, &lease, &mut traffic, staging_idle)
                     .await?;
                 if !ok {
                     return Ok(());
@@ -2173,15 +2241,278 @@ impl Home {
             }
             if prefetched.is_none() {
                 let s = self.lock();
-                // A new offer gives another waiting run an opportunity.
+                // Only yield this warm offer if ANOTHER active run in `s.order`
+                // can actually delegate to THIS peer (disjoint cloud permits
+                // never force a pod to drop its warm child and re-stage!).
                 // Legacy non-delta sliced runs still re-offer per chunk;
                 // METERED_ALPN delta-sliced runs keep the base scene open
                 // across consecutive chunks of the same run.
-                if s.order.len() > 1 || (o.slices.is_some() && !delta_slices) {
+                if self.has_other_eligible_run(&s, run, o.peer, o.owner)
+                    || (o.slices.is_some() && !delta_slices)
+                {
                     return Ok(());
                 }
             }
         }
+    }
+
+    fn has_other_eligible_run(
+        &self,
+        s: &State,
+        current_run: Id,
+        peer: EndpointId,
+        owner: Owner,
+    ) -> bool {
+        s.order.iter().any(|&other_id| {
+            other_id != current_run
+                && s.runs.get(&other_id).is_some_and(|r| {
+                    r.can_delegate()
+                        && !r.declined.contains(&owner.peer)
+                        && self.allowed(s, peer, owner, r)
+                })
+        })
+    }
+
+    /// Stream lightweight per-frame `BASIM001`/`BAFLUID1` delta slice metadata
+    /// for a `SceneBacking::Remote` lease. Home sends ONLY the tiny manifest
+    /// descriptor and a P2P `SwarmGrant` (0 sim bytes from Home); the worker
+    /// pulls delta chunks from local CAS, shared volume CAS, or P2P from Pod 0.
+    async fn send_remote_sim_slices(
+        &self,
+        link: &mut Link,
+        o: &Offer,
+        lease: &Lease,
+        traffic: &mut Traffic,
+        staging_idle: Duration,
+    ) -> Result<bool> {
+        let rs = o
+            .remote_slices
+            .clone()
+            .context("missing remote sim slices")?;
+        let attempt = lease.attempt;
+        let Scope { offer, .. } = o.scope;
+        let device = o.bundle.manifest.recipe.device;
+        for unit in &lease.units {
+            let slice = rs.frame(unit.frame, device)?;
+            // Push an ephemeral per-slice SwarmGrant to the seeder and this
+            // sibling so any missing delta chunks transfer P2P with zero Home bytes.
+            {
+                let mut s = self.lock();
+                self.authorize(&s, o)?;
+                let run = &s.runs[&o.scope.run];
+                let has_remote_cloud = run.swarm.participants.values().any(|a| {
+                    is_remote_cloud_addr(s.peers.get(&a.id).is_some_and(|p| p.cloud.is_some()), a)
+                });
+                let producer = run.bundle.remote_seeders().iter().find_map(|seeder| {
+                    run.swarm
+                        .participants
+                        .values()
+                        .find(|a| {
+                            a.id == *seeder
+                                && producer_reachable_for_cohort(
+                                    has_remote_cloud,
+                                    s.peers.get(&a.id).is_some_and(|p| p.cloud.is_some()),
+                                    a,
+                                )
+                        })
+                        .map(|a| a.id)
+                });
+                let key = s.trust.key();
+                if let Some(run_mut) = s.runs.get_mut(&o.scope.run) {
+                    let _ = run_mut.swarm.send_slice(
+                        link,
+                        o.scope.run,
+                        o.owner,
+                        &slice.manifest.chunks,
+                        producer,
+                        &key,
+                        o.relay.clone(),
+                    );
+                }
+            }
+            link.send(Message::SimSlice {
+                offer,
+                attempt,
+                manifest_sha256: slice.digest,
+                manifest_len: slice.descriptor.len() as u64,
+                logical_bytes: slice.manifest.len,
+            })
+            .await?;
+
+            let progress = traffic.progress.clone();
+            let serve = async {
+                let mut descriptor = false;
+                let mut seeded = 0u64;
+                let mut seeded_indices = BTreeSet::new();
+                let slice_scope = Scope {
+                    run: o.scope.run,
+                    offer,
+                    attempt: None,
+                    ordinal: None,
+                };
+                loop {
+                    let (seq, msg) = link.recv().await?;
+                    traffic
+                        .progress
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    match msg {
+                        Message::Need {
+                            offer: need_offer,
+                            kind: Kind::Manifest,
+                            indices,
+                        } if need_offer == offer && !descriptor && indices == [0] => {
+                            descriptor = true;
+                            traffic
+                                .send_window(
+                                    link,
+                                    slice_scope,
+                                    Kind::Manifest,
+                                    seq,
+                                    &indices,
+                                    |_| {
+                                        let mut state = self.lock();
+                                        self.authorize(&state, o)?;
+                                        let run = state
+                                            .runs
+                                            .get_mut(&o.scope.run)
+                                            .context("closed")?;
+                                        run.input += slice.descriptor.len() as u64;
+                                        Ok((slice.descriptor.as_slice(), None))
+                                    },
+                                )
+                                .await?;
+                        }
+                        Message::Seeded {
+                            offer: seed_offer,
+                            source,
+                            index,
+                            rtt_us,
+                        } if descriptor && seed_offer == offer => {
+                            let chunk = slice
+                                .manifest
+                                .chunks
+                                .get(index as usize)
+                                .context("invalid remote delta leaf")?;
+                            ensure!(
+                                seeded_indices.insert(index) && source != o.owner.peer,
+                                "duplicate or self seed on remote delta slice"
+                            );
+                            let len = u64::from(chunk.len);
+                            seeded += len;
+                            let mut s = self.lock();
+                            self.authorize(&s, o)?;
+                            let plan = &mut s.runs.get_mut(&o.scope.run).unwrap().swarm;
+                            let relayed = plan
+                                .scope
+                                .receipt(source, o.owner.peer, chunk.blake3)
+                                .unwrap_or(false);
+                            plan.succeeded += 1;
+                            if s.runs[&o.scope.run]
+                                .swarm
+                                .participants
+                                .keys()
+                                .any(|p| p.peer == source)
+                            {
+                                s.live.seed(source, o.owner.peer, len, rtt_us, relayed);
+                            }
+                        }
+                        Message::SimSlicePrepared {
+                            offer: prep_offer,
+                            attempt: prep_attempt,
+                            manifest_sha256,
+                        } if descriptor
+                            && prep_offer == offer
+                            && prep_attempt == attempt
+                            && manifest_sha256 == slice.digest =>
+                        {
+                            let hits = slice
+                                .manifest
+                                .len
+                                .checked_sub(seeded)
+                                .context("invalid remote delta slice inventory")?;
+                            let mut s = self.lock();
+                            self.authorize(&s, o)?;
+                            let r = s.runs.get_mut(&o.scope.run).context("run closed")?;
+                            r.sample_bytes += slice.sample_bytes;
+                            r.max_sample_bytes = r.max_sample_bytes.max(slice.sample_bytes);
+                            r.peer_bytes += seeded;
+                            self.0
+                                .pod_to_pod_bytes
+                                .fetch_add(seeded, std::sync::atomic::Ordering::Relaxed);
+                            r.hits += hits;
+                            let p = s.peers.get_mut(&o.peer).context("peer gone")?;
+                            p.peer_bytes += seeded;
+                            p.hits += hits;
+                            return Ok(true);
+                        }
+                        Message::Progress { attempt: a, .. } if a == attempt || a == offer => {}
+                        Message::Capacity {
+                            offer: cap_offer,
+                            quota,
+                            required,
+                            available,
+                        } if cap_offer == offer => {
+                            let mut refusal =
+                                crate::worker::capacity_detail(quota, required, available);
+                            refusal["worker"] = o.peer.to_string().into();
+                            if let Some(r) = self.lock().runs.get_mut(&o.scope.run) {
+                                r.refusal = Some(refusal);
+                            }
+                            self.release(o, Reason::CacheFull, None);
+                            return Ok(false);
+                        }
+                        Message::Decline {
+                            offer: dec_offer,
+                            reason,
+                        } if dec_offer == offer => {
+                            self.release(o, reason, None);
+                            return Ok(false);
+                        }
+                        Message::Yield {
+                            attempt: y_attempt,
+                            reason,
+                        } if y_attempt == attempt => {
+                            self.release(o, reason, None);
+                            return Ok(false);
+                        }
+                        Message::Failed {
+                            attempt: f_attempt,
+                            reason,
+                        } if f_attempt == attempt => {
+                            self.release(o, reason, None);
+                            return Ok(false);
+                        }
+                        Message::FailedDiagnostic {
+                            attempt: f_attempt,
+                            reason,
+                            diagnostic,
+                        } if f_attempt == attempt || f_attempt == offer => {
+                            self.release(o, reason, Some(&diagnostic));
+                            return Ok(false);
+                        }
+                        _ => bail!("expected remote delta slice preparation"),
+                    }
+                }
+            };
+
+            let ok = transfer_with_progress(
+                serve,
+                &progress,
+                |progressed| {
+                    if progressed {
+                        self.note_progress(o, attempt)
+                    } else {
+                        self.renew(o, attempt)
+                    }
+                },
+                staging_idle,
+            )
+            .await?;
+            if !ok {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     async fn send_sim_slice(
@@ -2404,7 +2735,9 @@ impl Home {
             return Ok(None);
         }
         let mut s = self.lock();
-        if s.order.len() > 1 || !s.runs.contains_key(&o.scope.run) {
+        if !s.runs.contains_key(&o.scope.run)
+            || self.has_other_eligible_run(&s, o.scope.run, o.peer, o.owner)
+        {
             return Ok(None);
         }
         self.authorize(&s, o)?;
@@ -2474,6 +2807,9 @@ impl Home {
                 r.refusal.get_or_insert_with(
                     || serde_json::json!({"reason":code,"worker":o.peer.to_string()}),
                 );
+            }
+            if r.calibration_leader == Some(o.owner.peer) && !r.scheduler.is_done(0) {
+                r.calibration_leader = None;
             }
             r.release(o.owner);
             // A single external child kill need not quarantine the broker.
@@ -3723,6 +4059,30 @@ async fn slow_chunks_renew_without_extending_the_transfer_budget() {
     .unwrap_err();
     assert!(err.to_string().contains("transfer timeout"));
     assert!(beats >= 3);
+}
+
+/// Build a peer's effective advertised route by combining its reported
+/// Message::Routes (when present) with the live IP and relay paths observed
+/// on Home's authenticated QUIC connection. Synthesizes an EndpointAddr even
+/// when the worker's initial Message::Routes was empty so NAT'd cloud pods
+/// still join the swarm with their observed relay/IP addresses.
+fn effective_peer_route(
+    peer: EndpointId,
+    lane_route: &Option<EndpointAddr>,
+    conn: &PeerLink,
+) -> Option<EndpointAddr> {
+    match conn {
+        PeerLink::Quic(c) => {
+            let mut addr = lane_route.clone().unwrap_or_else(|| EndpointAddr::new(peer));
+            crate::endpoint::merge_observed_paths(&mut addr, c);
+            (!addr.is_empty()).then_some(addr)
+        }
+        PeerLink::Mesh { .. } | PeerLink::Disconnected => {
+            lane_route.clone().filter(|a| !a.is_empty())
+        }
+        #[cfg(feature = "test-hooks")]
+        PeerLink::Controlled => lane_route.clone().filter(|a| !a.is_empty()),
+    }
 }
 
 fn is_remote_cloud_addr(is_cloud: bool, addr: &EndpointAddr) -> bool {

@@ -165,7 +165,15 @@ impl SwarmGrant {
     }
 
     fn remaining(&self) -> Result<Duration> {
-        let age = now()?.checked_sub(self.issued).context("future grant")?;
+        let now_ts = now()?;
+        // Tolerate bounded NTP clock skew between Home and cloud pods
+        // (matching invite::CLOCK_SLACK_SECS) so a 1-second lag on a cloud
+        // worker never silently rejects a fresh SwarmGrant.
+        ensure!(
+            self.issued <= now_ts.saturating_add(crate::invite::CLOCK_SLACK_SECS),
+            "future grant"
+        );
+        let age = now_ts.saturating_sub(self.issued);
         ensure!(age < TTL, "expired grant");
         Ok(Duration::from_secs(TTL - age))
     }
@@ -243,6 +251,7 @@ pub(crate) struct Plan {
     pub reasons: BTreeMap<&'static str, u64>,
     pub scope: Arc<RelayScope>,
     signed: Option<Vec<u8>>,
+    signed_producer: Option<EndpointId>,
     issued_at: Option<u64>,
     last_grant_payload: Option<Vec<u8>>,
     signatures: Vec<[u8; 64]>,
@@ -353,10 +362,29 @@ impl Plan {
             }
             self.member_order.push(owner.peer);
         }
+        let changed = self.participants.get(&owner) != Some(&addr);
         let prev = self.participants.insert(owner, addr);
-        if prev.is_none() && self.signed.is_some() {
+        if (prev.is_none() || changed) && self.signed.is_some() {
             self.signed = None;
             self.needs_upgrade_push = true;
+        }
+    }
+
+    /// Update an already-joined participant's live route (e.g. after relay
+    /// discovery or NAT path migration) and invalidate any cached grant if the
+    /// advertised address set changed.
+    pub fn refresh_route(&mut self, owner: Owner, addr: EndpointAddr) {
+        if self.closed {
+            return;
+        }
+        if let Some(existing) = self.participants.get_mut(&owner)
+            && *existing != addr
+        {
+            *existing = addr;
+            if self.signed.is_some() {
+                self.signed = None;
+                self.needs_upgrade_push = true;
+            }
         }
     }
 
@@ -380,6 +408,91 @@ impl Plan {
             self.active.insert(owner, revoker);
         }
         self.senders.insert(owner, sender);
+    }
+
+    /// Sign and push an ephemeral per-slice `SwarmGrant` for a remote delta
+    /// `SimSlice` (without replacing or revoking the run's base offer grant).
+    /// Also adds the slice's leaves to `self.scope` so relay-assisted P2P
+    /// transfers stay metered and authorized.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_slice(
+        &mut self,
+        link: &Link,
+        run: Id,
+        owner: Owner,
+        chunks: &[Chunk],
+        producer: Option<EndpointId>,
+        key: &SecretKey,
+        relay: Arc<std::sync::atomic::AtomicU64>,
+    ) -> Result<bool> {
+        if self.closed
+            || !(2..=ba_protocol::farm::MAX_PEERS).contains(&self.participants.len())
+            || !self.participants.contains_key(&owner)
+        {
+            return Ok(false);
+        }
+        let len = chunks.len() as u32;
+        let selection = (len, len, len);
+        let leaves = allowed(chunks, selection)?;
+        if leaves.is_empty() {
+            return Ok(false);
+        }
+        {
+            let mut entries = self.scope.leaves.lock().unwrap();
+            for c in &leaves {
+                entries.entry(c.blake3).or_insert((c.len, 0));
+            }
+        }
+        let now_ts = now()?;
+        let grant = SwarmGrant {
+            run,
+            issued: now_ts,
+            allowed_hashes: commitment(&leaves)?,
+            peers: self
+                .participants
+                .iter()
+                .map(|(id, a)| (a.clone(), id.epoch))
+                .collect(),
+            producer,
+        };
+        let signed = grant.sign(key)?;
+        let sig: [u8; 64] = signed[signed.len() - 64..].try_into()?;
+        if !self.signatures.contains(&sig) {
+            self.signatures.push(sig);
+        }
+        let mut payload = postcard::to_allocvec(&selection)?;
+        payload.extend_from_slice(&signed);
+        if payload.len() > crate::wire::MAX_GRANT {
+            return Ok(false);
+        }
+        // Push to the producer (seeder) so it immediately authorizes serving
+        // this delta slice's chunks from its CAS even while rendering another frame.
+        if let Some(prod_id) = producer {
+            let prod_owners: Vec<Owner> = self
+                .participants
+                .iter()
+                .filter(|(o, a)| a.id == prod_id && **o != owner)
+                .map(|(o, _)| *o)
+                .collect();
+            for prod_owner in prod_owners {
+                if let Some(revoker) = self.active.get_mut(&prod_owner) {
+                    let _ = revoker.upgrade(payload.clone(), relay.clone(), self.scope.clone());
+                } else if let Some(sender) = self.senders.get(&prod_owner)
+                    && let Ok(revoker) =
+                        sender.grant(run, payload.clone(), relay.clone(), self.scope.clone())
+                {
+                    self.active.insert(prod_owner, revoker);
+                }
+            }
+        }
+        // Push to the requesting sibling right before Message::SimSlice.
+        if let Some(revoker) = self.active.get_mut(&owner) {
+            revoker.upgrade(payload, relay, self.scope.clone())?;
+        } else {
+            self.active
+                .insert(owner, link.grant(run, payload, relay, self.scope.clone())?);
+        }
+        Ok(true)
     }
 
     pub fn send(
@@ -448,7 +561,8 @@ impl Plan {
         let stale_ttl = self
             .issued_at
             .is_some_and(|ts| now_ts.saturating_sub(ts) >= TTL / 2);
-        if self.signed.is_none() || stale_ttl {
+        let producer_changed = self.signed.is_some() && self.signed_producer != manifest.producer;
+        if self.signed.is_none() || stale_ttl || producer_changed {
             let leaves = allowed(manifest.chunks, selection)?;
             if leaves.is_empty() {
                 return Ok(None);
@@ -486,8 +600,9 @@ impl Plan {
                 self.signatures.push(sig);
             }
             self.issued_at = Some(now_ts);
+            self.signed_producer = manifest.producer;
             self.signed = Some(signed);
-            if stale_ttl {
+            if stale_ttl || producer_changed {
                 self.needs_upgrade_push = true;
             }
         }
@@ -718,6 +833,14 @@ struct Registry {
     actives: Mutex<Vec<Arc<Active>>>,
     run_stage: Mutex<Option<RunStage>>,
     pending_upgrade: Mutex<Option<(LinkSwarmCtx, Id, Vec<u8>)>>,
+    /// Per-slice `Message::Swarm` grants that arrived before the corresponding
+    /// `Message::SimSlice` manifest was decoded on a sibling worker.
+    pending_slice_grants: Mutex<std::collections::VecDeque<(LinkSwarmCtx, Id, Vec<u8>)>>,
+    /// Producer-known leaf allowlists keyed by `commitment(leaves)` so the
+    /// seeder pod can verify & serve Home-signed base or delta `SwarmGrant`s
+    /// immediately from its pinned local CAS.
+    known_leaves: Mutex<BTreeMap<Hash, Vec<Chunk>>>,
+    local_id: Mutex<Option<EndpointId>>,
     mesh_relay: Mutex<Option<Arc<MeshRelayGrant>>>,
     mesh_grant: Mutex<Option<MeshGrantInfo>>,
     installed: Notify,
@@ -1097,6 +1220,14 @@ impl Service {
             }
         }
         {
+            let mut slice_pending = self.0.pending_slice_grants.lock().unwrap();
+            if let Some(target) = run {
+                slice_pending.retain(|(_, r, _)| *r != target);
+            } else {
+                slice_pending.clear();
+            }
+        }
+        {
             let mut guard = self.0.mesh_grant.lock().unwrap();
             if run.is_none() || guard.as_ref().is_some_and(|g| Some(g.run) == run) {
                 *guard = None;
@@ -1119,6 +1250,7 @@ impl Service {
         net: Network,
         cache: Arc<Store>,
     ) -> RouterBuilder {
+        *self.0.local_id.lock().unwrap() = Some(endpoint.id());
         self.0
             .enabled
             .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1204,6 +1336,83 @@ impl Service {
         }
     }
 
+    /// Record a locally produced, CAS-pinned chunk set (full scene, base, or
+    /// per-frame delta slice) so this seeder pod can verify and serve a
+    /// Home-signed `SwarmGrant` for it immediately upon arrival.
+    pub fn register_known_leaves(&self, chunks: &[Chunk]) {
+        let len = chunks.len() as u32;
+        let Ok(leaves) = allowed(chunks, (len, len, len)) else {
+            return;
+        };
+        if leaves.is_empty() {
+            return;
+        }
+        let Ok(digest) = commitment(&leaves) else {
+            return;
+        };
+        let mut known = self.0.known_leaves.lock().unwrap();
+        if known.len() >= 4096 && !known.contains_key(&digest) {
+            // Bounded cap; drop oldest key if saturated across many warm edits.
+            if let Some(first) = known.keys().next().copied() {
+                known.remove(&first);
+            }
+        }
+        known.insert(digest, leaves);
+    }
+
+    /// Peek a `SwarmGrant`'s `allowed_hashes` commitment without trusting it
+    /// (full Ed25519 signature verification runs inside `install_active`).
+    fn peek_allowed_hashes(grant: &[u8]) -> Option<Hash> {
+        let (_sel, bytes) = postcard::take_from_bytes::<Selection>(grant).ok()?;
+        let split = bytes.len().checked_sub(64)?;
+        let (message, _) = bytes.split_at(split);
+        let parsed: SwarmGrant = postcard::from_bytes(message.strip_prefix(DOMAIN)?).ok()?;
+        Some(parsed.allowed_hashes)
+    }
+
+    /// Claim and verify a pending per-slice `Message::Swarm` grant whose
+    /// `allowed_hashes` matches `chunks` (for remote delta `SimSlice` staging).
+    pub fn take_slice_session(
+        &self,
+        local: EndpointId,
+        home_addr: EndpointAddr,
+        run: Id,
+        chunks: &[Chunk],
+    ) -> Option<Session> {
+        let len = chunks.len() as u32;
+        let leaves = allowed(chunks, (len, len, len)).ok()?;
+        let expected_hash = commitment(&leaves).ok()?;
+        let matched = {
+            let mut q = self.0.pending_slice_grants.lock().unwrap();
+            let pos = q
+                .iter()
+                .rposition(|(_, r, g)| *r == run && Self::peek_allowed_hashes(g) == Some(expected_hash))?;
+            q.remove(pos)?
+        };
+        let (ctx, _, grant) = matched;
+        let active = self
+            .install_active(
+                &ctx.conn,
+                ctx.epoch,
+                ctx.fence,
+                local,
+                home_addr,
+                run,
+                &grant,
+                chunks,
+                BTreeMap::new(),
+            )
+            .ok()?;
+        Some(Session {
+            active,
+            links: Default::default(),
+            routes: Default::default(),
+            state: Mutex::new(SessionState {
+                failed: Default::default(),
+            }),
+        })
+    }
+
     /// Handle a dynamic Message::Swarm upgrade pushed over the control stream
     /// after Offer (either while staging or while rendering frames).
     pub fn upgrade_from_link(&self, ctx: LinkSwarmCtx, run: Id, grant: &[u8]) -> Result<()> {
@@ -1214,22 +1423,67 @@ impl Service {
                 .filter(|s| s.run == run)
                 .map(|s| (s.local, s.home_addr.clone(), s.chunks.clone(), s.ready.clone()))
         };
+        // First check if this grant matches a locally produced, CAS-pinned
+        // chunk set (base or per-frame delta slice on the seeder pod).
+        if let Some(hash) = Self::peek_allowed_hashes(grant)
+            && let Some(known) = self.0.known_leaves.lock().unwrap().get(&hash).cloned()
+        {
+            let (local, home_addr) = stage_snapshot
+                .as_ref()
+                .map(|(l, h, _, _)| (*l, h.clone()))
+                .unwrap_or_else(|| {
+                    let local_id = (*self.0.local_id.lock().unwrap()).or_else(|| {
+                        self.0.actives.lock().unwrap().last().map(|a| a.local)
+                    });
+                    (
+                        local_id.unwrap_or_else(|| ctx.conn.remote_id()),
+                        EndpointAddr::new(ctx.conn.remote_id()),
+                    )
+                });
+            let ready: BTreeMap<Hash, Chunk> = known.iter().map(|c| (c.blake3, *c)).collect();
+            if self
+                .install_active(
+                    &ctx.conn,
+                    ctx.epoch,
+                    ctx.fence.clone(),
+                    local,
+                    home_addr,
+                    run,
+                    grant,
+                    &known,
+                    ready,
+                )
+                .is_ok()
+            {
+                return Ok(());
+            }
+        }
         let Some((local, home_addr, chunks, ready)) = stage_snapshot else {
             // Manifest descriptor is still in flight; stash until begin_run_stage().
             *self.0.pending_upgrade.lock().unwrap() = Some((ctx, run, grant.to_vec()));
             return Ok(());
         };
-        let _ = self.install_active(
-            &ctx.conn,
-            ctx.epoch,
-            ctx.fence,
-            local,
-            home_addr,
-            run,
-            grant,
-            &chunks,
-            ready,
-        )?;
+        if self
+            .install_active(
+                &ctx.conn,
+                ctx.epoch,
+                ctx.fence.clone(),
+                local,
+                home_addr,
+                run,
+                grant,
+                &chunks,
+                ready,
+            )
+            .is_err()
+        {
+            // Likely a per-slice SwarmGrant arriving just ahead of Message::SimSlice.
+            let mut q = self.0.pending_slice_grants.lock().unwrap();
+            while q.len() >= 64 {
+                q.pop_front();
+            }
+            q.push_back((ctx, run, grant.to_vec()));
+        }
         Ok(())
     }
 
@@ -1293,7 +1547,10 @@ impl Service {
         ensure!(active.live(), "revoked");
         {
             let mut actives = self.0.actives.lock().unwrap();
-            actives.retain(|a| a.grant.run == run && a.live());
+            actives.retain(|a| a.grant.run == run && a.live() && a.signature != signature);
+            while actives.len() >= 256 {
+                actives.remove(0);
+            }
             actives.push(active.clone());
         }
         *self.0.mesh_relay.lock().unwrap() = Some(relay_grant);
@@ -1340,6 +1597,40 @@ impl Service {
                 failed: Default::default(),
             }),
         })
+    }
+
+    /// Return a Session backed by the newest live Active grant installed
+    /// for run (for example via a dynamic Message::Swarm upgrade received
+    /// while Need(Manifest) or remote staging was already in flight).
+    pub fn session_for_run(&self, run: Id) -> Option<Session> {
+        let active = {
+            let mut actives = self.0.actives.lock().unwrap();
+            actives.retain(|a| a.live());
+            actives.iter().rev().find(|a| a.grant.run == run).cloned()?
+        };
+        Some(Session {
+            active,
+            links: Default::default(),
+            routes: Default::default(),
+            state: Mutex::new(SessionState {
+                failed: Default::default(),
+            }),
+        })
+    }
+
+    /// Signature of the newest live Active grant installed for run.
+    pub fn latest_signature(&self, run: Id) -> Option<[u8; 64]> {
+        let actives = self.0.actives.lock().unwrap();
+        actives
+            .iter()
+            .rev()
+            .find(|a| a.grant.run == run && a.live())
+            .map(|a| a.signature)
+    }
+
+    /// Notification triggered whenever a new Active swarm grant is installed.
+    pub fn installed_notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.0.installed.notified()
     }
 }
 
@@ -1451,6 +1742,10 @@ async fn probe_with_progress<T>(
 }
 
 impl Session {
+    pub fn signature(&self) -> [u8; 64] {
+        self.active.signature
+    }
+
     pub fn publish(&self, chunk: Chunk) {
         if self.active.primary.contains_key(&chunk.blake3) {
             self.active
@@ -2123,5 +2418,124 @@ mod tests {
             assert!(TTL >= 600);
             assert!(PUNCH.as_secs() >= 5);
         }
+    }
+
+    #[test]
+    fn swarm_grant_tolerates_bounded_future_clock_skew_and_rejects_excessive_skew() -> Result<()> {
+        let home = SecretKey::generate();
+        let a = SecretKey::generate().public();
+        let b = SecretKey::generate().public();
+        let leaves = [Chunk::new(b"skew-leaf")];
+        let owner = Owner::new(*a.as_bytes(), 1);
+        let base = now()?;
+
+        // 30 s future clock skew (typical cloud container NTP drift) must verify cleanly.
+        let skewed = SwarmGrant {
+            run: [0x22; 16],
+            issued: base + 30,
+            peers: vec![(a.into(), 1), (b.into(), 2)],
+            allowed_hashes: commitment(&leaves)?,
+            producer: Some(b),
+        };
+        let signed = skewed.sign(&home)?;
+        let (verified, _) = SwarmGrant::verify(&signed, home.public(), skewed.run, owner, &leaves)?;
+        assert_eq!(verified.producer, Some(b));
+
+        // Excessive future skew beyond CLOCK_SLACK_SECS must still fail closed.
+        let too_far = SwarmGrant {
+            issued: base + crate::invite::CLOCK_SLACK_SECS + 10,
+            ..skewed
+        };
+        assert!(
+            SwarmGrant::verify(
+                &too_far.sign(&home)?,
+                home.public(),
+                too_far.run,
+                owner,
+                &leaves,
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn plan_resigns_when_producer_or_route_changes() -> Result<()> {
+        let home = SecretKey::generate();
+        let a = SecretKey::generate().public();
+        let b = SecretKey::generate().public();
+        let owner_a = Owner::new(*a.as_bytes(), 1);
+        let owner_b = Owner::new(*b.as_bytes(), 2);
+        let leaves = [Chunk::new(b"resign-leaf")];
+        let run = [0x33; 16];
+
+        let mut plan = Plan::default();
+        plan.join(owner_a, EndpointAddr::new(a).with_ip_addr("127.0.0.1:4001".parse()?));
+        plan.join(owner_b, EndpointAddr::new(b).with_ip_addr("127.0.0.1:4002".parse()?));
+
+        let g1 = plan
+            .issue(
+                run,
+                owner_a,
+                SeedManifest {
+                    chunks: &leaves,
+                    shared: None,
+                    producer: None,
+                },
+                &home,
+            )?
+            .unwrap();
+        let (_, bytes1) = postcard::take_from_bytes::<Selection>(&g1)?;
+        let (v1, sig1) = SwarmGrant::verify(bytes1, home.public(), run, owner_a, &leaves)?;
+        assert_eq!(v1.producer, None);
+
+        // Switching producer from None -> Some(b) must re-sign even with same roster.
+        let g2 = plan
+            .issue(
+                run,
+                owner_a,
+                SeedManifest {
+                    chunks: &leaves,
+                    shared: None,
+                    producer: Some(b),
+                },
+                &home,
+            )?
+            .unwrap();
+        let (_, bytes2) = postcard::take_from_bytes::<Selection>(&g2)?;
+        let (v2, sig2) = SwarmGrant::verify(bytes2, home.public(), run, owner_a, &leaves)?;
+        assert_eq!(v2.producer, Some(b));
+        assert_ne!(sig1, sig2);
+
+        // Refreshing a participant's route (e.g. adding a relay URL) must also re-sign.
+        let relayed = EndpointAddr::new(b)
+            .with_ip_addr("127.0.0.1:4002".parse()?)
+            .with_relay_url("https://relay.example.invalid/".parse()?);
+        plan.refresh_route(owner_b, relayed);
+        assert!(plan.needs_upgrade_push);
+        let g3 = plan
+            .issue(
+                run,
+                owner_a,
+                SeedManifest {
+                    chunks: &leaves,
+                    shared: None,
+                    producer: Some(b),
+                },
+                &home,
+            )?
+            .unwrap();
+        let (_, bytes3) = postcard::take_from_bytes::<Selection>(&g3)?;
+        let (v3, sig3) = SwarmGrant::verify(bytes3, home.public(), run, owner_a, &leaves)?;
+        assert_ne!(sig2, sig3);
+        let b_addr = &v3.peers.iter().find(|(p, _)| p.id == b).unwrap().0;
+        assert!(
+            b_addr
+                .addrs
+                .iter()
+                .any(|t| matches!(t, iroh::TransportAddr::Relay(_))),
+            "refreshed grant must include relay URL"
+        );
+        Ok(())
     }
 }

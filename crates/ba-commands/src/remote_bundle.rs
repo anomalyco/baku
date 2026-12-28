@@ -319,6 +319,17 @@ fn is_skipped_dir_component(name: &str) -> bool {
         )
 }
 
+/// Compute the logical in-root bundle path for `candidate` when `candidate`
+/// may be a relative symlink pointing to another file inside `root`.
+/// Returns `None` when `candidate` itself does not lie inside `root`.
+fn logical_in_root_rel(candidate: &Path, root: &Path) -> Option<String> {
+    let parent = candidate.parent()?;
+    let name = candidate.file_name()?;
+    let canon_parent = fs::canonicalize(parent).ok()?;
+    let logical = canon_parent.join(name);
+    bundle_rel_path(&logical, root)
+}
+
 fn include_existing_file(
     candidate: &Path,
     root: &Path,
@@ -333,9 +344,16 @@ fn include_existing_file(
     }
     let checked = crate::render_export::check_home_asset(candidate, true)
         .map_err(|err| map_export_error(err, context))?;
-    let Some(rel) = bundle_rel_path(&checked, root) else {
+    // Strictly require the dereferenced canonical target to stay inside `root`.
+    if !checked.starts_with(root) {
         return Err(asset_outside_root_error(candidate, root, context));
-    };
+    }
+    // Preserve the symlink's own in-root logical path (e.g.
+    // `assets/forest_mid/baby.blend` -> `../forest/baby.blend`) while bundling
+    // the dereferenced file bytes from `checked`.
+    let rel = logical_in_root_rel(candidate, root)
+        .or_else(|| bundle_rel_path(&checked, root))
+        .ok_or_else(|| asset_outside_root_error(candidate, root, context))?;
     collector.add(rel, checked)?;
     Ok(true)
 }
@@ -398,14 +416,33 @@ fn include_existing_dir(
                 continue;
             };
             if sym.file_type().is_symlink() {
-                if explicit {
+                let target_meta = match fs::metadata(&child) {
+                    Ok(meta) => meta,
+                    Err(_) if !explicit => continue,
+                    Err(_) => {
+                        return Err(map_export_error(
+                            crate::render_export::check_home_asset(&child, true).unwrap_err(),
+                            context,
+                        ));
+                    }
+                };
+                if target_meta.is_file() {
                     let checked_file = crate::render_export::check_home_asset(&child, true)
                         .map_err(|err| map_export_error(err, context))?;
-                    let Some(rel) = bundle_rel_path(&checked_file, root) else {
+                    if !checked_file.starts_with(root) {
                         return Err(asset_outside_root_error(&child, root, context));
-                    };
+                    }
+                    let rel = logical_in_root_rel(&child, root)
+                        .or_else(|| bundle_rel_path(&checked_file, root))
+                        .ok_or_else(|| asset_outside_root_error(&child, root, context))?;
                     collector.add(rel, checked_file)?;
                     added = true;
+                } else if target_meta.is_dir() {
+                    let checked_dir = crate::render_export::check_home_asset(&child, false)
+                        .map_err(|err| map_export_error(err, context))?;
+                    if !checked_dir.starts_with(root) {
+                        return Err(asset_outside_root_error(&child, root, context));
+                    }
                 }
                 continue;
             }
@@ -1233,6 +1270,94 @@ pub fn run(s: baku.Scene) {
         })
         .err()
         .expect("outside --in directory must fail closed");
+        assert!(
+            err.message.contains("outside the remote bundle root"),
+            "unexpected error: {}",
+            err.message
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dereferences_relative_in_root_symlinks_and_rejects_escaping_symlinks() {
+        use ba_protocol::farm::remote_run::unpack_input_bundle;
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("proj");
+        write_file(
+            &proj.join("shot.blood"),
+            br#"use baku
+pub fn run(s: baku.Scene) {
+  let a = "assets/forest_mid/baby.blend"
+  let d = "assets/forest_mid/"
+  let _ = (s, a, d)
+}
+"#,
+        );
+        // Real Blender 5.x fixture .blend payloads so scan_blend_dependencies
+        // parses the dereferenced relative symlink targets end-to-end.
+        let baby_blend = include_bytes!("native_physics_bake_ops/fixtures/rigid.blend").to_vec();
+        let floor_blend = include_bytes!("native_physics_bake_ops/fixtures/soft.blend").to_vec();
+        write_file(&proj.join("assets/forest/baby.blend"), &baby_blend);
+        write_file(&proj.join("assets/forest/floor.blend"), &floor_blend);
+        fs::create_dir_all(proj.join("assets/forest_mid")).unwrap();
+        symlink("../forest/baby.blend", proj.join("assets/forest_mid/baby.blend")).unwrap();
+        symlink("../forest/floor.blend", proj.join("assets/forest_mid/floor.blend")).unwrap();
+
+        let out = tmp.path().join("in_root.brrb");
+        let packed = pack_input_bundle(PackInput {
+            script: "shot.blood",
+            inline_code: None,
+            work_cwd: &proj,
+            asset_root: Some(&proj),
+            inputs: &[],
+            spec: RemoteRunSpec::default(),
+            out_path: &out,
+        })
+        .expect("relative in-root symlinks must pack cleanly");
+        assert!(
+            packed.files.contains(&"assets/forest_mid/baby.blend".to_owned()),
+            "direct symlink path must be preserved: {:?}",
+            packed.files
+        );
+        assert!(
+            packed.files.contains(&"assets/forest_mid/floor.blend".to_owned()),
+            "directory-scanned symlink path must be preserved: {:?}",
+            packed.files
+        );
+
+        let unpacked = tmp.path().join("unpacked");
+        unpack_input_bundle(&out, &unpacked).expect("unpack bundle");
+        assert_eq!(
+            fs::read(unpacked.join("assets/forest_mid/baby.blend")).unwrap(),
+            baby_blend
+        );
+        assert_eq!(
+            fs::read(unpacked.join("assets/forest_mid/floor.blend")).unwrap(),
+            floor_blend
+        );
+
+        // Escaping symlink outside asset_root MUST fail closed.
+        let outside = tmp.path().join("outside");
+        write_file(&outside.join("secret.blend"), b"SECRET");
+        symlink(
+            outside.join("secret.blend"),
+            proj.join("assets/forest_mid/escape.blend"),
+        )
+        .unwrap();
+        let out_bad = tmp.path().join("bad.brrb");
+        let err = pack_input_bundle(PackInput {
+            script: "shot.blood",
+            inline_code: None,
+            work_cwd: &proj,
+            asset_root: Some(&proj),
+            inputs: &[],
+            spec: RemoteRunSpec::default(),
+            out_path: &out_bad,
+        })
+        .err()
+        .expect("escaping symlink must fail closed");
         assert!(
             err.message.contains("outside the remote bundle root"),
             "unexpected error: {}",

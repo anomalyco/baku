@@ -410,10 +410,6 @@ pub(super) fn run(args: &[String]) -> Result<()> {
                 "invalid session ID"
             );
             let lifetime_s = seconds.parse::<u64>()?;
-            ensure!(
-                (1..=86_400).contains(&lifetime_s),
-                "invalid cloud invitation lifetime"
-            );
             let policy = super::Policy::load(&trust_dir()?)?;
             ensure!(
                 policy.loopback != policy.relay,

@@ -196,40 +196,61 @@ impl Api {
             GPU.to_owned()
         };
         let expected = match self {
-            Self::Runpod => json!({
-                "name":tag, "image":IMAGE, "env":{"BAKU_JOIN_TOKEN":token},
-                "gpu":{"id":req_gpu,"count":1}, "cloud":"SECURE","disk":50,
-                "stopAt":timestamp(&body["stopAt"])?,"ports":[],
-                "restarts":{"policy":"NEVER","terminateOnExit":true}
-            }),
-            Self::Shadeform => json!({
-                "name":tag,"cloud":"massedcompute","region":"desmoines-usa-1","shade_instance_type":"L40S",
-                "shade_cloud":true,"rental_type":"on_demand",
-                "auto_delete":{"date_threshold":timestamp(&body["auto_delete"]["date_threshold"])?,
-                    "spend_threshold":"2.583334"},
-                "launch_configuration":{"type":"docker","docker_configuration":{
-                    "image":IMAGE,"shared_memory_in_gb":8,
-                    "envs":[{"name":"BAKU_JOIN_TOKEN","value":token}]
-                }}
-            }),
+            Self::Runpod => {
+                let mut obj = json!({
+                    "name":tag, "image":IMAGE, "env":{"BAKU_JOIN_TOKEN":token},
+                    "gpu":{"id":req_gpu,"count":1}, "cloud":"SECURE","disk":50,
+                    "ports":[],
+                    "restarts":{"policy":"NEVER","terminateOnExit":true}
+                });
+                if !body["stopAt"].is_null() {
+                    obj["stopAt"] = json!(timestamp(&body["stopAt"])?);
+                }
+                obj
+            }
+            Self::Shadeform => {
+                let mut auto_delete = json!({"spend_threshold":"2.583334"});
+                if !body["auto_delete"]["date_threshold"].is_null() {
+                    auto_delete["date_threshold"] =
+                        json!(timestamp(&body["auto_delete"]["date_threshold"])?);
+                }
+                json!({
+                    "name":tag,"cloud":"massedcompute","region":"desmoines-usa-1","shade_instance_type":"L40S",
+                    "shade_cloud":true,"rental_type":"on_demand",
+                    "auto_delete":auto_delete,
+                    "launch_configuration":{"type":"docker","docker_configuration":{
+                        "image":IMAGE,"shared_memory_in_gb":8,
+                        "envs":[{"name":"BAKU_JOIN_TOKEN","value":token}]
+                    }}
+                })
+            }
             Self::Huggingface => {
-                let runtime = body["timeoutSeconds"]
-                    .as_u64()
-                    .context("missing attempt timeout")?;
-                ensure!(
-                    (3450..=3480).contains(&runtime),
-                    "job scheduling + runtime outside hard lease"
-                );
-                json!({"dockerImage":IMAGE,"flavor":"l40sx1","secrets":{"BAKU_JOIN_TOKEN":token},
-                    "labels":{"baku":tag},"attempts":1,"timeoutSeconds":runtime,"schedulingTimeoutSeconds":120})
+                let mut obj = json!({"dockerImage":IMAGE,"flavor":"l40sx1","secrets":{"BAKU_JOIN_TOKEN":token},
+                    "labels":{"baku":tag},"attempts":1});
+                if !body["timeoutSeconds"].is_null() {
+                    let runtime = body["timeoutSeconds"]
+                        .as_u64()
+                        .context("missing attempt timeout")?;
+                    ensure!(
+                        (3450..=3480).contains(&runtime),
+                        "job scheduling + runtime outside hard lease"
+                    );
+                    obj["timeoutSeconds"] = json!(runtime);
+                    obj["schedulingTimeoutSeconds"] = json!(120);
+                }
+                obj
             }
             Self::Custom => {
-                let expiry = body["expires_at"]
-                    .as_i64()
-                    .context("missing lease expiry")?;
-                ensure!(valid.contains(&expiry), "wrong gateway lease expiry");
-                json!({"tag":tag,"sku":"render","disk_gb":80,"image":IMAGE,"secrets":{"BAKU_JOIN_TOKEN":token},
-                   "budget_micro_usd":BUDGET,"expires_at":expiry})
+                let mut obj = json!({"tag":tag,"sku":"render","disk_gb":80,"image":IMAGE,"secrets":{"BAKU_JOIN_TOKEN":token},
+                   "budget_micro_usd":BUDGET});
+                if !body["expires_at"].is_null() {
+                    let expiry = body["expires_at"]
+                        .as_i64()
+                        .context("missing lease expiry")?;
+                    ensure!(valid.contains(&expiry), "wrong gateway lease expiry");
+                    obj["expires_at"] = json!(expiry);
+                }
+                obj
             }
         };
         // Whole-body equality also rules out extra ports, retries, mounts,

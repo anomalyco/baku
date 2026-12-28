@@ -190,12 +190,7 @@ impl CloudController {
             return Ok(());
         }
         let gpus_per_pod = req.gpus_per_pod.max(1);
-        let lifetime_s = u64::from(if req.max_lifetime_s == 0 {
-            3600
-        } else {
-            req.max_lifetime_s
-        })
-        .min(86_400);
+        let lifetime_s = u64::from(req.max_lifetime_s);
         let image = req
             .worker_image
             .filter(|s| !s.is_empty())
@@ -604,7 +599,11 @@ impl CloudController {
             }
             costs.hourly = costs.hourly.saturating_add(entry.record.rate_micro_usd_hr);
             let elapsed_s = entry.launched_at.elapsed().as_secs();
-            let ttl = entry.max_lifetime_s.saturating_sub(elapsed_s);
+            let ttl = if entry.max_lifetime_s == 0 {
+                0
+            } else {
+                entry.max_lifetime_s.saturating_sub(elapsed_s)
+            };
             costs.pods.insert(
                 hex::encode(entry.invite_id),
                 TelemetryPod {

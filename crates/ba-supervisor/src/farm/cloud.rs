@@ -14,7 +14,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const MAX_LIFETIME_S: u64 = 86_400;
+/// Initial per-pod budget reservation horizon (1 hour) when `max_lifetime_s == 0`
+/// (unbounded wall-clock lifetime). Governs upfront `--max-usd` / `max_total_usd`
+/// headroom without imposing any wall-clock kill timer on active pods.
+const UNBOUNDED_RESERVE_HORIZON_S: u64 = 3600;
 const STOP_ALLOWANCE_S: u64 = 120;
 const MAX_BYTES: usize = 1024 * 1024;
 
@@ -78,10 +81,9 @@ impl Instance {
         if now >= self.last_active {
             self.last_active = now;
             // Extend keep_warm_until smoothly on active progress; clamp only
-            // when still below expires_at so an active pod running past its
-            // initial reservation horizon stays alive until idle or budget cap.
+            // when a finite expires_at (> 0) is configured and still in the future.
             let next_warm = now.saturating_add(self.keep_warm_s);
-            self.keep_warm_until = if now < self.expires_at {
+            self.keep_warm_until = if self.expires_at != 0 && now < self.expires_at {
                 next_warm.min(self.expires_at)
             } else {
                 next_warm
@@ -92,7 +94,7 @@ impl Instance {
     pub fn due(&self, now: u64) -> bool {
         self.retiring
             || now < self.last_active
-            || now >= self.expires_at
+            || (self.expires_at != 0 && now >= self.expires_at)
             || now >= self.keep_warm_until
     }
 }
@@ -176,16 +178,22 @@ impl Ledger {
         let mut invites = BTreeSet::new();
         let mut ids = BTreeSet::new();
         for row in &self.instances {
-            let lifetime = row
-                .expires_at
-                .checked_sub(row.started_at)
-                .ok_or_else(corrupt)?;
-            if !(1..=MAX_LIFETIME_S).contains(&lifetime)
-                || row.rate_micro == 0
-                || charge(row.rate_micro, lifetime)? != row.reserved_micro
+            let lifetime_bad = if row.expires_at == 0 {
+                row.rate_micro == 0
+                    || row.reserved_micro < charge(row.rate_micro, row.keep_warm_s.max(1))?
+            } else {
+                let lifetime = row
+                    .expires_at
+                    .checked_sub(row.started_at)
+                    .ok_or_else(corrupt)?;
+                lifetime == 0
+                    || row.rate_micro == 0
+                    || charge(row.rate_micro, lifetime)? != row.reserved_micro
+                    || row.keep_warm_s > lifetime
+            };
+            if lifetime_bad
                 || row.started_at > self.updated_at
                 || row.last_active < row.started_at
-                || row.keep_warm_s > lifetime
                 || row.keep_warm_until < row.started_at
                 || validate_session_id(&row.session).is_err()
                 || validate_session_id(&row.preset).is_err()
@@ -224,8 +232,7 @@ impl Ledger {
             || limits.max_hourly_micro == 0
             || limits.max_total_micro == 0
             || limits.idle_shutdown_s == 0
-            || limits.idle_shutdown_s > limits.max_lifetime_s
-            || limits.max_lifetime_s > MAX_LIFETIME_S
+            || (limits.max_lifetime_s != 0 && limits.idle_shutdown_s > limits.max_lifetime_s)
             || request.keep_warm_s > limits.idle_shutdown_s
             || request.rate_micro == 0
             || validate_session_id(request.session).is_err()
@@ -233,7 +240,10 @@ impl Ledger {
         {
             return Err(invalid("invalid cloud limits or reservation"));
         }
-        if request.count != 0 && request.now.checked_add(limits.max_lifetime_s).is_none() {
+        if request.count != 0
+            && limits.max_lifetime_s != 0
+            && request.now.checked_add(limits.max_lifetime_s).is_none()
+        {
             return Err(overflow());
         }
         let existing = u32::try_from(self.instances.len()).map_err(|_| overflow())?;
@@ -241,7 +251,12 @@ impl Ledger {
             return Err(invalid("cloud instance limit exceeded"));
         }
         let count = u64::from(request.count);
-        let unit_micro = charge(request.rate_micro, limits.max_lifetime_s)?;
+        let reserve_s = if limits.max_lifetime_s == 0 {
+            limits.idle_shutdown_s.max(UNBOUNDED_RESERVE_HORIZON_S)
+        } else {
+            limits.max_lifetime_s
+        };
+        let unit_micro = charge(request.rate_micro, reserve_s)?;
         let additional_micro = unit_micro.checked_mul(count).ok_or_else(overflow)?;
         let mut hourly_micro = request.rate_micro.checked_mul(count).ok_or_else(overflow)?;
         let mut total_micro = self
@@ -316,9 +331,13 @@ impl Ledger {
             started_at: request.now,
             last_active: request.now,
             keep_warm_s: request.keep_warm_s,
-            // plan checked both durations and the larger addition.
-            keep_warm_until: request.now + request.keep_warm_s,
-            expires_at: request.now + limits.max_lifetime_s,
+            // plan checked durations and overflow.
+            keep_warm_until: request.now.saturating_add(request.keep_warm_s),
+            expires_at: if limits.max_lifetime_s == 0 {
+                0
+            } else {
+                request.now + limits.max_lifetime_s
+            },
             retiring: false,
             reserved_micro: plan.unit_micro,
         });
@@ -986,10 +1005,6 @@ mod tests {
                 idle_shutdown_s: 62,
                 ..LIMITS
             },
-            Limits {
-                max_lifetime_s: 86_401,
-                ..LIMITS
-            },
         ] {
             assert!(ledger.reserve(limits, ONE, INVITE).is_err());
         }
@@ -1131,5 +1146,62 @@ mod tests {
         fs::remove_dir(&dir).unwrap();
         symlink(root.path(), &dir).unwrap();
         assert!(Store::open(root.path(), "pool").is_err());
+    }
+
+    #[test]
+    fn unbounded_lifetime_survives_past_3600s_while_enforcing_idle_and_budget() {
+        let root = tempfile::tempdir().unwrap();
+        let mut store = Store::open(root.path(), "runpod").unwrap();
+        let limits = Limits {
+            max_instances: 2,
+            max_hourly_micro: 5_000_000,
+            max_total_micro: 6_000_000,
+            idle_shutdown_s: 600,
+            max_lifetime_s: 0,
+        };
+        let req = Request {
+            session: "fargo",
+            preset: "rtx5090",
+            rate_micro: 2_500_000,
+            count: 1,
+            keep_warm_s: 600,
+            now: 1_000,
+            max_usd_micro: Some(3_000_000),
+        };
+        // Upfront reservation uses the 1h headroom horizon ($2.583334 at $2.50/h).
+        let plan = store.ledger.plan(limits, req).unwrap();
+        assert_eq!(plan.unit_micro, 2_583_334);
+        assert!(
+            store
+                .ledger
+                .plan(
+                    limits,
+                    Request {
+                        max_usd_micro: Some(2_000_000),
+                        ..req
+                    }
+                )
+                .is_err()
+        );
+        let tag = store.ledger.reserve(limits, req, INVITE).unwrap();
+        store.ledger.instances[0].id = Some("pod-unbounded".into());
+        store.save().unwrap();
+        drop(store);
+
+        // Reloading an unbounded (expires_at == 0) row validates cleanly.
+        let mut store = Store::open(root.path(), "runpod").unwrap();
+        let row = &mut store.ledger.instances[0];
+        assert_eq!(row.expires_at, 0);
+        // Active progress past 3,604 s and 10,000 s never triggers due().
+        for t in [1_500, 3_600, 4_604, 7_200, 11_000] {
+            row.touch(t);
+            assert!(!row.due(t + 599), "active pod must not expire at {t}");
+        }
+        // Going idle for idle_shutdown_s still retires cleanly.
+        assert!(row.due(11_000 + 600));
+        // Release settles actual elapsed time (10,600 s > 3,600 s).
+        store.ledger.release(&tag, 11_600).unwrap();
+        assert!(store.ledger.spent_micro > 7_000_000);
+        assert!(store.ledger.instances.is_empty());
     }
 }

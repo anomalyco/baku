@@ -131,8 +131,9 @@ impl Config {
         };
         ensure!(
             (1..=ba_protocol::farm::MAX_PEERS as u32).contains(&l.max_instances)
-                && (10..=86_400).contains(&l.max_lifetime_s)
-                && (1..=l.max_lifetime_s).contains(&l.idle_shutdown_s),
+                && (l.max_lifetime_s == 0 || l.max_lifetime_s >= 10)
+                && l.idle_shutdown_s >= 1
+                && (l.max_lifetime_s == 0 || l.idle_shutdown_s <= l.max_lifetime_s),
             "invalid instance, idle or lifetime limit"
         );
         Ok(billing::Limits {

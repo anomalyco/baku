@@ -244,11 +244,17 @@ impl Store {
         trim(&inner, &mut index, config.idle_ttl, config.budget).await?;
         compact(path, &mut index).await?;
 
-        let shared = config
-            .shared_cache_dir
-            .as_deref()
-            .and_then(SharedCache::open)
-            .map(Arc::new);
+        let shared = config.shared_cache_dir.as_deref().and_then(|dir| {
+            let opened = SharedCache::open(dir);
+            if opened.is_none() {
+                eprintln!(
+                    "warning: shared CAS directory {} could not be opened safely (missing, non-absolute, symlinked, or permission denied); falling back to P2P/local CAS",
+                    dir.display()
+                );
+            }
+            opened
+        })
+        .map(Arc::new);
 
         Ok(Self {
             dir: path.to_path_buf(),
@@ -1256,7 +1262,7 @@ impl SharedCache {
         let Some(bucket_fd) = self.open_bucket(&bucket, true) else {
             return;
         };
-        let (Ok(c_final), Ok(c_tmp)) = (CString::new(file_name), CString::new(tmp_name)) else {
+        let (Ok(c_final), Ok(c_tmp)) = (CString::new(file_name.as_str()), CString::new(tmp_name)) else {
             return;
         };
         // SAFETY: O_CREAT | O_EXCL | O_NOFOLLOW creates a fresh unlinked-free temp file.
@@ -1273,7 +1279,30 @@ impl SharedCache {
         }
         // SAFETY: openat returned a fresh open descriptor.
         let mut file = std::fs::File::from(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) });
-        let write_ok = file.write_all(data).is_ok() && file.sync_all().is_ok();
+        let write_ok = match file.write_all(data) {
+            Ok(()) => match file.sync_all() {
+                Ok(()) => true,
+                // Some network/FUSE shared volumes reject fsync with EINVAL/EOPNOTSUPP
+                // even though the write succeeded; keep the atomic rename instead of
+                // silently discarding every shared CAS chunk.
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::InvalidInput | std::io::ErrorKind::Unsupported
+                    ) =>
+                {
+                    true
+                }
+                Err(e) => {
+                    eprintln!("warning: shared CAS sync_all failed for {file_name}: {e}");
+                    false
+                }
+            },
+            Err(e) => {
+                eprintln!("warning: shared CAS write failed for {file_name}: {e}");
+                false
+            }
+        };
         drop(file);
         if !write_ok {
             // SAFETY: best-effort cleanup of incomplete temp file in bucket_fd.

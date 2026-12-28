@@ -31,6 +31,7 @@ pub const BUNDLE_VERSION: u32 = 1;
 
 pub const PIN_MAGIC: &[u8; 8] = b"BRSP0001";
 pub const PIN_VERSION: u32 = 1;
+const PIN_VERSION_SLICED: u32 = 2;
 
 pub const RESULT_MAGIC: &[u8; 8] = b"BRRR0001";
 pub const RESULT_VERSION: u32 = 1;
@@ -484,6 +485,38 @@ impl RemoteSceneMeta {
     }
 }
 
+/// Per-frame `blend == 0` delta simulation slice (`BASIM001`/`BAFLUID1`)
+/// indexed in the producer worker's CAS (and optional shared volume).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteFrameSlice {
+    pub frame: i32,
+    /// Canonical encoded `Manifest` descriptor for this frame's delta slice.
+    pub manifest_descriptor: Vec<u8>,
+    /// SHA-256 of `manifest_descriptor`.
+    pub manifest_sha256: [u8; 32],
+    /// Total logical bytes of this frame's delta slice.
+    pub logical_bytes: u64,
+    /// Dynamic simulation sample payload bytes in this frame's delta slice.
+    pub sample_bytes: u64,
+}
+
+/// Pre-indexed remote delta simulation slices for a `SceneBacking::Remote`
+/// run so every pod stages and opens the static base `.blend` ONCE and pulls
+/// only lightweight per-lease delta slices via P2P or shared CAS (0 Home bytes).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteSimSlices {
+    /// Canonical encoded `Manifest` descriptor for the once-staged base scene
+    /// (base `.blend` + `BALINK01` + shared static snow chunks + empty-frame
+    /// `BASIM001` + optional `BAEXTE01`).
+    pub base_manifest_descriptor: Vec<u8>,
+    /// SHA-256 of `base_manifest_descriptor`.
+    pub base_manifest_sha256: [u8; 32],
+    /// Total logical bytes of the base scene.
+    pub base_logical_bytes: u64,
+    /// Per-frame delta slices sorted ascending by `frame`.
+    pub frames: Vec<RemoteFrameSlice>,
+}
+
 /// Pinned reference to a baked scene + `BASIM001` living exclusively in a
 /// remote worker's CAS (and optional shared cloud volume). Home never holds
 /// the payload bytes unless the user explicitly passes `--pull-scene`.
@@ -511,6 +544,9 @@ pub struct RemoteScenePin {
     pub cas_new_bytes: u64,
     /// Previously cached baked CAS bytes reused on the producer worker (warm edits).
     pub cas_reused_bytes: u64,
+    /// Optional pre-indexed base + per-frame delta simulation slices so
+    /// `SceneBacking::Remote` sim runs stage the base `.blend` ONCE per pod.
+    pub sim_slices: Option<RemoteSimSlices>,
 }
 
 impl RemoteScenePin {
@@ -529,7 +565,12 @@ impl RemoteScenePin {
     pub fn encode_le(&self) -> Result<Vec<u8>, String> {
         let mut w = Writer::new();
         w.raw(PIN_MAGIC);
-        w.u32(PIN_VERSION);
+        let ver = if self.sim_slices.is_some() {
+            PIN_VERSION_SLICED
+        } else {
+            PIN_VERSION
+        };
+        w.u32(ver);
         w.bytes(&self.manifest_descriptor)?;
         w.raw(&self.manifest_sha256);
         w.u64(self.logical_bytes);
@@ -543,6 +584,22 @@ impl RemoteScenePin {
         w.u64(self.input_cache_hit_bytes);
         w.u64(self.cas_new_bytes);
         w.u64(self.cas_reused_bytes);
+        if let Some(slices) = &self.sim_slices {
+            w.bytes(&slices.base_manifest_descriptor)?;
+            w.raw(&slices.base_manifest_sha256);
+            w.u64(slices.base_logical_bytes);
+            w.u32(
+                u32::try_from(slices.frames.len())
+                    .map_err(|_| "BRSP0001 remote sim slice frame count overflow".to_owned())?,
+            );
+            for f in &slices.frames {
+                w.i32(f.frame);
+                w.bytes(&f.manifest_descriptor)?;
+                w.raw(&f.manifest_sha256);
+                w.u64(f.logical_bytes);
+                w.u64(f.sample_bytes);
+            }
+        }
         Ok(w.0)
     }
 
@@ -552,7 +609,7 @@ impl RemoteScenePin {
             return Err("invalid BRSP0001 magic".to_owned());
         }
         let ver = r.u32()?;
-        if ver != PIN_VERSION {
+        if ver != PIN_VERSION && ver != PIN_VERSION_SLICED {
             return Err(format!("unsupported BRSP0001 version {ver}"));
         }
         let manifest_descriptor = r.bytes()?;
@@ -568,6 +625,45 @@ impl RemoteScenePin {
         let input_cache_hit_bytes = r.u64()?;
         let cas_new_bytes = r.u64()?;
         let cas_reused_bytes = r.u64()?;
+        let sim_slices = if ver == PIN_VERSION_SLICED {
+            let base_manifest_descriptor = r.bytes()?;
+            let base_manifest_sha256 = r.array::<32>()?;
+            let base_logical_bytes = r.u64()?;
+            let count = r.u32()? as usize;
+            if count > 1_048_576 {
+                return Err("BRSP0001 remote sim slice frame count out of range".to_owned());
+            }
+            let mut frames = Vec::with_capacity(count.min(4096));
+            let mut prev_frame: Option<i32> = None;
+            for _ in 0..count {
+                let frame = r.i32()?;
+                if let Some(prev) = prev_frame
+                    && frame <= prev
+                {
+                    return Err("BRSP0001 remote sim slice frames must be strictly ascending".to_owned());
+                }
+                prev_frame = Some(frame);
+                let manifest_descriptor = r.bytes()?;
+                let manifest_sha256 = r.array::<32>()?;
+                let logical_bytes = r.u64()?;
+                let sample_bytes = r.u64()?;
+                frames.push(RemoteFrameSlice {
+                    frame,
+                    manifest_descriptor,
+                    manifest_sha256,
+                    logical_bytes,
+                    sample_bytes,
+                });
+            }
+            Some(RemoteSimSlices {
+                base_manifest_descriptor,
+                base_manifest_sha256,
+                base_logical_bytes,
+                frames,
+            })
+        } else {
+            None
+        };
         r.finish()?;
         Ok(Self {
             manifest_descriptor,
@@ -583,6 +679,7 @@ impl RemoteScenePin {
             input_cache_hit_bytes,
             cas_new_bytes,
             cas_reused_bytes,
+            sim_slices,
         })
     }
 }
@@ -1538,10 +1635,36 @@ mod tests {
             input_cache_hit_bytes: 512,
             cas_new_bytes: 4_000_000,
             cas_reused_bytes: 1_242_880,
+            sim_slices: None,
         };
         let pin_raw = pin.encode_le().unwrap();
         assert!(pin_raw.starts_with(PIN_MAGIC));
         assert_eq!(RemoteScenePin::decode_le(&pin_raw).unwrap(), pin);
+
+        let mut sliced_pin = pin.clone();
+        sliced_pin.sim_slices = Some(RemoteSimSlices {
+            base_manifest_descriptor: vec![9, 8, 7],
+            base_manifest_sha256: [0x12; 32],
+            base_logical_bytes: 2_000_000,
+            frames: vec![
+                RemoteFrameSlice {
+                    frame: 1,
+                    manifest_descriptor: vec![1, 1],
+                    manifest_sha256: [0x21; 32],
+                    logical_bytes: 4096,
+                    sample_bytes: 3800,
+                },
+                RemoteFrameSlice {
+                    frame: 2,
+                    manifest_descriptor: vec![2, 2],
+                    manifest_sha256: [0x22; 32],
+                    logical_bytes: 5120,
+                    sample_bytes: 4800,
+                },
+            ],
+        });
+        let sliced_raw = sliced_pin.encode_le().unwrap();
+        assert_eq!(RemoteScenePin::decode_le(&sliced_raw).unwrap(), sliced_pin);
 
         let res = RemoteRunResult::Ok(Box::new(RemoteRunOk {
             pin,

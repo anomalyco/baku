@@ -143,6 +143,38 @@ impl Index {
         Ok(Some(Arc::new(index)))
     }
 
+    /// Sorted list of frames present across every track in this index
+    /// (every frame for which `project_delta` is guaranteed to succeed).
+    pub fn available_frames(&self) -> Vec<i32> {
+        let mut common: Option<BTreeSet<i32>> = None;
+        let mut intersect = |frames: BTreeSet<i32>| {
+            common = Some(match common.take() {
+                None => frames,
+                Some(prev) => prev.intersection(&frames).copied().collect(),
+            });
+        };
+        if let Some(slice) = &self.sim {
+            let sim = &slice.index;
+            for t in &sim.fluid_tracks {
+                intersect(t.frames.keys().copied().collect());
+            }
+            for t in &sim.snow_tracks {
+                intersect(t.frames.keys().copied().collect());
+            }
+            for t in &sim.liquid01_tracks {
+                intersect(t.frames.keys().copied().collect());
+            }
+            for t in &sim.actor_tracks {
+                intersect(t.frames.keys().copied().collect());
+            }
+        } else {
+            for t in &self.tracks {
+                intersect(t.frames.keys().copied().collect());
+            }
+        }
+        common.map(|s| s.into_iter().collect()).unwrap_or_default()
+    }
+
     pub fn estimate(&self, warm: bool, units: usize, total: u64) -> u64 {
         let shared = if warm {
             0

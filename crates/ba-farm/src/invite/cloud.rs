@@ -9,7 +9,6 @@ use serde::{Deserialize, Serialize};
 
 pub(super) const PREFIX: &str = "bkt1_";
 const DOMAIN: &[u8] = b"baku/cloud/invite/1";
-const MAX_LIFETIME: u64 = 86_400;
 
 #[derive(Serialize, Deserialize)]
 struct Body {
@@ -30,15 +29,18 @@ impl Body {
 
     fn validate(&self) -> Result<()> {
         let now = now_unix();
+        // `expires == 0` denotes an unbounded post-redemption grant (governed
+        // by explicit revoke, session document close, idle timeout, and budget
+        // caps). Redemption itself is always strictly bounded by `TTL_SECS`.
+        let expires_ok = self.expires == 0 || self.redeem_by <= self.expires;
         ensure!(
             self.version == 1
                 && self.issued > 0
                 && self.issued <= now.saturating_add(CLOCK_SLACK_SECS)
                 && self.issued < self.redeem_by
                 && now < self.redeem_by
-                && self.redeem_by <= self.expires
-                && self.redeem_by - self.issued <= TTL_SECS
-                && self.expires - self.issued <= MAX_LIFETIME,
+                && expires_ok
+                && self.redeem_by - self.issued <= TTL_SECS,
             "invalid or expired invitation"
         );
         let routes = &self.home.addrs;
@@ -79,11 +81,24 @@ pub(crate) fn issue(
     lifetime_s: u64,
 ) -> Result<Issued> {
     ensure!(key.public() == home.id, "wrong home");
-    ensure!(
-        (1..=MAX_LIFETIME).contains(&lifetime_s),
-        "invalid grant lifetime"
-    );
     let issued = now_unix();
+    let (redeem_by, expires) = if lifetime_s == 0 {
+        (
+            issued
+                .checked_add(TTL_SECS)
+                .ok_or_else(|| anyhow!("invalid grant lifetime"))?,
+            0,
+        )
+    } else {
+        (
+            issued
+                .checked_add(lifetime_s.min(TTL_SECS))
+                .ok_or_else(|| anyhow!("invalid grant lifetime"))?,
+            issued
+                .checked_add(lifetime_s)
+                .ok_or_else(|| anyhow!("invalid grant lifetime"))?,
+        )
+    };
     let body = Body {
         version: 1,
         scope: sha256(&[DOMAIN, home.id.as_bytes(), &document, name.as_bytes()].concat()),
@@ -91,8 +106,8 @@ pub(crate) fn issue(
         id: random(),
         nonce: random(),
         issued,
-        redeem_by: issued + lifetime_s.min(TTL_SECS),
-        expires: issued + lifetime_s,
+        redeem_by,
+        expires,
     };
     body.validate()?;
     let signature = key.sign(&body.signed()?);

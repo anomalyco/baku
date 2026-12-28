@@ -236,7 +236,7 @@ pub const WORKER_USAGE: &str = "Usage:
                                      read BAKU_JOIN_TOKEN or one bounded line from a private pipe
   ba [--session NAME] worker invite [--lifetime SECONDS]
                                      write one single-use cloud ticket to a private stdout pipe;
-                                     lifetime 1-86400 seconds (default 3600), redeem within 5 min;
+                                     lifetime seconds (0 = unbounded, default 0), redeem within 5 min;
                                      stderr shows the public id for render.sequence --invite or revoke
   ba [--session NAME] worker host <worker-id>
                                      authorize NAME (default: the selected session) on a worker;
