@@ -1,7 +1,7 @@
 //! Single-use bootstrap for a worker whose endpoint key does not exist yet.
 //! The bearer never supplies an identity key. Only the first authenticated
 //! BKU1 Pair can bind one, and only the issuing broker knows the scope.
-use super::{CLOCK_SLACK_SECS, MAX_ENCODED_LEN, Pairing, TTL_SECS, check_routes, now_unix};
+use super::{MAX_ENCODED_LEN, Pairing, TTL_SECS, check_routes, now_unix};
 use crate::{Hash, Id, endpoint::Network, random, sha256, wire::Message};
 use anyhow::{Result, anyhow, ensure};
 use iroh::{EndpointAddr, SecretKey, Signature};
@@ -28,17 +28,16 @@ impl Body {
     }
 
     fn validate(&self) -> Result<()> {
-        let now = now_unix();
         // `expires == 0` denotes an unbounded post-redemption grant (governed
         // by explicit revoke, session document close, idle timeout, and budget
-        // caps). Redemption itself is always strictly bounded by `TTL_SECS`.
+        // caps). Redemption itself is always strictly bounded by `TTL_SECS` and
+        // enforced against Home's own clock on redemption, never against the
+        // worker's local wall clock during decode.
         let expires_ok = self.expires == 0 || self.redeem_by <= self.expires;
         ensure!(
             self.version == 1
                 && self.issued > 0
-                && self.issued <= now.saturating_add(CLOCK_SLACK_SECS)
                 && self.issued < self.redeem_by
-                && now < self.redeem_by
                 && expires_ok
                 && self.redeem_by - self.issued <= TTL_SECS,
             "invalid or expired invitation"
@@ -151,4 +150,46 @@ pub(super) fn decode(encoded: &str) -> Result<Pairing> {
         },
         ephemeral: true,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encode_body(key: &SecretKey, body: &Body) -> String {
+        let sig = key.sign(&body.signed().unwrap());
+        hex::encode(postcard::to_allocvec(&(body, sig)).unwrap())
+    }
+
+    #[test]
+    fn decode_is_clock_independent_and_enforces_structural_bounds() {
+        let key = SecretKey::generate();
+        let home = EndpointAddr::new(key.public()).with_ip_addr("127.0.0.1:4444".parse().unwrap());
+        let now = now_unix();
+        let make = |issued, redeem_by, expires| Body {
+            version: 1,
+            home: home.clone(),
+            id: random(),
+            nonce: random(),
+            scope: [1; 32],
+            issued,
+            redeem_by,
+            expires,
+        };
+
+        for issued in [now.saturating_sub(86_400), now.saturating_add(86_400)] {
+            let encoded = encode_body(&key, &make(issued, issued + TTL_SECS, 0));
+            assert!(decode(&encoded).is_ok());
+        }
+
+        for bad in [
+            make(0, TTL_SECS, 0),
+            make(now, now, 0),
+            make(now, now + TTL_SECS + 1, 0),
+            make(now, now + 60, now + 30),
+        ] {
+            let encoded = encode_body(&key, &bad);
+            assert!(decode(&encoded).is_err());
+        }
+    }
 }

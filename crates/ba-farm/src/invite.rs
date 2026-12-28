@@ -5,7 +5,9 @@
 //! 256-bit secret and an absolute expiry. The home's Ed25519 identity signs the canonical
 //! encoding, so a worker can tell a genuine ticket from a typo or a tampered paste; only the
 //! secret, presented inside the authenticated channel, proves possession. Decoding is bounded
-//! before it allocates: length cap, version, address count and class, expiry, then signature.
+//! before it allocates: length cap, version, address count and class, non-zero expiry, then
+//! signature. Home's own clock is authoritative for expiry at redemption so worker clock skew
+//! never rejects a fresh ticket.
 //! `Debug` never shows the token or a raw route.
 
 use std::collections::BTreeSet;
@@ -54,10 +56,6 @@ pub(crate) const DOMAIN: &[u8] = b"baku/invite/1";
 
 /// Longest lifetime the home ever issues, in seconds.
 pub const TTL_SECS: u64 = 300;
-/// Clock slack allowed when a worker checks a home-issued expiry: a machine whose clock runs
-/// behind by up to two minutes must still accept a fresh five-minute ticket. The home's own
-/// clock remains authoritative when it redeems.
-pub(crate) const CLOCK_SLACK_SECS: u64 = 120;
 /// Most routing hints one ticket may carry, checked before dialling.
 pub const MAX_ADDRS: usize = 16;
 /// Largest accepted ticket in bytes, checked before parsing.
@@ -126,7 +124,7 @@ impl Invite {
         let now = now_unix();
         ensure!(expires_at > now, "an invitation cannot be issued expired");
         ensure!(
-            expires_at <= now.saturating_add(TTL_SECS + CLOCK_SLACK_SECS),
+            expires_at <= now.saturating_add(TTL_SECS),
             "an invitation may live at most {TTL_SECS} s"
         );
         let signature = key.sign(&signing_bytes(&addr, worker, id, token, expires_at));
@@ -204,11 +202,9 @@ impl Ticket for Invite {
             return Err(reject("a ticket cannot bind a home to itself"));
         }
         check_routes(&home.addrs).map_err(|_| reject("ticket carries an unsafe route"))?;
-        let now = now_unix();
-        if envelope.expires_at <= now {
-            return Err(reject("ticket has expired"));
-        }
-        if envelope.expires_at > now.saturating_add(TTL_SECS + CLOCK_SLACK_SECS) {
+        // Never compare Home's `expires_at` against the worker's local wall clock:
+        // Home enforces expiry against its own clock and monotonic deadline on redemption.
+        if envelope.expires_at == 0 {
             return Err(reject("ticket expiry is out of range"));
         }
         let signed = signing_bytes(
@@ -481,26 +477,52 @@ mod tests {
     }
 
     #[test]
-    fn rejects_expired_and_overlong_tickets() {
+    fn issue_bounds_expiry_while_decode_is_clock_independent() {
         let key = SecretKey::generate();
         let worker = other_identity();
         let addr = addr_with(&key, [ip(4444)]);
 
-        let past = now_unix().saturating_sub(1);
-        let bytes = forge(&key, addr.clone(), worker, past);
+        let now = now_unix();
+        let past = now.saturating_sub(1);
+        let horizon = now + TTL_SECS + 1;
         assert!(
-            <Invite as Ticket>::decode_bytes(&bytes).is_err(),
-            "an expired ticket was accepted"
+            Invite::issue(
+                &key,
+                addr.clone(),
+                worker,
+                crate::random(),
+                crate::random(),
+                past
+            )
+            .is_err()
+        );
+        assert!(
+            Invite::issue(
+                &key,
+                addr.clone(),
+                worker,
+                crate::random(),
+                crate::random(),
+                horizon
+            )
+            .is_err()
         );
 
-        let horizon = now_unix() + TTL_SECS + CLOCK_SLACK_SECS + 1;
-        let bytes = forge(&key, addr.clone(), worker, horizon);
+        // Zero expiry is structurally invalid.
+        let zero = forge(&key, addr.clone(), worker, 0);
         assert!(
-            <Invite as Ticket>::decode_bytes(&bytes).is_err(),
-            "a ticket beyond the lifetime cap was accepted"
+            <Invite as Ticket>::decode_bytes(&zero).is_err(),
+            "a zero-expiry ticket was accepted"
         );
 
-        assert!(Invite::issue(&key, addr, worker, crate::random(), crate::random(), past).is_err());
+        // Worker-side decode must not compare Home's timestamp against the local
+        // wall clock; Home enforces expiry on redemption (see trust tests).
+        for skewed in [now.saturating_sub(86_400), now.saturating_add(86_400)] {
+            let bytes = forge(&key, addr.clone(), worker, skewed);
+            let decoded = <Invite as Ticket>::decode_bytes(&bytes)
+                .expect("skewed-clock ticket should decode for Home-side redemption");
+            assert_eq!(decoded.expires_at, skewed);
+        }
     }
 
     #[test]

@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 use tokio::{
     sync::{Notify, Semaphore},
@@ -63,13 +63,13 @@ fn punch_budget(conn: &Connection) -> Duration {
     }
 }
 
-fn now() -> Result<u64> {
-    Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
-}
-
 #[derive(Serialize, Deserialize)]
 struct SwarmGrant {
     run: Id,
+    // Opaque issuer timestamp kept for `baku/swarm-grant/v1` wire
+    // compatibility. Workers never compare this against their local wall
+    // clock; grant lifetime is enforced strictly with a local monotonic
+    // `Instant` from acceptance plus explicit revocation / Home disconnect.
     issued: u64,
     peers: Vec<(EndpointAddr, u64)>,
     // Commitment to the exact ordered allowlist (both digests and length).
@@ -160,22 +160,7 @@ impl SwarmGrant {
                 && grant.allowed_hashes == commitment(leaves)?,
             "wrong authority"
         );
-        grant.remaining()?;
         Ok((grant, sig))
-    }
-
-    fn remaining(&self) -> Result<Duration> {
-        let now_ts = now()?;
-        // Tolerate bounded NTP clock skew between Home and cloud pods
-        // (matching invite::CLOCK_SLACK_SECS) so a 1-second lag on a cloud
-        // worker never silently rejects a fresh SwarmGrant.
-        ensure!(
-            self.issued <= now_ts.saturating_add(crate::invite::CLOCK_SLACK_SECS),
-            "future grant"
-        );
-        let age = now_ts.saturating_sub(self.issued);
-        ensure!(age < TTL, "expired grant");
-        Ok(Duration::from_secs(TTL - age))
     }
 }
 
@@ -252,7 +237,7 @@ pub(crate) struct Plan {
     pub scope: Arc<RelayScope>,
     signed: Option<Vec<u8>>,
     signed_producer: Option<EndpointId>,
-    issued_at: Option<u64>,
+    issued_at: Option<Instant>,
     last_grant_payload: Option<Vec<u8>>,
     signatures: Vec<[u8; 64]>,
     needs_upgrade_push: bool,
@@ -443,10 +428,9 @@ impl Plan {
                 entries.entry(c.blake3).or_insert((c.len, 0));
             }
         }
-        let now_ts = now()?;
         let grant = SwarmGrant {
             run,
-            issued: now_ts,
+            issued: crate::invite::now_unix(),
             allowed_hashes: commitment(&leaves)?,
             peers: self
                 .participants
@@ -557,10 +541,10 @@ impl Plan {
         }
         let len = manifest.chunks.len() as u32;
         let selection = manifest.shared.unwrap_or((len, len, len));
-        let now_ts = now()?;
-        let stale_ttl = self
-            .issued_at
-            .is_some_and(|ts| now_ts.saturating_sub(ts) >= TTL / 2);
+        let now_inst = Instant::now();
+        let stale_ttl = self.issued_at.is_some_and(|ts| {
+            now_inst.saturating_duration_since(ts) >= Duration::from_secs(TTL / 2)
+        });
         let producer_changed = self.signed.is_some() && self.signed_producer != manifest.producer;
         if self.signed.is_none() || stale_ttl || producer_changed {
             let leaves = allowed(manifest.chunks, selection)?;
@@ -585,7 +569,7 @@ impl Plan {
             });
             let grant = SwarmGrant {
                 run,
-                issued: now_ts,
+                issued: crate::invite::now_unix(),
                 allowed_hashes: commitment(&leaves)?,
                 peers: self
                     .participants
@@ -599,7 +583,7 @@ impl Plan {
             if !self.signatures.contains(&sig) {
                 self.signatures.push(sig);
             }
-            self.issued_at = Some(now_ts);
+            self.issued_at = Some(now_inst);
             self.signed_producer = manifest.producer;
             self.signed = Some(signed);
             if stale_ttl || producer_changed {
@@ -1505,8 +1489,9 @@ impl Service {
         let owner = Owner::new(*local.as_bytes(), epoch);
         let (grant, signature) = SwarmGrant::verify(bytes, conn.remote_id(), run, owner, &leaves)?;
         let primary = grant.primaries(&leaves);
-        fence.install(grant.remaining()?);
-        let mesh_deadline = Instant::now() + Duration::from_secs(86_400);
+        let ttl = Duration::from_secs(TTL);
+        fence.install(ttl);
+        let mesh_deadline = Instant::now() + ttl;
         let mesh_info = MeshGrantInfo {
             run,
             signature,
@@ -2121,7 +2106,7 @@ mod tests {
     }
 
     #[test]
-    fn signature_binds_run_generation_roster_expiry_and_exact_leaf_set() -> Result<()> {
+    fn signature_binds_run_generation_roster_and_exact_leaf_set() -> Result<()> {
         let home = SecretKey::generate();
         let member = SecretKey::generate().public();
         let other = SecretKey::generate().public();
@@ -2130,7 +2115,7 @@ mod tests {
         let leaves = [Chunk::new(b"master"), Chunk::new(b"linked")];
         let mut grant = SwarmGrant {
             run: [5; 16],
-            issued: now()?,
+            issued: crate::invite::now_unix(),
             peers: vec![(member.into(), 7), (other.into(), 8)],
             allowed_hashes: commitment(&leaves)?,
             producer: Some(member),
@@ -2169,11 +2154,17 @@ mod tests {
             )
             .is_err()
         );
-        let mut tampered = signed;
+        let mut tampered = signed.clone();
         tampered[DOMAIN.len()] ^= 1;
         assert!(check(&tampered, grant.run, owner, &leaves).is_err());
-        grant.issued -= TTL;
-        assert!(check(&grant.sign(&home)?, grant.run, owner, &leaves).is_err());
+        // `issued` remains covered by the signature (tampering fails), while a
+        // genuinely Home-signed grant with a different wall-clock `issued`
+        // verifies without comparing against the worker's local clock.
+        let mut tampered_issued = signed;
+        tampered_issued[DOMAIN.len() + 16] ^= 1;
+        assert!(check(&tampered_issued, grant.run, owner, &leaves).is_err());
+        grant.issued = grant.issued.saturating_sub(TTL);
+        check(&grant.sign(&home)?, grant.run, owner, &leaves)?;
         Ok(())
     }
 
@@ -2187,7 +2178,7 @@ mod tests {
         cache.put(&private, b"other job").await?;
         let grant = SwarmGrant {
             run: [3; 16],
-            issued: now()?,
+            issued: crate::invite::now_unix(),
             peers: vec![(a.addr(), 1), (b.addr(), 2)],
             allowed_hashes: commitment(&[public])?,
             producer: None,
@@ -2268,7 +2259,7 @@ mod tests {
                 local: b.id(),
                 grant: SwarmGrant {
                     run: [n; 16],
-                    issued: now().unwrap(),
+                    issued: crate::invite::now_unix(),
                     peers: vec![(a.addr(), 1), (b.addr(), 2)],
                     allowed_hashes: [0; 32],
                     producer: None,
@@ -2336,7 +2327,7 @@ mod tests {
             local: b.id(),
             grant: SwarmGrant {
                 run: [1; 16],
-                issued: now()?,
+                issued: crate::invite::now_unix(),
                 peers: vec![(a.addr(), 1), (b.addr(), 2)],
                 allowed_hashes: commitment(&[leaf])?,
                 producer: None,
@@ -2420,43 +2411,201 @@ mod tests {
         }
     }
 
-    #[test]
-    fn swarm_grant_tolerates_bounded_future_clock_skew_and_rejects_excessive_skew() -> Result<()> {
-        let home = SecretKey::generate();
-        let a = SecretKey::generate().public();
-        let b = SecretKey::generate().public();
-        let leaves = [Chunk::new(b"skew-leaf")];
-        let owner = Owner::new(*a.as_bytes(), 1);
-        let base = now()?;
-
-        // 30 s future clock skew (typical cloud container NTP drift) must verify cleanly.
-        let skewed = SwarmGrant {
-            run: [0x22; 16],
-            issued: base + 30,
-            peers: vec![(a.into(), 1), (b.into(), 2)],
-            allowed_hashes: commitment(&leaves)?,
-            producer: Some(b),
+    #[tokio::test]
+    async fn swarm_grant_is_clock_independent_for_p2p_seeding() -> Result<()> {
+        let net = Network {
+            loopback: true,
+            ..Default::default()
         };
-        let signed = skewed.sign(&home)?;
-        let (verified, _) = SwarmGrant::verify(&signed, home.public(), skewed.run, owner, &leaves)?;
-        assert_eq!(verified.producer, Some(b));
+        let home_key = SecretKey::generate();
+        let home_ep = net.bind(home_key.clone()).await?;
+        home_ep.set_alpns(vec![crate::wire::ALPN.to_vec()]);
+        let (a, b, a_to_b, b_from_a) = crate::channels::loopback().await?;
+        let (b_to_home, _home_from_b) = tokio::try_join!(
+            async {
+                b.connect(home_ep.addr(), crate::wire::ALPN)
+                    .await
+                    .map_err(anyhow::Error::from)
+            },
+            async {
+                home_ep
+                    .accept()
+                    .await
+                    .context("home accept")?
+                    .await
+                    .map_err(anyhow::Error::from)
+            },
+        )?;
 
-        // Excessive future skew beyond CLOCK_SLACK_SECS must still fail closed.
-        let too_far = SwarmGrant {
-            issued: base + crate::invite::CLOCK_SLACK_SECS + 10,
-            ..skewed
-        };
-        assert!(
-            SwarmGrant::verify(
-                &too_far.sign(&home)?,
-                home.public(),
-                too_far.run,
-                owner,
-                &leaves,
-            )
-            .is_err()
-        );
-        Ok(())
+        let dir = tempfile::tempdir()?;
+        let cache = Store::open(dir.path()).await?;
+        let data = b"clock-independent-p2p-payload";
+        let leaf = Chunk::new(data);
+        cache.put(&leaf, data).await?;
+
+        let service = Service::default();
+        let base = crate::invite::now_unix();
+        let run = [0x22; 16];
+        let selection: Selection = (1, 1, 1);
+        let ttl = Duration::from_secs(TTL);
+        let owner_a = Owner::new(*a.id().as_bytes(), 1);
+
+        // Home clock behind/ahead of worker by ±1 hour, ±1 day, and extreme bounds.
+        for issued in [
+            0,
+            base.saturating_sub(86_400),
+            base.saturating_sub(3_600),
+            base.saturating_add(3_600),
+            base.saturating_add(86_400),
+            u64::MAX,
+        ] {
+            let grant = SwarmGrant {
+                run,
+                issued,
+                peers: vec![(a.addr(), 1), (b.addr(), 2)],
+                allowed_hashes: commitment(&[leaf])?,
+                producer: Some(b.id()),
+            };
+            let signed = grant.sign(&home_key)?;
+            let (verified_a, sig) =
+                SwarmGrant::verify(&signed, home_key.public(), run, owner_a, &[leaf])?;
+            assert_eq!(verified_a.producer, Some(b.id()));
+
+            let mut payload = postcard::to_allocvec(&selection)?;
+            payload.extend_from_slice(&signed);
+
+            // Wrong epoch, wrong run, wrong signer, and already-revoked fence fail closed.
+            assert!(
+                service
+                    .install_active(
+                        &b_to_home,
+                        99,
+                        Fence::default(),
+                        b.id(),
+                        home_ep.addr(),
+                        run,
+                        &payload,
+                        &[leaf],
+                        BTreeMap::new(),
+                    )
+                    .is_err()
+            );
+            assert!(
+                service
+                    .install_active(
+                        &b_to_home,
+                        2,
+                        Fence::default(),
+                        b.id(),
+                        home_ep.addr(),
+                        [0x99; 16],
+                        &payload,
+                        &[leaf],
+                        BTreeMap::new(),
+                    )
+                    .is_err()
+            );
+            let mut forged = postcard::to_allocvec(&selection)?;
+            forged.extend_from_slice(&grant.sign(&SecretKey::generate())?);
+            assert!(
+                service
+                    .install_active(
+                        &b_to_home,
+                        2,
+                        Fence::default(),
+                        b.id(),
+                        home_ep.addr(),
+                        run,
+                        &forged,
+                        &[leaf],
+                        BTreeMap::new(),
+                    )
+                    .is_err()
+            );
+            let revoked = Fence::default();
+            revoked.cancel.cancel();
+            assert!(
+                service
+                    .install_active(
+                        &b_to_home,
+                        2,
+                        revoked,
+                        b.id(),
+                        home_ep.addr(),
+                        run,
+                        &payload,
+                        &[leaf],
+                        BTreeMap::new(),
+                    )
+                    .is_err()
+            );
+
+            // Valid install measures TTL strictly from the worker's monotonic Instant.
+            let fence = Fence::default();
+            let before = Instant::now();
+            let active = service.install_active(
+                &b_to_home,
+                2,
+                fence.clone(),
+                b.id(),
+                home_ep.addr(),
+                run,
+                &payload,
+                &[leaf],
+                BTreeMap::from([(leaf.blake3, leaf)]),
+            )?;
+            let after = Instant::now();
+            assert!(active.deadline >= before + ttl && active.deadline <= after + ttl);
+            assert!(fence.deadline() >= before + ttl && fence.deadline() <= after + ttl);
+
+            // Real P2P Bao-verified seeding succeeds regardless of wall-clock skew.
+            let (sent, received) = timeout(Duration::from_secs(5), async {
+                tokio::join!(
+                    async {
+                        let (tx, rx, peer_sig) = request(&b_from_a).await?;
+                        active.serve(&b_from_a, &cache, tx, rx, peer_sig).await
+                    },
+                    receive(&a_to_b, sig, leaf)
+                )
+            })
+            .await?;
+            sent?;
+            assert_eq!(received?, data);
+
+            // Explicit revocation and monotonic fence expiry still fail closed.
+            fence.cancel.cancel();
+            assert!(!active.permits(a.id()));
+            let (sent, received) = timeout(Duration::from_secs(5), async {
+                tokio::join!(
+                    async {
+                        let (tx, rx, peer_sig) = request(&b_from_a).await?;
+                        active.serve(&b_from_a, &cache, tx, rx, peer_sig).await
+                    },
+                    receive(&a_to_b, sig, leaf)
+                )
+            })
+            .await?;
+            assert!(sent.is_err());
+            assert!(received.is_err());
+
+            let expiring_fence = Fence::default();
+            let expiring = service.install_active(
+                &b_to_home,
+                2,
+                expiring_fence.clone(),
+                b.id(),
+                home_ep.addr(),
+                run,
+                &payload,
+                &[leaf],
+                BTreeMap::new(),
+            )?;
+            assert!(expiring.live());
+            expiring_fence.install(Duration::ZERO);
+            assert!(!expiring.live());
+        }
+
+        cache.close().await
     }
 
     #[test]
