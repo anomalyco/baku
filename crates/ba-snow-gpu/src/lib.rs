@@ -15,6 +15,7 @@ pub mod cover;
 pub mod crystal;
 pub mod error;
 mod gpu;
+mod mesh_refine;
 mod mesher;
 pub mod sdf;
 pub mod session;
@@ -48,6 +49,7 @@ pub fn revision() -> [u8; 32] {
         include_str!("../shaders/layout.wgsl"),
         include_str!("../shaders/full.wgsl"),
         include_str!("../shaders/mesh.wgsl"),
+        include_str!("../shaders/mesh_refine.wgsl"),
         include_str!("../shaders/air.wgsl"),
         include_str!("../shaders/wind.wgsl"),
         include_str!("../shaders/couple.wgsl"),
@@ -56,6 +58,7 @@ pub fn revision() -> [u8; 32] {
         include_str!("../shaders/deform_sdf.wgsl"),
         include_str!("../shaders/contact_feedback.wgsl"),
         include_str!("cover.rs"),
+        include_str!("mesh_refine.rs"),
         include_str!("mesher.rs"),
         include_str!("coupling.rs"),
         include_str!("solver.rs"),

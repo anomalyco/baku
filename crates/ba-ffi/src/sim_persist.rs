@@ -520,9 +520,14 @@ fn ensure_snow_frames_inner(
     }
     ordered.sort_unstable();
     ordered.dedup();
+    let last_ordered = ordered.last().copied();
     for frame in ordered {
         if !doc.film.liquids.is_empty() {
-            crate::coupling::prepare_coupled_frame(&doc, frame)?;
+            crate::coupling::prepare_coupled_frame_with_scratch(
+                &doc,
+                frame,
+                Some(frame) == last_ordered,
+            )?;
         }
         for sn_arc in &doc.film.snow {
             let mut sn = sn_arc

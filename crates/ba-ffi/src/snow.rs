@@ -1820,7 +1820,7 @@ fn snow_frame_heap_bytes(frame: &SnowFrame) -> usize {
 }
 
 struct CoupledSnowCache {
-    entries: std::collections::BTreeMap<u32, (SnowFrame, usize, u64)>,
+    entries: std::collections::BTreeMap<u32, (Arc<SnowFrame>, usize, u64)>,
     lru: std::collections::BTreeMap<u64, u32>,
     next_tick: u64,
     total_bytes: usize,
@@ -1864,10 +1864,25 @@ impl CoupledSnowCache {
         entry.2 = tick;
         self.lru.insert(tick, frame);
         self.next_tick = self.next_tick.wrapping_add(1);
-        Some(&entry.0)
+        Some(entry.0.as_ref())
     }
 
+    fn get_arc(&mut self, frame: u32) -> Option<Arc<SnowFrame>> {
+        let tick = self.next_tick;
+        let entry = self.entries.get_mut(&frame)?;
+        self.lru.remove(&entry.2);
+        entry.2 = tick;
+        self.lru.insert(tick, frame);
+        self.next_tick = self.next_tick.wrapping_add(1);
+        Some(Arc::clone(&entry.0))
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
     fn insert(&mut self, frame: u32, solved: SnowFrame) {
+        self.insert_arc(frame, Arc::new(solved));
+    }
+
+    fn insert_arc(&mut self, frame: u32, solved: Arc<SnowFrame>) {
         let bytes = snow_frame_heap_bytes(&solved);
         if let Some((_, old_bytes, old_tick)) = self.entries.remove(&frame) {
             self.lru.remove(&old_tick);
@@ -2154,17 +2169,16 @@ impl Source {
         let Some(dir) = self.cache_key_dir() else {
             return Ok(false);
         };
-        if cache::has_frame(&dir, frame) {
-            return Ok(true);
-        }
-        // The wanted frame may still be queued in the background writer thread.
-        if let Some(writer) = self.writer.take() {
-            writer.finish().map_err(|e| anyhow::anyhow!(e))?;
-            if cache::has_frame(&dir, frame) {
+        // Check `is_pending` before `has_frame` so a concurrent publish is
+        // never missed and the background writer stays overlapped (never
+        // drained/restarted per frame).
+        if let Some(writer) = &self.writer {
+            writer.check_error().map_err(|e| anyhow::anyhow!(e))?;
+            if writer.is_pending(frame) {
                 return Ok(true);
             }
         }
-        Ok(false)
+        Ok(cache::has_frame(&dir, frame))
     }
 
     pub(crate) fn reset_for_coupling(&mut self, hash: [u8; 32]) -> anyhow::Result<()> {
@@ -2203,10 +2217,11 @@ impl Source {
         self.stats = BaSnowStats::from(session.solver().stats());
         self.record_contact();
         anyhow::ensure!(solved.frame == frame, "coupled snow frame mismatch");
+        let solved = Arc::new(solved);
         if self.cache_dir.is_some() {
-            self.store(solved.clone())?;
+            self.store_arc(Arc::clone(&solved))?;
         }
-        self.coupled_cache.insert(frame, solved);
+        self.coupled_cache.insert_arc(frame, solved);
         if self.cache_dir.is_some() && frame >= self.last_frame {
             self.flush_writer_only()?;
             self.release_gpu();
@@ -2238,19 +2253,19 @@ impl Source {
         let dir = self
             .cache_key_dir()
             .ok_or_else(|| anyhow::anyhow!("snow source has no cache directory"))?;
-        if cache::has_frame(&dir, frame) {
-            return Ok(());
-        }
-        if let Some(writer) = self.writer.take() {
-            writer.finish().map_err(|e| anyhow::anyhow!(e))?;
-            if cache::has_frame(&dir, frame) {
+        if let Some(writer) = &self.writer {
+            writer.check_error().map_err(|e| anyhow::anyhow!(e))?;
+            if writer.is_pending(frame) {
                 return Ok(());
             }
         }
+        if cache::has_frame(&dir, frame) {
+            return Ok(());
+        }
         if self.coupled_hash.is_some()
-            && let Some(cached) = self.coupled_cache.get(frame).cloned()
+            && let Some(cached) = self.coupled_cache.get_arc(frame)
         {
-            self.store(cached)?;
+            self.store_arc(cached)?;
             return Ok(());
         }
         let _ = self.frame(frame)?;
@@ -2300,12 +2315,16 @@ impl Source {
     }
 
     fn store(&mut self, frame: SnowFrame) -> anyhow::Result<()> {
+        self.store_arc(Arc::new(frame))
+    }
+
+    fn store_arc(&mut self, frame: Arc<SnowFrame>) -> anyhow::Result<()> {
         let Some(dir) = self.cache_key_dir() else {
             return Ok(());
         };
         self.writer
             .get_or_insert_with(|| cache::Writer::new(dir))
-            .submit(frame)
+            .submit_arc(frame)
             .map_err(|e| anyhow::anyhow!(e))
     }
 
@@ -2377,15 +2396,15 @@ impl Source {
         {
             return Ok(frame.clone());
         }
+        // Only flush if the wanted frame is actually in flight in the writer.
+        if let Some(writer) = self.writer.as_mut() {
+            writer.check_error().map_err(|e| anyhow::anyhow!(e))?;
+            if writer.is_pending(target) {
+                writer.flush().map_err(|e| anyhow::anyhow!(e))?;
+            }
+        }
         if let Some(frame) = self.read_cached(target)? {
             return Ok(frame);
-        }
-        // The wanted frame may still be on its way to disk.
-        if let Some(writer) = self.writer.take() {
-            writer.finish().map_err(|e| anyhow::anyhow!(e))?;
-            if let Some(frame) = self.read_cached(target)? {
-                return Ok(frame);
-            }
         }
         self.solve(target)
     }

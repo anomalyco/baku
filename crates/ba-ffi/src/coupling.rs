@@ -199,6 +199,14 @@ pub(crate) fn sync_coupled_cache_keys(doc: &Document) -> anyhow::Result<()> {
 }
 
 pub(crate) fn prepare_coupled_frame(doc: &Document, frame: u32) -> anyhow::Result<()> {
+    prepare_coupled_frame_with_scratch(doc, frame, true)
+}
+
+pub(crate) fn prepare_coupled_frame_with_scratch(
+    doc: &Document,
+    frame: u32,
+    release_scratch_on_target: bool,
+) -> anyhow::Result<()> {
     if doc.film.liquids.is_empty() || doc.film.snow.is_empty() {
         return Ok(());
     }
@@ -306,7 +314,11 @@ pub(crate) fn prepare_coupled_frame(doc: &Document, frame: u32) -> anyhow::Resul
                     liq.capture_and_cache_frame(coupled_hash, 0)?;
                 }
                 if !sn.has_cached_frame(coupled_hash, 0)? {
-                    sn.capture_and_cache_frame(coupled_hash, 0, frame == 0)?;
+                    sn.capture_and_cache_frame(
+                        coupled_hash,
+                        0,
+                        frame == 0 && release_scratch_on_target,
+                    )?;
                 }
             }
         }
@@ -332,7 +344,11 @@ pub(crate) fn prepare_coupled_frame(doc: &Document, frame: u32) -> anyhow::Resul
                     liq.capture_and_cache_frame(coupled_hash, next)?;
                 }
                 if is_target || !sn.has_cached_frame(coupled_hash, next)? {
-                    sn.capture_and_cache_frame(coupled_hash, next, is_target)?;
+                    sn.capture_and_cache_frame(
+                        coupled_hash,
+                        next,
+                        is_target && release_scratch_on_target,
+                    )?;
                 }
             }
             cur = next;

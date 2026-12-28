@@ -1,9 +1,17 @@
 use std::{
     collections::HashMap,
     process::Command,
-    sync::Arc,
+    sync::{Arc, Mutex, PoisonError},
     time::Instant,
 };
+
+/// Serializes in-process GPU sessions so `sequential_high_res_solves_release_vram_cleanly`
+/// can observe `GpuContext` drop without racing sibling tests in this binary.
+static GPU_LOCK: Mutex<()> = Mutex::new(());
+
+fn lock_gpu() -> std::sync::MutexGuard<'static, ()> {
+    GPU_LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 use ba_fluid_gpu::{
     collider::{ColliderKeyframe, ColliderShape},
@@ -128,6 +136,7 @@ fn paged_sleeping_tiles_match_resident_and_stitch_watertight_mesh() {
     if !gpu() {
         return;
     }
+    let _guard = lock_gpu();
     let cell = 0.015;
     // 2.0 m strip spans ~5 macro-tiles (each 32 * 0.015 = 0.48 m).
     let (r, x0, x1, frames) = (0.18f32, -0.55f32, 0.55f32, 20);
@@ -274,6 +283,7 @@ fn active_tile_sleeping_matches_full_domain_on_impact() {
     if !gpu() {
         return;
     }
+    let _guard = lock_gpu();
     let cell = 0.015;
     // Choose fps so the elastic P-wave (c_p ~ 21 m/s) travels less than one
     // 4-cell wake ring (0.06 m) per frame, testing exact active/ghost-ring
@@ -407,6 +417,7 @@ fn sequential_high_res_solves_release_vram_cleanly() {
     if !gpu() {
         return;
     }
+    let _guard = lock_gpu();
     // 1.1 x 2.3 x 0.7 m at 7 mm (with 0.25 m deep snow = ~15M particles).
     let make_scene = || {
         let key = |frame, z| ColliderKeyframe {
@@ -512,6 +523,7 @@ fn rolling_treaded_tire_8m_at_4mm_benchmark() {
     if !gpu() {
         return;
     }
+    let _guard = lock_gpu();
     let cell = 0.004f32;
     let depth = 0.08f32;
     let r = 0.28f32;
