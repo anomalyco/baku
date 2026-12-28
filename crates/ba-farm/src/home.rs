@@ -224,6 +224,10 @@ struct DirectFlush {
 struct Offer {
     reserved: Option<Lease>,
     slices: Option<Arc<crate::slices::Index>>,
+    /// Original unprojected full source bundle (retained when delta-slicing a
+    /// BASIM001/BAFLUID1 run so each subsequent lease projects only its own
+    /// delta sim-slice without re-staging the base .blend).
+    slice_source: Option<Arc<Bundle>>,
     calibrate: bool,
     source: Hash,
     relay: Arc<std::sync::atomic::AtomicU64>,
@@ -613,7 +617,7 @@ impl Home {
             s.order.push_back(id);
             let r = &s.runs[&id];
             if (r.direct.is_none() && has_pinned_waiter)
-                || !r.scheduler.can_delegate()
+                || !r.can_delegate()
                 || r.declined.contains(&owner.peer)
                 || !self.allowed(&s, peer, owner, r)
             {
@@ -727,6 +731,7 @@ impl Home {
             let mut offer = Offer {
                 reserved: None,
                 slices: r.slices.clone(),
+                slice_source: None,
                 calibrate,
                 source: r.bundle.digest,
                 relay: r.relay.clone(),
@@ -1718,8 +1723,6 @@ impl Home {
     }
 
     async fn offer(&self, link: &mut Link, o: &mut Offer) -> Result<()> {
-        // Only indexed tracks require an up-front reservation. Reissue a
-        // fresh immutable projection for every physical slice (also probes).
         let Some(index) = o.slices.clone() else {
             if !o.ext_bundles.is_empty() {
                 let base = o.bundle.clone();
@@ -1734,6 +1737,30 @@ impl Home {
         let source = o.bundle.clone();
         let budget = Duration::from_millis(crate::transfer::staging_ms(source.manifest.len).into());
         let exts = o.ext_bundles.clone();
+        // On METERED_ALPN, stage the base .blend + shared chunks + extensions
+        // ONCE per job on each worker, then send only lightweight BASIM001 /
+        // BAFLUID1 delta slices per lease (zero per-chunk base re-staging or
+        // cold .blend reopen!). Legacy non-metered links fall back to per-slice
+        // full projection.
+        if link.conn.alpn() == crate::wire::METERED_ALPN {
+            o.slice_source = Some(source.clone());
+            let projection = tokio::task::spawn_blocking(move || {
+                let projected = index.project_base(&source)?;
+                projected.with_extensions(&exts)
+            });
+            o.bundle = transfer_with_renewal(
+                async {
+                    tokio::select! {
+                        result=projection=>result?,
+                        _=link.conn.closed()=>bail!("disconnected"),
+                    }
+                },
+                || self.renew(o, attempt),
+                budget,
+            )
+            .await?;
+            return self.stage_and_lease(link, o, Some(lease)).await;
+        }
         let projection = tokio::task::spawn_blocking(move || {
             let projected = index.project(&source, &units)?;
             projected.with_extensions(&exts)
@@ -2055,6 +2082,7 @@ impl Home {
                 }
             }
         }
+        let delta_slices = o.slice_source.is_some() && o.slices.is_some();
         let can_pipeline = crate::wire::metered(link.conn.alpn()) && o.slices.is_none();
         let mut prefetched: Option<Lease> = None;
         loop {
@@ -2068,6 +2096,14 @@ impl Home {
                     },
                 },
             };
+            if delta_slices {
+                let ok = self
+                    .send_sim_slice(link, o, &lease, &mut traffic, staging_idle)
+                    .await?;
+                if !ok {
+                    return Ok(());
+                }
+            }
             if !already_sent {
                 link.send(Message::Lease {
                     run,
@@ -2138,11 +2174,206 @@ impl Home {
             if prefetched.is_none() {
                 let s = self.lock();
                 // A new offer gives another waiting run an opportunity.
-                if s.order.len() > 1 || o.slices.is_some() {
+                // Legacy non-delta sliced runs still re-offer per chunk;
+                // METERED_ALPN delta-sliced runs keep the base scene open
+                // across consecutive chunks of the same run.
+                if s.order.len() > 1 || (o.slices.is_some() && !delta_slices) {
                     return Ok(());
                 }
             }
         }
+    }
+
+    async fn send_sim_slice(
+        &self,
+        link: &mut Link,
+        o: &Offer,
+        lease: &Lease,
+        traffic: &mut Traffic,
+        staging_idle: Duration,
+    ) -> Result<bool> {
+        let index = o.slices.clone().context("missing slice index")?;
+        let source = o.slice_source.clone().context("missing slice source")?;
+        let units = lease.units.clone();
+        let attempt = lease.attempt;
+        let budget = Duration::from_millis(crate::transfer::staging_ms(source.manifest.len).into());
+        let projection = tokio::task::spawn_blocking(move || index.project_delta(&source, &units));
+        let delta = transfer_with_renewal(
+            async {
+                tokio::select! {
+                    result = projection => result?,
+                    _ = link.conn.closed() => bail!("disconnected"),
+                }
+            },
+            || self.renew(o, attempt),
+            budget,
+        )
+        .await?;
+
+        let Scope { offer, .. } = o.scope;
+        link.send(Message::SimSlice {
+            offer,
+            attempt,
+            manifest_sha256: delta.digest,
+            manifest_len: delta.descriptor.len() as u64,
+            logical_bytes: delta.manifest.len,
+        })
+        .await?;
+
+        let progress = traffic.progress.clone();
+        let serve = async {
+            let mut descriptor = false;
+            let mut sent = BTreeSet::new();
+            let mut misses = 0u64;
+            let slice_scope = Scope {
+                run: o.scope.run,
+                offer,
+                attempt: None,
+                ordinal: None,
+            };
+            loop {
+                let (seq, msg) = link.recv().await?;
+                traffic
+                    .progress
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                match msg {
+                    Message::Need {
+                        offer: need_offer,
+                        kind,
+                        indices,
+                    } if need_offer == offer => {
+                        match kind {
+                            Kind::Manifest if !descriptor && indices == [0] => descriptor = true,
+                            Kind::Input if descriptor => {
+                                ensure!(
+                                    indices.len() <= crate::transfer::INPUT_WINDOW
+                                        && indices.iter().all(|&i| {
+                                            (i as usize) < delta.manifest.chunks.len()
+                                                && sent.insert(i)
+                                        }),
+                                    "invalid delta slice input window"
+                                );
+                            }
+                            _ => bail!("unrequested delta slice input"),
+                        }
+                        traffic
+                            .send_window(link, slice_scope, kind, seq, &indices, |idx| {
+                                let data = {
+                                    let mut state = self.lock();
+                                    self.authorize(&state, o)?;
+                                    let data = delta.leaf(kind, idx)?;
+                                    let run =
+                                        state.runs.get_mut(&o.scope.run).context("closed")?;
+                                    run.input += data.len() as u64;
+                                    if kind == Kind::Input {
+                                        run.home_scene_bytes_sent += data.len() as u64;
+                                        self.0.home_bake_bytes_sent.fetch_add(
+                                            data.len() as u64,
+                                            std::sync::atomic::Ordering::Relaxed,
+                                        );
+                                    }
+                                    data
+                                };
+                                if kind == Kind::Input {
+                                    misses += data.len() as u64;
+                                }
+                                let meter = (kind == Kind::Input).then(|| {
+                                    self.track(o.owner, "fluid_slice", data.len() as u64)
+                                });
+                                Ok((data, meter))
+                            })
+                            .await?;
+                    }
+                    Message::SimSlicePrepared {
+                        offer: prep_offer,
+                        attempt: prep_attempt,
+                        manifest_sha256,
+                    } if descriptor
+                        && prep_offer == offer
+                        && prep_attempt == attempt
+                        && manifest_sha256 == delta.digest =>
+                    {
+                        let hits = delta
+                            .manifest
+                            .len
+                            .checked_sub(misses)
+                            .context("invalid delta slice inventory")?;
+                        let mut s = self.lock();
+                        self.authorize(&s, o)?;
+                        let r = s.runs.get_mut(&o.scope.run).context("run closed")?;
+                        if let Some(view) = &delta.view {
+                            r.sample_bytes += view.sample_bytes;
+                            r.max_sample_bytes = r.max_sample_bytes.max(view.sample_bytes);
+                        }
+                        r.hits += hits;
+                        let p = s.peers.get_mut(&o.peer).context("peer gone")?;
+                        p.input += misses;
+                        p.hits += hits;
+                        return Ok(true);
+                    }
+                    Message::Progress { attempt: a, .. } if a == attempt || a == offer => {}
+                    Message::Capacity {
+                        offer: cap_offer,
+                        quota,
+                        required,
+                        available,
+                    } if cap_offer == offer => {
+                        let mut refusal =
+                            crate::worker::capacity_detail(quota, required, available);
+                        refusal["worker"] = o.peer.to_string().into();
+                        if let Some(r) = self.lock().runs.get_mut(&o.scope.run) {
+                            r.refusal = Some(refusal);
+                        }
+                        self.release(o, Reason::CacheFull, None);
+                        return Ok(false);
+                    }
+                    Message::Decline {
+                        offer: dec_offer,
+                        reason,
+                    } if dec_offer == offer => {
+                        self.release(o, reason, None);
+                        return Ok(false);
+                    }
+                    Message::Yield {
+                        attempt: y_attempt,
+                        reason,
+                    } if y_attempt == attempt => {
+                        self.release(o, reason, None);
+                        return Ok(false);
+                    }
+                    Message::Failed {
+                        attempt: f_attempt,
+                        reason,
+                    } if f_attempt == attempt => {
+                        self.release(o, reason, None);
+                        return Ok(false);
+                    }
+                    Message::FailedDiagnostic {
+                        attempt: f_attempt,
+                        reason,
+                        diagnostic,
+                    } if f_attempt == attempt || f_attempt == offer => {
+                        self.release(o, reason, Some(&diagnostic));
+                        return Ok(false);
+                    }
+                    _ => bail!("expected delta slice preparation"),
+                }
+            }
+        };
+
+        transfer_with_progress(
+            serve,
+            &progress,
+            |progressed| {
+                if progressed {
+                    self.note_progress(o, attempt)
+                } else {
+                    self.renew(o, attempt)
+                }
+            },
+            staging_idle,
+        )
+        .await
     }
 
     fn take(&self, o: &Offer) -> Result<Option<Lease>> {

@@ -1133,8 +1133,7 @@ pub fn async_late_join_p2p_swarm(h: &Harness) -> Result<Value> {
         height.to_string(),
         "--samples".into(),
         samples.to_string(),
-        "--chunk_size".into(),
-        "1".into(),
+
         "--device".into(),
         "CPU".into(),
         "--farm_calibration".into(),
@@ -1380,8 +1379,7 @@ pub fn cloud_only_and_crosscheck_fault(h: &Harness) -> Result<Value> {
         height.to_string(),
         "--samples".into(),
         samples.to_string(),
-        "--chunk_size".into(),
-        "1".into(),
+
         "--detail".into(),
     ];
     let mut render = env.spawn_render("chaos", &render_args, &[])?;
@@ -1906,8 +1904,7 @@ pub fn high_rtt_bdp_and_ttl_renewal(h: &Harness) -> Result<Value> {
         height.to_string(),
         "--samples".into(),
         samples.to_string(),
-        "--chunk_size".into(),
-        "1".into(),
+
         "--device".into(),
         "CPU".into(),
         "--farm_calibration".into(),

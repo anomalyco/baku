@@ -542,7 +542,7 @@ Requirements:
    (frames 1..=6, with clear visible object motion between frame 1 and frame 6) and load it into \
    the Home's `farmshot` session with `ba run scene.blood --session farmshot`.
 4. Render frames 1..=6 into `frames/` (`frame_0001.png`..`frame_0006.png`, at least 160x120) \
-   using `ba --session farmshot render.sequence` with `--engine CYCLES`, `--chunk_size 1`, and \
+   using `ba --session farmshot render.sequence` with `--engine CYCLES` and \
    the requested Cycles device, ensuring at least one frame is actually dispatched to and verified \
    by the paired Worker (for example, pass `--worker <worker-id-prefix>` or verify the remote lane \
    in `ba status`). Save the command's stdout to `render.log`.
@@ -1860,8 +1860,7 @@ pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
                 "1",
                 "--frame_end",
                 "6",
-                "--chunk_size",
-                "1",
+
                 "--width",
                 "160",
                 "--height",

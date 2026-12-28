@@ -547,6 +547,10 @@ pub(crate) struct FarmLane<'a> {
     expected: Option<SequenceProfile>,
     frames: Vec<i32>,
     dir: PathBuf,
+    /// When set (`render.sequence`), every verified frame is immediately
+    /// committed atomically (`frame_NNNN.ext.part` -> rename) into this final
+    /// `--out_dir` so zero verified frames are ever lost on cancel or failure.
+    live_out_dir: Option<PathBuf>,
     elapsed_ms: Vec<u64>,
     staged: Vec<bool>,
     committed: i32,
@@ -591,6 +595,7 @@ impl<'a> FarmLane<'a> {
             expected,
             frames,
             dir,
+            live_out_dir: None,
             elapsed_ms: vec![0; count],
             staged: vec![false; count],
             committed: 0,
@@ -736,6 +741,12 @@ impl<'a> FarmLane<'a> {
             &self.dir.join(format!("{ordinal:010}.{}", self.ext())),
             bytes,
         )?;
+        if let Some(out_dir) = &self.live_out_dir {
+            let format = self
+                .expected
+                .map_or(ba_frames::FrameFormat::Png, |p| p.format());
+            commit_frame_atomic(out_dir, self.frames[ordinal], format, bytes)?;
+        }
         self.staged[ordinal] = true;
         Ok(())
     }
@@ -942,6 +953,9 @@ pub(super) struct SequenceFarm {
     format: ba_frames::FrameFormat,
     session: String,
     stage: TempDir,
+    /// Optional final `--out_dir` where verified frames are atomically
+    /// streamed as soon as they arrive so cancellation/failure never loses work.
+    pub live_out_dir: Option<PathBuf>,
     pub audio: Option<PathBuf>,
     batch: Option<Batch>,
     pub mixed: bool,
@@ -960,9 +974,132 @@ struct Batch {
     elapsed_ms: Vec<u64>,
 }
 
+/// Packed binary resume sidecar (`BARS0001`, zero JSON) written into `out_dir`
+/// only when a sequence farm run exits with partial verified frames, and deleted
+/// on full completion. Allows an interrupted run to skip already-committed
+/// verified frames cleanly on retry while invalidating automatically whenever
+/// the scene, recipe, or format changes.
+const RESUME_SIDECAR: &str = ".baku-farm-resume.bin";
+const RESUME_MAGIC: &[u8; 8] = b"BARS0001";
+
+fn atomic_write_file(dir: &Path, dst: &Path, bytes: &[u8]) -> Result<(), CommandError> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    std::fs::create_dir_all(dir).map_err(|e| {
+        io_err(
+            format!("Could not create output directory {}: {e}", dir.display()),
+            "Check output directory permissions and free space.",
+        )
+    })?;
+    let name = dst
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("frame.bin");
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let part = dir.join(format!(".{name}.part.{}.{seq}", std::process::id()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&part)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        std::fs::rename(&part, dst)?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&part);
+        return Err(io_err(
+            format!("Could not commit verified frame {}: {e}", dst.display()),
+            "Check output directory permissions and free space.",
+        ));
+    }
+    Ok(())
+}
+
+fn commit_frame_atomic(
+    out_dir: &Path,
+    frame: i32,
+    format: ba_frames::FrameFormat,
+    bytes: &[u8],
+) -> Result<(), CommandError> {
+    let dst = ba_frames::path_for(out_dir, frame, format);
+    atomic_write_file(out_dir, &dst, bytes)
+}
+
+fn resume_key(
+    scene_bytes: Option<&[u8]>,
+    pin: Option<&RemoteScenePin>,
+    recipe: Recipe,
+    format: ba_frames::FrameFormat,
+) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(RESUME_MAGIC);
+    match (scene_bytes, pin) {
+        (Some(bytes), _) => {
+            h.update(b"local");
+            h.update(&(bytes.len() as u64).to_le_bytes());
+            h.update(blake3::hash(bytes).as_bytes());
+        }
+        (None, Some(pin)) => {
+            h.update(b"remote");
+            h.update(&pin.manifest_sha256);
+            h.update(&pin.logical_bytes.to_le_bytes());
+        }
+        (None, None) => {
+            h.update(b"empty");
+        }
+    }
+    h.update(&recipe.width.to_le_bytes());
+    h.update(&recipe.height.to_le_bytes());
+    h.update(&recipe.percentage.to_le_bytes());
+    h.update(&recipe.samples.to_le_bytes());
+    h.update(recipe.device.backend().as_bytes());
+    h.update(format.extension().as_bytes());
+    *h.finalize().as_bytes()
+}
+
+fn save_resume_sidecar(out_dir: &Path, key: &[u8; 32], frames: &[i32]) {
+    if frames.is_empty() {
+        return;
+    }
+    let mut buf = Vec::with_capacity(8 + 32 + 4 + frames.len() * 4);
+    buf.extend_from_slice(RESUME_MAGIC);
+    buf.extend_from_slice(key);
+    buf.extend_from_slice(&(frames.len() as u32).to_le_bytes());
+    for &f in frames {
+        buf.extend_from_slice(&f.to_le_bytes());
+    }
+    let _ = atomic_write_file(out_dir, &out_dir.join(RESUME_SIDECAR), &buf);
+}
+
+fn load_resume_sidecar(out_dir: &Path, expected_key: &[u8; 32]) -> std::collections::BTreeSet<i32> {
+    let mut out = std::collections::BTreeSet::new();
+    let Ok(bytes) = std::fs::read(out_dir.join(RESUME_SIDECAR)) else {
+        return out;
+    };
+    if bytes.len() < 44 || &bytes[0..8] != RESUME_MAGIC || &bytes[8..40] != expected_key {
+        return out;
+    }
+    let count = u32::from_le_bytes(bytes[40..44].try_into().unwrap()) as usize;
+    if bytes.len() != 44 + count.saturating_mul(4) {
+        return out;
+    }
+    for &chunk in bytes[44..].as_chunks::<4>().0 {
+        out.insert(i32::from_le_bytes(chunk));
+    }
+    out
+}
+
+fn clear_resume_sidecar(out_dir: &Path) {
+    let _ = std::fs::remove_file(out_dir.join(RESUME_SIDECAR));
+}
+
 impl SequenceFarm {
     pub fn directory(&self) -> &Path {
         self.stage.path()
+    }
+
+    pub fn set_live_out_dir(&mut self, dir: &Path) {
+        self.live_out_dir = Some(dir.to_path_buf());
     }
 
     pub fn publish(
@@ -1025,6 +1162,7 @@ impl SequenceFarm {
                 )
             }
         })?;
+        clear_resume_sidecar(dir);
         crate::render_plan::published()
     }
 
@@ -1050,6 +1188,8 @@ impl SequenceFarm {
             SequenceScene::Local(bundle) => run_with_worker_retry(
                 eng,
                 self.stage.path(),
+                self.live_out_dir.as_deref(),
+                self.format,
                 self.recipe,
                 &missing,
                 chunk_size as u32,
@@ -1067,6 +1207,8 @@ impl SequenceFarm {
             SequenceScene::Remote(pin) => run_with_worker_retry(
                 eng,
                 self.stage.path(),
+                self.live_out_dir.as_deref(),
+                self.format,
                 self.recipe,
                 &missing,
                 chunk_size as u32,
@@ -1591,6 +1733,8 @@ fn pinned_retry_or_error(
 fn run_with_worker_retry(
     eng: &mut NativeEngine,
     parent_dir: &Path,
+    live_out_dir: Option<&Path>,
+    format: ba_frames::FrameFormat,
     recipe: Recipe,
     frames: &[i32],
     chunk_size: u32,
@@ -1617,6 +1761,53 @@ fn run_with_worker_retry(
     let mut elapsed_ms = vec![0u64; frames.len()];
     let mut rendered_here = false;
     let mut waiter = WorkerWaiter::new();
+    let rkey = resume_key(scene_bytes, pin, recipe, format);
+    // Resume cleanly from any previously committed verified frames matching
+    // this exact scene + recipe + format in `live_out_dir`.
+    if let Some(out_dir) = live_out_dir {
+        let resumable = load_resume_sidecar(out_dir, &rkey);
+        if !resumable.is_empty()
+            && let Some(dims) = recipe.dimensions()
+        {
+            for (idx, &frame) in frames.iter().enumerate() {
+                if !resumable.contains(&frame) {
+                    continue;
+                }
+                let path = ba_frames::path_for(out_dir, frame, format);
+                let Ok(bytes) = std::fs::read(&path) else {
+                    continue;
+                };
+                let valid = if format.is_exr() {
+                    render_plan::checked_exr(
+                        &bytes,
+                        dims,
+                        format == ba_frames::FrameFormat::OpenExrMultilayer,
+                    )
+                    .is_ok()
+                } else {
+                    render_plan::checked_png(&bytes, dims).is_ok()
+                };
+                if valid {
+                    let dst = batch_stage
+                        .path()
+                        .join(format!("{idx:010}.{}", format.extension()));
+                    if std::fs::write(&dst, &bytes).is_ok() {
+                        done[idx] = true;
+                    }
+                }
+            }
+        }
+    }
+    let persist_partial = |done: &[bool]| {
+        if let Some(out_dir) = live_out_dir {
+            let committed: Vec<i32> = frames
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &f)| done[i].then_some(f))
+                .collect();
+            save_resume_sidecar(out_dir, &rkey, &committed);
+        }
+    };
     loop {
         if jobs::is_cancelled() {
             return Err(cancelled_render());
@@ -1649,6 +1840,7 @@ fn run_with_worker_retry(
         };
         lane.bundle = bundle;
         lane.forbid_local = forbid_local;
+        lane.live_out_dir = live_out_dir.map(Path::to_path_buf);
         let spec = RunSpec {
             worker: pinned_id.map(str::to_owned),
             calibration,
@@ -1686,19 +1878,20 @@ fn run_with_worker_retry(
         let outcome = match run_res {
             Ok(outcome) => outcome,
             Err(e) => {
+                let _ = harvest_verified_frames(
+                    &lane,
+                    &remaining_indices,
+                    batch_stage.path(),
+                    &mut done,
+                    &mut elapsed_ms,
+                );
+                persist_partial(&done);
                 let Some(worker_id) = pinned_id else {
                     return Err(e);
                 };
                 if e.code == ErrorCode::JobCancelled {
                     return Err(e);
                 }
-                harvest_verified_frames(
-                    &lane,
-                    &remaining_indices,
-                    batch_stage.path(),
-                    &mut done,
-                    &mut elapsed_ms,
-                )?;
                 let detail = e
                     .details
                     .unwrap_or_else(|| json!({"reason": "worker_unavailable"}));
@@ -2439,6 +2632,7 @@ fn prepare_sequence_remote(
         format: profile.format(),
         session: session.clone(),
         stage,
+        live_out_dir: None,
         audio,
         batch: None,
         mixed: false,
@@ -2657,6 +2851,7 @@ pub(super) fn prepare_sequence(
         format,
         session: session.clone(),
         stage,
+        live_out_dir: None,
         audio,
         batch: None,
         mixed: false,
@@ -2847,6 +3042,8 @@ pub(crate) fn run_sheet(
     let completed = match run_with_worker_retry(
         ctx.engine,
         sheet_root.path(),
+        None,
+        ba_frames::FrameFormat::Png,
         recipe,
         frames,
         TILE_CHUNK,
@@ -4076,11 +4273,20 @@ fn pinned_worker_sequence_and_sheet_never_fall_back_and_reuse_verified() {
         assert_eq!(err.details.as_ref().unwrap()["reason"], expected_reason, "{err:?}");
         assert_eq!(exec_calls.load(Ordering::SeqCst), 0);
         assert!(!engine.gpu_enabled(), "author gpu_enabled must be restored on error");
-        let written: Vec<_> = std::fs::read_dir(out_dir.path())
-            .unwrap()
-            .filter_map(Result::ok)
-            .collect();
-        assert!(written.is_empty(), "failed pinned sequence must write 0 files: {written:?}");
+        if matches!(step, Step::YieldAfterFirst) {
+            // Streaming atomic commit preserves already-verified frame 1 on failure
+            // while never writing unverified frame 2.
+            let f1 = ba_frames::path_for(out_dir.path(), 1, ba_frames::FrameFormat::Png);
+            let f2 = ba_frames::path_for(out_dir.path(), 2, ba_frames::FrameFormat::Png);
+            assert_eq!(std::fs::read(&f1).unwrap(), frame_png(1));
+            assert!(!f2.exists(), "unverified frame 2 must not be written");
+        } else {
+            let written: Vec<_> = std::fs::read_dir(out_dir.path())
+                .unwrap()
+                .filter_map(Result::ok)
+                .collect();
+            assert!(written.is_empty(), "failed pinned sequence with 0 verified frames must write 0 files: {written:?}");
+        }
     }
 
     // 3. render.contact_sheet --worker linux --device GPU retries on local_priority,
@@ -4525,6 +4731,212 @@ fn pinned_worker_survives_broker_restart_and_offline_but_rejects_unknown_and_rev
             "unknown_offline_or_unauthorized"
         );
     }
+}
+
+#[test]
+fn streaming_atomic_commit_preserves_verified_frames_on_failure_and_resumes_cleanly() {
+    use std::sync::{Arc, Mutex};
+
+    struct ClearClient;
+    impl Drop for ClearClient {
+        fn drop(&mut self) {
+            render_plan::install(None);
+        }
+    }
+    let _clear = ClearClient;
+
+    let worker_id = "ab".repeat(32);
+    fn png_for_frame(frame: i32) -> Vec<u8> {
+        let r = (frame.unsigned_abs() as u8).wrapping_mul(37).wrapping_add(11);
+        let rgba = [r, 110, 200, 255].repeat(32 * 32);
+        ba_imaging::encode_png_rgba8(32, 32, &rgba, ba_imaging::PngChannels::Rgba).unwrap()
+    }
+
+    struct PartialFailStub {
+        worker_id: String,
+        attempt: Arc<Mutex<usize>>,
+        dispatched: Arc<Mutex<Vec<Vec<i32>>>>,
+    }
+    impl ba_protocol::farm::FarmClient for PartialFailStub {
+        fn roster(&self) -> Result<Roster, &'static str> {
+            Ok(Roster {
+                workers: vec![Worker {
+                    id: self.worker_id.clone(),
+                    hostname: "pod0".into(),
+                    label: "linux".into(),
+                    state: "idle".into(),
+                    device: Device::Cpu,
+                    target: String::new(),
+                    has_blood: false,
+                    extensions: Vec::new(),
+                }],
+                aliases: Default::default(),
+                offline: Vec::new(),
+            })
+        }
+        fn available(&self, _: &str) -> bool {
+            true
+        }
+        fn local_only(&self, _: &str, _: &'static str) {}
+        fn run(
+            &self,
+            spec: &RunSpec,
+            _: &[u8],
+            lane: &mut dyn RenderLane,
+        ) -> Result<Outcome, CommandError> {
+            self.dispatched.lock().unwrap().push(spec.frames.clone());
+            let mut att = self.attempt.lock().unwrap();
+            *att += 1;
+            if *att == 1 {
+                // Verify frames 1 and 2, then fail mid-run (simulating worker_offline / cancel)!
+                for (ord, &frame) in spec.frames.iter().take(2).enumerate() {
+                    lane.verified(
+                        Unit {
+                            ordinal: ord as u32,
+                            frame,
+                            recipe_index: 0,
+                        },
+                        &png_for_frame(frame),
+                        15,
+                    )?;
+                }
+                return Err(CommandError::new(
+                    ErrorCode::BlenderError,
+                    "Render broker lost the run before publication: worker refused: worker_offline",
+                )
+                .with_details(json!({"reason": "worker_offline", "worker": self.worker_id})));
+            }
+            for (ord, &frame) in spec.frames.iter().enumerate() {
+                lane.verified(
+                    Unit {
+                        ordinal: ord as u32,
+                        frame,
+                        recipe_index: 0,
+                    },
+                    &png_for_frame(frame),
+                    15,
+                )?;
+            }
+            Ok(Outcome::Complete)
+        }
+    }
+
+    let dispatched = Arc::new(Mutex::new(Vec::new()));
+    render_plan::install(Some(Box::new(PartialFailStub {
+        worker_id: worker_id.clone(),
+        attempt: Arc::new(Mutex::new(0)),
+        dispatched: dispatched.clone(),
+    })));
+
+    let mut engine = NativeEngine::init_default(false).unwrap();
+    engine
+        .reset(ba_core::dom::ResetSpec {
+            width: 32,
+            height: 32,
+            samples: 1,
+            fps: 24,
+            factory: true,
+        })
+        .unwrap();
+    engine.rna_set_str("scene.render.engine", "CYCLES").unwrap();
+    engine.rna_set_str("scene.cycles.device", "CPU").unwrap();
+    engine
+        .rna_set_str("scene.render.image_settings.color_mode", "RGBA")
+        .unwrap();
+    engine
+        .rna_set_str("scene.render.image_settings.color_depth", "8")
+        .unwrap();
+
+    let mut state = crate::SessionState::new("partial-commit");
+    let mut config = ba_protocol::BaConfig {
+        farm: true,
+        ..Default::default()
+    };
+    let out_dir = tempfile::tempdir().unwrap();
+    let specs = ba_spec::SpecRegistry::load_all();
+    let mut reg = crate::HandlerRegistry::new();
+    super::register(&mut reg);
+
+    // Run 1: fails after verifying frames 1 & 2 (with no_wait so it returns Err immediately).
+    let err = reg
+        .dispatch(
+            "render.sequence",
+            &json!({
+                "out_dir": out_dir.path(),
+                "frame_start": 1,
+                "frame_end": 4,
+                "width": 32,
+                "height": 32,
+                "samples": 1,
+                "device": "CPU",
+                "worker": worker_id,
+                "no_wait": true,
+            }),
+            &mut engine,
+            &mut state,
+            &mut config,
+            &specs,
+        )
+        .unwrap_err();
+    assert!(
+        err.message.contains("worker_offline"),
+        "expected worker_offline error, got: {err}"
+    );
+
+    // Assert frames 1 & 2 are ALREADY atomically committed on disk in --out_dir!
+    for f in [1, 2] {
+        let p = ba_frames::path_for(out_dir.path(), f, ba_frames::FrameFormat::Png);
+        assert!(
+            p.is_file(),
+            "verified frame {f} must be committed immediately to out_dir even when run fails"
+        );
+        assert_eq!(std::fs::read(&p).unwrap(), png_for_frame(f));
+    }
+    assert!(
+        !ba_frames::path_for(out_dir.path(), 3, ba_frames::FrameFormat::Png).exists(),
+        "unverified frame 3 must not exist yet"
+    );
+    // Ensure zero stray .part files were left behind.
+    for entry in std::fs::read_dir(out_dir.path()).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+        assert!(!name.contains(".part."), "stray partial file left behind: {name}");
+    }
+
+    // Run 2: retry the exact same 1..=4 sequence into the same out_dir -> skips frames 1 & 2!
+    let ok = reg
+        .dispatch(
+            "render.sequence",
+            &json!({
+                "out_dir": out_dir.path(),
+                "frame_start": 1,
+                "frame_end": 4,
+                "width": 32,
+                "height": 32,
+                "samples": 1,
+                "device": "CPU",
+                "worker": worker_id,
+                "no_wait": true,
+            }),
+            &mut engine,
+            &mut state,
+            &mut config,
+            &specs,
+        )
+        .unwrap();
+    assert_eq!(ok["frames_rendered"], 4);
+    assert_eq!(
+        *dispatched.lock().unwrap(),
+        vec![vec![1, 2, 3, 4], vec![3, 4]],
+        "resume must dispatch ONLY missing frames [3, 4] and reuse committed [1, 2]"
+    );
+    for f in 1..=4 {
+        let p = ba_frames::path_for(out_dir.path(), f, ba_frames::FrameFormat::Png);
+        assert_eq!(std::fs::read(&p).unwrap(), png_for_frame(f));
+    }
+    assert!(
+        !out_dir.path().join(RESUME_SIDECAR).exists(),
+        "resume sidecar must be removed once all frames are published"
+    );
 }
 
 #[test]

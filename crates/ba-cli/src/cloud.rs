@@ -34,11 +34,11 @@ ba farm provider add NAME (--builtin runpod|shadeform|huggingface | --file FILE 
 ba farm ext add ID --source PATH|URL [--target TRIPLE|source]
 ba farm ext list
 ba farm ext rm ID [--target TRIPLE|source]
-ba farm up --provider NAME --preset PRESET --count N [--image IMAGE] [--cloud-region REGION] [--cloud-volume ID[:MOUNT]] [--ext-source ID=PATH|URL] [--require-extensions] [--keep-warm 10m] [--max-usd USD] [--dry-run]
+ba farm up --provider NAME [--preset P1,P2,...] --count N [--image IMAGE] [--cloud-region REGION] [--cloud-volume ID[:MOUNT]] [--ext-source ID=PATH|URL] [--require-extensions] [--keep-warm 10m] [--max-usd USD] [--dry-run]
 ba farm status|reconcile|down --provider NAME
-ba run <script|dir|-> --provider NAME --preset PRESET [--count N] --cloud-only [--session S] [--frame_start A --frame_end B --out_dir DIR | --render FILE] [--pull-scene FILE.blend] [--ext-source ID=PATH|URL] [--cloud-region REGION] [--cloud-volume ID[:MOUNT]] [--keep-warm 10m] [--max-usd USD] [-- k=v ...]
-ba render.sequence --provider NAME [--preset PRESET] --count N [--cloud-image IMAGE] [--cloud-only] [--force-cloud] [--cloud-region REGION] [--cloud-volume ID[:MOUNT]] [--ext-source ID=PATH|URL] [--require-extensions | --bake-actors] [--keep-warm 10m] [--max-usd USD] [--dry-run] --out_dir DIR
-ba render.frame --provider NAME [--preset PRESET] [--count 1] --cloud-only --frame N --path FILE
+ba run <script|dir|-> --provider NAME [--preset P1,P2,...] [--count N] --cloud-only [--session S] [--frame_start A --frame_end B --out_dir DIR | --render FILE] [--pull-scene FILE.blend] [--ext-source ID=PATH|URL] [--cloud-region REGION] [--cloud-volume ID[:MOUNT]] [--keep-warm 10m] [--max-usd USD] [-- k=v ...]
+ba render.sequence --provider NAME [--preset P1,P2,...] --count N [--cloud-image IMAGE] [--cloud-only] [--force-cloud] [--cloud-region REGION] [--cloud-volume ID[:MOUNT]] [--ext-source ID=PATH|URL] [--require-extensions | --bake-actors] [--keep-warm 10m] [--max-usd USD] [--dry-run] --out_dir DIR
+ba render.frame --provider NAME [--preset P1,P2,...] [--count 1] --cloud-only --frame N --path FILE
 Set relay:true in farm-policy.json. Re-running provider add updates NAME in place.
 ";
 
@@ -94,6 +94,10 @@ struct Config {
     version: u8,
     adapter: Adapter,
     presets: BTreeMap<String, Preset>,
+    /// Optional provider-level default GPU preset fallback order used when
+    /// `--preset` is omitted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    default_presets: Vec<String>,
     limits: Limits,
     #[serde(default)]
     namespace: String,
@@ -142,6 +146,28 @@ struct Launch<'a> {
     expires_at: u64,
     lifetime_s: u64,
     budget_micro: u64,
+}
+
+/// Parse and normalize an ordered comma-separated preset list (e.g.
+/// `"rtx5090,rtx4090,l40s"`), preserving exact user order and deduplicating.
+pub(super) fn parse_preset_list(spec: &str) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    for part in spec.split(',') {
+        let name = part.trim();
+        ensure!(
+            !name.is_empty(),
+            "empty preset entry in --preset '{spec}'"
+        );
+        if !out.iter().any(|existing: &String| existing == name) {
+            out.push(name.to_owned());
+        }
+    }
+    ensure!(!out.is_empty(), "missing --preset; see ba farm --help");
+    Ok(out)
+}
+
+fn normalize_preset_list(spec: &str) -> Result<String> {
+    Ok(parse_preset_list(spec)?.join(","))
 }
 
 fn parse_cloud_volume(spec: &str) -> Result<(String, String)> {
@@ -345,9 +371,14 @@ impl Selection {
             volume_id = Some(id);
             volume_mount = Some(mount);
         }
+        let provider = f.need("--provider")?;
+        let preset = match f.take("--preset") {
+            Some(raw) => normalize_preset_list(&raw)?,
+            None => String::new(),
+        };
         let result = Self {
-            provider: f.need("--provider")?,
-            preset: f.need("--preset")?,
+            provider,
+            preset,
             count: f.need("--count")?.parse().context("invalid count")?,
             image,
             keep: f.take("--keep-warm").as_deref().map(duration).transpose()?,
@@ -559,17 +590,10 @@ fn render(g: &Globals, cmd: &str, args: &[String]) -> Result<i32> {
                     s.provider
                 )
             })?;
-        let preset = summary
-            .presets
-            .iter()
-            .find(|p| p.name == s.preset)
-            .cloned()
-            .with_context(|| {
-                format!(
-                    "unknown preset '{}' on paired Home provider '{}'",
-                    s.preset, s.provider
-                )
-            })?;
+        let preset = resolve_remote_presets(&summary, &s.preset)?
+            .into_iter()
+            .next()
+            .context("paired Home provider has no presets")?;
         if params["farm_calibration"] == "strict" {
             ensure!(
                 s.count >= 2,
@@ -801,6 +825,37 @@ fn render(g: &Globals, cmd: &str, args: &[String]) -> Result<i32> {
             e.exit
         }
     })
+}
+
+fn resolve_remote_presets(
+    summary: &ba_protocol::farm::cloud_broker::ProviderSummary,
+    raw: &str,
+) -> Result<Vec<ba_protocol::farm::cloud_broker::PresetSummary>> {
+    if raw.is_empty() {
+        ensure!(
+            !summary.presets.is_empty(),
+            "paired Home provider '{}' has no presets",
+            summary.name
+        );
+        return Ok(summary.presets.clone());
+    }
+    let names = parse_preset_list(raw)?;
+    let mut out = Vec::with_capacity(names.len());
+    for name in names {
+        let found = summary
+            .presets
+            .iter()
+            .find(|p| p.name == name)
+            .cloned()
+            .with_context(|| {
+                format!(
+                    "unknown preset '{}' on paired Home provider '{}'",
+                    name, summary.name
+                )
+            })?;
+        out.push(found);
+    }
+    Ok(out)
 }
 
 fn estimate_remote(
@@ -1144,17 +1199,10 @@ impl RunCloudArgs {
                         s.provider
                     )
                 })?;
-            let preset = summary
-                .presets
-                .iter()
-                .find(|p| p.name == s.preset)
-                .cloned()
-                .with_context(|| {
-                    format!(
-                        "unknown preset '{}' on paired Home provider '{}'",
-                        s.preset, s.provider
-                    )
-                })?;
+            let preset = resolve_remote_presets(&summary, &s.preset)?
+                .into_iter()
+                .next()
+                .context("paired Home provider has no presets")?;
             estimate_remote(&home_hex, &summary, &preset, s)
         } else {
             pool::estimate(g, s)
@@ -1187,12 +1235,7 @@ impl RunCloudArgs {
                         s.provider
                     )
                 })?;
-            ensure!(
-                summary.presets.iter().any(|p| p.name == s.preset),
-                "unknown preset '{}' on paired Home provider '{}'",
-                s.preset,
-                s.provider
-            );
+            let _ = resolve_remote_presets(&summary, &s.preset)?;
             ensure!(
                 summary.ready,
                 "paired Home {home_hex} cloud provider '{}' has no API key loaded in the Home broker; start or restart Home's broker with its configured BAKU_*_API_KEY set",
@@ -1319,5 +1362,57 @@ mod tests {
         let (id, custom_mount) = parse_cloud_volume("vol_99:/workspace/baku-cas").unwrap();
         assert_eq!(id, "vol_99");
         assert_eq!(custom_mount, "/workspace/baku-cas");
+    }
+
+    #[test]
+    fn ordered_preset_list_parses_normalizes_and_works_in_run_flags() {
+        assert_eq!(
+            parse_preset_list("rtx5090,rtx4090,l40s").unwrap(),
+            vec!["rtx5090", "rtx4090", "l40s"]
+        );
+        assert_eq!(
+            parse_preset_list(" rtx5090 , rtx4090 , rtx5090 , l40s ").unwrap(),
+            vec!["rtx5090", "rtx4090", "l40s"]
+        );
+        assert_eq!(parse_preset_list("rtx4090").unwrap(), vec!["rtx4090"]);
+        assert!(parse_preset_list("").is_err());
+        assert!(parse_preset_list("rtx5090,,l40s").is_err());
+
+        // One-shot ba run --cloud-only with ordered preset list.
+        let g = Globals::default();
+        let args = [
+            "scene.blood",
+            "--provider",
+            "studio",
+            "--preset",
+            "rtx5090,rtx4090,l40s",
+            "--count",
+            "2",
+            "--cloud-only",
+            "--frame_start",
+            "1",
+            "--frame_end",
+            "8",
+            "--out_dir",
+            "frames",
+        ]
+        .map(String::from);
+        let (cloud, rest) = split_run_flags(&g, &args, true).unwrap();
+        let cloud = cloud.expect("cloud args");
+        assert!(cloud.cloud_only);
+        assert_eq!(cloud.preset_name(), "rtx5090,rtx4090,l40s");
+        assert_eq!(rest[0], "scene.blood");
+
+        // Omitting --preset is allowed (resolves to provider's default_presets at acquire/estimate).
+        let omit_args = [
+            "scene.blood",
+            "--provider",
+            "studio",
+            "--cloud-only",
+        ]
+        .map(String::from);
+        let (cloud2, _) = split_run_flags(&g, &omit_args, true).unwrap();
+        let cloud2 = cloud2.expect("cloud args");
+        assert_eq!(cloud2.preset_name(), "");
     }
 }

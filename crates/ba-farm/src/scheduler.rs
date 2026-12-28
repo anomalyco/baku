@@ -255,26 +255,47 @@ impl Scheduler {
         self.issue(owner, ready_lanes, now, false)
     }
 
-    /// A live home actor can always take the last attempt. Do not spend it
-    /// on a lane that may yield, disconnect or return damaged bytes again.
-    fn delegable(&self, ordinal: u32) -> bool {
-        self.slots[ordinal as usize].attempts < MAX_ATTEMPTS - 1
+    /// A live home actor can always take the last attempt when Home participates
+    /// (`reserve_for_home == true`). On cloud-only (`skip_home`) or pinned-worker
+    /// runs, Home never renders, so remote workers can use all `MAX_ATTEMPTS`.
+    fn delegable(&self, ordinal: u32, reserve_for_home: bool) -> bool {
+        let cap = if reserve_for_home {
+            MAX_ATTEMPTS - 1
+        } else {
+            MAX_ATTEMPTS
+        };
+        self.slots[ordinal as usize].attempts < cap
     }
 
     pub(crate) fn can_delegate(&self) -> bool {
+        self.can_delegate_for(true)
+    }
+
+    pub(crate) fn can_delegate_for(&self, reserve_for_home: bool) -> bool {
         self.retry
             .first()
             .or_else(|| self.queue.front())
-            .is_some_and(|&n| self.delegable(n))
+            .is_some_and(|&n| self.delegable(n, reserve_for_home))
     }
 
+    #[cfg(test)]
     pub(crate) fn pull_remote(
         &mut self,
         owner: Owner,
         ready_lanes: usize,
         now: Instant,
     ) -> Option<Lease> {
-        self.issue(owner, ready_lanes, now, true)
+        self.pull_remote_for(owner, ready_lanes, now, true)
+    }
+
+    pub(crate) fn pull_remote_for(
+        &mut self,
+        owner: Owner,
+        ready_lanes: usize,
+        now: Instant,
+        reserve_for_home: bool,
+    ) -> Option<Lease> {
+        self.issue(owner, ready_lanes, now, reserve_for_home)
     }
 
     fn issue(
@@ -309,7 +330,7 @@ impl Scheduler {
             } else {
                 self.queue.get(wanted as usize) == Some(&next)
             };
-            if !present || (remote && !self.delegable(next)) {
+            if !present || (remote && !self.delegable(next, true)) {
                 break;
             }
             wanted += 1;
@@ -1040,25 +1061,44 @@ impl Scheduler {
         self.slice(owner, self.pending(), lanes) as usize
     }
 
+    /// Compute an adaptive default chunk upper bound from frame count so
+    /// Baku's farm scheduler auto-sizes leases for maximum throughput out of
+    /// the box without exposing a user-facing chunk-size knob.
+    pub fn adaptive_chunk_size(frame_count: usize) -> u32 {
+        match frame_count {
+            0..=1 => 1,
+            2..=8 => 4,
+            9..=32 => 10,
+            _ => 16,
+        }
+    }
+
     fn slice(&self, owner: Owner, remaining: usize, lanes: usize) -> u32 {
         // Home waits synchronously for each Pixels reply. A fast sequence
         // never hits the renewal timer, so give each reply its own deadline.
         if owner.is_home() {
             return 1;
         }
-        let cap = self
-            .chunk_size
+        let effective_max = if self.chunk_size == 0 {
+            Self::adaptive_chunk_size(self.slots.len())
+        } else {
+            self.chunk_size
+        };
+        let cap = effective_max
             .min(MAX_SLICE)
             .min(u32::try_from(remaining).unwrap_or(u32::MAX));
         if cap <= 1 || self.is_cold(owner) || remaining <= lanes.saturating_mul(2) {
             return 1;
         }
+        // Keep enough remaining work so every active lane can pull evenly
+        // instead of one lane starving siblings on a medium-sized shot.
+        let fair_cap = (remaining / lanes.max(1)).max(1) as u32;
         let seconds = self.frame_seconds(Some(owner)).max(MIN_FRAME_S);
         let ideal = (TARGET_SLICE_S / seconds).floor();
         if !ideal.is_finite() || ideal < 1.0 {
             return 1;
         }
-        (ideal as u32).clamp(1, cap)
+        (ideal as u32).clamp(1, cap.min(fair_cap))
     }
 
     fn fresh_attempt(&mut self) -> Id {

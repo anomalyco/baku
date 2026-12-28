@@ -868,7 +868,7 @@ fn measure_animation(
                 "frame_start": 1,
                 "frame_end": frames * 2 - 1,
                 "frame_step": 2,
-                "chunk_size": frames.max(1),
+
                 "width": PREVIEW_W,
                 "height": PREVIEW_H,
                 "samples": PREVIEW_SAMPLES,
@@ -1019,7 +1019,7 @@ fn measure_heavy_sequence(
             "frame_start": 1,
             "frame_end": 31,
             "frame_step": 2,
-            "chunk_size": 16,
+
             "width": 1920,
             "height": 1080,
             "samples": 12,
@@ -1316,7 +1316,7 @@ mod tests {
                     "frame_start": 1,
                     "frame_end": 3,
                     "frame_step": 2,
-                    "chunk_size": 2,
+
                     "width": 160,
                     "height": 90,
                     "detail": true,

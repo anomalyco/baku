@@ -77,6 +77,7 @@ struct Lane {
     scene: Arc<tempfile::TempPath>,
     recipe: Recipe,
     ext_dirs: Vec<PathBuf>,
+    slice_gen: u64,
     frames: u32,
     stderr: Option<child::StderrCapture>,
 }
@@ -98,6 +99,7 @@ struct SpawnCtx {
     running: Arc<AtomicBool>,
     permit_held: Arc<AtomicBool>,
     ext_dirs: Vec<PathBuf>,
+    sim_slice: (u64, Option<Arc<tempfile::TempPath>>),
 }
 
 impl SpawnCtx {
@@ -134,6 +136,9 @@ impl Lane {
         let input_path = dir.path().join("scene.blend");
         if tokio::fs::hard_link(&*scene, &input_path).await.is_err() {
             tokio::fs::copy(&*scene, &input_path).await?;
+        }
+        if ctx.sim_slice.0 != 0 {
+            super::launcher::stage_sim_slice(&input_path, ctx.sim_slice.1.as_ref()).await?;
         }
         let lib = super::launcher::cycles_runtime_dir()?;
         let linked = super::linked::stage(&input_path, dir.path()).await?;
@@ -188,6 +193,7 @@ impl Lane {
             scene,
             recipe,
             ext_dirs: ctx.ext_dirs.clone(),
+            slice_gen: ctx.sim_slice.0,
             frames: 0,
             stderr,
         }))
@@ -231,6 +237,11 @@ impl Lane {
             // Reset the pre-created frame inode in place so the sandboxed child
             // sees an empty regular file without needing unlink/truncate rights.
             sandbox::reset_output(&out)?;
+        }
+        if task.slice_gen != self.slice_gen {
+            let input_path = self.dir.path().join("scene.blend");
+            super::launcher::stage_sim_slice(&input_path, ctx.sim_slice.1.as_ref()).await?;
+            self.slice_gen = task.slice_gen;
         }
         let gpu = task.recipe.device != Device::Cpu;
         let Some(slot) =
@@ -352,6 +363,7 @@ impl Pool {
             running: launcher.running.clone(),
             permit_held: self.permit_held.clone(),
             ext_dirs: launcher.ext_dirs.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+            sim_slice: launcher.sim_slice.lock().unwrap_or_else(|e| e.into_inner()).clone(),
         };
         let pool_lane = self.lane.clone();
         let reaping = launcher.reaping.clone().lock_owned().await;
@@ -529,6 +541,7 @@ async fn lane_matches_rejects_changed_ext_dirs() -> Result<()> {
         scene: scene.clone(),
         recipe,
         ext_dirs: ext_v1.clone(),
+        slice_gen: 0,
         frames: 1,
         stderr: None,
     };

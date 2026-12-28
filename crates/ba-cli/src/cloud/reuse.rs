@@ -14,7 +14,7 @@ pub fn rank(state: &str) -> Option<u8> {
 pub fn reusable<T, E>(
     rows: &[Instance],
     session: &str,
-    preset: &str,
+    presets: &[String],
     count: u32,
     now: u64,
     mut claim: impl FnMut(&Instance) -> Result<Option<(T, u8)>, E>,
@@ -22,12 +22,12 @@ pub fn reusable<T, E>(
     let mut candidates = Vec::new();
     for row in rows {
         if row.session == session
-            && row.preset == preset
+            && let Some(preset_rank) = presets.iter().position(|p| p == &row.preset)
             && row.id.is_some()
             && !row.due(now)
-            && let Some((lock, rank)) = claim(row)?
+            && let Some((lock, state_rank)) = claim(row)?
         {
-            candidates.push((rank, (row.invite.clone(), lock)));
+            candidates.push(((preset_rank, state_rank), (row.invite.clone(), lock)));
         }
     }
     candidates.sort_by_key(|(rank, _)| *rank);

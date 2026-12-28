@@ -1320,7 +1320,8 @@ fn check_keyed_sequence(first: i32, split: bool) {
         .file_save(root.join("take.blend"), false, false)
         .unwrap();
     let args = json!({"out_dir":root.join("out"),"frame_start":first,"frame_end":first+1,
-        "device":"CPU","worker":"home","samples":1,"chunk_size":if split {1} else {2}});
+        "device":"CPU","worker":"home","samples":1});
+    let _ = split;
     let rendered = call(&mut engine, "render.sequence", args.clone()).unwrap();
     assert_eq!(rendered["frames_rendered"], 2);
     call(

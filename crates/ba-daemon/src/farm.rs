@@ -693,6 +693,7 @@ fn worker_launcher(
         device,
         running: Default::default(),
         ext_dirs: Default::default(),
+        sim_slice: Default::default(),
         remote_pool: Default::default(),
     })
 }

@@ -782,8 +782,8 @@ Usage: ba run <program.blood | dir/ | -> [options] [-- key=val ...]
     --no-qa                  Omit inline QA from output
 
   Cloud-only in-DC build, bake & render (see `ba guide farm` for provider setup & options):
-    ba run scene.blood --provider studio --preset rtx4090 --count 4 --cloud-only --frame_start 1 --frame_end 48 --out_dir frames
-    ba run scene.blood --session s01 --provider studio --preset rtx4090 --cloud-only --keep-warm 10m
+    ba run scene.blood --provider studio --preset rtx5090,rtx4090,l40s --count 4 --cloud-only --frame_start 1 --frame_end 48 --out_dir frames
+    ba run scene.blood --session s01 --provider studio --preset rtx5090,rtx4090,l40s --cloud-only --keep-warm 10m
     ba run - --session s01 --provider studio --cloud-only <<'EOF' ... EOF
     ba --session s01 render.sequence --provider studio --count 4 --cloud-only --out_dir frames
 
@@ -837,8 +837,8 @@ WHICH RENDER COMMANDS USE THE FARM
   Single frame on a remote LAN worker:
     ba --session NAME render.frame --frame N --worker <NAME|ID> --path out.png --engine CYCLES --device GPU
     ba --session NAME render.sequence --frames N --worker <NAME|ID> --out_dir DIR --engine CYCLES --device GPU
-  Distributed LAN sequence (pass --device GPU; scenes default to CPU when scene.cycles.device is CPU):
-    ba --session NAME render.sequence --frame_start 1 --frame_end 48 --chunk_size 2 --out_dir frames --engine CYCLES --device GPU
+  Distributed LAN sequence (pass --device GPU; scenes default to CPU when scene.cycles.device is CPU; chunks auto-size adaptively):
+    ba --session NAME render.sequence --frame_start 1 --frame_end 48 --out_dir frames --engine CYCLES --device GPU
   Pinning & calibration:
     --worker <hostname|label|8+hex-id|home|local>   pin every frame to one worker (no fallback; waits if busy and retries on local_priority)
     --no-wait                                       fail immediately with worker_busy / local_priority instead of waiting in line
@@ -856,8 +856,8 @@ CLOUD & MIXED RENDERS (local CLI only)
       [--funding-project PROJECT] [--funding-cap-usd USD] [--namespace NAME] \
       [--cloud-region REGION] [--cloud-volume ID[:MOUNT]] [--volume-id ID --volume-mount PATH] \
       [--max-instances N --max-usd-per-hour USD --max-total-usd USD --idle-shutdown-s S --max-lifetime-s S]
-  Pool lifecycle & status:
-    ba farm up --provider NAME --preset PRESET --count N [--image IMAGE] [--cloud-region REGION] [--cloud-volume ID[:MOUNT]] [--ext-source ID=PATH|URL] [--require-extensions] [--keep-warm 10m] [--max-usd USD] [--dry-run]
+  Pool lifecycle & status (ordered GPU preset fallback: `--preset rtx5090,rtx4090,l40s`, or omit for provider default):
+    ba farm up --provider NAME [--preset rtx5090,rtx4090,l40s] --count N [--image IMAGE] [--cloud-region REGION] [--cloud-volume ID[:MOUNT]] [--ext-source ID=PATH|URL] [--require-extensions] [--keep-warm 10m] [--max-usd USD] [--dry-run]
     ba farm status --provider NAME
     ba farm reconcile --provider NAME
     ba farm down --provider NAME
@@ -868,16 +868,16 @@ CLOUD & MIXED RENDERS (local CLI only)
     returns only rendered frames, stdout, and CAS hashes to Home. Pass --pull-scene FILE.blend
     to download the baked scene to Home.
     One-shot (build + bake + parallel render):
-      ba run scene.blood --provider studio --preset rtx4090 --count 4 --cloud-only \
+      ba run scene.blood --provider studio --preset rtx5090,rtx4090,l40s --count 4 --cloud-only \
         --frame_start 1 --frame_end 48 --samples 64 --out_dir frames [--pull-scene baked.blend]
     Two-step warm session (pin in-DC CAS manifest, edit in place, render across N pods):
-      ba run scene.blood --session s01 --provider studio --preset rtx4090 --cloud-only --keep-warm 10m
+      ba run scene.blood --session s01 --provider studio --preset rtx5090,rtx4090,l40s --cloud-only --keep-warm 10m
       ba run - --session s01 --provider studio --cloud-only <<'EOF' ... EOF
       ba --session s01 render.sequence --provider studio --count 4 --cloud-only --out_dir frames
       ba --session s01 render.frame --provider studio --cloud-only --frame 12 --path f12.png
     Mixed/LAN runs build on Home by default; pass --worker <NAME|ID> or --remote-run to build on a worker.
   Render an existing session (mixed LAN + cloud by default; --cloud-only skips home/LAN; foreground only, no --worker):
-    ba render.sequence --provider NAME --preset PRESET --count N [--cloud-image IMAGE] [--cloud-only] [--force-cloud] \
+    ba render.sequence --provider NAME [--preset rtx5090,rtx4090,l40s] --count N [--cloud-image IMAGE] [--cloud-only] [--force-cloud] \
       [--cloud-region REGION] [--cloud-volume ID[:MOUNT]] [--ext-source ID=PATH|URL] \
       [--require-extensions | --bake-actors] [--keep-warm 10m] [--max-usd USD] [--dry-run] --out_dir DIR
   Paired LAN peers (zero secret copying):

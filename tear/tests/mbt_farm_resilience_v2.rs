@@ -303,10 +303,11 @@ fn p_fr_2_up_render_delete_render() -> anyhow::Result<()> {
                 max_usd_micro: None,
             };
             let previous = expected.clone();
+            let presets = [req.preset.to_owned()];
             let used = reuse::reusable(
                 &ledger.instances,
                 req.session,
-                req.preset,
+                &presets,
                 count,
                 now,
                 |row| {

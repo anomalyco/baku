@@ -194,19 +194,40 @@ impl HomeCloudBackend {
                     ),
                 )
             })?;
-        let preset = summary
-            .presets
-            .iter()
-            .find(|p| p.name == selection.preset)
-            .ok_or_else(|| {
-                BrokerError::new(
-                    BrokerErrorKind::UnknownPreset,
-                    format!(
-                        "unknown preset '{}' for Home cloud provider '{}'",
-                        selection.preset, selection.provider
-                    ),
-                )
-            })?;
+        let candidates: Vec<&ba_protocol::farm::cloud_broker::PresetSummary> =
+            if selection.preset.is_empty() {
+                if summary.presets.is_empty() {
+                    return Err(BrokerError::new(
+                        BrokerErrorKind::UnknownPreset,
+                        format!("Home cloud provider '{}' has no configured presets", selection.provider),
+                    ));
+                }
+                summary.presets.iter().collect()
+            } else {
+                let mut list = Vec::new();
+                for part in selection.preset.split(',') {
+                    let name = part.trim();
+                    if name.is_empty() {
+                        return Err(BrokerError::new(
+                            BrokerErrorKind::UnknownPreset,
+                            format!("empty preset entry in '{}'", selection.preset),
+                        ));
+                    }
+                    let found = summary.presets.iter().find(|p| p.name == name).ok_or_else(|| {
+                        BrokerError::new(
+                            BrokerErrorKind::UnknownPreset,
+                            format!(
+                                "unknown preset '{}' for Home cloud provider '{}'",
+                                name, selection.provider
+                            ),
+                        )
+                    })?;
+                    if !list.iter().any(|p: &&ba_protocol::farm::cloud_broker::PresetSummary| p.name == found.name) {
+                        list.push(found);
+                    }
+                }
+                list
+            };
         if !summary.ready {
             return Err(BrokerError::new(
                 BrokerErrorKind::Unavailable,
@@ -233,7 +254,7 @@ impl HomeCloudBackend {
                     && !row.due(now)
                     && row.id.is_some()
                     && row.session == session
-                    && row.preset == selection.preset
+                    && candidates.iter().any(|c| c.name == row.preset)
             })
             .count() as u32;
         let deficit = selection.count.saturating_sub(reusable);
@@ -245,16 +266,26 @@ impl HomeCloudBackend {
             max_lifetime_s: summary.limits.max_lifetime_s,
         };
         let keep_warm_s = selection.keep_warm_s.unwrap_or(0);
-        let req = billing::Request {
-            session: &session,
-            preset: &selection.preset,
-            rate_micro: preset.max_usd_per_hour_micro,
-            count: deficit,
-            keep_warm_s,
-            now,
-            max_usd_micro: selection.max_usd_micro,
-        };
-        if let Err(err) = store.ledger.plan(limits, req) {
+        let mut last_plan_err = None;
+        for preset in &candidates {
+            let req = billing::Request {
+                session: &session,
+                preset: &preset.name,
+                rate_micro: preset.max_usd_per_hour_micro,
+                count: deficit,
+                keep_warm_s,
+                now,
+                max_usd_micro: selection.max_usd_micro,
+            };
+            match store.ledger.plan(limits, req) {
+                Ok(_) => {
+                    last_plan_err = None;
+                    break;
+                }
+                Err(err) => last_plan_err = Some(err),
+            }
+        }
+        if let Some(err) = last_plan_err {
             let msg = err.to_string();
             return Err(BrokerError::new(classify_provider_error(&msg), msg));
         }
@@ -270,11 +301,13 @@ fn build_lease_args(session: &str, s: &CloudSelection) -> Vec<String> {
         "__lease".to_owned(),
         "--provider".to_owned(),
         s.provider.clone(),
-        "--preset".to_owned(),
-        s.preset.clone(),
         "--count".to_owned(),
         s.count.to_string(),
     ];
+    if !s.preset.is_empty() {
+        args.push("--preset".to_owned());
+        args.push(s.preset.clone());
+    }
     if let Some(image) = &s.image {
         args.push("--image".to_owned());
         args.push(image.clone());

@@ -1386,7 +1386,7 @@ fn m_farm_worker_flag_performs_zero_local_gpu_probes() {
                     "width": 16,
                     "height": 16,
                     "samples": 1,
-                    "chunk_size": 1,
+
                     "engine": "CYCLES",
                     "device": "GPU",
                     "worker": "studio-gpu",

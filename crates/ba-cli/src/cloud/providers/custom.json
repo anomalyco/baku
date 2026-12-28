@@ -28,6 +28,7 @@
     "terminate": { "method": "DELETE", "path": "/v1/leases/{id}" },
     "resource": { "id": "/id", "tag": "/tag", "state": "/status", "terminal": ["deleted"], "unhealthy": ["unhealthy", "failed"] }
   },
+  "default_presets": ["render"],
   "presets": {
     "render": {
       "gpu": "render",

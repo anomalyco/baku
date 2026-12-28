@@ -1370,6 +1370,20 @@ impl Bundle {
         frame: i32,
         scratch: &Path,
     ) -> Result<BoundFrame> {
+        self.bind_with_shared(engine, frame, scratch, None)
+    }
+
+    /// Bind per-frame simulation assets from `self` (which may be a delta
+    /// `BASIM001`/`BAFLUID1` slice with `blend == 0`), falling back to
+    /// `shared_base`'s static snow chunk table whenever a `BSNOW002` frame
+    /// references a static chunk that lives in the once-staged base scene.
+    pub fn bind_with_shared(
+        &self,
+        engine: &mut NativeEngine,
+        frame: i32,
+        scratch: &Path,
+        shared_base: Option<&Bundle>,
+    ) -> Result<BoundFrame> {
         if !self.external() {
             return Ok(BoundFrame::empty());
         }
@@ -1458,15 +1472,17 @@ impl Bundle {
                 let decoded = ba_snow_gpu::cache::decode_with_chunks(
                     &self.bytes[span.clone()],
                     |hash| {
-                        let idx = self
-                            .snow_chunks
-                            .binary_search_by_key(hash, |c| c.hash)
-                            .map_err(|_| {
-                                ba_snow_gpu::SnowError::Corrupt(
-                                    "missing BSNOW002 chunk in farm bundle".into(),
-                                )
-                            })?;
-                        Ok(&self.bytes[self.snow_chunks[idx].span.clone()])
+                        if let Ok(idx) = self.snow_chunks.binary_search_by_key(hash, |c| c.hash) {
+                            return Ok(&self.bytes[self.snow_chunks[idx].span.clone()]);
+                        }
+                        if let Some(base) = shared_base
+                            && let Ok(idx) = base.snow_chunks.binary_search_by_key(hash, |c| c.hash)
+                        {
+                            return Ok(&base.bytes[base.snow_chunks[idx].span.clone()]);
+                        }
+                        Err(ba_snow_gpu::SnowError::Corrupt(
+                            "missing BSNOW002 chunk in farm bundle".into(),
+                        ))
                     },
                 )?;
                 ensure!(

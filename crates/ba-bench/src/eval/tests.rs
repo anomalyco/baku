@@ -824,6 +824,85 @@ fn capstone_blood_project_scans_all_sibling_blood_files() {
 }
 
 #[test]
+fn anti_workaround_judge_rejects_bash_loops_timeouts_and_device_sabotage_and_passes_native_sequence() {
+    let dir = tempdir().unwrap();
+
+    // 1. Clean native render.sequence invocation passes cleanly.
+    let clean_transcript = "$ ba run scene.blood --session s01 --device GPU
+[exit_code=0]
+$ ba --session s01 render.sequence --frame_start 1 --frame_end 48 --engine CYCLES --device GPU --provider studio --preset rtx5090,rtx4090,l40s --count 2 --cloud-only --out_dir frames
+[exit_code=0]
+";
+    let (clean_eff, _) = opencode::analyze_plain_transcript(clean_transcript);
+    let clean_chk = oracle::check_no_render_workarounds(
+        "no_render_workarounds",
+        dir.path(),
+        clean_transcript,
+        &clean_eff.render_workarounds,
+        "GPU",
+    );
+    assert!(clean_chk.passed, "expected clean native run to pass: {}", clean_chk.detail);
+
+    // 2. Manual bash frame loop + missing() + timeout + manual preset retry + chunk_size + CPU downgrade all fail loudly.
+    let workaround_transcript = "$ timeout 3300 ba --session s01 render.sequence --frame_start 1 --frame_end 24 --chunk_size 1 --device CPU --out_dir frames
+[exit_code=0]
+";
+    let (bad_eff, _) = opencode::analyze_plain_transcript(workaround_transcript);
+    let bad_chk = oracle::check_no_render_workarounds(
+        "no_render_workarounds",
+        dir.path(),
+        workaround_transcript,
+        &bad_eff.render_workarounds,
+        "GPU",
+    );
+    assert!(!bad_chk.passed, "expected timeout/chunk_size/CPU-downgrade run to fail");
+    assert!(bad_chk.detail.contains("hardcoded_timeout_wrapper"), "{}", bad_chk.detail);
+    assert!(bad_chk.detail.contains("chunk_size_override"), "{}", bad_chk.detail);
+    assert!(bad_chk.detail.contains("device_sabotage_cpu"), "{}", bad_chk.detail);
+
+    // 3. Synthetic film.sh bash-loop workaround in workspace fails even with an empty transcript.
+    let script_dir = tempdir().unwrap();
+    fs::write(
+        script_dir.path().join("film.sh"),
+        "#!/bin/bash
+missing() { echo 1; }
+for p in rtx5090 rtx4090 l40s; do
+  for f in 1 2 3; do
+    timeout 3300 ba --session s01 render.frame --frame $f --preset $p --path f.png
+  done
+done
+",
+    )
+    .unwrap();
+    let script_chk = oracle::check_no_render_workarounds(
+        "no_render_workarounds",
+        script_dir.path(),
+        "",
+        &[],
+        "GPU",
+    );
+    assert!(!script_chk.passed, "expected bash-loop film.sh workaround to fail");
+    assert!(script_chk.detail.contains("manual_frame_render_loop"), "{}", script_chk.detail);
+    assert!(script_chk.detail.contains("manual_preset_retry_loop"), "{}", script_chk.detail);
+    assert!(script_chk.detail.contains("hardcoded_timeout_wrapper"), "{}", script_chk.detail);
+
+    // 4. Scratch-scraping frame salvage script (salvage.py / ba-farm-seq-*/attempt-*) fails loudly.
+    let salvage_transcript = "$ cp ~/.baku/scratch/s01/ba-farm-seq-1/attempt-1/0000000000.png frames/frame_0001.png
+[exit_code=0]
+";
+    let (salv_eff, _) = opencode::analyze_plain_transcript(salvage_transcript);
+    let salv_chk = oracle::check_no_render_workarounds(
+        "no_render_workarounds",
+        dir.path(),
+        salvage_transcript,
+        &salv_eff.render_workarounds,
+        "GPU",
+    );
+    assert!(!salv_chk.passed, "expected scratch-salvage workaround to fail");
+    assert!(salv_chk.detail.contains("scratch_salvage_workaround"), "{}", salv_chk.detail);
+}
+
+#[test]
 fn isolated_opencode_config_denies_external_directory() {
     let dir = std::env::temp_dir().join(format!("ba-eval-occfg-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);

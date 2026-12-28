@@ -692,7 +692,7 @@ pub fn specs() -> Vec<CommandSpec> {
                         "minLength": 1,
                         "description": "Directory that receives the frame_####.png files; created when missing."
                     },
-                    "chunk_size": {"type": "integer", "minimum": 1, "maximum": 10000, "default": 10, "description": "Frames per chunk."},
+
                     "width": {"type": "integer", "minimum": 4, "maximum": 65536, "description": "Render width override in pixels."},
                     "height": {"type": "integer", "minimum": 4, "maximum": 65536, "description": "Render height override in pixels."},
                     "percentage": {"type": "integer", "minimum": 1, "maximum": 32767, "description": "Resolution percentage override."},
@@ -780,18 +780,17 @@ pub fn specs() -> Vec<CommandSpec> {
             }),
             examples: vec![
                 CommandExample {
-                    params: json!({"frame_start": 1, "frame_end": 48, "out_dir": "/tmp/shot", "chunk_size": 8}),
-                    note: "Warm-daemon chunked sequence render".into()
+                    params: json!({"frame_start": 1, "frame_end": 48, "out_dir": "/tmp/shot"}),
+                    note: "Warm-daemon sequence render with adaptive chunking".into()
                 },
                 CommandExample {
                     params: json!({
                         "frame_start": 1,
                         "frame_end": 96,
                         "out_dir": "/tmp/shot",
-                        "chunk_size": 12,
                         "encode_mp4": "/tmp/shot/sequence.mp4"
                     }),
-                    note: "Chunked sequence plus MP4 encode".into()
+                    note: "Sequence render plus MP4 encode".into()
                 }
             ],
             mutating: false,

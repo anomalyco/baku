@@ -26,8 +26,8 @@ pub enum Api {
 }
 
 pub enum Operation {
-    Quote,
-    Create { tag: String, token: String },
+    Quote(String),
+    Create { tag: String, token: String, gpu: String },
     List(Option<String>),
     Status(String),
     Delete(String),
@@ -118,7 +118,13 @@ impl Api {
         }
         ensure!(body.is_none(), "only create has a request body");
         if method == "GET" && path == quote {
-            return Ok(Operation::Quote);
+            return Ok(Operation::Quote(GPU.to_owned()));
+        }
+        if method == "GET"
+            && self == Self::Runpod
+            && let Some(gpu_enc) = path.strip_prefix("/v2/catalog/gpus/")
+        {
+            return Ok(Operation::Quote(gpu_enc.replace("%20", " ")));
         }
         if method == "GET"
             && self == Self::Huggingface
@@ -181,10 +187,18 @@ impl Api {
             );
             Ok(stamp.into())
         };
+        let req_gpu = if self == Self::Runpod {
+            body.pointer("/gpu/id")
+                .and_then(Value::as_str)
+                .unwrap_or(GPU)
+                .to_owned()
+        } else {
+            GPU.to_owned()
+        };
         let expected = match self {
             Self::Runpod => json!({
                 "name":tag, "image":IMAGE, "env":{"BAKU_JOIN_TOKEN":token},
-                "gpu":{"id":GPU,"count":1}, "cloud":"SECURE","disk":50,
+                "gpu":{"id":req_gpu,"count":1}, "cloud":"SECURE","disk":50,
                 "stopAt":timestamp(&body["stopAt"])?,"ports":[],
                 "restarts":{"policy":"NEVER","terminateOnExit":true}
             }),
@@ -227,12 +241,20 @@ impl Api {
         Ok(Operation::Create {
             tag: tag.into(),
             token: token.into(),
+            gpu: req_gpu,
         })
     }
 
-    pub fn quote(self) -> Value {
+    pub fn quote_for(self, gpu: &str) -> Value {
         match self {
-            Self::Runpod => json!({"id":GPU,"memory":32,"secure":true,"price":{"secure":0.89}}),
+            Self::Runpod => {
+                let (mem, price) = match gpu {
+                    "NVIDIA GeForce RTX 4090" => (24, 0.69),
+                    "NVIDIA L40S" => (48, 1.14),
+                    _ => (32, 0.89),
+                };
+                json!({"id":gpu,"memory":mem,"secure":true,"price":{"secure":price}})
+            }
             Self::Shadeform => json!({"instance_types":[{
                 "cloud":"massedcompute","shade_instance_type":"L40S","num_gpus":1,
                 "configuration":{"vram_per_gpu_in_gb":48},"deployment_type":"vm","hourly_price":135,
@@ -256,18 +278,29 @@ impl Api {
         }
     }
 
-    pub fn created(self, id: &str, tag: &str) -> Value {
+    pub fn created_gpu(self, id: &str, tag: &str, gpu: &str) -> Value {
         if self == Self::Shadeform {
             json!({"id":id,"status":"creating"})
         } else {
-            self.row(id, tag)
+            self.row_gpu(id, tag, gpu)
         }
     }
 
     pub fn row(self, id: &str, tag: &str) -> Value {
+        self.row_gpu(id, tag, GPU)
+    }
+
+    pub fn row_gpu(self, id: &str, tag: &str, gpu: &str) -> Value {
         match self {
-            Self::Runpod => json!({"id":id,"name":tag,"gpu":{"id":GPU,"count":1},"cloud":"SECURE",
-                "cost":0.89,"status":"RUNNING"}),
+            Self::Runpod => {
+                let cost = match gpu {
+                    "NVIDIA GeForce RTX 4090" => 0.69,
+                    "NVIDIA L40S" => 1.14,
+                    _ => 0.89,
+                };
+                json!({"id":id,"name":tag,"gpu":{"id":gpu,"count":1},"cloud":"SECURE",
+                "cost":cost,"status":"RUNNING"})
+            }
             Self::Shadeform => json!({"id":id,"name":tag,"status":"active","shade_cloud":true}),
             Self::Huggingface => json!({"id":id,"labels":{"baku":tag},"flavor":"l40sx1",
                 "owner":{"name":"isolated"},"status":{"stage":"RUNNING"}}),

@@ -291,8 +291,8 @@ farm
   Other builtins: shadeform (l40s), huggingface (l40s; add --namespace OWNER).
   Custom: replace --builtin runpod with --file PROVIDER.json --origin https://gateway.example.com
   Use a fresh BAKU_*_API_KEY env var; never pass its value. ba farm provider show studio
-  ba farm up --provider studio --preset rtx5090 --count 2 --keep-warm 30s --dry-run
-  ba render.sequence --provider studio --preset rtx5090 --count 2 --keep-warm 30s --max-usd 6 --out_dir frames --frame_end 24 --chunk_size 2
+  ba farm up --provider studio --preset rtx5090,rtx4090,l40s --count 2 --keep-warm 30s --dry-run
+  ba render.sequence --provider studio --preset rtx5090,rtx4090,l40s --count 2 --keep-warm 30s --max-usd 6 --out_dir frames --frame_end 24
   Keep-warm reuses machines and cache. Each render needs the flags again; no background or --worker.
   ba farm status --provider studio; ba farm reconcile --provider studio; ba farm down --provider studio
   Check instances is empty. ba farm --help lists limits and preset installation. Costs are reservations,

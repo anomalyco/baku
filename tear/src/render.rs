@@ -1361,9 +1361,10 @@ impl Render {
         let dir = app.a.dir().join(format!("seq-{n}"));
         // detail: the per-frame rows this property checks are the full report; the compact
         // result keeps the counts, which do not grow with the range.
+        let _ = chunk;
         let r = app.ca.call(
             "render.sequence",
-            json!({ "frame_start": start, "frame_end": end, "frame_step": step, "chunk_size": chunk,
+            json!({ "frame_start": start, "frame_end": end, "frame_step": step,
                     "out_dir": dir, "detail": true }),
         )?;
         if gpu_oom_error(&r) {

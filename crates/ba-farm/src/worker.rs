@@ -88,6 +88,11 @@ pub trait Renderer: Send + Sync + 'static {
     /// Provide the farm-cached native v2 extension directories unpacked for the
     /// current offer. Called before leasing units and cleared when the offer ends.
     fn set_offer_extensions(&self, _dirs: Vec<PathBuf>) {}
+    /// Provide the active per-lease delta sim-slice sidecar (`BASIM001` /
+    /// `BAFLUID1` with `blend == 0`) for the current offer so a warm render
+    /// child binds per-frame sim payloads without reopening the base `.blend`.
+    /// Cleared to `None` when the offer ends.
+    fn set_offer_sim_slice(&self, _slice: Option<Arc<tempfile::TempPath>>) {}
     fn busy(&self) -> bool;
     fn render(
         &self,
@@ -212,6 +217,7 @@ pub struct Session(Link);
 struct Work {
     scope: Scope,
     scene: Arc<tempfile::TempPath>,
+    sim_slice: Option<Arc<tempfile::TempPath>>,
     ext_dirs: Vec<PathBuf>,
     recipe: Recipe,
     traffic: Traffic,
@@ -1197,6 +1203,7 @@ impl<R: Renderer> Worker<R> {
                     // Retain a healthy scene-switching child only after a clean
                     // release. Pressure can retire it even during a successful
                     // upload; never infer readiness from the receipt alone.
+                    self.renderer.set_offer_sim_slice(None);
                     self.renderer.set_offer_extensions(Vec::new());
                     let committed = matches!(result, Ok(LeasesOutcome::Committed));
                     warmed = committed && self.renderer.warm_after_offer();
@@ -2325,11 +2332,242 @@ impl<R: Renderer> Worker<R> {
         Ok(Some(Work {
             scope,
             scene: Arc::new(path),
+            sim_slice: None,
             ext_dirs,
             recipe: manifest.recipe,
             traffic,
             _seed: swarm,
         }))
+    }
+
+    /// Stage a lightweight per-lease delta sim-slice (`BASIM001`/`BAFLUID1`
+    /// with `blend == 0`) into a fresh private spool file without touching or
+    /// re-staging the already-staged base `.blend`.
+    async fn stage_sim_slice(
+        &self,
+        link: &mut Link,
+        work: &mut Work,
+        attempt: Id,
+        manifest_sha256: Hash,
+        manifest_len: u64,
+        logical_bytes: u64,
+    ) -> Result<Option<Arc<tempfile::TempPath>>> {
+        let offer = work.scope.offer;
+        ensure!(
+            (1..=crate::manifest::MAX_DESCRIPTOR as u64).contains(&manifest_len)
+                && (1..=MAX_SCENE as u64).contains(&logical_bytes),
+            "invalid delta sim slice offer"
+        );
+        let Ok(free) = fs2::available_space(&self.spool) else {
+            self.status.lock().unwrap().refusal = Some(json!({"reason":"cache_unavailable"}));
+            link.send(Message::Decline {
+                offer,
+                reason: Reason::CacheFull,
+            })
+            .await?;
+            return Ok(None);
+        };
+        if let Some((quota, required, available)) = capacity(
+            logical_bytes,
+            self.quota,
+            free,
+            self.runtime_bytes.saturating_add(crate::store::HEADROOM),
+            self.cache.budget(),
+        ) {
+            self.status.lock().unwrap().refusal = Some(capacity_detail(quota, required, available));
+            link.send(Message::Capacity {
+                offer,
+                quota,
+                required,
+                available,
+            })
+            .await?;
+            return Ok(None);
+        }
+
+        let scope = Scope {
+            run: work.scope.run,
+            offer,
+            attempt: None,
+            ordinal: None,
+        };
+        let mut traffic = Traffic::default();
+        let seq = link
+            .send(Message::Need {
+                offer,
+                kind: Kind::Manifest,
+                indices: vec![0],
+            })
+            .await?;
+        let table = traffic
+            .receive(
+                link,
+                scope.at(Kind::Manifest, 0, seq),
+                Expected::Descriptor(manifest_sha256, Some(manifest_len)),
+            )
+            .await?;
+        let manifest = Manifest::decode(&table)?;
+        ensure!(
+            manifest.len == logical_bytes
+                && manifest.recipe == work.recipe
+                && manifest.bsg1_ocio().is_none()
+                && !manifest.file_leaves(),
+            "incompatible delta sim slice manifest"
+        );
+
+        let (file, path) = tempfile::Builder::new()
+            .prefix("sim-slice-")
+            .suffix(".basim")
+            .tempfile_in(&self.spool)?
+            .into_parts();
+        file.set_len(logical_bytes)?;
+        let writer = Arc::new(SceneWriter::new(file));
+
+        let mut unique_index = std::collections::HashMap::<crate::manifest::Chunk, usize>::new();
+        let mut unique: Vec<(u32, crate::manifest::Chunk, Vec<u64>)> = Vec::new();
+        let mut offset_cursor = 0u64;
+        for (i, &chunk) in manifest.chunks.iter().enumerate() {
+            if let Some(&slot) = unique_index.get(&chunk) {
+                unique[slot].2.push(offset_cursor);
+            } else {
+                let slot = unique.len();
+                unique_index.insert(chunk, slot);
+                unique.push((i as u32, chunk, vec![offset_cursor]));
+            }
+            offset_cursor = offset_cursor
+                .checked_add(u64::from(chunk.len))
+                .context("delta slice offset overflow")?;
+        }
+        ensure!(offset_cursor == logical_bytes, "delta slice length mismatch");
+
+        let staging_beat = self.staging_heartbeat_interval();
+        let stage_started = tokio::time::Instant::now();
+        let mut last_beat = stage_started;
+        let mut hits = logical_bytes;
+        let mut misses: Vec<(u32, crate::manifest::Chunk, Arc<Vec<u64>>)> = Vec::new();
+        for (index, chunk, offsets) in unique {
+            ensure!(
+                link.conn.close_reason().is_none(),
+                "home closed during delta slice staging"
+            );
+            if self.renderer.busy() {
+                link.send(Message::Decline {
+                    offer,
+                    reason: Reason::LocalPriority,
+                })
+                .await?;
+                return Ok(None);
+            }
+            if let Some((bytes, _)) = self.cache.get_staged(&chunk).await? {
+                let offsets = Arc::new(offsets);
+                let w = writer.clone();
+                tokio::task::spawn_blocking(move || w.write_offsets(&offsets, &bytes)).await??;
+            } else {
+                misses.push((index, chunk, Arc::new(offsets)));
+            }
+            if last_beat.elapsed() >= staging_beat {
+                link.send(Message::Progress {
+                    attempt,
+                    stage: 0,
+                    ordinal: 0,
+                    elapsed_ms: u64::try_from(stage_started.elapsed().as_millis())
+                        .unwrap_or(u64::MAX),
+                })
+                .await?;
+                last_beat = tokio::time::Instant::now();
+            }
+        }
+
+        let mut pos = 0usize;
+        let mut cache_full = false;
+        while pos < misses.len() {
+            ensure!(
+                link.conn.close_reason().is_none(),
+                "home closed during delta slice staging"
+            );
+            if self.renderer.busy() {
+                link.send(Message::Decline {
+                    offer,
+                    reason: Reason::LocalPriority,
+                })
+                .await?;
+                return Ok(None);
+            }
+            let end = (pos + crate::transfer::INPUT_WINDOW).min(misses.len());
+            let indices: Vec<u32> = misses[pos..end].iter().map(|item| item.0).collect();
+            let seq = link
+                .send(Message::Need {
+                    offer,
+                    kind: Kind::Input,
+                    indices,
+                })
+                .await?;
+            let mut imports = tokio::task::JoinSet::new();
+            for (index, chunk, offsets) in &misses[pos..end] {
+                let bytes = traffic
+                    .receive(
+                        link,
+                        scope.at(Kind::Input, *index, seq),
+                        Expected::Chunk(*chunk),
+                    )
+                    .await?;
+                hits -= u64::from(chunk.len);
+                let cache = self.cache.clone();
+                let c = *chunk;
+                let w = writer.clone();
+                let o = offsets.clone();
+                imports.spawn(async move {
+                    if cache.put_staged(&c, &bytes).await.is_err() {
+                        return Ok::<_, anyhow::Error>(false);
+                    }
+                    tokio::task::spawn_blocking(move || w.write_offsets(&o, &bytes)).await??;
+                    Ok(true)
+                });
+            }
+            while let Some(import) = imports.join_next().await {
+                cache_full |= !import??;
+            }
+            if cache_full {
+                self.status.lock().unwrap().reason = Some("cache_full");
+                link.send(Message::Decline {
+                    offer,
+                    reason: Reason::CacheFull,
+                })
+                .await?;
+                return Ok(None);
+            }
+            if last_beat.elapsed() >= staging_beat {
+                link.send(Message::Progress {
+                    attempt,
+                    stage: 0,
+                    ordinal: 0,
+                    elapsed_ms: u64::try_from(stage_started.elapsed().as_millis())
+                        .unwrap_or(u64::MAX),
+                })
+                .await?;
+                last_beat = tokio::time::Instant::now();
+            }
+            pos = end;
+        }
+
+        await_staging_step(link, attempt, 0, staging_beat, self.cache.sync()).await??;
+        let expected_sha256 = manifest.sha256;
+        let verify_writer = writer;
+        let _tail = await_staging_step(
+            link,
+            attempt,
+            0,
+            staging_beat,
+            tokio::task::spawn_blocking(move || {
+                verify_writer.verify_and_tail(logical_bytes, expected_sha256)
+            }),
+        )
+        .await???;
+
+        let mut status = self.status.lock().unwrap();
+        status.input += traffic.input;
+        status.hits += hits;
+        Ok(Some(Arc::new(path)))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3374,6 +3612,63 @@ impl<R: Renderer> Worker<R> {
                             pending_upload = None;
                         }
                         Ok((_, Message::Renew { .. })) => continue,
+                        Ok((
+                            _,
+                            Message::SimSlice {
+                                offer,
+                                attempt,
+                                manifest_sha256,
+                                manifest_len,
+                                logical_bytes,
+                            },
+                        )) if offer == work_offer => {
+                            if pending_upload.is_some() || ready_to_submit.is_some() {
+                                match self
+                                    .drain_uploads(
+                                        link,
+                                        work,
+                                        &mut pending_upload,
+                                        &mut ready_to_submit,
+                                        &mut prefetched,
+                                        None,
+                                    )
+                                    .await?
+                                {
+                                    DrainResult::Done => {}
+                                    DrainResult::LocalTimedOut => {
+                                        bail!("upload timed out before delta sim slice")
+                                    }
+                                    DrainResult::Disconnected => {
+                                        save_pending_to_outbox!();
+                                        let rem = collect_remaining(None, prefetched.take());
+                                        return self.finish_heal(link, work, &rem).await;
+                                    }
+                                }
+                            }
+                            let staged = self
+                                .stage_sim_slice(
+                                    link,
+                                    work,
+                                    attempt,
+                                    manifest_sha256,
+                                    manifest_len,
+                                    logical_bytes,
+                                )
+                                .await?;
+                            let Some(slice_path) = staged else {
+                                expect_release(link, work_offer).await?;
+                                return Ok(LeasesOutcome::Released);
+                            };
+                            work.sim_slice = Some(slice_path.clone());
+                            self.renderer.set_offer_sim_slice(Some(slice_path));
+                            link.send(Message::SimSlicePrepared {
+                                offer: work_offer,
+                                attempt,
+                                manifest_sha256,
+                            })
+                            .await?;
+                            continue;
+                        }
                         Ok((
                             _,
                             Message::Lease {

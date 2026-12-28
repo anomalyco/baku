@@ -520,6 +520,21 @@ pub enum Message {
         logical_bytes: u64,
         expires_ms: u32,
     },
+    /// Per-lease BASIM001/BAFLUID1 delta slice for an already-staged base offer.
+    /// Carries only the slice manifest + per-frame sim extents (never the base .blend).
+    SimSlice {
+        offer: Id,
+        attempt: Id,
+        manifest_sha256: Hash,
+        manifest_len: u64,
+        logical_bytes: u64,
+    },
+    /// Worker acknowledgment that the delta sim slice for `attempt` is verified and staged.
+    SimSlicePrepared {
+        offer: Id,
+        attempt: Id,
+        manifest_sha256: Hash,
+    },
     Capacity {
         offer: Id,
         quota: bool,
@@ -683,6 +698,8 @@ impl Message {
             Self::RemoteRunDone { .. } => 44,
             Self::PullScene { .. } => 45,
             Self::OfferRemote { .. } => 46,
+            Self::SimSlice { .. } => 47,
+            Self::SimSlicePrepared { .. } => 48,
         }
     }
 
@@ -740,6 +757,8 @@ pub fn tag_name(tag: u8) -> Option<&'static str> {
         44 => "RemoteRunDone",
         45 => "PullScene",
         46 => "OfferRemote",
+        47 => "SimSlice",
+        48 => "SimSlicePrepared",
         _ => return None,
     })
 }
@@ -1131,6 +1150,11 @@ fn validate(msg: &Message) -> Result<()> {
             manifest_len,
             logical_bytes,
             ..
+        }
+        | Message::SimSlice {
+            manifest_len,
+            logical_bytes,
+            ..
         } => {
             if *manifest_len == 0 {
                 bail!("remote run with an empty manifest");
@@ -1487,6 +1511,28 @@ fn encode_body(msg: &Message) -> Result<Vec<u8>> {
             e.u64v(*logical_bytes);
             e.u32v(*expires_ms);
         }
+        Message::SimSlice {
+            offer,
+            attempt,
+            manifest_sha256,
+            manifest_len,
+            logical_bytes,
+        } => {
+            e.raw(offer);
+            e.raw(attempt);
+            e.raw(manifest_sha256);
+            e.u64v(*manifest_len);
+            e.u64v(*logical_bytes);
+        }
+        Message::SimSlicePrepared {
+            offer,
+            attempt,
+            manifest_sha256,
+        } => {
+            e.raw(offer);
+            e.raw(attempt);
+            e.raw(manifest_sha256);
+        }
         Message::RemoteRun {
             run,
             offer,
@@ -1808,6 +1854,18 @@ fn decode_body(tag: u8, body: &[u8]) -> Result<Message> {
             recipe_sha256: d.hash()?,
             logical_bytes: d.u64v()?,
             expires_ms: d.u32v()?,
+        },
+        47 => Message::SimSlice {
+            offer: d.id()?,
+            attempt: d.id()?,
+            manifest_sha256: d.hash()?,
+            manifest_len: d.u64v()?,
+            logical_bytes: d.u64v()?,
+        },
+        48 => Message::SimSlicePrepared {
+            offer: d.id()?,
+            attempt: d.id()?,
+            manifest_sha256: d.hash()?,
         },
         10 => Message::Ready {
             lane: d.byte()?,
@@ -2447,6 +2505,18 @@ mod tests {
                 logical_bytes: 6_442_450_944,
                 expires_ms: 120_000,
             },
+            Message::SimSlice {
+                offer: id(9),
+                attempt: id(21),
+                manifest_sha256: hash(10),
+                manifest_len: 4_096,
+                logical_bytes: 19_000_000,
+            },
+            Message::SimSlicePrepared {
+                offer: id(9),
+                attempt: id(21),
+                manifest_sha256: hash(10),
+            },
             Message::Decline {
                 offer: id(12),
                 reason: AbiMismatch,
@@ -2642,10 +2712,10 @@ mod tests {
             seen.push(tag);
         }
         seen.sort_unstable();
-        assert_eq!(seen, (1..=46).filter(|tag| *tag != 9).collect::<Vec<u8>>());
+        assert_eq!(seen, (1..=48).filter(|tag| *tag != 9).collect::<Vec<u8>>());
         assert_eq!(tag_name(0), None);
         assert_eq!(tag_name(9), None);
-        assert_eq!(tag_name(47), None);
+        assert_eq!(tag_name(49), None);
     }
 
     #[test]

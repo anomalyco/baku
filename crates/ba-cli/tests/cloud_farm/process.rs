@@ -131,6 +131,9 @@ impl Node {
             "WINDIR",
             "LD_LIBRARY_PATH",
             "DYLD_LIBRARY_PATH",
+            "BA_CYCLES_WORKER",
+            "BLOOD",
+            "BA_BLOOD_BIN",
         ] {
             if let Some(v) = env::var_os(k) {
                 cmd.env(k, v);

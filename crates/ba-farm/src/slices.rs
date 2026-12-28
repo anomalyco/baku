@@ -587,6 +587,459 @@ impl Index {
         finalize_projection(source, bytes, linked, view, prefix)
     }
 
+    /// Project ONLY the static base scene (base `.blend` + optional linked
+    /// masters + empty-frame `BASIM001`/`BAFLUID1` metadata without per-frame
+    /// dynamic payloads). Workers stage and open this base ONCE per job; each
+    /// leased chunk then receives only a lightweight delta sim-slice via
+    /// [`Self::project_delta`].
+    pub fn project_base(&self, source: &Bundle) -> Result<Arc<Bundle>> {
+        let bytes = source.local_bytes()?;
+        let linked = linked::Index::parse(bytes).map_err(anyhow::Error::msg)?;
+        let mut view = View::default();
+        if let Some(slice) = &self.sim {
+            let sim = &slice.index;
+            view.add(bytes, 0..sim.blend);
+            let mut mapped: BTreeMap<usize, Span> = BTreeMap::new();
+            let mut remap = |span: &Span, view: &mut View| -> Span {
+                mapped
+                    .entry(span.start)
+                    .or_insert_with(|| {
+                        let start = view.len;
+                        view.add(bytes, span.clone());
+                        start..view.len
+                    })
+                    .clone()
+            };
+            let fluid_tracks: Vec<sim_bundle::FluidTrack> = sim
+                .fluid_tracks
+                .iter()
+                .map(|t| sim_bundle::FluidTrack {
+                    name: t.name.clone(),
+                    layer: t.layer,
+                    index: t.index.as_ref().map(|s| remap(s, &mut view)),
+                    frames: BTreeMap::new(),
+                })
+                .collect();
+            let shared_list: Vec<u32> = slice.shared_chunks.iter().copied().collect();
+            let linked_tails = linked.as_ref().map_or(0, |i| i.files.len() + 1);
+            let base_tails = 2
+                + linked_tails
+                + sim
+                    .fluid_tracks
+                    .iter()
+                    .filter(|t| t.index.is_some())
+                    .count();
+            let coalesce_shared = base_tails + shared_list.len() > crate::manifest::MAX_TAILS;
+            let mut chunk_spans: BTreeMap<u32, Span> = BTreeMap::new();
+            if !coalesce_shared {
+                for &idx in &shared_list {
+                    let dst = remap(&sim.snow_chunks[idx as usize].span, &mut view);
+                    chunk_spans.insert(idx, dst);
+                }
+            } else {
+                let mut pool = Vec::new();
+                let mut pool_ids = Vec::new();
+                for &idx in &shared_list {
+                    let src = &sim.snow_chunks[idx as usize].span;
+                    if let Some(existing) = mapped.get(&src.start) {
+                        chunk_spans.insert(idx, existing.clone());
+                    } else {
+                        pool_ids.push((idx, src.start));
+                        pool.push(src.clone());
+                    }
+                }
+                for ((idx, src_start), dst) in
+                    pool_ids.into_iter().zip(view.add_packed(bytes, &pool))
+                {
+                    mapped.insert(src_start, dst.clone());
+                    chunk_spans.insert(idx, dst);
+                }
+            }
+            let snow_chunks: Vec<sim_bundle::SnowChunk> = chunk_spans
+                .into_iter()
+                .map(|(old_idx, span)| sim_bundle::SnowChunk {
+                    hash: sim.snow_chunks[old_idx as usize].hash,
+                    span,
+                })
+                .collect();
+            let snow_tracks: Vec<sim_bundle::SnowTrack> = sim
+                .snow_tracks
+                .iter()
+                .map(|t| sim_bundle::SnowTrack {
+                    index: t.index,
+                    target_object: t.target_object.clone(),
+                    fps: t.fps,
+                    show_powder_mesh: t.show_powder_mesh,
+                    mist_density: t.mist_density,
+                    mist_cell: t.mist_cell,
+                    snow_material: t.snow_material.clone(),
+                    flake_material: t.flake_material.clone(),
+                    powder_material: t.powder_material.clone(),
+                    frames: BTreeMap::new(),
+                })
+                .collect();
+            let liquid01_tracks: Vec<sim_bundle::Liquid01Track> = sim
+                .liquid01_tracks
+                .iter()
+                .map(|t| sim_bundle::Liquid01Track {
+                    index: t.index,
+                    fps: t.fps,
+                    body_material: t.body_material.clone(),
+                    spray_material: t.spray_material.clone(),
+                    pool_material: t.pool_material.clone(),
+                    frames: BTreeMap::new(),
+                })
+                .collect();
+            let actor_tracks: Vec<sim_bundle::ActorTrack> = sim
+                .actor_tracks
+                .iter()
+                .map(|t| sim_bundle::ActorTrack {
+                    entity: t.entity.clone(),
+                    frames: BTreeMap::new(),
+                })
+                .collect();
+            let prefix = view.parts.len();
+            let footer = sim_bundle::SimIndex {
+                blend: sim.blend,
+                fluid_tracks,
+                snow_chunks,
+                snow_tracks,
+                liquid01_tracks,
+                actor_tracks,
+            }
+            .encode_trailer()
+            .map_err(anyhow::Error::msg)?;
+            view.footer(footer);
+            return finalize_projection(source, bytes, linked, view, prefix);
+        }
+        let mut mapped: BTreeMap<usize, Span> = BTreeMap::new();
+        let mut remap = |span: &Span, view: &mut View| -> Span {
+            mapped
+                .entry(span.start)
+                .or_insert_with(|| {
+                    let start = view.len;
+                    view.add(bytes, span.clone());
+                    start..view.len
+                })
+                .clone()
+        };
+        view.add(bytes, 0..self.blend);
+        let tracks = self
+            .tracks
+            .iter()
+            .map(|t| Track {
+                name: t.name.clone(),
+                layer: t.layer.clone(),
+                index: t.index.as_ref().map(|s| remap(s, &mut view)),
+                frames: BTreeMap::new(),
+            })
+            .collect::<Vec<_>>();
+        let prefix = view.parts.len();
+        let mut footer = serde_json::to_vec(&Self {
+            sim: None,
+            cold_bytes: 0,
+            sample_peak: 0,
+            blend: self.blend,
+            tracks,
+        })?;
+        ensure!(footer.len() <= MAX_INDEX, "fluid index too large");
+        footer.extend_from_slice(&(footer.len() as u32).to_le_bytes());
+        footer.extend_from_slice(MAGIC);
+        view.footer(footer);
+        finalize_projection(source, bytes, linked, view, prefix)
+    }
+
+    /// Project ONLY the per-lease dynamic simulation extents for `units` with
+    /// `blend = 0` (zero base `.blend` bytes, zero linked masters, zero
+    /// extensions). Static snow chunks that are already present in the base
+    /// offer are omitted when `include_shared` is false; otherwise they are
+    /// included so the slice is completely self-contained for sidecar binding.
+    pub fn project_delta(&self, source: &Bundle, units: &[Unit]) -> Result<Arc<Bundle>> {
+        let bytes = source.local_bytes()?;
+        let mut view = View::default();
+        let mut mapped: BTreeMap<usize, Span> = BTreeMap::new();
+        if let Some(slice) = &self.sim {
+            let sim = &slice.index;
+            let mut needed_chunks = BTreeSet::new();
+            let mut base_tails = 1usize; // BASIM001 footer
+            for track in &sim.fluid_tracks {
+                base_tails += usize::from(track.index.is_some());
+                for unit in units {
+                    let s = track
+                        .frames
+                        .get(&unit.frame)
+                        .context("missing fluid frame")?;
+                    base_tails += usize::from(s.data.is_some()) + usize::from(s.scalars.is_some());
+                }
+            }
+            for track in &sim.snow_tracks {
+                for unit in units {
+                    let s = track
+                        .frames
+                        .get(&unit.frame)
+                        .context("missing snow frame")?;
+                    base_tails += usize::from(s.data.is_some());
+                    for &idx in &s.chunk_refs {
+                        if !slice.shared_chunks.contains(&idx) {
+                            needed_chunks.insert(idx);
+                        }
+                    }
+                }
+            }
+            for track in &sim.liquid01_tracks {
+                for unit in units {
+                    let s = track
+                        .frames
+                        .get(&unit.frame)
+                        .context("missing liquid01 frame")?;
+                    base_tails += usize::from(s.data.is_some());
+                }
+            }
+            for track in &sim.actor_tracks {
+                for unit in units {
+                    let s = track
+                        .frames
+                        .get(&unit.frame)
+                        .context("missing actor frame")?;
+                    base_tails += usize::from(s.is_some());
+                }
+            }
+
+            let lease_list: Vec<u32> = needed_chunks.iter().copied().collect();
+            let coalesce_lease = base_tails + lease_list.len() > crate::manifest::MAX_TAILS;
+
+            fn remap_span(
+                bytes: &[u8],
+                mapped: &mut BTreeMap<usize, Span>,
+                view: &mut View,
+                span: &Span,
+            ) -> Span {
+                mapped
+                    .entry(span.start)
+                    .or_insert_with(|| {
+                        let start = view.len;
+                        view.add(bytes, span.clone());
+                        start..view.len
+                    })
+                    .clone()
+            }
+
+            let mut fluid_tracks: Vec<sim_bundle::FluidTrack> = sim
+                .fluid_tracks
+                .iter()
+                .map(|t| sim_bundle::FluidTrack {
+                    name: t.name.clone(),
+                    layer: t.layer,
+                    index: t
+                        .index
+                        .as_ref()
+                        .map(|s| remap_span(bytes, &mut mapped, &mut view, s)),
+                    frames: BTreeMap::new(),
+                })
+                .collect();
+
+            let mut chunk_spans: BTreeMap<u32, Span> = BTreeMap::new();
+            if !coalesce_lease {
+                for &idx in &lease_list {
+                    let dst = remap_span(bytes, &mut mapped, &mut view, &sim.snow_chunks[idx as usize].span);
+                    chunk_spans.insert(idx, dst);
+                }
+            } else {
+                let mut pool = Vec::new();
+                let mut pool_ids = Vec::new();
+                for &idx in &lease_list {
+                    let src = &sim.snow_chunks[idx as usize].span;
+                    if let Some(existing) = mapped.get(&src.start) {
+                        chunk_spans.insert(idx, existing.clone());
+                    } else {
+                        pool_ids.push((idx, src.start));
+                        pool.push(src.clone());
+                    }
+                }
+                for ((idx, src_start), dst) in
+                    pool_ids.into_iter().zip(view.add_packed(bytes, &pool))
+                {
+                    mapped.insert(src_start, dst.clone());
+                    chunk_spans.insert(idx, dst);
+                }
+            }
+
+            let mut remap = |span: &Span, view: &mut View| -> Span {
+                remap_span(bytes, &mut mapped, view, span)
+            };
+
+            for (track, original) in fluid_tracks.iter_mut().zip(&sim.fluid_tracks) {
+                for unit in units {
+                    let mut sample = original
+                        .frames
+                        .get(&unit.frame)
+                        .context("missing fluid frame")?
+                        .clone();
+                    for range in sample.data.iter_mut().chain(&mut sample.scalars) {
+                        *range = remap(range, &mut view);
+                    }
+                    track.frames.insert(unit.frame, sample);
+                }
+            }
+
+            let mut snow_chunks = Vec::with_capacity(chunk_spans.len());
+            let mut old_to_new = BTreeMap::new();
+            for (old_idx, span) in chunk_spans {
+                let new_idx =
+                    u32::try_from(snow_chunks.len()).context("snow chunk count overflow")?;
+                old_to_new.insert(old_idx, new_idx);
+                snow_chunks.push(sim_bundle::SnowChunk {
+                    hash: sim.snow_chunks[old_idx as usize].hash,
+                    span,
+                });
+            }
+
+            let mut snow_tracks = Vec::with_capacity(sim.snow_tracks.len());
+            for original in &sim.snow_tracks {
+                let mut frames = BTreeMap::new();
+                for unit in units {
+                    let sample = original
+                        .frames
+                        .get(&unit.frame)
+                        .context("missing snow frame")?;
+                    let data = sample.data.as_ref().map(|s| remap(s, &mut view));
+                    // Only reference non-shared chunks in the delta index; the
+                    // render child resolves shared static chunks from the base
+                    // bundle's snow_chunks table by content hash.
+                    let chunk_refs = sample
+                        .chunk_refs
+                        .iter()
+                        .filter_map(|old| old_to_new.get(old).copied())
+                        .collect::<Vec<_>>();
+                    frames.insert(
+                        unit.frame,
+                        sim_bundle::SnowSample {
+                            number: sample.number,
+                            data,
+                            chunk_refs,
+                        },
+                    );
+                }
+                snow_tracks.push(sim_bundle::SnowTrack {
+                    index: original.index,
+                    target_object: original.target_object.clone(),
+                    fps: original.fps,
+                    show_powder_mesh: original.show_powder_mesh,
+                    mist_density: original.mist_density,
+                    mist_cell: original.mist_cell,
+                    snow_material: original.snow_material.clone(),
+                    flake_material: original.flake_material.clone(),
+                    powder_material: original.powder_material.clone(),
+                    frames,
+                });
+            }
+
+            let mut liquid01_tracks = Vec::with_capacity(sim.liquid01_tracks.len());
+            for original in &sim.liquid01_tracks {
+                let mut frames = BTreeMap::new();
+                for unit in units {
+                    let sample = original
+                        .frames
+                        .get(&unit.frame)
+                        .context("missing liquid01 frame")?;
+                    let data = sample.data.as_ref().map(|s| remap(s, &mut view));
+                    frames.insert(
+                        unit.frame,
+                        sim_bundle::Liquid01Sample {
+                            number: sample.number,
+                            data,
+                        },
+                    );
+                }
+                liquid01_tracks.push(sim_bundle::Liquid01Track {
+                    index: original.index,
+                    fps: original.fps,
+                    body_material: original.body_material.clone(),
+                    spray_material: original.spray_material.clone(),
+                    pool_material: original.pool_material.clone(),
+                    frames,
+                });
+            }
+
+            let mut actor_tracks = Vec::with_capacity(sim.actor_tracks.len());
+            for original in &sim.actor_tracks {
+                let mut frames = BTreeMap::new();
+                for unit in units {
+                    let span = original
+                        .frames
+                        .get(&unit.frame)
+                        .context("missing actor frame")?;
+                    frames.insert(unit.frame, span.as_ref().map(|s| remap(s, &mut view)));
+                }
+                actor_tracks.push(sim_bundle::ActorTrack {
+                    entity: original.entity.clone(),
+                    frames,
+                });
+            }
+
+            view.sample_bytes = view.len as u64;
+            let footer = sim_bundle::SimIndex {
+                blend: 0,
+                fluid_tracks,
+                snow_chunks,
+                snow_tracks,
+                liquid01_tracks,
+                actor_tracks,
+            }
+            .encode_trailer()
+            .map_err(anyhow::Error::msg)?;
+            view.footer(footer);
+            return finalize_projection(source, bytes, None, view, 0);
+        }
+
+        let mut remap = |span: &Span, view: &mut View| -> Span {
+            mapped
+                .entry(span.start)
+                .or_insert_with(|| {
+                    let start = view.len;
+                    view.add(bytes, span.clone());
+                    start..view.len
+                })
+                .clone()
+        };
+        let mut tracks = self
+            .tracks
+            .iter()
+            .map(|t| Track {
+                name: t.name.clone(),
+                layer: t.layer.clone(),
+                index: t.index.as_ref().map(|s| remap(s, &mut view)),
+                frames: BTreeMap::new(),
+            })
+            .collect::<Vec<_>>();
+        for (track, original) in tracks.iter_mut().zip(&self.tracks) {
+            for unit in units {
+                let mut sample = original
+                    .frames
+                    .get(&unit.frame)
+                    .context("missing fluid frame")?
+                    .clone();
+                for range in sample.data.iter_mut().chain(&mut sample.scalars) {
+                    *range = remap(range, &mut view);
+                }
+                track.frames.insert(unit.frame, sample);
+            }
+        }
+        view.sample_bytes = view.len as u64;
+        let mut footer = serde_json::to_vec(&Self {
+            sim: None,
+            cold_bytes: 0,
+            sample_peak: 0,
+            blend: 0,
+            tracks,
+        })?;
+        ensure!(footer.len() <= MAX_INDEX, "fluid index too large");
+        footer.extend_from_slice(&(footer.len() as u32).to_le_bytes());
+        footer.extend_from_slice(MAGIC);
+        view.footer(footer);
+        finalize_projection(source, bytes, None, view, 0)
+    }
+
     pub fn project(&self, source: &Bundle, units: &[Unit]) -> Result<Arc<Bundle>> {
         if let Some(slice) = &self.sim {
             return self.project_sim(slice, source, units);

@@ -97,7 +97,7 @@ impl<'a> Probe<'a> {
     }
     fn render(&mut self, step: i32) -> Vec<String> {
         let out = self.root.path().join("plates");
-        let params = json!({"out_dir":out,"frame_start":1,"frame_end":3,"chunk_size":3,
+        let params = json!({"out_dir":out,"frame_start":1,"frame_end":3,
             "frame_step":step,"device":"CPU","samples":1,"detail":true});
         let result = self
             .handlers
