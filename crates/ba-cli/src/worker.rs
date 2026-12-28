@@ -110,13 +110,14 @@ fn parse(tokens: &[String], globals: &Globals) -> Result<Verb, CliError> {
         },
         "invite" => {
             let lifetime = match rest {
-                [] => 3600,
+                [] => 0,
                 [flag, seconds] if flag == "--lifetime" => seconds
                     .parse::<u64>()
                     .ok()
-                    .filter(|n| (1..=86400).contains(n))
                     .ok_or_else(|| {
-                        CliError::validation("invite lifetime must be 1-86400 seconds")
+                        CliError::validation(
+                            "invite lifetime must be 0 (unbounded) or a positive integer in seconds",
+                        )
                     })?,
                 _ => {
                     return Err(
@@ -796,16 +797,18 @@ mod tests {
     #[test]
     fn cloud_invites_are_session_scoped_and_bounded() {
         for (args, expected) in [
-            (&["invite"][..], 3600),
+            (&["invite"][..], 0),
+            (&["invite", "--lifetime", "0"], 0),
             (&["invite", "--lifetime", "1"], 1),
             (&["invite", "--lifetime", "86400"], 86400),
+            (&["invite", "--lifetime", "604800"], 604800),
         ] {
             let verb = parse(&strings(args), &globals(Some("shot"))).unwrap();
             assert!(
                 matches!(verb, Verb::Invite { session, lifetime } if session == "shot" && lifetime == expected)
             );
         }
-        for invalid in ["0", "86401", "-1", "1h", "18446744073709551616"] {
+        for invalid in ["-1", "1h", "18446744073709551616"] {
             assert!(parse(&strings(&["invite", "--lifetime", invalid]), &globals(None)).is_err());
         }
         assert!(parse(&strings(&["invite"]), &globals(Some("../shot"))).is_err());

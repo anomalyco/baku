@@ -34,7 +34,15 @@ struct Window {
 
 impl Window {
     fn live(&self, now: Instant, limit: u64) -> bool {
-        let seconds = limit.min(self.lifetime);
+        // `0` means unbounded on that axis. Pending invites always pass a
+        // non-zero `limit` (`invite::TTL_SECS`), so unredeemed tickets still
+        // expire promptly even when `self.lifetime == 0`.
+        let seconds = match (limit, self.lifetime) {
+            (0, 0) => return true,
+            (0, l) => l,
+            (lim, 0) => lim,
+            (lim, l) => lim.min(l),
+        };
         invite::now_unix()
             .checked_sub(self.issued)
             .is_some_and(|age| age < seconds)
@@ -72,13 +80,15 @@ impl Grant {
         }
     }
 
-    fn live(&self, home: &Home) -> bool {
-        let limit = match self.binding {
-            Binding::Rejected(_) => return false,
-            Binding::Pending(_) => invite::TTL_SECS,
-            Binding::Paired(_) => self.window.lifetime,
-        };
-        self.window.live(home.now(), limit) && (home.0.document)(&self.name, self.document)
+    fn live_in(&self, home: &Home, _s: &State, _id: Id) -> bool {
+        if !(home.0.document)(&self.name, self.document) {
+            return false;
+        }
+        match self.binding {
+            Binding::Rejected(_) => false,
+            Binding::Pending(_) => self.window.live(home.now(), invite::TTL_SECS),
+            Binding::Paired(_) => self.window.live(home.now(), self.window.lifetime),
+        }
     }
 }
 
@@ -125,7 +135,7 @@ impl Members {
     ) -> Option<CloudRefusal> {
         let target_device = self.effective_device(s, spec.recipe.device, skip_home);
         for (&peer, &id) in &self.peers {
-            if !s.cloud.bound(home, peer, id) {
+            if !s.cloud.bound(home, s, peer, id) {
                 return Some(CloudRefusal {
                     reason: "worker_unavailable",
                     detail: "no compatible cloud worker (cloud worker grant is expired or revoked)"
@@ -273,14 +283,14 @@ impl Pool {
         self.grants.values().any(|g| g.peer() == Some(peer))
     }
 
-    pub(super) fn active(&self, home: &Home) -> bool {
-        self.grants.values().any(|g| g.live(home))
+    pub(super) fn active(&self, home: &Home, s: &State) -> bool {
+        self.grants.iter().any(|(&id, g)| g.live_in(home, s, id))
     }
 
-    pub(super) fn bound(&self, home: &Home, peer: EndpointId, id: Id) -> bool {
+    pub(super) fn bound(&self, home: &Home, s: &State, peer: EndpointId, id: Id) -> bool {
         self.grants
             .get(&id)
-            .is_some_and(|g| g.peer() == Some(peer) && g.live(home))
+            .is_some_and(|g| g.peer() == Some(peer) && g.live_in(home, s, id))
     }
 
     pub(super) fn peer_for_invite(&self, value: &str) -> Option<EndpointId> {
@@ -507,7 +517,7 @@ impl Home {
         for (&id, grant) in &s.cloud.grants {
             if grant.name == name
                 && grant.document == document
-                && grant.live(self)
+                && grant.live_in(self, &s, id)
                 && let Some(peer) = grant.peer()
                 && s.peers
                     .get(&peer)
@@ -522,8 +532,9 @@ impl Home {
     pub fn invite_state(&self, id: &str) -> &'static str {
         let s = self.lock();
         let Some(grant) = identifier(id)
-            .and_then(|id| s.cloud.grants.get(&id))
-            .filter(|grant| grant.live(self))
+            .and_then(|gid| s.cloud.grants.get(&gid).map(|g| (gid, g)))
+            .filter(|(gid, grant)| grant.live_in(self, &s, *gid))
+            .map(|(_, grant)| grant)
         else {
             return "gone";
         };
@@ -571,7 +582,7 @@ impl Home {
                 let keep_rejection = g.rejected().is_some()
                     && g.window.live(self.now(), invite::TTL_SECS)
                     && (self.0.document)(&g.name, g.document);
-                (!g.live(self) && !keep_rejection).then_some(id)
+                (!g.live_in(self, &s, id) && !keep_rejection).then_some(id)
             })
             .collect();
         if !expired.is_empty() {
@@ -585,8 +596,9 @@ impl Home {
     pub(crate) fn can_handshake(&self, s: &State, peer: EndpointId) -> bool {
         s.trust.admitted(peer)
             || s.trust.pending(peer)
-            || s.cloud.grants.values().any(|g| {
-                (matches!(g.binding, Binding::Pending(_)) || g.peer() == Some(peer)) && g.live(self)
+            || s.cloud.grants.iter().any(|(&id, g)| {
+                (matches!(g.binding, Binding::Pending(_)) || g.peer() == Some(peer))
+                    && g.live_in(self, s, id)
             })
     }
 
@@ -600,14 +612,20 @@ impl Home {
         nonce: Hash,
     ) -> Result<Option<Id>> {
         ensure!(!s.cloud.reserved(peer), "already paired");
-        let Some(grant) = s.cloud.grants.get_mut(&id) else {
+        if !s.cloud.grants.contains_key(&id) {
             s.trust.redeem(peer, id, nonce)?;
             return Ok(None);
-        };
+        }
+        let grant_live = s
+            .cloud
+            .grants
+            .get(&id)
+            .is_some_and(|g| g.live_in(self, s, id));
         ensure!(
-            s.trust.may_bind_cloud(peer) && grant.live(self),
+            s.trust.may_bind_cloud(peer) && grant_live,
             "pairing refused"
         );
+        let grant = s.cloud.grants.get_mut(&id).unwrap();
         let Binding::Pending(expected) = &grant.binding else {
             anyhow::bail!("invitation consumed");
         };
@@ -627,7 +645,7 @@ impl Home {
             .cloud
             .grants
             .iter()
-            .find_map(|(&id, g)| (g.peer() == Some(peer) && g.live(self)).then_some(id))
+            .find_map(|(&id, g)| (g.peer() == Some(peer) && g.live_in(self, s, id)).then_some(id))
             .context("no grant")?;
         Ok(Some(id))
     }
@@ -658,7 +676,7 @@ impl Home {
             ensure!(
                 grant.name == name
                     && grant.document == document
-                    && grant.live(self)
+                    && grant.live_in(self, &s, id)
                     && s.peers.get(&peer).is_some_and(|p| {
                         p.cloud == Some(id) && p.conn.open() && p.state == "idle"
                     }),

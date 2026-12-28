@@ -158,12 +158,60 @@ fn sim_scene(target_len: usize, payload_seed: u8) -> Vec<u8> {
     bytes
 }
 
+/// Multi-frame BASIM001 scene with a large static base .blend and distinct
+/// per-frame dynamic fluid payloads for frames `1..=frame_count`.
+fn multi_frame_sim_scene(base_len: usize, frame_count: i32, per_frame_len: usize) -> Vec<u8> {
+    let mut bytes = vec![0u8; base_len];
+    for (i, b) in bytes.iter_mut().enumerate() {
+        let block = (i / (32 * 1024)) as u8;
+        *b = (i as u8).wrapping_mul(37).wrapping_add(block.wrapping_mul(71));
+    }
+    bytes[..7].copy_from_slice(b"BLENDER");
+    let mut frames = BTreeMap::new();
+    for f in 1..=frame_count {
+        let start = bytes.len();
+        let mut payload = vec![0u8; per_frame_len];
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b = (i as u8)
+                .wrapping_mul(19)
+                .wrapping_add((f as u8).wrapping_mul(53));
+        }
+        bytes.extend_from_slice(&payload);
+        let end = bytes.len();
+        frames.insert(
+            f,
+            FluidSample {
+                number: f as u32,
+                data: Some(start..end),
+                scalars: None,
+            },
+        );
+    }
+    let index = SimIndex {
+        blend: base_len,
+        fluid_tracks: vec![FluidTrack {
+            name: "fargo_snow_blood".to_owned(),
+            layer: FluidLayer::Liquid,
+            index: None,
+            frames,
+        }],
+        snow_chunks: Vec::new(),
+        snow_tracks: Vec::new(),
+        liquid01_tracks: Vec::new(),
+        actor_tracks: Vec::new(),
+    };
+    let trailer = index.encode_trailer().unwrap();
+    bytes.extend_from_slice(&trailer);
+    bytes
+}
+
 fn scene_for_variant(variant: &str) -> Vec<u8> {
     match variant {
         "sim6" => sim_scene(SCENE6, 0x11),
         "sim6_tail" => sim_scene(SCENE6, 0x77),
         "sim5_ext" => sim_scene(SCENE5, 0x33),
         "small" => sim_scene(SMALL, 0x55),
+        "multiframe12" => multi_frame_sim_scene(4 * 1024 * 1024, 12, 64 * 1024),
         other => panic!("unknown test scene variant {other}"),
     }
 }
@@ -221,6 +269,9 @@ struct PodState {
     errors: Mutex<Vec<String>>,
     seen_ext_dirs: Mutex<Vec<Vec<PathBuf>>>,
     current_ext_dirs: Mutex<Vec<PathBuf>>,
+    current_sim_slice: Mutex<Option<Arc<tempfile::TempPath>>>,
+    seen_scene_ptrs: Mutex<BTreeSet<usize>>,
+    slice_bytes_seen: Mutex<Vec<u64>>,
     remote_bundle_len: AtomicUsize,
     remote_ext_dirs: Mutex<Vec<Vec<PathBuf>>>,
 }
@@ -238,6 +289,9 @@ impl PodState {
             errors: Mutex::new(Vec::new()),
             seen_ext_dirs: Mutex::new(Vec::new()),
             current_ext_dirs: Mutex::new(Vec::new()),
+            current_sim_slice: Mutex::new(None),
+            seen_scene_ptrs: Mutex::new(BTreeSet::new()),
+            slice_bytes_seen: Mutex::new(Vec::new()),
             remote_bundle_len: AtomicUsize::new(0),
             remote_ext_dirs: Mutex::new(Vec::new()),
         })
@@ -269,6 +323,15 @@ impl Renderer for TestRenderer {
         *self.state.current_ext_dirs.lock().unwrap() = dirs;
     }
 
+    fn set_offer_sim_slice(&self, slice: Option<Arc<tempfile::TempPath>>) {
+        if let Some(ref s) = slice
+            && let Ok(meta) = std::fs::metadata(s.as_ref())
+        {
+            self.state.slice_bytes_seen.lock().unwrap().push(meta.len());
+        }
+        *self.state.current_sim_slice.lock().unwrap() = slice;
+    }
+
     fn busy(&self) -> bool {
         false
     }
@@ -281,6 +344,43 @@ impl Renderer for TestRenderer {
         stop: CancellationToken,
     ) -> Result<Vec<u8>, Reason> {
         self.state.render_calls.fetch_add(1, SeqCst);
+        self.state
+            .seen_scene_ptrs
+            .lock()
+            .unwrap()
+            .insert(Arc::as_ptr(&scene) as usize);
+        if let Some(slice_path) = self.state.current_sim_slice.lock().unwrap().clone() {
+            let slice_bytes = std::fs::read(&*slice_path).map_err(|e| {
+                self.state.error(format!("reading delta sim slice: {e}"));
+                Reason::Failed
+            })?;
+            let parsed_slice = SimIndex::parse_from_scene(&slice_bytes).map_err(|e| {
+                self.state.error(format!("invalid delta BASIM001 slice: {e}"));
+                Reason::Failed
+            })?;
+            let Some((sim, _)) = parsed_slice else {
+                self.state.error("delta slice missing BASIM001 trailer".into());
+                return Err(Reason::Failed);
+            };
+            if sim.blend != 0 {
+                self.state.error(format!(
+                    "delta slice must have blend == 0, got {}",
+                    sim.blend
+                ));
+                return Err(Reason::Failed);
+            }
+            let has_frame = sim
+                .fluid_tracks
+                .iter()
+                .any(|t| t.frames.contains_key(&unit.frame));
+            if !has_frame {
+                self.state.error(format!(
+                    "delta slice missing requested frame {}",
+                    unit.frame
+                ));
+                return Err(Reason::Failed);
+            }
+        }
         let actual = std::fs::read(&*scene).map_err(|e| {
             self.state.error(format!("reading staged scene: {e}"));
             Reason::Failed
@@ -1907,4 +2007,393 @@ async fn multi_mb_ext_bundle_remote_run_survives_staging_heartbeats() -> Result<
     // 24 MiB at 5 MiB/s spans ~5 s across BEAT (3 s) mid-Need-window so any
     // heartbeat interleaving bug in stage_remote_input/send_window reproduces deterministically.
     run_multi_mb_ext_remote_run_case(24 * 1024 * 1024, Some(5 * 1024 * 1024)).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remote_run_late_joining_sibling_receives_swarm_upgrade_and_renders_with_zero_home_upload()
+-> Result<()> {
+    // Regression test for remote_seeder_unreachable when Pod 0 (the pinned
+    // seeder) enters render solo BEFORE Pod 1 joins the run: Pod 1 joins late,
+    // Home pushes a dynamic Message::Swarm upgrade to Pod 0 (already rendering)
+    // and grants Pod 1 with Pod 0 as producer, and Pod 1 pulls all chunks P2P
+    // with zero Home scene bytes.
+    let dir = tempfile::tempdir()?;
+    std::fs::create_dir_all(dir.path().join("jobs"))?;
+    let trust = Trust::open(&dir.path().join("home.trust"), Role::Home)?;
+    let home = Home::new(trust, dir.path().join("jobs"), vec![CPU])?
+        .with_generation_check(|name, g| name == SESSION && g == GENERATION)
+        .with_document_check(|name, doc| name == SESSION && doc == DOC);
+    let server = home.listen(LAN).await?;
+    let home_addr = server.address()?;
+
+    // Spawn Pod 0 alone (no shared volume) as a LAN worker so Pod 1 can join
+    // the same run dynamically AFTER Pod 0 has already entered render.
+    let state0 = PodState::new("late-seeder-0", Duration::from_millis(250));
+    let trust0 = Trust::open(&dir.path().join("pod0.trust"), Role::Worker)?;
+    let pod0 = Arc::new(
+        Worker::bind_with_cache(
+            trust0,
+            LAN,
+            dir.path().join("pod0-cas"),
+            CPU,
+            TestRenderer {
+                state: state0.clone(),
+            },
+            StoreConfig::default().with_shared_cache_dir(None),
+        )
+        .await?
+        .with_ext_caps(ExtCaps {
+            target: host_target_triple(),
+            has_blood: true,
+            installed: Vec::new(),
+        }),
+    );
+    let router0 = pod0.seed_router().spawn();
+    let invite0 = home
+        .host(pod0.id(), GENERATION, home_addr.clone())?
+        .context("invite pod0")?;
+    let sess0 = pod0.connect(Some(&invite0.encode())).await?;
+    let w0 = pod0.clone();
+    let task0 = tokio::spawn(async move { w0.serve(sess0).await });
+    wait(|| home.ready(GENERATION, Device::Cpu)).await?;
+
+    // 1. Pod 0 runs RemoteRun solo and produces the pinned 6 MiB scene.
+    let spec = remote_spec(&[("scene", "sim6")]);
+    let (bundle_path, _) = build_bundle(dir.path(), "late-seeder", &spec)?;
+    let run_handle =
+        home.start_lan_remote_run(SESSION, GENERATION, None, &spec, &bundle_path)?;
+    let (res, _) = drive_remote_run(run_handle).await?;
+    let pin = ok_pin(res)?;
+    ensure!(!pin.shared_volume, "test exercises pure P2P without shared CAS");
+    assert_eq!(pin.seeder_id, *pod0.id().as_bytes());
+
+    // 2. Start the remote-seeded render run while ONLY Pod 0 is connected.
+    let mut render = home.start_remote(
+        render_spec((1..=8).collect(), 1, Calibration::Off),
+        GENERATION,
+        &pin,
+        None,
+    )?;
+    // Wait until Pod 0 has staged solo and actively entered render (frame 1 in progress or done).
+    wait(|| !state0.rendered_frames.lock().unwrap().is_empty()).await?;
+
+    // 3. Now spawn Pod 1 LATE (empty CAS, no shared volume) while Pod 0 is rendering!
+    let state1 = PodState::new("late-sibling-1", Duration::from_millis(80));
+    let trust1 = Trust::open(&dir.path().join("pod1.trust"), Role::Worker)?;
+    let pod1 = Arc::new(
+        Worker::bind_with_cache(
+            trust1,
+            LAN,
+            dir.path().join("pod1-cas"),
+            CPU,
+            TestRenderer {
+                state: state1.clone(),
+            },
+            StoreConfig::default().with_shared_cache_dir(None),
+        )
+        .await?
+        .with_ext_caps(ExtCaps {
+            target: host_target_triple(),
+            has_blood: true,
+            installed: Vec::new(),
+        }),
+    );
+    let router1 = pod1.seed_router().spawn();
+    let invite1 = home
+        .host(pod1.id(), GENERATION, home_addr.clone())?
+        .context("invite pod1")?;
+    let sess1 = pod1.connect(Some(&invite1.encode())).await?;
+    let w1 = pod1.clone();
+    let task1 = tokio::spawn(async move { w1.serve(sess1).await });
+
+    // 4. Drive render to completion: Pod 1 must pull chunks P2P from Pod 0 (zero
+    //    Home scene bytes, zero remote_seeder_unreachable) and render frames!
+    let mut verified = BTreeSet::new();
+    timeout(WAIT, async {
+        loop {
+            match render.next().await? {
+                Event::Render { .. } => bail!("remote-seeded render must not render on Home"),
+                Event::Verified { unit, .. } => {
+                    verified.insert(unit.frame);
+                }
+                Event::Complete => break,
+            }
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+
+    assert_eq!(verified.len(), 8);
+    let pod1_frames = state1.rendered_frames.lock().unwrap().len();
+    assert!(
+        pod1_frames > 0,
+        "late-joining Pod 1 must stage via P2P from Pod 0 and render frames (got 0)"
+    );
+    let acct = home.bake_accounting();
+    assert_eq!(acct.home_bake_bytes_sent, 0, "Home must send 0 scene bytes: {acct:?}");
+    assert!(
+        acct.pod_to_pod_bytes >= pin.logical_bytes,
+        "Pod 1 must pull full scene P2P from Pod 0: {acct:?} logical={}",
+        pin.logical_bytes
+    );
+
+    drop(render);
+    let _ = home.revoke(&pod0.id().to_string());
+    let _ = home.revoke(&pod1.id().to_string());
+    let _ = timeout(Duration::from_secs(5), task0).await;
+    let _ = timeout(Duration::from_secs(5), task1).await;
+    let _ = router0.shutdown().await;
+    let _ = router1.shutdown().await;
+    let _ = pod0.shutdown().await;
+    let _ = pod1.shutdown().await;
+    server.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remote_run_shared_volume_pin_falls_back_to_p2p_for_pod_without_volume() -> Result<()> {
+    // Regression test: Pod 0 has a shared volume mounted (pin.shared_volume == true),
+    // while Pod 1 joins without a shared volume mount (e.g. fallback preset). Pod 1
+    // must still pull the remote-seeded scene via P2P from Pod 0 instead of hitting
+    // remote_seeder_unreachable.
+    let rig = Rig::new().await?;
+    let shared_dir = rig.dir.path().join("shared-cas");
+    std::fs::create_dir_all(&shared_dir)?;
+    let pod0 = rig
+        .spawn_pod("sv-seeder", true, Some(shared_dir), Duration::from_millis(120))
+        .await?;
+    let pod1 = rig
+        .spawn_pod("sv-p2p-sibling", true, None, Duration::from_millis(120))
+        .await?;
+
+    let spec = remote_spec(&[("scene", "sim6")]);
+    let (bundle_path, _) = build_bundle(rig.dir.path(), "sv-fallback", &spec)?;
+    let permit0 = rig.mint_permit(&[&pod0]).await?;
+    let run_handle = rig
+        .home
+        .start_cloud_remote_run(SESSION, None, &permit0, &spec, &bundle_path)?;
+    let (res, _) = drive_remote_run(run_handle).await?;
+    let pin = ok_pin(res)?;
+    assert!(pin.shared_volume);
+
+    let permit = rig.mint_permit(&[&pod0, &pod1]).await?;
+    let mut render = rig.home.start_cloud_remote(
+        render_spec((1..=6).collect(), 1, Calibration::Off),
+        None,
+        &permit,
+        &pin,
+    )?;
+    let mut verified = BTreeSet::new();
+    timeout(WAIT, async {
+        loop {
+            match render.next().await? {
+                Event::Render { .. } => bail!("cloud-only must not render on Home"),
+                Event::Verified { unit, .. } => {
+                    verified.insert(unit.frame);
+                }
+                Event::Complete => break,
+            }
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+
+    assert_eq!(verified.len(), 6);
+    assert!(
+        !pod1.state.rendered_frames.lock().unwrap().is_empty(),
+        "Pod 1 without shared volume must stage via P2P from Pod 0 and render"
+    );
+    let acct = rig.home.bake_accounting();
+    assert_eq!(acct.home_bake_bytes_sent, 0, "{acct:?}");
+    assert!(
+        acct.pod_to_pod_bytes >= pin.logical_bytes,
+        "expected P2P transfer to Pod 1: {acct:?}"
+    );
+
+    drop(render);
+    pod0.stop().await?;
+    pod1.stop().await?;
+    rig.server.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn remote_run_basim001_delta_slices_stage_base_once_both_pods_work_and_adaptive_chunking_fires()
+-> Result<()> {
+    // Real multi-pod cloud-only BASIM001 test (Bug A + Bug B):
+    // 1. Pod 0 runs RemoteRun producing a 4 MiB base .blend + 12 distinct
+    //    64 KiB BASIM001 frames (pin.sim_slices populated).
+    // 2. Both Pod 0 and Pod 1 render 12 frames with chunk_size = 0 (adaptive)
+    //    while a second disjoint cloud-only run runs concurrently on the same
+    //    Home broker (verifying concurrent disjoint runs NEVER cause per-frame
+    //    base re-staging!).
+    // 3. Asserts:
+    //    - Base .blend staged & opened ONCE per pod (base_opens == 1),
+    //    - Both Pod 0 and Pod 1 actively verify frames (pod0 > 0 && pod1 > 0),
+    //    - home_bake_bytes_sent == 0,
+    //    - fluid_sample_bytes > 0 && max_fluid_slice_bytes > 0,
+    //    - cache_hit_bytes stays far below base_blend * frames (no per-frame re-stage!),
+    //    - adaptive chunking delivers chunk_size > 1 (slice_bytes_seen has deltas).
+    let rig = Rig::new().await?;
+    let pod0 = rig
+        .spawn_pod("delta-pod-0", true, None, Duration::from_millis(60))
+        .await?;
+    let pod1 = rig
+        .spawn_pod("delta-pod-1", true, None, Duration::from_millis(60))
+        .await?;
+    let pod_other = rig
+        .spawn_pod("disjoint-pod-2", true, None, Duration::from_millis(120))
+        .await?;
+
+    let spec = remote_spec(&[("scene", "multiframe12")]);
+    let (bundle, _) = build_bundle(rig.dir.path(), "delta-mf12", &spec)?;
+    let permit_bake = rig.mint_permit(&[&pod0]).await?;
+    let run_handle = rig
+        .home
+        .start_cloud_remote_run(SESSION, None, &permit_bake, &spec, &bundle)?;
+    let pin = ok_pin(drive_remote_run(run_handle).await?.0)?;
+    let sim_slices = pin
+        .sim_slices
+        .as_ref()
+        .context("BASIM001 RemoteRun must populate RemoteScenePin.sim_slices")?;
+    assert_eq!(sim_slices.frames.len(), 12);
+    assert!(
+        sim_slices.base_logical_bytes < pin.logical_bytes,
+        "base scene ({}) must exclude dynamic per-frame payloads ({})",
+        sim_slices.base_logical_bytes,
+        pin.logical_bytes
+    );
+
+    let spec_other = remote_spec(&[("scene", "small")]);
+    let (bundle_other, _) = build_bundle(rig.dir.path(), "disjoint-small", &spec_other)?;
+    let permit_other_bake = rig.mint_permit(&[&pod_other]).await?;
+    let pin_other = ok_pin(
+        drive_remote_run(rig.home.start_cloud_remote_run(
+            SESSION,
+            None,
+            &permit_other_bake,
+            &spec_other,
+            &bundle_other,
+        )?)
+        .await?
+        .0,
+    )?;
+
+    let permit_main = rig.mint_permit(&[&pod0, &pod1]).await?;
+    let permit_other = rig.mint_permit(&[&pod_other]).await?;
+
+    let adaptive_chunk = ba_farm::scheduler::Scheduler::adaptive_chunk_size(12);
+    assert!(
+        adaptive_chunk > 1,
+        "adaptive chunk size for 12 frames must exceed 1, got {adaptive_chunk}"
+    );
+    let mut main_run = rig.home.start_cloud_remote(
+        render_spec((1..=12).collect(), adaptive_chunk, Calibration::Off),
+        None,
+        &permit_main,
+        &pin,
+    )?;
+    let mut other_run = rig.home.start_cloud_remote(
+        render_spec(
+            (1..=6).collect(),
+            ba_farm::scheduler::Scheduler::adaptive_chunk_size(6),
+            Calibration::Off,
+        ),
+        None,
+        &permit_other,
+        &pin_other,
+    )?;
+
+    let (main_res, other_res) = tokio::join!(
+        timeout(WAIT, async {
+            let mut count = 0usize;
+            loop {
+                match main_run.next().await? {
+                    Event::Render { .. } => bail!("cloud-only must not render on Home"),
+                    Event::Verified { .. } => count += 1,
+                    Event::Complete => break,
+                }
+            }
+            Ok::<_, anyhow::Error>(count)
+        }),
+        timeout(WAIT, async {
+            let mut count = 0usize;
+            loop {
+                match other_run.next().await? {
+                    Event::Render { .. } => bail!("cloud-only must not render on Home"),
+                    Event::Verified { .. } => count += 1,
+                    Event::Complete => break,
+                }
+            }
+            Ok::<_, anyhow::Error>(count)
+        }),
+    );
+    assert_eq!(main_res??, 12);
+    assert_eq!(other_res??, 6);
+
+    assert!(pod0.state.take_errors().is_empty());
+    assert!(pod1.state.take_errors().is_empty());
+
+    let pod0_frames = pod0.state.rendered_frames.lock().unwrap().len();
+    let pod1_frames = pod1.state.rendered_frames.lock().unwrap().len();
+    assert!(
+        pod0_frames > 0 && pod1_frames > 0,
+        "both Pod 0 ({pod0_frames}) and Pod 1 ({pod1_frames}) must verify frames"
+    );
+
+    let pod0_opens = pod0.state.seen_scene_ptrs.lock().unwrap().len();
+    let pod1_opens = pod1.state.seen_scene_ptrs.lock().unwrap().len();
+    assert_eq!(
+        pod0_opens, 1,
+        "Pod 0 must stage & open base .blend ONCE (even with concurrent disjoint run), got {pod0_opens}"
+    );
+    assert_eq!(
+        pod1_opens, 1,
+        "Pod 1 must stage & open base .blend ONCE (even with concurrent disjoint run), got {pod1_opens}"
+    );
+
+    let pod0_slices = pod0.state.slice_bytes_seen.lock().unwrap().clone();
+    let pod1_slices = pod1.state.slice_bytes_seen.lock().unwrap().clone();
+    assert!(!pod0_slices.is_empty() && !pod1_slices.is_empty());
+    for &sz in pod0_slices.iter().chain(pod1_slices.iter()) {
+        assert!(
+            sz < 256 * 1024,
+            "delta sim slice must be lightweight (~64 KiB), not base .blend; got {sz} bytes"
+        );
+    }
+
+    let acct = rig.home.bake_accounting();
+    assert_eq!(acct.home_bake_bytes_sent, 0, "{acct:?}");
+    assert!(
+        acct.pod_to_pod_bytes >= sim_slices.base_logical_bytes,
+        "Pod 1 must pull base + delta chunks P2P from Pod 0: {acct:?}"
+    );
+
+    let snap = rig.home.snapshot();
+    let jobs = snap["jobs"].as_array().unwrap();
+    let main_job = jobs
+        .iter()
+        .find(|j| j["total"].as_u64() == Some(12))
+        .context("missing 12-frame main job in snapshot")?;
+    let fluid_sample_bytes = main_job["fluid_sample_bytes"].as_u64().unwrap_or(0);
+    let max_fluid_slice_bytes = main_job["max_fluid_slice_bytes"].as_u64().unwrap_or(0);
+    let cache_hit_bytes = main_job["cache_hit_bytes"].as_u64().unwrap_or(0);
+    assert!(
+        fluid_sample_bytes >= 12 * 64 * 1024,
+        "expected fluid_sample_bytes >= 12 * 64 KiB, got {fluid_sample_bytes} in {main_job}"
+    );
+    assert!(
+        max_fluid_slice_bytes >= 64 * 1024,
+        "expected max_fluid_slice_bytes >= 64 KiB, got {max_fluid_slice_bytes}"
+    );
+    assert!(
+        cache_hit_bytes < 2 * sim_slices.base_logical_bytes + fluid_sample_bytes + 1024 * 1024,
+        "cache_hit_bytes ({cache_hit_bytes}) must not re-stage base ({}) per frame",
+        sim_slices.base_logical_bytes
+    );
+
+    drop(main_run);
+    drop(other_run);
+    pod0.stop().await?;
+    pod1.stop().await?;
+    pod_other.stop().await?;
+    rig.server.shutdown().await
 }

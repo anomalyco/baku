@@ -217,7 +217,8 @@ pub struct Session(Link);
 struct Work {
     scope: Scope,
     scene: Arc<tempfile::TempPath>,
-    sim_slice: Option<Arc<tempfile::TempPath>>,
+    sim_slices: Vec<Arc<tempfile::TempPath>>,
+    home_has_input: bool,
     ext_dirs: Vec<PathBuf>,
     recipe: Recipe,
     traffic: Traffic,
@@ -885,6 +886,20 @@ impl<R: Renderer> Worker<R> {
             link.send(Message::Bsg1Caps(caps)).await?;
         }
         if crate::wire::metered(conn.alpn()) {
+            // If relay discovery had not settled before dialing Home, give it
+            // a brief bounded window now (after handshake) so Message::Routes
+            // carries a reachable relay URL for NAT'd P2P siblings.
+            if self.net.relay
+                && !self.net.loopback
+                && !self
+                    .endpoint
+                    .addr()
+                    .addrs
+                    .iter()
+                    .any(|a| matches!(a, iroh::TransportAddr::Relay(_)))
+            {
+                let _ = timeout(Duration::from_secs(3), self.endpoint.online()).await;
+            }
             let routes = self.net.address(&self.endpoint).ok();
             #[cfg(feature = "test-hooks")]
             let routes = self.advertised_routes.clone().or(routes);
@@ -1335,24 +1350,20 @@ impl<R: Renderer> Worker<R> {
             self.swarm
                 .begin_run_stage(self.id(), home_addr.clone(), scope.run, &manifest.chunks);
         }
-        let swarm = grant
-            .as_ref()
-            .and_then(|g| {
-                self.swarm
-                    .install(
-                        link,
-                        self.id(),
-                        home_addr.clone(),
-                        scope.run,
-                        g,
-                        &manifest.chunks,
-                    )
-                    .ok()
-            })
-            .map(Arc::new);
-
+        let installed_from_offer = grant.as_ref().and_then(|g| {
+            self.swarm
+                .install(
+                    link,
+                    self.id(),
+                    home_addr.clone(),
+                    scope.run,
+                    g,
+                    &manifest.chunks,
+                )
+                .ok()
+        });
         let diagnostics = link.conn.alpn() == crate::wire::METERED_ALPN;
-        if diagnostics && grant.is_some() && swarm.is_none() {
+        if diagnostics && grant.is_some() && installed_from_offer.is_none() {
             link.send(Message::SeedFallback {
                 offer,
                 index: 0,
@@ -1360,6 +1371,11 @@ impl<R: Renderer> Worker<R> {
             })
             .await?;
         }
+        // Also pick up any dynamic Message::Swarm upgrade that arrived while
+        // Need(Manifest) was in flight and was installed by begin_run_stage.
+        let mut swarm = installed_from_offer
+            .or_else(|| self.swarm.session_for_run(scope.run))
+            .map(Arc::new);
 
         // Deduplicate unique leaves and record every exact file offset so
         // concurrent Home and P2P streams write directly in bounded memory.
@@ -1383,6 +1399,7 @@ impl<R: Renderer> Worker<R> {
         const SHARED_CAS_IDLE: Duration = Duration::from_secs(15);
         const SHARED_CAS_POLL: Duration = Duration::from_millis(50);
         const REMOTE_STAGE_IDLE: Duration = Duration::from_secs(90);
+        const REMOTE_GRANT_WAIT: Duration = Duration::from_secs(15);
 
         let metered = crate::wire::metered(link.conn.alpn());
         let has_shared = self.cache.has_shared();
@@ -1644,26 +1661,18 @@ impl<R: Renderer> Worker<R> {
             Arc<Vec<u64>>,
             crate::wire::SeedFailure,
         )> = Default::default();
-        // A remote-seeded worker never asks Home for input. If we own primary
-        // chunks we lack locally, poll shared CAS when present, else fail loud.
+        // A remote-seeded worker never asks Home for input. Move any missing
+        // primary chunks into fallback_queue so shared-CAS polling and late
+        // dynamic Message::Swarm upgrades (for example when the pinned seeder
+        // joins or rebinds mid-stage) can satisfy them before failing loud.
         if !home_has_input && !my_primaries.is_empty() {
-            if has_shared {
-                for (index, chunk, offsets) in my_primaries.drain(..) {
-                    fallback_queue.push_back((
-                        index,
-                        chunk,
-                        offsets,
-                        crate::wire::SeedFailure::Timeout,
-                    ));
-                }
-            } else {
-                p2p_guard.0.cancel();
-                let detail = format!(
-                    "remote_seeder_unreachable: remote-seeded scene chunks are not available from the pinned seeder or shared CAS on worker {}",
-                    self.id()
-                );
-                send_failed_diagnostic(link, offer, &detail).await?;
-                return Ok(None);
+            for (index, chunk, offsets) in my_primaries.drain(..) {
+                fallback_queue.push_back((
+                    index,
+                    chunk,
+                    offsets,
+                    crate::wire::SeedFailure::Timeout,
+                ));
             }
         }
         let mut primary_queue: std::collections::VecDeque<StageItem> = my_primaries.into();
@@ -1741,6 +1750,17 @@ impl<R: Renderer> Worker<R> {
                 })
                 .await?;
                 return Ok(None);
+            }
+
+            // Dynamically adopt any newer Message::Swarm upgrade pushed by
+            // Home mid-stage (for example when the pinned seeder joins or
+            // refreshes its route/epoch after this offer began).
+            if let Some(latest_sig) = self.swarm.latest_signature(scope.run)
+                && swarm.as_ref().map(|s| s.signature()) != Some(latest_sig)
+                && let Some(upgraded) = self.swarm.session_for_run(scope.run)
+            {
+                swarm = Some(Arc::new(upgraded));
+                remote_idle_since = tokio::time::Instant::now();
             }
 
             // Priority 1: drain our own disjoint primary stripe first so
@@ -2028,17 +2048,25 @@ impl<R: Renderer> Worker<R> {
                 }
 
                 if !home_has_input {
-                    let recoverable = has_shared
-                        || !p2p_done
-                        || swarm.as_ref().is_some_and(|s| {
-                            fallback_queue
-                                .iter()
-                                .any(|(_, c, _, _)| s.can_retry_peer(c).is_some())
-                        });
+                    let has_retryable_peer = swarm.as_ref().is_some_and(|s| {
+                        fallback_queue
+                            .iter()
+                            .any(|(_, c, _, _)| s.can_retry_peer(c).is_some())
+                    });
+                    let waiting_for_upgrade = !has_retryable_peer
+                        && !has_shared
+                        && p2p_done
+                        && remote_idle_since.elapsed() < REMOTE_GRANT_WAIT;
+                    let recoverable =
+                        has_shared || !p2p_done || has_retryable_peer || waiting_for_upgrade;
                     if !recoverable || remote_idle_since.elapsed() >= REMOTE_STAGE_IDLE {
+                        p2p_guard.0.cancel();
                         let detail = format!(
-                            "remote_seeder_unreachable: remote-seeded scene chunks are not available from the pinned seeder or shared CAS on worker {}",
-                            self.id()
+                            "remote_seeder_unreachable: remote-seeded scene chunks are not available from the pinned seeder or shared CAS on worker {} (swarm_grant={}, shared_cas={}, remaining_chunks={})",
+                            self.id(),
+                            swarm.is_some(),
+                            has_shared,
+                            fallback_queue.len()
                         );
                         send_failed_diagnostic(link, offer, &detail).await?;
                         return Ok(None);
@@ -2054,9 +2082,11 @@ impl<R: Renderer> Worker<R> {
                         .await?;
                         last_beat = tokio::time::Instant::now();
                     }
+                    let swarm_upgraded = self.swarm.installed_notified();
                     tokio::select! {
                         biased;
                         _ = link.conn.closed() => bail!("home closed during staging"),
+                        _ = swarm_upgraded => {}
                         _ = tokio::time::sleep(SHARED_CAS_POLL) => {}
                         event = p2p_rx.recv(), if !p2p_done => match event {
                             Some(P2pEvent::CacheHit) => {
@@ -2332,7 +2362,8 @@ impl<R: Renderer> Worker<R> {
         Ok(Some(Work {
             scope,
             scene: Arc::new(path),
-            sim_slice: None,
+            sim_slices: Vec::new(),
+            home_has_input,
             ext_dirs,
             recipe: manifest.recipe,
             traffic,
@@ -2478,76 +2509,183 @@ impl<R: Renderer> Worker<R> {
             }
         }
 
-        let mut pos = 0usize;
-        let mut cache_full = false;
-        while pos < misses.len() {
-            ensure!(
-                link.conn.close_reason().is_none(),
-                "home closed during delta slice staging"
-            );
-            if self.renderer.busy() {
-                link.send(Message::Decline {
-                    offer,
-                    reason: Reason::LocalPriority,
-                })
-                .await?;
-                return Ok(None);
-            }
-            let end = (pos + crate::transfer::INPUT_WINDOW).min(misses.len());
-            let indices: Vec<u32> = misses[pos..end].iter().map(|item| item.0).collect();
-            let seq = link
-                .send(Message::Need {
-                    offer,
-                    kind: Kind::Input,
-                    indices,
-                })
-                .await?;
-            let mut imports = tokio::task::JoinSet::new();
-            for (index, chunk, offsets) in &misses[pos..end] {
-                let bytes = traffic
-                    .receive(
-                        link,
-                        scope.at(Kind::Input, *index, seq),
-                        Expected::Chunk(*chunk),
-                    )
+        let mut peer_bytes = 0u64;
+        if !work.home_has_input {
+            // Remote-seeded delta slice: NEVER request input bytes from Home.
+            // Pull misses from shared-volume CAS and/or P2P via the per-slice SwarmGrant.
+            let home_addr = self
+                .pinned_home_addr()
+                .unwrap_or_else(|| EndpointAddr::new(link.conn.remote_id()));
+            let mut slice_swarm = self
+                .swarm
+                .take_slice_session(self.id(), home_addr.clone(), work.scope.run, &manifest.chunks)
+                .map(Arc::new);
+            let mut remaining: std::collections::VecDeque<_> = misses.into();
+            let mut idle_since = tokio::time::Instant::now();
+            const REMOTE_SLICE_IDLE: Duration = Duration::from_secs(90);
+            const REMOTE_SLICE_POLL: Duration = Duration::from_millis(50);
+            while !remaining.is_empty() {
+                ensure!(
+                    link.conn.close_reason().is_none(),
+                    "home closed during remote delta slice staging"
+                );
+                if self.renderer.busy() {
+                    link.send(Message::Decline {
+                        offer,
+                        reason: Reason::LocalPriority,
+                    })
                     .await?;
-                hits -= u64::from(chunk.len);
-                let cache = self.cache.clone();
-                let c = *chunk;
-                let w = writer.clone();
-                let o = offsets.clone();
-                imports.spawn(async move {
-                    if cache.put_staged(&c, &bytes).await.is_err() {
-                        return Ok::<_, anyhow::Error>(false);
+                    return Ok(None);
+                }
+                if slice_swarm.is_none() {
+                    slice_swarm = self
+                        .swarm
+                        .take_slice_session(
+                            self.id(),
+                            home_addr.clone(),
+                            work.scope.run,
+                            &manifest.chunks,
+                        )
+                        .map(Arc::new);
+                }
+                let mut progressed = false;
+                let mut kept = std::collections::VecDeque::with_capacity(remaining.len());
+                for (index, chunk, offsets) in remaining.drain(..) {
+                    if let Some((bytes, _)) = self.cache.get_staged(&chunk).await? {
+                        let w = writer.clone();
+                        tokio::task::spawn_blocking(move || w.write_offsets(&offsets, &bytes))
+                            .await??;
+                        progressed = true;
+                        continue;
                     }
-                    tokio::task::spawn_blocking(move || w.write_offsets(&o, &bytes)).await??;
-                    Ok(true)
-                });
+                    if let Some(session) = &slice_swarm
+                        && session.can_retry_peer(&chunk) == Some(Duration::ZERO)
+                        && let Ok((bytes, source, rtt_us)) =
+                            session.fetch(&self.endpoint, self.net, chunk).await
+                    {
+                        if self.cache.put_staged(&chunk, &bytes).await.is_err() {
+                            self.status.lock().unwrap().reason = Some("cache_full");
+                            link.send(Message::Decline {
+                                offer,
+                                reason: Reason::CacheFull,
+                            })
+                            .await?;
+                            return Ok(None);
+                        }
+                        let w = writer.clone();
+                        tokio::task::spawn_blocking(move || w.write_offsets(&offsets, &bytes))
+                            .await??;
+                        link.send(Message::Seeded {
+                            offer,
+                            source,
+                            index,
+                            rtt_us,
+                        })
+                        .await?;
+                        hits -= u64::from(chunk.len);
+                        peer_bytes += u64::from(chunk.len);
+                        progressed = true;
+                        continue;
+                    }
+                    kept.push_back((index, chunk, offsets));
+                }
+                remaining = kept;
+                if progressed {
+                    idle_since = tokio::time::Instant::now();
+                } else if idle_since.elapsed() >= REMOTE_SLICE_IDLE {
+                    let detail = format!(
+                        "remote_seeder_unreachable: remote delta sim-slice chunks unavailable from pinned seeder or shared CAS on worker {}",
+                        self.id()
+                    );
+                    send_failed_diagnostic(link, offer, &detail).await?;
+                    return Ok(None);
+                } else {
+                    tokio::time::sleep(REMOTE_SLICE_POLL).await;
+                }
+                if last_beat.elapsed() >= staging_beat {
+                    link.send(Message::Progress {
+                        attempt,
+                        stage: 0,
+                        ordinal: 0,
+                        elapsed_ms: u64::try_from(stage_started.elapsed().as_millis())
+                            .unwrap_or(u64::MAX),
+                    })
+                    .await?;
+                    last_beat = tokio::time::Instant::now();
+                }
             }
-            while let Some(import) = imports.join_next().await {
-                cache_full |= !import??;
+        } else {
+            let mut pos = 0usize;
+            let mut cache_full = false;
+            while pos < misses.len() {
+                ensure!(
+                    link.conn.close_reason().is_none(),
+                    "home closed during delta slice staging"
+                );
+                if self.renderer.busy() {
+                    link.send(Message::Decline {
+                        offer,
+                        reason: Reason::LocalPriority,
+                    })
+                    .await?;
+                    return Ok(None);
+                }
+                let end = (pos + crate::transfer::INPUT_WINDOW).min(misses.len());
+                let indices: Vec<u32> = misses[pos..end].iter().map(|item| item.0).collect();
+                let seq = link
+                    .send(Message::Need {
+                        offer,
+                        kind: Kind::Input,
+                        indices,
+                    })
+                    .await?;
+                let mut imports = tokio::task::JoinSet::new();
+                for (index, chunk, offsets) in &misses[pos..end] {
+                    let bytes = traffic
+                        .receive(
+                            link,
+                            scope.at(Kind::Input, *index, seq),
+                            Expected::Chunk(*chunk),
+                        )
+                        .await?;
+                    hits -= u64::from(chunk.len);
+                    let cache = self.cache.clone();
+                    let c = *chunk;
+                    let w = writer.clone();
+                    let o = offsets.clone();
+                    imports.spawn(async move {
+                        if cache.put_staged(&c, &bytes).await.is_err() {
+                            return Ok::<_, anyhow::Error>(false);
+                        }
+                        tokio::task::spawn_blocking(move || w.write_offsets(&o, &bytes)).await??;
+                        Ok(true)
+                    });
+                }
+                while let Some(import) = imports.join_next().await {
+                    cache_full |= !import??;
+                }
+                if cache_full {
+                    self.status.lock().unwrap().reason = Some("cache_full");
+                    link.send(Message::Decline {
+                        offer,
+                        reason: Reason::CacheFull,
+                    })
+                    .await?;
+                    return Ok(None);
+                }
+                if last_beat.elapsed() >= staging_beat {
+                    link.send(Message::Progress {
+                        attempt,
+                        stage: 0,
+                        ordinal: 0,
+                        elapsed_ms: u64::try_from(stage_started.elapsed().as_millis())
+                            .unwrap_or(u64::MAX),
+                    })
+                    .await?;
+                    last_beat = tokio::time::Instant::now();
+                }
+                pos = end;
             }
-            if cache_full {
-                self.status.lock().unwrap().reason = Some("cache_full");
-                link.send(Message::Decline {
-                    offer,
-                    reason: Reason::CacheFull,
-                })
-                .await?;
-                return Ok(None);
-            }
-            if last_beat.elapsed() >= staging_beat {
-                link.send(Message::Progress {
-                    attempt,
-                    stage: 0,
-                    ordinal: 0,
-                    elapsed_ms: u64::try_from(stage_started.elapsed().as_millis())
-                        .unwrap_or(u64::MAX),
-                })
-                .await?;
-                last_beat = tokio::time::Instant::now();
-            }
-            pos = end;
         }
 
         await_staging_step(link, attempt, 0, staging_beat, self.cache.sync()).await??;
@@ -2566,6 +2704,7 @@ impl<R: Renderer> Worker<R> {
 
         let mut status = self.status.lock().unwrap();
         status.input += traffic.input;
+        status.peer_bytes += peer_bytes;
         status.hits += hits;
         Ok(Some(Arc::new(path)))
     }
@@ -2766,6 +2905,8 @@ impl<R: Renderer> Worker<R> {
     ) -> std::result::Result<RemoteRunResult, ba_protocol::farm::remote_run::RemoteRunErr> {
         let stdout_for_err = out.stdout.clone();
         let built: Result<RemoteRunResult> = async {
+            let raw_scene_len = usize::try_from(out.meta.raw_scene_len)
+                .context("raw sealed scene length exceeds address space")?;
             if !staged.ext_bundles.is_empty() {
                 let path = out.sealed_scene_path.clone();
                 let bundles = staged.ext_bundles.clone();
@@ -2805,7 +2946,7 @@ impl<R: Renderer> Worker<R> {
             .await???;
             let file = std::fs::File::open(&out.sealed_scene_path)?;
             // SAFETY: the sealed scene is immutable until after indexing.
-            let mmap = unsafe { memmap2::Mmap::map(&file)? };
+            let mmap = Arc::new(unsafe { memmap2::Mmap::map(&file)? });
             let mut seen = HashSet::new();
             let mut new_chunks = Vec::new();
             let mut cas_new_bytes = 0u64;
@@ -2840,6 +2981,108 @@ impl<R: Renderer> Worker<R> {
                     cas_beat = tokio::time::Instant::now();
                 }
             }
+            self.swarm.register_known_leaves(&manifest.chunks);
+
+            // Pre-index BASIM001/BAFLUID1 base + per-frame delta slices so
+            // remote-seeded sim runs stage the static base .blend ONCE per pod
+            // and stream only lightweight delta slices via P2P or shared CAS.
+            let raw_prefix = mmap
+                .get(..raw_scene_len)
+                .context("raw sealed scene prefix out of bounds")?;
+            let sim_index = crate::slices::Index::parse(raw_prefix)?;
+            let sim_slices = if let Some(index) = sim_index {
+                struct MmapPrefix(Arc<memmap2::Mmap>, usize);
+                impl AsRef<[u8]> for MmapPrefix {
+                    fn as_ref(&self) -> &[u8] {
+                        &self.0[..self.1]
+                    }
+                }
+                let raw_manifest = Manifest::from_bytes(raw_prefix, recipe)?;
+                let raw_desc = raw_manifest.encode()?;
+                let raw_source = Arc::new(crate::broker::Bundle {
+                    view: None,
+                    ext_tail: None,
+                    scene: crate::broker::SceneBacking::Local(Arc::new(MmapPrefix(
+                        mmap.clone(),
+                        raw_scene_len,
+                    ))),
+                    manifest: raw_manifest,
+                    digest: crate::sha256(&raw_desc),
+                    descriptor: raw_desc,
+                });
+                let base_bundle = index
+                    .project_base(&raw_source)?
+                    .with_extensions(&staged.ext_bundles)?;
+                for (idx, chunk) in base_bundle.manifest.chunks.iter().enumerate() {
+                    ensure!(
+                        link.conn.close_reason().is_none(),
+                        "home closed during remote run base packing"
+                    );
+                    if seen.insert(*chunk) {
+                        let data = base_bundle.leaf(Kind::Input, idx as u32)?;
+                        self.cache.put_staged(chunk, data).await?;
+                        self.cache.pin(chunk).await?;
+                        new_chunks.push(*chunk);
+                    }
+                }
+                self.swarm.register_known_leaves(&base_bundle.manifest.chunks);
+
+                let avail_frames = index.available_frames();
+                let mut frame_slices = Vec::with_capacity(avail_frames.len());
+                for frame in avail_frames {
+                    let delta = index.project_delta(
+                        &raw_source,
+                        &[Unit {
+                            ordinal: 0,
+                            frame,
+                            recipe_index: 0,
+                        }],
+                    )?;
+                    for (idx, chunk) in delta.manifest.chunks.iter().enumerate() {
+                        ensure!(
+                            link.conn.close_reason().is_none(),
+                            "home closed during remote run delta packing"
+                        );
+                        if seen.insert(*chunk) {
+                            let data = delta.leaf(Kind::Input, idx as u32)?;
+                            self.cache.put_staged(chunk, data).await?;
+                            self.cache.pin(chunk).await?;
+                            new_chunks.push(*chunk);
+                        }
+                    }
+                    self.swarm.register_known_leaves(&delta.manifest.chunks);
+                    frame_slices.push(ba_protocol::farm::remote_run::RemoteFrameSlice {
+                        frame,
+                        manifest_descriptor: delta.descriptor.clone(),
+                        manifest_sha256: delta.digest,
+                        logical_bytes: delta.manifest.len,
+                        sample_bytes: delta.view.as_ref().map_or(0, |v| v.sample_bytes),
+                    });
+                    if cas_beat.elapsed() >= staging_beat {
+                        link.send(Message::Progress {
+                            attempt: offer,
+                            stage: 5,
+                            ordinal: 0,
+                            elapsed_ms: u64::try_from(started.elapsed().as_millis())
+                                .unwrap_or(u64::MAX),
+                        })
+                        .await?;
+                        cas_beat = tokio::time::Instant::now();
+                    }
+                }
+                if frame_slices.is_empty() {
+                    None
+                } else {
+                    Some(ba_protocol::farm::remote_run::RemoteSimSlices {
+                        base_manifest_descriptor: base_bundle.descriptor.clone(),
+                        base_manifest_sha256: base_bundle.digest,
+                        base_logical_bytes: base_bundle.manifest.len,
+                        frames: frame_slices,
+                    })
+                }
+            } else {
+                None
+            };
             drop(mmap);
             await_staging_step(link, offer, 5, staging_beat, self.cache.sync()).await??;
             let old = {
@@ -2868,6 +3111,7 @@ impl<R: Renderer> Worker<R> {
                 input_cache_hit_bytes: staged.input_cache_hit_bytes,
                 cas_new_bytes,
                 cas_reused_bytes,
+                sim_slices,
             };
             Ok(RemoteRunResult::Ok(Box::new(RemoteRunOk {
                 pin,
@@ -3405,6 +3649,7 @@ impl<R: Renderer> Worker<R> {
         let mut pending_upload: Option<PendingUpload> = None;
         let mut ready_to_submit: Option<RenderedFrame> = None;
         let mut had_lease = false;
+        let mut pending_slice_attempt: Option<Id> = None;
 
         let (work_run, work_offer) = (work.scope.run, work.scope.offer);
         let validate_lease = move |run: Id, offer: Id, units: &[Unit]| -> Result<()> {
@@ -3668,8 +3913,14 @@ impl<R: Renderer> Worker<R> {
                                 expect_release(link, work_offer).await?;
                                 return Ok(LeasesOutcome::Released);
                             };
-                            work.sim_slice = Some(slice_path.clone());
-                            self.renderer.set_offer_sim_slice(Some(slice_path));
+                            if pending_slice_attempt != Some(attempt) {
+                                work.sim_slices.clear();
+                                pending_slice_attempt = Some(attempt);
+                            }
+                            work.sim_slices.push(slice_path.clone());
+                            if work.sim_slices.len() == 1 {
+                                self.renderer.set_offer_sim_slice(Some(slice_path));
+                            }
                             link.send(Message::SimSlicePrepared {
                                 offer: work_offer,
                                 attempt,
@@ -3878,6 +4129,13 @@ impl<R: Renderer> Worker<R> {
                     }
                 }
 
+                // For multi-frame remote delta leases, bind each unit's own
+                // pre-staged delta sim-slice sidecar without reopening base .blend.
+                if work.sim_slices.len() > 1
+                    && let Some(slice_path) = work.sim_slices.get(idx).cloned()
+                {
+                    self.renderer.set_offer_sim_slice(Some(slice_path));
+                }
                 let render_start = Instant::now();
                 let stop = CancellationToken::new();
                 let _abort = stop.clone().drop_guard();

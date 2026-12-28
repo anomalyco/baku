@@ -9496,7 +9496,21 @@ fn render_sequence_inner(
     // projects the exact set of samples needed by each physical lease.
     #[cfg(feature = "farm")]
     let farm_chunk_size = chunk_size;
-    // Each fluid sample has its own transient mesh/volume; bind one frame at a time.
+    // Local external fluid playback binds one sample at a time; cloud-only /
+    // remote-seeded farm runs never render locally and project delta sim-slices
+    // adaptively across multi-frame leases.
+    #[cfg(feature = "farm")]
+    let remote_only_farm = seq_skip_home
+        || farm
+            .as_ref()
+            .is_some_and(|f| matches!(&f.scene, farm::SequenceScene::Remote(_)));
+    #[cfg(feature = "farm")]
+    let chunk_size = if external && !remote_only_farm {
+        1
+    } else {
+        chunk_size
+    };
+    #[cfg(not(feature = "farm"))]
     let chunk_size = if external { 1 } else { chunk_size };
     #[cfg(feature = "farm")]
     let sealed = farm.as_ref().and_then(|f| match &f.scene {
@@ -9982,13 +9996,21 @@ fn render_sequence_inner(
     if let Some(g) = device_guard {
         g.restore(ctx.engine);
     }
+    #[cfg(feature = "farm")]
+    let reported_chunk_size = if !rendered_here {
+        farm_chunk_size
+    } else {
+        chunk_size
+    };
+    #[cfg(not(feature = "farm"))]
+    let reported_chunk_size = chunk_size;
     let mut result = json!({
         "out_dir": out_dir.to_string_lossy(),
         "frames_rendered": total_frames,
         "frame_count": frames.len(),
         "frames": frame_rows,
         "chunks": chunks,
-        "chunk_size": chunk_size,
+        "chunk_size": reported_chunk_size,
         "engine": engine_name,
         "samples": effective_samples,
         "resolution": resolution,

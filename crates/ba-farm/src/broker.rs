@@ -228,6 +228,47 @@ pub(crate) enum SceneBacking {
     },
 }
 
+/// Pre-indexed per-frame delta sim-slice metadata for `SceneBacking::Remote`.
+/// Home holds only the tiny manifest descriptors (zero sim bytes).
+#[derive(Clone)]
+pub(crate) struct RemoteFrameSliceData {
+    pub manifest: Manifest,
+    pub descriptor: Vec<u8>,
+    pub digest: Hash,
+    pub sample_bytes: u64,
+}
+
+impl RemoteFrameSliceData {
+    pub fn for_device(&self, device: Device) -> Result<Self> {
+        if device == self.manifest.recipe.device {
+            return Ok(self.clone());
+        }
+        let mut manifest = self.manifest.clone();
+        manifest.recipe.device = device;
+        let descriptor = manifest.encode()?;
+        Ok(Self {
+            digest: sha256(&descriptor),
+            descriptor,
+            manifest,
+            sample_bytes: self.sample_bytes,
+        })
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct RemoteSlices {
+    pub frames: BTreeMap<i32, RemoteFrameSliceData>,
+}
+
+impl RemoteSlices {
+    pub fn frame(&self, frame: i32, device: Device) -> Result<RemoteFrameSliceData> {
+        self.frames
+            .get(&frame)
+            .with_context(|| format!("missing remote delta sim slice for frame {frame}"))?
+            .for_device(device)
+    }
+}
+
 pub(crate) struct Bundle {
     pub view: Option<Arc<crate::slices::View>>,
     pub ext_tail: Option<Arc<crate::ext::ExtTail>>,
@@ -453,6 +494,7 @@ pub(crate) struct Run {
     pub bundle: Arc<Bundle>,
     pub ext_bundles: BTreeMap<EndpointId, Vec<Arc<crate::ext::PackedBundle>>>,
     pub slices: Option<Arc<crate::slices::Index>>,
+    pub remote_slices: Option<Arc<RemoteSlices>>,
     pub swarm: crate::swarm::Plan,
     pub peer_bytes: u64,
     pub sample_bytes: u64,
@@ -781,6 +823,7 @@ pub(crate) struct Peer {
     pub input: u64,
     pub last_scene: Option<Hash>,
     pub route: Option<EndpointAddr>,
+    pub grant_sender: Option<crate::link::LinkGrantSender>,
     pub peer_bytes: u64,
     pub relay_peer: Option<Hash>,
     pub outbox_frames: u32,
@@ -1164,7 +1207,7 @@ impl Home {
     }
 
     pub(crate) fn cloud_bound(&self, s: &State, peer: EndpointId, grant: Id) -> bool {
-        s.cloud.bound(self, peer, grant)
+        s.cloud.bound(self, s, peer, grant)
     }
 
     /// Install a provider-agnostic async machine health probe callback.
@@ -1670,7 +1713,7 @@ impl Home {
 
     pub fn active(&self) -> bool {
         let s = self.lock();
-        s.trust.active() || s.cloud.active(self)
+        s.trust.active() || s.cloud.active(self, &s)
     }
 
     /// Removing the last grant closes the endpoint immediately, but the
@@ -1942,7 +1985,7 @@ impl Home {
             || s.peers
                 .get(&peer)
                 .and_then(|p| p.cloud)
-                .is_some_and(|grant| s.cloud.bound(self, peer, grant))
+                .is_some_and(|grant| s.cloud.bound(self, &s, peer, grant))
     }
 
     /// Live peer endpoint addresses for authenticated mesh CAS lookups.
@@ -1971,7 +2014,7 @@ impl Home {
                 };
                 if p.cloud != Some(grant)
                     || !members.contains(id, grant)
-                    || !s.cloud.bound(self, id, grant)
+                    || !s.cloud.bound(self, s, id, grant)
                 {
                     return Err("unauthorized");
                 }
@@ -2024,7 +2067,7 @@ impl Home {
         }
         match &access.cloud {
             Some(members) => p.cloud.is_some_and(|g| {
-                members.contains(id, g) && s.cloud.bound(self, id, g)
+                members.contains(id, g) && s.cloud.bound(self, s, id, g)
             }),
             None => {
                 p.cloud.is_none()
@@ -2305,6 +2348,50 @@ impl Home {
             manifest.len == pin.logical_bytes,
             "pinned remote scene logical length mismatch"
         );
+        let remote_slices = if let Some(rs) = &pin.sim_slices {
+            let mut by_frame = BTreeMap::new();
+            for f in &rs.frames {
+                ensure!(
+                    sha256(&f.manifest_descriptor) == f.manifest_sha256,
+                    "pinned remote sim slice manifest hash mismatch for frame {}",
+                    f.frame
+                );
+                let mut fman = Manifest::decode(&f.manifest_descriptor)?;
+                ensure!(
+                    fman.len == f.logical_bytes,
+                    "pinned remote sim slice length mismatch for frame {}",
+                    f.frame
+                );
+                fman.recipe = spec.recipe;
+                let fdesc = fman.encode()?;
+                by_frame.insert(
+                    f.frame,
+                    RemoteFrameSliceData {
+                        digest: sha256(&fdesc),
+                        descriptor: fdesc,
+                        manifest: fman,
+                        sample_bytes: f.sample_bytes,
+                    },
+                );
+            }
+            if spec.frames.iter().all(|f| by_frame.contains_key(f)) {
+                ensure!(
+                    sha256(&rs.base_manifest_descriptor) == rs.base_manifest_sha256,
+                    "pinned remote base manifest hash mismatch"
+                );
+                let base_manifest = Manifest::decode(&rs.base_manifest_descriptor)?;
+                ensure!(
+                    base_manifest.len == rs.base_logical_bytes,
+                    "pinned remote base logical length mismatch"
+                );
+                manifest = base_manifest;
+                Some(Arc::new(RemoteSlices { frames: by_frame }))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         manifest.recipe = spec.recipe;
         let descriptor = manifest.encode()?;
         let digest = sha256(&descriptor);
@@ -2338,7 +2425,7 @@ impl Home {
                 && peer_metered(&p.conn)
                 && match &access.cloud {
                     Some(members) => p.cloud.is_some_and(|g| {
-                        members.contains(seeder, g) && s.cloud.bound(self, seeder, g)
+                        members.contains(seeder, g) && s.cloud.bound(self, &s, seeder, g)
                     }),
                     None => {
                         p.cloud.is_none()
@@ -2411,7 +2498,7 @@ impl Home {
                         && match p.cloud {
                             Some(grant) => {
                                 access.includes(**pid, Some(grant))
-                                    && s.cloud.bound(self, **pid, grant)
+                                    && s.cloud.bound(self, &s, **pid, grant)
                             }
                             None => access
                                 .lan
@@ -2447,6 +2534,7 @@ impl Home {
                 journal,
                 receipts: VecDeque::new(),
                 slices: None,
+                remote_slices,
                 swarm: Default::default(),
                 peer_bytes: 0,
                 sample_bytes: 0,
@@ -2679,6 +2767,7 @@ impl Home {
                 journal,
                 receipts: VecDeque::new(),
                 slices,
+                remote_slices: None,
                 swarm: Default::default(),
                 peer_bytes: 0,
                 sample_bytes: 0,
@@ -2886,7 +2975,7 @@ impl Home {
                     && p.conn.open()
                     && match p.cloud {
                         Some(grant) => {
-                            run.access.includes(id, Some(grant)) && s.cloud.bound(self, id, grant)
+                            run.access.includes(id, Some(grant)) && s.cloud.bound(self, s, id, grant)
                         }
                         None => run.access.lan.is_some_and(|g| s.trust.allowed(id, g)),
                     }
@@ -3236,7 +3325,7 @@ impl Home {
                         && match p.cloud {
                             Some(grant) => {
                                 access.includes(**pid, Some(grant))
-                                    && s.cloud.bound(self, **pid, grant)
+                                    && s.cloud.bound(self, &s, **pid, grant)
                             }
                             None => access.lan.is_some_and(|g| s.trust.allowed(**pid, g)),
                         }
@@ -3272,6 +3361,7 @@ impl Home {
                 journal,
                 receipts: VecDeque::new(),
                 slices,
+                remote_slices: None,
                 swarm: Default::default(),
                 peer_bytes: 0,
                 sample_bytes: 0,
@@ -4670,7 +4760,7 @@ impl Home {
                 && peer_metered(&p.conn)
                 && match p.cloud {
                     Some(grant) => {
-                        op.access.includes(peer, Some(grant)) && s.cloud.bound(self, peer, grant)
+                        op.access.includes(peer, Some(grant)) && s.cloud.bound(self, s, peer, grant)
                     }
                     None => op.access.lan.is_some_and(|g| s.trust.allowed(peer, g)),
                 }
@@ -4937,6 +5027,7 @@ mod publication_tests {
                 digest,
             }),
             slices: None,
+            remote_slices: None,
             swarm: Default::default(),
             peer_bytes: 0,
             sample_bytes: 0,

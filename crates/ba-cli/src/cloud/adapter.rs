@@ -771,10 +771,24 @@ impl Body {
                 );
             }
         }
-        // Validate container shapes both without and with optional volume
-        // slots (and without optional data_centers) so omitting an optional
+        // Validate container shapes both with and without optional volume,
+        // data_centers, and wall-clock expiry slots so omitting an optional
         // field can never leave a sparse array with `null` holes.
         validate_pointer_containers(base_paths.iter().copied())?;
+        let optional_expiry: Vec<&str> = match &self.expiry {
+            Expiry::Rfc3339(p) | Expiry::Unix(p) => vec![p.as_str()],
+            Expiry::SingleAttempt {
+                schedule_s,
+                runtime_s,
+                ..
+            } => vec![schedule_s.as_str(), runtime_s.as_str()],
+        };
+        validate_pointer_containers(
+            base_paths
+                .iter()
+                .copied()
+                .filter(|p| !optional_expiry.contains(p)),
+        )?;
         if let Some(dc) = self.data_centers.as_deref() {
             validate_pointer_containers(base_paths.iter().copied().filter(|&p| p != dc))?;
         }
@@ -785,16 +799,23 @@ impl Body {
     }
 
     fn render(&self, launch: &Launch<'_>, now: u64) -> Result<Value> {
-        let remaining = launch
-            .expires_at
-            .checked_sub(now)
-            .context("provider lease expired")?;
-        ensure!(
-            (1..=launch.lifetime_s).contains(&remaining)
-                && launch.lifetime_s <= 86_400
-                && launch.budget_micro > 0,
-            "invalid provider lease"
-        );
+        let remaining = if launch.lifetime_s == 0 {
+            ensure!(
+                launch.expires_at == 0 && launch.budget_micro > 0,
+                "invalid provider lease"
+            );
+            None
+        } else {
+            let rem = launch
+                .expires_at
+                .checked_sub(now)
+                .context("provider lease expired")?;
+            ensure!(
+                (1..=launch.lifetime_s).contains(&rem) && launch.budget_micro > 0,
+                "invalid provider lease"
+            );
+            Some(rem)
+        };
         let mut body = json!({});
         // All destinations are disjoint paths in the validated vocabulary.
         let preset = launch.preset;
@@ -833,22 +854,32 @@ impl Body {
         }
         match &self.expiry {
             Expiry::Rfc3339(p) => {
-                let deadline = OffsetDateTime::from_unix_timestamp(launch.expires_at.try_into()?)?;
-                set_pointer(&mut body, p, json!(deadline.format(&Rfc3339)?))?;
+                // Omit provider wall-clock kill fields when max_lifetime_s == 0.
+                if remaining.is_some() {
+                    let deadline =
+                        OffsetDateTime::from_unix_timestamp(launch.expires_at.try_into()?)?;
+                    set_pointer(&mut body, p, json!(deadline.format(&Rfc3339)?))?;
+                }
             }
-            Expiry::Unix(p) => set_pointer(&mut body, p, json!(launch.expires_at))?,
+            Expiry::Unix(p) => {
+                if remaining.is_some() {
+                    set_pointer(&mut body, p, json!(launch.expires_at))?;
+                }
+            }
             Expiry::SingleAttempt {
                 attempts,
                 schedule_s,
                 runtime_s,
             } => {
-                // A job may spend *both* timeouts. Queue time must not extend
-                // the lease, and the vendor requires a minimum of five seconds.
-                ensure!(remaining > 5, "insufficient time left to schedule job");
-                let queue = (remaining / 3).clamp(5, 120);
                 set_pointer(&mut body, attempts, json!(1))?;
-                set_pointer(&mut body, schedule_s, json!(queue))?;
-                set_pointer(&mut body, runtime_s, json!(remaining - queue))?;
+                if let Some(remaining) = remaining {
+                    // A job may spend *both* timeouts. Queue time must not extend
+                    // the lease, and the vendor requires a minimum of five seconds.
+                    ensure!(remaining > 5, "insufficient time left to schedule job");
+                    let queue = (remaining / 3).clamp(5, 120);
+                    set_pointer(&mut body, schedule_s, json!(queue))?;
+                    set_pointer(&mut body, runtime_s, json!(remaining - queue))?;
+                }
             }
         }
         let amount = launch.budget_micro;
@@ -2150,6 +2181,56 @@ mod tests {
                 !is_transient_capacity_refusal(code, msg),
                 "expected non-transient: ({code}, {msg:?})"
             );
+        }
+    }
+
+    #[test]
+    fn unbounded_lifetime_omits_provider_expiry_across_all_providers() {
+        for (source, expiry_pointers) in [
+            (RUN, &["/stopAt"][..]),
+            (SHADE, &["/auto_delete/date_threshold"][..]),
+            (JOBS, &["/timeoutSeconds", "/schedulingTimeoutSeconds"][..]),
+            (GATEWAY, &["/expires_at"][..]),
+        ] {
+            let cfg: super::super::Config = serde_json::from_str(source).unwrap();
+            assert_eq!(
+                cfg.limits.max_lifetime_s, 0,
+                "builtin provider must default to unbounded max_lifetime_s = 0"
+            );
+            let (a, p) = fixture(source);
+            let mut l = launch(&p);
+            l.lifetime_s = 0;
+            l.expires_at = 0;
+            let body = a.create.body.render(&l, 1_800_000_000).unwrap();
+            for ptr in expiry_pointers {
+                assert!(
+                    body.pointer(ptr).is_none(),
+                    "unbounded launch must omit {ptr}, got {body}"
+                );
+            }
+            if source == JOBS {
+                assert_eq!(body.pointer("/attempts"), Some(&json!(1)));
+            }
+            if source == SHADE {
+                assert!(body.pointer("/auto_delete/spend_threshold").is_some());
+            }
+            if source == GATEWAY {
+                assert!(body.pointer("/budget_micro_usd").is_some());
+            }
+            // Reject inconsistent unbounded launch with non-zero expires_at.
+            l.expires_at = 1_800_003_600;
+            assert!(a.create.body.render(&l, 1_800_000_000).is_err());
+
+            // Explicit finite lifetime > 86_400 s (e.g. 48 h) is also accepted.
+            l.lifetime_s = 172_800;
+            l.expires_at = 1_800_172_800;
+            let long_body = a.create.body.render(&l, 1_800_000_000).unwrap();
+            for ptr in expiry_pointers {
+                assert!(
+                    long_body.pointer(ptr).is_some(),
+                    "explicit finite lifetime must populate {ptr}"
+                );
+            }
         }
     }
 }

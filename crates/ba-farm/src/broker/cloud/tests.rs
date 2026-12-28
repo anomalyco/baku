@@ -65,9 +65,8 @@ fn signed_bootstrap_binds_once_and_dies_with_the_broker() -> Result<()> {
     let addr = EndpointAddr::new(home.id()).with_ip_addr("127.0.0.1:4433".parse()?);
     assert!(home.invite("film", DOC, addr.clone(), 30).is_err());
     let home = home.with_document_check(|name, id| name == "film" && id == DOC);
-    for lifetime in [0, 86_401, u64::MAX] {
-        assert!(home.invite("film", DOC, addr.clone(), lifetime).is_err());
-    }
+    // u64::MAX overflows issued + lifetime_s; 0 (unbounded) and > 86_400 are valid.
+    assert!(home.invite("film", DOC, addr.clone(), u64::MAX).is_err());
     assert!(home.invite("other", DOC, addr.clone(), 30).is_err());
     assert!(home.invite("film", LAN, addr.clone(), 30).is_err());
     assert!(
@@ -1142,6 +1141,75 @@ async fn cloud_only_extension_install_failure_surfaces_diagnostic_not_worker_off
 
     let _ = home.revoke(&id);
     let _ = timeout(Duration::from_secs(5), task).await;
+    pod.shutdown().await?;
+    server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unbounded_cloud_invite_survives_past_3600s_while_pending_expires_in_5m() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let home = broker(tmp.path())?.with_document_check(|name, doc| name == "film" && doc == DOC);
+    let server = home.listen(NET).await?;
+    let addr = server.address()?;
+
+    // Unbounded invite (lifetime_s = 0): pending ticket still expires after TTL_SECS (5m).
+    let (pending_id, _) = home.invite("film", DOC, addr.clone(), 0)?;
+    {
+        let mut s = home.lock();
+        let grant = s
+            .cloud
+            .grants
+            .get_mut(&identifier(&pending_id).unwrap())
+            .unwrap();
+        grant.window.issued -= invite::TTL_SECS;
+    }
+    home.expire_invites();
+    assert_eq!(home.invite_state(&pending_id), "gone");
+
+    // Once paired, an unbounded invite (lifetime_s = 0) stays valid well past 3600 s and 86400 s.
+    let (active_id, token) = home.invite("film", DOC, addr, 0)?;
+    let pod = Arc::new(worker(tmp.path(), "unbounded-pod", false).await?);
+    let session = pod.connect(Some(&token)).await?;
+    let peer = pod.clone();
+    let serving = tokio::spawn(async move { peer.serve(session).await });
+    wait(|| home.invite_state(&active_id) == "idle").await?;
+
+    // Simulate > 24 h elapsed wall clock while paired and rendering.
+    {
+        let mut s = home.lock();
+        let grant = s
+            .cloud
+            .grants
+            .get_mut(&identifier(&active_id).unwrap())
+            .unwrap();
+        grant.window.issued -= 90_000;
+    }
+    home.expire_invites();
+    assert_eq!(home.invite_state(&active_id), "idle");
+
+    let permit = home.permit_with_options("film", DOC, std::slice::from_ref(&active_id), true)?;
+    let mut one_shot = spec();
+    one_shot.calibration = ba_protocol::farm::Calibration::Off;
+    let mut run = home
+        .start_cloud_stream(one_shot, None, &permit, SCENE.len() as u64, SCENE)?
+        .context("unbounded cloud render")?;
+    // Lane renders frame 1 immediately, then holds frame 2 open as an active
+    // lease so we can verify expire_invites() never kills an unbounded worker
+    // mid-render even past 90,000 s.
+    match timeout(Duration::from_secs(10), run.next()).await?? {
+        Event::Verified { .. } => {}
+        _ => bail!("expected Verified for frame 1"),
+    }
+    wait(|| home.invite_state(&active_id) == "busy").await?;
+    home.expire_invites();
+    assert_eq!(home.invite_state(&active_id), "busy");
+    drop(run);
+
+    // Explicit revoke still terminates immediately.
+    assert!(home.revoke(&active_id)?);
+    assert_eq!(home.invite_state(&active_id), "gone");
+    let _ = timeout(Duration::from_secs(5), serving).await;
     pod.shutdown().await?;
     server.shutdown().await?;
     Ok(())

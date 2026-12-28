@@ -61,6 +61,6 @@
     "max_usd_per_hour": "20",
     "max_total_usd": "50",
     "idle_shutdown_s": 600,
-    "max_lifetime_s": 3600
+    "max_lifetime_s": 0
   }
 }

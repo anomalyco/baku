@@ -877,7 +877,12 @@ fn estimate_remote(
         "cloud instance limit exceeded: {total_instances} requested, {} allowed on paired Home {home_hex}",
         summary.limits.max_instances
     );
-    let minutes = summary.limits.max_lifetime_s.div_ceil(60) + 2;
+    let reserve_s = if summary.limits.max_lifetime_s == 0 {
+        summary.limits.idle_shutdown_s.max(3600)
+    } else {
+        summary.limits.max_lifetime_s
+    };
+    let minutes = reserve_s.div_ceil(60) + 2;
     let unit_micro = u64::try_from(
         (u128::from(preset.max_usd_per_hour_micro) * u128::from(minutes)).div_ceil(60),
     )

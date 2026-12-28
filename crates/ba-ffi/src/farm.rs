@@ -192,7 +192,6 @@ impl HomeBackend {
         lifetime_s: u64,
     ) -> anyhow::Result<Vec<u8>> {
         let addr = self.current_addr()?;
-        let ttl = if lifetime_s == 0 { 300 } else { lifetime_s };
         if let Some(raw_worker) = worker_id {
             let peer = EndpointId::from_bytes(&raw_worker)
                 .map_err(|e| anyhow!("invalid worker EndpointId: {e}"))?;
@@ -206,7 +205,7 @@ impl HomeBackend {
                 &self.session,
                 self.generation,
                 addr,
-                ttl.min(86_400),
+                lifetime_s,
             )?;
             Ok(encoded.into_bytes())
         }
@@ -218,7 +217,7 @@ impl HomeBackend {
         let port = self.current_port();
         let (_, ticket) =
             self.home
-                .invite_unbounded(&self.session, self.generation, addr.clone(), 3600)?;
+                .invite_unbounded(&self.session, self.generation, addr.clone(), 0)?;
         let IpcEndpoints {
             watch_sock,
             control_sock: ctrl_sock,
