@@ -163,7 +163,7 @@ impl Config {
                 "F4" => self.providers.iter().any(|p| p.count >= 3),
                 "F6" | "G8" => !self.providers.is_empty(),
                 "F5" | "F7" | "F8" | "F9" | "F10" | "F11" | "G1" | "G2" | "G3" | "G4" | "G5"
-                | "G6" | "G7" | "G9" | "H1" | "H2" | "H3" | "H4" => true,
+                | "G6" | "G7" | "G9" | "G10" | "H1" | "H2" | "H3" | "H4" => true,
                 _ => false,
             };
             ensure!(eligible, "unknown or inapplicable scenario {scenario}");
@@ -384,6 +384,7 @@ pub fn canonical_scenario(raw: &str) -> Option<&'static str> {
         "G7" | "portable_ext_p2p_chaos" => Some("G7"),
         "G8" | "reconcile_null_id_wedge_chaos" => Some("G8"),
         "G9" | "lan_peer_cloud_broker" => Some("G9"),
+        "G10" | "cloud_in_dc_remote_run" => Some("G10"),
         "H1" | "warm_exr_chaos" => Some("H1"),
         "H2" | "preview_bku1_chaos" => Some("H2"),
         "H3" | "physics_farm_chaos" => Some("H3"),
@@ -464,9 +465,12 @@ mod tests {
             "portable_ext_p2p_chaos".into(),
             "G9".into(),
             "lan_peer_cloud_broker".into(),
+            "G10".into(),
+            "cloud_in_dc_remote_run".into(),
         ];
         cfg.validate().unwrap();
         assert_eq!(canonical_scenario("lan_peer_cloud_broker"), Some("G9"));
+        assert_eq!(canonical_scenario("cloud_in_dc_remote_run"), Some("G10"));
 
         let mut hybrid = Config::parse(include_str!("../examples/hybrid-lan-cloud.toml")).unwrap();
         hybrid.providers[0].cloud_region = Some("EU-RO-1,EU-NL-1".into());

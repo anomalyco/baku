@@ -71,6 +71,21 @@ variants!(Call {
         args: Vec<ProgramArg>,
         denoise: bool,
         include_qa: bool,
+    },
+    0x31 => RemoteRun {
+        session: String,
+        permit: String,
+        worker: String,
+        bundle_path: String,
+        result_path: String,
+    },
+    0x32 => PullScene {
+        session: String,
+        permit: String,
+        dest_path: String,
+    },
+    0x33 => RemoteSceneInfo {
+        session: String,
     }
 });
 impl Call {
@@ -101,7 +116,10 @@ impl Call {
             | Self::SessionInfo { session, .. }
             | Self::RenderFrame { session, .. }
             | Self::RenderSequence { session, .. }
-            | Self::ProgramRun { session, .. } => Some(session),
+            | Self::ProgramRun { session, .. }
+            | Self::RemoteRun { session, .. }
+            | Self::PullScene { session, .. }
+            | Self::RemoteSceneInfo { session } => Some(session),
         }
     }
     pub fn requires_control(&self) -> bool {
@@ -115,6 +133,8 @@ impl Call {
                 | Self::RenderFrame { .. }
                 | Self::RenderSequence { .. }
                 | Self::ProgramRun { .. }
+                | Self::RemoteRun { .. }
+                | Self::PullScene { .. }
         )
     }
     pub(super) fn valid(&self) -> bool {
@@ -255,6 +275,27 @@ impl Call {
                     && args.iter().all(|a| {
                         !a.key.is_empty() && !a.key.contains('\0') && !a.value.contains('\0')
                     })
+            }
+            Self::RemoteRun {
+                permit,
+                worker,
+                bundle_path,
+                result_path,
+                ..
+            } => {
+                !permit.contains('\0')
+                    && !worker.contains('\0')
+                    && !bundle_path.trim().is_empty()
+                    && !bundle_path.contains('\0')
+                    && !result_path.trim().is_empty()
+                    && !result_path.contains('\0')
+            }
+            Self::PullScene {
+                permit, dest_path, ..
+            } => {
+                !permit.contains('\0')
+                    && !dest_path.trim().is_empty()
+                    && !dest_path.contains('\0')
             }
             Self::Lint { top, .. } => (0..=1000).contains(top),
             _ => true,
@@ -449,6 +490,23 @@ variants!(Response {
         worker_render_ms: f64,
         worker_pid: u32,
         artifact_hash: String,
+    },
+    0xb1 => RemoteRun {
+        ok: bool,
+        result_bytes: u64,
+    },
+    0xb2 => PullScene {
+        bytes: u64,
+        sha256_hex: String,
+    },
+    0xb3 => RemoteSceneInfo {
+        pinned: bool,
+        provider: String,
+        preset: String,
+        volume_id: String,
+        seeder_hex: String,
+        manifest_hex: String,
+        logical_bytes: u64,
     }
 });
 

@@ -103,6 +103,8 @@ pub(super) fn handle_open(
     ctx.state.replica_sync = None;
     ctx.state.blood_scene = None;
     ctx.state.inputs = Default::default();
+    #[cfg(feature = "farm")]
+    ctx.state.clear_remote_scene();
     source::loaded(ctx, &result);
     crate::render_executor::reset();
     crate::set_dirty_override(Some(false));

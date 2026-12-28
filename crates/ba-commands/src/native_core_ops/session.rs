@@ -456,6 +456,8 @@ fn handle_reset(ctx: &mut NativeCommandContext<'_>, params: &Value) -> Result<Va
     ctx.state.blood_scene = None;
     ctx.state.loaded_source = None;
     ctx.state.access = Default::default();
+    #[cfg(feature = "farm")]
+    ctx.state.clear_remote_scene();
     // The external files of the scene that is gone are no inputs of the new one.
     ctx.state.inputs = Default::default();
     if reset.clear_snapshots {

@@ -449,3 +449,32 @@ test "parse_run_opts accepts --reset and blood_compile_fix_hint is actionable" {
     assert blood_compile_fix_hint("type mismatch: expected f32, found i32").contains("Type mismatch")
     assert blood_compile_fix_hint("other error").contains("ba guide blood")
 }
+test "run_uses_host_bridge detects cloud and remote flags before --" {
+    let local_args = Vec.new<str>()
+    local_args.push("scene.blood")
+    local_args.push("--preset")
+    local_args.push("workbench")
+    local_args.push("--")
+    local_args.push("--cloud-only")
+    local_args.push("--provider=studio")
+    assert !run_uses_host_bridge(local_args)
+
+    let cloud_args = Vec.new<str>()
+    cloud_args.push("scene.blood")
+    cloud_args.push("--provider")
+    cloud_args.push("studio")
+    cloud_args.push("--cloud-only")
+    assert run_uses_host_bridge(cloud_args)
+
+    let worker_args = Vec.new<str>()
+    worker_args.push("-")
+    worker_args.push("--worker=linux")
+    assert run_uses_host_bridge(worker_args)
+
+    let pull_args = Vec.new<str>()
+    pull_args.push("scene.blood")
+    pull_args.push("--remote-run")
+    pull_args.push("--pull-scene")
+    pull_args.push("baked.blend")
+    assert run_uses_host_bridge(pull_args)
+}

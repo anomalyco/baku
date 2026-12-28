@@ -158,6 +158,63 @@ pub fn run_as_waiter(
     Ok(outcome)
 }
 
+/// Execute a packed `BRRB0001` Blood program bundle on a remote farm worker
+/// and return its pinned in-DC CAS manifest without downloading the bake.
+pub fn run_remote_program(
+    session: &str,
+    worker: Option<&str>,
+    spec: &ba_protocol::farm::remote_run::RemoteRunSpec,
+    bundle_path: &std::path::Path,
+) -> Result<ba_protocol::farm::remote_run::RemoteRunResult, CommandError> {
+    let Some(client) = client() else {
+        return Err(CommandError::new(
+            ErrorCode::InvalidState,
+            "The farm client is not installed on this thread",
+        )
+        .with_hint("Run the daemon with the farm role enabled to execute remote Blood programs."));
+    };
+    client.run_remote_program(session, worker, spec, bundle_path)
+}
+
+/// Dispatch a render run against an already-pinned remote CAS manifest.
+pub fn run_pinned(
+    spec: &RunSpec,
+    pin: &ba_protocol::farm::remote_run::RemoteScenePin,
+    lane: &mut dyn RenderLane,
+    waiter: Option<[u8; 16]>,
+) -> Result<Outcome, CommandError> {
+    let Some(client) = client() else {
+        return Err(CommandError::new(
+            ErrorCode::InvalidState,
+            "The farm client is not installed on this thread",
+        )
+        .with_hint("Run the daemon with the farm role enabled to render a pinned remote scene."));
+    };
+    let start = std::time::Instant::now();
+    let outcome = client.run_pinned(spec, pin, lane, waiter)?;
+    if !matches!(outcome, Outcome::Local(_)) {
+        // Remote-only work never enters the local render device path.
+        crate::phases::start_at(start);
+    }
+    Ok(outcome)
+}
+
+/// Explicitly stream a pinned remote scene back to Home (`--pull-scene`).
+pub fn pull_remote_scene(
+    session: &str,
+    pin: &ba_protocol::farm::remote_run::RemoteScenePin,
+    dest_path: &std::path::Path,
+) -> Result<(u64, [u8; 32]), CommandError> {
+    let Some(client) = client() else {
+        return Err(CommandError::new(
+            ErrorCode::InvalidState,
+            "The farm client is not installed on this thread",
+        )
+        .with_hint("Run the daemon with the farm role enabled to pull a pinned remote scene."));
+    };
+    client.pull_remote_scene(session, pin, dest_path)
+}
+
 /// The normalized recipe for effective render settings, or `None` when they cannot be described
 /// (a size, percentage or sample count Blender would not render); the caller then renders locally.
 pub fn recipe(

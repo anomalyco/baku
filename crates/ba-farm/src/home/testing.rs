@@ -271,7 +271,7 @@ pub fn projected_leaves(
     let manifest = Manifest::from_bytes(&data, recipe)?;
     let descriptor = manifest.encode()?;
     let source = super::Bundle {
-        scene: Arc::new(data),
+        scene: crate::broker::SceneBacking::Local(Arc::new(data)),
         manifest,
         digest: crate::sha256(&descriptor),
         descriptor,
@@ -284,7 +284,7 @@ pub fn projected_leaves(
     let allowed = crate::swarm::allowed(&manifest.chunks, view.shared)?;
     let mut spool = Vec::new();
     for i in 0..manifest.chunks.len() {
-        spool.extend(view.leaf(source.scene.as_ref().as_ref(), i)?);
+        spool.extend(view.leaf(source.local_bytes()?, i)?);
     }
     manifest.verify(&spool)?;
     Ok((spool, allowed.iter().map(|c| c.blake3).collect()))

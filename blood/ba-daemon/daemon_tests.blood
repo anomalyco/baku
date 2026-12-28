@@ -50,6 +50,7 @@ test "is_farm_flag recognizes all farm entry flags" {
     assert is_farm_flag("--farm-worker")
     assert is_farm_flag("--farm-admin")
     assert is_farm_flag("--render-child")
+    assert is_farm_flag("--remote-run-child")
     assert is_farm_flag("--farm-verify")
     assert !is_farm_flag("--render-worker")
     assert !is_farm_flag("--gpu")

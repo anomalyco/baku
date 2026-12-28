@@ -32,6 +32,9 @@ pub const CLOSE_UNAVAILABLE: u32 = 4;
 pub const TAG_LIST_PROVIDERS: u8 = 1;
 pub const TAG_SUBMIT_JOB: u8 = 2;
 pub const TAG_CANCEL: u8 = 3;
+pub const TAG_SUBMIT_REMOTE_RUN: u8 = 4;
+pub const TAG_SUBMIT_REMOTE_JOB: u8 = 5;
+pub const TAG_PULL_SCENE: u8 = 6;
 
 // Home -> Client frame tags.
 pub const TAG_UPLOAD_READY: u8 = 100;
@@ -42,6 +45,8 @@ pub const TAG_DIAGNOSTIC: u8 = 104;
 pub const TAG_COMPLETE: u8 = 105;
 pub const TAG_ERROR: u8 = 106;
 pub const TAG_PROGRESS: u8 = 107;
+pub const TAG_REMOTE_RUN_DONE: u8 = 108;
+pub const TAG_SCENE_CHUNK: u8 = 109;
 
 /// Non-secret summary of one machine preset on a Home cloud provider.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -291,12 +296,44 @@ impl fmt::Display for BrokerError {
 
 impl std::error::Error for BrokerError {}
 
+/// Header for a forwarded in-DC remote `ba run` (`TAG_SUBMIT_REMOTE_RUN`).
+/// Followed by `bundle_len` raw `BRRB0001` bytes and any `ext_bundles`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubmitRemoteRunHeader {
+    pub selection: CloudSelection,
+    pub session: String,
+    pub bundle_len: u64,
+    pub bundle_sha256: [u8; 32],
+    pub ext_bundles: Vec<PackedExtMeta>,
+}
+
+/// Header for a forwarded render against a pinned in-DC `BRSP0001` manifest
+/// (`TAG_SUBMIT_REMOTE_JOB`). Zero scene bytes follow this frame.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubmitRemoteJobHeader {
+    pub selection: CloudSelection,
+    pub scene_label: Option<String>,
+    pub spec: RunSpec,
+    pub pin_bytes: Vec<u8>,
+}
+
+/// Header for a forwarded explicit `--pull-scene` (`TAG_PULL_SCENE`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PullSceneHeader {
+    pub selection: CloudSelection,
+    pub session: String,
+    pub pin_bytes: Vec<u8>,
+}
+
 /// Client -> Home `BCB1` control frame.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RequestFrame {
     ListProviders,
     SubmitJob(Box<SubmitHeader>),
     Cancel,
+    SubmitRemoteRun(Box<SubmitRemoteRunHeader>),
+    SubmitRemoteJob(Box<SubmitRemoteJobHeader>),
+    PullScene(Box<PullSceneHeader>),
 }
 
 /// Home -> Client `BCB1` control frame.
@@ -310,6 +347,10 @@ pub enum ResponseFrame {
     Progress(ProgressInfo),
     Complete(CompleteInfo),
     Error(BrokerError),
+    /// Followed by `len` raw `BRRR0001` bytes with matching `sha256`.
+    RemoteRunDone { len: u64, sha256: [u8; 32] },
+    /// Followed by `len` raw pulled-scene bytes (0 marks end-of-stream).
+    SceneChunk { len: u32 },
 }
 
 /// Format micro-USD as an exact decimal string with 6 fractional digits.
@@ -827,6 +868,21 @@ fn read_run_spec(r: &mut Reader<'_>) -> Result<RunSpec, String> {
     })
 }
 
+/// Encode a [RunSpec] as packed little-endian binary (shared with `BFI1` IPC).
+pub fn encode_run_spec_le(spec: &RunSpec) -> Result<Vec<u8>, String> {
+    let mut w = Writer::new();
+    write_run_spec(&mut w, spec)?;
+    Ok(w.0)
+}
+
+/// Decode a [RunSpec] from packed little-endian binary.
+pub fn decode_run_spec_le(bytes: &[u8]) -> Result<RunSpec, String> {
+    let mut r = Reader::new(bytes);
+    let spec = read_run_spec(&mut r)?;
+    r.finish()?;
+    Ok(spec)
+}
+
 impl RequestFrame {
     pub fn encode(&self) -> Result<Vec<u8>, String> {
         match self {
@@ -847,6 +903,36 @@ impl RequestFrame {
                     w.raw(&b.sha256);
                 }
                 wrap_frame(TAG_SUBMIT_JOB, &w.0)
+            }
+            Self::SubmitRemoteRun(h) => {
+                let mut w = Writer::new();
+                h.selection.write_to(&mut w)?;
+                w.str(&h.session)?;
+                w.u64(h.bundle_len);
+                w.raw(&h.bundle_sha256);
+                w.len(h.ext_bundles.len())?;
+                for b in &h.ext_bundles {
+                    w.str(&b.id)?;
+                    w.str(&b.target)?;
+                    w.u64(b.len);
+                    w.raw(&b.sha256);
+                }
+                wrap_frame(TAG_SUBMIT_REMOTE_RUN, &w.0)
+            }
+            Self::SubmitRemoteJob(h) => {
+                let mut w = Writer::new();
+                h.selection.write_to(&mut w)?;
+                w.opt_str(h.scene_label.as_deref())?;
+                write_run_spec(&mut w, &h.spec)?;
+                w.bytes(&h.pin_bytes)?;
+                wrap_frame(TAG_SUBMIT_REMOTE_JOB, &w.0)
+            }
+            Self::PullScene(h) => {
+                let mut w = Writer::new();
+                h.selection.write_to(&mut w)?;
+                w.str(&h.session)?;
+                w.bytes(&h.pin_bytes)?;
+                wrap_frame(TAG_PULL_SCENE, &w.0)
             }
         }
     }
@@ -890,6 +976,57 @@ impl RequestFrame {
                     scene_len,
                     scene_sha256,
                     ext_bundles,
+                })))
+            }
+            TAG_SUBMIT_REMOTE_RUN => {
+                let mut r = Reader::new(body);
+                let selection = CloudSelection::read_from(&mut r)?;
+                let session = r.str()?;
+                let bundle_len = r.u64()?;
+                let bundle_sha256 = r.array::<32>()?;
+                let ecount = r.count(48)?;
+                let mut ext_bundles = Vec::with_capacity(ecount);
+                for _ in 0..ecount {
+                    ext_bundles.push(PackedExtMeta {
+                        id: r.str()?,
+                        target: r.str()?,
+                        len: r.u64()?,
+                        sha256: r.array::<32>()?,
+                    });
+                }
+                r.finish()?;
+                Ok(Self::SubmitRemoteRun(Box::new(SubmitRemoteRunHeader {
+                    selection,
+                    session,
+                    bundle_len,
+                    bundle_sha256,
+                    ext_bundles,
+                })))
+            }
+            TAG_SUBMIT_REMOTE_JOB => {
+                let mut r = Reader::new(body);
+                let selection = CloudSelection::read_from(&mut r)?;
+                let scene_label = r.opt_str()?;
+                let spec = read_run_spec(&mut r)?;
+                let pin_bytes = r.bytes()?.to_vec();
+                r.finish()?;
+                Ok(Self::SubmitRemoteJob(Box::new(SubmitRemoteJobHeader {
+                    selection,
+                    scene_label,
+                    spec,
+                    pin_bytes,
+                })))
+            }
+            TAG_PULL_SCENE => {
+                let mut r = Reader::new(body);
+                let selection = CloudSelection::read_from(&mut r)?;
+                let session = r.str()?;
+                let pin_bytes = r.bytes()?.to_vec();
+                r.finish()?;
+                Ok(Self::PullScene(Box::new(PullSceneHeader {
+                    selection,
+                    session,
+                    pin_bytes,
                 })))
             }
             _ => Err(format!("unknown BCB1 request tag {tag}")),
@@ -957,6 +1094,17 @@ impl ResponseFrame {
                 w.u8(err.kind.code());
                 w.str(&err.message)?;
                 wrap_frame(TAG_ERROR, &w.0)
+            }
+            Self::RemoteRunDone { len, sha256 } => {
+                let mut w = Writer::new();
+                w.u64(*len);
+                w.raw(sha256);
+                wrap_frame(TAG_REMOTE_RUN_DONE, &w.0)
+            }
+            Self::SceneChunk { len } => {
+                let mut w = Writer::new();
+                w.u32(*len);
+                wrap_frame(TAG_SCENE_CHUNK, &w.0)
             }
         }
     }
@@ -1047,6 +1195,19 @@ impl ResponseFrame {
                 let message = r.str()?;
                 r.finish()?;
                 Ok(Self::Error(BrokerError { kind, message }))
+            }
+            TAG_REMOTE_RUN_DONE => {
+                let mut r = Reader::new(body);
+                let len = r.u64()?;
+                let sha256 = r.array::<32>()?;
+                r.finish()?;
+                Ok(Self::RemoteRunDone { len, sha256 })
+            }
+            TAG_SCENE_CHUNK => {
+                let mut r = Reader::new(body);
+                let len = r.u32()?;
+                r.finish()?;
+                Ok(Self::SceneChunk { len })
             }
             _ => Err(format!("unknown BCB1 response tag {tag}")),
         }

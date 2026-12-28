@@ -124,6 +124,153 @@ impl CloudPermit {
     }
 }
 
+#[cfg(feature = "farm")]
+pub(crate) fn parse_bku1_cloud_permit(raw: &str) -> Result<Option<CloudPermit>, CommandError> {
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    CloudPermit::try_from(raw.to_owned())
+        .map(Some)
+        .map_err(|_| {
+            CommandError::new(
+                ErrorCode::ValidationError,
+                "Invalid cloud permit on binary remote-run request",
+            )
+        })
+}
+
+#[cfg(feature = "farm")]
+pub(crate) fn exec_remote_bin_rpc(
+    engine: &ba_core::dom::NativeEngine,
+    state: &mut ba_commands::SessionState,
+    config: &ba_protocol::BaConfig,
+    call: ba_ui_rpc::binary::Call,
+) -> Result<ba_ui_rpc::binary::Response, CommandError> {
+    use ba_protocol::farm::remote_run::{RemoteRunResult, hex_lower, read_input_bundle_spec};
+    use ba_ui_rpc::binary::{Call, Response as BinResp};
+    use std::path::Path;
+
+    match call {
+        Call::RemoteRun {
+            permit,
+            worker,
+            bundle_path,
+            result_path,
+            ..
+        } => {
+            if !config.farm {
+                return Err(CommandError::new(
+                    ErrorCode::InvalidState,
+                    "Remote Blood execution requires farm support enabled in host config (farm: true).",
+                ));
+            }
+            let cloud_permit = parse_bku1_cloud_permit(&permit)?;
+            if cloud_permit.is_some() && !worker.is_empty() {
+                return Err(CommandError::new(
+                    ErrorCode::ValidationError,
+                    "Cannot combine --worker with a cloud permit.",
+                ));
+            }
+            let _cloud = CloudPermit::enter(cloud_permit);
+            let bpath = Path::new(&bundle_path);
+            let spec = read_input_bundle_spec(bpath).map_err(|e| {
+                CommandError::new(
+                    ErrorCode::InternalError,
+                    format!("Cannot read BRRB0001 input bundle {}: {e}", bpath.display()),
+                )
+            })?;
+            let worker_opt = (!worker.is_empty()).then_some(worker.as_str());
+            let result = ba_commands::render_plan::run_remote_program(
+                &state.session_id,
+                worker_opt,
+                &spec,
+                bpath,
+            )?;
+            let is_ok = match &result {
+                RemoteRunResult::Ok(ok) => {
+                    state.set_remote_scene(engine, ok.pin.clone());
+                    state.command_count += 1;
+                    true
+                }
+                RemoteRunResult::Err(_) => false,
+            };
+            let encoded = result.encode_le().map_err(|e| {
+                CommandError::new(
+                    ErrorCode::InternalError,
+                    format!("Failed to encode BRRR0001 result: {e}"),
+                )
+            })?;
+            std::fs::write(&result_path, &encoded).map_err(|e| {
+                CommandError::new(
+                    ErrorCode::InternalError,
+                    format!("Failed to write BRRR0001 result to {result_path}: {e}"),
+                )
+            })?;
+            Ok(BinResp::RemoteRun {
+                ok: is_ok,
+                result_bytes: encoded.len() as u64,
+            })
+        }
+        Call::PullScene {
+            permit, dest_path, ..
+        } => {
+            if !config.farm {
+                return Err(CommandError::new(
+                    ErrorCode::InvalidState,
+                    "Remote scene pull requires farm support enabled in host config (farm: true).",
+                ));
+            }
+            let pin = state
+                .active_remote_scene(engine)
+                .cloned()
+                .ok_or_else(|| {
+                    CommandError::new(
+                        ErrorCode::InvalidState,
+                        format!(
+                            "Session '{}' has no active pinned remote scene to pull.",
+                            state.session_id
+                        ),
+                    )
+                })?;
+            let cloud_permit = parse_bku1_cloud_permit(&permit)?;
+            let _cloud = CloudPermit::enter(cloud_permit);
+            let (bytes, sha) = ba_commands::render_plan::pull_remote_scene(
+                &state.session_id,
+                &pin,
+                Path::new(&dest_path),
+            )?;
+            Ok(BinResp::PullScene {
+                bytes,
+                sha256_hex: hex_lower(&sha),
+            })
+        }
+        Call::RemoteSceneInfo { .. } => match state.active_remote_scene(engine) {
+            Some(pin) => Ok(BinResp::RemoteSceneInfo {
+                pinned: true,
+                provider: pin.provider.clone(),
+                preset: pin.preset.clone(),
+                volume_id: pin.volume_id.clone(),
+                seeder_hex: pin.seeder_hex(),
+                manifest_hex: pin.manifest_hex(),
+                logical_bytes: pin.logical_bytes,
+            }),
+            None => Ok(BinResp::RemoteSceneInfo {
+                pinned: false,
+                provider: String::new(),
+                preset: String::new(),
+                volume_id: String::new(),
+                seeder_hex: String::new(),
+                manifest_hex: String::new(),
+                logical_bytes: 0,
+            }),
+        },
+        _ => Err(CommandError::new(
+            ErrorCode::ValidationError,
+            "Unsupported remote binary RPC opcode",
+        )),
+    }
+}
+
 struct Upgrade {
     epoch: u64,
     target: String,
@@ -709,6 +856,12 @@ fn handle_msg(actor: &mut Actor, shared: &Shared, msg: ActorMsg) {
                             worker_pid: r.worker_pid,
                             artifact_hash: r.artifact_hash,
                         })
+                    }
+                    #[cfg(feature = "farm")]
+                    call @ (Call::RemoteRun { .. }
+                    | Call::PullScene { .. }
+                    | Call::RemoteSceneInfo { .. }) => {
+                        exec_remote_bin_rpc(&actor.engine, &mut actor.state, &actor.config, call)
                     }
                     _ => Err(CommandError::new(
                         ErrorCode::ValidationError,

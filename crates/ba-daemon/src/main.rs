@@ -54,6 +54,7 @@ fn main() {
         | "--farm-worker"
         | "--farm-admin"
         | "--render-child"
+        | "--remote-run-child"
         | "--farm-verify"),
     ) = first.as_deref().and_then(std::ffi::OsStr::to_str)
     {

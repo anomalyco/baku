@@ -1,12 +1,16 @@
 //! In-memory render membership. A ticket buys a connection and a probe,
 //! never a scene. Only a local, one-shot permit can put members on a run.
-use super::{Access, Home, MAX_PEERS, MAX_RUNS, RunHandle, State};
+use super::{
+    Access, Home, MAX_PEERS, MAX_RUNS, PullSceneHandle, RemoteRunHandle, RunHandle, State,
+};
 use crate::{Hash, Id, Product, invite, random};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use ba_protocol::farm::RunSpec;
+use ba_protocol::farm::remote_run::{RemoteRunSpec, RemoteScenePin};
 use iroh::{EndpointAddr, EndpointId};
 use std::{
     collections::BTreeMap,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 use subtle::ConstantTimeEq;
@@ -773,6 +777,109 @@ impl Home {
             skip_home,
         };
         self.start_scoped(spec, access, self.read_scene(size, source)?)
+    }
+
+    fn take_remote_permit(&self, permit: &str, session: &str) -> Result<Permit> {
+        let mut s = self.lock();
+        if (self.0.upgrading)() {
+            bail!(
+                "broker_upgrading: Home broker is draining for an upgrade; retry once the upgrade completes"
+            );
+        }
+        let Some(p) = identifier(permit).and_then(|id| s.cloud.permits.remove(&id)) else {
+            bail!(
+                "invalid_permit: cloud permit is missing, expired, or already consumed; retry the cloud operation to obtain a fresh permit"
+            );
+        };
+        if p.name != session {
+            bail!("invalid_permit: cloud permit belongs to a different session");
+        }
+        if !p.window.live(self.now(), PERMIT_SECONDS) {
+            bail!(
+                "invalid_permit: cloud permit expired before the remote operation started; retry the cloud operation to obtain a fresh permit"
+            );
+        }
+        if !(self.0.document)(&p.name, p.members.document) {
+            bail!(
+                "invalid_permit: cloud permit is no longer live for this session document; retry the cloud operation"
+            );
+        }
+        Ok(p)
+    }
+
+    pub fn start_cloud_remote_run(
+        &self,
+        session: &str,
+        generation: Option<Id>,
+        permit: &str,
+        spec: &RemoteRunSpec,
+        bundle_path: &Path,
+    ) -> Result<RemoteRunHandle> {
+        let p = self.take_remote_permit(permit, session)?;
+        let access = Access {
+            lan: generation,
+            cloud: Some(p.members),
+            skip_home: true,
+        };
+        self.start_remote_run_op(session, access, None, spec, bundle_path)
+    }
+
+    pub fn start_cloud_pull_scene(
+        &self,
+        session: &str,
+        generation: Option<Id>,
+        permit: &str,
+        pin: &RemoteScenePin,
+        dest_path: PathBuf,
+    ) -> Result<PullSceneHandle> {
+        let p = self.take_remote_permit(permit, session)?;
+        let access = Access {
+            lan: generation,
+            cloud: Some(p.members),
+            skip_home: true,
+        };
+        self.start_pull_scene_op(session, access, pin, dest_path)
+    }
+
+    pub fn start_cloud_remote(
+        &self,
+        mut spec: RunSpec,
+        generation: Option<Id>,
+        permit: &str,
+        pin: &RemoteScenePin,
+    ) -> Result<RunHandle> {
+        let members = {
+            let mut s = self.lock();
+            if (self.0.upgrading)() {
+                bail!(
+                    "broker_upgrading: Home broker is draining for an upgrade; retry once the upgrade completes"
+                );
+            }
+            let Some(p) = identifier(permit).and_then(|id| s.cloud.permits.remove(&id)) else {
+                bail!(
+                    "invalid_permit: cloud permit is missing, expired, or already consumed; retry the cloud render to obtain a fresh permit"
+                );
+            };
+            if let Some(refusal) = p.refusal(self, &s, &spec) {
+                bail!(
+                    "cloud_permit_refused ({}): {}{}",
+                    refusal.reason,
+                    refusal.detail,
+                    refusal
+                        .hint
+                        .map(|h| format!(" — {h}"))
+                        .unwrap_or_default()
+                );
+            }
+            spec.recipe.device = p.members.effective_device(&s, spec.recipe.device, true);
+            p.members
+        };
+        let access = Access {
+            lan: generation,
+            cloud: Some(members),
+            skip_home: true,
+        };
+        self.start_remote_payload(spec, access, pin, None)
     }
 }
 

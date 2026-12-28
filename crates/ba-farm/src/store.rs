@@ -365,6 +365,26 @@ impl Store {
         Ok(None)
     }
 
+    /// Cheap local CAS presence check without reading blob bytes.
+    pub(crate) async fn has_local(&self, chunk: &Chunk) -> bool {
+        if self.ensure_open().is_err() || chunk.len == 0 || chunk.len > CHUNK_SIZE {
+            return false;
+        }
+        let hash = chunk.blake3;
+        let blob = BlobHash::from(hash);
+        let _read = self.write.read().await;
+        let stored = { self.index.lock().await.entries.get(&hash).copied() };
+        match stored {
+            Some(entry) if entry.len == chunk.len => self
+                .stored_size(blob)
+                .await
+                .ok()
+                .flatten()
+                == Some(u64::from(chunk.len)),
+            _ => false,
+        }
+    }
+
     /// Verify and import exactly one chunk durably.
     ///
     /// Already-present chunks are a hit and are not rewritten. The journal

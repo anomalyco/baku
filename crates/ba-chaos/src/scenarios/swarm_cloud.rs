@@ -1486,6 +1486,214 @@ pub fn cloud_only_and_crosscheck_fault(h: &Harness) -> Result<Value> {
     }))
 }
 
+/// G10 (`cloud_in_dc_remote_run`):
+/// Three ephemeral cloud workers run a one-shot in-DC `ba run --cloud-only`
+/// (packed Blood script bundle -> baked scene + BASIM001 pinned in worker CAS)
+/// and render 3 frames back through the pinned manifest. Verifies valid
+/// non-black PNGs, zero Home bake bytes in both directions, zero Home render
+/// scene bytes, active pod-to-pod transfer, and fail-closed behavior without
+/// any live worker.
+pub fn cloud_in_dc_remote_run(h: &Harness) -> Result<Value> {
+    let env = IsolatedHome::new(h, "ba-g10-", "CPU", false, false)?;
+    let frames = 3u32;
+    let (width, height) = (128u32, 96u32);
+    let work = env.base.join("assets/g10");
+    fs::create_dir_all(&work)?;
+    let script = work.join("remote_scene.blood");
+    fs::write(&script, crate::workloads::synthetic_blood(frames))?;
+    let script_str = script.to_string_lossy().into_owned();
+
+    let issue_cloud_invite = || -> Result<(String, String)> {
+        let raw = env.admin_ok(&["invite", "chaos", "600"])?;
+        let parsed: Value = serde_json::from_str(raw.trim()).context("parse cloud invite JSON")?;
+        let id = parsed["id"]
+            .as_str()
+            .context("invite missing id")?
+            .to_owned();
+        let token = parsed["token"]
+            .as_str()
+            .context("invite missing token")?
+            .to_owned();
+        Ok((id, token))
+    };
+    let wait_invite_idle = |invite_id: &str| -> Result<()> {
+        let until = Instant::now() + Duration::from_secs(30);
+        loop {
+            env.check()?;
+            let state = env.admin_ok(&["inspect", invite_id])?;
+            if state.trim() == "idle" {
+                return Ok(());
+            }
+            ensure!(
+                Instant::now() < until,
+                "ephemeral cloud invite {invite_id} stayed {}",
+                state.trim()
+            );
+            env.pause(Duration::from_millis(100))?;
+        }
+    };
+
+    // Fail closed with a valid invite but zero live workers: no Home fallback,
+    // no output frames.
+    let (dead_id, _dead_tok) = issue_cloud_invite()?;
+    env.admin_ok(&["health", &dead_id, "terminated"])?;
+    let fail_out = h.root.join("g10-fail-closed");
+    let failed = env.ba_session(
+        "chaos",
+        &[
+            "run",
+            &script_str,
+            "--invite",
+            &dead_id,
+            "--cloud-only",
+            "--frame_start",
+            "1",
+            "--frame_end",
+            &frames.to_string(),
+            "--width",
+            &width.to_string(),
+            "--height",
+            &height.to_string(),
+            "--samples",
+            "2",
+            "--out_dir",
+            &fail_out.to_string_lossy(),
+        ],
+        &[],
+    )?;
+    ensure!(
+        !failed.success,
+        "cloud-only ba run without live workers unexpectedly succeeded"
+    );
+    ensure!(
+        !fail_out.exists()
+            || !fs::read_dir(&fail_out)?
+                .flatten()
+                .any(|e| e.path().extension().is_some_and(|x| x == "png")),
+        "fail-closed cloud-only ba run leaked PNG frames"
+    );
+
+    let mut ids = Vec::new();
+    let mut workers = Vec::new();
+    for _ in 0..3 {
+        let (id, token) = issue_cloud_invite()?;
+        let worker = EphemeralCloudWorker::spawn(&env.daemon_bin, "CPU", id.clone(), &token)?;
+        wait_invite_idle(&id)?;
+        ids.push(id);
+        workers.push(worker);
+    }
+
+    let out_dir = h.root.join("g10-out");
+    let invites_csv = ids.join(",");
+    let receipt = env.ba_session(
+        "chaos",
+        &[
+            "run",
+            &script_str,
+            "--invite",
+            &invites_csv,
+            "--cloud-only",
+            "--frame_start",
+            "1",
+            "--frame_end",
+            &frames.to_string(),
+            "--width",
+            &width.to_string(),
+            "--height",
+            &height.to_string(),
+            "--samples",
+            "2",
+            "--out_dir",
+            &out_dir.to_string_lossy(),
+        ],
+        &[],
+    )?;
+    ensure!(
+        receipt.success,
+        "three-pod in-DC remote ba run failed ({:?}): {}",
+        receipt.status_code,
+        redact_diagnostic(&receipt.stdout, &receipt.stderr)
+    );
+    let run_json: Value =
+        serde_json::from_str(&receipt.stdout).context("invalid remote ba run JSON receipt")?;
+    ensure!(
+        run_json["ok"] == true && run_json["remote"] == true,
+        "remote ba run receipt not ok/remote: {run_json}"
+    );
+    ensure!(
+        run_json
+            .pointer("/sequence/frames_rendered")
+            .and_then(Value::as_u64)
+            == Some(u64::from(frames)),
+        "remote ba run did not render {frames} frames: {run_json}"
+    );
+    let hashes = audit_png_sequence(&out_dir, frames, width, height)?;
+    for idx in 1..=frames {
+        let img = image::open(out_dir.join(format!("frame_{idx:04}.png")))?.into_rgb8();
+        ensure!(
+            img.pixels().any(|p| p[0].max(p[1]).max(p[2]) > 8),
+            "frame {idx} is black"
+        );
+    }
+
+    let home_bake_bytes_sent = run_json["home_bake_bytes_sent"]
+        .as_u64()
+        .context("receipt missing home_bake_bytes_sent")?;
+    let home_bake_bytes_recv = run_json["home_bake_bytes_recv"]
+        .as_u64()
+        .context("receipt missing home_bake_bytes_recv")?;
+    ensure!(
+        home_bake_bytes_sent == 0 && home_bake_bytes_recv == 0,
+        "Home bake bytes must be zero in both directions, got sent={home_bake_bytes_sent} recv={home_bake_bytes_recv}"
+    );
+
+    env.pause(Duration::from_millis(250))?;
+    let snap = env.status_snapshot()?;
+    let job = snap["jobs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|j| j["session"] == "chaos" && j["total"] == frames && j["stage"] == "complete")
+        .with_context(|| format!("missing completed in-DC run in status snapshot: {snap}"))?;
+    let home_scene_bytes_sent = job["home_scene_bytes_sent"]
+        .as_u64()
+        .context("status job missing home_scene_bytes_sent")?;
+    let peer_bytes_transferred = job["peer_bytes_transferred"]
+        .as_u64()
+        .context("status job missing peer_bytes_transferred")?;
+    ensure!(
+        home_scene_bytes_sent == 0,
+        "Home render scene bytes sent must be zero, got {home_scene_bytes_sent}"
+    );
+    ensure!(
+        peer_bytes_transferred > 0,
+        "expected pod-to-pod transfer during pinned in-DC render, got 0"
+    );
+
+    for worker in &mut workers {
+        worker.kill_abruptly();
+    }
+    for id in &ids {
+        let _ = env.admin_ok(&["health", id, "terminated"]);
+    }
+
+    Ok(json!({
+        "fail_closed_without_workers": true,
+        "workers": ids.len(),
+        "frames_audited": hashes.len(),
+        "width": width,
+        "height": height,
+        "home_bake_bytes_sent": home_bake_bytes_sent,
+        "home_bake_bytes_recv": home_bake_bytes_recv,
+        "home_scene_bytes_sent": home_scene_bytes_sent,
+        "peer_bytes_transferred": peer_bytes_transferred,
+        "logical_bytes": run_json["logical_bytes"].as_u64().unwrap_or(0),
+        "cas_new_bytes": run_json["cas_new_bytes"].as_u64().unwrap_or(0),
+        "cas_reused_bytes": run_json["cas_reused_bytes"].as_u64().unwrap_or(0),
+        "input_bytes_uploaded": run_json["input_bytes_uploaded"].as_u64().unwrap_or(0),
+        "sha256": hashes,
+    }))
+}
 /// G3 (`high_rtt_bdp_and_ttl_renewal`):
 /// Routes worker QUIC links through a 380 ms RTT (`350-420 ms`) bidirectional
 /// UDP delay and uplink bandwidth shaper, verifying:

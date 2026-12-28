@@ -131,6 +131,7 @@ pub struct Job {
     pub frames: Arc<[Frame]>,
     pub calibration: Vec<(Hash, u32, u8, bool)>,
     pub home_bytes_sent: u64,
+    pub home_scene_bytes_sent: u64,
     pub peer_bytes_transferred: u64,
     pub cache_hit_bytes: u64,
     pub fluid_sample_bytes: u64,
@@ -165,6 +166,7 @@ impl Job {
                 })
                 .collect(),
             home_bytes_sent: r.input,
+            home_scene_bytes_sent: r.home_scene_bytes_sent,
             peer_bytes_transferred: r.peer_bytes,
             cache_hit_bytes: r.hits,
             fluid_sample_bytes: r.sample_bytes,

@@ -1573,6 +1573,8 @@ fn run_inner(
         .with_details(rollback_details(restore_err)));
     }
     if edited {
+        #[cfg(feature = "farm")]
+        ctx.state.clear_remote_scene();
         ctx.state.dirty = true;
         ctx.state.producer_generation = ctx.state.producer_generation.wrapping_add(1);
         ctx.state.script_touch_epoch = ctx.state.script_touch_epoch.wrapping_add(1);

@@ -212,6 +212,19 @@ pub fn cli_subcmd(verb: &str, globals: &Globals, args: &[String]) -> Result<i32,
                 err.exit
             }
         }
+        "farm_frame" => {
+            #[cfg(feature = "farm")]
+            {
+                cloud::frame(globals, args)
+            }
+            #[cfg(not(feature = "farm"))]
+            {
+                let err = CliError::unknown_command("farm_frame (built without farm support)");
+                out::print_error(&err, globals.pretty);
+                err.exit
+            }
+        }
+        "run" => run_cmd::run(globals, args),
         "mcp" => match args::parse_mcp_args(args) {
             Ok(mcp_args) => run_mcp(globals, mcp_args),
             Err(error) => {
@@ -1027,6 +1040,12 @@ fn dispatch(argv: &[String]) -> i32 {
             if !globals.native_strict && cmd == "render.sequence" && cloud::selected(&args) =>
         {
             cloud::sequence(&globals, &args)
+        }
+        #[cfg(feature = "farm")]
+        Invocation::Run { cmd, args }
+            if !globals.native_strict && cmd == "render.frame" && cloud::selected(&args) =>
+        {
+            cloud::frame(&globals, &args)
         }
         Invocation::Mcp(args) => run_mcp(&globals, args),
         Invocation::RunScript(args) => run_cmd::run(&globals, &args),

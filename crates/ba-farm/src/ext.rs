@@ -1216,17 +1216,27 @@ impl ExtTail {
 /// truncate `staged_path` back to the exact original scene bytes, and return
 /// the cached extension directories to prepend to `BA_EXTENSIONS_DIR`.
 pub fn strip_and_install_envelope(staged_path: &Path, cache_root: &Path) -> Result<Vec<PathBuf>> {
+    Ok(strip_and_install_envelope_with_bundles(staged_path, cache_root)?.0)
+}
+
+/// Like [`strip_and_install_envelope`], and also returns the verified
+/// [`PackedBundle`]s extracted from the `BAEXTE01` trailer so the producer
+/// worker can re-append them onto a newly sealed scene for sibling pods.
+pub fn strip_and_install_envelope_with_bundles(
+    staged_path: &Path,
+    cache_root: &Path,
+) -> Result<(Vec<PathBuf>, Vec<Arc<PackedBundle>>)> {
     let mut file = File::open(staged_path)
         .with_context(|| format!("opening staged scene {}", staged_path.display()))?;
     let file_len = file.metadata()?.len();
     if file_len < 12 {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
     file.seek(SeekFrom::End(-12))?;
     let mut trailer = [0u8; 12];
     file.read_exact(&mut trailer)?;
     if &trailer[4..12] != ENVELOPE_MAGIC {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
     let index_len = u32::from_le_bytes(trailer[0..4].try_into().unwrap()) as u64;
     let index_start = file_len
@@ -1269,17 +1279,25 @@ pub fn strip_and_install_envelope(staged_path: &Path, cache_root: &Path) -> Resu
     ensure!(r.0.is_empty(), "trailing bytes in BAEXTE01 index");
 
     let mut dirs = Vec::with_capacity(entries.len());
+    let mut bundles = Vec::with_capacity(entries.len());
     for (id, blake3, offset, len) in entries {
-        if let Some(dest) = find_cached_ext_dir(cache_root, &id, &blake3) {
-            dirs.push(dest);
-            continue;
-        }
         let len_usize = usize::try_from(len).context("BAEXTE01 bundle too large for memory")?;
         let mut buf = vec![0u8; len_usize];
         file.seek(SeekFrom::Start(offset))?;
         file.read_exact(&mut buf)?;
-        let installed = unpack_and_cache(cache_root, &id, blake3, &buf)?;
+        let parsed = parse_bundle(buf)
+            .with_context(|| format!("verifying BAEXTE01 bundle '{id}'"))?;
+        ensure!(
+            parsed.id == id && parsed.blake3 == blake3,
+            "BAEXTE01 bundle identity mismatch for '{id}'"
+        );
+        let installed = if let Some(dest) = find_cached_ext_dir(cache_root, &id, &blake3) {
+            dest
+        } else {
+            unpack_and_cache(cache_root, &id, blake3, parsed.bytes.as_slice())?
+        };
         dirs.push(installed);
+        bundles.push(Arc::new(parsed));
     }
     drop(file);
 
@@ -1289,7 +1307,31 @@ pub fn strip_and_install_envelope(staged_path: &Path, cache_root: &Path) -> Resu
         .with_context(|| format!("truncating staged scene {}", staged_path.display()))?;
     trunc.set_len(scene_len)?;
     trunc.sync_all()?;
-    Ok(dirs)
+    Ok((dirs, bundles))
+}
+
+/// Append a streaming `BAEXTE01` extension envelope to `scene_path` and sync
+/// the file. Returns the resulting total file length (unchanged when empty).
+pub fn append_envelope_to_file(scene_path: &Path, bundles: &[Arc<PackedBundle>]) -> Result<u64> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(scene_path)
+        .with_context(|| format!("opening sealed scene {}", scene_path.display()))?;
+    let scene_len = file.metadata()?.len();
+    if bundles.is_empty() {
+        return Ok(scene_len);
+    }
+    let tail = ExtTail::build(scene_len, bundles)?;
+    file.seek(SeekFrom::End(0))?;
+    for index in 0..tail.chunks.len() {
+        file.write_all(tail.leaf(index)?)?;
+    }
+    file.flush()?;
+    file.sync_all()?;
+    scene_len
+        .checked_add(tail.total_len)
+        .context("BAEXTE01 envelope length overflow")
 }
 
 /// Options controlling the 5-step automatic extension resolver.

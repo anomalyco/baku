@@ -47,6 +47,9 @@
 //! 1f HostCaps          reserved (0x1f/0x9f) for direct libba_ffi capability probe on shared-library ba-daemon.
 //! 20..27 EditPeers, EditListProjects, EditSnapshot, EditFrame, EditApply,
 //! EditBuild, EditBuildStatus, EditPeerNames; a0..a7 replies. See REMOTE-EDIT.md.
+//! 31 RemoteRun        s permit:str worker:str bundle_path:str result_path:str (local socket only; reply b1)
+//! 32 PullScene        s permit:str dest_path:str (local socket only; reply b2)
+//! 33 RemoteSceneInfo  s (reply b3)
 //! 30 FarmWatch empty; replies b0, 80 on error. A Blood client on a
 //! paired worker writes watch.sock.cap (32 raw bytes), then BKU1 with flag
 //! 2 + peer:str (full Home ID or local alias). The local broker strips the

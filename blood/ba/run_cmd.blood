@@ -611,9 +611,68 @@ fn compile_for_host(
     }
 }
 
+fn flag_name(arg: str) -> str {
+    match split_once_byte(arg, 61) {
+        .Some(kv) => kv.0,
+        .None => arg.clone(),
+    }
+}
+
+/// True when `ba run` should delegate directly to the shared Rust runner
+/// (cloud/remote execution or extended sequence flags) so remote `--cloud-only`
+/// and `--worker` runs compile and bake on the worker instead of Home.
+pub fn run_uses_host_bridge(args: Vec<str>) -> bool {
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--" {
+            break
+        }
+        let name = flag_name(a)
+        if name == "--provider"
+            || name == "--cloud-only"
+            || name == "--invite"
+            || name == "--cloud-image"
+            || name == "--cloud-region"
+            || name == "--region"
+            || name == "--cloud-volume"
+            || name == "--volume-id"
+            || name == "--volume-mount"
+            || name == "--keep-warm"
+            || name == "--max-usd"
+            || name == "--force-cloud"
+            || name == "--dry-run"
+            || name == "--count"
+            || name == "--worker"
+            || name == "--remote-run"
+            || name == "--pull-scene"
+            || name == "--ext-source"
+            || name == "--bake-actors"
+            || name == "--frame_start"
+            || name == "--frame-start"
+            || name == "--frame_end"
+            || name == "--frame-end"
+            || name == "--out_dir"
+            || name == "--width"
+            || name == "--height"
+            || name == "--file_format"
+            || name == "--file-format"
+            || name == "--film_transparent"
+            || name == "--film-transparent"
+        {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
 pub fn exec_run(g: Globals, args: Vec<str>) -> i32
     needs { ba_bridge.Bridge, std.sys.Fs, std.sys.Env, std.sys.Stdio }
 {
+    if run_uses_host_bridge(args) {
+        return exec_subcmd(g, "run", args)
+    }
     let t_all = rt_monotonic_ns()
     let globals_bsl = globals_to_bsl(g)
 

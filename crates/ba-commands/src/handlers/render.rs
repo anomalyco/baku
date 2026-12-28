@@ -44,7 +44,7 @@ use views::{View, ViewCamera};
 // that renders this actor's slices. Only compiled with the feature; it does nothing unless the
 // session turns `config.farm` on and a client is installed.
 #[cfg(feature = "farm")]
-mod farm;
+pub(crate) mod farm;
 #[cfg(feature = "farm")]
 pub use farm::render_farm_unit;
 
@@ -300,7 +300,7 @@ fn admit_render(eng: &NativeEngine, engine: Option<&str>) -> Result<(), CommandE
 // Parameter helpers
 // --------------------------------------------------------------------------- //
 
-fn get_i32(params: &Value, key: &str) -> Result<Option<i32>, CommandError> {
+pub(crate) fn get_i32(params: &Value, key: &str) -> Result<Option<i32>, CommandError> {
     match params.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(v) => v
@@ -335,7 +335,7 @@ fn get_f64(params: &Value, key: &str) -> Result<Option<f64>, CommandError> {
     }
 }
 
-fn get_bool(params: &Value, key: &str) -> Result<Option<bool>, CommandError> {
+pub(crate) fn get_bool(params: &Value, key: &str) -> Result<Option<bool>, CommandError> {
     match params.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(v) => v.as_bool().map(Some).ok_or_else(|| {
@@ -352,7 +352,7 @@ fn get_out_param(params: &Value) -> Result<Option<&str>, CommandError> {
     get_str(params, "path")
 }
 
-fn get_str<'a>(params: &'a Value, key: &str) -> Result<Option<&'a str>, CommandError> {
+pub(crate) fn get_str<'a>(params: &'a Value, key: &str) -> Result<Option<&'a str>, CommandError> {
     match params.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(v) => v.as_str().map(Some).ok_or_else(|| {
@@ -956,26 +956,26 @@ fn timing_fields(timing: Option<FrameTiming>) -> (Value, Value, Value) {
 // RNA helpers (all state access goes through the C ABI, no Python)
 // --------------------------------------------------------------------------- //
 
-fn rna_i32(eng: &NativeEngine, path: &str) -> Option<i32> {
+pub(crate) fn rna_i32(eng: &NativeEngine, path: &str) -> Option<i32> {
     eng.rna_get_json(path)
         .ok()
         .and_then(|s| serde_json::from_str::<i64>(&s).ok())
         .and_then(|v| i32::try_from(v).ok())
 }
 
-fn rna_f64(eng: &NativeEngine, path: &str) -> Option<f64> {
+pub(crate) fn rna_f64(eng: &NativeEngine, path: &str) -> Option<f64> {
     eng.rna_get_json(path)
         .ok()
         .and_then(|s| serde_json::from_str::<f64>(&s).ok())
 }
 
-fn rna_bool(eng: &NativeEngine, path: &str) -> Option<bool> {
+pub(crate) fn rna_bool(eng: &NativeEngine, path: &str) -> Option<bool> {
     eng.rna_get_json(path)
         .ok()
         .and_then(|s| serde_json::from_str::<bool>(&s).ok())
 }
 
-fn rna_str(eng: &NativeEngine, path: &str) -> Option<String> {
+pub(crate) fn rna_str(eng: &NativeEngine, path: &str) -> Option<String> {
     eng.rna_get_json(path)
         .ok()
         .and_then(|s| serde_json::from_str::<String>(&s).ok())
@@ -987,7 +987,7 @@ fn object_type(eng: &NativeEngine, name: &str) -> Option<&'static str> {
     Some(ObjectType::from_raw(value.int("type") as i16).as_str())
 }
 
-fn set_format(eng: &mut NativeEngine, format: &str) -> Result<(), CommandError> {
+pub(crate) fn set_format(eng: &mut NativeEngine, format: &str) -> Result<(), CommandError> {
     if !ALLOWED_FORMATS.contains(&format) && format != TGA_FORMAT {
         return Err(invalid(
             format!("Unsupported file_format '{format}'"),
@@ -3335,7 +3335,7 @@ fn write_bytes(path: &Path, data: &[u8]) -> Result<(), CommandError> {
 // --------------------------------------------------------------------------- //
 
 #[derive(Clone, Debug)]
-struct RgbaImage {
+pub(crate) struct RgbaImage {
     width: u32,
     height: u32,
     /// Row-major RGBA8, top-down.
@@ -4402,6 +4402,10 @@ fn stage_overlay(ctx: &mut CommandContext<'_>, frame: i32) -> Result<(), Command
 /// outputs are re-encoded from raw pixels so the preview and stats need no extra render; other
 /// formats are written by Blender directly.
 pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
+    #[cfg(feature = "farm")]
+    if ctx.state.active_remote_scene(ctx.engine).is_some() {
+        return handle_frame_remote_pinned(ctx, params);
+    }
     let checkpoint = ctx.engine.checkpoint();
     let prev_overlay_state = ctx
         .state
@@ -7530,6 +7534,16 @@ pub fn preflight_farm_sequence_with_targets(
     cloud_only: bool,
     extra_targets: &[String],
 ) -> Result<Value, CommandError> {
+    if let Some(pin) = ctx.state.active_remote_scene(ctx.engine).cloned() {
+        return preflight_farm_sequence_remote_pinned(
+            ctx,
+            params,
+            require_gpu,
+            cloud_only,
+            extra_targets,
+            &pin,
+        );
+    }
     let checkpoint = ctx.engine.checkpoint();
     let prev_overlay = ctx
         .state
@@ -7833,6 +7847,16 @@ fn active_renderer_gpu(state: &Value) -> Option<ba_protocol::farm::Device> {
 }
 
 fn sequence_frames(eng: &NativeEngine, params: &Value) -> Result<(Vec<i32>, i32), CommandError> {
+    let scene_start = rna_i32(eng, "scene.frame_start").unwrap_or(1);
+    let scene_end = rna_i32(eng, "scene.frame_end").unwrap_or(250);
+    resolved_sequence_frames(scene_start, scene_end, params)
+}
+
+fn resolved_sequence_frames(
+    scene_start: i32,
+    scene_end: i32,
+    params: &Value,
+) -> Result<(Vec<i32>, i32), CommandError> {
     if let Some(raw) = params.get("frames").filter(|v| !v.is_null()) {
         for key in ["frame_start", "frame_end", "frame_step"] {
             if params.get(key).is_some_and(|v| !v.is_null()) {
@@ -7870,8 +7894,6 @@ fn sequence_frames(eng: &NativeEngine, params: &Value) -> Result<(Vec<i32>, i32)
         }
         return Ok((set.into_iter().collect(), 1));
     }
-    let scene_start = rna_i32(eng, "scene.frame_start").unwrap_or(1);
-    let scene_end = rna_i32(eng, "scene.frame_end").unwrap_or(250);
     let frame_start = get_i32(params, "frame_start")?.unwrap_or(scene_start);
     let frame_end = get_i32(params, "frame_end")?.unwrap_or(scene_end);
     check_range("frame_start", frame_start, -MAX_FRAME, MAX_FRAME)?;
@@ -8045,7 +8067,13 @@ pub fn render_sequence_binary(
     ctx: &mut CommandContext<'_>,
     req: &BinaryRenderSequenceReq,
 ) -> Result<BinaryRenderSequenceReply, CommandError> {
-    check_scene_guard(ctx.engine, req.scene.as_deref())?;
+    #[cfg(feature = "farm")]
+    let remote_pinned = ctx.state.active_remote_scene(ctx.engine).is_some();
+    #[cfg(not(feature = "farm"))]
+    let remote_pinned = false;
+    if !remote_pinned {
+        check_scene_guard(ctx.engine, req.scene.as_deref())?;
+    }
     let (engine_name, wireframe) = bin_engine(req.engine)?;
     let device_name = bin_device_str(req.device)?;
     let format = bin_format(req.file_format)?;
@@ -8111,21 +8139,30 @@ pub fn render_sequence_binary(
         );
     }
     let params = Value::Object(map);
-    let checkpoint = ctx.engine.checkpoint();
-    let cur_engine = rna_str(ctx.engine, "scene.render.engine").unwrap_or_default();
-    if cur_engine != engine_name
-        && let Err(e) = ctx.engine.rna_set_str("scene.render.engine", engine_name)
-    {
-        let _ = ctx.engine.restore(&checkpoint);
-        return Err(map_err(e));
-    }
     let mut outcome_slot: Option<SequenceOutcome> = None;
-    let res = render_console::run_with_chunks(|console| {
-        let (val, outcome) = render_sequence_inner(ctx, &params, console, req.use_cache)?;
-        outcome_slot = Some(outcome);
-        Ok(val)
-    });
-    let _ = ctx.engine.restore(&checkpoint);
+    let res = if remote_pinned {
+        render_console::run_with_chunks(|console| {
+            let (val, outcome) = render_sequence_inner(ctx, &params, console, req.use_cache)?;
+            outcome_slot = Some(outcome);
+            Ok(val)
+        })
+    } else {
+        let checkpoint = ctx.engine.checkpoint();
+        let cur_engine = rna_str(ctx.engine, "scene.render.engine").unwrap_or_default();
+        if cur_engine != engine_name
+            && let Err(e) = ctx.engine.rna_set_str("scene.render.engine", engine_name)
+        {
+            let _ = ctx.engine.restore(&checkpoint);
+            return Err(map_err(e));
+        }
+        let res = render_console::run_with_chunks(|console| {
+            let (val, outcome) = render_sequence_inner(ctx, &params, console, req.use_cache)?;
+            outcome_slot = Some(outcome);
+            Ok(val)
+        });
+        let _ = ctx.engine.restore(&checkpoint);
+        res
+    };
     res?;
     let outcome = outcome_slot
         .ok_or_else(|| CommandError::new(ErrorCode::InternalError, "missing sequence outcome"))?;
@@ -8145,7 +8182,13 @@ pub fn render_frame_binary(
     ctx: &mut CommandContext<'_>,
     req: &BinaryRenderFrameReq,
 ) -> Result<BinaryRenderFrameReply, CommandError> {
-    check_scene_guard(ctx.engine, req.scene.as_deref())?;
+    #[cfg(feature = "farm")]
+    let remote_pinned = ctx.state.active_remote_scene(ctx.engine).is_some();
+    #[cfg(not(feature = "farm"))]
+    let remote_pinned = false;
+    if !remote_pinned {
+        check_scene_guard(ctx.engine, req.scene.as_deref())?;
+    }
     let (engine_name, wireframe) = bin_engine(req.engine)?;
     let device_name = bin_device_str(req.device)?;
     let format = bin_format(req.file_format)?;
@@ -8155,7 +8198,7 @@ pub fn render_frame_binary(
     let _preview_beauty_exr = PreviewBeautyExrGuard::apply(is_preview);
     let _preview_device =
         PreviewDeviceGuard::apply(is_preview.then(|| bin_preview_device(req.device)));
-    if req.use_cache && ba_frames::Store::from_env().is_some() {
+    if !remote_pinned && req.use_cache && ba_frames::Store::from_env().is_some() {
         let cache_dir = || {
             ctx.state
                 .scratch_dir
@@ -8309,7 +8352,7 @@ fn apply_sequence_engine_override(
 }
 
 #[cfg(feature = "farm")]
-fn persist_live_sim_sources(ctx: &mut CommandContext<'_>) -> Result<(), CommandError> {
+pub(crate) fn persist_live_sim_sources(ctx: &mut CommandContext<'_>) -> Result<(), CommandError> {
     super::blood::persist_sim_sources(ctx.engine, ctx.state).map_err(|err| {
         CommandError::new(
             ErrorCode::InternalError,
@@ -8324,6 +8367,10 @@ fn render_sequence(
     params: &Value,
     console: &mut render_console::Console,
 ) -> Result<Value, CommandError> {
+    #[cfg(feature = "farm")]
+    if ctx.state.active_remote_scene(ctx.engine).is_some() {
+        return render_sequence_inner(ctx, params, console, true).map(|(v, _)| v);
+    }
     if (ctx.state.blood_scene.as_ref()).is_some_and(|bs| bs.overlay.has_garments()) {
         return Err(CommandError::new(
             ErrorCode::InvalidState,
@@ -8347,6 +8394,821 @@ fn render_sequence(
     result
 }
 
+#[cfg(feature = "farm")]
+fn frame_rate_remote(
+    params: &Value,
+    meta_fps: f32,
+) -> Result<(i32, f32), CommandError> {
+    if let Some(fps) = get_i32(params, "fps")? {
+        return Ok((check_range("fps", fps, 1, FPS_MAX)?, 1.0));
+    }
+    let rate = if meta_fps.is_finite() && meta_fps > 0.0 {
+        meta_fps
+    } else {
+        24.0
+    };
+    let fps = rate.round().max(1.0) as i32;
+    let base = if rate > 0.0 { fps as f32 / rate } else { 1.0 };
+    Ok((fps, base))
+}
+
+#[cfg(feature = "farm")]
+fn reject_remote_passes(params: &Value, pin: &ba_protocol::farm::remote_run::RemoteScenePin) -> Result<bool, CommandError> {
+    let parsed = get_passes_param(params)?;
+    if parsed.is_some() {
+        return Err(CommandError::new(
+            ErrorCode::InvalidState,
+            format!(
+                "Pinned remote scene '{}': 'passes' is baked into the sealed remote scene and cannot be overridden here.",
+                pin.manifest_hex()
+            ),
+        )
+        .with_hint(
+            "Re-run the scene with `ba run ... --cloud-only --passes ...` (or a warm edit `ba run - --session S ... --passes ...`) so the sealed remote scene carries the requested AOV passes.",
+        )
+        .with_details(json!({"reason": "remote_passes_override"})));
+    }
+    Ok(true)
+}
+
+#[cfg(feature = "farm")]
+fn frame_files_remote(
+    ctx: &CommandContext<'_>,
+    params: &Value,
+    pin: &ba_protocol::farm::remote_run::RemoteScenePin,
+) -> Result<FrameFiles, CommandError> {
+    let frame = get_i32(params, "frame")?.unwrap_or(pin.meta.frame_start);
+    check_range("frame", frame, -MAX_FRAME, MAX_FRAME)?;
+    crate::handlers::render::farm::validate_remote_frames(pin, &[frame])?;
+    let format = crate::handlers::render::farm::remote_file_format(params, pin)?;
+    let format = format.as_str().to_owned();
+    if !ALLOWED_FORMATS.contains(&format.as_str()) {
+        return Err(invalid(
+            format!("Unsupported file_format '{format}'"),
+            format!("Pass file_format, one of: {}.", ALLOWED_FORMATS.join(", ")),
+        ));
+    }
+    let out = resolve_output(
+        get_out_param(params)?,
+        "frame",
+        frame,
+        &format,
+        &ctx.state.scratch_dir,
+    );
+    check_still_path(&out, &format)?;
+    let reference = get_str(params, "reference")?.map(abs_path);
+    if let Some(path) = &reference {
+        if out
+            .ancestors()
+            .any(|dir| dir.ends_with("..") && !dir.is_dir())
+        {
+            return Err(invalid(
+                "Cannot check the reference through an unresolved '..' in the output path.",
+                "Use a direct path to a different output file.",
+            ));
+        }
+        let missing = |error: String| {
+            CommandError::new(ErrorCode::NotFound, format!("reference: {error}"))
+                .with_hint("Pass the path of a PNG or JPEG image to compare the render with.")
+        };
+        if path == &out
+            || (out
+                .try_exists()
+                .map_err(|e| io_err(e.to_string(), "Check the output path."))?
+                && ba_supervisor::liveness::locked_at(
+                    &std::fs::File::open(path)
+                        .map_err(|e| missing(format!("{}: {e}", path.display())))?,
+                    &out,
+                ))
+        {
+            return Err(invalid(
+                "The render output would overwrite its reference image.",
+                "Choose a different output path.",
+            ));
+        }
+        ba_imaging::image_dimensions(path).map_err(missing)?;
+    }
+    Ok(FrameFiles {
+        frame,
+        format,
+        out,
+        reference,
+    })
+}
+
+#[cfg(feature = "farm")]
+fn render_sequence_remote(
+    ctx: &mut CommandContext<'_>,
+    params: &Value,
+    _console: &mut render_console::Console,
+    pin: ba_protocol::farm::remote_run::RemoteScenePin,
+) -> Result<(Value, SequenceOutcome), CommandError> {
+    let started = Instant::now();
+    let format = farm::remote_file_format(params, &pin)?;
+    let _film_transparent = farm::remote_film_transparent(params, &pin)?;
+    let _ = reject_remote_passes(params, &pin)?;
+    if format.is_exr() && get_str(params, "encode_mp4")?.is_some_and(|s| !s.is_empty()) {
+        return Err(invalid(
+            "'encode_mp4' requires file_format PNG",
+            "Omit encode_mp4 when rendering OPEN_EXR or OPEN_EXR_MULTILAYER plates.",
+        ));
+    }
+    if let Some(cam) = get_str(params, "camera")? {
+        return Err(CommandError::new(
+            ErrorCode::InvalidState,
+            format!(
+                "Camera override '{cam}' is not supported for a pinned remote scene; the sealed scene renders through its own camera."
+            ),
+        )
+        .with_hint("Set scene.camera in `ba run ... --cloud-only` before sealing the remote scene."));
+    }
+    let (frames, step) =
+        resolved_sequence_frames(pin.meta.frame_start, pin.meta.frame_end, params)?;
+    farm::validate_remote_frames(&pin, &frames)?;
+    let out_dir_raw = get_str(params, "out_dir")?.unwrap_or("");
+    if out_dir_raw.is_empty() {
+        return Err(invalid(
+            "'out_dir' is required for render.sequence",
+            "Pass e.g. {\"out_dir\": \"/tmp/shot\"} to receive frame_####.png files.",
+        ));
+    }
+    let out_dir = abs_path(out_dir_raw);
+    let audio = match get_str(params, "audio")? {
+        None => None,
+        Some(_) if get_str(params, "encode_mp4")?.is_none_or(str::is_empty) => {
+            return Err(invalid(
+                "'audio' is muxed into the encode_mp4 video, which is not requested",
+                "Pass encode_mp4 too, e.g. {\"encode_mp4\": \"shot.mp4\", \"audio\": \"music.wav\"}.",
+            ));
+        }
+        Some(raw) => {
+            let path = abs_path(raw);
+            if !path.is_file() {
+                return Err(CommandError::new(
+                    ErrorCode::NotFound,
+                    format!("Audio file not found: {}", path.display()),
+                )
+                .with_hint("Pass an existing audio file (WAV, FLAC, MP3, AAC, ...)."));
+            }
+            Some(path)
+        }
+    };
+    std::fs::create_dir_all(&out_dir).map_err(|e| {
+        io_err(
+            format!(
+                "Could not create output directory {}: {}",
+                out_dir.display(),
+                e
+            ),
+            "Check that the path is writable.",
+        )
+    })?;
+    let chunk_size = check_range(
+        "chunk_size",
+        get_i32(params, "chunk_size")?.unwrap_or(10),
+        1,
+        10000,
+    )? as usize;
+    let mut warnings: Vec<String> = pin.meta.warnings.clone();
+    let width_param = get_i32(params, "width")?.unwrap_or(0);
+    let height_param = get_i32(params, "height")?.unwrap_or(0);
+    let percentage_param = get_i32(params, "percentage")?.unwrap_or(0);
+    let samples_param = get_i32(params, "samples")?.unwrap_or(0);
+    if width_param != 0 {
+        check_range("width", width_param, RES_MIN, RES_MAX)?;
+    }
+    if height_param != 0 {
+        check_range("height", height_param, RES_MIN, RES_MAX)?;
+    }
+    if percentage_param != 0 {
+        check_range("percentage", percentage_param, 1, PERCENTAGE_MAX)?;
+    }
+    if samples_param != 0 {
+        check_range("samples", samples_param, 1, SAMPLES_MAX)?;
+    }
+    let resolution = [
+        if width_param != 0 {
+            width_param
+        } else {
+            i32::try_from(pin.meta.width).unwrap_or(1920)
+        },
+        if height_param != 0 {
+            height_param
+        } else {
+            i32::try_from(pin.meta.height).unwrap_or(1080)
+        },
+        if percentage_param != 0 {
+            percentage_param
+        } else {
+            i32::try_from(pin.meta.percentage).unwrap_or(100)
+        },
+    ];
+    let effective_samples = Some(if samples_param != 0 {
+        samples_param
+    } else {
+        i32::try_from(pin.meta.samples).unwrap_or(1).max(1)
+    });
+    let engine_name = pin.meta.engine.clone();
+    let device = pin.meta.device.backend().to_owned();
+    let scale = |v: i32| (i64::from(v) * i64::from(resolution[2]) / 100).max(1) as u32;
+    let size = Some([scale(resolution[0]), scale(resolution[1])]);
+    let mut farm_report = farm::Report::default();
+    let calibration = match get_str(params, "farm_calibration")?.unwrap_or("default") {
+        "default" => ba_protocol::farm::Calibration::Default,
+        "strict" => ba_protocol::farm::Calibration::Strict,
+        "off" => ba_protocol::farm::Calibration::Off,
+        _ => {
+            return Err(invalid(
+                "Unknown farm calibration",
+                "Choose default, strict or off.",
+            ));
+        }
+    };
+    let worker = get_str(params, "worker")?;
+    let (ext_sources, bake_actors) = farm::parse_ext_options(params)?;
+    let wait_for_worker = !get_bool(params, "no_wait")?.unwrap_or(false);
+    let mut farm = farm::prepare_sequence(
+        ctx,
+        &frames,
+        resolution,
+        effective_samples,
+        audio.as_deref(),
+        worker,
+        wait_for_worker,
+        &ext_sources,
+        bake_actors,
+        &mut farm_report,
+    )?
+    .ok_or_else(|| farm::remote_only_local_error(&ctx.state.session_id, &pin))?;
+
+    farm.dispatch(
+        ctx.engine,
+        frames.clone(),
+        chunk_size,
+        calibration,
+        &mut farm_report,
+    )?;
+    let source = farm.directory().to_path_buf();
+    let mut chunks = Vec::new();
+    let mut chunk_intervals = Vec::new();
+    let mut total_frames = 0i32;
+    let span = ProgressSpan::of(frames.len() as i32);
+    let mut render = |run: &[i32], stage: &Path| -> anyhow::Result<ba_frames::Provenance> {
+        if super::jobs::is_cancelled() {
+            return Err(cancelled_render().into());
+        }
+        if let Some(intervals) = farm.supply(run, stage)? {
+            chunks.push(json!({
+                "frame_start": run[0], "frame_end": run[run.len()-1],
+                "frame_count": run.len(), "elapsed_ms": round2(intervals.iter().sum()),
+                "first_frame_ms": intervals.first().map(|v| round2(*v)),
+            }));
+            chunk_intervals.push(intervals);
+            span.advance(run.len() as i32);
+            total_frames += run.len() as i32;
+            return Ok(farm.provenance);
+        }
+        Err(CommandError::new(
+            ErrorCode::InternalError,
+            "Pinned remote scene produced no frames",
+        )
+        .into())
+    };
+    let progress = |event: ba_frames::Event<'_>| -> anyhow::Result<()> {
+        use super::jobs;
+        use ba_frames::Event;
+        match event {
+            Event::Hit(_) => {}
+            Event::Pending(missing) => {
+                if let Some(job) = jobs::current_scope() {
+                    job.pending_frames(missing);
+                }
+            }
+            Event::Rendered => super::gpu::release_slot(),
+            Event::Verified(_) => jobs::stage("stats"),
+        }
+        if jobs::is_cancelled() {
+            return Err(cancelled_render().into());
+        }
+        Ok(())
+    };
+    let stats = ba_frames::render_once_with_format(
+        &source,
+        size,
+        format,
+        &frames,
+        step,
+        chunk_size,
+        |run, stage| render(run, stage).map(|_| ()),
+        progress,
+    )
+    .map_err(sequence_error)?;
+    drop(span);
+    super::gpu::release_slot();
+    let first_render_in_session = false;
+    let (first_frame_ms, steady_frame_ms, warmup_ms) = timing_fields(frame_timing(&chunk_intervals));
+    let frame_rows: Vec<_> = frames
+        .iter()
+        .zip(stats)
+        .map(|(&frame, s)| {
+            json!({
+                "frame":frame, "path":ba_frames::path_for(&out_dir,frame,format).to_string_lossy(),
+                "mean_luma":s.mean_luma, "clipped_pct":s.clipped_pct, "is_blank":s.is_blank,
+            })
+        })
+        .collect();
+    let video_path = match get_str(params, "encode_mp4")? {
+        None => Value::Null,
+        Some(raw) => {
+            if raw.is_empty() {
+                Value::Null
+            } else {
+                let requested = PathBuf::from(raw);
+                let video = if requested.is_absolute() {
+                    requested
+                } else {
+                    out_dir.join(requested)
+                };
+                crate::phases::start();
+                let rate = frame_rate_remote(params, pin.meta.fps)?;
+                let size = [
+                    resolution[0] * resolution[2] / 100,
+                    resolution[1] * resolution[2] / 100,
+                ];
+                ensure_parent(&video)?;
+                let target = source.join("video.mp4");
+                super::jobs::stage(ENCODE_STAGE);
+                let encoded = encode_mp4(
+                    &source,
+                    &frames,
+                    size,
+                    rate,
+                    farm.audio.as_deref(),
+                    &target,
+                );
+                super::jobs::stage(ENCODED_STAGE);
+                encoded?;
+                json!(video.to_string_lossy())
+            }
+        }
+    };
+    let device_used = if let Some(worker) = &farm.worker {
+        worker.device.backend().to_owned()
+    } else if farm.mixed {
+        "MIXED".to_owned()
+    } else {
+        device
+    };
+    warnings.extend(farm_report.warnings);
+    if let Some(detail) = farm.publish(&frames, &out_dir, video_path.as_str())?
+        && detail["reason"] == "worker_render_failed"
+    {
+        farm_report.ineligibility = Some(detail);
+    }
+    let mut result = json!({
+        "out_dir": out_dir.to_string_lossy(),
+        "frames_rendered": total_frames,
+        "frame_count": frames.len(),
+        "frames": frame_rows,
+        "chunks": chunks,
+        "chunk_size": chunk_size,
+        "engine": engine_name,
+        "samples": effective_samples,
+        "resolution": resolution,
+        "device": device_used,
+        "first_frame_ms": first_frame_ms,
+        "steady_frame_ms": steady_frame_ms,
+        "warmup_ms": warmup_ms,
+        "first_render_in_session": first_render_in_session,
+        "elapsed_ms": ms_since(started),
+        "video_path": video_path,
+        "warnings": warnings,
+    });
+    if format.is_exr() {
+        result["file_format"] = json!(format.as_str());
+    }
+    result["frame_reuse"] = json!({"enabled": false, "reason": "remote_pinned_scene"});
+    if let Some(reason) = farm_report.ineligibility {
+        result["farm_ineligibility"] = reason;
+    }
+    let outcome_frames: Vec<BinaryRenderedFrame> = frames
+        .iter()
+        .map(|&f| BinaryRenderedFrame {
+            frame: f,
+            path: ba_frames::path_for(&out_dir, f, format)
+                .to_string_lossy()
+                .into_owned(),
+            cached: false,
+        })
+        .collect();
+    Ok((
+        result,
+        SequenceOutcome {
+            sequence_digest: pin.manifest_hex(),
+            cached_count: 0,
+            rendered_count: total_frames.max(0) as u32,
+            frames: outcome_frames,
+        },
+    ))
+}
+
+#[cfg(feature = "farm")]
+fn handle_frame_remote_pinned(
+    ctx: &mut CommandContext<'_>,
+    params: &Value,
+) -> Result<Value, CommandError> {
+    let started = Instant::now();
+    let pin = ctx
+        .state
+        .active_remote_scene(ctx.engine)
+        .cloned()
+        .ok_or_else(|| {
+            CommandError::new(
+                ErrorCode::InvalidState,
+                "The session no longer holds a pinned remote scene",
+            )
+        })?;
+    let preset = get_str(params, "preset")?.unwrap_or("scene");
+    if preset != "scene" {
+        return Err(CommandError::new(
+            ErrorCode::InvalidState,
+            format!("Pinned remote scene does not support preview preset '{preset}'"),
+        )
+        .with_hint("Render with preset scene (the default), or re-run with --pull-scene for local previews."));
+    }
+    if let Some(simplify) = get_i32(params, "simplify_subdiv")? {
+        check_range("simplify_subdiv", simplify, -1, 12)?;
+    }
+    if let Some(raw_engine) = get_str(params, "engine")? {
+        let canonical = normalize_engine(raw_engine);
+        let Some(&matched) = ALLOWED_ENGINES.iter().find(|&&e| e == canonical) else {
+            return Err(invalid(
+                format!("Unsupported render engine '{raw_engine}'"),
+                format!("Use one of: {}.", ALLOWED_ENGINES.join(", ")),
+            ));
+        };
+        if matched != pin.meta.engine {
+            return Err(CommandError::new(
+                ErrorCode::InvalidState,
+                format!(
+                    "Pinned remote scene was sealed with engine {}, not '{raw_engine}': engine is baked into the sealed remote scene.",
+                    pin.meta.engine
+                ),
+            )
+            .with_hint("Re-run `ba run ... --cloud-only --engine <ENGINE>` to re-seal the remote scene, or omit --engine."));
+        }
+    }
+    let default_samples = i32::try_from(pin.meta.samples).unwrap_or(1).max(1);
+    let samples = match get_i32(params, "samples")? {
+        Some(n) if n != 0 => {
+            check_range("samples", n, 1, SAMPLES_MAX)?;
+            n
+        }
+        _ => default_samples,
+    };
+    let width = get_i32(params, "width")?
+        .unwrap_or_else(|| i32::try_from(pin.meta.width).unwrap_or(1920));
+    let height = get_i32(params, "height")?
+        .unwrap_or_else(|| i32::try_from(pin.meta.height).unwrap_or(1080));
+    check_range("width", width, RES_MIN, RES_MAX)?;
+    check_range("height", height, RES_MIN, RES_MAX)?;
+    let percentage = get_i32(params, "percentage")?
+        .unwrap_or_else(|| i32::try_from(pin.meta.percentage).unwrap_or(100));
+    check_range("percentage", percentage, 1, PERCENTAGE_MAX)?;
+    let _ = farm::remote_film_transparent(params, &pin)?;
+    let _ = reject_remote_passes(params, &pin)?;
+    let FrameFiles {
+        frame,
+        format,
+        out,
+        reference,
+    } = frame_files_remote(ctx, params, &pin)?;
+    if !matches!(
+        format.as_str(),
+        "PNG" | "OPEN_EXR" | "OPEN_EXR_MULTILAYER"
+    ) {
+        return Err(invalid(
+            format!("Farm rendering supports PNG, OPEN_EXR and OPEN_EXR_MULTILAYER, not {format}"),
+            "Re-seal the remote scene with PNG, OPEN_EXR or OPEN_EXR_MULTILAYER output.",
+        ));
+    }
+    let worker = get_str(params, "worker")?;
+    let use_farm = get_bool(params, "farm")?.unwrap_or(false);
+    let skip_home = crate::render_plan::skip_home();
+    if worker.is_some_and(ba_protocol::farm::is_home) {
+        return Err(farm::remote_only_local_error(&ctx.state.session_id, &pin));
+    }
+    if worker.is_none() && !skip_home && !use_farm && !ctx.config.farm {
+        return Err(farm::remote_only_local_error(&ctx.state.session_id, &pin));
+    }
+    let calibration = match get_str(params, "farm_calibration")?.unwrap_or("default") {
+        "default" => ba_protocol::farm::Calibration::Default,
+        "strict" => ba_protocol::farm::Calibration::Strict,
+        "off" => ba_protocol::farm::Calibration::Off,
+        _ => {
+            return Err(invalid(
+                "Unknown farm calibration",
+                "Choose default, strict or off.",
+            ));
+        }
+    };
+    let (ext_sources, bake_actors) = farm::parse_ext_options(params)?;
+    let wait_for_worker = !get_bool(params, "no_wait")?.unwrap_or(false);
+    let _publication = crate::render_plan::PublicationScope::new();
+    let mut farm_report = farm::Report::default();
+    let attach = get_str(params, "attach")?.unwrap_or("full");
+    let mut dirs = crate::file_rollback::CreatedDirs::default();
+    if let Some(parent) = out.parent() {
+        dirs.create(parent).map_err(|error| {
+            io_err(
+                format!(
+                    "Could not create output directory {}: {error}",
+                    parent.display()
+                ),
+                "Check that the path is writable and the disk has space.",
+            )
+        })?;
+    }
+    let temp = TempFile(unique_path(
+        out.parent().unwrap_or(Path::new(".")),
+        ".baku-render",
+    ));
+    let farm_outcome = farm::run_frame(
+        ctx,
+        frame,
+        [width, height, percentage],
+        Some(samples),
+        worker,
+        use_farm,
+        wait_for_worker,
+        calibration,
+        &ext_sources,
+        bake_actors,
+        &temp.0,
+        &mut farm_report,
+    )?;
+    let Some(farm_res) = farm_outcome else {
+        return Err(farm::remote_only_local_error(&ctx.state.session_id, &pin));
+    };
+    super::gpu::release_slot();
+    let (image, bytes) = if matches!(format.as_str(), "OPEN_EXR" | "OPEN_EXR_MULTILAYER") {
+        let decoded = ba_imaging::read_exr_rgba_from_file(&temp.0, None)
+            .map_err(|e| io_err(format!("Could not read the farm EXR: {e}"), ""))?;
+        let rgba = decoded.to_srgb8_rgba();
+        let (w, h) = (rgba.width(), rgba.height());
+        let len = std::fs::metadata(&temp.0)
+            .map_err(|e| io_err(format!("Could not stat {}: {e}", out.display()), ""))?
+            .len();
+        (
+            RgbaImage {
+                width: w,
+                height: h,
+                data: rgba.into_raw(),
+            },
+            len,
+        )
+    } else {
+        let png = std::fs::read(&temp.0)
+            .map_err(|e| io_err(format!("Could not read the farm render {}: {e}", out.display()), ""))?;
+        let (w, h, data) = ba_imaging::decode_rgba8(&png)
+            .map_err(|e| io_err(format!("Could not decode the farm PNG: {e}"), ""))?;
+        let len = png.len() as u64;
+        (
+            RgbaImage {
+                width: w,
+                height: h,
+                data,
+            },
+            len,
+        )
+    };
+    let mut channels = match pin.meta.color_mode.as_str() {
+        "BW" => ba_imaging::PngChannels::Grey,
+        "RGBA" => ba_imaging::PngChannels::Rgba,
+        _ => ba_imaging::PngChannels::Rgb,
+    };
+    if matches!(format.as_str(), "OPEN_EXR" | "OPEN_EXR_MULTILAYER")
+        && channels == ba_imaging::PngChannels::Grey
+    {
+        channels = ba_imaging::PngChannels::Rgb;
+    }
+    let alpha = channels == ba_imaging::PngChannels::Rgba;
+    let stats = image.stats_json(channels)?;
+    let compared = reference
+        .as_deref()
+        .map(|path| {
+            ba_imaging::align::compare_with_reference(
+                image.width,
+                image.height,
+                &image.data,
+                alpha,
+                path,
+                attach == "full",
+            )
+            .map_err(|e| {
+                CommandError::new(ErrorCode::ValidationError, format!("reference: {e}"))
+                    .with_hint("Pass a PNG or JPEG image.")
+            })
+        })
+        .transpose()?;
+    let edge = if attach == "small" {
+        512
+    } else {
+        ba_imaging::MODEL_IMAGE_MAX_EDGE
+    };
+    let picture = if attach == "none" {
+        None
+    } else if let Some(composite) = compared.as_ref().and_then(|r| r.composite.as_ref()) {
+        Some(write_preview(
+            ctx,
+            &out,
+            ba_imaging::model_image_rgb8(composite),
+        )?)
+    } else {
+        let model_img = ba_imaging::model_image_rgba8_capped(
+            image.width,
+            image.height,
+            &image.data,
+            alpha,
+            edge,
+        );
+        Some(write_preview(ctx, &out, model_img)?)
+    };
+    let device_used = farm_res
+        .device
+        .unwrap_or_else(|| pin.meta.device.backend().to_owned());
+    let mut warnings: Vec<String> = pin.meta.warnings.clone();
+    warnings.extend(farm_report.warnings);
+    if let Some(warn) = all_black_warning_from_stats(&stats) {
+        warnings.push(warn.to_owned());
+    }
+    let mut result = json!({
+        "path": out.to_string_lossy(),
+        "frame": frame,
+        "width": image.width,
+        "height": image.height,
+        "bytes": bytes,
+        "render_ms": round2(farm_res.render_ms),
+        "first_render_in_session": false,
+        "elapsed_ms": ms_since(started),
+        "file_format": format,
+        "preset": preset,
+        "engine": pin.meta.engine.clone(),
+        "device": device_used,
+        "camera": Value::Null,
+        "camera_source": Value::Null,
+        "stats": stats,
+        "warnings": warnings,
+        "samples": samples,
+    });
+    if let Some(compared) = compared {
+        result["reference"] = reference_json(&compared);
+    }
+    if let Some(picture) = picture {
+        result["preview"] = picture;
+    }
+    if super::jobs::is_cancelled() {
+        return Err(cancelled_render());
+    }
+    ba_protocol::platform::replace_file(&temp.0, &out).map_err(|e| {
+        io_err(
+            format!(
+                "Could not publish the rendered {format} to {}: {e}",
+                out.display()
+            ),
+            "Check that the output directory is writable and has free space.",
+        )
+    })?;
+    dirs.commit();
+    let _ = crate::render_plan::published()?;
+    Ok(result)
+}
+
+#[cfg(feature = "farm")]
+fn preflight_farm_sequence_remote_pinned(
+    ctx: &mut CommandContext<'_>,
+    params: &Value,
+    require_gpu: bool,
+    cloud_only: bool,
+    extra_targets: &[String],
+    pin: &ba_protocol::farm::remote_run::RemoteScenePin,
+) -> Result<Value, CommandError> {
+    let (frames, _step) =
+        resolved_sequence_frames(pin.meta.frame_start, pin.meta.frame_end, params)?;
+    farm::validate_remote_frames(pin, &frames)?;
+    let out_dir_raw = get_str(params, "out_dir")?.unwrap_or("");
+    if out_dir_raw.is_empty() {
+        return Err(invalid(
+            "'out_dir' is required for render.sequence",
+            "Pass e.g. {\"out_dir\": \"/tmp/shot\"} to receive frame_####.png files.",
+        ));
+    }
+    let out_dir = abs_path(out_dir_raw);
+    if out_dir.exists() && !out_dir.is_dir() {
+        return Err(invalid(
+            format!("'out_dir' is not a directory: {}", out_dir.display()),
+            "Pass a directory path for out_dir.",
+        ));
+    }
+    match get_str(params, "audio")? {
+        None => {}
+        Some(_) if get_str(params, "encode_mp4")?.is_none_or(str::is_empty) => {
+            return Err(invalid(
+                "'audio' is muxed into the encode_mp4 video, which is not requested",
+                "Pass encode_mp4 too, e.g. {\"encode_mp4\": \"shot.mp4\", \"audio\": \"music.wav\"}.",
+            ));
+        }
+        Some(raw) => {
+            let path = abs_path(raw);
+            if !path.is_file() {
+                return Err(CommandError::new(
+                    ErrorCode::NotFound,
+                    format!("Audio file not found: {}", path.display()),
+                )
+                .with_hint("Pass an existing audio file (WAV, FLAC, MP3, AAC, ...)."));
+            }
+        }
+    }
+    let _ = check_range(
+        "chunk_size",
+        get_i32(params, "chunk_size")?.unwrap_or(10),
+        1,
+        10000,
+    )?;
+    let _ = farm::remote_file_format(params, pin)?;
+    let _ = farm::remote_film_transparent(params, pin)?;
+    let _ = reject_remote_passes(params, pin)?;
+    let width = get_i32(params, "width")?.unwrap_or(0);
+    let height = get_i32(params, "height")?.unwrap_or(0);
+    let percentage = get_i32(params, "percentage")?.unwrap_or(0);
+    let samples = get_i32(params, "samples")?.unwrap_or(0);
+    if width != 0 {
+        check_range("width", width, RES_MIN, RES_MAX)?;
+    }
+    if height != 0 {
+        check_range("height", height, RES_MIN, RES_MAX)?;
+    }
+    if percentage != 0 {
+        check_range("percentage", percentage, 1, PERCENTAGE_MAX)?;
+    }
+    if samples != 0 {
+        check_range("samples", samples, 1, SAMPLES_MAX)?;
+    }
+    let resolution = [
+        if width != 0 {
+            width
+        } else {
+            i32::try_from(pin.meta.width).unwrap_or(1920)
+        },
+        if height != 0 {
+            height
+        } else {
+            i32::try_from(pin.meta.height).unwrap_or(1080)
+        },
+        if percentage != 0 {
+            percentage
+        } else {
+            i32::try_from(pin.meta.percentage).unwrap_or(100)
+        },
+    ];
+    let effective_samples = Some(if samples != 0 {
+        samples
+    } else {
+        i32::try_from(pin.meta.samples).unwrap_or(1).max(1)
+    });
+    let (ext_sources, bake_actors) = farm::parse_ext_options(params)?;
+    let (warnings, local_device, dims, recipe_samples) = farm::preflight_sequence(
+        ctx,
+        &frames,
+        resolution,
+        effective_samples,
+        require_gpu,
+        cloud_only,
+        None,
+        &ext_sources,
+        bake_actors,
+        extra_targets,
+    )?;
+    let overwrite = get_bool(params, "overwrite")?.unwrap_or(true);
+    let pending_frames = if overwrite || !out_dir.is_dir() {
+        frames.len()
+    } else {
+        frames
+            .iter()
+            .filter(|&&f| !frame_png_path(&out_dir, f).is_file())
+            .count()
+    };
+    let estimated_local_render_s =
+        estimate_local_render_seconds(pending_frames, dims, recipe_samples, local_device);
+    Ok(json!({
+        "eligible": true,
+        "warnings": warnings,
+        "estimated_scene_bytes": 0u64,
+        "frame_count": pending_frames,
+        "local_device": local_device.backend(),
+        "estimated_local_render_s": (estimated_local_render_s * 1000.0).round() / 1000.0,
+    }))
+}
 fn render_sequence_inner(
     ctx: &mut CommandContext<'_>,
     params: &Value,
@@ -8356,6 +9218,10 @@ fn render_sequence_inner(
     let started = Instant::now();
     #[cfg(feature = "farm")]
     let _publication = crate::render_plan::PublicationScope::new();
+    #[cfg(feature = "farm")]
+    if let Some(pin) = ctx.state.active_remote_scene(ctx.engine).cloned() {
+        return render_sequence_remote(ctx, params, console, pin);
+    }
 
     check_scene_guard(ctx.engine, get_str(params, "scene")?)?;
     let format = parse_sequence_format(params)?;
@@ -8605,7 +9471,11 @@ fn render_sequence_inner(
         None
     };
     #[cfg(feature = "farm")]
-    let external = local_fluids.is_some() || farm.as_ref().is_some_and(|f| f.scene.external());
+    let external = local_fluids.is_some()
+        || farm.as_ref().is_some_and(|f| match &f.scene {
+            farm::SequenceScene::Local(bundle) => bundle.external(),
+            farm::SequenceScene::Remote(pin) => pin.meta.has_sim_bundle,
+        });
     #[cfg(not(feature = "farm"))]
     let external = false;
     #[cfg(feature = "farm")]
@@ -8624,7 +9494,10 @@ fn render_sequence_inner(
     // Each fluid sample has its own transient mesh/volume; bind one frame at a time.
     let chunk_size = if external { 1 } else { chunk_size };
     #[cfg(feature = "farm")]
-    let sealed = farm.as_ref().map(|f| f.scene.blend());
+    let sealed = farm.as_ref().and_then(|f| match &f.scene {
+        farm::SequenceScene::Local(bundle) => Some(bundle.blend()),
+        farm::SequenceScene::Remote(_) => None,
+    });
     #[cfg(not(feature = "farm"))]
     let sealed = None;
     // An explicit lane promises newly rendered pixels, even on a full cache hit.
@@ -8791,7 +9664,12 @@ fn render_sequence_inner(
         for sub_run in sub_runs {
             #[cfg(feature = "farm")]
             let bound = match (&farm, &local_fluids) {
-                (Some(f), _) => Some(f.scene.bind(eng, sub_run[0], stage)?),
+                (Some(f), _) => match &f.scene {
+                    farm::SequenceScene::Local(bundle) => {
+                        Some(bundle.bind(eng, sub_run[0], stage)?)
+                    }
+                    farm::SequenceScene::Remote(_) => None,
+                },
                 _ => None,
             };
             let t0 = Instant::now();
@@ -9190,6 +10068,16 @@ fn dispatch(
     local: crate::HandlerFn,
 ) -> Result<Value, CommandError> {
     use crate::render_executor::Operation;
+    #[cfg(feature = "farm")]
+    if ctx.state.active_remote_scene(ctx.engine).is_some() {
+        if p["strict_warnings"] == true {
+            let mut request = p.clone();
+            request["strict_warnings"] = json!(false);
+            let result = dispatch_render(ctx, &request, op, local)?;
+            return render_console::strict(result, p);
+        }
+        return dispatch_render(ctx, p, op, local);
+    }
     let author =
         !ctx.state.render_replica && !(matches!(op, Operation::Sheet) && !p["images"].is_null());
     let source = if author {
@@ -9332,9 +10220,24 @@ fn dispatch_render(
         return Err(farm::cloud_only_error("farm_disabled", None, None));
     }
     #[cfg(feature = "farm")]
-    let remote_only = is_remote_only_render(op, p);
+    let remote_pinned = ctx.state.active_remote_scene(ctx.engine).is_some();
+    #[cfg(feature = "farm")]
+    let remote_only = remote_pinned || is_remote_only_render(op, p);
     #[cfg(not(feature = "farm"))]
     let remote_only = false;
+    #[cfg(feature = "farm")]
+    if remote_pinned {
+        return preserve_subframe(ctx.engine, |eng| {
+            let mut inner = CommandContext {
+                engine: eng,
+                state: ctx.state,
+                config: ctx.config,
+                registry: ctx.registry,
+                registered_commands: ctx.registered_commands,
+            };
+            local(&mut inner, p)
+        });
+    }
     #[cfg(feature = "farm")]
     let _demand = if ctx.config.farm && !remote_only {
         ba_supervisor::farm::foreground().ok()
