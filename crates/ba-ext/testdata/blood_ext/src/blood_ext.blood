@@ -1,0 +1,858 @@
+namespace blood_ext
+
+// Pure-Blood native extension fixture for the Baku ba-ext ABI v3 (ba_ext_init_blood).
+// Zero C sources, zero headers, zero JSON. Every hook registers through host_lookup.
+
+pub const ABI_BLOOD: u32 = 3u32
+pub const OK: i32 = 0i32
+pub const ERR_INVALID_ARG: i32 = 1i32
+pub const ERR_INVALID_HANDLE: i32 = 2i32
+pub const ERR_BUFFER_TOO_SMALL: i32 = 3i32
+pub const ERR_IO: i32 = 4i32
+pub const ERR_ENGINE: i32 = 5i32
+pub const ERR_VALIDATION: i32 = 7i32
+pub const ERR_NOT_FOUND: i32 = 8i32
+
+pub const MAGIC_PANEL_V2: u32 = 0x324E5042u32
+pub const MAGIC_OVERLAY_V1: u32 = 0x31564F42u32
+pub const MAGIC_EVAL_V2: u32 = 0x32564542u32
+pub const MAGIC_OVERLAY_EVT_V1: u32 = 0x31455642u32
+pub const MAGIC_LIBRARY_V1: u32 = 0x31424C42u32
+pub const MAGIC_APPLY_V1: u32 = 0x31414C42u32
+
+pub const SLOT_MAGIC: u32 = 0x31545842u32
+
+pub extern service HostRaw {
+    @indirect fn lookup(fp: u64, name: [u8]) -> u64;
+    @indirect fn reg_meta(fp: u64, reg_ctx: u64, ext_id: [u8], version: [u8], name: [u8], summary: [u8], ext_ctx: u64) -> i32;
+    @indirect fn reg_shutdown(fp: u64, reg_ctx: u64, shutdown: u64) -> i32;
+    @indirect fn reg_op(fp: u64, reg_ctx: u64, name: [u8], doc: [u8], req_schema_tag: u32, resp_schema_tag: u32, flags: u32, call: u64) -> i32;
+    @indirect fn reg_slot(fp: u64, reg_ctx: u64, slot_id: [u8], magic: u32, version: u32, byte_size: u32, default_bytes: u64, validate: u64, blend: u64) -> i32;
+    @indirect fn reg_eval(fp: u64, reg_ctx: u64, eval_id: [u8], slot_id: [u8], flags: u32, eval: u64) -> i32;
+    @indirect fn reg_actor(fp: u64, reg_ctx: u64, eval_id: [u8], flags: u32, setup: u64) -> i32;
+    @indirect fn reg_channel(fp: u64, reg_ctx: u64, eval_id: [u8], name: [u8], kind: u32, flags: u32, v0: f32, v1: f32, v2: f32, v3: f32, min: f32, max: f32) -> i32;
+    @indirect fn reg_panel(fp: u64, reg_ctx: u64, panel_id: [u8], title: [u8], slot_id: [u8], flags: u32, build_panel: u64) -> i32;
+    @indirect fn reg_overlay(fp: u64, reg_ctx: u64, overlay_id: [u8], slot_id: [u8], flags: u32, build_overlay: u64, on_event: u64) -> i32;
+    @indirect fn reg_library(fp: u64, reg_ctx: u64, library_id: [u8], title: [u8], slot_id: [u8], flags: u32, list: u64, apply: u64) -> i32;
+    @indirect fn reg_lib_path(fp: u64, reg_ctx: u64, mut out: [u8], mut out_len: u64) -> i32;
+    @indirect fn buf_clear(fp: u64, buf: u64) -> i32;
+    @indirect fn buf_len(fp: u64, buf: u64) -> u64;
+    @indirect fn buf_cap(fp: u64, buf: u64) -> u64;
+    @indirect fn buf_reserve(fp: u64, buf: u64, min_cap: u64) -> i32;
+    @indirect fn buf_write(fp: u64, buf: u64, data: [u8]) -> i32;
+    @indirect fn buf_patch(fp: u64, buf: u64, offset: u64, data: [u8]) -> i32;
+}
+
+pub extern service SelfSyms {
+    @c_symbol("bext_shutdown")
+    fn shutdown_sym() -> std.ffi.CFn<fn(u64)>;
+    @c_symbol("bext_op_echo")
+    fn op_echo_sym() -> std.ffi.CFn<fn(u64, u64, [u8], u64) -> i32>;
+    @c_symbol("bext_op_assets")
+    fn op_assets_sym() -> std.ffi.CFn<fn(u64, u64, [u8], u64) -> i32>;
+    @c_symbol("bext_op_lib_path")
+    fn op_lib_path_sym() -> std.ffi.CFn<fn(u64, u64, [u8], u64) -> i32>;
+    @c_symbol("bext_op_counter")
+    fn op_counter_sym() -> std.ffi.CFn<fn(u64, u64, [u8], u64) -> i32>;
+    @c_symbol("bext_op_gpu_probe")
+    fn op_gpu_probe_sym() -> std.ffi.CFn<fn(u64, u64, [u8], u64) -> i32>;
+    @c_symbol("bext_op_fail")
+    fn op_fail_sym() -> std.ffi.CFn<fn(u64, u64, [u8], u64) -> i32>;
+    @c_symbol("bext_op_trap")
+    fn op_trap_sym() -> std.ffi.CFn<fn(u64, u64, [u8], u64) -> i32>;
+    @c_symbol("bext_slot_default")
+    fn slot_default_sym() -> std.ffi.CFn<fn(u64, u64) -> i32>;
+    @c_symbol("bext_slot_validate")
+    fn slot_validate_sym() -> std.ffi.CFn<fn(u64, [u8]) -> i32>;
+    @c_symbol("bext_slot_blend")
+    fn slot_blend_sym() -> std.ffi.CFn<fn(u64, [u8], [u8], f32, u64) -> i32>;
+    @c_symbol("bext_eval")
+    fn eval_sym() -> std.ffi.CFn<fn(u64, [u8], f32, [u8], u64) -> i32>;
+    @c_symbol("bext_actor_setup")
+    fn actor_setup_sym() -> std.ffi.CFn<fn(u64, u64, u64, [u8]) -> i32>;
+    @c_symbol("bext_panel_build")
+    fn panel_build_sym() -> std.ffi.CFn<fn(u64, [u8], u64) -> i32>;
+    @c_symbol("bext_overlay_build")
+    fn overlay_build_sym() -> std.ffi.CFn<fn(u64, [u8], f32, u64) -> i32>;
+    @c_symbol("bext_overlay_event")
+    fn overlay_event_sym() -> std.ffi.CFn<fn(u64, [u8], [u8], u64) -> i32>;
+    @c_symbol("bext_lib_list")
+    fn lib_list_sym() -> std.ffi.CFn<fn(u64, u64) -> i32>;
+    @c_symbol("bext_lib_apply")
+    fn lib_apply_sym() -> std.ffi.CFn<fn(u64, u64, [u8], u64) -> i32>;
+}
+
+@derive(Copy)
+pub struct Addrs {
+    pub buf_clear: u64
+    pub buf_len: u64
+    pub buf_cap: u64
+    pub buf_reserve: u64
+    pub buf_write: u64
+    pub buf_patch: u64
+}
+
+@derive(Copy)
+pub struct GpuInfo {
+    pub mask: u64
+    pub count: u32
+    pub unknown_nonnull: u32
+}
+
+pub struct ExtBox {
+    pub assets_dir: str
+    pub lib_path: str
+    pub addrs: Addrs
+    pub gpu: GpuInfo
+    pub counter: std.sync.Shared<std.sync.Mutex<u64>>
+}
+
+priv fn drop_ext(move b: ExtBox) {
+    std.sync.Shared.release_mutex<u64>(move b.counter)
+}
+
+priv fn push_f32(mut v: Vec<u8>, x: f32) {
+    v.push_u32_le(std.f32.to_bits(x))
+}
+
+priv fn push_str(mut v: Vec<u8>, s: str) {
+    v.push_u32_le(s.len().to_u32())
+    v.push_str(s)
+}
+
+priv fn push_str_aligned(mut v: Vec<u8>, s: str) {
+    v.push_u32_le(s.len().to_u32())
+    v.push_str(s)
+    while (v.len() % 4u64) != 0u64 {
+        v.push_byte(0u8)
+    }
+}
+
+priv fn pad4(mut v: Vec<u8>) {
+    while (v.len() % 4u64) != 0u64 {
+        v.push_byte(0u8)
+    }
+}
+
+priv fn lookup_addr(host_lookup: u64, name: str) -> u64 needs { HostRaw, std.Unsafe } {
+    let nb = std.bytes.of_str(name)
+    HostRaw.lookup(host_lookup, nb.view_of())
+}
+
+priv fn box_addrs(ctx: u64) -> Option<Addrs> {
+    loop (tries: u64 = 0u64) {
+        let got = std.hot.try_with_box<ExtBox, Addrs>(ctx, |b| -> Addrs { b.addrs })
+        if got is .Some(a) {
+            return .Some(a)
+        }
+        if tries >= 10000000u64 {
+            return .None
+        }
+        continue(tries + 1u64)
+    }
+}
+
+priv fn box_assets(ctx: u64) -> Option<str> {
+    loop (tries: u64 = 0u64) {
+        let got = std.hot.try_with_box<ExtBox, str>(ctx, |b| -> str { b.assets_dir.clone() })
+        if got is .Some(s) {
+            return .Some(s)
+        }
+        if tries >= 10000000u64 {
+            return .None
+        }
+        continue(tries + 1u64)
+    }
+}
+
+priv fn box_lib_path(ctx: u64) -> Option<str> {
+    loop (tries: u64 = 0u64) {
+        let got = std.hot.try_with_box<ExtBox, str>(ctx, |b| -> str { b.lib_path.clone() })
+        if got is .Some(s) {
+            return .Some(s)
+        }
+        if tries >= 10000000u64 {
+            return .None
+        }
+        continue(tries + 1u64)
+    }
+}
+
+priv fn box_gpu(ctx: u64) -> Option<GpuInfo> {
+    loop (tries: u64 = 0u64) {
+        let got = std.hot.try_with_box<ExtBox, GpuInfo>(ctx, |b| -> GpuInfo { b.gpu })
+        if got is .Some(g) {
+            return .Some(g)
+        }
+        if tries >= 10000000u64 {
+            return .None
+        }
+        continue(tries + 1u64)
+    }
+}
+
+priv fn box_bump_counter(ctx: u64) -> Option<u64> {
+    loop (tries: u64 = 0u64) {
+        let got = std.hot.try_with_box<ExtBox, u64>(ctx, |b| -> u64 {
+            let h = b.counter.share()
+            let nv = std.sync.Shared.with_mutex<u64, u64>(h, |mut v: u64| -> u64 {
+                v = v + 1u64
+                v
+            })
+            std.sync.Shared.release_mutex<u64>(move h)
+            nv
+        })
+        if got is .Some(n) {
+            return .Some(n)
+        }
+        if tries >= 10000000u64 {
+            return .None
+        }
+        continue(tries + 1u64)
+    }
+}
+
+priv fn out_clear_write(addrs: Addrs, out: u64, data: [u8]) -> i32 needs { HostRaw, std.Unsafe } {
+    let st = HostRaw.buf_clear(addrs.buf_clear, out)
+    if st != OK {
+        return st
+    }
+    HostRaw.buf_write(addrs.buf_write, out, data)
+}
+
+priv fn parse_slot_f32(slot: [u8]) -> Option<f32> {
+    if slot.len() != 4u64 {
+        return .None
+    }
+    let bits = std.bytes.load_u32_le(slot, 0u64)
+    let v = std.f32.from_bits(bits)
+    if !std.f32.is_finite(v) {
+        return .None
+    }
+    .Some(v)
+}
+
+priv fn init_impl(abi_version: u32, assets_dir: [u8], host_lookup: u64, reg_ctx: u64) -> i32 needs { HostRaw, SelfSyms, std.Unsafe } {
+    if abi_version != ABI_BLOOD {
+        return ERR_INVALID_ARG
+    }
+    let assets = std.text.from_utf8_lossy(assets_dir)
+    let f_meta = lookup_addr(host_lookup, "ba_ext_reg_meta")
+    let f_shutdown = lookup_addr(host_lookup, "ba_ext_reg_shutdown")
+    let f_op = lookup_addr(host_lookup, "ba_ext_reg_op")
+    let f_slot = lookup_addr(host_lookup, "ba_ext_reg_slot")
+    let f_eval = lookup_addr(host_lookup, "ba_ext_reg_eval")
+    let f_actor = lookup_addr(host_lookup, "ba_ext_reg_actor")
+    let f_channel = lookup_addr(host_lookup, "ba_ext_reg_channel")
+    let f_panel = lookup_addr(host_lookup, "ba_ext_reg_panel")
+    let f_overlay = lookup_addr(host_lookup, "ba_ext_reg_overlay")
+    let f_library = lookup_addr(host_lookup, "ba_ext_reg_library")
+    let f_lib_path = lookup_addr(host_lookup, "ba_ext_reg_lib_path")
+    let a = Addrs {
+        buf_clear: lookup_addr(host_lookup, "ba_ext_buf_clear")
+        buf_len: lookup_addr(host_lookup, "ba_ext_buf_len")
+        buf_cap: lookup_addr(host_lookup, "ba_ext_buf_cap")
+        buf_reserve: lookup_addr(host_lookup, "ba_ext_buf_reserve")
+        buf_write: lookup_addr(host_lookup, "ba_ext_buf_write")
+        buf_patch: lookup_addr(host_lookup, "ba_ext_buf_patch")
+    }
+    if f_meta == 0u64 || f_shutdown == 0u64 || f_op == 0u64 || f_slot == 0u64 || f_eval == 0u64 || f_actor == 0u64 || f_channel == 0u64 || f_panel == 0u64 || f_overlay == 0u64 || f_library == 0u64 || f_lib_path == 0u64 {
+        return ERR_INVALID_ARG
+    }
+    if a.buf_clear == 0u64 || a.buf_len == 0u64 || a.buf_cap == 0u64 || a.buf_reserve == 0u64 || a.buf_write == 0u64 || a.buf_patch == 0u64 {
+        return ERR_INVALID_ARG
+    }
+
+    let empty = Vec.new<u8>()
+    let n0 = 0u64
+    let qst = HostRaw.reg_lib_path(f_lib_path, reg_ctx, mut std.Vec.view_of_mut(mut empty), mut n0)
+    if qst != ERR_BUFFER_TOO_SMALL && qst != OK {
+        return qst
+    }
+    let cap = n0
+    let lbuf = Vec.filled<u8>(cap, 0u8)
+    let n1 = 0u64
+    let pst = HostRaw.reg_lib_path(f_lib_path, reg_ctx, mut std.Vec.view_of_mut(mut lbuf), mut n1)
+    if pst != OK {
+        return pst
+    }
+    let lib_path = std.text.from_utf8_lossy(lbuf.view_of())
+
+    let names: [str; 18] = [
+        "scene_garments", "scene_garments_ex", "garment_material",
+        "hair_settle_raw", "hair_step_raw",
+        "fur_children_raw", "fur_children_raw_free",
+        "soft_layer_raw", "soft_skin_raw", "soft_step_raw",
+        "ba_links_new", "ba_links_pose", "ba_links_step", "ba_links_read", "ba_links_free",
+        "scene_snow", "scene_fluid", "scene_rigid"
+    ]
+    let mask = 0u64
+    let count = 0u32
+    for i in 0..18u64 {
+        let resolved = lookup_addr(host_lookup, names[i])
+        if resolved != 0u64 {
+            mask = mask | (1u64 << i)
+            count = count + 1u32
+        }
+    }
+    let unknown = lookup_addr(host_lookup, "definitely_not_a_baku_symbol")
+    let unknown_nonnull: u32 = if unknown == 0u64 { 0u32 } else { 1u32 }
+    let gpu = GpuInfo { mask: mask, count: count, unknown_nonnull: unknown_nonnull }
+
+    let s = std.hot.try_box_new_shared<ExtBox>(ExtBox {
+        assets_dir: assets
+        lib_path: lib_path
+        addrs: a
+        gpu: gpu
+        counter: std.sync.Shared.new_mutex<u64>(0u64)
+    })
+    let h = 0u64
+    match move s {
+        .Ok(v) => { h = v },
+        .Err(b) => {
+            drop_ext(move b)
+            return ERR_ENGINE
+        }
+    }
+    if h == 0u64 {
+        return ERR_ENGINE
+    }
+
+    let st_meta = HostRaw.reg_meta(f_meta, reg_ctx, "test.blood_ext", "1.0.0", "Pure Blood Test Extension", "Pure-Blood native extension fixture covering every ba-ext hook.", h)
+    if st_meta != OK {
+        if std.hot.try_box_into_inner<ExtBox>(h) is .Some(b) {
+            drop_ext(move b)
+        }
+        return st_meta
+    }
+    let st_shutdown = HostRaw.reg_shutdown(f_shutdown, reg_ctx, SelfSyms.shutdown_sym().raw())
+    if st_shutdown != OK {
+        if std.hot.try_box_into_inner<ExtBox>(h) is .Some(b) {
+            drop_ext(move b)
+        }
+        return st_shutdown
+    }
+    let st = HostRaw.reg_op(f_op, reg_ctx, "test.blood_ext.echo", "Echo request bytes followed by an XOR checksum byte (patched via ba_ext_buf_patch).", 0u32, 0u32, 0u32, SelfSyms.op_echo_sym().raw())
+    if st != OK { return st }
+    let st = HostRaw.reg_op(f_op, reg_ctx, "test.blood_ext.assets", "Return assets_dir and marker.bin bytes.", 0u32, 0u32, 0u32, SelfSyms.op_assets_sym().raw())
+    if st != OK { return st }
+    let st = HostRaw.reg_op(f_op, reg_ctx, "test.blood_ext.lib_path", "Return canonical library path.", 0u32, 0u32, 0u32, SelfSyms.op_lib_path_sym().raw())
+    if st != OK { return st }
+    let st = HostRaw.reg_op(f_op, reg_ctx, "test.blood_ext.counter", "Increment shared mutex counter and return little-endian u64.", 0u32, 0u32, 0u32, SelfSyms.op_counter_sym().raw())
+    if st != OK { return st }
+    let st = HostRaw.reg_op(f_op, reg_ctx, "test.blood_ext.gpu_probe", "Probe host GPU/solver hook lookup results.", 0u32, 0u32, 0u32, SelfSyms.op_gpu_probe_sym().raw())
+    if st != OK { return st }
+    let st = HostRaw.reg_op(f_op, reg_ctx, "test.blood_ext.fail", "Write a UTF-8 diagnostic and return BA_EXT_ERR_VALIDATION.", 0u32, 0u32, 0u32, SelfSyms.op_fail_sym().raw())
+    if st != OK { return st }
+    let st = HostRaw.reg_op(f_op, reg_ctx, "test.blood_ext.trap", "Deliberately trap to test the trap firewall.", 0u32, 0u32, 0u32, SelfSyms.op_trap_sym().raw())
+    if st != OK { return st }
+
+    let st = HostRaw.reg_slot(f_slot, reg_ctx, "test.blood_ext.slot", SLOT_MAGIC, 1u32, 4u32, SelfSyms.slot_default_sym().raw(), SelfSyms.slot_validate_sym().raw(), SelfSyms.slot_blend_sym().raw())
+    if st != OK { return st }
+    let st = HostRaw.reg_eval(f_eval, reg_ctx, "test.blood_ext.eval", "test.blood_ext.slot", 1u32, SelfSyms.eval_sym().raw())
+    if st != OK { return st }
+    let st = HostRaw.reg_actor(f_actor, reg_ctx, "test.blood_ext.eval", 0u32, SelfSyms.actor_setup_sym().raw())
+    if st != OK { return st }
+    let st = HostRaw.reg_channel(f_channel, reg_ctx, "test.blood_ext.eval", "gain", 0u32, 0u32, 0.5f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 2.0f32)
+    if st != OK { return st }
+    let st = HostRaw.reg_channel(f_channel, reg_ctx, "test.blood_ext.eval", "aim", 1u32, 0u32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    if st != OK { return st }
+    let st = HostRaw.reg_panel(f_panel, reg_ctx, "test.blood_ext.panel", "Blood Ext", "test.blood_ext.slot", 0u32, SelfSyms.panel_build_sym().raw())
+    if st != OK { return st }
+    let st = HostRaw.reg_overlay(f_overlay, reg_ctx, "test.blood_ext.overlay", "test.blood_ext.slot", 0u32, SelfSyms.overlay_build_sym().raw(), SelfSyms.overlay_event_sym().raw())
+    if st != OK { return st }
+    let st = HostRaw.reg_library(f_library, reg_ctx, "test.blood_ext.lib", "Blood Ext Presets", "test.blood_ext.slot", 0u32, SelfSyms.lib_list_sym().raw(), SelfSyms.lib_apply_sym().raw())
+    if st != OK { return st }
+    OK
+}
+
+@export("ba_ext_init_blood")
+pub fn ba_ext_init_blood(abi_version: u32, assets_dir: [u8], host_lookup: u64, reg_ctx: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { HostRaw, SelfSyms } {
+            init_impl(abi_version, assets_dir, host_lookup, reg_ctx)
+        }
+    }
+}
+
+@export("bext_shutdown")
+pub fn bext_shutdown(ctx: u64) {
+    let got = std.hot.try_box_into_inner<ExtBox>(ctx)
+    match move got {
+        .Some(b) => { drop_ext(move b) },
+        .None => ()
+    }
+}
+
+priv fn op_echo_impl(ctx: u64, scene: u64, req: [u8], out: u64) -> i32 needs { HostRaw, std.Unsafe } {
+    let a = box_addrs(ctx) ?? return ERR_INVALID_HANDLE
+    let st = HostRaw.buf_clear(a.buf_clear, out)
+    if st != OK { return st }
+    let st = HostRaw.buf_write(a.buf_write, out, req)
+    if st != OK { return st }
+    let sum = 0u8
+    for b in req {
+        sum = sum ^ b
+    }
+    let placeholder: [u8; 1] = [0u8]
+    let st = HostRaw.buf_write(a.buf_write, out, placeholder)
+    if st != OK { return st }
+    let total = HostRaw.buf_len(a.buf_len, out)
+    if total != req.len() + 1u64 { return ERR_ENGINE }
+    let cap = HostRaw.buf_cap(a.buf_cap, out)
+    if cap < total { return ERR_ENGINE }
+    let sum_byte: [u8; 1] = [sum]
+    HostRaw.buf_patch(a.buf_patch, out, req.len(), sum_byte)
+}
+
+@export("bext_op_echo")
+pub fn bext_op_echo(ctx: u64, scene: u64, req: [u8], out: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { HostRaw } {
+            op_echo_impl(ctx, scene, req, out)
+        }
+    }
+}
+
+priv fn op_assets_impl(ctx: u64, out: u64) -> i32 needs { HostRaw, std.sys.Fs, std.Unsafe } {
+    let a = box_addrs(ctx) ?? return ERR_INVALID_HANDLE
+    let dir = box_assets(ctx) ?? return ERR_INVALID_HANDLE
+    let marker_path = std.path.join(dir, "marker.bin")
+    let marker = try {
+        std.sys.Fs.read(marker_path)?
+    } catch {
+        std.sys.IoError { .. } => { return ERR_IO }
+    }
+    let payload = Vec.new<u8>()
+    payload.push_u32_le(dir.len().to_u32())
+    payload.push_str(dir)
+    payload.push_u32_le(marker.len().to_u32())
+    payload.push_bytes(marker.view_of())
+    out_clear_write(a, out, payload.view_of())
+}
+
+@export("bext_op_assets")
+pub fn bext_op_assets(ctx: u64, scene: u64, req: [u8], out: u64) -> i32 {
+    provide { std.sys.Host } {
+        provide { std.Unsafe } {
+            provide { HostRaw } {
+                op_assets_impl(ctx, out)
+            }
+        }
+    }
+}
+
+priv fn op_lib_path_impl(ctx: u64, out: u64) -> i32 needs { HostRaw, std.Unsafe } {
+    let a = box_addrs(ctx) ?? return ERR_INVALID_HANDLE
+    let p = box_lib_path(ctx) ?? return ERR_INVALID_HANDLE
+    out_clear_write(a, out, p)
+}
+
+@export("bext_op_lib_path")
+pub fn bext_op_lib_path(ctx: u64, scene: u64, req: [u8], out: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { HostRaw } {
+            op_lib_path_impl(ctx, out)
+        }
+    }
+}
+
+priv fn op_counter_impl(ctx: u64, out: u64) -> i32 needs { HostRaw, std.Unsafe } {
+    let a = box_addrs(ctx) ?? return ERR_INVALID_HANDLE
+    let n = box_bump_counter(ctx) ?? return ERR_INVALID_HANDLE
+    let payload = Vec.new<u8>()
+    payload.push_u64_le(n)
+    out_clear_write(a, out, payload.view_of())
+}
+
+@export("bext_op_counter")
+pub fn bext_op_counter(ctx: u64, scene: u64, req: [u8], out: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { HostRaw } {
+            op_counter_impl(ctx, out)
+        }
+    }
+}
+
+priv fn op_gpu_probe_impl(ctx: u64, out: u64) -> i32 needs { HostRaw, std.Unsafe } {
+    let a = box_addrs(ctx) ?? return ERR_INVALID_HANDLE
+    let g = box_gpu(ctx) ?? return ERR_INVALID_HANDLE
+    let payload = Vec.new<u8>()
+    payload.push_u32_le(g.count)
+    for i in 0..18u64 {
+        let bit = (g.mask >> i) & 1u64
+        payload.push_byte(bit.to_u8())
+    }
+    payload.push_byte(g.unknown_nonnull.to_u8())
+    out_clear_write(a, out, payload.view_of())
+}
+
+@export("bext_op_gpu_probe")
+pub fn bext_op_gpu_probe(ctx: u64, scene: u64, req: [u8], out: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { HostRaw } {
+            op_gpu_probe_impl(ctx, out)
+        }
+    }
+}
+
+priv fn op_fail_impl(ctx: u64, out: u64) -> i32 needs { HostRaw, std.Unsafe } {
+    let a = box_addrs(ctx) ?? return ERR_INVALID_HANDLE
+    let msg = "blood_ext deliberate validation failure"
+    let st = out_clear_write(a, out, msg)
+    if st != OK { return st }
+    ERR_VALIDATION
+}
+
+@export("bext_op_fail")
+pub fn bext_op_fail(ctx: u64, scene: u64, req: [u8], out: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { HostRaw } {
+            op_fail_impl(ctx, out)
+        }
+    }
+}
+
+priv fn op_trap_impl() -> i32 {
+    assert false
+    OK
+}
+
+@export("bext_op_trap")
+pub fn bext_op_trap(ctx: u64, scene: u64, req: [u8], out: u64) -> i32 {
+    op_trap_impl()
+}
+
+priv fn slot_default_impl(ctx: u64, out: u64) -> i32 needs { HostRaw, std.Unsafe } {
+    let a = box_addrs(ctx) ?? return ERR_INVALID_HANDLE
+    let payload = Vec.new<u8>()
+    push_f32(mut payload, 0.25f32)
+    out_clear_write(a, out, payload.view_of())
+}
+
+@export("bext_slot_default")
+pub fn bext_slot_default(ctx: u64, out: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { HostRaw } {
+            slot_default_impl(ctx, out)
+        }
+    }
+}
+
+priv fn slot_validate_impl(bytes: [u8]) -> i32 {
+    if parse_slot_f32(bytes) is .None {
+        return ERR_VALIDATION
+    }
+    OK
+}
+
+@export("bext_slot_validate")
+pub fn bext_slot_validate(ctx: u64, bytes: [u8]) -> i32 {
+    slot_validate_impl(bytes)
+}
+
+priv fn slot_blend_impl(a: [u8], b: [u8], t: f32, out: u64, ctx: u64) -> i32 needs { HostRaw, std.Unsafe } {
+    let addrs = box_addrs(ctx) ?? return ERR_INVALID_HANDLE
+    let av = match parse_slot_f32(a) {
+        .Some(v) => v,
+        .None => return ERR_VALIDATION
+    }
+    let bv = match parse_slot_f32(b) {
+        .Some(v) => v,
+        .None => return ERR_VALIDATION
+    }
+    if !std.f32.is_finite(t) {
+        return ERR_INVALID_ARG
+    }
+    let rv = av + (bv - av) * t
+    let payload = Vec.new<u8>()
+    push_f32(mut payload, rv)
+    out_clear_write(addrs, out, payload.view_of())
+}
+
+@export("bext_slot_blend")
+pub fn bext_slot_blend(ctx: u64, a: [u8], b: [u8], t: f32, out: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { HostRaw } {
+            slot_blend_impl(a, b, t, out, ctx)
+        }
+    }
+}
+
+priv fn eval_impl(ctx: u64, slot: [u8], frame: f32, inputs: [u8], out: u64) -> i32 needs { HostRaw, std.Unsafe } {
+    if frame < -999.0 {
+        assert false
+    }
+    let addrs = box_addrs(ctx) ?? return ERR_INVALID_HANDLE
+    let s = match parse_slot_f32(slot) {
+        .Some(v) => v,
+        .None => return ERR_VALIDATION
+    }
+    let payload = Vec.new<u8>()
+    payload.push_u32_le(MAGIC_EVAL_V2)
+    payload.push_u16_le(2u16)
+    payload.push_u16_le(1u16)
+    payload.push_u64_le(42u64)
+    payload.push_u16_le(1u16)
+    payload.push_u16_le(0u16)
+    payload.push_u32_le(0u32)
+    payload.push_u32_le(0u32)
+    push_str(mut payload, "BloodExt")
+    payload.push_u32_le(3u32)
+    payload.push_u32_le(1u32)
+    payload.push_byte(0u8)
+    payload.push_byte(0u8)
+    payload.push_byte(0u8)
+    payload.push_byte(229u8)
+    payload.push_byte(72u8)
+    payload.push_byte(77u8)
+    payload.push_byte(255u8)
+    push_f32(mut payload, 0.35f32)
+    push_f32(mut payload, 0.0f32)
+    push_f32(mut payload, 0.0f32)
+    push_f32(mut payload, 0.0f32)
+    push_f32(mut payload, 0.0f32)
+    push_f32(mut payload, s)
+    push_f32(mut payload, 0.0f32)
+    push_f32(mut payload, 0.0f32)
+    push_f32(mut payload, 0.0f32)
+    push_f32(mut payload, 0.0f32)
+    push_f32(mut payload, s)
+    payload.push_u32_le(0u32)
+    payload.push_u32_le(1u32)
+    payload.push_u32_le(2u32)
+    out_clear_write(addrs, out, payload.view_of())
+}
+
+@export("bext_eval")
+pub fn bext_eval(ctx: u64, slot: [u8], frame: f32, inputs: [u8], out: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { HostRaw } {
+            eval_impl(ctx, slot, frame, inputs, out)
+        }
+    }
+}
+
+priv fn actor_setup_impl(ctx: u64, scene: u64, entity: u64, slot: [u8]) -> i32 {
+    if slot.len() == 0u64 {
+        return OK
+    }
+    slot_validate_impl(slot)
+}
+
+@export("bext_actor_setup")
+pub fn bext_actor_setup(ctx: u64, scene: u64, entity: u64, slot: [u8]) -> i32 {
+    actor_setup_impl(ctx, scene, entity, slot)
+}
+
+priv fn panel_build_impl(ctx: u64, slot: [u8], out: u64) -> i32 needs { HostRaw, std.Unsafe } {
+    let addrs = box_addrs(ctx) ?? return ERR_INVALID_HANDLE
+    let v = if slot.len() == 0u64 {
+        0.25f32
+    } else {
+        match parse_slot_f32(slot) {
+            .Some(x) => x,
+            .None => return ERR_VALIDATION
+        }
+    }
+    let p = Vec.new<u8>()
+    p.push_u32_le(MAGIC_PANEL_V2)
+    p.push_u16_le(2u16)
+    p.push_u16_le(0u16)
+    push_str(mut p, "test.blood_ext.panel")
+    push_str(mut p, "Blood Ext")
+    push_str(mut p, "test.blood_ext.slot")
+    p.push_u16_le(1u16)
+    push_str(mut p, "Main")
+    p.push_u16_le(1u16)
+    push_str(mut p, "general")
+    push_str(mut p, "General")
+    p.push_byte(0u8)
+    p.push_byte(0u8)
+    p.push_u16_le(1u16)
+    p.push_byte(0u8)
+    push_str(mut p, "value")
+    push_str(mut p, "Value")
+    p.push_byte(0u8)
+    p.push_u32_le(0u32)
+    p.push_u32_le(0u32)
+    push_str(mut p, "")
+    push_f32(mut p, 0.0f32)
+    push_f32(mut p, 1.0f32)
+    push_f32(mut p, 0.01f32)
+    push_f32(mut p, 0.25f32)
+    push_f32(mut p, v)
+    push_str(mut p, "")
+    out_clear_write(addrs, out, p.view_of())
+}
+
+@export("bext_panel_build")
+pub fn bext_panel_build(ctx: u64, slot: [u8], out: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { HostRaw } {
+            panel_build_impl(ctx, slot, out)
+        }
+    }
+}
+
+priv fn overlay_build_impl(ctx: u64, slot: [u8], frame: f32, out: u64) -> i32 needs { HostRaw, std.Unsafe } {
+    let addrs = box_addrs(ctx) ?? return ERR_INVALID_HANDLE
+    let v = if slot.len() == 0u64 {
+        0.25f32
+    } else {
+        match parse_slot_f32(slot) {
+            .Some(x) => x,
+            .None => return ERR_VALIDATION
+        }
+    }
+    let p = Vec.new<u8>()
+    p.push_u32_le(MAGIC_OVERLAY_V1)
+    p.push_u16_le(1u16)
+    p.push_u16_le(0u16)
+    push_str(mut p, "test.blood_ext.overlay")
+    p.push_u32_le(1u32)
+    p.push_byte(4u8)
+    p.push_u32_le(1u32)
+    p.push_u32_le(0xFFE5484Du32)
+    push_f32(mut p, 0.08f32)
+    push_str(mut p, "value_handle")
+    p.push_u32_le(1u32)
+    push_f32(mut p, v * 0.5f32)
+    push_f32(mut p, 0.0f32)
+    push_f32(mut p, 0.0f32)
+    out_clear_write(addrs, out, p.view_of())
+}
+
+@export("bext_overlay_build")
+pub fn bext_overlay_build(ctx: u64, slot: [u8], frame: f32, out: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { HostRaw } {
+            overlay_build_impl(ctx, slot, frame, out)
+        }
+    }
+}
+
+priv fn overlay_event_impl(ctx: u64, slot: [u8], event: [u8], out: u64) -> i32 needs { HostRaw, std.Unsafe } {
+    let addrs = box_addrs(ctx) ?? return ERR_INVALID_HANDLE
+    if event.len() != 40u64 {
+        return ERR_INVALID_ARG
+    }
+    let magic = std.bytes.load_u32_le(event, 0u64)
+    if magic != MAGIC_OVERLAY_EVT_V1 {
+        return ERR_VALIDATION
+    }
+    let v = match parse_slot_f32(slot) {
+        .Some(x) => x,
+        .None => return ERR_VALIDATION
+    }
+    let dx = std.f32.from_bits(std.bytes.load_u32_le(event, 24u64))
+    if !std.f32.is_finite(dx) {
+        return ERR_VALIDATION
+    }
+    let nv = v + dx
+    let payload = Vec.new<u8>()
+    push_f32(mut payload, nv)
+    out_clear_write(addrs, out, payload.view_of())
+}
+
+@export("bext_overlay_event")
+pub fn bext_overlay_event(ctx: u64, slot: [u8], event: [u8], out: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { HostRaw } {
+            overlay_event_impl(ctx, slot, event, out)
+        }
+    }
+}
+
+priv fn write_library_item(mut out: Vec<u8>, id: str, label: str, category: str) {
+    let body = Vec.new<u8>()
+    push_str_aligned(mut body, id)
+    push_str_aligned(mut body, label)
+    push_str_aligned(mut body, category)
+    body.push_u32_le(0u32)
+    body.push_u32_le(0u32)
+    body.push_u32_le(0u32)
+    body.push_u32_le(0u32)
+    body.push_u32_le(0u32)
+    pad4(mut body)
+    out.push_u32_le((4u64 + body.len()).to_u32())
+    out.push_bytes(body.view_of())
+}
+
+priv fn lib_list_impl(ctx: u64, out: u64) -> i32 needs { HostRaw, std.Unsafe } {
+    let addrs = box_addrs(ctx) ?? return ERR_INVALID_HANDLE
+    let p = Vec.new<u8>()
+    p.push_u32_le(MAGIC_LIBRARY_V1)
+    p.push_u16_le(1u16)
+    p.push_u16_le(0u16)
+    p.push_u32_le(2u32)
+    write_library_item(mut p, "half", "Half", "Presets")
+    write_library_item(mut p, "full", "Full", "Presets")
+    out_clear_write(addrs, out, p.view_of())
+}
+
+@export("bext_lib_list")
+pub fn bext_lib_list(ctx: u64, out: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { HostRaw } {
+            lib_list_impl(ctx, out)
+        }
+    }
+}
+
+priv fn read_cstring(addr: u64) -> str needs { std.Unsafe } {
+    if addr == 0u64 {
+        return ""
+    }
+    let p = std.ffi.Ptr.from_raw<u8>(addr)
+    let n = 0u64
+    while p.read_at(n) != 0u8 {
+        n = n + 1u64
+    }
+    let buf = Vec.with_capacity<u8>(n)
+    let i = 0u64
+    while i < n {
+        buf.push(p.read_at(i))
+        i = i + 1u64
+    }
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+priv fn lib_apply_impl(ctx: u64, item_addr: u64, slot: [u8], out: u64) -> i32 needs { HostRaw, std.Unsafe } {
+    let addrs = box_addrs(ctx) ?? return ERR_INVALID_HANDLE
+    let item = read_cstring(item_addr)
+    let val = if item == "half" {
+        0.5f32
+    } else if item == "full" {
+        1.0f32
+    } else {
+        return ERR_NOT_FOUND
+    }
+    let body = Vec.new<u8>()
+    push_str_aligned(mut body, "gain")
+    body.push_u32_le(0u32)
+    push_f32(mut body, val)
+    push_f32(mut body, 0.0f32)
+    push_f32(mut body, 0.0f32)
+    push_f32(mut body, 0.0f32)
+    body.push_u32_le(0u32)
+    pad4(mut body)
+    let p = Vec.new<u8>()
+    p.push_u32_le(MAGIC_APPLY_V1)
+    p.push_u16_le(1u16)
+    p.push_u16_le(0u16)
+    p.push_u32_le(0u32)
+    p.push_u32_le(1u32)
+    p.push_u32_le((4u64 + body.len()).to_u32())
+    p.push_bytes(body.view_of())
+    out_clear_write(addrs, out, p.view_of())
+}
+
+@export("bext_lib_apply")
+pub fn bext_lib_apply(ctx: u64, item: u64, slot: [u8], out: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { HostRaw } {
+            lib_apply_impl(ctx, item, slot, out)
+        }
+    }
+}

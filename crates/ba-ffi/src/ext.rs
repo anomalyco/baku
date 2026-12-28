@@ -20,7 +20,8 @@ static NATIVE_EXT_REGISTRY: OnceLock<NativeExtRegistry> = OnceLock::new();
 pub fn native_ext_registry() -> &'static NativeExtRegistry {
     NATIVE_EXT_REGISTRY.get_or_init(|| {
         actor::install_actors();
-        NativeExtRegistry::new()
+        ba_ext::native_v2::set_default_host_lookup(host::ba_host_lookup);
+        NativeExtRegistry::with_host_lookup(host::ba_host_lookup)
     })
 }
 
