@@ -528,6 +528,21 @@ impl FluidSession {
         self.frame
     }
 
+    /// True when the next [`Self::step_frame`] has existing liquid particles,
+    /// retired narrow-band interior liquid, or at least one active liquid emitter.
+    #[must_use]
+    pub fn has_or_will_emit_liquid(&self) -> bool {
+        if self
+            .liquid
+            .as_ref()
+            .is_some_and(|l| l.particle_count() > 0 || l.has_grid_interior_liquid())
+        {
+            return true;
+        }
+        let f = self.frame;
+        self.liquid_emitters.iter().any(|e| e.is_active(f))
+    }
+
     pub fn current_time_s(&self) -> f32 {
         self.time_s
     }
@@ -780,7 +795,7 @@ impl FluidSession {
                         )?);
                         break;
                     }
-                    stats = Some(solver.step_frame(frame_idx, time_s, &self.colliders)?);
+                    stats = Some(solver.step_frame_synced(frame_idx, time_s, &self.colliders)?);
                     remaining = max_particles.saturating_sub(solver.particle_count() as usize);
                 }
                 for (ei, emitter) in self.liquid_emitters.iter().enumerate() {
@@ -1013,7 +1028,7 @@ impl FluidSession {
             return Ok(FluidMesh::default());
         };
         let count = liquid.particle_count();
-        if count == 0 && liquid.grid_interior().is_none() {
+        if count == 0 && !liquid.has_grid_interior_liquid() {
             return Ok(FluidMesh::default());
         }
         if self.mesher.is_none() {

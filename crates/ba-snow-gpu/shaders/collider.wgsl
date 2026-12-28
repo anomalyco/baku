@@ -66,10 +66,22 @@ fn lattice_velocity(s: Shape, p: vec3<f32>) -> vec3<f32> {
 }
 
 const DEFORM_HDR: u32 = 16u;
-const DEFORM_STRIDE: u32 = 40u;
+const DEFORM_NODE_STRIDE: u32 = 16u;
+const DEFORM_TRI_STRIDE: u32 = 32u;
 
 fn deform_vec3(at: u32) -> vec3<f32> {
   return vec3(lattice[at], lattice[at + 1u], lattice[at + 2u]);
+}
+
+// Exact interpolated subtree AABB squared distance at alpha in [0, 1].
+// Because every vertex moves linearly between x0 and x1, mix(lo0, lo1, alpha)
+// and mix(hi0, hi1, alpha) tightly bound the entire subtree at alpha.
+fn deform_box_d2(x: vec3<f32>, nat: u32, alpha: f32) -> f32 {
+  let lo = mix(deform_vec3(nat), deform_vec3(nat + 8u), alpha);
+  let hi = mix(deform_vec3(nat + 4u), deform_vec3(nat + 12u), alpha);
+  let eps = 1e-6 * (vec3(1.0) + max(abs(lo), abs(hi)));
+  let d = x - clamp(x, lo - eps, hi + eps);
+  return dot(d, d);
 }
 
 fn deform_n10(bits: u32) -> vec3<f32> {
@@ -143,9 +155,7 @@ fn deform_collide(s: Shape, pose: Pose, x: vec3<f32>) -> Hit {
   let use_next = pose.origin.w >= 1.5;
   let alpha = clamp(select(pose.origin.w, pose.origin.w - 2.0, use_next), 0.0, 1.0);
   let base = select(s.kind.y, s.kind.z, use_next);
-  let slo = deform_vec3(base);
   let inv_dt = lattice[base + 3u];
-  let shi = deform_vec3(base + 4u);
   let max_speed = lattice[base + 7u];
   let count = bitcast<u32>(lattice[base + 8u]);
   if (count == 0u) {
@@ -156,14 +166,18 @@ fn deform_collide(s: Shape, pose: Pose, x: vec3<f32>) -> Hit {
   let dx = frame.origin_dx.w;
   let band = 2.0 * dx;
 
-  let outside = x - clamp(x, slo, shi);
+  let nodes = base + DEFORM_HDR;
+  let rlo = mix(deform_vec3(nodes), deform_vec3(nodes + 8u), alpha);
+  let rhi = mix(deform_vec3(nodes + 4u), deform_vec3(nodes + 12u), alpha);
+  let reps = 1e-6 * (vec3(1.0) + max(abs(rlo), abs(rhi)));
+  let outside = x - clamp(x, rlo - reps, rhi + reps);
   let gap = length(outside);
   if (gap - shell > band) {
     return Hit(outside / max(gap, 1e-12), gap - shell, vec3(max_speed, 0.0, 0.0));
   }
 
   // O(1) GPU narrow-band midpoint SDF fast reject for empty space inside the
-  // swept AABB (e.g. between walking legs).
+  // root AABB (e.g. between walking legs), scaled by exact |alpha - 0.5| travel.
   let sdf_off = bitcast<u32>(lattice[base + 11u]);
   if (sdf_off != NONE) {
     let dims = vec3<u32>(
@@ -178,53 +192,104 @@ fn deform_collide(s: Shape, pose: Pose, x: vec3<f32>) -> Hit {
     if (all(g >= vec3(0.0)) && all(g < vec3<f32>(dims))) {
       let gi = vec3<u32>(g);
       let d_mid = lattice[sdf_off + 4u + gi.x + dims.x * (gi.y + dims.y * gi.z)];
-      let lower = d_mid - half_disp - 0.9 * vox;
+      let disp = abs(alpha - 0.5) * (2.0 * half_disp);
+      let lower = d_mid - disp - 0.9 * vox;
       if (lower > band) {
         return Hit(vec3(0.0, 0.0, 1.0), lower, vec3(max_speed, 0.0, 0.0));
       }
     }
   }
 
-  let nodes = base + DEFORM_HDR;
+  // Near-child-first traversal over compact 64-byte interpolated endpoint AABBs.
+  // `mesh_bvh` is an exact median-split tree, so stack depth is <= log2(count) < 32.
+  let tris = nodes + count * DEFORM_NODE_STRIDE;
+  // Seed a tight upper bound by descending straight to the nearest leaf using
+  // only the compact 64-byte AABB array, keeping the best ancestor/leaf vertex
+  // (using the exact triangle closest point at the leaf and checking one
+  // alternate sibling to avoid wrong-turn traps on curved shells).
   var uk = 0u;
+  var alt = NONE;
+  var alt_d2 = 1.0e30;
   loop {
-    let uat = nodes + uk * DEFORM_STRIDE;
+    let uat = nodes + uk * DEFORM_NODE_STRIDE;
     let uend = bitcast<u32>(lattice[uat + 3u]);
-    if (uk + 1u >= uend) { break; }
-    uk += 1u;
-    let lat = nodes + uk * DEFORM_STRIDE;
+    let left = uk + 1u;
+    if (left >= uend) { break; }
+    let lat = nodes + left * DEFORM_NODE_STRIDE;
     let right = bitcast<u32>(lattice[lat + 3u]);
     if (right < uend) {
-      let rat = nodes + right * DEFORM_STRIDE;
-      let da = x - clamp(x, deform_vec3(lat), deform_vec3(lat + 4u));
-      let db = x - clamp(x, deform_vec3(rat), deform_vec3(rat + 4u));
-      if (dot(db, db) < dot(da, da)) { uk = right; }
+      let dl2 = deform_box_d2(x, lat, alpha);
+      let dr2 = deform_box_d2(x, nodes + right * DEFORM_NODE_STRIDE, alpha);
+      if (dr2 < dl2) {
+        if (dl2 <= alt_d2) { alt = left; alt_d2 = dl2; }
+        uk = right;
+      } else {
+        if (dr2 <= alt_d2) { alt = right; alt_d2 = dr2; }
+        uk = left;
+      }
+    } else {
+      uk = left;
     }
   }
-  let uat = nodes + uk * DEFORM_STRIDE;
   var best2 = 1.0e30;
-  if ((bitcast<u32>(lattice[uat + 7u]) & 1u) == 0u) {
-    let ua = mix(deform_vec3(uat + 8u), deform_vec3(uat + 20u), alpha);
-    let uv = x - ua;
-    best2 = dot(uv, uv) * 1.0001 + 1e-12;
+  if ((bitcast<u32>(lattice[nodes + uk * DEFORM_NODE_STRIDE + 7u]) & 1u) == 0u) {
+    let utat = tris + uk * DEFORM_TRI_STRIDE;
+    let ua = mix(deform_vec3(utat), deform_vec3(utat + 12u), alpha);
+    let ub = mix(deform_vec3(utat + 4u), deform_vec3(utat + 16u), alpha);
+    let uc = mix(deform_vec3(utat + 8u), deform_vec3(utat + 20u), alpha);
+    let sc = deform_tri_closest(x, ua, ub, uc);
+    best2 = dot(sc.delta, sc.delta) * 1.0001 + 1e-12;
   }
-
+  if (alt != NONE && alt_d2 < best2) {
+    var ak = alt;
+    loop {
+      let aat = nodes + ak * DEFORM_NODE_STRIDE;
+      let aend = bitcast<u32>(lattice[aat + 3u]);
+      let left = ak + 1u;
+      if (left >= aend) { break; }
+      ak = left;
+      let lat = nodes + left * DEFORM_NODE_STRIDE;
+      let right = bitcast<u32>(lattice[lat + 3u]);
+      if (right < aend) {
+        let dl2 = deform_box_d2(x, lat, alpha);
+        let dr2 = deform_box_d2(x, nodes + right * DEFORM_NODE_STRIDE, alpha);
+        if (dr2 < dl2) { ak = right; }
+      }
+    }
+    if ((bitcast<u32>(lattice[nodes + ak * DEFORM_NODE_STRIDE + 7u]) & 1u) == 0u) {
+      let atat = tris + ak * DEFORM_TRI_STRIDE;
+      let ua = mix(deform_vec3(atat), deform_vec3(atat + 12u), alpha);
+      let ub = mix(deform_vec3(atat + 4u), deform_vec3(atat + 16u), alpha);
+      let uc = mix(deform_vec3(atat + 8u), deform_vec3(atat + 20u), alpha);
+      let sc = deform_tri_closest(x, ua, ub, uc);
+      best2 = min(best2, dot(sc.delta, sc.delta) * 1.0001 + 1e-12);
+    }
+  }
+  // If we're only interested in open shells, cap search radius at band + shell.
+  if (is_open) {
+    let lim = band + shell;
+    best2 = min(best2, lim * lim * 1.0001 + 1e-12);
+  }
   var best_i = NONE;
   var closest = DeformTriHit(vec3(0.0), vec3(1.0, 0.0, 0.0), 0u);
   var k = 0u;
   while (k < count) {
-    let at = nodes + k * DEFORM_STRIDE;
-    let d = x - clamp(x, deform_vec3(at), deform_vec3(at + 4u));
-    if (dot(d, d) >= best2) {
-      k = bitcast<u32>(lattice[at + 3u]);
+    let nat = nodes + k * DEFORM_NODE_STRIDE;
+    if (deform_box_d2(x, nat, alpha) >= best2) {
+      k = bitcast<u32>(lattice[nat + 3u]);
       continue;
     }
     let cur = k;
     k += 1u;
-    if ((bitcast<u32>(lattice[at + 7u]) & 1u) != 0u) { continue; }
-    let a = mix(deform_vec3(at + 8u), deform_vec3(at + 20u), alpha);
-    let b = mix(deform_vec3(at + 12u), deform_vec3(at + 24u), alpha);
-    let c = mix(deform_vec3(at + 16u), deform_vec3(at + 28u), alpha);
+    if ((bitcast<u32>(lattice[nat + 7u]) & 1u) != 0u) { continue; }
+    let tat = tris + cur * DEFORM_TRI_STRIDE;
+    let a = mix(deform_vec3(tat), deform_vec3(tat + 12u), alpha);
+    let b = mix(deform_vec3(tat + 4u), deform_vec3(tat + 16u), alpha);
+    let c = mix(deform_vec3(tat + 8u), deform_vec3(tat + 20u), alpha);
+    let tlo = min(a, min(b, c));
+    let thi = max(a, max(b, c));
+    let td = x - clamp(x, tlo, thi);
+    if (dot(td, td) >= best2) { continue; }
     let cand = deform_tri_closest(x, a, b, c);
     let d2 = dot(cand.delta, cand.delta);
     if (d2 < best2) {
@@ -233,17 +298,20 @@ fn deform_collide(s: Shape, pose: Pose, x: vec3<f32>) -> Hit {
       closest = cand;
     }
   }
+  if (best_i == NONE && is_open) {
+    return Hit(vec3(0.0, 0.0, 1.0), band + 1e-4, vec3(max_speed, 0.0, 0.0));
+  }
   if (best_i == NONE) {
     return Hit(vec3(0.0, 0.0, 1.0), 1.0e9, vec3(0.0));
   }
 
-  let at = nodes + best_i * DEFORM_STRIDE;
-  let a0 = deform_vec3(at + 8u);
-  let b0 = deform_vec3(at + 12u);
-  let c0 = deform_vec3(at + 16u);
-  let a1 = deform_vec3(at + 20u);
-  let b1 = deform_vec3(at + 24u);
-  let c1 = deform_vec3(at + 28u);
+  let at = tris + best_i * DEFORM_TRI_STRIDE;
+  let a0 = deform_vec3(at);
+  let b0 = deform_vec3(at + 4u);
+  let c0 = deform_vec3(at + 8u);
+  let a1 = deform_vec3(at + 12u);
+  let b1 = deform_vec3(at + 16u);
+  let c1 = deform_vec3(at + 20u);
   let a = mix(a0, a1, alpha);
   let b = mix(b0, b1, alpha);
   let c = mix(c0, c1, alpha);
@@ -259,33 +327,33 @@ fn deform_collide(s: Shape, pose: Pose, x: vec3<f32>) -> Hit {
     var pseudo = face_n;
     switch (closest.feature) {
       case 1u: {
+        let p0 = deform_norm_or(deform_n10(bitcast<u32>(lattice[at + 3u])), face_n);
+        let p1 = deform_norm_or(deform_n10(bitcast<u32>(lattice[at + 15u])), face_n);
+        pseudo = deform_norm_or(mix(p0, p1, alpha), face_n);
+      }
+      case 2u: {
+        let p0 = deform_norm_or(deform_n10(bitcast<u32>(lattice[at + 7u])), face_n);
+        let p1 = deform_norm_or(deform_n10(bitcast<u32>(lattice[at + 19u])), face_n);
+        pseudo = deform_norm_or(mix(p0, p1, alpha), face_n);
+      }
+      case 3u: {
         let p0 = deform_norm_or(deform_n10(bitcast<u32>(lattice[at + 11u])), face_n);
         let p1 = deform_norm_or(deform_n10(bitcast<u32>(lattice[at + 23u])), face_n);
         pseudo = deform_norm_or(mix(p0, p1, alpha), face_n);
       }
-      case 2u: {
-        let p0 = deform_norm_or(deform_n10(bitcast<u32>(lattice[at + 15u])), face_n);
-        let p1 = deform_norm_or(deform_n10(bitcast<u32>(lattice[at + 27u])), face_n);
-        pseudo = deform_norm_or(mix(p0, p1, alpha), face_n);
-      }
-      case 3u: {
-        let p0 = deform_norm_or(deform_n10(bitcast<u32>(lattice[at + 19u])), face_n);
-        let p1 = deform_norm_or(deform_n10(bitcast<u32>(lattice[at + 31u])), face_n);
-        pseudo = deform_norm_or(mix(p0, p1, alpha), face_n);
-      }
       case 4u: {
-        let e0 = deform_norm_or(deform_n10(bitcast<u32>(lattice[at + 32u])), face_n);
-        let e1 = deform_norm_or(deform_n10(bitcast<u32>(lattice[at + 35u])), face_n);
+        let e0 = deform_norm_or(deform_n10(bitcast<u32>(lattice[at + 24u])), face_n);
+        let e1 = deform_norm_or(deform_n10(bitcast<u32>(lattice[at + 27u])), face_n);
         pseudo = deform_norm_or(mix(e0, e1, alpha), face_n);
       }
       case 5u: {
-        let e0 = deform_norm_or(deform_n10(bitcast<u32>(lattice[at + 33u])), face_n);
-        let e1 = deform_norm_or(deform_n10(bitcast<u32>(lattice[at + 36u])), face_n);
+        let e0 = deform_norm_or(deform_n10(bitcast<u32>(lattice[at + 25u])), face_n);
+        let e1 = deform_norm_or(deform_n10(bitcast<u32>(lattice[at + 28u])), face_n);
         pseudo = deform_norm_or(mix(e0, e1, alpha), face_n);
       }
       case 6u: {
-        let e0 = deform_norm_or(deform_n10(bitcast<u32>(lattice[at + 34u])), face_n);
-        let e1 = deform_norm_or(deform_n10(bitcast<u32>(lattice[at + 37u])), face_n);
+        let e0 = deform_norm_or(deform_n10(bitcast<u32>(lattice[at + 26u])), face_n);
+        let e1 = deform_norm_or(deform_n10(bitcast<u32>(lattice[at + 29u])), face_n);
         pseudo = deform_norm_or(mix(e0, e1, alpha), face_n);
       }
       default: {}

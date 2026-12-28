@@ -230,3 +230,92 @@ pub(super) fn positions(blend: &Blend<'_>, mesh: &Mesh, frame: f32) -> Result<Ve
     );
     Ok(blended.iter().map(|position| position.to_array()).collect())
 }
+
+/// Batch-evaluate a mesh's shape keys across `frames`, reading and preparing
+/// the shape-key blocks and action/fmodifier tables once instead of per frame,
+/// and reusing the previous blended buffer whenever coefficients are unchanged.
+pub(super) fn positions_batch_for_object(
+    blend: &Blend<'_>,
+    object_old: u64,
+    mesh: &Mesh,
+    frames: &[f32],
+) -> Result<Vec<Vec<[f32; 3]>>> {
+    if frames.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mesh_value = blend
+        .get(mesh.old)
+        .filter(|value| value.ty() == "Mesh")
+        .context("missing mesh for shape keys")?;
+    let keys = shape::shape_keys(mesh_value)
+        .context("invalid shape key data")?
+        .context("mesh has no shape keys")?;
+    if let Some(ob) = blend.get(object_old).filter(|v| v.ty() == "Object")
+        && ob.int("shapeflag") & 1 != 0
+    {
+        let idx = usize::try_from((ob.int("shapenr") - 1).max(0)).unwrap_or(0);
+        if let Some(block) = keys.blocks.get(idx)
+            && block.positions.len() == mesh.positions.len()
+        {
+            return Ok(vec![block.positions.clone(); frames.len()]);
+        }
+    }
+    let key = mesh_value
+        .follow("key")
+        .filter(|value| value.ty() == "Key")
+        .context("missing shape key owner")?;
+    let prepared = shape::prepare(&keys, mesh)?;
+    let base_weights: Vec<f32> = keys.blocks.iter().map(|block| block.value).collect();
+    let anim_data = action::anim_data(key);
+    let (actions, stacks) = if anim_data.is_some() {
+        let actions: Vec<_> = blend.actions().collect();
+        let stacks = ba_anim::fmodifier::stacks(blend, &actions);
+        (actions, Some(stacks))
+    } else {
+        (Vec::new(), None)
+    };
+    let has_drivers = key
+        .follow("adt")
+        .is_some_and(|a| a.ptr("drivers.first") != 0);
+    let empty_values = action::Values::new();
+
+    let mut out = Vec::with_capacity(frames.len());
+    let mut prev_coeffs: Option<Vec<f32>> = None;
+    let mut prev_pos: Option<Vec<[f32; 3]>> = None;
+    for &frame in frames {
+        ensure!(frame.is_finite(), "invalid shape key animation frame");
+        let mut weights = base_weights.clone();
+        let mut time = keys.time;
+        if let (Some(data), Some(stacks)) = (&anim_data, &stacks) {
+            let mut values = action::evaluate_with(data, &actions, frame, &empty_values, stacks)?;
+            if has_drivers && let Ok(drivers) = ba_anim::driver::Drivers::read_at(key, frame) {
+                let mut driven = values.clone();
+                if drivers.evaluate(frame, &mut driven).is_ok() {
+                    values = driven;
+                }
+            }
+            binding::apply_shapes(&values, &keys, &mut weights, &mut time)?;
+        }
+        let coefficients = shape::coefficients(&keys, &weights, time)?;
+        if let (Some(pc), Some(pp)) = (&prev_coeffs, &prev_pos)
+            && *pc == coefficients
+        {
+            out.push(pp.clone());
+            continue;
+        }
+        let blended = shape::blend(&prepared, &coefficients)?;
+        ensure!(
+            blended.len() == mesh.positions.len(),
+            "shape key result vertex count mismatch"
+        );
+        ensure!(
+            blended.iter().all(|position| position.is_finite()),
+            "invalid shape key result position"
+        );
+        let pos: Vec<[f32; 3]> = blended.iter().map(|position| position.to_array()).collect();
+        prev_coeffs = Some(coefficients);
+        prev_pos = Some(pos.clone());
+        out.push(pos);
+    }
+    Ok(out)
+}

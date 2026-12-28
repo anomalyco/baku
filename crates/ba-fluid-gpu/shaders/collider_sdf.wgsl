@@ -1024,29 +1024,16 @@ fn deform_triangle_point(p: vec3<f32>, a: vec3<f32>, b: vec3<f32>, c: vec3<f32>)
   return DeformClosest(delta, vec3<f32>(u, v, w), 0u);
 }
 
-fn deform_upper_bound(p: vec3<f32>, root: u32, alpha: f32) -> f32 {
-  var k = root;
-  loop {
-    let end = prims[k].kind_flags.x;
-    if (k + 2u >= end) { break; }
-    k += 2u;
-    let right = prims[k].kind_flags.x;
-    if (right < end) {
-      let a = box_delta(p, prims[k]);
-      let b = box_delta(p, prims[right]);
-      if (dot(b, b) < dot(a, a)) { k = right; }
-    }
-  }
-  if ((prims[k + 1u].kind_flags.x & 1u) != 0u) {
-    return 1e30;
-  }
-  let a = mix(prims[k].vel_lin.xyz, prims[k + 1u].vel_lin.xyz, alpha);
-  let v = p - a;
-  return dot(v, v) * 1.0001 + 1e-12;
+fn deform_box_delta(p: vec3<f32>, k: u32, alpha: f32) -> vec3<f32> {
+  let lo = mix(prims[k].p0.xyz, prims[k + 1u].pivot.xyz, alpha);
+  let hi = mix(prims[k].p1.xyz, prims[k + 1u].translation.xyz, alpha);
+  let eps = 1e-6 * (vec3<f32>(1.0) + max(abs(lo), abs(hi)));
+  return p - clamp(p, lo - eps, hi + eps);
 }
 
 // Deforming mesh (kind == 6u): 2 GpuColliderPrim records per preorder BVH node,
-// swept AABB over [0, 1], exact linear vertex interpolation at alpha = prim.p0.x,
+// endpoint AABBs at alpha=0 (n0.p0/p1) and alpha=1 (n1.pivot/translation)
+// interpolated tightly at alpha = prim.p0.x, exact linear vertex interpolation,
 // angle-weighted pseudonormals, and barycentric surface velocity using inv_dt = prim.p0.y.
 fn deform_mesh_query(prim: GpuColliderPrim, p: vec3<f32>) -> DeformHit {
   let root = prim.kind_flags.z;
@@ -1055,24 +1042,42 @@ fn deform_mesh_query(prim: GpuColliderPrim, p: vec3<f32>) -> DeformHit {
   }
   let alpha = clamp(prim.p0.x, 0.0, 1.0);
   let inv_dt = prim.p0.y;
-  let first = prims[root];
-  let outside = box_delta(p, first);
+  let outside = deform_box_delta(p, root, alpha);
   let band = 4.0 * params.domain_min_dx.w;
   if (dot(outside, outside) > band * band) {
     return DeformHit(vec4<f32>(normalize(outside), length(outside)), vec3<f32>(0.0));
   }
-  var best2 = deform_upper_bound(p, root, alpha);
+  var uk = root;
+  loop {
+    let uend = prims[uk].kind_flags.x;
+    if (uk + 2u >= uend) { break; }
+    uk += 2u;
+    let right = prims[uk].kind_flags.x;
+    if (right < uend) {
+      let da = deform_box_delta(p, uk, alpha);
+      let db = deform_box_delta(p, right, alpha);
+      if (dot(db, db) < dot(da, da)) { uk = right; }
+    }
+  }
+  var best2 = 1e30;
+  if ((prims[uk + 1u].kind_flags.x & 1u) == 0u) {
+    let ua = mix(prims[uk].vel_lin.xyz, prims[uk + 1u].vel_lin.xyz, alpha);
+    let ub = mix(prims[uk].vel_ang_adh.xyz, prims[uk + 1u].vel_ang_adh.xyz, alpha);
+    let uc = mix(prims[uk].rotation.xyz, prims[uk + 1u].rotation.xyz, alpha);
+    let sc = deform_triangle_point(p, ua, ub, uc);
+    best2 = dot(sc.delta, sc.delta) * 1.0001 + 1e-12;
+  }
   var best_k = 0xffffffffu;
   var closest = DeformClosest(vec3<f32>(0.0), vec3<f32>(1.0, 0.0, 0.0), 0u);
   var k = root;
-  let root_end = first.kind_flags.x;
+  let root_end = prims[root].kind_flags.x;
   while (k < root_end) {
-    let n0 = prims[k];
-    let lower = box_delta(p, n0);
+    let lower = deform_box_delta(p, k, alpha);
     if (dot(lower, lower) >= best2) {
-      k = n0.kind_flags.x;
+      k = prims[k].kind_flags.x;
       continue;
     }
+    let n0 = prims[k];
     let n1 = prims[k + 1u];
     let cur = k;
     k += 2u;
@@ -1080,6 +1085,8 @@ fn deform_mesh_query(prim: GpuColliderPrim, p: vec3<f32>) -> DeformHit {
     let a = mix(n0.vel_lin.xyz, n1.vel_lin.xyz, alpha);
     let b = mix(n0.vel_ang_adh.xyz, n1.vel_ang_adh.xyz, alpha);
     let c = mix(n0.rotation.xyz, n1.rotation.xyz, alpha);
+    let td = p - clamp(p, min(a, min(b, c)), max(a, max(b, c)));
+    if (dot(td, td) >= best2) { continue; }
     let cand = deform_triangle_point(p, a, b, c);
     let d2 = dot(cand.delta, cand.delta);
     if (d2 < best2) {

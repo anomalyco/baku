@@ -28,8 +28,15 @@ use crate::types::GpuColliderPrim;
 /// Float count of the header written by [`DeformingBvh::pack_snow_slot`].
 pub const SNOW_DEFORM_HEADER_FLOATS: usize = 16;
 
-/// Float count per BVH node written by [`DeformingBvh::pack_snow_slot`].
-pub const SNOW_DEFORM_NODE_FLOATS: usize = 40;
+/// Float count per compact endpoint-AABB record in [`DeformingBvh::pack_snow_slot`].
+const SNOW_DEFORM_BOUNDS_FLOATS: usize = 16;
+
+/// Float count per triangle payload record in [`DeformingBvh::pack_snow_slot`].
+const SNOW_DEFORM_TRI_FLOATS: usize = 32;
+
+/// Total float count per BVH node written by [`DeformingBvh::pack_snow_slot`]
+/// (16-float SoA endpoint-AABB record + 32-float triangle payload record).
+pub const SNOW_DEFORM_NODE_FLOATS: usize = SNOW_DEFORM_BOUNDS_FLOATS + SNOW_DEFORM_TRI_FLOATS;
 
 /// One world-space vertex-position snapshot of a fixed-topology deforming mesh.
 ///
@@ -684,8 +691,10 @@ pub struct DeformingBvh {
     // Reusable per-frame scratch buffers (never reallocated after `new`).
     x0: Vec<[f32; 3]>,
     x1: Vec<[f32; 3]>,
-    lo: Vec<Vec3>,
-    hi: Vec<Vec3>,
+    lo0: Vec<Vec3>,
+    hi0: Vec<Vec3>,
+    lo1: Vec<Vec3>,
+    hi1: Vec<Vec3>,
     face_n0: Vec<[f32; 3]>,
     face_n1: Vec<[f32; 3]>,
     tri_ang0: Vec<[f32; 3]>,
@@ -895,8 +904,10 @@ impl DeformingBvh {
             is_open,
             x0: Vec::with_capacity(active_vcount),
             x1: Vec::with_capacity(active_vcount),
-            lo: vec![Vec3::ZERO; n],
-            hi: vec![Vec3::ZERO; n],
+            lo0: vec![Vec3::ZERO; n],
+            hi0: vec![Vec3::ZERO; n],
+            lo1: vec![Vec3::ZERO; n],
+            hi1: vec![Vec3::ZERO; n],
             face_n0: vec![[0.0; 3]; n],
             face_n1: vec![[0.0; 3]; n],
             tri_ang0: vec![[0.0; 3]; n],
@@ -929,8 +940,10 @@ impl DeformingBvh {
             is_open,
             x0: Vec::new(),
             x1: Vec::new(),
-            lo: Vec::new(),
-            hi: Vec::new(),
+            lo0: Vec::new(),
+            hi0: Vec::new(),
+            lo1: Vec::new(),
+            hi1: Vec::new(),
             face_n0: Vec::new(),
             face_n1: Vec::new(),
             tri_ang0: Vec::new(),
@@ -1079,6 +1092,8 @@ impl DeformingBvh {
         let sequential = self.last_interval.is_some_and(|(_, prev_i1)| prev_i1 == i0);
         if sequential {
             std::mem::swap(&mut self.x0, &mut self.x1);
+            std::mem::swap(&mut self.lo0, &mut self.lo1);
+            std::mem::swap(&mut self.hi0, &mut self.hi1);
             std::mem::swap(&mut self.face_n0, &mut self.face_n1);
             std::mem::swap(&mut self.vert_n0, &mut self.vert_n1);
             std::mem::swap(&mut self.edge_n0, &mut self.edge_n1);
@@ -1104,6 +1119,8 @@ impl DeformingBvh {
         let sequential = end_frame > 0 && self.last_end_frame == Some(end_frame - 1);
         if sequential {
             std::mem::swap(&mut self.x0, &mut self.x1);
+            std::mem::swap(&mut self.lo0, &mut self.lo1);
+            std::mem::swap(&mut self.hi0, &mut self.hi1);
             std::mem::swap(&mut self.face_n0, &mut self.face_n1);
             std::mem::swap(&mut self.vert_n0, &mut self.vert_n1);
             std::mem::swap(&mut self.edge_n0, &mut self.edge_n1);
@@ -1164,8 +1181,10 @@ impl DeformingBvh {
             let x0 = &self.x0;
             let x1 = &self.x1;
             std::thread::scope(|scope| {
-                let mut lo_rest = self.lo.as_mut_slice();
-                let mut hi_rest = self.hi.as_mut_slice();
+                let mut lo0_rest = self.lo0.as_mut_slice();
+                let mut hi0_rest = self.hi0.as_mut_slice();
+                let mut lo1_rest = self.lo1.as_mut_slice();
+                let mut hi1_rest = self.hi1.as_mut_slice();
                 let mut fn0_rest = self.face_n0.as_mut_slice();
                 let mut fn1_rest = self.face_n1.as_mut_slice();
                 let mut ang0_rest = self.tri_ang0.as_mut_slice();
@@ -1177,8 +1196,10 @@ impl DeformingBvh {
                 while start < n {
                     let len = (n - start).min(chunk);
                     let tris = &tri_verts[start..start + len];
-                    let (lo_c, lo_r) = lo_rest.split_at_mut(len);
-                    let (hi_c, hi_r) = hi_rest.split_at_mut(len);
+                    let (lo0_c, lo0_r) = lo0_rest.split_at_mut(len);
+                    let (hi0_c, hi0_r) = hi0_rest.split_at_mut(len);
+                    let (lo1_c, lo1_r) = lo1_rest.split_at_mut(len);
+                    let (hi1_c, hi1_r) = hi1_rest.split_at_mut(len);
                     let (fn0_c, fn0_r) = fn0_rest.split_at_mut(len);
                     let (fn1_c, fn1_r) = fn1_rest.split_at_mut(len);
                     let (ang0_c, ang0_r) = ang0_rest.split_at_mut(len);
@@ -1186,8 +1207,10 @@ impl DeformingBvh {
                     let (ok0_c, ok0_r) = ok0_rest.split_at_mut(len);
                     let (ok1_c, ok1_r) = ok1_rest.split_at_mut(len);
                     let (degen_c, degen_r) = degen_rest.split_at_mut(len);
-                    lo_rest = lo_r;
-                    hi_rest = hi_r;
+                    lo0_rest = lo0_r;
+                    hi0_rest = hi0_r;
+                    lo1_rest = lo1_r;
+                    hi1_rest = hi1_r;
                     fn0_rest = fn0_r;
                     fn1_rest = fn1_r;
                     ang0_rest = ang0_r;
@@ -1200,17 +1223,19 @@ impl DeformingBvh {
                             let tri = tris[i];
                             let (ia, ib, ic) =
                                 (tri[0] as usize, tri[1] as usize, tri[2] as usize);
-                            let (a0, b0, c0) = (x0[ia], x0[ib], x0[ic]);
                             let (a1, b1, c1) = (x1[ia], x1[ib], x1[ic]);
-                            let va0 = Vec3::from(a0);
-                            let vb0 = Vec3::from(b0);
-                            let vc0 = Vec3::from(c0);
                             let va1 = Vec3::from(a1);
                             let vb1 = Vec3::from(b1);
                             let vc1 = Vec3::from(c1);
-                            lo_c[i] = va0.min(vb0).min(vc0).min(va1).min(vb1).min(vc1);
-                            hi_c[i] = va0.max(vb0).max(vc0).max(va1).max(vb1).max(vc1);
+                            lo1_c[i] = va1.min(vb1).min(vc1);
+                            hi1_c[i] = va1.max(vb1).max(vc1);
                             if !sequential {
+                                let (a0, b0, c0) = (x0[ia], x0[ib], x0[ic]);
+                                let va0 = Vec3::from(a0);
+                                let vb0 = Vec3::from(b0);
+                                let vc0 = Vec3::from(c0);
+                                lo0_c[i] = va0.min(vb0).min(vc0);
+                                hi0_c[i] = va0.max(vb0).max(vc0);
                                 let (ok, n0, angs) = compute_face_and_angles(a0, b0, c0);
                                 ok0_c[i] = ok;
                                 fn0_c[i] = n0;
@@ -1276,14 +1301,18 @@ impl DeformingBvh {
                 let (a0, b0, c0) = (self.x0[ia], self.x0[ib], self.x0[ic]);
                 let (a1, b1, c1) = (self.x1[ia], self.x1[ib], self.x1[ic]);
 
-                let va0 = Vec3::from(a0);
-                let vb0 = Vec3::from(b0);
-                let vc0 = Vec3::from(c0);
                 let va1 = Vec3::from(a1);
                 let vb1 = Vec3::from(b1);
                 let vc1 = Vec3::from(c1);
-                self.lo[i] = va0.min(vb0).min(vc0).min(va1).min(vb1).min(vc1);
-                self.hi[i] = va0.max(vb0).max(vc0).max(va1).max(vb1).max(vc1);
+                self.lo1[i] = va1.min(vb1).min(vc1);
+                self.hi1[i] = va1.max(vb1).max(vc1);
+                if !sequential {
+                    let va0 = Vec3::from(a0);
+                    let vb0 = Vec3::from(b0);
+                    let vc0 = Vec3::from(c0);
+                    self.lo0[i] = va0.min(vb0).min(vc0);
+                    self.hi0[i] = va0.max(vb0).max(vc0);
+                }
 
                 let ok0 = if sequential {
                     self.ok0[i]
@@ -1323,21 +1352,42 @@ impl DeformingBvh {
 
         // Bottom-up refit in reverse preorder: each node's left child is `i + 1`
         // (when `i + 1 < end`) and right child is `node_end[i + 1]` (when `< end`).
-        for i in (0..n).rev() {
-            let end = self.node_end[i] as usize;
-            let left = i + 1;
-            if left < end {
-                self.lo[i] = self.lo[i].min(self.lo[left]);
-                self.hi[i] = self.hi[i].max(self.hi[left]);
-                let right = self.node_end[left] as usize;
-                if right < end {
-                    self.lo[i] = self.lo[i].min(self.lo[right]);
-                    self.hi[i] = self.hi[i].max(self.hi[right]);
+        // On sequential steps `lo0`/`hi0` were already refitted on the previous step.
+        if !sequential {
+            for i in (0..n).rev() {
+                let end = self.node_end[i] as usize;
+                let left = i + 1;
+                if left < end {
+                    self.lo0[i] = self.lo0[i].min(self.lo0[left]);
+                    self.hi0[i] = self.hi0[i].max(self.hi0[left]);
+                    self.lo1[i] = self.lo1[i].min(self.lo1[left]);
+                    self.hi1[i] = self.hi1[i].max(self.hi1[left]);
+                    let right = self.node_end[left] as usize;
+                    if right < end {
+                        self.lo0[i] = self.lo0[i].min(self.lo0[right]);
+                        self.hi0[i] = self.hi0[i].max(self.hi0[right]);
+                        self.lo1[i] = self.lo1[i].min(self.lo1[right]);
+                        self.hi1[i] = self.hi1[i].max(self.hi1[right]);
+                    }
+                }
+            }
+        } else {
+            for i in (0..n).rev() {
+                let end = self.node_end[i] as usize;
+                let left = i + 1;
+                if left < end {
+                    self.lo1[i] = self.lo1[i].min(self.lo1[left]);
+                    self.hi1[i] = self.hi1[i].max(self.hi1[left]);
+                    let right = self.node_end[left] as usize;
+                    if right < end {
+                        self.lo1[i] = self.lo1[i].min(self.lo1[right]);
+                        self.hi1[i] = self.hi1[i].max(self.hi1[right]);
+                    }
                 }
             }
         }
-        self.swept_lo = self.lo[0].to_array();
-        self.swept_hi = self.hi[0].to_array();
+        self.swept_lo = self.lo0[0].min(self.lo1[0]).to_array();
+        self.swept_hi = self.hi0[0].max(self.hi1[0]).to_array();
     }
 
     /// Exact `O(log T)` BVH-accelerated signed distance and outward normal query
@@ -1363,8 +1413,12 @@ impl DeformingBvh {
             uk = left;
             let right = self.node_end[left] as usize;
             if right < uend {
-                let da = pv - pv.clamp(self.lo[left], self.hi[left]);
-                let db = pv - pv.clamp(self.lo[right], self.hi[right]);
+                let l_lo = self.lo0[left].lerp(self.lo1[left], a_clamped);
+                let l_hi = self.hi0[left].lerp(self.hi1[left], a_clamped);
+                let r_lo = self.lo0[right].lerp(self.lo1[right], a_clamped);
+                let r_hi = self.hi0[right].lerp(self.hi1[right], a_clamped);
+                let da = pv - pv.clamp(l_lo, l_hi);
+                let db = pv - pv.clamp(r_lo, r_hi);
                 if db.length_squared() < da.length_squared() {
                     uk = right;
                 }
@@ -1388,7 +1442,10 @@ impl DeformingBvh {
         let mut best_feat = Feature::Face;
         let mut k = 0usize;
         while k < n {
-            let dbox = pv - pv.clamp(self.lo[k], self.hi[k]);
+            let lo = self.lo0[k].lerp(self.lo1[k], a_clamped);
+            let hi = self.hi0[k].lerp(self.hi1[k], a_clamped);
+            let eps = 1.0e-6 * (Vec3::ONE + lo.abs().max(hi.abs()));
+            let dbox = pv - pv.clamp(lo - eps, hi + eps);
             if dbox.length_squared() >= best2 {
                 k = self.node_end[k] as usize;
                 continue;
@@ -1482,8 +1539,8 @@ impl DeformingBvh {
 
         dst[0] = GpuColliderPrim {
             kind_flags: [end_slot, vp0_0, vp1_0, vp2_0],
-            p0: self.lo[i].extend(e2_0[0]).to_array(),
-            p1: self.hi[i].extend(e2_0[1]).to_array(),
+            p0: self.lo0[i].extend(e2_0[0]).to_array(),
+            p1: self.hi0[i].extend(e2_0[1]).to_array(),
             vel_lin: [a0[0], a0[1], a0[2], 0.0],
             vel_ang_adh: [b0[0], b0[1], b0[2], 0.0],
             rotation: [c0[0], c0[1], c0[2], e2_0[2]],
@@ -1497,8 +1554,8 @@ impl DeformingBvh {
             vel_lin: [a1[0], a1[1], a1[2], 0.0],
             vel_ang_adh: [b1[0], b1[1], b1[2], 0.0],
             rotation: [c1[0], c1[1], c1[2], e2_1[2]],
-            pivot: [0.0; 4],
-            translation: [0.0; 4],
+            pivot: self.lo1[i].extend(0.0).to_array(),
+            translation: self.hi1[i].extend(0.0).to_array(),
         };
     }
 
@@ -1546,7 +1603,7 @@ impl DeformingBvh {
     }
 
     #[inline]
-    fn write_snow_node(&self, i: usize, dst: &mut [f32]) {
+    fn write_snow_node(&self, i: usize, bounds_dst: &mut [f32], tri_dst: &mut [f32]) {
         let bits = f32::from_bits;
         let tri = self.tri_verts[i];
         let eids = self.tri_edges[i];
@@ -1555,8 +1612,10 @@ impl DeformingBvh {
         let fn1 = self.face_n1[i];
         let (a0, b0, c0) = (self.x0[ia], self.x0[ib], self.x0[ic]);
         let (a1, b1, c1) = (self.x1[ia], self.x1[ib], self.x1[ic]);
-        let lo = self.lo[i];
-        let hi = self.hi[i];
+        let lo0 = self.lo0[i];
+        let hi0 = self.hi0[i];
+        let lo1 = self.lo1[i];
+        let hi1 = self.hi1[i];
         let vp0_0 = pack_normal_10(normalize_or(self.vert_n0[ia], fn0));
         let vp1_0 = pack_normal_10(normalize_or(self.vert_n0[ib], fn0));
         let vp2_0 = pack_normal_10(normalize_or(self.vert_n0[ic], fn0));
@@ -1569,15 +1628,25 @@ impl DeformingBvh {
         let ep0_1 = pack_normal_10(normalize_or(self.edge_n1[eids[0] as usize], fn1));
         let ep1_1 = pack_normal_10(normalize_or(self.edge_n1[eids[1] as usize], fn1));
         let ep2_1 = pack_normal_10(normalize_or(self.edge_n1[eids[2] as usize], fn1));
-        let record = [
-            lo.x,
-            lo.y,
-            lo.z,
+        bounds_dst.copy_from_slice(&[
+            lo0.x,
+            lo0.y,
+            lo0.z,
             bits(self.node_end[i]),
-            hi.x,
-            hi.y,
-            hi.z,
+            hi0.x,
+            hi0.y,
+            hi0.z,
             bits(u32::from(self.degen[i])),
+            lo1.x,
+            lo1.y,
+            lo1.z,
+            0.0,
+            hi1.x,
+            hi1.y,
+            hi1.z,
+            0.0,
+        ]);
+        tri_dst.copy_from_slice(&[
             a0[0],
             a0[1],
             a0[2],
@@ -1610,11 +1679,11 @@ impl DeformingBvh {
             bits(ep2_1),
             bits(self.tri_orig[i]),
             self.max_disp,
-        ];
-        dst.copy_from_slice(&record);
+        ]);
     }
 
-    /// Packs the 16-float header and `40 * node_count` floats for
+    /// Packs the 16-float header, `16 * node_count` compact endpoint-AABB
+    /// floats, and `32 * node_count` triangle payload floats for
     /// `ba-snow-gpu/shaders/collider.wgsl` (`kind == 6u`).
     pub fn pack_snow_slot(
         &self,
@@ -1648,6 +1717,7 @@ impl DeformingBvh {
             sdf_voxel,
         ]);
         let body = &mut out[SNOW_DEFORM_HEADER_FLOATS..];
+        let (bounds, tris) = body.split_at_mut(n * SNOW_DEFORM_BOUNDS_FLOATS);
         const PAR_MIN: usize = 24_576;
         if n >= PAR_MIN {
             let threads = std::thread::available_parallelism()
@@ -1657,19 +1727,22 @@ impl DeformingBvh {
                 .max(1);
             let nodes_per = n.div_ceil(threads);
             std::thread::scope(|scope| {
-                for (ci, chunk) in body
-                    .chunks_mut(nodes_per * SNOW_DEFORM_NODE_FLOATS)
+                for (ci, (b_chunk, t_chunk)) in bounds
+                    .chunks_mut(nodes_per * SNOW_DEFORM_BOUNDS_FLOATS)
+                    .zip(tris.chunks_mut(nodes_per * SNOW_DEFORM_TRI_FLOATS))
                     .enumerate()
                 {
                     let start = ci * nodes_per;
                     let me = &*self;
                     scope.spawn(move || {
-                        let count = chunk.len() / SNOW_DEFORM_NODE_FLOATS;
+                        let count = b_chunk.len() / SNOW_DEFORM_BOUNDS_FLOATS;
                         for j in 0..count {
-                            let off = j * SNOW_DEFORM_NODE_FLOATS;
+                            let bo = j * SNOW_DEFORM_BOUNDS_FLOATS;
+                            let to = j * SNOW_DEFORM_TRI_FLOATS;
                             me.write_snow_node(
                                 start + j,
-                                &mut chunk[off..off + SNOW_DEFORM_NODE_FLOATS],
+                                &mut b_chunk[bo..bo + SNOW_DEFORM_BOUNDS_FLOATS],
+                                &mut t_chunk[to..to + SNOW_DEFORM_TRI_FLOATS],
                             );
                         }
                     });
@@ -1677,8 +1750,13 @@ impl DeformingBvh {
             });
         } else {
             for i in 0..n {
-                let off = i * SNOW_DEFORM_NODE_FLOATS;
-                self.write_snow_node(i, &mut body[off..off + SNOW_DEFORM_NODE_FLOATS]);
+                let bo = i * SNOW_DEFORM_BOUNDS_FLOATS;
+                let to = i * SNOW_DEFORM_TRI_FLOATS;
+                self.write_snow_node(
+                    i,
+                    &mut bounds[bo..bo + SNOW_DEFORM_BOUNDS_FLOATS],
+                    &mut tris[to..to + SNOW_DEFORM_TRI_FLOATS],
+                );
             }
         }
     }
