@@ -73,7 +73,14 @@ impl Routed {
                     | Call::RenderFrame { .. }
                     | Call::RenderSequence { .. },
             ) => StreamClass::Output,
-            Self::Binary(_, Call::SessionInfo { .. } | Call::ProgramRun { .. }) => StreamClass::Control,
+            Self::Binary(
+                _,
+                Call::SessionInfo { .. }
+                    | Call::ProgramRun { .. }
+                    | Call::RemoteRun { .. }
+                    | Call::PullScene { .. }
+                    | Call::RemoteSceneInfo { .. },
+            ) => StreamClass::Control,
             Self::Legacy(Query::PlaybackPack { .. })
             | Self::Binary(_, binary::Call::PlaybackPack { .. }) => StreamClass::Bulk,
             Self::Binary(
@@ -775,7 +782,16 @@ impl Service {
             })
             .await??;
         } else if let Some(name) = query.session() {
-            if !self.allowed(id, name) || query.requires_control() && !self.controls_session(id) {
+            // RemoteRun/PullScene carry local filesystem paths and are strictly
+            // restricted to the direct local session socket.
+            let local_only = matches!(
+                query,
+                Routed::Binary(_, Call::RemoteRun { .. } | Call::PullScene { .. })
+            );
+            if local_only
+                || !self.allowed(id, name)
+                || query.requires_control() && !self.controls_session(id)
+            {
                 let bytes = query.response(&serde_json::json!({"error":"PERMISSION_DENIED"}))?;
                 timeout(OPEN, send.write_all(&bytes)).await??;
                 send.finish()?;

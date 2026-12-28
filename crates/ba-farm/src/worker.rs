@@ -1,7 +1,7 @@
 //! A worker dials one pinned home. The launcher sees a private verified
 //! spool and a closed numeric recipe, never control frames or peer paths.
 use crate::{
-    CancellationToken, Hash, Id, Recipe, Unit,
+    CancellationToken, Hash, Id, Product, Recipe, Unit,
     broker::Cohort,
     endpoint::Network,
     invite,
@@ -14,10 +14,14 @@ use crate::{
     wire::{Kind, Message, Reason, RenderChildDiagnostic},
 };
 use anyhow::{Context, Result, bail, ensure};
+use ba_protocol::farm::remote_run::{
+    RemoteRunOk, RemoteRunResult, RemoteRunSpec, RemoteScenePin,
+};
 use iroh::{Endpoint, EndpointAddr, EndpointId, endpoint::Connection};
 use iroh_tickets::{Ticket, endpoint::EndpointTicket};
 use serde_json::{Value, json};
 use std::{
+    collections::{BTreeMap, HashSet},
     path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -33,6 +37,20 @@ pub(crate) fn render_refusal(
         .filter(|diagnostic| !diagnostic.is_empty())
         .map_or_else(|| detail.to_string(), |diagnostic| diagnostic.detail());
     Some(json!({"reason":"worker_render_failed", "error_code":code, "detail":detail}))
+}
+
+/// Output of one remote `ba run` child execution on a farm worker.
+#[derive(Debug)]
+pub struct RemoteRunChildOutput {
+    pub sealed_scene_path: PathBuf,
+    pub meta: ba_protocol::farm::remote_run::RemoteSceneMeta,
+    pub stdout: String,
+    pub artifact_hash: String,
+    pub cache_hit: bool,
+    pub compile_ms: u64,
+    pub exec_ms: u64,
+    pub pack_ms: u64,
+    pub qa_summary: String,
 }
 
 /// Implemented by the local trusted launcher. It must kill and reap the
@@ -78,6 +96,26 @@ pub trait Renderer: Send + Sync + 'static {
         unit: Unit,
         stop: CancellationToken,
     ) -> impl Future<Output = Result<Vec<u8>, Reason>> + Send;
+
+    fn run_remote(
+        &self,
+        _bundle_path: PathBuf,
+        _ext_dirs: Vec<PathBuf>,
+        _progress: tokio::sync::mpsc::UnboundedSender<(u8, u64)>,
+        _stop: CancellationToken,
+    ) -> impl Future<
+        Output = Result<
+            RemoteRunChildOutput,
+            ba_protocol::farm::remote_run::RemoteRunErr,
+        >,
+    > + Send {
+        std::future::ready(Err(ba_protocol::farm::remote_run::RemoteRunErr {
+            error_code: "UNSUPPORTED".to_owned(),
+            message: "This farm worker does not support remote Blood execution.".to_owned(),
+            hint: "Use a worker running ba-daemon with the Blood toolchain installed.".to_owned(),
+            stdout: String::new(),
+        }))
+    }
 }
 
 pub(crate) fn capacity(
@@ -166,6 +204,7 @@ pub struct Worker<R> {
     probe_retry: bool,
     upgrading: Box<dyn Fn() -> bool + Send + Sync>,
     status: Mutex<Status>,
+    pinned_remote: tokio::sync::Mutex<BTreeMap<String, Vec<crate::manifest::Chunk>>>,
 }
 
 pub struct Session(Link);
@@ -177,6 +216,14 @@ struct Work {
     recipe: Recipe,
     traffic: Traffic,
     _seed: Option<Arc<crate::swarm::Session>>,
+}
+
+struct StagedRemoteInput {
+    path: tempfile::TempPath,
+    ext_dirs: Vec<PathBuf>,
+    ext_bundles: Vec<Arc<crate::ext::PackedBundle>>,
+    input_bytes_uploaded: u64,
+    input_cache_hit_bytes: u64,
 }
 
 struct SceneWriter {
@@ -309,6 +356,7 @@ impl<R: Renderer> Worker<R> {
             runtime_bytes: 0,
             probe_retry: false,
             upgrading: Box::new(|| false),
+            pinned_remote: tokio::sync::Mutex::new(BTreeMap::new()),
             cache: Arc::new(cache),
             outbox,
             swarm: Default::default(),
@@ -992,7 +1040,7 @@ impl<R: Renderer> Worker<R> {
                 self.status.lock().unwrap().reason = Some("abi_mismatch");
                 bail!("abi_mismatch");
             }
-            let Message::Offer {
+            let (
                 run,
                 offer,
                 manifest_sha256,
@@ -1000,9 +1048,100 @@ impl<R: Renderer> Worker<R> {
                 recipe_sha256,
                 logical_bytes,
                 expires_ms,
-            } = msg
-            else {
-                bail!("expected offer")
+                home_has_input,
+            ) = match msg {
+                Message::Offer {
+                    run,
+                    offer,
+                    manifest_sha256,
+                    manifest_len,
+                    recipe_sha256,
+                    logical_bytes,
+                    expires_ms,
+                } => (
+                    run,
+                    offer,
+                    manifest_sha256,
+                    manifest_len,
+                    recipe_sha256,
+                    logical_bytes,
+                    expires_ms,
+                    true,
+                ),
+                Message::OfferRemote {
+                    run,
+                    offer,
+                    manifest_sha256,
+                    manifest_len,
+                    recipe_sha256,
+                    logical_bytes,
+                    expires_ms,
+                } => {
+                    ensure!(
+                        link.conn.alpn() == crate::wire::METERED_ALPN,
+                        "OfferRemote requires METERED_ALPN"
+                    );
+                    (
+                        run,
+                        offer,
+                        manifest_sha256,
+                        manifest_len,
+                        recipe_sha256,
+                        logical_bytes,
+                        expires_ms,
+                        false,
+                    )
+                }
+                Message::RemoteRun {
+                    run,
+                    offer,
+                    manifest_sha256,
+                    manifest_len,
+                    logical_bytes,
+                } => {
+                    ensure!(
+                        link.conn.alpn() == crate::wire::METERED_ALPN,
+                        "RemoteRun requires METERED_ALPN"
+                    );
+                    ensure!(
+                        (1..=crate::manifest::MAX_DESCRIPTOR as u64).contains(&manifest_len)
+                            && (1..=MAX_SCENE as u64).contains(&logical_bytes),
+                        "invalid remote run request"
+                    );
+                    self.handle_remote_run(
+                        link,
+                        run,
+                        offer,
+                        manifest_sha256,
+                        manifest_len,
+                        logical_bytes,
+                    )
+                    .await?;
+                    link.prepare_for_offer();
+                    previous = None;
+                    continue;
+                }
+                Message::PullScene {
+                    run,
+                    offer,
+                    manifest_sha256,
+                    manifest_len,
+                } => {
+                    ensure!(
+                        link.conn.alpn() == crate::wire::METERED_ALPN,
+                        "PullScene requires METERED_ALPN"
+                    );
+                    ensure!(
+                        (1..=crate::manifest::MAX_DESCRIPTOR as u64).contains(&manifest_len),
+                        "invalid pull scene request"
+                    );
+                    self.handle_pull_scene(link, run, offer, manifest_sha256, manifest_len)
+                        .await?;
+                    link.prepare_for_offer();
+                    previous = None;
+                    continue;
+                }
+                _ => bail!("expected offer"),
             };
             let grant = link.take_offer_swarm(run)?;
             ensure!(
@@ -1040,6 +1179,7 @@ impl<R: Renderer> Worker<R> {
                         (manifest_len, grant),
                         recipe_sha256,
                         logical_bytes,
+                        home_has_input,
                     )
                     .await?;
                 if let Some(mut work) = work {
@@ -1079,6 +1219,7 @@ impl<R: Renderer> Worker<R> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn stage(
         &self,
         link: &mut Link,
@@ -1087,6 +1228,7 @@ impl<R: Renderer> Worker<R> {
         (len, grant): (u64, Option<Vec<u8>>),
         recipe: Hash,
         logical: u64,
+        home_has_input: bool,
     ) -> Result<Option<Work>> {
         let offer = scope.offer;
         self.status.lock().unwrap().refusal = None;
@@ -1231,6 +1373,16 @@ impl<R: Renderer> Worker<R> {
         }
         ensure!(offset_cursor == logical, "manifest length mismatch");
 
+        const SHARED_CAS_IDLE: Duration = Duration::from_secs(15);
+        const SHARED_CAS_POLL: Duration = Duration::from_millis(50);
+        const REMOTE_STAGE_IDLE: Duration = Duration::from_secs(90);
+
+        let metered = crate::wire::metered(link.conn.alpn());
+        let has_shared = self.cache.has_shared();
+        let staging_beat = self.staging_heartbeat_interval();
+        let stage_started = tokio::time::Instant::now();
+        let mut last_beat = stage_started;
+
         let mut peer_bytes = 0u64;
         let mut hits = logical;
         let window = if crate::wire::metered(link.conn.alpn())
@@ -1290,6 +1442,17 @@ impl<R: Renderer> Worker<R> {
                 } else {
                     my_primaries.push((index, chunk, offsets));
                 }
+            }
+            if last_beat.elapsed() >= staging_beat {
+                link.send(Message::Progress {
+                    attempt: offer,
+                    stage: 0,
+                    ordinal: 0,
+                    elapsed_ms: u64::try_from(stage_started.elapsed().as_millis())
+                        .unwrap_or(u64::MAX),
+                })
+                .await?;
+                last_beat = tokio::time::Instant::now();
             }
         }
 
@@ -1461,17 +1624,9 @@ impl<R: Renderer> Worker<R> {
         // duplicate Home upload. Reset on every chunk of progress; once it
         // expires with no hits, it stays disarmed until a shared-CAS hit occurs
         // so a dead sibling or mismatched volume pauses at most once.
-        const SHARED_CAS_IDLE: Duration = Duration::from_secs(15);
-        const SHARED_CAS_POLL: Duration = Duration::from_millis(50);
-
-        let metered = crate::wire::metered(link.conn.alpn());
-        let has_shared = self.cache.has_shared();
-        let staging_beat = self.staging_heartbeat_interval();
-        let stage_started = tokio::time::Instant::now();
-        let mut last_beat = stage_started;
         let mut shared_idle_since = stage_started;
+        let mut remote_idle_since = stage_started;
         let mut saw_shared_hit = false;
-        let mut primary_queue: std::collections::VecDeque<StageItem> = my_primaries.into();
         // Deferred P2P fallbacks: `Message::SeedFallback` is sent ONLY when a
         // chunk is actually requested from Home, so chunks later satisfied by
         // shared CAS or a recovered P2P peer remain protocol-valid and never
@@ -1482,6 +1637,29 @@ impl<R: Renderer> Worker<R> {
             Arc<Vec<u64>>,
             crate::wire::SeedFailure,
         )> = Default::default();
+        // A remote-seeded worker never asks Home for input. If we own primary
+        // chunks we lack locally, poll shared CAS when present, else fail loud.
+        if !home_has_input && !my_primaries.is_empty() {
+            if has_shared {
+                for (index, chunk, offsets) in my_primaries.drain(..) {
+                    fallback_queue.push_back((
+                        index,
+                        chunk,
+                        offsets,
+                        crate::wire::SeedFailure::Timeout,
+                    ));
+                }
+            } else {
+                p2p_guard.0.cancel();
+                let detail = format!(
+                    "remote_seeder_unreachable: remote-seeded scene chunks are not available from the pinned seeder or shared CAS on worker {}",
+                    self.id()
+                );
+                send_failed_diagnostic(link, offer, &detail).await?;
+                return Ok(None);
+            }
+        }
+        let mut primary_queue: std::collections::VecDeque<StageItem> = my_primaries.into();
         let mut cache_full = false;
         let mut p2p_done = p2p_guard.1.is_none();
 
@@ -1491,7 +1669,8 @@ impl<R: Renderer> Worker<R> {
             while !p2p_done {
                 match p2p_rx.try_recv() {
                     Ok(P2pEvent::CacheHit) => {
-                        shared_idle_since = tokio::time::Instant::now();
+                        remote_idle_since = tokio::time::Instant::now();
+                        shared_idle_since = remote_idle_since;
                         saw_shared_hit = true;
                     }
                     Ok(P2pEvent::Seeded {
@@ -1511,7 +1690,8 @@ impl<R: Renderer> Worker<R> {
                         }
                         hits -= u64::from(len);
                         peer_bytes += u64::from(len);
-                        shared_idle_since = tokio::time::Instant::now();
+                        remote_idle_since = tokio::time::Instant::now();
+                        shared_idle_since = remote_idle_since;
                     }
                     Ok(P2pEvent::Fallback(index, chunk, offsets, reason)) => {
                         fallback_queue.push_back((index, chunk, offsets, reason));
@@ -1578,7 +1758,8 @@ impl<R: Renderer> Worker<R> {
                                 session.publish(chunk);
                             }
                         }
-                        shared_idle_since = tokio::time::Instant::now();
+                        remote_idle_since = tokio::time::Instant::now();
+                        shared_idle_since = remote_idle_since;
                         saw_shared_hit = true;
                         hit_any = true;
                     } else {
@@ -1640,7 +1821,8 @@ impl<R: Renderer> Worker<R> {
                         }
                         fallback_queue = kept;
                         if hit_any {
-                            shared_idle_since = tokio::time::Instant::now();
+                            remote_idle_since = tokio::time::Instant::now();
+                            shared_idle_since = remote_idle_since;
                             saw_shared_hit = true;
                             continue;
                         }
@@ -1742,7 +1924,8 @@ impl<R: Renderer> Worker<R> {
                         while let Some(res) = retries.join_next().await {
                             match res? {
                                 P2pEvent::CacheHit => {
-                                    shared_idle_since = tokio::time::Instant::now();
+                                    remote_idle_since = tokio::time::Instant::now();
+                                    shared_idle_since = remote_idle_since;
                                     saw_shared_hit = true;
                                     progressed = true;
                                 }
@@ -1763,7 +1946,8 @@ impl<R: Renderer> Worker<R> {
                                     }
                                     hits -= u64::from(len);
                                     peer_bytes += u64::from(len);
-                                    shared_idle_since = tokio::time::Instant::now();
+                                    remote_idle_since = tokio::time::Instant::now();
+                                    shared_idle_since = remote_idle_since;
                                     progressed = true;
                                 }
                                 P2pEvent::Fallback(index, chunk, offsets, reason) => {
@@ -1812,7 +1996,8 @@ impl<R: Renderer> Worker<R> {
                         _ = tokio::time::sleep(SHARED_CAS_POLL) => {}
                         event = p2p_rx.recv(), if !p2p_done => match event {
                             Some(P2pEvent::CacheHit) => {
-                                shared_idle_since = tokio::time::Instant::now();
+                                remote_idle_since = tokio::time::Instant::now();
+                        shared_idle_since = remote_idle_since;
                                 saw_shared_hit = true;
                             }
                             Some(P2pEvent::Seeded { index, source, rtt_us, len }) => {
@@ -1821,7 +2006,65 @@ impl<R: Renderer> Worker<R> {
                                 }
                                 hits -= u64::from(len);
                                 peer_bytes += u64::from(len);
-                                shared_idle_since = tokio::time::Instant::now();
+                                remote_idle_since = tokio::time::Instant::now();
+                        shared_idle_since = remote_idle_since;
+                            }
+                            Some(P2pEvent::Fallback(index, chunk, offsets, reason)) => {
+                                fallback_queue.push_back((index, chunk, offsets, reason));
+                            }
+                            Some(P2pEvent::CacheFull) => cache_full = true,
+                            Some(P2pEvent::IoError(msg)) => bail!("staging write failed: {msg}"),
+                            None => p2p_done = true,
+                        }
+                    }
+                    continue;
+                }
+
+                if !home_has_input {
+                    let recoverable = has_shared
+                        || !p2p_done
+                        || swarm.as_ref().is_some_and(|s| {
+                            fallback_queue
+                                .iter()
+                                .any(|(_, c, _, _)| s.can_retry_peer(c).is_some())
+                        });
+                    if !recoverable || remote_idle_since.elapsed() >= REMOTE_STAGE_IDLE {
+                        let detail = format!(
+                            "remote_seeder_unreachable: remote-seeded scene chunks are not available from the pinned seeder or shared CAS on worker {}",
+                            self.id()
+                        );
+                        send_failed_diagnostic(link, offer, &detail).await?;
+                        return Ok(None);
+                    }
+                    if last_beat.elapsed() >= staging_beat {
+                        link.send(Message::Progress {
+                            attempt: offer,
+                            stage: 0,
+                            ordinal: 0,
+                            elapsed_ms: u64::try_from(stage_started.elapsed().as_millis())
+                                .unwrap_or(u64::MAX),
+                        })
+                        .await?;
+                        last_beat = tokio::time::Instant::now();
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = link.conn.closed() => bail!("home closed during staging"),
+                        _ = tokio::time::sleep(SHARED_CAS_POLL) => {}
+                        event = p2p_rx.recv(), if !p2p_done => match event {
+                            Some(P2pEvent::CacheHit) => {
+                                remote_idle_since = tokio::time::Instant::now();
+                                shared_idle_since = remote_idle_since;
+                                saw_shared_hit = true;
+                            }
+                            Some(P2pEvent::Seeded { index, source, rtt_us, len }) => {
+                                if metered {
+                                    link.send(Message::Seeded { offer, source, index, rtt_us }).await?;
+                                }
+                                hits -= u64::from(len);
+                                peer_bytes += u64::from(len);
+                                remote_idle_since = tokio::time::Instant::now();
+                                shared_idle_since = remote_idle_since;
                             }
                             Some(P2pEvent::Fallback(index, chunk, offsets, reason)) => {
                                 fallback_queue.push_back((index, chunk, offsets, reason));
@@ -1853,6 +2096,10 @@ impl<R: Renderer> Worker<R> {
             }
 
             if !home_batch.is_empty() {
+                ensure!(
+                    home_has_input,
+                    "remote-seeded scene must never request input bytes from Home"
+                );
                 let was_primary = home_fallbacks.is_empty();
                 if diagnostics {
                     for (index, reason) in home_fallbacks {
@@ -1916,6 +2163,7 @@ impl<R: Renderer> Worker<R> {
                 let now = tokio::time::Instant::now();
                 last_beat = now;
                 if was_primary {
+                    remote_idle_since = now;
                     shared_idle_since = now;
                 }
                 continue;
@@ -1932,7 +2180,8 @@ impl<R: Renderer> Worker<R> {
                 _ = tokio::time::sleep(Duration::from_millis(250)) => {}
                 event = p2p_rx.recv() => match event {
                     Some(P2pEvent::CacheHit) => {
-                        shared_idle_since = tokio::time::Instant::now();
+                        remote_idle_since = tokio::time::Instant::now();
+                        shared_idle_since = remote_idle_since;
                         saw_shared_hit = true;
                     }
                     Some(P2pEvent::Seeded { index, source, rtt_us, len }) => {
@@ -1947,7 +2196,8 @@ impl<R: Renderer> Worker<R> {
                         }
                         hits -= u64::from(len);
                         peer_bytes += u64::from(len);
-                        shared_idle_since = tokio::time::Instant::now();
+                        remote_idle_since = tokio::time::Instant::now();
+                        shared_idle_since = remote_idle_since;
                     }
                     Some(P2pEvent::Fallback(index, chunk, offsets, reason)) => {
                         fallback_queue.push_back((index, chunk, offsets, reason));
@@ -2080,6 +2330,671 @@ impl<R: Renderer> Worker<R> {
             traffic,
             _seed: swarm,
         }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn stage_remote_input(
+        &self,
+        link: &mut Link,
+        run: Id,
+        offer: Id,
+        manifest_sha256: Hash,
+        manifest_len: u64,
+        logical_bytes: u64,
+        staging_beat: Duration,
+        started: tokio::time::Instant,
+    ) -> Result<StagedRemoteInput> {
+        let mut traffic = Traffic::default();
+        let scope = Scope {
+            run,
+            offer,
+            attempt: None,
+            ordinal: None,
+        };
+        let seq = link
+            .send(Message::Need {
+                offer,
+                kind: Kind::Manifest,
+                indices: vec![0],
+            })
+            .await?;
+        let table = traffic
+            .receive(
+                link,
+                scope.at(Kind::Manifest, 0, seq),
+                Expected::Descriptor(manifest_sha256, Some(manifest_len)),
+            )
+            .await?;
+        ensure!(
+            crate::sha256(&table) == manifest_sha256,
+            "remote run input manifest hash mismatch"
+        );
+        let manifest = Manifest::decode(&table)?;
+        ensure!(
+            manifest.len == logical_bytes,
+            "remote run input manifest length mismatch"
+        );
+
+        let mut unique_index = std::collections::HashMap::<crate::manifest::Chunk, usize>::new();
+        let mut unique: Vec<(u32, crate::manifest::Chunk, Vec<u64>)> = Vec::new();
+        let mut offset_cursor = 0u64;
+        for (i, &chunk) in manifest.chunks.iter().enumerate() {
+            if let Some(&slot) = unique_index.get(&chunk) {
+                unique[slot].2.push(offset_cursor);
+            } else {
+                let slot = unique.len();
+                unique_index.insert(chunk, slot);
+                unique.push((i as u32, chunk, vec![offset_cursor]));
+            }
+            offset_cursor = offset_cursor
+                .checked_add(u64::from(chunk.len))
+                .context("manifest offset overflow")?;
+        }
+        ensure!(offset_cursor == logical_bytes, "manifest length mismatch");
+
+        let (file, path) = tempfile::Builder::new()
+            .prefix("remote-run-")
+            .suffix(".brrb")
+            .tempfile_in(&self.spool)?
+            .into_parts();
+        file.set_len(logical_bytes)?;
+        let writer = Arc::new(SceneWriter::new(file));
+
+        let mut input_bytes_uploaded = 0u64;
+        let mut input_cache_hit_bytes = 0u64;
+        let mut misses: Vec<(u32, crate::manifest::Chunk, Arc<Vec<u64>>)> = Vec::new();
+        let mut last_beat = tokio::time::Instant::now();
+        for (index, chunk, offsets) in unique {
+            if let Some((bytes, _)) = self.cache.get_staged(&chunk).await? {
+                input_cache_hit_bytes += u64::from(chunk.len);
+                let w = writer.clone();
+                let o = Arc::new(offsets);
+                tokio::task::spawn_blocking(move || w.write_offsets(&o, &bytes)).await??;
+                if last_beat.elapsed() >= staging_beat {
+                    link.send(Message::Progress {
+                        attempt: offer,
+                        stage: 0,
+                        ordinal: 0,
+                        elapsed_ms: u64::try_from(started.elapsed().as_millis())
+                            .unwrap_or(u64::MAX),
+                    })
+                    .await?;
+                    last_beat = tokio::time::Instant::now();
+                }
+            } else {
+                misses.push((index, chunk, Arc::new(offsets)));
+            }
+        }
+        let mut pos = 0usize;
+        while pos < misses.len() {
+            ensure!(
+                link.conn.close_reason().is_none(),
+                "home closed during remote run staging"
+            );
+            let end = (pos + crate::transfer::INPUT_WINDOW).min(misses.len());
+            let indices: Vec<u32> = misses[pos..end].iter().map(|item| item.0).collect();
+            let seq = link
+                .send(Message::Need {
+                    offer,
+                    kind: Kind::Input,
+                    indices,
+                })
+                .await?;
+            for (index, chunk, offsets) in &misses[pos..end] {
+                let bytes = traffic
+                    .receive(
+                        link,
+                        scope.at(Kind::Input, *index, seq),
+                        Expected::Chunk(*chunk),
+                    )
+                    .await?;
+                input_bytes_uploaded += u64::from(chunk.len);
+                let cache = self.cache.clone();
+                let c = *chunk;
+                cache.put_staged(&c, &bytes).await?;
+                let w = writer.clone();
+                let o = offsets.clone();
+                tokio::task::spawn_blocking(move || w.write_offsets(&o, &bytes)).await??;
+
+                if last_beat.elapsed() >= staging_beat {
+                    link.send(Message::Progress {
+                        attempt: offer,
+                        stage: 0,
+                        ordinal: 0,
+                        elapsed_ms: u64::try_from(started.elapsed().as_millis())
+                            .unwrap_or(u64::MAX),
+                    })
+                    .await?;
+                    last_beat = tokio::time::Instant::now();
+                }
+            }
+            pos = end;
+        }
+        let verify_writer = writer;
+        let expected_sha256 = manifest.sha256;
+        let expected_len = manifest.len;
+        await_staging_step(
+            link,
+            offer,
+            0,
+            staging_beat,
+            tokio::task::spawn_blocking(move || -> Result<()> {
+                let _ = verify_writer.verify_and_tail(expected_len, expected_sha256)?;
+                Ok(())
+            }),
+        )
+        .await???;
+        await_staging_step(link, offer, 0, staging_beat, self.cache.sync()).await??;
+        let staged_path = path.to_path_buf();
+        let cache_root = self.spool.clone();
+        let (ext_dirs, ext_bundles) = await_staging_step(
+            link,
+            offer,
+            1,
+            staging_beat,
+            tokio::task::spawn_blocking(move || {
+                crate::ext::strip_and_install_envelope_with_bundles(&staged_path, &cache_root)
+            }),
+        )
+        .await???;
+        Ok(StagedRemoteInput {
+            path,
+            ext_dirs,
+            ext_bundles,
+            input_bytes_uploaded,
+            input_cache_hit_bytes,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn build_remote_result(
+        &self,
+        link: &Link,
+        offer: Id,
+        mut out: RemoteRunChildOutput,
+        staged: &StagedRemoteInput,
+        spec: &RemoteRunSpec,
+        staging_beat: Duration,
+        started: tokio::time::Instant,
+    ) -> std::result::Result<RemoteRunResult, ba_protocol::farm::remote_run::RemoteRunErr> {
+        let stdout_for_err = out.stdout.clone();
+        let built: Result<RemoteRunResult> = async {
+            if !staged.ext_bundles.is_empty() {
+                let path = out.sealed_scene_path.clone();
+                let bundles = staged.ext_bundles.clone();
+                await_staging_step(
+                    link,
+                    offer,
+                    4,
+                    staging_beat,
+                    tokio::task::spawn_blocking(move || {
+                        crate::ext::append_envelope_to_file(&path, &bundles)
+                    }),
+                )
+                .await???;
+                out.meta.has_ext_envelope = true;
+            }
+            let recipe = Recipe {
+                product: Product::Sequence,
+                device: self.cohort.device,
+                width: out.meta.width.max(1),
+                height: out.meta.height.max(1),
+                percentage: out.meta.percentage.max(1),
+                samples: out.meta.samples.max(1),
+            };
+            let sealed_path = out.sealed_scene_path.clone();
+            let manifest = await_staging_step(
+                link,
+                offer,
+                5,
+                staging_beat,
+                tokio::task::spawn_blocking(move || -> Result<Manifest> {
+                    let file = std::fs::File::open(&sealed_path)?;
+                    // SAFETY: the sealed scene is immutable until after indexing.
+                    let mmap = unsafe { memmap2::Mmap::map(&file)? };
+                    Manifest::from_bytes(&mmap, recipe)
+                }),
+            )
+            .await???;
+            let file = std::fs::File::open(&out.sealed_scene_path)?;
+            // SAFETY: the sealed scene is immutable until after indexing.
+            let mmap = unsafe { memmap2::Mmap::map(&file)? };
+            let mut seen = HashSet::new();
+            let mut new_chunks = Vec::new();
+            let mut cas_new_bytes = 0u64;
+            let mut cas_reused_bytes = 0u64;
+            let mut cas_beat = tokio::time::Instant::now();
+            for (idx, chunk) in manifest.chunks.iter().enumerate() {
+                ensure!(
+                    link.conn.close_reason().is_none(),
+                    "home closed during remote run packing"
+                );
+                if !seen.insert(*chunk) {
+                    continue;
+                }
+                if self.cache.has_local(chunk).await {
+                    cas_reused_bytes += u64::from(chunk.len);
+                } else {
+                    cas_new_bytes += u64::from(chunk.len);
+                }
+                let data = manifest.validated_chunk(idx as u32, &mmap)?;
+                self.cache.put_staged(chunk, data).await?;
+                self.cache.pin(chunk).await?;
+                new_chunks.push(*chunk);
+                if cas_beat.elapsed() >= staging_beat {
+                    link.send(Message::Progress {
+                        attempt: offer,
+                        stage: 5,
+                        ordinal: 0,
+                        elapsed_ms: u64::try_from(started.elapsed().as_millis())
+                            .unwrap_or(u64::MAX),
+                    })
+                    .await?;
+                    cas_beat = tokio::time::Instant::now();
+                }
+            }
+            drop(mmap);
+            await_staging_step(link, offer, 5, staging_beat, self.cache.sync()).await??;
+            let old = {
+                let mut guard = self.pinned_remote.lock().await;
+                guard.insert(spec.session_id.clone(), new_chunks)
+            };
+            if let Some(old) = old {
+                for chunk in old {
+                    self.cache.unpin(&chunk).await?;
+                }
+            }
+            let _ = std::fs::remove_file(&out.sealed_scene_path);
+            let descriptor = manifest.encode()?;
+            let manifest_sha256 = crate::sha256(&descriptor);
+            let pin = RemoteScenePin {
+                manifest_descriptor: descriptor,
+                manifest_sha256,
+                logical_bytes: manifest.len,
+                seeder_id: *self.endpoint.id().as_bytes(),
+                shared_volume: self.cache.has_shared(),
+                volume_id: spec.volume_id.clone(),
+                provider: spec.provider.clone(),
+                preset: spec.preset.clone(),
+                meta: out.meta,
+                input_bytes_uploaded: staged.input_bytes_uploaded,
+                input_cache_hit_bytes: staged.input_cache_hit_bytes,
+                cas_new_bytes,
+                cas_reused_bytes,
+            };
+            Ok(RemoteRunResult::Ok(Box::new(RemoteRunOk {
+                pin,
+                stdout: out.stdout,
+                artifact_hash: out.artifact_hash,
+                cache_hit: out.cache_hit,
+                compile_ms: out.compile_ms,
+                exec_ms: out.exec_ms,
+                pack_ms: out.pack_ms,
+                qa_summary: out.qa_summary,
+            })))
+        }
+        .await;
+        built.map_err(|err| ba_protocol::farm::remote_run::RemoteRunErr {
+            error_code: "REMOTE_RUN_FAILED".to_owned(),
+            message: format!("{err:#}"),
+            hint: "Inspect the worker logs and retry the remote run.".to_owned(),
+            stdout: stdout_for_err,
+        })
+    }
+
+    async fn send_remote_result(
+        &self,
+        link: &mut Link,
+        run: Id,
+        offer: Id,
+        result: RemoteRunResult,
+    ) -> Result<()> {
+        let result_bytes = result
+            .encode_le()
+            .map_err(anyhow::Error::msg)
+            .context("encoding BRRR0001 result")?;
+        let dummy = Recipe {
+            product: Product::Sequence,
+            device: self.cohort.device,
+            width: 64,
+            height: 64,
+            percentage: 100,
+            samples: 1,
+        };
+        let table = Manifest::from_output_bytes(&result_bytes, dummy)?;
+        let table_desc = table.encode()?;
+        link.send(Message::RemoteRunDone {
+            offer,
+            len: result_bytes.len() as u64,
+            sha256: table.sha256,
+            chunk_table_root: crate::sha256(&table_desc),
+        })
+        .await?;
+        let scope = Scope {
+            run,
+            offer,
+            attempt: Some(offer),
+            ordinal: Some(0),
+        };
+        let mut traffic = Traffic::default();
+        loop {
+            let (seq, msg) = link.recv().await?;
+            match msg {
+                Message::Receive {
+                    attempt,
+                    ordinal,
+                    kind,
+                    indices,
+                } if attempt == offer && ordinal == 0 => match kind {
+                    Kind::Table => {
+                        ensure!(indices == [0], "unsolicited remote result table request");
+                        traffic
+                            .send_window(
+                                link,
+                                scope,
+                                Kind::Table,
+                                seq,
+                                &indices,
+                                |_| Ok((table_desc.as_slice(), None)),
+                            )
+                            .await?;
+                    }
+                    Kind::Output => {
+                        ensure!(
+                            (1..=crate::transfer::INPUT_WINDOW).contains(&indices.len())
+                                && indices
+                                    .iter()
+                                    .all(|i| (*i as usize) < table.chunks.len()),
+                            "invalid remote result output request"
+                        );
+                        traffic
+                            .send_window(
+                                link,
+                                scope,
+                                Kind::Output,
+                                seq,
+                                &indices,
+                                |index| {
+                                    let data = table.chunk(index, &result_bytes)?;
+                                    Ok((data, None))
+                                },
+                            )
+                            .await?;
+                    }
+                    _ => bail!("unsolicited remote result request"),
+                },
+                Message::Release { offer: o } if o == offer => break,
+                Message::Cancel { run: r, .. } if r == run => {
+                    stopped(link, offer).await?;
+                    break;
+                }
+                other => bail!("unexpected message after remote run: {other:?}"),
+            }
+        }
+        Ok(())
+    }
+
+    async fn handle_remote_run(
+        &self,
+        link: &mut Link,
+        run: Id,
+        offer: Id,
+        manifest_sha256: Hash,
+        manifest_len: u64,
+        logical_bytes: u64,
+    ) -> Result<()> {
+        ensure!(
+            link.conn.alpn() == crate::wire::METERED_ALPN,
+            "RemoteRun requires METERED_ALPN"
+        );
+        self.status.lock().unwrap().refusal = None;
+        if self.renderer.busy() {
+            link.send(Message::Decline {
+                offer,
+                reason: Reason::LocalPriority,
+            })
+            .await?;
+            expect_release(link, offer).await?;
+            return Ok(());
+        }
+        self.status.lock().unwrap().state = "staging";
+        let staging_beat = self.staging_heartbeat_interval();
+        let started = tokio::time::Instant::now();
+        let staged = match self
+            .stage_remote_input(
+                link,
+                run,
+                offer,
+                manifest_sha256,
+                manifest_len,
+                logical_bytes,
+                staging_beat,
+                started,
+            )
+            .await
+        {
+            Ok(staged) => staged,
+            Err(err) => {
+                if link.conn.close_reason().is_some() {
+                    return Err(err);
+                }
+                let detail = format!("remote run staging failed: {err:#}");
+                send_failed_diagnostic(link, offer, &detail).await?;
+                return Ok(());
+            }
+        };
+        let spec = match ba_protocol::farm::remote_run::read_input_bundle_spec(&staged.path) {
+            Ok(spec) => spec,
+            Err(err) => {
+                let detail = format!("invalid remote run bundle spec: {err}");
+                send_failed_diagnostic(link, offer, &detail).await?;
+                return Ok(());
+            }
+        };
+        self.status.lock().unwrap().state = "rendering";
+        let (prog_tx, mut prog_rx) =
+            tokio::sync::mpsc::unbounded_channel::<(u8, u64)>();
+        let stop = CancellationToken::new();
+        let mut run_fut = Box::pin(self.renderer.run_remote(
+            staged.path.to_path_buf(),
+            staged.ext_dirs.clone(),
+            prog_tx,
+            stop.clone(),
+        ));
+        let mut current_stage =
+            ba_protocol::farm::remote_run::RemoteRunStage::Unpacking.code();
+        let mut last_elapsed = 0u64;
+        let mut beat = tokio::time::interval(staging_beat);
+        beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        beat.tick().await;
+        let mut prog_closed = false;
+        enum RunEv {
+            Done(
+                std::result::Result<
+                    RemoteRunChildOutput,
+                    ba_protocol::farm::remote_run::RemoteRunErr,
+                >,
+            ),
+            Prog(Option<(u8, u64)>),
+            Beat,
+            Msg(Message),
+        }
+        let run_out = loop {
+            ensure!(
+                link.conn.close_reason().is_none(),
+                "home closed during remote run"
+            );
+            let ev = tokio::select! {
+                biased;
+                res = &mut run_fut => RunEv::Done(res),
+                p = prog_rx.recv(), if !prog_closed => RunEv::Prog(p),
+                _ = beat.tick() => RunEv::Beat,
+                msg = link.recv() => RunEv::Msg(msg?.1),
+            };
+            match ev {
+                RunEv::Done(res) => break res,
+                RunEv::Prog(Some((stage, elapsed))) => {
+                    last_elapsed = elapsed;
+                    if stage != current_stage {
+                        current_stage = stage;
+                        link.send(Message::Progress {
+                            attempt: offer,
+                            stage: current_stage,
+                            ordinal: 0,
+                            elapsed_ms: last_elapsed,
+                        })
+                        .await?;
+                    }
+                }
+                RunEv::Prog(None) => {
+                    prog_closed = true;
+                }
+                RunEv::Beat => {
+                    last_elapsed = last_elapsed.max(
+                        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    );
+                    link.send(Message::Progress {
+                        attempt: offer,
+                        stage: current_stage,
+                        ordinal: 0,
+                        elapsed_ms: last_elapsed,
+                    })
+                    .await?;
+                }
+                RunEv::Msg(Message::Cancel { run: r, .. }) if r == run => {
+                    stop.cancel();
+                    stopped(link, offer).await?;
+                    return Ok(());
+                }
+                RunEv::Msg(other) => {
+                    bail!("unexpected message during remote run: {other:?}");
+                }
+            }
+        };
+        let result = match run_out {
+            Err(err) => RemoteRunResult::Err(err),
+            Ok(out) => match self
+                .build_remote_result(link, offer, out, &staged, &spec, staging_beat, started)
+                .await
+            {
+                Ok(result) => result,
+                Err(err) => RemoteRunResult::Err(err),
+            },
+        };
+        self.send_remote_result(link, run, offer, result).await?;
+        Ok(())
+    }
+
+    async fn handle_pull_scene(
+        &self,
+        link: &mut Link,
+        run: Id,
+        offer: Id,
+        manifest_sha256: Hash,
+        manifest_len: u64,
+    ) -> Result<()> {
+        ensure!(
+            link.conn.alpn() == crate::wire::METERED_ALPN,
+            "PullScene requires METERED_ALPN"
+        );
+        self.status.lock().unwrap().state = "staging";
+        let mut traffic = Traffic::default();
+        let scope = Scope {
+            run,
+            offer,
+            attempt: None,
+            ordinal: None,
+        };
+        let seq = link
+            .send(Message::Need {
+                offer,
+                kind: Kind::Manifest,
+                indices: vec![0],
+            })
+            .await?;
+        let table = traffic
+            .receive(
+                link,
+                scope.at(Kind::Manifest, 0, seq),
+                Expected::Descriptor(manifest_sha256, Some(manifest_len)),
+            )
+            .await?;
+        ensure!(
+            crate::sha256(&table) == manifest_sha256,
+            "pull scene manifest hash mismatch"
+        );
+        let manifest = Manifest::decode(&table)?;
+        link.send(Message::Prepared {
+            offer,
+            manifest_sha256,
+            observed_profile: self.cohort.profile,
+        })
+        .await?;
+        let result_scope = Scope {
+            run,
+            offer,
+            attempt: Some(offer),
+            ordinal: Some(0),
+        };
+        loop {
+            let (seq, msg) = link.recv().await?;
+            match msg {
+                Message::Receive {
+                    attempt,
+                    ordinal,
+                    kind: Kind::Output,
+                    indices,
+                } if attempt == offer && ordinal == 0 => {
+                    ensure!(
+                        (1..=crate::transfer::INPUT_WINDOW).contains(&indices.len())
+                            && indices
+                                .iter()
+                                .all(|i| (*i as usize) < manifest.chunks.len()),
+                        "invalid pull scene chunk request"
+                    );
+                    let mut payloads = std::collections::HashMap::new();
+                    for &index in &indices {
+                        match self.cache.get_staged(&manifest.chunks[index as usize]).await {
+                            Ok(Some((bytes, _))) => {
+                                payloads.insert(index, bytes);
+                            }
+                            _ => {
+                                send_failed_diagnostic(
+                                    link,
+                                    offer,
+                                    "pull scene chunk missing from worker CAS",
+                                )
+                                .await?;
+                                return Ok(());
+                            }
+                        }
+                    }
+                    traffic
+                        .send_window(
+                            link,
+                            result_scope,
+                            Kind::Output,
+                            seq,
+                            &indices,
+                            |index| {
+                                let data = payloads
+                                    .get(&index)
+                                    .context("missing pull scene chunk")?
+                                    .as_slice();
+                                Ok((data, None))
+                            },
+                        )
+                        .await?;
+                }
+                Message::Release { offer: o } if o == offer => break,
+                Message::Cancel { run: r, .. } if r == run => {
+                    stopped(link, offer).await?;
+                    break;
+                }
+                other => bail!("unexpected message during pull scene: {other:?}"),
+            }
+        }
+        Ok(())
     }
 
     async fn leases(&self, link: &mut Link, work: &mut Work) -> Result<LeasesOutcome> {
@@ -4726,6 +5641,27 @@ impl LeasesOutcome {
 enum MeshRenderResult {
     Rendered(Vec<u8>),
     Yielded,
+}
+
+async fn send_failed_diagnostic(link: &Link, offer: Id, detail: &str) -> Result<()> {
+    let max_bytes = crate::wire::MAX_CONTROL_FRAME.saturating_sub(1024);
+    let bounded = if detail.len() > max_bytes {
+        let mut end = max_bytes;
+        while end > 0 && !detail.is_char_boundary(end) {
+            end -= 1;
+        }
+        &detail[..end]
+    } else {
+        detail
+    };
+    let diagnostic = RenderChildDiagnostic::new(None, None, bounded.as_bytes());
+    link.send(Message::FailedDiagnostic {
+        attempt: offer,
+        reason: Reason::Failed,
+        diagnostic,
+    })
+    .await?;
+    Ok(())
 }
 
 /// Await a post-receive staging step while periodically sending

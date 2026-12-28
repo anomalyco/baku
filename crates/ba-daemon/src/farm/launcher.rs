@@ -291,6 +291,8 @@ pub(super) struct Launcher {
     pub running: Arc<AtomicBool>,
     /// Farm-cached native v2 extension directories for the active offer.
     pub ext_dirs: Arc<std::sync::Mutex<Vec<PathBuf>>>,
+    /// Warm persistent `--remote-run-child` processes keyed by session ID.
+    pub remote_pool: super::remote_child::RemoteRunPool,
     // The spawned child supervisor owns this guard until the child is
     // reaped, even if its caller (including warmup) drops the JoinHandle.
     pub reaping: Arc<tokio::sync::Mutex<()>>,
@@ -302,6 +304,28 @@ impl Renderer for Launcher {
     }
     fn set_offer_extensions(&self, dirs: Vec<PathBuf>) {
         *self.ext_dirs.lock().unwrap_or_else(|e| e.into_inner()) = dirs;
+    }
+    async fn run_remote(
+        &self,
+        bundle_path: PathBuf,
+        ext_dirs: Vec<PathBuf>,
+        progress: tokio::sync::mpsc::UnboundedSender<(u8, u64)>,
+        stop: CancellationToken,
+    ) -> std::result::Result<
+        ba_farm::worker::RemoteRunChildOutput,
+        ba_protocol::farm::remote_run::RemoteRunErr,
+    > {
+        self.remote_pool
+            .run(
+                &self.exe,
+                &self.state,
+                self.device,
+                bundle_path,
+                ext_dirs,
+                progress,
+                stop,
+            )
+            .await
     }
     fn warm_after_offer(&self) -> bool {
         cfg!(target_os = "macos")
@@ -753,6 +777,7 @@ async fn cached_warmup_withholds_credit_until_residency_returns() {
         exe: PathBuf::new(),
         running: Default::default(),
         ext_dirs: Default::default(),
+        remote_pool: Default::default(),
         ready: AtomicBool::new(true),
         diagnostic: Default::default(),
         reaping: Default::default(),

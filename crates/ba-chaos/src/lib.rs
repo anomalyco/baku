@@ -789,6 +789,13 @@ fn suite(h: &mut Harness, r: &mut Report) -> Result<()> {
             scenarios::swarm_cloud::lan_peer_cloud_broker(h),
         );
     }
+    if selected("G10") {
+        h.check()?;
+        r.record(
+            "G10-cloud_in_dc_remote_run",
+            scenarios::swarm_cloud::cloud_in_dc_remote_run(h),
+        );
+    }
     if selected("H1") {
         h.check()?;
         r.record("H1-warm_exr_chaos", scenarios::warm_exr::run(h));

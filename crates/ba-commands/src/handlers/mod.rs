@@ -14,6 +14,8 @@ pub mod physics;
 pub mod playback;
 pub mod render;
 pub mod render_console;
+#[cfg(feature = "farm")]
+pub mod remote_run;
 pub mod scene;
 pub mod session;
 mod source;

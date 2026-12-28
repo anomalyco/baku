@@ -29,15 +29,15 @@ use std::{
 };
 use tokio::{runtime::Handle, sync::Semaphore};
 
-const REQUEST_LIMIT: usize = 1 << 20;
+pub(super) const REQUEST_LIMIT: usize = 1 << 20;
 const INITIAL: Duration = Duration::from_secs(10);
 /// Cadence for bidirectional IPC liveness/progress heartbeats while a run is
 /// actively uploading, swarming P2P chunks, or rendering a long frame.
-const HEARTBEAT: Duration = Duration::from_secs(5);
+pub(super) const HEARTBEAT: Duration = Duration::from_secs(5);
 /// Idle-silence watchdog on the local broker IPC socket. Reset by every
 /// received frame or heartbeat (never a wall-clock cap on active uploads or
 /// renders), while still failing cleanly if the peer is genuinely wedged.
-const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+pub(super) const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 
 thread_local! {
     static CLOUD: RefCell<Option<CloudPermit>> = const { RefCell::new(None) };
@@ -447,7 +447,15 @@ fn worker_forward_session(
     rt: &Handle,
 ) -> Result<()> {
     use ba_farm::cloud_broker::{SceneSource, SubmitExtBundle, SubmitRequest, submit_job};
-    let (spec, permit, size, scene_label) = match read::<Open>(&mut s)? {
+    let open = match super::ipc_bin::read_first_frame::<Open>(&mut s)? {
+        super::ipc_bin::FirstFrame::Legacy(open) => open,
+        super::ipc_bin::FirstFrame::Binary { tag, body } => {
+            return super::ipc_bin::handle_worker_forward_bfi1(
+                s, tag, &body, root, stage_dir, network, endpoint, home_addr, pending, rt,
+            );
+        }
+    };
+    let (spec, permit, size, scene_label) = match open {
         Open::Workers { .. } => return write(&mut s, &Reply::Workers(Roster::default())),
         Open::QueueWorker { .. } | Open::ReleaseWaiter { .. } => {
             return write(&mut s, &Reply::Queued(None));
@@ -626,7 +634,13 @@ impl Drop for Listener {
 }
 
 fn session(mut s: Stream, root: &Path, home: &Home, rt: &Handle) -> Result<()> {
-    let (actor, spec, generation, permit, waiter, size, scene_label) = match read::<Open>(&mut s)? {
+    let open = match super::ipc_bin::read_first_frame::<Open>(&mut s)? {
+        super::ipc_bin::FirstFrame::Legacy(open) => open,
+        super::ipc_bin::FirstFrame::Binary { tag, body } => {
+            return super::ipc_bin::handle_home_bfi1(s, tag, &body, root, home, rt);
+        }
+    };
+    let (actor, spec, generation, permit, waiter, size, scene_label) = match open {
         Open::Workers {
             session,
             scope,
@@ -1093,7 +1107,7 @@ impl Client {
     }
 }
 
-fn failed(error: impl std::fmt::Display) -> CommandError {
+pub(super) fn failed(error: impl std::fmt::Display) -> CommandError {
     if jobs::is_cancelled() {
         CommandError::new(ErrorCode::JobCancelled, "Render cancelled")
     } else {
@@ -1125,7 +1139,7 @@ fn is_broker_disconnect(error: &anyhow::Error) -> bool {
     })
 }
 
-fn broker_failed(error: impl Into<anyhow::Error>) -> CommandError {
+pub(super) fn broker_failed(error: impl Into<anyhow::Error>) -> CommandError {
     let error = error.into();
     let disconnected = is_broker_disconnect(&error);
     let err = failed(&error);
@@ -1187,7 +1201,7 @@ fn refused(detail: serde_json::Value) -> CommandError {
     error.with_details(detail)
 }
 
-fn publication_failed(error: impl std::fmt::Display) -> CommandError {
+pub(super) fn publication_failed(error: impl std::fmt::Display) -> CommandError {
     if jobs::is_cancelled() {
         CommandError::new(ErrorCode::JobCancelled, "Render cancelled")
     } else {
@@ -1209,7 +1223,7 @@ fn complete_outcome(other: Option<ba_farm::Device>, refusal: Option<serde_json::
 
 /// The broker owns its own lease and connection deadlines. Bound only the
 /// blocking exchange by these events; a local Blender call stays timed.
-fn broker_wait<T>(exchange: impl FnOnce() -> T) -> T {
+pub(super) fn broker_wait<T>(exchange: impl FnOnce() -> T) -> T {
     let Some(scope) = jobs::current_scope() else {
         return exchange();
     };
@@ -1622,6 +1636,42 @@ impl FarmClient for Client {
                 .map_err(|error| publication_failed(error.message))?;
         }
         result
+    }
+
+    fn run_remote_program(
+        &self,
+        _session: &str,
+        worker: Option<&str>,
+        spec: &ba_protocol::farm::remote_run::RemoteRunSpec,
+        bundle_path: &Path,
+    ) -> Result<ba_protocol::farm::remote_run::RemoteRunResult, CommandError> {
+        let permit = CLOUD.take();
+        super::ipc_bin::client_remote_run(&self.root, &self.session, permit, worker, spec, bundle_path)
+    }
+
+    fn run_pinned(
+        &self,
+        spec: &RunSpec,
+        pin: &ba_protocol::farm::remote_run::RemoteScenePin,
+        lane: &mut dyn RenderLane,
+        waiter: Option<[u8; 16]>,
+    ) -> Result<Outcome, CommandError> {
+        let permit = if cloud_sequence(spec) {
+            CLOUD.take()
+        } else {
+            None
+        };
+        super::ipc_bin::client_run_pinned(&self.root, &self.session, permit, spec, pin, lane, waiter)
+    }
+
+    fn pull_remote_scene(
+        &self,
+        _session: &str,
+        pin: &ba_protocol::farm::remote_run::RemoteScenePin,
+        dest_path: &Path,
+    ) -> Result<(u64, [u8; 32]), CommandError> {
+        let permit = CLOUD.take();
+        super::ipc_bin::client_pull_scene(&self.root, &self.session, permit, pin, dest_path)
     }
 }
 

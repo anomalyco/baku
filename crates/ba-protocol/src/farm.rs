@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 pub mod cloud_broker;
 pub mod ext;
 pub mod linked;
+pub mod remote_run;
 pub mod sim_bundle;
 /// Shared upper bound for broker membership, invitations and a cloud batch.
 pub const MAX_PEERS: usize = 32;
@@ -356,6 +357,50 @@ pub trait FarmClient {
         _waiter: Option<[u8; 16]>,
     ) -> Result<Outcome, CommandError> {
         self.run(spec, scene, lane)
+    }
+
+    /// Execute a packed `BRRB0001` Blood program bundle on a remote farm worker
+    /// and return its pinned in-DC CAS manifest without downloading the bake.
+    fn run_remote_program(
+        &self,
+        _session: &str,
+        _worker: Option<&str>,
+        _spec: &remote_run::RemoteRunSpec,
+        _bundle_path: &std::path::Path,
+    ) -> Result<remote_run::RemoteRunResult, CommandError> {
+        Err(CommandError::new(
+            crate::ErrorCode::InvalidState,
+            "Remote Blood execution is unavailable: farm broker does not support remote runs.",
+        ))
+    }
+
+    /// Dispatch a render run against an already-pinned remote CAS manifest so
+    /// sibling workers pull directly from the producer pod or shared volume.
+    fn run_pinned(
+        &self,
+        _spec: &RunSpec,
+        _pin: &remote_run::RemoteScenePin,
+        _lane: &mut dyn RenderLane,
+        _waiter: Option<[u8; 16]>,
+    ) -> Result<Outcome, CommandError> {
+        Err(CommandError::new(
+            crate::ErrorCode::InvalidState,
+            "Pinned remote-scene rendering is unavailable: farm broker does not support remote-seeded runs.",
+        ))
+    }
+
+    /// Explicitly stream a pinned remote scene (`.blend` + `BASIM001`) back to
+    /// `dest_path` on Home (`--pull-scene`). Returns `(bytes, sha256)`.
+    fn pull_remote_scene(
+        &self,
+        _session: &str,
+        _pin: &remote_run::RemoteScenePin,
+        _dest_path: &std::path::Path,
+    ) -> Result<(u64, [u8; 32]), CommandError> {
+        Err(CommandError::new(
+            crate::ErrorCode::InvalidState,
+            "Remote scene pull is unavailable: farm broker does not support --pull-scene.",
+        ))
     }
 }
 

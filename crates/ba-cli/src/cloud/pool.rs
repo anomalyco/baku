@@ -1059,7 +1059,7 @@ pub(super) fn watch(g: &Globals, name: &str) -> Result<()> {
 
 /// OS locks disappear on client death. While held, idle expiry cannot interrupt
 /// staging or publication. Hard expiry always wins. Drop starts the warm clock.
-pub(super) struct Lease<'a> {
+pub(crate) struct Lease<'a> {
     globals: &'a Globals,
     selection: &'a Selection,
     pub(super) ids: Vec<String>,

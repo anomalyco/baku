@@ -689,6 +689,8 @@ fn serve_bin_rpc(
     let claim_name = match &call {
         Call::RenderFrame { .. } | Call::RenderSequence { .. } => Some("render.binary"),
         Call::ProgramRun { .. } => Some("program.run"),
+        Call::RemoteRun { .. } => Some("program.remote_run"),
+        Call::PullScene { .. } => Some("scene.pull_remote"),
         _ => None,
     };
     let _guard = claim_name
@@ -799,7 +801,10 @@ fn binary_session(
             call @ (Call::SessionInfo { .. }
             | Call::RenderFrame { .. }
             | Call::RenderSequence { .. }
-            | Call::ProgramRun { .. }) => serve_bin_rpc(&mut out, req.id, shared, tx, call),
+            | Call::ProgramRun { .. }
+            | Call::RemoteRun { .. }
+            | Call::PullScene { .. }
+            | Call::RemoteSceneInfo { .. }) => serve_bin_rpc(&mut out, req.id, shared, tx, call),
             other => crate::observe::binary_read(&mut out, shared, tx, other, &opts.runtime_root),
         }
     })();

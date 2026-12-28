@@ -5,6 +5,7 @@ mod admin;
 mod child;
 mod cloud_broker;
 mod ipc;
+mod ipc_bin;
 pub use cloud_broker::capture_home_keys;
 mod launcher;
 mod linked;
@@ -12,6 +13,7 @@ mod linked;
 mod linux_pool;
 #[cfg(target_os = "macos")]
 mod metal;
+mod remote_child;
 mod scratch;
 #[cfg(unix)]
 mod shader;
@@ -691,6 +693,7 @@ fn worker_launcher(
         device,
         running: Default::default(),
         ext_dirs: Default::default(),
+        remote_pool: Default::default(),
     })
 }
 
@@ -1494,6 +1497,7 @@ pub fn entry_with_args(args: &[String]) -> Result<()> {
             }
             Ok(()) => Ok(()),
         },
+        [mode] if mode == "--remote-run-child" => remote_child::serve(),
         [mode] if mode == "--farm-verify" => launcher::verify(),
         [mode, rest @ ..] if mode == "--farm-admin" => admin::run(rest),
         [mode, flag] if mode == "--farm-worker" && flag == "--ephemeral" => {

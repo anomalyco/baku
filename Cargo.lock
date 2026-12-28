@@ -705,6 +705,7 @@ name = "ba-protocol"
 version = "0.7.5"
 dependencies = [
  "ba-test-support",
+ "blake3",
  "libc",
  "serde",
  "serde_json",

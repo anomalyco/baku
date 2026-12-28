@@ -7,7 +7,7 @@ license.workspace = true
 [features]
 test-hooks = []
 default = ["farm"]
-farm = ["dep:log", "dep:time", "dep:url", "ba-protocol/farm", "ba-supervisor/farm", "ba-mcp/farm", "dep:rpassword", "dep:ba-ui-rpc"]
+farm = ["dep:log", "dep:time", "dep:url", "ba-protocol/farm", "ba-commands/farm", "ba-supervisor/farm", "ba-mcp/farm", "dep:rpassword", "dep:ba-ui-rpc"]
 
 [dependencies.rpassword]
 version = "7"

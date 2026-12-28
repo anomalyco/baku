@@ -2,7 +2,10 @@
 //! authenticated peer cannot enumerate or fetch the store by content hash.
 use crate::{
     CancellationToken, Hash, Id, Unit,
-    broker::{Bundle, Cohort, Home, Peer, PeerLink, State},
+    broker::{
+        Bundle, Cohort, Home, Peer, PeerLink, PullSceneEvent, RemoteRunEvent, SceneBacking,
+        SelectedRemoteOp, SelectedRemotePull, SelectedRemoteRun, State,
+    },
     endpoint::{ALPN, Network},
     leases::{Lease, Owner},
     link::{BEAT, HEARTBEAT_MS, HELLO, Hello, LEASE_MS, Link},
@@ -19,7 +22,7 @@ use iroh::{
 };
 use iroh_tickets::{Ticket, endpoint::EndpointTicket};
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
-use tokio::time::timeout;
+use tokio::{io::AsyncWriteExt, time::timeout};
 
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
@@ -616,6 +619,31 @@ impl Home {
             {
                 continue;
             }
+            if r.bundle.is_remote() {
+                if !crate::broker::peer_metered(&s.peers[&peer].conn) {
+                    continue;
+                }
+                if !r.bundle.remote_shared_volume()
+                    && !r.bundle.remote_seeders().contains(&peer)
+                {
+                    let seeder_in_swarm = r
+                        .swarm
+                        .participants
+                        .values()
+                        .any(|a| r.bundle.remote_seeders().contains(&a.id));
+                    if !seeder_in_swarm
+                        && r.bundle.remote_seeders().iter().any(|seeder| {
+                            s.peers.get(seeder).is_some_and(|p| {
+                                p.conn.open()
+                                    && self.allowed(&s, *seeder, p.owner, r)
+                                    && !r.declined.contains(seeder.as_bytes())
+                            })
+                        })
+                    {
+                        continue;
+                    }
+                }
+            }
             // Conservative cold estimate. No global inventory exchange:
             // only a peer that proved the previous bundle prepared gets
             // a warm allowance. Keep relay overhead out of direct rates.
@@ -652,7 +680,9 @@ impl Home {
                     && !self.exact(cohort, r.spec.recipe.device)
                     && r.spec.calibration != ba_protocol::farm::Calibration::Off
             };
-            let ext_bundles = if r.bundle.manifest.bsg1_ocio().is_none()
+            let ext_bundles = if r.bundle.is_remote() && r.ext_bundles.is_empty() {
+                Vec::new()
+            } else if r.bundle.manifest.bsg1_ocio().is_none()
                 && !r.spec.extensions.bake_actors
                 && !r.spec.extensions.required.is_empty()
             {
@@ -762,6 +792,34 @@ impl Home {
         let mut ready = None;
         loop {
             let changed = self.0.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if ready == Some(true)
+                && let Some(op) = self.select_remote_op(peer, owner, cohort)?
+            {
+                let op_id = match &op {
+                    SelectedRemoteOp::Run(sel) => sel.id,
+                    SelectedRemoteOp::Pull(sel) => sel.id,
+                };
+                let res = match op {
+                    SelectedRemoteOp::Run(sel) => {
+                        self.drive_remote_run(link, peer, owner, sel).await
+                    }
+                    SelectedRemoteOp::Pull(sel) => {
+                        self.drive_pull_scene(link, peer, owner, sel).await
+                    }
+                };
+                match res {
+                    Ok(new_ready) => {
+                        ready = Some(new_ready);
+                        continue;
+                    }
+                    Err(err) => {
+                        self.fail_remote_op(op_id, format!("{err:#}"));
+                        return Err(err);
+                    }
+                }
+            }
             if ready == Some(true)
                 && let Some(mut offer) = self.select(peer, owner, cohort)?
             {
@@ -818,7 +876,7 @@ impl Home {
                 continue;
             }
             let message = tokio::select! {
-                _=changed=>continue,
+                _=&mut changed=>continue,
                 msg=link.recv()=>msg?.1,
             };
             match message {
@@ -1644,10 +1702,15 @@ impl Home {
 
     fn authorize(&self, s: &State, o: &Offer) -> Result<()> {
         let r = s.runs.get(&o.scope.run).context("run closed")?;
+        let same_scene = match (&r.bundle.scene, &o.bundle.scene) {
+            (SceneBacking::Local(a), SceneBacking::Local(b)) => Arc::ptr_eq(a, b),
+            (SceneBacking::Remote { .. }, SceneBacking::Remote { .. }) => true,
+            _ => false,
+        };
         ensure!(
             self.allowed(s, o.peer, o.owner, r)
                 && r.bundle.digest == o.source
-                && Arc::ptr_eq(&r.bundle.scene, &o.bundle.scene)
+                && same_scene
                 && s.peers[&o.peer].cohort.device == o.bundle.manifest.recipe.device,
             "unauthorized"
         );
@@ -1703,15 +1766,65 @@ impl Home {
             let waiting = {
                 let s = self.lock();
                 let run = s.runs.get(&o.scope.run).context("run closed")?;
-                s.peers.iter().any(|(id, p)| {
+                let siblings = s.peers.iter().any(|(id, p)| {
                     p.route.is_some()
                         && matches!(p.state, "idle" | "warming")
                         && !run.declined.contains(&p.owner.peer)
                         && self.allowed(&s, *id, p.owner, run)
-                })
+                });
+                let seeder_wait = run.bundle.is_remote()
+                    && !run.bundle.remote_shared_volume()
+                    && !run.bundle.remote_seeders().contains(&o.peer)
+                    && !run
+                        .swarm
+                        .participants
+                        .values()
+                        .any(|a| run.bundle.remote_seeders().contains(&a.id))
+                    && run.bundle.remote_seeders().iter().any(|seeder| {
+                        s.peers.get(seeder).is_some_and(|p| {
+                            p.conn.open()
+                                && self.allowed(&s, *seeder, p.owner, run)
+                                && !run.declined.contains(seeder.as_bytes())
+                        })
+                    });
+                siblings || (seeder_wait && tokio::time::Instant::now() < until)
             };
             if !waiting || tokio::time::timeout_at(until, changed).await.is_err() {
                 break;
+            }
+        }
+        // For a remote-seeded scene without a shared volume, wait for the
+        // pinned seeder to join the swarm on its own select() notification.
+        if !o.bundle.is_remote() {
+        } else if !o.bundle.remote_shared_volume()
+            && !o.bundle.remote_seeders().contains(&o.peer)
+        {
+            loop {
+                let changed = self.0.changed.notified();
+                let (seeder_in_swarm, seeder_alive) = {
+                    let s = self.lock();
+                    let run = s.runs.get(&o.scope.run).context("run closed")?;
+                    let in_swarm = run
+                        .swarm
+                        .participants
+                        .values()
+                        .any(|a| run.bundle.remote_seeders().contains(&a.id));
+                    let alive = run.bundle.remote_seeders().iter().any(|seeder| {
+                        s.peers.get(seeder).is_some_and(|p| {
+                            p.conn.open()
+                                && self.allowed(&s, *seeder, p.owner, run)
+                                && !run.declined.contains(seeder.as_bytes())
+                        })
+                    });
+                    (in_swarm, alive)
+                };
+                if seeder_in_swarm || !seeder_alive {
+                    break;
+                }
+                tokio::select! {
+                    _ = changed => {}
+                    _ = link.conn.closed() => bail!("disconnected"),
+                }
             }
         }
         let mut s = self.lock();
@@ -1752,17 +1865,29 @@ impl Home {
                 a,
             )
         };
-        let producer = run
-            .swarm
-            .participants
-            .values()
-            .find(|a| {
-                reachable(a)
-                    && s.peers
-                        .get(&a.id)
-                        .is_some_and(|p| p.last_scene == Some(o.source))
-            })
-            .map(|a| a.id)
+        let remote_producer = run
+            .bundle
+            .remote_seeders()
+            .iter()
+            .find_map(|seeder| {
+                run.swarm
+                    .participants
+                    .values()
+                    .find(|a| a.id == *seeder && reachable(a))
+                    .map(|a| a.id)
+            });
+        let producer = remote_producer.or_else(|| {
+            run.swarm
+                .participants
+                .values()
+                .find(|a| {
+                    reachable(a)
+                        && s.peers
+                            .get(&a.id)
+                            .is_some_and(|p| p.last_scene == Some(o.source))
+                })
+                .map(|a| a.id)
+        })
             .or_else(|| {
                 run.swarm
                     .solo_stagers
@@ -1813,16 +1938,28 @@ impl Home {
         );
         self.authorize(&self.lock(), o)?;
         let swarm = self.grant(link, o).await?;
-        link.send(Message::Offer {
-            run,
-            offer,
-            manifest_sha256: digest,
-            manifest_len: descriptor_len,
-            recipe_sha256,
-            logical_bytes,
-            expires_ms: crate::transfer::staging_ms(logical_bytes),
-        })
-        .await?;
+        let offer_msg = if o.bundle.is_remote() {
+            Message::OfferRemote {
+                run,
+                offer,
+                manifest_sha256: digest,
+                manifest_len: descriptor_len,
+                recipe_sha256,
+                logical_bytes,
+                expires_ms: crate::transfer::staging_ms(logical_bytes),
+            }
+        } else {
+            Message::Offer {
+                run,
+                offer,
+                manifest_sha256: digest,
+                manifest_len: descriptor_len,
+                recipe_sha256,
+                logical_bytes,
+                expires_ms: crate::transfer::staging_ms(logical_bytes),
+            }
+        };
+        link.send(offer_msg).await?;
         {
             let mut s = self.lock();
             if let Some(r) = s.runs.get_mut(&run) {
@@ -2133,34 +2270,20 @@ impl Home {
     fn input<'a>(&self, o: &'a Offer, kind: Kind, index: u32) -> Result<&'a [u8]> {
         let mut state = self.lock();
         self.authorize(&state, o)?;
-        let data = match kind {
-            Kind::Manifest if index == 0 => Ok(o.bundle.descriptor.as_slice()),
-            Kind::Input => {
-                let idx = index as usize;
-                let tail = o.bundle.ext_tail.as_ref();
-                let scene_chunks = o.bundle.manifest.chunks.len()
-                    - tail.map_or(0, |t| t.chunks.len());
-                if let Some(tail) = tail
-                    && idx >= scene_chunks
-                {
-                    tail.leaf(idx - scene_chunks)
-                } else if let Some(view) = &o.bundle.view {
-                    view.leaf(o.bundle.scene.as_ref().as_ref(), idx)
-                } else if tail.is_some() {
-                    o.bundle
-                        .manifest
-                        .validated_prefix_chunk(index, o.bundle.scene.as_ref().as_ref())
-                } else {
-                    o.bundle
-                        .manifest
-                        .validated_chunk(index, o.bundle.scene.as_ref().as_ref())
-                }
-            }
-            _ => bail!("invalid offer input"),
-        }?;
+        if kind == Kind::Input && o.bundle.is_remote() {
+            bail!("remote-seeded bundle has no local bytes on home");
+        }
+        let data = o.bundle.leaf(kind, index)?;
         // Charge at the authorized handoff even if the worker disappears
         // before Prepared. All transports use this same accounting boundary.
-        state.runs.get_mut(&o.scope.run).context("closed")?.input += data.len() as u64;
+        let run = state.runs.get_mut(&o.scope.run).context("closed")?;
+        run.input += data.len() as u64;
+        if kind == Kind::Input && !o.bundle.is_remote() {
+            run.home_scene_bytes_sent += data.len() as u64;
+            self.0
+                .home_bake_bytes_sent
+                .fetch_add(data.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
         Ok(data)
     }
 
@@ -2176,6 +2299,9 @@ impl Home {
             .context("invalid inventory")?;
         let r = s.runs.get_mut(&o.scope.run).context("run closed")?;
         r.peer_bytes += peers;
+        self.0
+            .pod_to_pod_bytes
+            .fetch_add(peers, std::sync::atomic::Ordering::Relaxed);
         if let Some(view) = &o.bundle.view {
             r.sample_bytes += view.sample_bytes;
             r.max_sample_bytes = r.max_sample_bytes.max(view.sample_bytes);
@@ -2687,6 +2813,570 @@ impl Home {
         })
         .await?;
         Ok(true)
+    }
+
+    async fn wait_remote_ready(
+        &self,
+        link: &mut Link,
+        peer: EndpointId,
+        owner: Owner,
+    ) -> Result<bool> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let Some(remaining) =
+                deadline.checked_duration_since(tokio::time::Instant::now())
+            else {
+                bail!("timed out waiting for worker ready");
+            };
+            match tokio::time::timeout(remaining, link.recv()).await??.1 {
+                Message::Ready {
+                    lane: 0,
+                    caps_rev: 1,
+                    credit,
+                } => {
+                    self.credit(peer, owner, Some(credit == 1))?;
+                    return Ok(credit == 1);
+                }
+                Message::Progress { .. } => continue,
+                other => bail!("expected ready, got {other:?}"),
+            }
+        }
+    }
+
+    async fn wait_remote_stopped(&self, link: &mut Link, offer: Id) -> Result<()> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let Some(remaining) =
+                deadline.checked_duration_since(tokio::time::Instant::now())
+            else {
+                bail!("timed out waiting for worker stop");
+            };
+            match tokio::time::timeout(remaining, link.recv()).await??.1 {
+                Message::Stopped { attempt, .. } if attempt == offer => return Ok(()),
+                Message::Progress { .. } => continue,
+                other => bail!("expected stopped, got {other:?}"),
+            }
+        }
+    }
+
+    async fn drive_remote_run(
+        &self,
+        link: &mut Link,
+        peer: EndpointId,
+        owner: Owner,
+        sel: SelectedRemoteRun,
+    ) -> Result<bool> {
+        let SelectedRemoteRun {
+            id: run,
+            offer,
+            bundle,
+            spec: _spec,
+            tx,
+            cancel,
+        } = sel;
+        if cancel.is_cancelled() {
+            let _ = self.credit(peer, owner, Some(true));
+            self.finish_remote_op(run);
+            let _ = tx.send(RemoteRunEvent::Failed("cancelled".to_owned()));
+            return Ok(true);
+        }
+        let mut traffic = Traffic {
+            #[cfg(feature = "test-hooks")]
+            uplink: self.0.uplink.lock().unwrap().clone(),
+            ..Default::default()
+        };
+        let progress = traffic.progress.clone();
+        let manifest_len = bundle.descriptor.len() as u64;
+        let logical_bytes = bundle.manifest.len;
+        let work_cancel = cancel.clone();
+        let mut uploaded_bytes = 0u64;
+        enum DriveEnd {
+            Result(ba_protocol::farm::remote_run::RemoteRunResult),
+            FailedDiagnostic(String),
+            Declined(crate::wire::Reason),
+            Cancelled,
+        }
+        let work = async {
+            link.send(Message::RemoteRun {
+                run,
+                offer,
+                manifest_sha256: bundle.digest,
+                manifest_len,
+                logical_bytes,
+            })
+            .await?;
+            let scope = Scope {
+                run,
+                offer,
+                attempt: None,
+                ordinal: None,
+            };
+            let mut descriptor_sent = false;
+            let mut sent_indices = BTreeSet::new();
+            loop {
+                if work_cancel.is_cancelled() {
+                    return Ok(DriveEnd::Cancelled);
+                }
+                tokio::select! {
+                    biased;
+                    _ = work_cancel.cancelled() => return Ok(DriveEnd::Cancelled),
+                    msg = link.recv() => {
+                        let (seq, message) = msg?;
+                        traffic
+                            .progress
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        match message {
+                            Message::Need {
+                                offer: o,
+                                kind,
+                                indices,
+                            } if o == offer => {
+                                match kind {
+                                    Kind::Manifest if !descriptor_sent && indices == [0] => {
+                                        descriptor_sent = true;
+                                    }
+                                    Kind::Input if descriptor_sent => {
+                                        ensure!(
+                                            !indices.is_empty()
+                                                && indices.len()
+                                                    <= crate::transfer::INPUT_WINDOW
+                                                && indices.iter().all(|&i| {
+                                                    (i as usize) < bundle.manifest.chunks.len()
+                                                        && sent_indices.insert(i)
+                                                }),
+                                            "invalid remote run input window"
+                                        );
+                                    }
+                                    _ => bail!("unrequested remote run input"),
+                                }
+                                traffic
+                                    .send_window(
+                                        link,
+                                        scope,
+                                        kind,
+                                        seq,
+                                        &indices,
+                                        |index| {
+                                            let data = bundle.leaf(kind, index)?;
+                                            if kind == Kind::Input {
+                                                uploaded_bytes += data.len() as u64;
+                                                self.0
+                                                    .remote_run_input_bytes_sent
+                                                    .fetch_add(
+                                                        data.len() as u64,
+                                                        std::sync::atomic::Ordering::Relaxed,
+                                                    );
+                                            }
+                                            Ok((data, None))
+                                        },
+                                    )
+                                    .await?;
+                            }
+                            Message::Progress {
+                                attempt,
+                                stage,
+                                elapsed_ms,
+                                ..
+                            } if attempt == offer => {
+                                let _ = tx.send(RemoteRunEvent::Progress {
+                                    stage,
+                                    uploaded_bytes,
+                                    elapsed_ms,
+                                });
+                            }
+                            Message::Decline { offer: o, reason } if o == offer => {
+                                return Ok(DriveEnd::Declined(reason));
+                            }
+                            Message::Failed { attempt, reason } if attempt == offer => {
+                                return Ok(DriveEnd::FailedDiagnostic(format!(
+                                    "remote worker failed: {reason:?}"
+                                )));
+                            }
+                            Message::FailedDiagnostic {
+                                attempt,
+                                reason,
+                                diagnostic,
+                            } if attempt == offer => {
+                                let detail = diagnostic.detail();
+                                let message = if detail.is_empty() {
+                                    format!("remote worker failed: {reason:?}")
+                                } else {
+                                    detail
+                                };
+                                return Ok(DriveEnd::FailedDiagnostic(message));
+                            }
+                            Message::RemoteRunDone {
+                                offer: o,
+                                len,
+                                sha256: result_sha256,
+                                chunk_table_root,
+                            } if o == offer => {
+                                let result_scope = Scope {
+                                    run,
+                                    offer,
+                                    attempt: Some(offer),
+                                    ordinal: Some(0),
+                                };
+                                let table = traffic
+                                    .receive_result(
+                                        link,
+                                        result_scope,
+                                        0,
+                                        Expected::Descriptor(chunk_table_root, None),
+                                    )
+                                    .await?;
+                                ensure!(
+                                    crate::sha256(&table) == chunk_table_root,
+                                    "wrong remote result table root"
+                                );
+                                let result_manifest = Manifest::decode(&table)?;
+                                ensure!(
+                                    result_manifest.bsg1_ocio().is_none()
+                                        && result_manifest.len == len
+                                        && result_manifest.sha256 == result_sha256,
+                                    "wrong remote result table"
+                                );
+                                let mut result_bytes =
+                                    Vec::with_capacity(len.min(1 << 20) as usize);
+                                let out_window = crate::transfer::INPUT_WINDOW;
+                                let mut start = 0usize;
+                                while start < result_manifest.chunks.len() {
+                                    let end = (start + out_window)
+                                        .min(result_manifest.chunks.len());
+                                    let parts = traffic
+                                        .receive_result_chunks(
+                                            link,
+                                            result_scope,
+                                            start as u32,
+                                            &result_manifest.chunks[start..end],
+                                        )
+                                        .await?;
+                                    for data in parts {
+                                        result_bytes.extend_from_slice(&data);
+                                    }
+                                    start = end;
+                                }
+                                ensure!(
+                                    result_bytes.len() as u64 == len
+                                        && crate::sha256(&result_bytes) == result_sha256,
+                                    "remote result payload mismatch"
+                                );
+                                result_manifest.verify(&result_bytes)?;
+                                let result =
+                                    ba_protocol::farm::remote_run::RemoteRunResult::decode_le(
+                                        &result_bytes,
+                                    )
+                                    .map_err(anyhow::Error::msg)?;
+                                return Ok(DriveEnd::Result(result));
+                            }
+                            other => bail!("expected remote run message, got {other:?}"),
+                        }
+                    }
+                }
+            }
+        };
+        let end = transfer_with_progress(work, &progress, |_| Ok(()), STAGING_IDLE).await?;
+        match end {
+            DriveEnd::Result(result) => {
+                if let ba_protocol::farm::remote_run::RemoteRunResult::Ok(ref ok) = result {
+                    ensure!(
+                        ok.pin.seeder_id == *peer.as_bytes(),
+                        "remote result seeder mismatch"
+                    );
+                    ensure!(
+                        crate::sha256(&ok.pin.manifest_descriptor) == ok.pin.manifest_sha256,
+                        "remote result manifest hash mismatch"
+                    );
+                    let manifest = Manifest::decode(&ok.pin.manifest_descriptor)?;
+                    ensure!(
+                        manifest.len == ok.pin.logical_bytes,
+                        "remote result logical length mismatch"
+                    );
+                }
+                link.send(Message::Release { offer }).await?;
+                let new_ready = self.wait_remote_ready(link, peer, owner).await?;
+                if let ba_protocol::farm::remote_run::RemoteRunResult::Ok(ref ok) = result {
+                    let mut s = self.lock();
+                    if let Some(p) = s.peers.get_mut(&peer).filter(|p| p.owner == owner) {
+                        p.last_scene = Some(ok.pin.manifest_sha256);
+                    }
+                    drop(s);
+                    self.0.changed.notify_waiters();
+                }
+                self.finish_remote_op(run);
+                let _ = tx.send(RemoteRunEvent::Done(result));
+                Ok(new_ready)
+            }
+            DriveEnd::FailedDiagnostic(message) => {
+                let new_ready = self.wait_remote_ready(link, peer, owner).await?;
+                self.finish_remote_op(run);
+                let _ = tx.send(RemoteRunEvent::Failed(message));
+                Ok(new_ready)
+            }
+            DriveEnd::Declined(reason) => {
+                link.send(Message::Release { offer }).await?;
+                let new_ready = self.wait_remote_ready(link, peer, owner).await?;
+                self.finish_remote_op(run);
+                let _ = tx.send(RemoteRunEvent::Failed(format!(
+                    "remote worker declined remote run: {reason:?}"
+                )));
+                Ok(new_ready)
+            }
+            DriveEnd::Cancelled => {
+                link.send(Message::Cancel {
+                    run,
+                    attempt: None,
+                })
+                .await?;
+                self.wait_remote_stopped(link, offer).await?;
+                let new_ready = self.wait_remote_ready(link, peer, owner).await?;
+                self.finish_remote_op(run);
+                let _ = tx.send(RemoteRunEvent::Failed("cancelled".to_owned()));
+                Ok(new_ready)
+            }
+        }
+    }
+
+    async fn drive_pull_scene(
+        &self,
+        link: &mut Link,
+        peer: EndpointId,
+        owner: Owner,
+        sel: SelectedRemotePull,
+    ) -> Result<bool> {
+        let SelectedRemotePull {
+            id: run,
+            offer,
+            pin,
+            manifest,
+            dest_path,
+            tx,
+            cancel,
+        } = sel;
+        if cancel.is_cancelled() {
+            let _ = self.credit(peer, owner, Some(true));
+            self.finish_remote_op(run);
+            let _ = tx.send(PullSceneEvent::Failed("cancelled".to_owned()));
+            return Ok(true);
+        }
+        let raw_len = pin.meta.raw_scene_len;
+        ensure!(
+            raw_len > 0 && raw_len <= manifest.len,
+            "pinned scene raw length out of range"
+        );
+        let parent_dir = dest_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .to_path_buf();
+        std::fs::create_dir_all(&parent_dir)
+            .with_context(|| format!("creating {}", parent_dir.display()))?;
+        let tempfile = tempfile::Builder::new()
+            .prefix(".ba-pull-scene-")
+            .tempfile_in(&parent_dir)?;
+        let reopened = tempfile.reopen()?;
+        let manifest_descriptor = pin.manifest_descriptor.clone();
+        let manifest_sha256 = pin.manifest_sha256;
+        let manifest_len = manifest_descriptor.len() as u64;
+        let expected_sha = pin.meta.raw_scene_sha256;
+        let mut traffic = Traffic {
+            #[cfg(feature = "test-hooks")]
+            uplink: self.0.uplink.lock().unwrap().clone(),
+            ..Default::default()
+        };
+        let progress = traffic.progress.clone();
+        let work_cancel = cancel.clone();
+        let started = tokio::time::Instant::now();
+        enum PullEnd {
+            Done { bytes: u64, sha256: Hash },
+            Cancelled,
+            FailedDiagnostic(String),
+            Failed(String),
+        }
+        let work = async {
+            let mut file = tokio::fs::File::from_std(reopened);
+            link.send(Message::PullScene {
+                run,
+                offer,
+                manifest_sha256,
+                manifest_len,
+            })
+            .await?;
+            let scope = Scope {
+                run,
+                offer,
+                attempt: None,
+                ordinal: None,
+            };
+            let mut manifest_sent = false;
+            loop {
+                if work_cancel.is_cancelled() {
+                    return Ok(PullEnd::Cancelled);
+                }
+                let (seq, msg) = link.recv().await?;
+                traffic
+                    .progress
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                match msg {
+                    Message::Need {
+                        offer: o,
+                        kind: Kind::Manifest,
+                        indices,
+                    } if o == offer && !manifest_sent && indices == [0] => {
+                        manifest_sent = true;
+                        traffic
+                            .send_window(
+                                link,
+                                scope,
+                                Kind::Manifest,
+                                seq,
+                                &[0],
+                                |_| Ok((manifest_descriptor.as_slice(), None)),
+                            )
+                            .await?;
+                    }
+                    Message::Prepared {
+                        offer: o,
+                        manifest_sha256: h,
+                        ..
+                    } if o == offer && h == manifest_sha256 => break,
+                    Message::Failed { attempt, reason } if attempt == offer => {
+                        return Ok(PullEnd::FailedDiagnostic(format!(
+                            "remote worker failed: {reason:?}"
+                        )));
+                    }
+                    Message::FailedDiagnostic {
+                        attempt,
+                        reason,
+                        diagnostic,
+                    } if attempt == offer => {
+                        let detail = diagnostic.detail();
+                        let message = if detail.is_empty() {
+                            format!("remote worker failed: {reason:?}")
+                        } else {
+                            detail
+                        };
+                        return Ok(PullEnd::FailedDiagnostic(message));
+                    }
+                    other => bail!("expected pull scene preparation, got {other:?}"),
+                }
+            }
+            let mut need_chunks = 0usize;
+            let mut acc = 0u64;
+            for chunk in &manifest.chunks {
+                acc += u64::from(chunk.len);
+                need_chunks += 1;
+                if acc >= raw_len {
+                    break;
+                }
+            }
+            ensure!(acc >= raw_len, "pinned scene manifest shorter than raw scene");
+            let result_scope = Scope {
+                run,
+                offer,
+                attempt: Some(offer),
+                ordinal: Some(0),
+            };
+            let mut remaining = raw_len;
+            let mut written = 0u64;
+            let mut hasher = sha2::Sha256::new();
+            let mut start = 0usize;
+            while start < need_chunks {
+                if work_cancel.is_cancelled() {
+                    return Ok(PullEnd::Cancelled);
+                }
+                let end =
+                    (start + crate::transfer::INPUT_WINDOW).min(need_chunks);
+                let parts = traffic
+                    .receive_result_chunks(
+                        link,
+                        result_scope,
+                        start as u32,
+                        &manifest.chunks[start..end],
+                    )
+                    .await?;
+                for data in parts {
+                    self.0
+                        .home_bake_bytes_recv
+                        .fetch_add(data.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    let take = usize::try_from(remaining.min(data.len() as u64))
+                        .unwrap_or(data.len());
+                    if take > 0 {
+                        use sha2::Digest;
+                        hasher.update(&data[..take]);
+                        file.write_all(&data[..take]).await?;
+                        remaining -= take as u64;
+                        written += take as u64;
+                    }
+                    let _ = tx.send(PullSceneEvent::Progress {
+                        received_bytes: written,
+                        total_bytes: raw_len,
+                        elapsed_ms: u64::try_from(started.elapsed().as_millis())
+                            .unwrap_or(u64::MAX),
+                    });
+                }
+                start = end;
+            }
+            ensure!(remaining == 0, "pull scene incomplete");
+            if work_cancel.is_cancelled() {
+                return Ok(PullEnd::Cancelled);
+            }
+            file.flush().await?;
+            file.sync_all().await?;
+            drop(file);
+            use sha2::Digest;
+            let digest: Hash = hasher.finalize().into();
+            if digest != expected_sha {
+                return Ok(PullEnd::Failed(format!(
+                    "pulled scene SHA-256 mismatch: expected {}, got {}",
+                    hex::encode(expected_sha),
+                    hex::encode(digest)
+                )));
+            }
+            Ok(PullEnd::Done {
+                bytes: written,
+                sha256: digest,
+            })
+        };
+        let end = transfer_with_progress(work, &progress, |_| Ok(()), STAGING_IDLE).await?;
+        match end {
+            PullEnd::Done { bytes, sha256 } => {
+                link.send(Message::Release { offer }).await?;
+                let new_ready = self.wait_remote_ready(link, peer, owner).await?;
+                tempfile
+                    .persist(&dest_path)
+                    .map_err(|e| e.error)
+                    .with_context(|| format!("persisting pulled scene {}", dest_path.display()))?;
+                self.finish_remote_op(run);
+                let _ = tx.send(PullSceneEvent::Done { bytes, sha256 });
+                Ok(new_ready)
+            }
+            PullEnd::FailedDiagnostic(message) => {
+                let new_ready = self.wait_remote_ready(link, peer, owner).await?;
+                self.finish_remote_op(run);
+                let _ = tx.send(PullSceneEvent::Failed(message));
+                Ok(new_ready)
+            }
+            PullEnd::Failed(message) => {
+                link.send(Message::Release { offer }).await?;
+                let new_ready = self.wait_remote_ready(link, peer, owner).await?;
+                self.finish_remote_op(run);
+                let _ = tx.send(PullSceneEvent::Failed(message));
+                Ok(new_ready)
+            }
+            PullEnd::Cancelled => {
+                link.send(Message::Cancel {
+                    run,
+                    attempt: None,
+                })
+                .await?;
+                self.wait_remote_stopped(link, offer).await?;
+                let new_ready = self.wait_remote_ready(link, peer, owner).await?;
+                self.finish_remote_op(run);
+                let _ = tx.send(PullSceneEvent::Failed("cancelled".to_owned()));
+                Ok(new_ready)
+            }
+        }
     }
 }
 

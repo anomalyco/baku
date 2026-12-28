@@ -620,6 +620,16 @@ impl Link {
             !matches!(&msg, Message::Bsg1Caps(_)) || self.conn.alpn() == crate::wire::BSG1_ALPN,
             "BSG1 capabilities require the negotiated ALPN"
         );
+        ensure!(
+            !matches!(
+                &msg,
+                Message::RemoteRun { .. }
+                    | Message::RemoteRunDone { .. }
+                    | Message::PullScene { .. }
+                    | Message::OfferRemote { .. }
+            ) || self.conn.alpn() == crate::wire::METERED_ALPN,
+            "remote run messages require the negotiated metered ALPN"
+        );
         // A mesh revoker can outlive Release. Its routing lifetime must
         // never extend the offer's right to spend seed relay credit.
         if matches!(msg, Message::Release { .. } | Message::Cancel { .. }) {
@@ -640,6 +650,16 @@ impl Link {
                     !matches!(&msg, Message::Bsg1Caps(_))
                         || self.conn.alpn() == crate::wire::BSG1_ALPN,
                     "BSG1 capabilities require the negotiated ALPN"
+                );
+                ensure!(
+                    !matches!(
+                        &msg,
+                        Message::RemoteRun { .. }
+                            | Message::RemoteRunDone { .. }
+                            | Message::PullScene { .. }
+                            | Message::OfferRemote { .. }
+                    ) || self.conn.alpn() == crate::wire::METERED_ALPN,
+                    "remote run messages require the negotiated metered ALPN"
                 );
                 Ok((seq, msg))
             }

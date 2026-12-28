@@ -62,6 +62,8 @@ pub fn save(
         tmp: dir.join(format!(".{SCENE_FILE}.{}.tmp", std::process::id())),
         scene: None,
         snapshots: None,
+        #[cfg(feature = "farm")]
+        remote_pin: None,
     };
     let out = save_into(&mut staged, dir, engine, state);
     if out.is_err() {
@@ -77,6 +79,9 @@ struct Staged {
     scene: Option<PathBuf>,
     /// The manifest of the snapshot blobs copied beside it.
     snapshots: Option<Value>,
+    /// Packed LE pinned remote scene sidecar, once committed.
+    #[cfg(feature = "farm")]
+    remote_pin: Option<PathBuf>,
 }
 
 impl Staged {
@@ -85,6 +90,10 @@ impl Staged {
         let _ = std::fs::remove_file(&self.tmp);
         if let Some(scene) = &self.scene {
             let _ = std::fs::remove_file(scene);
+        }
+        #[cfg(feature = "farm")]
+        if let Some(pin) = &self.remote_pin {
+            let _ = std::fs::remove_file(pin);
         }
         let blobs = dir.join(crate::state::SNAPSHOTS_DIR);
         let kept = dir.join(crate::file_rollback::STORE_DIR);
@@ -206,6 +215,40 @@ fn save_into(
     ba_protocol::platform::replace_file(tmp, &scene_file)
         .map_err(|e| format!("checkpoint: could not commit {}: {e}", scene_file.display()))?;
     staged.scene = Some(scene_file);
+    #[cfg(feature = "farm")]
+    {
+        let sidecar = dir.join("remote_scene.brsp");
+        if let Some(pin) = state.active_remote_scene(engine) {
+            let encoded = pin
+                .encode_le()
+                .map_err(|e| format!("checkpoint: could not encode remote scene pin: {e}"))?;
+            let tmp_pin = dir.join(format!(".remote_scene.brsp.{}.tmp", std::process::id()));
+            let written = (|| -> Result<(), String> {
+                std::fs::write(&tmp_pin, &encoded).map_err(|e| {
+                    format!("checkpoint: could not write {}: {e}", tmp_pin.display())
+                })?;
+                private(&tmp_pin).map_err(|e| {
+                    format!("checkpoint: could not restrict {}: {e}", tmp_pin.display())
+                })?;
+                sync_file(&tmp_pin).map_err(|e| {
+                    format!("checkpoint: could not flush {}: {e}", tmp_pin.display())
+                })?;
+                ba_protocol::platform::replace_file(&tmp_pin, &sidecar).map_err(|e| {
+                    format!("checkpoint: could not commit {}: {e}", sidecar.display())
+                })?;
+                Ok(())
+            })();
+            if let Err(error) = written {
+                let _ = std::fs::remove_file(&tmp_pin);
+                return Err(error);
+            }
+            staged.remote_pin = Some(sidecar);
+        } else if sidecar.is_file() {
+            std::fs::remove_file(&sidecar).map_err(|e| {
+                format!("checkpoint: could not remove stale {}: {e}", sidecar.display())
+            })?;
+        }
+    }
     // The rename is only durable once its directory is on disk; the caller publishes the
     // manifest after this returns.
     sync_dir(dir).map_err(|e| format!("checkpoint: could not flush {}: {e}", dir.display()))?;
@@ -291,6 +334,23 @@ pub fn restore(
         .unwrap_or_default();
     check_build(fields, &engine.version())?;
     check_capability(fields, engine.gpu_enabled())?;
+    #[cfg(feature = "farm")]
+    let remote_pin = {
+        let sidecar = dir.join("remote_scene.brsp");
+        if sidecar.is_file() {
+            let bytes = std::fs::read(&sidecar).map_err(|e| {
+                format!(
+                    "checkpoint: could not read remote scene pin {}: {e}",
+                    sidecar.display()
+                )
+            })?;
+            let pin = ba_protocol::farm::remote_run::RemoteScenePin::decode_le(&bytes)
+                .map_err(|e| format!("checkpoint: invalid remote scene pin sidecar: {e}"))?;
+            Some(pin)
+        } else {
+            None
+        }
+    };
 
     // The supervisor has verified the immutable file set and its checksums once under the life
     // lock. The file is not read again to verify those same bytes; the second digest measures
@@ -343,6 +403,11 @@ pub fn restore(
     state.loaded_source = loaded_source;
     state.command_count = command_count;
     state.restore_access(access);
+    #[cfg(feature = "farm")]
+    match remote_pin {
+        Some(pin) => state.set_remote_scene(engine, pin),
+        None => state.clear_remote_scene(),
+    }
     Ok(())
 }
 

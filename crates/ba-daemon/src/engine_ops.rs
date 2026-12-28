@@ -2054,12 +2054,17 @@ pub unsafe fn eng_exec_bku1(
             call @ (Call::SessionInfo { .. }
             | Call::RenderFrame { .. }
             | Call::RenderSequence { .. }
-            | Call::ProgramRun { .. }) => {
+            | Call::ProgramRun { .. }
+            | Call::RemoteRun { .. }
+            | Call::PullScene { .. }
+            | Call::RemoteSceneInfo { .. }) => {
                 let is_work = matches!(
                     call,
                     Call::RenderFrame { .. }
                         | Call::RenderSequence { .. }
                         | Call::ProgramRun { .. }
+                        | Call::RemoteRun { .. }
+                        | Call::PullScene { .. }
                 );
                 if is_work {
                     handlers::session::work_started();
@@ -2267,6 +2272,22 @@ pub unsafe fn eng_exec_bku1(
                                 artifact_hash: r.artifact_hash,
                             })
                         }
+                        #[cfg(feature = "farm")]
+                        call @ (Call::RemoteRun { .. }
+                        | Call::PullScene { .. }
+                        | Call::RemoteSceneInfo { .. }) => crate::actor::exec_remote_bin_rpc(
+                            &eng.engine,
+                            &mut eng.state,
+                            &eng.config,
+                            call,
+                        ),
+                        #[cfg(not(feature = "farm"))]
+                        Call::RemoteRun { .. }
+                        | Call::PullScene { .. }
+                        | Call::RemoteSceneInfo { .. } => Err(CommandError::new(
+                            ErrorCode::ValidationError,
+                            "Remote farm RPC requires the farm feature",
+                        )),
                         _ => unreachable!(),
                     })
                 };
@@ -3964,13 +3985,17 @@ pub fn eng_proto(op: u32, payload: &[u8]) -> Result<OpReply, String> {
                 Call::RenderFrame { .. }
                     | Call::RenderSequence { .. }
                     | Call::ProgramRun { .. }
+                    | Call::RemoteRun { .. }
+                    | Call::PullScene { .. }
                     | Call::AnimKeysEdit { .. }
             ));
             let (route, is_render, obs_kind, obs_args): (u8, u8, u8, Vec<u8>) = match req.call {
-                Call::SessionInfo { .. } => (0, 0, 5, Vec::new()),
+                Call::SessionInfo { .. } | Call::RemoteSceneInfo { .. } => (0, 0, 5, Vec::new()),
                 Call::RenderFrame { .. }
                 | Call::RenderSequence { .. }
-                | Call::ProgramRun { .. } => (0, 1, 5, Vec::new()),
+                | Call::ProgramRun { .. }
+                | Call::RemoteRun { .. }
+                | Call::PullScene { .. } => (0, 1, 5, Vec::new()),
                 Call::SetFrame { .. }
                 | Call::ExtList { .. }
                 | Call::ExtPanel { .. }

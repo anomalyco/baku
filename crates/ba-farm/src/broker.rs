@@ -19,15 +19,21 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use ba_protocol::farm::RunSpec;
+use ba_protocol::farm::remote_run::{
+    RemoteRunResult, RemoteRunSpec, RemoteScenePin,
+};
 use iroh::{EndpointAddr, EndpointId, endpoint::Connection};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    path::PathBuf,
-    sync::{Arc, Mutex, MutexGuard},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::{Notify, Semaphore, mpsc};
 
 mod cloud;
 pub use cloud::CloudRefusal;
@@ -110,16 +116,122 @@ fn unknown_adapters_cannot_match_even_each_other() {
     assert!(!mixed.exact(unknown, Device::Optix));
 }
 
+/// Exact Home-side byte accounting for bake, remote-run, and P2P transfer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BakeAccounting {
+    pub home_bake_bytes_sent: u64,
+    pub home_bake_bytes_recv: u64,
+    pub remote_run_input_bytes_sent: u64,
+    pub pod_to_pod_bytes: u64,
+}
+
+/// Streaming events from an in-DC remote `ba run`.
+#[derive(Debug)]
+pub enum RemoteRunEvent {
+    Progress {
+        stage: u8,
+        uploaded_bytes: u64,
+        elapsed_ms: u64,
+    },
+    Done(RemoteRunResult),
+    Failed(String),
+}
+
+/// Streaming events from an explicit `--pull-scene` transfer.
+#[derive(Debug)]
+pub enum PullSceneEvent {
+    Progress {
+        received_bytes: u64,
+        total_bytes: u64,
+        elapsed_ms: u64,
+    },
+    Done {
+        bytes: u64,
+        sha256: Hash,
+    },
+    Failed(String),
+}
+
+pub(crate) enum RemoteOpState {
+    Pending,
+    Running,
+}
+
+pub(crate) enum RemoteOpSink {
+    Run(mpsc::UnboundedSender<RemoteRunEvent>),
+    Pull(mpsc::UnboundedSender<PullSceneEvent>),
+}
+
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum RemoteOpKind {
+    Run {
+        bundle: Arc<Bundle>,
+        spec: RemoteRunSpec,
+    },
+    Pull {
+        pin: RemoteScenePin,
+        manifest: Manifest,
+        dest_path: PathBuf,
+    },
+}
+
+pub(crate) struct RemoteOp {
+    pub id: Id,
+    pub offer: Id,
+    pub worker: EndpointId,
+    pub owner: Owner,
+    pub session: String,
+    pub access: Access,
+    pub kind: RemoteOpKind,
+    pub state: RemoteOpState,
+    pub cancel: CancellationToken,
+    pub sink: RemoteOpSink,
+}
+
+pub(crate) struct SelectedRemoteRun {
+    pub id: Id,
+    pub offer: Id,
+    pub bundle: Arc<Bundle>,
+    pub spec: RemoteRunSpec,
+    pub tx: mpsc::UnboundedSender<RemoteRunEvent>,
+    pub cancel: CancellationToken,
+}
+
+pub(crate) struct SelectedRemotePull {
+    pub id: Id,
+    pub offer: Id,
+    pub pin: RemoteScenePin,
+    pub manifest: Manifest,
+    pub dest_path: PathBuf,
+    pub tx: mpsc::UnboundedSender<PullSceneEvent>,
+    pub cancel: CancellationToken,
+}
+
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum SelectedRemoteOp {
+    Run(SelectedRemoteRun),
+    Pull(SelectedRemotePull),
+}
+
 const LOCAL: Owner = Owner::HOME;
 const MAX_RUNS: usize = 16;
 use ba_protocol::farm::MAX_PEERS;
 const HISTORY: usize = 8;
 const RETIRED_RUNS: usize = 32;
 
+#[derive(Clone)]
+pub(crate) enum SceneBacking {
+    Local(Arc<dyn AsRef<[u8]> + Send + Sync>),
+    Remote {
+        seeders: Vec<EndpointId>,
+        shared_volume: bool,
+    },
+}
+
 pub(crate) struct Bundle {
     pub view: Option<Arc<crate::slices::View>>,
     pub ext_tail: Option<Arc<crate::ext::ExtTail>>,
-    pub scene: Arc<dyn AsRef<[u8]> + Send + Sync>,
+    pub scene: SceneBacking,
     pub manifest: Manifest,
     pub descriptor: Vec<u8>,
     pub digest: Hash,
@@ -143,6 +255,60 @@ impl Bundle {
         }))
     }
 
+    pub fn is_remote(&self) -> bool {
+        matches!(self.scene, SceneBacking::Remote { .. })
+    }
+
+    pub fn remote_seeders(&self) -> &[EndpointId] {
+        match &self.scene {
+            SceneBacking::Remote { seeders, .. } => seeders,
+            SceneBacking::Local(_) => &[],
+        }
+    }
+
+    pub fn remote_shared_volume(&self) -> bool {
+        matches!(
+            self.scene,
+            SceneBacking::Remote {
+                shared_volume: true,
+                ..
+            }
+        )
+    }
+
+    pub fn local_bytes(&self) -> Result<&[u8]> {
+        match &self.scene {
+            SceneBacking::Local(bytes) => Ok(bytes.as_ref().as_ref()),
+            SceneBacking::Remote { .. } => bail!("remote-seeded bundle has no local bytes on home"),
+        }
+    }
+
+    /// Borrow one manifest/input leaf for this bundle.
+    pub(crate) fn leaf(&self, kind: crate::wire::Kind, index: u32) -> Result<&[u8]> {
+        match kind {
+            crate::wire::Kind::Manifest if index == 0 => Ok(self.descriptor.as_slice()),
+            crate::wire::Kind::Input => {
+                let bytes = self.local_bytes()?;
+                let idx = index as usize;
+                let tail = self.ext_tail.as_ref();
+                let scene_chunks =
+                    self.manifest.chunks.len() - tail.map_or(0, |t| t.chunks.len());
+                if let Some(tail) = tail
+                    && idx >= scene_chunks
+                {
+                    tail.leaf(idx - scene_chunks)
+                } else if let Some(view) = &self.view {
+                    view.leaf(bytes, idx)
+                } else if tail.is_some() {
+                    self.manifest.validated_prefix_chunk(index, bytes)
+                } else {
+                    self.manifest.validated_chunk(index, bytes)
+                }
+            }
+            _ => bail!("invalid offer input"),
+        }
+    }
+
     /// Append a zero-copy `BAEXTE01` extension-bundle tail so extension chunks
     /// ride the exact same `Manifest` / `Store` CAS / P2P swarm transfer as the
     /// scene itself, with independent `CHUNK_SIZE` leaf boundaries.
@@ -150,6 +316,12 @@ impl Bundle {
         self: &Arc<Self>,
         bundles: &[Arc<crate::ext::PackedBundle>],
     ) -> Result<Arc<Self>> {
+        if self.is_remote() {
+            if bundles.is_empty() {
+                return Ok(self.clone());
+            }
+            bail!("remote-seeded bundle cannot attach extensions here; extensions must be bundled in the remote-run manifest");
+        }
         if bundles.is_empty() {
             return Ok(self.clone());
         }
@@ -158,7 +330,7 @@ impl Bundle {
         use sha2::Digest;
         let mut hasher = sha2::Sha256::new();
         {
-            let scene_bytes = self.scene.as_ref().as_ref();
+            let scene_bytes = self.local_bytes()?;
             if let Some(view) = &self.view {
                 for idx in 0..self.manifest.chunks.len() {
                     hasher.update(view.leaf(scene_bytes, idx)?);
@@ -234,7 +406,7 @@ enum Publication {
 
 /// The optional durable name and the ephemeral document are independent
 /// authorities. At least one must be present, including on a cloud-only run.
-struct Access {
+pub(crate) struct Access {
     lan: Option<Id>,
     cloud: Option<cloud::Members>,
     skip_home: bool,
@@ -292,6 +464,8 @@ pub(crate) struct Run {
     pub refusal: Option<Value>,
     last_committed: Option<i32>,
     pub input: u64,
+    /// Exact local render-scene (`Kind::Input`) bytes sent by Home.
+    pub home_scene_bytes_sent: u64,
     pub hits: u64,
     pub output: u64,
     pub relay: Arc<std::sync::atomic::AtomicU64>,
@@ -493,7 +667,7 @@ impl Run {
             "p2p_attempted":self.swarm.succeeded+self.swarm.failed,
             "p2p_succeeded":self.swarm.succeeded,
             "p2p_fallback_reasons":self.swarm.reasons,
-            "p2p_saved_bytes":self.peer_bytes,"home_bytes_sent":self.input,"peer_bytes_transferred":self.peer_bytes,"fluid_sample_bytes":self.sample_bytes,"max_fluid_slice_bytes":self.max_sample_bytes,
+            "p2p_saved_bytes":self.peer_bytes,"home_bytes_sent":self.input,"home_scene_bytes_sent":self.home_scene_bytes_sent,"peer_bytes_transferred":self.peer_bytes,"fluid_sample_bytes":self.sample_bytes,"max_fluid_slice_bytes":self.max_sample_bytes,
             "input_bytes_sent":self.input, "cache_hit_bytes":self.hits,
             "output_bytes":self.output, "eta_s":self.scheduler.eta_s(),
             "relay_bytes":self.relay.load(std::sync::atomic::Ordering::Relaxed),
@@ -572,6 +746,16 @@ impl PeerLink {
     }
 }
 
+pub(crate) fn peer_metered(link: &PeerLink) -> bool {
+    match link {
+        PeerLink::Quic(conn) => conn.alpn() == crate::wire::METERED_ALPN,
+        PeerLink::Mesh { .. } => false,
+        PeerLink::Disconnected => false,
+        #[cfg(feature = "test-hooks")]
+        PeerLink::Controlled => true,
+    }
+}
+
 pub(crate) struct Peer {
     pub native: Option<crate::bsg::Capabilities>,
     pub ext_caps: crate::ext::ExtCaps,
@@ -616,6 +800,7 @@ pub(crate) struct State {
     pub handshakes: BTreeSet<EndpointId>,
     uploads: usize,
     pub runs: BTreeMap<Id, Run>,
+    pub remote_ops: BTreeMap<Id, RemoteOp>,
     pub order: VecDeque<Id>,
     pub history: VecDeque<Value>,
     pub live: telemetry::Live,
@@ -699,7 +884,36 @@ impl State {
         }
     }
 
+    fn fail_remote_ops(&mut self, peer: EndpointId, owner: Option<Owner>, reason: &str) {
+        let ids: Vec<Id> = self
+            .remote_ops
+            .iter()
+            .filter(|(_, op)| {
+                op.worker == peer && owner.is_none_or(|o| op.owner == o)
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        let message = format!("remote worker {peer} disconnected ({reason})");
+        for id in ids {
+            if let Some(op) = self.remote_ops.remove(&id) {
+                op.cancel.cancel();
+                match op.sink {
+                    RemoteOpSink::Run(tx) => {
+                        let _ = tx.send(RemoteRunEvent::Failed(message.clone()));
+                    }
+                    RemoteOpSink::Pull(tx) => {
+                        let _ = tx.send(PullSceneEvent::Failed(message.clone()));
+                    }
+                }
+            }
+        }
+    }
+
     fn fence(&mut self, peer: EndpointId, code: u32, reason: &[u8]) {
+        self.fail_remote_ops(peer, None, &String::from_utf8_lossy(reason));
         if let Some(p) = self.peers.remove(&peer) {
             for run in self.runs.values_mut() {
                 run.swarm.leave(p.owner);
@@ -722,6 +936,7 @@ impl State {
         let cloud = p.cloud;
         let owner = p.reconnecting_owner.unwrap_or(p.owner);
         self.peers.remove(&peer);
+        self.fail_remote_ops(peer, None, reason);
         for run in self.runs.values_mut() {
             if run.access.includes(peer, cloud)
                 && run.direct.is_none_or(|target| target.peer == owner.peer)
@@ -807,6 +1022,10 @@ pub(crate) struct Shared {
     disconnect_grace: Duration,
     health_probe: HealthProbe,
     pub ext_resolve_opts: Option<crate::ext::ResolveOptions>,
+    pub home_bake_bytes_sent: AtomicU64,
+    pub home_bake_bytes_recv: AtomicU64,
+    pub remote_run_input_bytes_sent: AtomicU64,
+    pub pod_to_pod_bytes: AtomicU64,
     #[cfg(test)]
     pub staging_idle: Option<Duration>,
     #[cfg(feature = "test-hooks")]
@@ -860,6 +1079,7 @@ impl Home {
                 handshakes: BTreeSet::new(),
                 uploads: 0,
                 runs: BTreeMap::new(),
+                remote_ops: BTreeMap::new(),
                 order: VecDeque::new(),
                 history: VecDeque::new(),
                 live: Default::default(),
@@ -887,6 +1107,10 @@ impl Home {
             disconnect_grace: Duration::from_secs(DEFAULT_DISCONNECT_GRACE_SECS),
             health_probe: health::default_probe(),
             ext_resolve_opts: None,
+            home_bake_bytes_sent: AtomicU64::new(0),
+            home_bake_bytes_recv: AtomicU64::new(0),
+            remote_run_input_bytes_sent: AtomicU64::new(0),
+            pod_to_pod_bytes: AtomicU64::new(0),
             #[cfg(test)]
             staging_idle: None,
             #[cfg(feature = "test-hooks")]
@@ -1710,6 +1934,660 @@ impl Home {
             .collect()
     }
 
+    fn remote_worker_check(
+        &self,
+        s: &State,
+        access: &Access,
+        id: EndpointId,
+    ) -> std::result::Result<(), &'static str> {
+        match &access.cloud {
+            Some(members) => {
+                let Some(grant) = members.peers.get(&id).copied() else {
+                    return Err("unauthorized");
+                };
+                let Some(p) = s.peers.get(&id) else {
+                    return Err("offline");
+                };
+                if p.cloud != Some(grant)
+                    || !members.contains(id, grant)
+                    || !s.cloud.bound(self, id, grant)
+                {
+                    return Err("unauthorized");
+                }
+            }
+            None => {
+                let Some(p) = s.peers.get(&id) else {
+                    return Err("offline");
+                };
+                if p.cloud.is_some() {
+                    return Err("unauthorized");
+                }
+                let Some(g) = access.lan else {
+                    return Err("unauthorized");
+                };
+                if !s.trust.allowed(id, g) {
+                    return Err("unauthorized");
+                }
+            }
+        }
+        let Some(p) = s.peers.get(&id) else {
+            return Err("offline");
+        };
+        if !p.conn.open() || p.health_status.is_dead() {
+            return Err("offline");
+        }
+        if !peer_metered(&p.conn) {
+            return Err("not_metered");
+        }
+        if p.native.is_some() {
+            return Err("native_lane");
+        }
+        if p.state != "idle" || Self::has_active_direct(s, p.owner) {
+            return Err("busy");
+        }
+        if !p.ext_caps.has_blood {
+            return Err("no_blood");
+        }
+        Ok(())
+    }
+
+    fn remote_pull_worker_ok(&self, s: &State, access: &Access, id: EndpointId) -> bool {
+        let Some(p) = s.peers.get(&id) else {
+            return false;
+        };
+        if !p.conn.open() || p.health_status.is_dead() || !peer_metered(&p.conn) {
+            return false;
+        }
+        if p.state != "idle" || Self::has_active_direct(s, p.owner) {
+            return false;
+        }
+        match &access.cloud {
+            Some(members) => p.cloud.is_some_and(|g| {
+                members.contains(id, g) && s.cloud.bound(self, id, g)
+            }),
+            None => {
+                p.cloud.is_none()
+                    && access.lan.is_some_and(|g| s.trust.allowed(id, g))
+            }
+        }
+    }
+
+    fn remote_cohort(&self, s: &State, access: &Access) -> Vec<EndpointId> {
+        match &access.cloud {
+            Some(members) => members.peers.keys().copied().collect(),
+            None => s
+                .peers
+                .iter()
+                .filter(|(id, p)| {
+                    p.cloud.is_none()
+                        && access.lan.is_some_and(|g| s.trust.allowed(**id, g))
+                })
+                .map(|(id, _)| *id)
+                .collect(),
+        }
+    }
+
+    fn no_blood_error(&self, id: EndpointId, session: &str) -> anyhow::Error {
+        anyhow::anyhow!(
+            "remote worker {} cannot run remote Blood script for session '{session}': has_blood=false (Blood toolchain is not installed on the worker); install blood on the worker and reconnect it, or choose another worker",
+            hex::encode(id.as_bytes())
+        )
+    }
+
+    pub(super) fn start_remote_run_op(
+        &self,
+        session: &str,
+        access: Access,
+        worker: Option<&str>,
+        spec: &RemoteRunSpec,
+        bundle_path: &Path,
+    ) -> Result<RemoteRunHandle> {
+        ensure!(!(self.0.upgrading)(), "broker is upgrading");
+        ensure!(
+            access.current(self, session),
+            "remote run session authority is closed"
+        );
+        let mut s = self.lock();
+        let authorized = self.remote_cohort(&s, &access);
+        let cohort_len = authorized
+            .iter()
+            .filter(|id| s.peers.get(*id).is_some_and(|p| p.conn.open()))
+            .count();
+        let check = |id: EndpointId| self.remote_worker_check(&s, &access, id);
+        let mut chosen: Option<EndpointId> = None;
+        if let Some(target) = worker {
+            let id: EndpointId = target.parse().context("invalid worker ID")?;
+            match check(id) {
+                Ok(()) => chosen = Some(id),
+                Err("no_blood") => {
+                    return Err(self.no_blood_error(id, session));
+                }
+                Err(reason) => {
+                    bail!(
+                        "worker {target} cannot run remote Blood script: {reason} (not idle/online/authorized in the active pool)"
+                    );
+                }
+            }
+        } else if let Some(pref) = spec.preferred_seeder {
+            let seeder =
+                EndpointId::from_bytes(&pref).context("invalid preferred seeder ID")?;
+            let in_cohort = match &access.cloud {
+                Some(members) => members.peers.contains_key(&seeder),
+                None => s.peers.get(&seeder).is_some_and(|p| {
+                    p.cloud.is_none()
+                        && access.lan.is_some_and(|g| s.trust.allowed(seeder, g))
+                }),
+            };
+            let eligible = if in_cohort {
+                check(seeder)
+            } else {
+                Err("unauthorized")
+            };
+            match eligible {
+                Ok(()) => chosen = Some(seeder),
+                Err(reason) => {
+                    if spec.require_preferred_seeder {
+                        if reason == "no_blood" {
+                            return Err(self.no_blood_error(seeder, session));
+                        }
+                        bail!(
+                            "warm remote session '{session}' is pinned to worker {}, which is not idle/online in the active pool; pass --reset to start a fresh remote session",
+                            hex::encode(pref)
+                        );
+                    }
+                }
+            }
+        }
+        if chosen.is_none() {
+            let mut eligible: Vec<EndpointId> = authorized
+                .iter()
+                .copied()
+                .filter(|id| check(*id).is_ok())
+                .collect();
+            eligible.sort_by_key(|id| *id.as_bytes());
+            chosen = eligible
+                .iter()
+                .copied()
+                .find(|id| s.peers[id].cohort.device != Device::Cpu)
+                .or_else(|| eligible.first().copied());
+        }
+        let Some(chosen) = chosen else {
+            if let Some((id, _)) = authorized.iter().filter_map(|id| {
+                check(*id).err().map(|reason| (*id, reason))
+            }).find(|(_, reason)| *reason == "no_blood")
+            {
+                return Err(self.no_blood_error(id, session));
+            }
+            let reasons: Vec<String> = authorized
+                .iter()
+                .map(|id| {
+                    format!(
+                        "{}: {}",
+                        hex::encode(id.as_bytes()),
+                        check(*id).err().unwrap_or("ok")
+                    )
+                })
+                .collect();
+            bail!(
+                "no eligible idle remote worker in active pool ({}) for remote run on session '{session}'",
+                if reasons.is_empty() {
+                    "no authorized peers connected".to_owned()
+                } else {
+                    reasons.join(", ")
+                }
+            );
+        };
+        let chosen_caps = s.peers[&chosen].ext_caps.clone();
+        let resolved_bundles = if spec.extensions.required.is_empty() {
+            Vec::new()
+        } else {
+            let opts = self.ext_resolve_options(&spec.extensions.sources);
+            let multi = spec.keep_session || cohort_len > 1;
+            let caps_list = if multi {
+                vec![crate::ext::ExtCaps {
+                    target: chosen_caps.target.clone(),
+                    has_blood: chosen_caps.has_blood,
+                    installed: Vec::new(),
+                }]
+            } else {
+                vec![chosen_caps.clone()]
+            };
+            match crate::ext::resolve_for_targets(
+                &spec.extensions.required,
+                &caps_list,
+                &opts,
+            ) {
+                Ok(mut list) => list.pop().unwrap_or_default(),
+                Err(_err) if multi => {
+                    let mut real_caps = vec![chosen_caps.clone()];
+                    for id in authorized.iter().filter(|id| **id != chosen) {
+                        if let Some(p) = s.peers.get(id) {
+                            real_caps.push(p.ext_caps.clone());
+                        }
+                    }
+                    crate::ext::resolve_for_targets(
+                        &spec.extensions.required,
+                        &real_caps,
+                        &opts,
+                    )?
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default()
+                }
+                Err(err) => return Err(anyhow::Error::new(err)),
+            }
+        };
+        let file = std::fs::File::open(bundle_path)
+            .with_context(|| format!("opening remote-run bundle {}", bundle_path.display()))?;
+        let len = file.metadata()?.len();
+        ensure!(
+            len > 0 && len <= crate::manifest::MAX_DATA,
+            "invalid remote-run bundle size {len}"
+        );
+        // SAFETY: caller keeps the bundle file immutable until the remote op finishes.
+        let mmap = unsafe { memmap2::Mmap::map(&file)? };
+        let dummy = crate::Recipe {
+            product: crate::Product::Sequence,
+            device: s.peers[&chosen].cohort.device,
+            width: 64,
+            height: 64,
+            percentage: 100,
+            samples: 1,
+        };
+        let manifest = Manifest::from_output_bytes(&mmap, dummy)?;
+        let descriptor = manifest.encode()?;
+        let digest = sha256(&descriptor);
+        let mut bundle = Arc::new(Bundle {
+            view: None,
+            ext_tail: None,
+            scene: SceneBacking::Local(Arc::new(mmap)),
+            manifest,
+            descriptor,
+            digest,
+        });
+        if !resolved_bundles.is_empty() {
+            bundle = bundle.with_extensions(&resolved_bundles)?;
+        }
+        let id = random();
+        let offer = random();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+        let owner = s.peers[&chosen].owner;
+        s.remote_ops.insert(
+            id,
+            RemoteOp {
+                id,
+                offer,
+                worker: chosen,
+                owner,
+                session: session.to_owned(),
+                access,
+                kind: RemoteOpKind::Run {
+                    bundle,
+                    spec: spec.clone(),
+                },
+                state: RemoteOpState::Pending,
+                cancel: cancel.clone(),
+                sink: RemoteOpSink::Run(tx),
+            },
+        );
+        drop(s);
+        self.0.changed.notify_waiters();
+        Ok(RemoteRunHandle {
+            id,
+            home: self.clone(),
+            rx,
+            cancel,
+            finished: false,
+        })
+    }
+
+    pub fn start_lan_remote_run(
+        &self,
+        session: &str,
+        generation: Id,
+        worker: Option<&str>,
+        spec: &RemoteRunSpec,
+        bundle_path: &Path,
+    ) -> Result<RemoteRunHandle> {
+        let access = Access {
+            lan: Some(generation),
+            cloud: None,
+            skip_home: true,
+        };
+        self.start_remote_run_op(session, access, worker, spec, bundle_path)
+    }
+
+    pub(super) fn start_remote_payload(
+        &self,
+        spec: RunSpec,
+        mut access: Access,
+        pin: &RemoteScenePin,
+        waiter: Option<Id>,
+    ) -> Result<RunHandle> {
+        ensure!(
+            spec.recipe.dimensions().is_some()
+                && (1..=100_000).contains(&spec.frames.len())
+                && spec
+                    .frames
+                    .iter()
+                    .all(|frame| frame.unsigned_abs() <= 1_048_574),
+            "invalid run"
+        );
+        access.skip_home = true;
+        ensure!(
+            sha256(&pin.manifest_descriptor) == pin.manifest_sha256,
+            "pinned remote scene manifest hash mismatch"
+        );
+        let mut manifest = Manifest::decode(&pin.manifest_descriptor)?;
+        ensure!(
+            manifest.len == pin.logical_bytes,
+            "pinned remote scene logical length mismatch"
+        );
+        manifest.recipe = spec.recipe;
+        let descriptor = manifest.encode()?;
+        let digest = sha256(&descriptor);
+        let seeder = EndpointId::from_bytes(&pin.seeder_id).context("invalid remote seeder ID")?;
+        let generation = access
+            .cloud
+            .as_ref()
+            .map(|m| m.document)
+            .or(access.lan)
+            .context("missing run authority")?;
+        ensure!(!(self.0.upgrading)(), "broker is upgrading");
+        ensure!(
+            access.current(self, &spec.session),
+            "remote run session authority is closed"
+        );
+        let id = random();
+        let scheduler = Scheduler::new(&spec.frames, spec.chunk_size)?;
+        let journal = Journal::create(&self.0.dir, id, generation, digest, manifest.recipe_hash())?;
+        let journal = Arc::new(RunJournal(Mutex::new(Some(journal))));
+        let mut s = self.lock();
+        ensure!(
+            !(self.0.upgrading)()
+                && access.current(self, &spec.session)
+                && s.runs.len() < MAX_RUNS
+                && !s.runs.contains_key(&id),
+            "farm saturated"
+        );
+        let seeder_ok = s.peers.get(&seeder).is_some_and(|p| {
+            p.conn.open()
+                && !p.health_status.is_dead()
+                && peer_metered(&p.conn)
+                && match &access.cloud {
+                    Some(members) => p.cloud.is_some_and(|g| {
+                        members.contains(seeder, g) && s.cloud.bound(self, seeder, g)
+                    }),
+                    None => {
+                        p.cloud.is_none()
+                            && access.lan.is_some_and(|g| s.trust.allowed(seeder, g))
+                    }
+                }
+        });
+        if !seeder_ok && !pin.shared_volume {
+            bail!(
+                "remote_seeder_unavailable: pinned seeder {} for scene manifest {} is not online and authorized in this pool; re-run `ba run ... --cloud-only` to bake a fresh scene or attach `--cloud-volume` (shared CAS) so any worker can serve it",
+                pin.seeder_hex(),
+                pin.manifest_hex()
+            );
+        }
+        let now = self.now();
+        let (direct, direct_worker) = if let Some(target) = &spec.worker {
+            let worker_ep: EndpointId = target.parse().context("invalid worker ID")?;
+            ensure!(
+                worker_ep == seeder || pin.shared_volume,
+                "pinned --worker must be the pinned remote seeder or a shared-volume worker"
+            );
+            let Some(g) = access.lan else {
+                bail!("cloud remote runs cannot pin --worker");
+            };
+            ensure!(
+                access.cloud.is_none(),
+                "cloud remote runs cannot pin --worker"
+            );
+            s.prune_waiters(worker_ep, now);
+            ensure!(
+                !s.blocked_by_waiter(worker_ep, g, waiter),
+                "worker {target} is reserved for another session"
+            );
+            let peer = s
+                .peers
+                .get(&worker_ep)
+                .with_context(|| format!("worker {target} is offline"))?;
+            ensure!(
+                peer.cloud.is_none()
+                    && s.trust.allowed(worker_ep, g)
+                    && peer.conn.open()
+                    && peer.state == "idle"
+                    && peer.native.is_none()
+                    && !Self::has_active_direct(&s, peer.owner)
+                    && peer_metered(&peer.conn)
+                    && self.matches(peer.cohort, spec.recipe.device)
+                    && (spec.recipe.product == crate::Product::Sequence
+                        || self.exact(peer.cohort, spec.recipe.device))
+                    && (spec.calibration != ba_protocol::farm::Calibration::Strict
+                        || self.exact(peer.cohort, spec.recipe.device)),
+                "worker {target} is not idle/authorized/compatible for remote-seeded render"
+            );
+            (Some(peer.owner), Some(worker_ep))
+        } else {
+            (None, None)
+        };
+        if !pin.meta.has_ext_envelope
+            && !spec.extensions.bake_actors
+            && !spec.extensions.required.is_empty()
+        {
+            let candidates: Vec<crate::ext::ExtCaps> = s
+                .peers
+                .iter()
+                .filter(|(pid, p)| {
+                    p.native.is_none()
+                        && p.conn.open()
+                        && self.matches_for_run(p.cohort, spec.recipe.device, true)
+                        && (self.exact(p.cohort, spec.recipe.device)
+                            || spec.recipe.product == crate::Product::Sequence)
+                        && match p.cloud {
+                            Some(grant) => {
+                                access.includes(**pid, Some(grant))
+                                    && s.cloud.bound(self, **pid, grant)
+                            }
+                            None => access
+                                .lan
+                                .is_some_and(|g| s.trust.allowed(**pid, g)),
+                        }
+                })
+                .map(|(_, p)| p.ext_caps.clone())
+                .collect();
+            let opts = self.ext_resolve_options(&spec.extensions.sources);
+            let resolved =
+                crate::ext::resolve_for_targets(&spec.extensions.required, &candidates, &opts)?;
+            ensure!(
+                resolved.iter().all(|v| v.is_empty()),
+                "remote-seeded render requires extensions already installed on every candidate worker (bundled in the pinned manifest or pre-installed with matching BLAKE3); re-run `ba run ... --cloud-only` to bundle extensions into the remote scene"
+            );
+        }
+        if let (Some(worker_ep), Some(g), Some(w)) = (direct_worker, access.lan, waiter) {
+            s.bind_waiter_run(worker_ep, g, &spec.session, w, id, now);
+        }
+        if let Some(p) = s.peers.get_mut(&seeder) {
+            p.last_scene = Some(digest);
+        }
+        s.runs.insert(
+            id,
+            Run {
+                id,
+                access,
+                identities: BTreeMap::new(),
+                spec,
+                scene_label: String::new(),
+                direct,
+                scheduler,
+                journal,
+                receipts: VecDeque::new(),
+                slices: None,
+                swarm: Default::default(),
+                peer_bytes: 0,
+                sample_bytes: 0,
+                max_sample_bytes: 0,
+                ext_bundles: BTreeMap::new(),
+                bundle: Arc::new(Bundle {
+                    view: None,
+                    ext_tail: None,
+                    scene: SceneBacking::Remote {
+                        seeders: vec![seeder],
+                        shared_volume: pin.shared_volume,
+                    },
+                    manifest,
+                    descriptor,
+                    digest,
+                }),
+                cancel: CancellationToken::new(),
+                declined: BTreeSet::new(),
+                restarted: BTreeSet::new(),
+                refusal: None,
+                last_committed: None,
+                input: 0,
+                home_scene_bytes_sent: 0,
+                hits: 0,
+                output: 0,
+                contributors: BTreeMap::new(),
+                relay: Default::default(),
+                publication: None,
+                local_count: 0,
+                calibration_leader: None,
+                probes: Default::default(),
+                next_probe_slot: 0,
+                mixed: None,
+                trace: Default::default(),
+                stale_rejections: 0,
+                started: self.now(),
+                issued_attempts: BTreeMap::new(),
+            },
+        );
+        s.order.push_back(id);
+        s.reason = None;
+        drop(s);
+        self.0.changed.notify_waiters();
+        Ok(RunHandle {
+            home: self.clone(),
+            id,
+            local: VecDeque::new(),
+            delivered: 0,
+        })
+    }
+
+    pub fn start_remote(
+        &self,
+        spec: RunSpec,
+        generation: Id,
+        pin: &RemoteScenePin,
+        waiter: Option<Id>,
+    ) -> Result<RunHandle> {
+        let access = Access {
+            lan: Some(generation),
+            cloud: None,
+            skip_home: true,
+        };
+        self.start_remote_payload(spec, access, pin, waiter)
+    }
+
+    pub(super) fn start_pull_scene_op(
+        &self,
+        session: &str,
+        access: Access,
+        pin: &RemoteScenePin,
+        dest_path: PathBuf,
+    ) -> Result<PullSceneHandle> {
+        ensure!(
+            sha256(&pin.manifest_descriptor) == pin.manifest_sha256,
+            "pinned remote scene manifest hash mismatch"
+        );
+        let manifest = Manifest::decode(&pin.manifest_descriptor)?;
+        ensure!(
+            manifest.len == pin.logical_bytes,
+            "pinned remote scene logical length mismatch"
+        );
+        let seeder = EndpointId::from_bytes(&pin.seeder_id).context("invalid remote seeder ID")?;
+        ensure!(!(self.0.upgrading)(), "broker is upgrading");
+        ensure!(
+            access.current(self, session),
+            "pull-scene session authority is closed"
+        );
+        let mut s = self.lock();
+        let authorized = self.remote_cohort(&s, &access);
+        let chosen = if authorized.contains(&seeder)
+            && self.remote_pull_worker_ok(&s, &access, seeder)
+        {
+            Some(seeder)
+        } else if pin.shared_volume {
+            let mut eligible: Vec<EndpointId> = authorized
+                .iter()
+                .copied()
+                .filter(|id| self.remote_pull_worker_ok(&s, &access, *id))
+                .collect();
+            eligible.sort_by_key(|id| *id.as_bytes());
+            eligible.into_iter().next()
+        } else {
+            None
+        };
+        let Some(chosen) = chosen else {
+            bail!(
+                "remote_seeder_unavailable: pinned seeder {} for scene manifest {} is not online/idle in the active pool; re-run `ba run ... --cloud-only` to bake a fresh scene or attach `--cloud-volume` (shared CAS) so any worker can serve it",
+                pin.seeder_hex(),
+                pin.manifest_hex()
+            );
+        };
+        let id = random();
+        let offer = random();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+        let owner = s.peers[&chosen].owner;
+        s.remote_ops.insert(
+            id,
+            RemoteOp {
+                id,
+                offer,
+                worker: chosen,
+                owner,
+                session: session.to_owned(),
+                access,
+                kind: RemoteOpKind::Pull {
+                    pin: pin.clone(),
+                    manifest,
+                    dest_path,
+                },
+                state: RemoteOpState::Pending,
+                cancel: cancel.clone(),
+                sink: RemoteOpSink::Pull(tx),
+            },
+        );
+        drop(s);
+        self.0.changed.notify_waiters();
+        Ok(PullSceneHandle {
+            id,
+            home: self.clone(),
+            rx,
+            cancel,
+            finished: false,
+        })
+    }
+
+    pub fn start_lan_pull_scene(
+        &self,
+        session: &str,
+        generation: Id,
+        pin: &RemoteScenePin,
+        dest_path: PathBuf,
+    ) -> Result<PullSceneHandle> {
+        let access = Access {
+            lan: Some(generation),
+            cloud: None,
+            skip_home: true,
+        };
+        self.start_pull_scene_op(session, access, pin, dest_path)
+    }
+
     /// Start an unbounded raw run without `MAX_RUNS`, `100_000`-frame, or pre-connected-LAN gates.
     pub fn start_raw(
         &self,
@@ -1788,7 +2666,7 @@ impl Home {
                 bundle: Arc::new(Bundle {
                     view: None,
                     ext_tail: None,
-                    scene: Arc::new(scene),
+                    scene: SceneBacking::Local(Arc::new(scene)),
                     manifest,
                     descriptor,
                     digest,
@@ -1799,6 +2677,7 @@ impl Home {
                 refusal: None,
                 last_committed: None,
                 input: 0,
+                home_scene_bytes_sent: 0,
                 hits: 0,
                 output: 0,
                 contributors: BTreeMap::new(),
@@ -2380,7 +3259,7 @@ impl Home {
                 bundle: Arc::new(Bundle {
                     view: None,
                     ext_tail: None,
-                    scene: Arc::new(scene),
+                    scene: SceneBacking::Local(Arc::new(scene)),
                     manifest,
                     descriptor,
                     digest,
@@ -2391,6 +3270,7 @@ impl Home {
                 refusal: None,
                 last_committed: None,
                 input: 0,
+                home_scene_bytes_sent: 0,
                 hits: 0,
                 output: 0,
                 contributors: BTreeMap::new(),
@@ -2513,6 +3393,15 @@ impl Home {
                 false
             }
         };
+        self.fail_remote_ops_for_peer(
+            id,
+            owner,
+            if entered_grace {
+                "reconnecting"
+            } else {
+                "disconnected"
+            },
+        );
         self.0.changed.notify_waiters();
         entered_grace
     }
@@ -3216,6 +4105,84 @@ pub struct RunHandle {
     delivered: u32,
 }
 
+/// Handle for an in-DC remote `ba run`.
+pub struct RemoteRunHandle {
+    id: Id,
+    home: Home,
+    rx: mpsc::UnboundedReceiver<RemoteRunEvent>,
+    cancel: CancellationToken,
+    finished: bool,
+}
+
+impl RemoteRunHandle {
+    pub fn id(&self) -> Id {
+        self.id
+    }
+    pub fn cancel(&self) {
+        self.cancel.cancel();
+        self.home.0.changed.notify_waiters();
+    }
+    pub async fn next(&mut self) -> Option<RemoteRunEvent> {
+        let event = self.rx.recv().await?;
+        if matches!(event, RemoteRunEvent::Done(_) | RemoteRunEvent::Failed(_)) {
+            self.finished = true;
+        }
+        Some(event)
+    }
+}
+
+impl Drop for RemoteRunHandle {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        let removed = {
+            let mut s = self.home.lock();
+            s.remote_ops.remove(&self.id).is_some()
+        };
+        if removed {
+            self.home.0.changed.notify_waiters();
+        }
+    }
+}
+
+/// Handle for an explicit `--pull-scene` transfer.
+pub struct PullSceneHandle {
+    id: Id,
+    home: Home,
+    rx: mpsc::UnboundedReceiver<PullSceneEvent>,
+    cancel: CancellationToken,
+    finished: bool,
+}
+
+impl PullSceneHandle {
+    pub fn id(&self) -> Id {
+        self.id
+    }
+    pub fn cancel(&self) {
+        self.cancel.cancel();
+        self.home.0.changed.notify_waiters();
+    }
+    pub async fn next(&mut self) -> Option<PullSceneEvent> {
+        let event = self.rx.recv().await?;
+        if matches!(event, PullSceneEvent::Done { .. } | PullSceneEvent::Failed(_)) {
+            self.finished = true;
+        }
+        Some(event)
+    }
+}
+
+impl Drop for PullSceneHandle {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        let removed = {
+            let mut s = self.home.lock();
+            s.remote_ops.remove(&self.id).is_some()
+        };
+        if removed {
+            self.home.0.changed.notify_waiters();
+        }
+    }
+}
+
 impl RunHandle {
     /// Measured by the local actor around its native call. Advisory only:
     /// wall-clock adjustments must never influence a lease or a commit.
@@ -3623,6 +4590,27 @@ impl Home {
             .map_or((0, 0), |r| (r.input, r.peer_bytes))
     }
 
+    /// Exact Home-side byte accounting for bake, remote-run, and P2P transfer.
+    pub fn bake_accounting(&self) -> BakeAccounting {
+        BakeAccounting {
+            home_bake_bytes_sent: self.0.home_bake_bytes_sent.load(Ordering::Relaxed),
+            home_bake_bytes_recv: self.0.home_bake_bytes_recv.load(Ordering::Relaxed),
+            remote_run_input_bytes_sent: self
+                .0
+                .remote_run_input_bytes_sent
+                .load(Ordering::Relaxed),
+            pod_to_pod_bytes: self.0.pod_to_pod_bytes.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Exact local render-scene bytes sent by Home for one active run.
+    pub fn run_scene_bytes_sent(&self, id: Id) -> Option<u64> {
+        self.lock()
+            .runs
+            .get(&id)
+            .map(|r| r.home_scene_bytes_sent)
+    }
+
     pub fn cancel(&self, id: Id) {
         {
             let mut s = self.lock();
@@ -3635,6 +4623,156 @@ impl Home {
                 }
             }
             s.prune_idle_reconnecting();
+        }
+        self.0.changed.notify_waiters();
+    }
+
+    fn remote_op_authorized(&self, s: &State, peer: EndpointId, op: &RemoteOp) -> bool {
+        s.peers.get(&peer).is_some_and(|p| {
+            p.owner == op.owner
+                && p.conn.open()
+                && peer_metered(&p.conn)
+                && match p.cloud {
+                    Some(grant) => {
+                        op.access.includes(peer, Some(grant)) && s.cloud.bound(self, peer, grant)
+                    }
+                    None => op.access.lan.is_some_and(|g| s.trust.allowed(peer, g)),
+                }
+        })
+    }
+
+    pub(crate) fn select_remote_op(
+        &self,
+        peer: EndpointId,
+        owner: Owner,
+        cohort: Cohort,
+    ) -> Result<Option<SelectedRemoteOp>> {
+        let mut s = self.lock();
+        {
+            let lane = s.peers.get(&peer).context("fenced connection")?;
+            ensure!(
+                lane.owner == owner && lane.cohort == cohort,
+                "fenced connection"
+            );
+            if lane.state != "idle" {
+                return Ok(None);
+            }
+        }
+        let mut chosen = None;
+        for (&id, op) in &s.remote_ops {
+            if op.worker == peer
+                && op.owner == owner
+                && matches!(op.state, RemoteOpState::Pending)
+                && op.access.current(self, &op.session)
+                && self.remote_op_authorized(&s, peer, op)
+            {
+                chosen = Some(id);
+                break;
+            }
+        }
+        let Some(id) = chosen else {
+            return Ok(None);
+        };
+        let selected = {
+            let op = s.remote_ops.get_mut(&id).context("missing remote op")?;
+            op.state = RemoteOpState::Running;
+            match &op.kind {
+                RemoteOpKind::Run { bundle, spec } => match &op.sink {
+                    RemoteOpSink::Run(tx) => SelectedRemoteOp::Run(SelectedRemoteRun {
+                        id: op.id,
+                        offer: op.offer,
+                        bundle: bundle.clone(),
+                        spec: spec.clone(),
+                        tx: tx.clone(),
+                        cancel: op.cancel.clone(),
+                    }),
+                    RemoteOpSink::Pull(_) => bail!("remote op sink mismatch"),
+                },
+                RemoteOpKind::Pull {
+                    pin,
+                    manifest,
+                    dest_path,
+                } => match &op.sink {
+                    RemoteOpSink::Pull(tx) => SelectedRemoteOp::Pull(SelectedRemotePull {
+                        id: op.id,
+                        offer: op.offer,
+                        pin: pin.clone(),
+                        manifest: manifest.clone(),
+                        dest_path: dest_path.clone(),
+                        tx: tx.clone(),
+                        cancel: op.cancel.clone(),
+                    }),
+                    RemoteOpSink::Run(_) => bail!("remote op sink mismatch"),
+                },
+            }
+        };
+        if let Some(p) = s.peers.get_mut(&peer) {
+            p.state = "staging";
+            p.meter.run = Some(id);
+            p.reason = None;
+            p.refusal = None;
+        }
+        drop(s);
+        self.0.changed.notify_waiters();
+        Ok(Some(selected))
+    }
+
+    pub(crate) fn finish_remote_op(&self, id: Id) {
+        let removed = {
+            let mut s = self.lock();
+            s.remote_ops.remove(&id).is_some()
+        };
+        if removed {
+            self.0.changed.notify_waiters();
+        }
+    }
+
+    pub(crate) fn fail_remote_op(&self, id: Id, message: String) {
+        let op = {
+            let mut s = self.lock();
+            s.remote_ops.remove(&id)
+        };
+        if let Some(op) = op {
+            op.cancel.cancel();
+            match op.sink {
+                RemoteOpSink::Run(tx) => {
+                    let _ = tx.send(RemoteRunEvent::Failed(message));
+                }
+                RemoteOpSink::Pull(tx) => {
+                    let _ = tx.send(PullSceneEvent::Failed(message));
+                }
+            }
+            self.0.changed.notify_waiters();
+        }
+    }
+
+    fn fail_remote_ops_for_peer(&self, peer: EndpointId, owner: Owner, reason: &str) {
+        let ops: Vec<RemoteOp> = {
+            let mut s = self.lock();
+            let ids: Vec<Id> = s
+                .remote_ops
+                .iter()
+                .filter(|(_, op)| op.worker == peer && op.owner == owner)
+                .map(|(id, _)| *id)
+                .collect();
+            ids.into_iter()
+                .filter_map(|id| s.remote_ops.remove(&id))
+                .collect()
+        };
+        if ops.is_empty() {
+            return;
+        }
+        let message = format!("remote worker {peer} disconnected ({reason})");
+        for op in ops {
+            op.cancel.cancel();
+            match op.sink {
+                RemoteOpSink::Run(tx) => {
+                    let _ = tx.send(RemoteRunEvent::Failed(message.clone()));
+                }
+                RemoteOpSink::Pull(tx) => {
+                    let _ = tx.send(PullSceneEvent::Failed(message.clone()));
+                }
+            }
         }
         self.0.changed.notify_waiters();
     }
@@ -3757,7 +4895,7 @@ mod publication_tests {
             bundle: Arc::new(Bundle {
                 view: None,
                 ext_tail: None,
-                scene: Arc::new(scene),
+                scene: SceneBacking::Local(Arc::new(scene)),
                 manifest,
                 descriptor,
                 digest,
@@ -3774,6 +4912,7 @@ mod publication_tests {
             refusal: None,
             last_committed: None,
             input: 0,
+                home_scene_bytes_sent: 0,
             hits: 0,
             output: 0,
             relay: Default::default(),

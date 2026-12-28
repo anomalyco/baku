@@ -760,7 +760,7 @@ Usage: ba run <program.blood | dir/ | -> [options] [-- key=val ...]
     --in FILE                Import .blend/.glb/.gltf asset inside the transaction (repeatable)
     --root DIR               Working directory for relative asset/output paths (default: .)
     --preview                Fast 400x400 @ 8 spp render (requires --render; composes with --preset)
-    --preset NAME            Fast preview: workbench | wireframe (auto GPU wgpu, parallel CPU fallback; --device CPU forces CPU)
+    --preset NAME            Fast preview: workbench | wireframe (with --provider: cloud GPU preset name)
     --render FILE.png        Render still (or contact sheet when combined with --views)
     --views PRESET           four_angles | six_angles | orbit | ortho3 | turntable
     --rulers                 Overlay orthographic meter rulers on --views contact sheets
@@ -773,7 +773,19 @@ Usage: ba run <program.blood | dir/ | -> [options] [-- key=val ...]
     --out FILE.glb           Export binary glTF
     --save FILE.blend        Save .blend snapshot
     --frames N --out-dir DIR Render frames 1..N sequence into DIR (--frame-size WxH --frame-spp N)
+    --frame_start A --frame_end B  Explicit frame range (also --out_dir, --width, --height, --samples, --file_format, --film_transparent)
+    --provider NAME --preset P --count N --cloud-only
+                             Compile & solve on a cloud pod, seed bakes pod-to-pod in the DC, return frames + CAS hashes
+    --worker W | --remote-run  Compile & solve on a targeted or idle paired worker
+    --pull-scene FILE.blend  Explicitly download the baked remote .blend (+ BASIM001) to Home
+    --ext-source ID=PATH|URL Share an extension bundle with the remote run (repeatable; or --bake-actors)
     --no-qa                  Omit inline QA from output
+
+  Cloud-only in-DC build, bake & render (see `ba guide farm` for provider setup & options):
+    ba run scene.blood --provider studio --preset rtx4090 --count 4 --cloud-only --frame_start 1 --frame_end 48 --out_dir frames
+    ba run scene.blood --session s01 --provider studio --preset rtx4090 --cloud-only --keep-warm 10m
+    ba run - --session s01 --provider studio --cloud-only <<'EOF' ... EOF
+    ba --session s01 render.sequence --provider studio --count 4 --cloud-only --out_dir frames
 
 Examples:
   ba run scene.blood --preset workbench --render out.png
@@ -849,7 +861,22 @@ CLOUD & MIXED RENDERS (local CLI only)
     ba farm status --provider NAME
     ba farm reconcile --provider NAME
     ba farm down --provider NAME
-  Render (mixed LAN + cloud by default; --cloud-only skips home/LAN; foreground only, no --worker):
+  In-DC cloud-only build, bake & render (default whenever --cloud-only is set):
+    Uploads only the Blood script/dir, referenced inputs, and extensions once to Pod 0.
+    Pod 0 compiles and solves GPU physics inside the datacenter, shares the sealed .blend +
+    BASIM001 bake directly to Pods 1..N-1 over DC P2P (or --cloud-volume shared CAS), and
+    returns only rendered frames, stdout, and CAS hashes to Home. Pass --pull-scene FILE.blend
+    to download the baked scene to Home.
+    One-shot (build + bake + parallel render):
+      ba run scene.blood --provider studio --preset rtx4090 --count 4 --cloud-only \
+        --frame_start 1 --frame_end 48 --samples 64 --out_dir frames [--pull-scene baked.blend]
+    Two-step warm session (pin in-DC CAS manifest, edit in place, render across N pods):
+      ba run scene.blood --session s01 --provider studio --preset rtx4090 --cloud-only --keep-warm 10m
+      ba run - --session s01 --provider studio --cloud-only <<'EOF' ... EOF
+      ba --session s01 render.sequence --provider studio --count 4 --cloud-only --out_dir frames
+      ba --session s01 render.frame --provider studio --cloud-only --frame 12 --path f12.png
+    Mixed/LAN runs build on Home by default; pass --worker <NAME|ID> or --remote-run to build on a worker.
+  Render an existing session (mixed LAN + cloud by default; --cloud-only skips home/LAN; foreground only, no --worker):
     ba render.sequence --provider NAME --preset PRESET --count N [--cloud-image IMAGE] [--cloud-only] [--force-cloud] \
       [--cloud-region REGION] [--cloud-volume ID[:MOUNT]] [--ext-source ID=PATH|URL] \
       [--require-extensions | --bake-actors] [--keep-warm 10m] [--max-usd USD] [--dry-run] --out_dir DIR

@@ -36,7 +36,9 @@ ba farm ext list
 ba farm ext rm ID [--target TRIPLE|source]
 ba farm up --provider NAME --preset PRESET --count N [--image IMAGE] [--cloud-region REGION] [--cloud-volume ID[:MOUNT]] [--ext-source ID=PATH|URL] [--require-extensions] [--keep-warm 10m] [--max-usd USD] [--dry-run]
 ba farm status|reconcile|down --provider NAME
-ba render.sequence --provider NAME --preset PRESET --count N [--cloud-image IMAGE] [--cloud-only] [--force-cloud] [--cloud-region REGION] [--cloud-volume ID[:MOUNT]] [--ext-source ID=PATH|URL] [--require-extensions | --bake-actors] [--keep-warm 10m] [--max-usd USD] [--dry-run] --out_dir DIR
+ba run <script|dir|-> --provider NAME --preset PRESET [--count N] --cloud-only [--session S] [--frame_start A --frame_end B --out_dir DIR | --render FILE] [--pull-scene FILE.blend] [--ext-source ID=PATH|URL] [--cloud-region REGION] [--cloud-volume ID[:MOUNT]] [--keep-warm 10m] [--max-usd USD] [-- k=v ...]
+ba render.sequence --provider NAME [--preset PRESET] --count N [--cloud-image IMAGE] [--cloud-only] [--force-cloud] [--cloud-region REGION] [--cloud-volume ID[:MOUNT]] [--ext-source ID=PATH|URL] [--require-extensions | --bake-actors] [--keep-warm 10m] [--max-usd USD] [--dry-run] --out_dir DIR
+ba render.frame --provider NAME [--preset PRESET] [--count 1] --cloud-only --frame N --path FILE
 Set relay:true in farm-policy.json. Re-running provider add updates NAME in place.
 ";
 
@@ -299,7 +301,7 @@ impl Flags {
     }
 }
 
-struct Selection {
+pub(crate) struct Selection {
     provider: String,
     preset: String,
     count: u32,
@@ -456,13 +458,20 @@ pub(super) fn run(g: &Globals, args: &[String]) -> i32 {
 /// Complete parameter validation and wake a parked logical session before reserving GPUs.
 /// This path intentionally cannot retry a render with a consumed operation permit.
 pub(super) fn sequence(g: &Globals, args: &[String]) -> i32 {
-    match render(g, args) {
+    match render(g, "render.sequence", args) {
         Ok(code) => code,
         Err(e) => fail(g, e),
     }
 }
 
-fn render(g: &Globals, args: &[String]) -> Result<i32> {
+pub(super) fn frame(g: &Globals, args: &[String]) -> i32 {
+    match render(g, "render.frame", args) {
+        Ok(code) => code,
+        Err(e) => fail(g, e),
+    }
+}
+
+fn render(g: &Globals, cmd: &str, args: &[String]) -> Result<i32> {
     local(g)?;
     if args.iter().any(|a| a == "--help" || a == "-h") {
         output::print_text(HELP);
@@ -476,10 +485,30 @@ fn render(g: &Globals, args: &[String]) -> Result<i32> {
         flags.finish()?;
         None
     } else {
+        if !flags.map.contains_key("--provider") && cloud_only {
+            bail!("--cloud-only requires --provider NAME (or --invite ID); refusing to render locally on Home");
+        }
+        // Reuse pinned remote-session preset/volume when omitted on step 2.
+        if let Some(info) = query_remote_scene_info(g)
+            && flags.map.get("--provider").map(String::as_str) == Some(info.provider.as_str())
+        {
+            if !flags.map.contains_key("--preset") && !info.preset.is_empty() {
+                flags.map.insert("--preset".to_owned(), info.preset);
+            }
+            if !flags.map.contains_key("--cloud-volume")
+                && !flags.map.contains_key("--volume-id")
+                && !info.volume_id.is_empty()
+            {
+                flags.map.insert("--cloud-volume".to_owned(), info.volume_id);
+            }
+        }
+        if cmd == "render.frame" && !flags.map.contains_key("--count") {
+            flags.map.insert("--count".to_owned(), "1".to_owned());
+        }
         Some(Selection::parse(flags)?)
     };
-    let cmd = "render.sequence";
-    let spec = ba_spec::SpecRegistry::find_command(cmd).context("render.sequence unavailable")?;
+    let spec = ba_spec::SpecRegistry::find_command(cmd)
+        .with_context(|| format!("{cmd} unavailable"))?;
     let mut params = match params::coerce_params(&spec, &tokens) {
         Ok(params) => params,
         Err(error) => {
@@ -490,6 +519,11 @@ fn render(g: &Globals, args: &[String]) -> Result<i32> {
     // Validate the same effective flags the daemon sees. `--json` may
     // contain values the registry coerces (e.g. background: "true").
     ba_spec::coerce_params(&mut params, &spec.params_schema);
+    if cmd == "render.frame"
+        && let Some(obj) = params.as_object_mut()
+    {
+        obj.insert("farm".to_owned(), Value::Bool(true));
+    }
     ensure!(
         params.get("worker").is_none()
             && !params["background"].as_bool().unwrap_or(false)
@@ -586,7 +620,20 @@ fn render(g: &Globals, args: &[String]) -> Result<i32> {
     };
     // Fail-fast farm eligibility preflight on the active session BEFORE renting
     // any cloud pods or consuming a one-shot permit.
-    let mut preflight_params = params.clone();
+    let mut preflight_params = if cmd == "render.frame" {
+        let mut pf = json!({ "out_dir": "." });
+        if let Some(f) = params.get("frame").cloned() {
+            pf["frames"] = json!([f]);
+        }
+        for key in ["width", "height", "percentage", "samples", "device", "engine", "file_format", "film_transparent", "ext_sources", "bake_actors", "require_extensions", "farm_calibration"] {
+            if let Some(v) = params.get(key).cloned() {
+                pf[key] = v;
+            }
+        }
+        pf
+    } else {
+        params.clone()
+    };
     if effective_cloud_only && let Some(obj) = preflight_params.as_object_mut() {
         obj.insert("_cloud_only".to_owned(), Value::Bool(true));
     }
@@ -825,6 +872,383 @@ fn estimate_remote(
         "additional_usd": format_usd_micro(additional_micro),
         "remaining_total_usd": format_usd_micro(summary.budget.remaining_total_micro),
     }))
+}
+
+/// Pinned remote-scene provenance read from a live local session via `BKU1` `0x33`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PinnedInfo {
+    pub provider: String,
+    pub preset: String,
+    pub volume_id: String,
+    pub seeder_hex: String,
+}
+
+/// Execute a single `BKU1` call directly on the local session socket, skipping
+/// `0x81` heartbeats and leaving the read timeout unbounded so long remote
+/// compiles, GPU physics solves, and `--pull-scene` streams are governed by the
+/// daemon/broker progress-reset liveness watchdogs rather than a fixed timer.
+pub(crate) fn bku1_session_call(
+    g: &Globals,
+    call: &ba_ui_rpc::binary::Call,
+) -> Result<ba_ui_rpc::binary::Response> {
+    use ba_ui_rpc::binary::{Frame, Response};
+    let root = session::runtime_root(g);
+    let stream = ba_ui_rpc::binary::connect(&root, None, 1, call)
+        .context("connecting to local session BKU1 socket")?;
+    stream.set_read_timeout(None)?;
+    let mut reader = std::io::BufReader::new(stream);
+    loop {
+        let frame = Frame::read(&mut reader, 1).context("reading BKU1 session reply")?;
+        ensure!(
+            call.accepts(frame.response.op()),
+            "unexpected BKU1 response opcode 0x{:02x}",
+            frame.response.op()
+        );
+        if !matches!(frame.response, Response::Heartbeat {}) {
+            return Ok(frame.response);
+        }
+    }
+}
+
+/// Query a session's pinned remote scene without starting a stopped daemon.
+pub(crate) fn query_remote_scene_info(g: &Globals) -> Option<PinnedInfo> {
+    use ba_ui_rpc::binary::{Call, Response};
+    let call = Call::RemoteSceneInfo {
+        session: g.session_name(),
+    };
+    match bku1_session_call(g, &call).ok()? {
+        Response::RemoteSceneInfo {
+            pinned: true,
+            provider,
+            preset,
+            volume_id,
+            seeder_hex,
+            ..
+        } => Some(PinnedInfo {
+            provider,
+            preset,
+            volume_id,
+            seeder_hex,
+        }),
+        _ => None,
+    }
+}
+
+fn parse_seeder_hex(hex: &str) -> Option<[u8; 32]> {
+    if hex.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        out[i] = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+/// Cloud/remote options extracted from `ba run` before `run_cmd` parses its flags.
+pub(crate) struct RunCloudArgs {
+    pub cloud_only: bool,
+    pub manual_invite: Option<String>,
+    pub selection: Option<Selection>,
+}
+
+/// Split cloud flags out of `ba run` args (preserving `--preset workbench|wireframe`
+/// when `--provider` is absent, and preserving everything after `--`).
+pub(crate) fn split_run_flags(
+    g: &Globals,
+    args: &[String],
+    allow_default_count: bool,
+) -> Result<(Option<RunCloudArgs>, Vec<String>)> {
+    let has_provider = args
+        .iter()
+        .take_while(|a| a.as_str() != "--")
+        .any(|a| a.split('=').next() == Some("--provider"));
+    let has_cloud = args.iter().take_while(|a| a.as_str() != "--").any(|a| {
+        matches!(
+            a.split('=').next(),
+            Some(
+                "--provider"
+                    | "--invite"
+                    | "--cloud-image"
+                    | "--cloud-only"
+                    | "--force-cloud"
+                    | "--cloud-region"
+                    | "--region"
+                    | "--cloud-volume"
+                    | "--volume-id"
+                    | "--volume-mount"
+                    | "--keep-warm"
+                    | "--max-usd"
+                    | "--count"
+                    | "--dry-run"
+            )
+        )
+    });
+    if !has_cloud {
+        return Ok((None, args.to_vec()));
+    }
+    // Preserve `--preset workbench|wireframe` for local/invite runs without `--provider`.
+    let (mut flags, mut rest) = if has_provider {
+        Flags::split(args, true)?
+    } else {
+        let mut filtered = Vec::with_capacity(args.len());
+        let mut kept_preset = Vec::new();
+        let mut iter = args.iter();
+        while let Some(a) = iter.next() {
+            if a == "--" {
+                filtered.push(a.clone());
+                filtered.extend(iter.cloned());
+                break;
+            }
+            if a == "--preset" {
+                kept_preset.push(a.clone());
+                if let Some(v) = iter.next() {
+                    kept_preset.push(v.clone());
+                }
+                continue;
+            }
+            if a.starts_with("--preset=") {
+                kept_preset.push(a.clone());
+                continue;
+            }
+            filtered.push(a.clone());
+        }
+        let (f, mut r) = Flags::split(&filtered, true)?;
+        // Re-insert kept_preset before any `--`.
+        let pos = r.iter().position(|x| x == "--").unwrap_or(r.len());
+        r.splice(pos..pos, kept_preset);
+        (f, r)
+    };
+    let _ = &mut rest;
+    let cloud_only = flags.take("--cloud-only").is_some();
+    let _force_cloud = flags.take("--force-cloud").is_some();
+    let manual_invite = flags.take("--invite");
+    if manual_invite.is_some() {
+        flags.finish()?;
+        return Ok((
+            Some(RunCloudArgs {
+                cloud_only,
+                manual_invite,
+                selection: None,
+            }),
+            rest,
+        ));
+    }
+    if !flags.map.contains_key("--provider") {
+        if cloud_only {
+            bail!(
+                "--cloud-only requires --provider NAME (or --invite ID); refusing to run locally on Home"
+            );
+        }
+        bail!("cloud flags require --provider NAME (or --invite ID); see ba farm --help");
+    }
+    // Reuse pinned session preset/volume when omitted on a follow-up `ba run`.
+    if g.has_explicit_session()
+        && let Some(info) = query_remote_scene_info(g)
+        && flags.map.get("--provider").map(String::as_str) == Some(info.provider.as_str())
+    {
+        if !flags.map.contains_key("--preset") && !info.preset.is_empty() {
+            flags.map.insert("--preset".to_owned(), info.preset);
+        }
+        if !flags.map.contains_key("--cloud-volume")
+            && !flags.map.contains_key("--volume-id")
+            && !info.volume_id.is_empty()
+        {
+            flags.map.insert("--cloud-volume".to_owned(), info.volume_id);
+        }
+    }
+    if allow_default_count && !flags.map.contains_key("--count") {
+        flags.map.insert("--count".to_owned(), "1".to_owned());
+    }
+    let selection = Selection::parse(flags)?;
+    Ok((
+        Some(RunCloudArgs {
+            cloud_only,
+            manual_invite: None,
+            selection: Some(selection),
+        }),
+        rest,
+    ))
+}
+
+/// Active cloud capacity handle shared across the remote-run, optional
+/// `--pull-scene`, and optional one-shot render steps of a single `ba run`.
+pub(crate) enum RunCloudHandle<'a> {
+    Local {
+        _lease: Option<pool::Lease<'a>>,
+        ids: String,
+        manual: bool,
+        cloud_only: bool,
+    },
+    Forward {
+        selection: ba_protocol::farm::cloud_broker::CloudSelection,
+    },
+}
+
+impl RunCloudHandle<'_> {
+    pub(crate) fn mint_permit(&self, g: &Globals, keep_warm_override: Option<u64>) -> Result<String> {
+        match self {
+            Self::Local {
+                ids,
+                manual,
+                cloud_only,
+                ..
+            } => {
+                let p = pool::permit(g, ids, *manual, *cloud_only)?;
+                Ok(if *cloud_only {
+                    format!("cloud-only:{p}")
+                } else {
+                    format!("cloud:{p}")
+                })
+            }
+            Self::Forward { selection } => {
+                let mut sel = selection.clone();
+                if let Some(kw) = keep_warm_override {
+                    sel.keep_warm_s = Some(kw);
+                }
+                let p = pool::prepare_remote_forward(g, &sel)?;
+                Ok(format!("cloud-forward:{p}"))
+            }
+        }
+    }
+}
+
+impl RunCloudArgs {
+    pub(crate) fn provider_name(&self) -> &str {
+        self.selection.as_ref().map_or("", |s| s.provider.as_str())
+    }
+    pub(crate) fn preset_name(&self) -> &str {
+        self.selection.as_ref().map_or("", |s| s.preset.as_str())
+    }
+    pub(crate) fn volume_id(&self) -> &str {
+        self.selection
+            .as_ref()
+            .and_then(|s| s.volume_id.as_deref())
+            .unwrap_or("")
+    }
+    pub(crate) fn is_dry_run(&self) -> bool {
+        self.selection.as_ref().is_some_and(|s| s.dry)
+    }
+    pub(crate) fn estimate(&self, g: &Globals) -> Result<Value> {
+        let s = self.selection.as_ref().context("missing cloud selection")?;
+        if !registry::is_installed(&s.provider) && registry::is_worker_role() {
+            let cat = pool::remote_catalog(g)?;
+            let home_hex: String = cat.home_id.iter().map(|b| format!("{b:02x}")).collect();
+            let summary = cat
+                .providers
+                .into_iter()
+                .find(|p| p.name == s.provider)
+                .with_context(|| {
+                    format!(
+                        "provider '{}' is not configured locally or on paired Home {home_hex}",
+                        s.provider
+                    )
+                })?;
+            let preset = summary
+                .presets
+                .iter()
+                .find(|p| p.name == s.preset)
+                .cloned()
+                .with_context(|| {
+                    format!(
+                        "unknown preset '{}' on paired Home provider '{}'",
+                        s.preset, s.provider
+                    )
+                })?;
+            estimate_remote(&home_hex, &summary, &preset, s)
+        } else {
+            pool::estimate(g, s)
+        }
+    }
+
+    /// Acquire cloud pods once for the entire `ba run` invocation.
+    /// `retire_on_drop` should be `true` for one-shot render runs (unless
+    /// `--keep-warm` is explicitly passed) and `false` for two-step build-only
+    /// `--session` runs so Pod 0 stays warm for the subsequent render.
+    pub(crate) fn acquire<'a>(
+        &'a self,
+        g: &'a Globals,
+        retire_on_drop: bool,
+    ) -> Result<RunCloudHandle<'a>> {
+        local(g)?;
+        if let Some(s) = &self.selection
+            && !registry::is_installed(&s.provider)
+            && registry::is_worker_role()
+        {
+            let cat = pool::remote_catalog(g)?;
+            let home_hex: String = cat.home_id.iter().map(|b| format!("{b:02x}")).collect();
+            let summary = cat
+                .providers
+                .into_iter()
+                .find(|p| p.name == s.provider)
+                .with_context(|| {
+                    format!(
+                        "provider '{}' is not configured locally or on paired Home {home_hex}; see ba farm provider list",
+                        s.provider
+                    )
+                })?;
+            ensure!(
+                summary.presets.iter().any(|p| p.name == s.preset),
+                "unknown preset '{}' on paired Home provider '{}'",
+                s.preset,
+                s.provider
+            );
+            ensure!(
+                summary.ready,
+                "paired Home {home_hex} cloud provider '{}' has no API key loaded in the Home broker; start or restart Home's broker with its configured BAKU_*_API_KEY set",
+                summary.name
+            );
+            let wire_sel = ba_protocol::farm::cloud_broker::CloudSelection {
+                provider: s.provider.clone(),
+                preset: s.preset.clone(),
+                count: s.count,
+                image: s.image.clone(),
+                keep_warm_s: if retire_on_drop {
+                    s.keep
+                } else {
+                    Some(s.keep.unwrap_or(summary.limits.idle_shutdown_s.max(60)))
+                },
+                max_usd_micro: s.cap,
+                cloud_only: true,
+                region: s.region.clone(),
+                volume_id: s.volume_id.clone(),
+                volume_mount: s.volume_mount.clone(),
+            };
+            return Ok(RunCloudHandle::Forward {
+                selection: wire_sel,
+            });
+        }
+        let lease = self
+            .selection
+            .as_ref()
+            .map(|s| pool::acquire(g, s, retire_on_drop))
+            .transpose()?;
+        let ids = if let Some(l) = &lease {
+            l.ids.join(",")
+        } else {
+            self.manual_invite.clone().context("missing --invite")?
+        };
+        Ok(RunCloudHandle::Local {
+            manual: lease.is_none(),
+            _lease: lease,
+            ids,
+            cloud_only: self.cloud_only,
+        })
+    }
+
+    pub(crate) fn keep_warm_for_intermediate(&self) -> Option<u64> {
+        Some(
+            self.selection
+                .as_ref()
+                .and_then(|s| s.keep)
+                .filter(|&k| k > 0)
+                .unwrap_or(300),
+        )
+    }
+}
+
+pub(crate) fn pinned_seeder_bytes(info: &PinnedInfo) -> Option<[u8; 32]> {
+    parse_seeder_hex(&info.seeder_hex)
 }
 
 #[cfg(test)]

@@ -301,7 +301,7 @@ impl Index {
         units: &[Unit],
     ) -> Result<Arc<Bundle>> {
         let sim = &slice.index;
-        let bytes = source.scene.as_ref().as_ref();
+        let bytes = source.local_bytes()?;
         let linked = linked::Index::parse(bytes).map_err(anyhow::Error::msg)?;
         let linked_tails = linked.as_ref().map_or(0, |i| i.files.len() + 1);
 
@@ -591,7 +591,7 @@ impl Index {
         if let Some(slice) = &self.sim {
             return self.project_sim(slice, source, units);
         }
-        let bytes = source.scene.as_ref().as_ref();
+        let bytes = source.local_bytes()?;
         let linked = linked::Index::parse(bytes).map_err(anyhow::Error::msg)?;
         let mut view = View::default();
         let mut mapped = BTreeMap::new();
@@ -804,7 +804,7 @@ pub fn test_project_sim_bundle(data: Vec<u8>, frames: &[i32]) -> Result<Projecte
     let manifest = Manifest::from_bytes(&data, recipe)?;
     let descriptor = manifest.encode()?;
     let source = Bundle {
-        scene: Arc::new(data),
+        scene: crate::broker::SceneBacking::Local(Arc::new(data)),
         manifest,
         digest: crate::sha256(&descriptor),
         descriptor,
@@ -826,7 +826,7 @@ pub fn test_project_sim_bundle(data: Vec<u8>, frames: &[i32]) -> Result<Projecte
     let mut chunk_blake3 = Vec::with_capacity(projected.manifest.chunks.len());
     for (i, ch) in projected.manifest.chunks.iter().enumerate() {
         chunk_blake3.push(ch.blake3);
-        wire.extend_from_slice(view.leaf(source.scene.as_ref().as_ref(), i)?);
+        wire.extend_from_slice(view.leaf(source.local_bytes()?, i)?);
     }
     Ok(ProjectedSimBundle {
         shared: view.shared,
@@ -977,7 +977,7 @@ mod tests {
             let manifest = Manifest::from_bytes(&data, recipe)?;
             let descriptor = manifest.encode()?;
             let source = Bundle {
-                scene: Arc::new(data),
+                scene: crate::broker::SceneBacking::Local(Arc::new(data)),
                 manifest,
                 digest: crate::sha256(&descriptor),
                 descriptor,
@@ -989,7 +989,7 @@ mod tests {
             let view = projected.view.as_ref().unwrap();
             let mut wire = vec![];
             for i in 0..projected.manifest.chunks.len() {
-                wire.extend(view.leaf(source.scene.as_ref().as_ref(), i)?);
+                wire.extend(view.leaf(source.local_bytes()?, i)?);
             }
             Manifest::decode(&projected.descriptor)?.verify(&wire)?;
             let parsed = Index::parse(&wire)?.unwrap();
@@ -1001,7 +1001,7 @@ mod tests {
             }
             assert_eq!(view.sample_bytes * 10, 20 * 144);
             assert!(
-                view.leaf(source.scene.as_ref().as_ref(), view.parts.len())
+                view.leaf(source.local_bytes()?, view.parts.len())
                     .is_err()
             );
         }
@@ -1093,7 +1093,7 @@ mod tests {
         let manifest = Manifest::from_bytes(&data, recipe)?;
         let descriptor = manifest.encode()?;
         let source = Bundle {
-            scene: Arc::new(data),
+            scene: crate::broker::SceneBacking::Local(Arc::new(data)),
             manifest,
             digest: crate::sha256(&descriptor),
             descriptor,
@@ -1118,7 +1118,7 @@ mod tests {
         // Verify projected wire bytes decode cleanly and omit unleased frames/chunks.
         let mut wire = Vec::new();
         for i in 0..p3.manifest.chunks.len() {
-            wire.extend(v3.leaf(source.scene.as_ref().as_ref(), i)?);
+            wire.extend(v3.leaf(source.local_bytes()?, i)?);
         }
         Manifest::decode(&p3.descriptor)?.verify(&wire)?;
         let (parsed, payload_end) = sim_bundle::SimIndex::parse_from_scene(&wire)
@@ -1211,7 +1211,7 @@ mod tests {
         let manifest = Manifest::from_bytes(&data, recipe)?;
         let descriptor = manifest.encode()?;
         let source = Bundle {
-            scene: Arc::new(data),
+            scene: crate::broker::SceneBacking::Local(Arc::new(data)),
             manifest,
             digest: crate::sha256(&descriptor),
             descriptor,
@@ -1222,7 +1222,7 @@ mod tests {
         let view = projected.view.as_ref().unwrap();
         let mut wire = Vec::new();
         for i in 0..projected.manifest.chunks.len() {
-            wire.extend(view.leaf(source.scene.as_ref().as_ref(), i)?);
+            wire.extend(view.leaf(source.local_bytes()?, i)?);
         }
         Manifest::decode(&projected.descriptor)?.verify(&wire)?;
         let (parsed, payload_end) = sim_bundle::SimIndex::parse_from_scene(&wire)
@@ -1274,7 +1274,7 @@ mod tests {
         let manifest = Manifest::from_bytes(&data, recipe)?;
         let descriptor = manifest.encode()?;
         let source = Bundle {
-            scene: Arc::new(data),
+            scene: crate::broker::SceneBacking::Local(Arc::new(data)),
             manifest,
             digest: crate::sha256(&descriptor),
             descriptor,
@@ -1285,7 +1285,7 @@ mod tests {
         let view = projected.view.as_ref().unwrap();
         let mut wire = Vec::new();
         for i in 0..projected.manifest.chunks.len() {
-            wire.extend(view.leaf(source.scene.as_ref().as_ref(), i)?);
+            wire.extend(view.leaf(source.local_bytes()?, i)?);
         }
         Manifest::decode(&projected.descriptor)?.verify(&wire)?;
         let (parsed, payload_end) = sim_bundle::SimIndex::parse_from_scene(&wire)

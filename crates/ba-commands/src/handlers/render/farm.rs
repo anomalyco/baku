@@ -20,6 +20,7 @@ use crate::CommandContext;
 use crate::render_export::fluids::Bundle;
 use crate::render_plan;
 use ba_core::dom::NativeEngine;
+use ba_protocol::farm::remote_run::{RemoteSceneMeta, RemoteScenePin};
 use ba_protocol::farm::{
     Calibration, Device, Outcome, Product, Recipe, RenderLane, Roster, RunSpec, Unit, Worker,
 };
@@ -43,7 +44,7 @@ const TILE_CHUNK: u32 = 10;
 
 /// The Cycles backend the next render runs on, as the result reports it: the compute device the
 /// session resolved when the scene asks for the GPU and a device is switched on, else the CPU.
-fn effective_device(eng: &NativeEngine) -> Option<Device> {
+pub(crate) fn effective_device(eng: &NativeEngine) -> Option<Device> {
     if !super::cycles_uses_gpu(eng) {
         return Some(Device::Cpu);
     }
@@ -66,7 +67,7 @@ fn on_farm_frame(_frame: i32, _frames_done: i32, _total_frames: i32, _progress: 
 /// Render settings whose output is not one plain image at the recipe's size, or more than one
 /// file per frame: they stay on the ordinary local path, where Blender writes them as it does.
 /// A border that spans the whole frame does not crop or resize the output and is allowed.
-fn unsupported_scene(eng: &NativeEngine) -> Option<&'static str> {
+pub(crate) fn unsupported_scene(eng: &NativeEngine) -> Option<&'static str> {
     if rna_bool(eng, "scene.render.use_multiview") == Some(true) {
         return Some("multiview");
     }
@@ -86,7 +87,7 @@ fn sequence_png(depth: Option<&str>, mode: Option<&str>) -> Result<(), &'static 
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct SequencePng {
+pub(crate) struct SequencePng {
     depth: u8,
     color_type: u8,
     mode: &'static str,
@@ -116,7 +117,7 @@ fn sequence_png_profile(eng: &NativeEngine) -> Result<SequencePng, &'static str>
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SequenceProfile {
+pub(crate) enum SequenceProfile {
     Png(SequencePng),
     Exr {
         format: ba_frames::FrameFormat,
@@ -126,15 +127,67 @@ enum SequenceProfile {
 }
 
 impl SequenceProfile {
-    fn format(self) -> ba_frames::FrameFormat {
+    pub(crate) fn format(self) -> ba_frames::FrameFormat {
         match self {
             Self::Png(_) => ba_frames::FrameFormat::Png,
             Self::Exr { format, .. } => format,
         }
     }
+
+    pub(crate) fn color_mode(self) -> &'static str {
+        match self {
+            Self::Png(png) => png.mode,
+            Self::Exr { mode, .. } => mode,
+        }
+    }
+
+    pub(crate) fn color_depth(self) -> &'static str {
+        match self {
+            Self::Png(png) => {
+                if png.depth == 16 {
+                    "16"
+                } else {
+                    "8"
+                }
+            }
+            Self::Exr { depth, .. } => depth,
+        }
+    }
 }
 
-fn sequence_profile(eng: &NativeEngine) -> Result<SequenceProfile, &'static str> {
+pub(super) fn sequence_profile_from_meta(
+    meta: &RemoteSceneMeta,
+) -> Result<SequenceProfile, &'static str> {
+    if meta.is_exr() {
+        let format = if meta.is_multilayer_exr() {
+            ba_frames::FrameFormat::OpenExrMultilayer
+        } else {
+            ba_frames::FrameFormat::OpenExr
+        };
+        let depth = if meta.color_depth == "16" { "16" } else { "32" };
+        let mode = match meta.color_mode.as_str() {
+            "BW" => "BW",
+            "RGB" => "RGB",
+            _ => "RGBA",
+        };
+        return Ok(SequenceProfile::Exr {
+            format,
+            depth,
+            mode,
+        });
+    }
+    if meta.file_format != "PNG" {
+        return Err("png_settings");
+    }
+    sequence_png(Some(meta.color_depth.as_str()), Some(meta.color_mode.as_str()))?;
+    Ok(SequenceProfile::Png(SequencePng {
+        depth: if meta.color_depth == "16" { 16 } else { 8 },
+        color_type: if meta.color_mode == "RGBA" { 6 } else { 2 },
+        mode: if meta.color_mode == "RGBA" { "RGBA" } else { "RGB" },
+    }))
+}
+
+pub(crate) fn sequence_profile(eng: &NativeEngine) -> Result<SequenceProfile, &'static str> {
     let fmt = rna_str(eng, "scene.render.image_settings.file_format");
     match fmt.as_deref() {
         Some("OPEN_EXR") | Some("OPEN_EXR_MULTILAYER") => {
@@ -505,11 +558,13 @@ pub(crate) struct FarmLane<'a> {
 }
 
 impl<'a> FarmLane<'a> {
-    fn new(
+    fn from_parts(
         eng: &'a mut NativeEngine,
         recipe: Recipe,
         frames: Vec<i32>,
         dir: PathBuf,
+        expected: Option<SequenceProfile>,
+        forbid_local: bool,
     ) -> Result<Self, CommandError> {
         let Some(dims) = recipe.dimensions() else {
             return Err(invalid(
@@ -527,16 +582,6 @@ impl<'a> FarmLane<'a> {
                 "Check free space in the session scratch directory.",
             )
         })?;
-        let expected = if recipe.product == Product::Sequence {
-            Some(sequence_profile(eng).map_err(|_| {
-                invalid(
-                    "Farm sequences require 8- or 16-bit RGB or RGBA PNG output, or OPEN_EXR / OPEN_EXR_MULTILAYER",
-                    "Select RGB or RGBA with 8- or 16-bit depth for PNG, or choose OPEN_EXR / OPEN_EXR_MULTILAYER.",
-                )
-            })?)
-        } else {
-            None
-        };
         let count = frames.len();
         Ok(Self {
             bundle: None,
@@ -550,8 +595,47 @@ impl<'a> FarmLane<'a> {
             staged: vec![false; count],
             committed: 0,
             rendered_here: false,
-            forbid_local: false,
+            forbid_local,
         })
+    }
+
+    fn new(
+        eng: &'a mut NativeEngine,
+        recipe: Recipe,
+        frames: Vec<i32>,
+        dir: PathBuf,
+    ) -> Result<Self, CommandError> {
+        let expected = if recipe.product == Product::Sequence {
+            Some(sequence_profile(eng).map_err(|_| {
+                invalid(
+                    "Farm sequences require 8- or 16-bit RGB or RGBA PNG output, or OPEN_EXR / OPEN_EXR_MULTILAYER",
+                    "Select RGB or RGBA with 8- or 16-bit depth for PNG, or choose OPEN_EXR / OPEN_EXR_MULTILAYER.",
+                )
+            })?)
+        } else {
+            None
+        };
+        Self::from_parts(eng, recipe, frames, dir, expected, false)
+    }
+
+    fn from_meta(
+        eng: &'a mut NativeEngine,
+        recipe: Recipe,
+        frames: Vec<i32>,
+        dir: PathBuf,
+        meta: &RemoteSceneMeta,
+    ) -> Result<Self, CommandError> {
+        let expected = if recipe.product == Product::Sequence {
+            Some(sequence_profile_from_meta(meta).map_err(|_| {
+                invalid(
+                    "Farm sequences require 8- or 16-bit RGB or RGBA PNG output, or OPEN_EXR / OPEN_EXR_MULTILAYER",
+                    "Select RGB or RGBA with 8- or 16-bit depth for PNG, or choose OPEN_EXR / OPEN_EXR_MULTILAYER.",
+                )
+            })?)
+        } else {
+            None
+        };
+        Self::from_parts(eng, recipe, frames, dir, expected, true)
     }
 
     /// The ordinal this run holds for `unit`, refusing anything it does not expect.
@@ -783,7 +867,7 @@ impl RenderLane for FarmLane<'_> {
 
 /// Per-invocation receipt: never infer a job's reason from a shared broker snapshot.
 #[derive(Default)]
-pub(super) struct Report {
+pub(crate) struct Report {
     pub warnings: Vec<String>,
     pub ineligibility: Option<serde_json::Value>,
 }
@@ -846,9 +930,14 @@ fn stay_local(session: &str, reason: &'static str, report: &mut Report) {
 /// A single checked export for a take. ba_frames still owns cache lookup,
 /// run splitting, repair and verification. The broker sees the entire pending
 /// list once per attempt, even if the public chunk cap is one.
+pub(super) enum SequenceScene {
+    Local(Bundle),
+    Remote(Box<RemoteScenePin>),
+}
+
 pub(super) struct SequenceFarm {
     pub worker: Option<Worker>,
-    pub scene: Bundle,
+    pub scene: SequenceScene,
     recipe: Recipe,
     format: ba_frames::FrameFormat,
     session: String,
@@ -950,28 +1039,49 @@ impl SequenceFarm {
         self.batch = None;
         let skip_home = self.skip_home || render_plan::skip_home();
         self.skip_home = skip_home;
-        if self.worker.is_none() && !skip_home && missing.len() < 2 {
+        let is_remote = matches!(&self.scene, SequenceScene::Remote(_));
+        if self.worker.is_none() && !skip_home && missing.len() < 2 && !is_remote {
             stay_local(&self.session, "single_frame", report);
             self.rendered_here = true;
             return Ok(());
         }
         let pinned_id = self.worker.as_ref().map(|w| w.id.clone());
-        let completed = match run_with_worker_retry(
-            eng,
-            self.stage.path(),
-            self.recipe,
-            &missing,
-            chunk_size as u32,
-            calibration,
-            &self.session,
-            pinned_id.as_deref(),
-            skip_home,
-            self.wait_for_worker,
-            self.wait_ticket.as_mut(),
-            &self.extensions,
-            &self.scene.bytes,
-            Some(&self.scene),
-        )? {
+        let completed = match match &self.scene {
+            SequenceScene::Local(bundle) => run_with_worker_retry(
+                eng,
+                self.stage.path(),
+                self.recipe,
+                &missing,
+                chunk_size as u32,
+                calibration,
+                &self.session,
+                pinned_id.as_deref(),
+                skip_home,
+                self.wait_for_worker,
+                self.wait_ticket.as_mut(),
+                &self.extensions,
+                Some(&bundle.bytes[..]),
+                Some(bundle),
+                None,
+            ),
+            SequenceScene::Remote(pin) => run_with_worker_retry(
+                eng,
+                self.stage.path(),
+                self.recipe,
+                &missing,
+                chunk_size as u32,
+                calibration,
+                &self.session,
+                pinned_id.as_deref(),
+                skip_home,
+                self.wait_for_worker,
+                self.wait_ticket.as_mut(),
+                &self.extensions,
+                None,
+                None,
+                Some(pin.as_ref()),
+            ),
+        }? {
             DispatchResult::Local(reason) => {
                 self.wait_ticket.take();
                 render_plan::local_only(&self.session, reason);
@@ -1109,10 +1219,25 @@ pub(super) fn run_frame(
     report: &mut Report,
 ) -> Result<Option<FrameFarmResult>, CommandError> {
     let skip_home = render_plan::skip_home();
+    let active_remote = ctx.state.active_remote_scene(ctx.engine).cloned();
     let chosen_id: Option<String>;
     let effective_selector = match selector {
-        Some(sel) if ba_protocol::farm::is_home(sel) => return Ok(None),
+        Some(sel) if ba_protocol::farm::is_home(sel) => {
+            if let Some(pin) = &active_remote {
+                return Err(remote_only_local_error(&ctx.state.session_id, pin));
+            }
+            return Ok(None);
+        }
         Some(sel) => Some(sel),
+        None if active_remote.is_some() && !use_farm && !skip_home => {
+            if !ctx.config.farm {
+                return Err(remote_only_local_error(
+                    &ctx.state.session_id,
+                    active_remote.as_ref().unwrap(),
+                ));
+            }
+            None
+        }
         None if !use_farm && !skip_home => return Ok(None),
         None if skip_home => None,
         None => {
@@ -1476,10 +1601,11 @@ fn run_with_worker_retry(
     wait_for_worker: bool,
     mut ticket: Option<&mut WaitTicket>,
     extensions: &ba_protocol::farm::ext::ExtRunSpec,
-    scene_bytes: &[u8],
+    scene_bytes: Option<&[u8]>,
     bundle: Option<&Bundle>,
+    pin: Option<&RemoteScenePin>,
 ) -> Result<DispatchResult, CommandError> {
-    let forbid_local = skip_home || pinned_id.is_some();
+    let forbid_local = skip_home || pinned_id.is_some() || pin.is_some();
     let batch_stage = TempDir(unique_path(parent_dir, "pending"));
     std::fs::create_dir_all(batch_stage.path()).map_err(|e| {
         io_err(
@@ -1506,12 +1632,21 @@ fn run_with_worker_retry(
         }
         let remaining_frames: Vec<i32> = remaining_indices.iter().map(|&i| frames[i]).collect();
         let attempt_stage = TempDir(unique_path(parent_dir, "attempt"));
-        let mut lane = FarmLane::new(
-            eng,
-            recipe,
-            remaining_frames,
-            attempt_stage.path().to_owned(),
-        )?;
+        let mut lane = match pin {
+            Some(pin) => FarmLane::from_meta(
+                eng,
+                recipe,
+                remaining_frames,
+                attempt_stage.path().to_owned(),
+                &pin.meta,
+            )?,
+            None => FarmLane::new(
+                eng,
+                recipe,
+                remaining_frames,
+                attempt_stage.path().to_owned(),
+            )?,
+        };
         lane.bundle = bundle;
         lane.forbid_local = forbid_local;
         let spec = RunSpec {
@@ -1525,9 +1660,17 @@ fn run_with_worker_retry(
             extensions: extensions.clone(),
         };
         let waiter_id = ticket.as_deref().map(|t| t.id);
-        let run_res = render_plan::run_as_waiter(&spec, scene_bytes, &mut lane, waiter_id);
+        let run_res = match pin {
+            Some(pin) => render_plan::run_pinned(&spec, pin, &mut lane, waiter_id),
+            None => render_plan::run_as_waiter(
+                &spec,
+                scene_bytes.unwrap_or(&[]),
+                &mut lane,
+                waiter_id,
+            ),
+        };
         if forbid_local && lane.rendered_here {
-            return Err(if skip_home {
+            return Err(if skip_home || pin.is_some() {
                 cloud_only_error(
                     "local_render_forbidden",
                     Some("local Home frame was produced during a --cloud-only run"),
@@ -1580,6 +1723,14 @@ fn run_with_worker_retry(
             }
         };
         match outcome {
+            Outcome::Local(reason) if pin.is_some() => {
+                return Err(cloud_only_error(reason, None, Some(recipe.device)));
+            }
+            Outcome::HomeOnly(detail) if pin.is_some() => {
+                let reason = detail["reason"].as_str().unwrap_or("worker_unavailable");
+                let extra = detail["detail"].as_str();
+                return Err(cloud_only_error(reason, extra, Some(recipe.device)));
+            }
             Outcome::Local(reason) if pinned_id.is_some() => {
                 let worker_id = pinned_id.unwrap_or_default();
                 harvest_verified_frames(
@@ -1895,7 +2046,7 @@ fn wait_for_pinned_worker_idle(
 /// paths as `ExtSource` entries lets each session ship its own loaded extension
 /// build without requiring a redundant `--ext-source` flag. Explicit
 /// `--ext-source` overrides stay first and always win.
-pub(super) fn augment_ext_sources_from_session(
+pub(crate) fn augment_ext_sources_from_session(
     required: &[ba_protocol::farm::ext::ExtRequirement],
     explicit: &[ba_protocol::farm::ext::ExtSource],
     extensions_project: Option<&Path>,
@@ -1980,6 +2131,325 @@ fn check_extensions_for_targets(
     Ok(())
 }
 
+/// Fail-loud refusal when a session holds a remote-only pinned scene but the
+/// caller requested local rendering or did not enable any remote dispatch path.
+pub(super) fn remote_only_local_error(session: &str, pin: &RemoteScenePin) -> CommandError {
+    CommandError::new(
+        ErrorCode::InvalidState,
+        format!(
+            "Session '{}' holds a remote-only pinned scene (manifest {}, seeder {}); render with --provider ... --cloud-only (or --worker {}), or re-run with --pull-scene <path>.",
+            session,
+            pin.manifest_hex(),
+            pin.seeder_hex(),
+            pin.seeder_hex()
+        ),
+    )
+    .with_hint(
+        "Use --provider <provider> --cloud-only (or --worker <seeder>) to render against the pinned remote scene, or re-run the run with --pull-scene <path> to download it locally.",
+    )
+    .with_details(json!({
+        "reason": "remote_only_scene",
+        "manifest_sha256": pin.manifest_hex(),
+        "seeder": pin.seeder_hex(),
+    }))
+}
+
+/// Resolve the requested output format for a pinned remote scene and refuse
+/// explicit changes that the sealed scene cannot honour.
+pub(super) fn remote_file_format(
+    params: &serde_json::Value,
+    pin: &RemoteScenePin,
+) -> Result<ba_frames::FrameFormat, CommandError> {
+    let meta = &pin.meta;
+    let explicit = super::get_str(params, "file_format")?;
+    let format = match explicit {
+        Some(raw) => ba_frames::FrameFormat::parse(raw).map_err(|_| {
+            super::invalid(
+                format!("Unsupported file_format '{raw}'"),
+                "Use one of: PNG, OPEN_EXR, OPEN_EXR_MULTILAYER.",
+            )
+        })?,
+        None => ba_frames::FrameFormat::parse(&meta.file_format).map_err(|_| {
+            CommandError::new(
+                ErrorCode::InternalError,
+                format!(
+                    "Pinned remote scene has unsupported file_format '{}'",
+                    meta.file_format
+                ),
+            )
+        })?,
+    };
+    if format.as_str() != meta.file_format {
+        return Err(CommandError::new(
+            ErrorCode::InvalidState,
+            format!(
+                "Pinned remote scene '{}' was sealed with file_format {}, but this request passed '{}': file_format is baked into the sealed remote scene.",
+                pin.manifest_hex(),
+                meta.file_format,
+                format.as_str()
+            ),
+        )
+        .with_hint(
+            "Re-run the scene with `ba run ... --cloud-only --file_format <FORMAT>` or a warm edit `ba run - --session S ... --file_format <FORMAT>` so the sealed remote scene matches the requested format.",
+        )
+        .with_details(json!({
+            "reason": "remote_format_mismatch",
+            "sealed": meta.file_format.clone(),
+            "requested": format.as_str(),
+        })));
+    }
+    if let Err(reason) = sequence_profile_from_meta(meta) {
+        return Err(CommandError::new(
+            ErrorCode::InvalidState,
+            format!("Pinned remote scene has invalid output profile ({reason})"),
+        )
+        .with_hint(
+            "Re-seal the remote scene with 8- or 16-bit RGB/RGBA PNG or OPEN_EXR / OPEN_EXR_MULTILAYER output.",
+        )
+        .with_details(json!({"reason": reason})));
+    }
+    Ok(format)
+}
+
+/// Resolve `film_transparent` for a pinned remote scene, refusing explicit
+/// changes against the sealed metadata.
+pub(super) fn remote_film_transparent(
+    params: &serde_json::Value,
+    pin: &RemoteScenePin,
+) -> Result<bool, CommandError> {
+    let meta = &pin.meta;
+    if let Some(value) = super::get_bool(params, "film_transparent")?
+        && value != meta.film_transparent
+    {
+        return Err(CommandError::new(
+            ErrorCode::InvalidState,
+            format!(
+                "Pinned remote scene '{}' was sealed with film_transparent {}, but this request passed {}: film_transparent is baked into the sealed remote scene.",
+                pin.manifest_hex(),
+                meta.film_transparent,
+                value
+            ),
+        )
+        .with_hint(
+            "Re-run the scene with `ba run ... --cloud-only --film_transparent <true|false>` or a warm edit `ba run - --session S ... --film_transparent <true|false>` so the sealed remote scene matches the requested setting.",
+        )
+        .with_details(json!({
+            "reason": "remote_film_transparent_mismatch",
+            "sealed": meta.film_transparent,
+            "requested": value,
+        })));
+    }
+    Ok(meta.film_transparent)
+}
+
+/// Verify every requested frame has packed simulation data when the sealed
+/// remote scene carries a simulation bundle.
+pub(super) fn validate_remote_frames(
+    pin: &RemoteScenePin,
+    frames: &[i32],
+) -> Result<(), CommandError> {
+    let meta = &pin.meta;
+    if !meta.has_sim_bundle {
+        return Ok(());
+    }
+    let missing: Vec<i32> = frames
+        .iter()
+        .copied()
+        .filter(|f| !meta.packed_frames.contains(f))
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let list = missing
+        .iter()
+        .map(i32::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let packed = meta
+        .packed_frames
+        .iter()
+        .map(i32::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(CommandError::new(
+        ErrorCode::InvalidState,
+        format!(
+            "Pinned remote scene '{}' does not contain simulation data for frame(s) {list}; it was sealed with frames [{packed}].",
+            pin.manifest_hex()
+        ),
+    )
+    .with_hint(
+        "Re-run `ba run ... --cloud-only` (or a warm edit `ba run - --session S ...`) with --frame_start/--frame_end/--frames including the missing frame(s) so they are packed into the remote scene.",
+    )
+    .with_details(json!({
+        "reason": "remote_missing_frames",
+        "missing": missing,
+        "packed_frames": meta.packed_frames.clone(),
+    })))
+}
+
+fn pinned_config_error(
+    has_worker: bool,
+    skip_home: bool,
+    device: Device,
+    reason: &'static str,
+) -> CommandError {
+    if has_worker {
+        worker_error(json!({"reason": reason}))
+    } else if skip_home {
+        cloud_only_error(reason, None, Some(device))
+    } else {
+        CommandError::new(
+            ErrorCode::InvalidState,
+            format!(
+                "Pinned remote scene cannot be rendered: {}",
+                render_plan::skip_warning(reason)
+            ),
+        )
+        .with_hint("Fix the render settings or re-seal the scene with `ba run ... --cloud-only`.")
+        .with_details(json!({"reason": reason}))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_sequence_remote(
+    ctx: &CommandContext<'_>,
+    pin: &RemoteScenePin,
+    frames: &[i32],
+    [width, height, percentage]: [i32; 3],
+    samples: Option<i32>,
+    audio: Option<&Path>,
+    selector: Option<&str>,
+    wait_for_worker: bool,
+    ext_sources: &[ba_protocol::farm::ext::ExtSource],
+    bake_actors: bool,
+    report: &mut Report,
+) -> Result<SequenceFarm, CommandError> {
+    let session = &ctx.state.session_id;
+    let skip_home = render_plan::skip_home();
+    if selector.is_some_and(ba_protocol::farm::is_home) {
+        return Err(remote_only_local_error(session, pin));
+    }
+    if selector.is_none() && !skip_home && !ctx.config.farm {
+        return Err(remote_only_local_error(session, pin));
+    }
+    let (worker, wait_ticket) = if let Some(selector) = selector {
+        resolve_worker_waiting(selector, ctx.config.farm, wait_for_worker)?
+    } else {
+        if !ctx.config.farm && skip_home {
+            return Err(cloud_only_error("farm_disabled", None, Some(pin.meta.device)));
+        }
+        if !report.ready(session, Product::Sequence) {
+            let detail = report.ineligibility.clone().unwrap_or_else(|| {
+                json!({"reason": "broker_unavailable"})
+            });
+            if skip_home {
+                let reason = detail["reason"].as_str().unwrap_or("broker_unavailable");
+                return Err(cloud_only_error(reason, None, Some(pin.meta.device)));
+            }
+            return Err(worker_error(detail));
+        }
+        (None, None)
+    };
+    validate_remote_frames(pin, frames)?;
+    if pin.meta.engine != "CYCLES" {
+        return Err(pinned_config_error(
+            worker.is_some(),
+            skip_home,
+            pin.meta.device,
+            "not_cycles",
+        ));
+    }
+    let profile = sequence_profile_from_meta(&pin.meta).map_err(|reason| {
+        pinned_config_error(worker.is_some(), skip_home, pin.meta.device, reason)
+    })?;
+    let effective_samples = samples.unwrap_or(pin.meta.samples as i32);
+    let recipe = render_plan::recipe(
+        Product::Sequence,
+        pin.meta.device,
+        width,
+        height,
+        percentage,
+        effective_samples,
+    )
+    .ok_or_else(|| {
+        pinned_config_error(worker.is_some(), skip_home, pin.meta.device, "settings")
+    })?;
+    let required = if bake_actors {
+        Vec::new()
+    } else {
+        pin.meta.required_extensions.clone()
+    };
+    let resolved_ext_sources = augment_ext_sources_from_session(
+        &required,
+        ext_sources,
+        ctx.state.extensions_project.as_deref(),
+    );
+    if !required.is_empty() {
+        let targets: Vec<ba_protocol::farm::ext::ExtCaps> = if let Some(w) = &worker {
+            vec![ba_protocol::farm::ext::ExtCaps {
+                target: w.target.clone(),
+                has_blood: w.has_blood,
+                installed: w.extensions.clone(),
+            }]
+        } else {
+            roster()
+                .map(|r| {
+                    r.workers
+                        .into_iter()
+                        .map(|w| ba_protocol::farm::ext::ExtCaps {
+                            target: w.target,
+                            has_blood: w.has_blood,
+                            installed: w.extensions,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        check_extensions_for_targets(&required, &resolved_ext_sources, &targets)?;
+    }
+    let extensions = ba_protocol::farm::ext::ExtRunSpec {
+        required,
+        sources: resolved_ext_sources,
+        bake_actors,
+    };
+    let stage = TempDir(unique_path(&ctx.state.scratch_dir, "ba-farm-seq"));
+    std::fs::create_dir_all(stage.path()).map_err(|e| {
+        io_err(
+            format!("Cannot stage farm sequence: {e}"),
+            "Check the session scratch directory.",
+        )
+    })?;
+    let audio = audio
+        .map(|source| {
+            let file = stage.path().join("soundtrack");
+            std::fs::copy(source, &file).map_err(|e| {
+                io_err(
+                    format!("Cannot freeze the soundtrack: {e}"),
+                    "Check the audio file and scratch space.",
+                )
+            })?;
+            Ok::<_, CommandError>(file)
+        })
+        .transpose()?;
+    Ok(SequenceFarm {
+        worker,
+        scene: SequenceScene::Remote(Box::new(pin.clone())),
+        recipe,
+        format: profile.format(),
+        session: session.clone(),
+        stage,
+        audio,
+        batch: None,
+        mixed: false,
+        provenance: ba_frames::Provenance::Exact,
+        rendered_here: false,
+        skip_home,
+        wait_for_worker,
+        wait_ticket,
+        extensions,
+    })
+}
 #[allow(clippy::too_many_arguments)]
 pub(super) fn prepare_sequence(
     ctx: &CommandContext<'_>,
@@ -1993,6 +2463,22 @@ pub(super) fn prepare_sequence(
     bake_actors: bool,
     report: &mut Report,
 ) -> Result<Option<SequenceFarm>, CommandError> {
+    if let Some(pin) = ctx.state.active_remote_scene(ctx.engine).cloned() {
+        return prepare_sequence_remote(
+            ctx,
+            &pin,
+            frames,
+            [width, height, percentage],
+            samples,
+            audio,
+            selector,
+            wait_for_worker,
+            ext_sources,
+            bake_actors,
+            report,
+        )
+        .map(Some);
+    }
     let session = &ctx.state.session_id;
     let skip_home = render_plan::skip_home();
     let (worker, wait_ticket) = if let Some(selector) = selector {
@@ -2109,7 +2595,7 @@ pub(super) fn prepare_sequence(
         bake_actors,
         &mut report.warnings,
     ) {
-        Ok(Some(bytes)) => bytes,
+        Ok(Some(bytes)) => SequenceScene::Local(bytes),
         Ok(None) if worker.is_some() => {
             return Err(worker_error(json!({"reason":"scene_unavailable"})));
         }
@@ -2371,7 +2857,8 @@ pub(crate) fn run_sheet(
         wait_for_worker,
         wait_ticket.as_mut(),
         &extensions,
-        &scene,
+        Some(&scene[..]),
+        None,
         None,
     )? {
         DispatchResult::Local(reason) => {
@@ -2439,7 +2926,7 @@ pub(crate) fn run_sheet(
 
 /// Both products need live override rules, even when rendering on a warm
 /// replica. CPU Cycles bypasses the replica's author-side input checks.
-fn prepare_export(ctx: &CommandContext<'_>) -> Result<(), CommandError> {
+pub(crate) fn prepare_export(ctx: &CommandContext<'_>) -> Result<(), CommandError> {
     crate::render_flush::prepare(ctx.engine)?;
     if !ctx.state.render_replica
         && (std::env::var_os("BAKU_FARM_FLUID_ROOT").is_some()
@@ -2465,6 +2952,106 @@ fn seal(
 /// against the live session without saving `.sealed.blend`, copying assets,
 /// or contacting any cloud provider.
 #[allow(clippy::too_many_arguments)]
+fn preflight_refuse(reason: &'static str) -> CommandError {
+    let message = if reason == "cpu_only_device" {
+        "Farm preflight refused render (cpu_only_device): cloud GPU preset requires Cycles GPU, but this scene resolves to CPU".to_owned()
+    } else {
+        format!(
+            "Farm preflight refused render ({reason}): {}",
+            render_plan::skip_warning(reason)
+        )
+    };
+    let hint = if reason == "cpu_only_device" {
+        "Set scene.cycles.device = 'GPU' or pass --device GPU before renting cloud GPU workers."
+    } else if reason == "not_cycles" {
+        "Set scene.render.engine = 'CYCLES' or pass --engine CYCLES before renting cloud workers."
+    } else {
+        "Fix the scene or render parameters before renting cloud workers."
+    };
+    CommandError::new(ErrorCode::InvalidState, message)
+        .with_hint(hint)
+        .with_details(json!({"reason": reason}))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn preflight_sequence_remote(
+    ctx: &CommandContext<'_>,
+    pin: &RemoteScenePin,
+    frames: &[i32],
+    [width, height, percentage]: [i32; 3],
+    samples: Option<i32>,
+    require_gpu: bool,
+    cloud_only: bool,
+    selected_device: Option<Device>,
+    ext_sources: &[ba_protocol::farm::ext::ExtSource],
+    bake_actors: bool,
+    extra_targets: &[String],
+) -> Result<(Vec<String>, Device, [u32; 2], u32), CommandError> {
+    validate_remote_frames(pin, frames)?;
+    if !cloud_only && frames.len() < 2 {
+        return Err(preflight_refuse("single_frame"));
+    }
+    if pin.meta.engine != "CYCLES" {
+        return Err(preflight_refuse("not_cycles"));
+    }
+    sequence_profile_from_meta(&pin.meta).map_err(preflight_refuse)?;
+    let local_device = selected_device.unwrap_or(pin.meta.device);
+    if !cloud_only && require_gpu && local_device == Device::Cpu {
+        return Err(preflight_refuse("cpu_only_device"));
+    }
+    let recipe_device = if cloud_only && require_gpu && local_device == Device::Cpu {
+        Device::Optix
+    } else {
+        local_device
+    };
+    let recipe = render_plan::recipe(
+        Product::Sequence,
+        recipe_device,
+        width,
+        height,
+        percentage,
+        samples.unwrap_or(pin.meta.samples as i32),
+    )
+    .ok_or_else(|| preflight_refuse("settings"))?;
+    let [w, h] = recipe.dimensions().ok_or_else(|| preflight_refuse("settings"))?;
+    if !cloud_only && u64::from(w) * u64::from(h) < MIN_FARM_UNIT_PIXELS {
+        return Err(preflight_refuse("small"));
+    }
+    let required = if bake_actors {
+        Vec::new()
+    } else {
+        pin.meta.required_extensions.clone()
+    };
+    if !required.is_empty() {
+        let mut targets: Vec<ba_protocol::farm::ext::ExtCaps> = extra_targets
+            .iter()
+            .map(|t| ba_protocol::farm::ext::ExtCaps {
+                target: t.clone(),
+                has_blood: false,
+                installed: Vec::new(),
+            })
+            .collect();
+        if !cloud_only
+            && let Ok(r) = roster()
+        {
+            for w in r.workers {
+                targets.push(ba_protocol::farm::ext::ExtCaps {
+                    target: w.target,
+                    has_blood: w.has_blood,
+                    installed: w.extensions,
+                });
+            }
+        }
+        let resolved_ext_sources = augment_ext_sources_from_session(
+            &required,
+            ext_sources,
+            ctx.state.extensions_project.as_deref(),
+        );
+        check_extensions_for_targets(&required, &resolved_ext_sources, &targets)?;
+    }
+    Ok((pin.meta.warnings.clone(), local_device, [w, h], recipe.samples))
+}
+#[allow(clippy::too_many_arguments)]
 pub(super) fn preflight_sequence(
     ctx: &CommandContext<'_>,
     frames: &[i32],
@@ -2477,6 +3064,21 @@ pub(super) fn preflight_sequence(
     bake_actors: bool,
     extra_targets: &[String],
 ) -> Result<(Vec<String>, Device, [u32; 2], u32), CommandError> {
+    if let Some(pin) = ctx.state.active_remote_scene(ctx.engine).cloned() {
+        return preflight_sequence_remote(
+            ctx,
+            &pin,
+            frames,
+            [width, height, percentage],
+            samples,
+            require_gpu,
+            cloud_only,
+            selected_device,
+            ext_sources,
+            bake_actors,
+            extra_targets,
+        );
+    }
     let eng: &NativeEngine = ctx.engine;
     let check_recipe = || -> Result<(Recipe, Device, [u32; 2]), &'static str> {
         if !cloud_only && frames.len() < 2 {

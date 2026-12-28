@@ -488,6 +488,38 @@ pub enum Message {
         logical_bytes: u64,
         expires_ms: u32,
     },
+    /// In-DC remote Blood execution against an uploaded BRRB0001 bundle.
+    RemoteRun {
+        run: Id,
+        offer: Id,
+        manifest_sha256: Hash,
+        manifest_len: u64,
+        logical_bytes: u64,
+    },
+    /// Remote run result descriptor (BRRR0001 payload follows via Receive).
+    RemoteRunDone {
+        offer: Id,
+        len: u64,
+        sha256: Hash,
+        chunk_table_root: Hash,
+    },
+    /// Explicit --pull-scene request for a pinned remote CAS manifest.
+    PullScene {
+        run: Id,
+        offer: Id,
+        manifest_sha256: Hash,
+        manifest_len: u64,
+    },
+    /// Render offer whose scene bytes live only on remote worker CAS/P2P.
+    OfferRemote {
+        run: Id,
+        offer: Id,
+        manifest_sha256: Hash,
+        manifest_len: u64,
+        recipe_sha256: Hash,
+        logical_bytes: u64,
+        expires_ms: u32,
+    },
     Capacity {
         offer: Id,
         quota: bool,
@@ -647,6 +679,10 @@ impl Message {
             Self::SeedCredit { .. } => 40,
             Self::SeedBudget { .. } => 41,
             Self::SeedFallback { .. } => 42,
+            Self::RemoteRun { .. } => 43,
+            Self::RemoteRunDone { .. } => 44,
+            Self::PullScene { .. } => 45,
+            Self::OfferRemote { .. } => 46,
         }
     }
 
@@ -700,6 +736,10 @@ pub fn tag_name(tag: u8) -> Option<&'static str> {
         40 => "SeedCredit",
         41 => "SeedBudget",
         42 => "SeedFallback",
+        43 => "RemoteRun",
+        44 => "RemoteRunDone",
+        45 => "PullScene",
+        46 => "OfferRemote",
         _ => return None,
     })
 }
@@ -1080,9 +1120,28 @@ fn validate(msg: &Message) -> Result<()> {
                 );
             }
         }
-        Message::Offer { manifest_len, .. } => {
+        Message::Offer { manifest_len, .. }
+        | Message::OfferRemote { manifest_len, .. }
+        | Message::PullScene { manifest_len, .. } => {
             if *manifest_len == 0 {
                 bail!("offer with an empty manifest");
+            }
+        }
+        Message::RemoteRun {
+            manifest_len,
+            logical_bytes,
+            ..
+        } => {
+            if *manifest_len == 0 {
+                bail!("remote run with an empty manifest");
+            }
+            if *logical_bytes == 0 {
+                bail!("remote run with an empty payload");
+            }
+        }
+        Message::RemoteRunDone { len, .. } => {
+            if *len == 0 {
+                bail!("remote run result without bytes");
             }
         }
         Message::Need { indices, .. } | Message::Receive { indices, .. } => {
@@ -1411,6 +1470,58 @@ fn encode_body(msg: &Message) -> Result<Vec<u8>> {
             e.u64v(*logical_bytes);
             e.u32v(*expires_ms);
         }
+        Message::OfferRemote {
+            run,
+            offer,
+            manifest_sha256,
+            manifest_len,
+            recipe_sha256,
+            logical_bytes,
+            expires_ms,
+        } => {
+            e.raw(run);
+            e.raw(offer);
+            e.raw(manifest_sha256);
+            e.u64v(*manifest_len);
+            e.raw(recipe_sha256);
+            e.u64v(*logical_bytes);
+            e.u32v(*expires_ms);
+        }
+        Message::RemoteRun {
+            run,
+            offer,
+            manifest_sha256,
+            manifest_len,
+            logical_bytes,
+        } => {
+            e.raw(run);
+            e.raw(offer);
+            e.raw(manifest_sha256);
+            e.u64v(*manifest_len);
+            e.u64v(*logical_bytes);
+        }
+        Message::RemoteRunDone {
+            offer,
+            len,
+            sha256,
+            chunk_table_root,
+        } => {
+            e.raw(offer);
+            e.u64v(*len);
+            e.raw(sha256);
+            e.raw(chunk_table_root);
+        }
+        Message::PullScene {
+            run,
+            offer,
+            manifest_sha256,
+            manifest_len,
+        } => {
+            e.raw(run);
+            e.raw(offer);
+            e.raw(manifest_sha256);
+            e.u64v(*manifest_len);
+        }
         Message::Capacity {
             offer,
             quota,
@@ -1669,6 +1780,34 @@ fn decode_body(tag: u8, body: &[u8]) -> Result<Message> {
             reason: *SeedFailure::ALL
                 .get(d.u32v()? as usize)
                 .context("invalid fallback")?,
+        },
+        43 => Message::RemoteRun {
+            run: d.id()?,
+            offer: d.id()?,
+            manifest_sha256: d.hash()?,
+            manifest_len: d.u64v()?,
+            logical_bytes: d.u64v()?,
+        },
+        44 => Message::RemoteRunDone {
+            offer: d.id()?,
+            len: d.u64v()?,
+            sha256: d.hash()?,
+            chunk_table_root: d.hash()?,
+        },
+        45 => Message::PullScene {
+            run: d.id()?,
+            offer: d.id()?,
+            manifest_sha256: d.hash()?,
+            manifest_len: d.u64v()?,
+        },
+        46 => Message::OfferRemote {
+            run: d.id()?,
+            offer: d.id()?,
+            manifest_sha256: d.hash()?,
+            manifest_len: d.u64v()?,
+            recipe_sha256: d.hash()?,
+            logical_bytes: d.u64v()?,
+            expires_ms: d.u32v()?,
         },
         10 => Message::Ready {
             lane: d.byte()?,
@@ -2280,6 +2419,34 @@ mod tests {
                 logical_bytes: 6_442_450_944,
                 expires_ms: 120_000,
             },
+            Message::RemoteRun {
+                run: id(8),
+                offer: id(9),
+                manifest_sha256: hash(10),
+                manifest_len: 12_345,
+                logical_bytes: 6_442_450_944,
+            },
+            Message::RemoteRunDone {
+                offer: id(9),
+                len: 4096,
+                sha256: hash(10),
+                chunk_table_root: hash(11),
+            },
+            Message::PullScene {
+                run: id(8),
+                offer: id(9),
+                manifest_sha256: hash(10),
+                manifest_len: 12_345,
+            },
+            Message::OfferRemote {
+                run: id(8),
+                offer: id(9),
+                manifest_sha256: hash(10),
+                manifest_len: 12_345,
+                recipe_sha256: hash(11),
+                logical_bytes: 6_442_450_944,
+                expires_ms: 120_000,
+            },
             Message::Decline {
                 offer: id(12),
                 reason: AbiMismatch,
@@ -2475,10 +2642,10 @@ mod tests {
             seen.push(tag);
         }
         seen.sort_unstable();
-        assert_eq!(seen, (1..=42).filter(|tag| *tag != 9).collect::<Vec<u8>>());
+        assert_eq!(seen, (1..=46).filter(|tag| *tag != 9).collect::<Vec<u8>>());
         assert_eq!(tag_name(0), None);
         assert_eq!(tag_name(9), None);
-        assert_eq!(tag_name(43), None);
+        assert_eq!(tag_name(47), None);
     }
 
     #[test]

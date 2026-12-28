@@ -113,6 +113,7 @@ pub fn is_farm_flag(arg: str) -> bool {
         || arg == "--farm-worker"
         || arg == "--farm-admin"
         || arg == "--render-child"
+        || arg == "--remote-run-child"
         || arg == "--farm-verify"
 }
 
