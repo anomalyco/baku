@@ -5,7 +5,7 @@
 //! 100% zero JSON on the wire or hot path. 100% domain-agnostic.
 
 use super::Shared;
-use ba_ext::native_v2::encode_ext_list_v2;
+use ba_ext::native_v2::{NativeExtError, encode_ext_list_v2};
 use ba_ffi::ext::native_ext_registry;
 use ba_ui_rpc::bku2::{self, ActorRole, ExtStateSyncEntry, Frame, StateFrame, Topic};
 
@@ -43,6 +43,18 @@ pub(crate) struct ExtV2RpcReply {
     pub rev: u64,
     pub value: Vec<u8>,
     pub state_broadcast: Option<ExtStateSyncEntry>,
+}
+
+/// Render a native extension failure without hiding a trap's target/code/detail.
+fn ext_error_text(error: NativeExtError) -> String {
+    match error {
+        NativeExtError::Trapped {
+            target,
+            code,
+            detail,
+        } => format!("extension call '{target}' trapped (code {code}): {detail}"),
+        other => other.to_string(),
+    }
 }
 
 /// Broadcast a binary `Topic::ExtState` update to every subscribed `BKU2` peer.
@@ -150,7 +162,7 @@ pub(crate) fn execute_on_actor(
                 Ok(resp) => resp,
                 Err(e) => {
                     let _ = engine.restore(&engine_cp);
-                    return Err(("EXT_CALL_FAILED".to_owned(), e.to_string()));
+                    return Err(("EXT_CALL_FAILED".to_owned(), ext_error_text(e)));
                 }
             };
             if (edited || engine.is_dirty())
@@ -182,7 +194,7 @@ pub(crate) fn execute_on_actor(
             };
             let bpn2 = reg
                 .build_panel(&panel_id, &slot_bytes)
-                .map_err(|e| ("EXT_PANEL_FAILED".to_owned(), e.to_string()))?;
+                .map_err(|e| ("EXT_PANEL_FAILED".to_owned(), ext_error_text(e)))?;
             Ok(ExtV2RpcReply {
                 rev: state.command_count,
                 value: bpn2,
@@ -211,7 +223,7 @@ pub(crate) fn execute_on_actor(
             if !event.is_empty() {
                 updated_state = reg
                     .overlay_event(&overlay_id, &slot_bytes, &event)
-                    .map_err(|e| ("EXT_OVERLAY_EVENT_FAILED".to_owned(), e.to_string()))?;
+                    .map_err(|e| ("EXT_OVERLAY_EVENT_FAILED".to_owned(), ext_error_text(e)))?;
                 if !updated_state.is_empty() {
                     if let Some(ref sid) = slot_id {
                         let hash = ba_commands::handlers::ext_v2::write_engine_state_slot(
@@ -233,7 +245,7 @@ pub(crate) fn execute_on_actor(
             }
             let bov1 = reg
                 .build_overlay(&overlay_id, &slot_bytes, frame)
-                .map_err(|e| ("EXT_OVERLAY_FAILED".to_owned(), e.to_string()))?;
+                .map_err(|e| ("EXT_OVERLAY_FAILED".to_owned(), ext_error_text(e)))?;
             Ok(ExtV2RpcReply {
                 rev: state.command_count,
                 value: bku2::encode_ext_overlay_v2_reply(&bov1, &updated_state),

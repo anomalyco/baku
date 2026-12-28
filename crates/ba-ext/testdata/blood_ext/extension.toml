@@ -1,0 +1,25 @@
+[extension]
+schema = "baku.extension/2"
+id = "test.blood_ext"
+version = "1.0.0"
+name = "Pure Blood Test Extension"
+summary = "Pure-Blood native extension fixture covering every ba-ext hook."
+
+[native]
+abi_version = 3
+library = "blood_ext"
+
+[capabilities]
+ops = [
+    "test.blood_ext.echo",
+    "test.blood_ext.assets",
+    "test.blood_ext.lib_path",
+    "test.blood_ext.counter",
+    "test.blood_ext.gpu_probe",
+    "test.blood_ext.fail",
+    "test.blood_ext.trap",
+]
+state_slots = ["test.blood_ext.slot"]
+evaluators = ["test.blood_ext.eval"]
+panels = ["test.blood_ext.panel"]
+overlays = ["test.blood_ext.overlay"]

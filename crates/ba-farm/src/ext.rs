@@ -11,9 +11,9 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use ba_ext::native_v2::{
-    NativeExtManifest, blood_entry_for_dir, discover_manifests, parse_manifest_toml,
-    probe_library_loadable, resolve_library_path_for_target, target_dll_affixes,
-    target_lib_filenames,
+    BA_EXT_ABI_VERSION, BA_EXT_BLOOD_ABI_VERSION, NativeExtManifest, blood_entry_for_dir,
+    discover_manifests, parse_manifest_toml, probe_library_loadable,
+    resolve_library_path_for_target, target_dll_affixes, target_lib_filenames,
 };
 pub use ba_protocol::farm::ext::{
     ExtCaps, ExtProvenance, ExtRequirement, ExtRunSpec, ExtSource, ExtSourcesConfig, InstalledExt,
@@ -142,8 +142,8 @@ impl std::fmt::Display for MissingExtensionsError {
 impl std::error::Error for MissingExtensionsError {}
 
 /// Discover this host's advertised [`ExtCaps`] (target triple, `blood` compiler
-/// availability, and installed native v2 extensions with full-bundle `BAEXTB01`
-/// BLAKE3 content digests matching [`pack_binary_dir`]).
+/// availability, and installed native ABI v2/v3 extensions with full-bundle
+/// `BAEXTB01` BLAKE3 content digests matching [`pack_binary_dir`]).
 pub fn discover_host_caps(extra_dirs: &[PathBuf]) -> ExtCaps {
     let host_target = host_target_triple();
     let (manifests, _) = discover_manifests(extra_dirs, None);
@@ -164,7 +164,7 @@ pub fn discover_host_caps(extra_dirs: &[PathBuf]) -> ExtCaps {
     installed.sort_by(|a, b| a.id.cmp(&b.id));
     ExtCaps {
         target: host_target,
-        has_blood: is_blood_available(),
+        has_blood: locate_blood_binary().is_some(),
         installed,
     }
 }
@@ -446,6 +446,23 @@ fn hash_bundle_files(
 
 type BundleFiles = BTreeMap<String, (PathBuf, u32)>;
 
+/// Accept both the legacy `ba_ext_init` ABI (v2) and the pure-Blood
+/// `ba_ext_init_blood` ABI (v3) for farm bundling/compilation.
+fn ensure_supported_manifest_abi(manifest: &NativeExtManifest) -> Result<()> {
+    ensure!(
+        matches!(
+            manifest.abi_version,
+            BA_EXT_ABI_VERSION | BA_EXT_BLOOD_ABI_VERSION
+        ),
+        "extension '{}' declares unsupported native ABI version {} (supported: legacy {} / pure-Blood {})",
+        manifest.id,
+        manifest.abi_version,
+        BA_EXT_ABI_VERSION,
+        BA_EXT_BLOOD_ABI_VERSION
+    );
+    Ok(())
+}
+
 fn collect_binary_dir_files(
     root: &Path,
     target: &str,
@@ -456,6 +473,7 @@ fn collect_binary_dir_files(
     ensure_manifest_confined(&canonical_root, &manifest_path)?;
     let manifest = parse_manifest_toml(&manifest_path)
         .with_context(|| format!("parsing {}", manifest_path.display()))?;
+    ensure_supported_manifest_abi(&manifest)?;
     let (_, lib_ext) =
         target_dll_affixes(target).with_context(|| format!("unsupported target '{target}'"))?;
     let lib_path = resolve_library_path_for_target(
@@ -535,7 +553,7 @@ pub fn hash_binary_dir(root: &Path, target: &str, allow_generic: bool) -> Result
     )
 }
 
-/// Pack a prebuilt native v2 extension directory for `target` into a
+/// Pack a prebuilt native ABI v2/v3 extension directory for `target` into a
 /// deterministic, BLAKE3-hashed `BAEXTB01` binary bundle.
 pub fn pack_binary_dir(root: &Path, target: &str, allow_generic: bool) -> Result<PackedBundle> {
     let (manifest, files) = collect_binary_dir_files(root, target, allow_generic)?;
@@ -556,6 +574,7 @@ pub fn pack_source_dir(root: &Path) -> Result<PackedBundle> {
     ensure_manifest_confined(&canonical_root, &manifest_path)?;
     let manifest = parse_manifest_toml(&manifest_path)
         .with_context(|| format!("parsing {}", manifest_path.display()))?;
+    ensure_supported_manifest_abi(&manifest)?;
     ensure!(
         blood_entry_for_dir(&manifest.root_dir, &manifest).is_some(),
         "no Blood source entry (package.blood / lib.blood / main.blood) under {}",
@@ -815,6 +834,7 @@ pub fn unpack_and_cache(
         );
         let manifest = parse_manifest_toml(&manifest_path)
             .with_context(|| format!("parsing {}", manifest_path.display()))?;
+        ensure_supported_manifest_abi(&manifest)?;
         let host_target = host_target_triple();
         let host_abi = host_target_abi();
 
@@ -912,14 +932,15 @@ pub fn unpack_and_cache(
 }
 
 /// Probe whether a shared library can be loaded on this host without calling
-/// `ba_ext_init`, returning the full unredacted dynamic-linker error on failure.
+/// `ba_ext_init` or `ba_ext_init_blood`, returning the full unredacted
+/// dynamic-linker error on failure.
 pub fn probe_shared_library(path: &Path) -> std::result::Result<(), String> {
     probe_library_loadable(path)
 }
 
 /// Extract `(has_entry, package_name)` from a `package.blood` manifest at
-/// top-level `Package { ... }` brace depth. Blood 0.0.23 requires passing the
-/// package name as `blood build <name>` when `package.blood` omits `entry:`.
+/// top-level `Package { ... }` brace depth. Blood 0.0.25 builds cdylibs by
+/// package name (`blood build <name> --emit cdylib`), regardless of `entry:`.
 fn parse_blood_package_header(text: &str) -> (bool, Option<String>) {
     let mut depth = 0usize;
     let mut has_entry = false;
@@ -972,25 +993,49 @@ pub fn compile_blood_source(ext_dir: &Path) -> Result<PathBuf> {
     compile_blood_source_in(ext_dir, None)
 }
 
+/// Locate a Blood compiler, honoring `BLOOD_BIN` before the shared
+/// `BLOOD`/`PATH` lookup.
+fn locate_blood_binary() -> Option<PathBuf> {
+    if let Some(explicit) = std::env::var_os("BLOOD_BIN").filter(|v| !v.is_empty()) {
+        let p = PathBuf::from(explicit);
+        if let Ok(meta) = fs::metadata(&p)
+            && meta.is_file()
+        {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if meta.permissions().mode() & 0o111 == 0 {
+                    return find_blood_binary();
+                }
+            }
+            return Some(p);
+        }
+    }
+    find_blood_binary()
+}
+
 fn compile_blood_source_in(ext_dir: &Path, cache_root: Option<&Path>) -> Result<PathBuf> {
-    let blood = find_blood_binary().with_context(|| {
+    let manifest_path = ext_dir.join("extension.toml");
+    let manifest = parse_manifest_toml(&manifest_path)?;
+    ensure_supported_manifest_abi(&manifest)?;
+    let root = manifest.root_dir.clone();
+    let blood = locate_blood_binary().with_context(|| {
         format!(
             "cannot compile Blood source extension at {}: `blood` compiler is not installed on {}",
-            ext_dir.display(),
+            root.display(),
             host_target_abi()
         )
     })?;
-    let manifest = parse_manifest_toml(&ext_dir.join("extension.toml"))?;
-    let entry = blood_entry_for_dir(ext_dir, &manifest).with_context(|| {
+    let entry = blood_entry_for_dir(&root, &manifest).with_context(|| {
         format!(
             "extension '{}' has no Blood entry point under {}",
             manifest.id,
-            ext_dir.display()
+            root.display()
         )
     })?;
     let target = host_target_triple();
     let out_lib = if manifest.library_name.contains('/') || manifest.library_name.contains('\\') {
-        ext_dir.join(validate_rel_path(
+        root.join(validate_rel_path(
             &manifest.library_name.replace('\\', "/"),
         )?)
     } else {
@@ -998,7 +1043,7 @@ fn compile_blood_source_in(ext_dir: &Path, cache_root: Option<&Path>) -> Result<
             .into_iter()
             .next()
             .with_context(|| format!("unsupported host target '{target}'"))?;
-        ext_dir.join("lib").join(&target).join(fname)
+        root.join("lib").join(&target).join(fname)
     };
     if let Some(parent) = out_lib.parent() {
         fs::create_dir_all(parent)?;
@@ -1006,19 +1051,24 @@ fn compile_blood_source_in(ext_dir: &Path, cache_root: Option<&Path>) -> Result<
     let mut cmd = Command::new(&blood);
     cmd.args(["--no-color", "build"]);
     if entry.file_name().and_then(|n| n.to_str()) == Some("package.blood") {
-        cmd.current_dir(entry.parent().unwrap_or(ext_dir));
+        cmd.current_dir(entry.parent().unwrap_or(&root));
         let pkg_text =
             fs::read_to_string(&entry).with_context(|| format!("reading {}", entry.display()))?;
-        let (has_entry, pkg_name) = parse_blood_package_header(&pkg_text);
-        if !has_entry {
-            if let Some(name) = pkg_name {
-                cmd.arg(name);
-            } else if let Some(spec) = &manifest.blood_package {
-                cmd.arg(&spec.package_name);
-            }
+        let (_has_entry, pkg_name) = parse_blood_package_header(&pkg_text);
+        if let Some(name) = pkg_name
+            .as_deref()
+            .or_else(|| {
+                manifest
+                    .blood_package
+                    .as_ref()
+                    .map(|spec| spec.package_name.as_str())
+            })
+            .filter(|name| !name.is_empty())
+        {
+            cmd.arg(name);
         }
     } else {
-        cmd.current_dir(ext_dir).arg(&entry);
+        cmd.current_dir(&root).arg(&entry);
     }
     cmd.args(["--release", "--emit", "cdylib", "-o"])
         .arg(&out_lib);
@@ -1033,6 +1083,7 @@ fn compile_blood_source_in(ext_dir: &Path, cache_root: Option<&Path>) -> Result<
                 // Blood refuses cache directories writable by group or others.
                 let _ = fs::set_permissions(&blood_cache, fs::Permissions::from_mode(0o700));
             }
+            let blood_cache = fs::canonicalize(&blood_cache).unwrap_or(blood_cache);
             cmd.env("BLOOD_CACHE_DIR", blood_cache);
         }
     }

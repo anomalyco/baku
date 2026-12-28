@@ -6,7 +6,7 @@
 
 use crate::HandlerRegistry;
 use ba_core::dom::{Kind, NativeEngine};
-use ba_ext::native_v2::NativeExtInfo;
+use ba_ext::native_v2::{NativeExtError, NativeExtInfo};
 use ba_ffi::ext::native_ext_registry;
 use ba_ffi::host::ext_state_idprop_key;
 use ba_protocol::{CommandError, ErrorCode};
@@ -54,6 +54,22 @@ fn ext_info_json(info: &NativeExtInfo) -> Value {
     })
 }
 
+/// Map a native extension failure to a command error without losing trap details
+/// or leaving the shared registry locked/poisoned for later requests.
+fn ext_error(error: NativeExtError) -> CommandError {
+    match error {
+        NativeExtError::Trapped {
+            target,
+            code,
+            detail,
+        } => CommandError::new(
+            ErrorCode::InvalidState,
+            format!("extension call '{target}' trapped (code {code}): {detail}"),
+        ),
+        other => CommandError::new(ErrorCode::InvalidState, other.to_string()),
+    }
+}
+
 /// Ensure installed native v2 extensions from default search paths (+ optional project dir)
 /// are loaded into the shared registry. Returns any load/ABI errors explicitly.
 pub fn ensure_discovered(
@@ -64,7 +80,7 @@ pub fn ensure_discovered(
     let host_api = ba_ffi::ba_host_api().cast();
     let (_loaded, errors) = unsafe { reg.discover_and_load(extra_dirs, project_dir, host_api) };
     if let Some(first) = errors.into_iter().next() {
-        return Err(CommandError::new(ErrorCode::InvalidState, first.to_string()));
+        return Err(ext_error(first));
     }
     Ok(reg.list())
 }
@@ -236,7 +252,7 @@ pub fn register(reg: &mut HandlerRegistry) {
         let registry = native_ext_registry();
         let host_api = ba_ffi::ba_host_api().cast();
         let info = unsafe { registry.load_path(Path::new(path), host_api) }
-            .map_err(|e| CommandError::new(ErrorCode::InvalidState, e.to_string()))?;
+            .map_err(ext_error)?;
         Ok(ext_info_json(&info))
     });
 
@@ -273,7 +289,7 @@ pub fn register(reg: &mut HandlerRegistry) {
             Ok(resp) => resp,
             Err(e) => {
                 let _ = ctx.engine.restore(&engine_cp);
-                return Err(CommandError::new(ErrorCode::InvalidState, e.to_string()));
+                return Err(ext_error(e));
             }
         };
         if (edited || ctx.engine.is_dirty())
@@ -368,7 +384,7 @@ pub fn register(reg: &mut HandlerRegistry) {
         };
         let bpn2 = registry
             .build_panel(panel_id, &slot_bytes)
-            .map_err(|e| CommandError::new(ErrorCode::InvalidState, e.to_string()))?;
+            .map_err(ext_error)?;
         Ok(json!({
             "panel_id": panel_id,
             "byte_len": bpn2.len(),
@@ -400,7 +416,7 @@ pub fn register(reg: &mut HandlerRegistry) {
         };
         let bov1 = registry
             .build_overlay(overlay_id, &slot_bytes, frame)
-            .map_err(|e| CommandError::new(ErrorCode::InvalidState, e.to_string()))?;
+            .map_err(ext_error)?;
         Ok(json!({
             "overlay_id": overlay_id,
             "byte_len": bov1.len(),
@@ -422,7 +438,7 @@ pub fn register(reg: &mut HandlerRegistry) {
         let registry = native_ext_registry();
         let bev2 = registry
             .eval(eval_id, &slot_bytes, frame, &inputs)
-            .map_err(|e| CommandError::new(ErrorCode::InvalidState, e.to_string()))?;
+            .map_err(ext_error)?;
         Ok(json!({
             "eval_id": eval_id,
             "byte_len": bev2.len(),
