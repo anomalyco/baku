@@ -193,6 +193,8 @@ pub struct Simulation {
     /// Vertex of the solver for every vertex given, and back for targets.
     vertex_of: Vec<u32>,
     target_of: Vec<u32>,
+    /// Solver vertices pinned only because all their triangles are slivers.
+    sliver_only: Vec<bool>,
     masses: Vec<f32>,
     /// Per seam pair of all garments.
     closed: Vec<bool>,
@@ -406,6 +408,7 @@ impl Simulation {
             ranges: ranges.collect(),
             vertex_of: assembly.vertex_of.clone(),
             target_of: assembly.target_of.clone(),
+            sliver_only: assembly.sliver_only.clone(),
             masses: assembly.inverse_mass.iter().map(|w| 1. / w).collect(),
             closed,
             seams: assembly.seams.clone(),
@@ -898,6 +901,63 @@ impl Simulation {
         }
     }
 
+    /// For every vertex in given numbering, whether it was pinned only because
+    /// all its triangles are slivers (not because the caller pinned it).
+    pub fn pinned_slivers(&self) -> Vec<bool> {
+        self.vertex_of
+            .iter()
+            .map(|&v| self.sliver_only.get(v as usize).copied().unwrap_or(false))
+            .collect()
+    }
+
+    /// Current vertices of all garments in the world, in their given numbering.
+    pub fn positions(&self) -> Vec<Point> {
+        self.vertex_of
+            .iter()
+            .map(|&i| {
+                let [x, y, z, _] = self.last[i as usize];
+                [x, y, z]
+            })
+            .collect()
+    }
+
+    /// Advances until the cloth comes to rest or `max_steps` frames have run.
+    ///
+    /// Runs up to `max_steps` calls to [`Self::advance`] with the same `frame`,
+    /// stopping early once the peak per-vertex displacement of a step falls
+    /// below `max_disp_m`. Returns the last positions and the number of steps
+    /// actually run.
+    pub fn settle(
+        &mut self,
+        frame: &Frame,
+        max_steps: u32,
+        max_disp_m: f32,
+    ) -> Result<(Vec<Point>, u32)> {
+        if !max_disp_m.is_finite() || max_disp_m < 0. {
+            return Err("settle tolerance must be finite and non-negative".into());
+        }
+        let mut points = self.positions();
+        let mut steps = 0u32;
+        for _ in 0..max_steps {
+            let next = self.advance(frame)?;
+            let peak = next
+                .iter()
+                .zip(&points)
+                .map(|(a, b)| {
+                    let dx = a[0] - b[0];
+                    let dy = a[1] - b[1];
+                    let dz = a[2] - b[2];
+                    (dx * dx + dy * dy + dz * dz).sqrt()
+                })
+                .fold(0f32, f32::max);
+            points = next;
+            steps += 1;
+            if peak < max_disp_m {
+                break;
+            }
+        }
+        Ok((points, steps))
+    }
     /// Seam pairs that have not closed yet, as vertices of all garments in order.
     pub fn open_seams(&self) -> Vec<[u32; 2]> {
         let mut given = vec![0; self.core.vertices];

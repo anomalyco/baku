@@ -60,6 +60,34 @@ struct FreeVert {
     region: u32,
 }
 
+const MAX_PROJECTION_ITERS: usize = 256;
+
+#[inline]
+fn prepare_plane(plane_n: Vec3, plane_w: f32) -> (Vec3, f32, f32) {
+    let len2 = plane_n.length_squared();
+    if len2 > 0. && len2.is_finite() {
+        return (plane_n, plane_w, len2);
+    }
+    if !plane_n.is_finite() || plane_n == Vec3::ZERO {
+        return (plane_n, plane_w, len2);
+    }
+    let nx = f64::from(plane_n.x);
+    let ny = f64::from(plane_n.y);
+    let nz = f64::from(plane_n.z);
+    let l2 = nx * nx + ny * ny + nz * nz;
+    if !(l2 > 0. && l2.is_finite()) {
+        return (plane_n, plane_w, len2);
+    }
+    let l = l2.sqrt();
+    let u = Vec3::from([(nx / l) as f32, (ny / l) as f32, (nz / l) as f32]);
+    let w = (f64::from(plane_w) / l) as f32;
+    if u.is_finite() && u != Vec3::ZERO && w.is_finite() {
+        (u, w, u.length_squared())
+    } else {
+        (plane_n, plane_w, len2)
+    }
+}
+
 #[derive(Default)]
 struct Scratch {
     rest: Vec<Vec3>,
@@ -88,9 +116,43 @@ fn contact(
     plane_len2: f32,
     cap_ids: &[u32],
     caps: &[PreparedCapsule],
-) -> Vec3 {
+) -> Result<Vec3> {
+    if !p.is_finite() {
+        return Err("nonfinite embedded skin".into());
+    }
     if plane_len2 > 0. && plane_len2.is_finite() {
-        p += plane_n * ((plane_w - plane_n.dot(p)).max(0.) / plane_len2);
+        let pen = plane_w - plane_n.dot(p);
+        if pen > 0. {
+            let corr = pen / plane_len2;
+            let q = p + plane_n * corr;
+            if corr.is_finite() && q.is_finite() {
+                p = q;
+            } else {
+                // Scale-invariant fallback on a very small or very large plane
+                // normal so contact still resolves without non-finite points.
+                let nx = f64::from(plane_n.x);
+                let ny = f64::from(plane_n.y);
+                let nz = f64::from(plane_n.z);
+                let px = f64::from(p.x);
+                let py = f64::from(p.y);
+                let pz = f64::from(p.z);
+                let len2 = nx * nx + ny * ny + nz * nz;
+                let gap = f64::from(plane_w) - (nx * px + ny * py + nz * pz);
+                if !(len2 > 0. && len2.is_finite() && gap > 0. && gap.is_finite()) {
+                    return Err("nonfinite skin contact".into());
+                }
+                let scale = gap / len2;
+                let q = Vec3::from([
+                    (px + nx * scale) as f32,
+                    (py + ny * scale) as f32,
+                    (pz + nz * scale) as f32,
+                ]);
+                if !q.is_finite() {
+                    return Err("nonfinite skin contact".into());
+                }
+                p = q;
+            }
+        }
     }
     for &ci in cap_ids {
         let cap = &caps[ci as usize];
@@ -98,22 +160,36 @@ fn contact(
             continue;
         }
         let t = if cap.ab_len2 > 0. {
-            ((p - cap.a).dot(cap.ab) / cap.ab_len2).clamp(0., 1.)
+            let t = (p - cap.a).dot(cap.ab) / cap.ab_len2;
+            if t.is_finite() { t.clamp(0., 1.) } else { 0. }
         } else {
             0.
         };
         let origin = cap.a + t * cap.ab;
+        if !origin.is_finite() {
+            return Err("nonfinite skin contact".into());
+        }
         let d = p - origin;
+        if !d.is_finite() {
+            return Err("nonfinite skin contact".into());
+        }
         if d.length_squared() < cap.r2 {
             let dir = d.try_normalize().unwrap_or_else(|| {
                 cap.ab
                     .try_normalize()
                     .map_or(Vec3::X, |u| u.any_orthonormal_vector())
             });
-            p = origin + cap.radius * dir;
+            if !dir.is_finite() {
+                return Err("nonfinite skin contact".into());
+            }
+            let q = origin + cap.radius * dir;
+            if !q.is_finite() {
+                return Err("nonfinite skin contact".into());
+            }
+            p = q;
         }
     }
-    p
+    Ok(p)
 }
 
 fn run(
@@ -139,16 +215,29 @@ fn run(
         let a = Vec3::from(c.a);
         let b = Vec3::from(c.b);
         let ab = b - a;
+        let ab_len2 = ab.length_squared();
+        let r2 = c.radius * c.radius;
         // Conservative AABB pad so rounding never rejects a point with |d|² < r².
         let pad = Vec3::splat(c.radius * (1. + 8. * f32::EPSILON) + 1e-6);
+        let min = a.min(b) - pad;
+        let max = a.max(b) + pad;
+        if !(ab.is_finite()
+            && ab_len2.is_finite()
+            && r2.is_finite()
+            && pad.is_finite()
+            && min.is_finite()
+            && max.is_finite())
+        {
+            return Err("invalid embedded skin".into());
+        }
         s.caps.push(PreparedCapsule {
             a,
             ab,
-            min: a.min(b) - pad,
-            max: a.max(b) + pad,
-            ab_len2: ab.length_squared(),
+            min,
+            max,
+            ab_len2,
             radius: c.radius,
-            r2: c.radius * c.radius,
+            r2,
         });
     }
 
@@ -190,11 +279,12 @@ fn run(
             max_region = reg;
         }
         if c.region != 0 && c.delta[3] > 0. {
-            let plane_n = Vec3::from_slice(&c.plane);
+            let (plane_n, plane_w, plane_len2) =
+                prepare_plane(Vec3::from_slice(&c.plane), c.plane[3]);
             s.free.push(FreeVert {
                 plane_n,
-                plane_w: c.plane[3],
-                plane_len2: plane_n.length_squared(),
+                plane_w,
+                plane_len2,
                 mobility: c.delta[3],
                 idx: i as u32,
                 region: c.region,
@@ -258,6 +348,10 @@ fn run(
             let a0 = s.rest[iu];
             let x = s.rest[ju] - a0;
             let y = s.rest[ku] - a0;
+            let xy = x.cross(y);
+            if !(x.is_finite() && y.is_finite() && xy.is_finite()) {
+                return Err("invalid embedded skin".into());
+            }
             let ri = s.regions[iu];
             let region = if ri == s.regions[ju] && ri == s.regions[ku] {
                 ri
@@ -267,7 +361,7 @@ fn run(
             s.active.push(ActiveFace {
                 x,
                 y,
-                xy: x.cross(y),
+                xy,
                 i,
                 j,
                 k,
@@ -281,7 +375,10 @@ fn run(
         let r = fv.region as usize;
         let cap_ids = &s.cap_indices[s.cap_offsets[r] as usize..s.cap_offsets[r + 1] as usize];
         let p = s.rest[i] + Vec3::from_slice(&constraints[i].delta);
-        let m = contact(p, fv.plane_n, fv.plane_w, fv.plane_len2, cap_ids, &s.caps);
+        if !p.is_finite() {
+            return Err("nonfinite embedded skin".into());
+        }
+        let m = contact(p, fv.plane_n, fv.plane_w, fv.plane_len2, cap_ids, &s.caps)?;
         s.moved[i] = m;
         s.disp[i] = m - s.rest[i];
     }
@@ -295,6 +392,7 @@ fn run(
     // Stop at the spatial resolution of the skin or when blocked contact
     // prevents any further reduction. Keep the best feasible iterate.
     let mut previous = f64::INFINITY;
+    let mut iterations = 0usize;
     loop {
         s.groups.fill((0., 0.));
         // Exact signed swept volume per triangle from Simpson integration of
@@ -308,6 +406,14 @@ fn run(
             let uv = u.cross(v);
             let area = (f.xy + (f.x + u).cross(f.y + v) + uv) * (1. / 36.);
             let normal = uv * (1. / 6.);
+            if !(u.is_finite()
+                && v.is_finite()
+                && uv.is_finite()
+                && area.is_finite()
+                && normal.is_finite())
+            {
+                return Err("nonfinite surface flux".into());
+            }
             if f.region != u32::MAX {
                 let sum = s.disp[i] + s.disp[j] + s.disp[k];
                 s.groups[f.region as usize].0 += f64::from(area.dot(sum));
@@ -333,7 +439,11 @@ fn run(
         if residual == 0. {
             break;
         }
+        if iterations >= MAX_PROJECTION_ITERS {
+            break;
+        }
         previous = residual;
+        iterations += 1;
         let mut largest = 0f64;
         for fv in &s.free {
             let i = fv.idx as usize;
@@ -341,7 +451,13 @@ fn run(
             // Use a unit length pressure direction, so refinement does not
             // change how much the region spreads under compression.
             let gi = s.grad[i];
+            if !gi.is_finite() || !gi.length_squared().is_finite() {
+                return Err("nonfinite surface flux".into());
+            }
             let length = gi.length();
+            if !length.is_finite() {
+                return Err("nonfinite surface flux".into());
+            }
             let mut area = length;
             // Active half-space: only the tangential pressure response
             // contributes to the volume derivative on a platen.
@@ -350,7 +466,12 @@ fn run(
                 if dot * g.0.signum() as f32 > 0.
                     && fv.plane_n.dot(s.moved[i]) <= fv.plane_w + f32::EPSILON
                 {
-                    area = (length - dot * dot / (fv.plane_len2 * length)).max(0.);
+                    let tangent = dot * dot / (fv.plane_len2 * length);
+                    area = if tangent.is_finite() {
+                        (length - tangent).max(0.)
+                    } else {
+                        0.
+                    };
                 }
             }
             g.1 += f64::from(fv.mobility * area);
@@ -375,8 +496,11 @@ fn run(
             let r = fv.region as usize;
             let offset = fv.mobility * s.groups[r].0 as f32;
             let p = cur - s.grad[i].normalize_or_zero() * offset;
+            if !offset.is_finite() || !p.is_finite() {
+                return Err("nonfinite surface flux".into());
+            }
             let cap_ids = &s.cap_indices[s.cap_offsets[r] as usize..s.cap_offsets[r + 1] as usize];
-            let m = contact(p, fv.plane_n, fv.plane_w, fv.plane_len2, cap_ids, &s.caps);
+            let m = contact(p, fv.plane_n, fv.plane_w, fv.plane_len2, cap_ids, &s.caps)?;
             s.moved[i] = m;
             s.disp[i] = m - s.rest[i];
             s.grad[i] = Vec3::ZERO;

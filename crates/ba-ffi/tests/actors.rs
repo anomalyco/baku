@@ -2,11 +2,95 @@
 
 use ba_core::dom::{Kind, NativeEngine};
 use ba_ext::eval_v3::decode_eval;
+use ba_ext::native_v2::{host_target_triple, target_lib_filenames};
 use ba_ffi::*;
 use std::ffi::{CString, c_char};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
+
+fn blood_version(path: &Path) -> (u32, u32, u32) {
+    let out = Command::new(path)
+        .arg("--version")
+        .output()
+        .unwrap_or_else(|e| panic!("failed to run {} --version: {e}", path.display()));
+    assert!(
+        out.status.success(),
+        "{} --version failed: {}",
+        path.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text
+        .lines()
+        .find(|l| l.trim_start().starts_with("blood "))
+        .unwrap_or_else(|| panic!("unexpected blood --version output: {text:?}"));
+    let token = line
+        .trim_start_matches("blood")
+        .split_whitespace()
+        .next()
+        .expect("missing version token");
+    let mut parts = token.split('.');
+    let major = parts
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .expect("major version");
+    let minor = parts
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .expect("minor version");
+    let patch = parts
+        .next()
+        .map(|s| s.split(|c: char| !c.is_ascii_digit()).next().unwrap_or(""))
+        .and_then(|s| s.parse::<u32>().ok())
+        .expect("patch version");
+    (major, minor, patch)
+}
+
+fn find_blood() -> Option<PathBuf> {
+    if let Some(explicit) = std::env::var_os("BLOOD_BIN").filter(|v| !v.is_empty()) {
+        let path = PathBuf::from(explicit);
+        assert!(
+            path.is_file(),
+            "BLOOD_BIN points to a missing file: {}",
+            path.display()
+        );
+        let version = blood_version(&path);
+        assert!(
+            version >= (0, 0, 25),
+            "BLOOD_BIN {} is blood {}.{}.{}, require >= 0.0.25",
+            path.display(),
+            version.0,
+            version.1,
+            version.2
+        );
+        return Some(path);
+    }
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let candidate = dir.join(if cfg!(windows) { "blood.exe" } else { "blood" });
+        if candidate.is_file() && blood_version(&candidate) >= (0, 0, 25) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn copy_dir(src: &Path, dst: &Path) {
+    std::fs::create_dir_all(dst).unwrap();
+    for entry in std::fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let target = dst.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
 
 fn ok(status: BaStatus) {
     assert_eq!(status, BaStatus::Ok, "{}", last_error_string());
@@ -16,33 +100,44 @@ fn c(text: &str) -> CString {
     CString::new(text).unwrap()
 }
 
-fn build(out: &Path, name: &str, source: &str) -> PathBuf {
+fn build(out: &Path, package: &str, library: &str, blood: &Path) -> PathBuf {
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-    let source = crates.join("ba-ext/testdata").join(source);
-    let dir = out.join(name);
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::copy(
-        source.parent().unwrap().join("extension.toml"),
-        dir.join("extension.toml"),
-    )
-    .unwrap();
-    let library = dir.join(format!(
-        "{}{name}.{}",
-        std::env::consts::DLL_PREFIX,
-        std::env::consts::DLL_EXTENSION
-    ));
-    let status = Command::new("cc")
-        .args(["-std=c11", "-shared", "-fPIC", "-O1", "-Wall", "-Wextra", "-Werror", "-I"])
-        .arg(crates.join("ba-ext/include"))
-        .arg("-I")
-        .arg(crates.join("ba-ffi/include"))
-        .arg(&source)
-        .arg("-o")
-        .arg(&library)
-        .arg("-lm")
-        .status()
-        .unwrap();
-    assert!(status.success());
+    let source = crates.join("ba-ext/testdata").join(package);
+    let dir = out.join(library);
+    copy_dir(&source, &dir);
+    let target = host_target_triple();
+    let filename = target_lib_filenames(library, &target)
+        .into_iter()
+        .next()
+        .expect("host target library filename");
+    let out_lib = dir.join("lib").join(&target).join(filename);
+    std::fs::create_dir_all(out_lib.parent().unwrap()).unwrap();
+    let output = Command::new(blood)
+        .args([
+            "--no-color",
+            "build",
+            package,
+            "--release",
+            "--emit",
+            "cdylib",
+            "-o",
+        ])
+        .arg(&out_lib)
+        .current_dir(&dir)
+        .env("BLOOD_TOOLCHAIN", "local")
+        .output()
+        .expect("spawn blood build");
+    assert!(
+        output.status.success(),
+        "blood build failed for {package}:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        out_lib.is_file(),
+        "blood build did not produce {}",
+        out_lib.display()
+    );
     dir
 }
 
@@ -50,14 +145,16 @@ fn build(out: &Path, name: &str, source: &str) -> PathBuf {
 fn extensions() -> &'static Path {
     static DIR: OnceLock<tempfile::TempDir> = OnceLock::new();
     DIR.get_or_init(|| {
+        let blood = find_blood().expect("blood >= 0.0.25 not found via BLOOD_BIN or PATH");
         let dir = tempfile::tempdir().unwrap();
-        for (name, source) in [
-            ("baku_test_actor", "actor_ext/actor_ext.c"),
-            ("baku_test_ext", "test_ext/test_ext.c"),
-            ("baku_test_sim", "sim_ext/sim_ext.c"),
-            ("baku_test_links", "links_ext/links_ext.c"),
+        for (package, library) in [
+            ("actor_ext", "baku_test_actor"),
+            ("test_ext", "baku_test_ext"),
+            ("sim_ext", "baku_test_sim"),
+            ("links_ext", "baku_test_links"),
         ] {
-            let package = c(build(dir.path(), name, source).to_str().unwrap());
+            let pkg_dir = build(dir.path(), package, library, &blood);
+            let package = c(pkg_dir.to_str().unwrap());
             let mut id = [0u8; 64];
             let mut len = 0;
             ok(unsafe { ba_ext_load(package.as_ptr(), id.as_mut_ptr(), id.len(), &mut len) });

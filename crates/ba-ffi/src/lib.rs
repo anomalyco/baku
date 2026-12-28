@@ -4,8 +4,10 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod actor;
+pub mod armature;
 mod asset;
 mod bake_ex;
+pub mod cloth_raw;
 mod dynamics;
 mod engine;
 mod eval;
@@ -44,8 +46,10 @@ mod vision;
 mod workbench;
 mod worker;
 pub use actor::*;
+pub use armature::*;
 pub use asset::*;
 pub use bake_ex::ba_scene_bake_ex;
+pub use cloth_raw::*;
 pub use dynamics::*;
 pub use engine::*;
 pub use ext::*;

@@ -4,6 +4,7 @@
 use crate::Error;
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
+use rayon::prelude::*;
 
 pub const BVH_NONE: u32 = u32::MAX;
 pub const TRI_DOUBLE_SIDED: u32 = 1;
@@ -1298,5 +1299,367 @@ pub fn apply_coulomb(
     } else {
         let slide = (mu_k * penetration / len).min(1.0);
         p - rel_t * slide
+    }
+}
+
+#[derive(Clone, Copy)]
+struct MeshClosestHit {
+    q: Vec3,
+    normal: Vec3,
+    signed: f32,
+}
+
+#[inline]
+fn bvh_node_dist2(node: &BvhNode, p: Vec3) -> f32 {
+    let dx = (node.lo[0] - p.x).max(0.0).max(p.x - node.hi[0]);
+    let dy = (node.lo[1] - p.y).max(0.0).max(p.y - node.hi[1]);
+    let dz = (node.lo[2] - p.z).max(0.0).max(p.z - node.hi[2]);
+    dx * dx + dy * dy + dz * dz
+}
+
+/// Closest point, outward smooth normal and signed distance to the current mesh
+/// within `max_search` metres, accelerated by the mesh's stackless BVH.
+fn query_mesh_closest(mesh: &MeshCollider, p: Vec3, max_search: f32) -> Option<MeshClosestHit> {
+    if mesh.nodes.is_empty()
+        || mesh.triangles.is_empty()
+        || !p.is_finite()
+        || !max_search.is_finite()
+        || max_search < 0.0
+    {
+        return None;
+    }
+    let mut best_dist2 = max_search * max_search;
+    // (triangle, closest point, w, u, v, face normal)
+    let mut best: Option<(u32, Vec3, f32, f32, f32, Vec3)> = None;
+    let mut stack = [0u32; 64];
+    if mesh.nodes.is_empty() {
+        return None;
+    }
+    stack[0] = 0;
+    let mut sp = 1usize;
+    while sp > 0 {
+        sp -= 1;
+        let idx = stack[sp] as usize;
+        let Some(node) = mesh.nodes.get(idx) else {
+            continue;
+        };
+        if bvh_node_dist2(node, p) > best_dist2 {
+            continue;
+        }
+        if node.tri == BVH_NONE {
+            let left = idx + 1;
+            let Some(left_node) = mesh.nodes.get(left) else {
+                continue;
+            };
+            let right = left_node.escape as usize;
+            let dl = mesh
+                .nodes
+                .get(left)
+                .map_or(f32::INFINITY, |n| bvh_node_dist2(n, p));
+            let dr = mesh
+                .nodes
+                .get(right)
+                .map_or(f32::INFINITY, |n| bvh_node_dist2(n, p));
+            let vl = dl <= best_dist2;
+            let vr = dr <= best_dist2;
+            if vl && vr {
+                if sp + 2 <= stack.len() {
+                    if dl <= dr {
+                        stack[sp] = right as u32;
+                        stack[sp + 1] = left as u32;
+                    } else {
+                        stack[sp] = left as u32;
+                        stack[sp + 1] = right as u32;
+                    }
+                    sp += 2;
+                }
+            } else if vl && sp < stack.len() {
+                stack[sp] = left as u32;
+                sp += 1;
+            } else if vr && sp < stack.len() {
+                stack[sp] = right as u32;
+                sp += 1;
+            }
+            continue;
+        }
+        let ti = node.tri as usize;
+        let Some(&[i0, i1, i2]) = mesh.triangles.get(ti) else {
+            continue;
+        };
+        let (Some(&pa), Some(&pb), Some(&pc)) = (
+            mesh.positions.get(i0 as usize),
+            mesh.positions.get(i1 as usize),
+            mesh.positions.get(i2 as usize),
+        ) else {
+            continue;
+        };
+        let a = Vec3::from(pa);
+        let b = Vec3::from(pb);
+        let c = Vec3::from(pc);
+        let raw_n = (b - a).cross(c - a);
+        let n2 = raw_n.length_squared();
+        if n2 < 1e-24 {
+            continue;
+        }
+        let face_n = raw_n * n2.sqrt().recip();
+        let (q, w, u, v) = closest_point_triangle(p, a, b, c);
+        let dist2 = (p - q).length_squared();
+        let take = match best {
+            None => dist2 <= best_dist2,
+            Some((bt, _, _, _, _, _)) => {
+                dist2 < best_dist2 || (dist2 == best_dist2 && (ti as u32) < bt)
+            }
+        };
+        if take {
+            best_dist2 = dist2;
+            best = Some((ti as u32, q, w, u, v, face_n));
+        }
+    }
+    let (ti, q, w, u, v, face_n) = best?;
+    let [i0, i1, i2] = mesh.triangles[ti as usize];
+    let fallback = face_n;
+    let n0 = mesh
+        .normals
+        .get(i0 as usize)
+        .map_or(fallback, |&n| Vec3::from(n));
+    let n1 = mesh
+        .normals
+        .get(i1 as usize)
+        .map_or(fallback, |&n| Vec3::from(n));
+    let n2 = mesh
+        .normals
+        .get(i2 as usize)
+        .map_or(fallback, |&n| Vec3::from(n));
+    let mut smooth = n0 * w + n1 * u + n2 * v;
+    let sl2 = smooth.length_squared();
+    if sl2 > 1e-12 {
+        smooth *= sl2.sqrt().recip();
+        if smooth.dot(face_n) < 0.0 {
+            smooth = -smooth;
+        }
+    } else {
+        smooth = face_n;
+    }
+    let diff = p - q;
+    let dist = diff.length();
+    let signed = if diff.dot(face_n) < 0.0 { -dist } else { dist };
+    Some(MeshClosestHit {
+        q,
+        normal: smooth,
+        signed,
+    })
+}
+
+#[inline]
+fn lift_point_outside_mesh(
+    mesh: &MeshCollider,
+    point: &mut [f32; 3],
+    radius: f32,
+    clearance: f32,
+    max_depth: f32,
+) -> bool {
+    let p = Vec3::from(*point);
+    let need = (radius + clearance).max(0.0);
+    let search = max_depth + need;
+    let Some(hit) = query_mesh_closest(mesh, p, search) else {
+        return false;
+    };
+    if hit.signed < need && hit.signed > -max_depth {
+        let target = hit.q + hit.normal * need;
+        if target.is_finite() && target.distance_squared(p) > 1e-24 {
+            *point = target.to_array();
+            return true;
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn clamp_strand(
+    points: &mut [[f32; 3]],
+    radii: &[f32],
+    base_index: usize,
+    mesh: &MeshCollider,
+    clearance: f32,
+    max_depth: f32,
+    keep_roots: bool,
+    preserve_length: bool,
+) -> usize {
+    let n = points.len();
+    if n == 0 {
+        return 0;
+    }
+    let first = usize::from(keep_roots && n > 1);
+    let radius_at = |j: usize| -> f32 {
+        radii
+            .get(base_index + j)
+            .copied()
+            .filter(|r| r.is_finite() && *r >= 0.0)
+            .unwrap_or(35e-6)
+    };
+
+    let (orig_len, orig_dir) = if preserve_length {
+        let mut lens = Vec::with_capacity(n.saturating_sub(1));
+        let mut dirs = Vec::with_capacity(n.saturating_sub(1));
+        for j in 1..n {
+            let d = Vec3::from(points[j]) - Vec3::from(points[j - 1]);
+            let len = d.length();
+            lens.push(if len.is_finite() { len } else { 0.0 });
+            dirs.push(safe_unit(d, Vec3::Y));
+        }
+        (lens, dirs)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let mut lifted_flags = if preserve_length {
+        vec![false; n]
+    } else {
+        Vec::new()
+    };
+    let mut lifted = 0usize;
+
+    for j in first..n {
+        if lift_point_outside_mesh(mesh, &mut points[j], radius_at(j), clearance, max_depth) {
+            if preserve_length {
+                if !lifted_flags[j] {
+                    lifted_flags[j] = true;
+                    lifted += 1;
+                }
+            } else {
+                lifted += 1;
+            }
+        }
+    }
+
+    if preserve_length {
+        // Restore segment lengths root->tip along the clamped strand directions,
+        // falling back to the preceding direction (then the original direction) if
+        // clamping collapsed consecutive points.
+        let mut prev_dir = Vec3::ZERO;
+        let mut have_prev = false;
+        let mut prev_clamped = Vec3::from(points[0]);
+        for j in 1..n {
+            let cur_clamped = Vec3::from(points[j]);
+            let raw = cur_clamped - prev_clamped;
+            prev_clamped = cur_clamped;
+            let prev = Vec3::from(points[j - 1]);
+            let len = raw.length();
+            let mut dir = if len > 1e-9 {
+                raw * len.recip()
+            } else if have_prev {
+                prev_dir
+            } else {
+                orig_dir[j - 1]
+            };
+            if !dir.is_finite() || dir.length_squared() < 1e-18 {
+                dir = orig_dir[j - 1];
+            }
+            if !dir.is_finite() || dir.length_squared() < 1e-18 {
+                dir = Vec3::Y;
+            }
+            prev_dir = dir;
+            have_prev = true;
+            let target_len = orig_len[j - 1];
+            if target_len.is_finite() && target_len >= 0.0 {
+                points[j] = (prev + dir * target_len).to_array();
+            }
+        }
+        // A light second pass ensures length restoration never re-sinks a point.
+        for j in first..n {
+            if lift_point_outside_mesh(mesh, &mut points[j], radius_at(j), clearance, max_depth)
+                && !lifted_flags[j]
+            {
+                lifted_flags[j] = true;
+                lifted += 1;
+            }
+        }
+    }
+    lifted
+}
+
+/// Clamp every strand point cleanly outside a closed triangle mesh using its BVH.
+///
+/// A point is lifted to `radius + clearance` along the smooth outward vertex-interpolated
+/// normal when its signed distance is below that clearance and above `-max_depth`
+/// (the depth guard avoids snapping points from deep inside a thin head/ear).
+/// When `keep_roots` is true, point `j == 0` of every strand is never moved so
+/// anchored roots stay on the follicle. When `preserve_length` is true, original
+/// segment lengths are restored root->tip after lifting, followed by a light second
+/// clamp pass. Returns the number of distinct points lifted. Runs in parallel over
+/// strands via rayon when there are 16 or more strands.
+#[allow(clippy::too_many_arguments)]
+pub fn clamp_strands_outside_mesh(
+    offsets: &[u32],
+    positions: &mut [[f32; 3]],
+    radii: &[f32],
+    mesh: &MeshCollider,
+    clearance: f32,
+    max_depth: f32,
+    keep_roots: bool,
+    preserve_length: bool,
+) -> usize {
+    if offsets.len() < 2 || positions.is_empty() || mesh.nodes.is_empty() {
+        return 0;
+    }
+    if !clearance.is_finite() || !max_depth.is_finite() || clearance < 0.0 || max_depth < 0.0 {
+        return 0;
+    }
+    let total = positions.len();
+    if offsets[0] != 0 || offsets.iter().any(|&o| o as usize > total) {
+        return 0;
+    }
+    if offsets.windows(2).any(|w| w[1] < w[0]) {
+        return 0;
+    }
+    if *offsets.last().unwrap_or(&0) as usize != total {
+        return 0;
+    }
+    let strand_count = offsets.len() - 1;
+    let mut slices: Vec<&mut [[f32; 3]]> = Vec::with_capacity(strand_count);
+    let mut rest = &mut positions[..];
+    let mut consumed = 0usize;
+    for s in 0..strand_count {
+        let start = offsets[s] as usize;
+        let end = offsets[s + 1] as usize;
+        let (_, tail) = rest.split_at_mut(start - consumed);
+        let (chunk, tail2) = tail.split_at_mut(end - start);
+        slices.push(chunk);
+        rest = tail2;
+        consumed = end;
+    }
+    if strand_count >= 16 {
+        slices
+            .par_iter_mut()
+            .enumerate()
+            .map(|(s, strand)| {
+                clamp_strand(
+                    strand,
+                    radii,
+                    offsets[s] as usize,
+                    mesh,
+                    clearance,
+                    max_depth,
+                    keep_roots,
+                    preserve_length,
+                )
+            })
+            .sum()
+    } else {
+        slices
+            .iter_mut()
+            .enumerate()
+            .map(|(s, strand)| {
+                clamp_strand(
+                    strand,
+                    radii,
+                    offsets[s] as usize,
+                    mesh,
+                    clearance,
+                    max_depth,
+                    keep_roots,
+                    preserve_length,
+                )
+            })
+            .sum()
     }
 }

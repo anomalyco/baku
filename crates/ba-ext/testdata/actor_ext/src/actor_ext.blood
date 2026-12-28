@@ -1,0 +1,1156 @@
+namespace actor_ext
+
+// Pure-Blood ABI v3 extension fixture for bound actors ("baku.test_actor").
+// Covers BEV2 version 3 (quads, two material slots, UVs, named attributes,
+// topology reuse, subdivision, strands), actor setup shader graphs via host
+// API lookup, every channel kind and one library.
+
+pub const ABI_BLOOD: u32 = 3u32
+pub const OK: i32 = 0i32
+pub const ERR_INVALID_ARG: i32 = 1i32
+pub const ERR_INVALID_HANDLE: i32 = 2i32
+pub const ERR_ENGINE: i32 = 5i32
+pub const ERR_VALIDATION: i32 = 7i32
+pub const ERR_NOT_FOUND: i32 = 8i32
+
+pub const STATE_MAGIC: u32 = 0x314C4146u32
+pub const MAGIC_EVAL_V2: u32 = 0x32564542u32
+pub const MAGIC_INPUTS_V1: u32 = 0x31494342u32
+pub const MAGIC_LIBRARY_V1: u32 = 0x31424C42u32
+pub const MAGIC_APPLY_V1: u32 = 0x31414C42u32
+pub const EVAL_VERSION: u16 = 3u16
+
+pub const MESH_TOPOLOGY: u32 = 1u32
+pub const MESH_QUADS: u32 = 2u32
+pub const MESH_COLLIDER: u32 = 128u32
+pub const CURVES_TOPOLOGY: u32 = 1u32
+pub const CURVES_SURFACE_UV: u32 = 4u32
+pub const EXTRA_SIM: u32 = 0x314D4953u32
+pub const SIM_STRANDS: u32 = 2u32
+pub const DOMAIN_POINT: u8 = 0u8
+pub const DOMAIN_STRAND: u8 = 3u8
+
+pub const RINGS: u32 = 24u32
+pub const SECTORS: u32 = 48u32
+pub const PI: f32 = 3.14159265f32
+
+@repr(C)
+pub struct BaPbr {
+    pub base_color: [f32; 3]
+    pub metallic: f32
+    pub roughness: f32
+    pub ior: f32
+    pub specular: f32
+    pub coat: f32
+    pub coat_roughness: f32
+    pub transmission: f32
+    pub sss: f32
+    pub aniso: f32
+    pub emission: [f32; 3]
+    pub emission_strength: f32
+    pub volume_absorption_color: [f32; 3]
+    pub volume_absorption_density: f32
+    pub volume_scatter_color: [f32; 3]
+    pub volume_scatter_density: f32
+    pub volume_anisotropy: f32
+    pub thin_wall: u32
+    pub bump: f32
+    pub noise_scale: f32
+}
+
+pub extern service HostRaw {
+    @indirect fn lookup(fp: u64, name: [u8]) -> u64;
+    @indirect fn reg_meta(fp: u64, reg_ctx: u64, ext_id: [u8], version: [u8], name: [u8], summary: [u8], ext_ctx: u64) -> i32;
+    @indirect fn reg_shutdown(fp: u64, reg_ctx: u64, shutdown: u64) -> i32;
+    @indirect fn reg_op(fp: u64, reg_ctx: u64, name: [u8], doc: [u8], req_schema_tag: u32, resp_schema_tag: u32, flags: u32, call: u64) -> i32;
+    @indirect fn reg_slot(fp: u64, reg_ctx: u64, slot_id: [u8], magic: u32, version: u32, byte_size: u32, default_bytes: u64, validate: u64, blend: u64) -> i32;
+    @indirect fn reg_eval(fp: u64, reg_ctx: u64, eval_id: [u8], slot_id: [u8], flags: u32, eval: u64) -> i32;
+    @indirect fn reg_actor(fp: u64, reg_ctx: u64, eval_id: [u8], flags: u32, setup: u64) -> i32;
+    @indirect fn reg_channel(fp: u64, reg_ctx: u64, eval_id: [u8], name: [u8], kind: u32, flags: u32, v0: f32, v1: f32, v2: f32, v3: f32, min: f32, max: f32) -> i32;
+    @indirect fn reg_library(fp: u64, reg_ctx: u64, library_id: [u8], title: [u8], slot_id: [u8], flags: u32, list: u64, apply: u64) -> i32;
+    @indirect fn buf_clear(fp: u64, buf: u64) -> i32;
+    @indirect fn buf_write(fp: u64, buf: u64, data: [u8]) -> i32;
+    @indirect fn scene_materials(fp: u64, scene: u64, mut out_ids: [u32], mut out_len: u64) -> i32;
+    @indirect fn material_name(fp: u64, scene: u64, mat_id: u32, mut out_buf: [u8], mut out_len: u64) -> i32;
+    @indirect fn scene_pbr(fp: u64, scene: u64, name: std.ffi.CStr, pbr: BaPbr, mut material: u32) -> i32;
+    @indirect fn shader_node_add(fp: u64, scene: u64, mat: u32, kind: std.ffi.CStr, mut node: u32) -> i32;
+    @indirect fn shader_set_float(fp: u64, scene: u64, mat: u32, node: u32, key: std.ffi.CStr, value: f32) -> i32;
+    @indirect fn shader_set_str(fp: u64, scene: u64, mat: u32, node: u32, key: std.ffi.CStr, value: std.ffi.CStr) -> i32;
+    @indirect fn shader_link(fp: u64, scene: u64, mat: u32, src: u32, output: std.ffi.CStr, dst: u32, input: std.ffi.CStr) -> i32;
+}
+
+pub extern service SelfSyms {
+    @c_symbol("bext_shutdown")
+    fn shutdown_sym() -> std.ffi.CFn<fn(u64)>;
+    @c_symbol("bext_op_root")
+    fn op_root_sym() -> std.ffi.CFn<fn(u64, u64, [u8], u64) -> i32>;
+    @c_symbol("bext_op_count")
+    fn op_count_sym() -> std.ffi.CFn<fn(u64, u64, [u8], u64) -> i32>;
+    @c_symbol("bext_slot_default")
+    fn slot_default_sym() -> std.ffi.CFn<fn(u64, u64) -> i32>;
+    @c_symbol("bext_slot_validate")
+    fn slot_validate_sym() -> std.ffi.CFn<fn(u64, [u8]) -> i32>;
+    @c_symbol("bext_eval")
+    fn eval_sym() -> std.ffi.CFn<fn(u64, [u8], f32, [u8], u64) -> i32>;
+    @c_symbol("bext_actor_setup")
+    fn actor_setup_sym() -> std.ffi.CFn<fn(u64, u64, u64, [u8]) -> i32>;
+    @c_symbol("bext_lib_list")
+    fn lib_list_sym() -> std.ffi.CFn<fn(u64, u64) -> i32>;
+    @c_symbol("bext_lib_apply")
+    fn lib_apply_sym() -> std.ffi.CFn<fn(u64, u64, [u8], u64) -> i32>;
+}
+
+@derive(Copy)
+pub struct Addrs {
+    pub buf_clear: u64
+    pub buf_write: u64
+}
+
+@derive(Copy)
+pub struct HostFns {
+    pub scene_materials: u64
+    pub material_name: u64
+    pub scene_pbr: u64
+    pub shader_node_add: u64
+    pub shader_set_str: u64
+    pub shader_set_float: u64
+    pub shader_link: u64
+}
+
+pub struct ExtBox {
+    pub assets_dir: str
+    pub addrs: Addrs
+    pub host: HostFns
+    pub counter: std.sync.Shared<std.sync.Mutex<u64>>
+}
+
+@derive(Copy)
+pub struct State {
+    pub magic: u32
+    pub strands: u32
+    pub keys: u32
+    pub length: f32
+}
+
+priv fn drop_ext(move b: ExtBox) {
+    std.sync.Shared.release_mutex<u64>(move b.counter)
+}
+
+priv fn lookup_addr(host_lookup: u64, name: str) -> u64 needs { HostRaw, std.Unsafe } {
+    let nb = std.bytes.of_str(name)
+    HostRaw.lookup(host_lookup, nb.view_of())
+}
+
+priv fn box_addrs(ctx: u64) -> Option<Addrs> {
+    loop (tries: u64 = 0u64) {
+        let got = std.hot.try_with_box<ExtBox, Addrs>(ctx, |b| -> Addrs { b.addrs })
+        if got is .Some(a) {
+            return .Some(a)
+        }
+        if tries >= 10000000u64 {
+            return .None
+        }
+        continue(tries + 1u64)
+    }
+}
+
+priv fn box_assets(ctx: u64) -> Option<str> {
+    loop (tries: u64 = 0u64) {
+        let got = std.hot.try_with_box<ExtBox, str>(ctx, |b| -> str { b.assets_dir.clone() })
+        if got is .Some(s) {
+            return .Some(s)
+        }
+        if tries >= 10000000u64 {
+            return .None
+        }
+        continue(tries + 1u64)
+    }
+}
+
+priv fn box_host(ctx: u64) -> Option<HostFns> {
+    loop (tries: u64 = 0u64) {
+        let got = std.hot.try_with_box<ExtBox, HostFns>(ctx, |b| -> HostFns { b.host })
+        if got is .Some(h) {
+            return .Some(h)
+        }
+        if tries >= 10000000u64 {
+            return .None
+        }
+        continue(tries + 1u64)
+    }
+}
+
+priv fn box_bump_counter(ctx: u64) -> Option<u64> {
+    loop (tries: u64 = 0u64) {
+        let got = std.hot.try_with_box<ExtBox, u64>(ctx, |b| -> u64 {
+            let h = b.counter.share()
+            let nv = std.sync.Shared.with_mutex<u64, u64>(h, |mut v: u64| -> u64 {
+                v = v + 1u64
+                v
+            })
+            std.sync.Shared.release_mutex<u64>(move h)
+            nv
+        })
+        if got is .Some(n) {
+            return .Some(n)
+        }
+        if tries >= 10000000u64 {
+            return .None
+        }
+        continue(tries + 1u64)
+    }
+}
+
+priv fn out_clear_write(addrs: Addrs, out: u64, data: [u8]) -> i32 needs { HostRaw, std.Unsafe } {
+    let st = HostRaw.buf_clear(addrs.buf_clear, out)
+    if st != OK {
+        return st
+    }
+    HostRaw.buf_write(addrs.buf_write, out, data)
+}
+
+priv fn push_f32(mut v: Vec<u8>, x: f32) {
+    v.push_u32_le(std.f32.to_bits(x))
+}
+
+priv fn push_i32(mut v: Vec<u8>, x: i32) {
+    v.push_u32_le(x.to_u32())
+}
+
+priv fn pad4(mut v: Vec<u8>) {
+    while (v.len() % 4u64) != 0u64 {
+        v.push_byte(0u8)
+    }
+}
+
+priv fn push_str(mut v: Vec<u8>, s: str) {
+    v.push_u32_le(s.len().to_u32())
+    v.push_str(s)
+    pad4(mut v)
+}
+
+priv fn patch_u32(mut v: Vec<u8>, at: u64, value: u32) {
+    let s = v.slice_mut(at, at + 4u64)
+    std.bytes.store_u32_le_slice(mut s, 0u64, value)
+}
+
+priv fn parse_slot(slot: [u8]) -> Option<State> {
+    if slot.len() != 16u64 {
+        return .None
+    }
+    let magic = std.bytes.load_u32_le(slot, 0u64)
+    let strands = std.bytes.load_u32_le(slot, 4u64)
+    let keys = std.bytes.load_u32_le(slot, 8u64)
+    let length = std.f32.from_bits(std.bytes.load_u32_le(slot, 12u64))
+    if magic != STATE_MAGIC {
+        return .None
+    }
+    if keys < 2u32 || strands == 0u32 {
+        return .None
+    }
+    if !(length > 0.0f32) || !std.f32.is_finite(length) {
+        return .None
+    }
+    let max_strands = (4294967295u32 / 4u32) / keys
+    if strands > max_strands {
+        return .None
+    }
+    .Some(State { magic: magic, strands: strands, keys: keys, length: length })
+}
+
+priv fn hash64(name: str) -> u64 {
+    let acc: u64 = 0xcbf29ce484222325u64
+    let b = std.bytes.of_str(name)
+    loop (i: u64 = 0u64) {
+        if i >= b.len() {
+            break
+        }
+        acc = (acc ^ b[i].to_u64()).wrapping_mul(0x100000001b3u64)
+        continue(i + 1u64)
+    }
+    acc
+}
+
+priv fn channels_count(inputs: [u8]) -> u32 {
+    if inputs.len() < 24u64 {
+        return 0u32
+    }
+    let magic = std.bytes.load_u32_le(inputs, 0u64)
+    if magic != MAGIC_INPUTS_V1 {
+        return 0u32
+    }
+    let channels = std.bytes.load_u32_le(inputs, 16u64)
+    let max_channels = (inputs.len() - 24u64) / 40u64
+    if channels.to_u64() > max_channels {
+        return 0u32
+    }
+    channels
+}
+
+priv fn resident(inputs: [u8], hash: u64) -> bool {
+    if inputs.len() < 24u64 {
+        return false
+    }
+    if std.bytes.load_u32_le(inputs, 0u64) != MAGIC_INPUTS_V1 {
+        return false
+    }
+    let channels = std.bytes.load_u32_le(inputs, 16u64)
+    if channels.to_u64() > (inputs.len() - 24u64) / 40u64 {
+        return false
+    }
+    let resident_count = std.bytes.load_u32_le(inputs, 20u64)
+    let at: u64 = 24u64 + channels.to_u64() * 40u64
+    let total = inputs.len()
+    loop (i: u32 = 0u32) {
+        if i >= resident_count {
+            break
+        }
+        if total < at || total - at < 8u64 {
+            break
+        }
+        let h = std.bytes.load_u64_le(inputs, at)
+        if h == hash {
+            return hash != 0u64
+        }
+        at += 8u64
+        continue(i + 1u32)
+    }
+    false
+}
+
+priv fn hash01(x: u32) -> f32 {
+    let a = x ^ (x >> 16u32)
+    let b = a.wrapping_mul(0x7feb352du32)
+    let c = b ^ (b >> 15u32)
+    let d = c.wrapping_mul(0x846ca68bu32)
+    let e = d ^ (d >> 16u32)
+    (e >> 8u32).to_f32() * (1.0f32 / 16777216.0f32)
+}
+
+priv fn place(p0: f32, p1: f32, p2: f32, sway: f32, q: [f32; 4]) -> (f32, f32, f32) {
+    let h = p2 + 1.0f32
+    let x = p0 + sway * h * h * 0.25f32
+    let y = p1
+    let z = p2
+    let t0 = 2.0f32 * (q[1] * z - q[2] * y)
+    let t1 = 2.0f32 * (q[2] * x - q[0] * z)
+    let t2 = 2.0f32 * (q[0] * y - q[1] * x)
+    let ox = x + q[3] * t0 + q[1] * t2 - q[2] * t1
+    let oy = y + q[3] * t1 + q[2] * t0 - q[0] * t2
+    let oz = z + q[3] * t2 + q[0] * t1 - q[1] * t0
+    (ox, oy, oz)
+}
+
+priv fn init_impl(abi_version: u32, assets_dir: [u8], host_lookup: u64, reg_ctx: u64) -> i32 needs { HostRaw, SelfSyms, std.Unsafe } {
+    if abi_version != ABI_BLOOD {
+        return ERR_INVALID_ARG
+    }
+    let assets = std.text.from_utf8_lossy(assets_dir)
+    let f_meta = lookup_addr(host_lookup, "ba_ext_reg_meta")
+    let f_shutdown = lookup_addr(host_lookup, "ba_ext_reg_shutdown")
+    let f_op = lookup_addr(host_lookup, "ba_ext_reg_op")
+    let f_slot = lookup_addr(host_lookup, "ba_ext_reg_slot")
+    let f_eval = lookup_addr(host_lookup, "ba_ext_reg_eval")
+    let f_actor = lookup_addr(host_lookup, "ba_ext_reg_actor")
+    let f_channel = lookup_addr(host_lookup, "ba_ext_reg_channel")
+    let f_library = lookup_addr(host_lookup, "ba_ext_reg_library")
+    let a = Addrs {
+        buf_clear: lookup_addr(host_lookup, "ba_ext_buf_clear")
+        buf_write: lookup_addr(host_lookup, "ba_ext_buf_write")
+    }
+    if f_meta == 0u64 || f_shutdown == 0u64 || f_op == 0u64 || f_slot == 0u64 || f_eval == 0u64 || f_actor == 0u64 || f_channel == 0u64 || f_library == 0u64 || a.buf_clear == 0u64 || a.buf_write == 0u64 {
+        return ERR_INVALID_ARG
+    }
+    let host = HostFns {
+        scene_materials: lookup_addr(host_lookup, "scene_materials")
+        material_name: lookup_addr(host_lookup, "material_name")
+        scene_pbr: lookup_addr(host_lookup, "scene_pbr")
+        shader_node_add: lookup_addr(host_lookup, "shader_node_add")
+        shader_set_str: lookup_addr(host_lookup, "shader_set_str")
+        shader_set_float: lookup_addr(host_lookup, "shader_set_float")
+        shader_link: lookup_addr(host_lookup, "shader_link")
+    }
+    let s = std.hot.try_box_new_shared<ExtBox>(ExtBox {
+        assets_dir: assets
+        addrs: a
+        host: host
+        counter: std.sync.Shared.new_mutex<u64>(0u64)
+    })
+    let h = 0u64
+    match move s {
+        .Ok(v) => { h = v },
+        .Err(b) => {
+            drop_ext(move b)
+            return ERR_ENGINE
+        }
+    }
+    if h == 0u64 {
+        return ERR_ENGINE
+    }
+    let st_meta = HostRaw.reg_meta(f_meta, reg_ctx, "baku.test_actor", "1.0.0", "Test actor", "Leaning sphere with strands", h)
+    if st_meta != OK {
+        if std.hot.try_box_into_inner<ExtBox>(h) is .Some(b) {
+            drop_ext(move b)
+        }
+        return st_meta
+    }
+    let st = HostRaw.reg_shutdown(f_shutdown, reg_ctx, SelfSyms.shutdown_sym().raw())
+    if st != OK { return st }
+    let st = HostRaw.reg_op(f_op, reg_ctx, "baku.test_actor.root", "Package root", 0u32, 0u32, 0u32, SelfSyms.op_root_sym().raw())
+    if st != OK { return st }
+    let st = HostRaw.reg_op(f_op, reg_ctx, "baku.test_actor.count", "Runs so far", 0u32, 0u32, 0u32, SelfSyms.op_count_sym().raw())
+    if st != OK { return st }
+    let st = HostRaw.reg_slot(f_slot, reg_ctx, "baku.test_actor.v1", STATE_MAGIC, 1u32, 16u32, SelfSyms.slot_default_sym().raw(), SelfSyms.slot_validate_sym().raw(), 0u64)
+    if st != OK { return st }
+    let st = HostRaw.reg_eval(f_eval, reg_ctx, "baku.test_actor.eval", "baku.test_actor.v1", 1u32, SelfSyms.eval_sym().raw())
+    if st != OK { return st }
+    let st = HostRaw.reg_actor(f_actor, reg_ctx, "baku.test_actor.eval", 0u32, SelfSyms.actor_setup_sym().raw())
+    if st != OK { return st }
+    let st = HostRaw.reg_channel(f_channel, reg_ctx, "baku.test_actor.eval", "sway", 0u32, 0u32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, -2.0f32, 2.0f32)
+    if st != OK { return st }
+    let st = HostRaw.reg_channel(f_channel, reg_ctx, "baku.test_actor.eval", "turn", 2u32, 0u32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32)
+    if st != OK { return st }
+    let st = HostRaw.reg_channel(f_channel, reg_ctx, "baku.test_actor.eval", "wave", 4u32, 0u32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    if st != OK { return st }
+    let st = HostRaw.reg_channel(f_channel, reg_ctx, "baku.test_actor.eval", "mode", 3u32, 0u32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    if st != OK { return st }
+    let st = HostRaw.reg_library(f_library, reg_ctx, "baku.test_actor.poses", "Test poses", "baku.test_actor.v1", 0u32, SelfSyms.lib_list_sym().raw(), SelfSyms.lib_apply_sym().raw())
+    if st != OK { return st }
+    OK
+}
+
+@export("ba_ext_init_blood")
+pub fn ba_ext_init_blood(abi_version: u32, assets_dir: [u8], host_lookup: u64, reg_ctx: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { HostRaw, SelfSyms } {
+            init_impl(abi_version, assets_dir, host_lookup, reg_ctx)
+        }
+    }
+}
+
+@export("bext_shutdown")
+pub fn bext_shutdown(ctx: u64) {
+    let got = std.hot.try_box_into_inner<ExtBox>(ctx)
+    match move got {
+        .Some(b) => { drop_ext(move b) },
+        .None => ()
+    }
+}
+
+priv fn read_cstring(addr: u64) -> str needs { std.Unsafe } {
+    if addr == 0u64 {
+        return ""
+    }
+    let p = std.ffi.Ptr.from_raw<u8>(addr)
+    let n = 0u64
+    while p.read_at(n) != 0u8 {
+        n = n + 1u64
+    }
+    let buf = Vec.with_capacity<u8>(n)
+    let i = 0u64
+    while i < n {
+        buf.push(p.read_at(i))
+        i = i + 1u64
+    }
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+priv fn slot_default_impl(ctx: u64, out: u64) -> i32 needs { HostRaw, std.Unsafe } {
+    let a = box_addrs(ctx) ?? return ERR_INVALID_HANDLE
+    let payload = Vec.new<u8>()
+    payload.push_u32_le(STATE_MAGIC)
+    payload.push_u32_le(200u32)
+    payload.push_u32_le(6u32)
+    push_f32(mut payload, 0.35f32)
+    out_clear_write(a, out, payload.view_of())
+}
+
+@export("bext_slot_default")
+pub fn bext_slot_default(ctx: u64, out: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { HostRaw } {
+            slot_default_impl(ctx, out)
+        }
+    }
+}
+
+priv fn slot_validate_impl(bytes: [u8]) -> i32 {
+    if parse_slot(bytes) is .None {
+        return ERR_VALIDATION
+    }
+    OK
+}
+
+@export("bext_slot_validate")
+pub fn bext_slot_validate(ctx: u64, bytes: [u8]) -> i32 {
+    slot_validate_impl(bytes)
+}
+
+priv fn op_root_impl(ctx: u64, out: u64) -> i32 needs { HostRaw, std.Unsafe } {
+    let a = box_addrs(ctx) ?? return ERR_INVALID_HANDLE
+    let root = box_assets(ctx) ?? return ERR_INVALID_HANDLE
+    out_clear_write(a, out, root)
+}
+
+@export("bext_op_root")
+pub fn bext_op_root(ctx: u64, scene: u64, req: [u8], out: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { HostRaw } {
+            op_root_impl(ctx, out)
+        }
+    }
+}
+
+priv fn op_count_impl(ctx: u64, out: u64) -> i32 needs { HostRaw, std.Unsafe } {
+    let a = box_addrs(ctx) ?? return ERR_INVALID_HANDLE
+    let runs = box_bump_counter(ctx) ?? return ERR_INVALID_HANDLE
+    let payload = Vec.filled<u8>(5000u64, 0u8)
+    patch_u32(mut payload, 0u64, runs.to_u32())
+    out_clear_write(a, out, payload.view_of())
+}
+
+@export("bext_op_count")
+pub fn bext_op_count(ctx: u64, scene: u64, req: [u8], out: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { HostRaw } {
+            op_count_impl(ctx, out)
+        }
+    }
+}
+
+priv fn find_material(host: HostFns, scene: u64, name: str) -> Option<u32> needs { HostRaw, std.Unsafe } {
+    if host.scene_materials == 0u64 || host.material_name == 0u64 {
+        return .None
+    }
+    let ids = Vec.filled<u32>(512u64, 0u32)
+    let n = 0u64
+    if HostRaw.scene_materials(host.scene_materials, scene, mut std.Vec.view_of_mut(mut ids), mut n) != OK {
+        return .None
+    }
+    let count = if n > 512u64 { 512u64 } else { n }
+    let nb = std.bytes.of_str(name)
+    loop (i: u64 = 0u64) {
+        if i >= count {
+            break
+        }
+        let text = Vec.filled<u8>(256u64, 0u8)
+        let len = 0u64
+        if HostRaw.material_name(host.material_name, scene, ids[i], mut std.Vec.view_of_mut(mut text), mut len) == OK {
+            if len == nb.len() && len <= 256u64 {
+                let same = true
+                loop (j: u64 = 0u64) {
+                    if j >= len {
+                        break
+                    }
+                    if text[j] != nb[j] {
+                        same = false
+                        break
+                    }
+                    continue(j + 1u64)
+                }
+                if same {
+                    return .Some(ids[i])
+                }
+            }
+        }
+        continue(i + 1u64)
+    }
+    .None
+}
+
+priv fn zero_pbr() -> BaPbr {
+    BaPbr {
+        base_color: [0.0f32, 0.0f32, 0.0f32]
+        metallic: 0.0f32
+        roughness: 0.0f32
+        ior: 0.0f32
+        specular: 0.0f32
+        coat: 0.0f32
+        coat_roughness: 0.0f32
+        transmission: 0.0f32
+        sss: 0.0f32
+        aniso: 0.0f32
+        emission: [0.0f32, 0.0f32, 0.0f32]
+        emission_strength: 0.0f32
+        volume_absorption_color: [0.0f32, 0.0f32, 0.0f32]
+        volume_absorption_density: 0.0f32
+        volume_scatter_color: [0.0f32, 0.0f32, 0.0f32]
+        volume_scatter_density: 0.0f32
+        volume_anisotropy: 0.0f32
+        thin_wall: 0u32
+        bump: 0.0f32
+        noise_scale: 0.0f32
+    }
+}
+
+priv fn surface(host: HostFns, scene: u64, name: std.ffi.CStr, name_str: str, r: f32, g: f32, b: f32) -> i32 needs { HostRaw, std.Unsafe } {
+    if find_material(host, scene, name_str) is .Some(_) {
+        return OK
+    }
+    let z = zero_pbr()
+    let pbr = BaPbr {
+        base_color: [r, g, b]
+        metallic: z.metallic
+        roughness: 0.45f32
+        ior: 1.45f32
+        specular: 0.5f32
+        coat: z.coat
+        coat_roughness: z.coat_roughness
+        transmission: z.transmission
+        sss: z.sss
+        aniso: z.aniso
+        emission: z.emission
+        emission_strength: z.emission_strength
+        volume_absorption_color: z.volume_absorption_color
+        volume_absorption_density: z.volume_absorption_density
+        volume_scatter_color: z.volume_scatter_color
+        volume_scatter_density: z.volume_scatter_density
+        volume_anisotropy: z.volume_anisotropy
+        thin_wall: z.thin_wall
+        bump: z.bump
+        noise_scale: z.noise_scale
+    }
+    let mat = 0u32
+    HostRaw.scene_pbr(host.scene_pbr, scene, name, pbr, mut mat)
+}
+
+priv fn strands_material(host: HostFns, scene: u64) -> i32 needs { HostRaw, std.Unsafe } {
+    if find_material(host, scene, "TestActor.Strands") is .Some(_) {
+        return OK
+    }
+    let z = zero_pbr()
+    let pbr = BaPbr {
+        base_color: [0.2f32, 0.2f32, 0.2f32]
+        metallic: z.metallic
+        roughness: 0.5f32
+        ior: 1.55f32
+        specular: z.specular
+        coat: z.coat
+        coat_roughness: z.coat_roughness
+        transmission: z.transmission
+        sss: z.sss
+        aniso: z.aniso
+        emission: z.emission
+        emission_strength: z.emission_strength
+        volume_absorption_color: z.volume_absorption_color
+        volume_absorption_density: z.volume_absorption_density
+        volume_scatter_color: z.volume_scatter_color
+        volume_scatter_density: z.volume_scatter_density
+        volume_anisotropy: z.volume_anisotropy
+        thin_wall: z.thin_wall
+        bump: z.bump
+        noise_scale: z.noise_scale
+    }
+    let mat = 0u32
+    let st = HostRaw.scene_pbr(host.scene_pbr, scene, c"TestActor.Strands", pbr, mut mat)
+    let hair = 0u32
+    let st = if st == OK { HostRaw.shader_node_add(host.shader_node_add, scene, mat, c"principled_hair", mut hair) } else { st }
+    let st = if st == OK { HostRaw.shader_set_str(host.shader_set_str, scene, mat, hair, c"parametrization", c"Direct coloring") } else { st }
+    let st = if st == OK { HostRaw.shader_set_float(host.shader_set_float, scene, mat, hair, c"roughness", 0.25f32) } else { st }
+    let st = if st == OK { HostRaw.shader_set_float(host.shader_set_float, scene, mat, hair, c"radial_roughness", 0.3f32) } else { st }
+    let st = if st == OK { HostRaw.shader_set_float(host.shader_set_float, scene, mat, hair, c"random_roughness", 0.3f32) } else { st }
+    let tint = 0u32
+    let st = if st == OK { HostRaw.shader_node_add(host.shader_node_add, scene, mat, c"attribute", mut tint) } else { st }
+    let st = if st == OK { HostRaw.shader_set_str(host.shader_set_str, scene, mat, tint, c"attribute", c"tint") } else { st }
+    let st = if st == OK { HostRaw.shader_link(host.shader_link, scene, mat, tint, c"color", hair, c"color") } else { st }
+    if st == OK { HostRaw.shader_link(host.shader_link, scene, mat, hair, c"BSDF", 0u32, c"surface") } else { st }
+}
+
+priv fn setup_impl(ctx: u64, scene: u64, slot: [u8]) -> i32 needs { HostRaw, std.Unsafe } {
+    let host = box_host(ctx) ?? return ERR_INVALID_HANDLE
+    if host.scene_pbr == 0u64 || host.shader_node_add == 0u64 || host.shader_set_str == 0u64 || host.shader_set_float == 0u64 || host.shader_link == 0u64 {
+        return ERR_INVALID_HANDLE
+    }
+    if parse_slot(slot) is .None {
+        return ERR_VALIDATION
+    }
+    let st = surface(host, scene, c"TestActor.Top", "TestActor.Top", 0.55f32, 0.22f32, 0.12f32)
+    let st = if st == OK { surface(host, scene, c"TestActor.Base", "TestActor.Base", 0.12f32, 0.16f32, 0.22f32) } else { st }
+    if st == OK { strands_material(host, scene) } else { st }
+}
+
+@export("bext_actor_setup")
+pub fn bext_actor_setup(ctx: u64, scene: u64, entity: u64, slot: [u8]) -> i32 {
+    provide { std.Unsafe } {
+        provide { HostRaw } {
+            setup_impl(ctx, scene, slot)
+        }
+    }
+}
+
+priv fn write_body(mut payload: Vec<u8>, state: State, sway: f32, q: [f32; 4], body_held: bool) needs { std.Unsafe } {
+    let start = payload.len()
+    let topology = !body_held
+    payload.push_u32_le(0u32)
+    payload.push_u32_le(MESH_QUADS | MESH_COLLIDER | (if topology { MESH_TOPOLOGY } else { 0u32 }))
+    payload.push_u64_le(hash64("body.v1"))
+    let verts = (RINGS - 1u32) * SECTORS + 2u32
+    let quads = (RINGS - 2u32) * SECTORS
+    let faces = quads + 2u32 * SECTORS
+    let corners = quads * 4u32 + 2u32 * SECTORS * 3u32
+    payload.push_u32_le(verts)
+    payload.push_u32_le(faces)
+    payload.push_u32_le(corners)
+    payload.push_u32_le(if topology { 1u32 } else { 0u32 })
+    payload.push_u32_le(1u32)
+    payload.push_u32_le(2u32)
+    payload.push_u32_le(0u32)
+    payload.push_u32_le(1u32)
+    payload.push_byte(255u8)
+    payload.push_byte(255u8)
+    payload.push_byte(255u8)
+    payload.push_byte(255u8)
+    push_f32(mut payload, 0.5f32)
+    push_f32(mut payload, 0.0f32)
+    push_str(mut payload, "Body")
+    push_str(mut payload, "TestActor.Top")
+    push_str(mut payload, "TestActor.Base")
+    loop (v: u32 = 0u32) {
+        if v >= verts {
+            break
+        }
+        let p0 = 0.0f32
+        let p1 = 0.0f32
+        let p2 = if v == 0u32 { 1.0f32 } else { -1.0f32 }
+        let p0f = p0
+        let p1f = p1
+        let p2f = p2
+        if v > 0u32 && v + 1u32 < verts {
+            let a = PI * ((v - 1u32) / SECTORS + 1u32).to_f32() / RINGS.to_f32()
+            let b = 2.0f32 * PI * ((v - 1u32) % SECTORS).to_f32() / SECTORS.to_f32()
+            p0f = std.f32.sin(a) * std.f32.cos(b)
+            p1f = std.f32.sin(a) * std.f32.sin(b)
+            p2f = std.f32.cos(a)
+        }
+        let (ox, oy, oz) = place(p0f, p1f, p2f, sway, q)
+        push_f32(mut payload, ox)
+        push_f32(mut payload, oy)
+        push_f32(mut payload, oz)
+        continue(v + 1u32)
+    }
+    if topology {
+        loop (r: u32 = 0u32) {
+            if r >= RINGS {
+                break
+            }
+            loop (k: u32 = 0u32) {
+                if k >= SECTORS {
+                    break
+                }
+                let n = (k + 1u32) % SECTORS
+                if r == 0u32 {
+                    let b = 1u32 + r * SECTORS
+                    payload.push_u32_le(0u32)
+                    payload.push_u32_le(b + k)
+                    payload.push_u32_le(b + n)
+                    payload.push_u32_le(0xFFFFFFFFu32)
+                } else if r + 1u32 == RINGS {
+                    let a = 1u32 + (r - 1u32) * SECTORS
+                    payload.push_u32_le(a + k)
+                    payload.push_u32_le(verts - 1u32)
+                    payload.push_u32_le(a + n)
+                    payload.push_u32_le(0xFFFFFFFFu32)
+                } else {
+                    let a = 1u32 + (r - 1u32) * SECTORS
+                    let b = 1u32 + r * SECTORS
+                    payload.push_u32_le(a + k)
+                    payload.push_u32_le(b + k)
+                    payload.push_u32_le(b + n)
+                    payload.push_u32_le(a + n)
+                }
+                continue(k + 1u32)
+            }
+            continue(r + 1u32)
+        }
+        loop (r: u32 = 0u32) {
+            if r >= RINGS {
+                break
+            }
+            loop (k: u32 = 0u32) {
+                if k >= SECTORS {
+                    break
+                }
+                payload.push_u32_le(if r * 2u32 >= RINGS { 1u32 } else { 0u32 })
+                continue(k + 1u32)
+            }
+            continue(r + 1u32)
+        }
+        push_str(mut payload, "UVMap")
+        loop (r: u32 = 0u32) {
+            if r >= RINGS {
+                break
+            }
+            loop (k: u32 = 0u32) {
+                if k >= SECTORS {
+                    break
+                }
+                let u0 = k.to_f32() / SECTORS.to_f32()
+                let u1 = (k + 1u32).to_f32() / SECTORS.to_f32()
+                let v0 = 1.0f32 - r.to_f32() / RINGS.to_f32()
+                let v1 = 1.0f32 - (r + 1u32).to_f32() / RINGS.to_f32()
+                if r == 0u32 {
+                    push_f32(mut payload, (u0 + u1) * 0.5f32)
+                    push_f32(mut payload, v0)
+                    push_f32(mut payload, u0)
+                    push_f32(mut payload, v1)
+                    push_f32(mut payload, u1)
+                    push_f32(mut payload, v1)
+                } else if r + 1u32 == RINGS {
+                    push_f32(mut payload, u0)
+                    push_f32(mut payload, v0)
+                    push_f32(mut payload, (u0 + u1) * 0.5f32)
+                    push_f32(mut payload, v1)
+                    push_f32(mut payload, u1)
+                    push_f32(mut payload, v0)
+                } else {
+                    push_f32(mut payload, u0)
+                    push_f32(mut payload, v0)
+                    push_f32(mut payload, u0)
+                    push_f32(mut payload, v1)
+                    push_f32(mut payload, u1)
+                    push_f32(mut payload, v1)
+                    push_f32(mut payload, u1)
+                    push_f32(mut payload, v0)
+                }
+                continue(k + 1u32)
+            }
+            continue(r + 1u32)
+        }
+    }
+    push_str(mut payload, "height")
+    payload.push_byte(DOMAIN_POINT)
+    payload.push_byte(1u8)
+    payload.push_byte(0u8)
+    payload.push_byte(0u8)
+    loop (v: u32 = 0u32) {
+        if v >= verts {
+            break
+        }
+        let p2 = if v == 0u32 { 1.0f32 } else { -1.0f32 }
+        let p2f = p2
+        if v > 0u32 && v + 1u32 < verts {
+            let a = PI * ((v - 1u32) / SECTORS + 1u32).to_f32() / RINGS.to_f32()
+            p2f = std.f32.cos(a)
+        }
+        push_f32(mut payload, p2f * 0.5f32 + 0.5f32)
+        continue(v + 1u32)
+    }
+    pad4(mut payload)
+    let size = payload.len() - start
+    patch_u32(mut payload, start, size.to_u32())
+}
+
+priv fn write_strands(mut payload: Vec<u8>, state: State, sway: f32, q: [f32; 4], strand_hash: u64, strands_held: bool) needs { std.Unsafe } {
+    let start = payload.len()
+    let topology = !strands_held
+    payload.push_u32_le(0u32)
+    payload.push_u32_le(CURVES_SURFACE_UV | (if topology { CURVES_TOPOLOGY } else { 0u32 }))
+    payload.push_u64_le(strand_hash)
+    let points = state.strands * state.keys
+    payload.push_u32_le(points)
+    payload.push_u32_le(state.strands)
+    payload.push_u32_le(2u32)
+    payload.push_byte(0u8)
+    payload.push_byte(0u8)
+    payload.push_byte(0u8)
+    payload.push_byte(0u8)
+    push_f32(mut payload, 0.0f32)
+    push_str(mut payload, "Strands")
+    push_str(mut payload, "TestActor.Strands")
+    loop (i: u32 = 0u32) {
+        if i >= state.strands {
+            break
+        }
+        let z = 1.0f32 - 1.15f32 * (i.to_f32() + 0.5f32) / state.strands.to_f32()
+        let b = 2.39996323f32 * i.to_f32()
+        let w = std.f32.sqrt(1.0f32 - z * z)
+        let n0 = w * std.f32.cos(b)
+        let n1 = w * std.f32.sin(b)
+        let n2 = z
+        let grain = hash01(i)
+        let curl = 2.0f32 * PI * hash01(i.wrapping_add(77777u32))
+        loop (k: u32 = 0u32) {
+            if k >= state.keys {
+                break
+            }
+            let t = k.to_f32() / (state.keys - 1u32).to_f32()
+            let len = state.length * (0.75f32 + 0.5f32 * grain) * t
+            let bend = 0.09f32 * t * t
+            let p0 = n0 * (1.0f32 + len) + bend * std.f32.cos(curl + 4.0f32 * t)
+            let p1 = n1 * (1.0f32 + len) + bend * std.f32.sin(curl + 4.0f32 * t)
+            let p2 = n2 * (1.0f32 + len) - 0.35f32 * len * t
+            let (ox, oy, oz) = place(p0, p1, p2, sway, q)
+            push_f32(mut payload, ox)
+            push_f32(mut payload, oy)
+            push_f32(mut payload, oz)
+            continue(k + 1u32)
+        }
+        continue(i + 1u32)
+    }
+    if topology {
+        loop (i: u32 = 0u32) {
+            if i >= state.strands {
+                break
+            }
+            loop (k: u32 = 0u32) {
+                if k >= state.keys {
+                    break
+                }
+                let t = k.to_f32() / (state.keys - 1u32).to_f32()
+                push_f32(mut payload, 0.0022f32 * (1.0f32 - 0.97f32 * t))
+                continue(k + 1u32)
+            }
+            continue(i + 1u32)
+        }
+        loop (i: u32 = 0u32) {
+            if i > state.strands {
+                break
+            }
+            payload.push_u32_le(i * state.keys)
+            continue(i + 1u32)
+        }
+        loop (i: u32 = 0u32) {
+            if i >= state.strands {
+                break
+            }
+            let z = 1.0f32 - 1.15f32 * (i.to_f32() + 0.5f32) / state.strands.to_f32()
+            let b = 2.39996323f32 * i.to_f32()
+            let u = b / 6.2831853f32
+            let sv = u - std.f32.floor(u)
+            push_f32(mut payload, sv)
+            push_f32(mut payload, std.f32.acos(-z) / PI)
+            continue(i + 1u32)
+        }
+    }
+    push_str(mut payload, "tint")
+    payload.push_byte(DOMAIN_STRAND)
+    payload.push_byte(4u8)
+    payload.push_byte(0u8)
+    payload.push_byte(0u8)
+    loop (i: u32 = 0u32) {
+        if i >= state.strands {
+            break
+        }
+        let grain = hash01(i)
+        let g = 0.6f32 + 0.4f32 * grain
+        push_f32(mut payload, g)
+        push_f32(mut payload, g * 0.8f32)
+        push_f32(mut payload, g * 0.6f32)
+        push_f32(mut payload, 1.0f32)
+        continue(i + 1u32)
+    }
+    push_str(mut payload, "along")
+    payload.push_byte(DOMAIN_POINT)
+    payload.push_byte(1u8)
+    payload.push_byte(0u8)
+    payload.push_byte(0u8)
+    loop (i: u32 = 0u32) {
+        if i >= state.strands {
+            break
+        }
+        loop (k: u32 = 0u32) {
+            if k >= state.keys {
+                break
+            }
+            push_f32(mut payload, k.to_f32() / (state.keys - 1u32).to_f32())
+            continue(k + 1u32)
+        }
+        continue(i + 1u32)
+    }
+    payload.push_u32_le(EXTRA_SIM)
+    payload.push_u32_le(44u32)
+    payload.push_u32_le(SIM_STRANDS)
+    payload.push_u32_le(0u32)
+    payload.push_u32_le(0u32)
+    push_f32(mut payload, 0.6f32)
+    push_f32(mut payload, 0.4f32)
+    push_f32(mut payload, 1.0f32)
+    push_f32(mut payload, 0.004f32)
+    push_f32(mut payload, 0.4f32)
+    push_f32(mut payload, 1300.0f32)
+    push_str(mut payload, "")
+    payload.push_u32_le(0u32)
+    pad4(mut payload)
+    let size = payload.len() - start
+    patch_u32(mut payload, start, size.to_u32())
+}
+
+priv fn eval_impl(ctx: u64, slot: [u8], frame: f32, inputs: [u8], out: u64) -> i32 needs { HostRaw, std.Unsafe } {
+    let a = box_addrs(ctx) ?? return ERR_INVALID_HANDLE
+    let state = match parse_slot(slot) {
+        .Some(s) => s,
+        .None => return ERR_VALIDATION
+    }
+    if !std.f32.is_finite(frame) {
+        return ERR_INVALID_ARG
+    }
+    let sway = 0.0f32
+    let q: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    let cnt = channels_count(inputs)
+    if cnt >= 4u32 {
+        sway = std.f32.from_bits(std.bytes.load_u32_le(inputs, 40u64))
+        q[0] = std.f32.from_bits(std.bytes.load_u32_le(inputs, 80u64))
+        q[1] = std.f32.from_bits(std.bytes.load_u32_le(inputs, 84u64))
+        q[2] = std.f32.from_bits(std.bytes.load_u32_le(inputs, 88u64))
+        q[3] = std.f32.from_bits(std.bytes.load_u32_le(inputs, 92u64))
+        let wave_id = std.bytes.load_u32_le(inputs, 136u64)
+        if wave_id == 1u32 {
+            let v0 = std.f32.from_bits(std.bytes.load_u32_le(inputs, 120u64))
+            let v2 = std.f32.from_bits(std.bytes.load_u32_le(inputs, 128u64))
+            sway += 0.2f32 * std.f32.sin(6.2831853f32 * v0) * v2
+        }
+    }
+    let body_hash = hash64("body.v1")
+    let body_held = resident(inputs, body_hash)
+    let label = "strands.v1.${state.strands}.${state.keys}"
+    let strand_hash = hash64(label)
+    let strands_held = resident(inputs, strand_hash)
+    let payload = Vec.with_capacity<u8>(220_000u64)
+    payload.push_u32_le(MAGIC_EVAL_V2)
+    payload.push_u16_le(EVAL_VERSION)
+    payload.push_u16_le(0u16)
+    payload.push_u64_le(0u64)
+    payload.push_u32_le(1u32)
+    payload.push_u32_le(1u32)
+    payload.push_u32_le(1u32)
+    payload.push_u32_le(2u32)
+    payload.push_u32_le(0u32)
+    payload.push_u32_le(0u32)
+    write_body(mut payload, state, sway, q, body_held)
+    write_strands(mut payload, state, sway, q, strand_hash, strands_held)
+    let bone_start = payload.len()
+    payload.push_u32_le(0u32)
+    push_str(mut payload, "root")
+    push_i32(mut payload, -1i32)
+    push_f32(mut payload, 0.0f32)
+    push_f32(mut payload, 0.0f32)
+    push_f32(mut payload, -1.0f32)
+    push_f32(mut payload, 0.0f32)
+    push_f32(mut payload, 0.0f32)
+    push_f32(mut payload, 1.0f32)
+    let world: [f32; 12] = [1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32]
+    for i in 0..12u64 {
+        push_f32(mut payload, world[i])
+    }
+    pad4(mut payload)
+    let bone_size = payload.len() - bone_start
+    patch_u32(mut payload, bone_start, bone_size.to_u32())
+    let m1 = payload.len()
+    payload.push_u32_le(0u32)
+    push_str(mut payload, "strands")
+    push_f32(mut payload, state.strands.to_f32())
+    pad4(mut payload)
+    let m1s = payload.len() - m1
+    patch_u32(mut payload, m1, m1s.to_u32())
+    let m2 = payload.len()
+    payload.push_u32_le(0u32)
+    push_str(mut payload, "topology_sent")
+    let sent = (if body_held { 0u32 } else { 1u32 }) + (if strands_held { 0u32 } else { 1u32 })
+    push_f32(mut payload, sent.to_f32())
+    pad4(mut payload)
+    let m2s = payload.len() - m2
+    patch_u32(mut payload, m2, m2s.to_u32())
+    out_clear_write(a, out, payload.view_of())
+}
+
+@export("bext_eval")
+pub fn bext_eval(ctx: u64, slot: [u8], frame: f32, inputs: [u8], out: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { HostRaw } {
+            eval_impl(ctx, slot, frame, inputs, out)
+        }
+    }
+}
+
+priv fn list_impl(ctx: u64, out: u64) -> i32 needs { HostRaw, std.Unsafe } {
+    let a = box_addrs(ctx) ?? return ERR_INVALID_HANDLE
+    let payload = Vec.new<u8>()
+    payload.push_u32_le(MAGIC_LIBRARY_V1)
+    payload.push_u32_le(1u32)
+    payload.push_u32_le(3u32)
+    let ids: [str; 3] = ["rest", "lean", "long"]
+    let labels: [str; 3] = ["Rest", "Lean", "Long strands"]
+    let cats: [str; 3] = ["Still", "Still", "Shape"]
+    let pixel: [u8; 4] = [200u8, 120u8, 60u8, 255u8]
+    loop (i: u64 = 0u64) {
+        if i >= 3u64 {
+            break
+        }
+        let start = payload.len()
+        payload.push_u32_le(0u32)
+        push_str(mut payload, ids[i])
+        push_str(mut payload, labels[i])
+        push_str(mut payload, cats[i])
+        payload.push_u32_le(1u32)
+        push_str(mut payload, "test")
+        payload.push_u32_le(2u32)
+        payload.push_u32_le(1u32)
+        payload.push_u32_le(1u32)
+        payload.push_u32_le(4u32)
+        for j in 0..4u64 {
+            payload.push_byte(pixel[j])
+        }
+        pad4(mut payload)
+        let size = payload.len() - start
+        patch_u32(mut payload, start, size.to_u32())
+        continue(i + 1u64)
+    }
+    out_clear_write(a, out, payload.view_of())
+}
+
+@export("bext_lib_list")
+pub fn bext_lib_list(ctx: u64, out: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { HostRaw } {
+            list_impl(ctx, out)
+        }
+    }
+}
+
+priv fn apply_impl(ctx: u64, item_addr: u64, slot: [u8], out: u64) -> i32 needs { HostRaw, std.Unsafe } {
+    let a = box_addrs(ctx) ?? return ERR_INVALID_HANDLE
+    let item = read_cstring(item_addr)
+    let longer = item == "long"
+    let lean = item == "lean"
+    if !longer && !lean && item != "rest" {
+        return ERR_NOT_FOUND
+    }
+    let state = match parse_slot(slot) {
+        .Some(s) => s,
+        .None => return ERR_VALIDATION
+    }
+    let payload = Vec.new<u8>()
+    payload.push_u32_le(MAGIC_APPLY_V1)
+    payload.push_u32_le(if longer { 0x00010001u32 } else { 1u32 })
+    payload.push_u32_le(if longer { 16u32 } else { 0u32 })
+    payload.push_u32_le(if longer { 0u32 } else { 1u32 })
+    if longer {
+        payload.push_u32_le(state.magic)
+        payload.push_u32_le(state.strands)
+        payload.push_u32_le(state.keys)
+        push_f32(mut payload, state.length * 1.5f32)
+    } else {
+        let start = payload.len()
+        payload.push_u32_le(0u32)
+        push_str(mut payload, "sway")
+        payload.push_u32_le(0u32)
+        push_f32(mut payload, if lean { 0.8f32 } else { 0.0f32 })
+        push_f32(mut payload, 0.0f32)
+        push_f32(mut payload, 0.0f32)
+        push_f32(mut payload, 0.0f32)
+        payload.push_u32_le(0u32)
+        pad4(mut payload)
+        let size = payload.len() - start
+        patch_u32(mut payload, start, size.to_u32())
+    }
+    out_clear_write(a, out, payload.view_of())
+}
+
+@export("bext_lib_apply")
+pub fn bext_lib_apply(ctx: u64, item: u64, slot: [u8], out: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { HostRaw } {
+            apply_impl(ctx, item, slot, out)
+        }
+    }
+}

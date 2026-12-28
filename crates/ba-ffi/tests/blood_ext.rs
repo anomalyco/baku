@@ -207,7 +207,7 @@ fn blood_ext_gpu_hooks_and_trap_recovery_through_ba_ffi() {
     };
     let (_tmp, root) = compile_fixture(&blood);
     let reg = ba_ffi::native_ext_registry();
-    let info = unsafe { reg.load_path(&root, std::ptr::null()) }.unwrap();
+    let info = unsafe { reg.load_path(&root) }.unwrap();
     assert_eq!(info.ext_id, "test.blood_ext");
 
     // gpu_probe through the real C ABI: every GPU/solver hook resolves via ba_host_lookup.

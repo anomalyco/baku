@@ -8,7 +8,7 @@
 // its borders elsewhere. A final colored pass relaxes the triangles touching the
 // last layout's shared vertices with their full mass and no averaging.
 struct Patch { vertices: u32, vertex_count: u32, rounds: u32, round_count: u32, triangles: u32 }
-struct Triangle { corners: u32, material: u32, id: u32, gradients: vec4f, turns: vec3f }
+struct Triangle { corners: u32, material: u32, id: u32, pad: u32, gradients: vec4f, turns: vec3f }
 struct Fabric { compliance: vec4f, limits: vec4f }
 // prev_a/prev_b shortcut the 1- and 2-copy cases in the previous layout so
 // passes 1..N-1 skip the copy_starts -> copies indirection.
@@ -38,7 +38,7 @@ const NO_COPY: u32 = 0xffffffffu;
 
 struct Vertex { start: vec4f, way: vec3f } // w: inverse mass of the copy
 // corners packs 3x 8-bit local vertex indices and min(material, 255) in bits 24..32.
-struct Local { gradients: vec4f, before: vec3f, corners: u32 }
+struct Local { gradients: vec4f, before: vec3f, corners: u32, pad: u32 }
 var<workgroup> vertices: array<Vertex, ROOM_VERTICES>;
 var<workgroup> local: array<Local, ROOM>;
 var<workgroup> pulls: array<array<f32, 6>, ROOM>;
@@ -202,7 +202,11 @@ fn relax_tri(
         rate * ws, rate * fs, s_zz,
     );
     let was_over = any(abs(s.value.xy) > lim * HOT_FACTOR);
-    var push = solve3(system, left);
+    // Compliance scales with 1/dt^2; normalize the symmetric 3x3 system so its
+    // determinant stays in range when substeps are short.
+    let scale = max(system[0].x, max(system[1].y, system[2].z));
+    let inv_scale = 1. / max(scale, 1e-30);
+    var push = solve3(system * inv_scale, left * inv_scale);
     // Threads that would pass their limit stop there, coupled with shear.
     let after = s.value.xy + vec2f(yy * push.x + wf * push.y + ws * push.z, wf * push.x + xx * push.y + fs * push.z);
     if any(abs(after) > lim) {
@@ -239,6 +243,7 @@ fn relax_tri(
 
 fn relax(index: u32, slot: u32, check_hot: bool) {
     let t = local[slot];
+    if t.pad != 0u { return; }
     let g = t.gradients;
     let at = corners(t.corners);
     let a = vertices[at.x];
@@ -286,7 +291,14 @@ fn solve(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) l
         let t = triangles[p.triangles + k];
         var pull = totals[t.id];
         var before: vec3f;
-        if stage.x == 0u {
+        if t.pad != 0u {
+            cached_val[t.id] = vec4f(0.);
+            let fi = t.id * 2u;
+            cached_frame[fi] = vec4f(0.);
+            cached_frame[fi + 1u] = vec4f(0.);
+            before = vec3f(0.);
+            pull = Pull(vec3f(0.), vec3f(0.));
+        } else if stage.x == 0u {
             let at = corners(t.corners);
             let i = vec3u(ids[p.vertices + at.x].id, ids[p.vertices + at.y].id, ids[p.vertices + at.z].id);
             let a = origin[i.x];
@@ -314,7 +326,7 @@ fn solve(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) l
         } else {
             before = cached_val[t.id].xyz;
         }
-        local[k] = Local(t.gradients, before, t.corners);
+        local[k] = Local(t.gradients, before, t.corners, t.pad);
         pulls[k] = array<f32, 6>(pull.weft.x, pull.weft.y, pull.weft.z, pull.warp.x, pull.warp.y, pull.warp.z);
         tri_id[k] = t.id;
     }

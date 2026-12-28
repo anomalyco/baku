@@ -1,6 +1,7 @@
 //! Bind each armature once per import, then evaluate its pose and skins at
 //! the saved sample. The CPU backend avoids a GPU context and readback for
 //! an import whose result must immediately be available to the BSG1 writer.
+use crate::dom::frame_data::{self, BoneMatrices, BoneSampleMap};
 use anyhow::{Context, Result, ensure};
 use ba_anim::rig::Rig;
 use ba_blend::{
@@ -19,6 +20,24 @@ use std::{
 pub(super) struct Pose {
     pub world: Mat4,
     pub bones: HashMap<String, (Mat4, f32)>,
+}
+
+fn apply_bone_overrides(pose: &mut Pose, overrides: &BoneMatrices) {
+    for (name, matrix) in overrides {
+        if !matrix.is_finite() {
+            continue;
+        }
+        if let Some(entry) = pose.bones.get_mut(name) {
+            entry.0 = *matrix;
+        } else {
+            pose.bones.insert(name.clone(), (*matrix, 0.0));
+        }
+    }
+}
+
+fn stored_bone_override(file: &Blend<'_>, id: u64) -> Option<BoneMatrices> {
+    let bytes = file.get(id).and_then(frame_data::actor_bones)?;
+    frame_data::decode_actor_bones(bytes).ok()
 }
 
 #[derive(Default)]
@@ -120,6 +139,8 @@ pub(super) fn evaluate_pose(
     if groups.is_empty() || !frame.is_finite() {
         return sample;
     }
+    let needed: Vec<u64> = groups.keys().copied().collect();
+    let sampled_bones = frame_data::sample_bones_for(file, &needed, frame);
     let by_old: HashMap<_, _> = objects.iter().map(|o| (o.old, o)).collect();
     let mut names = HashMap::new();
     for o in objects {
@@ -192,13 +213,19 @@ pub(super) fn evaluate_pose(
             .zip(pose.bones)
             .map(|(b, m)| (b.name.clone(), (m, b.length)))
             .collect();
-        sample.poses.insert(
-            id,
-            Pose {
-                world: pose.world,
-                bones,
-            },
-        );
+        let fallback = stored_bone_override(file, id);
+        let mut rig_pose = Pose {
+            world: pose.world,
+            bones,
+        };
+        if let Some(overrides) = sampled_bones
+            .get(&id)
+            .map(|bones| bones.as_ref())
+            .or(fallback.as_ref())
+        {
+            apply_bone_overrides(&mut rig_pose, overrides);
+        }
+        sample.poses.insert(id, rig_pose);
         for (user, mesh) in users.iter().zip(meshes) {
             let Ok(points) = mesh.positions.cpu() else {
                 continue;
@@ -255,6 +282,7 @@ pub(super) fn evaluate_pose(
 /// skinning geometry or building a BSG1 snapshot.
 pub(super) struct BoneRigs {
     players: Vec<(u64, AnimatedRig)>,
+    fallbacks: HashMap<u64, BoneMatrices>,
 }
 
 impl BoneRigs {
@@ -267,6 +295,7 @@ impl BoneRigs {
         if needed.is_empty() {
             return Self {
                 players: Vec::new(),
+                fallbacks: HashMap::new(),
             };
         }
         let by_old: HashMap<_, _> = objects.iter().map(|o| (o.old, o)).collect();
@@ -280,6 +309,7 @@ impl BoneRigs {
             .and_then(|_| resolve_file_libraries(file, dir));
         let engine = Engine::cpu();
         let mut players = Vec::with_capacity(needed.len());
+        let mut fallbacks = HashMap::new();
         for &id in needed {
             let Some(&arm) = by_old.get(&id) else {
                 continue;
@@ -297,20 +327,31 @@ impl BoneRigs {
             let Ok(rig) = rig else {
                 continue;
             };
+            if let Some(fallback) = stored_bone_override(file, id) {
+                fallbacks.insert(id, fallback);
+            }
             let Ok(player) = AnimatedRig::prepare(&engine, rig) else {
                 continue;
             };
             players.push((id, player));
         }
-        Self { players }
+        Self { players, fallbacks }
     }
 
-    pub(super) fn evaluate(&mut self, frame: f32) -> HashMap<u64, Pose> {
+    pub(super) fn evaluate(
+        &mut self,
+        frame: f32,
+        sampled_bones: &BoneSampleMap,
+    ) -> HashMap<u64, Pose> {
         let mut poses = HashMap::with_capacity(self.players.len());
         if !frame.is_finite() {
             return poses;
         }
-        for (id, player) in &mut self.players {
+        let Self {
+            players,
+            fallbacks,
+        } = self;
+        for (id, player) in players {
             let Ok((pose, _)) = player.evaluate(frame) else {
                 continue;
             };
@@ -323,13 +364,18 @@ impl BoneRigs {
                 .zip(pose.bones)
                 .map(|(b, m)| (b.name.clone(), (m, b.length)))
                 .collect();
-            poses.insert(
-                *id,
-                Pose {
-                    world: pose.world,
-                    bones,
-                },
-            );
+            let mut rig_pose = Pose {
+                world: pose.world,
+                bones,
+            };
+            if let Some(overrides) = sampled_bones
+                .get(id)
+                .map(|bones| bones.as_ref())
+                .or_else(|| fallbacks.get(id))
+            {
+                apply_bone_overrides(&mut rig_pose, overrides);
+            }
+            poses.insert(*id, rig_pose);
         }
         poses
     }

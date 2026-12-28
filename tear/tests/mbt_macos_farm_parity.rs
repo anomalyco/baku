@@ -544,7 +544,7 @@ fn write_probe_extension(
     fs::write(
         ext_dir.join("extension.toml"),
         format!(
-            "[extension]\nid = \"{EXT_ID}\"\nversion = \"{EXT_VERSION}\"\n\n[native]\nabi_version = 2\nlibrary = \"track20_parity_probe\"\n"
+            "[extension]\nid = \"{EXT_ID}\"\nversion = \"{EXT_VERSION}\"\n\n[native]\nabi_version = 3\nlibrary = \"track20_parity_probe\"\n"
         ),
     )?;
     fs::write(ext_dir.join("assets/nested/deep/weights.bin"), weights)?;
@@ -947,7 +947,7 @@ fn extension_bundle_identity_rebuild_metadata_and_boundaries() -> Result<()> {
     fs::write(
         traversal_ext.join("extension.toml"),
         format!(
-            "[extension]\nid = \"{EXT_ID}\"\nversion = \"{EXT_VERSION}\"\n\n[native]\nabi_version = 2\nlibrary = \"../outside_probe\"\n"
+            "[extension]\nid = \"{EXT_ID}\"\nversion = \"{EXT_VERSION}\"\n\n[native]\nabi_version = 3\nlibrary = \"../outside_probe\"\n"
         ),
     )?;
     let err = pack_binary_dir(&traversal_ext, &target, true)

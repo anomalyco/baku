@@ -653,6 +653,8 @@ pub extern service Baku {
                  face_groups: [u32], mut out: u64) -> i32 = "ba_links_new";
     fn links_pose(links: u64, @ptr nodes: [f32], node_count: std.ffi.CSize,
                   @ptr poses: [f32], pose_count: std.ffi.CSize) -> i32 = "ba_links_pose";
+    fn links_speed(links: u64, @ptr speeds: [f32], body_count: std.ffi.CSize) -> i32 = "ba_links_speed";
+    fn links_pairs(links: u64, pairs: [LinksPair]) -> i32 = "ba_links_pairs";
     fn links_step(links: u64, @ptr step: [LinksStep],
                   @ptr vertices: [f32], vertex_count: std.ffi.CSize,
                   @ptr targets: [f32], target_count: std.ffi.CSize,

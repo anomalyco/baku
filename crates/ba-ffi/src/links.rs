@@ -14,10 +14,12 @@ pub const BA_LINK_SURFACE: u32 = ba_links::LINK_SURFACE;
 pub const BA_JOINT_POINT: u32 = ba_links::JOINT_POINT;
 pub const BA_JOINT_HINGE: u32 = ba_links::JOINT_HINGE;
 pub const BA_JOINT_WELD: u32 = ba_links::JOINT_WELD;
+pub const BA_JOINT_CONE: u32 = ba_links::JOINT_CONE;
 
 pub type BaLinksRod = ba_links::LinksRod;
 pub type BaLinksBody = ba_links::LinksBody;
 pub type BaLinksJoint = ba_links::LinksJoint;
+pub type BaLinksPair = ba_links::LinksPair;
 pub type BaLinksCollider = ba_links::LinksCollider;
 pub type BaLinksStep = ba_links::LinksStep;
 pub type BaLinksStats = ba_links::LinksStats;
@@ -25,6 +27,7 @@ pub type BaLinksStats = ba_links::LinksStats;
 const _: () = assert!(size_of::<BaLinksRod>() == 64);
 const _: () = assert!(size_of::<BaLinksBody>() == 80);
 const _: () = assert!(size_of::<BaLinksJoint>() == 84);
+const _: () = assert!(size_of::<BaLinksPair>() == 16);
 const _: () = assert!(size_of::<BaLinksCollider>() == 40);
 const _: () = assert!(size_of::<BaLinksStep>() == 40);
 const _: () = assert!(size_of::<BaLinksStats>() == 32);
@@ -123,6 +126,43 @@ pub unsafe extern "C" fn ba_links_pose(
         let poses = unsafe { slice(poses.cast::<[f32; 7]>(), pose_count)? };
         with(&LINKS, links, |sim| {
             sim.pose(nodes, poses).map_err(|e| invalid(&e.to_string()))
+        })
+    })
+}
+
+/// Set body linear (COM) and angular speeds in world space: `body_count * 6`
+/// floats (`vx,vy,vz, wx,wy,wz`) per body. Kinematic bodies are skipped.
+///
+/// # Safety
+/// `speeds` must be readable and aligned for `body_count * 6` floats.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_links_speed(
+    links: BaLinks,
+    speeds: *const f32,
+    body_count: usize,
+) -> BaStatus {
+    boundary(|| {
+        let speeds = unsafe { slice(speeds.cast::<[f32; 6]>(), body_count)? };
+        with(&LINKS, links, |sim| {
+            sim.speed(speeds).map_err(|e| invalid(&e.to_string()))
+        })
+    })
+}
+
+/// Replace the named body-body contact pairs (`pair_count` elements).
+///
+/// # Safety
+/// `pairs` must be readable and aligned for `pair_count` `BaLinksPair` elements.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_links_pairs(
+    links: BaLinks,
+    pairs: *const BaLinksPair,
+    pair_count: usize,
+) -> BaStatus {
+    boundary(|| {
+        let pairs = unsafe { slice(pairs, pair_count)? };
+        with(&LINKS, links, |sim| {
+            sim.set_pairs(pairs).map_err(|e| invalid(&e.to_string()))
         })
     })
 }

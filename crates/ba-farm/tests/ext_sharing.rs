@@ -5,7 +5,7 @@
 //! fail-fast preflight.
 
 use anyhow::{Context, Result};
-use ba_ext::native_v2::{NativeExtRegistry, decode_eval_v2};
+use ba_ext::native_v2::{NativeExtRegistry, decode_eval_v2, target_lib_filenames};
 use ba_farm::{
     CancellationToken, Device, Id, Product, Recipe, Unit,
     broker::{Cohort, Event, Home},
@@ -101,19 +101,97 @@ async fn wait(f: impl Fn() -> bool) -> Result<()> {
     .context("timed out waiting for farm condition")
 }
 
-/// Compile the real C `ba-ext` v2 `test_ext` fixture into `out_dir/test_ext`
+#[cfg(unix)]
+fn blood_version(path: &Path) -> (u32, u32, u32) {
+    let out = Command::new(path)
+        .arg("--version")
+        .output()
+        .unwrap_or_else(|e| panic!("failed to run {} --version: {e}", path.display()));
+    assert!(
+        out.status.success(),
+        "{} --version failed: {}",
+        path.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text
+        .lines()
+        .find(|l| l.trim_start().starts_with("blood "))
+        .unwrap_or_else(|| panic!("unexpected blood --version output: {text:?}"));
+    let token = line
+        .trim_start_matches("blood")
+        .split_whitespace()
+        .next()
+        .expect("missing version token");
+    let mut parts = token.split('.');
+    let major = parts
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .expect("major version");
+    let minor = parts
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .expect("minor version");
+    let patch = parts
+        .next()
+        .map(|s| s.split(|c: char| !c.is_ascii_digit()).next().unwrap_or(""))
+        .and_then(|s| s.parse::<u32>().ok())
+        .expect("patch version");
+    (major, minor, patch)
+}
+
+#[cfg(unix)]
+fn find_blood() -> Option<PathBuf> {
+    if let Some(explicit) = std::env::var_os("BLOOD_BIN").filter(|v| !v.is_empty()) {
+        let path = PathBuf::from(explicit);
+        assert!(
+            path.is_file(),
+            "BLOOD_BIN points to a missing file: {}",
+            path.display()
+        );
+        let version = blood_version(&path);
+        assert!(
+            version >= (0, 0, 25),
+            "BLOOD_BIN {} is blood {}.{}.{}, require >= 0.0.25",
+            path.display(),
+            version.0,
+            version.1,
+            version.2
+        );
+        return Some(path);
+    }
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let candidate = dir.join(if cfg!(windows) { "blood.exe" } else { "blood" });
+        if candidate.is_file() && blood_version(&candidate) >= (0, 0, 25) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Compile the pure-Blood `ba-ext` v3 `test_ext` fixture into `out_dir/test_ext`
 /// along with an `assets/marker.bin` file (and optional extra asset payload).
 #[cfg(unix)]
 fn compile_real_test_ext(out_dir: &Path, extra_asset_bytes: usize) -> PathBuf {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let ext_crate = manifest_dir.parent().unwrap().join("ba-ext");
-    let include_dir = ext_crate.join("include");
     let src_dir = ext_crate.join("testdata").join("test_ext");
     let ext_dir = out_dir.join("test_ext");
     std::fs::create_dir_all(ext_dir.join("assets")).unwrap();
+    std::fs::create_dir_all(ext_dir.join("src")).unwrap();
     std::fs::copy(
         src_dir.join("extension.toml"),
         ext_dir.join("extension.toml"),
+    )
+    .unwrap();
+    std::fs::copy(src_dir.join("package.blood"), ext_dir.join("package.blood")).unwrap();
+    std::fs::copy(
+        src_dir.join("src/test_ext.blood"),
+        ext_dir.join("src/test_ext.blood"),
     )
     .unwrap();
     std::fs::write(ext_dir.join("assets/marker.bin"), b"BAKU_EXT_ASSET_OK").unwrap();
@@ -124,21 +202,40 @@ fn compile_real_test_ext(out_dir: &Path, extra_asset_bytes: usize) -> PathBuf {
         }
         std::fs::write(ext_dir.join("assets/weights.bin"), blob).unwrap();
     }
-    let out_lib = ext_dir.join(format!(
-        "{}baku_test_ext.{}",
-        std::env::consts::DLL_PREFIX,
-        std::env::consts::DLL_EXTENSION
-    ));
-    let status = Command::new("cc")
-        .args(["-shared", "-fPIC", "-O2", "-I"])
-        .arg(&include_dir)
-        .arg(src_dir.join("test_ext.c"))
-        .arg("-o")
+    let blood = find_blood().expect("blood >= 0.0.25 is required to compile test_ext");
+    let target = host_target_triple();
+    let filename = target_lib_filenames("baku_test_ext", &target)
+        .into_iter()
+        .next()
+        .expect("host target library filename");
+    let out_lib = ext_dir.join("lib").join(&target).join(filename);
+    std::fs::create_dir_all(out_lib.parent().unwrap()).unwrap();
+    let output = Command::new(&blood)
+        .args([
+            "--no-color",
+            "build",
+            "test_ext",
+            "--release",
+            "--emit",
+            "cdylib",
+            "-o",
+        ])
         .arg(&out_lib)
-        .arg("-lm")
-        .status()
-        .expect("invoke cc");
-    assert!(status.success(), "failed to compile test_ext.c");
+        .current_dir(&ext_dir)
+        .env("BLOOD_TOOLCHAIN", "local")
+        .output()
+        .expect("spawn blood build");
+    assert!(
+        output.status.success(),
+        "failed to compile pure-Blood test_ext:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        out_lib.is_file(),
+        "blood build did not produce {}",
+        out_lib.display()
+    );
     ext_dir
 }
 
@@ -229,10 +326,18 @@ impl Renderer for ExtCheckingRenderer {
                     .push("missing or corrupt assets/marker.bin".into());
                 return Err(Reason::Failed);
             }
-            // Actually dlopen & execute the real native v2 extension!
+            // Actually dlopen & execute the real native v3 extension!
+            if let Ok(Some(lib_file)) = ba_ext::native_v2::resolve_library_path_for_target(
+                &dirs[0],
+                "baku_test_ext",
+                &host_target_triple(),
+                true,
+            ) {
+                let _ = ba_ext::native_v2::probe_library_loadable(&lib_file);
+            }
             let reg = NativeExtRegistry::new();
-            // SAFETY: loading the test_ext.c fixture compiled by this test; it accepts null host_api.
-            let info = match unsafe { reg.load_path(&dirs[0], std::ptr::null()) } {
+            // SAFETY: loading the pure-Blood test_ext fixture compiled by this test.
+            let info = match unsafe { reg.load_path(&dirs[0]) } {
                 Ok(info) => info,
                 Err(e) => {
                     self.0
@@ -503,7 +608,7 @@ id = "studio.private_rig"
 version = "0.9.0"
 
 [native]
-abi_version = 2
+abi_version = 3
 library = "private_rig"
 "#,
     )?;
@@ -638,7 +743,7 @@ id = "baku.public_demo"
 version = "2.1.0"
 
 [native]
-abi_version = 2
+abi_version = 3
 library = "public_demo"
 "#,
     )?;
@@ -764,7 +869,7 @@ id = "baku.blood_demo"
 version = "0.1.0"
 
 [native]
-abi_version = 2
+abi_version = 3
 library = "blood_demo"
 "#,
     )?;
@@ -818,7 +923,7 @@ fn write_minimal_blood_ext(dir: &Path, id: &str, lib_name: &str, pkg_name: &str,
     std::fs::write(
         dir.join("extension.toml"),
         format!(
-            "[extension]\nid = \"{id}\"\nversion = \"1.0.0\"\n\n[native]\nabi_version = 2\nlibrary = \"{lib_name}\"\n"
+            "[extension]\nid = \"{id}\"\nversion = \"1.0.0\"\n\n[native]\nabi_version = 3\nlibrary = \"{lib_name}\"\n"
         ),
     )
     .unwrap();
@@ -1036,7 +1141,7 @@ fn corrupt_binary_without_source_fails_loudly_with_raw_dlopen_error() -> Result<
     std::fs::create_dir_all(&ext_dir)?;
     std::fs::write(
         ext_dir.join("extension.toml"),
-        "[extension]\nid = \"baku.corrupt_only\"\nversion = \"1.0.0\"\n\n[native]\nabi_version = 2\nlibrary = \"corrupt_only\"\n",
+        "[extension]\nid = \"baku.corrupt_only\"\nversion = \"1.0.0\"\n\n[native]\nabi_version = 3\nlibrary = \"corrupt_only\"\n",
     )?;
     let lib_name = format!(
         "{}corrupt_only.{}",
@@ -1235,7 +1340,7 @@ fn compile_offset_ext(ext_dir: &Path, offset_cm: i32, marker: &[u8]) {
             "name = \"Offset Regression Extension\"\n",
             "\n",
             "[native]\n",
-            "abi_version = 2\n",
+            "abi_version = 3\n",
             "library = \"baku_offset_test\"\n",
         ),
     )

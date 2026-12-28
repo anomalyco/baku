@@ -43,8 +43,6 @@ use super::sim::Core;
 use crate::{Face, Point, Result};
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
-use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
 use wgpu::{Buffer, BufferUsages as Usage};
 
 pub(crate) const WGSL: &str = include_str!("bvh.wgsl");
@@ -273,210 +271,64 @@ impl Bvh {
     }
 }
 
-/// The surface around the primitives, with vertices at the same place joined.
-struct Surface<'a> {
-    primitives: &'a [Face],
-    rest: &'a [Point],
-    joined: Vec<u32>,
-}
-
-/// Primitives in the order of the leaves. Every subtree gets one connected patch
-/// where there is one, never mixed with a surface that is only close by, so the
-/// boxes stay small when the cloth folds or a limb moves away from another.
+/// Primitives in the order of the leaves. Consecutive blocks are cut along the
+/// widest centroid axis, so every subtree is a compact spatial patch of the
+/// surface and refitting stays cheap on body and clothing meshes alike.
 fn order(primitives: &[Face], rest: &[Point]) -> Vec<u32> {
-    let mut places = HashMap::with_capacity(rest.len());
-    let joined = (0..)
-        .zip(rest)
-        .map(|(i, p)| *places.entry(p.map(|v| (v + 0.).to_bits())).or_insert(i))
+    let count = primitives.len();
+    if count == 0 {
+        return Vec::new();
+    }
+    let at = |v: u32| Vec3::from(rest.get(v as usize).copied().unwrap_or([0.; 3]));
+    let centers: Vec<Vec3> = primitives
+        .iter()
+        .map(|face| {
+            let [a, b, c] = face.map(at);
+            (a + b + c) / 3.
+        })
         .collect();
-    let surface = Surface {
-        primitives,
-        rest,
-        joined,
-    };
-    let mut items: Vec<u32> = (0..primitives.len() as u32).collect();
-    surface.split(&mut items, &mut vec![NONE; rest.len()]);
+    let mut items: Vec<u32> = (0..count as u32).collect();
+    split(&mut items, &centers);
     items
 }
 
-impl Surface<'_> {
-    fn corners(&self, item: u32) -> [usize; 3] {
-        self.primitives[item as usize].map(|v| self.joined[v as usize] as usize)
+fn split(items: &mut [u32], centers: &[Vec3]) {
+    if items.len() <= 4 {
+        return;
     }
-
-    fn split(&self, items: &mut [u32], slot: &mut [u32]) {
-        if items.len() <= 4 {
-            return;
-        }
-        let mut child = 4;
-        while child * 4 < items.len() {
-            child *= 4;
-        }
-        let cut = items.len().div_ceil(child).div_ceil(2) * child;
-        self.arrange(items, cut, slot);
-        let (left, right) = items.split_at_mut(cut);
-        if left.len() > 1 << 12 {
-            let mut other = vec![NONE; slot.len()];
-            std::thread::scope(|scope| {
-                scope.spawn(|| self.split(left, &mut other));
-                self.split(right, slot);
-            });
-        } else {
-            self.split(left, slot);
-            self.split(right, slot);
-        }
+    let mut child = 4;
+    while child * 4 < items.len() {
+        child *= 4;
     }
-
-    /// Brings the first `cut` items of the best cut to the front. `slot` is
-    /// scratch by vertex, all `NONE` between calls.
-    fn arrange(&self, items: &mut [u32], cut: usize, slot: &mut [u32]) {
-        let mut vertices = vec![];
-        for &item in &*items {
-            for v in self.corners(item) {
-                if slot[v] == NONE {
-                    slot[v] = vertices.len() as u32;
-                    vertices.push(v);
-                }
-            }
-        }
-        let faces: Vec<[usize; 3]> = items
-            .iter()
-            .map(|&i| self.corners(i).map(|v| slot[v] as usize))
-            .collect();
-        for &v in &vertices {
-            slot[v] = NONE;
-        }
-        let points: Vec<Vec3> = vertices.iter().map(|&v| self.rest[v].into()).collect();
-        let mut first = vec![0; vertices.len() + 1];
-        for f in &faces {
-            for v in f {
-                first[v + 1] += 1;
-            }
-        }
-        for v in 0..vertices.len() {
-            first[v + 1] += first[v];
-        }
-        let mut next = first.clone();
-        let mut around = vec![0; 3 * faces.len()];
-        for (i, f) in faces.iter().enumerate() {
-            for &v in f {
-                around[next[v]] = i;
-                next[v] += 1;
-            }
-        }
-
-        let mut patch = vec![usize::MAX; vertices.len()];
-        let mut centers: Vec<(Vec3, usize)> = vec![];
-        let mut queue = vec![];
-        for start in 0..vertices.len() {
-            if patch[start] != usize::MAX {
-                continue;
-            }
-            let id = centers.len();
-            patch[start] = id;
-            queue.push(start);
-            let (mut sum, mut n) = (Vec3::ZERO, 0);
-            while let Some(v) = queue.pop() {
-                sum += points[v];
-                n += 1;
-                for &f in &around[first[v]..first[v + 1]] {
-                    for w in faces[f] {
-                        if patch[w] == usize::MAX {
-                            patch[w] = id;
-                            queue.push(w);
-                        }
-                    }
-                }
-            }
-            centers.push((sum / n as f32, start));
-        }
-        // Separate patches are lined up along the axis they spread over most.
-        let lo = centers.iter().fold(Vec3::INFINITY, |b, c| b.min(c.0));
-        let hi = centers.iter().fold(Vec3::NEG_INFINITY, |b, c| b.max(c.0));
-        let axis = (hi - lo).max_position();
-        let mut line: Vec<usize> = (0..centers.len()).collect();
-        line.sort_by(|&a, &b| {
-            centers[a].0[axis]
-                .total_cmp(&centers[b].0[axis])
-                .then(a.cmp(&b))
+    let cut = items.len().div_ceil(child).div_ceil(2) * child;
+    arrange(items, cut, centers);
+    let (left, right) = items.split_at_mut(cut);
+    if left.len() > 1 << 12 {
+        std::thread::scope(|scope| {
+            scope.spawn(|| split(left, centers));
+            split(right, centers);
         });
-        let mut sizes = vec![0; centers.len()];
-        for f in &faces {
-            sizes[patch[f[0]]] += 1;
-        }
-        let mut rank = vec![0; centers.len()];
-        let mut before = 0;
-        let mut divided = line[0];
-        for (r, &p) in line.iter().enumerate() {
-            rank[p] = r;
-            if before < cut {
-                divided = p;
-            }
-            before += sizes[p];
-        }
-
-        let away = |start: usize| {
-            let mut far = vec![f32::INFINITY; vertices.len()];
-            let mut heap = BinaryHeap::from([(Reverse(0u32), start)]);
-            far[start] = 0.;
-            let mut last = start;
-            while let Some((Reverse(bits), v)) = heap.pop() {
-                let d = f32::from_bits(bits);
-                if d > far[v] {
-                    continue;
-                }
-                last = v;
-                for &f in &around[first[v]..first[v + 1]] {
-                    for w in faces[f] {
-                        let through = d + points[v].distance(points[w]);
-                        if through < far[w] {
-                            far[w] = through;
-                            heap.push((Reverse(through.to_bits()), w));
-                        }
-                    }
-                }
-            }
-            (far, last)
-        };
-        let (_, end) = away(centers[divided].1);
-        let (far, _) = away(end);
-        let along = |k: usize| points.iter().map(|p| p[k]).collect();
-        // Across the way from end to end, or across an axis: the cut that parts
-        // the fewest vertices leaves the roundest patches.
-        let mut best = usize::MAX;
-        let mut chosen = vec![];
-        for field in [far, along(0), along(1), along(2)] {
-            let mut keyed: Vec<(usize, f32, usize)> = faces
-                .iter()
-                .enumerate()
-                .map(|(i, f)| {
-                    let p = patch[f[0]];
-                    let inside = p == divided;
-                    let d = if inside {
-                        f.iter().map(|&v| field[v]).sum()
-                    } else {
-                        0.
-                    };
-                    (rank[p], d, i)
-                })
-                .collect();
-            keyed.select_nth_unstable_by(cut, |a, b| {
-                a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2))
-            });
-            let mut sides = vec![0u8; vertices.len()];
-            for (at, key) in keyed.iter().enumerate() {
-                for v in faces[key.2] {
-                    sides[v] |= if at < cut { 1 } else { 2 };
-                }
-            }
-            let parted = sides.iter().filter(|&&s| s == 3).count();
-            if parted < best {
-                best = parted;
-                chosen = keyed.iter().map(|key| items[key.2]).collect();
-            }
-        }
-        items.copy_from_slice(&chosen);
+    } else {
+        split(left, centers);
+        split(right, centers);
     }
+}
+
+/// Brings the first `cut` items, ordered along the widest centroid axis, to the
+/// front. Selecting the median is linear per level, so the whole order is O(n log n).
+fn arrange(items: &mut [u32], cut: usize, centers: &[Vec3]) {
+    let (mut lo, mut hi) = (Vec3::INFINITY, Vec3::NEG_INFINITY);
+    for &item in &*items {
+        let c = centers[item as usize];
+        lo = lo.min(c);
+        hi = hi.max(c);
+    }
+    let axis = (hi - lo).max_position();
+    items.select_nth_unstable_by(cut, |a, b| {
+        centers[*a as usize][axis]
+            .total_cmp(&centers[*b as usize][axis])
+            .then(a.cmp(b))
+    });
 }
 
 #[cfg(test)]

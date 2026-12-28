@@ -1278,3 +1278,62 @@ BA_HIDDEN BaStatus ba_scene_snow_vertex_contact(BaScene scene, uint32_t index, u
 BA_HIDDEN BaStatus ba_scene_snow_apply_contact(BaScene scene, uint32_t index, uint32_t frame) {
   BA_REQ_API(); return BA_TLS_HOST->scene_snow_apply_contact(scene, index, frame);
 }
+BA_HIDDEN BaStatus ba_cloth_settle_raw(const BaClothRawInput *input, float *out_positions,
+                                   float *out_folds) {
+  BA_REQ_API(); return BA_TLS_HOST->cloth_settle_raw(input, out_positions, out_folds);
+}
+BA_HIDDEN BaStatus ba_cloth_folds_raw(const float *rest_pos, const float *posed_pos, size_t vert_count,
+                                      const uint32_t *tris, size_t tri_count,
+                                      const BaClothBendHinge *hinges, size_t hinge_count,
+                                      float *out_pos, float *out_slack) {
+  BA_REQ_API(); return BA_TLS_HOST->cloth_folds_raw(rest_pos, posed_pos, vert_count, tris, tri_count,
+                                                    hinges, hinge_count, out_pos, out_slack);
+}
+BA_HIDDEN BaStatus ba_hair_clamp_raw(const uint32_t *offsets, size_t strand_count, const float *positions,
+                                     const float *radii, size_t point_count,
+                                     const float *skin_verts, size_t skin_vert_count,
+                                     const uint32_t *skin_tris, size_t skin_tri_count,
+                                     float clearance, float max_depth, uint32_t flags,
+                                     float *out_positions, uint32_t *out_lifted) {
+  BA_REQ_API(); return BA_TLS_HOST->hair_clamp_raw(offsets, strand_count, positions, radii, point_count,
+                                                   skin_verts, skin_vert_count, skin_tris, skin_tri_count,
+                                                   clearance, max_depth, flags, out_positions, out_lifted);
+}
+BA_HIDDEN BaStatus ba_links_speed(BaLinks links, const float *speeds, size_t body_count) {
+  BA_REQ_API(); return BA_TLS_HOST->links_speed(links, speeds, body_count);
+}
+BA_HIDDEN BaStatus ba_links_pairs(BaLinks links, const BaLinksPair *pairs, size_t pair_count) {
+  BA_REQ_API(); return BA_TLS_HOST->links_pairs(links, pairs, pair_count);
+}
+BA_HIDDEN BaStatus ba_armature_bones(BaScene scene, uint32_t object, uint8_t *out_ptr, size_t out_cap,
+                                     size_t *out_len) {
+  BA_REQ_API(); return BA_TLS_HOST->armature_bones(scene, object, out_ptr, out_cap, out_len);
+}
+BA_HIDDEN BaStatus ba_armature_bone_matrix(BaScene scene, uint32_t object, const char *bone, float frame,
+                                           float *out_mat3x4) {
+  BA_REQ_API(); return BA_TLS_HOST->armature_bone_matrix(scene, object, bone, frame, out_mat3x4);
+}
+BA_HIDDEN BaStatus ba_object_parent_bone(BaScene scene, uint32_t object, uint32_t target, const char *bone) {
+  BA_REQ_API(); return BA_TLS_HOST->object_parent_bone(scene, object, target, bone);
+}
+BA_HIDDEN BaStatus ba_armature_put(BaScene scene, uint32_t object, const BaBoneDef *bones,
+                                   size_t bone_count, const uint8_t *names, size_t names_len) {
+  BA_REQ_API(); return BA_TLS_HOST->armature_put(scene, object, bones, bone_count, names, names_len);
+}
+BA_HIDDEN BaStatus ba_armature_key_bones(BaScene scene, uint32_t object, const char *layer, uint32_t mode,
+                                         const float *frames, size_t frame_count,
+                                         const uint8_t *bone_names, size_t bone_names_len,
+                                         size_t bone_count, const float *quats_xyzw,
+                                         const float *locations_opt) {
+  BA_REQ_API(); return BA_TLS_HOST->armature_key_bones(scene, object, layer, mode, frames, frame_count,
+                                                       bone_names, bone_names_len, bone_count, quats_xyzw,
+                                                       locations_opt);
+}
+BA_HIDDEN BaStatus ba_armature_add_ik(BaScene scene, uint32_t object, const char *bone, uint32_t target,
+                                      const char *subtarget_opt, uint32_t pole_target,
+                                      const char *pole_subtarget_opt, float pole_angle, uint32_t chain_len,
+                                      uint32_t iterations) {
+  BA_REQ_API(); return BA_TLS_HOST->armature_add_ik(scene, object, bone, target, subtarget_opt,
+                                                   pole_target, pole_subtarget_opt, pole_angle, chain_len,
+                                                   iterations);
+}

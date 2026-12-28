@@ -1056,7 +1056,7 @@ async fn cloud_only_extension_install_failure_surfaces_diagnostic_not_worker_off
     std::fs::create_dir_all(&ext_dir)?;
     std::fs::write(
         ext_dir.join("extension.toml"),
-        "[extension]\nschema = \"baku.extension/2\"\nid = \"test.broken\"\nversion = \"1.0.0\"\nname = \"Broken\"\n\n[native]\nabi_version = 2\nlibrary = \"test_broken\"\n",
+        "[extension]\nschema = \"baku.extension/2\"\nid = \"test.broken\"\nversion = \"1.0.0\"\nname = \"Broken\"\n\n[native]\nabi_version = 3\nlibrary = \"test_broken\"\n",
     )?;
     let lib_name = if cfg!(target_os = "macos") {
         "libtest_broken.dylib"

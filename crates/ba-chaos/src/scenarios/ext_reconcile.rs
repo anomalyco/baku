@@ -109,7 +109,7 @@ fn write_cross_abi_blood_ext(dir: &Path, asset_bytes: usize) -> Result<String> {
     fs::write(
         dir.join("extension.toml"),
         format!(
-            "[extension]\nid = \"{EXT_ID}\"\nversion = \"1.0.0\"\n\n[native]\nabi_version = 2\nlibrary = \"{EXT_LIB}\"\n"
+            "[extension]\nid = \"{EXT_ID}\"\nversion = \"1.0.0\"\n\n[native]\nabi_version = 3\nlibrary = \"{EXT_LIB}\"\n"
         ),
     )?;
     // Omit `entry:` to match real Blood extensions that declare only `name:` and `ffi:`.
@@ -321,7 +321,7 @@ async fn run_portable_ext_swarm(work_dir: &Path) -> Result<Value> {
     fs::create_dir_all(&nosrc_dir)?;
     fs::write(
         nosrc_dir.join("extension.toml"),
-        "[extension]\nid = \"baku.chaos_nosrc\"\nversion = \"1.0.0\"\n\n[native]\nabi_version = 2\nlibrary = \"chaos_nosrc\"\n",
+        "[extension]\nid = \"baku.chaos_nosrc\"\nversion = \"1.0.0\"\n\n[native]\nabi_version = 3\nlibrary = \"chaos_nosrc\"\n",
     )?;
     let nosrc_lib = format!(
         "{}chaos_nosrc.{}",

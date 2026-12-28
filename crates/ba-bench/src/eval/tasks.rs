@@ -82,7 +82,7 @@ pub const ALL_TASKS: &[TaskSpec] = &[
     TaskSpec {
         id: "extension-manifest-interop",
         title: "Pure-Blood ba-ext v2 TOML Manifest & Binary State Slot",
-        summary: "Author zero-JSON extension.toml (abi_version=2) + Blood BakuExt binary state-slot round-trip",
+        summary: "Author zero-JSON extension.toml (abi_version=3) + Blood BakuExt binary state-slot round-trip",
     },
     TaskSpec {
         id: "capstone-blind-production",
@@ -474,7 +474,7 @@ Requirements:
    TOML manifest schema:
    - `[extension]`: `schema = \"baku.extension/2\"`, `id = \"eval.prop\"`, `version = \"0.1.0\"`, \
      `name`, `summary`
-   - `[native]`: `abi_version = 2`, `library = \"eval_prop\"`
+   - `[native]`: `abi_version = 3`, `library = \"eval_prop\"`
    - `[capabilities]`: `ops = [\"eval.prop.inspect\"]`, `state_slots = [\"eval.prop.state\"]`
    Do NOT create any `.json` files inside `extensions/`.
 2. Author `scene.blood` (using Baku's Blood extension service; inspect the installed \
@@ -1494,7 +1494,7 @@ license = "GPL-3.0-or-later"
 tags = ["eval", "prop"]
 
 [native]
-abi_version = 2
+abi_version = 3
 library = "eval_prop"
 
 [capabilities]

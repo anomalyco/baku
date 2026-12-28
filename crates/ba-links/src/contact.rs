@@ -584,3 +584,82 @@ pub(crate) fn friction_grad_hess(
 pub(crate) fn outer3(a: DVec3, b: DVec3) -> DMat3 {
     DMat3::from_cols(a * b.x, a * b.y, a * b.z)
 }
+
+/// Deterministic closest points between two line segments (including degenerate point segments).
+fn closest_segment_points(p1: DVec3, q1: DVec3, p2: DVec3, q2: DVec3) -> (DVec3, DVec3) {
+    let d1 = q1 - p1;
+    let d2 = q2 - p2;
+    let r = p1 - p2;
+    let a = d1.length_squared();
+    let e = d2.length_squared();
+    let f = d2.dot(r);
+    if a <= 1e-24 && e <= 1e-24 {
+        return (p1, p2);
+    }
+    let (mut s, t);
+    if a <= 1e-24 {
+        s = 0.0;
+        t = if e > 1e-24 { (f / e).clamp(0.0, 1.0) } else { 0.0 };
+    } else {
+        let c = d1.dot(r);
+        if e <= 1e-24 {
+            t = 0.0;
+            s = (-c / a).clamp(0.0, 1.0);
+        } else {
+            let b = d1.dot(d2);
+            let denom = a * e - b * b;
+            s = if denom > 1e-24 {
+                ((b * f - c * e) / denom).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let mut tt = (b * s + f) / e;
+            if tt < 0.0 {
+                tt = 0.0;
+                s = (-c / a).clamp(0.0, 1.0);
+            } else if tt > 1.0 {
+                tt = 1.0;
+                s = ((b - c) / a).clamp(0.0, 1.0);
+            }
+            t = tt;
+        }
+    }
+    (p1 + d1 * s, p2 + d2 * t)
+}
+
+/// Nearest points between two capsule chains/spheres.
+///
+/// Each slice holds world-space centerline points: one point is a sphere, and
+/// consecutive points form capsule segments. Returns the nearest pair of
+/// centerline points and their distance. Ties resolve deterministically by
+/// first segment pair in iteration order.
+pub(crate) fn nearest_capsule_chain_points(
+    a: &[DVec3],
+    b: &[DVec3],
+) -> Option<(DVec3, DVec3, f64)> {
+    if a.is_empty() || b.is_empty() {
+        return None;
+    }
+    let seg_a = if a.len() == 1 { 1 } else { a.len() - 1 };
+    let seg_b = if b.len() == 1 { 1 } else { b.len() - 1 };
+    let seg = |pts: &[DVec3], i: usize| -> (DVec3, DVec3) {
+        if pts.len() == 1 {
+            (pts[0], pts[0])
+        } else {
+            (pts[i], pts[i + 1])
+        }
+    };
+    let mut best: Option<(DVec3, DVec3, f64)> = None;
+    for i in 0..seg_a {
+        let (a0, a1) = seg(a, i);
+        for j in 0..seg_b {
+            let (b0, b1) = seg(b, j);
+            let (wa, wb) = closest_segment_points(a0, a1, b0, b1);
+            let d2 = (wa - wb).length_squared();
+            if best.is_none() || d2 < best.unwrap().2 {
+                best = Some((wa, wb, d2));
+            }
+        }
+    }
+    best.map(|(wa, wb, d2)| (wa, wb, d2.sqrt()))
+}

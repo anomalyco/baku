@@ -16,8 +16,9 @@ mod solver;
 pub use cache::{CacheKey, PointCache};
 pub use collider::{
     BVH_NONE, BvhNode, CapsuleCollider, Colliders, ContactHit, MeshCollider, SegmentContactHit,
-    SphereCollider, TRI_DOUBLE_SIDED, apply_coulomb, closest_point_triangle,
-    closest_points_segments, compute_vertex_normals, query_contact, query_segment_contact,
+    SphereCollider, TRI_DOUBLE_SIDED, apply_coulomb, clamp_strands_outside_mesh,
+    closest_point_triangle, closest_points_segments, compute_vertex_normals, query_contact,
+    query_segment_contact,
 };
 pub use contact::*;
 pub use cpu::{CpuGroomSolver, settle_cpu};
@@ -30,7 +31,7 @@ pub use groom::{
 };
 pub use interp::{
     ChildBinding, ChildCurves, FurLayer, FurLayerKind, GpuChildEvaluator, INTERP_WGSL, SurfaceMaps,
-    interpolate_children_cpu, interpolate_children_gpu,
+    clamp_children_outside_skin, interpolate_children_cpu, interpolate_children_gpu,
 };
 pub use mechanics::*;
 pub use solver::{Diagnostics, Frame, Solver};

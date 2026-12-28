@@ -32,6 +32,12 @@ pub extern service BakuExt {
     fn actor_bake_info(scene: u64, entity: std.ffi.CStr, @ptr mut out: [ActorBakeInfo]) -> i32 = "ba_actor_bake_info";
     fn armature_set_bone_pose(scene: u64, obj: u32, bone: std.ffi.CStr, frame: u32, @ptr quat: [f32], @ptr loc: Option<[f32]>) -> i32 = "ba_armature_set_bone_pose";
     fn anim_solve_fullbody_ik(scene: u64, obj: u32, frame: u32, end_bone: std.ffi.CStr, chain_len: u32, @ptr target: [f32], @ptr pole: Option<[f32]>, iters: u32) -> i32 = "ba_anim_solve_fullbody_ik";
+    fn armature_bones(scene: u64, obj: u32, mut out: [u8], mut out_len: u64) -> i32 = "ba_armature_bones";
+    fn armature_bone_matrix(scene: u64, obj: u32, bone: std.ffi.CStr, frame: f32, @ptr mut out: [f32]) -> i32 = "ba_armature_bone_matrix";
+    fn object_parent_bone(scene: u64, obj: u32, target: u32, bone: std.ffi.CStr) -> i32 = "ba_object_parent_bone";
+    fn armature_put(scene: u64, obj: u32, @ptr bones: [BaBoneDef], bone_count: std.ffi.CSize, @ptr names: [u8], names_len: std.ffi.CSize) -> i32 = "ba_armature_put";
+    fn armature_key_bones(scene: u64, obj: u32, layer: std.ffi.CStr, mode: u32, @ptr frames: [f32], frame_count: std.ffi.CSize, @ptr bone_names: [u8], bone_names_len: std.ffi.CSize, bone_count: std.ffi.CSize, @ptr quats: [f32], @ptr locations: Option<[f32]>) -> i32 = "ba_armature_key_bones";
+    fn armature_add_ik(scene: u64, obj: u32, bone: std.ffi.CStr, target: u32, subtarget: Option<std.ffi.CStr>, pole_target: u32, pole_subtarget: Option<std.ffi.CStr>, pole_angle: f32, chain_len: u32, iterations: u32) -> i32 = "ba_armature_add_ik";
 }
 
 pub fn ext_discover(dirs: str) -> u32 needs { Baku, BakuExt } fails { BaError } {
@@ -180,5 +186,176 @@ pub fn Scene.solve_fullbody_ik(s: Scene, obj: Obj, frame: u32, end_bone: str, ch
     let no_pole: Option<[f32]> = .None
     provide { std.mem.Arena } {
         expect_ok(BakuExt.anim_solve_fullbody_ik(s.handle, obj.id, frame, cstr(end_bone)?, chain_len, t, no_pole, iters))?
+    }
+}
+
+/// Bone definition for `Scene.armature_put`. `parent` is an index into the slice, or negative for a root.
+pub struct BoneDef {
+    pub name: str
+    pub parent: i32
+    pub head: [f32; 3]
+    pub tail: [f32; 3]
+    pub roll: f32
+}
+
+/// Flat C layout matching `BaBoneDef` in `armature.rs` (40 bytes, no pointers).
+@derive(Copy) @repr(C)
+pub struct BaBoneDef {
+    pub name_off: u32
+    pub name_len: u32
+    pub parent: i32
+    pub head: [f32; 3]
+    pub tail: [f32; 3]
+    pub roll: f32
+}
+
+pub const BONE_ROOT: i32 = -1i32
+pub const BONE_LAYER_REPLACE: u32 = 0u32
+pub const BONE_LAYER_COMBINE: u32 = 1u32
+
+/// Bone names of an armature object, parents before children.
+pub fn Obj.bones(o: Obj) -> Vec<str> needs { Baku, BakuExt } fails { BaError } {
+    let buf: Vec<u8> = Vec.filled(256u64, 0u8)
+    let n = 0u64
+    let st = BakuExt.armature_bones(o.scene.handle, o.id, mut std.Vec.view_of_mut(mut buf), mut n)
+    if st == BA_BUFFER_TOO_SMALL {
+        let cap = if n < 1u64 { 1u64 } else { n }
+        buf = Vec.filled(cap, 0u8)
+        expect_ok(BakuExt.armature_bones(o.scene.handle, o.id, mut std.Vec.view_of_mut(mut buf), mut n))?
+    } else {
+        expect_ok(st)?
+    }
+    split_nul_strings(buf, n)?
+}
+
+/// World-space row-major 3x4 matrix of one bone at `frame`.
+pub fn Obj.bone(o: Obj, name: str, frame: f32) -> [f32; 12] needs { Baku, BakuExt } fails { BaError } {
+    let out: [f32; 12] = [0.0; 12]
+    provide { std.mem.Arena } {
+        expect_ok(BakuExt.armature_bone_matrix(o.scene.handle, o.id, cstr(name)?, frame, mut out))?
+    }
+    out
+}
+
+/// Parent this object to a bone of the target armature.
+pub fn Obj.parent_bone(o: Obj, target: Obj, bone: str) needs { Baku, BakuExt } fails { BaError } {
+    same(o.scene, target.scene)?
+    provide { std.mem.Arena } {
+        expect_ok(BakuExt.object_parent_bone(o.scene.handle, o.id, target.id, cstr(bone)?))?
+    }
+}
+
+/// Create or replace an armature's bones on `object` (converting an Empty to Armature).
+pub fn Scene.armature_put(s: Scene, object: Obj, bones: [BoneDef]) needs { Baku, BakuExt } fails { BaError } {
+    same(s, object.scene)?
+    let names: Vec<u8> = []
+    let defs: Vec<BaBoneDef> = []
+    let offset = 0u32
+    for b in bones {
+        let start = offset
+        let n = b.name.len().to_u32()
+        let i = 0u64
+        while i < b.name.len() {
+            names.push(std.text.byte(b.name, i))
+            i = i + 1u64
+        }
+        names.push(0u8)
+        defs.push(BaBoneDef {
+            name_off: start,
+            name_len: n,
+            parent: b.parent,
+            head: b.head,
+            tail: b.tail,
+            roll: b.roll,
+        })
+        offset = start + n + 1u32
+    }
+    provide { std.mem.Arena } {
+        expect_ok(BakuExt.armature_put(
+            s.handle,
+            object.id,
+            defs.view_of(),
+            std.ffi.CSize.from_u64(bones.len),
+            names.view_of(),
+            std.ffi.CSize.from_u64(names.len()),
+        ))?
+    }
+}
+
+/// Key many bone rotations (and optional locations) in one edit.
+/// `layer` "" writes the object's own action; another name writes a named NLA strip.
+pub fn Obj.key_bones(o: Obj, layer: str, mode: u32, frames: [f32], bones: [str], quats: [f32], locations: [f32]) needs { Baku, BakuExt } fails { BaError } {
+    let n = frames.len
+    let m = bones.len
+    if quats.len != n * m * 4u64 || (locations.len != 0u64 && locations.len != n * m * 3u64) {
+        fail BaError { status: BA_INVALID_ARGUMENT }
+    }
+    let names: Vec<u8> = []
+    for b in bones {
+        let j = 0u64
+        while j < b.len() {
+            names.push(std.text.byte(b, j))
+            j = j + 1u64
+        }
+        names.push(0u8)
+    }
+    let loc: Option<[f32]> = if locations.len == 0u64 { .None } else { .Some { value: locations } }
+    provide { std.mem.Arena } {
+        expect_ok(BakuExt.armature_key_bones(
+            o.scene.handle,
+            o.id,
+            cstr(layer)?,
+            mode,
+            frames,
+            std.ffi.CSize.from_u64(n),
+            names.view_of(),
+            std.ffi.CSize.from_u64(names.len()),
+            std.ffi.CSize.from_u64(m),
+            quats,
+            loc,
+        ))?
+    }
+}
+
+/// Add an IK constraint on `bone` targeting `target` (chain length 0 = whole chain).
+pub fn Obj.add_ik(o: Obj, bone: str, target: Obj, chain_len: u32, iterations: u32) needs { Baku, BakuExt } fails { BaError } {
+    same(o.scene, target.scene)?
+    let no_sub: Option<std.ffi.CStr> = .None
+    let no_pole_sub: Option<std.ffi.CStr> = .None
+    provide { std.mem.Arena } {
+        expect_ok(BakuExt.armature_add_ik(
+            o.scene.handle,
+            o.id,
+            cstr(bone)?,
+            target.id,
+            no_sub,
+            0u32,
+            no_pole_sub,
+            0.0,
+            chain_len,
+            iterations,
+        ))?
+    }
+}
+
+/// Add an IK constraint with a pole target and pole angle (radians).
+pub fn Obj.add_ik_pole(o: Obj, bone: str, target: Obj, pole: Obj, pole_angle: f32, chain_len: u32, iterations: u32) needs { Baku, BakuExt } fails { BaError } {
+    same(o.scene, target.scene)?
+    same(o.scene, pole.scene)?
+    let no_sub: Option<std.ffi.CStr> = .None
+    let no_pole_sub: Option<std.ffi.CStr> = .None
+    provide { std.mem.Arena } {
+        expect_ok(BakuExt.armature_add_ik(
+            o.scene.handle,
+            o.id,
+            cstr(bone)?,
+            target.id,
+            no_sub,
+            pole.id,
+            no_pole_sub,
+            pole_angle,
+            chain_len,
+            iterations,
+        ))?
     }
 }

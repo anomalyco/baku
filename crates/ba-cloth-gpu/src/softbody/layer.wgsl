@@ -10,6 +10,11 @@ struct Dims { count: u32, stride: u32, width: u32, pad: u32 }
 
 const F32_MAX: f32 = 3.402823466e38;
 const TWO_EPS: f32 = 2.38418579e-7;
+// Guarded Newton/bisection is strictly bounded so a shader can never spin on
+// degenerate coefficients or an extreme impulse.
+const MAX_ROOT_ITERS: u32 = 64u;
+// Smallest binary32 normal stretch strictly above the compression pole at -1.
+const MIN_STRAIN: f32 = -0.99999994;
 
 // Separate tangential and normal solvers so tangential strain x == -1 never
 // evaluates shear / (1 + x)^2, and shear axes avoid two divisions per step.
@@ -21,43 +26,83 @@ fn root_shear(rhs: f32, linear: f32, cubic: f32) -> f32 {
     var hi = max(bound, 0.);
     var x = lo + (hi - lo) * 0.5;
     if !(x > lo && x < hi) { return x; }
-    loop {
+    for (var iter = 0u; iter < MAX_ROOT_ITERS; iter = iter + 1u) {
         let k = cubic * x * x;
         let error = (linear + k) * x - rhs;
-        if abs(error) <= TWO_EPS * abs(rhs) { break; }
-        if error < 0. { lo = x; } else { hi = x; }
-        let candidate = x - error / (linear + 3. * k);
-        let mid = lo + (hi - lo) * 0.5;
-        x = select(mid, candidate, candidate > lo && candidate < hi);
-        if !(x > lo && x < hi) { break; }
+        if !(abs(error) <= F32_MAX) {
+            let mid = lo + (hi - lo) * 0.5;
+            if !(mid > lo && mid < hi) { return x; }
+            x = mid;
+        } else {
+            if abs(error) <= TWO_EPS * abs(rhs) { return x; }
+            if error < 0. { lo = x; } else { hi = x; }
+            let candidate = x - error / (linear + 3. * k);
+            let mid = lo + (hi - lo) * 0.5;
+            x = select(mid, candidate, candidate > lo && candidate < hi);
+            if !(x > lo && x < hi) { return x; }
+        }
     }
+    let mid = lo + (hi - lo) * 0.5;
+    return select(mid, x, x > lo && x < hi);
+}
+
+fn normal_done(x: f32) -> f32 {
+    if x <= -1. { return MIN_STRAIN; }
     return x;
 }
 
 fn root_normal(rhs: f32, linear: f32, shear: f32, cubic: f32) -> f32 {
     if rhs == 0. { return 0.; }
     let bound = rhs / linear;
-    if !(abs(bound) <= F32_MAX) { return bound; }
+    if !(abs(bound) <= F32_MAX) {
+        if bound < -F32_MAX { return MIN_STRAIN; }
+        return normal_done(bound);
+    }
     var lo = max(min(bound, 0.), -1.);
     var hi = max(bound, 0.);
     var x = rhs / (linear + 2. * shear);
     if !(x > lo && x < hi) {
         x = lo + (hi - lo) * 0.5;
-        if !(x > lo && x < hi) { return x; }
+        if !(x > lo && x < hi) { return normal_done(x); }
     }
-    loop {
+    for (var iter = 0u; iter < MAX_ROOT_ITERS; iter = iter + 1u) {
         let l = 1. + x;
         let n = shear / (l * l);
         let k = cubic * x * x;
         let error = (linear + k + n * (l + 1.)) * x - rhs;
-        if abs(error) <= TWO_EPS * abs(rhs) { break; }
-        if error < 0. { lo = x; } else { hi = x; }
-        let candidate = x - error / (linear + 3. * k + 2. * n / l);
-        let mid = lo + (hi - lo) * 0.5;
-        x = select(mid, candidate, candidate > lo && candidate < hi);
-        if !(x > lo && x < hi) { break; }
+        if !(abs(error) <= F32_MAX) {
+            let mid = lo + (hi - lo) * 0.5;
+            if !(mid > lo && mid < hi) { return normal_done(x); }
+            x = mid;
+        } else {
+            if abs(error) <= TWO_EPS * abs(rhs) { return normal_done(x); }
+            if error < 0. { lo = x; } else { hi = x; }
+            let candidate = x - error / (linear + 3. * k + 2. * n / l);
+            let mid = lo + (hi - lo) * 0.5;
+            x = select(mid, candidate, candidate > lo && candidate < hi);
+            if !(x > lo && x < hi) { return normal_done(x); }
+        }
     }
-    return x;
+    let mid = lo + (hi - lo) * 0.5;
+    return normal_done(select(mid, x, x > lo && x < hi));
+}
+
+// Far outside the physical operating regime the nonlinear stiffness can make
+// average acceleration unstable at a coarse dt. Switch that step to L-stable
+// backward Euler; normal/published loads keep the exact average-acceleration path.
+fn stiffness_shear(x: f32, eff: f32, cubic: f32) -> f32 {
+    if !(abs(x) <= F32_MAX) || abs(x) > 8. { return F32_MAX; }
+    let k = 3. * cubic * x * x;
+    return (eff + k) / eff;
+}
+
+fn stiffness_normal(x: f32, eff: f32, shear: f32, cubic: f32) -> f32 {
+    if !(abs(x) <= F32_MAX) || abs(x) > 8. || !(1. + x > 0.05) { return F32_MAX; }
+    let l = 1. + x;
+    let k = 3. * cubic * x * x;
+    let n = 2. * shear / (l * l * l);
+    let small = eff + 2. * shear;
+    return (eff + k + n) / small;
 }
 
 @compute @workgroup_size(64)
@@ -96,6 +141,9 @@ fn solve(@builtin(global_invocation_id) id: vec3u) {
     let eff_y = lin_y + sup_y;
     let eff_z = lin_z + sup_z;
     let limit_m = p.support.w;
+    // A contact limit may only stop outward motion; never let it push the
+    // normal strain through the incompressibility pole at -1.
+    let limit = max(meas_z + limit_m / h, MIN_STRAIN);
 
     // First sample has dt == 0 (settled equilibrium); handle outside the loop
     // so 2 / dt is never evaluated at zero.
@@ -106,8 +154,8 @@ fn solve(@builtin(global_invocation_id) id: vec3u) {
     var sy = root_shear(rhs0_y, eff_y, select(cub_sym, cub_neg_y, rhs0_y < 0.));
     var sz = root_normal(first.z / h + bias_z, eff_z, g, cub_sym);
     // Compare in displacement units before dividing so FLT_MAX never overflows.
-    if (sz - meas_z) * h > limit_m {
-        sz = meas_z + limit_m / h;
+    if (sz - meas_z) * h > limit_m || sz > limit {
+        sz = min(sz, limit);
     }
     var vx = 0.; var vy = 0.; var vz = 0.;
     var ax = 0.; var ay = 0.; var az = 0.;
@@ -123,11 +171,17 @@ fn solve(@builtin(global_invocation_id) id: vec3u) {
         settled_z = settled_z && load.z == first.z;
         if settled_x && settled_y && settled_z { continue; }
         let dt = load.w;
-        let rate = 2. / dt;
-        let rate2 = rate * rate;
         if !settled_x {
-            let pred = sx + dt * (vx + 0.25 * dt * ax);
-            let v = vx + 0.5 * dt * ax;
+            let pred_normal = sx + dt * (vx + 0.25 * dt * ax);
+            let v_normal = vx + 0.5 * dt * ax;
+            let stiff_strain = stiffness_shear(sx, eff_x, cub_sym);
+            let stiff_pred = stiffness_shear(pred_normal, eff_x, cub_sym);
+            let use_be = stiff_strain > 4096. || stiff_pred > 4096.
+                || (abs(pred_normal - sx) > 1. && (stiff_strain > 16. || stiff_pred > 16.));
+            let rate = select(2. / dt, 1. / dt, use_be);
+            let rate2 = rate * rate;
+            let pred = select(pred_normal, sx + dt * vx, use_be);
+            let v = select(v_normal, vx, use_be);
             let k = rate * (rate + damp_x);
             let rhs = load.x / h + bias_x + k * pred - damp_x * v;
             let next = root_shear(rhs, eff_x + k, cub_sym);
@@ -137,8 +191,16 @@ fn solve(@builtin(global_invocation_id) id: vec3u) {
             sx = next;
         }
         if !settled_y {
-            let pred = sy + dt * (vy + 0.25 * dt * ay);
-            let v = vy + 0.5 * dt * ay;
+            let pred_normal = sy + dt * (vy + 0.25 * dt * ay);
+            let v_normal = vy + 0.5 * dt * ay;
+            let stiff_strain = stiffness_shear(sy, eff_y, select(cub_sym, cub_neg_y, sy < 0.));
+            let stiff_pred = stiffness_shear(pred_normal, eff_y, select(cub_sym, cub_neg_y, pred_normal < 0.));
+            let use_be = stiff_strain > 4096. || stiff_pred > 4096.
+                || (abs(pred_normal - sy) > 1. && (stiff_strain > 16. || stiff_pred > 16.));
+            let rate = select(2. / dt, 1. / dt, use_be);
+            let rate2 = rate * rate;
+            let pred = select(pred_normal, sy + dt * vy, use_be);
+            let v = select(v_normal, vy, use_be);
             let k = rate * (rate + damp_y);
             let rhs = load.y / h + bias_y + k * pred - damp_y * v;
             let next = root_shear(rhs, eff_y + k, select(cub_sym, cub_neg_y, rhs < 0.));
@@ -148,14 +210,22 @@ fn solve(@builtin(global_invocation_id) id: vec3u) {
             sy = next;
         }
         if !settled_z {
-            let pred = sz + dt * (vz + 0.25 * dt * az);
-            let v = vz + 0.5 * dt * az;
+            let pred_normal = sz + dt * (vz + 0.25 * dt * az);
+            let v_normal = vz + 0.5 * dt * az;
+            let stiff_strain = stiffness_normal(sz, eff_z, g, cub_sym);
+            let stiff_pred = stiffness_normal(pred_normal, eff_z, g, cub_sym);
+            let use_be = stiff_strain > 4096. || stiff_pred > 4096.
+                || (abs(pred_normal - sz) > 1. && (stiff_strain > 16. || stiff_pred > 16.));
+            let rate = select(2. / dt, 1. / dt, use_be);
+            let rate2 = rate * rate;
+            let pred = select(pred_normal, sz + dt * vz, use_be);
+            let v = select(v_normal, vz, use_be);
             let k = rate * (rate + damp_z);
             let rhs = load.z / h + bias_z + k * pred - damp_z * v;
             var next = root_normal(rhs, eff_z + k, g, cub_sym);
-            let hit = (next - meas_z) * h >= limit_m;
+            let hit = (next - meas_z) * h >= limit_m || next >= limit;
             if hit {
-                next = meas_z + limit_m / h;
+                next = min(next, limit);
             }
             let d = next - pred;
             az = rate2 * d;
