@@ -12,7 +12,8 @@ struct SdfParams {
 @group(0) @binding(1) var<storage, read_write> sdf_lattice: array<f32>;
 
 const DEFORM_HDR: u32 = 16u;
-const DEFORM_STRIDE: u32 = 40u;
+const DEFORM_NODE_STRIDE: u32 = 16u;
+const DEFORM_TRI_STRIDE: u32 = 32u;
 
 fn unpack_n10(bits: u32) -> vec3<f32> {
   let v = vec3<u32>(bits, bits >> 10u, bits >> 20u);
@@ -77,6 +78,14 @@ fn lvec3(at: u32) -> vec3<f32> {
   return vec3(sdf_lattice[at], sdf_lattice[at + 1u], sdf_lattice[at + 2u]);
 }
 
+fn mid_box_d2(p: vec3<f32>, nat: u32) -> f32 {
+  let lo = 0.5 * (lvec3(nat) + lvec3(nat + 8u));
+  let hi = 0.5 * (lvec3(nat + 4u) + lvec3(nat + 12u));
+  let eps = 1e-6 * (vec3(1.0) + max(abs(lo), abs(hi)));
+  let d = p - clamp(p, lo - eps, hi + eps);
+  return dot(d, d);
+}
+
 @compute @workgroup_size(64)
 fn build_narrow_band(
   @builtin(global_invocation_id) gid: vec3<u32>,
@@ -105,57 +114,58 @@ fn build_narrow_band(
   let is_open = (bitcast<u32>(sdf_lattice[base + 9u]) & 1u) != 0u;
   let shell = sdf_lattice[base + 10u];
   let nodes = base + DEFORM_HDR;
+  let tris = nodes + count * DEFORM_NODE_STRIDE;
 
-  // Seed upper bound by descending toward the nearer child.
-  var uk = 0u;
-  loop {
-    let uat = nodes + uk * DEFORM_STRIDE;
-    let uend = bitcast<u32>(sdf_lattice[uat + 3u]);
-    if (uk + 1u >= uend) { break; }
-    uk += 1u;
-    let lat = nodes + uk * DEFORM_STRIDE;
-    let right = bitcast<u32>(sdf_lattice[lat + 3u]);
-    if (right < uend) {
-      let rat = nodes + right * DEFORM_STRIDE;
-      let da = p - clamp(p, lvec3(lat), lvec3(lat + 4u));
-      let db = p - clamp(p, lvec3(rat), lvec3(rat + 4u));
-      if (dot(db, db) < dot(da, da)) { uk = right; }
-    }
-  }
-  let uat = nodes + uk * DEFORM_STRIDE;
   var best2 = 1e30;
-  if ((bitcast<u32>(sdf_lattice[uat + 7u]) & 1u) == 0u) {
-    let ua = 0.5 * (lvec3(uat + 8u) + lvec3(uat + 20u));
-    let uv = p - ua;
-    best2 = dot(uv, uv) * 1.0001 + 1e-12;
-  }
-
   var best_i = NONE;
   var best_delta = vec3(0.0);
   var best_feat = 0u;
-  var k = 0u;
-  while (k < count) {
-    let at = nodes + k * DEFORM_STRIDE;
-    let lo = lvec3(at);
-    let hi = lvec3(at + 4u);
-    let d = p - clamp(p, lo, hi);
-    if (dot(d, d) >= best2) {
-      k = bitcast<u32>(sdf_lattice[at + 3u]);
-      continue;
+  if (count > 0u) {
+    var uk = 0u;
+    loop {
+      let uat = nodes + uk * DEFORM_NODE_STRIDE;
+      let uend = bitcast<u32>(sdf_lattice[uat + 3u]);
+      let left = uk + 1u;
+      if (left >= uend) { break; }
+      uk = left;
+      let lat = nodes + left * DEFORM_NODE_STRIDE;
+      let right = bitcast<u32>(sdf_lattice[lat + 3u]);
+      if (right < uend) {
+        if (mid_box_d2(p, nodes + right * DEFORM_NODE_STRIDE) < mid_box_d2(p, lat)) { uk = right; }
+      }
     }
-    let cur = k;
-    k += 1u;
-    if ((bitcast<u32>(sdf_lattice[at + 7u]) & 1u) != 0u) { continue; }
-    let a = 0.5 * (lvec3(at + 8u) + lvec3(at + 20u));
-    let b = 0.5 * (lvec3(at + 12u) + lvec3(at + 24u));
-    let c = 0.5 * (lvec3(at + 16u) + lvec3(at + 28u));
-    let res = tri_closest_d2(p, a, b, c);
-    let d2 = dot(res.xyz, res.xyz);
-    if (d2 < best2) {
-      best2 = d2;
-      best_i = cur;
-      best_delta = res.xyz;
-      best_feat = bitcast<u32>(res.w);
+    if ((bitcast<u32>(sdf_lattice[nodes + uk * DEFORM_NODE_STRIDE + 7u]) & 1u) == 0u) {
+      let utat = tris + uk * DEFORM_TRI_STRIDE;
+      let ua = 0.5 * (lvec3(utat) + lvec3(utat + 12u));
+      let ub = 0.5 * (lvec3(utat + 4u) + lvec3(utat + 16u));
+      let uc = 0.5 * (lvec3(utat + 8u) + lvec3(utat + 20u));
+      let sr = tri_closest_d2(p, ua, ub, uc);
+      best2 = dot(sr.xyz, sr.xyz) * 1.0001 + 1e-12;
+    }
+    var k = 0u;
+    while (k < count) {
+      let nat = nodes + k * DEFORM_NODE_STRIDE;
+      if (mid_box_d2(p, nat) >= best2) {
+        k = bitcast<u32>(sdf_lattice[nat + 3u]);
+        continue;
+      }
+      let cur = k;
+      k += 1u;
+      if ((bitcast<u32>(sdf_lattice[nat + 7u]) & 1u) != 0u) { continue; }
+      let tat = tris + cur * DEFORM_TRI_STRIDE;
+      let a = 0.5 * (lvec3(tat) + lvec3(tat + 12u));
+      let b = 0.5 * (lvec3(tat + 4u) + lvec3(tat + 16u));
+      let c = 0.5 * (lvec3(tat + 8u) + lvec3(tat + 20u));
+      let td = p - clamp(p, min(a, min(b, c)), max(a, max(b, c)));
+      if (dot(td, td) >= best2) { continue; }
+      let res = tri_closest_d2(p, a, b, c);
+      let d2 = dot(res.xyz, res.xyz);
+      if (d2 < best2) {
+        best2 = d2;
+        best_i = cur;
+        best_delta = res.xyz;
+        best_feat = bitcast<u32>(res.w);
+      }
     }
   }
 
@@ -165,36 +175,36 @@ fn build_narrow_band(
     if (is_open) {
       phi = dist - shell;
     } else {
-      let at = nodes + best_i * DEFORM_STRIDE;
-      let a = 0.5 * (lvec3(at + 8u) + lvec3(at + 20u));
-      let b = 0.5 * (lvec3(at + 12u) + lvec3(at + 24u));
-      let c = 0.5 * (lvec3(at + 16u) + lvec3(at + 28u));
+      let at = tris + best_i * DEFORM_TRI_STRIDE;
+      let a = 0.5 * (lvec3(at) + lvec3(at + 12u));
+      let b = 0.5 * (lvec3(at + 4u) + lvec3(at + 16u));
+      let c = 0.5 * (lvec3(at + 8u) + lvec3(at + 20u));
       let fn_mid = norm_or(cross(b - a, c - a), vec3(0.0, 0.0, 1.0));
       var pseudo = fn_mid;
       switch (best_feat) {
         case 1u: {
+          pseudo = norm_or(norm_or(unpack_n10(bitcast<u32>(sdf_lattice[at + 3u])), fn_mid)
+                         + norm_or(unpack_n10(bitcast<u32>(sdf_lattice[at + 15u])), fn_mid), fn_mid);
+        }
+        case 2u: {
+          pseudo = norm_or(norm_or(unpack_n10(bitcast<u32>(sdf_lattice[at + 7u])), fn_mid)
+                         + norm_or(unpack_n10(bitcast<u32>(sdf_lattice[at + 19u])), fn_mid), fn_mid);
+        }
+        case 3u: {
           pseudo = norm_or(norm_or(unpack_n10(bitcast<u32>(sdf_lattice[at + 11u])), fn_mid)
                          + norm_or(unpack_n10(bitcast<u32>(sdf_lattice[at + 23u])), fn_mid), fn_mid);
         }
-        case 2u: {
-          pseudo = norm_or(norm_or(unpack_n10(bitcast<u32>(sdf_lattice[at + 15u])), fn_mid)
+        case 4u: {
+          pseudo = norm_or(norm_or(unpack_n10(bitcast<u32>(sdf_lattice[at + 24u])), fn_mid)
                          + norm_or(unpack_n10(bitcast<u32>(sdf_lattice[at + 27u])), fn_mid), fn_mid);
         }
-        case 3u: {
-          pseudo = norm_or(norm_or(unpack_n10(bitcast<u32>(sdf_lattice[at + 19u])), fn_mid)
-                         + norm_or(unpack_n10(bitcast<u32>(sdf_lattice[at + 31u])), fn_mid), fn_mid);
-        }
-        case 4u: {
-          pseudo = norm_or(norm_or(unpack_n10(bitcast<u32>(sdf_lattice[at + 32u])), fn_mid)
-                         + norm_or(unpack_n10(bitcast<u32>(sdf_lattice[at + 35u])), fn_mid), fn_mid);
-        }
         case 5u: {
-          pseudo = norm_or(norm_or(unpack_n10(bitcast<u32>(sdf_lattice[at + 33u])), fn_mid)
-                         + norm_or(unpack_n10(bitcast<u32>(sdf_lattice[at + 36u])), fn_mid), fn_mid);
+          pseudo = norm_or(norm_or(unpack_n10(bitcast<u32>(sdf_lattice[at + 25u])), fn_mid)
+                         + norm_or(unpack_n10(bitcast<u32>(sdf_lattice[at + 28u])), fn_mid), fn_mid);
         }
         case 6u: {
-          pseudo = norm_or(norm_or(unpack_n10(bitcast<u32>(sdf_lattice[at + 34u])), fn_mid)
-                         + norm_or(unpack_n10(bitcast<u32>(sdf_lattice[at + 37u])), fn_mid), fn_mid);
+          pseudo = norm_or(norm_or(unpack_n10(bitcast<u32>(sdf_lattice[at + 26u])), fn_mid)
+                         + norm_or(unpack_n10(bitcast<u32>(sdf_lattice[at + 29u])), fn_mid), fn_mid);
         }
         default: {}
       }

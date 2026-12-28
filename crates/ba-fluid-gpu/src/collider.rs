@@ -1191,24 +1191,103 @@ fn index(nodes: &mut [Node], base: usize) {
     }
     let mut lo = Vec3::splat(f32::INFINITY);
     let mut hi = -lo;
+    let mut clo = Vec3::splat(f32::INFINITY);
+    let mut chi = -clo;
     for n in nodes.iter() {
         lo = lo.min(n.lo);
         hi = hi.max(n.hi);
+        let c = n.lo + n.hi;
+        clo = clo.min(c);
+        chi = chi.max(c);
     }
-    let extent = hi - lo;
-    let axis = if extent.x >= extent.y.max(extent.z) {
+    let cext = chi - clo;
+    let extent = if cext.max_element() > 0.0 {
+        cext
+    } else {
+        hi - lo
+    };
+    let mut axis = if extent.x >= extent.y.max(extent.z) {
         0
     } else if extent.y >= extent.z {
         1
     } else {
         2
     };
-    let middle = nodes.len() / 2;
+    // 3-axis binned SAH (8 bins) on centroid bounds for subtrees >= 16,
+    // separating curved/hollow surfaces and flat caps cleanly so closest-point
+    // BVH traversal visits O(log T) nodes. All GPU/CPU traversals are stackless
+    // skip-pointer walks, so arbitrary unbalanced SAH splits are exact.
+    let total = nodes.len();
+    let mut middle = total / 2;
+    if total >= 16 && cext.max_element() > 0.0 {
+        const BINS: usize = 8;
+        let area = |a: Vec3, b: Vec3| -> f32 {
+            let d = (b - a).max(Vec3::ZERO);
+            d.x * d.y + d.y * d.z + d.z * d.x
+        };
+        let mut best_cost = f32::INFINITY;
+        let mut best_left = 0usize;
+        let mut best_axis = axis;
+        let min_side = (total / 16).max(1);
+        for ax in 0..3 {
+            if cext[ax] <= 0.0 {
+                continue;
+            }
+            let mut count = [0u32; BINS];
+            let mut blo = [Vec3::splat(f32::INFINITY); BINS];
+            let mut bhi = [Vec3::splat(f32::NEG_INFINITY); BINS];
+            let scale = BINS as f32 / cext[ax];
+            let cmin = clo[ax];
+            for n in nodes.iter() {
+                let b = (((n.lo[ax] + n.hi[ax] - cmin) * scale) as usize).min(BINS - 1);
+                count[b] += 1;
+                blo[b] = blo[b].min(n.lo);
+                bhi[b] = bhi[b].max(n.hi);
+            }
+            let mut r_lo = [Vec3::splat(f32::INFINITY); BINS];
+            let mut r_hi = [Vec3::splat(f32::NEG_INFINITY); BINS];
+            let mut r_cnt = [0u32; BINS];
+            let mut acc_lo = Vec3::splat(f32::INFINITY);
+            let mut acc_hi = Vec3::splat(f32::NEG_INFINITY);
+            let mut acc_c = 0u32;
+            for b in (1..BINS).rev() {
+                acc_lo = acc_lo.min(blo[b]);
+                acc_hi = acc_hi.max(bhi[b]);
+                acc_c += count[b];
+                r_lo[b] = acc_lo;
+                r_hi[b] = acc_hi;
+                r_cnt[b] = acc_c;
+            }
+            let mut l_lo = Vec3::splat(f32::INFINITY);
+            let mut l_hi = Vec3::splat(f32::NEG_INFINITY);
+            let mut l_cnt = 0u32;
+            for b in 0..BINS - 1 {
+                l_lo = l_lo.min(blo[b]);
+                l_hi = l_hi.max(bhi[b]);
+                l_cnt += count[b];
+                let lc = l_cnt as usize;
+                let rc = r_cnt[b + 1] as usize;
+                if lc < min_side || rc < min_side {
+                    continue;
+                }
+                let cost = l_cnt as f32 * area(l_lo, l_hi)
+                    + r_cnt[b + 1] as f32 * area(r_lo[b + 1], r_hi[b + 1]);
+                if cost < best_cost {
+                    best_cost = cost;
+                    best_left = lc;
+                    best_axis = ax;
+                }
+            }
+        }
+        if best_left > 0 && best_left < total {
+            middle = best_left;
+            axis = best_axis;
+        }
+    }
     nodes.select_nth_unstable_by(middle, |a, b| {
         (a.lo[axis] + a.hi[axis]).total_cmp(&(b.lo[axis] + b.hi[axis]))
     });
     nodes.swap(0, middle);
-    let total = nodes.len();
     let (left, right) = nodes[1..].split_at_mut(middle);
     if total >= 16_384 {
         std::thread::scope(|s| {

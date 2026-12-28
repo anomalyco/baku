@@ -71,6 +71,9 @@ impl Objects {
                 } else {
                     film::eval_scalar(&key.keys, frame, mode)
                 };
+                if w == 0.0 {
+                    continue;
+                }
                 for (point, delta) in p.iter_mut().zip(&key.delta) {
                     *point = (Vec3::from(*point) + Vec3::from(*delta) * w).into();
                 }

@@ -1961,6 +1961,43 @@ pub(crate) fn sample_engine_deforming_batch(
                     });
                 }
                 (tris, vcount, frames)
+            } else if !has_modifiers
+                && has_shape_keys
+                && let Some(local_frames) = ctx
+                    .engine
+                    .sample_shape_key_positions(item.obj, &frames_f32)
+                    .map_err(shim_err)?
+            {
+                let dom_geo = ctx.engine.mesh_geometry(item.mesh_h).map_err(shim_err)?;
+                let tris = triangulate_dom_geo(&dom_geo, flip);
+                if dom_geo.positions.is_empty() || tris.is_empty() {
+                    return Err(invalid(&format!(
+                        "deforming collider mesh '{}' is empty at frame 0",
+                        item.name
+                    )));
+                }
+                let vcount = dom_geo.positions.len();
+                let mut frames = Vec::with_capacity(frame_count);
+                for (frame, (local_pos, &mat)) in
+                    local_frames.into_iter().zip(&poses).enumerate()
+                {
+                    if local_pos.len() != vcount {
+                        return Err(invalid(&format!(
+                            "deforming collider mesh '{}' changed vertex count at frame {frame} ({} != {vcount})",
+                            item.name,
+                            local_pos.len()
+                        )));
+                    }
+                    let vertices = local_pos
+                        .iter()
+                        .map(|&p| mat.transform_point3(glam::Vec3::from(p)).to_array())
+                        .collect();
+                    frames.push(DeformingMeshFrame {
+                        frame: frame as i32,
+                        vertices,
+                    });
+                }
+                (tris, vcount, frames)
             } else {
                 let mut triangles = Vec::new();
                 let mut vertex_count = 0usize;

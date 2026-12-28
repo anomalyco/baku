@@ -423,50 +423,63 @@ fn smooth_surface_bilateral(mesh: &mut SnowMesh, adj: &Adjacency, cell: f32) {
     let max_step = 0.04 * cell;
     let max_total = 0.10 * cell;
 
+    use rayon::prelude::*;
+    const PAR_MIN: usize = 16_384;
+
     // 1. Bilateral normal filtering (area-weighted, unbiased on inclined planes).
-    for _ in 0..NORMAL_ITERS {
-        for i in 0..n {
-            let g = intact[i];
-            if g <= 0.01 {
-                next_n[i] = fnrm[i];
+    let positions = &mesh.positions;
+    let filter_normal = |i: usize, fnrm: &[[f32; 3]]| -> [f32; 3] {
+        let g = intact[i];
+        if g <= 0.01 {
+            return fnrm[i];
+        }
+        let ni = fnrm[i];
+        let pi = positions[i];
+        let w_self = (0.25 * area[i]).max(1e-12);
+        let mut sx = w_self * ni[0];
+        let mut sy = w_self * ni[1];
+        let mut sz = w_self * ni[2];
+        for &ju in adj.of(i) {
+            let j = ju as usize;
+            let nj = fnrm[j];
+            let dn = (1.0 - dot3(ni, nj)).max(0.0);
+            if dn > 0.08 {
                 continue;
             }
-            let ni = fnrm[i];
-            let pi = mesh.positions[i];
-            let w_self = (0.25 * area[i]).max(1e-12);
-            let mut sx = w_self * ni[0];
-            let mut sy = w_self * ni[1];
-            let mut sz = w_self * ni[2];
-            for &ju in adj.of(i) {
-                let j = ju as usize;
-                let nj = fnrm[j];
-                let dn = (1.0 - dot3(ni, nj)).max(0.0);
-                if dn > 0.08 {
-                    continue;
-                }
-                let pj = mesh.positions[j];
-                let dx = pj[0] - pi[0];
-                let dy = pj[1] - pi[1];
-                let dz = pj[2] - pi[2];
-                let d2 = dx * dx + dy * dy + dz * dz;
-                let w = area[j] * (-(dn * dn) * INV_SIGMA_N_SQ - d2 * inv_2s2).exp();
-                sx += w * nj[0];
-                sy += w * nj[1];
-                sz += w * nj[2];
+            let pj = positions[j];
+            let dx = pj[0] - pi[0];
+            let dy = pj[1] - pi[1];
+            let dz = pj[2] - pi[2];
+            let d2 = dx * dx + dy * dy + dz * dz;
+            let w = area[j] * (-(dn * dn) * INV_SIGMA_N_SQ - d2 * inv_2s2).exp();
+            sx += w * nj[0];
+            sy += w * nj[1];
+            sz += w * nj[2];
+        }
+        let avg = norm3([sx, sy, sz], ni);
+        if g >= 0.999 {
+            avg
+        } else {
+            norm3(
+                [
+                    ni[0] + g * (avg[0] - ni[0]),
+                    ni[1] + g * (avg[1] - ni[1]),
+                    ni[2] + g * (avg[2] - ni[2]),
+                ],
+                ni,
+            )
+        }
+    };
+    for _ in 0..NORMAL_ITERS {
+        if n >= PAR_MIN {
+            next_n
+                .par_iter_mut()
+                .enumerate()
+                .for_each(|(i, dst)| *dst = filter_normal(i, &fnrm));
+        } else {
+            for (i, dst) in next_n.iter_mut().enumerate() {
+                *dst = filter_normal(i, &fnrm);
             }
-            let avg = norm3([sx, sy, sz], ni);
-            next_n[i] = if g >= 0.999 {
-                avg
-            } else {
-                norm3(
-                    [
-                        ni[0] + g * (avg[0] - ni[0]),
-                        ni[1] + g * (avg[1] - ni[1]),
-                        ni[2] + g * (avg[2] - ni[2]),
-                    ],
-                    ni,
-                )
-            };
         }
         std::mem::swap(&mut fnrm, &mut next_n);
     }
@@ -475,45 +488,63 @@ fn smooth_surface_bilateral(mesh: &mut SnowMesh, adj: &Adjacency, cell: f32) {
     //    without shrinking sharp edges or flat-box volume).
     let mut disp = vec![0.0f32; n];
     let mut next_p = mesh.positions.clone();
-    for _ in 0..VERTEX_ITERS {
-        for i in 0..n {
-            let g = intact[i];
-            if g <= 0.01 {
-                next_p[i] = mesh.positions[i];
+    let project_vert = |i: usize, pos: &[[f32; 3]], d_cur: f32| -> ([f32; 3], f32) {
+        let g = intact[i];
+        let pi = pos[i];
+        if g <= 0.01 {
+            return (pi, d_cur);
+        }
+        let ni = fnrm[i];
+        let mut h_sum = 0.0f32;
+        let mut w_sum = 0.0f32;
+        for &ju in adj.of(i) {
+            let j = ju as usize;
+            let nj = fnrm[j];
+            let dn = (1.0 - dot3(ni, nj)).max(0.0);
+            if dn > 0.08 {
                 continue;
             }
-            let ni = fnrm[i];
-            let pi = mesh.positions[i];
-            let mut h_sum = 0.0f32;
-            let mut w_sum = 0.0f32;
-            for &ju in adj.of(i) {
-                let j = ju as usize;
-                let nj = fnrm[j];
-                let dn = (1.0 - dot3(ni, nj)).max(0.0);
-                if dn > 0.08 {
-                    continue;
-                }
-                let pj = mesh.positions[j];
-                let dp = [pj[0] - pi[0], pj[1] - pi[1], pj[2] - pi[2]];
-                let h = dot3(dp, ni);
-                let d2 = dot3(dp, dp);
-                let w = (-(dn * dn) * INV_SIGMA_N_SQ - h * h * inv_sh2 - d2 * inv_2s2).exp();
-                h_sum += w * h;
-                w_sum += w;
-            }
-            if w_sum <= 1e-8 {
-                next_p[i] = pi;
-                continue;
-            }
-            let raw_step = (0.6 * g * (h_sum / w_sum)).clamp(-max_step, max_step);
-            let new_disp = (disp[i] + raw_step).clamp(-max_total, max_total);
-            let step = new_disp - disp[i];
-            disp[i] = new_disp;
-            next_p[i] = [
+            let pj = pos[j];
+            let dp = [pj[0] - pi[0], pj[1] - pi[1], pj[2] - pi[2]];
+            let h = dot3(dp, ni);
+            let d2 = dot3(dp, dp);
+            let w = (-(dn * dn) * INV_SIGMA_N_SQ - h * h * inv_sh2 - d2 * inv_2s2).exp();
+            h_sum += w * h;
+            w_sum += w;
+        }
+        if w_sum <= 1e-8 {
+            return (pi, d_cur);
+        }
+        let raw_step = (0.6 * g * (h_sum / w_sum)).clamp(-max_step, max_step);
+        let new_disp = (d_cur + raw_step).clamp(-max_total, max_total);
+        let step = new_disp - d_cur;
+        (
+            [
                 pi[0] + ni[0] * step,
                 pi[1] + ni[1] * step,
                 pi[2] + ni[2] * step,
-            ];
+            ],
+            new_disp,
+        )
+    };
+    for _ in 0..VERTEX_ITERS {
+        let pos = &mesh.positions;
+        if n >= PAR_MIN {
+            next_p
+                .par_iter_mut()
+                .zip(disp.par_iter_mut())
+                .enumerate()
+                .for_each(|(i, (dst, d))| {
+                    let (p, nd) = project_vert(i, pos, *d);
+                    *dst = p;
+                    *d = nd;
+                });
+        } else {
+            for i in 0..n {
+                let (p, nd) = project_vert(i, pos, disp[i]);
+                next_p[i] = p;
+                disp[i] = nd;
+            }
         }
         std::mem::swap(&mut mesh.positions, &mut next_p);
     }
@@ -552,9 +583,14 @@ fn diffuse_surface_attributes(mesh: &mut SnowMesh, adj: &Adjacency, cell: f32, w
     // cot(90 deg) == 0 eliminates diagonal-split anisotropy completely.
     let mut weights = vec![0.0f32; adj.neighbors.len()];
     let add_edge_w = |weights: &mut [f32], u: usize, v: u32, w: f32| {
-        let slice = adj.of(u);
-        if let Ok(pos) = slice.binary_search(&v) {
-            weights[adj.offsets[u] as usize + pos] += w;
+        let base = adj.offsets[u] as usize;
+        let end = adj.offsets[u + 1] as usize;
+        // Surface Nets vertices have degree ~4..6; linear scan avoids branchy binary search.
+        for k in base..end {
+            if adj.neighbors[k] == v {
+                weights[k] += w;
+                break;
+            }
         }
     };
     let cot_at = |p: [f32; 3], q: [f32; 3], r: [f32; 3]| -> f32 {
@@ -614,10 +650,12 @@ fn diffuse_surface_attributes(mesh: &mut SnowMesh, adj: &Adjacency, cell: f32, w
     {
         const LAMBDA_STATE: f32 = 0.35;
         let mut next_s = mesh.surface.clone();
-        for i in 0..n {
+        use rayon::prelude::*;
+        let surf = &mesh.surface;
+        let smooth_one = |i: usize, dst: &mut [f32; 4]| {
             let wt = w_totals[i];
             if wt <= 1e-8 {
-                continue;
+                return;
             }
             let a = adj.offsets[i] as usize;
             let b = adj.offsets[i + 1] as usize;
@@ -627,17 +665,27 @@ fn diffuse_surface_attributes(mesh: &mut SnowMesh, adj: &Adjacency, cell: f32, w
                 if w <= 0.0 {
                     continue;
                 }
-                let sj = mesh.surface[adj.neighbors[k] as usize];
+                let sj = surf[adj.neighbors[k] as usize];
                 acc[0] += w * sj[0];
                 acc[1] += w * sj[1];
                 acc[2] += w * sj[2];
             }
             let inv = 1.0 / wt;
-            let si = mesh.surface[i];
-            next_s[i][0] = si[0] + LAMBDA_STATE * (acc[0] * inv - si[0]);
-            next_s[i][1] = si[1] + LAMBDA_STATE * (acc[1] * inv - si[1]);
+            let si = surf[i];
+            dst[0] = si[0] + LAMBDA_STATE * (acc[0] * inv - si[0]);
+            dst[1] = si[1] + LAMBDA_STATE * (acc[1] * inv - si[1]);
             if !with_stain {
-                next_s[i][2] = si[2] + LAMBDA_STATE * (acc[2] * inv - si[2]);
+                dst[2] = si[2] + LAMBDA_STATE * (acc[2] * inv - si[2]);
+            }
+        };
+        if n >= 16_384 {
+            next_s
+                .par_iter_mut()
+                .enumerate()
+                .for_each(|(i, dst)| smooth_one(i, dst));
+        } else {
+            for (i, dst) in next_s.iter_mut().enumerate() {
+                smooth_one(i, dst);
             }
         }
         mesh.surface = next_s;
@@ -671,13 +719,16 @@ fn diffuse_surface_attributes(mesh: &mut SnowMesh, adj: &Adjacency, cell: f32, w
     const STAIN_ITERS: usize = 10;
     const WET_ITERS: usize = 6;
     const LAMBDA_STAIN: f32 = 0.6;
-    for iter in 0..STAIN_ITERS {
-        let chans = if iter < WET_ITERS { 6 } else { 4 };
-        for i in 0..n {
+    use rayon::prelude::*;
+    let any_stain_or_wet = cur.iter().any(|c| c[3] > 0.0 || c[4] > 0.0 || c[5] > 0.0);
+    let any_stain = cur.iter().any(|c| c[3] > 0.0);
+    if any_stain_or_wet {
+        let iters = if any_stain { STAIN_ITERS } else { WET_ITERS };
+        let step_v = |i: usize, cur: &[[f32; 6]], chans: usize| -> [f32; 6] {
             let wt = w_totals[i];
+            let ci = cur[i];
             if wt <= 1e-8 {
-                next[i] = cur[i];
-                continue;
+                return ci;
             }
             let a = adj.offsets[i] as usize;
             let b = adj.offsets[i + 1] as usize;
@@ -693,13 +744,25 @@ fn diffuse_surface_attributes(mesh: &mut SnowMesh, adj: &Adjacency, cell: f32, w
                 }
             }
             let inv = 1.0 / wt;
-            let ci = cur[i];
-            next[i] = ci;
+            let mut out = ci;
             for c in 0..chans {
-                next[i][c] = ci[c] + LAMBDA_STAIN * (acc[c] * inv - ci[c]);
+                out[c] = ci[c] + LAMBDA_STAIN * (acc[c] * inv - ci[c]);
             }
+            out
+        };
+        for iter in 0..iters {
+            let chans = if iter < WET_ITERS { 6 } else { 4 };
+            if n >= 16_384 {
+                next.par_iter_mut()
+                    .enumerate()
+                    .for_each(|(i, dst)| *dst = step_v(i, &cur, chans));
+            } else {
+                for (i, dst) in next.iter_mut().enumerate() {
+                    *dst = step_v(i, &cur, chans);
+                }
+            }
+            std::mem::swap(&mut cur, &mut next);
         }
-        std::mem::swap(&mut cur, &mut next);
     }
 
     // Un-premultiply and clip microscopic diffusion tails so untouched snow
@@ -732,6 +795,9 @@ fn diffuse_surface_attributes(mesh: &mut SnowMesh, adj: &Adjacency, cell: f32, w
     // 2-ring pigment RGB dilation into zero-alpha border vertices (alpha stays
     // strictly 0.0 so they render as pure white snow, while preventing RGB
     // interpolation toward black across perimeter triangles).
+    if !any_stain {
+        return;
+    }
     for _ in 0..2 {
         let prev = mesh.stain.clone();
         for i in 0..n {
@@ -941,6 +1007,9 @@ impl SnowSolver {
             )));
         }
         self.enable_coupling()?;
+        if let Some(gpu) = self.coupling.as_mut() {
+            gpu.ever_had_liquid = true;
+        }
         if values.is_empty() {
             return Ok(());
         }

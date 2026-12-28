@@ -374,6 +374,11 @@ pub(crate) struct CouplingGpu {
     pub last_overlap_size: [u32; 3],
     pub last_ldx: f32,
     pub last_rho_l: f32,
+    /// Set once any liquid particle has been observed in `step_frame_coupled`
+    /// (or explicit wet/stain seeding occurred). While `false`, the pore grid is
+    /// guaranteed strictly dry, so Darcy-Richards, Stefan, and liquid-wake
+    /// sorts are exact no-ops and can be skipped.
+    pub ever_had_liquid: bool,
     pub init_pore_grid: Kernel,
     pub move_wet_layout: Kernel,
     pub move_wet_full: Kernel,
@@ -670,6 +675,7 @@ impl CouplingGpu {
             last_overlap_size: [0; 3],
             last_ldx: 0.0,
             last_rho_l: 1000.0,
+            ever_had_liquid: false,
             init_pore_grid,
             move_wet_layout,
             move_wet_full,
@@ -1166,6 +1172,21 @@ impl SnowSolver {
             ));
         }
         self.enable_coupling()?;
+        if liq.particle_count > 0 {
+            if let Some(gpu) = self.coupling.as_mut() {
+                gpu.ever_had_liquid = true;
+            }
+        } else if self
+            .coupling
+            .as_ref()
+            .is_some_and(|gpu| !gpu.ever_had_liquid)
+        {
+            // Strictly dry pre-emission frame: no liquid has ever entered the
+            // domain or pore grid, so step snow directly (preserving the
+            // zero-active sleeping fast path and skipping Darcy-Stefan + extra
+            // full-domain sort).
+            return self.step_frame();
+        }
 
         let (ov_min, ov_size, has_pore) = {
             let gpu = self.coupling.as_mut().expect("coupling enabled");
@@ -1398,12 +1419,24 @@ impl CoupledStepper {
             fluid.step_frame()?;
             return snow.step();
         }
-        if let Some(liq) = fluid.liquid_solver()
+        let has_liquid_now = fluid.has_or_will_emit_liquid();
+        let ever_wet = snow
+            .solver()
+            .coupling
+            .as_ref()
+            .is_some_and(|g| g.ever_had_liquid);
+        if (has_liquid_now || ever_wet)
+            && let Some(liq) = fluid.liquid_solver()
             && let Some(bufs) = liq.dynamic_solid_buffers()
         {
             snow.solver_mut().rasterize_to_liquid(&bufs, cfg)?;
         }
         fluid.step_frame()?;
+        if has_liquid_now
+            && let Some(gpu) = snow.solver_mut().coupling.as_mut()
+        {
+            gpu.ever_had_liquid = true;
+        }
         let stats = if let Some(liq) = fluid.liquid_solver() {
             let view = liq.coupling_view();
             snow.step_coupled(&view, cfg)?

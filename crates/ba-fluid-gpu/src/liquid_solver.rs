@@ -899,6 +899,13 @@ impl GpuLiquidSolver {
         self.band.as_ref().map(|b| &b.cells)
     }
 
+    /// True when the narrow-band grid currently holds no retired interior liquid cells.
+    pub(crate) fn has_grid_interior_liquid(&self) -> bool {
+        self.last_stats
+            .band
+            .is_some_and(|b| b.grid_cells > 0 || b.grid_volume_m3 > 0.0)
+    }
+
     pub(crate) fn obstacle_sdf(&self) -> &wgpu::Buffer {
         &self.grid.obs_sdf
     }
@@ -1361,7 +1368,32 @@ impl GpuLiquidSolver {
         time_s: f32,
         colliders: &[Collider],
     ) -> FluidResult<StepStats> {
-        self.step_with_inlets(frame_index, time_s, colliders, 0.0, |_, _, _, _| Ok(()))
+        self.step_with_inlets_inner(
+            frame_index,
+            time_s,
+            colliders,
+            false,
+            0.0,
+            |_, _, _, _| Ok(()),
+        )
+    }
+
+    /// Same as [`Self::step_frame`], for callers (such as [`FluidSession`]) that
+    /// already guarantee `colliders` match the last [`Self::upload_colliders`].
+    pub(crate) fn step_frame_synced(
+        &mut self,
+        frame_index: u32,
+        time_s: f32,
+        colliders: &[Collider],
+    ) -> FluidResult<StepStats> {
+        self.step_with_inlets_inner(
+            frame_index,
+            time_s,
+            colliders,
+            true,
+            0.0,
+            |_, _, _, _| Ok(()),
+        )
     }
 
     /// One upload in order of crossing. Per-substep uniforms expose only
@@ -1373,6 +1405,18 @@ impl GpuLiquidSolver {
         time_s: f32,
         colliders: &[Collider],
         jet_speed: f32,
+        emit: impl FnMut(u32, u32, &crate::phase::Palette, &mut Vec<GpuParticle>) -> FluidResult<()>,
+    ) -> FluidResult<StepStats> {
+        self.step_with_inlets_inner(frame_index, time_s, colliders, true, jet_speed, emit)
+    }
+
+    fn step_with_inlets_inner(
+        &mut self,
+        frame_index: u32,
+        time_s: f32,
+        colliders: &[Collider],
+        colliders_synced: bool,
+        jet_speed: f32,
         mut emit: impl FnMut(u32, u32, &crate::phase::Palette, &mut Vec<GpuParticle>) -> FluidResult<()>,
     ) -> FluidResult<StepStats> {
         let started = Instant::now();
@@ -1381,7 +1425,7 @@ impl GpuLiquidSolver {
                 "time_s={time_s} must be finite"
             )));
         }
-        if collider_signature(colliders) != self.collider_signature {
+        if !colliders_synced && collider_signature(colliders) != self.collider_signature {
             self.upload_colliders(colliders)?;
         }
 
@@ -1416,6 +1460,53 @@ impl GpuLiquidSolver {
                 emit(step, substeps, &self.palette, &mut births)?;
             }
             self.append_particles(&births)?;
+        }
+        // Fast path for completely dry frames (e.g. before the first emitter
+        // fires): skip dense multi-substep collider voxelization, P2G, pressure
+        // projection, and G2P while keeping coupling accumulators zeroed.
+        if self.particle_count == 0
+            && !self.has_grid_interior_liquid()
+            && self.last_stats.whitewater_count == 0
+            && self.charts.is_empty()
+        {
+            if let Some(ds) = &self.dynamic_solid {
+                let mut enc = self
+                    .ctx
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("ba-fluid-gpu dry frame clear"),
+                    });
+                enc.clear_buffer(&ds.impact_accum, 0, None);
+                enc.clear_buffer(&ds.infil_mass, 0, None);
+                enc.clear_buffer(&ds.infil_heat, 0, None);
+                self.queue().submit(Some(enc.finish()));
+            }
+            let stats = StepStats {
+                band: self.band.as_ref().map(|_| BandStats::default()),
+                resident_bytes: self.resident_bytes
+                    + self
+                        .mesh_band
+                        .as_ref()
+                        .map_or(0, |b| b[0].size() + b[1].size())
+                    + self
+                        .dynamic_solid
+                        .as_ref()
+                        .map_or(0, |d| d.allocated_bytes),
+                substeps,
+                requested_substeps,
+                primary_speed_clamps: 0,
+                particle_count: 0,
+                whitewater_count: 0,
+                whitewater_rejected: 0,
+                stuck_particles: 0,
+                max_speed: 0.0,
+                step_ms: started.elapsed().as_secs_f64() * 1000.0,
+                overflow_flags: 0,
+            };
+            self.last_max_speed = jet_speed;
+            self.last_stats = stats;
+            self.drop_time = time_s + frame_dt;
+            return Ok(stats);
         }
         let padded = padded_particle_count(self.particle_count).min(self.padded_capacity);
 

@@ -241,6 +241,20 @@ impl NativeEngine {
         Ok(self.polygon_mesh_of(object, Some(frame))?.ok())
     }
 
+    /// Batch-sample shape-keyed local vertex positions for a modifier-free mesh
+    /// object across `frames`, avoiding per-frame full-scene rig evaluation.
+    pub fn sample_shape_key_positions(
+        &self,
+        object: super::Handle,
+        frames: &[f32],
+    ) -> Result<Option<Vec<Vec<[f32; 3]>>>> {
+        let value = self.value(object)?;
+        if value.ty() != "Object" || value.int("type") != 1 {
+            return Err(ShimError::invalid("expected a mesh object"));
+        }
+        Ok(blend_bridge::sample_shape_key_positions(self.document(), object.old(), frames).ok())
+    }
+
     /// [`Self::evaluated_polygon_mesh`], or the reason why its modifiers leave none.
     pub fn require_polygon_mesh(&self, object: super::Handle) -> Result<ba_blend::mesh::Mesh> {
         self.polygon_mesh_of(object, None)?

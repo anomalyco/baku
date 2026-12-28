@@ -4126,6 +4126,25 @@ pub fn evaluate_polygon_mesh(
 
 /// Like [`evaluate_polygon_mesh`], optionally overriding the evaluated frame
 /// without mutating the document.
+/// Fast batch evaluation of a modifier-free mesh object's shape-key vertex
+/// positions across `frames` without evaluating unrelated scene rigs or
+/// re-parsing the mesh and shape-key blocks on every frame.
+pub fn sample_shape_key_positions(
+    blend: &Blend<'_>,
+    object_old: u64,
+    frames: &[f32],
+) -> Result<Vec<Vec<[f32; 3]>>> {
+    let owner = blend
+        .objects()
+        .find(|o| o.old == object_old)
+        .context("missing object")?;
+    if owner.ty != ObjectType::Mesh || owner.data == 0 {
+        anyhow::bail!("the object has no mesh");
+    }
+    let mesh = blend.mesh(object_mesh_data_old(blend, &owner))?;
+    shapes::positions_batch_for_object(blend, owner.old, &mesh, frames)
+}
+
 pub fn evaluate_polygon_mesh_at(
     blend: &Blend<'_>,
     dir: &Path,

@@ -41,13 +41,24 @@ fn settle(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index)
   for (var word = 0u; word < words; word++) { solids += countOneBits(touch[slot * words + word]); }
   // A second sweep settles nodes wedged between two solids.
   let sweeps = select(1u, 2u, solids > 1u);
+  var cache_idx0 = NONE;
+  var cache_h0 = Hit(vec3(0.0, 0.0, 1.0), 1.0e9, vec3(0.0));
+  var cache_h1 = Hit(vec3(0.0, 0.0, 1.0), 1.0e9, vec3(0.0));
   for (var visit = 0u; visit < sweeps * words; visit++) {
     let word = visit % words;
     var bits = touch[slot * words + word];
     while (bits != 0u) {
       let index = word * 32u + firstTrailingBit(bits);
       bits &= bits - 1u;
-      let h = collide(index, now.x, x);
+      var h: Hit;
+      if (solids == 2u && visit >= words) {
+        if (index == cache_idx0) { h = cache_h0; } else { h = cache_h1; }
+      } else {
+        h = collide(index, now.x, x);
+        if (solids == 2u) {
+          if (cache_idx0 == NONE) { cache_idx0 = index; cache_h0 = h; } else { cache_h1 = h; }
+        }
+      }
       // Half a cell early, so contact strains the snow instead of projecting it.
       if (h.phi >= 0.5 * frame.origin_dx.w) { continue; }
       let pose = poses[now.x * frame.pages.w + index];
