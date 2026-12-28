@@ -471,7 +471,7 @@ fn snow_bake_spec() -> CommandSpec {
                     "default": snow_maps,
                     "description": "Maps to bake; omitted bakes all five."
                 },
-                "format": {"type": "string", "enum": formats, "default": "exr32", "description": "Output encoding: exr32, png16 or png8."},
+                "format": {"type": "string", "enum": formats, "default": "exr32", "description": "Output encoding: exr32, png16 or png8. PNG height maps are normalized to the returned height_min..height_max; decode with height_min + sample / max_sample * (height_max - height_min), with texels outside coverage and margin written as 0. EXR height maps store metres directly."},
                 "resolution": {"type": "integer", "minimum": 1, "default": 512, "description": "Square map size in pixels when width/height are omitted."},
                 "width": {"type": "integer", "minimum": 1, "description": "Map width in pixels; defaults to resolution."},
                 "height": {"type": "integer", "minimum": 1, "description": "Map height in pixels; defaults to resolution."},
@@ -492,8 +492,8 @@ fn snow_bake_spec() -> CommandSpec {
                 "width": {"type": "integer", "minimum": 1},
                 "height": {"type": "integer", "minimum": 1},
                 "covered": {"type": "integer", "minimum": 0},
-                "height_min": {"type": "number"},
-                "height_max": {"type": "number"},
+                "height_min": {"type": "number", "description": "Minimum covered snow height in metres. PNG height maps are normalized to the height_min..height_max range."},
+                "height_max": {"type": "number", "description": "Maximum covered snow height in metres."},
                 "delta_max_abs": {"type": "number"},
                 "melt_max": {"type": "number"}
             },

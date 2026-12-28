@@ -50,6 +50,8 @@ pub struct BakedSnowMaps {
     pub height: u32,
     pub covered: Vec<bool>,
     pub covered_count: u64,
+    /// Texels with a baked value: covered texels plus any margin dilation.
+    pub filled: Vec<bool>,
     pub height_m: Vec<f32>,
     pub height_min: f32,
     pub height_max: f32,
@@ -514,6 +516,7 @@ fn write_coverage(
         let delta = base_z - i.height;
         let melt = (i.height - base_z).max(0.0);
         out.covered[idx] = true;
+        out.filled[idx] = true;
         out.height_m[idx] = height;
         out.normal[idx] = encode_normal([0.0, 0.0, 1.0]);
         out.stain[idx] = [0.0; 4];
@@ -538,6 +541,7 @@ fn write_coverage(
         None => (0.0, melt_prog),
     };
     out.covered[idx] = true;
+    out.filled[idx] = true;
     out.height_m[idx] = c.height;
     out.normal[idx] = encode_normal(normal);
     out.stain[idx] = c.stain;
@@ -611,6 +615,7 @@ fn dilate_margin(out: &mut BakedSnowMaps, margin_px: u32) {
                         continue;
                     }
                     filled[dst] = true;
+                    out.filled[dst] = true;
                     out.height_m[dst] = height_val;
                     out.normal[dst] = normal_val;
                     out.delta[dst][0] = delta_val[0];
@@ -698,6 +703,7 @@ pub fn bake_maps(
         height: params.height,
         covered: vec![false; texels],
         covered_count: 0,
+        filled: vec![false; texels],
         height_m: vec![0.0; texels],
         height_min: 0.0,
         height_max: 0.0,
@@ -1229,11 +1235,13 @@ mod tests {
         let center = 4 * 9 + 4;
         assert_eq!(baked.covered_count, 1);
         assert!(baked.covered[center]);
+        assert!(baked.filled[center]);
         assert!(approx(baked.height_m[center], 0.7, 1e-5));
         let near = 4 * 9 + 5;
         let diagonal = 5 * 9 + 5;
         for idx in [near, diagonal] {
             assert!(!baked.covered[idx]);
+            assert!(baked.filled[idx]);
             assert!(approx(baked.height_m[idx], 0.7, 1e-5));
             assert!(approx(baked.delta[idx][0], -0.3, 1e-4));
             assert!(approx(baked.delta[idx][1], 0.3, 1e-4));
@@ -1243,6 +1251,7 @@ mod tests {
             assert!(approx(baked.normal[idx][2], 1.0, 1e-5));
         }
         let beyond = 4 * 9 + 7;
+        assert!(!baked.filled[beyond]);
         assert_eq!(baked.height_m[beyond], 0.0);
         assert_eq!(baked.delta[beyond], [0.0; 4]);
         assert_eq!(baked.stain[beyond], [0.0; 4]);

@@ -919,6 +919,21 @@ fn quantize_unit(value: f32) -> f64 {
     f64::from(value.clamp(0.0, 1.0))
 }
 
+/// PNG height maps are normalized to the height_min..height_max range reported with the bake,
+/// because world heights often sit outside 0..1 m and would otherwise all clip to black or white.
+/// Unfilled texels (outside coverage and margin) stay at zero so they are not stretched into the snow range.
+fn height_to_unit(baked: &BakedSnowMaps, idx: usize, height: f32) -> f32 {
+    if !baked.filled[idx] {
+        return 0.0;
+    }
+    let range = baked.height_max - baked.height_min;
+    if range > 0.0 {
+        (height - baked.height_min) / range
+    } else {
+        0.0
+    }
+}
+
 fn encode_map_png(
     baked: &BakedSnowMaps,
     map: &str,
@@ -948,7 +963,7 @@ fn encode_map_png(
             };
             for (idx, &height) in baked.height_m.iter().enumerate() {
                 match map {
-                    "height" => push(height),
+                    "height" => push(height_to_unit(baked, idx, height)),
                     "normal" => {
                         let normal = baked.normal[idx];
                         push(normal[0]);
@@ -1281,4 +1296,102 @@ pub unsafe extern "C" fn ba_scene_snow_bake_maps(
             })
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn baked_heights(heights: &[f32], covered: &[bool]) -> BakedSnowMaps {
+        baked_heights_with_filled(heights, covered, covered)
+    }
+
+    fn baked_heights_with_filled(
+        heights: &[f32],
+        covered: &[bool],
+        filled: &[bool],
+    ) -> BakedSnowMaps {
+        let defined: Vec<f32> = heights
+            .iter()
+            .zip(covered)
+            .filter_map(|(&h, &c)| c.then_some(h))
+            .collect();
+        let height_min = defined.iter().copied().fold(f32::INFINITY, f32::min);
+        let height_max = defined.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let len = heights.len();
+        BakedSnowMaps {
+            width: len as u32,
+            height: 1,
+            covered: covered.to_vec(),
+            covered_count: covered.iter().filter(|&&c| c).count() as u64,
+            filled: filled.to_vec(),
+            height_m: heights.to_vec(),
+            height_min: if defined.is_empty() { 0.0 } else { height_min },
+            height_max: if defined.is_empty() { 0.0 } else { height_max },
+            normal: vec![[0.5, 0.5, 1.0]; len],
+            delta: vec![[0.0; 4]; len],
+            delta_max_abs: 0.0,
+            stain: vec![[0.0; 4]; len],
+            soak: vec![[0.0; 4]; len],
+            melt_max: 0.0,
+        }
+    }
+
+    fn decode_gray16(bytes: &[u8]) -> Vec<u16> {
+        let mut reader = png::Decoder::new(std::io::Cursor::new(bytes))
+            .read_info()
+            .unwrap();
+        assert_eq!(reader.info().bit_depth, png::BitDepth::Sixteen);
+        assert_eq!(reader.info().color_type, png::ColorType::Grayscale);
+        let mut raw = vec![0u8; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut raw).unwrap();
+        raw[..info.buffer_size()]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| u16::from_be_bytes(*b))
+            .collect()
+    }
+
+    fn decode_gray8(bytes: &[u8]) -> Vec<u8> {
+        let mut reader = png::Decoder::new(std::io::Cursor::new(bytes))
+            .read_info()
+            .unwrap();
+        assert_eq!(reader.info().bit_depth, png::BitDepth::Eight);
+        assert_eq!(reader.info().color_type, png::ColorType::Grayscale);
+        let mut raw = vec![0u8; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut raw).unwrap();
+        raw[..info.buffer_size()].to_vec()
+    }
+
+    #[test]
+    fn png_height_uses_reported_range_below_zero() {
+        let baked = baked_heights(&[-0.156, -0.063, 0.0], &[true, true, false]);
+        let bytes = encode_map_png(&baked, "height", png::BitDepth::Sixteen).unwrap();
+        assert_eq!(decode_gray16(&bytes), vec![0, 65535, 0]);
+    }
+
+    #[test]
+    fn png8_height_spans_negative_and_positive_heights() {
+        let baked = baked_heights(&[-0.5, 0.0, 0.5], &[true, true, true]);
+        let bytes = encode_map_png(&baked, "height", png::BitDepth::Eight).unwrap();
+        assert_eq!(decode_gray8(&bytes), vec![0, 128, 255]);
+    }
+
+    #[test]
+    fn png_height_margin_from_zero_height_snow_matches_its_source() {
+        let baked =
+            baked_heights_with_filled(&[-0.5, 0.0, 0.0], &[true, true, false], &[true, true, true]);
+        let bytes = encode_map_png(&baked, "height", png::BitDepth::Sixteen).unwrap();
+        assert_eq!(decode_gray16(&bytes), vec![0, 65535, 65535]);
+    }
+
+    #[test]
+    fn png_height_on_flat_snow_stays_decodable_from_min_max() {
+        let baked = baked_heights(&[-0.37, -0.37], &[true, true]);
+        let bytes = encode_map_png(&baked, "height", png::BitDepth::Sixteen).unwrap();
+        assert_eq!(decode_gray16(&bytes), vec![0, 0]);
+        assert_eq!(baked.height_min, -0.37);
+        assert_eq!(baked.height_max, -0.37);
+    }
 }
