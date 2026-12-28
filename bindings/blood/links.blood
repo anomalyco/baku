@@ -8,6 +8,7 @@ pub const BA_LINK_SURFACE: u32 = 3u32
 pub const BA_JOINT_POINT: u32 = 0u32
 pub const BA_JOINT_HINGE: u32 = 1u32
 pub const BA_JOINT_WELD: u32 = 2u32
+pub const BA_JOINT_CONE: u32 = 3u32
 
 pub const BA_LINKS_NO_FACE_GROUPS: u32 = 0xffffffffu32
 
@@ -62,6 +63,14 @@ pub struct LinksJoint {
     pub limit: [f32; 2] = [0.0, 0.0]
     pub compliance: f32 = 0.0
     pub damping: f32 = 0.0
+}
+
+/// Named body-body contact pair (16 bytes). Mirrors `BaLinksPair` in baku.h.
+@derive(Copy) @repr(C)
+pub struct LinksPair {
+    pub a: u32 = 0u32
+    pub b: u32 = 0u32
+    pub friction: [f32; 2] = [0.5, 0.5]
 }
 
 /// Animated mesh collider descriptor (40 bytes). Mirrors `BaLinksCollider` in baku.h.
@@ -151,6 +160,23 @@ pub fn Links.pose(l: Links, nodes: [f32], poses: [f32]) needs { Baku } fails { B
         nodes, std.ffi.CSize.from_u64(nodes.len / 3u64),
         poses, std.ffi.CSize.from_u64(poses.len / 7u64),
     ))?
+}
+
+/// Set body linear (COM) and angular speeds (`6 * B`: `vx,vy,vz, wx,wy,wz`).
+/// Kinematic bodies are skipped.
+pub fn Links.speed(l: Links, speeds: [f32]) needs { Baku } fails { BaError } {
+    if speeds.len % 6u64 != 0u64 {
+        fail BaError { status: BA_INVALID_ARGUMENT }
+    }
+    expect_ok(Baku.links_speed(
+        l.handle,
+        speeds, std.ffi.CSize.from_u64(speeds.len / 6u64),
+    ))?
+}
+
+/// Replace the named body-body contact pairs.
+pub fn Links.pairs(l: Links, pairs: [LinksPair]) needs { Baku } fails { BaError } {
+    expect_ok(Baku.links_pairs(l.handle, pairs))?
 }
 
 /// Advance one frame (or solve to rest when `cfg.settle != 0`).

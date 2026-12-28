@@ -2045,6 +2045,262 @@ impl NativeEngine {
         self.handle(Key::data(owner, adt_old))
     }
 
+    /// Set the active action's blend mode (`AnimData.act_blendmode`).
+    pub fn animation_data_set_blend_mode(&mut self, h: Handle, blend_mode: i32) -> Result<()> {
+        let adt = self.animation_data_create(h)?;
+        let key = adt.key;
+        let value = i64::from(blend_mode);
+        self.edit(move |e| {
+            if has_field(e.file, "AnimData", "act_blendmode") {
+                e.int(key, "act_blendmode", value)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Create or replace a named NLA layer on an Object: an `NlaTrack` with one
+    /// `NlaStrip` named `layer_name` and its own layered `bAction` holding
+    /// `channels`. `combine` selects the Combine blend mode (4) instead of
+    /// Replace (0). The strip starts at `first_frame`, maps the action range
+    /// `first_frame..=last_frame`, and uses Hold Forward so frames before
+    /// `first_frame` are untouched and frames after `last_frame` hold the last
+    /// key. A strip with the same name is replaced in place. Returns the strip
+    /// address.
+    #[allow(clippy::type_complexity)]
+    pub fn upsert_nla_layer(
+        &mut self,
+        obj: u64,
+        layer_name: &str,
+        combine: bool,
+        first_frame: f32,
+        last_frame: f32,
+        channels: &[(String, Vec<(f64, Vec<f32>)>)],
+    ) -> Result<u64> {
+        if layer_name.is_empty()
+            || layer_name.len() > 63
+            || layer_name.contains('\0')
+        {
+            return Err(ShimError::value("invalid NLA layer name"));
+        }
+        if !first_frame.is_finite() || !last_frame.is_finite() || last_frame < first_frame {
+            return Err(ShimError::value("invalid NLA layer frame range"));
+        }
+        let object = self.handle(Key::id(obj))?;
+        if self.value(object)?.ty() != "Object" {
+            return Err(ShimError::invalid("expected an Object"));
+        }
+        self.writable(object)?;
+        let mut prepared: Vec<(String, Vec<Vec<(f32, f32)>>)> = Vec::new();
+        for (path, keys) in channels {
+            if path.is_empty() || path.contains('\0') || path.len() > 4096 {
+                return Err(ShimError::value("invalid animation data path"));
+            }
+            if keys.is_empty() {
+                continue;
+            }
+            let width = keys[0].1.len();
+            if width == 0 {
+                return Err(ShimError::value(format!(
+                    "channel {path:?} has no components"
+                )));
+            }
+            let mut frames = Vec::with_capacity(keys.len());
+            for (frame, values) in keys {
+                if values.len() != width {
+                    return Err(ShimError::value(format!(
+                        "channel {path:?} has {width} component(s), a key has {}",
+                        values.len()
+                    )));
+                }
+                if values.iter().any(|value| !value.is_finite()) {
+                    return Err(ShimError::value(format!(
+                        "non-finite key of {path:?}"
+                    )));
+                }
+                let frame = self.frame_f32(Some(*frame))?;
+                if frames.last().is_some_and(|last| *last >= frame) {
+                    return Err(ShimError::value("keyframes must rise strictly"));
+                }
+                frames.push(frame);
+            }
+            let components: Vec<Vec<(f32, f32)>> = (0..width)
+                .map(|component| {
+                    frames
+                        .iter()
+                        .zip(keys)
+                        .map(|(frame, (_, values))| (*frame, values[component]))
+                        .collect()
+                })
+                .collect();
+            prepared.push((path.clone(), components));
+        }
+        let first_frame = self.frame_f32(Some(f64::from(first_frame)))?;
+        let last_frame = self.frame_f32(Some(f64::from(last_frame)))?;
+        let blend_mode: i64 = if combine { 4 } else { 0 };
+        self.transaction(move |engine| {
+            let object = engine.handle(Key::id(obj))?;
+            let adt = engine.animation_data_create(object)?;
+            let adt_old = adt.old();
+            let adt_key = Key::data(obj, adt_old);
+            let mut existing: Option<(u64, u64, i32)> = None;
+            {
+                let adt_value = engine.value(adt)?;
+                'tracks: for track in adt_value.list("nla_tracks") {
+                    for strip in track.list("strips") {
+                        if strip.ty() == "NlaStrip" && strip.string("name") == layer_name {
+                            existing = Some((
+                                strip.old(),
+                                strip.ptr("act"),
+                                strip.int("action_slot_handle") as i32,
+                            ));
+                            break 'tracks;
+                        }
+                    }
+                }
+            }
+            let mut action_old = 0u64;
+            let mut slot_hint = 0i32;
+            if let Some((_, act, slot)) = existing
+                && act != 0
+                && engine
+                    .document()
+                    .get(act)
+                    .and_then(ba_blend::rig::action)
+                    .is_some_and(|action| !action.slots.is_empty())
+            {
+                action_old = act;
+                slot_hint = slot;
+            }
+            let owner = engine.animation_owner(object, "location")?;
+            let action_old = engine.edit(move |e| -> Result<u64> {
+                let mut container = prepare_unbound_action_container(
+                    e,
+                    &owner,
+                    if action_old != 0 {
+                        Some(action_old)
+                    } else {
+                        None
+                    },
+                    slot_hint,
+                )?;
+                if action_old != 0 {
+                    let old_curves: Vec<CurveSpec> = std::mem::take(&mut container.curves);
+                    for curve in old_curves {
+                        delete_curve_blocks(
+                            e,
+                            container.namespace_owner,
+                            container.layered,
+                            false,
+                            curve.addr,
+                            curve.bezt_old,
+                            curve.path_old,
+                        )?;
+                    }
+                    finalize_container(e, &container)?;
+                }
+                for (path, components) in &prepared {
+                    for (array_index, keys) in components.iter().enumerate() {
+                        upsert_curve_keys(
+                            e,
+                            &mut container,
+                            path,
+                            array_index as i32,
+                            keys,
+                            true,
+                        )?;
+                    }
+                }
+                finalize_container(e, &container)?;
+                Ok(container.namespace_owner)
+            })?;
+            let action_value = engine
+                .document()
+                .get(action_old)
+                .filter(|value| value.ty() == "bAction")
+                .ok_or_else(|| ShimError::missing("new NLA action is missing"))?;
+            let parsed = ba_blend::rig::action(action_value)
+                .ok_or_else(|| ShimError::invalid("invalid NLA action block"))?;
+            let slot = parsed
+                .slots
+                .iter()
+                .find(|slot| slot.handle == slot_hint)
+                .or_else(|| parsed.slots.first())
+                .ok_or_else(|| ShimError::invalid("NLA action has no slot"))?;
+            let slot_handle = slot.handle;
+            let slot_name = slot.name.clone();
+            let existing_strip = existing.map(|(strip, _, _)| strip);
+            let end = if last_frame > first_frame {
+                last_frame
+            } else {
+                first_frame + 1.0
+            };
+            let layer_name = layer_name.to_owned();
+            engine.edit(move |e| -> Result<u64> {
+                let strip_old = match existing_strip {
+                    Some(strip_old) => strip_old,
+                    None => {
+                        let track_index = e.value(adt_key)?.list("nla_tracks").count() as i64;
+                        let track = e.add(obj, "NlaTrack", 1)?;
+                        if has_field(e.file, "NlaTrack", "flag") {
+                            e.int(track, "flag", 0)?;
+                        }
+                        if has_field(e.file, "NlaTrack", "index") {
+                            e.int(track, "index", track_index)?;
+                        }
+                        if has_field(e.file, "NlaTrack", "name") {
+                            e.string(track, "name", &layer_name)?;
+                        }
+                        e.push(adt_key, "nla_tracks", track)?;
+                        let strip = e.add(obj, "NlaStrip", 1)?;
+                        if has_field(e.file, "NlaStrip", "name") {
+                            e.string(strip, "name", &layer_name)?;
+                        }
+                        e.push(track, "strips", strip)?;
+                        strip.old
+                    }
+                };
+                let strip_key = Key::data(obj, strip_old);
+                e.ptr(strip_key, "act", action_old)?;
+                let slot_field = if has_field(e.file, "NlaStrip", "action_slot_handle") {
+                    "action_slot_handle"
+                } else {
+                    "slot_handle"
+                };
+                e.int(strip_key, slot_field, i64::from(slot_handle))?;
+                if has_field(e.file, "NlaStrip", "action_slot_name") {
+                    e.string(strip_key, "action_slot_name", &slot_name)?;
+                }
+                for (field, value) in [
+                    ("influence", 1.0_f32),
+                    ("strip_time", 0.0_f32),
+                    ("start", first_frame),
+                    ("end", end),
+                    ("actstart", first_frame),
+                    ("actend", end),
+                    ("repeat", 1.0_f32),
+                    ("scale", 1.0_f32),
+                    ("blendin", 0.0_f32),
+                    ("blendout", 0.0_f32),
+                ] {
+                    if has_field(e.file, "NlaStrip", field) {
+                        e.floats(strip_key, field, &[value])?;
+                    }
+                }
+                for (field, value) in [
+                    ("blendmode", blend_mode),
+                    ("extendmode", 1_i64),
+                    ("type", 0_i64),
+                    ("flag", 0_i64),
+                ] {
+                    if has_field(e.file, "NlaStrip", field) {
+                        e.int(strip_key, field, value)?;
+                    }
+                }
+                Ok(strip_old)
+            })
+        })
+    }
+
     /// Ensure an F-Curve exists in `action` for `(datablock, data_path, index)`, creating the
     /// action's layered slot/layer/strip/channelbag (and binding `datablock.animation_data`'s
     /// slot if bound to `action`) when needed.
@@ -2676,6 +2932,15 @@ fn prepared_container(e: &mut Edit<'_>, owner: &AnimOwner) -> Result<Container> 
 }
 
 fn prepare_layered(e: &mut Edit<'_>, owner: &AnimOwner, plan: LayeredPlan) -> Result<Container> {
+    prepare_layered_with(e, owner, plan, true)
+}
+
+fn prepare_layered_with(
+    e: &mut Edit<'_>,
+    owner: &AnimOwner,
+    plan: LayeredPlan,
+    attach: bool,
+) -> Result<Container> {
     let file = e.file;
     let action_key = if plan.action_is_new {
         let name = unique_name(file, Kind::Action, &format!("{}Action", owner.owner_name))?;
@@ -2809,7 +3074,9 @@ fn prepare_layered(e: &mut Edit<'_>, owner: &AnimOwner, plan: LayeredPlan) -> Re
         )?;
         (bag, Vec::new())
     };
-    attach_adt(e, owner, action_old, handle)?;
+    if attach {
+        attach_adt(e, owner, action_old, handle)?;
+    }
     Ok(Container {
         namespace_owner: action_old,
         owner_key: bag_key,
@@ -2817,6 +3084,21 @@ fn prepare_layered(e: &mut Edit<'_>, owner: &AnimOwner, plan: LayeredPlan) -> Re
         curves,
         alias_curves: plan.alias_curves,
     })
+}
+
+fn prepare_unbound_action_container(
+    e: &mut Edit<'_>,
+    owner: &AnimOwner,
+    action_old: Option<u64>,
+    slot_hint: i32,
+) -> Result<Container> {
+    if !layered_supported(e.file) {
+        return Err(ShimError::unsupported(
+            "layered actions are not supported by this blend schema",
+        ));
+    }
+    let plan = plan_layered(e.file, action_old, slot_hint, owner.code, &owner.owner_name)?;
+    prepare_layered_with(e, owner, plan, false)
 }
 
 fn existing_container(file: &Blend<'_>, owner: &AnimOwner) -> Result<Option<Container>> {
@@ -3624,6 +3906,83 @@ mod tests {
             "{paths:?}"
         );
         assert!(!paths.iter().any(|path| path.contains(".[")), "{paths:?}");
+        Ok(())
+    }
+}
+#[cfg(test)]
+mod nla_layer_tests {
+    use super::*;
+    use crate::dom::NativeEngine;
+
+    #[test]
+    fn nla_layer_replace_combine_and_hold() -> Result<()> {
+        let mut engine = NativeEngine::new()?;
+        let object = engine.create_object("Rig", None)?;
+        let channels = vec![(
+            "location".to_owned(),
+            vec![
+                (48.0, vec![10.0, 0.0, 0.0]),
+                (60.0, vec![20.0, 0.0, 0.0]),
+            ],
+        )];
+        let strip = engine.upsert_nla_layer(
+            object.old(),
+            "fall",
+            false,
+            48.0,
+            60.0,
+            &channels,
+        )?;
+        let action_old = {
+            let file = engine.document();
+            let value = file.get(object.old()).unwrap();
+            let data = ba_blend::rig::anim_data(value).expect("anim data");
+            assert_eq!(data.tracks.len(), 1);
+            assert_eq!(data.tracks[0].strips.len(), 1);
+            let s = &data.tracks[0].strips[0];
+            assert_eq!(s.blend_mode, 0);
+            assert_eq!(s.extend_mode, 1);
+            assert_eq!((s.start, s.end), (48.0, 60.0));
+            assert_eq!((s.actstart, s.actend), (48.0, 60.0));
+            let actions: Vec<_> = file.actions().collect();
+            let mut base = ba_anim::action::Values::new();
+            base.insert(("location".to_owned(), 0), 42.0);
+            let before = ba_anim::action::evaluate(&data, &actions, 47.0, &base)?;
+            assert_eq!(before.get(&("location".to_owned(), 0)), Some(&42.0));
+            let at_start = ba_anim::action::evaluate(&data, &actions, 48.0, &base)?;
+            assert_eq!(at_start.get(&("location".to_owned(), 0)), Some(&10.0));
+            let at_end = ba_anim::action::evaluate(&data, &actions, 60.0, &base)?;
+            assert_eq!(at_end.get(&("location".to_owned(), 0)), Some(&20.0));
+            let after = ba_anim::action::evaluate(&data, &actions, 70.0, &base)?;
+            assert_eq!(after.get(&("location".to_owned(), 0)), Some(&20.0));
+            s.action
+        };
+        let channels2 = vec![(
+            "location".to_owned(),
+            vec![
+                (48.0, vec![1.0, 0.0, 0.0]),
+                (55.0, vec![2.0, 0.0, 0.0]),
+            ],
+        )];
+        let replaced = engine.upsert_nla_layer(
+            object.old(),
+            "fall",
+            true,
+            48.0,
+            55.0,
+            &channels2,
+        )?;
+        assert_eq!(replaced, strip);
+        let file = engine.document();
+        let value = file.get(object.old()).unwrap();
+        let data = ba_blend::rig::anim_data(value).expect("anim data");
+        assert_eq!(data.tracks.len(), 1);
+        assert_eq!(data.tracks[0].strips.len(), 1);
+        let s = &data.tracks[0].strips[0];
+        assert_eq!(s.action, action_old);
+        assert_eq!(s.blend_mode, 4);
+        assert_eq!(s.extend_mode, 1);
+        assert_eq!((s.start, s.end), (48.0, 55.0));
         Ok(())
     }
 }

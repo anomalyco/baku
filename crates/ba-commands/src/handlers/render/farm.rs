@@ -3474,7 +3474,7 @@ fn augment_ext_sources_discovers_ba_extensions_dir_and_keeps_explicit_first() {
         std::fs::create_dir_all(&ext_dir).unwrap();
         std::fs::write(
             ext_dir.join("extension.toml"),
-            "[extension]\nid = \"baku.env_demo\"\nversion = \"1.0.0\"\n\n[native]\nabi_version = 2\nlibrary = \"env_demo\"\n",
+            "[extension]\nid = \"baku.env_demo\"\nversion = \"1.0.0\"\n\n[native]\nabi_version = 3\nlibrary = \"env_demo\"\n",
         )
         .unwrap();
         let empty = dir.path().join("empty");

@@ -556,7 +556,7 @@ fn ext_manifest_v2_and_file_hygiene_oracles() {
     fs::create_dir_all(mpath.parent().unwrap()).unwrap();
     fs::write(
         &mpath,
-        "[extension]\nid = \"eval.prop\"\nversion = \"0.1.0\"\n[native]\nabi_version = 2\nlibrary = \"eval_prop\"\n[capabilities]\nstate_slots = [\"eval.prop.state\"]\n",
+        "[extension]\nid = \"eval.prop\"\nversion = \"0.1.0\"\n[native]\nabi_version = 3\nlibrary = \"eval_prop\"\n[capabilities]\nstate_slots = [\"eval.prop.state\"]\n",
     )
     .unwrap();
     let chk = oracle::check_ext_manifest_v2("ext", &ext_root, &mpath, "eval.prop", "eval.prop.state");

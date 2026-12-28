@@ -77,8 +77,7 @@ pub fn ensure_discovered(
     project_dir: Option<&Path>,
 ) -> Result<Vec<NativeExtInfo>, CommandError> {
     let reg = native_ext_registry();
-    let host_api = ba_ffi::ba_host_api().cast();
-    let (_loaded, errors) = unsafe { reg.discover_and_load(extra_dirs, project_dir, host_api) };
+    let (_loaded, errors) = unsafe { reg.discover_and_load(extra_dirs, project_dir) };
     if let Some(first) = errors.into_iter().next() {
         return Err(ext_error(first));
     }
@@ -250,9 +249,7 @@ pub fn register(reg: &mut HandlerRegistry) {
             CommandError::new(ErrorCode::ValidationError, "ext.v2.load requires 'path'")
         })?;
         let registry = native_ext_registry();
-        let host_api = ba_ffi::ba_host_api().cast();
-        let info = unsafe { registry.load_path(Path::new(path), host_api) }
-            .map_err(ext_error)?;
+        let info = unsafe { registry.load_path(Path::new(path)) }.map_err(ext_error)?;
         Ok(ext_info_json(&info))
     });
 

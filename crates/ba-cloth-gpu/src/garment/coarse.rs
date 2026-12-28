@@ -171,6 +171,7 @@ impl Surface {
         // Edge, triangle and the corner opposite.
         let mut sides: Vec<([u32; 2], u32, usize)> = Vec::with_capacity(3 * flat.len());
         for (t, f) in (0u32..).zip(&cloth.triangles) {
+            if cloth.thread_tri.get(t as usize).copied().unwrap_or(false) { continue; }
             for k in 0..3 {
                 let [a, b] = [f[(k + 1) % 3], f[(k + 2) % 3]];
                 sides.push(([a.min(b), a.max(b)], t, k));
@@ -224,7 +225,7 @@ impl Surface {
         let mut seats = vec![];
         let mut heap = Heap(BinaryHeap::new());
         for i in candidates {
-            if distance[i as usize] < spacing {
+            if self.home[i as usize] == NONE || distance[i as usize] < spacing {
                 continue;
             }
             let node = seats.len() as u32;
@@ -243,6 +244,11 @@ impl Surface {
                         heap.push(d + length, j);
                     }
                 }
+            }
+        }
+        if !seats.is_empty() {
+            for o in owner.iter_mut() {
+                if *o == NONE { *o = 0; }
             }
         }
         (seats, owner)
@@ -360,7 +366,8 @@ impl Level {
         let mut shares = vec![];
         for (i, row) in (0u32..).zip(&weights) {
             for &(node, weight) in row {
-                let turn = -turn(surface.home[i as usize], node);
+                let home = surface.home[i as usize];
+                let turn = if home == NONE { 0. } else { -turn(home, node) };
                 shares.push((i, Share { node, weight, turn }));
             }
         }
@@ -389,6 +396,7 @@ impl Level {
             0.5 * (b - a).perp_dot(c - a)
         };
         for (t, row) in stress.iter().enumerate() {
+            if cloth.thread_tri.get(t).copied().unwrap_or(false) { continue; }
             let m = &cloth.materials[cloth.triangle_material[t] as usize];
             let [warp, weft] = m.stretch;
             let both = m.poisson * (warp * weft).sqrt();
@@ -752,6 +760,7 @@ impl Tension {
         let mut seen = vec![false; surface.flat.len()];
         let mut turns = vec![[0f32; 3]; surface.flat.len()];
         for i in 0..core.vertices as u32 {
+            if surface.home[i as usize] == NONE { continue; }
             let near = |j: u32| j == i;
             for (t, turn) in surface.unfold(cloth, surface.home[i as usize], &near, &mut seen) {
                 let k = cloth.triangles[t as usize].iter().position(|&v| v == i);

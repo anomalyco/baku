@@ -1618,12 +1618,14 @@ fn range_digest(
     let actor = describe(&binding.eval_id)?;
     let mut hash = blake3::Hasher::new();
     for frame in range {
+        let world = actor_world_engine(engine, object, &actor, frame as f32);
         let request = request(
             engine.document(),
             engine.value(object)?,
             binding,
             &actor,
             frame as f32,
+            world,
         )?;
         hash.update(&request.key.to_le_bytes());
     }
@@ -1664,12 +1666,14 @@ fn simulate(
         world.to_cols_array().iter().for_each(|v| {
             hash.update(&v.to_le_bytes());
         });
+        let world_rows = actor_world_engine(ctx.engine, object, &actor, frame as f32);
         let request = request(
             ctx.engine.document(),
             ctx.engine.value(object)?,
             &binding,
             &actor,
             frame as f32,
+            world_rows,
         )?;
         let output = Round::new(Need::Scene).evaluate(&binding.eval_id, &request, &[])?;
         let displacement;
@@ -1746,9 +1750,10 @@ pub(super) fn drop_misfit(ctx: &mut EngineCtx<'_>, entity: &str) -> Result {
     let cache = bake_cache::open(&bake.path, bake.key).map_err(shim_err)?;
     let actor = describe(&binding.eval_id).map_err(shim_err)?;
     let time = ctx.engine.frame() as f32 + ctx.engine.subframe();
+    let world = actor_world_engine(ctx.engine, object, &actor, time);
     let value = ctx.engine.value(object).map_err(shim_err)?;
-    let request =
-        request(ctx.engine.document(), value, &binding, &actor, time).map_err(shim_err)?;
+    let request = request(ctx.engine.document(), value, &binding, &actor, time, world)
+        .map_err(shim_err)?;
     let output = Round::new(Need::Scene)
         .evaluate(&binding.eval_id, &request, &[])
         .map_err(shim_err)?;

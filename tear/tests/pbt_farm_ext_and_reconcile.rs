@@ -77,7 +77,7 @@ fn write_blood_ext(dir: &Path, id: &str, lib_name: &str, pkg_name: &str, ret: i3
     fs::write(
         dir.join("extension.toml"),
         format!(
-            "[extension]\nid = \"{id}\"\nversion = \"1.0.0\"\n\n[native]\nabi_version = 2\nlibrary = \"{lib_name}\"\n"
+            "[extension]\nid = \"{id}\"\nversion = \"1.0.0\"\n\n[native]\nabi_version = 3\nlibrary = \"{lib_name}\"\n"
         ),
     )
     .unwrap();
@@ -122,7 +122,7 @@ fn p_farm_ext_corrupt_without_source_fails_loudly() {
         fs::create_dir_all(&ext_dir).unwrap();
         fs::write(
             ext_dir.join("extension.toml"),
-            "[extension]\nid = \"baku.tear_nosrc\"\nversion = \"1.0.0\"\n\n[native]\nabi_version = 2\nlibrary = \"tear_nosrc\"\n",
+            "[extension]\nid = \"baku.tear_nosrc\"\nversion = \"1.0.0\"\n\n[native]\nabi_version = 3\nlibrary = \"tear_nosrc\"\n",
         )
         .unwrap();
         let target = if use_foreign {
@@ -745,7 +745,7 @@ fn write_prebuilt_ext_dir(
     fs::write(
         dir.join("extension.toml"),
         format!(
-            "[extension]\nid = \"{id}\"\nversion = \"{version}\"\n\n[native]\nabi_version = 2\nlibrary = \"{lib_base}\"\n"
+            "[extension]\nid = \"{id}\"\nversion = \"{version}\"\n\n[native]\nabi_version = 3\nlibrary = \"{lib_base}\"\n"
         ),
     )
     .unwrap();
@@ -769,7 +769,7 @@ fn write_source_ext_dir(
     fs::write(
         dir.join("extension.toml"),
         format!(
-            "[extension]\nid = \"{id}\"\nversion = \"{version}\"\n\n[native]\nabi_version = 2\nlibrary = \"{lib_base}\"\n"
+            "[extension]\nid = \"{id}\"\nversion = \"{version}\"\n\n[native]\nabi_version = 3\nlibrary = \"{lib_base}\"\n"
         ),
     )
     .unwrap();
@@ -1300,7 +1300,7 @@ fn compile_c_ext(
     fs::write(
         dir.join("extension.toml"),
         format!(
-            "[extension]\nid = \"{id}\"\nversion = \"{version}\"\n\n[native]\nabi_version = 2\nlibrary = \"{lib_base}\"\n"
+            "[extension]\nid = \"{id}\"\nversion = \"{version}\"\n\n[native]\nabi_version = 3\nlibrary = \"{lib_base}\"\n"
         ),
     )
     .unwrap();

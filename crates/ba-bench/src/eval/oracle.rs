@@ -1076,10 +1076,10 @@ pub fn check_ext_manifest_v2(
             format!("extension.id = {:?}, expected {expected_id:?}", m.id),
         );
     }
-    if m.abi_version != ba_ext::native_v2::BA_EXT_ABI_VERSION {
+    if m.abi_version != ba_ext::native_v2::BA_EXT_BLOOD_ABI_VERSION {
         return OracleCheck::fail(
             name,
-            format!("abi_version = {}, expected 2", m.abi_version),
+            format!("abi_version = {}, expected 3", m.abi_version),
         );
     }
     if !m.capabilities.state_slots.iter().any(|s| s == required_slot) {

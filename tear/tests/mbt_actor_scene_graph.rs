@@ -4,6 +4,7 @@
 //! against an engine-backed scene and real native eval-v3 extension output.
 
 use ba_core::dom::{Kind, NativeEngine};
+use ba_ext::native_v2::{host_target_triple, target_lib_filenames};
 use ba_ffi::*;
 use std::ffi::{CString, c_char};
 use std::path::{Path, PathBuf};
@@ -23,245 +24,585 @@ summary = "Animated mesh and strands with frame-varying attributes"
 license = "Apache-2.0"
 
 [native]
-abi_version = 2
+abi_version = 3
 library = "baku_tear_probe"
 "#;
 
-const PROBE_C: &str = r#"#include "baku.h"
-#include "ba_ext_write.h"
-#include <math.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
+const PROBE_PKG: &str = r#"Package {
+    name: "baku_tear_probe"
+    version: "1.0.0"
+    toolchain: "0.0.25"
+    ffi: Ffi { symbols: ["@indirect", "ba_ext_*", "bprobe_*"] }
+}
+"#;
 
-#define PROBE_MAGIC 0x31454250u
-#define MAX_POINTS 256u
+const PROBE_BLOOD: &str = r#"namespace baku_tear_probe
 
-typedef struct {
-    uint32_t magic, mode, strands, keys;
-} State;
+// Pure-Blood native extension probe for ba-ext ABI v3 (ba_ext_init_blood).
 
-static const BaHostApi *HOST;
+pub const OK: i32 = 0i32
+pub const ERR_INVALID_ARG: i32 = 1i32
+pub const ERR_INVALID_HANDLE: i32 = 2i32
+pub const ERR_VALIDATION: i32 = 7i32
 
-static int parse(const uint8_t *p, size_t n, State *s) {
-    if (!p || n != sizeof *s) return BA_EXT_ERR_VALIDATION;
-    memcpy(s, p, sizeof *s);
-    if (s->magic != PROBE_MAGIC || s->mode > 1) return BA_EXT_ERR_VALIDATION;
-    if (s->keys < 2 || s->keys > 8 || s->strands > 32) return BA_EXT_ERR_VALIDATION;
-    if (s->mode == 0 && s->strands < 1) return BA_EXT_ERR_VALIDATION;
-    return BA_EXT_OK;
+pub const PROBE_MAGIC: u32 = 0x31454250u32
+pub const MAGIC_EVAL_V2: u32 = 0x32564542u32
+pub const MAGIC_INPUTS_V1: u32 = 0x31494342u32
+pub const EVAL_VERSION: u16 = 3u16
+
+pub const MESH_TOPOLOGY: u32 = 1u32
+pub const MESH_HIDDEN: u32 = 64u32
+pub const CURVES_TOPOLOGY: u32 = 1u32
+
+pub const DOMAIN_POINT: u8 = 0u8
+pub const DOMAIN_CORNER: u8 = 1u8
+pub const DOMAIN_STRAND: u8 = 3u8
+
+pub const CHANNEL_FLOAT: u32 = 0u32
+pub const CHANNEL_INT: u32 = 3u32
+
+pub extern service HostRaw {
+    @indirect fn lookup(fp: u64, name: [u8]) -> u64;
+    @indirect fn reg_meta(fp: u64, reg_ctx: u64, ext_id: [u8], version: [u8], name: [u8], summary: [u8], ext_ctx: u64) -> i32;
+    @indirect fn reg_shutdown(fp: u64, reg_ctx: u64, shutdown: u64) -> i32;
+    @indirect fn reg_slot(fp: u64, reg_ctx: u64, slot_id: [u8], magic: u32, version: u32, byte_size: u32, default_bytes: u64, validate: u64, blend: u64) -> i32;
+    @indirect fn reg_eval(fp: u64, reg_ctx: u64, eval_id: [u8], slot_id: [u8], flags: u32, eval: u64) -> i32;
+    @indirect fn reg_actor(fp: u64, reg_ctx: u64, eval_id: [u8], flags: u32, setup: u64) -> i32;
+    @indirect fn reg_channel(fp: u64, reg_ctx: u64, eval_id: [u8], name: [u8], kind: u32, flags: u32, v0: f32, v1: f32, v2: f32, v3: f32, min: f32, max: f32) -> i32;
+    @indirect fn buf_clear(fp: u64, buf: u64) -> i32;
+    @indirect fn buf_write(fp: u64, buf: u64, data: [u8]) -> i32;
+    @indirect fn scene_materials(fp: u64, scene: u64, mut ids: [u32], mut n: u64) -> i32;
+    @indirect fn material_name(fp: u64, scene: u64, id: u32, mut text: [u8], mut len: u64) -> i32;
+    @indirect fn scene_pbr(fp: u64, scene: u64, name: std.ffi.CStr, @ptr pbr: [ProbePbr], mut id: u32) -> i32;
 }
 
-static int32_t default_state(void *ctx, BaExtBuffer *out) {
-    (void)ctx;
-    const State s = {PROBE_MAGIC, 0, 4, 3};
-    BaWriter w = ba_writer(out);
-    ba_w_bytes(&w, &s, sizeof s);
-    return w.status;
+pub extern service SelfSyms {
+    @c_symbol("bprobe_shutdown")
+    fn shutdown_sym() -> std.ffi.CFn<fn(u64)>;
+    @c_symbol("bprobe_slot_default")
+    fn slot_default_sym() -> std.ffi.CFn<fn(u64, u64) -> i32>;
+    @c_symbol("bprobe_slot_validate")
+    fn slot_validate_sym() -> std.ffi.CFn<fn(u64, [u8]) -> i32>;
+    @c_symbol("bprobe_eval")
+    fn eval_sym() -> std.ffi.CFn<fn(u64, [u8], f32, [u8], u64) -> i32>;
+    @c_symbol("bprobe_actor_setup")
+    fn actor_setup_sym() -> std.ffi.CFn<fn(u64, u64, u64, [u8]) -> i32>;
 }
 
-static int32_t validate(void *ctx, const uint8_t *p, size_t n) {
-    (void)ctx;
-    State s;
-    return parse(p, n, &s);
+@derive(Copy)
+pub struct Addrs {
+    pub buf_clear: u64
+    pub buf_write: u64
 }
 
-static int32_t eval(void *ctx, const uint8_t *slot, size_t slot_len, float frame,
-                    const uint8_t *in, size_t in_len, BaExtBuffer *out) {
-    (void)ctx;
-    State s;
-    int32_t status = parse(slot, slot_len, &s);
-    if (status != BA_EXT_OK) return status;
-    if (!isfinite(frame)) return BA_EXT_ERR_INVALID_ARG;
+@derive(Copy)
+pub struct HostFns {
+    pub scene_materials: u64
+    pub material_name: u64
+    pub scene_pbr: u64
+}
 
-    float shift = 0.0f, bend = 0.0f;
-    uint32_t omit = 0, hide_shell = 0;
-    uint32_t channels = 0;
-    const BaExtChannelValue *c = ba_inputs_channels(in, in_len, &channels);
-    if (c && channels >= 4) {
-        shift = c[0].v[0];
-        bend = c[1].v[0];
-        omit = c[2].id;
-        hide_shell = c[3].id;
+@repr(C)
+pub struct ProbePbr {
+    pub base_color: [f32; 3]
+    pub metallic: f32
+    pub roughness: f32
+    pub ior: f32
+    pub specular: f32
+    pub coat: f32
+    pub coat_roughness: f32
+    pub transmission: f32
+    pub sss: f32
+    pub aniso: f32
+    pub emission: [f32; 3]
+    pub emission_strength: f32
+    pub volume_absorption_color: [f32; 3]
+    pub volume_absorption_density: f32
+    pub volume_scatter_color: [f32; 3]
+    pub volume_scatter_density: f32
+    pub volume_anisotropy: f32
+    pub thin_wall: u32
+    pub bump: f32
+    pub noise_scale: f32
+}
+
+pub struct ProbeBox {
+    pub addrs: Addrs
+    pub host: HostFns
+}
+
+@derive(Copy)
+pub struct State {
+    pub magic: u32
+    pub mode: u32
+    pub strands: u32
+    pub keys: u32
+}
+
+priv fn lookup_addr(host_lookup: u64, name: str) -> u64 needs { HostRaw, std.Unsafe } {
+    let nb = std.bytes.of_str(name)
+    HostRaw.lookup(host_lookup, nb.view_of())
+}
+
+priv fn box_addrs(ctx: u64) -> Option<Addrs> {
+    loop (tries: u64 = 0u64) {
+        let got = std.hot.try_with_box<ProbeBox, Addrs>(ctx, |b| -> Addrs { b.addrs })
+        if got is .Some(a) {
+            return .Some(a)
+        }
+        if tries >= 10000000u64 {
+            return .None
+        }
+        continue(tries + 1u64)
     }
+}
 
-    BaWriter w = ba_writer(out);
-    ba_eval_begin(&w, 0);
-    if (s.mode == 0) {
-        float positions[9 * 3], frame_w[9], pick[24];
-        uint32_t indices[24];
-        uint32_t at = 0;
-        for (uint32_t iy = 0; iy < 3; ++iy) {
-            for (uint32_t ix = 0; ix < 3; ++ix) {
-                const uint32_t v = iy * 3 + ix;
-                positions[3 * v] = (float)ix * 0.5f - 0.5f + shift + 0.03f * frame +
-                                   0.05f * sinf(frame * 0.37f + (float)v);
-                positions[3 * v + 1] = (float)iy * 0.5f - 0.5f + bend;
-                positions[3 * v + 2] = 0.08f * sinf(frame * 0.5f + (float)(ix + iy));
-                frame_w[v] = frame + 0.125f * (float)v + shift;
-            }
+priv fn box_host(ctx: u64) -> Option<HostFns> {
+    loop (tries: u64 = 0u64) {
+        let got = std.hot.try_with_box<ProbeBox, HostFns>(ctx, |b| -> HostFns { b.host })
+        if got is .Some(h) {
+            return .Some(h)
         }
-        for (uint32_t iy = 0; iy < 2; ++iy) {
-            for (uint32_t ix = 0; ix < 2; ++ix) {
-                const uint32_t a = iy * 3 + ix;
-                const uint32_t b = a + 1;
-                const uint32_t d = a + 3;
-                const uint32_t e = d + 1;
-                indices[at++] = a; indices[at++] = b; indices[at++] = e;
-                indices[at++] = a; indices[at++] = e; indices[at++] = d;
-            }
+        if tries >= 10000000u64 {
+            return .None
         }
-        for (uint32_t j = 0; j < 24; ++j) pick[j] = frame * 0.25f + (float)(j % 5) * 0.1f;
+        continue(tries + 1u64)
+    }
+}
 
-        const char *const materials[1] = {"Probe.Skin"};
-        const BaEvalAttribute attributes[2] = {
-            {"frame_w", BA_EVAL_DOMAIN_POINT, 1, frame_w},
-            {"pick", BA_EVAL_DOMAIN_CORNER, 1, pick},
-        };
-        BaEvalMesh body;
-        memset(&body, 0, sizeof body);
-        body.name = "Shell";
-        body.flags = BA_EVAL_MESH_TOPOLOGY | (hide_shell ? BA_EVAL_MESH_HIDDEN : 0u);
-        body.topology_hash = ba_ext_hash64("probe.shell.v1");
-        body.vertex_count = 9;
-        body.face_count = 8;
-        body.corner_count = 24;
-        body.positions = positions;
-        body.indices = indices;
-        body.materials = materials;
-        body.material_count = 1;
-        body.attributes = attributes;
-        body.attribute_count = 2;
-        body.color[0] = 210; body.color[1] = 190; body.color[2] = 170; body.color[3] = 255;
-        body.roughness = 0.45f;
-        body.metallic = 0.0f;
-        ba_eval_mesh(&w, &body);
+priv fn push_f32(mut v: Vec<u8>, x: f32) {
+    v.push_u32_le(std.f32.to_bits(x))
+}
 
-        if (!omit) {
-            const uint32_t points = s.strands * s.keys;
-            float cpos[MAX_POINTS * 3], crad[MAX_POINTS], frame_t[MAX_POINTS], curl[32];
-            uint32_t offsets[33];
-            offsets[0] = 0;
-            for (uint32_t i = 0; i < s.strands; ++i) {
-                for (uint32_t k = 0; k < s.keys; ++k) {
-                    const uint32_t p = i * s.keys + k;
-                    const float t = (float)k / (float)(s.keys - 1);
-                    cpos[3 * p] = shift * 0.25f + 0.15f * (float)i +
-                                  0.02f * sinf(frame * 0.6f + 3.0f * t + (float)i);
-                    cpos[3 * p + 1] = bend * 0.25f + 0.04f * t * cosf(frame * 0.4f + (float)i);
-                    cpos[3 * p + 2] = 0.1f * (float)k + 0.05f * sinf(frame * 0.3f + 0.5f * (float)i);
-                    crad[p] = 0.012f * (1.0f - 0.5f * t);
-                    frame_t[p] = frame * 0.1f + 0.01f * (float)p + bend;
+priv fn push_str_pad(mut v: Vec<u8>, s: str) {
+    v.push_u32_le(s.len().to_u32())
+    v.push_str(s)
+    while (v.len() % 4u64) != 0u64 {
+        v.push_byte(0u8)
+    }
+}
+
+priv fn append_record(mut out: Vec<u8>, body: Vec<u8>) {
+    out.push_u32_le((4u64 + body.len()).to_u32())
+    out.push_bytes(body.view_of())
+}
+
+@overflow(wrap)
+priv fn fnv1a64(s: str) -> u64 {
+    let h = 0xcbf29ce484222325u64
+    let bytes = std.bytes.of_str(s)
+    for b in bytes {
+        h = (h ^ b.to_u64()) * 0x100000001b3u64
+    }
+    h
+}
+
+priv fn parse_slot(p: [u8]) -> Option<State> {
+    if p.len() != 16u64 {
+        return .None
+    }
+    let magic = std.bytes.load_u32_le(p, 0u64)
+    let mode = std.bytes.load_u32_le(p, 4u64)
+    let strands = std.bytes.load_u32_le(p, 8u64)
+    let keys = std.bytes.load_u32_le(p, 12u64)
+    if magic != PROBE_MAGIC || mode > 1u32 {
+        return .None
+    }
+    if keys < 2u32 || keys > 8u32 || strands > 32u32 {
+        return .None
+    }
+    if mode == 0u32 && strands < 1u32 {
+        return .None
+    }
+    .Some(State { magic: magic, mode: mode, strands: strands, keys: keys })
+}
+
+priv fn out_clear_write(addrs: Addrs, out: u64, data: [u8]) -> i32 needs { HostRaw, std.Unsafe } {
+    let st = HostRaw.buf_clear(addrs.buf_clear, out)
+    if st != OK {
+        return st
+    }
+    HostRaw.buf_write(addrs.buf_write, out, data)
+}
+
+priv fn init_impl(abi_version: u32, assets_dir: [u8], host_lookup: u64, reg_ctx: u64) -> i32 needs { HostRaw, SelfSyms, std.Unsafe } {
+    let _ = assets_dir
+    if abi_version != 3u32 {
+        return ERR_INVALID_ARG
+    }
+    let f_meta = lookup_addr(host_lookup, "ba_ext_reg_meta")
+    let f_shutdown = lookup_addr(host_lookup, "ba_ext_reg_shutdown")
+    let f_slot = lookup_addr(host_lookup, "ba_ext_reg_slot")
+    let f_eval = lookup_addr(host_lookup, "ba_ext_reg_eval")
+    let f_actor = lookup_addr(host_lookup, "ba_ext_reg_actor")
+    let f_channel = lookup_addr(host_lookup, "ba_ext_reg_channel")
+    let a = Addrs {
+        buf_clear: lookup_addr(host_lookup, "ba_ext_buf_clear")
+        buf_write: lookup_addr(host_lookup, "ba_ext_buf_write")
+    }
+    let hf = HostFns {
+        scene_materials: lookup_addr(host_lookup, "scene_materials")
+        material_name: lookup_addr(host_lookup, "material_name")
+        scene_pbr: lookup_addr(host_lookup, "scene_pbr")
+    }
+    if f_meta == 0u64 || f_shutdown == 0u64 || f_slot == 0u64 || f_eval == 0u64 || f_actor == 0u64 || f_channel == 0u64 {
+        return ERR_INVALID_ARG
+    }
+    if a.buf_clear == 0u64 || a.buf_write == 0u64 {
+        return ERR_INVALID_ARG
+    }
+    if hf.scene_materials == 0u64 || hf.material_name == 0u64 || hf.scene_pbr == 0u64 {
+        return ERR_INVALID_ARG
+    }
+    let h = match move std.hot.try_box_new_shared<ProbeBox>(ProbeBox { addrs: a, host: hf }) {
+        .Ok(v) => v,
+        .Err(_) => return ERR_INVALID_HANDLE
+    }
+    if h == 0u64 {
+        return ERR_INVALID_HANDLE
+    }
+    let st = HostRaw.reg_meta(f_meta, reg_ctx, "baku.tear.probe", "1.0.0", "Tear actor probe", "Animated mesh and strands with frame-varying attributes", h)
+    if st != OK { return st }
+    let st = HostRaw.reg_shutdown(f_shutdown, reg_ctx, SelfSyms.shutdown_sym().raw())
+    if st != OK { return st }
+    let st = HostRaw.reg_slot(f_slot, reg_ctx, "baku.tear.probe.v1", PROBE_MAGIC, 1u32, 16u32, SelfSyms.slot_default_sym().raw(), SelfSyms.slot_validate_sym().raw(), 0u64)
+    if st != OK { return st }
+    let st = HostRaw.reg_eval(f_eval, reg_ctx, "baku.tear.probe.eval", "baku.tear.probe.v1", 1u32, SelfSyms.eval_sym().raw())
+    if st != OK { return st }
+    let st = HostRaw.reg_actor(f_actor, reg_ctx, "baku.tear.probe.eval", 0u32, SelfSyms.actor_setup_sym().raw())
+    if st != OK { return st }
+    let st = HostRaw.reg_channel(f_channel, reg_ctx, "baku.tear.probe.eval", "shift", CHANNEL_FLOAT, 0u32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, -20.0f32, 20.0f32)
+    if st != OK { return st }
+    let st = HostRaw.reg_channel(f_channel, reg_ctx, "baku.tear.probe.eval", "bend", CHANNEL_FLOAT, 0u32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, -20.0f32, 20.0f32)
+    if st != OK { return st }
+    let st = HostRaw.reg_channel(f_channel, reg_ctx, "baku.tear.probe.eval", "omit", CHANNEL_INT, 0u32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    if st != OK { return st }
+    let st = HostRaw.reg_channel(f_channel, reg_ctx, "baku.tear.probe.eval", "hide_shell", CHANNEL_INT, 0u32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    if st != OK { return st }
+    OK
+}
+
+@export("ba_ext_init_blood")
+pub fn ba_ext_init_blood(abi_version: u32, assets_dir: [u8], host_lookup: u64, reg_ctx: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { HostRaw, SelfSyms } {
+            init_impl(abi_version, assets_dir, host_lookup, reg_ctx)
+        }
+    }
+}
+
+@export("bprobe_shutdown")
+pub fn bprobe_shutdown(ctx: u64) {
+    match move std.hot.try_box_into_inner<ProbeBox>(ctx) {
+        .Some(_b) => ()
+        .None => ()
+    }
+}
+
+priv fn slot_default_impl(ctx: u64, out: u64) -> i32 needs { HostRaw, std.Unsafe } {
+    let a = box_addrs(ctx) ?? return ERR_INVALID_HANDLE
+    let payload = Vec.new<u8>()
+    payload.push_u32_le(PROBE_MAGIC)
+    payload.push_u32_le(0u32)
+    payload.push_u32_le(4u32)
+    payload.push_u32_le(3u32)
+    return out_clear_write(a, out, payload.view_of())
+}
+
+@export("bprobe_slot_default")
+pub fn bprobe_slot_default(ctx: u64, out: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { HostRaw } {
+            slot_default_impl(ctx, out)
+        }
+    }
+}
+
+priv fn slot_validate_impl(bytes: [u8]) -> i32 {
+    match parse_slot(bytes) {
+        .Some(_s) => OK,
+        .None => ERR_VALIDATION
+    }
+}
+
+@export("bprobe_slot_validate")
+pub fn bprobe_slot_validate(ctx: u64, bytes: [u8]) -> i32 {
+    let _ = ctx
+    slot_validate_impl(bytes)
+}
+
+priv fn find_material(ctx: u64, scene: u64, name: str) -> Option<u32> needs { HostRaw, std.Unsafe } {
+    let h = box_host(ctx) ?? return .None
+    let ids = Vec.filled<u32>(128u64, 0u32)
+    let n = 0u64
+    let st = HostRaw.scene_materials(h.scene_materials, scene, mut ids.view_of_mut(), mut n)
+    if st != OK {
+        return .None
+    }
+    let nb = std.bytes.of_str(name)
+    let limit = if n > 128u64 { 128u64 } else { n }
+    for i in 0..limit {
+        let text = Vec.filled<u8>(128u64, 0u8)
+        let len = 0u64
+        let got = HostRaw.material_name(h.material_name, scene, ids[i], mut text.view_of_mut(), mut len)
+        if got == OK && len == name.len() {
+            let same = true
+            for j in 0..len {
+                if text[j] != nb[j] {
+                    same = false
                 }
-                offsets[i + 1] = (i + 1) * s.keys;
-                curl[i] = frame * 0.05f + 0.5f * (float)i;
             }
-            char label[64];
-            snprintf(label, sizeof label, "probe.fibre.v1.%u.%u", s.strands, s.keys);
-            const BaEvalAttribute attributes[2] = {
-                {"frame_t", BA_EVAL_DOMAIN_POINT, 1, frame_t},
-                {"curl", BA_EVAL_DOMAIN_STRAND, 1, curl},
-            };
-            BaEvalCurves hair;
-            memset(&hair, 0, sizeof hair);
-            hair.name = "Fibre";
-            hair.flags = BA_EVAL_CURVES_TOPOLOGY;
-            hair.topology_hash = ba_ext_hash64(label);
-            hair.point_count = points;
-            hair.strand_count = s.strands;
-            hair.positions = cpos;
-            hair.radii = crad;
-            hair.offsets = offsets;
-            hair.material = "Probe.Hair";
-            hair.attributes = attributes;
-            hair.attribute_count = 2;
-            hair.color[0] = 190; hair.color[1] = 170; hair.color[2] = 230; hair.color[3] = 255;
-            hair.roughness = 0.35f;
-            ba_eval_curves(&w, &hair);
-        }
-        ba_eval_metric(&w, "parts", omit ? 1.0f : 2.0f);
-    }
-    return ba_eval_end(&w, 0, NULL, 0);
-}
-
-static int find_material(uint64_t scene, const char *name, uint32_t *id) {
-    uint32_t ids[128];
-    size_t n = 0;
-    if (!HOST || HOST->scene_materials(scene, ids, 128, &n) != BA_OK) return 0;
-    for (size_t i = 0; i < n; ++i) {
-        uint8_t text[128];
-        size_t len = 0;
-        if (HOST->material_name(scene, ids[i], text, sizeof text, &len) == BA_OK &&
-            len == strlen(name) && memcmp(text, name, len) == 0) {
-            *id = ids[i];
-            return 1;
+            if same {
+                return .Some(ids[i])
+            }
         }
     }
-    return 0;
+    .None
 }
 
-static int32_t make_material(uint64_t scene, const char *name, float r, float g, float b) {
-    uint32_t mat = 0;
-    if (find_material(scene, name, &mat)) return BA_EXT_OK;
-    BaPbr pbr;
-    memset(&pbr, 0, sizeof pbr);
-    pbr.base_color[0] = r; pbr.base_color[1] = g; pbr.base_color[2] = b;
-    pbr.roughness = 0.45f; pbr.ior = 1.45f; pbr.specular = 0.5f;
-    return HOST->scene_pbr(scene, name, &pbr, &mat);
+priv fn make_material(ctx: u64, scene: u64, name: str, cname: std.ffi.CStr, r: f32, g: f32, b: f32) -> i32 needs { HostRaw, std.Unsafe } {
+    match find_material(ctx, scene, name) {
+        .Some(_id) => { return OK },
+        .None => ()
+    }
+    let h = box_host(ctx) ?? return ERR_INVALID_HANDLE
+    let pbr = ProbePbr {
+        base_color: [r, g, b]
+        metallic: 0.0f32
+        roughness: 0.45f32
+        ior: 1.45f32
+        specular: 0.5f32
+        coat: 0.0f32
+        coat_roughness: 0.0f32
+        transmission: 0.0f32
+        sss: 0.0f32
+        aniso: 0.0f32
+        emission: [0.0f32, 0.0f32, 0.0f32]
+        emission_strength: 0.0f32
+        volume_absorption_color: [0.0f32, 0.0f32, 0.0f32]
+        volume_absorption_density: 0.0f32
+        volume_scatter_color: [0.0f32, 0.0f32, 0.0f32]
+        volume_scatter_density: 0.0f32
+        volume_anisotropy: 0.0f32
+        thin_wall: 0u32
+        bump: 0.0f32
+        noise_scale: 0.0f32
+    }
+    let specs: [ProbePbr; 1] = [pbr]
+    let mat = 0u32
+    HostRaw.scene_pbr(h.scene_pbr, scene, cname, specs, mut mat)
 }
 
-static int32_t setup(void *ctx, uint64_t scene, const char *entity,
-                     const uint8_t *slot, size_t n) {
-    (void)ctx; (void)entity;
-    if (!HOST || HOST->struct_size < sizeof(BaHostApi)) return BA_EXT_ERR_INVALID_HANDLE;
-    State s;
-    int32_t st = parse(slot, n, &s);
-    if (st != BA_EXT_OK) return st;
-    st = make_material(scene, "Probe.Skin", 0.55f, 0.42f, 0.30f);
-    if (st == BA_EXT_OK) st = make_material(scene, "Probe.Hair", 0.28f, 0.32f, 0.48f);
-    return st;
+priv fn setup_impl(ctx: u64, scene: u64, entity: u64, slot: [u8]) -> i32 needs { HostRaw, std.Unsafe } {
+    let _ = entity
+    match parse_slot(slot) {
+        .Some(_s) => ()
+        .None => return ERR_VALIDATION
+    }
+    let st = make_material(ctx, scene, "Probe.Skin", c"Probe.Skin", 0.55f32, 0.42f32, 0.30f32)
+    if st != OK {
+        return st
+    }
+    make_material(ctx, scene, "Probe.Hair", c"Probe.Hair", 0.28f32, 0.32f32, 0.48f32)
 }
 
-static const BaExtChannelDesc CHANNELS[] = {
-    {"shift", BA_CHANNEL_FLOAT, 0, {0, 0, 0, 0}, -20, 20},
-    {"bend", BA_CHANNEL_FLOAT, 0, {0, 0, 0, 0}, -20, 20},
-    {"omit", BA_CHANNEL_INT, 0, {0, 0, 0, 0}, 0, 0},
-    {"hide_shell", BA_CHANNEL_INT, 0, {0, 0, 0, 0}, 0, 0},
-};
-static const BaExtStateSlotDesc SLOTS[] = {
-    {PROBE_SLOT_ID, PROBE_MAGIC, 1, sizeof(State), 0, default_state, validate, NULL}};
-static const BaExtEvaluatorDesc EVALS[] = {
-    {"baku.tear.probe.eval", PROBE_SLOT_ID, BA_EXT_EVAL_OUTPUTS_MESH, 0, eval}};
-static const BaExtActorDesc ACTORS[] = {
-    {sizeof(BaExtActorDesc), 0, "baku.tear.probe.eval", CHANNELS, 4, setup}};
-static const BaExtDescriptor DESC = {
-    .abi_version = BA_EXT_ABI_VERSION,
-    .struct_size = sizeof(BaExtDescriptor),
-    .ext_id = "baku.tear.probe",
-    .version = "1.0.0",
-    .name = "Tear actor probe",
-    .summary = "Animated mesh and strands with frame-varying attributes",
-    .ops = NULL,
-    .op_count = 0,
-    .state_slots = SLOTS,
-    .state_slot_count = 1,
-    .evaluators = EVALS,
-    .evaluator_count = 1,
-    .panels = NULL,
-    .panel_count = 0,
-    .overlays = NULL,
-    .overlay_count = 0,
-    .actors = ACTORS,
-    .actor_count = 1,
-    .libraries = NULL,
-    .library_count = 0,
-};
+@export("bprobe_actor_setup")
+pub fn bprobe_actor_setup(ctx: u64, scene: u64, entity: u64, slot: [u8]) -> i32 {
+    provide { std.Unsafe } {
+        provide { HostRaw } {
+            setup_impl(ctx, scene, entity, slot)
+        }
+    }
+}
 
-void ba_ext_set_root(const char *package_root) { (void)package_root; }
-const BaExtDescriptor *ba_ext_init(const void *host_api) {
-    const BaHostApi *host = host_api;
-    HOST = host && host->struct_size >= sizeof(BaHostApi) ? host : NULL;
-    return &DESC;
+priv fn append_mesh(mut out: Vec<u8>, frame: f32, shift: f32, bend: f32, hide_shell: u32) {
+    let body = Vec.new<u8>()
+    let flags = if hide_shell != 0u32 { MESH_TOPOLOGY | MESH_HIDDEN } else { MESH_TOPOLOGY }
+    body.push_u32_le(flags)
+    body.push_u64_le(fnv1a64("probe.shell.v1"))
+    body.push_u32_le(9u32)
+    body.push_u32_le(8u32)
+    body.push_u32_le(24u32)
+    body.push_u32_le(0u32)
+    body.push_u32_le(2u32)
+    body.push_u32_le(1u32)
+    body.push_u32_le(0u32)
+    body.push_u32_le(0u32)
+    body.push_byte(210u8)
+    body.push_byte(190u8)
+    body.push_byte(170u8)
+    body.push_byte(255u8)
+    push_f32(mut body, 0.45f32)
+    push_f32(mut body, 0.0f32)
+    push_str_pad(mut body, "Shell")
+    push_str_pad(mut body, "Probe.Skin")
+    for iy in 0..3u32 {
+        for ix in 0..3u32 {
+            let v = iy * 3u32 + ix
+            let vf = v.to_f32()
+            let ixf = ix.to_f32()
+            let iyf = iy.to_f32()
+            let x = ixf * 0.5f32 - 0.5f32 + shift + 0.03f32 * frame + 0.05f32 * std.f32.sin(frame * 0.37f32 + vf)
+            let y = iyf * 0.5f32 - 0.5f32 + bend
+            let z = 0.08f32 * std.f32.sin(frame * 0.5f32 + (ix + iy).to_f32())
+            push_f32(mut body, x)
+            push_f32(mut body, y)
+            push_f32(mut body, z)
+        }
+    }
+    for iy in 0..2u32 {
+        for ix in 0..2u32 {
+            let a = iy * 3u32 + ix
+            let b = a + 1u32
+            let d = a + 3u32
+            let e = d + 1u32
+            body.push_u32_le(a)
+            body.push_u32_le(b)
+            body.push_u32_le(e)
+            body.push_u32_le(a)
+            body.push_u32_le(e)
+            body.push_u32_le(d)
+        }
+    }
+    push_str_pad(mut body, "frame_w")
+    body.push_byte(DOMAIN_POINT)
+    body.push_byte(1u8)
+    body.push_byte(0u8)
+    body.push_byte(0u8)
+    for v in 0..9u32 {
+        push_f32(mut body, frame + 0.125f32 * v.to_f32() + shift)
+    }
+    push_str_pad(mut body, "pick")
+    body.push_byte(DOMAIN_CORNER)
+    body.push_byte(1u8)
+    body.push_byte(0u8)
+    body.push_byte(0u8)
+    for j in 0..24u32 {
+        push_f32(mut body, frame * 0.25f32 + (j % 5u32).to_f32() * 0.1f32)
+    }
+    append_record(mut out, body)
+}
+
+priv fn append_curves(mut out: Vec<u8>, s: State, frame: f32, shift: f32, bend: f32) {
+    let body = Vec.new<u8>()
+    let points = s.strands * s.keys
+    let strands = s.strands
+    let keys = s.keys
+    let label = "probe.fibre.v1.${strands}.${keys}"
+    body.push_u32_le(CURVES_TOPOLOGY)
+    body.push_u64_le(fnv1a64(label))
+    body.push_u32_le(points)
+    body.push_u32_le(strands)
+    body.push_u32_le(2u32)
+    body.push_byte(190u8)
+    body.push_byte(170u8)
+    body.push_byte(230u8)
+    body.push_byte(255u8)
+    push_f32(mut body, 0.35f32)
+    push_str_pad(mut body, "Fibre")
+    push_str_pad(mut body, "Probe.Hair")
+    for i in 0..strands {
+        let if_ = i.to_f32()
+        for k in 0..keys {
+            let t = k.to_f32() / (keys - 1u32).to_f32()
+            let x = shift * 0.25f32 + 0.15f32 * if_ + 0.02f32 * std.f32.sin(frame * 0.6f32 + 3.0f32 * t + if_)
+            let y = bend * 0.25f32 + 0.04f32 * t * std.f32.cos(frame * 0.4f32 + if_)
+            let z = 0.1f32 * k.to_f32() + 0.05f32 * std.f32.sin(frame * 0.3f32 + 0.5f32 * if_)
+            push_f32(mut body, x)
+            push_f32(mut body, y)
+            push_f32(mut body, z)
+        }
+    }
+    for i in 0..strands {
+        let if_ = i.to_f32()
+        for k in 0..keys {
+            let t = k.to_f32() / (keys - 1u32).to_f32()
+            push_f32(mut body, 0.012f32 * (1.0f32 - 0.5f32 * t))
+        }
+    }
+    body.push_u32_le(0u32)
+    for i in 0..strands {
+        body.push_u32_le((i + 1u32) * keys)
+    }
+    push_str_pad(mut body, "frame_t")
+    body.push_byte(DOMAIN_POINT)
+    body.push_byte(1u8)
+    body.push_byte(0u8)
+    body.push_byte(0u8)
+    for p in 0..points {
+        push_f32(mut body, frame * 0.1f32 + 0.01f32 * p.to_f32() + bend)
+    }
+    push_str_pad(mut body, "curl")
+    body.push_byte(DOMAIN_STRAND)
+    body.push_byte(1u8)
+    body.push_byte(0u8)
+    body.push_byte(0u8)
+    for i in 0..strands {
+        push_f32(mut body, frame * 0.05f32 + 0.5f32 * i.to_f32())
+    }
+    append_record(mut out, body)
+}
+
+priv fn append_metric(mut out: Vec<u8>, omit: u32) {
+    let body = Vec.new<u8>()
+    push_str_pad(mut body, "parts")
+    push_f32(mut body, if omit != 0u32 { 1.0f32 } else { 2.0f32 })
+    append_record(mut out, body)
+}
+
+priv fn eval_impl(ctx: u64, slot: [u8], frame: f32, inputs: [u8], out: u64) -> i32 needs { HostRaw, std.Unsafe } {
+    let a = box_addrs(ctx) ?? return ERR_INVALID_HANDLE
+    let s = match parse_slot(slot) {
+        .Some(v) => v
+        .None => return ERR_VALIDATION
+    }
+    if !std.f32.is_finite(frame) {
+        return ERR_INVALID_ARG
+    }
+    let shift = 0.0f32
+    let bend = 0.0f32
+    let omit = 0u32
+    let hide_shell = 0u32
+    if inputs.len() >= 24u64 && std.bytes.load_u32_le(inputs, 0u64) == MAGIC_INPUTS_V1 {
+        let channels = std.bytes.load_u32_le(inputs, 16u64)
+        if channels >= 4u32 && channels.to_u64() <= (inputs.len() - 24u64) / 40u64 {
+            shift = std.f32.from_bits(std.bytes.load_u32_le(inputs, 40u64))
+            bend = std.f32.from_bits(std.bytes.load_u32_le(inputs, 80u64))
+            omit = std.bytes.load_u32_le(inputs, 136u64)
+            hide_shell = std.bytes.load_u32_le(inputs, 176u64)
+        }
+    }
+    let payload = Vec.new<u8>()
+    payload.push_u32_le(MAGIC_EVAL_V2)
+    payload.push_u16_le(EVAL_VERSION)
+    payload.push_u16_le(0u16)
+    payload.push_u64_le(0u64)
+    let mesh_count: u32 = if s.mode == 0u32 { 1u32 } else { 0u32 }
+    let curves_count: u32 = if s.mode == 0u32 && omit == 0u32 { 1u32 } else { 0u32 }
+    let metric_count: u32 = if s.mode == 0u32 { 1u32 } else { 0u32 }
+    payload.push_u32_le(mesh_count)
+    payload.push_u32_le(curves_count)
+    payload.push_u32_le(0u32)
+    payload.push_u32_le(metric_count)
+    payload.push_u32_le(0u32)
+    payload.push_u32_le(0u32)
+    if s.mode == 0u32 {
+        append_mesh(mut payload, frame, shift, bend, hide_shell)
+        if omit == 0u32 {
+            append_curves(mut payload, s, frame, shift, bend)
+        }
+        append_metric(mut payload, omit)
+    }
+    return out_clear_write(a, out, payload.view_of())
+}
+
+@export("bprobe_eval")
+pub fn bprobe_eval(ctx: u64, slot: [u8], frame: f32, inputs: [u8], out: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { HostRaw } {
+            eval_impl(ctx, slot, frame, inputs, out)
+        }
+    }
 }
 "#;
 
@@ -273,43 +614,130 @@ fn c(text: &str) -> CString {
     CString::new(text).unwrap()
 }
 
+fn blood_version(path: &Path) -> (u32, u32, u32) {
+    let out = Command::new(path)
+        .arg("--version")
+        .output()
+        .unwrap_or_else(|e| panic!("failed to run {} --version: {e}", path.display()));
+    assert!(
+        out.status.success(),
+        "{} --version failed: {}",
+        path.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text
+        .lines()
+        .find(|line| line.trim_start().starts_with("blood "))
+        .unwrap_or_else(|| panic!("unexpected blood --version output: {text:?}"));
+    let token = line
+        .trim_start_matches("blood")
+        .split_whitespace()
+        .next()
+        .expect("missing version token");
+    let mut parts = token.split('.');
+    let major = parts
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .expect("major version");
+    let minor = parts
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .expect("minor version");
+    let patch = parts
+        .next()
+        .map(|s| s.split(|c: char| !c.is_ascii_digit()).next().unwrap_or(""))
+        .and_then(|s| s.parse::<u32>().ok())
+        .expect("patch version");
+    (major, minor, patch)
+}
+
+fn find_blood_0025() -> Option<PathBuf> {
+    if let Some(explicit) = std::env::var_os("BLOOD_BIN").filter(|v| !v.is_empty()) {
+        let path = PathBuf::from(explicit);
+        assert!(
+            path.is_file(),
+            "BLOOD_BIN points to a missing file: {}",
+            path.display()
+        );
+        let version = blood_version(&path);
+        assert!(
+            version >= (0, 0, 25),
+            "BLOOD_BIN {} is blood {}.{}.{}, require >= 0.0.25",
+            path.display(),
+            version.0,
+            version.1,
+            version.2
+        );
+        return Some(path);
+    }
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let candidate = dir.join(if cfg!(windows) { "blood.exe" } else { "blood" });
+        if candidate.is_file() && blood_version(&candidate) >= (0, 0, 25) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 fn probe_extension() -> &'static Path {
     static DIR: OnceLock<tempfile::TempDir> = OnceLock::new();
     DIR.get_or_init(|| {
+        let blood = find_blood_0025().expect(
+            "pure-Blood extension probe requires blood >= 0.0.25 (set BLOOD_BIN or put blood on PATH)",
+        );
         let dir = tempfile::tempdir().unwrap();
         let package = dir.path().join("baku_tear_probe");
-        std::fs::create_dir_all(&package).unwrap();
+        std::fs::create_dir_all(package.join("src")).unwrap();
         std::fs::write(package.join("extension.toml"), PROBE_TOML).unwrap();
-        let source = package.join("probe.c");
+        std::fs::write(package.join("package.blood"), PROBE_PKG).unwrap();
         std::fs::write(
-            &source,
-            PROBE_C.replace("PROBE_SLOT_ID", "\"baku.tear.probe.v1\""),
+            package.join("src").join("baku_tear_probe.blood"),
+            PROBE_BLOOD,
         )
         .unwrap();
-        let crates = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .unwrap()
-            .join("crates");
-        let library = package.join(format!(
-            "{}{}.{}",
-            std::env::consts::DLL_PREFIX,
-            "baku_tear_probe",
-            std::env::consts::DLL_EXTENSION
-        ));
-        let status = Command::new("cc")
+        let target = host_target_triple();
+        let filename = target_lib_filenames("baku_tear_probe", &target)
+            .into_iter()
+            .next()
+            .expect("host target library filename");
+        let library = package.join("lib").join(&target).join(filename);
+        std::fs::create_dir_all(library.parent().unwrap()).unwrap();
+        let cache = dir.path().join("blood-cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let mut command = Command::new(&blood);
+        command
             .args([
-                "-std=c11", "-shared", "-fPIC", "-O1", "-Wall", "-Wextra", "-Werror", "-I",
+                "--no-color",
+                "build",
+                "baku_tear_probe",
+                "--release",
+                "--emit",
+                "cdylib",
+                "-o",
             ])
-            .arg(crates.join("ba-ext/include"))
-            .arg("-I")
-            .arg(crates.join("ba-ffi/include"))
-            .arg(&source)
-            .arg("-o")
             .arg(&library)
-            .arg("-lm")
-            .status()
-            .unwrap();
-        assert!(status.success(), "probe extension build failed");
+            .current_dir(&package)
+            .env("BLOOD_TOOLCHAIN", "local");
+        if std::env::var_os("BLOOD_CACHE_DIR").is_none() {
+            command.env("BLOOD_CACHE_DIR", &cache);
+        }
+        let output = command.output().expect("spawn blood build");
+        assert!(
+            output.status.success(),
+            "probe extension build failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
         let package_c = c(package.to_str().unwrap());
         let mut id = [0u8; 64];
         let mut len = 0;

@@ -1,4 +1,6 @@
-use ba_ext::native_v2::{decode_eval_v2, decode_overlay_v1, decode_panel_v2};
+use ba_ext::native_v2::{
+    decode_eval_v2, decode_overlay_v1, decode_panel_v2, host_target_triple, target_lib_filenames,
+};
 use ba_ffi::{
     BaStatus, LiveScene, ba_anim_solve_fullbody_ik, ba_armature_set_bone_pose, ba_ext_call,
     ba_ext_eval, ba_ext_load, ba_ext_overlay, ba_ext_panel, ba_ext_state_get, ba_ext_state_set,
@@ -8,36 +10,141 @@ use std::ffi::CString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-fn compile_test_ext(out_dir: &Path) -> PathBuf {
+fn blood_version(path: &Path) -> (u32, u32, u32) {
+    let out = Command::new(path)
+        .arg("--version")
+        .output()
+        .unwrap_or_else(|e| panic!("failed to run {} --version: {e}", path.display()));
+    assert!(
+        out.status.success(),
+        "{} --version failed: {}",
+        path.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text
+        .lines()
+        .find(|l| l.trim_start().starts_with("blood "))
+        .unwrap_or_else(|| panic!("unexpected blood --version output: {text:?}"));
+    let token = line
+        .trim_start_matches("blood")
+        .split_whitespace()
+        .next()
+        .expect("missing version token");
+    let mut parts = token.split('.');
+    let major = parts
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .expect("major version");
+    let minor = parts
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .expect("minor version");
+    let patch = parts
+        .next()
+        .map(|s| s.split(|c: char| !c.is_ascii_digit()).next().unwrap_or(""))
+        .and_then(|s| s.parse::<u32>().ok())
+        .expect("patch version");
+    (major, minor, patch)
+}
+
+fn find_blood() -> Option<PathBuf> {
+    if let Some(explicit) = std::env::var_os("BLOOD_BIN").filter(|v| !v.is_empty()) {
+        let path = PathBuf::from(explicit);
+        assert!(
+            path.is_file(),
+            "BLOOD_BIN points to a missing file: {}",
+            path.display()
+        );
+        let version = blood_version(&path);
+        assert!(
+            version >= (0, 0, 25),
+            "BLOOD_BIN {} is blood {}.{}.{}, require >= 0.0.25",
+            path.display(),
+            version.0,
+            version.1,
+            version.2
+        );
+        return Some(path);
+    }
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let candidate = dir.join(if cfg!(windows) { "blood.exe" } else { "blood" });
+        if candidate.is_file() && blood_version(&candidate) >= (0, 0, 25) {
+            return Some(candidate);
+        }
+    }
+    eprintln!(
+        "skipping pure-Blood ba-ffi test: blood >= 0.0.25 not found via BLOOD_BIN or PATH"
+    );
+    None
+}
+
+fn copy_dir(src: &Path, dst: &Path) {
+    std::fs::create_dir_all(dst).unwrap();
+    for entry in std::fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let target = dst.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+fn compile_test_ext(blood: &Path, out_dir: &Path) -> PathBuf {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let ext_crate = manifest_dir.parent().unwrap().join("ba-ext");
-    let include_dir = ext_crate.join("include");
     let src_dir = ext_crate.join("testdata/test_ext");
     let ext_dir = out_dir.join("test_ext");
-    std::fs::create_dir_all(&ext_dir).unwrap();
-    std::fs::copy(src_dir.join("extension.toml"), ext_dir.join("extension.toml")).unwrap();
-    let out_lib = ext_dir.join(format!(
-        "{}baku_test_ext.{}",
-        std::env::consts::DLL_PREFIX,
-        std::env::consts::DLL_EXTENSION
-    ));
-    let st = Command::new("cc")
-        .args(["-shared", "-fPIC", "-O2", "-I"])
-        .arg(&include_dir)
-        .arg(src_dir.join("test_ext.c"))
-        .arg("-o")
+    copy_dir(&src_dir, &ext_dir);
+    let target = host_target_triple();
+    let filename = target_lib_filenames("baku_test_ext", &target)
+        .into_iter()
+        .next()
+        .expect("host target library filename");
+    let out_lib = ext_dir.join("lib").join(&target).join(&filename);
+    std::fs::create_dir_all(out_lib.parent().unwrap()).unwrap();
+    let output = Command::new(blood)
+        .args([
+            "--no-color",
+            "build",
+            "test_ext",
+            "--release",
+            "--emit",
+            "cdylib",
+            "-o",
+        ])
         .arg(&out_lib)
-        .arg("-lm")
-        .status()
-        .unwrap();
-    assert!(st.success());
+        .current_dir(&ext_dir)
+        .env("BLOOD_TOOLCHAIN", "local")
+        .output()
+        .expect("spawn blood build");
+    assert!(
+        output.status.success(),
+        "blood build failed for test_ext:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        out_lib.is_file(),
+        "blood build did not produce {}",
+        out_lib.display()
+    );
     ext_dir
 }
 
 #[test]
 fn ffi_generic_ext_v2_and_engine_blend_roundtrip() {
+    let Some(blood) = find_blood() else {
+        return;
+    };
     let tmp = tempfile::tempdir().unwrap();
-    let ext_dir = compile_test_ext(tmp.path());
+    let ext_dir = compile_test_ext(&blood, tmp.path());
     let c_manifest = CString::new(ext_dir.join("extension.toml").to_str().unwrap()).unwrap();
     let mut id_buf = [0u8; 128];
     let mut id_len = 0usize;

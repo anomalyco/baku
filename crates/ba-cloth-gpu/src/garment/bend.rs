@@ -325,10 +325,59 @@ struct Net {
 /// Edge of a triangle that does not fold (also marks empty ELLPACK/padding slots).
 const BORDER: u32 = u32::MAX;
 const NEGATIVE: u32 = 1 << 31;
+/// Hinges whose edge or either triangle altitude is below this share of the
+/// mesh's median edge length are degenerate slivers and carry no bending.
+const SLIVER_SKIP: f32 = 0.05;
+/// Effective altitude of any remaining skinny triangle is floored to this share
+/// of the median (and no more than its own edge length), so a 40 µm needle cannot
+/// ask Chebyshev passes for a 1/h² stiffness or leak one into a neighbour node.
+const SLIVER_FLOOR: f32 = 0.5;
 
 impl Net {
     fn new(cloth: &Assembly) -> Self {
         let n = cloth.positions.len();
+        // Characteristic edge length of the rest mesh, and each triangle's area
+        // with the sliver altitude floor applied.
+        let mut lengths = Vec::with_capacity(3 * cloth.triangles.len());
+        let mut tri_area = Vec::with_capacity(cloth.triangles.len());
+        for corners in &cloth.corners {
+            let [a, b, c] = *corners;
+            let ab = (b - a).length();
+            let bc = (c - b).length();
+            let ca = (a - c).length();
+            lengths.extend(
+                [ab, bc, ca]
+                    .into_iter()
+                    .filter(|l| l.is_finite() && *l > 0.),
+            );
+            tri_area.push(0.5 * (b - a).perp_dot(c - a).abs());
+        }
+        lengths.sort_unstable_by(f32::total_cmp);
+        let median_edge = lengths
+            .get(lengths.len() / 2)
+            .copied()
+            .unwrap_or(1.)
+            .max(f32::MIN_POSITIVE);
+        let tiny = SLIVER_SKIP * median_edge;
+        let tri_area_reg: Vec<f32> = cloth
+            .corners
+            .iter()
+            .zip(&tri_area)
+            .map(|(corners, &area)| {
+                let [a, b, c] = *corners;
+                let longest = (b - a).length().max((c - b).length()).max((a - c).length());
+                if !(longest > 0.) {
+                    return area;
+                }
+                let floor = SLIVER_FLOOR * median_edge.min(longest);
+                let height = 2. * area / longest;
+                if height >= floor {
+                    area
+                } else {
+                    0.5 * longest * floor
+                }
+            })
+            .collect();
         // Fold over the edge from each corner of a triangle to the next.
         let mut edges = vec![BORDER; 3 * cloth.triangles.len()];
         let mut fold_ids = Vec::with_capacity(cloth.hinges.len());
@@ -338,6 +387,8 @@ impl Net {
         // Turn of a fold by the height of each of its corners, and its area.
         let mut slopes = Vec::with_capacity(cloth.hinges.len());
         let mut areas = Vec::with_capacity(cloth.hinges.len());
+        let mut active = Vec::with_capacity(cloth.hinges.len());
+        let mut hinge_scale = Vec::with_capacity(cloth.hinges.len());
         for (h, id) in cloth.hinges.iter().zip(0u32..) {
             let sides = [0, 1].map(|side| {
                 let t = h.triangles[side] as usize;
@@ -367,11 +418,26 @@ impl Net {
                     (0., 0., 0.)
                 }
             });
-            let [(p, f, long), (q, g, _)] = sides;
-            let ip = if p > 0. { 1. / p } else { 0. };
-            let iq = if q > 0. { 1. / q } else { 0. };
+            let [(p, f, long_a), (q, g, long_b)] = sides;
+            let long = 0.5 * (long_a + long_b);
+            let sliver = |t: u32| cloth.thread_tri.get(t as usize).copied().unwrap_or(false);
+            let keep = long > tiny && p > tiny && q > tiny && !sliver(h.triangles[0]) && !sliver(h.triangles[1]);
+            active.push(keep);
+            let floor = SLIVER_FLOOR * median_edge.min(long);
+            let (p_eff, q_eff) = if keep {
+                (p.max(floor), q.max(floor))
+            } else {
+                (0., 0.)
+            };
+            hinge_scale.push(if keep { (p / p_eff).min(q / q_eff) } else { 0. });
+            let ip = if keep { 1. / p } else { 0. };
+            let iq = if keep { 1. / q } else { 0. };
             slopes.push([(1. - f) * ip + (1. - g) * iq, f * ip + g * iq, -ip, -iq]);
-            areas.push(long * (p + q) / 6.);
+            areas.push(if keep {
+                long * (p_eff + q_eff) / 6.
+            } else {
+                0.
+            });
             fold_ids.push(h.ids);
             fold_heights.push([p * p, q * q]);
             let fabric = |pick: &dyn Fn(&super::Material) -> f32| {
@@ -380,7 +446,7 @@ impl Net {
                 0.5 * (of(h.triangles[0]) + of(h.triangles[1]))
             };
             let limit = fabric(&|m| m.crease_angle) * h.width / CREASE_SPAN;
-            let slips_at_all = !h.pressed && h.rigidity > 0. && limit < f32::INFINITY;
+            let slips_at_all = keep && !h.pressed && h.rigidity > 0. && limit < f32::INFINITY;
             slips.push(if slips_at_all {
                 let rate = fabric(&|m| m.crease_rate);
                 if rate > 0. {
@@ -446,19 +512,48 @@ impl Net {
                 let start = net.weights.len();
                 net.first_weight.push(start);
                 net.weights.push((v as u32, Vec3::ZERO));
+                // A node's root scales as sqrt(area). Use the fan's flattened
+                // area so a sliver tip cannot carry an enormous bending moment.
+                let mut tris = Vec::with_capacity(8);
+                for s in &cloth.spokes[node.spokes.clone()] {
+                    let fold = s.hinge as usize;
+                    if !active[fold] {
+                        continue;
+                    }
+                    for &t in &cloth.hinges[fold].triangles {
+                        let t = t as usize;
+                        if !tris.contains(&t) {
+                            tris.push(t);
+                        }
+                    }
+                }
+                let (mut a_orig, mut a_reg) = (0., 0.);
+                for &t in &tris {
+                    a_orig += tri_area[t] / 3.;
+                    a_reg += tri_area_reg[t] / 3.;
+                }
+                let area_scale = if a_orig > 0. && a_reg > 0. {
+                    (a_orig / a_reg).sqrt()
+                } else {
+                    0.
+                };
                 let mut area = 0.;
                 for s in &cloth.spokes[node.spokes.clone()] {
                     let fold = s.hinge as usize;
+                    if !active[fold] {
+                        continue;
+                    }
                     let ids = cloth.hinges[fold].ids;
                     let end = usize::from(ids[0] as usize != v);
-                    let moment = s.moment.to_array();
+                    let scaled = s.moment * (area_scale * hinge_scale[fold]);
+                    let moment = scaled.to_array();
                     net.ends[fold][end] = End { moment, node: id };
                     net.spokes.push(Spoke {
                         moment,
                         fold: s.hinge,
                     });
                     for (i, slope) in ids.into_iter().zip(slopes[fold]) {
-                        let weight = s.moment * slope;
+                        let weight = scaled * slope;
                         match net.weights[start..].iter_mut().find(|w| w.0 == i) {
                             Some(w) => w.1 += weight,
                             None => net.weights.push((i, weight)),

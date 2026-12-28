@@ -1,9 +1,17 @@
 //! `BEV2` version 3 evaluator output, `BCI1` evaluator inputs and the `BLB1` /
-//! `BLA1` library payloads. Layouts are documented in `include/ba_ext_v2.h`.
+//! `BLA1` library payloads, in the packed little-endian formats of the v2 extension ABI.
 
 use crate::native_v2::{
     EvalBoneV2, EvalMeshV2, MAGIC_EVAL_V2, NativeExtError, NativeExtResult, decode_eval_v2,
 };
+pub use crate::native_v2::{
+    BA_EXT_ACTOR_HEARS_HIDDEN, BA_EXT_ACTOR_PLACED, BA_EXT_ACTOR_RIG,
+};
+
+/// `BCI1` flags: 12 little-endian f32 follow the resident hashes (object to world, row-major 3x4).
+pub const BA_INPUTS_PLACED: u32 = 1 << 0;
+/// `LNK1` joint kind (B4): cone/twist limit joint.
+pub const JOINT_CONE: u32 = 3;
 
 pub const MAGIC_INPUTS_V1: u32 = 0x3149_4342; // "BCI1"
 pub const MAGIC_LIBRARY_V1: u32 = 0x3142_4C42; // "BLB1"
@@ -473,6 +481,9 @@ fn read_extras(r: &mut Reader<'_>) -> NativeExtResult<EvalExtras> {
                 let mut joints = Vec::new();
                 for _ in 0..j_count {
                     let jkind = s.u32()?;
+                    if jkind > JOINT_CONE {
+                        return Err(s.err(format!("unknown LNK1 joint kind {jkind}")));
+                    }
                     let a_kind = s.u32()?;
                     let a_index = s.u32()?;
                     let b_kind = s.u32()?;
@@ -985,10 +996,25 @@ pub fn channel_hash(name: &str) -> u64 {
 }
 
 pub fn encode_inputs(frame: f32, fps: f32, channels: &[ChannelValue], resident: &[u64]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(24 + channels.len() * 40 + resident.len() * 8);
+    encode_inputs_ex(frame, fps, channels, resident, None)
+}
+
+/// Encode `BCI1` inputs; when `world` is given the object-to-world row-major 3x4
+/// follows the resident hashes and `BA_INPUTS_PLACED` is set in the flags.
+pub fn encode_inputs_ex(
+    frame: f32,
+    fps: f32,
+    channels: &[ChannelValue],
+    resident: &[u64],
+    world: Option<[f32; 12]>,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(
+        24 + channels.len() * 40 + resident.len() * 8 + if world.is_some() { 48 } else { 0 },
+    );
     out.extend(MAGIC_INPUTS_V1.to_le_bytes());
     out.extend(1u16.to_le_bytes());
-    out.extend(0u16.to_le_bytes());
+    let flags = if world.is_some() { BA_INPUTS_PLACED as u16 } else { 0 };
+    out.extend(flags.to_le_bytes());
     out.extend(frame.to_le_bytes());
     out.extend(fps.to_le_bytes());
     out.extend((channels.len() as u32).to_le_bytes());
@@ -1005,6 +1031,11 @@ pub fn encode_inputs(frame: f32, fps: f32, channels: &[ChannelValue], resident: 
     }
     for hash in resident {
         out.extend(hash.to_le_bytes());
+    }
+    if let Some(world) = world {
+        for v in world {
+            out.extend(v.to_le_bytes());
+        }
     }
     out
 }

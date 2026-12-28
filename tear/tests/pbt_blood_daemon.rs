@@ -2180,7 +2180,7 @@ fn p_bh_12_sdk_direct_hash_invalidation_and_relpath() {
         fs::create_dir_all(blood_dir.join(subdir)).unwrap();
         fs::write(
             pkg_root.join("extension.toml"),
-            "[extension]\nid = \"test.relpkg\"\nversion = \"0.1.0\"\n\n[native]\nabi_version = 2\nlibrary = \"relpkg\"\n\n[blood]\npackage = \"relpkg\"\npath = \"blood\"\n",
+            "[extension]\nid = \"test.relpkg\"\nversion = \"0.1.0\"\n\n[native]\nabi_version = 3\nlibrary = \"relpkg\"\n\n[blood]\npackage = \"relpkg\"\npath = \"blood\"\n",
         )
         .unwrap();
         fs::write(

@@ -4012,7 +4012,9 @@ pub fn sample_object_world_matrices(
         let influences = animation::sample_actions(blend, &mut objects, frame, cached_actions);
         worlds.clear();
         if needs_constraints {
-            let poses = bone_rigs.evaluate(frame);
+            let targets: Vec<u64> = needed_rigs.iter().copied().collect();
+            let sampled_bones = crate::dom::frame_data::sample_bones_for(blend, &targets, frame);
+            let poses = bone_rigs.evaluate(frame, &sampled_bones);
             let mut probe = Scene::default();
             let whole = frame.floor();
             probe.frame = whole as i32;

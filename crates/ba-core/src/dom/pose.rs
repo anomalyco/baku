@@ -1,6 +1,7 @@
 //! Armature poses as the scene evaluator solves them.
 
 use super::edit::{Edit, Key};
+use super::frame_data;
 use super::{Handle, NativeEngine, Result, ShimError};
 use ba_anim::rig::Rig;
 use ba_blend::Blend;
@@ -223,6 +224,52 @@ impl NativeEngine {
         self.ptr(object, "pose")
     }
 
+    /// Mirror armature-space bone matrices onto matching `bPoseChannel.pose_mat`
+    /// records so the stored pose and Blender both see the actor's evaluate pose.
+    pub fn set_pose_channel_matrices(
+        &mut self,
+        object: Handle,
+        matrices: &frame_data::BoneMatrices,
+    ) -> Result<()> {
+        if matrices.values().any(|matrix| !matrix.is_finite()) {
+            return Err(ShimError::value("non-finite pose channel matrix"));
+        }
+        let pose = self
+            .ensure_object_pose(object)?
+            .ok_or_else(|| ShimError::invalid("expected an armature object"))?;
+        self.writable(object)?;
+        let owner = object.owner();
+        let channels: Vec<(Key, String)> = {
+            let value = self.value(pose)?;
+            value
+                .list("chanbase")
+                .map(|channel| {
+                    (
+                        Key::data(owner, channel.old()),
+                        channel.string("name").to_owned(),
+                    )
+                })
+                .collect()
+        };
+        let flat: std::collections::HashMap<String, [f32; 16]> = matrices
+            .iter()
+            .map(|(name, matrix)| (name.clone(), matrix.to_cols_array()))
+            .collect();
+        let changes: Vec<(Key, [f32; 16])> = channels
+            .into_iter()
+            .filter_map(|(key, name)| flat.get(&name).copied().map(|matrix| (key, matrix)))
+            .collect();
+        if changes.is_empty() {
+            return Ok(());
+        }
+        self.edit(move |e| {
+            for (key, matrix) in changes {
+                e.floats(key, "pose_mat", &matrix)?;
+            }
+            Ok(())
+        })
+    }
+
     /// Sync `bPose` on every editable Object referencing `armature`.
     pub fn sync_armature_poses(&mut self, armature: Handle) -> Result<()> {
         let arm_old = armature.old();
@@ -240,6 +287,63 @@ impl NativeEngine {
         Ok(())
     }
 
+    /// Replace the evaluator-owned bone pose attached to an armature object
+    /// with `BAB1` bytes (`ba_actor_bones`). Passing the same bytes is a no-op.
+    pub fn set_actor_bones(
+        &mut self,
+        object: Handle,
+        bones: &[(String, [f32; 12])],
+    ) -> Result<()> {
+        let value = self.value(object)?;
+        if value.ty() != "Object" {
+            return Err(ShimError::invalid("expected an Object"));
+        }
+        if bones.iter().any(|(_, rows)| rows.iter().any(|x| !x.is_finite())) {
+            return Err(ShimError::value("non-finite actor bone matrix"));
+        }
+        let bytes = frame_data::encode_actor_bones(bones);
+        if frame_data::actor_bones(value) == Some(bytes.as_slice()) {
+            return Ok(());
+        }
+        self.writable(object)?;
+        self.idprop_set_bytes(object, frame_data::ACTOR_BONES_KEY, &bytes)
+    }
+
+    /// Replace the evaluator-owned bone pose attached to an armature object
+    /// with a decoded bone-name map (`ba_actor_bones`).
+    pub fn set_actor_bone_matrices(
+        &mut self,
+        object: Handle,
+        bones: &frame_data::BoneMatrices,
+    ) -> Result<()> {
+        let value = self.value(object)?;
+        if value.ty() != "Object" {
+            return Err(ShimError::invalid("expected an Object"));
+        }
+        if bones.values().any(|m| !m.is_finite()) {
+            return Err(ShimError::value("non-finite actor bone matrix"));
+        }
+        let bytes = frame_data::encode_bone_matrices(bones);
+        if frame_data::actor_bones(value) == Some(bytes.as_slice()) {
+            return Ok(());
+        }
+        self.writable(object)?;
+        self.idprop_set_bytes(object, frame_data::ACTOR_BONES_KEY, &bytes)
+    }
+
+    /// Remove a stored `ba_actor_bones` override from an armature object.
+    pub fn clear_actor_bones(&mut self, object: Handle) -> Result<()> {
+        let value = self.value(object)?;
+        if value.ty() != "Object" {
+            return Err(ShimError::invalid("expected an Object"));
+        }
+        if frame_data::actor_bones(value).is_none() {
+            return Ok(());
+        }
+        self.writable(object)?;
+        self.idprop_remove(object, frame_data::ACTOR_BONES_KEY)
+    }
+
     /// The bones of armature object `armature` at the scene's frame, subframe included:
     /// its stored channels, then actions, drivers, bone constraints and IK, as the scene
     /// evaluator poses the rig for skinning. An armature in rest position is at rest.
@@ -247,6 +351,27 @@ impl NativeEngine {
     /// Fails with the evaluator's reason when it cannot solve the rig: a constraint kind
     /// or space it does not know, a missing target, or a transform that is no number.
     pub fn evaluated_bone_matrices(&self, armature: Handle) -> Result<EvaluatedPose> {
+        let frame = self.frame() as f32 + self.subframe();
+        self.evaluated_bone_matrices_handle_at(armature, frame)
+    }
+
+    /// Evaluate an armature object at `frame` (including fractional subframes)
+    /// without changing the scene's current frame. Actor bone-pose overrides
+    /// from the installed evaluator or a stored `ba_actor_bones` IDProperty
+    /// replace the bare solved rig for the bones they name.
+    pub fn evaluated_bone_matrices_at(&self, obj: u64, frame: f32) -> Result<EvaluatedPose> {
+        if !frame.is_finite() {
+            return Err(ShimError::value("non-finite bone evaluation frame"));
+        }
+        let armature = self.handle(Key::id(obj))?;
+        self.evaluated_bone_matrices_handle_at(armature, frame)
+    }
+
+    fn evaluated_bone_matrices_handle_at(
+        &self,
+        armature: Handle,
+        frame: f32,
+    ) -> Result<EvaluatedPose> {
         let object = self.value(armature)?;
         let data = object
             .follow("data")
@@ -262,7 +387,6 @@ impl NativeEngine {
         {
             return Err(unsolved(name, "another object has its name"));
         }
-        let frame = self.frame() as f32 + super::scene(file).map_or(0., |s| s.float("r.subframe"));
         // An object that was never posed has no pose record yet; the evaluator reads one,
         // so it is given an empty one: every bone on its rest channel.
         let staged;
@@ -279,26 +403,43 @@ impl NativeEngine {
         };
         let rig =
             Rig::read(file, name, &[]).map_err(|error| unsolved(name, format!("{error:#}")))?;
-        let frame = rig
+        let evaluated = rig
             .evaluate(frame)
             .map_err(|error| unsolved(name, format!("{error:#}")))?;
         let bones = &rig.pose().armature().bones;
-        if bones.len() != frame.bones.len() {
+        if bones.len() != evaluated.bones.len() {
             return Err(unsolved(name, "the evaluator returned another bone count"));
         }
         let rest = data.int("flag") & ARM_RESTPOS != 0;
+        let mut override_bones = frame_data::sample_bones_for(file, &[object.old()], frame)
+            .remove(&object.old())
+            .map(|bones| (*bones).clone());
+        if override_bones.is_none()
+            && let Some(bytes) = frame_data::actor_bones(object)
+        {
+            override_bones = Some(
+                frame_data::decode_actor_bones(bytes)
+                    .map_err(|error| unsolved(name, error))?,
+            );
+        }
         Ok(EvaluatedPose {
-            world: frame.world,
+            world: evaluated.world,
             bones: bones
                 .iter()
-                .zip(frame.bones)
-                .map(|(bone, matrix)| EvaluatedBone {
-                    name: bone.name.clone(),
-                    matrix: if rest {
-                        Mat4::from_cols_array_2d(&bone.rest)
-                    } else {
-                        matrix
-                    },
+                .zip(evaluated.bones)
+                .map(|(bone, matrix)| {
+                    let matrix = override_bones
+                        .as_ref()
+                        .and_then(|overrides| overrides.get(&bone.name).copied())
+                        .unwrap_or(if rest {
+                            Mat4::from_cols_array_2d(&bone.rest)
+                        } else {
+                            matrix
+                        });
+                    EvaluatedBone {
+                        name: bone.name.clone(),
+                        matrix,
+                    }
                 })
                 .collect(),
         })
@@ -358,6 +499,100 @@ mod tests {
         let plain = engine.create_object("Plain", Some(mesh))?;
         assert!(engine.evaluated_bone_matrices(plain).is_err());
         assert!(engine.evaluated_bone_matrices(object).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn armature_put_converts_replaces_and_cleans_pose_channels() -> Result<()> {
+        let mut engine = NativeEngine::new()?;
+        let object = engine.create_object("ActorRig", None)?;
+        let specs = [
+            frame_data::BoneSpec {
+                name: "Root".into(),
+                parent: None,
+                head: [0., 0., 0.],
+                tail: [0., 0., 1.],
+                roll: 0.5,
+            },
+            frame_data::BoneSpec {
+                name: "Tip".into(),
+                parent: Some(0),
+                head: [0., 0., 1.],
+                tail: [0., 0., 2.],
+                roll: -0.25,
+            },
+        ];
+        engine.armature_put(object.old(), &specs)?;
+        let pose = engine.evaluated_bone_matrices_at(object.old(), 12.5)?;
+        assert_eq!(
+            pose.bones.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(),
+            ["Root", "Tip"]
+        );
+        assert!(pose.bones.iter().all(|b| b.matrix.is_finite()));
+        engine.keyframe_insert(object, "pose.bones[\"Root\"].location", -1, Some(5.0))?;
+        fn key_count(engine: &NativeEngine) -> usize {
+            engine
+                .document()
+                .actions()
+                .map(|a| {
+                    a.all_fcurves()
+                        .filter(|c| c.rna_path == "pose.bones[\"Root\"].location")
+                        .count()
+                })
+                .sum()
+        }
+        assert!(key_count(&engine) > 0);
+        engine.armature_put(object.old(), &specs)?;
+        assert!(key_count(&engine) > 0);
+        engine.armature_put(object.old(), &specs[..1])?;
+        let file = engine.document();
+        let value = file.get(object.old()).unwrap();
+        let names: Vec<_> = value
+            .follow("pose")
+            .unwrap()
+            .list("chanbase")
+            .map(|channel| channel.string("name").to_owned())
+            .collect();
+        assert_eq!(names, ["Root"]);
+        let armature_old = value.ptr("data");
+        let armature = file.armatures().find(|a| a.old == armature_old).unwrap();
+        assert_eq!(armature.bones.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn actor_bone_override_replaces_evaluated_matrices() -> Result<()> {
+        let (mut engine, object) = rig()?;
+        let matrix = Mat4::from_rotation_z(0.4) * Mat4::from_translation(glam::Vec3::new(1., 2., 3.));
+        engine.set_actor_bones(
+            object,
+            &[(
+                "Root".into(),
+                frame_data::mat4_to_row3x4(matrix),
+            )],
+        )?;
+        let pose = engine.evaluated_bone_matrices_at(object.old(), 3.5)?;
+        assert!(pose.bones[0].matrix.abs_diff_eq(matrix, 1e-5));
+        let restored = frame_data::mat4_from_row3x4(frame_data::mat4_to_row3x4(matrix));
+        assert!(restored.abs_diff_eq(matrix, 1e-5));
+        let mut mirrored = frame_data::BoneMatrices::new();
+        mirrored.insert("Root".into(), matrix);
+        engine.set_pose_channel_matrices(object, &mirrored)?;
+        {
+            let file = engine.document();
+            let channel = file
+                .get(object.old())
+                .unwrap()
+                .follow("pose")
+                .unwrap()
+                .list("chanbase")
+                .next()
+                .unwrap();
+            assert_eq!(channel.floats::<16>("pose_mat"), matrix.to_cols_array());
+        }
+        engine.clear_actor_bones(object)?;
+        let pose = engine.evaluated_bone_matrices_at(object.old(), 3.5)?;
+        assert!(!pose.bones[0].matrix.abs_diff_eq(matrix, 1e-3));
         Ok(())
     }
 }

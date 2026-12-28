@@ -54,6 +54,7 @@ ba-blend = { path = "../crates/ba-blend" }
 ba-scene-graph = { path = "../crates/ba-scene-graph" }
 ba-anim = { path = "../crates/ba-anim" }
 ba-ffi = { path = "../crates/ba-ffi", default-features = false, features = ["test-hooks"] }
+ba-ext = { path = "../crates/ba-ext" }
 ba-geonodes-gpu = { path = "../crates/ba-geonodes-gpu" }
 ba-shape = { path = "../crates/ba-shape" }
 anyhow = "1"

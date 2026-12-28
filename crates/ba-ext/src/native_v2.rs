@@ -1,7 +1,8 @@
-//! Generic Native Extension API (`ba-ext` v2, `abi_version = 2`).
+//! Generic Native Extension API (`ba-ext`, pure-Blood `abi_version = 3`).
 //!
 //! 100% domain-agnostic host loader, TOML manifest discovery, packed little-endian
-//! binary codecs (`BPN2`, `BOV1`, `BVE1`, `BEV2`, `BLV2`), and `dlopen` C ABI bridge.
+//! binary codecs (`BPN2`, `BOV1`, `BVE1`, `BEV2`, `BLV2`), and a `dlopen` bridge for
+//! pure-Blood extensions.
 //! Version 3 evaluator output, actor inputs and libraries live in [`crate::eval_v3`].
 //! Zero JSON on hot paths, wire frames, manifests, state slots, panels, overlays, or evals.
 
@@ -21,8 +22,7 @@ use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use thiserror::Error;
 
-pub const BA_EXT_ABI_VERSION: u32 = 2;
-/// Pure-Blood shared-library entry point ABI (ba_ext_init_blood).
+/// Pure-Blood shared-library entry point ABI (ba_ext_init_blood), the only supported ABI.
 pub const BA_EXT_BLOOD_ABI_VERSION: u32 = 3;
 
 pub const MAGIC_PANEL_V2: u32 = 0x324E_5042; // "BPN2"
@@ -51,6 +51,12 @@ pub const BA_EXT_EVAL_OUTPUTS_EXPORT: u32 = 1 << 2;
 
 /// Run an actor's setup callback again whenever its state changes.
 pub const BA_EXT_ACTOR_SETUP_ON_STATE: u32 = 1 << 0;
+/// Actor transform is authored relative to its placed world position.
+pub const BA_EXT_ACTOR_PLACED: u32 = 1 << 1;
+/// Actor carries skeletal rig bindings.
+pub const BA_EXT_ACTOR_RIG: u32 = 1 << 2;
+/// Actor perceives hidden scene entities.
+pub const BA_EXT_ACTOR_HEARS_HIDDEN: u32 = 1 << 3;
 
 pub const ENV_BA_EXTENSIONS_DIR: &str = "BA_EXTENSIONS_DIR";
 
@@ -148,8 +154,6 @@ pub struct NativeSectionToml {
     pub library: Option<String>,
     #[serde(default)]
     pub entry: Option<String>,
-    #[serde(default)]
-    pub c_header: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -364,7 +368,7 @@ pub fn blood_entry_for_dir(root: &Path, manifest: &NativeExtManifest) -> Option<
 }
 
 /// Probe whether a shared library can be dynamically loaded on this host without
-/// invoking `ba_ext_init`. Returns the full, unredacted loader error on failure.
+/// invoking `ba_ext_init_blood`. Returns the full, unredacted loader error on failure.
 ///
 /// On Unix this opens with `RTLD_NOW | RTLD_LOCAL` so missing `GLIBC_*` symbol
 /// versions, missing dependencies, and wrong-architecture or corrupt headers
@@ -377,7 +381,7 @@ pub fn probe_library_loadable(lib_path: &Path) -> Result<(), String> {
     {
         use libloading::os::unix::{Library as UnixLibrary, RTLD_LOCAL, RTLD_NOW};
         // SAFETY: probes dynamic-linker loadability and eager symbol/version
-        // resolution without calling `ba_ext_init`; kept mapped for TLS dtors.
+        // resolution without calling `ba_ext_init_blood`; kept mapped for TLS dtors.
         let lib = unsafe { UnixLibrary::open(Some(&canonical), RTLD_NOW | RTLD_LOCAL) }
             .map_err(|e| e.to_string())?;
         std::mem::forget(lib);
@@ -385,7 +389,7 @@ pub fn probe_library_loadable(lib_path: &Path) -> Result<(), String> {
     }
     #[cfg(not(unix))]
     {
-        // SAFETY: probes dynamic-linker loadability without calling `ba_ext_init`.
+        // SAFETY: probes dynamic-linker loadability without calling `ba_ext_init_blood`.
         let lib = unsafe { Library::new(&canonical) }.map_err(|e| e.to_string())?;
         drop(lib);
         Ok(())
@@ -421,10 +425,10 @@ pub fn parse_manifest_toml(manifest_path: &Path) -> NativeExtResult<NativeExtMan
             message: "missing [native] or [runtime] section".to_owned(),
         })?;
     let abi_version = native_sec.abi_version.unwrap_or(0);
-    if abi_version != BA_EXT_ABI_VERSION && abi_version != BA_EXT_BLOOD_ABI_VERSION {
+    if abi_version != BA_EXT_BLOOD_ABI_VERSION {
         return Err(NativeExtError::AbiMismatch {
             path: manifest_path.to_path_buf(),
-            expected: BA_EXT_ABI_VERSION,
+            expected: BA_EXT_BLOOD_ABI_VERSION,
             actual: abi_version,
         });
     }
@@ -995,7 +999,7 @@ pub fn find_guide<'a>(guides: &'a [ExtensionGuide], query: &str) -> Option<&'a E
 }
 
 // =============================================================================
-// 2. C11 ABI Definitions (exact match with `crates/ba-ext/include/ba_ext_v2.h`)
+// 2. Callback ABI Definitions (pure-Blood `ba_ext_init_blood` ABI v3)
 // =============================================================================
 
 #[repr(C)]
@@ -1005,145 +1009,6 @@ pub struct BaExtBuffer {
     pub cap: usize,
     pub reserve: Option<unsafe extern "C" fn(*mut BaExtBuffer, usize) -> i32>,
     pub user: *mut c_void,
-}
-
-#[repr(C)]
-pub struct BaExtOpDesc {
-    pub name: *const c_char,
-    pub doc: *const c_char,
-    pub req_schema_tag: u32,
-    pub resp_schema_tag: u32,
-    pub flags: u32,
-    pub reserved: u32,
-    pub call: Option<
-        unsafe extern "C" fn(
-            *mut c_void,
-            u64,
-            *const u8,
-            usize,
-            *mut BaExtBuffer,
-        ) -> i32,
-    >,
-}
-
-#[repr(C)]
-pub struct BaExtStateSlotDesc {
-    pub slot_id: *const c_char,
-    pub magic: u32,
-    pub version: u32,
-    pub byte_size: u32,
-    pub reserved: u32,
-    pub default_bytes: Option<unsafe extern "C" fn(*mut c_void, *mut BaExtBuffer) -> i32>,
-    pub validate: Option<unsafe extern "C" fn(*mut c_void, *const u8, usize) -> i32>,
-    pub blend: Option<
-        unsafe extern "C" fn(
-            *mut c_void,
-            *const u8,
-            usize,
-            *const u8,
-            usize,
-            f32,
-            *mut BaExtBuffer,
-        ) -> i32,
-    >,
-}
-
-#[repr(C)]
-pub struct BaExtEvaluatorDesc {
-    pub eval_id: *const c_char,
-    pub slot_id: *const c_char,
-    pub flags: u32,
-    pub reserved: u32,
-    pub eval: Option<
-        unsafe extern "C" fn(
-            *mut c_void,
-            *const u8,
-            usize,
-            f32,
-            *const u8,
-            usize,
-            *mut BaExtBuffer,
-        ) -> i32,
-    >,
-}
-
-#[repr(C)]
-pub struct BaExtPanelDesc {
-    pub panel_id: *const c_char,
-    pub title: *const c_char,
-    pub slot_id: *const c_char,
-    pub flags: u32,
-    pub reserved: u32,
-    pub build_panel: Option<
-        unsafe extern "C" fn(*mut c_void, *const u8, usize, *mut BaExtBuffer) -> i32,
-    >,
-}
-
-#[repr(C)]
-pub struct BaExtOverlayDesc {
-    pub overlay_id: *const c_char,
-    pub slot_id: *const c_char,
-    pub flags: u32,
-    pub reserved: u32,
-    pub build_overlay: Option<
-        unsafe extern "C" fn(*mut c_void, *const u8, usize, f32, *mut BaExtBuffer) -> i32,
-    >,
-    pub on_event: Option<
-        unsafe extern "C" fn(
-            *mut c_void,
-            *const u8,
-            usize,
-            *const u8,
-            usize,
-            *mut BaExtBuffer,
-        ) -> i32,
-    >,
-}
-
-#[repr(C)]
-pub struct BaExtDescriptor {
-    pub abi_version: u32,
-    pub struct_size: u32,
-    pub ext_id: *const c_char,
-    pub version: *const c_char,
-    pub name: *const c_char,
-    pub summary: *const c_char,
-    pub ext_ctx: *mut c_void,
-    pub shutdown: Option<unsafe extern "C" fn(*mut c_void)>,
-
-    pub ops: *const BaExtOpDesc,
-    pub op_count: usize,
-
-    pub state_slots: *const BaExtStateSlotDesc,
-    pub state_slot_count: usize,
-
-    pub evaluators: *const BaExtEvaluatorDesc,
-    pub evaluator_count: usize,
-
-    pub panels: *const BaExtPanelDesc,
-    pub panel_count: usize,
-
-    pub overlays: *const BaExtOverlayDesc,
-    pub overlay_count: usize,
-
-    pub actors: *const BaExtActorDesc,
-    pub actor_count: usize,
-
-    pub libraries: *const BaExtLibraryDesc,
-    pub library_count: usize,
-}
-
-/// Bytes of the first published descriptor, before `actors`.
-const DESCRIPTOR_MIN_BYTES: usize = std::mem::offset_of!(BaExtDescriptor, actors);
-
-#[repr(C)]
-pub struct BaExtChannelDesc {
-    pub name: *const c_char,
-    pub kind: u32,
-    pub flags: u32,
-    pub value: [f32; 4],
-    pub min: f32,
-    pub max: f32,
 }
 
 type ActorSetupFn =
@@ -1157,58 +1022,6 @@ type LibraryApplyFn = unsafe extern "C" fn(
     *mut BaExtBuffer,
 ) -> i32;
 
-#[repr(C)]
-pub struct BaExtActorDesc {
-    pub struct_size: u32,
-    pub flags: u32,
-    pub eval_id: *const c_char,
-    pub channels: *const BaExtChannelDesc,
-    pub channel_count: usize,
-    pub setup: Option<ActorSetupFn>,
-}
-
-#[repr(C)]
-pub struct BaExtLibraryDesc {
-    pub struct_size: u32,
-    pub flags: u32,
-    pub library_id: *const c_char,
-    pub title: *const c_char,
-    pub slot_id: *const c_char,
-    pub list: Option<LibraryListFn>,
-    pub apply: Option<LibraryApplyFn>,
-}
-
-/// Copy the elements of a self-sized array: the first `struct_size` is the stride.
-unsafe fn sized_elements<T>(
-    base: *const T,
-    count: usize,
-    ext_id: &str,
-    what: &str,
-) -> NativeExtResult<Vec<T>> {
-    if count == 0 {
-        return Ok(Vec::new());
-    }
-    let invalid = |detail: String| NativeExtError::InvalidDescriptor {
-        ext_id: ext_id.to_owned(),
-        detail,
-    };
-    if base.is_null() {
-        return Err(invalid(format!("{what} count > 0 but the pointer is NULL")));
-    }
-    let stride = unsafe { base.cast::<u32>().read() } as usize;
-    if stride < size_of::<T>() || !stride.is_multiple_of(align_of::<T>()) {
-        return Err(invalid(format!(
-            "{what} struct_size {stride} is smaller than {} or misaligned",
-            size_of::<T>()
-        )));
-    }
-    Ok((0..count)
-        .map(|i| unsafe { base.byte_add(i * stride).read() })
-        .collect())
-}
-
-type BaExtSetRootFn = unsafe extern "C" fn(*const c_char);
-type BaExtInitFn = unsafe extern "C" fn(*const c_void) -> *const BaExtDescriptor;
 type BloodThreadEnterFn = unsafe extern "C" fn() -> i32;
 type BloodThreadLeaveFn = unsafe extern "C" fn();
 type BloodTrapCodeFn = unsafe extern "C" fn() -> i32;
@@ -2388,29 +2201,6 @@ pub fn decode_ext_list_v2(bytes: &[u8]) -> NativeExtResult<Vec<NativeExtInfo>> {
 // 5. Dynamic `dlopen` Extension Loader & `NativeExtRegistry`
 // =============================================================================
 
-unsafe fn cstr_req(ptr: *const c_char, ext_id: &str, field: &str) -> NativeExtResult<String> {
-    if ptr.is_null() {
-        return Err(NativeExtError::InvalidDescriptor {
-            ext_id: ext_id.to_owned(),
-            detail: format!("null string pointer for '{field}'"),
-        });
-    }
-    unsafe { CStr::from_ptr(ptr) }
-        .to_str()
-        .map(str::to_owned)
-        .map_err(|e| NativeExtError::InvalidDescriptor {
-            ext_id: ext_id.to_owned(),
-            detail: format!("non-UTF-8 string for '{field}': {e}"),
-        })
-}
-
-unsafe fn cstr_opt(ptr: *const c_char, ext_id: &str, field: &str) -> NativeExtResult<String> {
-    if ptr.is_null() {
-        return Ok(String::new());
-    }
-    unsafe { cstr_req(ptr, ext_id, field) }
-}
-
 const BLOOD_REG_MAGIC: u32 = 0x424C_4F44; // "BLOD"
 
 type BloodShutdownFn = unsafe extern "C" fn(*mut c_void);
@@ -3120,26 +2910,6 @@ pub unsafe extern "C" fn ba_ext_combined_host_lookup(
     }
 }
 
-struct BloodOwnedStorage {
-    _strings: Vec<CString>,
-    _ops: Vec<BaExtOpDesc>,
-    _slots: Vec<BaExtStateSlotDesc>,
-    _evaluators: Vec<BaExtEvaluatorDesc>,
-    _panels: Vec<BaExtPanelDesc>,
-    _overlays: Vec<BaExtOverlayDesc>,
-    _actors: Vec<BaExtActorDesc>,
-    _channels: Vec<Vec<BaExtChannelDesc>>,
-    _libraries: Vec<BaExtLibraryDesc>,
-}
-
-struct BloodTables {
-    desc: Box<BaExtDescriptor>,
-    storage: BloodOwnedStorage,
-    info: NativeExtInfo,
-    setups: Vec<Option<ActorSetupFn>>,
-    library_calls: Vec<(Option<LibraryListFn>, Option<LibraryApplyFn>)>,
-}
-
 fn blood_check_unique<'a>(
     ext_id: &str,
     kind: &str,
@@ -3157,12 +2927,12 @@ fn blood_check_unique<'a>(
     Ok(())
 }
 
-fn build_blood_tables(
+fn validate_blood_state(
     state: &BloodRegState,
     canonical: &Path,
     root: &Path,
     assets_dir: &Path,
-) -> NativeExtResult<BloodTables> {
+) -> NativeExtResult<NativeExtInfo> {
     let Some(meta) = state.meta.as_ref() else {
         return Err(NativeExtError::InvalidDescriptor {
             ext_id: "<unknown>".to_owned(),
@@ -3184,7 +2954,6 @@ fn build_blood_tables(
         ext_id: err_ext_id.clone(),
         detail,
     };
-
     blood_check_unique(&err_ext_id, "op", state.ops.iter().map(|o| o.name.as_str()))?;
     blood_check_unique(&err_ext_id, "state_slot", state.slots.iter().map(|s| s.slot_id.as_str()))?;
     blood_check_unique(&err_ext_id, "evaluator", state.evaluators.iter().map(|e| e.eval_id.as_str()))?;
@@ -3216,152 +2985,7 @@ fn build_blood_tables(
         }
     }
 
-    let mut strings: Vec<CString> = Vec::new();
-    let mut intern = |s: &str| -> NativeExtResult<*const c_char> {
-        let c = CString::new(s).map_err(|_| NativeExtError::InvalidDescriptor {
-            ext_id: err_ext_id.clone(),
-            detail: format!("registered string contains NUL: {s:?}"),
-        })?;
-        let p = c.as_ptr();
-        strings.push(c);
-        Ok(p)
-    };
-
-    let mut ops = Vec::with_capacity(state.ops.len());
-    for op in &state.ops {
-        ops.push(BaExtOpDesc {
-            name: intern(&op.name)?,
-            doc: intern(&op.doc)?,
-            req_schema_tag: op.req_schema_tag,
-            resp_schema_tag: op.resp_schema_tag,
-            flags: op.flags,
-            reserved: 0,
-            call: op.call,
-        });
-    }
-    let mut slots = Vec::with_capacity(state.slots.len());
-    for sl in &state.slots {
-        slots.push(BaExtStateSlotDesc {
-            slot_id: intern(&sl.slot_id)?,
-            magic: sl.magic,
-            version: sl.version,
-            byte_size: sl.byte_size,
-            reserved: 0,
-            default_bytes: sl.default_bytes,
-            validate: sl.validate,
-            blend: sl.blend,
-        });
-    }
-    let mut evaluators = Vec::with_capacity(state.evaluators.len());
-    for ev in &state.evaluators {
-        evaluators.push(BaExtEvaluatorDesc {
-            eval_id: intern(&ev.eval_id)?,
-            slot_id: intern(&ev.slot_id)?,
-            flags: ev.flags,
-            reserved: 0,
-            eval: ev.eval,
-        });
-    }
-    let mut panels = Vec::with_capacity(state.panels.len());
-    for p in &state.panels {
-        panels.push(BaExtPanelDesc {
-            panel_id: intern(&p.panel_id)?,
-            title: intern(&p.title)?,
-            slot_id: intern(&p.slot_id)?,
-            flags: p.flags,
-            reserved: 0,
-            build_panel: p.build_panel,
-        });
-    }
-    let mut overlays = Vec::with_capacity(state.overlays.len());
-    for ov in &state.overlays {
-        overlays.push(BaExtOverlayDesc {
-            overlay_id: intern(&ov.overlay_id)?,
-            slot_id: intern(&ov.slot_id)?,
-            flags: ov.flags,
-            reserved: 0,
-            build_overlay: ov.build_overlay,
-            on_event: ov.on_event,
-        });
-    }
-    let mut actors = Vec::with_capacity(state.actors.len());
-    let mut channel_lists: Vec<Vec<BaExtChannelDesc>> = Vec::with_capacity(state.actors.len());
-    for actor in &state.actors {
-        let mut chs = Vec::with_capacity(actor.channels.len());
-        for ch in &actor.channels {
-            chs.push(BaExtChannelDesc {
-                name: intern(&ch.name)?,
-                kind: ch.kind_code,
-                flags: ch.flags,
-                value: ch.value,
-                min: ch.range[0],
-                max: ch.range[1],
-            });
-        }
-        let channels_ptr = if chs.is_empty() { ptr::null() } else { chs.as_ptr() };
-        let channel_count = chs.len();
-        let eval_id = intern(&actor.eval_id)?;
-        channel_lists.push(chs);
-        actors.push(BaExtActorDesc {
-            struct_size: size_of::<BaExtActorDesc>() as u32,
-            flags: actor.flags,
-            eval_id,
-            channels: channels_ptr,
-            channel_count,
-            setup: actor.setup,
-        });
-    }
-    let mut libraries = Vec::with_capacity(state.libraries.len());
-    for lib_info in &state.libraries {
-        libraries.push(BaExtLibraryDesc {
-            struct_size: size_of::<BaExtLibraryDesc>() as u32,
-            flags: lib_info.flags,
-            library_id: intern(&lib_info.library_id)?,
-            title: intern(&lib_info.title)?,
-            slot_id: intern(&lib_info.slot_id)?,
-            list: lib_info.list,
-            apply: lib_info.apply,
-        });
-    }
-
-    let ext_id_ptr = intern(&meta.ext_id)?;
-    let version_ptr = intern(&meta.version)?;
-    let name_ptr = intern(&meta.name)?;
-    let summary_ptr = intern(&meta.summary)?;
-
-    let ops_ptr = if ops.is_empty() { ptr::null() } else { ops.as_ptr() };
-    let slots_ptr = if slots.is_empty() { ptr::null() } else { slots.as_ptr() };
-    let evals_ptr = if evaluators.is_empty() { ptr::null() } else { evaluators.as_ptr() };
-    let panels_ptr = if panels.is_empty() { ptr::null() } else { panels.as_ptr() };
-    let overlays_ptr = if overlays.is_empty() { ptr::null() } else { overlays.as_ptr() };
-    let actors_ptr = if actors.is_empty() { ptr::null() } else { actors.as_ptr() };
-    let libraries_ptr = if libraries.is_empty() { ptr::null() } else { libraries.as_ptr() };
-    let desc = Box::new(BaExtDescriptor {
-        abi_version: BA_EXT_ABI_VERSION,
-        struct_size: size_of::<BaExtDescriptor>() as u32,
-        ext_id: ext_id_ptr,
-        version: version_ptr,
-        name: name_ptr,
-        summary: summary_ptr,
-        ext_ctx: state.ext_ctx,
-        shutdown: state.shutdown,
-        ops: ops_ptr,
-        op_count: ops.len(),
-        state_slots: slots_ptr,
-        state_slot_count: slots.len(),
-        evaluators: evals_ptr,
-        evaluator_count: evaluators.len(),
-        panels: panels_ptr,
-        panel_count: panels.len(),
-        overlays: overlays_ptr,
-        overlay_count: overlays.len(),
-        actors: actors_ptr,
-        actor_count: actors.len(),
-        libraries: libraries_ptr,
-        library_count: libraries.len(),
-    });
-
-    let info = NativeExtInfo {
+    Ok(NativeExtInfo {
         ext_id: meta.ext_id.clone(),
         version: meta.version.clone(),
         name: meta.name.clone(),
@@ -3448,26 +3072,6 @@ fn build_blood_tables(
                 flags: l.flags,
             })
             .collect(),
-    };
-
-    let setups = state.actors.iter().map(|a| a.setup).collect();
-    let library_calls = state.libraries.iter().map(|l| (l.list, l.apply)).collect();
-    Ok(BloodTables {
-        desc,
-        storage: BloodOwnedStorage {
-            _strings: strings,
-            _ops: ops,
-            _slots: slots,
-            _evaluators: evaluators,
-            _panels: panels,
-            _overlays: overlays,
-            _actors: actors,
-            _channels: channel_lists,
-            _libraries: libraries,
-        },
-        info,
-        setups,
-        library_calls,
     })
 }
 
@@ -3587,11 +3191,13 @@ impl BloodHooks {
 
 pub struct LoadedNativeExt {
     _lib: Library,
-    /// Host copy, zero past the fields the extension was compiled with.
-    desc: Box<BaExtDescriptor>,
-    /// Owned strings and descriptor arrays backing the synthesized descriptor
-    /// for pure-Blood extensions.
-    _blood_storage: Option<BloodOwnedStorage>,
+    ext_ctx: *mut c_void,
+    shutdown: Option<BloodShutdownFn>,
+    ops: Vec<BloodRegOp>,
+    slots: Vec<BloodRegSlot>,
+    evaluators: Vec<BloodRegEvaluator>,
+    panels: Vec<BloodRegPanel>,
+    overlays: Vec<BloodRegOverlay>,
     setups: Vec<Option<ActorSetupFn>>,
     library_calls: Vec<(Option<LibraryListFn>, Option<LibraryApplyFn>)>,
     hooks: BloodHooks,
@@ -3627,10 +3233,10 @@ unsafe impl Sync for LoadedNativeExt {}
 
 impl Drop for LoadedNativeExt {
     fn drop(&mut self) {
-        let d = &self.desc;
-        if let Some(shutdown) = d.shutdown {
+        if let Some(shutdown) = self.shutdown {
+            let ext_ctx = self.ext_ctx;
             let _ = self.hooks.invoke(&format!("{}.shutdown", self.info.ext_id), || {
-                unsafe { shutdown(d.ext_ctx) };
+                unsafe { shutdown(ext_ctx) };
                 BA_EXT_OK
             });
         }
@@ -3638,30 +3244,26 @@ impl Drop for LoadedNativeExt {
 }
 
 impl LoadedNativeExt {
-    /// Load a compiled native extension shared library and validate its `BaExtDescriptor`.
+    /// Load a compiled native extension shared library and validate its
+    /// pure-Blood registration tables.
     ///
     /// # Safety
-    /// Calls `dlopen` and executes the library's `ba_ext_init` or `ba_ext_init_blood` symbol.
-    /// `host_api` must be either null or a valid pointer to a `'static` `BaHostApi` vtable.
+    /// Calls `dlopen` and executes the library's `ba_ext_init_blood` symbol.
     pub unsafe fn load(
         lib_path: &Path,
-        host_api: *const c_void,
         blood_package: Option<BloodPackageSpec>,
         package_root: Option<&Path>,
     ) -> NativeExtResult<Self> {
-        unsafe {
-            Self::load_with_lookup(lib_path, host_api, None, blood_package, package_root)
-        }
+        unsafe { Self::load_with_lookup(lib_path, None, blood_package, package_root) }
     }
 
     /// Load a compiled native extension with an explicit host API lookup for
     /// pure-Blood extensions. `None` falls back to [`default_host_lookup`].
     ///
     /// # Safety
-    /// Calls `dlopen` and executes the library's extension entry point.
+    /// Calls `dlopen` and executes the library's `ba_ext_init_blood` entry point.
     pub unsafe fn load_with_lookup(
         lib_path: &Path,
-        host_api: *const c_void,
         host_lookup: Option<BaHostLookupFn>,
         blood_package: Option<BloodPackageSpec>,
         package_root: Option<&Path>,
@@ -3669,7 +3271,6 @@ impl LoadedNativeExt {
         unsafe {
             Self::load_with_lookup_manifest(
                 lib_path,
-                host_api,
                 host_lookup,
                 blood_package,
                 package_root,
@@ -3680,11 +3281,10 @@ impl LoadedNativeExt {
 
     unsafe fn load_with_lookup_manifest(
         lib_path: &Path,
-        host_api: *const c_void,
         host_lookup: Option<BaHostLookupFn>,
         blood_package: Option<BloodPackageSpec>,
         package_root: Option<&Path>,
-        manifest: Option<&NativeExtManifest>,
+        _manifest: Option<&NativeExtManifest>,
     ) -> NativeExtResult<Self> {
         let canonical = fs::canonicalize(lib_path).unwrap_or_else(|_| lib_path.to_path_buf());
         let root = package_root
@@ -3711,49 +3311,27 @@ impl LoadedNativeExt {
             trap_msg: unsafe { lib.get::<BloodTrapMsgFn>(b"blood_last_trap_msg\0").ok().map(|s| *s) },
         };
 
-        let blood_init = unsafe {
+        let init_fn = unsafe {
             lib.get::<BaExtInitBloodFn>(b"ba_ext_init_blood\0")
                 .ok()
                 .map(|s| *s)
         };
-        if let Some(init_fn) = blood_init {
-            return unsafe {
-                Self::load_blood_v2(
-                    lib,
-                    canonical,
-                    root,
-                    assets_dir,
-                    blood_package,
-                    hooks,
-                    init_fn,
-                    host_lookup,
-                )
-            };
-        }
-        if manifest.is_some_and(|m| m.abi_version == BA_EXT_BLOOD_ABI_VERSION) {
+        let Some(init_fn) = init_fn else {
             return Err(NativeExtError::MissingSymbol {
                 path: canonical,
                 symbol: "ba_ext_init_blood".to_owned(),
             });
-        }
-        let init_fn: BaExtInitFn = unsafe {
-            *lib.get::<BaExtInitFn>(b"ba_ext_init\0").map_err(|_| {
-                NativeExtError::MissingSymbol {
-                    path: canonical.clone(),
-                    symbol: "ba_ext_init".to_owned(),
-                }
-            })?
         };
         unsafe {
-            Self::load_legacy_v2(
+            Self::load_blood_v2(
                 lib,
                 canonical,
                 root,
                 assets_dir,
-                host_api,
+                blood_package,
                 hooks,
                 init_fn,
-                blood_package,
+                host_lookup,
             )
         }
     }
@@ -3814,272 +3392,24 @@ impl LoadedNativeExt {
             cleanup_blood_shutdown(&state, &hooks);
             return Err(e);
         }
-        let tables = match build_blood_tables(&state, &canonical, &root, &assets_dir) {
-            Ok(tables) => tables,
+        let info = match validate_blood_state(&state, &canonical, &root, &assets_dir) {
+            Ok(info) => info,
             Err(e) => {
                 cleanup_blood_shutdown(&state, &hooks);
                 return Err(e);
             }
         };
+        let setups = state.actors.iter().map(|a| a.setup).collect();
+        let library_calls = state.libraries.iter().map(|l| (l.list, l.apply)).collect();
         Ok(Self {
             _lib: lib,
-            desc: tables.desc,
-            setups: tables.setups,
-            library_calls: tables.library_calls,
-            hooks,
-            info: tables.info,
-            blood_package,
-            manifest: None,
-            assets_dir,
-            _blood_storage: Some(tables.storage),
-        })
-    }
-
-    /// Legacy C-shim v2 loader keyed on `ba_ext_init` returning a `BaExtDescriptor`.
-    /// Retained until all legacy v2 callers are removed.
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn load_legacy_v2(
-        lib: Library,
-        canonical: PathBuf,
-        root: PathBuf,
-        assets_dir: PathBuf,
-        host_api: *const c_void,
-        hooks: BloodHooks,
-        init_fn: BaExtInitFn,
-        blood_package: Option<BloodPackageSpec>,
-    ) -> NativeExtResult<Self> {
-        if let Ok(set_root) = unsafe { lib.get::<BaExtSetRootFn>(b"ba_ext_set_root\0") } {            let set_root = *set_root;
-            let text = root
-                .to_str()
-                .and_then(|text| CString::new(text).ok())
-                .ok_or_else(|| NativeExtError::LoadLibrary {
-                    path: canonical.clone(),
-                    message: "the package path is not valid UTF-8".to_owned(),
-                })?;
-            hooks.invoke("ba_ext_set_root", || {
-                unsafe { set_root(text.as_ptr()) };
-                BA_EXT_OK
-            })?;
-        }
-
-        let mut raw_desc: *const BaExtDescriptor = ptr::null();
-        hooks.invoke("ba_ext_init", || {
-            raw_desc = unsafe { init_fn(host_api) };
-            BA_EXT_OK
-        })?;
-
-        if raw_desc.is_null() {
-            return Err(NativeExtError::InvalidDescriptor {
-                ext_id: canonical.display().to_string(),
-                detail: "ba_ext_init returned NULL".to_owned(),
-            });
-        }
-        let [abi_version, struct_size] = unsafe { raw_desc.cast::<[u32; 2]>().read() };
-        if abi_version != BA_EXT_ABI_VERSION {
-            return Err(NativeExtError::AbiMismatch {
-                path: canonical,
-                expected: BA_EXT_ABI_VERSION,
-                actual: abi_version,
-            });
-        }
-        if (struct_size as usize) < DESCRIPTOR_MIN_BYTES {
-            return Err(NativeExtError::StructSizeTooSmall {
-                path: canonical,
-                min: DESCRIPTOR_MIN_BYTES,
-                actual: struct_size,
-            });
-        }
-        // SAFETY: every field is an integer or a nullable pointer, so zero is
-        // valid, and struct_size bytes of the extension's descriptor exist.
-        let desc = unsafe {
-            let mut desc = Box::new(std::mem::zeroed::<BaExtDescriptor>());
-            ptr::copy_nonoverlapping(
-                raw_desc.cast::<u8>(),
-                ptr::from_mut(desc.as_mut()).cast::<u8>(),
-                size_of::<BaExtDescriptor>().min(struct_size as usize),
-            );
-            desc
-        };
-        let d = desc.as_ref();
-
-        let ext_id = unsafe { cstr_req(d.ext_id, "<unknown>", "ext_id") }?;
-        let version = unsafe { cstr_req(d.version, &ext_id, "version") }?;
-        let name = unsafe { cstr_opt(d.name, &ext_id, "name") }?;
-        let summary = unsafe { cstr_opt(d.summary, &ext_id, "summary") }?;
-
-        let mut ops = Vec::with_capacity(d.op_count);
-        if d.op_count > 0 {
-            if d.ops.is_null() {
-                return Err(NativeExtError::InvalidDescriptor {
-                    ext_id,
-                    detail: "op_count > 0 but ops pointer is NULL".to_owned(),
-                });
-            }
-            let slice = unsafe { std::slice::from_raw_parts(d.ops, d.op_count) };
-            for item in slice {
-                ops.push(NativeOpInfo {
-                    name: unsafe { cstr_req(item.name, &ext_id, "op.name") }?,
-                    doc: unsafe { cstr_opt(item.doc, &ext_id, "op.doc") }?,
-                    req_schema_tag: item.req_schema_tag,
-                    resp_schema_tag: item.resp_schema_tag,
-                    flags: item.flags,
-                });
-            }
-        }
-
-        let mut state_slots = Vec::with_capacity(d.state_slot_count);
-        if d.state_slot_count > 0 {
-            if d.state_slots.is_null() {
-                return Err(NativeExtError::InvalidDescriptor {
-                    ext_id,
-                    detail: "state_slot_count > 0 but state_slots pointer is NULL".to_owned(),
-                });
-            }
-            let slice = unsafe { std::slice::from_raw_parts(d.state_slots, d.state_slot_count) };
-            for item in slice {
-                state_slots.push(NativeSlotInfo {
-                    slot_id: unsafe { cstr_req(item.slot_id, &ext_id, "state_slot.slot_id") }?,
-                    magic: item.magic,
-                    version: item.version,
-                    byte_size: item.byte_size,
-                    blendable: item.blend.is_some(),
-                });
-            }
-        }
-
-        let mut evaluators = Vec::with_capacity(d.evaluator_count);
-        if d.evaluator_count > 0 {
-            if d.evaluators.is_null() {
-                return Err(NativeExtError::InvalidDescriptor {
-                    ext_id,
-                    detail: "evaluator_count > 0 but evaluators pointer is NULL".to_owned(),
-                });
-            }
-            let slice = unsafe { std::slice::from_raw_parts(d.evaluators, d.evaluator_count) };
-            for item in slice {
-                evaluators.push(NativeEvaluatorInfo {
-                    eval_id: unsafe { cstr_req(item.eval_id, &ext_id, "evaluator.eval_id") }?,
-                    slot_id: unsafe { cstr_opt(item.slot_id, &ext_id, "evaluator.slot_id") }?,
-                    flags: item.flags,
-                });
-            }
-        }
-
-        let mut panels = Vec::with_capacity(d.panel_count);
-        if d.panel_count > 0 {
-            if d.panels.is_null() {
-                return Err(NativeExtError::InvalidDescriptor {
-                    ext_id,
-                    detail: "panel_count > 0 but panels pointer is NULL".to_owned(),
-                });
-            }
-            let slice = unsafe { std::slice::from_raw_parts(d.panels, d.panel_count) };
-            for item in slice {
-                panels.push(NativePanelInfo {
-                    panel_id: unsafe { cstr_req(item.panel_id, &ext_id, "panel.panel_id") }?,
-                    title: unsafe { cstr_opt(item.title, &ext_id, "panel.title") }?,
-                    slot_id: unsafe { cstr_opt(item.slot_id, &ext_id, "panel.slot_id") }?,
-                    flags: item.flags,
-                });
-            }
-        }
-
-        let mut overlays = Vec::with_capacity(d.overlay_count);
-        if d.overlay_count > 0 {
-            if d.overlays.is_null() {
-                return Err(NativeExtError::InvalidDescriptor {
-                    ext_id,
-                    detail: "overlay_count > 0 but overlays pointer is NULL".to_owned(),
-                });
-            }
-            let slice = unsafe { std::slice::from_raw_parts(d.overlays, d.overlay_count) };
-            for item in slice {
-                overlays.push(NativeOverlayInfo {
-                    overlay_id: unsafe { cstr_req(item.overlay_id, &ext_id, "overlay.overlay_id") }?,
-                    slot_id: unsafe { cstr_opt(item.slot_id, &ext_id, "overlay.slot_id") }?,
-                    flags: item.flags,
-                });
-            }
-        }
-
-        let mut actors = Vec::new();
-        let mut setups = Vec::new();
-        for item in unsafe { sized_elements(d.actors, d.actor_count, &ext_id, "actor") }? {
-            let eval_id = unsafe { cstr_req(item.eval_id, &ext_id, "actor.eval_id") }?;
-            if !evaluators.iter().any(|e: &NativeEvaluatorInfo| e.eval_id == eval_id) {
-                return Err(NativeExtError::InvalidDescriptor {
-                    ext_id,
-                    detail: format!("actor names unknown evaluator '{eval_id}'"),
-                });
-            }
-            if item.channel_count > 0 && item.channels.is_null() {
-                return Err(NativeExtError::InvalidDescriptor {
-                    ext_id,
-                    detail: format!("actor '{eval_id}' has channels but a NULL pointer"),
-                });
-            }
-            let mut channels: Vec<NativeChannelInfo> = Vec::new();
-            for index in 0..item.channel_count {
-                let c = unsafe { &*item.channels.add(index) };
-                let name = unsafe { cstr_req(c.name, &ext_id, "channel.name") }?;
-                let kind = ChannelKind::from_code(c.kind)
-                    .filter(|_| {
-                        !name.is_empty()
-                            && c.value.iter().chain([&c.min, &c.max]).all(|v| v.is_finite())
-                            && channels.iter().all(|other| other.name != name)
-                    })
-                    .ok_or_else(|| NativeExtError::InvalidDescriptor {
-                        ext_id: ext_id.clone(),
-                        detail: format!("actor '{eval_id}' has an invalid channel '{name}'"),
-                    })?;
-                channels.push(NativeChannelInfo {
-                    name,
-                    kind,
-                    flags: c.flags,
-                    value: c.value,
-                    range: [c.min, c.max],
-                });
-            }
-            setups.push(item.setup);
-            actors.push(NativeActorInfo {
-                eval_id,
-                flags: item.flags,
-                channels,
-            });
-        }
-        let mut libraries = Vec::new();
-        let mut library_calls = Vec::new();
-        for item in unsafe { sized_elements(d.libraries, d.library_count, &ext_id, "library") }? {
-            libraries.push(NativeLibraryInfo {
-                library_id: unsafe { cstr_req(item.library_id, &ext_id, "library.library_id") }?,
-                title: unsafe { cstr_opt(item.title, &ext_id, "library.title") }?,
-                slot_id: unsafe { cstr_opt(item.slot_id, &ext_id, "library.slot_id") }?,
-                flags: item.flags,
-            });
-            library_calls.push((item.list, item.apply));
-        }
-
-        let info = NativeExtInfo {
-            ext_id,
-            version,
-            name,
-            summary,
-            library_path: canonical.to_string_lossy().into_owned(),
-            ops,
-            state_slots,
-            evaluators,
-            panels,
-            overlays,
-            root_dir: root,
-            assets_dir: assets_dir.clone(),
-            actors,
-            libraries,
-        };
-
-        Ok(Self {
-            _lib: lib,
-            desc,
-            _blood_storage: None,
+            ext_ctx: state.ext_ctx,
+            shutdown: state.shutdown,
+            ops: state.ops,
+            slots: state.slots,
+            evaluators: state.evaluators,
+            panels: state.panels,
+            overlays: state.overlays,
             setups,
             library_calls,
             hooks,
@@ -4088,10 +3418,6 @@ impl LoadedNativeExt {
             manifest: None,
             assets_dir,
         })
-    }
-
-    fn desc(&self) -> &BaExtDescriptor {
-        &self.desc
     }
 
     fn check(target: &str, status: i32, what: &str) -> NativeExtResult<()> {
@@ -4134,7 +3460,7 @@ impl LoadedNativeExt {
             status: BA_EXT_ERR_INVALID_ARG,
             detail: "entity name contains NUL".to_owned(),
         })?;
-        let ctx = self.desc.ext_ctx;
+        let ctx = self.ext_ctx;
         let status = self.hooks.invoke(&target, || unsafe {
             setup(ctx, scene_handle, entity.as_ptr(), state.as_ptr(), state.len())
         })?;
@@ -4150,7 +3476,7 @@ impl LoadedNativeExt {
                 ext_id: self.info.ext_id.clone(),
                 detail: format!("'{target}' is NULL"),
             })?;
-        let ctx = self.desc.ext_ctx;
+        let ctx = self.ext_ctx;
         let mut out = HostOutBuf::new();
         let status = self
             .hooks
@@ -4172,7 +3498,7 @@ impl LoadedNativeExt {
             status: BA_EXT_ERR_INVALID_ARG,
             detail: "item id contains NUL".to_owned(),
         })?;
-        let ctx = self.desc.ext_ctx;
+        let ctx = self.ext_ctx;
         let mut out = HostOutBuf::new();
         let status = self.hooks.invoke(&target, || unsafe {
             apply(ctx, item.as_ptr(), state.as_ptr(), state.len(), out.as_mut_ptr())
@@ -4187,9 +3513,7 @@ impl LoadedNativeExt {
         scene_handle: u64,
         req: &[u8],
     ) -> NativeExtResult<Vec<u8>> {
-        let d = self.desc();
-        let ops = unsafe { std::slice::from_raw_parts(d.ops, d.op_count) };
-        let op = &ops[op_idx];
+        let op = &self.ops[op_idx];
         let op_name = &self.info.ops[op_idx].name;
         let call = op.call.ok_or_else(|| NativeExtError::InvalidDescriptor {
             ext_id: self.info.ext_id.clone(),
@@ -4197,16 +3521,14 @@ impl LoadedNativeExt {
         })?;
         let mut out = HostOutBuf::new();
         let st = self.hooks.invoke(op_name, || unsafe {
-            call(d.ext_ctx, scene_handle, req.as_ptr(), req.len(), out.as_mut_ptr())
+            call(self.ext_ctx, scene_handle, req.as_ptr(), req.len(), out.as_mut_ptr())
         })?;
         Self::check_out(op_name, st, "op", &out)?;
         out.into_vec()
     }
 
     pub fn default_state(&self, slot_idx: usize) -> NativeExtResult<Vec<u8>> {
-        let d = self.desc();
-        let slots = unsafe { std::slice::from_raw_parts(d.state_slots, d.state_slot_count) };
-        let sl = &slots[slot_idx];
+        let sl = &self.slots[slot_idx];
         let slot_id = &self.info.state_slots[slot_idx].slot_id;
         let f = sl
             .default_bytes
@@ -4216,7 +3538,7 @@ impl LoadedNativeExt {
             })?;
         let mut out = HostOutBuf::new();
         let st = self.hooks.invoke(slot_id, || unsafe {
-            f(d.ext_ctx, out.as_mut_ptr())
+            f(self.ext_ctx, out.as_mut_ptr())
         })?;
         Self::check_out(
             &format!("{slot_id}.default_bytes"),
@@ -4239,9 +3561,7 @@ impl LoadedNativeExt {
     }
 
     pub fn validate_state(&self, slot_idx: usize, bytes: &[u8]) -> NativeExtResult<()> {
-        let d = self.desc();
-        let slots = unsafe { std::slice::from_raw_parts(d.state_slots, d.state_slot_count) };
-        let sl = &slots[slot_idx];
+        let sl = &self.slots[slot_idx];
         let slot_id = &self.info.state_slots[slot_idx].slot_id;
         if sl.byte_size > 0 && bytes.len() != sl.byte_size as usize {
             return Err(NativeExtError::InvalidBinary {
@@ -4255,7 +3575,7 @@ impl LoadedNativeExt {
         }
         if let Some(f) = sl.validate {
             let st = self.hooks.invoke(slot_id, || unsafe {
-                f(d.ext_ctx, bytes.as_ptr(), bytes.len())
+                f(self.ext_ctx, bytes.as_ptr(), bytes.len())
             })?;
             if st != BA_EXT_OK {
                 return Err(NativeExtError::CallFailed {
@@ -4282,9 +3602,7 @@ impl LoadedNativeExt {
                 detail: "blend factor t must be finite".to_owned(),
             });
         }
-        let d = self.desc();
-        let slots = unsafe { std::slice::from_raw_parts(d.state_slots, d.state_slot_count) };
-        let sl = &slots[slot_idx];
+        let sl = &self.slots[slot_idx];
         let slot_id = &self.info.state_slots[slot_idx].slot_id;
         let f = sl.blend.ok_or_else(|| NativeExtError::CallFailed {
             target: format!("{slot_id}.blend"),
@@ -4294,7 +3612,7 @@ impl LoadedNativeExt {
         let mut out = HostOutBuf::new();
         let st = self.hooks.invoke(slot_id, || unsafe {
             f(
-                d.ext_ctx,
+                self.ext_ctx,
                 a.as_ptr(),
                 a.len(),
                 b.as_ptr(),
@@ -4314,9 +3632,7 @@ impl LoadedNativeExt {
         frame: f32,
         inputs: &[u8],
     ) -> NativeExtResult<Vec<u8>> {
-        let d = self.desc();
-        let evals = unsafe { std::slice::from_raw_parts(d.evaluators, d.evaluator_count) };
-        let ev = &evals[eval_idx];
+        let ev = &self.evaluators[eval_idx];
         let eval_id = &self.info.evaluators[eval_idx].eval_id;
         let f = ev.eval.ok_or_else(|| NativeExtError::InvalidDescriptor {
             ext_id: self.info.ext_id.clone(),
@@ -4325,7 +3641,7 @@ impl LoadedNativeExt {
         let mut out = HostOutBuf::new();
         let st = self.hooks.invoke(eval_id, || unsafe {
             f(
-                d.ext_ctx,
+                self.ext_ctx,
                 slot_bytes.as_ptr(),
                 slot_bytes.len(),
                 frame,
@@ -4339,9 +3655,7 @@ impl LoadedNativeExt {
     }
 
     pub fn build_panel(&self, panel_idx: usize, slot_bytes: &[u8]) -> NativeExtResult<Vec<u8>> {
-        let d = self.desc();
-        let panels = unsafe { std::slice::from_raw_parts(d.panels, d.panel_count) };
-        let p = &panels[panel_idx];
+        let p = &self.panels[panel_idx];
         let panel_id = &self.info.panels[panel_idx].panel_id;
         let f = p
             .build_panel
@@ -4352,7 +3666,7 @@ impl LoadedNativeExt {
         let mut out = HostOutBuf::new();
         let st = self.hooks.invoke(panel_id, || unsafe {
             f(
-                d.ext_ctx,
+                self.ext_ctx,
                 slot_bytes.as_ptr(),
                 slot_bytes.len(),
                 out.as_mut_ptr(),
@@ -4371,9 +3685,7 @@ impl LoadedNativeExt {
         slot_bytes: &[u8],
         frame: f32,
     ) -> NativeExtResult<Vec<u8>> {
-        let d = self.desc();
-        let overlays = unsafe { std::slice::from_raw_parts(d.overlays, d.overlay_count) };
-        let ov = &overlays[overlay_idx];
+        let ov = &self.overlays[overlay_idx];
         let overlay_id = &self.info.overlays[overlay_idx].overlay_id;
         let f = ov
             .build_overlay
@@ -4384,7 +3696,7 @@ impl LoadedNativeExt {
         let mut out = HostOutBuf::new();
         let st = self.hooks.invoke(overlay_id, || unsafe {
             f(
-                d.ext_ctx,
+                self.ext_ctx,
                 slot_bytes.as_ptr(),
                 slot_bytes.len(),
                 frame,
@@ -4403,9 +3715,7 @@ impl LoadedNativeExt {
         slot_bytes: &[u8],
         event_bytes: &[u8],
     ) -> NativeExtResult<Vec<u8>> {
-        let d = self.desc();
-        let overlays = unsafe { std::slice::from_raw_parts(d.overlays, d.overlay_count) };
-        let ov = &overlays[overlay_idx];
+        let ov = &self.overlays[overlay_idx];
         let overlay_id = &self.info.overlays[overlay_idx].overlay_id;
         let f = ov.on_event.ok_or_else(|| NativeExtError::CallFailed {
             target: format!("{overlay_id}.on_event"),
@@ -4415,7 +3725,7 @@ impl LoadedNativeExt {
         let mut out = HostOutBuf::new();
         let st = self.hooks.invoke(overlay_id, || unsafe {
             f(
-                d.ext_ctx,
+                self.ext_ctx,
                 slot_bytes.as_ptr(),
                 slot_bytes.len(),
                 event_bytes.as_ptr(),
@@ -4488,23 +3798,18 @@ impl NativeExtRegistry {
     /// containing `extension.toml`, or directly from a compiled shared library path.
     ///
     /// # Safety
-    /// Executes `ba_ext_init(host_api)` or `ba_ext_init_blood` inside the loaded shared library.
-    pub unsafe fn load_path(
-        &self,
-        path: &Path,
-        host_api: *const c_void,
-    ) -> NativeExtResult<NativeExtInfo> {
-        unsafe { self.load_path_with_lookup(path, host_api, self.stored_host_lookup()) }
+    /// Executes `ba_ext_init_blood` inside the loaded shared library.
+    pub unsafe fn load_path(&self, path: &Path) -> NativeExtResult<NativeExtInfo> {
+        unsafe { self.load_path_with_lookup(path, self.stored_host_lookup()) }
     }
 
     /// Load an extension with an explicit pure-Blood host lookup.
     ///
     /// # Safety
-    /// Executes `ba_ext_init(host_api)` or `ba_ext_init_blood` inside the loaded shared library.
+    /// Executes `ba_ext_init_blood` inside the loaded shared library.
     pub unsafe fn load_path_with_lookup(
         &self,
         path: &Path,
-        host_api: *const c_void,
         host_lookup: Option<BaHostLookupFn>,
     ) -> NativeExtResult<NativeExtInfo> {
         let (lib_path, blood_pkg, root, manifest) = if path.is_dir() {
@@ -4536,7 +3841,6 @@ impl NativeExtRegistry {
         let mut loaded = unsafe {
             LoadedNativeExt::load_with_lookup_manifest(
                 &lib_path,
-                host_api,
                 host_lookup,
                 blood_pkg,
                 root.as_deref(),
@@ -4642,21 +3946,20 @@ impl NativeExtRegistry {
         Ok(info)
     }
 
-    /// Discover all installed native v2 extensions and load those with compiled libraries.
+    /// Discover all installed pure-Blood extensions and load those with compiled libraries.
     /// Returns `(loaded_infos, errors)` — never swallows errors silently.
     ///
     /// # Safety
-    /// Executes `ba_ext_init(host_api)` inside each discovered library.
+    /// Executes `ba_ext_init_blood` inside each discovered library.
     pub unsafe fn discover_and_load(
         &self,
         extra_dirs: &[PathBuf],
         project_dir: Option<&Path>,
-        host_api: *const c_void,
     ) -> (Vec<NativeExtInfo>, Vec<NativeExtError>) {
         let (manifests, mut errors) = discover_manifests(extra_dirs, project_dir);
         let mut loaded = Vec::new();
         for m in manifests {
-            match unsafe { self.load_path(&m.manifest_path, host_api) } {
+            match unsafe { self.load_path(&m.manifest_path) } {
                 Ok(info) => loaded.push(info),
                 Err(e) => errors.push(e),
             }

@@ -38,11 +38,37 @@ pub struct Response {
     pub velocity: [f32; 4],
 }
 
+/// Backend mode values shared with the FFI raw entry points.
+/// 0 prefers the GPU and falls back to the CPU; 1 forces the CPU;
+/// 2 requires the GPU and never falls back.
+pub const BA_SOFT_AUTO: u32 = 0;
+pub const BA_SOFT_FORCE_CPU: u32 = 1;
+pub const BA_SOFT_REQUIRE_GPU: u32 = 2;
+
+// Smallest binary32 normal stretch strictly above the compression pole at -1.
+// A physical layer cannot have negative thickness, so contact limits are
+// clamped here to keep an extreme load from driving through the singularity.
+const MIN_STRAIN: f32 = -1.0 + f32::EPSILON * 0.5;
+
+// Guarded Newton/bisection is strictly bounded so a shader or worker can never
+// spin on degenerate coefficients or an extreme impulse.
+const MAX_ROOT_ITERS: usize = 64;
+
 // Solve the monotone scalar constitutive law in strain coordinates, including
-// Newmark's effective stiffness. No iteration limit or displacement clipping.
-// The linear term alone brackets the root; compression has a pole at -1.
-// Specialized on `NORMAL` at compile time while preserving exact IEEE-754
-// operation order on every iteration.
+// Newmark's effective stiffness. The safeguarded Newton iteration is bounded
+// and falls back to bisection inside the monotone bracket, so it always
+// terminates with a finite value. The linear term alone brackets the root;
+// compression has a pole at -1. Specialized on `NORMAL` at compile time while
+// preserving exact IEEE-754 operation order in the normal operating regime.
+#[inline]
+fn root_done<const NORMAL: bool>(x: f32) -> f32 {
+    if NORMAL && x <= -1. {
+        MIN_STRAIN
+    } else {
+        x
+    }
+}
+
 #[inline]
 fn root<const NORMAL: bool>(rhs: f32, linear: f32, shear: f32, cubic: f32) -> f32 {
     if rhs == 0. {
@@ -50,6 +76,12 @@ fn root<const NORMAL: bool>(rhs: f32, linear: f32, shear: f32, cubic: f32) -> f3
     }
     let bound = rhs / linear;
     if !bound.is_finite() {
+        if NORMAL && bound == f32::NEG_INFINITY {
+            return MIN_STRAIN;
+        }
+        return bound;
+    }
+    if !NORMAL && cubic == 0. {
         return bound;
     }
     let mut lo = bound.min(0.);
@@ -61,33 +93,50 @@ fn root<const NORMAL: bool>(rhs: f32, linear: f32, shear: f32, cubic: f32) -> f3
     if !(x > lo && x < hi) {
         x = lo + (hi - lo) * 0.5;
         if !(x > lo && x < hi) {
-            return x;
+            return root_done::<NORMAL>(x);
         }
     }
-    loop {
+    for _ in 0..MAX_ROOT_ITERS {
         let l = 1. + x;
         // l - 1/l² = x + x(l+1)/l², avoids cancellation near zero.
         let n = if NORMAL { shear / (l * l) } else { 0. };
         let k = cubic * x * x;
         let error = (linear + k + if NORMAL { n * (l + 1.) } else { 0. }) * x - rhs;
+        if !error.is_finite() {
+            let mid = lo + (hi - lo) * 0.5;
+            if !(mid > lo && mid < hi) {
+                return root_done::<NORMAL>(x);
+            }
+            x = mid;
+            continue;
+        }
         if error.abs() <= 2. * f32::EPSILON * rhs.abs() {
-            return x;
+            return root_done::<NORMAL>(x);
         }
         if error < 0. {
             lo = x;
         } else {
             hi = x;
         }
-        let next = x - error / (linear + 3. * k + if NORMAL { 2. * n / l } else { 0. });
+        let derivative = linear + 3. * k + if NORMAL { 2. * n / l } else { 0. };
+        let next = x - error / derivative;
         x = if next > lo && next < hi {
             next
         } else {
             lo + (hi - lo) * 0.5
         };
         if !(x > lo && x < hi) {
-            return x;
+            return root_done::<NORMAL>(x);
         }
     }
+    let mid = lo + (hi - lo) * 0.5;
+    root_done::<NORMAL>(if mid > lo && mid < hi && mid.is_finite() {
+        mid
+    } else if x.is_finite() {
+        x
+    } else {
+        lo
+    })
 }
 
 #[inline]
@@ -121,7 +170,9 @@ fn solve_axis<const AXIS: usize, const NORMAL: bool>(
     let damping = 2. * zeta * (tangent + support).sqrt();
     let eff = linear + support;
     let limit = if NORMAL {
-        measured + p.support[3] / h
+        // A contact limit may only stop outward motion; never let it push the
+        // normal strain through the incompressibility pole at -1.
+        (measured + p.support[3] / h).max(MIN_STRAIN)
     } else {
         f32::INFINITY
     };
@@ -136,9 +187,42 @@ fn solve_axis<const AXIS: usize, const NORMAL: bool>(
         let dt = load[3];
         // First sample is settled. Thereafter average acceleration
         // (Newmark beta=1/4, gamma=1/2); dt belongs to the load, not display fps.
-        let rate = if dt > 0. { 2. / dt } else { 0. };
-        let predicted = strain + dt * (speed + 0.25 * dt * acceleration);
-        let v = speed + 0.5 * dt * acceleration;
+        let predicted_normal = strain + dt * (speed + 0.25 * dt * acceleration);
+        let v_normal = speed + 0.5 * dt * acceleration;
+        // Far outside the physical operating regime the nonlinear stiffness
+        // can make the explicit-frequency range of average acceleration
+        // unstable at a coarse dt. Fall back to L-stable backward Euler only
+        // when the local tangent exceeds the small-strain tangent by a wide
+        // margin (or the strain leaves its finite physical envelope); normal
+        // and published loads keep the exact bitwise average-acceleration path.
+        let stiffness = |x: f32| {
+            if !x.is_finite() || x.abs() > 8. || (NORMAL && 1. + x <= 0.05) {
+                return f32::INFINITY;
+            }
+            let l = 1. + x;
+            let k = 3. * cubic(x) * x * x;
+            let n = if NORMAL { 2. * g / (l * l * l) } else { 0. };
+            let small = eff + if NORMAL { 2. * g } else { 0. };
+            (eff + k + n) / small
+        };
+        let stiff_strain = stiffness(strain);
+        let stiff_pred = stiffness(predicted_normal);
+        let use_be = dt > 0.
+            && (stiff_strain > 4096.
+                || stiff_pred > 4096.
+                || ((predicted_normal - strain).abs() > 1.
+                    && (stiff_strain > 16. || stiff_pred > 16.)));
+        let rate = if dt > 0. {
+            if use_be { 1. / dt } else { 2. / dt }
+        } else {
+            0.
+        };
+        let predicted = if use_be {
+            strain + dt * speed
+        } else {
+            predicted_normal
+        };
+        let v = if use_be { speed } else { v_normal };
         let k = rate * (rate + damping);
         let rhs = load[AXIS] / h + bias + k * predicted - damping * v;
         let mut next = root::<NORMAL>(rhs, eff + k, g, cubic(rhs));
@@ -368,13 +452,55 @@ pub fn solve_checked(
     loads: &[[f32; 4]],
     force_cpu: bool,
 ) -> std::result::Result<Vec<Response>, LayerError> {
-    solve_with_gpu(cells, loads, force_cpu, gpu_available, gpu)
+    solve_checked_mode(
+        cells,
+        loads,
+        if force_cpu {
+            BA_SOFT_FORCE_CPU
+        } else {
+            BA_SOFT_AUTO
+        },
+    )
 }
 
+/// Like [`solve_checked`] with an explicit backend mode:
+/// [`BA_SOFT_AUTO`] prefers the GPU and falls back on failure,
+/// [`BA_SOFT_FORCE_CPU`] skips the GPU entirely, and
+/// [`BA_SOFT_REQUIRE_GPU`] never falls back — an unavailable GPU or any GPU
+/// error is returned as [`LayerError::Runtime`].
+pub fn solve_checked_mode(
+    cells: &[Layer],
+    loads: &[[f32; 4]],
+    mode: u32,
+) -> std::result::Result<Vec<Response>, LayerError> {
+    solve_with_mode(cells, loads, mode, gpu_available, gpu)
+}
+
+#[cfg(test)]
 fn solve_with_gpu(
     cells: &[Layer],
     loads: &[[f32; 4]],
     force_cpu: bool,
+    has_gpu: impl FnOnce() -> bool,
+    run_gpu: impl FnOnce(&[Layer], &[[f32; 4]], usize) -> Result<Vec<Response>>,
+) -> std::result::Result<Vec<Response>, LayerError> {
+    solve_with_mode(
+        cells,
+        loads,
+        if force_cpu {
+            BA_SOFT_FORCE_CPU
+        } else {
+            BA_SOFT_AUTO
+        },
+        has_gpu,
+        run_gpu,
+    )
+}
+
+fn solve_with_mode(
+    cells: &[Layer],
+    loads: &[[f32; 4]],
+    mode: u32,
     has_gpu: impl FnOnce() -> bool,
     run_gpu: impl FnOnce(&[Layer], &[[f32; 4]], usize) -> Result<Vec<Response>>,
 ) -> std::result::Result<Vec<Response>, LayerError> {
@@ -384,23 +510,49 @@ fn solve_with_gpu(
         ));
     }
     let stride = loads.len() / cells.len();
-    if force_cpu || !has_gpu() {
-        return solve_cpu(cells, loads, stride);
+    match mode {
+        BA_SOFT_AUTO => {
+            if !has_gpu() {
+                return solve_cpu(cells, loads, stride);
+            }
+            if !validate_all(cells, loads, stride) {
+                return Err(LayerError::InvalidInput(
+                    "invalid layer material or load history",
+                ));
+            }
+            let Ok(output) = run_gpu(cells, loads, stride) else {
+                return solve_cpu(cells, loads, stride);
+            };
+            if !output.iter().all(valid_response) {
+                return Err(LayerError::InvalidInput(
+                    "layer collapsed or load outside numeric range",
+                ));
+            }
+            Ok(output)
+        }
+        BA_SOFT_FORCE_CPU => solve_cpu(cells, loads, stride),
+        BA_SOFT_REQUIRE_GPU => {
+            if !validate_all(cells, loads, stride) {
+                return Err(LayerError::InvalidInput(
+                    "invalid layer material or load history",
+                ));
+            }
+            if !has_gpu() {
+                return Err(LayerError::Runtime(
+                    "GPU layer backend required but unavailable".into(),
+                ));
+            }
+            let output = run_gpu(cells, loads, stride)
+                .map_err(|e| LayerError::Runtime(format!("GPU layer backend failed: {e}")))?;
+            if !output.iter().all(valid_response) {
+                return Err(LayerError::InvalidInput(
+                    "layer collapsed or load outside numeric range",
+                ));
+            }
+            Ok(output)
+        }
+        _ => Err(LayerError::InvalidInput("invalid layer backend mode")),
     }
-    if !validate_all(cells, loads, stride) {
-        return Err(LayerError::InvalidInput(
-            "invalid layer material or load history",
-        ));
-    }
-    let Ok(output) = run_gpu(cells, loads, stride) else {
-        return solve_cpu(cells, loads, stride);
-    };
-    if !output.iter().all(valid_response) {
-        return Err(LayerError::InvalidInput(
-            "layer collapsed or load outside numeric range",
-        ));
-    }
-    Ok(output)
 }
 
 #[repr(C)]
@@ -814,5 +966,110 @@ mod tests {
         )
         .expect_err("collapsed response must fail");
         assert!(matches!(err, LayerError::InvalidInput(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn require_gpu_never_falls_back_to_cpu() {
+        let cells = [sample_cell()];
+        let loads = sample_loads(1, 8);
+        let expected = solve_checked_mode(&cells, &loads, BA_SOFT_FORCE_CPU).expect("cpu solve");
+
+        let gpu_calls = Cell::new(0usize);
+        let err = solve_with_mode(
+            &cells,
+            &loads,
+            BA_SOFT_REQUIRE_GPU,
+            || false,
+            |_, _, _| {
+                gpu_calls.set(gpu_calls.get() + 1);
+                Err("must not run".into())
+            },
+        )
+        .expect_err("require_gpu without an adapter must fail");
+        assert!(matches!(err, LayerError::Runtime(_)), "got {err:?}");
+        assert_eq!(gpu_calls.get(), 0);
+
+        let gpu_calls = Cell::new(0usize);
+        let err = solve_with_mode(
+            &cells,
+            &loads,
+            BA_SOFT_REQUIRE_GPU,
+            || true,
+            |_, _, _| {
+                gpu_calls.set(gpu_calls.get() + 1);
+                Err("device lost".into())
+            },
+        )
+        .expect_err("require_gpu must not fall back on a GPU failure");
+        assert!(matches!(err, LayerError::Runtime(_)), "got {err:?}");
+        assert_eq!(gpu_calls.get(), 1);
+
+        let runs = Cell::new(0usize);
+        let out = solve_with_mode(
+            &cells,
+            &loads,
+            BA_SOFT_REQUIRE_GPU,
+            || true,
+            |_, _, _| {
+                runs.set(runs.get() + 1);
+                Ok(expected.clone())
+            },
+        )
+        .expect("require_gpu success");
+        assert_eq!(runs.get(), 1);
+        assert_eq!(out.len(), expected.len());
+        assert_eq!(out[0].motion, expected[0].motion);
+
+        let err = solve_with_mode(
+            &cells,
+            &loads,
+            7,
+            || true,
+            |_, _, _| Err("must not run".into()),
+        )
+        .expect_err("unknown mode must fail");
+        assert!(matches!(err, LayerError::InvalidInput(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn root_is_bounded_and_finite_for_extreme_coefficients() {
+        for cubic in [0.0f32, 1.5, 1.5e3] {
+            for rhs in [
+                -1.0e20f32, -1.0e12, -1.0e6, -1e-20, 1e-20, 1.0e6, 1.0e12, 1.0e20,
+            ] {
+                let shear = root::<true>(rhs, 1e-3, 1e3, cubic);
+                assert!(
+                    shear.is_finite() && shear > -1.0,
+                    "normal root rhs={rhs} cubic={cubic} -> {shear}"
+                );
+                let tangential = root::<false>(rhs, 1e-3, 1e3, cubic);
+                assert!(
+                    tangential.is_finite(),
+                    "shear root rhs={rhs} cubic={cubic} -> {tangential}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn contact_limit_never_sags_through_the_layer_thickness() {
+        for h in [0.02f32, 0.03, 0.05] {
+            let mut cell = sample_cell();
+            cell.material[0] = h;
+            cell.reference = [0., 0., -9.81, 0.];
+            cell.support = [0., 0., 0., -0.24];
+            let loads = [
+                [0., 0., -9.81, 0.],
+                [0., 0., -5000., 1.0 / 60.0],
+                [0., 0., -5000., 1.0 / 60.0],
+            ];
+            let out = solve_checked(&[cell], &loads, true).expect("bounded solve");
+            assert!(out[0].motion.iter().all(|v| v.is_finite()));
+            assert!(
+                out[0].motion[2].abs() <= h * 1.01,
+                "h={h} sag={}",
+                out[0].motion[2]
+            );
+        }
     }
 }

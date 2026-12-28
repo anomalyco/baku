@@ -9,12 +9,104 @@ use crate::groom::{
 };
 use crate::solver::dispatch_2d;
 use glam::{Quat, Vec3};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::f32::consts::PI;
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 use wgpu::{BufferUsages as Usage, util::DeviceExt};
 
 pub const GROOM_WGSL: &str = include_str!("../shaders/groom.wgsl");
+
+struct GroomPipelines {
+    bgl: wgpu::BindGroupLayout,
+    scatter_pipe: wgpu::ComputePipeline,
+    solve_pipe: wgpu::ComputePipeline,
+    solve_wg_pipe: wgpu::ComputePipeline,
+    settle_fused_pipe: wgpu::ComputePipeline,
+    settle_wg_pipe: wgpu::ComputePipeline,
+    seg_hash_pipe: wgpu::ComputePipeline,
+    seg_solve_pipe: wgpu::ComputePipeline,
+    seg_apply_pipe: wgpu::ComputePipeline,
+    seg_ftl_pipe: wgpu::ComputePipeline,
+    seg_align_pipe: wgpu::ComputePipeline,
+    settle_check_pipe: wgpu::ComputePipeline,
+    zero_vel_pipe: wgpu::ComputePipeline,
+}
+
+/// Compile the WGSL module and all compute pipelines once per device/thread and
+/// reuse them across every solver instance. Raw per-call / per-frame entry points
+/// build a fresh `GroomSolver`; caching avoids recompiling the module and
+/// rebuilding every pipeline on each call. Thread-local so separate wgpu
+/// instances (whose resource ids may collide) never share pipelines.
+fn groom_pipelines(device: &wgpu::Device) -> Arc<GroomPipelines> {
+    thread_local! {
+        static CACHE: RefCell<HashMap<wgpu::Device, Arc<GroomPipelines>>> =
+            RefCell::new(HashMap::new());
+    }
+    CACHE.with(|cache| {
+        let mut guard = cache.borrow_mut();
+        if let Some(pipes) = guard.get(device) {
+            return pipes.clone();
+        }
+        let layout_entries: [_; 9] = std::array::from_fn(|i| wgpu::BindGroupLayoutEntry {
+            binding: i as u32,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: if i == 0 {
+                    wgpu::BufferBindingType::Uniform
+                } else {
+                    wgpu::BufferBindingType::Storage {
+                        read_only: matches!(i, 1 | 2 | 4 | 5 | 6),
+                    }
+                },
+                has_dynamic_offset: i == 0,
+                min_binding_size: None,
+            },
+            count: None,
+        });
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("groom bgl"),
+            entries: &layout_entries,
+        });
+        let pipe_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("groom layout"),
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
+        });
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("groom.wgsl"),
+            source: wgpu::ShaderSource::Wgsl(GROOM_WGSL.into()),
+        });
+        let mk = |entry: &'static str| {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(entry),
+                layout: Some(&pipe_layout),
+                module: &module,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        };
+        let pipes = Arc::new(GroomPipelines {
+            bgl,
+            scatter_pipe: mk("scatter"),
+            solve_pipe: mk("solve"),
+            solve_wg_pipe: mk("solve_wg"),
+            settle_fused_pipe: mk("settle_fused"),
+            settle_wg_pipe: mk("settle_wg"),
+            seg_hash_pipe: mk("seg_hash_build"),
+            seg_solve_pipe: mk("seg_contact_solve"),
+            seg_apply_pipe: mk("seg_contact_apply"),
+            seg_ftl_pipe: mk("seg_contact_ftl"),
+            seg_align_pipe: mk("seg_contact_align"),
+            settle_check_pipe: mk("settle_check"),
+            zero_vel_pipe: mk("zero_vel"),
+        });
+        guard.insert(device.clone(), pipes.clone());
+        pipes
+    })
+}
 
 struct UploadedFrame {
     next_roots: Vec<(Vec3, Quat)>,
@@ -82,6 +174,12 @@ pub struct GroomSolver {
     time: f32,
 }
 
+// Very short grooms settle bit-deterministically on the one-invocation-per-strand path;
+// longer strands up to the shared-memory limit keep the workgroup path for throughput.
+fn wg_path_short(max_strand_len: usize) -> bool {
+    max_strand_len > 8 && max_strand_len <= 64
+}
+
 fn make_buf(device: &wgpu::Device, label: &'static str, size: u64, usage: Usage) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor {
         label: Some(label),
@@ -125,12 +223,12 @@ impl GroomSolver {
         let state_bytes = (point_count as u64)
             .checked_mul(size_of::<GpuParticle>() as u64)
             .ok_or(Error::Invalid("state buffer size overflow"))?;
-        let scratch_bytes = if max_strand_len > 64 {
+        let scratch_bytes = if wg_path_short(max_strand_len) {
+            64
+        } else {
             (point_count as u64)
                 .checked_mul(6 * 16)
                 .ok_or(Error::Invalid("scratch buffer size overflow"))?
-        } else {
-            64
         };
         let max_bind = limits
             .max_storage_buffer_binding_size
@@ -196,29 +294,10 @@ impl GroomSolver {
             Usage::MAP_READ | Usage::COPY_DST,
         );
 
-        let layout_entries: [_; 9] = std::array::from_fn(|i| wgpu::BindGroupLayoutEntry {
-            binding: i as u32,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty: wgpu::BindingType::Buffer {
-                ty: if i == 0 {
-                    wgpu::BufferBindingType::Uniform
-                } else {
-                    wgpu::BufferBindingType::Storage {
-                        read_only: matches!(i, 1 | 2 | 4 | 5 | 6),
-                    }
-                },
-                has_dynamic_offset: i == 0,
-                min_binding_size: None,
-            },
-            count: None,
-        });
-        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("groom bgl"),
-            entries: &layout_entries,
-        });
+        let pipes = groom_pipelines(device);
         let bind_group = create_bind_group(
             device,
-            &bgl,
+            &pipes.bgl,
             &uniform,
             &strands_buf,
             &rest_buf,
@@ -229,42 +308,23 @@ impl GroomSolver {
             &grid_buf,
             &scratch_buf,
         );
-        let pipe_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("groom layout"),
-            bind_group_layouts: &[Some(&bgl)],
-            immediate_size: 0,
-        });
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("groom.wgsl"),
-            source: wgpu::ShaderSource::Wgsl(GROOM_WGSL.into()),
-        });
-        let mk = |entry: &'static str| {
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(entry),
-                layout: Some(&pipe_layout),
-                module: &module,
-                entry_point: Some(entry),
-                compilation_options: Default::default(),
-                cache: None,
-            })
-        };
 
         Ok(Self {
             device: device.clone(),
             queue: queue.clone(),
-            bgl,
-            scatter_pipe: mk("scatter"),
-            solve_pipe: mk("solve"),
-            solve_wg_pipe: mk("solve_wg"),
-            settle_fused_pipe: mk("settle_fused"),
-            settle_wg_pipe: mk("settle_wg"),
-            seg_hash_pipe: mk("seg_hash_build"),
-            seg_solve_pipe: mk("seg_contact_solve"),
-            seg_apply_pipe: mk("seg_contact_apply"),
-            seg_ftl_pipe: mk("seg_contact_ftl"),
-            seg_align_pipe: mk("seg_contact_align"),
-            settle_check_pipe: mk("settle_check"),
-            zero_vel_pipe: mk("zero_vel"),
+            bgl: pipes.bgl.clone(),
+            scatter_pipe: pipes.scatter_pipe.clone(),
+            solve_pipe: pipes.solve_pipe.clone(),
+            solve_wg_pipe: pipes.solve_wg_pipe.clone(),
+            settle_fused_pipe: pipes.settle_fused_pipe.clone(),
+            settle_wg_pipe: pipes.settle_wg_pipe.clone(),
+            seg_hash_pipe: pipes.seg_hash_pipe.clone(),
+            seg_solve_pipe: pipes.seg_solve_pipe.clone(),
+            seg_apply_pipe: pipes.seg_apply_pipe.clone(),
+            seg_ftl_pipe: pipes.seg_ftl_pipe.clone(),
+            seg_align_pipe: pipes.seg_align_pipe.clone(),
+            settle_check_pipe: pipes.settle_check_pipe.clone(),
+            zero_vel_pipe: pipes.zero_vel_pipe.clone(),
             uniform,
             uniform_stride,
             uniform_cap_substeps,
@@ -666,7 +726,7 @@ impl GroomSolver {
     }
 
     fn use_wg_path(&self) -> bool {
-        self.max_strand_len <= 64
+        wg_path_short(self.max_strand_len)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -971,7 +1031,7 @@ impl GroomSolver {
                 // Submit coupled settle in bounded batches so arbitrarily large
                 // `max_steps` never bloat a single command buffer and stop as soon
                 // as `settle_check` sets the on-device converged flag.
-                const BATCH_STEPS: u32 = 32;
+                const BATCH_STEPS: u32 = 8;
                 let mut done_steps = 0u32;
                 while done_steps < params.max_steps {
                     let take = (params.max_steps - done_steps).min(BATCH_STEPS);

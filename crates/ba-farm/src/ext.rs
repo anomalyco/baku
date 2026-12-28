@@ -11,7 +11,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use ba_ext::native_v2::{
-    BA_EXT_ABI_VERSION, BA_EXT_BLOOD_ABI_VERSION, NativeExtManifest, blood_entry_for_dir,
+    BA_EXT_BLOOD_ABI_VERSION, NativeExtManifest, blood_entry_for_dir,
     discover_manifests, parse_manifest_toml, probe_library_loadable,
     resolve_library_path_for_target, target_dll_affixes, target_lib_filenames,
 };
@@ -142,7 +142,7 @@ impl std::fmt::Display for MissingExtensionsError {
 impl std::error::Error for MissingExtensionsError {}
 
 /// Discover this host's advertised [`ExtCaps`] (target triple, `blood` compiler
-/// availability, and installed native ABI v2/v3 extensions with full-bundle
+/// availability, and installed native ABI v3 extensions with full-bundle
 /// `BAEXTB01` BLAKE3 content digests matching [`pack_binary_dir`]).
 pub fn discover_host_caps(extra_dirs: &[PathBuf]) -> ExtCaps {
     let host_target = host_target_triple();
@@ -446,18 +446,13 @@ fn hash_bundle_files(
 
 type BundleFiles = BTreeMap<String, (PathBuf, u32)>;
 
-/// Accept both the legacy `ba_ext_init` ABI (v2) and the pure-Blood
-/// `ba_ext_init_blood` ABI (v3) for farm bundling/compilation.
+/// Accept only the pure-Blood `ba_ext_init_blood` ABI (v3) for farm bundling/compilation.
 fn ensure_supported_manifest_abi(manifest: &NativeExtManifest) -> Result<()> {
     ensure!(
-        matches!(
-            manifest.abi_version,
-            BA_EXT_ABI_VERSION | BA_EXT_BLOOD_ABI_VERSION
-        ),
-        "extension '{}' declares unsupported native ABI version {} (supported: legacy {} / pure-Blood {})",
+        manifest.abi_version == BA_EXT_BLOOD_ABI_VERSION,
+        "extension '{}' declares unsupported native ABI version {} (supported: pure-Blood {})",
         manifest.id,
         manifest.abi_version,
-        BA_EXT_ABI_VERSION,
         BA_EXT_BLOOD_ABI_VERSION
     );
     Ok(())
@@ -553,7 +548,7 @@ pub fn hash_binary_dir(root: &Path, target: &str, allow_generic: bool) -> Result
     )
 }
 
-/// Pack a prebuilt native ABI v2/v3 extension directory for `target` into a
+/// Pack a prebuilt native ABI v3 extension directory for `target` into a
 /// deterministic, BLAKE3-hashed `BAEXTB01` binary bundle.
 pub fn pack_binary_dir(root: &Path, target: &str, allow_generic: bool) -> Result<PackedBundle> {
     let (manifest, files) = collect_binary_dir_files(root, target, allow_generic)?;
@@ -932,8 +927,8 @@ pub fn unpack_and_cache(
 }
 
 /// Probe whether a shared library can be loaded on this host without calling
-/// `ba_ext_init` or `ba_ext_init_blood`, returning the full unredacted
-/// dynamic-linker error on failure.
+/// `ba_ext_init_blood`, returning the full unredacted dynamic-linker error on
+/// failure.
 pub fn probe_shared_library(path: &Path) -> std::result::Result<(), String> {
     probe_library_loadable(path)
 }

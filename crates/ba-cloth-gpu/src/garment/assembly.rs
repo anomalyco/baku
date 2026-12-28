@@ -105,6 +105,12 @@ pub(crate) struct Assembly {
     pub triangle_material: Vec<u32>,
     /// Flat rest shape of every triangle in metres, x weft, y warp, elastic applied.
     pub corners: Vec<[Vec2; 3]>,
+    /// True for sliver triangles (tiny altitude) left out of the thread stages.
+    pub thread_tri: Vec<bool>,
+    /// Vertices excluded from the thread stages only because every incident
+    /// triangle is a sliver, and not pinned by the caller. They follow their
+    /// active neighbours' displacement after settling instead of staying frozen.
+    pub sliver_only: Vec<bool>,
     pub hinges: Vec<Hinge>,
     /// In order of their vertices. Most have one, borders without folds none.
     pub nodes: Vec<Node>,
@@ -234,6 +240,8 @@ impl Assembly {
             materials: vec![],
             triangle_material: vec![],
             corners: vec![],
+            thread_tri: vec![],
+            sliver_only: vec![],
             hinges: vec![],
             nodes: vec![],
             spokes: vec![],
@@ -409,6 +417,27 @@ impl Assembly {
                 }
             }
         }
+        // Sliver triangles: altitude too small against the longest edge or against the
+        // typical edge (thin strips and tiny facets). Their thread gradients are near
+        // singular, so the thread stages skip them.
+        let mut all_lens: Vec<f32> = lengths.iter().flatten().copied().filter(|l| l.is_finite() && *l > 0.).collect();
+        all_lens.sort_unstable_by(f32::total_cmp);
+        let median_edge = all_lens.get(all_lens.len() / 2).copied().unwrap_or(0.);
+        let mut sliver = Vec::with_capacity(g.triangles.len());
+        for (t, lens) in lengths.iter().enumerate() {
+            let longest = lens[0].max(lens[1]).max(lens[2]);
+            let h = if longest > 0. { 2. * tri_areas[t] / longest } else { 0. };
+            sliver.push(!(h >= 0.05 * longest) || h < 0.05 * median_edge);
+        }
+        self.thread_tri.extend_from_slice(&sliver);
+        let mut k_thread = vec![false; count];
+        for (t, face) in g.triangles.iter().enumerate() {
+            if !sliver[t] {
+                for &i in face {
+                    k_thread[own[i as usize] as usize] = true;
+                }
+            }
+        }
         let mut sewn = vec![false; n];
         for &i in g.seams.iter().flat_map(|s| s.pairs.iter().flatten()) {
             sewn[i as usize] = true;
@@ -551,6 +580,17 @@ impl Assembly {
                 *k = 0.;
             }
         }
+        // Remember which vertices no caller held before slivers were pinned, so
+        // they can ride along with the settled cloth instead of freezing in place.
+        let caller_pinned: Vec<bool> = merged_pin.iter().map(|&p| p > 0.).collect();
+        for (i, k) in k_thread.iter().enumerate() {
+            if !*k {
+                merged_pin[i] = 1.;
+                merged_k[i] = 0.;
+            }
+        }
+        self.sliver_only
+            .extend((0..count).map(|i| !k_thread[i] && !caller_pinned[i]));
         self.given_starts.push(given as usize);
         self.inverse_mass.extend(total.iter().map(|m| 1. / m));
         self.positions.extend(center.iter().map(|p| p.to_array()));

@@ -1223,6 +1223,79 @@ pub struct BaHostApi {
     pub scene_snow_vertex_contact:
         unsafe extern "C" fn(u64, u32, u32, *mut f32, usize, *mut usize) -> BaStatus,
     pub scene_snow_apply_contact: unsafe extern "C" fn(u64, u32, u32) -> BaStatus,
+    pub cloth_settle_raw: unsafe extern "C" fn(
+        *const crate::BaClothRawInput,
+        *mut f32,
+        *mut f32,
+    ) -> BaStatus,
+    pub cloth_folds_raw: unsafe extern "C" fn(
+        *const f32,
+        *const f32,
+        usize,
+        *const u32,
+        usize,
+        *const crate::BaClothBendHinge,
+        usize,
+        *mut f32,
+        *mut f32,
+    ) -> BaStatus,
+    pub hair_clamp_raw: unsafe extern "C" fn(
+        *const u32,
+        usize,
+        *const f32,
+        *const f32,
+        usize,
+        *const f32,
+        usize,
+        *const u32,
+        usize,
+        f32,
+        f32,
+        u32,
+        *mut f32,
+        *mut u32,
+    ) -> BaStatus,
+    pub links_speed: unsafe extern "C" fn(crate::BaLinks, *const f32, usize) -> BaStatus,
+    pub links_pairs:
+        unsafe extern "C" fn(crate::BaLinks, *const crate::BaLinksPair, usize) -> BaStatus,
+    pub armature_bones:
+        unsafe extern "C" fn(u64, u32, *mut u8, usize, *mut usize) -> BaStatus,
+    pub armature_bone_matrix:
+        unsafe extern "C" fn(u64, u32, *const c_char, f32, *mut f32) -> BaStatus,
+    pub object_parent_bone: unsafe extern "C" fn(u64, u32, u32, *const c_char) -> BaStatus,
+    pub armature_put: unsafe extern "C" fn(
+        u64,
+        u32,
+        *const crate::BaBoneDef,
+        usize,
+        *const u8,
+        usize,
+    ) -> BaStatus,
+    pub armature_key_bones: unsafe extern "C" fn(
+        u64,
+        u32,
+        *const c_char,
+        u32,
+        *const f32,
+        usize,
+        *const u8,
+        usize,
+        usize,
+        *const f32,
+        *const f32,
+    ) -> BaStatus,
+    pub armature_add_ik: unsafe extern "C" fn(
+        u64,
+        u32,
+        *const c_char,
+        u32,
+        *const c_char,
+        u32,
+        *const c_char,
+        f32,
+        u32,
+        u32,
+    ) -> BaStatus,
 }
 
 pub static BA_HOST_API: BaHostApi = BaHostApi {
@@ -1558,6 +1631,17 @@ pub static BA_HOST_API: BaHostApi = BaHostApi {
     set_last_error: crate::ba_set_last_error,
     scene_snow_vertex_contact: ba_scene_snow_vertex_contact,
     scene_snow_apply_contact: ba_scene_snow_apply_contact,
+    cloth_settle_raw: crate::ba_cloth_settle_raw,
+    cloth_folds_raw: crate::ba_cloth_folds_raw,
+    hair_clamp_raw: crate::ba_hair_clamp_raw,
+    links_speed: crate::ba_links_speed,
+    links_pairs: crate::ba_links_pairs,
+    armature_bones: crate::ba_armature_bones,
+    armature_bone_matrix: crate::ba_armature_bone_matrix,
+    object_parent_bone: crate::ba_object_parent_bone,
+    armature_put: crate::ba_armature_put,
+    armature_key_bones: crate::ba_armature_key_bones,
+    armature_add_ik: crate::ba_armature_add_ik,
 };
 
 #[unsafe(no_mangle)]
@@ -1593,13 +1677,13 @@ macro_rules! host_api_slots {
             }
         }
 
-        /// All 330 `BaHostApi` slot field names accepted by `host_lookup_by_name`.
+        /// All 341 `BaHostApi` slot field names accepted by `host_lookup_by_name`.
         pub fn host_lookup_names() -> &'static [&'static str] {
             &[$(stringify!($field)),*]
         }
 
         #[cfg(test)]
-        fn host_api_slot_table() -> [(&'static str, *const c_void); 330] {
+        fn host_api_slot_table() -> [(&'static str, *const c_void); 341] {
             [$((stringify!($field), BA_HOST_API.$field as *const c_void)),*]
         }
     };
@@ -1936,6 +2020,17 @@ host_api_slots! {
     set_last_error,
     scene_snow_vertex_contact,
     scene_snow_apply_contact,
+    cloth_settle_raw,
+    cloth_folds_raw,
+    hair_clamp_raw,
+    links_speed,
+    links_pairs,
+    armature_bones,
+    armature_bone_matrix,
+    object_parent_bone,
+    armature_put,
+    armature_key_bones,
+    armature_add_ik,
 }
 
 /// Resolve a `BaHostApi` slot or host callback by UTF-8 name.
@@ -3228,8 +3323,8 @@ mod tests {
     #[test]
     fn host_lookup_resolves_every_vtable_slot_and_gpu_hooks() {
         let table = host_api_slot_table();
-        assert_eq!(table.len(), 330);
-        assert_eq!(host_lookup_names().len(), 330);
+        assert_eq!(table.len(), 341);
+        assert_eq!(host_lookup_names().len(), 341);
         for (name, expected) in table {
             assert!(!expected.is_null(), "slot {name} is null");
             assert_eq!(
@@ -3285,6 +3380,17 @@ mod tests {
             "ba_links_step",
             "ba_links_read",
             "ba_links_free",
+            "links_speed",
+            "links_pairs",
+            "cloth_settle_raw",
+            "cloth_folds_raw",
+            "hair_clamp_raw",
+            "armature_bones",
+            "armature_bone_matrix",
+            "object_parent_bone",
+            "armature_put",
+            "armature_key_bones",
+            "armature_add_ik",
             "scene_snow",
             "scene_fluid",
             "scene_rigid",
@@ -3324,10 +3430,10 @@ mod tests {
         let api = unsafe { &*ba_host_api() };
         assert_eq!(api.abi_version, BA_HOST_ABI_VERSION);
         assert_eq!(api.struct_size as usize, size_of::<BaHostApi>());
-        // 8-byte header (abi_version + struct_size) + 330 function pointers.
+        // 8-byte header (abi_version + struct_size) + 341 function pointers.
         assert_eq!(
             size_of::<BaHostApi>(),
-            8 + 330 * size_of::<usize>(),
+            8 + 341 * size_of::<usize>(),
             "BaHostApi field count drifted from baku.h"
         );
 

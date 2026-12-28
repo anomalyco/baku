@@ -1767,8 +1767,11 @@ typedef struct BaHairGroom {
 
 #define BA_HAIR_RAW_FORCE_CPU (1u << 0)
 #define BA_HAIR_RAW_REST_ONLY (1u << 1) /* ba_hair_settle_raw: only compute out_rest_darboux */
+#define BA_HAIR_RAW_SKIN_COLLIDE (1u << 2)
+#define BA_HAIR_RAW_REQUIRE_GPU (1u << 3)
 
 #define BA_SOFT_LAYER_API 1
+#define BA_SOFT_REQUIRE_GPU 2u
 /* Scene-free tetrahedra. All positions are xyz metres. Supply nodes rest
  * points, optional initial positions, node pins [0,1], four indices per tet,
  * and optionally two material directions (xyz, effective axial modulus Pa)
@@ -1934,6 +1937,60 @@ BaStatus ba_fur_children_raw(const BaHairRawInput *input, const float *skin_uvs,
                              const uint32_t *part_ids, size_t part_count,
                              BaFurChildrenRaw *out);
 BaStatus ba_fur_children_raw_free(BaFurChildrenRaw *out);
+
+#define BA_CLOTH_RAW_SELF_COLLIDE 1u
+#define BA_CLOTH_RAW_FLAT_BEND 2u
+typedef struct BaClothRawInput {
+  uint32_t struct_size;
+  uint32_t flags;
+  const float *rest_positions;
+  const float *initial_positions;
+  size_t vert_count;
+  const uint32_t *tris;
+  size_t tri_count;
+  const float *pins;
+  const float *target_positions;
+  const float *collider_verts;
+  size_t collider_vert_count;
+  const uint32_t *collider_tris;
+  size_t collider_tri_count;
+  const uint32_t *layer_ids;
+  float stiffness;
+  float bend_stiffness;
+  float damping;
+  float gravity[3];
+  float thickness;
+  float friction;
+  float mass;
+  uint32_t substeps;
+  uint32_t settle_steps;
+  float settle_tol;
+  float dt;
+  const char *material_name;
+} BaClothRawInput;
+typedef struct BaClothBendHinge {
+  float origin[3];
+  float axis[3];
+  float limb_dir[3];
+  float bend_rad;
+  float radius;
+  float span;
+  float amplitude;
+  float frequency;
+  float sharpness;
+} BaClothBendHinge;
+BaStatus ba_cloth_settle_raw(const BaClothRawInput *input, float *out_positions,
+                             float *out_folds);
+BaStatus ba_cloth_folds_raw(const float *rest_pos, const float *posed_pos, size_t vert_count,
+                            const uint32_t *tris, size_t tri_count,
+                            const BaClothBendHinge *hinges, size_t hinge_count,
+                            float *out_pos, float *out_slack);
+BaStatus ba_hair_clamp_raw(const uint32_t *offsets, size_t strand_count, const float *positions,
+                           const float *radii, size_t point_count,
+                           const float *skin_verts, size_t skin_vert_count,
+                           const uint32_t *skin_tris, size_t skin_tri_count,
+                           float clearance, float max_depth, uint32_t flags,
+                           float *out_positions, uint32_t *out_lifted);
 /* In-process warm-session host vtable for hot-loaded Blood scripts (ba run *.blood). */
 #define BA_HOST_ABI_VERSION 3u
 
@@ -1955,6 +2012,12 @@ BaStatus ba_curves_set_attribute(BaScene scene, uint32_t id, const char *name, u
 /* Every strand in the scene: 0 rounded ribbon (default), 1 round tube, 2 linear tube.
  * subdivisions 0..24 refine ribbons (default 2). */
 BaStatus ba_scene_curves_shape(BaScene scene, uint32_t shape, uint32_t subdivisions);
+
+/* Extension actor flags (ba-ext v2 actor registration) and eval input flags. */
+#define BA_EXT_ACTOR_PLACED 2u
+#define BA_EXT_ACTOR_RIG 4u
+#define BA_EXT_ACTOR_HEARS_HIDDEN 8u
+#define BA_INPUTS_PLACED 1u
 
 /* Extension actors. An actor is an object (created as an empty when missing)
  * bound to an evaluator. Its meshes and curves become child objects named
@@ -2002,7 +2065,7 @@ BaStatus ba_actor_channel_clear(BaScene scene, const char *entity, const char *n
 
 /* Absolute UTF-8 package root of a loaded extension. */
 BaStatus ba_ext_root(const char *ext_id, uint8_t *out, size_t cap, size_t *out_len);
-/* Packed BLB1 listing of an extension's presets (see ba_ext_v2.h). */
+/* Packed BLB1 listing of an extension's presets. */
 BaStatus ba_ext_library(const char *library_id, uint8_t *out, size_t cap, size_t *out_len);
 enum { BA_APPLY_KEY = 1 };
 /* Apply one preset. With BA_APPLY_KEY its channels are keyed at frame,
@@ -2010,7 +2073,7 @@ enum { BA_APPLY_KEY = 1 };
 BaStatus ba_actor_apply(BaScene scene, const char *entity, const char *library_id,
                         const char *item_id, float frame, uint32_t flags);
 
-/* Simulate the parts that carry a SIM1 record (ba_ext_v2.h) from first to last
+/* Simulate the parts that carry a SIM1 record from first to last
  * and play the result back from then on, at any frame and inside a shutter. The
  * parts collide with the actor's COLLIDER meshes. Frames outside the range hold
  * its ends. Needs a GPU and runs to completion; the scene keeps its frame.
@@ -2043,7 +2106,7 @@ BaStatus ba_actor_bake_info(BaScene scene, const char *entity, BaActorBakeInfo *
 /* Generic implicit rods, chains, attached rigid bodies, joints & layered contact (CPU). */
 typedef uint64_t BaLinks;
 enum { BA_LINK_WORLD = 0, BA_LINK_NODE = 1, BA_LINK_BODY = 2, BA_LINK_SURFACE = 3 };
-enum { BA_JOINT_POINT = 0, BA_JOINT_HINGE = 1, BA_JOINT_WELD = 2 };
+enum { BA_JOINT_POINT = 0, BA_JOINT_HINGE = 1, BA_JOINT_WELD = 2, BA_JOINT_CONE = 3 };
 typedef struct {
   uint32_t first, count, closed, collide; /* collide: group bits */
   float radius, half_width, bridge;       /* m; bridge 0 = radius */
@@ -2063,6 +2126,10 @@ typedef struct {
   float a_at[3], b_at[3], a_axis[3], b_axis[3]; /* SURFACE: barycentric [u,v,w] */
   float limit[2], compliance, damping;    /* hinge limit [min,max] rad, active when min < max */
 } BaLinksJoint;                           /* 84 bytes */
+typedef struct {
+  uint32_t a, b;
+  float friction[2];
+} BaLinksPair;                            /* 16 bytes */
 typedef struct {
   uint32_t first_vertex, vertex_count, first_triangle, triangle_count;
   uint32_t group;
@@ -2091,6 +2158,8 @@ BaStatus ba_links_new(const float *nodes, size_t node_count,
                       BaLinks *out);
 BaStatus ba_links_pose(BaLinks links, const float *nodes, size_t node_count,
                        const float *poses, size_t pose_count); /* xyz + xyzw, at rest */
+BaStatus ba_links_speed(BaLinks links, const float *speeds, size_t body_count);
+BaStatus ba_links_pairs(BaLinks links, const BaLinksPair *pairs, size_t pair_count);
 BaStatus ba_links_step(BaLinks links, const BaLinksStep *step,
                        const float *vertices, size_t vertex_count,
                        const float *targets, size_t target_count, /* row-major 3x4 per WORLD target */
@@ -2099,6 +2168,15 @@ BaStatus ba_links_read(BaLinks links, float *nodes, size_t node_count,
                        float *node_quats, size_t quat_count,
                        float *poses, size_t pose_count); /* xyz + xyzw */
 BaStatus ba_links_free(BaLinks links);
+
+typedef struct BaBoneDef {
+  uint32_t name_off;
+  uint32_t name_len;
+  int32_t parent;
+  float head[3];
+  float tail[3];
+  float roll;
+} BaBoneDef;
 
 typedef struct BaHostApi {
   uint32_t abi_version;
@@ -2651,6 +2729,36 @@ typedef struct BaHostApi {
   BaStatus (*scene_snow_vertex_contact)(BaScene scene, uint32_t index, uint32_t solid,
                                         float *out, size_t cap, size_t *out_len);
   BaStatus (*scene_snow_apply_contact)(BaScene scene, uint32_t index, uint32_t frame);
+  BaStatus (*cloth_settle_raw)(const BaClothRawInput *input, float *out_positions,
+                               float *out_folds);
+  BaStatus (*cloth_folds_raw)(const float *rest_pos, const float *posed_pos, size_t vert_count,
+                              const uint32_t *tris, size_t tri_count,
+                              const BaClothBendHinge *hinges, size_t hinge_count,
+                              float *out_pos, float *out_slack);
+  BaStatus (*hair_clamp_raw)(const uint32_t *offsets, size_t strand_count, const float *positions,
+                             const float *radii, size_t point_count,
+                             const float *skin_verts, size_t skin_vert_count,
+                             const uint32_t *skin_tris, size_t skin_tri_count,
+                             float clearance, float max_depth, uint32_t flags,
+                             float *out_positions, uint32_t *out_lifted);
+  BaStatus (*links_speed)(BaLinks links, const float *speeds, size_t body_count);
+  BaStatus (*links_pairs)(BaLinks links, const BaLinksPair *pairs, size_t pair_count);
+  BaStatus (*armature_bones)(BaScene scene, uint32_t object, uint8_t *out_ptr, size_t out_cap,
+                             size_t *out_len);
+  BaStatus (*armature_bone_matrix)(BaScene scene, uint32_t object, const char *bone, float frame,
+                                   float *out_mat3x4);
+  BaStatus (*object_parent_bone)(BaScene scene, uint32_t object, uint32_t target, const char *bone);
+  BaStatus (*armature_put)(BaScene scene, uint32_t object, const BaBoneDef *bones,
+                           size_t bone_count, const uint8_t *names, size_t names_len);
+  BaStatus (*armature_key_bones)(BaScene scene, uint32_t object, const char *layer, uint32_t mode,
+                                 const float *frames, size_t frame_count,
+                                 const uint8_t *bone_names, size_t bone_names_len,
+                                 size_t bone_count, const float *quats_xyzw,
+                                 const float *locations_opt);
+  BaStatus (*armature_add_ik)(BaScene scene, uint32_t object, const char *bone, uint32_t target,
+                              const char *subtarget_opt, uint32_t pole_target,
+                              const char *pole_subtarget_opt, float pole_angle, uint32_t chain_len,
+                              uint32_t iterations);
 } BaHostApi;
 
 /* Generic Native Extension API (ba-ext v2) & Armature Pose / Full-Body IK */
@@ -2677,6 +2785,21 @@ BaStatus ba_armature_set_bone_pose(BaScene scene, uint32_t object_id, const char
 BaStatus ba_anim_solve_fullbody_ik(BaScene scene, uint32_t object_id, uint32_t frame, const char *end_bone,
                                    uint32_t chain_len, const float target_xyz[3],
                                    const float pole_xyz_opt[3], uint32_t iterations);
+BaStatus ba_armature_bones(BaScene scene, uint32_t object, uint8_t *out_ptr, size_t out_cap,
+                           size_t *out_len);
+BaStatus ba_armature_bone_matrix(BaScene scene, uint32_t object, const char *bone, float frame,
+                                 float *out_mat3x4);
+BaStatus ba_object_parent_bone(BaScene scene, uint32_t object, uint32_t target, const char *bone);
+BaStatus ba_armature_put(BaScene scene, uint32_t object, const BaBoneDef *bones, size_t bone_count,
+                         const uint8_t *names, size_t names_len);
+BaStatus ba_armature_key_bones(BaScene scene, uint32_t object, const char *layer, uint32_t mode,
+                               const float *frames, size_t frame_count, const uint8_t *bone_names,
+                               size_t bone_names_len, size_t bone_count, const float *quats_xyzw,
+                               const float *locations_opt);
+BaStatus ba_armature_add_ik(BaScene scene, uint32_t object, const char *bone, uint32_t target,
+                            const char *subtarget_opt, uint32_t pole_target,
+                            const char *pole_subtarget_opt, float pole_angle, uint32_t chain_len,
+                            uint32_t iterations);
 
 const BaHostApi *ba_host_api(void);
 typedef int32_t (*BaBloodEntryFn)(const BaHostApi *api, BaScene scene);

@@ -1,0 +1,528 @@
+namespace test_ext
+
+// Pure-Blood native extension fixture for the Baku ba-ext ABI v3 (ba_ext_init_blood).
+// Generic 5-hook parametric box extension "baku.test_ext": zero C, zero headers, zero JSON.
+
+pub const ABI_BLOOD: u32 = 3u32
+pub const OK: i32 = 0i32
+pub const ERR_INVALID_ARG: i32 = 1i32
+pub const ERR_INVALID_HANDLE: i32 = 2i32
+pub const ERR_BUFFER_TOO_SMALL: i32 = 3i32
+pub const ERR_IO: i32 = 4i32
+pub const ERR_ENGINE: i32 = 5i32
+pub const ERR_VALIDATION: i32 = 7i32
+pub const ERR_NOT_FOUND: i32 = 8i32
+
+pub const TBOX_MAGIC: u32 = 0x584F4254u32
+pub const TBOX_BYTES: u64 = 20u64
+pub const MAGIC_PANEL_V2: u32 = 0x324E5042u32
+pub const MAGIC_OVERLAY_V1: u32 = 0x31564F42u32
+pub const MAGIC_EVAL_V2: u32 = 0x32564542u32
+pub const MAGIC_OVERLAY_EVT_V1: u32 = 0x31455642u32
+
+pub const EVAL_OUTPUTS_MESH: u32 = 1u32
+pub const OP_MUTATES_SCENE: u32 = 1u32
+pub const OP_DETERMINISTIC: u32 = 2u32
+pub const OP_UNDOABLE: u32 = 4u32
+pub const PANEL_CTRL_SLIDER_F32: u8 = 0u8
+pub const PANEL_CTRL_ACTION_BTN: u8 = 7u8
+pub const PANEL_BIND_SLOT_OFFSET: u8 = 0u8
+pub const PANEL_BIND_OP_CALL: u8 = 2u8
+pub const OVERLAY_PRIM_HANDLE: u8 = 4u8
+
+pub extern service HostRaw {
+    @indirect fn lookup(fp: u64, name: [u8]) -> u64;
+    @indirect fn reg_meta(fp: u64, reg_ctx: u64, ext_id: [u8], version: [u8], name: [u8], summary: [u8], ext_ctx: u64) -> i32;
+    @indirect fn reg_shutdown(fp: u64, reg_ctx: u64, shutdown: u64) -> i32;
+    @indirect fn reg_op(fp: u64, reg_ctx: u64, name: [u8], doc: [u8], req_schema_tag: u32, resp_schema_tag: u32, flags: u32, call: u64) -> i32;
+    @indirect fn reg_slot(fp: u64, reg_ctx: u64, slot_id: [u8], magic: u32, version: u32, byte_size: u32, default_bytes: u64, validate: u64, blend: u64) -> i32;
+    @indirect fn reg_eval(fp: u64, reg_ctx: u64, eval_id: [u8], slot_id: [u8], flags: u32, eval: u64) -> i32;
+    @indirect fn reg_panel(fp: u64, reg_ctx: u64, panel_id: [u8], title: [u8], slot_id: [u8], flags: u32, build_panel: u64) -> i32;
+    @indirect fn reg_overlay(fp: u64, reg_ctx: u64, overlay_id: [u8], slot_id: [u8], flags: u32, build_overlay: u64, on_event: u64) -> i32;
+    @indirect fn buf_clear(fp: u64, buf: u64) -> i32;
+    @indirect fn buf_len(fp: u64, buf: u64) -> u64;
+    @indirect fn buf_cap(fp: u64, buf: u64) -> u64;
+    @indirect fn buf_reserve(fp: u64, buf: u64, min_cap: u64) -> i32;
+    @indirect fn buf_write(fp: u64, buf: u64, data: [u8]) -> i32;
+    @indirect fn buf_patch(fp: u64, buf: u64, offset: u64, data: [u8]) -> i32;
+}
+
+pub extern service SelfSyms {
+    @c_symbol("tex_shutdown")
+    fn shutdown_sym() -> std.ffi.CFn<fn(u64)>;
+    @c_symbol("tex_op_spawn")
+    fn op_spawn_sym() -> std.ffi.CFn<fn(u64, u64, [u8], u64) -> i32>;
+    @c_symbol("tex_slot_default")
+    fn slot_default_sym() -> std.ffi.CFn<fn(u64, u64) -> i32>;
+    @c_symbol("tex_slot_validate")
+    fn slot_validate_sym() -> std.ffi.CFn<fn(u64, [u8]) -> i32>;
+    @c_symbol("tex_slot_blend")
+    fn slot_blend_sym() -> std.ffi.CFn<fn(u64, [u8], [u8], f32, u64) -> i32>;
+    @c_symbol("tex_eval")
+    fn eval_sym() -> std.ffi.CFn<fn(u64, [u8], f32, [u8], u64) -> i32>;
+    @c_symbol("tex_panel_build")
+    fn panel_build_sym() -> std.ffi.CFn<fn(u64, [u8], u64) -> i32>;
+    @c_symbol("tex_overlay_build")
+    fn overlay_build_sym() -> std.ffi.CFn<fn(u64, [u8], f32, u64) -> i32>;
+    @c_symbol("tex_overlay_event")
+    fn overlay_event_sym() -> std.ffi.CFn<fn(u64, [u8], [u8], u64) -> i32>;
+}
+
+@derive(Copy)
+pub struct Addrs {
+    pub buf_clear: u64
+    pub buf_len: u64
+    pub buf_cap: u64
+    pub buf_reserve: u64
+    pub buf_write: u64
+    pub buf_patch: u64
+}
+
+pub struct ExtBox {
+    pub addrs: Addrs
+}
+
+@derive(Copy)
+struct TBox {
+    w: f32
+    h: f32
+    d: f32
+    bevel: f32
+}
+
+priv fn drop_ext(move b: ExtBox) {
+    let _ = b
+}
+
+priv fn push_f32(mut v: Vec<u8>, x: f32) {
+    v.push_u32_le(std.f32.to_bits(x))
+}
+
+priv fn push_str(mut v: Vec<u8>, s: str) {
+    v.push_u32_le(s.len().to_u32())
+    v.push_str(s)
+}
+
+priv fn load_f32(s: [u8], off: u64) -> f32 {
+    std.f32.from_bits(std.bytes.load_u32_le(s, off))
+}
+
+priv fn lookup_addr(host_lookup: u64, name: str) -> u64 needs { HostRaw, std.Unsafe } {
+    let nb = std.bytes.of_str(name)
+    HostRaw.lookup(host_lookup, nb.view_of())
+}
+
+priv fn box_addrs(ctx: u64) -> Option<Addrs> {
+    loop (tries: u64 = 0u64) {
+        let got = std.hot.try_with_box<ExtBox, Addrs>(ctx, |b| -> Addrs { b.addrs })
+        if got is .Some(a) {
+            return .Some(a)
+        }
+        if tries >= 10000000u64 {
+            return .None
+        }
+        continue(tries + 1u64)
+    }
+}
+
+priv fn out_clear_write(addrs: Addrs, out: u64, data: [u8]) -> i32 needs { HostRaw, std.Unsafe } {
+    let st = HostRaw.buf_clear(addrs.buf_clear, out)
+    if st != OK {
+        return st
+    }
+    HostRaw.buf_write(addrs.buf_write, out, data)
+}
+
+priv fn default_box() -> TBox {
+    TBox { w: 1.0f32, h: 1.0f32, d: 1.0f32, bevel: 0.05f32 }
+}
+
+priv fn parse_state(slot: [u8]) -> Option<TBox> {
+    if slot.len() != TBOX_BYTES {
+        return .None
+    }
+    if std.bytes.load_u32_le(slot, 0u64) != TBOX_MAGIC {
+        return .None
+    }
+    let w = load_f32(slot, 4u64)
+    let h = load_f32(slot, 8u64)
+    let d = load_f32(slot, 12u64)
+    let bevel = load_f32(slot, 16u64)
+    if !std.f32.is_finite(w) || !std.f32.is_finite(h) || !std.f32.is_finite(d) || !std.f32.is_finite(bevel) {
+        return .None
+    }
+    if w <= 0.0f32 || h <= 0.0f32 || d <= 0.0f32 || bevel < 0.0f32 {
+        return .None
+    }
+    .Some(TBox { w: w, h: h, d: d, bevel: bevel })
+}
+
+priv fn write_box(mut v: Vec<u8>, st: TBox) {
+    v.push_u32_le(TBOX_MAGIC)
+    push_f32(mut v, st.w)
+    push_f32(mut v, st.h)
+    push_f32(mut v, st.d)
+    push_f32(mut v, st.bevel)
+}
+
+priv fn init_impl(abi_version: u32, assets_dir: [u8], host_lookup: u64, reg_ctx: u64) -> i32 needs { HostRaw, SelfSyms, std.Unsafe } {
+    let _ = assets_dir
+    if abi_version != ABI_BLOOD {
+        return ERR_INVALID_ARG
+    }
+    let f_meta = lookup_addr(host_lookup, "ba_ext_reg_meta")
+    let f_shutdown = lookup_addr(host_lookup, "ba_ext_reg_shutdown")
+    let f_op = lookup_addr(host_lookup, "ba_ext_reg_op")
+    let f_slot = lookup_addr(host_lookup, "ba_ext_reg_slot")
+    let f_eval = lookup_addr(host_lookup, "ba_ext_reg_eval")
+    let f_panel = lookup_addr(host_lookup, "ba_ext_reg_panel")
+    let f_overlay = lookup_addr(host_lookup, "ba_ext_reg_overlay")
+    let a = Addrs {
+        buf_clear: lookup_addr(host_lookup, "ba_ext_buf_clear")
+        buf_len: lookup_addr(host_lookup, "ba_ext_buf_len")
+        buf_cap: lookup_addr(host_lookup, "ba_ext_buf_cap")
+        buf_reserve: lookup_addr(host_lookup, "ba_ext_buf_reserve")
+        buf_write: lookup_addr(host_lookup, "ba_ext_buf_write")
+        buf_patch: lookup_addr(host_lookup, "ba_ext_buf_patch")
+    }
+    if f_meta == 0u64 || f_shutdown == 0u64 || f_op == 0u64 || f_slot == 0u64 || f_eval == 0u64 || f_panel == 0u64 || f_overlay == 0u64 {
+        return ERR_INVALID_ARG
+    }
+    if a.buf_clear == 0u64 || a.buf_len == 0u64 || a.buf_cap == 0u64 || a.buf_reserve == 0u64 || a.buf_write == 0u64 || a.buf_patch == 0u64 {
+        return ERR_INVALID_ARG
+    }
+
+    let s = std.hot.try_box_new_shared<ExtBox>(ExtBox { addrs: a })
+    let h = 0u64
+    match move s {
+        .Ok(v) => { h = v },
+        .Err(b) => {
+            drop_ext(move b)
+            return ERR_ENGINE
+        }
+    }
+    if h == 0u64 {
+        return ERR_ENGINE
+    }
+
+    let st_meta = HostRaw.reg_meta(f_meta, reg_ctx, "baku.test_ext", "1.0.0", "Generic Test Box Extension", "Minimal 5-hook native extension proving zero domain hardcoding in Baku host.", h)
+    if st_meta != OK {
+        if std.hot.try_box_into_inner<ExtBox>(h) is .Some(b) {
+            drop_ext(move b)
+        }
+        return st_meta
+    }
+    let st_shutdown = HostRaw.reg_shutdown(f_shutdown, reg_ctx, SelfSyms.shutdown_sym().raw())
+    if st_shutdown != OK {
+        if std.hot.try_box_into_inner<ExtBox>(h) is .Some(b) {
+            drop_ext(move b)
+        }
+        return st_shutdown
+    }
+    let op_flags = OP_MUTATES_SCENE | OP_DETERMINISTIC | OP_UNDOABLE
+    let st = HostRaw.reg_op(f_op, reg_ctx, "baku.test_ext.spawn", "Spawn or validate parametric box state", TBOX_MAGIC, TBOX_MAGIC, op_flags, SelfSyms.op_spawn_sym().raw())
+    if st != OK { return st }
+    let st = HostRaw.reg_slot(f_slot, reg_ctx, "baku.test_ext.box.v1", TBOX_MAGIC, 1u32, 20u32, SelfSyms.slot_default_sym().raw(), SelfSyms.slot_validate_sym().raw(), SelfSyms.slot_blend_sym().raw())
+    if st != OK { return st }
+    let st = HostRaw.reg_eval(f_eval, reg_ctx, "baku.test_ext.eval", "baku.test_ext.box.v1", EVAL_OUTPUTS_MESH, SelfSyms.eval_sym().raw())
+    if st != OK { return st }
+    let st = HostRaw.reg_panel(f_panel, reg_ctx, "baku.test_ext.panel", "Parametric Box", "baku.test_ext.box.v1", 0u32, SelfSyms.panel_build_sym().raw())
+    if st != OK { return st }
+    let st = HostRaw.reg_overlay(f_overlay, reg_ctx, "baku.test_ext.overlay", "baku.test_ext.box.v1", 0u32, SelfSyms.overlay_build_sym().raw(), SelfSyms.overlay_event_sym().raw())
+    if st != OK { return st }
+    OK
+}
+
+@export("ba_ext_init_blood")
+pub fn ba_ext_init_blood(abi_version: u32, assets_dir: [u8], host_lookup: u64, reg_ctx: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { HostRaw, SelfSyms } {
+            init_impl(abi_version, assets_dir, host_lookup, reg_ctx)
+        }
+    }
+}
+
+@export("tex_shutdown")
+pub fn tex_shutdown(ctx: u64) {
+    let got = std.hot.try_box_into_inner<ExtBox>(ctx)
+    match move got {
+        .Some(b) => { drop_ext(move b) },
+        .None => ()
+    }
+}
+
+priv fn op_spawn_impl(ctx: u64, scene: u64, req: [u8], out: u64) -> i32 needs { HostRaw, std.Unsafe } {
+    let _ = scene
+    let a = box_addrs(ctx) ?? return ERR_INVALID_HANDLE
+    let st = if req.len() == TBOX_BYTES {
+        match parse_state(req) {
+            .Some(s) => s,
+            .None => return ERR_VALIDATION
+        }
+    } else if req.len() != 0u64 {
+        return ERR_INVALID_ARG
+    } else {
+        default_box()
+    }
+    let payload = Vec.new<u8>()
+    write_box(mut payload, st)
+    out_clear_write(a, out, payload.view_of())
+}
+
+@export("tex_op_spawn")
+pub fn tex_op_spawn(ctx: u64, scene: u64, req: [u8], out: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { HostRaw } {
+            op_spawn_impl(ctx, scene, req, out)
+        }
+    }
+}
+
+priv fn slot_default_impl(ctx: u64, out: u64) -> i32 needs { HostRaw, std.Unsafe } {
+    let a = box_addrs(ctx) ?? return ERR_INVALID_HANDLE
+    let payload = Vec.new<u8>()
+    write_box(mut payload, default_box())
+    out_clear_write(a, out, payload.view_of())
+}
+
+@export("tex_slot_default")
+pub fn tex_slot_default(ctx: u64, out: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { HostRaw } {
+            slot_default_impl(ctx, out)
+        }
+    }
+}
+
+priv fn slot_validate_impl(bytes: [u8]) -> i32 {
+    if parse_state(bytes) is .None {
+        return ERR_VALIDATION
+    }
+    OK
+}
+
+@export("tex_slot_validate")
+pub fn tex_slot_validate(ctx: u64, bytes: [u8]) -> i32 {
+    let _ = ctx
+    slot_validate_impl(bytes)
+}
+
+priv fn slot_blend_impl(a: [u8], b: [u8], t: f32, out: u64, ctx: u64) -> i32 needs { HostRaw, std.Unsafe } {
+    let addrs = box_addrs(ctx) ?? return ERR_INVALID_HANDLE
+    let sa = match parse_state(a) {
+        .Some(v) => v,
+        .None => return ERR_VALIDATION
+    }
+    let sb = match parse_state(b) {
+        .Some(v) => v,
+        .None => return ERR_VALIDATION
+    }
+    let res = TBox {
+        w: sa.w + (sb.w - sa.w) * t
+        h: sa.h + (sb.h - sa.h) * t
+        d: sa.d + (sb.d - sa.d) * t
+        bevel: sa.bevel + (sb.bevel - sa.bevel) * t
+    }
+    let payload = Vec.new<u8>()
+    write_box(mut payload, res)
+    out_clear_write(addrs, out, payload.view_of())
+}
+
+@export("tex_slot_blend")
+pub fn tex_slot_blend(ctx: u64, a: [u8], b: [u8], t: f32, out: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { HostRaw } {
+            slot_blend_impl(a, b, t, out, ctx)
+        }
+    }
+}
+
+priv fn eval_box_impl(ctx: u64, slot: [u8], frame: f32, inputs: [u8], out: u64) -> i32 needs { HostRaw, std.Unsafe } {
+    let _ = inputs
+    let addrs = box_addrs(ctx) ?? return ERR_INVALID_HANDLE
+    let st = match parse_state(slot) {
+        .Some(v) => v,
+        .None => return ERR_VALIDATION
+    }
+    let hx = st.w * 0.5f32
+    let hy = st.d * 0.5f32
+    let hz = st.h * 0.5f32 + frame * 0.01f32
+    let payload = Vec.new<u8>()
+    payload.push_u32_le(MAGIC_EVAL_V2)
+    payload.push_u16_le(2u16)
+    payload.push_u16_le(EVAL_OUTPUTS_MESH.to_u16())
+    payload.push_u64_le(5000u64)
+    payload.push_u16_le(1u16)
+    payload.push_u16_le(0u16)
+    payload.push_u32_le(0u32)
+    payload.push_u32_le(0u32)
+    push_str(mut payload, "TestBox")
+    payload.push_u32_le(8u32)
+    payload.push_u32_le(12u32)
+    payload.push_byte(0u8)
+    payload.push_byte(0u8)
+    payload.push_byte(0u8)
+    payload.push_byte(229u8)
+    payload.push_byte(72u8)
+    payload.push_byte(77u8)
+    payload.push_byte(255u8)
+    push_f32(mut payload, 0.35f32)
+    push_f32(mut payload, 0.0f32)
+    let verts: [[f32; 3]; 8] = [
+        [-hx, -hy, -hz], [hx, -hy, -hz], [hx, hy, -hz], [-hx, hy, -hz],
+        [-hx, -hy, hz], [hx, -hy, hz], [hx, hy, hz], [-hx, hy, hz]
+    ]
+    for v in verts {
+        push_f32(mut payload, v[0])
+        push_f32(mut payload, v[1])
+        push_f32(mut payload, v[2])
+    }
+    let tris: [[u32; 3]; 12] = [
+        [0u32, 2u32, 1u32], [0u32, 3u32, 2u32], [4u32, 5u32, 6u32], [4u32, 6u32, 7u32],
+        [0u32, 1u32, 5u32], [0u32, 5u32, 4u32], [2u32, 3u32, 7u32], [2u32, 7u32, 6u32],
+        [0u32, 4u32, 7u32], [0u32, 7u32, 3u32], [1u32, 2u32, 6u32], [1u32, 6u32, 5u32]
+    ]
+    for tri in tris {
+        payload.push_u32_le(tri[0])
+        payload.push_u32_le(tri[1])
+        payload.push_u32_le(tri[2])
+    }
+    out_clear_write(addrs, out, payload.view_of())
+}
+
+@export("tex_eval")
+pub fn tex_eval(ctx: u64, slot: [u8], frame: f32, inputs: [u8], out: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { HostRaw } {
+            eval_box_impl(ctx, slot, frame, inputs, out)
+        }
+    }
+}
+
+priv fn panel_build_impl(ctx: u64, slot: [u8], out: u64) -> i32 needs { HostRaw, std.Unsafe } {
+    let addrs = box_addrs(ctx) ?? return ERR_INVALID_HANDLE
+    let st = if slot.len() == TBOX_BYTES {
+        match parse_state(slot) {
+            .Some(v) => v,
+            .None => return ERR_VALIDATION
+        }
+    } else {
+        default_box()
+    }
+    let p = Vec.new<u8>()
+    p.push_u32_le(MAGIC_PANEL_V2)
+    p.push_u16_le(2u16)
+    p.push_u16_le(0u16)
+    push_str(mut p, "baku.test_ext.panel")
+    push_str(mut p, "Parametric Box")
+    push_str(mut p, "baku.test_ext.box.v1")
+    p.push_u16_le(1u16)
+    push_str(mut p, "Geometry")
+    p.push_u16_le(1u16)
+    push_str(mut p, "dims")
+    push_str(mut p, "Dimensions")
+    p.push_byte(0u8)
+    p.push_byte(0u8)
+    p.push_u16_le(2u16)
+    p.push_byte(PANEL_CTRL_SLIDER_F32)
+    push_str(mut p, "width")
+    push_str(mut p, "Width")
+    p.push_byte(PANEL_BIND_SLOT_OFFSET)
+    p.push_u32_le(4u32)
+    p.push_u32_le(0u32)
+    push_str(mut p, "")
+    push_f32(mut p, 0.1f32)
+    push_f32(mut p, 10.0f32)
+    push_f32(mut p, 0.05f32)
+    push_f32(mut p, 1.0f32)
+    push_f32(mut p, st.w)
+    push_str(mut p, "m")
+    p.push_byte(PANEL_CTRL_ACTION_BTN)
+    push_str(mut p, "spawn_btn")
+    push_str(mut p, "Respawn Box")
+    p.push_byte(PANEL_BIND_OP_CALL)
+    p.push_u32_le(0u32)
+    p.push_u32_le(0u32)
+    push_str(mut p, "baku.test_ext.spawn")
+    p.push_u32_le(0u32)
+    out_clear_write(addrs, out, p.view_of())
+}
+
+@export("tex_panel_build")
+pub fn tex_panel_build(ctx: u64, slot: [u8], out: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { HostRaw } {
+            panel_build_impl(ctx, slot, out)
+        }
+    }
+}
+
+priv fn overlay_build_impl(ctx: u64, slot: [u8], frame: f32, out: u64) -> i32 needs { HostRaw, std.Unsafe } {
+    let _ = frame
+    let addrs = box_addrs(ctx) ?? return ERR_INVALID_HANDLE
+    let st = if slot.len() == TBOX_BYTES {
+        match parse_state(slot) {
+            .Some(v) => v,
+            .None => return ERR_VALIDATION
+        }
+    } else {
+        default_box()
+    }
+    let p = Vec.new<u8>()
+    p.push_u32_le(MAGIC_OVERLAY_V1)
+    p.push_u16_le(1u16)
+    p.push_u16_le(0u16)
+    push_str(mut p, "baku.test_ext.overlay")
+    p.push_u32_le(1u32)
+    p.push_byte(OVERLAY_PRIM_HANDLE)
+    p.push_u32_le(1u32)
+    p.push_u32_le(0xFFE5484Du32)
+    push_f32(mut p, 0.08f32)
+    push_str(mut p, "width_handle")
+    p.push_u32_le(1u32)
+    push_f32(mut p, st.w * 0.5f32)
+    push_f32(mut p, 0.0f32)
+    push_f32(mut p, 0.0f32)
+    out_clear_write(addrs, out, p.view_of())
+}
+
+@export("tex_overlay_build")
+pub fn tex_overlay_build(ctx: u64, slot: [u8], frame: f32, out: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { HostRaw } {
+            overlay_build_impl(ctx, slot, frame, out)
+        }
+    }
+}
+
+priv fn overlay_event_impl(ctx: u64, slot: [u8], event: [u8], out: u64) -> i32 needs { HostRaw, std.Unsafe } {
+    let addrs = box_addrs(ctx) ?? return ERR_INVALID_HANDLE
+    let st = match parse_state(slot) {
+        .Some(v) => v,
+        .None => return ERR_VALIDATION
+    }
+    if event.len() < 40u64 {
+        return ERR_INVALID_ARG
+    }
+    if std.bytes.load_u32_le(event, 0u64) != MAGIC_OVERLAY_EVT_V1 {
+        return ERR_VALIDATION
+    }
+    let dx = std.f32.from_bits(std.bytes.load_u32_le(event, 24u64))
+    let next_w = st.w + dx * 2.0f32
+    if next_w < 0.1f32 {
+        next_w = 0.1f32
+    }
+    let res = TBox { w: next_w, h: st.h, d: st.d, bevel: st.bevel }
+    let payload = Vec.new<u8>()
+    write_box(mut payload, res)
+    out_clear_write(addrs, out, payload.view_of())
+}
+
+@export("tex_overlay_event")
+pub fn tex_overlay_event(ctx: u64, slot: [u8], event: [u8], out: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { HostRaw } {
+            overlay_event_impl(ctx, slot, event, out)
+        }
+    }
+}

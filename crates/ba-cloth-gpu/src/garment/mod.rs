@@ -19,6 +19,7 @@ mod cloth_contact;
 mod cloth_contact_test;
 mod coarse;
 mod fabrics;
+pub mod folds;
 #[cfg(test)]
 mod geometry;
 mod gpu;

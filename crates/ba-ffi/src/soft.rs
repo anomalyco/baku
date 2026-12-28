@@ -5,7 +5,7 @@ use ba_cloth_gpu::{
     Point, Settings,
     softbody::{Cage, Material, Reinforcement, SoftSolver, layer, skin},
 };
-pub use layer::{Layer as BaSoftLayer, Response as BaSoftResponse};
+pub use layer::{BA_SOFT_REQUIRE_GPU, Layer as BaSoftLayer, Response as BaSoftResponse};
 pub use skin::{Capsule as BaSoftCapsule, Constraint as BaSoftConstraint};
 
 /// # Safety
@@ -82,8 +82,12 @@ pub unsafe extern "C" fn ba_soft_step_raw(
         }
         let c = input.as_ref();
         let dst = pointer(out)?;
-        if c.frames == 0 || c.nodes == 0 || c.force_cpu > 1 {
+        if c.frames == 0 || c.nodes == 0 || c.force_cpu > BA_SOFT_REQUIRE_GPU {
             return Err(invalid("soft frame dimensions or backend"));
+        }
+        let require_gpu = c.force_cpu == BA_SOFT_REQUIRE_GPU;
+        if require_gpu && !ba_fluid_gpu::gpu_context::gpu_available() {
+            return Err(engine("soft GPU backend required but unavailable"));
         }
         let rest = slice(c.rest, c.nodes)?;
         let initial = if c.initial.is_null() {
@@ -141,9 +145,15 @@ pub unsafe extern "C" fn ba_soft_step_raw(
             &body[..c.collider_points],
             faces,
             layers,
-            c.force_cpu != 0,
+            c.force_cpu == layer::BA_SOFT_FORCE_CPU,
         )
-        .map_err(|e| invalid(&e))?;
+        .map_err(|e| {
+            if require_gpu && gpu_soft_failure(&e) {
+                engine(&e)
+            } else {
+                invalid(&e)
+            }
+        })?;
         // Batch frames up to the solver's capture window so the GPU stays
         // resident across frames instead of stalling on a readback per frame.
         let window = solver.capacity().max(1);
@@ -186,7 +196,7 @@ pub unsafe extern "C" fn ba_soft_layer_raw(
 ) -> BaStatus {
     boundary(|| unsafe {
         let dst = pointer(out)?;
-        if force_cpu > 1 {
+        if force_cpu > BA_SOFT_REQUIRE_GPU {
             return Err(invalid("soft backend"));
         }
         let params = slice(cells, count)?;
@@ -196,8 +206,7 @@ pub unsafe extern "C" fn ba_soft_layer_raw(
                 .checked_mul(samples)
                 .ok_or_else(|| invalid("soft loads overflow"))?,
         )?;
-        let result =
-            layer::solve_checked(params, input, force_cpu != 0).map_err(map_layer_error)?;
+        let result = layer::solve_checked_mode(params, input, force_cpu).map_err(map_layer_error)?;
         dst.as_ptr()
             .copy_from_nonoverlapping(result.as_ptr(), count);
         Ok(())
@@ -209,6 +218,41 @@ fn map_layer_error(err: layer::LayerError) -> Failure {
         layer::LayerError::InvalidInput(msg) => invalid(msg),
         layer::LayerError::Runtime(msg) => engine(msg),
     }
+}
+
+// Separate GPU/backend failures from input validation errors when a caller
+// explicitly requires the GPU on the tetrahedral soft path.
+fn gpu_soft_failure(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    let input = [
+        "invalid soft-body",
+        "invalid barycentric",
+        "invalid fibre",
+        "fibre compliance",
+        "one reinforcement",
+        "tetrahedron index",
+        "degenerate rest",
+        "orphan or invalid",
+        "collider too large",
+        "invalid collider",
+        "invalid mobile",
+        "invalid soft-body material",
+    ];
+    if input.iter().any(|tag| lower.contains(tag)) {
+        return false;
+    }
+    [
+        "gpu",
+        "vulkan",
+        "adapter",
+        "device",
+        "context",
+        "vram",
+        "out of memory",
+        "allocation",
+    ]
+    .iter()
+    .any(|tag| lower.contains(tag))
 }
 
 #[cfg(test)]
@@ -252,7 +296,11 @@ mod tests {
 
         unsafe {
             assert_eq!(
-                ba_soft_layer_raw(&ok, 1, loads.as_ptr(), loads.len(), 2, &mut out),
+                ba_soft_layer_raw(&ok, 1, loads.as_ptr(), loads.len(), 3, &mut out),
+                BaStatus::InvalidArgument
+            );
+            assert_eq!(
+                ba_soft_layer_raw(&bad, 1, loads.as_ptr(), loads.len(), BA_SOFT_REQUIRE_GPU, &mut out),
                 BaStatus::InvalidArgument
             );
             assert_eq!(
@@ -290,6 +338,30 @@ mod tests {
             }
             for (a, c) in auto_out.velocity.iter().zip(cpu_out.velocity) {
                 assert!((a - c).abs() < 1e-5, "auto={auto_out:?} cpu={cpu_out:?}");
+            }
+
+            let mut gpu_out = zero_response();
+            let gpu_status = ba_soft_layer_raw(
+                &ok,
+                1,
+                loads.as_ptr(),
+                loads.len(),
+                BA_SOFT_REQUIRE_GPU,
+                &mut gpu_out,
+            );
+            if ba_fluid_gpu::gpu_context::gpu_available() {
+                assert_eq!(gpu_status, BaStatus::Ok);
+                for (a, c) in gpu_out.motion.iter().zip(cpu_out.motion) {
+                    assert!((a - c).abs() < 1e-5, "gpu={gpu_out:?} cpu={cpu_out:?}");
+                }
+                for (a, c) in gpu_out.unload.iter().zip(cpu_out.unload) {
+                    assert!((a - c).abs() < 1e-5, "gpu={gpu_out:?} cpu={cpu_out:?}");
+                }
+                for (a, c) in gpu_out.velocity.iter().zip(cpu_out.velocity) {
+                    assert!((a - c).abs() < 1e-5, "gpu={gpu_out:?} cpu={cpu_out:?}");
+                }
+            } else {
+                assert_eq!(gpu_status, BaStatus::Engine);
             }
         }
     }

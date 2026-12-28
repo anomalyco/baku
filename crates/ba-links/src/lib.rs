@@ -24,11 +24,12 @@ pub use solid::{SolidError, SolidProps, invert_symmetric_3x3, signed_volume, sol
 use band::BandMatrix;
 use bvh::{ClosestHit, ColliderBvh};
 use contact::{
-    Contact, ContactQuery, friction_energy, friction_grad_hess, normal_energy, normal_grad_hess,
-    outer3, query_point_contacts,
+    Contact, ContactQuery, friction_energy, friction_grad_hess, nearest_capsule_chain_points,
+    normal_energy, normal_grad_hess, outer3, query_point_contacts,
 };
 use glam::{DMat3, DQuat, DVec3};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
+use std::ops::Range;
 use std::time::Instant;
 use thiserror::Error;
 
@@ -40,6 +41,7 @@ pub const LINK_SURFACE: u32 = 3;
 pub const JOINT_POINT: u32 = 0;
 pub const JOINT_HINGE: u32 = 1;
 pub const JOINT_WELD: u32 = 2;
+pub const JOINT_CONE: u32 = 3;
 
 /// Static-to-sliding friction velocity threshold (m/s).
 const FRICTION_EPS_V: f64 = 1e-4;
@@ -135,6 +137,16 @@ pub struct LinksJoint {
     pub damping: f32,
 }
 
+/// Named body-body contact pair (`BaLinksPair`, 16 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LinksPair {
+    pub a: u32,
+    pub b: u32,
+    /// `[static, kinetic]` friction coefficients for this pair.
+    pub friction: [f32; 2],
+}
+
 /// Animated triangle-mesh collider descriptor (`BaLinksCollider`, 40 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -201,6 +213,7 @@ pub struct LinksStats {
 const _: () = assert!(size_of::<LinksRod>() == 64);
 const _: () = assert!(size_of::<LinksBody>() == 80);
 const _: () = assert!(size_of::<LinksJoint>() == 84);
+const _: () = assert!(size_of::<LinksPair>() == 16);
 const _: () = assert!(size_of::<LinksCollider>() == 40);
 const _: () = assert!(size_of::<LinksStep>() == 40);
 const _: () = assert!(size_of::<LinksStats>() == 32);
@@ -298,6 +311,31 @@ struct ActiveBodyContact {
     contact: Contact,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ActivePairContact {
+    /// Index into `Island::pairs`.
+    slot: usize,
+    /// Local island body index, or `usize::MAX` for a kinematic body.
+    local_a: usize,
+    local_b: usize,
+    global_a: usize,
+    global_b: usize,
+    /// Body-local offsets from COM of the nearest centerline points.
+    ra: DVec3,
+    rb: DVec3,
+    /// Unit normal from B's nearest point toward A's nearest point.
+    normal: DVec3,
+    clearance: f64,
+    mu_s: f64,
+    mu_k: f64,
+    lambda_n: f64,
+    stiffness: f64,
+    /// Diagonal Hessian block scale per body (mass-weighted so omitting the
+    /// off-diagonal pair block still moves both bodies with conserved momentum).
+    hess_a: f64,
+    hess_b: f64,
+}
+
 /// One independent connected component of rods and dynamic bodies.
 #[derive(Clone, Debug)]
 struct Island {
@@ -344,6 +382,10 @@ struct Island {
     bw_ang: Vec<DVec3>,
     node_contacts: Vec<ActiveNodeContact>,
     body_contacts: Vec<ActiveBodyContact>,
+    /// Global pair indices whose endpoints touch this island.
+    pairs: Vec<usize>,
+    pair_contacts: Vec<ActivePairContact>,
+    pair_lambda: Vec<f64>,
     scratch_hits: Vec<ClosestHit>,
     scratch_contacts: Vec<Contact>,
     /// Per `(local_node * num_colliders + ci)` cached BVH hint, bridge out dir, lagged lambda_n.
@@ -368,6 +410,7 @@ struct StepCtx<'a> {
     bodies: &'a [BodyState],
     body_points: &'a [[f32; 3]],
     joints: &'a [JointData],
+    pairs: &'a [LinksPair],
     colliders: &'a [LinksCollider],
     bvhs: &'a [ColliderBvh],
     triangles: &'a [[u32; 3]],
@@ -403,6 +446,12 @@ pub struct Links {
     bodies: Vec<BodyState>,
     body_points: Vec<[f32; 3]>,
     joints: Vec<JointData>,
+    pairs: Vec<LinksPair>,
+    node_owner: Vec<usize>,
+    all_edges: Vec<Edge>,
+    rod_edge_ranges: Vec<Range<usize>>,
+    all_bends: Vec<BendStencil>,
+    rod_bend_ranges: Vec<Range<usize>>,
     colliders: Vec<LinksCollider>,
     bvhs: Vec<ColliderBvh>,
     triangles: Vec<[u32; 3]>,
@@ -686,8 +735,11 @@ impl Links {
         // Validate joints.
         let mut joint_data = Vec::with_capacity(joints.len());
         for (ji, j) in joints.iter().enumerate() {
-            if j.kind > JOINT_WELD {
+            if j.kind > JOINT_CONE {
                 return Err(err(format!("joint {ji} has unknown kind {}", j.kind)));
+            }
+            if j.kind == JOINT_CONE && (j.limit[0] < 0.0 || j.limit[1] < 0.0) {
+                return Err(err(format!("joint {ji} cone limits must be non-negative")));
             }
             if !j.compliance.is_finite()
                 || j.compliance < 0.0
@@ -792,6 +844,7 @@ impl Links {
             &rod_bend_ranges,
             &body_states,
             &joint_data,
+            &[],
             colliders.len(),
         );
 
@@ -805,6 +858,12 @@ impl Links {
             bodies: body_states,
             body_points: body_points.to_vec(),
             joints: joint_data,
+            pairs: Vec::new(),
+            node_owner,
+            all_edges,
+            rod_edge_ranges,
+            all_bends,
+            rod_bend_ranges,
             colliders: colliders.to_vec(),
             bvhs,
             triangles: triangles.to_vec(),
@@ -826,9 +885,101 @@ impl Links {
         self.bodies.len()
     }
 
+    /// Set body linear (COM) and angular speeds in world space: `[vx,vy,vz, wx,wy,wz]`
+    /// per body (m/s, rad/s). Kinematic bodies are skipped.
+    pub fn speed(&mut self, speeds: &[[f32; 6]]) -> Result<(), LinksError> {
+        if speeds.len() != self.bodies.len() {
+            return Err(err(format!(
+                "expected {} body speeds, got {}",
+                self.bodies.len(),
+                speeds.len()
+            )));
+        }
+        for (i, s) in speeds.iter().enumerate() {
+            if s.iter().any(|v| !v.is_finite()) {
+                return Err(err(format!("speed body {i} is not finite")));
+            }
+        }
+        for (b, s) in self.bodies.iter_mut().zip(speeds) {
+            if b.kinematic {
+                continue;
+            }
+            b.vel = DVec3::new(s[0] as f64, s[1] as f64, s[2] as f64);
+            b.omega = DVec3::new(s[3] as f64, s[4] as f64, s[5] as f64);
+        }
+        for isl in &mut self.islands {
+            for (li, &gi) in isl.bodies.iter().enumerate() {
+                let s = &speeds[gi];
+                isl.bv[li] = DVec3::new(s[0] as f64, s[1] as f64, s[2] as f64);
+                isl.bw_ang[li] = DVec3::new(s[3] as f64, s[4] as f64, s[5] as f64);
+            }
+        }
+        Ok(())
+    }
+
+    /// Replace the named body-body contact pairs, merging their islands so paired
+    /// bodies are solved together. Only the diagonal Hessian blocks of each body
+    /// are assembled; the off-diagonal pair block is omitted to keep the band narrow.
+    pub fn set_pairs(&mut self, pairs: &[LinksPair]) -> Result<(), LinksError> {
+        let nb = self.bodies.len();
+        let mut seen = HashSet::with_capacity(pairs.len());
+        for (i, p) in pairs.iter().enumerate() {
+            if p.a as usize >= nb || p.b as usize >= nb {
+                return Err(err(format!("pair {i} body index out of bounds")));
+            }
+            if p.a == p.b {
+                return Err(err(format!("pair {i} references body {} twice", p.a)));
+            }
+            if p.friction.iter().any(|&f| !f.is_finite() || f < 0.0) {
+                return Err(err(format!("pair {i} has invalid friction")));
+            }
+            let key = if p.a < p.b { (p.a, p.b) } else { (p.b, p.a) };
+            if !seen.insert(key) {
+                return Err(err(format!("pair {i} duplicates bodies {}-{}", key.0, key.1)));
+            }
+        }
+        if pairs == self.pairs.as_slice() {
+            return Ok(());
+        }
+        self.pairs = pairs.to_vec();
+        self.rebuild_islands();
+        Ok(())
+    }
+
+    fn rebuild_islands(&mut self) {
+        let (islands, node_to_local, body_to_local) = build_islands(
+            &self.rods,
+            &self.node_owner,
+            &self.node_meta,
+            &self.node_pos,
+            &self.node_quat,
+            &self.all_edges,
+            &self.rod_edge_ranges,
+            &self.all_bends,
+            &self.rod_bend_ranges,
+            &self.bodies,
+            &self.joints,
+            &self.pairs,
+            self.colliders.len(),
+        );
+        self.islands = islands;
+        self.node_to_local = node_to_local;
+        self.body_to_local = body_to_local;
+        for isl in &mut self.islands {
+            for (li, &gi) in isl.nodes.iter().enumerate() {
+                isl.v[li] = self.node_vel[gi];
+            }
+            for (li, &gi) in isl.bodies.iter().enumerate() {
+                isl.bv[li] = self.bodies[gi].vel;
+                isl.bw_ang[li] = self.bodies[gi].omega;
+            }
+        }
+    }
+
     /// Set node positions and body poses (`xyz + xyzw` of body origin) at rest,
     /// clearing ALL velocity, contact, and frame-interpolation history so that a
     /// subsequent `step` (especially with `settle != 0`) is strictly history-free.
+    /// Joint rest frames and axes are defined by `new`, not reset by `pose`.
     pub fn pose(&mut self, nodes: &[[f32; 3]], poses: &[[f32; 7]]) -> Result<(), LinksError> {
         if nodes.len() != self.node_count {
             return Err(err(format!(
@@ -898,6 +1049,8 @@ impl Links {
             isl.body_out.fill(DVec3::ZERO);
             isl.body_safe.fill(0.0);
             isl.body_lambda.fill(0.0);
+            isl.pair_lambda.fill(0.0);
+            isl.pair_contacts.clear();
             isl.joint_prev_c.fill(DVec3::ZERO);
         }
         Ok(())
@@ -994,6 +1147,7 @@ impl Links {
                 isl.body_safe.fill(0.0);
                 isl.node_lambda.fill(0.0);
                 isl.body_lambda.fill(0.0);
+                isl.pair_lambda.fill(0.0);
                 isl.joint_prev_c.fill(DVec3::ZERO);
             }
         }
@@ -1020,6 +1174,7 @@ impl Links {
             bodies: &self.bodies,
             body_points: &self.body_points,
             joints: &self.joints,
+            pairs: &self.pairs,
             colliders: &self.colliders,
             bvhs: &self.bvhs,
             triangles: &self.triangles,
@@ -1358,7 +1513,7 @@ impl Island {
             if max_step < tol {
                 // On the first iteration, if we had newly-penetrating contacts with zero
                 // lagged friction, update lambda_n once and do one more solve.
-                if !reseeded_friction && self.seed_new_friction() {
+                if !reseeded_friction && self.seed_new_friction(ctx) {
                     reseeded_friction = true;
                     continue;
                 }
@@ -1404,13 +1559,17 @@ impl Island {
 
             // Seed lagged friction once ONLY after normal contact has settled (never from
             // an unconverged huge initial penetration, and never re-project every pass).
-            if !reseeded_friction && max_step * alpha < 1e-4 && self.seed_new_friction() {
+            if !reseeded_friction && max_step * alpha < 1e-4 && self.seed_new_friction(ctx) {
                 reseeded_friction = true;
                 continue;
             }
             // If a node jumped far during the first Newton step (e.g. fast collider or stiff pull),
             // refresh the contact set once.
-            if iter == 1 && !redetected && !ctx.colliders.is_empty() && max_step * alpha > 0.005 {
+            if iter == 1
+                && !redetected
+                && (!ctx.colliders.is_empty() || !self.pairs.is_empty())
+                && max_step * alpha > 0.005
+            {
                 redetected = true;
                 self.detect_contacts(ctx, h, alpha0, alpha1);
             }
@@ -1423,6 +1582,7 @@ impl Island {
         let nc = ctx.colliders.len();
         self.node_lambda.fill(0.0);
         self.body_lambda.fill(0.0);
+        self.pair_lambda.fill(0.0);
         let mut max_pen = 0.0f64;
         let mut active_contacts = 0u32;
         for ac in &self.node_contacts {
@@ -1447,6 +1607,29 @@ impl Island {
                     max_pen = pen;
                 }
                 self.body_lambda[ac.pt_slot * nc + ac.contact.collider] += ac.contact.stiffness * pen;
+                active_contacts += 1;
+            }
+        }
+        for ac in &self.pair_contacts {
+            let pa = if ac.local_a != usize::MAX {
+                self.bx[ac.local_a] + self.bq[ac.local_a] * ac.ra
+            } else {
+                let b = &ctx.bodies[ac.global_a];
+                b.com_pos + b.rot * ac.ra
+            };
+            let pb = if ac.local_b != usize::MAX {
+                self.bx[ac.local_b] + self.bq[ac.local_b] * ac.rb
+            } else {
+                let b = &ctx.bodies[ac.global_b];
+                b.com_pos + b.rot * ac.rb
+            };
+            let gap = (pa - pb).dot(ac.normal) - ac.clearance;
+            if gap < 0.0 {
+                let pen = -gap;
+                if pen > max_pen {
+                    max_pen = pen;
+                }
+                self.pair_lambda[ac.slot] = ac.stiffness * pen;
                 active_contacts += 1;
             }
         }
@@ -1481,7 +1664,7 @@ impl Island {
         }
     }
 
-    fn seed_new_friction(&mut self) -> bool {
+    fn seed_new_friction(&mut self, ctx: &StepCtx<'_>) -> bool {
         let mut changed = false;
         for ac in &mut self.node_contacts {
             if ac.contact.mu_s > 0.0 && ac.contact.lambda_n == 0.0 {
@@ -1503,12 +1686,35 @@ impl Island {
                 }
             }
         }
+        for ac in &mut self.pair_contacts {
+            if ac.mu_s > 0.0 && ac.lambda_n == 0.0 {
+                let pa = if ac.local_a != usize::MAX {
+                    self.bx[ac.local_a] + self.bq[ac.local_a] * ac.ra
+                } else {
+                    let b = &ctx.bodies[ac.global_a];
+                    b.com_pos + b.rot * ac.ra
+                };
+                let pb = if ac.local_b != usize::MAX {
+                    self.bx[ac.local_b] + self.bq[ac.local_b] * ac.rb
+                } else {
+                    let b = &ctx.bodies[ac.global_b];
+                    b.com_pos + b.rot * ac.rb
+                };
+                let gap = (pa - pb).dot(ac.normal) - ac.clearance;
+                if gap < 0.0 {
+                    ac.lambda_n = ac.stiffness * (-gap);
+                    changed = true;
+                }
+            }
+        }
         changed
     }
 
     fn detect_contacts(&mut self, ctx: &StepCtx<'_>, h: f64, alpha0: f32, alpha1: f32) {
         self.node_contacts.clear();
         self.body_contacts.clear();
+        self.pair_contacts.clear();
+        self.detect_pair_contacts(ctx, h);
         let nc = ctx.colliders.len();
         if nc == 0 {
             return;
@@ -1625,6 +1831,131 @@ impl Island {
                     });
                 }
             }
+        }
+    }
+
+    fn detect_pair_contacts(&mut self, ctx: &StepCtx<'_>, h: f64) {
+        let inv_h2 = 1.0 / (h * h);
+        for (slot, &gpi) in self.pairs.iter().enumerate() {
+            let pair = &ctx.pairs[gpi];
+            let ga = pair.a as usize;
+            let gb = pair.b as usize;
+            let ba = &ctx.bodies[ga];
+            let bb = &ctx.bodies[gb];
+            let la = ctx.body_to_local[ga];
+            let lb = ctx.body_to_local[gb];
+            if la == usize::MAX && lb == usize::MAX {
+                continue;
+            }
+            let (bx_a, bq_a, bx_a_prev, bq_a_prev) = if la != usize::MAX {
+                (
+                    self.bx[la],
+                    self.bq[la],
+                    self.bx_prev[la],
+                    self.bq_prev[la],
+                )
+            } else {
+                (ba.com_pos, ba.rot, ba.com_pos, ba.rot)
+            };
+            let (bx_b, bq_b, bx_b_prev, bq_b_prev) = if lb != usize::MAX {
+                (
+                    self.bx[lb],
+                    self.bq[lb],
+                    self.bx_prev[lb],
+                    self.bq_prev[lb],
+                )
+            } else {
+                (bb.com_pos, bb.rot, bb.com_pos, bb.rot)
+            };
+            let collect = |b: &BodyState,
+                           bx: DVec3,
+                           bq: DQuat,
+                           bx_prev: DVec3,
+                           bq_prev: DQuat|
+             -> (Vec<DVec3>, f64) {
+                let pc = b.desc.point_count as usize;
+                let fp = b.desc.first_point as usize;
+                let count = pc.max(1);
+                let mut pts = Vec::with_capacity(count);
+                let mut max_disp = 0.0f64;
+                for k in 0..count {
+                    let local_r = if pc == 0 {
+                        DVec3::ZERO
+                    } else {
+                        let p = ctx.body_points[fp + k];
+                        DVec3::new(p[0] as f64, p[1] as f64, p[2] as f64) - b.local_com
+                    };
+                    let wp = bx + bq * local_r;
+                    let wp_prev = bx_prev + bq_prev * local_r;
+                    max_disp = max_disp.max((wp - wp_prev).length());
+                    pts.push(wp);
+                }
+                (pts, max_disp)
+            };
+            let (pts_a, disp_a) = collect(ba, bx_a, bq_a, bx_a_prev, bq_a_prev);
+            let (pts_b, disp_b) = collect(bb, bx_b, bq_b, bx_b_prev, bq_b_prev);
+            let Some((wa, wb, dist)) = nearest_capsule_chain_points(&pts_a, &pts_b) else {
+                continue;
+            };
+            let radius_a = ba.desc.radius as f64;
+            let radius_b = bb.desc.radius as f64;
+            let clearance = radius_a + radius_b;
+            let gap = dist - clearance;
+            let margin =
+                disp_a + disp_b + (radius_a.max(radius_b) * 0.5).max(1e-3);
+            if gap > margin {
+                continue;
+            }
+            let normal = if dist > 1e-12 {
+                (wa - wb) / dist
+            } else {
+                (bx_a - bx_b).try_normalize().unwrap_or(DVec3::Z)
+            };
+            let ra = bq_a.conjugate() * (wa - bx_a);
+            let rb = bq_b.conjugate() * (wb - bx_b);
+            let (m_eff, scale_a, scale_b) = match (la != usize::MAX, lb != usize::MAX) {
+                (true, true) => {
+                    let ma = ba.mass;
+                    let mb = bb.mass;
+                    if ma + mb > 1e-12 {
+                        let me = ma * mb / (ma + mb);
+                        (me, ma / me, mb / me)
+                    } else {
+                        (0.0, 0.0, 0.0)
+                    }
+                }
+                (true, false) => (ba.mass, 1.0, 0.0),
+                (false, true) => (bb.mass, 0.0, 1.0),
+                (false, false) => continue,
+            };
+            if m_eff <= 0.0 {
+                continue;
+            }
+            let k_c = (1e4 * m_eff * inv_h2).clamp(1e5, 1e9);
+            let mu_s = pair.friction[0] as f64;
+            let mu_k = if pair.friction[1] > 0.0 {
+                pair.friction[1] as f64
+            } else {
+                mu_s
+            };
+            let lagged = self.pair_lambda[slot];
+            self.pair_contacts.push(ActivePairContact {
+                slot,
+                local_a: la,
+                local_b: lb,
+                global_a: ga,
+                global_b: gb,
+                ra,
+                rb,
+                normal,
+                clearance,
+                mu_s,
+                mu_k,
+                lambda_n: lagged,
+                stiffness: k_c,
+                hess_a: scale_a,
+                hess_b: scale_b,
+            });
         }
     }
 
@@ -1855,7 +2186,7 @@ impl Island {
             }
         }
 
-        // 5. Joints (POINT, HINGE + limits, WELD).
+        // 5. Joints (POINT, HINGE + limits, WELD, CONE + swing/twist limits).
         for (lji, &gji) in self.joints.iter().enumerate() {
             let jd = &ctx.joints[gji];
             let j = &jd.desc;
@@ -1938,6 +2269,51 @@ impl Island {
                         outer3(ua, ua) * kd,
                     );
                 }
+            } else if j.kind == JOINT_CONE {
+                let ua = (qa * jd.axis_a).normalize_or_zero();
+                let ub = (qb * jd.axis_b).normalize_or_zero();
+                let max_swing = j.limit[0] as f64;
+                if max_swing < std::f64::consts::PI {
+                    let theta = ua.dot(ub).clamp(-1.0, 1.0).acos();
+                    if theta > max_swing {
+                        let viol = theta - max_swing;
+                        energy += 0.5 * k_ang * viol * viol;
+                        let n = ua
+                            .cross(ub)
+                            .try_normalize()
+                            .unwrap_or_else(|| any_perp(ua));
+                        add_rot_constraint(
+                            &mut self.mat,
+                            &mut self.grad,
+                            da.1,
+                            db.1,
+                            n * (k_ang * viol),
+                            outer3(n, n) * k_ang,
+                        );
+                    }
+                }
+                let max_twist = j.limit[1] as f64;
+                if max_twist < std::f64::consts::PI {
+                    let (phi, g_twist) = cone_twist_angle_grad(qa, qb, jd.axis_a);
+                    let viol = if phi > max_twist {
+                        phi - max_twist
+                    } else if phi < -max_twist {
+                        phi + max_twist
+                    } else {
+                        0.0
+                    };
+                    if viol != 0.0 {
+                        energy += 0.5 * k_ang * viol * viol;
+                        add_rot_constraint(
+                            &mut self.mat,
+                            &mut self.grad,
+                            da.1,
+                            db.1,
+                            g_twist * (k_ang * viol),
+                            outer3(g_twist, g_twist) * k_ang,
+                        );
+                    }
+                }
             } else if j.kind == JOINT_WELD {
                 if da.1.is_some() || db.1.is_some() {
                     let q_target = qa * jd.q_rel0;
@@ -2004,6 +2380,122 @@ impl Island {
             if let Some((gf, hf)) = friction_grad_hess(&ac.contact, p, p_prev, eps_u, f_drive) {
                 energy += friction_energy(&ac.contact, p, p_prev, eps_u);
                 add_body_point_gh(&mut self.mat, &mut self.grad, dof, s, gf, hf);
+            }
+        }
+
+        // 8. Pair contacts (normal + lagged Coulomb friction), diagonal Hessian blocks only.
+        for ac in &self.pair_contacts {
+            let pa = if ac.local_a != usize::MAX {
+                self.bx[ac.local_a] + self.bq[ac.local_a] * ac.ra
+            } else {
+                let b = &ctx.bodies[ac.global_a];
+                b.com_pos + b.rot * ac.ra
+            };
+            let pb = if ac.local_b != usize::MAX {
+                self.bx[ac.local_b] + self.bq[ac.local_b] * ac.rb
+            } else {
+                let b = &ctx.bodies[ac.global_b];
+                b.com_pos + b.rot * ac.rb
+            };
+            let pa_prev = if ac.local_a != usize::MAX {
+                self.bx_prev[ac.local_a] + self.bq_prev[ac.local_a] * ac.ra
+            } else {
+                let b = &ctx.bodies[ac.global_a];
+                b.com_pos + b.rot * ac.ra
+            };
+            let pb_prev = if ac.local_b != usize::MAX {
+                self.bx_prev[ac.local_b] + self.bq_prev[ac.local_b] * ac.rb
+            } else {
+                let b = &ctx.bodies[ac.global_b];
+                b.com_pos + b.rot * ac.rb
+            };
+            let r_rel = pa - pb;
+            let gap = r_rel.dot(ac.normal) - ac.clearance;
+            if gap < 0.0 {
+                energy += 0.5 * ac.stiffness * gap * gap;
+                let g = ac.normal * (ac.stiffness * gap);
+                let hm = outer3(ac.normal, ac.normal);
+                if ac.local_a != usize::MAX {
+                    let ra = self.bq[ac.local_a] * ac.ra;
+                    let sa = skew(ra);
+                    let dof = self.body_dof[ac.local_a];
+                    add_body_point_gh(
+                        &mut self.mat,
+                        &mut self.grad,
+                        dof,
+                        sa,
+                        g,
+                        hm * (ac.stiffness * ac.hess_a),
+                    );
+                }
+                if ac.local_b != usize::MAX {
+                    let rb = self.bq[ac.local_b] * ac.rb;
+                    let sb = skew(rb);
+                    let dof = self.body_dof[ac.local_b];
+                    add_body_point_gh(
+                        &mut self.mat,
+                        &mut self.grad,
+                        dof,
+                        sb,
+                        -g,
+                        hm * (ac.stiffness * ac.hess_b),
+                    );
+                }
+            }
+            let syn = Contact {
+                point: DVec3::ZERO,
+                normal: ac.normal,
+                clearance: 0.0,
+                disp: DVec3::ZERO,
+                mu_s: ac.mu_s,
+                mu_k: ac.mu_k,
+                lambda_n: ac.lambda_n,
+                collider: 0,
+                tri: 0,
+                stiffness: ac.stiffness,
+            };
+            let ga = if ac.local_a != usize::MAX {
+                let d = self.body_dof[ac.local_a];
+                DVec3::new(self.grad[d], self.grad[d + 1], self.grad[d + 2])
+            } else {
+                DVec3::ZERO
+            };
+            let gb = if ac.local_b != usize::MAX {
+                let d = self.body_dof[ac.local_b];
+                DVec3::new(self.grad[d], self.grad[d + 1], self.grad[d + 2])
+            } else {
+                DVec3::ZERO
+            };
+            let f_drive = -(ga - gb);
+            let r_prev = pa_prev - pb_prev;
+            if let Some((gf, hf)) = friction_grad_hess(&syn, r_rel, r_prev, eps_u, f_drive) {
+                energy += friction_energy(&syn, r_rel, r_prev, eps_u);
+                if ac.local_a != usize::MAX {
+                    let ra = self.bq[ac.local_a] * ac.ra;
+                    let sa = skew(ra);
+                    let dof = self.body_dof[ac.local_a];
+                    add_body_point_gh(
+                        &mut self.mat,
+                        &mut self.grad,
+                        dof,
+                        sa,
+                        gf,
+                        hf * ac.hess_a,
+                    );
+                }
+                if ac.local_b != usize::MAX {
+                    let rb = self.bq[ac.local_b] * ac.rb;
+                    let sb = skew(rb);
+                    let dof = self.body_dof[ac.local_b];
+                    add_body_point_gh(
+                        &mut self.mat,
+                        &mut self.grad,
+                        dof,
+                        sb,
+                        -gf,
+                        hf * ac.hess_b,
+                    );
+                }
             }
         }
 
@@ -2111,6 +2603,29 @@ impl Island {
                     let dphi = ua.dot(dth_b - dth_a);
                     energy += 0.5 * (j.damping as f64) * inv_h * dphi * dphi;
                 }
+            } else if j.kind == JOINT_CONE {
+                let ua = (qa * jd.axis_a).normalize_or_zero();
+                let ub = (qb * jd.axis_b).normalize_or_zero();
+                let max_swing = j.limit[0] as f64;
+                if max_swing < std::f64::consts::PI {
+                    let theta = ua.dot(ub).clamp(-1.0, 1.0).acos();
+                    if theta > max_swing {
+                        let viol = theta - max_swing;
+                        energy += 0.5 * k_ang * viol * viol;
+                    }
+                }
+                let max_twist = j.limit[1] as f64;
+                if max_twist < std::f64::consts::PI {
+                    let phi = cone_twist_angle(qa, qb, jd.axis_a);
+                    let viol = if phi > max_twist {
+                        phi - max_twist
+                    } else if phi < -max_twist {
+                        phi + max_twist
+                    } else {
+                        0.0
+                    };
+                    energy += 0.5 * k_ang * viol * viol;
+                }
             } else if j.kind == JOINT_WELD {
                 let da = self.endpoint_dofs(ctx, j.a_kind, j.a);
                 let db = self.endpoint_dofs(ctx, j.b_kind, j.b);
@@ -2141,6 +2656,51 @@ impl Island {
             let p_prev = self.bx_prev[li] + self.bq_prev[li] * ac.local_r;
             energy += normal_energy(&ac.contact, p);
             energy += friction_energy(&ac.contact, p, p_prev, eps_u);
+        }
+        for ac in &self.pair_contacts {
+            let pa = if ac.local_a != usize::MAX {
+                self.bx_try[ac.local_a] + self.bq_try[ac.local_a] * ac.ra
+            } else {
+                let b = &ctx.bodies[ac.global_a];
+                b.com_pos + b.rot * ac.ra
+            };
+            let pb = if ac.local_b != usize::MAX {
+                self.bx_try[ac.local_b] + self.bq_try[ac.local_b] * ac.rb
+            } else {
+                let b = &ctx.bodies[ac.global_b];
+                b.com_pos + b.rot * ac.rb
+            };
+            let pa_prev = if ac.local_a != usize::MAX {
+                self.bx_prev[ac.local_a] + self.bq_prev[ac.local_a] * ac.ra
+            } else {
+                let b = &ctx.bodies[ac.global_a];
+                b.com_pos + b.rot * ac.ra
+            };
+            let pb_prev = if ac.local_b != usize::MAX {
+                self.bx_prev[ac.local_b] + self.bq_prev[ac.local_b] * ac.rb
+            } else {
+                let b = &ctx.bodies[ac.global_b];
+                b.com_pos + b.rot * ac.rb
+            };
+            let r_rel = pa - pb;
+            let gap = r_rel.dot(ac.normal) - ac.clearance;
+            if gap < 0.0 {
+                energy += 0.5 * ac.stiffness * gap * gap;
+            }
+            let syn = Contact {
+                point: DVec3::ZERO,
+                normal: ac.normal,
+                clearance: 0.0,
+                disp: DVec3::ZERO,
+                mu_s: ac.mu_s,
+                mu_k: ac.mu_k,
+                lambda_n: ac.lambda_n,
+                collider: 0,
+                tri: 0,
+                stiffness: ac.stiffness,
+            };
+            let r_prev = pa_prev - pb_prev;
+            energy += friction_energy(&syn, r_rel, r_prev, eps_u);
         }
         energy
     }
@@ -2339,6 +2899,40 @@ fn hinge_angle(qa: DQuat, qb: DQuat, ua: DVec3, ref_a: DVec3, ref_b: DVec3) -> f
     sin_p.atan2(cos_p)
 }
 
+/// Twist angle of the relative rotation `qa^{-1} qb` about `axis_a` via
+/// swing-twist decomposition (radians, shortest signed representation).
+#[inline]
+fn cone_twist_angle(qa: DQuat, qb: DQuat, axis_a: DVec3) -> f64 {
+    let mut q = (qa.conjugate() * qb).normalize();
+    if q.w < 0.0 {
+        q = -q;
+    }
+    let p = DVec3::new(q.x, q.y, q.z).dot(axis_a);
+    2.0 * p.atan2(q.w)
+}
+
+/// Twist angle plus its exact world-space gradient with respect to relative
+/// incremental rotation `dth_b - dth_a`.
+#[inline]
+fn cone_twist_angle_grad(qa: DQuat, qb: DQuat, axis_a: DVec3) -> (f64, DVec3) {
+    let mut q = (qa.conjugate() * qb).normalize();
+    if q.w < 0.0 {
+        q = -q;
+    }
+    let v = DVec3::new(q.x, q.y, q.z);
+    let w = q.w;
+    let p = v.dot(axis_a);
+    let phi = 2.0 * p.atan2(w);
+    let s = v - axis_a * p;
+    let d = w * w + p * p;
+    let g_local = if d > 1e-24 {
+        axis_a + (s * p + s.cross(axis_a) * w) / d
+    } else {
+        axis_a
+    };
+    (phi, qa * g_local)
+}
+
 #[inline]
 fn quat_exp(v: DVec3) -> DQuat {
     let ang = v.length();
@@ -2455,6 +3049,7 @@ fn build_islands(
     rod_bend_ranges: &[std::ops::Range<usize>],
     bodies: &[BodyState],
     joints: &[JointData],
+    pairs: &[LinksPair],
     num_colliders: usize,
 ) -> (Vec<Island>, Vec<usize>, Vec<usize>) {
     let nr = rods.len();
@@ -2494,11 +3089,25 @@ fn build_islands(
             union(&mut parent, a, b);
         }
     }
+    let body_entity = |bi: u32| -> Option<usize> {
+        let i = bi as usize;
+        if bodies[i].kinematic {
+            None
+        } else {
+            Some(nr + i)
+        }
+    };
+    for p in pairs {
+        if let (Some(a), Some(b)) = (body_entity(p.a), body_entity(p.b)) {
+            union(&mut parent, a, b);
+        }
+    }
 
     let mut comp_id = vec![usize::MAX; total];
     let mut comp_rods: Vec<Vec<usize>> = Vec::new();
     let mut comp_bodies: Vec<Vec<usize>> = Vec::new();
     let mut comp_joints: Vec<Vec<usize>> = Vec::new();
+    let mut comp_pairs: Vec<Vec<usize>> = Vec::new();
     for ri in 0..nr {
         let r = find(&mut parent, ri);
         if comp_id[r] == usize::MAX {
@@ -2506,6 +3115,7 @@ fn build_islands(
             comp_rods.push(Vec::new());
             comp_bodies.push(Vec::new());
             comp_joints.push(Vec::new());
+            comp_pairs.push(Vec::new());
         }
         comp_rods[comp_id[r]].push(ri);
     }
@@ -2519,6 +3129,7 @@ fn build_islands(
             comp_rods.push(Vec::new());
             comp_bodies.push(Vec::new());
             comp_joints.push(Vec::new());
+            comp_pairs.push(Vec::new());
         }
         comp_bodies[comp_id[r]].push(bi);
     }
@@ -2530,6 +3141,15 @@ fn build_islands(
             comp_joints[comp_id[r]].push(ji);
         }
     }
+    for (pi, p) in pairs.iter().enumerate() {
+        let e = body_entity(p.a).or_else(|| body_entity(p.b));
+        if let Some(ent) = e {
+            let r = find(&mut parent, ent);
+            if comp_id[r] != usize::MAX {
+                comp_pairs[comp_id[r]].push(pi);
+            }
+        }
+    }
 
     let mut node_to_local = vec![usize::MAX; node_pos.len()];
     let mut body_to_local = vec![usize::MAX; nb];
@@ -2539,6 +3159,8 @@ fn build_islands(
         let i_rods = std::mem::take(&mut comp_rods[ci]);
         let i_bodies = std::mem::take(&mut comp_bodies[ci]);
         let i_joints = std::mem::take(&mut comp_joints[ci]);
+        let i_pairs = std::mem::take(&mut comp_pairs[ci]);
+        let npairs = i_pairs.len();
 
         let mut i_nodes = Vec::new();
         for &ri in &i_rods {
@@ -2762,6 +3384,9 @@ fn build_islands(
             bw_ang: vec![DVec3::ZERO; nbd],
             node_contacts: Vec::new(),
             body_contacts: Vec::new(),
+            pairs: i_pairs,
+            pair_contacts: Vec::new(),
+            pair_lambda: vec![0.0; npairs],
             scratch_hits: Vec::new(),
             scratch_contacts: Vec::new(),
             node_hints: vec![u32::MAX; nn * num_colliders],

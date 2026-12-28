@@ -11,7 +11,7 @@
 //!   per-strand root UV / layer / random attributes for Cycles `Principled Hair BSDF`.
 
 use crate::Error;
-use crate::collider::safe_unit;
+use crate::collider::{MeshCollider, clamp_strands_outside_mesh, safe_unit};
 use crate::groom::{Groom, SkinMesh};
 use crate::solver::dispatch_2d;
 use bytemuck::{Pod, Zeroable};
@@ -264,6 +264,39 @@ impl ChildCurves {
     pub fn point_count(&self) -> usize {
         self.points.len()
     }
+
+    /// Clamp all interpolated child strands cleanly outside `skin` (0 under-skin
+    /// points), keeping roots anchored and restoring segment lengths. Returns the
+    /// number of points lifted.
+    pub fn clamp_outside_skin(
+        &mut self,
+        skin: &SkinMesh,
+        clearance: f32,
+        max_depth: f32,
+    ) -> Result<usize, Error> {
+        skin.validate()?;
+        let mesh = MeshCollider::new(skin.positions.clone(), skin.triangles.clone(), false)?;
+        Ok(clamp_strands_outside_mesh(
+            &self.offsets,
+            &mut self.points,
+            &self.radii,
+            &mesh,
+            clearance,
+            max_depth,
+            true,
+            true,
+        ))
+    }
+}
+
+/// Clamp interpolated child strands outside a skin mesh (0 under-skin points).
+pub fn clamp_children_outside_skin(
+    curves: &mut ChildCurves,
+    skin: &SkinMesh,
+    clearance: f32,
+    max_depth: f32,
+) -> Result<usize, Error> {
+    curves.clamp_outside_skin(skin, clearance, max_depth)
 }
 
 #[repr(C)]

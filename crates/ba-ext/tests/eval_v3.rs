@@ -1,39 +1,154 @@
-//! `BEV2` version 3 as the C writers pack it and the host reads it.
+//! `BEV2` version 3 as the pure-Blood writer packs it and the host reads it.
 use ba_ext::eval_v3::{
     ApplyResult, ChannelKind, ChannelValue, EvalDomain, EvalNormals, SimKind, channel_hash,
     decode_apply, decode_eval, decode_library, encode_inputs,
 };
-use ba_ext::native_v2::NativeExtRegistry;
-use std::path::Path;
+use ba_ext::native_v2::{NativeExtRegistry, host_target_triple, target_lib_filenames};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
-fn wire(dir: &Path) -> NativeExtRegistry {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let lib = dir.join(format!(
-        "{}wire.{}",
-        std::env::consts::DLL_PREFIX,
-        std::env::consts::DLL_EXTENSION
-    ));
-    let status = Command::new("cc")
+fn blood_version(path: &Path) -> (u32, u32, u32) {
+    let out = Command::new(path)
+        .arg("--version")
+        .output()
+        .unwrap_or_else(|e| panic!("failed to run {} --version: {e}", path.display()));
+    assert!(
+        out.status.success(),
+        "{} --version failed: {}",
+        path.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text
+        .lines()
+        .find(|l| l.trim_start().starts_with("blood "))
+        .unwrap_or_else(|| panic!("unexpected blood --version output: {text:?}"));
+    let token = line
+        .trim_start_matches("blood")
+        .split_whitespace()
+        .next()
+        .expect("missing version token");
+    let mut parts = token.split('.');
+    let major = parts
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .expect("major version");
+    let minor = parts
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .expect("minor version");
+    let patch = parts
+        .next()
+        .map(|s| s.split(|c: char| !c.is_ascii_digit()).next().unwrap_or(""))
+        .and_then(|s| s.parse::<u32>().ok())
+        .expect("patch version");
+    (major, minor, patch)
+}
+
+fn find_blood() -> Option<PathBuf> {
+    if let Some(explicit) = std::env::var_os("BLOOD_BIN").filter(|v| !v.is_empty()) {
+        let path = PathBuf::from(explicit);
+        assert!(
+            path.is_file(),
+            "BLOOD_BIN points to a missing file: {}",
+            path.display()
+        );
+        let version = blood_version(&path);
+        assert!(
+            version >= (0, 0, 25),
+            "BLOOD_BIN {} is blood {}.{}.{}, require >= 0.0.25",
+            path.display(),
+            version.0,
+            version.1,
+            version.2
+        );
+        return Some(path);
+    }
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let candidate = dir.join(if cfg!(windows) { "blood.exe" } else { "blood" });
+        if candidate.is_file() && blood_version(&candidate) >= (0, 0, 25) {
+            return Some(candidate);
+        }
+    }
+    eprintln!(
+        "skipping pure-Blood evaluator test: blood >= 0.0.25 not found via BLOOD_BIN or PATH"
+    );
+    None
+}
+
+fn copy_dir(src: &Path, dst: &Path) {
+    std::fs::create_dir_all(dst).unwrap();
+    for entry in std::fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let target = dst.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+fn pin_library(path: &Path) {
+    // Blood cdylibs register thread-local destructors; keep a handle mapped so
+    // dropping the registry still runs the extension's shutdown callback without
+    // unmapping TLS destructors.
+    let lib = unsafe { libloading::Library::new(path) }.unwrap();
+    std::mem::forget(lib);
+}
+
+fn wire(blood: &Path, dir: &Path) -> NativeExtRegistry {
+    let root = dir.join("wire_ext");
+    copy_dir(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/wire_ext"),
+        &root,
+    );
+    let target = host_target_triple();
+    let filename = target_lib_filenames("wire", &target)
+        .into_iter()
+        .next()
+        .expect("host target library filename");
+    let lib = root.join("lib").join(&target).join(&filename);
+    std::fs::create_dir_all(lib.parent().unwrap()).unwrap();
+    let output = Command::new(blood)
         .args([
-            "-std=c11", "-shared", "-fPIC", "-O2", "-Wall", "-Wextra", "-Werror", "-I",
+            "--no-color",
+            "build",
+            "wire_ext",
+            "--release",
+            "--emit",
+            "cdylib",
+            "-o",
         ])
-        .arg(root.join("include"))
-        .arg(root.join("testdata/wire_ext.c"))
-        .arg("-o")
         .arg(&lib)
-        .status()
-        .unwrap();
-    assert!(status.success());
+        .current_dir(&root)
+        .env("BLOOD_TOOLCHAIN", "local")
+        .output()
+        .expect("spawn blood build");
+    assert!(
+        output.status.success(),
+        "blood build failed for wire_ext:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(lib.is_file(), "blood build did not produce {}", lib.display());
+    pin_library(&lib);
     let registry = NativeExtRegistry::new();
-    unsafe { registry.load_path(&lib, std::ptr::null()) }.unwrap();
+    unsafe { registry.load_path(&lib) }.unwrap();
     registry
 }
 
 #[test]
-fn every_field_survives_and_an_older_descriptor_loads() {
+fn every_field_survives() {
+    let Some(blood) = find_blood() else {
+        return;
+    };
     let dir = tempfile::tempdir().unwrap();
-    let registry = wire(dir.path());
+    let registry = wire(&blood, dir.path());
     let out = decode_eval(&registry.eval("wire.eval", &[], 0., &[]).unwrap()).unwrap();
     assert_eq!((out.eval_ns, &out.export_blob[..]), (42, &b"blob"[..]));
     assert_eq!(out.metrics, [("vertices".to_owned(), 5.)]);
@@ -78,8 +193,11 @@ fn every_field_survives_and_an_older_descriptor_loads() {
 
 #[test]
 fn a_mask_drops_a_face_and_everything_on_its_corners() {
+    let Some(blood) = find_blood() else {
+        return;
+    };
     let dir = tempfile::tempdir().unwrap();
-    let registry = wire(dir.path());
+    let registry = wire(&blood, dir.path());
     let out = decode_eval(&registry.eval("wire.eval", &[], 1., &[]).unwrap()).unwrap();
     let mesh = &out.meshes[0];
     let topology = mesh.topology.as_ref().unwrap();
@@ -102,8 +220,11 @@ fn a_mask_drops_a_face_and_everything_on_its_corners() {
 
 #[test]
 fn a_resident_topology_is_not_sent_again() {
+    let Some(blood) = find_blood() else {
+        return;
+    };
     let dir = tempfile::tempdir().unwrap();
-    let registry = wire(dir.path());
+    let registry = wire(&blood, dir.path());
     let channel = ChannelValue {
         name_hash: channel_hash("turn"),
         kind: ChannelKind::Quat,
@@ -121,8 +242,11 @@ fn a_resident_topology_is_not_sent_again() {
 
 #[test]
 fn damaged_output_is_an_error_at_every_length() {
+    let Some(blood) = find_blood() else {
+        return;
+    };
     let dir = tempfile::tempdir().unwrap();
-    let registry = wire(dir.path());
+    let registry = wire(&blood, dir.path());
     let good = registry.eval("wire.eval", &[], 1., &[]).unwrap();
     for end in 0..good.len() {
         assert!(decode_eval(&good[..end]).is_err(), "accepted {end} bytes");

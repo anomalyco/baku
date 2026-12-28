@@ -3,8 +3,8 @@
 
 use ba_ext::eval_v3::ChannelKind;
 use ba_ext::native_v2::{
-    BA_EXT_ERR_INVALID_ARG, BA_EXT_ERR_NOT_FOUND, BA_EXT_ERR_VALIDATION, NativeExtError,
-    NativeExtRegistry,
+    BA_EXT_BLOOD_ABI_VERSION, BA_EXT_ERR_INVALID_ARG, BA_EXT_ERR_NOT_FOUND, BA_EXT_ERR_VALIDATION,
+    NativeExtError, NativeExtRegistry,
     OverlayEventV1, PanelControlPayloadV2, decode_eval_v2, decode_overlay_v1, decode_panel_v2,
     encode_overlay_event_v1, host_target_triple, target_lib_filenames,
 };
@@ -213,7 +213,7 @@ fn blood_ext_all_hooks_and_trap_recovery() {
     let fixture = compile_fixture(&blood);
     pin_library(&fixture.lib_path);
     let reg = NativeExtRegistry::new();
-    let info = unsafe { reg.load_path(&fixture.root, std::ptr::null()) }.unwrap();
+    let info = unsafe { reg.load_path(&fixture.root) }.unwrap();
     assert_eq!(info.ext_id, "test.blood_ext");
     assert_eq!(info.version, "1.0.0");
     assert_eq!(info.name, "Pure Blood Test Extension");
@@ -485,24 +485,29 @@ fn blood_ext_all_hooks_and_trap_recovery() {
     )
     .unwrap();
     let reload_reg = NativeExtRegistry::new();
-    unsafe { reload_reg.load_path(&reload_lib, std::ptr::null()) }.unwrap();
+    unsafe { reload_reg.load_path(&reload_lib) }.unwrap();
     let first = reload_reg.call_op("test.blood_ext.counter", 0, &[]).unwrap();
     assert_eq!(parse_u64_le(&first), 1);
     drop(reload_reg);
 }
 
 #[test]
-fn blood_ext_raw_so_loading_and_manifest_abi_rules() {
+fn blood_ext_raw_library_loading_and_manifest_abi_rules() {
     let Some(blood) = find_blood() else {
         return;
     };
     let fixture = compile_fixture(&blood);
     let tmp = tempfile::tempdir().unwrap();
+    let target = host_target_triple();
 
-    // Raw .so loading without extension.toml resolves assets/ beside the library.
+    // Raw shared-library loading without extension.toml resolves assets/ beside the library.
     let raw_root = tmp.path().join("raw");
     std::fs::create_dir_all(raw_root.join("assets")).unwrap();
-    let raw_lib = raw_root.join("libblood_ext.so");
+    let raw_name = target_lib_filenames("blood_ext", &target)
+        .into_iter()
+        .next()
+        .unwrap();
+    let raw_lib = raw_root.join(&raw_name);
     std::fs::copy(&fixture.lib_path, &raw_lib).unwrap();
     pin_library(&raw_lib);
 
@@ -520,7 +525,7 @@ fn blood_ext_raw_so_loading_and_manifest_abi_rules() {
     )
     .unwrap();
     let reg = NativeExtRegistry::new();
-    let info = unsafe { reg.load_path(&raw_lib, std::ptr::null()) }.unwrap();
+    let info = unsafe { reg.load_path(&raw_lib) }.unwrap();
     assert_eq!(
         info.root_dir,
         std::fs::canonicalize(&raw_root).unwrap()
@@ -541,23 +546,9 @@ fn blood_ext_raw_so_loading_and_manifest_abi_rules() {
     assert_eq!(marker, b"blood-ext-marker-v1\n");
     drop(reg);
 
-    // abi_version = 2 manifest also accepts a pure-Blood ba_ext_init_blood library.
+    // abi_version = 2 manifest must be rejected explicitly.
     let compat_root = tmp.path().join("compat");
-    std::fs::create_dir_all(compat_root.join("assets")).unwrap();
-    let target = host_target_triple();
-    let filename = target_lib_filenames("blood_ext", &target)
-        .into_iter()
-        .next()
-        .unwrap();
-    let compat_lib = compat_root.join("lib").join(&target).join(&filename);
-    std::fs::create_dir_all(compat_lib.parent().unwrap()).unwrap();
-    std::fs::copy(&fixture.lib_path, &compat_lib).unwrap();
-    pin_library(&compat_lib);
-    std::fs::copy(
-        fixture.root.join("assets/marker.bin"),
-        compat_root.join("assets/marker.bin"),
-    )
-    .unwrap();
+    std::fs::create_dir_all(&compat_root).unwrap();
     std::fs::write(
         compat_root.join("extension.toml"),
         r#"[extension]
@@ -573,36 +564,76 @@ library = "blood_ext"
     )
     .unwrap();
     let compat_reg = NativeExtRegistry::new();
-    let compat_info = unsafe { compat_reg.load_path(&compat_root, std::ptr::null()) }.unwrap();
-    assert_eq!(compat_info.ext_id, "test.blood_ext");
-    assert_eq!(
-        compat_reg
-            .call_op("test.blood_ext.echo", 0, b"compat")
-            .unwrap(),
-        echo_expected(b"compat")
-    );
-    drop(compat_reg);
+    let err = unsafe { compat_reg.load_path(&compat_root) }.unwrap_err();
+    match err {
+        NativeExtError::AbiMismatch {
+            expected, actual, ..
+        } => {
+            assert_eq!(expected, BA_EXT_BLOOD_ABI_VERSION);
+            assert_eq!(actual, 2);
+        }
+        other => panic!("expected AbiMismatch for abi 2, got {other:?}"),
+    }
 
-    // abi_version = 3 manifest pointing at a legacy-only library must fail explicitly.
+    // abi_version = 3 manifest pointing at a pure-Blood cdylib without ba_ext_init_blood
+    // must fail explicitly with MissingSymbol.
     let legacy_root = tmp.path().join("legacy");
     std::fs::create_dir_all(&legacy_root).unwrap();
-    let include_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("include");
-    let legacy_src = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/test_ext/test_ext.c");
+    let legacy_src = tmp.path().join("legacy_only");
+    std::fs::create_dir_all(legacy_src.join("src")).unwrap();
+    std::fs::write(
+        legacy_src.join("package.blood"),
+        r#"Package {
+    name: "legacy_only"
+    version: "1.0.0"
+    toolchain: "0.0.25"
+    ffi: Ffi { symbols: ["@indirect", "legacy_only_ping"] }
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        legacy_src.join("src/legacy_only.blood"),
+        r#"namespace legacy_only
+
+@export("legacy_only_ping")
+pub fn legacy_only_ping() -> i32 { 7 }
+"#,
+    )
+    .unwrap();
     let legacy_filename = target_lib_filenames("legacy_only", &target)
         .into_iter()
         .next()
         .unwrap();
-    let legacy_lib = legacy_root.join(&legacy_filename);
-    let status = Command::new("cc")
-        .args(["-shared", "-fPIC", "-O2", "-I"])
-        .arg(&include_dir)
-        .arg(&legacy_src)
-        .arg("-o")
+    let legacy_lib = legacy_root.join("lib").join(&target).join(&legacy_filename);
+    std::fs::create_dir_all(legacy_lib.parent().unwrap()).unwrap();
+    let output = Command::new(&blood)
+        .args([
+            "--no-color",
+            "build",
+            "legacy_only",
+            "--release",
+            "--emit",
+            "cdylib",
+            "-o",
+        ])
         .arg(&legacy_lib)
-        .arg("-lm")
-        .status()
-        .expect("invoke cc for legacy-only extension");
-    assert!(status.success());
+        .current_dir(&legacy_src)
+        .env("BLOOD_TOOLCHAIN", "local")
+        .output()
+        .expect("spawn blood build for legacy_only");
+    assert!(
+        output.status.success(),
+        "blood build failed for legacy_only:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        legacy_lib.is_file(),
+        "blood build did not produce {}",
+        legacy_lib.display()
+    );
+    pin_library(&legacy_lib);
     std::fs::write(
         legacy_root.join("extension.toml"),
         r#"[extension]
@@ -618,7 +649,7 @@ library = "legacy_only"
     )
     .unwrap();
     let legacy_reg = NativeExtRegistry::new();
-    let err = unsafe { legacy_reg.load_path(&legacy_root, std::ptr::null()) }.unwrap_err();
+    let err = unsafe { legacy_reg.load_path(&legacy_root) }.unwrap_err();
     match err {
         NativeExtError::MissingSymbol { symbol, .. } => {
             assert_eq!(symbol, "ba_ext_init_blood");

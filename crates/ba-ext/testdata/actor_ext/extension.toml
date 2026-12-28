@@ -7,5 +7,5 @@ summary = "Leaning sphere with strands"
 license = "Apache-2.0"
 
 [native]
-abi_version = 2
+abi_version = 3
 library = "baku_test_actor"

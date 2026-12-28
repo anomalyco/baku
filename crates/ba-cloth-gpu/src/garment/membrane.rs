@@ -235,14 +235,16 @@ impl Membrane {
                 .iter()
                 .zip(&mesh.corners)
                 .map(|(&t, [i, j, k])| {
-                    let mat = cloth.triangle_material[t as usize];
+                    let t = t as usize;
+                    let sliver = cloth.thread_tri.get(t).copied().unwrap_or(false);
+                    let mat = cloth.triangle_material[t];
                     Triangle {
                         corners: i | j << 8 | k << 16 | mat.min(255) << 24,
                         material: mat,
-                        id: t,
-                        pad: 0,
-                        gradients: gradients(&flat[t as usize]),
-                        turns: tension.turns[t as usize],
+                        id: t as u32,
+                        pad: sliver as u32,
+                        gradients: if sliver { [0.; 4] } else { gradients(&flat[t]) },
+                        turns: if sliver { [0.; 3] } else { tension.turns[t] },
                         pad_turns: 0.,
                     }
                 })

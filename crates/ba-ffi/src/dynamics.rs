@@ -2071,7 +2071,7 @@ impl AnyGroomSolver {
         rigid: hair::RigidFrame,
         skin: Option<&hair::SkinMesh>,
     ) -> Result<Self> {
-        Self::new_with_mode(groom, settings, rigid, skin, false)
+        Self::new_with_mode(groom, settings, rigid, skin, false, false)
     }
 
     pub(crate) fn new_with_mode(
@@ -2080,7 +2080,19 @@ impl AnyGroomSolver {
         rigid: hair::RigidFrame,
         skin: Option<&hair::SkinMesh>,
         force_cpu: bool,
+        require_gpu: bool,
     ) -> Result<Self> {
+        if require_gpu {
+            if !ba_fluid_gpu::gpu_context::gpu_available() {
+                return Err(engine("BA_HAIR_RAW_REQUIRE_GPU: GPU solver unavailable"));
+            }
+            let gpu = ba_fluid_gpu::gpu_context::GpuContext::acquire().map_err(|e| {
+                engine(format!("BA_HAIR_RAW_REQUIRE_GPU: GPU unavailable: {e}"))
+            })?;
+            let s = hair::GroomSolver::new(&gpu.device, &gpu.queue, groom, settings, rigid, skin)
+                .map_err(engine)?;
+            return Ok(Self::Gpu(Box::new(s)));
+        }
         if !force_cpu
             && ba_fluid_gpu::gpu_context::gpu_available()
             && let Ok(gpu) = ba_fluid_gpu::gpu_context::GpuContext::acquire()
@@ -2567,6 +2579,15 @@ pub const BA_HAIR_RAW_FORCE_CPU: u32 = 1 << 0;
 /// Flag for [`BaHairRawInput::flags`]: in [`ba_hair_settle_raw`], compute only
 /// the (contact-aware) inverse-gravity `out_rest_darboux` without running settle steps.
 pub const BA_HAIR_RAW_REST_ONLY: u32 = 1 << 1;
+/// Flag for [`BaHairRawInput::flags`]: automatically include the skin mesh
+/// (`skin_verts` / `skin_tris`) in the collider set and clamp all hair points
+/// outside the skin surface (roots kept, segment lengths preserved) as a final
+/// post-pass on [`ba_hair_settle_raw`] and [`ba_hair_step_raw`].
+pub const BA_HAIR_RAW_SKIN_COLLIDE: u32 = 1 << 2;
+/// Flag for [`BaHairRawInput::flags`]: require the wgpu GPU solver
+/// ([`hair::GroomSolver`]); return a [`BaStatus::Engine`] error if GPU is
+/// unavailable instead of silently falling back to the CPU solver.
+pub const BA_HAIR_RAW_REQUIRE_GPU: u32 = 1 << 3;
 
 /// Scene-free raw buffer descriptor for [`ba_hair_settle_raw`], [`ba_hair_step_raw`],
 /// and [`ba_fur_children_raw`]. Callable from native v2 extensions inside `eval()`
@@ -2741,9 +2762,224 @@ struct ParsedRawHair {
     curr_rigid: hair::RigidFrame,
     skin_init: Option<hair::SkinMesh>,
     skin_curr: Option<hair::SkinMesh>,
+    skin_clamp: Option<hair::MeshCollider>,
     colliders: hair::Colliders,
     force_cpu: bool,
     rest_only: bool,
+    skin_collide: bool,
+    require_gpu: bool,
+}
+
+#[derive(Clone, Copy)]
+struct StrandAabb {
+    lo: [f32; 3],
+    hi: [f32; 3],
+}
+
+impl StrandAabb {
+    fn from_point_sets(sets: &[&[[f32; 3]]]) -> Option<Self> {
+        let mut lo = [f32::INFINITY; 3];
+        let mut hi = [f32::NEG_INFINITY; 3];
+        let mut any = false;
+        for set in sets {
+            for p in *set {
+                if p.iter().all(|v| v.is_finite()) {
+                    any = true;
+                    for k in 0..3 {
+                        lo[k] = lo[k].min(p[k]);
+                        hi[k] = hi[k].max(p[k]);
+                    }
+                }
+            }
+        }
+        any.then_some(Self { lo, hi })
+    }
+
+    fn inflated(self, margin: f32) -> Self {
+        let m = margin.max(0.0);
+        Self {
+            lo: [self.lo[0] - m, self.lo[1] - m, self.lo[2] - m],
+            hi: [self.hi[0] + m, self.hi[1] + m, self.hi[2] + m],
+        }
+    }
+
+    fn overlaps(&self, lo: [f32; 3], hi: [f32; 3]) -> bool {
+        lo[0] <= self.hi[0]
+            && lo[1] <= self.hi[1]
+            && lo[2] <= self.hi[2]
+            && hi[0] >= self.lo[0]
+            && hi[1] >= self.lo[1]
+            && hi[2] >= self.lo[2]
+    }
+}
+
+enum RawCullMode {
+    None,
+    Settle {
+        gravity: [f32; 3],
+        dt: f32,
+        steps: u32,
+        contact_radius: f32,
+    },
+    Step {
+        gravity: [f32; 3],
+        dt: f32,
+        frames: u32,
+        contact_radius: f32,
+    },
+}
+
+fn max_strand_extent(offsets: &[u32], points: &[[f32; 3]]) -> f32 {
+    let mut best = 0.0f32;
+    for pair in offsets.windows(2) {
+        let a = pair[0] as usize;
+        let b = pair[1] as usize;
+        let mut len = 0.0f32;
+        for i in a + 1..b.min(points.len()) {
+            let p0 = points[i - 1];
+            let p1 = points[i];
+            let d = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+            len += (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        }
+        best = best.max(len);
+    }
+    best
+}
+
+fn raw_cull_aabb(
+    mode: RawCullMode,
+    offsets: &[u32],
+    rest: &[[f32; 3]],
+    rest_world: Option<&[[f32; 3]]>,
+    initial: Option<&[[f32; 3]]>,
+    velocities: Option<&[[f32; 3]]>,
+    radii: &[f32],
+) -> Option<StrandAabb> {
+    if matches!(mode, RawCullMode::None) {
+        return None;
+    }
+    let mut sets: Vec<&[[f32; 3]]> = vec![rest];
+    if let Some(world) = rest_world {
+        sets.push(world);
+    }
+    if let Some(init) = initial {
+        sets.push(init);
+    }
+    let aabb = StrandAabb::from_point_sets(&sets)?;
+    let max_len = max_strand_extent(offsets, rest).max(
+        initial.map_or(0.0, |p| max_strand_extent(offsets, p)),
+    );
+    let base = max_len.clamp(0.10, 0.25) + 0.15;
+    let max_r = radii
+        .iter()
+        .copied()
+        .filter(|r| r.is_finite())
+        .fold(0.0f32, f32::max);
+    let max_vel = velocities.map_or(0.0, |vs| {
+        vs.iter()
+            .map(|v| {
+                let x = if v[0].is_finite() { v[0] } else { 0.0 };
+                let y = if v[1].is_finite() { v[1] } else { 0.0 };
+                let z = if v[2].is_finite() { v[2] } else { 0.0 };
+                (x * x + y * y + z * z).sqrt()
+            })
+            .fold(0.0f32, f32::max)
+    });
+    let gravity_accel = |g: [f32; 3]| {
+        let x = if g[0].is_finite() { g[0] } else { 0.0 };
+        let y = if g[1].is_finite() { g[1] } else { 0.0 };
+        let z = if g[2].is_finite() { g[2] } else { 0.0 };
+        (x * x + y * y + z * z).sqrt()
+    };
+    let margin = match mode {
+        RawCullMode::None => return None,
+        RawCullMode::Settle {
+            gravity,
+            dt,
+            steps,
+            contact_radius,
+        } => {
+            let t = dt.max(0.0) * steps as f32;
+            let drop = (0.5 * gravity_accel(gravity) * t * t).min(0.5);
+            base + max_r + contact_radius + drop
+        }
+        RawCullMode::Step {
+            gravity,
+            dt,
+            frames,
+            contact_radius,
+        } => {
+            let t = dt.max(0.0) * frames as f32;
+            let drop = (0.5 * gravity_accel(gravity) * t * t).min(0.5);
+            base + max_r + contact_radius + (max_vel * t).min(2.0) + drop
+        }
+    };
+    Some(aabb.inflated(margin))
+}
+
+struct CulledMesh {
+    prev: Vec<[f32; 3]>,
+    curr: Vec<[f32; 3]>,
+    tris: Vec<[u32; 3]>,
+    flags: Vec<u32>,
+}
+
+fn cull_and_compact_mesh(
+    prev: Vec<[f32; 3]>,
+    curr: Vec<[f32; 3]>,
+    tris: Vec<[u32; 3]>,
+    flags: Vec<u32>,
+    bounds: Option<&StrandAabb>,
+) -> Result<CulledMesh> {
+    if prev.len() != curr.len() || flags.len() != tris.len() {
+        return Err(invalid("mesh collider buffer length mismatch"));
+    }
+    let vlen = curr.len();
+    let mut remap = vec![u32::MAX; vlen];
+    let mut out = CulledMesh {
+        prev: Vec::new(),
+        curr: Vec::new(),
+        tris: Vec::with_capacity(tris.len()),
+        flags: Vec::with_capacity(flags.len()),
+    };
+    for (&t, &f) in tris.iter().zip(&flags) {
+        let idx = [t[0] as usize, t[1] as usize, t[2] as usize];
+        if idx[0] >= vlen || idx[1] >= vlen || idx[2] >= vlen {
+            return Err(invalid("mesh collider triangle index out of bounds"));
+        }
+        if idx[0] == idx[1] || idx[1] == idx[2] || idx[0] == idx[2] {
+            continue;
+        }
+        if let Some(bounds) = bounds {
+            let mut lo = [f32::INFINITY; 3];
+            let mut hi = [f32::NEG_INFINITY; 3];
+            for &i in &idx {
+                for p in [prev[i], curr[i]] {
+                    for k in 0..3 {
+                        lo[k] = lo[k].min(p[k]);
+                        hi[k] = hi[k].max(p[k]);
+                    }
+                }
+            }
+            if !bounds.overlaps(lo, hi) {
+                continue;
+            }
+        }
+        let mut ni = [0u32; 3];
+        for (slot, &old) in idx.iter().enumerate() {
+            if remap[old] == u32::MAX {
+                let mapped = u32::try_from(out.curr.len())
+                    .map_err(|_| invalid("mesh collider vertex overflow"))?;
+                remap[old] = mapped;
+                out.prev.push(prev[old]);
+                out.curr.push(curr[old]);
+            }
+            ni[slot] = remap[old];
+        }
+        out.tris.push(ni);
+        out.flags.push(f);
+    }
+    Ok(out)
 }
 
 unsafe fn parse_rigid_opt(ptr: *const f32) -> Result<Option<hair::RigidFrame>> {
@@ -2759,9 +2995,19 @@ unsafe fn parse_rigid_opt(ptr: *const f32) -> Result<Option<hair::RigidFrame>> {
     Ok(Some(rf))
 }
 
-unsafe fn parse_raw_hair(raw: *const BaHairRawInput, double_sided: bool) -> Result<ParsedRawHair> {
+unsafe fn parse_raw_hair(
+    raw: *const BaHairRawInput,
+    double_sided: bool,
+    cull_mode: RawCullMode,
+) -> Result<ParsedRawHair> {
     let inp = unsafe { read_raw_hair_input(raw)? };
-    if (inp.flags & !(BA_HAIR_RAW_FORCE_CPU | BA_HAIR_RAW_REST_ONLY)) != 0 {
+    if (inp.flags
+        & !(BA_HAIR_RAW_FORCE_CPU
+            | BA_HAIR_RAW_REST_ONLY
+            | BA_HAIR_RAW_SKIN_COLLIDE
+            | BA_HAIR_RAW_REQUIRE_GPU))
+        != 0
+    {
         return Err(invalid("unknown BaHairRawInput flags"));
     }
     if inp.strand_count == 0 || inp.point_count == 0 {
@@ -2814,6 +3060,31 @@ unsafe fn parse_raw_hair(raw: *const BaHairRawInput, double_sided: bool) -> Resu
 
     let curr_rigid = unsafe { parse_rigid_opt(inp.curr_rigid)? }.unwrap_or_default();
     let prev_rigid = unsafe { parse_rigid_opt(inp.prev_rigid)? }.unwrap_or(curr_rigid);
+    let rest_world: Vec<[f32; 3]> =
+        if curr_rigid == hair::RigidFrame::default() && prev_rigid == hair::RigidFrame::default() {
+            Vec::new()
+        } else {
+            let mut pts = Vec::with_capacity(groom.points.len() * 2);
+            for &p in &groom.points {
+                pts.push(curr_rigid.world_point(p));
+            }
+            if prev_rigid != curr_rigid {
+                for &p in &groom.points {
+                    pts.push(prev_rigid.world_point(p));
+                }
+            }
+            pts
+        };
+    let rest_world_slice = (!rest_world.is_empty()).then_some(rest_world.as_slice());
+    let cull = raw_cull_aabb(
+        cull_mode,
+        &groom.offsets,
+        &groom.points,
+        rest_world_slice,
+        initial_positions.as_deref(),
+        initial_velocities.as_deref(),
+        &groom.radii,
+    );
 
     let (skin_init, skin_curr) = if inp.skin_tri_count > 0 {
         let sv = unsafe { slice(inp.skin_verts.cast::<[f32; 3]>(), inp.skin_vert_count)? }.to_vec();
@@ -2847,7 +3118,7 @@ unsafe fn parse_raw_hair(raw: *const BaHairRawInput, double_sided: bool) -> Resu
     let cp = unsafe { slice(inp.capsules.cast::<[f32; 7]>(), inp.capsule_count)? };
     let (spheres, capsules) = build_prim_colliders(sp, cp)?;
 
-    let mesh = if inp.collider_tri_count > 0 {
+    let mut mesh = if inp.collider_tri_count > 0 {
         let cv = unsafe { slice(inp.collider_verts.cast::<[f32; 3]>(), inp.collider_vert_count)? }
             .to_vec();
         let cpv = if inp.collider_prev_verts.is_null() {
@@ -2859,17 +3130,62 @@ unsafe fn parse_raw_hair(raw: *const BaHairRawInput, double_sided: bool) -> Resu
         let ct =
             unsafe { slice(inp.collider_tris.cast::<[u32; 3]>(), inp.collider_tri_count)? }
                 .to_vec();
-        let mc = if !inp.collider_tri_flags.is_null() {
-            let tf = unsafe { slice(inp.collider_tri_flags, inp.collider_tri_count)? }.to_vec();
-            hair::MeshCollider::with_flags(cpv, cv, ct, tf)
+        let tf = if !inp.collider_tri_flags.is_null() {
+            unsafe { slice(inp.collider_tri_flags, inp.collider_tri_count)? }.to_vec()
         } else {
-            hair::MeshCollider::moving(cpv, cv, ct, double_sided)
-        }
+            let flag = if double_sided {
+                hair::TRI_DOUBLE_SIDED
+            } else {
+                0
+            };
+            vec![flag; ct.len()]
+        };
+        let culled = cull_and_compact_mesh(cpv, cv, ct, tf, cull.as_ref())?;
+        let mc = hair::MeshCollider::with_flags(
+            culled.prev,
+            culled.curr,
+            culled.tris,
+            culled.flags,
+        )
         .map_err(|e| invalid(&e.to_string()))?;
         Some(mc)
     } else {
         None
     };
+
+    let skin_collide = (inp.flags & BA_HAIR_RAW_SKIN_COLLIDE) != 0;
+    let mut skin_clamp = None;
+    if skin_collide
+        && let Some(sm) = skin_curr.as_ref()
+    {
+        let prev = skin_init
+            .as_ref()
+            .map(|s| s.positions.clone())
+            .unwrap_or_else(|| sm.positions.clone());
+        let skin_flags = vec![0u32; sm.triangles.len()];
+        let culled = cull_and_compact_mesh(
+            prev,
+            sm.positions.clone(),
+            sm.triangles.clone(),
+            skin_flags,
+            cull.as_ref(),
+        )?;
+        let skin_col = hair::MeshCollider::with_flags(
+            culled.prev,
+            culled.curr,
+            culled.tris,
+            culled.flags,
+        )
+        .map_err(|e| invalid(&e.to_string()))?;
+        let merged = if let Some(existing) = mesh.take() {
+            hair::MeshCollider::merge(&[&existing, &skin_col])
+                .map_err(|e| invalid(&e.to_string()))?
+        } else {
+            skin_col.clone()
+        };
+        skin_clamp = Some(skin_col);
+        mesh = Some(merged);
+    }
 
     Ok(ParsedRawHair {
         groom,
@@ -2882,6 +3198,7 @@ unsafe fn parse_raw_hair(raw: *const BaHairRawInput, double_sided: bool) -> Resu
         curr_rigid,
         skin_init,
         skin_curr,
+        skin_clamp,
         colliders: hair::Colliders {
             spheres,
             capsules,
@@ -2889,7 +3206,29 @@ unsafe fn parse_raw_hair(raw: *const BaHairRawInput, double_sided: bool) -> Resu
         },
         force_cpu: (inp.flags & BA_HAIR_RAW_FORCE_CPU) != 0,
         rest_only: (inp.flags & BA_HAIR_RAW_REST_ONLY) != 0,
+        skin_collide,
+        require_gpu: (inp.flags & BA_HAIR_RAW_REQUIRE_GPU) != 0,
     })
+}
+
+/// Final skin-under-pass for raw hair solve/step when `BA_HAIR_RAW_SKIN_COLLIDE` is set.
+fn clamp_raw_skin(parsed: &ParsedRawHair, points: &mut [[f32; 3]]) {
+    if !parsed.skin_collide {
+        return;
+    }
+    let Some(mesh) = parsed.skin_clamp.as_ref() else {
+        return;
+    };
+    hair::clamp_strands_outside_mesh(
+        &parsed.groom.offsets,
+        points,
+        &parsed.groom.radii,
+        mesh,
+        0.0,
+        mesh.max_penetration_depth,
+        true,
+        true,
+    );
 }
 
 /// Scene-free one-shot hair & fur equilibrium settle over raw buffers.
@@ -2911,7 +3250,18 @@ pub unsafe extern "C" fn ba_hair_settle_raw(
         let c = unsafe { read_hair_groom_cfg(cfg)? };
         let settings = c.to_settings()?;
         let sp_cfg = c.to_settle_params()?;
-        let mut parsed = unsafe { parse_raw_hair(input, c.double_sided != 0)? };
+        let mut parsed = unsafe {
+            parse_raw_hair(
+                input,
+                c.double_sided != 0,
+                RawCullMode::Settle {
+                    gravity: settings.gravity,
+                    dt: sp_cfg.dt,
+                    steps: sp_cfg.max_steps,
+                    contact_radius: settings.interaction.contact_radius,
+                },
+            )?
+        };
         let np = parsed.groom.point_count();
         let ne = parsed.groom.edge_count();
         let want_rest = parsed.rest_only || !parsed.out_rest_darboux.is_null();
@@ -2958,7 +3308,9 @@ pub unsafe extern "C" fn ba_hair_settle_raw(
                         np,
                     )
                 };
-                dst.copy_from_slice(&parsed.groom.points);
+                let mut points = parsed.groom.points.clone();
+                clamp_raw_skin(&parsed, &mut points);
+                dst.copy_from_slice(&points);
             }
             if !out_stats.is_null() {
                 unsafe {
@@ -2980,6 +3332,7 @@ pub unsafe extern "C" fn ba_hair_settle_raw(
             parsed.curr_rigid,
             parsed.skin_curr.as_ref(),
             parsed.force_cpu,
+            parsed.require_gpu,
         )?;
         if parsed.initial_positions.is_some() || parsed.initial_orientations.is_some() {
             let pts = parsed
@@ -2996,7 +3349,8 @@ pub unsafe extern "C" fn ba_hair_settle_raw(
             wind: None,
             root_frames: &[],
         };
-        let rep = solver.settle(&step_in, sp_cfg)?;
+        let mut rep = solver.settle(&step_in, sp_cfg)?;
+        clamp_raw_skin(&parsed, &mut rep.points);
         out_slice.copy_from_slice(&rep.points);
         if !parsed.out_orientations.is_null() {
             let dst = unsafe {
@@ -3041,7 +3395,19 @@ pub unsafe extern "C" fn ba_hair_step_raw(
     boundary(|| {
         let c = unsafe { read_hair_groom_cfg(cfg)? };
         let settings = c.to_settings()?;
-        let parsed = unsafe { parse_raw_hair(input, c.double_sided != 0)? };
+        let n_frames = c.frames.max(1);
+        let parsed = unsafe {
+            parse_raw_hair(
+                input,
+                c.double_sided != 0,
+                RawCullMode::Step {
+                    gravity: settings.gravity,
+                    dt: 1.0 / settings.fps.max(1e-6),
+                    frames: n_frames,
+                    contact_radius: settings.interaction.contact_radius,
+                },
+            )?
+        };
         let np = parsed.groom.point_count();
         let out_p = unsafe {
             std::slice::from_raw_parts_mut(pointer(out_positions)?.as_ptr().cast::<[f32; 3]>(), np)
@@ -3060,6 +3426,7 @@ pub unsafe extern "C" fn ba_hair_step_raw(
             parsed.prev_rigid,
             parsed.skin_init.as_ref(),
             parsed.force_cpu,
+            parsed.require_gpu,
         )?;
         if parsed.initial_positions.is_some()
             || parsed.initial_velocities.is_some()
@@ -3075,7 +3442,6 @@ pub unsafe extern "C" fn ba_hair_step_raw(
                 parsed.initial_orientations.as_deref(),
             )?;
         }
-        let n_frames = c.frames.max(1);
         let step_in = hair::StepInput {
             rigid: parsed.curr_rigid,
             skin: parsed.skin_curr.as_ref(),
@@ -3091,7 +3457,8 @@ pub unsafe extern "C" fn ba_hair_step_raw(
             total_ms += fr.diagnostics.elapsed_ms;
             last = Some(fr);
         }
-        let fr = last.unwrap();
+        let mut fr = last.unwrap();
+        clamp_raw_skin(&parsed, &mut fr.points);
         out_p.copy_from_slice(&fr.points);
         if let Some(ov) = out_v {
             ov.copy_from_slice(&fr.velocities);
@@ -3117,6 +3484,132 @@ pub unsafe extern "C" fn ba_hair_step_raw(
                     elapsed_ms: total_ms as f32,
                 });
             }
+        }
+        Ok(())
+    })
+}
+
+/// Scene-free BVH-accelerated hair under-skin clamp over raw CSR buffers.
+/// Lifts every strand point below the skin surface (within `max_depth`) to
+/// `radius + clearance` along the smooth outward normal. `flags` bit 0 keeps
+/// strand roots anchored, bit 1 restores segment lengths from root to tip.
+/// `positions` and `out_positions` may alias for in-place operation.
+///
+/// # Safety
+/// All non-null pointers must be readable/writable for their declared counts;
+/// `out_lifted` may be null; `positions == out_positions` is allowed.
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_hair_clamp_raw(
+    offsets: *const u32,
+    strand_count: usize,
+    positions: *const f32,
+    radii: *const f32,
+    point_count: usize,
+    skin_verts: *const f32,
+    skin_vert_count: usize,
+    skin_tris: *const u32,
+    skin_tri_count: usize,
+    clearance: f32,
+    max_depth: f32,
+    flags: u32,
+    out_positions: *mut f32,
+    out_lifted: *mut u32,
+) -> BaStatus {
+    boundary(|| {
+        if strand_count == 0 || point_count == 0 {
+            return Err(invalid(
+                "ba_hair_clamp_raw requires non-empty strands and points",
+            ));
+        }
+        if skin_vert_count < 3 || skin_tri_count == 0 {
+            return Err(invalid("ba_hair_clamp_raw requires a skin mesh"));
+        }
+        if flags & !0b11 != 0 {
+            return Err(invalid("unknown ba_hair_clamp_raw flags"));
+        }
+        if !clearance.is_finite() || clearance < 0.0 {
+            return Err(invalid("invalid clearance"));
+        }
+        if !max_depth.is_finite() || max_depth < 0.0 {
+            return Err(invalid("invalid max_depth"));
+        }
+        if offsets.is_null()
+            || positions.is_null()
+            || radii.is_null()
+            || skin_verts.is_null()
+            || skin_tris.is_null()
+            || out_positions.is_null()
+        {
+            return Err(invalid("null pointer"));
+        }
+        let off_len = strand_count
+            .checked_add(1)
+            .ok_or_else(|| invalid("strand_count overflow"))?;
+        let offsets = unsafe { slice(offsets, off_len)? }.to_vec();
+        if offsets[0] != 0 || offsets[strand_count] as usize != point_count {
+            return Err(invalid("offsets must start at 0 and end at point_count"));
+        }
+        if offsets.windows(2).any(|w| w[1] < w[0]) {
+            return Err(invalid("offsets must be monotonic"));
+        }
+        let input_positions =
+            unsafe { slice(positions.cast::<[f32; 3]>(), point_count)? }.to_vec();
+        if input_positions.iter().flatten().any(|v| !v.is_finite()) {
+            return Err(invalid("non-finite hair position"));
+        }
+        let radii = unsafe { slice(radii, point_count)? }.to_vec();
+        if radii.iter().any(|&r| !r.is_finite() || r < 0.0) {
+            return Err(invalid("invalid hair radius"));
+        }
+        let sv = unsafe { slice(skin_verts.cast::<[f32; 3]>(), skin_vert_count)? }.to_vec();
+        if sv.iter().flatten().any(|v| !v.is_finite()) {
+            return Err(invalid("non-finite skin vertex"));
+        }
+        let st = unsafe { slice(skin_tris.cast::<[u32; 3]>(), skin_tri_count)? }.to_vec();
+        let max_r = radii
+            .iter()
+            .copied()
+            .filter(|r| r.is_finite())
+            .fold(0.0f32, f32::max);
+        let bounds = StrandAabb::from_point_sets(&[&input_positions])
+            .map(|a| a.inflated(max_depth + clearance + max_r + 0.01));
+        let tri_flags = vec![0u32; st.len()];
+        let culled = cull_and_compact_mesh(
+            sv.clone(),
+            sv,
+            st,
+            tri_flags,
+            bounds.as_ref(),
+        )?;
+        let mesh = hair::MeshCollider::with_flags(
+            culled.prev,
+            culled.curr,
+            culled.tris,
+            culled.flags,
+        )
+        .map_err(|e| invalid(&e.to_string()))?;
+        let mut points = input_positions;
+        let lifted = hair::clamp_strands_outside_mesh(
+            &offsets,
+            &mut points,
+            &radii,
+            &mesh,
+            clearance,
+            max_depth,
+            (flags & 0b01) != 0,
+            (flags & 0b10) != 0,
+        );
+        let dst = unsafe {
+            std::slice::from_raw_parts_mut(
+                pointer(out_positions)?.as_ptr().cast::<[f32; 3]>(),
+                point_count,
+            )
+        };
+        dst.copy_from_slice(&points);
+        if !out_lifted.is_null() {
+            let lifted_u32 = u32::try_from(lifted).unwrap_or(u32::MAX);
+            unsafe { pointer(out_lifted)?.write(lifted_u32) };
         }
         Ok(())
     })
@@ -3153,7 +3646,7 @@ pub unsafe extern "C" fn ba_fur_children_raw(
 ) -> BaStatus {
     boundary(|| {
         let out_ptr = pointer(out)?;
-        let parsed = unsafe { parse_raw_hair(input, false)? };
+        let parsed = unsafe { parse_raw_hair(input, false, RawCullMode::None)? };
         let mut skin = parsed
             .skin_curr
             .ok_or_else(|| invalid("ba_fur_children_raw requires a skin mesh"))?;
