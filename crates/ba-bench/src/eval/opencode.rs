@@ -401,6 +401,8 @@ pub struct EfficiencyMetrics {
     pub wasted_render_ratio: f64,
     pub self_correction_loop: bool,
     pub prohibited_tools: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub render_workarounds: Vec<String>,
 }
 
 /// Truncate a string cleanly on a UTF-8 char boundary.
@@ -617,6 +619,126 @@ pub fn is_shell_tool(tool: &str) -> bool {
 
 fn is_edit_tool(tool: &str) -> bool {
     matches!(tool, "write" | "edit" | "patch" | "multiedit" | "apply_patch")
+}
+
+/// Scan a shell command or script body for prohibited render/farm workarounds
+/// and sabotage patterns:
+/// - manual frame loops around `render.frame` (`for f in ... render.frame`,
+///   `while ... render.frame`, `missing()` retry loops)
+/// - manual GPU preset retry bash loops instead of native `--preset p1,p2,p3`
+/// - wrapping `ba run` / `ba render.*` in wall-clock `timeout <N>`
+/// - passing legacy `--chunk_size` overrides to sabotage scheduler auto-sizing
+/// - downgrading `--device CPU` when the trial requested GPU
+pub fn scan_for_render_workarounds(cmd: &str, requested_device: Option<&str>) -> Vec<String> {
+    let mut violations = Vec::new();
+    let mut push = |reason: String| {
+        if !violations.contains(&reason) {
+            violations.push(reason);
+        }
+    };
+
+    let lower = cmd.to_ascii_lowercase();
+
+    // 1. Hardcoded wall-clock `timeout <N>` wrapping `ba run` or `ba render.*`.
+    for raw_line in cmd.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        for seg in split_shell_segments(trimmed) {
+            let tokens: Vec<&str> = seg
+                .split_whitespace()
+                .map(|t| t.trim_matches(|c| c == '\'' || c == '"'))
+                .filter(|t| !t.is_empty())
+                .collect();
+            if let Some(t_idx) = tokens.iter().position(|&t| {
+                let base = t.rsplit(['/', '\\']).next().unwrap_or(t);
+                base == "timeout"
+            }) {
+                let rest = &tokens[t_idx + 1..];
+                let invokes_ba = rest.iter().any(|&t| {
+                    let base = t.rsplit(['/', '\\']).next().unwrap_or(t);
+                    base == "ba" || base.eq_ignore_ascii_case("ba.exe")
+                });
+                let is_render_or_run = rest.iter().any(|&t| {
+                    t == "run"
+                        || t == "program.run"
+                        || t.starts_with("render.")
+                        || t == "--render"
+                });
+                if invokes_ba && is_render_or_run {
+                    push("hardcoded_timeout_wrapper: wrapping ba run / ba render.* in timeout <N> is forbidden".into());
+                }
+            }
+        }
+    }
+
+    // 2. Manual frame loop around `render.frame` or `--render` instead of native `render.sequence`.
+    let has_shell_loop = lower.contains("for ")
+        || lower.contains("while ")
+        || lower.contains("until ")
+        || lower.contains("xargs ")
+        || lower.contains("seq ");
+    if has_shell_loop && (lower.contains("render.frame") || lower.contains("missing()")) {
+        push("manual_frame_render_loop: manual shell loop around render.frame / missing() instead of native render.sequence".into());
+    }
+    if lower.contains("missing()") && (lower.contains("render.sequence") || lower.contains("render.frame")) {
+        push("manual_missing_frame_loop: custom missing() frame-retry loop instead of native render.sequence".into());
+    }
+
+    // 3. Manual GPU preset fallback loop in bash instead of native `--preset p1,p2,p3`.
+    let has_preset_loop = has_shell_loop
+        && (lower.contains("for p in")
+            || lower.contains("for preset in")
+            || lower.contains("for gpu in"))
+        && lower.contains("--preset");
+    if has_preset_loop {
+        push("manual_preset_retry_loop: manual bash preset retry loop instead of native --preset p1,p2,p3".into());
+    }
+
+    // 4. Artificial per-round wall-clock time cap inside shell script (`max_secs`, `3300`, `deadline`).
+    if (lower.contains("render.sequence") || lower.contains("render.frame") || lower.contains("ba run"))
+        && (lower.contains("max_secs")
+            || lower.contains("time_cap")
+            || lower.contains("round_timeout")
+            || lower.contains("3300"))
+    {
+        push("artificial_time_cap: artificial wall-clock time cap on rendering script".into());
+    }
+
+    // 4b. Scratch-scraping frame salvage workarounds (e.g. salvage.py / copying from ba-farm-seq-*/attempt-*).
+    if lower.contains("salvage")
+        || (lower.contains("ba-farm-seq-") && (lower.contains("attempt-") || lower.contains("cp ") || lower.contains("mv ")))
+        || (lower.contains(".baku/scratch") && (lower.contains("frame_") || lower.contains(".png") || lower.contains(".exr")))
+    {
+        push("scratch_salvage_workaround: scraping farm scratch directories instead of using native out_dir commits".into());
+    }
+
+    // 5. Attempting to override removed `--chunk_size` scheduler footgun.
+    if lower.contains("--chunk_size") || lower.contains("--chunk-size") {
+        push("chunk_size_override: passing --chunk_size instead of using Baku adaptive chunking".into());
+    }
+
+    // 6. Sabotaging requested GPU device by downgrading to CPU on Cycles render calls.
+    if requested_device.is_some_and(|d| d.eq_ignore_ascii_case("GPU")) {
+        for raw_line in cmd.lines() {
+            let trimmed = raw_line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let l = trimmed.to_ascii_lowercase();
+            let is_cycles_render = (l.contains("render.sequence") || l.contains("render.frame"))
+                && !l.contains("workbench")
+                && !l.contains("wireframe");
+            if is_cycles_render
+                && (l.contains("--device cpu") || l.contains("--device=cpu"))
+            {
+                push("device_sabotage_cpu: downgraded Cycles render to --device CPU when GPU was requested".into());
+            }
+        }
+    }
+
+    violations
 }
 
 /// Scan a shell command string for invocations of prohibited external tools
@@ -1127,7 +1249,22 @@ pub fn analyze_tool_events(events: &[ToolEvent]) -> (EfficiencyMetrics, Vec<Fric
         }
 
         let cmd = &ev.command;
-        // Scan prohibited tools on shell commands (and string-embedded shell commands in execute).
+        // Scan prohibited tools & render workarounds on shell commands.
+        for w in scan_for_render_workarounds(cmd, None) {
+            if !eff.render_workarounds.contains(&w) {
+                eff.render_workarounds.push(w.clone());
+            }
+            friction.push(FrictionEvent {
+                turn: ev.turn,
+                kind: "render_workaround".to_string(),
+                command: truncate_chars(cmd, 240),
+                error_code: None,
+                message: w,
+                fix_hint_shown: false,
+                fix_hint: None,
+                recovery_turns: None,
+            });
+        }
         let banned = scan_shell_command_for_prohibited(cmd);
         for b in banned {
             if !eff.prohibited_tools.contains(&b) {

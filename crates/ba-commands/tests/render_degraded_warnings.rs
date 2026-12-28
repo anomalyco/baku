@@ -49,7 +49,7 @@ fn degraded_warnings_follow_rendered_frames_and_strict_keeps_files() {
         let out = dir.path().join(name);
         let mut params = json!({
             "out_dir":out, "frame_start":1, "frame_end":10, "frame_step":2,
-            "chunk_size":2, "samples":1
+            "samples":1
         });
         if strict {
             params["strict_warnings"] = json!(true);

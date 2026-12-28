@@ -771,6 +771,13 @@ fn run_one_trial(job: &TrialJob, env: &SuiteEnv) -> TaskResult {
         "no_prohibited_files",
         &exec_work_dir,
     ));
+    oracles.push(oracle::check_no_render_workarounds(
+        "no_render_workarounds",
+        &exec_work_dir,
+        &outcome.transcript,
+        &efficiency.render_workarounds,
+        &env.device,
+    ));
 
     let post_leak = oracle::check_daemon_leaks_with_tmp(&runtime_dir, Some(&tmp_dir));
     let daemon_leak = merge_leaks(task_leak, post_leak);

@@ -82,8 +82,7 @@ impl Renderer {
                 }),
                 "frame" | "path" => !sequence,
                 "attach" => !sequence && matches!(v.as_str(), Some("full" | "small" | "none")),
-                "out_dir" | "frame_start" | "frame_end" | "frame_step" | "detail"
-                | "chunk_size" => sequence,
+                "out_dir" | "frame_start" | "frame_end" | "frame_step" | "detail" => sequence,
                 "camera" => {
                     !sequence
                         && v.as_str()
@@ -119,8 +118,7 @@ impl Renderer {
         }
         let samples = u32::try_from(number("samples", 16))?;
         ensure!(samples > 0, "invalid sample count");
-        let chunk_size = usize::try_from(number("chunk_size", 10))?;
-        ensure!(chunk_size > 0, "invalid chunk_size");
+        let chunk_size = 10usize;
         let device = super::resolve_cycles_device(binary, p["device"].as_str());
         let denoise = p["denoise"].as_bool().unwrap_or(false);
         let config = LiveConfig::new(binary.to_owned(), w, h, vec![samples])
@@ -665,7 +663,6 @@ fn main() {
                     "out_dir": &compact_dir,
                     "frame_start": 1,
                     "frame_end": 3,
-                    "chunk_size": 2,
                     "width": 32,
                     "height": 18,
                     "percentage": 50,
@@ -679,7 +676,7 @@ fn main() {
         assert_eq!(compact["resolution"], json!([32, 18, 50]));
         assert_eq!(compact["frames_rendered"], 3);
         assert_eq!(compact["frame_count"], 3);
-        assert_eq!(compact["chunk_size"], 2);
+        assert!(compact["chunk_size"].as_u64().unwrap_or(0) >= 1);
         assert_eq!(compact["first_render_in_session"], true);
         assert!(compact.get("frames").is_none());
         assert!(compact.get("chunks").is_none());
@@ -704,7 +701,6 @@ fn main() {
                     "frame_start": 2,
                     "frame_end": 6,
                     "frame_step": 2,
-                    "chunk_size": 2,
                     "width": 20,
                     "height": 10,
                     "samples": 1,
@@ -738,22 +734,14 @@ fn main() {
             assert_eq!(row["is_blank"], false);
         }
         let chunks = detail["chunks"].as_array().unwrap();
-        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks.len(), 1);
         assert_eq!(
             (
                 chunks[0]["frame_start"].as_i64(),
                 chunks[0]["frame_end"].as_i64(),
                 chunks[0]["frame_count"].as_u64()
             ),
-            (Some(2), Some(4), Some(2))
-        );
-        assert_eq!(
-            (
-                chunks[1]["frame_start"].as_i64(),
-                chunks[1]["frame_end"].as_i64(),
-                chunks[1]["frame_count"].as_u64()
-            ),
-            (Some(6), Some(6), Some(1))
+            (Some(2), Some(6), Some(3))
         );
 
         // 3. Blank sequence in compact mode surfaces blank_frames.

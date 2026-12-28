@@ -31,6 +31,42 @@ const CAPACITY_RETRY_BACKOFF: [Duration; 5] = [
     Duration::from_millis(2000),
 ];
 
+/// True when a provider refusal on a preset means that GPU SKU / preset is
+/// unavailable or out of stock and provisioning should advance immediately to
+/// the next preset in the ordered fallback list. Never masks billing, auth, or
+/// invalid-image errors.
+fn is_preset_fallback_refusal(code: u16, detail: Option<&str>) -> bool {
+    if is_transient_capacity_refusal(code, detail) {
+        return true;
+    }
+    if matches!(code, 400 | 404 | 409 | 422 | 429 | 503)
+        && let Some(d) = detail
+    {
+        let lower = d.to_ascii_lowercase();
+        let non_capacity = [
+            "fund", "balance", "credit", "billing", "payment", "unauthorized", "forbidden",
+            "api key", "invalid token", "invalid image",
+        ];
+        if non_capacity.iter().any(|w| lower.contains(w)) {
+            return false;
+        }
+        return [
+            "stock",
+            "capacity",
+            "unavailable",
+            "available",
+            "supply",
+            "no gpu",
+            "not found",
+            "no resources",
+            "insufficient",
+        ]
+        .iter()
+        .any(|w| lower.contains(w));
+    }
+    false
+}
+
 fn format_refusal(code: u16, detail: Option<&str>) -> String {
     match detail {
         Some(detail) if !detail.is_empty() => {
@@ -322,17 +358,39 @@ fn claim(store: &Store, row: &Instance) -> Result<Option<File>> {
     lock_file(&store.directory().join(format!("{}.use", row.tag)))
 }
 
-fn cost<'a>(
-    s: &'a Selection,
+/// Resolve the ordered preset candidate list for `s`: explicit
+/// comma-separated `--preset a,b,c` when given, else provider's
+/// `default_presets`. Every candidate is validated against `c.presets`.
+pub(super) fn preset_candidates(c: &Config, s: &Selection) -> Result<Vec<String>> {
+    let list = if !s.preset.is_empty() {
+        super::parse_preset_list(&s.preset)?
+    } else if !c.default_presets.is_empty() {
+        c.default_presets.clone()
+    } else {
+        bail!("missing --preset (and provider '{}' has no default_presets); see ba farm --help", s.provider);
+    };
+    for name in &list {
+        ensure!(
+            c.presets.contains_key(name),
+            "unknown provider preset '{name}' for provider '{}'",
+            s.provider
+        );
+    }
+    Ok(list)
+}
+
+fn cost_for<'a>(
+    s: &Selection,
     session: &'a str,
+    preset_name: &'a str,
     c: &Config,
     render: bool,
     count: u32,
 ) -> Result<Request<'a>> {
     let preset = c
         .presets
-        .get(&s.preset)
-        .context("unknown provider preset")?;
+        .get(preset_name)
+        .with_context(|| format!("unknown provider preset '{preset_name}'"))?;
     let keep_warm_s = s
         .keep
         .unwrap_or(if render { 0 } else { c.limits.idle_shutdown_s });
@@ -342,7 +400,7 @@ fn cost<'a>(
     );
     Ok(Request {
         session,
-        preset: &s.preset,
+        preset: preset_name,
         count,
         rate_micro: micro(&preset.max_usd_per_hour)?,
         keep_warm_s,
@@ -362,19 +420,30 @@ fn pending_stale(row: &Instance, now: u64) -> bool {
 }
 
 fn preflight(s: &Selection, session: &str, c: &Config, store: &Store) -> Result<(Plan, u32)> {
+    let candidates = preset_candidates(c, s)?;
     let reusable = reuse::reusable(
         &store.ledger.instances,
         session,
-        &s.preset,
+        &candidates,
         s.count,
         now_secs(),
         |row| Ok::<_, anyhow::Error>(claim(store, row)?.map(|file| (file, 0))),
     )?;
     let count = s.count - reusable.len() as u32;
-    let plan = store
-        .ledger
-        .plan(c.policy()?, cost(s, session, c, true, count)?)?;
-    Ok((plan, count))
+    let policy = c.policy()?;
+    // Succeed preflight if at least one ordered preset candidate fits the
+    // ledger policy/budget (using the first fitting candidate for the plan).
+    let mut last_err = None;
+    for preset_name in &candidates {
+        match store
+            .ledger
+            .plan(policy, cost_for(s, session, preset_name, c, true, count)?)
+        {
+            Ok(plan) => return Ok((plan, count)),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(last_err.unwrap().into())
 }
 
 fn configured_cloud_region() -> Option<String> {
@@ -403,12 +472,12 @@ fn configured_cloud_region() -> Option<String> {
     None
 }
 
-fn effective_preset(c: &Config, s: &Selection) -> Result<super::Preset> {
+fn effective_preset_named(c: &Config, s: &Selection, preset_name: &str) -> Result<super::Preset> {
     let mut preset = c
         .presets
-        .get(&s.preset)
+        .get(preset_name)
         .cloned()
-        .context("unknown provider preset")?;
+        .with_context(|| format!("unknown provider preset '{preset_name}'"))?;
     if let Some(region) = s.region.clone().or_else(configured_cloud_region) {
         if c.adapter.supports_region_override() {
             preset.region = region;
@@ -426,27 +495,40 @@ fn effective_preset(c: &Config, s: &Selection) -> Result<super::Preset> {
     Ok(preset)
 }
 
+fn effective_presets(c: &Config, s: &Selection) -> Result<Vec<(String, super::Preset)>> {
+    let names = preset_candidates(c, s)?;
+    let mut out = Vec::with_capacity(names.len());
+    for name in names {
+        let preset = effective_preset_named(c, s, &name)?;
+        out.push((name, preset));
+    }
+    Ok(out)
+}
+
 pub(super) fn preset_is_gpu(s: &Selection) -> Result<bool> {
     let (c, _store) = registry::open(&s.provider, false)?;
-    let preset = effective_preset(&c, s)?;
-    Ok(preset.vram_gb > 0)
+    let list = effective_presets(&c, s)?;
+    Ok(list.iter().any(|(_, p)| p.vram_gb > 0))
 }
 
 pub(super) fn new_instance_plan(g: &Globals, s: &Selection) -> Result<(u32, bool)> {
     let (c, store) = registry::open(&s.provider, false)?;
-    let preset = effective_preset(&c, s)?;
+    let list = effective_presets(&c, s)?;
     let (_plan, count) = preflight(s, &g.session_name(), &c, &store)?;
-    Ok((count, !preset.volume_id.is_empty()))
+    Ok((count, list.first().is_some_and(|(_, p)| !p.volume_id.is_empty())))
 }
 
 pub(super) fn estimate(g: &Globals, s: &Selection) -> Result<Value> {
     let (c, store) = registry::open(&s.provider, false)?;
-    let preset = effective_preset(&c, s)?;
+    let list = effective_presets(&c, s)?;
+    let (first_name, preset) = list.first().context("empty preset list")?;
     let (plan, count) = preflight(s, &g.session_name(), &c, &store)?;
+    let preset_names: Vec<&str> = list.iter().map(|(n, _)| n.as_str()).collect();
     let mut out = json!({
         "dry_run": true,
         "provider": s.provider,
-        "preset": s.preset,
+        "preset": if preset_names.len() == 1 { first_name.clone() } else { preset_names.join(",") },
+        "presets": preset_names,
         "new": count,
         "reusable_if_ready": s.count - count,
         "reservation": plan,
@@ -829,10 +911,13 @@ pub fn reconcile_with(
     let mut failures = Vec::new();
     for row in store.ledger.instances.clone() {
         let now = now_fn();
+        // Never kill an actively progressing (busy or locally claimed) pod due
+        // to an arbitrary wall-clock lifetime ceiling: active pods are governed
+        // strictly by progress-based liveness, idle_shutdown_s (when idle), and
+        // explicit cost caps (--max-usd / --max-total-usd / --max-usd-per-hour).
         let mut remove = all
             || row.retiring
             || row.id.is_none()
-            || now >= row.expires_at
             || now < row.last_active;
         if !remove {
             match broker.inspect(&row.invite).as_deref() {
@@ -1063,6 +1148,7 @@ pub(crate) struct Lease<'a> {
     globals: &'a Globals,
     selection: &'a Selection,
     pub(super) ids: Vec<String>,
+    pub(super) presets: Vec<String>,
     claims: Vec<File>,
     created: Vec<String>,
     committed: bool,
@@ -1070,8 +1156,16 @@ pub(crate) struct Lease<'a> {
 }
 impl Lease<'_> {
     pub(super) fn summary(&self) -> Value {
-        json!({"provider":self.selection.provider,"created":self.created.len(),
-            "reused":self.ids.len()-self.created.len(),"invites":self.ids})
+        let mut out = json!({
+            "provider": self.selection.provider,
+            "created": self.created.len(),
+            "reused": self.ids.len() - self.created.len(),
+            "invites": self.ids,
+        });
+        if !self.presets.is_empty() {
+            out["presets"] = json!(self.presets);
+        }
+        out
     }
     fn finish(&self) -> Result<()> {
         let (c, mut store) = registry::open(&self.selection.provider, true)?;
@@ -1085,7 +1179,7 @@ impl Lease<'_> {
                 if self.created.contains(&row.tag) {
                     tags.push(row.tag.clone());
                 }
-            } else if self.keep == 0 || now >= row.expires_at {
+            } else if self.keep == 0 {
                 tags.push(row.tag.clone());
             } else {
                 row.keep_warm_s = self.keep;
@@ -1126,6 +1220,7 @@ fn acquire_inner<'a>(
         globals: g,
         selection: s,
         ids: Vec::new(),
+        presets: Vec::new(),
         claims: Vec::new(),
         created: Vec::new(),
         committed: false,
@@ -1155,15 +1250,15 @@ fn acquire_inner<'a>(
             // same transaction, before inviting or provisioning any worker.
         }
         let policy = c.policy()?;
-        let resolved_preset = effective_preset(&c, s)?;
-        let preset = &resolved_preset;
+        let ordered_presets = effective_presets(&c, s)?;
+        let preset_names: Vec<String> = ordered_presets.iter().map(|(n, _)| n.clone()).collect();
         start_watcher(g, &s.provider, &c)?;
         reconcile(g, &mut store, &c, false, true)?;
         let mut gone = Vec::new();
         let candidates = reuse::reusable(
             &store.ledger.instances,
             &session,
-            &s.preset,
+            &preset_names,
             s.count,
             now_secs(),
             |row| -> Result<_> {
@@ -1185,24 +1280,15 @@ fn acquire_inner<'a>(
             lease.ids.push(invite);
         }
         let count = s.count - lease.ids.len() as u32;
-        let req = cost(s, &session, &c, render, count)?;
-        lease.keep = req.keep_warm_s;
-        let plan = store.ledger.plan(policy, req)?;
+        let keep_warm_s = s
+            .keep
+            .unwrap_or(if render { 0 } else { c.limits.idle_shutdown_s });
+        ensure!(
+            render || keep_warm_s > 0,
+            "farm up needs a positive idle duration"
+        );
+        lease.keep = keep_warm_s;
         let api = api(&c)?;
-        let data_centers = if count > 0 {
-            api.resolve_data_centers(preset)?
-        } else {
-            Vec::new()
-        };
-        let fallback_dcs = if count > 0 && !data_centers.is_empty() && !preset.region.is_empty() {
-            expand_region_preference(&preset.region)
-                .map(|(_, dcs)| dcs)
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        let retry_plans =
-            capacity_retry_plans(&data_centers, &fallback_dcs, preset.volume_id.is_empty());
         let mut batch = Batch {
             globals: g,
             pending: Vec::new(),
@@ -1213,85 +1299,247 @@ fn acquire_inner<'a>(
                 .push(invite(g, &session, policy.max_lifetime_s)?);
         }
         batch.pending.reverse();
-        while let Some(ticket) = batch.pending.last() {
-            let quote = api.quote(preset, &c.namespace)?;
-            ensure!(
-                quote != 0 && quote <= req.rate_micro,
-                "live quote {quote} micro-USD/h exceeds preset ceiling {} micro-USD/h",
-                req.rate_micro
-            );
-            ensure!(
-                inspect(g, &ticket.id)? == "pending",
-                "grant expired during batch admission"
-            );
-            let now = now_secs();
-            let tag = store.ledger.reserve(
-                policy,
-                Request {
-                    count: 1,
-                    now,
-                    ..req
-                },
-                &ticket.id,
-            )?;
-            lease.ids.push(ticket.id.clone());
-            lease.created.push(tag.clone());
-            let row = store
-                .ledger
-                .instances
-                .last()
-                .context("missing reservation")?;
-            lease
-                .claims
-                .push(claim(&store, row)?.context("machine already reserved")?);
-            store.save()?;
-            let ticket = batch.pending.pop().context("missing batch invitation")?;
-            let expires_at = row.expires_at;
-            let outcome = create_with_capacity_retry(
-                &retry_plans,
-                &CAPACITY_RETRY_BACKOFF,
-                |dcs| {
-                    let launch = Launch {
-                        namespace: &c.namespace,
-                        preset,
-                        data_centers: dcs.to_vec(),
-                        image: s.image.as_deref().unwrap_or(&c.image),
-                        tag: &tag,
-                        token: &ticket.token,
-                        expires_at,
-                        lifetime_s: policy.max_lifetime_s,
-                        budget_micro: plan.unit_micro,
+
+        // Ordered preset fallback: advance through user/provider preset order
+        // monotonically whenever a preset hits stockout/capacity exhaustion so
+        // partial fulfillment (e.g. 1x rtx5090 + 1x rtx4090) and full fallback
+        // (0x rtx5090 -> 2x rtx4090) both complete fast with zero stalls.
+        let mut preset_idx = 0usize;
+        let mut cached_plans: Vec<Option<Vec<Vec<String>>>> = vec![None; ordered_presets.len()];
+        let mut attempts_log: Vec<(String, String)> = Vec::new();
+        let mut provisioned_presets: Vec<String> = Vec::new();
+        while !batch.pending.is_empty() {
+            let mut created_one = false;
+            while preset_idx < ordered_presets.len() {
+                let (preset_name, preset) = &ordered_presets[preset_idx];
+                let req = cost_for(s, &session, preset_name, &c, render, 1)?;
+                let plan = match store.ledger.plan(policy, req) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        let msg = err.to_string();
+                        attempts_log.push((preset_name.clone(), msg.clone()));
+                        if preset_idx + 1 < ordered_presets.len() {
+                            eprintln!(
+                                "warning: preset_fallback provider={} from={} to={} reason={}",
+                                s.provider,
+                                preset_name,
+                                ordered_presets[preset_idx + 1].0,
+                                msg
+                            );
+                            preset_idx += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                };
+                let quote = match api.quote(preset, &c.namespace) {
+                    Ok(q) if q != 0 && q <= req.rate_micro => q,
+                    Ok(q) => {
+                        let msg = format!(
+                            "live quote {q} micro-USD/h exceeds preset ceiling {} micro-USD/h",
+                            req.rate_micro
+                        );
+                        attempts_log.push((preset_name.clone(), msg.clone()));
+                        if preset_idx + 1 < ordered_presets.len() {
+                            eprintln!(
+                                "warning: preset_fallback provider={} from={} to={} reason={}",
+                                s.provider,
+                                preset_name,
+                                ordered_presets[preset_idx + 1].0,
+                                msg
+                            );
+                            preset_idx += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    Err(err) => {
+                        let msg = format!("{err:#}");
+                        attempts_log.push((preset_name.clone(), msg.clone()));
+                        if preset_idx + 1 < ordered_presets.len() {
+                            eprintln!(
+                                "warning: preset_fallback provider={} from={} to={} reason={}",
+                                s.provider,
+                                preset_name,
+                                ordered_presets[preset_idx + 1].0,
+                                msg
+                            );
+                            preset_idx += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                };
+                let _ = quote;
+                let retry_plans = if let Some(cached) = &cached_plans[preset_idx] {
+                    cached.clone()
+                } else {
+                    let data_centers = api.resolve_data_centers(preset)?;
+                    let fallback_dcs = if !data_centers.is_empty() && !preset.region.is_empty() {
+                        expand_region_preference(&preset.region)
+                            .map(|(_, dcs)| dcs)
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
                     };
-                    api.create(&launch)
-                },
-                thread::sleep,
-            )
-            .context("create unconfirmed; reserved for reconciliation")?;
-            let (id, observed_live) = match outcome {
-                Creation::Accepted { id, observed_live } => (id, observed_live),
-                Creation::Refused { code, detail } => {
-                    // We still hold the ledger lock and this is precisely the
-                    // intent just appended. No machine, hence no elapsed charge.
-                    // Roll back earlier launches normally, even mid-batch.
-                    admin(g, &["revoke", &ticket.id])?;
-                    store.ledger.instances.pop();
-                    store.save()?;
-                    lease.claims.pop();
-                    lease.ids.pop();
-                    lease.created.pop();
-                    let _ = std::fs::remove_file(store.directory().join(format!("{tag}.use")));
-                    bail!("{}", format_refusal(code, detail.as_deref()));
+                    let plans = if preset_idx + 1 < ordered_presets.len() {
+                        // When a fallback preset is available, fail fast on
+                        // stockout: try each distinct datacenter preference
+                        // once without repeating 3x backoff on a depleted SKU.
+                        let mut fast = vec![data_centers.clone()];
+                        if preset.volume_id.is_empty() {
+                            let extra: Vec<String> = fallback_dcs
+                                .iter()
+                                .filter(|dc| !data_centers.contains(dc))
+                                .cloned()
+                                .collect();
+                            if !extra.is_empty() {
+                                fast.push(extra);
+                            }
+                        }
+                        fast
+                    } else {
+                        capacity_retry_plans(
+                            &data_centers,
+                            &fallback_dcs,
+                            preset.volume_id.is_empty(),
+                        )
+                    };
+                    cached_plans[preset_idx] = Some(plans.clone());
+                    plans
+                };
+                let ticket_id = batch
+                    .pending
+                    .last()
+                    .context("missing batch invitation")?
+                    .id
+                    .clone();
+                ensure!(
+                    inspect(g, &ticket_id)? == "pending",
+                    "grant expired during batch admission"
+                );
+                let now = now_secs();
+                let tag = store.ledger.reserve(
+                    policy,
+                    Request {
+                        count: 1,
+                        now,
+                        ..req
+                    },
+                    &ticket_id,
+                )?;
+                lease.ids.push(ticket_id.clone());
+                lease.created.push(tag.clone());
+                let row = store
+                    .ledger
+                    .instances
+                    .last()
+                    .context("missing reservation")?;
+                lease
+                    .claims
+                    .push(claim(&store, row)?.context("machine already reserved")?);
+                store.save()?;
+                let expires_at = row.expires_at;
+                let token = batch
+                    .pending
+                    .last()
+                    .context("missing batch invitation")?
+                    .token
+                    .clone();
+                let outcome = create_with_capacity_retry(
+                    &retry_plans,
+                    &CAPACITY_RETRY_BACKOFF,
+                    |dcs| {
+                        let launch = Launch {
+                            namespace: &c.namespace,
+                            preset,
+                            data_centers: dcs.to_vec(),
+                            image: s.image.as_deref().unwrap_or(&c.image),
+                            tag: &tag,
+                            token: &token,
+                            expires_at,
+                            lifetime_s: policy.max_lifetime_s,
+                            budget_micro: plan.unit_micro,
+                        };
+                        api.create(&launch)
+                    },
+                    thread::sleep,
+                )
+                .context("create unconfirmed; reserved for reconciliation")?;
+                match outcome {
+                    Creation::Accepted { id, observed_live } => {
+                        let ticket = batch.pending.pop().context("missing batch invitation")?;
+                        ensure!(
+                            !id.contains(&ticket.token) && !id.contains(key(&c.api_key_env)?),
+                            "invalid provider identity"
+                        );
+                        let row = store.ledger.instances.last_mut().unwrap();
+                        row.id = Some(id);
+                        row.observed_live = observed_live;
+                        store.save()?;
+                        provisioned_presets.push(preset_name.clone());
+                        created_one = true;
+                        break;
+                    }
+                    Creation::Refused { code, detail } => {
+                        // Cleanly undo this uncreated reservation while keeping
+                        // any earlier pods and the unused invite ticket intact
+                        // if we can advance to the next fallback preset.
+                        store.ledger.instances.pop();
+                        store.save()?;
+                        lease.claims.pop();
+                        lease.ids.pop();
+                        lease.created.pop();
+                        let _ = std::fs::remove_file(store.directory().join(format!("{tag}.use")));
+                        let refusal_msg = format_refusal(code, detail.as_deref());
+                        attempts_log.push((preset_name.clone(), refusal_msg.clone()));
+                        if preset_idx + 1 < ordered_presets.len()
+                            && is_preset_fallback_refusal(code, detail.as_deref())
+                        {
+                            eprintln!(
+                                "warning: preset_fallback provider={} from={} to={} reason={}",
+                                s.provider,
+                                preset_name,
+                                ordered_presets[preset_idx + 1].0,
+                                refusal_msg
+                            );
+                            preset_idx += 1;
+                            continue;
+                        }
+                        if let Some(ticket) = batch.pending.pop() {
+                            admin(g, &["revoke", &ticket.id])?;
+                        }
+                        if ordered_presets.len() > 1 {
+                            let summary = attempts_log
+                                .iter()
+                                .map(|(p, e)| format!("{p}: {e}"))
+                                .collect::<Vec<_>>()
+                                .join("; ");
+                            bail!(
+                                "all requested presets exhausted for provider '{}': {summary}",
+                                s.provider
+                            );
+                        }
+                        bail!("{refusal_msg}");
+                    }
                 }
-            };
-            ensure!(
-                !id.contains(&ticket.token) && !id.contains(key(&c.api_key_env)?),
-                "invalid provider identity"
-            );
-            let row = store.ledger.instances.last_mut().unwrap();
-            row.id = Some(id);
-            row.observed_live = observed_live;
-            store.save()?;
+            }
+            if !created_one {
+                let summary = attempts_log
+                    .iter()
+                    .map(|(p, e)| format!("{p}: {e}"))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                if ordered_presets.len() > 1 {
+                    bail!(
+                        "all requested presets exhausted for provider '{}': {summary}",
+                        s.provider
+                    );
+                }
+                bail!("{summary}");
+            }
         }
+        lease.presets = provisioned_presets;
     }
     await_ready_cancellable(g, lease.ids.iter().map(String::as_str), cancel)?;
     lease.committed = true;

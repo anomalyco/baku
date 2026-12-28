@@ -35,6 +35,7 @@
       "unhealthy": ["FAILED"]
     }
   },
+  "default_presets": ["l40s", "a100", "l4"],
   "presets": {
     "l4": {
       "gpu": "l4x1",

@@ -453,8 +453,7 @@ impl Harness {
             w.height.to_string(),
             "--samples".into(),
             w.samples.to_string(),
-            "--chunk_size".into(),
-            w.chunk_size.to_string(),
+
             "--device".into(),
             if self.cfg.home.device == "CPU" {
                 "CPU"

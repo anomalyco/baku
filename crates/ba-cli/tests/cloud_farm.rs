@@ -186,7 +186,7 @@ impl Trial {
         let count = if self.home.optix { 1 } else { 2 };
         let dir = self.home.path().join(pass);
         let params = json!({"width":256,"height":144,"samples":if interrupt {16} else {8},
-            "frame_start":1,"frame_end":FRAMES,"chunk_size":2,"out_dir":dir});
+            "frame_start":1,"frame_end":FRAMES,"out_dir":dir});
         let mut cmd = self.command(&[
             "render.sequence",
             "--provider",
@@ -402,7 +402,7 @@ fn cold_warm_and_midlease_loss() -> Result<()> {
 
     // Even a live warm pool has no implicit permission on an ordinary request.
     let local = json!({"width":256,"height":144,"samples":2,"frame_start":1,
-        "frame_end":6,"chunk_size":2,"out_dir":t.home.path().join("local")});
+        "frame_end":6,"out_dir":t.home.path().join("local")});
     let local = t.ok(&["render.sequence", "--json", &local.to_string()])?;
     ensure!(local["frames_rendered"] == 6, "local render failed");
     let warm = t.render("warm", 2, false)?;
@@ -679,7 +679,7 @@ fn ineligible_scene_fails_preflight_before_provider_create() -> Result<()> {
             "samples": 4,
             "frame_start": 1,
             "frame_end": 4,
-            "chunk_size": 2,
+
             "out_dir": out_dir,
         });
         if let Some(obj) = extra_params.as_object() {
@@ -814,6 +814,299 @@ fn ineligible_scene_fails_preflight_before_provider_create() -> Result<()> {
         t.status()?["instances"] == json!([]),
         "failed preflight must leave zero reservations"
     );
+    Ok(())
+}
+
+#[test]
+#[ignore = "real ba workers and provider HTTP loopback"]
+fn ordered_preset_fallback_skips_stockout_and_exhaustion_fails_loudly() -> Result<()> {
+    let t = Trial::new(Api::Runpod)?;
+    let script_path = t.home.path().join("scene.blood");
+    std::fs::write(
+        &script_path,
+        r#"use baku
+
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    s.sky(0.08, 0.12, 0.18)?
+    let mat = s.material("Mat", baku.pbr(0.8, 0.25, 0.2, 0.1, 0.4))?
+    let b = s.box("Cube", 1.2, 1.2, 1.2)?.at(0.0, 0.0, 0.6)?.mat(mat)?
+    b.key_loc(1, -0.4, 0.0, 0.6)?
+    b.key_loc(2, 0.4, 0.0, 0.6)?
+    let _ = s.light(baku.area(160.0, 1.5).at(-2.0, -2.5, 3.0).look_at(0.0, 0.0, 0.6))?.hide_from_camera()?
+    s.shot(baku.Shot {
+        frame: 1u32,
+        name: "Cam",
+        camera: baku.camera(42.0).at(0.0, -4.5, 1.8).look_at(0.0, 0.0, 0.6),
+    })?
+    s.lint()?
+}
+"#,
+    )?;
+    let build_out = t
+        .command(&["run", script_path.to_str().unwrap(), "--no-qa"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .output()?;
+    ensure!(
+        build_out.status.success(),
+        "building fixture scene failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&build_out.stdout),
+        String::from_utf8_lossy(&build_out.stderr)
+    );
+
+    // 1. Stockout rtx5090 -> --preset rtx5090,rtx4090,l40s falls through cleanly to rtx4090,
+    //    emits preset_fallback warning on stderr, provisions rtx4090, and completes rendering!
+    t.server.stockout_gpu(
+        "NVIDIA GeForce RTX 5090",
+        400,
+        "There are no longer any instances available with the requested specifications",
+    )?;
+    let out_dir = t.home.path().join("fallback-frames");
+    let output = t
+        .command(&[
+            "render.sequence",
+            "--provider",
+            "lab",
+            "--preset",
+            "rtx5090,rtx4090,l40s",
+            "--count",
+            "1",
+            "--cloud-only",
+            "--keep-warm",
+            "60s",
+            "--frame_start",
+            "1",
+            "--frame_end",
+            "2",
+            "--samples",
+            "1",
+            "--out_dir",
+            out_dir.to_str().unwrap(),
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .output()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    ensure!(
+        output.status.success(),
+        "ordered preset fallback failed:\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    ensure!(
+        stderr.contains("preset_fallback")
+            && stderr.contains("from=rtx5090")
+            && stderr.contains("to=rtx4090"),
+        "expected structured preset_fallback warning, got stderr: {stderr}"
+    );
+    let attempted = t.server.attempted_gpus()?;
+    ensure!(
+        attempted.first().map(String::as_str) == Some("NVIDIA GeForce RTX 5090")
+            && attempted.iter().any(|g| g == "NVIDIA GeForce RTX 4090"),
+        "expected rtx5090 then rtx4090 attempts, got: {attempted:?}"
+    );
+    ensure!(
+        out_dir.join("frame_0001.png").is_file() && out_dir.join("frame_0002.png").is_file(),
+        "fallback render did not write both frames"
+    );
+    t.ok(&["farm", "down", "--provider", "lab"])?;
+
+    // 2. Single --preset rtx4090 continues to work unchanged.
+    let single_dir = t.home.path().join("single-frames");
+    let single = t.ok(&[
+        "render.sequence",
+        "--provider",
+        "lab",
+        "--preset",
+        "rtx4090",
+        "--count",
+        "1",
+        "--cloud-only",
+        "--frame_start",
+        "1",
+        "--frame_end",
+        "1",
+        "--samples",
+        "1",
+        "--out_dir",
+        single_dir.to_str().unwrap(),
+    ])?;
+    ensure!(
+        single["frames_rendered"] == 1 && single_dir.join("frame_0001.png").is_file(),
+        "single preset rtx4090 failed: {single}"
+    );
+
+    // 3. Stockout ALL 3 presets -> fails loudly naming every preset + exact errors,
+    //    never silently falls back to local on --cloud-only!
+    t.server.stockout_gpu(
+        "NVIDIA GeForce RTX 4090",
+        400,
+        "out of stock in requested datacenter",
+    )?;
+    t.server.stockout_gpu(
+        "NVIDIA L40S",
+        503,
+        "no available machines for L40S capacity",
+    )?;
+    let exhaust_dir = t.home.path().join("exhaust-frames");
+    let exhaust = t
+        .command(&[
+            "render.sequence",
+            "--provider",
+            "lab",
+            "--preset",
+            "rtx5090,rtx4090,l40s",
+            "--count",
+            "1",
+            "--cloud-only",
+            "--frame_start",
+            "1",
+            "--frame_end",
+            "1",
+            "--samples",
+            "1",
+            "--out_dir",
+            exhaust_dir.to_str().unwrap(),
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .output()?;
+    ensure!(
+        !exhaust.status.success(),
+        "exhausted presets must fail loudly"
+    );
+    let ex_all = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&exhaust.stdout),
+        String::from_utf8_lossy(&exhaust.stderr)
+    );
+    ensure!(
+        ex_all.contains("rtx5090") && ex_all.contains("rtx4090") && ex_all.contains("l40s"),
+        "exhausted preset error must name all 3 attempted presets: {ex_all}"
+    );
+    ensure!(
+        !exhaust_dir.join("frame_0001.png").exists(),
+        "--cloud-only must never silently fall back to local on preset exhaustion"
+    );
+
+    // 4. One-shot & two-step `ba run --cloud-only --preset rtx5090,rtx4090,l40s` with rtx5090 stocked out.
+    t.server.stockout_gpu(
+        "NVIDIA GeForce RTX 4090",
+        200,
+        "",
+    )?;
+    // Re-enable rtx4090 (keep rtx5090 stocked out) by using a fresh Trial for two-step + one-shot ba run.
+    let t2 = Trial::new(Api::Runpod)?;
+    std::fs::create_dir_all(t2.home.path().join("studio"))?;
+    t2.server.stockout_gpu(
+        "NVIDIA GeForce RTX 5090",
+        400,
+        "There are no longer any instances available with the requested specifications",
+    )?;
+    let studio_dir = t2.home.path().join("studio");
+    let run_script = studio_dir.join("cloud_run.blood");
+    std::fs::write(
+        &run_script,
+        r#"use baku
+
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    s.sky(0.08, 0.12, 0.18)?
+    let mat = s.material("Mat", baku.pbr(0.8, 0.25, 0.2, 0.1, 0.4))?
+    let _ = s.box("Cube", 1.2, 1.2, 1.2)?.at(0.0, 0.0, 0.6)?.mat(mat)?
+    let _ = s.light(baku.area(160.0, 1.5).at(-2.0, -2.5, 3.0).look_at(0.0, 0.0, 0.6))?.hide_from_camera()?
+    s.shot(baku.Shot {
+        frame: 1u32,
+        name: "Cam",
+        camera: baku.camera(42.0).at(0.0, -4.5, 1.8).look_at(0.0, 0.0, 0.6),
+    })?
+    s.lint()?
+}
+"#,
+    )?;
+    let oneshot_dir = studio_dir.join("oneshot-frames");
+    let oneshot = t2
+        .command(&[
+            "run",
+            run_script.to_str().unwrap(),
+            "--provider",
+            "lab",
+            "--preset",
+            "rtx5090,rtx4090",
+            "--count",
+            "1",
+            "--cloud-only",
+            "--keep-warm",
+            "60s",
+            "--frame_start",
+            "1",
+            "--frame_end",
+            "1",
+            "--samples",
+            "1",
+            "--out_dir",
+            oneshot_dir.to_str().unwrap(),
+        ])
+        .current_dir(&studio_dir)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .output()?;
+    ensure!(
+        oneshot.status.success() && oneshot_dir.join("frame_0001.png").is_file(),
+        "one-shot ba run --cloud-only --preset rtx5090,rtx4090 failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&oneshot.stdout),
+        String::from_utf8_lossy(&oneshot.stderr)
+    );
+    // Step 2: render.sequence on the pinned two-step session without repeating --preset!
+    let step2_dir = t2.home.path().join("step2-frames");
+    let step2 = t2
+        .command(&[
+            "render.sequence",
+            "--provider",
+            "lab",
+            "--count",
+            "1",
+            "--cloud-only",
+            "--frame_start",
+            "1",
+            "--frame_end",
+            "1",
+            "--samples",
+            "1",
+            "--out_dir",
+            step2_dir.to_str().unwrap(),
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .output()?;
+    ensure!(
+        step2.status.success() && step2_dir.join("frame_0001.png").is_file(),
+        "two-step render.sequence reusing pinned fallback preset failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&step2.stdout),
+        String::from_utf8_lossy(&step2.stderr)
+    );
+    t2.ok(&["farm", "down", "--provider", "lab"])?;
+
+    // 5. Reject --chunk_size explicitly so agents/users cannot sabotage adaptive chunking.
+    let bad_chunk = t
+        .command(&[
+            "render.sequence",
+            "--frame_start",
+            "1",
+            "--frame_end",
+            "2",
+            "--chunk_size",
+            "1",
+            "--out_dir",
+            exhaust_dir.to_str().unwrap(),
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .output()?;
+    ensure!(
+        !bad_chunk.status.success(),
+        "--chunk_size must be rejected as removed public knob"
+    );
+
+    t.ok(&["farm", "down", "--provider", "lab"])?;
     Ok(())
 }
 

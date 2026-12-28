@@ -1725,7 +1725,7 @@ fn p_rs_1_render_sequence_worker_waits_retries_reuses_verified_and_never_spawns_
             "width": 16,
             "height": 16,
             "samples": 2,
-            "chunk_size": 1,
+
             "engine": "CYCLES",
             "device": "GPU",
             "worker": "seq-gpu",
@@ -2046,7 +2046,7 @@ fn p_rs_2_render_sequence_worker_survives_disconnect_restart_and_rejects_unknown
             "width": 16,
             "height": 16,
             "samples": 2,
-            "chunk_size": 1,
+
             "engine": "CYCLES",
             "device": "GPU",
             "worker": worker_sel,

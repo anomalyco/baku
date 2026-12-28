@@ -50,6 +50,7 @@
       "unhealthy": ["error", "failed", "unhealthy"]
     }
   },
+  "default_presets": ["rtx4090", "l40s", "a100"],
   "presets": {
     "rtx4090": {
       "gpu": "RTX4090",

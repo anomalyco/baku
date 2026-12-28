@@ -164,7 +164,7 @@ fn rs11_gpu_render_suite() {
         "render.sequence",
         json!({
             "frame_start": 1, "frame_end": 7, "frame_step": 2,
-            "out_dir": p("seq"), "chunk_size": 4, "detail": true,
+            "out_dir": p("seq"), "detail": true,
             "width": 160, "height": 90, "samples": 2
         }),
     );
@@ -177,7 +177,7 @@ fn rs11_gpu_render_suite() {
         "render.sequence",
         json!({
             "frame_start": 1, "frame_end": 5, "frame_step": 2,
-            "out_dir": p("seq_mp4"), "chunk_size": 3,
+            "out_dir": p("seq_mp4"),
             "width": 160, "height": 90, "samples": 1,
             "encode_mp4": "sequence.mp4", "fps": 12
         }),

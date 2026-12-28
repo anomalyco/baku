@@ -41,6 +41,13 @@ pub(super) struct Task {
     /// bytes before rendering. Never accepted on other lanes.
     #[serde(default)]
     pub reload: bool,
+    /// Monotonic generation of the optional per-lease `sim_slice.basim` sidecar
+    /// placed beside `scene.blend` by the trusted launcher. When non-zero, the
+    /// child mmaps/re-mmaps `sim_slice.basim` on generation change and binds
+    /// per-frame sim payloads from it (with shared static chunks resolved from
+    /// the base `scene.blend`) without ever reopening the base `.blend`.
+    #[serde(default)]
+    pub slice_gen: u64,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[serde(default)]
     pub retain: bool,
@@ -84,6 +91,7 @@ impl Task {
             },
             probe: true,
             reload: false,
+            slice_gen: 0,
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             retain: cfg!(target_os = "macos") && device == Device::Metal,
             #[cfg(target_os = "macos")]
@@ -518,13 +526,30 @@ pub(super) fn serve() -> Result<()> {
         .context(Failure(Reason::DeviceActivation))
         .map_err(backend)?;
 
+    let first_slice = if !task.probe && task.slice_gen != 0 {
+        Some(
+            input_bundle(&sim_slice_path(prepared.input()))
+                .context(Failure(Reason::SceneInput))?,
+        )
+    } else {
+        None
+    };
+
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     let started = super::timestamp_us();
-    let bound = input
-        .as_ref()
-        .map(|bundle| bundle.bind(&mut engine, task.unit.frame, prepared.scratch()))
-        .transpose()
-        .context(Failure(Reason::FrameAssets))?;
+    let bound = match (first_slice.as_ref(), input.as_ref()) {
+        (Some(slice), base) => Some(
+            slice
+                .bind_with_shared(&mut engine, task.unit.frame, prepared.scratch(), base)
+                .context(Failure(Reason::FrameAssets))?,
+        ),
+        (None, Some(bundle)) => Some(
+            bundle
+                .bind(&mut engine, task.unit.frame, prepared.scratch())
+                .context(Failure(Reason::FrameAssets))?,
+        ),
+        (None, None) => None,
+    };
     if input.is_some() {
         ba_ffi::actor::verify_bound_evaluators(&engine).context(Failure(Reason::FrameAssets))?;
     }
@@ -550,7 +575,7 @@ pub(super) fn serve() -> Result<()> {
     #[cfg(target_os = "linux")]
     if let Some(control) = linux_control {
         let bundle = input.as_ref().context("missing sealed scene")?;
-        return control.finish(&mut engine, &prepared, bundle, &task, started);
+        return control.finish(&mut engine, &prepared, bundle, first_slice, &task, started);
     }
     Ok(())
 }
@@ -611,12 +636,14 @@ mod linux_warm {
             engine: &mut NativeEngine,
             prepared: &platform::Prepared,
             bundle: &Bundle,
+            mut slice_bundle: Option<Bundle>,
             first: &Task,
             started: u64,
         ) -> Result<()> {
             ensure!(!first.probe && first.retain, "invalid retained linux task");
             self.reply(first.unit, started)?;
             let gpu = !matches!(first.recipe.device, Device::Cpu);
+            let mut active_slice_gen = first.slice_gen;
             loop {
                 let task = self.tasks.recv().context("launcher closed")?;
                 let dimensions = validate_task(&task)?;
@@ -624,12 +651,28 @@ mod linux_warm {
                     !task.probe && task.retain && !task.reload && task.recipe == first.recipe,
                     "invalid retained task"
                 );
+                if task.slice_gen != active_slice_gen {
+                    drop(slice_bundle.take());
+                    if task.slice_gen != 0 {
+                        slice_bundle = Some(
+                            input_bundle(&sim_slice_path(prepared.input()))
+                                .context(Failure(Reason::SceneInput))?,
+                        );
+                    }
+                    active_slice_gen = task.slice_gen;
+                }
                 fs::remove_dir_all(prepared.scratch())?;
                 fs::create_dir(prepared.scratch())?;
                 let started = super::super::timestamp_us();
-                let bound = bundle
-                    .bind(engine, task.unit.frame, prepared.scratch())
-                    .context(Failure(Reason::FrameAssets))?;
+                let bound = if let Some(slice) = slice_bundle.as_ref() {
+                    slice
+                        .bind_with_shared(engine, task.unit.frame, prepared.scratch(), Some(bundle))
+                        .context(Failure(Reason::FrameAssets))?
+                } else {
+                    bundle
+                        .bind(engine, task.unit.frame, prepared.scratch())
+                        .context(Failure(Reason::FrameAssets))?
+                };
                 ba_ffi::actor::verify_bound_evaluators(engine).context(Failure(Reason::FrameAssets))?;
                 let png = task
                     .render(|| render_farm_unit(engine, task.recipe, task.unit, prepared.scratch()))
@@ -727,6 +770,8 @@ mod metal {
             );
             self.reply(first.unit, started)?;
             let mut sealed: Option<Bundle> = None;
+            let mut slice_bundle: Option<Bundle> = None;
+            let mut active_slice_gen = 0u64;
             loop {
                 let task = self.tasks.recv().context("launcher closed")?;
                 let dimensions = validate_task(&task)?;
@@ -739,6 +784,8 @@ mod metal {
                     // scratch, then reset and open the launcher's new sealed
                     // input. A failed reopen exits the child; the parent kills
                     // and reaps it and a later demand performs a true restart.
+                    drop(slice_bundle.take());
+                    active_slice_gen = 0;
                     drop(sealed.take());
                     let bundle =
                         input_bundle(prepared.input()).context(Failure(Reason::SceneInput))?;
@@ -747,14 +794,28 @@ mod metal {
                         .context(Failure(Reason::DeviceActivation))?;
                     sealed = Some(bundle);
                 }
+                if task.slice_gen != active_slice_gen {
+                    drop(slice_bundle.take());
+                    if task.slice_gen != 0 {
+                        slice_bundle = Some(
+                            input_bundle(&sim_slice_path(prepared.input()))
+                                .context(Failure(Reason::SceneInput))?,
+                        );
+                    }
+                    active_slice_gen = task.slice_gen;
+                }
                 fs::remove_dir_all(prepared.scratch())?;
                 fs::create_dir(prepared.scratch())?;
                 let started = super::super::timestamp_us();
-                let bound = sealed
-                    .as_ref()
-                    .context("missing scene")?
-                    .bind(engine, task.unit.frame, prepared.scratch())
-                    .context(Failure(Reason::FrameAssets))?;
+                let base = sealed.as_ref().context("missing scene")?;
+                let bound = if let Some(slice) = slice_bundle.as_ref() {
+                    slice
+                        .bind_with_shared(engine, task.unit.frame, prepared.scratch(), Some(base))
+                        .context(Failure(Reason::FrameAssets))?
+                } else {
+                    base.bind(engine, task.unit.frame, prepared.scratch())
+                        .context(Failure(Reason::FrameAssets))?
+                };
                 ba_ffi::actor::verify_bound_evaluators(engine).context(Failure(Reason::FrameAssets))?;
                 let png = task
                     .render(|| render_farm_unit(engine, task.recipe, task.unit, prepared.scratch()))
@@ -815,6 +876,10 @@ fn validate_task(task: &Task) -> Result<[u32; 2]> {
         );
     }
     Ok(dimensions)
+}
+
+pub(super) fn sim_slice_path(input: &std::path::Path) -> std::path::PathBuf {
+    input.with_file_name("sim_slice.basim")
 }
 
 fn input_bundle(input: &std::path::Path) -> Result<Bundle> {

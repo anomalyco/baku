@@ -34,6 +34,7 @@ pub struct Counts {
 struct Machine {
     id: String,
     tag: String,
+    gpu: String,
     token: String,
     process: Option<Process>,
     root: Node,
@@ -46,6 +47,10 @@ struct State {
     machines: Vec<Machine>,
     lose_next: bool,
     create_status: Option<u16>,
+    /// Map of GPU ID -> (HTTP code, refusal detail) for simulating stockouts.
+    gpu_stockout: BTreeMap<String, (u16, String)>,
+    /// Ordered history of GPU IDs attempted in POST create.
+    attempted_gpus: Vec<String>,
     hidden: bool,
     missing_detail: bool,
     delayed_delete: bool,
@@ -134,6 +139,17 @@ impl Server {
         Ok(())
     }
 
+    pub fn stockout_gpu(&self, gpu: &str, code: u16, detail: &str) -> Result<()> {
+        self.state()?
+            .gpu_stockout
+            .insert(gpu.to_owned(), (code, detail.to_owned()));
+        Ok(())
+    }
+
+    pub fn attempted_gpus(&self) -> Result<Vec<String>> {
+        Ok(self.state()?.attempted_gpus.clone())
+    }
+
     pub fn publish(&self) -> Result<()> {
         self.state()?.hidden = false;
         Ok(())
@@ -218,11 +234,15 @@ impl State {
     fn handle(&mut self, api: Api, op: Operation) -> Result<Option<(u16, Value)>> {
         self.counts.requests += 1;
         let result = match op {
-            Operation::Quote => {
+            Operation::Quote(gpu) => {
                 self.counts.quotes += 1;
-                api.quote()
+                api.quote_for(&gpu)
             }
-            Operation::Create { tag, token } => {
+            Operation::Create { tag, token, gpu } => {
+                self.attempted_gpus.push(gpu.clone());
+                if let Some((code, detail)) = self.gpu_stockout.get(&gpu).cloned() {
+                    return Ok(Some((code, serde_json::json!({"error": detail}))));
+                }
                 if let Some(code) = self.create_status.take() {
                     return Ok(Some((code, serde_json::json!({"detail":token}))));
                 }
@@ -239,10 +259,11 @@ impl State {
                     root.use_optix()?;
                 }
                 let process = Some(root.worker(&token)?);
-                let reply = api.created(&id, &tag);
+                let reply = api.created_gpu(&id, &tag, &gpu);
                 self.machines.push(Machine {
                     id,
                     tag,
+                    gpu,
                     token,
                     root,
                     process,
@@ -268,7 +289,7 @@ impl State {
                         && m.process.is_some()
                         && tag.as_ref().is_none_or(|t| t == &m.tag)
                     {
-                        rows.push(api.row(&m.id, &m.tag));
+                        rows.push(api.row_gpu(&m.id, &m.tag, &m.gpu));
                     }
                 }
                 api.list(rows)
@@ -287,7 +308,7 @@ impl State {
                     self.counts.confirmed += 1;
                     return Ok(Some((404, Value::Null)));
                 }
-                api.row(&id, &machine.tag)
+                api.row_gpu(&id, &machine.tag, &machine.gpu)
             }
             Operation::Delete(id) => {
                 let machine = self

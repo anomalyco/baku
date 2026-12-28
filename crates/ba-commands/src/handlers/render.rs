@@ -7504,6 +7504,28 @@ pub fn handle_sequence(
     render_console::run_with_chunks(|console| render_sequence(ctx, params, console))
 }
 
+/// Adaptive default sequence chunk size (auto-sized from frame count; the farm
+/// scheduler further adapts per-lease slices from active workers and measured
+/// frame throughput). Never exposed as a user/agent CLI or MCP knob.
+fn auto_sequence_chunk_size(frame_count: usize) -> usize {
+    match frame_count {
+        0..=1 => 1,
+        2..=8 => 4,
+        9..=32 => 10,
+        _ => 16,
+    }
+}
+
+fn reject_chunk_size_param(params: &Value) -> Result<(), CommandError> {
+    if params.get("chunk_size").is_some_and(|v| !v.is_null()) {
+        return Err(invalid(
+            "chunk_size is no longer a public parameter",
+            "Omit --chunk_size / chunk_size; Baku auto-sizes sequence and farm chunks adaptively.",
+        ));
+    }
+    Ok(())
+}
+
 /// Fail-fast farm eligibility preflight for `ba render.sequence --provider ...`,
 /// invoked by the CLI BEFORE provisioning cloud pods so ineligible scenes never
 /// bill provider capacity.
@@ -7666,12 +7688,7 @@ fn preflight_farm_sequence_inner(
             }
         }
     }
-    let _ = check_range(
-        "chunk_size",
-        get_i32(params, "chunk_size")?.unwrap_or(10),
-        1,
-        10000,
-    )?;
+    reject_chunk_size_param(params)?;
     let width = get_i32(params, "width")?.unwrap_or(0);
     let height = get_i32(params, "height")?.unwrap_or(0);
     let percentage = get_i32(params, "percentage")?.unwrap_or(0);
@@ -8563,12 +8580,8 @@ fn render_sequence_remote(
             "Check that the path is writable.",
         )
     })?;
-    let chunk_size = check_range(
-        "chunk_size",
-        get_i32(params, "chunk_size")?.unwrap_or(10),
-        1,
-        10000,
-    )? as usize;
+    reject_chunk_size_param(params)?;
+    let chunk_size = auto_sequence_chunk_size(frames.len());
     let mut warnings: Vec<String> = pin.meta.warnings.clone();
     let width_param = get_i32(params, "width")?.unwrap_or(0);
     let height_param = get_i32(params, "height")?.unwrap_or(0);
@@ -8641,6 +8654,7 @@ fn render_sequence_remote(
     )?
     .ok_or_else(|| farm::remote_only_local_error(&ctx.state.session_id, &pin))?;
 
+    farm.set_live_out_dir(&out_dir);
     farm.dispatch(
         ctx.engine,
         frames.clone(),
@@ -9129,12 +9143,7 @@ fn preflight_farm_sequence_remote_pinned(
             }
         }
     }
-    let _ = check_range(
-        "chunk_size",
-        get_i32(params, "chunk_size")?.unwrap_or(10),
-        1,
-        10000,
-    )?;
+    reject_chunk_size_param(params)?;
     let _ = farm::remote_file_format(params, pin)?;
     let _ = farm::remote_film_transparent(params, pin)?;
     let _ = reject_remote_passes(params, pin)?;
@@ -9308,12 +9317,8 @@ fn render_sequence_inner(
         )
     })?;
 
-    let chunk_size = check_range(
-        "chunk_size",
-        get_i32(params, "chunk_size")?.unwrap_or(10),
-        1,
-        10000,
-    )? as usize;
+    reject_chunk_size_param(params)?;
+    let chunk_size = auto_sequence_chunk_size(frames.len());
     let mut warnings: Vec<String> = Vec::new();
 
     let width = get_i32(params, "width")?.unwrap_or(0);
@@ -9593,6 +9598,7 @@ fn render_sequence_inner(
         #[cfg(feature = "farm")]
         if let Some(farm) = &mut farm {
             if let Some(missing) = pending.take() {
+                farm.set_live_out_dir(&out_dir);
                 farm.dispatch(eng, missing, farm_chunk_size, calibration, &mut farm_report)?;
             }
             if let Some(intervals) = farm.supply(run, stage)? {

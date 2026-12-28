@@ -39,6 +39,7 @@
     "terminate": { "method": "DELETE", "path": "/v2/pods/{id}" },
     "resource": { "id": "/id", "tag": "/name", "state": "/status", "terminal": ["TERMINATED"], "unhealthy": ["EXITED", "DEAD", "FAILED", "ERROR"] }
   },
+  "default_presets": ["rtx5090", "rtx4090", "l40s"],
   "presets": {
     "rtx4090": {
       "gpu": "NVIDIA GeForce RTX 4090",

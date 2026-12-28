@@ -291,6 +291,9 @@ pub(super) struct Launcher {
     pub running: Arc<AtomicBool>,
     /// Farm-cached native v2 extension directories for the active offer.
     pub ext_dirs: Arc<std::sync::Mutex<Vec<PathBuf>>>,
+    /// Optional active per-lease delta sim-slice sidecar (`BASIM001`/`BAFLUID1`
+    /// with `blend == 0`) paired with a monotonically increasing generation.
+    pub sim_slice: Arc<std::sync::Mutex<(u64, Option<Arc<tempfile::TempPath>>)>>,
     /// Warm persistent `--remote-run-child` processes keyed by session ID.
     pub remote_pool: super::remote_child::RemoteRunPool,
     // The spawned child supervisor owns this guard until the child is
@@ -304,6 +307,15 @@ impl Renderer for Launcher {
     }
     fn set_offer_extensions(&self, dirs: Vec<PathBuf>) {
         *self.ext_dirs.lock().unwrap_or_else(|e| e.into_inner()) = dirs;
+    }
+    fn set_offer_sim_slice(&self, slice: Option<Arc<tempfile::TempPath>>) {
+        let mut guard = self.sim_slice.lock().unwrap_or_else(|e| e.into_inner());
+        let next_gen = if slice.is_some() {
+            guard.0.wrapping_add(1).max(1)
+        } else {
+            0
+        };
+        *guard = (next_gen, slice);
     }
     async fn run_remote(
         &self,
@@ -395,6 +407,7 @@ impl Renderer for Launcher {
         if !self.ready.load(Ordering::Acquire) {
             return Err(Reason::Warming);
         }
+        let slice_gen = self.sim_slice.lock().unwrap_or_else(|e| e.into_inner()).0;
         self.launch(
             Some(scene),
             child::Task {
@@ -402,6 +415,7 @@ impl Renderer for Launcher {
                 unit,
                 probe: false,
                 reload: false,
+                slice_gen,
                 #[cfg(any(target_os = "macos", target_os = "linux"))]
                 retain: cfg!(target_os = "linux") || self.device == Device::Metal,
                 #[cfg(target_os = "macos")]
@@ -458,6 +472,7 @@ impl Launcher {
         let running = self.running.clone();
         let diagnostic = self.diagnostic.clone();
         let ext_dirs = self.ext_dirs.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let sim_slice = self.sim_slice.lock().unwrap_or_else(|e| e.into_inner()).1.clone();
         // A dropped connection cancels the task, but never drops its kernel
         // admission handles while the child might still be alive.
         let _cancel = stop.clone().drop_guard();
@@ -474,7 +489,7 @@ impl Launcher {
                 &cfg,
                 &dir,
                 &exe,
-                (scene, task, diagnostic, ext_dirs),
+                (scene, sim_slice, task, diagnostic, ext_dirs),
                 stop,
                 &running,
             )
@@ -524,16 +539,40 @@ fn staging_disk_full_survives_context() {
     assert!(!disk_full(&anyhow::anyhow!("render failed")));
 }
 
+pub(super) async fn stage_sim_slice(
+    input_path: &Path,
+    sim_slice: Option<&Arc<tempfile::TempPath>>,
+) -> Result<()> {
+    let dst = super::child::sim_slice_path(input_path);
+    match sim_slice {
+        Some(src) => {
+            let tmp = input_path.with_file_name("sim_slice.next");
+            let _ = tokio::fs::remove_file(&tmp).await;
+            if tokio::fs::hard_link(&**src, &tmp).await.is_err() {
+                tokio::fs::copy(&**src, &tmp).await?;
+            }
+            tokio::fs::rename(&tmp, &dst).await?;
+        }
+        None => {
+            let _ = tokio::fs::remove_file(&dst).await;
+        }
+    }
+    Ok(())
+}
+
+type RenderInputs = (
+    Option<Arc<tempfile::TempPath>>,
+    Option<Arc<tempfile::TempPath>>,
+    child::Task,
+    child::Diagnostic,
+    Vec<PathBuf>,
+);
+
 async fn render(
     cfg: &BaConfig,
     state: &Path,
     exe: &Path,
-    (scene, task, diagnostic, ext_dirs): (
-        Option<Arc<tempfile::TempPath>>,
-        child::Task,
-        child::Diagnostic,
-        Vec<PathBuf>,
-    ),
+    (scene, sim_slice, task, diagnostic, ext_dirs): RenderInputs,
     stop: CancellationToken,
     running: &AtomicBool,
 ) -> Result<Option<Vec<u8>>> {
@@ -546,10 +585,24 @@ async fn render(
             if tokio::fs::hard_link(&**path, &input).await.is_err() {
                 tokio::fs::copy(&**path, &input).await?;
             }
+            if task.slice_gen != 0 {
+                stage_sim_slice(&input, sim_slice.as_ref()).await?;
+            }
             input
         }
         #[cfg(not(unix))]
-        Some(path) => path.to_path_buf(),
+        Some(path) => {
+            if task.slice_gen != 0 {
+                let input = scratch.path().join("scene.blend");
+                if tokio::fs::hard_link(&**path, &input).await.is_err() {
+                    tokio::fs::copy(&**path, &input).await?;
+                }
+                stage_sim_slice(&input, sim_slice.as_ref()).await?;
+                input
+            } else {
+                path.to_path_buf()
+            }
+        }
         None => {
             let input = scratch.path().join("scene.blend");
             tokio::fs::write(&input, b"baku/reference/1").await?;
@@ -777,6 +830,7 @@ async fn cached_warmup_withholds_credit_until_residency_returns() {
         exe: PathBuf::new(),
         running: Default::default(),
         ext_dirs: Default::default(),
+        sim_slice: Default::default(),
         remote_pool: Default::default(),
         ready: AtomicBool::new(true),
         diagnostic: Default::default(),

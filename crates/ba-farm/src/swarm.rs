@@ -270,8 +270,20 @@ impl Plan {
     pub fn leave(&mut self, owner: Owner) {
         self.solo_stagers.remove(&owner);
         self.senders.remove(&owner);
+        self.active.remove(&owner);
         if self.participants.remove(&owner).is_some() && !self.signatures.is_empty() {
-            self.revoke();
+            if self.participants.len() >= 2 {
+                // Re-sign an updated grant for the remaining healthy cohort
+                // instead of killing P2P for surviving siblings.
+                self.signed = None;
+                self.needs_upgrade_push = true;
+            } else {
+                // Drop active revokers when fewer than 2 peers remain, while
+                // keeping the plan open if a replacement worker joins later.
+                self.active.clear();
+                self.signed = None;
+                self.last_grant_payload = None;
+            }
         }
     }
 
@@ -405,8 +417,15 @@ impl Plan {
                 }
             }
         }
-        self.active
-            .insert(owner, link.grant(run, grant, relay, self.scope.clone())?);
+        if let Some(revoker) = self.active.get_mut(&owner) {
+            // Re-issuing a grant on a subsequent offer for the same peer/run:
+            // upgrade in place rather than dropping the old Revoker (whose Drop
+            // sends RevokeSwarm and would tear down the sibling's active grant).
+            revoker.upgrade(grant, relay, self.scope.clone())?;
+        } else {
+            self.active
+                .insert(owner, link.grant(run, grant, relay, self.scope.clone())?);
+        }
         Ok(true)
     }
 
@@ -420,7 +439,6 @@ impl Plan {
         if self.closed
             || !(2..=ba_protocol::farm::MAX_PEERS).contains(&self.participants.len())
             || !self.participants.contains_key(&owner)
-            || self.active.contains_key(&owner)
         {
             return Ok(None);
         }

@@ -551,6 +551,11 @@ impl Run {
     /// Each new negotiated profile first computes the *same* reference
     /// ordinal as home. Its receipt is durable but in a disjoint journal
     /// namespace. It never advances public progress or replaces home pixels.
+    pub(crate) fn can_delegate(&self) -> bool {
+        let reserve_for_home = !self.access.skip_home && self.direct.is_none();
+        self.scheduler.can_delegate_for(reserve_for_home)
+    }
+
     pub(crate) fn pull(
         &mut self,
         owner: Owner,
@@ -559,7 +564,7 @@ impl Run {
         lanes: usize,
         now: Instant,
     ) -> Result<Option<Lease>> {
-        if self.declined.contains(&owner.peer) || !self.scheduler.can_delegate() {
+        if self.declined.contains(&owner.peer) || !self.can_delegate() {
             return Ok(None);
         }
         if calibrate {
@@ -587,7 +592,10 @@ impl Run {
                 Some(_) => {}
             }
         }
-        let lease = self.scheduler.pull_remote(owner, lanes, now);
+        let reserve_for_home = !self.access.skip_home && self.direct.is_none();
+        let lease = self
+            .scheduler
+            .pull_remote_for(owner, lanes, now, reserve_for_home);
         if let Some(ref l) = lease {
             self.record_issued(owner, l);
         }
@@ -938,13 +946,26 @@ impl State {
         self.peers.remove(&peer);
         self.fail_remote_ops(peer, None, reason);
         for run in self.runs.values_mut() {
-            if run.access.includes(peer, cloud)
+            let has_surviving_peer = run.direct.is_none()
+                && self.peers.iter().any(|(&pid, other)| {
+                    pid != peer
+                        && run.access.includes(pid, other.cloud)
+                        && !run.declined.contains(&other.owner.peer)
+                        && (other.conn.open()
+                            || (other.state == "reconnecting" && !other.health_status.is_dead()))
+                        && !matches!(other.state, "yielded" | "unavailable")
+                });
+            if !has_surviving_peer
+                && run.access.includes(peer, cloud)
                 && run.direct.is_none_or(|target| target.peer == owner.peer)
                 && !run.scheduler.complete()
                 && !run.declined.contains(&owner.peer)
             {
                 run.refusal
                     .get_or_insert_with(|| json!({"reason":reason,"worker":peer.to_string()}));
+            }
+            if run.calibration_leader == Some(owner.peer) {
+                run.calibration_leader = None;
             }
             run.swarm.leave(owner);
             run.release(owner);
@@ -3374,8 +3395,20 @@ impl Home {
                     true
                 } else {
                     s.peers.remove(&id);
-                    for run in s.runs.values_mut() {
-                        if run.access.includes(id, cloud)
+                    let state = &mut *s;
+                    for run in state.runs.values_mut() {
+                        let has_surviving_peer = run.direct.is_none()
+                            && state.peers.iter().any(|(&pid, other)| {
+                                pid != id
+                                    && run.access.includes(pid, other.cloud)
+                                    && !run.declined.contains(&other.owner.peer)
+                                    && (other.conn.open()
+                                        || (other.state == "reconnecting"
+                                            && !other.health_status.is_dead()))
+                                    && !matches!(other.state, "yielded" | "unavailable")
+                            });
+                        if !has_surviving_peer
+                            && run.access.includes(id, cloud)
                             && run.direct.is_none_or(|target| target == owner)
                             && !run.scheduler.complete()
                             && !run.declined.contains(&owner.peer)
@@ -3383,6 +3416,9 @@ impl Home {
                             run.refusal.get_or_insert_with(
                                 || json!({"reason":"worker_offline","worker":id.to_string()}),
                             );
+                        }
+                        if run.calibration_leader == Some(owner.peer) {
+                            run.calibration_leader = None;
                         }
                         run.swarm.leave(owner);
                         run.release(owner);
@@ -4366,7 +4402,7 @@ impl RunHandle {
                 }
                 if r.direct.is_some()
                     && (!expired.is_empty()
-                        || (r.scheduler.pending() > 0 && !r.scheduler.can_delegate()))
+                        || (r.scheduler.pending() > 0 && !r.can_delegate()))
                 {
                     r.refusal = Some(json!({"reason":"worker_timeout"}));
                     bail!("worker lease expired");

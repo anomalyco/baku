@@ -348,8 +348,8 @@ impl ProtocolHandler for CloudBrokerService {
 
 fn validate_submit(header: &SubmitHeader) -> std::result::Result<(), BrokerError> {
     let bad = |msg: &str| BrokerError::new(BrokerErrorKind::InvalidRequest, msg);
-    if header.selection.provider.is_empty() || header.selection.preset.is_empty() {
-        return Err(bad("provider and preset are required"));
+    if header.selection.provider.is_empty() {
+        return Err(bad("provider is required"));
     }
     if header.selection.count == 0 || header.selection.count > ba_protocol::farm::MAX_PEERS as u32 {
         return Err(BrokerError::new(
@@ -441,8 +441,8 @@ async fn recv_bytes_hashed(
 
 fn validate_remote_selection(selection: &CloudSelection) -> std::result::Result<(), BrokerError> {
     let bad = |msg: &str| BrokerError::new(BrokerErrorKind::InvalidRequest, msg);
-    if selection.provider.is_empty() || selection.preset.is_empty() {
-        return Err(bad("provider and preset are required"));
+    if selection.provider.is_empty() {
+        return Err(bad("provider is required"));
     }
     if selection.count == 0 || selection.count > ba_protocol::farm::MAX_PEERS as u32 {
         return Err(BrokerError::new(

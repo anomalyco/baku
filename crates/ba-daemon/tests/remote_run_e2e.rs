@@ -1475,7 +1475,7 @@ pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
         run1["sim_bytes"]
     );
 
-    // Step 2: parallel render sequence with chunk_size 1 across the three pods.
+    // Step 2: parallel render sequence across the three pods (adaptive chunking).
     let out_dir = root.join("frames");
     let out_dir_s = out_dir.to_string_lossy().into_owned();
     let seq_out = guard.home.ba(
@@ -1490,8 +1490,7 @@ pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
             "1",
             "--frame_end",
             "3",
-            "--chunk_size",
-            "1",
+
             "--out_dir",
             &out_dir_s,
         ],

@@ -176,6 +176,12 @@ impl Config {
             micro(&p.max_usd_per_hour)?;
             self.adapter.check_preset(p, &self.namespace)?;
         }
+        for name in &self.default_presets {
+            ensure!(
+                self.presets.contains_key(name),
+                "default_presets references unknown preset '{name}'"
+            );
+        }
         Ok(())
     }
 }
@@ -548,6 +554,7 @@ fn manage_in(dir: &Path, state: &Path, args: &[String]) -> Result<Value> {
                 "image": c.image,
                 "namespace": c.namespace,
                 "presets": c.presets,
+                "default_presets": c.default_presets,
                 "limits": c.limits,
                 "funding_cap_usd": c.funding_cap_usd,
                 "funding_project": reg.project,

@@ -77,10 +77,15 @@ impl Instance {
     pub fn touch(&mut self, now: u64) {
         if now >= self.last_active {
             self.last_active = now;
-            self.keep_warm_until = now
-                .checked_add(self.keep_warm_s)
-                .unwrap_or(self.expires_at)
-                .min(self.expires_at);
+            // Extend keep_warm_until smoothly on active progress; clamp only
+            // when still below expires_at so an active pod running past its
+            // initial reservation horizon stays alive until idle or budget cap.
+            let next_warm = now.saturating_add(self.keep_warm_s);
+            self.keep_warm_until = if now < self.expires_at {
+                next_warm.min(self.expires_at)
+            } else {
+                next_warm
+            };
         }
     }
 
@@ -181,7 +186,7 @@ impl Ledger {
                 || row.started_at > self.updated_at
                 || row.last_active < row.started_at
                 || row.keep_warm_s > lifetime
-                || !(row.started_at..=row.expires_at).contains(&row.keep_warm_until)
+                || row.keep_warm_until < row.started_at
                 || validate_session_id(&row.session).is_err()
                 || validate_session_id(&row.preset).is_err()
                 || !row.tag.strip_prefix(&prefix).is_some_and(|s| is_hex(s, 16))

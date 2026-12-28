@@ -60,6 +60,7 @@ struct Lane {
     /// Identity of the verified scene bytes currently staged in this private
     /// work directory. None right after a fresh probe, before the first scene.
     scene: Option<Arc<tempfile::TempPath>>,
+    slice_gen: u64,
     ext_dirs: Vec<std::path::PathBuf>,
 }
 
@@ -148,6 +149,7 @@ impl Lane {
             dir,
             permit,
             scene: None,
+            slice_gen: 0,
             ext_dirs,
         }))
     }
@@ -419,12 +421,36 @@ impl Pool {
                         });
                     }
                     lane.scene = Some(Arc::clone(current_scene));
+                    lane.slice_gen = 0;
                     task.reload = replaced;
                 } else {
                     task.reload = false;
                 }
+                let (want_gen, want_slice) = launcher
+                    .sim_slice
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                if want_gen != lane.slice_gen {
+                    let input_path = lane.dir.path().join("scene.blend");
+                    if let Err(error) =
+                        super::launcher::stage_sim_slice(&input_path, want_slice.as_ref()).await
+                    {
+                        lane.stop().await;
+                        slot.lane = None;
+                        launcher.ready.store(false, Ordering::Release);
+                        return Err(if super::launcher::disk_full(&error) {
+                            Reason::CacheFull
+                        } else {
+                            Reason::Failed
+                        });
+                    }
+                    lane.slice_gen = want_gen;
+                }
+                task.slice_gen = want_gen;
             } else {
                 task.reload = false;
+                task.slice_gen = 0;
             }
             let result = lane.run(launcher, &task, stop.clone()).await;
             match result {

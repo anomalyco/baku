@@ -208,7 +208,7 @@ fn sequence_child() {
         "render.frame must not initialize the frame store"
     );
 
-    let req = json!({"out_dir":out,"frame_start":1,"frame_end":7,"chunk_size":4,"device":device,"samples":1,"detail":true});
+    let req = json!({"out_dir":out,"frame_start":1,"frame_end":7,"device":device,"samples":1,"detail":true});
     let mut sequence = |req: &Value| {
         let events = Arc::new(Mutex::new(Vec::new()));
         let sink = events.clone();

@@ -627,6 +627,8 @@ impl Link {
                     | Message::RemoteRunDone { .. }
                     | Message::PullScene { .. }
                     | Message::OfferRemote { .. }
+                    | Message::SimSlice { .. }
+                    | Message::SimSlicePrepared { .. }
             ) || self.conn.alpn() == crate::wire::METERED_ALPN,
             "remote run messages require the negotiated metered ALPN"
         );
@@ -658,6 +660,8 @@ impl Link {
                             | Message::RemoteRunDone { .. }
                             | Message::PullScene { .. }
                             | Message::OfferRemote { .. }
+                            | Message::SimSlice { .. }
+                            | Message::SimSlicePrepared { .. }
                     ) || self.conn.alpn() == crate::wire::METERED_ALPN,
                     "remote run messages require the negotiated metered ALPN"
                 );
