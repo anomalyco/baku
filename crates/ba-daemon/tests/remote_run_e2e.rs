@@ -1673,3 +1673,208 @@ pub fn run(s: baku.Scene) needs { baku.Baku, std.sys.Stdio } fails { baku.BaErro
         "[test3] fail-closed diagnostics:\n  no-provider: {no_provider_text}\n  bogus-invite: {bogus_text}"
     );
 }
+
+#[test]
+fn multi_mb_ext_source_cloud_only_remote_run_and_p2p_render() {
+    if !cycles_worker_ready() {
+        eprintln!(
+            "skipping multi_mb_ext_source_cloud_only_remote_run_and_p2p_render: BA_CYCLES_WORKER not configured"
+        );
+        return;
+    }
+    let Some(blood) = real_blood() else {
+        eprintln!(
+            "skipping multi_mb_ext_source_cloud_only_remote_run_and_p2p_render: blood compiler not found"
+        );
+        return;
+    };
+    let root = common::root("rr-ext-mb");
+    let studio = root.join("studio");
+    std::fs::create_dir_all(&studio).unwrap();
+
+    // Build a multi-MB (20 MiB incompressible, multi-chunk / multi-batch) extension bundle.
+    let ext_dir = root.join("external_ext/baku_pure_ext");
+    compile_extension(&root, &ext_dir);
+    let weights_len = 20 * 1024 * 1024usize;
+    let mut weights = vec![0u8; weights_len];
+    let mut st = 0x517C_C1B7_2722_0A95u64;
+    let (chunks, _) = weights.as_chunks_mut::<8>();
+    for chunk in chunks {
+        st = st.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = st;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        *chunk = z.to_le_bytes();
+    }
+    write(&ext_dir.join("assets/weights.bin"), &weights);
+
+    write(
+        &studio.join("scene.blood"),
+        r##"use baku;
+use baku_pure_ext;
+
+pub fn run(s: baku.Scene) needs { baku.Baku, baku.BakuExt, std.sys.Stdio } fails { baku.BaError } {
+    s.fps(24u32)?
+    s.frame_range(1i32, 2i32)?
+    s.sky(0.05, 0.06, 0.09)?
+    let req: Vec<u8> = Vec.new<u8>()
+    let marker = s.ext_call("baku.pure_ext.marker", req.view_of())?
+    let name = std.text.from_utf8_lossy(marker.view_of())
+    std.sys.Stdio.write_out(std.bytes.of_str("EXT_MARKER=${name}\n")) ?? ()
+    let mat = s.material("HeroMat", baku.pbr(0.8, 0.4, 0.2, 0.0, 0.4))?
+    let _ = s.box(name, 1.0, 1.0, 1.0)?.at(0.0, 0.0, 0.5)?.mat(mat)?
+    let _ = s.light(baku.area(250.0, 1.5).at(0.0, -2.0, 2.5).look_at(0.0, 0.0, 0.5))?
+    s.shot(baku.Shot {
+        frame: 0,
+        name: "Main",
+        camera: baku.camera(35.0).at(0.0, -3.2, 1.0).look_at(0.0, 0.0, 0.5),
+    })?
+}
+"##,
+    );
+
+    let home = Node::new(&root.join("nodes/home"), "/nonexistent/blood");
+    let mut guard = CloudGuard {
+        home,
+        invites: Vec::new(),
+        workers: Vec::new(),
+        root: root.clone(),
+    };
+    let real_blood = blood.to_string_lossy().into_owned();
+    for i in 0..2 {
+        let mut invite_cmd = guard.home.ba_command();
+        invite_cmd.args(["--session", "s-ext", "worker", "invite"]);
+        let inv = invite_cmd.output().expect("invite worker");
+        assert!(
+            inv.status.success(),
+            "invite {i} failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&inv.stdout),
+            String::from_utf8_lossy(&inv.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&inv.stderr);
+        let id = stderr
+            .split_whitespace()
+            .skip_while(|w| *w != "invite")
+            .nth(1)
+            .unwrap_or_else(|| panic!("missing invite id in stderr: {stderr:?}"))
+            .to_owned();
+        let token = String::from_utf8(inv.stdout).unwrap().trim().to_owned();
+        guard.invites.push(id);
+        let worker_node = Node::new(&root.join(format!("nodes/w{i}")), &real_blood);
+        let (child, log) = worker_node.spawn_worker(&token);
+        guard.workers.push(WorkerProc { child, log });
+    }
+    let ids = guard.invites.join(",");
+
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let mut ready = vec![false; 2];
+    while ready.iter().any(|r| !r) {
+        for (i, id) in guard.invites.iter().enumerate() {
+            if ready[i] {
+                continue;
+            }
+            let out = guard.home.admin(&["inspect", id]);
+            if String::from_utf8_lossy(&out.stdout).trim() == "idle" {
+                ready[i] = true;
+            }
+        }
+        if ready.iter().all(|r| *r) {
+            break;
+        }
+        if Instant::now() >= deadline {
+            for (i, w) in guard.workers.iter().enumerate() {
+                eprintln!("[ext-mb] worker {i} log:\n{}", w.log_text());
+            }
+            panic!("cloud workers did not become idle; ready={ready:?}");
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+
+    let ext_flag = format!("baku.pure_ext={}", ext_dir.display());
+    let run_out = guard.home.ba(
+        &[
+            "--session",
+            "s-ext",
+            "run",
+            "scene.blood",
+            "--invite",
+            &ids,
+            "--cloud-only",
+            "--ext-source",
+            &ext_flag,
+            "--frame_start",
+            "1",
+            "--frame_end",
+            "2",
+            "--width",
+            "160",
+            "--height",
+            "120",
+            "--samples",
+            "4",
+        ],
+        &studio,
+        None,
+    );
+    let run_json = parse_json(&run_out, "multi-MB ext cloud-only run");
+    eprintln!("[ext-mb] run: {run_json}");
+    assert_eq!(run_json["ok"], true);
+    assert_eq!(run_json["remote"], true);
+    assert_eq!(run_json["home_bake_bytes_sent"], 0);
+    assert_eq!(run_json["home_bake_bytes_recv"], 0);
+    assert_eq!(run_json["stdout"], "EXT_MARKER=ExtBloodBox\n");
+    assert!(
+        run_json["logical_bytes"].as_u64().unwrap_or(0)
+            > run_json["raw_scene_bytes"].as_u64().unwrap_or(0) + weights_len as u64,
+        "expected pinned logical_bytes to include BAEXTE01 multi-MB extension envelope: {run_json}"
+    );
+    assert!(
+        run_json["input_bytes_uploaded"].as_u64().unwrap_or(0) >= weights_len as u64,
+        "expected >=20 MiB extension upload: {run_json}"
+    );
+
+    let out_dir = root.join("frames");
+    let out_dir_s = out_dir.to_string_lossy().into_owned();
+    let seq_out = guard.home.ba(
+        &[
+            "--session",
+            "s-ext",
+            "render.sequence",
+            "--invite",
+            &ids,
+            "--cloud-only",
+            "--frame_start",
+            "1",
+            "--frame_end",
+            "2",
+            "--out_dir",
+            &out_dir_s,
+        ],
+        &studio,
+        None,
+    );
+    let seq_json = parse_json(&seq_out, "multi-MB ext cloud-only render.sequence");
+    eprintln!("[ext-mb] render.sequence: {seq_json}");
+    assert_eq!(seq_json["frames_rendered"], 2);
+    for frame in 1..=2 {
+        let p = out_dir.join(format!("frame_{frame:04}.png"));
+        assert!(p.is_file(), "missing rendered frame {}", p.display());
+        let (luma, dims) = mean_luma(&p);
+        assert_eq!(dims, (160, 120));
+        assert!(luma > 0.5, "frame {frame} is black: luma={luma}");
+    }
+
+    let status_out = guard.home.ba(&["status"], &root, None);
+    let status = parse_json(&status_out, "home status after multi-MB ext render");
+    let jobs = status["farm"]["jobs"].as_array().expect("farm jobs array");
+    let job = jobs
+        .iter()
+        .find(|j| j["session"].as_str() == Some("s-ext") && j["verified"].as_u64() == Some(2))
+        .expect("render job in status");
+    assert_eq!(job["home_scene_bytes_sent"], 0, "{job}");
+    assert!(
+        job["peer_bytes_transferred"].as_u64().unwrap_or(0) > 0,
+        "expected pod-to-pod transfer for multi-MB ext scene: {job}"
+    );
+}

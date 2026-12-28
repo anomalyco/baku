@@ -337,14 +337,26 @@ impl Traffic {
             }
             let sent = pending.len();
             for (_slot, id, digest, transfer) in pending {
-                ensure!(
-                    matches!(
-                        timeout(IDLE, link.recv()).await??.1,
-                        Message::DataAck { transfer, hash, status: 0 }
-                            if transfer == id && hash == digest
-                    ),
-                    "missing transfer acknowledgement"
-                );
+                let deadline = tokio::time::Instant::now() + IDLE;
+                loop {
+                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    let (_, msg) = timeout(remaining, link.recv()).await??;
+                    match msg {
+                        Message::DataAck {
+                            transfer,
+                            hash,
+                            status: 0,
+                        } if transfer == id && hash == digest => break,
+                        Message::Progress { attempt, .. }
+                            if attempt == scope.offer || scope.attempt == Some(attempt) =>
+                        {
+                            // Tolerate benign in-scope liveness heartbeats interleaved on
+                            // the control stream without extending the IDLE deadline.
+                            continue;
+                        }
+                        _ => anyhow::bail!("missing transfer acknowledgement"),
+                    }
+                }
                 self.bump_progress();
                 if let Some(mut meter) = transfer {
                     meter.complete();
@@ -820,6 +832,81 @@ mod tests {
             assert_eq!(received, data);
             assert!(client.close_reason().is_none() && server.close_reason().is_none());
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn send_window_tolerates_interleaved_in_scope_progress_and_rejects_bad_frames() -> Result<()> {
+        let (_a, _b, mut tx, rx) = links().await?;
+        let mut sender = Traffic::default();
+        let scope = Scope {
+            run: [1; 16],
+            offer: [2; 16],
+            attempt: None,
+            ordinal: None,
+        };
+        let indices = [0, 1, 2, 3, 4, 5];
+        let data: &[u8] = b"multi-batch payload with heartbeats";
+
+        // 1. Interleaved in-scope Message::Progress frames between DataAcks succeed.
+        let send = sender.send_window(&mut tx, scope, Kind::Input, 10, &indices, |_| {
+            Ok((data, None))
+        });
+        let receive = async {
+            for (pos, &index) in indices.iter().enumerate() {
+                let mut stream = rx.conn.accept_uni().await?;
+                let header = wire::read_bulk_header(&mut stream).await?;
+                let credit = scope.at(Kind::Input, index, 10);
+                assert_eq!(header, credit.header(rx.epoch, Chunk::new(data)));
+                assert_eq!(stream.read_to_end(data.len()).await?, data);
+                if pos % 2 == 0 {
+                    rx.send(Message::Progress {
+                        attempt: scope.offer,
+                        stage: 0,
+                        ordinal: 0,
+                        elapsed_ms: (pos as u64 + 1) * 3000,
+                    })
+                    .await?;
+                }
+                rx.send(Message::DataAck {
+                    transfer: header.transfer_id,
+                    hash: header.sha256,
+                    status: 0,
+                })
+                .await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let (sent, received) =
+            timeout(crate::link::HELLO, async { tokio::join!(send, receive) }).await?;
+        received?;
+        sent?;
+
+        // 2. Wrong-offer Progress frame still fails with missing transfer acknowledgement.
+        let send_bad = sender.send_window(&mut tx, scope, Kind::Input, 11, &[0], |_| {
+            Ok((data, None))
+        });
+        let recv_bad = async {
+            let mut stream = rx.conn.accept_uni().await?;
+            let _header = wire::read_bulk_header(&mut stream).await?;
+            let _ = stream.read_to_end(data.len()).await?;
+            rx.send(Message::Progress {
+                attempt: [9; 16],
+                stage: 0,
+                ordinal: 0,
+                elapsed_ms: 3000,
+            })
+            .await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let (sent_bad, received_bad) =
+            timeout(crate::link::HELLO, async { tokio::join!(send_bad, recv_bad) }).await?;
+        received_bad?;
+        let err = sent_bad.unwrap_err().to_string();
+        assert!(
+            err.contains("missing transfer acknowledgement"),
+            "unexpected error: {err}"
+        );
         Ok(())
     }
 

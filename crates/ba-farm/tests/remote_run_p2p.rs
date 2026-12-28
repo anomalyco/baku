@@ -1753,3 +1753,158 @@ async fn bcb1_cloud_broker_forwards_remote_run_job_and_pull_scene() -> Result<()
     server.shutdown().await?;
     Ok(())
 }
+
+fn fill_incompressible(len: usize, seed: u64) -> Vec<u8> {
+    let mut out = vec![0u8; len];
+    let mut state = seed | 1;
+    let (chunks, rem) = out.as_chunks_mut::<8>();
+    for slot in chunks {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        *slot = z.to_le_bytes();
+    }
+    for (i, b) in rem.iter_mut().enumerate() {
+        *b = (state >> (i * 8)) as u8;
+    }
+    out
+}
+
+async fn run_multi_mb_ext_remote_run_case(
+    payload_bytes: usize,
+    throttle_bps: Option<u32>,
+) -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let ext_dir = compile_test_ext(root.path())?;
+    let payload = fill_incompressible(payload_bytes, 0xBA40_6840_1234_5678);
+    let payload_sha = sha256(&payload);
+    std::fs::write(ext_dir.join("assets/weights.bin"), &payload)?;
+
+    let opts = ResolveOptions {
+        extra_search_dirs: vec![ext_dir.clone()],
+        use_default_search_dirs: false,
+        extra_sources: Vec::new(),
+        config_path: None,
+        fetch_cache: root.path().join("fetch"),
+        allow_network: false,
+    };
+    let rig = Rig::new_with_ext(Some(opts)).await?;
+    #[cfg(feature = "test-hooks")]
+    if let Some(bps) = throttle_bps {
+        ba_farm::home::testing::throttle(&rig.home, bps);
+    }
+    #[cfg(not(feature = "test-hooks"))]
+    let _ = throttle_bps;
+
+    let mut pods = Vec::new();
+    for i in 0..3 {
+        pods.push(
+            rig.spawn_pod(
+                &format!("multi-mb-ext-pod-{i}"),
+                true,
+                None,
+                Duration::from_millis(300),
+            )
+            .await?,
+        );
+    }
+    let mut spec = remote_spec(&[("scene", "sim5_ext")]);
+    spec.extensions = ExtRunSpec {
+        required: vec![ExtRequirement {
+            id: "baku.test_ext".to_owned(),
+            eval_ids: vec!["baku.test_ext.eval".to_owned()],
+            provenance: None,
+        }],
+        sources: Vec::new(),
+        bake_actors: false,
+    };
+    let (bundle, _len) = build_bundle(rig.dir.path(), "multi-mb-ext-run", &spec)?;
+    let pod0 = [&pods[0]];
+    let permit = rig.mint_permit(&pod0).await?;
+    let handle = rig
+        .home
+        .start_cloud_remote_run(SESSION, None, &permit, &spec, &bundle)?;
+    let (result, _progress) = drive_remote_run(handle).await?;
+    let pin = ok_pin(result)?;
+    let expected = sim_scene(SCENE5, 0x33);
+    assert_eq!(pin.meta.raw_scene_len, expected.len() as u64);
+    assert_eq!(pin.meta.raw_scene_sha256, sha256(&expected));
+    assert!(pin.meta.has_ext_envelope, "pin must include BAEXTE01 envelope");
+    assert!(
+        pin.logical_bytes >= expected.len() as u64 + payload_bytes as u64,
+        "pinned logical bytes {} must include multi-MB extension payload",
+        pin.logical_bytes
+    );
+
+    let acct_after_run = rig.home.bake_accounting();
+    assert_eq!(acct_after_run.home_bake_bytes_sent, 0, "{acct_after_run:?}");
+    assert_eq!(acct_after_run.home_bake_bytes_recv, 0, "{acct_after_run:?}");
+    assert!(
+        acct_after_run.remote_run_input_bytes_sent >= payload_bytes as u64,
+        "expected multi-MB remote-run extension upload: {acct_after_run:?}"
+    );
+
+    for pod in &pods {
+        pod.state.set_expected(expected.clone());
+    }
+    let all: Vec<&Pod> = pods.iter().collect();
+    let permit_render = rig.mint_permit(&all).await?;
+    let run = rig.home.start_cloud_remote(
+        render_spec(vec![1, 2, 3, 4, 5, 6], 1, Calibration::Off),
+        None,
+        &permit_render,
+        &pin,
+    )?;
+    let frames = drive_render(run, 6).await?;
+    assert_eq!(frames.len(), 6);
+    assert_pods_scene(&all, true)?;
+    for pod in &pods[1..] {
+        let dirs = pod
+            .state
+            .seen_ext_dirs
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .with_context(|| format!("pod {} received no offer extension dirs", pod.name))?;
+        ensure!(!dirs.is_empty());
+        let got_weights = std::fs::read(dirs[0].join("assets/weights.bin"))?;
+        assert_eq!(got_weights.len(), payload_bytes);
+        assert_eq!(sha256(&got_weights), payload_sha);
+    }
+
+    let acct = rig.home.bake_accounting();
+    assert_eq!(acct.home_bake_bytes_sent, 0, "{acct:?}");
+    assert_eq!(acct.home_bake_bytes_recv, 0, "{acct:?}");
+    assert!(
+        acct.pod_to_pod_bytes > 0,
+        "expected sibling pods to pull multi-MB scene+ext P2P: {acct:?}"
+    );
+    assert!(
+        acct.pod_to_pod_bytes >= 2 * payload_bytes as u64,
+        "expected both siblings to pull multi-MB extension P2P: {acct:?}"
+    );
+    print_receipts("multi_mb_ext_bundle_remote_run", acct, &pin);
+
+    for pod in pods {
+        pod.stop().await?;
+    }
+    rig.server.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn multi_mb_ext_bundle_remote_run_and_p2p_fanout() -> Result<()> {
+    // 24 MiB incompressible payload exercises multi-chunk / multi-batch send_window()
+    // pipelining and P2P extension fanout.
+    run_multi_mb_ext_remote_run_case(24 * 1024 * 1024, None).await
+}
+
+#[cfg(feature = "test-hooks")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn multi_mb_ext_bundle_remote_run_survives_staging_heartbeats() -> Result<()> {
+    // 24 MiB at 5 MiB/s spans ~5 s across BEAT (3 s) mid-Need-window so any
+    // heartbeat interleaving bug in stage_remote_input/send_window reproduces deterministically.
+    run_multi_mb_ext_remote_run_case(24 * 1024 * 1024, Some(5 * 1024 * 1024)).await
+}

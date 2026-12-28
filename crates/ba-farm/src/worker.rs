@@ -2678,6 +2678,10 @@ impl<R: Renderer> Worker<R> {
                     indices,
                 })
                 .await?;
+            // Keep receiving ordered QUIC credits while previous leaves enter
+            // CAS and the spool file. Never emit Message::Progress mid-window
+            // so it cannot interleave with Home's Need/DataAck exchange.
+            let mut imports = tokio::task::JoinSet::new();
             for (index, chunk, offsets) in &misses[pos..end] {
                 let bytes = traffic
                     .receive(
@@ -2689,22 +2693,27 @@ impl<R: Renderer> Worker<R> {
                 input_bytes_uploaded += u64::from(chunk.len);
                 let cache = self.cache.clone();
                 let c = *chunk;
-                cache.put_staged(&c, &bytes).await?;
                 let w = writer.clone();
                 let o = offsets.clone();
-                tokio::task::spawn_blocking(move || w.write_offsets(&o, &bytes)).await??;
-
-                if last_beat.elapsed() >= staging_beat {
-                    link.send(Message::Progress {
-                        attempt: offer,
-                        stage: 0,
-                        ordinal: 0,
-                        elapsed_ms: u64::try_from(started.elapsed().as_millis())
-                            .unwrap_or(u64::MAX),
-                    })
-                    .await?;
-                    last_beat = tokio::time::Instant::now();
-                }
+                imports.spawn(async move {
+                    cache.put_staged(&c, &bytes).await?;
+                    tokio::task::spawn_blocking(move || w.write_offsets(&o, &bytes)).await??;
+                    Ok::<_, anyhow::Error>(())
+                });
+            }
+            while let Some(import) = imports.join_next().await {
+                import??;
+            }
+            if last_beat.elapsed() >= staging_beat {
+                link.send(Message::Progress {
+                    attempt: offer,
+                    stage: 0,
+                    ordinal: 0,
+                    elapsed_ms: u64::try_from(started.elapsed().as_millis())
+                        .unwrap_or(u64::MAX),
+                })
+                .await?;
+                last_beat = tokio::time::Instant::now();
             }
             pos = end;
         }

@@ -303,11 +303,20 @@ fn collect_use_packages(source: &str, out: &mut BTreeSet<String>) {
 }
 
 fn is_skippable_literal(value: &str) -> bool {
-    if value.is_empty() || value.trim().is_empty() || value.contains('\0') || value.contains("${") {
+    if value.is_empty() || value.trim().is_empty() || value.contains('\0') {
         return true;
     }
     let lower = value.to_ascii_lowercase();
     lower.starts_with("http://") || lower.starts_with("https://")
+}
+
+fn is_skipped_dir_component(name: &str) -> bool {
+    name.is_empty()
+        || name.starts_with('.')
+        || matches!(
+            name,
+            "target" | "node_modules" | "__pycache__" | "_inputs" | "_script"
+        )
 }
 
 fn include_existing_file(
@@ -331,32 +340,208 @@ fn include_existing_file(
     Ok(true)
 }
 
+fn include_existing_dir(
+    candidate: &Path,
+    root: &Path,
+    collector: &mut Collector,
+    context: &str,
+    explicit: bool,
+) -> Result<bool, CommandError> {
+    let Ok(meta) = fs::metadata(candidate) else {
+        return Ok(false);
+    };
+    if !meta.is_dir() {
+        return Ok(false);
+    }
+    let checked = crate::render_export::check_home_asset(candidate, false)
+        .map_err(|err| map_export_error(err, context))?;
+    let Some(rel_dir) = bundle_rel_path(&checked, root) else {
+        if explicit {
+            return Err(asset_outside_root_error(candidate, root, context));
+        }
+        return Ok(false);
+    };
+    if !explicit
+        && rel_dir
+            .split('/')
+            .any(is_skipped_dir_component)
+    {
+        return Ok(false);
+    }
+    let mut stack = vec![checked];
+    let mut added = false;
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            if explicit {
+                return Err(CommandError::new(
+                    ErrorCode::InvalidState,
+                    format!("{context}: could not read directory '{}'", dir.display()),
+                ));
+            }
+            continue;
+        };
+        let mut children: Vec<PathBuf> = Vec::new();
+        for entry in entries {
+            let Ok(entry) = entry else {
+                continue;
+            };
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str.starts_with('.') || (!explicit && is_skipped_dir_component(&name_str)) {
+                continue;
+            }
+            children.push(entry.path());
+        }
+        children.sort();
+        for child in children {
+            let Ok(sym) = fs::symlink_metadata(&child) else {
+                continue;
+            };
+            if sym.file_type().is_symlink() {
+                if explicit {
+                    let checked_file = crate::render_export::check_home_asset(&child, true)
+                        .map_err(|err| map_export_error(err, context))?;
+                    let Some(rel) = bundle_rel_path(&checked_file, root) else {
+                        return Err(asset_outside_root_error(&child, root, context));
+                    };
+                    collector.add(rel, checked_file)?;
+                    added = true;
+                }
+                continue;
+            }
+            if sym.is_dir() {
+                stack.push(child);
+            } else if sym.is_file() && sym.len() > 0 {
+                let checked_file = crate::render_export::check_home_asset(&child, true)
+                    .map_err(|err| map_export_error(err, context))?;
+                let Some(rel) = bundle_rel_path(&checked_file, root) else {
+                    if explicit {
+                        return Err(asset_outside_root_error(&child, root, context));
+                    }
+                    continue;
+                };
+                collector.add(rel, checked_file)?;
+                added = true;
+            }
+        }
+    }
+    Ok(added)
+}
+
+/// Extract static relative directory segments from an interpolated path literal
+/// such as `"${DIR}/forest_tex/${name}_diff.jpg"`, `"forest_tex/${name}.png"`,
+/// or `"{}/forest_tex/{}_diff.jpg"`.
+fn extract_interpolated_dir_candidates(literal: &str) -> Vec<String> {
+    let raw = literal.strip_prefix("//").unwrap_or(literal);
+    let mut parts: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let chars: Vec<char> = raw.chars().collect();
+    let mut i = 0usize;
+    let mut had_placeholder = false;
+    while i < chars.len() {
+        let is_dollar_brace = chars[i] == '$' && i + 1 < chars.len() && chars[i + 1] == '{';
+        let is_brace = chars[i] == '{';
+        if is_dollar_brace || is_brace {
+            parts.push(std::mem::take(&mut cur));
+            had_placeholder = true;
+            i += if is_dollar_brace { 2 } else { 1 };
+            let mut depth = 1usize;
+            while i < chars.len() && depth > 0 {
+                if chars[i] == '{' {
+                    depth += 1;
+                } else if chars[i] == '}' {
+                    depth -= 1;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        cur.push(chars[i]);
+        i += 1;
+    }
+    if !had_placeholder {
+        return Vec::new();
+    }
+    parts.push(cur);
+
+    let mut out = Vec::new();
+    for (idx, part) in parts.iter().enumerate() {
+        let norm = part.replace('\\', "/");
+        if idx == 0 {
+            if let Some(slash) = norm.rfind('/') {
+                let candidate = norm[..slash].trim_matches('/');
+                if !candidate.is_empty() && candidate != "." && candidate != ".." {
+                    out.push(candidate.to_owned());
+                }
+            }
+        } else if norm.starts_with('/')
+            && let Some(last) = norm.rfind('/')
+            && last > 0
+        {
+            let candidate = norm[1..last].trim_matches('/');
+            if !candidate.is_empty() && candidate != "." && candidate != ".." {
+                out.push(candidate.to_owned());
+            }
+        }
+    }
+    out
+}
+
+fn scan_bases(work_cwd: &Path, entry_dir: Option<&Path>, root: &Path) -> Vec<PathBuf> {
+    let mut bases: Vec<PathBuf> = vec![work_cwd.to_path_buf()];
+    if let Some(entry_dir) = entry_dir
+        && entry_dir != work_cwd
+    {
+        bases.push(entry_dir.to_path_buf());
+    }
+    if root != work_cwd {
+        bases.push(root.to_path_buf());
+    }
+    bases
+}
+
 fn scan_literal(
     literal: &str,
     work_cwd: &Path,
     entry_dir: Option<&Path>,
     root: &Path,
     collector: &mut Collector,
+    allow_bare_dir: bool,
 ) -> Result<(), CommandError> {
     if is_skippable_literal(literal) || literal == "/dev/null" {
+        return Ok(());
+    }
+    let bases = scan_bases(work_cwd, entry_dir, root);
+    if literal.contains("${") || literal.contains('{') {
+        for cand in extract_interpolated_dir_candidates(literal) {
+            for base in &bases {
+                let abs = normalize_abs(&base.join(&cand));
+                include_existing_dir(
+                    &abs,
+                    root,
+                    collector,
+                    "Blood script asset directory",
+                    false,
+                )?;
+            }
+        }
         return Ok(());
     }
     if let Some(rest) = literal.strip_prefix("//") {
         if rest.is_empty() || rest.starts_with('/') || rest.starts_with('\\') {
             return Ok(());
         }
-        let mut bases: Vec<PathBuf> = vec![work_cwd.to_path_buf()];
-        if let Some(entry_dir) = entry_dir
-            && entry_dir != work_cwd
-        {
-            bases.push(entry_dir.to_path_buf());
-        }
-        if root != work_cwd {
-            bases.push(root.to_path_buf());
-        }
-        for base in bases {
+        for base in &bases {
             let candidate = normalize_abs(&base.join(rest));
-            include_existing_file(&candidate, root, collector, "Blood script asset reference")?;
+            if !include_existing_file(&candidate, root, collector, "Blood script asset reference")? {
+                include_existing_dir(
+                    &candidate,
+                    root,
+                    collector,
+                    "Blood script asset directory",
+                    false,
+                )?;
+            }
         }
         return Ok(());
     }
@@ -378,23 +563,42 @@ fn scan_literal(
                 "path": path.display().to_string(),
             })));
         }
+        // Handle concatenated relative path fragments like `"/forest_tex/"`.
+        let norm = literal.replace('\\', "/");
+        if norm.starts_with('/') && norm.ends_with('/') && norm.len() > 2 {
+            let trimmed = norm.trim_matches('/');
+            if !trimmed.is_empty() && !Path::new(trimmed).is_absolute() {
+                for base in &bases {
+                    let candidate = normalize_abs(&base.join(trimmed));
+                    include_existing_dir(
+                        &candidate,
+                        root,
+                        collector,
+                        "Blood script asset directory",
+                        false,
+                    )?;
+                }
+            }
+        }
         return Ok(());
     }
-    if !literal.contains('/') && !literal.contains('\\') && !literal.contains('.') {
+    let has_path_sep = literal.contains('/') || literal.contains('\\');
+    if !has_path_sep && !literal.contains('.') && !allow_bare_dir {
         return Ok(());
     }
-    let mut bases: Vec<PathBuf> = vec![work_cwd.to_path_buf()];
-    if let Some(entry_dir) = entry_dir
-        && entry_dir != work_cwd
-    {
-        bases.push(entry_dir.to_path_buf());
-    }
-    if root != work_cwd {
-        bases.push(root.to_path_buf());
-    }
-    for base in bases {
+    for base in &bases {
         let candidate = normalize_abs(&base.join(literal));
-        include_existing_file(&candidate, root, collector, "Blood script asset reference")?;
+        if !include_existing_file(&candidate, root, collector, "Blood script asset reference")?
+            && (has_path_sep || allow_bare_dir)
+        {
+            include_existing_dir(
+                &candidate,
+                root,
+                collector,
+                "Blood script asset directory",
+                false,
+            )?;
+        }
     }
     Ok(())
 }
@@ -800,6 +1004,10 @@ pub fn pack_input_bundle(input: PackInput<'_>) -> Result<PackedInputSummary, Com
         } else {
             work_cwd.join(raw)
         };
+        if fs::metadata(&abs).is_ok_and(|meta| meta.is_dir()) {
+            include_existing_dir(&abs, &root, &mut collector, "Input directory", true)?;
+            continue;
+        }
         let checked = crate::render_export::check_home_asset(&abs, true)
             .map_err(|err| map_export_error(err, "Input asset"))?;
         let rel = if let Some(rel) = bundle_rel_path(&checked, &root) {
@@ -817,20 +1025,29 @@ pub fn pack_input_bundle(input: PackInput<'_>) -> Result<PackedInputSummary, Com
     }
     spec.inputs = spec_inputs;
 
-    let mut literals: Vec<String> = Vec::new();
+    let mut script_literals: Vec<String> = Vec::new();
     for text in &source_texts {
-        literals.extend(extract_string_literals(text));
+        script_literals.extend(extract_string_literals(text));
     }
-    for (_, value) in &spec.args {
-        literals.push(value.clone());
-    }
-    for literal in dedup_strings(literals) {
+    for literal in dedup_strings(script_literals) {
         scan_literal(
             &literal,
             &work_cwd,
             entry_dir.as_deref(),
             &root,
             &mut collector,
+            false,
+        )?;
+    }
+    let arg_values: Vec<String> = spec.args.iter().map(|(_, v)| v.clone()).collect();
+    for value in dedup_strings(arg_values) {
+        scan_literal(
+            &value,
+            &work_cwd,
+            entry_dir.as_deref(),
+            &root,
+            &mut collector,
+            true,
         )?;
     }
 
@@ -927,4 +1144,99 @@ fn dedup_strings(values: Vec<String>) -> Vec<String> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_file(path: &Path, data: &[u8]) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, data).unwrap();
+    }
+
+    #[test]
+    fn bundles_interpolated_and_explicit_relative_asset_directories() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("proj");
+        write_file(&proj.join("forest_tex/bark_diff.jpg"), b"BARK_DIFF");
+        write_file(&proj.join("forest_tex/sub/moss_rough.jpg"), b"MOSS_ROUGH");
+        write_file(&proj.join("hdris/sky.exr"), b"SKY_EXR");
+        write_file(&proj.join("extra_tex/leaf.png"), b"LEAF_PNG");
+        write_file(&proj.join(".git/config"), b"SECRET_GIT");
+        write_file(
+            &proj.join("scene.blood"),
+            br#"use baku;
+pub fn run(s: baku.Scene) {
+    let p = "${DIR}/forest_tex/${name}_diff.jpg"
+    let h = "hdris/${env}.exr"
+    let _ = (s, p, h)
+}
+"#,
+        );
+        let out = tmp.path().join("out.brrb");
+        let packed = pack_input_bundle(PackInput {
+            script: "scene.blood",
+            inline_code: None,
+            work_cwd: &proj,
+            asset_root: Some(&proj),
+            inputs: &[PathBuf::from("extra_tex")],
+            spec: RemoteRunSpec::default(),
+            out_path: &out,
+        })
+        .expect("pack bundle with interpolated and --in directories");
+
+        for expected in [
+            "scene.blood",
+            "forest_tex/bark_diff.jpg",
+            "forest_tex/sub/moss_rough.jpg",
+            "hdris/sky.exr",
+            "extra_tex/leaf.png",
+        ] {
+            assert!(
+                packed.files.iter().any(|f| f == expected),
+                "missing {expected} in {:?}",
+                packed.files
+            );
+        }
+        assert!(
+            !packed.files.iter().any(|f| f.contains(".git")),
+            "dot directory must not be bundled: {:?}",
+            packed.files
+        );
+        assert!(
+            packed.spec.inputs.is_empty(),
+            "directory --in must not populate scene import inputs: {:?}",
+            packed.spec.inputs
+        );
+    }
+
+    #[test]
+    fn rejects_in_directory_outside_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("proj");
+        let outside = tmp.path().join("outside_tex");
+        write_file(&proj.join("scene.blood"), b"use baku; pub fn run(s: baku.Scene) { let _ = s }
+");
+        write_file(&outside.join("a.jpg"), b"DATA");
+        let out = tmp.path().join("out.brrb");
+        let err = pack_input_bundle(PackInput {
+            script: "scene.blood",
+            inline_code: None,
+            work_cwd: &proj,
+            asset_root: Some(&proj),
+            inputs: &[outside],
+            spec: RemoteRunSpec::default(),
+            out_path: &out,
+        })
+        .err()
+        .expect("outside --in directory must fail closed");
+        assert!(
+            err.message.contains("outside the remote bundle root"),
+            "unexpected error: {}",
+            err.message
+        );
+    }
 }

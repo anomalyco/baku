@@ -1341,9 +1341,15 @@ fn exec_remote_blood(
         .map_err(|e| CliError::new("IO_ERROR", format!("creating temp bundle dir: {e}")))?;
     let bundle_path = tmp_dir.path().join("input.brrb");
     let result_path = tmp_dir.path().join("result.brrr");
-    let asset_root = std::env::var_os("BAKU_FARM_ASSET_ROOT")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
+    let asset_root = opts
+        .root
+        .as_deref()
+        .map(|r| abs_path(&cwd, r))
+        .or_else(|| {
+            std::env::var_os("BAKU_FARM_ASSET_ROOT")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        });
     let packed = pack_input_bundle(PackInput {
         script: &opts.script,
         inline_code: inline_code.as_deref(),
