@@ -340,6 +340,8 @@ pub struct SnowSolver {
     pub(crate) stats: SnowStats,
     contact: Vec<ContactLoad>,
     pub(crate) mesh_capacity: crate::mesher::MeshCapacity,
+    pub(crate) refine: Option<crate::mesh_refine::RefineGpu>,
+    pub(crate) brick_mesh_cache: crate::mesher::ResidentBrickCache,
     pub(crate) staging: Staging,
     /// Monotonic count of authored particles added (keeps crumb-noise seeds
     /// identical whether particles are added in one call or streamed/parked).
@@ -369,6 +371,7 @@ impl Drop for SnowSolver {
             buffer.destroy();
         }
         self.substeps_uniform.destroy();
+        self.refine = None;
         self.staging.release();
         self.coupling = None;
         poll_wait(&self.ctx);
@@ -471,6 +474,8 @@ impl SnowSolver {
             stats: SnowStats::default(),
             contact: vec![ContactLoad::default(); config.colliders.len()],
             mesh_capacity: Default::default(),
+            refine: None,
+            brick_mesh_cache: Default::default(),
             staging: Default::default(),
             added_total: 0,
             parked: HashMap::new(),
@@ -548,7 +553,8 @@ impl SnowSolver {
     /// Current GPU buffer bytes owned by this solver.
     pub fn vram_bytes(&self) -> u64 {
         let bufs: u64 = self.buffers.values().map(Buffer::size).sum();
-        bufs + self.substeps_uniform.size() + self.staging.bytes()
+        let refine = self.refine.as_ref().map_or(0, |r| r.vram_bytes());
+        bufs + refine + self.substeps_uniform.size() + self.staging.bytes()
     }
 
     /// Detailed GPU and host-parked memory breakdown for this solver.
@@ -570,6 +576,7 @@ impl SnowSolver {
                 Now | Sort | Materials | Counters | Args => s.other += n,
             }
         }
+        s.mesh += self.refine.as_ref().map_or(0, |r| r.vram_bytes());
         s.other += self.substeps_uniform.size();
         s.staging = self.staging.bytes();
         s.total = s.particles

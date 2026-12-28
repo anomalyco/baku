@@ -1,12 +1,12 @@
 //! `.bsnow` binary frames: little-endian, versioned, checksummed.
 
 use crate::{AirborneSnow, SnowError, SnowFrame, SnowMesh, SnowResult};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{SyncSender, sync_channel};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::thread::{self, JoinHandle};
 
 const MAGIC: [u8; 8] = *b"BSNOW001";
@@ -28,7 +28,8 @@ const FLAG_INDEX_PACKED: u32 = 1;
 const FLAG_HAS_STAIN: u32 = 2;
 const FLAG_HAS_GLAZE: u32 = 4;
 const POS_CHUNK_STRIDE: usize = 24 + VERT_CHUNK * 6;
-const WRITER_QUEUE: usize = 2;
+const DEFAULT_MAX_IN_FLIGHT_FRAMES: usize = 3;
+const DEFAULT_MAX_IN_FLIGHT_BYTES: usize = 512 * 1024 * 1024;
 const PAD: u8 = 0xa5;
 
 fn checksum(bytes: &[u8]) -> blake3::Hash {
@@ -678,13 +679,6 @@ fn encode_chunk(job: &mut ChunkOut<'_>, frame: &SnowFrame) -> SnowResult<()> {
     Ok(())
 }
 
-fn worker_threads(items: usize) -> usize {
-    if items <= 1 {
-        return 1;
-    }
-    let available = thread::available_parallelism().map_or(1, |n| n.get());
-    available.min(items).min(16)
-}
 
 fn encode_indices(
     indices_out: &mut [u8],
@@ -706,44 +700,35 @@ fn encode_indices(
     if jobs.len() != layout.index_chunks {
         return Err(invalid("internal index section mismatch"));
     }
-    let threads = worker_threads(layout.index_chunks);
-    let per_thread = layout.index_chunks.div_ceil(threads).max(1);
-    thread::scope(|scope| -> SnowResult<()> {
-        let mut handles = Vec::new();
-        for group in jobs.chunks_mut(per_thread) {
-            handles.push(scope.spawn(move || -> SnowResult<()> {
-                for job in group.iter_mut() {
-                    let chunk_index = job.0;
-                    let out: &mut [u8] = &mut *job.1;
-                    let start = chunk_index * INDEX_CHUNK;
-                    let end = (start + INDEX_CHUNK).min(indices.len());
-                    let source = indices
-                        .get(start..end)
-                        .ok_or_else(|| invalid("internal index chunk mismatch"))?;
-                    if packed {
-                        let base = *bases
-                            .get(chunk_index)
-                            .ok_or_else(|| invalid("internal index base mismatch"))?;
-                        put_u32(out, 0, base);
-                        for (position, &value) in source.iter().enumerate() {
-                            put_u16(out, 4 + position * 2, (value - base) as u16);
-                        }
-                    } else {
-                        for (position, &value) in source.iter().enumerate() {
-                            put_u32(out, position * 4, value);
-                        }
-                    }
-                }
-                Ok(())
-            }));
-        }
-        for handle in handles {
-            handle
-                .join()
-                .map_err(|_| invalid("index encoder worker panicked"))??;
+    use rayon::prelude::*;
+    let encode_one = |chunk_index: usize, out: &mut [u8]| -> SnowResult<()> {
+        let start = chunk_index * INDEX_CHUNK;
+        let end = (start + INDEX_CHUNK).min(indices.len());
+        let source = indices
+            .get(start..end)
+            .ok_or_else(|| invalid("internal index chunk mismatch"))?;
+        if packed {
+            let base = *bases
+                .get(chunk_index)
+                .ok_or_else(|| invalid("internal index base mismatch"))?;
+            put_u32(out, 0, base);
+            for (position, &value) in source.iter().enumerate() {
+                put_u16(out, 4 + position * 2, (value - base) as u16);
+            }
+        } else {
+            for (position, &value) in source.iter().enumerate() {
+                put_u32(out, position * 4, value);
+            }
         }
         Ok(())
-    })
+    };
+    if jobs.len() >= 64 {
+        jobs.par_iter_mut()
+            .try_for_each(|(chunk_index, out)| encode_one(*chunk_index, out))
+    } else {
+        jobs.iter_mut()
+            .try_for_each(|(chunk_index, out)| encode_one(*chunk_index, out))
+    }
 }
 
 fn encode_air(air_out: &mut [u8], air: &[AirborneSnow]) -> SnowResult<()> {
@@ -909,25 +894,15 @@ fn encode(frame: &SnowFrame) -> SnowResult<Vec<u8>> {
                         .ok_or_else(|| invalid("internal velocity chunk mismatch"))?,
                 });
             }
-            let threads = worker_threads(layout.chunk_count);
-            let per_thread = layout.chunk_count.div_ceil(threads).max(1);
-            thread::scope(|scope| -> SnowResult<()> {
-                let mut handles = Vec::new();
-                for group in jobs.chunks_mut(per_thread) {
-                    handles.push(scope.spawn(move || -> SnowResult<()> {
-                        for job in group {
-                            encode_chunk(job, frame)?;
-                        }
-                        Ok(())
-                    }));
+            use rayon::prelude::*;
+            if jobs.len() > 1 {
+                jobs.par_iter_mut()
+                    .try_for_each(|job| encode_chunk(job, frame))?;
+            } else {
+                for job in &mut jobs {
+                    encode_chunk(job, frame)?;
                 }
-                for handle in handles {
-                    handle
-                        .join()
-                        .map_err(|_| invalid("vertex encoder worker panicked"))??;
-                }
-                Ok(())
-            })?;
+            }
         }
 
         let mut global_min = [f32::INFINITY; 3];
@@ -1747,7 +1722,11 @@ fn write_chunk_blob(chunks_dir: &Path, hash: &[u8; 32], raw: &[u8]) -> SnowResul
     }
 }
 
-fn encode_v2_dedup(dir: &Path, frame: &SnowFrame) -> SnowResult<Vec<u8>> {
+fn encode_v2_dedup_with_known(
+    dir: &Path,
+    frame: &SnowFrame,
+    known: Option<&HashSet<[u8; 32]>>,
+) -> SnowResult<(Vec<u8>, Vec<[u8; 32]>)> {
     use rayon::prelude::*;
     let v1 = encode(frame)?;
     let (header, layout) = parse_header(&v1)?;
@@ -1756,18 +1735,21 @@ fn encode_v2_dedup(dir: &Path, frame: &SnowFrame) -> SnowResult<Vec<u8>> {
         u32::try_from(ranges.len()).map_err(|_| invalid("too many BSNOW002 chunks"))?;
     let raw_len = u64::try_from(v1.len()).map_err(|_| invalid("snow frame length overflow"))?;
     let chunks_dir = dir.join(V2_CHUNK_DIR);
-    if !ranges.is_empty() {
+    if !ranges.is_empty() && known.is_none_or(HashSet::is_empty) {
         fs::create_dir_all(&chunks_dir)?;
     }
-    let records: Vec<([u8; 32], u32)> = ranges
+    let records: Vec<([u8; 32], u32, bool)> = ranges
         .par_iter()
-        .map(|&(start, end)| -> SnowResult<([u8; 32], u32)> {
+        .map(|&(start, end)| -> SnowResult<([u8; 32], u32, bool)> {
             let slice = &v1[start..end];
             let hash = *blake3::hash(slice).as_bytes();
-            write_chunk_blob(&chunks_dir, &hash, slice)?;
+            let already = known.is_some_and(|set| set.contains(&hash));
+            if !already {
+                write_chunk_blob(&chunks_dir, &hash, slice)?;
+            }
             let len = u32::try_from(slice.len())
                 .map_err(|_| invalid("BSNOW002 chunk length overflow"))?;
-            Ok((hash, len))
+            Ok((hash, len, !already))
         })
         .collect::<SnowResult<Vec<_>>>()?;
     let mut out = Vec::with_capacity(V2_HEADER_SIZE + records.len() * 36);
@@ -1779,11 +1761,15 @@ fn encode_v2_dedup(dir: &Path, frame: &SnowFrame) -> SnowResult<Vec<u8>> {
         raw_len,
         &v1[..HEADER_SIZE],
     );
-    for (hash, len) in records {
+    let mut added = Vec::new();
+    for (hash, len, is_new) in records {
         out.extend_from_slice(&hash);
         out.extend_from_slice(&len.to_le_bytes());
+        if is_new && known.is_some() {
+            added.push(hash);
+        }
     }
-    Ok(out)
+    Ok((out, added))
 }
 
 /// Return the `.bchk` filename for a 32-byte `BSNOW002` content-addressed chunk hash.
@@ -1997,9 +1983,13 @@ pub fn has_frame(dir: &Path, frame: u32) -> bool {
     magic == MAGIC_V2
 }
 
-pub fn write_frame(dir: &Path, frame: &SnowFrame) -> SnowResult<PathBuf> {
+fn write_frame_with_known(
+    dir: &Path,
+    frame: &SnowFrame,
+    mut known: Option<&mut HashSet<[u8; 32]>>,
+) -> SnowResult<PathBuf> {
     fs::create_dir_all(dir)?;
-    let bytes = encode_v2_dedup(dir, frame)?;
+    let (bytes, added) = encode_v2_dedup_with_known(dir, frame, known.as_deref())?;
     let path = dir.join(frame_name(frame.frame));
     let (mut file, tmp) = create_temp(dir, frame.frame)?;
     let written = (|| -> SnowResult<()> {
@@ -2015,7 +2005,31 @@ pub fn write_frame(dir: &Path, frame: &SnowFrame) -> SnowResult<PathBuf> {
     if let Err(error) = fs::rename(&tmp, &path) {
         return Err(cleanup_temp(&tmp, error.into()));
     }
+    if let Some(set) = known.as_mut() {
+        set.extend(added);
+    }
     Ok(path)
+}
+
+pub fn write_frame(dir: &Path, frame: &SnowFrame) -> SnowResult<PathBuf> {
+    write_frame_with_known(dir, frame, None)
+}
+
+/// Approximate heap footprint in bytes of a [`SnowFrame`], used for bounded
+/// in-flight backpressure in [`Writer`].
+#[must_use]
+pub fn frame_heap_bytes(frame: &SnowFrame) -> usize {
+    let m = &frame.mesh;
+    m.positions
+        .len()
+        .saturating_mul(size_of::<[f32; 3]>())
+        .saturating_add(m.normals.len().saturating_mul(size_of::<[f32; 3]>()))
+        .saturating_add(m.surface.len().saturating_mul(size_of::<[f32; 4]>()))
+        .saturating_add(m.velocities.len().saturating_mul(size_of::<[f32; 3]>()))
+        .saturating_add(m.indices.len().saturating_mul(size_of::<u32>()))
+        .saturating_add(m.stain.len().saturating_mul(size_of::<[f32; 4]>()))
+        .saturating_add(m.glaze.len().saturating_mul(size_of::<f32>()))
+        .saturating_add(frame.air.len().saturating_mul(size_of::<AirborneSnow>()))
 }
 
 pub fn read_frame(dir: &Path, frame: u32) -> SnowResult<SnowFrame> {
@@ -2060,26 +2074,61 @@ impl Failure {
     }
 }
 
+struct QueuedFrame {
+    frame: Arc<SnowFrame>,
+    bytes: usize,
+}
+
+struct WriterState {
+    queue: VecDeque<QueuedFrame>,
+    /// Count of queued + currently encoding submissions per frame index.
+    /// Decremented strictly after `fs::rename` publishes the `.bsnow` file.
+    pending: HashMap<u32, usize>,
+    in_flight_frames: usize,
+    in_flight_bytes: usize,
+    peak_in_flight_frames: usize,
+    peak_in_flight_bytes: usize,
+    max_in_flight_frames: usize,
+    max_in_flight_bytes: usize,
+    closed: bool,
+    stopped: bool,
+    failure: Option<Failure>,
+}
+
+impl WriterState {
+    fn record_failure(&mut self, failure: Failure) {
+        if self.failure.is_none() {
+            self.failure = Some(failure);
+        }
+        // Drop any remaining queued frames immediately so backpressure waiters
+        // wake up and fail closed without retaining memory.
+        while let Some(item) = self.queue.pop_front() {
+            self.decrement_pending(item.frame.frame);
+            self.in_flight_frames = self.in_flight_frames.saturating_sub(1);
+            self.in_flight_bytes = self.in_flight_bytes.saturating_sub(item.bytes);
+        }
+    }
+
+    fn decrement_pending(&mut self, frame: u32) {
+        if let Some(cnt) = self.pending.get_mut(&frame) {
+            *cnt -= 1;
+            if *cnt == 0 {
+                self.pending.remove(&frame);
+            }
+        }
+    }
+}
+
 struct Shared {
-    failure: Mutex<Option<Failure>>,
+    state: Mutex<WriterState>,
+    cvar: Condvar,
 }
 
 impl Shared {
-    fn get(&self) -> Option<Failure> {
-        self.failure
+    fn lock(&self) -> std::sync::MutexGuard<'_, WriterState> {
+        self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-    }
-
-    fn set(&self, failure: Failure) {
-        let mut slot = self
-            .failure
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if slot.is_none() {
-            *slot = Some(failure);
-        }
     }
 }
 
@@ -2089,52 +2138,134 @@ impl From<&SnowFrame> for SnowFrame {
     }
 }
 
+/// Bounded, async overlapped `BSNOW002` cache writer backed by a dedicated
+/// background encoding thread pool. Frames are encoded and committed in strict
+/// FIFO submission order, with fail-closed error propagation and backpressure
+/// on both in-flight frame count and heap bytes (always admitting at least one
+/// frame so arbitrarily large single frames never deadlock).
 pub struct Writer {
-    sender: Option<SyncSender<SnowFrame>>,
     handle: Option<JoinHandle<u32>>,
     shared: Arc<Shared>,
 }
 
 impl Writer {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
+        Self::with_limits(dir, DEFAULT_MAX_IN_FLIGHT_FRAMES, DEFAULT_MAX_IN_FLIGHT_BYTES)
+    }
+
+    /// Creates a writer with explicit in-flight frame and heap-byte limits.
+    pub fn with_limits(
+        dir: impl Into<PathBuf>,
+        max_in_flight_frames: usize,
+        max_in_flight_bytes: usize,
+    ) -> Self {
         let dir = dir.into();
-        let (sender, receiver) = sync_channel::<SnowFrame>(WRITER_QUEUE);
         let shared = Arc::new(Shared {
-            failure: Mutex::new(None),
+            state: Mutex::new(WriterState {
+                queue: VecDeque::new(),
+                pending: HashMap::new(),
+                in_flight_frames: 0,
+                in_flight_bytes: 0,
+                peak_in_flight_frames: 0,
+                peak_in_flight_bytes: 0,
+                max_in_flight_frames: max_in_flight_frames.max(1),
+                max_in_flight_bytes: max_in_flight_bytes.max(1),
+                closed: false,
+                stopped: false,
+                failure: None,
+            }),
+            cvar: Condvar::new(),
         });
         let worker_shared = Arc::clone(&shared);
         let spawned = thread::Builder::new()
             .name("bsnow-writer".into())
             .spawn(move || {
+                // Dedicated bounded pool keeps background zstd/BLAKE3 work off
+                // the caller's global rayon pool during GPU step/mesh overlap.
+                let pool_threads = thread::available_parallelism()
+                    .map_or(2, usize::from)
+                    .clamp(1, 8);
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(pool_threads)
+                    .thread_name(|i| format!("bsnow-enc-{i}"))
+                    .build()
+                    .ok();
+                let mut known_chunks: HashSet<[u8; 32]> = HashSet::new();
                 let mut frames = 0u32;
-                for frame in receiver {
-                    match write_frame(&dir, &frame) {
+                loop {
+                    let item = {
+                        let mut st = worker_shared.lock();
+                        while st.queue.is_empty() && !st.closed && st.failure.is_none() {
+                            st = worker_shared
+                                .cvar
+                                .wait(st)
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        }
+                        if st.failure.is_some() {
+                            st.stopped = true;
+                            worker_shared.cvar.notify_all();
+                            break;
+                        }
+                        match st.queue.pop_front() {
+                            Some(item) => item,
+                            None => {
+                                st.stopped = true;
+                                worker_shared.cvar.notify_all();
+                                break;
+                            }
+                        }
+                    };
+
+                    let frame_idx = item.frame.frame;
+                    let item_bytes = item.bytes;
+                    let res = match &pool {
+                        Some(p) => p.install(|| {
+                            write_frame_with_known(&dir, &item.frame, Some(&mut known_chunks))
+                        }),
+                        None => write_frame_with_known(&dir, &item.frame, Some(&mut known_chunks)),
+                    };
+                    // Release the `Arc<SnowFrame>` before waking blocked producers
+                    // so peak retained RAM stays strictly within the bound.
+                    drop(item);
+
+                    let mut st = worker_shared.lock();
+                    st.decrement_pending(frame_idx);
+                    st.in_flight_frames = st.in_flight_frames.saturating_sub(1);
+                    st.in_flight_bytes = st.in_flight_bytes.saturating_sub(item_bytes);
+                    match res {
                         Ok(_) => match frames.checked_add(1) {
                             Some(next) => frames = next,
                             None => {
-                                worker_shared
-                                    .set(Failure::Corrupt("snow frame counter overflow".into()));
+                                st.record_failure(Failure::Corrupt(
+                                    "snow frame counter overflow".into(),
+                                ));
+                                st.stopped = true;
+                                worker_shared.cvar.notify_all();
                                 break;
                             }
                         },
                         Err(error) => {
-                            worker_shared.set(Failure::from_error(error));
+                            st.record_failure(Failure::from_error(error));
+                            st.stopped = true;
+                            worker_shared.cvar.notify_all();
                             break;
                         }
                     }
+                    worker_shared.cvar.notify_all();
                 }
                 frames
             });
         match spawned {
             Ok(handle) => Self {
-                sender: Some(sender),
                 handle: Some(handle),
                 shared,
             },
             Err(error) => {
-                shared.set(Failure::from_error(SnowError::Io(error)));
+                let mut st = shared.lock();
+                st.record_failure(Failure::from_error(SnowError::Io(error)));
+                st.stopped = true;
+                drop(st);
                 Self {
-                    sender: None,
                     handle: None,
                     shared,
                 }
@@ -2143,26 +2274,99 @@ impl Writer {
     }
 
     pub fn submit(&mut self, frame: impl Into<SnowFrame>) -> SnowResult<()> {
-        let frame = frame.into();
-        if let Some(failure) = self.shared.get() {
-            return Err(failure.to_error());
+        self.submit_arc(Arc::new(frame.into()))
+    }
+
+    /// Submits a shared [`SnowFrame`] without cloning its vertex/index buffers.
+    pub fn submit_arc(&mut self, frame: Arc<SnowFrame>) -> SnowResult<()> {
+        let bytes = frame_heap_bytes(&frame);
+        let frame_idx = frame.frame;
+        let mut st = self.shared.lock();
+        loop {
+            if let Some(failure) = &st.failure {
+                return Err(failure.to_error());
+            }
+            if st.closed || st.stopped {
+                return Err(SnowError::Corrupt("snow writer is not running".into()));
+            }
+            let fits_frames = st.in_flight_frames < st.max_in_flight_frames;
+            let fits_bytes = st.in_flight_frames == 0
+                || st.in_flight_bytes.saturating_add(bytes) <= st.max_in_flight_bytes;
+            if fits_frames && fits_bytes {
+                break;
+            }
+            st = self
+                .shared
+                .cvar
+                .wait(st)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
-        let Some(sender) = self.sender.as_ref() else {
-            return Err(SnowError::Corrupt("snow writer is not running".into()));
-        };
-        match sender.send(frame) {
-            Ok(()) => Ok(()),
-            Err(_) => match self.shared.get() {
-                Some(failure) => Err(failure.to_error()),
-                None => Err(SnowError::Corrupt(
-                    "snow writer stopped without an error".into(),
-                )),
-            },
+        st.in_flight_frames += 1;
+        st.in_flight_bytes = st.in_flight_bytes.saturating_add(bytes);
+        st.peak_in_flight_frames = st.peak_in_flight_frames.max(st.in_flight_frames);
+        st.peak_in_flight_bytes = st.peak_in_flight_bytes.max(st.in_flight_bytes);
+        *st.pending.entry(frame_idx).or_insert(0) += 1;
+        st.queue.push_back(QueuedFrame { frame, bytes });
+        self.shared.cvar.notify_all();
+        Ok(())
+    }
+
+    /// Returns `true` if `frame` is currently queued or being encoded/written.
+    /// Callers checking cache presence should call this *before* [`has_frame`]
+    /// so a concurrent publish is never missed.
+    #[must_use]
+    pub fn is_pending(&self, frame: u32) -> bool {
+        self.shared.lock().pending.contains_key(&frame)
+    }
+
+    /// Returns any background encoding/IO error recorded so far without blocking.
+    pub fn check_error(&self) -> SnowResult<()> {
+        match &self.shared.lock().failure {
+            Some(failure) => Err(failure.to_error()),
+            None => Ok(()),
         }
     }
 
+    /// Blocks until all previously submitted frames are written to disk,
+    /// keeping the background worker and thread pool alive for further frames.
+    pub fn flush(&mut self) -> SnowResult<()> {
+        let mut st = self.shared.lock();
+        while st.in_flight_frames > 0 && st.failure.is_none() && !st.stopped {
+            st = self
+                .shared
+                .cvar
+                .wait(st)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        if let Some(failure) = &st.failure {
+            return Err(failure.to_error());
+        }
+        if st.in_flight_frames > 0 && st.stopped {
+            return Err(SnowError::Corrupt(
+                "snow writer stopped without finishing queued frames".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Peak number of frames simultaneously queued or encoding.
+    #[must_use]
+    pub fn peak_in_flight_frames(&self) -> usize {
+        self.shared.lock().peak_in_flight_frames
+    }
+
+    /// Peak [`frame_heap_bytes`] simultaneously queued or encoding.
+    #[must_use]
+    pub fn peak_in_flight_bytes(&self) -> usize {
+        self.shared.lock().peak_in_flight_bytes
+    }
+
     pub fn finish(mut self) -> SnowResult<u32> {
-        self.sender.take();
+        {
+            let mut st = self.shared.lock();
+            st.closed = true;
+            self.shared.cvar.notify_all();
+        }
         let joined = match self.handle.take() {
             Some(handle) => match handle.join() {
                 Ok(frames) => Ok(frames),
@@ -2170,7 +2374,7 @@ impl Writer {
             },
             None => Ok(0),
         };
-        if let Some(failure) = self.shared.get() {
+        if let Some(failure) = &self.shared.lock().failure {
             return Err(failure.to_error());
         }
         joined
@@ -2179,7 +2383,11 @@ impl Writer {
 
 impl Drop for Writer {
     fn drop(&mut self) {
-        self.sender.take();
+        {
+            let mut st = self.shared.lock();
+            st.closed = true;
+            self.shared.cvar.notify_all();
+        }
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
@@ -2753,5 +2961,154 @@ mod tests {
         fs::write(legacy_dir.path().join(frame_name(7)), &legacy_bytes).unwrap();
         assert!(!has_frame(legacy_dir.path(), 7));
         assert!(read_frame(legacy_dir.path(), 7).is_err());
+    }
+
+    fn snapshot_dir_hashes(dir: &Path) -> Vec<(String, [u8; 32], usize)> {
+        let mut out = Vec::new();
+        let mut stack = vec![(dir.to_path_buf(), String::new())];
+        while let Some((cur, prefix)) = stack.pop() {
+            for entry in fs::read_dir(&cur).unwrap() {
+                let entry = entry.unwrap();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let rel = if prefix.is_empty() {
+                    name
+                } else {
+                    format!("{prefix}/{name}")
+                };
+                let path = entry.path();
+                let meta = fs::symlink_metadata(&path).unwrap();
+                if meta.is_dir() {
+                    stack.push((path, rel));
+                } else if meta.is_file() {
+                    let bytes = fs::read(&path).unwrap();
+                    out.push((rel, *blake3::hash(&bytes).as_bytes(), bytes.len()));
+                }
+            }
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    #[test]
+    fn async_writer_bit_identical_to_sync_and_bounded_memory() {
+        let vertex_count = VERT_CHUNK * 3 + 512;
+        let mut base_pos = Vec::with_capacity(vertex_count);
+        let mut base_nrm = Vec::with_capacity(vertex_count);
+        let mut base_surf = Vec::with_capacity(vertex_count);
+        let mut base_vel = Vec::with_capacity(vertex_count);
+        let mut base_stain = Vec::with_capacity(vertex_count);
+        let mut base_glaze = Vec::with_capacity(vertex_count);
+        for i in 0..vertex_count {
+            let x = (i % 256) as f32 * 0.02;
+            let y = (i / 256) as f32 * 0.02;
+            base_pos.push([x, y, 0.1 * (x * 0.5).sin()]);
+            base_nrm.push(norm([0.05, -0.1, 0.99]));
+            base_surf.push([0.3, 0.05, 0.02, 0.9]);
+            base_vel.push([0.0; 3]);
+            base_stain.push([0.0; 4]);
+            base_glaze.push(0.0);
+        }
+        let mut indices = Vec::with_capacity((vertex_count / 3) * 3);
+        for t in 0..(vertex_count / 3) as u32 {
+            let b = t * 3;
+            indices.extend_from_slice(&[b, b + 1, b + 2]);
+        }
+        let make_frame = |f: u32| -> SnowFrame {
+            let mut positions = base_pos.clone();
+            let mut velocities = base_vel.clone();
+            let mut stain = base_stain.clone();
+            let mut glaze = base_glaze.clone();
+            for i in (VERT_CHUNK * 2)..vertex_count {
+                positions[i][2] -= 0.001 * (f as f32 + 1.0);
+                velocities[i] = [0.02 * f as f32, 0.0, -0.05];
+                stain[i] = [0.6, 0.02, 0.01, ((f as f32 + 1.0) * 0.04).min(1.0)];
+                glaze[i] = (f as f32 * 0.03).min(1.0);
+            }
+            SnowFrame {
+                frame: f,
+                mesh: SnowMesh {
+                    positions,
+                    normals: base_nrm.clone(),
+                    indices: indices.clone(),
+                    surface: base_surf.clone(),
+                    velocities,
+                    stain,
+                    glaze,
+                },
+                air: vec![AirborneSnow {
+                    position: [0.1 * f as f32, 0.2, 1.0],
+                    radius: 0.002,
+                    velocity: [0.0, 0.0, -0.5],
+                    kind: AirKind::Dendrite as u32,
+                    rotation: [0.0, 0.0, 0.0, 1.0],
+                    mass: 1e-6,
+                    age: 0.1 * f as f32,
+                    id: f,
+                    seed: f ^ 0x55aa,
+                }],
+            }
+        };
+
+        let frame_count = 16u32;
+        let one_bytes = frame_heap_bytes(&make_frame(0));
+        let max_frames = 2usize;
+        let max_bytes = one_bytes * 2;
+
+        let sync_dir = tempfile::tempdir().unwrap();
+        let async_dir = tempfile::tempdir().unwrap();
+        let mut writer = Writer::with_limits(async_dir.path(), max_frames, max_bytes);
+        for f in 0..frame_count {
+            let sf = Arc::new(make_frame(f));
+            write_frame(sync_dir.path(), &sf).unwrap();
+            writer.submit_arc(sf).unwrap();
+            if f == 7 {
+                writer.flush().unwrap();
+                assert!(!writer.is_pending(7));
+                assert!(has_frame(async_dir.path(), 7));
+            }
+        }
+        let peak_frames = writer.peak_in_flight_frames();
+        let peak_bytes = writer.peak_in_flight_bytes();
+        assert_eq!(writer.finish().unwrap(), frame_count);
+        assert!(
+            peak_frames <= max_frames,
+            "peak_in_flight_frames={peak_frames} > {max_frames}"
+        );
+        assert!(
+            peak_bytes <= max_bytes,
+            "peak_in_flight_bytes={peak_bytes} > {max_bytes}"
+        );
+
+        let sync_snap = snapshot_dir_hashes(sync_dir.path());
+        let async_snap = snapshot_dir_hashes(async_dir.path());
+        assert_eq!(
+            sync_snap, async_snap,
+            "async BSNOW002 output must be byte-for-byte identical to sync"
+        );
+        for f in 0..frame_count {
+            let a = read_frame(sync_dir.path(), f).unwrap();
+            let b = read_frame(async_dir.path(), f).unwrap();
+            assert_eq!(a, b, "decoded frame {f} mismatch");
+        }
+
+        // Single frame larger than max_in_flight_bytes must never deadlock and
+        // must keep peak_in_flight_frames == 1.
+        let tiny_dir = tempfile::tempdir().unwrap();
+        let mut tiny = Writer::with_limits(tiny_dir.path(), 4, 1);
+        for f in 0..4u32 {
+            tiny.submit(make_frame(f)).unwrap();
+        }
+        assert_eq!(tiny.peak_in_flight_frames(), 1);
+        assert_eq!(tiny.finish().unwrap(), 4);
+
+        // Fail-closed error propagation on invalid (NaN) frame via flush/finish.
+        let err_dir = tempfile::tempdir().unwrap();
+        let mut err_writer = Writer::new(err_dir.path());
+        let mut bad = make_frame(0);
+        bad.mesh.positions[0][0] = f32::NAN;
+        err_writer.submit(bad).unwrap();
+        assert!(err_writer.flush().is_err());
+        assert!(err_writer.check_error().is_err());
+        assert!(err_writer.finish().is_err());
     }
 }

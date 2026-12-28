@@ -12,7 +12,7 @@
 @group(0) @binding(9) var<storage, read> full_keys: array<u32>;
 @group(0) @binding(10) var<storage, read_write> field: array<f32>;
 @group(0) @binding(11) var<storage, read_write> info: array<Brick>;
-@group(0) @binding(12) var<storage, read_write> totals: array<atomic<u32>>; // bricks, vertices, quads, overflow
+@group(0) @binding(12) var<storage, read_write> totals: array<atomic<u32>>; // bricks, vertices, quads, overflow, refine_bricks, commit_bricks, commit_verts, commit_quads
 @group(0) @binding(13) var<storage, read_write> vertices: array<Vertex>;
 @group(0) @binding(14) var<storage, read_write> triangles: array<u32>;
 @group(0) @binding(15) var<storage, read_write> chunks: array<vec2<u32>>;
@@ -43,6 +43,8 @@ const WG: u32 = 128u;
 
 fn brick_capacity() -> u32 { return arrayLength(&keys) - 1u; }
 fn brick_count() -> u32 { return min(atomicLoad(&totals[0]), brick_capacity()); }
+fn refine_count() -> u32 { return min(atomicLoad(&totals[4]), brick_count()); }
+fn commit_count() -> u32 { return min(atomicLoad(&totals[5]), brick_count()); }
 
 @compute @workgroup_size(64)
 fn forget(@builtin(global_invocation_id) id: vec3<u32>) {
@@ -51,6 +53,10 @@ fn forget(@builtin(global_invocation_id) id: vec3<u32>) {
 @compute @workgroup_size(1)
 fn begin() {
   for (var i = 0u; i < 4u; i++) { atomicStore(&totals[i], 0u); }
+  atomicStore(&totals[4], 0xffffffffu);
+  atomicStore(&totals[5], 0xffffffffu);
+  atomicStore(&totals[6], 0u);
+  atomicStore(&totals[7], 0u);
 }
 
 // Marks 4^3 blocks whose every cell holds a full 8+ particle pack.
@@ -105,9 +111,11 @@ fn number(@builtin(global_invocation_id) id: vec3<u32>) {
 @compute @workgroup_size(1)
 fn plan() {
   let n = max(brick_count(), 1u);
+  let nr = max(refine_count(), 1u);
   args[0] = vec4(min(n, ROW), (n + ROW - 1u) / ROW, 1u, 0u);
   args[1] = vec4((n + 63u) / 64u, 1u, 1u, 0u);
   args[2] = vec4((n + 255u) / 256u, 1u, 1u, 0u);
+  args[3] = vec4(min(nr, ROW), (nr + ROW - 1u) / ROW, 1u, 0u);
 }
 
 // Cell (relative to the brick's block, -1..4 each way) to its particle range.
@@ -256,7 +264,9 @@ fn classify(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
       atomicOr(&bits[i >> 5u], 1u << (i & 31u));
       atomicAdd(&sums[0], 1u);
     }
-    atomicAdd(&sums[1], dot(vec3<u32>(crossings(c)), vec3(1u)));
+    if (slot < refine_count()) {
+      atomicAdd(&sums[1], dot(vec3<u32>(crossings(c)), vec3(1u)));
+    }
   }
   workgroupBarrier();
   if (li < 16u) { info[slot].mask[li] = atomicLoad(&bits[li]); }
@@ -296,13 +306,23 @@ fn scan_top() {
   }
   atomicStore(&totals[1], sum.x);
   atomicStore(&totals[2], sum.y);
+  if (commit_count() >= n) {
+    atomicStore(&totals[6], sum.x);
+    atomicStore(&totals[7], sum.y);
+  }
 }
 @compute @workgroup_size(64)
 fn scan_finish(@builtin(global_invocation_id) id: vec3<u32>) {
   if (id.x >= brick_count()) { return; }
   let base = chunks[id.x / 256u];
-  info[id.x].vertex += base.x;
-  info[id.x].quad += base.y;
+  let v = info[id.x].vertex + base.x;
+  let q = info[id.x].quad + base.y;
+  info[id.x].vertex = v;
+  info[id.x].quad = q;
+  if (id.x == commit_count()) {
+    atomicStore(&totals[6], v);
+    atomicStore(&totals[7], q);
+  }
 }
 
 fn vertex_of(b: vec3<u32>, c: vec3<i32>) -> u32 {
@@ -420,15 +440,29 @@ fn emit_vertices(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation
   }
 }
 
-var<workgroup> next_quad: atomic<u32>;
+var<workgroup> qscan: array<u32, 128>;
 @compute @workgroup_size(128)
 fn emit_triangles(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
   let slot = wg.x + wg.y * ROW;
-  if (slot >= brick_count()) { return; }
+  if (slot >= refine_count()) { return; }
   let b = unpage(keys[slot], frame.pages.xyz);
   load_corners(b, li);
   workgroupBarrier();
-  for (var i = li; i < 512u; i += WG) {
+  // Deterministic ascending (cube, axis) quad ordering via 128-lane scan.
+  let base_c = li * 4u;
+  var own_q = 0u;
+  for (var i = base_c; i < base_c + 4u; i++) {
+    let c = vec3(i & 7u, (i >> 3u) & 7u, i >> 6u);
+    own_q += dot(vec3<u32>(crossings(c)), vec3(1u));
+  }
+  qscan[li] = own_q;
+  workgroupBarrier();
+  for (var s = 1u; s < 128u; s = s << 1u) {
+    if ((li & s) != 0u) { qscan[li] += qscan[(li & ~(2u * s - 1u)) + s - 1u]; }
+    workgroupBarrier();
+  }
+  var out_q = info[slot].quad + qscan[li] - own_q;
+  for (var i = base_c; i < base_c + 4u; i++) {
     let c = vec3(i & 7u, (i >> 3u) & 7u, i >> 6u);
     let crossed = crossings(c);
     if (!any(crossed)) { continue; }
@@ -445,7 +479,8 @@ fn emit_triangles(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocatio
       let q2 = vertex_of(b, p - u - w);
       var q3 = vertex_of(b, p - w);
       if (!own) { let t = q1; q1 = q3; q3 = t; }
-      let at = (info[slot].quad + atomicAdd(&next_quad, 1u)) * 6u;
+      let at = out_q * 6u;
+      out_q += 1u;
       if (at + 6u > arrayLength(&triangles)) { atomicOr(&totals[3], 1u); continue; }
       triangles[at] = q0;
       triangles[at + 1u] = q1;
