@@ -19,7 +19,7 @@ use ba_ffi::sim_persist::{
 use ba_ffi::{
     BaCamera, BaLight, BaPbr, BaStatus, ba_scene_add_light, ba_scene_add_mesh, ba_scene_assign,
     ba_scene_export_bsg1, ba_scene_pbr, ba_scene_shot, ba_scene_sky, ba_scene_snow_look,
-    last_error_string, with_engine_scene,
+    has_snow_contact_engine_material, last_error_string, with_engine_scene,
 };
 use ba_fluid_gpu::collider::{ColliderShape, DeformingMeshData, DeformingMeshFrame};
 use ba_fluid_gpu::gpu_context::{GpuContext, gpu_available};
@@ -1570,6 +1570,39 @@ fn heavy_layered_snow_wading_48_frames_cling_persist_and_optix_render() {
         apply_snow_frame_to_engine(&mut reopened, &spec, frame, None)
             .unwrap_or_else(|e| panic!("frame {frame_id}: apply snow frame: {e:#}"));
 
+        // Plain dark-fabric BootDark (no custom snow shader) must automatically
+        // receive Baku's universal snow-contact splice on .blend reopen, and
+        // re-applying the frame must be strictly idempotent.
+        let boot_mat = reopened
+            .find(Kind::Material, "BootDark")
+            .expect("BootDark material");
+        assert!(
+            has_snow_contact_engine_material(&reopened, boot_mat),
+            "frame {frame_id}: BootDark did not receive universal snow-contact splice"
+        );
+        let boot_tree = reopened.node_tree(boot_mat).unwrap().unwrap();
+        let boot_counts = (
+            reopened.nodes(boot_tree).unwrap().len(),
+            reopened.links(boot_tree).unwrap().len(),
+        );
+        apply_snow_frame_to_engine(&mut reopened, &spec, frame, None)
+            .unwrap_or_else(|e| panic!("frame {frame_id}: re-apply snow frame: {e:#}"));
+        assert_eq!(
+            (
+                reopened.nodes(boot_tree).unwrap().len(),
+                reopened.links(boot_tree).unwrap().len(),
+            ),
+            boot_counts,
+            "frame {frame_id}: BootDark snow-contact splice was not idempotent"
+        );
+        let snow_look_mat = reopened
+            .find(Kind::Material, "Snow.Look")
+            .expect("Snow.Look material");
+        assert!(
+            !has_snow_contact_engine_material(&reopened, snow_look_mat),
+            "frame {frame_id}: Snow.Look must never be wrapped by snow-contact splice"
+        );
+
         verify_left_leg_feedback(&reopened, frame_id, &left_min_z);
         assert!(
             reopened.find(Kind::Object, "Snow.0.Surface").is_ok(),
@@ -1710,6 +1743,74 @@ fn heavy_layered_snow_wading_48_frames_cling_persist_and_optix_render() {
             wet_y <= dry_y * 0.78,
             "wet slush did not darken realistically: {wet_y:.4} vs dry {dry_y:.4}"
         );
+
+        // Universal snow-contact OPTIX invariant on the reopened .blend:
+        // plain dark-fabric BootDark renders visibly brighter frosted snow on
+        // the lifted wading leg at frame 48 compared to a zero-contact control.
+        let mut boot_luma = Vec::new();
+        for (tag, zero_contact) in [("clean_boot", true), ("frosted_boot", false)] {
+            let mut probe = frame48.clone();
+            if zero_contact {
+                for cf in &mut probe.contacts {
+                    for v in &mut cf.vertices {
+                        v.snow_pack = 0.0;
+                        v.snow_wet = 0.0;
+                        v.snow_stain = [0.0; 4];
+                    }
+                }
+            }
+            let mut eng = NativeEngine::new().expect("boot probe engine");
+            eng.file_open(&blend_path).expect("open wade.blend");
+            let persisted = read_persisted_sim_sources(&eng)
+                .expect("read BASIMSRC")
+                .expect("BASIMSRC present");
+            update_object_mesh(&mut eng, "LeftLeg", &left_frames[48].vertices, &left_tris);
+            update_object_mesh(&mut eng, "RightLeg", &right_frames[48].vertices, &right_tris);
+            eng.flush_deferred().expect("flush leg mesh updates");
+            let spec = SnowBindSpec {
+                index: 0,
+                target_object: "",
+                fps: 24.0,
+                show_powder_mesh: true,
+                mist_density: 0.0,
+                mist_cell: 0.0,
+                snow_material: "Snow.Look",
+                flake_material: "Snow.Look",
+                powder_material: "Snow.Look",
+                contact_targets: &persisted.snow[0].contact_targets,
+            };
+            apply_snow_frame_to_engine(&mut eng, &spec, &probe, None).expect("apply boot probe");
+            eng.frame_set(48).expect("frame 48");
+            let pdir = tmp.path().join(format!("boot_{tag}"));
+            fs::create_dir_all(&pdir).expect("create boot probe dir");
+            export_bsg1_and_check_cling(&mut eng, &pdir, &probe, 48);
+            let (img, _, _) = render_cycles_frame(worker, &pdir, "boot.png");
+            boot_luma.push(img);
+        }
+        let clean_img = &boot_luma[0];
+        let frosted_img = &boot_luma[1];
+        let mut brightened_px = 0usize;
+        let mut brightened_sum = 0.0f64;
+        for (c, f) in clean_img.pixels().zip(frosted_img.pixels()) {
+            let cy = (0.2126 * f64::from(c[0]) + 0.7152 * f64::from(c[1]) + 0.0722 * f64::from(c[2])) / 255.0;
+            let fy = (0.2126 * f64::from(f[0]) + 0.7152 * f64::from(f[1]) + 0.0722 * f64::from(f[2])) / 255.0;
+            if fy - cy > 0.12 {
+                brightened_px += 1;
+                brightened_sum += fy - cy;
+            }
+        }
+        let mean_gain = if brightened_px > 0 {
+            brightened_sum / brightened_px as f64
+        } else {
+            0.0
+        };
+        eprintln!(
+            "BOOT_CONTACT_OPTIX_PROBE brightened_px={brightened_px} mean_luma_gain={mean_gain:.4}"
+        );
+        assert!(
+            brightened_px >= 25 && mean_gain > 0.20,
+            "plain BootDark did not render visible snow frosting after .blend reopen: brightened_px={brightened_px} mean_gain={mean_gain:.4}"
+        );
     }
 }
 
@@ -1837,5 +1938,632 @@ fn vigorous_shake_gradually_sheds_packed_snow() {
     assert!(
         weak.upgrade().is_none(),
         "GpuContext must be released after dropping shake session"
+    );
+}
+
+fn make_cylinder_mesh(
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    height: f32,
+    rings: u32,
+    segs: u32,
+) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
+    let mut verts = Vec::with_capacity(((rings + 1) * segs + 2) as usize);
+    for r in 0..=rings {
+        let z = height * (r as f32 / rings as f32);
+        for s in 0..segs {
+            let a = std::f32::consts::TAU * (s as f32 / segs as f32);
+            verts.push([cx + radius * a.cos(), cy + radius * a.sin(), z]);
+        }
+    }
+    let bot_center = verts.len() as u32;
+    verts.push([cx, cy, 0.0]);
+    let top_center = verts.len() as u32;
+    verts.push([cx, cy, height]);
+
+    let mut tris = Vec::with_capacity((rings * segs * 2 + segs * 2) as usize);
+    for r in 0..rings {
+        let row0 = r * segs;
+        let row1 = (r + 1) * segs;
+        for s in 0..segs {
+            let sn = (s + 1) % segs;
+            tris.push([row0 + s, row0 + sn, row1 + sn]);
+            tris.push([row0 + s, row1 + sn, row1 + s]);
+        }
+    }
+    for s in 0..segs {
+        let sn = (s + 1) % segs;
+        tris.push([bot_center, sn, s]);
+        let top_row = rings * segs;
+        tris.push([top_center, top_row + s, top_row + sn]);
+    }
+    (verts, tris)
+}
+
+fn create_olive_woven_mat(scene: u64, name: &str) -> u32 {
+    use ba_ffi::{ba_shader_link, ba_shader_node_add, ba_shader_set_float};
+    let mat = create_pbr(scene, name, [0.11, 0.145, 0.075], 0.84);
+    unsafe {
+        let mut geom = 0u32;
+        let mut weave = 0u32;
+        let mut bump = 0u32;
+        ok(ba_shader_node_add(scene, mat, c"geometry".as_ptr(), &mut geom), "olive geom");
+        ok(ba_shader_node_add(scene, mat, c"noise_texture".as_ptr(), &mut weave), "olive weave");
+        ok(ba_shader_set_float(scene, mat, weave, c"scale".as_ptr(), 220.0), "olive scale");
+        ok(ba_shader_set_float(scene, mat, weave, c"detail".as_ptr(), 4.0), "olive detail");
+        ok(ba_shader_link(scene, mat, geom, c"position".as_ptr(), weave, c"vector".as_ptr()), "olive pos");
+        ok(ba_shader_node_add(scene, mat, c"bump".as_ptr(), &mut bump), "olive bump");
+        ok(ba_shader_set_float(scene, mat, bump, c"strength".as_ptr(), 0.28), "olive bump str");
+        ok(ba_shader_set_float(scene, mat, bump, c"distance".as_ptr(), 0.0015), "olive bump dist");
+        ok(ba_shader_link(scene, mat, weave, c"fac".as_ptr(), bump, c"height".as_ptr()), "olive bh");
+        ok(ba_shader_link(scene, mat, bump, c"normal".as_ptr(), 1, c"normal".as_ptr()), "olive bn");
+    }
+    mat
+}
+
+fn create_bumper_mix_mat(scene: u64, name: &str) -> u32 {
+    use ba_ffi::{
+        ba_shader_link, ba_shader_node_add, ba_shader_output, ba_shader_set_float,
+        ba_shader_set_int, ba_shader_set_vec,
+    };
+    let mat = create_pbr(scene, name, [0.10, 0.11, 0.13], 0.5);
+    unsafe {
+        let mut geom = 0u32;
+        let mut noise = 0u32;
+        let mut ao = 0u32;
+        let mut bump = 0u32;
+        let mut diff = 0u32;
+        let mut gloss = 0u32;
+        let mut mix = 0u32;
+        ok(ba_shader_node_add(scene, mat, c"geometry".as_ptr(), &mut geom), "bmp geom");
+        ok(ba_shader_node_add(scene, mat, c"noise_texture".as_ptr(), &mut noise), "bmp noise");
+        ok(ba_shader_set_float(scene, mat, noise, c"scale".as_ptr(), 140.0), "bmp scale");
+        ok(ba_shader_set_float(scene, mat, noise, c"detail".as_ptr(), 3.0), "bmp detail");
+        ok(ba_shader_link(scene, mat, geom, c"position".as_ptr(), noise, c"vector".as_ptr()), "bmp pos");
+
+        ok(ba_shader_node_add(scene, mat, c"ambient_occlusion".as_ptr(), &mut ao), "bmp ao");
+        ok(ba_shader_set_float(scene, mat, ao, c"distance".as_ptr(), 0.06), "bmp ao dist");
+        ok(ba_shader_set_int(scene, mat, ao, c"samples".as_ptr(), 4), "bmp ao smp");
+        let base = [0.14f32, 0.16, 0.19];
+        ok(ba_shader_set_vec(scene, mat, ao, c"color".as_ptr(), base.as_ptr()), "bmp ao col");
+
+        ok(ba_shader_node_add(scene, mat, c"bump".as_ptr(), &mut bump), "bmp bump");
+        ok(ba_shader_set_float(scene, mat, bump, c"strength".as_ptr(), 0.22), "bmp bstr");
+        ok(ba_shader_set_float(scene, mat, bump, c"distance".as_ptr(), 0.0015), "bmp bdist");
+        ok(ba_shader_link(scene, mat, noise, c"fac".as_ptr(), bump, c"height".as_ptr()), "bmp bh");
+
+        ok(ba_shader_node_add(scene, mat, c"diffuse_bsdf".as_ptr(), &mut diff), "bmp diff");
+        ok(ba_shader_set_float(scene, mat, diff, c"roughness".as_ptr(), 0.78), "bmp dr");
+        ok(ba_shader_link(scene, mat, ao, c"color".as_ptr(), diff, c"color".as_ptr()), "bmp dc");
+        ok(ba_shader_link(scene, mat, bump, c"normal".as_ptr(), diff, c"normal".as_ptr()), "bmp dn");
+
+        ok(ba_shader_node_add(scene, mat, c"glossy_bsdf".as_ptr(), &mut gloss), "bmp gloss");
+        let gcol = [0.24f32, 0.26, 0.30];
+        ok(ba_shader_set_vec(scene, mat, gloss, c"color".as_ptr(), gcol.as_ptr()), "bmp gc");
+        ok(ba_shader_set_float(scene, mat, gloss, c"roughness".as_ptr(), 0.34), "bmp gr");
+        ok(ba_shader_link(scene, mat, bump, c"normal".as_ptr(), gloss, c"normal".as_ptr()), "bmp gn");
+
+        ok(ba_shader_node_add(scene, mat, c"mix_shader".as_ptr(), &mut mix), "bmp mix");
+        ok(ba_shader_set_float(scene, mat, mix, c"fac".as_ptr(), 0.24), "bmp mfac");
+        ok(ba_shader_link(scene, mat, diff, c"BSDF".as_ptr(), mix, c"closure1".as_ptr()), "bmp mc1");
+        ok(ba_shader_link(scene, mat, gloss, c"BSDF".as_ptr(), mix, c"closure2".as_ptr()), "bmp mc2");
+        ok(ba_shader_output(scene, mat, c"surface".as_ptr(), mix, c"closure".as_ptr()), "bmp out");
+    }
+    mat
+}
+
+fn setup_studio_lighting_and_cam(scene: u64, eye: [f32; 3], target: [f32; 3], lens_mm: f32) {
+    ok(ba_scene_sky(scene, 0.20, 0.25, 0.34), "proof sky");
+    let sun = BaLight {
+        kind: 2,
+        eye: [0.9, -1.4, 1.8],
+        target: [0.0, 0.0, 0.3],
+        rgb: [1.0, 0.97, 0.92],
+        energy: 3.8,
+        size: 0.05,
+        kelvin: 0.0,
+        angle: 0.0,
+        blend: 0.0,
+    };
+    let fill = BaLight {
+        kind: 4,
+        eye: [-1.4, -1.2, 1.1],
+        target: [0.0, 0.0, 0.3],
+        rgb: [0.84, 0.91, 1.0],
+        energy: 65.0,
+        size: 1.2,
+        kelvin: 0.0,
+        angle: 0.0,
+        blend: 0.0,
+    };
+    let mut lid = 0u32;
+    unsafe {
+        ok(ba_scene_add_light(scene, &sun, &mut lid), "proof sun");
+        ok(ba_scene_add_light(scene, &fill, &mut lid), "proof fill");
+    }
+    let cam = BaCamera {
+        eye,
+        target,
+        lens_mm,
+        focus_m: 0.0,
+        fstop: 0.0,
+        shutter: 0.0,
+        shutter_open: 0.0,
+        shutter_close: 0.0,
+        continuous: 0,
+    };
+    unsafe {
+        ok(ba_scene_shot(scene, 0, c"ProofCam".as_ptr(), &cam), "proof cam");
+    }
+}
+
+fn export_and_render_optix(
+    engine: &mut NativeEngine,
+    worker: &Path,
+    dir: &Path,
+    png_name: &str,
+    width: u32,
+    height: u32,
+    spp: u32,
+) -> (image::RgbImage, bool) {
+    fs::create_dir_all(dir).expect("create render dir");
+    let bsg = dir.join("scene.bsg");
+    let bin = dir.join("scene.bin");
+    let bsg_c = cstr(bsg.to_str().unwrap());
+    let bin_c = cstr(bin.to_str().unwrap());
+    let ((), _) = with_engine_scene(engine, |scene| unsafe {
+        ok(
+            ba_scene_export_bsg1(scene, bsg_c.as_ptr(), bin_c.as_ptr(), width, height, spp),
+            "export proof bsg1",
+        );
+    });
+    let (img, _, used_oidn) = render_cycles_frame(worker, dir, png_name);
+    (img, used_oidn)
+}
+
+fn rgb_mae_and_psnr(a: &image::RgbImage, b: &image::RgbImage) -> (f64, f64) {
+    assert_eq!(a.dimensions(), b.dimensions());
+    let mut abs_sum = 0.0f64;
+    let mut sq_sum = 0.0f64;
+    let n = (a.width() as usize * a.height() as usize * 3) as f64;
+    for (pa, pb) in a.pixels().zip(b.pixels()) {
+        for c in 0..3 {
+            let d = (f64::from(pa[c]) - f64::from(pb[c])) / 255.0;
+            abs_sum += d.abs();
+            sq_sum += d * d;
+        }
+    }
+    let mae = abs_sum / n;
+    let mse = sq_sum / n;
+    let psnr = if mse <= 1e-18 {
+        f64::INFINITY
+    } else {
+        -10.0 * mse.log10()
+    };
+    (mae, psnr)
+}
+
+fn roi_mean_rgb(img: &image::RgbImage, x0: u32, x1: u32, y0: u32, y1: u32) -> [f64; 3] {
+    let mut sum = [0.0f64; 3];
+    let mut count = 0usize;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let p = img.get_pixel(x, y);
+            sum[0] += f64::from(p[0]) / 255.0;
+            sum[1] += f64::from(p[1]) / 255.0;
+            sum[2] += f64::from(p[2]) / 255.0;
+            count += 1;
+        }
+    }
+    let inv = 1.0 / count.max(1) as f64;
+    [sum[0] * inv, sum[1] * inv, sum[2] * inv]
+}
+
+fn rgb_luma(c: [f64; 3]) -> f64 {
+    0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+}
+
+fn set_contact_attrs(
+    engine: &mut NativeEngine,
+    obj_name: &str,
+    pack: &[f32],
+    wet: &[f32],
+    stain: &[[f32; 4]],
+) {
+    use ba_core::dom::{MeshAttributeDomain, MeshAttributeType, MeshAttributeValues};
+    let obj = engine.find(Kind::Object, obj_name).expect("find object");
+    engine
+        .mesh_attribute_set(
+            obj,
+            "snow_pack",
+            MeshAttributeDomain::Point,
+            MeshAttributeType::Float,
+            MeshAttributeValues::Floats(pack),
+        )
+        .expect("set snow_pack");
+    engine
+        .mesh_attribute_set(
+            obj,
+            "snow_wet",
+            MeshAttributeDomain::Point,
+            MeshAttributeType::Float,
+            MeshAttributeValues::Floats(wet),
+        )
+        .expect("set snow_wet");
+    engine
+        .mesh_attribute_set(
+            obj,
+            "snow_stain",
+            MeshAttributeDomain::Point,
+            MeshAttributeType::FloatColor,
+            MeshAttributeValues::Floats(stain.as_flattened()),
+        )
+        .expect("set snow_stain");
+}
+
+#[test]
+fn universal_snow_contact_optix_parity_and_shading() {
+    use ba_ffi::{
+        BA_SNOW_SOLID_DEFORMING_MESH, BA_SNOW_SOLID_PLANE, BaSnowConfig, BaSnowCover, BaSnowLook,
+        BaSnowMaterial, BaSnowSolid, ba_scene_snow, ba_scene_snow_apply_contact,
+        splice_snow_contact_engine_material,
+    };
+    if !gpu_available() {
+        eprintln!("skip universal_snow_contact_optix_parity_and_shading: no GPU adapter");
+        return;
+    }
+    let Some(worker) = locate_cycles_worker() else {
+        eprintln!("skip universal_snow_contact_optix_parity_and_shading: no ba-cycles-worker");
+        return;
+    };
+    let _guard = lock_gpu();
+    let tmp = tempfile::tempdir().expect("proof tempdir");
+    let proof_dir = std::env::var_os("BA_SNOW_CONTACT_PROOF_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    if let Some(ref d) = proof_dir {
+        fs::create_dir_all(d).expect("create BA_SNOW_CONTACT_PROOF_DIR");
+    }
+    let save_proof = |img: &image::RgbImage, name: &str| {
+        if let Some(ref d) = proof_dir {
+            img.save(d.join(name)).expect("save proof png");
+        }
+    };
+
+    let ground_v = [
+        [-2.5f32, -2.0, 0.0],
+        [2.5, -2.0, 0.0],
+        [2.5, 2.0, 0.0],
+        [-2.5, 2.0, 0.0],
+    ];
+    let ground_t = [[0u32, 1, 2], [0, 2, 3]];
+    let (near_v, near_t) = make_cylinder_mesh(0.0, 0.0, 0.14, 0.64, 24, 32);
+    let (far_v, far_t) = make_cylinder_mesh(60.0, 0.0, 0.14, 0.64, 8, 12);
+
+    // 1. Exact zero-contact parity on a SHARED material (Object A has NO snow
+    //    attributes; Object B at x=60 shares the exact same material with
+    //    snow_pack=0.8 so blend_bridge stages .cycles.attr.snow_*).
+    for (kind, use_mix) in [("principled", false), ("mix_shader", true)] {
+        let mut imgs = Vec::new();
+        for spliced in [false, true] {
+            let mut eng = NativeEngine::new().unwrap();
+            eng.file_reset(480, 270, 48, 24).unwrap();
+            let ((), _) = with_engine_scene(&mut eng, |scene| {
+                let gmat = create_pbr(scene, "Floor", [0.18, 0.20, 0.24], 0.90);
+                let mat = if use_mix {
+                    create_bumper_mix_mat(scene, "SharedMat")
+                } else {
+                    create_olive_woven_mat(scene, "SharedMat")
+                };
+                add_mesh_object(scene, "Floor", &ground_v, &ground_t, gmat);
+                add_mesh_object(scene, "CleanObj", &near_v, &near_t, mat);
+                add_mesh_object(scene, "FarSnowObj", &far_v, &far_t, mat);
+                setup_studio_lighting_and_cam(scene, [0.0, -1.25, 0.34], [0.0, 0.0, 0.32], 42.0);
+            });
+            if spliced {
+                let n = far_v.len();
+                set_contact_attrs(
+                    &mut eng,
+                    "FarSnowObj",
+                    &vec![0.8f32; n],
+                    &vec![0.4f32; n],
+                    &vec![[0.85, 0.05, 0.05, 0.9]; n],
+                );
+                let mh = eng.find(Kind::Material, "SharedMat").unwrap();
+                assert!(splice_snow_contact_engine_material(&mut eng, mh).unwrap());
+            }
+            eng.flush_deferred().unwrap();
+            let tag = if spliced { "spliced" } else { "unspliced" };
+            let (img, oidn) = export_and_render_optix(
+                &mut eng,
+                &worker,
+                &tmp.path().join(format!("parity_{kind}_{tag}")),
+                "out.png",
+                480,
+                270,
+                48,
+            );
+            save_proof(&img, &format!("parity_{kind}_{tag}.png"));
+            eprintln!("PARITY_RENDER kind={kind} tag={tag} oidn={oidn}");
+            imgs.push(img);
+        }
+        let (mae, psnr) = rgb_mae_and_psnr(&imgs[0], &imgs[1]);
+        eprintln!("ZERO_CONTACT_PARITY kind={kind} mae={mae:.6} psnr_db={psnr:.2}");
+        assert!(
+            psnr > 55.0 && mae < 0.002,
+            "zero-contact parity failed for {kind}: psnr={psnr:.2} dB (need >55), mae={mae:.6} (need <0.002)"
+        );
+    }
+
+    // 2. Three-object hero OPTIX scene:
+    //    - Left   (x=-0.38): CleanOliveProp (OliveWoven, zero snow attrs, shared with WadingBoot)
+    //    - Center (x= 0.00): WadingBoot (OliveWoven, REAL ba-snow-gpu contact via ba_scene_snow_apply_contact)
+    //    - Right  (x=+0.38): SteelBumper (custom MixShader+AO+Bump, packed + wet + red snow_stain)
+    let (cyl_l_v, cyl_l_t) = make_cylinder_mesh(-0.38, 0.0, 0.11, 0.64, 32, 36);
+    let (cyl_c_v, cyl_c_t) = make_cylinder_mesh(0.0, 0.0, 0.11, 0.64, 32, 36);
+    let (cyl_r_v, cyl_r_t) = make_cylinder_mesh(0.38, 0.0, 0.11, 0.64, 32, 36);
+
+    let mut eng = NativeEngine::new().unwrap();
+    eng.file_reset(640, 360, 48, 24).unwrap();
+    let ((), _) = with_engine_scene(&mut eng, |scene| {
+        let gmat = create_pbr(scene, "Floor", [0.16, 0.18, 0.22], 0.92);
+        let olive = create_olive_woven_mat(scene, "OliveWoven");
+        let bumper = create_bumper_mix_mat(scene, "BumperMix");
+        let _floor_id = add_mesh_object(scene, "Floor", &ground_v, &ground_t, gmat);
+        let _clean_id = add_mesh_object(scene, "CleanOliveProp", &cyl_l_v, &cyl_l_t, olive);
+        let _boot_id = add_mesh_object(scene, "WadingBoot", &cyl_c_v, &cyl_c_t, olive);
+        let _bumper_id = add_mesh_object(scene, "SteelBumper", &cyl_r_v, &cyl_r_t, bumper);
+        setup_studio_lighting_and_cam(scene, [0.0, -1.65, 0.34], [0.0, 0.0, 0.32], 38.0);
+    });
+    // Keyframe WadingBoot stepping down from above the snow bed (z=0.34) into
+    // the 0.28 m damp packed snow (z=0.01) and plunging slightly forward/back
+    // so the front-facing vertices receive real ba-snow-gpu contact & wetness.
+    {
+        let boot_h = eng.find(Kind::Object, "WadingBoot").unwrap();
+        for (frame, loc) in [
+            (0.0, [0.0, 0.06, 0.34]),
+            (5.0, [0.0, 0.06, 0.01]),
+            (10.0, [0.0, -0.06, 0.01]),
+            (12.0, [0.0, 0.0, 0.0]),
+        ] {
+            eng.set_vec(boot_h, "location", &loc).unwrap();
+            eng.keyframe_insert(boot_h, "location", -1, Some(frame)).unwrap();
+        }
+        eng.frame_set(0).unwrap();
+        eng.flush_deferred().unwrap();
+    }
+    let ((), _) = with_engine_scene(&mut eng, |scene| {
+        let mut floor_id = 0u32;
+        let mut boot_id = 0u32;
+        unsafe {
+            ok(ba_ffi::ba_scene_find_object(scene, c"Floor".as_ptr(), &mut floor_id), "find Floor");
+            ok(ba_ffi::ba_scene_find_object(scene, c"WadingBoot".as_ptr(), &mut boot_id), "find WadingBoot");
+        }
+        let cfg = BaSnowConfig {
+            cell: 0.016,
+            fps: 24.0,
+            min: [-0.34, -0.34, -0.04],
+            max: [0.34, 0.34, 0.56],
+            last_frame: 12,
+            measure_contact: 1,
+            ..Default::default()
+        };
+        let mut smat = BaSnowMaterial::from(SnowMaterial::packed());
+        smat.wetness = 0.45;
+        let solids = [
+            BaSnowSolid {
+                kind: BA_SNOW_SOLID_PLANE,
+                p0: [0.0, 0.0, 0.0],
+                p1: [0.0, 0.0, 1.0],
+                friction: 0.6,
+                adhesion: 200.0,
+                ..Default::default()
+            },
+            BaSnowSolid {
+                id: boot_id,
+                kind: BA_SNOW_SOLID_DEFORMING_MESH,
+                p0: [1.0, 1.0, 0.0], // explicit with_cling(1.0)
+                friction: 0.65,
+                adhesion: 280.0,
+                ..Default::default()
+            },
+        ];
+        let cover = BaSnowCover {
+            depth_m: 0.28,
+            min: [-0.28, -0.28],
+            max: [0.28, 0.28],
+            first_receiver: 0,
+            receiver_count: 1,
+            ..Default::default()
+        };
+        let receivers = [floor_id];
+        let look = BaSnowLook::default();
+        let mut snow_idx = u32::MAX;
+        unsafe {
+            ok(
+                ba_scene_snow(
+                    scene,
+                    &cfg,
+                    &smat,
+                    1,
+                    solids.as_ptr(),
+                    solids.len(),
+                    &cover,
+                    1,
+                    receivers.as_ptr(),
+                    receivers.len(),
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    &look,
+                    std::ptr::null(),
+                    &mut snow_idx,
+                ),
+                "ba_scene_snow",
+            );
+            ok(
+                ba_scene_snow_apply_contact(scene, snow_idx, 12),
+                "ba_scene_snow_apply_contact",
+            );
+        }
+    });
+    eng.frame_set(12).unwrap();
+
+    // Confirm OliveWoven was automatically spliced and WadingBoot received real
+    // ba-snow-gpu snow_pack & snow_wet while CleanOliveProp has none.
+    let olive_h = eng.find(Kind::Material, "OliveWoven").unwrap();
+    assert!(has_snow_contact_engine_material(&eng, olive_h));
+    let boot_obj = eng.find(Kind::Object, "WadingBoot").unwrap();
+    let boot_data = eng.ptr(boot_obj, "data").unwrap().unwrap();
+    let boot_pack = eng
+        .foreach_get_floats(boot_data, "attributes", "snow_pack", 1)
+        .expect("WadingBoot snow_pack");
+    let boot_wet = eng
+        .foreach_get_floats(boot_data, "attributes", "snow_wet", 1)
+        .expect("WadingBoot snow_wet");
+    let max_boot_pack = boot_pack.iter().copied().fold(0.0f32, f32::max);
+    let max_boot_wet = boot_wet.iter().copied().fold(0.0f32, f32::max);
+    eprintln!("WADING_BOOT_GPU_CONTACT max_pack={max_boot_pack:.4} max_wet={max_boot_wet:.4}");
+    assert!(max_boot_pack > 0.25, "expected real GPU snow_pack > 0.25, got {max_boot_pack}");
+    assert!(max_boot_wet > 0.05, "expected real GPU snow_wet > 0.05, got {max_boot_wet}");
+
+    // Apply 4 crisp vertical zones to SteelBumper (custom MixShader):
+    //   z in [0.00, 0.16): red-stained packed snow
+    //   z in [0.16, 0.32): bright dry packed snow
+    //   z in [0.32, 0.48): wet darkening halo (pack=0, wet=0.88)
+    //   z in [0.48, 0.64]: clean dry (pack=0, wet=0)
+    let mut b_pack = Vec::with_capacity(cyl_r_v.len());
+    let mut b_wet = Vec::with_capacity(cyl_r_v.len());
+    let mut b_stain = Vec::with_capacity(cyl_r_v.len());
+    for v in &cyl_r_v {
+        let z = v[2];
+        if z < 0.16 {
+            b_pack.push(0.90);
+            b_wet.push(0.20);
+            b_stain.push([0.85, 0.04, 0.04, 0.92]);
+        } else if z < 0.32 {
+            b_pack.push(0.90);
+            b_wet.push(0.04);
+            b_stain.push([0.0, 0.0, 0.0, 0.0]);
+        } else if z < 0.48 {
+            b_pack.push(0.0);
+            b_wet.push(0.88);
+            b_stain.push([0.0, 0.0, 0.0, 0.0]);
+        } else {
+            b_pack.push(0.0);
+            b_wet.push(0.0);
+            b_stain.push([0.0, 0.0, 0.0, 0.0]);
+        }
+    }
+    set_contact_attrs(&mut eng, "SteelBumper", &b_pack, &b_wet, &b_stain);
+    let bumper_h = eng.find(Kind::Material, "BumperMix").unwrap();
+    assert!(splice_snow_contact_engine_material(&mut eng, bumper_h).unwrap());
+    eng.flush_deferred().unwrap();
+
+    let (hero, hero_oidn) = export_and_render_optix(
+        &mut eng,
+        &worker,
+        &tmp.path().join("hero"),
+        "hero_three_objects.png",
+        640,
+        360,
+        48,
+    );
+    save_proof(&hero, "hero_three_objects.png");
+
+    // Also render a Principled wet-only vs dry comparison on OliveWoven so we
+    // quantitatively prove damp darkening on Principled as well as MixShader.
+    let mut wet_eng = NativeEngine::new().unwrap();
+    wet_eng.file_reset(480, 270, 48, 24).unwrap();
+    let ((), _) = with_engine_scene(&mut wet_eng, |scene| {
+        let gmat = create_pbr(scene, "Floor", [0.18, 0.20, 0.24], 0.90);
+        let olive = create_olive_woven_mat(scene, "OliveWoven");
+        add_mesh_object(scene, "Floor", &ground_v, &ground_t, gmat);
+        add_mesh_object(scene, "WetOlive", &near_v, &near_t, olive);
+        setup_studio_lighting_and_cam(scene, [0.0, -1.25, 0.34], [0.0, 0.0, 0.32], 42.0);
+    });
+    let mut w_pack = Vec::with_capacity(near_v.len());
+    let mut w_wet = Vec::with_capacity(near_v.len());
+    let w_stain = vec![[0.0f32; 4]; near_v.len()];
+    for v in &near_v {
+        w_pack.push(0.0);
+        w_wet.push(if v[2] < 0.32 { 0.90 } else { 0.0 });
+    }
+    set_contact_attrs(&mut wet_eng, "WetOlive", &w_pack, &w_wet, &w_stain);
+    let wh = wet_eng.find(Kind::Material, "OliveWoven").unwrap();
+    assert!(splice_snow_contact_engine_material(&mut wet_eng, wh).unwrap());
+    wet_eng.flush_deferred().unwrap();
+    let (wet_img, _) = export_and_render_optix(
+        &mut wet_eng,
+        &worker,
+        &tmp.path().join("olive_wet"),
+        "olive_wet_band.png",
+        480,
+        270,
+        48,
+    );
+    save_proof(&wet_img, "olive_wet_band.png");
+
+    // Project approximate ROIs (640x360, d=1.65, lens=38mm, sensor=36x20.25mm):
+    //   x=-0.38 -> px ~164, x=0.0 -> px ~320, x=+0.38 -> px ~476 (half-width ~45 px)
+    //   z=0.32 -> py ~180; 1 m ~= 409 px -> z=0.56: py~82, z=0.40: py~147, z=0.24: py~213, z=0.08: py~278
+    let clean_top = rgb_luma(roi_mean_rgb(&hero, 144, 184, 70, 105));
+    let clean_bot = rgb_luma(roi_mean_rgb(&hero, 144, 184, 235, 285));
+    let boot_top = rgb_luma(roi_mean_rgb(&hero, 300, 340, 70, 105));
+    let boot_bot = rgb_luma(roi_mean_rgb(&hero, 300, 340, 235, 285));
+
+    let bmp_clean = roi_mean_rgb(&hero, 456, 496, 68, 100);
+    let bmp_wet = roi_mean_rgb(&hero, 456, 496, 134, 166);
+    let bmp_snow = roi_mean_rgb(&hero, 456, 496, 200, 232);
+    let bmp_stain = roi_mean_rgb(&hero, 456, 496, 262, 294);
+
+    // WetOlive (480x270, d=1.25, lens=42mm, center x=240, z=0.32 -> y=135, 1m ~= 448px):
+    let olive_dry_y = rgb_luma(roi_mean_rgb(&wet_img, 215, 265, 55, 95));
+    let olive_wet_y = rgb_luma(roi_mean_rgb(&wet_img, 215, 265, 175, 215));
+
+    eprintln!(
+        "HERO_OPTIX oidn={hero_oidn} clean_top={clean_top:.4} clean_bot={clean_bot:.4} boot_top={boot_top:.4} boot_bot={boot_bot:.4}"
+    );
+    eprintln!(
+        "OLIVE_WET_OPTIX dry_y={olive_dry_y:.4} wet_y={olive_wet_y:.4} ratio={:.3}",
+        olive_wet_y / olive_dry_y
+    );
+    eprintln!(
+        "BUMPER_MIX_OPTIX clean_y={:.4} wet_y={:.4} (ratio={:.3}) snow_y={:.4} stain_rgb=[{:.3},{:.3},{:.3}]",
+        rgb_luma(bmp_clean),
+        rgb_luma(bmp_wet),
+        rgb_luma(bmp_wet) / rgb_luma(bmp_clean),
+        rgb_luma(bmp_snow),
+        bmp_stain[0],
+        bmp_stain[1],
+        bmp_stain[2],
+    );
+
+    assert!(
+        boot_bot > clean_bot + 0.18 && boot_bot > boot_top + 0.18,
+        "WadingBoot packed zone did not frost brightly: boot_bot={boot_bot:.4} clean_bot={clean_bot:.4} boot_top={boot_top:.4}"
+    );
+    assert!(
+        olive_wet_y < olive_dry_y * 0.88,
+        "Principled OliveWoven wet zone did not darken: wet={olive_wet_y:.4} dry={olive_dry_y:.4}"
+    );
+    assert!(
+        rgb_luma(bmp_wet) < rgb_luma(bmp_clean) * 0.88,
+        "MixShader SteelBumper wet zone did not darken: wet={:.4} clean={:.4}",
+        rgb_luma(bmp_wet),
+        rgb_luma(bmp_clean)
+    );
+    assert!(
+        rgb_luma(bmp_snow) > rgb_luma(bmp_clean) + 0.25,
+        "MixShader SteelBumper packed snow did not brighten: snow={:.4} clean={:.4}",
+        rgb_luma(bmp_snow),
+        rgb_luma(bmp_clean)
+    );
+    assert!(
+        bmp_stain[0] - bmp_stain[1] > 0.18 && bmp_stain[0] - bmp_stain[2] > 0.18,
+        "MixShader SteelBumper red snow_stain did not tint red: rgb={bmp_stain:?}"
     );
 }

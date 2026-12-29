@@ -502,6 +502,7 @@ LAYERED DEEP SNOW, POWDER EJECTA & CLOTH/BOOT CLINGING:
   })?
   let snow_mat = s.snow_look()?
   s.snow_apply_contact(idx, frame)?  // per-frame feedback; saved .bsnow replays automatically on .blend reopen
+  // Contact targets and s.snow_apply_contact automatically frost, dampen, and stain any object's material via Baku's universal contact shader (no custom shader hook required in extensions or scripts).
 
 SNOW-LIQUID COUPLING (two-way GPU, auto-enabled when snow and liquid overlap):
   s.couple_snow_liquid(true)?

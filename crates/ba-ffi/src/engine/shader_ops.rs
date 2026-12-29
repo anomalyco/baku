@@ -5692,6 +5692,192 @@ fn install_graph(
     Ok(())
 }
 
+fn incoming_link_endpoints(
+    engine: &NativeEngine,
+    tree: Handle,
+    socket: Handle,
+) -> Result<Option<(Handle, Handle)>> {
+    let old = socket.old();
+    let mut found = None;
+    for link in engine.links(tree).map_err(shim_err)? {
+        let value = engine.value(link).map_err(shim_err)?;
+        if value.ptr("tosock") == old {
+            found = Some((value.ptr("fromnode"), value.ptr("fromsock")));
+            break;
+        }
+    }
+    let Some((from_node_old, from_sock_old)) = found else {
+        return Ok(None);
+    };
+    let Some(from_node) = engine
+        .nodes(tree)
+        .map_err(shim_err)?
+        .into_iter()
+        .find(|n| n.old() == from_node_old)
+    else {
+        return Ok(None);
+    };
+    let Some(from_sock) = engine
+        .outputs(from_node)
+        .map_err(shim_err)?
+        .into_iter()
+        .find(|s| s.old() == from_sock_old)
+    else {
+        return Ok(None);
+    };
+    Ok(Some((from_node, from_sock)))
+}
+
+pub(crate) fn has_node_label(engine: &NativeEngine, mat_h: Handle, marker: &str) -> Result<bool> {
+    let Some(tree) = engine.node_tree(mat_h).map_err(shim_err)? else {
+        return Ok(false);
+    };
+    for node in engine.nodes(tree).map_err(shim_err)? {
+        let value = engine.value(node).map_err(shim_err)?;
+        if value.string("label") == marker || value.string("name") == marker {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Append the universal snow-contact surface layer onto an existing
+/// `NativeEngine` material node tree without rebuilding or disturbing any
+/// existing nodes, textures, ramps, or node groups. Strictly idempotent via
+/// `marker` stored on the outer gate `ShaderNodeMixShader`'s `label`.
+pub(crate) fn splice_snow_contact_material(
+    engine: &mut NativeEngine,
+    mat_h: Handle,
+    marker: &str,
+) -> Result<bool> {
+    if engine.kind(mat_h).map_err(shim_err)? != Kind::Material {
+        return Err(invalid("expected a material"));
+    }
+    if engine.node_tree(mat_h).map_err(shim_err)?.is_none() {
+        engine.enable_nodes(mat_h).map_err(shim_err)?;
+    }
+    let Some(tree) = engine.node_tree(mat_h).map_err(shim_err)? else {
+        return Ok(false);
+    };
+    if has_node_label(engine, mat_h, marker)? {
+        return Ok(false);
+    }
+    let Some(output) = material_output_node(engine, tree)? else {
+        return Ok(false);
+    };
+    let surface_in = required_input(engine, output, "Surface")?;
+    let Some((orig_node, orig_sock)) = incoming_link_endpoints(engine, tree, surface_in)? else {
+        return Ok(false);
+    };
+    let is_principled = node_idname(engine, orig_node)? == "ShaderNodeBsdfPrincipled";
+    let (fragment, pins) = crate::snow::build_snow_contact_fragment(is_principled)?;
+
+    let mut handles: HashMap<u32, Handle> = HashMap::with_capacity(fragment.nodes.len());
+    for (&id, node) in &fragment.nodes {
+        let idname = blender_idname(node.ty)?;
+        let handle = create_node_template(engine, tree, &idname, node.ty)?;
+        if idname == "ShaderNodeMix" {
+            set_node_property(engine, handle, "data_type", json!("RGBA"))?;
+        }
+        for (&key, value) in &node.params {
+            if idname == "ShaderNodeAttribute" && matches!(key, "missing" | "missing_alpha") {
+                continue;
+            }
+            let value = match (node.ty, key, value) {
+                ("attribute", "attribute", GraphValue::Str(name)) => GraphValue::Str(
+                    name.strip_prefix(".cycles.attr.")
+                        .unwrap_or(name)
+                        .to_owned(),
+                ),
+                _ => value.clone(),
+            };
+            set_graph_node_param(engine, tree, handle, &idname, key, &value)?;
+        }
+        handles.insert(id, handle);
+    }
+    for link in &fragment.links {
+        let src = *handles
+            .get(&link.src)
+            .ok_or_else(|| invalid("snow contact link source missing"))?;
+        let dst = *handles
+            .get(&link.dst)
+            .ok_or_else(|| invalid("snow contact link destination missing"))?;
+        connect_named(engine, tree, src, link.out, dst, link.inlet, true)?;
+    }
+
+    let outer_gate = handles[&pins.outer_gate];
+    engine
+        .set_str(outer_gate, "label", marker)
+        .map_err(shim_err)?;
+
+    if let Some(p) = pins.principled {
+        let bc_in = required_input(engine, orig_node, "base_color")?;
+        let bc_mul = handles[&p.base_color_mul];
+        let bc_mul_in = required_input(engine, bc_mul, "vector1")?;
+        if let Some((src_n, src_s)) = incoming_link_endpoints(engine, tree, bc_in)? {
+            connect_sockets(engine, tree, src_n, src_s, bc_mul, bc_mul_in, true)?;
+        } else {
+            let [r, g, b, _] = socket_color_value(engine, bc_in)?;
+            engine
+                .set_socket_vector(bc_mul_in, [r, g, b])
+                .map_err(shim_err)?;
+        }
+        let bc_mul_out = required_output(engine, bc_mul, "vector")?;
+        connect_sockets(engine, tree, bc_mul, bc_mul_out, orig_node, bc_in, true)?;
+
+        let r_in = required_input(engine, orig_node, "roughness")?;
+        let r_mul = handles[&p.rough_mul];
+        let r_mul_in = required_input(engine, r_mul, "value1")?;
+        if let Some((src_n, src_s)) = incoming_link_endpoints(engine, tree, r_in)? {
+            connect_sockets(engine, tree, src_n, src_s, r_mul, r_mul_in, true)?;
+        } else {
+            let val = socket_float_value(engine, r_in)?;
+            engine.set_socket_float(r_mul_in, val).map_err(shim_err)?;
+        }
+        let r_mul_out = required_output(engine, r_mul, "value")?;
+        connect_sockets(engine, tree, r_mul, r_mul_out, orig_node, r_in, true)?;
+
+        if let Ok(c_in) = required_input(engine, orig_node, "coat") {
+            let c_max = handles[&p.coat_max];
+            let c_max_in = required_input(engine, c_max, "value1")?;
+            if let Some((src_n, src_s)) = incoming_link_endpoints(engine, tree, c_in)? {
+                connect_sockets(engine, tree, src_n, src_s, c_max, c_max_in, true)?;
+            } else {
+                let val = socket_float_value(engine, c_in)?;
+                engine.set_socket_float(c_max_in, val).map_err(shim_err)?;
+                if val <= 0.0 {
+                    if let Ok(ior_in) = required_input(engine, orig_node, "coat_ior")
+                        && !has_incoming_link(engine, tree, ior_in)?
+                    {
+                        engine.set_socket_float(ior_in, 1.333).map_err(shim_err)?;
+                    }
+                    if let Ok(cr_in) = required_input(engine, orig_node, "coat_roughness")
+                        && !has_incoming_link(engine, tree, cr_in)?
+                    {
+                        engine.set_socket_float(cr_in, 0.14).map_err(shim_err)?;
+                    }
+                }
+            }
+            let c_max_out = required_output(engine, c_max, "value")?;
+            connect_sockets(engine, tree, c_max, c_max_out, orig_node, c_in, true)?;
+        }
+
+        let frosted = handles[&pins.frosted_mix];
+        let frosted_c1 = required_input(engine, frosted, "closure1")?;
+        connect_sockets(engine, tree, orig_node, orig_sock, frosted, frosted_c1, true)?;
+    } else if let Some(damp_id) = pins.closure_damp {
+        let damp = handles[&damp_id];
+        let damp_c1 = required_input(engine, damp, "closure1")?;
+        connect_sockets(engine, tree, orig_node, orig_sock, damp, damp_c1, true)?;
+    }
+
+    let outer_c1 = required_input(engine, outer_gate, "closure1")?;
+    connect_sockets(engine, tree, orig_node, orig_sock, outer_gate, outer_c1, true)?;
+    let outer_out = required_output(engine, outer_gate, "closure")?;
+    connect_sockets(engine, tree, outer_gate, outer_out, output, surface_in, true)?;
+    Ok(true)
+}
+
 pub(crate) fn create_material(
     ctx: &mut EngineCtx<'_>,
     name: &str,

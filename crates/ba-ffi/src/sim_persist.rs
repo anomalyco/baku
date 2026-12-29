@@ -669,6 +669,12 @@ fn persist_sim_sources_inner(
         let (powder_material, c3) =
             ensure_overlay_material(engine, overlay, look.powder_material, "Snow.Powder")?;
         changed |= c1 || c2 || c3;
+        for target in &contact_targets {
+            if let Ok(object) = engine.find(Kind::Object, &target.object_name) {
+                changed |= snow::splice_snow_contact_object_materials(engine, object)
+                    .map_err(anyhow::Error::msg)?;
+            }
+        }
         out.snow.push(PersistedSnowSource {
             index: u32::try_from(i).context("snow source index overflow")?,
             cache_dir: persisted_cache_dir(&dir),
@@ -1376,6 +1382,7 @@ pub fn apply_snow_frame_to_engine(
                 MeshAttributeValues::Floats(stain.as_flattened()),
             )
             .map_err(anyhow::Error::msg)?;
+        snow::splice_snow_contact_object_materials(engine, object).map_err(anyhow::Error::msg)?;
     }
 
     if spec.mist_density > 0.0
