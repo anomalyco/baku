@@ -230,7 +230,7 @@ fn blood_version(path: &Path) -> (u32, u32, u32) {
 }
 
 fn find_blood() -> Option<PathBuf> {
-    let version_ok = |path: &Path| path.is_file() && blood_version(path) >= (0, 0, 25);
+    let version_ok = |path: &Path| path.is_file() && blood_version(path) >= (0, 0, 26);
     if let Some(explicit) = std::env::var_os("BLOOD_BIN").filter(|v| !v.is_empty()) {
         let path = PathBuf::from(explicit);
         assert!(
@@ -240,8 +240,8 @@ fn find_blood() -> Option<PathBuf> {
         );
         let version = blood_version(&path);
         assert!(
-            version >= (0, 0, 25),
-            "BLOOD_BIN {} is blood {}.{}.{}, require >= 0.0.25",
+            version >= (0, 0, 26),
+            "BLOOD_BIN {} is blood {}.{}.{}, require >= 0.0.26",
             path.display(),
             version.0,
             version.1,
@@ -322,7 +322,7 @@ fn assert_no_prebuilt_or_c(root: &Path) -> Result<()> {
 }
 
 fn compile_local_blood_ext(dir: &Path) -> Result<()> {
-    let blood = find_blood().context("blood >= 0.0.25 is required to compile test_ext")?;
+    let blood = find_blood().context("blood >= 0.0.26 is required to compile test_ext")?;
     let target = host_target_triple();
     let filename = target_lib_filenames("baku_test_ext", &target)
         .into_iter()

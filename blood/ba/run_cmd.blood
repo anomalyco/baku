@@ -70,44 +70,13 @@ fn split_once_byte(s: str, needle: u8) -> Option<(str, str)> {
     Option.Some((move left, move right))
 }
 
-fn to_ascii_upper(s: str) -> str {
-    let b = std.bytes.Bytes.with_capacity(s.len())
-    let i: u64 = 0
-    while i < s.len() {
-        let ch = s.byte(i)
-        if ch >= 97 && ch <= 122 {
-            b.push_byte(ch - 32)
-        } else {
-            b.push_byte(ch)
-        }
-        i = i + 1
-    }
-    try { b.to_str()? } catch { std.Malformed { .. } => s.clone() }
-}
-
-fn to_ascii_lower(s: str) -> str {
-    let b = std.bytes.Bytes.with_capacity(s.len())
-    let i: u64 = 0
-    while i < s.len() {
-        let ch = s.byte(i)
-        if ch >= 65 && ch <= 90 {
-            b.push_byte(ch + 32)
-        } else {
-            b.push_byte(ch)
-        }
-        i = i + 1
-    }
-    try { b.to_str()? } catch { std.Malformed { .. } => s.clone() }
-}
-
 fn parse_u32_strict(s: str, err_msg: str) -> u32 fails { ArgParseError } {
     if s.is_empty() {
         fail ArgParseError { message: err_msg.clone() }
     }
     let i: u64 = 0
     while i < s.len() {
-        let ch = s.byte(i)
-        if ch < 48 || ch > 57 {
+        if !std.text.is_ascii_digit(s.byte(i)) {
             fail ArgParseError { message: err_msg.clone() }
         }
         i = i + 1
@@ -119,7 +88,7 @@ fn parse_u32_strict(s: str, err_msg: str) -> u32 fails { ArgParseError } {
             fail ArgParseError { message: err_msg.clone() }
         }
     }
-    if v > 4294967295 {
+    if v > std.u32.MAX_U64 {
         fail ArgParseError { message: err_msg.clone() }
     }
     v.to_u32()
@@ -228,7 +197,7 @@ fn next_arg(args: Vec<str>, mut i: u64, flag: str) -> str fails { ArgParseError 
 }
 
 fn validate_device(raw: str) -> str fails { ArgParseError } {
-    let d = to_ascii_upper(raw)
+    let d = std.text.ascii_upper_str(raw)
     if d == "CPU" || d == "GPU" || d == "AUTO" || d == "OPTIX" || d == "METAL" {
         return d
     }
@@ -236,7 +205,7 @@ fn validate_device(raw: str) -> str fails { ArgParseError } {
 }
 
 pub fn validate_preset(raw: str) -> str fails { ArgParseError } {
-    let p = to_ascii_lower(raw.trim())
+    let p = std.text.ascii_lower_str(raw.trim())
     if p == "workbench" || p == "wireframe" {
         return p
     }

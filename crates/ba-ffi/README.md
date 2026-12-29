@@ -114,7 +114,7 @@ with `ld_flags` setting `@executable_path/../lib` and
 `@loader_path/../lib` on macOS.
 On macOS, place the built binary in a sibling directory of `lib/` (such as
 `bin/`) so the `@executable_path/../lib` and `@loader_path/../lib` rpaths load
-the library without `DYLD_LIBRARY_PATH`. On Linux, Blood 0.0.23 refuses
+the library without `DYLD_LIBRARY_PATH`. On Linux, Blood 0.0.26 refuses
 `$ORIGIN` in `package.blood` `ld_flags`, so pass `LD_LIBRARY_PATH="$sdk/lib"`
 (or install `libba_ffi.so` in a system library directory / run
 `patchelf --set-rpath '$ORIGIN/lib'`). For C callers,

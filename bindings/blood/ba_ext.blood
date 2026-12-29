@@ -270,16 +270,14 @@ pub fn Scene.armature_put(s: Scene, object: Obj, bones: [BoneDef]) needs { Baku,
         })
         offset = start + n + 1u32
     }
-    provide { std.mem.Arena } {
-        expect_ok(BakuExt.armature_put(
-            s.handle,
-            object.id,
-            defs.view_of(),
-            std.ffi.CSize.from_u64(bones.len),
-            names.view_of(),
-            std.ffi.CSize.from_u64(names.len()),
-        ))?
-    }
+    expect_ok(BakuExt.armature_put(
+        s.handle,
+        object.id,
+        defs.view_of(),
+        std.ffi.CSize.from_u64(bones.len),
+        names.view_of(),
+        std.ffi.CSize.from_u64(names.len()),
+    ))?
 }
 
 /// Key many bone rotations (and optional locations) in one edit.

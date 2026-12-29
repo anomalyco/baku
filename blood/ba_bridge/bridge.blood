@@ -195,8 +195,7 @@ pub fn take_out_bytes() -> Vec<u8> needs { Bridge } {
 }
 
 pub fn take_out_str() -> str needs { Bridge } {
-    let bytes = take_out_bytes()
-    try { std.text.from_utf8(bytes)? } catch { std.Malformed { .. } => "" }
+    std.Vec.into_str_lossy(take_out_bytes())
 }
 
 pub fn take_err_bytes() -> Vec<u8> needs { Bridge } {
@@ -210,35 +209,28 @@ pub fn take_err_bytes() -> Vec<u8> needs { Bridge } {
 }
 
 pub fn take_err_str() -> str needs { Bridge } {
-    let bytes = take_err_bytes()
-    try { std.text.from_utf8(bytes)? } catch { std.Malformed { .. } => "" }
+    std.Vec.into_str_lossy(take_err_bytes())
 }
 
 // --- Packed LE binary helpers (BSL1 + primitives) ---
 pub fn encode_bsl(items: Vec<str>) -> Vec<u8> {
-    let b = std.bytes.Bytes.new()
+    let b = Vec.new<u8>()
     b.push_u32_le(items.len().to_u32())
-    let i: u64 = 0
-    while i < items.len() {
-        let s = items[i]
+    for s in items {
         b.push_u32_le(s.len().to_u32())
         b.push_str(s)
-        i = i + 1
     }
-    std.bytes.Bytes.into_vec(move b)
+    b
 }
 
 pub fn encode_bsl_bytes(items: Vec<Vec<u8>>) -> Vec<u8> {
-    let b = std.bytes.Bytes.new()
+    let b = Vec.new<u8>()
     b.push_u32_le(items.len().to_u32())
-    let i: u64 = 0
-    while i < items.len() {
-        let s = items[i]
+    for s in items {
         b.push_u32_le(s.len().to_u32())
         b.push_bytes(s)
-        i = i + 1
     }
-    std.bytes.Bytes.into_vec(move b)
+    b
 }
 
 pub fn decode_bsl(data: [u8]) -> Vec<str> {
@@ -258,7 +250,7 @@ pub fn decode_bsl(data: [u8]) -> Vec<str> {
         if pos + n > data.len() {
             break
         }
-        let s = try { std.text.from_utf8_slice(data[pos..pos + n])? } catch { std.Malformed { .. } => "" }
+        let s = std.text.from_utf8_lossy(data[pos..pos + n])
         out.push(move s)
         pos = pos + n
         i = i + 1
@@ -297,35 +289,27 @@ pub fn decode_bsl_bytes(data: [u8]) -> Vec<Vec<u8>> {
 }
 
 pub fn read_u16_le(data: [u8], off: u64) -> u16 {
-    let b0 = data[off].to_u16()
-    let b1 = data[off + 1].to_u16()
-    b0 | (b1 << 8)
+    std.bytes.load_u16_le(data, off)
 }
 
 pub fn read_u32_le(data: [u8], off: u64) -> u32 {
-    let b0 = data[off].to_u32()
-    let b1 = data[off + 1].to_u32()
-    let b2 = data[off + 2].to_u32()
-    let b3 = data[off + 3].to_u32()
-    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+    std.bytes.load_u32_le(data, off)
 }
 
 pub fn read_u64_le(data: [u8], off: u64) -> u64 {
-    let lo = read_u32_le(data, off).to_u64()
-    let hi = read_u32_le(data, off + 4).to_u64()
-    lo | (hi << 32)
+    std.bytes.load_u64_le(data, off)
 }
 
 pub fn u32_le_bytes(v: u32) -> Vec<u8> {
-    let b = std.bytes.Bytes.new()
+    let b = Vec.with_capacity<u8>(4u64)
     b.push_u32_le(v)
-    std.bytes.Bytes.into_vec(move b)
+    b
 }
 
 pub fn u64_le_bytes(v: u64) -> Vec<u8> {
-    let b = std.bytes.Bytes.new()
+    let b = Vec.with_capacity<u8>(8u64)
     b.push_u64_le(v)
-    std.bytes.Bytes.into_vec(move b)
+    b
 }
 
 pub fn push_kv(mut list: Vec<str>, key: str, val: str) {

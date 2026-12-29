@@ -1367,7 +1367,7 @@ pub fn probe_shared_library(path: &Path) -> std::result::Result<(), String> {
 }
 
 /// Extract `(has_entry, package_name)` from a `package.blood` manifest at
-/// top-level `Package { ... }` brace depth. Blood 0.0.25 builds cdylibs by
+/// top-level `Package { ... }` brace depth. Blood 0.0.26 builds cdylibs by
 /// package name (`blood build <name> --emit cdylib`), regardless of `entry:`.
 fn parse_blood_package_header(text: &str) -> (bool, Option<String>) {
     let mut depth = 0usize;

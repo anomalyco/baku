@@ -151,8 +151,8 @@ fn find_blood() -> Option<PathBuf> {
         );
         let version = blood_version(&path);
         assert!(
-            version >= (0, 0, 25),
-            "BLOOD_BIN {} is blood {}.{}.{}, require >= 0.0.25",
+            version >= (0, 0, 26),
+            "BLOOD_BIN {} is blood {}.{}.{}, require >= 0.0.26",
             path.display(),
             version.0,
             version.1,
@@ -166,7 +166,7 @@ fn find_blood() -> Option<PathBuf> {
             continue;
         }
         let candidate = dir.join(if cfg!(windows) { "blood.exe" } else { "blood" });
-        if candidate.is_file() && blood_version(&candidate) >= (0, 0, 25) {
+        if candidate.is_file() && blood_version(&candidate) >= (0, 0, 26) {
             return Some(candidate);
         }
     }
@@ -202,7 +202,7 @@ fn compile_real_test_ext(out_dir: &Path, extra_asset_bytes: usize) -> PathBuf {
         }
         std::fs::write(ext_dir.join("assets/weights.bin"), blob).unwrap();
     }
-    let blood = find_blood().expect("blood >= 0.0.25 is required to compile test_ext");
+    let blood = find_blood().expect("blood >= 0.0.26 is required to compile test_ext");
     let target = host_target_triple();
     let filename = target_lib_filenames("baku_test_ext", &target)
         .into_iter()

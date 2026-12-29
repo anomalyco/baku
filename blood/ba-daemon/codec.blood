@@ -226,47 +226,24 @@ pub fn slice_to_vec(data: [u8]) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move b)
 }
 
-pub fn bytes_eq(a: [u8], b: [u8]) -> bool {
-    if a.len() != b.len() {
-        return false
-    }
-    let i: u64 = 0
-    while i < a.len() {
-        if a[i] != b[i] {
-            return false
-        }
-        i = i + 1
-    }
-    true
-}
-
 pub fn str_to_bytes(s: str) -> Vec<u8> {
     std.bytes.of_str(s)
 }
 
 pub fn u64_to_hex(v: u64) -> str {
-    let digits = "0123456789abcdef"
-    let out = std.text.with_capacity(16u64)
-    let i: u64 = 0
-    while i < 16u64 {
-        let shift = (15u64 - i) * 4u64
-        let nib = (v >> shift) & 15u64
-        std.text.push_byte(mut out, digits.byte(nib))
-        i = i + 1u64
-    }
-    out
+    std.text.fmt_hex_u64(v, 16u64)
 }
 
 pub fn codec_u64_le(v: u64) -> Vec<u8> {
-    let b = std.bytes.Bytes.with_capacity(8u64)
+    let b = Vec.with_capacity<u8>(8u64)
     b.push_u64_le(v)
-    std.bytes.Bytes.into_vec(move b)
+    b
 }
 
 pub fn codec_i32_le(v: i32) -> Vec<u8> {
-    let b = std.bytes.Bytes.with_capacity(4u64)
+    let b = Vec.with_capacity<u8>(4u64)
     b.push_u32_le(v.to_u32())
-    std.bytes.Bytes.into_vec(move b)
+    b
 }
 
 pub fn codec_decode_bsl_bytes(data: [u8]) -> Vec<Vec<u8>> {

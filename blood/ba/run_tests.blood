@@ -1,19 +1,5 @@
 namespace ba_cli
 
-fn bytes_eq(a: Vec<u8>, b: Vec<u8>) -> bool {
-    if a.len() != b.len() {
-        return false
-    }
-    let i: u64 = 0
-    while i < a.len() {
-        if a[i] != b[i] {
-            return false
-        }
-        i = i + 1
-    }
-    true
-}
-
 fn bytes_contains_str(hay: Vec<u8>, needle: str) -> bool {
     let nb = std.bytes.of_str(needle)
     if nb.len() == 0 {
@@ -199,7 +185,7 @@ test "direct artifact hash input uses distinct domain tag and excludes CLI scrip
         entry,
         mods,
     )
-    assert bytes_eq(h1, h2)
+    assert std.bytes.eq(h1, h2)
     assert bytes_contains_str(h1, "baku-blood-direct-artifact/v1")
     assert !bytes_contains_str(h1, "baku-blood-artifact/v1")
     assert !bytes_contains_str(h1, "crimson")
@@ -218,7 +204,7 @@ test "direct artifact hash input uses distinct domain tag and excludes CLI scrip
         entry,
         mods,
     )
-    assert !bytes_eq(h1, h3)
+    assert !std.bytes.eq(h1, h3)
 
     let h_abi = build_direct_artifact_hash_input(
         "linux-x86_64",
@@ -230,7 +216,7 @@ test "direct artifact hash input uses distinct domain tag and excludes CLI scrip
         entry,
         mods,
     )
-    assert !bytes_eq(h1, h_abi)
+    assert !std.bytes.eq(h1, h_abi)
 
     let mods2 = Vec.new<LocalModule>()
     mods2.push(LocalModule { rel: "helper.blood", content: "namespace ba_script\n" })
@@ -244,7 +230,7 @@ test "direct artifact hash input uses distinct domain tag and excludes CLI scrip
         entry,
         mods2,
     )
-    assert !bytes_eq(h1, h4)
+    assert !std.bytes.eq(h1, h4)
 }
 
 test "clean_diagnostics and format_ms_from_ns" {
@@ -283,14 +269,14 @@ test "sdk_cache_key changes when domain, os_arch, lib, abi_tag, or manifests cha
     let d_ws = build_sdk_cache_key_input(DIRECT_SDK_DOMAIN, "linux-x86_64", "/opt/libba_ffi.so", "10|20", tag, baku_m, "${ws_m}//x", sc_m)
     let d_sc = build_sdk_cache_key_input(DIRECT_SDK_DOMAIN, "linux-x86_64", "/opt/libba_ffi.so", "10|20", tag, baku_m, ws_m, "${sc_m}//x")
 
-    assert !bytes_eq(base, d_dom)
-    assert !bytes_eq(base, d_os)
-    assert !bytes_eq(base, d_path)
-    assert !bytes_eq(base, d_stamp)
-    assert !bytes_eq(base, d_abi)
-    assert !bytes_eq(base, d_baku)
-    assert !bytes_eq(base, d_ws)
-    assert !bytes_eq(base, d_sc)
+    assert !std.bytes.eq(base, d_dom)
+    assert !std.bytes.eq(base, d_os)
+    assert !std.bytes.eq(base, d_path)
+    assert !std.bytes.eq(base, d_stamp)
+    assert !std.bytes.eq(base, d_abi)
+    assert !std.bytes.eq(base, d_baku)
+    assert !std.bytes.eq(base, d_ws)
+    assert !std.bytes.eq(base, d_sc)
 }
 
 test "hash_blood_pkg_dir hashes full relative paths so sub/a.blood differs from other/a.blood" {
@@ -301,7 +287,7 @@ test "hash_blood_pkg_dir hashes full relative paths so sub/a.blood differs from 
     push_pkg_file_hash_entry(mut b2, join_pkg_rel("other", "a.blood"), content)
     let v1 = std.bytes.Bytes.into_vec(move b1)
     let v2 = std.bytes.Bytes.into_vec(move b2)
-    assert !bytes_eq(v1, v2)
+    assert !std.bytes.eq(v1, v2)
     assert bytes_contains_str(v1, "sub/a.blood")
     assert bytes_contains_str(v2, "other/a.blood")
 
@@ -327,7 +313,7 @@ test "hash_blood_pkg_dir hashes full relative paths so sub/a.blood differs from 
         let hv2 = std.bytes.Bytes.into_vec(move h2)
         std.r#test.TempDir.close(move td)?
         assert setup_ok
-        assert !bytes_eq(hv1, hv2)
+        assert !std.bytes.eq(hv1, hv2)
         assert bytes_contains_str(hv1, "sub/a.blood")
         assert bytes_contains_str(hv2, "other/a.blood")
     }

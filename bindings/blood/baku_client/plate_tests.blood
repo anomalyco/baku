@@ -218,15 +218,15 @@ test "BKU1 RenderFrame (0x10/0x90) and RenderSequence (0x1a/0x9a) codecs, enum t
 
     // Receipt validation rejections
     let bad_empty = f_rec.clone(); bad_empty.path = ""
-    assert (try bad_empty.validate_for(f_req)) is .Err(.InvalidReceipt { .. })
+    assert (try bad_empty.validate_for(f_req)) is .Err(.InvalidReceipt)
     let bad_dim = f_rec.clone(); bad_dim.width = 0
-    assert (try bad_dim.validate_for(f_req)) is .Err(.InvalidReceipt { .. })
+    assert (try bad_dim.validate_for(f_req)) is .Err(.InvalidReceipt)
     let bad_bytes = f_rec.clone(); bad_bytes.bytes = 0
-    assert (try bad_bytes.validate_for(f_req)) is .Err(.InvalidReceipt { .. })
+    assert (try bad_bytes.validate_for(f_req)) is .Err(.InvalidReceipt)
     let bad_frame = f_rec.clone(); bad_frame.frame = -41
-    assert (try bad_frame.validate_for(f_req)) is .Err(.InvalidReceipt { .. })
+    assert (try bad_frame.validate_for(f_req)) is .Err(.InvalidReceipt)
     let bad_kind = f_rec.clone(); bad_kind.file_format = .OpenExr
-    assert (try bad_kind.validate_for(f_req)) is .Err(.InvalidReceipt { .. })
+    assert (try bad_kind.validate_for(f_req)) is .Err(.InvalidReceipt)
 
     // RenderSequence 0x1a: contiguous range and sparse frames
     let s_range = RenderSequenceReq.range(-5, 12, 2)
@@ -306,9 +306,9 @@ test "BKU1 RenderFrame (0x10/0x90) and RenderSequence (0x1a/0x9a) codecs, enum t
     assert (try got_srec.validate()).is_ok()
 
     let bad_counts = s_rec.clone(); bad_counts.cached_count = 1
-    assert (try bad_counts.validate()) is .Err(.InvalidReceipt { .. })
+    assert (try bad_counts.validate()) is .Err(.InvalidReceipt)
     let bad_spath = s_rec.clone(); bad_spath.frames[1].path = ""
-    assert (try bad_spath.validate()) is .Err(.InvalidReceipt { .. })
+    assert (try bad_spath.validate()) is .Err(.InvalidReceipt)
 }
 
 test "PlateClient pure-binary AF_UNIX socketpair round-trip, heartbeats, ErrorCode mapping, corrupt frames, and timeout" {
@@ -439,7 +439,7 @@ test "PlateClient pure-binary AF_UNIX socketpair round-trip, heartbeats, ErrorCo
             assert SceneSocket.socketpair_unix(mut pb) == 1
             assert (try bku1_send_all(pb[1], env_b.view_of(), 200)).is_ok()
             let r = try bku1_read_reply(pb[0], 1, OP_SESSION_INFO_REPLY, 200)
-            assert r is .Err(.Protocol { .. })
+            assert r is .Err(.Protocol)
             let _ = SceneSocket.close_fd(pb[0]); let _ = SceneSocket.close_fd(pb[1])
         }
 
@@ -456,7 +456,7 @@ test "PlateClient pure-binary AF_UNIX socketpair round-trip, heartbeats, ErrorCo
         assert (try bku1_send_all(pt[1], trunc_hdr.view_of(), 200)).is_ok()
         assert (try bku1_send_all(pt[1], [1u8, 2, 3], 200)).is_ok()
         let _ = SceneSocket.close_fd(pt[1])
-        assert (try bku1_read_reply(pt[0], 1, OP_SESSION_INFO_REPLY, 200)) is .Err(.Protocol { .. })
+        assert (try bku1_read_reply(pt[0], 1, OP_SESSION_INFO_REPLY, 200)) is .Err(.Protocol)
         let _ = SceneSocket.close_fd(pt[0])
 
         // 7. poll() timeout on silent peer
@@ -469,7 +469,7 @@ test "PlateClient pure-binary AF_UNIX socketpair round-trip, heartbeats, ErrorCo
         // 8. Remote peer route via PlateClient.discover (zero filesystem read needed)
         let .Ok(remote) = try PlateClient.discover("/tmp/baku-rt", "home:shotZ") else { assert false; return }
         assert remote.peer == "home" && remote.session == "shotZ"
-        assert (try PlateClient.discover("/tmp/baku-rt", "../bad")) is .Err(.InvalidRequest { .. })
+        assert (try PlateClient.discover("/tmp/baku-rt", "../bad")) is .Err(.InvalidRequest)
     }
 }
 

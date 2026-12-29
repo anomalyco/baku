@@ -479,7 +479,7 @@ pub fn WireReader.tabs(mut r: WireReader) -> Vec<PanelTab> fails { WireError } {
 pub fn WireReader.input(mut r: WireReader) -> WireValue fails { WireError } {
     let value = r.dynamic(1)?
     if value is .Null { return .Object { keys: [], items: [] } }
-    if !(value is .Object { .. }) { fail WireError.Invalid }
+    if !(value is .Object) { fail WireError.Invalid }
     value
 }
 
@@ -569,7 +569,7 @@ pub fn WireReader.control(mut r: WireReader) -> PanelControl fails { WireError }
         }
         _ => {
             c.value = r.dynamic(1)?
-            if (c.value is .Object { .. }) || (c.value is .List { .. }) { fail WireError.Invalid }
+            if (c.value is .Object) || (c.value is .List) { fail WireError.Invalid }
         }
     }
     c

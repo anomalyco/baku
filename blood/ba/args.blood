@@ -301,23 +301,8 @@ fn split_global(arg: str) -> Option<(str, str)> {
     .Some((name, val))
 }
 
-fn ascii_lower(s: str) -> str {
-    let b = std.bytes.Bytes.with_capacity(s.len())
-    let i: u64 = 0
-    while i < s.len() {
-        let c = s.byte(i)
-        if c >= 65u8 && c <= 90u8 {
-            b.push_byte(c + 32u8)
-        } else {
-            b.push_byte(c)
-        }
-        i = i + 1
-    }
-    try { b.to_str()? } catch { std.Malformed { .. } => s.clone() }
-}
-
 fn parse_bool(raw: str) -> Option<bool> {
-    let v = ascii_lower(raw.trim())
+    let v = std.text.ascii_lower_str(raw.trim())
     if v == "1" || v == "true" || v == "yes" || v == "on" {
         return .Some(true)
     }

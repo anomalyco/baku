@@ -106,7 +106,7 @@ priv fn same(a: Scene, b: Scene) fails { BaError } {
 }
 
 /// Run a buffer-protocol call with a growing byte buffer until it fits.
-priv fn fetch_str(call: |mut Vec<u8>, mut u64| -> i32 from { call }) -> str needs { Baku } fails { BaError } {
+priv fn fetch_str(call: (mut Vec<u8>, mut u64) -> i32 from { call }) -> str needs { Baku } fails { BaError } {
     let buf: Vec<u8> = Vec.filled(64u64, 0u8)
     let n = 0u64
     let st = call(mut buf, mut n)
@@ -120,7 +120,7 @@ priv fn fetch_str(call: |mut Vec<u8>, mut u64| -> i32 from { call }) -> str need
     read_utf8_from_buf(buf, n)?
 }
 /// Run a buffer-protocol call returning a NUL-separated string list.
-priv fn fetch_nul_list(call: |mut Vec<u8>, mut u64| -> i32 from { call }) -> Vec<str> needs { Baku } fails { BaError } {
+priv fn fetch_nul_list(call: (mut Vec<u8>, mut u64) -> i32 from { call }) -> Vec<str> needs { Baku } fails { BaError } {
     let buf: Vec<u8> = Vec.filled(256u64, 0u8)
     let n = 0u64
     let st = call(mut buf, mut n)
@@ -134,7 +134,7 @@ priv fn fetch_nul_list(call: |mut Vec<u8>, mut u64| -> i32 from { call }) -> Vec
     split_nul_strings(buf, n)?
 }
 /// Run a buffer-protocol call returning a u32 list.
-priv fn fetch_u32_list(call: |mut Vec<u32>, mut u64| -> i32 from { call }) -> Vec<u32> needs { Baku } fails { BaError } {
+priv fn fetch_u32_list(call: (mut Vec<u32>, mut u64) -> i32 from { call }) -> Vec<u32> needs { Baku } fails { BaError } {
     let buf: Vec<u32> = Vec.filled(64u64, 0u32)
     let n = 0u64
     let st = call(mut buf, mut n)

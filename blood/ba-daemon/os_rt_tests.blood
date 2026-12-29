@@ -36,7 +36,7 @@ test "codec roundtrip primitives, lp, lp_str, and bounds" {
         assert false
         return
     }
-    assert bytes_eq(got_lp, raw_in)
+    assert std.bytes.eq(got_lp, raw_in)
     let .Some(got_str) = r.read_lp_str() else {
         assert false
         return
@@ -60,7 +60,7 @@ test "os_rt box, kv dynamic resize, and ct_eq" {
         assert Os.box_set(bx, payload) == 0
         assert Os.box_len(bx) == payload.len()
         let got = os_box_get(bx)
-        assert bytes_eq(got, payload)
+        assert std.bytes.eq(got, payload)
         Os.box_retain(bx)
         Os.box_release(bx)
         Os.box_release(bx)
@@ -79,7 +79,7 @@ test "os_rt box, kv dynamic resize, and ct_eq" {
             assert false
             return
         }
-        assert bytes_eq(v123, str_to_bytes("val-123"))
+        assert std.bytes.eq(v123, str_to_bytes("val-123"))
         assert os_kv_del_str(kv, "key-123") == 0
         assert os_kv_del_str(kv, "key-123") == 1
         assert os_kv_get_str(kv, "key-123") is .None
@@ -112,7 +112,7 @@ test "os_rt chan FIFO, timeout, and close" {
             assert false
             return
         }
-        assert t1 == 7u32 && i1 == 11u64 && a1 == 22u64 && bytes_eq(d1, p1)
+        assert t1 == 7u32 && i1 == 11u64 && a1 == 22u64 && std.bytes.eq(d1, p1)
 
         Os.chan_close(ch)
         assert Os.chan_is_closed(ch) == 1
@@ -123,7 +123,7 @@ test "os_rt chan FIFO, timeout, and close" {
             assert false
             return
         }
-        assert t2 == 8u32 && i2 == 33u64 && a2 == 44u64 && bytes_eq(d2, p2)
+        assert t2 == 8u32 && i2 == 33u64 && a2 == 44u64 && std.bytes.eq(d2, p2)
         assert os_chan_try_recv(ch) is .Closed
         assert os_chan_recv_timeout(ch, 10i64) is .Closed
         Os.chan_release(ch)
@@ -195,7 +195,7 @@ test "os_rt SCM_RIGHTS fd passing and shm read/write" {
         assert rshm >= 0
         let got = Vec.filled(msg.len(), 0u8)
         assert Os.shm_read(rshm, 128u64, mut got) == 0
-        assert bytes_eq(got, msg)
+        assert std.bytes.eq(got, msg)
 
         Os.close_fd(rshm)
         Os.close_fd(a)
@@ -220,7 +220,7 @@ test "os_rt shm_create_pair and dup_cloexec" {
 
         let got = Vec.filled(msg.len(), 0u8)
         assert Os.shm_read(rfd, 64u64, mut got) == 0
-        assert bytes_eq(got, msg)
+        assert std.bytes.eq(got, msg)
 
         let dfd = Os.dup_cloexec(rfd)
         assert dfd >= 0 && dfd != rfd && dfd != wfd
@@ -228,7 +228,7 @@ test "os_rt shm_create_pair and dup_cloexec" {
         assert Os.shm_write(dfd, 0u64, msg) == -1
         let got2 = Vec.filled(msg.len(), 0u8)
         assert Os.shm_read(dfd, 64u64, mut got2) == 0
-        assert bytes_eq(got2, msg)
+        assert std.bytes.eq(got2, msg)
         assert Os.dup_cloexec(-1) == -1
 
         Os.close_fd(dfd)
@@ -253,7 +253,7 @@ test "os_rt flock, stat_id, write_atomic, and listen_unix dir refusal" {
         assert Os.flock_open(lpb, 1) == -2
         // Probe reports held (1) and returns file contents in TLS.
         assert Os.flock_probe(lpb) == 1
-        assert bytes_eq(os_tls_bytes(), rec)
+        assert std.bytes.eq(os_tls_bytes(), rec)
 
         // stat_id and fstat_id match.
         let .Some((sd, si)) = os_stat_pair(lock_path) else {
@@ -279,7 +279,7 @@ test "os_rt flock, stat_id, write_atomic, and listen_unix dir refusal" {
             assert false
             return
         }
-        assert bytes_eq(read_back, payload)
+        assert std.bytes.eq(read_back, payload)
         assert os_unlink_str(data_path)
         assert !(std.sys.Fs.exists(data_path) ?? true)
 

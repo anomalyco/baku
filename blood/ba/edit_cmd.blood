@@ -146,31 +146,8 @@ priv fn edit_bad<T>(message: str) -> T fails { EditParseError } {
     fail EditParseError { message: message.clone() }
 }
 
-priv fn edit_ascii_lower(s: str) -> str {
-    let b = std.bytes.Bytes.with_capacity(s.len())
-    let i: u64 = 0
-    while i < s.len() {
-        let c = s.byte(i)
-        if c >= 65u8 && c <= 90u8 {
-            b.push_byte(c + 32u8)
-        } else {
-            b.push_byte(c)
-        }
-        i = i + 1
-    }
-    try { b.to_str()? } catch { std.Malformed { .. } => s.clone() }
-}
-
 priv fn edit_has_help(tokens: Vec<str>) -> bool {
-    let i: u64 = 0
-    while i < tokens.len() {
-        let t = tokens[i]
-        if t == "-h" || t == "--help" {
-            return true
-        }
-        i = i + 1
-    }
-    false
+    tokens.contains("-h") || tokens.contains("--help")
 }
 
 priv fn edit_split_once_byte(s: str, sep: u8) -> Option<(str, str)> {
@@ -192,8 +169,7 @@ priv fn edit_all_ascii_digits(s: str, start: u64) -> bool {
     }
     let i = start
     while i < s.len() {
-        let c = s.byte(i)
-        if c < 48u8 || c > 57u8 {
+        if !std.text.is_ascii_digit(s.byte(i)) {
             return false
         }
         i = i + 1
@@ -256,7 +232,7 @@ priv fn edit_parse_f64(value: str, flag: str) -> f64 fails { EditParseError } {
     if value.is_empty() {
         return edit_bad("--${flag} needs a number")?
     }
-    let low = edit_ascii_lower(value)
+    let low = std.text.ascii_lower_str(value)
     if low == "nan" || low == "+nan" || low == "-nan"
         || low == "inf" || low == "+inf" || low == "-inf"
         || low == "infinity" || low == "+infinity" || low == "-infinity"
@@ -495,7 +471,7 @@ priv fn edit_parse_inner(tokens: Vec<str>) -> ParsedEdit fails { EditParseError 
 
     let first = if tokens.is_empty() { "" } else { tokens[0].clone() }
     let i: u64 = 1
-    let raw_action = edit_ascii_lower(first)
+    let raw_action = std.text.ascii_lower_str(first)
     if raw_action == "snapshot" || raw_action == "stem" || raw_action == "overlay" || raw_action == "take" {
         let has_sub = tokens.len() > 1 && !tokens[1].starts_with("-")
         if !has_sub {
@@ -509,7 +485,7 @@ priv fn edit_parse_inner(tokens: Vec<str>) -> ParsedEdit fails { EditParseError 
                 return edit_bad("take needs pick")?
             }
         }
-        let sub = edit_ascii_lower(tokens[1])
+        let sub = std.text.ascii_lower_str(tokens[1])
         raw_action = "${raw_action}.${sub}"
         i = i + 1
     }
@@ -763,7 +739,7 @@ priv fn edit_parse_inner(tokens: Vec<str>) -> ParsedEdit fails { EditParseError 
             if action != "build" && action != "export" {
                 return edit_bad("--gpu requires build, conform or export")?
             }
-            if edit_ascii_lower(s) == "auto" {
+            if std.text.ascii_lower_str(s) == "auto" {
                 .None
             } else if s == "true" {
                 .Some(true)
@@ -850,7 +826,7 @@ pub fn exec_edit(g: Globals, args: Vec<str>) -> i32 needs { ba_bridge.Bridge, st
             EXIT_OK
         }
         .Ok(.MixHelp)
-        | .Ok(.HelpOp { .. })
+        | .Ok(.HelpOp)
         | .Ok(.ImageSheet(_))
         | .Ok(.TypedOp(_))
         | .Ok(.Request(_)) => {

@@ -1,4 +1,4 @@
-namespace baku;
+namespace baku
 
 priv fn run_farm_smoke() -> u8 needs { Baku, BakuFarm, std.Unsafe } fails { BaError } {
     // Verify exact C ABI struct sizes match include/baku.h on 64-bit targets.

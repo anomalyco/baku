@@ -58,8 +58,8 @@ fn find_blood() -> Option<PathBuf> {
         );
         let version = blood_version(&path);
         assert!(
-            version >= (0, 0, 25),
-            "BLOOD_BIN {} is blood {}.{}.{}, require >= 0.0.25",
+            version >= (0, 0, 26),
+            "BLOOD_BIN {} is blood {}.{}.{}, require >= 0.0.26",
             path.display(),
             version.0,
             version.1,
@@ -73,7 +73,7 @@ fn find_blood() -> Option<PathBuf> {
             continue;
         }
         let candidate = dir.join(if cfg!(windows) { "blood.exe" } else { "blood" });
-        if candidate.is_file() && blood_version(&candidate) >= (0, 0, 25) {
+        if candidate.is_file() && blood_version(&candidate) >= (0, 0, 26) {
             return Some(candidate);
         }
     }
@@ -185,7 +185,7 @@ fn left_behind(engine: &mut NativeEngine, change: Change) -> isize {
 #[test]
 fn changes_at_one_frame_leave_nothing_behind() {
     let Some(blood) = find_blood() else {
-        eprintln!("skipping pure-Blood actor memory test: blood >= 0.0.25 not found via BLOOD_BIN or PATH");
+        eprintln!("skipping pure-Blood actor memory test: blood >= 0.0.26 not found via BLOOD_BIN or PATH");
         return;
     };
     let dir = tempfile::tempdir().unwrap();

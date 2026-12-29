@@ -41,7 +41,7 @@ fn print_cli_error(
 
 fn is_run_invocation(inv: Invocation) -> bool {
     match inv {
-        .Run { .. } => true
+        .Run => true
         _ => false
     }
 }
@@ -71,7 +71,7 @@ pub fn main() -> u8 {
         std.sys.Process.ignore_sigpipe()
         cli_capture_cloud_keys()
 
-        // In Blood 0.0.20, `std.os.args()` already omits `argv[0]`.
+        // `std.os.args()` already omits `argv[0]`.
         let argv = std.os.args()
 
         if argv.len() == 2 && argv[0] == "__cycles_serve" {

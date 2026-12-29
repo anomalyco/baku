@@ -152,7 +152,7 @@ priv fn server_dispatch_conn(ctx: DaemonCtx, fd: i32) needs { Os, ba_bridge.Brid
         .NeedBakuVersion => {
             let ver_buf = match proto_read_exact(ctx, fd, 1u64) {
                 .Ok { data } => move data,
-                .Eof | .Truncated { .. } => {
+                .Eof | .Truncated => {
                     legacy_send_parse_error(fd, "Invalid request: failed to fill whole buffer")
                     return
                 },

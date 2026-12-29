@@ -426,7 +426,7 @@ test "observe mailbox init, FIFO push/pop, retain, limit, and free drain" {
         let .Some(p1) = observe_pop() else { assert false; return }
         assert p1.reply_chan == ch1
         assert p1.cancel_h == c1
-        assert bytes_eq(p1.read_bin, r_scene)
+        assert std.bytes.eq(p1.read_bin, r_scene)
         assert Os.atomic32_load(p1.cancel_h) == 0u32
         Os.chan_release(p1.reply_chan)
         Os.atomic32_release(p1.cancel_h)
@@ -434,7 +434,7 @@ test "observe mailbox init, FIFO push/pop, retain, limit, and free drain" {
         let .Some(p2) = observe_pop() else { assert false; return }
         assert p2.reply_chan == ch2
         assert p2.cancel_h == c2
-        assert bytes_eq(p2.read_bin, r_pack)
+        assert std.bytes.eq(p2.read_bin, r_pack)
         Os.chan_release(p2.reply_chan)
         Os.atomic32_release(p2.cancel_h)
         Os.chan_release(ch2)

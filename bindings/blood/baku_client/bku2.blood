@@ -235,7 +235,7 @@ pub fn encode_query(mut b: std.bytes.Bytes, q: Query, target: str, token: str) -
             else { b.push_u32_le(1); wire_string(mut b, q.selection)? }
         }
         9 => {
-            if q.id == "" || q.operation == "" || !(q.input is .Object { .. }) { fail WireError.Invalid }
+            if q.id == "" || q.operation == "" || !(q.input is .Object) { fail WireError.Invalid }
             wire_string(mut b, q.id)?
             wire_string(mut b, q.operation)?
             let left = 262144u64
@@ -243,7 +243,7 @@ pub fn encode_query(mut b: std.bytes.Bytes, q: Query, target: str, token: str) -
         }
         10 => { b.push_byte(1); b.push_u32_le(20); b.push_byte(0) }
         14 => {
-            if !keys_operation(q.operation) || !(q.input is .Object { .. }) { fail WireError.Invalid }
+            if !keys_operation(q.operation) || !(q.input is .Object) { fail WireError.Invalid }
             wire_string(mut b, q.operation)?
             let left = 262144u64
             write_dynamic(mut b, q.input, 1, mut left)?
@@ -1436,7 +1436,7 @@ pub fn args_ext_target(ext_id: str, selection: str) -> Option<Vec<u8>> {
 }
 
 pub fn args_ext_invoke(ext_id: str, operation: str, input: WireValue) -> Option<Vec<u8>> {
-    if ext_id == "" || operation == "" || !(input is .Object { .. }) { return .None }
+    if ext_id == "" || operation == "" || !(input is .Object) { return .None }
     let b = std.bytes.Bytes.new()
     if (try wire_string(mut b, ext_id)).is_err() || (try wire_string(mut b, operation)).is_err() { return .None }
     let left = 262144u64
@@ -1477,7 +1477,7 @@ pub fn args_anim_keys_list(ext_id: str) -> Option<Vec<u8>> {
 }
 
 pub fn args_anim_keys_edit(operation: str, input: WireValue) -> Option<Vec<u8>> {
-    if !keys_operation(operation) || !(input is .Object { .. }) { return .None }
+    if !keys_operation(operation) || !(input is .Object) { return .None }
     let b = std.bytes.Bytes.new()
     if (try wire_string(mut b, operation)).is_err() { return .None }
     let left = 262144u64
@@ -2663,7 +2663,7 @@ pub fn Bku2Client.subscribe_studio(mut cl: Bku2Client, ext_id: str, selection: s
     let _ = cl.send_control(.Subscribe { topic: TOPIC_STUDIO_OVERLAY, subject: ext_id.clone(), max_hz: 120, base_rev: 0 }, false, mut perf, now_ns)
     let _ = cl.send_control(.Subscribe { topic: TOPIC_ANIM_TIMELINE, subject: ext_id.clone(), max_hz: 60, base_rev: 0 }, false, mut perf, now_ns)
     if args_ext_target(ext_id, selection) is .Some(pargs) {
-        let _ = cl.send_action(TOPIC_STUDIO_PANEL, ACT_EXT_PANEL, 0, pargs.clone(), ext_id, selection, "", "", mut perf, now_ns)
+        let _ = cl.send_action(TOPIC_STUDIO_PANEL, ACT_EXT_PANEL, 0, pargs, ext_id, selection, "", "", mut perf, now_ns)
         let _ = cl.send_action(TOPIC_STUDIO_OVERLAY, ACT_EXT_OVERLAY, 0, pargs, ext_id, selection, "", "", mut perf, now_ns)
     }
     if args_anim_keys_list(ext_id) is .Some(kargs) {
@@ -2778,7 +2778,7 @@ pub fn Bku2Client.poll_events(mut cl: Bku2Client, allow_anomaly_flush: bool, mut
                                     if tl.active_clip != "" && !cl.cold_clip.active {
                                         cl.active_clip = tl.active_clip.clone()
                                     }
-                                    cl.merge_clip_chunks(chunks.clone())
+                                    cl.merge_clip_chunks(chunks)
                                     out_events.push(.Timeline { timeline: move tl, chunks })
                                 }
                             }
@@ -2903,7 +2903,7 @@ pub fn Bku2Client.poll_events(mut cl: Bku2Client, allow_anomaly_flush: bool, mut
                                             if tl.active_clip != "" && !cl.cold_clip.active {
                                                 cl.active_clip = tl.active_clip.clone()
                                             }
-                                            cl.merge_clip_chunks(chunks.clone())
+                                            cl.merge_clip_chunks(chunks)
                                             out_events.push(.Timeline { timeline: move tl, chunks })
                                         }
                                     }

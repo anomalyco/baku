@@ -334,8 +334,7 @@ priv fn bku2_sess_is_closed(s: Bku2Sess) -> bool needs { Os } {
 }
 
 priv fn bku2_sess_runtime_root(s: Bku2Sess) -> str needs { Os } {
-    let raw = os_box_get(s.root_box)
-    try { std.text.from_utf8(raw)? } catch { std.Malformed { .. } => "" }
+    std.Vec.into_str_lossy(os_box_get(s.root_box))
 }
 
 priv fn bku2_enqueue_frame(

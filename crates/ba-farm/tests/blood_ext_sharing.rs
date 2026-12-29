@@ -13,7 +13,7 @@ use ba_farm::ext::{
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-fn check_blood_0025(path: PathBuf) -> PathBuf {
+fn check_blood_0026(path: PathBuf) -> PathBuf {
     let out = Command::new(&path)
         .arg("--version")
         .output()
@@ -26,20 +26,20 @@ fn check_blood_0025(path: PathBuf) -> PathBuf {
     );
     let version = String::from_utf8_lossy(&out.stdout);
     assert!(
-        version.contains("0.0.25"),
-        "pure-Blood extension builds require blood 0.0.25, found '{}' at {}",
+        version.contains("0.0.26"),
+        "pure-Blood extension builds require blood 0.0.26, found '{}' at {}",
         version.trim(),
         path.display()
     );
     path
 }
 
-/// Locate the Blood compiler via `BLOOD_BIN`, then `PATH`, and require 0.0.25.
-fn find_blood_0025() -> Option<PathBuf> {
+/// Locate the Blood compiler via `BLOOD_BIN`, then `PATH`, and require 0.0.26.
+fn find_blood_0026() -> Option<PathBuf> {
     if let Some(explicit) = std::env::var_os("BLOOD_BIN").filter(|v| !v.is_empty()) {
         let path = PathBuf::from(explicit);
         if path.is_file() {
-            return Some(check_blood_0025(path));
+            return Some(check_blood_0026(path));
         }
     }
     let name = if cfg!(windows) { "blood.exe" } else { "blood" };
@@ -50,7 +50,7 @@ fn find_blood_0025() -> Option<PathBuf> {
         }
         let candidate = dir.join(name);
         if candidate.is_file() {
-            return Some(check_blood_0025(candidate));
+            return Some(check_blood_0026(candidate));
         }
     }
     None
@@ -198,8 +198,8 @@ fn probe_exported_i32(lib_path: &Path, _symbol: &str) -> i32 {
 
 #[test]
 fn pure_blood_abi3_ext_compiles_bundles_and_unpacks_with_assets() -> Result<()> {
-    if find_blood_0025().is_none() {
-        eprintln!("skipping: blood 0.0.25 not found via BLOOD_BIN or PATH");
+    if find_blood_0026().is_none() {
+        eprintln!("skipping: blood 0.0.26 not found via BLOOD_BIN or PATH");
         return Ok(());
     }
     let dir = tempfile::tempdir()?;

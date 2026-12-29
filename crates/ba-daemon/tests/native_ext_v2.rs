@@ -135,8 +135,8 @@ fn find_blood() -> Option<PathBuf> {
         );
         let version = blood_version(&path);
         assert!(
-            version >= (0, 0, 25),
-            "BLOOD_BIN {} is blood {}.{}.{}, require >= 0.0.25",
+            version >= (0, 0, 26),
+            "BLOOD_BIN {} is blood {}.{}.{}, require >= 0.0.26",
             path.display(),
             version.0,
             version.1,
@@ -150,7 +150,7 @@ fn find_blood() -> Option<PathBuf> {
             continue;
         }
         let candidate = dir.join(if cfg!(windows) { "blood.exe" } else { "blood" });
-        if candidate.is_file() && blood_version(&candidate) >= (0, 0, 25) {
+        if candidate.is_file() && blood_version(&candidate) >= (0, 0, 26) {
             return Some(candidate);
         }
     }
@@ -171,7 +171,7 @@ fn copy_dir(src: &Path, dst: &Path) {
 }
 
 fn compile_ext(out_dir: &Path, source: &str, library: &str) -> PathBuf {
-    let blood = find_blood().expect("blood >= 0.0.25 not found via BLOOD_BIN or PATH");
+    let blood = find_blood().expect("blood >= 0.0.26 not found via BLOOD_BIN or PATH");
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let ext_crate = manifest_dir.parent().unwrap().join("ba-ext");
     let src_dir = ext_crate.join("testdata").join(source);
@@ -246,7 +246,7 @@ fn call_cmd(sock: &Path, cmd: &str, params: Value) -> Response {
 #[test]
 fn daemon_bku2_ext_v2_and_rpc_coediting() {
     let Some(_blood) = find_blood() else {
-        eprintln!("skipping pure-Blood daemon extension test: blood >= 0.0.25 not found via BLOOD_BIN or PATH");
+        eprintln!("skipping pure-Blood daemon extension test: blood >= 0.0.26 not found via BLOOD_BIN or PATH");
         return;
     };
     let root = common::root("native-ext-v2");
@@ -449,7 +449,7 @@ fn a_state_write_reaches_a_bound_actor_in_a_session() {
     use ba_core::dom::{Kind, NativeEngine};
     use ba_ffi::{BaStatus, ba_actor_bind, last_error_string};
     let Some(_blood) = find_blood() else {
-        eprintln!("skipping pure-Blood daemon extension test: blood >= 0.0.25 not found via BLOOD_BIN or PATH");
+        eprintln!("skipping pure-Blood daemon extension test: blood >= 0.0.26 not found via BLOOD_BIN or PATH");
         return;
     };
     let root = common::root("native-ext-actor");
@@ -522,7 +522,7 @@ fn a_state_write_reaches_a_bound_actor_in_a_session() {
 #[test]
 fn a_program_keys_an_actor_and_each_frame_shows_its_own_keys() {
     let Some(_blood) = find_blood() else {
-        eprintln!("skipping pure-Blood daemon extension test: blood >= 0.0.25 not found via BLOOD_BIN or PATH");
+        eprintln!("skipping pure-Blood daemon extension test: blood >= 0.0.26 not found via BLOOD_BIN or PATH");
         return;
     };
     let root = common::root("native-ext-program");

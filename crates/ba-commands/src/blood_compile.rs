@@ -1,4 +1,4 @@
-//! Blood 0.0.23 hot-load compiler, ergonomic script trampoline, and BLAKE3 artifact cache.
+//! Blood 0.0.26 hot-load compiler, ergonomic script trampoline, and BLAKE3 artifact cache.
 //!
 //! Compiles zero-boilerplate `.blood` scripts (`pub fn run(s: baku.Scene) ...`) into
 //! compact C-ABI shared libraries (`<runtime>/blood-cache/<blake3>.<dll>`) exporting
@@ -70,7 +70,7 @@ const SCRIPT_PACKAGE_MANIFEST: &str = "Package {\n\
     } }\n\
 }\n";
 
-pub const EXPECTED_BLOOD_VERSION: &str = "0.0.23";
+pub const EXPECTED_BLOOD_VERSION: &str = "0.0.26";
 pub const BLOOD_COMPILE_CACHE_SUBDIR: &str = "blood-compile-cache";
 
 /// Create (if needed) and return a mode-`0700` compiler cache directory under
@@ -100,7 +100,7 @@ pub fn ensure_private_blood_cache_dir(runtime_root: &Path) -> Option<PathBuf> {
 
 const MISSING_EXT_FIX_HINT: &str = "Install the missing extension into ~/.local/share/baku/extensions/ or <project>/.baku/extensions/, or set BA_EXTENSIONS_DIR to its directory. Run `ba guide --list` to inspect installed extensions (or `ba farm ext add <id> --source <path|url>` for farm workers).";
 
-/// Produce a concise, actionable `fix_hint` for a Blood 0.0.23 compile diagnostic.
+/// Produce a concise, actionable `fix_hint` for a Blood 0.0.26 compile diagnostic.
 pub fn compile_error_fix_hint(diagnostics: &str) -> String {
     let lower = diagnostics.to_ascii_lowercase();
     if lower.contains("is not installed") && lower.contains("extension") {
@@ -152,7 +152,7 @@ pub fn compile_error_fix_hint(diagnostics: &str) -> String {
     {
         return "Type mismatch: Blood requires explicit numeric suffixes (`0u32`, `1.0`) and conversions (`.to_f32()`, `.to_u32()`) with no implicit int/float coercion. See `ba guide blood` or the `blood` skill.".to_string();
     }
-    "Fix the Blood compile error at the reported line and column; run `ba guide blood` or consult the `blood` skill for Blood 0.0.23 syntax and SDK signatures.".to_string()
+    "Fix the Blood compile error at the reported line and column; run `ba guide blood` or consult the `blood` skill for Blood 0.0.26 syntax and SDK signatures.".to_string()
 }
 
 #[derive(Debug)]
@@ -1387,13 +1387,13 @@ mod tests {
         let te = err
             .downcast_ref::<BloodToolchainError>()
             .expect("should return structured BloodToolchainError");
-        assert!(te.message.contains("0.0.23"), "{}", te.message);
+        assert!(te.message.contains("0.0.26"), "{}", te.message);
         assert!(te.message.contains("blood 0.0.21"), "{}", te.message);
         assert!(te.fix_hint.contains("BLOOD"), "{}", te.fix_hint);
         assert!(te.fix_hint.contains("BA_BLOOD_BIN"), "{}", te.fix_hint);
         assert!(te.fix_hint.contains("PATH"), "{}", te.fix_hint);
         assert!(
-            te.fix_hint.contains("blood-0.0.23"),
+            te.fix_hint.contains("blood-0.0.26"),
             "{}",
             te.fix_hint
         );

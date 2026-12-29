@@ -149,10 +149,6 @@ pub fn rt_canonicalize(path: [u8]) -> i32 needs { ba_bridge.Bridge } {
     ba_bridge.Bridge.eng_runtime(ba_bridge.RT_CANONICALIZE, path)
 }
 
-pub fn rt_blake3_hex(data: [u8]) -> i32 needs { ba_bridge.Bridge } {
-    ba_bridge.Bridge.eng_runtime(ba_bridge.RT_BLAKE3_HEX, data)
-}
-
 pub fn rt_file_stamp(path: [u8]) -> i32 needs { ba_bridge.Bridge } {
     ba_bridge.Bridge.eng_runtime(ba_bridge.RT_FILE_STAMP, path)
 }

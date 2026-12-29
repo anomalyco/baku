@@ -1,6 +1,6 @@
 //! Pure-Blood ABI v3 extension end-to-end and farm coverage:
 //! compiles the zero-C/C++-header fixture `crates/ba-ext/testdata/blood_ext` with
-//! Blood >= 0.0.25, loads it through `ba_ffi` with the real `ba_host_lookup`,
+//! Blood >= 0.0.26, loads it through `ba_ffi` with the real `ba_host_lookup`,
 //! exercises echo/assets/gpu_probe/counter/trap callbacks, verifies farm
 //! `BAEXTB01` source and binary bundling into the content-addressed cache with
 //! preserved assets, and checks direct host hook lookup aliases.
@@ -62,7 +62,7 @@ fn blood_version(path: &Path) -> (u32, u32, u32) {
     (major, minor, patch)
 }
 
-fn find_blood_0025() -> Option<PathBuf> {
+fn find_blood_0026() -> Option<PathBuf> {
     if let Some(explicit) = std::env::var_os("BLOOD_BIN").filter(|v| !v.is_empty()) {
         let path = PathBuf::from(explicit);
         assert!(
@@ -72,8 +72,8 @@ fn find_blood_0025() -> Option<PathBuf> {
         );
         let version = blood_version(&path);
         assert!(
-            version >= (0, 0, 25),
-            "BLOOD_BIN {} is blood {}.{}.{}, require >= 0.0.25",
+            version >= (0, 0, 26),
+            "BLOOD_BIN {} is blood {}.{}.{}, require >= 0.0.26",
             path.display(),
             version.0,
             version.1,
@@ -87,7 +87,7 @@ fn find_blood_0025() -> Option<PathBuf> {
             continue;
         }
         let candidate = dir.join(if cfg!(windows) { "blood.exe" } else { "blood" });
-        if candidate.is_file() && blood_version(&candidate) >= (0, 0, 25) {
+        if candidate.is_file() && blood_version(&candidate) >= (0, 0, 26) {
             return Some(candidate);
         }
     }
@@ -195,7 +195,7 @@ fn blood_ext_fixture() -> Option<&'static Fixture> {
     static FIXTURE: OnceLock<Option<Fixture>> = OnceLock::new();
     FIXTURE
         .get_or_init(|| {
-            let blood = find_blood_0025()?;
+            let blood = find_blood_0026()?;
             Some(compile_fixture(&blood))
         })
         .as_ref()
@@ -293,7 +293,7 @@ fn parse_counter(bytes: &[u8]) -> u64 {
 #[tear_pbt::test(profile = "pr")]
 fn p_pure_blood_ext_ops_trap_and_gpu_probe() {
     let Some(_loaded) = loaded() else {
-        eprintln!("skipping pure-Blood extension test: blood >= 0.0.25 not found");
+        eprintln!("skipping pure-Blood extension test: blood >= 0.0.26 not found");
         return;
     };
     let fixture = blood_ext_fixture().unwrap();
@@ -423,7 +423,7 @@ fn pure_blood_ext_host_lookup_resolves_required_hooks_and_rejects_unknown() {
 #[test]
 fn pure_blood_ext_farm_bundle_unpacks_preserves_assets_and_loads() -> Result<()> {
     let Some(fixture) = blood_ext_fixture() else {
-        eprintln!("skipping pure-Blood farm extension test: blood >= 0.0.25 not found");
+        eprintln!("skipping pure-Blood farm extension test: blood >= 0.0.26 not found");
         return Ok(());
     };
     let source_fixture = fixture_source_dir();

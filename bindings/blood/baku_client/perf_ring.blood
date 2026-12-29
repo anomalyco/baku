@@ -155,30 +155,17 @@ pub fn ns_to_us_u32(dur_ns: u64) -> u32 {
     if us > 4294967295u64 { 4294967295u32 } else { us.to_u32() }
 }
 
-fn put_u16_at(mut buf: Vec<u8>, at: u64, v: u16) {
-    buf[at] = (v & 255u16).to_u8()
-    buf[at + 1] = ((v >> 8) & 255u16).to_u8()
-}
-
-fn put_u32_at(mut buf: Vec<u8>, at: u64, v: u32) {
-    for k in 0..4u64 { buf[at + k] = ((v >> (k * 8).to_u32()) & 255u32).to_u8() }
-}
-
-fn put_u64_at(mut buf: Vec<u8>, at: u64, v: u64) {
-    for k in 0..8u64 { buf[at + k] = ((v >> (k * 8)) & 255u64).to_u8() }
-}
-
 pub fn encode_perf_span_into(mut buf: Vec<u8>, base: u64, s: PerfSpan) {
-    put_u64_at(mut buf, base + 0, s.trace_id)
-    put_u64_at(mut buf, base + 8, s.req_id)
-    put_u64_at(mut buf, base + 16, s.start_mono_ns)
-    put_u32_at(mut buf, base + 24, s.dur_us)
-    put_u32_at(mut buf, base + 28, s.bytes)
-    put_u16_at(mut buf, base + 32, s.kind)
+    buf.put_u64_le(base + 0, s.trace_id)
+    buf.put_u64_le(base + 8, s.req_id)
+    buf.put_u64_le(base + 16, s.start_mono_ns)
+    buf.put_u32_le(base + 24, s.dur_us)
+    buf.put_u32_le(base + 28, s.bytes)
+    buf.put_u16_le(base + 32, s.kind)
     buf[base + 34] = s.role
     buf[base + 35] = s.flags
-    put_u32_at(mut buf, base + 36, s.arg0)
-    put_u32_at(mut buf, base + 40, s.arg1)
+    buf.put_u32_le(base + 36, s.arg0)
+    buf.put_u32_le(base + 40, s.arg1)
     for k in 0..20u64 { buf[base + 44 + k] = s.aux[k] }
 }
 
