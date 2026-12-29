@@ -20,7 +20,7 @@
 const REFINE_ROW: u32 = 65535u;
 const REFINE_WG: u32 = 256u;
 const INV_SIGMA_N_SQ: f32 = 1600.0; // 1.0 / (0.025 * 0.025)
-const LAMBDA_STATE: f32 = 0.35;
+const LAMBDA_STATE: f32 = 0.22;
 const LAMBDA_STAIN: f32 = 0.6;
 const AMT_EPS: f32 = 1e-3;
 const HASH_DEAD: u32 = 0xffffffffu;
@@ -158,8 +158,9 @@ fn decode_u8x4(bits: u32) -> vec4<f32> {
 }
 
 fn intact_of(surface_bits: u32) -> f32 {
+  let comp = f32(surface_bits & 255u) / 255.0;
   let dmg = f32((surface_bits >> 8u) & 255u) / 255.0;
-  return 1.0 - smoothstep_f(0.15, 0.55, dmg);
+  return (1.0 - smoothstep_f(0.06, 0.32, dmg)) * (1.0 - 0.65 * smoothstep_f(0.20, 0.60, comp));
 }
 
 fn pack_u16(x: f32) -> u32 {

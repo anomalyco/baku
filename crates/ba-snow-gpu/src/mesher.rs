@@ -1130,7 +1130,10 @@ fn smooth_surface_bilateral(mesh: &mut SnowMesh, adj: &Adjacency, cell: f32) {
     let intact: Vec<f32> = mesh
         .surface
         .iter()
-        .map(|s| 1.0 - smoothstep(0.15, 0.55, s[1]))
+        .map(|s| {
+            (1.0 - smoothstep(0.06, 0.32, s[1]))
+                * (1.0 - 0.65 * smoothstep(0.20, 0.60, s[0]))
+        })
         .collect();
 
     // 1 - cos(12.8 deg) ~= 0.025: passes shallow contour-line ripples (~1-6 deg)
@@ -1369,7 +1372,7 @@ fn diffuse_surface_attributes(mesh: &mut SnowMesh, adj: &Adjacency, cell: f32, w
     // Gentle 1-pass tangential smoothing of compaction & damage (and base wetness
     // when uncoupled) to remove residual sub-cell/8-bit quantization.
     {
-        const LAMBDA_STATE: f32 = 0.35;
+        const LAMBDA_STATE: f32 = 0.22;
         let mut next_s = mesh.surface.clone();
         use rayon::prelude::*;
         let surf = &mesh.surface;

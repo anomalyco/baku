@@ -91,6 +91,7 @@ fn make_hillside_frame(frame: u32, with_air: bool) -> SnowFrame {
             glaze,
         },
         air,
+        ..Default::default()
     }
 }
 
@@ -108,6 +109,7 @@ fn make_small_snow_frame(frame: u32) -> SnowFrame {
             glaze: vec![0.25; 3],
         },
         air: Vec::new(),
+        ..Default::default()
     }
 }
 
@@ -223,6 +225,7 @@ fn bsnow002_dedup_and_bsnow001_pack_transfer_and_bind_distinct_frames() {
                 snow_material: "Snow.Look".into(),
                 flake_material: "Snow.Flake".into(),
                 powder_material: "Snow.Flake".into(),
+                contact_targets: Vec::new(),
             }],
             liquids: vec![],
         },
@@ -369,6 +372,7 @@ fn coupled_snow_and_bfluid01_transfers_cleanly_to_worker() {
                 snow_material: "Snow.Look".into(),
                 flake_material: "Snow.Flake".into(),
                 powder_material: "Snow.Flake".into(),
+                contact_targets: Vec::new(),
             }],
             liquids: vec![PersistedLiquidSource {
                 index: 0,

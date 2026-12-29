@@ -39,6 +39,46 @@ flag.cloth(baku.Cloth { frames: 48, wind: [0.0,-3.0,0.0] },[0.0,0.0,1.0,1.0],[fl
 - `s.curves("Line",material,[0.0,0.0,0.0, 0.0,0.0,0.3, 0.04,0.0,0.6],[0.01,0.006,0.001],[0,3])?` creates native Cycles strand keys. Offsets begin at zero, end at total keys and delimit strands of at least two points. Radius is per point. Wire `hair_bsdf` or `principled_hair_bsdf` to `surface`.
 - For optional rod dynamics use `strands.hair(baku.Hair { frames: 48, wind: [1.0,0.0,0.0] },spheres)?`. Use unit world scale, uniform 16, 32, 64 or 128 **segments** per guide (the GPU kernel layouts), and a flat world-space XYZR sphere array. These constraints apply to simulation only. Shader geometry uses the simulated keys for the selected frame.
 
+## Deep snow, powder and cling
+
+Key every solid first, then declare snow last; snow frame `n` matches film frame `n`. Layer a thick settled bed (`covers` with `snow_powder()` or `snow_packed()` material index) under a `SnowPowder` surface layer, and use `.with_cling(amount)` on mesh, deforming-mesh and actor solids so snow clings to moving surfaces and is carried away as clumps:
+
+```blood
+let ground = s.plane("Ground",4.0,4.0)?
+let board = s.rounded_box("Board",0.9,0.5,0.06,0.012,3)?.at(0.0,0.0,0.28)?
+let roller = s.sphere("Roller",0.22,48)?.at(-1.0,0.0,0.24)?
+let frame = 0u32
+while frame <= 48u32 {
+    let t = frame.to_f32() / 48.0
+    let _ = board.key_loc(frame, 2.0 * t, 0.0, 0.28)?
+    let _ = roller.key_loc(frame, -1.0 + 2.0 * t, 0.0, 0.24)?
+    frame = frame + 1u32
+}
+// `actor` is any bound extension Actor (baku.SnowSolid.actor(actor)).
+let snow = s.snow(baku.Snow {
+    materials: [baku.snow_powder(), baku.snow_packed()],
+    cell: 0.014,
+    min: [-1.2, -0.8, -0.05], max: [1.2, 0.9, 1.3],
+    last_frame: 48u32,
+    solids: [
+        baku.SnowSolid.plane_z(0.0).with_grip(0.6, 300.0),
+        baku.SnowSolid.deforming_mesh(board).with_grip(0.35, 180.0).with_cling(0.85),
+        baku.SnowSolid.actor(actor).with_cling(0.65),
+        baku.SnowSolid.mesh(roller).with_grip(0.3, 0.0),
+    ],
+    covers: [baku.SnowCover.on([ground, board], 0.30).material(1).within([-1.1, -0.7], [1.1, 0.8])],
+    wind: .Some { value: baku.SnowWind { velocity: [0.8, 0.2, 0.0] } },
+    fall: .Some { value: baku.SnowFall { flakes: 12000u32, accumulation: 1.0 } },
+    powder: .Some { value: baku.SnowPowder {} },
+})?
+s.snow_apply_contact(snow, 48u32)?
+```
+
+- `baku.SnowPowder { radius: [0.0008, 0.0035] }` controls the detached powder particles; `snow_powder()` is the soft fresh-depth material, `snow_packed()` the stiffer settled bed.
+- `.with_cling(amount)` sets explicit cling `0..1` on mesh, deforming-mesh and actor solids (leaving analytic primitives unchanged). Mesh solids default to `0.0`; deforming meshes and actors with adhesion `>= 120` default from adhesion unless `.with_cling(...)` overrides; `.with_cling(0.0)` disables.
+- Tracked cling is emitted as native point cloud `Snow.<idx>.Cling` using the snow look material with `radius`, `random`, `snow_pack`, `snow_wet`, `snow_state` (float color `[pack * 0.55, 0.45, wet, 1.0]`) and `velocity` for motion blur.
+- `s.snow_apply_contact(snow, frame)?` solves through `frame` and writes accumulated per-vertex `snow_pack`, `snow_wet` and `snow_stain` point attributes directly onto every registered deforming mesh and actor part mesh. Read them back with `s.snow_vertex_contact(idx, solid)`; the attributes persist and accumulate across subsequent calls.
+
 ## Bake textures and inspect the film
 
 ```blood

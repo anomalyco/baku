@@ -25,26 +25,34 @@ pub mod snow_recipe {
     pub const GRAIN: f32 = 1.0;
     /// Share of ice facets that can flash.
     pub const SPARKLE: f32 = 0.018;
-    pub const PACKED_RANGE: [f32; 4] = [0.04, 0.5, 0.0, 1.0];
+    pub const PACKED_RANGE: [f32; 4] = [0.03, 0.45, 0.0, 1.0];
     pub const TINT_POS: [f32; 3] = [0.0, 0.45, 1.0];
     pub const TINT_COLORS: [[f32; 4]; 3] = [
-        [0.96, 0.98, 1.0, 1.0],
-        [0.88, 0.93, 0.98, 1.0],
-        [0.72, 0.81, 0.92, 1.0],
+        [0.97, 0.985, 1.0, 1.0],
+        [0.86, 0.92, 0.98, 1.0],
+        [0.66, 0.77, 0.91, 1.0],
     ];
     pub const PATCH_NOISE: [f32; 3] = [3.0, 4.0, 0.55];
     pub const MOTTLE_RANGE: [f32; 4] = [0.3, 0.7, 0.95, 1.0];
-    pub const CLOD_NOISE: [f32; 3] = [55.0, 3.0, 0.5];
-    pub const FINE_NOISE: [f32; 3] = [420.0, 5.0, 0.7];
+    pub const CLOD_NOISE: [f32; 3] = [55.0, 5.0, 0.62];
+    pub const FINE_NOISE: [f32; 3] = [420.0, 6.0, 0.78];
     /// Relief of whole and of broken snow, then its height in metres.
-    pub const CLOD_BUMP: [f32; 3] = [0.55, 1.35, 0.0075];
-    pub const FINE_BUMP: [f32; 3] = [0.75, 1.15, 0.0024];
+    pub const CLOD_BUMP: [f32; 3] = [0.55, 1.35, 0.0065];
+    pub const FINE_BUMP: [f32; 3] = [0.75, 1.15, 0.0028];
     pub const BROKEN_RANGE: [f32; 2] = [0.15, 0.85];
-    pub const ROUGH_RANGE: [f32; 4] = [0.0, 1.0, 0.82, 0.42];
-    pub const DEPTH_RANGE: [f32; 4] = [0.0, 1.0, 0.016, 0.0015];
-    pub const SUBSURFACE_WEIGHT: f32 = 1.0;
-    pub const SUBSURFACE_RADIUS: [f32; 3] = [0.55, 0.76, 1.0];
-    pub const SPECULAR: f32 = 0.32;
+    pub const ROUGH_RANGE: [f32; 4] = [0.0, 1.0, 0.86, 0.56];
+    pub const DEPTH_RANGE: [f32; 4] = [0.0, 1.0, 0.009, 0.002];
+    pub const SUBSURFACE_WEIGHT: f32 = 0.28;
+    pub const SUBSURFACE_RADIUS: [f32; 3] = [0.48, 0.74, 1.0];
+    pub const SUBSURFACE_IOR: f32 = 1.31;
+    pub const SUBSURFACE_ANISOTROPY: f32 = 0.65;
+    pub const DIFFUSE_ROUGHNESS: f32 = 0.75;
+    pub const SPECULAR: f32 = 0.30;
+    pub const IOR: f32 = 1.31;
+    pub const SHEEN_ROUGHNESS: f32 = 0.65;
+    pub const SHEEN_TINT: [f32; 3] = [0.96, 0.98, 1.0];
+    pub const RIPPLE_NOISE: [f32; 3] = [11.0, 4.0, 0.55];
+    pub const COARSE_GRAIN_SCALE: f32 = 320.0;
     pub const VORONOI_SCALE: f32 = 1250.0;
     /// Medium- and far-distance sparkle crystal scales (m^-1) so glints stay
     /// visible across camera distances without vanishing under OIDN.
@@ -61,11 +69,23 @@ pub mod snow_recipe {
     pub const SPARKLE_TO: [f32; 2] = [0.0, 0.6];
     pub const MIRROR_COLOR: [f32; 3] = [0.95, 0.97, 1.0];
     pub const MIRROR_ROUGHNESS: f32 = 0.13;
-    pub const FLAKE_COLOR: [f32; 3] = [0.93, 0.955, 0.99];
-    pub const FLAKE_ROUGHNESS: f32 = 0.28;
-    pub const FLAKE_TRANSMISSION: f32 = 0.35;
+    pub const FLAKE_COLOR: [f32; 3] = [0.98, 0.99, 1.0];
+    pub const FLAKE_ROUGHNESS: f32 = 0.72;
+    pub const FLAKE_TRANSMISSION: f32 = 0.08;
     pub const FLAKE_IOR: f32 = 1.31;
-    pub const FLAKE_SPECULAR: f32 = 0.6;
+    pub const FLAKE_SPECULAR: f32 = 0.25;
+    pub const FLAKE_DIFFUSE_ROUGHNESS: f32 = 0.80;
+    pub const FLAKE_SHEEN: f32 = 0.40;
+    pub const CLING_MATERIAL: &str = "Snow.Cling";
+    pub const CLING_COLOR: [f32; 3] = [0.96, 0.975, 0.995];
+    pub const CLING_ROUGHNESS: f32 = 0.84;
+    pub const CLING_DIFFUSE_ROUGHNESS: f32 = 0.80;
+    pub const CLING_SPECULAR: f32 = 0.22;
+    pub const CLING_SHEEN: f32 = 0.45;
+    pub const CLING_SHEEN_ROUGHNESS: f32 = 0.65;
+    pub const CLING_GRAIN_SCALE: f32 = 900.0;
+    /// Subtle fine-grain bump strength and height in metres for clinging frost.
+    pub const CLING_BUMP: [f32; 2] = [0.25, 0.0008];
 }
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -682,6 +702,7 @@ fn hash_scene_config(config: &SnowSceneConfig) -> anyhow::Result<ConfigHasher> {
         h.f32(col.friction);
         h.f32(col.adhesion);
         h.f32(col.shell);
+        h.f32(col.cling);
     }
     h.u32(config.covers.len() as u32);
     for cover in &config.covers {
@@ -792,7 +813,35 @@ fn validate_solid(solid: &BaSnowSolid) -> Result<()> {
     {
         return Err(invalid("non-finite snow solid"));
     }
+    if matches!(
+        solid.kind,
+        BA_SNOW_SOLID_MESH | BA_SNOW_SOLID_DEFORMING_MESH | BA_SNOW_SOLID_ACTOR
+    ) && solid.p0[1] > 0.5
+        && solid.p0[0] < 0.0
+    {
+        return Err(invalid("negative snow solid cling"));
+    }
     Ok(())
+}
+
+fn solid_cling(solid: &BaSnowSolid) -> f32 {
+    let deformable = matches!(
+        solid.kind,
+        BA_SNOW_SOLID_MESH | BA_SNOW_SOLID_DEFORMING_MESH | BA_SNOW_SOLID_ACTOR
+    );
+    if !deformable {
+        return 0.0;
+    }
+    if solid.p0[1] > 0.5 {
+        return solid.p0[0].max(0.0);
+    }
+    if matches!(solid.kind, BA_SNOW_SOLID_DEFORMING_MESH | BA_SNOW_SOLID_ACTOR)
+        && solid.adhesion >= 120.0
+    {
+        ((solid.adhesion - 60.0) / 240.0).clamp(0.25, 1.0)
+    } else {
+        0.0
+    }
 }
 
 fn primitive_shape(solid: BaSnowSolid) -> Result<ColliderShape> {
@@ -841,6 +890,7 @@ fn finish_collider(
     collider.friction = solid.friction;
     collider.adhesion = solid.adhesion;
     collider.shell = solid.shell;
+    collider = collider.cling(solid_cling(solid));
     if !keys.is_empty() {
         collider.solid.keyframes = keys;
     }
@@ -1140,8 +1190,32 @@ fn built_snow_graph(d: &mut Document, grain: f32, sparkle: f32) -> Result<Materi
         shader::set(g, id, "clamp", Bool(true))?;
         Ok(id)
     };
+    let math2 = |g: &mut MaterialGraph, op: &str| -> Result<u32> {
+        let id = shader::add(g, "math")?;
+        shader::set(g, id, "math_type", Enum(op.into()))?;
+        Ok(id)
+    };
+    let mix_c = |g: &mut MaterialGraph, op: &str| -> Result<u32> {
+        let id = shader::add(g, "mix")?;
+        shader::set(g, id, "mix_type", Enum(op.into()))?;
+        shader::set(g, id, "use_clamp", Bool(true))?;
+        Ok(id)
+    };
+
+    // Optional per-vertex snow_pack attribute (0 when absent) raises effective
+    // compaction so rigid/deforming solids receiving contact feedback render
+    // with compacted-snow tint, roughness and specular.
+    let pack_attr = shader::add(&mut g, "attribute")?;
+    shader::set(&mut g, pack_attr, "attribute", Str("snow_pack".into()))?;
+    shader::set(&mut g, pack_attr, "missing", F3([0.0, 0.0, 0.0]))?;
+    shader::set(&mut g, pack_attr, "missing_alpha", F32(0.0))?;
+    let pack_extra = map_range(&mut g, [0.0, 1.0, 0.0, 1.0])?;
+    shader::link(&mut g, pack_attr, "fac", pack_extra, "value")?;
+    let pack_base = math2(&mut g, "maximum")?;
+    shader::link(&mut g, rgb, "r", pack_base, "value1")?;
+    shader::link(&mut g, pack_extra, "result", pack_base, "value2")?;
     let packed = map_range(&mut g, r::PACKED_RANGE)?;
-    shader::link(&mut g, rgb, "r", packed, "value")?;
+    shader::link(&mut g, pack_base, "value", packed, "value")?;
 
     let tint = shader::add(&mut g, "color_ramp")?;
     let data = shader::ramp(&r::TINT_POS, &r::TINT_COLORS)?;
@@ -1159,15 +1233,66 @@ fn built_snow_graph(d: &mut Document, grain: f32, sparkle: f32) -> Result<Materi
         Ok(id)
     };
     let patch = noise(&mut g, r::PATCH_NOISE)?;
+    let clod = noise(&mut g, r::CLOD_NOISE)?;
+
+    // Coarse ~3.1 mm granular crystal Voronoi F1: drives micro-crevice albedo
+    // contrast and the coarse granular relief bump. Domain-warp its input
+    // slightly with the low-frequency clod noise so cell edges twist
+    // organically instead of reading as polygonal cracked clay.
+    let vor_warp = shader::add(&mut g, "vector_math")?;
+    shader::set(&mut g, vor_warp, "math_type", Enum("subtract".into()))?;
+    shader::link(&mut g, clod, "color", vor_warp, "vector1")?;
+    shader::set(&mut g, vor_warp, "vector2", F3([0.5, 0.5, 0.5]))?;
+    let vor_warp_scale = shader::add(&mut g, "vector_math")?;
+    shader::set(&mut g, vor_warp_scale, "math_type", Enum("scale".into()))?;
+    shader::link(&mut g, vor_warp, "vector", vor_warp_scale, "vector1")?;
+    shader::set(&mut g, vor_warp_scale, "scale", F32(0.004))?;
+    let coarse_coord = shader::add(&mut g, "vector_math")?;
+    shader::set(&mut g, coarse_coord, "math_type", Enum("add".into()))?;
+    shader::link(&mut g, pos, "position", coarse_coord, "vector1")?;
+    shader::link(&mut g, vor_warp_scale, "vector", coarse_coord, "vector2")?;
+    let coarse_vor = shader::add(&mut g, "voronoi_texture")?;
+    shader::set(&mut g, coarse_vor, "scale", F32(r::COARSE_GRAIN_SCALE))?;
+    shader::set(&mut g, coarse_vor, "feature", Enum("f1".into()))?;
+    shader::link(&mut g, coarse_coord, "vector", coarse_vor, "vector")?;
+    let grain_ao = map_range(&mut g, [0.05, 0.75, 1.0, 0.95])?;
+    shader::link(&mut g, coarse_vor, "distance", grain_ao, "value")?;
     let mottled = map_range(&mut g, r::MOTTLE_RANGE)?;
     shader::link(&mut g, patch, "fac", mottled, "value")?;
+    let mottled_ao = math2(&mut g, "multiply")?;
+    shader::link(&mut g, mottled, "result", mottled_ao, "value1")?;
+    shader::link(&mut g, grain_ao, "result", mottled_ao, "value2")?;
     let color = shader::add(&mut g, "vector_math")?;
     shader::set(&mut g, color, "math_type", Enum("scale".into()))?;
     shader::link(&mut g, tint, "color", color, "vector1")?;
-    shader::link(&mut g, mottled, "result", color, "scale")?;
+    shader::link(&mut g, mottled_ao, "value", color, "scale")?;
 
-    let clod = noise(&mut g, r::CLOD_NOISE)?;
+    // Wind-sculpted crust/ripple relief: fracture-compacted shells lose their
+    // ripple texture (0.28 intact -> 0.10 broken/compacted), anisotropic stretch
+    // along the wind axis.
+    let ripple_coord = shader::add(&mut g, "vector_math")?;
+    shader::set(&mut g, ripple_coord, "math_type", Enum("multiply".into()))?;
+    shader::link(&mut g, pos, "position", ripple_coord, "vector1")?;
+    shader::set(&mut g, ripple_coord, "vector2", F3([1.0, 2.4, 1.0]))?;
+    let ripple_noise = shader::add(&mut g, "noise_texture")?;
+    shader::set(&mut g, ripple_noise, "scale", F32(r::RIPPLE_NOISE[0]))?;
+    shader::set(&mut g, ripple_noise, "detail", F32(r::RIPPLE_NOISE[1]))?;
+    shader::set(&mut g, ripple_noise, "roughness", F32(r::RIPPLE_NOISE[2]))?;
+    shader::link(&mut g, ripple_coord, "vector", ripple_noise, "vector")?;
+
     let fine = noise(&mut g, r::FINE_NOISE)?;
+    let ripple_strength = map_range(
+        &mut g,
+        [0.0, 0.8, 0.28 * grain, 0.10 * grain],
+    )?;
+    let crust_base = math2(&mut g, "maximum")?;
+    shader::link(&mut g, rgb, "g", crust_base, "value1")?;
+    shader::link(&mut g, packed, "result", crust_base, "value2")?;
+    shader::link(&mut g, crust_base, "value", ripple_strength, "value")?;
+    let b0 = shader::add(&mut g, "bump")?;
+    shader::link(&mut g, ripple_strength, "result", b0, "strength")?;
+    shader::set(&mut g, b0, "distance", F32(0.006))?;
+    shader::link(&mut g, ripple_noise, "fac", b0, "height")?;
     let b1 = shader::add(&mut g, "bump")?;
     let torn = map_range(
         &mut g,
@@ -1182,6 +1307,7 @@ fn built_snow_graph(d: &mut Document, grain: f32, sparkle: f32) -> Result<Materi
     shader::link(&mut g, torn, "result", b1, "strength")?;
     shader::set(&mut g, b1, "distance", F32(r::CLOD_BUMP[2]))?;
     shader::link(&mut g, clod, "fac", b1, "height")?;
+    shader::link(&mut g, b0, "normal", b1, "normal")?;
     let b2 = shader::add(&mut g, "bump")?;
     let rasp = map_range(
         &mut g,
@@ -1202,18 +1328,6 @@ fn built_snow_graph(d: &mut Document, grain: f32, sparkle: f32) -> Result<Materi
     shader::link(&mut g, packed, "result", rough, "value")?;
     let depth = map_range(&mut g, r::DEPTH_RANGE)?;
     shader::link(&mut g, packed, "result", depth, "value")?;
-
-    let math2 = |g: &mut MaterialGraph, op: &str| -> Result<u32> {
-        let id = shader::add(g, "math")?;
-        shader::set(g, id, "math_type", Enum(op.into()))?;
-        Ok(id)
-    };
-    let mix_c = |g: &mut MaterialGraph, op: &str| -> Result<u32> {
-        let id = shader::add(g, "mix")?;
-        shader::set(g, id, "mix_type", Enum(op.into()))?;
-        shader::set(g, id, "use_clamp", Bool(true))?;
-        Ok(id)
-    };
 
     // Multi-phase porous snow / wet-snow / stained-slush / refrozen-glaze optics:
     //   - `snow_state.b`   = pore-water saturation S_w in [0, 1] (0.05 base for packed snow)
@@ -1305,9 +1419,9 @@ fn built_snow_graph(d: &mut Document, grain: f32, sparkle: f32) -> Result<Materi
     shader::link(&mut g, grain_jitter, "result", total_jitter, "value1")?;
     shader::link(&mut g, slush_jitter, "result", total_jitter, "value2")?;
 
-    // Effective pore saturation S_w above dry-packed baseline (0.06 -> 0.0),
+    // Effective pore saturation S_w above dry-packed baseline (0.035 -> 0.0),
     // combined with optional static-mesh `snow_wet` point attribute.
-    let wet_state = map_range(&mut g, [0.06, 0.88, 0.0, 1.0])?;
+    let wet_state = map_range(&mut g, [0.035, 0.88, 0.0, 1.0])?;
     shader::link(&mut g, rgb, "b", wet_state, "value")?;
     let wet_base = math2(&mut g, "maximum")?;
     shader::link(&mut g, wet_state, "result", wet_base, "value1")?;
@@ -1335,17 +1449,35 @@ fn built_snow_graph(d: &mut Document, grain: f32, sparkle: f32) -> Result<Materi
     shader::link(&mut g, wet_eff, "value", wet_or_stain, "value1")?;
     shader::link(&mut g, stain_eff, "value", wet_or_stain, "value2")?;
 
-    // Fine 1.1 mm Voronoi crystal-facet bump + rugged 7 mm fractal slush-pit bump.
-    let grain_bump_raw = map_range(&mut g, [0.04, 0.55, 0.0, 0.85])?;
-    shader::link(&mut g, wet_or_stain, "value", grain_bump_raw, "value")?;
+    // Coarse ~3.1 mm granular crystal bump (fades under refrozen glaze).
+    let coarse_str_raw = map_range(&mut g, [0.0, 1.0, 0.24 * grain, 0.14 * grain])?;
+    shader::link(&mut g, packed, "result", coarse_str_raw, "value")?;
+    let coarse_str = math2(&mut g, "multiply")?;
+    shader::link(&mut g, coarse_str_raw, "result", coarse_str, "value1")?;
+    shader::link(&mut g, glaze_inv, "result", coarse_str, "value2")?;
+    let b_coarse = shader::add(&mut g, "bump")?;
+    shader::link(&mut g, coarse_str, "value", b_coarse, "strength")?;
+    shader::set(&mut g, b_coarse, "distance", F32(0.0018))?;
+    shader::link(&mut g, coarse_vor, "distance", b_coarse, "height")?;
+    shader::link(&mut g, b2, "normal", b_coarse, "normal")?;
+
+    // Fine 1.1 mm Voronoi crystal-facet bump: always on for dry snow too,
+    // wet/stained snow and compacted snow carry the stronger relief.
+    let dry_grain_str = map_range(&mut g, [0.0, 1.0, 0.45 * grain, 0.28 * grain])?;
+    shader::link(&mut g, packed, "result", dry_grain_str, "value")?;
+    let wet_grain_str = map_range(&mut g, [0.04, 0.55, 0.0, 0.90 * grain])?;
+    shader::link(&mut g, wet_or_stain, "value", wet_grain_str, "value")?;
+    let grain_bump_max = math2(&mut g, "maximum")?;
+    shader::link(&mut g, dry_grain_str, "result", grain_bump_max, "value1")?;
+    shader::link(&mut g, wet_grain_str, "result", grain_bump_max, "value2")?;
     let grain_bump_str = math2(&mut g, "multiply")?;
-    shader::link(&mut g, grain_bump_raw, "result", grain_bump_str, "value1")?;
+    shader::link(&mut g, grain_bump_max, "value", grain_bump_str, "value1")?;
     shader::link(&mut g, glaze_inv, "result", grain_bump_str, "value2")?;
     let b3 = shader::add(&mut g, "bump")?;
     shader::link(&mut g, grain_bump_str, "value", b3, "strength")?;
-    shader::set(&mut g, b3, "distance", F32(0.0022))?;
+    shader::set(&mut g, b3, "distance", F32(0.0016))?;
     shader::link(&mut g, grain_vor, "distance", b3, "height")?;
-    shader::link(&mut g, b2, "normal", b3, "normal")?;
+    shader::link(&mut g, b_coarse, "normal", b3, "normal")?;
 
     let pit_bump_raw = map_range(&mut g, [0.05, 0.60, 0.0, 1.15])?;
     shader::link(&mut g, wet_or_stain, "value", pit_bump_raw, "value")?;
@@ -1461,20 +1593,20 @@ fn built_snow_graph(d: &mut Document, grain: f32, sparkle: f32) -> Result<Materi
     let rough_wet = math2(&mut g, "multiply")?;
     shader::link(&mut g, rough, "result", rough_wet, "value1")?;
     shader::link(&mut g, rough_mul, "value", rough_wet, "value2")?;
-    let grain_r_var = map_range(&mut g, [0.05, 0.65, -0.10, 0.14])?;
+    // Always-on crystal-facet roughness dip driven by grain_vor.distance:
+    // tiny crystal centers dip toward 0.18 while most of the surface stays
+    // crisp matte (0.85..0.92).
+    let grain_r_var = map_range(&mut g, [0.02, 0.22, -0.62, 0.06])?;
     shader::link(&mut g, grain_vor, "distance", grain_r_var, "value")?;
-    let grain_r_gated = math2(&mut g, "multiply")?;
-    shader::link(&mut g, grain_r_var, "result", grain_r_gated, "value1")?;
-    shader::link(&mut g, wet_or_stain, "value", grain_r_gated, "value2")?;
     let rough_grained = math2(&mut g, "add")?;
     shader::link(&mut g, rough_wet, "value", rough_grained, "value1")?;
-    shader::link(&mut g, grain_r_gated, "value", rough_grained, "value2")?;
+    shader::link(&mut g, grain_r_var, "result", rough_grained, "value2")?;
     let grit_rough_add = map_range(&mut g, [0.0, 1.0, 0.0, 0.18])?;
     shader::link(&mut g, grit, "result", grit_rough_add, "value")?;
     let rough_with_grit = math2(&mut g, "add")?;
     shader::link(&mut g, rough_grained, "value", rough_with_grit, "value1")?;
     shader::link(&mut g, grit_rough_add, "result", rough_with_grit, "value2")?;
-    let final_rough = map_range(&mut g, [0.0, 1.0, 0.22, 0.92])?;
+    let final_rough = map_range(&mut g, [0.18, 0.94, 0.18, 0.94])?;
     shader::link(&mut g, rough_with_grit, "value", final_rough, "value")?;
 
     // Coat Weight: STRICTLY 0.0 for all unsaturated snow (S_w < 0.68)!
@@ -1520,7 +1652,7 @@ fn built_snow_graph(d: &mut Document, grain: f32, sparkle: f32) -> Result<Materi
     // blue SSS on primary camera rays, fast 0.0 diffuse bounce on secondary rays
     // so vast snow fields do not pay multi-bounce random-walk overhead.
     let light_path = shader::add(&mut g, "light_path")?;
-    let sss_weight = map_range(&mut g, [0.0, 0.85, r::SUBSURFACE_WEIGHT, 0.22])?;
+    let sss_weight = map_range(&mut g, [0.0, 0.85, r::SUBSURFACE_WEIGHT, 0.10])?;
     shader::link(&mut g, surface_mask, "value", sss_weight, "value")?;
     let sss_gated = math2(&mut g, "multiply")?;
     shader::link(&mut g, sss_weight, "result", sss_gated, "value1")?;
@@ -1531,9 +1663,29 @@ fn built_snow_graph(d: &mut Document, grain: f32, sparkle: f32) -> Result<Materi
     shader::link(&mut g, depth, "result", final_depth, "value1")?;
     shader::link(&mut g, depth_scale, "result", final_depth, "value2")?;
 
-    shader::set(&mut g, 1, "ior", F32(1.31))?;
-    shader::set(&mut g, 1, "specular_ior_level", F32(0.50))?;
+    // Pore-state driven specular and sheen: dry powder stays matte (low
+    // specular, soft dry sheen), compacted/wet snow gains crisp specular and
+    // loses its downy sheen.
+    let spec_base = math2(&mut g, "maximum")?;
+    shader::link(&mut g, packed, "result", spec_base, "value1")?;
+    shader::link(&mut g, wet_eff, "value", spec_base, "value2")?;
+    let spec_level = map_range(&mut g, [0.0, 1.0, 0.25, 0.46])?;
+    shader::link(&mut g, spec_base, "value", spec_level, "value")?;
+    let sheen_base = math2(&mut g, "maximum")?;
+    shader::link(&mut g, packed, "result", sheen_base, "value1")?;
+    shader::link(&mut g, surface_mask, "value", sheen_base, "value2")?;
+    let sheen_weight = map_range(&mut g, [0.0, 1.0, 0.35, 0.05])?;
+    shader::link(&mut g, sheen_base, "value", sheen_weight, "value")?;
+
+    shader::set(&mut g, 1, "ior", F32(r::IOR))?;
     shader::set(&mut g, 1, "coat_ior", F32(1.333))?;
+    shader::set(&mut g, 1, "diffuse_roughness", F32(r::DIFFUSE_ROUGHNESS))?;
+    shader::set(&mut g, 1, "subsurface_ior", F32(r::SUBSURFACE_IOR))?;
+    shader::set(&mut g, 1, "subsurface_anisotropy", F32(r::SUBSURFACE_ANISOTROPY))?;
+    shader::set(&mut g, 1, "sheen_roughness", F32(r::SHEEN_ROUGHNESS))?;
+    shader::set(&mut g, 1, "sheen_tint", F3(r::SHEEN_TINT))?;
+    shader::link(&mut g, spec_level, "result", 1, "specular_ior_level")?;
+    shader::link(&mut g, sheen_weight, "result", 1, "sheen_weight")?;
     shader::link(&mut g, sss_gated, "value", 1, "subsurface_weight")?;
     shader::link(&mut g, final_color, "color", 1, "base_color")?;
     shader::link(&mut g, final_rough, "result", 1, "roughness")?;
@@ -1678,6 +1830,37 @@ fn built_flake_graph() -> Result<MaterialGraph> {
     shader::set(&mut g, 1, "transmission", F32(r::FLAKE_TRANSMISSION))?;
     shader::set(&mut g, 1, "ior", F32(r::FLAKE_IOR))?;
     shader::set(&mut g, 1, "specular_ior_level", F32(r::FLAKE_SPECULAR))?;
+    shader::set(&mut g, 1, "diffuse_roughness", F32(r::FLAKE_DIFFUSE_ROUGHNESS))?;
+    shader::set(&mut g, 1, "sheen_weight", F32(r::FLAKE_SHEEN))?;
+    Ok(g)
+}
+
+/// Lightweight matte dry-frost material for tiny clinging snow beads: no
+/// random-walk subsurface scattering (which leaks blue on millimetre points).
+pub(crate) fn cling_material_graph() -> Result<MaterialGraph> {
+    use ba_scene_graph::MaterialGraph;
+    use ba_scene_graph::shader::Value::*;
+    use snow_recipe as r;
+    let mut g = MaterialGraph::principled(r::CLING_COLOR);
+    let pos = shader::add(&mut g, "geometry")?;
+    let grain = shader::add(&mut g, "noise_texture")?;
+    shader::set(&mut g, grain, "scale", F32(r::CLING_GRAIN_SCALE))?;
+    shader::set(&mut g, grain, "detail", F32(3.0))?;
+    shader::set(&mut g, grain, "roughness", F32(0.5))?;
+    shader::link(&mut g, pos, "position", grain, "vector")?;
+    let bump = shader::add(&mut g, "bump")?;
+    shader::set(&mut g, bump, "strength", F32(r::CLING_BUMP[0]))?;
+    shader::set(&mut g, bump, "distance", F32(r::CLING_BUMP[1]))?;
+    shader::link(&mut g, grain, "fac", bump, "height")?;
+    shader::link(&mut g, bump, "normal", 1, "normal")?;
+    shader::set(&mut g, 1, "roughness", F32(r::CLING_ROUGHNESS))?;
+    shader::set(&mut g, 1, "diffuse_roughness", F32(r::CLING_DIFFUSE_ROUGHNESS))?;
+    shader::set(&mut g, 1, "specular_ior_level", F32(r::CLING_SPECULAR))?;
+    shader::set(&mut g, 1, "sheen_weight", F32(r::CLING_SHEEN))?;
+    shader::set(&mut g, 1, "sheen_roughness", F32(r::CLING_SHEEN_ROUGHNESS))?;
+    shader::set(&mut g, 1, "sheen_tint", F3(r::SHEEN_TINT))?;
+    shader::set(&mut g, 1, "ior", F32(r::IOR))?;
+    shader::set(&mut g, 1, "subsurface_weight", F32(0.0))?;
     Ok(g)
 }
 
@@ -1802,6 +1985,15 @@ pub(crate) fn sim_ram_budget_bytes() -> usize {
 
 fn snow_frame_heap_bytes(frame: &SnowFrame) -> usize {
     let m = &frame.mesh;
+    let contacts = frame.contacts.iter().fold(0usize, |acc, contact| {
+        acc.saturating_add(size_of::<ba_snow_gpu::SolidContactFrame>())
+            .saturating_add(
+                contact
+                    .vertices
+                    .len()
+                    .saturating_mul(size_of::<ba_snow_gpu::SolidVertexContact>()),
+            )
+    });
     m.positions
         .len()
         .saturating_mul(size_of::<[f32; 3]>())
@@ -1816,6 +2008,13 @@ fn snow_frame_heap_bytes(frame: &SnowFrame) -> usize {
                 .air
                 .len()
                 .saturating_mul(size_of::<ba_snow_gpu::AirborneSnow>()),
+        )
+        .saturating_add(contacts)
+        .saturating_add(
+            frame
+                .cling
+                .len()
+                .saturating_mul(size_of::<ba_snow_gpu::ClingPoint>()),
         )
 }
 
@@ -2080,6 +2279,54 @@ impl Source {
         self.last_frame
     }
 
+    pub(crate) fn feedback_targets(&self) -> &[Vec<crate::actor::SampledDeformingPart>] {
+        &self.feedback_targets
+    }
+
+    fn sync_last_vertex_contact(&mut self, frame: &SnowFrame) {
+        if frame.contacts.is_empty() {
+            return;
+        }
+        if self.last_vertex_contact.len() != self.solid_count {
+            self.last_vertex_contact = vec![None; self.solid_count];
+        }
+        for contact in &frame.contacts {
+            if let Some(slot) = self.last_vertex_contact.get_mut(contact.collider_index as usize) {
+                *slot = Some(contact.vertices.clone());
+            }
+        }
+    }
+
+    pub(crate) fn collect_feedback_from_frame(
+        &self,
+        frame: &SnowFrame,
+    ) -> anyhow::Result<Vec<(crate::actor::SampledDeformingPart, Vec<ba_snow_gpu::SolidVertexContact>)>> {
+        if frame.contacts.is_empty() {
+            return self.collect_feedback();
+        }
+        let mut out = Vec::new();
+        for (solid_idx, parts) in self.feedback_targets.iter().enumerate() {
+            if parts.is_empty() {
+                continue;
+            }
+            let Some(contact) = frame
+                .contacts
+                .iter()
+                .find(|contact| contact.collider_index as usize == solid_idx)
+            else {
+                continue;
+            };
+            let all = &contact.vertices;
+            for part in parts {
+                let end = part.vertex_offset.saturating_add(part.vertex_count);
+                if end <= all.len() {
+                    out.push((part.clone(), all[part.vertex_offset..end].to_vec()));
+                }
+            }
+        }
+        Ok(out)
+    }
+
     pub(crate) fn collect_feedback(
         &self,
     ) -> anyhow::Result<Vec<(crate::actor::SampledDeformingPart, Vec<ba_snow_gpu::SolidVertexContact>)>> {
@@ -2216,6 +2463,7 @@ impl Source {
         let solved = session.frame().map_err(|e| anyhow::anyhow!(e))?;
         self.stats = BaSnowStats::from(session.solver().stats());
         self.record_contact();
+        self.sync_last_vertex_contact(&solved);
         anyhow::ensure!(solved.frame == frame, "coupled snow frame mismatch");
         let solved = Arc::new(solved);
         if self.cache_dir.is_some() {
@@ -2373,6 +2621,7 @@ impl Source {
             let frame = session.frame().map_err(|e| anyhow::anyhow!(e))?;
             self.stats = BaSnowStats::from(session.solver().stats());
             self.record_contact();
+            self.sync_last_vertex_contact(&frame);
             anyhow::ensure!(frame.frame == current, "snow session frame mismatch");
             if current == target {
                 if cached {
@@ -2392,9 +2641,10 @@ impl Source {
 
     fn frame(&mut self, target: u32) -> anyhow::Result<SnowFrame> {
         if self.coupled_hash.is_some()
-            && let Some(frame) = self.coupled_cache.get(target)
+            && let Some(frame) = self.coupled_cache.get(target).cloned()
         {
-            return Ok(frame.clone());
+            self.sync_last_vertex_contact(&frame);
+            return Ok(frame);
         }
         // Only flush if the wanted frame is actually in flight in the writer.
         if let Some(writer) = self.writer.as_mut() {
@@ -2404,6 +2654,7 @@ impl Source {
             }
         }
         if let Some(frame) = self.read_cached(target)? {
+            self.sync_last_vertex_contact(&frame);
             return Ok(frame);
         }
         self.solve(target)
@@ -2425,13 +2676,25 @@ impl Source {
         index: usize,
         sample: &mut film::Sample<'_>,
     ) -> anyhow::Result<()> {
+        self.append_with_frame(frame, index, sample, None).map(|_| ())
+    }
+
+    fn append_with_frame(
+        &mut self,
+        frame: u32,
+        index: usize,
+        sample: &mut film::Sample<'_>,
+        overlay_powder: Option<&mut Vec<OverlayPowder>>,
+    ) -> anyhow::Result<AppendedSnow> {
         if frame > self.last_frame {
             return Err(anyhow::anyhow!(
                 "snow frame {frame} exceeds last_frame {}",
                 self.last_frame
             ));
         }
-        let SnowFrame { mesh, air, .. } = self.frame(frame)?;
+        let snow_frame = self.frame(frame)?;
+        let feedback = self.collect_feedback_from_frame(&snow_frame)?;
+        let SnowFrame { mesh, air, cling, .. } = snow_frame;
         let look = self.look;
         let fps = self.fps;
         let eye = sample.scene.camera.location;
@@ -2537,7 +2800,17 @@ impl Source {
         };
         emit_air("Flakes", &flakes, look.flake_material, &mut add_mesh)?;
         if look.show_powder_mesh {
-            emit_air("Powder", &powder, look.powder_material, &mut add_mesh)?;
+            if let Some(out) = overlay_powder {
+                if !powder.is_empty() {
+                    out.push(OverlayPowder {
+                        index,
+                        material: look.powder_material,
+                        points: powder,
+                    });
+                }
+            } else {
+                emit_air("Powder", &powder, look.powder_material, &mut add_mesh)?;
+            }
         }
 
         if look.mist_density > 0.0
@@ -2556,7 +2829,7 @@ impl Source {
                 }
             }
         }
-        for (part, contacts) in self.collect_feedback()? {
+        for (part, contacts) in &feedback {
             let idx = part.object_id as usize;
             if let Some(target) = sample.scene.meshes.get(idx)
                 && target.name == part.object_name
@@ -2576,8 +2849,25 @@ impl Source {
                 sample.rain.push((idx, ".cycles.attr.snow_stain", stain));
             }
         }
-        Ok(())
+        Ok(AppendedSnow { cling, feedback })
     }
+}
+
+struct AppendedSnow {
+    cling: Vec<ba_snow_gpu::ClingPoint>,
+    feedback: Vec<(crate::actor::SampledDeformingPart, Vec<ba_snow_gpu::SolidVertexContact>)>,
+}
+
+pub(crate) struct OverlayCling {
+    pub index: usize,
+    pub material: u32,
+    pub points: Vec<ba_snow_gpu::ClingPoint>,
+}
+
+pub(crate) struct OverlayPowder {
+    pub index: usize,
+    pub material: u32,
+    pub points: Vec<ba_snow_gpu::AirborneSnow>,
 }
 
 pub(super) struct OverlaySnowSample {
@@ -2587,6 +2877,8 @@ pub(super) struct OverlaySnowSample {
     pub velocity: HashMap<usize, (f32, Vec<[f32; 3]>)>,
     pub snow_mist: Vec<MistVolume>,
     pub solid_feedback: Vec<(String, Vec<ba_snow_gpu::SolidVertexContact>)>,
+    pub cling: Vec<OverlayCling>,
+    pub powder: Vec<OverlayPowder>,
 }
 
 pub(super) fn sample_overlay_snow(
@@ -2606,13 +2898,23 @@ pub(super) fn sample_overlay_snow(
         snow_mist: Vec::new(),
     };
     let mut solid_feedback = Vec::new();
+    let mut cling = Vec::new();
+    let mut powder = Vec::new();
     for (index, source) in sources.iter().enumerate() {
         let mut guard = source
             .lock()
             .map_err(|_| anyhow::anyhow!("snow source poisoned"))?;
-        guard.append(frame, index, &mut sample)?;
-        for (part, contacts) in guard.collect_feedback()? {
+        let appended = guard.append_with_frame(frame, index, &mut sample, Some(&mut powder))?;
+        for (part, contacts) in appended.feedback {
             solid_feedback.push((part.object_name, contacts));
+        }
+        if !appended.cling.is_empty() {
+            let material = guard.look().snow_material;
+            cling.push(OverlayCling {
+                index,
+                material,
+                points: appended.cling,
+            });
         }
     }
     let film::Sample {
@@ -2629,6 +2931,8 @@ pub(super) fn sample_overlay_snow(
         velocity,
         snow_mist,
         solid_feedback,
+        cling,
+        powder,
     })
 }
 
@@ -3129,6 +3433,12 @@ pub unsafe extern "C" fn ba_scene_snow(
                         .filter(|solid| solid.kind == BA_SNOW_SOLID_MESH)
                         .map(|solid| solid.id)
                         .collect();
+                    let mut solid_names = HashMap::with_capacity(solid_ids.len());
+                    for &(id, object) in &handles {
+                        if solid_ids.contains(&id) {
+                            solid_names.insert(id, ctx.object_name_str(object));
+                        }
+                    }
                     let sampled =
                         sample_engine_matrices(ctx, &handles, &solid_ids, args.c.last_frame)?;
                     let deform_mesh_ids: Vec<u32> = args
@@ -3220,8 +3530,27 @@ pub unsafe extern "C" fn ba_scene_snow(
                             let poses = sampled
                                 .get(&engine_id)
                                 .ok_or_else(|| invalid("missing snow solid poses"))?;
-                            colliders.push(solid_from_engine(doc, *solid, i, poses)?);
-                            feedback_targets.push(Vec::new());
+                            let collider = solid_from_engine(doc, *solid, i, poses)?;
+                            let track_contact = collider.track_contact;
+                            colliders.push(collider);
+                            if track_contact {
+                                let vertex_count = doc
+                                    .scene
+                                    .meshes
+                                    .get(solid.id as usize)
+                                    .map_or(0, |mesh| mesh.geometry.positions.len());
+                                feedback_targets.push(vec![crate::actor::SampledDeformingPart {
+                                    object_id: engine_id,
+                                    object_name: solid_names
+                                        .get(&engine_id)
+                                        .cloned()
+                                        .unwrap_or_default(),
+                                    vertex_offset: 0,
+                                    vertex_count,
+                                }]);
+                            } else {
+                                feedback_targets.push(Vec::new());
+                            }
                         } else if solid.kind == BA_SNOW_SOLID_DEFORMING_MESH {
                             validate_solid(solid)?;
                             let entry = sampled_deform_meshes
@@ -3303,7 +3632,8 @@ pub unsafe extern "C" fn ba_scene_snow(
             let mut feedback_targets = Vec::with_capacity(args.solids.len());
             for (i, solid) in args.solids.iter().enumerate() {
                 let col = solid_from_c(d, *solid, i, args.c.last_frame)?;
-                if solid.kind == BA_SNOW_SOLID_DEFORMING_MESH
+                let track_mesh_contact = solid.kind == BA_SNOW_SOLID_MESH && col.track_contact;
+                if (solid.kind == BA_SNOW_SOLID_DEFORMING_MESH || track_mesh_contact)
                     && let Some(obj) = d.scene.meshes.get(solid.id as usize)
                 {
                     feedback_targets.push(vec![crate::actor::SampledDeformingPart {
@@ -3530,10 +3860,12 @@ pub unsafe extern "C" fn ba_scene_snow_apply_contact(
                     let mut guard = source_arc
                         .lock()
                         .map_err(|_| engine("snow source poisoned"))?;
-                    guard
+                    let snow_frame = guard
                         .frame_for_export(frame)
                         .map_err(|e| engine(format!("{e:#}")))?;
-                    guard.collect_feedback().map_err(|e| engine(format!("{e:#}")))?
+                    guard
+                        .collect_feedback_from_frame(&snow_frame)
+                        .map_err(|e| engine(format!("{e:#}")))?
                 };
                 for (part, contacts) in items {
                     let Ok((_, mesh_h)) = ctx.resolve_mesh_object(part.object_id) else {
@@ -3576,10 +3908,12 @@ pub unsafe extern "C" fn ba_scene_snow_apply_contact(
                 let mut guard = source_arc
                     .lock()
                     .map_err(|_| engine("snow source poisoned"))?;
-                guard
+                let snow_frame = guard
                     .frame_for_export(frame)
                     .map_err(|e| engine(format!("{e:#}")))?;
-                guard.collect_feedback().map_err(|e| engine(format!("{e:#}")))?
+                guard
+                    .collect_feedback_from_frame(&snow_frame)
+                    .map_err(|e| engine(format!("{e:#}")))?
             };
             for (part, contacts) in items {
                 let Some(mesh) = d.scene.meshes.get(part.object_id as usize) else {
@@ -4052,20 +4386,20 @@ mod tests {
                 .values()
                 .filter(|n| n.ty == "noise_texture")
                 .count(),
-            4
+            5
         );
         assert_eq!(
             graph.nodes.values().filter(|n| n.ty == "map_range").count(),
-            49
+            56
         );
-        assert_eq!(graph.nodes.values().filter(|n| n.ty == "bump").count(), 6);
+        assert_eq!(graph.nodes.values().filter(|n| n.ty == "bump").count(), 8);
         assert_eq!(
             graph
                 .nodes
                 .values()
                 .filter(|n| n.ty == "voronoi_texture")
                 .count(),
-            4
+            5
         );
         for scale in [
             snow_recipe::VORONOI_SCALE,
@@ -4078,7 +4412,7 @@ mod tests {
                 "snow graph missing sparkle voronoi scale {scale}"
             );
         }
-        for attr in ["snow_stain_fac", "snow_wet", "snow_grit"] {
+        for attr in ["snow_pack", "snow_stain_fac", "snow_wet", "snow_grit"] {
             assert!(
                 graph.nodes.values().any(|n| {
                     n.ty == "attribute"
@@ -4109,6 +4443,37 @@ mod tests {
                 && l.out == "is_camera_ray"
                 && graph.nodes[&l.src].ty == "light_path"),
             "subsurface_weight must be multiplied by light_path.is_camera_ray"
+        );
+        let sss_weight = graph
+            .links
+            .iter()
+            .find(|l| l.dst == sss_link.src && l.inlet == "value1")
+            .and_then(|l| graph.nodes.get(&l.src))
+            .expect("subsurface_weight must be driven by a map_range node");
+        assert_eq!(sss_weight.ty, "map_range");
+        for key in ["to_min", "to_max"] {
+            match sss_weight.params.get(key) {
+                Some(ba_scene_graph::shader::Value::F32(value)) => {
+                    assert!(
+                        *value <= 0.35,
+                        "dry snow subsurface weight {key} must stay <= 0.35, got {value}"
+                    );
+                }
+                other => panic!("subsurface weight {key} must be a float, got {other:?}"),
+            }
+        }
+        let principled = &graph.nodes[&1];
+        assert_eq!(
+            principled.params.get("diffuse_roughness"),
+            Some(&ba_scene_graph::shader::Value::F32(
+                snow_recipe::DIFFUSE_ROUGHNESS
+            ))
+        );
+        assert_eq!(
+            principled.params.get("subsurface_anisotropy"),
+            Some(&ba_scene_graph::shader::Value::F32(
+                snow_recipe::SUBSURFACE_ANISOTROPY
+            ))
         );
         // Multi-scale sparkle must read Camera Data -> View Distance.
         assert!(
@@ -4286,6 +4651,7 @@ mod tests {
                 glaze: Vec::new(),
             },
             air: Vec::new(),
+            ..Default::default()
         };
         cache::write_frame(&dir.path().join(hex::encode(&hash[..8])), &frame).unwrap();
         let mut d = Document::default();
@@ -4526,6 +4892,7 @@ mod tests {
                 glaze: Vec::new(),
             },
             air: Vec::new(),
+            ..Default::default()
         }
     }
 

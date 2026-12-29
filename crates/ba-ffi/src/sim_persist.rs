@@ -13,15 +13,24 @@ use ba_core::dom::{
 };
 use ba_fluid_gpu::mesher::FluidMesh;
 use ba_fluid_gpu::vdb_writer;
-use ba_snow_gpu::{AirKind, AirborneSnow, SnowFrame, crystal};
+use ba_snow_gpu::{AirKind, AirborneSnow, ClingPoint, SnowFrame, crystal};
 use std::path::Path;
 
 pub const SIM_SOURCES_PROP: &str = "baku_sim_sources";
 pub const SIM_SOURCES_MAGIC: &[u8; 8] = b"BASIMSRC";
 pub const SIM_SOURCES_VERSION: u32 = 1;
 const SNOW_FLAG_SHOW_POWDER_MESH: u32 = 1;
+const SNOW_FLAG_HAS_CONTACT_TARGETS: u32 = 2;
 
 pub use crate::liquid::BFLUID01_MAGIC;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersistedContactTarget {
+    pub collider_index: u32,
+    pub object_name: String,
+    pub vertex_offset: u32,
+    pub vertex_count: u32,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PersistedSnowSource {
@@ -35,6 +44,7 @@ pub struct PersistedSnowSource {
     pub snow_material: String,
     pub flake_material: String,
     pub powder_material: String,
+    pub contact_targets: Vec<PersistedContactTarget>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -76,17 +86,28 @@ impl PersistedSimSources {
             put_str(&mut out, &s.cache_dir)?;
             out.extend_from_slice(&s.fps.to_le_bytes());
             out.extend_from_slice(&s.last_frame.to_le_bytes());
-            let flags = if s.show_powder_mesh {
-                SNOW_FLAG_SHOW_POWDER_MESH
-            } else {
-                0
-            };
+            let mut flags = 0u32;
+            if s.show_powder_mesh {
+                flags |= SNOW_FLAG_SHOW_POWDER_MESH;
+            }
+            if !s.contact_targets.is_empty() {
+                flags |= SNOW_FLAG_HAS_CONTACT_TARGETS;
+            }
             out.extend_from_slice(&flags.to_le_bytes());
             out.extend_from_slice(&s.mist_density.to_le_bytes());
             out.extend_from_slice(&s.mist_cell.to_le_bytes());
             put_str(&mut out, &s.snow_material)?;
             put_str(&mut out, &s.flake_material)?;
             put_str(&mut out, &s.powder_material)?;
+            if !s.contact_targets.is_empty() {
+                put_len(&mut out, s.contact_targets.len(), "snow contact target")?;
+                for target in &s.contact_targets {
+                    out.extend_from_slice(&target.collider_index.to_le_bytes());
+                    put_str(&mut out, &target.object_name)?;
+                    out.extend_from_slice(&target.vertex_offset.to_le_bytes());
+                    out.extend_from_slice(&target.vertex_count.to_le_bytes());
+                }
+            }
         }
         put_len(&mut out, self.liquids.len(), "liquid count")?;
         for l in &self.liquids {
@@ -119,7 +140,7 @@ impl PersistedSimSources {
             let last_frame = r.u32()?;
             let flags = r.u32()?;
             ensure!(
-                flags & !SNOW_FLAG_SHOW_POWDER_MESH == 0,
+                flags & !(SNOW_FLAG_SHOW_POWDER_MESH | SNOW_FLAG_HAS_CONTACT_TARGETS) == 0,
                 "unknown BASIMSRC snow flags {flags}"
             );
             let mist_density = r.f32()?;
@@ -134,6 +155,23 @@ impl PersistedSimSources {
             let snow_material = r.str()?;
             let flake_material = r.str()?;
             let powder_material = r.str()?;
+            let mut contact_targets = Vec::new();
+            if flags & SNOW_FLAG_HAS_CONTACT_TARGETS != 0 {
+                let target_count = r.count(16, "snow contact target")?;
+                contact_targets.reserve(target_count);
+                for _ in 0..target_count {
+                    let collider_index = r.u32()?;
+                    let object_name = r.str()?;
+                    let vertex_offset = r.u32()?;
+                    let vertex_count = r.u32()?;
+                    contact_targets.push(PersistedContactTarget {
+                        collider_index,
+                        object_name,
+                        vertex_offset,
+                        vertex_count,
+                    });
+                }
+            }
             snow.push(PersistedSnowSource {
                 index,
                 cache_dir,
@@ -145,6 +183,7 @@ impl PersistedSimSources {
                 snow_material,
                 flake_material,
                 powder_material,
+                contact_targets,
             });
         }
         let liq_count = r.count(24, "liquid source")?;
@@ -582,7 +621,7 @@ fn persist_sim_sources_inner(
     let mut out = PersistedSimSources::default();
 
     for (i, sn_arc) in doc.film.snow.iter().enumerate() {
-        let (dir, look, fps, last_frame) = {
+        let (dir, look, fps, last_frame, contact_targets) = {
             let mut sn = sn_arc
                 .lock()
                 .map_err(|_| anyhow::anyhow!("snow source poisoned"))?;
@@ -601,7 +640,27 @@ fn persist_sim_sources_inner(
                 }
                 dir = target_dir;
             }
-            (dir, sn.look(), sn.fps(), sn.last_frame())
+            let mut contact_targets = Vec::new();
+            for (collider_idx, parts) in sn.feedback_targets().iter().enumerate() {
+                let Ok(collider_index) = u32::try_from(collider_idx) else {
+                    continue;
+                };
+                for part in parts {
+                    let (Ok(vertex_offset), Ok(vertex_count)) = (
+                        u32::try_from(part.vertex_offset),
+                        u32::try_from(part.vertex_count),
+                    ) else {
+                        continue;
+                    };
+                    contact_targets.push(PersistedContactTarget {
+                        collider_index,
+                        object_name: part.object_name.clone(),
+                        vertex_offset,
+                        vertex_count,
+                    });
+                }
+            }
+            (dir, sn.look(), sn.fps(), sn.last_frame(), contact_targets)
         };
         let (snow_material, c1) =
             ensure_overlay_material(engine, overlay, look.snow_material, "Snow")?;
@@ -621,6 +680,7 @@ fn persist_sim_sources_inner(
             snow_material,
             flake_material,
             powder_material,
+            contact_targets,
         });
     }
     if let Some(root) = relocated_live_root {
@@ -690,6 +750,7 @@ pub struct SnowBindSpec<'a> {
     pub snow_material: &'a str,
     pub flake_material: &'a str,
     pub powder_material: &'a str,
+    pub contact_targets: &'a [PersistedContactTarget],
 }
 
 pub struct Liquid01BindSpec<'a> {
@@ -832,7 +893,7 @@ fn clear_existing_powder(engine: &mut NativeEngine, name: &str) -> Result<()> {
 
 /// Matches the per-flake shade hash in `crystal::mesh` so native point-cloud
 /// powder evaluates the flake shader with identical attributes.
-fn snow_flake_hash(id: u32, seed: u32) -> u32 {
+pub(crate) fn snow_flake_hash(id: u32, seed: u32) -> u32 {
     let mut h = seed
         .wrapping_mul(0x9E37_79B9)
         .wrapping_add(id.wrapping_mul(0x85EB_CA6B))
@@ -844,7 +905,7 @@ fn snow_flake_hash(id: u32, seed: u32) -> u32 {
     h ^ (h >> 16)
 }
 
-const POWDER_THINNESS: f32 = 0.4;
+pub(crate) const POWDER_THINNESS: f32 = 0.4;
 
 fn emit_native_powder(
     engine: &mut NativeEngine,
@@ -936,6 +997,118 @@ fn emit_native_powder(
         )
         .map_err(anyhow::Error::msg)?;
     assign_material_if_present(engine, object, material_name)?;
+    Ok(())
+}
+
+fn ensure_native_cling_material(engine: &mut NativeEngine) -> Option<String> {
+    let name = crate::snow::snow_recipe::CLING_MATERIAL;
+    let handle = match engine.find(Kind::Material, name) {
+        Ok(handle) => {
+            if engine.node_tree(handle).ok().flatten().is_some() {
+                let _ = engine.set_bool(handle, "use_fake_user", true);
+                return Some(name.to_owned());
+            }
+            handle
+        }
+        Err(_) => engine.create(Kind::Material, name).ok()?,
+    };
+    let graph = crate::snow::cling_material_graph().ok()?;
+    shader_ops::install_material_graph(engine, handle, &graph, None).ok()?;
+    let _ = engine.set_bool(handle, "use_fake_user", true);
+    Some(name.to_owned())
+}
+
+fn emit_native_cling(
+    engine: &mut NativeEngine,
+    name: &str,
+    cling: &[ClingPoint],
+    material_name: &str,
+) -> Result<()> {
+    let mut positions = Vec::with_capacity(cling.len());
+    let mut velocities = Vec::with_capacity(cling.len());
+    let mut radii = Vec::with_capacity(cling.len());
+    let mut random = Vec::with_capacity(cling.len());
+    let mut pack = Vec::with_capacity(cling.len());
+    let mut wet = Vec::with_capacity(cling.len());
+    let mut snow_state = Vec::with_capacity(cling.len());
+    for point in cling {
+        if !point.position.iter().all(|value| value.is_finite())
+            || !point.velocity.iter().all(|value| value.is_finite())
+            || !point.radius.is_finite()
+            || point.radius <= 0.0
+            || !point.pack.is_finite()
+            || !point.wet.is_finite()
+            || !point.random.is_finite()
+        {
+            continue;
+        }
+        positions.push(point.position);
+        velocities.push(point.velocity);
+        radii.push(point.radius);
+        random.push(point.random);
+        pack.push(point.pack);
+        wet.push(point.wet);
+        snow_state.push([
+            (point.pack * 0.15).clamp(0.0, 0.15),
+            0.35,
+            (point.wet * 0.25).clamp(0.0, 0.04),
+            1.0,
+        ]);
+    }
+    if positions.is_empty() {
+        return clear_existing_powder(engine, name);
+    }
+    let object = match engine.find(Kind::Object, name) {
+        Ok(object)
+            if crate::engine::object_kind_code(engine, object)
+                == crate::engine::BA_OBJ_POINTCLOUD =>
+        {
+            object
+        }
+        Ok(_) => {
+            crate::engine::overlay::remove_object_and_orphan_mesh(engine, name)
+                .map_err(|(_, message)| anyhow::anyhow!(message))?;
+            let cloud = engine
+                .create(Kind::PointCloud, name)
+                .map_err(anyhow::Error::msg)?;
+            engine
+                .create_object(name, Some(cloud))
+                .map_err(anyhow::Error::msg)?
+        }
+        Err(_) => {
+            let cloud = engine
+                .create(Kind::PointCloud, name)
+                .map_err(anyhow::Error::msg)?;
+            engine
+                .create_object(name, Some(cloud))
+                .map_err(anyhow::Error::msg)?
+        }
+    };
+    engine
+        .pointcloud_upload(
+            object,
+            &positions,
+            &velocities,
+            &[
+                ("radius", radii.as_slice()),
+                ("random", random.as_slice()),
+                ("snow_pack", pack.as_slice()),
+                ("snow_wet", wet.as_slice()),
+            ],
+            None,
+        )
+        .map_err(anyhow::Error::msg)?;
+    engine
+        .pointcloud_set_attribute(
+            object,
+            "snow_state",
+            MeshAttributeType::FloatColor,
+            MeshAttributeValues::Floats(snow_state.as_flattened()),
+        )
+        .map_err(anyhow::Error::msg)?;
+    let material = ensure_native_cling_material(engine)
+        .unwrap_or_else(|| material_name.to_owned());
+    assign_material_if_present(engine, object, &material)?;
     Ok(())
 }
 
@@ -1136,6 +1309,74 @@ pub fn apply_snow_frame_to_engine(
     } else {
         clear_existing_powder(engine, &powder_name)?;
     }
+    let cling_name = format!("Snow.{}.Cling", spec.index);
+    if frame.cling.is_empty() {
+        clear_existing_powder(engine, &cling_name)?;
+    } else {
+        emit_native_cling(engine, &cling_name, &frame.cling, spec.snow_material)?;
+    }
+    for target in spec.contact_targets {
+        let Some(contact_frame) = frame
+            .contacts
+            .iter()
+            .find(|contact| contact.collider_index == target.collider_index)
+        else {
+            continue;
+        };
+        let start = target.vertex_offset as usize;
+        let count = target.vertex_count as usize;
+        let Some(end) = start.checked_add(count) else {
+            continue;
+        };
+        let Some(contacts) = contact_frame.vertices.get(start..end) else {
+            continue;
+        };
+        if count == 0 {
+            continue;
+        }
+        let Ok(object) = engine.find(Kind::Object, &target.object_name) else {
+            continue;
+        };
+        let Ok(Some(data)) = engine.ptr(object, "data") else {
+            continue;
+        };
+        let Ok(geometry) = engine.mesh_geometry(data) else {
+            continue;
+        };
+        if geometry.positions.len() != count {
+            continue;
+        }
+        let pack: Vec<f32> = contacts.iter().map(|c| c.snow_pack).collect();
+        let wet: Vec<f32> = contacts.iter().map(|c| c.snow_wet).collect();
+        let stain: Vec<[f32; 4]> = contacts.iter().map(|c| c.snow_stain).collect();
+        engine
+            .mesh_attribute_set(
+                object,
+                "snow_pack",
+                MeshAttributeDomain::Point,
+                MeshAttributeType::Float,
+                MeshAttributeValues::Floats(&pack),
+            )
+            .map_err(anyhow::Error::msg)?;
+        engine
+            .mesh_attribute_set(
+                object,
+                "snow_wet",
+                MeshAttributeDomain::Point,
+                MeshAttributeType::Float,
+                MeshAttributeValues::Floats(&wet),
+            )
+            .map_err(anyhow::Error::msg)?;
+        engine
+            .mesh_attribute_set(
+                object,
+                "snow_stain",
+                MeshAttributeDomain::Point,
+                MeshAttributeType::FloatColor,
+                MeshAttributeValues::Floats(stain.as_flattened()),
+            )
+            .map_err(anyhow::Error::msg)?;
+    }
 
     if spec.mist_density > 0.0
         && let Some(dir) = scratch_dir
@@ -1331,6 +1572,7 @@ mod tests {
                 snow_material: "Snow.Look".into(),
                 flake_material: "Snow.Flake".into(),
                 powder_material: "Snow.Flake".into(),
+                contact_targets: Vec::new(),
             }],
             liquids: vec![PersistedLiquidSource {
                 index: 0,
@@ -1581,6 +1823,8 @@ mod tests {
             frame: 0,
             mesh: empty_mesh(),
             air: vec![powder[0], flake, powder[1]],
+            contacts: Vec::new(),
+            cling: Vec::new(),
         };
         let spec = SnowBindSpec {
             index: 0,
@@ -1592,6 +1836,7 @@ mod tests {
             snow_material: "",
             flake_material: "",
             powder_material: "",
+            contact_targets: &[],
         };
         let mut engine = NativeEngine::new().unwrap();
         apply_snow_frame_to_engine(&mut engine, &spec, &frame, None).unwrap();
@@ -1717,6 +1962,8 @@ mod tests {
             frame: 1,
             mesh: empty_mesh(),
             air: Vec::new(),
+            contacts: Vec::new(),
+            cling: Vec::new(),
         };
         apply_snow_frame_to_engine(&mut engine, &spec, &cleared, None).unwrap();
         if let Ok(object) = engine.find(Kind::Object, "Snow.0.Powder") {
@@ -1724,4 +1971,206 @@ mod tests {
             assert!(engine.pointcloud_attribute_names(object).unwrap().is_empty());
         }
     }
+    #[test]
+    fn basimsrc_contact_targets_and_native_cling_playback() {
+        use ba_snow_gpu::{SnowMesh, SolidContactFrame, SolidVertexContact};
+
+        let target = PersistedContactTarget {
+            collider_index: 3,
+            object_name: "Target.Body".into(),
+            vertex_offset: 0,
+            vertex_count: 3,
+        };
+        let without = PersistedSimSources {
+            snow: vec![PersistedSnowSource {
+                index: 0,
+                cache_dir: "/tmp/snow/plain".into(),
+                fps: 24.0,
+                last_frame: 10,
+                show_powder_mesh: false,
+                mist_density: 0.0,
+                mist_cell: 0.0,
+                snow_material: "Snow.Look".into(),
+                flake_material: "Snow.Flake".into(),
+                powder_material: "Snow.Powder".into(),
+                contact_targets: Vec::new(),
+            }],
+            liquids: Vec::new(),
+        };
+        let mut with = without.clone();
+        with.snow[0].contact_targets.push(target.clone());
+
+        let plain_bytes = without.encode().unwrap();
+        let target_bytes = with.encode().unwrap();
+        assert!(target_bytes.len() > plain_bytes.len());
+        assert_eq!(
+            PersistedSimSources::decode(&plain_bytes).unwrap(),
+            without
+        );
+        assert_eq!(
+            PersistedSimSources::decode(&target_bytes).unwrap(),
+            with
+        );
+        assert_eq!(
+            PersistedSimSources::decode(&target_bytes)
+                .unwrap()
+                .snow[0]
+                .contact_targets,
+            vec![target.clone()]
+        );
+
+        let mut engine = NativeEngine::new().unwrap();
+        upload_or_replace_tri_mesh(
+            &mut engine,
+            "Target.Body",
+            &[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            &[0, 1, 2],
+        )
+        .unwrap();
+        let target_obj = engine.find(Kind::Object, "Target.Body").unwrap();
+        let target_mesh = engine.ptr(target_obj, "data").unwrap().unwrap();
+
+        let cling = vec![
+            ClingPoint {
+                position: [1.0, 2.0, 3.0],
+                radius: 0.015,
+                velocity: [0.1, -0.2, 0.3],
+                collider_index: 3,
+                tri_index: 0,
+                bary_u: 0.25,
+                bary_v: 0.25,
+                normal_offset: 0.01,
+                pack: 0.8,
+                wet: 0.4,
+                random: 0.25,
+                id: 11,
+            },
+            ClingPoint {
+                position: [-0.5, 0.25, 0.75],
+                radius: 0.005,
+                velocity: [-0.4, 0.2, 0.05],
+                collider_index: 3,
+                tri_index: 0,
+                bary_u: 0.5,
+                bary_v: 0.1,
+                normal_offset: 0.005,
+                pack: 0.2,
+                wet: 0.9,
+                random: 0.75,
+                id: 12,
+            },
+        ];
+        let contacts = vec![SolidContactFrame {
+            collider_index: 3,
+            vertices: vec![
+                SolidVertexContact {
+                    snow_pack: 0.25,
+                    snow_wet: 0.5,
+                    _pad: [0.0; 2],
+                    snow_stain: [0.1, 0.2, 0.3, 0.4],
+                },
+                SolidVertexContact {
+                    snow_pack: 0.5,
+                    snow_wet: 0.75,
+                    _pad: [0.0; 2],
+                    snow_stain: [0.2, 0.3, 0.4, 0.5],
+                },
+                SolidVertexContact {
+                    snow_pack: 0.9,
+                    snow_wet: 0.1,
+                    _pad: [0.0; 2],
+                    snow_stain: [0.3, 0.4, 0.5, 0.6],
+                },
+            ],
+        }];
+        let spec = SnowBindSpec {
+            index: 0,
+            target_object: "",
+            fps: 24.0,
+            show_powder_mesh: false,
+            mist_density: 0.0,
+            mist_cell: 0.0,
+            snow_material: "",
+            flake_material: "",
+            powder_material: "",
+            contact_targets: std::slice::from_ref(&target),
+        };
+        let frame = SnowFrame {
+            frame: 0,
+            mesh: SnowMesh::default(),
+            air: Vec::new(),
+            contacts,
+            cling,
+        };
+        apply_snow_frame_to_engine(&mut engine, &spec, &frame, None).unwrap();
+
+        let object = engine.find(Kind::Object, "Snow.0.Cling").unwrap();
+        assert_eq!(
+            crate::engine::object_kind_code(&engine, object),
+            crate::engine::BA_OBJ_POINTCLOUD
+        );
+        assert_eq!(engine.pointcloud_point_count(object).unwrap(), 2);
+        let names = engine.pointcloud_attribute_names(object).unwrap();
+        for expected in [
+            "position",
+            "velocity",
+            "radius",
+            "random",
+            "snow_pack",
+            "snow_wet",
+            "snow_state",
+        ] {
+            assert!(
+                names.iter().any(|name| name == expected),
+                "missing {expected} in {names:?}"
+            );
+        }
+        let data_handle = engine.ptr(object, "data").unwrap().unwrap();
+        let point_data =
+            ba_blend::strands::read_pointcloud_data(engine.document(), data_handle.old()).unwrap();
+        assert_eq!(point_data.positions.len(), 2);
+        assert_eq!(point_data.radii, vec![0.015, 0.005]);
+        let snow_state = point_data
+            .attrs
+            .iter()
+            .find_map(|(name, values)| match (name.as_str(), values) {
+                ("snow_state", ba_blend::strands::PointAttrValues::Float4(values)) => {
+                    Some(values.as_slice())
+                }
+                _ => None,
+            })
+            .expect("snow_state attribute");
+        assert_eq!(snow_state.len(), 2);
+        for (got, want) in snow_state[0].iter().zip([0.12f32, 0.35, 0.04, 1.0]) {
+            assert!((*got - want).abs() < 1e-6, "{got} != {want}");
+        }
+        for (got, want) in snow_state[1].iter().zip([0.03f32, 0.35, 0.04, 1.0]) {
+            assert!((*got - want).abs() < 1e-6, "{got} != {want}");
+        }
+
+        let pack = engine
+            .foreach_get_floats(target_mesh, "attributes", "snow_pack", 1)
+            .unwrap();
+        let wet = engine
+            .foreach_get_floats(target_mesh, "attributes", "snow_wet", 1)
+            .unwrap();
+        let stain = engine
+            .foreach_get_floats(target_mesh, "attributes", "snow_stain", 4)
+            .unwrap();
+        assert_eq!(pack, vec![0.25, 0.5, 0.9]);
+        assert_eq!(wet, vec![0.5, 0.75, 0.1]);
+        assert_eq!(stain, vec![0.1, 0.2, 0.3, 0.4, 0.2, 0.3, 0.4, 0.5, 0.3, 0.4, 0.5, 0.6]);
+
+        let cleared = SnowFrame {
+            frame: 1,
+            mesh: SnowMesh::default(),
+            air: Vec::new(),
+            contacts: Vec::new(),
+            cling: Vec::new(),
+        };
+        apply_snow_frame_to_engine(&mut engine, &spec, &cleared, None).unwrap();
+        assert_eq!(engine.pointcloud_point_count(object).unwrap(), 0);
+        assert!(engine.pointcloud_attribute_names(object).unwrap().is_empty());
+    }
+
 }

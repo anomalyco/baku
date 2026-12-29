@@ -129,7 +129,7 @@ fn cell_range(b: vec3<u32>, c: vec3<i32>) -> vec2<u32> {
 }
 
 const SPLAT: f32 = 65536.0;
-var<workgroup> blend: array<array<atomic<i32>, 5>, 512>; // offset * mass, mass, coverage
+var<workgroup> blend: array<array<atomic<i32>, 6>, 512>; // offset * mass, mass, coverage, damage * mass
 
 @compute @workgroup_size(128)
 fn splat(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
@@ -143,7 +143,7 @@ fn splat(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) 
       // Samples sit at half-cell steps from (0.5, 0.5, 0.5) in the block.
       let p = (local_of(place[n].xyz, b) - 0.5) * 2.0;
       let attr = bitcast<u32>(strain_b[n].w);
-      let size = mix(1.0, crumb_of(attr), smoothstep(0.3, 0.9, strain_a[n].w));
+      let size = mix(1.0, crumb_of(attr), smoothstep(0.08, 0.55, strain_a[n].w));
       let fill = max(fill_of(attr), 0.05) * size * size * size;
       let lo = max(vec3<i32>(ceil(p - 2.0 * SUPPORT)), vec3(0));
       let hi = min(vec3<i32>(floor(p + 2.0 * SUPPORT)), vec3(7));
@@ -161,6 +161,7 @@ fn splat(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) 
             atomicAdd(&blend[at][2], q.z);
             atomicAdd(&blend[at][3], q.w);
             atomicAdd(&blend[at][4], i32(round(w * SPLAT)));
+            atomicAdd(&blend[at][5], i32(round(clamp(strain_a[n].w, 0.0, 1.0) * w * fill * SPLAT)));
           }
         }
       }
@@ -178,7 +179,8 @@ fn splat(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) 
       let crumb = pow(clamp(w / (cover * SPLAT), 0.02, 1.7), 0.3333);
       phi = length(c) - RADIUS * mix(crumb, 1.0, smoothstep(1.0, 2.6, cover));
     }
-    rough[slot * 512u + i] = vec2(phi, cover);
+    let dmg = select(0.0, clamp(f32(atomicLoad(&blend[i][5])) / max(w, 1e-6), 0.0, 1.0), w > 0.5);
+    rough[slot * 512u + i] = vec2(phi, bitcast<f32>(pack2x16float(vec2(min(cover, 64.0), dmg))));
   }
 }
 
@@ -198,7 +200,7 @@ fn relax(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) 
     let near = atomicLoad(&bricks[page_of(b + (n >> vec3(3u)) - 1u, frame.pages.xyz)]);
     var v = vec2(AIR, 0.0);
     if ((near & INSIDE_BIT) != 0u) {
-      v = vec2(-RADIUS, 8.0);
+      v = vec2(-RADIUS, bitcast<f32>(pack2x16float(vec2(8.0, 0.0))));
     } else if (near != 0u && near <= brick_capacity()) {
       let l = n & vec3(7u);
       v = rough[(near - 1u) * 512u + l.x + 8u * (l.y + 8u * l.z)];
@@ -209,6 +211,9 @@ fn relax(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) 
   for (var i = li; i < 512u; i += WG) {
     let at = (i & 7u) + 1u + 10u * (((i >> 3u) & 7u) + 1u) + 100u * ((i >> 6u) + 1u);
     let own = padded[at];
+    let cd = unpack2x16float(bitcast<u32>(own.y));
+    let cover = cd.x;
+    let dmg = cd.y;
     var phi = own.x;
     if (abs(phi) < BAND) {
       var sum = 0.0;
@@ -218,7 +223,9 @@ fn relax(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) 
         sum += w * clamp(padded[at + o.x + 10u * o.y + 100u * o.z - 111u].x, -BAND, BAND);
       }
       let band_w = 1.0 - smoothstep(0.38, BAND, abs(phi));
-      phi = mix(phi, sum - SETTLE, 0.9 * band_w * smoothstep(0.7, 2.2, own.y));
+      let intact = 1.0 - smoothstep(0.06, 0.35, dmg);
+      let relax_w = mix(0.32, 0.9, intact);
+      phi = mix(phi, sum - SETTLE, relax_w * band_w * smoothstep(0.7, 2.2, cover));
     }
     field[slot * 512u + i] = phi;
   }
@@ -398,6 +405,7 @@ fn emit_vertices(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation
     let lo = max(vec3<i32>(floor(local - 0.5 - r_state)), vec3(-4));
     let hi = min(vec3<i32>(floor(local - 0.5 + r_state)), vec3(7));
     var state = vec3(0.0); // compaction, damage, wetness
+    var state_weight = 0.0;
     var speed = vec3(0.0);
     var weight = 0.0;
     var near = 0.0;
@@ -415,7 +423,9 @@ fn emit_vertices(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation
             let fill = max(fill_of(attr), 0.05);
             let w = cubic_bspline(sqrt(d2), inv_h_state) * fill;
             if (w <= 0.0) { continue; }
-            state += w * vec3(bitcast<f32>(place[n].w), strain_a[n].w, materials[attr & 255u].limits.y);
+            let ws = w * w;
+            state += ws * vec3(bitcast<f32>(place[n].w), strain_a[n].w, materials[attr & 255u].limits.y);
+            state_weight += ws;
             speed += w * motion[n].xyz;
             weight += w;
           }
@@ -423,13 +433,14 @@ fn emit_vertices(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation
       }
     }
     let inv = 1.0 / max(weight, 1e-6);
+    let state_inv = 1.0 / max(state_weight, 1e-6);
     let at_v = vertex_of(b, vec3<i32>(c));
     if (at_v >= arrayLength(&vertices)) { atomicOr(&totals[3], 1u); continue; }
     let world = frame.origin_dx.xyz + (vec3<f32>(b) * 4.0 + local) * frame.origin_dx.w;
     var out: Vertex;
     out.position = array<f32, 3>(world.x, world.y, world.z);
     out.normal = octahedral(normal);
-    out.surface = pack4x8unorm(vec4(clamp(state.x * inv, 0.0, 1.0), clamp(state.yz * inv, vec2(0.0), vec2(1.0)), clamp(1.0 - near / 24.0, 0.0, 1.0)));
+    out.surface = pack4x8unorm(vec4(clamp(state.x * state_inv, 0.0, 1.0), clamp(state.yz * state_inv, vec2(0.0), vec2(1.0)), clamp(1.0 - near / 24.0, 0.0, 1.0)));
     let vel = speed * inv;
     out.velocity = array<u32, 2>(pack2x16float(vel.xy), pack2x16float(vec2(vel.z, 0.0)));
     // Exact cube offset and low 7 bits of the owning block coordinate for

@@ -910,6 +910,7 @@ fn production_coupled_snow_arterial_blood_caches_and_playback() {
         snow_material: "",
         flake_material: "",
         powder_material: "",
+        contact_targets: &[],
     };
 
     let t_sim = Instant::now();

@@ -38,6 +38,7 @@ let post = s.cylinder("Post",0.08,2.4,16)?.at(0.0,0.0,1.2)?
 let cloud = post.instances_trs("Posts",[0.0,0.0,0.0, 2.0,0.0,0.0],[0.0,0.0,0.0, 0.0,0.0,1.5708],[1.0,0.75])?
 let _ = cloud.instance_ids([11u32,22u32])?
 let _ = cloud.instance_colors([1.0,0.2,0.1,1.0, 0.1,0.4,1.0,1.0])?
+let _ = cloud.instance_velocities([0.0,0.0,0.0, 0.4,0.0,0.0])?
 let dust_mat = s.material("Dust",baku.Pbr { base_color: [0.8,0.8,0.8] })?
 let dust = s.point_cloud("Dust",[0.0,0.0,0.5, 0.2,0.1,0.6],[0.05,0.02])?
 let _ = dust.mat(dust_mat)?

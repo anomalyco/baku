@@ -16,6 +16,12 @@ s.plane("Deck",5.0,3.0)?.mat(deck)?
 - `Pbr` exposes `aniso`, `sss`, `transmission`, `emission`, `emission_strength` and `thin_wall` (0/1). A closed volume absorbs per channel at `(1 − volume_absorption_color) × volume_absorption_density`. Scattering is `volume_scatter_color × volume_scatter_density`; both are per metre. Test thickness against a bright edge. An open interface has no reliable exit hit.
 - For simulated liquids start with [native optics](fluid.md). An explicit material replaces the whole layered look, including the rain alpha shader.
 
+## Snow look
+
+Use `let snow_mat = s.snow_look()?` for static snow banks, terrain and boughs so they match the simulated snow in one call. It shades the built-in `Snow.Look` graph: granular bright dry powder darkens, tightens and glosses as `snow_pack`/wetness rises, forming compacted, damp troughs, then slush/refrozen glaze. For a custom copy tweak brightness, relief or sparkle with `s.snow_look_ex(baku.SnowLookOptions { name: "Snow.Custom", tint: [1.0,1.0,1.0], grain: 1.0, grain_scale: 1.0, sparkle: 0.018, sparkle_intensity: 1.0, roughness_scale: 1.0, sss_scale: 1.0 })?`.
+
+Optional zero-default point attributes (static meshes stay crisp dry white snow without them): `snow_pack` (0..1 compaction, combined with `snow_state` red), `snow_wet` (0..1 damping), `snow_stain` (RGBA, or RGB with `snow_stain_fac`), `snow_grit` (0..1 dirt + bump), `snow_glaze` (color attribute, red channel = ice glaze coat). Random-Walk subsurface scattering is camera-ray gated (fast on diffuse bounces) with an icy blue radius.
+
 ## Raw pixels, UDIM and named UVs
 
 Images belong to a scene. Upload tightly packed, **top row first**, four components per pixel. Blood checks slice length before calling the ABI; the scene copies the pixels so the source slice can be reused. Cycles receives native pixels via the scene arena. Choose an OCIO space from the worker config (e.g. sRGB, Non-Color, Linear Rec.709, ACEScg). Alpha is straight, premul or none; none ignores the fourth channel.

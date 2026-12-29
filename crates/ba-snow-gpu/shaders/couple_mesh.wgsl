@@ -151,6 +151,7 @@ fn emit_vertices_coupled(
     let lo = max(vec3<i32>(floor(local - 0.5 - r_stain)), vec3(-4));
     let hi = min(vec3<i32>(floor(local - 0.5 + r_stain)), vec3(7));
     var state_cd = vec2(0.0);
+    var state_weight = 0.0;
     var speed = vec3(0.0);
     var weight = 0.0;
     var wet_sum = 0.0;
@@ -178,7 +179,9 @@ fn emit_vertices_coupled(
             if (d2 < r_state * r_state) {
               let w = cubic_bspline(sqrt(d2), inv_h_state) * fill;
               if (w > 0.0) {
-                state_cd += w * vec2(bitcast<f32>(place[n].w), max(strain_a[n].w, melt_v));
+                let ws = w * w;
+                state_cd += ws * vec2(bitcast<f32>(place[n].w), max(strain_a[n].w, melt_v));
+                state_weight += ws;
                 speed += w * motion[n].xyz;
                 weight += w;
               }
@@ -202,6 +205,7 @@ fn emit_vertices_coupled(
       }
     }
     let inv = 1.0 / max(weight, 1e-6);
+    let inv_state = 1.0 / max(state_weight, 1e-6);
     let inv_s = 1.0 / max(stain_w_sum, 1e-6);
     let at_v = vertex_of(b, vec3<i32>(c));
     if (at_v >= arrayLength(&vertices)) { atomicOr(&totals[3], 1u); continue; }
@@ -210,8 +214,8 @@ fn emit_vertices_coupled(
     out.position = array<f32, 3>(world.x, world.y, world.z);
     out.normal = octahedral(normal);
     out.surface = pack4x8unorm(vec4(
-      clamp(state_cd.x * inv, 0.0, 1.0),
-      clamp(state_cd.y * inv, 0.0, 1.0),
+      clamp(state_cd.x * inv_state, 0.0, 1.0),
+      clamp(state_cd.y * inv_state, 0.0, 1.0),
       clamp(wet_sum * inv_s, 0.0, 1.0),
       clamp(1.0 - near / 24.0, 0.0, 1.0),
     ));

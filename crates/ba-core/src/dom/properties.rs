@@ -1235,6 +1235,44 @@ fn object_basis_matrix(v: Record<'_>, with_deltas: bool) -> Mat4 {
     Mat4::from_mat3_translation(scaled, Vec3::from_array(loc))
 }
 
+fn object_parent_inverse(v: Record<'_>) -> Mat4 {
+    if v.ptr("parent") != 0 && v.field("parentinv").is_some() {
+        let values = v.floats::<16>("parentinv");
+        if values == [0.0; 16] {
+            Mat4::IDENTITY
+        } else {
+            Mat4::from_cols_array(&values)
+        }
+    } else {
+        Mat4::IDENTITY
+    }
+}
+
+fn object_parent_world(v: Record<'_>) -> Option<Mat4> {
+    let mut chain = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut node = v;
+    let mut world = loop {
+        if !seen.insert(node.old()) {
+            return None;
+        }
+        let local = object_basis_matrix(node, true);
+        let parent = node.ptr("parent");
+        if parent == 0 || parent == node.old() {
+            break local;
+        }
+        let Some(parent_value) = node.follow("parent").filter(|p| p.ty() == "Object") else {
+            break local;
+        };
+        chain.push((local, object_parent_inverse(node)));
+        node = parent_value;
+    };
+    for (local, parent_inverse) in chain.into_iter().rev() {
+        world = world * parent_inverse * local;
+    }
+    world.is_finite().then_some(world)
+}
+
 fn decompose_object_matrix(
     object: Record<'_>,
     local: &Mat4,
@@ -2161,11 +2199,21 @@ impl NativeEngine {
                         a[7], a[11], 1.
                     ]));
                 }
+                if let Some(m) = self.document().object_world(h.old()) {
+                    return Ok(json!(m.as_flattened()));
+                }
+                let frame = self.frame() as f32 + self.subframe();
+                if let Ok(mut sampled) = self.sample_world_matrices(&[h], &[frame])
+                    && let Some(Some(frames)) = sampled.pop()
+                    && let Some(m) = frames.into_iter().next()
+                    && m.is_finite()
+                {
+                    return Ok(json!(m.to_cols_array()));
+                }
                 return Ok(json!(
-                    self.document()
-                        .object_world(h.old())
+                    object_parent_world(v)
                         .ok_or_else(|| ShimError::missing("object world"))?
-                        .as_flattened()
+                        .to_cols_array()
                 ));
             }
             (Kind::Object, "matrix_basis") => {

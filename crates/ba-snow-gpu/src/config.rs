@@ -267,6 +267,8 @@ pub struct SnowCollider {
     /// feedback on mesh/deforming-mesh solids. Enabled automatically for
     /// [`ColliderShape::DeformingMesh`]; off by default for static/rigid solids.
     pub track_contact: bool,
+    /// Share of snow that clings to this surface, 0..1. Zero disables clinging.
+    pub cling: f32,
 }
 
 impl SnowCollider {
@@ -289,6 +291,7 @@ impl SnowCollider {
             adhesion: 60.0,
             shell: 0.0,
             track_contact,
+            cling: 0.0,
         }
     }
 
@@ -310,6 +313,14 @@ impl SnowCollider {
 
     pub fn track_contact(mut self, enabled: bool) -> Self {
         self.track_contact = enabled;
+        self
+    }
+
+    pub fn cling(mut self, amount: f32) -> Self {
+        self.cling = amount;
+        if amount > 0.0 {
+            self.track_contact = true;
+        }
         self
     }
 
@@ -613,8 +624,10 @@ impl SnowConfig {
                 && c.adhesion >= 0.0)
                 || !c.shell.is_finite()
                 || c.shell < 0.0
+                || !c.cling.is_finite()
+                || c.cling < 0.0
             {
-                return bad("collider friction, adhesion and shell must be zero or more");
+                return bad("collider friction, adhesion, shell and cling must be zero or more");
             }
         }
         Ok(())

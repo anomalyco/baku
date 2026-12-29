@@ -9,6 +9,7 @@
 pub mod air;
 pub mod bake_maps;
 pub mod cache;
+pub mod cling;
 pub mod config;
 pub mod coupling;
 pub mod cover;
@@ -25,6 +26,7 @@ mod wind;
 
 pub use air::{PowderConfig, SnowfallConfig, WindConfig};
 pub use config::{SnowCollider, SnowConfig, SnowMaterial};
+pub use cling::ClingTracker;
 pub use coupling::{
     AUTO_LIQUID_TEMP_C, CoupledStepper, CouplingStats, SnowLiquidCoupling, derive_liquid_temp_c,
     derive_specific_heat, derive_stain_color, overlap_bounds,
@@ -61,6 +63,11 @@ pub fn revision() -> [u8; 32] {
         include_str!("mesh_refine.rs"),
         include_str!("mesher.rs"),
         include_str!("coupling.rs"),
+        include_str!("cling.rs"),
+        include_str!("sdf.rs"),
+        include_str!("session.rs"),
+        include_str!("config.rs"),
+        include_str!("types.rs"),
         include_str!("solver.rs"),
     ] {
         hash.update(shader.as_bytes());
