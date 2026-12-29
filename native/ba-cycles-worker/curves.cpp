@@ -213,4 +213,87 @@ void sync_particle_pointcloud(Scene &scene, Reader &r, PointCloud *&pc, Shader *
   }
 }
 
+void sync_native_pointcloud(Scene &scene, Reader &r, PointCloud *&pc, Shader *shader, bool rebuild,
+                            bool shader_changed, uint32_t flags, uint32_t points)
+{
+  require(points && points <= INT32_MAX, "invalid native pointcloud count");
+  require(!(flags & ~3u), "invalid native pointcloud flags");
+  if (!pc)
+    pc = scene.create_node<PointCloud>();
+  if (rebuild) {
+    pc->clear(true);
+    pc->resize(int(points));
+    auto *p = pc->get_position_for_write();
+    auto *rad = pc->get_radius_for_write();
+    int *sh = pc->get_shader().data();
+    for (uint32_t i = 0; i < points; ++i) {
+      const float x = r.f32(), y = r.f32(), z = r.f32(), radius = r.f32();
+      require(std::isfinite(x) && std::isfinite(y) && std::isfinite(z) && std::isfinite(radius) &&
+                  radius >= 0,
+              "invalid native pointcloud point");
+      p[i] = make_float3(x, y, z);
+      rad[i] = radius;
+      sh[i] = 0;
+    }
+    auto *random = pc->attributes.add(ATTR_STD_POINT_RANDOM)->data_for_write<float>();
+    if (flags & 2) {
+      for (uint32_t i = 0; i < points; ++i) {
+        const float value = r.f32();
+        require(std::isfinite(value), "invalid native pointcloud random value");
+        random[i] = value;
+      }
+    } else {
+      for (uint32_t i = 0; i < points; ++i)
+        random[i] = hash_uint2_to_float(i, 0);
+    }
+    const auto attr_count = r.u32();
+    for (uint32_t a = 0; a < attr_count; ++a) {
+      const auto name = r.text();
+      require(!name.empty(), "invalid native pointcloud attribute name");
+      const auto components = r.u32();
+      require(components == 1 || components == 3 || components == 4,
+              "invalid native pointcloud attribute width");
+      const auto type = components == 1 ? TypeFloat : components == 3 ? TypeVector : TypeRGBA;
+      auto *attr =
+          pc->attributes.add(ustring(("ba:" + name).c_str()), type, ATTR_ELEMENT_VERTEX);
+      if (components == 1) {
+        auto *data = attr->data_for_write<float>();
+        for (uint32_t i = 0; i < points; ++i) {
+          const float value = r.f32();
+          require(std::isfinite(value), "invalid native pointcloud attribute value");
+          data[i] = value;
+        }
+      } else if (components == 3) {
+        auto *data = attr->data_for_write<packed_float3>();
+        for (uint32_t i = 0; i < points; ++i) {
+          const float x = r.f32(), y = r.f32(), z = r.f32();
+          require(std::isfinite(x) && std::isfinite(y) && std::isfinite(z),
+                  "invalid native pointcloud attribute value");
+          data[i] = make_float3(x, y, z);
+        }
+      } else {
+        auto *data = attr->data_for_write<float4>();
+        for (uint32_t i = 0; i < points; ++i) {
+          const float x = r.f32(), y = r.f32(), z = r.f32(), w = r.f32();
+          require(std::isfinite(x) && std::isfinite(y) && std::isfinite(z) &&
+                      std::isfinite(w),
+                  "invalid native pointcloud attribute value");
+          data[i] = make_float4(x, y, z, w);
+        }
+      }
+    }
+    r.end();
+    pc->tag_position_modified();
+    pc->tag_radius_modified();
+    pc->tag_update(&scene, true);
+  }
+  if (rebuild || shader_changed) {
+    shader->tag_used(&scene);
+    ccl::array<Node *> shaders;
+    shaders.push_back_slow(shader);
+    pc->set_used_shaders(shaders);
+    pc->tag_update(&scene, false);
+  }
+}
+
 } // namespace ba

@@ -21,6 +21,7 @@ pub(crate) mod light_cam;
 pub(crate) mod mesh_ops;
 pub(crate) mod object_ops;
 pub(crate) mod overlay;
+pub(crate) mod pointcloud_ops;
 pub(crate) mod scene_ops;
 pub(crate) mod shader_ops;
 mod rigs;

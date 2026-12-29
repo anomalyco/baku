@@ -111,6 +111,79 @@ pub fn Scene.curves_shape(s: Scene, shape: u32, subdivisions: u32) needs { Baku 
     expect_ok(Baku.curves_shape(s.handle,shape,subdivisions))?
 }
 
+/// Build an instance cloud from one prototype mesh and packed row-major 3x4 affine transforms (12 floats each).
+pub fn Obj.instances(o: Obj, name: str, transforms: [f32]) -> Obj needs { Baku } fails { BaError } {
+    if transforms.len % 12u64 != 0u64 { fail BaError { status: BA_INVALID_ARGUMENT } }
+    let id = 0u32
+    provide { std.mem.Arena } {
+        expect_ok(Baku.instances(o.scene.handle,cstr(name)?,o.id,transforms,std.ffi.CSize.from_u64(transforms.len / 12u64),mut id))?
+    }
+    Obj { scene: o.scene, id }
+}
+/// Build an instance cloud around prototype mesh `prototype` in the same scene.
+pub fn Scene.instances(s: Scene, name: str, prototype: Obj, transforms: [f32]) -> Obj needs { Baku } fails { BaError } {
+    same(s, prototype.scene)?
+    prototype.instances(name, transforms)?
+}
+/// Place instances at packed xyz positions with identity rotation and unit scale.
+pub fn Obj.instances_at(o: Obj, name: str, positions: [f32]) -> Obj needs { Baku } fails { BaError } {
+    if positions.len % 3u64 != 0u64 { fail BaError { status: BA_INVALID_ARGUMENT } }
+    o.instances_trs(name, positions, [], [])?
+}
+/// Place instances from packed xyz positions, optional XYZ Euler radians (3*N), and optional scales (N uniform or 3*N xyz).
+pub fn Obj.instances_trs(o: Obj, name: str, positions: [f32], rotations: [f32], scales: [f32]) -> Obj needs { Baku } fails { BaError } {
+    if positions.len % 3u64 != 0u64 { fail BaError { status: BA_INVALID_ARGUMENT } }
+    let count: u64 = positions.len / 3u64
+    if !rotations.is_empty() && rotations.len != count * 3u64 { fail BaError { status: BA_INVALID_ARGUMENT } }
+    if !scales.is_empty() && scales.len != count && scales.len != count * 3u64 { fail BaError { status: BA_INVALID_ARGUMENT } }
+    let rotations_opt: Option<[f32]> = if rotations.is_empty() { .None } else { .Some { value: rotations } }
+    let scales_opt: Option<[f32]> = if scales.is_empty() { .None } else { .Some { value: scales } }
+    let scale_stride: u32 = if scales.is_empty() { 0u32 } else if scales.len == count { 1u32 } else { 3u32 }
+    let id = 0u32
+    provide { std.mem.Arena } {
+        expect_ok(Baku.instances_trs(o.scene.handle,cstr(name)?,o.id,positions,rotations_opt,0u32,scales_opt,scale_stride,std.ffi.CSize.from_u64(count),mut id))?
+    }
+    Obj { scene: o.scene, id }
+}
+/// Place instances from packed xyz positions, optional xyzw quaternions (4*N), and optional scales (N uniform or 3*N xyz).
+pub fn Obj.instances_quat(o: Obj, name: str, positions: [f32], quats: [f32], scales: [f32]) -> Obj needs { Baku } fails { BaError } {
+    if positions.len % 3u64 != 0u64 { fail BaError { status: BA_INVALID_ARGUMENT } }
+    let count: u64 = positions.len / 3u64
+    if !quats.is_empty() && quats.len != count * 4u64 { fail BaError { status: BA_INVALID_ARGUMENT } }
+    if !scales.is_empty() && scales.len != count && scales.len != count * 3u64 { fail BaError { status: BA_INVALID_ARGUMENT } }
+    let quats_opt: Option<[f32]> = if quats.is_empty() { .None } else { .Some { value: quats } }
+    let scales_opt: Option<[f32]> = if scales.is_empty() { .None } else { .Some { value: scales } }
+    let scale_stride: u32 = if scales.is_empty() { 0u32 } else if scales.len == count { 1u32 } else { 3u32 }
+    let id = 0u32
+    provide { std.mem.Arena } {
+        expect_ok(Baku.instances_trs(o.scene.handle,cstr(name)?,o.id,positions,quats_opt,1u32,scales_opt,scale_stride,std.ffi.CSize.from_u64(count),mut id))?
+    }
+    Obj { scene: o.scene, id }
+}
+/// Set one random id per instance on an instance cloud.
+pub fn Obj.instance_ids(o: Obj, ids: [u32]) -> Obj needs { Baku } fails { BaError } {
+    expect_ok(Baku.object_set_instance_ids(o.scene.handle,o.id,ids,std.ffi.CSize.from_u64(ids.len)))?
+    o
+}
+/// Set linear RGBA color per instance on an instance cloud.
+pub fn Obj.instance_colors(o: Obj, rgba: [f32]) -> Obj needs { Baku } fails { BaError } {
+    o.attribute("color", .Point, 4u32, rgba)?
+}
+/// Set local-space velocity per instance on an instance cloud.
+pub fn Obj.instance_velocities(o: Obj, velocities: [f32]) -> Obj needs { Baku } fails { BaError } {
+    o.attribute("velocity", .Point, 3u32, velocities)?
+}
+/// Build a native point cloud with packed xyz positions and one radius per point.
+pub fn Scene.point_cloud(s: Scene, name: str, positions: [f32], radii: [f32]) -> Obj needs { Baku } fails { BaError } {
+    if positions.len != radii.len * 3u64 { fail BaError { status: BA_INVALID_ARGUMENT } }
+    let id = 0u32
+    provide { std.mem.Arena } {
+        expect_ok(Baku.point_cloud(s.handle,cstr(name)?,positions,radii,std.ffi.CSize.from_u64(radii.len),mut id))?
+    }
+    Obj { scene: s, id }
+}
+
+
 @repr(C) pub struct Cloth {
     pub frames: u32
     pub fps: f32 = 24.0

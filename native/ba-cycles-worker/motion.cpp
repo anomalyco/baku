@@ -166,6 +166,17 @@ static void set_object_motion(Scene &scene, Object *obj, ccl::array<Transform> t
   obj->tag_update(&scene);
 }
 
+ccl::array<Transform> motion_poses(Store &store, Hash h, Shutter s)
+{
+  return poses(store, h, s, false);
+}
+
+ccl::array<Transform> asset_motion_poses(const std::vector<float> &times,
+                                         const std::vector<Matrix> &samples, Shutter s)
+{
+  return asset_poses(times, samples, s, false);
+}
+
 void sync_motion(Scene &scene, Object *obj, Store &store, Hash h, Shutter s)
 {
   set_object_motion(scene, obj, poses(store, h, s, false));

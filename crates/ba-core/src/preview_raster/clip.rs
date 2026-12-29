@@ -2,9 +2,9 @@
 //! and triangle setup into deterministic [`TriChunk`]s.
 use super::draw::{TileGrid, TriChunk};
 use super::scene::{
-    Instance, PreparedScene, TRI_SMOOTH, TRI_WIRE_0, TRI_WIRE_1, TRI_WIRE_2, TRI_WIRE_ALL,
-    bmesh_view_smooth_normals_validated, face_area, ngon_tri_wire_flags, quad_flip,
-    validate_edges, validate_face,
+    PreparedMesh, PreparedScene, TRI_SMOOTH, TRI_WIRE_0, TRI_WIRE_1, TRI_WIRE_2, TRI_WIRE_ALL,
+    affine_row_major_to_mat4, bmesh_view_smooth_normals_validated, face_area, ngon_tri_wire_flags,
+    quad_flip, validate_edges, validate_face,
 };
 use super::{Preset, Settings, Shading, View};
 use crate::bmesh::{Face, Mesh};
@@ -317,21 +317,22 @@ fn normal_matrix(local_to_view: Mat4, flipped: bool) -> (Mat3, bool) {
 }
 
 fn prepare_instance(
-    inst: &Instance,
+    mesh: &PreparedMesh,
+    transform: Mat4,
+    flipped: bool,
     view: &View,
     s: &Settings,
     grid: TileGrid,
     out_chunks: &mut Vec<TriChunk>,
 ) -> Result<()> {
-    let mesh = &*inst.mesh;
     if mesh.positions.is_empty() || mesh.indices.is_empty() {
         return Ok(());
     }
-    let is_identity = inst.transform == Mat4::IDENTITY;
+    let is_identity = transform == Mat4::IDENTITY;
     let local_to_view = if is_identity {
         view.world_to_view
     } else {
-        view.world_to_view * inst.transform
+        view.world_to_view * transform
     };
     ensure!(local_to_view.is_finite(), "projection overflow");
 
@@ -343,10 +344,10 @@ fn prepare_instance(
         s.shading == Shading::Smooth || (s.shading != Shading::Flat && mesh.has_smooth);
     let need_flat = s.shading == Shading::Flat || (s.shading != Shading::Smooth && mesh.has_flat);
 
-    let (nm, nm_unit) = if is_identity && !inst.flipped {
+    let (nm, nm_unit) = if is_identity && !flipped {
         (Mat3::from_mat4(view.world_to_view), true)
     } else {
-        normal_matrix(local_to_view, inst.flipped)
+        normal_matrix(local_to_view, flipped)
     };
 
     let n_verts = mesh.positions.len();
@@ -506,24 +507,50 @@ pub(super) fn prepare_scene(
     sample_w: usize,
     sample_h: usize,
 ) -> Result<(Vec<TriChunk>, TileGrid)> {
+    let chunk_count = |mesh: &PreparedMesh| {
+        let n = mesh.indices.len();
+        if n == 0 {
+            0usize
+        } else if n >= PAR_TRI_THRESHOLD {
+            n.div_ceil(TRI_CHUNK_SIZE)
+        } else {
+            1
+        }
+    };
     let est_chunks: usize = scene
         .instances
         .iter()
-        .map(|inst| {
-            let n = inst.mesh.indices.len();
-            if n == 0 {
-                0
-            } else if n >= PAR_TRI_THRESHOLD {
-                n.div_ceil(TRI_CHUNK_SIZE)
-            } else {
-                1
-            }
-        })
-        .sum();
+        .map(|inst| chunk_count(&inst.mesh))
+        .sum::<usize>()
+        .saturating_add(
+            scene
+                .instance_clouds
+                .iter()
+                .map(|cloud| chunk_count(&cloud.mesh).saturating_mul(cloud.transforms.len()))
+                .sum::<usize>(),
+        );
     let grid = TileGrid::new(sample_w, sample_h, est_chunks);
     let mut chunks = Vec::with_capacity(est_chunks);
     for inst in &scene.instances {
-        prepare_instance(inst, view, s, grid, &mut chunks)?;
+        prepare_instance(
+            &inst.mesh,
+            inst.transform,
+            inst.flipped,
+            view,
+            s,
+            grid,
+            &mut chunks,
+        )?;
+    }
+    for cloud in &scene.instance_clouds {
+        if cloud.transforms.is_empty() {
+            continue;
+        }
+        for m in &cloud.transforms {
+            let transform = cloud.parent * affine_row_major_to_mat4(m);
+            let flipped = Mat3::from_mat4(transform).determinant() < 0.0;
+            prepare_instance(&cloud.mesh, transform, flipped, view, s, grid, &mut chunks)?;
+        }
     }
     Ok((chunks, grid))
 }

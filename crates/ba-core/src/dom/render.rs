@@ -339,6 +339,28 @@ fn affine_to_mat4(a: &[f32; 12]) -> Mat4 {
     )
 }
 
+fn decode_f32_le_rows<const N: usize>(bytes: &[u8]) -> Vec<[f32; N]> {
+    bytes
+        .chunks_exact(N * 4)
+        .map(|row| {
+            std::array::from_fn(|i| {
+                let o = i * 4;
+                f32::from_le_bytes([row[o], row[o + 1], row[o + 2], row[o + 3]])
+            })
+        })
+        .collect()
+}
+
+fn decode_f32_le_values(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .copied()
+        .map(f32::from_le_bytes)
+        .collect()
+}
+
 fn decode_bsg_positions(raw: &[[u8; 12]]) -> Vec<[f32; 3]> {
     use rayon::prelude::*;
     let decode = |row: &[u8; 12]| -> [f32; 3] {
@@ -416,6 +438,60 @@ fn build_prepared_mesh(
         .map_err(|e| ShimError::value(e.to_string()))
 }
 
+fn cached_preview_mesh(
+    snapshot: &Snapshot,
+    mesh_entity: &ba_scene_graph::Entity,
+    geometry: ba_scene_graph::Id,
+    poly_map: Option<&crate::blend_bridge::PreviewPolygonMap>,
+    cache: &Mutex<PreviewMeshCache>,
+    frame_gen: u64,
+    is_vol: &mut impl FnMut(ba_scene_graph::Id) -> bool,
+) -> Result<Option<Arc<preview_raster::PreparedMesh>>> {
+    let Some(view) = snapshot.mesh_view(geometry) else {
+        return Ok(None);
+    };
+    if view.positions.is_empty() || view.indices.is_empty() {
+        return Ok(None);
+    }
+    let slots = entity_slot_ids(snapshot, mesh_entity, view.slots);
+    let slot_volume: Vec<bool> = slots.iter().map(|&id| is_vol(id)).collect();
+    if !slot_volume.is_empty() && slot_volume.iter().all(|&v| v) {
+        return Ok(None);
+    }
+    let poly_arc = poly_map
+        .and_then(|m| m.get(&geometry))
+        .filter(|p| p.vertex_count == view.positions.len() && p.face_offsets.len() >= 2);
+    let (key, cached) = {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        let poly_digest = poly_arc.map(|p| guard.poly_digest(p, frame_gen));
+        let key = preview_mesh_key(&view.record, &slot_volume, poly_digest.as_ref());
+        let hit = guard.get(key, frame_gen);
+        (key, hit)
+    };
+    let mesh = match cached {
+        Some(m) => m,
+        None => {
+            let built = Arc::new(build_prepared_mesh(
+                key,
+                &view,
+                poly_arc.map(Arc::as_ref),
+                &slot_volume,
+                slots.len(),
+            )?);
+            cache.lock().unwrap_or_else(|e| e.into_inner()).insert(
+                key,
+                Arc::clone(&built),
+                frame_gen,
+            );
+            built
+        }
+    };
+    if mesh.indices.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(mesh))
+}
+
 fn preview_scene_with_sidecar(
     snapshot: &Snapshot,
     sidecar: Option<&crate::blend_bridge::BlendSidecar>,
@@ -437,51 +513,20 @@ fn preview_scene_with_sidecar(
         if entity.visibility & 1 == 0 || entity.geometry == [0; 16] {
             continue;
         }
-        let Some(view) = snapshot.mesh_view(entity.geometry) else {
+        let Some(mesh) = cached_preview_mesh(
+            snapshot,
+            &entity,
+            entity.geometry,
+            poly_map.as_ref(),
+            cache,
+            frame_gen,
+            &mut is_vol,
+        )?
+        else {
             continue;
         };
-        if view.positions.is_empty() || view.indices.is_empty() {
-            continue;
-        }
-        let slots = entity_slot_ids(snapshot, &entity, view.slots);
-        let slot_volume: Vec<bool> = slots.iter().map(|&id| is_vol(id)).collect();
-        if !slot_volume.is_empty() && slot_volume.iter().all(|&v| v) {
-            continue;
-        }
         if !entity.transform.iter().all(|v| v.is_finite()) {
             return Err(ShimError::value("non-finite BSG1 mesh position"));
-        }
-        let poly_arc = poly_map
-            .as_ref()
-            .and_then(|m| m.get(&entity.geometry))
-            .filter(|p| p.vertex_count == view.positions.len() && p.face_offsets.len() >= 2);
-
-        let (key, cached) = {
-            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-            let poly_digest = poly_arc.map(|p| guard.poly_digest(p, frame_gen));
-            let key = preview_mesh_key(&view.record, &slot_volume, poly_digest.as_ref());
-            let hit = guard.get(key, frame_gen);
-            (key, hit)
-        };
-        let mesh = match cached {
-            Some(m) => m,
-            None => {
-                let built = Arc::new(build_prepared_mesh(
-                    key,
-                    &view,
-                    poly_arc.map(Arc::as_ref),
-                    &slot_volume,
-                    slots.len(),
-                )?);
-                cache
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(key, Arc::clone(&built), frame_gen);
-                built
-            }
-        };
-        if mesh.indices.is_empty() {
-            continue;
         }
         let columns = affine_columns(&entity.transform);
         let flipped = columns[0].dot(columns[1].cross(columns[2])) < 0.0;
@@ -491,6 +536,116 @@ fn preview_scene_with_sidecar(
             flipped,
         });
     }
+
+    use crate::blend_bridge::pointcloud_instances::{decode_bainst01, decode_bapcld02};
+    for asset_id in crate::scene::ids(snapshot, snapshot.root_record().assets) {
+        let Some(data) = snapshot.asset(asset_id) else {
+            continue;
+        };
+        if data.starts_with(b"BAINST01") {
+            let Some(cloud) = decode_bainst01(data) else {
+                continue;
+            };
+            let Some(entity) = snapshot.entity(cloud.entity) else {
+                continue;
+            };
+            if entity.visibility & 1 == 0 {
+                continue;
+            }
+            if !entity.transform.iter().all(|v| v.is_finite()) {
+                return Err(ShimError::value("non-finite BSG1 mesh position"));
+            }
+            let Some(mesh) = cached_preview_mesh(
+                snapshot,
+                &entity,
+                cloud.geometry,
+                poly_map.as_ref(),
+                cache,
+                frame_gen,
+                &mut is_vol,
+            )?
+            else {
+                continue;
+            };
+            let transforms = decode_f32_le_rows::<12>(cloud.transforms_le);
+            if transforms.len() != cloud.count {
+                continue;
+            }
+            if transforms.iter().flatten().any(|v| !v.is_finite()) {
+                return Err(ShimError::value("non-finite instance transform"));
+            }
+            if transforms.is_empty() {
+                continue;
+            }
+            let colors = cloud.colors_le.map(decode_f32_le_rows::<4>);
+            if colors.as_ref().is_some_and(|c| c.len() != cloud.count) {
+                continue;
+            }
+            scene.instance_clouds.push(preview_raster::InstanceCloud {
+                mesh,
+                parent: affine_to_mat4(&entity.transform),
+                transforms,
+                colors,
+            });
+        } else if data.starts_with(b"BAPCLD02") {
+            let Some(pc) = decode_bapcld02(data) else {
+                continue;
+            };
+            let Some(entity) = snapshot.entity(pc.entity) else {
+                continue;
+            };
+            if entity.visibility & 1 == 0 || is_vol(pc.material) {
+                continue;
+            }
+            if !entity.transform.iter().all(|v| v.is_finite()) {
+                return Err(ShimError::value("non-finite BSG1 mesh position"));
+            }
+            let points = decode_f32_le_rows::<4>(pc.points_le);
+            if points.len() != pc.count {
+                continue;
+            }
+            if points.iter().flatten().any(|v| !v.is_finite()) {
+                return Err(ShimError::value("non-finite point cloud point"));
+            }
+            let color_attr = pc
+                .attrs
+                .iter()
+                .find(|a| a.name == "color" && matches!(a.components, 3 | 4));
+            let color_values = color_attr.and_then(|attr| {
+                let values = decode_f32_le_values(attr.values_le);
+                let comps = attr.components as usize;
+                (values.len() >= comps * pc.count).then_some((comps, values))
+            });
+            let mut transforms: Vec<[f32; 12]> = Vec::new();
+            let mut colors: Option<Vec<[f32; 4]>> = color_values.as_ref().map(|_| Vec::new());
+            for (i, &[x, y, z, r]) in points.iter().enumerate() {
+                if r <= 0.0 {
+                    continue;
+                }
+                transforms.push([r, 0.0, 0.0, x, 0.0, r, 0.0, y, 0.0, 0.0, r, z]);
+                if let (Some((comps, values)), Some(colors)) = (&color_values, &mut colors) {
+                    let base = i * *comps;
+                    let alpha = if *comps == 4 { values[base + 3] } else { 1.0 };
+                    colors.push([values[base], values[base + 1], values[base + 2], alpha]);
+                }
+            }
+            if transforms.is_empty() {
+                continue;
+            }
+            let parent = if pc.flags & 1 != 0 {
+                Mat4::IDENTITY
+            } else {
+                affine_to_mat4(&entity.transform)
+            };
+            scene.instance_clouds.push(preview_raster::InstanceCloud {
+                mesh: preview_raster::unit_octahedron_mesh(),
+                parent,
+                transforms,
+                colors,
+            });
+        }
+    }
+
     cache
         .lock()
         .unwrap_or_else(|e| e.into_inner())

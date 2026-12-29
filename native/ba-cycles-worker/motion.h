@@ -2,6 +2,9 @@
 
 #include "bsg_reader.h"
 
+#include "util/array.h"
+#include "util/transform.h"
+
 #include <cstdint>
 #include <vector>
 
@@ -24,6 +27,10 @@ struct Shutter {
 void sync_shutter(ccl::Scene &scene, Shutter shutter);
 void sync_motion(ccl::Scene &scene, ccl::Object *object, Store &store, Hash motion,
                  Shutter shutter);
+ccl::array<ccl::Transform> motion_poses(Store &store, Hash motion, Shutter shutter);
+ccl::array<ccl::Transform> asset_motion_poses(const std::vector<float> &times,
+                                              const std::vector<Matrix> &samples,
+                                              Shutter shutter);
 void sync_camera_motion(ccl::Scene &scene, Store &store, Hash motion, Shutter shutter);
 void sync_deform(ccl::Scene &scene, ccl::Mesh *mesh, Store &store, Hash deform, uint32_t vertices,
                  Shutter shutter, bool changed);

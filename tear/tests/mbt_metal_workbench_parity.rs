@@ -254,7 +254,10 @@ fn build_rich_scene() -> PreparedScene {
         instance(near, Mat4::from_translation(Vec3::new(0.1, 0.55, 1.65))),
         instance(far, Mat4::from_translation(Vec3::new(-0.15, 0.15, -1.2))),
     ];
-    let scene = PreparedScene { instances };
+    let scene = PreparedScene {
+        instances,
+        ..Default::default()
+    };
     assert!(
         scene.triangle_count() >= 9_000,
         "rich scene unexpectedly small: {} tris",
@@ -292,12 +295,15 @@ fn build_occlusion_scenes() -> OcclusionScenes {
     OcclusionScenes {
         near_only: PreparedScene {
             instances: vec![instance(near_mesh.clone(), near_t)],
+            ..Default::default()
         },
         far_only: PreparedScene {
             instances: vec![instance(far_mesh.clone(), far_t)],
+            ..Default::default()
         },
         combined: PreparedScene {
             instances: vec![instance(near_mesh, near_t), instance(far_mesh, far_t)],
+            ..Default::default()
         },
     }
 }
@@ -330,7 +336,10 @@ fn build_dense_scene() -> PreparedScene {
         ),
         instance(mesh, Mat4::from_translation(Vec3::new(1.9, -0.1, 0.1))),
     ];
-    let scene = PreparedScene { instances };
+    let scene = PreparedScene {
+        instances,
+        ..Default::default()
+    };
     assert!(
         scene.triangle_count() >= 50_000,
         "dense scene must have >=50k triangles, got {}",

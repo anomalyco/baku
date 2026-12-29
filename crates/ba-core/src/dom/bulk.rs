@@ -182,6 +182,14 @@ fn put_f32(endian: Endian, dst: &mut [u8], value: f32) {
     put_i32(endian, dst, value.to_bits() as i32);
 }
 
+fn push_f32(endian: Endian, dst: &mut Vec<u8>, value: f32) {
+    let bytes = match endian {
+        Endian::Little => value.to_le_bytes(),
+        Endian::Big => value.to_be_bytes(),
+    };
+    dst.extend_from_slice(&bytes);
+}
+
 fn put_ptr(endian: Endian, pointer_size: usize, dst: &mut [u8], value: u64) -> Result<()> {
     match pointer_size {
         4 => {
@@ -625,7 +633,11 @@ fn newell_polygon_vec(positions: &[f32], verts: &[i32]) -> Result<[f64; 3]> {
     Ok(sum)
 }
 
-fn read_polygon_normals(mesh: Value<'_>, attrs: &[AttrInfo], counts: &MeshCounts) -> Result<Vec<f32>> {
+fn read_polygon_normals(
+    mesh: Value<'_>,
+    attrs: &[AttrInfo],
+    counts: &MeshCounts,
+) -> Result<Vec<f32>> {
     if counts.faces == 0 {
         return Ok(Vec::new());
     }
@@ -634,8 +646,10 @@ fn read_polygon_normals(mesh: Value<'_>, attrs: &[AttrInfo], counts: &MeshCounts
     let offsets = read_face_offsets(mesh, counts.faces)?;
     let mut out = Vec::with_capacity(counts.faces * 3);
     for pair in offsets.windows(2) {
-        let start = usize::try_from(pair[0]).map_err(|_| ShimError::invalid("negative face offset"))?;
-        let end = usize::try_from(pair[1]).map_err(|_| ShimError::invalid("negative face offset"))?;
+        let start =
+            usize::try_from(pair[0]).map_err(|_| ShimError::invalid("negative face offset"))?;
+        let end =
+            usize::try_from(pair[1]).map_err(|_| ShimError::invalid("negative face offset"))?;
         let verts = corners
             .get(start..end)
             .ok_or_else(|| ShimError::invalid("face offset outside corners"))?;
@@ -652,7 +666,11 @@ fn read_polygon_normals(mesh: Value<'_>, attrs: &[AttrInfo], counts: &MeshCounts
     Ok(out)
 }
 
-fn read_polygon_centers(mesh: Value<'_>, attrs: &[AttrInfo], counts: &MeshCounts) -> Result<Vec<f32>> {
+fn read_polygon_centers(
+    mesh: Value<'_>,
+    attrs: &[AttrInfo],
+    counts: &MeshCounts,
+) -> Result<Vec<f32>> {
     if counts.faces == 0 {
         return Ok(Vec::new());
     }
@@ -662,8 +680,10 @@ fn read_polygon_centers(mesh: Value<'_>, attrs: &[AttrInfo], counts: &MeshCounts
     let offsets = read_face_offsets(mesh, counts.faces)?;
     let mut out = Vec::with_capacity(counts.faces * 3);
     for pair in offsets.windows(2) {
-        let start = usize::try_from(pair[0]).map_err(|_| ShimError::invalid("negative face offset"))?;
-        let end = usize::try_from(pair[1]).map_err(|_| ShimError::invalid("negative face offset"))?;
+        let start =
+            usize::try_from(pair[0]).map_err(|_| ShimError::invalid("negative face offset"))?;
+        let end =
+            usize::try_from(pair[1]).map_err(|_| ShimError::invalid("negative face offset"))?;
         let verts = corners
             .get(start..end)
             .ok_or_else(|| ShimError::invalid("face offset outside corners"))?;
@@ -689,7 +709,11 @@ fn read_polygon_centers(mesh: Value<'_>, attrs: &[AttrInfo], counts: &MeshCounts
     Ok(out)
 }
 
-fn read_polygon_areas(mesh: Value<'_>, attrs: &[AttrInfo], counts: &MeshCounts) -> Result<Vec<f32>> {
+fn read_polygon_areas(
+    mesh: Value<'_>,
+    attrs: &[AttrInfo],
+    counts: &MeshCounts,
+) -> Result<Vec<f32>> {
     if counts.faces == 0 {
         return Ok(Vec::new());
     }
@@ -698,8 +722,10 @@ fn read_polygon_areas(mesh: Value<'_>, attrs: &[AttrInfo], counts: &MeshCounts) 
     let offsets = read_face_offsets(mesh, counts.faces)?;
     let mut out = Vec::with_capacity(counts.faces);
     for pair in offsets.windows(2) {
-        let start = usize::try_from(pair[0]).map_err(|_| ShimError::invalid("negative face offset"))?;
-        let end = usize::try_from(pair[1]).map_err(|_| ShimError::invalid("negative face offset"))?;
+        let start =
+            usize::try_from(pair[0]).map_err(|_| ShimError::invalid("negative face offset"))?;
+        let end =
+            usize::try_from(pair[1]).map_err(|_| ShimError::invalid("negative face offset"))?;
         let verts = corners
             .get(start..end)
             .ok_or_else(|| ShimError::invalid("face offset outside corners"))?;
@@ -967,10 +993,10 @@ fn compute_loop_triangles(
     let sharp_faces = read_sharp_faces(mesh, attrs, counts.faces)?;
     let mut out = Vec::with_capacity(counts.corners.saturating_sub(counts.faces * 2));
     for (face_idx, pair) in offsets.windows(2).enumerate() {
-        let start = usize::try_from(pair[0])
-            .map_err(|_| ShimError::invalid("negative face offset"))?;
-        let end = usize::try_from(pair[1])
-            .map_err(|_| ShimError::invalid("negative face offset"))?;
+        let start =
+            usize::try_from(pair[0]).map_err(|_| ShimError::invalid("negative face offset"))?;
+        let end =
+            usize::try_from(pair[1]).map_err(|_| ShimError::invalid("negative face offset"))?;
         let verts = corners
             .get(start..end)
             .ok_or_else(|| ShimError::invalid("face offset outside corners"))?;
@@ -983,7 +1009,11 @@ fn compute_loop_triangles(
             let (normal, area) = tri_normal_area(&positions, v0, v1, v2);
             out.push(MeshLoopTriangle {
                 vertices: [v0, v1, v2],
-                loops: [tri_loops[0] as i32, tri_loops[1] as i32, tri_loops[2] as i32],
+                loops: [
+                    tri_loops[0] as i32,
+                    tri_loops[1] as i32,
+                    tri_loops[2] as i32,
+                ],
                 polygon_index: face_idx as i32,
                 material_index: mat,
                 use_smooth: smooth,
@@ -1560,9 +1590,7 @@ fn read_floats(
             }
             _ => Err(ShimError::value("integer collection; use foreach_get_ints")),
         },
-        "loops" | "loop" => {
-            Err(ShimError::value("integer collection; use foreach_get_ints"))
-        }
+        "loops" | "loop" => Err(ShimError::value("integer collection; use foreach_get_ints")),
         _ => {
             if let Some(candidates) = attribute_candidates(collection, attribute)? {
                 for candidate in candidates {
@@ -1925,9 +1953,7 @@ fn existing_attr_plan_color(
         )));
     }
     let encoding = match attr.data_type {
-        DT_FLOAT | DT_FLOAT2 | DT_FLOAT3 | DT_FLOAT_COLOR | DT_QUATERNION | 13 => {
-            Encoding::F32
-        }
+        DT_FLOAT | DT_FLOAT2 | DT_FLOAT3 | DT_FLOAT_COLOR | DT_QUATERNION | 13 => Encoding::F32,
         DT_INT32 | DT_INT32_2D => Encoding::I32,
         DT_BOOL => Encoding::U8Bool,
         DT_BYTE_COLOR => {
@@ -2200,9 +2226,12 @@ fn resolve_write_target(mesh: Value<'_>, collection: &str, attribute: &str) -> R
                 })
             }
             "bevel_weight" => {
-                if let Some(attr) =
-                    find_attr(&attrs, "bevel_weight_edge", Some(DOMAIN_EDGE), Some(DT_FLOAT))
-                {
+                if let Some(attr) = find_attr(
+                    &attrs,
+                    "bevel_weight_edge",
+                    Some(DOMAIN_EDGE),
+                    Some(DT_FLOAT),
+                ) {
                     return existing_attr_plan(&attr, Some(counts.edges), endian, false);
                 }
                 if attr_name_exists(&attrs, "bevel_weight_edge") {
@@ -2257,9 +2286,12 @@ fn resolve_write_target(mesh: Value<'_>, collection: &str, attribute: &str) -> R
                 })
             }
             "normal" => {
-                if let Some(attr) =
-                    find_attr(&attrs, "custom_normal", Some(DOMAIN_CORNER), Some(DT_FLOAT3))
-                {
+                if let Some(attr) = find_attr(
+                    &attrs,
+                    "custom_normal",
+                    Some(DOMAIN_CORNER),
+                    Some(DT_FLOAT3),
+                ) {
                     return existing_attr_plan(&attr, Some(counts.corners), endian, false);
                 }
                 if attr_name_exists(&attrs, "custom_normal") {
@@ -3666,6 +3698,177 @@ fn struct_layout_of(dna: &ba_blend::Dna, ty: &str, field: &str) -> Result<(usize
     }
     Ok((size, field_offset(dna, ty, field)?))
 }
+fn pointcloud_upsert_attr(
+    e: &mut Edit,
+    pc_old: u64,
+    name: &str,
+    ty: MeshAttributeType,
+    count: usize,
+    payload: &[u8],
+) -> Result<()> {
+    let pc_key = Key::id(pc_old);
+    let (attrs_old, attrs_num, slot, superseded) = {
+        let pc = e.value(pc_key)?;
+        let listed =
+            usize::try_from(pc.int("attribute_storage.dna_attributes_num").max(0)).unwrap_or(0);
+        let attrs_old = pc.ptr("attribute_storage.dna_attributes");
+        let mut slot = None;
+        let mut kept = HashSet::new();
+        let mut target = Vec::new();
+        for (index, attr) in pc
+            .array("attribute_storage.dna_attributes")
+            .take(listed)
+            .enumerate()
+        {
+            let data_ptr = attr.ptr("data");
+            let values_ptr = if data_ptr != 0 {
+                pc.get(data_ptr).map_or(0, |array| array.ptr("data"))
+            } else {
+                0
+            };
+            let refs = [data_ptr, values_ptr];
+            if attr.string("name") == name {
+                slot = Some(index);
+                target.extend(refs);
+            } else {
+                kept.extend(refs);
+            }
+        }
+        let superseded: Vec<u64> = target
+            .into_iter()
+            .filter(|old| *old != 0 && !kept.contains(old) && pc.block(*old).is_some())
+            .collect();
+        (attrs_old, listed, slot, superseded)
+    };
+    if attrs_num > 0 && attrs_old == 0 {
+        return Err(ShimError::value(
+            "point cloud counts attributes and has no table of them",
+        ));
+    }
+    if slot.is_some() && attrs_old == 0 {
+        return Err(ShimError::value("point cloud has no attribute table"));
+    }
+    let file = e.file;
+    let header = file.header();
+    let dna = file.dna();
+    let pointer = header.pointer_size;
+    let (attr_size, _) = struct_layout_of(dna, "Attribute", "name")?;
+    let name_off = sized_field(dna, "Attribute", "name", pointer)?;
+    let data_type_off = sized_field(dna, "Attribute", "data_type", 2)?;
+    let domain_off = sized_field(dna, "Attribute", "domain", 1)?;
+    let storage_off = sized_field(dna, "Attribute", "storage_type", 1)?;
+    let data_off = sized_field(dna, "Attribute", "data", pointer)?;
+    let (arr_size, _) = struct_layout_of(dna, "AttributeArray", "data")?;
+    let arr_data_off = sized_field(dna, "AttributeArray", "data", pointer)?;
+    let arr_size_off = sized_field(dna, "AttributeArray", "size", 8)?;
+    let arr_single_off = sized_field(dna, "AttributeArray", "is_single", 1)?;
+    let type_code = i16::try_from(ty.code())
+        .map_err(|_| ShimError::range("attribute data type out of range"))?;
+
+    let values_old = if payload.is_empty() {
+        0
+    } else {
+        e.raw(pc_old, payload)?.old
+    };
+    let arr_key = e.add(pc_old, "AttributeArray", 1)?;
+    {
+        let bytes = e.bytes_mut(arr_key)?;
+        if bytes.len() < arr_size {
+            return Err(ShimError::value("truncated AttributeArray"));
+        }
+        put_ptr(
+            header.endian,
+            pointer,
+            &mut bytes[arr_data_off..],
+            values_old,
+        )?;
+        put_i64(
+            header.endian,
+            &mut bytes[arr_size_off..],
+            i64::try_from(count).map_err(|_| ShimError::range("attribute too large"))?,
+        );
+        bytes[arr_single_off] = 0;
+    }
+
+    if let Some(index) = slot {
+        let base = index
+            .checked_mul(attr_size)
+            .ok_or_else(|| ShimError::range("attribute table too large"))?;
+        let end = base
+            .checked_add(attr_size)
+            .ok_or_else(|| ShimError::range("attribute table too large"))?;
+        let bytes = e.bytes_mut(Key::data(pc_old, attrs_old))?;
+        if bytes.len() < end {
+            return Err(ShimError::value("truncated Attribute table"));
+        }
+        let record = &mut bytes[base..end];
+        put_i16(header.endian, &mut record[data_type_off..], type_code);
+        record[domain_off] = MeshAttributeDomain::Point.code() as u8;
+        record[storage_off] = 0;
+        put_ptr(header.endian, pointer, &mut record[data_off..], arr_key.old)?;
+    } else {
+        let base = attrs_num
+            .checked_mul(attr_size)
+            .ok_or_else(|| ShimError::range("attribute table too large"))?;
+        let old_table = if attrs_old != 0 && attrs_num > 0 {
+            let bytes = e.bytes(Key::data(pc_old, attrs_old))?.to_vec();
+            if bytes.len() < base {
+                return Err(ShimError::value("truncated Attribute table"));
+            }
+            bytes
+        } else {
+            Vec::new()
+        };
+        let mut name_bytes = name.as_bytes().to_vec();
+        name_bytes.push(0);
+        let name_key = e.raw(pc_old, &name_bytes)?;
+        let table = e.add(pc_old, "Attribute", attrs_num + 1)?;
+        {
+            let total = base
+                .checked_add(attr_size)
+                .ok_or_else(|| ShimError::range("attribute table too large"))?;
+            let bytes = e.bytes_mut(table)?;
+            if bytes.len() < total {
+                return Err(ShimError::value("truncated Attribute table"));
+            }
+            if base > 0 {
+                bytes[..base].copy_from_slice(&old_table[..base]);
+            }
+            bytes[base..total].fill(0);
+            let record = &mut bytes[base..total];
+            put_ptr(
+                header.endian,
+                pointer,
+                &mut record[name_off..],
+                name_key.old,
+            )?;
+            put_i16(header.endian, &mut record[data_type_off..], type_code);
+            record[domain_off] = MeshAttributeDomain::Point.code() as u8;
+            record[storage_off] = 0;
+            put_ptr(header.endian, pointer, &mut record[data_off..], arr_key.old)?;
+        }
+        e.ptr(pc_key, "attribute_storage.dna_attributes", table.old)?;
+        e.int(
+            pc_key,
+            "attribute_storage.dna_attributes_num",
+            i64::try_from(attrs_num + 1).map_err(|_| ShimError::range("too many attributes"))?,
+        )?;
+        if attrs_old != 0 {
+            let old_key = Key::data(pc_old, attrs_old);
+            if e.bytes(old_key).is_ok() {
+                e.delete(old_key)?;
+            }
+        }
+    }
+    for old in superseded {
+        let key = Key::data(pc_old, old);
+        if e.bytes(key).is_ok() {
+            e.delete(key)?;
+        }
+    }
+    Ok(())
+}
+
 impl NativeEngine {
     /// Compute loop triangles for a mesh or mesh object (matching `Mesh.calc_loop_triangles()`).
     pub fn mesh_loop_triangles(&self, h: Handle) -> Result<Vec<MeshLoopTriangle>> {
@@ -4023,6 +4226,11 @@ impl NativeEngine {
         })
     }
 
+    /// ID property key on a PointCloud holding the prototype Object name.
+    pub const INSTANCE_PROTO_PROP: &str = "baku_instance_proto";
+    /// ID property key on a PointCloud holding the fallback prototype Mesh name.
+    pub const INSTANCE_MESH_PROP: &str = "baku_instance_mesh";
+
     fn pointcloud_old(&self, h: Handle) -> Result<(u64, ba_blend::Endian)> {
         let value = self.value(h)?;
         let pc = match value.ty() {
@@ -4070,8 +4278,8 @@ impl NativeEngine {
     pub fn pointcloud_attribute_names(&self, h: Handle) -> Result<Vec<String>> {
         let (pc_old, _) = self.pointcloud_old(h)?;
         let pc = self.value(self.handle(Key::id(pc_old))?)?;
-        let listed = usize::try_from(pc.int("attribute_storage.dna_attributes_num").max(0))
-            .unwrap_or(0);
+        let listed =
+            usize::try_from(pc.int("attribute_storage.dna_attributes_num").max(0)).unwrap_or(0);
         Ok(pc
             .array("attribute_storage.dna_attributes")
             .take(listed)
@@ -4119,9 +4327,6 @@ impl NativeEngine {
             }
         }
         let (pc_old, endian) = self.pointcloud_old(h)?;
-        let pc_handle = self.handle(Key::id(pc_old))?;
-        self.writable(h)?;
-        self.writable(pc_handle)?;
 
         let mut encoded: Vec<(String, MeshAttributeType, Vec<u8>)> = Vec::new();
         if count > 0 {
@@ -4176,6 +4381,19 @@ impl NativeEngine {
             }
         }
 
+        self.pointcloud_replace_attrs(h, pc_old, count, encoded)
+    }
+
+    fn pointcloud_replace_attrs(
+        &mut self,
+        h: Handle,
+        pc_old: u64,
+        count: usize,
+        encoded: Vec<(String, MeshAttributeType, Vec<u8>)>,
+    ) -> Result<()> {
+        let pc_handle = self.handle(Key::id(pc_old))?;
+        self.writable(h)?;
+        self.writable(pc_handle)?;
         self.edit(move |e| {
             let pc_key = Key::id(pc_old);
             // Collect existing attribute blocks so replacing points never leaks or
@@ -4183,10 +4401,8 @@ impl NativeEngine {
             let mut old_blocks = Vec::new();
             let old_table = {
                 let pc = e.value(pc_key)?;
-                let listed = usize::try_from(
-                    pc.int("attribute_storage.dna_attributes_num").max(0),
-                )
-                .unwrap_or(0);
+                let listed = usize::try_from(pc.int("attribute_storage.dna_attributes_num").max(0))
+                    .unwrap_or(0);
                 for attr in pc.array("attribute_storage.dna_attributes").take(listed) {
                     let name_ptr = attr.ptr("name");
                     if name_ptr != 0 {
@@ -4252,7 +4468,12 @@ impl NativeEngine {
                         if bytes.len() < arr_size {
                             return Err(ShimError::value("truncated AttributeArray"));
                         }
-                        put_ptr(header.endian, pointer, &mut bytes[arr_data_off..], values_old)?;
+                        put_ptr(
+                            header.endian,
+                            pointer,
+                            &mut bytes[arr_data_off..],
+                            values_old,
+                        )?;
                         put_i64(
                             header.endian,
                             &mut bytes[arr_size_off..],
@@ -4284,8 +4505,9 @@ impl NativeEngine {
                         put_i16(
                             header.endian,
                             &mut record[data_type_off..],
-                            i16::try_from(ty.code())
-                                .map_err(|_| ShimError::range("attribute data type out of range"))?,
+                            i16::try_from(ty.code()).map_err(|_| {
+                                ShimError::range("attribute data type out of range")
+                            })?,
                         );
                         record[domain_off] = MeshAttributeDomain::Point.code() as u8;
                         record[storage_off] = 0;
@@ -4302,6 +4524,210 @@ impl NativeEngine {
             }
             Ok(())
         })
+    }
+
+    /// Replace all points and POINT attributes on a native `PointCloud` with
+    /// finite positions and non-negative radii.
+    pub fn pointcloud_upload_points(
+        &mut self,
+        h: Handle,
+        positions: &[[f32; 3]],
+        radii: &[f32],
+    ) -> Result<()> {
+        if positions.len() != radii.len() {
+            return Err(ShimError::value(format!(
+                "point cloud radius count {} does not match point count {}",
+                radii.len(),
+                positions.len()
+            )));
+        }
+        if positions.len() > i32::MAX as usize {
+            return Err(ShimError::range("point cloud exceeds Blender point limit"));
+        }
+        if positions
+            .iter()
+            .any(|point| point.iter().any(|value| !value.is_finite()))
+        {
+            return Err(ShimError::value("non-finite point position"));
+        }
+        if radii
+            .iter()
+            .any(|radius| !radius.is_finite() || *radius < 0.0)
+        {
+            return Err(ShimError::value(
+                "point radius must be finite and non-negative",
+            ));
+        }
+        self.pointcloud_upload(h, positions, &[], &[("radius", radii)], None)
+    }
+
+    /// Set or replace one POINT-domain attribute on a native `PointCloud`
+    /// datablock or `POINTCLOUD` object, preserving every other attribute.
+    pub fn pointcloud_set_attribute(
+        &mut self,
+        h: Handle,
+        name: &str,
+        ty: MeshAttributeType,
+        values: MeshAttributeValues<'_>,
+    ) -> Result<()> {
+        if name.is_empty() || name.contains('\0') {
+            return Err(ShimError::value("expected a point attribute name"));
+        }
+        if name.starts_with(".baku_inst_") {
+            return Err(ShimError::value(
+                "point attribute name is reserved for bulk instancing",
+            ));
+        }
+        if name == "position" && ty != MeshAttributeType::FloatVector {
+            return Err(ShimError::value(
+                "point attribute 'position' must be FLOAT_VECTOR",
+            ));
+        }
+        if name == "radius" && ty != MeshAttributeType::Float {
+            return Err(ShimError::value("point attribute 'radius' must be FLOAT"));
+        }
+        let (pc_old, endian, count) = {
+            let (pc_old, endian) = self.pointcloud_old(h)?;
+            let pc = self.value(self.handle(Key::id(pc_old))?)?;
+            let count = usize::try_from(pc.int("totpoint").max(0))
+                .map_err(|_| ShimError::invalid("invalid PointCloud totpoint"))?;
+            (pc_old, endian, count)
+        };
+        let expected = count
+            .checked_mul(ty.width())
+            .ok_or_else(|| ShimError::range("point attribute buffer too large"))?;
+        let got = match values {
+            MeshAttributeValues::Floats(values) => {
+                if values.iter().any(|value| !value.is_finite()) {
+                    return Err(ShimError::value("non-finite float in buffer"));
+                }
+                if name == "radius" && values.iter().any(|&value| value < 0.0) {
+                    return Err(ShimError::value("point radius must be non-negative"));
+                }
+                values.len()
+            }
+            MeshAttributeValues::Ints(values) => values.len(),
+            MeshAttributeValues::Bytes(values) => values.len(),
+        };
+        if got != expected {
+            return Err(ShimError::value(format!(
+                "expected {expected} values, got {got}"
+            )));
+        }
+        let payload = encode_attribute(ty, values, count, endian)?;
+        if count == 0 {
+            return Ok(());
+        }
+        self.writable(h)?;
+        let pc_handle = self.handle(Key::id(pc_old))?;
+        self.writable(pc_handle)?;
+        let name_owned = name.to_owned();
+        self.edit(move |e| pointcloud_upsert_attr(e, pc_old, &name_owned, ty, count, &payload))
+    }
+
+    /// Write an instance cloud's local transforms into a native `PointCloud`
+    /// using the packed BAINST01 wire layout, storing its prototype names as bytes.
+    pub fn instance_cloud_upload(
+        &mut self,
+        h: Handle,
+        proto_object_name: &str,
+        proto_mesh_name: Option<&str>,
+        transforms: &[[f32; 12]],
+    ) -> Result<()> {
+        if proto_object_name.is_empty() || proto_object_name.contains('\0') {
+            return Err(ShimError::value("expected a prototype object name"));
+        }
+        if let Some(name) = proto_mesh_name
+            && (name.is_empty() || name.contains('\0'))
+        {
+            return Err(ShimError::value("expected a prototype mesh name"));
+        }
+        let count = transforms.len();
+        if count > i32::MAX as usize {
+            return Err(ShimError::range(
+                "instance cloud exceeds Blender instance limit",
+            ));
+        }
+        if transforms
+            .iter()
+            .any(|transform| transform.iter().any(|value| !value.is_finite()))
+        {
+            return Err(ShimError::value("non-finite instance transform"));
+        }
+        let (pc_old, endian) = self.pointcloud_old(h)?;
+        let mut encoded: Vec<(String, MeshAttributeType, Vec<u8>)> = Vec::new();
+        if count > 0 {
+            let bytes = count
+                .checked_mul(12)
+                .ok_or_else(|| ShimError::range("instance cloud too large"))?;
+            let mut position = Vec::with_capacity(bytes);
+            let mut x_axis = Vec::with_capacity(bytes);
+            let mut y_axis = Vec::with_capacity(bytes);
+            let mut z_axis = Vec::with_capacity(bytes);
+            for transform in transforms {
+                for value in [transform[3], transform[7], transform[11]] {
+                    push_f32(endian, &mut position, value);
+                }
+                for value in [transform[0], transform[4], transform[8]] {
+                    push_f32(endian, &mut x_axis, value);
+                }
+                for value in [transform[1], transform[5], transform[9]] {
+                    push_f32(endian, &mut y_axis, value);
+                }
+                for value in [transform[2], transform[6], transform[10]] {
+                    push_f32(endian, &mut z_axis, value);
+                }
+            }
+            encoded.push((
+                "position".to_owned(),
+                MeshAttributeType::FloatVector,
+                position,
+            ));
+            encoded.push((
+                ".baku_inst_x".to_owned(),
+                MeshAttributeType::FloatVector,
+                x_axis,
+            ));
+            encoded.push((
+                ".baku_inst_y".to_owned(),
+                MeshAttributeType::FloatVector,
+                y_axis,
+            ));
+            encoded.push((
+                ".baku_inst_z".to_owned(),
+                MeshAttributeType::FloatVector,
+                z_axis,
+            ));
+        }
+        self.pointcloud_replace_attrs(h, pc_old, count, encoded)?;
+        let pc_handle = self.handle(Key::id(pc_old))?;
+        self.idprop_set_bytes(
+            pc_handle,
+            Self::INSTANCE_PROTO_PROP,
+            proto_object_name.as_bytes(),
+        )?;
+        if let Some(name) = proto_mesh_name {
+            self.idprop_set_bytes(pc_handle, Self::INSTANCE_MESH_PROP, name.as_bytes())?;
+        } else if self
+            .idprop_keys(pc_handle)
+            .is_ok_and(|keys| keys.iter().any(|key| key == Self::INSTANCE_MESH_PROP))
+        {
+            self.idprop_remove(pc_handle, Self::INSTANCE_MESH_PROP)?;
+        }
+        Ok(())
+    }
+
+    /// Whether `h` is a PointCloud (or POINTCLOUD object) carrying the bulk
+    /// instance prototype property.
+    pub fn is_instance_cloud(&self, h: Handle) -> bool {
+        let Ok((pc_old, _)) = self.pointcloud_old(h) else {
+            return false;
+        };
+        let Ok(pc_handle) = self.handle(Key::id(pc_old)) else {
+            return false;
+        };
+        self.idprop_keys(pc_handle)
+            .is_ok_and(|keys| keys.iter().any(|key| key == Self::INSTANCE_PROTO_PROP))
     }
 
     /// Vertex group names on a mesh/object, in group-index order.
@@ -4404,8 +4830,8 @@ impl NativeEngine {
                         i
                     }
                 };
-                let gidx = u32::try_from(gidx)
-                    .map_err(|_| ShimError::range("too many vertex groups"))?;
+                let gidx =
+                    u32::try_from(gidx).map_err(|_| ShimError::range("too many vertex groups"))?;
                 for (&index, &weight) in indices.iter().zip(weights.iter()) {
                     if !weight.is_finite() || !(0.0..=1.0).contains(&weight) {
                         return Err(ShimError::range(

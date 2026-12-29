@@ -1,4 +1,5 @@
 use super::*;
+use ba_core::dom::NativeEngine;
 use std::ffi::CString;
 
 #[test]
@@ -668,4 +669,642 @@ fn force_fields_fire_vdb_ocio_glare_gpu_bake_and_asset_io_roundtrip() {
 
         assert_eq!(ba_scene_free(s), BaStatus::Ok);
     }
+}
+
+struct AssetReader<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+
+impl<'a> AssetReader<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, at: 0 }
+    }
+    fn take(&mut self, len: usize) -> &'a [u8] {
+        assert!(self.at + len <= self.bytes.len(), "truncated asset");
+        let slice = &self.bytes[self.at..self.at + len];
+        self.at += len;
+        slice
+    }
+    fn magic(&mut self) -> &'a [u8] {
+        self.take(8)
+    }
+    fn id(&mut self) -> [u8; 16] {
+        self.take(16).try_into().unwrap()
+    }
+    fn u32(&mut self) -> u32 {
+        u32::from_le_bytes(self.take(4).try_into().unwrap())
+    }
+    fn f32(&mut self) -> f32 {
+        f32::from_le_bytes(self.take(4).try_into().unwrap())
+    }
+    fn f32s(&mut self, count: usize) -> Vec<f32> {
+        (0..count).map(|_| self.f32()).collect()
+    }
+    fn attributes(&mut self, attr_count: usize, elem_count: usize) -> Vec<(String, u32, Vec<f32>)> {
+        let mut attrs = Vec::new();
+        for _ in 0..attr_count {
+            let name_len = self.u32() as usize;
+            assert!(name_len > 0, "empty attribute name");
+            let name = String::from_utf8(self.take(name_len).to_vec()).unwrap();
+            let components = self.u32();
+            assert!(matches!(components, 1 | 3 | 4));
+            let values = self.f32s(components as usize * elem_count);
+            attrs.push((name, components, values));
+        }
+        attrs
+    }
+    fn finish(self) {
+        assert_eq!(self.at, self.bytes.len(), "trailing bytes in asset");
+    }
+}
+
+struct InstanceAsset {
+    entity: [u8; 16],
+    geometry: [u8; 16],
+    flags: u32,
+    count: u32,
+    transforms: Vec<f32>,
+    random_ids: Vec<u32>,
+    colors: Vec<f32>,
+    velocities: Vec<f32>,
+    attrs: Vec<(String, u32, Vec<f32>)>,
+}
+
+fn parse_instance_asset(bytes: &[u8]) -> InstanceAsset {
+    let mut reader = AssetReader::new(bytes);
+    assert_eq!(reader.magic(), b"BAINST01");
+    let entity = reader.id();
+    let geometry = reader.id();
+    let flags = reader.u32();
+    assert_eq!(flags & !0xF, 0, "unknown BAINST01 flags");
+    let count = reader.u32();
+    let transforms = reader.f32s(12 * count as usize);
+    let random_ids = if flags & 1 != 0 {
+        (0..count).map(|_| reader.u32()).collect()
+    } else {
+        Vec::new()
+    };
+    let colors = if flags & 2 != 0 {
+        reader.f32s(4 * count as usize)
+    } else {
+        Vec::new()
+    };
+    let velocities = if flags & 4 != 0 {
+        reader.f32s(3 * count as usize)
+    } else {
+        Vec::new()
+    };
+    let attrs = if flags & 8 != 0 {
+        let attr_count = reader.u32();
+        reader.attributes(attr_count as usize, count as usize)
+    } else {
+        Vec::new()
+    };
+    reader.finish();
+    InstanceAsset {
+        entity,
+        geometry,
+        flags,
+        count,
+        transforms,
+        random_ids,
+        colors,
+        velocities,
+        attrs,
+    }
+}
+
+struct PointCloudAsset {
+    entity: [u8; 16],
+    material: [u8; 16],
+    flags: u32,
+    count: u32,
+    points: Vec<f32>,
+    random: Vec<f32>,
+    attrs: Vec<(String, u32, Vec<f32>)>,
+}
+
+fn parse_point_cloud_asset(bytes: &[u8]) -> PointCloudAsset {
+    let mut reader = AssetReader::new(bytes);
+    assert_eq!(reader.magic(), b"BAPCLD02");
+    let entity = reader.id();
+    let material = reader.id();
+    let flags = reader.u32();
+    assert_eq!(flags & !0x3, 0, "unknown BAPCLD02 flags");
+    let count = reader.u32();
+    let points = reader.f32s(4 * count as usize);
+    let random = if flags & 2 != 0 {
+        reader.f32s(count as usize)
+    } else {
+        Vec::new()
+    };
+    let attr_count = reader.u32();
+    let attrs = reader.attributes(attr_count as usize, count as usize);
+    reader.finish();
+    PointCloudAsset {
+        entity,
+        material,
+        flags,
+        count,
+        points,
+        random,
+        attrs,
+    }
+}
+
+fn assert_floats(actual: &[f32], expected: &[f32]) {
+    assert_eq!(actual.len(), expected.len());
+    for (got, want) in actual.iter().zip(expected) {
+        assert!(
+            (got - want).abs() < 1e-5,
+            "expected {expected:?}, got {actual:?}"
+        );
+    }
+}
+
+#[test]
+fn bulk_instances_and_point_cloud_roundtrip_and_attributes() {
+    let dir = tempfile::tempdir().unwrap();
+    let base_path = dir.path().join("base.blend");
+    let final_path = dir.path().join("bulk.blend");
+    let base_c = CString::new(base_path.to_str().unwrap()).unwrap();
+    let final_c = CString::new(final_path.to_str().unwrap()).unwrap();
+
+    let mut initial = NativeEngine::new().unwrap();
+    crate::with_engine_scene(&mut initial, |scene| unsafe {
+        let mut proto = 0u32;
+        assert_eq!(
+            ba_scene_primitive(scene, c"Proto".as_ptr(), 0, 1.0, 1.0, 1.0, 0, &mut proto),
+            BaStatus::Ok
+        );
+        let pbr = BaPbr {
+            base_color: [0.4, 0.7, 0.2],
+            roughness: 0.4,
+            ior: 1.5,
+            ..Default::default()
+        };
+        let mut mat = 0u32;
+        assert_eq!(
+            ba_scene_pbr(scene, c"Paint".as_ptr(), &pbr, &mut mat),
+            BaStatus::Ok
+        );
+        assert_eq!(ba_scene_assign(scene, proto, mat), BaStatus::Ok);
+        assert_eq!(ba_scene_save_blend(scene, base_c.as_ptr()), BaStatus::Ok);
+    });
+
+    let cloud_transforms = [
+        1.0f32, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 2.0, 0.0, 0.0, 1.0, 3.0,
+        0.0, 0.0, -1.0, 4.0, 0.0, 1.0, 0.0, 5.0, 1.0, 0.0, 0.0, 6.0,
+        2.0, 0.0, 0.0, 7.0, 0.0, 2.0, 0.0, 8.0, 0.0, 0.0, 2.0, 9.0,
+    ];
+    let ids = [11u32, 22, 33];
+    let cloud_colors = [
+        1.0f32, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0,
+    ];
+    let cloud_velocities = [0.1f32, 0.0, 0.0, 0.0, 0.2, 0.0, 0.0, 0.0, 0.3];
+    let cloud_weight = [0.25f32, 0.5, 0.75];
+    let positions = [0.0f32, 0.0, 0.0, 2.0, 1.0, -1.0];
+    let euler = [
+        0.0f32,
+        0.0,
+        std::f32::consts::FRAC_PI_2,
+        0.0,
+        0.0,
+        std::f32::consts::FRAC_PI_2,
+    ];
+    let uniform_scales = [2.0f32, 0.5];
+    let quats = [
+        0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, std::f32::consts::FRAC_1_SQRT_2,
+        std::f32::consts::FRAC_1_SQRT_2,
+    ];
+    let xyz_scales = [2.0f32, 3.0, 4.0, 1.0, 1.0, 1.0];
+    let points = [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.5];
+    let radii = [0.1f32, 0.2, 0.3];
+    let pc_colors = [
+        1.0f32, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.5, 0.0, 0.0, 1.0, 1.0,
+    ];
+    let pc_random = [0.1f32, 0.5, 0.9];
+
+    let mut scene = 0u64;
+    let mut proto = 0u32;
+    let mut mat = 0u32;
+    unsafe {
+        assert_eq!(ba_scene_open_native(base_c.as_ptr(), &mut scene), BaStatus::Ok);
+        assert_eq!(
+            ba_scene_find_object(scene, c"Proto".as_ptr(), &mut proto),
+            BaStatus::Ok
+        );
+        assert_eq!(
+            ba_scene_find_material(scene, c"Paint".as_ptr(), &mut mat),
+            BaStatus::Ok
+        );
+
+        let mut cloud = 0u32;
+        assert_eq!(
+            ba_scene_instances(
+                scene,
+                c"Cloud".as_ptr(),
+                proto,
+                cloud_transforms.as_ptr(),
+                3,
+                &mut cloud
+            ),
+            BaStatus::Ok
+        );
+        assert_eq!(
+            ba_object_set_instance_ids(scene, cloud, ids.as_ptr(), ids.len()),
+            BaStatus::Ok
+        );
+        assert_eq!(
+            ba_mesh_set_attribute(
+                scene,
+                cloud,
+                c"color".as_ptr(),
+                0,
+                4,
+                cloud_colors.as_ptr(),
+                3
+            ),
+            BaStatus::Ok
+        );
+        assert_eq!(
+            ba_mesh_set_attribute(
+                scene,
+                cloud,
+                c"velocity".as_ptr(),
+                0,
+                3,
+                cloud_velocities.as_ptr(),
+                3
+            ),
+            BaStatus::Ok
+        );
+        assert_eq!(
+            ba_mesh_set_attribute(
+                scene,
+                cloud,
+                c"weight".as_ptr(),
+                0,
+                1,
+                cloud_weight.as_ptr(),
+                3
+            ),
+            BaStatus::Ok
+        );
+        assert_eq!(
+            ba_scene_pose(scene, cloud, 3, 0, 0.0, 0.0, 0.0),
+            BaStatus::Ok
+        );
+        assert_eq!(
+            ba_scene_pose(scene, cloud, 3, 12, 5.0, 0.0, 0.0),
+            BaStatus::Ok
+        );
+        assert_eq!(
+            ba_object_set_visibility(scene, cloud, 31, 1, 0),
+            BaStatus::Ok
+        );
+        assert_eq!(ba_object_set_hidden(scene, proto, 1), BaStatus::Ok);
+
+        let mut euler_id = 0u32;
+        assert_eq!(
+            ba_scene_instances_trs(
+                scene,
+                c"Euler".as_ptr(),
+                proto,
+                positions.as_ptr(),
+                euler.as_ptr(),
+                0,
+                uniform_scales.as_ptr(),
+                1,
+                2,
+                &mut euler_id
+            ),
+            BaStatus::Ok
+        );
+        let mut quat_id = 0u32;
+        assert_eq!(
+            ba_scene_instances_trs(
+                scene,
+                c"Quat".as_ptr(),
+                proto,
+                positions.as_ptr(),
+                quats.as_ptr(),
+                1,
+                xyz_scales.as_ptr(),
+                3,
+                2,
+                &mut quat_id
+            ),
+            BaStatus::Ok
+        );
+        let mut plain_id = 0u32;
+        assert_eq!(
+            ba_scene_instances_trs(
+                scene,
+                c"Plain".as_ptr(),
+                proto,
+                positions.as_ptr(),
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                2,
+                &mut plain_id
+            ),
+            BaStatus::Ok
+        );
+
+        let mut dust = 0u32;
+        assert_eq!(
+            ba_scene_point_cloud(
+                scene,
+                c"Dust".as_ptr(),
+                points.as_ptr(),
+                radii.as_ptr(),
+                3,
+                &mut dust
+            ),
+            BaStatus::Ok
+        );
+        assert_eq!(ba_scene_assign(scene, dust, mat), BaStatus::Ok);
+        assert_eq!(
+            ba_mesh_set_attribute(
+                scene,
+                dust,
+                c"color".as_ptr(),
+                0,
+                4,
+                pc_colors.as_ptr(),
+                3
+            ),
+            BaStatus::Ok
+        );
+        assert_eq!(
+            ba_mesh_set_attribute(
+                scene,
+                dust,
+                c"random".as_ptr(),
+                0,
+                1,
+                pc_random.as_ptr(),
+                3
+            ),
+            BaStatus::Ok
+        );
+        assert_eq!(
+            ba_scene_pose(scene, dust, 3, 0, 0.0, 0.0, 0.0),
+            BaStatus::Ok
+        );
+        assert_eq!(
+            ba_scene_pose(scene, dust, 3, 5, 1.0, 2.0, 3.0),
+            BaStatus::Ok
+        );
+        assert_eq!(
+            ba_object_set_visibility(scene, dust, 63, 0, 0),
+            BaStatus::Ok
+        );
+
+        let mut bad = 0u32;
+        assert_eq!(
+            ba_scene_instances(
+                scene,
+                c"BadProto".as_ptr(),
+                dust,
+                cloud_transforms.as_ptr(),
+                1,
+                &mut bad
+            ),
+            BaStatus::InvalidArgument
+        );
+        let mut nan_transform = cloud_transforms;
+        nan_transform[0] = f32::NAN;
+        assert_eq!(
+            ba_scene_instances(
+                scene,
+                c"NanTransform".as_ptr(),
+                proto,
+                nan_transform.as_ptr(),
+                1,
+                &mut bad
+            ),
+            BaStatus::InvalidArgument
+        );
+        let bad_radii = [0.1f32, -0.2, 0.3];
+        assert_eq!(
+            ba_scene_point_cloud(
+                scene,
+                c"BadRadii".as_ptr(),
+                points.as_ptr(),
+                bad_radii.as_ptr(),
+                3,
+                &mut bad
+            ),
+            BaStatus::InvalidArgument
+        );
+        let short_colors = [1.0f32; 8];
+        assert_eq!(
+            ba_mesh_set_attribute(
+                scene,
+                cloud,
+                c"color".as_ptr(),
+                0,
+                4,
+                short_colors.as_ptr(),
+                2
+            ),
+            BaStatus::InvalidArgument
+        );
+        let corner_colors = [1.0f32; 12];
+        assert_eq!(
+            ba_mesh_set_attribute(
+                scene,
+                dust,
+                c"color".as_ptr(),
+                1,
+                4,
+                corner_colors.as_ptr(),
+                3
+            ),
+            BaStatus::InvalidArgument
+        );
+        assert_eq!(
+            ba_scene_instances_trs(
+                scene,
+                c"BadRotMode".as_ptr(),
+                proto,
+                positions.as_ptr(),
+                std::ptr::null(),
+                2,
+                std::ptr::null(),
+                0,
+                2,
+                &mut bad
+            ),
+            BaStatus::InvalidArgument
+        );
+        assert_eq!(
+            ba_scene_instances_trs(
+                scene,
+                c"BadScaleStride".as_ptr(),
+                proto,
+                positions.as_ptr(),
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                2,
+                2,
+                &mut bad
+            ),
+            BaStatus::InvalidArgument
+        );
+        let zero_quats = [0.0f32; 8];
+        assert_eq!(
+            ba_scene_instances_trs(
+                scene,
+                c"ZeroQuat".as_ptr(),
+                proto,
+                positions.as_ptr(),
+                zero_quats.as_ptr(),
+                1,
+                std::ptr::null(),
+                0,
+                2,
+                &mut bad
+            ),
+            BaStatus::InvalidArgument
+        );
+
+        assert_eq!(ba_scene_save_blend(scene, final_c.as_ptr()), BaStatus::Ok);
+        assert_eq!(ba_scene_free(scene), BaStatus::Ok);
+    }
+
+    let bytes = std::fs::read(&final_path).unwrap();
+    let mut engine = NativeEngine::from_bytes(&bytes).unwrap();
+    engine.frame_set(0).unwrap();
+    let snap0 = engine.snapshot();
+    engine.frame_set(12).unwrap();
+    let snap12 = engine.snapshot();
+    engine.frame_set(5).unwrap();
+    let snap5 = engine.snapshot();
+
+    let cloud_entity = engine.object_entity_id("Cloud").unwrap();
+    let proto_entity = engine.object_entity_id("Proto").unwrap();
+    let dust_entity = engine.object_entity_id("Dust").unwrap();
+    let euler_entity = engine.object_entity_id("Euler").unwrap();
+    let quat_entity = engine.object_entity_id("Quat").unwrap();
+    let plain_entity = engine.object_entity_id("Plain").unwrap();
+
+    let root = snap0.root_record();
+    let asset_ids: Vec<_> = ba_core::scene::ids(&snap0, root.assets).collect();
+    let assets: Vec<&[u8]> = asset_ids
+        .iter()
+        .filter_map(|&id| snap0.asset(id))
+        .collect();
+
+    let find_instance = |entity: [u8; 16]| {
+        assets
+            .iter()
+            .filter(|bytes| bytes.starts_with(b"BAINST01"))
+            .map(|bytes| parse_instance_asset(bytes))
+            .find(|asset| asset.entity == entity)
+            .expect("BAINST01 asset for entity")
+    };
+
+    let cloud_asset = find_instance(cloud_entity);
+    assert_eq!(cloud_asset.flags, 0xF);
+    assert_eq!(cloud_asset.count, 3);
+    assert_floats(&cloud_asset.transforms, &cloud_transforms);
+    assert_eq!(cloud_asset.random_ids, ids);
+    assert_floats(&cloud_asset.colors, &cloud_colors);
+    assert_floats(&cloud_asset.velocities, &cloud_velocities);
+    assert_eq!(cloud_asset.attrs.len(), 1);
+    assert_eq!(cloud_asset.attrs[0].0, "weight");
+    assert_eq!(cloud_asset.attrs[0].1, 1);
+    assert_floats(&cloud_asset.attrs[0].2, &cloud_weight);
+    assert!(snap0.mesh(cloud_asset.geometry).is_some());
+    assert_eq!(
+        snap0.entity(proto_entity).unwrap().geometry,
+        cloud_asset.geometry
+    );
+    assert_eq!(snap0.entity(proto_entity).unwrap().visibility, 0);
+
+    let cloud0 = snap0.entity(cloud_entity).unwrap();
+    let cloud12 = snap12.entity(cloud_entity).unwrap();
+    assert_eq!(cloud0.geometry, cloud_asset.geometry);
+    assert_eq!(cloud0.visibility, 31);
+    assert_floats(
+        &[
+            cloud0.transform[3],
+            cloud0.transform[7],
+            cloud0.transform[11],
+        ],
+        &[0.0, 0.0, 0.0],
+    );
+    assert_floats(
+        &[
+            cloud12.transform[3] - cloud0.transform[3],
+            cloud12.transform[7] - cloud0.transform[7],
+            cloud12.transform[11] - cloud0.transform[11],
+        ],
+        &[5.0, 0.0, 0.0],
+    );
+
+    let euler_asset = find_instance(euler_entity);
+    assert_eq!(euler_asset.count, 2);
+    assert_eq!(euler_asset.geometry, cloud_asset.geometry);
+    assert_floats(
+        &euler_asset.transforms,
+        &[
+            0.0, -2.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, -0.5, 0.0, 2.0,
+            0.5, 0.0, 0.0, 1.0, 0.0, 0.0, 0.5, -1.0,
+        ],
+    );
+    let quat_asset = find_instance(quat_entity);
+    assert_eq!(quat_asset.count, 2);
+    assert_floats(
+        &quat_asset.transforms,
+        &[
+            2.0, 0.0, 0.0, 0.0, 0.0, 3.0, 0.0, 0.0, 0.0, 0.0, 4.0, 0.0, 0.0, -1.0, 0.0, 2.0,
+            1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, -1.0,
+        ],
+    );
+    let plain_asset = find_instance(plain_entity);
+    assert_eq!(plain_asset.count, 2);
+    assert_floats(
+        &plain_asset.transforms,
+        &[
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 2.0,
+            0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0, -1.0,
+        ],
+    );
+
+    let dust_asset = assets
+        .iter()
+        .filter(|bytes| bytes.starts_with(b"BAPCLD02"))
+        .map(|bytes| parse_point_cloud_asset(bytes))
+        .find(|asset| asset.entity == dust_entity)
+        .expect("BAPCLD02 asset for Dust");
+    assert_eq!(dust_asset.flags & 2, 2);
+    assert_eq!(dust_asset.count, 3);
+    assert_floats(
+        &dust_asset.points,
+        &[
+            0.0, 0.0, 0.0, 0.1, 1.0, 0.0, 0.0, 0.2, 0.0, 1.0, 0.5, 0.3,
+        ],
+    );
+    assert_floats(&dust_asset.random, &pc_random);
+    assert_eq!(dust_asset.attrs.len(), 1);
+    assert_eq!(dust_asset.attrs[0].0, "color");
+    assert_eq!(dust_asset.attrs[0].1, 4);
+    assert_floats(&dust_asset.attrs[0].2, &pc_colors);
+    assert!(snap0.material(dust_asset.material).is_some());
+    let dust0 = snap0.entity(dust_entity).unwrap();
+    assert_eq!(dust0.geometry, [0u8; 16]);
+    assert_eq!(dust0.visibility, 63);
+    let dust5 = snap5.entity(dust_entity).unwrap();
+    assert_floats(
+        &[dust5.transform[3], dust5.transform[7], dust5.transform[11]],
+        &[1.0, 2.0, 3.0],
+    );
 }

@@ -16,6 +16,7 @@ use bytemuck::{Pod, Zeroable};
 use glam::{Mat3, Mat4, Vec3};
 use wgpu::util::DeviceExt;
 
+use super::scene::affine_row_major_to_mat4;
 use super::{
     Frame, GpuCacheStats, MeshKey, PreparedMesh, PreparedScene, Preset, Settings, Shading, View,
 };
@@ -52,6 +53,8 @@ struct Uniforms {
 struct GpuInstance {
     model_to_view: [[f32; 4]; 4],
     normal_to_view: [[f32; 4]; 4],
+    /// Linear RGBA override; `w == 0.0` selects `uniforms.clay.xyz`.
+    color: [f32; 4],
 }
 
 struct DrawRun {
@@ -298,6 +301,53 @@ fn empty_frame(settings: &Settings, need_depth: bool) -> Result<Frame> {
 
 type VisibleBatch = (Vec<GpuInstance>, Vec<DrawRun>, Vec<Arc<PreparedMesh>>);
 
+fn push_visible_instance(
+    instances: &mut Vec<GpuInstance>,
+    draws: &mut Vec<DrawRun>,
+    active_meshes: &mut Vec<Arc<PreparedMesh>>,
+    seen: &mut HashSet<MeshKey>,
+    mesh: &Arc<PreparedMesh>,
+    model_to_view: Mat4,
+    color: [f32; 4],
+) -> Result<()> {
+    let idx = u32::try_from(instances.len()).context("instance count exceeds u32")?;
+    let next = idx.checked_add(1).context("instance count exceeds u32")?;
+    instances.push(GpuInstance {
+        model_to_view: model_to_view.to_cols_array_2d(),
+        normal_to_view: normal_matrix(model_to_view).to_cols_array_2d(),
+        color,
+    });
+
+    let key = mesh.key;
+    if let Some(last) = draws.last_mut().filter(|run| run.key == key) {
+        last.end = next;
+    } else {
+        draws.push(DrawRun {
+            key,
+            start: idx,
+            end: next,
+        });
+    }
+    if seen.insert(key) {
+        active_meshes.push(Arc::clone(mesh));
+    }
+    Ok(())
+}
+
+fn cloud_color(colors: Option<&[[f32; 4]]>, index: usize) -> [f32; 4] {
+    let Some(c) = colors.and_then(|list| list.get(index)) else {
+        return [1.0, 1.0, 1.0, 0.0];
+    };
+    let channel = |v: f32| {
+        if v.is_finite() {
+            v.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    };
+    [channel(c[0]), channel(c[1]), channel(c[2]), 1.0]
+}
+
 fn collect_visible(scene: &PreparedScene, view: &View) -> Result<VisibleBatch> {
     let mut instances = Vec::new();
     let mut draws: Vec<DrawRun> = Vec::new();
@@ -318,26 +368,43 @@ fn collect_visible(scene: &PreparedScene, view: &View) -> Result<VisibleBatch> {
         ) {
             continue;
         }
+        push_visible_instance(
+            &mut instances,
+            &mut draws,
+            &mut active_meshes,
+            &mut seen,
+            &inst.mesh,
+            model_to_view,
+            [1.0, 1.0, 1.0, 0.0],
+        )?;
+    }
 
-        let idx = u32::try_from(instances.len()).context("instance count exceeds u32")?;
-        let next = idx.checked_add(1).context("instance count exceeds u32")?;
-        instances.push(GpuInstance {
-            model_to_view: model_to_view.to_cols_array_2d(),
-            normal_to_view: normal_matrix(model_to_view).to_cols_array_2d(),
-        });
-
-        let key = inst.mesh.key;
-        if let Some(last) = draws.last_mut().filter(|run| run.key == key) {
-            last.end = next;
-        } else {
-            draws.push(DrawRun {
-                key,
-                start: idx,
-                end: next,
-            });
+    for cloud in &scene.instance_clouds {
+        if cloud.mesh.indices.is_empty() || cloud.transforms.is_empty() {
+            continue;
         }
-        if seen.insert(key) {
-            active_meshes.push(Arc::clone(&inst.mesh));
+        let parent_to_view = view.world_to_view * cloud.parent;
+        for (i, m) in cloud.transforms.iter().enumerate() {
+            let local = affine_row_major_to_mat4(m);
+            let model_to_view = parent_to_view * local;
+            ensure!(model_to_view.is_finite(), "projection overflow");
+            if !aabb_in_frustum(
+                cloud.mesh.bounds_min,
+                cloud.mesh.bounds_max,
+                &model_to_view,
+                view,
+            ) {
+                continue;
+            }
+            push_visible_instance(
+                &mut instances,
+                &mut draws,
+                &mut active_meshes,
+                &mut seen,
+                &cloud.mesh,
+                model_to_view,
+                cloud_color(cloud.colors.as_deref(), i),
+            )?;
         }
     }
 

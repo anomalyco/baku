@@ -34,6 +34,7 @@ const DT_INT8: i16 = 1;
 const DT_INT32: i16 = 3;
 const DT_FLOAT: i16 = 5;
 const DT_FLOAT3: i16 = 7;
+const DT_FLOAT_COLOR: i16 = 10;
 
 const DOMAIN_POINT: i8 = 0;
 const DOMAIN_CURVE: i8 = 4;
@@ -807,7 +808,8 @@ fn check_curves_limit(
     let last_off = curves
         .checked_mul(4)
         .ok_or(Invalid("curve offset overflow"))?;
-    let last = read_i32(offset_bytes, last_off, endian).ok_or(Invalid("truncated curve offsets"))?;
+    let last =
+        read_i32(offset_bytes, last_off, endian).ok_or(Invalid("truncated curve offsets"))?;
     if first != 0 || usize::try_from(last).ok() != Some(points) {
         return Err(Invalid("curve offsets do not span point count"));
     }
@@ -851,15 +853,21 @@ fn check_curves_limit(
                     total_verts = total_verts
                         .checked_add(verts)
                         .filter(|&v| i32::try_from(v).is_ok())
-                        .ok_or(Invalid("curves render proxy exceeds 32-bit vertex index limit"))?;
+                        .ok_or(Invalid(
+                            "curves render proxy exceeds 32-bit vertex index limit",
+                        ))?;
                     total_corners = total_corners
                         .checked_add(corners)
                         .filter(|&c| i32::try_from(c).is_ok())
-                        .ok_or(Invalid("curves render proxy exceeds 32-bit corner index limit"))?;
+                        .ok_or(Invalid(
+                            "curves render proxy exceeds 32-bit corner index limit",
+                        ))?;
                     total_edges = total_edges
                         .checked_add(edges)
                         .filter(|&e| i32::try_from(e).is_ok())
-                        .ok_or(Invalid("curves render proxy exceeds 32-bit edge index limit"))?;
+                        .ok_or(Invalid(
+                            "curves render proxy exceeds 32-bit edge index limit",
+                        ))?;
                     if total_corners.max(total_verts) > max_work {
                         return Err(Invalid("curves render proxy exceeds work limit"));
                     }
@@ -900,11 +908,15 @@ fn check_curves_limit(
                     total_corners = total_corners
                         .checked_add(corners)
                         .filter(|&c| i32::try_from(c).is_ok())
-                        .ok_or(Invalid("curves tessellation exceeds 32-bit corner index limit"))?;
+                        .ok_or(Invalid(
+                            "curves tessellation exceeds 32-bit corner index limit",
+                        ))?;
                     total_verts = total_verts
                         .checked_add(verts)
                         .filter(|&v| i32::try_from(v).is_ok())
-                        .ok_or(Invalid("curves tessellation exceeds 32-bit vertex index limit"))?;
+                        .ok_or(Invalid(
+                            "curves tessellation exceeds 32-bit vertex index limit",
+                        ))?;
                     if total_corners.max(total_verts) > max_work {
                         return Err(Invalid("curves tessellation exceeds work limit"));
                     }
@@ -1071,6 +1083,143 @@ fn read_curves(id: Value<'_>, max_work: usize, proxy: bool) -> crate::Result<Opt
         &resolutions,
         &cyclic,
     ))
+}
+
+/// Per-point values of one native `PointCloud` attribute.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PointAttrValues {
+    Float(Vec<f32>),
+    Float3(Vec<[f32; 3]>),
+    Float4(Vec<[f32; 4]>),
+    Int(Vec<i32>),
+}
+
+/// Zero-tessellation view of a native `PointCloud` datablock: point positions,
+/// radii (defaulting to `0.01` when absent) and every supported non-geometry point attribute.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PointCloudData {
+    pub count: usize,
+    pub positions: Vec<[f32; 3]>,
+    pub radii: Vec<f32>,
+    pub attrs: Vec<(String, PointAttrValues)>,
+}
+
+fn decode_finite_f32(attr: &NamedAttr<'_>, expected: usize, endian: Endian) -> Option<Vec<f32>> {
+    if attr.dtype != DT_FLOAT {
+        return None;
+    }
+    validate_attr(attr, expected, 4)?;
+    let first = endian.f32(attr.bytes.get(..4)?.try_into().ok()?);
+    if !first.is_finite() {
+        return None;
+    }
+    if attr.single {
+        return Some(vec![first; expected]);
+    }
+    let mut out = Vec::with_capacity(expected);
+    for chunk in attr.bytes.as_chunks::<4>().0.iter().take(expected) {
+        let value = endian.f32(*chunk);
+        if !value.is_finite() {
+            return None;
+        }
+        out.push(value);
+    }
+    Some(out)
+}
+
+fn decode_f32x4(attr: &NamedAttr<'_>, expected: usize, endian: Endian) -> Option<Vec<[f32; 4]>> {
+    if attr.dtype != DT_FLOAT_COLOR {
+        return None;
+    }
+    validate_attr(attr, expected, 16)?;
+    let decode = |chunk: &[u8]| -> Option<[f32; 4]> {
+        let mut out = [0.0f32; 4];
+        for (value, raw) in out.iter_mut().zip(chunk.as_chunks::<4>().0) {
+            let v = endian.f32(*raw);
+            if !v.is_finite() {
+                return None;
+            }
+            *value = v;
+        }
+        Some(out)
+    };
+    let first = decode(attr.bytes.get(..16)?)?;
+    if attr.single {
+        return Some(vec![first; expected]);
+    }
+    let mut out = Vec::with_capacity(expected);
+    for chunk in attr.bytes.as_chunks::<16>().0.iter().take(expected) {
+        out.push(decode(chunk)?);
+    }
+    Some(out)
+}
+
+/// Decode a native `PointCloud` (`PT`) datablock into raw point arrays and
+/// attributes without tessellating it into a mesh.
+#[must_use]
+pub fn read_pointcloud_data(blend: &Blend<'_>, old: u64) -> Option<PointCloudData> {
+    let id = blend.get(old)?;
+    if id.ty() != "PointCloud" {
+        return None;
+    }
+    if id.field("type").is_some() && id.int("type") != 0 {
+        return None;
+    }
+    let count = usize::try_from(int_field(&id, &["totpoint"])?).ok()?;
+    if count == 0 {
+        return None;
+    }
+    let storage = match id.field("attribute_storage") {
+        Some(storage) => read_storage_attrs(blend, storage)?,
+        None => Vec::new(),
+    };
+    let endian = blend.header().endian;
+    let pos_attr = find_attr(&storage, "position", DOMAIN_POINT)?;
+    if pos_attr.dtype != DT_FLOAT3 {
+        return None;
+    }
+    validate_attr(pos_attr, count, 12)?;
+    let positions = decode_f32x3(pos_attr, count, endian)?;
+    let rad_attr = find_attr(&storage, "radius", DOMAIN_POINT);
+    if let Some(attr) = rad_attr {
+        if attr.dtype != DT_FLOAT {
+            return None;
+        }
+        validate_attr(attr, count, 4)?;
+    }
+    let radii = match rad_attr {
+        Some(attr) => decode_finite_f32(attr, count, endian)?,
+        None => vec![DEFAULT_RADIUS; count],
+    };
+    let mut attrs = Vec::new();
+    for attr in &storage {
+        if attr.name == "position" || attr.name == "radius" {
+            continue;
+        }
+        if attr.domain != DOMAIN_POINT && attr.domain >= 0 {
+            continue;
+        }
+        let values = match attr.dtype {
+            DT_FLOAT => PointAttrValues::Float(decode_finite_f32(attr, count, endian)?),
+            DT_FLOAT3 => {
+                validate_attr(attr, count, 12)?;
+                PointAttrValues::Float3(decode_f32x3(attr, count, endian)?)
+            }
+            DT_FLOAT_COLOR => PointAttrValues::Float4(decode_f32x4(attr, count, endian)?),
+            DT_INT32 => {
+                validate_attr(attr, count, 4)?;
+                PointAttrValues::Int(decode_i32(attr, count, endian)?)
+            }
+            _ => continue,
+        };
+        attrs.push((attr.name.clone(), values));
+    }
+    Some(PointCloudData {
+        count,
+        positions,
+        radii,
+        attrs,
+    })
 }
 
 fn read_pointcloud(id: Value<'_>, max_work: usize) -> Option<Mesh> {
@@ -1282,20 +1431,56 @@ fn tessellate_ribbon(
             let e_d0 = push_edge(&mut edges, a1, b0);
             let e_d1 = push_edge(&mut edges, b1, a0);
             emit_tri(
-                a0, a1, b0, e_r0, e_d0, e_left, &out_pos, &mut normals, &mut corner_verts,
-                &mut corner_edges, &mut face_offsets,
+                a0,
+                a1,
+                b0,
+                e_r0,
+                e_d0,
+                e_left,
+                &out_pos,
+                &mut normals,
+                &mut corner_verts,
+                &mut corner_edges,
+                &mut face_offsets,
             );
             emit_tri(
-                a1, b1, b0, e_right, e_r1, e_d0, &out_pos, &mut normals, &mut corner_verts,
-                &mut corner_edges, &mut face_offsets,
+                a1,
+                b1,
+                b0,
+                e_right,
+                e_r1,
+                e_d0,
+                &out_pos,
+                &mut normals,
+                &mut corner_verts,
+                &mut corner_edges,
+                &mut face_offsets,
             );
             emit_tri(
-                b0, b1, a0, e_r1, e_d1, e_left, &out_pos, &mut normals, &mut corner_verts,
-                &mut corner_edges, &mut face_offsets,
+                b0,
+                b1,
+                a0,
+                e_r1,
+                e_d1,
+                e_left,
+                &out_pos,
+                &mut normals,
+                &mut corner_verts,
+                &mut corner_edges,
+                &mut face_offsets,
             );
             emit_tri(
-                b1, a1, a0, e_right, e_r0, e_d1, &out_pos, &mut normals, &mut corner_verts,
-                &mut corner_edges, &mut face_offsets,
+                b1,
+                a1,
+                a0,
+                e_right,
+                e_r0,
+                e_d1,
+                &out_pos,
+                &mut normals,
+                &mut corner_verts,
+                &mut corner_edges,
+                &mut face_offsets,
             );
         } else {
             for i in 0..spans {
@@ -1310,12 +1495,30 @@ fn tessellate_ribbon(
                 let e_right = push_edge(&mut edges, a1, b1);
                 let e_diag = push_edge(&mut edges, a1, b0);
                 emit_tri(
-                    a0, a1, b0, e_ra, e_diag, e_left, &out_pos, &mut normals, &mut corner_verts,
-                    &mut corner_edges, &mut face_offsets,
+                    a0,
+                    a1,
+                    b0,
+                    e_ra,
+                    e_diag,
+                    e_left,
+                    &out_pos,
+                    &mut normals,
+                    &mut corner_verts,
+                    &mut corner_edges,
+                    &mut face_offsets,
                 );
                 emit_tri(
-                    a1, b1, b0, e_right, e_rb, e_diag, &out_pos, &mut normals, &mut corner_verts,
-                    &mut corner_edges, &mut face_offsets,
+                    a1,
+                    b1,
+                    b0,
+                    e_right,
+                    e_rb,
+                    e_diag,
+                    &out_pos,
+                    &mut normals,
+                    &mut corner_verts,
+                    &mut corner_edges,
+                    &mut face_offsets,
                 );
             }
         }
@@ -1380,7 +1583,9 @@ pub struct StrandAttribute {
 /// Control point and strand counts with every numeric attribute of a Curves ID
 /// that is not part of its geometry, reporting malformed or non-finite
 /// attribute payloads as an error instead of dropping them.
-pub fn try_attributes(id: Value<'_>) -> crate::Result<Option<(usize, usize, Vec<StrandAttribute>)>> {
+pub fn try_attributes(
+    id: Value<'_>,
+) -> crate::Result<Option<(usize, usize, Vec<StrandAttribute>)>> {
     use crate::Error::Invalid;
     if id.ty() != "Curves" {
         return Ok(None);
@@ -2095,13 +2300,36 @@ mod tests {
         b.set_u64(cv, 0, "Curves", "geometry.point_size", 2);
         b.set_u64(cv, 0, "Curves", "geometry.curve_size", 1);
         b.set_u64(cv, 0, "Curves", "geometry.curve_offsets", 3);
-        b.set_u64(cv, 0, "Curves", "geometry.attribute_storage.dna_attributes", 2);
-        b.set_u64(cv, 0, "Curves", "geometry.attribute_storage.dna_attributes_num", 2);
+        b.set_u64(
+            cv,
+            0,
+            "Curves",
+            "geometry.attribute_storage.dna_attributes",
+            2,
+        );
+        b.set_u64(
+            cv,
+            0,
+            "Curves",
+            "geometry.attribute_storage.dna_attributes_num",
+            2,
+        );
         let pos: Vec<u8> = [0.0f32, 0.0, 0.0, 0.0, 0.0, 1.0]
             .into_iter()
             .flat_map(f32::to_le_bytes)
             .collect();
-        push_attr(&mut b, attrs, 0, 10, "position", DT_FLOAT3, DOMAIN_POINT, 2, false, pos);
+        push_attr(
+            &mut b,
+            attrs,
+            0,
+            10,
+            "position",
+            DT_FLOAT3,
+            DOMAIN_POINT,
+            2,
+            false,
+            pos,
+        );
         push_attr(
             &mut b,
             attrs,
@@ -2188,8 +2416,20 @@ mod tests {
         bad_attr.set_u64(cv, 0, "Curves", "geometry.point_size", 2);
         bad_attr.set_u64(cv, 0, "Curves", "geometry.curve_size", 1);
         bad_attr.set_u64(cv, 0, "Curves", "geometry.curve_offsets", 3);
-        bad_attr.set_u64(cv, 0, "Curves", "geometry.attribute_storage.dna_attributes", 2);
-        bad_attr.set_u64(cv, 0, "Curves", "geometry.attribute_storage.dna_attributes_num", 2);
+        bad_attr.set_u64(
+            cv,
+            0,
+            "Curves",
+            "geometry.attribute_storage.dna_attributes",
+            2,
+        );
+        bad_attr.set_u64(
+            cv,
+            0,
+            "Curves",
+            "geometry.attribute_storage.dna_attributes_num",
+            2,
+        );
         let pos: Vec<u8> = [0.0f32, 0.0, 0.0, 0.0, 0.0, 1.0]
             .into_iter()
             .flat_map(f32::to_le_bytes)
@@ -2198,8 +2438,30 @@ mod tests {
             .into_iter()
             .flat_map(f32::to_le_bytes)
             .collect();
-        push_attr(&mut bad_attr, attrs, 0, 10, "position", DT_FLOAT3, DOMAIN_POINT, 2, false, pos);
-        push_attr(&mut bad_attr, attrs, 1, 20, "weight", DT_FLOAT, DOMAIN_POINT, 2, false, nan_vals);
+        push_attr(
+            &mut bad_attr,
+            attrs,
+            0,
+            10,
+            "position",
+            DT_FLOAT3,
+            DOMAIN_POINT,
+            2,
+            false,
+            pos,
+        );
+        push_attr(
+            &mut bad_attr,
+            attrs,
+            1,
+            20,
+            "weight",
+            DT_FLOAT,
+            DOMAIN_POINT,
+            2,
+            false,
+            nan_vals,
+        );
         let bad_attr_file = bad_attr.finish();
         let cv_val = bad_attr_file.get(1).unwrap();
         assert!(try_attributes(cv_val).is_err());

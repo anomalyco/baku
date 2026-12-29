@@ -13,7 +13,8 @@ mod gpu;
 mod scene;
 
 pub use scene::{
-    Instance, MeshKey, PreparedMesh, PreparedScene, TRI_SMOOTH, TRI_WIRE_0, TRI_WIRE_1, TRI_WIRE_2,
+    Instance, InstanceCloud, MeshKey, PreparedMesh, PreparedScene, TRI_SMOOTH, TRI_WIRE_0,
+    TRI_WIRE_1, TRI_WIRE_2, unit_octahedron_mesh,
 };
 
 #[derive(Debug, Clone, Copy)]

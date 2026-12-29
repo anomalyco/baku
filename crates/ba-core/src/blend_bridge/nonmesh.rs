@@ -72,11 +72,9 @@ pub(in crate::blend_bridge) fn prepare(file: &Blend<'_>, objects: &mut [Object])
                     o.data = *address;
                 }
             }
-            ObjectType::Font
-            | ObjectType::Curve
-            | ObjectType::Curves
-            | ObjectType::PointCloud
-            | ObjectType::Metaball => o.ty = ObjectType::Mesh,
+            ObjectType::Font | ObjectType::Curve | ObjectType::Curves | ObjectType::Metaball => {
+                o.ty = ObjectType::Mesh
+            }
             _ => {}
         }
     }
@@ -111,7 +109,6 @@ pub(in crate::blend_bridge) fn collect(
             "Curve" if o.object_type == 4 => ba_blend::font::tessellate(file, o.data),
             "Curve" => ba_blend::curves::tessellate(file, o.data),
             "Curves" => ba_blend::strands::render_proxy(file, o.data),
-            "PointCloud" => ba_blend::strands::tessellate(file, o.data),
             "MetaBall" => ba_blend::metaballs::tessellate(file, o.data),
             _ => continue,
         };
