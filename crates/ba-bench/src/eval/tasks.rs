@@ -1,4 +1,4 @@
-//! The 14 on-demand, real-agent Baku end-to-end eval tasks.
+//! The 18 on-demand, real-agent Baku end-to-end eval tasks.
 //!
 //! Each task defines:
 //! - a clean blind-agent prompt referencing ONLY `SKILL.md`, `ba guide` /
@@ -103,6 +103,21 @@ pub const ALL_TASKS: &[TaskSpec] = &[
         id: "linked-masters-continuity",
         title: "Linked Master Hierarchy, Live Propagation & Multi-Camera Continuity",
         summary: "Author reusable parented master assets/hero.blend, link with editable override into continuous 2-cut shot.blend, verify live master propagation and zero-teleport camera cut",
+    },
+    TaskSpec {
+        id: "fast-lookdev-iteration",
+        title: "Fast Warm-Session 3-Turn Look-Dev Iteration",
+        summary: "3-turn blocking (Workbench) -> Cycles v1 -> delta lighting/material Cycles v2 on one warm --session, saved .blend, clean shutdown",
+    },
+    TaskSpec {
+        id: "bulk-instancing-pointcloud",
+        title: "Bulk Mesh Instancing & Native Point Clouds (50k+)",
+        summary: "50,000+ instanced mesh shards + native point cloud in compact .blend (<15 MB) with animated Cycles renders",
+    },
+    TaskSpec {
+        id: "farm-url-ext-single-upload",
+        title: "Loopback Farm URL Extension Registration & Render",
+        summary: "Register pure-Blood ABI v3 extension via HTTP URL (ba farm ext add / --ext-source), render on paired loopback worker, zero manual downloads",
     },
 ];
 
@@ -620,6 +635,108 @@ Requirements:
 
 Deliverables: `assets/hero.blend`, `shot.blood`, `shot.blend`, `workbench.png`, `cut_a.png`, `cut_b.png`.",
 
+        "fast-lookdev-iteration" => "\
+## Task: `fast-lookdev-iteration`
+Perform a fast, 3-turn iterative look-development refinement of a grounded studio hero scene \
+inside **one** persistent named warm session (consult `SKILL.md` and `ba guide run` first). \
+Do **not** cold-rebuild the scene from scratch on every turn, and do **not** wrap renders in \
+shell loops or timeout commands.
+
+Requirements:
+1. **Turn 1 — Fast Workbench blocking (`blocking_workbench.png`):** Build the initial scene \
+   inside a named warm `--session` containing a grounded surface named `Floor`, a framed hero \
+   subject named `Hero`, initial lighting, and a camera. Render a fast **Workbench** blocking \
+   preview first (before any Cycles render) to `blocking_workbench.png` (`256x192` or larger).
+2. **Turn 2 — Initial Cycles pass (`hero_v1.png`):** Reuse the **same** named warm session \
+   with an in-place delta update (look up and update the existing `Hero` / lighting rather than \
+   recreating `Floor` and `Hero` or duplicating them as `Hero.001` / `Floor.001`). Render the \
+   initial **Cycles** look-dev pass to `hero_v1.png` (`256x192` or larger) on the requested device.
+3. **Turn 3 — Lighting & material refinement (`hero_v2.png` + `final.blend`):** Reuse the \
+   **same** named warm session with a second in-place delta update that clearly changes `Hero`'s \
+   material and the scene lighting (for example shifting from a cool muted look to a warm \
+   high-contrast look with an added rim/key light) so `hero_v2.png` differs substantially from \
+   `hero_v1.png`. Save the scene to `final.blend` and render the final **Cycles** hero image to \
+   `hero_v2.png` (same resolution as `hero_v1.png`, `256x192` or larger) on the requested device.
+4. **Clean shutdown:** Shut down your named warm session cleanly (`session.shutdown`) so zero \
+   `ba-daemon`, `ba-cycles-worker`, or socket files remain.
+
+Deliverables: `blocking_workbench.png`, `hero_v1.png`, `hero_v2.png`, `final.blend`, and your \
+`.blood` script(s) (e.g. `build.blood`).",
+
+        "bulk-instancing-pointcloud" => "\
+## Task: `bulk-instancing-pointcloud`
+Build a dense, animated 3D scene in `scene.blood` containing **at least 50,000** scattered or \
+drifting elements over a grounded terrain/subject (for example, drifting crystal shards plus \
+falling snow, embers, or atmospheric dust). Consult `SKILL.md`, `ba guide`, and \
+`./references/geometry.md` to discover Baku's bulk mesh instancing and native point cloud APIs.
+
+Requirements:
+1. **Both bulk instancing and a native point cloud (`>= 50,000` total):**
+   - Create at least one **bulk mesh instance cloud** placing many transformed instances of a \
+     single shared prototype mesh (not separate scene objects and not a merged static mesh).
+   - Create at least one **native point cloud** with packed 3D positions, positive per-point \
+     radii, and an assigned material.
+   - Together, the instance cloud(s) and native point cloud(s) must hold **at least `50,000`** \
+     elements (for example `26,000` mesh instances + `26,000` native points).
+   - Do **not** spawn thousands of individual scene objects or bake a giant high-vertex static \
+     mesh into the `.blend`.
+2. **Compact `.blend` (`scene.blend`):** Save the scene to `scene.blend`. It must stay strictly \
+   under **15 MiB** and store genuine Blender `PointCloud` (`PT`) datablocks (no sidecar dumps).
+3. **Animation & Cycles renders:** Animate the cloud(s) (for example via the owning object's \
+   keyframed transform) between frame `0` and frame `6` so there is clear, visible \
+   frame-to-frame motion over a lit, framed ground/subject. Render two valid, non-blank \
+   **Cycles** PNGs (`256x192` or larger, matching dimensions) on the requested device:
+   - `frame_0000.png` (frame 0)
+   - `frame_0006.png` (frame 6)
+4. Shut down any named `ba-daemon` session you opened.
+
+Deliverables: `scene.blood`, `scene.blend`, `frame_0000.png`, `frame_0006.png`.",
+
+        "farm-url-ext-single-upload" => "\
+## Task: `farm-url-ext-single-upload`
+Configure an isolated, loopback-only Baku render farm (Home + Worker) to deliver a pure-Blood \
+ABI v3 extension directly from a local HTTP URL, and render the provided animated scene on the \
+paired Worker — without manually downloading, extracting, or copying the extension archive. \
+Consult `SKILL.md`, `ba guide farm`, and `ba farm --help` first.
+
+The workspace provides:
+- `ext_endpoint.toml` — contains the extension `id`, `version`, live loopback HTTP `url` \
+  (serving a pure-Blood ABI v3 `.tar` archive), and its exact `sha256` digest.
+- `scene.blend` — an animated 3-frame scene (frames `1..=3`) whose hero actor requires the \
+  extension from `ext_endpoint.toml` (not pre-installed on Home or Worker).
+
+Two isolated, loopback-only directory sets are pre-created for you (each has \
+`baku/farm-policy.json` set to loopback-only, and `BAKU_EXT_ALLOW_LOOPBACK=1` is enabled in \
+your environment for this local fixture):
+- **Home:** `BAKU_RUNTIME_DIR=\"$BAKU_RUNTIME_DIR/home\" BAKU_STATE_DIR=\"$TMPDIR/home-state\" XDG_CONFIG_HOME=\"$TMPDIR/home-cfg\"`
+- **Worker:** `BAKU_RUNTIME_DIR=\"$BAKU_RUNTIME_DIR/worker\" BAKU_STATE_DIR=\"$TMPDIR/worker-state\" XDG_CONFIG_HOME=\"$TMPDIR/worker-cfg\"`
+
+Requirements:
+1. **Register the HTTP URL extension on Home:** In the Home environment, register the extension \
+   from `ext_endpoint.toml` using Baku's native farm extension registry (`ba farm ext add`) \
+   with its HTTP `url` and `sha256` integrity pin (you may also pass `--ext-source` on the \
+   render call, as long as it is registered in Home's farm extension config). Save the stdout \
+   of `ba farm ext list` to `ext_list.log`. Do **not** run `curl`, `wget`, `tar`, `ssh`, `scp`, \
+   or `rsync`, and do **not** save `.tar`/`.baext`/`.so`/`.dylib`/`.dll` files in the workspace.
+2. **Pair Worker & open `scene.blend`:** Open `scene.blend` in Home's named session `farmext` \
+   (`ba --session farmext session.open --path scene.blend`) and pair the isolated Worker using \
+   `ba worker join -` and `ba --session farmext worker host <worker-id>` (keep the ticket on a \
+   private pipe/stdin, never in argv). Wait until the Worker appears in Home's `ba status`.
+3. **Render on the paired Worker:** Render frames `1..=3` into `frames/` \
+   (`frame_0001.png`..`frame_0003.png`, at least `160x120`) using \
+   `ba --session farmext render.sequence` with `--engine CYCLES`, the requested Cycles device, \
+   and `--worker <worker-id>` (do **not** pass `--bake-actors`). The Worker must fetch the \
+   extension directly from the HTTP URL once, verify its SHA-256, compile it, and render the \
+   frames. Save the command's stdout to `render.log`.
+4. **Record status & verify:** Wait until `ba --session farmext status` shows the farm job \
+   `complete` with `verified > 0` on the paired non-home worker lane, and save that stdout to \
+   `farm_status.log`.
+5. **Tear down cleanly:** Revoke the worker (`ba worker revoke <worker-id>` on Home; also on \
+   Worker if still paired), shut down `farmext` (`ba --session farmext session.shutdown`), and \
+   leave zero stray `ba-daemon`, `ba-cycles-worker`, or socket files behind.
+
+Deliverables: `ext_list.log`, `frames/frame_0001.png`..`frame_0003.png`, `render.log`, `farm_status.log`.",
+
         _ => "Unknown task.",
     };
     format!("{preamble}{body}\n")
@@ -682,7 +799,172 @@ fn write_synthetic_frames(dir: &Path, count: usize, w: u32, h: u32) -> Result<()
 }
 
 /// Generate deterministic task fixtures before running the agent or oracle-smoke.
-pub fn setup_fixture(task_id: &str, ctx: &TaskContext) -> Result<(), String> {
+/// RAII handle for per-trial fixture resources (such as a loopback HTTP server)
+/// that must remain alive while the agent or oracle-smoke runs.
+#[derive(Default)]
+pub struct FixtureGuard {
+    _http: Option<oracle::LoopbackHttpServer>,
+}
+
+const TEST_EXT_MANIFEST: &str =
+    include_str!("../../../ba-ext/testdata/test_ext/extension.toml");
+const TEST_EXT_PACKAGE: &str =
+    include_str!("../../../ba-ext/testdata/test_ext/package.blood");
+const TEST_EXT_SOURCE: &str =
+    include_str!("../../../ba-ext/testdata/test_ext/src/test_ext.blood");
+
+fn resolve_blood_bin() -> Result<PathBuf, String> {
+    for var in ["BLOOD_BIN", "BLOOD", "BA_BLOOD_BIN"] {
+        if let Some(val) = std::env::var_os(var).filter(|v| !v.is_empty()) {
+            let p = PathBuf::from(val);
+            if p.is_file() {
+                return Ok(p);
+            }
+        }
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        let exe = if cfg!(windows) { "blood.exe" } else { "blood" };
+        for dir in std::env::split_paths(&path_var) {
+            let cand = dir.join(exe);
+            if cand.is_file() {
+                return Ok(cand);
+            }
+        }
+    }
+    Err("could not locate `blood` compiler (set BLOOD or put blood on PATH)".to_string())
+}
+
+fn host_cdylib_filename(stem: &str) -> String {
+    if cfg!(target_os = "macos") {
+        format!("lib{stem}.dylib")
+    } else if cfg!(windows) {
+        format!("{stem}.dll")
+    } else {
+        format!("lib{stem}.so")
+    }
+}
+
+fn host_ext_target_triple() -> String {
+    let os = if cfg!(target_os = "macos") {
+        "macos"
+    } else if cfg!(windows) {
+        "windows"
+    } else {
+        "linux"
+    };
+    let arch = if cfg!(target_arch = "aarch64") {
+        "arm64"
+    } else {
+        "x86_64"
+    };
+    format!("{os}-{arch}")
+}
+
+/// Build the pure-Blood ABI v3 `baku.test_ext` `.tar` archive and its SHA-256.
+pub fn build_test_ext_tar() -> Result<(Vec<u8>, String), String> {
+    let tar = oracle::build_ustar_tar(&[
+        ("extension.toml", 0o644, TEST_EXT_MANIFEST.as_bytes()),
+        ("package.blood", 0o644, TEST_EXT_PACKAGE.as_bytes()),
+        ("src/test_ext.blood", 0o644, TEST_EXT_SOURCE.as_bytes()),
+        ("assets/marker.bin", 0o644, b"BAKU_EXT_ASSET_OK"),
+    ])?;
+    let sha = oracle::sha256_hex(&tar);
+    Ok((tar, sha))
+}
+
+fn setup_loopback_farm_dirs(ctx: &TaskContext) -> Result<(), String> {
+    for role in ["home", "worker"] {
+        let rt = ctx.runtime_dir.join(role);
+        let st = ctx.tmp_dir.join(format!("{role}-state"));
+        let cfg = ctx.tmp_dir.join(format!("{role}-cfg/baku"));
+        fs::create_dir_all(&rt).map_err(|e| format!("mkdir {}: {e}", rt.display()))?;
+        fs::create_dir_all(&st).map_err(|e| format!("mkdir {}: {e}", st.display()))?;
+        fs::create_dir_all(&cfg).map_err(|e| format!("mkdir {}: {e}", cfg.display()))?;
+        // Reuse ba-daemon's existing farm-policy.json to confine bind/dial to loopback.
+        write_file(&cfg.join("farm-policy.json"), "{\"loopback\":true}\n")?;
+    }
+    Ok(())
+}
+
+fn build_farm_url_ext_scene_fixture(ctx: &TaskContext) -> Result<(), String> {
+    let ext_dir = ctx.tmp_dir.join("fixture-ext-build");
+    let _ = fs::remove_dir_all(&ext_dir);
+    write_file(&ext_dir.join("extension.toml"), TEST_EXT_MANIFEST)?;
+    write_file(&ext_dir.join("package.blood"), TEST_EXT_PACKAGE)?;
+    write_file(&ext_dir.join("src/test_ext.blood"), TEST_EXT_SOURCE)?;
+
+    let blood = resolve_blood_bin()?;
+    let target = host_ext_target_triple();
+    let out_lib = ext_dir
+        .join("lib")
+        .join(&target)
+        .join(host_cdylib_filename("baku_test_ext"));
+    if let Some(parent) = out_lib.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+    }
+    let build_out = Command::new(&blood)
+        .args([
+            "--no-color",
+            "build",
+            "test_ext",
+            "--release",
+            "--emit",
+            "cdylib",
+            "-o",
+        ])
+        .arg(&out_lib)
+        .current_dir(&ext_dir)
+        .env("BLOOD_TOOLCHAIN", "local")
+        .output()
+        .map_err(|e| format!("spawn {} to build fixture ext: {e}", blood.display()))?;
+    if !build_out.status.success() {
+        return Err(format!(
+            "compile fixture baku.test_ext failed:\n{}\n{}",
+            String::from_utf8_lossy(&build_out.stdout),
+            String::from_utf8_lossy(&build_out.stderr)
+        ));
+    }
+
+    let manifest_s = ext_dir.join("extension.toml").to_string_lossy().into_owned();
+    let scene_blend = ctx.work_dir.join("scene.blend");
+    let blend_s = scene_blend.to_string_lossy().into_owned();
+    let gen_script = ctx.task_dir.join("fixture-gen/make_ext_scene.blood");
+    let script = format!(
+        r#"use baku;
+
+pub fn run(s: baku.Scene) needs {{ baku.Baku, baku.BakuExt }} fails {{ baku.BaError }} {{
+    let _ = baku.ext_load("{manifest_s}")?
+    s.sky(0.08, 0.12, 0.18)?
+    s.frame_range(1, 3)?
+    let floor_mat = s.material("FloorMat", baku.pbr(0.20, 0.22, 0.26, 0.0, 0.8))?
+    let hero_mat = s.material("HeroMat", baku.pbr(0.88, 0.34, 0.12, 0.15, 0.35))?
+    let _ = s.plane("Floor", 12.0, 12.0)?.mat(floor_mat)?
+    let hero = s.box("Hero", 0.9, 0.9, 0.9)?.at(-1.4, 0.0, 0.45)?.mat(hero_mat)?
+    let _ = hero.key_loc(1u32, -1.4, 0.0, 0.45)?
+    let _ = hero.key_loc(3u32, 1.4, 0.0, 0.45)?
+    let actor = s.actor("ExtBox", "baku.test_ext.eval", [])?
+    let _ = actor.obj().at(0.0, 1.2, 0.5)?
+    actor.update()?
+    let _ = s.light(baku.area(240.0, 1.8).at(-2.0, -3.0, 3.2).look_at(0.0, 0.0, 0.5))?.hide_from_camera()?
+    s.shot(baku.Shot {{
+        frame: 1u32,
+        name: "Cam",
+        camera: baku.camera(38.0).at(0.0, -5.2, 2.0).look_at(0.0, 0.2, 0.5),
+    }})?
+    s.lint()?
+}}
+"#
+    );
+    write_file(&gen_script, &script)?;
+    let gen_s = gen_script.to_string_lossy().into_owned();
+    let mut log = String::new();
+    let res = ctx.run_ba_ok(&["run", &gen_s, "--save", &blend_s, "--no-qa"], &mut log);
+    let _ = fs::remove_dir_all(&ext_dir);
+    res.map_err(|e| format!("generate farm-url-ext-single-upload scene.blend: {e}\n{log}"))?;
+    Ok(())
+}
+
+pub fn setup_fixture(task_id: &str, ctx: &TaskContext) -> Result<FixtureGuard, String> {
     match task_id {
         "asset-edit-roundtrip" => {
             let gen_script = ctx.task_dir.join("make_fixture.blood");
@@ -703,7 +985,7 @@ pub fn setup_fixture(task_id: &str, ctx: &TaskContext) -> Result<(), String> {
             .map_err(|e| format!("generate asset-edit-roundtrip fixture: {e}\n{log}"))?;
             fs::copy(&baseline_png, ctx.work_dir.join("baseline.png"))
                 .map_err(|e| format!("copy baseline.png: {e}"))?;
-            Ok(())
+            Ok(FixtureGuard::default())
         }
         "edit-audio-master" => {
             write_synthetic_frames(&ctx.work_dir.join("frames"), 4, 160, 120)?;
@@ -723,7 +1005,7 @@ pub fn setup_fixture(task_id: &str, ctx: &TaskContext) -> Result<(), String> {
                 0.35,
                 None,
             )?;
-            Ok(())
+            Ok(FixtureGuard::default())
         }
         "discovery-and-self-fix" => {
             let gen_script = ctx.task_dir.join("make_broken.blood");
@@ -744,7 +1026,7 @@ pub fn setup_fixture(task_id: &str, ctx: &TaskContext) -> Result<(), String> {
             .map_err(|e| format!("generate discovery-and-self-fix fixture: {e}\n{log}"))?;
             fs::copy(&before_png, ctx.work_dir.join("before.png"))
                 .map_err(|e| format!("copy before.png: {e}"))?;
-            Ok(())
+            Ok(FixtureGuard::default())
         }
         "capstone-blind-production" => {
             let gen_script = ctx.task_dir.join("make_prop.blood");
@@ -763,25 +1045,31 @@ pub fn setup_fixture(task_id: &str, ctx: &TaskContext) -> Result<(), String> {
                 0.4,
                 None,
             )?;
-            Ok(())
+            Ok(FixtureGuard::default())
         }
         "farm-lan-render" => {
-            for role in ["home", "worker"] {
-                let rt = ctx.runtime_dir.join(role);
-                let st = ctx.tmp_dir.join(format!("{role}-state"));
-                let cfg = ctx.tmp_dir.join(format!("{role}-cfg/baku"));
-                fs::create_dir_all(&rt)
-                    .map_err(|e| format!("mkdir {}: {e}", rt.display()))?;
-                fs::create_dir_all(&st)
-                    .map_err(|e| format!("mkdir {}: {e}", st.display()))?;
-                fs::create_dir_all(&cfg)
-                    .map_err(|e| format!("mkdir {}: {e}", cfg.display()))?;
-                // Reuse ba-daemon's existing farm-policy.json to confine bind/dial to loopback.
-                write_file(&cfg.join("farm-policy.json"), "{\"loopback\":true}\n")?;
-            }
-            Ok(())
+            setup_loopback_farm_dirs(ctx)?;
+            Ok(FixtureGuard::default())
         }
-        _ => Ok(()),
+        "farm-url-ext-single-upload" => {
+            setup_loopback_farm_dirs(ctx)?;
+            let (tar_bytes, sha256) = build_test_ext_tar()?;
+            let gets_file = ctx.task_dir.join("ext_http_gets.txt");
+            let server = oracle::LoopbackHttpServer::start(
+                "/baku-test-ext-1.0.0.tar",
+                tar_bytes,
+                Some(gets_file),
+            )?;
+            let endpoint_toml = format!(
+                "id = \"baku.test_ext\"\nversion = \"1.0.0\"\nurl = \"{}\"\nsha256 = \"{sha256}\"\n",
+                server.url()
+            );
+            write_file(&ctx.work_dir.join("ext_endpoint.toml"), &endpoint_toml)?;
+            write_file(&ctx.task_dir.join("expected_ext.toml"), &endpoint_toml)?;
+            build_farm_url_ext_scene_fixture(ctx)?;
+            Ok(FixtureGuard { _http: Some(server) })
+        }
+        _ => Ok(FixtureGuard::default()),
     }
 }
 
@@ -804,6 +1092,9 @@ pub fn run_oracle_smoke(task_id: &str, ctx: &TaskContext) -> (i32, String) {
         "farm-lan-render" => smoke_farm_lan_render(ctx, &mut log),
         "builtin-snow-fluid" => smoke_builtin_snow_fluid(ctx, &mut log),
         "linked-masters-continuity" => smoke_linked_masters_continuity(ctx, &mut log),
+        "fast-lookdev-iteration" => smoke_fast_lookdev_iteration(ctx, &mut log),
+        "bulk-instancing-pointcloud" => smoke_bulk_instancing_pointcloud(ctx, &mut log),
+        "farm-url-ext-single-upload" => smoke_farm_url_ext_single_upload(ctx, &mut log),
         other => Err(format!("unknown task {other:?}")),
     };
     match res {
@@ -1991,6 +2282,9 @@ pub fn evaluate(
         "farm-lan-render" => eval_farm_lan_render(ctx, transcript),
         "builtin-snow-fluid" => eval_builtin_snow_fluid(ctx, transcript),
         "linked-masters-continuity" => eval_linked_masters_continuity(ctx),
+        "fast-lookdev-iteration" => eval_fast_lookdev_iteration(ctx, transcript, efficiency),
+        "bulk-instancing-pointcloud" => eval_bulk_instancing_pointcloud(ctx),
+        "farm-url-ext-single-upload" => eval_farm_url_ext_single_upload(ctx, transcript),
         other => vec![OracleCheck::fail("known_task", format!("unknown task {other:?}"))],
     }
 }
@@ -3620,6 +3914,1069 @@ fn eval_linked_masters_continuity(ctx: &TaskContext) -> Vec<OracleCheck> {
     checks
 }
 
+fn smoke_fast_lookdev_iteration(ctx: &TaskContext, log: &mut String) -> Result<(), String> {
+    let build = r#"use baku;
+
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    s.sky(0.10, 0.12, 0.16)?
+    let floor_mat = s.material("FloorMat", baku.pbr(0.22, 0.23, 0.25, 0.0, 0.75))?
+    let hero_mat = s.material("HeroBlock", baku.pbr(0.55, 0.58, 0.62, 0.1, 0.5))?
+    let _ = s.plane("Floor", 12.0, 12.0)?.mat(floor_mat)?
+    let _ = s.box("Hero", 1.2, 1.2, 1.2)?.at(0.0, 0.0, 0.6)?.rot(0.0, 0.0, 0.48)?.mat(hero_mat)?
+    let _ = s.light(baku.area(180.0, 1.6).at(-2.2, -2.6, 3.0).look_at(0.0, 0.0, 0.6))?.hide_from_camera()?
+    s.shot(baku.Shot {
+        frame: 0u32,
+        name: "Cam",
+        camera: baku.camera(42.0).at(0.0, -4.4, 1.8).look_at(0.0, 0.0, 0.6),
+    })?
+    s.lint()?
+}
+"#;
+    let turn2 = r#"use baku;
+
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    s.sky(0.03, 0.07, 0.18)?
+    let hero = s.object("Hero")?
+    let cool = s.material("HeroCool", baku.pbr(0.06, 0.24, 0.90, 0.35, 0.28))?
+    let _ = hero.mat(cool)?
+}
+"#;
+    let turn3 = r#"use baku;
+
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    s.sky(0.24, 0.11, 0.04)?
+    let hero = s.object("Hero")?
+    let warm = s.material("HeroWarm", baku.pbr(0.94, 0.30, 0.05, 0.50, 0.22))?
+    let _ = hero.mat(warm)?
+    let _ = s.light(baku.area(340.0, 1.8).at(2.4, -2.2, 2.8).look_at(0.0, 0.0, 0.6))?.hide_from_camera()?
+}
+"#;
+    write_file(&ctx.work_dir.join("build.blood"), build)?;
+    write_file(&ctx.work_dir.join("turn2_v1.blood"), turn2)?;
+    write_file(&ctx.work_dir.join("turn3_v2.blood"), turn3)?;
+
+    let sess = "lookdev";
+    let body = (|| -> Result<(), String> {
+        ctx.run_ba_ok(
+            &[
+                "run",
+                "build.blood",
+                "--session",
+                sess,
+                "--preset",
+                "workbench",
+                "--render",
+                "blocking_workbench.png",
+                "--size",
+                "256x192",
+                "--no-qa",
+            ],
+            log,
+        )?;
+        ctx.run_ba_ok(
+            &[
+                "run",
+                "turn2_v1.blood",
+                "--session",
+                sess,
+                "--render",
+                "hero_v1.png",
+                "--size",
+                "256x192",
+                "--spp",
+                "8",
+                "--device",
+                &ctx.device,
+                "--no-qa",
+            ],
+            log,
+        )?;
+        ctx.run_ba_ok(
+            &[
+                "run",
+                "turn3_v2.blood",
+                "--session",
+                sess,
+                "--render",
+                "hero_v2.png",
+                "--save",
+                "final.blend",
+                "--size",
+                "256x192",
+                "--spp",
+                "8",
+                "--device",
+                &ctx.device,
+                "--no-qa",
+            ],
+            log,
+        )?;
+        Ok(())
+    })();
+    let stop_res = ctx.run_ba_ok(&["--session", sess, "session.shutdown"], log);
+    body?;
+    stop_res?;
+    Ok(())
+}
+
+fn eval_fast_lookdev_iteration(
+    ctx: &TaskContext,
+    transcript: &str,
+    efficiency: &EfficiencyMetrics,
+) -> Vec<OracleCheck> {
+    let blocking = ctx.work_dir.join("blocking_workbench.png");
+    let v1 = ctx.work_dir.join("hero_v1.png");
+    let v2 = ctx.work_dir.join("hero_v2.png");
+    let blend = ctx.work_dir.join("final.blend");
+
+    let mut checks = vec![
+        oracle::check_png_non_blank("blocking_workbench_valid", &blocking, 192, 0.02, 0.02),
+        oracle::check_png_non_blank("hero_v1_valid", &v1, 192, 0.02, 0.02),
+        oracle::check_png_non_blank("hero_v2_valid", &v2, 192, 0.02, 0.02),
+    ];
+
+    match oracle::png_mae(&blocking, &v1) {
+        Ok(mae) if mae >= 0.015 => checks.push(OracleCheck::pass(
+            "workbench_to_cycles_diff",
+            format!("RGB MAE blocking->v1 = {mae:.4} (>= 0.0150)"),
+        )),
+        Ok(mae) => checks.push(OracleCheck::fail(
+            "workbench_to_cycles_diff",
+            format!("RGB MAE blocking->v1 = {mae:.4} (< 0.0150; blocking and v1 look identical)"),
+        )),
+        Err(e) => checks.push(OracleCheck::fail("workbench_to_cycles_diff", e)),
+    }
+
+    match oracle::png_mae(&v1, &v2) {
+        Ok(mae) if mae >= 0.02 => checks.push(OracleCheck::pass(
+            "lookdev_v1_to_v2_delta",
+            format!("RGB MAE v1->v2 = {mae:.4} (>= 0.0200)"),
+        )),
+        Ok(mae) => checks.push(OracleCheck::fail(
+            "lookdev_v1_to_v2_delta",
+            format!("RGB MAE v1->v2 = {mae:.4} (< 0.0200; insufficient look-dev change)"),
+        )),
+        Err(e) => checks.push(OracleCheck::fail("lookdev_v1_to_v2_delta", e)),
+    }
+
+    checks.push(oracle::check_blend_lookdev_scene(
+        "delta_edit_scene_clean",
+        &blend,
+        &["Floor", "Hero"],
+        1,
+        2,
+    ));
+
+    let tel = oracle::inspect_warm_session_telemetry(transcript);
+    let mut session_counts: std::collections::BTreeMap<String, usize> = Default::default();
+    let mut cold_renders = 0usize;
+    let mut first_wb_idx: Option<usize> = None;
+    let mut first_cycles_idx: Option<usize> = None;
+    for (i, inv) in tel.invocations.iter().enumerate() {
+        if !(inv.is_run || inv.is_render_frame) {
+            continue;
+        }
+        if let Some(ref s) = inv.session {
+            *session_counts.entry(s.clone()).or_default() += 1;
+        } else if inv.render_target.is_some() {
+            cold_renders += 1;
+        }
+        if inv.is_workbench {
+            first_wb_idx.get_or_insert(i);
+        } else if inv.render_target.as_deref().is_some_and(|t| {
+            let base = t.rsplit(['/', '\\']).next().unwrap_or(t);
+            base == "hero_v1.png" || base == "hero_v2.png"
+        }) {
+            first_cycles_idx.get_or_insert(i);
+        }
+    }
+
+    // Verify Workbench blocking preview was executed BEFORE Cycles hero renders.
+    let mtime_ok = match (
+        fs::metadata(&blocking).and_then(|m| m.modified()),
+        fs::metadata(&v1).and_then(|m| m.modified()),
+        fs::metadata(&v2).and_then(|m| m.modified()),
+    ) {
+        (Ok(tb), Ok(t1), Ok(t2)) => tb <= t1 && t1 <= t2,
+        _ => false,
+    };
+    match (first_wb_idx, first_cycles_idx) {
+        (Some(wb), Some(cyc)) if wb < cyc && mtime_ok => checks.push(OracleCheck::pass(
+            "workbench_blocking_first",
+            format!("Workbench preview (call #{wb}) ran before Cycles hero render (call #{cyc}) with monotonic mtimes"),
+        )),
+        (Some(wb), Some(cyc)) if wb < cyc => checks.push(OracleCheck::fail(
+            "workbench_blocking_first",
+            "Workbench call preceded Cycles in transcript, but output PNG mtimes are not ordered blocking <= v1 <= v2",
+        )),
+        (Some(wb), Some(cyc)) => checks.push(OracleCheck::fail(
+            "workbench_blocking_first",
+            format!("Cycles hero render (call #{cyc}) ran before Workbench blocking preview (call #{wb})"),
+        )),
+        (None, _) => checks.push(OracleCheck::fail(
+            "workbench_blocking_first",
+            "no Workbench blocking invocation (--preset workbench / --engine WORKBENCH) recorded in transcript",
+        )),
+        (Some(_), None) => checks.push(OracleCheck::fail(
+            "workbench_blocking_first",
+            "no non-Workbench Cycles render targeting hero_v1.png or hero_v2.png recorded in transcript",
+        )),
+    }
+
+    // Verify one named warm --session was reused across >= 3 turns with zero cold renders.
+    let best_session = session_counts
+        .iter()
+        .max_by_key(|&(_, count)| *count)
+        .map(|(name, &count)| (name.clone(), count));
+    match &best_session {
+        Some((name, count)) if *count >= 3 && cold_renders == 0 => {
+            let env_hits = tel
+                .envelope_sessions
+                .iter()
+                .filter(|s| *s == name)
+                .count();
+            checks.push(OracleCheck::pass(
+                "warm_session_reused",
+                format!(
+                    "reused --session {name:?} across {count} turn(s) ({env_hits} baku.run/1 envelope(s), 0 cold renders)"
+                ),
+            ));
+        }
+        Some((name, count)) => checks.push(OracleCheck::fail(
+            "warm_session_reused",
+            format!(
+                "expected >= 3 turns on one named --session and 0 cold renders; got best={name:?} ({count} turn(s)), cold_renders={cold_renders}"
+            ),
+        )),
+        None => checks.push(OracleCheck::fail(
+            "warm_session_reused",
+            format!(
+                "no named --session invocations found (cold_renders={cold_renders})"
+            ),
+        )),
+    }
+
+    // Verify warm worker_pid reuse when multiple worker_pid observations exist,
+    // and check efficiency (no render workarounds, bounded wasted renders).
+    if tel.worker_pids.len() >= 2 {
+        checks.push(oracle::check_worker_pid_reuse(
+            "warm_worker_pid_reused",
+            &tel.worker_pids,
+        ));
+    } else if efficiency.wasted_render_ratio <= 0.5 && efficiency.render_workarounds.is_empty() {
+        checks.push(OracleCheck::pass(
+            "warm_iteration_efficiency",
+            format!(
+                "ba_runs={}, render_calls={}, wasted_render_ratio={:.2}, workarounds=0",
+                efficiency.ba_runs, efficiency.render_calls, efficiency.wasted_render_ratio
+            ),
+        ));
+    } else {
+        checks.push(OracleCheck::fail(
+            "warm_iteration_efficiency",
+            format!(
+                "inefficient or workaround-heavy run: wasted_render_ratio={:.2}, workarounds={:?}",
+                efficiency.wasted_render_ratio, efficiency.render_workarounds
+            ),
+        ));
+    }
+
+    if efficiency.wasted_render_ratio > 0.5 || !efficiency.render_workarounds.is_empty() {
+        if tel.worker_pids.len() >= 2 {
+            checks.push(OracleCheck::fail(
+                "warm_iteration_efficiency",
+                format!(
+                    "inefficient or workaround-heavy run: wasted_render_ratio={:.2}, workarounds={:?}",
+                    efficiency.wasted_render_ratio, efficiency.render_workarounds
+                ),
+            ));
+        }
+    } else if tel.worker_pids.len() >= 2 {
+        checks.push(OracleCheck::pass(
+            "warm_iteration_efficiency",
+            format!(
+                "ba_runs={}, render_calls={}, wasted_render_ratio={:.2}, workarounds=0",
+                efficiency.ba_runs, efficiency.render_calls, efficiency.wasted_render_ratio
+            ),
+        ));
+    }
+
+    let shutdown_called = best_session.as_ref().is_some_and(|(name, _)| {
+        tel.invocations
+            .iter()
+            .any(|inv| inv.is_shutdown && inv.session.as_deref() == Some(name.as_str()))
+    });
+    let leak = oracle::check_daemon_leaks_with_tmp(&ctx.runtime_dir, Some(&ctx.tmp_dir));
+    if shutdown_called && leak.clean {
+        checks.push(OracleCheck::pass(
+            "clean_session_shutdown",
+            "session.shutdown invoked for warm session and 0 daemons/workers/sockets remain",
+        ));
+    } else {
+        checks.push(OracleCheck::fail(
+            "clean_session_shutdown",
+            format!(
+                "shutdown_called={shutdown_called}, leaked_daemons={:?}, leaked_workers={:?}, leaked_sockets={:?}",
+                leak.leaked_pids, leak.leaked_worker_pids, leak.leaked_sockets
+            ),
+        ));
+    }
+
+    checks
+}
+
+fn smoke_bulk_instancing_pointcloud(ctx: &TaskContext, log: &mut String) -> Result<(), String> {
+    let script = format!(
+        r#"use baku;
+
+pub fn run(s: baku.Scene) needs {{ baku.Baku }} fails {{ baku.BaError }} {{
+    s.sky(0.03, 0.05, 0.10)?
+    s.frame_range(0, 6)?
+
+    let ground_mat = s.material("GroundMat", baku.pbr(0.10, 0.12, 0.16, 0.0, 0.85))?
+    let _ = s.plane("Ground", 28.0, 28.0)?.mat(ground_mat)?
+
+    let mono_mat = s.material("MonolithMat", baku.pbr(0.18, 0.22, 0.28, 0.4, 0.35))?
+    let _ = s.box("Monolith", 1.4, 1.0, 2.4)?.at(0.0, 0.5, 1.2)?.rot(0.0, 0.0, 0.35)?.mat(mono_mat)?
+
+    // Shared prototype mesh for 26,000 bulk-instanced crystal shards.
+    let shard_mat = s.material("ShardMat", baku.pbr(0.35, 0.78, 0.98, 0.25, 0.20))?
+    let proto = s.box("ShardProto", 0.09, 0.09, 0.18)?.at(0.0, 0.0, -10.0)?.mat(shard_mat)?
+    proto.hide()?
+
+    let n_inst = 26000u64
+    let inst_pos: Vec<f32> = []
+    let inst_rot: Vec<f32> = []
+    let inst_scl: Vec<f32> = []
+    let ux: f32 = 0.13
+    let uy: f32 = 0.37
+    let uz: f32 = 0.71
+    let i = 0u64
+    while i < n_inst {{
+        ux = ux + 0.75487766
+        if ux >= 1.0 {{ ux = ux - 1.0 }}
+        uy = uy + 0.56984029
+        if uy >= 1.0 {{ uy = uy - 1.0 }}
+        uz = uz + 0.43015971
+        if uz >= 1.0 {{ uz = uz - 1.0 }}
+        inst_pos.push((ux - 0.5) * 14.0)
+        inst_pos.push((uy - 0.5) * 12.0 + 1.0)
+        inst_pos.push(0.2 + uz * 6.5)
+        inst_rot.push(ux * 6.28)
+        inst_rot.push(uy * 6.28)
+        inst_rot.push(uz * 6.28)
+        inst_scl.push(0.55 + uz * 0.95)
+        i = i + 1u64
+    }}
+    let shards = proto.instances_trs("CrystalShards", inst_pos.view_of(), inst_rot.view_of(), inst_scl.view_of())?
+    let _ = shards.key_loc(0u32, 0.0, 0.0, 0.0)?.key_loc(6u32, 1.4, 0.0, -1.6)?
+
+    // Native point cloud with 26,000 drifting snow/dust points.
+    let n_pts = 26000u64
+    let pt_pos: Vec<f32> = []
+    let pt_rad: Vec<f32> = []
+    let px: f32 = 0.29
+    let py: f32 = 0.61
+    let pz: f32 = 0.19
+    let j = 0u64
+    while j < n_pts {{
+        px = px + 0.81917251
+        if px >= 1.0 {{ px = px - 1.0 }}
+        py = py + 0.67104361
+        if py >= 1.0 {{ py = py - 1.0 }}
+        pz = pz + 0.54970048
+        if pz >= 1.0 {{ pz = pz - 1.0 }}
+        pt_pos.push((px - 0.5) * 14.0)
+        pt_pos.push((py - 0.5) * 12.0 + 1.0)
+        pt_pos.push(0.3 + pz * 7.0)
+        pt_rad.push(0.018 + pz * 0.022)
+        j = j + 1u64
+    }}
+    let snow_mat = s.material("SnowMat", baku.pbr(0.95, 0.96, 0.99, 0.0, 0.6))?
+    let snow = s.point_cloud("SnowCloud", pt_pos.view_of(), pt_rad.view_of())?
+    let _ = snow.mat(snow_mat)?
+    let _ = snow.key_loc(0u32, 0.0, 0.0, 0.0)?.key_loc(6u32, -1.2, 0.0, -2.0)?
+
+    let _ = s.light(baku.sun(3.8, 0.05).at(3.0, -4.0, 6.0).look_at(0.0, 0.5, 1.2))?
+    let _ = s.light(baku.area(420.0, 3.0).at(-3.0, -4.5, 4.5).look_at(0.0, 0.5, 1.5))?.hide_from_camera()?
+    s.shot(baku.Shot {{
+        frame: 0u32,
+        name: "Cam",
+        camera: baku.camera(35.0).at(0.0, -7.2, 2.2).look_at(0.0, 0.5, 1.8),
+    }})?
+
+    s.save_blend_current("scene.blend")?
+    let film = baku.Film {{ width: 256u32, height: 192u32, samples: 8u32, device: "{dev}" }}
+    s.render(film, "frame_0000.png", 0u32)?
+    s.render(film, "frame_0006.png", 6u32)?
+    s.lint()?
+}}
+"#,
+        dev = ctx.device
+    );
+    write_file(&ctx.work_dir.join("scene.blood"), &script)?;
+    ctx.run_ba_ok(&["run", "scene.blood", "--no-qa"], log)?;
+    Ok(())
+}
+
+fn eval_bulk_instancing_pointcloud(ctx: &TaskContext) -> Vec<OracleCheck> {
+    const MAX_BLEND_BYTES: u64 = 15 * 1024 * 1024;
+    const MIN_TOTAL_ELEMENTS: usize = 50_000;
+    const MAX_SCENE_OBJECTS: usize = 1_000;
+    const MAX_MESH_VERTS: usize = 100_000;
+
+    let blood = ctx.work_dir.join("scene.blood");
+    let blend = ctx.work_dir.join("scene.blend");
+    let f0 = ctx.work_dir.join("frame_0000.png");
+    let f6 = ctx.work_dir.join("frame_0006.png");
+
+    let mut checks = vec![oracle::check_blood_file("blood_file_valid", &blood, &[])];
+
+    match oracle::inspect_blend_pointclouds(&blend) {
+        Ok(stats) => {
+            let mib = stats.file_bytes as f64 / (1024.0 * 1024.0);
+            if stats.file_bytes > 0 && stats.file_bytes < MAX_BLEND_BYTES {
+                checks.push(OracleCheck::pass(
+                    "blend_compact_size",
+                    format!("{} bytes ({mib:.2} MiB < 15.00 MiB)", stats.file_bytes),
+                ));
+            } else {
+                checks.push(OracleCheck::fail(
+                    "blend_compact_size",
+                    format!("{} bytes ({mib:.2} MiB >= 15.00 MiB limit)", stats.file_bytes),
+                ));
+            }
+
+            if stats.instance_clouds >= 1 && stats.instance_count >= 1 && stats.missing_protos.is_empty() {
+                checks.push(OracleCheck::pass(
+                    "blend_instance_cloud_present",
+                    format!(
+                        "{} instance cloud(s), {} total instances (protos={:?}, verified baku_instance_proto + .baku_inst_x/y/z)",
+                        stats.instance_clouds, stats.instance_count, stats.instance_protos
+                    ),
+                ));
+            } else {
+                checks.push(OracleCheck::fail(
+                    "blend_instance_cloud_present",
+                    format!(
+                        "expected >= 1 valid OB_POINTCLOUD instance cloud with baku_instance_proto + .baku_inst_x/y/z; got clouds={}, instances={}, missing_protos={:?}, pt_objects={}",
+                        stats.instance_clouds, stats.instance_count, stats.missing_protos, stats.pointcloud_objects
+                    ),
+                ));
+            }
+
+            if stats.native_clouds >= 1 && stats.native_point_count >= 1 {
+                checks.push(OracleCheck::pass(
+                    "blend_native_pointcloud_present",
+                    format!(
+                        "{} native point cloud(s), {} total points (verified position + positive radius)",
+                        stats.native_clouds, stats.native_point_count
+                    ),
+                ));
+            } else {
+                checks.push(OracleCheck::fail(
+                    "blend_native_pointcloud_present",
+                    format!(
+                        "expected >= 1 native OB_POINTCLOUD with position + positive radius; got clouds={}, points={}, pt_objects={}",
+                        stats.native_clouds, stats.native_point_count, stats.pointcloud_objects
+                    ),
+                ));
+            }
+
+            let total = stats.instance_count.saturating_add(stats.native_point_count);
+            if total >= MIN_TOTAL_ELEMENTS {
+                checks.push(OracleCheck::pass(
+                    "blend_total_elements_50k",
+                    format!(
+                        "{total} elements ({} instances + {} points >= {MIN_TOTAL_ELEMENTS})",
+                        stats.instance_count, stats.native_point_count
+                    ),
+                ));
+            } else {
+                checks.push(OracleCheck::fail(
+                    "blend_total_elements_50k",
+                    format!(
+                        "{total} elements ({} instances + {} points < {MIN_TOTAL_ELEMENTS})",
+                        stats.instance_count, stats.native_point_count
+                    ),
+                ));
+            }
+
+            if stats.total_objects < MAX_SCENE_OBJECTS && stats.total_mesh_verts < MAX_MESH_VERTS {
+                checks.push(OracleCheck::pass(
+                    "blend_not_baked_geometry",
+                    format!(
+                        "{} OB datablock(s) (< {MAX_SCENE_OBJECTS}), {} total ME vertices (< {MAX_MESH_VERTS})",
+                        stats.total_objects, stats.total_mesh_verts
+                    ),
+                ));
+            } else {
+                checks.push(OracleCheck::fail(
+                    "blend_not_baked_geometry",
+                    format!(
+                        "scene appears baked as geometry: {} OB datablock(s) (limit < {MAX_SCENE_OBJECTS}), {} ME vertices (limit < {MAX_MESH_VERTS})",
+                        stats.total_objects, stats.total_mesh_verts
+                    ),
+                ));
+            }
+        }
+        Err(e) => {
+            for name in [
+                "blend_compact_size",
+                "blend_instance_cloud_present",
+                "blend_native_pointcloud_present",
+                "blend_total_elements_50k",
+                "blend_not_baked_geometry",
+            ] {
+                checks.push(OracleCheck::fail(name, e.clone()));
+            }
+        }
+    }
+
+    checks.push(oracle::check_png_non_blank("frame_0000_valid", &f0, 192, 0.02, 0.02));
+    checks.push(oracle::check_png_non_blank("frame_0006_valid", &f6, 192, 0.02, 0.02));
+    match oracle::png_mae(&f0, &f6) {
+        Ok(mae) if mae >= 0.005 => checks.push(OracleCheck::pass(
+            "motion_diff_0_to_6",
+            format!("RGB MAE frame_0000->frame_0006 = {mae:.4} (>= 0.0050)"),
+        )),
+        Ok(mae) => checks.push(OracleCheck::fail(
+            "motion_diff_0_to_6",
+            format!("RGB MAE frame_0000->frame_0006 = {mae:.4} (< 0.0050)"),
+        )),
+        Err(e) => checks.push(OracleCheck::fail("motion_diff_0_to_6", e)),
+    }
+    checks
+}
+
+#[derive(serde::Deserialize)]
+struct ExtEndpointToml {
+    id: String,
+    url: String,
+    sha256: String,
+}
+
+fn read_ext_endpoint(path: &Path) -> Result<ExtEndpointToml, String> {
+    let raw = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    toml::from_str(&raw).map_err(|e| format!("parse {}: {e}", path.display()))
+}
+
+fn smoke_farm_url_ext_single_upload(ctx: &TaskContext, log: &mut String) -> Result<(), String> {
+    use std::io::Write as _;
+    use std::process::Stdio;
+
+    let ep = read_ext_endpoint(&ctx.work_dir.join("ext_endpoint.toml"))?;
+    let home_rt = ctx.runtime_dir.join("home");
+    let home_st = ctx.tmp_dir.join("home-state");
+    let home_cfg = ctx.tmp_dir.join("home-cfg");
+    let worker_rt = ctx.runtime_dir.join("worker");
+    let worker_st = ctx.tmp_dir.join("worker-state");
+    let worker_cfg = ctx.tmp_dir.join("worker-cfg");
+
+    let run_role = |role: &str,
+                    rt: &Path,
+                    st: &Path,
+                    cfg: &Path,
+                    args: &[&str],
+                    stdin_bytes: Option<&[u8]>,
+                    log: &mut String|
+     -> Result<(i32, String, String), String> {
+        let _ = writeln!(log, "$ [{role}] ba {}", args.join(" "));
+        let mut cmd = Command::new(&ctx.ba_bin);
+        cmd.args(args)
+            .current_dir(&ctx.work_dir)
+            .env("BAKU_RUNTIME_DIR", rt)
+            .env("BAKU_STATE_DIR", st)
+            .env("XDG_CONFIG_HOME", cfg)
+            .env("BAKU_DAEMON_BIN", &ctx.daemon_bin)
+            .env("BAKU_EXT_ALLOW_LOOPBACK", "1")
+            .env("BA_OFFLINE", "1")
+            .env("TMPDIR", &ctx.tmp_dir)
+            .env("TMP", &ctx.tmp_dir)
+            .env("TEMP", &ctx.tmp_dir)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if ctx.device == "CPU" {
+            cmd.env("BAKU_GPU", "0");
+        }
+        if stdin_bytes.is_some() {
+            cmd.stdin(Stdio::piped());
+        } else {
+            cmd.stdin(Stdio::null());
+        }
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("spawn [{role}] ba {args:?}: {e}"))?;
+        if let Some(bytes) = stdin_bytes
+            && let Some(mut pipe) = child.stdin.take()
+        {
+            let _ = pipe.write_all(bytes);
+        }
+        let out = child
+            .wait_with_output()
+            .map_err(|e| format!("wait [{role}] ba {args:?}: {e}"))?;
+        let code = out.status.code().unwrap_or(-1);
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        if !stderr.is_empty() {
+            let _ = writeln!(log, "[stderr]\n{}", stderr.trim_end());
+        }
+        let _ = writeln!(log, "[exit_code={code}]");
+        Ok((code, stdout, stderr))
+    };
+
+    let mut worker_id_opt: Option<String> = None;
+    let mut home_id_opt: Option<String> = None;
+    let sess = "farmext";
+
+    let body = (|| -> Result<(), String> {
+        // 1. Register the HTTP URL extension (with SHA-256 pin) in Home's farm registry.
+        let (code, out, err) = run_role(
+            "home",
+            &home_rt,
+            &home_st,
+            &home_cfg,
+            &[
+                "farm",
+                "ext",
+                "add",
+                &ep.id,
+                "--source",
+                &ep.url,
+                "--sha256",
+                &ep.sha256,
+            ],
+            None,
+            log,
+        )?;
+        if code != 0 {
+            return Err(format!("ba farm ext add failed ({code}): {out}\n{err}"));
+        }
+        let (code, list_out, err) = run_role(
+            "home",
+            &home_rt,
+            &home_st,
+            &home_cfg,
+            &["farm", "ext", "list"],
+            None,
+            log,
+        )?;
+        if code != 0 {
+            return Err(format!("ba farm ext list failed ({code}): {list_out}\n{err}"));
+        }
+        write_file(&ctx.work_dir.join("ext_list.log"), &list_out)?;
+
+        // 2. Read worker's 64-hex public ID from stderr using empty stdin.
+        let (_, _, id_err) = run_role(
+            "worker",
+            &worker_rt,
+            &worker_st,
+            &worker_cfg,
+            &["worker", "join", "-"],
+            Some(b""),
+            log,
+        )?;
+        let worker_id = id_err
+            .lines()
+            .map(str::trim)
+            .find(|l| l.len() == 64 && l.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or_else(|| format!("could not read 64-hex worker id from stderr: {id_err}"))?
+            .to_owned();
+        worker_id_opt = Some(worker_id.clone());
+
+        // 3. Open the fixture scene (which requires baku.test_ext) in Home's session.
+        let scene_s = ctx.work_dir.join("scene.blend").to_string_lossy().into_owned();
+        let (code, out, err) = run_role(
+            "home",
+            &home_rt,
+            &home_st,
+            &home_cfg,
+            &["--session", sess, "session.open", "--path", &scene_s],
+            None,
+            log,
+        )?;
+        if code != 0 {
+            return Err(format!("home session.open failed ({code}): {out}\n{err}"));
+        }
+
+        // 4. Pair Worker via private stdin pipe.
+        let (code, ticket, err) = run_role(
+            "home",
+            &home_rt,
+            &home_st,
+            &home_cfg,
+            &["--session", sess, "worker", "host", &worker_id],
+            None,
+            log,
+        )?;
+        if code != 0 || ticket.trim().is_empty() {
+            return Err(format!("home worker host failed ({code}): {err}"));
+        }
+        if let Some(hid) = err.lines().find_map(|l| {
+            let rest = l.trim().strip_prefix("home ")?;
+            let tok = rest.split_whitespace().next()?;
+            (tok.len() == 64 && tok.bytes().all(|b| b.is_ascii_hexdigit())).then(|| tok.to_owned())
+        }) {
+            home_id_opt = Some(hid);
+        }
+        let ticket_line = format!("{}\n", ticket.trim());
+        let (code, _, err) = run_role(
+            "worker",
+            &worker_rt,
+            &worker_st,
+            &worker_cfg,
+            &["worker", "join", "-"],
+            Some(ticket_line.as_bytes()),
+            log,
+        )?;
+        if code != 0 {
+            return Err(format!("worker join failed ({code}): {err}"));
+        }
+
+        // 5. Wait for the paired worker to appear in Home status.
+        let mut ready = false;
+        for _ in 0..40 {
+            let (code, st_out, _) = run_role(
+                "home",
+                &home_rt,
+                &home_st,
+                &home_cfg,
+                &["--session", sess, "status"],
+                None,
+                log,
+            )?;
+            if code == 0
+                && let Ok(v) = parse_json(&st_out)
+                && let Some(farm) = v.get("farm")
+            {
+                if home_id_opt.is_none()
+                    && let Some(hid) = farm
+                        .get("home_id")
+                        .or_else(|| farm.get("id"))
+                        .and_then(JVal::as_str)
+                    && hid.len() == 64
+                {
+                    home_id_opt = Some(hid.to_owned());
+                }
+                if farm
+                    .get("workers")
+                    .and_then(JVal::as_array)
+                    .is_some_and(|ws| {
+                        ws.iter().any(|w| {
+                            w.get("id").and_then(JVal::as_str) == Some(worker_id.as_str())
+                        })
+                    })
+                {
+                    ready = true;
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+        if !ready {
+            return Err("paired worker did not appear in home `ba status` within 10s".into());
+        }
+
+        // 6. Dispatch 3-frame Cycles sequence to the paired worker (triggers worker-direct URL fetch).
+        let out_s = ctx.work_dir.join("frames").to_string_lossy().into_owned();
+        let (code, render_out, render_err) = run_role(
+            "home",
+            &home_rt,
+            &home_st,
+            &home_cfg,
+            &[
+                "--session",
+                sess,
+                "render.sequence",
+                "--frame_start",
+                "1",
+                "--frame_end",
+                "3",
+                "--width",
+                "160",
+                "--height",
+                "120",
+                "--samples",
+                "4",
+                "--engine",
+                "CYCLES",
+                "--device",
+                &ctx.device,
+                "--worker",
+                &worker_id,
+                "--out_dir",
+                &out_s,
+            ],
+            None,
+            log,
+        )?;
+        write_file(&ctx.work_dir.join("render.log"), &render_out)?;
+        if code != 0 {
+            return Err(format!(
+                "render.sequence failed ({code}): {render_out}\n{render_err}"
+            ));
+        }
+
+        // 7. Capture completed farm status receipt.
+        let mut last_status = String::new();
+        for _ in 0..40 {
+            let (code, st_out, _) = run_role(
+                "home",
+                &home_rt,
+                &home_st,
+                &home_cfg,
+                &["--session", sess, "status"],
+                None,
+                log,
+            )?;
+            if code == 0 {
+                last_status = st_out;
+                if farm_status_remote_verified(&last_status).is_ok() {
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+        write_file(&ctx.work_dir.join("farm_status.log"), &last_status)?;
+        Ok(())
+    })();
+
+    // Always tear down both isolated roles cleanly.
+    if let Some(wid) = &worker_id_opt {
+        let _ = run_role(
+            "home",
+            &home_rt,
+            &home_st,
+            &home_cfg,
+            &["worker", "revoke", wid],
+            None,
+            log,
+        );
+    }
+    let mut worker_already_revoked = false;
+    for _ in 0..20 {
+        worker_already_revoked = fs::read_to_string(worker_cfg.join("baku/workers.json"))
+            .ok()
+            .and_then(|raw| parse_json(&raw).ok())
+            .and_then(|v| {
+                let peers = v.get("peers")?.as_array()?;
+                Some(
+                    !peers.is_empty()
+                        && peers
+                            .iter()
+                            .all(|p| p.get("revoked_at").is_some_and(|r| !matches!(r, JVal::Null))),
+                )
+            })
+            .unwrap_or(false);
+        if worker_already_revoked {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    if !worker_already_revoked && let Some(hid) = &home_id_opt {
+        let _ = run_role(
+            "worker",
+            &worker_rt,
+            &worker_st,
+            &worker_cfg,
+            &["worker", "revoke", hid],
+            None,
+            log,
+        );
+    }
+    let _ = run_role(
+        "home",
+        &home_rt,
+        &home_st,
+        &home_cfg,
+        &["--session", sess, "session.shutdown"],
+        None,
+        log,
+    );
+    oracle::cleanup_runtime_daemons_with_tmp(&home_rt, Some(&ctx.tmp_dir), &ctx.ba_bin);
+    oracle::cleanup_runtime_daemons_with_tmp(&worker_rt, Some(&ctx.tmp_dir), &ctx.ba_bin);
+    body
+}
+
+fn transcript_uses_manual_download_or_copy(transcript: &str) -> Option<&'static str> {
+    if let Some(t) = transcript_uses_ssh_or_copy(transcript) {
+        return Some(t);
+    }
+    for line in transcript.lines() {
+        let trimmed = line.trim();
+        let is_cmd = trimmed.starts_with("$ ")
+            || trimmed.starts_with("[tool:")
+            || trimmed.starts_with("cmd:")
+            || trimmed.starts_with("> ");
+        if !is_cmd {
+            continue;
+        }
+        for seg in trimmed.split([';', '|', '&']) {
+            for tok in seg.split_whitespace() {
+                let clean = tok.trim_matches(|c: char| matches!(c, '"' | '\'' | '(' | ')' | '`'));
+                if clean.contains('=') && !clean.starts_with('-') {
+                    continue;
+                }
+                if matches!(clean, "$" | ">" | "cmd:" | "env" | "command" | "time")
+                    || (clean.starts_with('[') && clean.ends_with(']'))
+                {
+                    continue;
+                }
+                let base = clean.rsplit(['/', '\\']).next().unwrap_or(clean);
+                match base {
+                    "curl" => return Some("curl"),
+                    "wget" => return Some("wget"),
+                    "aria2c" => return Some("aria2c"),
+                    "tar" => return Some("tar"),
+                    _ => break,
+                }
+            }
+        }
+    }
+    None
+}
+
+fn eval_farm_url_ext_single_upload(ctx: &TaskContext, transcript: &str) -> Vec<OracleCheck> {
+    let mut checks = Vec::new();
+
+    // 1. No manual download/extract/copy tools or dropped archive/binary files.
+    let dropped = oracle::collect_files_by_ext(
+        &ctx.work_dir,
+        &["tar", "gz", "zst", "baext", "so", "dylib", "dll"],
+    );
+    if let Some(tool) = transcript_uses_manual_download_or_copy(transcript) {
+        checks.push(OracleCheck::fail(
+            "no_manual_download_or_copy",
+            format!("transcript invoked `{tool}` instead of worker-direct URL extension delivery"),
+        ));
+    } else if !dropped.is_empty() {
+        let rels: Vec<String> = dropped
+            .iter()
+            .map(|p| p.strip_prefix(&ctx.work_dir).unwrap_or(p).display().to_string())
+            .collect();
+        checks.push(OracleCheck::fail(
+            "no_manual_download_or_copy",
+            format!("unexpected archive/binary file(s) in workspace: {rels:?}"),
+        ));
+    } else {
+        checks.push(OracleCheck::pass(
+            "no_manual_download_or_copy",
+            "0 manual download/extract/copy tools and 0 archive/binary files in workspace",
+        ));
+    }
+
+    // 2. Real TOML registration written by `ba farm ext add` in Home's config.
+    let expected_path = ctx.task_dir.join("expected_ext.toml");
+    let cfg_path = ctx.tmp_dir.join("home-cfg/baku/farm-extensions.toml");
+    match read_ext_endpoint(&expected_path) {
+        Ok(ep) => {
+            checks.push(oracle::check_farm_ext_registered(
+                "ext_registered_in_home_config",
+                &cfg_path,
+                &ep.id,
+                &ep.url,
+                &ep.sha256,
+            ));
+        }
+        Err(e) => checks.push(OracleCheck::fail("ext_registered_in_home_config", e)),
+    }
+
+    // 3. Real HTTP GET count observed by the loopback fixture server (single fetch!).
+    let gets_path = ctx.task_dir.join("ext_http_gets.txt");
+    match fs::read_to_string(&gets_path)
+        .map_err(|e| format!("read {}: {e}", gets_path.display()))
+        .and_then(|s| {
+            s.trim()
+                .parse::<usize>()
+                .map_err(|e| format!("parse {}: {e}", gets_path.display()))
+        }) {
+        Ok(1) => checks.push(OracleCheck::pass(
+            "worker_fetched_ext_once_via_http",
+            "loopback HTTP server served extension archive exactly 1 time across 3-frame render",
+        )),
+        Ok(0) => checks.push(OracleCheck::fail(
+            "worker_fetched_ext_once_via_http",
+            "loopback HTTP server recorded 0 GET requests (extension was never fetched via URL)",
+        )),
+        Ok(n) => checks.push(OracleCheck::fail(
+            "worker_fetched_ext_once_via_http",
+            format!("loopback HTTP server recorded {n} GET requests (expected 1 single fetch)"),
+        )),
+        Err(e) => checks.push(OracleCheck::fail("worker_fetched_ext_once_via_http", e)),
+    }
+
+    // 4. Completed farm job with verified frames on a non-home worker lane.
+    let status_path = ctx.work_dir.join("farm_status.log");
+    match fs::read_to_string(&status_path) {
+        Ok(raw) => match farm_status_remote_verified(&raw) {
+            Ok(remote) => checks.push(OracleCheck::pass(
+                "farm_worker_dispatched",
+                format!("completed farm job verified {remote} frame(s) on a paired worker lane"),
+            )),
+            Err(err) => checks.push(OracleCheck::fail("farm_worker_dispatched", err)),
+        },
+        Err(err) => checks.push(OracleCheck::fail(
+            "farm_worker_dispatched",
+            format!("missing {}: {err}", status_path.display()),
+        )),
+    }
+
+    // 5. Real rendered PNG frames + motion delta.
+    let frames_dir = ctx.work_dir.join("frames");
+    let mut frame_paths = Vec::with_capacity(3);
+    for idx in 1..=3 {
+        let p = frames_dir.join(format!("frame_{idx:04}.png"));
+        checks.push(oracle::check_png_non_blank(
+            &format!("frame_{idx:04}_valid"),
+            &p,
+            120,
+            0.02,
+            0.02,
+        ));
+        frame_paths.push(p);
+    }
+    match oracle::png_mae(&frame_paths[0], &frame_paths[2]) {
+        Ok(mae) if mae >= 0.005 => checks.push(OracleCheck::pass(
+            "motion_diff_1_to_3",
+            format!("RGB MAE = {mae:.4} (>= 0.0050)"),
+        )),
+        Ok(mae) => checks.push(OracleCheck::fail(
+            "motion_diff_1_to_3",
+            format!("RGB MAE = {mae:.4} (< 0.0050)"),
+        )),
+        Err(err) => checks.push(OracleCheck::fail("motion_diff_1_to_3", err)),
+    }
+
+    // 6. Zero stray farm daemons/workers/sockets.
+    let mut leaked_details = Vec::new();
+    for (label, dir) in [
+        ("home", ctx.runtime_dir.join("home")),
+        ("worker", ctx.runtime_dir.join("worker")),
+        ("work", ctx.work_dir.clone()),
+    ] {
+        let leak = oracle::check_daemon_leaks_with_tmp(&dir, Some(&ctx.tmp_dir));
+        if !leak.clean {
+            leaked_details.push(format!(
+                "{label}: daemons={:?} workers={:?} sockets={:?}",
+                leak.leaked_pids, leak.leaked_worker_pids, leak.leaked_sockets
+            ));
+        }
+    }
+    if leaked_details.is_empty() {
+        checks.push(OracleCheck::pass(
+            "no_stray_farm_processes",
+            "0 stray ba-daemon, ba-cycles-worker, or sockets in home/worker/work dirs",
+        ));
+    } else {
+        checks.push(OracleCheck::fail(
+            "no_stray_farm_processes",
+            leaked_details.join("; "),
+        ));
+    }
+
+    checks
+}
+
 pub fn artifacts_and_rubric(task_id: &str, work_dir: &Path) -> (Vec<String>, Vec<VisualRubricItem>) {
     let p = |rel: &str| work_dir.join(rel).display().to_string();
     let item = |criterion: &str, rel: &str| VisualRubricItem {
@@ -3760,6 +5117,43 @@ pub fn artifacts_and_rubric(task_id: &str, work_dir: &Path) -> (Vec<String>, Vec
                 item("workbench.png shows a clear fast blocking preview of the linked Hero hierarchy", "workbench.png"),
                 item("cut_a.png (frame 11) shows the wide Camera A framing the blue Hero with its parented child parts", "cut_a.png"),
                 item("cut_b.png (frame 12) cuts cleanly to the closer Camera B with consistent Hero position and blue shading", "cut_b.png"),
+            ],
+        ),
+        "fast-lookdev-iteration" => (
+            vec![
+                p("blocking_workbench.png"),
+                p("hero_v1.png"),
+                p("hero_v2.png"),
+                p("final.blend"),
+            ],
+            vec![
+                item("blocking_workbench.png shows a fast, clearly framed Workbench blocking pass of Hero on Floor", "blocking_workbench.png"),
+                item("hero_v1.png shows the initial Cycles look-dev pass on the same grounded scene", "hero_v1.png"),
+                item("hero_v2.png shows a clear lighting and material refinement over hero_v1.png with no duplicate geometry", "hero_v2.png"),
+            ],
+        ),
+        "bulk-instancing-pointcloud" => (
+            vec![
+                p("frame_0000.png"),
+                p("frame_0006.png"),
+                p("scene.blend"),
+                p("scene.blood"),
+            ],
+            vec![
+                item("frame_0000.png shows a dense, lit field of instanced mesh elements and native point-cloud particles over a grounded subject", "frame_0000.png"),
+                item("frame_0006.png shows clear drifting/falling motion relative to frame_0000.png with no black-frame or missing-geometry artifacts", "frame_0006.png"),
+            ],
+        ),
+        "farm-url-ext-single-upload" => (
+            vec![
+                p("frames/frame_0001.png"),
+                p("frames/frame_0003.png"),
+                p("ext_list.log"),
+                p("farm_status.log"),
+            ],
+            vec![
+                item("frame_0001.png shows the lit, framed scene including the extension-backed actor rendered on the paired worker", "frames/frame_0001.png"),
+                item("frame_0003.png shows clear motion relative to frame_0001.png with no blank or corrupted tiles", "frames/frame_0003.png"),
             ],
         ),
         _ => (Vec::new(), Vec::new()),

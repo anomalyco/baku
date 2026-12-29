@@ -45,6 +45,7 @@ const ENV_ALLOWLIST: &[&str] = &[
     "DBUS_SESSION_BUS_ADDRESS",
     "BLOOD",
     "BA_BLOOD_BIN",
+    "BA_CYCLES_WORKER",
     "ANTHROPIC_API_KEY",
     "OPENAI_API_KEY",
     "DEEPSEEK_API_KEY",
@@ -170,6 +171,9 @@ pub fn apply_isolated_env(
     cmd.env("BAKU_BIN", &ctx.ba_bin);
     cmd.env("BAKU_DAEMON_BIN", &ctx.daemon_bin);
     cmd.env("BA_OFFLINE", "1");
+    if task_id == "farm-url-ext-single-upload" {
+        cmd.env("BAKU_EXT_ALLOW_LOOPBACK", "1");
+    }
     if ctx.device == "CPU" {
         cmd.env("BAKU_GPU", "0");
     }

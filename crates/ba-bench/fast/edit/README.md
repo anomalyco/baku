@@ -54,7 +54,7 @@ For a separate **paid** cold discovery run (Linux, authenticated OpenCode CLI,
 
 ```sh
 cargo build --locked --release -p ba-cli -p ba-edit-fast
-crates/ba-bench/fast/edit/cold-studio.sh
+BA_EVAL_MODEL=provider/model-a crates/ba-bench/fast/edit/cold-studio.sh
 ```
 
 This creates a fresh directory with the compiled CLI, installed Baku skill

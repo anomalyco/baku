@@ -2105,3 +2105,729 @@ pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
 
     check_png_blue_to_red_shift(name, &before_png, &after_png)
 }
+
+/// Summary of binary `PointCloud` (`PT`) and mesh datablocks inspected directly
+/// from a `.blend` file via `ba-blend` (zero string grep, zero tessellation).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PointCloudBlendStats {
+    pub file_bytes: u64,
+    pub total_objects: usize,
+    pub total_mesh_verts: usize,
+    pub pointcloud_objects: usize,
+    pub instance_clouds: usize,
+    pub instance_count: usize,
+    pub instance_protos: Vec<String>,
+    pub missing_protos: Vec<String>,
+    pub native_clouds: usize,
+    pub native_point_count: usize,
+}
+
+/// Read an `IDP_STRING` ID property directly from a `ba-blend` SDNA datablock.
+fn read_blend_idprop_str(id: ba_blend::Value<'_>, key: &str) -> Option<String> {
+    let root = ["id.properties", "id_properties", "properties", "prop"]
+        .into_iter()
+        .find_map(|path| id.follow(path))?;
+    if root.ty() != "IDProperty" || root.int("type") != 6 {
+        return None;
+    }
+    for child in root.list("data.group") {
+        if child.ty() != "IDProperty" || child.string("name") != key {
+            continue;
+        }
+        if child.int("type") != 0 {
+            return None;
+        }
+        let subtype = child.int("subtype");
+        if subtype != 0 && subtype != 1 {
+            return None;
+        }
+        let len = usize::try_from(child.int("len")).ok()?;
+        if len == 0 {
+            return Some(String::new());
+        }
+        let bytes = child.data("data.pointer")?;
+        let slice = bytes.get(..len)?;
+        let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+        return std::str::from_utf8(&slice[..end]).ok().map(str::to_owned);
+    }
+    None
+}
+
+/// Inspect a `.blend` file's `OB_POINTCLOUD` / `PT` datablocks and mesh vertex
+/// totals using `ba-blend` directly.
+pub fn inspect_blend_pointclouds(path: &Path) -> Result<PointCloudBlendStats, String> {
+    use ba_blend::scene::ObjectType;
+    use ba_blend::strands::{PointAttrValues, read_pointcloud_data};
+    use std::collections::HashSet;
+
+    let bytes = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let file_bytes = bytes.len() as u64;
+    let blend = ba_blend::Blend::parse(&bytes)
+        .map_err(|e| format!("parse {}: {e}", path.display()))?;
+
+    let mut obj_names = HashSet::new();
+    let mut total_objects = 0usize;
+    for ob in blend.ids("OB") {
+        total_objects += 1;
+        obj_names.insert(ob.id_name().to_owned());
+    }
+    let mut mesh_names = HashSet::new();
+    let mut total_mesh_verts = 0usize;
+    for me in blend.ids("ME") {
+        mesh_names.insert(me.id_name().to_owned());
+        let v = if me.field("verts_num").is_some() {
+            me.int("verts_num")
+        } else if me.field("totvert").is_some() {
+            me.int("totvert")
+        } else {
+            0
+        };
+        if let Ok(n) = usize::try_from(v) {
+            total_mesh_verts = total_mesh_verts.saturating_add(n);
+        }
+    }
+
+    let mut stats = PointCloudBlendStats {
+        file_bytes,
+        total_objects,
+        total_mesh_verts,
+        ..Default::default()
+    };
+
+    for obj in blend.objects() {
+        if obj.ty != ObjectType::PointCloud || obj.data == 0 {
+            continue;
+        }
+        let Some(pt) = blend.get(obj.data).filter(|v| v.ty() == "PointCloud") else {
+            continue;
+        };
+        stats.pointcloud_objects += 1;
+        let Some(data) = read_pointcloud_data(&blend, obj.data) else {
+            continue;
+        };
+        if data.count == 0
+            || data.positions.len() != data.count
+            || data.radii.len() != data.count
+            || !data
+                .positions
+                .iter()
+                .all(|p| p.iter().all(|v| v.is_finite()))
+            || !data.radii.iter().all(|&r| r.is_finite() && r >= 0.0)
+        {
+            continue;
+        }
+
+        let proto = read_blend_idprop_str(pt, NativeEngine::INSTANCE_PROTO_PROP)
+            .filter(|s| !s.is_empty());
+        let proto_mesh = read_blend_idprop_str(pt, NativeEngine::INSTANCE_MESH_PROP)
+            .filter(|s| !s.is_empty());
+
+        let has_axis = |axis: &str| {
+            data.attrs.iter().any(|(name, vals)| {
+                name == axis
+                    && matches!(vals, PointAttrValues::Float3(v)
+                        if v.len() == data.count && v.iter().all(|a| a.iter().all(|f| f.is_finite())))
+            })
+        };
+
+        if let Some(proto_name) = proto {
+            if has_axis(".baku_inst_x") && has_axis(".baku_inst_y") && has_axis(".baku_inst_z") {
+                let resolved = obj_names.contains(&proto_name)
+                    || proto_mesh.as_deref().is_some_and(|m| mesh_names.contains(m));
+                if resolved {
+                    stats.instance_clouds += 1;
+                    stats.instance_count = stats.instance_count.saturating_add(data.count);
+                    stats.instance_protos.push(proto_name);
+                } else {
+                    stats.missing_protos.push(proto_name);
+                }
+            }
+        } else if data.radii.iter().any(|&r| r > 0.0) {
+            stats.native_clouds += 1;
+            stats.native_point_count = stats.native_point_count.saturating_add(data.count);
+        }
+    }
+
+    Ok(stats)
+}
+
+/// Verify via `ba-blend` that a saved look-dev `.blend` contains every required
+/// object, has NO `.001`/`.002` duplicate copies (which happen when an agent
+/// blindly re-runs a full build script inside a warm session instead of
+/// applying delta updates), and includes a camera, lights, and materials.
+pub fn check_blend_lookdev_scene(
+    name: &str,
+    path: &Path,
+    required_objects: &[&str],
+    min_lights: usize,
+    min_materials: usize,
+) -> OracleCheck {
+    use ba_blend::scene::ObjectType;
+
+    let bytes = match fs::read(path) {
+        Ok(b) => b,
+        Err(e) => return OracleCheck::fail(name, format!("read {}: {e}", path.display())),
+    };
+    let blend = match ba_blend::Blend::parse(&bytes) {
+        Ok(b) => b,
+        Err(e) => return OracleCheck::fail(name, format!("parse {}: {e}", path.display())),
+    };
+
+    let mut names = Vec::new();
+    let mut lights = 0usize;
+    let mut cameras = 0usize;
+    for obj in blend.objects() {
+        names.push(obj.name.clone());
+        match obj.ty {
+            ObjectType::Light => lights += 1,
+            ObjectType::Camera => cameras += 1,
+            _ => {}
+        }
+    }
+    let materials = blend.ids("MA").count();
+
+    let missing: Vec<&str> = required_objects
+        .iter()
+        .copied()
+        .filter(|req| !names.iter().any(|n| n == req))
+        .collect();
+    if !missing.is_empty() {
+        return OracleCheck::fail(name, format!("missing required objects: {missing:?}"));
+    }
+
+    let mut dupes = Vec::new();
+    for &req in required_objects {
+        let prefix = format!("{req}.");
+        for n in &names {
+            if let Some(suffix) = n.strip_prefix(&prefix)
+                && !suffix.is_empty()
+                && suffix.bytes().all(|b| b.is_ascii_digit())
+            {
+                dupes.push(n.clone());
+            }
+        }
+    }
+    if !dupes.is_empty() {
+        return OracleCheck::fail(
+            name,
+            format!("duplicate objects detected (full rebuild into warm session instead of delta edit): {dupes:?}"),
+        );
+    }
+    if cameras == 0 {
+        return OracleCheck::fail(name, "scene has 0 Camera objects");
+    }
+    if lights < min_lights {
+        return OracleCheck::fail(
+            name,
+            format!("expected >= {min_lights} Light object(s), found {lights}"),
+        );
+    }
+    if materials < min_materials {
+        return OracleCheck::fail(
+            name,
+            format!("expected >= {min_materials} Material datablock(s), found {materials}"),
+        );
+    }
+    OracleCheck::pass(
+        name,
+        format!(
+            "clean scene ({} bytes, {} objects, {cameras} cam, {lights} light(s), {materials} mat(s), 0 duplicates)",
+            bytes.len(),
+            names.len()
+        ),
+    )
+}
+
+/// One parsed `ba` invocation observed in an eval transcript.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BaInvocation {
+    pub is_run: bool,
+    pub is_render_frame: bool,
+    pub is_shutdown: bool,
+    pub session: Option<String>,
+    pub is_workbench: bool,
+    pub render_target: Option<String>,
+}
+
+/// Warm-session execution telemetry reconstructed from structured `ba` command
+/// lines and `baku.run/1` stdout envelopes in a trial transcript.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WarmSessionTelemetry {
+    pub invocations: Vec<BaInvocation>,
+    pub envelope_sessions: Vec<String>,
+    pub worker_pids: Vec<u32>,
+}
+
+fn strip_cmd_prefix(line: &str) -> Option<&str> {
+    let t = line.trim();
+    if let Some(rest) = t.strip_prefix("$ ") {
+        return Some(rest);
+    }
+    if let Some(rest) = t.strip_prefix("cmd:") {
+        return Some(rest.trim_start());
+    }
+    if let Some(rest) = t.strip_prefix("> ") {
+        return Some(rest);
+    }
+    None
+}
+
+fn parse_ba_segment(seg: &str) -> Option<BaInvocation> {
+    let raw_tokens: Vec<&str> = seg
+        .split_whitespace()
+        .map(|t| t.trim_matches(|c: char| matches!(c, '\'' | '"' | '(' | ')' | '`')))
+        .filter(|t| !t.is_empty())
+        .collect();
+    let mut idx = 0usize;
+    while idx < raw_tokens.len() {
+        let tok = raw_tokens[idx];
+        // Skip optional `[role]` marker, env assignments, and `env`/`command`.
+        if (tok.starts_with('[') && tok.ends_with(']'))
+            || (tok.contains('=') && !tok.starts_with('-'))
+            || matches!(tok, "env" | "command" | "time")
+        {
+            idx += 1;
+            continue;
+        }
+        let base = tok.rsplit(['/', '\\']).next().unwrap_or(tok);
+        if base == "ba" || base.eq_ignore_ascii_case("ba.exe") {
+            idx += 1;
+            break;
+        }
+        return None;
+    }
+    if idx >= raw_tokens.len() {
+        return None;
+    }
+
+    let mut inv = BaInvocation {
+        is_run: false,
+        is_render_frame: false,
+        is_shutdown: false,
+        session: None,
+        is_workbench: false,
+        render_target: None,
+    };
+    let mut subcmd: Option<&str> = None;
+    while idx < raw_tokens.len() {
+        let tok = raw_tokens[idx];
+        if tok == "--" || tok.starts_with("<<") {
+            break;
+        }
+        if let Some(val) = tok.strip_prefix("--session=") {
+            if !val.is_empty() {
+                inv.session = Some(val.to_owned());
+            }
+        } else if tok == "--session" {
+            if let Some(&val) = raw_tokens.get(idx + 1)
+                && !val.starts_with('-')
+            {
+                inv.session = Some(val.to_owned());
+                idx += 1;
+            }
+        } else if let Some(val) = tok.strip_prefix("--preset=") {
+            if val.eq_ignore_ascii_case("workbench") {
+                inv.is_workbench = true;
+            }
+        } else if tok == "--preset" {
+            if let Some(&val) = raw_tokens.get(idx + 1) {
+                if val.eq_ignore_ascii_case("workbench") {
+                    inv.is_workbench = true;
+                }
+                idx += 1;
+            }
+        } else if let Some(val) = tok.strip_prefix("--engine=") {
+            if val.eq_ignore_ascii_case("workbench") {
+                inv.is_workbench = true;
+            }
+        } else if tok == "--engine" {
+            if let Some(&val) = raw_tokens.get(idx + 1) {
+                if val.eq_ignore_ascii_case("workbench") {
+                    inv.is_workbench = true;
+                }
+                idx += 1;
+            }
+        } else if let Some(val) = tok
+            .strip_prefix("--render=")
+            .or_else(|| tok.strip_prefix("--path="))
+        {
+            if !val.is_empty() {
+                inv.render_target = Some(val.to_owned());
+            }
+        } else if matches!(tok, "--render" | "--path") {
+            if let Some(&val) = raw_tokens.get(idx + 1)
+                && !val.starts_with('-')
+            {
+                inv.render_target = Some(val.to_owned());
+                idx += 1;
+            }
+        } else if !tok.starts_with('-') && subcmd.is_none() {
+            subcmd = Some(tok);
+        }
+        idx += 1;
+    }
+
+    match subcmd {
+        Some("run" | "program.run") => inv.is_run = true,
+        Some("render.frame") => inv.is_render_frame = true,
+        Some("session.shutdown" | "session.stop") => inv.is_shutdown = true,
+        _ => return None,
+    }
+    Some(inv)
+}
+
+/// Parse warm-session telemetry from a trial transcript.
+pub fn inspect_warm_session_telemetry(transcript: &str) -> WarmSessionTelemetry {
+    let mut tel = WarmSessionTelemetry {
+        worker_pids: extract_worker_pids(transcript),
+        ..Default::default()
+    };
+    for line in transcript.lines() {
+        if let Some(cmd) = strip_cmd_prefix(line) {
+            for seg in cmd.split([';', '|', '&']) {
+                if let Some(inv) = parse_ba_segment(seg) {
+                    tel.invocations.push(inv);
+                }
+            }
+            continue;
+        }
+        let trimmed = line.trim();
+        if trimmed.starts_with('{')
+            && let Ok(v) = parse_json(trimmed)
+            && v.get("schema").and_then(JVal::as_str) == Some("baku.run/1")
+            && v.get("ok").and_then(JVal::as_bool) == Some(true)
+            && let Some(sess) = v.get("session").and_then(JVal::as_str)
+            && !sess.is_empty()
+        {
+            tel.envelope_sessions.push(sess.to_owned());
+        }
+    }
+    tel
+}
+
+/// Compute lowercase 64-char hex SHA-256 (FIPS 180-4) without adding crate deps.
+pub fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let compress = |h: &mut [u32; 8], block: &[u8; 64]| {
+        let mut w = [0u32; 64];
+        for (i, chunk) in block.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*chunk);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (slot, val) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *slot = slot.wrapping_add(val);
+        }
+    };
+
+    let (blocks, rem) = data.as_chunks::<64>();
+    for block in blocks {
+        compress(&mut h, block);
+    }
+    let mut tail = [0u8; 128];
+    tail[..rem.len()].copy_from_slice(rem);
+    tail[rem.len()] = 0x80;
+    let bit_len = (data.len() as u64).wrapping_mul(8).to_be_bytes();
+    if rem.len() < 56 {
+        tail[56..64].copy_from_slice(&bit_len);
+        compress(&mut h, tail[..64].try_into().expect("64 bytes"));
+    } else {
+        tail[120..128].copy_from_slice(&bit_len);
+        compress(&mut h, tail[..64].try_into().expect("64 bytes"));
+        compress(&mut h, tail[64..128].try_into().expect("64 bytes"));
+    }
+    let mut out = String::with_capacity(64);
+    for word in h {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{word:08x}");
+    }
+    out
+}
+
+/// Build a deterministic POSIX ustar `.tar` archive of regular files.
+pub fn build_ustar_tar(entries: &[(&str, u32, &[u8])]) -> Result<Vec<u8>, String> {
+    fn write_octal(field: &mut [u8], value: u64) -> Result<(), String> {
+        let width = field.len() - 1;
+        let text = format!("{value:0width$o}");
+        if text.len() > width {
+            return Err(format!("tar octal field overflow for {value}"));
+        }
+        field[..width].copy_from_slice(text.as_bytes());
+        field[width] = 0;
+        Ok(())
+    }
+
+    let mut out = Vec::new();
+    for &(name, mode, data) in entries {
+        let name_bytes = name.as_bytes();
+        if name_bytes.is_empty() || name_bytes.len() >= 100 {
+            return Err(format!("invalid tar entry name length: {name:?}"));
+        }
+        let mut header = [0u8; 512];
+        header[..name_bytes.len()].copy_from_slice(name_bytes);
+        write_octal(&mut header[100..108], u64::from(mode))?;
+        write_octal(&mut header[108..116], 0)?;
+        write_octal(&mut header[116..124], 0)?;
+        write_octal(&mut header[124..136], data.len() as u64)?;
+        write_octal(&mut header[136..148], 0)?;
+        header[148..156].fill(b' ');
+        header[156] = b'0';
+        header[257..263].copy_from_slice(b"ustar\0");
+        header[263..265].copy_from_slice(b"00");
+        let checksum: u32 = header.iter().map(|&b| u32::from(b)).sum();
+        let encoded = format!("{checksum:06o}\0 ");
+        header[148..156].copy_from_slice(encoded.as_bytes());
+        out.extend_from_slice(&header);
+        out.extend_from_slice(data);
+        let pad = (512 - (data.len() % 512)) % 512;
+        out.resize(out.len() + pad, 0);
+    }
+    out.extend_from_slice(&[0u8; 1024]);
+    Ok(out)
+}
+
+/// Minimal loopback-only HTTP/1.1 fixture server for serving a single extension
+/// archive during a trial and counting real HTTP `GET` requests.
+pub struct LoopbackHttpServer {
+    url: String,
+    #[cfg_attr(not(test), allow(dead_code))]
+    gets: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl LoopbackHttpServer {
+    pub fn start(
+        route_path: &str,
+        body: Vec<u8>,
+        gets_file: Option<PathBuf>,
+    ) -> Result<Self, String> {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .map_err(|e| format!("bind loopback HTTP server: {e}"))?;
+        let addr = listener
+            .local_addr()
+            .map_err(|e| format!("loopback HTTP local_addr: {e}"))?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| format!("loopback HTTP set_nonblocking: {e}"))?;
+
+        if let Some(ref p) = gets_file {
+            let _ = fs::write(p, "0\n");
+        }
+        let route = route_path.to_owned();
+        let url = format!("http://{addr}{route}");
+        let body = Arc::new(body);
+        let gets = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let gets_t = Arc::clone(&gets);
+        let stop_t = Arc::clone(&stop);
+
+        let thread = std::thread::spawn(move || {
+            while !stop_t.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                        let mut req = Vec::new();
+                        let mut buf = [0u8; 1024];
+                        loop {
+                            match stream.read(&mut buf) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => {
+                                    req.extend_from_slice(&buf[..n]);
+                                    if req.windows(4).any(|w| w == b"\r\n\r\n")
+                                        || req.len() > 64 * 1024
+                                    {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        let head = String::from_utf8_lossy(&req);
+                        let mut first = head.lines().next().unwrap_or("").split_whitespace();
+                        let method = first.next().unwrap_or("");
+                        let path = first
+                            .next()
+                            .unwrap_or("/")
+                            .split('?')
+                            .next()
+                            .unwrap_or("/");
+                        if path == route && (method == "GET" || method == "HEAD") {
+                            if method == "GET" {
+                                let count = gets_t.fetch_add(1, Ordering::SeqCst) + 1;
+                                if let Some(ref p) = gets_file {
+                                    let _ = fs::write(p, format!("{count}\n"));
+                                }
+                            }
+                            let header = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = stream.write_all(header.as_bytes());
+                            if method == "GET" {
+                                let _ = stream.write_all(&body);
+                            }
+                        } else {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                        }
+                        let _ = stream.flush();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Ok(Self {
+            url,
+            gets,
+            stop,
+            thread: Some(thread),
+        })
+    }
+
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    #[cfg(test)]
+    pub fn gets(&self) -> usize {
+        self.gets.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl Drop for LoopbackHttpServer {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct FarmExtConfigFile {
+    #[serde(default, rename = "source")]
+    sources: Vec<FarmExtSourceEntry>,
+}
+
+#[derive(serde::Deserialize)]
+struct FarmExtSourceEntry {
+    id: String,
+    source: String,
+}
+
+/// Parse `farm-extensions.toml` written by `ba farm ext add` and verify that
+/// `expected_id` is registered with the exact `expected_url` and `sha256` pin.
+pub fn check_farm_ext_registered(
+    name: &str,
+    config_path: &Path,
+    expected_id: &str,
+    expected_url: &str,
+    expected_sha256: &str,
+) -> OracleCheck {
+    let raw = match fs::read_to_string(config_path) {
+        Ok(s) => s,
+        Err(e) => {
+            return OracleCheck::fail(
+                name,
+                format!("missing {}: {e}", config_path.display()),
+            );
+        }
+    };
+    let cfg: FarmExtConfigFile = match toml::from_str(&raw) {
+        Ok(c) => c,
+        Err(e) => {
+            return OracleCheck::fail(
+                name,
+                format!("invalid TOML in {}: {e}", config_path.display()),
+            );
+        }
+    };
+    let expected_sha = expected_sha256.to_ascii_lowercase();
+    for entry in &cfg.sources {
+        if entry.id != expected_id {
+            continue;
+        }
+        let (base, frag) = entry
+            .source
+            .split_once('#')
+            .map_or((entry.source.as_str(), ""), |(b, f)| (b, f));
+        if base != expected_url {
+            return OracleCheck::fail(
+                name,
+                format!(
+                    "registered source for {expected_id} is {base:?}, expected {expected_url:?}"
+                ),
+            );
+        }
+        let has_sha = frag.split('&').any(|part| {
+            part.strip_prefix("sha256=")
+                .is_some_and(|v| v.eq_ignore_ascii_case(&expected_sha))
+        });
+        if !has_sha {
+            return OracleCheck::fail(
+                name,
+                format!(
+                    "registered source for {expected_id} is missing matching sha256={expected_sha} integrity pin (got {:?})",
+                    entry.source
+                ),
+            );
+        }
+        return OracleCheck::pass(
+            name,
+            format!("registered {expected_id} -> {base}#sha256={expected_sha}"),
+        );
+    }
+    OracleCheck::fail(
+        name,
+        format!(
+            "{} has no [[source]] entry for {expected_id:?} (found {} entries)",
+            config_path.display(),
+            cfg.sources.len()
+        ),
+    )
+}
